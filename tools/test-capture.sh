@@ -147,8 +147,14 @@ for _ in range(2):
 PY
 done
 wait "$cap" || fail "медленный читатель: код $?"
-last=$(grep -a 'capture: stopped' "$log" | tail -1)
-[[ $last =~ ([0-9]+)\ frames,\ ([0-9]+)\ dropped ]] || fail "$last"
+# Строку ядро может ещё не начать или дописывать в COM1: ждать её целиком.
+for ((i = 0; i < 50; i++)); do
+    last=$(grep -a 'capture: stopped' "$log" | tail -1)
+    (($(grep -ac "capture: stopped" "$log") == $(started))) &&
+        [[ $last =~ ([0-9]+)\ frames,\ ([0-9]+)\ dropped ]] && break
+    sleep .2
+done
+((i < 50)) || fail "$last"
 ((BASH_REMATCH[2] > 0)) || fail "потерь нет, проверка не нагрузила буфер: $last"
 [[ $(frames "$work/f.pcap") == "${BASH_REMATCH[1]}" ]] || fail "в файле $(frames "$work/f.pcap") кадров, в логе: $last"
 echo "ok   медленный читатель: ${BASH_REMATCH[1]} кадров, потеряно ${BASH_REMATCH[2]}, файл цел"
