@@ -49,18 +49,13 @@ WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" \
     MANIFEST=manifests/log.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
     { tail -30 "$work/build.log" >&2; exit 1; }
 echo "log: rootfs and image $((SECONDS - build_started)) s"
-# Предел журнала — 1/32 тома. Меньшее кольцо проверяет вытеснение при том же
-# ограничении скорости и размере записи.
-disk_size=8M
-spam_lines=108
-min_bytes=220000
-max_bytes=330000
-if [[ $test_case == wrap ]]; then
-    disk_size=4M
-    spam_lines=60
-    min_bytes=95000
-    max_bytes=170000
-fi
+# Кольцо — меньшее из `log_mib` (1 МиБ в manifests/log.toml), 1/32 тома и
+# 1/32 предела файлов в памяти. Том не меньше 128 МиБ (wsos_store::MIN_BLOCKS),
+# поэтому кольцо задаёт `log_mib`. Поток — около 1,3 кольца.
+disk_size=128M
+spam_lines=432
+min_bytes=880000
+max_bytes=1320000
 truncate -s "$disk_size" "$work/data.img"
 
 boot() { # boot ИМЯ

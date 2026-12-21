@@ -362,10 +362,14 @@ pub fn warnings() -> alloc::string::String {
     s
 }
 
-/// Время записи; сделанной до запуска часов — по её времени от загрузки.
+/// Время записи; сделанной до запуска часов — по её времени от загрузки и
+/// часам на момент их запуска.
 fn unix_at(unix_us: u64, uptime_us: u64) -> u64 {
     if unix_us != 0 {
         return unix_us;
+    }
+    if let Some(at) = crate::clock::before_start_unix_us(uptime_us) {
+        return at;
     }
     let age = crate::time::uptime_us().saturating_sub(uptime_us);
     crate::clock::now_unix_us().saturating_sub(age)
