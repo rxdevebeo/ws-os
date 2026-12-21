@@ -1,0 +1,20 @@
+# Манифест проверки бюджета процессора на программу (tools/test-cpu-budget.sh,
+# аудит F8): у capped — четверть одного ядра на оба экземпляра вместе, у free
+# — значение по умолчанию (все ядра без запаса ядра ОС).
+# Жёсткий срок ответа выключен (его проверяет test-deadline): вычисления при
+# четверти ядра идут секунды, а в QEMU без KVM машина изредка стоит секундами,
+# и это время входит в срок по часам. Остаётся общий предел ответа 60 с.
+
+gateway_deadline_ms = 0
+
+[program.capped]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+instances = 2
+cpu_percent = 25
+
+[program.free]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3100

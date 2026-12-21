@@ -1,0 +1,1590 @@
+//! Хранилище файлов `/files` (этап 17): файлы на диске, в
+//! памяти — каталог и кэш прочитанного. Разметка диска — крейт `wsos-files`,
+//! системные вызовы — `user/stored.rs`.
+//!
+//! Файл пишется один раз, подряд ([`Writer`]), и появляется в каталоге при
+//! закрытии: `close` и `fsync` отвечают после фиксации на диске. Дальше он
+//! только читается ([`Reader`]): порциями [`CHUNK`] через кэш, каждая
+//! сверяется с суммой. Подряд идущее чтение запрашивает следующие порции
+//! заранее.
+//!
+//! Диск читают отдельные задачи: сигнал или конец программы обрывает
+//! ожидание, а не запрос к диску. Прочитанная порция остаётся в кэше, пока её
+//! держит ответ ([`Held`]), поэтому синхронный код после ожидания ([`cached`])
+//! находит её наверняка.
+
+pub mod archive;
+
+use crate::blk::{self, Device, Frame, Op};
+use crate::metrics;
+use crate::sync::{AsyncLock, IrqMutex};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::future::poll_fn;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::task::{Poll, Waker};
+use wsos_files::{
+    BLOCK, CHUNK, Disk as _, Draft, Error, File, Node, Refused, Store, chunks, data_blocks,
+    sum_blocks, sum_table,
+};
+use wsos_store::{BlockBuf, hash, hash_pages};
+
+pub const MOUNT: &str = "/files";
+
+/// Буфер записи: столько данных уходит на диск одной пачкой.
+const BUFFER: usize = 4 * CHUNK;
+/// Буферов, которые пишутся на диск сразу: всех файлов вместе — до 32 МиБ и
+/// не больше 1/64 памяти машины ([`behind_max`]), одного — четверть от этого;
+/// сверх — по одному на файл. Сетевой диск отвечает за миллисекунды: с восемью
+/// буферами на файл загрузка шла на четверть медленнее.
+const BEHIND_MAX: usize = 128;
+const BEHIND_MIN: usize = 16;
+/// Блоков в порции.
+const PAGES: usize = CHUNK / BLOCK;
+/// Порций в одном задании чтения.
+const RUN: u64 = 8;
+/// Упреждающее чтение, порций: начало и предел.
+const AHEAD_MIN: u64 = 2;
+const AHEAD_MAX: u64 = 64;
+/// Недописанных файлов у области сразу (у каждого буфер [`BUFFER`]).
+const MAX_DRAFTS: usize = 64;
+/// Сколько ждать закрытия файла, к которому обратились по имени
+/// ([`settle`]), мс после последней записи: имени ещё нет; прежний файл есть.
+const SETTLE_MS: u64 = 1000;
+const SETTLE_OLD_MS: u64 = 50;
+/// Период фиксации удалений и переносов.
+const PERIOD_MS: u64 = 1000;
+/// Куча на имя в каталоге: для отказа до предела [`wsos_files::MAX_NAMES`].
+const NAME_HEAP: u64 = 512;
+
+const EPERM: i64 = -1;
+const EIO: i64 = -5;
+const ENOMEM: i64 = -12;
+const EMFILE: i64 = -24;
+const EFBIG: i64 = -27;
+const ENOSPC: i64 = -28;
+
+/// Занятое областью программы и её пределы.
+#[derive(Default)]
+struct Usage {
+    names: usize,
+    blocks: u64,
+    drafts: usize,
+    max_names: usize,
+    max_blocks: u64,
+}
+
+struct State {
+    store: Store,
+    dev: Device,
+    areas: BTreeMap<String, Usage>,
+    /// Недописанные файлы.
+    drafts: Vec<Weak<Writer>>,
+}
+
+static STATE: IrqMutex<Option<State>> = IrqMutex::new("files store", None);
+static MOUNTED: AtomicBool = AtomicBool::new(false);
+/// Запросов к диску сейчас: при нескольких ответа не ждут на месте.
+static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Сколько читает за раз потоковая отдача, байт.
+fn chunks_per_read() -> u64 {
+    RUN * CHUNK as u64 / 2
+}
+
+fn uptime_ms() -> u64 {
+    crate::time::uptime_us() / 1000
+}
+
+pub fn mounted() -> bool {
+    MOUNTED.load(Ordering::Acquire)
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, i64> {
+    STATE.lock().as_mut().map(f).ok_or(EIO)
+}
+
+fn errno(e: Error) -> i64 {
+    match e {
+        Error::NoSpace => ENOSPC,
+        Error::NoMemory => ENOMEM,
+        _ => EIO,
+    }
+}
+
+fn refusal(r: Refused) -> i64 {
+    match r {
+        Refused::Path => -22,
+        Refused::Missing => -2,
+        Refused::Exists => -17,
+        Refused::NotDir => -20,
+        Refused::IsDir => -21,
+        Refused::NotEmpty => -39,
+        Refused::Full => ENOSPC,
+        Refused::Memory => ENOMEM,
+    }
+}
+
+async fn io<B: BlockBuf>(op: Op, items: &mut [(u64, B)]) -> Result<(), Error> {
+    struct Count;
+    impl Drop for Count {
+        fn drop(&mut self) {
+            INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let mut dev = with(|s| s.dev.clone()).map_err(|_| Error::Io)?;
+    let alone = INFLIGHT.fetch_add(1, Ordering::Relaxed) == 0;
+    let _count = Count;
+    let r = blk::run_shared(&mut dev, op, items, alone).await;
+    if r.is_err() {
+        metrics::FILES_ERRORS.inc();
+    }
+    r
+}
+
+// --- Монтирование ---------------------------------------------------------
+
+fn list(names: &[String]) -> String {
+    if names.is_empty() {
+        return "none".into();
+    }
+    names.join(", ")
+}
+
+/// Монтирует хранилище (у программы есть `files = true`): диск с ним, иначе
+/// первый пустой. Зовётся после тома `/data`: тот свой диск уже взял.
+pub fn init() {
+    let mut rest = Vec::new();
+    let (mut found, mut blank) = (None, None);
+    let mut broken: Option<String> = None;
+    let mut other: Vec<String> = Vec::new();
+    for mut d in blk::disks() {
+        if found.is_some() {
+            rest.push(d);
+            continue;
+        }
+        match Store::mount(&mut d.disk) {
+            Ok(Some(s)) => found = Some((d, s)),
+            Ok(None) => {
+                let empty = matches!(wsos_store::Store::blank(&mut d.disk), Ok(true));
+                if empty && blank.is_none() {
+                    blank = Some(d);
+                } else {
+                    other.push(d.name.clone());
+                    rest.push(d);
+                }
+            }
+            Err(e) => {
+                log!("files", "{}: damaged store ({e:?}): left alone", d.name);
+                broken = Some(d.name.clone());
+                rest.push(d);
+            }
+        }
+    }
+    if found.is_some() {
+        rest.extend(blank.take());
+    }
+    blank = crate::volume::spared("files", blank, broken.as_deref());
+    blk::give_back(rest);
+    if let Some(mut d) = blank {
+        match Store::format(&mut d.disk) {
+            Ok(s) => {
+                log!("files", "{}: blank disk formatted", d.name);
+                found = Some((d, s));
+            }
+            Err(e) => log!("files", "{}: format failed: {e:?}", d.name),
+        }
+    }
+    let Some((d, mut store)) = found else {
+        log!(
+            "files",
+            "WARNING: files = true, but there is no file store and no blank disk (not blank and without a store: {}): {MOUNT} answers EIO",
+            list(&other)
+        );
+        return;
+    };
+    if store.rolled_back() {
+        metrics::FILES_ROLLED_BACK.set(1);
+        log!(
+            "files",
+            "ERROR: {}: the newest state is damaged, the previous one is mounted: the last commit is lost",
+            d.name
+        );
+    }
+    let was = store.blocks();
+    if store.grow(d.disk.blocks()) {
+        log!(
+            "files",
+            "{}: grown from {} to {} MiB",
+            d.name,
+            mib(was),
+            mib(store.blocks())
+        );
+    }
+    let mut areas: BTreeMap<String, Usage> = BTreeMap::new();
+    let (mut files, mut blocks) = (0u64, 0);
+    for (path, node) in store.iter() {
+        let area = area_of(path);
+        if !areas.contains_key(area) {
+            areas.insert(area.into(), Usage::default());
+        }
+        let Some(u) = areas.get_mut(area) else {
+            continue;
+        };
+        u.names += usize::from(path.len() > area.len());
+        if let Node::File(f) = node {
+            u.blocks += f.blocks();
+            files += 1;
+            blocks += f.blocks();
+        }
+    }
+    let (total, _) = crate::memory::usage();
+    let limit = (total / 16 / CHUNK as u64).clamp(64, 1 << 16);
+    CACHE.lock().limit = limit as usize;
+    log!(
+        "files",
+        "{}: generation {}, {files} files, {} of {} MiB used, cache {} MiB, mounted on {MOUNT}",
+        d.name,
+        store.generation(),
+        mib(blocks),
+        mib(store.blocks()),
+        (limit * CHUNK as u64) >> 20
+    );
+    *STATE.lock() = Some(State {
+        store,
+        dev: d.disk,
+        areas,
+        drafts: Vec::new(),
+    });
+    publish();
+    MOUNTED.store(true, Ordering::Release);
+    crate::executor::spawn(committer());
+}
+
+fn mib(blocks: u64) -> u64 {
+    (blocks * BLOCK as u64) >> 20
+}
+
+/// Обновляет показатели занятого.
+fn publish() {
+    let _ = with(|s| {
+        let names: usize = s.areas.values().map(|a| a.names).sum();
+        let blocks: u64 = s.areas.values().map(|a| a.blocks).sum();
+        metrics::FILES_COUNT.set(names as u64);
+        metrics::FILES_BYTES.set(blocks * BLOCK as u64);
+        metrics::FILES_FREE_BYTES.set(s.store.free() * BLOCK as u64);
+    });
+}
+
+/// Заводит область программы и ставит ей пределы; 0 — по умолчанию: поровну
+/// между `sharing` областями. Каталог области — её корень `/files`.
+pub fn open_area(area: &str, mib: u32, names: u32, sharing: usize) -> Arc<str> {
+    let made = with(|s| {
+        let made = match s.store.get(area) {
+            None => s.store.mkdir(area),
+            Some(_) => Ok(()),
+        };
+        let share = sharing.max(1) as u64;
+        // Половина кучи — под каталог.
+        let room = (crate::memory::heap_size() / 2 / NAME_HEAP).min(wsos_files::MAX_NAMES as u64);
+        let blocks = s.store.blocks();
+        let u = s.areas.entry(area.into()).or_default();
+        u.max_blocks = match mib {
+            0 => blocks / share,
+            m => (u64::from(m) << 20) / BLOCK as u64,
+        };
+        u.max_names = match names {
+            0 => (room / share) as usize,
+            n => u64::from(n).min(room) as usize,
+        };
+        made
+    });
+    if let Ok(Err(e)) = made {
+        log!("files", "cannot create the area of {area}: {e:?}");
+    }
+    Arc::from(area)
+}
+
+/// Область пути внутри хранилища.
+fn area_of(path: &str) -> &str {
+    path.split_once('/').map_or(path, |(a, _)| a)
+}
+
+impl State {
+    fn usage(&mut self, path: &str) -> Result<&mut Usage, i64> {
+        self.areas.get_mut(area_of(path)).ok_or(EIO)
+    }
+
+    /// Можно ли добавить области ещё имя.
+    fn name_fits(&mut self, path: &str) -> Result<(), i64> {
+        let u = self.usage(path)?;
+        if u.names >= u.max_names || !crate::memory::heap_allows(NAME_HEAP) {
+            return Err(ENOSPC);
+        }
+        Ok(())
+    }
+
+    fn file_blocks(&self, path: &str) -> Option<u64> {
+        match self.store.get(path) {
+            Some(Node::File(f)) => Some(f.blocks()),
+            _ => None,
+        }
+    }
+
+    /// Имя снято: вернуть области место.
+    fn dropped(&mut self, path: &str, blocks: u64) {
+        if let Ok(u) = self.usage(path) {
+            u.names = u.names.saturating_sub(1);
+            u.blocks = u.blocks.saturating_sub(blocks);
+        }
+    }
+}
+
+// --- Фиксация ---------------------------------------------------------------
+
+/// Учёт фиксаций, как у тома (`volume.rs`).
+struct Ctl {
+    wanted: u64,
+    started: u64,
+    finished: u64,
+    ok: u64,
+    error: i64,
+    waiters: Vec<Waker>,
+    committer: Option<Waker>,
+}
+
+static CTL: IrqMutex<Ctl> = IrqMutex::new(
+    "files commits",
+    Ctl {
+        wanted: 0,
+        started: 0,
+        finished: 0,
+        ok: 0,
+        error: 0,
+        waiters: Vec::new(),
+        committer: None,
+    },
+);
+
+/// Ждёт фиксации всего, что изменено до вызова.
+pub async fn commit() -> Result<(), i64> {
+    if !mounted() {
+        return Err(EIO);
+    }
+    let (seq, waker) = {
+        let mut c = CTL.lock();
+        let seq = c.started + 1;
+        c.wanted = c.wanted.max(seq);
+        (seq, c.committer.take())
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
+    poll_fn(|cx| {
+        let mut c = CTL.lock();
+        if c.finished >= seq {
+            return Poll::Ready(if c.ok >= seq { Ok(()) } else { Err(c.error) });
+        }
+        if !c.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+            c.waiters.push(cx.waker().clone());
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn committer() {
+    loop {
+        let wanted = poll_fn(|cx| {
+            let mut c = CTL.lock();
+            if c.wanted > c.started {
+                return Poll::Ready(());
+            }
+            c.committer = Some(cx.waker().clone());
+            Poll::Pending
+        });
+        embassy_futures::select::select(wanted, crate::timer::sleep_ms(PERIOD_MS)).await;
+        let seq = {
+            let mut c = CTL.lock();
+            c.started += 1;
+            c.started
+        };
+        let result = write_changes().await;
+        match result {
+            Err(e) => log!("files", "commit failed: {e:?}"),
+            Ok(true) => publish(),
+            Ok(false) => {}
+        }
+        if crate::memory::is_tight() {
+            CACHE.lock().evict(0);
+        }
+        let waiters = {
+            let mut c = CTL.lock();
+            c.finished = seq;
+            match result {
+                Ok(_) => c.ok = seq,
+                Err(e) => c.error = errno(e),
+            }
+            core::mem::take(&mut c.waiters)
+        };
+        for w in waiters {
+            w.wake();
+        }
+    }
+}
+
+/// Блок внутри буфера в куче.
+struct Slice<'a>(&'a mut [u8; BLOCK]);
+
+impl BlockBuf for Slice<'_> {
+    fn bytes(&mut self) -> &mut [u8; BLOCK] {
+        self.0
+    }
+}
+
+fn blocks_of(start: u64, data: &mut [u8]) -> impl Iterator<Item = (u64, Slice<'_>)> {
+    let blocks = data.as_chunks_mut::<BLOCK>().0.iter_mut();
+    (start..).zip(blocks.map(Slice))
+}
+
+/// Одна фиксация; `false` — изменений не было.
+async fn write_changes() -> Result<bool, Error> {
+    let plan = with(|s| {
+        s.store.reap();
+        s.store.prepare()
+    })
+    .map_err(|_| Error::Io)??;
+    let Some(mut plan) = plan else {
+        return Ok(false);
+    };
+    let written = write_plan(&mut plan).await;
+    with(|s| match written {
+        Ok(()) => s.store.applied(plan),
+        Err(_) => s.store.failed(plan),
+    })
+    .map_err(|_| Error::Io)?;
+    written.map(|()| true)
+}
+
+async fn write_plan(plan: &mut wsos_files::Plan) -> Result<(), Error> {
+    let blocks = plan.writes.iter().map(|(_, data)| data.len() / BLOCK).sum();
+    let mut items: Vec<(u64, Slice)> = Vec::new();
+    items
+        .try_reserve_exact(blocks)
+        .map_err(|_| Error::NoMemory)?;
+    for (start, data) in &mut plan.writes {
+        items.extend(blocks_of(*start, data));
+    }
+    io(Op::Write, &mut items).await?;
+    flush().await?;
+    // Обе копии слота: блок в начале диска и на 64 МиБ.
+    let [at, copy_at] = plan.places;
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(BLOCK).map_err(|_| Error::NoMemory)?;
+    copy.extend_from_slice(&plan.superblock);
+    let mut head: Vec<(u64, Slice)> = blocks_of(at, &mut plan.superblock)
+        .chain(blocks_of(copy_at, &mut copy))
+        .collect();
+    io(Op::Write, &mut head).await?;
+    flush().await
+}
+
+async fn flush() -> Result<(), Error> {
+    let mut dev = with(|s| s.dev.clone()).map_err(|_| Error::Io)?;
+    let r = blk::flush_on(&mut dev).await;
+    if r.is_err() {
+        metrics::FILES_ERRORS.inc();
+    }
+    r
+}
+
+// --- Каталог --------------------------------------------------------------
+
+/// Что лежит по пути (путь внутри хранилища, с областью).
+pub enum Found {
+    Dir(u64),
+    File(Arc<File>),
+}
+
+/// Путь программы `/files…` → путь внутри хранилища; `None` — не в `/files`.
+pub fn within(area: &str, path: &str) -> Option<String> {
+    let full = crate::fs::normalize("/", path);
+    let rest = full.strip_prefix(MOUNT)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| alloc::format!("{area}{rest}"))
+}
+
+/// Номер узла каталога: имён каталогов формат не нумерует.
+fn dir_ino(path: &str) -> u64 {
+    hash(0, path.as_bytes()) | 1 << 63
+}
+
+pub fn lookup(path: &str) -> Result<Found, i64> {
+    with(|s| match s.store.get(path) {
+        Some(Node::Dir) => Ok(Found::Dir(dir_ino(path))),
+        Some(Node::File(f)) => Ok(Found::File(f.clone())),
+        None => Err(missing(&s.store, path)),
+    })?
+}
+
+/// Код для имени, которого нет: файл вместо каталога в пути — ENOTDIR.
+fn missing(store: &Store, path: &str) -> i64 {
+    let mut p = path;
+    while let Some((up, _)) = p.rsplit_once('/') {
+        match store.get(up) {
+            Some(Node::File(_)) => return -20,
+            Some(Node::Dir) => return -2,
+            None => p = up,
+        }
+    }
+    -2
+}
+
+/// Ждёт файл, который программа уже записала, но ещё не закрыла: Bun
+/// закрывает дескриптор в другом потоке и отвечает программе раньше (`await
+/// Bun.write(...)`), а имя появляется при закрытии. Файл, который так и не
+/// закрыли, вызов задержит не больше чем на [`SETTLE_MS`]. `dir` — все файлы
+/// каталога.
+pub async fn settle(path: &str, dir: bool) {
+    let drafts: Vec<Arc<Writer>> = with(|s| {
+        s.drafts.retain(|w| w.strong_count() > 0);
+        let all = s.drafts.iter().filter_map(Weak::upgrade);
+        all.filter(|w| match w.path.strip_prefix(path) {
+            Some(rest) => rest.is_empty() || dir && rest.starts_with('/'),
+            None => false,
+        })
+        .collect()
+    })
+    .unwrap_or_default();
+    if drafts.is_empty() {
+        return;
+    }
+    let start = uptime_ms();
+    let window = match lookup(path) {
+        Err(_) => SETTLE_MS,
+        Ok(_) => SETTLE_OLD_MS,
+    };
+    for w in drafts {
+        while !w.ended() {
+            let now = uptime_ms();
+            let idle = now - w.touched.load(Ordering::Relaxed).min(now);
+            if !w.was_closed() && (idle >= window || now - start >= window) {
+                break;
+            }
+            crate::timer::sleep_ms(1).await;
+        }
+    }
+}
+
+/// Следующее имя каталога: (имя, каталог ли, номер).
+pub fn child(dir: &str, after: Option<&str>) -> Option<(String, bool, u64)> {
+    with(|s| {
+        s.store.child(dir, after).map(|(name, node)| match node {
+            Node::Dir => {
+                let path = alloc::format!("{dir}/{name}");
+                (name.into(), true, dir_ino(&path))
+            }
+            Node::File(f) => (name.into(), false, f.id),
+        })
+    })
+    .ok()?
+}
+
+pub fn mkdir(path: &str) -> Result<(), i64> {
+    with(|s| {
+        s.store.may_create(path).map_err(refusal)?;
+        s.name_fits(path)?;
+        s.store.mkdir(path).map_err(refusal)?;
+        s.usage(path)?.names += 1;
+        Ok(())
+    })?
+}
+
+pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
+    with(|s| {
+        let blocks = s.file_blocks(path).unwrap_or(0);
+        s.store.remove(path, dir).map_err(refusal)?;
+        s.dropped(path, blocks);
+        Ok(())
+    })?
+}
+
+/// Перенос в пределах одной области.
+pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
+    with(|s| {
+        let gone = s.store.get(to).is_some() && from != to;
+        let blocks = s.file_blocks(to).unwrap_or(0);
+        s.store.rename(from, to, replace).map_err(refusal)?;
+        if gone {
+            s.dropped(to, blocks);
+        }
+        Ok(())
+    })?
+}
+
+/// Блоков у области (или диска) и свободных: для `statfs`.
+pub fn space(area: &str) -> (u64, u64) {
+    with(|s| {
+        let (total, free) = (s.store.blocks(), s.store.free());
+        match s.areas.get(area) {
+            Some(u) if u.max_blocks != 0 => (
+                total.min(u.max_blocks),
+                free.min(u.max_blocks.saturating_sub(u.blocks)),
+            ),
+            _ => (total, free),
+        }
+    })
+    .unwrap_or((0, 0))
+}
+
+/// Отчёт для консоли.
+pub fn status() -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    let r = with(|s| {
+        let _ = writeln!(
+            out,
+            "{MOUNT}: {} MiB, {} MiB free, generation {}",
+            mib(s.store.blocks()),
+            mib(s.store.free()),
+            s.store.generation()
+        );
+        for (name, u) in &s.areas {
+            let _ = writeln!(
+                out,
+                "  {name}: {} names, {} MiB, {} being written (limits: {} names, {} MiB)",
+                u.names,
+                mib(u.blocks),
+                u.drafts,
+                u.max_names,
+                mib(u.max_blocks)
+            );
+        }
+    });
+    if r.is_err() {
+        return String::from("the file store is not mounted\n");
+    }
+    let c = CACHE.lock();
+    let _ = writeln!(
+        out,
+        "  cache: {} of {} KiB",
+        c.ring.len() * CHUNK / 1024,
+        c.limit * CHUNK / 1024
+    );
+    out
+}
+
+/// Занимает место, на которое вырос диск.
+pub async fn grow() -> Result<String, String> {
+    let dev = with(|s| s.dev.clone());
+    let mut dev = dev.map_err(|_| String::from("the file store is not mounted"))?;
+    dev.rescan()
+        .await
+        .map_err(|e| alloc::format!("cannot ask the disk for its size: {e:?}"))?;
+    // Пока пишется план, размер не меняется.
+    commit()
+        .await
+        .map_err(|e| alloc::format!("commit failed ({e})"))?;
+    let grown = with(|s| {
+        s.dev = dev;
+        let (was, blocks) = (s.store.blocks(), s.dev.blocks());
+        s.store.grow(blocks).then_some((was, blocks))
+    });
+    match grown {
+        Ok(Some((was, now))) => {
+            commit()
+                .await
+                .map_err(|e| alloc::format!("commit failed ({e})"))?;
+            Ok(alloc::format!(
+                "{MOUNT}: {} -> {} MiB\n",
+                mib(was),
+                mib(now)
+            ))
+        }
+        _ => Ok(String::from("the disk has not grown\n")),
+    }
+}
+
+// --- Кэш и чтение ---------------------------------------------------------
+
+/// Порция файла в памяти.
+pub struct Chunk {
+    frames: Vec<Frame>,
+    len: usize,
+}
+
+impl Chunk {
+    /// Данные `at..end` (до конца порции) страницами.
+    fn parts(&self, at: usize, end: usize) -> impl Iterator<Item = &[u8]> {
+        let end = end.min(self.len);
+        (at / BLOCK..end.div_ceil(BLOCK)).map(move |i| {
+            let (from, to) = (at.max(i * BLOCK), end.min((i + 1) * BLOCK));
+            &self.frames[i].data()[from - i * BLOCK..to - i * BLOCK]
+        })
+    }
+}
+
+type Loaded = Result<Arc<Chunk>, i64>;
+
+/// Порция, которую читают с диска.
+struct Pending(IrqMutex<(Option<Loaded>, Vec<Waker>)>);
+
+impl Pending {
+    fn set(&self, r: Loaded) {
+        let waiters = {
+            let mut s = self.0.lock();
+            s.0 = Some(r);
+            core::mem::take(&mut s.1)
+        };
+        for w in waiters {
+            w.wake();
+        }
+    }
+
+    async fn get(&self) -> Loaded {
+        poll_fn(|cx| {
+            let mut s = self.0.lock();
+            if let Some(r) = &s.0 {
+                return Poll::Ready(r.clone());
+            }
+            if !s.1.iter().any(|w| w.will_wake(cx.waker())) {
+                s.1.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+enum Slot {
+    /// Данные и брали ли их с прошлого круга вытеснения.
+    Ready(Arc<Chunk>, bool),
+    Loading(Arc<Pending>),
+}
+
+type Sums = Arc<Vec<u64>>;
+
+struct Cache {
+    /// (номер файла, порция).
+    map: BTreeMap<(u64, u64), Slot>,
+    /// Готовые порции по кругу (алгоритм «часы»).
+    ring: VecDeque<(u64, u64)>,
+    limit: usize,
+    /// Таблицы сумм недавних файлов.
+    sums: VecDeque<(u64, Sums)>,
+}
+
+static CACHE: IrqMutex<Cache> = IrqMutex::new(
+    "files cache",
+    Cache {
+        map: BTreeMap::new(),
+        ring: VecDeque::new(),
+        limit: 0,
+        sums: VecDeque::new(),
+    },
+);
+
+impl Cache {
+    /// Вытесняет до `keep` порций, кроме тех, что сейчас отдаются.
+    fn evict(&mut self, keep: usize) {
+        let mut tries = 2 * self.ring.len();
+        while self.ring.len() > keep && tries > 0 {
+            tries -= 1;
+            let Some(key) = self.ring.pop_front() else {
+                return;
+            };
+            match self.map.get_mut(&key) {
+                Some(Slot::Ready(c, used)) if *used || Arc::strong_count(c) > 1 => {
+                    *used = false;
+                    self.ring.push_back(key);
+                }
+                Some(Slot::Ready(..)) => {
+                    self.map.remove(&key);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn sums(&mut self, id: u64) -> Option<Sums> {
+        let i = self.sums.iter().position(|(f, _)| *f == id)?;
+        let found = self.sums.remove(i)?;
+        let sums = found.1.clone();
+        self.sums.push_back(found);
+        Some(sums)
+    }
+
+    fn keep_sums(&mut self, id: u64, sums: &Sums) {
+        let limit = crate::memory::heap_size() as usize / 32 / 8;
+        self.sums.push_back((id, sums.clone()));
+        let mut total: usize = self.sums.iter().map(|(_, s)| s.len() + 8).sum();
+        // Список короткий: поиск в нём — по порядку.
+        while (total > limit || self.sums.len() > 256) && self.sums.len() > 1 {
+            let Some((_, s)) = self.sums.pop_front() else {
+                return;
+            };
+            total -= s.len() + 8;
+        }
+    }
+}
+
+enum Want {
+    Have(Arc<Chunk>),
+    Wait(Arc<Pending>),
+}
+
+/// Порции подряд, которые ещё не в кэше: их прочтёт одна задача.
+struct Run<'a> {
+    file: &'a Arc<File>,
+    first: u64,
+    waiting: Vec<Arc<Pending>>,
+}
+
+impl Run<'_> {
+    /// Отдаёт накопленное задаче; следующая порция — `next`.
+    fn start(&mut self, next: u64) {
+        let (first, waiting) = (self.first, core::mem::take(&mut self.waiting));
+        self.first = next;
+        if !waiting.is_empty() {
+            crate::executor::spawn(load(self.file.clone(), first, waiting));
+        }
+    }
+}
+
+/// Порции `first..end` файла: готовые — из кэша, остальные читают задачи.
+/// `count` — их ждёт читатель, а не упреждающее чтение.
+fn request(file: &Arc<File>, first: u64, end: u64, count: bool) -> Vec<Want> {
+    let mut out = Vec::new();
+    let mut run = Run {
+        file,
+        first,
+        waiting: Vec::new(),
+    };
+    let mut cache = CACHE.lock();
+    for i in first..end {
+        if run.waiting.len() as u64 >= RUN {
+            run.start(i);
+        }
+        let key = (file.id, i);
+        match cache.map.get_mut(&key) {
+            Some(Slot::Ready(c, used)) => {
+                *used |= count;
+                out.push(Want::Have(c.clone()));
+                if count {
+                    metrics::FILES_CACHE_HITS.inc();
+                }
+                run.start(i + 1);
+            }
+            Some(Slot::Loading(p)) => {
+                out.push(Want::Wait(p.clone()));
+                run.start(i + 1);
+            }
+            None => {
+                let p = Arc::new(Pending(IrqMutex::new("files chunk", (None, Vec::new()))));
+                cache.map.insert(key, Slot::Loading(p.clone()));
+                run.waiting.push(p.clone());
+                out.push(Want::Wait(p));
+            }
+        }
+    }
+    run.start(end);
+    out
+}
+
+/// Читает порции подряд и кладёт их в кэш.
+async fn load(file: Arc<File>, first: u64, waiting: Vec<Arc<Pending>>) {
+    let read = read_chunks(&file, first, waiting.len() as u64).await;
+    let failed = read.as_ref().err().copied().unwrap_or(EIO);
+    let mut chunks = read.unwrap_or_default().into_iter();
+    let mut results = Vec::with_capacity(waiting.len());
+    {
+        let mut cache = CACHE.lock();
+        for i in 0..waiting.len() as u64 {
+            let key = (file.id, first + i);
+            match chunks.next() {
+                Some(Some(c)) => {
+                    let c = Arc::new(c);
+                    cache.map.insert(key, Slot::Ready(c.clone(), false));
+                    cache.ring.push_back(key);
+                    results.push(Ok(c));
+                }
+                _ => {
+                    cache.map.remove(&key);
+                    results.push(Err(failed));
+                }
+            }
+        }
+        let limit = cache.limit;
+        let keep = if crate::memory::is_tight() {
+            limit / 8
+        } else {
+            limit
+        };
+        cache.evict(keep);
+    }
+    for (p, r) in waiting.iter().zip(results) {
+        p.set(r);
+    }
+}
+
+/// Отдаёт кэш, кроме порций в работе: память машины кончилась (`reclaim`).
+pub fn shrink() {
+    CACHE.lock().evict(0);
+}
+
+fn frame() -> Result<Frame, i64> {
+    if let Some(f) = Frame::for_user() {
+        return Ok(f);
+    }
+    {
+        let mut cache = CACHE.lock();
+        let keep = cache.ring.len() / 2;
+        cache.evict(keep);
+    }
+    Frame::for_user().ok_or(ENOMEM)
+}
+
+/// Блоки файла `first..first + n` и память под них.
+fn places(file: &File, first: u64, n: u64) -> Result<Vec<(u64, Frame)>, i64> {
+    let mut items = Vec::with_capacity(n as usize);
+    let (mut at, mut left) = (0, 0);
+    for i in first..first + n {
+        if left == 0 {
+            (at, left) = file.locate(i).ok_or(EIO)?;
+        }
+        items.push((at, frame()?));
+        at += 1;
+        left -= 1;
+    }
+    Ok(items)
+}
+
+/// Порции с диска; `None` — не сошлась сумма.
+async fn read_chunks(file: &File, first: u64, n: u64) -> Result<Vec<Option<Chunk>>, i64> {
+    let sums = table(file).await?;
+    let from = first * PAGES as u64;
+    let end = (from + n * PAGES as u64).min(data_blocks(file.size));
+    let mut items = places(file, from, end.saturating_sub(from))?;
+    io(Op::Read, &mut items).await.map_err(errno)?;
+    metrics::FILES_READS.add(n);
+    let mut frames = items.into_iter().map(|(_, f)| f);
+    let mut out = Vec::with_capacity(n as usize);
+    for i in first..first + n {
+        let len = file.size.saturating_sub(i * CHUNK as u64).min(CHUNK as u64) as usize;
+        let c = Chunk {
+            frames: frames.by_ref().take(len.div_ceil(BLOCK)).collect(),
+            len,
+        };
+        let good = sums.get(i as usize) == Some(&hash_pages(0, len, c.parts(0, len)));
+        if !good {
+            metrics::FILES_ERRORS.inc();
+            log!(
+                "files",
+                "ERROR: file {}: checksum mismatch in chunk {i}",
+                file.id
+            );
+        }
+        out.push(good.then_some(c));
+        if out.len() % 4 == 0 {
+            crate::user::yield_now().await;
+        }
+    }
+    Ok(out)
+}
+
+/// Таблица сумм файла.
+async fn table(file: &File) -> Result<Sums, i64> {
+    let known = CACHE.lock().sums(file.id);
+    if let Some(s) = known {
+        return Ok(s);
+    }
+    let n = sum_blocks(file.size);
+    let mut raw = crate::memory::try_zeroed(n as usize * BLOCK).ok_or(ENOMEM)?;
+    let mut items = places(file, file.sums_at(), n)?;
+    io(Op::Read, &mut items).await.map_err(errno)?;
+    for ((_, f), out) in items.iter().zip(raw.as_chunks_mut::<BLOCK>().0) {
+        *out = *f.data();
+    }
+    let sums = file.parse_sums(&raw).map_err(|e| {
+        metrics::FILES_ERRORS.inc();
+        log!("files", "ERROR: file {}: {e:?}", file.id);
+        errno(e)
+    })?;
+    let sums = Arc::new(sums);
+    CACHE.lock().keep_sums(file.id, &sums);
+    Ok(sums)
+}
+
+/// Открытый на чтение файл. Место на диске занято, пока он жив.
+pub struct Reader {
+    pub file: Arc<File>,
+    /// Где кончилось прошлое чтение: следующее оттуда — подряд.
+    next: AtomicU64,
+    /// Сколько порций просить заранее и до какой уже просили.
+    window: AtomicU64,
+    asked: AtomicU64,
+}
+
+/// Порции, которые держит читатель: из кэша они не уйдут.
+pub struct Held {
+    first: u64,
+    end: u64,
+    chunks: Vec<Arc<Chunk>>,
+}
+
+impl Held {
+    /// Данные с места `at` до конца прочитанного, страницами.
+    pub fn parts(&self, at: u64) -> impl Iterator<Item = &[u8]> {
+        let (first, end) = (self.first, self.end);
+        self.chunks.iter().enumerate().flat_map(move |(i, c)| {
+            let base = (first + i as u64) * CHUNK as u64;
+            let from = at.saturating_sub(base).min(CHUNK as u64) as usize;
+            let to = end.saturating_sub(base).min(CHUNK as u64) as usize;
+            c.parts(from, to.max(from))
+        })
+    }
+}
+
+impl Reader {
+    pub fn new(file: Arc<File>) -> Self {
+        Self {
+            file,
+            next: AtomicU64::new(0),
+            window: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
+        }
+    }
+
+    /// Ждёт данных `at..at + len` (до конца файла).
+    pub async fn hold(&self, at: u64, len: u64) -> Result<Held, i64> {
+        let end = at.saturating_add(len).min(self.file.size);
+        let first = at / CHUNK as u64;
+        if at >= end {
+            return Ok(Held {
+                first,
+                end: at,
+                chunks: Vec::new(),
+            });
+        }
+        let last = end.div_ceil(CHUNK as u64);
+        let wants = request(&self.file, first, last, true);
+        self.ahead(at, end, last);
+        let mut chunks = Vec::with_capacity(wants.len());
+        for w in wants {
+            chunks.push(match w {
+                Want::Have(c) => c,
+                Want::Wait(p) => p.get().await?,
+            });
+        }
+        Ok(Held { first, end, chunks })
+    }
+
+    /// Чтение подряд — просит следующие порции заранее.
+    fn ahead(&self, at: u64, end: u64, last: u64) {
+        let o = Ordering::Relaxed;
+        if self.next.swap(end, o) != at {
+            self.window.store(0, o);
+            self.asked.store(0, o);
+            return;
+        }
+        // В маленьком кэше прочитанное заранее вытесняло бы само себя.
+        let most = (CACHE.lock().limit as u64 / 64).clamp(1, AHEAD_MAX);
+        let window = (self.window.load(o) * 2).max(AHEAD_MIN).min(most);
+        self.window.store(window, o);
+        let total = chunks(self.file.size);
+        let from = self.asked.load(o).max(last);
+        let to = (last + window).min(total);
+        if to <= from || (to - from) * 2 < window && to < total || crate::memory::is_tight() {
+            return;
+        }
+        self.asked.store(to, o);
+        request(&self.file, from, to, false);
+    }
+}
+
+/// Копирует из кэша порции, которые держит вызов ([`Reader::hold`]). Порции
+/// нет — короткое чтение.
+pub fn cached(file: &File, at: u64, out: &mut [u8]) -> usize {
+    let cache = CACHE.lock();
+    let end = at.saturating_add(out.len() as u64).min(file.size);
+    let mut done = 0;
+    while at + (done as u64) < end {
+        let pos = at + done as u64;
+        let i = pos / CHUNK as u64;
+        let Some(Slot::Ready(c, _)) = cache.map.get(&(file.id, i)) else {
+            break;
+        };
+        let base = i * CHUNK as u64;
+        let to = (end - base).min(CHUNK as u64) as usize;
+        for part in c.parts((pos - base) as usize, to) {
+            out[done..done + part.len()].copy_from_slice(part);
+            done += part.len();
+        }
+    }
+    done
+}
+
+// --- Запись ------------------------------------------------------------------
+
+struct Body {
+    draft: Draft,
+    size: u64,
+    /// Блоков отдано диску; остальное до `size` — в `buf`.
+    flushed: u64,
+    /// Порций, которые ещё пишутся, и кто ждёт их конца.
+    behind: usize,
+    waiters: Vec<Waker>,
+    /// Порция не записалась.
+    failed: Option<i64>,
+    buf: Vec<Frame>,
+    sums: Vec<u64>,
+    mtime: Option<i64>,
+    /// Последняя запись не удалась: закрытый в этом состоянии файл был бы
+    /// обрезан, а программа могла этого не заметить.
+    broken: Option<i64>,
+    /// Длину подтвердили `ftruncate`.
+    cut: bool,
+    end: Option<Result<Arc<File>, i64>>,
+}
+
+impl Body {
+    /// Байт в буфере.
+    fn fill(&self) -> usize {
+        (self.size - self.flushed * BLOCK as u64) as usize
+    }
+}
+
+/// Порции всех файлов, которые сейчас пишутся на диск.
+static BEHIND: AtomicUsize = AtomicUsize::new(0);
+
+/// Сколько их может быть сразу на этой машине.
+fn behind_max() -> usize {
+    let share = crate::memory::usage().0 / 64 / BUFFER as u64;
+    (share as usize).clamp(BEHIND_MIN, BEHIND_MAX)
+}
+
+/// Пишет порцию файла; место под ней занято, пока задача держит `w`.
+async fn write_behind(w: Arc<Writer>, mut items: Vec<(u64, Frame)>) {
+    let r = io(Op::Write, &mut items).await;
+    drop(items);
+    BEHIND.fetch_sub(1, Ordering::Relaxed);
+    let waiters = {
+        let mut b = w.body.lock();
+        b.behind -= 1;
+        if let Err(e) = r {
+            b.failed = Some(errno(e));
+        }
+        core::mem::take(&mut b.waiters)
+    };
+    for waker in waiters {
+        waker.wake();
+    }
+}
+
+/// Файл, который пишется. Имя в каталоге появится в [`Writer::finish`].
+pub struct Writer {
+    /// Путь внутри хранилища, с областью.
+    path: String,
+    pub id: u64,
+    /// Заменить прежний файл с этим именем.
+    replace: bool,
+    /// Прежний файл открыли без `O_TRUNC`: его длина.
+    old: Option<u64>,
+    /// Программа закрыла дескриптор: файл дописывается, даже если последний
+    /// дескриптор уйдёт сам.
+    closed: AtomicBool,
+    /// Когда открыт или записан, мс с загрузки.
+    touched: AtomicU64,
+    /// Записи в один файл — по очереди.
+    turn: AsyncLock,
+    body: IrqMutex<Body>,
+}
+
+impl Writer {
+    /// `old` — длина прежнего файла, если его открыли без `O_TRUNC`.
+    pub fn open(path: String, replace: bool, old: Option<u64>) -> Result<Arc<Self>, i64> {
+        let id = with(|s| {
+            if !(replace && s.file_blocks(&path).is_some()) {
+                s.store.may_create(&path).map_err(refusal)?;
+                s.name_fits(&path)?;
+            }
+            let u = s.usage(&path)?;
+            if u.drafts >= MAX_DRAFTS {
+                return Err(EMFILE);
+            }
+            u.drafts += 1;
+            Ok(s.store.new_id())
+        })??;
+        let w = Arc::new(Self {
+            path,
+            id,
+            replace,
+            old,
+            closed: AtomicBool::new(false),
+            touched: AtomicU64::new(uptime_ms()),
+            turn: AsyncLock::new("files write"),
+            body: IrqMutex::new(
+                "files draft",
+                Body {
+                    draft: Draft::default(),
+                    size: 0,
+                    flushed: 0,
+                    behind: 0,
+                    waiters: Vec::new(),
+                    failed: None,
+                    buf: Vec::new(),
+                    sums: Vec::new(),
+                    mtime: None,
+                    broken: None,
+                    cut: false,
+                    end: None,
+                },
+            ),
+        });
+        with(|s| {
+            s.drafts.retain(|w| w.strong_count() > 0);
+            s.drafts.push(Arc::downgrade(&w));
+        })?;
+        Ok(w)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.body.lock().size
+    }
+
+    pub fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn was_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    pub fn ended(&self) -> bool {
+        self.body.lock().end.is_some()
+    }
+
+    /// Существующий файл открыли на запись и ничего не записали (`touch`):
+    /// прежний остаётся.
+    pub fn untouched(&self) -> bool {
+        let b = self.body.lock();
+        b.size == 0 && !b.cut && b.end.is_none() && self.old.is_some_and(|old| old > 0)
+    }
+
+    /// Дописанный файл (после `fsync`).
+    pub fn done(&self) -> Option<Arc<File>> {
+        self.body.lock().end.as_ref()?.as_ref().ok().cloned()
+    }
+
+    pub fn mtime(&self) -> Option<i64> {
+        self.body.lock().mtime
+    }
+
+    pub fn set_mtime(&self, ns: i64) -> Result<(), i64> {
+        let mut b = self.body.lock();
+        if b.end.is_some() {
+            return Err(EPERM);
+        }
+        b.mtime = Some(ns);
+        Ok(())
+    }
+
+    /// `ftruncate`: до записанной длины или до нуля, пока ничего не ушло на
+    /// диск.
+    pub fn truncate(&self, len: u64) -> Result<(), i64> {
+        let mut b = self.body.lock();
+        let allowed = len == b.size || len == 0 && b.flushed == 0;
+        if b.end.is_some() || self.turn.busy() || !allowed {
+            return Err(EPERM);
+        }
+        b.size = len;
+        b.cut = true;
+        Ok(())
+    }
+
+    /// Дописывает `data`; `at` — место, если его задали: только конец файла.
+    /// Возвращает, сколько принято.
+    pub async fn write(self: &Arc<Self>, at: Option<u64>, data: &[u8]) -> Result<usize, i64> {
+        let _turn = self.turn.lock().await;
+        let r = self.append(at, data).await;
+        match r {
+            Err(EPERM) => {}
+            Ok(n) if n == data.len() => self.body.lock().broken = None,
+            Ok(_) => self.body.lock().broken = Some(EIO),
+            Err(e) => self.body.lock().broken = Some(e),
+        }
+        r
+    }
+
+    async fn append(self: &Arc<Self>, at: Option<u64>, data: &[u8]) -> Result<usize, i64> {
+        self.room(at, data.len())?;
+        self.touched
+            .store(uptime_ms(), Ordering::Relaxed);
+        let mut done = 0;
+        while done < data.len() {
+            // `None` — нет памяти под буфер, но её вернут порции, которые ещё
+            // пишутся.
+            let full = {
+                let mut b = self.body.lock();
+                if b.end.is_some() || done == 0 && at.is_some_and(|a| a != b.size) {
+                    return Err(EPERM);
+                }
+                let fill = b.fill();
+                let (page, from) = (fill / BLOCK, fill % BLOCK);
+                let mut room = fill < BUFFER;
+                if room && page == b.buf.len() {
+                    match frame() {
+                        Ok(f) => b.buf.push(f),
+                        Err(_) if b.behind > 0 => room = false,
+                        Err(e) if done == 0 => return Err(e),
+                        Err(_) => return Ok(done),
+                    }
+                }
+                if room {
+                    let n = (BLOCK - from).min(data.len() - done);
+                    b.buf[page].bytes()[from..from + n].copy_from_slice(&data[done..done + n]);
+                    b.size += n as u64;
+                    done += n;
+                }
+                (room || fill >= BUFFER).then(|| b.fill() >= BUFFER)
+            };
+            let r = match full {
+                Some(false) => Ok(()),
+                Some(true) => self.flush().await,
+                None => self.drained(0).await,
+            };
+            if let Err(e) = r {
+                // Принятое в буфер не потеряно: следующий вызов повторит
+                // запись на диск или вернёт ошибку.
+                return if done == 0 { Err(e) } else { Ok(done) };
+            }
+        }
+        Ok(done)
+    }
+
+    /// Занимает место под запись сразу: Bun и Node не сообщают программе об
+    /// ошибке `close`, поэтому ENOSPC должна вернуть сама запись.
+    fn room(&self, at: Option<u64>, len: usize) -> Result<(), i64> {
+        let mut b = self.body.lock();
+        if b.end.is_some() || at.is_some_and(|a| a != b.size) {
+            return Err(EPERM);
+        }
+        let size = b.size.checked_add(len as u64).ok_or(EFBIG)?;
+        let need = data_blocks(size) + sum_blocks(size);
+        if need <= b.draft.blocks() {
+            return Ok(());
+        }
+        // С запасом, чтобы файлы, которые пишутся рядом, не чередовались по
+        // блоку; лишнее вернёт `finish`.
+        let step = (BUFFER / BLOCK) as u64;
+        self.reserve(&mut b, need.next_multiple_of(step))
+            .or_else(|_| self.reserve(&mut b, need))
+    }
+
+    /// Занимает место до `blocks` блоков файла.
+    fn reserve(&self, b: &mut Body, blocks: u64) -> Result<(), i64> {
+        let more = blocks.saturating_sub(b.draft.blocks());
+        if more == 0 {
+            return Ok(());
+        }
+        with(|s| {
+            let u = s.usage(&self.path)?;
+            if u.blocks + more > u.max_blocks {
+                return Err(ENOSPC);
+            }
+            if s.store.extend(&mut b.draft, more).is_err() {
+                // Место удалённых файлов могло ждать последнего читателя.
+                s.store.reap();
+                s.store.extend(&mut b.draft, more).map_err(errno)?;
+            }
+            s.usage(&self.path)?.blocks += more;
+            Ok(())
+        })?
+    }
+
+    /// Отдаёт буфер диску: пишет отдельная задача, а программа готовит
+    /// следующий, — сетевой диск с задержкой в миллисекунды иначе принимал бы
+    /// по одной порции за ответ. Ошибка диска достанется следующей записи
+    /// или закрытию.
+    async fn flush(self: &Arc<Self>) -> Result<(), i64> {
+        let most = behind_max();
+        let allowed = if BEHIND.load(Ordering::Relaxed) >= most {
+            0
+        } else {
+            most / 4 - 1
+        };
+        self.drained(allowed).await?;
+        let items = {
+            let mut guard = self.body.lock();
+            let b = &mut *guard;
+            let fill = b.fill();
+            let pages = fill.div_ceil(BLOCK);
+            let first = b.flushed;
+            self.reserve(b, first + pages as u64)?;
+            if !crate::memory::try_grow(&mut b.sums, BUFFER / CHUNK) {
+                return Err(EFBIG);
+            }
+            let mut places = Vec::with_capacity(pages);
+            for i in 0..pages as u64 {
+                let place = wsos_files::locate(b.draft.extents(), first + i);
+                places.push(place.ok_or(EIO)?.0);
+            }
+            if !fill.is_multiple_of(BLOCK) {
+                b.buf[pages - 1].bytes()[fill % BLOCK..].fill(0);
+            }
+            for (i, pages) in b.buf[..pages].chunks(PAGES).enumerate() {
+                let len = (fill - i * CHUNK).min(CHUNK);
+                let parts = pages
+                    .iter()
+                    .enumerate()
+                    .map(|(k, f)| &f.data()[..(len - k * BLOCK).min(BLOCK)]);
+                b.sums.push(hash_pages(0, len, parts));
+            }
+            b.flushed += pages as u64;
+            b.behind += 1;
+            let frames = core::mem::take(&mut b.buf);
+            places.into_iter().zip(frames).collect()
+        };
+        BEHIND.fetch_add(1, Ordering::Relaxed);
+        crate::executor::spawn(write_behind(self.clone(), items));
+        Ok(())
+    }
+
+    /// Ждёт, пока на диск пишется не больше `left` порций. Ошибка — если
+    /// какая-то не записалась: такой файл уже не дописать.
+    async fn drained(&self, left: usize) -> Result<(), i64> {
+        poll_fn(|cx| {
+            let mut b = self.body.lock();
+            if b.behind > left {
+                if !b.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                    b.waiters.push(cx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+            Poll::Ready(b.failed.map_or(Ok(()), Err))
+        })
+        .await
+    }
+
+    /// Дописан: имя появляется в каталоге, файл с этого момента неизменяем.
+    /// Ждёт фиксации. Зовётся отдельной задачей: ожидание не обрывается.
+    pub async fn finish(self: &Arc<Self>) -> Result<Arc<File>, i64> {
+        let _turn = self.turn.lock().await;
+        let ended = self.body.lock().end.clone();
+        if let Some(r) = ended {
+            return r;
+        }
+        let r = self.complete().await;
+        if let Err(e) = r {
+            log!("files", "{}: not saved: error {e}", self.path);
+            // Место освобождается, когда в него уже никто не пишет.
+            let _ = self.drained(0).await;
+            self.abandon();
+        }
+        {
+            let mut b = self.body.lock();
+            b.end = Some(r.clone());
+            b.buf = Vec::new();
+            b.sums = Vec::new();
+        }
+        let file = r?;
+        commit().await?;
+        Ok(file)
+    }
+
+    async fn complete(self: &Arc<Self>) -> Result<Arc<File>, i64> {
+        let (size, left) = {
+            let b = self.body.lock();
+            if let Some(e) = b.broken {
+                return Err(e);
+            }
+            // Хвост прежнего файла должен был остаться, а его уже нет.
+            if !b.cut && self.old.is_some_and(|old| old > b.size) {
+                return Err(EPERM);
+            }
+            (b.size, b.flushed < data_blocks(b.size))
+        };
+        if left {
+            self.flush().await?;
+        }
+        let (mut table, sums) = {
+            let mut b = self.body.lock();
+            if !crate::memory::heap_allows(b.sums.len() as u64 * 16) {
+                return Err(ENOMEM);
+            }
+            self.reserve(&mut b, data_blocks(size) + sum_blocks(size))?;
+            sum_table(&b.sums)
+        };
+        let mut items = Vec::new();
+        {
+            let b = self.body.lock();
+            for (i, page) in blocks_of(data_blocks(size), &mut table) {
+                let (at, _) = wsos_files::locate(b.draft.extents(), i).ok_or(EIO)?;
+                items.push((at, page));
+            }
+        }
+        io(Op::Write, &mut items).await.map_err(errno)?;
+        self.drained(0).await?;
+        let mut b = self.body.lock();
+        let mtime = b.mtime.unwrap_or_else(crate::fs::now_ns);
+        with(|s| {
+            let file = File {
+                id: self.id,
+                size,
+                mtime,
+                sums,
+                extents: Vec::new(),
+            };
+            let replaced = s.file_blocks(&self.path).filter(|_| self.replace);
+            if replaced.is_none() {
+                s.name_fits(&self.path)?;
+            }
+            let (held, used) = (b.draft.blocks(), file.blocks());
+            let file = s
+                .store
+                .finish(&mut b.draft, &self.path, file, self.replace)
+                .map_err(refusal)?;
+            if let Some(blocks) = replaced {
+                s.dropped(&self.path, blocks);
+            }
+            let u = s.usage(&self.path)?;
+            u.names += 1;
+            u.blocks = u.blocks.saturating_sub(held - used);
+            u.drafts = u.drafts.saturating_sub(1);
+            Ok(file)
+        })?
+    }
+
+    /// Бросает недописанное: место свободно.
+    fn abandon(&self) {
+        let draft = core::mem::take(&mut self.body.lock().draft);
+        let _ = with(|s| {
+            let blocks = draft.blocks();
+            s.store.abandon(draft);
+            if let Ok(u) = s.usage(&self.path) {
+                u.blocks = u.blocks.saturating_sub(blocks);
+                u.drafts = u.drafts.saturating_sub(1);
+            }
+        });
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.ended() {
+            return;
+        }
+        let (size, untouched) = (self.size(), self.untouched());
+        self.abandon();
+        if untouched {
+            return;
+        }
+        metrics::FILES_UNFINISHED.inc();
+        log!(
+            "files",
+            "{}: {size} bytes dropped: the file was not closed",
+            self.path
+        );
+    }
+}

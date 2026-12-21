@@ -1,0 +1,28 @@
+# Принятые записи баз уязвимостей (tools/audit.py): ID, пакет и почему запись
+# не касается образа. Пересматривать при обновлении пакета; новая запись того
+# же пакета не принимается сама — только перечисленные ID.
+#
+# Прежние (heapless 0.8.0 через picoserve,
+# bincode 1.3.3 через mbrman) убраны 17 декабря 2026: этих версий в
+# Cargo.lock больше нет (аудит 2026-12-17, P2-M5).
+
+# Ступени загрузчика (vendor/bootloader/uefi, bios/stage-4) — до передачи
+# управления ядру, на одном процессоре. heapless 0.7.17 там через
+# serde-json-core 0.5.0: из него берётся только String для текста ошибки
+# разбора boot.json, который кладёт наша сборка; ни одного из названных типов
+# и вызовов в загрузчике нет. Записи прежде не были видны: их файлы блокировки
+# не проверялись (аудит 2026-12-21, И-2).
+RUSTSEC-2023-0089 atomic-polyfill пакет без поддержки; на x86-64 — обёртка над core::sync::atomic
+RUSTSEC-2026-0574 heapless FindMutView::pop: не используется
+RUSTSEC-2026-0575 heapless Spsc::peek: не используется
+RUSTSEC-2026-0576 heapless IndexMap::truncate: не используется
+RUSTSEC-2026-0577 heapless паника в Drop: не используется
+RUSTSEC-2026-0578 heapless SortedLinkedList::zeroize: не используется
+RUSTSEC-2026-0579 heapless Deque из TryFrom: не используется
+RUSTSEC-2026-0580 heapless стек Трейбера (пулы): не используется
+RUSTSEC-2026-0581 heapless Deque::make_contiguous: не используется
+RUSTSEC-2026-0582 heapless IndexMap::insert: не используется
+# Загрузчик читает у ядра только заголовки программы; ядро — из подписанного
+# или собранного нами образа.
+GHSA-9cc5-2pq7-hfj8 xmas-elf HashTable: не используется
+RUSTSEC-2025-0018 xmas-elf HashTable: не используется

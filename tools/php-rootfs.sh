@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Собирает rootfs с PHP: /bin/php, расширения, библиотеки Alpine
+# (musl), корневые сертификаты, часовые пояса; userland/php/php.ini — в
+# /etc/php84, check.php — в /app. Основа — tools/bun-rootfs.sh без самого Bun.
+# Печатает путь к каталогу; код 3, если PHP нет (tools/fetch-php.sh).
+#   ROOTFS    каталог, по умолчанию ~/.cache/wsos/rootfs-php (пересоздаётся)
+#   WITH_BUN=1     оставить и Bun со скриптами userland/js
+#   PHP_APP="КАТАЛОГ …"  сайты, которые войдут в образ как /app/ИМЯ
+#   TLS_BIN   терминатор TLS — как у tools/bun-rootfs.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+php=$cache/dl-php/root
+[[ -x $php/usr/bin/php84 ]] || { echo "нет $php/usr/bin/php84 (tools/fetch-php.sh)" >&2; exit 3; }
+rootfs=$(LIBC=musl ROOTFS=${ROOTFS:-$cache/rootfs-php} tools/bun-rootfs.sh)
+if [[ ${WITH_BUN:-0} != 1 ]]; then
+    rm -f "$rootfs/bin/bun" "$rootfs"/app/*.js
+fi
+mkdir -p "$rootfs/usr/lib" "$rootfs/usr/share" "$rootfs/etc/ssl"
+cp -a "$php/usr/lib/." "$rootfs/usr/lib/"
+[[ ! -d $php/lib ]] || cp -a "$php/lib/." "$rootfs/lib/"
+cp -a "$php/usr/share/icu" "$rootfs/usr/share/"
+cp -a "$php/etc/ssl/certs" "$php/etc/ssl/cert.pem" "$php/etc/ssl/openssl.cnf" "$rootfs/etc/ssl/"
+cp -a "$php/etc/php84" "$rootfs/etc/"
+cp userland/php/php.ini "$rootfs/etc/php84/php.ini"
+cp "$php/usr/bin/php84" "$rootfs/bin/php"
+cp userland/php/check.php userland/php/mariadb-seed.php "$rootfs/app/"
+for app in ${PHP_APP:-}; do cp -a "$app" "$rootfs/app/$(basename "$app")"; done
+echo "$rootfs"

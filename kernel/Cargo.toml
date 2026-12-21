@@ -1,0 +1,210 @@
+[package]
+name = "wsos-kernel"
+description = "Ядро WS-OS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wsos-kernel"
+test = false
+bench = false
+
+[features]
+# Драйверы и платформы. Каждый драйвер —
+# фича `drv-*`; без неё его код в ядро не попадает (вместо модуля —
+# заглушка `src/off/` или вариант адаптера под `cfg`), а найденное
+# устройство без драйвера отмечает `src/drivers.rs`. Платформа — набор
+# драйверов `platform-*`, его выбирает `PLATFORM=` в `tools/build.sh`.
+# Новый драйвер: фича здесь, в `all-drivers` и нужных платформах, строка в
+# `src/drivers.rs`, сборки в `tools/check-drivers.sh`.
+default = ["all-drivers"]
+all-drivers = ["drv-virtio-net", "drv-ena", "drv-gve", "drv-e1000", "drv-netvsc", "drv-itco", "drv-virtio-disk", "drv-nvme", "drv-ahci", "drv-storvsc", "drv-fbcon"]
+# Сеть: virtio-net (QEMU, Hetzner Cloud, VirtualBox) и ENA (AWS Nitro).
+drv-virtio-net = []
+drv-ena = []
+# Intel e1000, e1000e (82574), igb (82576, I210, I211, I350).
+drv-e1000 = []
+# Аппаратный сторож iTCO (ICH9/ICH10: q35 в QEMU и Proxmox).
+drv-itco = []
+drv-gve = ["dep:wsos-gve"]
+# Сеть Hyper-V и Azure (на шине VMBus).
+drv-netvsc = ["vmbus"]
+# Диски: virtio-blk и virtio-scsi (QEMU, Hetzner Cloud), NVMe (AWS,
+# выделенные серверы), AHCI (диск сайта в QEMU и VirtualBox).
+drv-virtio-disk = []
+drv-nvme = []
+drv-ahci = []
+# Диски Hyper-V и Azure (SCSI на шине VMBus).
+drv-storvsc = ["vmbus"]
+# Шина VMBus; включают её драйверы.
+vmbus = ["dep:wsos-hyperv"]
+# Консоль на экране (фреймбуфер загрузчика): VNC-консоль облака, монитор.
+drv-fbcon = []
+platform-qemu = ["all-drivers"]
+platform-hetzner = ["drv-virtio-net", "drv-virtio-disk", "drv-fbcon"]
+platform-aws = ["drv-ena", "drv-nvme"]
+platform-gce = ["drv-gve", "drv-nvme"]
+platform-azure = ["drv-netvsc", "drv-storvsc", "drv-fbcon"]
+# Завершать QEMU через isa-debug-exit (порт 0xF4) вместо остановки CPU.
+qemu-exit = []
+# The shared kernel still compiles the network stack in the diagnostic image.
+gve-probe = ["dep:wsos-gve", "drv-virtio-net"]
+gve-msix = ["drv-gve"]
+gve-rss = ["drv-gve"]
+gve-ap = ["gve-rss", "gve-msix"]
+gve-reset-test = ["drv-gve"]
+# Чтение и запись диска Hyper-V при загрузке, прерывание шины и отключение от
+# неё (tools/test-openvmm.sh с STORVSC=1). Портит диск на 64 МиБ.
+storvsc-test = ["drv-storvsc"]
+nvme-test = ["qemu-exit", "drv-nvme"]
+nvme-irq-test = ["drv-nvme"]
+nvme-hardware-irq-test = ["nvme-irq-test"]
+nvme-timeout-test = ["drv-nvme"]
+# Намеренно вызвать page fault после инициализации (проверка этапа 1).
+fault-test = []
+# Page fault под локом лога, посреди его вывода: отчёт о сбое и сброс не ждут
+# лога (serial::flush_fatal, tools/test-crash-log.sh).
+log-fault-test = []
+# Запись в код ядра по адресу в отображении физической памяти: ожидается
+# отказ страницы (memory::protect_kernel_image, tools/test-boot.sh).
+wp-test = []
+# Запись в защитную страницу под стеком ядра CPU 1: ожидается отказ страницы
+# по этому адресу (memory::map_stack, tools/test-boot.sh с SMP=2).
+guard-test = []
+# Выделение памяти в обработчике прерывания: отладочная проверка кучи должна
+# написать предупреждение (interrupts::heap_in_irq, tools/test-boot.sh).
+heap-irq-test = []
+# Куча занята до отказа, свободный блок — только в списке класса размера:
+# выделение должно его получить (memory::reclaim, tools/test-boot.sh).
+heap-reclaim-test = []
+# Счётчики цены кучи, кадров и вывода потоков (memprof.rs, строки memprof_*
+# в `metrics`).
+mem-profile = []
+# Блоки по 2 МиБ в памяти программ (kernel/src/user/huge.rs). Выключены:
+# Bun и MariaDB они не ускорили.
+huge-pages = []
+# Дробит свободную память перед чтением выпуска со своего диска: выпуск
+# больше 6 МиБ должен загрузиться из разрозненных кадров (tools/test-slots.sh,
+# SLOTS_FRAGMENTED=1).
+frag-test = []
+# Паника ядра после инициализации: проверка перезагрузки (tools/test-hostile.sh).
+panic-test = []
+# Сбой внутри драйвера диска, посреди записи: отчёт пишется после сброса
+# устройства (tools/test-crash-busy.sh). С -nmi-test — по NMI, как при сбое
+# другого ядра.
+disk-panic-test = []
+disk-panic-nmi-test = ["disk-panic-test"]
+# Паника на раннем этапе — после метки в области отчёта, до тома: счётчик
+# ранних сбоев и пауза (tools/test-early-crash.sh).
+early-panic-test = []
+# Задача исполнителя крутится без уступки (с выключенными прерываниями —
+# watchdog-test-irqoff): сторож CPU 0 сбрасывает машину (tools/test-hostile.sh).
+watchdog-test = []
+# Паника на другом ядре после запуска программы: отчёт о сбое пишет CPU 0 по
+# NMI (tools/test-volume.sh).
+ap-panic-test = []
+# То же, пока CPU 0 держит лок лога (tools/test-crash-ap.sh).
+ap-panic-log-test = ["ap-panic-test"]
+watchdog-test-irqoff = []
+# Исполнитель зависает с выключенными прерываниями на одном ядре: машину
+# сбрасывает iTCO (tools/test-itco.sh).
+itco-test = ["drv-itco"]
+# Ошибка чтения посреди больших файлов сайта (проверка обрыва ответа, этап 6+).
+disk-fault-test = []
+# Отмена запросов к диску: молчащий virtio и порт AHCI, чья команда уже
+# завершилась (blk/cancel_test.rs, tools/test-disk-cancel.sh). Пишет на диск.
+disk-cancel-test = ["drv-ahci", "drv-virtio-disk"]
+# Встроить программу пользователя и запустить её при старте: путь к ELF —
+# переменная WSOS_USER_INIT, имя — WSOS_USER_INIT_NAME (tools/test-user.sh).
+user-init = []
+# После каждого вызова, меняющего память, сверять таблицы страниц со списком
+# областей (user/vm_audit.rs, tools/test-sysfuzz.sh). Только для тестов.
+vm-audit = []
+# Не запускать остальные ядра процессора (сравнение с одним ядром на сервере).
+single-cpu = []
+# Проба выпуска — 20 с вместо 5 минут (tools/test-swap.sh: откат нездоровой
+# пробы без перезагрузки).
+short-trial = []
+# Паузы между записями ключа хранилища и диска выпусков: в них обрывает
+# питание tools/test-sealing.sh.
+seal-cut-test = []
+
+[dependencies]
+wsos-gve = { path = "../gve", optional = true }
+wsos-hyperv = { path = "../hyperv", optional = true }
+bootloader_api = "=0.11.17"
+x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
+linked_list_allocator = "=0.10.6"
+virtio-drivers = { version = "=0.13.0", default-features = false, features = ["alloc"] }
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    # IPv6 (`net/mod.rs`): NDP, SLAAC, отчёты MLD о своих группах — без них
+    # коммутатор с MLD snooping не передаёт запросы NDP.
+    "proto-ipv6",
+    "proto-ipv6-slaac",
+    "multicast",
+    # 127.0.0.1, ::1, link-local, основной IPv4, адрес IPv6 (статический и
+    # из SLAAC) и до 4 дополнительных на семейство (`wsos_manifest::MAX_EXTRA`).
+    "iface-max-addr-count-16",
+    "iface-max-prefix-count-2",
+    "iface-max-route-count-4",
+    # Соседи частной сети без шлюза: при восьми записях девятый вытеснял
+    # первого, и соединения вставали на время запроса ARP.
+    "iface-neighbor-cache-count-64",
+    "iface-max-multicast-group-count-16",
+    "socket-tcp",
+    # Разрывов в потоке, которые помнит приёмник TCP: с 4 по умолчанию после
+    # серии потерь пропадали и дошедшие пакеты.
+    "assembler-max-segment-count-32",
+    # Контроль перегрузки CUBIC, целочисленный (vendor/README.md);
+    # `WSOS_TCP_CC=reno` или `none` при сборке — Reno или без контроля. Без
+    # него сервер шлёт всё окно разом, и сеть EC2 режет пакеты сверх предела
+    # машины.
+    "socket-tcp-cubic",
+    "socket-tcp-reno",
+    "async",
+    "socket-raw",
+    "socket-dhcpv4",
+    "socket-udp",
+    "segmentation-offload",
+] }
+picoserve = { version = "=0.21.0", features = ["alloc"] }
+wsos-web = { path = "../web" }
+wsos-fat = { path = "../fat" }
+wsos-elf = { path = "../elf" }
+wsos-vmarea = { path = "../vmarea" }
+wsos-runq = { path = "../runq" }
+wsos-tmpfs = { path = "../tmpfs" }
+wsos-sigframe = { path = "../sigframe" }
+wsos-http1 = { path = "../http1" }
+wsos-control = { path = "../control" }
+wsos-gateway = { path = "../gateway" }
+wsos-ena = { path = "../ena" }
+wsos-manifest = { path = "../manifest" }
+wsos-approval = { path = "../approval" }
+wsos-tar = { path = "../tar" }
+wsos-clock = { path = "../clock" }
+wsos-logrec = { path = "../logrec" }
+wsos-files = { path = "../files" }
+wsos-store = { path = "../store" }
+wsos-vault = { path = "../vault" }
+# Запечатывание ключа хранилища (kernel/src/vaultkey.rs).
+wsos-tpm = { path = "../tpm" }
+# Граница с процессом SSH (`sshd`, встроен в ядро сборкой build.rs).
+wsos-sshmon = { path = "../sshmon" }
+# Ожидание нескольких футур в одной задаче (SSH: соединение, запросы, консоль).
+embassy-futures = { version = "=0.1.2", default-features = false }
+# Генератор на ChaCha20 со стиранием ключа (kernel/src/rng.rs).
+# `zeroize` стирает и состояние шифра на стеке: в нём прежний ключ.
+chacha20 = { version = "=0.9.1", default-features = false, features = ["zeroize"] }
+# Защищённый журнал (kernel/src/audit.rs): цепочка HMAC-SHA256. Та же версия,
+# что в крейте vault.
+sha2 = { version = "=0.11.3", default-features = false }
+# Флаги возможностей virtio-scsi (kernel/src/blk/virtio/scsi.rs): тот же трейт, что у
+# virtio-drivers.
+bitflags = { version = "=2.13.2", default-features = false }
+# Те же трейты, что в сигнатурах Transport из virtio-drivers.
+zerocopy = { version = "0.8", default-features = false }

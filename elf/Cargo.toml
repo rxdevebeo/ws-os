@@ -1,0 +1,14 @@
+[package]
+name = "wsos-elf"
+description = "Разбор заголовков ELF64 для загрузчика WS-OS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Проверка загрузчика на произвольных байтах для фаззера (`elf/fuzz`).
+check = []
+
+# Тесты проверяют `check::run` на испорченных файлах.
+[dev-dependencies]
+wsos-elf = { path = ".", features = ["check"] }

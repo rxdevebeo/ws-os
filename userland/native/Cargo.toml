@@ -1,0 +1,21 @@
+[package]
+name = "wsos-native-demo"
+description = "Проверка профиля native: axum и SQLite в одном статическом файле (musl)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["fs", "net", "rt-multi-thread", "signal", "time"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace]

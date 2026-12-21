@@ -1,0 +1,27 @@
+# Caddy на WS-OS (tools/test-go.sh): статика с gzip, обратный прокси к
+# мониторингу NATS и к публикатору на Bun. Без ACME и API управления: TLS —
+# у ядра, настройки — в образе.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+:{$PORT} {
+	# Наружу — только сводки сервера и JetStream: остальной мониторинг NATS
+	# (соединения, подписки клиентов) без входа не открывается (аудит
+	# 2026-12-17, P2-L5).
+	@nats path /nats/varz /nats/jsz
+	handle @nats {
+		uri strip_prefix /nats
+		reverse_proxy 127.0.0.1:8222
+	}
+	handle /api/* {
+		reverse_proxy 127.0.0.1:3100
+	}
+	handle {
+		root * /app/www
+		encode gzip
+		file_server
+	}
+}

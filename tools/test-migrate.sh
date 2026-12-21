@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# Снимок тома перед миграцией и откат данных (О9,
+# kernel/src/migrate.rs) в QEMU: Bun за входной точкой,
+# instances = 2, том /data, задание before пишет схему в /data/schema.
+# Версия приложения отвечает 500, если схема не её: так видно, что старый
+# код на новой схеме не работает.
+#   - совместимая подмена на ходу: снимок migrate-<SHA> перед заданием,
+#     подтверждение выпуска его удаляет;
+#   - задание ничего не записало: снимка нет, выкатка так и говорит;
+#   - ломающая миграция без флага: старые отвечают 500 недолго, затем запросы
+#     ждут новых; вывод задания — в выводе выкатки;
+#   - программа мигрирует сама при запуске: экземпляры стартуют по одному;
+#   - монопольная подмена (--exclusive), задание падает посреди миграции:
+#     под нагрузкой ни одной ошибки, схема — как до выпуска, работает
+#     прежний;
+#   - монопольная подмена, задание прошло: под нагрузкой ни одной ошибки
+#     (старые остановлены до миграции, запросы ждали);
+#   - release rollback этой пробы без --data — отказ; --data без имени —
+#     что потеряется; с именем снимка — код и данные назад без перезагрузки;
+#   - совместимая подмена с падающим заданием: подсказка volume restore, и
+#     она возвращает схему;
+#   - пробная загрузка выпуска с mode = "exclusive" и data_format 2:
+#     повторная загрузка снимок не переснимает; release cancel — данные и
+#     data_format к снимку, после перезагрузки прежний выпуск (data_format
+#     1) запускается;
+#   - монопольная подмена, выпуск отвечает 500: доля ошибок выше порога, но
+#     не откат (он вернул бы том к снимку), а удержание пробы; решает
+#     владелец (аудит 2026-12-17, P2-H1);
+#   - пробная загрузка с монопольной миграцией не подтверждена за две
+#     загрузки (QEMU убит): прежний слот, том до программ — к снимку
+#     миграции (P2-M1).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
+[[ -x $BUN ]] || { echo "skip migrate: нет $BUN"; exit 0; }
+rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+source tools/env.sh
+source tools/qemu-server.sh
+
+work=out/test-migrate
+keys=$work/ssh
+secrets=$work/secrets
+rm -rf "$work" out/test-migrate.log.boot*
+mkdir -p "$keys" "$secrets/release" "$secrets/audit"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
+cp "$keys/client.pub" "$keys/authorized_keys"
+export WSOS_SSH_DIR=$keys
+python3 -c 'import secrets; print(secrets.token_hex(32))' >"$secrets/audit/key"
+ssh-keygen -q -t ed25519 -N "" -C release -f "$work/release"
+cp "$work/release.pub" "$secrets/release/ed25519.pub"
+truncate -s 160M "$work/data.img"
+truncate -s 400M "$work/releases.img"
+
+# app ВЕРСИЯ СХЕМА МИГРАЦИЯ → каталог. Миграция: ok — записать схему;
+# fail — записать «half» и упасть; none — только прочитать.
+app() {
+    local d=$work/app-$1
+    mkdir -p "$d"
+    cat >"$d/live.js" <<EOF
+import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
+const VERSION = "$1", SCHEMA = "$2";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const schema = () => { try { return readFileSync("/data/schema", "utf8"); } catch { return "none"; } };
+// Миграция при запуске: два экземпляра разом — гонка.
+if (existsSync("/data/lock")) writeFileSync("/data/race", VERSION);
+writeFileSync("/data/lock", VERSION);
+await sleep(1000);
+rmSync("/data/lock", { force: true });
+Bun.serve({
+  port: Number(process.env.PORT ?? 3000),
+  async fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname === "/race") return new Response(existsSync("/data/race") ? "race" : "one by one");
+    if (u.pathname === "/schema") return new Response(schema());
+    if (schema() !== SCHEMA) return new Response(VERSION + " on schema " + schema(), { status: 500 });
+    if (VERSION.startsWith("bad")) return new Response(VERSION, { status: 500 });
+    if (u.pathname === "/work") {
+      await sleep(Number(u.searchParams.get("ms") ?? 1000));
+      return new Response(VERSION + " work");
+    }
+    return new Response(VERSION);
+  },
+});
+EOF
+    cat >"$d/migrate.js" <<EOF
+import { readFileSync, writeFileSync } from "fs";
+if ("$3" === "none") { console.log("schema", readFileSync("/data/schema", "utf8"), "is up to date"); process.exit(0); }
+console.log("migrating to schema $2");
+if ("$3" === "fail") { writeFileSync("/data/schema", "half"); console.log("migration failed"); process.exit(3); }
+await new Promise((r) => setTimeout(r, 2000));
+writeFileSync("/data/schema", "$2");
+EOF
+    echo "$d"
+}
+manifest() { # manifest ФАЙЛ DATA_FORMAT [ЛИШНЕЕ У ЗАДАНИЯ]
+    cat >"$1" <<EOF
+volume = true
+audit = true
+data_format = $2
+gateway_rate_per_ip = 1000000
+gateway_burst_per_ip = 2000000
+gateway_conns_per_ip = 64
+
+[program.app]
+command = ["/bin/bun", "/app/live.js"]
+profile = "bun"
+port = 3000
+instances = 2
+stop_timeout_s = 15
+
+[job.migrate]
+command = ["/bin/bun", "/app/migrate.js"]
+profile = "bun"
+before = "app"
+${3:-}
+EOF
+}
+manifest "$work/m.toml" 1
+manifest "$work/mx.toml" 2 'mode = "exclusive"'
+{ read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$(app v1 1 ok)")
+
+export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=900 APP_PORT=3000 \
+    DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+app_url=http://127.0.0.1:$((HOST_PORT + 2))
+ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+    -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client")
+console() { timeout 300 ssh "${ssh_opts[@]}" wsos@127.0.0.1 "$@"; }
+slow=1
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=8
+wait_log() {
+    for ((i = 0; i < $2 * slow; i++)); do
+        grep -aq "$1" "$log" && return 0
+        sleep 1
+    done
+    return 1
+}
+deploy() { # deploy ВЕРСИЯ СХЕМА МИГРАЦИЯ [ключи wsos deploy]
+    local v=$1 s=$2 mig=$3
+    shift 3
+    WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_INSECURE=1 WSOS_RELEASE_KEY=$work/release \
+        tools/wsos deploy wsos@127.0.0.1 --untested --manifest "${MANIFEST_V:-$work/m.toml}" --base "$base" --app "$(app "$v" "$s" "$mig")" "$@" 2>&1
+}
+get() { curl --silent --fail --max-time 10 "$app_url$1"; }
+up() {
+    for ((i = 0; i < 120 * slow; i++)); do
+        get / >/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+boot() {
+    if [[ -n ${qemu:-} ]]; then
+        kill $qemu 2>/dev/null || true
+        wait $qemu 2>/dev/null || true
+        cp "$log" "$log.boot$n"
+    fi
+    n=$((${n:-0} + 1))
+    start_server migrate
+    up
+}
+# Перезагрузка: QEMU в тестах выходит при сбросе машины — дождаться выхода
+# и загрузить снова с теми же дисками.
+reboot_wait() { # reboot_wait [КОМАНДА КОНСОЛИ...]
+    console "${@:-reboot}" </dev/null >/dev/null || true
+    for ((i = 0; i < 60 * slow; i++)); do
+        kill -0 $qemu 2>/dev/null || break
+        sleep 1
+    done
+    boot
+}
+
+# Нагрузка во время команды: 8 потоков коротких запросов и 4 медленных
+# (/work 3 с), начатых до команды. Печатает коды и версии ответов.
+under_load() { # under_load КОМАНДА...
+    python3 -I - "$app_url" "$@" <<'EOF'
+import collections, subprocess, sys, threading, time, urllib.request, urllib.error
+app, cmd = sys.argv[1], sys.argv[2:]
+codes, versions, slow = collections.Counter(), collections.Counter(), collections.Counter()
+stop = threading.Event()
+def get(path):
+    try:
+        with urllib.request.urlopen(app + path, timeout=60) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+    except Exception as e:
+        return type(e).__name__, ""
+def short():
+    while not stop.is_set():
+        code, body = get("/")
+        codes[code] += 1
+        versions[body] += 1
+def slow_one(n):
+    code, body = get(f"/work?ms=3000&n={n}")
+    slow[f"{code} {body}"] += 1
+threads = [threading.Thread(target=short) for _ in range(8)]
+for t in threads: t.start()
+time.sleep(1)
+slows = [threading.Thread(target=slow_one, args=(n,)) for n in range(4)]
+for t in slows: t.start()
+time.sleep(0.3)
+started = time.time()
+out = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+took = time.time() - started
+time.sleep(1)
+stop.set()
+for t in threads + slows: t.join()
+print(out.stdout + out.stderr)
+print(f"RESULT rc {out.returncode} took {took:.1f} s short {dict(codes)} versions {dict(versions)} slow {dict(slow)}")
+EOF
+}
+snapshots() { console volume snapshots </dev/null; }
+
+boot || fail "v1 не поднялся"
+[[ $(get /) == v1 && $(get /schema) == 1 ]] || fail "v1: $(get / || true) $(get /schema || true)"
+[[ $(get /race) == "one by one" ]] || fail "экземпляры образа мигрировали разом"
+echo "ok   образ: v1, схема 1, экземпляры стартовали по одному"
+
+# --- Совместимая подмена: снимок перед миграцией, подтверждение его удаляет.
+out=$(deploy v2 1 ok --live) || fail "v2: $out"
+v2_out=$out
+[[ $(get /) == v2 ]] || fail "v2 не отвечает: $(get / || true)"
+grep -q "^migrate-" <<<"$(snapshots)" || fail "нет снимка перед миграцией: $(snapshots)"
+grep -q "migration snapshot migrate-.* (compatible mode)" <<<"$(console release </dev/null)" ||
+    fail "release не показывает снимок миграции: $(console release </dev/null)"
+out=$(console release confirm </dev/null) || fail "release confirm: $out"
+wait_log "migrate: snapshot migrate-.* dropped: the release is confirmed" 30 || fail "снимок не удалён подтверждением"
+grep -q "^migrate-" <<<"$(snapshots)" && fail "снимок остался после подтверждения: $(snapshots)"
+[[ $(get /race) == "one by one" ]] || fail "новые экземпляры мигрировали разом"
+grep -q "^job migrate| migrating to schema 1$" <<<"$v2_out" || fail "в выводе выкатки нет строк задания: $v2_out"
+echo "ok   совместимая подмена: снимок перед заданием, удалён подтверждением; вывод задания — в выводе выкатки"
+
+# --- Нечего применять: снимок не держится.
+out=$(deploy v2 1 none --live) || fail "v2 none: $out"
+grep -q "the migration changed nothing in /data" <<<"$out" || fail "пустая миграция: $out"
+grep -q "^job migrate| schema 1 is up to date$" <<<"$out" || fail "пустая миграция: вывод: $out"
+grep -q "^migrate-" <<<"$(snapshots)" && fail "пустая миграция: снимок остался: $(snapshots)"
+console release confirm </dev/null >/dev/null || fail "release confirm"
+echo "ok   задание ничего не записало: снимка нет"
+
+export work keys base HOST_PORT
+export -f deploy app
+out=$(under_load bash -c 'deploy v8 8 ok --live')
+grep -q "answered with errors during the migration: requests waited [0-9]* ms" <<<"$out" || fail "ломающая без флага: $out"
+res=$(grep '^RESULT' <<<"$out")
+grep -q "'v8'" <<<"$res" || fail "ломающая без флага: v8 не отвечала: $res"
+read -r good bad < <(python3 -I -c 'import ast,re,sys
+c=ast.literal_eval(re.search(r"short (\{.*?\})", sys.argv[1])[1]); print(c.get(200,0), sum(c.values())-c.get(200,0))' "$res")
+((bad < good)) || fail "ломающая без флага: ошибок $bad, ответов $good: $res"
+grep -aq "the migration breaks the running release, requests wait" "$log" || fail "ломающая без флага: нет строки в логе"
+snap=$(grep -o '^migrate-[0-9a-f]*' <<<"$(snapshots)")
+out=$(console release rollback --data "$snap" </dev/null) || fail "ломающая без флага, rollback --data: $out"
+[[ $(get /schema) == 1 && $(get /) == v2 ]] || fail "ломающая без флага, после отката: $(get /schema || true) $(get / || true)"
+echo "ok   ломающая миграция без флага: ошибок $bad из $((good + bad)), дальше запросы ждали: ${res#RESULT }"
+
+# --- Монопольная, задание падает посреди миграции.
+out=$(under_load bash -c 'deploy v3 2 fail --live --exclusive')
+grep -q "/data is back to the snapshot before the migration; the running release serves again" <<<"$out" ||
+    fail "exclusive fail: $out"
+res=$(grep '^RESULT' <<<"$out")
+grep -Eq "short \{200: [0-9]+\}" <<<"$res" || fail "exclusive fail: не все ответы 200: $res"
+grep -q "slow {'200 v2 work': 4}" <<<"$res" || fail "exclusive fail: начатые запросы не дошли: $res"
+[[ $(get /schema) == 1 && $(get /) == v2 ]] || fail "после неудачи: схема $(get /schema || true), ответ $(get / || true)"
+grep -q "trial" <<<"$(console release </dev/null)" && fail "неудачный выпуск остался на пробе"
+echo "ok   монопольная, задание упало: схема 1, работает v2: ${res#RESULT }"
+
+# --- Монопольная, задание прошло: старые не видят новой схемы.
+out=$(under_load bash -c 'deploy v3 2 ok --live --exclusive')
+grep -q "is live after an exclusive migration" <<<"$out" || fail "exclusive: $out"
+res=$(grep '^RESULT' <<<"$out")
+grep -Eq "short \{200: [0-9]+\}" <<<"$res" || fail "exclusive: не все ответы 200: $res"
+grep -q "slow {'200 v2 work': 4}" <<<"$res" || fail "exclusive: начатые запросы не дошли: $res"
+grep -q "'v3'" <<<"$res" || fail "exclusive: v3 не отвечала под нагрузкой: $res"
+[[ $(get /schema) == 2 && $(get /) == v3 ]] || fail "после монопольной: схема $(get /schema || true), ответ $(get / || true)"
+# Запросы ждут остановку старых, миграцию (2 с) и запуск новых — не срок
+# остановки целиком (stop_timeout_s = 15): старые выходят, дождавшись начатых.
+held=$(grep -o 'requests held [0-9]* ms' <<<"$out" | awk '{print $3}')
+((slow > 1 || held < 15000)) || fail "запросы ждали $held мс: остановка старых шла до stop_timeout_s"
+echo "ok   монопольная подмена под нагрузкой, запросы ждали $held мс: ${res#RESULT }"
+
+# --- Откат пробы с монопольной миграцией.
+out=$(console release rollback </dev/null) && fail "rollback без --data принят: $out"
+grep -q "exclusive mode: the previous code does not run on the new schema" <<<"$out" || fail "rollback: $out"
+out=$(console release rollback --data </dev/null) || fail "rollback --data: $out"
+grep -q "writes to /data after .* UTC (.* volume commits) are lost" <<<"$out" || fail "rollback --data: $out"
+snap=$(grep -o 'confirm: release rollback --data migrate-[0-9a-f]*' <<<"$out" | awk '{print $NF}')
+[[ -n $snap ]] || fail "rollback --data: нет имени снимка: $out"
+out=$(console release rollback --data migrate-000000000000 </dev/null) && fail "чужое имя снимка принято: $out"
+out=$(under_load bash -c 'timeout 300 ssh "$@" wsos@127.0.0.1 release rollback --data '"$snap"' </dev/null' _ "${ssh_opts[@]}")
+grep -q "back to the previous release without a reboot (requests held [0-9]* ms); /data is back to the snapshot" <<<"$out" ||
+    fail "rollback --data $snap: $out"
+res=$(grep '^RESULT' <<<"$out")
+grep -Eq "short \{200: [0-9]+\}" <<<"$res" || fail "rollback --data: не все ответы 200: $res"
+[[ $(get /schema) == 1 && $(get /) == v2 ]] || fail "после отката: схема $(get /schema || true), ответ $(get / || true)"
+grep -q "^migrate-" <<<"$(snapshots)" && fail "снимок миграции остался после возврата к нему"
+grep -aq "audit: .*release rollback --data $snap" "$log" || fail "нет записи журнала об откате с данными"
+echo "ok   release rollback: без --data — отказ; с --data — код и данные назад: ${res#RESULT }"
+
+# --- Совместимая, задание падает: том сам не возвращается, подсказка.
+out=$(deploy v4 1 fail --live) && fail "v4 fail подменён: $out"
+hint=$(grep -o 'ssh HOST volume restore migrate-[0-9a-f]*' <<<"$out") || fail "нет подсказки volume restore: $out"
+[[ $(get /schema) == half ]] || fail "совместимая: схема $(get /schema || true)"
+reboot_wait volume restore "${hint##* }" || fail "после volume restore не поднялся"
+[[ $(get /schema) == 1 && $(get /) == v2 ]] || fail "после volume restore: схема $(get /schema || true), ответ $(get / || true)"
+echo "ok   совместимая, задание упало: подсказка ${hint##* }, volume restore вернул схему 1"
+
+# --- Пробная загрузка с mode = "exclusive", data_format 2.
+out=$(MANIFEST_V=$work/mx.toml deploy v5 5 ok --no-reboot) || fail "v5: $out"
+reboot_wait || fail "v5 не поднялся"
+[[ $(get /) == v5 && $(get /schema) == 5 ]] || fail "v5: $(get / || true) $(get /schema || true)"
+grep -q "migration snapshot migrate-.* (exclusive mode)" <<<"$(console release </dev/null)" ||
+    fail "нет монопольного снимка: $(console release </dev/null)"
+reboot_wait || fail "v5 после повторной загрузки не поднялся"
+wait_log "snapshot migrate-.* kept: the state before the first attempt" 30 || fail "снимок переснят при повторной загрузке"
+out=$(console release cancel </dev/null) || fail "release cancel: $out"
+grep -q "/data is back to snapshot migrate-.* (data_format 1)" <<<"$out" || fail "cancel: $out"
+grep -q "programs are stopped until the reboot" <<<"$out" || fail "cancel: $out"
+reboot_wait || fail "после отмены прежний выпуск не поднялся (data_format не вернулся?): $(grep -a 'ERROR' "$log" | tail -2)"
+[[ $(get /) == v2 && $(get /schema) == 1 ]] || fail "после отмены: $(get / || true) $(get /schema || true)"
+echo "ok   пробная загрузка с mode = exclusive: снимок не переснят, release cancel вернул данные и data_format"
+
+# --- Монопольная подмена, выпуск отвечает 500 (P2-H1): откат по доле ошибок
+# вернул бы том к снимку и стёр бы записи пробы, а 5xx может набрать и
+# клиент извне. Поэтому проба удерживается, том не трогается.
+out=$(deploy bad6 6 ok --live --exclusive) || fail "bad6: $out"
+grep -q "is live after an exclusive migration" <<<"$out" || fail "bad6: $out"
+for i in $(seq 30); do curl --silent --max-time 10 "$app_url/" >/dev/null || true; done
+wait_log "trial release held, not reverted: " 60 || fail "проба с 5xx не удержана: $(grep -a 'boot:\|swap:' "$log" | tail -3)"
+[[ $(get /schema) == 6 ]] || fail "удержание: схема $(get /schema || true): том откатан"
+[[ $(curl --silent --max-time 10 "$app_url/") == bad6 ]] || fail "удержание: отвечает не bad6, выпуск откатан"
+grep -q "trial" <<<"$(console release </dev/null)" || fail "удержанный выпуск не на пробе: $(console release </dev/null)"
+grep -q "^boot_trial_held 1" <<<"$(console metrics </dev/null)" || fail "boot_trial_held не 1"
+grep -aq "audit: .*trial held: " "$log" || fail "нет записи журнала об удержании"
+# Решает владелец: код и данные назад.
+out=$(console release rollback --data </dev/null) || fail "rollback --data: $out"
+snap=$(grep -o 'confirm: release rollback --data migrate-[0-9a-f]*' <<<"$out" | awk '{print $NF}')
+[[ -n $snap ]] || fail "rollback --data: нет имени снимка: $out"
+out=$(console release rollback --data "$snap" </dev/null) || fail "rollback --data $snap: $out"
+grep -q "/data is back to the snapshot" <<<"$out" || fail "rollback --data $snap: $out"
+[[ $(get /schema) == 1 && $(get /) == v2 ]] || fail "после отката удержанной пробы: схема $(get /schema || true), ответ $(get / || true)"
+echo "ok   монопольная подмена с 5xx: проба удержана, том не тронут; release rollback --data вернул код и данные"
+
+# --- Пробная загрузка с монопольной миграцией не подтверждается (P2-M1):
+# QEMU убит до подтверждения дважды. У пробы две загрузки: третья — снова
+# прежний слот, и том до запуска программ возвращается к снимку миграции
+# (иначе прежний выпуск с data_format 1 на данных формата 7 не запустится).
+out=$(MANIFEST_V=$work/mx.toml deploy v7 7 ok --no-reboot) || fail "v7: $out"
+reboot_wait || fail "v7 не поднялся"
+[[ $(get /) == v7 && $(get /schema) == 7 ]] || fail "v7: $(get / || true) $(get /schema || true)"
+boot || fail "v7, вторая пробная загрузка: не поднялся"
+grep -aq "trial boot 2 of 2" "$log" || fail "нет второй пробной загрузки: $(grep -a 'release:' "$log" | tail -2)"
+[[ $(get /) == v7 ]] || fail "вторая пробная загрузка: $(get / || true)"
+boot || fail "после брошенной пробы прежний выпуск не поднялся: $(grep -a 'ERROR\|migrate:' "$log" | tail -3)"
+grep -aq "was not confirmed in 2 boots: back to slot" "$log" || fail "загрузчик выпусков не вернулся к прежнему слоту"
+grep -aq "migrate: WARNING: returning /data to snapshot migrate-" "$log" || fail "том не возвращён к снимку брошенной пробы"
+grep -aq "audit: .*data returned to snapshot migrate-.*does not run any more" "$log" || fail "нет записи журнала о возврате тома"
+[[ $(get /) == v2 && $(get /schema) == 1 ]] || fail "после брошенной пробы: $(get / || true) $(get /schema || true)"
+echo "ok   проба с монопольной миграцией не подтверждена за 2 загрузки: прежний слот, том — к снимку"
+
+cat "$log".boot* "$log" >"$work/all.log"
+grep -q "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"
+echo "ok   migrate"

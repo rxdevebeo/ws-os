@@ -1,0 +1,455 @@
+//! Идентификаторы запросов входной точки, ограниченный журнал результатов и
+//! самописец: последние запросы с временем по фазам (`trace` в консоли). Он
+//! пишет всегда и только в память.
+
+use crate::sync::IrqMutex;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write;
+use core::net::IpAddr;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use wsos_http1::{Method, TraceContext};
+
+const SLOW_US: u64 = 250_000;
+const LOG_LIMITS: [u8; 2] = [8, 8];
+static PREFIX: AtomicU64 = AtomicU64::new(0);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+static BUDGET: IrqMutex<Budget> = IrqMutex::new(
+    "request trace budget",
+    Budget {
+        second: 0,
+        used: [0; 2],
+    },
+);
+
+struct Budget {
+    second: u64,
+    used: [u8; 2],
+}
+
+fn request_id(prefix: u64, seq: u64) -> [u8; 16] {
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&prefix.to_be_bytes());
+    id[8..].copy_from_slice(&seq.to_be_bytes());
+    id
+}
+
+pub fn init() {
+    for (ring, size) in RECENT.lock().iter_mut().zip(RINGS) {
+        let _ = ring.records.try_reserve_exact(size);
+    }
+    let mut seed = [0; 8];
+    if crate::rng::fill(&mut seed).is_ok() {
+        PREFIX.store(u64::from_be_bytes(seed).max(1), Ordering::Relaxed);
+    } else {
+        log!(
+            "trace",
+            "WARNING: request identifiers unavailable without RNG"
+        );
+    }
+}
+
+/// Отметок фаз ([`wsos_gateway::Phase`]).
+const PHASES: usize = 7;
+const PHASE_NAMES: [&str; PHASES] = ["route", "cache", "cache", "queue", "connect", "send", "app"];
+/// Начало пути запроса, которое хранится (без параметров: в них бывают
+/// секреты).
+const PATH: usize = 64;
+/// Записей в кольцах: последние, медленные, ошибки. Отдельные кольца — чтобы
+/// поток обычных запросов не вытеснял редкие сбои.
+const RINGS: [usize; 3] = [2048, 512, 512];
+/// Сколько запросов показывать без числа и не больше скольких.
+const SHOWN: usize = 20;
+const SHOWN_MAX: usize = 500;
+
+/// Законченный запрос. Время фазы — мкс от начала, 0 — не было.
+#[derive(Clone, Copy)]
+struct Record {
+    seq: u64,
+    start_us: u64,
+    total_us: u32,
+    marks: [u32; PHASES],
+    client: Option<IpAddr>,
+    status: u16,
+    port: u16,
+    method: Method,
+    h2: bool,
+    background: bool,
+    completed: bool,
+    /// Клиент и программа видели идентификатор (`trace_sample`).
+    named: bool,
+    path: [u8; PATH],
+    path_len: u8,
+    path_cut: bool,
+}
+
+struct Ring {
+    records: Vec<Record>,
+    next: usize,
+}
+
+static RECENT: IrqMutex<[Ring; 3]> = IrqMutex::new(
+    "request trace rings",
+    [const {
+        Ring {
+            records: Vec::new(),
+            next: 0,
+        }
+    }; 3],
+);
+
+impl Ring {
+    /// Память выделена в [`init`]; не хватило — кольцо пустое.
+    fn push(&mut self, record: Record) {
+        if self.records.len() < self.records.capacity() {
+            self.records.push(record);
+        } else if let Some(old) = self.records.get_mut(self.next) {
+            *old = record;
+            self.next = (self.next + 1) % self.records.len();
+        }
+    }
+
+    /// Последние `n`, старые — первыми.
+    fn last(&self, n: usize) -> Vec<Record> {
+        let len = self.records.len();
+        let n = n.min(len);
+        (len - n..len)
+            .map(|i| self.records[(self.next + i) % len])
+            .collect()
+    }
+}
+
+/// Запрос, который сейчас ведёт экземпляр программы: подозреваемый, если
+/// она сделает запрещённое (`breach.rs`).
+#[derive(Clone, Copy)]
+pub struct Working {
+    instance: u16,
+    pub seq: u64,
+    pub client: IpAddr,
+    method: Method,
+    path: [u8; PATH],
+    path_len: u8,
+    path_cut: bool,
+}
+
+impl Working {
+    /// `GET /путь from адрес`: путь — от посетителя, экранирован.
+    pub fn describe(&self, out: &mut String) {
+        let method = alloc::format!("{:?}", self.method).to_ascii_uppercase();
+        let _ = write!(out, "{method} ");
+        for &b in &self.path[..self.path_len as usize] {
+            let _ = write!(out, "{}", core::ascii::escape_default(b));
+        }
+        if self.path_cut {
+            out.push_str("...");
+        }
+        let _ = write!(out, " from {}", self.client);
+    }
+}
+
+/// Запросов в работе помнится не больше; место — по номеру в запросе.
+const WORKING: usize = 4096;
+struct InWork {
+    slots: Vec<Option<Working>>,
+    free: Vec<u32>,
+}
+static IN_WORK: IrqMutex<InWork> = IrqMutex::new(
+    "requests in work",
+    InWork {
+        slots: Vec::new(),
+        free: Vec::new(),
+    },
+);
+/// Места нет.
+const NO_SLOT: u32 = u32::MAX;
+
+/// Запросы в работе у экземпляра на порту `instance`.
+pub fn working(instance: u16) -> Vec<Working> {
+    if instance == 0 {
+        return Vec::new();
+    }
+    let all = IN_WORK.lock();
+    all.slots.iter().flatten().filter(|w| w.instance == instance).copied().collect()
+}
+
+impl Drop for RequestTrace {
+    fn drop(&mut self) {
+        let slot = *self.slot.get_mut();
+        if slot != NO_SLOT {
+            let mut all = IN_WORK.lock();
+            all.slots[slot as usize] = None;
+            all.free.push(slot);
+        }
+    }
+}
+
+pub struct RequestTrace {
+    /// Место в [`IN_WORK`].
+    slot: AtomicU32,
+    pub(crate) id: [u8; 16],
+    context: Option<TraceContext>,
+    seq: u64,
+    method: Method,
+    port: u16,
+    via_h2: bool,
+    pub(crate) sampled: bool,
+    start: u64,
+    background: bool,
+    pub tls_connection: Option<u64>,
+    marks: [AtomicU32; PHASES],
+    client: Option<IpAddr>,
+    path: [u8; PATH],
+    path_len: u8,
+    path_cut: bool,
+}
+
+impl RequestTrace {
+    /// `sample` — `trace_sample` манифеста: без него у запроса нет
+    /// идентификатора и строки в логе, только запись в кольце (`trace` в
+    /// консоли).
+    pub fn new(
+        sample: Option<u16>,
+        method: Method,
+        port: u16,
+        via_h2: bool,
+        background: bool,
+    ) -> Self {
+        let prefix = PREFIX.load(Ordering::Relaxed);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed).max(1);
+        let id = request_id(prefix, seq);
+        let sampled = sample.is_some_and(|sample| {
+            (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ prefix) % 1000 < u64::from(sample)
+        });
+        let context = (sample.is_some() && prefix != 0)
+            .then(|| TraceContext::new(id, seq.to_be_bytes(), sampled));
+        Self {
+            slot: AtomicU32::new(NO_SLOT),
+            id,
+            context,
+            seq,
+            method,
+            port,
+            via_h2,
+            sampled,
+            start: crate::time::uptime_us(),
+            background,
+            tls_connection: None,
+            marks: Default::default(),
+            client: None,
+            path: [0; PATH],
+            path_len: 0,
+            path_cut: false,
+        }
+    }
+
+    pub fn context(&self) -> Option<&TraceContext> {
+        self.context.as_ref()
+    }
+
+    pub fn request(&mut self, client: IpAddr, target: &[u8]) {
+        self.client = Some(client);
+        let path = target.split(|&b| b == b'?').next().unwrap_or(b"");
+        let n = path.len().min(PATH);
+        self.path[..n].copy_from_slice(&path[..n]);
+        self.path_len = n as u8;
+        self.path_cut = path.len() > n;
+    }
+
+    /// Запрос отдан экземпляру на порту `port`.
+    pub fn instance(&self, port: u16) {
+        let Some(client) = self.client else { return };
+        let entry = Working {
+            instance: port,
+            seq: self.seq,
+            client,
+            method: self.method,
+            path: self.path,
+            path_len: self.path_len,
+            path_cut: self.path_cut,
+        };
+        let mut all = IN_WORK.lock();
+        let mut slot = self.slot.load(Ordering::Relaxed);
+        if slot == NO_SLOT {
+            slot = match all.free.pop() {
+                Some(free) => free,
+                None if all.slots.len() < WORKING => {
+                    all.slots.push(None);
+                    all.slots.len() as u32 - 1
+                }
+                None => return,
+            };
+            self.slot.store(slot, Ordering::Relaxed);
+        }
+        all.slots[slot as usize] = Some(entry);
+    }
+
+    pub fn client(&self) -> Option<IpAddr> {
+        self.client
+    }
+
+    /// Фазы, которые прошёл процесс HTTP: мкс от начала, 0 — не было.
+    pub fn marks(&self, at: &[u32; PHASES]) {
+        for (mark, &at) in self.marks.iter().zip(at) {
+            if at != 0 {
+                mark.store(at, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn mark(&self, phase: wsos_gateway::Phase) {
+        let at = crate::time::uptime_us().saturating_sub(self.start);
+        let at = u32::try_from(at).unwrap_or(u32::MAX).max(1);
+        self.marks[phase as usize].store(at, Ordering::Relaxed);
+    }
+
+    pub fn finish(self, status: Option<u16>, completed: bool) {
+        let now = crate::time::uptime_us();
+        let elapsed = now.saturating_sub(self.start);
+        let record = Record {
+            seq: self.seq,
+            start_us: self.start,
+            total_us: u32::try_from(elapsed).unwrap_or(u32::MAX),
+            marks: self.marks.each_ref().map(|m| m.load(Ordering::Relaxed)),
+            client: self.client,
+            status: status.unwrap_or(0),
+            port: self.port,
+            method: self.method,
+            h2: self.via_h2,
+            background: self.background,
+            completed,
+            named: self.context.is_some(),
+            path: self.path,
+            path_len: self.path_len,
+            path_cut: self.path_cut,
+        };
+        {
+            let mut rings = RECENT.lock();
+            rings[0].push(record);
+            // Отказы по вине клиента (4xx, в том числе 429) — только среди
+            // последних: сканер вытеснил бы сбои программ.
+            if record.failed() {
+                rings[2].push(record);
+            } else if elapsed >= SLOW_US {
+                rings[1].push(record);
+            }
+        }
+        if status == Some(404)
+            && let Some(client) = self.client
+        {
+            let reached = record.marks[wsos_gateway::Phase::Admitted as usize] != 0;
+            crate::scans::not_found(client, &self.path[..self.path_len as usize], reached);
+        }
+        let Some(context) = &self.context else { return };
+        let error = !completed || status.is_some_and(|code| code >= 400);
+        if !error && !self.sampled && elapsed < SLOW_US {
+            return;
+        }
+        let mut budget = BUDGET.lock();
+        let second = now / 1_000_000;
+        if second != budget.second {
+            budget.second = second;
+            budget.used = [0; 2];
+        }
+        let class = usize::from(error);
+        if budget.used[class] >= LOG_LIMITS[class] {
+            crate::metrics::GW_TRACE_SUPPRESSED.inc();
+            return;
+        }
+        budget.used[class] += 1;
+        drop(budget);
+        // Поля после ID: метод, порт, флаги (h2, ответ завершён, фон),
+        // HTTP-статус (0 без ответа) и длительность в микросекундах.
+        let flags =
+            u8::from(self.via_h2) | (u8::from(completed) << 1) | (u8::from(self.background) << 2);
+        let connection = self.tls_connection.unwrap_or(0);
+        log!(
+            "trace",
+            "request {} {:?} {} {flags} {} {elapsed} {connection:016x}",
+            context.id(),
+            self.method,
+            self.port,
+            status.unwrap_or(0)
+        );
+    }
+}
+
+impl Record {
+    fn failed(&self) -> bool {
+        self.status >= 500 || (!self.completed && !(400..500).contains(&self.status))
+    }
+
+    /// Строка: время, код, длительность, запрос, затем фазы от 0,1 мс.
+    fn line(&self, out: &mut String) {
+        // Время начала — по нынешним часам: сверка могла их поправить.
+        let ago = crate::time::uptime_us().saturating_sub(self.start_us);
+        let at = crate::clock::now_unix_us().saturating_sub(ago);
+        let _ = write!(out, "{} ", crate::clock::format(at));
+        let _ = match self.status {
+            0 => write!(out, "---"),
+            code => write!(out, "{code}"),
+        };
+        let ms = |us: u32| (us / 1000, us % 1000 / 100);
+        let (whole, tenth) = ms(self.total_us);
+        let method = alloc::format!("{:?}", self.method).to_ascii_uppercase();
+        let _ = write!(out, " {whole:>6}.{tenth} ms  {method} :{}", self.port);
+        for &b in &self.path[..self.path_len as usize] {
+            let _ = write!(out, "{}", core::ascii::escape_default(b));
+        }
+        if self.path_cut {
+            out.push_str("...");
+        }
+        if let Some(client) = self.client {
+            let _ = write!(out, "  {client}");
+        }
+        for (on, name) in [
+            (self.h2, "h2"),
+            (self.marks[wsos_gateway::Phase::Hit as usize] != 0, "hit"),
+            (self.background, "refresh"),
+            (!self.completed && self.status == 0, "cut off"),
+        ] {
+            if on {
+                let _ = write!(out, "  {name}");
+            }
+        }
+        out.push(' ');
+        let mut from = 0;
+        let last = self.marks.iter().any(|&m| m != 0);
+        let ends = PHASE_NAMES.iter().zip(self.marks);
+        for (name, end) in ends.chain(last.then_some((&"reply", self.total_us))) {
+            if end == 0 {
+                continue;
+            }
+            let (whole, tenth) = ms(end.saturating_sub(from));
+            if whole != 0 || tenth != 0 {
+                let _ = write!(out, " {name} {whole}.{tenth}");
+            }
+            from = end;
+        }
+        if self.named {
+            let id = request_id(PREFIX.load(Ordering::Relaxed), self.seq);
+            out.push_str("  id ");
+            for b in id {
+                let _ = write!(out, "{b:02x}");
+            }
+        }
+        out.push('\n');
+    }
+}
+
+/// `trace last|slow|errors [N]` в консоли; `None` — команда не та.
+pub fn text(which: &str, n: Option<&str>) -> Option<String> {
+    let ring = ["last", "slow", "errors"].iter().position(|&w| w == which)?;
+    let n = match n {
+        None => SHOWN,
+        Some(n) => n.parse::<usize>().ok()?.min(SHOWN_MAX),
+    };
+    let records = RECENT.lock()[ring].last(n);
+    let mut out = String::new();
+    if records.is_empty() {
+        out.push_str("no such requests since boot\n");
+    }
+    for record in &records {
+        record.line(&mut out);
+    }
+    Some(out)
+}

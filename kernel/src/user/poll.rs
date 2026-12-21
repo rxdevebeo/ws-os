@@ -1,0 +1,468 @@
+//! Готовность файлов, eventfd и epoll.
+//!
+//! У ожидаемого объекта (eventfd, сокет) есть список waker'ов
+//! (`Waiters`): тот, кто ждёт его готовности (`read` eventfd, `epoll_wait`),
+//! добавляет туда свой waker; изменение состояния будит всех. `epoll_wait`
+//! проверяет готовность каждого файла из списка интересов и, если ничего не
+//! готово, регистрируется у всех и спит до изменения или тайм-аута.
+//!
+//! EPOLLET (по фронту): у объекта есть счётчик поколений (`Waiters::generation`),
+//! он растёт при каждом изменении — запись в eventfd, пробуждение от smoltcp,
+//! `EAGAIN` при чтении или записи сокета (так в Linux снова «взводится»
+//! фронт). Готовый объект с EPOLLET сообщается, только если поколение
+//! изменилось с прошлого сообщения. Без этого eventfd, который программа не
+//! вычитывает (Bun будит им потоки), сообщался бы на каждом вызове. ONESHOT
+//! снимает интерес после первого сообщения.
+
+use super::files::{FileKind, OpenFile};
+use crate::sync::IrqMutex;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::task::Waker;
+
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLONESHOT: u32 = 1 << 30;
+pub const EPOLLET: u32 = 1 << 31;
+
+/// Ожидающие готовности объекта и поколение его состояния (для EPOLLET).
+pub struct Waiters {
+    list: IrqMutex<Vec<Waker>>,
+    generation: AtomicU64,
+}
+
+impl Waiters {
+    pub const fn new() -> Self {
+        Self {
+            list: IrqMutex::new("poll waiters", Vec::new()),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    pub fn register(&self, waker: &Waker) {
+        let mut list = self.list.lock();
+        if !list.iter().any(|w| w.will_wake(waker)) {
+            list.push(waker.clone());
+        }
+    }
+
+    /// Подписка и поколение, при котором она сделана: пока оно то же,
+    /// `waker` ещё в списке ([`Self::wake_all`] меняет их вместе).
+    pub fn register_at(&self, waker: &Waker) -> u64 {
+        let mut list = self.list.lock();
+        if !list.iter().any(|w| w.will_wake(waker)) {
+            list.push(waker.clone());
+        }
+        self.generation()
+    }
+
+    /// Изменение состояния: новое поколение и пробуждение ждущих.
+    pub fn wake_all(&self) {
+        let list = {
+            let mut list = self.list.lock();
+            self.bump();
+            core::mem::take(&mut *list)
+        };
+        for w in list {
+            w.wake();
+        }
+    }
+
+    /// Новое поколение без пробуждения (EAGAIN «взводит» фронт).
+    pub fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+}
+
+/// eventfd: 64-битный счётчик.
+pub struct EventFd {
+    pub counter: IrqMutex<u64>,
+    pub semaphore: bool,
+    pub waiters: Waiters,
+}
+
+impl EventFd {
+    pub fn new(initval: u64, semaphore: bool) -> Self {
+        Self {
+            counter: IrqMutex::new("eventfd", initval),
+            semaphore,
+            waiters: Waiters::new(),
+        }
+    }
+}
+
+/// Сверять молчащие подписки с настоящей готовностью (сборка для проверки).
+const CHECK_QUIET: bool = option_env!("WSOS_EPOLL_CHECK").is_some();
+
+/// Наибольшая вложенность epoll, как EP_MAX_NESTS в Linux.
+const MAX_NESTS: usize = 4;
+/// Сколько раз опрос одного epoll может дойти до вложенных разными путями:
+/// готовность и подписка обходят их деревом, и без предела четыре слоя по
+/// сотне epoll давали бы сотни миллионов шагов (в Linux — path_limits).
+const MAX_PATHS: u16 = 64;
+/// Подписок epoll на epoll в процессе.
+const MAX_EDGES: usize = 256;
+
+/// Почему epoll не подписать на epoll.
+pub enum NestError {
+    /// Кольцо или вложенность глубже [`MAX_NESTS`] (`ELOOP`).
+    Loop,
+    /// Больше [`MAX_PATHS`] путей или [`MAX_EDGES`] подписок (`EINVAL`,
+    /// `ENOSPC` в Linux).
+    Limit,
+}
+
+/// Граф «epoll подписан на epoll» одного процесса: рёбра между адресами
+/// [`Epoll`]. Подписка держит `Arc` файла: кольцо никогда не освободилось бы.
+#[derive(Clone)]
+pub struct Nesting(Arc<IrqMutex<Vec<(usize, usize)>>>);
+
+/// Ребро графа; снимается вместе с подпиской.
+pub struct Nested {
+    graph: Nesting,
+    edge: (usize, usize),
+}
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        let mut edges = self.graph.0.lock();
+        if let Some(i) = edges.iter().position(|e| *e == self.edge) {
+            edges.swap_remove(i);
+        }
+    }
+}
+
+impl Nesting {
+    pub fn new() -> Self {
+        Self(Arc::new(IrqMutex::new("epoll nesting", Vec::new())))
+    }
+
+    /// Ребро `outer` → `inner`, если граф с ним остаётся в пределах — для
+    /// любого epoll, а не только для `outer`: глубину наращивают и сверху.
+    pub fn add(&self, outer: &Epoll, inner: &Epoll) -> Result<Nested, NestError> {
+        let id = |e: &Epoll| core::ptr::from_ref(e) as usize;
+        let edge = (id(outer), id(inner));
+        let mut edges = self.0.lock();
+        if edges.len() >= MAX_EDGES || !crate::memory::try_grow(&mut edges, 1) {
+            return Err(NestError::Limit);
+        }
+        edges.push(edge);
+        if let Err(e) = within_limits(&edges) {
+            edges.pop();
+            return Err(e);
+        }
+        drop(edges);
+        Ok(Nested {
+            graph: self.clone(),
+            edge,
+        })
+    }
+}
+
+/// Пути от вершины длиной не больше `k` считаются слоями: `1 + сумма по
+/// детям` для `k - 1`. Если слой сверх [`MAX_NESTS`] ещё что-то добавил,
+/// есть путь длиннее — или кольцо.
+fn within_limits(edges: &[(usize, usize)]) -> Result<(), NestError> {
+    let mut nodes: Vec<usize> = Vec::new();
+    if !crate::memory::try_grow(&mut nodes, 2 * edges.len()) {
+        return Err(NestError::Limit);
+    }
+    nodes.extend(edges.iter().flat_map(|&(a, b)| [a, b]));
+    nodes.sort_unstable();
+    nodes.dedup();
+    let at = |id: usize| nodes.binary_search(&id).unwrap_or(0);
+    let mut paths = [1u16; 2 * MAX_EDGES];
+    for step in 0..=MAX_NESTS {
+        let mut next = [1u16; 2 * MAX_EDGES];
+        for &(a, b) in edges {
+            let a = at(a);
+            next[a] = next[a].saturating_add(paths[at(b)]);
+        }
+        if step == MAX_NESTS && next != paths {
+            return Err(NestError::Loop);
+        }
+        paths = next;
+    }
+    if paths.iter().any(|&n| n > MAX_PATHS) {
+        return Err(NestError::Limit);
+    }
+    Ok(())
+}
+
+/// Запись списка интересов epoll.
+pub struct Interest {
+    pub fd: u64,
+    pub file: Arc<OpenFile>,
+    pub events: u32,
+    pub data: u64,
+    /// EPOLLET: поколение объекта и его готовность при последнем просмотре.
+    /// Фронт — новое поколение или бит готовности, которого тогда не было
+    /// (поколение растёт не при каждом изменении: место в буфере отправки
+    /// после ACK не будит никого, если никто не ждал).
+    pub reported: Option<(u64, u32)>,
+    /// EPOLLONESHOT сработал: до `EPOLL_CTL_MOD` молчит совсем. Подписка без
+    /// событий — другое: об ошибке и обрыве она сообщает.
+    pub fired: bool,
+    /// Поколение сокета, при котором он был взведён ([`arm`]) и ни к чему из
+    /// `events` не готов: пока оно то же, опрашивать его незачем. Иначе
+    /// каждый `epoll_wait` обходил бы с блокировками все простаивающие
+    /// соединения.
+    pub quiet: Option<u64>,
+    /// Ждущий, уже подписанный на сокет, и поколение при подписке.
+    pub waiting: Option<(u64, Waker)>,
+    /// Подписка на epoll: ребро графа вложенности.
+    pub _nested: Option<Nested>,
+    /// Куча ядра под подписку, записанная на процесс.
+    pub _heap: super::budget::Charge,
+}
+
+pub struct Epoll {
+    pub interests: IrqMutex<Vec<Interest>>,
+    /// Изменение списка интересов будит ждущих в epoll_wait.
+    pub waiters: Waiters,
+}
+
+impl Epoll {
+    pub fn new() -> Self {
+        Self {
+            interests: IrqMutex::new("epoll", Vec::new()),
+            waiters: Waiters::new(),
+        }
+    }
+}
+
+/// Подписка `epoll` на `file`, которую процессу делает ядро; событие несёт
+/// номер `fd`.
+pub fn watch(
+    proc: &super::Process,
+    epoll: &OpenFile,
+    fd: u64,
+    file: Arc<OpenFile>,
+    events: u32,
+) -> bool {
+    let FileKind::Epoll(ep) = &epoll.kind else {
+        return false;
+    };
+    let Some(heap) = proc.heap.charge(super::syscall::INTEREST_HEAP) else {
+        return false;
+    };
+    let mut list = ep.interests.lock();
+    if !crate::memory::try_grow(&mut list, 1) {
+        return false;
+    }
+    list.push(Interest {
+        fd,
+        file,
+        events,
+        data: fd,
+        reported: None,
+        fired: false,
+        quiet: None,
+        waiting: None,
+        _nested: None,
+        _heap: heap,
+    });
+    true
+}
+
+/// Текущая готовность файла (маска EPOLL*).
+pub fn readiness(file: &OpenFile) -> u32 {
+    match &file.kind {
+        FileKind::EventFd(e) => {
+            let count = *e.counter.lock();
+            let mut r = 0;
+            if count > 0 {
+                r |= EPOLLIN;
+            }
+            // Есть место хотя бы для единицы.
+            if count < u64::MAX - 1 {
+                r |= EPOLLOUT;
+            }
+            r
+        }
+        FileKind::Epoll(ep) => {
+            if ep
+                .interests
+                .lock()
+                .iter_mut()
+                .any(|i| !i.fired && i.readiness() != 0)
+            {
+                EPOLLIN
+            } else {
+                0
+            }
+        }
+        FileKind::Socket(s) => s.readiness(),
+        FileKind::Http if crate::gateway::ring3::has_items() => EPOLLIN,
+        FileKind::Http => 0,
+        FileKind::Stdin => EPOLLIN | EPOLLHUP,
+        FileKind::Log(_) => EPOLLOUT,
+        _ => EPOLLIN | EPOLLOUT,
+    }
+}
+
+/// Поколение состояния объекта (см. EPOLLET).
+pub fn generation(file: &OpenFile) -> u64 {
+    match &file.kind {
+        FileKind::EventFd(e) => e.waiters.generation(),
+        FileKind::Socket(s) => s.generation(),
+        FileKind::Epoll(ep) => ep.waiters.generation(),
+        FileKind::Http => crate::gateway::ring3::WAITERS.generation(),
+        _ => 0,
+    }
+}
+
+impl Interest {
+    /// Готовность к `events`. Молчащий сокет узнаётся по поколению.
+    pub fn readiness(&mut self) -> u32 {
+        let wanted = self.events | EPOLLERR | EPOLLHUP;
+        let FileKind::Socket(s) = &self.file.kind else {
+            return readiness(&self.file) & wanted;
+        };
+        if self.quiet == Some(s.generation()) {
+            if CHECK_QUIET {
+                // Другое ядро меняет состояние под блокировкой, а будит после
+                // неё: поколение может отстать от данных на это время.
+                let from = crate::time::uptime_us();
+                let mut r = s.readiness() & wanted;
+                while r != 0 && self.quiet == Some(s.generation()) {
+                    assert!(
+                        crate::time::uptime_us() - from < 200_000,
+                        "a socket became ready ({r:#x}) without a new generation"
+                    );
+                    core::hint::spin_loop();
+                    r = s.readiness() & wanted;
+                }
+            }
+            return 0;
+        }
+        let (g, r) = s.arm_ready();
+        let r = r & wanted;
+        self.quiet = (r == 0).then_some(g);
+        r
+    }
+
+    /// EPOLLET: готовность, если она — новый фронт, иначе 0.
+    pub fn edge(&mut self) -> u32 {
+        let wanted = self.events | EPOLLERR | EPOLLHUP;
+        if let FileKind::Socket(s) = &self.file.kind {
+            // Сокет взведён при прошлом просмотре, и с тех пор ничего не
+            // менялось: блокировки не нужны.
+            if let Some((g, before)) = self.reported
+                && g == s.generation()
+            {
+                if CHECK_QUIET {
+                    let from = crate::time::uptime_us();
+                    while s.readiness() & wanted & !before != 0 && g == s.generation() {
+                        assert!(
+                            crate::time::uptime_us() - from < 200_000,
+                            "a socket became ready without a new generation"
+                        );
+                        core::hint::spin_loop();
+                    }
+                }
+                return 0;
+            }
+            let (g, r) = s.arm_ready();
+            self.reported = Some((g, r & wanted));
+            return r & wanted;
+        }
+        let g = generation(&self.file);
+        let r = readiness(&self.file) & wanted;
+        // Готовность запоминается и когда её нет: следующий переход «не готов →
+        // готов» — фронт.
+        let before = self.reported.replace((g, r));
+        if before.is_none_or(|(was, had)| was != g || r & !had != 0) {
+            r
+        } else {
+            0
+        }
+    }
+
+    fn register(&mut self, waker: &Waker) {
+        let FileKind::Socket(s) = &self.file.kind else {
+            return register(&self.file, waker);
+        };
+        let now = s.generation();
+        let armed = if self.events & EPOLLET != 0 {
+            self.reported.map(|(g, _)| g)
+        } else {
+            self.quiet
+        };
+        // Просмотр уже взвёл сокет, и с тех пор ничего не менялось: осталось
+        // встать в список ждущих, блокировка сети не нужна.
+        if armed == Some(now) {
+            if self
+                .waiting
+                .as_ref()
+                .is_some_and(|(g, w)| *g == now && w.will_wake(waker))
+            {
+                return;
+            }
+            if s.join(waker) == now {
+                self.waiting = Some((now, waker.clone()));
+                return;
+            }
+        }
+        self.waiting = Some((s.register(waker), waker.clone()));
+    }
+}
+
+/// Регистрирует waker у объекта, чья готовность может измениться.
+pub fn register(file: &OpenFile, waker: &Waker) {
+    match &file.kind {
+        FileKind::EventFd(e) => e.waiters.register(waker),
+        FileKind::Http => crate::gateway::ring3::WAITERS.register(waker),
+        FileKind::Socket(s) => {
+            s.register(waker);
+        }
+        FileKind::Epoll(ep) => {
+            ep.waiters.register(waker);
+            for i in ep.interests.lock().iter_mut() {
+                i.register(waker);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ожидание изменения объектов в цикле «проверить — [`Change::wait`]». Канал
+/// и TCP читает и пишет и другое ядро (`super::fast`): изменение между
+/// проверкой и подпиской никого бы не разбудило. Поэтому первое ожидание
+/// только подписывает и сразу возвращается, чтобы проверить ещё раз, а
+/// засыпает второе. Других `await` в цикле быть не должно: такой израсходовал
+/// бы пробуждение, пришедшее после подписки.
+#[derive(Default)]
+pub struct Change {
+    armed: bool,
+}
+
+impl Change {
+    pub async fn wait(&mut self, files: &[Arc<OpenFile>]) {
+        let mut slept = false;
+        core::future::poll_fn(|cx| {
+            if slept {
+                self.armed = false;
+                return core::task::Poll::Ready(());
+            }
+            if !self.armed {
+                for f in files {
+                    register(f, cx.waker());
+                }
+                self.armed = true;
+                return core::task::Poll::Ready(());
+            }
+            slept = true;
+            core::task::Poll::Pending
+        })
+        .await
+    }
+}

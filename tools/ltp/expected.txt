@@ -1,0 +1,121 @@
+# Расхождения WS-OS с Linux в тестах LTP (tools/test-ltp.sh): имя и причина.
+# «~имя» — может и пройти.
+
+# Стенд, а не ядро: замедление QEMU без KVM
+~epoll_pwait03  сон дольше допуска теста в QEMU без KVM
+~epoll_wait02  сон дольше допуска теста в QEMU без KVM
+~futex_wait05  сон дольше допуска теста в QEMU без KVM
+~epoll_wait04  ожидание с нулевым сроком дольше 1 мс в QEMU без KVM
+~nanosleep01  сон дольше допуска теста в QEMU без KVM
+~poll02  сон дольше допуска теста в QEMU без KVM
+~clock_nanosleep02  сон дольше допуска теста в QEMU без KVM
+
+# Стенд, а не ядро: варианты теста рассчитаны на новый процесс, а fork нет
+accept4_01  второй вариант теста берёт освобождённые буферы первого
+chmod01  второй вариант теста берёт освобождённые буферы первого
+clock_getres01  второй вариант теста берёт освобождённые буферы первого
+sendmmsg01  второй вариант теста берёт освобождённые буферы первого
+
+# Стенд: образ устройства 300 МиБ не помещается в /tmp, mount и loop нет
+link08  нужно блочное устройство (mount, loop)
+mkdir03  нужно блочное устройство (mount, loop)
+mkdirat02  нужно блочное устройство (mount, loop)
+rmdir02  нужно блочное устройство (mount, loop)
+unlink10  нужно блочное устройство (mount, loop)
+
+# Стенд
+write01  пишет 32 МиБ, больше предела программы в /tmp
+sendfile09  нужно 5 ГБ свободного места
+
+# Нет большей части /proc
+fcntl30  читает /proc (status, stat, sys, pagemap, task)
+futex_wait03  читает /proc (status, stat, sys, pagemap, task)
+getegid01  читает /proc (status, stat, sys, pagemap, task)
+geteuid02  читает /proc (status, stat, sys, pagemap, task)
+getppid01  читает /proc (status, stat, sys, pagemap, task)
+gettid01  читает /proc (status, stat, sys, pagemap, task)
+getuid03  читает /proc (status, stat, sys, pagemap, task)
+kill03  читает /proc (status, stat, sys, pagemap, task)
+mmap12  читает /proc (status, stat, sys, pagemap, task)
+mmap14  читает /proc (status, stat, sys, pagemap, task)
+pipe07  читает /proc (status, stat, sys, pagemap, task)
+prctl05  читает /proc (status, stat, sys, pagemap, task)
+sched_getaffinity01  читает /proc (status, stat, sys, pagemap, task)
+sysinfo01  читает /proc (status, stat, sys, pagemap, task)
+tkill02  читает /proc (status, stat, sys, pagemap, task)
+clock_gettime01  ждёт ненулевого времени процессора в /proc/self/stat
+mmap04  в /proc/self/maps общие отображения помечены p, а не s
+
+# Нет именованных каналов и узлов устройств
+dup05  mkfifo, mknod — ENOSYS
+fsync03  mkfifo, mknod — ENOSYS
+lseek02  mkfifo, mknod — ENOSYS
+open06  mkfifo, mknod — ENOSYS
+read03  mkfifo, mknod — ENOSYS
+unlink05  mkfifo, mknod — ENOSYS
+write04  mkfifo, mknod — ENOSYS
+splice08  нет /dev/full, /dev/zero не открывается на запись
+splice09  нет /dev/full, /dev/zero не открывается на запись
+
+# AF_UNIX — только пары SOCK_STREAM
+bind01  сокеты AF_UNIX только парой, не socket()
+bind03  сокеты AF_UNIX только парой, не socket()
+bind04  сокеты AF_UNIX только парой, не socket()
+bind05  сокеты AF_UNIX только парой, не socket()
+sendfile07  нет датаграмм AF_UNIX; неверный тип и протокол — ESOCKTNOSUPPORT и EAFNOSUPPORT
+socket01  нет датаграмм AF_UNIX; неверный тип и протокол — ESOCKTNOSUPPORT и EAFNOSUPPORT
+socketpair01  нет датаграмм AF_UNIX; неверный тип и протокол — ESOCKTNOSUPPORT и EAFNOSUPPORT
+
+# Размер канала не меняется, O_DIRECT у канала нет
+epoll_wait06  F_SETPIPE_SZ, F_GETPIPE_SZ, O_DIRECT — EINVAL
+fcntl37  F_SETPIPE_SZ, F_GETPIPE_SZ, O_DIRECT — EINVAL
+pipe12  F_SETPIPE_SZ, F_GETPIPE_SZ, O_DIRECT — EINVAL
+pipe15  F_SETPIPE_SZ, F_GETPIPE_SZ, O_DIRECT — EINVAL
+pipe2_01  F_SETPIPE_SZ, F_GETPIPE_SZ, O_DIRECT — EINVAL
+~setsockopt11  F_SETPIPE_SZ — EINVAL; без единого круга (вышло время теста) проходит
+
+# Вызовы, которых нет
+futex_waitv01  futex_waitv — ENOSYS
+futex_waitv02  futex_waitv — ENOSYS
+futex_waitv03  futex_waitv — ENOSYS
+prctl02  capget — ENOSYS: прав нет, ограничивает манифест
+madvise02  mlock — ENOSYS: подкачки программ нет
+rt_sigsuspend01  alarm — ENOSYS, сигнала тест не дождётся
+sigsuspend01  alarm — ENOSYS, сигнала тест не дождётся
+uname04  personality — ENOSYS
+fcntl27  аренды файлов (F_SETLEASE) нет
+ioctl03  нет TUN, RNDGETENTCNT, SCTP
+ioctl07  нет TUN, RNDGETENTCNT, SCTP
+sendto02  нет TUN, RNDGETENTCNT, SCTP
+prctl01  PR_SET_PDEATHSIG и PR_SET_TIMERSLACK — EINVAL
+prctl09  PR_SET_PDEATHSIG и PR_SET_TIMERSLACK — EINVAL
+
+# Отображения
+mremap06  MREMAP_FIXED — EINVAL, glibc и среды выполнения его не зовут
+mremap08  MREMAP_FIXED — EINVAL, glibc и среды выполнения его не зовут
+
+# Сигналы
+pipe08  SIGPIPE не посылается, только EPIPE: среды выполнения его и так глушат
+write05  SIGPIPE не посылается, только EPIPE: среды выполнения его и так глушат
+
+# Файлы: владелец один, число ссылок не хранится
+chown02  chown ничего не меняет и не снимает биты suid и sgid
+fchown02  chown ничего не меняет и не снимает биты suid и sgid
+fstat02  st_nlink всегда 1
+link02  st_nlink всегда 1
+link05  st_nlink всегда 1
+
+# Файлы
+lseek11  SEEK_DATA и SEEK_HOLE — EINVAL: программа читает файл целиком
+readlinkat01  O_PATH | O_NOFOLLOW на ссылке — ELOOP
+open13  ioctl на O_PATH — ENOTTY вместо EBADF
+read02  O_DIRECT на tmpfs не проверяется
+
+# Проверка аргументов мягче или с другим номером ошибки
+futex_cmp_requeue03  адрес futex, по которому будят, не проверяется
+futex_wake05  адрес futex, по которому будят, не проверяется
+getsockopt01  неизвестный параметр getsockopt читается как 0; буфер принятого, но не нужного setsockopt не читается
+setsockopt01  неизвестный параметр getsockopt читается как 0; буфер принятого, но не нужного setsockopt не читается
+gettimeofday01  часовой пояс (второй аргумент) не пишется
+pipe06  каналы кончаются по памяти ядра процесса (ENOBUFS) раньше, чем дескрипторы (EMFILE)
+send02  MSG_MORE не собирает куски TCP в один

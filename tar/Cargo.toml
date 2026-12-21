@@ -1,0 +1,8 @@
+[package]
+name = "wsos-tar"
+description = "Архив tar для выгрузки и загрузки тома: потоковая запись и разбор"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

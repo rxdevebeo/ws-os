@@ -1,0 +1,8 @@
+[package]
+name = "wsos-store"
+description = "Хранилище WS-OS для /data и /db: дерево блоков на файл, каталог страницами, журнал, атомарная фиксация, место под шифрование. Собирается и для ядра, и на хосте"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

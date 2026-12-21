@@ -1,0 +1,12 @@
+[package]
+name = "wsos-clock"
+description = "Время WS-OS: пакеты SNTP, выбор ответа из нескольких серверов и плавная подстройка часов без скачков назад. Собирается и для ядра, и на хосте (тесты, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+# Доказательства Kani (src/proofs.rs): `cargo kani -p wsos-clock`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

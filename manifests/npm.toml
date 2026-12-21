@@ -1,0 +1,11 @@
+# Нативные модули npm (tools/test-npm.sh, tools/npm/app.js): обычный профиль
+# bun без добавок, том данных для better-sqlite3.
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/app.js"]
+profile = "bun"
+# SQLite на томе: better-sqlite3.
+file_locks = true
+port = 3000

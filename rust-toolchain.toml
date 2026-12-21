@@ -1,0 +1,7 @@
+# bootloader 0.11 собирает UEFI-загрузчик через -Zbuild-std, поэтому нужен nightly.
+# Версия закреплена: обновление тулчейна — отдельная задача.
+[toolchain]
+channel = "nightly-2026-11-20"
+profile = "minimal"
+components = ["rust-src", "llvm-tools-preview", "clippy", "rustfmt"]
+targets = ["x86_64-unknown-none", "x86_64-unknown-uefi"]

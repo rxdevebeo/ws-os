@@ -1,0 +1,52 @@
+# Манифест проверки этапа 7 (tools/test-manifest.sh): профиль bun, экземпляры,
+# задания, отказы вне манифеста, бюджеты, лимиты входной точки.
+
+gateway_conns_per_ip = 40
+gateway_queue_wait_ms = 1500
+gateway_deadline_ms = 30000
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+instances = 2
+# `*:8080` — не к своему адресу машины (аудит 2026-12-16, H9).
+outbound = ["dns", "*:8080"]
+
+# Не запускается: его задание fail завершается с кодом 3.
+[program.broken]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+listen = ["4100"]
+
+[program.hostile-profile]
+command = ["/bin/hostile-profile"]
+profile = "bun"
+restart = false
+
+[program.hostile-memory]
+command = ["/bin/hostile-memory"]
+profile = "bun"
+memory_mib = 16
+restart = false
+
+[program.hostile-fds]
+command = ["/bin/hostile-fds"]
+profile = "bun"
+fds = 16
+restart = false
+
+[job.migrate]
+command = ["/bin/bun", "/app/job.js", "migrate", "0"]
+profile = "bun"
+before = "app"
+
+[job.fail]
+command = ["/bin/bun", "/app/job.js", "fail", "3"]
+profile = "bun"
+before = "broken"
+
+[job.hello]
+command = ["/bin/bun", "/app/job.js", "hello", "0"]
+profile = "bun"
+console = true

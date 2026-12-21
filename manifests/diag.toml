@@ -1,0 +1,20 @@
+# Манифест проверки диагностики (tools/test-diag.sh): программа пишет в лог,
+# что попросят; задания не запускаются — от их имени проверяется сеть.
+
+[program.app]
+command = ["/bin/log-fixture"]
+profile = "unrestricted"
+port = 3000
+
+[job.client]
+command = ["/bin/log-fixture"]
+profile = "bun"
+console = true
+outbound = ["dns", "10.0.2.2:18130", "10.0.2.2:18132", "api.test:18131", "meta.test:80"]
+
+# Без DNS: имён не узнать.
+[job.nodns]
+command = ["/bin/log-fixture"]
+profile = "bun"
+console = true
+outbound = ["10.0.2.2:18130"]

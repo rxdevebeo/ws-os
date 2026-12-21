@@ -1,0 +1,26 @@
+# Манифест проверки этапа 5 (tools/test-filter.sh): белые списки портов,
+# решения по адресам, защищённый журнал.
+
+ssh_allow = ["10.0.2.0/24"]
+http_allow = ["10.0.2.2", "203.0.113.0/24"]
+audit = true
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+allow = ["10.0.2.0/24"]
+machine_stats = true           # /bans показывает решения по адресам
+outbound = ["dns", "10.9.0.0/16:5432", "api.example.com:443"]
+
+# Порт для адресов, которых в QEMU нет: кадры хоста до него не доходят.
+[program.closed]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3100
+allow = ["192.0.2.0/24"]
+
+# Пороги решений по адресам (kernel/src/signals.rs): жёсткое — на 40-м
+# отказе разбора вместо 50.
+[signal.bad-request]
+hard_at = 40

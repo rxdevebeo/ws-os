@@ -1,0 +1,12 @@
+# Настоящее приложение на Python (этап 12): Datasette 0.65.7
+# (github.com/simonw/datasette) — веб-интерфейс и JSON API к SQLite.
+# База fixtures.db — демонстрационная база проекта (как на
+# latest.datasette.io), в образе, только чтение (-i). Сборка —
+# tools/py-realapps.sh, проверка — tools/test-python-apps.sh.
+
+[program.datasette]
+command = ["/usr/bin/python3.12", "-m", "datasette", "serve", "-i", "/app/fixtures.db", "-m", "/app/metadata.json", "-h", "127.0.0.1", "-p", "3000"]
+profile = "python"
+port = 3000
+memory_mib = 256
+seal = true

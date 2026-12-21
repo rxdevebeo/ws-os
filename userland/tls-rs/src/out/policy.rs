@@ -1,0 +1,700 @@
+//! Файл правил `/app/out.toml` (docs/technical/EGRESS.md): кто в какие каналы пишет,
+//! куда они ведут и каковы пределы. Он подписан вместе с выпуском.
+//! Неизвестный ключ — ошибка запуска: опечатка в пределе его не снимает.
+
+use super::rules::{self, Rule};
+use wsos_manifest::toml::{self, Entry, Section, Value};
+
+#[derive(Debug)]
+pub struct Policy {
+    pub apps: Vec<App>,
+    pub channels: Vec<Channel>,
+}
+
+/// Программа и её порт. Кто пришёл, решает ядро: соединиться с портом может
+/// только программа, в `outbound` которой он назван.
+#[derive(Debug)]
+pub struct App {
+    pub name: String,
+    pub listen: u16,
+    /// Номера каналов.
+    pub channels: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum To {
+    Url(String),
+    /// Адрес — секрет: читается при каждой отправке.
+    Secret(String),
+}
+
+/// Заголовок с ключом: имя и значение с `{}` на месте ключа.
+#[derive(Debug)]
+pub struct Auth {
+    pub secret: String,
+    pub header: String,
+    pub value: String,
+}
+
+#[derive(Debug)]
+pub struct Channel {
+    pub name: String,
+    pub auth: Option<Auth>,
+    /// Какие заголовки программы идут получателю.
+    pub forward: Vec<String>,
+    pub kind: Kind,
+}
+
+#[derive(Debug)]
+pub enum Kind {
+    /// Алерты: одинаковое — одним сообщением с числом.
+    Merge {
+        to: To,
+        /// Сюда же — предупреждения и ошибки ядра.
+        kernel: bool,
+        per_hour: u64,
+        repeat_s: u64,
+    },
+    /// Строки лога пачками.
+    Lines {
+        to: To,
+        /// Только вывод программ, без записей ядра.
+        output_only: bool,
+        /// Чей вывод; пусто — всех.
+        programs: Vec<String>,
+        logfmt: bool,
+        bytes_per_day: Option<u64>,
+    },
+    Queue(Queue),
+    Refuse {
+        to: To,
+        /// Пусто — `POST` на `to`, без проверки полей.
+        rules: Vec<Rule>,
+        per_minute: Option<u64>,
+        per_day: u64,
+    },
+}
+
+#[derive(Debug)]
+pub struct Queue {
+    /// `None` — адреса добавляет приложение.
+    pub to: Option<To>,
+    pub dynamic: Option<Dynamic>,
+    /// Секрет, которым подписывается тело.
+    pub sign: Option<String>,
+    pub per_minute: Option<u64>,
+    pub per_day: Option<u64>,
+    pub max: usize,
+    pub max_bytes: u64,
+    pub keep_s: u64,
+}
+
+#[derive(Debug)]
+pub struct Dynamic {
+    pub new_per_day: u64,
+    pub total: usize,
+    pub hold_s: u64,
+    pub approve: bool,
+    pub per_target_day: u64,
+}
+
+impl Policy {
+    pub fn parse(text: &str) -> Result<Policy, String> {
+        let sections = toml::parse(text).map_err(|e| format!("line {}: {}", e.line, e.msg))?;
+        let mut channels: Vec<Channel> = Vec::new();
+        for s in &sections {
+            match s.kind.as_str() {
+                "" if s.entries.is_empty() => {}
+                "app" | "allow" => {}
+                "channel" => channels.push(parse_channel(s)?),
+                _ => {
+                    return Err(format!(
+                        "line {}: sections are [app.NAME], [channel.NAME] and [allow.NAME]",
+                        s.line
+                    ));
+                }
+            }
+        }
+        for s in sections.iter().filter(|s| s.kind == "allow") {
+            let (channel, rule) = rules::parse_rule(s)?;
+            match channels
+                .iter_mut()
+                .find(|c| c.name == channel)
+                .map(|c| &mut c.kind)
+            {
+                Some(Kind::Refuse { rules, .. }) => rules.push(rule),
+                _ => {
+                    return Err(format!(
+                        "line {}: no [channel.{channel}] with overflow = \"refuse\"",
+                        s.line
+                    ));
+                }
+            }
+        }
+        for (c, s) in channels
+            .iter()
+            .zip(sections.iter().filter(|s| s.kind == "channel"))
+        {
+            check_refuse(c, s)?;
+        }
+        let mut apps: Vec<App> = Vec::new();
+        for s in sections.iter().filter(|s| s.kind == "app") {
+            let app = parse_app(s, &channels)?;
+            if apps.iter().any(|a| a.listen == app.listen) {
+                return Err(format!(
+                    "line {}: port {} is taken by another app",
+                    s.line, app.listen
+                ));
+            }
+            apps.push(app);
+        }
+        for (i, c) in channels.iter().enumerate() {
+            let fed = matches!(
+                c.kind,
+                Kind::Merge { kernel: true, .. } | Kind::Lines { .. }
+            );
+            if !fed && !apps.iter().any(|a| a.channels.contains(&i)) {
+                return Err(format!("channel {}: nobody writes to it", c.name));
+            }
+            // Адреса и ключи одной программы другой не видны.
+            let writers = apps.iter().filter(|a| a.channels.contains(&i)).count();
+            if writers > 1 && matches!(&c.kind, Kind::Queue(q) if q.dynamic.is_some()) {
+                return Err(format!(
+                    "channel {}: with to = \"dynamic\" it belongs to one app",
+                    c.name
+                ));
+            }
+        }
+        if channels.is_empty() {
+            return Err("no [channel.NAME]".into());
+        }
+        Ok(Policy { apps, channels })
+    }
+
+    /// Нужен ли лог ядра: программе — `notify = true` в манифесте.
+    pub fn reads_log(&self) -> bool {
+        self.channels.iter().any(|c| {
+            matches!(
+                c.kind,
+                Kind::Merge { kernel: true, .. } | Kind::Lines { .. }
+            )
+        })
+    }
+
+    pub fn has_dynamic(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|c| matches!(&c.kind, Kind::Queue(q) if q.dynamic.is_some()))
+    }
+
+    /// Нужен ли том: суточные квоты и очередь.
+    pub fn needs_volume(&self) -> bool {
+        self.channels.iter().any(|c| match &c.kind {
+            Kind::Queue(_) | Kind::Refuse { .. } => true,
+            Kind::Merge { .. } | Kind::Lines { .. } => false,
+        })
+    }
+}
+
+/// Ключи секции; чужой ключ — ошибка.
+pub struct Keys<'a> {
+    section: &'a Section,
+}
+
+impl<'a> Keys<'a> {
+    pub fn new(section: &'a Section, known: &[&str]) -> Result<Keys<'a>, String> {
+        match section
+            .entries
+            .iter()
+            .find(|e| !known.contains(&e.key.as_str()))
+        {
+            Some(e) => Err(format!("line {}: unknown key {} here", e.line, e.key)),
+            None => Ok(Keys { section }),
+        }
+    }
+
+    fn entry(&self, key: &str) -> Option<&'a Entry> {
+        self.section.entries.iter().find(|e| e.key == key)
+    }
+
+    pub fn str(&self, key: &str) -> Result<Option<&'a str>, String> {
+        match self.entry(key).map(|e| (&e.value, e.line)) {
+            None => Ok(None),
+            Some((Value::Str(v), _)) => Ok(Some(v)),
+            Some((_, line)) => Err(format!("line {line}: {key} is a string")),
+        }
+    }
+
+    pub fn need(&self, key: &str) -> Result<&'a str, String> {
+        self.str(key)?.filter(|v| !v.is_empty()).ok_or_else(|| {
+            format!(
+                "line {}: {} needs {key}",
+                self.section.line, self.section.name
+            )
+        })
+    }
+
+    pub fn int(&self, key: &str) -> Result<Option<u64>, String> {
+        match self.entry(key).map(|e| (&e.value, e.line)) {
+            None => Ok(None),
+            Some((Value::Int(v), _)) => Ok(Some(*v)),
+            Some((_, line)) => Err(format!("line {line}: {key} is a number")),
+        }
+    }
+
+    fn bool(&self, key: &str) -> Result<bool, String> {
+        match self.entry(key).map(|e| (&e.value, e.line)) {
+            None => Ok(false),
+            Some((Value::Bool(v), _)) => Ok(*v),
+            Some((_, line)) => Err(format!("line {line}: {key} is true or false")),
+        }
+    }
+
+    pub fn list(&self, key: &str) -> Result<&'a [String], String> {
+        match self.entry(key).map(|e| (&e.value, e.line)) {
+            None => Ok(&[]),
+            Some((Value::List(v), _)) => Ok(v),
+            Some((_, line)) => Err(format!("line {line}: {key} is a list of strings")),
+        }
+    }
+
+    /// Список `поле=значение`.
+    pub fn pairs(&self, key: &str) -> Result<Vec<(&'a str, &'a str)>, String> {
+        self.list(key)?
+            .iter()
+            .map(|p| {
+                p.split_once('=')
+                    .filter(|(f, v)| !f.is_empty() && !v.is_empty())
+                    .ok_or_else(|| {
+                        format!("{}: {key}: {p:?} is not FIELD=VALUE", self.section.name)
+                    })
+            })
+            .collect()
+    }
+
+    /// Число не меньше 1; без ключа — `default`.
+    fn count(&self, key: &str, default: Option<u64>) -> Result<Option<u64>, String> {
+        match self.int(key)? {
+            Some(0) => Err(format!(
+                "line {}: {}: {key} is at least 1",
+                self.section.line, self.section.name
+            )),
+            Some(n) => Ok(Some(n)),
+            None => Ok(default),
+        }
+    }
+
+    fn need_count(&self, key: &str) -> Result<u64, String> {
+        self.count(key, None)?.ok_or_else(|| {
+            format!(
+                "line {}: {} needs {key}",
+                self.section.line, self.section.name
+            )
+        })
+    }
+
+    /// `30s`, `10m`, `12h`, `3d`.
+    fn duration(&self, key: &str, default: u64) -> Result<u64, String> {
+        let Some(text) = self.str(key)? else {
+            return Ok(default);
+        };
+        let unit = |u: char| match u {
+            's' => Some(1),
+            'm' => Some(60),
+            'h' => Some(3600),
+            'd' => Some(86400),
+            _ => None,
+        };
+        text.chars()
+            .last()
+            .and_then(unit)
+            .and_then(|u| {
+                text[..text.len() - 1]
+                    .parse::<u32>()
+                    .ok()
+                    .map(|n| u64::from(n) * u)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "line {}: {}: {key} is a time like \"30s\", \"10m\", \"12h\" or \"3d\"",
+                    self.section.line, self.section.name
+                )
+            })
+    }
+}
+
+/// Эти заголовки шлюз пишет сам.
+const OWN_HEADERS: [&str; 11] = [
+    "host",
+    "connection",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "accept",
+    "user-agent",
+    "expect",
+    "webhook-id",
+    "webhook-timestamp",
+    "webhook-signature",
+];
+
+const COMMON: [&str; 5] = ["to", "overflow", "secret", "header", "forward"];
+
+fn parse_channel(s: &Section) -> Result<Channel, String> {
+    let any = Keys { section: s };
+    let at = |why: &str| format!("line {}: channel {}: {why}", s.line, s.name);
+    let keys = |own: &[&str]| Keys::new(s, &[&COMMON[..], own].concat());
+    let to = any.need("to")?;
+    let from = any.str("from")?;
+    let kind = match (any.need("overflow")?, from) {
+        ("merge", None | Some("kernel")) => {
+            let k = keys(&["from", "per_hour", "repeat"])?;
+            Kind::Merge {
+                to: address(to, &["https://", "http://"]).ok_or_else(|| at(TO_ALERTS))?,
+                kernel: from.is_some(),
+                per_hour: k
+                    .count("per_hour", Some(20))?
+                    .filter(|n| *n <= 1000)
+                    .ok_or_else(|| at("per_hour is 1..1000"))?,
+                repeat_s: k.duration("repeat", 3600)?.max(1),
+            }
+        }
+        ("merge", Some(source @ ("log" | "output"))) => {
+            let k = keys(&["from", "programs", "format", "mib_per_day"])?;
+            let programs = k.list("programs")?.to_vec();
+            if source == "log" && !programs.is_empty() {
+                return Err(at("programs is for from = \"output\""));
+            }
+            Kind::Lines {
+                to: address(to, &["https://", "http://", "tcp://"]).ok_or_else(|| at(TO_LOGS))?,
+                output_only: source == "output",
+                programs,
+                logfmt: match k.str("format")? {
+                    None | Some("json") => false,
+                    Some("logfmt") => true,
+                    Some(_) => return Err(at("format is json or logfmt")),
+                },
+                bytes_per_day: k
+                    .count("mib_per_day", None)?
+                    .map(|n| n.saturating_mul(1 << 20)),
+            }
+        }
+        ("merge", Some(_)) => return Err(at("from is kernel, output or log")),
+        ("queue", None) => Kind::Queue(parse_queue(s, to)?),
+        ("refuse", None) => {
+            let k = keys(&["per_minute", "per_day"])?;
+            Kind::Refuse {
+                to: address(to, &["https://", LOCAL]).ok_or_else(|| at(TO_KEYS))?,
+                rules: Vec::new(),
+                per_minute: k.count("per_minute", None)?,
+                // Нет предела — проверит `check_refuse`.
+                per_day: k.count("per_day", None)?.unwrap_or(0),
+            }
+        }
+        ("queue" | "refuse", Some(_)) => return Err(at("from is for overflow = \"merge\"")),
+        _ => return Err(at("overflow is merge, queue or refuse")),
+    };
+    let auth = parse_auth(&any, &at)?;
+    // Секрет заголовка не уходит открытым текстом.
+    if auth.is_some()
+        && ["http://", "tcp://"]
+            .iter()
+            .any(|p| to.starts_with(p) && !to.starts_with(LOCAL))
+    {
+        return Err(at("secret is sent only over https://"));
+    }
+    let dynamic = matches!(&kind, Kind::Queue(q) if q.dynamic.is_some());
+    if auth.is_some() && dynamic {
+        return Err(at("secret would go to every address: use sign"));
+    }
+    let forward = any.list("forward")?;
+    if !forward.is_empty() && matches!(kind, Kind::Merge { .. } | Kind::Lines { .. }) {
+        return Err(at("forward is for overflow = \"queue\" or \"refuse\""));
+    }
+    if let Some(f) = forward.iter().find(|f| {
+        !is_header_name(f)
+            || auth
+                .as_ref()
+                .is_some_and(|a| f.eq_ignore_ascii_case(&a.header))
+            || OWN_HEADERS.contains(&f.to_ascii_lowercase().as_str())
+    }) {
+        return Err(at(&format!(
+            "forward: {f} is set by the gateway or is not a header name"
+        )));
+    }
+    Ok(Channel {
+        name: s.name.clone(),
+        auth,
+        forward: forward.to_vec(),
+        kind,
+    })
+}
+
+const LOCAL: &str = "http://127.0.0.1:";
+const TO_ALERTS: &str = "to is https://… or \"secret:NAME\"";
+const TO_LOGS: &str = "to is https://…, http://…, tcp://NAME:PORT or \"secret:NAME\"";
+const TO_KEYS: &str = "to is https://NAME[:PORT][/PATH] or \"secret:NAME\"";
+
+fn address(to: &str, schemes: &[&str]) -> Option<To> {
+    if let Some(name) = to.strip_prefix("secret:") {
+        return is_secret(name).then(|| To::Secret(name.into()));
+    }
+    is_url(to, schemes).then(|| To::Url(to.into()))
+}
+
+/// Адрес с одной из схем, с именем хоста, без `имя@`, пробелов и `#`.
+pub fn is_url(url: &str, schemes: &[&str]) -> bool {
+    let Some(rest) = schemes
+        .iter()
+        .find(|s| url.starts_with(**s))
+        .and_then(|_| url.split_once("://"))
+        .map(|(_, rest)| rest)
+    else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+        && url.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
+}
+
+fn is_secret(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn is_header_name(n: &str) -> bool {
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_auth(k: &Keys, at: &impl Fn(&str) -> String) -> Result<Option<Auth>, String> {
+    let header = k.str("header")?;
+    let Some(secret) = k.str("secret")? else {
+        return match header {
+            None => Ok(None),
+            Some(_) => Err(at("header needs secret")),
+        };
+    };
+    if !is_secret(secret) {
+        return Err(at("secret is a name from secrets of the manifest"));
+    }
+    let (header, value) = header
+        .unwrap_or("Authorization: Bearer {}")
+        .split_once(':')
+        .map(|(n, v)| (n.trim(), v.trim()))
+        .filter(|(n, v)| is_header_name(n) && v.matches("{}").count() == 1)
+        .ok_or_else(|| at("header is NAME: VALUE with {} for the key"))?;
+    Ok(Some(Auth {
+        secret: secret.into(),
+        header: header.into(),
+        value: value.into(),
+    }))
+}
+
+fn parse_queue(s: &Section, to: &str) -> Result<Queue, String> {
+    let at = |why: &str| format!("line {}: channel {}: {why}", s.line, s.name);
+    let mut known = COMMON.to_vec();
+    known.extend([
+        "sign",
+        "per_minute",
+        "per_day",
+        "queue_max",
+        "queue_mib",
+        "keep",
+    ]);
+    let is_dynamic = to == "dynamic";
+    if is_dynamic {
+        known.extend(["new_per_day", "total", "hold", "approve", "per_target_day"]);
+    }
+    let k = Keys::new(s, &known)?;
+    let sign = k.str("sign")?;
+    if sign.is_some_and(|n| !is_secret(n)) {
+        return Err(at("sign is a name from secrets of the manifest"));
+    }
+    let dynamic = is_dynamic
+        .then(|| {
+            // Без подписи получатель не отличит чужой запрос от нашего.
+            if sign.is_none() {
+                return Err(at("to = \"dynamic\" needs sign"));
+            }
+            Ok(Dynamic {
+                new_per_day: k.need_count("new_per_day")?,
+                total: usize::try_from(k.need_count("total")?)
+                    .ok()
+                    .filter(|n| *n <= 10_000)
+                    .ok_or_else(|| at("total is up to 10000"))?,
+                hold_s: k.duration("hold", 600)?,
+                approve: k.bool("approve")?,
+                per_target_day: k.need_count("per_target_day")?,
+            })
+        })
+        .transpose()?;
+    let to = match dynamic {
+        Some(_) => None,
+        None => Some(address(to, &["https://", LOCAL]).ok_or_else(|| at(TO_KEYS))?),
+    };
+    Ok(Queue {
+        to,
+        dynamic,
+        sign: sign.map(str::to_string),
+        per_minute: k.count("per_minute", None)?,
+        per_day: k.count("per_day", None)?,
+        max: k
+            .count("queue_max", Some(1000))?
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n <= 100_000)
+            .ok_or_else(|| at("queue_max is 1..100000"))?,
+        max_bytes: k
+            .count("queue_mib", Some(16))?
+            .unwrap_or(16)
+            .saturating_mul(1 << 20),
+        keep_s: k.duration("keep", 3 * 86400)?.max(1),
+    })
+}
+
+/// Пределы `refuse`: у канала целиком либо в каждом правиле.
+fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
+    let Kind::Refuse {
+        to,
+        rules,
+        per_minute,
+        per_day,
+    } = &c.kind
+    else {
+        return Ok(());
+    };
+    let at = |why: &str| Err(format!("line {}: channel {}: {why}", s.line, s.name));
+    if rules.is_empty() {
+        return if *per_day == 0 {
+            at("per_day or [allow.*] rules are required")
+        } else {
+            Ok(())
+        };
+    }
+    if *per_day != 0 || per_minute.is_some() {
+        return at("with [allow.*] rules the limits are in the rules");
+    }
+    match to {
+        // Путь берётся из запроса программы.
+        To::Url(url) if url.matches('/').count() == 2 => Ok(()),
+        To::Url(_) => at("with [allow.*] rules to has no path"),
+        To::Secret(_) => at("with [allow.*] rules to is not a secret"),
+    }
+}
+
+fn parse_app(s: &Section, channels: &[Channel]) -> Result<App, String> {
+    let k = Keys::new(s, &["listen", "channels"])?;
+    let at = |why: &str| format!("line {}: app {}: {why}", s.line, s.name);
+    let listen = k
+        .int("listen")?
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0)
+        .ok_or_else(|| at("listen is a port"))?;
+    let mut own = Vec::new();
+    for name in k.list("channels")? {
+        let i = channels
+            .iter()
+            .position(|c| c.name == *name)
+            .ok_or_else(|| at(&format!("no [channel.{name}]")))?;
+        if own.contains(&i) {
+            return Err(at(&format!("channel {name} is named twice")));
+        }
+        if matches!(channels[i].kind, Kind::Lines { .. }) {
+            return Err(at(&format!(
+                "channel {name} takes the log, programs do not write to it"
+            )));
+        }
+        own.push(i);
+    }
+    if own.is_empty() {
+        return Err(at("no channels"));
+    }
+    Ok(App {
+        name: s.name.clone(),
+        listen,
+        channels: own,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Файл из docs/technical/EGRESS.md: пример обязан разбираться.
+    fn example() -> &'static str {
+        let doc = include_str!("../../../../docs/technical/EGRESS.md");
+        let from = doc.find("```toml\n[app.").expect("example") + "```toml\n".len();
+        &doc[from..from + doc[from..].find("```").unwrap()]
+    }
+
+    #[test]
+    fn the_documented_example_is_valid() {
+        let p = Policy::parse(example()).unwrap();
+        assert!(p.reads_log() && p.has_dynamic() && p.needs_volume());
+        let names: Vec<_> = p.channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["alerts", "logs", "hooks", "mail", "refund", "pay"]);
+        let hooks = p.channels.iter().find(|c| c.name == "hooks").unwrap();
+        let Kind::Queue(q) = &hooks.kind else {
+            panic!()
+        };
+        let d = q.dynamic.as_ref().unwrap();
+        assert_eq!((d.new_per_day, d.total, d.hold_s), (10, 500, 600));
+        assert!(!d.approve);
+    }
+
+    #[test]
+    fn mistakes_are_errors() {
+        let ok = "[app.shop]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\n";
+        let check = |body: &str| Policy::parse(&format!("{ok}{body}"));
+        let merge = "to = \"secret:u\"\noverflow = \"merge\"\n";
+        let queue = "to = \"https://a.test/x\"\noverflow = \"queue\"\n";
+        let refuse = "to = \"https://a.test/x\"\noverflow = \"refuse\"\nper_day = 1\n";
+        let hooks = "to = \"dynamic\"\noverflow = \"queue\"\nsign = \"k\"\nnew_per_day = 1\ntotal = 1\nper_target_day = 1\n";
+        for good in [merge, queue, refuse, hooks] {
+            check(good).unwrap();
+        }
+        for (base, extra) in [
+            (merge, "per_day = 1"),
+            (merge, "per_hour = 0"),
+            (merge, "per_hour = 1001"),
+            (merge, "repeat = \"1w\""),
+            (merge, "repeat = \"\""),
+            (merge, "from = \"stdin\""),
+            (merge, "from = \"log\""),
+            (merge, "header = \"X: {}\""),
+            (merge, "forward = [\"X-A\"]"),
+            (queue, "from = \"kernel\""),
+            (queue, "new_per_day = 1"),
+            (queue, "queue_max = 0"),
+            (queue, "forward = [\"Webhook-Id\"]"),
+            (refuse, "secret = \"a/b\""),
+            (refuse, "secret = \"k\"\nheader = \"Authorization\""),
+            (hooks, "secret = \"k\""),
+            (hooks, "approve = 1"),
+        ] {
+            let text = format!("{base}{extra}\n");
+            assert!(check(&text).is_err(), "{text}");
+        }
+        for body in [
+            "to = \"https://a.test\"\n",
+            "overflow = \"merge\"\n",
+            "to = \"https://a.test/x\"\noverflow = \"refuse\"\n",
+            "to = \"http://a.test/x\"\noverflow = \"refuse\"\nper_day = 1\n",
+            "to = \"http://a.test/x\"\noverflow = \"merge\"\nsecret = \"k\"\n",
+            "to = \"https://u@a.test/x\"\noverflow = \"queue\"\n",
+            "to = \"https://\"\noverflow = \"queue\"\n",
+            "to = \"tcp://a.test:1\"\noverflow = \"merge\"\n",
+            "to = \"dynamic\"\noverflow = \"queue\"\nnew_per_day = 1\ntotal = 1\nper_target_day = 1\n",
+            "to = \"dynamic\"\noverflow = \"merge\"\n",
+        ] {
+            assert!(check(body).is_err(), "{body}");
+        }
+        // Канал без писателя и канал лога у программы.
+        assert!(Policy::parse("[channel.c]\nto = \"secret:u\"\noverflow = \"merge\"\n").is_err());
+        assert!(Policy::parse("").is_err());
+    }
+}

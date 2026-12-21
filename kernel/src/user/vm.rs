@@ -1,0 +1,1483 @@
+//! Адресное пространство процесса: области памяти (VMA) и страницы по обращению.
+//!
+//! Своя таблица 4-го уровня: нижняя половина (до `USER_END`) — память
+//! программы, верхняя — общая с ядром (записи 256..511 копируются из таблицы
+//! ядра; все они созданы заранее, `memory::prefill_kernel_half`).
+//!
+//! Память программы описывается областями (`Vma`): начало, конец, права. `mmap`
+//! только добавляет область; кадр выделяется при первом обращении к странице
+//! (page fault, [`AddressSpace::handle_fault`]) и обнуляется. Поэтому резерв
+//! Bun в гигабайты (`MAP_NORESERVE`) ничего не стоит, пока его не трогают.
+//! `munmap`, `madvise(MADV_DONTNEED)` и выход процесса возвращают кадры
+//! (`memory::free_frame`), при выходе освобождаются и таблицы страниц.
+//!
+//! Отображения файлов: копия страницы при обращении (MAP_PRIVATE) или сами
+//! кадры файла в памяти (MAP_SHARED, `Backing::Shared`). Файлы выпуска и так
+//! лежат в памяти целиком: страницы кода и данных без права записи — сами
+//! кадры архива ([`IMAGE_PAGE`]), одни на все процессы. Копия — когда
+//! странице нужна запись (`.data`, перемещения, `mprotect`).
+//!
+//! Ядро пишет в память программы и читает её через отображение физической
+//! памяти; ещё не выделенные страницы при этом выделяются, как при обращении.
+
+use super::uaddr::Pages;
+use crate::fs::{DataOwner, MemFile};
+use crate::memory::{self, PAGE_SIZE};
+use crate::memprof::{Op, Timer};
+use crate::metrics;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use wsos_vmarea::tables::{BLOCK, MapError, Memory, Tables};
+use wsos_vmarea::{Area, AreaError, Areas, Source};
+pub use wsos_vmarea::{Prot, USER_END};
+use x86_64::registers::control::{Cr3, Cr3Flags};
+use x86_64::structures::paging::{PageTable, PageTableFlags, PhysFrame};
+use x86_64::{PhysAddr, VirtAddr};
+
+/// Нижняя граница для `mmap` без адреса: ниже — исполняемый файл и куча.
+const MMAP_MIN: u64 = 0x0000_1000_0000;
+/// Верх области `mmap` (ниже стека и зазора под него).
+pub const MMAP_TOP: u64 = 0x7ff0_0000_0000;
+/// Окно `MAP_32BIT`, как в Linux: второй гигабайт. Ниже — программа без PIE и
+/// её растущая куча.
+const LOW_MIN: u64 = 1 << 30;
+pub const LOW_TOP: u64 = 1 << 31;
+/// Предел областей процесса (Vec в куче ядра, ~48 байт на область). Вызов,
+/// после которого их стало бы больше, — ENOMEM, как `vm.max_map_count` в Linux.
+pub const MAX_VMAS: usize = 16384;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmError {
+    /// Нет физической памяти (ENOMEM).
+    NoMemory,
+    /// Адрес вне памяти программы или не отображён (EFAULT).
+    Fault,
+    /// Нет свободного места под область или неверные аргументы (ENOMEM/EINVAL).
+    NoSpace,
+    /// Права не позволяют: запись в MAP_SHARED файла, открытого только на
+    /// чтение (EACCES).
+    Access,
+}
+
+/// Почему обращение к странице не выполнить ([`AddressSpace::handle_fault`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Области нет или права не те — `SIGSEGV`.
+    Access,
+    /// За концом файла в отображении `MAP_SHARED` — `SIGBUS`.
+    PastEnd,
+    /// Память: предел процесса, его доля или кадры машины — `SIGKILL`, как
+    /// OOM в Linux. `SIGSEGV` программа приняла бы за свою ошибку.
+    NoMemory,
+}
+
+/// Флаги страницы для прав области. Для PROT_NONE страница остаётся
+/// присутствующей, но без доступа из кольца 3: обращение программы — отказ,
+/// а данные сохраняются до возврата прав (как в Linux).
+fn prot_flags(prot: Prot) -> PageTableFlags {
+    if !prot.accessible() {
+        return PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
+    }
+    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    if prot.write {
+        flags |= PageTableFlags::WRITABLE;
+    }
+    if !prot.exec {
+        flags |= PageTableFlags::NO_EXECUTE;
+    }
+    flags
+}
+
+/// Копирование памяти программы с другого ядра (`user::fast`): обход
+/// таблицы `pml4` без блокировки пространства и без выделения страниц.
+/// Каждая страница `[va, va + len)` должна быть уже отображена и доступна
+/// программе (USER, при `write` — и WRITABLE), как при её собственном
+/// обращении; иначе `false` (вызов — на CPU 0, там страница появится по
+/// обращению). `f(phys, смещение, длина)` — по кускам внутри страниц.
+///
+/// Записи таблицы живы до конца вызова: пока поток на другом ядре, CPU 0 не
+/// снимает и не ограничивает отображения процесса, не выведя его оттуда
+/// (`smp::evict` в `free_pages` и `protect`), а новые записи только
+/// добавляются.
+pub fn present_copy(
+    pml4: u64,
+    va: u64,
+    len: usize,
+    write: bool,
+    mut f: impl FnMut(u64, usize, usize),
+) -> bool {
+    let Some(end) = va.checked_add(len as u64) else {
+        return false;
+    };
+    if end > USER_END {
+        return false;
+    }
+    let mut done = 0;
+    while done < len {
+        let addr = va + done as u64;
+        let n = ((PAGE_SIZE - (addr & (PAGE_SIZE - 1))) as usize).min(len - done);
+        let Some(phys) = present_phys(pml4, addr, write) else {
+            return false;
+        };
+        f(phys, done, n);
+        done += n;
+    }
+    true
+}
+
+fn present_phys(pml4: u64, va: u64, write: bool) -> Option<u64> {
+    const PRESENT: u64 = 1;
+    const WRITABLE: u64 = 1 << 1;
+    const USER: u64 = 1 << 2;
+    const DIRTY: u64 = 1 << 6;
+    const HUGE: u64 = 1 << 7;
+    const ADDR: u64 = 0x000f_ffff_ffff_f000;
+    let need = PRESENT | USER | if write { WRITABLE } else { 0 };
+    let mut table = pml4 & ADDR;
+    for shift in [39u32, 30, 21, 12] {
+        let index = ((va >> shift) & 511) as usize;
+        // SAFETY: таблица этого процесса через отображение памяти ядра;
+        // запись читается целиком (выровненные 8 байт).
+        let e = unsafe {
+            core::ptr::read_volatile((memory::phys_to_virt(table) as *const u64).add(index))
+        };
+        if e & need != need {
+            return None;
+        }
+        if shift != 12 && e & HUGE != 0 {
+            // Блок программы (`huge`): своя память, отметки записи не нужны.
+            return (shift == 21).then(|| (e & ADDR) + (va & (BLOCK - 1)));
+        }
+        if write && shift == 12 && e & FILE_PAGE.bits() != 0 && e & DIRTY == 0 {
+            // Ядро пишет через своё отображение: бит Dirty за процессор.
+            // SAFETY: та же запись; соседние биты атомарное «или» не меняет.
+            unsafe {
+                AtomicU64::from_ptr((memory::phys_to_virt(table) as *mut u64).add(index))
+                    .fetch_or(DIRTY, Ordering::Relaxed);
+            }
+        }
+        table = e & ADDR;
+    }
+    Some(table + (va & (PAGE_SIZE - 1)))
+}
+
+/// Источник страниц отображения файла.
+#[derive(Clone)]
+pub enum Backing {
+    /// Данные (срез ramdisk, синтетический файл): при обращении страница
+    /// заполняется копией, за концом файла — нулями. `false` — MAP_SHARED:
+    /// такой файл открыт только на чтение, и `mprotect` права записи не даст.
+    Data(super::files::Data, bool),
+    /// Файл в памяти, MAP_PRIVATE: копия страницы при первом обращении.
+    Private(Arc<MemFile>),
+    /// Файл в памяти, MAP_SHARED: отображаются сами кадры файла, запись
+    /// видна в файле и другим отображениям.
+    Shared(SharedMap),
+}
+
+/// Отображение MAP_SHARED файла в памяти. Пока такие есть, усечение файла
+/// не освобождает его кадры (`MemFile::truncate`).
+/// `writable` — файл открыт на запись: только тогда `mprotect` может
+/// добавить отображению право записи.
+pub struct SharedMap(Arc<MemFile>, bool);
+
+impl SharedMap {
+    pub fn new(file: Arc<MemFile>, writable: bool) -> Self {
+        file.map_added();
+        Self(file, writable)
+    }
+}
+
+impl Clone for SharedMap {
+    fn clone(&self) -> Self {
+        Self::new(self.0.clone(), self.1)
+    }
+}
+
+impl Source for Backing {
+    /// Право записи нельзя дать MAP_SHARED файла, открытого только на чтение.
+    fn may_write(&self) -> bool {
+        match self {
+            Backing::Data(_, writable) => *writable,
+            Backing::Private(_) => true,
+            Backing::Shared(map) => map.1,
+        }
+    }
+}
+
+impl Drop for SharedMap {
+    fn drop(&mut self) {
+        self.0.map_removed();
+    }
+}
+
+#[cfg(feature = "vm-audit")]
+#[path = "vm_audit.rs"]
+mod audit;
+
+/// Бит записи таблицы страниц, свободный для ОС: страница — кадр файла
+/// (MAP_SHARED), а не свой кадр программы. Такой кадр при снятии
+/// отображения не освобождается.
+const FILE_PAGE: PageTableFlags = PageTableFlags::BIT_9;
+
+/// Бит записи таблицы страниц вместе с [`FILE_PAGE`]: кадр архива выпуска.
+/// Его видят другие процессы и само ядро, поэтому права записи такая
+/// страница не получает никогда: `mprotect` с записью и загрузчик сначала
+/// снимают её, и следующее обращение получает копию. Кадры живут, пока живы
+/// процессы поколения (`swap::free_later`).
+const IMAGE_PAGE: PageTableFlags = PageTableFlags::BIT_10;
+
+/// Вместе с тронутой страницей архива отображаются её соседи в этом окне:
+/// копировать их не надо, а отказов при запуске меньше.
+const IMAGE_WINDOW: u64 = 16 * PAGE_SIZE;
+
+/// Кадр архива со страницей файла со смещения `off`. Только целая страница
+/// файла на границе страницы: в неполной дальше лежит чужой файл. Файлы ELF
+/// сборщик выравнивает (`tools/bundle.py`).
+fn image_frame(source: &Backing, off: u64) -> Option<u64> {
+    let Backing::Data(super::files::Data::Static(bytes), _) = source else {
+        return None;
+    };
+    let from = usize::try_from(off).ok()?;
+    let page = bytes.get(from..from.checked_add(PAGE_SIZE as usize)?)?;
+    let virt = page.as_ptr() as u64;
+    if !virt.is_multiple_of(PAGE_SIZE) {
+        return None;
+    }
+    memory::virt_to_phys(virt).filter(|p| p.is_multiple_of(PAGE_SIZE))
+}
+
+// Запись в отображённый файл. Страница MAP_SHARED сначала отображается без
+// права записи; первая запись после каждой фиксации приходит отказом
+// ([`AddressSpace::open_page`]): страница отмечается изменённой, счёт области
+// `/data` растёт сразу, а не при фиксации, и программа ждёт своей порции
+// (`volume::admit`), как при `write`. Фиксация ([`AddressSpace::harvest`])
+// право снова снимает. Запись между отметкой и снимком страницы по-прежнему
+// видна по биту Dirty.
+
+/// Область памяти `[start, end)` с правами и источником страниц
+/// (`wsos_vmarea::Area`).
+pub type Vma = Area<Backing>;
+
+/// Обнулённый кадр для страницы или таблицы.
+fn zeroed_frame() -> Option<u64> {
+    let timer = Timer::start(Op::Frame);
+    let phys = memory::alloc_frame_user()?;
+    timer.stop();
+    // SAFETY: кадр только что выделен и доступен через отображение памяти.
+    unsafe { core::ptr::write_bytes(memory::phys_to_virt(phys) as *mut u8, 0, PAGE_SIZE as usize) };
+    Some(phys)
+}
+
+pub struct AddressSpace {
+    pml4: PhysFrame,
+    /// Области, упорядочены по адресу, не пересекаются (`wsos_vmarea`).
+    vmas: Areas<Backing>,
+    /// Верх области `mmap` без адреса: `MMAP_TOP` минус случайный сдвиг
+    /// (ASLR, [`AddressSpace::set_mmap_top`]).
+    mmap_top: u64,
+    /// Страницы памяти процесса (свои кадры, без отображений файлов) и их
+    /// предел из манифеста (`memory_mib`; 0 — без предела).
+    pages: u64,
+    /// Из них таблицы страниц.
+    table_pages: u64,
+    page_limit: u64,
+    /// Наибольшее `pages` за жизнь процесса (`ru_maxrss` в `getrusage`).
+    pages_peak: u64,
+    /// Отображённые страницы архива выпуска ([`IMAGE_PAGE`]): общие с другими
+    /// процессами, в предел не входят.
+    image_pages: u64,
+    /// Сообщение об исчерпании предела уже было.
+    memory_warned: bool,
+    /// Отображённые файлы (ELF и `mmap` с дескриптором): по ним отчёт о
+    /// падении называет модуль и смещение в нём (`bun+0x1234`).
+    images: Vec<Image>,
+    /// Область `/data`, в отображённый файл которой писало само ядро (`read`
+    /// в такую память): порции программа ждёт после вызова.
+    wrote_shared: Option<Arc<DataOwner>>,
+}
+
+/// Первые обращения к анонимным страницам: чтения и записи программ, чтения и
+/// записи ядра в их вызовах.
+#[cfg(feature = "mem-profile")]
+pub static ANON_FAULTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Ответ [`AddressSpace::census`], в страницах (блоки — по 2 МиБ).
+#[cfg(feature = "mem-profile")]
+#[derive(Default)]
+pub struct Census {
+    pub areas: u64,
+    pub pages: u64,
+    pub tables: u64,
+    pub image: u64,
+    pub anon: u64,
+    /// Анонимные страницы из одних нулей; из них программа не писала никогда.
+    pub anon_zero: u64,
+    pub anon_clean: u64,
+    /// Копии страниц файлов; из них программа не писала.
+    pub copies: u64,
+    pub copies_clean: u64,
+    /// Блоки анонимной памяти, где есть страницы; страниц в них; занятые
+    /// наполовину и целиком.
+    pub blocks: u64,
+    pub block_pages: u64,
+    pub blocks_half: u64,
+    pub blocks_full: u64,
+}
+
+/// Файл, отображённый с адреса `start` до `end` от смещения `offset`.
+struct Image {
+    start: u64,
+    end: u64,
+    offset: u64,
+    path: Arc<str>,
+}
+
+/// Сколько отображений файлов помнить для отчёта о падении: у Bun с
+/// нативными модулями их десятки.
+const MAX_IMAGES: usize = 256;
+
+/// Столько из 512 страниц участка должно быть занято, чтобы он стал блоком:
+/// больше 1/16 лишней памяти блок не возьмёт.
+const DENSE: usize = 480;
+
+/// Право, которое ядро проверяет, обращаясь к памяти программы.
+#[derive(Clone, Copy)]
+enum Access {
+    Read,
+    Write,
+}
+
+/// Может ли список областей вырасти до `bytes` (запас кучи ядра).
+fn heap_allows(bytes: usize) -> bool {
+    memory::heap_allows(bytes as u64)
+}
+
+fn area_err(e: AreaError) -> VmError {
+    match e {
+        AreaError::NoMemory => VmError::NoMemory,
+        AreaError::Access => VmError::Access,
+    }
+}
+
+fn page_down(a: u64) -> u64 {
+    a & !(PAGE_SIZE - 1)
+}
+
+/// Таблицы пространства через отображение физической памяти. Вся логика —
+/// в `wsos_vmarea::tables`, здесь только обращение к одной записи.
+struct Physical;
+
+impl Memory for Physical {
+    fn read(&self, table: u64, index: usize) -> u64 {
+        // SAFETY: `table` — живая таблица пространства (контракт `Memory`),
+        // `index < 512`; запись читается целиком. Биты A и D процессор может
+        // поставить в это же время, остальные меняет только держатель
+        // блокировки пространства.
+        unsafe { (memory::phys_to_virt(table) as *const u64).add(index).read_volatile() }
+    }
+
+    fn write(&mut self, table: u64, index: usize, entry: u64) {
+        // SAFETY: как в `read`; пространство заблокировано (`&mut` у
+        // вызывающего), а перед сужением прав потоки выведены с других ядер.
+        unsafe { (memory::phys_to_virt(table) as *mut u64).add(index).write_volatile(entry) }
+    }
+
+    fn changed(&mut self, va: u64) {
+        flush(va);
+    }
+
+    fn parked(&self, block: u64) -> u64 {
+        memory::parked(block)
+    }
+
+    fn park(&mut self, block: u64, table: u64) {
+        if table == 0 {
+            metrics::USER_HUGE_SPLITS.inc();
+        }
+        memory::park(block, table);
+    }
+}
+
+/// Запись таблицы для кадра.
+fn leaf(frame: u64, flags: PageTableFlags) -> u64 {
+    frame | flags.bits()
+}
+
+fn flags_of(entry: u64) -> PageTableFlags {
+    PageTableFlags::from_bits_truncate(entry)
+}
+
+fn frame_of(entry: u64) -> u64 {
+    entry & wsos_vmarea::tables::FRAME
+}
+
+fn flush(va: u64) {
+    x86_64::instructions::tlb::flush(VirtAddr::new(va));
+}
+
+impl AddressSpace {
+    /// Пустая память программы и общая с ядром верхняя половина.
+    pub fn new() -> Result<Self, VmError> {
+        let root = zeroed_frame().ok_or(VmError::NoMemory)?;
+        let pml4 = PhysFrame::containing_address(PhysAddr::new(root));
+        let (current, _) = Cr3::read();
+        // SAFETY: обе таблицы — целые кадры, доступные через отображение памяти.
+        unsafe {
+            let src =
+                &*(memory::phys_to_virt(current.start_address().as_u64()) as *const PageTable);
+            let dst = &mut *(memory::phys_to_virt(pml4.start_address().as_u64()) as *mut PageTable);
+            for i in 256..512 {
+                dst[i] = src[i].clone();
+            }
+        }
+        Ok(Self {
+            pml4,
+            vmas: Areas::new(MAX_VMAS),
+            mmap_top: MMAP_TOP,
+            pages: 0,
+            table_pages: 0,
+            pages_peak: 0,
+            image_pages: 0,
+            page_limit: 0,
+            memory_warned: false,
+            images: Vec::new(),
+            wrote_shared: None,
+        })
+    }
+
+    fn tables(&self) -> Tables {
+        Tables::new(self.root())
+    }
+
+    pub fn vmas(&self) -> impl DoubleEndedIterator<Item = &Vma> + Clone {
+        self.vmas.iter()
+    }
+
+    /// Запоминает отображение файла `path` (смещение `offset` в файле —
+    /// с адреса `start`) для отчёта о падении. Записи, которые новое
+    /// отображение перекрыло, забываются.
+    pub fn note_image(&mut self, start: u64, end: u64, offset: u64, path: &str) {
+        self.images.retain(|i| i.end <= start || i.start >= end);
+        if self.images.len() >= MAX_IMAGES {
+            self.images.remove(0);
+        }
+        if heap_allows(path.len() + 64) && memory::try_grow(&mut self.images, 1) {
+            self.images.push(Image {
+                start,
+                end,
+                offset,
+                path: Arc::from(path),
+            });
+        }
+    }
+
+    /// Файл и смещение в нём для адреса `addr`, если там отображён файл:
+    /// для отчёта о падении. Анонимная область на месте снятого файла
+    /// (код JIT) — `None`.
+    pub fn image_at(&self, addr: u64) -> Option<(Arc<str>, u64)> {
+        self.vma_at(addr)?.file.as_ref()?;
+        self.images
+            .iter()
+            .find(|i| i.start <= addr && addr < i.end)
+            .map(|i| (i.path.clone(), addr - i.start + i.offset))
+    }
+
+    /// Свободен ли диапазон: ни одна область его не задевает.
+    pub fn is_free(&self, p: Pages) -> bool {
+        self.vmas.is_free(p)
+    }
+
+    /// Покрыт ли диапазон областями без пропусков.
+    pub fn is_covered(&self, p: Pages) -> bool {
+        self.vmas.is_covered(p)
+    }
+
+    pub fn vma_at(&self, addr: u64) -> Option<&Vma> {
+        self.vmas.at(addr)
+    }
+
+    /// Адрес в отображении `MAP_SHARED` файла, на странице за концом файла:
+    /// Linux отвечает на обращение `SIGBUS`, а не `SIGSEGV`.
+    fn past_shared_eof(&self, addr: u64) -> bool {
+        self.vma_at(addr).is_some_and(|v| match &v.file {
+            Some((Backing::Shared(map), off)) => {
+                let page = off + ((addr & !(PAGE_SIZE - 1)) - v.start);
+                page >= map.0.len().div_ceil(PAGE_SIZE) * PAGE_SIZE
+            }
+            _ => false,
+        })
+    }
+
+    /// Добавляет область; пересекающиеся части прежних областей удаляются
+    /// вместе со страницами (как MAP_FIXED).
+    pub fn add_vma(&mut self, p: Pages, prot: Prot) -> Result<(), VmError> {
+        self.add_vma_file(p, prot, None)
+    }
+
+    /// То же для отображения файла: `file` — данные и смещение для начала.
+    pub fn add_vma_file(
+        &mut self,
+        p: Pages,
+        prot: Prot,
+        file: Option<(Backing, u64)>,
+    ) -> Result<(), VmError> {
+        // Страницы бывают только внутри областей: на свободном месте нечего
+        // ни собирать, ни снимать. Так добавляются все сегменты нового
+        // процесса — без вывода потоков с ядер и обхода таблиц на каждый.
+        if self.vmas.is_free(p) {
+            return self
+                .vmas
+                .insert(p, prot, file, &mut heap_allows)
+                .map_err(area_err);
+        }
+        // Один запрет на всё: между сбором изменений и снятием страниц поток
+        // не запишет в прежний файл мимо учёта.
+        let evicted = crate::smp::evict(self.root());
+        self.harvest_held(p.start(), p.end(), Some(&evicted));
+        // Как в `unmap`: прежние отображения файла уходят после страниц,
+        // иначе их кадры освобождаются, пока старые PTE ещё видны другим
+        // потокам (аудит 2026-12-14, п. 2.5).
+        let held = self.hold_shared(p)?;
+        self.vmas
+            .insert(p, prot, file, &mut heap_allows)
+            .map_err(area_err)?;
+        self.drop_pages(p, &evicted);
+        drop(evicted);
+        drop(held);
+        Ok(())
+    }
+
+    /// Клоны отображений файлов, пересекающих `p`: держат кадры файла, пока
+    /// страницы диапазона не сняты из таблиц.
+    fn hold_shared(&self, p: Pages) -> Result<alloc::vec::Vec<SharedMap>, VmError> {
+        let mut held: alloc::vec::Vec<SharedMap> = alloc::vec::Vec::new();
+        for a in self.vmas.within(p.start(), p.end()) {
+            if let Some((Backing::Shared(map), _)) = &a.file {
+                if !memory::try_grow(&mut held, 1) {
+                    return Err(VmError::NoMemory);
+                }
+                held.push(map.clone());
+            }
+        }
+        Ok(held)
+    }
+
+    /// Свободный участок длиной `len` сверху вниз от верха области `mmap`.
+    pub fn find_free(&self, len: u64) -> Option<Pages> {
+        self.vmas.find_free(len, MMAP_MIN, self.mmap_top)
+    }
+
+    /// То же ниже 2 ГиБ (`MAP_32BIT`).
+    pub fn find_free_low(&self, len: u64) -> Option<Pages> {
+        self.vmas.find_free(len, LOW_MIN, LOW_TOP)
+    }
+
+    /// Предел страниц процесса (0 — без предела).
+    /// Занятые страницы и их предел (0 — без предела).
+    pub fn pages(&self) -> (u64, u64) {
+        (self.pages, self.page_limit)
+    }
+
+    /// Страницы без таблиц — как в `user_pages`.
+    pub fn mapped_pages(&self) -> u64 {
+        self.pages - self.table_pages
+    }
+
+    /// Отображённые страницы файлов выпуска, общие с другими процессами.
+    pub fn image_pages(&self) -> u64 {
+        self.image_pages
+    }
+
+    fn image_dropped(&mut self, count: u64) {
+        self.image_pages = self.image_pages.saturating_sub(count);
+        metrics::USER_IMAGE_PAGES.sub(count);
+    }
+
+    /// Наибольшее число занятых страниц за жизнь процесса.
+    pub fn pages_peak(&self) -> u64 {
+        self.pages_peak
+    }
+
+    pub fn set_page_limit(&mut self, pages: u64) {
+        self.page_limit = pages;
+    }
+
+    /// Верх области `mmap` (не выше `MMAP_TOP`, выровнен по странице).
+    pub fn set_mmap_top(&mut self, top: u64) {
+        self.mmap_top = page_down(top.clamp(MMAP_MIN, MMAP_TOP));
+    }
+
+    /// Удаляет области в диапазоне (с разрезанием на краях) и освобождает
+    /// страницы. Разрез посередине области добавляет одну: сверх `MAX_VMAS` —
+    /// `NoMemory`, ничего не меняется.
+    pub fn unmap(&mut self, p: Pages) -> Result<(), VmError> {
+        if self.vmas.is_free(p) {
+            return Ok(());
+        }
+        // Один запрет на весь вызов, как в `add_vma_file`.
+        let evicted = crate::smp::evict(self.root());
+        self.harvest_held(p.start(), p.end(), Some(&evicted));
+        // Отображение файла держит его кадры: оно уходит после страниц, иначе
+        // другой поток писал бы через них в уже освобождённую память.
+        let held = self.hold_shared(p)?;
+        if self.vmas.remove(p, &mut heap_allows).map_err(area_err)? {
+            self.drop_pages(p, &evicted);
+            self.free_tables(p, &evicted);
+        }
+        drop(evicted);
+        drop(held);
+        Ok(())
+    }
+
+    /// Отображение `old` вместо прежнего места — на свободном, длиной `len`
+    /// (`mremap` с MREMAP_MAYMOVE); возвращает новое начало. Свои страницы
+    /// переезжают без копирования, страницы файла (MAP_SHARED) отобразятся
+    /// заново по обращению. При отказе ничего не меняется.
+    pub fn move_to_free(&mut self, old: Pages, len: u64) -> Result<u64, VmError> {
+        let first = self.vma_at(old.start()).ok_or(VmError::Fault)?;
+        let prot = first.prot;
+        let file = first
+            .file
+            .as_ref()
+            .map(|(b, off)| (b.clone(), off + (old.start() - first.start)));
+        // Анонимная память после роста — несколько соседних областей;
+        // отображение файла — одна, иначе смещения не сошлись бы.
+        let whole = old.end() <= first.end
+            || self
+                .vmas
+                .within(old.start(), old.end())
+                .all(|a| a.file.is_none() && a.prot == prot);
+        if !whole {
+            return Err(VmError::Fault);
+        }
+        let new = self.find_free(len).ok_or(VmError::NoSpace)?;
+        let evicted = crate::smp::evict(self.root());
+        self.harvest_held(old.start(), old.end(), Some(&evicted));
+        let held = self.hold_shared(old)?;
+        self.vmas
+            .insert(new, prot, file, &mut heap_allows)
+            .map_err(area_err)?;
+        // Страницы сначала видны по обоим адресам: потоки программы выведены
+        // с ядер, а при отказе достаточно снять новые записи.
+        let moved = self.copy_entries(old, new.start()).and_then(|()| {
+            self.vmas
+                .remove(old, &mut heap_allows)
+                .map(|_| ())
+                .map_err(area_err)
+        });
+        let stale = if moved.is_ok() { old } else { new };
+        let mut shared = 0;
+        self.walk(stale.start(), stale.end(), |_, entry| {
+            shared += u64::from(flags_of(entry).contains(IMAGE_PAGE));
+            0
+        });
+        if moved.is_err() {
+            // Целая область без разреза: места для неё хватило при вставке.
+            let _ = self.vmas.remove(new, &mut heap_allows);
+        }
+        self.image_dropped(shared);
+        self.free_tables(stale, &evicted);
+        drop(evicted);
+        drop(held);
+        moved.map(|()| new.start())
+    }
+
+    /// Повторяет записи таблицы для своих страниц `old` с адреса `to`.
+    fn copy_entries(&mut self, old: Pages, to: u64) -> Result<(), VmError> {
+        const WINDOW: u64 = 512;
+        let mut pages: Vec<(u64, u64)> = Vec::new();
+        if !memory::try_grow(&mut pages, WINDOW as usize) {
+            return Err(VmError::NoMemory);
+        }
+        let mut at = old.start();
+        while at < old.end() {
+            let end = (at + WINDOW * PAGE_SIZE).min(old.end());
+            self.walk(at, end, |va, entry| {
+                if !flags_of(entry).contains(FILE_PAGE) {
+                    pages.push((va, entry));
+                }
+                entry
+            });
+            for (va, entry) in pages.drain(..) {
+                // Кадр — этого пространства; прежняя запись снимается до
+                // возврата потоков программы на ядра.
+                self.map(to + (va - old.start()), entry, 0)?;
+            }
+            at = end;
+        }
+        Ok(())
+    }
+
+    /// Меняет права областей в диапазоне (с разрезанием) и уже отображённых страниц.
+    /// Если часть диапазона не покрыта областями — меняет до первого
+    /// пропуска и отвечает `Fault` (ENOMEM в Linux);
+    /// запись в MAP_SHARED файла, открытого только на чтение, — `Access`.
+    pub fn protect(&mut self, p: Pages, prot: Prot) -> Result<(), VmError> {
+        let whole = self
+            .vmas
+            .protect(p, prot, &mut heap_allows)
+            .map_err(area_err)?;
+        let Some(p) = self.vmas.covered(p) else {
+            return Err(VmError::Fault);
+        };
+        let _evicted = crate::smp::evict(self.root());
+        let mut shared = 0;
+        self.walk(p.start(), p.end(), |_, entry| {
+            let old = flags_of(entry);
+            if prot.write && old.contains(IMAGE_PAGE) {
+                // Писать будут в копию: её даст следующее обращение.
+                shared += 1;
+                return 0;
+            }
+            let kept = FILE_PAGE | IMAGE_PAGE | PageTableFlags::DIRTY;
+            let mut flags = prot_flags(prot) | (old & kept);
+            // Неотмеченной странице файла право записи даёт только отказ.
+            if old.contains(FILE_PAGE) && !old.contains(PageTableFlags::WRITABLE) {
+                flags -= PageTableFlags::WRITABLE;
+            }
+            leaf(frame_of(entry), flags)
+        });
+        self.image_dropped(shared);
+        if whole { Ok(()) } else { Err(VmError::Fault) }
+    }
+
+    /// Есть ли в `p` отображение файла, в который пишут программы (`/data`,
+    /// `/tmp`, `writable`): файлы выпуска — срезы образа.
+    pub fn maps_written_file(&self, p: Pages) -> bool {
+        self.vmas
+            .within(p.start(), p.end())
+            .any(|a| matches!(a.file, Some((Backing::Private(_) | Backing::Shared(_), _))))
+    }
+
+    /// Обход отображённых страниц ([`Tables::walk`]): ответ `f` — новая запись.
+    /// TLB этого ядра сбрасывается после каждой правки.
+    fn walk(&mut self, start: u64, end: u64, f: impl FnMut(u64, u64) -> u64) {
+        self.tables().walk(&mut Physical, start, end, f);
+    }
+
+    /// Отображает страницу: `entry` — кадр и флаги. `extra` — сколько кадров
+    /// вызывающий уже взял сверх учтённых; таблицы входят в предел памяти.
+    fn map(&mut self, va: u64, entry: u64, extra: u64) -> Result<(), VmError> {
+        let mut left = match self.page_limit {
+            0 => u64::MAX,
+            limit => limit.saturating_sub(self.pages + extra),
+        };
+        let mut taken = 0;
+        let mapped = self.tables().map(&mut Physical, va, entry, || {
+            if left == 0 {
+                return None;
+            }
+            let frame = zeroed_frame()?;
+            left -= 1;
+            taken += 1;
+            Some(frame)
+        });
+        // Таблицы, взятые и при неудаче, остаются в дереве до выхода процесса.
+        self.pages += taken;
+        self.table_pages += taken;
+        self.pages_peak = self.pages_peak.max(self.pages);
+        match mapped {
+            Ok(()) => {
+                flush(va);
+                Ok(())
+            }
+            Err(MapError::NoMemory) => {
+                if left == 0 {
+                    crate::metrics::USER_MEMORY_DENIED.inc();
+                }
+                Err(VmError::NoMemory)
+            }
+            Err(MapError::Occupied) => Err(VmError::Fault),
+        }
+    }
+
+    /// Освобождает отображённые страницы диапазона (области остаются,
+    /// следующее обращение получит обнулённую страницу — MADV_DONTNEED).
+    pub fn free_pages(&mut self, p: Pages) {
+        let evicted = crate::smp::evict(self.root());
+        self.harvest_held(p.start(), p.end(), Some(&evicted));
+        self.drop_pages(p, &evicted);
+    }
+
+    /// `MADV_FREE`: Linux вправе забрать такие страницы в любой момент, здесь —
+    /// сразу. Только анонимная память: на отображении файла — отказ, память до
+    /// него уже отдана.
+    pub fn free_anonymous(&mut self, p: Pages) -> Result<(), VmError> {
+        let file = self
+            .vmas
+            .within(p.start(), p.end())
+            .find(|a| a.file.is_some())
+            .map(|a| a.start.max(p.start()));
+        let end = file.unwrap_or(p.end());
+        if let Some(before) = Pages::new(p.start(), end - p.start()) {
+            self.free_pages(before);
+        }
+        file.map_or(Ok(()), |_| Err(VmError::NoSpace))
+    }
+
+    /// Снимает страницы диапазона. Изменения файлов уже собраны
+    /// ([`Self::harvest`]) под тем же запретом.
+    fn drop_pages(&mut self, p: Pages, _evicted: &crate::smp::Evicted) {
+        let mut freed = memory::FrameBatch::new();
+        let mut count = 0;
+        let mut shared = 0;
+        self.walk(p.start(), p.end(), |_, entry| {
+            let flags = flags_of(entry);
+            shared += u64::from(flags.contains(IMAGE_PAGE));
+            if !flags.contains(FILE_PAGE) {
+                freed.free(frame_of(entry));
+                count += 1;
+            }
+            0
+        });
+        // Кадры — обратно, когда записей на них уже нет.
+        drop(freed);
+        metrics::USER_PAGES.sub(count);
+        self.pages = self.pages.saturating_sub(count);
+        self.image_dropped(shared);
+    }
+
+    /// Возвращает кадры таблиц страниц, опустевших в диапазоне: иначе
+    /// программа, которая отображает память каждый раз на новом месте, до
+    /// выхода копит таблицы и упирается в `memory_mib`. Потоков программы на
+    /// других ядрах в это время нет (`smp::evict`), а при возврате они
+    /// загружают CR3 заново; здесь его перезагрузка сбрасывает и кеш верхних
+    /// уровней таблиц.
+    ///
+    /// Запрет на потоки передаёт вызывающий: вложенный снял бы внешний раньше
+    /// времени, а проверка `RunQueue::hold` останавливает на нём ядро.
+    fn free_tables(&mut self, p: Pages, _evicted: &crate::smp::Evicted) {
+        let mut freed = memory::FrameBatch::new();
+        let count = self.tables().prune(&mut Physical, p, |frame| freed.free(frame));
+        if count > 0 {
+            let (current, flags) = Cr3::read();
+            if current == self.pml4 {
+                // SAFETY: та же таблица; запись сбрасывает TLB и кеш таблиц.
+                unsafe { Cr3::write(current, flags) };
+            }
+        }
+        // Кадры — обратно только после сброса.
+        drop(freed);
+        self.pages = self.pages.saturating_sub(count);
+        self.table_pages = self.table_pages.saturating_sub(count);
+    }
+
+    /// Страница `addr` отображена в таблице. Адрес — любой: в QEMU без KVM
+    /// #PF приходит и с неканоническим (тест hostile-rsp).
+    pub fn is_mapped(&self, addr: u64) -> bool {
+        self.tables().entry(&Physical, addr).is_some()
+    }
+
+    /// Память машины кончается, а процесс занял больше своей доли: отказ
+    /// сначала ему, а не соседу, который до своей не дошёл.
+    fn over_share(&self) -> bool {
+        self.page_limit != 0
+            && self.pages >= crate::apps::fair_pages(self.page_limit)
+            && memory::is_tight()
+    }
+
+    /// Странице по обращению, возможно, откажут (предел или доля): решает
+    /// CPU 0, иначе отказ был бы посчитан и здесь, и там.
+    pub fn may_refuse(&self) -> bool {
+        // Сама страница и до трёх таблиц.
+        const FAULT_FRAMES: u64 = 4;
+        self.page_limit != 0 && self.pages + FAULT_FRAMES > self.page_limit || self.over_share()
+    }
+
+    /// Выделяет страницу по обращению. `write`/`exec` — тип обращения.
+    pub fn handle_fault(&mut self, addr: u64, write: bool, exec: bool) -> Result<(), Refused> {
+        let vma = self.vma_at(addr).cloned().ok_or(Refused::Access)?;
+        let allowed = if exec {
+            vma.prot.exec
+        } else if write {
+            vma.prot.write
+        } else {
+            vma.prot.read || vma.prot.write || vma.prot.exec
+        };
+        if !allowed {
+            return Err(Refused::Access);
+        }
+        let page = page_down(addr);
+        if self.is_mapped(addr) {
+            // Страница уже есть и права позволяют: первая запись в страницу
+            // файла после фиксации, гонка или устаревшая запись TLB.
+            // Повторить обращение.
+            if write {
+                self.open_page(addr, false);
+            }
+            flush(addr);
+            return Ok(());
+        }
+        #[cfg(feature = "mem-profile")]
+        if vma.file.is_none() {
+            ANON_FAULTS[usize::from(write)].fetch_add(1, Ordering::Relaxed);
+        }
+        let timer = Timer::start(Op::Fault);
+        let failed = |s: &mut Self| s.populate(page, vma.prot, false).is_err();
+        if (0..memory::FAULT_TRIES).all(|_| failed(self)) {
+            // Область есть, права верны: остаются конец файла и память.
+            return Err(if self.past_shared_eof(addr) {
+                Refused::PastEnd
+            } else {
+                Refused::NoMemory
+            });
+        }
+        if !vma.prot.write {
+            self.map_around(&vma, page);
+        }
+        if write {
+            self.open_page(addr, false);
+        }
+        timer.stop();
+        Ok(())
+    }
+
+    /// Отображённый файл и номер страницы по адресу `va`, если область пишет
+    /// в сам файл (MAP_SHARED с правом записи).
+    fn shared_page(&self, va: u64) -> Option<(Arc<MemFile>, u64)> {
+        let a = self.vma_at(va)?;
+        match &a.file {
+            Some((Backing::Shared(m), off)) if m.1 && a.prot.write => {
+                Some((m.0.clone(), (off + (page_down(va) - a.start)) / PAGE_SIZE))
+            }
+            _ => None,
+        }
+    }
+
+    /// Запись в отображённую страницу файла: отметить её изменённой и дать
+    /// право записи. `kernel` — пишет ядро: бит Dirty ставится сразу, процессор
+    /// его не поставит. Остальные страницы не меняет.
+    fn open_page(&mut self, va: u64, kernel: bool) {
+        let Some((file, index)) = self.shared_page(va) else {
+            return;
+        };
+        let mut want = PageTableFlags::WRITABLE;
+        if kernel {
+            want |= PageTableFlags::DIRTY;
+        }
+        let mut opened = false;
+        self.walk(page_down(va), page_down(va) + PAGE_SIZE, |_, entry| {
+            let flags = flags_of(entry);
+            if flags.contains(FILE_PAGE) && !flags.contains(want) {
+                opened = !flags.contains(PageTableFlags::WRITABLE);
+                return entry | want.bits();
+            }
+            entry
+        });
+        if opened {
+            file.mark_pages(&[index]);
+            metrics::USER_SHARED_WRITES.inc();
+            if kernel {
+                self.wrote_shared = file.data_owner();
+            }
+        }
+    }
+
+    /// Чьей порции ждать перед записью программы в `va`: страница файла
+    /// `/data`, ещё не отмеченная после последней фиксации.
+    pub fn write_owner(&self, va: u64) -> Option<Arc<DataOwner>> {
+        let (file, _) = self.shared_page(va)?;
+        let entry = self.tables().entry(&Physical, va);
+        let open = entry.is_some_and(|e| flags_of(e).contains(PageTableFlags::WRITABLE));
+        if open { None } else { file.data_owner() }
+    }
+
+    /// Область, в чей отображённый файл писал последний вызов.
+    pub fn take_wrote_shared(&mut self) -> Option<Arc<DataOwner>> {
+        self.wrote_shared.take()
+    }
+
+    /// Соседи страницы архива `va` — в той же таблице 1-го уровня, которая уже
+    /// есть. Занятые записи не трогает; памяти не берёт.
+    fn map_around(&mut self, vma: &Vma, va: u64) {
+        let Some((source, offset)) = &vma.file else {
+            return;
+        };
+        if image_frame(source, offset + (va - vma.start)).is_none() {
+            return;
+        }
+        let window = va & !(IMAGE_WINDOW - 1);
+        let (start, end) = (window.max(vma.start), (window + IMAGE_WINDOW).min(vma.end));
+        let flags = prot_flags(vma.prot) | FILE_PAGE | IMAGE_PAGE;
+        let mapped = self.tables().fill(&mut Physical, start, end, |page| {
+            image_frame(source, offset + (page - vma.start)).map(|phys| leaf(phys, flags))
+        });
+        self.image_pages += mapped;
+        metrics::USER_IMAGE_PAGES.add(mapped);
+    }
+
+    /// Отображает страницу области с правами `prot`. `own` — нужен свой кадр,
+    /// даже если права записи нет (пишет загрузчик).
+    fn populate(&mut self, va: u64, prot: Prot, own: bool) -> Result<(), VmError> {
+        let source = self
+            .vma_at(va)
+            .and_then(|v| v.file.clone().map(|(b, off)| (b, off + (va - v.start))));
+        let shared = match &source {
+            Some((from, off)) if !own && !prot.write => image_frame(from, *off),
+            _ => None,
+        };
+        let (frame, flags, own) = match &source {
+            // Файл выпуска: кадр архива, общий для всех процессов.
+            _ if let Some(phys) = shared => (
+                phys,
+                prot_flags(prot) | FILE_PAGE | IMAGE_PAGE,
+                false,
+            ),
+            // MAP_SHARED: кадр самого файла; за концом файла — отказ.
+            Some((Backing::Shared(map), off)) => {
+                let phys = map.0.frame_for_map(off / PAGE_SIZE).ok_or(VmError::Fault)?;
+                (
+                    phys,
+                    (prot_flags(prot) - PageTableFlags::WRITABLE) | FILE_PAGE,
+                    false,
+                )
+            }
+            _ => {
+                if self.page_limit != 0 && self.pages >= self.page_limit {
+                    if !self.memory_warned {
+                        log!(
+                            "user",
+                            "memory budget of {} MiB is used up",
+                            self.page_limit / 256
+                        );
+                        self.memory_warned = true;
+                    }
+                    crate::metrics::USER_MEMORY_DENIED.inc();
+                    return Err(VmError::NoMemory);
+                }
+                if self.over_share() {
+                    if !self.memory_warned {
+                        log!(
+                            "user",
+                            "machine memory is low: {} MiB used is over the fair share of {} MiB",
+                            self.pages / 256,
+                            crate::apps::fair_pages(self.page_limit) / 256
+                        );
+                        self.memory_warned = true;
+                    }
+                    crate::metrics::USER_MEMORY_UNFAIR.inc();
+                    return Err(VmError::NoMemory);
+                }
+                let frame = zeroed_frame().ok_or(VmError::NoMemory)?;
+                // SAFETY: кадр новый (уже обнулён), доступен через отображение памяти.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        memory::phys_to_virt(frame) as *mut u8,
+                        PAGE_SIZE as usize,
+                    )
+                };
+                match &source {
+                    Some((Backing::Data(data, _), off)) => {
+                        let bytes = data.bytes();
+                        let from = *off as usize;
+                        if from < bytes.len() {
+                            let n = (bytes.len() - from).min(PAGE_SIZE as usize);
+                            dst[..n].copy_from_slice(&bytes[from..from + n]);
+                        }
+                    }
+                    Some((Backing::Private(file), off)) => file.copy_page(off / PAGE_SIZE, dst),
+                    _ => {}
+                }
+                (frame, prot_flags(prot), true)
+            }
+        };
+        if let Err(e) = self.map(va, leaf(frame, flags), u64::from(own)) {
+            if own {
+                memory::free_frame(frame);
+            }
+            return Err(e);
+        }
+        if own {
+            metrics::USER_PAGES.inc();
+            self.pages += 1;
+            self.pages_peak = self.pages_peak.max(self.pages);
+        } else if shared.is_some() {
+            self.image_pages += 1;
+            metrics::USER_IMAGE_PAGES.add(1);
+        }
+        metrics::USER_PAGE_FAULTS.inc();
+        Ok(())
+    }
+
+    /// Добавляет область и сразу выделяет её страницы (загрузка ELF, стек).
+    pub fn map_populated(&mut self, p: Pages, prot: Prot) -> Result<(), VmError> {
+        self.add_vma(p, prot)?;
+        self.populate_all(p, prot)
+    }
+
+    /// Выделяет все страницы `p` — части одной только что добавленной области.
+    pub fn populate_all(&mut self, p: Pages, prot: Prot) -> Result<(), VmError> {
+        let mut addr = p.start();
+        while addr < p.end() {
+            self.populate(addr, prot, false)?;
+            addr += PAGE_SIZE;
+        }
+        Ok(())
+    }
+
+    /// Физический адрес байта `va`; ещё не выделенная страница внутри области
+    /// выделяется (ядро обращается к памяти программы так же, как она сама).
+    /// `need` — какое право области нужно: `None` — никакого (загрузчик).
+    fn phys(&mut self, va: u64, need: Option<Access>) -> Result<u64, VmError> {
+        if va >= USER_END {
+            return Err(VmError::Fault);
+        }
+        let prot = self.vma_at(va).ok_or(VmError::Fault)?.prot;
+        let allowed = match need {
+            None => true,
+            Some(Access::Read) => prot.accessible(),
+            Some(Access::Write) => prot.write,
+        };
+        if !allowed {
+            return Err(VmError::Fault);
+        }
+        let write = !matches!(need, Some(Access::Read));
+        // Загрузчик пишет и в страницы без права записи.
+        if need.is_none() {
+            self.drop_image_page(va);
+        }
+        if let Some(entry) = self.tables().entry(&Physical, va) {
+            if write && flags_of(entry).contains(FILE_PAGE) {
+                self.open_page(va, true);
+            }
+            return Ok(frame_of(entry) + (va & (PAGE_SIZE - 1)));
+        }
+        #[cfg(feature = "mem-profile")]
+        if self.vma_at(va).is_some_and(|v| v.file.is_none()) {
+            ANON_FAULTS[2 + usize::from(write)].fetch_add(1, Ordering::Relaxed);
+        }
+        self.populate(page_down(va), prot, need.is_none())?;
+        if write {
+            self.open_page(va, true);
+        }
+        let entry = self.tables().entry(&Physical, va).ok_or(VmError::Fault)?;
+        Ok(frame_of(entry) + (va & (PAGE_SIZE - 1)))
+    }
+
+    /// Перед записью ядра в `va`: страница архива снимается, вместо неё будет
+    /// копия. Писать в сам архив нельзя никому.
+    fn drop_image_page(&mut self, va: u64) {
+        let page = page_down(va);
+        let entry = self.tables().entry(&Physical, page);
+        if entry.is_some_and(|e| flags_of(e).contains(IMAGE_PAGE)) {
+            // Со снятием потоков с других ядер.
+            if let Some(p) = Pages::between(page, page + PAGE_SIZE) {
+                self.free_pages(p);
+            }
+        }
+    }
+
+    /// Копирует `data` в память программы от её имени: страницы должны быть
+    /// доступны программе на запись (EFAULT иначе, как в Linux: `read` в
+    /// страницу кода не обходит W^X).
+    pub fn write(&mut self, va: u64, data: &[u8]) -> Result<(), VmError> {
+        self.write_as(va, data, Some(Access::Write))
+    }
+
+    /// Запись загрузчика (сегменты ELF, перемещения, начальный стек): права
+    /// областей не проверяются, страница должна лишь входить в область.
+    pub fn write_init(&mut self, va: u64, data: &[u8]) -> Result<(), VmError> {
+        self.write_as(va, data, None)
+    }
+
+    fn write_as(&mut self, va: u64, data: &[u8], need: Option<Access>) -> Result<(), VmError> {
+        self.copy(va, data.len(), need, |phys, off, n| {
+            // SAFETY: кадр программы доступен через отображение памяти.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data[off..].as_ptr(),
+                    memory::phys_to_virt(phys) as *mut u8,
+                    n,
+                )
+            }
+        })
+    }
+
+    /// Читает из памяти программы в `out` (EFAULT вне областей).
+    pub fn read(&mut self, va: u64, out: &mut [u8]) -> Result<(), VmError> {
+        let len = out.len();
+        self.copy(va, len, Some(Access::Read), |phys, off, n| {
+            // SAFETY: см. write.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    memory::phys_to_virt(phys) as *const u8,
+                    out[off..].as_mut_ptr(),
+                    n,
+                )
+            }
+        })
+    }
+
+    fn copy(
+        &mut self,
+        va: u64,
+        len: usize,
+        need: Option<Access>,
+        mut f: impl FnMut(u64, usize, usize),
+    ) -> Result<(), VmError> {
+        let end = va.checked_add(len as u64).ok_or(VmError::Fault)?;
+        if end > USER_END {
+            return Err(VmError::Fault);
+        }
+        let mut done = 0;
+        while done < len {
+            let addr = va + done as u64;
+            let in_page = (PAGE_SIZE - (addr & (PAGE_SIZE - 1))) as usize;
+            let n = in_page.min(len - done);
+            let phys = self.phys(addr, need)?;
+            f(phys, done, n);
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Физический адрес таблицы 4-го уровня (CR3 потоков процесса).
+    /// Страницы файлов MAP_SHARED в `[start, end)`, изменённые через
+    /// отображение (бит Dirty записи таблицы, его ставит процессор), —
+    /// отметить в файле, сбросить бит и снять право записи (FAILURES Х6: раньше файл с
+    /// отображением целиком переписывался каждой фиксацией тома). Перед
+    /// сбросом потоки процесса выводятся с других ядер: их TLB помнит бит и
+    /// не поставил бы его снова.
+    ///
+    /// Без кучи: зовётся из `munmap`, выхода процесса и фиксации тома, где
+    /// отказать нельзя, а областей и грязных страниц — сколько выбрала
+    /// программа. Номера страниц уходят в файл порциями.
+    pub fn harvest(&mut self, start: u64, end: u64) {
+        self.harvest_held(start, end, None);
+    }
+
+    /// `held` — запрет на потоки процесса, если вызывающий его уже держит:
+    /// вложенного быть не может (`RunQueue::hold`).
+    fn harvest_held(&mut self, start: u64, end: u64, held: Option<&crate::smp::Evicted>) {
+        const BATCH: usize = 64;
+        let mut evicted = None;
+        for a in self.vmas.within(start, end) {
+            // Без права записи у файла запись таблицы не получает бит
+            // записи (`may_write`), и процессор не ставит Dirty: так
+            // отображены код процесса HTTP и vDSO.
+            let Some((Backing::Shared(m), off)) = a.file.as_ref().filter(|(b, _)| b.may_write()) else {
+                continue;
+            };
+            let s = a.start.max(start);
+            let e = a.end.min(end);
+            let (file, off) = (m.0.clone(), off + (s - a.start));
+            if held.is_none() && evicted.is_none() {
+                evicted = Some(crate::smp::evict(self.root()));
+            }
+            let mut batch = [0u64; BATCH];
+            let mut n = 0;
+            self.tables().walk(&mut Physical, s, e, |va, entry| {
+                let flags = flags_of(entry);
+                let open = PageTableFlags::DIRTY | PageTableFlags::WRITABLE;
+                if !flags.contains(FILE_PAGE) || !flags.intersects(open) {
+                    return entry;
+                }
+                if flags.contains(PageTableFlags::DIRTY) {
+                    batch[n] = (off + (va - s)) / PAGE_SIZE;
+                    n += 1;
+                    if n == BATCH {
+                        file.mark_pages(&batch);
+                        n = 0;
+                    }
+                }
+                entry & !open.bits()
+            });
+            if n > 0 {
+                file.mark_pages(&batch[..n]);
+            }
+        }
+        drop(evicted);
+    }
+
+    /// [`Self::harvest`] по всему пространству.
+    pub fn harvest_all(&mut self) {
+        self.harvest(0, USER_END);
+    }
+
+    /// Собирает в блок ближайшие с адреса `at` 2 МиБ, занятые почти целиком
+    /// (`huge`); просматривает не больше `tables` таблиц. Ответ — собран ли
+    /// блок и откуда продолжать.
+    pub fn collapse_next(&mut self, mut at: u64, tables: &mut usize) -> (bool, u64) {
+        while at < USER_END && *tables > 0 {
+            let (found, next) = self.tables().dense(&Physical, at, USER_END, DENSE, tables);
+            at = next;
+            if let Some(va) = found
+                && self.collapse(va)
+            {
+                return (true, at);
+            }
+        }
+        (false, at)
+    }
+
+    fn collapse(&mut self, va: u64) -> bool {
+        // Анонимная память с одними правами, без пропусков. Исполняемая — нет:
+        // на части процессоров Intel смена размера страницы кода опасна (iTLB
+        // multihit).
+        let mut end = va;
+        let mut prot = None;
+        for a in self.vmas.within(va, va + BLOCK) {
+            let fits = a.file.is_none() && a.prot.write && !a.prot.exec;
+            if !fits || a.start > end || prot.is_some_and(|p| p != a.prot) {
+                return false;
+            }
+            prot = Some(a.prot);
+            end = a.end;
+        }
+        let Some(prot) = prot.filter(|_| end >= va + BLOCK) else {
+            return false;
+        };
+        // Пустых мест не больше этого, и они тоже станут страницами.
+        let holes = BLOCK / PAGE_SIZE - DENSE as u64;
+        if self.page_limit != 0 && self.pages + holes > self.page_limit {
+            return false;
+        }
+        let Some(block) = memory::alloc_block_user() else {
+            return false;
+        };
+        let evicted = crate::smp::evict(self.root());
+        // Биты A и D сразу: процессору не придётся ставить их записью.
+        let flags = prot_flags(prot) | PageTableFlags::ACCESSED | PageTableFlags::DIRTY;
+        let mut freed = memory::FrameBatch::new();
+        let mut added = 0;
+        let done = self
+            .tables()
+            .collapse(&mut Physical, va, block, flags.bits(), |i, entry| {
+                let to = memory::phys_to_virt(block + i as u64 * PAGE_SIZE) as *mut u8;
+                if entry == 0 {
+                    // SAFETY: страница нового блока, он пока только наш.
+                    unsafe { core::ptr::write_bytes(to, 0, PAGE_SIZE as usize) };
+                    added += 1;
+                    return;
+                }
+                debug_assert!(!flags_of(entry).contains(FILE_PAGE));
+                let from = memory::phys_to_virt(frame_of(entry)) as *const u8;
+                // SAFETY: кадр этого пространства и страница нового блока;
+                // потоки программы выведены с ядер, никто не пишет.
+                unsafe { core::ptr::copy_nonoverlapping(from, to, PAGE_SIZE as usize) };
+                freed.free(frame_of(entry));
+            });
+        if done {
+            let (current, flags) = Cr3::read();
+            if current == self.pml4 {
+                // SAFETY: та же таблица; запись сбрасывает TLB и кеш таблиц.
+                unsafe { Cr3::write(current, flags) };
+            }
+            metrics::USER_PAGES.add(added);
+            self.pages += added;
+            self.pages_peak = self.pages_peak.max(self.pages);
+            metrics::USER_HUGE_COLLAPSES.inc();
+        } else {
+            memory::free_frames(block, BLOCK / PAGE_SIZE);
+        }
+        // Кадры — обратно только после сброса.
+        drop(freed);
+        drop(evicted);
+        done
+    }
+
+    /// Перепись страниц (`mem-profile`): сколько памяти сберегли бы нулевая
+    /// страница, общие копии файлов и страницы по 2 МиБ.
+    #[cfg(feature = "mem-profile")]
+    pub fn census(&self) -> Census {
+        let mut c = Census {
+            areas: self.vmas.len() as u64,
+            pages: self.pages,
+            tables: self.table_pages,
+            image: self.image_pages,
+            ..Census::default()
+        };
+        // Блок, где сейчас обход: начало и сколько в нём страниц.
+        let mut block = (u64::MAX, 0u64);
+        let close = |c: &mut Census, block: (u64, u64)| {
+            if block.0 != u64::MAX {
+                c.blocks += 1;
+                c.block_pages += block.1;
+                c.blocks_half += u64::from(block.1 >= 256);
+                c.blocks_full += u64::from(block.1 == 512);
+            }
+        };
+        for a in self.vmas() {
+            self.tables().walk(&mut Physical, a.start, a.end, |va, entry| {
+                let flags = flags_of(entry);
+                if flags.contains(FILE_PAGE) {
+                    return entry;
+                }
+                // SAFETY: кадр этого пространства через отображение памяти.
+                let words = unsafe {
+                    core::slice::from_raw_parts(
+                        memory::phys_to_virt(frame_of(entry)) as *const u64,
+                        PAGE_SIZE as usize / 8,
+                    )
+                };
+                let zero = words.iter().all(|w| *w == 0);
+                let clean = !flags.contains(PageTableFlags::DIRTY);
+                if a.file.is_some() {
+                    c.copies += 1;
+                    c.copies_clean += u64::from(clean);
+                    return entry;
+                }
+                c.anon += 1;
+                c.anon_zero += u64::from(zero);
+                c.anon_clean += u64::from(clean && zero);
+                let start = va & !(BLOCK - 1);
+                if a.prot.write && a.start <= start && start + BLOCK <= a.end {
+                    if block.0 != start {
+                        close(&mut c, block);
+                        block = (start, 0);
+                    }
+                    block.1 += 1;
+                }
+                entry
+            });
+        }
+        close(&mut c, block);
+        c
+    }
+
+    pub fn root(&self) -> u64 {
+        self.pml4.start_address().as_u64()
+    }
+
+    /// Делает пространство текущим (если оно ещё не текущее).
+    pub fn activate(&self) {
+        let (current, _) = Cr3::read();
+        if current != self.pml4 {
+            // SAFETY: верхняя половина совпадает с ядром, код ядра остаётся доступен.
+            unsafe { Cr3::write(self.pml4, Cr3Flags::empty()) };
+        }
+    }
+}
+
+impl Drop for AddressSpace {
+    /// Освобождает страницы и таблицы нижней половины и саму таблицу 4-го
+    /// уровня. Если пространство текущее, сначала переключается на таблицу ядра.
+    fn drop(&mut self) {
+        // Изменения через отображения файлов — в файлы до снятия таблиц.
+        self.harvest(0, USER_END);
+        let (current, _) = Cr3::read();
+        if current == self.pml4 {
+            // SAFETY: таблица ядра действительна всегда.
+            unsafe { Cr3::write(crate::memory::kernel_pml4(), Cr3Flags::empty()) };
+        }
+        let freed = core::cell::RefCell::new(memory::FrameBatch::new());
+        let mut pages = 0;
+        self.tables().dismantle(
+            &Physical,
+            |entry| {
+                // Кадры файлов (MAP_SHARED) принадлежат файлам.
+                if !flags_of(entry).contains(FILE_PAGE) {
+                    freed.borrow_mut().free(frame_of(entry));
+                    pages += 1;
+                }
+            },
+            |table| freed.borrow_mut().free(table),
+        );
+        let mut freed = freed.into_inner();
+        freed.free(self.pml4.start_address().as_u64());
+        metrics::USER_PAGES.sub(pages);
+        metrics::USER_IMAGE_PAGES.sub(self.image_pages);
+    }
+}

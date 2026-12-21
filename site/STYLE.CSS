@@ -1,0 +1,5 @@
+body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1d232a; background: #fbfbf8; }
+header { display: flex; align-items: center; gap: 0.75rem; }
+h1 { margin: 0; }
+a { color: #1f5fa8; }
+@media (prefers-color-scheme: dark) { body { color: #e6e6e1; background: #16191d; } a { color: #8bb8ec; } }

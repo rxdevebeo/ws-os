@@ -1,0 +1,16 @@
+# Запуск записанных файлов (tools/test-noexec.sh): strict — с noexec, free —
+# без него.
+volume = true
+
+[program.strict]
+command = ["/bin/bun", "/app/noexec.js"]
+profile = "bun"
+port = 3000
+noexec = true
+code = ["/app/noexec.js"]
+
+[program.free]
+command = ["/bin/bun", "/app/noexec.js"]
+profile = "bun"
+port = 3100
+code = ["/app/noexec.js"]

@@ -1,0 +1,22 @@
+[package]
+name = "wsos-vault-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wsos-vault = { path = ".." }
+
+# Отдельно от рабочего пространства: cargo fuzz собирает с санитайзерами.
+[workspace]
+
+[[bin]]
+name = "vault"
+path = "fuzz_targets/vault.rs"
+test = false
+doc = false
+bench = false

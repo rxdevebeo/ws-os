@@ -1,0 +1,2264 @@
+//! Хранилище баз `/db`: файлы с записью по любому месту, в памяти —
+//! каталог и кэш страниц с вытеснением. Разметка диска — крейт `wsos-store`,
+//! системные вызовы — `user/dbfile.rs`.
+//!
+//! Состояние в памяти ([`State`]) главное: имена, длины и страницы меняются в
+//! нём сразу, а хранилище на диске ([`Store`]) догоняет его фиксацией. Поэтому
+//! программы не ждут идущую фиксацию: запись в страницу, которую она пишет,
+//! делает копию. `fsync` фиксирует изменения своего файла и все имена; раз в
+//! [`PERIOD_MS`] — всё.
+//!
+//! Меняет хранилище одна задача фиксации, а чтение спрашивает у него только
+//! место страницы. Диск с занятым хранилищем не ждут: недостающие узлы
+//! деревьев читаются заранее ([`fetch`]).
+
+pub mod archive;
+
+use crate::blk::{self, Device, Frame, Op};
+use crate::metrics;
+use crate::storage::{self, Gate, empty_block, guard};
+use crate::sync::{AsyncLock, IrqMutex};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::poll_fn;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::task::{Poll, Waker};
+use wsos_store::{
+    BLOCK, BlockBuf, Disk, Error, Kind, MAX_FILE, Need, Pending, Place, Probe, ROOT, Row, Store,
+    Sum,
+};
+
+pub const MOUNT: &str = "/db";
+
+const PAGE: u64 = BLOCK as u64;
+/// Имён в хранилище: каталог в памяти целиком, раньше может кончиться куча.
+const MAX_NAMES: usize = 65_536;
+const MAX_PATH: usize = 4096;
+/// Период фиксации того, для чего не звали `fsync`.
+const PERIOD_MS: u64 = 5_000;
+/// Страниц в одной фиксации (32 МиБ).
+const BATCH: usize = 8192;
+/// Страниц в группе (64 КиБ): запись внутри неё попадает в одну фиксацию
+/// целиком, и страница базы (у InnoDB — до 64 КиБ) сбоем не рвётся.
+const GROUP: u64 = 16;
+/// Страниц, которые обрабатываются подряд, не отдавая процессор.
+const STEP: usize = 128;
+/// Страниц в одном задании чтения и предел упреждающего чтения.
+const RUN: usize = 32;
+const AHEAD_MAX: u64 = 64;
+/// Узлов в одном чтении.
+const NODES: usize = 128;
+/// Куда уходят удалённые файлы до освобождения места: открытый файл живёт,
+/// а большой освобождается частями. Область с таким именем не создать.
+const GONE: &str = "#gone";
+
+const ENOENT: i64 = -2;
+const EIO: i64 = -5;
+const ENOMEM: i64 = -12;
+const EEXIST: i64 = -17;
+const ENOTDIR: i64 = -20;
+const EISDIR: i64 = -21;
+const EINVAL: i64 = -22;
+const EFBIG: i64 = -27;
+const ENOSPC: i64 = -28;
+const ENAMETOOLONG: i64 = -36;
+const ENOTEMPTY: i64 = -39;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Node {
+    Dir,
+    File(u64),
+}
+
+struct Inode {
+    area: String,
+    /// Номер в хранилище; `None` — создание ещё не зафиксировано.
+    id: Option<u32>,
+    len: u64,
+    mtime: i64,
+    /// Наименьшая длина после последнего снимка: дальше неё хранилище держит
+    /// старое, а в файле — нули.
+    cut: Option<u64>,
+    /// То же из снимка, пока хранилище его не усекло.
+    cutting: Option<u64>,
+    /// Изменённые страницы и те из них, что ждут начатой фиксации.
+    dirty: BTreeSet<u32>,
+    queue: BTreeSet<u32>,
+    /// Длина или время изменены после снимка.
+    resized: bool,
+    opens: u32,
+    /// Записи в конец файла — по очереди.
+    tail: Arc<AsyncLock>,
+    /// Имени нет: место освобождается после последнего закрытия.
+    gone: bool,
+    /// Где кончилось прошлое чтение и окно упреждающего.
+    next: u64,
+    window: u64,
+    asked: u64,
+}
+
+impl Inode {
+    fn new(area: &str, now: i64) -> Self {
+        Self {
+            area: area.into(),
+            id: None,
+            len: 0,
+            mtime: now,
+            cut: None,
+            cutting: None,
+            dirty: BTreeSet::new(),
+            queue: BTreeSet::new(),
+            resized: false,
+            opens: 0,
+            tail: Arc::new(AsyncLock::new("db append")),
+            gone: false,
+            next: 0,
+            window: 0,
+            asked: 0,
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.resized || self.cut.is_some() || !self.dirty.is_empty() || !self.queue.is_empty()
+    }
+
+    /// Дальше этого места хранилище спрашивать нельзя: там нули.
+    fn edge(&self) -> u64 {
+        let of = |c: Option<u64>| c.unwrap_or(u64::MAX);
+        of(self.cut).min(of(self.cutting))
+    }
+
+    /// Имени нет, и файл закрыт: фиксировать нечего.
+    fn dead(&self) -> bool {
+        self.gone && self.opens == 0
+    }
+}
+
+/// Изменения имён по порядку: повторяются в хранилище перед фиксацией.
+enum Change {
+    Create(u64, String),
+    Mkdir(String),
+    Rename(String, String),
+    Rmdir(String),
+}
+
+struct Page {
+    frame: Arc<Frame>,
+    dirty: bool,
+    /// Брали ли страницу с прошлого круга вытеснения.
+    used: bool,
+}
+
+impl Page {
+    /// Вытеснять рано: не записана, нужна недавно или сейчас.
+    fn busy(&self, zero: &Arc<Frame>) -> bool {
+        let shared = Arc::strong_count(&self.frame) > 1 && !Arc::ptr_eq(&self.frame, zero);
+        self.dirty || self.used || shared
+    }
+}
+
+enum Slot {
+    Ready(Page),
+    Loading(Arc<Waiting>),
+}
+
+/// Итог чтения страницы: `None` — её за это время заменили, спросить снова.
+type Loaded = Result<Option<Arc<Frame>>, i64>;
+
+struct Waiting(IrqMutex<(Option<Loaded>, Vec<Waker>)>);
+
+impl Waiting {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(IrqMutex::new("db page", (None, Vec::new()))))
+    }
+
+    fn set(&self, r: Loaded) {
+        let waiters = {
+            let mut s = self.0.lock();
+            s.0 = Some(r);
+            core::mem::take(&mut s.1)
+        };
+        for w in waiters {
+            w.wake();
+        }
+    }
+
+    async fn get(&self) -> Loaded {
+        poll_fn(|cx| {
+            let mut s = self.0.lock();
+            if let Some(r) = &s.0 {
+                return Poll::Ready(r.clone());
+            }
+            if !s.1.iter().any(|w| w.will_wake(cx.waker())) {
+                s.1.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    /// Страниц в файлах области (по длине) и имён.
+    pages: u64,
+    names: usize,
+    max_pages: u64,
+}
+
+struct State {
+    dev: Device,
+    names: BTreeMap<String, Node>,
+    inodes: BTreeMap<u64, Inode>,
+    next_ino: u64,
+    changes: VecDeque<Change>,
+    /// Удалённые и закрытые файлы: их место освобождает фиксация.
+    reap: VecDeque<u64>,
+    areas: BTreeMap<String, Usage>,
+    map: BTreeMap<(u64, u32), Slot>,
+    /// Готовые страницы по кругу (алгоритм «часы»).
+    ring: VecDeque<(u64, u32)>,
+    limit: usize,
+    zero: Arc<Frame>,
+    /// Изменённых страниц, которых хранилище ещё не видело, и свободных блоков.
+    dirty: u64,
+    free: u64,
+    blocks: u64,
+    generation: u64,
+    /// Страниц под одним листом дерева.
+    leaf: u64,
+}
+
+static STATE: IrqMutex<Option<State>> = IrqMutex::new("db", None);
+static MOUNTED: AtomicBool = AtomicBool::new(false);
+/// Хранилище на диске: берут по очереди ([`TURN`]) и вынимают на время работы,
+/// чтобы не считать суммы с закрытыми прерываниями.
+static STORE: IrqMutex<Option<Box<Store>>> = IrqMutex::new("db store", None);
+static TURN: AsyncLock = AsyncLock::new("db store turn");
+static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+/// Листьев деревьев и файлов, которые перепишет одна контрольная точка.
+static LEAVES: AtomicUsize = AtomicUsize::new(256);
+
+pub fn mounted() -> bool {
+    MOUNTED.load(Ordering::Acquire)
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, i64> {
+    STATE.lock().as_mut().map(f).ok_or(EIO)
+}
+
+/// Отдаёт чистые страницы кэша: память машины кончилась (`reclaim`).
+pub fn shrink() {
+    // Порциями: каждый проход держит лок не дольше обычного вытеснения.
+    while with(|s| {
+        let before = s.ring.len();
+        s.evict(0);
+        s.ring.len() < before
+    }) == Ok(true)
+    {}
+}
+
+/// То же в фиксации: хранилище смонтировано, раз она идёт.
+fn state<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, Error> {
+    with(f).map_err(|_| Error::Io)
+}
+
+fn errno(e: Error) -> i64 {
+    match e {
+        Error::NoSpace => ENOSPC,
+        Error::NoMemory => ENOMEM,
+        _ => EIO,
+    }
+}
+
+fn pages(len: u64) -> u64 {
+    len.div_ceil(PAGE)
+}
+
+fn mib(blocks: u64) -> u64 {
+    (blocks * PAGE) >> 20
+}
+
+fn gone_path(ino: u64) -> String {
+    alloc::format!("{GONE}/{ino}")
+}
+
+fn parent(path: &str) -> Option<&str> {
+    path.rsplit_once('/').map(|(p, _)| p)
+}
+
+/// Каталог в хранилище и имя в нём.
+fn place<'a>(s: &Store, path: &'a str) -> Result<(u32, &'a str), Error> {
+    match path.rsplit_once('/') {
+        Some((dir, name)) => Ok((s.resolve(dir)?, name)),
+        None => Ok((ROOT, path)),
+    }
+}
+
+/// Все имена хранилища, каталог — раньше своего содержимого.
+fn walk(s: &Store) -> Result<Vec<(String, u32, Row)>, Error> {
+    let mut out: Vec<(String, u32, Row)> = Vec::new();
+    let mut next = 0;
+    let mut dir = Some((String::new(), ROOT));
+    while let Some((path, id)) = dir {
+        for (name, id) in s.list(id)? {
+            let path = if path.is_empty() {
+                String::from(name)
+            } else {
+                alloc::format!("{path}/{name}")
+            };
+            out.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            out.push((path, id, s.row(id)?));
+        }
+        let found = out[next..].iter().position(|(.., r)| r.kind == Kind::Dir);
+        dir = found.map(|i| {
+            next += i + 1;
+            let (path, id, _) = &out[next - 1];
+            (path.clone(), *id)
+        });
+    }
+    Ok(out)
+}
+
+fn area_of(path: &str) -> &str {
+    path.split_once('/').map_or(path, |(a, _)| a)
+}
+
+// --- Диск -------------------------------------------------------------------
+
+fn disk_error(_: Error) -> Error {
+    metrics::DB_ERRORS.inc();
+    Error::Io
+}
+
+async fn io<B: BlockBuf>(op: Op, items: &mut [(u64, B)]) -> Result<(), Error> {
+    struct Count;
+    impl Drop for Count {
+        fn drop(&mut self) {
+            INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut dev = state(|s| s.dev.clone())?;
+    let alone = INFLIGHT.fetch_add(1, Ordering::Relaxed) == 0;
+    let _count = Count;
+    blk::run_shared(&mut dev, op, items, alone)
+        .await
+        .map_err(disk_error)
+}
+
+async fn flush() -> Result<(), Error> {
+    let mut dev = state(|s| s.dev.clone())?;
+    blk::flush_on(&mut dev).await.map_err(disk_error)
+}
+
+/// Запись страницы на диск: устройству нужен свой буфер, а кадр кэша при
+/// этом занят — страницу не вытеснят, пока она не на диске.
+struct Outgoing {
+    data: Frame,
+    _cached: Arc<Frame>,
+}
+
+impl Outgoing {
+    fn new(cached: &Arc<Frame>) -> Result<Self, Error> {
+        let mut data = Frame::new().ok_or(Error::NoMemory)?;
+        data.bytes().copy_from_slice(cached.data());
+        Ok(Self {
+            data,
+            _cached: cached.clone(),
+        })
+    }
+}
+
+impl BlockBuf for Outgoing {
+    fn bytes(&mut self) -> &mut [u8; BLOCK] {
+        self.data.bytes()
+    }
+}
+
+/// Записи страниц, уже числящихся в хранилище: пока они не на диске,
+/// фиксации не будет.
+type Owed = Vec<(u64, Outgoing)>;
+
+/// Вынимает хранилище на время `f`; зовётся с [`TURN`].
+fn take_store<R>(f: impl FnOnce(&mut Store) -> R) -> Result<R, Error> {
+    let mut s = STORE.lock().take().ok_or(Error::Io)?;
+    let r = f(&mut s);
+    *STORE.lock() = Some(s);
+    Ok(r)
+}
+
+/// Работа с хранилищем, которой диск не нужен.
+async fn on_store<R>(f: impl FnOnce(&mut Store) -> R) -> Result<R, Error> {
+    let _turn = TURN.lock().await;
+    take_store(f)
+}
+
+/// Операция, которой может понадобиться блок с диска: он читается, и операция
+/// начинается снова (читает она до первого изменения — так устроен крейт). Её
+/// записи доходят до диска раньше, чем хранилище достанется следующему.
+async fn attempt<R>(
+    mut f: impl FnMut(&mut Store, &mut Gate) -> Result<R, Error>,
+) -> Result<R, Error> {
+    let mut gate = Gate::default();
+    let mut stale = 0;
+    loop {
+        {
+            let _turn = TURN.lock().await;
+            let r = take_store(|s| f(s, &mut gate))?;
+            if gate.want.is_none() {
+                io(Op::Write, &mut gate.writes).await?;
+                // Прочитанный блок могли освободить и занять другим.
+                if matches!(r, Err(Error::Corrupt(_))) && !gate.blocks.is_empty() && stale < 3 {
+                    stale += 1;
+                    gate.blocks.clear();
+                    gate.writes.clear();
+                    continue;
+                }
+                return r;
+            }
+            gate.writes.clear();
+        }
+        let block = gate.want.take().ok_or(Error::Io)?;
+        let mut item = [(block, empty_block())];
+        io(Op::Read, &mut item).await?;
+        let [(_, data)] = item;
+        gate.blocks.insert(block, data);
+    }
+}
+
+/// Читает в кэш узлы, которые понадобятся операции. Сколько их, ограничено
+/// кэшем; не хватит его — остальные по одному прочтёт [`attempt`].
+async fn fetch(need: Need<'_>) -> Result<(), Error> {
+    let mut stale = 0;
+    let mut left = node_cache();
+    while left > 0 {
+        let list = on_store(|s| s.missing(&need, NODES)).await?;
+        if list.is_empty() {
+            return Ok(());
+        }
+        left = left.saturating_sub(list.len());
+        let mut items: Vec<(u64, Box<[u8; BLOCK]>)> =
+            list.iter().map(|p| (p.block(), empty_block())).collect();
+        io(Op::Read, &mut items).await?;
+        metrics::DB_NODE_READS.add(items.len() as u64);
+        let good = on_store(|s| {
+            let mut good = true;
+            for (p, (_, data)) in list.into_iter().zip(items) {
+                good &= s.offer(p, data);
+            }
+            good
+        })
+        .await?;
+        if !good {
+            stale += 1;
+            if stale > 3 {
+                return Err(Error::Corrupt("tree node checksum"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Узлов деревьев в памяти. Над листом — до трёх узлов, и половину кэша может
+/// занять разбор удалённых деревьев.
+fn node_cache() -> usize {
+    LEAVES.load(Ordering::Relaxed) * 8
+}
+
+/// Прочитанные страницы: сверяет печати и приводит к виду для программ.
+async fn unseal(places: &[Option<Place>], items: &mut [(u64, Frame)]) -> Result<(), Error> {
+    let good = on_store(|s| {
+        let mut all = places.iter().flatten().zip(items);
+        all.all(|(p, (_, f))| s.open(p, f.bytes()))
+    });
+    if good.await? {
+        Ok(())
+    } else {
+        Err(Error::Corrupt("data checksum"))
+    }
+}
+
+// --- Монтирование -------------------------------------------------------------
+
+/// Монтирует хранилище (у программы есть `db = true`): диск с ним, иначе
+/// первый пустой. Зовётся после тома `/data` и `/files`: те свои диски взяли.
+pub fn init() {
+    let mut rest = Vec::new();
+    let (mut found, mut blank) = (None, None);
+    let mut broken: Option<String> = None;
+    for mut d in blk::disks() {
+        if found.is_some() {
+            rest.push(d);
+            continue;
+        }
+        // Том `/data` и чужое хранилище — не наши, даже если целы.
+        let ours = match Store::probe(&mut d.disk) {
+            Ok(Probe::Store { role, .. }) => role == storage::DB,
+            _ => true,
+        };
+        if !ours {
+            rest.push(d);
+            continue;
+        }
+        match Store::mount(&mut d.disk, guard) {
+            Ok(Some(s)) => found = Some((d, s)),
+            Ok(None) if blank.is_none() => blank = Some(d),
+            Ok(None) => rest.push(d),
+            Err(e) => {
+                // Без суперблока или меньше наименьшего — просто чужой диск.
+                let foreign = [
+                    Error::Corrupt("no valid superblock"),
+                    Error::Invalid("disk too small"),
+                ];
+                if storage::marked(&mut d.disk, b"WSOSDB01") {
+                    log!(
+                        "db",
+                        "WARNING: {}: the format of /db before 2026-12-20 is not supported: export it with the previous release, wipe the disk, import",
+                        d.name
+                    );
+                    broken = Some(d.name.clone());
+                } else if !foreign.contains(&e) {
+                    log!("db", "{}: damaged store ({e:?}): left alone", d.name);
+                    broken = Some(d.name.clone());
+                }
+                rest.push(d);
+            }
+        }
+    }
+    if found.is_some() {
+        rest.extend(blank.take());
+    }
+    blank = crate::volume::spared("db", blank, broken.as_deref());
+    blk::give_back(rest);
+    if let Some(mut d) = blank {
+        match Store::format_as(&mut d.disk, Box::new(Sum), storage::DB) {
+            Ok(s) => {
+                log!("db", "{}: blank disk formatted", d.name);
+                found = Some((d, s));
+            }
+            Err(e) => log!("db", "{}: format failed: {e:?}", d.name),
+        }
+    }
+    let Some((d, mut store)) = found else {
+        log!(
+            "db",
+            "WARNING: db = true, but there is no database store and no blank disk: {MOUNT} answers EIO"
+        );
+        return;
+    };
+    if store.rolled_back() {
+        metrics::DB_ROLLED_BACK.set(1);
+        log!(
+            "db",
+            "ERROR: {}: the newest state is damaged, the previous one is mounted: the last commit is lost",
+            d.name
+        );
+    }
+    let was = store.capacity().0;
+    if matches!(store.grow(d.disk.blocks()), Ok(true)) {
+        let now = store.capacity().0;
+        log!(
+            "db",
+            "{}: grown from {} to {} MiB",
+            d.name,
+            mib(was),
+            mib(now)
+        );
+    }
+    let Some(mut zero) = Frame::new() else {
+        log!("db", "WARNING: no memory: {MOUNT} answers EIO");
+        return;
+    };
+    zero.bytes().fill(0);
+    let heap = crate::memory::heap_size() as usize;
+    let leaves = (heap / 64 / BLOCK).clamp(128, 1024);
+    LEAVES.store(leaves, Ordering::Relaxed);
+    store.set_node_cache(node_cache());
+    let (total, _) = crate::memory::usage();
+    // Страница кэша стоит куче около 128 байт.
+    let limit = ((total / 8 / PAGE) as usize).min(heap / 4 / 128).max(1024);
+    let mut s = State {
+        dev: d.disk,
+        names: BTreeMap::new(),
+        inodes: BTreeMap::new(),
+        next_ino: 1,
+        changes: VecDeque::new(),
+        reap: VecDeque::new(),
+        areas: BTreeMap::new(),
+        map: BTreeMap::new(),
+        ring: VecDeque::new(),
+        limit,
+        zero: Arc::new(zero),
+        dirty: 0,
+        free: store.free(),
+        blocks: store.capacity().0,
+        generation: store.generation(),
+        leaf: store.fan(),
+    };
+    if let Err(e) = s.load(&store) {
+        log!(
+            "db",
+            "WARNING: cannot load the catalogue ({e:?}): {MOUNT} answers EIO"
+        );
+        return;
+    }
+    // Загрузка, оборванная перезагрузкой.
+    s.drop_new();
+    log!(
+        "db",
+        "{}: generation {}, {} files, {} of {} MiB used, cache {} MiB, mounted on {MOUNT}",
+        d.name,
+        s.generation,
+        s.inodes.len(),
+        mib(s.blocks - s.free),
+        mib(s.blocks),
+        mib(limit as u64)
+    );
+    *STORE.lock() = Some(Box::new(store));
+    s.publish();
+    *STATE.lock() = Some(s);
+    MOUNTED.store(true, Ordering::Release);
+    crate::executor::spawn(committer());
+}
+
+impl State {
+    /// Каталог из хранилища. Удалённое, чьё место не успели освободить, — в
+    /// очередь на освобождение.
+    fn load(&mut self, store: &Store) -> Result<(), Error> {
+        let now = crate::fs::now_ns();
+        let names = walk(store)?;
+        let inode = |area: &str, id: u32, row: &Row| {
+            let mut i = Inode::new(area, if row.mtime == 0 { now } else { row.mtime });
+            (i.id, i.len) = (Some(id), row.len);
+            i
+        };
+        // Сначала удалённые: имя у них — прежний номер, и новые номера не
+        // должны с ним совпасть.
+        for (path, id, row) in names.iter().filter(|n| n.2.kind == Kind::File) {
+            if area_of(path) != GONE {
+                continue;
+            }
+            let Some(ino) = path.rsplit('/').next().and_then(|x| x.parse().ok()) else {
+                continue;
+            };
+            let mut i = inode(GONE, *id, row);
+            i.gone = true;
+            self.inodes.insert(ino, i);
+            self.reap.push_back(ino);
+            self.next_ino = self.next_ino.max(ino + 1);
+        }
+        for (path, id, row) in names {
+            let area = area_of(&path);
+            if area == GONE {
+                continue;
+            }
+            let node = match row.kind {
+                Kind::Dir => Node::Dir,
+                Kind::File => {
+                    let ino = self.next_ino;
+                    self.next_ino += 1;
+                    self.inodes.insert(ino, inode(area, id, &row));
+                    Node::File(ino)
+                }
+                // Ссылок в /db не бывает.
+                Kind::Link => continue,
+            };
+            let u = self.areas.entry(area.into()).or_default();
+            u.names += usize::from(path.contains('/'));
+            u.pages += pages(row.len);
+            self.names.insert(path, node);
+        }
+        // Каталог удалённых нужен до первого удаления.
+        if store.lookup(ROOT, GONE).is_err() {
+            self.changes.push_back(Change::Mkdir(GONE.into()));
+        }
+        Ok(())
+    }
+
+    fn publish(&self) {
+        metrics::DB_BYTES.set(self.blocks.saturating_sub(self.free) * PAGE);
+        metrics::DB_FREE_BYTES.set(self.free * PAGE);
+        metrics::DB_DIRTY_BYTES.set(self.dirty * PAGE);
+        metrics::DB_CACHE_BYTES.set(self.ring.len() as u64 * PAGE);
+    }
+
+    /// Блоков, которые данным не отдать: узлы деревьев, журнал и часть,
+    /// выделяемая во время фиксации.
+    fn reserve(&self) -> u64 {
+        (self.blocks / 32).clamp(32, 16384)
+    }
+
+    /// Больше файлам не дать: остальное — на копии при перезаписи.
+    fn capacity(&self) -> u64 {
+        self.blocks.saturating_sub((self.blocks / 10).max(64))
+    }
+}
+
+/// Заводит область программы; `mib` = 0 — место поровну между `sharing`
+/// областями.
+pub fn open_area(area: &str, mib: u32, sharing: usize) -> Arc<str> {
+    let _ = with(|s| {
+        if !s.names.contains_key(area) {
+            s.names.insert(area.into(), Node::Dir);
+            s.changes.push_back(Change::Mkdir(area.into()));
+        }
+        let share = s.capacity() / sharing.max(1) as u64;
+        let u = s.areas.entry(area.into()).or_default();
+        u.max_pages = match mib {
+            0 => share,
+            m => (u64::from(m) << 20) / PAGE,
+        };
+    });
+    Arc::from(area)
+}
+
+// --- Имена ----------------------------------------------------------------------
+
+pub enum Found {
+    Dir(u64),
+    File(Stat),
+}
+
+pub struct Stat {
+    pub ino: u64,
+    pub len: u64,
+    pub mtime: i64,
+}
+
+/// Путь программы `/db…` → путь внутри хранилища; `None` — не в `/db`.
+pub fn within(area: &str, path: &str) -> Option<String> {
+    let full = crate::fs::normalize("/", path);
+    let rest = full.strip_prefix(MOUNT)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| alloc::format!("{area}{rest}"))
+}
+
+fn dir_ino(path: &str) -> u64 {
+    wsos_store::hash(0, path.as_bytes()) | 1 << 63
+}
+
+impl State {
+    fn inode(&mut self, ino: u64) -> Result<&mut Inode, i64> {
+        self.inodes.get_mut(&ino).ok_or(EIO)
+    }
+
+    fn stat(&self, ino: u64) -> Result<Stat, i64> {
+        let i = self.inodes.get(&ino).ok_or(EIO)?;
+        Ok(Stat {
+            ino,
+            len: i.len,
+            mtime: i.mtime,
+        })
+    }
+
+    /// Код для имени, которого нет: файл вместо каталога в пути — ENOTDIR.
+    fn missing(&self, path: &str) -> i64 {
+        let mut p = path;
+        while let Some(up) = parent(p) {
+            match self.names.get(up) {
+                Some(Node::File(_)) => return ENOTDIR,
+                Some(Node::Dir) => return ENOENT,
+                None => p = up,
+            }
+        }
+        ENOENT
+    }
+
+    /// Можно ли завести имя `path`.
+    fn may_create(&self, path: &str) -> Result<(), i64> {
+        if path.len() > MAX_PATH || path.split('/').any(|c| c.len() > 255) {
+            return Err(ENAMETOOLONG);
+        }
+        match parent(path).and_then(|p| self.names.get(p)) {
+            Some(Node::Dir) => {}
+            _ => return Err(self.missing(path)),
+        }
+        if self.names.len() >= MAX_NAMES || !crate::memory::heap_allows(1024) {
+            return Err(ENOSPC);
+        }
+        Ok(())
+    }
+
+    fn usage(&mut self, path: &str) -> Result<&mut Usage, i64> {
+        self.areas.get_mut(area_of(path)).ok_or(EIO)
+    }
+
+    /// Прямые потомки каталога после имени `after`.
+    fn child(&self, dir: &str, after: Option<&str>) -> Option<(String, Node)> {
+        use core::ops::Bound;
+        let from = alloc::format!("{dir}/{}", after.unwrap_or(""));
+        self.names
+            .range::<str, _>((Bound::Excluded(from.as_str()), Bound::Unbounded))
+            .map_while(|(p, n)| Some((p.strip_prefix(dir)?.strip_prefix('/')?, n)))
+            .find(|(name, _)| !name.contains('/'))
+            .map(|(name, n)| (name.into(), *n))
+    }
+
+    /// Имя файла снято: он живёт, пока открыт.
+    fn forget(&mut self, path: &str, ino: u64) -> Result<(), i64> {
+        let i = self.inode(ino)?;
+        i.gone = true;
+        let (dead, size) = (i.dead(), pages(i.len));
+        self.names.remove(path);
+        self.changes
+            .push_back(Change::Rename(path.into(), gone_path(ino)));
+        let u = self.usage(path)?;
+        u.names = u.names.saturating_sub(1);
+        u.pages = u.pages.saturating_sub(size);
+        if dead {
+            self.discard(ino);
+        }
+        Ok(())
+    }
+
+    /// Файл без имени закрыт: страницы и место вернёт фиксация.
+    fn discard(&mut self, ino: u64) {
+        self.reap.push_back(ino);
+    }
+
+    /// Убирает из кэша до `max` страниц файла; `true` — есть ещё.
+    fn drop_some(&mut self, ino: u64, max: usize) -> bool {
+        let all = self.map.range((ino, 0)..=(ino, u32::MAX));
+        let keys: Vec<(u64, u32)> = all.take(max).map(|(k, _)| *k).collect();
+        for k in &keys {
+            self.map.remove(k);
+        }
+        if keys.len() < max {
+            self.drop_pages(ino, 0);
+        }
+        keys.len() == max
+    }
+
+    /// Убирает из кэша страницы файла с `first`; их записи в `ring` уйдут при
+    /// вытеснении.
+    fn drop_pages(&mut self, ino: u64, first: u64) {
+        let Ok(first) = u32::try_from(first) else {
+            return;
+        };
+        let keys: Vec<(u64, u32)> = self
+            .map
+            .range((ino, first)..=(ino, u32::MAX))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
+            self.map.remove(&k);
+        }
+        if let Some(i) = self.inodes.get_mut(&ino) {
+            let gone = i.dirty.split_off(&first).len() + i.queue.split_off(&first).len();
+            self.dirty = self.dirty.saturating_sub(gone as u64);
+        }
+    }
+}
+
+pub fn lookup(path: &str) -> Result<Found, i64> {
+    with(|s| match s.names.get(path) {
+        Some(Node::Dir) => Ok(Found::Dir(dir_ino(path))),
+        Some(&Node::File(ino)) => Ok(Found::File(s.stat(ino)?)),
+        None => Err(s.missing(path)),
+    })?
+}
+
+/// Следующее имя каталога: (имя, каталог ли, номер).
+pub fn child(dir: &str, after: Option<&str>) -> Option<(String, bool, u64)> {
+    let (name, node) = with(|s| s.child(dir, after)).ok()??;
+    Some(match node {
+        Node::Dir => {
+            let ino = dir_ino(&alloc::format!("{dir}/{name}"));
+            (name, true, ino)
+        }
+        Node::File(ino) => (name, false, ino),
+    })
+}
+
+pub fn mkdir(path: &str) -> Result<(), i64> {
+    with(|s| {
+        if s.names.contains_key(path) {
+            return Err(EEXIST);
+        }
+        s.may_create(path)?;
+        s.names.insert(path.into(), Node::Dir);
+        s.changes.push_back(Change::Mkdir(path.into()));
+        s.usage(path)?.names += 1;
+        Ok(())
+    })?
+}
+
+impl State {
+    fn rmdir(&mut self, path: &str) -> Result<(), i64> {
+        if self.child(path, None).is_some() {
+            return Err(ENOTEMPTY);
+        }
+        self.names.remove(path);
+        self.changes.push_back(Change::Rmdir(path.into()));
+        let u = self.usage(path)?;
+        u.names = u.names.saturating_sub(1);
+        Ok(())
+    }
+}
+
+pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
+    with(|s| match s.names.get(path).copied() {
+        None => Err(s.missing(path)),
+        Some(Node::Dir) if !dir => Err(EISDIR),
+        Some(Node::Dir) => s.rmdir(path),
+        Some(Node::File(_)) if dir => Err(ENOTDIR),
+        Some(Node::File(ino)) => s.forget(path, ino),
+    })?
+}
+
+/// Перенос в пределах одной области.
+pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
+    with(|s| {
+        let Some(node) = s.names.get(from).copied() else {
+            return Err(s.missing(from));
+        };
+        let target = s.names.get(to).copied();
+        if target.is_some() && !replace {
+            return Err(EEXIST);
+        }
+        if from == to {
+            return Ok(());
+        }
+        if to.strip_prefix(from).is_some_and(|r| r.starts_with('/')) {
+            return Err(EINVAL);
+        }
+        let inside: Vec<String> = if node == Node::Dir {
+            let prefix = alloc::format!("{from}/");
+            s.names
+                .range(prefix.clone()..)
+                .map(|(p, _)| p)
+                .take_while(|p| p.starts_with(&prefix))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let long = |p: &String| to.len() + p.len() - from.len() > MAX_PATH;
+        if inside.iter().any(long) {
+            return Err(ENAMETOOLONG);
+        }
+        match (node, target) {
+            (_, None) => s.may_create(to)?,
+            (Node::File(_), Some(Node::File(old))) => s.forget(to, old)?,
+            (Node::File(_), Some(Node::Dir)) => return Err(EISDIR),
+            (Node::Dir, Some(Node::File(_))) => return Err(ENOTDIR),
+            (Node::Dir, Some(Node::Dir)) => s.rmdir(to)?,
+        }
+        for p in inside {
+            if let Some(n) = s.names.remove(&p) {
+                let moved = alloc::format!("{to}{}", &p[from.len()..]);
+                s.names.insert(moved, n);
+            }
+        }
+        s.names.remove(from);
+        s.names.insert(to.into(), node);
+        s.changes.push_back(Change::Rename(from.into(), to.into()));
+        Ok(())
+    })?
+}
+
+/// Страниц у области и свободных: для `statfs`.
+pub fn space(area: &str) -> (u64, u64) {
+    with(|s| {
+        let free = s.free.saturating_sub(s.dirty + s.reserve());
+        match s.areas.get(area) {
+            Some(u) => (
+                u.max_pages.min(s.blocks),
+                free.min(u.max_pages.saturating_sub(u.pages)),
+            ),
+            None => (s.blocks, free),
+        }
+    })
+    .unwrap_or((0, 0))
+}
+
+/// Отчёт для консоли.
+pub fn status() -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    let r = with(|s| {
+        let _ = writeln!(
+            out,
+            "{MOUNT}: {} MiB, {} MiB free, generation {}, not committed: {} KiB",
+            mib(s.blocks),
+            mib(s.free),
+            s.generation,
+            s.dirty * PAGE / 1024
+        );
+        for (name, u) in &s.areas {
+            let _ = writeln!(
+                out,
+                "  {name}: {} names, {} of {} MiB",
+                u.names,
+                mib(u.pages),
+                mib(u.max_pages)
+            );
+        }
+        let waiting = s.inodes.values().filter(|i| i.gone).count();
+        if waiting > 0 {
+            let _ = writeln!(out, "  removed, space not returned yet: {waiting} files");
+        }
+        let _ = writeln!(
+            out,
+            "  cache: {} of {} MiB",
+            mib(s.ring.len() as u64),
+            mib(s.limit as u64)
+        );
+    });
+    if r.is_err() {
+        return String::from("the database store is not mounted\n");
+    }
+    out
+}
+
+/// Занимает место, на которое вырос диск.
+pub async fn grow() -> Result<String, String> {
+    let dev = with(|s| s.dev.clone());
+    let mut dev = dev.map_err(|_| String::from("the database store is not mounted"))?;
+    dev.rescan()
+        .await
+        .map_err(|e| alloc::format!("cannot ask the disk for its size: {e:?}"))?;
+    let blocks = dev.blocks();
+    let _ = with(|s| s.dev = dev);
+    loop {
+        let grown = on_store(|s| {
+            let was = s.capacity().0;
+            s.grow(blocks).map(|g| g.then(|| (was, s.capacity().0)))
+        });
+        match grown.await {
+            // Пока пишется план фиксации, размер не меняется.
+            Ok(Err(Error::Busy)) => crate::timer::sleep_ms(1).await,
+            Ok(Ok(None)) => return Ok(String::from("the disk has not grown\n")),
+            Ok(Ok(Some((was, now)))) => {
+                let _ = with(|s| {
+                    // Пределы без `db_mib` растут вместе с диском.
+                    let sharing = s.areas.len().max(1) as u64;
+                    let old = s.capacity() / sharing;
+                    s.blocks = now;
+                    let new = s.capacity() / sharing;
+                    for u in s.areas.values_mut().filter(|u| u.max_pages == old) {
+                        u.max_pages = new;
+                    }
+                });
+                commit(Scope::All)
+                    .await
+                    .map_err(|e| alloc::format!("commit failed ({e})"))?;
+                return Ok(alloc::format!(
+                    "{MOUNT}: {} -> {} MiB\n",
+                    mib(was),
+                    mib(now)
+                ));
+            }
+            Ok(Err(e)) | Err(e) => return Err(alloc::format!("cannot grow: {e:?}")),
+        }
+    }
+}
+
+// --- Открытые файлы -------------------------------------------------------------
+
+/// Открытый файл: пока жив, содержимое не исчезнет и без имени.
+pub struct Handle {
+    pub ino: u64,
+    /// Вызовы с общей позицией — по очереди.
+    pub turn: AsyncLock,
+    /// Записи в конец файла — по очереди, у всех открывших его.
+    pub tail: Arc<AsyncLock>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = with(|s| {
+            let dead = s.inode(self.ino).is_ok_and(|i| {
+                i.opens = i.opens.saturating_sub(1);
+                i.dead()
+            });
+            if dead {
+                s.discard(self.ino);
+            }
+        });
+    }
+}
+
+/// Открывает файл; `create` — завести, если его нет.
+pub fn open(path: &str, create: bool, truncate: bool) -> Result<Handle, i64> {
+    with(|s| {
+        let ino = match s.names.get(path).copied() {
+            Some(Node::Dir) => return Err(EISDIR),
+            Some(Node::File(ino)) => ino,
+            None if !create => return Err(s.missing(path)),
+            None => {
+                s.may_create(path)?;
+                let ino = s.next_ino;
+                s.next_ino += 1;
+                let i = Inode::new(area_of(path), crate::fs::now_ns());
+                s.inodes.insert(ino, i);
+                s.names.insert(path.into(), Node::File(ino));
+                s.changes.push_back(Change::Create(ino, path.into()));
+                s.usage(path)?.names += 1;
+                ino
+            }
+        };
+        if truncate {
+            s.resize(ino, 0)?;
+        }
+        let i = s.inode(ino)?;
+        i.opens += 1;
+        Ok(Handle {
+            ino,
+            turn: AsyncLock::new("db position"),
+            tail: i.tail.clone(),
+        })
+    })?
+}
+
+impl Handle {
+    pub fn stat(&self) -> Result<Stat, i64> {
+        with(|s| s.stat(self.ino))?
+    }
+
+    pub fn truncate(&self, len: u64) -> Result<(), i64> {
+        with(|s| s.resize(self.ino, len))?
+    }
+
+    /// Файл не короче `len`.
+    pub fn extend(&self, len: u64) -> Result<(), i64> {
+        with(|s| {
+            if s.inode(self.ino)?.len < len {
+                s.resize(self.ino, len)?;
+            }
+            Ok(())
+        })?
+    }
+
+    pub fn set_mtime(&self, ns: i64) {
+        let _ = with(|s| s.inode(self.ino).map(|i| (i.mtime, i.resized) = (ns, true)));
+    }
+
+    pub async fn sync(&self) -> Result<(), i64> {
+        commit(Scope::File(self.ino)).await
+    }
+}
+
+impl State {
+    /// Хватает ли области места, чтобы файл вырос до `len`.
+    fn fits(&self, ino: u64, len: u64) -> Result<(), i64> {
+        if len > MAX_FILE {
+            return Err(EFBIG);
+        }
+        let i = self.inodes.get(&ino).ok_or(EIO)?;
+        let more = pages(len).saturating_sub(pages(i.len));
+        if more == 0 {
+            return Ok(());
+        }
+        let total: u64 = self.areas.values().map(|u| u.pages).sum();
+        let u = self.areas.get(&i.area).ok_or(EIO)?;
+        if u.pages + more > u.max_pages || total + more > self.capacity() {
+            return Err(ENOSPC);
+        }
+        Ok(())
+    }
+
+    /// Новая длина файла в счёте области.
+    fn count(&mut self, ino: u64, len: u64) -> Result<(), i64> {
+        let i = self.inodes.get_mut(&ino).ok_or(EIO)?;
+        let old = core::mem::replace(&mut i.len, len);
+        i.resized = true;
+        if !i.gone {
+            let u = self.areas.get_mut(&i.area).ok_or(EIO)?;
+            u.pages = (u.pages + pages(len)).saturating_sub(pages(old));
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, ino: u64, len: u64) -> Result<(), i64> {
+        self.fits(ino, len)?;
+        let old = self.inode(ino)?.len;
+        let (last, tail) = ((ino, (len / PAGE) as u32), (len % PAGE) as usize);
+        if len < old && tail != 0 {
+            // Хвост последней страницы — нули: иначе он снова виден при росте.
+            // На диске его обнулит фиксация, а страницу с диска — чтение.
+            match self.map.get_mut(&last) {
+                // Страницу держит фиксация, и на диске ещё прежнее — или
+                // читатель.
+                Some(Slot::Ready(p)) if p.dirty || Arc::strong_count(&p.frame) > 1 => {
+                    writable(p)?.bytes()[tail..].fill(0);
+                }
+                // Читатели спросят снова.
+                Some(_) => {
+                    self.map.remove(&last);
+                }
+                None => {}
+            }
+        }
+        self.inode(ino)?.mtime = crate::fs::now_ns();
+        if len != old {
+            self.count(ino, len)?;
+        }
+        if len < old {
+            let i = self.inode(ino)?;
+            i.cut = Some(i.cut.map_or(len, |c| c.min(len)));
+            self.drop_pages(ino, pages(len));
+        }
+        Ok(())
+    }
+
+    /// Вытесняет до `keep` страниц, кроме изменённых и занятых.
+    fn evict(&mut self, keep: usize) {
+        let mut tries = (2 * self.ring.len()).min(8192);
+        while self.ring.len() > keep && tries > 0 {
+            tries -= 1;
+            let Some(key) = self.ring.pop_front() else {
+                return;
+            };
+            match self.map.get_mut(&key) {
+                Some(Slot::Ready(p)) if p.busy(&self.zero) => {
+                    p.used = false;
+                    self.ring.push_back(key);
+                }
+                Some(Slot::Ready(_)) => {
+                    self.map.remove(&key);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Готовая страница — в кэш.
+    fn keep(&mut self, key: (u64, u32), frame: Arc<Frame>, dirty: bool) {
+        let page = Page {
+            frame,
+            dirty,
+            used: dirty,
+        };
+        if !matches!(
+            self.map.insert(key, Slot::Ready(page)),
+            Some(Slot::Ready(_))
+        ) {
+            self.ring.push_back(key);
+        }
+    }
+}
+
+/// Кадр страницы для записи: общий с читателем или фиксацией — копия.
+fn writable(p: &mut Page) -> Result<&mut Frame, i64> {
+    if Arc::get_mut(&mut p.frame).is_none() {
+        let mut own = Frame::for_user().ok_or(ENOMEM)?;
+        own.bytes().copy_from_slice(p.frame.data());
+        p.frame = Arc::new(own);
+    }
+    Arc::get_mut(&mut p.frame).ok_or(EIO)
+}
+
+/// Кадр для программы; при нехватке памяти — за счёт кэша.
+fn frame() -> Result<Frame, i64> {
+    if let Some(f) = Frame::for_user() {
+        return Ok(f);
+    }
+    with(|s| {
+        let keep = s.ring.len() / 2;
+        s.evict(keep);
+    })?;
+    Frame::for_user().ok_or(ENOMEM)
+}
+
+// --- Чтение --------------------------------------------------------------------
+
+enum Want {
+    Have(Arc<Frame>),
+    Wait(Arc<Waiting>),
+}
+
+/// Страницы подряд, которые прочтёт одна задача.
+struct Run {
+    ino: u64,
+    first: u32,
+    waiting: Vec<Arc<Waiting>>,
+}
+
+impl State {
+    /// Страницы `first..end`: готовые — из кэша, остальные прочтут задачи
+    /// `runs`. `count` — их ждёт читатель, а не упреждающее чтение.
+    fn request(
+        &mut self,
+        ino: u64,
+        first: u64,
+        end: u64,
+        count: bool,
+        runs: &mut Vec<Run>,
+    ) -> Result<Vec<Want>, i64> {
+        let i = self.inodes.get(&ino).ok_or(EIO)?;
+        let edge = if i.id.is_some() { i.edge() } else { 0 };
+        let mut out = Vec::with_capacity((end - first) as usize);
+        // Продолжает ли страница последнее задание.
+        let mut open = false;
+        for n in first..end {
+            let key = (ino, n as u32);
+            let want = match self.map.get_mut(&key) {
+                Some(Slot::Ready(p)) => {
+                    p.used |= count;
+                    if count {
+                        metrics::DB_CACHE_HITS.inc();
+                    }
+                    Want::Have(p.frame.clone())
+                }
+                Some(Slot::Loading(w)) => Want::Wait(w.clone()),
+                None if n * PAGE >= edge => Want::Have(self.zero.clone()),
+                None => {
+                    let w = Waiting::new();
+                    self.map.insert(key, Slot::Loading(w.clone()));
+                    match runs.last_mut().filter(|r| open && r.waiting.len() < RUN) {
+                        Some(r) => r.waiting.push(w.clone()),
+                        None => runs.push(Run {
+                            ino,
+                            first: n as u32,
+                            waiting: alloc::vec![w.clone()],
+                        }),
+                    }
+                    open = true;
+                    out.push(Want::Wait(w));
+                    continue;
+                }
+            };
+            open = false;
+            out.push(want);
+        }
+        Ok(out)
+    }
+
+    /// Чтение подряд — следующие страницы просит заранее.
+    fn ahead(&mut self, ino: u64, first: u64, end: u64, runs: &mut Vec<Run>) {
+        let most = (self.limit as u64 / 64).clamp(4, AHEAD_MAX);
+        let Some(i) = self.inodes.get_mut(&ino) else {
+            return;
+        };
+        // Мелкие чтения подряд начинаются и с той же страницы.
+        let follows = i.next == first || i.next == first + 1;
+        i.next = end;
+        if !follows {
+            (i.window, i.asked) = (0, 0);
+            return;
+        }
+        i.window = (i.window * 2).clamp(4, most);
+        let total = pages(i.len);
+        let from = i.asked.max(end);
+        let to = (end + i.window).min(total);
+        if to <= from || (to - from) * 2 < i.window && to < total || crate::memory::is_tight() {
+            return;
+        }
+        i.asked = to;
+        let _ = self.request(ino, from, to, false, runs);
+    }
+}
+
+/// Страницы `first..end` файла.
+async fn frames(ino: u64, first: u64, end: u64) -> Result<Vec<Arc<Frame>>, i64> {
+    loop {
+        let mut runs = Vec::new();
+        let wants = with(|s| {
+            let w = s.request(ino, first, end, true, &mut runs);
+            s.ahead(ino, first, end, &mut runs);
+            w
+        })?;
+        for r in runs {
+            crate::executor::spawn(load(r));
+        }
+        let mut out = Vec::with_capacity((end - first) as usize);
+        for w in wants? {
+            match w {
+                Want::Have(f) => out.push(f),
+                Want::Wait(w) => match w.get().await? {
+                    Some(f) => out.push(f),
+                    None => break,
+                },
+            }
+        }
+        if out.len() as u64 == end - first {
+            return Ok(out);
+        }
+    }
+}
+
+/// Читает страницы подряд и кладёт их в кэш.
+async fn load(run: Run) {
+    let mut result = read_run(&run).await;
+    // Блок могли освободить и занять другим, пока его читали: место уже новое.
+    for _ in 0..2 {
+        if !matches!(result, Err(Error::Corrupt(_))) {
+            break;
+        }
+        result = read_run(&run).await;
+    }
+    let (mut got, failed) = match result {
+        Ok(v) => (v.into_iter(), None),
+        Err(e) => {
+            log!(
+                "db",
+                "ERROR: file {}: cannot read from page {}: {e:?}",
+                run.ino,
+                run.first
+            );
+            metrics::DB_ERRORS.inc();
+            (Vec::new().into_iter(), Some(errno(e)))
+        }
+    };
+    let results = with(|s| {
+        let mut out: Vec<Loaded> = Vec::with_capacity(run.waiting.len());
+        for (k, w) in run.waiting.iter().enumerate() {
+            let key = (run.ino, run.first + k as u32);
+            let frame = got.next().flatten();
+            // Пока читали, страницу записали целиком или отрезали.
+            let mine = matches!(s.map.get(&key), Some(Slot::Loading(x)) if Arc::ptr_eq(x, w));
+            out.push(match (mine, failed, frame) {
+                (false, ..) => Ok(None),
+                (true, Some(e), _) => {
+                    s.map.remove(&key);
+                    Err(e)
+                }
+                (true, None, Some(f)) => {
+                    let f = Arc::new(f);
+                    s.keep(key, f.clone(), false);
+                    Ok(Some(f))
+                }
+                // Дыра: запись в неё начнёт с нулей.
+                (true, None, None) => {
+                    let zero = s.zero.clone();
+                    s.keep(key, zero.clone(), false);
+                    Ok(Some(zero))
+                }
+            });
+        }
+        let keep = if crate::memory::is_tight() {
+            s.limit / 8
+        } else {
+            s.limit
+        };
+        s.evict(keep);
+        out
+    });
+    let results = results.unwrap_or_default();
+    for (k, w) in run.waiting.iter().enumerate() {
+        w.set(results.get(k).cloned().unwrap_or(Err(EIO)));
+    }
+}
+
+/// Страницы с диска; `None` — нули.
+async fn read_run(run: &Run) -> Result<Vec<Option<Frame>>, Error> {
+    let list: Vec<u32> = (run.first..run.first + run.waiting.len() as u32).collect();
+    let edge = || state(|s| s.inodes.get(&run.ino).map_or(0, Inode::edge));
+    let before = edge()?;
+    let id = state(|s| s.inodes.get(&run.ino).and_then(|i| i.id))?;
+    let Some(id) = id else {
+        return Ok(list.iter().map(|_| None).collect());
+    };
+    fetch(Need::Pages(id, &list)).await?;
+    let places: Vec<Option<Place>> = attempt(|s, gate| {
+        // Файл мог исчезнуть: читать его уже некому.
+        if s.row(id).is_err() {
+            return Ok(list.iter().map(|_| None).collect());
+        }
+        list.iter().map(|&p| s.locate(gate, id, p)).collect()
+    })
+    .await?;
+    let mut items = Vec::with_capacity(places.len());
+    for p in places.iter().flatten() {
+        items.push((p.block(), frame().map_err(|_| Error::NoMemory)?));
+    }
+    io(Op::Read, &mut items).await?;
+    metrics::DB_READS.add(items.len() as u64);
+    unseal(&places, &mut items).await?;
+    // Усечение, о котором хранилище могло не знать: хвост страницы — нули.
+    let edge = edge()?.min(before);
+    let mut read = items.into_iter().map(|(_, f)| f);
+    let mut out = Vec::with_capacity(places.len());
+    for (n, p) in list.into_iter().zip(places) {
+        if p.is_none() {
+            out.push(None);
+            continue;
+        }
+        let mut f = read.next().ok_or(Error::Io)?;
+        let keep = edge.saturating_sub(u64::from(n) * PAGE).min(PAGE) as usize;
+        f.bytes()[keep..].fill(0);
+        out.push(Some(f));
+    }
+    Ok(out)
+}
+
+/// Прочитанное место файла: страницы в памяти, пока ответ жив.
+pub struct Held {
+    pub at: u64,
+    pub end: u64,
+    frames: Vec<Arc<Frame>>,
+}
+
+impl Held {
+    /// Данные страницами.
+    pub fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        let first = self.at / PAGE;
+        self.frames.iter().enumerate().map(move |(k, f)| {
+            let base = (first + k as u64) * PAGE;
+            let from = self.at.saturating_sub(base).min(PAGE) as usize;
+            let to = self.end.saturating_sub(base).min(PAGE) as usize;
+            &f.data()[from..to]
+        })
+    }
+}
+
+// --- Запись ----------------------------------------------------------------------
+
+impl Handle {
+    /// Читает `at..at + len`, но не дальше конца файла.
+    pub async fn read(&self, at: u64, len: u64) -> Result<Held, i64> {
+        let size = self.stat()?.len;
+        let end = at.saturating_add(len).min(size).max(at);
+        let frames = if end == at {
+            Vec::new()
+        } else {
+            frames(self.ino, at / PAGE, end.div_ceil(PAGE)).await?
+        };
+        Ok(Held { at, end, frames })
+    }
+
+    /// Пишет `data` с места `at`; возвращает, сколько записано. На диск данные
+    /// уходят фиксацией, часть внутри одной группы страниц ([`GROUP`]) — одной.
+    pub async fn write(&self, at: u64, data: &[u8]) -> Result<usize, i64> {
+        let mut done = 0;
+        while done < data.len() {
+            let pos = at.checked_add(done as u64).ok_or(EFBIG)?;
+            let room = GROUP * PAGE - pos % (GROUP * PAGE);
+            let n = (room as usize).min(data.len() - done);
+            match self.put(pos, &data[done..done + n]).await {
+                Ok(()) => done += n,
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    /// Пишет часть одной группы страниц.
+    async fn put(&self, pos: u64, data: &[u8]) -> Result<(), i64> {
+        let mut waits = 0;
+        loop {
+            match with(|s| s.put(self.ino, pos, data))?? {
+                Put::Done => return Ok(()),
+                Put::Absent(page) => {
+                    frames(self.ino, page, page + 1).await?;
+                    continue;
+                }
+                Put::Full => {}
+                Put::Memory => {
+                    waits += 1;
+                    if frame().is_ok() && waits < 8 {
+                        continue;
+                    }
+                    if waits > 8 {
+                        return Err(ENOMEM);
+                    }
+                }
+                // Место вернут фиксация и удалённые файлы.
+                Put::Space => {
+                    if archive::release(true).await {
+                        continue;
+                    }
+                    waits += 1;
+                    if waits > 3 && with(|s| s.reap.is_empty())? {
+                        return Err(ENOSPC);
+                    }
+                    commit(Scope::Space).await?;
+                    continue;
+                }
+            }
+            commit(Scope::All).await?;
+        }
+    }
+}
+
+enum Put {
+    Done,
+    /// Этой страницы нет в памяти, а пишется её часть.
+    Absent(u64),
+    /// Слишком много изменённых страниц: ждать фиксацию.
+    Full,
+    Space,
+    Memory,
+}
+
+impl State {
+    /// Предел изменённых страниц.
+    fn dirty_max(&self) -> u64 {
+        (self.limit as u64 / 4).min(2 * BATCH as u64)
+    }
+
+    fn put(&mut self, ino: u64, pos: u64, data: &[u8]) -> Result<Put, i64> {
+        let end = pos + data.len() as u64;
+        self.fits(ino, end)?;
+        let list = pos / PAGE..end.div_ceil(PAGE);
+        let i = self.inodes.get(&ino).ok_or(EIO)?;
+        let counted = |p: u32| i.dirty.contains(&p) || i.queue.contains(&p);
+        let new: Vec<u32> = list
+            .clone()
+            .map(|p| p as u32)
+            .filter(|&p| !counted(p))
+            .collect();
+        let more = new.len() as u64;
+        if more > 0 {
+            if self.dirty + more > self.dirty_max() {
+                return Ok(Put::Full);
+            }
+            if self.dirty + more + self.reserve() > self.free {
+                return Ok(Put::Space);
+            }
+        }
+        // Сначала кадры всем страницам: отказ ничего не меняет.
+        let edge = i.edge().min(i.len);
+        let unborn = i.id.is_none();
+        for p in list.clone() {
+            let key = (ino, p as u32);
+            let start = p * PAGE;
+            let whole = pos <= start && start + PAGE <= end;
+            match self.map.get_mut(&key) {
+                Some(Slot::Ready(p)) => {
+                    if writable(p).is_err() {
+                        return Ok(Put::Memory);
+                    }
+                }
+                // Прежнего содержимого нет или оно не нужно; его читатели
+                // спросят снова.
+                _ if unborn || start >= edge || whole => {}
+                _ => return Ok(Put::Absent(p)),
+            }
+        }
+        let mut fresh = Vec::new();
+        for p in list {
+            let key = (ino, p as u32);
+            if !matches!(self.map.get(&key), Some(Slot::Ready(_))) {
+                let Some(mut own) = Frame::for_user() else {
+                    return Ok(Put::Memory);
+                };
+                if pos > p * PAGE || end < (p + 1) * PAGE {
+                    own.bytes().fill(0);
+                }
+                fresh.push((key, own));
+            }
+        }
+        for (key, own) in fresh {
+            self.keep(key, Arc::new(own), true);
+        }
+        for p in (pos / PAGE) as u32..end.div_ceil(PAGE) as u32 {
+            if let Some(Slot::Ready(page)) = self.map.get_mut(&(ino, p)) {
+                copy_in(p, writable(page)?.bytes(), pos, data);
+                (page.dirty, page.used) = (true, true);
+            }
+        }
+        self.evict(self.limit);
+        let i = self.inodes.get_mut(&ino).ok_or(EIO)?;
+        i.mtime = crate::fs::now_ns();
+        // Соседи по группе уже ждут фиксации — и новые с ними.
+        let group = (pos / PAGE / GROUP * GROUP) as u32;
+        let joins = i.queue.range(group..group + GROUP as u32).next().is_some();
+        if joins {
+            i.queue.extend(new);
+        } else {
+            i.dirty.extend(new);
+        }
+        self.dirty += more;
+        if end > i.len {
+            self.count(ino, end)?;
+        }
+        Ok(Put::Done)
+    }
+}
+
+/// Кладёт в страницу `page` её часть записи `data` с места `pos`.
+fn copy_in(page: u32, to: &mut [u8; BLOCK], pos: u64, data: &[u8]) {
+    let start = u64::from(page) * PAGE;
+    let from = pos.max(start);
+    let end = (pos + data.len() as u64).min(start + PAGE);
+    to[(from - start) as usize..(end - start) as usize]
+        .copy_from_slice(&data[(from - pos) as usize..(end - pos) as usize]);
+}
+
+// --- Фиксация --------------------------------------------------------------------
+
+/// Что зафиксировать.
+#[derive(Clone, Copy)]
+pub enum Scope {
+    /// Изменения имён.
+    Names,
+    /// Файл и все изменения имён.
+    File(u64),
+    All,
+    /// Всё, и вернуть место удалённого и переписанного.
+    Space,
+}
+
+/// Учёт фиксаций, как у тома (`volume.rs`).
+struct Ctl {
+    wanted: u64,
+    started: u64,
+    finished: u64,
+    ok: u64,
+    error: i64,
+    all: bool,
+    space: bool,
+    files: BTreeSet<u64>,
+    waiters: Vec<Waker>,
+    committer: Option<Waker>,
+}
+
+static CTL: IrqMutex<Ctl> = IrqMutex::new(
+    "db commits",
+    Ctl {
+        wanted: 0,
+        started: 0,
+        finished: 0,
+        ok: 0,
+        error: 0,
+        all: false,
+        space: false,
+        files: BTreeSet::new(),
+        waiters: Vec::new(),
+        committer: None,
+    },
+);
+
+/// Ждёт фиксации всего, что изменено в `scope` до вызова.
+pub async fn commit(scope: Scope) -> Result<(), i64> {
+    if !mounted() {
+        return Err(EIO);
+    }
+    let (seq, waker) = {
+        let mut c = CTL.lock();
+        match scope {
+            Scope::Names => {}
+            Scope::All => c.all = true,
+            Scope::Space => (c.all, c.space) = (true, true),
+            Scope::File(ino) => {
+                c.files.insert(ino);
+            }
+        }
+        let seq = c.started + 1;
+        c.wanted = c.wanted.max(seq);
+        (seq, c.committer.take())
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
+    poll_fn(|cx| {
+        let mut c = CTL.lock();
+        if c.finished >= seq {
+            return Poll::Ready(if c.ok >= seq { Ok(()) } else { Err(c.error) });
+        }
+        if !c.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+            c.waiters.push(cx.waker().clone());
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn committer() {
+    let mut owed = Owed::new();
+    let mut reaping = false;
+    loop {
+        let wanted = poll_fn(|cx| {
+            let mut c = CTL.lock();
+            if c.wanted > c.started {
+                return Poll::Ready(());
+            }
+            c.committer = Some(cx.waker().clone());
+            Poll::Pending
+        });
+        // Место удалённых файлов возвращается сразу.
+        let pause = if reaping { 1 } else { PERIOD_MS };
+        let asked = matches!(
+            embassy_futures::select::select(wanted, crate::timer::sleep_ms(pause)).await,
+            embassy_futures::select::Either::First(())
+        );
+        let idle = !asked && !reaping;
+        let (seq, all, space, files) = {
+            let mut c = CTL.lock();
+            c.started += 1;
+            let all = core::mem::take(&mut c.all) || idle;
+            let space = core::mem::take(&mut c.space) || idle;
+            (c.started, all, space, core::mem::take(&mut c.files))
+        };
+        let start = crate::time::uptime_us();
+        let mut result = write_changes(all, &files, &mut owed).await;
+        if space
+            && result.is_ok()
+            && let Err(e) = reclaim(&mut owed).await
+        {
+            result = Err(e);
+        }
+        match &result {
+            Err(e) => {
+                metrics::DB_COMMIT_ERRORS.inc();
+                log!("db", "commit failed: {e:?}");
+            }
+            Ok(Done::Nothing) => {}
+            Ok(_) => {
+                metrics::DB_COMMITS.inc();
+                metrics::DB_COMMIT_US.add(crate::time::uptime_us() - start);
+            }
+        }
+        reaping = matches!(result, Ok(Done::Reaping));
+        let _ = with(|s| {
+            if crate::memory::is_tight() {
+                s.evict(s.limit / 8);
+            }
+            s.publish();
+        });
+        let waiters = {
+            let mut c = CTL.lock();
+            c.finished = seq;
+            match result {
+                Ok(_) => c.ok = seq,
+                Err(e) => c.error = errno(e),
+            }
+            core::mem::take(&mut c.waiters)
+        };
+        for w in waiters {
+            w.wake();
+        }
+    }
+}
+
+/// Файл в снимке фиксации.
+struct Part {
+    ino: u64,
+    cut: Option<u64>,
+    /// Длина, которую получит хранилище.
+    len: u64,
+    mtime: i64,
+    pages: Vec<(u32, Arc<Frame>)>,
+}
+
+impl State {
+    /// Всё изменённое в этих файлах ждёт начатой фиксации; `false` — нечего.
+    fn enqueue(&mut self, all: bool, files: &BTreeSet<u64>) -> bool {
+        let mut any = !self.changes.is_empty() || !self.reap.is_empty();
+        for ino in self.chosen(all, files) {
+            if let Some(i) = self.inodes.get_mut(&ino)
+                && i.changed()
+                && !i.dead()
+            {
+                i.queue.append(&mut i.dirty);
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn chosen(&self, all: bool, files: &BTreeSet<u64>) -> Vec<u64> {
+        if all {
+            self.inodes.keys().copied().collect()
+        } else {
+            files.iter().copied().collect()
+        }
+    }
+
+    /// Снимок до [`BATCH`] страниц и `leaves` листьев из очереди; `true` —
+    /// осталось ещё. Записей, которые придут позже, снимок не видит.
+    fn snapshot(&mut self, all: bool, files: &BTreeSet<u64>, leaves: usize) -> (Vec<Part>, bool) {
+        let mut parts = Vec::new();
+        let (mut room, mut left) = (BATCH, leaves);
+        for ino in self.chosen(all, files) {
+            let Some(i) = self.inodes.get_mut(&ino).filter(|i| !i.dead()) else {
+                continue;
+            };
+            if i.queue.is_empty() && !i.resized && i.cut.is_none() {
+                continue;
+            }
+            if room == 0 || left == 0 {
+                return (parts, true);
+            }
+            let (mut taken, mut leaf) = (Vec::new(), None);
+            while let Some(&p) = i.queue.first() {
+                let at = Some(u64::from(p) / self.leaf);
+                // Группа не делится между фиксациями.
+                let inside = taken
+                    .last()
+                    .is_some_and(|(q, _)| *q / GROUP as u32 == p / GROUP as u32);
+                if room == 0 && !inside || at != leaf && left == 0 {
+                    break;
+                }
+                left -= usize::from(at != leaf);
+                leaf = at;
+                room = room.saturating_sub(1);
+                i.queue.pop_first();
+                match self.map.get_mut(&(ino, p)) {
+                    Some(Slot::Ready(page)) => {
+                        page.dirty = false;
+                        taken.push((p, page.frame.clone()));
+                    }
+                    _ => self.dirty = self.dirty.saturating_sub(1),
+                }
+            }
+            let mut len = i.len;
+            if i.queue.is_empty() {
+                i.resized = false;
+            } else {
+                // Длина не обгоняет данные: после сбоя в файле не должно быть
+                // нулей на месте ещё не записанного.
+                len = len.min(taken.last().map_or(0, |(p, _)| (u64::from(*p) + 1) * PAGE));
+            }
+            // Усечение без записи тоже читает узлы.
+            left = left.saturating_sub(usize::from(taken.is_empty()));
+            i.cutting = i.cut.take();
+            parts.push(Part {
+                ino,
+                cut: i.cutting,
+                len,
+                mtime: i.mtime,
+                pages: taken,
+            });
+            if !i.queue.is_empty() {
+                return (parts, true);
+            }
+        }
+        (parts, false)
+    }
+
+    /// Фиксация не дошла до этих страниц: они снова в очереди.
+    fn requeue(&mut self, parts: Vec<Part>) {
+        for part in parts {
+            let Some(i) = self.inodes.get_mut(&part.ino) else {
+                continue;
+            };
+            i.resized = true;
+            if let Some(c) = part.cut {
+                i.cut = Some(i.cut.map_or(c, |x| x.min(c)));
+                i.cutting = None;
+            }
+            for (p, frame) in part.pages {
+                match self.map.get_mut(&(part.ino, p)) {
+                    Some(Slot::Ready(page)) if Arc::ptr_eq(&page.frame, &frame) => {
+                        page.dirty = true;
+                        i.queue.insert(p);
+                    }
+                    // Её уже записали заново или отрезали.
+                    _ => self.dirty = self.dirty.saturating_sub(1),
+                }
+            }
+        }
+    }
+}
+
+enum Done {
+    Nothing,
+    All,
+    /// Осталось место удалённых файлов.
+    Reaping,
+}
+
+/// Одна фиксация того, что просили (по частям, если изменений много).
+async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Result<Done, Error> {
+    let any = state(|s| s.enqueue(all, files))?;
+    let pin = all && archive::wanted();
+    if !any && !pin && owed.is_empty() && !on_store(|s| s.dirty()).await? {
+        return Ok(Done::Nothing);
+    }
+    let half = LEAVES.load(Ordering::Relaxed) / 2;
+    loop {
+        let (changes, (mut parts, more)) = state(|s| {
+            let changes = core::mem::take(&mut s.changes);
+            (changes, s.snapshot(all, files, half))
+        })?;
+        let r = apply(changes, &mut parts, owed).await;
+        if r.is_err() {
+            state(|s| s.requeue(parts))?;
+        }
+        r?;
+        let reaping = reap().await?;
+        write_plan(half, pin && !more, owed).await?;
+        match (more, reaping) {
+            (true, _) => {}
+            (false, true) => return Ok(Done::Reaping),
+            (false, false) => return Ok(Done::All),
+        }
+    }
+}
+
+/// Хватает ли хранилищу места на весь снимок; если нет — возвращает место
+/// удалённого, затем то, что держит выгрузка: программы важнее. Половина
+/// снимка в хранилище попасть не должна: фиксация, которая вернёт место,
+/// записала бы и её.
+async fn ensure(names: usize, parts: &[Part], owed: &mut Owed) -> Result<(), Error> {
+    let leaf = state(|s| s.leaf)?;
+    let (mut count, mut leaves) = (0, 0);
+    for part in parts {
+        count += part.pages.len() as u64;
+        let mut last = None;
+        for (p, _) in &part.pages {
+            let at = Some(u64::from(*p) / leaf);
+            leaves += u64::from(at != last);
+            last = at;
+        }
+    }
+    let files = parts.len() as u64;
+    let enough = || on_store(|s| s.fits(count, leaves, files, names as u64));
+    if enough().await? {
+        return Ok(());
+    }
+    reclaim(owed).await?;
+    if enough().await? {
+        return Ok(());
+    }
+    if archive::release(true).await {
+        reclaim(owed).await?;
+        if enough().await? {
+            return Ok(());
+        }
+    }
+    Err(Error::NoSpace)
+}
+
+/// Возвращает место удалённого и переписанного: контрольные точки, пока есть
+/// что разбирать, и ещё одна фиксация — освобождённое ждёт её.
+async fn reclaim(owed: &mut Owed) -> Result<(), Error> {
+    if !on_store(|s| s.waste()).await? {
+        return Ok(());
+    }
+    while on_store(|s| s.waste()).await? {
+        write_plan(0, false, owed).await?;
+        crate::user::yield_now().await;
+    }
+    write_plan(usize::MAX, false, owed).await
+}
+
+/// Переносит снимок в хранилище: имена, длины, страницы. Перенесённое из
+/// `parts` убирается.
+async fn apply(
+    mut changes: VecDeque<Change>,
+    parts: &mut Vec<Part>,
+    owed: &mut Owed,
+) -> Result<(), Error> {
+    let mut result = ensure(changes.len(), parts, owed).await;
+    while result.is_ok()
+        && let Some(c) = changes.front()
+    {
+        result = change_names(c).await;
+        if result.is_ok() {
+            changes.pop_front();
+        }
+    }
+    if result.is_err() {
+        state(|s| {
+            while let Some(c) = changes.pop_back() {
+                s.changes.push_front(c);
+            }
+        })?;
+        return result;
+    }
+    while let Some(part) = parts.first_mut() {
+        let ino = part.ino;
+        let id = state(|s| s.inodes.get(&ino).and_then(|i| i.id))?;
+        let id = id.ok_or(Error::Invalid("file without a record"))?;
+        if let Some(cut) = part.cut {
+            attempt(|s, gate| match s.row(id)?.len > cut {
+                true => s.set_len(gate, id, cut),
+                false => Ok(()),
+            })
+            .await?;
+        }
+        // Хранилище знает об усечении: спрашивать его снова можно.
+        part.cut = None;
+        state(|s| {
+            if let Some(i) = s.inodes.get_mut(&ino) {
+                i.cutting = None;
+            }
+        })?;
+        while !part.pages.is_empty() {
+            let n = part.pages.len().min(STEP);
+            // Длина не обгоняет данные, даже если дальше — ошибка.
+            let end = (u64::from(part.pages[n - 1].0) + 1) * PAGE;
+            extend(id, end.min(part.len)).await?;
+            stage(id, &part.pages[..n], owed).await?;
+            part.pages.drain(..n);
+            state(|s| {
+                s.dirty = s.dirty.saturating_sub(n as u64);
+                s.free = s.free.saturating_sub(n as u64);
+            })?;
+            if owed.len() >= 2 * STEP {
+                write_out(owed).await?;
+            }
+            crate::user::yield_now().await;
+        }
+        extend(id, part.len).await?;
+        let mtime = part.mtime;
+        on_store(|s| {
+            let mode = s.row(id)?.mode;
+            s.set_meta(id, mode, mtime, mtime)
+        })
+        .await??;
+        parts.remove(0);
+    }
+    Ok(())
+}
+
+/// Файл в хранилище — не короче `len`.
+async fn extend(id: u32, len: u64) -> Result<(), Error> {
+    attempt(|s, gate| match s.row(id)?.len < len {
+        true => s.set_len(gate, id, len),
+        false => Ok(()),
+    })
+    .await
+}
+
+async fn change_names(c: &Change) -> Result<(), Error> {
+    match c {
+        Change::Create(ino, path) => {
+            let mtime = state(|s| s.inodes.get(ino).map_or(0, |i| i.mtime))?;
+            let id = on_store(|s| {
+                let (dir, name) = place(s, path)?;
+                let id = s.create(dir, name, Kind::File, 0o644)?;
+                s.set_meta(id, 0o644, mtime, mtime)?;
+                Ok(id)
+            })
+            .await??;
+            state(|s| {
+                if let Some(i) = s.inodes.get_mut(ino) {
+                    i.id = Some(id);
+                }
+            })
+        }
+        Change::Mkdir(path) => {
+            on_store(|s| {
+                let (dir, name) = place(s, path)?;
+                s.create(dir, name, Kind::Dir, 0o755).map(|_| ())
+            })
+            .await?
+        }
+        Change::Rename(from, to) => {
+            on_store(|s| {
+                let (dir, name) = place(s, from)?;
+                let (to, new) = place(s, to)?;
+                s.rename(dir, name, to, new)
+            })
+            .await?
+        }
+        Change::Rmdir(path) => {
+            on_store(|s| {
+                let (dir, name) = place(s, path)?;
+                s.remove(dir, name)
+            })
+            .await?
+        }
+    }
+}
+
+/// Отводит страницам новые блоки; сами записи — в `owed`. Диск не нужен:
+/// прежние блоки освободит контрольная точка.
+async fn stage(id: u32, pages: &[(u32, Arc<Frame>)], owed: &mut Owed) -> Result<(), Error> {
+    let mut copies = Vec::with_capacity(pages.len());
+    for (_, f) in pages {
+        copies.push(Outgoing::new(f)?);
+    }
+    on_store(|s| {
+        for ((p, _), mut c) in pages.iter().zip(copies) {
+            // `None` — страница из нулей: писать нечего.
+            if let Some(b) = s.stage(id, *p, c.bytes())? {
+                owed.push((b, c));
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+async fn write_out(owed: &mut Owed) -> Result<(), Error> {
+    io(Op::Write, owed).await?;
+    metrics::DB_WRITES.add(owed.len() as u64);
+    owed.clear();
+    Ok(())
+}
+
+/// Убирает из хранилища удалённые и закрытые файлы: место вернёт контрольная
+/// точка. `true` — остались те, чьё имя ещё не перенесено.
+async fn reap() -> Result<bool, Error> {
+    for _ in 0..state(|s| s.reap.len())? {
+        let Some(ino) = state(|s| s.reap.front().copied())? else {
+            break;
+        };
+        while state(|s| s.drop_some(ino, 1024))? {
+            crate::user::yield_now().await;
+        }
+        // Создание или снятие имени ещё в очереди: прежнее имя на диске должно
+        // исчезнуть вместе с содержимым, а не раньше него.
+        let removed = on_store(|s| {
+            let path = gone_path(ino);
+            let (dir, name) = place(s, &path)?;
+            match s.remove(dir, name) {
+                Err(Error::NotFound) => Ok(false),
+                r => r.map(|()| true),
+            }
+        })
+        .await??;
+        state(|s| {
+            s.reap.pop_front();
+            if removed {
+                s.inodes.remove(&ino);
+            } else {
+                s.reap.push_back(ino);
+            }
+        })?;
+    }
+    state(|s| !s.reap.is_empty())
+}
+
+/// Составляет план фиксации хранилища и пишет его; `pin` — контрольной точкой,
+/// которую прочтёт выгрузка.
+async fn write_plan(half: usize, pin: bool, owed: &mut Owed) -> Result<(), Error> {
+    let checkpoint = on_store(|s| pin || s.leaves() + s.changed_files() >= half || s.due()).await?;
+    if checkpoint {
+        fetch(Need::Checkpoint).await?;
+        metrics::DB_CHECKPOINTS.inc();
+    }
+    let plan = attempt(|s, gate| s.prepare(gate, checkpoint)).await?;
+    let mut writes = plan.writes;
+    let data = async {
+        // Порядок между ними не важен: до суперблока их никто не прочтёт.
+        let both = embassy_futures::join::join(write_out(owed), io(Op::Write, &mut writes));
+        let (pages, plan) = both.await;
+        pages.and(plan)?;
+        flush().await
+    };
+    if let Err(e) = data.await {
+        on_store(|s| s.abort(plan.next)).await?;
+        return Err(e);
+    }
+    let copy = plan.superblock.clone();
+    let [first, second] = plan.supers;
+    let mut head = [(first, plan.superblock), (second, copy)];
+    let written = async {
+        io(Op::Write, &mut head).await?;
+        flush().await
+    };
+    let done = written.await;
+    settle(plan.next, done, pin).await
+}
+
+/// Суперблок на диске (или мог туда попасть): хранилище принимает план.
+async fn settle(next: Pending, done: Result<(), Error>, pin: bool) -> Result<(), Error> {
+    let (free, generation) = on_store(|s| {
+        match done {
+            Ok(()) => {
+                s.apply(next);
+                if pin {
+                    archive::pin(s);
+                }
+            }
+            Err(_) => s.hold(next),
+        }
+        (s.free(), s.generation())
+    })
+    .await?;
+    state(|s| (s.free, s.generation) = (free, generation))?;
+    done
+}

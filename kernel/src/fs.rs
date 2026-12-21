@@ -1,0 +1,1298 @@
+//! Файлы программ: дерево в памяти, как initramfs в Linux. При старте оно
+//! заполняется из архива cpio newc (раздел `rootfs` ramdisk-контейнера):
+//! данные файлов архива не копируются — это срезы памяти ramdisk. Дальше
+//! дерево изменяемое (tmpfs): новые файлы и каталоги, запись, переименование,
+//! удаление. Файл архива при первой записи копируется в память (`Kind::Mem`).
+//! Всё записанное живёт в RAM до перезагрузки; объём ограничен (`mem_limit`).
+//!
+//! Пути — абсолютные, с `.`, `..` и символьными ссылками (не больше 40 подряд,
+//! как в Linux — дальше ELOOP). Каталоги, которых нет в архиве явно,
+//! достраиваются по путям файлов.
+
+//! Дерево, пути и разбор архива — крейт `wsos-tmpfs` (собирается и на хосте,
+//! там его проверяет фаззер); здесь — файлы в памяти (`MemFile`, кадры
+//! физической памяти) и общее дерево под локом.
+
+use crate::sync::IrqMutex;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+pub use wsos_tmpfs::{
+    EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, S_IFCHR, S_IFDIR,
+    S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Times, normalize,
+};
+
+/// Узел дерева: файл архива (срез ramdisk), файл в памяти, каталог, ссылка.
+pub type Kind = wsos_tmpfs::Kind<'static, MemFile>;
+pub type Node = wsos_tmpfs::Node<'static, MemFile>;
+pub type Tree = wsos_tmpfs::Tree<'static, MemFile>;
+
+impl wsos_tmpfs::FileData for MemFile {
+    fn len(&self) -> u64 {
+        MemFile::len(self)
+    }
+}
+
+/// Содержимое файла в памяти — страницы по 4 КиБ в кадрах физической памяти,
+/// не в куче ядра (она 16 МиБ). Не тронутые записью страницы («дыры») кадров
+/// не занимают и читаются нулями. Кадры учитываются в общем объёме
+/// (`MEM_USED`), пока жив последний владелец (узел дерева, дескриптор или
+/// отображение `mmap`).
+///
+/// Кадры файла может отображать `MAP_SHARED` (`frame_for_map`): пока такие
+/// отображения есть (`maps`), усечение кадры не освобождает, а только обнуляет
+/// хвост — страница остаётся в чужой таблице страниц.
+pub struct MemFile {
+    pages: IrqMutex<Pages>,
+    maps: AtomicU64,
+    /// Метки времени, наносекунды Unix: меняются записью и усечением.
+    mtime: AtomicI64,
+    ctime: AtomicI64,
+    /// Номер файла в томе; 0 — его там нет.
+    id: AtomicU32,
+    /// Файл уже в списке изменённых ([`take_changed`]).
+    listed: AtomicBool,
+    /// Содержимое на диске не прочлось ([`MemFile::set_damaged`]).
+    damaged: AtomicBool,
+}
+
+/// Файлы тома, изменённые после прошлой фиксации: бит на номер. Место под
+/// номер заводит [`MemFile::set_id`], поэтому запись программы память не
+/// выделяет.
+static CHANGED: IrqMutex<Vec<u64>> = IrqMutex::new("changed files", Vec::new());
+
+/// Номера файлов, изменённых с прошлого вызова. `None` — нет кучи, список
+/// остался.
+pub fn take_changed() -> Option<Vec<u32>> {
+    let mut words = CHANGED.lock();
+    let n: u32 = words.iter().map(|w| w.count_ones()).sum();
+    let mut out = Vec::new();
+    if n > 0 && !crate::memory::heap_allows(u64::from(n) * 4) {
+        return None;
+    }
+    out.try_reserve_exact(n as usize).ok()?;
+    for (i, w) in words.iter_mut().enumerate() {
+        while *w != 0 {
+            out.push(i as u32 * 64 + w.trailing_zeros());
+            *w &= *w - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Время для меток файлов.
+pub fn now_ns() -> i64 {
+    (crate::clock::now_unix_us() as i64).saturating_mul(1000)
+}
+
+/// Страницы файла: номер страницы → физический адрес кадра (0 — дыра).
+///
+/// Два уровня: каталог в куче — по записи на каждые 2 МиБ файла — и листья
+/// по 512 записей в кадрах физической памяти. Куча ядра (16 МиБ) так не растёт
+/// со смещением записи, а сами листья учитываются в объёме tmpfs. Смещение
+/// ограничено пределом [`mem_limit`]: запись дальше — `EFBIG`.
+struct Pages {
+    len: u64,
+    leaves: Vec<u64>,
+    /// Изменённые страницы (бит на страницу) с последней фиксации тома
+    /// (этап 10, `volume.rs`); у файлов вне тома просто копятся.
+    dirty: Vec<u64>,
+    /// Карту изменений не удалось вырастить (нет памяти): фиксация пишет
+    /// файл целиком.
+    mapped: bool,
+    /// Чей счёт: `/tmp` процесса или область программы в `/data`.
+    owner: Option<Owner>,
+    /// Снимок, который копирует фиксация тома ([`MemFile::freeze`]).
+    frozen: Option<Box<Frozen>>,
+}
+
+/// Содержимое файла на момент снимка. Страницы копирует фиксация, а программы
+/// тем временем пишут: прежнее содержимое страницы, до которой фиксация не
+/// дошла, сохраняет сама запись. Записи через MAP_SHARED ядро не видит: на
+/// снимок они могут попасть, порядок для них задаёт `msync`.
+struct Frozen {
+    len: u64,
+    dirty: Vec<u64>,
+    /// Нужен весь файл.
+    whole: bool,
+    /// Страницы до этой фиксация уже взяла.
+    done: u64,
+    /// Прежние кадры изменённых с тех пор страниц (0 — дыра).
+    saved: BTreeMap<u64, u64>,
+    /// Прежнее содержимое сохранить не удалось: снимок негоден.
+    failed: bool,
+}
+
+impl Frozen {
+    fn pages(&self) -> u64 {
+        self.len.div_ceil(PAGE)
+    }
+
+    fn is_dirty(&self, index: u64) -> bool {
+        self.whole
+            || self
+                .dirty
+                .get((index / 64) as usize)
+                .is_some_and(|w| w >> (index % 64) & 1 == 1)
+    }
+
+    /// Ждёт ли снимок прежнего содержимого страницы.
+    fn wants(&self, index: u64) -> bool {
+        index >= self.done
+            && index < self.pages()
+            && self.is_dirty(index)
+            && !self.saved.contains_key(&index)
+    }
+
+    /// `false` — нет памяти под запись: снимок негоден, кадр остаётся у
+    /// вызывающего.
+    fn save(&mut self, index: u64, frame: u64) -> bool {
+        // Узел дерева — сотни байт, а при делении их несколько.
+        self.failed |= !crate::memory::heap_allows(1024);
+        if !self.failed {
+            self.saved.insert(index, frame);
+        }
+        !self.failed
+    }
+
+    /// Сколько байт страницы `index` принадлежит файлу.
+    fn bytes_in(&self, index: u64) -> usize {
+        self.len.saturating_sub(index * PAGE).min(PAGE) as usize
+    }
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        for &frame in self.saved.values().filter(|&&f| f != 0) {
+            crate::memory::free_frame(frame);
+        }
+    }
+}
+
+/// Что увидел снимок файла ([`MemFile::freeze`]).
+pub struct Seen {
+    pub len: u64,
+    pub times: Times,
+    /// Менялись ли страницы с прошлого снимка.
+    pub changed: bool,
+}
+
+/// Кому, кроме общего объёма, засчитаны кадры файла.
+#[derive(Clone)]
+enum Owner {
+    /// Файл создан под `/tmp`: учитывается и в пределе `/tmp`, и в счёте
+    /// создавшего процесса (FAILURES П10).
+    Tmp(Arc<TmpOwner>),
+    /// Файл области программы в `/data`.
+    Data(Arc<DataOwner>),
+}
+
+const PAGE: u64 = crate::memory::PAGE_SIZE;
+const LEAF_ENTRIES: u64 = PAGE / 8;
+/// Страниц за один вызов [`MemFile::count_data`]: он держит замок файла.
+const COUNT_STEP: u64 = 1024;
+
+fn page_ptr(frame: u64) -> *mut u8 {
+    crate::memory::phys_to_virt(frame) as *mut u8
+}
+
+fn leaf_slot(leaf: u64, i: u64) -> *mut u64 {
+    // SAFETY (для вызывающих): лист — кадр файла, i < LEAF_ENTRIES.
+    unsafe { (page_ptr(leaf) as *mut u64).add(i as usize) }
+}
+
+/// Новый обнулённый кадр, учтённый в объёме tmpfs.
+fn zeroed_frame(owner: Option<&Owner>) -> Result<u64, i64> {
+    reserve(PAGE, owner)?;
+    let Some(frame) = crate::memory::alloc_frame_user() else {
+        release(PAGE, owner);
+        return Err(-ENOSPC);
+    };
+    // SAFETY: кадр только что выделен, доступен через отображение памяти.
+    unsafe { core::ptr::write_bytes(page_ptr(frame), 0, PAGE as usize) };
+    Ok(frame)
+}
+
+impl Pages {
+    /// Перед записью в страницу `index`: снимку, который её ещё не взял, —
+    /// копия.
+    fn preserve(&mut self, index: u64) {
+        if self.frozen.is_none() {
+            return;
+        }
+        let frame = self.get(index);
+        let Some(frozen) = self.frozen.as_mut().filter(|f| f.wants(index)) else {
+            return;
+        };
+        if frame == 0 {
+            frozen.save(index, 0);
+            return;
+        }
+        let Some(copy) = crate::memory::alloc_frame_user() else {
+            frozen.failed = true;
+            return;
+        };
+        // SAFETY: оба кадра целиком наши, разные.
+        unsafe { core::ptr::copy_nonoverlapping(page_ptr(frame), page_ptr(copy), PAGE as usize) };
+        if !frozen.save(index, copy) {
+            crate::memory::free_frame(copy);
+        }
+    }
+
+    fn mark(&mut self, index: u64) {
+        let word = (index / 64) as usize;
+        if word >= self.dirty.len() {
+            // Карта растёт по записи программы: только вне запаса ядра
+            // (аудит 2026-12-16, H7: разреженные файлы `/tmp` пробивали его).
+            if !crate::memory::heap_allows(((word + 1) * 8) as u64)
+                || self.dirty.try_reserve(word + 1 - self.dirty.len()).is_err()
+            {
+                // Без памяти под карту — весь файл считается изменённым.
+                self.mapped = true;
+                return;
+            }
+            self.dirty.resize(word + 1, 0);
+        }
+        let bit = 1 << (index % 64);
+        if self.dirty[word] & bit == 0 {
+            self.dirty[word] |= bit;
+            if let Some(Owner::Data(o)) = &self.owner {
+                o.fresh.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Кадр страницы `index` или 0 для дыры.
+    fn get(&self, index: u64) -> u64 {
+        match self.leaves.get((index / LEAF_ENTRIES) as usize) {
+            // SAFETY: лист принадлежит файлу, индекс внутри листа.
+            Some(&leaf) if leaf != 0 => unsafe { leaf_slot(leaf, index % LEAF_ENTRIES).read() },
+            _ => 0,
+        }
+    }
+
+    /// Кадр страницы `index`; дыра заполняется новым обнулённым кадром.
+    fn frame_mut(&mut self, index: u64) -> Result<u64, i64> {
+        if index >= mem_limit() / PAGE {
+            return Err(-EFBIG);
+        }
+        let dir = (index / LEAF_ENTRIES) as usize;
+        if dir >= self.leaves.len() {
+            if !crate::memory::heap_allows(((dir + 1) * 8) as u64) {
+                return Err(-ENOSPC);
+            }
+            self.leaves
+                .try_reserve(dir + 1 - self.leaves.len())
+                .map_err(|_| -ENOSPC)?;
+            self.leaves.resize(dir + 1, 0);
+        }
+        if self.leaves[dir] == 0 {
+            self.leaves[dir] = zeroed_frame(self.owner.as_ref())?;
+        }
+        let slot = leaf_slot(self.leaves[dir], index % LEAF_ENTRIES);
+        // Кадр берут на запись (write, отображение MAP_SHARED).
+        self.preserve(index);
+        self.mark(index);
+        // SAFETY: лист принадлежит файлу, индекс внутри листа.
+        let mut frame = unsafe { slot.read() };
+        if frame == 0 {
+            frame = zeroed_frame(self.owner.as_ref())?;
+            // SAFETY: как выше.
+            unsafe { slot.write(frame) };
+        }
+        Ok(frame)
+    }
+
+    /// Освобождает кадры страниц с номера `from` и ставшие пустыми листья.
+    fn free_from(&mut self, from: u64) {
+        let first = (from / LEAF_ENTRIES) as usize;
+        for dir in first..self.leaves.len() {
+            let leaf = self.leaves[dir];
+            if leaf == 0 {
+                continue;
+            }
+            let start = if dir == first { from % LEAF_ENTRIES } else { 0 };
+            for i in start..LEAF_ENTRIES {
+                let slot = leaf_slot(leaf, i);
+                // SAFETY: лист принадлежит файлу, индекс внутри листа.
+                let frame = unsafe { slot.read() };
+                if frame != 0 {
+                    let index = dir as u64 * LEAF_ENTRIES + i;
+                    let frozen = self.frozen.as_mut().filter(|f| f.wants(index));
+                    if !frozen.is_some_and(|f| f.save(index, frame)) {
+                        crate::memory::free_frame(frame);
+                    }
+                    release(PAGE, self.owner.as_ref());
+                    // SAFETY: как выше.
+                    unsafe { slot.write(0) };
+                }
+            }
+            if start == 0 {
+                crate::memory::free_frame(leaf);
+                release(PAGE, self.owner.as_ref());
+                self.leaves[dir] = 0;
+            }
+        }
+        self.leaves.truncate(from.div_ceil(LEAF_ENTRIES) as usize);
+        self.leaves.shrink_to_fit();
+    }
+
+    /// Обнуляет байты `[from, to)` в уже выделенных кадрах.
+    fn zero(&mut self, from: u64, to: u64) {
+        let mut at = from;
+        while at < to {
+            let off = at % PAGE;
+            let n = (PAGE - off).min(to - at);
+            let frame = self.get(at / PAGE);
+            if frame != 0 {
+                self.preserve(at / PAGE);
+                self.mark(at / PAGE);
+                // SAFETY: кадр принадлежит файлу, диапазон внутри страницы.
+                unsafe { core::ptr::write_bytes(page_ptr(frame).add(off as usize), 0, n as usize) };
+            }
+            at += n;
+        }
+    }
+}
+
+impl MemFile {
+    pub fn new(data: &[u8]) -> Result<Arc<Self>, i64> {
+        let file = Arc::new(Self {
+            pages: IrqMutex::new(
+                "mem file",
+                Pages {
+                    len: 0,
+                    leaves: Vec::new(),
+                    dirty: Vec::new(),
+                    mapped: false,
+                    owner: None,
+                    frozen: None,
+                },
+            ),
+            maps: AtomicU64::new(0),
+            mtime: AtomicI64::new(0),
+            ctime: AtomicI64::new(0),
+            id: AtomicU32::new(0),
+            listed: AtomicBool::new(false),
+            damaged: AtomicBool::new(false),
+        });
+        file.touch();
+        // Короткая запись (не хватило памяти на середине) — ошибка: файл
+        // создаётся целиком или не создаётся.
+        if file.write_at(Some(0), data)? != data.len() as u64 {
+            return Err(-ENOSPC);
+        }
+        Ok(file)
+    }
+
+    pub fn len(&self) -> u64 {
+        self.pages.lock().len
+    }
+
+    /// Блок файла на диске испорчен: в памяти вместо него нули, и отдать их
+    /// за содержимое нельзя. Открыть такой файл можно, только начав его
+    /// заново (`O_TRUNC`); имя, удаление и переименование работают.
+    pub fn set_damaged(&self) {
+        self.damaged.store(true, Ordering::Release);
+    }
+
+    pub fn damaged(&self) -> bool {
+        self.damaged.load(Ordering::Acquire)
+    }
+
+    pub fn times(&self) -> Times {
+        Times {
+            mtime: self.mtime.load(Ordering::Relaxed),
+            ctime: self.ctime.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn set_times(&self, times: Times) {
+        self.mtime.store(times.mtime, Ordering::Relaxed);
+        self.ctime.store(times.ctime, Ordering::Relaxed);
+        self.list();
+    }
+
+    /// Номер файла в томе; 0 — нет.
+    pub fn id(&self) -> u32 {
+        self.id.load(Ordering::Acquire)
+    }
+
+    /// Файл записан в том под номером `id` или (0) убран из него. `false` —
+    /// нет кучи под список изменённых.
+    pub fn set_id(&self, id: u32) -> bool {
+        let word = id as usize / 64;
+        let mut words = CHANGED.lock();
+        if word >= words.len() {
+            // С запасом: номера выдаются подряд.
+            let want = (word + 1).next_multiple_of(64);
+            let more = want - words.len();
+            if !crate::memory::heap_allows(want as u64 * 8) || words.try_reserve(more).is_err() {
+                return false;
+            }
+            words.resize(want, 0);
+        }
+        self.id.store(id, Ordering::Release);
+        true
+    }
+
+    /// Файл изменился. Зовётся после изменения, а страниц — под их замком:
+    /// снимок либо увидит изменение, либо файл останется в списке.
+    fn list(&self) {
+        let id = self.id();
+        if id != 0
+            && !self.listed.swap(true, Ordering::AcqRel)
+            && let Some(w) = CHANGED.lock().get_mut(id as usize / 64)
+        {
+            *w |= 1 << (id % 64);
+        }
+    }
+
+    /// Вернуть в список файл, взятый из него [`take_changed`].
+    pub fn relist(&self) {
+        self.listed.store(false, Ordering::Release);
+        self.list();
+    }
+
+    /// Содержимое изменилось.
+    fn touch(&self) {
+        self.set_times(Times::at(now_ns()));
+    }
+
+    pub fn read_at(&self, pos: u64, out: &mut [u8]) -> usize {
+        let pages = self.pages.lock();
+        let n = pages.len.saturating_sub(pos).min(out.len() as u64) as usize;
+        let mut done = 0;
+        while done < n {
+            let at = pos + done as u64;
+            let off = (at % PAGE) as usize;
+            let k = (PAGE as usize - off).min(n - done);
+            match pages.get(at / PAGE) {
+                // SAFETY: кадр принадлежит файлу, диапазон внутри страницы.
+                frame if frame != 0 => unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        page_ptr(frame).add(off),
+                        out[done..].as_mut_ptr(),
+                        k,
+                    )
+                },
+                _ => out[done..done + k].fill(0),
+            }
+            done += k;
+        }
+        n
+    }
+
+    /// Пишет `bytes` с позиции `pos` (`None` — в конец); дыра читается
+    /// нулями. Возвращает позицию после записанного.
+    pub fn write_at(&self, pos: Option<u64>, bytes: &[u8]) -> Result<u64, i64> {
+        let mut pages = self.pages.lock();
+        let start = pos.unwrap_or(pages.len);
+        let end = start.checked_add(bytes.len() as u64).ok_or(-EINVAL)?;
+        // Пустая запись длину не меняет: иначе `pwrite(fd, buf, 0, огромное)`
+        // растит файл за `mem_limit()`, и усечение потом крутит цикл по
+        // страницам до 2^52 раз (аудит 2026-12-14, п. 2.1).
+        if bytes.is_empty() {
+            return Ok(start);
+        }
+        self.touch();
+        let mut done = 0;
+        while done < bytes.len() {
+            let at = start + done as u64;
+            let off = (at % PAGE) as usize;
+            let k = (PAGE as usize - off).min(bytes.len() - done);
+            let frame = match pages.frame_mut(at / PAGE) {
+                Ok(f) => f,
+                Err(e) => {
+                    // Записанное до нехватки места остаётся (как короткая
+                    // запись); без записанного длина прежняя.
+                    if done == 0 {
+                        return Err(e);
+                    }
+                    pages.len = pages.len.max(at);
+                    self.list();
+                    return Ok(at);
+                }
+            };
+            // SAFETY: кадр принадлежит файлу, диапазон внутри страницы.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), page_ptr(frame).add(off), k)
+            };
+            done += k;
+        }
+        pages.len = pages.len.max(end);
+        self.list();
+        Ok(end)
+    }
+
+    pub fn truncate(&self, len: u64) -> Result<(), i64> {
+        // Тот же предел, что у записи (`frame_mut`): иначе файл в десятки
+        // ГиБ из одних дыр — карта страниц при фиксации тома больше кучи.
+        if len > mem_limit() {
+            return Err(-EFBIG);
+        }
+        self.touch();
+        let mut pages = self.pages.lock();
+        if len < pages.len {
+            // Длину за пределом (`frame_mut`) запись не выставляет, но циклы
+            // по страницам ниже идут под замком без `await` и не должны от
+            // этого зависеть (аудит 2026-12-14, п. 2.1).
+            let old = pages.len.min(mem_limit().next_multiple_of(PAGE));
+            if self.maps.load(Ordering::Acquire) == 0 {
+                pages.free_from(len.div_ceil(PAGE));
+                pages.zero(len, len.next_multiple_of(PAGE));
+            } else {
+                pages.zero(len, old.next_multiple_of(PAGE));
+            }
+            // Обнулённые и снятые страницы — изменённые: иначе фиксация тома
+            // оставит им прежние блоки, и после роста файла (и перезагрузки)
+            // вернутся старые данные.
+            for i in len / PAGE..old.div_ceil(PAGE) {
+                pages.mark(i);
+            }
+        }
+        pages.len = len;
+        if len == 0 {
+            self.damaged.store(false, Ordering::Release);
+        }
+        self.list();
+        Ok(())
+    }
+
+    /// Копирует страницу `index` (с нулями за концом файла) в `dst`
+    /// (отображение MAP_PRIVATE).
+    pub fn copy_page(&self, index: u64, dst: &mut [u8]) {
+        let n = self.read_at(index * PAGE, &mut dst[..PAGE as usize]);
+        dst[n..PAGE as usize].fill(0);
+    }
+
+    /// Снимок файла для фиксации: длина, метки и страницы, изменённые с
+    /// прошлого снимка; `whole` — все: файла в томе ещё нет. Дальше фиксация
+    /// забирает их [`MemFile::take_page`], а программы пишут. До
+    /// [`MemFile::thaw`] второго снимка не брать.
+    pub fn freeze(&self, whole: bool) -> Seen {
+        self.listed.store(false, Ordering::Release);
+        let mut pages = self.pages.lock();
+        let dirty = core::mem::take(&mut pages.dirty);
+        let whole = core::mem::take(&mut pages.mapped) | whole;
+        let changed = whole || dirty.iter().any(|&w| w != 0);
+        let len = pages.len;
+        pages.frozen = Some(Box::new(Frozen {
+            len,
+            dirty,
+            whole,
+            done: 0,
+            saved: BTreeMap::new(),
+            failed: false,
+        }));
+        Seen {
+            len,
+            times: self.times(),
+            changed,
+        }
+    }
+
+    /// Снимок больше не нужен. `committed` — он на диске; иначе его изменения
+    /// войдут в следующий.
+    pub fn thaw(&self, committed: bool) {
+        let frozen = self.pages.lock().frozen.take();
+        if let Some(mut f) = frozen
+            && !committed
+        {
+            self.restore_dirty(&core::mem::take(&mut f.dirty), f.whole);
+        }
+    }
+
+    /// Первая не раньше `from` страница снимка, изменённая после прошлого.
+    pub fn next_changed(&self, from: u64) -> Option<u64> {
+        let pages = self.pages.lock();
+        let frozen = pages.frozen.as_ref()?;
+        if frozen.whole {
+            return (from < frozen.pages()).then_some(from);
+        }
+        let mut word = (from / 64) as usize;
+        let mut bits = frozen.dirty.get(word)? & u64::MAX << (from % 64);
+        while bits == 0 {
+            word += 1;
+            bits = *frozen.dirty.get(word)?;
+        }
+        // Изменённое за концом файла — усечено: его уберёт сама длина.
+        Some(word as u64 * 64 + u64::from(bits.trailing_zeros())).filter(|&i| i < frozen.pages())
+    }
+
+    /// Страница снимка (с нулями за концом файла); `Ok(false)` — нули. Брать
+    /// по возрастанию номеров. `Err` — снимок негоден: не хватило памяти
+    /// сохранить то, что программа переписала.
+    pub fn take_page(&self, index: u64, dst: &mut [u8; PAGE as usize]) -> Result<bool, ()> {
+        let mut pages = self.pages.lock();
+        let live = pages.get(index);
+        let frozen = pages.frozen.as_mut().filter(|f| !f.failed).ok_or(())?;
+        frozen.done = index + 1;
+        let saved = frozen.saved.remove(&index);
+        let frame = saved.unwrap_or(live);
+        if frame == 0 {
+            return Ok(false);
+        }
+        let n = frozen.bytes_in(index);
+        // SAFETY: кадр принадлежит файлу или снимку, n ≤ PAGE.
+        unsafe { core::ptr::copy_nonoverlapping(page_ptr(frame), dst.as_mut_ptr(), n) };
+        dst[n..].fill(0);
+        if saved.is_some() {
+            crate::memory::free_frame(frame);
+        }
+        Ok(dst.as_chunks::<8>().0.iter().any(|w| *w != [0; 8]))
+    }
+
+    /// Сколько страниц снимка фиксация может записать, не глядя в них.
+    pub fn pages_to_write(&self) -> u64 {
+        let pages = self.pages.lock();
+        pages.frozen.as_ref().map_or(0, |f| {
+            if f.whole {
+                return f.pages();
+            }
+            let dirty: u64 = f.dirty.iter().map(|w| u64::from(w.count_ones())).sum();
+            dirty.min(f.pages())
+        })
+    }
+
+    /// Сколько из первых [`COUNT_STEP`] страниц с `from` фиксация запишет на
+    /// самом деле (не дыра и не нули) и откуда считать дальше. Без копий: в
+    /// ненулевой странице проверка кончается на первом ненулевом слове.
+    pub fn count_data(&self, from: u64) -> (u64, Option<u64>) {
+        let pages = self.pages.lock();
+        let Some(f) = &pages.frozen else {
+            return (0, None);
+        };
+        let end = f.pages();
+        let stop = (from + COUNT_STEP).min(end);
+        let mut count = 0;
+        for index in (from..stop).filter(|&i| f.is_dirty(i)) {
+            let frame = match f.saved.get(&index) {
+                Some(&frame) => frame,
+                None => pages.get(index),
+            };
+            if frame != 0 {
+                // Хвост последней страницы за концом файла фиксация пишет
+                // нулями: смотреть только до длины.
+                // SAFETY: кадр принадлежит файлу или снимку.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(page_ptr(frame), f.bytes_in(index))
+                };
+                count += u64::from(bytes.iter().any(|&b| b != 0));
+            }
+        }
+        (count, (stop < end).then_some(stop))
+    }
+
+    /// Кадр страницы `index` для MAP_SHARED: дыра заполняется. `None` —
+    /// страница за концом файла или нет памяти.
+    pub fn frame_for_map(&self, index: u64) -> Option<u64> {
+        let mut pages = self.pages.lock();
+        if index * PAGE >= pages.len {
+            return None;
+        }
+        // Запись через отображение видна по биту Dirty таблицы страниц
+        // (`AddressSpace::harvest`, FAILURES Х6), а не «весь файл».
+        let frame = pages.frame_mut(index).ok();
+        self.list();
+        frame
+    }
+
+    /// Пустой файл под `/tmp` — учитывать в пределе `/tmp` и в счёте
+    /// процесса `owner`.
+    pub fn new_tmp(owner: Arc<TmpOwner>) -> Result<Arc<Self>, i64> {
+        let file = Self::new(&[])?;
+        file.pages.lock().owner = Some(Owner::Tmp(owner));
+        Ok(file)
+    }
+
+    /// Засчитывает файл области `owner`, если он ещё ничей: созданный
+    /// программой (пустой) или прочитанный с тома. Объём файла предела не
+    /// спрашивает — данные уже есть; в предел упрётся следующая запись.
+    pub fn adopt(&self, owner: &Arc<DataOwner>) {
+        let mut pages = self.pages.lock();
+        if pages.owner.is_some() {
+            return;
+        }
+        let mut frames = 0;
+        for &leaf in pages.leaves.iter().filter(|&&l| l != 0) {
+            frames += 1;
+            for i in 0..LEAF_ENTRIES {
+                // SAFETY: лист принадлежит файлу, индекс внутри листа.
+                frames += u64::from(unsafe { leaf_slot(leaf, i).read() } != 0);
+            }
+        }
+        owner.used.fetch_add(frames * PAGE, Ordering::Relaxed);
+        pages.owner = Some(Owner::Data(owner.clone()));
+    }
+
+    /// Область `/data`, которой засчитан файл.
+    pub fn data_owner(&self) -> Option<Arc<DataOwner>> {
+        match &self.pages.lock().owner {
+            Some(Owner::Data(o)) => Some(o.clone()),
+            _ => None,
+        }
+    }
+
+    /// Файл создан под `/tmp`.
+    pub fn temporary(&self) -> bool {
+        matches!(&self.pages.lock().owner, Some(Owner::Tmp(_)))
+    }
+
+    /// Файл создан под `/tmp` процессом `name`.
+    fn tmp_of(&self, name: &str) -> bool {
+        matches!(&self.pages.lock().owner, Some(Owner::Tmp(o)) if o.name == name)
+    }
+
+    /// Страницы `idx`, изменённые через отображение MAP_SHARED.
+    pub fn mark_pages(&self, idx: &[u64]) {
+        if !idx.is_empty() {
+            self.touch();
+        }
+        let mut pages = self.pages.lock();
+        for &i in idx {
+            pages.mark(i);
+        }
+        self.list();
+    }
+
+    /// Вернуть изменения снимка (фиксация не удалась).
+    fn restore_dirty(&self, bits: &[u64], mapped: bool) {
+        let mut pages = self.pages.lock();
+        let have = pages.dirty.len();
+        if have < bits.len() && pages.dirty.try_reserve(bits.len() - have).is_ok() {
+            pages.dirty.resize(bits.len(), 0);
+        }
+        for (i, b) in bits.iter().enumerate() {
+            match pages.dirty.get_mut(i) {
+                Some(d) => *d |= b,
+                None => pages.mapped = true,
+            }
+        }
+        pages.mapped |= mapped;
+        self.list();
+    }
+
+    /// Учёт отображений MAP_SHARED (см. `SharedMap` в `user/vm.rs`).
+    pub fn map_added(&self) {
+        self.maps.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Страницы снятого отображения в таблицах уже не должны быть: с
+    /// последним отображением уходят кадры за концом файла, которые оставило
+    /// усечение ([`MemFile::truncate`]).
+    pub fn map_removed(&self) {
+        let mut pages = self.pages.lock();
+        if self.maps.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let from = pages.len.div_ceil(PAGE);
+            pages.free_from(from);
+        }
+    }
+}
+
+impl Drop for MemFile {
+    fn drop(&mut self) {
+        self.pages.lock().free_from(0);
+    }
+}
+
+static MEM_USED: AtomicU64 = AtomicU64::new(0);
+
+/// Предел объёма файлов в памяти: четверть памяти машины.
+pub fn mem_limit() -> u64 {
+    crate::memory::usage().0 / 4
+}
+
+/// Сколько файлы в памяти ещё могут занять.
+pub fn mem_left() -> u64 {
+    mem_limit().saturating_sub(MEM_USED.load(Ordering::Relaxed))
+}
+
+fn release(bytes: u64, owner: Option<&Owner>) {
+    let used = MEM_USED.fetch_sub(bytes, Ordering::Relaxed) - bytes;
+    crate::metrics::TMPFS_BYTES.set(used);
+    match owner {
+        Some(Owner::Tmp(o)) => {
+            TMP_USED.fetch_sub(bytes, Ordering::Relaxed);
+            o.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        Some(Owner::Data(o)) => {
+            o.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        None => {}
+    }
+}
+
+/// Счёт области программы в `/data` (`Process::area`): объём — здесь, имена —
+/// в дереве (`Tree::set_area`). Один на все процессы и поколения области.
+/// Без него одна программа забирала бы место под файлы у всех, а массовой
+/// записью держала бы общую фиксацию тома.
+pub struct DataOwner {
+    pub area: String,
+    used: AtomicU64,
+    /// `u64::MAX` — предела нет.
+    limit: AtomicU64,
+    /// Страниц, изменённых после снимка последней фиксации.
+    fresh: AtomicU64,
+    /// Когда программа области в последний раз просила фиксацию, мкс.
+    synced_us: AtomicU64,
+    /// До какого времени оплачено занятое время диска
+    /// (`wsos_store::pace::paid_until`).
+    paid_us: AtomicU64,
+}
+
+/// Сосед, просивший фиксацию не раньше этого срока, ждёт её и сейчас.
+const SYNC_ACTIVE_US: u64 = 5_000_000;
+
+impl DataOwner {
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// Предел в байтах; 0 — нет.
+    pub fn limit(&self) -> u64 {
+        match self.limit.load(Ordering::Relaxed) {
+            u64::MAX => 0,
+            l => l,
+        }
+    }
+
+    /// Имён и их предел (0 — нет).
+    pub fn names(&self) -> (u64, u64) {
+        let dir = area_dir(&self.area);
+        let (used, limit) = with(0, |t| t.area_names(&dir)).ok().flatten().unwrap_or((0, 0));
+        (used as u64, if limit == usize::MAX { 0 } else { limit as u64 })
+    }
+
+    /// Несохранённое: байт в следующей фиксации.
+    pub fn fresh(&self) -> u64 {
+        self.fresh.load(Ordering::Relaxed) * PAGE
+    }
+
+    /// Просьба о фиксации от программы области.
+    pub fn note_sync(&self) {
+        self.synced_us
+            .store(crate::time::uptime_us().max(1), Ordering::Relaxed);
+    }
+
+    /// Есть ли у тома другие области, и просили ли они недавно фиксацию.
+    pub fn neighbours(&self) -> (bool, bool) {
+        let now = crate::time::uptime_us();
+        let owners = DATA_OWNERS.lock();
+        let mut others = owners.iter().filter(|o| o.area != self.area).peekable();
+        let any = others.peek().is_some();
+        let waiting = others.any(|o| {
+            let at = o.synced_us.load(Ordering::Relaxed);
+            at != 0 && now.saturating_sub(at) < SYNC_ACTIVE_US
+        });
+        (any, waiting)
+    }
+
+    /// Сколько ещё ждать оплаты диска, мкс.
+    pub fn unpaid_us(&self) -> u64 {
+        self.paid_us
+            .load(Ordering::Relaxed)
+            .saturating_sub(crate::time::uptime_us())
+    }
+
+    /// Данные области заняли диск на `cost_us`.
+    pub fn pay(&self, cost_us: u64) {
+        let until = self.paid_us.load(Ordering::Relaxed);
+        self.paid_us.store(
+            wsos_store::pace::paid_until(until, crate::time::uptime_us(), cost_us),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+static DATA_OWNERS: IrqMutex<Vec<Arc<DataOwner>>> = IrqMutex::new("data owners", Vec::new());
+
+/// Новых имён области без своего `data_files`, когда областей несколько:
+/// это меньше общего предела [`MAX_CREATED_NODES`] — соседям имена остаются.
+const AREA_NAMES: usize = 2048;
+
+/// Каталог области на томе.
+fn area_dir(area: &str) -> String {
+    alloc::format!("{}/{AREAS}/{area}", crate::volume::MOUNT)
+}
+
+/// Счёт области `area`; новый — без предела.
+pub fn data_owner(area: &str) -> Arc<DataOwner> {
+    let mut owners = DATA_OWNERS.lock();
+    if let Some(o) = owners.iter().find(|o| o.area == area) {
+        return o.clone();
+    }
+    let o = Arc::new(DataOwner {
+        area: String::from(area),
+        used: AtomicU64::new(0),
+        limit: AtomicU64::new(u64::MAX),
+        fresh: AtomicU64::new(0),
+        synced_us: AtomicU64::new(0),
+        paid_us: AtomicU64::new(0),
+    });
+    owners.push(o.clone());
+    o
+}
+
+/// Пределы области `area` из бюджета (0 — по умолчанию). Одной области
+/// умолчание предела не даёт — соседей нет. Нескольким — три четверти
+/// памяти под файлы (с `/tmp` программы это меньше всего объёма) и не
+/// больше 3/8 тома: перезапись всех своих файлов разом требует столько же
+/// свободных блоков, и фиксация соседа должна поместиться рядом.
+pub fn limit_area(area: &str, mib: u32, files: u32, alone: bool) -> Arc<DataOwner> {
+    let owner = data_owner(area);
+    let limit = match (mib, alone) {
+        (0, true) => u64::MAX,
+        (0, false) => {
+            let memory = mem_limit() / 4 * 3;
+            match crate::metrics::VOL_BLOCKS.get() {
+                0 => memory,
+                blocks => memory.min(blocks * PAGE / 8 * 3),
+            }
+        }
+        (mib, _) => u64::from(mib) << 20,
+    };
+    owner.limit.store(limit, Ordering::Relaxed);
+    let dir = area_dir(area);
+    let _ = with(0, |t| {
+        t.set_area(&dir, AREA_NAMES, |base| match (files, alone) {
+            (0, true) => usize::MAX,
+            (0, false) => base + AREA_NAMES,
+            (files, _) => files as usize,
+        });
+    });
+    owner
+}
+
+/// Засчитывает файлы областям: после загрузки тома или архива.
+pub fn adopt_areas(generation: u32) {
+    let top = alloc::format!("{}/{AREAS}/", crate::volume::MOUNT);
+    let _ = with(generation, |t| {
+        let mut last: Option<Arc<DataOwner>> = None;
+        for (path, node) in t.iter() {
+            let (Some(rest), Kind::Mem(m)) = (path.strip_prefix(&top), &node.kind) else {
+                continue;
+            };
+            let Some((area, _)) = rest.split_once('/') else {
+                continue;
+            };
+            // Узлы идут по порядку путей: область меняется редко.
+            let owner = match last.take() {
+                Some(o) if o.area == area => o,
+                _ => data_owner(area),
+            };
+            m.adopt(&owner);
+            last = Some(owner);
+        }
+    });
+}
+
+/// Снимок фиксации взят: несохранённое областей — с нуля. Возвращает, чьих
+/// страниц сколько в этой фиксации.
+pub fn take_fresh() -> Vec<(Arc<DataOwner>, u64)> {
+    let owners = DATA_OWNERS.lock();
+    owners
+        .iter()
+        .filter_map(|o| {
+            let n = o.fresh.swap(0, Ordering::Relaxed);
+            (n != 0).then(|| (o.clone(), n))
+        })
+        .collect()
+}
+
+/// Вернуть взятое [`take_fresh`]: фиксация не удалась.
+pub fn restore_fresh(taken: &[(Arc<DataOwner>, u64)]) {
+    for (o, n) in taken {
+        o.fresh.fetch_add(*n, Ordering::Relaxed);
+    }
+}
+
+/// Счёт `/tmp` процесса (по имени процесса: экземпляр — `app.0`): свой
+/// предел, чтобы одна программа не забрала `/tmp` у остальных (FAILURES
+/// П10). Переживает перезапуски; предел — из бюджета последнего запуска.
+pub struct TmpOwner {
+    pub name: String,
+    used: AtomicU64,
+    limit: AtomicU64,
+}
+
+impl TmpOwner {
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn limit(&self) -> u64 {
+        self.limit.load(Ordering::Relaxed)
+    }
+}
+
+static TMP_OWNERS: IrqMutex<Vec<Arc<TmpOwner>>> = IrqMutex::new("tmp owners", Vec::new());
+
+/// Счёт `/tmp` процесса `name` с пределом `mib` МиБ (0 — половина общего
+/// предела `/tmp`).
+pub fn tmp_owner(name: &str, mib: u32) -> Arc<TmpOwner> {
+    let limit = if mib == 0 {
+        tmp_limit() / 2
+    } else {
+        u64::from(mib) << 20
+    };
+    let mut owners = TMP_OWNERS.lock();
+    if let Some(o) = owners.iter().find(|o| o.name == name) {
+        o.limit.store(limit, Ordering::Relaxed);
+        return o.clone();
+    }
+    let o = Arc::new(TmpOwner {
+        name: String::from(name),
+        used: AtomicU64::new(0),
+        limit: AtomicU64::new(limit),
+    });
+    owners.push(o.clone());
+    o
+}
+
+/// Перезапуск процесса `name`: его файлы в `/tmp` поколения `generation`
+/// удаляются (как `PrivateTmp` у systemd) — упавшая программа не получает
+/// снова `ENOSPC` от своих же остатков. Открытые дескрипторы других
+/// процессов держат файл до закрытия, как после `unlink`. Возврат — сколько
+/// файлов удалено.
+pub fn clean_tmp(generation: u32, name: &str) -> usize {
+    with(generation, |t| {
+        // Обход каталогов под /tmp; файлы процесса — на удаление.
+        let mut dirs = alloc::vec![String::from("/tmp")];
+        let mut files = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for (child, node) in t.list(&dir) {
+                let path = alloc::format!("{dir}/{child}");
+                match &node.kind {
+                    Kind::Dir if dirs.len() < 256 => dirs.push(path),
+                    Kind::Mem(m) if m.tmp_of(name) => files.push(path),
+                    _ => {}
+                }
+            }
+        }
+        files
+            .iter()
+            .filter(|path| t.remove(path, false).is_ok())
+            .count()
+    })
+    .unwrap_or(0)
+}
+
+/// Весь `/tmp` программы `program` поколения `generation`: ни одного её
+/// процесса не осталось. Каталоги и ссылки хозяина не помнят, и без этого
+/// переживали бы перезапуск (аудит 21 декабря 2026, Ф-1, Ф-2).
+pub fn clear_tmp(generation: u32, program: &str) {
+    let top = alloc::format!("/tmp/{AREAS}/{program}");
+    let _ = with(generation, |t| {
+        for (child, node) in t.list(&top) {
+            let path = alloc::format!("{top}/{child}");
+            if matches!(node.kind, Kind::Dir) {
+                t.remove_dir(&path);
+            } else {
+                let _ = t.remove(&path, false);
+            }
+        }
+    });
+}
+
+/// Байт в файлах, созданных под `/tmp`.
+static TMP_USED: AtomicU64 = AtomicU64::new(0);
+
+/// Предел `/tmp`: четверть общего предела (1/16 памяти) — `/tmp` не
+/// отнимает место у `/data` (FAILURES П10).
+pub fn tmp_limit() -> u64 {
+    mem_limit() / 4
+}
+
+/// Занимает `bytes` в счёте `used` с пределом `limit`; возвращает занятое.
+fn charge(used: &AtomicU64, bytes: u64, limit: u64) -> Result<u64, i64> {
+    let add = |u: u64| u.checked_add(bytes).filter(|&n| n <= limit);
+    used.try_update(Ordering::Relaxed, Ordering::Relaxed, add)
+        .map(|old| old + bytes)
+        .map_err(|_| -ENOSPC)
+}
+
+fn reserve(bytes: u64, owner: Option<&Owner>) -> Result<(), i64> {
+    match owner {
+        Some(Owner::Tmp(o)) => {
+            charge(&o.used, bytes, o.limit())?;
+            if let Err(e) = charge(&TMP_USED, bytes, tmp_limit()) {
+                o.used.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
+        Some(Owner::Data(o)) => {
+            charge(&o.used, bytes, o.limit.load(Ordering::Relaxed))?;
+        }
+        None => {}
+    }
+    match charge(&MEM_USED, bytes, mem_limit()) {
+        Ok(now) => {
+            crate::metrics::TMPFS_BYTES.set(now);
+            Ok(())
+        }
+        Err(e) => {
+            match owner {
+                Some(Owner::Tmp(o)) => {
+                    TMP_USED.fetch_sub(bytes, Ordering::Relaxed);
+                    o.used.fetch_sub(bytes, Ordering::Relaxed);
+                }
+                Some(Owner::Data(o)) => {
+                    o.used.fetch_sub(bytes, Ordering::Relaxed);
+                }
+                None => {}
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Сколько узлов программы могут создать сверх архива: ключ узла — полный
+/// путь в куче ядра, поэтому число ограничено (сверх — `ENOSPC`).
+pub const MAX_CREATED_NODES: usize = 8192;
+
+static TREE: IrqMutex<Option<Tree>> = IrqMutex::new("rootfs", None);
+
+/// Доступ к дереву глазами поколения `generation` (этап 15: у поколения
+/// выпуска свои файлы программ, том `/data` общий; поколение процесса — в
+/// его политике, `apps::Policy`). Замыкание не ждёт (дерево под локом).
+pub fn with<R>(generation: u32, f: impl FnOnce(&mut Tree) -> R) -> Result<R, i64> {
+    TREE.lock()
+        .as_mut()
+        .map(|t| {
+            t.view(generation);
+            f(t)
+        })
+        .ok_or(-ENOENT)
+}
+
+/// Узел по пути (см. `Tree::lookup`).
+pub fn lookup(generation: u32, cwd: &str, path: &str, follow: bool) -> Result<(String, Node), i64> {
+    with(generation, |t| t.lookup(cwd, path, follow))?
+}
+
+/// Доступ к дереву глазами процесса: поколение и подмены путей
+/// (`apps::Policy::binds`, `Tree::view_bound`).
+pub fn with_view<R>(
+    generation: u32,
+    binds: Option<&wsos_tmpfs::Binds>,
+    f: impl FnOnce(&mut Tree) -> R,
+) -> Result<R, i64> {
+    TREE.lock()
+        .as_mut()
+        .map(|t| {
+            t.view_bound(generation, binds.cloned());
+            let r = f(t);
+            // Ссылки на подмены не живут дольше вызова.
+            t.view(generation);
+            r
+        })
+        .ok_or(-ENOENT)
+}
+
+/// Каталог областей программ в `/data` и `/tmp`: программа `ИМЯ` видит
+/// `/data/.apps/ОБЛАСТЬ` как `/data` и `/tmp/.apps/ИМЯ` как `/tmp`
+/// (чужие файлы не видны, свои — не видны чужим).
+pub const AREAS: &str = ".apps";
+
+/// Свои копии каталогов выпуска (`writable` манифеста) в `/tmp`: процесс
+/// `app.0` видит `/tmp/.rw/app.0/0` как первый каталог своего списка.
+const COPIES: &str = "/tmp/.rw";
+
+/// `path` — каталог выпуска, и путь к нему не идёт через ссылки: правила
+/// `code` и `writable` сравнивают пути после раскрытия ссылок.
+pub fn is_release_path(generation: u32, path: &str, directory: bool) -> bool {
+    lookup(generation, "/", path, true)
+        .is_ok_and(|(canon, n)| canon == path && (!directory || matches!(n.kind, Kind::Dir)))
+}
+
+/// Создаёт области процесса `instance` программы `p` (`/data` — если есть сам
+/// `/data`) в поколении `generation` и возвращает дерево его глазами.
+/// Каталоги `writable` копируются из выпуска заново: правки прошлого запуска
+/// не переживают перезапуск, как и `/tmp`.
+pub fn areas(
+    generation: u32,
+    p: &wsos_manifest::Process,
+    instance: &str,
+) -> Result<wsos_tmpfs::Binds, i64> {
+    let data = area_dir(&p.area);
+    let tmp = alloc::format!("/tmp/{AREAS}/{}", p.name);
+    let copies = alloc::format!("{COPIES}/{instance}");
+    let mut mounts = Vec::new();
+    with(generation, |t| -> Result<(), i64> {
+        let dir = |t: &mut Tree, path: &str, mode: u32| match t.lookup("/", path, false) {
+            Ok((_, n)) if matches!(n.kind, Kind::Dir) => Ok(()),
+            Ok(_) => Err(-ENOTDIR),
+            Err(_) => t.insert(String::from(path), Kind::Dir, S_IFDIR | mode).map(|_| ()),
+        };
+        if t.lookup("/", crate::volume::MOUNT, false).is_ok() {
+            let top = alloc::format!("{}/{AREAS}", crate::volume::MOUNT);
+            dir(t, &top, 0o700)?;
+            dir(t, &data, 0o755)?;
+        }
+        dir(t, &alloc::format!("/tmp/{AREAS}"), 0o700)?;
+        dir(t, &tmp, 0o1777)?;
+        // Свой счёт имён: иначе одна программа занимала бы `/tmp` пустыми
+        // каталогами у всех (аудит 21 декабря 2026, Ф-2).
+        t.set_area(&tmp, 0, |_| wsos_tmpfs::TMP_NODES_MAX);
+        if !p.writable.is_empty() {
+            t.remove_dir(&copies);
+            dir(t, COPIES, 0o700)?;
+            dir(t, &copies, 0o700)?;
+            t.set_area(&copies, 0, |_| wsos_tmpfs::TMP_NODES_MAX);
+        }
+        for (i, from) in p.writable.iter().enumerate() {
+            let to = alloc::format!("{copies}/{i}");
+            t.copy_dir(from, &to)?;
+            mounts.push((from.clone(), to));
+        }
+        // Сверх скопированного — столько же, сколько в `/tmp`.
+        if let Some((copied, _)) = t.area_names(&copies) {
+            t.set_area(&copies, 0, |_| copied + wsos_tmpfs::TMP_NODES_MAX);
+        }
+        Ok(())
+    })??;
+    mounts.push((String::from(crate::volume::MOUNT), data));
+    mounts.push((String::from("/tmp"), tmp));
+    Ok(Arc::new(wsos_tmpfs::View {
+        mounts,
+        own: p.code.clone(),
+        foreign: p.foreign_code.clone(),
+    }))
+}
+
+/// Новое поколение файлов программ из архивов (база, слой приложения).
+pub fn add_generation(
+    generation: u32,
+    layers: &[&'static [u8]],
+) -> Result<wsos_tmpfs::CpioStats, i64> {
+    with(generation, |t| t.add_generation(generation, layers))?
+}
+
+/// Удаляет файлы программ поколения (его процессы завершились).
+pub fn remove_generation(generation: u32) -> usize {
+    with(0, |t| t.remove_generation(generation)).unwrap_or(0)
+}
+
+/// Разбирает архивы cpio newc: база, затем слой приложения поверх неё.
+pub fn init(layers: &[&'static [u8]]) {
+    let (tree, stats) = Tree::from_layers(layers, MAX_CREATED_NODES, crate::memory::heap_allows);
+    if let Some(pos) = stats.bad_header {
+        log!("fs", "bad cpio header at {pos}");
+    }
+    log!(
+        "fs",
+        "rootfs: {} entries, {} files, {} KiB",
+        tree.len(),
+        stats.files,
+        stats.bytes / 1024
+    );
+    let mut tree = tree;
+    tree.set_clock(now_ns);
+    // Том — общий у поколений выпуска.
+    tree.set_shared(crate::volume::MOUNT);
+    *TREE.lock() = Some(tree);
+}

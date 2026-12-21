@@ -1,0 +1,83 @@
+# Обязательные проверки: tools/ci.sh (хостовые тесты, сборка ядра dev и
+# release, короткий smoke и быстрые сценарии в QEMU, фаззинг-смоук с
+# сохранением логов).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+# Токену — только чтение (аудит 2026-12-17, P2-M5): кэш и артефакты его не требуют.
+permissions:
+  contents: read
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: QEMU, disk image and scenario tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf fdisk dosfstools mtools openssl openssh-client gcc libc6-dev binutils tcpdump iproute2
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cache/wsos/target
+          key: wsos-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'userland/tls-rs/Cargo.lock') }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: wsos-cargo-fuzz-0.13.2-${{ hashFiles('rust-toolchain.toml') }}
+      - name: Dependencies of the TLS terminator (its tests run offline)
+        run: cargo fetch --manifest-path userland/tls-rs/Cargo.toml --target x86_64-unknown-linux-gnu
+      - name: Install cargo-fuzz
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          command -v cargo-fuzz >/dev/null || cargo install --locked --version 0.13.2 cargo-fuzz
+      - name: Bun and musl test rootfs (quick scenarios)
+        run: tools/fetch-musl.sh
+      - name: User namespaces and TUN for quick scenarios
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo mkdir -p /dev/net
+          sudo modprobe tun || true
+          if [[ ! -e /dev/net/tun ]]; then sudo mknod /dev/net/tun c 10 200; fi
+          sudo chmod 666 /dev/net/tun
+          unshare -Urnm true
+          test -w /dev/net/tun
+      - run: tools/ci.sh
+        env:
+          REQUIRE_TLS: '1'
+          FUZZ_SECONDS: '30'
+      - name: QEMU logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qemu-logs
+          path: out/test-*.log
+          if-no-files-found: ignore
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Certificate test dependency
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssl
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/registry
+          key: wsos-coverage-tool-0.9.1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Rust and coverage tool
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo llvm-cov --version | grep -qx 'cargo-llvm-cov 0.9.1' || cargo install --locked --force --version 0.9.1 cargo-llvm-cov
+      - run: bash tools/coverage.sh
+      - name: Coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: host-coverage
+          path: out/coverage/*.json

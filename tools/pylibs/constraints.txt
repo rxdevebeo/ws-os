@@ -1,0 +1,9 @@
+certifi==2026.10.23
+charset-normalizer==3.5.2
+idna==3.20
+opentelemetry-api==1.45.2
+PyYAML==6.0.3
+wcwidth==0.9.4
+botocore==1.44.7
+fonttools==4.68.0
+pyphen==0.18.1

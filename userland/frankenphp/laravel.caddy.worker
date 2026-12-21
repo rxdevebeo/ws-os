@@ -1,0 +1,4 @@
+worker {
+	file {$SITE}/frankenphp-worker.php
+	num {$WORKERS:3}
+}

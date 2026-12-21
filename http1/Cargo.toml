@@ -1,0 +1,15 @@
+[package]
+name = "wsos-http1"
+description = "HTTP/1.1 на входной точке WS-OS: строгий разбор и перезапись заголовков, конец тела chunked, PROXY v1 и v2. Собирается и для ядра, и на хосте (тесты, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Проверки `check::run` для фаззера (fuzz/) и тестов.
+check = []
+
+[dependencies]
+
+[dev-dependencies]
+wsos-http1 = { path = ".", features = ["check"] }

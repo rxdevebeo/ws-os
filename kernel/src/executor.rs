@@ -1,0 +1,436 @@
+//! Кооперативный исполнитель задач с пробуждением через `Waker`.
+//!
+//! Задача опрашивается, только когда её разбудили: сокет smoltcp (фича
+//! `async`), таймер (`timer`), завершение команды диска (`ahci::poll`) или
+//! очередь соединений (`tcp::maintain`). Каждая итерация обслуживает сеть и
+//! источники событий, затем опрашивает разбуженные задачи. Если разбуженных
+//! нет, CPU останавливается инструкцией `hlt` до прерывания: таймера APIC
+//! (1 кГц) или MSI диска. Лог выводится из буфера частями, см. `serial`. Прерывания в коде ядра разрешены; общие данные
+//! защищены `IrqMutex`.
+
+use crate::sync::IrqMutex;
+use crate::user::cpu::CpuBudget;
+use crate::{ahci, metrics, net, serial, time, timer};
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::task::Wake;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll, Waker};
+use x86_64::instructions::interrupts;
+
+/// Задачи, которые надо опросить.
+/// Активное ожидание CPU 0 за раз (см. `net::busy`), мкс.
+const BUSY_POLL_US: u64 = 1_000;
+static READY: IrqMutex<VecDeque<usize>> = IrqMutex::new("ready queue", VecDeque::new());
+
+struct TaskWaker {
+    id: usize,
+    /// Задача уже стоит в очереди READY (у завершившейся — навсегда).
+    scheduled: AtomicBool,
+    /// Программа потока: от пробуждения до опроса он ждёт CPU 0
+    /// (`user::pressure`).
+    program: Option<Arc<CpuBudget>>,
+}
+
+impl TaskWaker {
+    /// Задача ждёт CPU 0 (`true`) или дождалась.
+    fn waits(&self, on: bool) {
+        if crate::user::pressure::ENABLED
+            && let Some(p) = &self.program
+        {
+            let now = time::uptime_us();
+            if on {
+                p.pressure.cpu.enter(now);
+            } else {
+                p.pressure.cpu.leave(now);
+            }
+        }
+    }
+}
+
+impl Wake for TaskWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // Отметка — до постановки: иначе опрос или конец задачи снял бы её
+        // раньше, чем она появилась.
+        self.waits(true);
+        if self.scheduled.swap(true, Ordering::AcqRel) {
+            self.waits(false);
+        } else {
+            READY.lock().push_back(self.id);
+            // Разбудили с другого ядра (системный вызов программы там,
+            // `user::fast`): CPU 0 может спать или выполнять программу.
+            if crate::smp::on_ap() {
+                crate::smp::notify_bsp();
+            }
+        }
+    }
+}
+
+struct Task {
+    future: Pin<Box<dyn Future<Output = ()>>>,
+    waker: Arc<TaskWaker>,
+}
+
+/// Источники событий в `service_sources`, в порядке обслуживания.
+const SOURCES: usize = 4;
+const SOURCE_NAMES: [&str; SOURCES] = ["net", "maintain", "timers", "ahci"];
+
+/// Итерация дольше этого порога выводится в лог с разбивкой по частям.
+const SLOW_LOOP_US: u64 = 10_000;
+/// Сеть и таймеры посреди круга задач — не реже, мкс (П12).
+/// `WSOS_SERVICE_US=N` при сборке — другое значение (замеры).
+const SERVICE_EVERY_US: u64 = match option_env!("WSOS_SERVICE_US") {
+    Some(s) => crate::smp::parse_u64(s),
+    None => 2_000,
+};
+/// Не больше одной такой строки в секунду.
+const SLOW_LOOP_LOG_PERIOD_US: u64 = 1_000_000;
+
+/// Окно, за которое считается доля простоя CPU.
+const IDLE_WINDOW_US: u64 = 1_000_000;
+
+pub struct Executor {
+    tasks: Vec<Option<Task>>,
+    /// Свободные места в `tasks` (после завершившихся задач): новая задача
+    /// не ищет место обходом тысяч задач.
+    free: Vec<usize>,
+    /// Очередь готовых задач текущей итерации: меняется местами с
+    /// [`READY`], а не забирается из неё — ёмкость обеих переживает
+    /// итерацию, и ни очередь, ни постановка в неё не выделяют память.
+    ready: VecDeque<usize>,
+    /// Потоки программ, чья доля круга кончилась
+    /// ([`CpuBudget::turn_over`]): они первые в следующем.
+    later: Vec<usize>,
+}
+
+/// Ёмкость очереди готовых, которую исполнитель держит после всплеска.
+const READY_KEEP: usize = 1024;
+
+/// Задачи, запущенные изнутри других задач (поток создаёт поток через
+/// `clone`): исполнитель забирает их в начале каждой итерации.
+static SPAWNED: IrqMutex<Vec<Spawned>> = IrqMutex::new("spawn queue", Vec::new());
+
+struct Spawned(Pin<Box<dyn Future<Output = ()>>>, Option<Arc<CpuBudget>>);
+
+// SAFETY: футуры ядра не Send, но с CPU 0 не уходят: [`spawn`] проверяет, что
+// вызвана на нём, а забирает, опрашивает и удаляет задачи только исполнитель,
+// он тоже на CPU 0.
+unsafe impl Send for Spawned {}
+
+/// Запускает задачу из кода, у которого нет доступа к исполнителю. Только на
+/// CPU 0 (см. `Send` у [`Spawned`]); другие ядра отдают ему работу сами, как
+/// `user::fast::drain`.
+pub fn spawn(future: impl Future<Output = ()> + 'static) {
+    spawn_boxed(Box::pin(future), None);
+}
+
+/// Задача потока программы со счётом `program`.
+pub fn spawn_for(program: Arc<CpuBudget>, future: impl Future<Output = ()> + 'static) {
+    spawn_boxed(Box::pin(future), Some(program));
+}
+
+fn spawn_boxed(future: Pin<Box<dyn Future<Output = ()>>>, program: Option<Arc<CpuBudget>>) {
+    assert!(!crate::smp::on_ap(), "executor::spawn is CPU 0 only");
+    SPAWNED.lock().push(Spawned(future, program));
+}
+
+/// Как [`spawn`], с любого ядра: такую задачу можно передать другому.
+pub fn spawn_from_any(future: impl Future<Output = ()> + Send + 'static) {
+    SPAWNED.lock().push(Spawned(Box::pin(future), None));
+    crate::smp::notify_bsp();
+}
+
+/// Выполняет `f` отдельной задачей и ждёт результата. Если ждущего
+/// отменят (обрыв сеанса SSH во время команды консоли), операция всё равно
+/// дойдёт до конца: откат и запись на том не останутся на полпути.
+pub async fn detached<T: 'static>(f: impl Future<Output = T> + 'static) -> T {
+    let cell: Arc<IrqMutex<(Option<T>, Option<core::task::Waker>)>> =
+        Arc::new(IrqMutex::new("detached result", (None, None)));
+    let done = cell.clone();
+    spawn(async move {
+        let r = f.await;
+        let w = {
+            let mut s = done.lock();
+            s.0 = Some(r);
+            s.1.take()
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+    });
+    core::future::poll_fn(|cx| {
+        let mut s = cell.lock();
+        match s.0.take() {
+            Some(r) => core::task::Poll::Ready(r),
+            None => {
+                s.1 = Some(cx.waker().clone());
+                core::task::Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+impl Executor {
+    pub fn new() -> Self {
+        Self {
+            tasks: Vec::new(),
+            free: Vec::new(),
+            ready: VecDeque::new(),
+            later: Vec::new(),
+        }
+    }
+
+    pub fn spawn(&mut self, future: impl Future<Output = ()> + 'static) {
+        self.spawn_boxed(Box::pin(future), None);
+    }
+
+    /// Занимает свободное место в таблице задач (после завершившейся) или новое.
+    fn spawn_boxed(
+        &mut self,
+        future: Pin<Box<dyn Future<Output = ()>>>,
+        program: Option<Arc<CpuBudget>>,
+    ) {
+        let id = self.free.pop().unwrap_or(self.tasks.len());
+        let waker = Arc::new(TaskWaker {
+            id,
+            scheduled: AtomicBool::new(false),
+            program,
+        });
+        waker.wake_by_ref();
+        let task = Some(Task { future, waker });
+        if id == self.tasks.len() {
+            self.tasks.push(task);
+        } else {
+            self.tasks[id] = task;
+        }
+    }
+
+    /// Обслуживает сеть и источники событий: они будят ждущие задачи.
+    /// Время каждого источника прибавляется к `spent` (для разбора медленных итераций).
+    fn service_sources(spent: &mut [u64; SOURCES]) {
+        let mut t = time::uptime_us();
+        let mut step = |i: usize| {
+            let now = time::uptime_us();
+            spent[i] += now - t;
+            t = now;
+        };
+        net::poll_if_needed();
+        step(0);
+        net::tcp::maintain();
+        step(1);
+        timer::fire_expired();
+        step(2);
+        ahci::poll();
+        #[cfg(feature = "vmbus")]
+        crate::vmbus::poll();
+        crate::blk::poll();
+        crate::nvme::poll_interrupt();
+        crate::smp::poll();
+        step(3);
+    }
+
+    pub fn run(mut self) -> ! {
+        serial::start_buffering();
+        interrupts::enable();
+        #[cfg(feature = "gve-msix")]
+        crate::gve::enable_runtime_irqs();
+        let mut window_start = time::uptime_us();
+        let mut halted_us = 0;
+        let mut last_slow_log = 0;
+        let mut turn = 0u64;
+        loop {
+            turn += 1;
+            let start = time::uptime_us();
+            crate::watchdog::beat(start);
+            let ticks_start = metrics::TIMER_TICKS.get();
+            let mut spent = [0u64; SOURCES];
+            let mut tasks_us = 0;
+            let mut polls = 0u64;
+            let mut slowest = (0usize, 0u64);
+            Self::service_sources(&mut spent);
+            crate::smp::clear_remote_wake();
+            crate::user::fast_drain();
+
+            let spawned = core::mem::take(&mut *SPAWNED.lock());
+            for task in spawned {
+                self.spawn_boxed(task.0, task.1);
+            }
+            core::mem::swap(&mut self.ready, &mut *READY.lock());
+            // Одно чтение часов на опрос (`rdtsc` — заметная доля CPU 0 под
+            // нагрузкой): конец опроса — начало следующего и момент проверки
+            // сети между порциями.
+            let mut now = time::uptime_us();
+            let mut serviced = now;
+            while let Some(id) = self.ready.pop_front() {
+                // Готовых потоков программ много, AP заняты (FAILURES П12):
+                // каждый идёт до тика 1 мс, и сеть ждала бы конца всего
+                // круга. Сеть и таймеры — между порциями, не реже раза в
+                // `SERVICE_EVERY_US`.
+                if now.saturating_sub(serviced) >= SERVICE_EVERY_US {
+                    Self::service_sources(&mut spent);
+                    metrics::LOOP_MID_SERVICE.inc();
+                    now = time::uptime_us();
+                    serviced = now;
+                }
+                let Some(task) = self.tasks.get_mut(id).and_then(Option::as_mut) else {
+                    continue;
+                };
+                if task.waker.program.as_ref().is_some_and(|p| p.turn_over(turn)) {
+                    self.later.push(id);
+                    continue;
+                }
+                task.waker.scheduled.store(false, Ordering::Release);
+                task.waker.waits(false);
+                let waker = Waker::from(task.waker.clone());
+                let mut cx = Context::from_waker(&waker);
+                metrics::TASK_POLLS.inc();
+                polls += 1;
+                let poll_start = now;
+                let done = task.future.as_mut().poll(&mut cx).is_ready();
+                now = time::uptime_us();
+                let poll_us = now - poll_start;
+                tasks_us += poll_us;
+                if let Some(p) = &task.waker.program {
+                    p.took_turn(turn, poll_us);
+                }
+                if poll_us > slowest.1 {
+                    slowest = (id, poll_us);
+                }
+                if done {
+                    // Запись, пережившая задачу, больше её не поставит; стоит
+                    // она уже — снять отметку ожидания.
+                    if task.waker.scheduled.swap(true, Ordering::AcqRel) {
+                        task.waker.waits(false);
+                    }
+                    self.tasks[id] = None;
+                    self.free.push(id);
+                }
+            }
+            if self.ready.capacity() > READY_KEEP {
+                self.ready.shrink_to(READY_KEEP);
+            }
+            if !self.later.is_empty() {
+                let mut ready = READY.lock();
+                for id in self.later.drain(..).rev() {
+                    ready.push_front(id);
+                }
+            }
+            // Задачи могли записать в сокеты: отправляем сразу.
+            Self::service_sources(&mut spent);
+            // Лог — частями, чтобы итерация не затягивалась (остаток — на
+            // следующей итерации, не позже тика таймера).
+            let log_start = time::uptime_us();
+            serial::drain(serial::DRAIN_BUDGET_US);
+            let log_us = time::uptime_us() - log_start;
+            let end = time::uptime_us();
+            let loop_us = end - start;
+            metrics::LOOP_US_MAX.max(loop_us);
+            if loop_us >= SLOW_LOOP_US && end - last_slow_log >= SLOW_LOOP_LOG_PERIOD_US {
+                last_slow_log = end;
+                // Тиков таймера заметно меньше, чем миллисекунд: прерывания были
+                // запрещены (долгий лок) или гипервизор не давал CPU.
+                let ticks = metrics::TIMER_TICKS.get() - ticks_start;
+                log!(
+                    "executor",
+                    "slow iteration {} us (ticks {}): {} {} us, {} {} us, {} {} us, {} {} us, tasks {} us in {} polls (slowest task {} {} us), log {} us",
+                    loop_us,
+                    ticks,
+                    SOURCE_NAMES[0],
+                    spent[0],
+                    SOURCE_NAMES[1],
+                    spent[1],
+                    SOURCE_NAMES[2],
+                    spent[2],
+                    SOURCE_NAMES[3],
+                    spent[3],
+                    tasks_us,
+                    polls,
+                    slowest.0,
+                    slowest.1,
+                    log_us
+                );
+            }
+
+            // Проверка и hlt без окна: прерывание между проверкой и hlt
+            // останется ожидающим и разбудит hlt сразу (sti действует со
+            // следующей инструкции).
+            if READY.lock().is_empty() && crate::smp::reclaim() {
+                // Все другие ядра заняты, а CPU 0 — нет: поток из их очереди.
+            } else if net::busy(end) || net::tx_unblocked() {
+                // Сеть активна: вместо `hlt` (из него будит только тик
+                // таймера, прерывания virtio-net выключены) — опрос очереди
+                // приёма до первого события, не дольше `BUSY_POLL_US`. Время
+                // опроса считается простоем.
+                let ticks = metrics::TIMER_TICKS.get();
+                let until = end + BUSY_POLL_US;
+                loop {
+                    if !READY.lock().is_empty()
+                        || net::has_pending()
+                        || net::has_input()
+                        || net::tx_unblocked()
+                        || crate::nvme::interrupt_pending()
+                        || crate::smp::has_done_work()
+                        // Записанное другим ядром: без этого ответ процесса
+                        // HTTP ждал чужого кадра или тика таймера.
+                        || crate::smp::remote_wake()
+                        || crate::smp::overloaded()
+                        || metrics::TIMER_TICKS.get() != ticks
+                        || time::uptime_us() >= until
+                    {
+                        break;
+                    }
+                    for _ in 0..32 {
+                        core::hint::spin_loop();
+                    }
+                }
+                halted_us += time::uptime_us() - end;
+            } else {
+                interrupts::disable();
+                if READY.lock().is_empty()
+                    && !net::has_pending()
+                    && !crate::nvme::interrupt_pending()
+                    && crate::smp::bsp_may_halt()
+                {
+                    interrupts::enable_and_hlt();
+                    crate::smp::bsp_awake();
+                    halted_us += time::uptime_us() - end;
+                } else {
+                    interrupts::enable();
+                }
+            }
+
+            let now = time::uptime_us();
+            if now - window_start >= IDLE_WINDOW_US {
+                let elapsed = now - window_start;
+                metrics::CPU_IDLE_PCT.set((halted_us * 100 / elapsed).min(100));
+                metrics::BSP_BUSY_US.add(elapsed.saturating_sub(halted_us));
+                metrics::BSP_OBSERVED_US.add(elapsed);
+                window_start = now;
+                halted_us = 0;
+            }
+        }
+    }
+}
+
+/// Выполняет футуру до конца при старте ядра, до запуска исполнителя.
+/// Между опросами — короткая пауза, чтобы не забивать устройство чтениями регистров.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = core::pin::pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        ahci::poll();
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        time::spin_us(20);
+    }
+}

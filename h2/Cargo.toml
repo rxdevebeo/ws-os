@@ -1,0 +1,16 @@
+[package]
+name = "wsos-h2"
+description = "HTTP/2 на краю WS-OS (этап 13): кадры, HPACK, строгий перевод потока HTTP/2 в запрос HTTP/1.1 и ответа HTTP/1.1 в кадры. Без ввода-вывода: терминатор TLS кормит байтами и забирает байты; собирается и на хосте (тесты, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Проверки `check::run` для фаззера (fuzz/) и тестов.
+check = []
+
+[dependencies]
+wsos-http1 = { path = "../http1" }
+
+[dev-dependencies]
+wsos-h2 = { path = ".", features = ["check"] }

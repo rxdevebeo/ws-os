@@ -1,0 +1,650 @@
+//! Кэш ответов (этап 9). Что хранить, допуск TinyLFU,
+//! вытеснение CLOCK, объединение промахов и инвалидацию решает крейт
+//! `wsos-respcache`; здесь — память и ожидание.
+//!
+//! Бюджет (`cache_mib` манифеста) считается в страницах. Запись, которую в
+//! момент вытеснения кто-то отдаёт клиенту, живёт до конца отдачи.
+//!
+//! Хранится заголовок ответа без hop-by-hop и без `Age`
+//! (`Response::write_stored`) и тело. Ответ из кэша получает `Age`,
+//! `X-Cache: hit` или `stale` и свой `Connection`.
+//!
+//! Сбрасывают кэш программы (запись в `/sys/wsos/cache`) и консоль: их команды
+//! ядро передаёт событием ([`purge`]). Программа сбрасывает только свои ответы,
+//! и бюджет программы делят поровну (`wsos_respcache::Cache::share`).
+
+use crate::counts::count;
+use crate::{clock, sys};
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::Cell;
+use core::future::poll_fn;
+use core::task::{Poll, Waker};
+use embassy_futures::select::{Either, select};
+use wsos_gateway::Metric;
+use wsos_gateway::ring3::{CacheState, MAX_BUF, Op, PAGE, Purging, Put, Settings};
+use wsos_http1::{Body, Method, Request, Response};
+use wsos_httpd::local::Local;
+use wsos_respcache::directives::{accepted, freshness, understood};
+use wsos_respcache::{Cache, Config, Fill, Freshness, Insert, Key, Lookup, Purge};
+
+/// Наибольший кусок тела. Размеры кусков — степени двойки: столько же берёт
+/// куча, и место вытесненной записи подходит следующей.
+const PIECE: usize = 16 * 1024;
+/// Устаревшие записи удаляются с таким шагом.
+const SWEEP_US: u64 = 10_000_000;
+
+/// Страниц под записями, включая вытесненные, которые ещё отдаются.
+static IN_USE: Local<usize> = Local::new(0);
+
+/// Байт памяти под записями.
+pub fn memory() -> usize {
+    *IN_USE.get() * PAGE
+}
+
+/// Ответ: заголовок и тело кусками.
+pub struct Stored {
+    head: Vec<u8>,
+    body: Vec<Vec<u8>>,
+    pages: usize,
+}
+
+impl Stored {
+    fn new(head: Vec<u8>, body: usize) -> Self {
+        let pages = (head.len() + body).div_ceil(PAGE).max(1);
+        *IN_USE.get() += pages;
+        let mut pieces = Vec::new();
+        let mut left = body;
+        while left > 0 {
+            let whole = left.next_multiple_of(PAGE).min(PIECE);
+            let size = (1 << whole.ilog2()).min(left);
+            pieces.push(Vec::with_capacity(size));
+            left -= size;
+        }
+        Self {
+            head,
+            body: pieces,
+            pages,
+        }
+    }
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        *IN_USE.get() -= self.pages;
+    }
+}
+
+pub type Entry = Rc<Stored>;
+
+struct State {
+    cache: Cache<Entry>,
+    seed: u64,
+    max_stale_s: u32,
+    soft_purge_us: u64,
+    swept: u64,
+    /// Программы, между которыми поделён бюджет.
+    owners: Vec<u16>,
+    /// Итог изменился: ядро покажет его в консоли и `/sys/wsos/cache`.
+    changed: bool,
+    purged: u32,
+    evicted: u32,
+}
+
+static CACHE: Local<Option<State>> = Local::new(None);
+/// Ждущие ведущий промах: номер ожидания, хеш адреса и waker.
+static WAITERS: Local<Vec<(u64, u64, Waker)>> = Local::new(Vec::new());
+
+/// Место в [`WAITERS`]: уходит вместе с ожиданием — и по сроку, и когда
+/// клиент оборвал соединение. Иначе каждый ушедший оставлял бы waker до
+/// конца ведущего, а при медленной программе их накопилось бы без предела.
+struct Waiting(u64);
+
+impl Waiting {
+    fn new() -> Self {
+        static NEXT: Local<u64> = Local::new(0);
+        let mut next = NEXT.get();
+        *next += 1;
+        Waiting(*next)
+    }
+
+    fn register(&self, hash: u64, waker: &Waker) {
+        let mut list = WAITERS.get();
+        match list.iter_mut().find(|(id, _, _)| *id == self.0) {
+            Some((_, _, w)) => w.clone_from(waker),
+            None => list.push((self.0, hash, waker.clone())),
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITERS.get().retain(|(id, _, _)| *id != self.0);
+    }
+}
+
+/// Включает кэш, если у него есть бюджет. Бюджет задаётся один раз: подмена
+/// выпуска его не меняет.
+pub fn configure(s: &Settings, owners: Vec<u16>) {
+    let mut cache = CACHE.get();
+    if let Some(c) = cache.as_mut() {
+        c.owners = owners;
+        c.changed = true;
+        return;
+    }
+    let pages = (s.cache_memory / PAGE as u64) as usize;
+    if pages == 0 {
+        return;
+    }
+    let config = Config {
+        frames: pages,
+        max_object_frames: s.cache_object as usize / PAGE,
+        pass_us: s.cache_pass_ms * 1000,
+        owners: owners.len(),
+    };
+    *cache = Some(State {
+        cache: Cache::new(config),
+        seed: s.salt,
+        max_stale_s: s.cache_max_stale_s as u32,
+        soft_purge_us: s.cache_soft_purge_s * 1_000_000,
+        swept: 0,
+        owners,
+        changed: true,
+        purged: 0,
+        evicted: 0,
+    });
+}
+
+/// Операция с кэшем. Освобождённые записи отпускаются после неё.
+fn with<R>(f: impl FnOnce(&mut State) -> (R, Vec<Entry>)) -> Option<R> {
+    let (r, gone) = f(CACHE.get().as_mut()?);
+    drop(gone);
+    Some(r)
+}
+
+/// Будит ждущих по адресу.
+fn wake(hash: u64) {
+    let woken: Vec<_> = WAITERS.get().extract_if(.., |w| w.1 == hash).collect();
+    woken.into_iter().for_each(|(_, _, w)| w.wake());
+}
+
+/// Адрес запроса и набор сжатий клиента (`directives::accepted`).
+pub struct Ask {
+    address: Key,
+    accepted: u8,
+}
+
+/// Ключ запроса, если запрос может быть отдан из кэша: `GET` или `HEAD` без
+/// тела, без `Authorization` и `Range`. `None` — мимо кэша (или кэш выключен).
+/// `upstream` — порт программы, которой ушёл бы запрос: без него две
+/// программы на разных портах с одинаковыми `Host` и путём делили бы ответы
+/// (аудит 8 декабря 2026, находка 2). Выпуск программы — тоже в ключе: после
+/// подмены на ходу ответы прежней версии не отдаются, а запоздавшая запись
+/// старой ключ новой не заполнит (находка 7).
+///
+/// `epoch` — из [`Begun`](wsos_gateway::ring3::Begun).
+pub fn key(
+    request: &Request,
+    head: &[u8],
+    proto: &[u8],
+    upstream: u16,
+    epoch: u32,
+) -> Option<Ask> {
+    let seed = CACHE.get().as_ref()?.seed;
+    // `Range` — мимо кэша: ответ 206 хранить нельзя, а пометка «мимо
+    // кэша» по его итогу задела бы обычные запросы к тому же адресу.
+    let accepted = accepted(request.fields(head));
+    if !matches!(request.method, Method::Get | Method::Head)
+        || accepted.is_none()
+        || request.body != Body::None
+        || request.header(head, b"authorization").is_some()
+        || request.header(head, b"range").is_some()
+    {
+        count(Metric::CacheBypass);
+        return None;
+    }
+    let generation = generation(upstream, epoch);
+    // Схема — в ключе: ответ программы может зависеть от `X-Forwarded-Proto`
+    // (редиректы, абсолютные адреса), и ответ для HTTPS не уходит по HTTP.
+    // Порт и поколение — десятичными цифрами и `|` в начале: `Key::new` приводит байты
+    // имени к нижнему регистру (двоичный порт `0x41..` совпал бы с `0x61..`),
+    // а `Host` клиента идёт после неизменной части и границу не сдвинет.
+    let mut host = Vec::with_capacity(6 + proto.len() + 3 + 64);
+    push_decimal(&mut host, upstream.into());
+    host.push(b'.');
+    push_decimal(&mut host, generation);
+    host.push(b'|');
+    host.extend_from_slice(proto);
+    host.extend_from_slice(b"://");
+    host.extend_from_slice(request.header(head, b"host").unwrap_or(b""));
+    Some(Ask {
+        address: Key::new(seed, upstream, &host, request.target(head)),
+        accepted: accepted?,
+    })
+}
+
+/// Выпуск, которому ушёл бы запрос к программе на `port`. Ядро спрашивается,
+/// только когда ответ мог смениться.
+fn generation(port: u16, epoch: u32) -> u64 {
+    static KNOWN: Local<(u32, Vec<(u16, u64)>)> = Local::new((0, Vec::new()));
+    let mut known = KNOWN.get();
+    if known.0 != epoch {
+        *known = (epoch, Vec::new());
+    }
+    if let Some((_, generation)) = known.1.iter().find(|k| k.0 == port) {
+        return *generation;
+    }
+    let generation = sys::call(Op::Generation, 0, port.into(), &mut []).max(0) as u64;
+    known.1.push((port, generation));
+    generation
+}
+
+/// Десятичные цифры `n` в конец `out` (без `format!` и его аллокации).
+fn push_decimal(out: &mut Vec<u8>, mut n: u64) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[i..]);
+}
+
+/// Право записать ответ: при уходе (ответ сохранён, не сохранён, клиент
+/// ушёл) ждущие по адресу смотрят в кэш снова.
+pub struct FillGuard {
+    fill: Option<Fill>,
+    key: Key,
+    accepted: u8,
+}
+
+impl Drop for FillGuard {
+    fn drop(&mut self) {
+        if let Some(fill) = self.fill.take() {
+            let hash = fill.hash();
+            with(|c| (c.cache.finish(fill), Vec::new()));
+            wake(hash);
+        }
+    }
+}
+
+impl FillGuard {
+    /// Ответ по адресу хранить нельзя: пометка «мимо кэша», и ждущие
+    /// отпускаются сразу, не дожидаясь конца тела.
+    fn pass(&mut self) {
+        count(Metric::CacheUncacheable);
+        if let Some(fill) = self.fill.take() {
+            let hash = fill.hash();
+            with(|c| {
+                c.cache.pass(&fill, clock::now_us());
+                (c.cache.finish(fill), Vec::new())
+            });
+            wake(hash);
+        }
+    }
+}
+
+impl wsos_gateway::Fill for FillGuard {
+    type Capture = Capture;
+
+    /// Начинает сохранение ответа `response` (заголовок — `head`), если его
+    /// можно хранить. Иначе адрес на время идёт мимо кэша.
+    fn capture(&mut self, response: &Response, head: &[u8], traced: bool) -> Option<Capture> {
+        // 304 — ответ на условный запрос клиента (If-None-Match): адрес сам
+        // по себе может быть кэшируемым, просто этот ответ не хранится.
+        if response.status == 304 {
+            return None;
+        }
+        // Вместо тела — путь к файлу, и права клиента проверила программа:
+        // обновление в фоне сохранило бы пустой ответ.
+        if response
+            .fields(head)
+            .any(|(name, _)| name.eq_ignore_ascii_case(b"x-accel-redirect"))
+        {
+            self.pass();
+            return None;
+        }
+        let max_stale_s = CACHE.get().as_ref()?.max_stale_s;
+        let fresh = freshness(response.status, response.fields(head), max_stale_s);
+        let (Body::Length(n), Some(fresh)) = (response.body, fresh) else {
+            self.pass();
+            return None;
+        };
+        // Ответ в сжатии, которого клиент не называл, другим с тем же набором
+        // не отдать.
+        if fresh.varies && !understood(response.fields(head), self.accepted) {
+            self.pass();
+            return None;
+        }
+        if fresh.varies && self.key.encodings().is_none() {
+            let fill = self.fill.as_mut()?;
+            let address = fill.hash();
+            let mut split = |c: &mut State| c.cache.split(fill, &self.key, self.accepted);
+            self.key = with(|c| (split(c), Vec::new()))?;
+            wake(address);
+        }
+        let mut stored_head = Vec::new();
+        response.write_stored_traced(head, traced, &mut stored_head);
+        let config = with(|c| (c.cache.config(), Vec::new()))?;
+        let body = usize::try_from(n).ok()?;
+        let pages = body.checked_add(stored_head.len())?.div_ceil(PAGE);
+        if pages > config.max_object_frames {
+            self.pass();
+            return None;
+        }
+        // Память берётся до вставки, где бюджет проверяется (FAILURES С14):
+        // много одновременных заполнений взяли бы её сверх бюджета. Сверх
+        // бюджета с четвертью запасом — этот ответ мимо кэша, адрес остаётся
+        // кэшируемым.
+        if *IN_USE.get() + pages > config.frames + config.frames / 4 {
+            count(Metric::CacheRejected);
+            return None;
+        }
+        Some(Capture {
+            stored: Stored::new(stored_head, body),
+            piece: 0,
+            left: body,
+            fresh,
+        })
+    }
+
+    /// Сохраняет полностью полученный ответ.
+    fn store(self, capture: Capture) {
+        let Some(fill) = &self.fill else { return };
+        if capture.left != 0 {
+            return;
+        }
+        let pages = capture.stored.pages;
+        let value = Rc::new(capture.stored);
+        with(|c| {
+            let now = clock::now_us();
+            let r = c
+                .cache
+                .insert(fill, &self.key, value, pages, capture.fresh, now);
+            c.changed = true;
+            let gone = match r {
+                Insert::Stored { evicted } => {
+                    count(Metric::CacheStored);
+                    c.evicted += evicted.len() as u32;
+                    evicted
+                }
+                Insert::Rejected { value, mut evicted } => {
+                    count(Metric::CacheRejected);
+                    evicted.push(value);
+                    evicted
+                }
+                Insert::TooLarge(v) | Insert::Outdated(v) => alloc::vec![v],
+            };
+            ((), gone)
+        });
+    }
+}
+
+/// Ответ, который сохраняется по мере пересылки клиенту.
+pub struct Capture {
+    stored: Stored,
+    /// Кусок, который заполняется, и сколько байт тела ещё не пришло.
+    piece: usize,
+    left: usize,
+    fresh: Freshness,
+}
+
+impl wsos_gateway::Capture for Capture {
+    fn push(&mut self, mut data: &[u8]) {
+        data = &data[..data.len().min(self.left)];
+        self.left -= data.len();
+        while let Some(piece) = self.stored.body.get_mut(self.piece) {
+            let n = data.len().min(piece.capacity() - piece.len());
+            piece.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if data.is_empty() {
+                return;
+            }
+            self.piece += 1;
+        }
+    }
+}
+
+/// Найденный ответ.
+pub struct Hit {
+    pub stored: Entry,
+    pub age_s: u32,
+    /// Устаревший в окне `stale-while-revalidate` или вместо ошибки.
+    pub stale: bool,
+}
+
+impl Hit {
+    /// Заголовок: сохранённый, `Age`, `X-Cache`, `Connection`.
+    pub fn head(&self, keep: bool) -> Vec<u8> {
+        let stored = &self.stored.head;
+        let first = self.stored.body.first().map_or(0, Vec::len);
+        let mut head = Vec::with_capacity(stored.len() + 96 + first);
+        head.extend_from_slice(stored);
+        head.extend_from_slice(b"Age: ");
+        push_decimal(&mut head, self.age_s.into());
+        head.extend_from_slice(if self.stale {
+            &b"\r\nX-Cache: stale"[..]
+        } else {
+            b"\r\nX-Cache: hit"
+        });
+        head.extend_from_slice(if keep {
+            &b"\r\nConnection: keep-alive\r\n\r\n"[..]
+        } else {
+            b"\r\nConnection: close\r\n\r\n"
+        });
+        head
+    }
+
+    pub fn body(&self) -> impl Iterator<Item = &[u8]> {
+        self.stored.body.iter().map(Vec::as_slice)
+    }
+}
+
+pub type Found = wsos_gateway::Found<Hit, FillGuard>;
+
+/// Ответ для `HEAD`: что отдал бы кэш на `GET` сейчас; к программе кэш за ним
+/// не ходит.
+pub fn peek(ask: &Ask) -> Option<Hit> {
+    let (stored, age_s, stale) = with(|c| {
+        let key = c.cache.variant(&ask.address, ask.accepted);
+        (c.cache.peek(&key, clock::now_us()), Vec::new())
+    })??;
+    count(if stale {
+        Metric::CacheStale
+    } else {
+        Metric::CacheHits
+    });
+    Some(Hit {
+        stored,
+        age_s,
+        stale,
+    })
+}
+
+/// Ищет ответ. Если по адресу уже идёт запрос к программе — ждёт его до
+/// `deadline_us` (затем — к программе сам). Ведущий кончился, а ответа в
+/// кэше нет (программа не ответила, срок, клиент ушёл) — ждавшие идут к
+/// программе сами, а не по очереди: иначе каждый следующий становился бы
+/// ведущим и ждал провала предыдущего (восемь одинаковых запросов с
+/// жёстким сроком 2 с отвечали через 2, 4, …, 16 с). `refresh` получает
+/// право обновить устаревший ответ в фоне.
+pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)) -> Found {
+    let refresh = Cell::new(Some(refresh));
+    let mut waited: Option<Key> = None;
+    loop {
+        let Some((found, key, fallback)) = with(|c| {
+            let now = clock::now_us();
+            let key = c.cache.variant(&ask.address, ask.accepted);
+            let found = c.cache.lookup(&key, now);
+            let fallback = match found {
+                Lookup::Hit { .. } | Lookup::Stale { .. } => None,
+                _ => c.cache.fallback(&key, now),
+            };
+            ((found, key, fallback), Vec::new())
+        }) else {
+            return Found::Fetch {
+                fill: None,
+                fallback: None,
+            };
+        };
+        let fallback = fallback.map(|(stored, age_s)| Hit {
+            stored,
+            age_s,
+            stale: true,
+        });
+        // Ответ ведущего оказался разным для разных сжатий — у этого клиента
+        // теперь свой адрес, и его он ещё не ждал.
+        let waited_here = waited.as_ref() == Some(&key);
+        let guard = |fill| FillGuard {
+            fill: Some(fill),
+            key: key.clone(),
+            accepted: ask.accepted,
+        };
+        match found {
+            Lookup::Hit { value, age_s } => {
+                count(Metric::CacheHits);
+                return Found::Hit(Hit {
+                    stored: value,
+                    age_s,
+                    stale: false,
+                });
+            }
+            Lookup::Stale {
+                value,
+                age_s,
+                refresh: fill,
+            } => {
+                count(Metric::CacheStale);
+                if let (Some(fill), Some(r)) = (fill, refresh.take()) {
+                    r(guard(fill));
+                }
+                return Found::Hit(Hit {
+                    stored: value,
+                    age_s,
+                    stale: true,
+                });
+            }
+            Lookup::Miss(fill) => {
+                // Ждавший ведущего заполнение отпускает сразу: другие ждавшие
+                // тоже проснутся и пойдут сами.
+                let mut fill = Some(guard(fill));
+                if waited_here {
+                    fill = None;
+                } else {
+                    count(Metric::CacheMisses);
+                }
+                return Found::Fetch { fill, fallback };
+            }
+            Lookup::Pass => {
+                count(Metric::CachePass);
+                return Found::Fetch {
+                    fill: None,
+                    fallback,
+                };
+            }
+            // Ждали одного ведущего — нового не ждут.
+            Lookup::Wait if waited_here => {
+                return Found::Fetch {
+                    fill: None,
+                    fallback,
+                };
+            }
+            Lookup::Wait => {
+                if waited.is_none() {
+                    count(Metric::CacheCoalesced);
+                }
+                waited = Some(key.clone());
+                let waiting = Waiting::new();
+                let done = poll_fn(|cx| {
+                    waiting.register(key.hash(), cx.waker());
+                    if with(|c| (c.cache.filling(&key), Vec::new())).unwrap_or(false) {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                });
+                let late = clock::sleep_until(deadline_us);
+                if let Either::Second(()) = select(done, late).await {
+                    return Found::Fetch {
+                        fill: None,
+                        fallback,
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Команды сброса, накопившиеся в ядре.
+pub fn purge() {
+    let mut buf = [0; MAX_BUF];
+    while sys::call(Op::Purge, 0, 0, &mut buf) == 1 {
+        let Some(p) = Purging::get(&buf) else { return };
+        let what = match p.path {
+            _ if p.all => Purge::All,
+            path if p.prefix => Purge::Prefix(path),
+            path => Purge::Path(path),
+        };
+        let owner = (p.owner != 0).then_some(p.owner);
+        let n = with(|c| {
+            let (n, gone) = if p.soft {
+                let now = clock::now_us();
+                c.cache.purge_soft(what, owner, now, c.soft_purge_us)
+            } else {
+                let gone = c.cache.purge(what, owner);
+                (gone.len(), gone)
+            };
+            c.changed = true;
+            c.purged += n as u32;
+            (n, gone)
+        });
+        publish();
+        sys::call(Op::Purged, p.ticket, n.unwrap_or(0) as u64, &mut []);
+    }
+}
+
+/// Удаляет записи, у которых истекло и окно устаревшего ответа.
+pub fn sweep() {
+    let now = clock::now_us();
+    with(|c| {
+        if now < c.swept + SWEEP_US {
+            return ((), Vec::new());
+        }
+        c.swept = now;
+        let gone = c.cache.sweep(now);
+        c.changed |= !gone.is_empty();
+        ((), gone)
+    });
+}
+
+/// Изменения кэша — ядру: их показывают консоль, метрики и `/sys/wsos/cache`.
+pub fn publish() {
+    let mut cache = CACHE.get();
+    let Some(c) = cache.as_mut().filter(|c| c.changed) else {
+        return;
+    };
+    c.changed = false;
+    let state = CacheState {
+        entries: c.cache.entries() as u32,
+        pages: c.cache.frames() as u32,
+        in_use: *IN_USE.get() as u32,
+        share: c.cache.share() as u32,
+        purged: core::mem::take(&mut c.purged),
+        evicted: core::mem::take(&mut c.evicted),
+    };
+    let mut buf = [0; MAX_BUF];
+    let mut p = Put::new(&mut buf);
+    state.put(&mut p);
+    for &port in &c.owners {
+        let (entries, pages) = c.cache.owned(port);
+        p.u32(port.into());
+        p.u32(entries as u32);
+        p.u32(pages as u32);
+    }
+    let len = p.len();
+    sys::call(Op::Cache, 0, 0, &mut buf[..len]);
+}

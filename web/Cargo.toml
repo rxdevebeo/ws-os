@@ -1,0 +1,9 @@
+[package]
+name = "wsos-web"
+description = "Веб-сервис WS-OS: маршруты HTTP без зависимостей от ядра"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+picoserve = { version = "=0.21.0", features = ["alloc"] }

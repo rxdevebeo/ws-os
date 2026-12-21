@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Сравнивает контракт Linux ABI у одного бинарника на хосте и в WS-OS.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source tools/qemu-server.sh
+mkdir -p out
+work=$(mktemp -d out/test-abi.XXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+root=$work/root
+mkdir -p "$root/bin" "$root/etc" "$root/lib/x86_64-linux-gnu" "$root/lib64"
+# Empty image files for the flock check (abi-contract image_locks).
+: >"$root/etc/abi-empty-a"
+: >"$root/etc/abi-empty-b"
+gcc -Wall -Wextra -Werror -O2 -fPIE -pie userland/c/abi-contract.c -o "$root/bin/abi-contract" -ldl
+"$root/bin/abi-contract" >out/test-abi-linux.log
+elf_flags=(-Wall -Wextra -Werror -O2 -nostdlib -fno-stack-protector)
+gcc "${elf_flags[@]}" -static -no-pie userland/c/elf-contract.c -o "$root/bin/elf-exec"
+gcc "${elf_flags[@]}" -fPIE -static-pie userland/c/elf-contract.c -o "$root/bin/elf-pie"
+"$root/bin/elf-exec" >"$work/elf-native.log"
+# A PIE with no interpreter or startup runtime must exercise kernel relocation.
+LC_ALL=C readelf -h -lW -rW "$root/bin/elf-pie" >"$work/elf-pie.layout"
+if ! grep -Eq 'Type:[[:space:]]+DYN' "$work/elf-pie.layout" ||
+    grep -qw INTERP "$work/elf-pie.layout" ||
+    [[ $(grep -cw R_X86_64_RELATIVE "$work/elf-pie.layout") -lt 2 ]]; then
+    echo 'ELF fixture must be static PIE with at least two RELATIVE relocations' >&2
+    exit 1
+fi
+cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/libc.so.6 "$root/lib/x86_64-linux-gnu/"
+ln -s /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$root/lib64/ld-linux-x86-64.so.2"
+cat >"$work/manifest.toml" <<'EOF'
+[program.abi-contract]
+command = ["/bin/abi-contract"]
+profile = "unrestricted"
+restart = false
+
+[program.memory-budget]
+command = ["/bin/abi-contract", "--memory-budget"]
+profile = "unrestricted"
+memory_mib = 16
+restart = false
+
+[program.elf-exec]
+command = ["/bin/elf-exec"]
+profile = "unrestricted"
+restart = false
+
+[program.elf-pie]
+command = ["/bin/elf-pie"]
+profile = "unrestricted"
+restart = false
+EOF
+(
+    # Два ядра: запреты планировщика (mremap с переносом) без второго не работают.
+    export ROOTFS=$root MANIFEST=$work/manifest.toml SMP=${SMP:-2}
+    start_server abi
+    for ((i = 0; i < 45; ++i)); do
+        if grep -q 'abi-contract\[[0-9]*\]: exited with code' "$log" &&
+            grep -q 'memory-budget\[[0-9]*\]: exited with code' "$log" &&
+            grep -q 'elf-exec\[[0-9]*\]: exited with code' "$log" &&
+            grep -q 'elf-pie\[[0-9]*\]: exited with code' "$log"; then
+            break
+        fi
+        kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился"
+        sleep 1
+    done
+    grep -q 'abi-contract\[[0-9]*\]: exited with code 0' "$log" || fail "контракт ABI не прошёл"
+    tr -d '\r' <"$log" | sed -n 's/.*abi-contract\[[0-9]*\]: \(ABI .*\)$/\1/p' >out/test-abi-wsos.log
+    diff -u out/test-abi-linux.log out/test-abi-wsos.log || fail "результаты Linux и WS-OS различаются"
+    echo 'ok   abi: результаты Linux и WS-OS совпали'
+    for program in elf-exec elf-pie; do
+        grep -q "$program\[[0-9]*\]: exited with code 0" "$log" ||
+            fail "$program не прошёл проверку загрузки"
+        tr -d '\r' <"$log" | sed -n "s/.*$program\[[0-9]*\]: \(ELF .*\)$/\1/p" >"$work/$program.log"
+        diff -u "$work/elf-native.log" "$work/$program.log" ||
+            fail "$program отличается от статического ELF на Linux"
+    done
+    echo 'ok   ELF: PT_LOAD, BSS и RELATIVE без интерпретатора'
+    grep -q 'memory-budget\[[0-9]*\]: memory budget: reused 10 MiB in three rounds' "$log" ||
+        fail "повторное выделение после munmap"
+    grep -q 'memory-budget\[[0-9]*\]: memory budget: MADV_FREE gives pages back' "$log" ||
+        fail "MADV_FREE не вернул память"
+    grep -q 'memory-budget\[[0-9]*\]: memory budget: mmap and brk over the budget are ENOMEM' "$log" ||
+        fail "mmap и brk сверх бюджета — не ENOMEM"
+    grep -q 'user: memory budget of 16 MiB is used up' "$log" ||
+        fail "лимит памяти процесса не сработал"
+    grep -q 'memory-budget\[[0-9]*\]: killed by signal 9 (SIGKILL): out of memory, 1[56] MiB used of 16 MiB; exception 14: page fault at ' "$log" ||
+        fail "процесс не завершился по SIGKILL при обращении к странице сверх лимита"
+    [[ $(metric user_oom_kills) == 1 ]] || fail "user_oom_kills = $(metric user_oom_kills)"
+    curl --silent --fail --max-time 5 "$url/healthz" >/dev/null ||
+        fail "/healthz после исчерпания бюджета"
+    # Отказы: mmap, brk и страница при обращении.
+    [[ $(metric user_memory_denied) == 3 && $(program_pages) == 0 ]] ||
+        fail "отказы в памяти: $(metric user_memory_denied) вместо 3, страниц программ после их конца: $(program_pages)"
+    echo 'ok   memory budget: повторное выделение, ENOMEM у mmap и brk сверх 16 МиБ, SIGKILL при обращении, освобождение страниц'
+)

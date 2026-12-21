@@ -1,0 +1,30 @@
+# Бюджет сети программы (tools/test-net-budget.sh): hog в двух экземплярах
+# льёт TCP и UDP на разрешённый адрес, app — соседка, чьё время ответа не
+# должно вырасти. Порты приёмника подставляет тест.
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+code = ["/app/load.js"]
+
+[program.hog]
+command = ["/bin/bun", "/app/net-hog.js"]
+profile = "bun"
+port = 3100
+instances = 2
+code = ["/app/net-hog.js"]
+outbound = ["10.0.2.2:SINK_TCP", "10.0.2.2:SINK_UDP", "127.0.0.1:3306"]
+outbound_conns_to = ["127.0.0.1:3306=3"]
+env = ["SINK_HOST=10.0.2.2", "SINK_TCP=SINK_TCP", "SINK_UDP=SINK_UDP"]
+outbound_kib_s = 1024
+response_kib_s = 512
+outbound_conns = 5
+outbound_conns_min = 30
+
+# Вместо общей базы: 8 мест на всех.
+[program.base]
+command = ["/bin/bun", "/app/net-base.js"]
+profile = "bun"
+listen = ["3306"]
+code = ["/app/net-base.js"]

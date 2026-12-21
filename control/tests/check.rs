@@ -1,0 +1,399 @@
+//! Проверка контура на случайных операциях (то же, что цель фаззера) и
+//! поведение предела и автомата на примерах.
+//! `CONTROL_CASES=1000000 cargo test -p wsos-control --release` — долгий прогон.
+
+use std::panic;
+use wsos_control::{
+    Admit, BreakerConfig, BreakerState, Config, Controller, Gradient, LimitConfig, Outcome, Reason,
+    Wait, isqrt,
+};
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[test]
+fn random_operations() {
+    let cases: u64 = std::env::var("CONTROL_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000);
+    let seed0: u64 = std::env::var("CONTROL_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    for case in 0..cases {
+        let mut s = seed0.wrapping_mul(1_000_003).wrapping_add(case);
+        let len = (splitmix(&mut s) % 400) as usize;
+        let data: Vec<u8> = (0..len).map(|_| splitmix(&mut s) as u8).collect();
+        if panic::catch_unwind(|| wsos_control::check::run(&data)).is_err() {
+            panic!("case {case} (CONTROL_SEED={seed0}) failed, input: {data:?}");
+        }
+    }
+}
+
+#[test]
+fn isqrt_values() {
+    for n in 0..10_000u64 {
+        let r = isqrt(n);
+        assert!(r * r <= n && (r + 1) * (r + 1) > n, "isqrt({n}) = {r}");
+    }
+}
+
+#[test]
+fn gradient_grows_while_latency_is_flat_and_shrinks_when_it_rises() {
+    // 200 запросов/с: отсчёт каждые 5 мс.
+    let mut t = 0;
+    let mut g = Gradient::new(LimitConfig {
+        initial: 8,
+        ..LimitConfig::DEFAULT
+    });
+    for _ in 0..500 {
+        let l = g.limit();
+        t += 5_000;
+        g.on_sample(10_000, l, t);
+    }
+    let grown = g.limit();
+    assert!(grown > 8, "limit did not grow: {grown}");
+    // Задержка выросла вчетверо и держится 30 с (как перегрузка процессора
+    // в замере на сервере): предел падает и не дорастает обратно — долгая
+    // средняя помнит задержку без перегрузки.
+    for _ in 0..6000 {
+        let l = g.limit();
+        t += 5_000;
+        g.on_sample(40_000, l, t);
+    }
+    assert!(
+        g.limit() <= grown / 2,
+        "limit did not shrink under sustained overload: {} vs {grown}",
+        g.limit()
+    );
+    // Процессор простаивает — рост задержки предел не уменьшает.
+    let mut slow = Gradient::new(LimitConfig {
+        initial: 8,
+        ..LimitConfig::DEFAULT
+    });
+    slow.set_cpu_idle(90);
+    let mut t = 0;
+    for _ in 0..200 {
+        let l = slow.limit();
+        t += 5_000;
+        slow.on_sample(10_000, l, t);
+    }
+    let before = slow.limit();
+    for _ in 0..200 {
+        let l = slow.limit();
+        t += 5_000;
+        slow.on_sample(400_000, l, t);
+    }
+    assert!(
+        slow.limit() >= before,
+        "idle CPU: limit shrank {} -> {}",
+        before,
+        slow.limit()
+    );
+    // Мало запросов в работе — предел не растёт.
+    let mut idle = Gradient::new(LimitConfig {
+        initial: 8,
+        ..LimitConfig::DEFAULT
+    });
+    for i in 0..500 {
+        idle.on_sample(10_000, 1, i * 5_000);
+    }
+    assert_eq!(idle.limit(), 8);
+    // Потеря — множитель 0,9, но не ниже min.
+    let mut d = Gradient::new(LimitConfig {
+        initial: 100,
+        ..LimitConfig::DEFAULT
+    });
+    d.on_drop();
+    assert_eq!(d.limit(), 90);
+    for _ in 0..100 {
+        d.on_drop();
+    }
+    assert_eq!(d.limit(), LimitConfig::DEFAULT.min);
+}
+
+fn cfg(limit: u32) -> Config {
+    Config {
+        limit: LimitConfig {
+            min: limit,
+            max: limit,
+            initial: limit,
+            ..LimitConfig::DEFAULT
+        },
+        queue_len: 4,
+        queue_wait_us: 1000,
+        min_share: 1,
+        share_queue: true,
+        breaker: BreakerConfig {
+            failures: 3,
+            open_min_us: 500,
+            open_max_us: 2000,
+        },
+    }
+}
+
+#[test]
+fn no_limits_without_pressure() {
+    // Один адрес (офис за NAT) берёт весь предел, пока других нет.
+    let mut c: Controller<u8> = Controller::new(cfg(8));
+    for _ in 0..8 {
+        assert!(matches!(c.admit(1, 0), Admit::Go(_)));
+    }
+}
+
+#[test]
+fn fair_share_under_pressure() {
+    let mut c: Controller<u8> = Controller::new(cfg(4));
+    for _ in 0..4 {
+        assert!(matches!(c.admit(1, 0), Admit::Go(_)));
+    }
+    // Предел занят адресом 1, других нет: его запрос встаёт в очередь (доли нет).
+    assert!(matches!(c.admit(1, 0), Admit::Queued(_)));
+    // Пришёл адрес 2: он в очередь, а новые запросы адреса 1 — сверх доли.
+    assert!(matches!(c.admit(2, 0), Admit::Queued(_)));
+    assert_eq!(
+        c.admit(1, 0),
+        Admit::Reject {
+            reason: Reason::Share,
+            retry_after_s: 1
+        }
+    );
+}
+
+#[test]
+fn share_counts_the_queue() {
+    // Предел 4, очередь 4, два адреса: доля ⌈8 / 2⌉ = 4. Каждый держит по
+    // 4 запроса (2 в работе и 2 в очереди) без отказов — по прежнему
+    // правилу (⌈4 / 2⌉ = 2) вторая пара получила бы 503 при свободной очереди.
+    let mut c: Controller<u8> = Controller::new(cfg(4));
+    for _ in 0..4 {
+        for a in [1, 2] {
+            assert!(matches!(c.admit(a, 0), Admit::Go(_) | Admit::Queued(_)));
+        }
+    }
+    assert_eq!((c.inflight(), c.queued()), (4, 4));
+    assert_eq!(
+        c.admit(1, 0),
+        Admit::Reject {
+            reason: Reason::Share,
+            retry_after_s: 1
+        }
+    );
+}
+
+#[test]
+fn full_queue_displaces_the_heaviest_address() {
+    let mut c: Controller<u8> = Controller::new(Config {
+        min_share: 100,
+        queue_len: 2,
+        ..cfg(1)
+    });
+    let Admit::Go(_) = c.admit(1, 0) else {
+        panic!()
+    };
+    let Admit::Queued(_) = c.admit(1, 0) else {
+        panic!()
+    };
+    let Admit::Queued(newest) = c.admit(1, 0) else {
+        panic!()
+    };
+    // Очередь полна адресом 1 (3 запроса), адрес 2 без запросов: снят новейший у 1.
+    let Admit::Queued(_) = c.admit(2, 0) else {
+        panic!()
+    };
+    assert_eq!(c.take_woken(), vec![newest]);
+    assert_eq!(c.poll(newest, 0), Wait::Expired);
+}
+
+#[test]
+fn queue_prefers_less_loaded_address_and_expires() {
+    let mut c: Controller<u8> = Controller::new(Config {
+        min_share: 8,
+        ..cfg(2)
+    });
+    let Admit::Go(a) = c.admit(1, 0) else {
+        panic!()
+    };
+    let Admit::Go(_) = c.admit(2, 0) else {
+        panic!()
+    };
+    let Admit::Queued(q1) = c.admit(1, 0) else {
+        panic!()
+    };
+    let Admit::Queued(q3) = c.admit(3, 0) else {
+        panic!()
+    };
+    c.finish(a, 10, Outcome::Ok { rtt_us: 100 });
+    // У адреса 3 в работе ничего, у адреса 1 освободилось одно: равенство — давний (q1).
+    assert_eq!(c.poll(q1, 10), Wait::Go);
+    assert_eq!(c.poll(q3, 10), Wait::Pending);
+    assert_eq!(c.poll(q3, 2000), Wait::Expired);
+}
+
+#[test]
+fn breaker_opens_and_probes() {
+    let mut c: Controller<u8> = Controller::new(cfg(4));
+    for who in [1, 2, 1] {
+        let Admit::Go(t) = c.admit(who, 0) else {
+            panic!()
+        };
+        c.finish(t, 0, Outcome::Failed);
+    }
+    assert!(matches!(c.breaker(), BreakerState::Open { .. }));
+    assert!(matches!(
+        c.admit(2, 100),
+        Admit::Reject {
+            reason: Reason::Breaker,
+            ..
+        }
+    ));
+    let Admit::Go(probe) = c.admit(2, 600) else {
+        panic!("no probe")
+    };
+    assert!(matches!(
+        c.admit(3, 600),
+        Admit::Reject {
+            reason: Reason::Breaker,
+            ..
+        }
+    ));
+    c.finish(probe, 700, Outcome::Ok { rtt_us: 100 });
+    assert!(matches!(c.breaker(), BreakerState::Closed { .. }));
+}
+
+#[test]
+fn breaker_ignores_errors_from_one_address() {
+    // С9: один адрес своими ошибками не закрывает апстрим для остальных.
+    let mut c: Controller<u8> = Controller::new(cfg(4));
+    for _ in 0..10 {
+        let Admit::Go(t) = c.admit(1, 0) else {
+            panic!()
+        };
+        c.finish(t, 0, Outcome::Failed);
+    }
+    assert!(
+        matches!(c.breaker(), BreakerState::Closed { .. }),
+        "{:?}",
+        c.breaker()
+    );
+    // Первая же ошибка другого адреса подтверждает серию.
+    let Admit::Go(t) = c.admit(2, 0) else {
+        panic!()
+    };
+    c.finish(t, 0, Outcome::Failed);
+    assert!(
+        matches!(c.breaker(), BreakerState::Open { .. }),
+        "{:?}",
+        c.breaker()
+    );
+}
+
+/// Автомат открыт тремя ошибками в момент 0 (пауза 500 мкс), при этом
+/// запрос `old` пущен до открытия и ещё в работе.
+fn opened_with_old_request() -> (Controller<u8>, wsos_control::Ticket) {
+    let mut c: Controller<u8> = Controller::new(cfg(8));
+    let Admit::Go(old) = c.admit(9, 0) else {
+        panic!()
+    };
+    for who in [1, 2, 1] {
+        let Admit::Go(t) = c.admit(who, 0) else {
+            panic!()
+        };
+        c.finish(t, 0, Outcome::Failed);
+    }
+    assert!(matches!(c.breaker(), BreakerState::Open { until: 500, .. }));
+    (c, old)
+}
+
+const LATE: [Outcome; 2] = [Outcome::Ok { rtt_us: 100 }, Outcome::Failed];
+
+#[test]
+fn opening_refuses_the_queue_and_lets_the_probe_start() {
+    let mut c: Controller<u8> = Controller::new(cfg(4));
+    let running: Vec<_> = (1..=4)
+        .map(|a| match c.admit(a, 0) {
+            Admit::Go(t) => t,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let queued: Vec<_> = (5..=7)
+        .map(|a| match c.admit(a, 0) {
+            Admit::Queued(t) => t,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    // Первые ошибки освобождают места двум ждущим, третья открывает автомат.
+    for &t in &running[..3] {
+        c.finish(t, 10, Outcome::Failed);
+    }
+    assert!(matches!(c.breaker(), BreakerState::Open { .. }));
+    assert_eq!(c.queued(), 0);
+    let last = *queued.last().unwrap();
+    assert!(c.take_woken().contains(&last));
+    // Освободившиеся места до конца паузы никому не достаются.
+    c.finish(running[3], 20, Outcome::Ignore);
+    assert_eq!(c.poll(last, 20), Wait::Refused { retry_after_s: 1 });
+    assert_eq!(c.poll(last, 20), Wait::Expired);
+    // Очереди нет — после паузы проба идёт сразу.
+    assert!(matches!(c.admit(8, 600), Admit::Go(_)));
+}
+
+#[test]
+fn late_results_do_not_move_an_open_breaker() {
+    for late in LATE {
+        let (mut c, old) = opened_with_old_request();
+        let before = c.breaker();
+        c.finish(old, 100, late);
+        assert_eq!(c.breaker(), before, "{late:?}");
+    }
+}
+
+#[test]
+fn only_the_probe_decides_recovery() {
+    for late in LATE {
+        let (mut c, old) = opened_with_old_request();
+        let Admit::Go(probe) = c.admit(3, 600) else {
+            panic!("no probe")
+        };
+        let before = c.breaker();
+        c.finish(old, 650, late);
+        assert_eq!(c.breaker(), before, "{late:?}");
+        assert!(matches!(c.admit(4, 660), Admit::Reject { .. }));
+        c.finish(probe, 700, Outcome::Ok { rtt_us: 100 });
+        assert_eq!(c.breaker(), BreakerState::Closed { failures: 0 });
+    }
+}
+
+#[test]
+fn late_failure_after_recovery_is_not_counted() {
+    let (mut c, old) = opened_with_old_request();
+    let Admit::Go(probe) = c.admit(3, 600) else {
+        panic!("no probe")
+    };
+    c.finish(probe, 700, Outcome::Ok { rtt_us: 100 });
+    c.finish(old, 800, Outcome::Failed);
+    assert_eq!(c.breaker(), BreakerState::Closed { failures: 0 });
+}
+
+#[test]
+fn shorter_wait_wakes_the_queue() {
+    let mut c: Controller<u8> = Controller::new(cfg(1));
+    let Admit::Go(_) = c.admit(1, 0) else {
+        panic!()
+    };
+    let Admit::Queued(q) = c.admit(2, 0) else {
+        panic!()
+    };
+    c.set_queue_wait_us(2000);
+    assert!(c.take_woken().is_empty(), "a longer wait needs no wakeup");
+    c.set_queue_wait_us(300);
+    assert_eq!(c.take_woken(), vec![q]);
+    assert_eq!(c.next_expiry(), Some(300));
+    assert_eq!(c.poll(q, 301), Wait::Expired);
+}

@@ -1,0 +1,14 @@
+# Экземпляр приложения Bun на стенде этапа 11а: bench@load-3001,
+# bench@shop-4001 (приложение и порт — из имени экземпляра).
+[Unit]
+Description=Bun %i (WS-OS bench)
+After=network.target
+
+[Service]
+ExecStart=/opt/bench/run.sh %i
+User=www-data
+LimitNOFILE=65536
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

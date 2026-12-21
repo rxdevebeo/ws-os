@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Готовность отдельно от живости (kernel/src/readiness.rs, PLAN этап 18) в
+# QEMU: app — два экземпляра, health = "/live", ready = "/ready" (общую
+# базу изображает файл в /data: в нём — до какого времени она недоступна).
+#   - один экземпляр не готов: запросы идут второму, ошибок нет;
+#   - база недоступна минуту: ни одного перезапуска, быстрый 503 с
+#     Retry-After, причина в ps и /.wsos/healthz; база вернулась — ответы
+#     восстанавливаются сами, процессы те же;
+#   - завис один процесс (/live молчит): заменён только он;
+#   - deploy --live выпуска, где /ready — 404: подмена отменена, работает
+#     прежняя версия; исправный выпуск подменяется.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
+[[ -x $BUN ]] || { echo "skip readiness: нет $BUN"; exit 0; }
+rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+source tools/env.sh
+export HOST_PORT=${HOST_PORT:-18780} WSOS_RESTART=1
+source tools/qemu-server.sh
+
+work=out/test-readiness
+keys=$work/ssh
+secrets=$work/secrets
+rm -rf "$work"
+mkdir -p "$keys" "$secrets/release" "$secrets/audit"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
+cp "$keys/client.pub" "$keys/authorized_keys"
+export WSOS_SSH_DIR=$keys
+python3 -c 'import secrets; print(secrets.token_hex(32))' >"$secrets/audit/key"
+ssh-keygen -q -t ed25519 -N "" -C release -f "$work/release"
+cp "$work/release.pub" "$secrets/release/ed25519.pub"
+truncate -s 160M "$work/data.img"
+truncate -s 400M "$work/releases.img"
+
+app() { # app ВЕРСИЯ → каталог
+    local d=$work/app-$1
+    mkdir -p "$d"
+    cat >"$d/ready.js" <<EOF
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const VERSION = "$1";
+const DB = "/data/db-down-until";
+const dbDown = () => existsSync(DB) && Date.now() < Number(readFileSync(DB, "utf8"));
+const port = Number(process.env.PORT);
+let downUntil = 0;
+let mute = false;
+Bun.serve({
+  port,
+  async fetch(req) {
+    const u = new URL(req.url);
+    const down = Date.now() < downUntil;
+    if (u.pathname === "/down") {
+      downUntil = Date.now() + Number(u.searchParams.get("ms"));
+      return new Response("down " + process.pid);
+    }
+    if (u.pathname === "/db-down") {
+      writeFileSync(DB, String(Date.now() + Number(u.searchParams.get("ms"))));
+      return new Response("ok");
+    }
+    if (u.pathname === "/live") {
+      if (mute) await new Promise(() => {});
+      return new Response("alive");
+    }
+    if (u.pathname === "/ready" && VERSION !== "broken") {
+      if (down) return new Response("sick", { status: 503 });
+      return dbDown() ? new Response("no database", { status: 503 }) : new Response("ready");
+    }
+    if (u.pathname === "/ready") return new Response("no such page", { status: 404 });
+    if (u.pathname === "/mute") mute = true;
+    return new Response(VERSION + " " + process.pid);
+  },
+});
+console.log("app listening: " + VERSION);
+EOF
+    echo "$d"
+}
+cat >"$work/m.toml" <<'EOF'
+volume = true
+audit = true
+
+[program.app]
+command = ["/bin/bun", "/app/ready.js"]
+profile = "bun"
+port = 3000
+instances = 2
+health = "/live"
+ready = "/ready"
+EOF
+{ read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$(app v1)")
+export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=600 APP_PORT=3000 \
+    DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+app_url=http://127.0.0.1:$((HOST_PORT + 2))
+console() {
+    timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
+}
+deploy() {
+    WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_INSECURE=1 WSOS_RELEASE_KEY=$work/release \
+        tools/wsos deploy wsos@127.0.0.1 --untested --manifest "$work/m.toml" --base "$base" --app "$(app "$1")" --live 2>&1
+}
+value() { console metrics | awk -v n="$1" '$1 == n { print $2 }'; }
+get() { curl -sf --max-time 10 "$app_url$1"; }
+code() { curl -s -o /dev/null --max-time 10 -w '%{http_code}' "$app_url$1" || true; }
+pids() { for _ in {1..12}; do get / || echo none; echo; done | awk 'NF { print $NF }' | sort -u | tr '\n' ' '; }
+# until СЕКУНД КОМАНДА... — ждать успеха команды
+until_ok() {
+    local end=$((SECONDS + $1))
+    shift
+    while ((SECONDS < end)); do
+        "$@" && return 0
+        sleep 1
+    done
+    return 1
+}
+both() { [[ $(pids | wc -w) == 2 && $(pids) != *none* ]]; }
+is() { [[ $(code "$2") == "$1" ]]; }
+
+start_server readiness
+until_ok 300 both || fail "нет двух экземпляров: $(pids)"
+first=$(pids)
+restarts=$(value user_restarts)
+echo "ok   два экземпляра готовы: $first"
+
+one=$(get '/down?ms=25000' | awk '{ print $2 }')
+until_ok 25 eval '[[ $(value user_not_ready) == 1 ]]' || fail "экземпляр $one не выведен: $(console ps)"
+for _ in {1..20}; do
+    out=$(get /) || fail "ошибка, хотя второй экземпляр готов"
+    [[ ${out#* } != "$one" ]] || fail "запрос пришёл не готовому экземпляру $one"
+done
+until_ok 60 both || fail "экземпляр не вернулся в выбор"
+[[ $(pids) == "$first" ]] || fail "процессы сменились: $first → $(pids)"
+echo "ok   один не готов: запросы у второго, потом оба снова в выборе"
+
+get '/db-down?ms=60000' >/dev/null || fail "/db-down"
+until_ok 30 is 503 / || fail "без базы ответ не 503"
+head=$(curl -s -D - -o /dev/null --max-time 10 -w 'time %{time_total}\n' "$app_url/")
+grep -qi '^retry-after: 5' <<<"$head" || fail "503 без Retry-After: $head"
+awk '$1 == "time" && $2 > 1 { exit 1 }' <<<"$head" || fail "503 не быстрый: $head"
+console ps | grep -q 'app:3000.*not ready: ready /ready: HTTP 503' || fail "ps без причины: $(console ps)"
+console boot | grep -q 'app: no instance is ready' || fail "boot без причины: $(console boot)"
+is 503 /.wsos/healthz || fail "/.wsos/healthz: $(code /.wsos/healthz)"
+for _ in {1..7}; do
+    sleep 5
+    [[ $(value user_restarts) == "$restarts" ]] || fail "перезапуск без базы"
+done
+until_ok 60 is 200 / || fail "после возврата базы ответы не восстановились"
+until_ok 30 both || fail "не оба экземпляра вернулись"
+[[ $(pids) == "$first" && $(value user_restarts) == "$restarts" ]] || fail "процессы сменились: $first → $(pids)"
+[[ $(value user_health_restarts) == 0 ]] || fail "user_health_restarts $(value user_health_restarts)"
+echo "ok   база недоступна минуту: быстрый 503, ноль перезапусков, восстановилось само"
+
+hung=$(get /mute | awk '{ print $2 }')
+until_ok 90 eval '[[ $(value user_health_restarts) == 1 ]]' || fail "зависший не перезапущен"
+until_ok 60 both || fail "замена не отвечает"
+now=$(pids)
+[[ " $now" != *" $hung "* ]] || fail "завис $hung, но он ещё отвечает: $now"
+for p in $first; do
+    [[ $p == "$hung" || " $now" == *" $p "* ]] || fail "перезапущен и исправный $p: $now"
+done
+echo "ok   завис $hung: заменён только он ($first→ $now)"
+
+out=$(deploy broken) && fail "выпуск с 404 на /ready подменён: $out"
+grep -q 'not ready: app: ready /ready: HTTP 404' <<<"$out" || fail "причина отказа: $out"
+[[ $(get /) == v1* && $(pids) == "$now" ]] || fail "после отказа: $(get /), $(pids)"
+echo "ok   выпуск с 404 на пути готовности: подмена отменена, прежний работает"
+out=$(deploy v2) || fail "v2: $out"
+[[ $(get /) == v2* ]] || fail "после подмены: $(get / || true)"
+echo "ok   исправный выпуск подменён"
+grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+true

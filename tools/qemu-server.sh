@@ -1,0 +1,70 @@
+# Запуск ядра с HTTP-сервером в QEMU для автотестов. Подключается через `source`.
+# После start_server доступны $url, $log и $qemu; QEMU останавливается при выходе.
+# qmp КОМАНДА [JSON] — монитор QEMU (tools/qmp.py): отказы снаружи —
+# system_reset, quit, stop/cont, set_link.
+#   QEMU_WRAP  команда, которая запускает QEMU (tools/vcpu-stop.py run СОКЕТ)
+#   HOST_PORT  порт на хосте (по умолчанию 18080, чтобы не мешать ручному запуску);
+#              QMP — HOST_PORT+4
+
+export HOST_PORT=${HOST_PORT:-18080}
+# Тесты ждут завершения программы: перезапуск после падения выключен,
+# кроме тех, что проверяют его сами (WSOS_RESTART=1).
+export WSOS_RESTART=${WSOS_RESTART:-0}
+TIMEOUT=${TIMEOUT:-120}
+url=http://127.0.0.1:$HOST_PORT
+
+fail() {
+    echo "FAIL $test_name: $*, лог: $log"
+    exit 1
+}
+
+# start_server <имя теста> [готовый образ]
+start_server() {
+    test_name=$1
+    local img=${2:-out/test-$test_name.img}
+    log=out/test-$test_name.log
+    # Тесты под NAT QEMU читают /metrics по HTTP: тестовая сборка и при
+    # PROFILE=release, если тест не задал иное.
+    if [[ -z ${2:-} ]]; then
+        WSOS_TEST_ROUTES=${WSOS_TEST_ROUTES:-1} WSOS_TRUST_GATEWAY=${WSOS_TRUST_GATEWAY:-1} \
+            OUT=$img tools/build.sh >/dev/null || fail "сборка образа не удалась"
+    fi
+    # cpu_reset: при сбросе (тройная ошибка, -no-reboot) QEMU пишет регистры
+    # процессора — так видно, где ядро упало, если оно не успело ничего сказать.
+    rm -f "$log.reset"
+    QMP_PORT=$((HOST_PORT + 4)) IMG=$img ${QEMU_WRAP:-} tools/qemu.sh -d cpu_reset -D "$log.reset" </dev/null >"$log" 2>&1 &
+    qemu=$!
+    # stop_tpm (tools/swtpm.sh) — иначе swtpm упавшего теста работал бы дальше.
+    trap 'sleep 0.5; kill $qemu 2>/dev/null || true; ! declare -F stop_tpm >/dev/null || stop_tpm' EXIT
+
+    for ((i = 0; i < TIMEOUT; i++)); do
+        grep -q "${WSOS_READY_LOG:-http: listening}" "$log" && return 0
+        # Предупреждение о сбое прошлой загрузки (отчёт на томе, этап 16) —
+        # не ошибка этой.
+        # WSOS_EXPECT_PANIC — ядро и должно упасть: ждём строку WSOS_READY_LOG.
+        # WSOS_EXPECT_ERROR — образец строки ERROR, которая в этой загрузке и должна быть.
+        [[ -n ${WSOS_EXPECT_PANIC:-} ]] ||
+            ! grep -v "the previous boot ended with a kernel failure" "$log" | grep -v -e "${WSOS_EXPECT_ERROR:-^\$}" | grep -q "ERROR\|EXCEPTION\|panic" || fail "ядро сообщило об ошибке"
+        kill -0 $qemu 2>/dev/null || fail "QEMU завершился$([[ -s $log.reset ]] && echo "; регистры при сбросе: $log.reset")"
+        sleep 1
+    done
+    fail "сервер не запустился за $TIMEOUT с"
+}
+
+# metric <имя> — значение счётчика из /metrics
+metric() {
+    curl --silent --fail --max-time 5 "$url/metrics" | awk -v name="$1" '$1 == name { print $2 }'
+}
+
+# Страницы и потоки программ — без процесса HTTP входной точки: он живёт всегда.
+program_pages() { echo $(($(metric user_pages) - $(metric gw_http_pages))); }
+program_threads() {
+    local n=0
+    [[ $(metric gw_http_pages) == 0 ]] || n=1
+    echo $(($(metric user_threads) - n))
+}
+
+# qmp КОМАНДА [JSON-аргументы] — команда монитору QEMU этого теста
+qmp() {
+    tools/qmp.py "127.0.0.1:$((HOST_PORT + 4))" "$@"
+}

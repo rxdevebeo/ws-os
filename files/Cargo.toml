@@ -1,0 +1,9 @@
+[package]
+name = "wsos-files"
+description = "Хранилище файлов WS-OS `/files` (этап 17): файл пишется один раз и дальше только читается, каталог — журнал изменений, два суперблока. Собирается и для ядра, и на хосте (тесты со сбоем на каждой записи, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wsos-store = { path = "../store" }

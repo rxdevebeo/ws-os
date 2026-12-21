@@ -1,0 +1,57 @@
+# Настоящее приложение на Python (этап 12): Healthchecks v5.1
+# (github.com/healthchecks/healthchecks) — сервис наблюдения за cron-задачами
+# на Django с SQLite. В Docker проекта (docker/run.sh) один контейнер держит
+# четыре процесса: migrate, sendalerts, sendreports и gunicorn с воркерами.
+# Здесь каждый — свой процесс манифеста: migrate — задание до веба,
+# sendalerts и sendreports — программы, веб — Django через ASGI
+# (wsos_asgi.py) на uvicorn в одном процессе. Статика и сжатие (collectstatic,
+# compress) — при сборке, tools/py-realapps.sh. SECRET_KEY в открытую — только
+# для теста: на сервере — secrets и secret_env. Проверка —
+# tools/test-python-apps.sh. PYTHONUNBUFFERED — как в образе Docker проекта:
+# без него вывод команд (sendalerts) копится в буфере и в лог не попадает.
+
+volume = true
+
+[job.migrate]
+command = ["/usr/bin/python3.12", "/app/manage.py", "migrate", "-v", "0"]
+profile = "python"
+file_locks = true
+before = "web"
+timeout_s = 900
+env = ["PYTHONUNBUFFERED=1", "DEBUG=False", "SECRET_KEY=wsos-test-only", "DB_NAME=/data/hc.sqlite", "SITE_ROOT=http://127.0.0.1:18082"]
+
+[program.web]
+command = ["/usr/bin/python3.12", "/app/serve.py", "wsos_asgi:application", "asyncio", "h11"]
+profile = "python"
+file_locks = true
+port = 3000
+memory_mib = 256
+seal = true
+env = ["PYTHONUNBUFFERED=1", "APP_DIR=/app", "LOG_LEVEL=warning", "DEBUG=False", "SECRET_KEY=wsos-test-only", "DB_NAME=/data/hc.sqlite", "SITE_ROOT=http://127.0.0.1:18082"]
+
+# Пользователь и проект с известным ключом API — только для теста.
+[job.seed]
+command = ["/usr/bin/python3.12", "/app/wsos_seed.py"]
+profile = "python"
+file_locks = true
+after = ["web"]
+before = "alerts"
+env = ["PYTHONUNBUFFERED=1", "DEBUG=False", "SECRET_KEY=wsos-test-only", "DB_NAME=/data/hc.sqlite", "SITE_ROOT=http://127.0.0.1:18082", "HC_TEST_API_KEY=wsos-test-api-key-0123456789abcd"]
+
+[program.alerts]
+data = "web"
+command = ["/usr/bin/python3.12", "/app/manage.py", "sendalerts", "--skip-checks"]
+profile = "python"
+after = ["web"]                   # после миграции (задание before web)
+file_locks = true
+memory_mib = 256
+env = ["PYTHONUNBUFFERED=1", "DEBUG=False", "SECRET_KEY=wsos-test-only", "DB_NAME=/data/hc.sqlite", "SITE_ROOT=http://127.0.0.1:18082"]
+
+[program.reports]
+data = "web"
+command = ["/usr/bin/python3.12", "/app/manage.py", "sendreports", "--loop", "--skip-checks"]
+profile = "python"
+after = ["web"]                   # после миграции (задание before web)
+file_locks = true
+memory_mib = 256
+env = ["PYTHONUNBUFFERED=1", "DEBUG=False", "SECRET_KEY=wsos-test-only", "DB_NAME=/data/hc.sqlite", "SITE_ROOT=http://127.0.0.1:18082"]

@@ -1,0 +1,39 @@
+# Общая база и захваченная программа (tools/test-mariadb.sh):
+# MariaDB, магазин shop и захваченная программа hog со своим пользователем.
+# У hog право на порт базы есть; сверх 10 соединений отказывает ядро, сверх
+# 8 — база (MAX_USER_CONNECTIONS).
+
+volume = true
+
+[job.seed]
+data = "mariadb"
+command = ["/bin/bun", "/app/mariadb-seed.js"]
+profile = "bun"
+before = "mariadb"
+
+[program.mariadb]
+command = ["/bin/mariadbd", "--defaults-file=/app/my.cnf", "--basedir=/", "--lc-messages-dir=/share", "--character-sets-dir=/share/charsets", "--datadir=/data/mysql", "--tmpdir=/tmp", "--port=3306", "--user=root", "--pid-file=/tmp/mariadbd.pid"]
+profile = "mariadb"
+file_locks = true
+listen = ["3306"]
+memory_mib = 768
+threads = 128
+restart = true
+
+[program.shop]
+command = ["/bin/bun", "/app/mariadb-shop.js"]
+profile = "bun"
+port = 3000
+outbound = ["127.0.0.1:3306"]
+outbound_conns_to = ["127.0.0.1:3306=8"]
+env = ["DB_USER=shop"]
+after = ["mariadb"]
+
+[program.hog]
+command = ["/bin/bun", "/app/mariadb-hog.js"]
+profile = "bun"
+port = 3100
+outbound = ["127.0.0.1:3306"]
+outbound_conns_to = ["127.0.0.1:3306=10"]
+env = ["DB_USER=hog"]
+after = ["mariadb"]

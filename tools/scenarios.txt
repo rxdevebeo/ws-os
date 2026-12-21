@@ -1,0 +1,104 @@
+# WS-OS failure scenarios for `wsos dev test --wsos` (stage 19).
+# Each one is a ready QEMU test (tools/test-*.sh): precondition, fault,
+# expectation; exit code 0 means it passed.
+#
+# Line: NAME SETS BLOCK FINDINGS COMMAND [ARGS...]
+#   SETS      quick — also in --quick (minutes); full — only in the full run
+#             (before a WS-OS release); comma-separated — red: written before
+#             the fix and expected to fail (passed — drop red)
+#   BLOCK     data (data survives the machine), cause (the cause of a failure
+#             is visible), partial (a partial failure does not become
+#             downtime), or "-"
+#   FINDINGS  comma-separated, or "-". IDs of failure findings written in
+#             Latin letters: R = О (releases, boot), P = П (programs),
+#             N = С (network), S = Х (storage), K = Я (kernel),
+#             O = В (time, certificates, operations); T = Т (timeouts). R4 is О4, S2 is Х2.
+#   COMMAND   from the repository root
+# `--only WORD` selects by name, block or finding.
+
+# data: data survives the machine
+power         full   data     -          tools/test-power.sh
+backup        full   data     -          tools/test-backup.sh
+volume        full   data     S2,S3      tools/test-volume.sh
+volume-grow   full   data     -          tools/test-volume-grow.sh
+volume-trim   full   data     -          tools/test-volume-trim.sh
+volume-snap   full   data     -          tools/test-volume-snapshot.sh
+machine-faults full  data     -          tools/test-machine-faults.sh
+trace         full   cause    -          tools/test-trace.sh
+pressure      full   cause    -          tools/test-pressure.sh
+format        full   data     R9         tools/test-format.sh
+nvme          full   -        -          tools/test-nvme.sh
+nvme-polling  full   -        -          tools/test-nvme.sh --polling
+nvme-irq      full   -        -          tools/test-nvme-irq.sh
+nvme-recovery full   data     -          tools/test-nvme-volume.sh --recover-shared
+early-crash   quick  data     K8         tools/test-early-crash.sh
+
+# cause: the cause of a failure is visible
+crashes       quick  cause    R4,R5      tools/test-crashes.sh
+log           quick  cause    O4         tools/test-log.sh core
+crash-report  quick  cause    -          tools/test-crash-report.sh
+crash-log     full   cause    -          tools/test-crash-log.sh
+crash-ap      full   cause    -          tools/test-crash-ap.sh
+machine-check full   cause    -          tools/test-machine-check.sh
+diag          quick  cause    -          tools/test-diag.sh
+capture       quick  cause    -          tools/test-capture.sh
+log-power     full   cause    O4         tools/test-log.sh power
+log-wrap      full   cause    O4         tools/test-log.sh wrap
+notify        full   cause    O4         tools/test-notify.sh
+clock         full   cause    O1         tools/test-clock.sh
+tables        full   cause    K1         tools/test-tables.sh
+frame-reserve full   cause    -          tools/test-frame-reserve.sh
+
+# partial: a partial failure does not become downtime
+recovery      quick  partial  R5,P15     tools/test-recovery.sh
+private-net   full   partial  -          tools/test-private-net.sh
+services      quick  partial  P10        tools/test-services.sh
+readiness     full   partial  P5         tools/test-readiness.sh
+manifest-live full   partial  -          tools/test-manifest-live.sh
+swap-memory   full   partial  -          tools/test-swap-memory.sh
+schedule      full   partial  -          tools/test-schedule.sh
+static        full   partial  -          tools/test-static.sh
+seal          quick  partial  P7         tools/test-seal.sh
+breach        full   cause    -          tools/test-breach.sh
+isolation     quick  -        -          tools/test-isolation.sh
+quota         full   -        -          tools/test-quota.sh
+revert        full   partial  -          tools/test-revert.sh
+stop          full   partial  P14        tools/test-stop.sh
+deadline      full   partial  P5         tools/test-deadline.sh
+loop-stall    full   partial  P5         tools/test-loop-stall.sh
+cpu-budget    full   partial  P12        tools/test-cpu-budget.sh
+keepalive     full   partial  T1         tools/test-keepalive.sh
+proxies       full   partial  T2,T3      tools/test-proxies.sh
+sse           full   partial  N1         tools/test-sse.sh
+release-key   full   partial  O7         tools/test-release-key.sh
+reimage       full   data     -          tools/test-reimage.sh
+kernel-rel    full   partial  -          tools/test-kernel-release.sh
+env           full   partial  -          tools/test-env.sh
+npm           full   -        -          tools/test-npm.sh
+
+# Network (tools/netlab.py lab)
+net           full   -        -          tools/test-net.sh
+user          full   -        -          tools/test-user.sh
+user-kpti     full   -        -          tools/test-user.sh --kpti
+tripwire      full   cause    -          tools/test-tripwire.sh
+secure-boot   full   -        -          tools/test-secure-boot.sh
+abi           full   -        -          tools/test-abi.sh
+abi-diff      full   -        -          tools/test-abi-diff.sh
+smp           full   -        -          tools/test-smp.sh
+tls           full   -        -          tools/test-tls.sh
+h2            full   -        -          tools/test-h2.sh
+ssh           full   -        N1         tools/test-ssh.sh
+console       full   -        -          tools/test-console.sh
+propose       full   -        -          tools/test-propose.sh
+plan          full   -        -          tools/test-plan.sh
+hardware-keys full   -        -          tools/test-hardware-keys.sh
+ssh-firstboot full   -        -          tools/test-ssh-firstboot.sh
+slowloris     full   -        N6         tools/test-slowloris.sh
+synflood      full   -        N5         tools/test-synflood.sh
+scanners      full   -        -          tools/test-scanners.sh
+dhcp          full   -        N10        tools/test-dhcp.sh
+guard         full   -        -          tools/test-guard.sh
+tpm           full   -        -          tools/test-tpm.sh
+sealing       full   partial  -          tools/test-sealing.sh
+broker        full   -        -          tools/test-broker.sh
+out           full   partial  -          tools/test-out.sh

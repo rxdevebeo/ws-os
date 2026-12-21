@@ -1,0 +1,233 @@
+//! Делёж мест терминатора между сетями клиентов: соединения потоков HTTP/2 с
+//! входной точкой и сами соединения клиентов. Чистая логика, без сокетов.
+//!
+//! Твёрдого предела на сеть мало: он либо тесен одному честному клиенту, либо
+//! несколько сетей вместе занимают всё (аудит 21 декабря 2026, Т-1). Поэтому
+//! доля сети — не больше, чем осталось свободных мест: k сетей, берущих
+//! сколько дают, получают по 1/(k+1), и столько же остаётся новым.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::time::{Duration, Instant};
+
+/// Соединений потоков HTTP/2 с входной точкой, всего и у одной сети.
+/// Дескрипторов у процесса 1024: без предела их занял бы один адрес — 32
+/// соединения по 48 потоков, — и терминатор не принял бы никого (аудит
+/// 2026-12-20). Лишний поток — `REFUSED_STREAM`: клиент повторит.
+pub const MAX_H2_UPS: usize = 640;
+pub const MAX_H2_UPS_PER_IP: usize = 256;
+
+/// Молчит дольше — при полной таблице место можно отдать: соединение HTTP/2
+/// без потоков (клиент откроет новое) и любое другое (там может идти
+/// длинный запрос).
+const IDLE_H2: Duration = Duration::from_secs(5);
+const IDLE_ANY: Duration = Duration::from_secs(30);
+
+fn v6_net(a: Ipv6Addr, prefix: u32) -> IpAddr {
+    Ipv6Addr::from_bits(a.to_bits() >> (128 - prefix) << (128 - prefix)).into()
+}
+
+/// Кого считают пределы на адрес: адрес IPv4 или сеть /64 адреса IPv6 —
+/// внутри своей /64 клиент меняет адрес сколько угодно.
+pub fn client_net(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(a) => v6_net(a, 64),
+    }
+}
+
+/// Одному клиенту провайдер выдаёт и /56, и /48 — от 256 сетей /64. Их сумма
+/// делит места как один клиент, а твёрдый предел у неё шире, чем у /64: в
+/// одной /48 бывают и разные клиенты мобильного оператора.
+pub fn wide_net(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(a) => v6_net(a, 48),
+    }
+}
+
+/// Соединения потоков HTTP/2: токен → соединение клиента и его адрес.
+#[derive(Debug, Default)]
+pub struct Owners {
+    by_token: HashMap<usize, (usize, IpAddr)>,
+    /// Занято сетями, по /64 и по /48 (у IPv4 это один ключ).
+    by_net: HashMap<IpAddr, usize>,
+    by_wide: HashMap<IpAddr, usize>,
+}
+
+fn count(map: &mut HashMap<IpAddr, usize>, net: IpAddr, up: bool) {
+    let n = map.entry(net).or_insert(0);
+    *n = if up { *n + 1 } else { n.saturating_sub(1) };
+    if *n == 0 {
+        map.remove(&net);
+    }
+}
+
+impl Owners {
+    /// Нет места ещё одному соединению клиента `ip`.
+    pub fn full(&self, ip: IpAddr) -> bool {
+        let free = MAX_H2_UPS.saturating_sub(self.by_token.len());
+        let held = |map: &HashMap<IpAddr, usize>, net| map.get(&net).copied().unwrap_or(0);
+        held(&self.by_net, client_net(ip)) >= free.min(MAX_H2_UPS_PER_IP)
+            || held(&self.by_wide, wide_net(ip)) >= free
+    }
+
+    pub fn insert(&mut self, token: usize, conn: usize, ip: IpAddr) {
+        if self.by_token.insert(token, (conn, ip)).is_none() {
+            count(&mut self.by_net, client_net(ip), true);
+            count(&mut self.by_wide, wide_net(ip), true);
+        }
+    }
+
+    pub fn remove(&mut self, token: usize) {
+        if let Some((_, ip)) = self.by_token.remove(&token) {
+            count(&mut self.by_net, client_net(ip), false);
+            count(&mut self.by_wide, wide_net(ip), false);
+        }
+    }
+
+    pub fn get(&self, token: usize) -> Option<usize> {
+        self.by_token.get(&token).map(|&(conn, _)| conn)
+    }
+}
+
+/// Соединение клиента, как его видит вытеснение.
+#[derive(Debug, Clone, Copy)]
+pub struct Seat {
+    /// Номер растёт: меньший — старше.
+    pub id: usize,
+    pub ip: IpAddr,
+    pub handshaking: bool,
+    /// HTTP/2 без потоков.
+    pub quiet_h2: bool,
+    /// Когда по нему последний раз шли данные.
+    pub active: Instant,
+}
+
+/// Кому уступить рукопожатие, когда их бюджет исчерпан: самому давнему.
+/// Честное кончается за два времени пути, а незаконченные из шестнадцати
+/// сетей закрывали приём всем на срок рукопожатия (Т-2).
+pub fn oldest_handshake(seats: &[Seat]) -> Option<usize> {
+    seats.iter().filter(|s| s.handshaking).map(|s| s.id).min()
+}
+
+/// Кому уступить место нового клиента `ip` в полной таблице: старому
+/// соединению (рукопожатие — раньше остальных) сети, которая держит больше
+/// всех и больше нового клиента больше чем на одно; если таких нет — дольше
+/// всех молчащему: сначала HTTP/2 без потоков.
+pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant) -> Option<usize> {
+    let mut held: HashMap<IpAddr, usize> = HashMap::new();
+    for s in seats {
+        *held.entry(wide_net(s.ip)).or_insert(0) += 1;
+    }
+    let own = held.get(&wide_net(ip)).copied().unwrap_or(0);
+    if let Some((&net, _)) = held.iter().max_by_key(|(_, n)| **n).filter(|(_, n)| **n > own + 1) {
+        return seats
+            .iter()
+            .filter(|s| wide_net(s.ip) == net)
+            .min_by_key(|s| (!s.handshaking, s.id))
+            .map(|s| s.id);
+    }
+    let silent = |s: &&Seat| now.saturating_duration_since(s.active);
+    seats
+        .iter()
+        .filter(|s| !s.handshaking && silent(s) >= if s.quiet_h2 { IDLE_H2 } else { IDLE_ANY })
+        .min_by_key(|s| (!s.quiet_h2, s.active))
+        .map(|s| s.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v4(n: usize) -> IpAddr {
+        IpAddr::from([10, 0, (n >> 8) as u8, n as u8])
+    }
+
+    /// `net` — номер /64 внутри одной /48.
+    fn v6(wide: u16, net: u16) -> IpAddr {
+        IpAddr::from([0x2001, 0xdb8, wide, net, 0, 0, 0, 7])
+    }
+
+    /// Сеть берёт соединения, пока дают.
+    fn grab(o: &mut Owners, token: &mut usize, ips: &[IpAddr]) {
+        loop {
+            let before = *token;
+            for &ip in ips {
+                if !o.full(ip) {
+                    o.insert(*token, 1, ip);
+                    *token += 1;
+                }
+            }
+            if *token == before {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_networks_leave_room_for_others() {
+        for nets in [1, 2, 3, 10, 100] {
+            let (mut o, mut token) = (Owners::default(), 0);
+            let ips: Vec<IpAddr> = (0..nets).map(v4).collect();
+            grab(&mut o, &mut token, &ips);
+            assert!(token <= MAX_H2_UPS_PER_IP * nets);
+            let left = MAX_H2_UPS - token;
+            assert!(left >= MAX_H2_UPS / (nets + 1), "{nets} сетей: осталось {left}");
+            assert!(!o.full(v4(1000)));
+        }
+        // 256 сетей /64 одной /56 — один клиент.
+        let (mut o, mut token) = (Owners::default(), 0);
+        let ips: Vec<IpAddr> = (0..256).map(|n| v6(1, n)).collect();
+        grab(&mut o, &mut token, &ips);
+        assert!((MAX_H2_UPS / 2..=MAX_H2_UPS / 2 + 1).contains(&token));
+        assert!(!o.full(v6(2, 0)) && o.full(v6(1, 300)));
+    }
+
+    #[test]
+    fn owners_are_counted_and_forgotten() {
+        let mut o = Owners::default();
+        o.insert(7, 1, v6(1, 1));
+        o.insert(7, 1, v6(1, 1));
+        o.insert(8, 2, v6(1, 2));
+        assert_eq!((o.get(7), o.get(8), o.get(9)), (Some(1), Some(2), None));
+        assert_eq!((o.by_net.len(), o.by_wide.len()), (2, 1));
+        for t in [7, 7, 8] {
+            o.remove(t);
+        }
+        assert!(o.by_net.is_empty() && o.by_wide.is_empty() && o.by_token.is_empty());
+    }
+
+    #[test]
+    fn a_full_table_gives_up_the_right_connection() {
+        let now = Instant::now() + Duration::from_secs(100);
+        let seat = |id, ip, silent: u64| Seat {
+            id,
+            ip,
+            handshaking: false,
+            quiet_h2: false,
+            active: now - Duration::from_secs(silent),
+        };
+        // Сеть с тремя соединениями уступает давнее, но рукопожатие — раньше.
+        let mut seats = vec![seat(1, v4(1), 0), seat(2, v4(2), 0), seat(3, v4(2), 0), seat(4, v4(2), 0)];
+        assert_eq!(victim(&seats, v4(9), now), Some(2));
+        seats[3].handshaking = true;
+        assert_eq!(victim(&seats, v4(9), now), Some(4));
+        assert_eq!(oldest_handshake(&seats), Some(4));
+        // Самой этой сети место за счёт других не положено.
+        assert_eq!(victim(&seats, v4(2), now), None);
+        // Разные /64 одной /48 считаются вместе.
+        let seats: Vec<Seat> = (0..5).map(|n| seat(n, v6(1, n as u16), 0)).collect();
+        assert_eq!(victim(&seats, v4(9), now), Some(0));
+        // По одному на сеть: уступает молчащее, HTTP/2 без потоков — раньше.
+        let mut seats = vec![seat(1, v4(1), 0), seat(2, v4(2), 20), seat(3, v4(3), 31), seat(4, v4(4), 40)];
+        assert_eq!(victim(&seats, v4(9), now), Some(4));
+        seats[1].quiet_h2 = true;
+        assert_eq!(victim(&seats, v4(9), now), Some(2));
+        seats[1].active = now - Duration::from_secs(4);
+        seats[2].active = now;
+        seats[3].active = now;
+        assert_eq!(victim(&seats, v4(9), now), None);
+        assert_eq!(oldest_handshake(&seats), None);
+    }
+}

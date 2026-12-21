@@ -1,0 +1,25 @@
+# Манифест проверки `after` и `health` (tools/test-services.sh): db слушает
+# только для машины и запускается медленно, app ждёт его и опрашивается.
+
+[program.db]
+command = ["/bin/bun", "/app/services.js"]
+profile = "bun"
+listen = ["3100"]
+restart = true
+env = ["APP_NAME=db", "LISTEN_PORT=3100", "START_DELAY_MS=6000"]
+
+[program.app]
+command = ["/bin/bun", "/app/services.js"]
+profile = "bun"
+port = 3000
+after = ["db"]
+health = "/healthz"
+tmp_mib = 8
+env = ["APP_NAME=app"]
+
+[job.migrate]
+command = ["/bin/bun", "/app/services.js"]
+profile = "bun"
+before = "app"
+after = ["db"]
+env = ["MODE=job"]

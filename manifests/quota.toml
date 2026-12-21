@@ -1,0 +1,28 @@
+# Манифест проверки квот /data (tools/test-quota.sh): db — база с короткими
+# транзакциями, hog — сосед, который забирает место и держит диск.
+
+volume = true
+
+[program.db]
+command = ["/bin/bun", "/app/quota-db.js"]
+profile = "bun"
+file_locks = true
+port = 3000
+
+# Без data_mib и data_files: проверяются умолчания для нескольких программ.
+[program.hog]
+command = ["/bin/bun", "/app/quota-hog.js"]
+profile = "bun"
+restart = true
+outbound = ["127.0.0.1:3000"]
+env = ["QUOTA_NAME=hog"]
+
+# Своя квота у третьей области.
+[program.small]
+command = ["/bin/bun", "/app/quota-hog.js"]
+profile = "bun"
+restart = true
+outbound = ["127.0.0.1:3000"]
+env = ["QUOTA_NAME=small"]
+data_mib = 4
+data_files = 20

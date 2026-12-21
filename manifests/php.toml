@@ -1,0 +1,34 @@
+# PHP (tools/test-php.sh): самопроверка, WordPress на
+# SQLite в двух экземплярах `php -S`, предел времени на запрос, печать.
+# Предел — время процессора: под нагрузкой его 20 с идут дольше, а
+# входная точка ждёт ответа 30 с, так что предел — с запасом ниже.
+
+volume = true
+
+[program.check]
+command = ["/bin/php", "/app/check.php"]
+profile = "php"
+file_locks = true
+restart = false
+memory_mib = 320
+env = ["CHECK_DIR=/tmp", "CHECK_PORT=3101"]
+listen = ["3101"]
+outbound = ["127.0.0.1:3101", "127.0.0.1:3151"]
+
+[program.web]
+command = ["/bin/php", "-d", "max_execution_time=20", "-S", "127.0.0.1:{PORT}", "-t", "/app/wordpress", "/app/wordpress/router.php"]
+profile = "php"
+file_locks = true                 # SQLite, OPcache, сессии
+port = 3000
+instances = 2                     # один экземпляр — один запрос за раз
+health = "/healthz"
+memory_mib = 320
+seal = true
+
+[job.wp-cron]
+data = "web"
+command = ["/bin/php", "/app/wordpress/wp-cron.php"]
+profile = "php"
+file_locks = true
+memory_mib = 320
+schedule = "* * * * *"            # на сервере — раз в 5–15 минут

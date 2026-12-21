@@ -1,0 +1,11 @@
+# Манифест проверки жёсткого срока ответа (tools/test-deadline.sh, аудит F8):
+# срок 1 с, один экземпляр, предел 4 одновременных запроса к программе.
+
+gateway_deadline_ms = 1000
+gateway_limit_max = 4
+gateway_queue_wait_ms = 5000
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000

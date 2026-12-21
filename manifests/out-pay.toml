@@ -1,0 +1,29 @@
+# Манифест проверки платежей через шлюз (tools/test-broker.sh, docs/technical/EGRESS.md):
+# ключ поставщика объявлен только у out, app просит операции на
+# 127.0.0.1:7001, other права на это не имеет. Поставщик — на хосте
+# (tools/out-mock.py, из гостя — 10.0.2.2), правила пишет сам тест.
+#
+# В работе: без OUT_CA_FILE (публичные корни встроены), у outbound шлюза —
+# "dns" и "api.example.com:443".
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/out-app.js"]
+profile = "bun"
+port = 3000
+outbound = ["127.0.0.1:7001"]
+
+[program.other]
+command = ["/bin/bun", "/app/out-app.js"]
+profile = "bun"
+port = 3100
+
+[program.out]
+command = ["/bin/wsos-out", "/app/out.toml"]
+profile = "bun"
+listen = ["7001"]
+memory_mib = 64
+secrets = ["pay_key", "provider_ca"]
+env = ["OUT_CA_FILE=/run/secrets/provider_ca"]
+outbound = ["10.0.2.2:18491"]

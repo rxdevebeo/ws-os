@@ -1,0 +1,54 @@
+# Манифест проверки файлов выпуска через входную точку (п. 2,
+# tools/test-static.sh): каталог /app/public сайта отдаёт сама входная
+# точка, программе достаются /api/ и пути, для которых файла нет.
+volume = true
+audit = true
+gateway_rate_per_ip = 1000000
+gateway_burst_per_ip = 2000000
+gateway_conns_per_ip = 64
+
+[program.app]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+
+[server.site]
+server_name = ["site.test"]
+root = "/app/public"
+security_headers = true
+
+# Имена с хешем: содержимое под тем же именем не меняется.
+[location.assets]
+server = "site"
+path = "/assets/"
+expires = "max"
+add_header = ["Access-Control-Allow-Origin: *"]
+
+[location.next]
+server = "site"
+path = "/_next/static/"
+alias = "/app/.next/static/"
+expires = "30d"
+
+[location.api]
+server = "site"
+path = "/api/"
+proxy_pass = "app"
+
+[location.private]
+server = "site"
+path = "/private/"
+deny = ["0.0.0.0/0"]
+
+# Одностраничное приложение: незнакомый путь — его index.html.
+[server.spa]
+server_name = ["spa.test"]
+root = "/app/public"
+try_files = "$uri /index.html"
+expires = "1h"
+
+# Сайт с файлами поверх программы.
+[server.mixed]
+server_name = ["mixed.test"]
+root = "/app/public"
+try_files = "$uri $uri.html $uri/ @app"

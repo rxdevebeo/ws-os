@@ -1,0 +1,866 @@
+//! Входная точка (находки 7, 8, 10, 11): внешний порт программы обслуживает
+//! WS-OS, программа слушает тот же порт только на 127.0.0.1.
+//!
+//! Когда программа открывает на прослушивание порт из списка внешних
+//! (`config::PUBLIC_PORTS`), ядро создаёт пул на своём внешнем адресе и
+//! принимает соединения. HTTP разбирает процесс в кольце 3 (`httpd/`,
+//! [`ring3`]): чужие байты ядро не читает. Здесь — то, что решает ядро: сколько
+//! соединений занято, пускать ли запрос (контур, лимит на адрес), какой
+//! экземпляр программы его получит, места долгих ответов и туннелей.
+//!
+//! Защита та же, что у сервера ядра: лимит соединений на адрес считает и
+//! обслуживаемые (сокеты ядра остаются в пуле), молчащий клиент уступает место
+//! ждущим (вытеснение). Адрес клиента из PROXY protocol принимается только от
+//! терминатора TLS этой машины или доверенного балансировщика; он же
+//! становится адресом соединения в пуле (доля, вытеснение).
+
+use crate::net::pipe;
+use crate::net::tcp::{self, TcpConn};
+use crate::request_trace::RequestTrace;
+use crate::sync::IrqMutex;
+use crate::{config, metrics, time};
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::poll_fn;
+use core::net::IpAddr;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::Poll;
+use embassy_futures::select::{Either, select};
+use picoserve::io::Socket as _;
+use smoltcp::iface::SocketHandle;
+use wsos_control::{Admit, Controller, Outcome, Reason, Ticket, Wait};
+use wsos_gateway::{Metric, Stop};
+use wsos_web::admission::client_net;
+
+/// Реактивный контур входной точки (крейт `control`): предел запросов к
+/// программе, очередь, справедливая доля, автомат отключения. Свой у каждой
+/// программы (по базовому порту): медленная программа одного домена не
+/// занимает предел других (этап 14). Метрики `gw_limit`, `gw_inflight`,
+/// `gw_queued` — суммы.
+static CONTROL: IrqMutex<Vec<(u16, Controller<IpAddr>)>> =
+    IrqMutex::new("gateway control", Vec::new());
+/// Последние предел и ожидание от управляющего процесса: для контуров,
+/// созданных позже.
+static RECONFIGURED: IrqMutex<Option<(u32, u64)>> = IrqMutex::new("gateway reconfigured", None);
+/// Задачи, ждущие в очереди контура: (программа, билет) → waker. Ждущих —
+/// тысячи (очередь контура — по соединению пула): поиск, а не обход.
+static QUEUE_WAKERS: IrqMutex<BTreeMap<(u16, Ticket), core::task::Waker>> =
+    IrqMutex::new("gateway queue", BTreeMap::new());
+
+/// Операция с контуром программы `port`; затем будит задачи, чьи билеты
+/// сдвинулись.
+fn control<R>(port: u16, f: impl FnOnce(&mut Controller<IpAddr>) -> R) -> R {
+    let (r, woken) = {
+        let mut all = CONTROL.lock();
+        let i = match all.iter().position(|(p, _)| *p == port) {
+            Some(i) => i,
+            None => {
+                let mut ctl = Controller::new(config::control());
+                if let Some((limit_max, queue_wait_us)) = *RECONFIGURED.lock() {
+                    ctl.set_limit_max(limit_max);
+                    ctl.set_queue_wait_us(queue_wait_us);
+                }
+                all.push((port, ctl));
+                all.len() - 1
+            }
+        };
+        let ctl = &mut all[i].1;
+        ctl.set_cpu_idle(u8::try_from(metrics::CPU_IDLE_PCT.get()).unwrap_or(100));
+        let r = f(ctl);
+        let woken = ctl.take_woken();
+        let (mut limit, mut inflight, mut queued) = (0u64, 0u64, 0u64);
+        for (_, c) in all.iter() {
+            limit += u64::from(c.limit());
+            inflight += c.inflight() as u64;
+            queued += c.queued() as u64;
+        }
+        metrics::GW_LIMIT.set(limit);
+        metrics::GW_INFLIGHT.set(inflight);
+        metrics::GW_QUEUED.set(queued);
+        (r, woken)
+    };
+    wake(port, woken);
+    r
+}
+
+/// Будит задачи, чьи билеты сдвинулись (пущены или сняты из очереди).
+fn wake(port: u16, tickets: Vec<Ticket>) {
+    if tickets.is_empty() {
+        return;
+    }
+    let wakers: Vec<core::task::Waker> = {
+        let mut list = QUEUE_WAKERS.lock();
+        tickets
+            .iter()
+            .filter_map(|&t| list.remove(&(port, t)))
+            .collect()
+    };
+    for w in wakers {
+        w.wake();
+    }
+}
+
+/// Допуск запроса к программе `port`: сразу, после очереди или отказ `503`.
+async fn acquire(port: u16, client: IpAddr) -> Result<Ticket, Stop> {
+    // Ни один экземпляр не готов (`readiness.rs`): ответ сразу, без очереди
+    // и без счёта ошибок — перезапуск тут не поможет.
+    if nobody_ready(port) {
+        metrics::GW_REJECTED_NOT_READY.inc();
+        return Err(Stop::Error(
+            503,
+            "Service Unavailable",
+            Some(NOT_READY_RETRY_S),
+        ));
+    }
+    let addr = client_net(client);
+    let reject = |reason: Reason, retry: u32| {
+        match reason {
+            // Свою долю превысил клиент, а не сервис болен: 429, а не 503
+            // (RESILIENCE Т4) — балансировщик не выводит источник.
+            Reason::Share => {
+                metrics::GW_REJECTED_SHARE.inc();
+                return Stop::Error(429, "Too Many Requests", Some(retry));
+            }
+            Reason::Breaker => metrics::GW_REJECTED_BREAKER.inc(),
+            Reason::QueueFull | Reason::Expired => metrics::GW_REJECTED_QUEUE.inc(),
+        }
+        Stop::Error(503, "Service Unavailable", Some(retry))
+    };
+    let ticket = match control(port, |c| c.admit(addr, time::uptime_us())) {
+        Admit::Go(t) => return Ok(t),
+        Admit::Queued(t) => t,
+        Admit::Reject {
+            reason,
+            retry_after_s,
+        } => return Err(reject(reason, retry_after_s)),
+    };
+    let mut guard = Pending(port, Some(ticket));
+    loop {
+        let expiry = control(port, |c| c.next_expiry()).unwrap_or(time::uptime_us() + 1_000_000);
+        let ready = poll_fn(|cx| {
+            let (wait, next) = control(port, |c| {
+                (c.poll(ticket, time::uptime_us()), c.next_expiry())
+            });
+            // Срок ожидания сократили (`reconfigure`): таймер ниже стоит на
+            // прежний — выйти и поставить его заново.
+            if wait == Wait::Pending && next.is_none_or(|n| n >= expiry) {
+                QUEUE_WAKERS
+                    .lock()
+                    .insert((port, ticket), cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(wait)
+        });
+        match select(ready, crate::timer::sleep_until(expiry + 1)).await {
+            Either::First(Wait::Go) => {
+                guard.1 = None;
+                return Ok(ticket);
+            }
+            Either::First(Wait::Pending) => {}
+            Either::First(Wait::Refused { retry_after_s }) => {
+                guard.1 = None;
+                return Err(reject(Reason::Breaker, retry_after_s));
+            }
+            Either::First(Wait::Expired) => {
+                guard.1 = None;
+                return Err(reject(Reason::Expired, 1));
+            }
+            // Срок ожидания чьего-то билета: `poll` снимет просроченные.
+            Either::Second(()) => control(port, |c| c.pump(time::uptime_us())),
+        }
+    }
+}
+
+/// Билет в очереди программы: если задача ушла (клиент закрыл), билет
+/// снимается.
+struct Pending(u16, Option<Ticket>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(t) = self.1 {
+            let port = self.0;
+            QUEUE_WAKERS.lock().remove(&(port, t));
+            control(port, |c| c.finish(t, time::uptime_us(), Outcome::Ignore));
+        }
+    }
+}
+
+/// Запрос к программе: при завершении отдаёт контуру итог (по умолчанию —
+/// «ничего не известно»: клиент ушёл раньше ответа).
+struct InFlight {
+    port: u16,
+    ticket: Ticket,
+    outcome: Outcome,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let port = self.port;
+        QUEUE_WAKERS.lock().remove(&(port, self.ticket));
+        control(port, |c| {
+            c.finish(self.ticket, time::uptime_us(), self.outcome)
+        });
+    }
+}
+
+/// Порты, для которых уже есть входная точка.
+static STARTED: IrqMutex<Vec<u16>> = IrqMutex::new("gateway ports", Vec::new());
+
+/// Соединений с одного адреса.
+fn per_ip() -> usize {
+    config::gateway_per_ip_override().unwrap_or_else(|| {
+        crate::apps::get()
+            .and_then(|m| m.gateway.conns_per_ip)
+            .map_or(config::GATEWAY_PER_IP, |n| n as usize)
+    })
+}
+
+/// Предел соединений с адреса — из нового манифеста.
+pub fn set_per_ip(port: u16) {
+    tcp::set_per_ip(port, per_ip());
+}
+
+/// Запускает входную точку порта (один раз; программа может перезапускаться).
+pub fn ensure(port: u16) {
+    {
+        let mut started = STARTED.lock();
+        if started.contains(&port) {
+            return;
+        }
+        started.push(port);
+    }
+    let conns = config::gateway_conns();
+    tcp::init_pool_with_limit(
+        conns + config::GATEWAY_BACKLOG,
+        port,
+        config::GATEWAY_RX_BUFFER,
+        config::GATEWAY_TX_BUFFER,
+        per_ip(),
+        tcp::Listen::Public,
+    );
+    pipe::listen_terminator(port);
+    crate::executor::spawn(acceptor(port, conns));
+    if crate::domains::enabled() {
+        let names: Vec<&str> = crate::apps::get().map_or(Vec::new(), |m| {
+            m.servers.iter().map(|s| s.name.as_str()).collect()
+        });
+        log!(
+            "gateway",
+            "port {port}: {} slots, backlog {}, servers {}",
+            conns,
+            config::GATEWAY_BACKLOG,
+            names.join(", ")
+        );
+        return;
+    }
+    let instances = crate::apps::instance_ports(port);
+    log!(
+        "gateway",
+        "port {port}: {} slots, backlog {}, program on 127.0.0.1:{}{}",
+        conns,
+        config::GATEWAY_BACKLOG,
+        instances.start,
+        if instances.len() > 1 {
+            alloc::format!("..{}", instances.end - 1)
+        } else {
+            alloc::string::String::new()
+        }
+    );
+}
+
+/// Обработчики порта: сколько заняты и задача приёма, ждущая свободного.
+struct Handlers {
+    busy: AtomicUsize,
+    acceptor: IrqMutex<Option<core::task::Waker>>,
+}
+
+/// Приём соединений порта: пока занято меньше `conns` обработчиков, берёт
+/// соединение из пула и порождает задачу на него. Задача обработчика (~12
+/// КиБ) живёт, пока живо соединение, а не по одной на сокет пула (этап 11а).
+/// Число свободных обработчиков пул знает (`tcp::set_free_handlers`): пока
+/// они есть, keep-alive соединения не уступают и молчащие не вытесняются,
+/// даже когда задача приёма ещё не успела забрать пришедшее соединение.
+async fn acceptor(port: u16, conns: usize) {
+    let handlers = Arc::new(Handlers {
+        busy: AtomicUsize::new(0),
+        acceptor: IrqMutex::new("gateway acceptor", None),
+    });
+    tcp::set_free_handlers(port, conns);
+    loop {
+        poll_fn(|cx| {
+            if handlers.busy.load(Ordering::Acquire) < conns {
+                return Poll::Ready(());
+            }
+            *handlers.acceptor.lock() = Some(cx.waker().clone());
+            // Обработчик мог освободиться до записи waker.
+            if handlers.busy.load(Ordering::Acquire) < conns {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        // Клиент по TCP из пула или канал терминатора TLS (`net::pipe`):
+        // обработчиков на порт — `conns` на оба вида вместе.
+        let conn = select(TcpConn::accept_public(port), pipe::accept_terminator(port)).await;
+        let busy = handlers.busy.fetch_add(1, Ordering::AcqRel) + 1;
+        tcp::set_free_handlers(port, conns.saturating_sub(busy));
+        let h = handlers.clone();
+        crate::executor::spawn(async move {
+            match conn {
+                Either::First(conn) => handle_conn(conn, port).await,
+                Either::Second(end) => handle_pipe(end, port).await,
+            }
+            let busy = h.busy.fetch_sub(1, Ordering::AcqRel) - 1;
+            tcp::set_free_handlers(port, conns.saturating_sub(busy));
+            if let Some(w) = h.acceptor.lock().take() {
+                w.wake();
+            }
+        });
+    }
+}
+
+/// Отказ разбора: 400 — сигнал по адресу клиента (этап 5, `net/filter.rs`).
+fn signal_bad_request(client: IpAddr) {
+    crate::net::filter::signal(client, crate::net::filter::Signal::BadRequest);
+}
+
+/// Соединение клиента от приёма до освобождения сокета.
+async fn handle_conn(conn: TcpConn, port: u16) {
+    metrics::GW_ACTIVE.inc();
+    let handle = conn.handle();
+    let peer = tcp::with_socket(handle, |s| {
+        s.remote_endpoint().map(|e| IpAddr::from(e.addr))
+    });
+    if let Some(peer) = peer {
+        // Строке PROXY верим только от сокета, который ядро отметило как
+        // сокет терминатора (`tcp::from_proxy_sender`), а не от любого
+        // соединения с этой машины (аудит 8 декабря 2026, находка 3).
+        let from_terminator = tcp::is_local(peer) && tcp::from_proxy_sender(handle);
+        let info = wsos_gateway::Conn {
+            peer,
+            port,
+            from_terminator,
+            from_proxy: !from_terminator && tcp::is_trusted_proxy(peer),
+        };
+        ring3::serve_tcp(handle, &info).await;
+    }
+    let timeouts = picoserve::Timeouts {
+        start_read_request: picoserve::time::Duration::from_millis(config::HEADER_TIMEOUT_MS),
+        persistent_start_read_request: picoserve::time::Duration::from_millis(
+            config::HEADER_TIMEOUT_MS,
+        ),
+        read_request: picoserve::time::Duration::from_millis(config::HEADER_TIMEOUT_MS),
+        write: picoserve::time::Duration::from_millis(config::WRITE_PROGRESS_TIMEOUT_MS),
+    };
+    let _ = conn.shutdown(&timeouts, &crate::timer::KernelTimer).await;
+    conn.release();
+    metrics::GW_ACTIVE.sub(1);
+}
+
+pub mod ring3;
+
+/// Первый канал терминатора отмечается в журнале.
+static PIPE_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Канал терминатора TLS (`net::pipe`). Канал создаёт только `connect` процесса терминатора
+/// (`user/socket.rs`); адрес в его PROXY сверяется с принятыми на порту TLS
+/// соединениями (`tcp::client_connected`).
+async fn handle_pipe(end: pipe::End, port: u16) {
+    metrics::GW_ACTIVE.inc();
+    if !PIPE_SEEN.swap(true, Ordering::Relaxed) {
+        log!(
+            "gateway",
+            "port {port}: TLS terminator connects through kernel pipes"
+        );
+    }
+    let peer = crate::net::primary().unwrap_or(crate::net::LOOPBACK.address().into());
+    let info = wsos_gateway::Conn {
+        peer,
+        port,
+        from_terminator: true,
+        from_proxy: false,
+    };
+    // Ответ остаётся в канале и дочитывается терминатором после закрытия.
+    ring3::serve_pipe(end, &info).await;
+    metrics::GW_ACTIVE.sub(1);
+}
+
+/// Срок ответа программы, мс: `gateway_deadline_ms` манифеста (0 — без
+/// срока) или значение ядра.
+fn deadline_ms() -> Option<u64> {
+    let ms = crate::apps::get()
+        .and_then(|m| m.gateway.deadline_ms)
+        .map_or(config::GATEWAY_DEADLINE_MS, u64::from);
+    (ms > 0).then_some(ms)
+}
+
+fn counter(metric: Metric) -> &'static metrics::Counter {
+    match metric {
+        Metric::Requests => &metrics::GW_REQUESTS,
+        Metric::H2Conns => &metrics::GW_H2_CONNS,
+        Metric::ProxyRejected => &metrics::GW_PROXY_REJECTED,
+        Metric::H2Streams => &metrics::GW_H2_STREAMS,
+        Metric::RejectedHeap => &metrics::GW_REJECTED_HEAP,
+        Metric::BodyTooLarge => &metrics::GW_BODY_TOO_LARGE,
+        Metric::WebsocketRejected => &metrics::GW_WEBSOCKET_REJECTED,
+        Metric::WebsocketTotal => &metrics::GW_WEBSOCKET_TOTAL,
+        Metric::AbandonedQueued => &metrics::GW_ABANDONED_QUEUED,
+        Metric::AbandonedUpstream => &metrics::GW_ABANDONED_UPSTREAM,
+        Metric::AbandonedResponse => &metrics::GW_ABANDONED_RESPONSE,
+        Metric::Yielded => &metrics::GW_YIELDED,
+        Metric::Upstream => &metrics::GW_UPSTREAM,
+        Metric::UpstreamReused => &metrics::GW_UPSTREAM_REUSED,
+        Metric::UpstreamRetried => &metrics::GW_UPSTREAM_RETRIED,
+        Metric::StaleIfError => &metrics::GW_CACHE_STALE_IF_ERROR,
+        Metric::Responses => &metrics::GW_RESPONSES,
+        Metric::Responses5xx => &metrics::GW_RESPONSES_5XX,
+        Metric::ConnSlow => &metrics::CONN_SLOW,
+        Metric::DeadlineExceeded => &metrics::GW_DEADLINE_EXCEEDED,
+        Metric::UpstreamErrors => &metrics::GW_UPSTREAM_ERRORS,
+        Metric::Rejected => &metrics::GW_REJECTED,
+        Metric::CacheHits => &metrics::GW_CACHE_HITS,
+        Metric::CacheStale => &metrics::GW_CACHE_STALE,
+        Metric::CacheMisses => &metrics::GW_CACHE_MISSES,
+        Metric::CacheCoalesced => &metrics::GW_CACHE_COALESCED,
+        Metric::CachePass => &metrics::GW_CACHE_PASS,
+        Metric::CacheBypass => &metrics::GW_CACHE_BYPASS,
+        Metric::CacheStored => &metrics::GW_CACHE_STORED,
+        Metric::CacheRejected => &metrics::GW_CACHE_REJECTED,
+        Metric::CacheUncacheable => &metrics::GW_CACHE_UNCACHEABLE,
+        Metric::CacheRefreshes => &metrics::GW_CACHE_REFRESHES,
+        Metric::CacheRefreshFailed => &metrics::GW_CACHE_REFRESH_FAILED,
+        Metric::DomainUnknown => &metrics::GW_DOMAIN_UNKNOWN,
+        Metric::DomainMisdirected => &metrics::GW_DOMAIN_MISDIRECTED,
+        Metric::DomainForbidden => &metrics::GW_DOMAIN_FORBIDDEN,
+        Metric::DomainLimited => &metrics::GW_DOMAIN_LIMITED,
+        Metric::Files => &metrics::GW_FILES,
+    }
+}
+
+/// Место туннеля WebSocket (`gw_websockets`): номер записи в [`TUNNELS`].
+struct WebSocketSlot(u64);
+
+/// Туннель (или запрос, который им станет): клиент (`client_net`), последний байт,
+/// вытеснен ли и кого будить при вытеснении.
+struct Tunnel {
+    id: u64,
+    ip: IpAddr,
+    /// Доверенный шлюз: за адресом все клиенты.
+    shared: bool,
+    last_us: u64,
+    evicted: bool,
+    waker: Option<core::task::Waker>,
+}
+
+/// Туннели входной точки, не больше `config::gateway_websockets()` живых
+/// (и вытесненных, которые ещё не закрылись).
+static TUNNELS: crate::sync::IrqMutex<Vec<Tunnel>> =
+    crate::sync::IrqMutex::new("websockets", Vec::new());
+static TUNNEL_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+impl WebSocketSlot {
+    /// Место для адреса `ip`. Все места заняты — уступает туннель по
+    /// `wsos_gateway::tunnels::victim`: дольше всех молчащий (не меньше
+    /// `GATEWAY_WEBSOCKET_EVICT_IDLE_MS`), иначе — самый тихий у клиента с
+    /// наибольшим числом туннелей. Иначе молчащие туннели держали бы места до
+    /// 5 минут, а говорящие раз в полминуты — без срока, и новые получали 503.
+    /// Отказ — код ответа: 503 (мест нет), 429 (у адреса своя доля).
+    fn take(ip: IpAddr) -> Result<Self, u16> {
+        let total = config::gateway_websockets();
+        let per_addr = (total / 8).max(4);
+        let now = crate::time::uptime_us();
+        // Доверенный шлюз (NAT QEMU, `WSOS_TRUST_GATEWAY`) — все клиенты с
+        // одного адреса: доля на адрес к нему не применяется, как и другие
+        // пределы на адрес.
+        let trusted = crate::net::tcp::is_trusted(ip);
+        let ip = client_net(ip);
+        let mut t = TUNNELS.lock();
+        if !trusted && t.iter().filter(|x| !x.evicted && x.ip == ip).count() >= per_addr {
+            return Err(429);
+        }
+        if t.iter().filter(|x| !x.evicted).count() >= total {
+            let idle = config::GATEWAY_WEBSOCKET_EVICT_IDLE_MS * 1000;
+            let (index, live): (Vec<usize>, Vec<wsos_gateway::tunnels::Live>) = t
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| !x.evicted)
+                .map(|(i, x)| {
+                    let live = wsos_gateway::tunnels::Live {
+                        client: x.ip,
+                        last_us: x.last_us,
+                        shared: x.shared,
+                    };
+                    (i, live)
+                })
+                .unzip();
+            let i = wsos_gateway::tunnels::victim(&live, ip, now, idle).ok_or(503u16)?;
+            let victim = &mut t[index[i]];
+            if now.saturating_sub(victim.last_us) < idle {
+                metrics::GW_WEBSOCKET_EVICTED_SHARE.inc();
+            }
+            victim.evicted = true;
+            if let Some(w) = victim.waker.take() {
+                w.wake();
+            }
+            metrics::GW_WEBSOCKETS.sub(1);
+            metrics::GW_WEBSOCKET_EVICTED.inc();
+        }
+        let id = TUNNEL_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        t.push(Tunnel {
+            id,
+            ip,
+            shared: trusted,
+            last_us: now,
+            evicted: false,
+            waker: None,
+        });
+        drop(t);
+        metrics::GW_WEBSOCKETS.inc();
+        Ok(WebSocketSlot(id))
+    }
+
+    /// Вытеснен ли туннель; если нет — разбудить `waker` при вытеснении.
+    fn evicted(&self, waker: &core::task::Waker) -> bool {
+        let mut t = TUNNELS.lock();
+        let Some(x) = t.iter_mut().find(|x| x.id == self.0) else {
+            return true;
+        };
+        if !x.evicted && !x.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            x.waker = Some(waker.clone());
+        }
+        x.evicted
+    }
+
+    /// Через долгий ответ прошли байты: `false` — место вытеснено.
+    fn alive(&self) -> bool {
+        let now = crate::time::uptime_us();
+        let mut t = TUNNELS.lock();
+        match t.iter_mut().find(|x| x.id == self.0) {
+            Some(x) if !x.evicted => {
+                x.last_us = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Через туннель прошли байты.
+    fn touch(&self) {
+        let now = crate::time::uptime_us();
+        if let Some(x) = TUNNELS.lock().iter_mut().find(|x| x.id == self.0) {
+            x.last_us = now;
+        }
+    }
+}
+
+impl Drop for WebSocketSlot {
+    fn drop(&mut self) {
+        let mut t = TUNNELS.lock();
+        if let Some(i) = t.iter().position(|x| x.id == self.0) {
+            if !t[i].evicted {
+                metrics::GW_WEBSOCKETS.sub(1);
+            }
+            t.swap_remove(i);
+        }
+    }
+}
+
+/// Новые предел и ожидание в очереди от управляющего процесса (этап 8).
+pub fn reconfigure(limit_max: u32, queue_wait_us: u64) {
+    *RECONFIGURED.lock() = Some((limit_max, queue_wait_us));
+    let ports: Vec<u16> = CONTROL.lock().iter().map(|(p, _)| *p).collect();
+    for port in ports {
+        control(port, |c| {
+            c.set_limit_max(limit_max);
+            c.set_queue_wait_us(queue_wait_us);
+        });
+    }
+}
+
+/// Запросы в работе по портам экземпляров (127.0.0.1).
+static INSTANCE_LOAD: IrqMutex<Vec<(u16, u32)>> = IrqMutex::new("gateway instances", Vec::new());
+/// Очередь среди одинаково занятых экземпляров.
+static INSTANCE_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Экземпляр программы, выбранный для запроса: пока жив, числится за ним.
+struct Instance {
+    port: u16,
+}
+
+impl Instance {
+    /// Экземпляр за внешним портом `port`; пока все выведены из выбора
+    /// (мягкая остановка, FAILURES П14) — запрос ждёт замену до
+    /// [`DRAIN_HOLD_MS`], а не получает 502.
+    async fn pick(port: u16) -> Self {
+        let ports = crate::apps::instance_ports(port);
+        let start = time::uptime_us();
+        loop {
+            if let Some(i) = Self::try_pick(port, false) {
+                return i;
+            }
+            if !ports.clone().any(draining)
+                || time::uptime_us().saturating_sub(start) > DRAIN_HOLD_MS * 1000
+            {
+                break;
+            }
+            crate::timer::sleep_ms(DRAIN_POLL_MS).await;
+        }
+        Self::try_pick(port, true).unwrap_or_else(|| unreachable!())
+    }
+
+    /// Экземпляр за внешним портом `port` с наименьшим числом запросов в
+    /// работе среди слушающих и не выведенных из выбора (упавший и
+    /// перезапускающийся пропускается); нет такого — `None`, а при
+    /// `fallback` — первый (программа ответит отказом, 502).
+    fn try_pick(port: u16, fallback: bool) -> Option<Self> {
+        let ports = crate::apps::instance_ports(port);
+        let mut load = INSTANCE_LOAD.lock();
+        let busy =
+            |p: u16, load: &Vec<(u16, u32)>| load.iter().find(|e| e.0 == p).map_or(0, |e| e.1);
+        // Наименее занятый; среди равных — по кругу: иначе при коротких
+        // запросах (ответ раньше следующего) всё шло бы первому экземпляру.
+        let n = ports.len().max(1);
+        let turn = INSTANCE_TURN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % n;
+        let now = time::uptime_us();
+        let fits = |p: u16, skip_suspect: bool, any: bool| {
+            crate::apps::instance_listening(p)
+                && !draining(p)
+                && (any || !unready(p))
+                && !(skip_suspect && (suspect(p, now) || stalled(p)))
+        };
+        // От наименее занятого к самому занятому: проверка одного — пять
+        // блокировок, а подходит обычно первый же.
+        let pick = |skip_suspect: bool, any: bool| {
+            let mut tried = None;
+            loop {
+                let (next, p) = ports
+                    .clone()
+                    .cycle()
+                    .skip(turn)
+                    .take(n)
+                    .enumerate()
+                    .map(|(i, p)| ((busy(p, &load), i), p))
+                    .filter(|(key, _)| tried.is_none_or(|t| *key > t))
+                    .min()?;
+                if fits(p, skip_suspect, any) {
+                    return Some(p);
+                }
+                tried = Some(next);
+            }
+        };
+        // Зависший экземпляр (П5) и экземпляр с занятым циклом событий (F8)
+        // пропускаются, пока есть другие; единственный получает запросы, как
+        // прежде (подождут в очереди его сокета, а не получат 502).
+        let chosen = pick(true, false).or_else(|| pick(false, false));
+        // Готовность пропала, пока запрос ждал в очереди: отвечает программа.
+        let chosen = chosen.or_else(|| fallback.then(|| pick(false, true)).flatten());
+        let chosen = match chosen {
+            Some(p) => p,
+            None if fallback => ports.start,
+            None => return None,
+        };
+        match load.iter_mut().find(|e| e.0 == chosen) {
+            Some(e) => e.1 += 1,
+            None => load.push((chosen, 1)),
+        }
+        Some(Self { port: chosen })
+    }
+}
+
+/// Экземпляр, который получил бы запрос с `port` (127.0.0.1), не готов.
+fn unready(port: u16) -> bool {
+    pipe::pick_generation(port, crate::apps::live())
+        .is_some_and(|g| crate::readiness::unready(port, g))
+}
+
+/// Через сколько клиенту повторить, когда не готов ни один экземпляр, с.
+const NOT_READY_RETRY_S: u32 = 5;
+
+/// Экземпляры за внешним портом `port` слушают, но ни один не готов. Пока
+/// какой-то выведен ради перезапуска, запрос ждёт его замену ([`Instance`]).
+fn nobody_ready(port: u16) -> bool {
+    let mut listening = false;
+    for p in crate::apps::instance_ports(port) {
+        if draining(p) {
+            return false;
+        }
+        if crate::apps::instance_listening(p) {
+            if !unready(p) {
+                return false;
+            }
+            listening = true;
+        }
+    }
+    listening
+}
+
+/// Экземпляры с серией ошибок (П5, этап 18): порт, ошибок подряд, до какого
+/// времени (мкс) выведен из выбора.
+static SUSPECT: IrqMutex<Vec<(u16, u32, u64)>> = IrqMutex::new("gateway suspects", Vec::new());
+/// Ошибок 502–504 подряд, после которых экземпляр выводится из выбора.
+const SUSPECT_FAILS: u32 = 3;
+/// На сколько он выводится; потом получает запрос на пробу, и первая же
+/// ошибка выводит его снова.
+const SUSPECT_PAUSE_MS: u64 = 30_000;
+
+fn suspect(port: u16, now: u64) -> bool {
+    SUSPECT
+        .lock()
+        .iter()
+        .any(|e| e.0 == port && e.1 >= SUSPECT_FAILS && now < e.2)
+}
+
+/// Когда экземпляр последний раз ответил на запрос: порт, мкс.
+static ANSWERED: IrqMutex<Vec<(u16, u64)>> = IrqMutex::new("gateway answers", Vec::new());
+
+fn answered(port: u16) {
+    let now = time::uptime_us();
+    let mut a = ANSWERED.lock();
+    match a.iter_mut().find(|e| e.0 == port) {
+        Some(e) => e.1 = now,
+        None => a.push((port, now)),
+    }
+}
+
+/// Отвечал ли экземпляр на порту `port` за последние `ms` миллисекунд.
+pub fn answered_within(port: u16, ms: u64) -> bool {
+    let now = time::uptime_us();
+    ANSWERED
+        .lock()
+        .iter()
+        .any(|e| e.0 == port && now.saturating_sub(e.1) < ms * 1000)
+}
+
+fn suspect_ok(port: u16) {
+    let mut s = SUSPECT.lock();
+    if let Some(i) = s.iter().position(|e| e.0 == port) {
+        s.swap_remove(i);
+    }
+}
+
+fn suspect_fail(port: u16) {
+    let until = time::uptime_us() + SUSPECT_PAUSE_MS * 1000;
+    let mut s = SUSPECT.lock();
+    let e = match s.iter().position(|e| e.0 == port) {
+        Some(i) => &mut s[i],
+        None => {
+            s.push((port, 0, 0));
+            s.last_mut().expect("just pushed")
+        }
+    };
+    e.1 += 1;
+    // Снова ошибки после паузы вне выбора — экземпляр завис: перезапуск.
+    let hung = e.1 >= SUSPECT_FAILS * 2;
+    if hung {
+        e.1 = 0;
+        e.2 = 0;
+    } else if e.1 >= SUSPECT_FAILS {
+        if e.1 == SUSPECT_FAILS || e.2 <= time::uptime_us() {
+            metrics::GW_INSTANCE_QUARANTINED.inc();
+        }
+        e.2 = until;
+    }
+    drop(s);
+    if hung {
+        crate::apps::restart_hung(port, "gateway errors (502-504) again after quarantine");
+    }
+}
+
+/// Порты экземпляров, чей цикл событий занят дольше `LOOP_STALL_MS`
+/// (аудит F8; следит `apps::watch_loops`).
+static STALLED: IrqMutex<Vec<u16>> = IrqMutex::new("gateway stalled", Vec::new());
+
+fn stalled(port: u16) -> bool {
+    STALLED.lock().contains(&port)
+}
+
+/// Отметить экземпляр на порту `port` (127.0.0.1) как занятый (вне выбора,
+/// пока есть другие) или свободный. Перезапуска это не вызывает.
+pub fn set_stalled(port: u16, on: bool) {
+    let mut s = STALLED.lock();
+    let was = s.contains(&port);
+    if on && !was {
+        s.push(port);
+        metrics::GW_INSTANCE_STALLED.add(1);
+        metrics::GW_INSTANCE_STALLS.inc();
+    } else if !on && was {
+        s.retain(|&p| p != port);
+        metrics::GW_INSTANCE_STALLED.sub(1);
+    }
+}
+
+/// Порты экземпляров, выведенных из выбора (мягкая остановка, `apps.rs`).
+static DRAINING: IrqMutex<Vec<u16>> = IrqMutex::new("gateway draining", Vec::new());
+/// Сколько запрос ждёт замену, когда все экземпляры выведены из выбора, мс.
+/// `WSOS_GATEWAY_DRAIN_HOLD_MS` при сборке — для тестов без KVM, где программы
+/// поднимаются дольше.
+pub const DRAIN_HOLD_MS: u64 = match option_env!("WSOS_GATEWAY_DRAIN_HOLD_MS") {
+    Some(s) => crate::smp::parse_u64(s),
+    None => 30_000,
+};
+const DRAIN_POLL_MS: u64 = 20;
+
+fn draining(port: u16) -> bool {
+    DRAINING.lock().contains(&port)
+}
+
+/// Вывести экземпляр на порту `port` (127.0.0.1) из выбора или вернуть.
+/// При выводе свободные соединения с ним закрываются: программа видит их
+/// конец и может выйти, не дожидаясь своего тайм-аута простоя.
+pub fn drain(port: u16, on: bool) {
+    {
+        let mut d = DRAINING.lock();
+        d.retain(|&p| p != port);
+        if on {
+            d.push(port);
+        }
+    }
+    if on {
+        ring3::drain_idle(port, u32::MAX);
+    }
+}
+
+/// Подмена выпуска на ходу (этап 15): свободные соединения с экземплярами
+/// поколения `generation` закрываются — новые запросы идут поколению в
+/// работе, а старые экземпляры видят конец соединений.
+pub fn close_idle_of(generation: u32) {
+    ring3::drain_idle(0, generation);
+}
+
+/// Запросов в работе у экземпляра на порту `port`.
+pub fn in_flight(port: u16) -> u32 {
+    INSTANCE_LOAD
+        .lock()
+        .iter()
+        .find(|e| e.0 == port)
+        .map_or(0, |e| e.1)
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if let Some(e) = INSTANCE_LOAD.lock().iter_mut().find(|e| e.0 == self.port) {
+            e.1 = e.1.saturating_sub(1);
+        }
+    }
+}
+
+/// Соединение с программой на 127.0.0.1 (`net::pipe`, без TCP): порт не
+/// слушают — 502, очередь непринятых полна — 503.
+fn open_channel(port: u16) -> Result<pipe::End, Stop> {
+    // Поколение выпуска в работе, а пока его экземпляр не слушает — прежнее
+    // (подмена на ходу, этап 15).
+    let Some(generation) = pipe::pick_generation(port, crate::apps::live()) else {
+        return Err(Stop::Error(502, "Bad Gateway", None));
+    };
+    let up = pipe::connect(
+        port,
+        generation,
+        config::GATEWAY_UP_TX_BUFFER,
+        config::GATEWAY_UP_RX_BUFFER,
+    )
+    .ok_or(Stop::Error(503, "Service Unavailable", Some(1)))?;
+    up.grow_incoming(config::GATEWAY_UP_RX_GROW);
+    Ok(up)
+}

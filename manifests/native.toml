@@ -1,0 +1,25 @@
+# Статические программы musl под профилем native (tools/test-native.sh): сервис на axum с SQLite и Vaultwarden, базы — на /db.
+
+[program.demo]
+command = ["/bin/native"]
+profile = "native"
+file_locks = true                 # SQLite
+port = 3000
+health = "/healthz"
+db = true
+env = ["DB_PATH=/db/notes.db", "DATA_DIR=/tmp"]
+memory_mib = 128
+seal = true
+
+[program.vault]
+command = ["/bin/vaultwarden"]
+profile = "native"
+file_locks = true
+port = 3001
+health = "/alive"
+db = true
+memory_mib = 256
+seal = true
+# synchronous: по умолчанию NORMAL, последние записи до сбоя питания теряются.
+# ADMIN_TOKEN подставляет проверка; на сервере он — секрет (secret_env).
+env = ["DATA_FOLDER=/db", "ROCKET_ADDRESS=127.0.0.1", "ROCKET_PORT=3001", "WEB_VAULT_ENABLED=false", "DOMAIN=http://127.0.0.1:3001", "DATABASE_CONN_INIT=PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;", "ADMIN_TOKEN={ADMIN_TOKEN}"]

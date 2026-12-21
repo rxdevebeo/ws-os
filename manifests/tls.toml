@@ -1,0 +1,17 @@
+# Манифест проверки сертификата TLS во время работы (tools/test-tls-set.sh):
+# приложение, терминатор TLS на Rust, том данных (пакет с консоли хранится
+# на нём) и защищённый журнал.
+
+volume = true
+audit = true
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
+seal = true

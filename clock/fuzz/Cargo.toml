@@ -1,0 +1,22 @@
+[package]
+name = "wsos-clock-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wsos-clock = { path = ".." }
+
+# Отдельно от рабочего пространства: cargo fuzz собирает с санитайзерами.
+[workspace]
+
+[[bin]]
+name = "sntp"
+path = "fuzz_targets/sntp.rs"
+test = false
+doc = false
+bench = false

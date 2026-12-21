@@ -1,0 +1,22 @@
+# DNS только для имён из правил (tools/test-dns.sh): app спрашивает о своём
+# имени, web (Caddy) — резолвером Go, any — с правом на любые вопросы. Ответ о
+# big.test длинный: по UDP он обрезан, целый — по TCP.
+
+[program.app]
+command = ["/bin/bun", "/app/dns-probe.js"]
+profile = "bun"
+port = 3000
+outbound = ["dns", "api.test:18131", "big.test:18131", "*:80"]
+
+[program.web]
+command = ["/bin/caddy", "reverse-proxy", "--from", ":3100", "--to", "http://big.test:18131"]
+profile = "go"
+port = 3100
+outbound = ["dns", "big.test:18131"]
+env = ["XDG_DATA_HOME=/tmp", "XDG_CONFIG_HOME=/tmp"]
+
+[program.any]
+command = ["/bin/bun", "/app/dns-any.js"]
+profile = "bun"
+restart = true
+outbound = ["dns:*"]

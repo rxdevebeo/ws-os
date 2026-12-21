@@ -1,0 +1,11 @@
+[package]
+name = "wsos-runq"
+description = "Очереди потоков программ по ядрам WS-OS: состояния потока и переходы между ними. Собирается и для ядра, и на хосте (перебор чередований — tests/model.rs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+rustc-hash = "=2.1.1"

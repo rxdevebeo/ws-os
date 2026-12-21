@@ -1,0 +1,192 @@
+//! Буферы отправки по требованию для сокетов пулов (этап 11а): сокет берёт
+//! буфер при первой записи и возвращает его, когда все данные подтверждены
+//! (патч smoltcp, `set_tx_lazy`). Простаивающее keep-alive соединение
+//! держит только буфер приёма: пул входной точки на 1 024 соединения больше
+//! не занимает 64 МиБ буферами отправки, которые нужны лишь отвечающим.
+//!
+//! Возвращённые буферы лежат в запасе (до 1/32 кучи): следующий ответ берёт
+//! готовый буфер без выделения и обнуления 64 КиБ.
+
+use crate::metrics;
+use crate::sync::IrqMutex;
+use alloc::vec::Vec;
+
+static SPARE: IrqMutex<Spare> = IrqMutex::new(
+    "tx spare",
+    Spare {
+        buffers: Vec::new(),
+        bytes: 0,
+    },
+);
+
+struct Spare {
+    buffers: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+fn spare_limit() -> usize {
+    (crate::memory::heap_size() / 32) as usize
+}
+
+fn alloc(len: usize) -> Option<Vec<u8>> {
+    let reused = SPARE.with(|s| {
+        let i = s.buffers.iter().rposition(|b| b.len() == len)?;
+        let b = s.buffers.swap_remove(i);
+        s.bytes -= b.len();
+        metrics::TX_BUFFERS_SPARE.set(s.buffers.len() as u64);
+        Some(b)
+    });
+    let buf = match reused {
+        Some(b) => b,
+        None => {
+            let b = crate::memory::try_zeroed(len)?;
+            metrics::TX_BUFFERS_ALLOCATED.inc();
+            b
+        }
+    };
+    metrics::TX_BUFFERS_OUT.inc();
+    metrics::TX_BUFFERS_OUT_PEAK.max(metrics::TX_BUFFERS_OUT.get());
+    Some(buf)
+}
+
+fn free(buf: Vec<u8>) {
+    metrics::TX_BUFFERS_OUT.sub(1);
+    SPARE.with(|s| {
+        if s.bytes + buf.len() <= spare_limit() {
+            s.bytes += buf.len();
+            s.buffers.push(buf);
+            metrics::TX_BUFFERS_SPARE.set(s.buffers.len() as u64);
+        }
+    });
+}
+
+/// Большие буферы отправки (`config::TX_GROW`): соединение получает такой,
+/// когда ответ не уместился в обычный, и возвращает, когда всё подтверждено.
+/// Все вместе, с запасом, — не больше 1/8 кучи: медленные читатели больших
+/// ответов её не займут, остальные отправляют с обычным буфером. Широкие
+/// (`config::TX_WIDE`, дальний клиент) берутся, только пока занято меньше
+/// половины предела: вчетверо больше соединений обходятся без них.
+static LARGE: IrqMutex<Grown> = IrqMutex::new(
+    "tx large",
+    Grown {
+        spare: Vec::new(),
+        out: 0,
+    },
+);
+
+const LARGE_SPARE: usize = 64;
+
+fn alloc_large(len: usize) -> Option<Vec<u8>> {
+    let limit = (crate::memory::heap_size() / 8) as usize;
+    let wide = len > crate::config::TX_GROW;
+    let reused = LARGE.with(|g| {
+        if g.out + len > if wide { limit / 2 } else { limit } {
+            return Err(());
+        }
+        g.out += len;
+        let i = g.spare.iter().rposition(|b| b.len() == len);
+        Ok(i.map(|i| g.spare.swap_remove(i)))
+    });
+    let buf = match reused {
+        Ok(Some(b)) => Some(b),
+        Ok(None) => {
+            let b = crate::memory::try_zeroed(len);
+            if b.is_none() {
+                LARGE.with(|g| g.out -= len);
+            }
+            b
+        }
+        Err(()) => None,
+    };
+    match buf {
+        Some(_) if wide => metrics::TX_WIDENED.inc(),
+        Some(_) => metrics::TX_GROWN.inc(),
+        None => metrics::TX_GROW_DENIED.inc(),
+    }
+    buf
+}
+
+fn free_large(buf: Vec<u8>) {
+    let limit = (crate::memory::heap_size() / 8) as usize;
+    LARGE.with(|g| {
+        g.out -= buf.len();
+        let kept = g.spare.iter().map(Vec::len).sum::<usize>() + buf.len();
+        if g.spare.len() < LARGE_SPARE && kept + g.out <= limit {
+            g.spare.push(buf);
+        }
+    });
+}
+
+/// Большие буферы приёма (`config::RX_GROW`): соединение получает такой, когда
+/// клиент шлёт подряд больше исходного буфера (загрузка файла), и держит до
+/// закрытия. Все вместе — не больше 1/8 кучи; сверх того загрузки идут с
+/// исходным окном, медленнее, но идут. Широкие (`config::RX_WIDE`, дальний
+/// клиент) берутся, только пока занято меньше половины предела.
+static GROWN: IrqMutex<Grown> = IrqMutex::new(
+    "rx grown",
+    Grown {
+        spare: Vec::new(),
+        out: 0,
+    },
+);
+
+struct Grown {
+    /// Возвращённые буферы, не больше [`GROWN_SPARE`].
+    spare: Vec<Vec<u8>>,
+    /// Байт на руках у сокетов.
+    out: usize,
+}
+
+const GROWN_SPARE: usize = 4;
+
+fn alloc_rx(len: usize) -> Option<Vec<u8>> {
+    let limit = (crate::memory::heap_size() / 8) as usize;
+    let wide = len > crate::config::RX_GROW;
+    let reused = GROWN.with(|g| {
+        if g.out + len > if wide { limit / 2 } else { limit } {
+            return Err(());
+        }
+        g.out += len;
+        let i = g.spare.iter().rposition(|b| b.len() == len);
+        Ok(i.map(|i| g.spare.swap_remove(i)))
+    });
+    let buf = match reused {
+        Ok(Some(b)) => Some(b),
+        Ok(None) => {
+            let b = crate::memory::try_zeroed(len);
+            if b.is_none() {
+                GROWN.with(|g| g.out -= len);
+            }
+            b
+        }
+        Err(()) => None,
+    };
+    match buf {
+        Some(_) if wide => metrics::RX_WIDENED.inc(),
+        Some(_) => metrics::RX_GROWN.inc(),
+        None => metrics::RX_GROW_DENIED.inc(),
+    }
+    buf
+}
+
+fn free_rx(buf: Vec<u8>) {
+    let limit = (crate::memory::heap_size() / 8) as usize;
+    GROWN.with(|g| {
+        g.out -= buf.len();
+        let kept = g.spare.iter().map(Vec::len).sum::<usize>() + buf.len();
+        if g.spare.len() < GROWN_SPARE && kept + g.out <= limit {
+            g.spare.push(buf);
+        }
+    });
+}
+
+pub(super) fn init() {
+    let _ = smoltcp::socket::tcp::set_tx_buffer_hooks(smoltcp::socket::tcp::TxBufferHooks {
+        alloc,
+        free,
+        alloc_rx,
+        free_rx,
+        alloc_large,
+        free_large,
+    });
+}

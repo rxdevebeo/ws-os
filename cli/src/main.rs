@@ -1,0 +1,774 @@
+//! `wsos` — команда разработчика WS-OS (этап 19, блок Г, шаг 1).
+//!
+//! Один бинарь под Linux, macOS и Windows вместо переносимого shell:
+//! манифест и подпись выпуска разбирают те же крейты, что и ядро
+//! (`wsos-manifest`, `wsos-vault`), — проверка у разработчика и на сервере не
+//! расходится. Сборка выпуска (`bundle`), выкатка и консоль (`deploy`,
+//! `status`, `logs`, `rollback`, `confirm`, `backup`, `restore`) перенесены
+//! из `tools/wsos` и `tools/bundle.py`; `tools/wsos` собирает базу скриптами
+//! Linux и зовёт эту команду.
+
+/// Вывод без паники на закрытом приёмнике (`wsos keys | head -1`).
+macro_rules! say {
+    () => {
+        say_raw!("\n")
+    };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
+macro_rules! say_raw {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
+mod bundle;
+mod console;
+mod dev;
+mod devkeys;
+mod devtest;
+mod json;
+mod native;
+mod openssh;
+mod qmp;
+mod report;
+mod tested;
+#[cfg(windows)]
+mod windows;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+wsos — the WS-OS developer command
+
+  wsos keys [--dir DIR]
+      development keys in DIR (default .wsos): release signing, SSH console,
+      host key, image secrets. Created on the first run and never changed
+      afterwards. A production image does not accept them.
+  wsos check MANIFEST
+      parse the manifest with the same code as the kernel; errors carry the
+      line number
+  wsos sign FILE [--key KEY] [--namespace NS]
+      sign FILE into FILE.sig, like ssh-keygen -Y sign -n wsos-release.
+      Key: --key, else WSOS_RELEASE_KEY, else .wsos/keys/release_ed25519,
+      else ~/.config/wsos/release/ed25519
+  wsos verify FILE --pub KEY.pub [--sig FILE.sig] [--namespace NS]
+      check a signature the way the kernel does on release set
+  wsos bundle OUT [--site FAT.img] [--rootfs DIR] [--secrets DIR [--sealed]]
+                  [--manifest FILE] [--base DIR [--append-base]] [--kernel FILE]
+      ramdisk container, byte for byte the same as tools/bundle.py. With
+      --base the base archive goes to OUT.base (--append-base: to the end of
+      OUT, for a boot image). --sealed leaves the private secrets (vault,
+      audit, tls, program, the SSH host key) out: a machine with a TPM keeps
+      its own on the volume
+  wsos version
+
+Development:
+  wsos dev --manifest M.toml --base DIR [--app DIR] [--fresh] [--no-watch]
+           [--port-offset N] [--listen ADDR] [--memory 2G] [--smp 2] [--dir .wsos]
+           [--net user|lab]
+      run the app (--app, default .) in real WS-OS under QEMU: an image with
+      the development keys (.wsos/keys) and secrets from .wsos/secrets, the
+      volume in .wsos/data.img (--fresh: start empty), guest ports on ADDR
+      (127.0.0.1) of the host shifted by N (8000: 22 -> 8022, 3000 -> 11000).
+      Editing app files or the manifest redeploys live; what the kernel reads
+      only at boot (volume, network...) reboots. tools/wsos dev builds the default Bun base when --base is
+      missing. --net lab: the tools/netlab.py lab instead of the QEMU user
+      network: a /32 address and an off-subnet gateway like Hetzner; each
+      host connection reaches the guest from its own address
+      198.51.100.10-13 (bans, per-address limits); no outbound traffic
+  wsos dev report [--dir .wsos]
+      summary of a wsos dev session: syscalls after start, profile and seal
+      denials by syscall, outbound denials by address, restarts, budget peaks
+      and the volume (if the machine is running). Exit code 1 means profile
+      or outbound denials: on a server that is a killed process or a refused
+      connection
+  wsos dev test --manifest M.toml --base DIR [--app DIR] [--quick]
+                [--only WORD,...] [--check URL|/path] [--verify COMMAND] [--list]
+                [--port-offset 9000] [--memory 2G] [--smp 2] [--dir .wsos] [--net lab]
+      machine faults against the app: reset, kill -9 QEMU, reboot, network
+      loss; the full set adds the power button, a VM pause and a crash loop.
+      The machine is the one wsos dev runs, with its own empty volume
+      (.wsos/test). After every fault: the app answers (--check, default /
+      on the first port) without 5xx, the volume is mounted, the cause is in
+      the log and metrics, --verify (WSOS_URL, WSOS_SSH_PORT) succeeds; at
+      the end, the dev report summary. Exit code 1: a failure or profile/
+      outbound denials
+  wsos dev test --wsos [--quick] [--only WORD,...] [--list] [--strict]
+      WS-OS's own failure scenarios from tools/scenarios.txt (blocks data,
+      cause, partial; finding IDs like R4) one by one; logs in
+      out/dev-test/TIME-PID/ (run from the repository). --strict fails on skips.
+
+Deployment and operations (HOST: address or user@address of the SSH console):
+  wsos deploy HOST --manifest M.toml --app DIR --base DIR [--site FAT.img]
+              [--key KEY] [--no-reboot | --live [--exclusive]] [--check URL]
+              [--work DIR] [--skip-native-check] [--same-rights] [--hold]
+              [--dir .wsos | --untested]
+              [--kernel FILE | --image-kernel]
+      build a release (base DIR, the app DIR as /app), sign it, upload it to
+      the inactive slot and reboot into it. The base is uploaded only if the
+      server has a different one. --check URL: wait 120 s for a 2xx and
+      confirm the release, otherwise cancel the trial and return to the old
+      one; without it the release confirms itself after 5 minutes without a
+      failure. --live: no reboot (release set --live). --exclusive (with
+      --live): a migration the old code does not survive: old instances stop
+      until the job is done, requests wait in the gateway, on failure the
+      volume returns to the snapshot taken before the migration
+      (permanently: mode = exclusive on the job).
+      --hold: crashes and errors of the programs do not cancel the trial,
+      only wsos confirm or wsos rollback ends it (docs/technical/OPERATIONS.md: a
+      captured program must not be able to stop its own fix; admin key).
+      The code must have run in wsos dev or wsos dev test (--dir, the last
+      session) without a refused syscall: on the server that is a killed
+      process. --untested deploys without it.
+      Before signing it shows what the manifest changes in the rights of
+      programs (outbound, ports, profile, seal_keep, budgets) against the
+      running release, and in a terminal asks if they grow. --same-rights:
+      refuse any such change (for CI and agents).
+      Native npm modules (.node) without a build for the libc of the base
+      stop the deployment; --skip-native-check: deploy them anyway (unused
+      or optional modules).
+      --kernel FILE: the release brings its own kernel (the .kernel file of
+      tools/build.sh); the image must accept it (secret release/kernel =
+      allow). --image-kernel: back to the kernel of the image.
+      tools/wsos deploy builds the default Bun base when --base is missing.
+      --base here and in dev is a directory or a ready archive (OUT.base of wsos bundle): the
+      archive is the same on Linux, macOS and Windows.
+      Key: --key, else WSOS_RELEASE_KEY, else ~/.config/wsos/release/ed25519
+  wsos rights HOST|OLD.toml --manifest M.toml
+      only the changes of rights: + wider, - narrower, ~ other
+  wsos status HOST [--json]            slots, what runs, programs; --json: summary for
+                                       scripts (health, problems with codes)
+  wsos logs HOST [N|-f]                kernel and program log (default -f)
+  wsos rollback HOST [--no-reboot]     previous release (or cancel the trial)
+  wsos confirm HOST                    confirm a trial release
+  wsos backup HOST FILE.tar [--data-only] [--snapshot NAME]
+      volume export; without --data-only it includes the kernel's own files
+      (secrets, login keys, certificates: keep it like keys)
+  wsos restore HOST FILE.tar [--replace] [--system] [--area NAME]
+      volume from an export, then a reboot; --area: only
+      /data of one program, the others keep theirs (with --replace)
+
+Console environment: WSOS_SSH_KEY (key; for CI a role=deploy key),
+WSOS_SSH_PORT, WSOS_KNOWN_HOSTS (default ~/.config/wsos/ssh/known_hosts if
+present), WSOS_BOOT_TIMEOUT (wait after a reboot, 300 s).
+wsos dev environment (the wsos-dev Docker image sets it): WSOS_BASE (--base),
+WSOS_MANIFEST, WSOS_LISTEN, WSOS_PORT_OFFSET, WSOS_MEMORY, WSOS_SMP;
+WSOS_KERNEL: a prebuilt kernel instead of building with tools/build.sh,
+WSOS_IMAGE_TOOL: its wsos-image; WSOS_REPO: the directory with tools/qemu.sh.
+WSOS_QEMU: native Windows QEMU executable; Windows dev requires WSOS_KERNEL.
+WSOS_DEV_CONSOLE_TIMEOUT and WSOS_DEV_APP_TIMEOUT: SSH and HTTP timeouts in seconds.
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failure::Usage(msg)) => {
+            if !msg.is_empty() {
+                eprintln!("wsos: {msg}");
+            }
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(Failure::Error(msg)) => {
+            eprintln!("wsos: {msg}");
+            ExitCode::FAILURE
+        }
+        Err(Failure::Quiet) => ExitCode::FAILURE,
+    }
+}
+
+enum Failure {
+    Usage(String),
+    Error(String),
+    /// Код 1 без сообщения: всё уже сказано (`dev report` с отказами).
+    Quiet,
+}
+
+impl From<String> for Failure {
+    fn from(s: String) -> Self {
+        Failure::Error(s)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(s: &str) -> Self {
+        Failure::Error(s.to_string())
+    }
+}
+
+fn usage(msg: impl Into<String>) -> Failure {
+    Failure::Usage(msg.into())
+}
+
+/// Разбор `ПОЗИЦИОННЫЕ… [--флаг ЗНАЧЕНИЕ]… [--переключатель]…`: флаги со
+/// значением из `known`, без значения — из `switches`.
+struct Args<'a> {
+    positional: Vec<&'a str>,
+    flags: Vec<(&'a str, &'a str)>,
+    switches: Vec<&'a str>,
+}
+
+impl<'a> Args<'a> {
+    fn parse(args: &'a [String], known: &[&str]) -> Result<Self, Failure> {
+        Self::parse_with(args, known, &[])
+    }
+
+    fn parse_with(args: &'a [String], known: &[&str], switches: &[&str]) -> Result<Self, Failure> {
+        let mut a = Args {
+            positional: Vec::new(),
+            flags: Vec::new(),
+            switches: Vec::new(),
+        };
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            if let Some(name) = arg.strip_prefix("--") {
+                if switches.contains(&name) {
+                    a.switches.push(name);
+                    continue;
+                }
+                if !known.contains(&name) {
+                    return Err(usage(format!("unknown option --{name}")));
+                }
+                let value = it
+                    .next()
+                    .ok_or_else(|| usage(format!("--{name}: needs a value")))?;
+                a.flags.push((name, value));
+            } else {
+                a.positional.push(arg);
+            }
+        }
+        Ok(a)
+    }
+
+    fn flag(&self, name: &str) -> Option<&'a str> {
+        self.flags
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| *v)
+    }
+
+    fn on(&self, name: &str) -> bool {
+        self.switches.contains(&name)
+    }
+
+    fn one(&self, what: &str) -> Result<&'a str, Failure> {
+        match self.positional.as_slice() {
+            [x] => Ok(x),
+            [] => Err(usage(format!("missing {what}"))),
+            _ => Err(usage("unexpected arguments")),
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), Failure> {
+    let Some((cmd, rest)) = args.split_first() else {
+        return Err(usage(""));
+    };
+    match cmd.as_str() {
+        "keys" => keys(&Args::parse(rest, &["dir"])?),
+        "check" => check(Args::parse(rest, &[])?.one("manifest file")?),
+        "sign" => sign(&Args::parse(rest, &["key", "namespace"])?),
+        "verify" => verify(&Args::parse(rest, &["pub", "sig", "namespace"])?),
+        "bundle" => bundle_cmd(&Args::parse_with(
+            rest,
+            &["site", "rootfs", "secrets", "manifest", "base", "kernel"],
+            &["append-base", "sealed"],
+        )?),
+        "deploy" => deploy(&Args::parse_with(
+            rest,
+            &[
+                "manifest", "app", "base", "site", "check", "key", "work", "kernel", "dir",
+            ],
+            &[
+                "no-reboot",
+                "live",
+                "exclusive",
+                "hold",
+                "skip-native-check",
+                "image-kernel",
+                "same-rights",
+                "untested",
+            ],
+        )?),
+        "rights" => rights(&Args::parse(rest, &["manifest"])?),
+        "dev" if rest.first().is_some_and(|r| r == "test") => dev_test(&Args::parse_with(
+            &rest[1..],
+            &[
+                "manifest",
+                "app",
+                "base",
+                "dir",
+                "port-offset",
+                "listen",
+                "memory",
+                "smp",
+                "only",
+                "check",
+                "verify",
+                "net",
+            ],
+            &["quick", "wsos", "list", "strict"],
+        )?),
+        "dev" if rest.first().is_some_and(|r| r == "report") => {
+            let a = Args::parse(&rest[1..], &["dir"])?;
+            if !a.positional.is_empty() {
+                return Err(usage("dev report: unexpected arguments"));
+            }
+            let dir = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
+            match dev::report(&dir)? {
+                0 => Ok(()),
+                _ => Err(Failure::Quiet),
+            }
+        }
+        "dev" => dev_cmd(&Args::parse_with(
+            rest,
+            &[
+                "manifest",
+                "app",
+                "base",
+                "dir",
+                "port-offset",
+                "listen",
+                "memory",
+                "smp",
+                "net",
+            ],
+            &["fresh", "no-watch"],
+        )?),
+        "status" => {
+            let a = Args::parse(rest, &["json"])?;
+            Ok(console::status(a.one("HOST")?, a.on("json"))?)
+        }
+        "logs" => {
+            let a = Args::parse(rest, &[])?;
+            match a.positional.as_slice() {
+                [host] => Ok(console::logs(host, None)?),
+                [host, what] => Ok(console::logs(host, Some(what))?),
+                _ => Err(usage("logs HOST [N|-f]")),
+            }
+        }
+        "rollback" => {
+            let a = Args::parse_with(rest, &[], &["no-reboot"])?;
+            Ok(console::rollback(a.one("HOST")?, !a.on("no-reboot"))?)
+        }
+        "confirm" => Ok(console::confirm(Args::parse(rest, &[])?.one("HOST")?)?),
+        "backup" => {
+            let a = Args::parse_with(rest, &["snapshot"], &["data-only"])?;
+            let [host, file] = a.positional.as_slice() else {
+                return Err(usage("backup HOST FILE.tar"));
+            };
+            Ok(console::backup(
+                host,
+                Path::new(file),
+                a.on("data-only"),
+                a.flag("snapshot"),
+            )?)
+        }
+        "restore" => {
+            let a = Args::parse_with(rest, &["area"], &["replace", "system"])?;
+            let [host, file] = a.positional.as_slice() else {
+                return Err(usage("restore HOST FILE.tar"));
+            };
+            let mut flags: Vec<&str> = ["--replace", "--system"]
+                .into_iter()
+                .filter(|f| a.on(&f[2..]))
+                .collect();
+            if let Some(area) = a.flag("area") {
+                flags.extend(["--area", console::console_word("area", area)?]);
+            }
+            Ok(console::restore(host, Path::new(file), &flags)?)
+        }
+        "version" | "--version" => {
+            say!("wsos {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "help" | "--help" | "-h" => {
+            say_raw!("{USAGE}");
+            Ok(())
+        }
+        other => Err(usage(format!("unknown command {other}"))),
+    }
+}
+
+fn keys(a: &Args) -> Result<(), Failure> {
+    if !a.positional.is_empty() {
+        return Err(usage("keys: unexpected arguments"));
+    }
+    let dir = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
+    let dk = devkeys::ensure(&dir)?;
+    if dk.created.is_empty() {
+        say!("development keys in {}: already there", dir.display());
+    } else {
+        say!(
+            "development keys in {}: created {}",
+            dir.display(),
+            dk.created.join(", ")
+        );
+    }
+    for (name, key) in [
+        ("release signing", &dk.release),
+        ("SSH console    ", &dk.console),
+        ("host key       ", &dk.host),
+    ] {
+        say!("  {name} {}", openssh::fingerprint(&key.public()));
+    }
+    say!();
+    say!("For tools/build.sh and tools/wsos:");
+    say!("  WSOS_SSH_DIR={}", dk.ssh_dir().display());
+    say!("  SECRETS={}", dk.image_secrets().display());
+    say!("  WSOS_RELEASE_KEY={}", dk.release_key().display());
+    say!("  WSOS_SSH_KEY={}", dk.console_key().display());
+    say!(
+        "Program secrets: {} (program/NAME/SECRET).",
+        dir.join("secrets").display()
+    );
+    Ok(())
+}
+
+fn check(path: &str) -> Result<(), Failure> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let m = wsos_manifest::Manifest::parse(&text)
+        .map_err(|e| format!("{path}:{}: {}", e.line, e.msg))?;
+    for p in &m.programs {
+        let mut line = format!(
+            "program {} (profile {}",
+            p.process.name, p.process.profile.name
+        );
+        if let Some(port) = p.port {
+            line.push_str(&format!(", port {port}"));
+        }
+        if p.instances > 1 {
+            line.push_str(&format!(", {} instances", p.instances));
+        }
+        if p.tls {
+            line.push_str(&format!(", TLS on {}", m.tls_port));
+        }
+        say!("{line})");
+    }
+    for j in &m.jobs {
+        say!("job {}", j.process.name);
+    }
+    // Без фильтра вызовов, `outbound` и пределов портов (аудит 2026-12-14,
+    // п. 3.4): манифест принимается, но выкатывать его на рабочую машину —
+    // осознанно.
+    let unrestricted = m
+        .programs
+        .iter()
+        .map(|p| &p.process)
+        .chain(m.jobs.iter().map(|j| &j.process))
+        .filter(|p| p.profile.is_unrestricted());
+    for p in unrestricted {
+        say!(
+            "WARNING: {}: profile = \"unrestricted\" turns off the syscall filter, outbound rules and port limits",
+            p.name
+        );
+    }
+    Ok(())
+}
+
+/// Ключ подписи по умолчанию: WSOS_RELEASE_KEY, ключ разработки проекта,
+/// ключ владельца в ~/.config/wsos.
+fn default_release_key() -> Option<PathBuf> {
+    if let Some(k) = std::env::var_os("WSOS_RELEASE_KEY") {
+        return Some(PathBuf::from(k));
+    }
+    let dev = Path::new(devkeys::DEFAULT_DIR).join("keys/release_ed25519");
+    if dev.exists() {
+        return Some(dev);
+    }
+    console::config_file("wsos/release/ed25519")
+}
+
+fn namespace<'a>(a: &Args<'a>) -> &'a str {
+    a.flag("namespace")
+        .unwrap_or(wsos_manifest::release::NAMESPACE)
+}
+
+fn open(path: &str) -> Result<fs::File, Failure> {
+    fs::File::open(path).map_err(|e| Failure::Error(format!("{path}: {e}")))
+}
+
+fn sign(a: &Args) -> Result<(), Failure> {
+    let file = a.one("file to sign")?;
+    let key_path = match a.flag("key") {
+        Some(k) => PathBuf::from(k),
+        None => {
+            default_release_key().ok_or("no signing key: pass --key or set WSOS_RELEASE_KEY")?
+        }
+    };
+    if console::needs_ssh_keygen(&key_path) {
+        console::ssh_keygen_sign(&key_path, namespace(a), Path::new(file))?;
+        say!("{file}.sig: signed");
+        return Ok(());
+    }
+    let text = fs::read_to_string(&key_path).map_err(|e| {
+        format!(
+            "signing key {}: {e} (wsos keys creates a development key)",
+            key_path.display()
+        )
+    })?;
+    let key = openssh::PrivateKey::from_openssh(&text)
+        .map_err(|e| format!("{}: {e}", key_path.display()))?;
+    let sig = key.sign(namespace(a), open(file)?)?;
+    let out = format!("{file}.sig");
+    fs::write(&out, sig).map_err(|e| format!("{out}: {e}"))?;
+    say!(
+        "{out}: signed with key {}",
+        openssh::fingerprint(&key.public())
+    );
+    Ok(())
+}
+
+fn verify(a: &Args) -> Result<(), Failure> {
+    let file = a.one("file to verify")?;
+    let pub_path = a
+        .flag("pub")
+        .ok_or_else(|| usage("verify: --pub is required"))?;
+    let key = openssh::parse_public(
+        &fs::read_to_string(pub_path).map_err(|e| format!("{pub_path}: {e}"))?,
+    )
+    .map_err(|e| format!("{pub_path}: {e}"))?;
+    let sig_path = a
+        .flag("sig")
+        .map_or_else(|| format!("{file}.sig"), String::from);
+    let sig = fs::read_to_string(&sig_path).map_err(|e| format!("{sig_path}: {e}"))?;
+    openssh::verify(&sig, &key, namespace(a), open(file)?).map_err(|e| format!("{file}: {e}"))?;
+    say!(
+        "{file}: signature is valid ({})",
+        openssh::key_fingerprint(&key)
+    );
+    Ok(())
+}
+
+fn bundle_cmd(a: &Args) -> Result<(), Failure> {
+    let out = a.one("container file OUT")?;
+    let mut spec = bundle::Spec::default();
+    // Разделы — в порядке ключей командной строки, как у bundle.py.
+    for (name, value) in &a.flags {
+        match *name {
+            "site" | "manifest" => {
+                let data = fs::read(value).map_err(|e| format!("{value}: {e}"))?;
+                spec.add(if *name == "site" { "site" } else { "manifest" }, data);
+            }
+            "rootfs" => spec.add("rootfs", bundle::cpio(Path::new(value))?),
+            "secrets" => spec.add(
+                "secrets",
+                bundle::cpio_secrets(Path::new(value), a.on("sealed"))?,
+            ),
+            "base" => spec.set_base(bundle::base_archive(Path::new(value))?),
+            "kernel" => spec.set_kernel(Path::new(value))?,
+            _ => unreachable!("options are listed in run"),
+        }
+    }
+    spec.append_base = a.on("append-base");
+    if spec.append_base && spec.base.is_none() {
+        return Err(usage("--append-base needs --base"));
+    }
+    let w = bundle::write(Path::new(out), spec)?;
+    say!("{}", w.summary);
+    Ok(())
+}
+
+fn deploy(a: &Args) -> Result<(), Failure> {
+    let host = a.one("HOST")?;
+    let need = |name: &str| {
+        a.flag(name)
+            .map(Path::new)
+            .ok_or_else(|| usage(format!("deploy: --{name} is required")))
+    };
+    let manifest = need("manifest")?;
+    if !manifest.is_file() {
+        return Err(format!("--manifest: no file {}", manifest.display()).into());
+    }
+    if a.flag("kernel").is_some() && (a.on("live") || a.on("image-kernel")) {
+        return Err(usage(
+            "deploy: --kernel needs a reboot and excludes --live and --image-kernel",
+        ));
+    }
+    if a.on("live") && a.on("no-reboot") {
+        return Err(usage("--live and --no-reboot cannot be combined"));
+    }
+    if a.on("exclusive") && !a.on("live") {
+        return Err(usage("--exclusive needs --live"));
+    }
+    let d = console::Deploy {
+        manifest,
+        app: need("app")?,
+        base: need("base")?,
+        site: a.flag("site").map(Path::new),
+        kernel: a.flag("kernel").map(Path::new),
+        image_kernel: a.on("image-kernel"),
+        check: a.flag("check"),
+        key: console::deploy_key(a.flag("key"))?,
+        reboot: !a.on("no-reboot"),
+        live: a.on("live"),
+        exclusive: a.on("exclusive"),
+        hold: a.on("hold"),
+        same_rights: a.on("same-rights"),
+        tested: (!a.on("untested"))
+            .then(|| PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR))),
+        // В каталоге сеанса: он в выпуск не идёт, даже когда приложение — `.`.
+        work: a.flag("work").map_or_else(
+            || PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR)).join("deploy"),
+            PathBuf::from,
+        ),
+    };
+    if !a.on("skip-native-check") {
+        native::check(d.app, d.base)
+            .map_err(|e| format!("{e}\nor deploy as is with --skip-native-check"))?;
+    }
+    Ok(console::deploy(host, &d)?)
+}
+
+/// `rights`: что новый манифест меняет в правах программ.
+fn rights(a: &Args) -> Result<(), Failure> {
+    let path = a
+        .flag("manifest")
+        .ok_or_else(|| usage("rights: --manifest is required"))?;
+    let read = |path: &str| -> Result<wsos_manifest::Manifest, Failure> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        Ok(wsos_manifest::Manifest::parse(&text)
+            .map_err(|e| format!("{path}: line {}: {}", e.line, e.msg))?)
+    };
+    let new = read(path)?;
+    let old = a.one("HOST or the old manifest")?;
+    let diff = if Path::new(old).is_file() {
+        read(old)?.rights_diff(&new)
+    } else {
+        console::rights(&console::Console::new(old), &new)
+            .ok_or_else(|| format!("{old} does not show its manifest"))?
+    };
+    if diff.is_empty() {
+        println!("rights: the same");
+    }
+    for line in diff {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn dev_cmd(a: &Args) -> Result<(), Failure> {
+    if !a.positional.is_empty() {
+        return Err(usage("dev: unexpected arguments"));
+    }
+    let dir = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
+    let opts = dev_options(a, dir.join("run"), dir.join("data.img"), 8000)?;
+    if let Err(e) = native::check(&opts.app, &opts.base) {
+        eprintln!("wsos: warning: {e}");
+    }
+    Ok(dev::run(opts)?)
+}
+
+fn dev_test(a: &Args) -> Result<(), Failure> {
+    if !a.positional.is_empty() {
+        return Err(usage("dev test: unexpected arguments"));
+    }
+    if a.on("strict") && !a.on("wsos") {
+        return Err(usage("dev test: --strict requires --wsos"));
+    }
+    let only: Vec<String> = a
+        .flag("only")
+        .map(|o| {
+            o.split(',')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let code = if a.on("wsos") {
+        devtest::run_wsos(devtest::WsosOptions {
+            quick: a.on("quick"),
+            only,
+            list: a.on("list"),
+            strict: a.on("strict"),
+        })?
+    } else if a.on("list") {
+        // Список не требует манифеста.
+        devtest::list(a.on("quick"), &only)?
+    } else {
+        let dir = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
+        let run = devtest::test_dir(&dir);
+        let mut dev = dev_options(a, run.clone(), run.join("data.img"), 9000)?;
+        // Сценарии — с чистого тома и без слежки за файлами.
+        dev.fresh = true;
+        dev.watch = false;
+        dev.echo = false;
+        dev.qmp = Some(qmp::free_port()?);
+        devtest::run(devtest::Options {
+            dev,
+            quick: a.on("quick"),
+            only,
+            check: a.flag("check").map(String::from),
+            verify: a.flag("verify").map(String::from),
+        })?
+    };
+    match code {
+        0 => Ok(()),
+        _ => Err(Failure::Quiet),
+    }
+}
+
+fn dev_options(
+    a: &Args,
+    run: PathBuf,
+    data: PathBuf,
+    offset: u32,
+) -> Result<dev::Options, Failure> {
+    // Флаг, иначе переменная окружения (образ wsos-dev задаёт WSOS_BASE,
+    // WSOS_LISTEN, WSOS_PORT_OFFSET).
+    let flag = |name: &str, var: &str| {
+        a.flag(name)
+            .map(String::from)
+            .or_else(|| std::env::var(var).ok().filter(|v| !v.is_empty()))
+    };
+    let need = |name: &str, var: &str| {
+        flag(name, var)
+            .map(PathBuf::from)
+            .ok_or_else(|| usage(format!("dev: --{name} is required (or {var})")))
+    };
+    let number = |name: &str, var: &str, default: u32| -> Result<u32, Failure> {
+        flag(name, var).map_or(Ok(default), |v| {
+            v.parse()
+                .map_err(|_| usage(format!("--{name}: expected a number, got {v}")))
+        })
+    };
+    Ok(dev::Options {
+        manifest: need("manifest", "WSOS_MANIFEST")?,
+        app: PathBuf::from(a.flag("app").unwrap_or(".")),
+        base: need("base", "WSOS_BASE")?,
+        dir: PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR)),
+        fresh: a.on("fresh"),
+        port_offset: number("port-offset", "WSOS_PORT_OFFSET", offset)?,
+        // Адрес уходит в `-netdev user,...,hostfwd=tcp:{listen}:...`: строка с
+        // запятой добавила бы свои параметры netdev (smb=, guestfwd=). Только
+        // адрес IPv4, как его принимает hostfwd (аудит 2026-12-17, проход 3, M5).
+        listen: match flag("listen", "WSOS_LISTEN") {
+            None => "127.0.0.1".into(),
+            Some(v) => v
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| usage(format!("--listen: expected an IPv4 address, got {v}")))?
+                .to_string(),
+        },
+        memory: flag("memory", "WSOS_MEMORY").unwrap_or_else(|| "2G".into()),
+        smp: number("smp", "WSOS_SMP", 2)?,
+        watch: !a.on("no-watch"),
+        run,
+        data,
+        echo: true,
+        qmp: None,
+        net_lab: match a.flag("net").unwrap_or("user") {
+            "user" => false,
+            "lab" => true,
+            other => return Err(usage(format!("--net: expected user or lab, got {other}"))),
+        },
+    })
+}

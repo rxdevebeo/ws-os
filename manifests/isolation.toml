@@ -1,0 +1,20 @@
+# Манифест проверки изоляции программ (tools/test-isolation.sh): victim
+# кладёт файлы в свои /data и /tmp, app пытается добраться до них, до кода
+# victim и до общих файлов выпуска. Обе — без seal.
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/volume.js"]
+profile = "bun"
+file_locks = true
+port = 3000
+code = ["/app/volume.js"]
+# Своя копия каталога выпуска: правки видит только app и только до перезапуска.
+writable = ["/etc"]
+
+[program.victim]
+command = ["/bin/bun", "/app/isolation-victim.js"]
+profile = "bun"
+restart = true
+code = ["/app/isolation-victim.js"]

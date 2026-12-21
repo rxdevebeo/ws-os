@@ -1,0 +1,14 @@
+# Настоящее приложение на Python (этап 12): httpbin 0.10.4
+# (github.com/postmanlabs/httpbin) — HTTP-сервис для проверки запросов и
+# ответов: эхо аргументов, заголовков, JSON и форм, коды, редиректы, cookies,
+# Basic-аутентификация, сжатие gzip/deflate/brotli, поток. Flask на сервере
+# werkzeug с потоками (app.run), без базы и без правок кода; процесс
+# запечатан. Сборка — tools/py-realapps.sh, проверка —
+# tools/test-python-apps.sh.
+
+[program.httpbin]
+command = ["/usr/bin/python3.12", "-m", "httpbin.core", "--port", "3000", "--host", "127.0.0.1"]
+profile = "python"
+port = 3000
+memory_mib = 256
+seal = true

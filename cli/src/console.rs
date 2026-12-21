@@ -1,0 +1,976 @@
+//! Выкатка и эксплуатация через консоль SSH ядра (этап 15; перенос
+//! `tools/wsos` на shell, этап 19, блок Г).
+//!
+//! Консоль — системный `ssh` (OpenSSH есть в Linux, macOS и Windows 10+):
+//! ключи, агент, `known_hosts` и `~/.ssh/config` — как у владельца в
+//! терминале. Проверка `--check` — системный `curl`. Подпись — своя
+//! (`openssh.rs`), для ключа с парольной фразой — `ssh-keygen -Y sign`.
+//!
+//! Безопасность та же, что у скрипта: ядро принимает только выпуск,
+//! подписанный ключом из образа, и проверяет базу по SHA-256 из подписанной
+//! ссылки; ключ консоли без ключа подписи код не поменяет.
+
+use crate::json::Value;
+use crate::bundle;
+use crate::openssh;
+use std::fs;
+use std::io::{BufRead as _, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+macro_rules! note {
+    ($($arg:tt)*) => { eprintln!("wsos: {}", format!($($arg)*)) };
+}
+
+/// Консоль сервера: `ssh` с параметрами из окружения, как у `tools/wsos`.
+pub struct Console {
+    host: String,
+    opts: Vec<String>,
+    cwd: Option<PathBuf>,
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+pub fn config_file(relative: &str) -> Option<PathBuf> {
+    if let Some(dir) = env("XDG_CONFIG_HOME") {
+        return Some(Path::new(&dir).join(relative));
+    }
+    let home = env("HOME").map(|h| Path::new(&h).join(".config").join(relative));
+    let appdata = env("APPDATA").map(|h| Path::new(&h).join(relative));
+    if cfg!(windows) {
+        return appdata
+            .as_ref()
+            .filter(|p| p.is_file())
+            .cloned()
+            .or_else(|| home.as_ref().filter(|p| p.is_file()).cloned())
+            .or(appdata)
+            .or(home);
+    }
+    home.or(appdata)
+}
+
+pub const NULL_FILE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+impl Console {
+    pub fn new(host: &str) -> Console {
+        let mut opts: Vec<String> = [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "ConnectTimeout=10",
+        ]
+        .map(String::from)
+        .to_vec();
+        if let Some(key) = env("WSOS_SSH_KEY") {
+            opts.extend(["-i".into(), key, "-o".into(), "IdentitiesOnly=yes".into()]);
+        }
+        if let Some(port) = env("WSOS_SSH_PORT") {
+            opts.extend(["-p".into(), port]);
+        }
+        // Свои ключи хоста — для тестов в QEMU (каждый запуск — новый ключ).
+        if env("WSOS_SSH_INSECURE").is_some() {
+            opts.extend(
+                [
+                    "-F",
+                    "none",
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    // Не `none`: с ним OpenSSH отвергает новый ключ и при
+                    // StrictHostKeyChecking=no (проверено на 9.6).
+                    &format!("UserKnownHostsFile={NULL_FILE}"),
+                    "-o",
+                    "GlobalKnownHostsFile=none",
+                ]
+                .map(String::from),
+            );
+        } else if let Some(k) = env("WSOS_KNOWN_HOSTS")
+            .map(PathBuf::from)
+            .or_else(|| config_file("wsos/ssh/known_hosts"))
+            .filter(|k| k.is_file())
+        {
+            opts.extend(["-o".into(), format!("UserKnownHostsFile={}", k.display())]);
+        }
+        Console {
+            host: host.to_string(),
+            opts,
+            cwd: None,
+        }
+    }
+
+    /// Консоль со своими параметрами ssh (`wsos dev`: ключ и `known_hosts`
+    /// проекта), без окружения.
+    pub fn with_opts(host: &str, opts: Vec<String>, cwd: PathBuf) -> Console {
+        Console {
+            host: host.to_string(),
+            opts,
+            cwd: Some(cwd),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_parts(&self) -> (&str, &[String], Option<&Path>) {
+        (&self.host, &self.opts, self.cwd.as_deref())
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new("ssh");
+        if let Some(cwd) = &self.cwd {
+            c.current_dir(cwd);
+        }
+        // `--`: адрес, начатый с `-` (`-oProxyCommand=...`), — не опция ssh,
+        // которая выполнила бы команду на этой машине (аудит 2026-12-16, H15).
+        c.args(&self.opts).arg("--").arg(&self.host).args(args);
+        c
+    }
+
+    /// Команда без ввода; вывод — в терминал. Ошибка — код ssh.
+    pub fn run(&self, args: &[&str]) -> Result<(), String> {
+        let status = self
+            .command(args)
+            .stdin(Stdio::null())
+            .status()
+            .map_err(spawn_error)?;
+        status
+            .success()
+            .then_some(())
+            .ok_or_else(|| format!("{}: {status}", args.join(" ")))
+    }
+
+    /// Команда с вводом из терминала (`log -f`: прервать — Ctrl+C).
+    pub fn interactive(&self, args: &[&str]) -> Result<(), String> {
+        let status = self.command(args).status().map_err(spawn_error)?;
+        status
+            .success()
+            .then_some(())
+            .ok_or_else(|| format!("{}: {status}", args.join(" ")))
+    }
+
+    /// Вывод команды. `Err` — вывод при неуспехе (в нём причина от ядра).
+    pub fn output(&self, args: &[&str]) -> Result<String, String> {
+        self.feed(args, &mut std::io::empty())
+    }
+
+    /// Команда с вводом из `input`; вывод — строкой, как `out=$(… | ssh …)`.
+    pub fn feed(&self, args: &[&str], input: &mut dyn Read) -> Result<String, String> {
+        self.feed_showing(args, input, |_| false)
+    }
+
+    /// [`feed`](Self::feed), а строки `show` — сразу на экран, не в ответ:
+    /// миграция при выкатке идёт минуты.
+    fn feed_showing(
+        &self,
+        args: &[&str],
+        input: &mut dyn Read,
+        show: fn(&str) -> bool,
+    ) -> Result<String, String> {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(spawn_error)?;
+        let mut stdin = child.stdin.take().expect("stdin piped");
+        let stdout = child.stdout.take().expect("stdout piped");
+        // Вывод читается в своём потоке: ядро может отвечать, не дочитав ввод.
+        let reader = std::thread::spawn(move || {
+            let mut stdout = std::io::BufReader::new(stdout);
+            let (mut out, mut line) = (Vec::new(), Vec::new());
+            while stdout.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let text = String::from_utf8_lossy(&line);
+                if show(&text) {
+                    println!("{}", text.trim_end());
+                } else {
+                    out.extend_from_slice(&line);
+                }
+                line.clear();
+            }
+            out
+        });
+        let copied = std::io::copy(input, &mut stdin);
+        drop(stdin);
+        let out = reader.join().unwrap_or_default();
+        let status = child.wait().map_err(|e| format!("ssh: {e}"))?;
+        let text = String::from_utf8_lossy(&out).trim_end().to_string();
+        if !status.success() {
+            return Err(if text.is_empty() {
+                format!("{}: {status}", args.join(" "))
+            } else {
+                text
+            });
+        }
+        // Ввод оборвался, а консоль ответила успехом — так не бывает, но
+        // молча принимать неполную заливку нельзя.
+        copied.map_err(|e| format!("upload interrupted: {e}"))?;
+        Ok(text)
+    }
+
+    /// Ответ команды в JSON (`--json` добавляется).
+    pub fn ask(&self, args: &[&str]) -> Result<Value, Refusal> {
+        self.ask_with(args, &mut std::io::empty())
+    }
+
+    /// [`ask`](Self::ask) с вводом из `input`. Отказ ядра — с его кодом; ssh
+    /// не соединился или ядро ответило не JSON — без кода.
+    pub fn ask_with(&self, args: &[&str], input: &mut dyn Read) -> Result<Value, Refusal> {
+        let args = [args, &["--json"]].concat();
+        match self.feed(&args, input) {
+            Ok(text) => Value::parse(&text).map_err(Refusal::from),
+            Err(text) => Err(match Value::parse(&text) {
+                Ok(v) => Refusal {
+                    code: v.get("error").get("code").str().map(String::from),
+                    text: v.get("error").get("text").str().unwrap_or(&text).into(),
+                },
+                Err(_) => Refusal::from(text),
+            }),
+        }
+    }
+
+    /// Вывод команды в файл (`volume export`). `Ok(false)` — ssh неуспешен.
+    fn to_file(&self, args: &[&str], file: fs::File) -> Result<bool, String> {
+        let status = self
+            .command(args)
+            .stdin(Stdio::null())
+            .stdout(file)
+            .status()
+            .map_err(spawn_error)?;
+        Ok(status.success())
+    }
+
+    /// Консоль отвечает (`uptime` успешен); ошибки ssh не показываются —
+    /// для ожидания загрузки.
+    pub fn probe(&self) -> Result<(), String> {
+        let probe = self
+            .command(&["uptime"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+            .map_err(spawn_error)?;
+        if probe.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&probe.stderr);
+        if err.trim().is_empty() {
+            Err(format!("ssh: {}", probe.status))
+        } else {
+            Err(err.trim().into())
+        }
+    }
+
+    /// Ждать консоль после перезагрузки и показать, что загрузилось.
+    pub fn wait_up(&self) -> Result<(), String> {
+        let limit = env("WSOS_BOOT_TIMEOUT")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300u64);
+        let deadline = Instant::now() + Duration::from_secs(limit);
+        std::thread::sleep(Duration::from_secs(5));
+        while self.probe().is_err() {
+            if Instant::now() >= deadline {
+                return Err(format!("the console did not answer within {limit} s"));
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        // Ядро без `--json` (до 19 декабря 2026) просто промолчит.
+        if let Ok(v) = self.ask(&["release"]) {
+            note!("running: {}", running(&v));
+        }
+        Ok(())
+    }
+
+    pub fn reboot_into(&self) -> Result<(), String> {
+        self.output(&["reboot"])
+            .map_err(|e| format!("reboot failed: {e}"))?;
+        note!("rebooting...");
+        self.wait_up()
+    }
+
+    /// Перезагрузка в прежний выпуск после отмены пробы — если он ещё не
+    /// работает: подменённый на ходу ядро возвращает само.
+    fn reboot_into_previous(&self) -> Result<(), String> {
+        // Не ответило или ядро без `--json` — перезагрузка, как раньше.
+        let v = self.ask(&["release"]).unwrap_or(Value::Null);
+        if next_boot_runs(&v) {
+            note!("running: {}", running(&v));
+            return Ok(());
+        }
+        self.reboot_into()
+    }
+}
+
+/// Отказ команды с `--json`.
+#[derive(Debug)]
+pub struct Refusal {
+    /// Код причины (docs/technical/CONSOLE.md).
+    pub code: Option<String>,
+    pub text: String,
+}
+
+impl Refusal {
+    pub fn is(&self, code: &str) -> bool {
+        self.code.as_deref() == Some(code)
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(text: String) -> Refusal {
+        Refusal { code: None, text }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// По ответу `release --json`: следующая загрузка дала бы то, что уже работает.
+fn next_boot_runs(v: &Value) -> bool {
+    v.get("enabled").is_true() && v.get("running") == v.get("next_boot")
+}
+
+/// Что работает, по ответу `release --json`.
+fn running(v: &Value) -> String {
+    let Some(slot) = v.get("running").str() else {
+        return "image bundle".into();
+    };
+    let trial = if v.get("trial").is_true() {
+        " (trial: wsos confirm or wsos rollback)"
+    } else {
+        ""
+    };
+    format!("slot {slot}{trial}")
+}
+
+fn spawn_error(e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        "no ssh command (the OpenSSH client is required)".into()
+    } else {
+        format!("ssh: {e}")
+    }
+}
+
+/// Ключ подписи выкатки: `--key`, иначе WSOS_RELEASE_KEY, иначе
+/// `~/.config/wsos/release/ed25519`. Ключ разработки `.wsos/keys` сюда не
+/// подставляется: выкатка идёт на сервер, и чужой ключ дал бы лишь отказ.
+pub fn deploy_key(flag: Option<&str>) -> Result<PathBuf, String> {
+    let key = flag
+        .map(PathBuf::from)
+        .or_else(|| env("WSOS_RELEASE_KEY").map(PathBuf::from))
+        .or_else(|| config_file("wsos/release/ed25519"))
+        .ok_or("no signing key: pass --key or set WSOS_RELEASE_KEY")?;
+    if !key.is_file() {
+        return Err(format!(
+            "no signing key {} (--key, WSOS_RELEASE_KEY)",
+            key.display()
+        ));
+    }
+    Ok(key)
+}
+
+/// Путь, который программа не примет за опцию: `-x` — `./-x` (аудит
+/// 2026-12-16, H15).
+fn not_an_option(p: &Path) -> std::path::PathBuf {
+    if p.as_os_str().to_string_lossy().starts_with('-') {
+        Path::new(".").join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Слово команды консоли от пользователя: без пробелов и управляющих
+/// символов — ssh склеивает слова в одну строку, и `daily --system` стало
+/// бы двумя (аудит 2026-12-16, H15).
+pub fn console_word<'a>(what: &str, w: &'a str) -> Result<&'a str, String> {
+    if w.is_empty() || w.len() > 128 || w.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{what}: one word without spaces: {w:?}"));
+    }
+    Ok(w)
+}
+
+/// Подписать может только `ssh-keygen`: ключ с парольной фразой (спросит её),
+/// в устройстве FIDO2 (попросит коснуться) или открытая часть ключа, который
+/// держит агент.
+pub fn needs_ssh_keygen(key_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(key_path) else {
+        return false;
+    };
+    openssh::parse_public(&text).is_ok()
+        || openssh::PrivateKey::from_openssh(&text)
+            .is_err_and(|e| e.contains("passphrase") || e.contains("hardware"))
+}
+
+/// `ssh-keygen -Y sign`: подпись в `file.sig`.
+pub fn ssh_keygen_sign(key_path: &Path, namespace: &str, file: &Path) -> Result<(), String> {
+    let _ = fs::remove_file(bundle::suffixed(file, ".sig"));
+    let status = Command::new("ssh-keygen")
+        .args(["-q", "-Y", "sign", "-n", namespace, "-f"])
+        .arg(not_an_option(key_path))
+        .arg(not_an_option(file))
+        .status()
+        .map_err(|e| format!("ssh-keygen: {e}"))?;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| "signing failed".to_string())
+}
+
+/// Подпись `file` в `file.sig`.
+pub fn sign_file(key_path: &Path, file: &Path) -> Result<(), String> {
+    if needs_ssh_keygen(key_path) {
+        return ssh_keygen_sign(key_path, wsos_manifest::release::NAMESPACE, file);
+    }
+    let text = fs::read_to_string(key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
+    let sig_path = bundle::suffixed(file, ".sig");
+    match openssh::PrivateKey::from_openssh(&text) {
+        Ok(key) => {
+            let data = fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let sig = key.sign(wsos_manifest::release::NAMESPACE, data)?;
+            fs::write(&sig_path, sig).map_err(|e| format!("{}: {e}", sig_path.display()))
+        }
+        Err(e) => Err(format!("{}: {e}", key_path.display())),
+    }
+}
+
+pub struct Deploy<'a> {
+    pub manifest: &'a Path,
+    /// Каталог приложения: в выпуске — `/app`.
+    pub app: &'a Path,
+    pub base: &'a Path,
+    pub site: Option<&'a Path>,
+    /// Ядро выпуска (`--kernel`) или возврат к ядру образа.
+    pub kernel: Option<&'a Path>,
+    pub image_kernel: bool,
+    pub check: Option<&'a str>,
+    pub key: PathBuf,
+    pub reboot: bool,
+    pub live: bool,
+    /// С `live`: монопольная миграция (`release set --live --exclusive`).
+    pub exclusive: bool,
+    /// Падения и ошибки программ пробу не отменяют (`release set --hold`).
+    pub hold: bool,
+    /// Отказаться, если выпуск меняет права программ (`--same-rights`).
+    pub same_rights: bool,
+    /// Каталог сеансов `wsos dev`, которые должны были проверить этот код
+    /// (`tested`); `None` — `--untested`.
+    pub tested: Option<PathBuf>,
+    /// Куда класть выпуск (по умолчанию `.wsos/deploy`).
+    pub work: PathBuf,
+}
+
+fn kib(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len() / 1024).unwrap_or(0)
+}
+
+/// Что манифест `new` меняет в правах против работающего на сервере; `None`
+/// — сервер своего манифеста не показал.
+pub fn rights(console: &Console, new: &wsos_manifest::Manifest) -> Option<Vec<String>> {
+    let text = console.output(&["release", "manifest"]).ok()?;
+    Some(wsos_manifest::Manifest::parse(&text).ok()?.rights_diff(new))
+}
+
+/// Показывает разницу прав до подписи. Расширение в терминале — с вопросом:
+/// подпись и есть согласие с ней.
+fn show_rights(host: &str, d: &Deploy, diff: Option<&[String]>) -> Result<(), String> {
+    use std::io::{BufRead, IsTerminal};
+    let Some(diff) = diff else {
+        if d.same_rights {
+            return Err(format!(
+                "--same-rights: {host} does not show its manifest (an older kernel or no answer)"
+            ));
+        }
+        note!("{host} does not show its manifest: rights are compared when it stores the release");
+        return Ok(());
+    };
+    if diff.is_empty() {
+        note!("rights: the same as in the running release");
+        return Ok(());
+    }
+    note!("rights change against the running release (+ wider, - narrower, ~ other):");
+    for line in diff {
+        eprintln!("  {line}");
+    }
+    if d.same_rights {
+        return Err("--same-rights: not signed: show these changes to a person".into());
+    }
+    let wider = diff.iter().any(|l| !l.starts_with('-'));
+    if wider && std::io::stdin().is_terminal() {
+        eprint!("sign and deploy it? [y/N] ");
+        let mut answer = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut answer);
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            return Err("not signed".into());
+        }
+    }
+    Ok(())
+}
+
+/// Собрать выпуск, подписать, залить в недействующий слот и перезагрузить в
+/// него; с `check` — дождаться 2xx и подтвердить, иначе отменить пробу.
+pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
+    let text =
+        fs::read_to_string(d.manifest).map_err(|e| format!("{}: {e}", d.manifest.display()))?;
+    let new = wsos_manifest::Manifest::parse(&text).map_err(|e| {
+        format!(
+            "manifest {} has an error: line {}: {}",
+            d.manifest.display(),
+            e.line,
+            e.msg
+        )
+    })?;
+    if !d.base.exists() {
+        return Err(format!("--base: no directory or archive {}", d.base.display()));
+    }
+    let layer = bundle::app_layer(d.app)?;
+    if let Some(dir) = &d.tested {
+        let app = crate::tested::app_hash(&layer);
+        crate::tested::check(&crate::tested::sessions(dir), &app, &new).map_err(|e| {
+            format!(
+                "{e}\nrun wsos dev test --manifest {} (or wsos dev and the tests of the app), or deploy as is with --untested",
+                d.manifest.display()
+            )
+        })?;
+    }
+    let console = Console::new(host);
+    show_rights(host, d, rights(&console, &new).as_deref())?;
+    fs::create_dir_all(&d.work).map_err(|e| format!("{}: {e}", d.work.display()))?;
+    let img = d.work.join("release.img");
+    for p in [
+        &img,
+        &bundle::suffixed(&img, ".sig"),
+        &bundle::suffixed(&img, ".base"),
+    ] {
+        let _ = fs::remove_file(p);
+    }
+    let mut spec = bundle::Spec::default();
+    if let Some(site) = d.site {
+        spec.add(
+            "site",
+            fs::read(site).map_err(|e| format!("{}: {e}", site.display()))?,
+        );
+    }
+    spec.add("rootfs", layer);
+    spec.add("manifest", text.into_bytes());
+    if let Some(kernel) = d.kernel {
+        spec.set_kernel(kernel)?;
+    }
+    spec.set_base(bundle::base_archive(d.base)?);
+    let w = bundle::write(&img, spec)?;
+    eprintln!("{}", w.summary);
+    sign_file(&d.key, &img)?;
+    let ours = w.base_short.expect("base is set");
+    let base_path = w.base_path.expect("base is in its own file");
+
+    console
+        .output(&["uptime"])
+        .map_err(|e| format!("console {host} does not answer: {e}"))?;
+    // Базу в памяти сервера не узнать — она заливается.
+    let state = console.ask(&["release"]).unwrap_or(Value::Null);
+    let mut files = vec![bundle::suffixed(&img, ".sig"), img.clone()];
+    if state.get("base").str() == Some(&ours) {
+        note!(
+            "base {ours} is already on the server: uploading {} KiB",
+            kib(&img)
+        );
+    } else {
+        note!(
+            "base {ours} is new: uploading {} KiB",
+            kib(&img) + kib(&base_path)
+        );
+        files.push(base_path);
+    }
+    let start = Instant::now();
+    let mut input = Chain::open(&files)?;
+    let mut args = vec!["release", "set"];
+    for (on, flag) in [
+        (d.live, "--live"),
+        (d.live && d.exclusive, "--exclusive"),
+        (d.hold, "--hold"),
+        (d.image_kernel, "--image-kernel"),
+    ] {
+        if on {
+            args.push(flag);
+        }
+    }
+    let out = console.feed_showing(&args, &mut input, |l| l.starts_with("job "))?;
+    println!("{out}");
+    note!("uploaded in {} s", start.elapsed().as_secs());
+    if !d.live {
+        if !d.reboot {
+            note!("no reboot: the release is tried on the next one (wsos rollback {host} cancels)");
+            return Ok(());
+        }
+        console.reboot_into()?;
+    }
+    let Some(url) = d.check else {
+        note!(
+            "the release confirms itself in 5 minutes if programs listen on their ports and do not crash (otherwise it rolls back); now: wsos confirm {host}, cancel: wsos rollback {host}"
+        );
+        return Ok(());
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !http_ok(url)? {
+        if Instant::now() >= deadline {
+            // Не ждать подтверждения по здоровью ядра: проверка приложения не
+            // прошла — прежний выпуск сейчас же (FAILURES О2).
+            note!(
+                "{url} gave no 2xx within 120 s: cancelling the trial, back to the previous release"
+            );
+            let out = console.output(&["release", "cancel"]).map_err(|e| {
+                format!("release cancel failed: {e}; roll back with wsos rollback {host}")
+            })?;
+            println!("{out}");
+            console.reboot_into_previous()?;
+            return Err(format!(
+                "the release failed the {url} check: the previous one is running"
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    console.run(&["release", "confirm"])
+}
+
+/// 2xx по `url` за 5 секунд (`curl -sf`).
+fn http_ok(url: &str) -> Result<bool, String> {
+    let status = Command::new("curl")
+        .args(["-sf", "--max-time", "5", "-o", NULL_FILE, "--", url])
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| format!("curl for --check: {e}"))?;
+    Ok(status.success())
+}
+
+/// Файлы подряд одним потоком: `cat SIG IMG [BASE] | ssh … release set`.
+pub struct Chain {
+    files: std::vec::IntoIter<fs::File>,
+    current: Option<fs::File>,
+}
+
+impl Chain {
+    pub fn open(paths: &[PathBuf]) -> Result<Chain, String> {
+        let files = paths
+            .iter()
+            .map(|p| fs::File::open(p).map_err(|e| format!("{}: {e}", p.display())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut files = files.into_iter();
+        let current = files.next();
+        Ok(Chain { files, current })
+    }
+}
+
+impl Read for Chain {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while let Some(f) = &mut self.current {
+            let n = f.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            self.current = self.files.next();
+        }
+        Ok(0)
+    }
+}
+
+pub fn status(host: &str, json: bool) -> Result<(), String> {
+    let c = Console::new(host);
+    if json {
+        return c.run(&["status", "--json"]);
+    }
+    c.run(&["release"])?;
+    c.run(&["ps"])
+}
+
+pub fn logs(host: &str, what: Option<&str>) -> Result<(), String> {
+    let what = console_word("logs", what.unwrap_or("-f"))?;
+    Console::new(host).interactive(&["log", what])
+}
+
+pub fn rollback(host: &str, reboot: bool) -> Result<(), String> {
+    let c = Console::new(host);
+    let out = c.output(&["release", "rollback"])?;
+    println!("{out}");
+    if reboot {
+        c.reboot_into_previous()?;
+    }
+    Ok(())
+}
+
+pub fn confirm(host: &str) -> Result<(), String> {
+    Console::new(host).run(&["release", "confirm"])
+}
+
+/// Число имён в архиве tar тем же разбором, что у ядра при `volume import`
+/// (крейт `wsos-tar`). Ошибка — архив не читается или оборван.
+pub fn tar_names(path: &Path) -> Result<u64, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader = wsos_tar::Reader::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut names = 0u64;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            return Err(format!("{}: tar archive is truncated", path.display()));
+        }
+        let mut input = &buf[..n];
+        loop {
+            match reader.next(&mut input) {
+                Ok(wsos_tar::Event::Entry(_)) => names += 1,
+                Ok(wsos_tar::Event::Data(_)) => {}
+                Ok(wsos_tar::Event::More) => break,
+                Ok(wsos_tar::Event::End) => return Ok(names),
+                Err(e) => return Err(format!("{} is not a tar archive: {}", path.display(), e.0)),
+            }
+        }
+    }
+}
+
+/// Выгрузка тома в `file`: с файлами ядра (`--system`), если не `data_only`.
+pub fn backup(
+    host: &str,
+    file: &Path,
+    data_only: bool,
+    snapshot: Option<&str>,
+) -> Result<(), String> {
+    let mut args = vec!["volume", "export"];
+    if let Some(name) = snapshot {
+        // Имя снимка — одно слово, не опция: иначе `--data-only` обходился
+        // бы именем вида `daily --system`.
+        if name.starts_with('-') {
+            return Err(format!("snapshot: not a name: {name:?}"));
+        }
+        args.push(console_word("snapshot", name)?);
+    }
+    if !data_only {
+        args.push("--system");
+    }
+    let part = bundle::suffixed(file, ".part");
+    let _ = fs::remove_file(&part);
+    // В архиве секреты: читать может только владелец.
+    #[cfg(windows)]
+    let out = crate::windows::private_file(&part, crate::windows::PrivateFile::New);
+    #[cfg(not(windows))]
+    let out = {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&part)
+    };
+    let out = out.map_err(|e| format!("{}: {e}", part.display()))?;
+    if !Console::new(host).to_file(&args, out)? {
+        // Отказ до начала выдачи — текстом; оборванный архив — причина в логе.
+        let mut head = Vec::new();
+        if let Ok(f) = fs::File::open(&part) {
+            let _ = f.take(300).read_to_end(&mut head);
+        }
+        let why: String = String::from_utf8_lossy(&head)
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .collect();
+        let _ = fs::remove_file(&part);
+        let why = if why.trim().is_empty() {
+            "connection dropped".to_string()
+        } else {
+            why
+        };
+        return Err(format!("export failed: {why} (wsos logs {host} 20)"));
+    }
+    let names = tar_names(&part)?;
+    fs::rename(&part, file).map_err(|e| format!("{}: {e}", file.display()))?;
+    note!("{}: {names} names, {} KiB", file.display(), kib(file));
+    Ok(())
+}
+
+/// Том из выгрузки и перезагрузка (`volume import [--replace] [--system]`).
+pub fn restore(host: &str, file: &Path, flags: &[&str]) -> Result<(), String> {
+    tar_names(file)?;
+    let c = Console::new(host);
+    let mut args = vec!["volume", "import"];
+    args.extend_from_slice(flags);
+    let mut f = fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let out = c.feed(&args, &mut f)?;
+    println!("{out}");
+    std::io::stdout().flush().ok();
+    c.wait_up()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Имён столько же, сколько показывает `tar -tf` (длинные имена GNU и pax
+    /// — одно имя); оборванный архив — ошибка, как у `tar`.
+    #[test]
+    fn tar_names_like_tar_tf() {
+        let d = std::env::temp_dir().join(format!("wsos-cli-tar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let long = "n".repeat(150);
+        fs::create_dir_all(d.join("src/sub")).unwrap();
+        fs::write(d.join("src/a"), "1").unwrap();
+        fs::write(d.join("src/sub").join(&long), vec![7u8; 3000]).unwrap();
+        let tar = d.join("x.tar");
+        for format in ["gnu", "pax"] {
+            let ok = Command::new("tar")
+                .arg(format!("--format={format}"))
+                .arg("-cf")
+                .arg(&tar)
+                .arg("-C")
+                .arg(d.join("src"))
+                .arg(".")
+                .status();
+            let Ok(ok) = ok else { return };
+            assert!(ok.success());
+            let listed = Command::new("tar").arg("-tf").arg(&tar).output().unwrap();
+            let want = String::from_utf8_lossy(&listed.stdout).lines().count() as u64;
+            assert_eq!(tar_names(&tar).unwrap(), want, "{format}");
+        }
+        let whole = fs::read(&tar).unwrap();
+        fs::write(&tar, &whole[..1024]).unwrap();
+        assert!(tar_names(&tar).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn reboots_only_into_another_release() {
+        let runs = |s: &str| next_boot_runs(&Value::parse(s).unwrap());
+        // Возврат на ходу: прежний слот уже в работе.
+        assert!(runs(r#"{"enabled":true,"running":"A","next_boot":"A"}"#));
+        assert!(runs(r#"{"enabled":true,"running":null,"next_boot":null}"#));
+        // Проба с перезагрузкой, откат подтверждённого выпуска.
+        assert!(!runs(r#"{"enabled":true,"running":"B","next_boot":"A"}"#));
+        assert!(!runs(r#"{"enabled":true,"running":"B","next_boot":null}"#));
+        assert!(!next_boot_runs(&Value::Null));
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "wsos-console-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn chain_reads_files_in_order_and_reports_missing() {
+        let d = scratch("chain");
+        fs::write(d.join("a"), "ab").unwrap();
+        fs::write(d.join("b"), "cd").unwrap();
+        let mut c = Chain::open(&[d.join("a"), d.join("b")]).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "abcd");
+        let mut empty = Chain::open(&[]).unwrap();
+        out.clear();
+        empty.read_to_string(&mut out).unwrap();
+        assert!(out.is_empty());
+        let err = match Chain::open(&[d.join("missing")]) {
+            Ok(_) => panic!("missing file must fail"),
+            Err(e) => e,
+        };
+        assert!(err.contains("missing"), "{err}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn spawn_error_and_null_file() {
+        let not_found = spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(not_found.contains("no ssh"), "{not_found}");
+        let other = spawn_error(std::io::Error::other("x"));
+        assert!(other.contains("ssh: x"), "{other}");
+        assert_eq!(NULL_FILE, if cfg!(windows) { "NUL" } else { "/dev/null" });
+    }
+
+    #[test]
+    fn deploy_key_flag_checks_file() {
+        let d = scratch("deploy-key");
+        let key = d.join("key");
+        fs::write(&key, "k").unwrap();
+        assert_eq!(deploy_key(Some(key.to_str().unwrap())).unwrap(), key);
+        let missing = d.join("no-key");
+        let err = deploy_key(Some(missing.to_str().unwrap())).unwrap_err();
+        assert!(err.contains("no signing key"), "{err}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sign_file_signs_and_rejects_bad_keys() {
+        let d = scratch("sign");
+        let keys = crate::devkeys::ensure(&d.join(".wsos")).unwrap();
+        let file = d.join("release.img");
+        fs::write(&file, b"payload").unwrap();
+        sign_file(&keys.release_key(), &file).unwrap();
+        let sig_path = bundle::suffixed(&file, ".sig");
+        assert!(sig_path.is_file());
+        let pubkey = openssh::parse_public(
+            &fs::read_to_string(keys.release_key().with_extension("pub")).unwrap(),
+        )
+        .unwrap();
+        let sig = fs::read_to_string(&sig_path).unwrap();
+        openssh::verify(
+            &sig,
+            &pubkey,
+            wsos_manifest::release::NAMESPACE,
+            fs::File::open(&file).unwrap(),
+        )
+        .unwrap();
+
+        let bad = d.join("bad-key");
+        fs::write(&bad, "not a key").unwrap();
+        let target = d.join("x.img");
+        fs::write(&target, b"x").unwrap();
+        let err = sign_file(&bad, &target).unwrap_err();
+        assert!(err.contains("bad-key"), "{err}");
+        assert!(!bundle::suffixed(&target, ".sig").exists());
+        let missing = sign_file(&d.join("missing-key"), &target).unwrap_err();
+        assert!(missing.contains("missing-key"), "{missing}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sign_file_passphrase_key_removes_stale_sig() {
+        let d = scratch("sign-pass");
+        let mut data = b"openssh-key-v1\0".to_vec();
+        for s in [&b"aes256-ctr"[..], b"none", b""] {
+            data.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            data.extend_from_slice(s);
+        }
+        let b64 = wsos_manifest::keys::base64_encode(&data, true);
+        let key = d.join("encrypted");
+        fs::write(
+            &key,
+            format!(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n{b64}\n-----END OPENSSH PRIVATE KEY-----\n"
+            ),
+        )
+        .unwrap();
+        let file = d.join("release.img");
+        fs::write(&file, b"payload").unwrap();
+        let sig = bundle::suffixed(&file, ".sig");
+        fs::write(&sig, b"stale").unwrap();
+        let err = sign_file(&key, &file).unwrap_err();
+        assert!(
+            err.contains("ssh-keygen") || err.contains("signing failed"),
+            "{err}"
+        );
+        assert!(!sig.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+}

@@ -1,0 +1,33 @@
+# Стенд HTTPS (tools/hetzner-bench.sh, сценарии https-*): manifests/bench.toml
+# и терминатор TLS на Rust перед ним. Сертификат — общий (секреты tls/cert.pem,
+# tools/hetzner.sh deploy с WSOS_TLS_CERT и WSOS_TLS_KEY), имён серверов нет:
+# HTTPS идёт к приложению на порту 3000, HTTP на портах 3000 и 4000 — как без
+# терминатора.
+gateway_rate_per_ip = 1000000
+gateway_burst_per_ip = 2000000
+gateway_conns_per_ip = 64
+cache_mib = 64
+
+[program.load]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+instances = 6
+
+[program.shop]
+command = ["/bin/bun", "/app/shop.js"]
+profile = "bun"
+port = 4000
+instances = 6
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
+seal = true
+# ~190 КиБ кучи ядра на соединение: 48 МиБ — на 160 соединений терминатора.
+memory_mib = 256
+kernel_heap_kib = 49152
+# Вся нагрузка — с одного генератора: с обычными пределами на адрес (4
+# рукопожатия, 32 соединения) из 48 соединений wrk работала бы часть.
+env = ["MAX_HANDSHAKES_PER_IP=64", "MAX_CONNS_PER_IP=256"]

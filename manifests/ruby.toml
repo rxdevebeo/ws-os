@@ -1,0 +1,44 @@
+# Rails 8 на Puma с SQLite (tools/test-ruby.sh): самопроверка
+# Ruby, подготовка баз заданием перед сервером, Puma одним процессом с
+# потоками, очередь Solid Queue — в них же. Базы и вложения — в /data
+# (storage приложения — ссылка туда), пакеты — в /app/vendor/bundle.
+# LD_PRELOAD — jemalloc: malloc в musl на Rails заметно медленнее.
+# RAILS_ENV=production ставит ядро. Программы стартуют из /, а Rails ищет
+# Rakefile в текущем каталоге: поэтому ruby -C /app.
+
+volume = true
+
+[program.check]
+command = ["/usr/bin/ruby", "/app/check.rb"]
+profile = "ruby"
+file_locks = true
+restart = false
+memory_mib = 512
+listen = ["4000"]
+outbound = ["127.0.0.1:4000"]
+env = ["TMPDIR=/tmp", "CHECK_PORT=4000", "BUNDLE_GEMFILE=/app/Gemfile", "BUNDLE_PATH=/app/vendor/bundle", "RUBYOPT=-rbundler/setup"]
+
+[job.prepare]
+data = "web"
+command = ["/usr/bin/ruby", "-C", "/app", "bin/rails", "db:prepare"]
+profile = "ruby"
+file_locks = true
+before = "web"
+timeout_s = 1200
+memory_mib = 512
+secrets = ["secret_key_base"]
+secret_env = ["SECRET_KEY_BASE=secret_key_base"]
+env = ["LD_PRELOAD=/usr/lib/libjemalloc.so.2", "BUNDLE_GEMFILE=/app/Gemfile", "BUNDLE_PATH=/app/vendor/bundle", "BOOTSNAP_READONLY=1"]
+
+[program.web]
+command = ["/usr/bin/ruby", "-C", "/app", "vendor/bundle/ruby/3.4.0/bin/puma", "-C", "config/puma.rb"]
+profile = "ruby"
+file_locks = true                 # SQLite — блокировки fcntl
+port = 3000
+health = "/up"
+memory_mib = 768
+kernel_heap_kib = 16384
+seal = true
+secrets = ["secret_key_base"]
+secret_env = ["SECRET_KEY_BASE=secret_key_base"]
+env = ["LD_PRELOAD=/usr/lib/libjemalloc.so.2", "BUNDLE_GEMFILE=/app/Gemfile", "BUNDLE_PATH=/app/vendor/bundle", "RUBYOPT=-rbundler/setup", "BOOTSNAP_READONLY=1", "SOLID_QUEUE_IN_PUMA=1"]

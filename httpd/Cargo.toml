@@ -1,0 +1,27 @@
+[package]
+name = "wsos-httpd"
+description = "Процесс HTTP входной точки в кольце 3 (статический ELF, встроен в ядро): соединения клиентов и каналы к программам, автомат — wsos-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "wsos_httpd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wsos-httpd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[target.'cfg(target_os = "none")'.dependencies]
+wsos-gateway = { path = "../gateway" }
+wsos-http1 = { path = "../http1" }
+wsos-manifest = { path = "../manifest" }
+wsos-respcache = { path = "../respcache" }
+wsos-runq = { path = "../runq" }
+wsos-userland = { path = "../userland" }
+wsos-web = { path = "../web" }
+sha2 = { version = "=0.11.3", default-features = false }
+embassy-futures = { version = "=0.1.2", default-features = false }

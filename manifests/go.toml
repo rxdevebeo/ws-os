@@ -1,0 +1,49 @@
+# Программы на Go из официальных выпусков (этап 12, tools/test-go.sh):
+# Caddy снаружи (статика с gzip, обратный прокси), NATS с JetStream на томе,
+# Litestream реплицирует базу SQLite публикатора в каталог тома и
+# восстанавливает её заданием при загрузке. Профиль go; печать — у Caddy
+# (у неё внешний порт). Публикатор — на Bun (клиент NATS и запись в SQLite).
+
+volume = true
+
+[job.restore]
+# Есть реплика и нет восстановленной базы — восстановить (вторая загрузка).
+command = ["/bin/litestream", "restore", "-config", "/app/litestream.yml", "-if-replica-exists", "-if-db-not-exists", "-o", "/data/restored.db", "/data/app.db"]
+profile = "go"
+file_locks = true
+before = "pub"
+timeout_s = 120
+
+[program.nats]
+command = ["/bin/nats-server", "-a", "127.0.0.1", "-p", "4222", "-m", "8222", "-js", "-sd", "/data/nats"]
+profile = "go"
+listen = ["4222", "8222"]
+memory_mib = 512
+
+[program.pub]
+command = ["/bin/bun", "/app/gopub.js"]
+profile = "bun"
+file_locks = true
+listen = ["3100"]
+outbound = ["127.0.0.1:4222"]
+env = ["DB=/data/app.db"]
+memory_mib = 256
+after = ["nats"]
+
+[program.litestream]
+data = "pub"                      # читает базу pub (/data/app.db)
+command = ["/bin/litestream", "replicate", "-config", "/app/litestream.yml"]
+profile = "go"
+file_locks = true
+memory_mib = 256
+after = ["pub"]
+
+[program.web]
+command = ["/bin/caddy", "run", "--config", "/app/Caddyfile", "--adapter", "caddyfile"]
+profile = "go"
+port = 3000
+outbound = ["127.0.0.1:8222", "127.0.0.1:3100"]
+env = ["XDG_DATA_HOME=/data/caddy", "XDG_CONFIG_HOME=/data/caddy"]
+memory_mib = 256
+after = ["nats", "pub"]
+seal = true

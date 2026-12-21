@@ -1,0 +1,9 @@
+# Манифест стресс-теста таблиц ядра (tools/test-tables.sh): программа
+# доводит до предела дескрипторы, файлы, области памяти и блокировки.
+
+[program.tables]
+command = ["/bin/tables"]
+profile = "unrestricted"
+file_locks = true
+fds = 1024
+restart = false

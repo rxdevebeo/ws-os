@@ -1,0 +1,13 @@
+# Манифест проверки доверенных балансировщиков (RESILIENCE Т3,
+# tools/test-proxies.sh): хост QEMU (10.0.2.2) — балансировщик перед машиной.
+
+trusted_proxies = ["10.0.2.2/32"]
+gateway_rate_per_ip = 20
+gateway_burst_per_ip = 40
+gateway_keepalive_s = 40
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+machine_stats = true           # /bans показывает решения по адресам

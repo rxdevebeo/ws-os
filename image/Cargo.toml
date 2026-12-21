@@ -1,0 +1,10 @@
+[package]
+name = "wsos-image"
+description = "Собирает загрузочный образ WS-OS (UEFI или BIOS) из ELF ядра"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bootloader = { version = "=0.11.17", default-features = false, features = ["uefi", "bios"] }
+anyhow = "=1.0.105"

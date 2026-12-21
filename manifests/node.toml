@@ -1,0 +1,33 @@
+# Node.js (tools/test-node.sh): самопроверка, express с
+# SQLite на томе в двух экземплярах и fastify с WebSocket, профиль node, печать.
+
+volume = true
+
+[program.check]
+command = ["/bin/node", "--no-warnings", "/app/check.mjs"]
+profile = "node"
+file_locks = true                 # node:sqlite — блокировки fcntl
+restart = false
+kernel_heap_kib = 32768           # 50 соединений с собой: оба конца — на его счёт
+env = ["CHECK_DIR=/data", "CHECK_PORT=3101"]
+listen = ["3101", "3102", "3103", "3104"]
+outbound = ["127.0.0.1:3101", "127.0.0.1:3102", "127.0.0.1:3103", "127.0.0.1:3104"]
+
+[program.web]
+command = ["/bin/node", "--no-warnings", "/app/server.mjs"]
+profile = "node"
+file_locks = true
+port = 3000
+health = "/healthz"
+memory_mib = 384
+kernel_heap_kib = 16384           # 20 соединений и 20 worker_threads сразу
+seal = true
+env = ["NODE_ENV=production"]
+
+[program.live]
+command = ["/bin/node", "/app/server.mjs"]
+profile = "node"
+port = 3001
+instances = 2
+memory_mib = 256
+env = ["FRAMEWORK=fastify"]

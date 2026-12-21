@@ -1,0 +1,23 @@
+[package]
+name = "wsos-files-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wsos-files = { path = ".." }
+wsos-store = { path = "../../store" }
+
+# Отдельно от рабочего пространства: cargo fuzz собирает с санитайзерами.
+[workspace]
+
+[[bin]]
+name = "files"
+path = "fuzz_targets/files.rs"
+test = false
+doc = false
+bench = false

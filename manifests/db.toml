@@ -1,0 +1,27 @@
+# Манифест проверки хранилища /db (tools/test-db.sh): app — правила, SQLite и
+# база больше памяти, other — соседняя программа с пределом, none — без права.
+
+# Запись и чтение большого файла — один ответ: без KVM он идёт минутами.
+gateway_deadline_ms = 0
+
+[program.app]
+command = ["/usr/bin/python3.12", "/app/app.py"]
+profile = "python"
+file_locks = true
+port = 3000
+threads = 64
+db = true
+db_mib = 1600
+
+[program.other]
+command = ["/usr/bin/python3.12", "/app/app.py"]
+profile = "python"
+file_locks = true
+port = 3001
+db = true
+db_mib = 24
+
+[program.none]
+command = ["/usr/bin/python3.12", "/app/app.py"]
+profile = "python"
+port = 3002

@@ -1,0 +1,581 @@
+//! Домены в манифесте (этап 14).
+
+use wsos_manifest::Manifest;
+use wsos_manifest::server::{
+    self, Action, Certificate, LimitReq, Name, Part, Path, Return, normalize_host, parse_header,
+    parse_limit_req, parse_path, parse_return, parse_size, parse_time_ms,
+};
+
+const SITES: &str = r#"
+volume = true
+acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+
+[server.shop]
+server_name = ["example.com", "www.example.com"]
+ssl_certificate = "acme"
+ssl_redirect = true
+add_header = ["Strict-Transport-Security: max-age=31536000"]
+proxy_pass = "shop"
+limit_req = "rate=20r/s burst=40 nodelay"
+limit_conn = 32
+client_max_body_size = "10m"
+proxy_read_timeout = "30s"
+
+# location раньше своего сервера и программы: связывается в конце
+[location.shop-admin]
+server = "shop"
+path = "/admin/"
+allow = ["203.0.113.0/24"]
+proxy_cache = false
+
+[location.shop-health]
+server = "shop"
+path = "= /health"
+return = "204"
+
+[location.shop-api]
+server = "shop"
+path = "/admin/api/"
+proxy_pass = "blog"
+add_header = ["X-Api: 1"]
+
+[server.old]
+server_name = ["example.org", "*.example.org"]
+return = "301 https://example.com$request_uri"
+
+[server.blog]
+server_name = ["*.blog.example.com", "*.example.com"]
+proxy_pass = "blog"
+default_server = true
+deny = ["198.51.100.0/24"]
+
+[program.shop]
+command = ["/bin/bun", "/app/shop.js"]
+profile = "bun"
+port = 3000
+
+[program.blog]
+command = ["/bin/bun", "/app/blog.js"]
+profile = "bun"
+port = 3100
+instances = 2
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
+seal = true
+
+[program.acme]
+command = ["/bin/wsos-acme"]
+profile = "bun"
+port = 3900
+acme = true
+outbound = ["dns", "acme-staging-v02.api.letsencrypt.org:443"]
+"#;
+
+#[test]
+fn parses_servers_and_locations() {
+    let m = Manifest::parse(SITES).unwrap();
+    assert_eq!(m.servers.len(), 3);
+    assert_eq!(
+        m.acme_directory.as_deref(),
+        Some("https://acme-staging-v02.api.letsencrypt.org/directory")
+    );
+    let shop = &m.servers[0];
+    assert_eq!(
+        shop.names,
+        [
+            Name::Exact("example.com".into()),
+            Name::Exact("www.example.com".into())
+        ]
+    );
+    assert_eq!(shop.certificate, Certificate::Acme);
+    assert!(shop.ssl_redirect && !shop.default);
+    assert_eq!(shop.directives.action, Some(Action::Proxy(0)));
+    assert_eq!(shop.locations.len(), 3);
+    // Сертификат по умолчанию с терминатором — из файлов.
+    assert_eq!(m.servers[1].certificate, Certificate::File);
+    assert_eq!(m.servers[2].directives.action, Some(Action::Proxy(1)));
+    assert!(m.servers[2].default);
+    wsos_manifest::check::run(SITES.as_bytes());
+}
+
+#[test]
+fn security_headers_are_inherited() {
+    let text = SITES.replace(
+        "add_header = [\"X-Api: 1\"]",
+        "add_header = [\"X-Api: 1\"]\nsecurity_headers = true",
+    );
+    let m = Manifest::parse(&text).unwrap();
+    let on = |m: &Manifest| {
+        m.servers
+            .iter()
+            .flat_map(|s| {
+                core::iter::once(None)
+                    .chain((0..s.locations.len()).map(Some))
+                    .map(move |l| (s, l))
+            })
+            .filter(|(s, l)| {
+                l.map_or(&s.directives, |i| &s.locations[i].directives)
+                    .security_headers
+                    == Some(true)
+            })
+            .count()
+    };
+    assert_eq!((on(&Manifest::parse(SITES).unwrap()), on(&m)), (0, 1));
+    let shop = &m.servers[0];
+    assert!(!shop.route(b"/cart").security_headers);
+    let server = SITES.replacen(
+        "add_header = [",
+        "security_headers = true\nadd_header = [",
+        1,
+    );
+    let m = Manifest::parse(&server).unwrap();
+    assert!(m.servers[0].route(b"/cart").security_headers);
+    assert!(m.servers[0].route(b"/admin/users").security_headers);
+}
+
+#[test]
+fn routes_like_nginx() {
+    let m = Manifest::parse(SITES).unwrap();
+    let shop = &m.servers[0];
+
+    let r = shop.route(b"/cart");
+    assert_eq!((r.location, r.action), (None, &Action::Proxy(0)));
+    assert_eq!(
+        r.limit_req,
+        Some(LimitReq {
+            per_minute: 1200,
+            burst: 40,
+            nodelay: true
+        })
+    );
+    assert_eq!(
+        (
+            r.limit_conn,
+            r.client_max_body_size,
+            r.proxy_read_timeout_ms
+        ),
+        (Some(32), Some(10 << 20), Some(30_000))
+    );
+    assert!(r.proxy_cache && r.access.is_none());
+    assert_eq!(r.add_header[0].name, "Strict-Transport-Security");
+
+    // Префикс: наследует остальное от server, доступ — свой.
+    let r = shop.route(b"/admin/users");
+    assert_eq!(r.location, Some(0));
+    assert_eq!(r.action, &Action::Proxy(0));
+    assert!(!r.proxy_cache);
+    let access = r.access.unwrap();
+    assert!(access.permits([203, 0, 113, 7].into()) && !access.permits([192, 0, 2, 1].into()));
+    // Самый длинный префикс; add_header заменяет список целиком.
+    let r = shop.route(b"/admin/api/v1");
+    assert_eq!((r.location, r.action), (Some(2), &Action::Proxy(1)));
+    assert_eq!(r.add_header.len(), 1);
+    assert_eq!(r.add_header[0].name, "X-Api");
+    assert!(r.access.is_none() && r.proxy_cache);
+    // Точное совпадение — только сам путь.
+    assert_eq!(
+        shop.route(b"/health").action,
+        &Action::Return(Return::Status(204))
+    );
+    assert_eq!(shop.route(b"/health/x").location, None);
+    // Префикс как у nginx — по байтам, а не по сегментам.
+    assert_eq!(shop.route(b"/admin").location, None);
+
+    let deny = m.servers[2].route(b"/").access.unwrap();
+    assert!(!deny.permits([198, 51, 100, 9].into()) && deny.permits([192, 0, 2, 1].into()));
+}
+
+#[test]
+fn selects_server_by_host() {
+    let m = Manifest::parse(SITES).unwrap();
+    let name = |host: Option<&str>| server::select(&m.servers, host).map(|s| s.name.as_str());
+    assert_eq!(name(Some("example.com")), Some("shop"));
+    assert_eq!(name(Some("WWW.Example.COM.:443")), Some("shop"));
+    assert_eq!(name(Some("a.example.org")), Some("old"));
+    assert_eq!(name(Some("a.b.example.org")), Some("old"));
+    // Точное главнее маски, длинная маска главнее короткой.
+    assert_eq!(name(Some("x.example.com")), Some("blog"));
+    assert_eq!(name(Some("x.blog.example.com")), Some("blog"));
+    // Неизвестное, адрес, пустое — default_server.
+    assert_eq!(name(Some("unknown.net")), Some("blog"));
+    assert_eq!(name(Some("203.0.113.1")), Some("blog"));
+    assert_eq!(name(None), Some("blog"));
+    assert_eq!(name(Some("[::1]:80")), Some("blog"));
+
+    let no_default = SITES.replace("default_server = true\n", "");
+    let m = Manifest::parse(&no_default).unwrap();
+    assert!(server::select(&m.servers, Some("unknown.net")).is_none());
+    // Маска не совпадает с самим суффиксом.
+    assert!(server::select(&m.servers, Some("blog.example.com")).is_some_and(|s| s.name == "blog"));
+    assert!(server::select(&m.servers, Some("example.org")).is_some_and(|s| s.name == "old"));
+}
+
+#[test]
+fn directive_values() {
+    assert_eq!(
+        parse_limit_req("rate=10r/s"),
+        Some(LimitReq {
+            per_minute: 600,
+            burst: 0,
+            nodelay: false
+        })
+    );
+    assert_eq!(
+        parse_limit_req("rate=30r/m burst=5"),
+        Some(LimitReq {
+            per_minute: 30,
+            burst: 5,
+            nodelay: false
+        })
+    );
+    for bad in [
+        "",
+        "burst=5",
+        "rate=0r/s",
+        "rate=10",
+        "rate=10r/s rate=1r/s",
+        "rate=10r/s zone=one",
+        "rate=10r/s nodelay nodelay",
+    ] {
+        assert_eq!(parse_limit_req(bad), None, "{bad}");
+    }
+    assert_eq!(parse_size("0"), Some(0));
+    assert_eq!(parse_size("512"), Some(512));
+    assert_eq!(parse_size("64k"), Some(64 << 10));
+    assert_eq!(parse_size("1G"), Some(1 << 30));
+    for bad in ["", "m", "1.5m", "-1", "1t", "2000g"] {
+        assert_eq!(parse_size(bad), None, "{bad}");
+    }
+    assert_eq!(parse_time_ms("500ms"), Some(500));
+    assert_eq!(parse_time_ms("30"), Some(30_000));
+    assert_eq!(parse_time_ms("2m"), Some(120_000));
+    assert_eq!(parse_time_ms("1h"), Some(3_600_000));
+    assert_eq!(parse_time_ms("1m30s"), None);
+
+    let r = parse_return("308 $scheme://$host$request_uri").unwrap();
+    let Return::Redirect { code, url } = &r else {
+        panic!()
+    };
+    assert_eq!(*code, 308);
+    assert_eq!(
+        url,
+        &[
+            Part::Scheme,
+            Part::Text("://".into()),
+            Part::Host,
+            Part::RequestUri
+        ]
+    );
+    assert_eq!(
+        Return::location(url, "https", "a.example", "/x?y=1"),
+        "https://a.example/x?y=1"
+    );
+    assert_eq!(parse_return("444"), Some(Return::Status(444)));
+    assert_eq!(
+        parse_return("301 /new"),
+        Some(Return::Redirect {
+            code: 301,
+            url: vec![Part::Text("/new".into())]
+        })
+    );
+    for bad in [
+        "301",
+        "404 /x",
+        "200 hello",
+        "301 //evil.example",
+        "301 ftp://x",
+        "301 https://x/$uri",
+        "301 https://x/ y",
+        "99",
+        "1000",
+        "abc",
+    ] {
+        assert_eq!(parse_return(bad), None, "{bad}");
+    }
+
+    assert_eq!(
+        parse_header("X-Frame-Options:  DENY ").map(|h| h.value),
+        Some("DENY".into())
+    );
+    for bad in [
+        "NoColon",
+        ": v",
+        "X Y: v",
+        "X: ",
+        "Content-Length: 1",
+        "connection: close",
+        "X: a\r\nY: b",
+        "Location: /",
+    ] {
+        assert_eq!(parse_header(bad), None, "{bad}");
+    }
+
+    assert_eq!(parse_path("/a/"), Some(Path::Prefix("/a/".into())));
+    assert_eq!(parse_path("^~ /a"), Some(Path::Prefix("/a".into())));
+    assert_eq!(parse_path("= /"), Some(Path::Exact("/".into())));
+    for bad in ["", "a", "=/x", "~ ^/x", "/a/../b", "/a b", "/x?y", "/./"] {
+        assert_eq!(parse_path(bad), None, "{bad}");
+    }
+
+    assert_eq!(
+        Name::parse("*.example.com"),
+        Some(Name::Wildcard("example.com".into()))
+    );
+    for bad in [
+        "*.com",
+        "Example.com",
+        "*",
+        "a.*.com",
+        "example",
+        ".example.com",
+        "1.2.3.4",
+    ] {
+        assert_eq!(Name::parse(bad), None, "{bad}");
+    }
+    assert_eq!(
+        normalize_host("Example.COM:8443"),
+        Some("example.com".into())
+    );
+    assert_eq!(normalize_host("example.com:"), None);
+    assert_eq!(normalize_host("exa mple.com"), None);
+}
+
+#[test]
+fn normalizes_paths_like_nginx() {
+    let n = |t: &str| server::normalize_path(t.as_bytes()).map(|v| String::from_utf8(v).unwrap());
+    assert_eq!(n("/a/b?x=/../c").as_deref(), Some("/a/b"));
+    assert_eq!(n("/%61dmin/").as_deref(), Some("/admin/"));
+    assert_eq!(n("//admin//x").as_deref(), Some("/admin/x"));
+    assert_eq!(n("/x/./admin/.").as_deref(), Some("/x/admin/"));
+    assert_eq!(n("/a/.").as_deref(), Some("/a/"));
+    assert_eq!(n("/").as_deref(), Some("/"));
+    // `\` и повторная кодировка (аудит 2026-12-14, п. 1.4).
+    for bad in [
+        "/..",
+        "/a/../..",
+        "/%zz",
+        "/%4",
+        "/a%00",
+        "a/b",
+        "",
+        "/public/..\\admin/x",
+        "/public/..%5cadmin/x",
+        "/%252e%252e/admin",
+        // `..` и `#` (аудит 2026-12-16, H4 и H5).
+        "/x/../admin/",
+        "/x/%2e%2e/admin",
+        "/admin/users/..%2f..%2fpublic",
+        "/admin/users/../../public",
+        "/admin#x",
+        "/admin?q=1#x",
+    ] {
+        assert_eq!(n(bad), None, "{bad}");
+    }
+    // Обход закрытого location через кодирование не проходит.
+    let m = Manifest::parse(SITES).unwrap();
+    for t in ["/%61dmin/x", "//admin/x", "/./admin/x"] {
+        let path = server::normalize_path(t.as_bytes()).unwrap();
+        assert_eq!(m.servers[0].route(&path).location, Some(0), "{t}");
+    }
+}
+
+fn err(text: &str) -> (usize, &'static str) {
+    let e = Manifest::parse(text).unwrap_err();
+    (e.line, e.msg)
+}
+
+#[test]
+fn rejects_server_mistakes() {
+    let app = "[program.app]\ncommand = [\"/bin/x\"]\nprofile = \"bun\"\nport = 3000\n";
+    let tls = "[program.tls]\ncommand = [\"/bin/wsos-tls\"]\nprofile = \"bun\"\ntls = true\n";
+    let ok = format!("{app}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"app\"\n");
+    let m = Manifest::parse(&ok).unwrap();
+    // Без терминатора — только HTTP.
+    assert_eq!(m.servers[0].certificate, Certificate::Off);
+
+    let cases: Vec<(String, (usize, &str))> = vec![
+        (
+            format!("{app}[server.a]\nproxy_pass = \"app\"\n"),
+            (5, "server_name is required (or default_server = true)"),
+        ),
+        (
+            format!("{app}[server.a]\nserver_name = [\"a.example\"]\n"),
+            (5, "server needs proxy_pass, root or return"),
+        ),
+        (
+            format!("{app}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"nope\"\n"),
+            (7, "proxy_pass, try_files: no such program with a port"),
+        ),
+        (
+            format!("{app}{tls}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"tls\"\n"),
+            (11, "proxy_pass, try_files: no such program with a port"),
+        ),
+        (
+            format!(
+                "{app}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"app\"\nreturn = \"404\"\n"
+            ),
+            (8, "return and proxy_pass exclude each other"),
+        ),
+        (
+            format!(
+                "{app}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"app\"\nssl_certificate = \"file\"\n"
+            ),
+            (
+                8,
+                "ssl_certificate needs the TLS terminator (a program with tls = true)",
+            ),
+        ),
+        (
+            format!(
+                "{app}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"app\"\nssl_redirect = true\n"
+            ),
+            (5, "ssl_redirect needs a certificate"),
+        ),
+        (
+            format!(
+                "{app}{tls}[server.a]\nserver_name = [\"*.a.example\"]\nproxy_pass = \"app\"\nssl_certificate = \"acme\"\n"
+            ),
+            (
+                9,
+                "ssl_certificate = \"acme\" needs exact names: HTTP-01 does not issue wildcards",
+            ),
+        ),
+        (
+            format!(
+                "{app}{tls}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"app\"\nssl_certificate = \"acme\"\n"
+            ),
+            (
+                9,
+                "ssl_certificate = \"acme\" needs volume = true (account and certificates)",
+            ),
+        ),
+        (
+            format!(
+                "volume = true\n{app}{tls}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"app\"\nssl_certificate = \"acme\"\n"
+            ),
+            (
+                0,
+                "ssl_certificate = \"acme\" needs the ACME client (a program with acme = true)",
+            ),
+        ),
+        (
+            format!(
+                "{ok}[program.acme]\ncommand = [\"/bin/wsos-acme\"]\nprofile = \"bun\"\nport = 3900\nacme = true\n"
+            ),
+            (
+                0,
+                "acme = true without a server with ssl_certificate = \"acme\"",
+            ),
+        ),
+        (
+            format!(
+                "{app}[program.acme]\ncommand = [\"/bin/wsos-acme\"]\nprofile = \"bun\"\nacme = true\n"
+            ),
+            (
+                5,
+                "the ACME client is one instance with a port (for HTTP-01), not tls or control",
+            ),
+        ),
+        (
+            format!("acme_directory = \"https://x.example/dir\"\n{ok}"),
+            (
+                0,
+                "acme_directory without a server with ssl_certificate = \"acme\"",
+            ),
+        ),
+        (
+            format!("acme_directory = \"http://x.example/dir\"\n{ok}"),
+            (1, "acme_directory: \"https://...\" up to 256"),
+        ),
+        (
+            format!("{ok}[server.b]\nserver_name = [\"a.example\"]\nproxy_pass = \"app\"\n"),
+            (0, "server_name: a name belongs to two servers"),
+        ),
+        (
+            format!(
+                "{ok}default_server = true\n[server.b]\ndefault_server = true\nproxy_pass = \"app\"\n"
+            ),
+            (0, "one default_server at most"),
+        ),
+        (
+            format!(
+                "{app}[server.a]\nserver_name = [\"a.example\", \"a.example\"]\nproxy_pass = \"app\"\n"
+            ),
+            (6, "server_name: the name is repeated"),
+        ),
+        (
+            format!(
+                "{app}[server.a]\nserver_name = [\"a.example\"]\nreturn = \"301 https://b.example\"\n[location.x]\nserver = \"a\"\npath = \"/x\"\n"
+            ),
+            (5, "return in server makes its locations unreachable"),
+        ),
+        (
+            format!("{ok}[location.x]\nserver = \"b\"\npath = \"/x\"\n"),
+            (9, "server: no such server"),
+        ),
+        (
+            format!(
+                "{ok}[location.x]\nserver = \"a\"\npath = \"/x\"\n[location.y]\nserver = \"a\"\npath = \"/x\"\n"
+            ),
+            (12, "location: the path is repeated in this server"),
+        ),
+        (
+            format!("{ok}[location.x]\nserver = \"a\"\n"),
+            (8, "path is required"),
+        ),
+        (
+            format!(
+                "{ok}[location.x]\nserver = \"a\"\npath = \"/x\"\nserver_name = [\"b.example\"]\n"
+            ),
+            (11, "unknown key"),
+        ),
+        (format!("{ok}limit_conn = 0\n"), (8, "limit_conn: 1..64")),
+        (
+            format!("{ok}proxy_read_timeout = \"50ms\"\n"),
+            (
+                8,
+                "proxy_read_timeout: 100ms..600s (\"500ms\", \"30s\", \"2m\")",
+            ),
+        ),
+        (
+            format!("{ok}allow = []\n"),
+            (8, "allow: 1..64 networks \"a.b.c.d/n\" or \"2001:db8::/n\""),
+        ),
+        (
+            format!("{ok}add_header = [\"X: 1\", \"x: 2\"]\n"),
+            (8, "add_header: the header is repeated"),
+        ),
+        (
+            ok.replace("port = 3000", "port = 3000\nallow = [\"10.0.0.0/8\"]"),
+            (
+                0,
+                "with servers program ports are not public: allow and deny go into server or location",
+            ),
+        ),
+        // С доменами порт 80 — у ядра.
+        (
+            ok.replace("port = 3000", "port = 80"),
+            (
+                0,
+                "ports overlap (22, 8080 and with servers 80 belong to the kernel)",
+            ),
+        ),
+    ];
+    for (text, want) in cases {
+        assert_eq!(err(&text), want, "{text}");
+    }
+    // Без серверов порт 80 свободен.
+    assert!(Manifest::parse(&app.replace("port = 3000", "port = 80")).is_ok());
+}
+
+#[test]
+fn check_on_cuts() {
+    for i in 0..SITES.len() {
+        if SITES.is_char_boundary(i) {
+            wsos_manifest::check::run(&SITES.as_bytes()[..i]);
+        }
+    }
+}

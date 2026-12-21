@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Хранилище баз /db в QEMU, manifests/db.toml:
+#   - правила POSIX: запись по любому месту, усечение, удаление и замена
+#     открытого файла, каталоги, коды ошибок;
+#   - случайные вызовы против образца в памяти, в несколько потоков;
+#   - области программ: у соседа свой каталог и предел, без права /db нет;
+#   - файл больше памяти машины: подряд, вразброс, снова подряд;
+#   - SQLite: WAL и журнал отката, переводы в несколько потоков, VACUUM;
+#   - выгрузка на ходу: база в архиве цела и не старше начала выгрузки,
+#     уступает место программам; загрузка заменяет области;
+#   - сбой питания посреди записи (tools/nbd-power.py): подтверждённые
+#     транзакции целы, база и прежние файлы не повреждены; рост диска.
+#   BIG_MIB  размер большого файла (768)    MEMORY  память машины (512M)
+#   CUTS     сбоев питания (3)
+#   RESTORE_S  срок загрузки копии, с (600; без KVM — 3000)
+# Без KVM всё идёт минутами (целиком — около 50): сроки больше сами.
+# Сбой на каждой записи фиксации — store/tests/store.rs.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source tools/env.sh
+export HOST_PORT=${HOST_PORT:-19780}
+source tools/qemu-server.sh
+big=${BIG_MIB:-768}
+vm_s=300 get_s=300 console_s=120 restore_s=600
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] ||
+    { vm_s=7200 get_s=1200 console_s=900 restore_s=3000; }
+rootfs=$(PY_APP=$PWD/userland/python-db PY_PKGS=" " tools/py-rootfs.sh) || { (($? == 3)) && echo "skip db: нет Python"; exit 0; }
+mkdir -p out
+work=$(mktemp -d out/test-db.XXXXXX)
+keys=$(mktemp -d)
+for key in host_ed25519 client; do ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"; done
+cp "$keys/client.pub" "$keys/authorized_keys"
+disk=$work/db.img
+mib=$((big * 2 + 512))
+truncate -s ${mib}M "$disk"
+export WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=manifests/db.toml MEMORY=${MEMORY:-512M} CPU=max SMP=${SMP:-2} \
+    TIMEOUT=$vm_s APP_PORT=3000 FILES_DISK=$disk MACHINE=q35
+app=http://127.0.0.1:$((HOST_PORT + 2))
+nbd=$((HOST_PORT + 8))
+get() { curl --silent --show-error --fail-with-body --max-time "${2:-$get_s}" "$app$1"; }
+console() {
+    timeout "${CONSOLE_S:-$console_s}" ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes \
+        -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
+}
+cleanup() {
+    kill -9 ${qemu:-} ${power:-} 2>/dev/null || true
+    wait ${qemu:-} ${power:-} 2>/dev/null || true
+    rm -rf "${keys:?}" "${work:?}"
+}
+trap cleanup EXIT
+boot() {
+    local img=out/test-db-app.img
+    if [[ ! -e $work/built ]]; then
+        WSOS_GATEWAY_RESPONSE_TIMEOUT_MS=1200000 WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 OUT=$img tools/build.sh >"$work/build.log" 2>&1 ||
+            { tail -20 "$work/build.log"; exit 1; }
+        touch "$work/built"
+    fi
+    start_server db "$img"
+    trap cleanup EXIT
+    for ((i = 0; i < 180; i++)); do
+        # Своё «listening» программа пишет раньше, чем порт открыт.
+        (($(grep -ac 'user: listening on port 300[012]' "$log") == 3)) && return
+        sleep 1
+    done
+    fail "программы не запустились: $(tail -4 "$log")"
+}
+stop() {
+    kill -9 "$qemu" 2>/dev/null || true
+    wait "$qemu" 2>/dev/null || true
+    cat "$log" >>"$work/all.log"
+}
+clean() { # в логе нет жалоб хранилища
+    ! grep -a "db: .*\(ERROR\|failed\|damaged\)" "$log" || fail "жалобы хранилища"
+    (($(metric db_errors) == 0 && $(metric db_commit_errors) == 0)) || fail "db_errors $(metric db_errors), db_commit_errors $(metric db_commit_errors)"
+}
+
+boot
+grep -aq "db: .*blank disk formatted" "$log" || fail "диск не размечен: $(grep -a 'db:' "$log")"
+out=$(get /rules) || fail "/rules: $out"
+[[ $out == ok ]] || fail "правила: $out"
+echo "ok   правила: место записи, усечение, замена открытого файла, каталоги, коды ошибок"
+for seed in 1 2 3; do
+    out=$(get "/model?seed=$seed&n=${STEPS:-2500}") || fail "/model: $out"
+    [[ $out == ok ]] || fail "случайные вызовы: $out"
+done
+clean
+echo "ok   случайные вызовы в 4 потока сходятся с образцом"
+
+for k in 1 2; do
+    qmp human-monitor-command "{\"command-line\": \"hostfwd_add n0 tcp:127.0.0.1:$((HOST_PORT + 4 + k))-10.0.2.15:$((3000 + k))\"}" >/dev/null ||
+        fail "hostfwd_add"
+done
+near() { curl --silent --max-time 300 "http://127.0.0.1:$((HOST_PORT + 4 + $1))$2"; }
+out=$(near 1 "/fill?rounds=4")
+[[ $out == "24 ENOSPC, 24 ENOSPC, 24 ENOSPC, 24 ENOSPC" ]] || fail "предел соседа: $out"
+out=$(near 2 /ls)
+[[ $out == *FileNotFoundError* ]] || fail "без права /db: $out"
+out=$(console db) || fail "db: $out"
+[[ $out == *"app: "*"other: "*"of 24 MiB"* && $out != *none:* ]] || fail "области: $out"
+echo "ok   у программ свои области и предел, место удалённого возвращается, без права /db нет"
+
+out=$(get /rollback) || fail "/rollback: $out"
+[[ $out == "delete 50" ]] || fail "журнал отката: $out"
+out=$(get "/sqlite?op=init&n=20000") || fail "sqlite init: $out"
+[[ $out == "ok wal" ]] || fail "sqlite init: $out"
+out=$(get "/sqlite?op=move&n=200&threads=4") || fail "sqlite move: $out"
+[[ $out == ok* ]] || fail "sqlite move: $out"
+echo "     SQLite: 800 переводов в 4 потока с fsync на каждый — $(cut -d' ' -f3 <<<"$out") с"
+[[ $(get "/sqlite?op=vacuum") == ok ]] || fail "VACUUM"
+out=$(get "/sqlite?op=sum")
+[[ $out == "ok 0 800 800" ]] || fail "SQLite: $out"
+clean
+echo "ok   SQLite: WAL, журнал отката, VACUUM, сумма сходится"
+
+out=$(get "/big?op=fill&mib=$big" 1200) || fail "большой файл: $out"
+echo "     $big МиБ при MEMORY=$MEMORY: запись подряд ${out#ok } с"
+# Выгрузка держит место снимка, а приёмник не читает: место нужнее программе.
+# Молчит до конца записи, а не заданное время: без KVM она идёт минутами.
+{ CONSOLE_S=1500 console db export || true; } | {
+    for ((i = 0; i < 1400; i++)); do [[ -e $work/filled ]] && break; sleep 1; done
+    cat
+} >"$work/cut.tar" &
+slow=$!
+sleep 3
+out=$(get "/big?op=fill&mib=1400" 1200) || fail "запись при выгрузке: $out"
+touch "$work/filled"
+wait "$slow" || true
+# Счётчик, а не строка лога: под такой нагрузкой лог теряет строки.
+(($(metric db_exports_cut) == 1)) || fail "снимок не отпущен: $(console db)"
+! tail -c 1024 "$work/cut.tar" | cmp -s - <(head -c 1024 /dev/zero) || fail "оборванная выгрузка выглядит целой"
+[[ $(get "/big?op=check&mib=1400" 1200) == "ok 0 "* ]] || fail "файл после уступки места"
+out=$(get "/big?op=fill&mib=$big" 1200) || fail "большой файл снова: $out"
+echo "ok   снимок выгрузки отдаёт место программам"
+changes=0
+for seed in 1 2; do
+    out=$(get "/big?op=update&mib=$big&n=4000&seed=$seed" 1200) || fail "правка: $out"
+    [[ $out == ok* ]] || fail "правка: $out"
+    changes=$((changes + 4000))
+    echo "     4000 правок вразброс с fsync на каждые 500 — ${out#ok } с"
+done
+out=$(get "/big?op=check&mib=$big" 1200) || fail "чтение: $out"
+[[ $out == "ok $changes "* ]] || fail "большой файл: $out, правок $changes"
+echo "     чтение подряд — ${out##* } с; $(console metrics | grep '^db_' | tr '\n' ' ')"
+clean
+echo "ok   файл больше памяти: подряд и вразброс, содержимое то же"
+
+# Выгрузка на ходу ключом копий, загрузка на место прежнего.
+last() { cut -d' ' -f3 <<<"$1"; }
+echo "[127.0.0.1]:$((HOST_PORT + 1)) $(cat "$keys/host_ed25519.pub")" >"$keys/known"
+copies=$work/copies
+mkdir "$copies"
+before=$(last "$(get "/sqlite?op=sum")")
+(for ((k = 0; k < 400; k++)); do get "/sqlite?op=move&n=10&threads=2" 60 >/dev/null || exit 1; [[ ! -e $work/copied ]] || exit 0; done) &
+flow=$!
+python3 -I tools/backups.py pull wsos@127.0.0.1 "$copies" --store db --port $((HOST_PORT + 1)) \
+    --key "$keys/client" --known-hosts "$keys/known" || fail "выгрузка на ходу не годна"
+touch "$work/copied"
+wait "$flow" || fail "переводы во время выгрузки"
+copy=$(ls "$copies"/*.tar)
+after=$(last "$(get "/sqlite?op=sum")")
+out=$(python3 -I tools/backups.py list "$copies" --area app)
+rows=$(grep -o 'shop.sqlite .*log=[0-9]*' <<<"$out" | grep -o '[0-9]*$')
+((rows >= before && rows < after)) || fail "в копии $rows переводов, до выгрузки $before, после $after: $out"
+(($(metric db_export_time_seconds) > 0)) || fail "db_export_time_seconds"
+restore() {
+    timeout "${RESTORE_S:-$restore_s}" ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 db import "$@"
+}
+out=$(restore <"$copy" 2>&1) && fail "загрузка поверх данных без --replace: $out"
+[[ $out == *"is not empty"* ]] || fail "загрузка без --replace: $out"
+out=$(head -c 50000000 "$copy" | restore --replace 2>&1) && fail "оборванный архив загружен: $out"
+[[ $out == *"cut short"* ]] || fail "оборванный архив: $out"
+[[ $(last "$(get "/sqlite?op=sum")") == "$after" ]] || fail "данные после отказа загрузки"
+out=$(restore --replace --area app <"$copy" 2>&1) || fail "загрузка: $out"
+[[ $out == *rebooting* ]] || fail "загрузка: $out"
+# QEMU с -no-reboot выходит на перезагрузке.
+timeout 120 tail --pid="$qemu" -f /dev/null || fail "машина не перезагрузилась: $(tail -3 "$log")"
+stop
+boot
+out=$(get "/sqlite?op=sum") || fail "после загрузки: $out; $(tail -5 "$log")"
+[[ $out == "ok 0 $rows $rows" ]] || fail "после загрузки: $out, в копии $rows"
+[[ $(get "/big?op=check&mib=$big" 1200) == "ok $changes "* ]] || fail "большой файл после загрузки"
+out=$(console db)
+[[ $out != *"#new"* ]] || fail "остатки загрузки: $out"
+clean
+echo "ok   выгрузка на ходу: база цела ($before..$after, в копии $rows), загрузка вернула её"
+
+# Сбой питания: записи после последнего сброса кэша диска теряются в любом
+# порядке. Клиент знает, какие переводы подтверждены.
+moves() {
+    while out=$(get "/sqlite?op=move&n=10&threads=2" 60 2>/dev/null) && [[ $out == ok* ]]; do
+        cut -d' ' -f2 <<<"$out" >>"$work/acked"
+    done
+}
+other_load() {
+    while get "/model?seed=$RANDOM&n=200&threads=2" 60 >/dev/null 2>&1; do :; done
+}
+tearing() {
+    while get "/torn?op=write&s=2" 60 >/dev/null 2>&1; do :; done
+}
+rows_at=$rows
+echo "$rows" >"$work/acked"
+for ((cut = 1; cut <= ${CUTS:-3}; cut++)); do
+    stop
+    tools/nbd-power.py "$disk" "$nbd" $((nbd + 1)) >"$work/power.log" 2>&1 &
+    power=$!
+    sleep 1
+    FILES_DISK=nbd:127.0.0.1:$nbd boot
+    moves &
+    flow=$!
+    other_load &
+    load=$!
+    tearing &
+    tears=$!
+    sleep $((10 + cut * 3))
+    lost=$(tools/nbd-power.py ctl $((nbd + 1)) cut-at $((20 + cut * 7)) "$cut")
+    wait "$power" 2>/dev/null || true
+    power=
+    stop
+    wait "$flow" "$load" "$tears" 2>/dev/null || true
+    acked=$(tail -1 "$work/acked")
+    boot
+    out=$(get "/sqlite?op=sum") || fail "после сбоя $cut: $out"
+    read -r good diff last rows <<<"$out"
+    [[ $good == ok && $diff == 0 && $last -ge $acked && $last == "$rows" ]] ||
+        fail "после сбоя $cut: $out, подтверждено $acked"
+    out=$(get "/big?op=check&mib=$big" 1200)
+    [[ $out == "ok $changes "* ]] || fail "большой файл после сбоя $cut: $out"
+    out=$(get "/torn?op=check") || fail "записи по 16 КиБ после сбоя $cut: $out"
+    [[ $out == ok* ]] || fail "запись в 16 КиБ порвана сбоем $cut: $out"
+    clean
+    echo "     сбой $cut: $(tail -1 <<<"$lost"), подтверждено переводов $acked, в базе $last"
+done
+((acked > rows_at)) || fail "под сбой не попало ни одного перевода"
+echo "ok   сбой питания: подтверждённые транзакции целы, база и файлы не повреждены, записи по 16 КиБ не рвутся"
+
+stop
+truncate -s $((mib + 256))M "$disk"
+boot
+grep -aq "db: .*grown from $mib to $((mib + 256)) MiB" "$log" || fail "диск вырос, хранилище нет: $(grep -a 'db:' "$log")"
+[[ $(get "/sqlite?op=sum") == "ok 0 "* ]] || fail "после роста"
+clean
+echo "ok   выросший диск занят целиком"

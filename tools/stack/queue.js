@@ -1,0 +1,13 @@
+import { Database } from "bun:sqlite";
+const db = new Database("q.db"); db.run("pragma journal_mode=wal"); db.run("pragma busy_timeout=5000");
+db.run("create table if not exists jobs(id integer primary key, payload text, state text default 'new', worker int)");
+const ins = db.prepare("insert into jobs(payload) values(?)");
+db.transaction(()=>{ for (let i=0;i<2000;i++) ins.run(JSON.stringify({i})); })();
+const src = `import { Database } from "bun:sqlite";
+const db = new Database("q.db"); db.run("pragma busy_timeout=5000");
+const claim = db.prepare("update jobs set state='done', worker=? where id=(select id from jobs where state='new' limit 1) returning id");
+self.onmessage = (e) => { let n=0; while (claim.get(e.data)) n++; postMessage(n); };`;
+await Bun.write("qw.js", src);
+const ws = [0,1,2].map(()=>new Worker(new URL("./qw.js", import.meta.url).href));
+const done = await Promise.all(ws.map((w,i)=>new Promise(r=>{ w.onmessage=e=>{r(e.data); w.terminate();}; w.postMessage(i);})));
+console.log("processed", done);

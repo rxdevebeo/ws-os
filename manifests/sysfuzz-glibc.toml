@@ -1,0 +1,11 @@
+# Манифест фаззера системных вызовов через glibc (tools/test-sysfuzz-glibc.sh подставляет
+# в command срок и начальное число): программа в кольце 3 вызывает
+# реализованные ядром вызовы с полуслучайными аргументами. Профиль —
+# unrestricted: проверяется ядро, а не фильтр профиля.
+
+[program.sysfuzz]
+command = ["/bin/sysfuzz", "SECONDS", "SEED"]
+profile = "unrestricted"
+file_locks = true
+fds = 1024
+restart = false

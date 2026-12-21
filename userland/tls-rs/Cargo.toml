@@ -1,0 +1,37 @@
+[package]
+name = "wsos-tls"
+description = "Терминатор TLS WS-OS на Rust (этап 6): rustls, статическая сборка, PROXY v1 во входную точку ядра"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "=1.15.1", features = ["std"] }
+mio = { version = "=1.2.2", features = ["net", "os-poll"] }
+# Набор сертификатов ядра (/run/wsos/tls, wsos_manifest::tls::set) и SIGHUP.
+wsos-manifest = { path = "../../manifest" }
+# PROXY v2 с SNI во входную точку.
+wsos-http1 = { path = "../../http1" }
+# HTTP/2 к клиенту (этап 13): кадры, HPACK, перевод в HTTP/1.1.
+wsos-h2 = { path = "../../h2" }
+libc = "=0.2.191"
+# Клиент ACME (src/bin/wsos-acme.rs): JWS ES256 для учётной записи, ECDSA/SHA-384 для CSR сайта.
+ring = "=0.17.14"
+# Шлюз исходящего HTTP (src/bin/wsos-out.rs): записи лога ядра и публичные
+# корни (набор Mozilla) — адрес вебхука может быть у любого УЦ.
+wsos-logrec = { path = "../../logrec" }
+webpki-roots = "=1.0.10"
+# Ключи PEM затираются после разбора.
+zeroize = "=1.9.2"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+
+# Отдельно от рабочего пространства ядра: цель — Linux (статически), не
+# x86_64-unknown-none.
+[workspace]

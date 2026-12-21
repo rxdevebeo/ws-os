@@ -1,0 +1,17 @@
+# Манифест проверки этапа 9 (tools/test-cache.sh): кэш ответов входной точки
+# с маленьким бюджетом (1 МиБ = 256 кадров, ответ до 64 кадров), чтобы
+# вытеснение и допуск TinyLFU работали на десятках ответов.
+cache_mib = 1
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+# /cache-stats показывает счётчики кэша всей машины.
+machine_stats = true
+
+# Соседка: её ответы программа app сбросить не может, и видит она только своё.
+[program.other]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3100

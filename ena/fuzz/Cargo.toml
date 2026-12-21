@@ -1,0 +1,22 @@
+[package]
+name = "wsos-ena-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wsos-ena = { path = "..", features = ["check"] }
+
+# Отдельно от рабочего пространства: cargo fuzz собирает с санитайзерами.
+[workspace]
+
+[[bin]]
+name = "ena"
+path = "fuzz_targets/ena.rs"
+test = false
+doc = false
+bench = false

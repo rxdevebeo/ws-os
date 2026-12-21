@@ -1,0 +1,15 @@
+[package]
+name = "wsos-tmpfs"
+description = "Дерево файлов WS-OS (rootfs из cpio и tmpfs): пути, ссылки, создание, удаление, переименование. Собирается и для ядра, и на хосте (тесты, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Проверка инвариантов `check::run` для фаззера (fuzz/) и тестов.
+check = []
+
+[dependencies]
+
+[dev-dependencies]
+wsos-tmpfs = { path = ".", features = ["check"] }

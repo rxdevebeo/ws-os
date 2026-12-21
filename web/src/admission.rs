@@ -1,0 +1,364 @@
+//! Допуск запросов: слой, который до обработчика спрашивает у ядра, можно ли
+//! обслужить запрос (лимит запросов в секунду с адреса клиента). Отказ —
+//! `429 Too Many Requests` с `Retry-After`. Сам веб-сервис адреса клиента не
+//! знает: его знает ядро (сокет текущего соединения).
+
+use core::net::{IpAddr, Ipv6Addr};
+
+use picoserve::ResponseSent;
+use picoserve::io::Read;
+use picoserve::request::RequestParts;
+use picoserve::response::{IntoResponse, Response, ResponseWriter, StatusCode};
+use picoserve::routing::{Layer, Next};
+
+/// Решение о запросе.
+pub trait Admission: Sync {
+    /// `Err(секунды)` — отказать и предложить повторить через столько секунд.
+    fn admit(&self) -> Result<(), u32>;
+}
+
+/// Скорость, поступление жетонов в секунду, и ёмкость ведра (всплеск).
+/// Жетоны хранятся в тысячных долях, чтобы пополнять ведро без дробей.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenBucket {
+    milli_tokens: u64,
+    last_us: u64,
+}
+
+impl TokenBucket {
+    /// Полное ведро на момент `now_us`.
+    pub const fn full(burst: u64, now_us: u64) -> Self {
+        Self {
+            milli_tokens: burst * 1000,
+            last_us: now_us,
+        }
+    }
+
+    /// Время последнего обращения, мкс.
+    pub fn last_us(&self) -> u64 {
+        self.last_us
+    }
+
+    /// Пополняет ведро и забирает жетон. `Err(секунды)` — жетона нет, через
+    /// столько секунд (не меньше 1) он появится.
+    pub fn take(&mut self, now_us: u64, per_sec: u64, burst: u64) -> Result<(), u32> {
+        let elapsed = now_us.saturating_sub(self.last_us);
+        self.last_us = now_us;
+        // per_sec жетонов в секунду = per_sec тысячных жетона в миллисекунду.
+        let refill = elapsed.saturating_mul(per_sec) / 1000;
+        self.milli_tokens = (self.milli_tokens.saturating_add(refill)).min(burst * 1000);
+        if self.milli_tokens >= 1000 {
+            self.milli_tokens -= 1000;
+            Ok(())
+        } else if per_sec == 0 {
+            Err(u32::MAX)
+        } else {
+            let missing = 1000 - self.milli_tokens;
+            Err(missing.div_ceil(per_sec).div_ceil(1000).max(1) as u32)
+        }
+    }
+}
+
+/// Клиент, которого считают лимиты: адрес IPv4 или сеть /64 адреса IPv6.
+/// Провайдер выдаёт абоненту не меньше /64, и внутри неё адрес меняется
+/// сколько угодно раз: счёт по целому адресу не ограничивал бы никого.
+pub fn client_net(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => IpAddr::V4(a),
+        IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() >> 64 << 64)),
+    }
+}
+
+/// [`client_net`] числом, ключ [`RateTable`]. IPv4 — в ffff::/16: это
+/// групповые адреса IPv6, клиент с таким адресом невозможен.
+pub fn client_key(ip: IpAddr) -> u64 {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => 0xFFFF_FFFF_0000_0000 | u64::from(a.to_bits()),
+        IpAddr::V6(a) => (a.to_bits() >> 64) as u64,
+    }
+}
+
+/// Таблица вёдер по клиентам ([`client_key`]) с ограниченной памятью.
+///
+/// - Поиск — по хешу ключа с секретной солью (адреса не подобрать под одну
+///   цепочку) в окне из [`RateTable::PROBE`] мест: O(1), без прохода по
+///   всей таблице под локом.
+/// - Новый адрес занимает пустое место окна или место простаивающего
+///   адреса — того, чьё ведро уже наполнилось бы до краёв даже из пустого
+///   (`now - last ≥ burst / rate`): вытеснение ничего не прощает.
+/// - Если в окне только активные адреса, новый адрес берёт жетон из общего
+///   ведра переполнения: перебор множества адресов не обнуляет вёдра
+///   знакомых клиентов, а суммарный поток новых адресов ограничен.
+pub struct RateTable {
+    slots: alloc::vec::Vec<Option<(u64, TokenBucket)>>,
+    salt: u64,
+    overflow: TokenBucket,
+}
+
+/// Откуда взят жетон (для метрик).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// Своё ведро адреса.
+    Own,
+    /// Общее ведро: в таблице нет места.
+    Overflow,
+}
+
+impl RateTable {
+    /// Мест в окне поиска.
+    pub const PROBE: usize = 8;
+    /// Во сколько раз общее ведро переполнения больше ведра адреса.
+    pub const OVERFLOW_FACTOR: u64 = 4;
+
+    /// Таблица на `capacity` адресов (округляется вверх до степени двойки);
+    /// `salt` — случайное число загрузки.
+    pub fn new(capacity: usize, salt: u64) -> Self {
+        let n = capacity.max(Self::PROBE).next_power_of_two();
+        let mut slots = alloc::vec::Vec::new();
+        slots.resize(n, None);
+        Self {
+            slots,
+            salt,
+            overflow: TokenBucket::full(0, 0),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn home(&self, addr: u64) -> usize {
+        // Умножение 64×64 со сложением половин: индекс зависит от всех бит
+        // ключа. Младшие биты одного произведения зависят только от младших
+        // бит ключа, и сети /64 одного абонента, выбранные с одинаковыми
+        // младшими битами, попадали бы в одно окно при любой соли.
+        let k = (self.salt.rotate_left(32) ^ 0x9E37_79B9_7F4A_7C15) | 1;
+        let h = u128::from(addr ^ self.salt) * u128::from(k);
+        ((h >> 64) as u64 ^ h as u64) as usize & (self.slots.len() - 1)
+    }
+
+    /// Забирает жетон для `addr` при скорости `rate` в секунду и всплеске
+    /// `burst`: откуда взят жетон и `Err(секунды)` — повторить позже.
+    pub fn take(
+        &mut self,
+        addr: u64,
+        now_us: u64,
+        rate: u64,
+        burst: u64,
+    ) -> (Slot, Result<(), u32>) {
+        let mask = self.slots.len() - 1;
+        let home = self.home(addr);
+        let mut free = None;
+        for k in 0..Self::PROBE {
+            let i = (home + k) & mask;
+            match &mut self.slots[i] {
+                Some((a, bucket)) if *a == addr => {
+                    return (Slot::Own, bucket.take(now_us, rate, burst));
+                }
+                Some((_, bucket)) => {
+                    if free.is_none() && idle(bucket, now_us, rate, burst) {
+                        free = Some(i);
+                    }
+                }
+                None => {
+                    if free.is_none() {
+                        free = Some(i);
+                    }
+                }
+            }
+        }
+        match free {
+            Some(i) => {
+                let mut bucket = TokenBucket::full(burst, now_us);
+                let r = bucket.take(now_us, rate, burst);
+                self.slots[i] = Some((addr, bucket));
+                (Slot::Own, r)
+            }
+            None => {
+                let (r, b) = (
+                    rate.saturating_mul(Self::OVERFLOW_FACTOR),
+                    burst.saturating_mul(Self::OVERFLOW_FACTOR),
+                );
+                if self.overflow.last_us() == 0 {
+                    self.overflow = TokenBucket::full(b, now_us);
+                }
+                (Slot::Overflow, self.overflow.take(now_us, r, b))
+            }
+        }
+    }
+
+    /// Время последнего жетона адреса `addr` (мкс), если адрес ещё в
+    /// таблице.
+    pub fn last_seen(&self, addr: u64) -> Option<u64> {
+        let mask = self.slots.len() - 1;
+        let home = self.home(addr);
+        (0..Self::PROBE).find_map(|k| match &self.slots[(home + k) & mask] {
+            Some((a, bucket)) if *a == addr => Some(bucket.last_us()),
+            _ => None,
+        })
+    }
+
+    /// Занятых мест.
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Ведро простаивает: даже пустое, оно уже наполнилось бы до краёв.
+/// Время наполнения `burst / rate` одинаково для обычного адреса и
+/// ограниченного (у него обе величины в десять раз меньше).
+fn idle(bucket: &TokenBucket, now_us: u64, rate: u64, burst: u64) -> bool {
+    if rate == 0 {
+        return false;
+    }
+    now_us.saturating_sub(bucket.last_us()) >= burst.saturating_mul(1_000_000) / rate
+}
+
+/// Слой допуска на всех маршрутах.
+pub struct Admit {
+    pub admission: &'static dyn Admission,
+}
+
+impl<State, PathParameters> Layer<State, PathParameters> for Admit {
+    type NextState = State;
+    type NextPathParameters = PathParameters;
+
+    async fn call_layer<
+        'a,
+        R: Read + 'a,
+        NextLayer: Next<'a, R, Self::NextState, Self::NextPathParameters>,
+        W: ResponseWriter<Error = R::Error>,
+    >(
+        &self,
+        next: NextLayer,
+        state: &State,
+        path_parameters: PathParameters,
+        _request_parts: RequestParts<'_>,
+        response_writer: W,
+    ) -> Result<ResponseSent, W::Error> {
+        match self.admission.admit() {
+            Ok(()) => next.run(state, path_parameters, response_writer).await,
+            Err(retry_after) => {
+                let connection = next.into_connection().await?;
+                Response::new(StatusCode::TOO_MANY_REQUESTS, "too many requests\n")
+                    .with_header("Retry-After", retry_after)
+                    .write_to(connection, response_writer)
+                    .await
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_allows_burst_then_rate() {
+        let mut b = TokenBucket::full(3, 0);
+        assert!(b.take(0, 2, 3).is_ok());
+        assert!(b.take(0, 2, 3).is_ok());
+        assert!(b.take(0, 2, 3).is_ok());
+        // Пусто: 2 жетона в секунду — один через 0,5 с, повторить через 1 с.
+        assert_eq!(b.take(0, 2, 3), Err(1));
+        assert_eq!(b.take(400_000, 2, 3), Err(1));
+        assert!(b.take(500_000, 2, 3).is_ok());
+        // Долгий простой не даёт больше ёмкости.
+        for _ in 0..3 {
+            assert!(b.take(100_000_000, 2, 3).is_ok());
+        }
+        assert!(b.take(100_000_000, 2, 3).is_err());
+    }
+
+    #[test]
+    fn retry_after_for_slow_rate() {
+        let mut b = TokenBucket::full(1, 0);
+        assert!(b.take(0, 1, 1).is_ok());
+        assert_eq!(b.take(0, 1, 1), Err(1));
+        // 1 жетон в 10 с не выразить целым per_sec; при per_sec = 0 — отказ навсегда.
+        let mut z = TokenBucket::full(0, 0);
+        assert_eq!(z.take(5_000_000, 0, 0), Err(u32::MAX));
+    }
+
+    #[test]
+    fn rate_table_keeps_known_clients_under_address_flood() {
+        let mut t = RateTable::new(64, 0x1234_5678);
+        let (rate, burst) = (20, 40);
+        // Знакомый клиент тратит ведро до дна.
+        for _ in 0..burst {
+            assert_eq!(t.take(7, 1_000, rate, burst), (Slot::Own, Ok(())));
+        }
+        assert!(t.take(7, 1_000, rate, burst).1.is_err());
+        // Поток новых адресов не вытесняет его ведро: оно не простаивает.
+        for a in 1000..100_000u64 {
+            let _ = t.take(a, 2_000, rate, burst);
+        }
+        assert!(
+            t.take(7, 2_000, rate, burst).1.is_err(),
+            "flood must not reset a busy bucket"
+        );
+        // Новые адреса сверх таблицы — через общее ведро, и оно конечно.
+        let admitted = (200_000..201_000u64)
+            .filter(|&a| t.take(a, 3_000, rate, burst).1.is_ok())
+            .count();
+        assert!(
+            admitted <= (burst * RateTable::OVERFLOW_FACTOR) as usize + t.capacity(),
+            "admitted {admitted}"
+        );
+    }
+
+    #[test]
+    fn ipv6_clients_are_counted_by_64() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            client_key(ip("2001:db8:1:2::1")),
+            client_key(ip("2001:db8:1:2:ffff::9"))
+        );
+        assert_ne!(
+            client_key(ip("2001:db8:1:2::1")),
+            client_key(ip("2001:db8:1:3::1"))
+        );
+        assert_eq!(client_net(ip("2001:db8:1:2:3:4:5:6")), ip("2001:db8:1:2::"));
+        // IPv4 — целиком, в записи IPv6 — тот же клиент.
+        assert_eq!(client_net(ip("::ffff:192.0.2.1")), ip("192.0.2.1"));
+        assert_eq!(
+            client_key(ip("::ffff:192.0.2.1")),
+            client_key(ip("192.0.2.1"))
+        );
+        assert_ne!(client_key(ip("192.0.2.1")), client_key(ip("192.0.2.2")));
+        assert_ne!(client_key(ip("0.0.0.1")), client_key(ip("::1")));
+    }
+
+    #[test]
+    fn rate_table_spreads_networks_with_equal_low_bits() {
+        // Сети, выбранные с одинаковыми младшими битами, расходятся по таблице.
+        let t = RateTable::new(4096, 0x1234_5678_9ABC_DEF0);
+        let homes: alloc::collections::BTreeSet<usize> = (0..256u64)
+            .map(|i| t.home(0x2001_0db8_0000_0000 | i << 16))
+            .collect();
+        assert!(homes.len() > 200, "{}", homes.len());
+    }
+
+    #[test]
+    fn rate_table_reuses_idle_slots() {
+        let mut t = RateTable::new(8, 1);
+        let (rate, burst) = (10, 10);
+        for a in 0..100u64 {
+            assert!(t.take(a, 0, rate, burst).1.is_ok() || a >= 8);
+        }
+        assert!(t.len() <= t.capacity());
+        // Таблица (8 мест) полна активными: следующий — в общее ведро.
+        assert_eq!(t.take(500, 1, rate, burst).0, Slot::Overflow);
+        // Через burst/rate = 1 с все простаивают: новые адреса получают своё
+        // ведро на их местах.
+        for a in 1000..1008u64 {
+            assert_eq!(t.take(a, 1_000_001, rate, burst), (Slot::Own, Ok(())));
+        }
+        // Адрес на своём месте узнаётся.
+        assert_eq!(t.take(1007, 1_000_002, rate, burst), (Slot::Own, Ok(())));
+    }
+}

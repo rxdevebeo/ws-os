@@ -1,0 +1,185 @@
+//! Запечатывание на настоящем TPM 2.0 — программном (swtpm). Путь к нему — в
+//! переменной `SWTPM` (tools/test-tpm.sh); без неё тест только сообщает, что
+//! пропущен.
+#![cfg(unix)]
+
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::task::{Context, Poll, Waker};
+use wsos_tpm::{Transport, policy, release_pcr, seal, unseal};
+
+struct Tpm {
+    child: Child,
+    dir: PathBuf,
+    socket: RefCell<UnixStream>,
+    /// Всё, что прошло «по шине».
+    wire: RefCell<Vec<u8>>,
+    /// Команда, в ответе на которую портится последний байт.
+    spoil: Cell<u32>,
+}
+
+impl Tpm {
+    fn start(swtpm: &str, state: &Path) -> Tpm {
+        std::fs::create_dir_all(state).unwrap();
+        let path = state.join("sock");
+        let _ = std::fs::remove_file(&path);
+        let child = Command::new(swtpm)
+            .args(["socket", "--tpm2", "--flags", "not-need-init,startup-clear"])
+            .arg("--tpmstate")
+            .arg(format!("dir={}", state.display()))
+            .arg("--server")
+            .arg(format!("type=unixio,path={}", path.display()))
+            .spawn()
+            .unwrap();
+        let socket = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                UnixStream::connect(&path).ok()
+            })
+            .expect("swtpm не отвечает");
+        Tpm {
+            child,
+            dir: state.into(),
+            socket: RefCell::new(socket),
+            wire: RefCell::default(),
+            spoil: Cell::new(0),
+        }
+    }
+
+    /// Дополняет PCR событием и возвращает его новое значение.
+    fn event(&self, index: u32, data: &[u8]) {
+        let mut c = vec![0x80, 2];
+        c.extend((10 + 4 + 13 + 2 + data.len() as u32).to_be_bytes());
+        c.extend(0x13cu32.to_be_bytes());
+        c.extend(index.to_be_bytes());
+        c.extend([0, 0, 0, 9, 0x40, 0, 0, 9, 0, 0, 0, 0, 0]);
+        c.extend((data.len() as u16).to_be_bytes());
+        c.extend(data);
+        let answer = wait(self.exchange(&c, false)).unwrap();
+        assert_eq!(answer[6..10], [0; 4]);
+    }
+}
+
+impl Drop for Tpm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(self.dir.join("sock"));
+    }
+}
+
+impl Transport for Tpm {
+    async fn exchange(&self, command: &[u8], _: bool) -> Result<Vec<u8>, String> {
+        let mut s = self.socket.borrow_mut();
+        s.write_all(command).map_err(|e| e.to_string())?;
+        let mut answer = vec![0; 10];
+        s.read_exact(&mut answer).map_err(|e| e.to_string())?;
+        let len = u32::from_be_bytes(answer[2..6].try_into().unwrap()) as usize;
+        answer.resize(len, 0);
+        s.read_exact(&mut answer[10..]).map_err(|e| e.to_string())?;
+        self.wire.borrow_mut().extend(command.iter().chain(&answer));
+        if command[6..10] == self.spoil.get().to_be_bytes() {
+            *answer.last_mut().unwrap() ^= 1;
+        }
+        Ok(answer)
+    }
+    async fn pause(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    fn random(&self, out: &mut [u8]) -> Result<(), String> {
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+        f.read_exact(out).map_err(|e| e.to_string())
+    }
+}
+
+/// Все ожидания здесь завершаются сразу.
+fn wait<T>(f: impl Future<Output = T>) -> T {
+    let mut f = std::pin::pin!(f);
+    match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("ожидание"),
+    }
+}
+
+fn sha(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    parts.iter().for_each(|p| h.update(p));
+    h.finalize().into()
+}
+
+#[test]
+fn seals_and_unseals() {
+    let Ok(swtpm) = std::env::var("SWTPM") else {
+        eprintln!("пропущен: нет SWTPM");
+        return;
+    };
+    let base = std::env::temp_dir().join(format!("wsos-tpm-{}", std::process::id()));
+    let secret = *b"0123456789abcdef-vault-key-value";
+    let zero = [0; 32];
+    let nine = sha(&[&zero, &sha(&[b"image"])]);
+    let kernel = [7; 32];
+    let image = policy(&[zero, zero, nine, release_pcr(None)]);
+    let release = policy(&[zero, zero, nine, release_pcr(Some(&kernel))]);
+    let tpm = Tpm::start(&swtpm, &base.join("a"));
+    tpm.event(9, b"image");
+    let blobs = wait(seal(&tpm, &secret, &[image, release])).unwrap();
+    assert_eq!(blobs.len(), 2);
+    assert_eq!(**wait(unseal(&tpm, &blobs[0])).unwrap(), secret);
+    let refused = wait(unseal(&tpm, &blobs[1])).unwrap_err();
+    assert!(refused.contains("0x15e"), "{refused}");
+
+    // Ядро выпуска измерено: открывается его копия, копия образа — нет.
+    let mut data = wsos_tpm::RELEASE_TAG.to_vec();
+    data.extend(kernel);
+    tpm.event(11, &data);
+    assert_eq!(**wait(unseal(&tpm, &blobs[1])).unwrap(), secret);
+    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
+
+    // Ключа нет ни в одной команде и ни в одном ответе.
+    let wire = tpm.wire.borrow();
+    assert!(wire.len() > 1000);
+    assert!(!wire.windows(8).any(|w| secret.windows(8).any(|s| s == w)));
+    drop(wire);
+
+    // Объекты и сессии сняты: у TPM их помещаются единицы. И после ошибок.
+    for i in 0..12 {
+        assert!(wait(unseal(&tpm, &blobs[0])).is_err(), "{i}");
+        wait(unseal(&tpm, &blobs[1])).unwrap();
+        wait(seal(&tpm, &secret, &[image])).unwrap();
+    }
+    // Подделанный ответ и испорченный блок.
+    tpm.spoil.set(0x15e);
+    let forged = wait(unseal(&tpm, &blobs[1])).unwrap_err();
+    assert!(forged.contains("forged"), "{forged}");
+    tpm.spoil.set(0x153);
+    assert!(
+        wait(seal(&tpm, &secret, &[image]))
+            .unwrap_err()
+            .contains("forged")
+    );
+    tpm.spoil.set(0);
+    let mut bad = blobs[1].clone();
+    bad[40] ^= 1;
+    assert!(wait(unseal(&tpm, &bad)).is_err());
+    assert!(wait(unseal(&tpm, &blobs[1][..50])).is_err());
+    drop(tpm);
+
+    // Перезагрузка: регистры снова нулевые, ключ хранения тот же.
+    let tpm = Tpm::start(&swtpm, &base.join("a"));
+    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
+    tpm.event(9, b"image");
+    assert_eq!(**wait(unseal(&tpm, &blobs[0])).unwrap(), secret);
+    drop(tpm);
+
+    // Другой TPM с теми же значениями регистров.
+    let tpm = Tpm::start(&swtpm, &base.join("b"));
+    tpm.event(9, b"image");
+    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
+    drop(tpm);
+    std::fs::remove_dir_all(&base).unwrap();
+}

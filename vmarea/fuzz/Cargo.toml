@@ -1,0 +1,36 @@
+[package]
+name = "wsos-vmarea-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wsos-vmarea = { path = "..", features = ["check"] }
+
+# Отдельно от рабочего пространства: cargo fuzz собирает с санитайзерами.
+[workspace]
+
+[[bin]]
+name = "areas"
+path = "fuzz_targets/areas.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tables"
+path = "fuzz_targets/tables.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "buddy"
+path = "fuzz_targets/buddy.rs"
+test = false
+doc = false
+bench = false

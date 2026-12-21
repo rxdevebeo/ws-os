@@ -1,0 +1,46 @@
+[package]
+name = "wsos-smoltcp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+# Те же возможности, что у ядра (kernel/Cargo.toml).
+[dependencies.smoltcp]
+path = ".."
+default-features = false
+features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv6",
+    "proto-ipv6-slaac",
+    "multicast",
+    "iface-max-addr-count-16",
+    "iface-max-prefix-count-2",
+    "iface-max-route-count-4",
+    "iface-max-multicast-group-count-16",
+    "socket-tcp",
+    "assembler-max-segment-count-32",
+    "socket-tcp-cubic",
+    "async",
+    "socket-raw",
+    "socket-dhcpv4",
+    "socket-udp",
+    "segmentation-offload",
+]
+
+# Отдельно от рабочего пространства: cargo fuzz собирает с санитайзерами.
+[workspace]
+
+[[bin]]
+name = "tcp"
+path = "fuzz_targets/tcp.rs"
+test = false
+doc = false
+bench = false

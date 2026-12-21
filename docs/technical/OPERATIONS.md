@@ -1,0 +1,187 @@
+# Operations: what to do and with which command
+
+`HOST` is the address of the SSH console, `app` is a program name from the
+manifest. Scenarios go from daily to rare. `ssh HOST help` lists every command
+open to your key; [CONSOLE.md](CONSOLE.md) describes the console.
+
+A test (`manifest/tests/commands.rs`) checks the `ssh HOST …` lines of this
+file: a command that does not exist cannot get in here.
+
+## Look
+
+| What | Command |
+| --- | --- |
+| Is everything all right | `tools/wsos status HOST` |
+| The same for a script | `tools/wsos status HOST --json` |
+| Live logs | `tools/wsos logs HOST` |
+| Program errors in the last hour | `ssh HOST log --program app --since 1h --grep error` |
+| Kernel warnings | `ssh HOST log warnings` |
+| Programs, their memory and restarts | `ssh HOST ps` |
+| Slow requests by phase | `ssh HOST trace slow 20` |
+| Counters | `ssh HOST metrics` |
+| Why the machine rebooted | `ssh HOST boot` |
+| Who changed what | `ssh HOST journal` |
+
+To watch from outside, poll `/.wsos/healthz`. To receive warnings by webhook,
+use the program `wsos-out` ([EGRESS.md](EGRESS.md)).
+
+## Deploy and roll back
+
+**Deploy a version without a reboot:**
+
+```sh
+tools/wsos deploy HOST --manifest wsos.toml --app . --live --check https://example.com/
+```
+
+New instances start next to the old ones, requests move over to them, and the
+old ones finish their work. If they did not start, or `--check` got no 2xx in
+120 s, the previous version stays. Without `--live` the same is done through a
+reboot; it is needed when the volume, the network or the TLS terminator changes.
+
+| What | Command |
+| --- | --- |
+| What will change in program rights | `tools/wsos rights HOST --manifest wsos.toml` |
+| Confirm the release without waiting 5 minutes | `tools/wsos confirm HOST` |
+| Return to the previous release | `tools/wsos rollback HOST` |
+| Return code and data to the state before a migration | `ssh HOST release rollback --data` |
+
+While a release is on trial, rolling back needs no reboot. After confirmation it
+does. A rollback with data erases everything written after the snapshot.
+
+**Update the kernel** with the same release; the machine does not have to be
+reinstalled:
+
+```sh
+tools/wsos deploy HOST --manifest wsos.toml --app . --kernel out/wsos-uefi.kernel --check https://example.com/
+```
+
+The image must allow it (the `release/kernel` secret). If the new kernel twice
+fails to reach confirmation, the machine returns to the previous one by itself.
+`--image-kernel` instead of `--kernel` returns to the kernel of the image.
+
+## Change a setting or a secret
+
+| What | Command |
+| --- | --- |
+| An environment variable | `ssh HOST env set app LOG_LEVEL=debug` |
+| Return to the manifest value | `ssh HOST env del app LOG_LEVEL` |
+| A secret | `ssh HOST secret set app stripe_key < key.txt` |
+| Apply to a running program | `ssh HOST restart app` |
+| The TLS certificate | `cat fullchain.pem privkey.pem \| ssh HOST tls set` |
+
+Instances restart one at a time: with more than one there is no downtime. The
+file in `/run/secrets` is updated at once, the environment only after `restart`.
+Changes survive reboots and releases.
+
+### The vault key in the TPM
+
+On a machine with a TPM the image holds no secrets. They are on the volume under
+a key that only the right kernel can open.
+
+| What | Command |
+| --- | --- |
+| Is the key sealed, was the spare one taken | `ssh HOST vault` |
+| Send secrets to a new machine | `HOST_FINGERPRINT=SHA256:… tools/secrets-send.sh HOST` |
+| Take the spare key (once) | `ssh HOST vault spare` |
+| Open the secrets after a new image, a moved disk or a lost TPM | `ssh HOST vault recover < spare.txt` |
+| No spare key: start with a new one and send the secrets again | `ssh HOST vault reset confirm` |
+
+Before writing a new image, make sure the spare key is at hand: without it the
+secrets have to be sent again. Releases, including those with a new kernel, do
+not need it.
+
+## Access and network
+
+| What | Command |
+| --- | --- |
+| A key for CI for 90 days | `ssh HOST "key add role=deploy expires=90d ssh-ed25519 AAAA… ci"` |
+| Remove a key | `ssh HOST key del SHA256:…` |
+| Allow SSH from your own network only | `ssh HOST allow ssh add 203.0.113.0/24` |
+| Keep this rule | `ssh HOST rules confirm` |
+| Ban an address for an hour | `ssh HOST ban 198.51.100.7 3600 hard` |
+| Lift the ban | `ssh HOST unban 198.51.100.7` |
+| Export every change made from the console | `ssh HOST state export > web.state` |
+| How the server differs from the file | `ssh HOST state diff < web.state` |
+| Bring the server to the file | `ssh HOST state apply < web.state` |
+| Deny a program an outbound connection | `ssh HOST outbound app del api.example.com:443` |
+| Return this rule (a new one needs a release) | `ssh HOST outbound app add api.example.com:443` |
+| What the outbound HTTP gateway sent, what waits, which addresses the application added | `ssh HOST out` |
+| Allow such an address at once; deny its host | `ssh HOST out approve hooks t0123456789abcdef`; `ssh HOST out deny hooks t0123456789abcdef` |
+| Check whether a connection goes through | `ssh HOST connect app api.example.com:443` |
+
+Confirm SSH access rules from a **new** session: that shows access is not lost.
+Without confirmation the previous rules return after 10 minutes or a reboot.
+
+## Data
+
+| What | Command |
+| --- | --- |
+| Copy `/data` to your computer | `tools/wsos backup HOST data.tar --data-only` |
+| Return the data of one program | `tools/wsos restore HOST data.tar --area app --replace` |
+| A snapshot before a risky change | `ssh HOST volume snapshot before-fix` |
+| Return to the snapshot | `ssh HOST volume restore before-fix` |
+| Look at the files | `ssh HOST volume ls .apps/app` (the `/data` directory of the program `app`) |
+| Fetch a file | `ssh HOST volume get .apps/app/app.db > app.db` |
+| How much space there is | `ssh HOST volume status` |
+| Take the space after growing the disk | `ssh HOST volume grow` |
+| Run an application job | `ssh HOST run migrate` |
+
+Returning to a snapshot or a copy replaces the current data and reboots the
+machine. A snapshot is on the same disk and does not help if the disk is lost:
+keep copies with history on another machine. `/files` and `/db` have copies of
+their own: `ssh HOST files export > files.tar` and `ssh HOST db export > db.tar`.
+
+## Something broke
+
+| What you see | What to do |
+| --- | --- |
+| Errors after a deploy | `tools/wsos rollback HOST` |
+| A program crashes in a loop | `ssh HOST log --program app 100`; the reason is in the `killed:` line; then roll back or fix |
+| A program hangs | `ssh HOST restart app` |
+| A program seems to be captured | `ssh HOST quarantine app`; then fix it, deploy and lift the quarantine |
+| Not enough memory | `ssh HOST budgets` and `ssh HOST pressure` |
+| A program cannot connect somewhere | `ssh HOST rules`; the refusal is also in the program log |
+| `status` shows `vault-locked` | `ssh HOST vault recover < spare.txt` ([details](#the-vault-key-in-the-tpm)) |
+| The machine reboots by itself | `ssh HOST boot crash`, the kernel crash report |
+| The machine does not answer at all | The provider's serial console |
+| The release signing key leaked | `ssh HOST release key revoke`, then sign with the spare one |
+
+There is no shell on the machine, on purpose. One-off work is done by a manifest
+job with `console = true`.
+
+### A captured program keeps a release from being confirmed
+
+A program crash during the trial cancels the release: this is how a broken one
+is caught. But a captured program can crash on purpose to block the fix. So the
+trial is not cancelled by:
+
+- crashes of the previous generation before and during a live swap;
+- trouble with a program that had already crashed at least twice in 10 minutes
+  before the live swap. The trial then waits for the owner (`trial-held`), and
+  other programs cancel it as usual.
+
+A program that started crashing only on trial cancels the release: the kernel
+cannot tell it from a broken one. The reason and the program name are in the log
+and the journal. If the release is not to blame, deploy it again with `--hold`:
+
+```sh
+tools/wsos deploy HOST --manifest wsos.toml --app . --live --hold
+```
+
+With `--hold` (`release set --hold`, `release live --hold`) crashes, 5xx errors
+and programs that are not ready do not cancel the trial: it ends only with
+`release confirm` or `release cancel`. A healthy release is still confirmed by
+itself after 5 minutes. The option covers one trial and survives the reboot into
+it, but a third boot without confirmation returns the previous release. Only an
+administrator may use it: for a deploy key it would switch the rollback off.
+
+If the program does not start and blocks the swap itself, deploy with a reboot
+(`--hold` without `--live`) or stop it first with `quarantine NAME`, and run
+`quarantine lift NAME` after the deploy.
+
+`release set` erases the previous release in the slot a rollback leads to only
+when the new one has been received and fully checked: signature, manifest,
+rights, kernel. A broken transfer or a refusal leaves the slot alone. There are
+two exceptions: the release carries a new base and the break hit that part, or
+the application is larger than a quarter of free memory (256 MiB), which the
+kernel warns about in the log. The slot then stays empty; repeat `release set`.

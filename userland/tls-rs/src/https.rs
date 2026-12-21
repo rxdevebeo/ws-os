@@ -1,0 +1,1227 @@
+//! Клиент HTTPS для программ рядом с терминатором (`wsos-acme`,
+//! `wsos-out`): один запрос на соединение, имя — запросом A к серверам из
+//! `/etc/resolv.conf`.
+
+use ring::rand::SystemRandom;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub type Res<T> = Result<T, String>;
+
+pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+#[derive(Debug)]
+pub struct Resp {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Resp {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+pub struct Http {
+    agent: &'static str,
+    config: Arc<rustls::ClientConfig>,
+}
+
+/// Весь запрос — не дольше: сервер, который шлёт по байту, укладывался бы в
+/// срок каждого чтения и держал бы программу часами.
+const DEADLINE: Duration = Duration::from_secs(180);
+
+/// Пределы запроса.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub deadline: Duration,
+    /// Только имя, которое указывает наружу: адрес выбрал не владелец, а
+    /// пользователь приложения. Проверяется ответ DNS этого соединения.
+    pub public_only: bool,
+}
+
+/// Адрес в интернете: не петля, не частная сеть, не метаданные облака.
+fn is_public(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || matches!(a, 0 | 224..=255)
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19)))
+}
+
+fn public(host: &str, ip: Ipv4Addr) -> Res<Ipv4Addr> {
+    if is_public(ip) {
+        Ok(ip)
+    } else {
+        Err(format!("{host}: points to {ip}, not to the internet"))
+    }
+}
+
+/// Соединение с общим сроком: каждая операция ждёт не дольше остатка.
+struct Timed {
+    tcp: TcpStream,
+    until: Instant,
+}
+
+impl Timed {
+    fn wait(&self) -> std::io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "deadline"));
+        }
+        Ok(left.min(Duration::from_secs(30)))
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.tcp.set_read_timeout(Some(self.wait()?))?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tcp.set_write_timeout(Some(self.wait()?))?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Соединение с сервером: с TLS или без.
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+/// Добавляет корни из PEM.
+pub fn add_roots(roots: &mut rustls::RootCertStore, pem: &[u8]) -> Res<()> {
+    for c in CertificateDer::pem_slice_iter(pem) {
+        let c = c.map_err(|e| format!("root certificate: {e:?}"))?;
+        roots.add(c).map_err(|e| format!("root certificate: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Соединение TCP с `имя:порт` (порт по умолчанию — `port`): имя хоста и поток.
+pub fn connect(authority: &str, port: u16) -> Res<(&str, TcpStream)> {
+    connect_with(authority, port, resolve)
+}
+
+fn connect_with(
+    authority: &str,
+    port: u16,
+    resolve: impl FnOnce(&str) -> Res<Ipv4Addr>,
+) -> Res<(&str, TcpStream)> {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().map_err(|_| format!("{authority}: bad port"))?),
+        None => (authority, port),
+    };
+    let ip = match host.parse::<Ipv4Addr>() {
+        Ok(ip) => ip,
+        Err(_) => resolve(host)?,
+    };
+    let tcp = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_secs(15))
+        .map_err(|e| format!("{host}:{port}: {e}"))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(30))).ok();
+    Ok((host, tcp))
+}
+
+impl Http {
+    pub fn new(agent: &'static str, roots: rustls::RootCertStore) -> Res<Http> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Http {
+            agent,
+            config: Arc::new(config),
+        })
+    }
+
+    /// Запрос HTTP/1.1 с `Connection: close`; `body` — тип и содержимое.
+    /// Адрес в ошибках — только имя хоста: путь вебхука бывает секретом.
+    pub fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<(&str, &[u8])>,
+    ) -> Res<Resp> {
+        let limits = Limits {
+            deadline: DEADLINE,
+            public_only: false,
+        };
+        self.request_within(method, url, headers, body, limits)
+    }
+
+    /// [`Http::request`] в пределах `limits`.
+    pub fn request_within(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<(&str, &[u8])>,
+        limits: Limits,
+    ) -> Res<Resp> {
+        let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+            (Some(rest), _) => (true, rest),
+            (_, Some(rest)) => (false, rest),
+            _ => return Err("the address is not http:// or https://".into()),
+        };
+        let (authority, path) = rest
+            .find('/')
+            .map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
+        // Ни одно поле не разрывает строку запроса: CR, LF, управляющие
+        // байты и пробел (в значениях заголовков — кроме пробела) — отказ
+        // (аудит 2026-12-16, M10).
+        let bad = |t: &str, space: bool| {
+            t.bytes()
+                .any(|b| b < 0x20 || b == 0x7f || (!space && b == b' '))
+        };
+        if method.is_empty()
+            || bad(method, false)
+            || bad(path, false)
+            || authority.is_empty()
+            || bad(authority, false)
+            || headers
+                .iter()
+                .any(|(n, v)| n.is_empty() || bad(n, false) || n.contains(':') || bad(v, true))
+            || body.is_some_and(|(kind, _)| bad(kind, true))
+        {
+            return Err("bad request line or header".into());
+        }
+        let port = if tls { 443 } else { 80 };
+        let (host, tcp) = if limits.public_only {
+            let host = authority.split(':').next().unwrap_or("");
+            if host.parse::<Ipv4Addr>().is_ok() {
+                return Err(format!("{host}: a name is expected, not an address"));
+            }
+            let (host, tcp) = connect_with(authority, port, |h| public(h, resolve(h)?))?;
+            // Имя указывает на саму машину: её входная точка доверяла бы нам.
+            match (tcp.local_addr(), tcp.peer_addr()) {
+                (Ok(own), Ok(peer)) if own.ip() != peer.ip() => (host, tcp),
+                _ => return Err(format!("{host}: points to this machine")),
+            }
+        } else {
+            connect(authority, port)?
+        };
+        let tcp = Timed {
+            tcp,
+            until: Instant::now() + limits.deadline,
+        };
+        let mut s: Box<dyn Stream> = if tls {
+            let name =
+                ServerName::try_from(host.to_string()).map_err(|_| format!("{host}: bad name"))?;
+            let conn = rustls::ClientConnection::new(self.config.clone(), name)
+                .map_err(|e| format!("TLS: {e}"))?;
+            Box::new(rustls::StreamOwned::new(conn, tcp))
+        } else {
+            Box::new(tcp)
+        };
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n",
+            self.agent
+        );
+        for (name, value) in headers {
+            req.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if let Some((kind, b)) = body {
+            req.push_str(&format!(
+                "Content-Type: {kind}\r\nContent-Length: {}\r\n",
+                b.len()
+            ));
+        }
+        req.push_str("\r\n");
+        let mut out = req.into_bytes();
+        out.extend_from_slice(body.map_or(&[], |(_, b)| b));
+        s.write_all(&out).map_err(|e| format!("{host}: {e}"))?;
+        s.flush().map_err(|e| format!("{host}: {e}"))?;
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        // Ответ блоками (`chunked`) разбирается целиком заново: только когда
+        // он может быть закончен, иначе на мелких чтениях — квадратично
+        // (аудит 2026-12-17, проход 3, M4). Заголовки ищутся в новых байтах.
+        let mut chunked: Option<bool> = None;
+        // Закрыто как положено: у ответа без длины это и есть его конец.
+        let mut closed = false;
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Ok(n) => {
+                    data.extend_from_slice(&chunk[..n]);
+                    if data.len() > 4 << 20 {
+                        return Err(format!("{host}: response too large"));
+                    }
+                    if chunked.is_none() {
+                        let from = data.len().saturating_sub(n + 3);
+                        match find(&data[from..], b"\r\n\r\n") {
+                            Some(at) => chunked = Some(is_chunked(&data[..from + at])),
+                            None if data.len() > MAX_HEAD => {
+                                return Err(format!("{host}: response headers too large"));
+                            }
+                            None => continue,
+                        }
+                    }
+                    if chunked == Some(true) && method != "HEAD" && !data.ends_with(b"\r\n\r\n") {
+                        continue;
+                    }
+                }
+                // Закрытие без close_notify: ответ целиком — проверяется длиной.
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(format!("{host}: {e}")),
+            }
+            if let Some(r) = complete(&data, method == "HEAD") {
+                return r;
+            }
+        }
+        if closed && let Some(r) = until_close(&data) {
+            return Ok(r);
+        }
+        complete(&data, method == "HEAD").unwrap_or_else(|| {
+            let head = data
+                .iter()
+                .position(|&b| b == b'\r')
+                .map_or(&data[..0], |i| &data[..i]);
+            Err(format!(
+                "{host}: incomplete response ({} bytes: {})",
+                data.len(),
+                String::from_utf8_lossy(head)
+            ))
+        })
+    }
+}
+
+/// Предел заголовков ответа.
+const MAX_HEAD: usize = 64 << 10;
+
+/// Заголовки `head` (без пустой строки) объявляют ответ блоками.
+fn is_chunked(head: &[u8]) -> bool {
+    String::from_utf8_lossy(head)
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .any(|(n, v)| {
+            n.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.trim().eq_ignore_ascii_case("chunked")
+        })
+}
+
+/// Ответ без длины и без блоков: тело — всё до закрытия (RFC 9112, 6.3).
+fn until_close(data: &[u8]) -> Option<Resp> {
+    let end = find(data, b"\r\n\r\n")? + 4;
+    let mut r = complete(&data[..end], true)?.ok()?;
+    if r.header("content-length").is_some() || r.header("transfer-encoding").is_some() {
+        return None;
+    }
+    if r.status != 204 && r.status != 304 {
+        r.body = data[end..].to_vec();
+    }
+    Some(r)
+}
+
+/// Ответ целиком (`Some`) или нужно читать дальше (`None`).
+fn complete(data: &[u8], head_only: bool) -> Option<Res<Resp>> {
+    let end = find(data, b"\r\n\r\n")? + 4;
+    let head = String::from_utf8_lossy(&data[..end]);
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok());
+    let Some(status) = status else {
+        return Some(Err("bad HTTP status line".into()));
+    };
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let mut r = Resp {
+        status,
+        headers,
+        body: Vec::new(),
+    };
+    let rest = &data[end..];
+    if head_only || status == 204 || status == 304 {
+        return Some(Ok(r));
+    }
+    if r.header("transfer-encoding")
+        .is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
+    {
+        let mut i = 0;
+        loop {
+            let line_end = find(&rest[i..], b"\r\n")? + i;
+            let size_text = String::from_utf8_lossy(&rest[i..line_end]);
+            // Блок больше ответа целиком не бывает; без предела `i + size + 2`
+            // переполнялось (аудит 2026-12-16, M10).
+            let size =
+                match usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16) {
+                    Ok(size) if size <= 4 << 20 => size,
+                    _ => return Some(Err("bad chunk size".into())),
+                };
+            i = line_end + 2;
+            if size == 0 {
+                return Some(Ok(r));
+            }
+            if rest.len() < i + size + 2 {
+                return None;
+            }
+            r.body.extend_from_slice(&rest[i..i + size]);
+            i += size + 2;
+        }
+    }
+    match r
+        .header("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(n) if rest.len() >= n => {
+            r.body = rest[..n].to_vec();
+            Some(Ok(r))
+        }
+        Some(_) => None,
+        // Без длины — до закрытия: здесь не узнать.
+        None => None,
+    }
+}
+
+// ---------------------------------------------------------------- DNS
+
+/// Серверы IPv4 из содержимого `/etc/resolv.conf`.
+fn resolv_servers(conf: &str) -> Vec<Ipv4Addr> {
+    conf.lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver"))
+        .filter_map(|a| a.trim().parse().ok())
+        .collect()
+}
+
+/// Запрос A для имени.
+fn dns_query(host: &str, id: [u8; 2]) -> Res<Vec<u8>> {
+    let mut q = vec![id[0], id[1], 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in host.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!("{host}: bad name"));
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    Ok(q)
+}
+
+/// Адрес IPv4 имени: запрос A серверам из /etc/resolv.conf.
+pub fn resolve(host: &str) -> Res<Ipv4Addr> {
+    let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    resolve_conf(&conf, 53, Duration::from_secs(3), host)
+}
+
+fn resolve_conf(conf: &str, port: u16, wait: Duration, host: &str) -> Res<Ipv4Addr> {
+    let servers = resolv_servers(conf);
+    if servers.is_empty() {
+        return Err(format!("{host}: no nameserver in /etc/resolv.conf"));
+    }
+    let mut id = [0u8; 2];
+    let _ = ring::rand::SecureRandom::fill(&SystemRandom::new(), &mut id);
+    let q = dns_query(host, id)?;
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("DNS: {e}"))?;
+    sock.set_read_timeout(Some(wait)).ok();
+    for _ in 0..2 {
+        for ns in &servers {
+            if sock.send_to(&q, (*ns, port)).is_err() {
+                continue;
+            }
+            let mut buf = [0u8; 1500];
+            let deadline = Instant::now() + wait;
+            while Instant::now() < deadline {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    break;
+                };
+                // Ответ — с адреса и порта сервера, на наш номер и наш
+                // вопрос (аудит 2026-12-17, проход 3, M4).
+                if from != std::net::SocketAddr::from((*ns, port)) || n < 12 || buf[..2] != id {
+                    continue;
+                }
+                if !is_reply_to(&buf[..n], &q) {
+                    continue;
+                }
+                match answer_a(&buf[..n]) {
+                    Some(ip) => return Ok(ip),
+                    None => return Err(format!("{host}: no A record")),
+                }
+            }
+        }
+    }
+    Err(format!("{host}: DNS did not answer"))
+}
+
+fn skip_name(m: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let l = *m.get(i)? as usize;
+        if l == 0 {
+            return Some(i + 1);
+        }
+        if l & 0xc0 == 0xc0 {
+            return Some(i + 2);
+        }
+        i += 1 + l;
+    }
+}
+
+/// Ответ (бит QR) с тем же единственным вопросом, что в запросе `query`
+/// (имя без учёта регистра, тип и класс).
+fn is_reply_to(m: &[u8], query: &[u8]) -> bool {
+    let question = &query[12..];
+    m.len() >= 12 + question.len()
+        && m[2] & 0x80 != 0
+        && m[4..6] == [0, 1]
+        && m[12..12 + question.len()].eq_ignore_ascii_case(question)
+}
+
+fn answer_a(m: &[u8]) -> Option<Ipv4Addr> {
+    if m.len() < 12 || m[3] & 0x0f != 0 {
+        return None;
+    }
+    let qd = u16::from_be_bytes([m[4], m[5]]);
+    let an = u16::from_be_bytes([m[6], m[7]]);
+    let mut i = 12;
+    for _ in 0..qd {
+        i = skip_name(m, i)? + 4;
+    }
+    for _ in 0..an {
+        i = skip_name(m, i)?;
+        let t = u16::from_be_bytes([*m.get(i)?, *m.get(i + 1)?]);
+        let class = u16::from_be_bytes([*m.get(i + 2)?, *m.get(i + 3)?]);
+        let len = u16::from_be_bytes([*m.get(i + 8)?, *m.get(i + 9)?]) as usize;
+        i += 10;
+        if t == 1 && class == 1 && len == 4 {
+            let a = m.get(i..i + 4)?;
+            return Some(Ipv4Addr::new(a[0], a[1], a[2], a[3]));
+        }
+        i += len;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::PrivateKeyDer;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+
+    const TEST_CERT: &str = include_str!("../../../manifest/tests/fixtures/tls-cert.pem");
+
+    fn http() -> Http {
+        Http::new("fixture", rustls::RootCertStore::empty()).unwrap()
+    }
+
+    /// Одноразовый HTTP-сервер: читает запрос и отдаёт заданные байты.
+    fn once(response: Vec<u8>, ignore_write_errors: bool) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let mut stream = stream;
+            if ignore_write_errors {
+                for chunk in response.chunks(16 * 1024) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+            } else {
+                stream.write_all(&response).unwrap();
+            }
+        });
+        (authority, handle)
+    }
+
+    #[test]
+    fn only_addresses_of_the_internet_are_public() {
+        for ip in [
+            "0.0.0.0",
+            "10.0.0.5",
+            "100.64.0.1",
+            "100.127.255.255",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.1.1",
+            "192.0.0.8",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(public("name", ip.parse().unwrap()).is_err(), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "100.63.0.1",
+            "100.128.0.1",
+            "172.32.0.1",
+            "192.0.1.1",
+            "198.20.0.1",
+        ] {
+            assert!(public("name", ip.parse().unwrap()).is_ok(), "{ip}");
+        }
+        let limits = Limits {
+            deadline: DEADLINE,
+            public_only: true,
+        };
+        let error = http()
+            .request_within("GET", "https://127.0.0.1/", &[], None, limits)
+            .unwrap_err();
+        assert!(error.contains("a name is expected"), "{error}");
+    }
+
+    #[test]
+    fn rejects_request_injection_and_invalid_addresses() {
+        let http = http();
+        for url in ["ftp://example.test/", "example.test/"] {
+            assert_eq!(
+                http.request("GET", url, &[], None).unwrap_err(),
+                "the address is not http:// or https://"
+            );
+        }
+        let bad =
+            |method: &str, url: &str, headers: &[(&str, &str)], body: Option<(&str, &[u8])>| {
+                assert_eq!(
+                    http.request(method, url, headers, body).unwrap_err(),
+                    "bad request line or header",
+                    "{method} {url}"
+                );
+            };
+        let base = "http://127.0.0.1:1/";
+        bad("", base, &[], None);
+        bad("GET\r\nX: y", base, &[], None);
+        bad("GET", "http://127.0.0.1:1/bad path", &[], None);
+        bad("GET", "http://127.0.0.1:1/\r\nX: y", &[], None);
+        bad("GET", "http://", &[], None);
+        bad("GET", "http://bad host/", &[], None);
+        bad("GET", base, &[("", "value")], None);
+        bad("GET", base, &[("X:Bad", "value")], None);
+        bad("GET", base, &[("X-Bad\r\nInjected", "value")], None);
+        bad("GET", base, &[("X-Bad", "value\r\nInjected: yes")], None);
+        bad("POST", base, &[], Some(("text/plain\r\nX: y", b"ok")));
+        // Пробел в значении заголовка допустим и не считается инъекцией.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let n = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..n]).into_owned();
+            assert!(request.contains("X-Bad: two words\r\n"));
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let url = format!("http://{authority}/");
+        assert_eq!(
+            http.request("GET", &url, &[("X-Bad", "two words")], None)
+                .unwrap()
+                .status,
+            204
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parses_complete_status_chunks_and_rejects_bad_framing() {
+        assert_eq!(
+            complete(b"HTTP/1.1 nope OK\r\n\r\n", false)
+                .unwrap()
+                .unwrap_err(),
+            "bad HTTP status line"
+        );
+        for size in ["zz", "400001", ""] {
+            let wire = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\n");
+            assert_eq!(
+                complete(wire.as_bytes(), false).unwrap().unwrap_err(),
+                "bad chunk size",
+                "size {size:?}"
+            );
+        }
+        let no_length = b"HTTP/1.1 200 OK\r\n\r\nbody";
+        assert!(complete(no_length, false).is_none());
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe";
+        assert!(complete(short, false).is_none());
+        let exact = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        assert_eq!(complete(exact, false).unwrap().unwrap().body, b"ok");
+    }
+
+    #[test]
+    fn reports_truncated_and_too_large_responses() {
+        let (authority, server) = once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe".to_vec(),
+            false,
+        );
+        let error = http()
+            .request("GET", &format!("http://{authority}/small"), &[], None)
+            .unwrap_err();
+        assert!(
+            error.contains("incomplete response (40 bytes: HTTP/1.1 200 OK)"),
+            "{error}"
+        );
+        server.join().unwrap();
+
+        let mut big = b"HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n".to_vec();
+        big.resize(big.len() + (4 << 20) + 32 * 1024, b'x');
+        let (authority, server) = once(big, true);
+        let error = http()
+            .request("GET", &format!("http://{authority}/big"), &[], None)
+            .unwrap_err();
+        assert!(error.ends_with(": response too large"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn adds_roots_and_connects_with_explicit_ports() {
+        let mut roots = rustls::RootCertStore::empty();
+        add_roots(&mut roots, TEST_CERT.as_bytes()).unwrap();
+        let error = add_roots(
+            &mut roots,
+            b"-----BEGIN CERTIFICATE-----\n@@@\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("root certificate"), "{error}");
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = std::thread::spawn(move || listener.accept().unwrap().0);
+        let authority = format!("127.0.0.1:{port}");
+        let (host, mut stream) = connect(&authority, 80).unwrap();
+        assert_eq!(host, "127.0.0.1");
+        stream.write_all(b"ping").unwrap();
+        let mut peer = accept.join().unwrap();
+        let mut got = [0; 4];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ping");
+
+        let error = connect("127.0.0.1:not-a-port", 80).unwrap_err();
+        assert_eq!(error, "127.0.0.1:not-a-port: bad port");
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let error = connect(&format!("127.0.0.1:{port}"), 80).unwrap_err();
+        assert!(error.starts_with(&format!("127.0.0.1:{port}: ")), "{error}");
+
+        // Без порта в адресе используется переданный по умолчанию.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = std::thread::spawn(move || listener.accept().unwrap().0);
+        let (host, mut stream) = connect("127.0.0.1", port).unwrap();
+        assert_eq!(host, "127.0.0.1");
+        stream.write_all(b"dflt").unwrap();
+        let mut peer = accept.join().unwrap();
+        let mut got = [0; 4];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"dflt");
+
+        // Имя хоста уходит резолверу; адрес — из его ответа.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = std::thread::spawn(move || listener.accept().unwrap().0);
+        let (host, _stream) = connect_with("service.example.test", port, |name| {
+            assert_eq!(name, "service.example.test");
+            Ok(Ipv4Addr::LOCALHOST)
+        })
+        .unwrap();
+        assert_eq!(host, "service.example.test");
+        accept.join().unwrap();
+    }
+
+    #[test]
+    fn detects_chunked_responses_from_headers_only() {
+        assert!(is_chunked(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding:  Chunked"
+        ));
+        assert!(!is_chunked(b"HTTP/1.1 200 OK\r\nContent-Length: 2"));
+        assert!(!is_chunked(b"Transfer-Encoding: chunked\r\nX: 1"));
+    }
+
+    #[test]
+    fn parses_dns_answers_with_compressed_names() {
+        assert_eq!(skip_name(b"\xc0\x0c", 0), Some(2));
+        assert_eq!(skip_name(b"\x03www\x00rest", 0), Some(5));
+        assert_eq!(skip_name(b"\x03www", 0), None);
+        assert_eq!(skip_name(b"", 0), None);
+
+        let mut message = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0];
+        message.extend_from_slice(b"\x03www\x07example\x03com\x00");
+        message.extend_from_slice(&[0, 1, 0, 1]);
+        // CNAME на тот же вопрос, затем A с указателем на имя.
+        message.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 0x0c]);
+        message.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+        assert_eq!(answer_a(&message), Some(Ipv4Addr::new(192, 0, 2, 7)));
+
+        let mut bad_rcode = message.clone();
+        bad_rcode[3] = 0x83;
+        assert_eq!(answer_a(&bad_rcode), None);
+        assert_eq!(answer_a(&message[..message.len() - 1]), None);
+        let mut no_a = message.clone();
+        let type_byte = no_a.len() - 13;
+        no_a[type_byte] = 28;
+        assert_eq!(answer_a(&no_a), None);
+        let mut chaos = message.clone();
+        chaos[type_byte + 2] = 3;
+        assert_eq!(answer_a(&chaos), None);
+
+        let query = dns_query("WWW.example.com", [0x12, 0x34]).unwrap();
+        assert!(is_reply_to(&message, &query));
+        let mut not_reply = message.clone();
+        not_reply[2] &= 0x7f;
+        assert!(!is_reply_to(&not_reply, &query));
+        let other = dns_query("www.example.org", [0x12, 0x34]).unwrap();
+        assert!(!is_reply_to(&message, &other));
+        assert!(!is_reply_to(&message[..20], &query));
+    }
+
+    fn self_signed_127() -> &'static (Vec<u8>, Vec<u8>) {
+        static PAIR: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        PAIR.get_or_init(|| {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                std::env::temp_dir().join(format!("wsos-https-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let cert = dir.join("cert.pem");
+            let key = dir.join("key.pem");
+            let status = Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-256",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=127.0.0.1",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1",
+                    "-addext",
+                    "basicConstraints=critical,CA:FALSE",
+                ])
+                .arg("-out")
+                .arg(&cert)
+                .arg("-keyout")
+                .arg(&key)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "openssl failed");
+            let cert_pem = std::fs::read(&cert).unwrap();
+            let key_pem = std::fs::read(&key).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            (cert_pem, key_pem)
+        })
+    }
+
+    #[test]
+    fn requests_https_with_a_pinned_root() {
+        let (cert_pem, key_pem) = self_signed_127();
+        let cert_pem = cert_pem.clone();
+        let key_pem = key_pem.clone();
+
+        let certs = CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = rustls::StreamOwned::new(tls, tcp);
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while find(&request, b"\r\n\r\n").is_none() {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let request = String::from_utf8_lossy(&request);
+            assert!(request.starts_with("GET /secure HTTP/1.1\r\n"));
+            assert!(request.contains(&format!("Host: 127.0.0.1:{port}\r\n")));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nsecure",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        add_roots(&mut roots, &cert_pem).unwrap();
+        let http = Http::new("fixture", roots).unwrap();
+        let response = http
+            .request(
+                "GET",
+                &format!("https://127.0.0.1:{port}/secure"),
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"secure");
+        server.join().unwrap();
+
+        // Тот же сервер не должен приниматься без доверенного корня.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let tls = rustls::ServerConnection::new(Arc::new(
+                rustls::ServerConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    CertificateDer::pem_slice_iter(&cert_pem)
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    PrivateKeyDer::from_pem_slice(&key_pem).unwrap(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+            let mut stream = rustls::StreamOwned::new(tls, tcp);
+            let _ = stream.read(&mut [0; 1]);
+        });
+        let error = Http::new("fixture", rustls::RootCertStore::empty())
+            .unwrap()
+            .request(
+                "GET",
+                &format!("https://127.0.0.1:{port}/secure"),
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            error.starts_with("127.0.0.1: ")
+                && (error.contains("certificate") || error.contains("UnknownIssuer")),
+            "{error}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reads_a_complete_response_without_waiting_for_peer_close() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let authority = listener.local_addr().unwrap();
+        let url = format!("http://{authority}/items");
+        let request = format!(
+            "POST /items HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: fixture\r\nAccept: */*\r\nConnection: close\r\nX-Fixture: local\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nnew"
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut received = vec![0; request.len()];
+                stream.read_exact(&mut received).unwrap();
+                assert_eq!(received, request.as_bytes());
+                stream
+                    .write_all(
+                        b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nX-Result: saved\r\n\r\nok",
+                    )
+                    .unwrap();
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0, "client must close first");
+            });
+            let http = Http::new("fixture", rustls::RootCertStore::empty()).unwrap();
+            let response = http
+                .request(
+                    "POST",
+                    &url,
+                    &[("X-Fixture", "local")],
+                    Some(("text/plain", b"new")),
+                )
+                .unwrap();
+            assert_eq!(response.status, 201);
+            assert_eq!(response.header("x-result"), Some("saved"));
+            assert_eq!(response.body, b"ok");
+        });
+    }
+
+    #[test]
+    fn head_and_bodyless_statuses_complete_at_the_headers() {
+        let only_headers = b"HTTP/1.1 200 OK\r\nContent-Length: 123\r\n\r\n";
+        assert!(complete(only_headers, false).is_none());
+        assert!(
+            complete(only_headers, true)
+                .unwrap()
+                .unwrap()
+                .body
+                .is_empty()
+        );
+        for status in [204, 304] {
+            let response = format!("HTTP/1.1 {status} OK\r\n\r\n");
+            let response = complete(response.as_bytes(), false).unwrap().unwrap();
+            assert_eq!(response.status, status);
+            assert!(response.body.is_empty());
+        }
+    }
+
+    #[test]
+    fn waits_for_the_last_chunk_of_a_normal_response() {
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3;fixture=1\r\nllo\r\n0\r\n\r\n";
+        assert!(complete(&wire[..wire.len() - 5], false).is_none());
+        assert_eq!(complete(wire, false).unwrap().unwrap().body, b"hello");
+        let partial = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe";
+        assert!(complete(partial, false).is_none());
+    }
+
+    fn dns_reply(query: &[u8], ip: Ipv4Addr, rcode: u8, answer: bool) -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(&query[..2]);
+        m.extend_from_slice(&[0x81, 0x80 | rcode]);
+        m.extend_from_slice(&[0, 1]);
+        m.extend_from_slice(&[0, u8::from(answer)]);
+        m.extend_from_slice(&[0, 0, 0, 0]);
+        m.extend_from_slice(&query[12..]);
+        if answer {
+            m.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            m.extend_from_slice(&ip.octets());
+        }
+        m
+    }
+
+    #[test]
+    fn resolves_a_records_over_udp_and_retries() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let ip = Ipv4Addr::new(192, 0, 2, 77);
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let mut queries = 0;
+            loop {
+                let (n, from) = server.recv_from(&mut buf).unwrap();
+                queries += 1;
+                let query = &buf[..n];
+                assert_eq!(&query[2..12], b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00");
+                assert_eq!(
+                    &query[12..],
+                    b"\x01a\x07example\x04test\x00\x00\x01\x00\x01"
+                );
+                if queries == 1 {
+                    // Первый запрос потерян: клиент должен повторить.
+                    continue;
+                }
+                server.send_to(b"\0", from).unwrap();
+                let mut wrong_id = dns_reply(query, ip, 0, true);
+                wrong_id[0] ^= 1;
+                server.send_to(&wrong_id, from).unwrap();
+                server
+                    .send_to(&dns_reply(query, ip, 0, true), from)
+                    .unwrap();
+                break;
+            }
+        });
+        let conf = "search example.test\nnameserver bogus\nnameserver 127.0.0.1\n";
+        assert_eq!(
+            resolve_conf(conf, port, Duration::from_millis(40), "a.example.test.").unwrap(),
+            ip
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_rejects_wrong_source_names_and_reports_no_record() {
+        let server = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let spoof = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, from) = server.recv_from(&mut buf).unwrap();
+            let query = &buf[..n];
+            // Ответ с правильным ID, но с чужого адреса, игнорируется.
+            spoof
+                .send_to(
+                    &dns_reply(query, Ipv4Addr::new(192, 0, 2, 9), 0, true),
+                    from,
+                )
+                .unwrap();
+            let err = dns_reply(query, Ipv4Addr::UNSPECIFIED, 3, false);
+            server.send_to(&err, from).unwrap();
+        });
+        let conf = "nameserver 127.0.0.2\n";
+        let err =
+            resolve_conf(conf, port, Duration::from_millis(200), "nx.example.test").unwrap_err();
+        assert_eq!(err, "nx.example.test: no A record");
+        handle.join().unwrap();
+
+        assert_eq!(
+            resolve_conf("", 53, Duration::from_millis(10), "x.test").unwrap_err(),
+            "x.test: no nameserver in /etc/resolv.conf"
+        );
+        assert_eq!(
+            resolve_conf("nameserver bad\n", 53, Duration::from_millis(10), "x.test").unwrap_err(),
+            "x.test: no nameserver in /etc/resolv.conf"
+        );
+        assert_eq!(
+            resolve_conf(
+                "nameserver 127.0.0.1\n",
+                53,
+                Duration::from_millis(10),
+                "a..b"
+            )
+            .unwrap_err(),
+            "a..b: bad name"
+        );
+        let long = format!("{}.test", "a".repeat(64));
+        assert!(
+            resolve_conf(
+                "nameserver 127.0.0.1\n",
+                53,
+                Duration::from_millis(10),
+                &long
+            )
+            .unwrap_err()
+            .ends_with(": bad name")
+        );
+
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let started = Instant::now();
+        assert_eq!(
+            resolve_conf(
+                "nameserver 127.0.0.1\n",
+                port,
+                Duration::from_millis(20),
+                "slow.example.test"
+            )
+            .unwrap_err(),
+            "slow.example.test: DNS did not answer"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reports_tls_close_without_notify_as_truncated() {
+        let (cert_pem, key_pem) = self_signed_127();
+        let certs = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key_pem).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = rustls::StreamOwned::new(tls, tcp);
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while find(&request, b"\r\n\r\n").is_none() {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+            }
+            // Разрыв TCP без TLS close_notify.
+            stream.sock.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        add_roots(&mut roots, cert_pem).unwrap();
+        let error = Http::new("fixture", roots)
+            .unwrap()
+            .request(
+                "GET",
+                &format!("https://127.0.0.1:{port}/abrupt"),
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(error.contains("incomplete response"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_connection_reset_while_reading_response() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while find(&request, b"\r\n\r\n").is_none() {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: stream открыт, структура linger корректна.
+            unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    &linger as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                );
+            }
+            drop(stream);
+        });
+        let error = Http::new("fixture", rustls::RootCertStore::empty())
+            .unwrap()
+            .request("GET", &format!("http://127.0.0.1:{port}/reset"), &[], None)
+            .unwrap_err();
+        assert!(error.starts_with("127.0.0.1: "), "{error}");
+        server.join().unwrap();
+    }
+}

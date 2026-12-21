@@ -1,0 +1,18 @@
+[package]
+name = "wsos-gateway"
+description = "Автомат соединения входной точки WS-OS: запрос за запросом, PROXY, тело, обмен с программой, повтор, 1xx и 101. Без ввода-вывода — сокеты, кэш, контур и метрики даёт ядро через трейт Env; собирается и на хосте (модельный фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Модельная проверка `check::run` для фаззера (fuzz/) и тестов.
+check = []
+
+[dependencies]
+wsos-http1 = { path = "../http1" }
+wsos-control = { path = "../control" }
+embassy-futures = { version = "=0.1.2", default-features = false }
+
+[dev-dependencies]
+wsos-gateway = { path = ".", features = ["check"] }

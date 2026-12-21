@@ -1,0 +1,10 @@
+# Манифест проверки захвата кадров (tools/test-capture.sh): журнал включён,
+# программа отвечает на порту 3000.
+ipv4_address = "10.0.2.15/24"
+ipv4_gateway = "10.0.2.2"
+audit = true
+
+[program.app]
+command = ["/bin/log-fixture"]
+profile = "unrestricted"
+port = 3000

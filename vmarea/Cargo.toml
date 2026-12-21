@@ -1,0 +1,20 @@
+[package]
+name = "wsos-vmarea"
+description = "Области памяти процесса WS-OS: проверенные диапазоны страниц и упорядоченный список областей. Собирается и для ядра, и на хосте (тесты, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Модельная проверка `check::run` для фаззера (fuzz/) и тестов.
+check = []
+
+[dependencies]
+
+[dev-dependencies]
+# Интеграционным тестам нужна модельная проверка (`check`).
+wsos-vmarea = { path = ".", features = ["check"] }
+
+# Доказательства Kani (src/proofs.rs): `cargo kani -p wsos-vmarea`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

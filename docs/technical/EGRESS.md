@@ -1,0 +1,300 @@
+# Outbound HTTP through the gateway
+
+Applications send alerts, logs, mail, payments and webhooks to addresses their
+users enter. A captured application must not turn this into free access to the
+network, and a burst of messages during an incident must neither lose the
+important ones nor stop the application.
+
+So the application knows neither addresses nor keys. It writes to a named
+channel of the program `/bin/wsos-out` on the loopback interface. Where the
+channel leads, with which key, what its limits are and what happens above them
+is set in a rules file signed together with the release. The same program sends
+kernel warnings and the machine log.
+
+[Code](../../userland/tls-rs/src/out/mod.rs). Tests: `tools/test-notify.sh`
+(alerts and log), `tools/test-broker.sh` (payments), `tools/test-out.sh`
+(burst, queue, application addresses).
+
+## Manifest
+
+```toml
+volume = true
+
+[program.shop]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+outbound = ["127.0.0.1:7001"]        # the gateway port only
+
+[program.out]
+command = ["/bin/wsos-out", "/app/out.toml"]
+profile = "bun"
+listen = ["7001"]
+notify = true                        # kernel log and owner commands
+memory_mib = 64
+outbound_kib_s = 2048                # this cap holds even if the gateway is captured
+outbound_conns_min = 300
+secrets = ["alerts_url", "pay_key", "mail_key", "hook_key"]
+env = ["OUT_HOST=web-1"]
+outbound = ["dns:*", "*:443"]
+```
+
+The kernel decides who is asking: nobody else can take the gateway port, and a
+program reaches the loopback interface only by an explicit `outbound` rule. A
+broad `*:port` does not lead there. Every program has its own port and its own
+list of channels. Without a `to = "dynamic"` channel, list the names instead of
+`*:443`: `"dns", "api.example.com:443"`.
+
+The binary comes into the base with the TLS terminator (`TLS_BIN`,
+`tools/bun-rootfs.sh`).
+
+| Variable | What it sets |
+| --- | --- |
+| `OUT_HOST` | Machine name in messages. Without it, the machine address |
+| `OUT_STATE` | Directory for quotas, the queue and addresses, `/data/out` by default. `queue` and `refuse` channels need `volume = true` |
+| `OUT_SECRETS` | Secrets directory, `/run/secrets` by default |
+| `OUT_CA_FILE` | PEM with an additional root. Public roots are built in |
+
+Channels with `from` and with `to = "dynamic"` need `notify = true`; a manifest
+may have one such program. Payments are better placed in a second instance of
+`wsos-out` with its own rules, secrets and port: it does not need `notify`.
+
+## Rules
+
+```toml
+[app.shop]                         # the program and its port
+listen = 7001
+channels = ["alerts", "hooks", "mail", "refund", "pay"]
+
+[channel.alerts]
+to = "secret:alerts_url"           # the address is a secret: Slack, Mattermost, Discord
+from = "kernel"                    # kernel warnings and errors come here too
+overflow = "merge"
+per_hour = 20
+
+[channel.logs]
+to = "https://logs.example.com/in"
+from = "log"                       # kernel log and program output: no application changes
+overflow = "merge"
+mib_per_day = 500
+
+[channel.hooks]
+to = "dynamic"                     # the application adds addresses
+overflow = "queue"
+sign = "hook_key"                  # the signing key of each address is derived from it
+new_per_day = 10
+total = 500
+hold = "10m"                       # pause before the first delivery: time to deny it
+approve = false                    # true: the owner approves every address
+per_target_day = 2000
+
+[channel.mail]
+to = "https://api.mail.example/v1/send"
+secret = "mail_key"
+overflow = "queue"
+per_day = 5000
+
+[channel.refund]
+to = "https://api.example.com/v1/refunds"
+secret = "pay_key"
+forward = ["Idempotency-Key"]
+overflow = "refuse"
+per_day = 200
+
+[channel.pay]
+to = "https://api.example.com"     # the path comes from the request, by [allow.*] rules
+secret = "pay_key"
+overflow = "refuse"
+
+[allow.charge]
+channel = "pay"
+request = "POST /v1/charges"
+body = "json"
+fields = ["amount", "currency", "customer"]
+max = ["amount=5000"]
+per_day = 1000
+```
+
+The file is part of the application and is signed with the release, so a
+captured program cannot change it. `wsos rights` **does not show** edits to this
+file: review them in the ordinary code diff. An unknown key is a startup error,
+so a typo in a limit does not remove the limit. The file is named as a command
+argument, not in a variable, so a new release restarts the gateway.
+
+| `overflow` | Above the limit | Use it for |
+| --- | --- | --- |
+| `merge` | Identical messages are merged: the first three in full, then a count | Alerts, logs |
+| `queue` | Waits on the volume and is sent later, with retries | Webhooks, mail |
+| `refuse` | An immediate 429 with `Retry-After` | Payments |
+
+Common channel keys:
+
+| Key | What it sets |
+| --- | --- |
+| `to` | `https://…`, `"secret:NAME"` (the address is in a secret, read on every delivery) or `"dynamic"` |
+| `secret`, `header` | The key and the header for it, `Authorization: Bearer {}` by default. Sent over HTTPS only |
+| `forward` | Program headers passed to the recipient (`queue`, `refuse`) |
+
+## Alerts and logs: `merge`
+
+`POST /alerts` with text (up to 8 KiB) or a JSON object with a `text` field. The
+answer is an immediate `202`: the application does not wait for the recipient.
+The connection may stay open.
+
+- Messages that differ only in numbers count as identical. The first three go
+  out at once, then a count every `repeat` (`"1h"` by default).
+- `per_hour` (20 by default) limits each source. The kernel and every program
+  are counted separately, so a flood of application errors does not push out
+  kernel warnings. Nothing is lost above the limit: messages wait and keep
+  merging. Up to 1000 different messages are kept per source; the rest shows up
+  as "skipped N".
+- An application alert is marked with the application name and its line breaks
+  are removed, so an application cannot pose as the kernel.
+- The JSON is understood by Slack and Mattermost (`text`) and Discord
+  (`content`). For your own handlers there are `source` (`kernel` or
+  `program`), `groups` (text and count) and `events` (full records).
+
+A channel with `from = "log"` sends the whole machine log, one with
+`from = "output"` only program output (`programs = ["shop"]` for named ones).
+Applications do not write to it. The address is `https://`, `http://` or
+`tcp://NAME:PORT`; `format` is `json` (NDJSON) or `logfmt`. Above `mib_per_day`
+records are skipped and their count stays in the recipient's log. Program output
+may use three quarters of the limit, the kernel has the rest.
+
+**When the recipient is down**, delivery is retried with pauses of up to
+5 minutes. Alerts wait in gateway memory, the log in the kernel ring. What did
+not fit is counted in `notify_lost_bytes` and marked by a line in the
+recipient's log. After a gateway restart the last batch may repeat, and unsent
+program alerts are lost.
+
+## Mail and webhooks: `queue`
+
+`POST /mail` with a body of up to 256 KiB. The answer `202 {"id":"…"}` comes
+once the message is on the volume: it survives a reboot and an unavailable
+recipient.
+
+- Retries pause from 5 seconds to 5 minutes, or up to an hour by `Retry-After`,
+  until `keep` (`"3d"` by default) runs out. Codes 400, 410, 413, 415 and 422
+  are final. The owner is warned about both expired and rejected messages.
+- The queue is finite: `queue_max` (1000 messages) and `queue_mib` (16). When it
+  is full, the answer is `503` with `Retry-After` and a warning, not a silent
+  loss.
+- `per_minute` and `per_day` limit sending; the excess waits. Retries do not
+  count.
+- Order is not guaranteed, and delivery is at least once. The recipient
+  recognizes a repeat by `Idempotency-Key`: the number from the answer, or a key
+  the application sent itself (up to 64 letters, digits, `-` and `_`). While a
+  message with that key is queued, a second one is not accepted and the answer
+  is the same.
+- `sign` signs the body by
+  [Standard Webhooks](https://www.standardwebhooks.com/): `webhook-id`,
+  `webhook-timestamp`, `webhook-signature`. The secret is `whsec_…` or any
+  string.
+
+## Application addresses: `to = "dynamic"`
+
+| Request | Answer |
+| --- | --- |
+| `POST /hooks/targets` with `{"url":"https://…"}` | `201 {"id","state","secret"}`; for the same address, `200` and the earlier number |
+| `POST /hooks/ID` | A message to this address, as in `queue` |
+| `GET /hooks/targets/ID` | State: `active`, `held`, `waiting for approval` |
+| `DELETE /hooks/targets/ID` | Deletes the address and its queue |
+
+`secret` is the signing key of this address only: the application shows it to
+its user.
+
+- `new_per_day` is the number of new addresses per day, `total` the number
+  overall. The count lives on the volume: a restart, deleting an address or
+  changing the release does not give it back.
+- The first delivery comes after `hold` (`"10m"` by default), or after the
+  owner's consent with `approve = true`. Messages are accepted and wait
+  meanwhile.
+- The owner is warned about every new address: the host name without the path.
+- Only `https://` with a name, port 443. Where the name points is checked on
+  every connection: a private network, loopback, cloud metadata or the machine
+  itself is refused, even if the name pointed outside when it was added.
+  Redirects are not followed.
+- One address takes at most half of the queue and `per_target_day` messages a
+  day; a silent recipient does not hold up the others. The channel belongs to
+  one program.
+
+Console commands (`ssh wsos@machine …`, [OPERATIONS.md](OPERATIONS.md)):
+
+| Command | What it does |
+| --- | --- |
+| `out` | Channels: how much was sent, how much waits, which addresses were added or denied |
+| `out approve hooks ID` | Allows an address without waiting for the pause |
+| `out deny hooks ID` | Denies the host of this address: all its addresses and messages are deleted and it cannot be added again |
+| `out deny hooks NAME`, `out approve hooks NAME` | Denies a host in advance; lifts the denial |
+
+## Payments: `refuse`
+
+The gateway checks the operation against the rules, counts quotas, inserts the
+key and returns the provider's answer to the application. A captured program can
+do no more than the rules allow, and only while it is captured.
+
+Without `[allow.*]` a channel is one address: `POST /refund`, and `per_day` is
+required. With `[allow.*]` rules the path comes from the request:
+`POST /pay/v1/charges` goes to `to` + `/v1/charges`.
+
+| `[allow.*]` key | What it sets |
+| --- | --- |
+| `request` | Method and path; `*` is one path segment: `"GET /v1/payments/*"` |
+| `body` | `json`, `form`, `query` (fields in the query string), `none` |
+| `fields` | Which fields may be present; no others are allowed |
+| `max` | `["amount=5000"]` |
+| `values` | `["currency=eur\|usd"]`; `"to=*@example.com"` is any address of that domain |
+| `per_minute`, `per_day` | Operations; `per_day` is required for everything except `GET` and `HEAD` |
+| `day_total` | `["amount=100000"]`: the sum of a field per UTC day |
+
+- Anything the rules do not name is refused: method, path, field, query string,
+  body.
+- The first rule with the method and path of a request applies to it.
+- A field from `max`, `values` or `day_total` is required, otherwise the
+  provider would use its own value. Numbers have no sign or exponent and at most
+  six decimal places; repeated `name[]` fields and array elements add up.
+- Nested JSON fields are written with a dot (`customer.email`), array elements
+  under the name of the array.
+- A repeated key in JSON or in a form is refused: the gateway and the provider
+  could read different values.
+
+An operation is counted before it is sent and is not given back, even if the
+provider answered with an error or the connection broke: the gateway does not
+know what became of it. The daily count is written to the volume before the
+request leaves; a clock set back does not return what was spent.
+
+| Answer | When |
+| --- | --- |
+| The provider's code and body | The operation was passed on. Of the headers, `Content-Type` and `Retry-After`; redirects are not followed |
+| 400, 403, 413, 415 | Cannot be parsed or is not allowed; the body `{"error":"…"}` gives the reason |
+| 404 | This program has no such channel |
+| 429 | A limit, with `Retry-After` |
+| 502 | The provider did not answer, or its answer contained the key. The operation may have run: retry with an idempotency key |
+| 503 | The key is not set, the quota cannot be written, or there are more than 32 connections at once |
+
+The log has the operation, the code and the reason for a refusal, without field
+values or the query string.
+
+## Failures
+
+- **The gateway crashed**: the kernel starts it again; quotas, addresses and the
+  queue are on the volume.
+- **The quota file is damaged**: channels with daily limits answer 503, alerts
+  still go out. If the address list is damaged, only its channel stops. A
+  warning is sent.
+- **Recovery mode**: applications are not started, but the gateway works, so
+  warnings and the log go out.
+
+## What this does not give
+
+- Within the rules a captured application still acts: it leaks data, writes
+  false alerts, makes 200 refunds a day. Only `approve = true` keeps out a
+  foreign address. Set limits by an ordinary day, not with a margin, and repeat
+  them at the provider.
+- The program chooses values the rules do not limit (the recipient of a refund,
+  the text of a letter) and sees the provider's answers.
+- Holding back an answer that contains the key catches the key as is, not
+  encoded.
+- The gateway holds all the keys; a captured kernel exposes them too.
+- HTTP only: databases, SMTP and the rest still go through `outbound`.
+- A library that calls arbitrary addresses itself needs that call replaced.

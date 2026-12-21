@@ -1,0 +1,864 @@
+//! Правила канала `refuse` (docs/technical/EGRESS.md): какие запросы пропускать, что
+//! может быть в их полях, сколько это стоит квоте. Без сети и часов.
+
+use super::policy::Keys;
+use super::quota::{Charge, Denied, Spend};
+use wsos_http1::Method;
+use wsos_manifest::toml::Section;
+
+/// Суммы и пределы — в миллионных долях: `12.50` — это 12 500 000.
+type Amount = u64;
+const SCALE: u64 = 1_000_000;
+/// Вложенность JSON и полей в теле.
+const MAX_DEPTH: usize = 16;
+const MAX_FIELDS: usize = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyKind {
+    /// Ни тела, ни строки запроса.
+    None,
+    Json,
+    Form,
+    /// Поля — в строке запроса.
+    Query,
+}
+
+impl BodyKind {
+    pub fn content_type(self) -> Option<&'static str> {
+        match self {
+            BodyKind::Json => Some("application/json"),
+            BodyKind::Form => Some("application/x-www-form-urlencoded"),
+            BodyKind::None | BodyKind::Query => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Rule {
+    pub name: String,
+    method: Method,
+    /// Части пути; `*` — любая одна.
+    path: Vec<String>,
+    pub body: BodyKind,
+    fields: Vec<String>,
+    max: Vec<(String, Amount)>,
+    values: Vec<(String, Vec<String>)>,
+    per_minute: Option<u64>,
+    per_day: Option<u64>,
+    day_total: Vec<(String, Amount)>,
+}
+
+/// Запрос программы.
+pub struct Ask<'a> {
+    pub method: Method,
+    pub target: &'a str,
+    pub content_type: Option<&'a str>,
+    pub body: &'a [u8],
+}
+
+pub fn method_name(m: Method) -> &'static str {
+    match m {
+        Method::Get => "GET",
+        Method::Head => "HEAD",
+        Method::Post => "POST",
+        Method::Put => "PUT",
+        Method::Delete => "DELETE",
+        Method::Patch => "PATCH",
+        Method::Options => "OPTIONS",
+    }
+}
+
+const METHODS: [Method; 6] = [
+    Method::Get,
+    Method::Head,
+    Method::Post,
+    Method::Put,
+    Method::Delete,
+    Method::Patch,
+];
+
+// ------------------------------------------------------------- разбор файла
+
+/// Правило и имя его канала.
+pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
+    let k = Keys::new(
+        s,
+        &[
+            "channel",
+            "request",
+            "body",
+            "fields",
+            "max",
+            "values",
+            "per_minute",
+            "per_day",
+            "day_total",
+        ],
+    )?;
+    let at = |why: &str| format!("line {}: allow {}: {why}", s.line, s.name);
+    let (method, path) = k
+        .need("request")?
+        .split_once(' ')
+        .ok_or_else(|| at("request is METHOD /PATH"))?;
+    let method = METHODS
+        .into_iter()
+        .find(|m| method_name(*m) == method)
+        .ok_or_else(|| at("unknown method"))?;
+    let path = segments(path)
+        .ok_or_else(|| at("request is METHOD /PATH; * stands for one part of the path"))?;
+    let body = match k.str("body")? {
+        None | Some("none") => BodyKind::None,
+        Some("json") => BodyKind::Json,
+        Some("form") => BodyKind::Form,
+        Some("query") => BodyKind::Query,
+        Some(_) => return Err(at("body is none, json, form or query")),
+    };
+    let fields = k.list("fields")?.to_vec();
+    let amounts = |key: &str| -> Result<Vec<(String, Amount)>, String> {
+        k.pairs(key)?
+            .into_iter()
+            .map(|(f, v)| {
+                amount(v)
+                    .map(|v| (f.to_string(), v))
+                    .ok_or_else(|| at(&format!("{key}: {v} is not a number")))
+            })
+            .collect()
+    };
+    let max = amounts("max")?;
+    let day_total = amounts("day_total")?;
+    let values: Vec<(String, Vec<String>)> = k
+        .pairs("values")?
+        .into_iter()
+        .map(|(f, v)| (f.to_string(), v.split('|').map(str::to_string).collect()))
+        .collect();
+    let limited = max
+        .iter()
+        .chain(&day_total)
+        .map(|(f, _)| f)
+        .chain(values.iter().map(|(f, _)| f));
+    for f in limited {
+        if !fields.contains(f) {
+            return Err(at(&format!("{f} is limited, but is not in fields")));
+        }
+    }
+    if body == BodyKind::None && !fields.is_empty() {
+        return Err(at("fields need body = \"json\", \"form\" or \"query\""));
+    }
+    let rule = Rule {
+        name: s.name.clone(),
+        method,
+        path,
+        body,
+        fields,
+        max,
+        values,
+        per_minute: k.int("per_minute")?,
+        per_day: k.int("per_day")?,
+        day_total,
+    };
+    // Чтение без предела — обычное дело, действие — нет.
+    if rule.per_day.is_none() && !matches!(method, Method::Get | Method::Head) {
+        return Err(at("per_day is required for requests that change something"));
+    }
+    Ok((k.need("channel")?.to_string(), rule))
+}
+
+// ----------------------------------------------------------------- решение
+
+/// Части пути. Процентная запись, пустые части и точки — отказ: поставщик мог
+/// бы прочитать такой путь иначе, чем правило.
+fn segments(path: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+    parts
+        .iter()
+        .all(|p| {
+            !p.is_empty()
+                && *p != "."
+                && *p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~@:*".contains(&b))
+        })
+        .then(|| parts.into_iter().map(str::to_string).collect())
+}
+
+/// Разрешён ли запрос каналу; что он потратит.
+pub fn admit<'a>(
+    channel: &str,
+    rules: &'a [Rule],
+    ask: &Ask,
+) -> Result<(&'a Rule, Charge), Denied> {
+    let (path, query) = match ask.target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (ask.target, None),
+    };
+    let path = segments(path)
+        .filter(|p| !p.iter().any(|s| s.contains('*')))
+        .ok_or_else(|| Denied::new(403, "this path is not allowed"))?;
+    // Первое правило с этим методом и путём решает: второе, мягче, не
+    // обходит его пределы.
+    let rule = rules
+        .iter()
+        .find(|r| r.method == ask.method && r.matches(&path))
+        .ok_or_else(|| Denied::new(403, "this request is not allowed"))?;
+    let fields = rule.read(ask, query)?;
+    let totals = rule.check(&fields)?;
+    Ok((rule, rule.charge(channel, &totals)))
+}
+
+impl Rule {
+    fn charge(&self, channel: &str, totals: &[(String, Amount)]) -> Charge {
+        let key = format!("{channel}/{}", self.name);
+        let count = self.per_day.map(|limit| Spend {
+            key: key.clone(),
+            add: 1,
+            limit,
+            over: format!("the daily limit of {} is used up", self.name),
+        });
+        let sums = self
+            .day_total
+            .iter()
+            .zip(totals)
+            .map(|((field, limit), (_, sum))| Spend {
+                key: format!("{key}/{field}"),
+                add: *sum,
+                limit: *limit,
+                over: format!("the daily total of {field} would be exceeded"),
+            });
+        Charge {
+            day: count.into_iter().chain(sums).collect(),
+            minute: self.per_minute.map(|n| (key.clone(), n)),
+        }
+    }
+
+    fn matches(&self, path: &[String]) -> bool {
+        self.path.len() == path.len() && self.path.iter().zip(path).all(|(w, p)| w == "*" || w == p)
+    }
+
+    fn read(&self, ask: &Ask, query: Option<&str>) -> Result<Vec<(String, String)>, Denied> {
+        let bad = |why: &str| Denied::new(400, why);
+        if query.is_some() && self.body != BodyKind::Query {
+            return Err(Denied::new(403, "a query string is not allowed here"));
+        }
+        match self.body.content_type() {
+            None if !ask.body.is_empty() => {
+                return Err(Denied::new(403, "a body is not allowed here"));
+            }
+            Some(want) => {
+                let got = ask.content_type.unwrap_or("").split(';').next();
+                if !got.unwrap_or("").trim().eq_ignore_ascii_case(want) {
+                    return Err(Denied::new(415, format!("Content-Type must be {want}")));
+                }
+            }
+            None => {}
+        }
+        match self.body {
+            BodyKind::None => Ok(Vec::new()),
+            BodyKind::Query => {
+                form(query.unwrap_or("").as_bytes()).ok_or_else(|| bad("bad query string"))
+            }
+            BodyKind::Form => form(ask.body).ok_or_else(|| bad("bad form body")),
+            BodyKind::Json => json(ask.body).ok_or_else(|| bad("bad JSON body")),
+        }
+    }
+
+    /// Поля и их значения; возвращает суммы для `day_total`.
+    fn check(&self, fields: &[(String, String)]) -> Result<Vec<(String, Amount)>, Denied> {
+        let no = |why: String| Denied::new(403, why);
+        if let Some((f, _)) = fields.iter().find(|(f, _)| !self.fields.contains(f)) {
+            let shown: String = f.chars().filter(|c| !c.is_control()).take(60).collect();
+            return Err(no(format!("field {shown} is not allowed")));
+        }
+        // Ограниченного поля нет — поставщик взял бы своё значение: отказ.
+        let all = |name: &str| -> Result<Vec<&str>, Denied> {
+            let found: Vec<&str> = fields
+                .iter()
+                .filter(|(f, _)| f == name)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if found.is_empty() {
+                return Err(no(format!("field {name} is required")));
+            }
+            Ok(found)
+        };
+        let number = |name: &str| -> Result<Amount, Denied> {
+            all(name)?
+                .into_iter()
+                .try_fold(0u64, |sum, v| sum.checked_add(amount(v)?))
+                .ok_or_else(|| no(format!("field {name} is not a plain number")))
+        };
+        for (name, limit) in &self.max {
+            if number(name)? > *limit {
+                return Err(no(format!("field {name} is over the limit")));
+            }
+        }
+        for (name, allowed) in &self.values {
+            if !all(name)?
+                .iter()
+                .all(|v| allowed.iter().any(|a| value_matches(a, v)))
+            {
+                return Err(no(format!("this value of {name} is not allowed")));
+            }
+        }
+        self.day_total
+            .iter()
+            .map(|(n, _)| Ok((n.clone(), number(n)?)))
+            .collect()
+    }
+}
+
+/// `*` в начале образца — непустое начало без пробелов и знаков, которыми
+/// разделяют адреса: `*@example.com` не пропускает список из двух адресов.
+fn value_matches(pattern: &str, value: &str) -> bool {
+    match pattern.strip_prefix('*') {
+        None => pattern == value,
+        Some(end) => value.strip_suffix(end).is_some_and(|start| {
+            !start.is_empty()
+                && start.chars().all(|c| {
+                    !c.is_control() && !c.is_whitespace() && !",;:<>\"()[]\\@%!".contains(c)
+                })
+        }),
+    }
+}
+
+/// Неотрицательное число без знака, показателя и лишних нулей.
+fn amount(text: &str) -> Option<Amount> {
+    let (whole, part) = match text.split_once('.') {
+        Some((w, p)) if !p.is_empty() && p.len() <= 6 => (w, p),
+        Some(_) => return None,
+        None => (text, ""),
+    };
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty()
+        || !digits(whole)
+        || !digits(part)
+        || (whole.len() > 1 && whole.starts_with('0'))
+    {
+        return None;
+    }
+    let part: u64 = format!("{part:0<6}").parse().ok()?;
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(SCALE)?
+        .checked_add(part)
+}
+
+/// Поля формы. Повтор имени — отказ, кроме списков `имя[]`.
+fn form(text: &[u8]) -> Option<Vec<(String, String)>> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut out: Vec<(String, String)> = Vec::new();
+    if text.is_empty() {
+        return Some(out);
+    }
+    for pair in text.split('&') {
+        let (name, value) = pair.split_once('=')?;
+        let (name, value) = (percent(name)?, percent(value)?);
+        if name.is_empty()
+            || out.len() >= MAX_FIELDS
+            || (!name.ends_with("[]") && out.iter().any(|(n, _)| *n == name))
+        {
+            return None;
+        }
+        out.push((name, value));
+    }
+    Some(out)
+}
+
+fn percent(text: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let hex = [bytes.next()?, bytes.next()?];
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+            }
+            // `;` у части серверов тоже разделяет поля.
+            0x21..=0x7e if b != b';' => b,
+            _ => return None,
+        });
+    }
+    String::from_utf8(out).ok()
+}
+
+/// JSON как список «путь — значение»: вложенные поля — через точку, элементы
+/// массива — под именем массива. Повтор ключа, точка в ключе и всё не по RFC
+/// 8259 — отказ: иначе поставщик прочитал бы тело иначе.
+pub fn json(text: &[u8]) -> Option<Vec<(String, String)>> {
+    let mut p = Json {
+        s: std::str::from_utf8(text).ok()?.as_bytes(),
+        at: 0,
+        out: Vec::new(),
+    };
+    p.space();
+    if p.s.get(p.at) != Some(&b'{') {
+        return None;
+    }
+    p.value("", 0)?;
+    p.space();
+    (p.at == p.s.len()).then_some(p.out)
+}
+
+struct Json<'a> {
+    s: &'a [u8],
+    at: usize,
+    out: Vec<(String, String)>,
+}
+
+impl Json<'_> {
+    fn space(&mut self) {
+        while self.s.get(self.at).is_some_and(|b| b" \t\r\n".contains(b)) {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, b: u8) -> Option<()> {
+        self.space();
+        (self.s.get(self.at) == Some(&b)).then(|| self.at += 1)
+    }
+
+    fn leaf(&mut self, path: &str, value: String) -> Option<()> {
+        (self.out.len() < MAX_FIELDS).then(|| self.out.push((path.into(), value)))
+    }
+
+    fn value(&mut self, path: &str, depth: usize) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        self.space();
+        match *self.s.get(self.at)? {
+            b'{' => self.object(path, depth),
+            b'[' => {
+                self.at += 1;
+                if self.eat(b']').is_some() {
+                    return self.leaf(path, String::new());
+                }
+                loop {
+                    self.value(path, depth + 1)?;
+                    if self.eat(b',').is_none() {
+                        return self.eat(b']');
+                    }
+                }
+            }
+            b'"' => {
+                let v = self.string()?;
+                self.leaf(path, v)
+            }
+            _ => {
+                let from = self.at;
+                while self
+                    .s
+                    .get(self.at)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b))
+                {
+                    self.at += 1;
+                }
+                let word = std::str::from_utf8(&self.s[from..self.at]).ok()?;
+                if !matches!(word, "true" | "false" | "null") && !is_json_number(word) {
+                    return None;
+                }
+                let word = word.to_string();
+                self.leaf(path, word)
+            }
+        }
+    }
+
+    fn object(&mut self, path: &str, depth: usize) -> Option<()> {
+        self.at += 1;
+        if self.eat(b'}').is_some() {
+            // Пустой объект внутри тела тоже виден правилу.
+            return match path {
+                "" => Some(()),
+                _ => self.leaf(path, String::new()),
+            };
+        }
+        let mut seen: Vec<String> = Vec::new();
+        loop {
+            let key = self.string()?;
+            if key.is_empty()
+                || key.contains('.')
+                || seen.contains(&key)
+                || seen.len() >= MAX_FIELDS
+            {
+                return None;
+            }
+            self.eat(b':')?;
+            let full = match path {
+                "" => key.clone(),
+                _ => format!("{path}.{key}"),
+            };
+            seen.push(key);
+            self.value(&full, depth + 1)?;
+            if self.eat(b',').is_none() {
+                return self.eat(b'}');
+            }
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.eat(b'"')?;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let b = self.next()?;
+            match b {
+                b'"' => return String::from_utf8(out).ok(),
+                0..=0x1f => return None,
+                b'\\' => match self.next()? {
+                    e @ (b'"' | b'\\' | b'/') => out.push(e),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        let c = self.escape()?;
+                        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                    }
+                    _ => return None,
+                },
+                _ => out.push(b),
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let b = *self.s.get(self.at)?;
+        self.at += 1;
+        Some(b)
+    }
+
+    /// Знак после `\u`, вместе со второй половиной суррогатной пары.
+    fn escape(&mut self) -> Option<char> {
+        let c = self.hex4()?;
+        if !(0xd800..0xdc00).contains(&c) {
+            return char::from_u32(c);
+        }
+        if (self.next()?, self.next()?) != (b'\\', b'u') {
+            return None;
+        }
+        let low = self.hex4()?;
+        if !(0xdc00..0xe000).contains(&low) {
+            return None;
+        }
+        char::from_u32(0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00))
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        (0..4).try_fold(0, |n, _| {
+            Some(n * 16 + char::from(self.next()?).to_digit(16)?)
+        })
+    }
+}
+
+fn is_json_number(w: &str) -> bool {
+    let w = w.strip_prefix('-').unwrap_or(w);
+    let (mantissa, exp) = match w.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e.strip_prefix(['+', '-']).unwrap_or(e))),
+        None => (w, None),
+    };
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let (whole, part) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (mantissa, None),
+    };
+    digits(whole)
+        && (whole.len() == 1 || !whole.starts_with('0'))
+        && part.is_none_or(digits)
+        && exp.is_none_or(digits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::policy::{Kind, Policy};
+    use super::super::quota::Quotas;
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const POLICY: &str = r#"
+[app.shop]
+listen = 7001
+channels = ["pay"]
+
+[channel.pay]
+to = "https://api.pay.test"
+overflow = "refuse"
+secret = "pay_key"
+header = "Authorization: Bearer {}"
+forward = ["Idempotency-Key"]
+
+[allow.refund]
+channel = "pay"
+request = "POST /v1/refunds"
+body = "form"
+fields = ["amount", "currency", "payment"]
+max = ["amount=5000"]
+values = ["currency=eur|usd"]
+per_minute = 2
+per_day = 3
+day_total = ["amount=9000"]
+
+[allow.mail]
+channel = "pay"
+request = "POST /v1/mail"
+body = "json"
+fields = ["to", "subject", "meta.tag"]
+values = ["to=*@example.com"]
+per_day = 100
+
+[allow.payment]
+channel = "pay"
+request = "GET /v1/payments/*"
+
+[allow.list]
+channel = "pay"
+request = "GET /v1/payments"
+body = "query"
+fields = ["limit"]
+max = ["limit=100"]
+"#;
+
+    const FORM: Option<&str> = Some("application/x-www-form-urlencoded");
+    const JSON: Option<&str> = Some("application/json; charset=utf-8");
+
+    struct Bench {
+        policy: Policy,
+        quotas: Quotas,
+        now: Instant,
+        day: u64,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            Bench {
+                policy: Policy::parse(POLICY).unwrap(),
+                quotas: Quotas::default(),
+                now: Instant::now(),
+                day: 100,
+            }
+        }
+
+        /// Имя правила или код отказа.
+        fn ask(
+            &mut self,
+            method: Method,
+            target: &str,
+            kind: Option<&str>,
+            body: &str,
+        ) -> Result<String, u16> {
+            let ask = Ask {
+                method,
+                target,
+                content_type: kind,
+                body: body.as_bytes(),
+            };
+            let Kind::Refuse { rules, .. } = &self.policy.channels[0].kind else {
+                panic!("not a refuse channel");
+            };
+            admit("pay", rules, &ask)
+                .and_then(|(r, charge)| {
+                    self.quotas.take(&charge, self.day, self.now)?;
+                    Ok(r.name.clone())
+                })
+                .map_err(|d| d.status)
+        }
+
+        fn refund(&mut self, body: &str) -> Result<String, u16> {
+            self.ask(Method::Post, "/v1/refunds", FORM, body)
+        }
+
+        fn refund_of(&mut self, n: u64) -> Result<String, u16> {
+            self.refund(&format!("amount={n}&currency=eur"))
+        }
+
+        fn mail(&mut self, body: &str) -> Result<String, u16> {
+            self.ask(Method::Post, "/v1/mail", JSON, body)
+        }
+    }
+
+    #[test]
+    fn only_named_requests_pass() {
+        let mut b = Bench::new();
+        assert_eq!(
+            b.ask(Method::Get, "/v1/payments/p_1", None, ""),
+            Ok("payment".into())
+        );
+        assert_eq!(
+            b.ask(Method::Get, "/v1/payments?limit=100", None, ""),
+            Ok("list".into())
+        );
+        for (method, target) in [
+            (Method::Delete, "/v1/payments/p_1"),
+            (Method::Get, "/v1/payments/p_1/lines"),
+            (Method::Get, "/v1/payments/"),
+            (Method::Get, "/v1/payments/.."),
+            (Method::Get, "/v1/payments/%2e%2e"),
+            (Method::Get, "/v1/payments/a%2fb"),
+            (Method::Get, "//v1/payments/p_1"),
+            (Method::Get, "/v1/payments/*"),
+            (Method::Get, "/v1/payments/p_1?expand=all"),
+            (Method::Get, "/v1/payments?limit=101"),
+            (Method::Get, "/v1/payments?limit=1&all=1"),
+            (Method::Get, "http://other.test/v1/payments/p_1"),
+            (Method::Options, "*"),
+        ] {
+            assert_eq!(b.ask(method, target, None, ""), Err(403), "{target}");
+        }
+        assert_eq!(b.ask(Method::Get, "/v1/payments/p_1", JSON, "{}"), Err(403));
+    }
+
+    #[test]
+    fn fields_are_checked_as_the_provider_reads_them() {
+        let mut b = Bench::new();
+        for (body, status) in [
+            ("amount=5001&currency=eur", 403),
+            ("currency=eur", 403),
+            ("amount=100", 403),
+            ("amount=100&currency=rub", 403),
+            ("amount=100&currency=eur&destination=me", 403),
+            ("amount=1&amount=5000&currency=eur", 400),
+            ("amount=1&%61mount=5000&currency=eur", 400),
+            ("amount=1;amount=5000&currency=eur", 400),
+            ("amount=-1&currency=eur", 403),
+            ("amount=1e3&currency=eur", 403),
+            ("amount=+100&currency=eur", 403),
+            ("amount=&currency=eur", 403),
+            ("amount", 400),
+        ] {
+            assert_eq!(b.refund(body), Err(status), "{body}");
+        }
+        assert_eq!(
+            b.refund("amount=50%30&currency=eur&payment=p_1"),
+            Ok("refund".into())
+        );
+        assert_eq!(
+            b.ask(Method::Post, "/v1/refunds", JSON, "amount=1&currency=eur"),
+            Err(415)
+        );
+    }
+
+    #[test]
+    fn json_is_read_strictly() {
+        let mut b = Bench::new();
+        for body in [
+            r#"{"to":"a@example.com","subject":"Hi"}"#,
+            r#"{"to":["a@example.com","b@example.com"],"meta":{"tag":1}}"#,
+            r#" { "to" : "\u0061@example.com" , "subject" : "\ud83d\ude00" } "#,
+        ] {
+            assert_eq!(b.mail(body), Ok("mail".into()), "{body}");
+        }
+        for (body, status) in [
+            (r#"{"to":"a@other.com"}"#, 403),
+            (r#"{"to":["a@example.com","b@other.com"]}"#, 403),
+            (r#"{"to":"x@other.com,a@example.com"}"#, 403),
+            (r#"{"to":"<x@other.com> a@example.com"}"#, 403),
+            (r#"{"to":"x@other.com\n@example.com"}"#, 403),
+            (r#"{"to":"@example.com"}"#, 403),
+            (r#"{"to":[]}"#, 403),
+            (r#"{"to":{"email":"a@example.com"}}"#, 403),
+            (r#"{"subject":"Hi"}"#, 403),
+            (r#"{"to":"a@example.com","bcc":"x@other.com"}"#, 403),
+            (r#"{"to":"a@example.com","to":"x@other.com"}"#, 400),
+            (r#"{"to":"a@example.com","\u0074o":"x@other.com"}"#, 400),
+            (r#"{"to":"a@example.com","meta.tag":1}"#, 400),
+            (r#"{"to":"a@example.com","subject":"\ud83d"}"#, 400),
+            (r#"{"to":"a@example.com",}"#, 400),
+            (r#"{"to":"a@example.com"} {}"#, 400),
+            (r#"{"to":"a@example.com","subject":01}"#, 400),
+            (r#"{"to":"a@example.com","subject":NaN}"#, 400),
+            (r#"{'to':'a@example.com'}"#, 400),
+            (r#"["a@example.com"]"#, 400),
+            ("", 400),
+        ] {
+            assert_eq!(b.mail(body), Err(status), "{body}");
+        }
+        let deep = format!("{{\"to\":{}1{}}}", "[".repeat(5000), "]".repeat(5000));
+        assert_eq!(b.mail(&deep), Err(400));
+    }
+
+    #[test]
+    fn quotas_hold_and_survive_a_restart() {
+        let mut b = Bench::new();
+        assert_eq!(b.refund_of(5000), Ok("refund".into()));
+        assert!(b.quotas.is_dirty());
+        // Сумма за день: отказ ничего не тратит.
+        assert_eq!(b.refund_of(4001), Err(429));
+        assert!(!b.quotas.is_dirty());
+        assert_eq!(b.refund_of(1000), Ok("refund".into()));
+        // Две в минуту.
+        assert_eq!(b.refund_of(1), Err(429));
+        b.now += Duration::from_secs(31);
+        // После перезапуска потраченное за день — на месте.
+        b.quotas = b.quotas.reopened();
+        assert_eq!(b.refund_of(3001), Err(429));
+        assert_eq!(b.refund_of(1), Ok("refund".into()));
+        b.now += Duration::from_secs(600);
+        assert_eq!(b.refund_of(1), Err(429), "three a day");
+        // Часы назад не помогают, новый день — помогает.
+        b.day = 99;
+        assert_eq!(b.refund_of(1), Err(429));
+        b.day = 101;
+        assert_eq!(b.refund_of(5000), Ok("refund".into()));
+        for damaged in [
+            "",
+            "pay/refund 1\n",
+            "day 5\nhour a x\n",
+            "day 5\npay/refund x\n",
+            "day 5\nday 6\n",
+        ] {
+            assert!(Quotas::damaged(damaged), "{damaged:?}");
+        }
+    }
+
+    #[test]
+    fn mistakes_in_the_policy_are_errors() {
+        for (from, to) in [
+            ("per_day = 3\n", ""),
+            ("max = [\"amount=5000\"]", "maximum = [\"amount=5000\"]"),
+            ("max = [\"amount=5000\"]", "max = [\"amuont=5000\"]"),
+            ("max = [\"amount=5000\"]", "max = [\"amount=5k\"]"),
+            ("https://api.pay.test", "http://api.pay.test"),
+            ("https://api.pay.test", "https://api.pay.test/v1"),
+            ("Bearer {}", "Bearer"),
+            ("\"Idempotency-Key\"", "\"authorization\""),
+            ("request = \"GET /v1/payments/*\"", "request = \"GET v1\""),
+            ("listen = 7001", "listen = 70010"),
+            ("[channel.pay]", "[channel.pya]"),
+            ("overflow = \"refuse\"", "overflow = \"merge\""),
+            ("channels = [\"pay\"]", "channels = [\"pay\", \"none\"]"),
+            ("channels = [\"pay\"]", "channels = [\"pay\", \"pay\"]"),
+            (
+                "overflow = \"refuse\"",
+                "overflow = \"refuse\"\nper_day = 1",
+            ),
+        ] {
+            assert!(POLICY.contains(from), "{from}");
+            assert!(Policy::parse(&POLICY.replace(from, to)).is_err(), "{to}");
+        }
+        assert!(Policy::parse("").is_err());
+        assert!(Policy::parse(POLICY.split("[allow.refund]").next().unwrap()).is_err());
+    }
+
+    #[test]
+    fn amounts() {
+        assert_eq!(amount("12.50"), Some(12_500_000));
+        assert_eq!(amount("0"), Some(0));
+        for bad in [
+            "",
+            ".5",
+            "1.",
+            "01",
+            "1.0000001",
+            "-1",
+            "1e3",
+            "0x10",
+            " 1",
+            "99999999999999999999",
+        ] {
+            assert_eq!(amount(bad), None, "{bad}");
+        }
+    }
+}

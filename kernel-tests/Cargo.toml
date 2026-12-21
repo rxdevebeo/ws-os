@@ -1,0 +1,20 @@
+[package]
+name = "wsos-kernel-tests"
+description = "Хостовые тесты модулей ядра WS-OS с заглушками оборудования и времени"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chacha20 = { version = "=0.9.1", default-features = false }
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "alloc",
+    "async",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+] }
+wsos-fat = { path = "../fat" }
+wsos-manifest = { path = "../manifest" }
+wsos-web = { path = "../web" }

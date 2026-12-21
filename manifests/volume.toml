@@ -1,0 +1,11 @@
+# Манифест проверки этапа 10 (tools/test-volume.sh): том данных в /data и
+# SQLite на нём.
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/volume.js"]
+profile = "bun"
+file_locks = true                 # SQLite: блокировки fcntl
+noexec = true                     # записанные файлы не запускаются
+port = 3000

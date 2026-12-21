@@ -1,0 +1,131 @@
+//! Модельная проверка списка областей и таблиц страниц на случайных входах (то
+//! же, что цели фаззера `areas` и `tables`, но без libFuzzer).
+//! `VMAREA_CASES=1000000 cargo test -p wsos-vmarea --release` — долгий прогон.
+
+use std::panic;
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[test]
+fn random_operations_match_model() {
+    let cases: u64 = std::env::var("VMAREA_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
+    let seed0: u64 = std::env::var("VMAREA_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    for case in 0..cases {
+        let mut s = seed0.wrapping_mul(1_000_003).wrapping_add(case);
+        let len = (splitmix(&mut s) % 1024) as usize;
+        let data: Vec<u8> = (0..len).map(|_| splitmix(&mut s) as u8).collect();
+        if panic::catch_unwind(|| {
+            wsos_vmarea::check::run(&data);
+            wsos_vmarea::check_tables::run(&data);
+            wsos_vmarea::check_buddy::run(&data);
+        })
+        .is_err()
+        {
+            panic!(
+                "case {case} (VMAREA_SEED={seed0}) failed, input {} bytes: {data:?}",
+                data.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn edge_values() {
+    // Края: переполнение, конец нижней половины, нули.
+    let edges = [
+        0u64,
+        1,
+        4095,
+        4096,
+        0x7fff_ffff_f000,
+        0x8000_0000_0000,
+        u64::MAX - 4095,
+        u64::MAX,
+    ];
+    for &a in &edges {
+        for &b in &edges {
+            let mut data = vec![5u8, 5];
+            data.extend_from_slice(&a.to_be_bytes());
+            data.extend_from_slice(&b.to_be_bytes());
+            wsos_vmarea::check::run(&data);
+        }
+    }
+}
+
+/// Тысячи областей: куски делятся, пустеют и сливаются, а поиск дыры
+/// отвечает то же, что полный перебор.
+#[test]
+fn many_areas_match_scan() {
+    use wsos_vmarea::{Areas, PAGE_SIZE, Pages, Prot, check::TestFile};
+    const SPAN: u64 = 9000;
+    let base = 0x1000_0000u64;
+    let mut areas: Areas<TestFile> = Areas::new(4096);
+    let mut model = vec![0u8; SPAN as usize];
+    let mut s = 7;
+    let mut most = 0;
+    for step in 0..60_000u64 {
+        let r = splitmix(&mut s);
+        let len = 1 + (r >> 8) % if r & 15 == 0 { 300 } else { 2 };
+        let at = (r >> 24) % (SPAN - len);
+        let p = Pages::new(base + at * PAGE_SIZE, len * PAGE_SIZE).unwrap();
+        let cells = at as usize..(at + len) as usize;
+        // Первая половина — рост, вторая — таяние.
+        let grow = if step < 30_000 { 5 } else { 2 };
+        let ok = match r % 8 {
+            k if k < grow => {
+                let prot = Prot::from_linux(1 + (r >> 50) % 3);
+                let done = areas.insert(p, prot, None, &mut |_| true).is_ok();
+                (done, 1 + ((r >> 50) % 3) as u8)
+            }
+            7 => {
+                let prot = Prot::from_linux(3);
+                let held = model[cells.clone()].iter().all(|m| *m != 0);
+                (held && areas.protect(p, prot, &mut |_| true) == Ok(true), 3)
+            }
+            _ => (areas.remove(p, &mut |_| true).is_ok(), 0),
+        };
+        if ok.0 {
+            model[cells].fill(ok.1);
+        }
+        most = most.max(areas.len());
+        if step % 64 != 0 {
+            continue;
+        }
+        areas.assert_sound();
+        for (i, m) in model.iter().enumerate() {
+            let got = areas
+                .at(base + i as u64 * PAGE_SIZE)
+                .map_or(0, |a| u8::from(a.prot.read) | u8::from(a.prot.write) << 1);
+            assert_eq!(got, *m, "step {step}, page {i}");
+        }
+        for (n, align) in [(1u64, 1u64), (3, 1), (17, 1), (3, 8), (40, 64)] {
+            let fits = |start: u64| {
+                (base / PAGE_SIZE + start).is_multiple_of(align)
+                    && model[start as usize..(start + n) as usize]
+                        .iter()
+                        .all(|m| *m == 0)
+            };
+            // Верхний выровненный участок каждого просвета, начиная с верхнего.
+            let want = (0..=SPAN - n)
+                .rev()
+                .find(|&i| fits(i))
+                .map(|i| base + i * PAGE_SIZE);
+            let top = base + SPAN * PAGE_SIZE;
+            let got = areas.find_free_aligned(n * PAGE_SIZE, align * PAGE_SIZE, base, top);
+            assert_eq!(got.map(|p| p.start()), want, "step {step}: {n} by {align}");
+        }
+    }
+    assert!(most > 1000, "only {most} areas");
+}

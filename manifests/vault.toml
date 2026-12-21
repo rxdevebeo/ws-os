@@ -1,0 +1,19 @@
+# Манифест проверки хранилища секретов (tools/test-vault.sh): приложение
+# объявляет секреты, одно значение — в образе (секреты развёртывания
+# program/app/db_password), другое задаётся с консоли; том данных и
+# защищённый журнал.
+
+volume = true
+audit = true
+
+[program.app]
+command = ["/bin/bun", "/app/vault.js"]
+profile = "bun"
+port = 3000
+secrets = ["db_password", "api_token"]
+secret_env = ["DB_PASSWORD=db_password"]
+
+[job.peek]
+command = ["/bin/bun", "-e", "console.log('peek', require('fs').existsSync('/run/secrets/db_password'))"]
+profile = "bun"
+console = true

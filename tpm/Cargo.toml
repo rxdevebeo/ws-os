@@ -1,0 +1,14 @@
+[package]
+name = "wsos-tpm"
+description = "Запечатывание в TPM 2.0 под значения PCR: команды, зашифрованная сессия, политика. Собирается и для ядра, и на хосте (тесты со swtpm)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2 = { version = "=0.11.3", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+aes = { version = "=0.9.4", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+# Соль сессии передаётся TPM через ECDH с его ключом хранения.
+p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdh"] }

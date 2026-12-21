@@ -1,0 +1,9 @@
+[package]
+name = "wsos-approval"
+description = "Предложения команд и планы задач: что один ключ предлагает, а другой подтверждает. Разбор, проверка и очередь; собирается и для ядра, и на хосте (тесты, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wsos-manifest = { path = "../manifest" }

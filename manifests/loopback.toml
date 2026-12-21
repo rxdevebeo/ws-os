@@ -1,0 +1,32 @@
+# Соединения программ внутри машины (tools/test-loopback.sh): hog ходит к
+# соседке app через входную точку (свой адрес в сети QEMU: на 127.0.0.1
+# слушает сама программа) и льёт UDP базе, calm ходит к app понемногу.
+
+gateway_rate_per_ip = 20
+gateway_burst_per_ip = 40
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+code = ["/app/load.js"]
+
+[program.hog]
+command = ["/bin/bun", "/app/loop-hog.js"]
+profile = "bun"
+port = 3100
+code = ["/app/loop-hog.js"]
+outbound = ["10.0.2.15:3000", "127.0.0.1:5300", "127.0.0.1:3306"]
+
+[program.calm]
+command = ["/bin/bun", "/app/loop-calm.js"]
+profile = "bun"
+code = ["/app/loop-calm.js"]
+outbound = ["10.0.2.15:3000"]
+
+# Принимает TCP и UDP на этой же машине.
+[program.base]
+command = ["/bin/bun", "/app/loop-base.js"]
+profile = "bun"
+listen = ["3306", "5300"]
+code = ["/app/loop-base.js"]

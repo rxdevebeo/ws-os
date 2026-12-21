@@ -1,0 +1,665 @@
+//! Ramdisk-контейнер WS-OS (`wsos bundle`): образ сайта (FAT) и файлы
+//! программ (cpio). Перенос `tools/bundle.py`; вывод побайтно тот же
+//! (`cli/tests/bundle.rs` сверяет), чтобы база, собранная скриптом образа и
+//! командой, имела один SHA-256 и второй раз на сервер не заливалась.
+//!
+//! Формат (`kernel/src/bundle.rs`, `manifest/src/bundle.rs`): заголовок
+//! 4 КиБ — магия `WSOSBNDL`, версия (u32 = 1), число разделов (u32), затем
+//! записи по 32 байта: имя (16 байт с нулями), смещение (u64), длина (u64).
+//! Разделы выровнены по 4 КиБ. Разделы: `site` — образ FAT32 сайта,
+//! `rootfs` — архив cpio newc, `secrets` — cpio секретов развёртывания,
+//! `manifest` — манифест, `base` — ссылка «SHA256-HEX ДЛИНА» на архив базы,
+//! `id` — SHA-256 остальных разделов (hex).
+//!
+//! Владелец и время файлов в архиве — 0: сборка воспроизводима.
+
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const ALIGN: usize = 4096;
+const MAGIC: &[u8; 8] = b"WSOSBNDL";
+/// Ядро без отладочных данных — около 4 МиБ, с ними — десятки.
+const MAX_KERNEL: usize = 16 << 20;
+
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+
+/// Архив cpio newc, как его пишет `tools/bundle.py`.
+struct Cpio {
+    out: Vec<u8>,
+    ino: u32,
+    /// Ссылка — содержимым файла ([`cpio_secrets`]).
+    follow: bool,
+    /// Без закрытых секретов ([`cpio_secrets`]).
+    sealed: bool,
+}
+
+impl Cpio {
+    fn new() -> Self {
+        Cpio {
+            out: Vec::new(),
+            ino: 1,
+            follow: false,
+            sealed: false,
+        }
+    }
+
+    fn entry(&mut self, name: &[u8], mode: u32, data: &[u8]) {
+        let namesize = name.len() + 1;
+        let fields = [
+            self.ino,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            namesize as u32,
+            0,
+        ];
+        self.ino += 1;
+        self.out.extend_from_slice(b"070701");
+        for v in fields {
+            self.out.extend_from_slice(format!("{v:08x}").as_bytes());
+        }
+        self.out.extend_from_slice(name);
+        self.out.push(0);
+        self.pad();
+        self.out.extend_from_slice(data);
+        self.pad();
+    }
+
+    /// Данные следующей записи с именем длиной `name` — с границы страницы
+    /// (файлы ELF, как в bundle.py): ядро отображает их страницы процессам
+    /// прямо из архива. Сдвиг — записью каталога «.» с нулями: корень уже
+    /// есть, и разбор её пропускает.
+    fn align(&mut self, name: usize) {
+        let head = (110 + name + 1).next_multiple_of(4);
+        if !(self.out.len() + head).is_multiple_of(ALIGN) {
+            let at = self.out.len() + 112 + head;
+            self.entry(b".", S_IFDIR | 0o755, &vec![0; at.next_multiple_of(ALIGN) - at]);
+        }
+    }
+
+    fn pad(&mut self) {
+        let n = self.out.len().next_multiple_of(4) - self.out.len();
+        self.out.resize(self.out.len() + n, 0);
+    }
+
+    /// Дерево `dir` под именем `prefix` (пустое — корень архива), в порядке
+    /// `os.walk` у bundle.py: каталог, его файлы и ссылки по имени, затем
+    /// подкаталоги по имени.
+    fn tree(&mut self, dir: &Path, prefix: &[u8], skip: fn(&[u8]) -> bool) -> Result<(), String> {
+        if !prefix.is_empty() {
+            self.entry(prefix, S_IFDIR | 0o755, &[]);
+        }
+        let mut leaves = Vec::new();
+        let mut dirs = Vec::new();
+        let read = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for item in read {
+            let item = item.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = item.path();
+            let mut meta =
+                fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if self.follow && meta.file_type().is_symlink() {
+                meta = fs::metadata(&path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .ok_or_else(|| format!("{}: link does not lead to a file", path.display()))?;
+            }
+            let name = name_bytes(&item.file_name())?;
+            if skip(&name) {
+                continue;
+            }
+            if self.sealed {
+                let mut rel = String::from_utf8_lossy(&join(prefix, &name)).into_owned();
+                if meta.is_dir() {
+                    rel.push('/');
+                }
+                if wsos_manifest::bundle::private_secret(&rel) {
+                    continue;
+                }
+            }
+            if meta.is_dir() {
+                dirs.push((name, path));
+            } else {
+                leaves.push((name, path, meta));
+            }
+        }
+        // Имена — байты UTF-8: их порядок тот же, что у строк Python.
+        leaves.sort_by(|a, b| a.0.cmp(&b.0));
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path, meta) in leaves {
+            let rel = join(prefix, &name);
+            if meta.file_type().is_symlink() {
+                let target =
+                    fs::read_link(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                self.entry(&rel, S_IFLNK | 0o777, &name_bytes(target.as_os_str())?);
+            } else if meta.is_file() {
+                let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let perm = if executable(&meta, &data) {
+                    0o755
+                } else {
+                    0o644
+                };
+                if data.len() > u32::MAX as usize {
+                    return Err(format!("{}: file larger than 4 GiB", path.display()));
+                }
+                if data.starts_with(b"\x7fELF") {
+                    self.align(rel.len());
+                }
+                self.entry(&rel, S_IFREG | perm, &data);
+            }
+            // Прочие (FIFO, сокеты, устройства) bundle.py пропускает.
+        }
+        for (name, path) in dirs {
+            self.tree(&path, &join(prefix, &name), skip)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.entry(b"TRAILER!!!", 0, &[]);
+        self.out
+    }
+}
+
+fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+    if prefix.is_empty() {
+        return name.to_vec();
+    }
+    let mut out = prefix.to_vec();
+    out.push(b'/');
+    out.extend_from_slice(name);
+    out
+}
+
+#[cfg(unix)]
+fn name_bytes(name: &std::ffi::OsStr) -> Result<Vec<u8>, String> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(name.as_bytes().to_vec())
+}
+
+#[cfg(not(unix))]
+fn name_bytes(name: &std::ffi::OsStr) -> Result<Vec<u8>, String> {
+    // Цель ссылки в Windows — с обратными косыми; в образе путь Unix.
+    name.to_str()
+        .map(|s| s.replace('\\', "/").into_bytes())
+        .ok_or_else(|| format!("{}: name is not UTF-8", name.to_string_lossy()))
+}
+
+#[cfg(unix)]
+fn executable(meta: &fs::Metadata, _data: &[u8]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+/// В Windows бита исполнения нет: исполняемый — по первым байтам (ELF или
+/// `#!`). Архив тогда может отличаться от собранного в Linux, и база
+/// зальётся заново — не ошибка, только лишние байты.
+#[cfg(not(unix))]
+fn executable(_meta: &fs::Metadata, data: &[u8]) -> bool {
+    data.starts_with(b"\x7fELF") || data.starts_with(b"#!")
+}
+
+/// Архив cpio каталога `dir`: файлы — от корня архива.
+pub fn cpio(dir: &Path) -> Result<Vec<u8>, String> {
+    cpio_under(dir, b"")
+}
+
+/// Архив секретов: вместо ссылки — файл, на который она ведёт. Ядро ссылок в
+/// этом разделе не разбирает, и вместо ключа программа получила бы путь
+/// (certbot кладёт в `live/` именно ссылки). `sealed` — без закрытых секретов
+/// ([`wsos_manifest::bundle::private_secret`]): машина с TPM держит свои на
+/// томе, владелец передаёт их по SSH.
+pub fn cpio_secrets(dir: &Path, sealed: bool) -> Result<Vec<u8>, String> {
+    if !dir.is_dir() {
+        return Err(format!("{}: not a directory", dir.display()));
+    }
+    let mut c = Cpio::new();
+    c.follow = true;
+    c.sealed = sealed;
+    c.tree(dir, b"", |_| false)?;
+    Ok(c.finish())
+}
+
+/// Архив cpio каталога `dir` под каталогом `prefix` архива (слой
+/// приложения — `app`: тот же архив, что у копии в `layer/app`).
+pub fn cpio_under(dir: &Path, prefix: &[u8]) -> Result<Vec<u8>, String> {
+    if !dir.is_dir() {
+        return Err(format!("{}: not a directory", dir.display()));
+    }
+    let mut c = Cpio::new();
+    c.tree(dir, prefix, |_| false)?;
+    Ok(c.finish())
+}
+
+/// Что из корня каталога приложения не идёт в выпуск: `.wsos` — ключи
+/// разработки и секреты (`wsos deploy --app .` уложил бы их в выпуск),
+/// `.git` — история репозитория.
+pub const APP_SKIP: [&[u8]; 2] = [b".wsos", b".git"];
+
+/// Что не идёт в выпуск на любой глубине: [`APP_SKIP`] и файлы
+/// окружения `.env`, `.env.*` — в них обычно ключи API, а выпуск читают
+/// все, кому его отдали (аудит 2026-12-16, M15). `packages/api/.env` и
+/// `.git` подмодуля — так же, как в корне.
+pub fn app_skipped(name: &[u8]) -> bool {
+    APP_SKIP.contains(&name) || name == b".env" || name.starts_with(b".env.")
+}
+
+/// Слой приложения: каталог `app` в `/app` выпуска, без [`app_skipped`].
+pub fn app_layer(app: &Path) -> Result<Vec<u8>, String> {
+    if !app.is_dir() {
+        return Err(format!("{}: not a directory", app.display()));
+    }
+    let mut c = Cpio::new();
+    c.tree(app, b"app", app_skipped)?;
+    Ok(c.finish())
+}
+
+/// Архив базы: каталог — укладывается, файл — готовый архив (`OUT.base`).
+/// Готовый на любой системе тот же до байта, поэтому сервер его узнаёт; у
+/// каталога вне Unix нет ни ссылок, ни бита исполнения.
+pub fn base_archive(base: &Path) -> Result<Vec<u8>, String> {
+    if base.is_dir() {
+        return cpio(base);
+    }
+    let data = fs::read(base).map_err(|e| format!("--base {}: {e}", base.display()))?;
+    names(&data).map_err(|e| format!("--base {}: {e}", base.display()))?;
+    Ok(data)
+}
+
+/// Имена записей архива; оборванный или чужой файл — ошибка.
+pub fn names(data: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
+    Ok(entries(data)?.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Запись архива: имя и данные.
+type Entry<'a> = (&'a [u8], &'a [u8]);
+
+/// Записи архива; оборванный или чужой файл — ошибка.
+fn entries(data: &[u8]) -> Result<Vec<Entry<'_>>, &'static str> {
+    const HEAD: usize = 110;
+    const CUT: &str = "the base archive is cut off or damaged";
+    if !data.starts_with(b"070701") {
+        return Err("not a base archive (a directory or the .base file of wsos bundle)");
+    }
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    loop {
+        let head = data.get(at..at + HEAD).ok_or(CUT)?;
+        if !head.starts_with(b"070701") {
+            return Err(CUT);
+        }
+        let field = |i: usize| {
+            std::str::from_utf8(&head[6 + i * 8..14 + i * 8])
+                .ok()
+                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                .map(|n| n as usize)
+                .ok_or(CUT)
+        };
+        let (size, name_len) = (field(6)?, field(11)?);
+        let body = (at + HEAD + name_len).next_multiple_of(4);
+        let name = data.get(at + HEAD..at + HEAD + name_len).ok_or(CUT)?;
+        let name = name.strip_suffix(b"\0").ok_or(CUT)?;
+        at = (body + size).next_multiple_of(4);
+        if at > data.len() {
+            return Err(CUT);
+        }
+        if name == b"TRAILER!!!" {
+            return if at == data.len() { Ok(out) } else { Err(CUT) };
+        }
+        out.push((name, &data[body..body + size]));
+    }
+}
+
+/// Предупреждения о настройках PHP в файлах образа (`wsos_manifest::php`).
+/// Базы может не быть под рукой (в разделе — только ссылка): тогда её
+/// настройки неизвестны и проверять нечего.
+fn php_warnings(spec: &Spec) -> Vec<String> {
+    let section = |name| spec.sections.iter().find(|(n, _)| *n == name);
+    let manifest = section("manifest")
+        .and_then(|(_, d)| std::str::from_utf8(d).ok())
+        .and_then(|t| wsos_manifest::Manifest::parse(t).ok());
+    let Some(m) = manifest else {
+        return Vec::new();
+    };
+    if spec.base.is_none() && section("base").is_some() {
+        return Vec::new();
+    }
+    let layers = [spec.base.as_ref(), section("rootfs").map(|(_, d)| d)];
+    let mut files = Vec::new();
+    for (name, data) in layers
+        .into_iter()
+        .flatten()
+        .filter_map(|l| entries(l).ok())
+        .flatten()
+    {
+        if let Ok(name) = std::str::from_utf8(name)
+            && wsos_manifest::php::is_config(name)
+        {
+            let text = String::from_utf8_lossy(data).into_owned();
+            files.push((name.to_string(), text));
+        }
+    }
+    wsos_manifest::php::idle_opcache(&m, &files)
+        .into_iter()
+        .map(|(name, settings)| wsos_manifest::php::warning(name, &settings))
+        .collect()
+}
+
+/// Ссылка на архив базы — текст раздела `base`.
+pub fn base_ref(archive: &[u8]) -> Vec<u8> {
+    format!("{} {}", hex(&Sha256::digest(archive)), archive.len()).into_bytes()
+}
+
+/// Что положить в контейнер.
+#[derive(Default)]
+pub struct Spec {
+    /// Разделы по порядку, без `id`.
+    pub sections: Vec<(&'static str, Vec<u8>)>,
+    /// Архив базы: в `OUT.base` или (с `append_base`) в конец OUT.
+    pub base: Option<Vec<u8>>,
+    pub append_base: bool,
+}
+
+impl Spec {
+    pub fn add(&mut self, name: &'static str, data: Vec<u8>) {
+        self.sections.push((name, data));
+    }
+
+    /// Ядро выпуска: ELF (без отладочных данных) и ссылка на него.
+    pub fn set_kernel(&mut self, file: &Path) -> Result<(), String> {
+        let name = file.display();
+        let elf = fs::read(file).map_err(|e| format!("{name}: {e}"))?;
+        if elf.len() > MAX_KERNEL {
+            return Err(format!(
+                "{name}: {} MiB, debug data is still in it: take the .kernel file that tools/build.sh writes next to the image",
+                elf.len() >> 20
+            ));
+        }
+        let abi = wsos_elf::image::chain_abi(&elf)
+            .map_err(|e| format!("{name} is not a WS-OS kernel for a release: {e:?}"))?;
+        self.add(
+            "kernel.ref",
+            format!("{abi} {}", hex(&Sha256::digest(&elf))).into_bytes(),
+        );
+        self.add("kernel", elf);
+        Ok(())
+    }
+
+    /// Слой базы: архив и ссылка на него в разделе `base`.
+    pub fn set_base(&mut self, archive: Vec<u8>) {
+        self.add("base", base_ref(&archive));
+        self.base = Some(archive);
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Сводка, как у bundle.py.
+pub struct Written {
+    pub summary: String,
+    pub base_path: Option<PathBuf>,
+    /// Первые 12 знаков SHA-256 базы: так её называет `release` на сервере.
+    pub base_short: Option<String>,
+}
+
+/// Байты контейнера (без базы) по разделам; к разделам дописывается `id`.
+pub fn container(sections: &mut Vec<(&'static str, Vec<u8>)>) -> Result<Vec<u8>, String> {
+    let mut digest = Sha256::new();
+    for (name, data) in sections.iter() {
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update((data.len() as u64).to_le_bytes());
+        digest.update(data);
+    }
+    sections.push(("id", hex(&digest.finalize()).into_bytes()));
+    let mut header = Vec::with_capacity(ALIGN);
+    header.extend_from_slice(MAGIC);
+    header.extend_from_slice(&1u32.to_le_bytes());
+    header.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+    let mut offset = ALIGN;
+    for (name, data) in sections.iter() {
+        let mut field = [0u8; 16];
+        if name.len() > 16 {
+            return Err(format!("section name {name} is longer than 16 bytes"));
+        }
+        field[..name.len()].copy_from_slice(name.as_bytes());
+        header.extend_from_slice(&field);
+        header.extend_from_slice(&(offset as u64).to_le_bytes());
+        header.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        offset += data.len().next_multiple_of(ALIGN);
+    }
+    if header.len() > ALIGN {
+        return Err("too many sections for a 4 KiB header".into());
+    }
+    let mut out = header;
+    out.resize(ALIGN, 0);
+    for (_, data) in sections.iter() {
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(ALIGN), 0);
+    }
+    debug_assert_eq!(out.len(), offset);
+    Ok(out)
+}
+
+/// Пишет контейнер в `out` (через `.tmp` и переименование), базу — в
+/// `out.base` или в конец `out`.
+pub fn write(out: &Path, mut spec: Spec) -> Result<Written, String> {
+    for w in php_warnings(&spec) {
+        eprintln!("wsos: {w}");
+    }
+    // Секреты в контейнере — файл только для владельца (аудит 2026-12-17,
+    // P2-H7); база секретов не несёт.
+    let private = spec.sections.iter().any(|(n, _)| *n == "secrets");
+    let mut img = container(&mut spec.sections)?;
+    let tmp = suffixed(out, ".tmp");
+    let base_path = suffixed(out, ".base");
+    let mut written_base = None;
+    let mut note = String::new();
+    if let Some(base) = &spec.base {
+        let short = hex(&Sha256::digest(base))[..12].to_string();
+        let where_ = if spec.append_base {
+            "appended".to_string()
+        } else {
+            format!("in {}", base_path.display())
+        };
+        note = format!("; base {short} {} KiB {where_}", base.len() / 1024);
+        written_base = Some(short);
+    }
+    if let (Some(base), true) = (&spec.base, spec.append_base) {
+        img.extend_from_slice(base);
+    }
+    write_file(&tmp, &img, private).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let (Some(base), false) = (&spec.base, spec.append_base) {
+        let btmp = suffixed(out, ".base.tmp");
+        fs::write(&btmp, base).map_err(|e| format!("{}: {e}", btmp.display()))?;
+        fs::rename(&btmp, &base_path).map_err(|e| format!("{}: {e}", base_path.display()))?;
+    }
+    fs::rename(&tmp, out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let parts: Vec<String> = spec
+        .sections
+        .iter()
+        .map(|(n, d)| format!("{n} {} KiB", d.len() / 1024))
+        .collect();
+    Ok(Written {
+        summary: format!("bundle {}: {}{note}", out.display(), parts.join(", ")),
+        base_path: (spec.base.is_some() && !spec.append_base).then_some(base_path),
+        base_short: written_base,
+    })
+}
+
+/// Файл с содержимым `data`; `private` — права 0600 (и у прежнего файла).
+fn write_file(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if private {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        return f.write_all(data);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    fs::write(path, data)
+}
+
+pub fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Настройки PHP берутся из базы и слоя приложения поверх неё.
+    #[test]
+    fn php_settings_are_checked_across_layers() {
+        let archive = |files: &[(&str, &str)]| {
+            let mut c = Cpio::new();
+            for (name, text) in files {
+                c.entry(name.as_bytes(), S_IFREG | 0o644, text.as_bytes());
+            }
+            c.finish()
+        };
+        const M: &[u8] =
+            b"[program.web]\ncommand = [\"/bin/php\"]\nprofile = \"php\"\nport = 3000\n";
+        let ext = (
+            "etc/php84/conf.d/00_opcache.ini",
+            "zend_extension=opcache\n",
+        );
+        let off = "opcache.validate_timestamps=0\nopcache.file_update_protection=0\n";
+        let mut spec = Spec::default();
+        spec.add("manifest", M.to_vec());
+        spec.set_base(archive(&[ext]));
+        assert_eq!(php_warnings(&spec).len(), 1);
+        spec.add("rootfs", archive(&[("etc/php84/php.ini", off)]));
+        assert_eq!(php_warnings(&spec), Vec::<String>::new());
+        // Пересборка wsos dev: базы под рукой нет, только ссылка.
+        let mut spec = Spec::default();
+        spec.add("manifest", M.to_vec());
+        spec.add("base", base_ref(b""));
+        assert_eq!(php_warnings(&spec), Vec::<String>::new());
+    }
+
+    #[test]
+    fn container_layout() {
+        let mut s = vec![("manifest", b"x = 1\n".to_vec())];
+        let img = container(&mut s).unwrap();
+        assert_eq!(img.len(), 3 * ALIGN);
+        let parsed = wsos_manifest::bundle::sections(&img[..ALIGN]).unwrap();
+        let names: Vec<_> = parsed.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["manifest", "id"]);
+        assert_eq!(parsed[0].offset, ALIGN as u64);
+        assert_eq!(parsed[0].len, 6);
+        // Каждый раздел — с границы 4 КиБ.
+        assert_eq!(parsed[1].offset, 2 * ALIGN as u64);
+        assert_eq!(parsed[1].len, 64);
+    }
+
+    #[test]
+    fn cpio_trailer_and_padding() {
+        let c = Cpio::new().finish();
+        assert!(c.starts_with(b"070701"));
+        assert_eq!(c.len() % 4, 0);
+        assert_eq!(&c[110..120], b"TRAILER!!!");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tree_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wsos-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Слой приложения без копии: `cpio_under(app, "app")` — тот же архив,
+    /// что у каталога с одним `app/` (так его собирал tools/wsos deploy).
+    #[test]
+    fn app_layer_without_copy() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = scratch("layer");
+        let app = d.join("layer/app");
+        fs::create_dir_all(app.join("lib/sub")).unwrap();
+        fs::write(app.join("server.js"), "x").unwrap();
+        fs::write(app.join("lib/run"), "#!").unwrap();
+        fs::set_permissions(app.join("lib/run"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("lib", app.join("l")).unwrap();
+        assert_eq!(
+            cpio(&d.join("layer")).unwrap(),
+            cpio_under(&app, b"app").unwrap()
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Файлы ELF — с границы страницы, каким бы ни было имя.
+    #[test]
+    fn programs_are_page_aligned() {
+        let d = scratch("align");
+        for n in 1..9 {
+            fs::write(d.join("p".repeat(n)), format!("\x7fELF{n}").repeat(n * 700)).unwrap();
+            fs::write(d.join(format!("{}.js", "p".repeat(n))), "x".repeat(n)).unwrap();
+        }
+        let archive = cpio(&d).unwrap();
+        for n in 1..9 {
+            let data = format!("\x7fELF{n}").repeat(n * 700);
+            let at = archive.windows(data.len()).position(|w| w == data.as_bytes());
+            assert_eq!(at.unwrap() % ALIGN, 0, "{n}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// `.env`, `.env.*`, `.git` и `.wsos` — не в выпуске на любой глубине.
+    #[test]
+    fn app_layer_skips_secrets_everywhere() {
+        let d = scratch("skip");
+        for f in [
+            ".env",
+            ".env.production",
+            "api/.env",
+            "api/.env.local",
+            "api/.git/config",
+            "api/.wsos/key",
+            "api/server.js",
+            "api/env.example",
+            "api/.environment",
+        ] {
+            let p = d.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "SECRET=1").unwrap();
+        }
+        let layer = app_layer(&d).unwrap();
+        let has = |n: &str| layer.windows(n.len()).any(|w| w == n.as_bytes());
+        for kept in [
+            "app/api/server.js",
+            "app/api/env.example",
+            "app/api/.environment",
+        ] {
+            assert!(has(kept), "{kept}");
+        }
+        for gone in [".env\0", ".env.", "/.git", "/.wsos"] {
+            assert!(!has(gone), "{gone:?}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+}

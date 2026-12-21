@@ -1,0 +1,26 @@
+[package]
+name = "wsos-web-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wsos-web = { path = ".." }
+
+# Та же копия picoserve, что у ядра (корневой [patch.crates-io]).
+[patch.crates-io]
+picoserve = { path = "../../vendor/picoserve" }
+
+# Отдельно от рабочего пространства: cargo fuzz собирает с санитайзерами.
+[workspace]
+
+[[bin]]
+name = "web"
+path = "fuzz_targets/web.rs"
+test = false
+doc = false
+bench = false

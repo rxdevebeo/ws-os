@@ -1,0 +1,13 @@
+target/
+/out
+/output/
+*.img
+*.vdi
+*.log
+.env
+__pycache__/
+
+# Internal files: not part of the public repository
+/dev-docs/
+/CLAUDE.md
+/.claude/

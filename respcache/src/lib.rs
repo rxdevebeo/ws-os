@@ -1,0 +1,738 @@
+//! Кэш ответов входной точки WS-OS (этап 9): что хранить, что
+//! вытеснять, кто идёт к приложению.
+//!
+//! Крейт ведёт только учёт; байты ответа хранит ядро (кадры физической
+//! памяти) в значении `V`, которое крейт держит и возвращает при вытеснении.
+//!
+//! - **Что хранить** — [`directives::freshness`]: только `GET`, только с явным
+//!   `Cache-Control` для общего кэша.
+//! - **Бюджет** — в кадрах (4 КиБ): запись занимает кадры заголовка и тела.
+//! - **Вытеснение** — CLOCK (второй шанс): запись, к которой обращались после
+//!   прошлого прохода стрелки, переживает ещё один проход. Записи с истёкшим
+//!   сроком (и окном `stale-while-revalidate`) уходят первыми.
+//! - **Допуск** — TinyLFU ([`sketch`]): когда места нет, новая запись вытесняет
+//!   жертв CLOCK только если к её адресу обращались чаще, чем к каждой из
+//!   них. Перебор редких адресов не выдавливает горячие ответы.
+//! - **Объединение промахов** — по адресу к приложению идёт один запрос
+//!   ([`Lookup::Miss`] — ведущий); остальные ждут ([`Lookup::Wait`]) и
+//!   берут его ответ из кэша. Если ответ хранить нельзя, адрес помечается
+//!   «мимо кэша» ([`Lookup::Pass`]): иначе одновременные запросы к
+//!   некэшируемому адресу ждали бы друг друга. Раз в `pass_us` один запрос
+//!   проверяет, не стал ли ответ кэшируемым; остальные его не ждут.
+//! - **`stale-while-revalidate`** — устаревший ответ отдаётся в пределах окна,
+//!   заданного приложением; обновление одно на адрес ([`Lookup::Stale`] с
+//!   `refresh`).
+//! - **Инвалидация** — [`Cache::purge`] по событию от приложения. Каждая
+//!   инвалидация сдвигает эпоху: ответ, запрошенный у приложения до неё,
+//!   не сохраняется (он мог быть получен до изменения данных).
+//!   Мягкая ([`Cache::purge_soft`]) не удаляет ответы, а делает их
+//!   устаревшими: к приложению по адресу идёт один запрос, остальные получают
+//!   прежний ответ, пока он не вернулся.
+//! - **`stale-if-error`** — ответ, у которого срок вышел, а окно — нет, отдаётся
+//!   вместо ошибки приложения ([`Cache::fallback`]).
+//! - **`Vary: Accept-Encoding`** — у адреса, который так ответил, ключ
+//!   дополняется набором сжатий клиента ([`Cache::variant`]); у остальных
+//!   адресов ответ один на всех.
+//! - **Программы** — у каждого адреса есть владелец ([`Key::owner`]).
+//!   Инвалидация от программы трогает только её ответы, эпоху и пометки
+//!   «мимо кэша»; доля бюджета (`frames / owners`) закреплена за каждой:
+//!   чужая запись вытесняет её ответы, только пока она занимает больше.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod directives;
+pub mod sketch;
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+pub use directives::Freshness;
+use sketch::Sketch;
+
+/// Ключ кэша: `Host` и цель запроса (путь с запросом).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    hash: u64,
+    /// `host` `\0` `target`.
+    bytes: Vec<u8>,
+    path: usize,
+    owner: u16,
+    /// Набор сжатий клиента ([`directives::accepted`]), если ответ от него
+    /// зависит.
+    encodings: Option<u8>,
+}
+
+impl Key {
+    /// `seed` — случайное число ядра: хеш не предсказать снаружи. `owner` —
+    /// чей ответ (порт программы).
+    pub fn new(seed: u64, owner: u16, host: &[u8], target: &[u8]) -> Self {
+        let mut bytes = Vec::with_capacity(host.len() + 1 + target.len());
+        // Регистр имени хоста не важен (RFC 9110, 4.2.3).
+        bytes.extend(host.iter().map(u8::to_ascii_lowercase));
+        bytes.push(0);
+        bytes.extend_from_slice(target);
+        let mut h = seed ^ 0xCBF2_9CE4_8422_2325;
+        for &b in &bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        // splitmix64: перемешать старшие биты (по ним индексы sketch).
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        Self {
+            hash: h,
+            bytes,
+            path: host.len() + 1,
+            owner,
+            encodings: None,
+        }
+    }
+
+    /// Ключ того же адреса для клиентов с набором сжатий `accepted`.
+    pub fn with_encodings(&self, accepted: u8) -> Self {
+        // Хеш адреса уже случаен; умножение на нечётное разводит наборы.
+        let odd = 2 * u64::from(accepted) + 3;
+        Self {
+            hash: self.hash.rotate_left(17).wrapping_mul(odd),
+            encodings: Some(accepted),
+            ..self.clone()
+        }
+    }
+
+    pub fn encodings(&self) -> Option<u8> {
+        self.encodings
+    }
+
+    /// Программа, которой принадлежит ответ.
+    pub fn owner(&self) -> u16 {
+        self.owner
+    }
+
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    /// Цель запроса (путь).
+    pub fn path(&self) -> &[u8] {
+        &self.bytes[self.path..]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    /// Бюджет, кадров по 4 КиБ.
+    pub frames: usize,
+    /// Наибольшая запись, кадров.
+    pub max_object_frames: usize,
+    /// Сколько адрес с некэшируемым ответом идёт мимо кэша, мкс.
+    pub pass_us: u64,
+    /// Сколько программ делят бюджет.
+    pub owners: usize,
+}
+
+struct Entry<V> {
+    key: Key,
+    frames: usize,
+    stored_us: u64,
+    /// Возраст при сохранении ([`Freshness::age_s`]).
+    age_s: u32,
+    fresh_until_us: u64,
+    stale_until_us: u64,
+    /// До какого времени ответ годится вместо ошибки.
+    error_until_us: u64,
+    strict: bool,
+    referenced: bool,
+    value: V,
+}
+
+impl<V> Entry<V> {
+    fn age_at(&self, now_us: u64) -> u32 {
+        u32::try_from(now_us.saturating_sub(self.stored_us) / 1_000_000)
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.age_s)
+    }
+}
+
+/// Право записать ответ по адресу: у ведущего промаха или у обновления
+/// устаревшего ответа. Отдаётся обратно в [`Cache::finish`] — тогда
+/// ждущие ([`Lookup::Wait`]) смотрят в кэш снова.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Fill {
+    hash: u64,
+    id: u64,
+    epoch: u64,
+    owner: u16,
+}
+
+impl Fill {
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+}
+
+/// Итог поиска.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup<V> {
+    /// Свежий ответ.
+    Hit { value: V, age_s: u32 },
+    /// Устаревший в окне `stale-while-revalidate`; `refresh` — право
+    /// обновить (если обновление по адресу ещё не идёт).
+    Stale {
+        value: V,
+        age_s: u32,
+        refresh: Option<Fill>,
+    },
+    /// Промах, этот запрос — ведущий: идёт к приложению и сохраняет ответ.
+    Miss(Fill),
+    /// Промах, к приложению уже идёт ведущий: ждать его.
+    Wait,
+    /// Адрес недавно отдал некэшируемый ответ: к приложению без ожидания.
+    Pass,
+}
+
+/// Итог записи.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Insert<V> {
+    /// Сохранён; `evicted` — вытесненные значения (освободить память).
+    Stored { evicted: Vec<V> },
+    /// Не допущен TinyLFU: жертвы встречаются чаще.
+    Rejected { value: V, evicted: Vec<V> },
+    /// Больше предела записи или всего бюджета.
+    TooLarge(V),
+    /// Была инвалидация после начала запроса к приложению.
+    Outdated(V),
+}
+
+/// Путь для сверки инвалидации: `%XX` раскрыты, `#…` отброшен, повторные
+/// `/` и сегменты `.` убраны, `..` отменяет сегмент перед собой; запрос после `?` — как есть.
+pub fn canonical(target: &[u8]) -> Vec<u8> {
+    let target = target.split(|&b| b == b'#').next().unwrap_or(&[]);
+    let (path, query) = match target.iter().position(|&b| b == b'?') {
+        Some(i) => target.split_at(i),
+        None => (target, &[][..]),
+    };
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        match (
+            path[i],
+            path.get(i + 1).copied().and_then(hex),
+            path.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                decoded.push(h << 4 | l);
+                i += 3;
+            }
+            (b, ..) => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    let trailing = [&b"/"[..], b"/.", b"/.."].iter().any(|end| decoded.ends_with(end));
+    let mut out = Vec::with_capacity(target.len());
+    for seg in decoded.split(|&b| b == b'/') {
+        if seg == b".." {
+            out.truncate(out.iter().rposition(|&b| b == b'/').unwrap_or(0));
+        } else if !matches!(seg, b"" | b".") {
+            out.push(b'/');
+            out.extend_from_slice(seg);
+        }
+    }
+    if trailing || out.is_empty() {
+        out.push(b'/');
+    }
+    out.extend_from_slice(query);
+    out
+}
+
+/// Что инвалидировать.
+#[derive(Debug, Clone, Copy)]
+pub enum Purge<'a> {
+    /// Ровно этот путь (с запросом), на любом `Host`.
+    Path(&'a [u8]),
+    /// Пути с этим началом.
+    Prefix(&'a [u8]),
+    All,
+}
+
+pub struct Cache<V> {
+    cfg: Config,
+    slots: Vec<Option<Entry<V>>>,
+    free: Vec<usize>,
+    index: BTreeMap<u64, usize>,
+    hand: usize,
+    used: usize,
+    sketch: Sketch,
+    /// Начатые запросы к приложению: адрес, номер, чей.
+    fills: Vec<(u64, u64, u16)>,
+    next_fill: u64,
+    /// Адреса мимо кэша: до какого времени и чьи.
+    pass: BTreeMap<u64, (u64, u16)>,
+    /// Адреса, чей ответ зависит от `Accept-Encoding`.
+    varies: BTreeSet<u64>,
+    /// Занято кадров и эпоха инвалидаций по владельцам.
+    owners: BTreeMap<u16, Owner>,
+}
+
+#[derive(Default)]
+struct Owner {
+    used: usize,
+    entries: usize,
+    epoch: u64,
+}
+
+impl<V: Clone> Cache<V> {
+    pub fn new(cfg: Config) -> Self {
+        let cfg = Config {
+            max_object_frames: cfg.max_object_frames.clamp(1, cfg.frames.max(1)),
+            owners: cfg.owners.max(1),
+            ..cfg
+        };
+        Self {
+            cfg,
+            slots: Vec::new(),
+            free: Vec::new(),
+            index: BTreeMap::new(),
+            hand: 0,
+            used: 0,
+            sketch: Sketch::new(cfg.frames),
+            fills: Vec::new(),
+            next_fill: 0,
+            pass: BTreeMap::new(),
+            varies: BTreeSet::new(),
+            owners: BTreeMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> Config {
+        self.cfg
+    }
+
+    /// Записей в кэше.
+    pub fn entries(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Занято кадров.
+    pub fn frames(&self) -> usize {
+        self.used
+    }
+
+    /// Записей и кадров у программы `owner`.
+    pub fn owned(&self, owner: u16) -> (usize, usize) {
+        self.owners
+            .get(&owner)
+            .map_or((0, 0), |o| (o.entries, o.used))
+    }
+
+    fn used_by(&self, owner: u16) -> usize {
+        self.owned(owner).1
+    }
+
+    /// Доля бюджета, которую чужие записи у программы не отнимают.
+    pub fn share(&self) -> usize {
+        self.cfg.frames / self.cfg.owners
+    }
+
+    fn epoch(&self, owner: u16) -> u64 {
+        self.owners.get(&owner).map_or(0, |o| o.epoch)
+    }
+
+    /// Идёт ли запрос к приложению по этому адресу.
+    pub fn filling(&self, key: &Key) -> bool {
+        self.fills.iter().any(|f| f.0 == key.hash)
+    }
+
+    fn fill(&mut self, key: &Key) -> Fill {
+        self.next_fill += 1;
+        self.fills.push((key.hash, self.next_fill, key.owner));
+        Fill {
+            hash: key.hash,
+            id: self.next_fill,
+            epoch: self.epoch(key.owner),
+            owner: key.owner,
+        }
+    }
+
+    fn find(&self, key: &Key) -> Option<usize> {
+        let &i = self.index.get(&key.hash)?;
+        self.slots[i].as_ref().filter(|e| e.key == *key).map(|_| i)
+    }
+
+    fn remove(&mut self, i: usize) -> V {
+        let e = self.slots[i].take().expect("live slot");
+        self.index.remove(&e.key.hash);
+        self.used -= e.frames;
+        if let Some(o) = self.owners.get_mut(&e.key.owner) {
+            o.used -= e.frames;
+            o.entries -= 1;
+        }
+        self.free.push(i);
+        e.value
+    }
+
+    /// Ищет ответ по ключу и отмечает обращение (частота для допуска).
+    pub fn lookup(&mut self, key: &Key, now_us: u64) -> Lookup<V> {
+        self.sketch.increment(key.hash);
+        if let Some(i) = self.find(key) {
+            let e = self.slots[i].as_mut().expect("live slot");
+            let age_s = e.age_at(now_us);
+            if now_us < e.fresh_until_us {
+                e.referenced = true;
+                return Lookup::Hit {
+                    value: e.value.clone(),
+                    age_s,
+                };
+            }
+            if now_us < e.stale_until_us {
+                e.referenced = true;
+                let value = e.value.clone();
+                let refresh = if self.filling(key) {
+                    None
+                } else {
+                    Some(self.fill(key))
+                };
+                return Lookup::Stale {
+                    value,
+                    age_s,
+                    refresh,
+                };
+            }
+        }
+        // Адрес с некэшируемым ответом не ждёт ведущего. Пометка снимается
+        // только сохранением ответа: после её срока один запрос идёт к
+        // приложению ведущим (проверка, не стал ли ответ кэшируемым), а
+        // одновременные с ним — мимо кэша.
+        let pass = self.pass.get(&key.hash).copied();
+        if self.filling(key) {
+            return if pass.is_some() {
+                Lookup::Pass
+            } else {
+                Lookup::Wait
+            };
+        }
+        if pass.is_some_and(|(until, _)| now_us < until) {
+            return Lookup::Pass;
+        }
+        Lookup::Miss(self.fill(key))
+    }
+
+    /// Ключ, по которому искать и хранить ответ клиенту с набором сжатий
+    /// `accepted`: сам `address` или его вариант.
+    pub fn variant(&self, address: &Key, accepted: u8) -> Key {
+        if self.varies.contains(&address.hash) {
+            address.with_encodings(accepted)
+        } else {
+            address.clone()
+        }
+    }
+
+    /// Ответ по `address` зависит от `Accept-Encoding`: право `fill`
+    /// переходит к варианту для набора `accepted`, его ключ — в ответе.
+    /// Ждущих по `address` надо разбудить: их вариант может быть другим.
+    pub fn split(&mut self, fill: &mut Fill, address: &Key, accepted: u8) -> Key {
+        if self.varies.len() >= self.cfg.frames.max(64) {
+            self.varies.pop_first();
+        }
+        self.varies.insert(address.hash);
+        let key = address.with_encodings(accepted);
+        for f in self.fills.iter_mut().filter(|f| f.1 == fill.id) {
+            f.0 = key.hash;
+        }
+        fill.hash = key.hash;
+        key
+    }
+
+    /// Ответ, который можно отдать вместо ошибки приложения
+    /// (`stale-if-error`), и его возраст.
+    pub fn fallback(&self, key: &Key, now_us: u64) -> Option<(V, u32)> {
+        let e = self.slots[self.find(key)?].as_ref()?;
+        (now_us < e.error_until_us).then(|| (e.value.clone(), e.age_at(now_us)))
+    }
+
+    /// Ответ, который ещё можно отдать, — без права записи и без отметки об
+    /// обращении: `HEAD` по адресу `GET`. `true` — устаревший.
+    pub fn peek(&self, key: &Key, now_us: u64) -> Option<(V, u32, bool)> {
+        let e = self.slots[self.find(key)?].as_ref()?;
+        (now_us < e.stale_until_us)
+            .then(|| (e.value.clone(), e.age_at(now_us), now_us >= e.fresh_until_us))
+    }
+
+    /// Возвращает право записи: ждущие по адресу смотрят в кэш снова.
+    pub fn finish(&mut self, fill: Fill) {
+        self.fills.retain(|f| f.1 != fill.id);
+    }
+
+    /// Ответ по адресу хранить нельзя: на `pass_us` — мимо кэша.
+    pub fn pass(&mut self, fill: &Fill, now_us: u64) {
+        let limit = self.cfg.frames.max(64);
+        if self.pass.len() >= limit {
+            self.pass.retain(|_, &mut (until, _)| until > now_us);
+            if self.pass.len() >= limit {
+                let first = *self.pass.keys().next().expect("non-empty");
+                self.pass.remove(&first);
+            }
+        }
+        self.pass
+            .insert(fill.hash, (now_us + self.cfg.pass_us, fill.owner));
+    }
+
+    /// Сохраняет ответ, полученный по праву `fill`. Значение, которое не
+    /// сохранено, возвращается (освободить память). Не допущенный ответ
+    /// ([`Insert::Rejected`]) прежний по тому же адресу не трогает: тот ещё
+    /// может отдаваться в своём окне `stale-while-revalidate`.
+    pub fn insert(
+        &mut self,
+        fill: &Fill,
+        key: &Key,
+        value: V,
+        frames: usize,
+        fresh: Freshness,
+        now_us: u64,
+    ) -> Insert<V> {
+        let frames = frames.max(1);
+        if frames > self.cfg.max_object_frames {
+            return Insert::TooLarge(value);
+        }
+        if fill.epoch != self.epoch(key.owner) || fill.hash != key.hash {
+            return Insert::Outdated(value);
+        }
+        self.pass.remove(&key.hash);
+        let mut evicted = Vec::new();
+        // Прежний ответ по адресу (или чужой с тем же хешем) заменяется:
+        // его место — новому, но освобождается оно после допуска.
+        let old = self.index.get(&key.hash).copied();
+        let Some(victims) = self.victims(key, frames, old, now_us) else {
+            return Insert::Rejected { value, evicted };
+        };
+        for i in old.into_iter().chain(victims) {
+            evicted.push(self.remove(i));
+        }
+        let fresh_until_us = now_us + u64::from(fresh.ttl_s) * 1_000_000;
+        let stale_until_us = fresh_until_us + u64::from(fresh.swr_s) * 1_000_000;
+        let entry = Entry {
+            key: key.clone(),
+            frames,
+            stored_us: now_us,
+            age_s: fresh.age_s,
+            fresh_until_us,
+            stale_until_us,
+            error_until_us: stale_until_us
+                .max(fresh_until_us + u64::from(fresh.sie_s) * 1_000_000),
+            strict: fresh.strict,
+            referenced: false,
+            value,
+        };
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.slots[i] = Some(entry);
+                i
+            }
+            None => {
+                self.slots.push(Some(entry));
+                self.slots.len() - 1
+            }
+        };
+        self.index.insert(key.hash, i);
+        self.used += frames;
+        let o = self.owners.entry(key.owner).or_default();
+        o.used += frames;
+        o.entries += 1;
+        Insert::Stored { evicted }
+    }
+
+    /// Жертвы CLOCK, освобождающие место под `frames` кадров, если новая
+    /// запись встречается чаще каждой из них (истёкшие — без сравнения).
+    /// `old` — запись, которую новая заменит: её место уже считается
+    /// свободным, в список она не входит.
+    ///
+    /// Чужая программа теряет записи, только пока занимает больше своей доли
+    /// ([`Cache::share`]). Программе, которая до своей доли ещё не дошла,
+    /// такие записи уступают без сравнения частот: иначе сосед с частыми
+    /// адресами не пускал бы её в кэш вовсе.
+    fn victims(
+        &mut self,
+        key: &Key,
+        frames: usize,
+        old: Option<usize>,
+        now_us: u64,
+    ) -> Option<Vec<usize>> {
+        let candidate = self.sketch.frequency(key.hash);
+        let share = self.share();
+        let mut victims: Vec<usize> = Vec::new();
+        let mut freed = old
+            .and_then(|i| self.slots[i].as_ref())
+            .map_or(0, |e| e.frames);
+        let entitled =
+            self.used_by(key.owner) - freed.min(self.used_by(key.owner)) + frames <= share;
+        // Сколько уже отнято у чужих программ.
+        let mut taken: BTreeMap<u16, usize> = BTreeMap::new();
+        let n = self.slots.len();
+        // Два оборота: на первом снимаются биты обращения.
+        for _ in 0..2 * n + 1 {
+            if self.used - freed + frames <= self.cfg.frames {
+                return Some(victims);
+            }
+            if n == 0 {
+                break;
+            }
+            let i = self.hand;
+            self.hand = (self.hand + 1) % n;
+            if old == Some(i) || victims.contains(&i) {
+                continue;
+            }
+            let Some((owner, size, stale)) = self.slots[i]
+                .as_ref()
+                .map(|e| (e.key.owner, e.frames, e.stale_until_us <= now_us))
+            else {
+                continue;
+            };
+            let foreign = owner != key.owner;
+            if stale {
+                victims.push(i);
+                freed += size;
+                *taken.entry(owner).or_default() += size;
+                continue;
+            }
+            let left = self.used_by(owner) - taken.get(&owner).copied().unwrap_or(0);
+            if foreign && left <= share {
+                continue;
+            }
+            let Some(e) = self.slots[i].as_mut() else {
+                continue;
+            };
+            if e.referenced {
+                e.referenced = false;
+                continue;
+            }
+            if !(foreign && entitled) && self.sketch.frequency(e.key.hash) >= candidate {
+                return None;
+            }
+            victims.push(i);
+            freed += size;
+            *taken.entry(owner).or_default() += size;
+        }
+        (self.used - freed + frames <= self.cfg.frames).then_some(victims)
+    }
+
+    /// Инвалидация; возвращает удалённые значения. `owner` — только ответы
+    /// этой программы: её эпоха и её пометки «мимо кэша»; `None` — все.
+    pub fn purge(&mut self, what: Purge<'_>, owner: Option<u16>) -> Vec<V> {
+        let hit = self.invalidate(what, owner);
+        hit.into_iter().map(|i| self.remove(i)).collect()
+    }
+
+    /// Мягкая инвалидация: ответы остаются, но уже устарели — следующий
+    /// запрос обновит ответ, и до `window_us` прежний отдаётся остальным. Чего
+    /// отдавать устаревшим нельзя (`must-revalidate`) или и так не отдать —
+    /// удаляется. Возвращает число ответов и удалённые значения.
+    pub fn purge_soft(
+        &mut self,
+        what: Purge<'_>,
+        owner: Option<u16>,
+        now_us: u64,
+        window_us: u64,
+    ) -> (usize, Vec<V>) {
+        let hit = self.invalidate(what, owner);
+        let n = hit.len();
+        let mut gone = Vec::new();
+        for i in hit {
+            let Some(e) = self.slots[i].as_mut() else {
+                continue;
+            };
+            // Уже устаревшему окно не продлевается: повторный сброс не держал
+            // бы старый ответ вечно.
+            if e.strict || e.stale_until_us <= now_us {
+                gone.push(self.remove(i));
+            } else if now_us < e.fresh_until_us {
+                e.fresh_until_us = now_us;
+                e.stale_until_us = now_us + window_us;
+                e.error_until_us = e.error_until_us.max(e.stale_until_us);
+            }
+        }
+        (n, gone)
+    }
+
+    /// Сдвигает эпоху и находит записи под `what`.
+    fn invalidate(&mut self, what: Purge<'_>, owner: Option<u16>) -> Vec<usize> {
+        match owner {
+            Some(o) => {
+                self.owners.entry(o).or_default().epoch += 1;
+                self.pass.retain(|_, &mut (_, of)| of != o);
+            }
+            None => {
+                // И у тех, чьи первые ответы ещё в пути: записи о них нет, а
+                // право записать уже выдано.
+                let filling = self.fills.iter().map(|f| f.2);
+                for o in filling {
+                    self.owners.entry(o).or_default();
+                }
+                self.owners.values_mut().for_each(|o| o.epoch += 1);
+                self.pass.clear();
+            }
+        }
+        // Сверка — по каноническому виду: ключ — путь клиента как есть, и
+        // `//item/1`, `/./item/1`, `/%69tem/1` иначе пережили бы `purge
+        // /item/1` (аудит 2026-12-16, M8). Лишнее совпадение безопасно —
+        // запись просто запросится заново.
+        let want = match what {
+            Purge::Path(p) | Purge::Prefix(p) => canonical(p),
+            Purge::All => Vec::new(),
+        };
+        let matches = |k: &Key| match what {
+            Purge::Path(_) => canonical(k.path()) == want,
+            Purge::Prefix(_) => canonical(k.path()).starts_with(&want),
+            Purge::All => true,
+        };
+        let matches = |k: &Key| owner.is_none_or(|o| k.owner == o) && matches(k);
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.as_ref().is_some_and(|e| matches(&e.key)))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Удаляет записи, которые больше никому не отдать.
+    pub fn sweep(&mut self, now_us: u64) -> Vec<V> {
+        let old: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.as_ref().is_some_and(|e| e.error_until_us <= now_us))
+            .map(|(i, _)| i)
+            .collect();
+        old.into_iter().map(|i| self.remove(i)).collect()
+    }
+
+    /// Проверка внутренней согласованности (тесты).
+    pub fn check(&self) -> Result<(), &'static str> {
+        let live: usize = self.slots.iter().flatten().map(|e| e.frames).sum();
+        if live != self.used {
+            return Err("used frames mismatch");
+        }
+        if self.used > self.cfg.frames {
+            return Err("over budget");
+        }
+        for (&owner, o) in &self.owners {
+            let own = || self.slots.iter().flatten().filter(|e| e.key.owner == owner);
+            if o.used != own().map(|e| e.frames).sum::<usize>() || o.entries != own().count() {
+                return Err("owner account mismatch");
+            }
+        }
+        if self.slots.iter().flatten().count() != self.index.len() {
+            return Err("index size mismatch");
+        }
+        for (&h, &i) in &self.index {
+            if self.slots[i].as_ref().is_none_or(|e| e.key.hash != h) {
+                return Err("index points to a wrong slot");
+            }
+        }
+        Ok(())
+    }
+}

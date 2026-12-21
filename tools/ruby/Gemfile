@@ -1,0 +1,23 @@
+# Приложение Rails для трассы Ruby (tools/ruby/app.sh): состав, который даёт
+# `rails new` 8.1, без thruster, kamal и средств разработки. Версии выложены не
+# позже чем за 14 дней до закрепления; полный список с суммами — Gemfile.lock.
+source "https://rubygems.org"
+
+gem "rails", "8.1.4.1"
+gem "puma", "8.1.4"
+gem "sqlite3", "2.10.2"
+gem "bootsnap", "1.26.2", require: false
+gem "propshaft"
+gem "importmap-rails"
+gem "turbo-rails"
+gem "stimulus-rails"
+gem "jbuilder"
+gem "bcrypt"
+gem "solid_cache"
+gem "solid_queue"
+gem "solid_cable"
+
+# Зависимости, у которых последняя версия моложе 14 дней (21 декабря 2026).
+{ "action_text-trix" => "2.1.20", "bigdecimal" => "4.1.3", "crass" => "1.0.9", "date" => "3.6.0", "drb" => "2.2.3",
+  "erb" => "6.0.7", "io-console" => "0.9.5", "json" => "3.2.0", "msgpack" => "1.8.7", "net-imap" => "0.6.8",
+  "prism" => "2.1.0", "rbs" => "4.2.0", "reline" => "0.7.0", "uri" => "1.1.2" }.each { |name, version| gem name, version, require: false }

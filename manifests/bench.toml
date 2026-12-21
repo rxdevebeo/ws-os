@@ -1,0 +1,21 @@
+# Стенд сравнения с Ubuntu + nginx (этап 11а, tools/hetzner-bench.sh): те же
+# приложения и то же число экземпляров, что у Linux (bench-load@ и
+# bench-shop@ за nginx). Лимиты на адрес — наибольшие: генератор один на
+# сценарий (много клиентов — с нескольких генераторов, по 64 с каждого).
+# Кэш ответов — для /asset/N (статика; у nginx — файлы с диска).
+gateway_rate_per_ip = 1000000
+gateway_burst_per_ip = 2000000
+gateway_conns_per_ip = 64
+cache_mib = 64
+
+[program.load]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+instances = 6
+
+[program.shop]
+command = ["/bin/bun", "/app/shop.js"]
+profile = "bun"
+port = 4000
+instances = 6

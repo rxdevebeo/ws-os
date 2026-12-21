@@ -1,0 +1,8 @@
+# Манифест проверки keep-alive (tools/test-keepalive.sh): программа ходит к
+# собеседнику стенда tools/netlab.py.
+
+[program.app]
+command = ["/bin/bun", "/app/keepalive.js"]
+profile = "bun"
+port = 3000
+outbound = ["198.51.100.200:5432"]

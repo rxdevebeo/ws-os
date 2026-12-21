@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Этап 11 в QEMU: программы на нескольких ядрах (userland/src/bin/smp.rs).
+#   - SMP=4: ядро поднимает остальные ядра (INIT/SIPI), программа видит 4 CPU
+#     в sched_getaffinity и /sys/devices/system/cpu/online;
+#   - сброс TLB: читатель на другом ядре не видит старую страницу после
+#     mmap MAP_FIXED (счётчик ap_evictions растёт);
+#   - два счётчика вдвоём идут параллельно: их время процессора на отрезок
+#     от общего старта до последнего конца — не меньше 1,4 (по очереди было
+#     бы 1); XMM каждого потока цел после переходов между ядрами; futex между
+#     ядрами;
+#   - SMP=1: всё то же на одном ядре (cpus 1, ap_runs 0).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source tools/env.sh
+cargo build -q -p wsos-userland --target x86_64-unknown-none --release --target-dir "$WSOS_TARGET_DIR"
+bin=$WSOS_TARGET_DIR/x86_64-unknown-none/release
+source tools/qemu-server.sh
+export FEATURES=user-init WSOS_USER_INIT=$bin/smp WSOS_USER_INIT_NAME=smp
+
+# run <ядер> — запуск, проверки программы; выводит строку итога.
+run() {
+    export SMP=$1
+    start_server "smp-$1"
+    for ((i = 0; i < 300; i++)); do
+        grep -q "smp\[[0-9]*\]: exited" "$log" && break
+        sleep 1
+    done
+    grep -q "smp\[[0-9]*\]: FAIL" "$log" && fail "$(grep -a 'smp\[[0-9]*\]: FAIL' "$log")"
+    grep -q "smp\[[0-9]*\]: exited with code 0" "$log" || fail "программа не завершилась: $(grep -a 'smp\[' "$log" | tail -3)"
+    grep -q "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
+    value() { grep -a -o "smp\[[0-9]*\]: $1 [0-9]*" "$log" | awk '{ print $NF }'; }
+    cpus=$(value cpus) one=$(value "one us") two=$(value "two us") par=$(value "parallel x100")
+    [[ $cpus == "$1" ]] || fail "программа видит $cpus CPU вместо $1"
+    curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после программы"
+    ap_runs=$(metric ap_runs) evictions=$(metric ap_evictions)
+    kill $qemu; wait $qemu 2>/dev/null || true
+}
+
+run 4
+((ap_runs > 0)) || fail "ap_runs=0: потоки не уходили на другие ядра"
+((evictions > 0)) || fail "ap_evictions=0: читатель не выводился из программы при подмене страницы"
+# Степень параллельности, а не «двое против одного»: скорость эмуляции
+# (TCG) плавает между запусками и внутри одного, и сравнение времени двух
+# прогонов падало и без вины ядра.
+((par >= 140)) || fail "два потока: параллельность $((par / 100)).$((par % 100 / 10)) (двое ${two} мкс, один ${one} мкс)"
+echo "ok   smp 4: $(grep -a -o 'smp: [0-9]* CPUs.*' "$log" | head -1); TLB: 300 подмен без устаревших записей (выводов из программы $evictions); счётчик: один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)); заходов на других ядрах $ap_runs; futex между ядрами"
+
+run 1
+((ap_runs == 0)) || fail "ap_runs=$ap_runs на одном ядре"
+echo "ok   smp 1: те же проверки на одном ядре (один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)))"

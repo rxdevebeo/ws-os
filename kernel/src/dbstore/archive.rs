@@ -1,0 +1,503 @@
+//! Выгрузка и загрузка `/db` с консоли (`db export`, `db import`).
+//!
+//! Выгрузка — один момент времени, как после сбоя питания: контрольная точка
+//! закрепляется в хранилище ([`wsos_store::Store::pin`]), и её читают, пока
+//! программы пишут дальше. Если им не хватает места, уступает выгрузка.
+//!
+//! Загрузка складывает файлы в скрытый каталог [`NEW`], а потом, остановив
+//! программы, меняет области целиком одной фиксацией и перезагружает машину.
+
+use super::{
+    Change, ENOSPC, Node, PAGE, Scope, State, area_of, attempt, commit, fetch, frame, io, mkdir,
+    mounted, on_store, open, pages, unseal, walk, with,
+};
+use crate::blk::{Frame, Op};
+use crate::sync::IrqMutex;
+use crate::volume::archive::Sink;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+use wsos_store::{Error, Frozen, Kind, Need, Store};
+use wsos_tar as tar;
+
+/// Куда складывается загрузка до подмены. Область с таким именем не создать.
+pub(super) const NEW: &str = "#new";
+/// Страниц за одно чтение выгрузки.
+const READ: u64 = 128;
+
+type Failure = (bool, String);
+
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Имя в закреплённом состоянии; `None` — каталог.
+struct Item {
+    path: String,
+    file: Option<Frozen>,
+}
+
+enum Pin {
+    Idle,
+    /// Следующей полной фиксации — закрепить своё состояние.
+    Wanted,
+    Ready(Vec<Item>),
+    /// Состояние читает выгрузка.
+    Held,
+    /// Отпущено: программам не хватило места.
+    Lost,
+}
+
+static PIN: IrqMutex<Pin> = IrqMutex::new("db pin", Pin::Idle);
+
+/// Ждёт ли выгрузка контрольной точки.
+pub(super) fn wanted() -> bool {
+    matches!(*PIN.lock(), Pin::Wanted)
+}
+
+/// Контрольная точка на диске: закрепляет её.
+pub(super) fn pin(s: &mut Store) {
+    if s.pin().is_err() {
+        return;
+    }
+    let Ok(list) = items(s) else {
+        s.unpin();
+        return;
+    };
+    let mut p = PIN.lock();
+    if matches!(*p, Pin::Wanted) {
+        *p = Pin::Ready(list);
+    } else {
+        drop(p);
+        s.unpin();
+    }
+}
+
+fn items(s: &Store) -> Result<Vec<Item>, Error> {
+    let mut out = Vec::new();
+    for (path, id, row) in walk(s)? {
+        let file = match row.kind {
+            Kind::File => Some(s.freeze(id)?),
+            _ => None,
+        };
+        out.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        out.push(Item { path, file });
+    }
+    Ok(out)
+}
+
+/// Отпускает закреплённое; `true` — оно было. `lost` — раньше, чем выгрузка
+/// кончилась: нужно место.
+pub(super) async fn release(lost: bool) -> bool {
+    let was = {
+        let mut p = PIN.lock();
+        let next = match *p {
+            Pin::Idle => Pin::Idle,
+            _ if lost => Pin::Lost,
+            _ => Pin::Idle,
+        };
+        core::mem::replace(&mut *p, next)
+    };
+    if !matches!(was, Pin::Ready(_) | Pin::Held) {
+        return false;
+    }
+    let free = on_store(|s| {
+        s.unpin();
+        s.free()
+    })
+    .await;
+    if let Ok(free) = free {
+        let _ = with(|s| s.free = free);
+    }
+    if lost {
+        crate::metrics::DB_EXPORTS_CUT.inc();
+        log!(
+            "db",
+            "WARNING: programs need the space of the snapshot being exported: the export is cut short"
+        );
+    }
+    true
+}
+
+/// Одна выгрузка или загрузка за раз; убирает за собой и при обрыве сеанса.
+struct Turn {
+    import: bool,
+}
+
+impl Turn {
+    fn take(import: bool) -> Result<Self, String> {
+        if !mounted() {
+            return Err(String::from("the database store is not mounted"));
+        }
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return Err(String::from("another export or import of /db is running"));
+        }
+        Ok(Self { import })
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.import {
+            let _ = with(State::drop_new);
+            BUSY.store(false, Ordering::Release);
+        } else {
+            crate::executor::spawn(async {
+                release(false).await;
+                BUSY.store(false, Ordering::Release);
+            });
+        }
+    }
+}
+
+// --- Выгрузка -------------------------------------------------------------------
+
+async fn freeze() -> Result<Vec<Item>, String> {
+    *PIN.lock() = Pin::Wanted;
+    // Закрепление может сорваться, если в этот миг рос диск.
+    for _ in 0..5 {
+        commit(Scope::All)
+            .await
+            .map_err(|e| format!("commit failed (error {e})"))?;
+        let mut p = PIN.lock();
+        match core::mem::replace(&mut *p, Pin::Wanted) {
+            Pin::Ready(list) => {
+                *p = Pin::Held;
+                return Ok(list);
+            }
+            Pin::Lost => break,
+            _ => {}
+        }
+    }
+    Err(String::from(
+        "cannot take a snapshot: no space, or the disk is being grown",
+    ))
+}
+
+/// Страницы `first..end` закреплённого файла; `None` — нули.
+async fn read(f: &Frozen, first: u64, end: u64) -> Result<Vec<Option<Frame>>, Error> {
+    let list: Vec<u32> = (first as u32..end as u32).collect();
+    fetch(Need::Frozen(f, &list)).await?;
+    let places = attempt(|s, gate| {
+        let at = list.iter().map(|&p| s.locate_frozen(gate, f, p));
+        at.collect::<Result<Vec<_>, _>>()
+    })
+    .await?;
+    let mut items = Vec::with_capacity(places.len());
+    for p in places.iter().flatten() {
+        items.push((p.block(), frame().map_err(|_| Error::NoMemory)?));
+    }
+    io(Op::Read, &mut items).await?;
+    unseal(&places, &mut items).await?;
+    let mut data = items.into_iter().map(|(_, f)| f);
+    let mut out = Vec::with_capacity(places.len());
+    for p in places {
+        out.push(match p {
+            None => None,
+            Some(_) => Some(data.next().ok_or(Error::Io)?),
+        });
+    }
+    Ok(out)
+}
+
+/// Архив tar всех областей или одной.
+pub async fn export(area: Option<&str>, out: &mut impl Sink) -> Result<(), Failure> {
+    let gone = |()| (true, String::from("the receiver is gone"));
+    let _turn = Turn::take(false).map_err(|e| (false, e))?;
+    if let Some(a) = area
+        && !with(|s| s.areas.contains_key(a)).unwrap_or(false)
+    {
+        return Err((false, format!("no area {}", a.escape_debug())));
+    }
+    let mut names = freeze().await.map_err(|e| (false, e))?;
+    names.retain(|n| {
+        let own = area_of(&n.path);
+        !own.starts_with('#') && area.is_none_or(|a| a == own)
+    });
+    // Каталог — раньше своего содержимого.
+    names.sort_by(|a, b| a.path.cmp(&b.path));
+    let mtime = crate::fs::now_ns().div_euclid(1_000_000_000).max(0) as u64;
+    let zero = crate::storage::empty_block();
+    let (mut files, mut bytes, mut head) = (0u64, 0u64, Vec::new());
+    for n in names {
+        let (mode, kind) = match &n.file {
+            Some(f) => (0o644, tar::Kind::File(f.row.len)),
+            None => (0o755, tar::Kind::Dir),
+        };
+        let entry = tar::Entry {
+            path: n.path,
+            mode,
+            mtime,
+            kind,
+        };
+        head.clear();
+        tar::header(&mut head, &entry);
+        out.send(&head).await.map_err(gone)?;
+        let Some(f) = n.file else {
+            continue;
+        };
+        let total = pages(f.row.len);
+        for first in (0..total).step_by(READ as usize) {
+            let got = read(&f, first, (first + READ).min(total)).await;
+            let got = got.map_err(|e| {
+                let why = if matches!(*PIN.lock(), Pin::Lost) {
+                    String::from("programs needed the space of the snapshot")
+                } else {
+                    format!("{}: {e:?}", entry.path)
+                };
+                (true, why)
+            })?;
+            for (k, page) in got.iter().enumerate() {
+                let left = f.row.len - (first + k as u64) * PAGE;
+                let data = page.as_ref().map_or(&*zero, |p| p.data());
+                let part = &data[..left.min(PAGE) as usize];
+                out.send(part).await.map_err(gone)?;
+            }
+        }
+        out.send(&tar::END[..tar::padding(f.row.len)])
+            .await
+            .map_err(gone)?;
+        files += 1;
+        bytes += f.row.len;
+    }
+    out.send(&tar::END).await.map_err(gone)?;
+    if area.is_none() {
+        crate::metrics::DB_EXPORT_TIME.set(mtime);
+    }
+    let what = format!("export: {files} files, {} KiB", bytes / 1024);
+    log!("db", "{what}");
+    crate::audit::record("db", &what);
+    Ok(())
+}
+
+// --- Загрузка -------------------------------------------------------------------
+
+impl State {
+    /// Имена внутри каталога, вложенные — раньше своего каталога.
+    fn inside(&self, dir: &str) -> Vec<(String, Node)> {
+        let prefix = format!("{dir}/");
+        let range = self.names.range(prefix.clone()..);
+        let mut list: Vec<(String, Node)> = range
+            .take_while(|(p, _)| p.starts_with(&prefix))
+            .map(|(p, n)| (p.clone(), *n))
+            .collect();
+        list.reverse();
+        list
+    }
+
+    fn purge(&mut self, dir: &str) -> Result<(), i64> {
+        for (path, node) in self.inside(dir) {
+            match node {
+                Node::File(ino) => self.forget(&path, ino)?,
+                Node::Dir => self.rmdir(&path)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Каталог загрузки.
+    fn make_new(&mut self) {
+        if !self.names.contains_key(NEW) {
+            self.names.insert(NEW.into(), Node::Dir);
+            self.changes.push_back(Change::Mkdir(NEW.into()));
+        }
+        let most = self.capacity();
+        self.areas.entry(NEW.into()).or_default().max_pages = most;
+    }
+
+    /// Убирает каталог загрузки со всем, что в нём осталось.
+    pub(super) fn drop_new(&mut self) {
+        if self.names.contains_key(NEW) && self.purge(NEW).is_ok() {
+            self.names.remove(NEW);
+            self.changes.push_back(Change::Rmdir(NEW.into()));
+            self.areas.remove(NEW);
+        }
+    }
+
+    /// Область программы — из загруженного; прежние файлы удаляются.
+    fn adopt(&mut self, area: &str) -> Result<(), i64> {
+        self.purge(area)?;
+        self.changes.push_back(Change::Rmdir(area.into()));
+        let from = format!("{NEW}/{area}");
+        let (mut names, mut size) = (0, 0);
+        for (path, node) in self.inside(&from) {
+            if let Node::File(ino) = node {
+                let i = self.inode(ino)?;
+                i.area = area.into();
+                size += pages(i.len);
+            }
+            names += 1;
+            self.names.remove(&path);
+            self.names
+                .insert(format!("{area}{}", &path[from.len()..]), node);
+        }
+        self.names.remove(&from);
+        self.changes.push_back(Change::Rename(from, area.into()));
+        let u = self.usage(area)?;
+        (u.names, u.pages) = (names, size);
+        Ok(())
+    }
+
+    /// Поместится ли загруженное в предел своей области.
+    fn allowed(&self, area: &str) -> Result<(), String> {
+        let inside = self.inside(&format!("{NEW}/{area}"));
+        let files = inside.iter().filter_map(|(_, n)| match n {
+            Node::File(ino) => self.inodes.get(ino),
+            Node::Dir => None,
+        });
+        let size: u64 = files.map(|i| pages(i.len)).sum();
+        let most = self.areas.get(area).map_or(0, |u| u.max_pages);
+        if size > most {
+            let mib = |p: u64| (p * PAGE).div_ceil(1 << 20);
+            return Err(format!(
+                "{area}: {} MiB, over its limit of {} MiB (db_mib)",
+                mib(size),
+                mib(most)
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn explain(path: &str, e: i64) -> String {
+    let path = path.escape_debug();
+    match e {
+        ENOSPC => format!("{path}: no space: the old files stay until the new ones are complete"),
+        e => format!("{path}: error {e}"),
+    }
+}
+
+/// Архив [`export`] — на место прежних файлов его областей (`only` — одной из
+/// них). `replace` — они могут быть не пусты. Машина перезагружается.
+pub async fn import(
+    input: &mut impl crate::release::Source,
+    replace: bool,
+    only: Option<&str>,
+) -> Result<String, String> {
+    let turn = Turn::take(true)?;
+    with(State::make_new).map_err(|e| explain("/db", e))?;
+    let mut reader = tar::Reader::new();
+    let mut areas: BTreeSet<String> = BTreeSet::new();
+    let mut current = None;
+    let mut buf = alloc::vec![0u8; 64 * 1024];
+    let (mut files, mut bytes) = (0u64, 0u64);
+    loop {
+        let n = input.chunk(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let mut piece = &buf[..n];
+        loop {
+            match reader
+                .next(&mut piece)
+                .map_err(|e| format!("bad archive: {}", e.0))?
+            {
+                tar::Event::Entry(entry) => {
+                    current = None;
+                    let path = entry.path;
+                    let area = area_of(&path);
+                    if area.is_empty() || only.is_some_and(|o| o != area) {
+                        continue;
+                    }
+                    if !areas.contains(area) {
+                        begin(area, replace)?;
+                        areas.insert(area.into());
+                    }
+                    let place = format!("{NEW}/{path}");
+                    match entry.kind {
+                        tar::Kind::Dir => match mkdir(&place) {
+                            Ok(()) | Err(super::EEXIST) => {}
+                            Err(e) => return Err(explain(&path, e)),
+                        },
+                        tar::Kind::File(_) => {
+                            let h = open(&place, true, true).map_err(|e| explain(&path, e))?;
+                            current = Some((path, h, 0u64));
+                            files += 1;
+                        }
+                        _ => return Err(format!("{}: not a file", path.escape_debug())),
+                    }
+                }
+                tar::Event::Data(data) => {
+                    let Some((path, h, at)) = &mut current else {
+                        continue;
+                    };
+                    let n = h.write(*at, data).await.map_err(|e| explain(path, e))?;
+                    if n != data.len() {
+                        return Err(explain(path, ENOSPC));
+                    }
+                    *at += n as u64;
+                    bytes += n as u64;
+                }
+                tar::Event::More | tar::Event::End => break,
+            }
+        }
+    }
+    drop(current);
+    if !reader.finished() {
+        return Err(String::from("the archive is cut short: nothing is changed"));
+    }
+    if areas.is_empty() {
+        return Err(String::from("no files of programs in the archive"));
+    }
+    with(|s| areas.iter().try_for_each(|a| s.allowed(a))).map_err(|e| explain("/db", e))??;
+    commit(Scope::All).await.map_err(|e| explain("commit", e))?;
+    let what = format!("import: {files} files, {} KiB", bytes / 1024);
+    swap(areas, what, turn).await
+}
+
+/// Первое имя области в архиве.
+fn begin(area: &str, replace: bool) -> Result<(), String> {
+    let name = area.escape_debug();
+    with(|s| {
+        if area == NEW || !s.areas.contains_key(area) {
+            return Err(format!("no program with db = true owns the area {name}"));
+        }
+        if !replace && s.child(area, None).is_some() {
+            return Err(format!(
+                "{name} is not empty: add --replace to put the new files in its place"
+            ));
+        }
+        Ok(())
+    })
+    .map_err(|e| explain(area, e))??;
+    mkdir(&format!("{NEW}/{area}")).map_err(|e| explain(area, e))
+}
+
+/// Подмена одной фиксацией и перезагрузка. Отдельной задачей: сеанс,
+/// оборванный посреди подмены, её не прерывает.
+async fn swap(areas: BTreeSet<String>, what: String, turn: Turn) -> Result<String, String> {
+    let result = Arc::new(IrqMutex::new("db replace", None));
+    let reply = result.clone();
+    crate::executor::spawn(async move {
+        let _turn = turn;
+        log!("db", "import: stopping programs");
+        crate::apps::stop_all().await;
+        let done = async {
+            with(|s| areas.iter().try_for_each(|a| s.adopt(a)))??;
+            commit(Scope::All).await
+        };
+        let done = match done.await {
+            Ok(()) => Ok(format!("{what}\nrebooting\n")),
+            Err(e) => Err(format!(
+                "{what}, but they cannot be put in place (error {e}); rebooting"
+            )),
+        };
+        let text = match &done {
+            Ok(_) => what.clone(),
+            Err(why) => format!("WARNING: {why}"),
+        };
+        log!("db", "{text}");
+        crate::audit::record("db", &text);
+        *reply.lock() = Some(done);
+        // Ответ успевает уйти.
+        crate::timer::sleep_ms(500).await;
+        crate::boot::reboot_clean().await
+    });
+    loop {
+        if let Some(done) = result.lock().take() {
+            return done;
+        }
+        crate::timer::sleep_ms(20).await;
+    }
+}

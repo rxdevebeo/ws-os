@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Получатели для tools/test-out.sh и tools/test-broker.sh.
+
+    out-mock.py АДРЕС:ПОРТ[,АДРЕС:ПОРТ…] OUTDIR
+
+HTTPS с ключом и сертификатом OUTDIR/server.pem. Каждый запрос — строка JSON
+в OUTDIR/requests. /v1/echo возвращает заголовки запроса, как отладочный
+адрес. Пока есть файл OUTDIR/down — 503, и запрос пишется в OUTDIR/refused.
+"""
+import http.server, json, os, ssl, sys, threading
+
+out = sys.argv[2]
+lock = threading.Lock()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def answer(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        seen = {"method": self.command, "path": self.path, "headers": dict(self.headers), "body": body}
+        down = os.path.exists(f"{out}/down")
+        with lock, open(f"{out}/{'refused' if down else 'requests'}", "a") as f:
+            f.write(json.dumps(seen) + "\n")
+        reply = json.dumps(seen["headers"] if self.path == "/v1/echo" else {"id": "re_1"}).encode()
+        self.send_response(503 if down else 201 if self.command == "POST" else 200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    do_GET = do_POST = do_DELETE = answer
+
+    def log_message(self, *_):
+        pass
+
+
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain(f"{out}/server.pem")
+for address in sys.argv[1].split(","):
+    host, port = address.rsplit(":", 1)
+    server = http.server.ThreadingHTTPServer((host, int(port)), Handler)
+    server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    threading.Thread(target=server.serve_forever).start()
+print("ready", flush=True)

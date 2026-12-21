@@ -1,0 +1,13 @@
+# Частная сеть Hetzner (tools/hetzner-private.sh): основная сеть — по DHCP,
+# адрес и MAC частной — в секрете net/ipv4, «база» — 10.77.1.20.
+
+[network.private]
+mtu = 1450
+ipv4_gateway = "10.77.0.1"
+routes = ["10.77.0.0/16"]
+
+[program.app]
+command = ["/bin/bun", "/app/private-net.js"]
+profile = "bun"
+port = 3000
+outbound = ["10.77.1.20:25432@private"]

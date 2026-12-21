@@ -1,0 +1,10 @@
+# Манифест проверки лога (tools/test-log.sh): лог на томе в 1 МиБ, программа
+# печатает, что попросят.
+
+log_mib = 1
+volume = true
+
+[program.app]
+command = ["/bin/log-fixture"]
+profile = "unrestricted"
+port = 3000

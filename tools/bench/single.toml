@@ -1,0 +1,11 @@
+# Стенд «HTTP в ядре / HTTP в процессе» (tools/hetzner-bench.sh ab): одно
+# приложение с одним экземпляром на порту 3000 — условие пилота процессов
+# HTTP. Лимиты на адрес — как в manifests/bench.toml.
+gateway_rate_per_ip = 1000000
+gateway_burst_per_ip = 2000000
+gateway_conns_per_ip = 64
+
+[program.load]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000

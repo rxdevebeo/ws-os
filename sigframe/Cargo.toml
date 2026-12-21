@@ -1,0 +1,19 @@
+[package]
+name = "wsos-sigframe"
+description = "Кадр сигнала WS-OS (x86-64, как в Linux): размещение на стеке, запись, разбор при rt_sigreturn. Собирается и для ядра, и на хосте (тесты, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Проверка `check::run` для фаззера (fuzz/) и тестов.
+check = []
+
+[dependencies]
+
+[dev-dependencies]
+wsos-sigframe = { path = ".", features = ["check"] }
+
+# Доказательства Kani (src/proofs.rs): `cargo kani -p wsos-sigframe`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

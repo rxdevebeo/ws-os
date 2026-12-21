@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# Шлюз исходящего HTTP (docs/technical/EGRESS.md, userland/tls-rs/src/out,
+# kernel/src/out.rs) в QEMU; получатели — tools/out-mock.py:
+#   1. всплеск одинаковых алертов приложения: сообщений не больше предела,
+#      число верное, предупреждение ядра посреди всплеска доходит;
+#   2. получатель лежит: приложение не ждёт, принятое в очередь переживает
+#      обрыв питания и доходит; полная очередь — 503 и предупреждение;
+#   3. адрес приложения: пауза, разрешение с консоли, подпись; квота новых
+#      переживает удаление, обрыв питания и смену выпуска;
+#   4. имя, которое стало указывать на частный адрес, не открывается;
+#   5. запрет с консоли удаляет адрес, хост нельзя добавить снова.
+# Свой DNS на порту 53 и «адрес в интернете» — в отдельном пространстве имён.
+#
+#   BURST=N  алертов во всплеске (50000; без KVM — 3000: около 70 в секунду)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export HOST_PORT=${HOST_PORT:-18580} FIRMWARE=${FIRMWARE:-bios}
+if [[ -z ${BURST:-} ]]; then
+    [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] && BURST=50000 || BURST=3000
+fi
+MOCK_PORT=18591      # как в manifests/out.toml
+PUBLIC=203.0.113.50  # получатель веб-хуков
+HOOK=hook.example.test
+MOVED=moved.example.test
+fail() {
+    echo "FAIL out: $*, каталог: $work" >&2
+    exit 1
+}
+if [[ ${1:-} != inside ]]; then
+    unshare -Urnm true 2>/dev/null || { echo "skip out: нет пространств имён пользователя"; exit 0; }
+    BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
+    [[ -x $BUN ]] || { echo "skip out: нет $BUN"; exit 0; }
+    tls_bin=$(tools/tls-rs.sh) || { echo "skip out: шлюз не собрался"; exit 0; }
+    source tools/env.sh
+    mkdir -p out
+    work=$PWD/$(mktemp -d out/test-out.XXXXXX)
+    mock=$work/mock
+    keys=$work/keys
+    mkdir -p "$mock" "$keys" "$work/config/ssh" "$work/config/program/out"
+    chmod 700 "$keys"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj "/CN=out mock CA" \
+        -addext "basicConstraints=critical,CA:TRUE" -keyout "$mock/ca.key" -out "$mock/ca.pem" 2>/dev/null
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=out mock" \
+        -keyout "$mock/leaf.key" -out "$mock/leaf.csr" 2>/dev/null
+    printf 'subjectAltName=IP:10.0.2.2,DNS:*.example.test\nbasicConstraints=CA:FALSE\n' >"$mock/ext"
+    openssl x509 -req -in "$mock/leaf.csr" -CA "$mock/ca.pem" -CAkey "$mock/ca.key" -CAcreateserial -days 30 \
+        -extfile "$mock/ext" -out "$mock/leaf.pem" 2>/dev/null
+    cat "$mock/leaf.key" "$mock/leaf.pem" >"$mock/server.pem"
+    touch "$mock/requests" "$mock/refused"
+    for key in host_ed25519 client; do ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"; done
+    cp "$keys/client.pub" "$keys/authorized_keys"
+    python3 -I tools/ssh-keys.py host-seed "$keys/host_ed25519" >"$work/config/ssh/host_ed25519"
+    echo "https://10.0.2.2:$MOCK_PORT/alerts" >"$work/config/program/out/alerts_url"
+    echo "mail-$RANDOM$RANDOM" >"$work/config/program/out/mail_key"
+    echo "hook-$RANDOM$RANDOM" >"$work/config/program/out/hook_key"
+    cp "$mock/ca.pem" "$work/config/program/out/ca"
+    rootfs=$(ROOTFS=$work/root BUN=$BUN TLS_BIN=$tls_bin tools/bun-rootfs.sh)
+    [[ -x $rootfs/bin/wsos-out ]] || fail "нет /bin/wsos-out в rootfs"
+    cat >"$rootfs/app/out.toml" <<EOF
+[app.app]
+listen = 7001
+channels = ["alerts", "mail", "hooks"]
+
+[channel.alerts]
+to = "secret:alerts_url"
+from = "kernel"
+overflow = "merge"
+per_hour = 3
+repeat = "2m"
+
+[channel.mail]
+to = "https://10.0.2.2:$MOCK_PORT/mail"
+overflow = "queue"
+secret = "mail_key"
+queue_max = 5
+
+[channel.hooks]
+to = "dynamic"
+overflow = "queue"
+sign = "hook_key"
+new_per_day = 3
+total = 10
+hold = "1h"
+per_target_day = 100
+EOF
+    build() { # build ОБРАЗ
+        WSOS_SSH_DIR="$keys" OUT="$work/$1" ROOTFS="$rootfs" WSOS_RESTART=1 WSOS_TRUST_GATEWAY=1 \
+            MANIFEST=manifests/out.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
+            { tail -30 "$work/build.log" >&2; exit 1; }
+    }
+    build first.img
+    # Другой выпуск: другие файлы приложения и сами правила.
+    echo "# release 2" >>"$rootfs/app/out.toml"
+    build second.img
+    truncate -s 256M "$work/data.img"
+    exec unshare -Urnm "$0" inside "$work"
+fi
+work=$2
+mock=$work/mock
+keys=$work/keys
+vm='' net='' receiver=''
+stop() {
+    [[ -n $vm ]] || return 0
+    kill -9 "$vm" 2>/dev/null || true
+    wait "$vm" 2>/dev/null || true
+    vm=''
+}
+cleanup() {
+    stop
+    kill -9 $net $receiver 2>/dev/null || true
+    rm -rf "${work:?}/keys"
+}
+trap cleanup EXIT
+ip link set lo up
+ip addr add "$PUBLIC/32" dev lo
+echo "nameserver 127.0.0.1" >"$work/resolv.conf"
+mount --bind "$work/resolv.conf" /etc/resolv.conf
+printf '%s %s\n' "$HOOK" "$PUBLIC" "$MOVED" "$PUBLIC" >"$work/names"
+# Имена читаются заново при каждом вопросе.
+python3 -I - "$work/names" <<'PY' &
+import socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 53))
+while True:
+    q, peer = s.recvfrom(2048)
+    at, labels = 12, []
+    while q[at]:
+        labels.append(q[at + 1 : at + 1 + q[at]].decode())
+        at += 1 + q[at]
+    names = dict(line.split() for line in open(sys.argv[1]))
+    ip = names.get(".".join(labels).lower())
+    kind = struct.unpack(">H", q[at + 1 : at + 3])[0]
+    rr = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 1, 4) + socket.inet_aton(ip) if ip and kind == 1 else b""
+    s.sendto(q[:2] + struct.pack(">HHHHH", 0x8180 if ip else 0x8183, 1, bool(rr), 0, 0) + q[12 : at + 5] + rr, peer)
+PY
+net=$!
+# На 443 — все адреса: частный открылся бы, не проверяй его шлюз.
+python3 -I tools/out-mock.py "0.0.0.0:443,127.0.0.1:$MOCK_PORT" "$mock" >"$mock/out" 2>&1 &
+receiver=$!
+
+wait_for() { # wait_for СЕКУНД КОМАНДА…
+    for ((w = 0; w < $1 * 2; w++)); do
+        "${@:2}" >/dev/null 2>&1 && return 0
+        sleep .5
+    done
+    return 1
+}
+app=http://127.0.0.1:$((HOST_PORT + 2))
+other=http://127.0.0.1:$((HOST_PORT + 3))
+boot() { # boot ИМЯ ОБРАЗ
+    log=$work/$1.log
+    MACHINE=q35 MEMORY=2G CPU=max APP_PORT=3000 TLS_PORT=3100 IMG="$work/$2" DISK= RELEASE_DISK= \
+        DATA_DISK="$work/data.img" tools/qemu.sh </dev/null >"$log" 2>&1 &
+    vm=$!
+    wait_for 120 in_log "wsos-out: channels: " || fail "шлюз не запустился"
+    wait_for 60 curl -sf "$app/" || fail "app не отвечает"
+    wait_for 60 curl -sf "$other/" || fail "other не отвечает"
+}
+in_log() { grep -aq -- "$1" "$log"; }
+console() {
+    timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes \
+        -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
+}
+# ask ПУТЬ [АРГУМЕНТЫ curl…] — ответ шлюза приложению и код
+ask() { curl -s --max-time 60 -w '%{http_code}' "${@:2}" "$app/?to=http://127.0.0.1:7001$1"; }
+json=(-H 'Content-Type: application/json')
+add() { ask /hooks/targets "${json[@]}" -d "{\"url\":\"https://$1\"}"; }
+field() { sed -nE "s/.*\"$1\":\"([^\"]*)\".*/\1/p"; }
+seen() { grep -c -- "$1" "$mock/requests" || true; }
+shows() { console out | grep -q "$1"; } # состояние обновляется раз в секунду
+came() { (($(seen "$1") > 0)); }
+
+wait_for 10 grep -q ready "$mock/out" || fail "получатель не запустился: $(cat "$mock/out")"
+boot first first.img
+
+# 1. Всплеск.
+curl -s "$app/burst?n=$BURST" >/dev/null
+sleep 3
+curl -s --max-time 10 "$other/exit" >/dev/null || true
+done_burst() { curl -s "$app/burst" | grep -q '"ms"\|error'; }
+wait_for 600 done_burst || fail "всплеск не закончился"
+result=$(curl -s "$app/burst")
+[[ $result == "{\"accepted\":$BURST,"* ]] || fail "принято не всё: $result"
+total() {
+    python3 -I - "$mock/requests" "$BURST" <<'PY'
+import json, sys
+sent = [json.loads(json.loads(l)["body"]) for l in open(sys.argv[1]) if '"/alerts"' in l]
+app = [m for m in sent if m["source"] == "program"]
+kernel = [m for m in sent if m["source"] == "kernel"]
+assert len(app) <= 3 and len(kernel) <= 3, (len(app), len(kernel))
+assert all(m["program"] == "app" and m["text"].startswith("WS-OS test-vm, program app\n[app] ") for m in app), app
+assert any("other: exited with code 1" in m["text"] for m in kernel), kernel
+count = sum(g["count"] for m in app for g in m["groups"])
+print(count, len(app))
+assert count == int(sys.argv[2]), count
+PY
+}
+wait_for 280 total || fail "число алертов: $(total 2>&1 | tail -3)"
+echo "ok   всплеск $result: число и сообщений — $(total), предупреждение ядра дошло"
+
+# 2. Очередь.
+touch "$mock/down"
+for i in 1 2 3 4 5; do
+    started=$(date +%s%N)
+    got=$(ask /mail "${json[@]}" -d "{\"n\":$i}" -H "Idempotency-Key: mail-$i")
+    [[ $got == "{\"id\":\"mail-$i\"}"*202 ]] || fail "письмо $i: $got"
+    ((($(date +%s%N) - started) / 1000000 < 5000)) || fail "приложение ждало получателя"
+done
+[[ $(ask /mail "${json[@]}" -d '{"n":1}' -H 'Idempotency-Key: mail-1') == *202 ]] || fail "повтор ключа"
+got=$(ask /mail "${json[@]}" -d '{"n":6}')
+[[ $got == '{"error":"the queue is full"}'*503 ]] || fail "полная очередь: $got"
+wait_for 20 in_log 'WARNING: mail: the queue is full (5 messages' || fail "нет предупреждения о полной очереди"
+wait_for 10 shows '^mail: 5 of 5 messages wait' || fail "команда out: $(console out)"
+wait_for 30 grep -q '"/mail"' "$mock/refused" || fail "отправки не было"
+stop
+boot second first.img
+sleep 5
+[[ $(seen '"/mail"') == 0 ]] || fail "письмо ушло при недоступном получателе"
+rm "$mock/down"
+mails() {
+    python3 -I - "$mock/requests" "$(<"$work/config/program/out/mail_key")" <<'PY'
+import json, sys
+got = {}
+for r in map(json.loads, open(sys.argv[1])):
+    if r["path"] == "/mail":
+        h = {k.lower(): v for k, v in r["headers"].items()}
+        assert h["authorization"] == f"Bearer {sys.argv[2]}", h
+        got[h["idempotency-key"]] = json.loads(r["body"])["n"]
+assert got == {f"mail-{i}": i for i in range(1, 6)}, got
+PY
+}
+wait_for 330 mails || fail "письма после обрыва питания: $(mails 2>&1 | tail -2)"
+echo "ok   получатель лежал, питание пропало — все 5 писем дошли; шестое отвергнуто, владелец предупреждён"
+
+# 3. Адреса приложения.
+got=$(add "$HOOK/in?key=hidden")
+[[ $got == *'"state":"held"'*201 ]] || fail "адрес не добавлен: $got"
+id=$(field id <<<"$got")
+secret=$(field secret <<<"$got")
+wait_for 10 in_log "WARNING: hooks: new address $id at $HOOK" || fail "владелец не узнал об адресе"
+in_log 'key=hidden' && fail "путь веб-хука в логе"
+[[ $(ask "/hooks/$id" "${json[@]}" -d '{"event":"paid"}') == *202 ]] || fail "веб-хук не принят"
+sleep 5
+came '"/in?key=hidden"' && fail "веб-хук ушёл до конца паузы"
+wait_for 10 shows "$id $HOOK held for" || fail "команда out: $(console out)"
+console out approve hooks "$id" | grep -q 'is approved' || fail "адрес не разрешён"
+wait_for 30 came '"/in?key=hidden"' || fail "веб-хук не дошёл: $(grep -a wsos-out "$log" | tail -3)"
+python3 -I - "$mock/requests" "$secret" <<'PY' || fail "подпись веб-хука"
+import base64, hashlib, hmac, json, sys
+(r,) = [r for r in map(json.loads, open(sys.argv[1])) if r["path"].startswith("/in")]
+h = {k.lower(): v for k, v in r["headers"].items()}
+key = base64.b64decode(sys.argv[2].removeprefix("whsec_"))
+text = f'{h["webhook-id"]}.{h["webhook-timestamp"]}.{r["body"]}'
+want = base64.b64encode(hmac.new(key, text.encode(), hashlib.sha256).digest()).decode()
+assert h["webhook-signature"] == f"v1,{want}", h
+assert r["body"] == '{"event":"paid"}' and h["host"] == "hook.example.test", r
+PY
+got=$(add "$MOVED/in2")
+[[ $got == *201 ]] || fail "второй адрес: $got"
+moved=$(field id <<<"$got")
+got=$(add "$HOOK/third")
+[[ $got == *201 ]] || fail "третий адрес: $got"
+over() { [[ $(add "$HOOK/$1") == *'daily limit of new addresses'*429 ]]; }
+over fourth || fail "четвёртый адрес сверх квоты"
+[[ $(ask "/hooks/targets/$(field id <<<"$got")" -X DELETE) == *200 ]] || fail "адрес не удалён"
+over fourth || fail "удаление вернуло квоту"
+[[ $(add 10.0.2.2/x) == *400 && $(add "$HOOK:8443/x") == *400 ]] || fail "адрес не по правилам принят"
+stop
+boot third first.img
+over fourth || fail "обрыв питания вернул квоту"
+stop
+boot fourth second.img
+over fourth || fail "смена выпуска вернула квоту"
+echo "ok   адрес: пауза, разрешение владельца, подпись; квоту не вернули удаление, перезапуск и другой выпуск"
+
+# 4. Имя стало частным.
+console out approve hooks "$moved" >/dev/null || fail "второй адрес не разрешён"
+[[ $(ask "/hooks/$moved" -d one) == *202 ]] || fail "веб-хук не принят"
+wait_for 30 came '"/in2"' || fail "веб-хук на второй адрес не дошёл"
+printf '%s %s\n' "$HOOK" "$PUBLIC" "$MOVED" 10.0.2.2 >"$work/names"
+sleep 3
+[[ $(ask "/hooks/$moved" -d two) == *202 ]] || fail "веб-хук не принят"
+wait_for 30 in_log "$MOVED: points to 10.0.2.2, not to the internet" || fail "частный адрес: $(grep -a wsos-out "$log" | tail -3)"
+sleep 6
+[[ $(seen '"/in2"') == 1 ]] || fail "запрос ушёл на частный адрес"
+echo "ok   имя, которое стало указывать на частный адрес, не открывается"
+
+# 5. Запрет.
+console out deny hooks "$id" | grep -q "$HOOK is denied" || fail "адрес не запрещён"
+[[ $(ask "/hooks/$id" -d x) == *404 ]] || fail "запрещённый адрес принимает"
+[[ $(add "$HOOK/again") == *'denied this host'*403 ]] || fail "запрещённый хост добавлен снова"
+console out deny hooks t0 >/dev/null 2>&1 && fail "запрещён несуществующий адрес"
+wait_for 10 shows "denied: $HOOK" || fail "запрета нет в команде out"
+echo "ok   запрет с консоли: адрес удалён, хост не добавить"
+
+grep -aqF -f "$work/config/program/out/mail_key" "$work"/*.log && fail "ключ в логе"
+grep -a 'out: exited with code' "$work"/*.log && fail "шлюз падал"
+grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
+echo "ok   out"

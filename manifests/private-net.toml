@@ -1,0 +1,23 @@
+# Частная сеть вторым адаптером (tools/test-private-net.sh): база — на
+# 10.7.0.1 и fd00:7::1, консоль — только из частной сети.
+
+dhcp = false
+ipv4_address = "10.0.2.15/24"
+ipv4_gateway = "10.0.2.2"
+ipv6_address = "2001:db8:7::15/64"
+ipv6_gateway = "2001:db8:7::2"
+dns = ["10.0.2.3"]
+ssh_allow = ["10.7.0.0/24"]
+
+[network.private]
+mac = "52:54:00:07:00:02"
+mtu = 1450
+ipv4_gateway = "10.7.0.1"
+ipv6_address = "fd00:7::15/64"
+routes = ["10.7.0.0/16"]
+
+[program.app]
+command = ["/bin/bun", "/app/private-net.js"]
+profile = "bun"
+port = 3000
+outbound = ["10.7.0.1:25432@private", "10.7.9.9:25432@private", "[fd00:7::1]:25432@private", "*:443"]

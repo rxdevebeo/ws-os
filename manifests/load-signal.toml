@@ -1,0 +1,18 @@
+# Долгая нагрузка и частые падения (tools/test-load-signal.sh): busy занимает
+# около 70% своей квоты, calm простаивает, faller падает через секунду после
+# каждого запуска.
+
+[program.busy]
+command = ["/bin/bun", "/app/load-signal.js", "busy"]
+profile = "bun"
+cpu_percent = 50
+
+[program.calm]
+command = ["/bin/bun", "/app/load-signal.js", "calm"]
+profile = "bun"
+cpu_percent = 50
+
+[program.faller]
+command = ["/bin/bun", "/app/load-signal.js", "faller"]
+profile = "bun"
+restart = true

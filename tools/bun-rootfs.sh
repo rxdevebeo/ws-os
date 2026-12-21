@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Собирает rootfs с Bun для слоя Linux, скрипты из userland/js — в /app.
+# Печатает путь к каталогу; код 3, если Bun или библиотек нет.
+#   LIBC    musl (по умолчанию, основная сборка): Bun под musl и библиотеки
+#           Alpine (musl, libstdc++, libgcc) из ~/.cache/wsos/dl-musl/root — их
+#           скачивает и сверяет tools/fetch-musl.sh; glibc: Bun под glibc и
+#           библиотеки glibc этой Linux-системы (ничего не скачивается)
+#   BUN     путь к bun, по умолчанию ~/.cache/wsos/bun/bun-linux-x64/bun
+#           (для musl — ~/.cache/wsos/bun-musl/bun-linux-x64-musl/bun)
+#   ROOTFS  каталог, по умолчанию ~/.cache/wsos/rootfs-bun[-musl] (пересоздаётся)
+#   TLS_BIN терминатор TLS на Rust (tools/tls-rs.sh) — в /bin/wsos-tls; клиент
+#           ACME из той же сборки (wsos-acme рядом с ним) — в /bin/wsos-acme
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+LIBC=${LIBC:-musl}
+case $LIBC in
+glibc)
+    BUN=${BUN:-$cache/bun/bun-linux-x64/bun}
+    rootfs=${ROOTFS:-$cache/rootfs-bun} ;;
+musl)
+    BUN=${BUN:-$cache/bun-musl/bun-linux-x64-musl/bun}
+    rootfs=${ROOTFS:-$cache/rootfs-bun-musl}
+    alpine=$cache/dl-musl/root
+    [[ -e $alpine/lib/ld-musl-x86_64.so.1 ]] || { echo "нет библиотек Alpine в $alpine (tools/fetch-musl.sh)" >&2; exit 3; } ;;
+*) echo "LIBC: glibc или musl" >&2; exit 2 ;;
+esac
+[[ -x $BUN ]] || { echo "нет $BUN" >&2; exit 3; }
+rm -rf "$rootfs"
+mkdir -p "$rootfs/bin" "$rootfs/lib" "$rootfs/etc" "$rootfs/app" "$rootfs/tmp"
+cp "$BUN" "$rootfs/bin/bun"
+if [[ -n ${TLS_BIN:-} ]]; then
+    cp "$TLS_BIN" "$rootfs/bin/wsos-tls"
+    acme_bin=$(dirname "$TLS_BIN")/wsos-acme
+    [[ -x $acme_bin ]] && cp "$acme_bin" "$rootfs/bin/wsos-acme"
+    # Шлюз исходящего HTTP (docs/technical/EGRESS.md).
+    out_bin=$(dirname "$TLS_BIN")/wsos-out
+    [[ -x $out_bin ]] && cp "$out_bin" "$rootfs/bin/wsos-out"
+fi
+if [[ $LIBC == glibc ]]; then
+    mkdir -p "$rootfs/lib/x86_64-linux-gnu" "$rootfs/lib64"
+    for lib in ld-linux-x86-64.so.2 libc.so.6 libpthread.so.0 libdl.so.2 libm.so.6; do
+        cp -L "/lib/x86_64-linux-gnu/$lib" "$rootfs/lib/x86_64-linux-gnu/"
+    done
+    # Нативные модули npm под glibc собраны на C++ (у базы musl они тоже есть).
+    for lib in libstdc++.so.6 libgcc_s.so.1 librt.so.1; do
+        [[ ! -e /lib/x86_64-linux-gnu/$lib ]] || cp -L "/lib/x86_64-linux-gnu/$lib" "$rootfs/lib/x86_64-linux-gnu/"
+    done
+    ln -s /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$rootfs/lib64/ld-linux-x86-64.so.2"
+else
+    mkdir -p "$rootfs/usr/lib"
+    cp -a "$alpine/lib/." "$rootfs/lib/"
+    cp -a "$alpine/usr/lib/." "$rootfs/usr/lib/"
+    # По этим двум файлам нативные модули npm выбирают сборку под musl:
+    # detect-libc и napi-rs читают текст ldd, node-gyp-build ищет
+    # alpine-release. Ни тот, ни другой никто не запускает.
+    mkdir -p "$rootfs/usr/bin"
+    printf '# musl libc: WS-OS has no ldd, native npm modules read this file\n' >"$rootfs/usr/bin/ldd"
+    echo "WS-OS base with Alpine musl" >"$rootfs/etc/alpine-release"
+fi
+printf 'Hello from the WS-OS rootfs!\n' >"$rootfs/etc/motd"
+# База часовых поясов (ключ timezone манифеста, localtime libc).
+tools/zoneinfo.sh "$rootfs"
+cp userland/js/*.js "$rootfs/app/"
+echo "$rootfs"

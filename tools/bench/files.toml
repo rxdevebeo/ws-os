@@ -1,0 +1,13 @@
+# Отдача файлов из /files для замера (tools/hetzner-files.sh): одно приложение,
+# лимит запросов с адреса не мешает единственному генератору.
+
+volume = true
+gateway_rate_per_ip = 100000
+gateway_burst_per_ip = 100000
+
+[program.app]
+command = ["/bin/bun", "/app/filestore.js"]
+profile = "bun"
+port = 3000
+files = true
+noexec = true

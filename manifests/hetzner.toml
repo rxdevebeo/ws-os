@@ -1,0 +1,31 @@
+# Манифест проверки на сервере Hetzner (tools/hetzner.sh deploy с BUN=1 и
+# MANIFEST=manifests/hetzner.toml): приложение SQLite на томе данных
+# (userland/js/volume.js), запечатанное после старта, терминатор TLS на Rust
+# без сертификата в образе (ждёт tls set), защищённый журнал. Нужны два
+# пустых диска (Hetzner Volumes): том данных и слоты выпусков — если в
+# секретах есть release/ed25519.pub.
+
+volume = true
+audit = true
+
+[program.app]
+command = ["/bin/bun", "/app/volume.js"]
+profile = "bun"
+file_locks = true
+port = 3000
+seal = true
+noexec = true
+code = ["/app/volume.js"]
+# Предел страниц: утекающая программа не забирает все кадры машины
+# (FAILURES П8). CX23 — 4 ГБ.
+memory_mib = 1536
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
+seal = true
+memory_mib = 256
+# ~190 КиБ кучи ядра на соединение (клиент и входная точка) плюс пул: 48 МиБ
+# хватает на MAX_CONNS = 160 терминатора (этап 18, С4); по умолчанию — 8 МиБ, ~26.
+kernel_heap_kib = 49152

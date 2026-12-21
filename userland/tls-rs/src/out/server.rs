@@ -1,0 +1,1122 @@
+//! Приём запросов программ на петле: `POST /КАНАЛ`.
+//!
+//! Кто просит, решает ядро: у каждой программы свой порт, а соединиться с ним
+//! может только та, в `outbound` которой он назван. Канал не из её списка —
+//! 404.
+
+use super::merge::Merge;
+use super::policy::{self, App, Channel, Dynamic, Kind, To};
+use super::queue::{self, Queue};
+use super::quota::{Charge, Denied, Spend};
+use super::rules::{self, Ask, method_name};
+use super::targets;
+use super::{Core, json, unix};
+use crate::https;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use wsos_http1::{Body, Chunked, Method};
+
+/// Соединений программы сразу: одна не займёт места другой.
+const MAX_CONNECTIONS: usize = 32;
+/// Байт тела запроса; у алерта — меньше.
+const MAX_BODY: usize = 256 * 1024;
+const MAX_ALERT: usize = 8 * 1024;
+/// Запрос должен прийти целиком за это время.
+const REQUEST_TIME: Duration = Duration::from_secs(15);
+/// Соединение без запросов держится столько.
+const IDLE_TIME: Duration = Duration::from_secs(30);
+
+/// Шлюз целиком.
+pub struct Gate {
+    pub core: Core,
+    pub merges: Vec<Merge>,
+    pub queues: Vec<Queue>,
+}
+
+impl Gate {
+    pub fn new(core: Core, state: &str) -> Gate {
+        let of = |wanted: fn(&Kind) -> bool| {
+            core.policy
+                .channels
+                .iter()
+                .enumerate()
+                .filter(move |(_, c)| wanted(&c.kind))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        let merges = of(|k| matches!(k, Kind::Merge { .. }))
+            .into_iter()
+            .map(|i| Merge::new(&core, i))
+            .collect();
+        let queues = of(|k| matches!(k, Kind::Queue(_)))
+            .into_iter()
+            .map(|i| Queue::open(&core, i, state))
+            .collect();
+        Gate {
+            core,
+            merges,
+            queues,
+        }
+    }
+
+    /// Решение владельца об адресе.
+    pub fn decide(&self, d: &super::owner::Decision) -> Result<String, String> {
+        let (q, targets) = self
+            .queues
+            .iter()
+            .find(|q| self.core.policy.channels[q.channel].name == d.channel)
+            .and_then(|q| Some((q, q.targets.as_ref()?)))
+            .ok_or_else(|| format!("no channel {} with addresses of an app", d.channel))?;
+        if d.approve {
+            return targets.approve(&d.what);
+        }
+        let (text, removed) = targets.deny(&d.what)?;
+        for id in removed {
+            q.forget(&id);
+        }
+        Ok(text)
+    }
+
+    /// Текст команды `out`.
+    pub fn status(&self) -> String {
+        let mut out = String::new();
+        if let Some(e) = &self.core.store.broken {
+            out.push_str(&format!("quotas cannot be read: {e}\n"));
+        }
+        for m in &self.merges {
+            m.status(&self.core, &mut out);
+        }
+        for q in &self.queues {
+            q.status(&self.core, &mut out);
+        }
+        out
+    }
+}
+
+/// Принимает соединения программы.
+pub fn accept(gate: &Arc<Gate>, app: usize, listener: &TcpListener) {
+    let busy = Arc::new(AtomicUsize::new(0));
+    loop {
+        let Ok((stream, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        if busy.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+            busy.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            refuse(
+                &stream,
+                &Denied::new(503, "too many requests at once").retry(1),
+            );
+            continue;
+        }
+        let (gate, count) = (gate.clone(), busy.clone());
+        let spawned = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let app = &gate.core.policy.apps[app];
+                serve(&gate, app, stream, &|| {
+                    count.load(Ordering::Acquire) > MAX_CONNECTIONS / 2
+                });
+                count.fetch_sub(1, Ordering::AcqRel);
+            });
+        if spawned.is_err() {
+            busy.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Запросы одного соединения. Следующий принимается после ответа каналов
+/// `merge` и `queue`, если соединений у программы немного (`crowded`).
+fn serve(gate: &Gate, app: &App, mut stream: TcpStream, crowded: &dyn Fn() -> bool) {
+    let _ = stream.set_write_timeout(Some(REQUEST_TIME));
+    let _ = stream.set_nodelay(true);
+    let mut wire = Vec::new();
+    let mut first = true;
+    loop {
+        if !first && wire.is_empty() && !wait(&mut stream, &mut wire) {
+            return;
+        }
+        first = false;
+        let request = match read_request(&mut stream, &mut wire, Instant::now()) {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err((status, why)) => return refuse(&stream, &Denied::new(status, why)),
+        };
+        match answer(gate, app, &request, &mut stream) {
+            Ok(None) => return,
+            Ok(Some((status, body))) => {
+                let keep = request.keep_alive && !crowded();
+                let connection = if keep { "keep-alive" } else { "close" };
+                let head = format!(
+                    "HTTP/1.1 {status} -\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(head.as_bytes()).is_err() || !keep {
+                    return;
+                }
+            }
+            Err(d) => {
+                say!("{}: refused: {}: {}", app.name, request.shown(), d.why);
+                return refuse(&stream, &d);
+            }
+        }
+    }
+}
+
+/// Ждёт начала следующего запроса.
+fn wait(stream: &mut TcpStream, wire: &mut Vec<u8>) -> bool {
+    let _ = stream.set_read_timeout(Some(IDLE_TIME));
+    let mut chunk = [0u8; 8192];
+    match stream.read(&mut chunk) {
+        Ok(n) => {
+            wire.extend_from_slice(&chunk[..n]);
+            n > 0
+        }
+        Err(_) => false,
+    }
+}
+
+/// Ответ JSON; `None` — ответ получателя уже передан программе.
+type Answer = Result<Option<(u16, String)>, Denied>;
+
+fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answer {
+    let path = r.target.strip_prefix('/').unwrap_or("");
+    let end = path.find(['/', '?']).unwrap_or(path.len());
+    let (name, rest) = path.split_at(end);
+    let channels = &gate.core.policy.channels;
+    let (i, c) = app
+        .channels
+        .iter()
+        .map(|&i| (i, &channels[i]))
+        .find(|(_, c)| c.name == name)
+        .ok_or_else(|| Denied::new(404, "this app has no such channel"))?;
+    match &c.kind {
+        Kind::Merge { .. } => {
+            only_post(r, rest)?;
+            let merge = gate.merges.iter().find(|m| m.channel == i);
+            alert(merge, app, r).map(Some)
+        }
+        Kind::Queue(q) => {
+            let queue = gate
+                .queues
+                .iter()
+                .find(|q| q.channel == i)
+                .ok_or_else(|| Denied::new(503, "no queue"))?;
+            match &q.dynamic {
+                Some(d) => dynamic(&gate.core, c, d, queue, r, rest).map(Some),
+                None => {
+                    only_post(r, rest)?;
+                    enqueue(&gate.core, c, queue, "", r).map(Some)
+                }
+            }
+        }
+        Kind::Refuse { .. } => forward(&gate.core, c, r, rest, stream).map(|()| None),
+        Kind::Lines { .. } => Err(Denied::new(404, "this app has no such channel")),
+    }
+}
+
+fn only_post(r: &Incoming, rest: &str) -> Result<(), Denied> {
+    if r.method != Method::Post {
+        return Err(Denied::new(405, "only POST is accepted here"));
+    }
+    if !rest.is_empty() {
+        return Err(Denied::new(404, "the path is /CHANNEL"));
+    }
+    Ok(())
+}
+
+/// Алерт: текст или объект JSON с полем `text`.
+fn alert(merge: Option<&Merge>, app: &App, r: &Incoming) -> Result<(u16, String), Denied> {
+    if r.body.len() > MAX_ALERT {
+        return Err(Denied::new(413, "an alert is up to 8 KiB"));
+    }
+    let is_json = r
+        .content_type
+        .as_deref()
+        .and_then(|t| t.split(';').next())
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"));
+    let text = if is_json {
+        rules::json(&r.body)
+            .and_then(|fields| fields.into_iter().find(|(name, _)| name == "text"))
+            .map(|(_, text)| text)
+            .ok_or_else(|| Denied::new(400, "a JSON object with \"text\" is expected"))?
+    } else {
+        String::from_utf8(r.body.clone()).map_err(|_| Denied::new(400, "not UTF-8"))?
+    };
+    if text.trim().is_empty() {
+        return Err(Denied::new(400, "the text is empty"));
+    }
+    let event: String = text.chars().take(2000).collect();
+    let event = format!("{{\"time\":{},\"text\":{}}}", unix(), json(&event));
+    merge
+        .and_then(|m| {
+            m.with(Some(&app.name), |f| {
+                f.push(Instant::now(), None, &text, event);
+            })
+        })
+        .ok_or_else(|| Denied::new(503, "no channel"))?;
+    Ok((202, "{\"accepted\":true}\n".into()))
+}
+
+fn enqueue(
+    core: &Core,
+    c: &Channel,
+    queue: &Queue,
+    target: &str,
+    r: &Incoming,
+) -> Result<(u16, String), Denied> {
+    let key = |name: &str| name.eq_ignore_ascii_case("idempotency-key");
+    let m = queue::Incoming {
+        key: r
+            .headers
+            .iter()
+            .find(|(n, _)| key(n))
+            .map(|(_, v)| v.as_str()),
+        kind: r
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream"),
+        headers: forwarded(c, r).filter(|(n, _)| !key(n)).collect(),
+        body: &r.body,
+    };
+    let id = queue.accept(core, target, &m)?;
+    Ok((202, format!("{{\"id\":{}}}\n", json(&id))))
+}
+
+/// Заголовки программы, которые идут получателю.
+fn forwarded<'a>(c: &'a Channel, r: &'a Incoming) -> impl Iterator<Item = (&'a str, &'a str)> {
+    r.headers
+        .iter()
+        .filter(|(n, _)| c.forward.iter().any(|f| f.eq_ignore_ascii_case(n)))
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+}
+
+/// `POST /КАНАЛ/targets` — добавить адрес, `GET` и `DELETE
+/// /КАНАЛ/targets/НОМЕР` — состояние и удаление, `POST /КАНАЛ/НОМЕР` —
+/// сообщение.
+fn dynamic(
+    core: &Core,
+    c: &Channel,
+    d: &Dynamic,
+    queue: &Queue,
+    r: &Incoming,
+    rest: &str,
+) -> Result<(u16, String), Denied> {
+    let targets = queue
+        .targets
+        .as_ref()
+        .ok_or_else(|| Denied::new(503, "no addresses"))?;
+    let unknown = || Denied::new(404, "no such address");
+    let parts: Vec<&str> = rest.split('/').skip(1).collect();
+    match (r.method, &parts[..]) {
+        (Method::Post, ["targets"]) => {
+            let url = rules::json(&r.body)
+                .and_then(|fields| match &fields[..] {
+                    [(name, url)] if name == "url" => Some(url.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| Denied::new(400, "a JSON object with \"url\" is expected"))?;
+            // Нет ключа — отказ до траты квоты.
+            let master = master_key(core, c)?;
+            let (id, state, new) = targets.add(core, d, &url)?;
+            let secret = targets::shown_key(&targets::target_key(&master, &id));
+            let body = format!(
+                "{{\"id\":\"{id}\",\"state\":\"{}\",\"secret\":\"{secret}\"}}\n",
+                state.text()
+            );
+            Ok((if new { 201 } else { 200 }, body))
+        }
+        (Method::Get, ["targets", id]) => {
+            let state = targets.state(d, id).ok_or_else(unknown)?;
+            Ok((
+                200,
+                format!("{{\"id\":\"{id}\",\"state\":\"{}\"}}\n", state.text()),
+            ))
+        }
+        (Method::Delete, ["targets", id]) => {
+            if !targets.remove(id)? {
+                return Err(unknown());
+            }
+            queue.forget(id);
+            Ok((200, "{\"removed\":true}\n".into()))
+        }
+        (Method::Post, [id]) => enqueue(core, c, queue, id, r),
+        _ => Err(Denied::new(
+            404,
+            "the path is /CHANNEL/targets or /CHANNEL/ID",
+        )),
+    }
+}
+
+/// Общий ключ подписи канала: из него — ключ каждого адреса.
+fn master_key(core: &Core, c: &Channel) -> Result<Vec<u8>, Denied> {
+    let Kind::Queue(policy::Queue {
+        sign: Some(name), ..
+    }) = &c.kind
+    else {
+        return Err(Denied::new(503, "no key"));
+    };
+    let secret = core.secret(name).map_err(|e| {
+        say!("ERROR: {}: {e}", c.name);
+        Denied::new(503, "the key of this channel is not set")
+    })?;
+    Ok(targets::key_bytes(&secret))
+}
+
+/// Канал `refuse`: запрос уходит сразу, программа получает ответ поставщика.
+/// Квота засчитывается до отправки и не возвращается: что стало с операцией
+/// после обрыва, неизвестно.
+fn forward(
+    core: &Core,
+    c: &Channel,
+    r: &Incoming,
+    rest: &str,
+    stream: &mut TcpStream,
+) -> Result<(), Denied> {
+    let Kind::Refuse {
+        to,
+        rules,
+        per_minute,
+        per_day,
+    } = &c.kind
+    else {
+        return Err(Denied::new(503, "no channel"));
+    };
+    let (rule, charge, kind) = if rules.is_empty() {
+        only_post(r, rest)?;
+        let kind = r
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        let key = format!("{}/all", c.name);
+        let charge = Charge {
+            day: vec![Spend {
+                key: key.clone(),
+                add: 1,
+                limit: *per_day,
+                over: "the daily limit is used up".into(),
+            }],
+            minute: per_minute.map(|n| (key, n)),
+        };
+        (None, charge, Some(kind))
+    } else {
+        let ask = Ask {
+            method: r.method,
+            target: rest,
+            content_type: r.content_type.as_deref(),
+            body: &r.body,
+        };
+        let (rule, charge) = rules::admit(&c.name, rules, &ask)?;
+        (Some(rule.name.as_str()), charge, rule.body.content_type())
+    };
+    core.store.take(&charge)?;
+    let no_key = |e| {
+        say!("ERROR: {}: {e}", c.name);
+        Denied::new(503, "the key of this channel is not set")
+    };
+    let auth = core.auth(c).map_err(no_key)?;
+    let mut headers: Vec<(&str, &str)> = auth
+        .iter()
+        .map(|(name, value, _)| (name.as_str(), value.as_str()))
+        .collect();
+    headers.extend(forwarded(c, r));
+    let mut url = core
+        .address(to, &["https://", "http://127.0.0.1:"])
+        .map_err(no_key)?;
+    if rule.is_some() {
+        url.push_str(rest);
+    }
+    // Адрес из секрета программа тоже не узнаёт.
+    let mut hidden: Vec<&str> = auth.iter().map(|(.., key)| key.as_str()).collect();
+    if matches!(to, To::Secret(_)) {
+        hidden.push(&url);
+    }
+    let shown = match rule {
+        Some(rule) => format!("{rule}: {}", r.shown()),
+        None => r.shown(),
+    };
+    let body = kind.map(|kind| (kind, &r.body[..]));
+    let method = method_name(r.method);
+    let answer = core
+        .http
+        .request(method, &url, &headers, body)
+        .map_err(|e| {
+            // Ушёл ли запрос, неизвестно: повтор — с ключом идемпотентности.
+            say!("{}: {shown}: {e}", c.name);
+            Denied::new(502, "no answer from the provider")
+        })?;
+    say!("{}: {shown}: {}", c.name, answer.status);
+    let kind = answer
+        .header("content-type")
+        .unwrap_or("application/octet-stream");
+    let retry = answer.header("retry-after");
+    // Отладочный адрес поставщика, который возвращает заголовки, выдал бы
+    // ключ программе.
+    let leaks = |t: &[u8]| {
+        hidden
+            .iter()
+            .any(|key| https::find(t, key.as_bytes()).is_some())
+    };
+    if leaks(&answer.body) || leaks(kind.as_bytes()) || retry.is_some_and(|v| leaks(v.as_bytes())) {
+        core.warn_hourly(&format!("{}/leak", c.name), || {
+            format!(
+                "{}: the answer of the provider contains the key: withheld",
+                c.name
+            )
+        });
+        return Err(Denied::new(502, "the answer contains the key"));
+    }
+    let mut head = format!(
+        "HTTP/1.1 {} -\r\nContent-Type: {kind}\r\nConnection: close\r\n",
+        answer.status
+    );
+    if let Some(v) = retry {
+        head.push_str(&format!("Retry-After: {v}\r\n"));
+    }
+    if answer.status != 204 && answer.status != 304 {
+        head.push_str(&format!("Content-Length: {}\r\n", answer.body.len()));
+    }
+    head.push_str("\r\n");
+    let _ = stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(&answer.body));
+    Ok(())
+}
+
+struct Incoming {
+    method: Method,
+    target: String,
+    content_type: Option<String>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
+impl Incoming {
+    /// Для лога: без строки запроса, в ней бывают данные клиентов.
+    fn shown(&self) -> String {
+        let path = self.target.split('?').next().unwrap_or("");
+        let path: String = path.chars().take(120).collect();
+        format!("{} {path}", method_name(self.method))
+    }
+}
+
+/// Код ответа и причина.
+type Bad = (u16, &'static str);
+const SHORT: Bad = (400, "request cut short");
+
+/// Читает запрос; `wire` — уже полученные байты, в нём же остаётся начало
+/// следующего.
+fn read_request(
+    stream: &mut TcpStream,
+    wire: &mut Vec<u8>,
+    started: Instant,
+) -> Result<Option<Incoming>, Bad> {
+    let len = loop {
+        match wsos_http1::head_len(wire).map_err(|r| (r.status(), r.reason()))? {
+            Some(n) => break n,
+            None if more(stream, wire, started)? == 0 => {
+                return if wire.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(SHORT)
+                };
+            }
+            None => {}
+        }
+    };
+    let rest = wire.split_off(len);
+    let head = std::mem::replace(wire, rest);
+    let r = wsos_http1::parse_request(&head).map_err(|r| (r.status(), r.reason()))?;
+    if r.expect_continue {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .map_err(|_| SHORT)?;
+    }
+    let mut body = Vec::new();
+    let mut keep_alive = r.keep_alive;
+    match r.body {
+        Body::None | Body::UntilClose => {}
+        Body::Length(n) => {
+            let n = usize::try_from(n)
+                .ok()
+                .filter(|n| *n <= MAX_BODY)
+                .ok_or((413, "body too large"))?;
+            while wire.len() < n {
+                if more(stream, wire, started)? == 0 {
+                    return Err(SHORT);
+                }
+            }
+            let rest = wire.split_off(n);
+            body = std::mem::replace(wire, rest);
+        }
+        Body::Chunked => {
+            keep_alive = false;
+            let mut chunked = Chunked::default();
+            loop {
+                let done = chunked
+                    .feed_with(wire, |d| body.extend_from_slice(d))
+                    .map_err(|_| (400, "bad chunked body"))?;
+                if body.len() > MAX_BODY {
+                    return Err((413, "body too large"));
+                }
+                if done.is_some() {
+                    break;
+                }
+                wire.clear();
+                if more(stream, wire, started)? == 0 {
+                    return Err(SHORT);
+                }
+            }
+        }
+    }
+    let text = |b: &[u8]| {
+        std::str::from_utf8(b)
+            .map(str::to_string)
+            .map_err(|_| (400, "not UTF-8"))
+    };
+    let mut headers = Vec::new();
+    for (name, value) in r.fields(&head) {
+        headers.push((text(name)?, text(value)?));
+    }
+    Ok(Some(Incoming {
+        method: r.method,
+        target: text(r.target(&head))?,
+        content_type: r.header(&head, b"content-type").map(text).transpose()?,
+        headers,
+        body,
+        keep_alive,
+    }))
+}
+
+fn more(stream: &mut TcpStream, buf: &mut Vec<u8>, started: Instant) -> Result<usize, Bad> {
+    let left = REQUEST_TIME
+        .checked_sub(started.elapsed())
+        .filter(|d| !d.is_zero())
+        .ok_or((408, "request timeout"))?;
+    let _ = stream.set_read_timeout(Some(left));
+    let mut chunk = [0u8; 8192];
+    let n = stream
+        .read(&mut chunk)
+        .map_err(|_| (408, "request timeout"))?;
+    buf.extend_from_slice(&chunk[..n]);
+    Ok(n)
+}
+
+fn refuse(mut stream: &TcpStream, d: &Denied) {
+    let body = format!("{{\"error\":{}}}\n", json(&d.why));
+    let retry = d
+        .retry_after
+        .map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {} -\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{retry}Connection: close\r\n\r\n{body}",
+            d.status,
+            body.len()
+        )
+        .as_bytes(),
+    );
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::super::{scratch, test_core};
+    use super::*;
+    use std::net::{Ipv4Addr, Shutdown};
+    use std::path::Path;
+    use std::thread::JoinHandle;
+
+    const POLICY: &str = r#"
+[app.shop]
+listen = 7001
+channels = ["pay", "refund", "alerts", "hooks", "mail"]
+
+[app.other]
+listen = 7002
+channels = ["alerts"]
+
+[channel.pay]
+to = "http://127.0.0.1:PORT"
+overflow = "refuse"
+secret = "pay_key"
+forward = ["Idempotency-Key", "X-Request"]
+
+[allow.get]
+channel = "pay"
+request = "GET /v1/thing"
+
+[allow.create]
+channel = "pay"
+request = "POST /v1/things"
+body = "form"
+fields = ["name"]
+values = ["name=widget"]
+per_day = 1
+
+[channel.refund]
+to = "secret:refund_url"
+overflow = "refuse"
+per_day = 2
+
+[channel.alerts]
+to = "secret:url"
+overflow = "merge"
+
+[channel.mail]
+to = "secret:url"
+overflow = "queue"
+
+[channel.hooks]
+to = "dynamic"
+overflow = "queue"
+sign = "hook_key"
+new_per_day = 2
+total = 5
+per_target_day = 5
+"#;
+
+    fn make_gate(dir: &Path, port: u16) -> Gate {
+        let core = test_core(dir, &POLICY.replace("PORT", &port.to_string()));
+        std::fs::write(dir.join("secrets/pay_key"), "s3cret\n").unwrap();
+        Gate::new(core, &dir.display().to_string())
+    }
+
+    /// Что вернула бы программа `app` на этот запрос.
+    fn ask(gate: &Gate, app: usize, raw: &str) -> String {
+        let (mut client, server) = pair();
+        client.write_all(raw.as_bytes()).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        serve(gate, &gate.core.policy.apps[app], server, &|| false);
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    fn post(path: &str, kind: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: out\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const FORM: &str = "application/x-www-form-urlencoded";
+    const JSON: &str = "application/json";
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        for s in [&client, &server] {
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        }
+        (client, server)
+    }
+
+    fn parse(raw: &[u8]) -> Result<Option<Incoming>, Bad> {
+        let (mut client, mut server) = pair();
+        client.write_all(raw).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        read_request(&mut server, &mut Vec::new(), Instant::now())
+    }
+
+    /// Получатель на localhost.
+    pub struct Receiver {
+        pub url: String,
+        port: u16,
+        thread: JoinHandle<Vec<String>>,
+    }
+
+    impl Receiver {
+        /// Полученные запросы: ждёт, пока придут все.
+        pub fn requests(self) -> Vec<String> {
+            self.thread.join().unwrap()
+        }
+
+        pub fn bodies(self) -> Vec<String> {
+            self.requests()
+                .into_iter()
+                .map(|r| r.split_once("\r\n\r\n").unwrap().1.to_string())
+                .collect()
+        }
+    }
+
+    /// Отвечает этими кодами по очереди.
+    pub fn receiver(statuses: Vec<u16>) -> Receiver {
+        let answers = statuses
+            .into_iter()
+            .map(|s| format!("HTTP/1.1 {s} -\r\nContent-Length: 0\r\n\r\n"));
+        upstream(answers.collect())
+    }
+
+    fn upstream(answers: Vec<String>) -> Receiver {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 16384];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    data.extend_from_slice(&chunk[..n]);
+                    let end = https::find(&data, b"\r\n\r\n").map(|e| {
+                        let head = String::from_utf8_lossy(&data[..e]).to_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: ")?.parse().ok())
+                            .unwrap_or(0);
+                        e + 4 + len
+                    });
+                    if n == 0 || end.is_some_and(|end| data.len() >= end) {
+                        break;
+                    }
+                }
+                stream.write_all(answer.as_bytes()).unwrap();
+                seen.push(String::from_utf8_lossy(&data).into_owned());
+            }
+            seen
+        });
+        Receiver {
+            url: format!("http://127.0.0.1:{port}"),
+            port,
+            thread,
+        }
+    }
+
+    #[test]
+    fn read_request_parses_bodies_and_reports_cut_input() {
+        // Пустое соединение — не запрос; оборванная голова — 400.
+        assert!(matches!(parse(b""), Ok(None)));
+        assert_eq!(parse(b"GET / HTTP/1.1\r\n").err(), Some(SHORT));
+        assert!(parse(b"BAD\r\n\r\n").is_err());
+        let get = parse(
+            b"GET /v1/thing?x=1 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nX-Extra: yes\r\n\r\n",
+        )
+        .ok()
+        .unwrap()
+        .unwrap();
+        assert_eq!(get.method, Method::Get);
+        assert_eq!(get.target, "/v1/thing?x=1");
+        assert_eq!(get.content_type.as_deref(), Some("application/json"));
+        assert!(get.headers.contains(&("X-Extra".into(), "yes".into())));
+        assert!(get.body.is_empty());
+        assert_eq!(get.shown(), "GET /v1/thing");
+        let long = Incoming {
+            method: Method::Post,
+            target: format!("/{}?q=secret", "a".repeat(130)),
+            content_type: None,
+            headers: Vec::new(),
+            body: Vec::new(),
+            keep_alive: false,
+        };
+        assert_eq!(long.shown().chars().count(), "POST ".len() + 120);
+        let post = parse(post("/v1/things", FORM, "name=widget").as_bytes())
+            .ok()
+            .unwrap()
+            .unwrap();
+        assert_eq!(post.body, b"name=widget");
+        assert_eq!(
+            parse(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc").err(),
+            Some(SHORT)
+        );
+        let big = format!(
+            "POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY + 1
+        );
+        assert_eq!(parse(big.as_bytes()).err(), Some((413, "body too large")));
+        assert_eq!(
+            parse(b"GET / HTTP/1.1\r\nHost: x\r\nX-Bad: \xff\r\n\r\n").err(),
+            Some((400, "not UTF-8"))
+        );
+        // Запрос идёт слишком долго.
+        let (_client, mut server) = pair();
+        let started = Instant::now()
+            .checked_sub(REQUEST_TIME + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            read_request(&mut server, &mut Vec::new(), started).err(),
+            Some((408, "request timeout"))
+        );
+    }
+
+    #[test]
+    fn read_request_reads_chunked_and_expect_continue() {
+        let (mut client, mut server) = pair();
+        client
+            .write_all(
+                b"POST /x HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+        let request = read_request(&mut server, &mut Vec::new(), Instant::now())
+            .ok()
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.body, b"{}");
+        let mut reply = [0u8; 25];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        let head = "POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let chunked = |body: &str| parse(format!("{head}{body}").as_bytes());
+        let done = chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+        assert_eq!(done.ok().unwrap().unwrap().body, b"hello world");
+        assert_eq!(chunked("5\r\nhel").err(), Some(SHORT));
+        assert_eq!(chunked("zz\r\n").err(), Some((400, "bad chunked body")));
+        let big = format!("40001\r\n{}\r\n0\r\n\r\n", "a".repeat(MAX_BODY + 1));
+        assert_eq!(chunked(&big).err(), Some((413, "body too large")));
+
+        // Частичный блок приходит вторым чтением.
+        let (mut client, mut server) = pair();
+        client
+            .write_all(format!("{head}5\r\nhel").as_bytes())
+            .unwrap();
+        let reader =
+            std::thread::spawn(move || read_request(&mut server, &mut Vec::new(), Instant::now()));
+        std::thread::sleep(Duration::from_millis(20));
+        client.write_all(b"lo\r\n0\r\n\r\n").unwrap();
+        let done = reader.join().unwrap().ok().unwrap().unwrap();
+        assert_eq!(done.body, b"hello");
+    }
+
+    #[test]
+    fn a_connection_serves_several_requests_and_errors_close_it() {
+        let dir = scratch("keep");
+        let gate = make_gate(&dir, 1);
+        let two =
+            post("/alerts", "text/plain", "one") + &post("/alerts", JSON, "{\"text\":\"two\"}");
+        let got = ask(&gate, 0, &two);
+        assert_eq!(got.matches("HTTP/1.1 202 -").count(), 2, "{got}");
+        assert_eq!(got.matches("Connection: keep-alive").count(), 2);
+        let bad = post("/alerts", "text/plain", " ") + &post("/alerts", "text/plain", "next");
+        let got = ask(&gate, 0, &bad);
+        assert!(got.starts_with("HTTP/1.1 400 -"), "{got}");
+        assert!(
+            got.contains("Connection: close") && !got.contains("202"),
+            "{got}"
+        );
+        for (app, raw, status) in [
+            // Чужой канал, чужой путь, чужой метод.
+            (1, post("/mail", JSON, "{}"), 404),
+            (0, post("/none", JSON, "{}"), 404),
+            (0, post("/alerts/x", JSON, "{\"text\":\"a\"}"), 404),
+            (0, post("/alerts?x", JSON, "{\"text\":\"a\"}"), 404),
+            (0, "GET /alerts HTTP/1.1\r\nHost: out\r\n\r\n".into(), 405),
+            (0, post("/alerts", JSON, "[]"), 400),
+            (0, post("/alerts", JSON, "{\"msg\":\"a\"}"), 400),
+            (
+                0,
+                post("/alerts", "text/plain", &"x".repeat(MAX_ALERT + 1)),
+                413,
+            ),
+            (0, "BAD\r\n\r\n".into(), 400),
+        ] {
+            let got = ask(&gate, app, &raw);
+            assert!(got.starts_with(&format!("HTTP/1.1 {status} -")), "{got}");
+        }
+        assert_eq!(ask(&gate, 0, ""), "");
+        // Много соединений: следующий запрос — в новом.
+        let (mut client, server) = pair();
+        client.write_all(two.as_bytes()).unwrap();
+        serve(&gate, &gate.core.policy.apps[0], server, &|| true);
+        let mut got = String::new();
+        let _ = client.read_to_string(&mut got);
+        assert_eq!(got.matches("HTTP/1.1 202 -").count(), 1, "{got}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refusals_have_exact_shape() {
+        let (mut client, server) = pair();
+        refuse(&server, &Denied::new(429, "too \"many\"\\now").retry(7));
+        drop(server);
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 429 -\r\n"));
+        assert!(out.contains("Retry-After: 7\r\n"));
+        assert!(out.ends_with("{\"error\":\"too \\\"many\\\"\\\\now\"}\n"));
+    }
+
+    #[test]
+    fn rules_quota_and_answers_of_the_provider() {
+        let dir = scratch("serve");
+        let server = upstream(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nRetry-After: 9\r\nContent-Length: 8\r\n\r\n{\"ok\":1}".into(),
+            "HTTP/1.1 304 Not Modified\r\n\r\n".into(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\nok".into(),
+        ]);
+        let gate = make_gate(&dir, server.port);
+        let get = ask(
+            &gate,
+            0,
+            "GET /pay/v1/thing HTTP/1.1\r\nHost: pay\r\nIdempotency-Key: abc\r\nX-Request: yes\r\nX-Hidden: no\r\n\r\n",
+        );
+        assert!(get.starts_with("HTTP/1.1 200 -\r\n"), "{get}");
+        assert!(get.contains("Content-Type: application/json\r\n"), "{get}");
+        assert!(get.contains("Retry-After: 9\r\n"), "{get}");
+        assert!(
+            get.ends_with("Content-Length: 8\r\n\r\n{\"ok\":1}"),
+            "{get}"
+        );
+        let bare = ask(&gate, 0, "GET /pay/v1/thing HTTP/1.1\r\nHost: pay\r\n\r\n");
+        assert!(bare.starts_with("HTTP/1.1 304 -\r\n"), "{bare}");
+        assert!(bare.contains("Content-Type: application/octet-stream\r\n"));
+        assert!(!bare.contains("Content-Length:"));
+
+        let create = post("/pay/v1/things", FORM, "name=widget");
+        let done = ask(&gate, 0, &create);
+        assert!(done.starts_with("HTTP/1.1 200 -\r\n"), "{done}");
+        let saved = std::fs::read_to_string(dir.join("quotas")).unwrap();
+        assert!(saved.contains("pay/create 1\n"), "{saved}");
+        // Второй запрос упирается в per_day = 1 и до поставщика не доходит.
+        let limited = ask(&gate, 0, &create);
+        assert!(limited.starts_with("HTTP/1.1 429 -\r\n"), "{limited}");
+        assert!(limited.contains("Retry-After: 3600\r\n"), "{limited}");
+        for raw in [
+            post("/pay/v1/things", FORM, "name=other"),
+            post("/pay/v1/things/", FORM, "name=widget"),
+            post("/pay", FORM, "name=widget"),
+            "GET /pay/v1/thing?x=1 HTTP/1.1\r\nHost: pay\r\n\r\n".into(),
+        ] {
+            let no = ask(&gate, 0, &raw);
+            assert!(no.starts_with("HTTP/1.1 403 -\r\n"), "{raw}: {no}");
+        }
+        let seen = server.requests();
+        let first = &seen[0];
+        assert!(first.starts_with("GET /v1/thing HTTP/1.1\r\n"), "{first}");
+        assert!(
+            first.contains("Authorization: Bearer s3cret\r\n"),
+            "{first}"
+        );
+        assert!(first.contains("Idempotency-Key: abc\r\n"), "{first}");
+        assert!(first.contains("X-Request: yes\r\n"), "{first}");
+        assert!(!first.contains("X-Hidden"), "{first}");
+        assert!(seen[2].contains(&format!("Content-Type: {FORM}\r\n")));
+        assert!(seen[2].ends_with("\r\n\r\nname=widget"), "{}", seen[2]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_channel_without_rules_has_one_limit() {
+        let dir = scratch("refund");
+        let gate = make_gate(&dir, 1);
+        let refund = post("/refund", JSON, "{\"id\":1}");
+        let none = ask(&gate, 0, &refund);
+        assert!(
+            none.contains("503") && none.contains("is not set"),
+            "{none}"
+        );
+        let server = upstream(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
+        ]);
+        let url = format!("{}/v1/refunds", server.url);
+        std::fs::write(dir.join("secrets/refund_url"), &url).unwrap();
+        assert!(ask(&gate, 0, &refund).ends_with("\r\n\r\nok"));
+        // Место тратится и на неудачу: 2 из 2.
+        assert!(ask(&gate, 0, &refund).starts_with("HTTP/1.1 429 -"));
+        assert!(ask(&gate, 0, &post("/refund/x", JSON, "{}")).starts_with("HTTP/1.1 404 -"));
+        assert!(server.requests()[0].starts_with("POST /v1/refunds HTTP/1.1\r\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn leaked_keys_are_withheld_and_failures_reported() {
+        let dir = scratch("leak");
+        let server = upstream(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ns3cret".into(),
+            "HTTP/1.1 200 OK\r\nContent-Type: s3cret\r\nContent-Length: 2\r\n\r\nok".into(),
+            "HTTP/1.1 200 OK\r\nRetry-After: s3cret\r\nContent-Length: 2\r\n\r\nok".into(),
+        ]);
+        let gate = make_gate(&dir, server.port);
+        let get = "GET /pay/v1/thing HTTP/1.1\r\nHost: pay\r\n\r\n";
+        for _ in 0..3 {
+            let answer = ask(&gate, 0, get);
+            assert!(answer.starts_with("HTTP/1.1 502 -\r\n"), "{answer}");
+            assert!(answer.contains("the answer contains the key"), "{answer}");
+        }
+        assert_eq!(gate.core.owner.warnings.lock().unwrap().len(), 1);
+        server.requests();
+        // Поставщик не отвечает.
+        let answer = ask(&gate, 0, get);
+        assert!(
+            answer.contains("502") && answer.contains("no answer from the provider"),
+            "{answer}"
+        );
+        // Нет ключа.
+        std::fs::remove_file(dir.join("secrets/pay_key")).unwrap();
+        let answer = ask(&gate, 0, get);
+        assert!(answer.contains("503") && answer.contains("is not set"));
+        // Квоту не записать — запрос не уходит.
+        std::fs::create_dir(dir.join("quotas.new")).unwrap();
+        let answer = ask(&gate, 0, &post("/pay/v1/things", FORM, "name=widget"));
+        assert!(
+            answer.contains("503") && answer.contains("quotas cannot be saved"),
+            "{answer}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queues_and_addresses_over_http() {
+        let dir = scratch("hooks");
+        let gate = make_gate(&dir, 1);
+        let mail = ask(&gate, 0, &post("/mail", JSON, "{}"));
+        assert!(
+            mail.starts_with("HTTP/1.1 202 -") && mail.contains("{\"id\":\"m"),
+            "{mail}"
+        );
+        let add = |url: &str| post("/hooks/targets", JSON, &format!("{{\"url\":{url:?}}}"));
+        let no_key = ask(&gate, 0, &add("https://a.example.com/x"));
+        assert!(no_key.starts_with("HTTP/1.1 503 -"), "{no_key}");
+        std::fs::write(dir.join("secrets/hook_key"), "master").unwrap();
+        let added = ask(&gate, 0, &add("https://a.example.com/x"));
+        assert!(added.starts_with("HTTP/1.1 201 -"), "{added}");
+        assert!(added.contains("\"state\":\"held\",\"secret\":\"whsec_"));
+        let again = ask(&gate, 0, &add("https://a.example.com/x"));
+        assert!(again.starts_with("HTTP/1.1 200 -"), "{again}");
+        let body = |answer: &str| answer.split_once("\r\n\r\n").unwrap().1.to_string();
+        assert_eq!(body(&added), body(&again));
+        let id = body(&added)[7..24].to_string();
+        let sent = ask(&gate, 0, &post(&format!("/hooks/{id}"), JSON, "{}"));
+        assert!(sent.starts_with("HTTP/1.1 202 -"), "{sent}");
+        assert!(gate.status().contains("hooks: 1 of 1000 messages wait"));
+        let of = |method: &str| {
+            let raw = format!("{method} /hooks/targets/{id} HTTP/1.1\r\nHost: out\r\n\r\n");
+            ask(&gate, 0, &raw)
+        };
+        assert!(of("GET").contains("\"state\":\"held\""));
+        assert!(of("DELETE").contains("removed"));
+        assert!(of("GET").starts_with("HTTP/1.1 404 -"));
+        assert!(gate.status().contains("hooks: 0 of 1000 messages wait"));
+
+        ask(&gate, 0, &add("https://b.example.com/x"));
+        let decide = |approve, what: &str| {
+            gate.decide(&super::super::owner::Decision {
+                id: 1,
+                approve,
+                channel: "hooks".into(),
+                what: what.into(),
+            })
+        };
+        assert!(
+            decide(false, "b.example.com")
+                .unwrap()
+                .contains("1 addresses")
+        );
+        assert!(decide(true, "t1").is_err());
+        let denied = ask(&gate, 0, &add("https://b.example.com/y"));
+        assert!(denied.starts_with("HTTP/1.1 403 -"), "{denied}");
+        let over = ask(&gate, 0, &add("https://c.example.com/"));
+        assert!(over.starts_with("HTTP/1.1 429 -"), "{over}");
+        let bad = ask(&gate, 0, &add("https://10.0.0.1/"));
+        assert!(bad.starts_with("HTTP/1.1 400 -"), "{bad}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

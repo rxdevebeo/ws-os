@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Команда wsos (крейт cli/, этап 19, блок Г) из репозитория: собирает её и
+# передаёт ей все аргументы. Выкатка, консоль, сборка выпуска и среда
+# разработки — в ней (`tools/wsos help`):
+#
+#   tools/wsos dev --manifest M.toml [--app DIR] [--base DIR] [--fresh]
+#   tools/wsos dev test --manifest M.toml [--quick] [--check URL]
+#   tools/wsos dev test --wsos [--quick]       сценарии отказов самой WS-OS
+#   tools/wsos cloud-smoke [price|down]       прогон на сервере Hetzner с
+#                                             пределом расходов (tools/cloud-smoke.sh)
+#   tools/wsos deploy HOST --manifest M.toml [--app DIR] [--site FAT.img]
+#                     [--base DIR] [--no-reboot | --live [--exclusive]] [--check URL]
+#   tools/wsos status|logs|rollback|confirm|backup|restore HOST ...
+#
+# Здесь остаётся одно: dev и deploy без --base собирают базу по умолчанию —
+# Bun или Node.js с библиотеками (tools/runtime-rootfs.sh) и терминатор TLS, если манифест его
+# запускает; это скрипты Linux. Та же сборка, что у tools/hetzner.sh deploy:
+# у образа и выпуска одна база. APP_DIR, BASE_DIR — то же, что --app и --base.
+#
+# Пути dev и deploy — от текущего каталога (проект приложения, его .wsos),
+# остальных — от корня репозитория.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+source "$repo/tools/env.sh"
+[[ $WSOS_TARGET_DIR == /* ]] || WSOS_TARGET_DIR=$PWD/$WSOS_TARGET_DIR
+export WSOS_TARGET_DIR
+[[ ${1:-} == cloud-smoke ]] && { shift; exec "$repo/tools/cloud-smoke.sh" "${@:-run}"; }
+
+if [[ ${1:-} == dev && ${2:-} != report ]]; then
+    case " $* " in
+        *" --list "*|*" --help "*|*" -h "*) ;;
+        *)
+            missing=()
+            for bin in qemu-system-x86_64 ssh; do
+                command -v "$bin" >/dev/null || missing+=("$bin")
+            done
+            if [[ ${2:-} == test ]]; then
+                command -v curl >/dev/null || missing+=(curl)
+            fi
+            if [[ -z ${WSOS_KERNEL:-} || " $* " == *" --wsos "* ]]; then
+                for bin in python3 sfdisk mkfs.fat mcopy; do
+                    command -v "$bin" >/dev/null || missing+=("$bin")
+                done
+            elif [[ " $* " == *" --net lab "* ]]; then
+                command -v python3 >/dev/null || missing+=(python3)
+            fi
+            if (( ${#missing[@]} )); then
+                printf 'wsos: missing development tools: %s\n' "${missing[*]}" >&2
+                exit 1
+            fi
+            ;;
+    esac
+fi
+
+# Cargo must run from the checkout to select its pinned Rust toolchain and config.
+command -v cargo >/dev/null || { echo "wsos: cargo is missing; install Rust with rustup" >&2; exit 1; }
+(cd "$repo" && cargo build -q --release -p wsos-cli --target-dir "$WSOS_TARGET_DIR/host") >&2
+wsos=$WSOS_TARGET_DIR/host/release/wsos
+export WSOS_REPO=$repo
+
+case ${1:-} in
+dev)
+    [[ ${2:-} == report ]] && exec "$wsos" "$@"
+    [[ " $* " == *" --help "* || " $* " == *" -h "* ]] && exec "$wsos" "$@"
+    # Сценарии WS-OS и список базы не требуют.
+    [[ ${2:-} == test && " $* " == *" --wsos "* ]] && { cd "$repo"; exec "$wsos" "$@"; }
+    [[ ${2:-} == test && " $* " == *" --list "* ]] && exec "$wsos" "$@"
+    ;;
+deploy) ;; # пути — от каталога проекта, как у dev
+*) cd "$repo"; exec "$wsos" "$@" ;;
+esac
+
+args=("$@")
+manifest= app=${APP_DIR:-} base=${BASE_DIR:-}
+for ((i = 1; i < ${#args[@]}; i++)); do
+    case ${args[i]} in
+    --manifest) manifest=${args[i + 1]:-} ;;
+    --app) app=${args[i + 1]:-} ;;
+    --base) base=${args[i + 1]:-} ;;
+    esac
+done
+extra=()
+if [[ -z $base ]]; then
+    [[ -f $manifest ]] || { echo "wsos: --manifest: release manifest file is missing" >&2; exit 1; }
+    tls_bin=
+    if grep -q '/bin/wsos-tls' "$manifest"; then
+        tls_bin=$("$repo/tools/tls-rs.sh")
+    fi
+    # Со своим каталогом приложения готовые системы не собираются: он заменяет /app.
+    [[ -z $app && $1 != dev ]] || export PHP_APP=${PHP_APP:-}
+    rootfs=$(BUN= TLS_BIN=$tls_bin "$repo/tools/runtime-rootfs.sh" "$(realpath "$manifest")")
+    if [[ $1 == dev ]]; then
+        # Приложение dev берёт само (--app, по умолчанию .): нужна только база.
+        { read -r base; read -r _; } < <("$repo/tools/rootfs-layers.sh" "$rootfs")
+        exec "$wsos" "${args[@]}" --base "$base"
+    fi
+    { read -r base; read -r layer; } < <("$repo/tools/rootfs-layers.sh" "$rootfs")
+    # Приложение — каталог как есть: его же видел wsos dev (`--untested`).
+    extra=(--base "$base" --app "${app:-$layer/app}")
+else
+    [[ " ${args[*]} " == *" --base "* ]] || extra+=(--base "$base")
+    [[ -z $app || " ${args[*]} " == *" --app "* ]] || extra+=(--app "$app")
+fi
+exec "$wsos" "${args[@]}" "${extra[@]}"

@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Порча диска тома (аудит 21 декабря 2026, Х-1, Х-2, У-2):
+#   - испорчен блок одного файла: том монтируется, этот файл отвечает EIO,
+#     остальные читаются, причина — в логе, `status` и метрике; выгрузка его
+#     пропускает и доходит до конца; записанный заново файл снова цел;
+#   - служебный файл, подписанный другим `vault/key`, не принимается:
+#     добавленный в него ключ входа не действует;
+#   - испорчены все суперблоки, рядом пустой диск: ядро его не размечает, а
+#     уходит в режим восстановления.
+#   DATA_BUS — как в tools/test-volume.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
+[[ -x $BUN ]] || { echo "skip volume-damaged: нет $BUN"; exit 0; }
+source tools/env.sh
+mkdir -p out
+work=$(mktemp -d out/test-volume-damaged.XXXXXX)
+keys=$(mktemp -d)
+export HOST_PORT=${HOST_PORT:-19880}
+vm=
+log=
+stop() {
+    [[ -n $vm ]] || return 0
+    kill -9 "$vm" 2>/dev/null || true
+    wait "$vm" 2>/dev/null || true
+    vm=
+}
+cleanup() {
+    stop
+    rm -f "${keys:?}"/{host_ed25519,client,second}{,.pub} "${keys:?}/authorized_keys"
+    rmdir "${keys:?}"
+}
+trap cleanup EXIT
+fail() {
+    echo "FAIL volume-damaged: $*, лог: $log" >&2
+    exit 1
+}
+
+for key in host_ed25519 client second; do
+    ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"
+done
+cp "$keys/client.pub" "$keys/authorized_keys"
+rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+mkdir -p "$work/config"/{ssh,vault}
+python3 -I tools/ssh-keys.py host-seed "$keys/host_ed25519" >"$work/config/ssh/host_ed25519"
+export FIRMWARE=${FIRMWARE:-bios}
+image() { # image ФАЙЛ — образ со своим vault/key
+    python3 -c 'import secrets; print(secrets.token_hex(32))' >"$work/config/vault/key"
+    WSOS_SSH_DIR="$keys" WSOS_TEST_ROUTES=1 OUT="$1" ROOTFS="$rootfs" \
+        MANIFEST=manifests/volume.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
+        { tail -30 "$work/build.log" >&2; exit 1; }
+}
+image "$work/wsos.img"
+image "$work/other.img"
+
+data=$work/data.img
+blank=$work/blank.img
+truncate -s 256M "$data" "$blank"
+
+marker() {
+    for ((i = 0; i < 900; i++)); do
+        grep -aq -- "$1" "$log" 2>/dev/null && return
+        kill -0 "$vm" 2>/dev/null || break
+        sleep .2
+    done
+    fail "нет строки '$1'"
+}
+boot() { # boot ИМЯ СТРОКА [ОБРАЗ] [ВТОРОЙ_ДИСК]
+    log=$work/$1.log
+    MACHINE=q35 MEMORY=2G CPU=max APP_PORT=3000 IMG="${3:-$work/wsos.img}" DISK= RELEASE_DISK= \
+        DATA_DISK="$data" FILES_DISK="${4:-}" tools/qemu.sh </dev/null >"$log" 2>&1 &
+    vm=$!
+    marker "$2"
+}
+console() { # console КЛЮЧ КОМАНДА…
+    local key=$1
+    shift
+    timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes \
+        -i "$keys/$key" wsos@127.0.0.1 "$@"
+}
+get() { curl --silent --show-error --max-time 60 "http://127.0.0.1:$((HOST_PORT + 2))$1"; }
+# Портит на диске каждое вхождение строки $1.
+spoil() {
+    python3 -I - "$data" "$1" <<'EOF'
+import sys
+path, text = sys.argv[1], sys.argv[2].encode()
+disk = open(path, "r+b")
+raw, at, n = disk.read(), 0, 0
+while (at := raw.find(text, at)) >= 0:
+    disk.seek(at)
+    disk.write(bytes([raw[at] ^ 1]))
+    at, n = at + 1, n + 1
+sys.exit(0 if n else "строки на диске нет")
+EOF
+}
+
+ready='volume app listening'
+bad=BAD-$(printf 'x%.0s' {1..80})
+boot first "$ready"
+[[ $(get "/file?name=good.txt&data=good-v1") == ok ]] || fail "good.txt"
+[[ $(get "/file?name=bad.txt&data=$bad") == ok ]] || fail "bad.txt"
+console client key add "$(cat "$keys/second.pub")" </dev/null >/dev/null || fail "key add"
+console second version </dev/null >/dev/null || fail "добавленный ключ не действует"
+stop
+
+# Другой vault/key: подпись .wsos/keys не сходится.
+boot other "$ready" "$work/other.img"
+grep -aq "WARNING: .wsos/keys is ignored: its signature does not match" "$log" || fail "нет строки о подписи: $(grep -a 'volume:' "$log" | head -5)"
+console second version </dev/null >/dev/null 2>&1 && fail "ключ из файла с чужой подписью действует"
+console client status </dev/null | grep -q "volume-files-refused\|without a valid signature" || fail "status молчит о непринятом файле"
+stop
+echo "ok   служебный файл с чужой подписью не принят, ключ из него не действует"
+
+spoil "$bad" || fail "порча bad.txt"
+boot damaged "$ready"
+grep -aq "ERROR: file .*bad.txt: .*answers EIO" "$log" || fail "нет строки об испорченном файле: $(grep -a 'volume:' "$log" | head -5)"
+[[ $(get "/read?name=good.txt") == good-v1 ]] || fail "good.txt не читается"
+out=$(get "/read?name=bad.txt")
+[[ $out == *EIO* ]] || fail "bad.txt вместо EIO: $out"
+console second version </dev/null >/dev/null || fail "подписанный файл ключей не принят своим ядром"
+out=$(console client status </dev/null)
+grep -q "bad.txt" <<<"$out" || fail "status молчит об испорченном файле: $out"
+curl --silent --max-time 5 "http://127.0.0.1:$HOST_PORT/metrics" | grep -q "^vol_damaged_files 1$" || fail "нет vol_damaged_files 1"
+console client volume export </dev/null >"$work/export.tar" || fail "volume export"
+list=$(tar -tf "$work/export.tar") || fail "архив не читается"
+grep -q "good.txt" <<<"$list" || fail "в архиве нет good.txt: $list"
+grep -q "bad.txt" <<<"$list" && fail "в архиве испорченный файл"
+[[ $(get "/file?name=bad.txt&data=bad-v2") == ok ]] || fail "bad.txt не записать заново"
+stop
+echo "ok   испорченный файл отвечает EIO, остальной том работает, выгрузка полная без него"
+
+boot again "$ready"
+grep -aq "answers EIO" "$log" && fail "файл всё ещё испорчен"
+[[ $(get "/read?name=bad.txt") == bad-v2 ]] || fail "bad.txt после записи заново"
+stop
+echo "ok   файл, записанный заново, снова цел"
+
+# Все суперблоки: метка цела, сумма — нет.
+python3 -I - "$data" <<'EOF'
+import sys
+disk = open(sys.argv[1], "r+b")
+for block in (0, 1, 16384, 16385):
+    disk.seek(block * 4096)
+    assert disk.read(8) == b"WSOSST01", block
+    disk.seek(block * 4096 + 100)
+    byte = disk.read(1)
+    disk.seek(-1, 1)
+    disk.write(bytes([byte[0] ^ 1]))
+EOF
+boot lost "recovery mode" "$work/wsos.img" "$blank"
+grep -aq "ERROR: .*blank, but not formatted" "$log" || fail "нет отказа размечать пустой диск: $(grep -a 'volume:' "$log" | head -5)"
+grep -aq "blank disk formatted" "$log" && fail "пустой диск размечен"
+stop
+python3 -I - "$blank" <<'EOF' || fail "на пустой диск что-то записано"
+import sys
+disk = open(sys.argv[1], "rb")
+while chunk := disk.read(1 << 24):
+    if chunk.count(0) != len(chunk):
+        sys.exit(1)
+EOF
+echo "ok   том повреждён, рядом пустой диск: он не размечен, машина в режиме восстановления"
+rm -rf "${work:?}"

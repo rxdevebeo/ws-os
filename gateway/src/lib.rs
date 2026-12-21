@@ -1,0 +1,2287 @@
+//! Автомат соединения входной точки WS-OS (`kernel/src/gateway.rs`): запрос
+//! за запросом от клиента, PROXY от терминатора TLS, здоровье машины,
+//! домены, кэш ответов, допуск контура, обмен с программой (тело запроса,
+//! `100 Continue`, 1xx, `101` и туннель, тело ответа), повтор на новом
+//! соединении, keep-alive с обеих сторон.
+//!
+//! Ввода-вывода здесь нет: сокет клиента — [`Read`] и [`Write`], соединение
+//! с программой — [`Upstream`], а время, таймеры, пределы, кэш, контур,
+//! экземпляры и метрики даёт [`Env`]. Ядро подставляет свои сокеты и
+//! таблицы, модельный фаззер (`fuzz/`) — сценарий клиента и программы и
+//! проверяет, что клиент и программа увидели (`check`).
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod accel;
+pub mod breach;
+#[cfg(feature = "check")]
+pub mod check;
+pub mod conditional;
+pub mod files;
+pub mod neighbours;
+pub mod ring3;
+pub mod scan;
+pub mod tunnels;
+
+use alloc::string::{String, ToString as _};
+use alloc::vec::Vec;
+use core::future::Future;
+use core::net::IpAddr;
+use core::ops::Range;
+use embassy_futures::select::{Either, select};
+pub use wsos_control::Outcome;
+use wsos_http1::{Body, Chunked, Method, ProxyHeader, Reject, Request, Response, TraceContext};
+
+/// Сокет клиента: чтение. `Ok(0)` — клиент закрыл.
+pub trait Read {
+    fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = Result<usize, ()>>;
+}
+
+/// Сокет клиента: запись.
+pub trait Write {
+    fn write(&mut self, data: &[u8]) -> impl Future<Output = Result<usize, ()>>;
+    fn flush(&mut self) -> impl Future<Output = Result<(), ()>>;
+}
+
+/// Соединение с программой (127.0.0.1).
+pub trait Upstream {
+    /// `Ok(0)` — программа закрыла.
+    fn read(&self, buf: &mut [u8]) -> impl Future<Output = Result<usize, ()>>;
+    fn write(&self, data: &[u8]) -> impl Future<Output = Result<usize, ()>>;
+    /// Сколько байт программа уже забрала из соединения (за всё время).
+    fn untouched(&self) -> bool;
+    /// Сбросить (RST): программа узнаёт сразу.
+    fn reset(&self);
+}
+
+/// Трассировка запроса (`request_trace.rs`).
+pub trait Trace {
+    /// Идентификаторы для программы и клиента; `None` — заголовки запроса и
+    /// ответа не трогать.
+    fn context(&self) -> Option<&TraceContext>;
+    /// Чей запрос и куда.
+    fn request(&mut self, _client: IpAddr, _target: &[u8]) {}
+    /// Запрос прошёл фазу (у повтора на новом соединении — последний раз).
+    fn mark(&self, _phase: Phase) {}
+    /// Запрос отдан экземпляру программы на порту `port` (повтор — снова).
+    fn instance(&self, _port: u16) {}
+    /// Идентификатор из PROXY v2 доверенного терминатора.
+    fn tls_connection(&mut self, _number: u64) {}
+    /// Конец запроса: код ответа клиенту и дошёл ли он.
+    fn finish(self, status: Option<u16>, completed: bool);
+}
+
+/// Фазы запроса по порядку.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    /// Решено, какой программе запрос (домены, доступ, пределы).
+    Routed,
+    /// Поиск в кэше закончен промахом (с ожиданием чужого промаха).
+    Missed,
+    /// Ответ взят из кэша.
+    Hit,
+    /// Контур допустил запрос (очередь).
+    Admitted,
+    /// Есть соединение с программой.
+    Connected,
+    /// Программе передан весь запрос.
+    Sent,
+    /// Программа прислала заголовок ответа.
+    Answered,
+}
+
+/// Запрос, допущенный контуром: итог уходит контуру при сбросе.
+pub trait Flight {
+    fn set_outcome(&mut self, outcome: Outcome);
+}
+
+/// Экземпляр программы, выбранный для запроса (держит счёт нагрузки).
+pub trait Instance {
+    fn port(&self) -> u16;
+}
+
+/// Ведущий промах кэша: ответ сохраняется по мере пересылки клиенту.
+pub trait Fill {
+    type Capture: Capture;
+    /// Ответ годится для кэша — начать запись.
+    fn capture(&mut self, response: &Response, head: &[u8], traced: bool) -> Option<Self::Capture>;
+    fn store(self, capture: Self::Capture);
+}
+
+pub trait Capture {
+    fn push(&mut self, data: &[u8]);
+}
+
+/// Итог поиска в кэше.
+pub enum Found<H, F> {
+    /// Ответ из кэша.
+    Hit(H),
+    /// Промах.
+    Fetch {
+        /// Этот запрос ведущий, ответ сохранить.
+        fill: Option<F>,
+        /// Прежний ответ: отдать вместо ошибки программы (`stale-if-error`).
+        fallback: Option<H>,
+    },
+}
+
+/// Решение доменов (этап 14) для запроса.
+pub enum Decision<H, F> {
+    Proxy(Proxy<H>),
+    /// Файл выпуска.
+    File(FileReply<H, F>),
+    /// Готовый ответ и можно ли ждать следующий запрос.
+    Respond(Vec<u8>, bool),
+    /// Закрыть без ответа.
+    Close,
+}
+
+/// Ответ файлом выпуска ([`files::reply`]).
+pub struct FileReply<H, F> {
+    /// Заголовок с пустой строкой в конце, без `Connection`.
+    pub head: Vec<u8>,
+    /// Файл и какие его байты слать; `None` — ответ без тела.
+    pub body: Option<(F, Range<u64>)>,
+    /// Можно ли ждать следующий запрос (тело запроса не читалось).
+    pub keep: bool,
+    /// Место `limit_conn`.
+    pub hold: Option<H>,
+}
+
+/// Блок домена: куда и с какими настройками.
+pub struct Proxy<H> {
+    pub port: u16,
+    pub cache: bool,
+    pub timeout_ms: Option<u32>,
+    pub max_body: Option<u64>,
+    pub headers: Vec<u8>,
+    /// Строки, которые ставятся, только если такого заголовка у ответа нет
+    /// (`security_headers`).
+    pub defaults: Vec<u8>,
+    /// Серверы других программ на том же домене.
+    pub neighbours: neighbours::Neighbours,
+    /// Место `limit_conn`: держится до конца ответа.
+    pub hold: Option<H>,
+}
+
+/// Счётчики, которые автомат увеличивает (`metrics.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Metric {
+    Requests,
+    H2Conns,
+    /// Соединение терминатора без PROXY, с адресом, которого нет среди
+    /// принятых соединений, или с запросом после ухода клиента: закрыто.
+    ProxyRejected,
+    H2Streams,
+    RejectedHeap,
+    BodyTooLarge,
+    WebsocketRejected,
+    WebsocketTotal,
+    AbandonedQueued,
+    AbandonedUpstream,
+    AbandonedResponse,
+    Yielded,
+    Upstream,
+    UpstreamReused,
+    UpstreamRetried,
+    StaleIfError,
+    CacheHits,
+    CacheStale,
+    CacheMisses,
+    CacheCoalesced,
+    CachePass,
+    CacheBypass,
+    CacheStored,
+    CacheRejected,
+    CacheUncacheable,
+    CacheRefreshes,
+    CacheRefreshFailed,
+    DomainUnknown,
+    DomainMisdirected,
+    DomainForbidden,
+    DomainLimited,
+    /// Ответ файлом выпуска.
+    Files,
+    Responses,
+    Responses5xx,
+    ConnSlow,
+    /// Программа не начала ответ к жёсткому сроку: `504`, место освобождено.
+    DeadlineExceeded,
+    UpstreamErrors,
+    Rejected,
+}
+
+/// Сроки и пределы (`config.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    /// Заголовок запроса целиком (от первого его байта), мс.
+    pub header_timeout_ms: u64,
+    /// Простой keep-alive между запросами до первого байта следующего, мс
+    /// (RESILIENCE Т2: больше простоя балансировщиков, 60–75 с; ядро может
+    /// заменить значением манифеста — [`Env::keepalive_ms`]).
+    pub keepalive_idle_ms: u64,
+    /// То же, когда обработчики почти все заняты.
+    pub header_pressure_ms: u64,
+    /// Ожидание заголовка ответа и каждой порции тела, мс.
+    pub response_timeout_ms: u64,
+    /// Простой долгого ответа (`text/event-stream`) между
+    /// порциями, мс — как у туннеля WebSocket.
+    pub stream_idle_ms: u64,
+    /// Ожидание каждой порции тела запроса, мс.
+    pub write_progress_timeout_ms: u64,
+    /// Предел тела без доменов (`None` — без предела).
+    pub max_body: Option<u64>,
+    /// Наименьшая средняя скорость тела запроса, байт/с.
+    pub min_body_rate: u64,
+    /// После какого времени тела проверяется скорость, мс.
+    pub send_rate_window_ms: u64,
+    /// Ведущий промах кэша, чей клиент читает дольше, отпускает заполнение, мс.
+    pub cache_slow_leader_ms: u64,
+    /// Запас к сроку ответа программы до жёсткого `504`, мс.
+    pub deadline_grace_ms: u64,
+}
+
+pub struct Opened<U> {
+    pub channel: U,
+    pub reused: bool,
+    /// Prefix already accepted by the application pipe during open.
+    pub sent: usize,
+}
+
+/// Окружение соединения: всё, что не байты клиента. Один на соединение.
+pub trait Env {
+    type Up: Upstream;
+    type Trace: Trace;
+    /// Соединение клиента, принятое терминатором TLS.
+    type Client: Copy;
+    type Flight: Flight;
+    type Instance: Instance;
+    type Fill: Fill;
+    type Hit;
+    type Slot;
+    type Hold;
+    /// Файл выпуска или хранилища `/files` ([`accel`]): держит его, пока идёт
+    /// ответ.
+    type File;
+
+    fn config(&self) -> &Config;
+    fn now_us(&self) -> u64;
+    fn sleep_until(&self, deadline_us: u64) -> impl Future<Output = ()>;
+    fn count(&self, metric: Metric);
+
+    // Соединение клиента.
+    /// Клиент закрыл или сбросил соединение (будит).
+    fn peer_gone(&self) -> impl Future<Output = ()>;
+    fn peer_gone_now(&self) -> bool;
+    /// Адрес держит больше своей доли обработчиков, а другие ждут.
+    fn should_yield(&self) -> bool;
+    /// Обработчики почти все заняты: срок заголовка короче.
+    fn under_pressure(&self) -> bool;
+    /// Есть ли сейчас принятое терминатором TLS соединение с `addr:port` на той
+    /// стороне. Адрес из PROXY — слова терминатора: захваченный назвал бы
+    /// любой и обошёл бы лимиты и списки.
+    fn client_connected(&self, addr: IpAddr, port: u16) -> Option<Self::Client>;
+    /// Подключён ли ещё клиент: спрашивается перед каждым запросом, иначе
+    /// терминатор слал бы запросы от имени ушедшего.
+    fn client_alive(&self, client: Self::Client) -> bool;
+    /// Адрес клиента из PROXY.
+    fn set_client(&self, addr: IpAddr);
+    /// Простой keep-alive между запросами, мс.
+    fn keepalive_ms(&self) -> u64 {
+        self.config().keepalive_idle_ms
+    }
+    /// Адрес из `trusted_proxies`: его слово об адресе клиента принимается.
+    fn trusted_proxy(&self, _addr: IpAddr) -> bool {
+        false
+    }
+    /// Жёсткое решение на адрес клиента за балансировщиком (кадры идут с
+    /// адреса балансировщика, фильтр кадров клиента не видит): 403.
+    fn client_banned(&self, _addr: IpAddr) -> bool {
+        false
+    }
+
+    // Пределы и сигналы.
+    fn signal_bad_request(&self, client: IpAddr);
+    /// Лимит запросов на адрес: `Err(секунд до повтора)`.
+    fn admit_addr(&self, client: IpAddr) -> Result<(), u32>;
+    fn heap_low(&self) -> bool;
+    /// Здорова ли машина (`/.wsos/healthz`).
+    fn healthy(&self) -> bool;
+    /// Срок ответа программы, мс (`gateway_deadline_ms`; `None` — без
+    /// срока). Программа видит его в `X-WSOS-Deadline`; не начала ответ к
+    /// сроку с запасом (`deadline_grace_ms`) — `504`, соединение с ней
+    /// обрывается.
+    fn deadline_ms(&self) -> Option<u64>;
+    /// Время Unix, мс (для `X-WSOS-Deadline`).
+    fn unix_ms(&self) -> u64;
+    fn trace(&self, method: Method, h2: bool) -> Option<Self::Trace>;
+    /// Запрос в окне метрик: длительность и успех.
+    fn record(&self, duration_us: u64, ok: bool);
+
+    // Домены и кэш.
+    fn domains(&self) -> bool;
+    fn decide(
+        &self,
+        request: &Request,
+        head: &[u8],
+        scheme: Scheme<'_>,
+        client: IpAddr,
+    ) -> impl Future<Output = Decision<Self::Hold, Self::File>>;
+    /// Готовый ответ вместо программы `target` (карантин) и можно ли ждать
+    /// следующий запрос; `None` — к программе.
+    fn notice(&self, _target: u16, _request: &Request) -> Option<(Vec<u8>, bool)> {
+        None
+    }
+    /// Итог запроса к программе `target`: ошибка — её 5xx, 502 или 504.
+    fn answered(&self, _target: u16, _error: bool) {}
+    /// Поиск в кэше; `None` — запрос мимо кэша. Попадание — только у `GET`
+    /// и `HEAD` без тела запроса. Ядро само запускает
+    /// фоновое обновление устаревшего ответа.
+    fn cache_lookup(
+        &self,
+        request: &Request,
+        head: &[u8],
+        up: &wsos_http1::Upstream<'_>,
+        target: u16,
+        h2: bool,
+        deadline_us: u64,
+    ) -> impl Future<Output = Option<Found<Self::Hit, Self::Fill>>>;
+    fn hit_head(&self, hit: &Self::Hit, keep: bool) -> Vec<u8>;
+    fn hit_body<'a>(&self, hit: &'a Self::Hit) -> impl Iterator<Item = &'a [u8]>;
+
+    // Программа.
+    /// Место туннеля WebSocket: `Err(код)` — 429 или 503.
+    fn websocket(&self, client: IpAddr) -> Result<Self::Slot, u16>;
+    /// Место долгого ответа (SSE): общее с туннелями WebSocket.
+    fn stream(&self, client: IpAddr) -> Result<Self::Slot, u16> {
+        self.websocket(client)
+    }
+    /// Через долгий ответ прошли байты; `false` — место вытеснено (ответ
+    /// закрывается).
+    fn stream_alive(&self, _slot: &Self::Slot) -> bool {
+        true
+    }
+    /// Готово, когда место долгого ответа вытеснено. Поток событий молчит
+    /// минутами: без этого вытесненный ответ висел до срока простоя, держа
+    /// обработчик и канал к программе вне счёта мест (аудит 2026-12-16, H3).
+    fn stream_evicted(&self, _slot: &Self::Slot) -> impl Future<Output = ()> {
+        core::future::pending()
+    }
+    /// Допуск контура: сразу, после очереди или отказ.
+    fn acquire(
+        &self,
+        target: u16,
+        client: IpAddr,
+    ) -> impl Future<Output = Result<Self::Flight, Stop>>;
+    /// Проверка ухода клиента должна выполняться там, где находится очередь.
+    #[allow(async_fn_in_trait)]
+    async fn acquire_connected(&self, target: u16, client: IpAddr) -> Result<Self::Flight, Stop> {
+        match select(self.acquire(target, client), self.peer_gone()).await {
+            // Билет и уход клиента могли прийти вместе.
+            Either::First(Ok(flight)) if self.peer_gone_now() => drop(flight),
+            Either::First(result) => return result,
+            Either::Second(()) => {}
+        }
+        self.count(Metric::AbandonedQueued);
+        Err(Stop::Close)
+    }
+    fn instance(&self, target: u16) -> impl Future<Output = Self::Instance>;
+    fn idle_take(&self, port: u16) -> Option<Self::Up>;
+    fn idle_put(&self, port: u16, up: Self::Up);
+    fn connect(&self, port: u16) -> impl Future<Output = Result<Self::Up, Stop>>;
+    /// Only complete requests may use an idle channel. An IPC broker can
+    /// submit the first bytes in the same round trip as opening the channel.
+    #[allow(async_fn_in_trait)]
+    async fn open_upstream(
+        &self,
+        port: u16,
+        try_idle: bool,
+        _initial: &[u8],
+    ) -> Result<Opened<Self::Up>, Stop> {
+        if try_idle && let Some(channel) = self.idle_take(port) {
+            return Ok(Opened {
+                channel,
+                reused: true,
+                sent: 0,
+            });
+        }
+        Ok(Opened {
+            channel: self.connect(port).await?,
+            reused: false,
+            sent: 0,
+        })
+    }
+    /// Итог экземпляра: ответ получен (`true`) или ошибка 502–504.
+    fn suspect(&self, port: u16, ok: bool);
+    /// Есть ли у программы `target` хранилище файлов: тогда её ответ с
+    /// `X-Accel-Redirect` заменяется файлом.
+    fn stores(&self, _target: u16) -> bool {
+        false
+    }
+    /// Файл хранилища программы по пути из заголовка; `None` — нет такого.
+    fn stored(&self, _target: u16, _path: &str) -> Option<accel::Found<Self::File>> {
+        None
+    }
+    /// Шлёт заголовок и за ним байты файла. После заголовка ошибка диска —
+    /// только обрыв соединения.
+    fn send_file<W: Write>(
+        &self,
+        wr: &mut W,
+        head: &[u8],
+        file: &Self::File,
+        range: Range<u64>,
+    ) -> impl Future<Output = Result<(), Stop>>;
+    /// Туннель WebSocket до конца (вытеснение — по `slot`).
+    fn tunnel(&self, up: &Self::Up, slot: Option<&Self::Slot>) -> impl Future<Output = ()>;
+}
+
+/// Почему обмен прерван.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// Ответить клиенту ошибкой и закрыть (ответ ещё не начат).
+    Error(u16, &'static str, Option<u32>),
+    /// Закрыть молча: клиент ушёл, тайм-аут простоя, ответ уже начат.
+    Close,
+}
+
+impl From<Reject> for Stop {
+    fn from(r: Reject) -> Self {
+        Stop::Error(r.status(), r.reason(), None)
+    }
+}
+
+/// Соединение клиента.
+#[derive(Debug, Clone, Copy)]
+pub struct Conn {
+    /// Адрес на той стороне сокета.
+    pub peer: IpAddr,
+    /// Порт входной точки (программы).
+    pub port: u16,
+    /// Соединение терминатора TLS: первым идёт PROXY, и адрес клиента в нём
+    /// сверяется с [`Env::client_connected`]. Без верного PROXY соединение
+    /// закрывается: адрес терминатора — свой, и лимиты на него не действуют.
+    pub from_terminator: bool,
+    /// Соединение доверенного балансировщика (`trusted_proxies`, RESILIENCE
+    /// Т3): первым может идти PROXY v1/v2, а адрес клиента запроса — в
+    /// `X-Forwarded-For` (правый, не принадлежащий доверенным, как
+    /// `real_ip_recursive` у nginx), схема — в `X-Forwarded-Proto`.
+    pub from_proxy: bool,
+}
+
+/// Начинается ли соединение строкой PROXY: v1 — `PROXY `, v2 — подпись
+/// из 12 байт. `More` — данных пока меньше, чем нужно, чтобы решить.
+enum ProxyStart {
+    Yes,
+    No,
+    More,
+}
+
+fn proxy_start(buf: &[u8]) -> ProxyStart {
+    const V1: &[u8] = b"PROXY ";
+    const V2: &[u8] = b"\r\n\r\n\0\r\nQUIT\n";
+    let matches = |sig: &[u8]| {
+        let n = buf.len().min(sig.len());
+        buf[..n] == sig[..n]
+    };
+    if buf.is_empty() {
+        return ProxyStart::More;
+    }
+    for sig in [V1, V2] {
+        if matches(sig) {
+            return if buf.len() >= sig.len() {
+                ProxyStart::Yes
+            } else {
+                ProxyStart::More
+            };
+        }
+    }
+    ProxyStart::No
+}
+
+/// Значения поля `name` в сыром заголовке запроса, по строкам (входная
+/// точка вырезает `X-Forwarded-*` из полей для программы, поэтому
+/// [`Request::header`] их не видит).
+fn raw_field<'a>(head: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+    head.split(|&b| b == b'\n').skip(1).filter_map(move |line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let colon = line.iter().position(|&b| b == b':')?;
+        line[..colon]
+            .trim_ascii()
+            .eq_ignore_ascii_case(name)
+            .then(|| &line[colon + 1..])
+    })
+}
+
+/// Адрес клиента по `X-Forwarded-For` от доверенного балансировщика: справа
+/// налево первый, не принадлежащий доверенным (`real_ip_recursive`). Все
+/// доверенные — самый левый. Поля нет — `Ok(None)`: адрес соединения.
+/// Записи левее клиента пишет сам клиент, их не разбираем; неразборчивая
+/// запись до клиента (среди адресов балансировщиков) — `Err`.
+fn forwarded_client(head: &[u8], trusted: impl Fn(IpAddr) -> bool) -> Result<Option<IpAddr>, ()> {
+    let parse = |item: &[u8]| -> Option<IpAddr> {
+        let text = core::str::from_utf8(item.trim_ascii()).ok()?;
+        // `[2001:db8::1]:443` и `203.0.113.5:443` — с портом.
+        let text = text
+            .strip_prefix('[')
+            .and_then(|t| t.split_once(']'))
+            .map(|(a, _)| a)
+            .or_else(|| {
+                text.split_once(':')
+                    .filter(|(_, rest)| !rest.contains(':'))
+                    .map(|(a, _)| a)
+            })
+            .unwrap_or(text);
+        text.parse().ok()
+    };
+    // Поля по строкам: последняя строка — ближайший балансировщик.
+    let lines: Vec<&[u8]> = raw_field(head, b"x-forwarded-for").collect();
+    let mut leftmost = None;
+    for item in lines.iter().rev().flat_map(|v| v.rsplit(|&b| b == b',')) {
+        let addr = parse(item).ok_or(())?;
+        if !trusted(addr) {
+            return Ok(Some(addr));
+        }
+        leftmost = Some(addr);
+    }
+    Ok(leftmost)
+}
+
+/// Порция тела ответа от программы к сроку `deadline_us`. У долгого ответа
+/// (`long`) — и уход клиента, и вытеснение места: поток событий молчит
+/// минутами, и без этого ушедший клиент или вытесненный ответ держали бы
+/// обработчик до следующей порции.
+async fn read_body<E: Env>(
+    env: &E,
+    up: &E::Up,
+    buf: &mut [u8],
+    deadline_us: u64,
+    long: Option<&E::Slot>,
+) -> Result<usize, Stop> {
+    let read = until(env, deadline_us, up.read(buf));
+    let got = if let Some(slot) = long {
+        match select(read, select(env.peer_gone(), env.stream_evicted(slot))).await {
+            Either::First(r) => r,
+            Either::Second(_) => return Err(Stop::Close),
+        }
+    } else {
+        read.await
+    };
+    got.ok_or(Stop::Close)?.map_err(|_| Stop::Close)
+}
+
+/// Ответ — поток событий (`Content-Type: text/event-stream`).
+fn is_event_stream(response: &wsos_http1::Response, head: &[u8]) -> bool {
+    response.fields(head).any(|(name, value)| {
+        name.eq_ignore_ascii_case(b"content-type")
+            && value
+                .split(|&b| b == b';')
+                .next()
+                .is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
+    })
+}
+
+/// Как пришёл запрос: по схеме выбираются заголовки и редирект, а имя из
+/// рукопожатия TLS этой машины должно подходить к `Host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme<'a> {
+    Http,
+    /// HTTPS до доверенного балансировщика.
+    Https,
+    /// От терминатора этой машины, с именем SNI.
+    Tls(Option<&'a str>),
+}
+
+/// Путь здоровья машины во входной точке (FAILURES С13).
+pub const HEALTH_PATH: &[u8] = b"/.wsos/healthz";
+
+/// Соединение целиком: обмены, затем ответ-ошибка, если он положен.
+/// Возвращает код ответа-ошибки (`None` — без него).
+pub async fn run<E: Env, R: Read, W: Write>(
+    env: &E,
+    rd: &mut R,
+    wr: &mut W,
+    conn: Conn,
+) -> Option<u16> {
+    let mut active = Active {
+        trace: None,
+        head: false,
+    };
+    let result = serve(env, rd, wr, conn, &mut active).await;
+    let Active { trace, head } = active;
+    let mut status_sent = None;
+    if let Err(Stop::Error(status, reason, retry)) = result {
+        status_sent = Some(status);
+        // 503 — отказ контура (свои счётчики у `acquire`), 502/504 —
+        // ошибка программы, остальное — отказ разбора.
+        match status {
+            502 | 504 => env.count(Metric::UpstreamErrors),
+            503 => {}
+            _ => env.count(Metric::Rejected),
+        }
+        let mut out = Vec::new();
+        wsos_http1::write_error(status, reason, retry, &mut out);
+        // Ответ на HEAD — без тела (RFC 9110, 9.3.2): иначе его байты
+        // клиент принял бы за начало следующего ответа.
+        if head && let Some(end) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+            out.truncate(end + 4);
+        }
+        tag_response(trace.as_ref().and_then(|t: &E::Trace| t.context()), &mut out);
+        let _ = write_all(wr, &out).await;
+    }
+    if let Some(trace) = trace {
+        trace.finish(status_sent, false);
+    }
+    status_sent
+}
+
+pub fn tag_response(trace: Option<&TraceContext>, response: &mut Vec<u8>) {
+    if let Some(trace) = trace {
+        trace.tag_response(response);
+    }
+}
+
+/// Код ответа из строки статуса.
+pub fn response_status(head: &[u8]) -> Option<u16> {
+    let digits = head.get(9..12)?;
+    if digits.iter().all(u8::is_ascii_digit) {
+        Some(
+            digits
+                .iter()
+                .fold(0, |code, digit| code * 10 + u16::from(digit - b'0')),
+        )
+    } else {
+        None
+    }
+}
+
+/// Вставляет строки `extra` в конец заголовка ответа (перед пустой строкой).
+pub fn inject(out: &mut Vec<u8>, head_start: usize, extra: &[u8]) {
+    if extra.is_empty() {
+        return;
+    }
+    if let Some(i) = out[head_start..].windows(4).position(|w| w == b"\r\n\r\n") {
+        let at = head_start + i + 2;
+        out.splice(at..at, extra.iter().copied());
+    }
+}
+
+/// Вставляет строки `lines`, кроме тех, чей заголовок у ответа уже есть.
+pub fn inject_missing(out: &mut Vec<u8>, lines: &[u8]) {
+    for line in lines.split_inclusive(|&b| b == b'\n') {
+        let name = line.split(|&b| b == b':').next().unwrap_or(line);
+        if !conditional::has_field(out, name) {
+            inject(out, 0, line);
+        }
+    }
+}
+
+impl Site {
+    /// Заголовки блока домена — в заголовок ответа.
+    fn tag(&self, out: &mut Vec<u8>) {
+        self.neighbours.strip(out);
+        inject(out, 0, &self.headers);
+        inject_missing(out, &self.defaults);
+    }
+}
+
+async fn write_all<W: Write>(w: &mut W, mut data: &[u8]) -> Result<(), Stop> {
+    while !data.is_empty() {
+        let n = w.write(data).await.map_err(|_| Stop::Close)?;
+        if n == 0 {
+            return Err(Stop::Close);
+        }
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+/// Отправляет `data` программе. Каждая порция — не дольше `timeout_ms` и
+/// только пока клиент на связи: программа, которая не читает запрос, иначе
+/// держала бы обработчик и место в контуре без срока. `failed` — ответ,
+/// если программа закрыла соединение.
+async fn write_up<E: Env>(
+    env: &E,
+    up: &E::Up,
+    mut data: &[u8],
+    timeout_ms: u64,
+    failed: impl Fn() -> Stop,
+) -> Result<(), Stop> {
+    while !data.is_empty() {
+        let write = until(env, deadline(env, timeout_ms), up.write(data));
+        let n = match select(write, env.peer_gone()).await {
+            Either::First(Some(Ok(n))) if n > 0 => n,
+            Either::First(Some(_)) => return Err(failed()),
+            Either::First(None) => return Err(Stop::Error(504, "Gateway Timeout", None)),
+            Either::Second(()) => {
+                env.count(Metric::AbandonedUpstream);
+                return Err(Stop::Close);
+            }
+        };
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+/// `future` не дольше чем до `deadline_us`.
+async fn until<E: Env, F: Future>(env: &E, deadline_us: u64, future: F) -> Option<F::Output> {
+    match select(future, env.sleep_until(deadline_us)).await {
+        Either::First(r) => Some(r),
+        Either::Second(()) => None,
+    }
+}
+
+fn deadline<E: Env>(env: &E, ms: u64) -> u64 {
+    env.now_us() + ms * 1000
+}
+
+/// Порция тела за одно чтение.
+const BODY_CHUNK: usize = 16 * 1024;
+/// Порция ответа без известной длины, пока не заполнилась целиком: поток
+/// событий держит её весь свой срок.
+const STREAM_CHUNK: usize = 4096;
+
+/// Буфер ответа после чтения `got` байт: заполнен целиком — дальше вдвое
+/// больше.
+fn grow_chunk(chunk: &mut Vec<u8>, got: usize) {
+    if got == chunk.len() && got < BODY_CHUNK {
+        let want = (got * 2).clamp(STREAM_CHUNK, BODY_CHUNK);
+        if chunk.try_reserve_exact(want - got).is_ok() {
+            chunk.resize(want, 0);
+        }
+    }
+}
+
+/// Дочитывает в `buf` не больше `max` байт от клиента. `Ok(0)` — клиент закрыл.
+async fn fill_up_to<E: Env, R: Read>(
+    env: &E,
+    rd: &mut R,
+    buf: &mut Vec<u8>,
+    deadline_us: u64,
+    max: usize,
+) -> Result<usize, Stop> {
+    let len = buf.len();
+    buf.resize(len + max, 0);
+    let read = until(env, deadline_us, rd.read(&mut buf[len..])).await;
+    let n = match &read {
+        Some(Ok(n)) => *n,
+        _ => 0,
+    };
+    buf.truncate(len + n);
+    match read {
+        Some(Ok(n)) => Ok(n),
+        _ => Err(Stop::Close),
+    }
+}
+
+/// Дочитывает в `buf` ещё порцию от клиента. `Ok(0)` — клиент закрыл.
+async fn fill<E: Env, R: Read>(
+    env: &E,
+    rd: &mut R,
+    buf: &mut Vec<u8>,
+    deadline_us: u64,
+) -> Result<usize, Stop> {
+    fill_up_to(env, rd, buf, deadline_us, 2048).await
+}
+
+/// Отказ разбора: 400 (неоднозначный или испорченный запрос) — сигнал по
+/// адресу клиента; 431 и 501 — нет: это бывает и у честных клиентов.
+fn bad_request<E: Env>(env: &E, client: IpAddr, r: Reject) -> Reject {
+    if r.status() == 400 {
+        env.signal_bad_request(client);
+    }
+    r
+}
+
+/// Запрос в окне метрик: от разобранного заголовка до конца ответа.
+struct Timed<'a, E: Env> {
+    env: &'a E,
+    start: u64,
+    ok: bool,
+}
+
+impl<E: Env> Drop for Timed<'_, E> {
+    fn drop(&mut self) {
+        self.env
+            .record(self.env.now_us().saturating_sub(self.start), self.ok);
+    }
+}
+
+/// Настройки блока домена для обмена с программой (без доменов — общие).
+struct Site {
+    headers: Vec<u8>,
+    defaults: Vec<u8>,
+    neighbours: neighbours::Neighbours,
+    timeout_ms: u64,
+    max_body: Option<u64>,
+    /// Жёсткий срок заголовка ответа с запасом, мс от момента, когда
+    /// программа получила запрос целиком (очередь и тело не в счёт).
+    deadline_ms: Option<u64>,
+}
+
+/// Текущий запрос соединения: для ответа-ошибки, если обмен прерван.
+pub struct Active<T> {
+    /// Трассировка (её заканчивает [`run`], если запрос оборван).
+    pub trace: Option<T>,
+    /// Запрос — `HEAD`: ответ без тела.
+    pub head: bool,
+}
+
+/// Обслуживает соединение клиента: запрос за запросом, пока обе стороны
+/// держат keep-alive.
+pub async fn serve<E: Env, R: Read, W: Write>(
+    env: &E,
+    rd: &mut R,
+    wr: &mut W,
+    conn: Conn,
+    current: &mut Active<E::Trace>,
+) -> Result<(), Stop> {
+    let cfg = *env.config();
+    let mut client = conn.peer;
+    // Адрес соединения: из PROXY или сокета; запрос от балансировщика может
+    // назвать своего клиента (`X-Forwarded-For`).
+    let mut base_client = conn.peer;
+    let mut lb_proxy = conn.from_proxy;
+    // Адрес и схему клиента назвал PROXY балансировщика: поля запроса их
+    // уже не меняют, их пишет сам клиент (аудит 2026-12-14, п. 1.3).
+    let mut proxy_named: Option<bool> = None;
+    // Схема для программы: строку PROXY шлёт только терминатор TLS.
+    let mut proto: &'static [u8] = b"http";
+    // Имя из SNI (PROXY v2 от терминатора): сервер по нему и по `Host` — один.
+    let mut sni: Option<String> = None;
+    // TLS закончился на терминаторе этой машины.
+    let mut terminated = false;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut from_terminator = conn.from_terminator;
+    // Соединение несёт потоки HTTP/2 клиента (ALPN `h2` в PROXY v2).
+    let mut h2 = false;
+    let mut tls_connection = None;
+    let mut tls_client = None;
+    let mut first = true;
+    loop {
+        // Между запросами — простой keep-alive до первого байта следующего
+        // (RESILIENCE Т2); при давлении — короткий срок заголовка, как раньше:
+        // молчащие соединения освобождают обработчики.
+        let pressure = env.under_pressure();
+        if !first && buf.is_empty() && !pressure {
+            let idle = deadline(env, env.keepalive_ms());
+            if fill(env, rd, &mut buf, idle).await? == 0 {
+                return Err(Stop::Close);
+            }
+        }
+        first = false;
+        // Заголовок запроса целиком за срок.
+        let head_deadline = deadline(
+            env,
+            if pressure {
+                cfg.header_pressure_ms
+            } else {
+                cfg.header_timeout_ms
+            },
+        );
+        let mut scan = wsos_http1::HeadScan::default();
+        let head_end = loop {
+            // PROXY от балансировщика — только в начале соединения и только
+            // если оно им начинается: иначе это обычный HTTP.
+            if lb_proxy {
+                match proxy_start(&buf) {
+                    ProxyStart::More => {
+                        if fill(env, rd, &mut buf, head_deadline).await? == 0 {
+                            return Err(Stop::Close);
+                        }
+                        continue;
+                    }
+                    ProxyStart::No => lb_proxy = false,
+                    ProxyStart::Yes => {
+                        let v2 = buf[0] != b'P';
+                        let parsed = if !v2 {
+                            wsos_http1::parse_proxy_v1(&buf)
+                        } else {
+                            wsos_http1::parse_proxy_v2(&buf).map(|r| r.map(|(n, h, _)| (n, h)))
+                        };
+                        match parsed {
+                            Ok(Some((n, header))) => {
+                                // Балансировщик, который шлёт PROXY, полей
+                                // запроса не пишет: их пишет сам клиент, и
+                                // тогда, когда адрес не назван (UNKNOWN).
+                                proxy_named = Some(false);
+                                if let ProxyHeader::Tcp { addr, .. } = header {
+                                    base_client = addr;
+                                    client = addr;
+                                    env.set_client(addr);
+                                    // TLS у клиента — TLV `PP2_TYPE_SSL` с
+                                    // флагом `PP2_CLIENT_SSL`.
+                                    let tls = v2
+                                        && wsos_http1::proxy_v2_tlv(
+                                            &buf,
+                                            n,
+                                            wsos_http1::PP2_TYPE_SSL,
+                                        )
+                                        .is_some_and(|r| {
+                                            buf[r].first().is_some_and(|f| f & 1 != 0)
+                                        });
+                                    proxy_named = Some(tls);
+                                }
+                                buf.drain(..n);
+                                lb_proxy = false;
+                                continue;
+                            }
+                            Ok(None) => {
+                                if fill(env, rd, &mut buf, head_deadline).await? == 0 {
+                                    return Err(Stop::Close);
+                                }
+                                continue;
+                            }
+                            Err(()) => {
+                                env.count(Metric::ProxyRejected);
+                                return Err(Stop::Close);
+                            }
+                        }
+                    }
+                }
+            }
+            if from_terminator {
+                // v1 — строкой, v2 — двоично, с именем из SNI.
+                let parsed = match buf.first() {
+                    None => Ok(None),
+                    Some(b'P') => {
+                        wsos_http1::parse_proxy_v1(&buf).map(|r| r.map(|(n, h)| (n, h, None)))
+                    }
+                    Some(_) => wsos_http1::parse_proxy_v2(&buf),
+                };
+                match parsed {
+                    Ok(Some((n, header, name))) => {
+                        proto = b"https";
+                        terminated = true;
+                        if let ProxyHeader::Tcp { addr, port } = header {
+                            tls_client = env.client_connected(addr, port);
+                            client = addr;
+                            base_client = addr;
+                        }
+                        if tls_client.is_none() {
+                            env.count(Metric::ProxyRejected);
+                            return Err(Stop::Close);
+                        }
+                        env.set_client(client);
+                        sni = name
+                            .and_then(|r| core::str::from_utf8(&buf[r]).ok())
+                            .map(String::from);
+                        if buf[0] == b'\r' {
+                            if wsos_http1::proxy_v2_tlv(&buf, n, wsos_http1::PP2_TYPE_ALPN)
+                                .is_some_and(|r| &buf[r] == b"h2")
+                            {
+                                h2 = true;
+                                env.count(Metric::H2Conns);
+                            }
+                            tls_connection =
+                                wsos_http1::proxy_v2_tlv(&buf, n, wsos_http1::PP2_TYPE_UNIQUE_ID)
+                                    .and_then(|r| <[u8; 8]>::try_from(&buf[r]).ok())
+                                    .map(u64::from_be_bytes)
+                                    .filter(|&number| number != 0);
+                        }
+                        buf.drain(..n);
+                        from_terminator = false;
+                        continue;
+                    }
+                    // Начало PROXY без конца: дочитать, а не отдавать HTTP —
+                    // подпись v2 начинается с `\r\n\r\n` (находка 6).
+                    Ok(None) => {
+                        if fill(env, rd, &mut buf, head_deadline).await? == 0 {
+                            return Err(Stop::Close);
+                        }
+                        continue;
+                    }
+                    Err(()) => {
+                        env.count(Metric::ProxyRejected);
+                        return Err(Stop::Close);
+                    }
+                }
+            }
+            match scan.scan(&buf).map_err(|r| bad_request(env, client, r))? {
+                Some(n) => break n,
+                None => {
+                    if fill(env, rd, &mut buf, head_deadline).await? == 0 {
+                        return Err(Stop::Close);
+                    }
+                }
+            }
+        };
+        if tls_client.is_some_and(|c| !env.client_alive(c)) {
+            env.count(Metric::ProxyRejected);
+            return Err(Stop::Close);
+        }
+        from_terminator = false;
+        current.head = false;
+        let request =
+            wsos_http1::parse_request(&buf[..head_end]).map_err(|r| bad_request(env, client, r))?;
+        // Балансировщик называет клиента в каждом запросе: соединение у него
+        // общее для многих.
+        let mut lb_https = false;
+        if let Some(tls) = proxy_named {
+            lb_https = tls;
+        } else if conn.from_proxy {
+            // Неразборчивая запись правее клиента — 400, а не адрес самого
+            // балансировщика: тот не подлежит ни решениям, ни сигналам
+            // (аудит 2026-12-14, п. 1.2).
+            client = forwarded_client(&buf[..head_end], |a| env.trusted_proxy(a))
+                .map_err(|()| Stop::Error(400, "Bad Request", None))?
+                .unwrap_or(base_client);
+            env.set_client(client);
+            lb_https = raw_field(&buf[..head_end], b"x-forwarded-proto")
+                .last()
+                .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"https"));
+        }
+        let proto: &'static [u8] = if lb_https { b"https" } else { proto };
+        if conn.from_proxy && env.client_banned(client) {
+            return Err(Stop::Error(403, "Forbidden", None));
+        }
+        current.head = request.method == Method::Head;
+        let active = &mut current.trace;
+        *active = env.trace(request.method, h2);
+        if let (Some(trace), Some(number)) = (active.as_mut(), tls_connection) {
+            trace.tls_connection(number);
+        }
+        if let Some(trace) = active.as_mut() {
+            trace.request(client, request.target(&buf[..head_end]));
+        }
+        let trace = active.as_ref();
+        let context = trace.and_then(|t| t.context());
+        let mark = |phase| {
+            if let Some(trace) = trace {
+                trace.mark(phase);
+            }
+        };
+        let mut timed = Timed {
+            env,
+            start: env.now_us(),
+            ok: false,
+        };
+        if let Err(secs) = env.admit_addr(client) {
+            return Err(Stop::Error(429, "Too Many Requests", Some(secs)));
+        }
+        // Куча на исходе (FAILURES Я4): новый запрос — 503.
+        if env.heap_low() {
+            env.count(Metric::RejectedHeap);
+            return Err(Stop::Error(503, "Service Unavailable", Some(1)));
+        }
+        env.count(Metric::Requests);
+        if h2 {
+            env.count(Metric::H2Streams);
+        }
+        // Здоровье машины для мониторинга (FAILURES С13).
+        if request.target(&buf[..head_end]) == HEALTH_PATH
+            && matches!(request.method, Method::Get | Method::Head)
+            && request.body == Body::None
+        {
+            let ok = env.healthy();
+            let (status, text): (&[u8], &[u8]) = if ok {
+                (b"200 OK", b"ok\n")
+            } else {
+                (b"503 Service Unavailable", b"unhealthy\n")
+            };
+            let mut out = Vec::with_capacity(160);
+            out.extend_from_slice(b"HTTP/1.1 ");
+            out.extend_from_slice(status);
+            out.extend_from_slice(
+                b"\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: ",
+            );
+            out.extend_from_slice(if ok { b"3" } else { b"10" });
+            out.extend_from_slice(if request.keep_alive {
+                b"\r\n\r\n"
+            } else {
+                b"\r\nConnection: close\r\n\r\n"
+            });
+            if request.method == Method::Get {
+                out.extend_from_slice(text);
+            }
+            tag_response(context, &mut out);
+            buf.drain(..head_end);
+            let result = match write_all(wr, &out).await {
+                Ok(()) => wr.flush().await.map_err(|_| Stop::Close),
+                Err(e) => Err(e),
+            };
+            timed.ok = result.is_ok();
+            drop(timed);
+            result?;
+            if let Some(trace) = active.take() {
+                trace.finish(Some(if ok { 200 } else { 503 }), true);
+            }
+            if !request.keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+        let deadline_ms = env.deadline_ms();
+        let deadline_unix_ms = deadline_ms.map(|ms| env.unix_ms() + ms);
+        let hard_ms = deadline_ms.map(|ms| ms + cfg.deadline_grace_ms);
+        // Домены (этап 14): сервер по `Host`, `location` по пути, доступ,
+        // лимиты блока; ответ `return` и редирект — без программы.
+        let mut site = Site {
+            headers: Vec::new(),
+            defaults: Vec::new(),
+            neighbours: Default::default(),
+            timeout_ms: cfg.response_timeout_ms,
+            max_body: cfg.max_body,
+            deadline_ms: hard_ms,
+        };
+        let mut use_cache = true;
+        let mut _hold = None;
+        let target = if env.domains() {
+            match env
+                .decide(
+                    &request,
+                    &buf[..head_end],
+                    match (terminated, proto == b"https") {
+                        (true, _) => Scheme::Tls(sni.as_deref()),
+                        (_, true) => Scheme::Https,
+                        _ => Scheme::Http,
+                    },
+                    client,
+                )
+                .await
+            {
+                Decision::Close => return Err(Stop::Close),
+                Decision::Respond(mut out, keep) => {
+                    // Тело не читалось: `keep` — только у запроса без тела.
+                    buf.drain(..head_end);
+                    tag_response(context, &mut out);
+                    let result = match write_all(wr, &out).await {
+                        Ok(()) => wr.flush().await.map_err(|_| Stop::Close),
+                        Err(e) => Err(e),
+                    };
+                    timed.ok = result.is_ok();
+                    drop(timed);
+                    result?;
+                    if let Some(trace) = active.take() {
+                        trace.finish(response_status(&out), true);
+                    }
+                    if !keep {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Decision::File(FileReply {
+                    head: mut out,
+                    body,
+                    keep,
+                    hold: _hold,
+                }) => {
+                    let yielding = env.should_yield();
+                    if yielding {
+                        env.count(Metric::Yielded);
+                    }
+                    let keep = keep && !yielding;
+                    inject(
+                        &mut out,
+                        0,
+                        if keep {
+                            b"Connection: keep-alive\r\n"
+                        } else {
+                            b"Connection: close\r\n"
+                        },
+                    );
+                    buf.drain(..head_end);
+                    tag_response(context, &mut out);
+                    let sent = async {
+                        match &body {
+                            Some((file, range)) => {
+                                env.send_file(wr, &out, file, range.clone()).await?
+                            }
+                            None => write_all(wr, &out).await?,
+                        }
+                        wr.flush().await.map_err(|_| Stop::Close)
+                    };
+                    let result = sent.await;
+                    timed.ok = result.is_ok();
+                    drop(timed);
+                    result?;
+                    if let Some(trace) = active.take() {
+                        trace.finish(response_status(&out), true);
+                    }
+                    if !keep {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Decision::Proxy(p) => {
+                    site = Site {
+                        headers: p.headers,
+                        defaults: p.defaults,
+                        neighbours: p.neighbours,
+                        timeout_ms: p.timeout_ms.map_or(cfg.response_timeout_ms, u64::from),
+                        max_body: p.max_body,
+                        deadline_ms: hard_ms,
+                    };
+                    use_cache = p.cache;
+                    _hold = p.hold;
+                    p.port
+                }
+            }
+        } else {
+            conn.port
+        };
+        if let Some((mut out, keep)) = env.notice(target, &request) {
+            buf.drain(..head_end);
+            tag_response(context, &mut out);
+            let sent = match write_all(wr, &out).await {
+                Ok(()) => wr.flush().await.map_err(|_| Stop::Close),
+                Err(e) => Err(e),
+            };
+            timed.ok = false;
+            drop(timed);
+            sent?;
+            if let Some(trace) = active.take() {
+                trace.finish(response_status(&out), true);
+            }
+            if !keep {
+                return Ok(());
+            }
+            continue;
+        }
+        mark(Phase::Routed);
+        // Предел тела: `Content-Length` сверх — 413 сразу, chunked — по
+        // прочитанному (`exchange`).
+        if let (Some(max), Body::Length(n)) = (site.max_body, request.body)
+            && n > max
+        {
+            env.count(Metric::BodyTooLarge);
+            return Err(Stop::Error(413, "Content Too Large", None));
+        }
+        let ip = client.to_string();
+        // Соединение с программой остаётся для следующего запроса у любого
+        // запроса HTTP/1.1, кроме WebSocket и `Expect: 100-continue`, и у
+        // HTTP/1.0: он уходит программе как 1.1 (`upstream_11`;
+        // раньше каждый запрос 1.0 — так ходит `ab` — открывал новое
+        // соединение с программой).
+        let up = wsos_http1::Upstream {
+            client: ip.as_bytes(),
+            proto,
+            deadline_unix_ms,
+            keep_alive: false,
+            http11: true,
+        };
+        let reusable = (request.minor == 1 || request.upstream_11(&up))
+            && !request.websocket
+            && !request.expect_continue;
+        let up = wsos_http1::Upstream {
+            keep_alive: reusable,
+            http11: reusable,
+            ..up
+        };
+
+        // WebSocket: место занимается до программы и держится до конца туннеля.
+        let ws = if request.websocket {
+            match env.websocket(client) {
+                Ok(slot) => Some(slot),
+                Err(code) => {
+                    env.count(Metric::WebsocketRejected);
+                    return Err(if code == 429 {
+                        Stop::Error(429, "Too Many Requests", Some(5))
+                    } else {
+                        Stop::Error(503, "Service Unavailable", Some(5))
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        // Кэш ответов (этап 9): попадание — без программы и без контура.
+        let mut cache = None;
+        let mut fallback = None;
+        if !request.websocket && use_cache {
+            // Чужой промах ждут не дольше жёсткого срока: ведущий за него
+            // тоже не выйдет.
+            let wait_ms = site.deadline_ms.map_or(cfg.response_timeout_ms, |ms| {
+                ms.min(cfg.response_timeout_ms)
+            });
+            let lookup = env.cache_lookup(
+                &request,
+                &buf[..head_end],
+                &up,
+                target,
+                h2,
+                deadline(env, wait_ms),
+            );
+            // Ждущий чужой промах по тому же адресу клиент тоже может уйти.
+            let found = match select(lookup, env.peer_gone()).await {
+                Either::First(found) => found,
+                Either::Second(()) => {
+                    env.count(Metric::AbandonedQueued);
+                    return Err(Stop::Close);
+                }
+            };
+            match found {
+                None => {}
+                Some(Found::Hit(hit)) => {
+                    mark(Phase::Hit);
+                    let yielding = env.should_yield();
+                    if yielding {
+                        env.count(Metric::Yielded);
+                    }
+                    let keep = request.keep_alive && !yielding;
+                    let asked = &buf[..head_end];
+                    let result = write_hit(env, wr, &request, asked, &hit, keep, &site, context);
+                    let result = result.await;
+                    buf.drain(..head_end);
+                    timed.ok = result.is_ok();
+                    drop(timed);
+                    let status = result?;
+                    if let Some(trace) = active.take() {
+                        trace.finish(status, true);
+                    }
+                    if !keep {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Some(Found::Fetch {
+                    fill,
+                    fallback: old,
+                }) => {
+                    mark(Phase::Missed);
+                    cache = fill;
+                    // Заголовок запроса уходит из `buf` до ответа.
+                    fallback = old.map(|hit| (hit, buf[..head_end].to_vec()));
+                }
+            }
+        }
+
+        // Клиент, ушедший в очереди, до программы не доходит.
+        // `stale-if-error`: программа не ответила или ответила ошибкой, а
+        // прежний ответ ещё годится — клиент получает его. Соединение потом
+        // закрывается, как после ответа об ошибке.
+        macro_rules! rescue {
+            ($result:expr) => {
+                if let (Err(Stop::Error(500..=599, ..)), Some((hit, asked))) = ($result, &fallback)
+                {
+                    let answer = write_hit(env, wr, &request, asked, hit, false, &site, context);
+                    let status = answer.await?;
+                    env.count(Metric::StaleIfError);
+                    timed.ok = true;
+                    drop(timed);
+                    if let Some(trace) = active.take() {
+                        trace.finish(status, true);
+                    }
+                    return Ok(());
+                }
+            };
+        }
+        let admitted = env.acquire_connected(target, client).await;
+        rescue!(&admitted);
+        let mut flight = Some(admitted?);
+        mark(Phase::Admitted);
+        // Место долгого ответа (SSE): занимается, когда программа ответила
+        // `text/event-stream`, вместе с отпуском билета контура.
+        let mut long = None;
+        let instance = env.instance(target).await;
+        if let Some(trace) = active.as_ref() {
+            trace.instance(instance.port());
+        }
+        let mut rtt = None;
+        let mut tunnel = false;
+        let mut keep_upstream = false;
+        let mut deadline_hit = false;
+        // Заголовок запроса для ответа файлом хранилища (`Range`,
+        // `If-None-Match`): сам он уходит из `buf` вместе с телом.
+        let asked = env.stores(target).then(|| buf[..head_end].to_vec());
+        let mut send = None;
+        // Свободное соединение могла закрыть программа: запрос, на который
+        // ничего не пришло, повторяется один раз на новом соединении —
+        // безопасный метод всегда, остальные — если программа не прочла из
+        // запроса ни байта. До решения о повторе весь запрос остаётся в buf.
+        let mut attempt = 0;
+        let safe = matches!(request.method, Method::Get | Method::Head | Method::Options);
+        let replay = match request.body {
+            Body::None => Some(head_end),
+            Body::Length(n) => usize::try_from(n)
+                .ok()
+                .and_then(|n| head_end.checked_add(n))
+                .filter(|&end| end <= buf.len()),
+            Body::Chunked | Body::UntilClose => None,
+        };
+        let buffered = replay.filter(|_| reusable);
+        let (upstream, result) = loop {
+            attempt += 1;
+            let mut out = Vec::new();
+            request.write_upstream_traced(&buf[..head_end], &up, context, &mut out);
+            let initial = if let Some(end) = buffered {
+                // Keep pipelined bytes out and leave the original intact for retry.
+                out.extend_from_slice(&buf[head_end..end]);
+                out.as_slice()
+            } else {
+                &[]
+            };
+            let opened = env
+                .open_upstream(instance.port(), buffered.is_some() && attempt == 1, initial)
+                .await;
+            let Opened {
+                channel: upstream,
+                reused,
+                sent,
+            } = match opened {
+                Ok(opened) if opened.sent <= initial.len() => opened,
+                Ok(_) => return Err(Stop::Close),
+                Err(e) => {
+                    if let Some(f) = flight.as_mut() {
+                        f.set_outcome(Outcome::Failed);
+                    }
+                    if matches!(e, Stop::Error(502 | 504, ..)) {
+                        env.answered(target, true);
+                    }
+                    let failed: Result<(), Stop> = Err(e);
+                    rescue!(&failed);
+                    return failed;
+                }
+            };
+            mark(Phase::Connected);
+            if reused {
+                env.count(Metric::UpstreamReused);
+            }
+            env.count(Metric::Upstream);
+            let result = exchange(
+                env,
+                rd,
+                wr,
+                &mut buf,
+                head_end,
+                buffered.map(|_| sent),
+                out,
+                &request,
+                &up,
+                &upstream,
+                &mut Flow {
+                    rtt: &mut rtt,
+                    tunnel: &mut tunnel,
+                    keep_upstream: &mut keep_upstream,
+                    deadline_hit: &mut deadline_hit,
+                    client,
+                    flight: &mut flight,
+                    long: &mut long,
+                    target,
+                    asked: asked.as_deref(),
+                    send: &mut send,
+                    spare: fallback.is_some(),
+                },
+                cache.take(),
+                &site,
+                trace,
+            )
+            .await;
+            if reused
+                && matches!(result, Err(Stop::Error(502, ..)))
+                && rtt.is_none()
+                && (safe || (sent == 0 && upstream.untouched()))
+            {
+                env.count(Metric::UpstreamRetried);
+                upstream.reset();
+                continue;
+            }
+            break (upstream, result);
+        };
+        if let Some(end) = buffered {
+            buf.drain(..end);
+        }
+        if tunnel && result.is_ok() {
+            // WebSocket принят (`101`): предел к программе туннель не держит.
+            if let Some(mut f) = flight.take() {
+                f.set_outcome(rtt.map_or(Outcome::Ignore, |rtt_us| Outcome::Ok { rtt_us }));
+            }
+            timed.ok = true;
+            drop(timed);
+            if let Some(trace) = active.take() {
+                trace.finish(Some(101), true);
+            }
+            env.count(Metric::WebsocketTotal);
+            env.answered(target, false);
+            env.tunnel(&upstream, ws.as_ref()).await;
+            drop(upstream);
+            return Ok(());
+        }
+        if result.is_ok() {
+            if reusable && keep_upstream {
+                env.idle_put(instance.port(), upstream);
+            } else {
+                drop(upstream);
+            }
+        } else {
+            // Клиент ушёл или обмен прерван: программа узнаёт сразу (RST).
+            if rtt.is_some() && env.peer_gone_now() {
+                env.count(Metric::AbandonedResponse);
+            }
+            upstream.reset();
+        }
+        // `504` по жёсткому сроку — тяжёлый запрос, а не сбой экземпляра:
+        // иначе таким запросом можно выводить экземпляр в карантин и
+        // перезапускать.
+        let outcome = match (&result, rtt) {
+            (_, Some(rtt_us)) => Outcome::Ok { rtt_us },
+            _ if deadline_hit => Outcome::Ignore,
+            (Err(Stop::Error(502..=504, ..)), None) => Outcome::Failed,
+            _ => Outcome::Ignore,
+        };
+        match outcome {
+            Outcome::Ok { .. } => env.suspect(instance.port(), true),
+            Outcome::Failed => env.suspect(instance.port(), false),
+            Outcome::Ignore => {}
+        }
+        if let Some(mut f) = flight.take() {
+            f.set_outcome(outcome);
+        }
+        match &result {
+            Ok((_, status)) => env.answered(target, *status >= 500),
+            Err(Stop::Error(502 | 504, ..)) => env.answered(target, true),
+            Err(_) => {}
+        }
+        drop(long);
+        drop(instance);
+        rescue!(&result);
+        // Программа свободна: файл клиенту шлёт входная точка.
+        let result = match (result, send) {
+            (Ok(done), Some(file)) => accel::send(env, wr, file).await.map(|()| done),
+            (result, _) => result,
+        };
+        timed.ok = result.is_ok();
+        drop(timed);
+        let (keep, status) = result?;
+        if let Some(trace) = active.take() {
+            trace.finish(Some(status), true);
+        }
+        if !keep {
+            return Ok(());
+        }
+    }
+}
+
+/// Что обмен сообщает вызывающему кроме итога.
+struct Flow<'a, E: Env> {
+    /// Задержка до заголовка ответа (ответ получен).
+    rtt: &'a mut Option<u64>,
+    /// Принят WebSocket (`101`): дальше туннель.
+    tunnel: &'a mut bool,
+    /// Соединение с программой годится для следующего запроса.
+    keep_upstream: &'a mut bool,
+    /// Заголовок ответа не пришёл к жёсткому сроку.
+    deadline_hit: &'a mut bool,
+    /// Адрес клиента (место долгого ответа — по нему).
+    client: IpAddr,
+    /// Билет контура: отпускается, когда ответ оказался долгим (SSE).
+    flight: &'a mut Option<E::Flight>,
+    /// Место долгого ответа.
+    long: &'a mut Option<E::Slot>,
+    /// Порт программы.
+    target: u16,
+    /// Заголовок запроса, если у программы есть хранилище файлов.
+    asked: Option<&'a [u8]>,
+    /// Ответ файлом хранилища вместо ответа программы.
+    send: &'a mut Option<accel::Send<E::File>>,
+    /// Есть прежний ответ из кэша: ошибку программы клиент не увидит.
+    spare: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_request<E: Env, R: Read, W: Write>(
+    env: &E,
+    rd: &mut R,
+    wr: &mut W,
+    buf: &mut Vec<u8>,
+    head_end: usize,
+    request: &Request,
+    up: &E::Up,
+    site: &Site,
+    trace: Option<&TraceContext>,
+    out: &mut Vec<u8>,
+) -> Result<(), Stop> {
+    let cfg = *env.config();
+    let bad = || Stop::Error(502, "Bad Gateway", None);
+    buf.drain(..head_end);
+    write_up(env, up, out, site.timeout_ms, bad).await?;
+    if request.expect_continue {
+        out.clear();
+        out.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        tag_response(trace, out);
+        write_all(wr, out).await?;
+    }
+
+    // Тело запроса: байты как есть, до конца сообщения; после него в `buf`
+    // остаётся начало следующего запроса. Срок — не только на каждое
+    // чтение, но и средняя скорость.
+    let body_start = env.now_us();
+    let body_bytes = core::cell::Cell::new(buf.len() as u64);
+    let slow = || {
+        let elapsed = env.now_us() - body_start;
+        elapsed > 1_000_000 && body_bytes.get() < cfg.min_body_rate * elapsed / 1_000_000
+    };
+    let body_rate = |n: usize| -> Result<(), Stop> {
+        body_bytes.set(body_bytes.get() + n as u64);
+        let elapsed = env.now_us() - body_start;
+        if elapsed > cfg.send_rate_window_ms * 1000 && slow() {
+            env.count(Metric::ConnSlow);
+            return Err(Stop::Error(408, "Request Timeout", None));
+        }
+        Ok(())
+    };
+    // Программа закрыла соединение, пока тело шло медленнее допустимого:
+    // виноват клиент — 408, а не 502.
+    let body_failed = || {
+        if slow() {
+            env.count(Metric::ConnSlow);
+            Stop::Error(408, "Request Timeout", None)
+        } else {
+            bad()
+        }
+    };
+    match request.body {
+        Body::None | Body::UntilClose => {}
+        Body::Length(mut left) => loop {
+            let take = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            write_up(env, up, &buf[..take], site.timeout_ms, body_failed).await?;
+            buf.drain(..take);
+            left -= take as u64;
+            if left == 0 {
+                break;
+            }
+            let n = fill_up_to(
+                env,
+                rd,
+                buf,
+                deadline(env, cfg.write_progress_timeout_ms),
+                BODY_CHUNK,
+            )
+            .await?;
+            if n == 0 {
+                return Err(Stop::Close);
+            }
+            body_rate(n)?;
+        },
+        Body::Chunked => {
+            let mut chunked = Chunked::request();
+            // Предел тела — по байтам вместе с разметкой chunked.
+            let mut sent: u64 = 0;
+            loop {
+                let end = chunked
+                    .feed(buf)
+                    .map_err(|_| Stop::Error(400, "Bad Request", None))?;
+                let take = end.unwrap_or(buf.len());
+                sent += take as u64;
+                if site.max_body.is_some_and(|max| sent > max) {
+                    env.count(Metric::BodyTooLarge);
+                    return Err(Stop::Error(413, "Content Too Large", None));
+                }
+                write_up(env, up, &buf[..take], site.timeout_ms, body_failed).await?;
+                buf.drain(..take);
+                if end.is_some() {
+                    break;
+                }
+                let n = fill_up_to(
+                    env,
+                    rd,
+                    buf,
+                    deadline(env, cfg.write_progress_timeout_ms),
+                    BODY_CHUNK,
+                )
+                .await?;
+                if n == 0 {
+                    return Err(Stop::Close);
+                }
+                body_rate(n)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Один запрос и ответ. `Ok((keep, status))` — можно ли ждать следующий
+/// запрос и код ответа.
+#[allow(clippy::too_many_arguments)]
+async fn exchange<E: Env, R: Read, W: Write>(
+    env: &E,
+    rd: &mut R,
+    wr: &mut W,
+    buf: &mut Vec<u8>,
+    head_end: usize,
+    buffered_sent: Option<usize>,
+    mut out: Vec<u8>,
+    request: &Request,
+    added: &wsos_http1::Upstream<'_>,
+    up: &E::Up,
+    flow: &mut Flow<'_, E>,
+    mut cache: Option<E::Fill>,
+    site: &Site,
+    active: Option<&E::Trace>,
+) -> Result<(bool, u16), Stop> {
+    let trace = active.and_then(|t| t.context());
+    let mark = |phase| {
+        if let Some(active) = active {
+            active.mark(phase);
+        }
+    };
+    let cfg = *env.config();
+    let bad = || Stop::Error(502, "Bad Gateway", None);
+
+    if let Some(sent) = buffered_sent {
+        write_up(env, up, &out[sent..], site.timeout_ms, bad).await?;
+    } else {
+        stream_request(
+            env, rd, wr, buf, head_end, request, up, site, trace, &mut out,
+        )
+        .await?;
+    }
+
+    // Заголовок ответа (информационные 1xx пересылаются и ждётся следующий).
+    // Пока программа готовит ответ, уход клиента прерывает обмен.
+    let mut ubuf: Vec<u8> = Vec::new();
+    let sent_at = env.now_us();
+    mark(Phase::Sent);
+    // Срок заголовка: блока (`proxy_read_timeout`) или общий, а с
+    // `gateway_deadline_ms` — не позже жёсткого срока.
+    let soft = deadline(env, site.timeout_ms);
+    let hard = site.deadline_ms.map(|ms| deadline(env, ms));
+    let response_deadline = hard.map_or(soft, |h| h.min(soft));
+    let (response, end) = loop {
+        let mut scan = wsos_http1::HeadScan::default();
+        let end = loop {
+            match scan.scan(&ubuf).map_err(|_| bad())? {
+                Some(n) => break n,
+                None => {
+                    let len = ubuf.len();
+                    ubuf.resize(len + 2048, 0);
+                    let read = until(env, response_deadline, up.read(&mut ubuf[len..]));
+                    let got = match select(read, env.peer_gone()).await {
+                        Either::First(r) => r,
+                        Either::Second(()) => {
+                            env.count(Metric::AbandonedUpstream);
+                            return Err(Stop::Close);
+                        }
+                    };
+                    let Some(got) = got else {
+                        if hard.is_some_and(|h| h <= soft) {
+                            *flow.deadline_hit = true;
+                            env.count(Metric::DeadlineExceeded);
+                        }
+                        return Err(Stop::Error(504, "Gateway Timeout", None));
+                    };
+                    let n = got.map_err(|_| bad())?;
+                    if n == 0 {
+                        return Err(bad());
+                    }
+                    ubuf.truncate(len + n);
+                }
+            }
+        };
+        let response = if request.websocket {
+            wsos_http1::parse_response_websocket(&ubuf[..end])
+        } else {
+            wsos_http1::parse_response(&ubuf[..end], request.method)
+        }
+        .map_err(|_| bad())?;
+        if response.switching {
+            // `101` на WebSocket: заголовок и всё, что программа прислала
+            // следом, — клиенту; что клиент прислал после запроса — программе.
+            *flow.rtt = Some(env.now_us() - sent_at);
+            mark(Phase::Answered);
+            out.clear();
+            response.write_client(&ubuf[..end], true, &mut out);
+            site.neighbours.strip(&mut out);
+            tag_response(trace, &mut out);
+            out.extend_from_slice(&ubuf[end..]);
+            write_all(wr, &out).await?;
+            wr.flush().await.map_err(|_| Stop::Close)?;
+            if !buf.is_empty() {
+                // Ответ клиенту уже ушёл: при любой ошибке — только закрыть.
+                write_up(env, up, buf, site.timeout_ms, || Stop::Close)
+                    .await
+                    .map_err(|_| Stop::Close)?;
+                buf.clear();
+            }
+            *flow.tunnel = true;
+            return Ok((false, response.status));
+        }
+        if response.informational() {
+            out.clear();
+            response.write_client(&ubuf[..end], false, &mut out);
+            site.neighbours.strip(&mut out);
+            tag_response(trace, &mut out);
+            write_all(wr, &out).await?;
+            ubuf.drain(..end);
+            continue;
+        }
+        *flow.rtt = Some(env.now_us() - sent_at);
+        mark(Phase::Answered);
+        break (response, end);
+    };
+    env.count(Metric::Responses);
+    if response.status >= 500 {
+        env.count(Metric::Responses5xx);
+        // Те ошибки, ради которых и есть `stale-if-error` (RFC 5861, 4).
+        if flow.spare && matches!(response.status, 500 | 502..=504) {
+            return Err(bad());
+        }
+    }
+    if let Some(asked) = flow.asked
+        && (200..300).contains(&response.status)
+        && let Some(path) = accel::path(&response, &ubuf[..end])
+    {
+        let keep = request.keep_alive && !env.should_yield();
+        let found = path.and_then(|p| env.stored(flow.target, &p));
+        let mut send = accel::answer(request, asked, &response, &ubuf[..end], found);
+        site.tag(&mut send.head);
+        inject(
+            &mut send.head,
+            0,
+            if keep {
+                b"Connection: keep-alive\r\n"
+            } else {
+                b"Connection: close\r\n"
+            },
+        );
+        tag_response(trace, &mut send.head);
+        // Тело самой программы не нужно: соединение с ней остаётся, если
+        // оно уже пришло целиком.
+        let body = (ubuf.len() - end) as u64;
+        let whole = matches!(response.body, Body::None if body == 0)
+            || matches!(response.body, Body::Length(n) if n == body);
+        *flow.keep_upstream = added.keep_alive && !response.upstream_close && whole;
+        let status = response_status(&send.head).unwrap_or(response.status);
+        *flow.send = Some(send);
+        return Ok((keep, status));
+    }
+    // Долгий ответ (SSE): место из общих с туннелями WebSocket,
+    // билет контура отпускается (предел к программе и доля адреса его не
+    // считают), кэш обходится, простой между порциями — как у туннеля.
+    if response.status == 200 && is_event_stream(&response, &ubuf[..end]) {
+        let slot = env.stream(flow.client).map_err(|code| {
+            env.count(Metric::WebsocketRejected);
+            if code == 429 {
+                Stop::Error(429, "Too Many Requests", Some(5))
+            } else {
+                Stop::Error(503, "Service Unavailable", Some(5))
+            }
+        })?;
+        *flow.long = Some(slot);
+        if let Some(mut f) = flow.flight.take() {
+            f.set_outcome(Outcome::Ok {
+                rtt_us: env.now_us() - sent_at,
+            });
+        }
+        cache = None;
+    }
+    let long = flow.long.as_ref();
+    // Адрес держит больше своей доли обработчиков, а другие ждут: после
+    // этого ответа соединение закрывается.
+    let yielding = env.should_yield();
+    if yielding {
+        env.count(Metric::Yielded);
+    }
+    // Клиент HTTP/1.0 не понимает chunked: тело — без разметки, до
+    // закрытия соединения.
+    let unchunk = request.minor == 0 && response.body == Body::Chunked;
+    let keep = request.keep_alive && response.body != Body::UntilClose && !unchunk && !yielding;
+    *flow.keep_upstream =
+        added.keep_alive && !response.upstream_close && response.body != Body::UntilClose;
+    // Ведущий промах кэша: ответ сохраняется по мере пересылки клиенту.
+    let mut capture = cache
+        .as_mut()
+        .and_then(|f| f.capture(&response, &ubuf[..end], trace.is_some()));
+    out.clear();
+    if unchunk {
+        response.write_client_unchunked(&ubuf[..end], &mut out);
+    } else {
+        response.write_client(&ubuf[..end], keep, &mut out);
+    }
+    site.tag(&mut out);
+    tag_response(trace, &mut out);
+    // A small complete response fits in one client write. Never include bytes
+    // beyond Content-Length, and leave streaming and cache handling unchanged.
+    let tail = &ubuf[end..];
+    if matches!(response.body, Body::Length(n) if n == tail.len() as u64)
+        && tail.len() <= 2048
+        && cache.is_none()
+    {
+        out.extend_from_slice(tail);
+        write_all(wr, &out).await?;
+        wr.flush().await.map_err(|_| Stop::Close)?;
+        return Ok((keep, response.status));
+    }
+    ubuf.drain(..end);
+    // Дальше ответ начат: при ошибке соединение только закрывается.
+    write_all(wr, &out).await?;
+
+    let progress = || {
+        deadline(
+            env,
+            if long.is_some() {
+                cfg.stream_idle_ms
+            } else {
+                site.timeout_ms
+            },
+        )
+    };
+    // Долгий ответ, место которого вытеснено, закрывается.
+    let alive = || long.is_none_or(|s| env.stream_alive(s));
+    // Байты программы после конца ответа: счёт ответов на этом соединении
+    // сбит, и следующий запрос мог бы получить чужой ответ.
+    let mut excess = false;
+    match response.body {
+        Body::None => excess = !ubuf.is_empty(),
+        Body::Length(mut left) => {
+            let take = ubuf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            excess = take < ubuf.len();
+            if let Some(c) = &mut capture {
+                c.push(&ubuf[..take]);
+            }
+            write_all(wr, &ubuf[..take]).await?;
+            left -= take as u64;
+            // Куском кадра протокола: в процессе HTTP каждый кусок — круг
+            // к посреднику, 4 КиБ давали 256 кругов на мегабайт.
+            let mut chunk = ubuf;
+            if left > 0 {
+                chunk.resize(BODY_CHUNK, 0);
+            }
+            while left > 0 {
+                let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+                let n = read_body(env, up, &mut chunk[..want], progress(), long).await?;
+                if n == 0 || !alive() {
+                    return Err(Stop::Close);
+                }
+                if let Some(c) = &mut capture {
+                    c.push(&chunk[..n]);
+                }
+                let started = env.now_us();
+                write_all(wr, &chunk[..n]).await?;
+                left -= n as u64;
+                // Ведущий промах, чей клиент читает медленно, отпускает
+                // заполнение: ждущие того же адреса идут к программе сами.
+                if cache.is_some() && env.now_us() - started > cfg.cache_slow_leader_ms * 1000 {
+                    cache = None;
+                    capture = None;
+                }
+            }
+        }
+        Body::Chunked => {
+            let mut chunked = Chunked::new();
+            let mut pending = core::mem::take(&mut ubuf);
+            let mut got = pending.len();
+            let mut data = Vec::new();
+            loop {
+                let part = &pending[..got];
+                let end = if unchunk {
+                    data.clear();
+                    let end = chunked
+                        .feed_with(part, |d| data.extend_from_slice(d))
+                        .map_err(|_| Stop::Close)?;
+                    write_all(wr, &data).await?;
+                    end
+                } else {
+                    let end = chunked.feed(part).map_err(|_| Stop::Close)?;
+                    write_all(wr, &part[..end.unwrap_or(got)]).await?;
+                    end
+                };
+                if long.is_some() {
+                    wr.flush().await.map_err(|_| Stop::Close)?;
+                }
+                if let Some(end) = end {
+                    excess = end < got;
+                    break;
+                }
+                if pending.len() < STREAM_CHUNK {
+                    pending.resize(STREAM_CHUNK, 0);
+                } else if long.is_some() && got < STREAM_CHUNK && pending.len() > STREAM_CHUNK {
+                    // Всплеск прошёл: место ждущему потоку не нужно.
+                    pending = alloc::vec![0; STREAM_CHUNK];
+                } else {
+                    grow_chunk(&mut pending, got);
+                }
+                got = read_body(env, up, &mut pending, progress(), long).await?;
+                if got == 0 || !alive() {
+                    return Err(Stop::Close);
+                }
+            }
+        }
+        Body::UntilClose => {
+            write_all(wr, &ubuf).await?;
+            let mut chunk = ubuf;
+            chunk.resize(BODY_CHUNK, 0);
+            loop {
+                let n = read_body(env, up, &mut chunk, progress(), long).await?;
+                if n == 0 {
+                    break;
+                }
+                if !alive() {
+                    return Err(Stop::Close);
+                }
+                write_all(wr, &chunk[..n]).await?;
+                if long.is_some() {
+                    wr.flush().await.map_err(|_| Stop::Close)?;
+                }
+            }
+        }
+    }
+    if excess {
+        *flow.keep_upstream = false;
+    }
+    wr.flush().await.map_err(|_| Stop::Close)?;
+    if let (Some(f), Some(c)) = (cache, capture) {
+        f.store(c);
+    }
+    Ok((keep, response.status))
+}
+
+/// Ответ из кэша на `request` с заголовком `asked`; у `304` и `HEAD` — только
+/// заголовок.
+#[allow(clippy::too_many_arguments)]
+async fn write_hit<E: Env, W: Write>(
+    env: &E,
+    wr: &mut W,
+    request: &Request,
+    asked: &[u8],
+    hit: &E::Hit,
+    keep: bool,
+    site: &Site,
+    trace: Option<&TraceContext>,
+) -> Result<Option<u16>, Stop> {
+    let mut head = env.hit_head(hit, keep);
+    let fresh = conditional::not_modified(request, asked, &head);
+    if fresh {
+        head = conditional::not_modified_head(&head);
+    }
+    site.tag(&mut head);
+    let hit = (!fresh && request.method != Method::Head).then_some(hit);
+    let status = response_status(&head);
+    tag_response(trace, &mut head);
+    let mut parts = hit.into_iter().flat_map(|h| env.hit_body(h)).peekable();
+    // Короткое начало тела — одной записью с заголовком.
+    if let Some(first) = parts.next_if(|p| p.len() <= BODY_CHUNK) {
+        head.extend_from_slice(first);
+    }
+    write_all(wr, &head).await?;
+    for part in parts {
+        write_all(wr, part).await?;
+    }
+    wr.flush().await.map_err(|_| Stop::Close)?;
+    Ok(status)
+}
+
+#[cfg(test)]
+mod forwarded_tests {
+    use super::*;
+    use alloc::vec;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    fn lb(a: IpAddr) -> bool {
+        matches!(a, IpAddr::V4(v) if v.octets()[0] == 10)
+    }
+
+    fn client(head: &str) -> Option<IpAddr> {
+        forwarded_client(head.as_bytes(), lb).unwrap()
+    }
+
+    #[test]
+    fn rightmost_untrusted() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        assert_eq!(client("GET / HTTP/1.1\r\nHost: a\r\n\r\n"), None);
+        // Клиент вписал свой адрес — берётся тот, что добавил балансировщик.
+        assert_eq!(
+            client("GET / HTTP/1.1\r\nX-Forwarded-For: 6.6.6.6, 203.0.113.5\r\n\r\n"),
+            ip("203.0.113.5")
+        );
+        // Цепочка своих балансировщиков пропускается.
+        assert_eq!(
+            client(
+                "GET / HTTP/1.1\r\nx-forwarded-for: 203.0.113.5\r\nX-Forwarded-For: 10.0.0.2 , 10.0.0.3\r\n\r\n"
+            ),
+            ip("203.0.113.5")
+        );
+        assert_eq!(
+            client("GET / HTTP/1.1\r\nX-Forwarded-For: 10.0.0.2\r\n\r\n"),
+            ip("10.0.0.2")
+        );
+        assert_eq!(
+            client(
+                "GET / HTTP/1.1\r\nX-Forwarded-For: [2001:db8::1]:443, 203.0.113.5:8080\r\n\r\n"
+            ),
+            ip("203.0.113.5")
+        );
+        assert_eq!(
+            client("GET / HTTP/1.1\r\nX-Forwarded-For: 2001:db8::1\r\n\r\n"),
+            ip("2001:db8::1")
+        );
+        // Мусор левее клиента пишет сам клиент: не мешает (аудит
+        // 2026-12-14, п. 1.2).
+        assert_eq!(
+            client("GET / HTTP/1.1\r\nX-Forwarded-For: unknown, 1.2.3.4\r\n\r\n"),
+            ip("1.2.3.4")
+        );
+        assert_eq!(
+            client("GET / HTTP/1.1\r\nX-Forwarded-For: caf\u{e9}, , 1.2.3.4\r\n\r\n"),
+            ip("1.2.3.4")
+        );
+        // Мусор среди балансировщиков (правее клиента) — отказ, а не адрес
+        // балансировщика.
+        assert!(
+            forwarded_client(
+                b"GET / HTTP/1.1\r\nX-Forwarded-For: 1.2.3.4, junk, 10.0.0.1\r\n\r\n",
+                lb
+            )
+            .is_err()
+        );
+        assert!(forwarded_client(b"GET / HTTP/1.1\r\nX-Forwarded-For: \r\n\r\n", lb).is_err());
+        assert!(
+            forwarded_client(
+                b"GET / HTTP/1.1\r\nX-Forwarded-For: [2001:db8::1\r\n\r\n",
+                lb
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn proxy_signatures() {
+        assert!(matches!(proxy_start(b""), ProxyStart::More));
+        assert!(matches!(proxy_start(b"PRO"), ProxyStart::More));
+        assert!(matches!(proxy_start(b"PROXY TCP4 "), ProxyStart::Yes));
+        assert!(matches!(proxy_start(b"POST / HTTP/1.1"), ProxyStart::No));
+        assert!(matches!(proxy_start(b"GET /"), ProxyStart::No));
+        assert!(matches!(
+            proxy_start(b"\r\n\r\n\0\r\nQUIT\n!"),
+            ProxyStart::Yes
+        ));
+        assert!(matches!(proxy_start(b"\r\n\r\n"), ProxyStart::More));
+    }
+
+    #[test]
+    fn response_helpers() {
+        assert_eq!(response_status(b"HTTP/1.1 200 OK\r\n"), Some(200));
+        assert_eq!(response_status(b"HTTP/1.1 204 No Content\r\n"), Some(204));
+        assert_eq!(response_status(b"HTTP/1.1 2x0 Nope\r\n"), None);
+        assert_eq!(response_status(b"HTTP/1.1 20"), None);
+        assert_eq!(response_status(b""), None);
+
+        let mut head = b"HTTP/1.1 200 OK\r\nX: 1\r\n\r\nbody".to_vec();
+        inject(&mut head, 0, b"Y: 2\r\n");
+        assert_eq!(head, b"HTTP/1.1 200 OK\r\nX: 1\r\nY: 2\r\n\r\nbody");
+        let unchanged = head.clone();
+        inject(&mut head, 0, b"");
+        assert_eq!(head, unchanged);
+        inject_missing(&mut head, b"X: other\r\nZ: 3\r\n");
+        assert_eq!(head, b"HTTP/1.1 200 OK\r\nX: 1\r\nY: 2\r\nZ: 3\r\n\r\nbody");
+        let mut no_end = b"no end".to_vec();
+        inject(&mut no_end, 0, b"Y: 1\r\n");
+        assert_eq!(no_end, b"no end");
+
+        let raw = b"GET / HTTP/1.1\r\nX-A: 1\r\nNoColon\r\n\r\n";
+        assert_eq!(
+            raw_field(raw, b"x-a").collect::<Vec<_>>(),
+            vec![b" 1".as_slice()]
+        );
+        assert_eq!(raw_field(raw, b"missing").collect::<Vec<_>>().len(), 0);
+
+        let stream = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n";
+        let response = wsos_http1::parse_response(stream, wsos_http1::Method::Get).unwrap();
+        assert!(is_event_stream(&response, stream));
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+        let response = wsos_http1::parse_response(plain, wsos_http1::Method::Get).unwrap();
+        assert!(!is_event_stream(&response, plain));
+        let almost = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-streamx\r\n\r\n";
+        let response = wsos_http1::parse_response(almost, wsos_http1::Method::Get).unwrap();
+        assert!(!is_event_stream(&response, almost));
+        let missing = b"HTTP/1.1 200 OK\r\nX: 1\r\n\r\n";
+        let response = wsos_http1::parse_response(missing, wsos_http1::Method::Get).unwrap();
+        assert!(!is_event_stream(&response, missing));
+    }
+
+    struct TestWrite {
+        out: Vec<u8>,
+        fail: bool,
+        zero: bool,
+        max: usize,
+    }
+
+    impl Write for TestWrite {
+        fn write(&mut self, data: &[u8]) -> impl Future<Output = Result<usize, ()>> {
+            let result = if self.fail {
+                Err(())
+            } else if self.zero {
+                Ok(0)
+            } else {
+                let n = data.len().min(self.max.max(1));
+                self.out.extend_from_slice(&data[..n]);
+                Ok(n)
+            };
+            core::future::ready(result)
+        }
+
+        fn flush(&mut self) -> impl Future<Output = Result<(), ()>> {
+            core::future::ready(Ok(()))
+        }
+    }
+
+    fn poll_once<F: Future>(future: F) -> F::Output {
+        let mut future = pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("immediate future is pending"),
+        }
+    }
+
+    #[test]
+    fn write_all_progress_zero_and_errors() {
+        let mut w = TestWrite {
+            out: Vec::new(),
+            fail: false,
+            zero: false,
+            max: 2,
+        };
+        assert_eq!(poll_once(write_all(&mut w, b"")), Ok(()));
+        assert!(w.out.is_empty());
+        assert_eq!(poll_once(write_all(&mut w, b"abcdef")), Ok(()));
+        assert_eq!(w.out, b"abcdef");
+
+        let mut w = TestWrite {
+            out: Vec::new(),
+            fail: false,
+            zero: true,
+            max: 2,
+        };
+        assert_eq!(poll_once(write_all(&mut w, b"x")), Err(Stop::Close));
+        assert!(w.out.is_empty());
+
+        let mut w = TestWrite {
+            out: Vec::new(),
+            fail: true,
+            zero: false,
+            max: 2,
+        };
+        assert_eq!(poll_once(write_all(&mut w, b"x")), Err(Stop::Close));
+        assert!(w.out.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn chunk_grows_only_when_filled() {
+        let mut chunk = alloc::vec![0; STREAM_CHUNK];
+        grow_chunk(&mut chunk, STREAM_CHUNK - 1);
+        assert_eq!(chunk.len(), STREAM_CHUNK);
+        for _ in 0..10 {
+            let got = chunk.len();
+            grow_chunk(&mut chunk, got);
+        }
+        assert_eq!(chunk.len(), BODY_CHUNK);
+        // Остаток ответа в буфере заголовка бывает любой длины.
+        let mut chunk = alloc::vec![0; 3];
+        grow_chunk(&mut chunk, 3);
+        assert_eq!(chunk.len(), STREAM_CHUNK);
+        let mut chunk = Vec::new();
+        grow_chunk(&mut chunk, 0);
+        assert_eq!(chunk.len(), STREAM_CHUNK);
+    }
+}

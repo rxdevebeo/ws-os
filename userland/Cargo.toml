@@ -1,0 +1,76 @@
+[package]
+name = "wsos-userland"
+description = "Тестовые программы пользователя для слоя совместимости с Linux (статические ELF без libc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Крейт `no_std` со своим обработчиком паники: тестов для хоста нет, а без
+# `test = false` `cargo test --workspace` падает на duplicate lang item
+# `panic_impl` (аудит 9 декабря 2026, А8). Так же — у каждой программы ниже.
+[lib]
+test = false
+bench = false
+
+[[bin]]
+name = "hello"
+test = false
+bench = false
+
+[[bin]]
+name = "spin"
+test = false
+bench = false
+
+[[bin]]
+name = "fault"
+test = false
+bench = false
+
+[[bin]]
+name = "vm"
+test = false
+bench = false
+
+[[bin]]
+name = "rofault"
+test = false
+bench = false
+
+[[bin]]
+name = "threads"
+test = false
+bench = false
+
+[[bin]]
+name = "files"
+test = false
+bench = false
+
+[[bin]]
+name = "hostile"
+test = false
+bench = false
+
+[[bin]]
+name = "sysfuzz"
+test = false
+bench = false
+
+[[bin]]
+name = "smp"
+test = false
+bench = false
+
+[[bin]]
+name = "secret"
+test = false
+bench = false
+
+[[bin]]
+name = "sshhostile"
+test = false
+bench = false
+
+[dependencies]
+wsos-sshmon = { path = "../sshmon" }

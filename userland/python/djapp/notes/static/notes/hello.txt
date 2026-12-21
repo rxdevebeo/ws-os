@@ -1,0 +1,1 @@
+static file collected at build time

@@ -1,0 +1,101 @@
+# Готовые системы на PHP с общей MariaDB (tools/test-cms.sh):
+# Drupal и BookStack. Код неизменяем, данные — в /data своей программы, базы и
+# пользователи — из секрета db_init (SQL, MariaDB выполняет его при старте).
+
+volume = true
+
+[job.mariadb-seed]
+data = "mariadb"
+command = ["/bin/php", "/app/mariadb-seed.php"]
+profile = "php"
+noexec = true
+file_locks = true
+before = "mariadb"
+
+[program.mariadb]
+command = ["/bin/mariadbd", "--defaults-file=/app/my.cnf", "--basedir=/", "--lc-messages-dir=/share", "--character-sets-dir=/share/charsets", "--datadir=/data/mysql", "--tmpdir=/tmp", "--port=3306", "--user=root", "--pid-file=/tmp/mariadbd.pid", "--init-file=/run/secrets/db_init"]
+profile = "mariadb"
+noexec = true
+code = ["/app/my.cnf", "/app/mysql-seed", "/app/mariadb-seed.php"]
+secrets = ["db_init"]
+file_locks = true
+listen = ["3306"]
+memory_mib = 768
+threads = 128
+
+[job.drupal-setup]
+data = "drupal"
+command = ["/bin/php", "-d", "memory_limit=256M", "/app/drupal/.wsos/setup.php"]
+profile = "php"
+noexec = true
+file_locks = true
+memory_mib = 512
+after = ["mariadb"]
+before = "drupal"
+mode = "exclusive"
+outbound = ["127.0.0.1:3306"]
+secrets = ["db_password", "admin_password"]
+secret_env = ["DRUPAL_DB_PASSWORD=db_password", "DRUPAL_ADMIN_PASSWORD=admin_password"]
+env = ["DRUPAL_DB_HOST=127.0.0.1", "DRUPAL_HOSTS=127.0.0.1", "DRUPAL_SITE_NAME=Сайт на WS-OS"]
+
+[program.drupal]
+command = ["/bin/php", "-d", "max_execution_time=30", "-S", "127.0.0.1:{PORT}", "-t", "/app/drupal", "/app/drupal/router.php"]
+profile = "php"
+noexec = true
+file_locks = true
+port = 3000
+instances = 2
+health = "/healthz"
+memory_mib = 320
+seal = true
+code = ["/app/drupal"]
+after = ["mariadb"]
+outbound = ["127.0.0.1:3306"]
+secrets = ["db_password"]
+secret_env = ["DRUPAL_DB_PASSWORD=db_password"]
+
+[job.drupal-cron]
+data = "drupal"
+command = ["/bin/php", "/app/drupal/.wsos/cron.php"]
+code = ["/app/drupal"]
+profile = "php"
+noexec = true
+file_locks = true
+memory_mib = 320
+schedule = "*/2 * * * *"          # на сервере — раз в час
+outbound = ["127.0.0.1:3306"]
+secrets = ["db_password"]
+secret_env = ["DRUPAL_DB_PASSWORD=db_password"]
+env = ["DRUPAL_HOSTS=127.0.0.1"]
+
+[job.bookstack-setup]
+data = "bookstack"
+command = ["/bin/php", "/app/bookstack/.wsos/setup.php"]
+profile = "php"
+noexec = true
+file_locks = true
+memory_mib = 320
+after = ["mariadb"]
+before = "bookstack"
+mode = "exclusive"
+outbound = ["127.0.0.1:3306"]
+secrets = ["db_password", "admin_password"]
+secret_env = ["DB_PASSWORD=db_password", "BOOKSTACK_ADMIN_PASSWORD=admin_password"]
+env = ["APP_URL=http://127.0.0.1:3100", "BOOKSTACK_ADMIN_MAIL=admin@example.com"]
+
+[program.bookstack]
+command = ["/bin/php", "-d", "max_execution_time=30", "-S", "127.0.0.1:{PORT}", "-t", "/app/bookstack/public", "/app/bookstack/router.php"]
+profile = "php"
+noexec = true
+file_locks = true
+port = 3100
+instances = 2
+health = "/healthz"
+memory_mib = 320
+seal = true
+code = ["/app/bookstack"]
+after = ["mariadb"]
+outbound = ["127.0.0.1:3306"]
+secrets = ["db_password"]
+secret_env = ["DB_PASSWORD=db_password"]
+env = ["APP_URL=http://127.0.0.1:3100"]

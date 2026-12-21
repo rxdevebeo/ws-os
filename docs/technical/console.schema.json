@@ -1,0 +1,429 @@
+{
+  "$comment": "Ответы консоли WS-OS с --json, формат 1 (docs/CONSOLE.md). Ответ команды NAME описан в #/NAME, итог действия — #/ok, отказ — #/error. Поля только добавляются: клиент пропускает незнакомые; поле убрано или сменило смысл — новый номер schema. tools/console-schema.py в тестах строже: неописанное поле — ошибка.",
+  "$defs": {
+    "text": {"type": "string"},
+    "count": {"type": "integer", "minimum": 0},
+    "lines": {"type": "array", "items": {"type": "string"}},
+    "slot": {"enum": ["A", "B", null]},
+    "role": {"enum": ["admin", "deploy", "backup", "agent", "custom"]},
+    "group": {
+      "enum": [
+        "base",
+        "status",
+        "log",
+        "release",
+        "reboot",
+        "restart",
+        "diag",
+        "rules",
+        "keys",
+        "secrets",
+        "env",
+        "capture",
+        "backup",
+        "data",
+        "propose",
+        "config"
+      ]
+    },
+    "moment": {"type": ["string", "null"]},
+    "release": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "running": {"$ref": "#/$defs/slot"},
+        "trial": {"type": "boolean"},
+        "next_boot": {"$ref": "#/$defs/slot"},
+        "kernel": {"type": ["string", "null"]},
+        "base": {"type": ["string", "null"]},
+        "slots": {"$ref": "#/$defs/slots"}
+      },
+      "required": ["enabled", "running", "trial", "next_boot", "kernel", "base", "slots"]
+    },
+    "programs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"$ref": "#/$defs/text"},
+          "state": {
+            "enum": [
+              "running",
+              "partial",
+              "not-ready",
+              "starting",
+              "stopped",
+              "waiting",
+              "job-failed",
+              "quarantine",
+              "off"
+            ]
+          },
+          "instances": {"$ref": "#/$defs/count"},
+          "running": {"$ref": "#/$defs/count"},
+          "port": {"type": ["integer", "null"]}
+        },
+        "required": ["name", "state", "instances", "running", "port"]
+      }
+    },
+    "vault": {
+      "type": "object",
+      "properties": {
+        "state": {"enum": ["image", "locked", "sealed", "until-reboot"]},
+        "spare_taken": {"type": "boolean"},
+        "reason": {"type": ["string", "null"]}
+      },
+      "required": ["state", "spare_taken", "reason"]
+    },
+    "slots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "slot": {"$ref": "#/$defs/slot"},
+          "state": {"enum": ["empty", "active", "trial", "stored"]},
+          "id": {"type": ["string", "null"]},
+          "sha256": {"type": ["string", "null"]},
+          "kib": {"$ref": "#/$defs/count"}
+        },
+        "required": ["slot", "state", "id", "sha256", "kib"]
+      }
+    }
+  },
+  "status": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "boot_id": {"$ref": "#/$defs/text"},
+      "revision": {"$ref": "#/$defs/count"},
+      "version": {"$ref": "#/$defs/text"},
+      "image": {"$ref": "#/$defs/text"},
+      "unix_time": {"$ref": "#/$defs/count"},
+      "uptime_s": {"$ref": "#/$defs/count"},
+      "health": {"enum": ["ok", "unhealthy", "recovery"]},
+      "release": {"$ref": "#/$defs/release"},
+      "vault": {"$ref": "#/$defs/vault"},
+      "programs": {"$ref": "#/$defs/programs"},
+      "problems": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "enum": [
+                "manifest",
+                "recovery",
+                "data-format",
+                "job-failed",
+                "waiting",
+                "not-listening",
+                "error-rate",
+                "image",
+                "not-ready",
+                "crash-loop",
+                "crashed",
+                "certificate",
+                "volume-full",
+                "volume-error",
+                "db-rolled-back",
+                "files-rolled-back",
+                "trial-held",
+                "vault-locked",
+                "tpm-required"
+              ]
+            },
+            "program": {"type": ["string", "null"]},
+            "text": {"$ref": "#/$defs/text"},
+            "next": {"$ref": "#/$defs/text"}
+          },
+          "required": ["code", "program", "text", "next"]
+        }
+      }
+    },
+    "required": [
+      "schema",
+      "boot_id",
+      "revision",
+      "version",
+      "image",
+      "unix_time",
+      "uptime_s",
+      "health",
+      "release",
+      "vault",
+      "programs",
+      "problems"
+    ]
+  },
+  "proposals": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "boot_id": {"$ref": "#/$defs/text"},
+      "revision": {"type": "integer", "minimum": 1},
+      "proposals": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "n": {"type": "integer", "minimum": 1},
+            "state": {"enum": ["waiting", "approved", "done", "failed", "rejected", "expired", "stale"]},
+            "code": {"$ref": "#/$defs/text"},
+            "kind": {"enum": ["command", "plan"]},
+            "command": {"$ref": "#/$defs/text"},
+            "by": {"$ref": "#/$defs/text"},
+            "own": {"type": "boolean"},
+            "why": {"$ref": "#/$defs/text"},
+            "consequences": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+            "revision": {"type": "integer", "minimum": 1},
+            "expires_in_s": {"type": "integer", "minimum": 0},
+            "result": {"$ref": "#/$defs/text"}
+          },
+          "required": ["n", "state", "code", "kind", "command", "by", "own", "why", "consequences", "revision", "expires_in_s", "result"]
+        }
+      }
+    },
+    "required": ["schema", "boot_id", "revision", "proposals"]
+  },
+  "plan": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "n": {"type": "integer", "minimum": 1},
+      "state": {"enum": ["waiting", "approved", "done", "failed", "rejected", "expired", "stale"]},
+      "code": {"$ref": "#/$defs/text"},
+      "kind": {"const": "plan"},
+      "command": {"$ref": "#/$defs/text"},
+      "by": {"$ref": "#/$defs/text"},
+      "own": {"type": "boolean"},
+      "why": {"$ref": "#/$defs/text"},
+      "consequences": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+      "revision": {"type": "integer", "minimum": 1},
+      "expires_in_s": {"type": "integer", "minimum": 0},
+      "result": {"$ref": "#/$defs/text"},
+      "goal": {"$ref": "#/$defs/text"},
+      "release": {"type": ["string", "null"]},
+      "steps": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "text": {"$ref": "#/$defs/text"},
+            "state": {"enum": ["waiting", "running", "done", "failed", "skipped"]},
+            "result": {"$ref": "#/$defs/text"}
+          },
+          "required": ["text", "state", "result"]
+        }
+      },
+      "checks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "text": {"$ref": "#/$defs/text"},
+            "state": {"enum": ["waiting", "running", "done", "failed", "skipped"]},
+            "result": {"$ref": "#/$defs/text"}
+          },
+          "required": ["text", "state", "result"]
+        }
+      }
+    },
+    "required": ["schema", "n", "state", "code", "kind", "command", "by", "own", "why", "consequences", "revision", "expires_in_s", "result", "goal", "release", "steps", "checks"]
+  },
+  "commands": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "role": {"$ref": "#/$defs/role"},
+      "commands": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "command": {"$ref": "#/$defs/text"},
+            "args": {"$ref": "#/$defs/text"},
+            "group": {"$ref": "#/$defs/group"},
+            "effect": {"enum": ["read", "undo", "final"]},
+            "stops": {"enum": ["nothing", "programs", "machine"]},
+            "level": {"enum": ["agent", "approve", "human"]},
+            "json": {"type": "boolean"}
+          },
+          "required": ["command", "args", "group", "effect", "stops", "level", "json"]
+        }
+      }
+    },
+    "required": ["schema", "role", "commands"]
+  },
+  "release": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "enabled": {"type": "boolean"},
+      "running": {"$ref": "#/$defs/slot"},
+      "trial": {"type": "boolean"},
+      "next_boot": {"$ref": "#/$defs/slot"},
+      "kernel": {"type": ["string", "null"]},
+      "base": {"type": ["string", "null"]},
+      "slots": {"$ref": "#/$defs/slots"}
+    },
+    "required": ["schema", "enabled", "running", "trial", "next_boot", "kernel", "base", "slots"]
+  },
+  "ps": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "programs": {"$ref": "#/$defs/programs"},
+      "processes": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "pid": {"$ref": "#/$defs/count"},
+            "name": {"$ref": "#/$defs/text"},
+            "threads": {"$ref": "#/$defs/count"},
+            "heap_kib": {"$ref": "#/$defs/count"},
+            "budgets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "budget": {"$ref": "#/$defs/text"},
+                  "used": {"$ref": "#/$defs/count"},
+                  "limit": {"$ref": "#/$defs/count"}
+                },
+                "required": ["budget", "used", "limit"]
+              }
+            }
+          },
+          "required": ["pid", "name", "threads", "heap_kib", "budgets"]
+        }
+      }
+    },
+    "required": ["schema", "programs", "processes"]
+  },
+  "metrics": {
+    "type": "object",
+    "properties": {"schema": {"const": 1}, "metrics": {"type": "object", "additionalProperties": {"type": "number"}}},
+    "required": ["schema", "metrics"]
+  },
+  "rules": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "manifest": {"type": "boolean"},
+      "allow": {
+        "type": "object",
+        "properties": {
+          "ssh": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+          "http": {"type": "array", "items": {"$ref": "#/$defs/text"}}
+        },
+        "required": ["ssh", "http"]
+      },
+      "programs": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {"name": {"$ref": "#/$defs/text"}, "allow": {"type": "array", "items": {"$ref": "#/$defs/text"}}},
+          "required": ["name", "allow"]
+        }
+      },
+      "outbound": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {"name": {"$ref": "#/$defs/text"}, "rules": {"type": "array", "items": {"$ref": "#/$defs/text"}}},
+          "required": ["name", "rules"]
+        }
+      },
+      "noexec": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+      "changes": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+      "confirm_within_s": {"type": ["integer", "null"]},
+      "kept": {"type": "boolean"}
+    },
+    "required": ["schema", "manifest", "allow", "programs", "outbound", "noexec", "changes", "confirm_within_s", "kept"]
+  },
+  "keys": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "host_key": {"type": ["string", "null"]},
+      "clock_ok": {"type": "boolean"},
+      "keys": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "fingerprint": {"$ref": "#/$defs/text"},
+            "role": {"$ref": "#/$defs/role"},
+            "can": {"type": "array", "items": {"$ref": "#/$defs/group"}},
+            "expires": {"$ref": "#/$defs/moment"},
+            "from": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+            "hardware": {"enum": ["touch", "pin", null]},
+            "comment": {"$ref": "#/$defs/text"},
+            "expired": {"type": "boolean"},
+            "session": {"type": "boolean"}
+          },
+          "required": ["fingerprint", "role", "can", "expires", "from", "hardware", "comment", "expired", "session"]
+        }
+      },
+      "changes": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "op": {"enum": ["add", "del"]},
+            "fingerprint": {"$ref": "#/$defs/text"},
+            "role": {"$ref": "#/$defs/role"},
+            "can": {"type": "array", "items": {"$ref": "#/$defs/group"}},
+            "expires": {"$ref": "#/$defs/moment"},
+            "from": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+            "hardware": {"enum": ["touch", "pin", null]},
+            "comment": {"$ref": "#/$defs/text"}
+          },
+          "required": ["op", "fingerprint", "role", "can", "expires", "from", "hardware", "comment"]
+        }
+      },
+      "kept": {"type": "boolean"}
+    },
+    "required": ["schema", "host_key", "clock_ok", "keys", "changes", "kept"]
+  },
+  "state diff": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "same": {"type": "boolean"},
+      "drift": {"type": "boolean"},
+      "add": {"$ref": "#/$defs/lines"},
+      "del": {"$ref": "#/$defs/lines"},
+      "missing": {"$ref": "#/$defs/lines"},
+      "extra": {"$ref": "#/$defs/lines"},
+      "restart": {"$ref": "#/$defs/lines"},
+      "notes": {"$ref": "#/$defs/lines"}
+    },
+    "required": ["schema", "same", "drift", "add", "del", "missing", "extra", "restart", "notes"]
+  },
+  "ok": {
+    "type": "object",
+    "properties": {"schema": {"const": 1}, "ok": {"const": true}, "text": {"$ref": "#/$defs/text"}},
+    "required": ["schema", "ok", "text"]
+  },
+  "error": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "ok": {"const": false},
+      "error": {
+        "type": "object",
+        "properties": {
+          "code": {"$ref": "#/$defs/text"},
+          "text": {"$ref": "#/$defs/text"},
+          "retry": {"type": "boolean"},
+          "retry_after_s": {"type": ["integer", "null"]},
+          "next": {"type": ["string", "null"]}
+        },
+        "required": ["code", "text", "retry", "retry_after_s", "next"]
+      }
+    },
+    "required": ["schema", "ok", "error"]
+  }
+}

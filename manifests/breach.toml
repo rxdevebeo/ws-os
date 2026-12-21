@@ -1,0 +1,17 @@
+# Манифест проверки сигналов успешной атаки (tools/test-breach.sh):
+# «уязвимое» приложение за балансировщиком — хост QEMU (10.0.2.2) называет
+# адреса клиентов в X-Forwarded-For.
+
+trusted_proxies = ["10.0.2.2/32"]
+
+[program.app]
+command = ["/bin/bun", "/app/breach.js"]
+profile = "bun"
+port = 3000
+seal = true
+
+[program.bank]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3001
+secrets = ["bank-key"]

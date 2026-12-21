@@ -1,0 +1,253 @@
+name: extended regressions
+on:
+  schedule:
+    - cron: '42 2 * * *'
+  workflow_dispatch:
+
+# Токену — только чтение (аудит 2026-12-17, P2-M5): кэш и артефакты его не требуют.
+permissions:
+  contents: read
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - area: network
+            scenarios: net,ssh
+          - area: userland
+            scenarios: user,abi,smp
+          - area: frame-reserve
+            scenarios: frame-reserve
+          - area: storage
+            scenarios: backup,format,volume,machine-faults
+            bun: true
+          - area: nvme
+            scenarios: nvme,nvme-polling,nvme-irq
+          - area: nvme-recovery
+            scenarios: nvme-recovery
+          - area: early-crash
+            scenarios: early-crash
+          - area: crashes
+            scenarios: crashes
+          - area: recovery
+            scenarios: recovery
+            bun: true
+            tls: true
+          - area: services
+            scenarios: services,seal
+            bun: true
+          - area: log
+            scenarios: log
+          - area: log-power
+            scenarios: log-power
+          - area: log-wrap
+            scenarios: log-wrap
+          - area: tls
+            scenarios: tls,h2
+            bun: true
+            tls: true
+    env:
+      TLS_RS_ONLINE: ${{ matrix.tls && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: QEMU and test tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf fdisk dosfstools mtools openssh-client gcc libc6-dev openssl cpio rsync python3-cryptography
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cache/wsos/target
+          key: wsos-scenarios-${{ matrix.area }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'userland/tls-rs/Cargo.lock') }}
+          restore-keys: wsos-scenarios-${{ matrix.area }}-
+      - name: Bun and musl test rootfs
+        if: matrix.bun
+        run: tools/fetch-musl.sh
+      - name: Build shared image tool
+        run: |
+          source tools/env.sh
+          cargo build --locked --release -p wsos-image --target-dir "$WSOS_TARGET_DIR"
+      - name: Run the scenario group
+        env:
+          SCENARIOS: ${{ matrix.scenarios }}
+        run: tools/wsos dev test --wsos --strict --only "$SCENARIOS"
+      - name: Scenario and QEMU logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qemu-${{ matrix.area }}
+          path: |
+            out/dev-test/**/*.log
+            out/test-*.log*
+            out/test-log.*/*.log
+            out/test-nvme.*/*.log
+            out/test-nvme-irq.*/*.log
+            out/test-nvme-volume.*/*.log
+
+  # Системные вызовы четырьмя потоками на четырёх ядрах и с отказами в памяти
+  # посреди вызова.
+  syscalls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        alloc_faults: ['', '100']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: QEMU
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf fdisk dosfstools mtools openssh-client gcc libc6-dev openssl cpio rsync
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: System call fuzzer on four CPUs
+        env:
+          ALLOC_FAULTS: ${{ matrix.alloc_faults }}
+          SMP: '4'
+          SYSFUZZ_THREADS: '4'
+          DURATION: '600'
+        run: |
+          [[ -z $ALLOC_FAULTS ]] || export WSOS_ALLOC_FAULTS=$ALLOC_FAULTS
+          tools/test-sysfuzz.sh
+      - name: QEMU log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: syscalls-${{ matrix.alloc_faults || 'plain' }}
+          path: out/test-sysfuzz.log*
+
+  runq:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [three_threads_on_two_cores, everything_at_once]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Exhaustive scheduling model
+        env:
+          MODEL: ${{ matrix.model }}
+        run: time cargo test --locked --release -p wsos-runq --test model -- "$MODEL" --ignored --exact --nocapture
+
+  netsim:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: smoltcp integration model
+        env:
+          VENDOR_CRATES: smoltcp
+          RUN_NETSIM: full
+        run: time tools/test-vendor.sh
+
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [wsos-clock, wsos-gve, wsos-manifest, wsos-sigframe, wsos-vmarea]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Kani
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo install --locked --version 0.68.0 kani-verifier
+          cargo kani setup
+      - name: Verify the package
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: time cargo kani --tests -p "$PACKAGE" --output-format terse
+
+  model-fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - areas
+          - tables
+          - buddy
+          - tree
+          - frame
+          - elf
+          - http
+          - proxy
+          - control
+          - gateway
+          - manifest
+          - plan
+          - store
+          - files
+          - tar
+          - fat
+          - sntp
+          - log
+          - ena
+          - h2
+          - tcp
+          - ssh
+          - ssh-packet
+          - respcache
+          - runq
+          - sshmon
+          - gve
+          - hyperv
+          - vault
+          - web
+          - cli
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: wsos-cargo-fuzz-0.13.2-${{ hashFiles('rust-toolchain.toml') }}
+      # Корпус растёт от ночи к ночи: новый ключ каждый раз, начало — с прошлого.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            */fuzz/corpus
+            vendor/*/fuzz/corpus
+          key: wsos-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: wsos-corpus-${{ matrix.target }}-
+      - name: Install cargo-fuzz
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          command -v cargo-fuzz >/dev/null || cargo install --locked --version 0.13.2 cargo-fuzz
+      - name: Exercise the model for 2 minutes
+        env:
+          TARGET: ${{ matrix.target }}
+        run: time tools/fuzz.sh "$TARGET" 120
+      - name: The input that broke it
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            */fuzz/artifacts
+            vendor/*/fuzz/artifacts
+          if-no-files-found: ignore
+
+  portability:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - if: runner.os == 'macOS'
+        run: cargo check --locked --all-targets -p wsos-cli -p wsos-tar
+      - if: runner.os == 'Windows'
+        run: cargo test --locked -p wsos-cli -p wsos-tar

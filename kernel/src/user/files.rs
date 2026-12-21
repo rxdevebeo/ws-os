@@ -1,0 +1,2886 @@
+//! Файловые дескрипторы процесса и файловые системные вызовы.
+//!
+//! Файлы — из дерева в памяти (`fs.rs`: архив rootfs и всё, что записали
+//! программы; файл в памяти открывается как `FileKind::Mem`) и синтетические:
+//! `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random`, `/proc/self/maps`,
+//! `/proc/self/statm`, `/proc/self/stat`, `/proc/self/cgroup`, `/proc/self/exe` (ссылка),
+//! `/proc/sys/vm/overcommit_memory`, `/sys/kernel/mm/transparent_hugepage/enabled`,
+//! `/proc/cpuinfo`, `/proc/meminfo`; `/etc/resolv.conf` (DNS-серверы из DHCP),
+//! `/etc/hosts`, `/etc/passwd` и `/etc/group`, если их нет в rootfs. Их содержимое строится при открытии.
+//! Дескрипторы 0, 1, 2: stdin пуст (EOF), stdout и stderr — в лог ядра.
+
+use super::socket::Fifo;
+use super::{Stream, Thread, stored};
+use crate::fs::{self, Kind, Node, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
+use crate::memory::try_zeroed as buffer;
+use crate::sync::IrqMutex;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+pub const EBADF: i64 = 9;
+pub const EFAULT: i64 = 14;
+pub const EINVAL: i64 = 22;
+pub const EIO: i64 = 5;
+pub const EMFILE: i64 = 24;
+pub const ENOTTY: i64 = 25;
+pub const ESPIPE: i64 = 29;
+pub const EACCES: i64 = 13;
+/// Ссылка между устройствами: `/tmp` — отдельная «файловая система».
+const EXDEV: i64 = 18;
+const ENOMEM: i64 = 12;
+const EPERM: i64 = 1;
+pub const ENODEV: i64 = 19;
+pub const EAGAIN: i64 = 11;
+pub const O_NONBLOCK: u32 = 0o4000;
+
+/// Содержимое файла: срез ramdisk или построенные данные.
+#[derive(Clone)]
+pub enum Data {
+    Static(&'static [u8]),
+    Owned(Arc<Vec<u8>>),
+    Secret(Arc<SecretData>),
+    /// Ключи TLS для терминатора: затираются при закрытии, в журнал чтения
+    /// секретов не идут.
+    Keys(Arc<wsos_vault::Zeroizing<String>>),
+    /// Файл выпуска, который шлёт процесс HTTP: держит поколение.
+    Asset(Arc<crate::assets::Body>),
+}
+
+pub struct SecretData {
+    /// Затирается при закрытии последнего дескриптора (аудит 2026-12-14,
+    /// п. 3.5): копия секрета не остаётся в куче ядра.
+    value: wsos_vault::Zeroizing<Vec<u8>>,
+    /// Общий флаг для dup и для разных способов передачи из одного открытия.
+    read_reported: AtomicBool,
+}
+
+impl Data {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Data::Static(s) => s,
+            Data::Owned(v) => v,
+            Data::Secret(s) => &s.value,
+            Data::Keys(s) => s.as_bytes(),
+            Data::Asset(a) => (**a).as_ref(),
+        }
+    }
+}
+
+macro_rules! tri {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    };
+}
+
+// Значение живёт только внутри `Arc<OpenFile>` и не копируется: отдельная
+// память под сокет стоила бы ещё одного обращения на каждый вызов.
+#[allow(clippy::large_enum_variant)]
+pub enum FileKind {
+    Stdin,
+    /// stdout или stderr: вывод в лог.
+    Log(Stream),
+    Null,
+    Zero,
+    Random,
+    Data(Data),
+    /// Файл в памяти (tmpfs), открытый на чтение или запись.
+    Mem(Arc<fs::MemFile>),
+    Dir,
+    EventFd(super::poll::EventFd),
+    Epoll(super::poll::Epoll),
+    Socket(super::socket::Socket),
+    /// Запись управляющего процесса в `/sys/wsos` (этап 8, `tuning.rs`).
+    Sys(SysFile),
+    /// Файл хранилища `/files` (`stored.rs`): на чтение, недописанный, каталог.
+    Stored(crate::filestore::Reader),
+    Draft(Arc<crate::filestore::Writer>),
+    StoreDir(stored::Dir),
+    /// Файл базы в `/db` (`dbfile.rs`).
+    Db(crate::dbstore::Handle),
+    /// События ядра процессу HTTP (`gateway::ring3`).
+    Http,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SysFile {
+    Params,
+    Forecast,
+    Heartbeat,
+    /// Инвалидация кэша ответов (этап 9, `respcache.rs`).
+    Cache,
+    /// Решения по адресам (этап 5, `net/filter.rs`).
+    Bans,
+    /// Пакет от клиента ACME (этап 14, `acme.rs`).
+    Acme,
+    /// Что шлюз исходящего HTTP уже отправил из лога (`notify.rs`).
+    Notify,
+    /// Ответы и предупреждения шлюза (`out.rs`).
+    Out,
+}
+
+pub struct OpenFile {
+    pub kind: FileKind,
+    /// Позиция: общая для дескрипторов, полученных dup (как в Linux).
+    pub pos: IrqMutex<u64>,
+    /// Канонический путь (для fstat, getdents64, /proc/self/fd).
+    pub path: String,
+    pub mode: u32,
+    pub ino: u64,
+    /// Флаги open (O_NONBLOCK меняется fcntl F_SETFL и ioctl FIONBIO).
+    pub flags: AtomicU32,
+    /// Сколько дескрипторов на него указывает: с последним из них снимаются
+    /// подписки epoll ([`forget_in_epoll`]).
+    fds: AtomicU32,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        super::locks::released(self);
+        if let FileKind::Draft(w) = &self.kind {
+            stored::released(w);
+        }
+    }
+}
+
+impl OpenFile {
+    pub fn nonblocking(&self) -> bool {
+        self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0
+    }
+
+    /// Можно ли через этот дескриптор читать или (`write`) писать; `at` —
+    /// с заданной позиции. Ошибки — как в Linux.
+    pub fn check_access(&self, write: bool, at: bool) -> Result<(), i64> {
+        let flags = self.flags.load(Ordering::Relaxed);
+        if flags & O_PATH != 0 {
+            return Err(-EBADF);
+        }
+        match &self.kind {
+            FileKind::Mem(_)
+            | FileKind::Data(_)
+            | FileKind::Dir
+            | FileKind::Stored(_)
+            | FileKind::Draft(_)
+            | FileKind::StoreDir(_)
+            | FileKind::Db(_) => {
+                let denied = if write { 0 } else { 1 };
+                if flags & O_ACCMODE as u32 == denied {
+                    return Err(-EBADF);
+                }
+            }
+            FileKind::Socket(_) if at => return Err(-ESPIPE),
+            FileKind::Socket(s) => {
+                let wrong = if write { Fifo::Read } else { Fifo::Write };
+                if s.fifo() == wrong {
+                    return Err(-EBADF);
+                }
+            }
+            FileKind::EventFd(_) | FileKind::Epoll(_) if at => return Err(-ESPIPE),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn secret_name(&self) -> Option<&str> {
+        if matches!(self.kind, FileKind::Data(Data::Secret(_))) {
+            self.path.strip_prefix("/run/secrets/")
+        } else {
+            None
+        }
+    }
+
+    fn audit_secret_read(&self, proc: &super::Process, bytes: usize) {
+        if bytes != 0
+            && let FileKind::Data(Data::Secret(s)) = &self.kind
+            && !s.read_reported.swap(true, Ordering::Relaxed)
+        {
+            crate::audit::vault_access(proc, "read", "ok", self.secret_name());
+        }
+    }
+
+    pub fn audit_secret_mapping(&self, proc: &super::Process) {
+        crate::audit::vault_access(proc, "map", "ok", self.secret_name());
+    }
+}
+
+#[derive(Clone)]
+struct Fd {
+    file: Arc<OpenFile>,
+    cloexec: bool,
+}
+
+pub struct FdTable {
+    fds: Vec<Option<Fd>>,
+    /// Номера дескрипторов с объектами epoll: `close` снимает подписки
+    /// только в них, без обхода всей таблицы (закрытие соединения — на
+    /// каждый запрос, и обход был заметной долей CPU 0). Меняется только в
+    /// [`FdTable::set`].
+    epolls: Vec<u32>,
+    pub cwd: String,
+    /// Предел дескрипторов процесса (бюджет `fds` манифеста).
+    pub limit: usize,
+}
+
+/// Неблокирующий сокет, который процессу открывает ядро.
+pub fn nonblocking_socket(socket: super::socket::Socket) -> Arc<OpenFile> {
+    let file = special(FileKind::Socket(socket), "socket:", S_IFSOCK | 0o777);
+    file.flags.store(O_NONBLOCK, Ordering::Relaxed);
+    file
+}
+
+/// Файл для процесса HTTP, открытый ядром.
+pub fn served(kind: FileKind) -> Arc<OpenFile> {
+    special(kind, "http:", S_IFREG | 0o400)
+}
+
+/// `close` на том ядре, где идёт поток: только для файлов, чьё закрытие не
+/// трогает сеть (каналы и клиенты процесса HTTP).
+pub fn close_now(proc: &super::Process, fd: u64) -> i64 {
+    let (file, epolls) = {
+        let mut files = proc.files.lock();
+        let Some(file) = files.get(fd) else {
+            return -EBADF;
+        };
+        files.close(fd);
+        (file, files.epoll_files())
+    };
+    forget_in_epoll(&epolls, core::slice::from_ref(&file));
+    0
+}
+
+/// Наибольший номер дескриптора + 1 (RLIMIT_NOFILE).
+pub const MAX_FDS: usize = 1024;
+
+fn special(kind: FileKind, path: &str, mode: u32) -> Arc<OpenFile> {
+    Arc::new(OpenFile {
+        fds: AtomicU32::new(0),
+        kind,
+        pos: IrqMutex::new("file pos", 0),
+        path: path.to_string(),
+        mode,
+        ino: 0,
+        flags: AtomicU32::new(0),
+    })
+}
+
+impl FdTable {
+    /// Таблица с пределом `limit` дескрипторов (из манифеста, не больше `MAX_FDS`).
+    pub fn new(limit: usize) -> Self {
+        let mut t = Self {
+            fds: Vec::new(),
+            epolls: Vec::new(),
+            cwd: String::from("/"),
+            limit: limit.clamp(3, MAX_FDS),
+        };
+        t.install(special(FileKind::Stdin, "/dev/stdin", S_IFCHR | 0o600), false);
+        t.install(special(FileKind::Log(Stream::Out), "/dev/stdout", S_IFCHR | 0o600), false);
+        t.install(special(FileKind::Log(Stream::Err), "/dev/stderr", S_IFCHR | 0o600), false);
+        t
+    }
+
+    /// Сколько дескрипторов открыто.
+    pub fn open_count(&self) -> usize {
+        self.fds.iter().flatten().count()
+    }
+
+    /// Сокет `socket` под номером `fd`: дескрипторы, которые ядро открывает
+    /// программе до её старта.
+    pub fn preopen(&mut self, fd: usize, socket: super::socket::Socket, nonblocking: bool) {
+        let file = special(FileKind::Socket(socket), "socket:", S_IFSOCK | 0o777);
+        if nonblocking {
+            file.flags.store(O_NONBLOCK, Ordering::Relaxed);
+        }
+        self.place(fd, file);
+    }
+
+    /// Дескрипторы процесса HTTP: события ядра и epoll, который на них уже
+    /// подписан. Соединений у него больше, чем дескрипторов у программ.
+    pub fn open_http(&mut self, proc: &super::Process, limit: usize) {
+        use super::poll::{EPOLLIN, Epoll, watch};
+        use wsos_gateway::ring3::{EPOLL_FD, HOST_FD};
+        self.limit = limit;
+        let host = special(FileKind::Http, "wsos:events", S_IFCHR | 0o600);
+        let epoll = special(
+            FileKind::Epoll(Epoll::new()),
+            "anon_inode:[eventpoll]",
+            0o600,
+        );
+        watch(proc, &epoll, HOST_FD.into(), host.clone(), EPOLLIN);
+        self.place(HOST_FD as usize, host);
+        self.place(EPOLL_FD as usize, epoll);
+    }
+
+    fn place(&mut self, fd: usize, file: Arc<OpenFile>) {
+        if fd >= self.fds.len() {
+            self.fds.resize(fd + 1, None);
+        }
+        self.set(
+            fd,
+            Some(Fd {
+                file,
+                cloexec: false,
+            }),
+        );
+    }
+
+    pub fn get(&self, fd: u64) -> Option<Arc<OpenFile>> {
+        // `unsigned int`: старшие 32 бита регистра не значат ничего.
+        self.fds
+            .get(fd as u32 as usize)?
+            .as_ref()
+            .map(|f| f.file.clone())
+    }
+
+    /// Слот `i` (уже в пределах `fds`) — единственное место записи в
+    /// таблицу: заодно ведёт список [`FdTable::epolls`].
+    fn set(&mut self, i: usize, fd: Option<Fd>) {
+        let was = self.fds[i]
+            .as_ref()
+            .is_some_and(|f| matches!(f.file.kind, FileKind::Epoll(_)));
+        let is = fd
+            .as_ref()
+            .is_some_and(|f| matches!(f.file.kind, FileKind::Epoll(_)));
+        if let Some(new) = &fd {
+            new.file.fds.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(old) = core::mem::replace(&mut self.fds[i], fd) {
+            old.file.fds.fetch_sub(1, Ordering::Relaxed);
+        }
+        if was && !is {
+            self.epolls.retain(|&e| e as usize != i);
+        } else if is && !was {
+            // Не длиннее предела дескрипторов (`MAX_FDS`, 4 КиБ).
+            self.epolls.push(i as u32);
+        }
+    }
+
+    fn install_at(&mut self, min: usize, file: Arc<OpenFile>, cloexec: bool) -> i64 {
+        let slot = (min..self.limit).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none()));
+        let Some(i) = slot else { return -EMFILE };
+        if i >= self.fds.len() {
+            let extra = i + 1 - self.fds.len();
+            if !crate::memory::try_grow(&mut self.fds, extra) {
+                return -ENOMEM;
+            }
+            self.fds.resize(i + 1, None);
+        }
+        self.set(i, Some(Fd { file, cloexec }));
+        i as i64
+    }
+
+    pub fn install(&mut self, file: Arc<OpenFile>, cloexec: bool) -> i64 {
+        self.install_at(0, file, cloexec)
+    }
+
+    pub fn close(&mut self, fd: u64) -> i64 {
+        // Как в `get`: старшие 32 бита регистра не значат ничего.
+        let fd = fd as u32 as usize;
+        match self.fds.get(fd) {
+            Some(Some(_)) => {
+                self.set(fd, None);
+                0
+            }
+            _ => -EBADF,
+        }
+    }
+
+    /// Объекты epoll процесса: при закрытии дескриптора подписка на него снимается.
+    fn epoll_files(&self) -> Vec<Arc<OpenFile>> {
+        self.epolls
+            .iter()
+            .filter_map(|&e| self.get(u64::from(e)))
+            .collect()
+    }
+}
+
+// --- Синтетические файлы -------------------------------------------------
+
+fn proc_maps(t: &Thread) -> Vec<u8> {
+    let mut s = String::new();
+    let space = t.proc.space.lock();
+    for v in space.vmas() {
+        let _ = writeln!(
+            s,
+            "{:012x}-{:012x} {}{}{}{} 00000000 00:00 0",
+            v.start,
+            v.end,
+            if v.prot.read { 'r' } else { '-' },
+            if v.prot.write { 'w' } else { '-' },
+            if v.prot.exec { 'x' } else { '-' },
+            if matches!(v.file, Some((super::vm::Backing::Shared(_), _))) {
+                's'
+            } else {
+                'p'
+            },
+        );
+    }
+    s.into_bytes()
+}
+
+/// Программа с `acme = true` в манифесте.
+fn is_acme_client(t: &Thread) -> bool {
+    t.proc
+        .policy
+        .spec()
+        .is_some_and(|p| p.acme)
+}
+
+/// Программа с `notify = true` в манифесте.
+fn is_notifier(t: &Thread) -> bool {
+    t.proc
+        .policy
+        .spec()
+        .is_some_and(|p| p.notify)
+}
+
+/// Синтетический файл для `stat`, `statfs`, `access`: размер секрета в
+/// `/run/secrets/` — тоже сведение о нём, и оно идёт в журнал аудита, как
+/// открытие (аудит 2026-12-16, M11).
+fn synthetic_meta(t: &Thread, path: &str) -> Option<Arc<OpenFile>> {
+    let f = synthetic(t, path)?;
+    if let Some(name) = f.secret_name() {
+        crate::audit::vault_access(&t.proc, "stat", "ok", Some(name));
+    }
+    Some(f)
+}
+
+fn synthetic(t: &Thread, path: &str) -> Option<Arc<OpenFile>> {
+    let text = |s: String| {
+        Some(special(
+            FileKind::Data(Data::Owned(Arc::new(s.into_bytes()))),
+            path,
+            S_IFREG | 0o444,
+        ))
+    };
+    // Интерфейс управления (этап 8) — сведения о всей машине: нагрузка и
+    // расход соседей, журнал настроек, адреса посетителей. Читает
+    // управляющий процесс и программа с `machine_stats`; остальным файлов
+    // нет, а из кэша ответов программа с портом видит своё.
+    if path.starts_with("/sys/wsos/") && !t.proc.policy.sees_machine() {
+        return match (path, t.proc.policy.app_port()) {
+            ("/sys/wsos/cache", Some(port)) => text(crate::respcache::own_text(port)),
+            _ => None,
+        };
+    }
+    match path {
+        "/dev/null" => Some(special(FileKind::Null, path, S_IFCHR | 0o666)),
+        "/sys/wsos/metrics" => {
+            use wsos_web::Metrics;
+            let mut s = String::new();
+            crate::metrics::KernelMetrics.render(&mut s);
+            text(s)
+        }
+        "/sys/wsos/params" => text(crate::tuning::params_text()),
+        "/sys/wsos/journal" => text(crate::tuning::journal_text()),
+        "/sys/wsos/forecast" => text(crate::tuning::forecast_text()),
+        "/sys/wsos/history" => text(crate::tuning::history_csv(usize::MAX)),
+        "/sys/wsos/heartbeat" => text(String::new()),
+        "/sys/wsos/cache" => text(crate::respcache::text()),
+        "/sys/wsos/bans" => text(crate::net::filter::text()),
+        // Набор сертификатов TLS и ключи билетов сессий (`tls.rs`): только
+        // терминатору.
+        "/run/wsos/tls" | "/run/wsos/tls-tickets" => {
+            let terminator = t
+                .proc
+                .policy
+                .spec()
+                .is_some_and(|p| p.tls);
+            if !terminator {
+                return None;
+            }
+            Some(special(
+                FileKind::Data(Data::Keys(Arc::new(if path == "/run/wsos/tls" {
+                    crate::tls::set_file()
+                } else {
+                    crate::tls::tickets_file()
+                }))),
+                path,
+                S_IFREG | 0o400,
+            ))
+        }
+        // Состояние ACME (`acme.rs`): только клиенту ACME.
+        "/run/wsos/acme" => {
+            if !is_acme_client(t) {
+                return None;
+            }
+            Some(special(
+                FileKind::Data(Data::Owned(Arc::new(
+                    crate::acme::status_text().into_bytes(),
+                ))),
+                path,
+                S_IFREG | 0o400,
+            ))
+        }
+        // Решения владельца (`out.rs`) и записи лога (`notify.rs`): только
+        // программе с `notify = true`.
+        crate::out::PATH if is_notifier(t) => Some(special(
+            FileKind::Data(Data::Owned(Arc::new(crate::out::read().into_bytes()))),
+            path,
+            S_IFREG | 0o600,
+        )),
+        p if p == crate::notify::PATH || p.starts_with(crate::notify::FROM) => {
+            if !is_notifier(t) {
+                return None;
+            }
+            let from = match p.strip_prefix(crate::notify::FROM) {
+                Some(n) => Some(n.parse().ok()?),
+                None => None,
+            };
+            Some(special(
+                FileKind::Data(Data::Owned(Arc::new(crate::notify::read(from)))),
+                path,
+                S_IFREG | 0o400,
+            ))
+        }
+        // Секреты процесса (`vault.rs`): только объявленные в манифесте для
+        // этой программы или задания, значение — на момент открытия.
+        p if p.starts_with("/run/secrets/") => {
+            let name = &p["/run/secrets/".len()..];
+            let value = crate::vault::get(t.proc.policy.declared()?, name)?;
+            let data = Data::Secret(Arc::new(SecretData {
+                value: wsos_vault::Zeroizing::new(value),
+                read_reported: AtomicBool::new(false),
+            }));
+            Some(special(FileKind::Data(data), path, S_IFREG | 0o400))
+        }
+        "/dev/zero" => Some(special(FileKind::Zero, path, S_IFCHR | 0o666)),
+        "/dev/urandom" | "/dev/random" => Some(special(FileKind::Random, path, S_IFCHR | 0o666)),
+        "/proc/self/maps" => Some(special(
+            FileKind::Data(Data::Owned(Arc::new(proc_maps(t)))),
+            path,
+            S_IFREG | 0o444,
+        )),
+        "/proc/self/statm" => {
+            // Как в Linux: общие страницы файлов — в `resident` и `shared`.
+            let (own, shared) = {
+                let space = t.proc.space.lock();
+                (space.pages().0, space.image_pages())
+            };
+            let all = own + shared;
+            text(alloc::format!("{all} {all} {shared} 0 0 {all} 0\n"))
+        }
+        // 52 поля proc(5); заполнены pid, имя, состояние, число потоков,
+        // vsize и rss (Bun берёт отсюда process.memoryUsage().rss).
+        "/proc/self/stat" => {
+            let pages = {
+                let space = t.proc.space.lock();
+                space.pages().0 + space.image_pages()
+            };
+            let threads = t.proc.state.lock().threads;
+            let mut line = alloc::format!(
+                "{} ({}) R 0 {} {} 0 -1",
+                t.proc.pid,
+                t.proc.name,
+                t.proc.pid,
+                t.proc.pid
+            );
+            for field in 9..=52 {
+                let v = match field {
+                    20 => u64::from(threads),
+                    23 => pages * 4096,
+                    24 => pages,
+                    _ => 0,
+                };
+                let _ = write!(line, " {v}");
+            }
+            line.push('\n');
+            text(line)
+        }
+        // Резолверу libc: DNS-серверы из DHCP и localhost, если в rootfs своих
+        // файлов нет.
+        "/etc/resolv.conf" if fs_lookup(t, "/", path, true).is_err() => {
+            let mut conf = String::new();
+            for server in crate::net::dns_servers() {
+                let _ = writeln!(conf, "nameserver {server}");
+            }
+            text(conf)
+        }
+        "/etc/hosts" if fs_lookup(t, "/", path, true).is_err() => text(String::from(
+            "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n",
+        )),
+        // `getpwuid` и `getgrgid` (`os.userInfo()` в Node и Bun, `pwd` в
+        // Python): программы работают с uid и gid 0 (`getuid`), домашний
+        // каталог — `/`, как `HOME` в окружении программы.
+        "/etc/passwd" if fs_lookup(t, "/", path, true).is_err() => {
+            text(String::from("root:x:0:0:root:/:/bin/false\n"))
+        }
+        "/etc/group" if fs_lookup(t, "/", path, true).is_err() => {
+            text(String::from("root:x:0:\n"))
+        }
+        "/proc/sys/vm/mmap_min_addr" => text(String::from("65536\n")),
+        "/proc/self/cgroup" => text(String::from("0::/\n")),
+        "/proc/sys/vm/overcommit_memory" => text(String::from("1\n")),
+        "/sys/kernel/mm/transparent_hugepage/enabled" => {
+            text(String::from("always madvise [never]\n"))
+        }
+        "/proc/cpuinfo" => {
+            let mut info = String::new();
+            for i in 0..crate::smp::count() {
+                let _ = write!(
+                    info,
+                    "processor\t: {i}\nvendor_id\t: WS-OS\nmodel name\t: WS-OS virtual CPU\nflags\t\t: fpu sse sse2\n\n"
+                );
+            }
+            text(info)
+        }
+        // glibc (get_nprocs, sysconf(_SC_NPROCESSORS_ONLN)) читает число ядер отсюда.
+        "/sys/devices/system/cpu/online"
+        | "/sys/devices/system/cpu/possible"
+        | "/sys/devices/system/cpu/present" => text(match crate::smp::count() {
+            1 => String::from("0\n"),
+            n => alloc::format!("0-{}\n", n - 1),
+        }),
+        "/proc/meminfo" => {
+            let (total, free) = t.proc.memory();
+            let (total_kb, free_kb) = (total / 1024, free / 1024);
+            text(alloc::format!(
+                "MemTotal:       {total_kb} kB\nMemFree:        {free_kb} kB\nMemAvailable:   {free_kb} kB\n"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Имя исполняемого файла процесса (для /proc/self/exe).
+fn exe_path(t: &Thread) -> String {
+    t.proc.exe.clone()
+}
+
+// --- Системные вызовы ------------------------------------------------------
+
+const AT_FDCWD: i64 = -100;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const O_ACCMODE: u64 = 3;
+const O_CREAT: u64 = 0o100;
+const O_EXCL: u64 = 0o200;
+pub const O_APPEND: u32 = 0o2000;
+const O_TMPFILE: u64 = 0o20200000;
+pub const EOPNOTSUPP: i64 = 95;
+const FICLONE: u64 = 0x4004_9409;
+const FICLONERANGE: u64 = 0x4020_940d;
+const O_TRUNC: u64 = 0o1000;
+const O_DIRECTORY: u64 = 0o200000;
+const O_NOFOLLOW: u64 = 0o400000;
+const O_CLOEXEC: u64 = 0o2000000;
+pub const O_PATH: u32 = 0o10000000;
+
+pub fn read_path(t: &Thread, addr: u64) -> Result<String, i64> {
+    let mut buf = Vec::new();
+    let mut space = t.proc.space.lock();
+    let mut chunk = [0u8; 64];
+    loop {
+        // Читаем по 64 байта, не выходя за конец страницы (там может не быть памяти).
+        let a = addr + buf.len() as u64;
+        let n = (4096 - (a % 4096) as usize).min(64);
+        space.read(a, &mut chunk[..n]).map_err(|_| -EFAULT)?;
+        if let Some(z) = chunk[..n].iter().position(|&b| b == 0) {
+            buf.extend_from_slice(&chunk[..z]);
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 4096 {
+            return Err(-fs::ENAMETOOLONG);
+        }
+    }
+    if buf.split(|&b| b == b'/').any(|name| name.len() > 255) {
+        return Err(-fs::ENAMETOOLONG);
+    }
+    String::from_utf8(buf).map_err(|_| -fs::ENOENT)
+}
+
+/// Каталог, от которого считается относительный путь: cwd или каталог `dirfd`.
+pub fn base_dir(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
+    if path.starts_with('/') || dirfd == AT_FDCWD {
+        return Ok(t.proc.files.lock().cwd.clone());
+    }
+    let file = t.proc.files.lock().get(dirfd as u64).ok_or(-EBADF)?;
+    match file.kind {
+        FileKind::Dir | FileKind::StoreDir(_) => Ok(file.path.clone()),
+        _ => Err(-fs::ENOTDIR),
+    }
+}
+
+/// Дерево глазами процесса: его поколение и подмены `/data` и `/tmp`.
+pub fn fs_with<R>(t: &Thread, f: impl FnOnce(&mut fs::Tree) -> R) -> Result<R, i64> {
+    fs::with_view(t.proc.policy.generation, t.proc.policy.binds.as_ref(), f)
+}
+
+/// Узел по пути глазами процесса (`Tree::lookup`).
+fn fs_lookup(t: &Thread, cwd: &str, path: &str, follow: bool) -> Result<(String, Node), i64> {
+    fs_with(t, |tree| tree.lookup(cwd, path, follow))?
+}
+
+fn resolve(t: &Thread, dirfd: i64, path: &str, follow: bool) -> Result<(String, Node), i64> {
+    // Пустой путь — не «текущий каталог», кроме вызовов с AT_EMPTY_PATH.
+    if path.is_empty() {
+        return Err(-fs::ENOENT);
+    }
+    let base = base_dir(t, dirfd, path)?;
+    fs_lookup(t, &base, path, follow)
+}
+
+/// Канонический путь для нового узла `path` (родитель — существующий каталог).
+fn new_path(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
+    if path.is_empty() {
+        return Err(-fs::ENOENT);
+    }
+    let base = base_dir(t, dirfd, path)?;
+    fs_with(t, |tree| tree.new_path(&base, path))?
+}
+
+/// Новый пустой файл по пути процесса `canon`, на его счёт: `/tmp` — свой
+/// предел (и у своей копии каталога выпуска), `/data` — предел области.
+fn new_file(t: &Thread, canon: &str) -> Result<Arc<fs::MemFile>, i64> {
+    if in_tmp(canon) || in_own_copy(t, canon) {
+        return fs::MemFile::new_tmp(t.proc.tmp.clone());
+    }
+    let m = fs::MemFile::new(&[])?;
+    if in_data(canon)
+        && let Some(owner) = &t.proc.policy.data
+    {
+        m.adopt(owner);
+    }
+    Ok(m)
+}
+
+/// Файл в памяти для узла: файл архива копируется в память (первая запись).
+fn mem_of(t: &Thread, path: &str, node: &Node) -> Result<Arc<fs::MemFile>, i64> {
+    match &node.kind {
+        Kind::Mem(m) if m.damaged() => Err(-EIO),
+        Kind::Mem(m) => Ok(m.clone()),
+        Kind::File(data) => {
+            let m = if in_own_copy(t, path) {
+                let m = fs::MemFile::new_tmp(t.proc.tmp.clone())?;
+                let end = m.write_at(Some(0), data)?;
+                if end < data.len() as u64 {
+                    return Err(-fs::ENOSPC);
+                }
+                m
+            } else {
+                fs::MemFile::new(data)?
+            };
+            // Открытие на запись ещё не запись: метки — прежние.
+            m.set_times(node.times);
+            let mut copy = node.clone();
+            copy.kind = Kind::Mem(m.clone());
+            fs_with(t, |tree| tree.replace(path, copy))?;
+            Ok(m)
+        }
+        Kind::Dir => Err(-fs::EISDIR),
+        Kind::Symlink(_) => Err(-fs::ELOOP),
+    }
+}
+
+pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64) -> i64 {
+    let path = match read_path(t, path_addr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let writing = flags & O_ACCMODE != 0;
+    if flags & O_TMPFILE == O_TMPFILE {
+        return -EOPNOTSUPP;
+    }
+    let cloexec = flags & O_CLOEXEC != 0;
+    let full = match base_dir(t, dirfd, &path) {
+        Ok(base) => fs::normalize(&base, &path),
+        Err(e) => return e,
+    };
+    // Запись в /sys/wsos — только управляющему процессу из манифеста.
+    let sys = match full.as_str() {
+        "/sys/wsos/params" => Some(SysFile::Params),
+        "/sys/wsos/forecast" => Some(SysFile::Forecast),
+        "/sys/wsos/heartbeat" => Some(SysFile::Heartbeat),
+        "/sys/wsos/cache" => Some(SysFile::Cache),
+        "/sys/wsos/bans" => Some(SysFile::Bans),
+        "/run/wsos/acme" if writing && is_acme_client(t) => Some(SysFile::Acme),
+        crate::notify::PATH if writing && is_notifier(t) => Some(SysFile::Notify),
+        crate::out::PATH if writing && is_notifier(t) => Some(SysFile::Out),
+        _ => None,
+    };
+    if let Some(sys) = sys
+        && writing
+    {
+        // Кэш инвалидирует приложение (программа с портом входной точки),
+        // остальное — управляющий процесс.
+        let policy = &t.proc.policy;
+        let app = policy.is_unrestricted() || policy.app_port().is_some();
+        // Сигнал «неудачный вход» шлёт приложение, решения принимает
+        // управляющий процесс (проверка — при записи).
+        let allowed = match sys {
+            // Чей файл, проверено выше.
+            SysFile::Acme | SysFile::Notify | SysFile::Out => true,
+            SysFile::Cache | SysFile::Bans => app || policy.control.is_some(),
+            _ => policy.control.is_some(),
+        };
+        if !allowed {
+            return -EACCES;
+        }
+        if !matches!(
+            sys,
+            SysFile::Cache | SysFile::Bans | SysFile::Acme | SysFile::Notify
+        ) {
+            crate::tuning::heartbeat();
+        }
+        return t
+            .proc
+            .files
+            .lock()
+            .install(special(FileKind::Sys(sys), &full, S_IFREG | 0o600), cloexec);
+    }
+    if let Some(file) = synthetic(t, &full) {
+        let secret = file.secret_name().and(full.strip_prefix("/run/secrets/"));
+        // Синтетические файлы только для чтения; /dev/null — и на запись.
+        if (writing || flags & (O_CREAT | O_TRUNC) != 0) && !matches!(file.kind, FileKind::Null) {
+            if let Some(name) = secret {
+                crate::audit::vault_access(&t.proc, "open", "denied", Some(name));
+            }
+            return -EACCES;
+        }
+        let fd = t.proc.files.lock().install(file, cloexec);
+        if let Some(name) = secret {
+            crate::audit::vault_access(
+                &t.proc,
+                "open",
+                if fd >= 0 { "ok" } else { "fd_limit" },
+                Some(name),
+            );
+        }
+        return fd;
+    }
+    if let Some(name) = full.strip_prefix("/run/secrets/") {
+        let declared = t
+            .proc
+            .policy
+            .declared()
+            .is_some_and(|p| p.secrets.iter().any(|s| s == name));
+        crate::audit::vault_access(
+            &t.proc,
+            "open",
+            if declared { "missing" } else { "denied" },
+            declared.then_some(name),
+        );
+        // Открытого имени нет ни у кого — опечатка, а не чужой секрет.
+        if !declared && crate::vault::declared_by_anyone(name) {
+            crate::breach::report(&t.proc, crate::breach::Act::Secret, name);
+        }
+    }
+    let place = stored::place(t, dirfd, &path, flags & O_NOFOLLOW == 0);
+    if let Some(p) = tri!(place) {
+        return stored::open(t, p, flags, cloexec);
+    }
+    // Запись судится по настоящему месту файла: ссылка из выпуска в `/data`
+    // (`wp-content/uploads` → `/data/uploads`) пишет в `/data`. FrankenPHP
+    // открывает файл по пути со ссылкой, `php -S` — по `realpath`.
+    let modifies = writing || flags & (O_CREAT | O_TRUNC) != 0;
+    let found = resolve(t, dirfd, &path, flags & O_NOFOLLOW == 0);
+    let (canon, node) = match found {
+        Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return -fs::EEXIST,
+        Ok(r) => r,
+        Err(e) if e == -fs::ENOENT && flags & O_CREAT != 0 => {
+            if flags & O_DIRECTORY != 0 {
+                return -EINVAL;
+            }
+            let umask = t.proc.umask.load(Ordering::Relaxed);
+            let created = new_path(t, dirfd, &path).and_then(|canon| {
+                // До вставки: иначе после отказа в дереве остался бы пустой
+                // файл.
+                if write_denied(t, &canon) {
+                    return Err(-EACCES);
+                }
+                let m = new_file(t, &canon)?;
+                let node = fs_with(t, |tree| {
+                    tree.insert(
+                        canon.clone(),
+                        Kind::Mem(m),
+                        S_IFREG | (mode as u32 & 0o7777 & !umask),
+                    )
+                })??;
+                Ok((canon, node))
+            });
+            match created {
+                Ok(r) => r,
+                Err(e) => return e,
+            }
+        }
+        Err(e) => return e,
+    };
+    if modifies && write_denied(t, &canon) {
+        return -EACCES;
+    }
+    let kind = match &node.kind {
+        Kind::Dir if writing => return -fs::EISDIR,
+        Kind::Dir => FileKind::Dir,
+        _ if flags & O_DIRECTORY != 0 => return -fs::ENOTDIR,
+        Kind::Symlink(_) => return -fs::ELOOP,
+        Kind::File(data) if !writing && flags & O_TRUNC == 0 => FileKind::Data(Data::Static(data)),
+        _ => {
+            let m = match &node.kind {
+                // Испорченный на диске файл можно начать заново.
+                Kind::Mem(m) if flags & O_TRUNC != 0 && writing => m.clone(),
+                _ => tri!(mem_of(t, &canon, &node)),
+            };
+            if flags & O_TRUNC != 0
+                && writing
+                && let Err(e) = m.truncate(0)
+            {
+                return e;
+            }
+            FileKind::Mem(m)
+        }
+    };
+    install_file(t, kind, canon, node.mode, node.ino, flags, cloexec)
+}
+
+/// Открытый файл — в таблицу дескрипторов.
+pub fn install_file(
+    t: &Thread,
+    kind: FileKind,
+    path: String,
+    mode: u32,
+    ino: u64,
+    flags: u64,
+    cloexec: bool,
+) -> i64 {
+    let file = Arc::new(OpenFile {
+        fds: AtomicU32::new(0),
+        kind,
+        pos: IrqMutex::new("file pos", 0),
+        path,
+        mode,
+        ino,
+        flags: AtomicU32::new(flags as u32),
+    });
+    t.proc.files.lock().install(file, cloexec)
+}
+
+pub fn close(t: &mut Thread, fd: u64) -> i64 {
+    let (eps, f, r) = {
+        let mut files = t.proc.files.lock();
+        (files.epoll_files(), files.get(fd), files.close(fd))
+    };
+    // POSIX: закрытие любого дескриптора файла снимает блокировки процесса на нём.
+    if let Some(f) = f {
+        super::locks::closed(t.proc.pid, &f);
+        forget_in_epoll(&eps, &[f]);
+    }
+    r
+}
+
+/// Снимает из epoll подписки на закрытые файлы `closed`. Как в Linux: пока
+/// открыта копия дескриптора (`dup`), подписка живёт, под прежним номером.
+fn forget_in_epoll(eps: &[Arc<OpenFile>], closed: &[Arc<OpenFile>]) {
+    let gone = |file: &Arc<OpenFile>| {
+        file.fds.load(Ordering::Relaxed) == 0 && closed.iter().any(|c| Arc::ptr_eq(c, file))
+    };
+    for ep in eps {
+        let FileKind::Epoll(e) = &ep.kind else {
+            continue;
+        };
+        let mut list = e.interests.lock();
+        let n = list.len();
+        list.retain(|i| !gone(&i.file));
+        let changed = list.len() != n;
+        drop(list);
+        if changed {
+            e.waiters.wake_all();
+        }
+    }
+}
+
+/// close_range(first, last, flags): закрыть дескрипторы в диапазоне.
+/// `first > last` — `EINVAL` (диапазон Rust `first..=end` иначе паникует и
+/// перезагружает машину). Номер выше таблицы — пустой диапазон, как в Linux: 0.
+/// Флаги: CLOSE_RANGE_UNSHARE (2) — таблица и так своя у процесса;
+/// CLOSE_RANGE_CLOEXEC (4) — не закрывать, а пометить close-on-exec (раньше
+/// флаг не смотрелся, и такой вызов закрывал все дескрипторы процесса).
+pub fn close_range(t: &mut Thread, first: u64, last: u64, flags: u64) -> i64 {
+    const UNSHARE: u64 = 2;
+    const CLOEXEC: u64 = 4;
+    if first > last || flags & !(UNSHARE | CLOEXEC) != 0 {
+        return -EINVAL;
+    }
+    let end = last.min(MAX_FDS as u64 - 1);
+    if first > end {
+        return 0;
+    }
+    if flags & CLOEXEC != 0 {
+        let mut files = t.proc.files.lock();
+        for slot in files
+            .fds
+            .iter_mut()
+            .take(end as usize + 1)
+            .skip(first as usize)
+            .flatten()
+        {
+            slot.cloexec = true;
+        }
+        return 0;
+    }
+    let eps = t.proc.files.lock().epoll_files();
+    let mut files = t.proc.files.lock();
+    let mut closed = Vec::new();
+    for fd in first..=end {
+        if let Some(f) = files.get(fd) {
+            super::locks::closed(t.proc.pid, &f);
+            files.close(fd);
+            closed.push(f);
+        }
+    }
+    drop(files);
+    forget_in_epoll(&eps, &closed);
+    0
+}
+
+/// Путь открытого файла (`mmap` запоминает его для отчёта о падении).
+pub fn path_of(t: &Thread, fd: u64) -> Option<String> {
+    file(t, fd).ok().map(|f| f.path.clone())
+}
+
+fn file(t: &Thread, fd: u64) -> Result<Arc<OpenFile>, i64> {
+    get(t, fd).ok_or(-EBADF)
+}
+
+/// Читает из файла в `out` с позиции `at` (или текущей), возвращает число байт.
+pub fn read_into(f: &OpenFile, out: &mut [u8], at: Option<u64>) -> Result<usize, i64> {
+    f.check_access(false, at.is_some())?;
+    match &f.kind {
+        FileKind::Stdin | FileKind::Null | FileKind::Sys(_) => Ok(0),
+        FileKind::Log(_) => Err(-EBADF),
+        FileKind::Zero => {
+            out.fill(0);
+            Ok(out.len())
+        }
+        FileKind::Random => {
+            crate::rng::fill(out).map_err(|()| -EINVAL)?;
+            Ok(out.len())
+        }
+        FileKind::Dir | FileKind::StoreDir(_) => Err(-fs::EISDIR),
+        // Файл `/db` читает `dbfile.rs`.
+        FileKind::Epoll(_) | FileKind::Db(_) | FileKind::Http => Err(-EINVAL),
+        // Прочесть недописанное нельзя: часть его уже на диске.
+        FileKind::Draft(_) => Err(-EPERM),
+        FileKind::Stored(r) => {
+            let mut pos = f.pos.lock();
+            let from = at.unwrap_or(*pos);
+            let n = crate::filestore::cached(&r.file, from, out);
+            if n == 0 && !out.is_empty() && from < r.file.size {
+                return Err(stored::NOT_HELD);
+            }
+            if at.is_none() {
+                *pos = from + n as u64;
+            }
+            Ok(n)
+        }
+        FileKind::Socket(s) => s.recv(out, false),
+        FileKind::Mem(m) => {
+            let mut pos = f.pos.lock();
+            let n = m.read_at(at.unwrap_or(*pos), out);
+            if at.is_none() {
+                *pos += n as u64;
+            }
+            Ok(n)
+        }
+        FileKind::EventFd(e) => {
+            if out.len() < 8 {
+                return Err(-EINVAL);
+            }
+            let mut c = e.counter.lock();
+            if *c == 0 {
+                return Err(-EAGAIN);
+            }
+            let v = if e.semaphore { 1 } else { *c };
+            *c -= v;
+            drop(c);
+            out[..8].copy_from_slice(&v.to_le_bytes());
+            e.waiters.wake_all();
+            Ok(8)
+        }
+        FileKind::Data(d) => {
+            let bytes = d.bytes();
+            let mut pos = f.pos.lock();
+            let start = at.unwrap_or(*pos) as usize;
+            let n = bytes.len().saturating_sub(start).min(out.len());
+            out[..n].copy_from_slice(&bytes[start.min(bytes.len())..start.min(bytes.len()) + n]);
+            if at.is_none() {
+                *pos += n as u64;
+            }
+            Ok(n)
+        }
+    }
+}
+
+pub fn read(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64 {
+    if at.is_some_and(|at| at > i64::MAX as u64) {
+        return -EINVAL;
+    }
+    let f = match file(t, fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let size = match &f.kind {
+        FileKind::Socket(s) => s.read_size(len),
+        // Как getrandom: поток ChaCha20 считается на исполнителе CPU 0.
+        // Короткое чтение устройства допустимо, программы повторяют.
+        FileKind::Random => (len as usize).min(1 << 16),
+        _ => (len as usize).min(1 << 20),
+    };
+    // Начало буфера недоступно на запись — EFAULT сразу: иначе ядро сначала
+    // готовит мегабайт (из /dev/urandom в отладочной сборке — секунды круга
+    // исполнителя, tools/test-sysfuzz-glibc.sh) и выбрасывает его. Хвост буфера
+    // проверяет запись: короткое чтение в частично отображённый буфер
+    // законно, как в Linux.
+    if size > 0
+        && !t
+            .proc
+            .space
+            .lock()
+            .vma_at(buf)
+            .is_some_and(|v| v.prot.write)
+    {
+        return -EFAULT;
+    }
+    let Some(mut data) = buffer(size) else {
+        return -ENOMEM;
+    };
+    match read_into(&f, &mut data, at) {
+        Ok(n) => {
+            if t.proc.space.lock().write(buf, &data[..n]).is_err() {
+                return -EFAULT;
+            }
+            f.audit_secret_read(&t.proc, n);
+            n as i64
+        }
+        Err(e) => e,
+    }
+}
+
+pub fn write(t: &mut Thread, fd: u64, buf: u64, len: u64) -> i64 {
+    write_at(t, fd, buf, len, None)
+}
+
+/// Чьей области `/data` принадлежит файл, открытый под `fd`: запись в него
+/// идёт порциями (`volume::admit`).
+pub fn data_owner(t: &Thread, fd: u64) -> Option<Arc<fs::DataOwner>> {
+    match &get(t, fd)?.kind {
+        FileKind::Mem(m) => m.data_owner(),
+        _ => None,
+    }
+}
+
+/// write (`at == None`) и pwrite64 (запись с позиции, позиция файла не меняется).
+pub fn write_at(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64 {
+    let f = match file(t, fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let size = match &f.kind {
+        FileKind::Socket(s) => s.write_size(len),
+        _ => (len as usize).min(1 << 20),
+    };
+    let Some(mut data) = buffer(size) else {
+        return -ENOMEM;
+    };
+    if t.proc.space.lock().read(buf, &mut data).is_err() {
+        return -EFAULT;
+    }
+    write_bytes(t, &f, &data, at)
+}
+
+/// Запись `data` из памяти ядра в открытый файл (write, sendfile).
+fn write_bytes(t: &Thread, f: &OpenFile, data: &[u8], at: Option<u64>) -> i64 {
+    let len = data.len();
+    if let Err(e) = f.check_access(true, at.is_some()) {
+        return e;
+    }
+    match f.kind {
+        FileKind::Mem(ref m) => {
+            let flags = f.flags.load(Ordering::Relaxed);
+            let mut pos = f.pos.lock();
+            let start = match at {
+                // И у pwrite, как в Linux: O_APPEND пишет в конец.
+                _ if flags & O_APPEND != 0 => None,
+                Some(a) => Some(a),
+                None => Some(*pos),
+            };
+            // Начало записи в конец — длина до неё (между этим и записью
+            // файл никто не меняет: ядро однопроцессорное, без ожидания).
+            let begin = start.unwrap_or_else(|| m.len());
+            match m.write_at(start, data) {
+                Ok(end) => {
+                    if at.is_none() {
+                        *pos = end;
+                    }
+                    // Короткая запись при нехватке места: end ближе конца данных.
+                    end.saturating_sub(begin).min(len as u64) as i64
+                }
+                Err(e) => e,
+            }
+        }
+        FileKind::Log(stream) => {
+            t.proc.output(stream, data);
+            len as i64
+        }
+        FileKind::Sys(sys) => {
+            // Параметры и прогноз — десятки строк: большее — отказ, а не
+            // копия в куче ядра и строка лога на каждую строку (аудит
+            // 2026-12-17, P2-M4).
+            if matches!(sys, SysFile::Params | SysFile::Forecast)
+                && data.len() > crate::tuning::WRITE_MAX
+            {
+                return -EINVAL;
+            }
+            let text = String::from_utf8_lossy(data);
+            match sys {
+                SysFile::Params => {
+                    crate::tuning::write_params(&text);
+                }
+                SysFile::Forecast => crate::tuning::write_forecast(&text),
+                SysFile::Acme => {
+                    if crate::acme::submit(&text).is_err() {
+                        return -EINVAL;
+                    }
+                }
+                SysFile::Notify => {
+                    if crate::notify::sent(&text).is_err() {
+                        return -EINVAL;
+                    }
+                }
+                SysFile::Out => {
+                    if !crate::out::write(&text) {
+                        return -EINVAL;
+                    }
+                }
+                SysFile::Heartbeat => crate::tuning::heartbeat(),
+                SysFile::Cache => {
+                    // Программа сбрасывает только свои ответы: иначе
+                    // захваченная в цикле оставляла бы соседей без кэша.
+                    let policy = &t.proc.policy;
+                    let all = policy.control.is_some() || policy.is_unrestricted();
+                    let owner = if all { None } else { policy.app_port() };
+                    if !all && owner.is_none() {
+                        return -EACCES;
+                    }
+                    if crate::respcache::command(&text, owner).is_err() {
+                        return -EINVAL;
+                    }
+                }
+                SysFile::Bans => {
+                    let may_decide =
+                        t.proc.policy.control.is_some() || t.proc.policy.is_unrestricted();
+                    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                        match crate::net::filter::command(
+                            line,
+                            may_decide,
+                            Some(&t.proc.policy.name),
+                        ) {
+                            Ok(()) => {}
+                            Err("decisions: control process and console only") => return -EACCES,
+                            Err(_) => return -EINVAL,
+                        }
+                    }
+                }
+            }
+            len as i64
+        }
+        FileKind::Null | FileKind::Zero | FileKind::Random => len as i64,
+        FileKind::Socket(ref s) => match s.send(data) {
+            Ok(n) => n as i64,
+            Err(e) => e,
+        },
+        FileKind::EventFd(ref e) => {
+            if len < 8 {
+                return -EINVAL;
+            }
+            let v = u64::from_le_bytes(data[..8].try_into().unwrap());
+            if v == u64::MAX {
+                return -EINVAL;
+            }
+            let mut c = e.counter.lock();
+            if *c > u64::MAX - 1 - v {
+                return -EAGAIN;
+            }
+            *c += v;
+            drop(c);
+            e.waiters.wake_all();
+            8
+        }
+        FileKind::Epoll(_) => -EINVAL,
+        _ => -EBADF,
+    }
+}
+
+// --- Передача между дескрипторами внутри ядра ------------------------------
+
+/// Больше этого за один sendfile/copy_file_range не передаётся (как у read):
+/// вызов не должен надолго занимать исполнитель. Программы повторяют вызов.
+const MAX_TRANSFER: usize = 1 << 20;
+
+/// Источник sendfile и copy_file_range — обычный файл, открытый на чтение.
+pub fn transfer_source(f: &OpenFile) -> Result<(), i64> {
+    if !matches!(
+        f.kind,
+        FileKind::Mem(_) | FileKind::Data(_) | FileKind::Stored(_)
+    ) {
+        return Err(-EINVAL);
+    }
+    if f.flags.load(Ordering::Relaxed) & O_ACCMODE as u32 == 1 {
+        return Err(-EBADF);
+    }
+    Ok(())
+}
+
+pub fn read_offset(t: &Thread, ptr: u64) -> Result<Option<u64>, i64> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let mut b = [0u8; 8];
+    t.proc.space.lock().read(ptr, &mut b).map_err(|_| -EFAULT)?;
+    let v = i64::from_le_bytes(b);
+    if v < 0 {
+        Err(-EINVAL)
+    } else {
+        Ok(Some(v as u64))
+    }
+}
+
+/// Сдвигает позицию после передачи `n` байт: смещение по указателю `ptr`
+/// (позиция файла не меняется) или позицию файла.
+pub fn advance(t: &Thread, f: &OpenFile, ptr: u64, offset: Option<u64>, n: u64) -> Result<(), i64> {
+    match offset {
+        Some(o) => t
+            .proc
+            .space
+            .lock()
+            .write(ptr, &(o + n).to_le_bytes())
+            .map_err(|_| -EFAULT),
+        None => {
+            *f.pos.lock() += n;
+            Ok(())
+        }
+    }
+}
+
+/// sendfile: из файла в сокет (или другой файл). В TCP-сокет данные
+/// пишутся прямо в буфер отправки smoltcp, без буфера ядра и без копии в
+/// памяти программы.
+pub fn sendfile(t: &mut Thread, out_fd: u64, in_fd: u64, off_ptr: u64, count: u64) -> i64 {
+    let r = (|| -> Result<i64, i64> {
+        let out = file(t, out_fd)?;
+        let input = file(t, in_fd)?;
+        transfer_source(&input)?;
+        let offset = read_offset(t, off_ptr)?;
+        let start = offset.unwrap_or_else(|| *input.pos.lock());
+        let count = (count as usize).min(MAX_TRANSFER);
+        let n = match &out.kind {
+            FileKind::Socket(s) => s.send_from(count, |buf, done| {
+                read_into(&input, buf, Some(start + done as u64))
+            })?,
+            _ => {
+                let mut buf = buffer(count).ok_or(-ENOMEM)?;
+                let k = read_into(&input, &mut buf, Some(start))?;
+                let w = write_bytes(t, &out, &buf[..k], None);
+                if w < 0 {
+                    return Err(w);
+                }
+                w as usize
+            }
+        };
+        input.audit_secret_read(&t.proc, n);
+        advance(t, &input, off_ptr, offset, n as u64)?;
+        Ok(n as i64)
+    })();
+    r.unwrap_or_else(|e| e)
+}
+
+/// Ответ [`splice`]: вход пуст — ждать его, а не выхода.
+pub const SPLICE_EMPTY: i64 = i64::MIN;
+
+/// Есть ли что взять из входа `splice`: EAGAIN — ещё нет.
+pub fn splice_ready(t: &Thread, fd: u64) -> i64 {
+    match file(t, fd) {
+        Ok(f) => match &f.kind {
+            FileKind::Socket(s) => s.recv(&mut [0u8; 1], true).err().unwrap_or(0),
+            _ => 0,
+        },
+        Err(e) => e,
+    }
+}
+
+/// splice: между каналом (`pipe2`) и сокетом, файлом или другим каналом,
+/// через буфер ядра. EAGAIN — некуда писать, [`SPLICE_EMPTY`] — нечего
+/// читать. Со входа снимается столько, сколько принял выход.
+pub fn splice(
+    t: &mut Thread,
+    in_fd: u64,
+    in_ptr: u64,
+    out_fd: u64,
+    out_ptr: u64,
+    len: u64,
+    flags: u64,
+) -> i64 {
+    use super::socket::Fifo;
+    let r = (|| -> Result<i64, i64> {
+        // SPLICE_F_MOVE, _NONBLOCK, _MORE, _GIFT.
+        if flags & !0xf != 0 {
+            return Err(-EINVAL);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let input = file(t, in_fd)?;
+        let out = file(t, out_fd)?;
+        let fifo = |f: &OpenFile| match &f.kind {
+            FileKind::Socket(s) => s.fifo(),
+            _ => Fifo::None,
+        };
+        let (from, to) = (fifo(&input), fifo(&out));
+        if from == Fifo::Write || to == Fifo::Read {
+            return Err(-EBADF);
+        }
+        if from == Fifo::None && to == Fifo::None {
+            return Err(-EINVAL);
+        }
+        if from != Fifo::None && in_ptr != 0 || to != Fifo::None && out_ptr != 0 {
+            return Err(-ESPIPE);
+        }
+        let count = (len as usize).min(MAX_TRANSFER);
+        if from == Fifo::None && !matches!(input.kind, FileKind::Socket(_)) {
+            transfer_source(&input)?;
+            let FileKind::Socket(s) = &out.kind else {
+                return Err(-EINVAL);
+            };
+            let offset = read_offset(t, in_ptr)?;
+            let start = offset.unwrap_or_else(|| *input.pos.lock());
+            let n = s.send_from(count, |buf, done| {
+                read_into(&input, buf, Some(start + done as u64))
+            })?;
+            input.audit_secret_read(&t.proc, n);
+            advance(t, &input, in_ptr, offset, n as u64)?;
+            return Ok(n as i64);
+        }
+        let FileKind::Socket(source) = &input.kind else {
+            return Err(-EINVAL);
+        };
+        // У сокета своего смещения нет.
+        if in_ptr != 0 {
+            return Err(-ESPIPE);
+        }
+        let (room, offset) = match &out.kind {
+            FileKind::Socket(_) if out_ptr != 0 => return Err(-ESPIPE),
+            FileKind::Socket(s) => (s.write_size(count as u64), None),
+            FileKind::Mem(_) => {
+                let mode = out.flags.load(Ordering::Relaxed);
+                if mode & O_ACCMODE as u32 == 0 {
+                    return Err(-EBADF);
+                }
+                if mode & O_APPEND != 0 {
+                    return Err(-EINVAL);
+                }
+                (count, read_offset(t, out_ptr)?)
+            }
+            _ => return Err(-EINVAL),
+        };
+        let mut buf = buffer(source.read_size(room as u64)).ok_or(-ENOMEM)?;
+        let n = match source.recv(&mut buf, true) {
+            Err(e) if e == -EAGAIN => return Ok(SPLICE_EMPTY),
+            r => r?,
+        };
+        if n == 0 {
+            return Ok(0);
+        }
+        let w = write_bytes(t, &out, &buf[..n], offset);
+        if w < 0 {
+            return Err(w);
+        }
+        source.recv(&mut buf[..w as usize], false)?;
+        if let Some(o) = offset {
+            advance(t, &out, out_ptr, Some(o), w as u64)?;
+        }
+        Ok(w)
+    })();
+    r.unwrap_or_else(|e| e)
+}
+
+/// copy_file_range: из файла в файл в памяти, через буфер ядра.
+pub fn copy_file_range(
+    t: &mut Thread,
+    in_fd: u64,
+    in_ptr: u64,
+    out_fd: u64,
+    out_ptr: u64,
+    len: u64,
+    flags: u64,
+) -> i64 {
+    let r = (|| -> Result<i64, i64> {
+        if flags != 0 {
+            return Err(-EINVAL);
+        }
+        let input = file(t, in_fd)?;
+        let out = file(t, out_fd)?;
+        transfer_source(&input)?;
+        let FileKind::Mem(ref dst) = out.kind else {
+            return Err(-EINVAL);
+        };
+        let out_flags = out.flags.load(Ordering::Relaxed);
+        if out_flags & O_ACCMODE as u32 == 0 || out_flags & O_APPEND != 0 {
+            return Err(-EBADF);
+        }
+        let in_off = read_offset(t, in_ptr)?;
+        let out_off = read_offset(t, out_ptr)?;
+        let from = in_off.unwrap_or_else(|| *input.pos.lock());
+        let to = out_off.unwrap_or_else(|| *out.pos.lock());
+        let len = (len as usize).min(MAX_TRANSFER);
+        // Пересечение диапазонов в одном файле — EINVAL, как в Linux.
+        if let FileKind::Mem(ref src) = input.kind
+            && Arc::ptr_eq(src, dst)
+            && from < to.saturating_add(len as u64)
+            && to < from.saturating_add(len as u64)
+        {
+            return Err(-EINVAL);
+        }
+        let mut buf = buffer(len).ok_or(-ENOMEM)?;
+        let k = read_into(&input, &mut buf, Some(from))?;
+        if k == 0 {
+            return Ok(0);
+        }
+        let end = dst.write_at(Some(to), &buf[..k])?;
+        let n = end - to;
+        input.audit_secret_read(&t.proc, n as usize);
+        advance(t, &input, in_ptr, in_off, n)?;
+        advance(t, &out, out_ptr, out_off, n)?;
+        Ok(n as i64)
+    })();
+    r.unwrap_or_else(|e| e)
+}
+
+/// Открытый файл по дескриптору (для epoll и ожидания готовности).
+/// Для дескриптора вызова, который уже ждал, — файл, с которым он начат
+/// ([`Thread::pinned`]).
+pub fn get(t: &Thread, fd: u64) -> Option<Arc<OpenFile>> {
+    if let Some((n, file)) = &t.pinned
+        && *n == fd
+    {
+        return Some(file.clone());
+    }
+    t.proc.files.lock().get(fd)
+}
+
+/// Новый объект ядра (eventfd, epoll, сокет) в таблице дескрипторов.
+pub fn install_object(t: &Thread, kind: FileKind, flags: u32) -> i64 {
+    let (path, mode) = match kind {
+        FileKind::Socket(_) => ("socket:", S_IFSOCK | 0o777),
+        _ => ("anon_inode", 0o600),
+    };
+    let file = Arc::new(OpenFile {
+        fds: AtomicU32::new(0),
+        kind,
+        pos: IrqMutex::new("file pos", 0),
+        path: String::from(path),
+        mode,
+        ino: 0,
+        flags: AtomicU32::new(flags & !(O_CLOEXEC as u32)),
+    });
+    t.proc
+        .files
+        .lock()
+        .install(file, flags & O_CLOEXEC as u32 != 0)
+}
+
+/// readv/writev: массив struct iovec { base, len }. `at` — позиция
+/// (preadv, pwritev и их варианты с флагами): позиция файла не меняется.
+pub fn readv_writev(
+    t: &mut Thread,
+    fd: u64,
+    iov: u64,
+    count: u64,
+    write_op: bool,
+    mut at: Option<u64>,
+    cap: u64,
+) -> i64 {
+    if count > 1024 {
+        return -EINVAL;
+    }
+    let Some(mut raw) = buffer(count as usize * 16) else {
+        return -ENOMEM;
+    };
+    if t.proc.space.lock().read(iov, &mut raw).is_err() {
+        return -EFAULT;
+    }
+    let f = match file(t, fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    if let Err(e) = f.check_access(write_op, at.is_some()) {
+        return e;
+    }
+    // Длины знаковые: отрицательная или сумма сверх ssize_t — EINVAL до того,
+    // как что-нибудь передано.
+    let lengths = raw.as_chunks::<16>().0.iter();
+    if lengths
+        .map(|c| i64::from_le_bytes(c[8..].try_into().unwrap()))
+        .try_fold(0i64, |sum, n| sum.checked_add(n).filter(|_| n >= 0))
+        .is_none()
+        || at.is_some_and(|at| at > i64::MAX as u64)
+    {
+        return -EINVAL;
+    }
+    let mut total = 0i64;
+    for chunk in raw.as_chunks::<16>().0 {
+        let base = u64::from_le_bytes(chunk[..8].try_into().unwrap());
+        // Весь вызов — не больше MAX_TRANSFER, как один read: 1024 элемента
+        // по 1 МиБ — гигабайт через ядро за один круг исполнителя (из
+        // /dev/urandom — секунды, tools/test-sysfuzz-glibc.sh). Короткий результат
+        // допустим, программы повторяют вызов.
+        let budget = cap.min(MAX_TRANSFER as u64).saturating_sub(total as u64);
+        if budget == 0 {
+            break;
+        }
+        let len = u64::from_le_bytes(chunk[8..].try_into().unwrap()).min(budget);
+        if len == 0 {
+            continue;
+        }
+        let r = match (write_op, at) {
+            (true, None) => write(t, fd, base, len),
+            (true, Some(_)) => write_at(t, fd, base, len, at),
+            (false, _) => read(t, fd, base, len, at),
+        };
+        if r < 0 {
+            return if total > 0 { total } else { r };
+        }
+        total += r;
+        // `/dev/zero` и `/dev/null` не смотрят на смещение и отвечают успехом.
+        // Сложение в dev — паника и перезагрузка; в release байты легли бы с нуля.
+        at = match at {
+            Some(pos) => match pos.checked_add(r as u64) {
+                Some(next) => Some(next),
+                None => return if total == r { -EINVAL } else { total - r },
+            },
+            None => None,
+        };
+        if (r as u64) < len {
+            break;
+        }
+    }
+    total
+}
+
+pub fn lseek(t: &mut Thread, fd: u64, off: i64, whence: u64) -> i64 {
+    let f = match file(t, fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let size = match &f.kind {
+        FileKind::Data(d) => d.bytes().len() as i64,
+        FileKind::Mem(m) => m.len() as i64,
+        FileKind::Dir => 0,
+        _ => match stored::open_stat(&f) {
+            Some((size, _)) => size as i64,
+            None => return -ESPIPE,
+        },
+    };
+    let mut pos = f.pos.lock();
+    let new = match whence {
+        0 => Some(off),
+        1 => i64::try_from(*pos).ok().and_then(|p| p.checked_add(off)),
+        2 if matches!(f.kind, FileKind::Dir) => return -EINVAL,
+        2 => size.checked_add(off),
+        _ => return -EINVAL,
+    };
+    let Some(new) = new.filter(|n| *n >= 0) else {
+        return -EINVAL;
+    };
+    *pos = new as u64;
+    if new == 0
+        && let FileKind::StoreDir(d) = &f.kind
+    {
+        *d.last.lock() = None;
+    }
+    new
+}
+
+/// struct stat для x86-64 (144 байта).
+/// Секунды и наносекунды метки времени.
+fn split_ns(ns: i64) -> (i64, i64) {
+    (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000))
+}
+
+/// Метки узла: у файла в памяти — свои, общие для всех его имён.
+fn node_times(node: &Node) -> fs::Times {
+    match &node.kind {
+        Kind::Mem(m) => m.times(),
+        _ => node.times,
+    }
+}
+
+/// `struct stat`. Время чтения не хранится (как `noatime`): `st_atime` — время
+/// изменения.
+fn stat_bytes(mode: u32, ino: u64, size: u64, times: fs::Times) -> [u8; 144] {
+    let mut b = [0u8; 144];
+    let put = |b: &mut [u8; 144], o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
+    put(&mut b, 0, &1u64.to_le_bytes()); // st_dev
+    put(&mut b, 8, &ino.to_le_bytes());
+    put(&mut b, 16, &1u64.to_le_bytes()); // st_nlink
+    put(&mut b, 24, &mode.to_le_bytes());
+    put(&mut b, 48, &size.to_le_bytes());
+    put(&mut b, 56, &4096u64.to_le_bytes()); // st_blksize
+    put(&mut b, 64, &size.div_ceil(512).to_le_bytes()); // st_blocks
+    for (at, ns) in [(72, times.mtime), (88, times.mtime), (104, times.ctime)] {
+        let (sec, nsec) = split_ns(ns);
+        put(&mut b, at, &sec.to_le_bytes());
+        put(&mut b, at + 8, &nsec.to_le_bytes());
+    }
+    b
+}
+
+/// Нынешний узел открытого файла; `None` — его переименовали, удалили или
+/// заменили. Путь — без перехода по ссылке: файл заменили ссылкой — это уже
+/// не он (аудит 2026-12-16, M11). Дескриптор ссылки не бывает.
+fn current_node(t: &Thread, f: &OpenFile) -> Option<(String, Node)> {
+    let (canon, node) = fs_lookup(t, "/", &f.path, false).ok()?;
+    let same = match (&node.kind, &f.kind) {
+        (Kind::Mem(now), FileKind::Mem(open)) => Arc::ptr_eq(now, open),
+        (Kind::Symlink(_), _) | (Kind::Mem(_), _) | (_, FileKind::Mem(_)) => false,
+        _ => true,
+    };
+    same.then_some((canon, node))
+}
+
+fn file_stat(t: &Thread, f: &OpenFile) -> [u8; 144] {
+    if let Some((size, times)) = stored::open_stat(f) {
+        return stat_bytes(f.mode, f.ino, size, times);
+    }
+    // Права и метки могли смениться после открытия.
+    let now = match f.kind {
+        FileKind::Mem(_) | FileKind::Dir | FileKind::Data(_) => {
+            current_node(t, f).map(|(_, node)| node)
+        }
+        _ => None,
+    };
+    let times = match &f.kind {
+        // Файл мог остаться без имени.
+        FileKind::Mem(m) => m.times(),
+        _ => now.as_ref().map(node_times).unwrap_or_default(),
+    };
+    let size = match &f.kind {
+        FileKind::Data(d) => d.bytes().len() as u64,
+        FileKind::Mem(m) => m.len(),
+        FileKind::Dir => 4096,
+        _ => 0,
+    };
+    stat_bytes(now.map_or(f.mode, |n| n.mode), f.ino, size, times)
+}
+
+pub fn fstat(t: &mut Thread, fd: u64, out: u64) -> i64 {
+    let f = match file(t, fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let b = file_stat(t, &f);
+    if t.proc.space.lock().write(out, &b).is_ok() {
+        0
+    } else {
+        -EFAULT
+    }
+}
+
+/// struct statfs (120 байт) для пути `full`: под томом — его блоки, иначе —
+/// tmpfs по свободной памяти. У области с пределом — её предел и остаток:
+/// программа, сверяющаяся со свободным местом, видит своё. Тип: том — «WS-OS», остальное — TMPFS_MAGIC.
+fn statfs_bytes(t: &Thread, full: &str) -> [u8; 120] {
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    const WSOS_MAGIC: i64 = 0x5753_4f53;
+    let on_volume =
+        crate::volume::mounted() && (full == crate::volume::MOUNT || full.starts_with("/data/"));
+    let (kind, blocks, free) = if on_volume {
+        let total = crate::metrics::VOL_BLOCKS.get();
+        (
+            WSOS_MAGIC,
+            total,
+            total.saturating_sub(crate::metrics::VOL_USED_BLOCKS.get()),
+        )
+    } else {
+        let (total, free) = crate::memory::usage();
+        (TMPFS_MAGIC, total / 4096, free / 4096)
+    };
+    let quota = t.proc.policy.data.as_ref().filter(|_| in_data(full));
+    let (blocks, free) = match quota.map(|d| (d.used(), d.limit())) {
+        Some((used, limit)) if limit != 0 => (
+            blocks.min(limit / 4096),
+            free.min(limit.saturating_sub(used) / 4096),
+        ),
+        _ => (blocks, free),
+    };
+    statfs_fields(kind, blocks, free)
+}
+
+/// `struct statfs` хранилища `/files` или `/db`: место области программы.
+fn stored_statfs((blocks, free): (u64, u64)) -> [u8; 120] {
+    const WSOS_FILES_MAGIC: i64 = 0x5753_4649;
+    statfs_fields(WSOS_FILES_MAGIC, blocks, free)
+}
+
+fn statfs_fields(kind: i64, blocks: u64, free: u64) -> [u8; 120] {
+    let mut b = [0u8; 120];
+    let fields: [u64; 9] = [kind as u64, 4096, blocks, free, free, 0, 0, 0, 255];
+    for (i, v) in fields.iter().enumerate() {
+        b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    // f_frsize
+    b[72..80].copy_from_slice(&4096u64.to_le_bytes());
+    b
+}
+
+/// statfs(path, buf): `ENOENT`, если пути нет (этап 12: Go, fontconfig).
+pub fn statfs(t: &mut Thread, path_addr: u64, out: u64) -> i64 {
+    let path = match read_path(t, path_addr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Some(p) = tri!(stored::place(t, AT_FDCWD, &path, true)) {
+        tri!(stored::stat(&p));
+        let b = stored_statfs(stored::space_at(t, &p));
+        let copied = t.proc.space.lock().write(out, &b);
+        return if copied.is_ok() { 0 } else { -EFAULT };
+    }
+    let full = match resolve(t, AT_FDCWD, &path, true) {
+        Ok((full, _)) => full,
+        Err(e) => match base_dir(t, AT_FDCWD, &path) {
+            Ok(base) if synthetic_meta(t, &fs::normalize(&base, &path)).is_some() => {
+                fs::normalize(&base, &path)
+            }
+            _ => return e,
+        },
+    };
+    let b = statfs_bytes(t, &full);
+    if t.proc.space.lock().write(out, &b).is_ok() {
+        0
+    } else {
+        -EFAULT
+    }
+}
+
+/// fstatfs(fd, buf): по пути открытого файла.
+pub fn fstatfs(t: &mut Thread, fd: u64, out: u64) -> i64 {
+    let f = match file(t, fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let b = match stored::space_of(t, &f) {
+        Some(space) => stored_statfs(space),
+        None => statfs_bytes(t, &f.path),
+    };
+    if t.proc.space.lock().write(out, &b).is_ok() {
+        0
+    } else {
+        -EFAULT
+    }
+}
+
+/// stat, lstat, newfstatat (в том числе AT_EMPTY_PATH — как fstat).
+pub fn fstatat(t: &mut Thread, dirfd: i64, path_addr: u64, out: u64, flags: u64) -> i64 {
+    let path = match read_path(t, path_addr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        return fstat(t, dirfd as u64, out);
+    }
+    let full = match base_dir(t, dirfd, &path) {
+        Ok(base) => fs::normalize(&base, &path),
+        Err(e) => return e,
+    };
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let b = if let Some(f) = synthetic_meta(t, &full) {
+        file_stat(t, &f)
+    } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+        let (mode, ino, size, times) = tri!(stored::stat(&p));
+        stat_bytes(mode, ino, size, times)
+    } else {
+        match resolve(t, dirfd, &path, follow) {
+            Ok((_, node)) => stat_bytes(node.mode, node.ino, node.size(), node_times(&node)),
+            Err(e) => return e,
+        }
+    };
+    if t.proc.space.lock().write(out, &b).is_ok() {
+        0
+    } else {
+        -EFAULT
+    }
+}
+
+/// statx: основные поля struct statx (256 байт).
+pub fn statx(
+    t: &mut Thread,
+    dirfd: i64,
+    path_addr: u64,
+    flags: u64,
+    mask: u64,
+    out: u64,
+) -> i64 {
+    /// AT_NO_AUTOMOUNT и AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC.
+    const IGNORED: u64 = 0x800 | 0x6000;
+    const STATX_RESERVED: u64 = 0x8000_0000;
+    if flags & 0xffff_ffff & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | IGNORED) != 0
+        || flags & 0x6000 == 0x6000
+        || mask & STATX_RESERVED != 0
+    {
+        return -EINVAL;
+    }
+    let path = match read_path(t, path_addr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let st = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        match file(t, dirfd as u64) {
+            Ok(f) => file_stat(t, &f),
+            Err(e) => return e,
+        }
+    } else {
+        let full = match base_dir(t, dirfd, &path) {
+            Ok(base) => fs::normalize(&base, &path),
+            Err(e) => return e,
+        };
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        if let Some(f) = synthetic_meta(t, &full) {
+            file_stat(t, &f)
+        } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+            let (mode, ino, size, times) = tri!(stored::stat(&p));
+            stat_bytes(mode, ino, size, times)
+        } else {
+            match resolve(t, dirfd, &path, follow) {
+                Ok((_, n)) => stat_bytes(n.mode, n.ino, n.size(), node_times(&n)),
+                Err(e) => return e,
+            }
+        }
+    };
+    let word = |at: usize| u64::from_le_bytes(st[at..at + 8].try_into().unwrap());
+    let (mode, ino, size) = (word(24) as u32, word(8), word(48));
+    let mut b = [0u8; 256];
+    let put = |b: &mut [u8; 256], o: usize, v: &[u8]| b[o..o + v.len()].copy_from_slice(v);
+    put(&mut b, 0, &0x7ffu32.to_le_bytes()); // stx_mask: базовые поля
+    put(&mut b, 4, &4096u32.to_le_bytes()); // stx_blksize
+    put(&mut b, 16, &1u32.to_le_bytes()); // stx_nlink
+    put(&mut b, 28, &(mode as u16).to_le_bytes()); // stx_mode
+    put(&mut b, 32, &ino.to_le_bytes());
+    put(&mut b, 40, &size.to_le_bytes());
+    put(&mut b, 48, &size.div_ceil(512).to_le_bytes());
+    // struct statx_timestamp { tv_sec, tv_nsec (u32), reserved }: atime,
+    // ctime, mtime; времени создания нет (STATX_BTIME не в маске).
+    for (to, from) in [(64, 72), (96, 104), (112, 88)] {
+        put(&mut b, to, &st[from..from + 8]);
+        put(&mut b, to + 8, &st[from + 8..from + 12]);
+    }
+    if t.proc.space.lock().write(out, &b).is_ok() {
+        0
+    } else {
+        -EFAULT
+    }
+}
+
+pub fn faccessat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
+    let path = match read_path(t, path_addr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let full = match base_dir(t, dirfd, &path) {
+        Ok(base) => fs::normalize(&base, &path),
+        Err(e) => return e,
+    };
+    if synthetic_meta(t, &full).is_some() {
+        // Синтетические файлы — только для чтения (W_OK = 2), кроме /dev/null.
+        return if mode & 2 != 0 && full != "/dev/null" {
+            -EACCES
+        } else {
+            0
+        };
+    }
+    if let Some(p) = tri!(stored::place(t, dirfd, &path, true)) {
+        return stored::access(&p, mode);
+    }
+    match resolve(t, dirfd, &path, true) {
+        Ok((_, n)) if mode & 1 != 0 && n.mode & 0o111 == 0 && n.mode & S_IFMT != S_IFDIR => -EACCES,
+        // W_OK — по правилам записи, как потом у openat: проверка не обещает
+        // записи, в которой откажут. Без строки в логе и счётчика: это вопрос,
+        // а не попытка записи.
+        Ok((canon, _)) if mode & 2 != 0 && (read_only(t, &full) || read_only(t, &canon)) => -EACCES,
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+pub fn readlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, buf: u64, size: u64) -> i64 {
+    if size as i32 <= 0 {
+        return -EINVAL;
+    }
+    let path = match read_path(t, path_addr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let full = match base_dir(t, dirfd, &path) {
+        Ok(base) => fs::normalize(&base, &path),
+        Err(e) => return e,
+    };
+    let target = if full == "/proc/self/exe" {
+        exe_path(t)
+    } else if let Some(p) = tri!(stored::place(t, dirfd, &path, false)) {
+        return stored::readlink(&p);
+    } else {
+        match resolve(t, dirfd, &path, false) {
+            Ok((
+                _,
+                Node {
+                    kind: Kind::Symlink(target),
+                    ..
+                },
+            )) => target,
+            Ok(_) => return -EINVAL,
+            Err(e) => return e,
+        }
+    };
+    let n = target.len().min(size as usize);
+    if t.proc
+        .space
+        .lock()
+        .write(buf, &target.as_bytes()[..n])
+        .is_ok()
+    {
+        n as i64
+    } else {
+        -EFAULT
+    }
+}
+
+/// Запись каталога в ответ `getdents64`; `false` — не помещается.
+fn put_dirent(out: &mut Vec<u8>, size: u64, name: &str, kind: u32, ino: u64, next: i64) -> bool {
+    let reclen = (19 + name.len() + 1).next_multiple_of(8);
+    if out.len() + reclen > size as usize {
+        return false;
+    }
+    let dtype: u8 = match kind {
+        S_IFDIR => 4,
+        S_IFREG => 8,
+        S_IFLNK => 10,
+        _ => 0,
+    };
+    out.extend_from_slice(&ino.to_le_bytes());
+    out.extend_from_slice(&next.to_le_bytes());
+    out.extend_from_slice(&(reclen as u16).to_le_bytes());
+    out.push(dtype);
+    out.extend_from_slice(name.as_bytes());
+    out.resize(out.len() + reclen - 19 - name.len(), 0);
+    true
+}
+
+/// getdents64 каталога `/files`: имена берутся по одному, после последнего
+/// отданного, и список любой длины кучу не занимает.
+fn stored_dents(t: &Thread, f: &OpenFile, d: &stored::Dir, buf: u64, size: u64) -> i64 {
+    let size = size.min(1 << 16);
+    let mut pos = f.pos.lock();
+    let mut last = d.last.lock().clone();
+    let (mut index, mut out) = (*pos, Vec::new());
+    while let Some((name, dir, ino)) = stored::next_entry(f, index, last.as_deref()) {
+        let kind = if dir { S_IFDIR } else { S_IFREG };
+        if !put_dirent(&mut out, size, &name, kind, ino, index as i64 + 1) {
+            if out.is_empty() {
+                return -EINVAL;
+            }
+            break;
+        }
+        if index >= 2 {
+            last = Some(name);
+        }
+        index += 1;
+    }
+    if t.proc.space.lock().write(buf, &out).is_err() {
+        return -EFAULT;
+    }
+    *pos = index;
+    *d.last.lock() = last;
+    out.len() as i64
+}
+
+/// getdents64: struct linux_dirent64 { ino u64, off i64, reclen u16, type u8, name }.
+pub fn getdents64(t: &mut Thread, fd: u64, buf: u64, size: u64) -> i64 {
+    let f = match file(t, fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    if let FileKind::StoreDir(d) = &f.kind {
+        return stored_dents(t, &f, d, buf, size);
+    }
+    if !matches!(f.kind, FileKind::Dir) {
+        return -fs::ENOTDIR;
+    }
+    let listed = fs_with(t, |tree| tree.list(&f.path)).unwrap_or_default();
+    // Список и ответ — в куче по запросу программы: вне запаса ядра
+    // (аудит 2026-12-16, H7).
+    let names: usize = listed.iter().map(|(n, _)| n.len() + 48).sum();
+    if !crate::memory::heap_allows((names + (size as usize).min(1 << 20)) as u64) {
+        return -ENOMEM;
+    }
+    let mut entries = vec![
+        (String::from("."), S_IFDIR, f.ino),
+        (String::from(".."), S_IFDIR, 0),
+    ];
+    for (name, node) in listed {
+        entries.push((name, node.mode & S_IFMT, node.ino));
+    }
+    if f.path == "/" && t.proc.policy.files.is_some() {
+        entries.push((String::from("files"), S_IFDIR, 0));
+    }
+    if f.path == "/" && t.proc.policy.db.is_some() {
+        entries.push((String::from("db"), S_IFDIR, 0));
+    }
+    let mut pos = f.pos.lock();
+    let mut out = Vec::new();
+    let mut index = *pos as usize;
+    while let Some((name, kind, ino)) = entries.get(index) {
+        if !put_dirent(&mut out, size, name, *kind, *ino, index as i64 + 1) {
+            break;
+        }
+        index += 1;
+    }
+    if out.is_empty() && index < entries.len() {
+        return -EINVAL;
+    }
+    *pos = index as u64;
+    drop(pos);
+    if t.proc.space.lock().write(buf, &out).is_ok() {
+        out.len() as i64
+    } else {
+        -EFAULT
+    }
+}
+
+pub fn getcwd(t: &mut Thread, buf: u64, size: u64) -> i64 {
+    let cwd = t.proc.files.lock().cwd.clone();
+    if cwd.len() + 1 > size as usize {
+        return -34; // ERANGE
+    }
+    let mut b = cwd.into_bytes();
+    b.push(0);
+    if t.proc.space.lock().write(buf, &b).is_ok() {
+        b.len() as i64
+    } else {
+        -EFAULT
+    }
+}
+
+fn stored_chdir(t: &Thread, path: &str, inner: &stored::Place) -> i64 {
+    let (mode, ..) = tri!(stored::stat(inner));
+    if mode != stored::DIR_MODE {
+        return -fs::ENOTDIR;
+    }
+    let mut files = t.proc.files.lock();
+    files.cwd = fs::normalize(&files.cwd, path);
+    0
+}
+
+pub fn chdir(t: &mut Thread, path_addr: u64) -> i64 {
+    let path = match read_path(t, path_addr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Some(p) = tri!(stored::place(t, AT_FDCWD, &path, true)) {
+        return stored_chdir(t, &path, &p);
+    }
+    match resolve(t, AT_FDCWD, &path, true) {
+        Ok((
+            canon,
+            Node {
+                kind: Kind::Dir, ..
+            },
+        )) => {
+            t.proc.files.lock().cwd = canon;
+            0
+        }
+        Ok(_) => -fs::ENOTDIR,
+        Err(e) => e,
+    }
+}
+
+pub fn dup(t: &mut Thread, fd: u64, min: Option<u64>, target: Option<u64>, cloexec: bool) -> i64 {
+    let mut files = t.proc.files.lock();
+    let Some(f) = files.get(fd) else {
+        return -EBADF;
+    };
+    match target {
+        Some(new) => {
+            if new as usize >= files.limit {
+                return -EBADF;
+            }
+            // `dup2(fd, fd)` ничего не закрывает: блокировки файла остаются
+            // (POSIX; аудит 2026-12-16, M11).
+            if new == fd {
+                return new as i64;
+            }
+            if new as usize >= files.fds.len() {
+                files.fds.resize(new as usize + 1, None);
+            }
+            let replaced = files.get(new);
+            let eps = if replaced.is_some() {
+                files.epoll_files()
+            } else {
+                Vec::new()
+            };
+            files.set(new as usize, Some(Fd { file: f, cloexec }));
+            drop(files);
+            // Заменённый дескриптор закрыт: его блокировки и подписки epoll
+            // снимаются, как у `close`.
+            if let Some(old) = replaced {
+                super::locks::closed(t.proc.pid, &old);
+                forget_in_epoll(&eps, &[old]);
+            }
+            new as i64
+        }
+        None => files.install_at(min.unwrap_or(0) as usize, f, cloexec),
+    }
+}
+
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const F_DUPFD_CLOEXEC: u64 = 1030;
+
+/// Режим доступа (`O_ACCMODE`) объектов, которые открыл не `open`: в их
+/// `flags` его нет. Ruby сверяет по нему концы `IO.pipe`.
+fn access_mode(kind: &FileKind) -> u32 {
+    const O_WRONLY: u32 = 1;
+    const O_RDWR: u32 = 2;
+    match kind {
+        FileKind::Log(_) => O_WRONLY,
+        FileKind::Socket(s) => match s.fifo() {
+            Fifo::Read => 0,
+            Fifo::Write => O_WRONLY,
+            Fifo::None => O_RDWR,
+        },
+        FileKind::EventFd(_) | FileKind::Epoll(_) => O_RDWR,
+        _ => 0,
+    }
+}
+
+pub fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> i64 {
+    match cmd {
+        F_DUPFD => dup(t, fd, Some(arg), None, false),
+        F_DUPFD_CLOEXEC => dup(t, fd, Some(arg), None, true),
+        F_GETFD => match t.proc.files.lock().fds.get(fd as usize) {
+            Some(Some(f)) => i64::from(f.cloexec),
+            _ => -EBADF,
+        },
+        F_SETFD => match t.proc.files.lock().fds.get_mut(fd as usize) {
+            Some(Some(f)) => {
+                f.cloexec = arg & 1 != 0;
+                0
+            }
+            _ => -EBADF,
+        },
+        F_GETFL => match file(t, fd) {
+            Ok(f) => i64::from(f.flags.load(Ordering::Relaxed) | access_mode(&f.kind)),
+            Err(e) => e,
+        },
+        // Меняется только O_NONBLOCK (O_APPEND и прочие для этих файлов не важны).
+        F_SETFL => match file(t, fd) {
+            Ok(f) => {
+                let nb = arg as u32 & O_NONBLOCK;
+                let v = f.flags.load(Ordering::Relaxed);
+                f.flags.store((v & !O_NONBLOCK) | nb, Ordering::Relaxed);
+                0
+            }
+            Err(e) => e,
+        },
+        _ => -EINVAL,
+    }
+}
+
+const FIONREAD: u64 = 0x541b;
+const FIONBIO: u64 = 0x5421;
+
+/// ioctl: FIONBIO (O_NONBLOCK), FIONREAD (байт к чтению у сокета); терминала
+/// нет (TCGETS, TIOCGWINSZ — ENOTTY).
+pub fn ioctl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> i64 {
+    let f = match file(t, fd) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    match cmd {
+        FIONBIO => {
+            let mut b = [0u8; 4];
+            if t.proc.space.lock().read(arg, &mut b).is_err() {
+                return -EFAULT;
+            }
+            if u32::from_le_bytes(b) != 0 {
+                f.flags.fetch_or(O_NONBLOCK, Ordering::Relaxed);
+            } else {
+                f.flags.fetch_and(!O_NONBLOCK, Ordering::Relaxed);
+            }
+            0
+        }
+        // Клонирование экстентов (Bun пробует его перед copy_file_range):
+        // у файлов в памяти его нет.
+        FICLONE | FICLONERANGE => -EOPNOTSUPP,
+        FIONREAD => {
+            let n = match &f.kind {
+                FileKind::Socket(s) => s.pending() as u32,
+                _ => return -ENOTTY,
+            };
+            if t.proc.space.lock().write(arg, &n.to_le_bytes()).is_ok() {
+                0
+            } else {
+                -EFAULT
+            }
+        }
+        _ => -ENOTTY,
+    }
+}
+
+/// Источник страниц для отображения файла в память (mmap). `shared` —
+/// MAP_SHARED, `write` — PROT_WRITE.
+pub fn mmap_source(
+    t: &Thread,
+    fd: u64,
+    shared: bool,
+    write: bool,
+) -> Result<(super::vm::Backing, Option<Arc<OpenFile>>), i64> {
+    use super::vm::{Backing, SharedMap};
+    let f = file(t, fd)?;
+    // Отображение всегда читает файл, даже PROT_WRITE.
+    if matches!(f.kind, FileKind::Mem(_))
+        && f.flags.load(Ordering::Relaxed) & O_ACCMODE as u32 == 1
+    {
+        return Err(-EACCES);
+    }
+    let writable = f.flags.load(Ordering::Relaxed) & O_ACCMODE as u32 != 0;
+    match &f.kind {
+        // Файлы архива и синтетические открываются только на чтение.
+        FileKind::Data(_) if shared && write => Err(-EACCES),
+        FileKind::Data(d) => Ok((
+            Backing::Data(d.clone(), !shared),
+            matches!(d, Data::Secret(_)).then(|| f.clone()),
+        )),
+        FileKind::Mem(_) if shared && write && !writable => Err(-EACCES),
+        FileKind::Mem(m) if shared => {
+            Ok((Backing::Shared(SharedMap::new(m.clone(), writable)), None))
+        }
+        FileKind::Mem(m) => Ok((Backing::Private(m.clone()), None)),
+        _ => Err(-ENODEV),
+    }
+}
+
+// --- Изменение дерева (tmpfs) -----------------------------------------------
+
+fn path_arg(t: &Thread, addr: u64) -> Result<String, i64> {
+    read_path(t, addr)
+}
+
+/// Файлы выпуска — только чтение: программы делят `/bin`, библиотеки и
+/// `/app`, и переписанный код соседа выполнился бы после его перезапуска с
+/// его секретами. Процесс пишет в свои `/data`, `/tmp` и каталоги `writable`
+/// с первой инструкции, запечатан он или нет; остальное — `EACCES`, счётчик
+/// и строка в логе.
+fn write_denied(t: &Thread, path: &str) -> bool {
+    if !read_only(t, path) {
+        return false;
+    }
+    let why = if t.proc.is_sealed() {
+        crate::metrics::USER_SEAL_DENIED.inc();
+        crate::breach::report(&t.proc, crate::breach::Act::Write, path);
+        "sealed"
+    } else {
+        crate::metrics::USER_CODE_DENIED.inc();
+        "read-only release files"
+    };
+    if super::denials::count(&t.proc.policy.name, super::denials::Kind::Write, None) {
+        log_quoting!(
+            "user",
+            "{}[{}]: {why}: write to {path} refused (EACCES)",
+            t.proc.name,
+            t.proc.pid
+        );
+    }
+    true
+}
+
+/// Закрыт ли `path` для записи (без последствий: строки и счётчика). Профиль
+/// `unrestricted` — сборки тестов: пишет куда угодно.
+fn read_only(t: &Thread, path: &str) -> bool {
+    let policy = &t.proc.policy;
+    if policy.is_unrestricted() || path == "/dev/null" {
+        return false;
+    }
+    !policy.binds.as_ref().is_some_and(|v| v.mounted(path))
+}
+
+/// Путь в своей копии каталога выпуска (`writable`).
+fn in_own_copy(t: &Thread, path: &str) -> bool {
+    let view = t.proc.policy.binds.as_ref();
+    !in_tmp(path) && !in_data(path) && view.is_some_and(|v| v.mounted(path))
+}
+
+/// Пути /proc, /dev, /sys — синтетические: менять их нельзя.
+fn is_synthetic_area(path: &str) -> bool {
+    ["/proc", "/dev", "/sys"]
+        .iter()
+        .any(|p| path == *p || path.starts_with(&alloc::format!("{p}/")))
+}
+
+pub fn mkdirat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
+    let path = tri!(path_arg(t, path_addr));
+    if let Some(p) = tri!(stored::place(t, dirfd, &path, false)) {
+        return stored::mkdir(&p);
+    }
+    let canon = tri!(new_path(t, dirfd, &path));
+    // Каталог уже есть — EEXIST и на закрытом для записи месте, как в Linux:
+    // `mkdir -p` по нему судит, что создавать нечего.
+    if fs_lookup(t, "/", &canon, false).is_ok() {
+        return -fs::EEXIST;
+    }
+    if is_synthetic_area(&canon) || write_denied(t, &canon) {
+        return -EACCES;
+    }
+    let umask = t.proc.umask.load(Ordering::Relaxed);
+    match fs_with(t, |tree| {
+        tree.insert(canon, Kind::Dir, S_IFDIR | (mode as u32 & 0o7777 & !umask))
+    }) {
+        Ok(Ok(_)) => 0,
+        Ok(Err(e)) | Err(e) => e,
+    }
+}
+
+const AT_REMOVEDIR: u64 = 0x200;
+
+/// unlink, unlinkat, rmdir. Открытые дескрипторы удалённого файла продолжают
+/// работать: данные живут, пока жив последний владелец.
+pub fn unlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64) -> i64 {
+    if flags & !AT_REMOVEDIR != 0 {
+        return -EINVAL;
+    }
+    let path = tri!(path_arg(t, path_addr));
+    if let Some(p) = tri!(stored::place(t, dirfd, &path, false)) {
+        return stored::unlink(&p, flags & AT_REMOVEDIR != 0);
+    }
+    // Ссылка в последнем компоненте не раскрывается: удаляется сама ссылка.
+    let (canon, _) = tri!(resolve(t, dirfd, &path, false));
+    if is_synthetic_area(&canon) || write_denied(t, &canon) {
+        return -EACCES;
+    }
+    match fs_with(t, |tree| {
+        tree.remove(&canon, flags & AT_REMOVEDIR != 0)
+    }) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) | Err(e) => e,
+    }
+}
+
+const RENAME_NOREPLACE: u64 = 1;
+
+/// Путь под `/tmp`: там свой учёт объёма (`fs::TmpOwner`), привязанный к
+/// файлу при создании.
+fn in_tmp(path: &str) -> bool {
+    path == "/tmp" || path.starts_with("/tmp/")
+}
+
+/// Путь под `/data`: счёт области (`fs::DataOwner`).
+fn in_data(path: &str) -> bool {
+    path.strip_prefix(crate::volume::MOUNT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `rename`/`link` через границу `/tmp` или `/data` — `EXDEV`, как между
+/// tmpfs, диском и корнем в Linux: иначе файл из `/data` писался бы через
+/// `/tmp` мимо предела `/tmp`, файл из `/tmp` в `/data` держал бы чужой счёт
+/// и не убирался бы при перезапуске (аудит 2026-12-14, п. 2.3), а файл,
+/// созданный рядом с программой, попадал бы на том мимо предела области.
+fn crosses_mounts(from: &str, to: &str) -> bool {
+    in_tmp(from) != in_tmp(to) || in_data(from) != in_data(to)
+}
+
+pub fn renameat(
+    t: &mut Thread,
+    olddir: i64,
+    old_addr: u64,
+    newdir: i64,
+    new_addr: u64,
+    flags: u64,
+) -> i64 {
+    if flags & !RENAME_NOREPLACE != 0 {
+        return -EINVAL; // RENAME_EXCHANGE, RENAME_WHITEOUT
+    }
+    let old = tri!(path_arg(t, old_addr));
+    let new = tri!(path_arg(t, new_addr));
+    let from = tri!(stored::place(t, olddir, &old, false));
+    let to = tri!(stored::place(t, newdir, &new, false));
+    if from.is_some() || to.is_some() {
+        return stored::rename(from, to, flags & RENAME_NOREPLACE != 0);
+    }
+    let base = tri!(base_dir(t, olddir, &old));
+    let (from, _) = tri!(fs_lookup(t, &base, &old, false));
+    let to = tri!(new_path(t, newdir, &new));
+    if is_synthetic_area(&from)
+        || is_synthetic_area(&to)
+        || write_denied(t, &from)
+        || write_denied(t, &to)
+    {
+        return -EACCES;
+    }
+    if crosses_mounts(&from, &to) {
+        return -EXDEV;
+    }
+    // На место каталога, в котором лежит сам: он заведомо не пуст.
+    if from.strip_prefix(to.as_str()).is_some_and(|rest| rest.starts_with('/')) {
+        return -wsos_tmpfs::ENOTEMPTY;
+    }
+    match fs_with(t, |tree| {
+        tree.rename(&from, &to, flags & RENAME_NOREPLACE != 0)
+    }) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) | Err(e) => e,
+    }
+}
+
+pub fn symlinkat(t: &mut Thread, target_addr: u64, dirfd: i64, path_addr: u64) -> i64 {
+    let target = tri!(path_arg(t, target_addr));
+    let path = tri!(path_arg(t, path_addr));
+    if tri!(stored::place(t, dirfd, &path, false)).is_some() {
+        return -EPERM; // ссылок в хранилище нет
+    }
+    let canon = tri!(new_path(t, dirfd, &path));
+    if target.is_empty() {
+        return -fs::ENOENT;
+    }
+    if write_denied(t, &canon) {
+        return -EACCES;
+    }
+    match fs_with(t, |tree| {
+        tree.insert(canon, Kind::Symlink(target), S_IFLNK | 0o777)
+    }) {
+        Ok(Ok(_)) => 0,
+        Ok(Err(e)) | Err(e) => e,
+    }
+}
+
+/// Жёсткая ссылка: новый узел с тем же содержимым (файл архива сначала
+/// копируется в память, чтобы запись через любое имя была видна всем).
+/// Право записи проверяется у обоих имён: второе имя файла выпуска в `/tmp`
+/// открывалось бы на запись в обход него.
+pub fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new_addr: u64) -> i64 {
+    let old = tri!(path_arg(t, old_addr));
+    let new = tri!(path_arg(t, new_addr));
+    let from = tri!(stored::place(t, olddir, &old, false));
+    if from.is_some() || tri!(stored::place(t, newdir, &new, false)).is_some() {
+        return -EPERM;
+    }
+    let (from, node) = tri!(resolve(t, olddir, &old, false));
+    let to = tri!(new_path(t, newdir, &new));
+    if matches!(node.kind, Kind::Dir) {
+        return match resolve(t, newdir, &new, false) {
+            Ok(_) => -fs::EEXIST,
+            Err(_) => -EPERM,
+        };
+    }
+    if write_denied(t, &from) || write_denied(t, &to) {
+        return -EACCES;
+    }
+    if crosses_mounts(&from, &to) {
+        return -EXDEV;
+    }
+    let kind = match node.kind {
+        Kind::Symlink(_) => node.kind.clone(),
+        _ => Kind::Mem(tri!(mem_of(t, &from, &node))),
+    };
+    match fs_with(t, |tree| tree.insert(to, kind, node.mode)) {
+        Ok(Ok(_)) => 0,
+        Ok(Err(e)) | Err(e) => e,
+    }
+}
+
+pub fn ftruncate(t: &mut Thread, fd: u64, len: u64) -> i64 {
+    let f = tri!(file(t, fd));
+    if (len as i64) < 0 {
+        return -EINVAL;
+    }
+    match &f.kind {
+        FileKind::Mem(m) if f.flags.load(Ordering::Relaxed) & O_ACCMODE as u32 != 0 => {
+            match m.truncate(len) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        _ => stored::truncate(&f, len),
+    }
+}
+
+/// fallocate: место выделяется при записи, поэтому остаётся только размер.
+/// Вырезать и сдвигать куски файла нельзя: программа решила бы, что данных
+/// уже нет.
+pub fn fallocate(t: &mut Thread, fd: u64, mode: u64, off: u64, len: u64) -> i64 {
+    const KEEP_SIZE: u64 = 1;
+    let f = tri!(file(t, fd));
+    if (off as i64) < 0 || (len as i64) <= 0 {
+        return -EINVAL;
+    }
+    if mode & !KEEP_SIZE != 0 {
+        return -EOPNOTSUPP;
+    }
+    tri!(f.check_access(true, true));
+    // Место под файл хранилища занимает сама запись: подсказка о длине.
+    if matches!(f.kind, FileKind::Draft(_)) {
+        return 0;
+    }
+    if !matches!(f.kind, FileKind::Mem(_) | FileKind::Db(_)) {
+        return -ENODEV;
+    }
+    let Some(end) = off.checked_add(len).filter(|&end| end <= i64::MAX as u64) else {
+        return -fs::EFBIG;
+    };
+    if let FileKind::Db(h) = &f.kind {
+        return super::dbfile::allocate(h, mode != 0, end);
+    }
+    let FileKind::Mem(m) = &f.kind else {
+        return -ENODEV;
+    };
+    if mode == 0 && end > m.len() {
+        tri!(m.truncate(end));
+    }
+    0
+}
+
+pub fn truncate(t: &mut Thread, path_addr: u64, len: u64) -> i64 {
+    let path = tri!(path_arg(t, path_addr));
+    if (len as i64) < 0 {
+        return -EINVAL;
+    }
+    if let Some(p) = tri!(stored::place(t, AT_FDCWD, &path, true)) {
+        return stored::truncate_path(&p, len);
+    }
+    let (canon, node) = tri!(resolve(t, AT_FDCWD, &path, true));
+    if write_denied(t, &canon) {
+        return -EACCES;
+    }
+    match mem_of(t, &canon, &node).and_then(|m| m.truncate(len)) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// chmod, fchmodat: права узла (тип сохраняется).
+/// `flags` — только у `fchmodat2`.
+pub fn fchmodat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64, flags: u64) -> i64 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -EINVAL;
+    }
+    let path = tri!(path_arg(t, path_addr));
+    if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        return fchmod(t, dirfd as u64, mode);
+    }
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+        return stored::chmod(&p);
+    }
+    let (canon, mut node) = tri!(resolve(t, dirfd, &path, follow));
+    if matches!(node.kind, Kind::Symlink(_)) {
+        return -EOPNOTSUPP;
+    }
+    if write_denied(t, &canon) {
+        return -EACCES;
+    }
+    node.mode = (node.mode & S_IFMT) | (mode as u32 & 0o7777);
+    let times = fs::Times {
+        ctime: fs::now_ns(),
+        ..node_times(&node)
+    };
+    match &node.kind {
+        Kind::Mem(m) => m.set_times(times),
+        _ => node.times = times,
+    }
+    match fs_with(t, |tree| tree.replace(&canon, node)) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// Новое время изменения из вызова: задать, «сейчас» или не трогать.
+#[derive(Clone, Copy)]
+enum NewTime {
+    Now,
+    Keep,
+    At(i64),
+}
+
+/// Чем времена заданы в памяти программы.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TimeFormat {
+    /// `struct timespec[2]` с `UTIME_NOW` и `UTIME_OMIT` (utimensat).
+    Timespec,
+    /// `struct timeval[2]` (utimes).
+    Timeval,
+    /// `struct utimbuf` — секунды (utime).
+    Seconds,
+}
+
+fn read_times(t: &Thread, addr: u64, format: TimeFormat) -> Result<[NewTime; 2], i64> {
+    const UTIME_NOW: i64 = 0x3fff_ffff;
+    const UTIME_OMIT: i64 = 0x3fff_fffe;
+    if addr == 0 {
+        return Ok([NewTime::Now; 2]);
+    }
+    let mut b = [0u8; 32];
+    let len = if format == TimeFormat::Seconds { 16 } else { 32 };
+    if t.proc.space.lock().read(addr, &mut b[..len]).is_err() {
+        return Err(-EFAULT);
+    }
+    let word = |i: usize| i64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+    if format == TimeFormat::Seconds {
+        return Ok([0, 1].map(|i| NewTime::At(word(i).saturating_mul(1_000_000_000))));
+    }
+    let mut out = [NewTime::Keep; 2];
+    for (i, o) in out.iter_mut().enumerate() {
+        let (sec, part) = (word(i * 2), word(i * 2 + 1));
+        let (scale, limit) = match format {
+            TimeFormat::Timeval => (1000, 1_000_000),
+            _ => (1, 1_000_000_000),
+        };
+        *o = match part {
+            UTIME_NOW if format == TimeFormat::Timespec => NewTime::Now,
+            UTIME_OMIT if format == TimeFormat::Timespec => NewTime::Keep,
+            p if (0..limit).contains(&p) => NewTime::At(
+                sec.saturating_mul(1_000_000_000)
+                    .saturating_add(p * scale),
+            ),
+            _ => return Err(-EINVAL),
+        };
+    }
+    Ok(out)
+}
+
+/// utimensat, utimes, utime: время изменения файла, каталога или ссылки.
+/// Время чтения проверяется, но не хранится. Нулевой путь у utimensat — сам
+/// дескриптор (futimens).
+pub fn utimens(
+    t: &mut Thread,
+    dirfd: i64,
+    path_addr: u64,
+    times: u64,
+    flags: u64,
+    format: TimeFormat,
+) -> i64 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -EINVAL;
+    }
+    let [atime, mtime] = tri!(read_times(t, times, format));
+    if matches!((atime, mtime), (NewTime::Keep, NewTime::Keep)) {
+        return 0;
+    }
+    let path = if path_addr == 0 && format == TimeFormat::Timespec && dirfd != AT_FDCWD {
+        None
+    } else {
+        Some(tri!(path_arg(t, path_addr)))
+            .filter(|p| !(p.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD))
+    };
+    let (canon, node) = match path {
+        Some(path) => {
+            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+            if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+                return stored::set_times_path(&p, |old| changed_times(old, mtime).mtime);
+            }
+            tri!(resolve(t, dirfd, &path, follow))
+        }
+        None => {
+            let f = tri!(file(t, dirfd as u64));
+            if f.flags.load(Ordering::Relaxed) & O_PATH != 0 {
+                return -EBADF;
+            }
+            if let Some((_, old)) = stored::open_stat(&f) {
+                let old = match f.kind {
+                    FileKind::Db(_) => old,
+                    _ => fs::Times::at(fs::now_ns()),
+                };
+                return stored::set_times(&f, changed_times(old, mtime).mtime);
+            }
+            match (current_node(t, &f), &f.kind) {
+                (Some(found), _) => found,
+                // Имени уже нет, файл ещё открыт.
+                (None, FileKind::Mem(m)) => {
+                    m.set_times(changed_times(m.times(), mtime));
+                    return 0;
+                }
+                _ => return -fs::ENOENT,
+            }
+        }
+    };
+    if write_denied(t, &canon) {
+        return -EACCES;
+    }
+    let times = changed_times(node_times(&node), mtime);
+    match &node.kind {
+        Kind::Mem(m) => {
+            m.set_times(times);
+            0
+        }
+        _ => match fs_with(t, |tree| tree.set_times(&canon, times)) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+    }
+}
+
+fn changed_times(old: fs::Times, mtime: NewTime) -> fs::Times {
+    let now = fs::now_ns();
+    fs::Times {
+        mtime: match mtime {
+            NewTime::Now => now,
+            NewTime::Keep => old.mtime,
+            NewTime::At(ns) => ns,
+        },
+        ctime: now,
+    }
+}
+
+/// Владелец у всех файлов один; ошибка — только о дескрипторе.
+pub fn fchown(t: &Thread, fd: u64) -> i64 {
+    let f = tri!(file(t, fd));
+    if f.flags.load(Ordering::Relaxed) & O_PATH != 0 {
+        return -EBADF;
+    }
+    0
+}
+
+/// fchmod: по дескриптору (путь открытого файла).
+pub fn fchmod(t: &mut Thread, fd: u64, mode: u64) -> i64 {
+    let f = tri!(file(t, fd));
+    if f.flags.load(Ordering::Relaxed) & O_PATH != 0 {
+        return -EBADF;
+    }
+    if stored::open_stat(&f).is_some() {
+        return 0;
+    }
+    // Файл переименован или удалён после открытия: путь дескриптора уже
+    // не его, менять права по нему нельзя (аудит 2026-12-14, п. 2.7).
+    let Some((canon, mut node)) = current_node(t, &f) else {
+        return -fs::ENOENT;
+    };
+    if write_denied(t, &canon) {
+        return -EACCES;
+    }
+    node.mode = (node.mode & S_IFMT) | (mode as u32 & 0o7777);
+    let times = fs::Times {
+        ctime: fs::now_ns(),
+        ..node_times(&node)
+    };
+    match &node.kind {
+        Kind::Mem(m) => m.set_times(times),
+        _ => node.times = times,
+    }
+    match fs_with(t, |tree| tree.replace(&canon, node)) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}

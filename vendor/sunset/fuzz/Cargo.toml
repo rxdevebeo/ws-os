@@ -1,0 +1,31 @@
+[package]
+name = "wsos-ssh-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# Как в ядре: без возможностей по умолчанию. `fuzz-cleartext` — правка WSOS:
+# после NEWKEYS пакеты не шифруются, и фаззер доходит до разбора входа.
+sunset = { path = "..", default-features = false, features = ["fuzz-cleartext"] }
+
+# Отдельно от рабочего пространства: cargo fuzz собирает с санитайзерами.
+[workspace]
+
+[[bin]]
+name = "ssh"
+path = "fuzz_targets/ssh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh-packet"
+path = "fuzz_targets/ssh_packet.rs"
+test = false
+doc = false
+bench = false

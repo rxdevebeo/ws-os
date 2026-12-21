@@ -1,0 +1,707 @@
+//! Ключ хранилища `vault/key`, запечатанный в TPM. Под ним —
+//! секреты программ, ключ журнала, TLS, ключ хоста SSH и подпись служебных
+//! файлов тома.
+//!
+//! - Есть TPM, загрузка измерена и смонтирован том — ключ делает сама машина
+//!   при первой загрузке, а закрытые секреты образа не читаются
+//!   ([`enforced`]). Иначе всё по-прежнему: ключ и секреты — из образа.
+//! - На томе (`.wsos/vault-key`, формат — `wsos_vault::copies`) — копия на
+//!   каждое ядро, которому можно открыть ключ: ядро образа, действующий выпуск
+//!   и проба. Порядок записей проверен моделью (docs/technical/models/Seal.tla): копия
+//!   для нового ядра и все недостающие — до заголовка диска выпусков
+//!   ([`prepare`]), лишние стираются после него ([`changed`]).
+//! - При обычной загрузке копии только стираются. Заголовок диска выпусков не
+//!   подписан: копия под ядро, на которое он указывает, дала бы ключ старому
+//!   подписанному выпуску, подложенному на диск.
+//! - Ни одна копия не подошла — машина заперта ([`locked`]): работает без
+//!   секретов и ждёт запасной ключ владельца ([`recover`]). Служебные файлы
+//!   тома тогда не проверить, и ядро берёт из них только запреты
+//!   ([`unverified`]).
+
+use crate::status::Problem;
+use crate::sync::{AsyncGuard, AsyncLock, IrqMutex};
+use crate::{executor, release, rng, tpm, volume};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+use wsos_manifest::commands::{Code, Refusal};
+use wsos_manifest::json::Json;
+use wsos_vault::Zeroizing;
+use wsos_vault::copies::{self, Copy, KeyFile};
+
+/// Файл копий на томе: не подписан, подпись — от этого же ключа.
+pub const FILE: &str = "vault-key";
+/// Столько раз пробовать открыть копию при загрузке: сбой обмена с TPM не
+/// должен запирать машину.
+const TRIES: usize = 3;
+
+type Key = Zeroizing<[u8; 32]>;
+
+#[derive(Clone, core::marker::Copy, PartialEq, Eq)]
+enum Mode {
+    /// Не запечатан: ключ и секреты — из образа.
+    Image,
+    Open,
+    Locked,
+}
+
+struct State {
+    mode: Mode,
+    /// Ключ, если он открыт.
+    key: Option<Key>,
+    /// Следующая загрузка откроет его сама.
+    sealed: bool,
+    /// Запасной ключ у владельца.
+    spare: bool,
+    /// Почему не запечатан или заперт.
+    why: String,
+}
+
+static STATE: IrqMutex<State> = IrqMutex::new(
+    "vault key",
+    State {
+        mode: Mode::Image,
+        key: None,
+        sealed: false,
+        spare: false,
+        why: String::new(),
+    },
+);
+
+/// Изменения файла копий — по одному; держится и от записи копии до записи
+/// заголовка выпусков ([`Prepared`]).
+static OP: AsyncLock = AsyncLock::new("vault key operation");
+
+fn mode() -> Mode {
+    STATE.lock().mode
+}
+
+/// Действующий ключ; `None` — его нет или машина заперта.
+pub fn master() -> Option<Key> {
+    let st = STATE.lock();
+    match st.mode {
+        Mode::Image => {
+            drop(st);
+            let text = core::str::from_utf8(crate::secrets::get("vault/key")?).ok()?;
+            crate::ssh::hex32(text).map(Zeroizing::new)
+        }
+        Mode::Open => st.key.clone(),
+        Mode::Locked => None,
+    }
+}
+
+/// Секреты живут на томе: закрытые секреты образа не читаются.
+pub fn enforced() -> bool {
+    mode() != Mode::Image
+}
+
+pub fn locked() -> bool {
+    mode() == Mode::Locked
+}
+
+/// Закрытый ли это секрет образа: при [`enforced`] его не читают.
+pub fn private(name: &str) -> bool {
+    wsos_manifest::bundle::private_secret(name)
+}
+
+/// Почему программам нельзя работать: `tpm = "required"`, а ключ не открыт
+/// или не запечатан.
+pub fn refusal() -> Option<String> {
+    if !crate::apps::get().is_some_and(|m| m.tpm_required) {
+        return None;
+    }
+    let st = STATE.lock();
+    (st.mode != Mode::Open || !st.sealed)
+        .then(|| alloc::format!("tpm = \"required\", but {}", state_text(&st)))
+}
+
+fn set(mode: Mode, key: Option<Key>, why: impl Into<String>) {
+    let mut st = STATE.lock();
+    st.mode = mode;
+    st.sealed = key.is_some() && mode == Mode::Open;
+    st.key = key;
+    st.why = why.into();
+}
+
+fn policy(values: &[[u8; 32]; 4], kernel: Option<[u8; 32]>) -> [u8; 32] {
+    let [loader, boot, image, _] = *values;
+    wsos_tpm::policy(&[loader, boot, image, wsos_tpm::release_pcr(kernel.as_ref())])
+}
+
+/// Файл копий с тома; `None` — файла нет, `Err` — он испорчен.
+fn file() -> Option<Result<KeyFile, &'static str>> {
+    let data = volume::kernel_raw(FILE)?;
+    let file = data.and_then(|d| KeyFile::decode(&d));
+    Some(file.ok_or("the file with the copies of the key is damaged"))
+}
+
+/// Открывает ключ или делает его при первой загрузке. Зовётся после
+/// монтирования тома и до всех, кому нужны секреты.
+pub fn init() {
+    if !volume::mounted() {
+        return image("no data volume");
+    }
+    let measured = tpm::measured();
+    match (file(), measured) {
+        (None, Err(why)) => image(why),
+        (None, Ok(values)) => match create(&values) {
+            Ok(()) => {}
+            Err(e) => image(alloc::format!("the TPM cannot be used: {e}")),
+        },
+        (Some(Err(why)), _) => lock(why),
+        (Some(Ok(file)), measured) => {
+            STATE.lock().spare = file.spare.is_some();
+            match measured.map_err(String::from).and_then(|v| open(&file, &v)) {
+                Ok(key) => {
+                    set(Mode::Open, Some(key), "");
+                    log!("vault", "the vault key is unsealed by the TPM");
+                    executor::spawn(settle(Settle::Boot));
+                }
+                Err(why) => lock(why),
+            }
+        }
+    }
+    if enforced() {
+        let ignored: Vec<&str> = crate::secrets::names().filter(|n| private(n)).collect();
+        if !ignored.is_empty() {
+            log!(
+                "vault",
+                "WARNING: secrets of the image are not used, this machine keeps its own on the volume: {} (build the image with SEAL=1)",
+                ignored.join(", ")
+            );
+        }
+        if !STATE.lock().spare {
+            log!(
+                "vault",
+                "WARNING: the spare key is not taken: after a new image or without this TPM the secrets are lost (ssh HOST vault spare)"
+            );
+        }
+    }
+}
+
+fn image(why: impl Into<String>) {
+    set(Mode::Image, None, why);
+    log!("vault", "the vault key is not sealed: {}", STATE.lock().why);
+}
+
+fn lock(why: impl Into<String>) {
+    set(Mode::Locked, None, why);
+    log!(
+        "vault",
+        "ERROR: the vault key does not open: {}: the machine works without secrets until the spare key is entered (ssh HOST vault recover < KEY)",
+        STATE.lock().why
+    );
+}
+
+fn as_key(data: &[u8]) -> Result<Key, String> {
+    let key = data.try_into().map_err(|_| "bad sealed key")?;
+    Ok(Zeroizing::new(key))
+}
+
+fn open(file: &KeyFile, values: &[[u8; 32]; 4]) -> Result<Key, String> {
+    // По самим регистрам: неизмеренное ядро выпуска копии не получит.
+    let copy = file.copy(&wsos_tpm::policy(values)).ok_or(
+        "no copy of the key for this boot (another image, kernel, boot loader or Secure Boot keys)",
+    )?;
+    let mut last = String::new();
+    for _ in 0..TRIES {
+        match tpm::block_on(unseal(&copy.blob)) {
+            Ok(key) => return Ok(key),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn unseal(blob: &[u8]) -> Result<Key, String> {
+    let bus = tpm::bus().await?;
+    as_key(&wsos_tpm::unseal(&bus, blob).await?)
+}
+
+/// Новые копии ключа под политики `wanted`.
+async fn seal(key: &Key, wanted: &[[u8; 32]]) -> Result<Vec<Copy>, String> {
+    let bus = tpm::bus().await?;
+    let blobs = wsos_tpm::seal(&bus, &key[..], wanted).await?;
+    let copies = wanted.iter().zip(blobs);
+    Ok(copies
+        .map(|(policy, blob)| Copy {
+            policy: *policy,
+            blob,
+        })
+        .collect())
+}
+
+fn random() -> Result<Key, String> {
+    let mut key = Zeroizing::new([0; 32]);
+    rng::fill(&mut key[..]).map_err(|()| "no random numbers")?;
+    Ok(key)
+}
+
+/// Новый ключ и его копии: для ядра образа и работающего. Ключ идёт в дело,
+/// только если TPM его тут же открыл: иначе подписанное им пропало бы со
+/// следующей загрузкой.
+async fn fresh(values: &[[u8; 32]; 4]) -> Result<(Key, KeyFile), String> {
+    let key = random()?;
+    let mut wanted = alloc::vec![policy(values, None)];
+    let current = wsos_tpm::policy(values);
+    if !wanted.contains(&current) {
+        wanted.push(current);
+    }
+    let copies = seal(&key, &wanted).await?;
+    let file = KeyFile {
+        copies,
+        spare: None,
+    };
+    let own = file.copy(&current).ok_or("no copy for this boot")?;
+    if unseal(&own.blob).await? != key {
+        return Err("it returned another key".into());
+    }
+    Ok((key, file))
+}
+
+/// Первая загрузка. Файл копий ставится в память сразу: любая фиксация тома,
+/// в которой есть подписанное ключом, несёт и копии.
+fn create(values: &[[u8; 32]; 4]) -> Result<(), String> {
+    let (key, file) = tpm::block_on(fresh(values))?;
+    volume::place_kernel_file(FILE, &file.encode()).map_err(|_| "no memory")?;
+    set(Mode::Open, Some(key), "");
+    log!(
+        "vault",
+        "first boot: a new vault key is made and sealed in the TPM"
+    );
+    if cfg!(feature = "seal-cut-test") {
+        // Стоя: с первой же фиксацией тома (ключ хоста SSH) ключ будет на диске.
+        log!("vault", "test: a new key, not on the volume");
+        crate::serial::flush();
+        let end = crate::time::uptime_us() + CUT_MS * 1000;
+        while crate::time::uptime_us() < end {
+            core::hint::spin_loop();
+        }
+    }
+    executor::spawn(async {
+        if let Err(e) = volume::sync().await {
+            log!(
+                "vault",
+                "WARNING: the sealed key is not on the volume yet (error {e})"
+            );
+        }
+        settle(Settle::Fill).await;
+    });
+    Ok(())
+}
+
+async fn save(file: &KeyFile) -> Result<(), String> {
+    volume::write_kernel_file(FILE, || file.encode())
+        .await
+        .map_err(|e| {
+            alloc::format!("the copies of the vault key are not written to the volume (error {e})")
+        })
+}
+
+/// Дописывает недостающие копии для ядер `kernels`.
+async fn add(kernels: &[Option<[u8; 32]>]) -> Result<(), String> {
+    let values = tpm::measured()?;
+    let key = STATE.lock().key.clone().ok_or("the vault key is locked")?;
+    let mut file = file().ok_or("no file with the copies of the key")??;
+    let wanted: Vec<_> = kernels.iter().map(|k| policy(&values, *k)).collect();
+    let missing = file.missing(&wanted);
+    if !missing.is_empty() {
+        file.copies.extend(seal(&key, &missing).await?);
+        save(&file).await?;
+        log!(
+            "vault",
+            "{} sealed copies of the vault key added",
+            missing.len()
+        );
+    }
+    STATE.lock().sealed = true;
+    Ok(())
+}
+
+/// Копии для нового ядра на томе; до записи заголовка выпусков их никто не
+/// сотрёт. Заголовок записан или не записался — лишние стираются.
+pub struct Prepared(Option<AsyncGuard<'static>>);
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            changed();
+        }
+    }
+}
+
+/// Отказ командам, которым нужен открытый ключ: запертая машина не запечатает
+/// его ядру нового выпуска и не сохранит секрет.
+pub fn ready() -> Result<(), Refusal> {
+    if locked() {
+        return Err(Code::Failed.with("the vault key is locked: vault recover first (see vault)"));
+    }
+    Ok(())
+}
+
+/// Копии ключа следуют за ядрами выпусков: есть что и чем запечатывать.
+pub fn follows_kernels() -> bool {
+    mode() == Mode::Open && tpm::measured().is_ok()
+}
+
+/// Перед заголовком диска выпусков: копия для ядра `kernel` (`None` — ядро
+/// образа) и все недостающие.
+pub async fn prepare(kernel: Option<[u8; 32]>) -> Result<Prepared, Refusal> {
+    ready()?;
+    if !follows_kernels() {
+        return Ok(Prepared(None));
+    }
+    let turn = OP.lock().await;
+    executor::detached(async move {
+        let mut kernels = release::needed().await.kernels;
+        kernels.push(kernel);
+        add(&kernels).await?;
+        cut("copies written, the release header is not").await;
+        Ok(Prepared(Some(turn)))
+    })
+    .await
+    .map_err(|e: String| Code::Failed.with(e))
+}
+
+/// Сколько длится пауза, в которой тест обрывает питание, мс.
+const CUT_MS: u64 = 6_000;
+
+/// Место, где тест обрывает питание (tools/test-sealing.sh).
+async fn cut(at: &str) {
+    if cfg!(feature = "seal-cut-test") {
+        log!("vault", "test: {at}");
+        crate::timer::sleep_ms(CUT_MS).await;
+    }
+}
+
+/// Заголовок диска выпусков изменился: стереть копии ядер, которые больше не
+/// запустятся.
+pub fn changed() {
+    if mode() == Mode::Open {
+        executor::spawn(settle(Settle::Changed));
+    }
+}
+
+#[derive(Clone, core::marker::Copy, PartialEq, Eq)]
+enum Settle {
+    /// Обычная загрузка: только стереть лишние.
+    Boot,
+    Changed,
+    /// Ключ новый или введён запасной: дописать недостающие.
+    Fill,
+}
+
+async fn settle(when: Settle) {
+    let _turn = OP.lock().await;
+    settle_held(when).await;
+}
+
+/// То же под взятым [`OP`].
+async fn settle_held(when: Settle) {
+    if mode() != Mode::Open {
+        return;
+    }
+    let (Ok(values), Some(Ok(file))) = (tpm::measured(), file()) else {
+        return;
+    };
+    let own = [policy(&values, None), wsos_tpm::policy(&values)];
+    // Лишних нет: слоты незачем читать.
+    if when == Settle::Boot && file.copies.iter().all(|c| own.contains(&c.policy)) {
+        return;
+    }
+    let needed = release::needed().await;
+    if when == Settle::Fill
+        && let Err(e) = add(&needed.kernels).await
+    {
+        log!("vault", "WARNING: {e}");
+        return;
+    }
+    // Какое ядро в слоте, узнать не вышло: лишняя копия лучше, чем запертое
+    // действующее ядро.
+    let Some(Ok(mut file)) = self::file().filter(|_| needed.complete) else {
+        return;
+    };
+    let wanted: Vec<_> = needed.kernels.iter().map(|k| policy(&values, *k)).collect();
+    let extra = file.keep(&wanted);
+    if extra > 0 {
+        if when == Settle::Changed {
+            cut("the release header is written, old copies are not erased").await;
+        }
+        match save(&file).await {
+            Ok(()) => log!(
+                "vault",
+                "{extra} sealed copies of the vault key for old kernels erased"
+            ),
+            Err(e) => log!("vault", "WARNING: {e}: old copies stay until the next boot"),
+        }
+    }
+}
+
+/// `vault spare`: запасной ключ — один раз; `again` — новый вместо прежнего.
+pub async fn spare(again: bool) -> Result<String, Refusal> {
+    match mode() {
+        Mode::Open => {}
+        Mode::Locked => {
+            return Err(Code::Failed.with("the vault key is locked: vault recover first"));
+        }
+        Mode::Image => {
+            return Err(Code::Failed.with(alloc::format!(
+                "the vault key is not sealed ({}): there is nothing to keep a spare for",
+                STATE.lock().why
+            )));
+        }
+    }
+    let turn = OP.lock().await;
+    executor::detached(async move {
+        let _turn = turn;
+        let mut file = file().ok_or("no file with the copies of the key")??;
+        if file.spare.is_some() && !again {
+            return Err(Code::Already.with(
+                "the spare key is already taken and is shown once; vault spare new makes another one, and the old one stops working",
+            ));
+        }
+        let key = STATE.lock().key.clone().ok_or("the vault key is locked")?;
+        let spare = random()?;
+        let mut nonce = [0; 12];
+        rng::fill(&mut nonce).map_err(|()| "no random numbers")?;
+        file.set_spare(&spare, &nonce, &key);
+        save(&file).await?;
+        STATE.lock().spare = true;
+        crate::audit::record("vault-key", if again { "new spare key given" } else { "spare key given" });
+        log!("vault", "the spare key is given to the administrator");
+        Ok(alloc::format!(
+            "{}\nkeep it off this machine: it opens the secrets after a new image, on another machine and without the TPM\nit is not shown again; to use it: ssh HOST vault recover < KEY\n",
+            *copies::spare_text(&spare)
+        ))
+    })
+    .await
+}
+
+/// `vault recover`: открыть ключ запасным и запечатать его заново.
+pub async fn recover(text: &str) -> Result<String, Refusal> {
+    let spare = copies::parse_spare(text).ok_or_else(|| {
+        Code::BadInput.with("the spare key is 64 hex digits (dashes do not matter)")
+    })?;
+    let turn = OP.lock().await;
+    executor::detached(async move {
+        let _turn = turn;
+        if mode() != Mode::Locked {
+            return Err(Code::Already.with("the vault key is not locked"));
+        }
+        let file = file()
+            .ok_or("no file with the copies of the key")?
+            .map_err(|e| Code::Failed.with(alloc::format!("{e}: only vault reset is left")))?;
+        if file.spare.is_none() {
+            return Err(Code::Failed.with("the spare key was never taken: only vault reset is left"));
+        }
+        let Some(key) = file.open_spare(&spare) else {
+            log!("vault", "WARNING: vault recover: a wrong key");
+            return Err(Code::Denied.with("this is not the spare key of this volume"));
+        };
+        {
+            let mut st = STATE.lock();
+            st.mode = Mode::Open;
+            st.key = Some(key);
+            st.sealed = false;
+        }
+        settle_held(Settle::Fill).await;
+        let sealed = STATE.lock().sealed;
+        activate();
+        crate::audit::record("vault-key", "opened with the spare key");
+        log!("vault", "the vault key is opened with the spare key");
+        Ok(if sealed {
+            String::from("the vault key is open and sealed again for this image and its releases\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n")
+        } else {
+            let why = tpm::measured().err().unwrap_or("the reason is in the log");
+            alloc::format!("the vault key is open until the reboot: it is not sealed ({why})\nthe secrets are in effect\n")
+        })
+    })
+    .await
+}
+
+/// `vault reset`: запасного ключа нет — начать с новым. Секреты и служебные
+/// файлы под прежним пропадают, запреты остаются.
+pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
+    if mode() != Mode::Locked {
+        return Err(Code::Already.with("the vault key is not locked: there is nothing to reset"));
+    }
+    if !confirmed {
+        return Ok(String::from(
+            "vault reset starts with a new vault key. Lost for good: secrets, TLS certificates, the journal key, the host key of SSH, keys and rules set from the console. Data of the programs stays.\nconfirm: vault reset confirm\n",
+        ));
+    }
+    let turn = OP.lock().await;
+    executor::detached(async move {
+        let _turn = turn;
+        // Из ключей входа — отзывы ([`unverified`]): отозванный ключ образа не
+        // должен заработать снова.
+        let kept: Vec<(&str, Vec<u8>)> = RESTRICTIVE
+            .into_iter()
+            .chain([crate::keys::FILE])
+            .filter_map(|n| Some((n, volume::kernel_file(n)?)))
+            .collect();
+        let spare = STATE.lock().spare;
+        let why = String::from(STATE.lock().why.as_str());
+        let new = match tpm::measured() {
+            Ok(values) => Some(fresh(&values).await?),
+            // Запечатать нечем: машина возвращается к секретам образа.
+            Err(_) => None,
+        };
+        let copies = new.as_ref().map(|(_, file)| file.encode());
+        match new {
+            Some((key, _)) => set(Mode::Open, Some(key), ""),
+            None => set(Mode::Image, None, tpm::measured().err().unwrap_or("no TPM 2.0")),
+        }
+        STATE.lock().spare = false;
+        if let Err(e) = volume::restart_kernel_files(kept, copies).await {
+            set(Mode::Locked, None, why);
+            STATE.lock().spare = spare;
+            return Err(Code::Failed.with(alloc::format!("the volume is not written (error {e}): nothing changed")));
+        }
+        activate();
+        settle_held(Settle::Fill).await;
+        crate::audit::record("vault-key", "reset: a new key");
+        log!("vault", "WARNING: vault reset: a new vault key, the old secrets are gone");
+        Ok(String::from(if enforced() {
+            "a new vault key is made and sealed: take its spare key (vault spare), then set the secrets again\nreboot to get a permanent host key of SSH\n"
+        } else {
+            "the vault key is not sealed any more: secrets come from the image after a reboot\n"
+        }))
+    })
+    .await
+}
+
+/// Служебные файлы, которые действуют и без проверки подписи: они только
+/// запрещают. Подложить их значит остановить машину, а это тот, кто пишет её
+/// диск, может и так.
+const RESTRICTIVE: [&str; 5] = [
+    "release-revoked",
+    "epoch",
+    "format",
+    crate::quarantine::FILE,
+    "boot",
+];
+
+/// Что взять из непроверенного файла запертой машине: запреты целиком, из
+/// изменений ключей входа — отзывы.
+pub fn unverified(name: &str, data: Vec<u8>) -> Option<Vec<u8>> {
+    if RESTRICTIVE.contains(&name) {
+        return Some(data);
+    }
+    if name != crate::keys::FILE {
+        return None;
+    }
+    let mut out = String::new();
+    for line in String::from_utf8_lossy(&data).lines() {
+        if line.starts_with('#') || line.starts_with("del ") {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    Some(out.into_bytes())
+}
+
+/// Ключ открылся во время работы: всё, что лежит под ним, читается заново.
+/// Программы, ждущие секретов, запускаются сами.
+fn activate() {
+    crate::ssh::reload_keys();
+    let Some(m) = crate::apps::get() else { return };
+    if m.audit && !crate::audit::on() {
+        crate::audit::enable();
+    }
+    crate::rules::init(m);
+    crate::tls::reload(m);
+    crate::signals::init(m);
+    crate::vault::init(m);
+    crate::envset::init(m);
+    crate::quarantine::init();
+    // Счётчик загрузок запертая машина писала без подписи.
+    executor::spawn(async {
+        let _ = crate::boot::save().await;
+    });
+}
+
+fn state_text(st: &State) -> String {
+    match st.mode {
+        Mode::Image => alloc::format!("the vault key is not sealed: {}", st.why),
+        Mode::Locked => alloc::format!("the vault key is locked: {}", st.why),
+        Mode::Open if st.sealed => String::from("the vault key is sealed in the TPM"),
+        Mode::Open => String::from("the vault key is open only until the reboot, it is not sealed"),
+    }
+}
+
+/// Строка `status`.
+pub fn summary() -> String {
+    let st = STATE.lock();
+    let mut t = state_text(&st);
+    if st.mode != Mode::Image && !st.spare {
+        t.push_str("; WARNING: the spare key is not taken (vault spare)");
+    }
+    t
+}
+
+/// Почему машина нездорова: заперта или манифест требует TPM.
+pub fn problem() -> Option<Problem> {
+    if locked() {
+        let text = alloc::format!(
+            "{}: no secrets, TLS and settings of the console until vault recover",
+            state_text(&STATE.lock())
+        );
+        return Some(Problem::new("vault-locked", text));
+    }
+    Some(Problem::new(
+        "tpm-required",
+        alloc::format!("{}: no programs started", refusal()?),
+    ))
+}
+
+/// Поля `status --json`.
+pub fn json(j: &mut Json) {
+    let st = STATE.lock();
+    j.key("state").str(match st.mode {
+        Mode::Image => "image",
+        Mode::Locked => "locked",
+        Mode::Open if st.sealed => "sealed",
+        Mode::Open => "until-reboot",
+    });
+    j.key("spare_taken").bool(st.spare);
+    j.key("reason")
+        .opt((!st.why.is_empty()).then_some(st.why.as_str()));
+}
+
+/// `vault`: состояние, копии и что делать.
+pub fn text() -> String {
+    let mut t = summary();
+    t.push('\n');
+    if mode() == Mode::Image {
+        t.push_str("secrets come from the image\n");
+        return t;
+    }
+    match (file(), tpm::measured()) {
+        (Some(Ok(file)), Ok(values)) => {
+            let image = policy(&values, None);
+            let current = wsos_tpm::policy(&values);
+            for c in &file.copies {
+                let what = match c.policy {
+                    p if p == current => "the running kernel",
+                    p if p == image => "the kernel of the image",
+                    _ => "another boot (a release in a slot, or an older image)",
+                };
+                let id: String = c.policy[..8]
+                    .iter()
+                    .map(|b| alloc::format!("{b:02x}"))
+                    .collect();
+                let _ = writeln!(t, "copy {id}: {what}");
+            }
+        }
+        (Some(Err(e)), _) => {
+            let _ = writeln!(t, "{e}");
+        }
+        _ => {}
+    }
+    if locked() {
+        t.push_str(
+            "vault recover < KEY opens it with the spare key; vault reset starts with a new key\n",
+        );
+    }
+    t
+}

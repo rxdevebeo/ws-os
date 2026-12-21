@@ -1,0 +1,5 @@
+# Laravel с Octane: приложение остаётся в памяти потоков-работников.
+php_server {
+	index frankenphp-worker.php
+	try_files {path} frankenphp-worker.php
+}

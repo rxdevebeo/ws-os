@@ -1,0 +1,184 @@
+use wsos_manifest::tls::{CLOCK_SKEW_S, bundle, cert_info, date, days_from_civil, pem_blocks};
+
+const CERT: &str = include_str!("fixtures/tls-cert.pem");
+const KEY: &str = include_str!("fixtures/tls-key.pem");
+const CN_CERT: &str = include_str!("fixtures/cn-cert.pem");
+const CN_KEY: &str = include_str!("fixtures/cn-key.pem");
+const RSA_CERT: &str = include_str!("fixtures/rsa-cert.pem");
+const RSA_KEY: &str = include_str!("fixtures/rsa-key.pem");
+const NOW: i64 = 1_796_461_470; // 2026-12-05 09:04:30, notBefore фикстур
+
+#[test]
+fn certificate_info() {
+    let der = &pem_blocks(CERT).unwrap()[0].der;
+    let i = cert_info(der).unwrap();
+    assert_eq!(i.not_before, NOW);
+    assert_eq!(i.not_after, 1_804_237_470);
+    assert_eq!(i.names, ["wsos.test", "www.wsos.test"]);
+    // Без subjectAltName — CN; срок после 2049 — GeneralizedTime.
+    let i = cert_info(&pem_blocks(CN_CERT).unwrap()[0].der).unwrap();
+    assert_eq!(i.names, ["cn-only.test"]);
+    assert_eq!(i.not_after, 4_388_461_470);
+    assert_eq!(date(i.not_after), "2109-01-24");
+    assert_eq!(date(0), "1970-01-01");
+    assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+}
+
+#[test]
+fn bundle_checks() {
+    let b = bundle(&format!("{CERT}{KEY}"), NOW).unwrap();
+    assert_eq!(b.info.names[0], "wsos.test");
+    assert!(b.cert_pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
+    assert!(b.key_pem.contains("PRIVATE KEY-----\n"));
+    // Пересобранный PEM разбирается в те же байты.
+    assert_eq!(
+        pem_blocks(&b.cert_pem).unwrap()[0].der,
+        pem_blocks(CERT).unwrap()[0].der
+    );
+    // Цепочка: два сертификата, ключ в начале.
+    let b = bundle(&format!("{KEY}{CERT}{CN_CERT}"), NOW).unwrap();
+    assert_eq!(pem_blocks(&b.cert_pem).unwrap().len(), 2);
+    assert!(bundle(CERT, NOW).unwrap_err().contains("PRIVATE KEY"));
+    assert!(bundle(KEY, NOW).unwrap_err().contains("CERTIFICATE"));
+    assert!(bundle(&format!("{CERT}{KEY}{KEY}"), NOW).is_err());
+    assert!(
+        bundle(&format!("{CERT}{KEY}"), 1_804_237_470)
+            .unwrap_err()
+            .contains("expired")
+    );
+    // Ещё не действует: начало срока позже часов больше чем на допуск.
+    assert!(
+        bundle(&format!("{CERT}{KEY}"), NOW - CLOCK_SKEW_S - 1)
+            .unwrap_err()
+            .contains("not valid yet")
+    );
+    assert!(bundle(&format!("{CERT}{KEY}"), NOW - CLOCK_SKEW_S).is_ok());
+    // Без проверки срока (выбор при загрузке).
+    assert!(bundle(&format!("{CERT}{KEY}"), i64::MIN).is_ok());
+    assert!(bundle("-----BEGIN CERTIFICATE-----\nAAAA\n", NOW).is_err());
+    assert!(bundle(&format!("{}{KEY}", CERT.replace("MII", "MI!")), NOW).is_err());
+    // Ключ от другого сертификата, того же вида и другого.
+    for (cert, key) in [(CERT, CN_KEY), (CERT, RSA_KEY), (RSA_CERT, KEY)] {
+        assert!(
+            bundle(&format!("{cert}{key}"), i64::MIN)
+                .unwrap_err()
+                .contains("does not belong")
+        );
+    }
+    for (cert, key) in [(CERT, KEY), (CN_CERT, CN_KEY), (RSA_CERT, RSA_KEY)] {
+        assert!(bundle(&format!("{cert}{key}"), i64::MIN).unwrap().key_checked);
+    }
+    let garbage = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
+    assert!(bundle(&format!("{garbage}{KEY}"), NOW).is_err());
+}
+
+#[test]
+fn der_fuzz_does_not_panic() {
+    let der = pem_blocks(CERT).unwrap().remove(0).der;
+    for i in 0..der.len() {
+        let _ = cert_info(&der[..i]);
+        let mut d = der.clone();
+        d[i] ^= 0xff;
+        let _ = cert_info(&d);
+    }
+}
+
+#[test]
+fn non_ascii_time_is_rejected_without_panic() {
+    // UTCTime «1é…»: длина в байтах верная, но срез по байтам попал бы
+    // внутрь символа (паника в ядре при `tls set`).
+    let mut der = pem_blocks(CERT).unwrap().remove(0).der;
+    let at = der.windows(2).position(|w| w == [0x17, 0x0d]).unwrap() + 2;
+    der[at + 1] = 0xc3;
+    der[at + 2] = 0xa9;
+    assert!(cert_info(&der).is_none());
+    // Знак тоже не цифра.
+    der[at + 1] = b'+';
+    der[at + 2] = b'1';
+    assert!(cert_info(&der).is_none());
+}
+
+#[test]
+fn validity_interval() {
+    let i = cert_info(&pem_blocks(CERT).unwrap()[0].der).unwrap();
+    assert!(i.valid_at(NOW));
+    assert!(i.valid_at(NOW - CLOCK_SKEW_S));
+    assert!(!i.valid_at(NOW - CLOCK_SKEW_S - 1));
+    assert!(i.valid_at(i.not_after - 1));
+    assert!(!i.valid_at(i.not_after));
+    assert!(!i.valid_at(i64::MAX));
+    assert!(!i.valid_at(i64::MIN) || i.not_before <= i64::MIN + CLOCK_SKEW_S);
+}
+
+#[test]
+fn certificate_names_cover_server_names() {
+    use wsos_manifest::tls::covers;
+    assert!(covers("shop.test", "shop.test"));
+    assert!(covers("Shop.Test", "shop.test"));
+    assert!(covers("*.shop.test", "www.shop.test"));
+    assert!(!covers("*.shop.test", "a.b.shop.test"));
+    assert!(!covers("*.shop.test", "shop.test"));
+    assert!(covers("*.shop.test", "*.shop.test"));
+    assert!(!covers("www.shop.test", "*.shop.test"));
+    assert!(!covers("shop.test", "blog.test"));
+}
+
+#[test]
+fn certificate_set_round_trip_and_pick() {
+    use wsos_manifest::tls::set::{Entry, parse, pick, render};
+    let b = bundle(&format!("{CERT}{KEY}"), NOW).unwrap();
+    let entry = |server: &str, default: bool, names: &[&str]| Entry {
+        server: server.into(),
+        default,
+        names: names.iter().map(|n| n.to_string()).collect(),
+        cert_pem: b.cert_pem.clone(),
+        key_pem: b.key_pem.clone(),
+    };
+    let entries = vec![
+        entry("", true, &[]),
+        entry("shop", false, &["shop.test", "*.shop.test"]),
+        entry("deep", false, &["*.a.shop.test"]),
+    ];
+    let text = render(&entries);
+    assert_eq!(parse(&text).unwrap(), entries);
+    assert_eq!(pick(&entries, Some("shop.test")), Some(1));
+    assert_eq!(pick(&entries, Some("SHOP.test.")), Some(1));
+    assert_eq!(pick(&entries, Some("x.shop.test")), Some(1));
+    assert_eq!(pick(&entries, Some("x.a.shop.test")), Some(2));
+    assert_eq!(pick(&entries, Some("other.test")), Some(0));
+    assert_eq!(pick(&entries, None), Some(0));
+    assert_eq!(pick(&entries[1..], Some("other.test")), None);
+    for bad in ["junk\n", "server a\nname x\n", "server a\nend\n"] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn ticket_keys() {
+    use wsos_manifest::tls::tickets::{KEY, Keys, ROTATE_S, parse, render};
+    let key = |b: u8| [b; KEY];
+    let mut k = Keys::new();
+    assert!(k.due(5) && k.text(5, None).is_empty());
+    assert_eq!(parse(&k.text(5, Some(key(1)))), [key(1)]);
+    // До срока — тот же ключ, какой бы новый ни предложили.
+    assert!(!k.due(5 + ROTATE_S - 1));
+    assert_eq!(parse(&k.text(5 + ROTATE_S - 1, Some(key(9)))), [key(1)]);
+    // Смена: прежний ещё открывает билеты.
+    let t = 5 + ROTATE_S;
+    assert!(k.due(t));
+    assert_eq!(parse(&k.text(t, None)), [key(1)]);
+    assert_eq!(parse(&k.text(t, Some(key(2)))), [key(2), key(1)]);
+    assert_eq!(parse(&k.text(t + ROTATE_S, Some(key(3)))), [key(3), key(2)]);
+    // Долго не читали: старые ключи не возвращаются.
+    let t = t + 10 * ROTATE_S;
+    assert_eq!(parse(&k.text(t, Some(key(4)))), [key(4)]);
+    assert!(k.text(t + 2 * ROTATE_S, None).is_empty());
+    assert_eq!(parse(&k.text(t, Some(key(5)))), [key(5)]);
+    k.forget();
+    assert!(k.text(t, None).is_empty());
+
+    assert_eq!(parse(&render(&[key(0xab), key(0)])), [key(0xab), key(0)]);
+    for bad in ["zz", &"g".repeat(2 * KEY), &"a".repeat(2 * KEY - 1), "\n"] {
+        assert!(parse(bad).is_empty(), "{bad:?}");
+    }
+}

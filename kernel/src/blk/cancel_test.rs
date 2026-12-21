@@ -1,0 +1,160 @@
+//! Брошенные запросы к диску (фича `disk-cancel-test`,
+//! `tools/test-disk-cancel.sh`). Скрипт по строкам лога останавливает диск
+//! virtio в QEMU и отпускает его. Блоки диска [`KEPT`] и дальше портятся.
+
+use super::{Device, Frame, Op};
+use crate::ahci::AhciDisk;
+use crate::{apic, metrics, time};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll, Waker};
+use wsos_fat::BlockDevice;
+use wsos_store::{BLOCK, BlockBuf};
+use x86_64::instructions::interrupts;
+
+/// Больше, чем вмещает любая очередь virtio; соседних блоков нет, поэтому
+/// запрос на каждый.
+const REQUESTS: u64 = 400;
+const KEPT: u64 = 4096;
+
+type Check = Result<(), &'static str>;
+
+/// Опрашивает `future` не дольше `us`; `None` — не завершилась.
+fn poll_for<F: Future + ?Sized>(mut future: Pin<&mut F>, us: u64) -> Option<F::Output> {
+    let until = time::uptime_us() + us;
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        crate::ahci::poll();
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return Some(output);
+        }
+        if time::uptime_us() >= until {
+            return None;
+        }
+        time::spin_us(20);
+    }
+}
+
+fn frames(blocks: impl Iterator<Item = u64>) -> Vec<(u64, Frame)> {
+    blocks
+        .map(|block| (block, Frame::new().expect("no frames")))
+        .collect()
+}
+
+/// Один блок: `None` — запрос не завершился за `us`.
+fn one(dev: &mut Device, op: Op, item: &mut [(u64, Frame)], us: u64) -> Option<bool> {
+    let mut run = pin!(super::run_on(dev, op, item));
+    poll_for(run.as_mut(), us).map(|r| r.is_ok())
+}
+
+/// Пачка отменена, а диск молчит: таймер идёт и во время ожидания, а после
+/// срока полная очередь даёт ошибку и затем оживает.
+fn silent_disk(mut dev: Device) -> Check {
+    super::activate(dev.clone());
+    let mut items = frames((0..REQUESTS).map(|i| i * 2));
+    log!("test", "disk-cancel: ready to stall");
+    time::spin_us(3_000_000);
+    let mut read = Box::pin(super::run(Op::Read, &mut items));
+    // Первые запросы диск ещё выполняет: очередь должна заполниться снова.
+    if poll_for(read.as_mut(), 1_000_000).is_some() {
+        return Err("the disk is not stalled");
+    }
+    // До исполнителя таймер стоит, а прерывания выключены.
+    apic::timer_start();
+    interrupts::enable();
+    let (ticks, since) = (metrics::TIMER_TICKS.get(), time::uptime_us());
+    drop(read);
+    let (ticks, us) = (
+        metrics::TIMER_TICKS.get() - ticks,
+        time::uptime_us() - since,
+    );
+    interrupts::disable();
+    apic::timer_stop();
+    log!(
+        "test",
+        "disk-cancel: the batch waited {us} us, {ticks} timer ticks"
+    );
+    if us < 10_000_000 {
+        return Err("the cancelled batch did not wait for the disk");
+    }
+    let timer = if ticks < us / 10_000 {
+        Err("the timer stood still while the batch waited")
+    } else {
+        Ok(())
+    };
+
+    let mut item = frames(core::iter::once(KEPT));
+    match one(&mut dev, Op::Read, &mut item, 1_000_000) {
+        Some(false) => {}
+        Some(true) => return Err("a disk that is off has answered"),
+        None => return Err("a request to the full queue hangs"),
+    }
+    item[0].1.bytes().fill(0x5a);
+    let until = time::uptime_us() + 60_000_000;
+    while one(&mut dev, Op::Write, &mut item, 40_000_000) != Some(true) {
+        if time::uptime_us() >= until {
+            return Err("the disk has not come back");
+        }
+        time::spin_us(500_000);
+    }
+    item[0].1.bytes().fill(0);
+    if one(&mut dev, Op::Read, &mut item, 40_000_000) != Some(true)
+        || item[0].1.bytes() != &[0x5a; BLOCK]
+    {
+        return Err("wrong data after the recovery");
+    }
+    timer
+}
+
+/// Команда завершилась, и только потом ушёл тот, кто её ждал.
+fn finished_command(disk: &AhciDisk) -> Check {
+    let mut buf = [0; BLOCK];
+    for _ in 0..100 {
+        let mut read = Box::pin(disk.read_blocks(0, &mut buf));
+        if poll_for(read.as_mut(), 0).is_some() {
+            continue;
+        }
+        let until = time::uptime_us() + 5_000_000;
+        while disk.command_running() {
+            if time::uptime_us() >= until {
+                return Err("the command did not finish");
+            }
+            crate::ahci::poll();
+        }
+        drop(read);
+        let mut read = pin!(disk.read_blocks(0, &mut buf));
+        return match poll_for(read.as_mut(), 5_000_000) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => Err("read after the cancelled one"),
+            None => Err("the port stays busy after a cancelled read"),
+        };
+    }
+    Err("every command finished at once")
+}
+
+fn report(what: &str, result: Check) {
+    match result {
+        Ok(()) => log!("test", "disk-cancel: {what} passed"),
+        Err(e) => log!("test", "FAIL disk-cancel: {what}: {e}"),
+    }
+}
+
+pub fn run() {
+    let found = super::disks();
+    let ahci = found.iter().find_map(|f| match &f.disk {
+        Device::Ahci(disk) => Some(disk.clone()),
+        _ => None,
+    });
+    let virtio = found
+        .iter()
+        .find(|f| matches!(f.disk, Device::Virtio(_)))
+        .map(|f| f.disk.clone());
+    super::give_back(found);
+    report(
+        "AHCI",
+        ahci.map_or(Err("no disk"), |disk| finished_command(&disk)),
+    );
+    report("virtio", virtio.map_or(Err("no disk"), silent_disk));
+    log!("test", "disk-cancel: done");
+}

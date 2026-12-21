@@ -1,0 +1,1387 @@
+//! Том данных в `/data` (этап 10): файлы программ, переживающие
+//! перезагрузку и обновление образа. Манифест: `volume = true`.
+//!
+//! - Диск — первый с томом WS-OS или, если такого нет, первый пустой (места
+//!   суперблоков — нули): только его ядро размечает. Диск с загрузчиком, чужой
+//!   файловой системой или хранилищем `/db` не трогается никогда.
+//! - Файлы тома живут в памяти, как tmpfs (те же `MemFile`: `read`, `write`,
+//!   `MAP_SHARED`, блокировки), и при монтировании читаются с диска целиком:
+//!   том не больше памяти под файлы (`fs::mem_limit`).
+//! - Разметка диска — крейт `wsos-store`. Состояние
+//!   после сбоя — ровно одно из зафиксированных: `rename` и замена файла
+//!   атомарны, порядок `fsync` соблюдён (каждый — полная фиксация).
+//! - Фиксация смотрит только на изменённые имена и файлы (`names.rs`): её
+//!   время не растёт с числом файлов тома.
+//! - Когда: `fsync`, `fdatasync`, `sync`, `syncfs`, `msync` (возврат — после
+//!   сброса на диск), и раз в [`COMMIT_PERIOD_MS`] сама. Без изменений —
+//!   ничего не пишется.
+//! - Хранилищем владеет одна задача ([`committer`]). Снимок файлов берётся
+//!   сразу и целиком (`MemFile::freeze`), а копирование страниц и запись на
+//!   диск (`commit.rs`) идут, пока ядро обслуживает сеть и программы. Прежнее
+//!   содержимое страницы, до которой очередь не дошла, сохраняет сама запись
+//!   программы. Изменения после снимка — в следующую фиксацию. `fsync` ждёт
+//!   первой фиксации, начатой после вызова; все `fsync`, пришедшие за время
+//!   одной записи, закрывает одна следующая (групповая фиксация).
+//! - Проверка, зеркало и удаление снимков (`upkeep.rs`) идут порциями между
+//!   фиксациями.
+
+use crate::blk;
+use crate::fs::{self, MemFile};
+use crate::storage::{self, guard};
+use crate::sync::IrqMutex;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::poll_fn;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::task::{Poll, Waker};
+use disks::Disks;
+use wsos_store::pace::{self, Pace};
+use wsos_store::{BLOCK, Block, Error, Kind, MAX_PATH, MIN_BLOCKS, Probe, Store, Sum};
+use wsos_tmpfs::Kind as TreeKind;
+
+pub mod archive;
+mod commit;
+mod disks;
+mod names;
+mod upkeep;
+
+pub use upkeep::{Contents, Entry};
+
+/// Точка монтирования.
+pub const MOUNT: &str = "/data";
+/// Период фиксации без `fsync`, мс.
+pub const COMMIT_PERIOD_MS: u64 = 5_000;
+
+struct State {
+    store: Box<Store>,
+    disks: Disks,
+    /// Файлы тома по номеру в хранилище (`MemFile::id`).
+    files: BTreeMap<u32, Arc<MemFile>>,
+    /// Чьи страницы попали в последнюю фиксацию (`fs::take_fresh`).
+    shares: Vec<(Arc<fs::DataOwner>, u64)>,
+    /// В хранилище — часть изменений программ: без остальных не фиксировать.
+    torn: bool,
+    /// Списку изменённых имён верить нельзя: сверить все.
+    lost: bool,
+    /// Узлов над изменёнными страницами, с которыми пора делать контрольную
+    /// точку.
+    leaves: usize,
+}
+
+impl State {
+    /// Лежит ли файл `m` в хранилище под номером `id`.
+    fn holds(&self, id: Option<u32>, m: &Arc<MemFile>) -> bool {
+        id.and_then(|id| self.files.get(&id))
+            .is_some_and(|f| Arc::ptr_eq(f, m))
+    }
+}
+
+fn mib(blocks: u64) -> u64 {
+    (blocks * BLOCK as u64) >> 20
+}
+
+/// Служебные файлы ядра на томе (правила доступа во время работы,
+/// `rules.rs`): имена `.wsos/…`. Программам они не видны; файлы программ
+/// под `/data/.wsos` на диск не попадают.
+const KERNEL_DIR: &str = ".wsos/";
+
+/// Служебные файлы ядра: имя (без `.wsos/`) и содержимое.
+static KERNEL_FILES: IrqMutex<Vec<(String, Arc<MemFile>)>> =
+    IrqMutex::new("volume kernel files", Vec::new());
+
+/// Есть ли том: служебные файлы переживут перезагрузку.
+pub fn mounted() -> bool {
+    MOUNTED.load(Ordering::Acquire)
+}
+
+/// Сам служебный файл ядра: для тех, кто пишет в него на месте
+/// (`logfile.rs`). Загрузка архива может его заменить: не хранить.
+pub fn kernel_handle(name: &str) -> Option<Arc<MemFile>> {
+    let files = KERNEL_FILES.lock();
+    files
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, m)| m.clone())
+}
+
+/// Содержимое служебного файла без проверки подписи: `Some(None)` — не
+/// прочёлся с диска.
+pub fn kernel_raw(name: &str) -> Option<Option<Vec<u8>>> {
+    let m = kernel_handle(name)?;
+    let mut out = alloc::vec![0u8; m.len() as usize];
+    let n = m.read_at(0, &mut out);
+    out.truncate(n);
+    Some((!m.damaged()).then_some(out))
+}
+
+/// Ставит служебный файл в память: на диск он попадёт с ближайшей фиксацией
+/// и вместе со всеми, что записаны до неё. Для загрузки, пока других
+/// писателей нет.
+pub fn place_kernel_file(name: &str, data: &[u8]) -> Result<(), i64> {
+    let new = MemFile::new(data)?;
+    let mut files = KERNEL_FILES.lock();
+    files.retain(|(n, _)| n != name);
+    files.push((String::from(name), new));
+    Ok(())
+}
+
+/// Файлы без подписи: журнал дописывается на месте, и ядро из него ничего не
+/// берёт; копии ключа хранилища — то, без чего подпись не проверить.
+fn unsigned(name: &str) -> bool {
+    name == crate::logfile::NAME || name == crate::vaultkey::FILE
+}
+
+/// Служебный файл ядра с тома. Без верной подписи ([`Seal`]) — как
+/// отсутствующий: `status` и лог о нём скажут.
+pub fn kernel_file(name: &str) -> Option<Vec<u8>> {
+    let raw = kernel_raw(name)?;
+    let damaged = raw.is_none();
+    let mut out = raw.unwrap_or_default();
+    let seal = if damaged {
+        Seal::Unread
+    } else {
+        unseal(name, &mut out)
+    };
+    match seal {
+        Seal::NoKey if crate::vaultkey::locked() => crate::vaultkey::unverified(name, out),
+        Seal::Valid | Seal::NoKey => Some(out),
+        why => {
+            let mut refused = REFUSED.lock();
+            if !refused.iter().any(|n| n == name) {
+                refused.push(String::from(name));
+                log!(
+                    "volume",
+                    "WARNING: {KERNEL_DIR}{name} is ignored: {}",
+                    match why {
+                        Seal::Unread => "its blocks on the disk are damaged",
+                        Seal::Missing => "it is not signed with vault/key",
+                        _ => "its signature does not match (another vault/key or a change past the kernel)",
+                    }
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Служебные файлы, которые ядро не приняло.
+static REFUSED: IrqMutex<Vec<String>> = IrqMutex::new("refused kernel files", Vec::new());
+
+pub fn refused() -> Vec<String> {
+    REFUSED.lock().clone()
+}
+
+/// Файлы, чьё содержимое не прочлось при монтировании: номер, имя и сам файл,
+/// пока он есть.
+type Damaged = (u32, String, alloc::sync::Weak<MemFile>);
+static DAMAGED: IrqMutex<Vec<Damaged>> = IrqMutex::new("damaged files", Vec::new());
+/// Столько ошибок чтения (не сумм) подряд за загрузку тома — не порча
+/// файла, а неисправный диск.
+const MAX_READ_ERRORS: u32 = 8;
+
+/// Файлы тома, которые всё ещё испорчены: не удалены и не начаты заново.
+pub fn damaged() -> Vec<String> {
+    let list = DAMAGED.lock();
+    let still = |m: &alloc::sync::Weak<MemFile>| m.upgrade().is_some_and(|m| m.damaged());
+    list.iter()
+        .filter(|(_, _, m)| still(m))
+        .map(|(_, path, _)| path.clone())
+        .collect()
+}
+
+/// Был ли файл с номером `id` испорчен при монтировании.
+fn was_damaged(id: u32) -> bool {
+    DAMAGED.lock().iter().any(|(d, _, _)| *d == id)
+}
+
+/// Подпись служебного файла в его конце: метка и HMAC-SHA256 имени и
+/// содержимого ключом от секрета `vault/key`. Суммы тома говорят о
+/// целости, а не о том, кто писал: без подписи строка `add ssh-ed25519 …`,
+/// дописанная в `.wsos/keys` на диске, давала вход администратора (аудит 21
+/// декабря 2026, У-2). Старую подписанную версию (снимок диска) подпись не
+/// отличает. Без `vault/key` подписывать нечем: файлы — как есть; если ключ
+/// заперт — только запреты из них (`vaultkey::unverified`).
+const SEAL: &[u8; 8] = b"\nWSOSig1";
+const SEAL_LEN: usize = SEAL.len() + 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seal {
+    Valid,
+    /// Ключа нет: проверить нечем.
+    NoKey,
+    Missing,
+    Wrong,
+    /// Файл не прочёлся с диска.
+    Unread,
+}
+
+fn seal_key() -> Option<wsos_vault::Zeroizing<[u8; 32]>> {
+    let master = crate::vaultkey::master()?;
+    Some(wsos_vault::Zeroizing::new(crate::audit::hmac(
+        &master,
+        &[b"wsos-volume-file-seal"],
+    )))
+}
+
+/// Снимает подпись с `data` и проверяет её.
+fn unseal(name: &str, data: &mut Vec<u8>) -> Seal {
+    let at = data
+        .len()
+        .checked_sub(SEAL_LEN)
+        .filter(|&at| data[at..].starts_with(SEAL));
+    let tag = at.map(|at| {
+        let tag = data.split_off(at + SEAL.len());
+        data.truncate(at);
+        tag
+    });
+    let Some(key) = seal_key() else {
+        return Seal::NoKey;
+    };
+    let Some(tag) = tag else {
+        return Seal::Missing;
+    };
+    let want = crate::audit::hmac(&key, &[name.as_bytes(), b"\0", data]);
+    // Время сравнения не зависит от места расхождения.
+    let diff = want.iter().zip(&tag).fold(0, |d, (a, b)| d | (a ^ b));
+    if diff == 0 { Seal::Valid } else { Seal::Wrong }
+}
+
+fn seal(name: &str, data: &mut Vec<u8>) {
+    if let Some(key) = seal_key() {
+        let tag = crate::audit::hmac(&key, &[name.as_bytes(), b"\0", data]);
+        data.extend_from_slice(SEAL);
+        data.extend_from_slice(&tag);
+    }
+}
+
+/// Записи служебных файлов — по одной: каждая видит результат предыдущей.
+static KERNEL_WRITES: crate::sync::AsyncLock = crate::sync::AsyncLock::new("volume kernel writes");
+
+/// Записывает служебный файл ядра и фиксирует том (возврат — после записи
+/// на диск). Без тома — `Err(-ENODEV)`.
+///
+/// Содержимое строит `render` уже после очереди записей: две команды
+/// консоли подряд не запишут на диск старое состояние поверх нового.
+/// Замена атомарна: новая версия собирается целиком в новом `MemFile` и
+/// подставляется вместо старой одним действием; фиксация видит либо
+/// прежнюю, либо новую. Если фиксация не удалась, в памяти возвращается
+/// прежняя версия: на диск её не допишет чужая фиксация позже, и
+/// сообщение «не сохранено, до перезагрузки» остаётся правдой.
+pub async fn write_kernel_file(name: &str, render: impl FnOnce() -> Vec<u8>) -> Result<(), i64> {
+    may_write(name)?;
+    let _turn = KERNEL_WRITES.lock().await;
+    replace_kernel_files(alloc::vec![(name, render())]).await
+}
+
+/// То же для нескольких файлов: на диске — либо все прежние, либо все новые.
+pub async fn write_kernel_files(
+    files: &[(&str, &(dyn Fn() -> Vec<u8> + Sync))],
+) -> Result<(), i64> {
+    for (name, _) in files {
+        may_write(name)?;
+    }
+    let _turn = KERNEL_WRITES.lock().await;
+    replace_kernel_files(
+        files
+            .iter()
+            .map(|(name, render)| (*name, render()))
+            .collect(),
+    )
+    .await
+}
+
+/// Ключ хранилища заперт (ENOKEY): подписать файл нечем.
+pub const LOCKED: i64 = -126;
+
+fn may_write(name: &str) -> Result<(), i64> {
+    if !mounted() {
+        return Err(-19); // ENODEV
+    }
+    // Счётчик загрузок нужен и запертой машине: он не даёт программе, от
+    // которой падает ядро, перезагружать её без конца.
+    if crate::vaultkey::locked() && !unsigned(name) && name != crate::boot::FILE {
+        return Err(LOCKED);
+    }
+    Ok(())
+}
+
+/// Начинает служебные файлы заново под новым ключом хранилища: остаются
+/// журнал и `kept`, `copies` — копии ключа. Одной фиксацией; не вышло — всё
+/// прежнее.
+pub async fn restart_kernel_files(
+    kept: Vec<(&str, Vec<u8>)>,
+    copies: Option<Vec<u8>>,
+) -> Result<(), i64> {
+    let _turn = KERNEL_WRITES.lock().await;
+    let mut new = Vec::new();
+    for (name, mut data) in kept {
+        seal(name, &mut data);
+        new.push((String::from(name), MemFile::new(&data).map_err(|_| -12)?));
+    }
+    if let Some(copies) = copies {
+        let file = MemFile::new(&copies).map_err(|_| -12)?;
+        new.push((String::from(crate::vaultkey::FILE), file));
+    }
+    let old = {
+        let mut files = KERNEL_FILES.lock();
+        let log = files.iter().find(|(n, _)| n == crate::logfile::NAME);
+        new.extend(log.cloned());
+        core::mem::replace(&mut *files, new)
+    };
+    let r = sync().await;
+    if r.is_err() {
+        *KERNEL_FILES.lock() = old;
+    } else {
+        REFUSED.lock().clear();
+    }
+    r
+}
+
+/// Подставляет новые версии под одним замком и фиксирует том. Зовётся под
+/// очередью [`KERNEL_WRITES`].
+async fn replace_kernel_files(mut data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
+    let mut new = Vec::with_capacity(data.len());
+    for (name, data) in &mut data {
+        if !unsigned(name) {
+            seal(name, data);
+        }
+        new.push((*name, MemFile::new(data).map_err(|_| -12)?));
+    }
+    let old: Vec<Option<Arc<MemFile>>> = {
+        let mut files = KERNEL_FILES.lock();
+        new.iter()
+            .map(
+                |(name, new)| match files.iter_mut().find(|(n, _)| n == name) {
+                    Some((_, m)) => Some(core::mem::replace(m, new.clone())),
+                    None => {
+                        files.push((String::from(*name), new.clone()));
+                        None
+                    }
+                },
+            )
+            .collect()
+    };
+    let r = sync().await;
+    if r.is_ok() {
+        REFUSED
+            .lock()
+            .retain(|n| !new.iter().any(|(name, _)| n == name));
+    } else {
+        let mut files = KERNEL_FILES.lock();
+        for ((name, new), old) in new.iter().zip(old) {
+            let Some(i) = files
+                .iter()
+                .position(|(n, m)| n == name && Arc::ptr_eq(m, new))
+            else {
+                continue;
+            };
+            match old {
+                Some(old) => files[i].1 = old,
+                None => {
+                    files.remove(i);
+                }
+            }
+        }
+    }
+    r
+}
+
+/// Том смонтирован (иначе `sync` — сразу `Ok`).
+static MOUNTED: AtomicBool = AtomicBool::new(false);
+/// Поколение (номер фиксации) тома: сколько фиксаций прошло после снимка
+/// (`migrate.rs`).
+static GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Номер последней фиксации тома.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Учёт фиксаций: номера по порядку.
+struct Ctl {
+    /// Нужна фиксация с номером не меньше этого.
+    wanted: u64,
+    /// Номер последней начатой.
+    started: u64,
+    /// Номер последней завершённой.
+    finished: u64,
+    /// Номер последней удачной.
+    ok: u64,
+    /// Код ошибки последней неудачной.
+    error: i64,
+    /// Ждущие `sync`.
+    waiters: Vec<Waker>,
+    /// Задача фиксаций, ждущая запроса.
+    committer: Option<Waker>,
+}
+
+/// Когда диск тома начал отказывать (время с загрузки, мкс); 0 — фиксации идут.
+static FAILING_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Сколько секунд том не сохраняет данные из-за ошибок диска. `None` — всё
+/// в порядке.
+pub fn failing_s() -> Option<u64> {
+    match FAILING_SINCE.load(Ordering::Relaxed) {
+        0 => None,
+        since => Some(crate::time::uptime_us().saturating_sub(since) / 1_000_000),
+    }
+}
+
+static CTL: IrqMutex<Ctl> = IrqMutex::new(
+    "volume commits",
+    Ctl {
+        wanted: 0,
+        started: 0,
+        finished: 0,
+        ok: 0,
+        error: 0,
+        waiters: Vec::new(),
+        committer: None,
+    },
+);
+
+/// Работа для задачи фиксаций: диск тома трогает только она.
+pub enum Request {
+    /// Сверить все блоки с печатями; испорченные на одной половине зеркала —
+    /// исправить.
+    Scrub,
+    /// Вернуть отставшую половину зеркала, даже если она ушла вперёд одна.
+    Replace,
+    /// То же при загрузке: только если она просто отстала.
+    Join,
+    Accept,
+    /// Занять место, на которое вырос диск.
+    Grow,
+    /// Порция очистки свободных блоков; `start` — начать её заново.
+    Trim {
+        start: bool,
+    },
+    /// Закрепить зафиксированное состояние под именем.
+    Snapshot(String),
+    Drop(String),
+    /// Каталог снимка.
+    Open(String),
+    /// Страницы файла в снимке.
+    Pages {
+        view: Arc<Contents>,
+        id: u32,
+        first: u32,
+        count: u32,
+    },
+    Snapshots,
+}
+
+pub enum Reply {
+    Repaired(u64),
+    Done,
+    /// Блоков в томе было и стало.
+    Grown(u64, u64),
+    /// О скольких блоках сказано диску этой порцией; 0 — обо всех уже.
+    Trimmed(u64),
+    Opened(Arc<Contents>),
+    /// `None` — нули.
+    Pages(Vec<Option<Box<Block>>>),
+    Snapshots(Vec<SnapshotInfo>),
+}
+
+pub struct SnapshotInfo {
+    pub name: String,
+    pub created: u64,
+    pub generation: u64,
+    /// Занято на томе, когда снимок сделан, блоков.
+    pub blocks: u64,
+}
+
+type Answer = IrqMutex<(Option<Result<Reply, Error>>, Option<Waker>)>;
+static REQUESTS: IrqMutex<VecDeque<(Request, Option<Arc<Answer>>)>> =
+    IrqMutex::new("volume requests", VecDeque::new());
+
+pub fn mirror_status() -> String {
+    disks::status()
+}
+
+fn post(request: Request, answer: Option<Arc<Answer>>) {
+    REQUESTS.lock().push_back((request, answer));
+    let waiter = CTL.lock().committer.take();
+    if let Some(waiter) = waiter {
+        waiter.wake();
+    }
+}
+
+/// Выполняет запрос к тому в задаче фиксаций и ждёт ответа.
+pub async fn ask(request: Request) -> Result<Reply, Error> {
+    if !mounted() {
+        return Err(Error::Invalid("no mounted data volume"));
+    }
+    let answer = Arc::new(IrqMutex::new("volume answer", (None, None)));
+    post(request, Some(answer.clone()));
+    poll_fn(|cx| {
+        let mut state = answer.lock();
+        if let Some(result) = state.0.take() {
+            return Poll::Ready(result);
+        }
+        state.1 = Some(cx.waker().clone());
+        Poll::Pending
+    })
+    .await
+}
+
+/// Команды обслуживания зеркала (`volume …` в консоли).
+pub async fn mirror_maintenance(request: Request) -> String {
+    match ask(request).await {
+        Ok(Reply::Repaired(n)) => alloc::format!("volume scrub completed, repaired {n} blocks\n"),
+        Ok(_) => mirror_status(),
+        Err(error) => alloc::format!("volume maintenance failed: {error:?}\n"),
+    }
+}
+
+/// `volume grow` в консоли.
+pub async fn grow_command() -> Result<String, String> {
+    match ask(Request::Grow).await {
+        Ok(Reply::Grown(before, now)) if now > before => Ok(alloc::format!(
+            "volume grown from {} to {} MiB\n",
+            mib(before),
+            mib(now)
+        )),
+        Ok(Reply::Grown(now, _)) => Ok(alloc::format!(
+            "the disk has no new space: the volume has {} MiB\n",
+            mib(now)
+        )),
+        Ok(_) => Err(String::from("unexpected reply")),
+        Err(error) => Err(alloc::format!("volume grow failed: {error:?}")),
+    }
+}
+
+/// `volume trim` в консоли: порциями, между ними — пауза для фиксаций, не
+/// короче самой порции (до 1 с). Оборвался вход — очистка остановилась.
+pub async fn trim_command() -> Result<String, String> {
+    let mut total = 0;
+    let mut start = true;
+    loop {
+        let began = crate::time::uptime_us();
+        match ask(Request::Trim { start }).await {
+            Ok(Reply::Trimmed(0)) => break,
+            Ok(Reply::Trimmed(blocks)) => total += blocks,
+            Ok(_) => return Err(String::from("unexpected reply")),
+            Err(Error::Invalid(why)) => return Err(alloc::format!("volume trim failed: {why}")),
+            Err(error) => return Err(alloc::format!("volume trim failed: {error:?}")),
+        }
+        start = false;
+        let busy_ms = (crate::time::uptime_us() - began) / 1000;
+        crate::timer::sleep_ms(busy_ms.clamp(1, 1000)).await;
+    }
+    Ok(alloc::format!(
+        "the disk was told about {} MiB of free space\n",
+        mib(total)
+    ))
+}
+
+fn errno(e: Error) -> i64 {
+    match e {
+        Error::NoSpace => -28,  // ENOSPC
+        Error::NoMemory => -12, // ENOMEM
+        _ => -5,                // EIO
+    }
+}
+
+/// Монтирует том (манифест с `volume = true`).
+pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
+    let (name, disks, mut store) = if secondary.is_some() && nvme.is_some() {
+        match Disks::open_pair(nvme, secondary) {
+            Ok((disks, store)) => (String::from("NVMe /data mirror"), disks, store),
+            Err(error) => {
+                log!(
+                    "volume",
+                    "cannot open NVMe mirror: {error:?}; /data is in memory only"
+                );
+                return;
+            }
+        }
+    } else {
+        let Some((name, disk, store)) = select_single(nvme) else {
+            return;
+        };
+        (name, Disks::One(disk), store)
+    };
+    if store.rolled_back() {
+        crate::metrics::VOL_ROLLED_BACK.set(1);
+        log!(
+            "volume",
+            "ERROR: {name}: the newest state is damaged, the previous one is mounted: the last commit is lost"
+        );
+    }
+    let leaves = (crate::memory::heap_size() as usize / 128 / BLOCK).clamp(64, 1024);
+    store.set_node_cache(8 * leaves);
+    let mut st = State {
+        store: Box::new(store),
+        disks,
+        files: BTreeMap::new(),
+        shares: Vec::new(),
+        torn: false,
+        lost: false,
+        leaves,
+    };
+    match load(&mut st) {
+        Ok((names, bytes)) => {
+            let (blocks, used) = st.store.capacity();
+            crate::metrics::VOL_BLOCKS.set(blocks);
+            crate::metrics::VOL_USED_BLOCKS.set(used);
+            log!(
+                "volume",
+                "{name}: generation {}, {names} names, {} KiB of files, {} of {} MiB used, mounted on {MOUNT}",
+                st.store.generation(),
+                bytes / 1024,
+                mib(used),
+                mib(blocks)
+            );
+            crate::crash::attach(&mut st.disks.device());
+            if let Disks::One(disk) = &st.disks {
+                blk::activate(disk.clone());
+            }
+            GENERATION.store(st.store.generation(), Ordering::Release);
+            MOUNTED.store(true, Ordering::Release);
+            crate::executor::spawn(committer(st));
+            crate::logfile::start(blocks * BLOCK as u64);
+        }
+        Err(e) => log!("volume", "{name}: cannot load into memory: {e}"),
+    }
+}
+
+fn select_single(nvme: crate::nvme::Selection) -> Option<(String, blk::Device, Store)> {
+    // Диск NVMe для /data не попадает в список дисков для выпусков
+    // и автоматической разметки. При ошибке выбора /data остаётся в памяти.
+    let (candidates, allow_format) = match nvme {
+        Some(Ok((disk, format))) => (
+            alloc::vec![blk::Found {
+                name: alloc::string::String::from("NVMe /data"),
+                disk: blk::Device::Nvme(disk),
+            }],
+            format,
+        ),
+        Some(Err(e)) => {
+            log!("volume", "NVMe /data: {e}; /data is in memory only");
+            return None;
+        }
+        None => (blk::disks(), true),
+    };
+    let mut chosen = None;
+    let mut blank = None;
+    // Диск, на котором, может быть, и лежит том.
+    let mut broken: Option<String> = None;
+    let shared = nvme_given(&candidates);
+    let mut rest = Vec::new();
+    for found in candidates {
+        let (name, mut disk) = (found.name, found.disk);
+        if chosen.is_some() {
+            rest.push(blk::Found { name, disk });
+            continue;
+        }
+        match Store::probe(&mut disk) {
+            Ok(probe) if disks::ours(&probe) => match Store::mount(&mut disk, guard) {
+                Ok(Some(store)) => {
+                    chosen = Some((name, disk, store));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log!("volume", "{name}: damaged volume ({e:?}): left alone");
+                    broken = Some(name.clone());
+                }
+            },
+            Ok(Probe::Damaged) => {
+                log!("volume", "{name}: all superblocks are damaged: left alone");
+                broken = Some(name.clone());
+            }
+            Ok(Probe::Blank) if !allow_format => {
+                log!("volume", "{name}: blank disk and format not enabled");
+            }
+            Ok(Probe::Blank) if blank.is_none() => {
+                blank = Some((name, disk));
+                continue;
+            }
+            // Хранилище `/db`.
+            Ok(Probe::Blank | Probe::Store { .. }) => {}
+            Ok(Probe::Unfinished { .. }) => {
+                log!("volume", "{name}: an unfinished mirror copy: left alone");
+            }
+            Ok(Probe::Other) if storage::marked(&mut disk, b"WSOSVOL1") => {
+                log!(
+                    "volume",
+                    "WARNING: {name}: the volume format before 2026-12-21 is not supported: export it with the previous release, wipe the disk, import"
+                );
+                broken = Some(name.clone());
+            }
+            Ok(Probe::Other) => log!("volume", "{name}: not a WS-OS volume: left alone"),
+            Err(Error::Invalid(_)) => log!(
+                "volume",
+                "{name}: {} MiB is too small for a volume, {} MiB needed: left alone",
+                mib(wsos_store::Disk::blocks(&disk)),
+                mib(MIN_BLOCKS)
+            ),
+            Err(e) => {
+                log!("volume", "{name}: cannot read ({e:?}): left alone");
+                broken = Some(name.clone());
+            }
+        }
+        rest.push(blk::Found { name, disk });
+    }
+    if chosen.is_none() {
+        blank = spared("volume", blank, broken.as_deref());
+    }
+    // Остальные диски — хранилищу `/files`.
+    if shared {
+        if chosen.is_some()
+            && let Some((name, disk)) = blank.take()
+        {
+            rest.push(blk::Found { name, disk });
+        }
+        blk::give_back(rest);
+    }
+    match (chosen, blank) {
+        (Some(c), _) => Some(c),
+        (None, Some((name, mut disk))) => {
+            match Store::format_as(&mut disk, Box::new(Sum), storage::DATA) {
+                Ok(store) => {
+                    log!("volume", "{name}: blank disk formatted");
+                    Some((name, disk, store))
+                }
+                Err(e) => {
+                    log!("volume", "{name}: format failed: {e:?}");
+                    None
+                }
+            }
+        }
+        (None, None) => {
+            log!(
+                "volume",
+                "volume = true, but there is no WS-OS volume and no blank disk: {MOUNT} is in memory only"
+            );
+            None
+        }
+    }
+}
+
+/// Пустой диск — под разметку, если рядом нет диска `broken`, который
+/// может быть нашим: иначе машина молча начала бы с пустого хранилища, а
+/// данные лежали бы рядом (аудит 21 декабря 2026, Х-2). Такой пустой диск не
+/// достаётся и остальным хранилищам.
+pub fn spared<T: DiskName>(
+    subsystem: &'static str,
+    blank: Option<T>,
+    broken: Option<&str>,
+) -> Option<T> {
+    let Some(broken) = broken else { return blank };
+    if let Some(disk) = blank {
+        log!(
+            subsystem,
+            "ERROR: {}: blank, but not formatted: the data may be on {broken}, which is not usable. Repair it, or detach or wipe it to start with an empty disk",
+            disk.name()
+        );
+    }
+    None
+}
+
+pub trait DiskName {
+    fn name(&self) -> &str;
+}
+
+impl DiskName for (String, blk::Device) {
+    fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+impl DiskName for blk::Found {
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Диски из общего списка, а не назначенный NVMe.
+fn nvme_given(candidates: &[blk::Found]) -> bool {
+    !candidates
+        .iter()
+        .any(|f| matches!(f.disk, blk::Device::Nvme(_)))
+}
+
+/// Файлы тома — в дерево под `/data`. Возвращает число имён и объём файлов.
+fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
+    const NO_MEMORY: &str = "out of memory for files";
+    let mut names = names::walk(&st.store).map_err(|_| NO_MEMORY)?;
+    // Родитель раньше детей: путь каталога — префикс путей в нём.
+    names.sort();
+    let mut links: BTreeMap<u32, String> = BTreeMap::new();
+    let mut bytes = 0;
+    let started = crate::time::uptime_us();
+    let mut next_report = 64u64 << 20;
+    let mut read_errors = 0;
+    for (path, id) in &names {
+        let r = st.store.row(*id).map_err(|_| "damaged catalogue")?;
+        if r.kind == Kind::Dir || st.files.contains_key(id) {
+            continue;
+        }
+        let m = MemFile::new(&[]).map_err(|_| NO_MEMORY)?;
+        // Длину ссылки с диска проверить до выделения памяти под неё.
+        let long = r.kind == Kind::Link && r.len > MAX_PATH as u64;
+        let put = |page: u64, data: &Block| {
+            let at = page * BLOCK as u64;
+            let n = (r.len - at).min(BLOCK as u64) as usize;
+            match m.write_at(Some(at), &data[..n]) {
+                Ok(end) if end == at + n as u64 => Ok(()),
+                _ => Err(Error::NoMemory),
+            }
+        };
+        let read = if long {
+            Err(Error::Corrupt("link length"))
+        } else {
+            upkeep::load(&mut st.store, &mut st.disks, *id, put)
+        };
+        let mut broken = match read {
+            Ok(()) => None,
+            Err(Error::NoMemory) => return Err(NO_MEMORY),
+            Err(Error::Corrupt(why)) => Some(why),
+            Err(_) => {
+                read_errors += 1;
+                if read_errors > MAX_READ_ERRORS {
+                    return Err("read error");
+                }
+                Some("read error")
+            }
+        };
+        if r.kind == Kind::Link {
+            let mut text = alloc::vec![0; if broken.is_none() { r.len as usize } else { 0 }];
+            m.read_at(0, &mut text);
+            let text = String::from_utf8(text).unwrap_or_else(|_| {
+                broken = Some("not UTF-8");
+                String::new()
+            });
+            if let Some(why) = broken {
+                log!("volume", "ERROR: link {}: {why}: it leads nowhere", path.escape_debug());
+            }
+            // Имя остаётся: прочесть по нему нечего, удалить можно.
+            links.insert(*id, if broken.is_some() { String::from("(damaged)") } else { text });
+            continue;
+        }
+        m.truncate(r.len).map_err(|_| NO_MEMORY)?;
+        if let Some(why) = broken {
+            log!(
+                "volume",
+                "ERROR: file {}: {why}: it answers EIO until it is deleted or written anew; the rest of the volume is mounted",
+                path.escape_debug()
+            );
+            m.set_damaged();
+            crate::metrics::VOL_DAMAGED_FILES.inc();
+            DAMAGED
+                .lock()
+                .push((*id, path.clone(), Arc::downgrade(&m)));
+        }
+        // С диска — не изменения.
+        m.freeze(false);
+        m.thaw(true);
+        m.set_times(upkeep::times(&r));
+        bytes += r.len;
+        if bytes >= next_report {
+            next_report = bytes + (64 << 20);
+            log!(
+                "volume",
+                "loading: {} MiB in {} ms",
+                bytes >> 20,
+                (crate::time::uptime_us() - started) / 1000
+            );
+        }
+        st.files.insert(*id, m);
+    }
+    // Служебные файлы ставятся только после всех имён: том, загрузка
+    // которого оборвалась, не должен успеть подменить ключи и правила
+    // (аудит 2026-12-14, п. 2.6); имена программ при отказе убираются.
+    let mut kernel_files: Vec<(String, Arc<MemFile>)> = Vec::new();
+    let areas = Areas::of_manifest();
+    let mut said = Vec::new();
+    fs::with(crate::apps::live(), |t| -> Result<(), &'static str> {
+        let _ = t.remove(MOUNT, true);
+        let fresh = |t: &mut fs::Tree| {
+            if t.lookup("/", MOUNT, false).is_err() {
+                t.insert(String::from(MOUNT), TreeKind::Dir, 0o40755)
+                    .map_err(|_| "cannot create /data")?;
+            }
+            Ok(())
+        };
+        fresh(t)?;
+        // Имена тома — сверх запаса узлов программ (аудит 2026-12-14, п. 2.6).
+        t.grow_node_limit(names.len());
+        let r = (|| {
+            let mut times = Vec::new();
+            for (path, id) in &names {
+                let row = st.store.row(*id).map_err(|_| "damaged catalogue")?;
+                // Служебные файлы ядра — не в дереве программ.
+                if let Some(rest) = path.strip_prefix(KERNEL_DIR) {
+                    if let Some(m) = st.files.get(id) {
+                        kernel_files.push((String::from(rest), m.clone()));
+                    }
+                    continue;
+                }
+                if path == KERNEL_DIR.trim_end_matches('/') {
+                    continue;
+                }
+                let full = alloc::format!("{MOUNT}/{path}");
+                let kind = match st.files.get(id) {
+                    Some(m) => TreeKind::Mem(m.clone()),
+                    None => {
+                        times.push((full.clone(), upkeep::times(&row)));
+                        match links.get(id) {
+                            Some(to) => TreeKind::Symlink(to.clone()),
+                            None => TreeKind::Dir,
+                        }
+                    }
+                };
+                t.insert(full, kind, row.mode)
+                    .map_err(|_| "cannot insert a name")?;
+            }
+            // После всех имён: вставка меняет метки каталога над ней.
+            for (path, times) in times {
+                t.set_times(&path, times);
+            }
+            // Номер — после содержимого: прочитанное с диска не изменения.
+            for (id, m) in &st.files {
+                if !m.set_id(*id) {
+                    return Err(NO_MEMORY);
+                }
+            }
+            Ok(())
+        })();
+        if r.is_err() {
+            let _ = t.remove(MOUNT, true);
+            fresh(t)?;
+            return r;
+        }
+        // Дальше дерево помнит, какие имена менялись.
+        t.watch(MOUNT);
+        said = areas.lay_out(t);
+        r
+    })
+    .map_err(|_| "no root tree")??;
+    Areas::report(said);
+    fs::adopt_areas(crate::apps::live());
+    KERNEL_FILES.lock().append(&mut kernel_files);
+    Ok((names.len(), bytes))
+}
+
+/// Области программ в `/data` по манифесту (`Process::area`,
+/// `fs::areas`): какие создать и кому отдать файлы тома, записанного до
+/// частных `/data` (тогда все программы видели один общий `/data`).
+pub(crate) struct Areas {
+    all: Vec<String>,
+    /// Хозяин прежнего каталога `acme`: программа с `acme = true`
+    /// (`wsos-acme` хранит там ключ аккаунта).
+    acme: Option<String>,
+    /// Хозяин остальных прежних файлов: первая программа с портом, кроме
+    /// клиента ACME (приложение); без такой — первая программа, без
+    /// программ — первое задание. `None` — процессов нет: том не
+    /// раскладывается (иначе `.apps` пометил бы его разложенным, а файлы
+    /// остались бы в корне).
+    main: Option<String>,
+}
+
+impl Areas {
+    /// Из манифеста; берётся до блокировки дерева.
+    pub(crate) fn of_manifest() -> Self {
+        let Some(m) = crate::apps::get() else {
+            return Self {
+                all: Vec::new(),
+                acme: None,
+                main: None,
+            };
+        };
+        let area = |p: &wsos_manifest::Program| String::from(p.process.area.as_str());
+        let service =
+            |p: &&wsos_manifest::Program| !p.acme && !p.tls && !p.notify && p.control.is_none();
+        let main = m
+            .programs
+            .iter()
+            .filter(service)
+            .find(|p| p.port.is_some())
+            .or_else(|| m.programs.iter().find(service))
+            .or(m.programs.first())
+            .map(area);
+        let all: Vec<String> = m.areas().into_iter().map(String::from).collect();
+        let main = main.or_else(|| all.first().cloned());
+        Self {
+            all,
+            acme: m.programs.iter().find(|p| p.acme).map(area),
+            main,
+        }
+    }
+
+    /// Раскладывает `/data` дерева `t` (взгляд ядра, без подмен): том без
+    /// `/data/.apps` записан до частных `/data` — его имена верхнего уровня
+    /// переносятся в область хозяина ([`Areas::acme`], [`Areas::main`]);
+    /// затем создаются недостающие области манифеста. Возвращает строки
+    /// для лога (пишутся после блокировки дерева): без области программа не
+    /// запустится (`apps::start`), данные не теряются.
+    #[must_use]
+    pub(crate) fn lay_out(&self, t: &mut fs::Tree) -> Vec<String> {
+        let mut said = Vec::new();
+        let top = alloc::format!("{MOUNT}/{}", fs::AREAS);
+        let mkdir = |t: &mut fs::Tree, path: &str, mode: u32| {
+            if t.lookup("/", path, false).is_err() {
+                let _ = t.insert(String::from(path), TreeKind::Dir, fs::S_IFDIR | mode);
+            }
+        };
+        let legacy = self.main.is_some()
+            && t.lookup("/", MOUNT, false).is_ok()
+            && t.lookup("/", &top, false).is_err();
+        if legacy {
+            let old: Vec<String> = t.list(MOUNT).into_iter().map(|(name, _)| name).collect();
+            if !old.is_empty() {
+                mkdir(t, &top, 0o700);
+            }
+            for name in old {
+                let owner = match (&self.acme, name.as_str()) {
+                    (Some(a), "acme") => Some(a),
+                    _ => self.main.as_ref(),
+                };
+                let Some(owner) = owner else {
+                    said.push(alloc::format!(
+                        "WARNING: {MOUNT}/{name}: no program to own it, left as is"
+                    ));
+                    continue;
+                };
+                let dir = alloc::format!("{top}/{owner}");
+                mkdir(t, &dir, 0o755);
+                let (from, to) = (
+                    alloc::format!("{MOUNT}/{name}"),
+                    alloc::format!("{dir}/{name}"),
+                );
+                said.push(match t.rename(&from, &to, true) {
+                    Ok(()) => {
+                        alloc::format!("{from} moved to {to}: each program has its own {MOUNT}")
+                    }
+                    Err(e) => alloc::format!("WARNING: {from} not moved to {to} (error {e})"),
+                });
+            }
+        }
+        if t.lookup("/", MOUNT, false).is_ok() && !self.all.is_empty() {
+            mkdir(t, &top, 0o700);
+            for a in &self.all {
+                mkdir(t, &alloc::format!("{top}/{a}"), 0o755);
+            }
+        }
+        said
+    }
+
+    /// Строки [`Areas::lay_out`] — в лог.
+    pub(crate) fn report(said: Vec<String>) {
+        for line in said {
+            log!("volume", "{line}");
+        }
+    }
+}
+
+/// Фиксирует изменения тома; `Ok` — они на диске. Без тома — `Ok`.
+/// Ждёт первой фиксации, начатой после вызова.
+pub async fn sync() -> Result<(), i64> {
+    if !MOUNTED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let need = request();
+    poll_fn(|cx| {
+        let mut c = CTL.lock();
+        if c.finished >= need {
+            // Удачная фиксация с номером не меньше нужного покрывает вызов.
+            return Poll::Ready(if c.ok >= need { Ok(()) } else { Err(c.error) });
+        }
+        if !c.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+            c.waiters.push(cx.waker().clone());
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Порция несохранённого в общей фиксации, по скорости диска.
+static PACE: IrqMutex<Pace> = IrqMutex::new("volume pace", Pace::new());
+
+/// Сколько области можно записать сейчас, пока фиксации ждут соседи: остаток
+/// порции, не меньше страницы; `None` — не делится.
+pub fn write_step(owner: &fs::DataOwner) -> Option<u64> {
+    (mounted() && owner.neighbours().1).then(|| {
+        let step = PACE.lock().step(true);
+        step.saturating_sub(owner.fresh()).max(BLOCK as u64)
+    })
+}
+
+/// Накопила ли область порцию; `Some(ждут ли фиксации соседи)` — накопила.
+fn over_step(owner: &fs::DataOwner) -> Option<bool> {
+    let (any, waiting) = owner.neighbours();
+    (any && owner.fresh() >= PACE.lock().step(waiting)).then_some(waiting)
+}
+
+/// Придётся ли записи в файл области ждать ([`admit`]).
+pub fn must_wait(owner: &fs::DataOwner) -> bool {
+    mounted() && over_step(owner).is_some()
+}
+
+/// Перед записью в файл области. Несохранённого у области набралось на
+/// порцию — сначала оно уходит на диск: фиксация общая, и `fsync` соседа
+/// ждал бы записи всего накопленного. Пока соседи фиксации ждут, порции ещё
+/// и оплачиваются временем. После ожидания — проверка снова: порцию мог
+/// занять другой поток программы, и сотня потоков не пишет сотню порций.
+/// Каждая фиксация счёт несохранённого обнуляет, а на ошибке ожидание
+/// кончается: запись продвигается. Единственной области ограничений нет.
+pub async fn admit(owner: &fs::DataOwner) {
+    if !mounted() {
+        return;
+    }
+    let mut held = false;
+    loop {
+        let Some(waiting) = over_step(owner) else {
+            return;
+        };
+        if !core::mem::replace(&mut held, true) {
+            crate::metrics::VOL_WRITES_HELD.inc();
+        }
+        settle_up(owner, waiting).await;
+        // Ошибку диска узнает `fsync` самой программы.
+        if sync().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// `fsync` программы с областью `owner`.
+pub async fn sync_for(owner: &fs::DataOwner) -> Result<(), i64> {
+    if mounted() {
+        owner.note_sync();
+        // Массовая запись не обходит оплату своим `fsync`; короткие
+        // транзакции время диска не тратят и не ждут.
+        if owner.fresh() > pace::SMALL {
+            settle_up(owner, owner.neighbours().1).await;
+        }
+    }
+    sync().await
+}
+
+async fn settle_up(owner: &fs::DataOwner, waiting: bool) {
+    let us = owner.unpaid_us();
+    if waiting && us != 0 {
+        crate::timer::sleep_ms(us.div_ceil(1000)).await;
+    }
+}
+
+/// Фиксация с данными `shares` заняла `us`: порция — по скорости диска,
+/// время — на счёт тех, чьих данных в ней много.
+fn account(shares: &[(Arc<fs::DataOwner>, u64)], us: u64) {
+    let total: u64 = shares.iter().map(|(_, n)| n).sum();
+    PACE.lock().committed(total * BLOCK as u64, us);
+    for (owner, n) in shares {
+        if n * BLOCK as u64 > pace::SMALL {
+            owner.pay(us * n / total);
+        }
+    }
+}
+
+/// Просит фиксацию, не дожидаясь её (`msync` с `MS_ASYNC`); номер нужной.
+pub fn request() -> u64 {
+    let mut c = CTL.lock();
+    let need = c.started + 1;
+    c.wanted = c.wanted.max(need);
+    if let Some(w) = c.committer.take() {
+        w.wake();
+    }
+    need
+}
+
+/// Начатая работа и кто ждёт её конца.
+type Running = (upkeep::Job, Option<Arc<Answer>>);
+
+fn reply(answer: Option<Arc<Answer>>, result: Result<Reply, Error>) {
+    let Some(answer) = answer else { return };
+    let waiter = {
+        let mut answer = answer.lock();
+        answer.0 = Some(result);
+        answer.1.take()
+    };
+    if let Some(waiter) = waiter {
+        waiter.wake();
+    }
+}
+
+/// Один запрос или порция начатой работы; `false` — делать нечего.
+async fn upkeep_turn(
+    st: &mut State,
+    running: &mut Option<Running>,
+    later: &mut VecDeque<(Request, Option<Arc<Answer>>)>,
+) -> bool {
+    let next = if running.is_none() && !later.is_empty() {
+        later.pop_front()
+    } else {
+        let next = REQUESTS.lock().pop_front();
+        match next {
+            Some(r) if running.is_some() && upkeep::queued(&r.0) => {
+                later.push_back(r);
+                None
+            }
+            next => next,
+        }
+    };
+    if let Some((request, answer)) = next {
+        let quiet = matches!(request, Request::Join);
+        match upkeep::serve(st, request).await {
+            Ok(Err(job)) => *running = Some((job, answer)),
+            Ok(Ok(done)) => reply(answer, Ok(done)),
+            Err(error) => {
+                if quiet {
+                    log!(
+                        "volume",
+                        "initial mirror synchronization deferred: {error:?}"
+                    );
+                }
+                reply(answer, Err(error));
+            }
+        }
+    } else if let Some((mut job, answer)) = running.take() {
+        match upkeep::step(st, &mut job).await {
+            Ok(None) => *running = Some((job, answer)),
+            Ok(Some(done)) => reply(answer, Ok(done)),
+            Err(error) => {
+                if matches!(job, upkeep::Job::Join { .. }) {
+                    log!("volume", "mirror synchronization stopped: {error:?}");
+                }
+                reply(answer, Err(error));
+            }
+        }
+        // Порции не занимают процессор подряд.
+        crate::user::yield_now().await;
+    } else {
+        return false;
+    }
+    commit::settle(st).await;
+    true
+}
+
+/// Задача фиксаций: по запросу или раз в [`COMMIT_PERIOD_MS`].
+async fn committer(mut st: State) {
+    commit::settle(&mut st).await;
+    if st.disks.pair().is_some_and(|p| !p.in_sync()) && !st.disks.held() {
+        post(Request::Join, None);
+    }
+    // Диск вырос, пока машина была выключена.
+    if st.disks.pair().is_none_or(disks::Pair::in_sync)
+        && let Err(error) = upkeep::grow(&mut st).await
+    {
+        log!("volume", "cannot check the disk for new space: {error:?}");
+    }
+    // Выгрузка, которую оборвал сбой, своего снимка не удалила.
+    for snapshot in st.store.snapshots() {
+        if snapshot.name.starts_with(archive::TEMPORARY) {
+            post(Request::Drop(snapshot.name.clone()), None);
+        }
+    }
+    let period_us = COMMIT_PERIOD_MS * 1000;
+    let mut due = crate::time::uptime_us() + period_us;
+    let mut tidied = due;
+    let mut running: Option<Running> = None;
+    let mut later = VecDeque::new();
+    loop {
+        if running.is_none() && later.is_empty() {
+            let wanted = poll_fn(|cx| {
+                let mut c = CTL.lock();
+                if c.wanted > c.started || !REQUESTS.lock().is_empty() {
+                    return Poll::Ready(());
+                }
+                c.committer = Some(cx.waker().clone());
+                Poll::Pending
+            });
+            let left = due.saturating_sub(crate::time::uptime_us()).div_ceil(1000);
+            embassy_futures::select::select(wanted, crate::timer::sleep_ms(left)).await;
+        }
+        let worked = upkeep_turn(&mut st, &mut running, &mut later).await;
+        // Обслуживание не должно фиксировать том на каждой порции.
+        let wanted = {
+            let c = CTL.lock();
+            c.wanted > c.started
+        };
+        if worked && !wanted && crate::time::uptime_us() < due {
+            continue;
+        }
+        due = crate::time::uptime_us() + period_us;
+        let seq = {
+            let mut c = CTL.lock();
+            c.started += 1;
+            c.started
+        };
+        let started = crate::time::uptime_us();
+        let (writes, flushes) = (
+            crate::metrics::VOL_WRITES.get(),
+            crate::metrics::VOL_FLUSHES.get(),
+        );
+        let result = commit::commit(&mut st).await;
+        commit::settle(&mut st).await;
+        let shares = core::mem::take(&mut st.shares);
+        if result.is_err() {
+            fs::restore_fresh(&shares);
+        }
+        if let Ok(true) = result {
+            let us = crate::time::uptime_us() - started;
+            account(&shares, us);
+            crate::metrics::VOL_COMMITS.inc();
+            crate::metrics::VOL_COMMIT_US_MAX.max(us);
+            commit::space(&st.store);
+            if us > 100_000 {
+                log!(
+                    "volume",
+                    "slow commit: {} ms, {} blocks written, {} flushes",
+                    us / 1000,
+                    crate::metrics::VOL_WRITES.get() - writes,
+                    crate::metrics::VOL_FLUSHES.get() - flushes
+                );
+            }
+        }
+        match result {
+            Ok(_) => FAILING_SINCE.store(0, Ordering::Relaxed),
+            Err(Error::Io | Error::Corrupt(_)) => {
+                let _ = FAILING_SINCE.compare_exchange(
+                    0,
+                    started.max(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+            // Нехватка места и памяти — свои причины (`volume-full`).
+            Err(_) => {}
+        }
+        // О запрете записи сказано при монтировании: не повторять каждый период.
+        if let Err(e) = result
+            && !st.disks.held()
+        {
+            let ms = (crate::time::uptime_us() - started) / 1000;
+            log!("volume", "commit failed: {e:?} ({ms} ms)");
+        }
+        let waiters = {
+            let mut c = CTL.lock();
+            c.finished = seq;
+            match result {
+                Ok(_) => c.ok = seq,
+                Err(e) => c.error = errno(e),
+            }
+            core::mem::take(&mut c.waiters)
+        };
+        for w in waiters {
+            w.wake();
+        }
+        // Пока идёт выгрузка или удаление снимка, блоки держат они.
+        let now = crate::time::uptime_us();
+        if let Ok(changed) = result
+            && running.is_none()
+            && now >= tidied
+        {
+            tidied = now + period_us;
+            if let Err(e) = commit::tidy(&mut st, !changed).await {
+                log!("volume", "cannot free the space of deleted files: {e:?}");
+            }
+        }
+    }
+}

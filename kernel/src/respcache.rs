@@ -1,0 +1,274 @@
+//! Кэш ответов глазами ядра. Ответы хранит и отдаёт процесс HTTP
+//! (`httpd/src/cache.rs`); здесь — его бюджет, команды сброса от программ и
+//! консоли и последнее состояние, которое он сообщил.
+//!
+//! Инвалидация — событием от приложения: запись в `/sys/wsos/cache`
+//! (`purge /путь`, `prefix /начало`, `all`; со словом `soft` впереди — прежний
+//! ответ отдаётся, пока новый не получен). Писать могут программы с
+//! портом входной точки — каждая сбрасывает только свои ответы — и
+//! управляющий процесс, он и консоль — чьи угодно; файл недоступен снаружи
+//! машины.
+
+use crate::sync::IrqMutex;
+use crate::{config, metrics, time};
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+use wsos_gateway::ring3::{CacheState, Get, PAGE, Purging, Put};
+
+/// Бюджет кэша в страницах; 0 — выключен.
+static PAGES: AtomicU32 = AtomicU32::new(0);
+/// Команд в очереди не больше: процесс не успевает — отказ, а не память ядра.
+const QUEUE: usize = 1024;
+
+struct Command {
+    ticket: u32,
+    owner: Option<u16>,
+    soft: bool,
+    what: What,
+}
+
+enum What {
+    All,
+    Path(String),
+    Prefix(String),
+}
+
+static COMMANDS: IrqMutex<VecDeque<Command>> =
+    IrqMutex::new("response cache commands", VecDeque::new());
+/// Последняя отданная команда, последняя выполненная и сколько ответов она
+/// сбросила.
+static TICKET: AtomicU32 = AtomicU32::new(0);
+static DONE: IrqMutex<(u32, usize)> = IrqMutex::new("response cache purged", (0, 0));
+/// Состояние и доли программ: порт, записи, страницы.
+static STATE: IrqMutex<(CacheState, Vec<[u32; 3]>)> = IrqMutex::new(
+    "response cache state",
+    (
+        CacheState {
+            entries: 0,
+            pages: 0,
+            in_use: 0,
+            share: 0,
+            purged: 0,
+            evicted: 0,
+        },
+        Vec::new(),
+    ),
+);
+
+/// Включает кэш с бюджетом `mib` (0 — выключен). Один раз за загрузку: подмена
+/// выпуска бюджета не меняет.
+pub fn init(mib: u32) {
+    if PAGES.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    if mib == 0 {
+        log!("gateway", "response cache: off");
+        return;
+    }
+    let pages = mib * (1024 * 1024 / PAGE as u32);
+    PAGES.store(pages, Ordering::Relaxed);
+    metrics::GW_CACHE_BUDGET.set(pages.into());
+    log!(
+        "gateway",
+        "response cache: {mib} MiB ({pages} frames), objects up to {} KiB",
+        object() / 1024
+    );
+    crate::gateway::ring3::settings_changed();
+}
+
+/// Бюджет, байт.
+pub fn budget() -> u64 {
+    u64::from(PAGES.load(Ordering::Relaxed)) * PAGE as u64
+}
+
+/// Наибольший ответ в кэше с заголовком, байт.
+pub fn object() -> u64 {
+    let pages = PAGES.load(Ordering::Relaxed) as usize;
+    let max = config::RESPONSE_CACHE_MAX_OBJECT_KIB * 1024 / PAGE + 3;
+    (max.min(pages / 4).max(1) * PAGE) as u64
+}
+
+/// Разбирает команды: строки `purge /путь`, `prefix /начало`, `all`, мягко —
+/// `soft …`.
+fn parse(text: &str, owner: Option<u16>) -> Result<Vec<Command>, &'static str> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (soft, line) = match line.strip_prefix("soft ") {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        let mut words = line.split_whitespace();
+        let words = (words.next(), words.next(), words.next());
+        let fits = |p: &str| p.starts_with('/') && p.len() <= Purging::MAX_PATH;
+        let what = match words {
+            (Some("purge"), Some(p), None) if fits(p) => What::Path(p.into()),
+            (Some("prefix"), Some(p), None) if fits(p) => What::Prefix(p.into()),
+            (Some("all"), None, None) => What::All,
+            _ => return Err("expected: [soft] purge /path | prefix /path | all"),
+        };
+        out.push(Command {
+            ticket: 0,
+            owner,
+            soft,
+            what,
+        });
+    }
+    Ok(out)
+}
+
+/// Инвалидация (`/sys/wsos/cache`, карантин). `owner` — только ответы программы
+/// с этим портом, во всех поколениях; `None` — все. Процесс HTTP выполнит
+/// команду раньше, чем возьмётся за следующий запрос. Возвращает номер
+/// последней команды.
+pub fn command(text: &str, owner: Option<u16>) -> Result<u32, &'static str> {
+    let parsed = parse(text, owner)?;
+    if budget() == 0 {
+        return Ok(0);
+    }
+    let last = {
+        let mut queue = COMMANDS.lock();
+        if queue.len() + parsed.len() > QUEUE {
+            return Err("too many purges in progress");
+        }
+        for mut c in parsed {
+            c.ticket = TICKET.fetch_add(1, Ordering::Relaxed) + 1;
+            queue.push_back(c);
+        }
+        TICKET.load(Ordering::Relaxed)
+    };
+    crate::gateway::ring3::purge();
+    Ok(last)
+}
+
+/// Команда консоли: ждёт, пока её выполнят, и возвращает число сброшенных
+/// ответов.
+pub async fn purge(text: &str) -> Result<usize, &'static str> {
+    let ticket = command(text, None)?;
+    if ticket == 0 {
+        return Ok(0);
+    }
+    let late = time::uptime_us() + 2_000_000;
+    while time::uptime_us() < late {
+        let (done, n) = *DONE.lock();
+        if done.wrapping_sub(ticket) as i32 >= 0 {
+            return Ok(n);
+        }
+        crate::timer::sleep_ms(1).await;
+    }
+    Err("the HTTP process does not answer")
+}
+
+/// Следующая команда — процессу HTTP.
+pub fn next_command(out: &mut Put<'_>) -> bool {
+    let Some(c) = COMMANDS.lock().pop_front() else {
+        return false;
+    };
+    let path = match &c.what {
+        What::All => "",
+        What::Path(p) | What::Prefix(p) => p,
+    };
+    Purging {
+        ticket: c.ticket,
+        owner: c.owner.unwrap_or(0),
+        soft: c.soft,
+        all: matches!(c.what, What::All),
+        prefix: matches!(c.what, What::Prefix(_)),
+        path: path.as_bytes(),
+    }
+    .put(out);
+    true
+}
+
+/// Процесс HTTP выполнил команду `ticket`.
+pub fn purged(ticket: u32, n: u64) {
+    *DONE.lock() = (ticket, n as usize);
+}
+
+/// Новое состояние кэша от процесса HTTP.
+pub fn report(buf: &[u8]) -> Option<()> {
+    let g = &mut Get(buf);
+    let state = CacheState::get(g)?;
+    // Программ с портом в манифесте немного: лишнее — не от нашего процесса.
+    let mut owners = Vec::new();
+    while let (Some(port), Some(entries), Some(pages)) = (g.u32(), g.u32(), g.u32()) {
+        owners.push([port, entries, pages]);
+    }
+    metrics::GW_CACHE_ENTRIES.set(state.entries.into());
+    metrics::GW_CACHE_FRAMES.set(state.in_use.into());
+    metrics::GW_CACHE_PURGED.add(state.purged.into());
+    metrics::GW_CACHE_EVICTED.add(state.evicted.into());
+    *STATE.lock() = (state, owners);
+    Some(())
+}
+
+/// Процесс HTTP запускается заново: его кэш пуст.
+pub fn forget() {
+    *STATE.lock() = Default::default();
+    metrics::GW_CACHE_ENTRIES.set(0);
+    metrics::GW_CACHE_FRAMES.set(0);
+}
+
+/// `/sys/wsos/cache` программе с портом `owner`: только своё.
+pub fn own_text(owner: u16) -> String {
+    if budget() == 0 {
+        return String::from("off\n");
+    }
+    let all = STATE.lock();
+    let own = all.1.iter().find(|o| o[0] == u32::from(owner));
+    let [_, entries, pages] = own.copied().unwrap_or_default();
+    alloc::format!(
+        "entries {entries}\nframes {pages}\nshare {}\n",
+        all.0.share
+    )
+}
+
+/// Состояние для `/sys/wsos/cache` и консоли.
+pub fn text() -> String {
+    use core::fmt::Write as _;
+    let mut s = String::new();
+    let budget = PAGES.load(Ordering::Relaxed);
+    if budget == 0 {
+        return String::from("off\n");
+    }
+    let state = STATE.lock().0;
+    let (entries, frames) = (state.entries, state.pages);
+    let hits = metrics::GW_CACHE_HITS.get();
+    let stale = metrics::GW_CACHE_STALE.get();
+    let misses = metrics::GW_CACHE_MISSES.get()
+        + metrics::GW_CACHE_COALESCED.get()
+        + metrics::GW_CACHE_PASS.get();
+    let served = hits + stale;
+    let pct = |a: u64, b: u64| (a * 1000).checked_div(b).unwrap_or(0);
+    let ratio = pct(served, served + misses);
+    let stale_share = pct(stale, served);
+    let _ = writeln!(s, "entries {entries}");
+    let _ = writeln!(
+        s,
+        "frames {frames} of {budget} (in use with evicted: {})",
+        metrics::GW_CACHE_FRAMES.get()
+    );
+    let _ = writeln!(s, "hit_ratio {}.{}%", ratio / 10, ratio % 10);
+    let _ = writeln!(s, "stale_share {}.{}%", stale_share / 10, stale_share % 10);
+    for (name, c) in [
+        ("hits", &metrics::GW_CACHE_HITS),
+        ("stale", &metrics::GW_CACHE_STALE),
+        ("stale_if_error", &metrics::GW_CACHE_STALE_IF_ERROR),
+        ("misses", &metrics::GW_CACHE_MISSES),
+        ("coalesced", &metrics::GW_CACHE_COALESCED),
+        ("pass", &metrics::GW_CACHE_PASS),
+        ("bypass", &metrics::GW_CACHE_BYPASS),
+        ("stored", &metrics::GW_CACHE_STORED),
+        ("rejected", &metrics::GW_CACHE_REJECTED),
+        ("uncacheable", &metrics::GW_CACHE_UNCACHEABLE),
+        ("evicted", &metrics::GW_CACHE_EVICTED),
+        ("purged", &metrics::GW_CACHE_PURGED),
+        ("refreshes", &metrics::GW_CACHE_REFRESHES),
+        ("refresh_failed", &metrics::GW_CACHE_REFRESH_FAILED),
+        ("upstream", &metrics::GW_UPSTREAM),
+    ] {
+        let _ = writeln!(s, "{name} {}", c.get());
+    }
+    s
+}

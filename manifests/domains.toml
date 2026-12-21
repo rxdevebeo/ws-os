@@ -1,0 +1,79 @@
+# Манифест проверки доменов (этап 14, tools/test-domains.sh): два
+# приложения за разными именами, терминатор TLS с сертификатом на все имена,
+# редиректы, return, доступ, лимиты и предел тела по location.
+
+[program.shop]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+env = ["APP_NAME=shop"]
+
+[program.blog]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3100
+env = ["APP_NAME=blog"]
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
+seal = true
+
+[server.shop]
+server_name = ["shop.test", "www.shop.test"]
+ssl_redirect = true
+proxy_pass = "shop"
+add_header = ["X-Site: shop"]
+security_headers = true
+
+[location.shop-admin]
+server = "shop"
+path = "/admin/"
+allow = ["192.0.2.0/24"]
+
+[location.shop-open]
+server = "shop"
+path = "/open/"
+allow = ["10.0.0.0/8"]
+deny = ["10.0.3.0/24"]
+
+[location.shop-gone]
+server = "shop"
+path = "= /gone"
+return = "410"
+
+[location.shop-limited]
+server = "shop"
+path = "/limited"
+limit_req = "rate=1r/m burst=2 nodelay"
+
+[location.shop-work]
+server = "shop"
+path = "/work"
+limit_conn = 1
+
+[location.shop-echo]
+server = "shop"
+path = "/echo"
+client_max_body_size = "1k"
+add_header = ["X-Echo: small", "Referrer-Policy: no-referrer"]
+
+[server.old]
+server_name = ["old.test", "*.old.test"]
+return = "308 https://shop.test$request_uri"
+
+[server.blog]
+server_name = ["blog.test"]
+proxy_pass = "blog"
+
+[location.blog-safe]
+server = "blog"
+path = "/safe/"
+security_headers = true
+
+# Поддомен shop.test у другой программы: заголовки shop его не задевают.
+[server.sub]
+server_name = ["blog.shop.test"]
+proxy_pass = "blog"
+ssl_certificate = "off"

@@ -1,0 +1,11 @@
+[package]
+name = "wsos-sshmon"
+description = "Протокол между ядром и процессом SSH (кольцо 3): кадры, порядок входа, подписываемые данные. Собирается для ядра, для процесса и на хосте (тесты)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false }

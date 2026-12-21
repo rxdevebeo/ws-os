@@ -1,0 +1,1029 @@
+//! Подмена выпуска на ходу (этап 15, сине-зелёная выкладка): записанный
+//! `release set` выпуск начинает работать без перезагрузки и без потери
+//! запросов.
+//!
+//! `release live` с консоли ([`apply`]):
+//!
+//! 1. Слой приложения выпуска читается из слота в память
+//!    (`release::stage`): подпись, те же сайт и база, что у работающего.
+//!    Иное — отказ с подсказкой `reboot`. Манифест может быть другим: поколение
+//!    работает по своему (`apps::of`), а то, что ядро читает только при
+//!    загрузке, — тоже отказ (`Manifest::live_obstacles`).
+//! 2. Новое поколение файлов программ (`fs::add_generation`): база и новый
+//!    слой; том `/data` общий, `/tmp` свой.
+//! 3. Программы манифеста запускаются в новом поколении рядом со старыми:
+//!    задания `before` (миграции — совместимый режим),
+//!    затем экземпляры. Порт экземпляра тот же: очереди входной точки — по
+//!    паре (порт, поколение), `net::pipe`. Запросы пока идут старому.
+//! 4. Все новые экземпляры слушают — входная точка переключается на новое
+//!    поколение (`apps::set_live`): новые запросы — ему, свободные
+//!    соединения со старыми закрываются.
+//! 5. Старые экземпляры дорабатывают начатые запросы, затем `SIGTERM`, через
+//!    `stop_timeout_s` — `SIGKILL`; надзор их больше не перезапускает.
+//! 6. Файлы и память старого поколения освобождаются, когда его процессов
+//!    не осталось.
+//!
+//! Не поднялось за отведённое время или задание `before` не прошло —
+//! новое поколение останавливается и удаляется, старое работает как
+//! работало, записанный выпуск отменяется (`release cancel`). Поднялось —
+//! выпуск на пробе, как после загрузки: через 5 минут без сбоя
+//! подтверждается (`boot::confirm_later`).
+//!
+//! Файлы прежнего поколения на время пробы остаются в памяти (процессы его
+//! остановлены). Проба нездорова или владелец сказал `release rollback` —
+//! [`revert`]: программы снова запускаются в прежнем поколении (без заданий
+//! `before` — они там уже прошли), входная точка переключается на него,
+//! новое дорабатывает начатое и останавливается, проба отменена — без
+//! перезагрузки. Не поднялось и прежнее — отмена с перезагрузкой, как после
+//! пробной загрузки. Подтверждение освобождает прежнее поколение.
+//!
+//! Монопольная миграция (`mode = "exclusive"` у задания или
+//! `release live --exclusive`, О9) — другой
+//! порядок ([`apply_exclusive`]): входная точка перестаёт отдавать запросы и
+//! держит новые (до `gateway::DRAIN_HOLD_MS`), старые экземпляры
+//! дорабатывают начатое и останавливаются, снимок тома, задание, новые
+//! экземпляры, очередь уходит им. Неудача — том к снимку, старые снова
+//! запускаются, очередь уходит им. Откат такой пробы — код и данные.
+//! Совместимая миграция тоже идёт после снимка (`migrate::prepare`), но
+//! том к нему сам не возвращается: старые экземпляры писали рядом.
+//!
+//! Старые экземпляры отвечают ошибками, пока идёт совместимая миграция, —
+//! она оказалась ломающей: входная точка держит запросы до переключения
+//! ([`guard`]).
+//!
+//! Памяти на два полных поколения нет ([`short_of_memory`]) — они делят её:
+//! у старого остаётся по одному экземпляру программы, новое поднимает по
+//! одному, остальные — после переключения и остановки старых.
+//!
+//! Терминатор TLS не перезапускается: его порт открыт снаружи, а файлы — из
+//! той же базы. Программы, которых не бывает две разом (`replace =
+//! "stop-first"`: базы, порты `listen`), подмена не трогает, если они не
+//! изменились (`Manifest::kept_programs`); изменились — порядок тот же, что у
+//! монопольной миграции: остановка, снимок, запуск.
+
+use crate::apps;
+use crate::sync::IrqMutex;
+use crate::user;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+use wsos_manifest::commands::{Code, Refusal};
+
+/// Следующее поколение (0 — загрузка).
+static NEXT: AtomicU32 = AtomicU32::new(1);
+/// Выпуски поколений в памяти (у поколения 0 — память загрузки).
+static STAGED: IrqMutex<Vec<(u32, crate::release::Staged)>> =
+    IrqMutex::new("staged releases", Vec::new());
+
+/// Прежнее поколение на время пробы подменённого выпуска: к нему
+/// возвращается [`revert`].
+struct Previous {
+    generation: u32,
+    running: crate::release::Running,
+    /// Ответы программ при переключении и недавно до него — для доли ошибок
+    /// на пробе.
+    answers: Vec<Before>,
+}
+
+/// Проба нездорова, если у программы ошибок больше этой доли ответов,
+/// процентов, и на столько же больше, чем было у неё до подмены...
+const ERROR_PCT: u64 = 10;
+/// ...и ответов с переключения не меньше этого (иначе доля — случайность).
+const ERROR_MIN_RESPONSES: u64 = 20;
+/// «До подмены» — последние столько минут, в мкс, до двух таких сроков.
+const BEFORE_US: u64 = 300_000_000;
+
+/// Ответы программы: все и ошибки (её 5xx, 502/504 входной точки).
+#[derive(Clone, Copy, Default)]
+struct Count {
+    all: u64,
+    errors: u64,
+}
+
+impl Count {
+    fn since(self, from: Count) -> Count {
+        Count {
+            all: self.all.saturating_sub(from.all),
+            errors: self.errors.saturating_sub(from.errors),
+        }
+    }
+}
+
+/// Счёт программы по внешнему порту: с загрузки и на начало нынешнего и
+/// прошлого срока [`BEFORE_US`].
+struct Answers {
+    port: u16,
+    total: Count,
+    marks: [Count; 2],
+    marked_us: u64,
+}
+
+struct Before {
+    port: u16,
+    /// Счёт при переключении.
+    at: Count,
+    /// Недавний до него.
+    recent: Count,
+}
+
+static ANSWERS: IrqMutex<Vec<Answers>> = IrqMutex::new("program answers", Vec::new());
+
+/// Ответ программы с внешним портом `port` ([`wsos_gateway::Env::answered`]).
+pub fn answered(port: u16, error: bool) {
+    let now = crate::time::uptime_us();
+    let mut all = ANSWERS.lock();
+    let i = match all.iter().position(|a| a.port == port) {
+        Some(i) => i,
+        None => {
+            all.push(Answers {
+                port,
+                total: Count::default(),
+                marks: [Count::default(); 2],
+                marked_us: now,
+            });
+            all.len() - 1
+        }
+    };
+    let a = &mut all[i];
+    if now.saturating_sub(a.marked_us) >= BEFORE_US {
+        a.marks = [a.marks[1], a.total];
+        a.marked_us = now;
+    }
+    a.total.all += 1;
+    a.total.errors += u64::from(error);
+}
+
+fn answers_now() -> Vec<Before> {
+    let all = ANSWERS.lock();
+    all.iter()
+        .map(|a| Before {
+            port: a.port,
+            at: a.total,
+            recent: a.total.since(a.marks[0]),
+        })
+        .collect()
+}
+
+/// Программа подменённого выпуска, у которой доля ошибок выше порога: текст
+/// причины. `None` — подмены на пробе нет или ошибок мало. Программа,
+/// которая ошибалась так же и до подмены, выпуск не откатывает: он может
+/// быть тем, что лечит другую (блок Ж).
+pub fn errors_bad() -> Option<String> {
+    let previous = PREVIOUS.lock();
+    worse_than(&previous.as_ref()?.answers, "the switch")
+}
+
+/// Программа, у которой с отсчёта `before` (`what`) ошибок стало больше.
+fn worse_than(before: &[Before], what: &str) -> Option<String> {
+    let all = ANSWERS.lock();
+    all.iter().find_map(|a| {
+        let b = before.iter().find(|b| b.port == a.port);
+        let n = a.total.since(b.map_or(Count::default(), |b| b.at));
+        let old = b.map_or(Count::default(), |b| b.recent);
+        if n.all < ERROR_MIN_RESPONSES || n.errors * 100 <= n.all * ERROR_PCT {
+            return None;
+        }
+        let pct = |c: Count| c.errors * 100 / c.all.max(1);
+        if pct(n) <= pct(old) + ERROR_PCT {
+            return None;
+        }
+        let m = apps::get()?;
+        let name = m.programs.iter().find(|p| p.port == Some(a.port))?;
+        Some(alloc::format!(
+            "{}: {} of {} responses since {what} are errors (5xx, 502/504), more than {ERROR_PCT}% and than before it ({} of {})",
+            name.process.name, n.errors, n.all, old.errors, old.all
+        ))
+    })
+}
+
+static PREVIOUS: IrqMutex<Option<Previous>> = IrqMutex::new("previous generation", None);
+
+/// Сколько ждать, пока новые экземпляры начнут слушать, сверх заданий
+/// `before`, мс.
+const READY_MS: u64 = 60_000;
+const POLL_MS: u64 = 50;
+const GUARD_POLL_MS: u64 = 200;
+/// Как часто проверять, что процессов прежнего поколения не осталось, мс.
+const FREE_POLL_MS: u64 = 5_000;
+const SIGTERM: u32 = 15;
+
+/// Программы, которые подменяются: все, кроме терминатора TLS.
+/// И кроме `kept`, которых она не касается.
+fn programs(
+    m: &'static wsos_manifest::Manifest,
+    kept: &[String],
+) -> impl Iterator<Item = (usize, &'static wsos_manifest::Program)> {
+    m.programs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.tls && !crate::quarantine::on(&p.process.name))
+        .filter(|(_, p)| !kept.contains(&p.process.name))
+}
+
+/// Поколение больше не в работе: его экземпляры не перезапускаются. Надзор
+/// программ `kept` продолжается.
+fn retire(generation: u32, kept: &[String]) {
+    apps::retire(generation);
+    let Some(m) = apps::of(generation) else { return };
+    for (_, p) in programs(m, kept).filter(|(_, p)| p.stop_first) {
+        apps::release_single(&p.process.name);
+    }
+}
+
+/// Присмотр за старыми экземплярами, пока идёт совместимая миграция: ошибок
+/// стало больше — миграция ломает старый код, и запросы ждут переключения во
+/// входной точке (до `gateway::DRAIN_HOLD_MS`). Не кончается; `held` — с
+/// какого времени запросы ждут.
+async fn guard(ports: &[u16], held: &core::cell::Cell<Option<u64>>) {
+    let before = answers_now();
+    loop {
+        crate::timer::sleep_ms(GUARD_POLL_MS).await;
+        if let Some(why) = worse_than(&before, "the migration started") {
+            log!(
+                "swap",
+                "WARNING: {why}: the migration breaks the running release, requests wait for the new one"
+            );
+            hold(ports, true);
+            held.set(Some(crate::time::uptime_us()));
+            break;
+        }
+    }
+    core::future::pending().await
+}
+
+/// Запускает программы поколения `generation` по его манифесту; `jobs` — с
+/// заданиями `before`.
+fn start(generation: u32, jobs: bool, kept: &[String]) {
+    let Some(m) = apps::of(generation) else { return };
+    for (i, _) in programs(m, kept) {
+        crate::executor::spawn(apps::program(m, i, generation, jobs));
+    }
+}
+
+/// `release live`: подмена на записанный выпуск. Текст — итог. Под уже взятым
+/// `release::begin` (`release set --live`: запись и подмена без окна для
+/// другого сеанса).
+pub async fn apply_held(exclusive: bool) -> Result<String, Refusal> {
+    let m = apps::get().ok_or("no manifest")?;
+    if crate::boot::recovery() {
+        return Err(Code::Recovery.with(
+            "recovery mode: programs are not running (ssh HOST boot clear, then reboot to apply)",
+        ));
+    }
+    if let Some(why) = crate::vaultkey::refusal() {
+        return Err(Code::Failed.with(alloc::format!("{why}: programs are not running")));
+    }
+    let staged = crate::release::stage().await?;
+    let next = staged.manifest;
+    // Нарушения пробы — с этой подмены: новое поколение стартует сейчас.
+    crate::boot::trial_reset();
+    let _overlap = apps::overlap();
+    let generation = NEXT.fetch_add(1, Ordering::AcqRel);
+    match crate::fs::add_generation(generation, &staged.layers) {
+        Ok(stats) => log!(
+            "swap",
+            "release {} as generation {generation}: {} files, {} KiB",
+            staged.id,
+            stats.files,
+            stats.bytes / 1024
+        ),
+        Err(e) => {
+            staged.free();
+            return Err(Code::Failed.with(alloc::format!(
+                "no memory for the release files (error {e})"
+            )));
+        }
+    }
+    let (slot, id, full_id, sha256) = (
+        staged.slot,
+        staged.id.clone(),
+        staged.full_id.clone(),
+        staged.sha256,
+    );
+    // Секретов, появившихся в новом манифесте, `secret set` ещё не примет.
+    if let Some(next) = &next {
+        crate::vault::prepare(next.manifest);
+        let awaited = next.manifest.processes().find_map(|p| {
+            let left = crate::vault::awaited(p);
+            (!left.is_empty()).then(|| alloc::format!("{}: {}", p.name, left.join(", ")))
+        });
+        if let Some(what) = awaited {
+            staged.free();
+            return Err(Code::NeedsReboot.with(alloc::format!(
+                "secrets without a value ({what}): apply with a reboot, the programs wait for secret set"
+            )));
+        }
+    }
+    let before = crate::release::running();
+    STAGED.lock().push((generation, staged));
+    crate::audit::record(
+        "release",
+        &alloc::format!(
+            "live: {id} sha256 {} as generation {generation}",
+            wsos_manifest::release::sha_short(&sha256)
+        ),
+    );
+    // Дальше `m` — манифест нового поколения.
+    let running = m;
+    let m = match next {
+        Some(next) => {
+            let rights = m.rights_diff(next.manifest);
+            for line in &rights {
+                log!("swap", "manifest: {line}");
+            }
+            let what = if rights.is_empty() {
+                String::from("rights are the same")
+            } else {
+                rights.join("; ")
+            };
+            crate::audit::record(
+                "release",
+                &alloc::format!("live with another manifest: {what}"),
+            );
+            crate::rules::stage(generation, next.manifest, false);
+            apps::set_manifest(generation, next);
+            next.manifest
+        }
+        None => {
+            if let Some(p) = apps::current() {
+                apps::set_manifest(generation, p);
+            }
+            m
+        }
+    };
+    crate::assets::check_roots(m, generation);
+    let old = apps::live();
+    let jobs = crate::migrate::has_jobs(m);
+    let exclusive = jobs && (exclusive || crate::migrate::exclusive_in(m));
+    let in_place = running.replaced_in_place(m);
+    if exclusive || !in_place.is_empty() {
+        let release = Release {
+            slot,
+            id,
+            full_id,
+            sha256,
+        };
+        return apply_stopped(generation, old, release, before, exclusive, &in_place).await;
+    }
+    if jobs && let Err(e) = crate::migrate::prepare(m, &sha256, false).await {
+        log!("swap", "WARNING: no snapshot before the migration: {e}");
+    }
+    let kept = running.kept_programs(m);
+    if !kept.is_empty() {
+        log!("swap", "{}: not changed, keeps running", kept.join(", "));
+    }
+    let started = crate::time::uptime_us();
+    let lean = make_room(old, generation, &kept).await;
+    start(generation, true, &kept);
+    let ports = instance_ports(generation, old);
+    let held = core::cell::Cell::new(None);
+    let up = async {
+        let guard = async {
+            if jobs {
+                guard(&ports, &held).await;
+            } else {
+                core::future::pending().await
+            }
+        };
+        match embassy_futures::select::select(ready(generation, &kept), guard).await {
+            embassy_futures::select::Either::First(r) => r,
+            embassy_futures::select::Either::Second(()) => Ok(()),
+        }
+    }
+    .await;
+    // Выпуск не отменён и не заменён за время запуска (находка 4 обзора).
+    let ready = match up {
+        Ok(()) => crate::release::claim(slot, sha256, &full_id),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = ready {
+        log!(
+            "swap",
+            "WARNING: generation {generation}: {e}: stopped, release {id} cancelled; generation {old} keeps serving"
+        );
+        crate::audit::record("release", &alloc::format!("live failed: {e}"));
+        retire(generation, &kept);
+        stop(generation, false, &kept).await;
+        if held.get().is_some() {
+            hold(&ports, false);
+        }
+        if lean {
+            gone(generation).await;
+            apps::set_lean(generation, false);
+            apps::unpark(old);
+        }
+        crate::release::staged_failed().await;
+        free_later(generation);
+        // Совместимая миграция могла примениться наполовину: старые
+        // экземпляры писали рядом, поэтому том к снимку сам не возвращается.
+        let hint = match crate::migrate::for_release(&sha256) {
+            Some(r) if apps::job_failed(generation) => alloc::format!(
+                "the migration may be partly applied: ssh HOST volume restore {} returns /data to the state before it ({})\n",
+                r.snapshot,
+                r.loss()
+            ),
+            _ => String::new(),
+        };
+        return Err(Code::ProgramFailed.with(alloc::format!(
+            "{e}: the release is cancelled, the running one keeps serving\n{hint}"
+        )));
+    }
+    let up_ms = (crate::time::uptime_us() - started) / 1000;
+    // Переключение: новые запросы — новому поколению.
+    apps::set_live(generation, false);
+    let mut notes = String::new();
+    if let Some(since) = held.get() {
+        hold(&ports, false);
+        let ms = (crate::time::uptime_us() - since) / 1000;
+        notes = alloc::format!(
+            "the running release answered with errors during the migration: requests waited {ms} ms for the new one; a breaking migration goes with --exclusive\n"
+        );
+        log!("swap", "requests waited {ms} ms for generation {generation}");
+    }
+    crate::gateway::close_idle_of(old);
+    log!(
+        "swap",
+        "generation {generation} in service ({up_ms} ms to start): stopping generation {old}"
+    );
+    retire(old, &kept);
+    let stop_start = crate::time::uptime_us();
+    stop(old, true, &kept).await;
+    settle_memory();
+    if lean {
+        apps::unpark(old);
+        fill(generation, &kept).await;
+        notes.push_str(LEAN);
+    }
+    let stop_ms = (crate::time::uptime_us() - stop_start) / 1000;
+    log!(
+        "swap",
+        "generation {old} stopped in {stop_ms} ms; its files are kept until the release is confirmed"
+    );
+    // Файлы прежнего — до подтверждения: к ним возвращается откат. Прежнее
+    // прежнего (подмена во время пробы) больше не нужно.
+    let answers = answers_now();
+    if let Some(p) = PREVIOUS.lock().replace(Previous {
+        generation: old,
+        running: before,
+        answers,
+    }) {
+        free_later(p.generation);
+    }
+    if jobs && crate::migrate::nothing_changed(m, generation).await {
+        notes.push_str(NOTHING_CHANGED);
+    }
+    // Проба, как после загрузки: подтверждение или откат к прежнему.
+    crate::executor::spawn(crate::boot::confirm_later());
+    Ok(alloc::format!(
+        "release {id} is live (started in {up_ms} ms, previous stopped in {stop_ms} ms)\n{notes}\
+         trial: confirmed after 5 min without a fault (or release confirm); otherwise back to the previous one without a reboot\n"
+    ))
+}
+
+const LEAN: &str = "not enough memory for two releases at once: each program served with one instance during the switch\n";
+const NOTHING_CHANGED: &str =
+    "the migration changed nothing in /data: no snapshot is kept, a rollback returns only the code\n";
+
+/// Выпуск, который подменяется.
+struct Release {
+    slot: u8,
+    id: String,
+    full_id: String,
+    sha256: [u8; 32],
+}
+
+/// Порты экземпляров программ обоих поколений (127.0.0.1).
+fn instance_ports(a: u32, b: u32) -> Vec<u16> {
+    let mut ports: Vec<u16> = [a, b]
+        .into_iter()
+        .filter_map(apps::of)
+        .flat_map(|m| programs(m, &[]))
+        .flat_map(|(_, p)| apps::instances_of(p))
+        .filter_map(|(_, port)| port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// Страниц памяти, которых не хватит поколению `next` рядом с работающим
+/// `now`: новые экземпляры займут столько же, сколько занимают нынешние
+/// (неизвестная программа — сколько самая большая).
+fn short_of_memory(now: u32, next: u32, kept: &[String]) -> Option<u64> {
+    let (now, next) = (apps::of(now)?, apps::of(next)?);
+    let pages = |p: &wsos_manifest::Program| {
+        let all = apps::instances_of(p).into_iter();
+        all.filter_map(|(name, _)| user::find_process(&name))
+            .map(|proc| proc.space.lock().pages().0)
+            .max()
+    };
+    let used: Vec<(&str, u64)> = programs(now, kept)
+        .filter_map(|(_, p)| Some((p.process.name.as_str(), pages(p)?)))
+        .collect();
+    let largest = used.iter().map(|u| u.1).max()?;
+    let need: u64 = programs(next, kept)
+        .map(|(_, p)| {
+            let known = used.iter().find(|u| u.0 == p.process.name);
+            known.map_or(largest, |u| u.1) * u64::from(p.instances)
+        })
+        .sum();
+    let (_, free) = crate::memory::usage();
+    let left = free.saturating_sub(3 * crate::memory::user_reserve()) / 4096;
+    (need > left).then(|| need - left)
+}
+
+/// Освобождает память для поколения `next`: у работающего `now` остаётся по
+/// одному экземпляру программы, и `next` запускает по одному. `true` — так и
+/// сделано.
+async fn make_room(now: u32, next: u32, kept: &[String]) -> bool {
+    let Some(short) = short_of_memory(now, next, kept) else {
+        return false;
+    };
+    let Some(m) = apps::of(now) else { return false };
+    log!(
+        "swap",
+        "WARNING: not enough memory for two releases ({} MiB short): one instance of a program at a time until the switch",
+        short.div_ceil(256)
+    );
+    apps::set_lean(next, true);
+    for (_, p) in programs(m, kept).filter(|(_, p)| !p.stop_first) {
+        for (name, port) in apps::instances_of(p).into_iter().skip(1) {
+            apps::park(&name, port, p.stop_timeout_s, now).await;
+        }
+    }
+    true
+}
+
+/// Остальные экземпляры поколения в работе: памяти теперь хватает.
+async fn fill(generation: u32, kept: &[String]) {
+    apps::start_rest(generation);
+    if let Err(e) = ready(generation, kept).await {
+        log!("swap", "WARNING: generation {generation}: the other instances: {e}");
+    }
+    apps::set_lean(generation, false);
+}
+
+/// Входная точка держит новые запросы к экземплярам (`on`) или снова
+/// отдаёт их.
+fn hold(ports: &[u16], on: bool) {
+    for &port in ports {
+        crate::gateway::drain(port, on);
+    }
+}
+
+/// Ждёт, пока процессов поколения не останется (после `SIGKILL`).
+async fn gone(generation: u32) {
+    let until = crate::time::uptime_us() + 10_000_000;
+    while user::generation_alive(generation, &[]) && crate::time::uptime_us() < until {
+        crate::timer::sleep_ms(POLL_MS).await;
+    }
+}
+
+/// Снова запускает прежнее поколение `back` (его задания уже прошли) и
+/// отдаёт ему запросы. Ошибка — не поднялось.
+async fn restart_previous(back: u32) -> Result<(), String> {
+    apps::unretire(back);
+    start(back, false, &[]);
+    let r = ready(back, &[]).await;
+    apps::set_live(back, true);
+    r
+}
+
+/// Подмена с монопольной миграцией (`exclusive`) или с программами `in_place`,
+/// которые рядом с прежними не живут: старые останавливаются до задания и
+/// новых, запросы ждут во входной точке.
+async fn apply_stopped(
+    generation: u32,
+    old: u32,
+    release: Release,
+    before: crate::release::Running,
+    exclusive: bool,
+    in_place: &[String],
+) -> Result<String, Refusal> {
+    let what = if exclusive {
+        String::from("an exclusive migration")
+    } else {
+        alloc::format!("replacing {} in place", in_place.join(", "))
+    };
+    let ports = instance_ports(generation, old);
+    let started = crate::time::uptime_us();
+    log!(
+        "swap",
+        "{what}: holding requests, stopping generation {old}"
+    );
+    hold(&ports, true);
+    retire(old, &[]);
+    crate::gateway::close_idle_of(old);
+    stop(old, true, &[]).await;
+    apps::stop_jobs(old).await;
+    gone(old).await;
+    let stop_ms = (crate::time::uptime_us() - started) / 1000;
+    // Без снимка неудачу не вернуть: монопольная миграция не начинается.
+    let snapshot = match apps::of(generation) {
+        Some(m) => crate::migrate::prepare(m, &release.sha256, true).await,
+        None => Err(String::from("the new manifest is gone")),
+    };
+    if let (Err(e), false) = (&snapshot, exclusive) {
+        log!("swap", "WARNING: no snapshot before {what}: {e}");
+    }
+    let fail = match snapshot {
+        Err(e) if exclusive => Some(alloc::format!(
+            "no snapshot before the exclusive migration ({e})"
+        )),
+        _ => {
+            start(generation, true, &[]);
+            let ready = match ready(generation, &[]).await {
+                Ok(()) => crate::release::claim(release.slot, release.sha256, &release.full_id),
+                Err(e) => Err(e),
+            };
+            ready.err()
+        }
+    };
+    if let Some(e) = fail {
+        log!(
+            "swap",
+            "WARNING: generation {generation}: {e}: stopped, release {} cancelled; generation {old} starts again",
+            release.id
+        );
+        crate::audit::record("release", &alloc::format!("live failed: {e}"));
+        retire(generation, &[]);
+        stop(generation, false, &[]).await;
+        gone(generation).await;
+        let data = if crate::migrate::for_release(&release.sha256).is_some() {
+            match crate::migrate::restore(&alloc::format!("{what} failed")).await {
+                Ok(text) => text
+                    .lines()
+                    .find(|l| l.starts_with("WARNING"))
+                    .map_or_else(
+                        || String::from("/data is back to the snapshot before the migration"),
+                        String::from,
+                    ),
+                Err(why) => alloc::format!("WARNING: /data is not back to the snapshot: {why}"),
+            }
+        } else {
+            String::from("no snapshot of /data was taken")
+        };
+        let back = restart_previous(old).await;
+        hold(&ports, false);
+        crate::release::staged_failed().await;
+        free_later(generation);
+        return Err(Code::ProgramFailed.with(match back {
+            Ok(()) => alloc::format!(
+                "{e}: the release is cancelled; {data}; the running release serves again\n"
+            ),
+            Err(b) => alloc::format!(
+                "{e}: the release is cancelled; {data}; the running release did not start again ({b}): ssh HOST reboot\n"
+            ),
+        }));
+    }
+    let up_ms = (crate::time::uptime_us() - started) / 1000;
+    apps::set_live(generation, false);
+    settle_memory();
+    hold(&ports, false);
+    log!(
+        "swap",
+        "generation {generation} in service ({what}): requests held {up_ms} ms"
+    );
+    let mut notes = "";
+    if !exclusive {
+        crate::migrate::made_compatible().await;
+    } else if in_place.is_empty()
+        && let Some(m) = apps::of(generation)
+        && crate::migrate::nothing_changed(m, generation).await
+    {
+        notes = NOTHING_CHANGED;
+    }
+    let after = if crate::migrate::for_release(&release.sha256).is_some_and(|r| r.exclusive) {
+        "a rollback returns code and data to the snapshot before the migration"
+    } else {
+        "otherwise back to the previous one without a reboot"
+    };
+    let answers = answers_now();
+    if let Some(p) = PREVIOUS.lock().replace(Previous {
+        generation: old,
+        running: before,
+        answers,
+    }) {
+        free_later(p.generation);
+    }
+    crate::executor::spawn(crate::boot::confirm_later());
+    Ok(alloc::format!(
+        "release {} is live after {what} (requests held {up_ms} ms, previous stopped in {stop_ms} ms)\n{notes}\
+         trial: confirmed after 5 min without a fault (or release confirm); {after}\n",
+        release.id
+    ))
+}
+
+/// Есть прежнее поколение, к которому можно вернуться без перезагрузки.
+pub fn can_revert() -> bool {
+    PREVIOUS.lock().is_some()
+}
+
+/// Выпуск подтверждён: прежнее поколение больше не нужно.
+pub fn confirmed() {
+    crate::rules::settled();
+    if let Some(p) = PREVIOUS.lock().take() {
+        log!(
+            "swap",
+            "release confirmed: generation {} freed when idle",
+            p.generation
+        );
+        free_later(p.generation);
+    }
+}
+
+/// Назад к прежнему поколению без перезагрузки: проба нездорова
+/// (`boot::confirm_later`) или `release rollback`. Ошибка — вернуться не
+/// вышло (прежнее не поднялось), подменённое работает; решает вызывающий.
+pub async fn revert(why: &str) -> Result<String, Refusal> {
+    let data = crate::migrate::for_trial().is_some_and(|r| r.exclusive);
+    revert_with(why, data).await
+}
+
+/// [`revert`]; `data` — и данные к снимку миграции (монопольная миграция или
+/// `release rollback --data`): тогда подменённое поколение сначала
+/// останавливается (запросы ждут во входной точке), затем том к снимку,
+/// затем прежнее поколение.
+pub async fn revert_with(why: &str, data: bool) -> Result<String, Refusal> {
+    if data && crate::migrate::for_trial().is_none() {
+        return Err(Code::NoTrial.with("no migration snapshot of the trial release"));
+    }
+    let Some(prev) = PREVIOUS.lock().take() else {
+        return Err(Code::NoRelease.with("no previous generation in memory"));
+    };
+    let (back, cur) = (prev.generation, apps::live());
+    // Надзор прежних экземпляров завершился вместе с ними (поколение было
+    // выведено); живой экземпляр — тот, что ещё дорабатывает. Терминатор
+    // TLS может жить в этом поколении — он не в счёт.
+    let m = apps::of(back).ok_or("no manifest")?;
+    let now = apps::of(cur).ok_or("no manifest")?;
+    let kept = now.kept_programs(m);
+    let stopping = programs(m, &kept).any(|(_, p)| {
+        apps::instances_of(p)
+            .iter()
+            .any(|(name, _)| user::find_process_in(name, back).is_some())
+    });
+    if stopping {
+        PREVIOUS.lock().replace(prev);
+        return Err(Code::Busy.with(alloc::format!("generation {back} is still stopping")));
+    }
+    let _overlap = apps::overlap();
+    // Его манифест — другой: списки прежнего поколения снова нужны.
+    if apps::get().is_some_and(|live| !core::ptr::eq(live, m)) {
+        crate::rules::stage(back, m, true);
+    }
+    log!(
+        "swap",
+        "WARNING: back to generation {back} ({why}): starting it"
+    );
+    crate::audit::record(
+        "release",
+        &alloc::format!("revert to generation {back}: {why}"),
+    );
+    if data || !now.replaced_in_place(m).is_empty() {
+        return revert_stopped(prev, cur, why, data).await;
+    }
+    let started = crate::time::uptime_us();
+    apps::unretire(back);
+    let lean = make_room(cur, back, &kept).await;
+    start(back, false, &kept);
+    if let Err(e) = ready(back, &kept).await {
+        log!(
+            "swap",
+            "WARNING: generation {back} did not start ({e}): generation {cur} keeps serving"
+        );
+        retire(back, &kept);
+        stop(back, false, &kept).await;
+        apps::set_lean(back, false);
+        apps::unpark(cur);
+        free_later(back);
+        return Err(Code::ProgramFailed.with(alloc::format!("the previous release did not start: {e}")));
+    }
+    let up_ms = (crate::time::uptime_us() - started) / 1000;
+    apps::set_live(back, true);
+    crate::gateway::close_idle_of(cur);
+    crate::release::revert_running(prev.running).await;
+    retire(cur, &kept);
+    log!(
+        "swap",
+        "generation {back} in service again ({up_ms} ms to start): stopping generation {cur}"
+    );
+    stop(cur, true, &kept).await;
+    settle_memory();
+    if lean {
+        apps::unpark(cur);
+        fill(back, &kept).await;
+    }
+    free_later(cur);
+    crate::audit::record(
+        "release",
+        &alloc::format!("reverted: generation {back} in service, trial cancelled"),
+    );
+    Ok(alloc::format!(
+        "back to the previous release without a reboot (started in {up_ms} ms); the trial release is cancelled\n"
+    ))
+}
+
+/// Назад к прежнему поколению с остановкой: подменённое — стоп, с `data` том —
+/// к снимку миграции, прежнее — запуск; запросы всё это время ждут.
+async fn revert_stopped(
+    prev: Previous,
+    cur: u32,
+    why: &str,
+    data: bool,
+) -> Result<String, Refusal> {
+    let back = prev.generation;
+    let ports = instance_ports(back, cur);
+    let started = crate::time::uptime_us();
+    hold(&ports, true);
+    retire(cur, &[]);
+    crate::gateway::close_idle_of(cur);
+    stop(cur, true, &[]).await;
+    apps::stop_jobs(cur).await;
+    gone(cur).await;
+    let data = match data {
+        true => Some(crate::migrate::restore(why).await),
+        false => None,
+    };
+    let up = restart_previous(back).await;
+    settle_memory();
+    hold(&ports, false);
+    if up.is_ok() {
+        crate::release::revert_running(prev.running).await;
+    } else {
+        // Прежнее не поднялось: проба остаётся отменённой только на диске —
+        // вызывающий перезагружает машину в действующий выпуск.
+        crate::release::staged_failed().await;
+    }
+    free_later(cur);
+    let held_ms = (crate::time::uptime_us() - started) / 1000;
+    let data = match data {
+        None => String::from("/data stays as it is"),
+        Some(Ok(_)) => String::from("/data is back to the snapshot before the migration"),
+        Some(Err(e)) => alloc::format!("WARNING: /data is not back to the snapshot: {e}"),
+    };
+    crate::audit::record(
+        "release",
+        &alloc::format!("reverted: generation {back}: {data}"),
+    );
+    match up {
+        Ok(()) => Ok(alloc::format!(
+            "back to the previous release without a reboot (requests held {held_ms} ms); {data}; the trial release is cancelled\n"
+        )),
+        Err(e) => Err(Code::ProgramFailed.with(alloc::format!(
+            "{data}; the previous release did not start: {e}"
+        ))),
+    }
+}
+
+/// Ждёт, пока экземпляры поколения слушают (у программ без порта — запущены).
+async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
+    let m = apps::of(generation).ok_or("no manifest")?;
+    let jobs_s: u64 = programs(m, kept)
+        .flat_map(|(i, _)| {
+            m.jobs
+                .iter()
+                .filter(move |j| j.when == wsos_manifest::When::Before(i))
+        })
+        .map(|j| u64::from(j.timeout_s))
+        .sum();
+    let deadline = crate::time::uptime_us() + (READY_MS + jobs_s * 1000) * 1000;
+    // Проверки готовности нового поколения должны пройти (404 на пути — отказ
+    // выпуска), кроме программ, которые не готовы и сейчас: пока нет базы,
+    // выпуск с исправлением не хуже прежнего.
+    let before: Vec<String> = match apps::live() {
+        live if live != generation => crate::readiness::down(live),
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .map(|(name, _)| name)
+    .collect();
+    loop {
+        if apps::job_failed(generation) {
+            return Err(String::from("a before job failed"));
+        }
+        let up = programs(m, kept).all(|(_, p)| {
+            let own = p.port.is_some() || p.listen.iter().all(|&l| crate::net::tcp::pool_exists(l));
+            let wanted = if apps::waits_for_memory(generation) { 1 } else { usize::MAX };
+            own && apps::instances_of(p).iter().take(wanted).all(|(name, port)| {
+                user::find_process_in(name, generation).is_some_and(|proc| {
+                    port.is_none_or(|port| {
+                        proc.is_ready() && crate::net::pipe::listening_in(port, generation)
+                    })
+                })
+            })
+        });
+        let unready: Vec<String> = crate::readiness::never(generation)
+            .into_iter()
+            .filter(|(name, _)| !before.contains(name))
+            .map(|(name, why)| alloc::format!("{name}: {why}"))
+            .collect();
+        if up && unready.is_empty() {
+            return Ok(());
+        }
+        if crate::time::uptime_us() >= deadline {
+            if up {
+                return Err(alloc::format!("not ready: {}", unready.join("; ")));
+            }
+            return Err(alloc::format!(
+                "new instances did not start listening in {} s",
+                (READY_MS / 1000) + jobs_s
+            ));
+        }
+        crate::timer::sleep_ms(POLL_MS).await;
+    }
+}
+
+/// Останавливает экземпляры поколения: `gentle` — дождаться начатых
+/// запросов (соединений входной точки с ним), `SIGTERM`, через
+/// `stop_timeout_s` — `SIGKILL`; иначе сразу `SIGKILL` (поколение запросов
+/// не получало). Задания `before`, если ещё идут, тоже. Программа с
+/// `replace = "stop-first"` могла работать с прежнего поколения.
+async fn stop(generation: u32, gentle: bool, kept: &[String]) {
+    let Some(m) = apps::of(generation) else { return };
+    let now = crate::time::uptime_us;
+    let start = now();
+    let mut procs: Vec<(alloc::sync::Arc<user::Process>, Option<u16>, u64)> = Vec::new();
+    for (_, p) in programs(m, kept) {
+        for (name, port) in apps::instances_of(p) {
+            let here = user::find_process_in(&name, generation);
+            let proc = here.or_else(|| user::find_process(&name).filter(|_| p.stop_first));
+            if let Some(proc) = proc {
+                procs.push((proc, port, start + u64::from(p.stop_timeout_s) * 1_000_000));
+            }
+        }
+    }
+    if !gentle {
+        // Экземпляры, задания `before` и всё прочее поколения.
+        user::kill_generation(generation, kept);
+        return;
+    }
+    loop {
+        // Соединение, отпущенное после ответа, возвращается в свободные, пока
+        // поколение ещё в работе (монопольная миграция останавливает его до
+        // переключения): закрывать их на каждом шаге, иначе остановка ждёт
+        // `stop_timeout_s` целиком.
+        crate::gateway::close_idle_of(generation);
+        if !procs.iter().any(|(p, port, until)| {
+            port.is_some_and(|port| crate::net::pipe::open(port, generation) > 0)
+                && now() < *until
+                && p.finished_code().is_none()
+        }) {
+            break;
+        }
+        crate::timer::sleep_ms(POLL_MS).await;
+    }
+    for (p, _, _) in &procs {
+        user::post_signal(p, SIGTERM);
+    }
+    loop {
+        let mut waiting = false;
+        for (p, _, until) in &procs {
+            if p.finished_code().is_none() {
+                if now() >= *until {
+                    p.kill();
+                } else {
+                    waiting = true;
+                }
+            }
+        }
+        if !waiting {
+            break;
+        }
+        crate::timer::sleep_ms(POLL_MS).await;
+    }
+}
+
+/// Прежнее поколение остановлено: память делят программы нынешнего.
+fn settle_memory() {
+    if let Some(m) = apps::get() {
+        apps::check_memory(m);
+    }
+}
+
+/// Файлы и память поколения — когда его процессов не осталось (терминатор
+/// TLS держит поколение, в котором запущен, до своего перезапуска).
+fn free_later(generation: u32) {
+    crate::executor::spawn(async move {
+        while user::generation_alive(generation, &[]) {
+            crate::timer::sleep_ms(FREE_POLL_MS).await;
+        }
+        crate::rules::forget(generation);
+        apps::forget_manifest(generation);
+        let nodes = crate::fs::remove_generation(generation);
+        // Файл выпуска мог ещё уходить клиенту: его байты — память слоя.
+        while crate::assets::pinned(generation) {
+            crate::timer::sleep_ms(FREE_POLL_MS).await;
+        }
+        let staged = {
+            let mut s = STAGED.lock();
+            s.iter()
+                .position(|e| e.0 == generation)
+                .map(|i| s.remove(i).1)
+        };
+        if let Some(st) = staged {
+            st.free();
+        }
+        log!("swap", "generation {generation} freed ({nodes} files)");
+    });
+}

@@ -1,0 +1,18 @@
+# Манифест проверки этапа 8 (tools/test-control.sh): приложение и
+# управляющий процесс в режиме shadow.
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+# Без фоновой JIT-компиляции. Под QEMU TCG компиляция медленная, и многоуровневый
+# JIT Bun 1.4.5 падает с abort() при вызове обработчика fetch (выход из DFG-кода
+# или переход DFG → FTL). Это ошибка Bun: на Linux 6.14 под тем же TCG она
+# воспроизводится в 4 прогонах из 4. Из-за неё тест получал 502 вместо EACCES.
+env = ["BUN_JSC_useConcurrentJIT=0"]
+
+[program.control]
+command = ["/bin/bun", "/app/control.js"]
+profile = "bun"
+control = "shadow"
+env = ["SEASON=360"]

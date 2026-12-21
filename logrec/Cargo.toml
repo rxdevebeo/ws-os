@@ -1,0 +1,8 @@
+[package]
+name = "wsos-logrec"
+description = "Запись лога WS-OS: двоичный вид, кольцо в памяти, куски файла на томе и вывод текстом, NDJSON или logfmt. Собирается и для ядра, и на хосте (тесты, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

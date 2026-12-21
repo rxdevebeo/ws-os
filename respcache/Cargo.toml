@@ -1,0 +1,8 @@
+[package]
+name = "wsos-respcache"
+description = "Кэш ответов входной точки WS-OS: правила Cache-Control, допуск TinyLFU, вытеснение CLOCK, объединение промахов, stale-while-revalidate, инвалидация. Собирается и для ядра, и на хосте (тесты)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

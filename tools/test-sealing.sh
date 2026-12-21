@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+# Ключ хранилища, запечатанный в TPM (kernel/src/vaultkey.rs),
+# в QEMU со swtpm:
+#   first     первая загрузка: питание пропало до первой записи на том; ключ,
+#             ключ хоста и журнал — свои, закрытые секреты образа не читаются;
+#             программа ждёт secret set; запасной ключ выдаётся один раз;
+#             после перезагрузки всё открывается само;
+#   release   выпуск с новым ядром: обрыв до заголовка выпусков и после него,
+#             проба открывает ключ, отмена стирает её копию; подтверждение
+#             стирает копию прежнего ядра (обрыв до стирания), откат запечатывает
+#             её заново (обрыв до заголовка);
+#   image     другой образ: машина заперта, но доступна; чужой запасной ключ —
+#             отказ, верный открывает всё без перезагрузки, и копии пишутся
+#             заново; другой TPM — vault reset и tools/secrets-send.sh;
+#   none      без TPM ключ не запечатан, и status это говорит; tpm =
+#             "required" не даёт программам запуститься.
+#   PARTS     какие части выполнить (все; каждая следующая продолжает прежнюю,
+#             none — сама по себе)
+# Обрывы — в паузах ядра с фичей seal-cut-test: QEMU убивают, и на дисках
+# остаётся то, что ядро успело записать.
+#
+# Нужны swtpm и OVMF (переменная OVMF — как у tools/qemu.sh).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+command -v swtpm >/dev/null || { echo "skip sealing: нет swtpm"; exit 0; }
+source tools/env.sh
+source tools/qemu-server.sh
+source tools/swtpm.sh
+PARTS=${PARTS:-first release image none}
+# Отладочное ядро считает SHA-256 и подписи минутами.
+# Запечатывание — только при измеренной загрузке: UEFI, что бы ни стояло в окружении.
+export FIRMWARE=uefi PROFILE=${PROFILE:-release} WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 FEATURES=seal-cut-test
+
+mkdir -p out
+work=$(mktemp -d out/test-sealing.XXXXXX)
+keys=$(mktemp -d)
+secrets=$keys/secrets
+qemu=
+off() {
+    [[ -n $qemu ]] || return 0
+    kill -9 "$qemu" 2>/dev/null || true
+    wait "$qemu" 2>/dev/null || true
+    qemu=
+}
+cleanup() {
+    off
+    stop_tpm
+    rm -rf "$keys"
+}
+trap cleanup EXIT
+
+mkdir -p "$secrets/audit" "$secrets/release" "$secrets/vault" "$secrets/program/app" "$work/rootfs/bin"
+random_hex() { python3 -c 'import secrets; print(secrets.token_hex(32))'; }
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
+ssh-keygen -q -t ed25519 -N "" -C release -f "$keys/release"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-revoked -f "$keys/revoked"
+cat "$keys/client.pub" "$keys/revoked.pub" >"$keys/authorized_keys"
+image_host=$(ssh-keygen -lf "$keys/host_ed25519.pub" | cut -d' ' -f2)
+# Закрытые секреты в образе — нарочно: машина с TPM их не берёт.
+random_hex >"$secrets/audit/key"
+random_hex >"$secrets/vault/key"
+echo "from-the-image" >"$secrets/program/app/token"
+cp "$keys/release.pub" "$secrets/release/ed25519.pub"
+echo allow >"$secrets/release/kernel"
+
+cargo build -q -p wsos-userland --target x86_64-unknown-none --release --target-dir "$WSOS_TARGET_DIR"
+cp "$WSOS_TARGET_DIR/x86_64-unknown-none/release/secret" "$work/rootfs/bin/app"
+manifest() { # manifest ФАЙЛ [СТРОКА]
+    cat >"$1" <<EOF
+volume = true
+audit = true
+${2:-}
+
+[program.app]
+command = ["/bin/app"]
+profile = "unrestricted"
+secrets = ["token"]
+secret_env = ["TOKEN=token"]
+
+[job.once]
+command = ["/bin/app"]
+profile = "unrestricted"
+console = true
+timeout_s = 5
+EOF
+}
+manifest "$work/app.toml"
+export WSOS_SSH_DIR=$keys ROOTFS=$work/rootfs SECRETS=$secrets MANIFEST=$work/app.toml \
+    MEMORY=1G CPU=max DISK= TIMEOUT=240 DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
+truncate -s 160M "$DATA_DISK"
+truncate -s 160M "$RELEASE_DISK"
+image() { # image ИМЯ: образ из нынешних секретов и манифеста
+    OUT=$work/$1.img tools/build.sh >"$work/build-$1.txt" 2>&1 ||
+        { tail -20 "$work/build-$1.txt" >&2; echo "FAIL sealing: сборка $1" >&2; exit 1; }
+}
+image one
+# Ядра выпусков — то же ядро с лишним байтом в конце: другой SHA-256, другой PCR 11.
+for k in k1 k2; do
+    { cat "$work/one.kernel"; printf '%s' "$k"; } >"$work/$k.kernel"
+    wsos_bundle "$work/$k.img" --rootfs "$ROOTFS" --manifest "$MANIFEST" --kernel "$work/$k.kernel" >/dev/null
+    ssh-keygen -q -Y sign -f "$keys/release" -n wsos-release "$work/$k.img" </dev/null
+done
+
+run_ssh() {
+    timeout "${WAIT:-90}" ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile="$keys/known" -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes \
+        -i "$keys/client" wsos@127.0.0.1 "$@"
+}
+console() { run_ssh "$@" </dev/null; }
+# Отозванный ключ образа (key del) не входит — и запертая машина это помнит.
+revoked() {
+    timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/revoked" wsos@127.0.0.1 version \
+        </dev/null >/dev/null 2>&1 && fail "отозванный ключ входит: $1"
+    return 0
+}
+retry() { # retry СЕКУНД КОМАНДА…
+    local n=$1
+    shift
+    for ((i = 0; i < n * 4; i++)); do
+        "$@" && return 0
+        sleep .25
+    done
+    return 1
+}
+wait_log() { retry "$2" grep -aq "$1" "$log"; }
+shown() { grep -a "vault:\|release:\|chain:\|apps:\|panic\|EXCEPTION" "$log" | tail -25; }
+image=$work/one.img
+n=0
+boot() {
+    off
+    [[ $n == 0 ]] || cp "$log" "$work/boot$n.log"
+    n=$((n + 1))
+    rm -f "$keys/known"
+    start_server sealing "$image"
+    trap cleanup EXIT
+}
+# Обрыв питания в паузе $1.
+cut_at() {
+    wait_log "vault: test: $1" 60 || fail "нет паузы «$1»: $(shown)"
+    off
+}
+reboot() {
+    out=$(console reboot) || fail "reboot: $out"
+    retry 60 gone || fail "после reboot QEMU не остановился"
+    qemu=
+    boot
+}
+gone() { ! kill -0 "$qemu" 2>/dev/null; }
+open_log="vault: the vault key is unsealed by the TPM"
+opened() {
+    wait_log "$open_log" 5 || fail "ключ не открылся: $(shown)"
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+}
+copies() { # copies ЧИСЛО: столько копий ключа на томе
+    has_copies() { [[ $(console vault | grep -c '^copy ') == "$1" ]]; }
+    retry 15 has_copies "$1" || fail "копий ключа не $1: $(console vault)"
+}
+host_of() { ssh-keygen -lf "$keys/known" | cut -d' ' -f2; }
+state() { console status --json | python3 -I -c 'import json,sys; v=json.load(sys.stdin); print(v["vault"]["state"], v["vault"]["spare_taken"], v["health"])'; }
+send_release() { cat "$work/$1.img.sig" "$work/$1.img" | run_ssh release set; }
+part() { [[ " $PARTS " == *" $1 "* ]]; }
+
+start_tpm "$work/tpm" || { echo "FAIL sealing: swtpm: $(cat "$work/tpm/log")"; exit 1; }
+
+if part first; then
+    # Пауза — ещё при загрузке, до HTTP: ждать его поздно.
+    WSOS_READY_LOG="vault: test: a new key" boot
+    cut_at "a new key, not on the volume"
+    boot
+    wait_log "vault: first boot: a new vault key is made and sealed in the TPM" 5 || fail "первая загрузка: $(shown)"
+    wait_log "vault: test: a new key" 5
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    echo "ok   питание пропало до первой записи: следующая загрузка — снова первая"
+    grep -aq "WARNING: secrets of the image are not used.*audit/key.*vault/key" "$log" || fail "о секретах образа не сказано: $(shown)"
+    host=$(host_of)
+    [[ $host != "$image_host" ]] || fail "ключ хоста — из образа"
+    wait_log "apps: app: waiting for secrets token" 30 || fail "программа не ждёт секрета: $(shown)"
+    grep -aq "audit = true, but there is no key" "$log" || fail "журнал включён ключом образа"
+    [[ $(state) == "sealed False unhealthy" ]] || fail "status: $(state)"
+    out=$(console ps)
+    grep -q "app .*waiting for secrets token" <<<"$out" || fail "ps: $out"
+    out=$(run_ssh secret set app token <<<"first-value") || fail "secret set: $out"
+    grep -q "saved on the data volume (encrypted)" <<<"$out" || fail "secret set: $out"
+    wait_log "token: 11 bytes" 30 || fail "программа не запустилась: $(shown)"
+    audit_key=$(random_hex)
+    out=$(run_ssh audit rekey <<<"$audit_key") || fail "audit rekey: $out"
+    grep -q "journal on" <<<"$out" || fail "audit rekey: $out"
+    echo "ok   первая загрузка: ключи свои, образ не нужен; программа дождалась secret set, журнал — audit rekey"
+    spare=$(console vault spare | head -1)
+    [[ $spare =~ ^([0-9a-f]{8}-){7}[0-9a-f]{8}$ ]] || fail "запасной ключ: $spare"
+    out=$(console vault spare) && fail "запасной ключ выдан дважды: $out"
+    [[ $(state) == "sealed True ok" ]] || fail "status: $(state)"
+    copies 1
+    out=$(console key del "$(ssh-keygen -lf "$keys/revoked.pub" | cut -d' ' -f2)") || fail "key del: $out"
+    revoked "после key del"
+    # Ни ключа, ни секрета на дисках открыто нет.
+    grep -aq "first-value\|$audit_key\|${spare:0:17}" "$DATA_DISK" "$log" && fail "секрет открыто на томе или в логе"
+    reboot
+    opened
+    [[ $(host_of) == "$host" ]] || fail "ключ хоста сменился после перезагрузки"
+    wait_log "token: 11 bytes" 30 || fail "секрет после перезагрузки: $(shown)"
+    grep -aq "audit: journal on" "$log" || fail "журнал после перезагрузки: $(shown)"
+    [[ $(state) == "sealed True ok" ]] || fail "status: $(state)"
+    echo "ok   перезагрузка: TPM открыл ключ, секрет, журнал и ключ хоста на месте"
+fi
+
+if part release; then
+    send_release k1 >"$work/set.txt" 2>&1 &
+    cut_at "copies written, the release header is not"
+    boot
+    opened
+    out=$(console release)
+    grep -q "trial" <<<"$out" && fail "заголовок выпусков записан раньше копии: $out"
+    copies 1
+    echo "ok   обрыв между копией и заголовком: выпуска нет, лишняя копия стёрта"
+    out=$(send_release k1) || fail "release set: $out"
+    off
+    boot
+    wait_log "chain: starting kernel" 5 || fail "ядро выпуска не запущено: $(shown)"
+    opened
+    wait_log "token: 11 bytes" 30 || fail "секрет с ядром выпуска: $(shown)"
+    copies 2
+    out=$(console release cancel) || fail "release cancel: $out"
+    cut_at "the release header is written, old copies are not erased"
+    boot
+    grep -aq "chain: starting kernel" "$log" && fail "отменённый выпуск запущен"
+    opened
+    copies 1
+    echo "ok   проба с новым ядром открыла ключ; после отмены и обрыва её копия стёрта"
+    out=$(send_release k1) || fail "release set: $out"
+    reboot
+    opened
+    out=$(console release confirm) || fail "release confirm: $out"
+    out=$(send_release k2) || fail "release set k2: $out"
+    copies 3
+    reboot
+    opened
+    out=$(console release confirm) || fail "release confirm: $out"
+    cut_at "the release header is written, old copies are not erased"
+    boot
+    opened
+    copies 2
+    echo "ok   подтверждён выпуск с другим ядром: копия прежнего стёрта и после обрыва"
+    console release rollback >"$work/rollback.txt" 2>&1 &
+    cut_at "copies written, the release header is not"
+    boot
+    opened
+    console release | grep -q "trial" && fail "откат записан раньше копии"
+    copies 2
+    out=$(console release rollback) || fail "release rollback: $out"
+    copies 3
+    reboot
+    k1=$(sha256sum "$work/k1.kernel" | cut -c1-12)
+    wait_log "chain: starting kernel $k1" 5 || fail "откат запустил не прежнее ядро: $(shown)"
+    opened
+    echo "ok   откат: прежнему ядру копия записана заново, обрыв её не портит"
+fi
+
+if part image; then
+    # Другой образ — собранный как положено: закрытых секретов в нём нет.
+    SEAL=1 image two
+    grep -aq "$(cat "$secrets/audit/key")\|from-the-image\|vault/key\|host_ed25519" "$work/two.ramdisk" && fail "секреты в образе с SEAL=1"
+    grep -aq "from-the-image" "$work/one.ramdisk" || fail "проверка секретов в образе не видит их и без SEAL=1"
+    off
+    image=$work/two.img
+    WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
+    wait_log "vault: ERROR: the vault key does not open: no copy of the key for this boot" 5 || fail "другой образ открыл ключ: $(shown)"
+    retry 60 console status >/dev/null || fail "SSH запертой машины не отвечает: $(shown)"
+    [[ $(state) == "locked True unhealthy" ]] || fail "status: $(state)"
+    revoked "на запертой машине"
+    [[ $(host_of) != "$host" && $(host_of) != "$image_host" ]] || fail "ключ хоста запертой машины: $(host_of)"
+    out=$(run_ssh secret set app token <<<"x") && fail "secret set на запертой машине: $out"
+    out=$(send_release k1 2>&1) && fail "release set на запертой машине: $out"
+    grep -q "vault recover first" <<<"$out" || fail "release set: $out"
+    out=$(random_hex | run_ssh vault recover) && fail "чужой запасной ключ принят: $out"
+    grep -aq "token: " "$log" && fail "программа запущена без секрета"
+    out=$(run_ssh vault recover <<<"${spare^^}") || fail "vault recover: $out"
+    wait_log "token: 11 bytes" 30 || fail "программа не дождалась ключа: $(shown)"
+    [[ $(state) == "sealed True ok" ]] || fail "status после ключа: $(state); $(shown)"
+    grep -aq "audit: journal on" "$log" || fail "журнал после ключа: $(shown)"
+    copies 3
+    reboot
+    opened
+    [[ $(host_of) == "$host" ]] || fail "ключ хоста после запасного ключа: $(host_of)"
+    echo "ok   другой образ: машина заперта и доступна; запасной ключ вернул всё, копии — под новый образ"
+
+    console volume export --system >"$work/backup.tar" || fail "volume export"
+    tar tf "$work/backup.tar" >"$work/backup.txt"
+    grep -q "wsos/vault$" "$work/backup.txt" || fail "в выгрузке нет секретов: $(cat "$work/backup.txt")"
+    grep -q "vault-key" "$work/backup.txt" && fail "копии ключа — в выгрузке"
+    off
+    stop_tpm
+    start_tpm "$work/tpm2" || fail "swtpm: $(cat "$work/tpm2/log")"
+    WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    [[ $(state) == "locked True unhealthy" ]] || fail "другой TPM: $(state)"
+    out=$(console vault reset) || fail "vault reset: $out"
+    [[ $(state) == "locked True unhealthy" ]] || fail "vault reset без confirm: $(state)"
+    out=$(console vault reset confirm) || fail "vault reset confirm: $out"
+    [[ $(state) == "sealed False unhealthy" ]] || fail "после vault reset: $(state)"
+    revoked "после vault reset"
+    # Доставка всего каталога; ключ хоста — только с верным отпечатком.
+    deliver() {
+        WSOS_KNOWN_HOSTS=$keys/pinned WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1)) \
+            HOST_FINGERPRINT=${1:-} tools/secrets-send.sh 127.0.0.1 "$secrets" 2>&1
+    }
+    echo "second" >"$secrets/program/app/token"
+    out=$(deliver) && fail "secrets-send без отпечатка: $out"
+    out=$(deliver "$image_host") && fail "secrets-send с чужим отпечатком: $out"
+    out=$(deliver "$(host_of)") || fail "secrets-send: $out"
+    grep -q "запасной ключ не забран" <<<"$out" || fail "secrets-send: $out"
+    wait_log "token: 6 bytes" 30 || fail "программа после vault reset: $(shown)"
+    grep -aq "audit: journal on" "$log" || fail "журнал после secrets-send: $(shown)"
+    reboot
+    opened
+    wait_log "token: 6 bytes" 30 || fail "секрет после vault reset: $(shown)"
+    # Выгрузка машины с другим ключом: данные принимаются, её служебные файлы — нет.
+    out=$(run_ssh volume import --replace --system <"$work/backup.tar") || fail "volume import: $out"
+    grep -q "system files are from a machine with another vault key" <<<"$out" || fail "volume import: $out"
+    retry 60 gone || fail "после volume import QEMU не остановился"
+    qemu=
+    boot
+    opened
+    wait_log "token: 6 bytes" 30 || fail "секрет после volume import: $(shown)"
+    echo "ok   другой TPM: vault reset — новый ключ, прежних секретов нет; secrets-send.sh передал их заново"
+fi
+
+if part none; then
+    off
+    stop_tpm
+    rm -f "$DATA_DISK" "$RELEASE_DISK"
+    truncate -s 160M "$DATA_DISK"
+    truncate -s 160M "$RELEASE_DISK"
+    image=$work/one.img
+    boot
+    wait_log "vault: the vault key is not sealed: no TPM 2.0" 5 || fail "без TPM: $(shown)"
+    wait_log "token: 14 bytes" 30 || fail "секрет образа: $(shown)"
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    [[ $(state) == "image False ok" ]] || fail "status: $(state)"
+    [[ $(host_of) == "$image_host" ]] || fail "ключ хоста не из образа"
+    out=$(console vault spare) && fail "запасной ключ без TPM: $out"
+    manifest "$work/required.toml" 'tpm = "required"'
+    MANIFEST=$work/required.toml image three
+    off
+    image=$work/three.img
+    WSOS_EXPECT_ERROR='apps: ERROR: tpm = "required"' boot
+    wait_log 'apps: ERROR: tpm = "required", but the vault key is not sealed: no TPM 2.0: no programs started' 30 || fail "tpm = required: $(shown)"
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    [[ $(state) == "image False unhealthy" ]] || fail "status: $(state)"
+    out=$(console run once) && fail "задание запущено без TPM: $out"
+    grep -aq "token: " "$log" && fail "программа запущена без TPM"
+    echo "ok   без TPM: секреты образа, status говорит; tpm = \"required\" — программ нет"
+fi
+cp "$log" "$work/boot$n.log"
+grep -l "EXCEPTION\|panicked" "$work"/boot*.log && fail "ошибка в логе ядра"
+echo "ok   sealing: загрузок $n"

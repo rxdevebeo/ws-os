@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Мягкая остановка программ (FAILURES П14, этап 15) в QEMU: Bun
+# (userland/js/load.js) за входной точкой, SIGTERM у Bun не обработан —
+# не оборвать запросы должно ядро.
+#   - restart с консоли при instances = 2 под нагрузкой: экземпляры по
+#     одному, все ответы 200, начатые медленные запросы (/work 2 с) доходят;
+#   - то же при instances = 1: пока замена поднимается, запросы ждут во
+#     входной точке, а не получают 502;
+#   - reboot с консоли: начатый медленный запрос доходит до перезагрузки.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
+[[ -x $BUN ]] || { echo "skip stop: нет $BUN"; exit 0; }
+rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+source tools/env.sh
+source tools/qemu-server.sh
+
+work=out/test-stop
+keys=$work/ssh
+rm -rf "$work"
+mkdir -p "$keys"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
+cp "$keys/client.pub" "$keys/authorized_keys"
+export WSOS_SSH_DIR=$keys
+export ROOTFS=$rootfs MEMORY=2G CPU=max SMP=2 TIMEOUT=300 APP_PORT=3000
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+app=http://127.0.0.1:$((HOST_PORT + 2))
+console() {
+    timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
+}
+wait_log() {
+    for ((i = 0; i < $2; i++)); do
+        grep -aq "$1" "$log" && return 0
+        sleep 1
+    done
+    return 1
+}
+manifest() { # manifest ЭКЗЕМПЛЯРОВ
+    cat >"$work/m$1.toml" <<EOF
+gateway_rate_per_ip = 1000000
+gateway_burst_per_ip = 2000000
+gateway_conns_per_ip = 64
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+instances = $1
+stop_timeout_s = 15
+EOF
+    echo "$work/m$1.toml"
+}
+boot() { # boot ЭКЗЕМПЛЯРОВ
+    if [[ -n ${qemu:-} ]]; then
+        kill $qemu 2>/dev/null || true
+        wait $qemu 2>/dev/null || true
+    fi
+    MANIFEST=$(manifest "$1") start_server stop
+    for ((i = 0; i < 120; i++)); do
+        curl --silent --fail --max-time 5 "$app/" >/dev/null && break
+        sleep 1
+    done
+    wait_log "user: app[.0-9]*\[[0-9]*\]: listening:" 60 || fail "программа не слушает"
+}
+
+# Нагрузка во время restart: 8 потоков коротких запросов и медленные /work
+# 2 с, начатые перед restart. Печатает сводку кодов.
+load_during_restart() { # load_during_restart МЕТКА
+    python3 -I - "$app" "$((HOST_PORT + 1))" "$keys/client" "$log" <<'EOF'
+import collections, subprocess, sys, threading, time, urllib.request, urllib.error
+app, ssh_port, key, log = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+codes = collections.Counter()
+slow = collections.Counter()
+stop = threading.Event()
+def get(path, timeout):
+    try:
+        with urllib.request.urlopen(app + path, timeout=timeout) as r:
+            r.read()
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception as e:
+        return type(e).__name__
+def short():
+    while not stop.is_set():
+        codes[get("/", 40)] += 1
+def slow_one():
+    slow[get("/work?ms=2000", 40)] += 1
+threads = [threading.Thread(target=short) for _ in range(8)]
+for t in threads: t.start()
+time.sleep(1)
+slows = [threading.Thread(target=slow_one) for _ in range(4)]
+for t in slows: t.start()
+time.sleep(0.3)
+out = subprocess.run(["timeout", "60", "ssh", "-F", "/dev/null", "-p", ssh_port, "-o", "StrictHostKeyChecking=no",
+    "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+    "-i", key, "wsos@127.0.0.1", "restart app"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+assert "restarting" in out.stdout, out.stdout + out.stderr
+deadline = time.time() + 90
+while time.time() < deadline and "restart app: done" not in open(log, errors="replace").read():
+    time.sleep(0.2)
+time.sleep(1)
+stop.set()
+for t in threads + slows: t.join()
+print(f"short {dict(codes)} slow {dict(slow)} done {'restart app: done' in open(log, errors='replace').read()}")
+EOF
+}
+
+for n in 2 1; do
+    boot "$n"
+    old=$(grep -ac "user: app[.0-9]*\[[0-9]*\]: listening:" "$log")
+    out=$(load_during_restart) || fail "instances=$n: нагрузка: $out"
+    grep -q "done True" <<<"$out" || fail "instances=$n: restart не закончился: $out $(grep -a 'apps:' "$log" | tail -3)"
+    grep -Eq "short \{200: [0-9]+\} slow \{200: 4\}" <<<"$out" || fail "instances=$n: не все ответы 200: $out"
+    new=$(grep -ac "user: app[.0-9]*\[[0-9]*\]: listening:" "$log")
+    ((new >= old + n)) || fail "instances=$n: экземпляры не перезапущены ($old -> $new)"
+    grep -aq "restart app.*: exited on SIGTERM" "$log" || fail "instances=$n: нет выхода по SIGTERM: $(grep -a 'restart app' "$log")"
+    echo "ok   restart при instances=$n под нагрузкой: $out"
+done
+
+# reboot: начатый медленный запрос доходит, программы остановлены до сброса.
+curl --silent --max-time 30 --write-out '%{http_code}' "$app/work?ms=3000" >"$work/slow.out" &
+slow_pid=$!
+sleep 0.5
+console reboot >/dev/null || true
+wait $slow_pid || true
+grep -q "work 3000 ms" "$work/slow.out" || fail "reboot оборвал начатый запрос: $(cat "$work/slow.out")"
+wait_log "apps: programs stopped in" 30 || fail "reboot без мягкой остановки: $(grep -a 'apps:\|user:' "$log" | tail -3)"
+echo "ok   reboot: начатый запрос дошёл, программы остановлены ($(grep -ao 'programs stopped in [0-9]* ms' "$log"))"
+grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+echo "ok   stop"

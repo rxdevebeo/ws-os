@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Платежи через шлюз исходящего HTTP (docs/technical/EGRESS.md, канал refuse с
+# правилами) в QEMU; поставщик API — на хосте по HTTPS (tools/out-mock.py):
+#   1. разрешённая операция доходит с ключом, программа ключа не видит;
+#   2. сумма сверх предела, чужой путь и лишнее поле до поставщика не доходят;
+#   3. программа без права не достаёт ни шлюза, ни поставщика напрямую;
+#   4. ответ поставщика с ключом внутри программе не отдаётся;
+#   5. суточная квота переживает обрыв питания;
+#   6. ключа нет в логе.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
+[[ -x $BUN ]] || { echo "skip broker: нет $BUN"; exit 0; }
+tls_bin=$(tools/tls-rs.sh) || { echo "skip broker: шлюз не собрался"; exit 0; }
+source tools/env.sh
+mkdir -p out
+work=$(mktemp -d out/test-broker.XXXXXX)
+keys=$(mktemp -d)
+export HOST_PORT=${HOST_PORT:-18480} FIRMWARE=${FIRMWARE:-bios}
+MOCK_PORT=18491 # как в manifests/out-pay.toml
+mock=$work/mock
+vm=
+mock_pid=
+log=
+stop() {
+    [[ -n $vm ]] || return 0
+    kill -9 "$vm" 2>/dev/null || true
+    wait "$vm" 2>/dev/null || true
+    vm=
+}
+cleanup() {
+    stop
+    [[ -z $mock_pid ]] || kill "$mock_pid" 2>/dev/null || true
+    rm -f "${keys:?}"/{host_ed25519,client}{,.pub} "${keys:?}/authorized_keys"
+    rmdir "${keys:?}"
+}
+trap cleanup EXIT
+fail() {
+    echo "FAIL broker: $*, лог: $log, поставщик: $mock" >&2
+    exit 1
+}
+mkdir -p "$mock" "$work/config/ssh" "$work/config/program/out"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj "/CN=broker mock CA" \
+    -addext "basicConstraints=critical,CA:TRUE" -keyout "$mock/ca.key" -out "$mock/ca.pem" 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=broker mock" \
+    -keyout "$mock/leaf.key" -out "$mock/leaf.csr" 2>/dev/null
+printf 'subjectAltName=IP:10.0.2.2\nbasicConstraints=CA:FALSE\n' >"$mock/ext"
+openssl x509 -req -in "$mock/leaf.csr" -CA "$mock/ca.pem" -CAkey "$mock/ca.key" -CAcreateserial -days 30 \
+    -extfile "$mock/ext" -out "$mock/leaf.pem" 2>/dev/null
+cat "$mock/leaf.key" "$mock/leaf.pem" >"$mock/server.pem"
+touch "$mock/requests"
+python3 -I tools/out-mock.py "127.0.0.1:$MOCK_PORT" "$mock" >"$mock/out" 2>&1 &
+mock_pid=$!
+for ((i = 0; i < 50; i++)); do
+    grep -q ready "$mock/out" && break
+    sleep .2
+done
+grep -q ready "$mock/out" || fail "поставщик не запустился: $(cat "$mock/out")"
+
+for key in host_ed25519 client; do ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"; done
+cp "$keys/client.pub" "$keys/authorized_keys"
+python3 -I tools/ssh-keys.py host-seed "$keys/host_ed25519" >"$work/config/ssh/host_ed25519"
+secret=hidden-$RANDOM$RANDOM$RANDOM
+echo "$secret" >"$work/config/program/out/pay_key"
+cp "$mock/ca.pem" "$work/config/program/out/provider_ca"
+rootfs=$(ROOTFS=$work/root BUN=$BUN TLS_BIN=$tls_bin tools/bun-rootfs.sh)
+[[ -x $rootfs/bin/wsos-out ]] || fail "нет /bin/wsos-out в rootfs"
+cat >"$rootfs/app/out.toml" <<EOF
+[app.app]
+listen = 7001
+channels = ["pay"]
+
+[channel.pay]
+to = "https://10.0.2.2:$MOCK_PORT"
+overflow = "refuse"
+secret = "pay_key"
+forward = ["Idempotency-Key"]
+
+[allow.refund]
+channel = "pay"
+request = "POST /v1/refunds"
+body = "form"
+fields = ["amount", "currency"]
+max = ["amount=5000"]
+values = ["currency=eur|usd"]
+per_day = 2
+
+[allow.read]
+channel = "pay"
+request = "GET /v1/*"
+EOF
+WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" WSOS_RESTART=1 \
+    MANIFEST=manifests/out-pay.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
+    { tail -30 "$work/build.log" >&2; exit 1; }
+truncate -s 256M "$work/data.img"
+
+wait_for() { # wait_for СЕКУНД КОМАНДА…
+    for ((w = 0; w < $1 * 2; w++)); do
+        "${@:2}" >/dev/null 2>&1 && return 0
+        sleep .5
+    done
+    return 1
+}
+boot() { # boot ИМЯ
+    log=$work/$1.log
+    MACHINE=q35 MEMORY=2G CPU=max APP_PORT=3000 TLS_PORT=3100 IMG="$work/wsos.img" DISK= RELEASE_DISK= \
+        DATA_DISK="$work/data.img" tools/qemu.sh </dev/null >"$log" 2>&1 &
+    vm=$!
+    wait_for 120 grep -aq "wsos-out: app: port 7001" "$log" || fail "шлюз не запустился"
+    wait_for 60 curl -sf "$app/" || fail "app не отвечает"
+    wait_for 60 curl -sf "$other/" || fail "other не отвечает"
+}
+app=http://127.0.0.1:$((HOST_PORT + 2))
+other=http://127.0.0.1:$((HOST_PORT + 3))
+# ask ПРОГРАММА АДРЕС [АРГУМЕНТЫ curl…] — тело и код ответа
+ask() { curl -s --max-time 60 -w '%{http_code}' "${@:3}" "$1/?to=$2"; }
+pay=http://127.0.0.1:7001/pay
+# Чужой секрет и запрещённое соединение — признаки взлома: адрес, чей запрос
+# был в работе, ядро банит. Здесь это сам тест.
+forgive() {
+    timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes \
+        -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 unban 10.0.2.2 </dev/null >/dev/null || true
+}
+seen() { wc -l <"$mock/requests"; }
+
+boot first
+got=$(ask "$app" $pay/v1/refunds -d 'amount=100&currency=eur' -H 'Idempotency-Key: k1' -H 'X-Other: no')
+[[ $got == '{"id": "re_1"}201' ]] || fail "возврат: $got"
+python3 -I - "$mock/requests" "$secret" <<'PY' || fail "запрос у поставщика"
+import json, sys
+(r,) = [json.loads(l) for l in open(sys.argv[1])]
+h = {k.lower(): v for k, v in r["headers"].items()}
+assert (r["method"], r["path"], r["body"]) == ("POST", "/v1/refunds", "amount=100&currency=eur"), r
+assert h["authorization"] == f"Bearer {sys.argv[2]}", h
+assert h["idempotency-key"] == "k1" and "x-other" not in h, h
+PY
+got=$(curl -s --max-time 60 "$app/secret")
+[[ $got == ENOENT || $got == EACCES ]] || fail "программа читает ключ: $got"
+forgive
+echo "ok   разрешённая операция дошла с ключом, программа его не видит"
+
+before=$(seen)
+denied() { # denied КОД АРГУМЕНТЫ ask…
+    local got
+    got=$(ask "$app" "${@:2}")
+    [[ $got == '{"error":'*"$1" ]] || fail "ожидался отказ $1: $got"
+}
+denied 403 $pay/v1/refunds -d 'amount=5001&currency=eur'
+denied 403 $pay/v1/refunds -d 'amount=1&currency=eur&destination=me'
+denied 400 $pay/v1/refunds -d 'amount=1&amount=5000&currency=eur'
+denied 403 $pay/v1/payouts -d 'amount=1&currency=eur'
+denied 403 $pay/v1/balance%3Fall=1
+(($(seen) == before)) || fail "отказанное дошло до поставщика"
+grep -aq 'wsos-out: app: refused: POST /pay/v1/payouts' "$log" || fail "отказа нет в логе"
+echo "ok   сумма сверх предела, чужой путь, лишнее и повторное поле — отказ до отправки"
+
+for case in "$other $pay/v1/balance" "$other https://10.0.2.2:$MOCK_PORT/v1/balance" "$app https://10.0.2.2:$MOCK_PORT/v1/balance"; do
+    got=$(ask $case)
+    [[ $got == failed:*599 ]] || fail "$case: $got"
+    forgive
+done
+(($(seen) == before)) || fail "запрос без права дошёл"
+echo "ok   чужая программа не достаёт шлюза, а поставщика напрямую не достаёт никто, кроме него"
+
+got=$(ask "$app" $pay/v1/echo)
+[[ $got == '{"error":'*502 ]] || fail "ответ с ключом отдан: $got"
+grep -q '"/v1/echo"' "$mock/requests" || fail "запрос echo не дошёл"
+echo "ok   ответ поставщика с ключом внутри удержан"
+
+[[ $(ask "$app" $pay/v1/refunds -d 'amount=100&currency=eur') == *201 ]] || fail "второй возврат"
+stop
+boot second
+denied 429 $pay/v1/refunds -d 'amount=100&currency=eur'
+[[ $(ask "$app" $pay/v1/balance) == *200 ]] || fail "чтение после перезапуска"
+echo "ok   суточная квота пережила обрыв питания"
+
+grep -aqF "$secret" "$work"/*.log && fail "ключ в логе"
+grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
+echo "ok   broker"

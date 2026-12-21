@@ -1,0 +1,30 @@
+[package]
+name = "wsos-sshd"
+description = "Протокол SSH консоли ядра в процессе кольца 3 (статический ELF, встроен в ядро)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "wsos_sshd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wsos-sshd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+wsos-sshmon = { path = "../sshmon" }
+# Без RSA и ECDSA: ed25519, chacha20-poly1305, curve25519 и он же с ML-KEM
+# (mlkem768x25519 — обмен ключами OpenSSH по умолчанию, постквантовый).
+sunset = { version = "=0.6.0", default-features = false, features = ["mlkem"] }
+# Случайные числа sunset — вызов getrandom (.cargo/config.toml, backend custom).
+getrandom = { version = "=0.4.3", default-features = false }
+
+[target.'cfg(target_os = "none")'.dependencies]
+wsos-userland = { path = "../userland" }
+
+[dev-dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false }

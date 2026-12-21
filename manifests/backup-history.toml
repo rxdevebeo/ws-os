@@ -1,0 +1,16 @@
+# Манифест проверки копий с историей (tools/test-backup-history.sh): две
+# программы с SQLite, у каждой своя область /data.
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/volume.js"]
+profile = "bun"
+file_locks = true
+port = 3000
+
+[program.side]
+command = ["/bin/bun", "/app/volume.js"]
+profile = "bun"
+file_locks = true
+port = 3001

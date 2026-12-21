@@ -1,0 +1,23 @@
+# Манифест проверки Python (этап 12, tools/test-python.sh): самопроверка
+# интерпретатора заданием, FastAPI на uvicorn с uvloop и httptools в двух
+# экземплярах (несколько ядер — экземпляры, у каждого свой процесс и своя
+# база), профиль python и печать.
+
+[job.check]
+command = ["/usr/bin/python3.12", "/app/check.py", "/tmp"]
+profile = "python"
+file_locks = true                 # sqlite3: блокировки fcntl
+before = "api"
+timeout_s = 600
+timezone = "Europe/Moscow"       # проверка timezone в check.py
+
+[program.api]
+command = ["/usr/bin/python3.12", "/app/serve.py", "api:app", "uvloop", "httptools"]
+profile = "python"
+file_locks = true
+port = 3000
+instances = 2
+memory_mib = 256
+threads = 64
+env = ["DATA_DIR=/tmp", "LOG_LEVEL=warning"]
+seal = true

@@ -1,0 +1,23 @@
+# Манифест проверки алертов и отправки лога (tools/test-notify.sh,
+# docs/technical/EGRESS.md): приёмники — на хосте (tools/notify-mock.py, из гостя —
+# 10.0.2.2), правила /app/out.toml пишет сам тест.
+#
+# В работе: без OUT_CA_FILE (публичные корни встроены), у outbound — "dns" и
+# "имя:443".
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/log.js"]
+profile = "bun"
+port = 3000
+fds = 64
+
+[program.out]
+command = ["/bin/wsos-out", "/app/out.toml"]
+profile = "bun"
+notify = true
+memory_mib = 64
+secrets = ["hook_url", "ca", "log_key"]
+env = ["OUT_CA_FILE=/run/secrets/ca", "OUT_HOST=test-vm"]
+outbound = ["10.0.2.2:18391", "10.0.2.2:18392"]

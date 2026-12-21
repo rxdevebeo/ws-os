@@ -1,0 +1,13 @@
+# Манифест проверки запечатывания (tools/test-seal.sh): приложение с SQLite
+# на томе; после начала слушания порта профиль сужается до вызовов после
+# старта, файлы вне /data и /tmp — только чтение.
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/volume.js"]
+profile = "bun"
+file_locks = true
+port = 3000
+seal = true
+seal_keep = ["chdir"]

@@ -1,0 +1,46 @@
+# FrankenPHP (tools/test-frankenphp.sh): WordPress обычным
+# режимом, Laravel с Octane в режиме worker, самопроверка PHP. APP_KEY
+# подставляет проверка; на сервере он — секрет (secret_env). MAX_TIME —
+# предел времени запроса по часам, меньше срока ответа шлюза (30 с).
+
+volume = true
+
+[program.check]
+command = ["/bin/frankenphp", "php-cli", "/app/check.php"]
+profile = "frankenphp"
+file_locks = true
+restart = false
+memory_mib = 512
+env = ["OPENSSL_CONF=/etc/ssl/openssl.cnf", "CHECK_DIR=/tmp", "CHECK_PORT=3101"]
+listen = ["3101"]
+outbound = ["127.0.0.1:3101", "127.0.0.1:3151"]
+
+[program.web]
+command = ["/bin/frankenphp", "run", "--config", "/etc/frankenphp/Caddyfile"]
+profile = "frankenphp"
+file_locks = true
+port = 3000
+health = "/healthz"
+memory_mib = 768
+seal = true
+env = ["OPENSSL_CONF=/etc/ssl/openssl.cnf", "SITE=/app/wordpress", "RULES=/etc/frankenphp/wordpress.caddy", "MAX_TIME=20"]
+
+[job.migrate]
+data = "laravel"
+command = ["/bin/frankenphp", "php-cli", "/app/laravel/setup.php"]
+profile = "frankenphp"
+file_locks = true
+before = "laravel"
+timeout_s = 600
+memory_mib = 512
+env = ["APP_ENV=production", "APP_KEY={APP_KEY}", "LARAVEL_STORAGE_PATH=/data/storage", "DB_CONNECTION=sqlite", "DB_DATABASE=/data/app.sqlite", "LOG_CHANNEL=stderr"]
+
+[program.laravel]
+command = ["/bin/frankenphp", "run", "--config", "/etc/frankenphp/Caddyfile"]
+profile = "frankenphp"
+file_locks = true
+port = 3001
+health = "/healthz"
+memory_mib = 768
+seal = true
+env = ["OPENSSL_CONF=/etc/ssl/openssl.cnf", "SITE=/app/laravel/public", "RULES=/etc/frankenphp/laravel.caddy", "MAX_TIME=20", "APP_ENV=production", "APP_DEBUG=false", "APP_KEY={APP_KEY}", "LARAVEL_STORAGE_PATH=/data/storage", "DB_CONNECTION=sqlite", "DB_DATABASE=/data/app.sqlite", "LOG_CHANNEL=stderr"]

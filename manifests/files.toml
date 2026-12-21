@@ -1,0 +1,23 @@
+# Манифест проверки хранилища /files (tools/test-files.sh): app — загрузки и
+# отдача, other — соседняя программа со своим /files, none — без права.
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/filestore.js"]
+profile = "bun"
+port = 3000
+files = true
+
+[program.other]
+command = ["/bin/bun", "/app/filestore.js"]
+profile = "bun"
+port = 3001
+files = true
+files_mib = 8
+files_count = 20
+
+[program.none]
+command = ["/bin/bun", "/app/filestore.js"]
+profile = "bun"
+port = 3002

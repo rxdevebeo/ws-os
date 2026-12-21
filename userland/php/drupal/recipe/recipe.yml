@@ -1,0 +1,27 @@
+# Рецепт сайта по умолчанию: стандартный Drupal, статьи и
+# страницы, тема Olivero, материалы на главной. Свой — DRUPAL_PROFILE.
+name: 'WS-OS site'
+description: 'Standard site with articles, pages, the Olivero theme and a list of promoted content on the front page.'
+type: 'Site'
+recipes:
+  - core/recipes/standard
+  - core/recipes/article_content_type
+  - core/recipes/page_content_type
+  - core/recipes/content_search
+install:
+  - olivero
+config:
+  strict: false
+  import:
+    node:
+      - views.view.promoted_content
+    olivero: '*'
+  actions:
+    views.view.promoted_content:
+      enable: []
+    system.theme:
+      simpleConfigUpdate:
+        default: olivero
+    system.site:
+      simpleConfigUpdate:
+        page.front: /node

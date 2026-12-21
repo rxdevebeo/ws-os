@@ -1,0 +1,6 @@
+[package]
+name = "wsos-hyperv"
+description = "Hyper-V VMBus protocol for WS-OS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# PHP на WS-OS в QEMU, профиль php (manifests/php.toml):
+# самопроверка (userland/php/check.php), WordPress на SQLite под
+# `php -S` в двух экземплярах под печатью — установка, вход, REST, картинки;
+# max_execution_time на бесконечном цикле; 100 страниц в 8 соединений (без
+# KVM — 20 в 2); сброс машины. Вызовов вне профиля быть не должно. Нужен
+# tools/fetch-php.sh; без него тест пропускается.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+[[ -x $cache/dl-php/root/usr/bin/php84 ]] || { echo "skip php: нет PHP (tools/fetch-php.sh)"; exit 0; }
+site=$(tools/php/wordpress.sh "$cache/php-site/wordpress")
+cat >"$site/spin.php" <<'P'
+<?php
+// Бесконечный цикл: его обрывает предел времени. Предел из манифеста (20 с
+// процессора) под нагрузкой в эмуляции длиннее ожидания входной точки (30 с),
+// поэтому здесь свой, 5 с: тот же таймер.
+if (isset($_GET['limit'])) { exit(ini_get('max_execution_time')); }
+set_time_limit(5);
+if (isset($_GET['sleep'])) { sleep(8); exit('slept'); }
+while (true) { $x = ($x ?? 0) + 1; }
+P
+rootfs=$(PHP_APP=$site tools/php-rootfs.sh)
+source tools/qemu-server.sh
+data=out/test-php-data.img
+export ROOTFS=$rootfs MANIFEST=manifests/php.toml MEMORY=3G CPU=max TIMEOUT=900 APP_PORT=3000 DATA_DISK=$data WSOS_RESTART=1
+app=http://127.0.0.1:$((HOST_PORT + 2))
+said() { tr -d '\r' <"$log" | grep -a "$1" | tail -"${2:-4}"; }
+clean_log() {
+    tr -d '\r' <"$log" | grep -a "outside profile\|not in the profile\|unknown syscall\|EXCEPTION\|panic\|Fatal error" | grep -v "metrics:\|Maximum execution time" | head -5 >out/test-php-denied || true
+    [[ ! -s out/test-php-denied ]] || fail "в логе: $(cat out/test-php-denied)"
+}
+healthy() {
+    for ((i = 0; i < 300; i++)); do curl -sf --max-time 5 -o /dev/null "$app/healthz" && return 0; sleep 1; done
+    fail "WordPress не отвечает: $(said 'web' 8)"
+}
+rm -f "$data"
+truncate -s 256M "$data"
+start_server php
+for ((i = 0; i < 300; i++)); do grep -aq "check.php: " "$log" && break; sleep 1; done
+tr -d '\r' <"$log" | grep -a "FAIL " && fail "check.php"
+checks=$(tr -d '\r' <"$log" | grep -a "check.php: " | tail -1 | sed 's/.*check.php: //')
+[[ $checks == *"ошибок 0"* ]] || fail "check.php: $checks $(said 'check' 6)"
+echo "ok   check.php: $checks"
+healthy
+python3 -I tools/php/site.py "$app" || fail "WordPress: $(said 'web' 8)"
+
+start=$(date +%s%N)
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 "$app/spin.php")
+took=$((($(date +%s%N) - start) / 1000000))
+[[ $code == 500 ]] || fail "бесконечный цикл: код $code за $took мс"
+((took >= 4500 && took < 30000)) || fail "бесконечный цикл оборван за $took мс"
+# Строку PHP пишет до ответа, но в лог на хосте она идёт через
+# последовательный порт и приходит позже ответа.
+for ((i = 0; i < 30; i++)); do grep -aq "Maximum execution time of 5 seconds exceeded" "$log" && break; sleep 1; done
+grep -aq "Maximum execution time of 5 seconds exceeded" "$log" || fail "нет строки max_execution_time"
+[[ $(curl -s --max-time 60 "$app/spin.php?sleep=1") == slept ]] || fail "сон 8 с засчитан как время процессора"
+[[ $(curl -s --max-time 30 "$app/spin.php?limit=1") == 20 ]] || fail "max_execution_time из манифеста: $(curl -s --max-time 30 "$app/spin.php?limit=1")"
+echo "ok   max_execution_time=20, set_time_limit(5): цикл оборван за $took мс, сон 8 с не засчитан, экземпляр жив"
+
+# Без KVM страница готовится около 10 с, а экземпляр `php -S` берёт один
+# запрос за раз: при 8 соединениях очередь на экземпляр длиннее 30 с, которые
+# ждёт входная точка. Поэтому там — по соединению на экземпляр.
+pages=100 conns=8
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || pages=20 conns=2
+start=$(date +%s%N)
+seq $pages | xargs -P $conns -I{} curl -s -o /dev/null -w '%{http_code}\n' --max-time 120 "$app/?x={}" | sort | uniq -c >out/test-php-load
+[[ $(awk '$2 == 200 { print $1 }' out/test-php-load) == "$pages" ]] || fail "$pages страниц: $(cat out/test-php-load)"
+echo "ok   $pages страниц в $conns соединений за $((($(date +%s%N) - start) / 1000000)) мс, два экземпляра"
+clean_log
+kill -9 "$qemu"
+wait "$qemu" 2>/dev/null || true
+start_server php out/test-php.img
+healthy
+python3 -I tools/php/site.py "$app" again || fail "после сброса: $(said 'web' 8)"
+clean_log
+for ((i = 0; i < 120; i++)); do grep -aq "job wp-cron: exited with code" "$log" && break; sleep 1; done
+grep -aq "job wp-cron: exited with code 0" "$log" || fail "WP-Cron: $(said 'wp-cron' 4)"
+echo "ok   WP-Cron заданием"
+echo "ok   сброс машины: сайт на месте, вызовов вне профиля нет; $(curl -s "$url/metrics" | grep -E '^user_syscall_quiet' || true)"
+qmp quit || true
+wait "$qemu" 2>/dev/null || true

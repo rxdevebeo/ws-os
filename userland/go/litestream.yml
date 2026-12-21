@@ -1,0 +1,7 @@
+# Реплика SQLite публикатора (userland/go/gopub.js) в каталог тома.
+dbs:
+  - path: /data/app.db
+    replicas:
+      - type: file
+        path: /data/rep
+        sync-interval: 1s

@@ -1,0 +1,1017 @@
+//! Системные вызовы на ядре, где идёт поток (этап 11а).
+//!
+//! Ядро ОС в остальном работает на CPU 0 (`smp.rs`): поток на другом ядре
+//! на каждом системном вызове возвращается туда, и короткий запрос Bun —
+//! `recvfrom`, `sendto`, `epoll_pwait2` — стоил двух переходов между ядрами
+//! на вызов, а с переходами дешевле было держать весь Bun на CPU 0, вместе с
+//! сетью и входной точкой. Здесь эти вызовы выполняются на месте, без CPU 0:
+//! чтение и запись соединений с входной точкой (`net::pipe`) и установленных
+//! соединений TCP, опрос готовности epoll.
+//!
+//! TCP — под блокировкой сети, как и опрос его готовности в epoll: чтение
+//! освобождает окно, запись кладёт данные в буфер отправки, а кадры шлёт
+//! опрос сети на CPU 0 ([`crate::net::touch`] и пробуждение CPU 0). Без
+//! этого терминатор TLS, читая и записывая клиентов, жил на CPU 0 вместе с
+//! сетью и входной точкой: пять вызовов на запрос HTTPS. Структуры, которые они трогают, — под `IrqMutex`
+//! (таблица дескрипторов, сокет, канал, epoll, очередь исполнителя, куча),
+//! а пробуждение задачи CPU 0 будит его прерыванием (`smp::notify_bsp`).
+//!
+//! Ожидание `epoll`, `FUTEX_WAIT` и данных у блокирующего соединения ядра не
+//! занимает, если включены очереди потоков (`smp::queue`): вызов
+//! регистрирует пробуждение, оставляет [`Wait`] и отвечает
+//! [`Outcome::Wait`], а после пробуждения выполняется снова и продолжает с
+//! [`Wait`] (срок и запись futex — прежние). Без очередей ждёт CPU 0.
+//!
+//! Вызов, который нельзя выполнить здесь до конца, отдаётся CPU 0, как
+//! раньше (`None`), и тогда здесь не должно остаться следов: блокирующая
+//! запись без места, неустановленные TCP, UDP и
+//! прочие сокеты, сигнал к доставке, выход процесса, первый вызов номера
+//! после старта (его пишет в лог CPU 0), вызов вне профиля манифеста (процесс
+//! завершает CPU 0), страница памяти программы, которой ещё нет.
+//!
+//! Память программы — обходом таблицы страниц без блокировки пространства
+//! (`vm::present_phys`): пока поток на этом ядре, CPU 0 не снимает и не
+//! ограничивает отображения процесса, не выведя его отсюда (`smp::evict`,
+//! под блокировкой пространства — её здесь брать нельзя), так что
+//! прочитанные записи таблицы живы до конца вызова.
+//!
+//! Последнюю ссылку на открытый файл здесь не отпускают: закрытие сокета
+//! трогает сеть и лог, это работа CPU 0 ([`drain`]).
+
+use super::files::{FileKind, OpenFile};
+use super::signal::ThreadSig;
+use super::socket;
+use super::trap::UserContext;
+use super::{Process, vm};
+use crate::memprof::{Op, Timer};
+use crate::metrics;
+use crate::sync::IrqMutex;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Waker};
+use wsos_gateway::ring3;
+
+const SYS_READ: u64 = 0;
+const SYS_WRITE: u64 = 1;
+const SYS_WRITEV: u64 = 20;
+const SYS_SENDTO: u64 = 44;
+const SYS_RECVFROM: u64 = 45;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_EPOLL_PWAIT2: u64 = 441;
+const SYS_FUTEX: u64 = 202;
+const SYS_CLOCK_GETTIME: u64 = 228;
+
+const EAGAIN: i64 = 11;
+const ETIMEDOUT: i64 = 110;
+const EFAULT: i64 = 14;
+const EINVAL: i64 = 22;
+
+/// Чем кончился вызов на этом ядре ([`syscall`]).
+pub enum Outcome {
+    /// Выполнен: результат для `rax`.
+    Done(i64),
+    /// Вызов для CPU 0 (без следов здесь).
+    Cpu0,
+    /// Ждать нечего: пробуждение зарегистрировано, продолжение — в [`Wait`].
+    Wait,
+}
+
+impl Outcome {
+    pub fn done(self) -> Option<i64> {
+        match self {
+            Outcome::Done(ret) => Some(ret),
+            Outcome::Cpu0 | Outcome::Wait => None,
+        }
+    }
+}
+
+/// Незаконченное ожидание вызова: переживает уход потока с ядра.
+pub struct Wait {
+    /// Файл вызова: дескриптор могли закрыть, пока поток ждал.
+    file: Option<Arc<OpenFile>>,
+    /// Срок, мкс от старта, и таймер, который разбудит к нему.
+    deadline: Option<u64>,
+    timer: Option<crate::timer::Sleep>,
+    futex: Option<super::futex::Parked>,
+    /// Когда поток ушёл ждать впервые и в последний раз, мкс от старта.
+    since: u64,
+    parked_at: u64,
+}
+
+impl Wait {
+    fn new(file: Option<Arc<OpenFile>>, deadline: Option<u64>) -> Self {
+        Self {
+            file,
+            deadline,
+            timer: None,
+            futex: None,
+            since: 0,
+            parked_at: 0,
+        }
+    }
+
+    /// Поток снова на ядре: сколько он не выполнялся, мкс.
+    /// Просьба CPU 0 может вернуть его в очередь, не дав продолжить вызов:
+    /// следующий отсчёт — отсюда.
+    pub fn resumed(&mut self) -> u64 {
+        let now = crate::time::uptime_us();
+        let us = now.saturating_sub(core::mem::replace(&mut self.parked_at, now));
+        metrics::AP_PARK_US.add(us);
+        us
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| crate::time::uptime_us() >= d)
+    }
+
+    /// Заводит таймер срока. CPU 0 будит им поток, где бы тот ни ждал.
+    fn arm(&mut self, waker: &Waker) {
+        if let Some(d) = self.deadline {
+            let timer = self
+                .timer
+                .get_or_insert_with(|| crate::timer::sleep_until(d));
+            // Срок уже вышел — вызывающий проверит его сам ([`Self::expired`]).
+            let _ = Pin::new(timer).poll(&mut Context::from_waker(waker));
+        }
+    }
+
+    /// Вызов закончен. `true` — поток на futex разбудили: отменять это
+    /// пробуждение нельзя, будящий его уже сосчитал.
+    fn done(mut self) -> bool {
+        if self.since != 0 {
+            metrics::AP_PARK_DONE.inc();
+        }
+        if let Some(f) = self.file.take() {
+            release(f);
+        }
+        self.futex.take().is_some_and(super::futex::Parked::finish)
+    }
+
+    /// Вызов продолжит CPU 0: `Some` — он всё же закончен здесь.
+    fn cancel(self) -> Option<i64> {
+        self.done().then_some(0)
+    }
+}
+
+/// Ожидание вызова на ядре с очередями: чем будить поток и место для
+/// [`Wait`].
+pub struct Waiting<'a> {
+    waker: Waker,
+    state: &'a mut Option<Wait>,
+    sleep: bool,
+}
+
+impl<'a> Waiting<'a> {
+    pub fn new(waker: Waker, state: &'a mut Option<Wait>) -> Self {
+        Self {
+            waker,
+            state,
+            sleep: false,
+        }
+    }
+
+    /// Пробуждение зарегистрировано, условие после этого проверено: ждать.
+    fn sleep(&mut self, mut wait: Wait) {
+        wait.parked_at = crate::time::uptime_us();
+        if wait.since == 0 {
+            wait.since = wait.parked_at;
+        }
+        *self.state = Some(wait);
+        self.sleep = true;
+    }
+}
+
+/// Процесс и сигналы потока для вызовов на другом ядре; пустые — только CPU 0.
+#[derive(Clone, Copy)]
+pub struct Owner {
+    proc: *const Process,
+    sig: *const ThreadSig,
+}
+
+impl Owner {
+    pub const NONE: Owner = Owner {
+        proc: core::ptr::null(),
+        sig: core::ptr::null(),
+    };
+
+    /// Указатели живут, пока живы `proc` и `sig` (их держит задача потока,
+    /// пока она ждёт задание другого ядра).
+    pub fn new(proc: &Arc<Process>, sig: &Arc<ThreadSig>) -> Self {
+        Owner {
+            proc: Arc::as_ptr(proc),
+            sig: Arc::as_ptr(sig),
+        }
+    }
+}
+
+/// Потоку пора на CPU 0, не дожидаясь конца кванта: сигнал к доставке или
+/// выход процесса.
+///
+/// # Safety
+/// `owner` — процесс и сигналы потока из задания, живые до его конца.
+pub unsafe fn needs_cpu0(owner: Owner) -> bool {
+    if owner.proc.is_null() {
+        return false;
+    }
+    // SAFETY: см. контракт.
+    let (proc, sig) = unsafe { (&*owner.proc, &*owner.sig) };
+    proc.exiting() || sig.deliverable() != 0 || proc.prof_expired()
+}
+
+/// Номер процесса (для профиля).
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn pid(owner: Owner) -> u32 {
+    if owner.proc.is_null() {
+        return 0;
+    }
+    // SAFETY: см. контракт.
+    unsafe { (*owner.proc).pid }
+}
+
+/// Номер программы потока: один у её экземпляров и потоков
+/// (`speculation::run`).
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn program(owner: Owner) -> u64 {
+    if owner.proc.is_null() {
+        return 0;
+    }
+    // SAFETY: см. контракт.
+    unsafe { &*owner.proc }.program_id()
+}
+
+/// Номер программы для очереди ядер (`runq`).
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn program_number(owner: Owner) -> u8 {
+    if owner.proc.is_null() {
+        return 0;
+    }
+    // SAFETY: см. контракт.
+    unsafe { &*owner.proc }.cpu.number
+}
+
+/// Записывает `us` мкс на бюджет программы потока; `true` — бюджет
+/// исчерпан, потоку пора вернуться на CPU 0 (там он подождёт пополнения).
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn charge(owner: Owner, us: u64) -> bool {
+    if owner.proc.is_null() {
+        return false;
+    }
+    // SAFETY: см. контракт.
+    unsafe { &*owner.proc }
+        .cpu
+        .charge(us, super::cpu::Source::Ap)
+}
+
+/// Готовый поток ждёт ядра (`on`) или дождался; `now` — мкс от старта.
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn waits_cpu(owner: Owner, on: bool, now: u64) {
+    if !super::pressure::ENABLED || owner.proc.is_null() {
+        return;
+    }
+    // SAFETY: см. контракт.
+    let gauge = &unsafe { &*owner.proc }.cpu.pressure.cpu;
+    if on {
+        gauge.enter(now);
+    } else {
+        gauge.leave(now);
+    }
+}
+
+/// Гипервизор отнял `us` мкс у потока на другом ядре.
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn stolen(owner: Owner, us: u64) {
+    if !owner.proc.is_null() {
+        // SAFETY: см. контракт.
+        unsafe { &*owner.proc }.cpu.pressure.stolen(us);
+    }
+}
+
+/// Время потока на другом ядре — на счёт процесса (`CLOCK_PROCESS_CPUTIME_ID`).
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn account(owner: Owner, us: u64) {
+    if !owner.proc.is_null() {
+        // SAFETY: см. контракт.
+        unsafe { &*owner.proc }
+            .cpu_us
+            .fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+/// Вызов, который другое ядро может выполнить само (поток с такими
+/// вызовами стоит отдавать другому ядру и без долгого счёта).
+pub fn eligible(nr: u64) -> bool {
+    matches!(
+        nr,
+        SYS_READ
+            | SYS_WRITE
+            | SYS_WRITEV
+            | SYS_SENDTO
+            | SYS_RECVFROM
+            | SYS_EPOLL_WAIT
+            | SYS_EPOLL_PWAIT
+            | SYS_EPOLL_PWAIT2
+            | SYS_FUTEX
+            | SYS_CLOCK_GETTIME
+            | ring3::SYSCALL
+    )
+}
+
+/// Выполняет системный вызов из `ctx` на этом ядре. `waiting` — куда уйти
+/// ждать (`None` — ждёт CPU 0); непустое ожидание в нём — продолжение этого же
+/// вызова после пробуждения.
+///
+/// # Safety
+/// `owner` — процесс и сигналы потока из задания, живые до его конца;
+/// `pml4` — таблица этого процесса, загруженная на этом ядре.
+pub unsafe fn syscall(
+    ctx: &UserContext,
+    owner: Owner,
+    pml4: u64,
+    mut waiting: Option<&mut Waiting>,
+) -> Outcome {
+    if owner.proc.is_null() {
+        return Outcome::Cpu0;
+    }
+    // SAFETY: см. контракт.
+    let (proc, sig) = unsafe { (&*owner.proc, &*owner.sig) };
+    let r = call(ctx, proc, sig, pml4, waiting.as_deref_mut());
+    let state = waiting.filter(|w| w.state.is_some());
+    match (r, state) {
+        (Some(ret), None) => {
+            let nr = ctx.gprs.rax;
+            metrics::USER_SYSCALLS.inc();
+            metrics::AP_SYSCALLS.inc();
+            proc.syscalls.count(nr);
+            Outcome::Done(ret)
+        }
+        (None, None) => Outcome::Cpu0,
+        (None, Some(w)) if w.sleep => Outcome::Wait,
+        // Вызов ушёл на CPU 0, не дойдя до своего ожидания (сигнал, выход).
+        (None, Some(w)) => match w.state.take().and_then(Wait::cancel) {
+            Some(ret) => Outcome::Done(ret),
+            None => Outcome::Cpu0,
+        },
+        (Some(_), Some(_)) => unreachable!("finished call keeps waiting"),
+    }
+}
+
+fn call(
+    ctx: &UserContext,
+    proc: &Process,
+    sig: &ThreadSig,
+    pml4: u64,
+    w: Option<&mut Waiting>,
+) -> Option<i64> {
+    let g = &ctx.gprs;
+    let nr = g.rax;
+    if !eligible(nr) || proc.exiting() || sig.deliverable() != 0 {
+        return None;
+    }
+    // Первый вызов номера после старта CPU 0 пишет в лог.
+    if proc.ready.load(Ordering::Relaxed)
+        && proc.after_ready[(nr / 64) as usize].load(Ordering::Relaxed) & (1 << (nr % 64)) == 0
+    {
+        return None;
+    }
+    let sealed = proc.is_sealed();
+    let profile = match &proc.policy.sealed {
+        Some(p) if sealed => p,
+        _ => &proc.policy.profile,
+    };
+    // Вызов, снятый после запечатывания (`seal_dropped`), — на CPU 0: там
+    // отказ и его учёт (аудит 2026-12-16, M11).
+    if sealed
+        && nr < 512
+        && proc.seal_dropped[(nr / 64) as usize].load(Ordering::Relaxed) & (1 << (nr % 64)) != 0
+    {
+        return None;
+    }
+    if profile.check(nr, [g.rdi, g.rsi]) != wsos_manifest::profile::Verdict::Allow {
+        return None;
+    }
+    let mem = Mem(pml4);
+    match nr {
+        SYS_RECVFROM => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8, w),
+        SYS_READ => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, 0, 0, w),
+        SYS_CLOCK_GETTIME => clock_gettime(&mem, g.rdi, g.rsi),
+        SYS_SENDTO => send(proc, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8),
+        SYS_WRITE => send(proc, &mem, g.rdi, g.rsi, g.rdx, 0, 0),
+        SYS_WRITEV => writev(proc, &mem, g.rdi, g.rsi, g.rdx),
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+            let timeout = if (g.r10 as i32) < 0 {
+                None
+            } else {
+                Some(u64::from(g.r10 as u32) * 1_000)
+            };
+            let sigmask = if nr == SYS_EPOLL_PWAIT { g.r8 } else { 0 };
+            same_mask(&mem, sig, sigmask)?;
+            epoll(proc, sig, &mem, g.rdi, g.rsi, g.rdx, timeout, sigmask, w)
+        }
+        SYS_EPOLL_PWAIT2 => {
+            // Тайм-аут — struct timespec или NULL (ждать всегда).
+            let timeout = match g.r10 {
+                0 => None,
+                ts => Some(read_timespec(&mem, ts)?),
+            };
+            same_mask(&mem, sig, g.r8)?;
+            epoll(proc, sig, &mem, g.rdi, g.rsi, g.rdx, timeout, g.r8, w)
+        }
+        SYS_FUTEX => futex(
+            proc,
+            sig,
+            &mem,
+            g.rdi,
+            g.rsi as u32,
+            g.rdx as u32,
+            g.r10,
+            g.r9 as u32,
+            w,
+        ),
+        ring3::SYSCALL if g.rdi == ring3::Op::Read as u64 => {
+            let len = (g.r8 as usize).min(ring3::MAX_IO);
+            if !mem.writable(g.rdx, len) {
+                return None;
+            }
+            let copy = &mut |data: &mut [u8]| mem.write(g.rdx, data);
+            crate::gateway::ring3::transfer(proc, true, g.rsi, len, copy)
+        }
+        ring3::SYSCALL if g.rdi == ring3::Op::Write as u64 => {
+            let copy = &mut |data: &mut [u8]| mem.read(g.rdx, data);
+            crate::gateway::ring3::transfer(proc, false, g.rsi, g.r8 as usize, copy)
+        }
+        ring3::SYSCALL => {
+            let mut buf = [0; ring3::MAX_BUF];
+            let buf = &mut buf[..(g.r8 as usize).min(ring3::MAX_BUF)];
+            // Отказать после вызова уже нельзя: место под ответ — до него.
+            if !mem.writable(g.r10, buf.len()) || !mem.read(g.r10, buf) {
+                return None;
+            }
+            let (ret, n) = crate::gateway::ring3::call(proc, [g.rdi, g.rsi, g.rdx], buf);
+            mem.write(g.r10, &buf[..n]);
+            Some(ret)
+        }
+        _ => None,
+    }
+}
+
+/// Часы реального и монотонного времени; время процессора — на CPU 0
+/// (его ведёт задача потока).
+fn clock_gettime(mem: &Mem, clock: u64, addr: u64) -> Option<i64> {
+    let us = super::syscall::shared_clock_us(clock)?;
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
+    b[8..].copy_from_slice(&(us % 1_000_000 * 1_000).to_le_bytes());
+    mem.write(addr, &b).then_some(0)
+}
+
+/// Память программы через её таблицу страниц (только уже отображённые страницы).
+struct Mem(u64);
+
+impl Mem {
+    fn read(&self, va: u64, out: &mut [u8]) -> bool {
+        vm::present_copy(self.0, va, out.len(), false, |phys, off, n| {
+            // SAFETY: кадр программы через отображение памяти ядра.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    crate::memory::phys_to_virt(phys) as *const u8,
+                    out[off..].as_mut_ptr(),
+                    n,
+                )
+            }
+        })
+    }
+
+    fn write(&self, va: u64, data: &[u8]) -> bool {
+        vm::present_copy(self.0, va, data.len(), true, |phys, off, n| {
+            // SAFETY: см. read.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data[off..].as_ptr(),
+                    crate::memory::phys_to_virt(phys) as *mut u8,
+                    n,
+                )
+            }
+        })
+    }
+
+    /// Все страницы `[va, va + len)` есть и доступны программе на запись.
+    fn writable(&self, va: u64, len: usize) -> bool {
+        vm::present_copy(self.0, va, len, true, |_, _, _| {})
+    }
+}
+
+/// Файл `fd` процесса.
+fn file(proc: &Process, fd: u64) -> Option<Arc<OpenFile>> {
+    proc.files.lock().get(fd)
+}
+
+/// Соединение с входной точкой (`net::pipe`) или установленное TCP —
+/// только такие сокеты здесь; `true` — TCP, и сеть надо известить
+/// ([`touched`]).
+fn stream_socket(f: &OpenFile) -> Option<(&socket::Socket, bool)> {
+    match &f.kind {
+        FileKind::Socket(s) if !s.copies_directly() => None,
+        FileKind::Socket(s) if s.is_pipe() => Some((s, false)),
+        FileKind::Socket(s) if s.is_tcp() => Some((s, !s.is_boxed())),
+        _ => None,
+    }
+}
+
+/// После чтения или записи TCP: опрос сети на CPU 0 (окно, отправка).
+fn touched(tcp: bool) {
+    if tcp {
+        crate::net::touch();
+        crate::smp::notify_bsp();
+    }
+}
+
+const MSG_DONTWAIT: u64 = 0x40;
+const MSG_NOSIGNAL: u64 = 0x4000;
+/// За один вызов копируется не больше, как и на CPU 0.
+const MAX_COPY: usize = 1 << 20;
+
+/// recvfrom/read из соединения с входной точкой.
+#[allow(clippy::too_many_arguments)]
+fn recv(
+    proc: &Process,
+    sig: &ThreadSig,
+    mem: &Mem,
+    fd: u64,
+    buf: u64,
+    len: u64,
+    flags: u64,
+    addr: u64,
+    mut w: Option<&mut Waiting>,
+) -> Option<i64> {
+    // Адрес отправителя и прочие флаги — на CPU 0.
+    if addr != 0 || flags & !MSG_DONTWAIT != 0 {
+        return None;
+    }
+    // Ждавший вызов читает тот же файл, даже если дескриптор уже закрыт.
+    let wait = match w.as_mut().and_then(|w| w.state.take()) {
+        Some(wait) => wait,
+        None => Wait::new(Some(file(proc, fd)?), None),
+    };
+    let f = wait.file.as_ref()?;
+    let read = || {
+        let (s, tcp) = stream_socket(f)?;
+        let r = s.recv_with((len as usize).min(MAX_COPY), |part, at| {
+            mem.write(buf.wrapping_add(at as u64), part)
+        });
+        if matches!(r, Ok(got) if got > 0) {
+            touched(tcp);
+        }
+        match r {
+            Ok(got) => Some(got as i64),
+            // Страницы приёмника нет: всё ещё в соединении, прочитает CPU 0.
+            Err(e) if e == -EFAULT => None,
+            Err(e) => Some(e),
+        }
+    };
+    let blocking = flags & MSG_DONTWAIT == 0 && !f.nonblocking();
+    let empty = |r: &Option<i64>| *r == Some(-EAGAIN) && blocking;
+    let mut r = read();
+    if empty(&r) {
+        // Срок SO_RCVTIMEO и ожидание без очередей — на CPU 0.
+        let Some(w) = w.filter(|_| socket::timeout_us(f, false).is_none()) else {
+            wait.done();
+            return None;
+        };
+        super::poll::register(f, &w.waker);
+        watch_signals(proc, sig, &w.waker);
+        // Данные и сигнал могли прийти до регистрации.
+        r = read();
+        if empty(&r) {
+            if !interrupted(proc, sig) {
+                w.sleep(wait);
+            } else {
+                wait.done();
+            }
+            return None;
+        }
+    }
+    wait.done();
+    r
+}
+
+/// Обнулённый буфер из кучи на время вызова.
+fn buffer(len: usize) -> Option<Vec<u8>> {
+    let timer = Timer::start(Op::Buffer);
+    let data = crate::memory::try_zeroed(len);
+    timer.stop();
+    data
+}
+
+/// sendto/write в соединение с входной точкой.
+fn send(
+    proc: &Process,
+    mem: &Mem,
+    fd: u64,
+    buf: u64,
+    len: u64,
+    flags: u64,
+    addr: u64,
+) -> Option<i64> {
+    if addr != 0 || flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+        return None;
+    }
+    let f = file(proc, fd)?;
+    let r = (|| {
+        let (s, tcp) = stream_socket(&f)?;
+        // Не больше места в канале или буфере отправки: лишнее всё равно
+        // не запишется.
+        let r = s.send_with(s.write_size(len), |part, at| {
+            mem.read(buf.wrapping_add(at as u64), part)
+        });
+        sent(r, tcp, flags, &f)
+    })();
+    release(f);
+    r
+}
+
+/// Итог записи: EAGAIN блокирующего сокета — ждать на CPU 0; страницы
+/// программы нет (не записано ничего) — тоже туда.
+fn sent(r: Result<usize, i64>, tcp: bool, flags: u64, f: &OpenFile) -> Option<i64> {
+    match r {
+        Ok(n) => {
+            touched(tcp && n > 0);
+            Some(n as i64)
+        }
+        Err(e) if e == -EAGAIN && flags & MSG_DONTWAIT == 0 && !f.nonblocking() => None,
+        Err(e) if e == -EFAULT => None,
+        Err(e) => Some(e),
+    }
+}
+
+/// writev в соединение: части — одной записью (терминатор TLS отдаёт
+/// записи rustls так).
+fn writev(proc: &Process, mem: &Mem, fd: u64, iov: u64, count: u64) -> Option<i64> {
+    if count > 1024 {
+        return Some(-EINVAL);
+    }
+    let f = file(proc, fd)?;
+    let r = (|| {
+        let (s, tcp) = stream_socket(&f)?;
+        // Список частей — один снимок: программа может менять его на ходу.
+        // Длиннее, чем шлёт rustls, — редкость.
+        let mut few = [0u8; 64 * 16];
+        let mut many;
+        let size = count as usize * 16;
+        let raw = if size <= few.len() {
+            &mut few[..size]
+        } else {
+            many = buffer(size)?;
+            &mut many[..]
+        };
+        if !mem.read(iov, raw) {
+            return None;
+        }
+        let parts = || {
+            raw.as_chunks::<16>().0.iter().map(|c| {
+                (
+                    u64::from_le_bytes(c[..8].try_into().unwrap()),
+                    u64::from_le_bytes(c[8..].try_into().unwrap()),
+                )
+            })
+        };
+        let total = parts().fold(0u64, |sum, (_, len)| sum.saturating_add(len));
+        if total == 0 {
+            return Some(0);
+        }
+        // Места спрашиваются подряд: часть продолжается с прошлого конца.
+        let (mut next, mut base, mut len) = (parts(), 0u64, 0u64);
+        let r = s.send_with(s.write_size(total), |out, _| {
+            let mut at = 0;
+            while at < out.len() {
+                if len == 0 {
+                    let Some(part) = next.next() else {
+                        return false;
+                    };
+                    (base, len) = part;
+                    continue;
+                }
+                let n = (len as usize).min(out.len() - at);
+                if !mem.read(base, &mut out[at..at + n]) {
+                    return false;
+                }
+                (base, len) = (base.wrapping_add(n as u64), len - n as u64);
+                at += n;
+            }
+            true
+        });
+        sent(r, tcp, 0, &f)
+    })();
+    release(f);
+    r
+}
+
+/// struct timespec из памяти программы, мкс (`None` — нет страницы или не
+/// timespec: решит CPU 0).
+fn read_timespec(mem: &Mem, addr: u64) -> Option<u64> {
+    let mut b = [0u8; 16];
+    if !mem.read(addr, &mut b) {
+        return None;
+    }
+    let sec = i64::from_le_bytes(b[..8].try_into().ok()?);
+    let nsec = i64::from_le_bytes(b[8..].try_into().ok()?);
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return None;
+    }
+    Some(
+        (sec as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(nsec as u64 / 1000),
+    )
+}
+
+/// Регистрирует waker там, где ожидание должен прервать сигнал или выход
+/// процесса. Сами они проверяются после этого ([`interrupted`]).
+fn watch_signals(proc: &Process, sig: &ThreadSig, waker: &Waker) {
+    sig.register_waiter(waker);
+    proc.register_exit(waker);
+}
+
+/// Маска вызова — та, что у потока и так; иначе ему на CPU 0.
+fn same_mask(mem: &Mem, sig: &ThreadSig, set: u64) -> Option<()> {
+    if set == 0 {
+        return Some(());
+    }
+    let mut b = [0u8; 8];
+    (mem.read(set, &mut b) && u64::from_le_bytes(b) == sig.mask()).then_some(())
+}
+
+fn interrupted(proc: &Process, sig: &ThreadSig) -> bool {
+    proc.exiting() || sig.deliverable() != 0
+}
+
+/// epoll_wait: готовые события сразу; ожидание — [`Waiting`] или, без него,
+/// на CPU 0. Маску, которая отличается от маски потока, применяет CPU 0
+/// ([`same_mask`]); такую же (у Bun — в каждом вызове) с очередями незачем.
+#[allow(clippy::too_many_arguments)]
+fn epoll(
+    proc: &Process,
+    sig: &ThreadSig,
+    mem: &Mem,
+    epfd: u64,
+    events: u64,
+    max: u64,
+    timeout: Option<u64>,
+    sigmask: u64,
+    mut w: Option<&mut Waiting>,
+) -> Option<i64> {
+    if sigmask != 0 && !crate::smp::QUEUES {
+        return None;
+    }
+    let mut wait = match w.as_mut().and_then(|w| w.state.take()) {
+        Some(wait) => wait,
+        None => {
+            // Цикл событий (аудит F8): отдан CPU 0 (`None`) — там вход
+            // отметится снова.
+            proc.loop_enter(sig.tid, epfd);
+            let deadline = timeout.map(|us| crate::time::uptime_us().saturating_add(us));
+            Wait::new(Some(file(proc, epfd)?), deadline)
+        }
+    };
+    let f = wait.file.clone()?;
+    let mut registered = false;
+    let r = loop {
+        let FileKind::Epoll(ep) = &f.kind else {
+            break Some(-EINVAL);
+        };
+        if max == 0 || max > 4096 {
+            break Some(-EINVAL);
+        }
+        // Буфер событий у Bun — 12 КиБ, а тронуто из него начало: страниц
+        // дальше может не быть никогда. Событий тогда — сколько влезет до
+        // конца первой страницы; остальные отдаст следующий вызов.
+        let fits = if mem.writable(events, max as usize * 12) {
+            max
+        } else {
+            (4096 - events % 4096) / 12
+        };
+        if fits == 0 || !mem.writable(events, fits as usize * 12) {
+            break None;
+        }
+        let Some(out) = super::syscall::epoll_collect(ep, max.min(fits)) else {
+            break None;
+        };
+        if !out.is_empty() {
+            break Some(if mem.write(events, &out) {
+                (out.len() / 12) as i64
+            } else {
+                -EFAULT
+            });
+        }
+        if timeout == Some(0) || wait.expired() {
+            break Some(0);
+        }
+        let Some(w) = w.as_mut() else { break None };
+        if interrupted(proc, sig) {
+            break None;
+        }
+        if registered {
+            w.sleep(wait);
+            release(f);
+            return None;
+        }
+        // Сначала регистрация, потом проверка: изменение между ними разбудит
+        // ожидание.
+        super::poll::register(&f, &w.waker);
+        watch_signals(proc, sig, &w.waker);
+        wait.arm(&w.waker);
+        registered = true;
+    };
+    wait.done();
+    release(f);
+    if r.is_some() {
+        proc.loop_leave(sig.tid);
+    }
+    r
+}
+
+const FUTEX_WAIT: u32 = 0;
+const FUTEX_WAKE: u32 = 1;
+const FUTEX_WAIT_BITSET: u32 = 9;
+const FUTEX_WAKE_BITSET: u32 = 10;
+const FUTEX_PRIVATE_FLAG: u32 = 128;
+const FUTEX_CLOCK_REALTIME: u32 = 256;
+
+/// futex: пробуждение здесь; ожидание — отказ `EAGAIN`, если значение уже
+/// другое, иначе [`Waiting`] или, без него, на CPU 0.
+#[allow(clippy::too_many_arguments)]
+fn futex(
+    proc: &Process,
+    sig: &ThreadSig,
+    mem: &Mem,
+    addr: u64,
+    op: u32,
+    val: u32,
+    timeout: u64,
+    bitset: u32,
+    w: Option<&mut Waiting>,
+) -> Option<i64> {
+    let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    match cmd {
+        FUTEX_WAKE => Some(i64::from(super::futex::wake(proc.pid, addr, val, u32::MAX))),
+        FUTEX_WAKE_BITSET if bitset != 0 => {
+            Some(i64::from(super::futex::wake(proc.pid, addr, val, bitset)))
+        }
+        FUTEX_WAIT | FUTEX_WAIT_BITSET if cmd == FUTEX_WAIT || bitset != 0 => {
+            if addr % 4 != 0 {
+                return None;
+            }
+            let word = |mem: &Mem| {
+                let mut b = [0u8; 4];
+                mem.read(addr, &mut b).then(|| u32::from_le_bytes(b))
+            };
+            let mut w = w;
+            let mut wait = match w.as_mut().and_then(|w| w.state.take()) {
+                Some(wait) => wait,
+                None => {
+                    if word(mem)? != val {
+                        return Some(-EAGAIN);
+                    }
+                    let w = w.as_mut()?;
+                    // Срок: FUTEX_WAIT — относительный, FUTEX_WAIT_BITSET —
+                    // абсолютный по CLOCK_MONOTONIC (время от старта); по
+                    // CLOCK_REALTIME — на CPU 0.
+                    let deadline = match timeout {
+                        0 => None,
+                        _ if op & FUTEX_CLOCK_REALTIME != 0 => return None,
+                        ts => {
+                            let us = read_timespec(mem, ts)?;
+                            Some(if cmd == FUTEX_WAIT {
+                                crate::time::uptime_us().saturating_add(us)
+                            } else {
+                                us
+                            })
+                        }
+                    };
+                    let bitset = if cmd == FUTEX_WAIT { u32::MAX } else { bitset };
+                    let mut wait = Wait::new(None, deadline);
+                    wait.futex = Some(super::futex::park(proc.pid, addr, bitset, w.waker.clone()));
+                    // Будящий мог сменить слово до постановки: проверка после
+                    // неё (как на CPU 0).
+                    if word(mem) != Some(val) {
+                        let woken = wait.done();
+                        return Some(if woken { 0 } else { -EAGAIN });
+                    }
+                    metrics::FUTEX_SLEEPS.inc();
+                    wait
+                }
+            };
+            let w = w?;
+            watch_signals(proc, sig, &w.waker);
+            wait.arm(&w.waker);
+            if let Some(entry) = &wait.futex {
+                entry.watch(&w.waker);
+            }
+            let woken = wait.futex.as_ref().is_some_and(super::futex::Parked::woken);
+            let expired = wait.expired();
+            if !woken && !expired && !interrupted(proc, sig) {
+                w.sleep(wait);
+                return None;
+            }
+            if wait.since != 0 {
+                metrics::FUTEX_SLEEP_US.add(crate::time::uptime_us().saturating_sub(wait.since));
+            }
+            // Снятие с таблицы решает: разбуженный до него — разбужен.
+            match wait.done() {
+                true => Some(0),
+                false if expired => Some(-ETIMEDOUT),
+                false => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Страница по обращению на этом ядре: `true` — страница есть, поток
+/// продолжает. `false` — решает CPU 0, как раньше (пространство занято —
+/// там может ждать вывод этого ядра, `smp::evict`; недопустимое обращение —
+/// сигнал).
+///
+/// # Safety
+/// Как у [`syscall`].
+pub unsafe fn page_fault(owner: Owner, addr: u64, error: u64) -> bool {
+    if owner.proc.is_null() {
+        return false;
+    }
+    // SAFETY: см. контракт.
+    let proc = unsafe { &*owner.proc };
+    if proc.exiting() {
+        return false;
+    }
+    // Только «страницы нет»: нарушение прав и устаревший TLB — на CPU 0.
+    // Иначе `handle_fault` для уже отображённой страницы сбрасывает TLB и
+    // велит повторить, и ядро крутится «отказ — лок — повтор», не давая
+    // CPU 0 взять пространство.
+    if error & 1 != 0 {
+        return false;
+    }
+    let Some(mut space) = proc.space.try_lock() else {
+        return false;
+    };
+    if space.is_mapped(addr) {
+        return false;
+    }
+    // Отказ в памяти — дело CPU 0, иначе он посчитан дважды.
+    if space.may_refuse() {
+        return false;
+    }
+    // Порции `/data` ждут на CPU 0.
+    if error & 2 != 0
+        && space
+            .write_owner(addr)
+            .is_some_and(|o| crate::volume::must_wait(&o))
+    {
+        return false;
+    }
+    let ok = space
+        .handle_fault(addr, error & 2 != 0, error & 16 != 0)
+        .is_ok();
+    if ok {
+        metrics::AP_PAGE_FAULTS.inc();
+    }
+    ok
+}
+
+/// Файлы, последнюю ссылку на которые отпустило другое ядро: закрывает CPU 0.
+static DEFERRED: IrqMutex<Vec<OpenFile>> = IrqMutex::new("ap deferred files", Vec::new());
+static HAS_DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// Отпускает ссылку на файл: если она последняя (дескриптор закрыли, пока
+/// шёл вызов), сам файл закроет CPU 0.
+fn release(f: Arc<OpenFile>) {
+    if let Some(file) = Arc::into_inner(f) {
+        DEFERRED.lock().push(file);
+        HAS_DEFERRED.store(true, Ordering::Release);
+        crate::smp::notify_bsp();
+    }
+}
+
+/// CPU 0: закрыть файлы, отпущенные другими ядрами.
+pub fn drain() {
+    if HAS_DEFERRED.swap(false, Ordering::AcqRel) {
+        let files = core::mem::take(&mut *DEFERRED.lock());
+        drop(files);
+    }
+}

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Потери в канале (tools/netlab.py loss) в QEMU без NAT: стенд выбрасывает
+# каждый N-й сегмент гостя с данными (LOSS_EVERY, по умолчанию 29), четыре
+# скачивания BIG.BIN одновременно должны дойти целыми и без долгих пауз —
+# быстрые повторы и повторы по частичному ACK (NewReno) вместо таймаутов.
+# Сервер как у Hetzner Cloud (BIOS, ramdisk с BIG.BIN), как в test-guard.sh.
+#   tools/test-loss.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Метрики стенд читает по HTTP: при PROFILE=release маршрута сам по себе нет.
+export WSOS_TEST_ROUTES=1
+LAB_PORT=${LAB_PORT:-19110}
+QEMU_PORT=${QEMU_PORT:-19111}
+export NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
+log=out/test-loss.log
+img=out/test-loss.img
+env=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0)
+env "${env[@]}" OUT=$img tools/build.sh >/dev/null || { echo "FAIL loss: сборка образа"; exit 1; }
+env "${env[@]}" IMG=$img tools/qemu.sh </dev/null >"$log" 2>&1 &
+qemu=$!
+trap 'kill $qemu 2>/dev/null || true' EXIT
+status=0
+python3 -I tools/netlab.py loss hetzner "$LAB_PORT" "$QEMU_PORT" || { echo "     лог: $log"; status=1; }
+if grep -q "EXCEPTION\|panic" "$log"; then echo "FAIL loss: ошибка в логе ядра: $log"; status=1; fi
+exit $status

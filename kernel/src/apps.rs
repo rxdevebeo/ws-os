@@ -1,0 +1,2110 @@
+//! Манифест образа в ядре (этап 7, крейт `wsos-manifest`): программы,
+//! экземпляры, разовые задания и политика каждого процесса — профиль
+//! системных вызовов, порты, исходящие адреса, бюджеты.
+//!
+//! Манифест — раздел `manifest` ramdisk-контейнера (`tools/build.sh
+//! MANIFEST=…`; без него `build.sh` синтезирует манифест из `WSOS_INIT` с
+//! профилем `unrestricted` для сборок тестов). Ошибка в манифесте — в лог, и
+//! ни одна программа не запускается: ядро не угадывает намерения.
+
+use crate::net::tcp::{self, Listen};
+use crate::sync::IrqMutex;
+use crate::user::{self, Process};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::net::IpAddr;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use wsos_manifest::{Budget, Manifest, Profile, Rule, When};
+use wsos_manifest::commands::{Code, Refusal};
+
+static MANIFEST: IrqMutex<Option<&'static Manifest>> = IrqMutex::new("manifest", None);
+
+/// Поколение выпуска, которое сейчас в работе (этап 15, сине-зелёная
+/// подмена): ему входная точка отдаёт новые запросы, его файлы видят новые
+/// процессы. При загрузке — 0, подмена выпуска на ходу (`swap.rs`) — следующее.
+static LIVE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Поколение в работе.
+pub fn live() -> u32 {
+    LIVE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Новое поколение в работе (подмена, `swap.rs`). С ним меняется и
+/// манифест, который отдаёт [`get`].
+/// `back` — это возврат к прежнему поколению.
+pub fn set_live(generation: u32, back: bool) {
+    let next = MANIFESTS
+        .lock()
+        .iter()
+        .find(|(g, _)| *g == generation)
+        .map(|(_, t)| *t);
+    let mut current = MANIFEST.lock();
+    let old = LIVE.swap(generation, core::sync::atomic::Ordering::AcqRel);
+    crate::net::pipe::changed();
+    let Some(next) = next else { return };
+    if current.is_some_and(|m| core::ptr::eq(m, next.manifest)) {
+        return;
+    }
+    *current = Some(next.manifest);
+    drop(current);
+    crate::rules::adopt(next.manifest, generation, old, back);
+    adopt(next);
+}
+
+/// Манифест и его текст. Не освобождаются: на манифест ссылаются процессы и
+/// задачи надзора. Повторная выкатка того же текста памяти не берёт
+/// ([`parsed`]).
+#[derive(Clone, Copy)]
+pub struct Parsed {
+    pub text: &'static [u8],
+    pub manifest: &'static Manifest,
+}
+
+static PARSED: IrqMutex<Vec<Parsed>> = IrqMutex::new("parsed manifests", Vec::new());
+/// Манифесты поколений; поколение без записи — с тем, что в работе.
+static MANIFESTS: IrqMutex<Vec<(u32, Parsed)>> = IrqMutex::new("generation manifests", Vec::new());
+
+/// Разобранный манифест выпуска.
+pub fn parsed(text: &[u8]) -> Result<Parsed, String> {
+    if let Some(p) = PARSED.lock().iter().find(|p| p.text == text) {
+        return Ok(*p);
+    }
+    let utf8 = core::str::from_utf8(text).map_err(|_| "manifest is not UTF-8")?;
+    let m = Manifest::parse(utf8).map_err(|e| alloc::format!("manifest line {}: {}", e.line, e.msg))?;
+    let p = Parsed {
+        text: Box::leak(text.to_vec().into_boxed_slice()),
+        manifest: Box::leak(Box::new(m)),
+    };
+    PARSED.lock().push(p);
+    Ok(p)
+}
+
+/// Манифест в работе вместе с текстом.
+pub fn current() -> Option<Parsed> {
+    let m = get()?;
+    let all = PARSED.lock();
+    all.iter().find(|p| core::ptr::eq(p.manifest, m)).copied()
+}
+
+/// Поколение `generation` работает с манифестом `p`.
+pub fn set_manifest(generation: u32, p: Parsed) {
+    let mut all = MANIFESTS.lock();
+    all.retain(|(g, _)| *g != generation);
+    all.push((generation, p));
+}
+
+/// Поколение освобождено.
+pub fn forget_manifest(generation: u32) {
+    MANIFESTS.lock().retain(|(g, _)| *g != generation);
+}
+
+/// Манифест поколения.
+pub fn of(generation: u32) -> Option<&'static Manifest> {
+    let own = MANIFESTS
+        .lock()
+        .iter()
+        .find(|(g, _)| *g == generation)
+        .map(|(_, p)| p.manifest);
+    own.or_else(get)
+}
+
+/// В работе другой манифест: всё, что ядро держит отдельно от него.
+/// Процессы нового поколения уже запущены по нему.
+fn adopt(next: Parsed) {
+    let m = next.manifest;
+    crate::release::set_running_manifest(next.text);
+    crate::tls::adopt(m);
+    crate::signals::adopt(m);
+    crate::tuning::set_defaults(&m.gateway);
+    crate::gateway::ring3::settings_changed();
+    for port in m.public_ports() {
+        crate::gateway::ensure(port);
+        crate::gateway::set_per_ip(port);
+    }
+    if m.programs.iter().any(|p| p.port.is_some()) {
+        crate::respcache::init(m.cache_mib.unwrap_or(crate::config::RESPONSE_CACHE_MIB));
+    }
+    crate::schedule::spawn(m);
+    crate::audit::record(
+        "manifest",
+        &alloc::format!("live: {} programs, {} jobs", m.programs.len(), m.jobs.len()),
+    );
+    log!(
+        "apps",
+        "manifest replaced without a reboot: {} programs, {} jobs, {} servers",
+        m.programs.len(),
+        m.jobs.len(),
+        m.servers.len()
+    );
+}
+
+/// Поколения, заменённые новыми или не прошедшие подмену: их экземпляры
+/// надзор не перезапускает.
+static RETIRED: IrqMutex<Vec<u32>> = IrqMutex::new("retired generations", Vec::new());
+
+pub fn retired(generation: u32) -> bool {
+    RETIRED.lock().contains(&generation)
+}
+
+pub fn retire(generation: u32) {
+    let mut r = RETIRED.lock();
+    if !r.contains(&generation) {
+        r.push(generation);
+    }
+}
+
+/// Поколение снова может работать (`swap::revert`: возврат к прежнему).
+pub fn unretire(generation: u32) {
+    RETIRED.lock().retain(|&g| g != generation);
+}
+
+/// Программы с `replace = "stop-first"`: в каком поколении запущен их надзор.
+/// Подмена, которой они не касаются, его не сменяет.
+static SINGLE: IrqMutex<Vec<(String, u32)>> = IrqMutex::new("programs replaced in place", Vec::new());
+
+/// Надзору программы `name`, начатому в поколении `generation`, пора
+/// кончаться.
+pub fn replaced(name: &str, generation: u32) -> bool {
+    let single = || SINGLE.lock().iter().any(|(n, g)| n == name && *g == generation);
+    retired(generation) && !single()
+}
+
+/// Процесс программы пережил своё поколение: подмена её не касалась.
+pub fn kept(name: &str, generation: u32) -> bool {
+    retired(generation) && SINGLE.lock().iter().any(|(n, _)| n == name)
+}
+
+/// Экземпляры, остановленные на время подмены, чтобы хватило памяти:
+/// (имя, поколение).
+static PARKED: IrqMutex<Vec<(String, u32)>> = IrqMutex::new("parked instances", Vec::new());
+/// Поколения, которые начали с одного экземпляра программы; `true` — остальным
+/// пока нет памяти.
+static LEAN: IrqMutex<Vec<(u32, bool)>> = IrqMutex::new("lean generations", Vec::new());
+
+pub fn parked(name: &str, generation: u32) -> bool {
+    PARKED.lock().iter().any(|(n, g)| n == name && *g == generation)
+}
+
+/// Мягко останавливает экземпляр до [`unpark`].
+pub async fn park(name: &str, port: Option<u16>, timeout_s: u32, generation: u32) {
+    PARKED.lock().push((String::from(name), generation));
+    if let Some(proc) = user::find_process_in(name, generation) {
+        stop_process(&proc, port, timeout_s).await;
+        // Сокеты закрывает последняя ссылка на процесс: с этой порт остался бы
+        // открыт до конца ожидания ниже.
+        drop(proc);
+        if let Some(port) = port {
+            // Порт закрывается чуть позже выхода процесса: до того запрос
+            // попал бы в очередь остановленного экземпляра (502).
+            let until = crate::time::uptime_us() + PORT_CLOSE_MS * 1000;
+            while crate::net::pipe::listening_in(port, generation)
+                && crate::time::uptime_us() < until
+            {
+                crate::timer::sleep_ms(STOP_POLL_MS).await;
+            }
+            if crate::net::pipe::listening_in(port, generation) {
+                log!("apps", "WARNING: {name}: port {port} is still open after the stop");
+            }
+            crate::gateway::drain(port, false);
+        }
+    }
+}
+
+/// Сколько ждать закрытия порта остановленного экземпляра, мс.
+const PORT_CLOSE_MS: u64 = 5_000;
+
+/// Идёт подмена, при которой у программ по одному экземпляру.
+pub fn one_instance() -> bool {
+    !LEAN.lock().is_empty() || !PARKED.lock().is_empty()
+}
+
+pub fn unpark(generation: u32) {
+    PARKED.lock().retain(|(_, g)| *g != generation);
+}
+
+/// Второй и следующие экземпляры поколения ждут памяти.
+pub fn waits_for_memory(generation: u32) -> bool {
+    LEAN.lock().contains(&(generation, true))
+}
+
+/// Память есть: остальные экземпляры поколения запускаются.
+pub fn start_rest(generation: u32) {
+    for (g, waits) in LEAN.lock().iter_mut() {
+        *waits &= *g != generation;
+    }
+}
+
+/// Поколение начинает с одного экземпляра (`on`) или уже работает всеми.
+pub fn set_lean(generation: u32, on: bool) {
+    let mut lean = LEAN.lock();
+    lean.retain(|(g, _)| *g != generation);
+    if on {
+        lean.push((generation, true));
+    }
+}
+
+/// Программу `name` сейчас остановят: её надзор не перезапустит её.
+pub fn release_single(name: &str) {
+    SINGLE.lock().retain(|(n, _)| n != name);
+}
+
+/// Поколения, у которых задание `before` не прошло при подмене: подмена
+/// отменяется (при загрузке задание повторяется — FAILURES П1).
+static JOB_FAILED: IrqMutex<Vec<u32>> = IrqMutex::new("failed generations", Vec::new());
+
+pub fn job_failed(generation: u32) -> bool {
+    JOB_FAILED.lock().contains(&generation)
+}
+/// Манифест есть, но не разобран: загрузка нездорова (`boot.rs`), пробный
+/// выпуск с таким манифестом откатывается.
+static MANIFEST_ERROR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn manifest_error() -> bool {
+    MANIFEST_ERROR.load(core::sync::atomic::Ordering::Acquire)
+}
+
+pub fn init(text: Option<&'static [u8]>) {
+    let Some(text) = text else {
+        log!("apps", "no manifest: no programs");
+        return;
+    };
+    match parsed(text) {
+        Ok(p) => {
+            let m = p.manifest;
+            log!(
+                "apps",
+                "manifest: {} programs, {} jobs",
+                m.programs.len(),
+                m.jobs.len()
+            );
+            for p in &m.programs {
+                log!(
+                    "apps",
+                    "  {}: {} (profile {}{}{}{})",
+                    p.process.name,
+                    p.process.command.join(" "),
+                    p.process.profile.name,
+                    p.port
+                        .map_or(String::new(), |port| alloc::format!(", port {port}")),
+                    if p.instances > 1 {
+                        alloc::format!(", {} instances", p.instances)
+                    } else {
+                        String::new()
+                    },
+                    if p.tls {
+                        alloc::format!(", TLS on {}", m.tls_port)
+                    } else {
+                        String::new()
+                    },
+                );
+            }
+            set_manifest(0, p);
+            *MANIFEST.lock() = Some(m);
+            crate::net::pipe::changed();
+        }
+        Err(e) => {
+            MANIFEST_ERROR.store(true, core::sync::atomic::Ordering::Release);
+            log!("apps", "ERROR: {e}: no programs");
+        }
+    }
+}
+
+pub fn get() -> Option<&'static Manifest> {
+    *MANIFEST.lock()
+}
+
+/// Экземпляров всех программ за входной точкой (без манифеста — 1).
+pub fn instance_count() -> usize {
+    get().map_or(1, |m| {
+        m.programs
+            .iter()
+            .filter(|p| p.port.is_some())
+            .map(|p| usize::from(p.instances))
+            .sum::<usize>()
+            .max(1)
+    })
+}
+
+/// Внешний порт входной точки: базовый порт программы, а с доменами
+/// (секции `server`) — только порт HTTP ядра.
+pub fn is_gateway_port(port: u16) -> bool {
+    get().is_some_and(|m| {
+        if m.servers.is_empty() {
+            m.programs.iter().any(|p| p.port == Some(port))
+        } else {
+            port == crate::domains::HTTP_PORT
+        }
+    })
+}
+
+/// Порт входной точки или терминатора TLS перед ней.
+pub fn is_front_port(port: u16) -> bool {
+    is_gateway_port(port) || get().is_some_and(|m| m.tls_port == port)
+}
+
+/// Порты экземпляров программы за внешним портом `port`.
+pub fn instance_ports(port: u16) -> core::ops::Range<u16> {
+    get()
+        .and_then(|m| m.programs.iter().find(|p| p.port == Some(port)))
+        .map_or(port..port + 1, |p| port..port + p.instances)
+}
+
+/// Область `/files` программы за внешним портом `port`, если у неё есть это
+/// право: файлы оттуда входная точка шлёт сама (`X-Accel-Redirect`).
+pub fn files_area(port: u16) -> Option<alloc::string::String> {
+    let m = get()?;
+    let p = m.programs.iter().find(|p| p.port == Some(port))?;
+    p.process.files.then(|| p.process.area.clone())
+}
+
+/// Имя процессов SSH в `ps`, логе и учёте процессора; в манифесте такого быть
+/// не может (двоеточие).
+pub const SSH_PROCESS: &str = "wsos:ssh";
+
+/// Политика процесса: что ему можно.
+pub struct Policy {
+    /// Манифест, по которому процесс запущен: номер `program` — в нём (при
+    /// подмене на ходу у нового поколения манифест свой).
+    pub manifest: Option<&'static Manifest>,
+    pub profile: Profile,
+    /// Профиль после запечатывания (`seal` программы).
+    pub sealed: Option<Profile>,
+    /// Имя программы или задания манифеста: по нему — действующие исходящие
+    /// (`rules.rs`, меняются с консоли); `outbound` — для процессов вне
+    /// манифеста.
+    pub name: String,
+    pub outbound: Vec<Rule>,
+    /// Пределы соединений по правилам (`outbound_conns_to`).
+    pub conns_to: Vec<(Rule, u32)>,
+    pub budget: Budget,
+    /// Программа манифеста (для портов), `None` — задание или процесс вне
+    /// манифеста.
+    pub program: Option<usize>,
+    /// Управляющий процесс (этап 8): пишет в `/sys/wsos`.
+    pub control: Option<wsos_manifest::ControlMode>,
+    /// Поколение выпуска (этап 15): чьи файлы программ процесс видит.
+    pub generation: u32,
+    /// Подмены путей (`fs::with_view`): процесс манифеста видит `/data` и
+    /// `/tmp` как свои подкаталоги, чужого кода не видит, пишет только в
+    /// подмены. `None` — всё дерево (процессы вне манифеста).
+    pub binds: Option<wsos_tmpfs::Binds>,
+    /// Счёт области `/data` (`fs::DataOwner`); `None` — вне манифеста.
+    pub data: Option<alloc::sync::Arc<crate::fs::DataOwner>>,
+    /// Область в хранилище `/files` (`files = true`).
+    pub files: Option<alloc::sync::Arc<str>>,
+    /// Область `/db` (`dbstore.rs`); `None` — программа его не видит.
+    pub db: Option<Arc<str>>,
+    /// Читает сведения о всей машине в `/sys/wsos` (`machine_stats`).
+    pub machine_stats: bool,
+}
+
+/// Как программа слушает порт.
+pub enum ListenMode {
+    /// Порт экземпляра: 127.0.0.1, снаружи — входная точка ядра.
+    Instance,
+    /// Порт терминатора TLS: снаружи напрямую.
+    Tls,
+    /// Только для этой машины.
+    Local,
+}
+
+impl Policy {
+    /// Без ограничений (программы `user-init` в сборках тестов).
+    #[cfg_attr(not(feature = "user-init"), allow(dead_code))]
+    pub fn unrestricted() -> Self {
+        Self {
+            manifest: get(),
+            profile: Profile::unrestricted(),
+            sealed: None,
+            name: String::new(),
+            outbound: Vec::new(),
+            conns_to: Vec::new(),
+            budget: Budget::DEFAULT,
+            program: None,
+            control: None,
+            generation: live(),
+            binds: None,
+            data: None,
+            files: None,
+            db: None,
+            machine_stats: true,
+        }
+    }
+
+    /// Процесс SSH одного соединения (`ssh.rs`): вне манифеста и поколений
+    /// выпуска — подмена выпуска его не завершает.
+    pub fn ssh() -> Self {
+        Self {
+            manifest: get(),
+            profile: Profile::ssh(),
+            sealed: None,
+            name: String::from(SSH_PROCESS),
+            outbound: Vec::new(),
+            conns_to: Vec::new(),
+            budget: Budget {
+                memory_mib: 4,
+                kernel_heap_kib: 256,
+                threads: 1,
+                fds: 5,
+                cpu_percent: 0,
+                tmp_mib: 1,
+                data_mib: 0,
+                data_files: 0,
+                files_mib: 0,
+                files_count: 0,
+                db_mib: 0,
+                outbound_kib_s: 0,
+                response_kib_s: 0,
+                outbound_conns: 0,
+                outbound_conns_min: 0,
+            },
+            program: None,
+            control: None,
+            generation: u32::MAX,
+            binds: None,
+            data: None,
+            files: None,
+            db: None,
+            machine_stats: false,
+        }
+    }
+
+    /// Программа манифеста, по которой запущен процесс.
+    pub fn spec(&self) -> Option<&'static wsos_manifest::Program> {
+        self.manifest?.programs.get(self.program?)
+    }
+
+    /// Процесс манифеста (программа или задание), по которому он запущен.
+    pub fn declared(&self) -> Option<&'static wsos_manifest::Process> {
+        self.manifest?.processes().find(|p| p.name == self.name)
+    }
+
+    /// Процесс HTTP входной точки (`gateway::ring3`).
+    pub fn is_http(&self) -> bool {
+        self.program.is_none() && self.name == crate::user::HTTP_PROCESS
+    }
+
+    pub fn is_ssh(&self) -> bool {
+        self.program.is_none() && self.name == SSH_PROCESS
+    }
+
+    /// Предел памяти процесса, страниц (0 — нет): `memory_mib`, без ключа —
+    /// доля машины ([`check_memory`]). Сборки тестов вне манифеста — без него.
+    pub fn page_limit(&self) -> u64 {
+        let mib = match self.budget.memory_mib {
+            0 if !self.name.is_empty() => DEFAULT_MEMORY_MIB.load(Ordering::Relaxed),
+            mib => mib,
+        };
+        u64::from(mib) * 256
+    }
+
+    pub fn is_unrestricted(&self) -> bool {
+        self.profile.is_unrestricted()
+    }
+
+    /// Читает ли процесс сведения о всей машине в `/sys/wsos`.
+    pub fn sees_machine(&self) -> bool {
+        self.machine_stats || self.control.is_some() || self.is_unrestricted()
+    }
+
+    /// Внешний порт программы (владелец её ответов в кэше, `respcache`).
+    /// Клиент ACME порт имеет, но приложением не является: сбрасывать кэш
+    /// сервера и банить клиентов ему незачем (аудит 2026-12-16, H10).
+    pub fn app_port(&self) -> Option<u16> {
+        let p = self.spec()?;
+        p.port.filter(|_| !p.acme)
+    }
+
+    /// Можно ли слушать `port` и как. `Err` — порт не из манифеста программы.
+    /// `bind` на порт `port` (не 0): порт другой программы манифеста —
+    /// только тому, кому манифест его даёт. Иначе захваченная программа
+    /// занимала бы порт соседа или терминатора TLS, пока тот
+    /// перезапускается, — и тот не поднимался (аудит 2026-12-16, H10).
+    /// Свободные порты — как прежде.
+    pub fn may_bind(&self, port: u16) -> bool {
+        if self.is_unrestricted() {
+            return true;
+        }
+        let Some(m) = self.manifest else {
+            return true;
+        };
+        let claimed = port == m.tls_port
+            || m.instance_of(port).is_some()
+            || m.programs.iter().any(|p| p.may_listen(port, m.tls_port));
+        !claimed || self.listen_mode(port).is_ok()
+    }
+
+    pub fn listen_mode(&self, port: u16) -> Result<ListenMode, ()> {
+        let Some(m) = self.manifest else {
+            return if self.is_unrestricted() {
+                Ok(ListenMode::Local)
+            } else {
+                Err(())
+            };
+        };
+        let mine = self.spec();
+        let mode = if m.instance_of(port).is_some() {
+            ListenMode::Instance
+        } else if port == m.tls_port && m.programs.iter().any(|p| p.tls) {
+            ListenMode::Tls
+        } else {
+            ListenMode::Local
+        };
+        if self.is_unrestricted() || mine.is_some_and(|p| p.may_listen(port, m.tls_port)) {
+            Ok(mode)
+        } else {
+            Err(())
+        }
+    }
+
+    /// Порт одного из нескольких экземпляров этой программы: занят другим —
+    /// значит, программа слушает не `PORT`, а число из кода.
+    pub fn shares_port(&self, port: u16) -> bool {
+        self.spec().is_some_and(|p| {
+            p.instances > 1 && (0..p.instances).any(|k| p.instance_port(k) == Some(port))
+        })
+    }
+
+    /// Можно ли соединяться (или слать UDP) на `ip:port`. Терминатору TLS
+    /// всегда можно во входную точку на своём адресе.
+    /// Процесс — терминатор TLS манифеста (`tls = true`).
+    pub fn is_tls_terminator(&self) -> bool {
+        self.spec().is_some_and(|p| p.tls)
+    }
+
+    /// Программа обслуживает входную точку (порт или TLS): ей — своя доля
+    /// кучи ядра (П9); задания и программы без порта делят другую.
+    pub fn serves(&self) -> bool {
+        match self.program {
+            Some(_) => self.spec().is_some_and(|p| p.port.is_some() || p.tls),
+            // Процесс вне манифеста (тесты без манифеста) — как прежде.
+            None => self.name.is_empty() || self.manifest.is_none(),
+        }
+    }
+
+    pub fn may_connect(&self, ip: IpAddr, port: u16) -> bool {
+        if self.is_unrestricted() {
+            return true;
+        }
+        if self.is_tls_terminator() && crate::net::primary() == Some(ip) && is_gateway_port(port) {
+            return true;
+        }
+        // Свой внешний адрес машины — как петля: соединение с ним остаётся
+        // внутри машины и попадает к соседям (`listen = "local"`) и на
+        // доверенные служебные маршруты. Только правилом манифеста ровно на
+        // этот адрес, не `*:порт` и не по имени (аудит 2026-12-16, H9).
+        let ip = ip.to_canonical();
+        if crate::net::own::is_own(ip) && !ip.is_loopback() {
+            let network = crate::net::links::name_of(ip);
+            return self.outbound.iter().any(|r| {
+                r.network() == network
+                    && matches!(r.base(), wsos_manifest::Rule::Addr { net: Some(n), port: p }
+                    if n.is_host() && n.contains(ip) && p.is_none_or(|p| p == port))
+            });
+        }
+        let dns = crate::net::dns_servers();
+        if let Some(allowed) = crate::rules::outbound_allows(self, ip, port, &dns) {
+            return allowed;
+        }
+        self.outbound
+            .iter()
+            .any(|r| crate::net::links::allows(r, ip, port, &dns, &crate::net::names::resolves))
+    }
+}
+
+/// Почему программе нельзя отправить это DNS-серверу.
+pub enum DnsDenied {
+    /// Имени нет в её правилах.
+    Name(String),
+    /// Не обычный вопрос резолвера ([`wsos_manifest::dns::plain_question`]).
+    Form,
+}
+
+impl Policy {
+    /// Разрешённое [`Self::may_connect`] назначение `ip:port` и содержимое:
+    /// к DNS-серверу по одному правилу `dns` — только вопросы об именах из
+    /// правил программы, чтобы данные нельзя было вынести в имени. `data` —
+    /// датаграмма или сообщение в потоке TCP.
+    pub fn may_ask(&self, ip: IpAddr, port: u16, data: &[u8]) -> Result<(), DnsDenied> {
+        use wsos_manifest::Rule;
+        let servers = crate::net::dns_servers();
+        if port != 53 || self.is_unrestricted() || !servers.contains(&ip.to_canonical()) {
+            return Ok(());
+        }
+        let check = |rules: &[Rule]| {
+            let free = rules.iter().any(|r| {
+                !matches!(r, Rule::Dns)
+                    && crate::net::links::allows(
+                        r,
+                        ip,
+                        port,
+                        &servers,
+                        &crate::net::names::resolves,
+                    )
+            });
+            if free {
+                return Ok(());
+            }
+            let question = wsos_manifest::dns::plain_question(data);
+            match question {
+                None => Err(DnsDenied::Form),
+                Some(name) if Rule::may_ask(rules, &name) => Ok(()),
+                Some(name) => Err(DnsDenied::Name(name)),
+            }
+        };
+        crate::rules::with_outbound(&self.name, self.generation, check).unwrap_or_else(|| check(&self.outbound))
+    }
+}
+
+/// Есть ли имя `host` в правилах `outbound` манифеста или консоли
+/// (FAILURES П11): таблица имён помнит только их — программа, спрашивающая
+/// DNS о тысячах имён, не вытесняет имена чужих правил.
+pub fn outbound_name(host: &str) -> bool {
+    let named = |l: &[wsos_manifest::Rule]| {
+        l.iter().any(|r| matches!(r.base(), wsos_manifest::Rule::Name { host: h, .. } if h.eq_ignore_ascii_case(host)))
+    };
+    get().is_some_and(|m| {
+        m.programs.iter().any(|p| named(&p.process.outbound))
+            || m.jobs.iter().any(|j| named(&j.process.outbound))
+    }) || crate::rules::names_host(host)
+}
+
+/// Окружение процесса: базовое, из манифеста, от ядра.
+fn env<'a>(
+    p: &'a wsos_manifest::Process,
+    extra: &[String],
+) -> (Vec<String>, Vec<crate::vault::EnvAccess<'a>>) {
+    let mut env = alloc::vec![
+        String::from("PATH=/bin:/usr/bin"),
+        String::from("HOME=/"),
+        String::from("TERM=dumb")
+    ];
+    // Без него Bun и фреймворки Node отвечают на необработанное исключение
+    // страницей разработки: стек и строки исходника — любому посетителю.
+    // Профиль у них бывает и другой, поэтому решает и имя программы.
+    let binary = p.command.first().and_then(|c| c.rsplit('/').next());
+    if [Some(p.profile.name), binary]
+        .into_iter()
+        .flatten()
+        .any(|name| matches!(name, "bun" | "node"))
+    {
+        env.push(String::from("NODE_ENV=production"));
+    }
+    // То же у Rails и Rack: без них — режим разработки, где страница ошибки
+    // показывает исходник, параметры и переменные окружения.
+    if p.profile.name == "ruby" {
+        env.push(String::from("RAILS_ENV=production"));
+        env.push(String::from("RACK_ENV=production"));
+    }
+    // Манифест и значения с консоли (`env set`, `envset.rs`).
+    env.extend(crate::envset::env_for(p));
+    // Секреты в окружении (`secret_env`): значения на момент запуска.
+    let (secrets, accesses) = crate::vault::env_for(p);
+    env.extend(secrets);
+    env.extend(extra.iter().cloned());
+    // Одно имя — одно значение, последнее: манифест переопределяет
+    // базовые `PATH`/`HOME`/`TERM`, а переменные ядра (`extra`) — всё, что
+    // раньше. Дубли давали программе два значения на выбор её libc (аудит
+    // 2026-12-14, п. 3.4).
+    let key = |e: &str| e.split_once('=').map_or(e, |(k, _)| k).len();
+    let mut out: Vec<String> = Vec::with_capacity(env.len());
+    for e in env {
+        let k = &e[..key(&e)];
+        match out.iter().position(|x| &x[..key(x)] == k) {
+            // Прежнее значение могло быть секретом: затирается.
+            Some(i) => drop(wsos_vault::Zeroizing::new(core::mem::replace(
+                &mut out[i],
+                e,
+            ))),
+            None => out.push(e),
+        }
+    }
+    (out, accesses)
+}
+
+fn start(
+    m: &'static Manifest,
+    p: &'static wsos_manifest::Process,
+    name: &str,
+    program: Option<usize>,
+    extra: &[String],
+    generation: u32,
+) -> Result<Arc<Process>, user::elf::ElfError> {
+    if held(m, p) {
+        return Err(user::elf::ElfError::Unsupported("in quarantine"));
+    }
+    // `{PORT}` в `command` — порт экземпляра: `php -S` и другие серверы берут
+    // адрес из аргументов, а не из окружения.
+    let port = extra.iter().find_map(|e| e.strip_prefix("PORT="));
+    let args: Vec<String> = p
+        .command
+        .iter()
+        .map(|a| port.map_or_else(|| a.clone(), |port| a.replace("{PORT}", port)))
+        .collect();
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (env_owned, secret_env) = env(p, extra);
+    // Строки окружения с секретами затираются, когда процесс уже получил
+    // свою копию (аудит 2026-12-14, п. 3.5).
+    let env_owned = wsos_vault::Zeroizing::new(env_owned);
+    let envp: Vec<&str> = env_owned.iter().map(String::as_str).collect();
+    zone_present(&envp, generation)?;
+    let spec = program.map(|i| &m.programs[i]);
+    let control = spec.and_then(|s| s.control);
+    let sealed = spec
+        .filter(|s| s.seal)
+        .and_then(|prog| p.profile.sealed_keeping(&prog.seal_keep));
+    let binds = crate::fs::areas(generation, p, name).map_err(|_| {
+        user::elf::ElfError::Unsupported(
+            "no room for the /data and /tmp areas or no directory for writable",
+        )
+    })?;
+    let alone = m.areas().len() < 2;
+    let (mib, files) = (p.budget.data_mib, p.budget.data_files);
+    let data = crate::fs::limit_area(&p.area, mib, files, alone);
+    let files = p.files.then(|| {
+        let sharing = m.files_areas().len();
+        let b = &p.budget;
+        crate::filestore::open_area(&p.area, b.files_mib, b.files_count, sharing)
+    });
+    let db = p.db.then(|| {
+        let sharing = m.db_areas().len();
+        crate::dbstore::open_area(&p.area, p.budget.db_mib, sharing)
+    });
+    let policy = Policy {
+        manifest: Some(m),
+        profile: p.profile.clone(),
+        sealed,
+        name: p.name.clone(),
+        outbound: p.outbound.clone(),
+        conns_to: p.outbound_conns_to.clone(),
+        budget: p.budget,
+        program,
+        control,
+        generation,
+        binds: Some(binds),
+        data: Some(data),
+        files,
+        db,
+        machine_stats: p.machine_stats,
+    };
+    if let Some(mode) = control {
+        crate::tuning::control_started(mode);
+    }
+    let proc = user::spawn_path_with(name, argv[0], &argv, &envp, policy, &secret_env)?;
+    // Карантин мог начаться, пока процесс создавался, и его не увидеть.
+    if held(m, p) {
+        proc.kill();
+    }
+    Ok(proc)
+}
+
+/// Программа или задание не запускается: карантин (`quarantine.rs`).
+fn held(m: &'static Manifest, p: &'static wsos_manifest::Process) -> bool {
+    crate::quarantine::on(&p.name)
+        || m.jobs
+            .iter()
+            .any(|j| core::ptr::eq(&j.process, p) && crate::quarantine::holds(m, j))
+}
+
+/// Пояс из `TZ` (ключ `timezone`, `env`, `env set`) есть в rootfs. Без файла
+/// libc молча живёт в UTC, а `zoneinfo` Python падает — лучше не запускать.
+/// Строки POSIX вида `MSK-3` (есть цифра, нет `/`) файла не требуют.
+fn zone_present(envp: &[&str], generation: u32) -> Result<(), user::elf::ElfError> {
+    let Some(tz) = envp.iter().find_map(|e| e.strip_prefix("TZ=")) else {
+        return Ok(());
+    };
+    let name = tz.strip_prefix(':').unwrap_or(tz);
+    let posix =
+        !tz.starts_with(':') && !name.contains('/') && name.bytes().any(|b| b.is_ascii_digit());
+    if name.is_empty() || posix {
+        return Ok(());
+    }
+    if !wsos_manifest::timezone_ok(name) {
+        return Err(user::elf::ElfError::Unsupported(
+            "TZ: invalid zone name in /usr/share/zoneinfo",
+        ));
+    }
+    let path = alloc::format!("/usr/share/zoneinfo/{name}");
+    match crate::fs::lookup(generation, "/", &path, true) {
+        Ok((_, node)) if matches!(node.kind, crate::fs::Kind::File(_)) => Ok(()),
+        _ => Err(user::elf::ElfError::Unsupported(
+            "TZ: no such zone in /usr/share/zoneinfo of the rootfs",
+        )),
+    }
+}
+
+/// Запускает программы манифеста: для каждой — задания `before`, затем
+/// экземпляры под надзором (перезапуск после падения).
+pub fn spawn_all() {
+    let Some(m) = get() else { return };
+    if m.audit {
+        crate::audit::enable();
+        crate::audit::record(
+            "manifest",
+            &alloc::format!("{} programs, {} jobs", m.programs.len(), m.jobs.len()),
+        );
+    }
+    // Белые списки портов и исходящие (этап 5): манифест и изменения с
+    // консоли, сохранённые на томе (`rules.rs`).
+    crate::rules::init(m);
+    // Сертификат TLS: образ или том (`tls.rs`).
+    crate::tls::init(m);
+    // Пороги решений по адресам (`signals.rs`).
+    crate::signals::init(m);
+    // Секреты программ (`vault.rs`).
+    crate::vault::init(m);
+    crate::envset::init(m);
+    crate::quarantine::init();
+    if m.gateway != wsos_manifest::GatewayLimits::default() {
+        crate::tuning::set_defaults(&m.gateway);
+        log!("apps", "gateway limits from the manifest: {:?}", m.gateway);
+    }
+    if m.programs.iter().any(|p| p.port.is_some()) {
+        crate::respcache::init(m.cache_mib.unwrap_or(crate::config::RESPONSE_CACHE_MIB));
+    }
+    check_memory(m);
+    for name in m.exposed_code() {
+        log!(
+            "apps",
+            "WARNING: {name}: no code = [...]: other programs can read its files in the release"
+        );
+    }
+    let open = m.may_run_written();
+    if !open.is_empty() {
+        log!(
+            "apps",
+            "no noexec = true, files written to /data and /tmp can run as code: {}",
+            open.join(", ")
+        );
+    }
+    for problem in start_problems() {
+        log!("apps", "WARNING: {problem}");
+    }
+    // Цикл перезагрузок: программы ждут `boot clear` (`boot.rs`), кроме
+    // помощника оповещений: о режиме восстановления и должен узнать владелец.
+    if crate::boot::begin() {
+        start_programs();
+    } else {
+        start_notifier(m);
+    }
+}
+
+/// Что не даст программам работать (FAILURES П15): файла команды нет в
+/// образе или выпуске, у секрета из `secret_env` нет значения (переменная
+/// была бы пустой). Входит в здоровье загрузки: пробный выпуск с такой
+/// ошибкой не подтверждается. Секрет, заданный потом с консоли
+/// (`secret set`), снимает своё замечание.
+pub fn start_problems() -> Vec<String> {
+    let Some(m) = get() else { return Vec::new() };
+    let mut out = Vec::new();
+    for p in m
+        .programs
+        .iter()
+        .map(|p| &p.process)
+        .chain(m.jobs.iter().map(|j| &j.process))
+    {
+        if let Some(cmd) = p.command.first()
+            && cmd.starts_with('/')
+            && !matches!(crate::fs::lookup(live(), "/", cmd, true), Ok((_, n)) if !matches!(n.kind, wsos_tmpfs::Kind::Dir))
+        {
+            out.push(alloc::format!(
+                "{}: command {cmd} is not in the image",
+                p.name
+            ));
+        }
+        for (key, paths, directory) in [("code", &p.code, false), ("writable", &p.writable, true)] {
+            for path in paths {
+                if !crate::fs::is_release_path(live(), path, directory) {
+                    let what = if directory { "directory" } else { "path" };
+                    out.push(alloc::format!(
+                        "{}: {key}: {path} is not a {what} of the image (or goes through a link)",
+                        p.name
+                    ));
+                }
+            }
+        }
+        // Программа без секретов на томе не запущена, а ждёт их.
+        let waits =
+            crate::vaultkey::enforced() && m.programs.iter().any(|q| core::ptr::eq(&q.process, p));
+        for (var, name) in &p.secret_env {
+            if !waits && !crate::vault::has(p, name) {
+                out.push(alloc::format!(
+                    "{}: secret {name} has no value ({var} would be empty)",
+                    p.name
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Предел памяти процесса без `memory_mib`, МиБ (0 — ещё не посчитан).
+static DEFAULT_MEMORY_MIB: AtomicU32 = AtomicU32::new(0);
+/// Гарантированная доля процесса, страниц ([`wsos_manifest::MemoryPlan`]):
+/// обычно и пока работают два поколения выпуска; предел меньше — он.
+static FAIR_PAGES: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
+/// Идёт смена поколений: старое и новое работают вместе.
+static OVERLAP: AtomicU32 = AtomicU32::new(0);
+
+/// Держится, пока работают два поколения выпуска ([`fair_pages`]).
+pub struct Overlap(());
+
+pub fn overlap() -> Overlap {
+    OVERLAP.fetch_add(1, Ordering::Relaxed);
+    Overlap(())
+}
+
+impl Drop for Overlap {
+    fn drop(&mut self) {
+        OVERLAP.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Сколько страниц из предела `limit` процесс получает и тогда, когда
+/// память машины кончается: сверх этого ему отказывают раньше, чем соседям
+/// (`vm::AddressSpace::populate`).
+pub fn fair_pages(limit: u64) -> u64 {
+    let two = usize::from(OVERLAP.load(Ordering::Relaxed) != 0);
+    limit.min(FAIR_PAGES[two].load(Ordering::Relaxed))
+}
+
+/// Пределы памяти (FAILURES П8, блок Ж): процесс без `memory_mib` получает
+/// долю свободной памяти, иначе одна утечка забирала бы все кадры — у других
+/// `SIGKILL`, у тома и диска отказ в кадре. Пределы вместе больше памяти —
+/// не отказ, а предупреждение и гарантированная доля каждому: тот же
+/// манифест законен и на меньшей машине.
+pub fn check_memory(m: &Manifest) {
+    // Память для процессов — по замеру до их запуска: с новым манифестом
+    // делится она же, а не то, что осталось от работающих.
+    static POOL_MIB: AtomicU64 = AtomicU64::new(0);
+    if POOL_MIB.load(Ordering::Relaxed) == 0 {
+        let (_, free) = crate::memory::usage();
+        let cache = m.cache_mib.unwrap_or(crate::config::RESPONSE_CACHE_MIB);
+        let taken =
+            crate::fs::mem_left() + crate::memory::user_reserve() + (u64::from(cache) << 20);
+        POOL_MIB.store(free.saturating_sub(taken) >> 20, Ordering::Relaxed);
+    }
+    // Тот же манифест — тот же раздел.
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    let this = core::ptr::from_ref(m).addr() as u64;
+    if DONE.swap(this, Ordering::Relaxed) == this {
+        return;
+    }
+    let plan = m.memory_plan(POOL_MIB.load(Ordering::Relaxed));
+    DEFAULT_MEMORY_MIB.store(plan.default_mib, Ordering::Relaxed);
+    for (cell, generations) in FAIR_PAGES.iter().zip(1..) {
+        let pages = plan.fair_mib(generations).map_or(u64::MAX, |mib| mib * 256);
+        cell.store(pages, Ordering::Relaxed);
+    }
+    let processes = m.programs.iter().map(|p| &p.process);
+    let names: Vec<&str> = processes
+        .chain(m.jobs.iter().map(|j| &j.process))
+        .filter(|p| p.budget.memory_mib == 0)
+        .map(|p| p.name.as_str())
+        .collect();
+    if !names.is_empty() {
+        log!(
+            "apps",
+            "no memory_mib, limit {} MiB per process: {}",
+            plan.default_mib,
+            names.join(", ")
+        );
+    }
+    if let Some(fair) = plan.fair_mib(1) {
+        log!(
+            "apps",
+            "WARNING: memory limits of all processes are {} MiB, memory for them {} MiB: when memory runs out, a process keeps {fair} MiB of its limit",
+            plan.claims_mib(),
+            plan.pool_mib
+        );
+    }
+    // Куча ядра (FAILURES П9): бюджеты `kernel_heap_kib` всех экземпляров и
+    // заданий против кучи без запаса ядра. Сумма больше — одна программа
+    // может забрать кучу, на которой экземпляры с портом принимают
+    // соединения (`accept` → 502/503).
+    let heap_kib = crate::memory::heap_size().saturating_sub(crate::memory::heap_headroom()) >> 10;
+    let progs: u64 = m
+        .programs
+        .iter()
+        .map(|p| u64::from(p.process.budget.kernel_heap_kib) * u64::from(p.instances))
+        .sum();
+    let jobs: u64 = m
+        .jobs
+        .iter()
+        .map(|j| u64::from(j.process.budget.kernel_heap_kib))
+        .sum();
+    if progs + jobs > heap_kib {
+        log!(
+            "apps",
+            "WARNING: kernel_heap_kib of all instances and jobs is {} KiB, kernel heap for programs {} KiB: one program can starve the others (lower kernel_heap_kib of programs without a port)",
+            progs + jobs,
+            heap_kib
+        );
+    }
+}
+
+/// Порты входной точки: с доменами — один порт HTTP, без них — по порту
+/// на программу с портом (`start_programs`). Пулы входной точки делят между
+/// ними кучу (`config::gateway_conns`).
+pub fn gateway_ports() -> usize {
+    // Спрашивают на каждом запросе, а меняется только с выпуском.
+    static KNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let epoch = u64::from(crate::net::pipe::epoch()) + 1;
+    let known = KNOWN.load(core::sync::atomic::Ordering::Relaxed);
+    if known >> 16 == epoch {
+        return (known & 0xffff) as usize;
+    }
+    let ports = count_gateway_ports();
+    KNOWN.store(
+        epoch << 16 | ports as u64 & 0xffff,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    ports
+}
+
+fn count_gateway_ports() -> usize {
+    get().map_or(1, |m| {
+        if m.servers.is_empty() {
+            m.programs.iter().filter(|p| p.port.is_some()).count()
+        } else {
+            1
+        }
+    })
+}
+
+/// Помощник оповещений (`notify = true`) — один раз за загрузку.
+fn start_notifier(m: &'static Manifest) {
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if crate::vaultkey::refusal().is_none()
+        && let Some(i) = m.programs.iter().position(|p| p.notify)
+        && !STARTED.swap(true, core::sync::atomic::Ordering::AcqRel)
+    {
+        crate::executor::spawn(program(m, i, 0, true));
+    }
+}
+
+/// Запускает программы манифеста (один раз за загрузку).
+pub fn start_programs() {
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let Some(m) = get() else { return };
+    if STARTED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    start_notifier(m);
+    // Брошенная проба с монопольной миграцией: данные — к снимку до проверки
+    // формата и до программ (`migrate::abandoned`).
+    if let Some(r) = crate::migrate::abandoned() {
+        crate::executor::spawn(async move {
+            let why = alloc::format!(
+                "release {} with the exclusive migration does not run any more (its trial was not confirmed)",
+                r.release
+            );
+            if let Err(e) = crate::migrate::restore(&why).await {
+                log!("migrate", "WARNING: data not returned to the snapshot: {e}");
+            }
+            start_checked(m);
+        });
+        return;
+    }
+    start_checked(m);
+}
+
+/// Программы манифеста `m` после проверок формата данных и отзыва выпуска.
+fn start_checked(m: &'static Manifest) {
+    if let Some(why) = crate::vaultkey::refusal() {
+        log!("apps", "ERROR: {why}: no programs started");
+        crate::audit::record("vault-key", &why);
+        crate::executor::spawn(async move {
+            while crate::vaultkey::refusal().is_some() {
+                crate::timer::sleep_ms(SECRETS_POLL_MS).await;
+            }
+            start_notifier(m);
+            start_checked(m);
+        });
+        return;
+    }
+    let refusal = format_refusal(m)
+        .or_else(|| crate::release::revoked_refusal().map(|why| ("release-revoked", why)));
+    if let Some((kind, why)) = refusal {
+        log!("apps", "ERROR: {why}: no programs started");
+        crate::audit::record(kind, &why);
+        *FORMAT_REFUSED.lock() = Some(why);
+        return;
+    }
+    // С доменами снаружи — один порт HTTP, программы — только на 127.0.0.1.
+    let domains = !m.servers.is_empty();
+    if domains {
+        crate::gateway::ensure(crate::domains::HTTP_PORT);
+        crate::assets::check_roots(m, live());
+    }
+    for p in &m.programs {
+        if let Some(port) = p.port
+            && !domains
+        {
+            crate::gateway::ensure(port);
+        }
+    }
+    let spawn = move || {
+        for (i, p) in m.programs.iter().enumerate() {
+            if !p.notify {
+                crate::executor::spawn(program(m, i, 0, true));
+            }
+        }
+    };
+    // Пробный выпуск с миграцией: сначала снимок тома (О9,
+    // `migrate.rs`), затем программы и их задания `before`.
+    match crate::release::running() {
+        (Some((_, true)), Some(sha256))
+            if crate::migrate::has_jobs(m) && crate::volume::mounted() =>
+        {
+            crate::executor::spawn(async move {
+                if let Err(e) =
+                    crate::migrate::prepare(m, &sha256, crate::migrate::exclusive_in(m)).await
+                {
+                    log!("apps", "WARNING: no snapshot before the migration: {e}");
+                }
+                spawn();
+            });
+        }
+        _ => spawn(),
+    }
+    crate::executor::spawn(crate::gateway::ring3::supervise());
+    crate::executor::spawn(watch_loops());
+    crate::schedule::spawn(m);
+}
+
+/// Как часто проверять циклы событий экземпляров, мс.
+const LOOP_POLL_MS: u64 = 250;
+
+/// Циклы событий экземпляров (аудит F8). Главный поток не возвращался в
+/// `epoll_wait` дольше [`crate::config::LOOP_STALL_MS`] — экземпляр вне выбора
+/// входной точки, пока не вернётся: новые запросы идут другим, а не ждут за
+/// долгим вычислением. Перезапуск — только если цикл стоит дольше
+/// [`crate::config::LOOP_HUNG_MS`]: один тяжёлый запрос снаружи не должен
+/// перезапускать программу (POST-COMPROMISE).
+async fn watch_loops() {
+    loop {
+        crate::timer::sleep_ms(LOOP_POLL_MS).await;
+        let Some(m) = get() else { return };
+        let now = crate::time::uptime_us();
+        for p in &m.programs {
+            for (pname, port) in instances_of(p) {
+                let Some(port) = port else { continue };
+                let proc = user::find_process(&pname);
+                let busy = proc.as_ref().map_or(0, |proc| proc.loop_stalled_us(now));
+                let report = crate::config::LOOP_REPORT_MS * 1000;
+                if let Some(proc) = &proc
+                    && (report..report + LOOP_POLL_MS * 1000).contains(&busy)
+                {
+                    log!(
+                        "apps",
+                        "WARNING: {pname}: event loop busy for {} s, threads: {}",
+                        busy / 1_000_000,
+                        proc.describe_calls(now)
+                    );
+                }
+                crate::gateway::set_stalled(port, busy > crate::config::LOOP_STALL_MS * 1000);
+                if busy > crate::config::LOOP_HUNG_MS * 1000 {
+                    restart_hung(port, "event loop busy for 5 minutes");
+                }
+            }
+        }
+    }
+}
+
+/// Служебный файл тома с форматом данных (`.wsos/format`, О9).
+pub(crate) const FORMAT_FILE: &str = "format";
+
+/// Почему программы не запущены из-за формата данных (для здоровья).
+static FORMAT_REFUSED: IrqMutex<Option<String>> = IrqMutex::new("data format refusal", None);
+
+/// Служебный файл тома с эпохой выпусков (`.wsos/epoch`, `release_epoch`).
+const EPOCH_FILE: &str = "epoch";
+
+/// Число из служебного файла тома; `None` — не записано (или тома нет).
+pub(crate) fn recorded(file: &str) -> Option<u32> {
+    let text = crate::volume::kernel_file(file)?;
+    core::str::from_utf8(&text).ok()?.trim().parse().ok()
+}
+
+/// Почему программы манифеста не запускаются на этом томе (вид записи
+/// журнала и текст):
+/// - `data_format` (нет — 0) меньше записанного: старый код на данных
+///   после несовместимой миграции — понятная ошибка вместо порчи данных;
+/// - `release_epoch` (нет — 0) меньше записанной: выпуск до исправления
+///   уязвимости — подписанный старый выпуск (залитый `release set` или
+///   `release rollback`) не запускается, даже если формат данных тот же.
+pub fn format_refusal(m: &Manifest) -> Option<(&'static str, String)> {
+    floor_refusal(m.data_format.unwrap_or(0), m.release_epoch.unwrap_or(0))
+}
+
+/// То же по самим значениям (`release rollback`: границы выпуска из
+/// заголовка диска выпусков, `wsos_manifest::release::Floors`).
+pub fn floor_refusal(data_format: u32, release_epoch: u32) -> Option<(&'static str, String)> {
+    let want = data_format;
+    if let Some(have) = recorded(FORMAT_FILE).filter(|&have| want < have) {
+        return Some((
+            "data-format",
+            alloc::format!(
+                "data_format {want} of this manifest is older than {have} of the data on the volume (written by a newer release after its migration): roll forward with a release of data_format >= {have}"
+            ),
+        ));
+    }
+    let want = release_epoch;
+    let have = recorded(EPOCH_FILE).filter(|&have| want < have)?;
+    Some((
+        "release-epoch",
+        alloc::format!(
+            "release_epoch {want} of this manifest is below {have} recorded on the volume (a newer release raised it, e.g. after a security fix): roll forward with a release of release_epoch >= {have}"
+        ),
+    ))
+}
+
+/// Причина отказа по формату данных (`boot::health`).
+pub fn format_refused() -> Option<String> {
+    FORMAT_REFUSED.lock().clone()
+}
+
+/// Записать `data_format` манифеста на том, если он больше записанного:
+/// после успешных заданий `before` (миграции) и при подтверждении загрузки
+/// (`confirmed`; миграция в entrypoint программы). `release_epoch` — только
+/// при подтверждении.
+pub async fn record_format(m: &Manifest, confirmed: bool) {
+    if FORMAT_REFUSED.lock().is_some() {
+        return;
+    }
+    if let Some(want) = m.data_format {
+        record_floor(
+            FORMAT_FILE,
+            want,
+            "data-format",
+            "data format",
+            "data_format",
+        )
+        .await;
+    }
+    // Эпоха — только при подтверждении загрузки (здоровый выпуск), а не после
+    // миграции: выпуск, который не поднялся, не отрезает откат.
+    if let Some(want) = m.release_epoch
+        && confirmed
+    {
+        record_floor(
+            EPOCH_FILE,
+            want,
+            "release-epoch",
+            "release epoch",
+            "release_epoch",
+        )
+        .await;
+    }
+}
+
+/// Записать `want` в служебный файл тома, если он больше записанного.
+async fn record_floor(file: &'static str, want: u32, kind: &str, what: &str, key: &str) {
+    if recorded(file).is_some_and(|have| have >= want) {
+        return;
+    }
+    match crate::volume::write_kernel_file(file, || alloc::format!("{want}\n").into_bytes()).await {
+        Ok(()) => {
+            log!(
+                "apps",
+                "{what} {want} recorded on the volume: releases with a lower {key} will not start"
+            );
+            crate::audit::record(kind, &alloc::format!("recorded {want}"));
+        }
+        Err(-19) => {}
+        Err(e) => log!("apps", "WARNING: {what} {want} not recorded (error {e})"),
+    }
+}
+
+/// Тестовый образ с манифестом, синтезированным `tools/build.sh` при
+/// `WSOS_RESTART=0`: программы завершаются намеренно, перезапуска нет.
+const NO_RESTART: bool = match option_env!("WSOS_MANIFEST_NORESTART") {
+    Some(v) => v.len() == 1 && v.as_bytes()[0] == b'1',
+    None => false,
+};
+
+/// Пауза между повторами неуспешного задания `before`, мс: 10 с,
+/// удваивается до 10 минут (FAILURES П1: упавшая миграция не оставляет
+/// приложение незапущенным до перезагрузки — временная причина, например
+/// недоступная база, проходит сама).
+const JOB_RETRY_MIN_MS: u64 = 10_000;
+const JOB_RETRY_MAX_MS: u64 = 600_000;
+
+/// Программы, чьё задание `before` ещё не прошло (для здоровья загрузки,
+/// `boot.rs`, и `status`).
+static BLOCKED: IrqMutex<Vec<String>> = IrqMutex::new("blocked programs", Vec::new());
+
+/// Программы, ждущие успешного задания `before`.
+pub fn blocked() -> Vec<String> {
+    let mut out = BLOCKED.lock().clone();
+    out.retain(|n| !crate::quarantine::on(n));
+    out
+}
+
+/// Программа `i` манифеста в поколении выпуска `generation`: задания
+/// `before` (если `jobs`), затем экземпляры под надзором. При загрузке
+/// поколение 0; при подмене на ходу (`swap.rs`) — новое, и неудачное
+/// задание `before` не повторяется, а отменяет подмену. Возврат к прежнему
+/// поколению (`swap::revert`) — без заданий: они в нём уже прошли.
+pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool) {
+    let p = &m.programs[i];
+    let Some(watch) = crate::quarantine::Watch::new(&p.process.name) else {
+        return;
+    };
+    wait_after(m, &p.process).await;
+    if !wait_secrets(&p.process, generation).await {
+        return;
+    }
+    let mut migrated = false;
+    for job in m.jobs.iter().filter(|j| jobs && j.when == When::Before(i)) {
+        migrated = true;
+        if !wait_secrets(&job.process, generation).await {
+            return;
+        }
+        let mut delay = JOB_RETRY_MIN_MS;
+        loop {
+            let code = run_job(job, generation).await;
+            if watch.over() {
+                BLOCKED.lock().retain(|n| *n != p.process.name);
+                return;
+            }
+            if code == 0 {
+                break;
+            }
+            crate::metrics::APP_JOB_FAILURES.inc();
+            if generation != 0 {
+                log!(
+                    "apps",
+                    "{}: job {} failed with code {code}: release not applied",
+                    p.process.name,
+                    job.process.name
+                );
+                crate::audit::record(
+                    "job-failed",
+                    &alloc::format!("{} code {code}", job.process.name),
+                );
+                JOB_FAILED.lock().push(generation);
+                return;
+            }
+            {
+                let mut b = BLOCKED.lock();
+                if !b.contains(&p.process.name) {
+                    b.push(p.process.name.clone());
+                }
+            }
+            log!(
+                "apps",
+                "{}: job {} failed with code {code}: not started, retry in {} s",
+                p.process.name,
+                job.process.name,
+                delay / 1000
+            );
+            crate::audit::record(
+                "job-failed",
+                &alloc::format!("{} code {code}", job.process.name),
+            );
+            crate::timer::sleep_ms(delay).await;
+            delay = (delay * 2).min(JOB_RETRY_MAX_MS);
+        }
+    }
+    BLOCKED.lock().retain(|n| *n != p.process.name);
+    if migrated {
+        JOBS_DONE.lock().push((generation, p.process.name.clone()));
+        record_format(m, false).await;
+    }
+    if p.stop_first {
+        release_single(&p.process.name);
+        SINGLE.lock().push((p.process.name.clone(), generation));
+    }
+    let mut extra: Vec<String> = Vec::new();
+    if p.tls {
+        if !crate::tls::any() {
+            // Первый сертификат может прийти с консоли (`tls set`): без него
+            // терминатор ждёт, а не остаётся незапущенным до перезагрузки.
+            log!(
+                "apps",
+                "{}: no certificate (tls/cert.pem and tls/key.pem, volume): waiting for tls set or ACME",
+                p.process.name
+            );
+            while !crate::tls::any() {
+                crate::timer::sleep_ms(500).await;
+            }
+            log!("apps", "{}: certificate arrived: starting", p.process.name);
+        }
+        let first = if m.servers.is_empty() {
+            m.programs.iter().find_map(|q| q.port)
+        } else {
+            Some(crate::domains::HTTP_PORT)
+        };
+        let Some(upstream) = first else {
+            log!(
+                "apps",
+                "{}: no program with a gateway port: not started",
+                p.process.name
+            );
+            return;
+        };
+        extra.push(alloc::format!("TLS_PORT={}", m.tls_port));
+        extra.push(alloc::format!("UPSTREAM_PORT={upstream}"));
+    }
+    for k in 0..p.instances {
+        // Программа могла мигрировать базу сама, при запуске: сначала один
+        // экземпляр, остальные — когда он готов.
+        if jobs && k == 1 && p.port.is_some() {
+            first_ready(p, generation).await;
+        }
+        while k >= 1 && waits_for_memory(generation) && !retired(generation) {
+            crate::timer::sleep_ms(50).await;
+        }
+        let mut extra = extra.clone();
+        if let Some(port) = p.instance_port(k) {
+            extra.push(alloc::format!("PORT={port}"));
+        }
+        extra.push(alloc::format!("WSOS_INSTANCE={k}"));
+        let name: &'static str = if p.instances > 1 {
+            Box::leak(alloc::format!("{}.{k}", p.process.name).into_boxed_str())
+        } else {
+            &p.process.name
+        };
+        let tls = p.tls;
+        let restart = if NO_RESTART {
+            user::Restart::Never
+        } else if p.port.is_some() || p.tls {
+            user::Restart::Always
+        } else if p.restart {
+            user::Restart::OnFailure
+        } else {
+            user::Restart::Never
+        };
+        // Терминатор TLS один на все поколения (порт открыт снаружи): при
+        // перезапуске берёт файлы поколения в работе.
+        let tied = if tls { None } else { Some(generation) };
+        crate::executor::spawn(user::supervise(name, Some(watch), restart, tied, move || {
+            let mut extra = extra.clone();
+            if tls {
+                // Сертификаты — файлом `/run/wsos/tls` (`tls.rs`, этап 14):
+                // терминатор читает его при запуске и по `SIGHUP`.
+                if !crate::tls::any() {
+                    return Err(user::elf::ElfError::Unsupported("no TLS certificate"));
+                }
+                extra.push(String::from("TLS_SET=/run/wsos/tls"));
+                extra.push(String::from("TLS_TICKETS=/run/wsos/tls-tickets"));
+                // Адрес мог смениться (DHCP): берётся при каждом запуске.
+                let Some(addr) = crate::net::primary() else {
+                    return Err(user::elf::ElfError::Unsupported(
+                        "no network address for the gateway",
+                    ));
+                };
+                extra.push(alloc::format!("UPSTREAM_HOST={addr}"));
+            }
+            // Программа, пережившая подмену, перезапускается уже в поколении
+            // в работе: файлов её прежнего может не быть.
+            let home = tied.filter(|&g| !kept(&p.process.name, g));
+            let proc = start(m, &p.process, name, Some(i), &extra, home.unwrap_or_else(live))?;
+            // Готовность — начал слушать свой порт: трасса вызовов после
+            // старта, с `seal` — запечатывание.
+            // Все порты программы: внешний (или TLS) и `listen` — иначе
+            // второй `listen` после запечатывания завершил бы процесс.
+            let main = if tls {
+                Some(m.tls_port)
+            } else {
+                p.instance_port(k)
+            };
+            if let (Some(port), false) = (main, tls) {
+                crate::readiness::start(p, &proc, port, generation);
+            }
+            if let Some(main) = main {
+                let mut ports = p.listen.clone();
+                ports.push(main);
+                let watched = proc.clone();
+                let seal = p.seal;
+                crate::executor::spawn(async move {
+                    while watched.finished_code().is_none() {
+                        // Порт экземпляра — своего поколения: пул TCP на
+                        // 127.0.0.1 у поколений общий.
+                        let listening = |port: u16| {
+                            if !tls && port == main {
+                                crate::net::pipe::listening_in(port, generation)
+                            } else {
+                                crate::net::tcp::pool_exists(port)
+                            }
+                        };
+                        if ports.iter().all(|&port| listening(port)) {
+                            watched.mark_ready(seal);
+                            break;
+                        }
+                        crate::timer::sleep_ms(50).await;
+                    }
+                });
+            }
+            Ok(proc)
+        }));
+    }
+}
+
+/// Программы, чьи задания `before` прошли: (поколение, имя).
+static JOBS_DONE: IrqMutex<Vec<(u32, String)>> = IrqMutex::new("migrated programs", Vec::new());
+/// Поколения, чьё задание `before` изменило данные или могло изменить.
+static MIGRATED: IrqMutex<Vec<u32>> = IrqMutex::new("generations that migrated", Vec::new());
+
+/// Имена заданий `before` всех поколений в памяти: их вывод показывает
+/// выкатка.
+pub fn starting_jobs() -> Vec<&'static str> {
+    let all = MANIFESTS.lock();
+    let jobs = all.iter().flat_map(|(_, p)| p.manifest.jobs.iter());
+    jobs.filter(|j| matches!(j.when, When::Before(_)))
+        .map(|j| j.process.name.as_str())
+        .collect()
+}
+
+/// Все задания `before` поколения прошли и данных не изменили.
+pub fn jobs_changed_nothing(generation: u32) -> bool {
+    let Some(m) = of(generation) else { return false };
+    let done = JOBS_DONE.lock();
+    m.jobs.iter().all(|j| match j.when {
+        When::Before(i) => done
+            .iter()
+            .any(|(g, n)| *g == generation && *n == m.programs[i].process.name),
+        _ => true,
+    }) && !MIGRATED.lock().contains(&generation)
+}
+
+/// Сколько ждать первый экземпляр при загрузке, мс: он может и падать, а
+/// остальные — работать. При подмене на ходу срок — у неё самой.
+const FIRST_READY_MS: u64 = 60_000;
+
+/// Ждёт, пока первый экземпляр программы начнёт слушать.
+async fn first_ready(p: &wsos_manifest::Program, generation: u32) {
+    let Some((name, _)) = instances_of(p).into_iter().next() else {
+        return;
+    };
+    let deadline = crate::time::uptime_us() + FIRST_READY_MS * 1000;
+    while !user::find_process_in(&name, generation).is_some_and(|proc| proc.is_ready())
+        && !retired(generation)
+        && (generation != 0 || crate::time::uptime_us() < deadline)
+    {
+        crate::timer::sleep_ms(20).await;
+    }
+}
+
+/// Код [`run_job`]: задание с расписанием уже выполняется.
+pub const JOB_BUSY: i32 = i32::MIN;
+/// Код [`run_job`]: задание или его программа в карантине.
+pub const JOB_QUARANTINED: i32 = i32::MIN + 1;
+
+/// Задания сейчас не запускать: машина останавливается или поколение в
+/// работе остановлено ради тома (монопольная миграция, откат с данными —
+/// `swap.rs`), и запись задания в `/data` испортила бы снимок или миграцию.
+pub fn jobs_held() -> bool {
+    user::shutting_down() || retired(live())
+}
+
+/// Останавливает задания расписания и консоли поколения: `SIGTERM`, через
+/// [`wsos_manifest::STOP_TIMEOUT_S`] — `SIGKILL`.
+pub async fn stop_jobs(generation: u32) {
+    let Some(m) = of(generation) else { return };
+    for job in m.jobs.iter().filter(|j| !matches!(j.when, When::Before(_))) {
+        let name = &job.process.name;
+        if let Some(proc) = user::find_process_in(name, generation) {
+            let how = stop_process(&proc, None, wsos_manifest::STOP_TIMEOUT_S).await;
+            log!("apps", "job {name}: {how}");
+        }
+    }
+}
+
+/// Выполняет задание и ждёт его кода возврата, не дольше `timeout_s`
+/// (FAILURES П2): дольше — `SIGKILL`, код 137. Вывод — в лог ядра, как у
+/// любой программы.
+pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
+    use embassy_futures::select::{Either, select};
+    let Some(m) = of(generation) else { return -1 };
+    if held(m, &job.process) {
+        return JOB_QUARANTINED;
+    }
+    wait_after(m, &job.process).await;
+    if job.schedule.is_some() && user::find_process(&job.process.name).is_some() {
+        return JOB_BUSY;
+    }
+    // `run` с консоли: программы с `tpm = "required"` ждут, и задания тоже.
+    if let Some(why) = crate::vaultkey::refusal() {
+        log!("apps", "job {}: not started: {why}", job.process.name);
+        return -1;
+    }
+    let missing = crate::vault::awaited(&job.process);
+    if !missing.is_empty() {
+        log!(
+            "apps",
+            "job {}: not started: secrets {} have no value (secret set)",
+            job.process.name,
+            missing.join(", ")
+        );
+        return -1;
+    }
+    log!(
+        "apps",
+        "job {}: {}",
+        job.process.name,
+        job.process.command.join(" ")
+    );
+    match start(m, &job.process, &job.process.name, None, &[], generation) {
+        Ok(proc) => {
+            let deadline = crate::timer::sleep_ms(u64::from(job.timeout_s) * 1000);
+            let code = match select(proc.finished(), deadline).await {
+                Either::First(code) => code,
+                Either::Second(()) => {
+                    log!(
+                        "apps",
+                        "job {}: still running after {} s: killed",
+                        job.process.name,
+                        job.timeout_s
+                    );
+                    proc.kill();
+                    proc.finished().await
+                }
+            };
+            if proc.changes.any() && matches!(job.when, When::Before(_)) {
+                MIGRATED.lock().push(generation);
+            }
+            log!("apps", "job {}: exited with code {code}", job.process.name);
+            code
+        }
+        Err(e) => {
+            log!("apps", "job {}: cannot start: {e}", job.process.name);
+            -1
+        }
+    }
+}
+
+/// Кто ждёт `after` или секретов и чего (для `ps` и здоровья загрузки).
+static WAITING: IrqMutex<Vec<(String, String)>> = IrqMutex::new("waiting programs", Vec::new());
+
+/// Ждущие программы и задания: (имя, чего ждут).
+pub fn waiting() -> Vec<(String, String)> {
+    let mut out = WAITING.lock().clone();
+    out.retain(|(n, _)| !crate::quarantine::on(n));
+    out
+}
+
+/// Ждёт ли кто-нибудь секретов.
+pub fn awaiting_secrets() -> bool {
+    waiting().iter().any(|(_, on)| on.starts_with(SECRETS))
+}
+
+const SECRETS: &str = "secrets ";
+
+/// Готовность программы для `after`: все её экземпляры слушают свои порты.
+/// Программы в карантине не ждут: соседи должны запуститься и без неё.
+fn ready(m: &Manifest, name: &str) -> bool {
+    if crate::quarantine::on(name) {
+        return true;
+    }
+    let Some(p) = m.programs.iter().find(|p| p.process.name == name) else {
+        return true;
+    };
+    instances_of(p).iter().all(|(pname, _)| {
+        user::find_process(pname).is_some_and(|proc| {
+            // Без внешнего порта готовность не отмечается: свои порты.
+            if p.port.is_none() && !p.tls {
+                p.listen.iter().all(|&port| tcp::pool_exists(port))
+            } else {
+                proc.is_ready()
+            }
+        })
+    })
+}
+
+/// Ждёт, пока программы из `after` не начнут слушать порты. Только порядок
+/// старта: если они потом упадут, эту никто не останавливает.
+async fn wait_after(m: &'static Manifest, process: &wsos_manifest::Process) {
+    let missing = || -> Vec<&str> {
+        process
+            .after
+            .iter()
+            .map(String::as_str)
+            .filter(|a| !ready(m, a))
+            .collect()
+    };
+    let mut left = missing();
+    if left.is_empty() {
+        return;
+    }
+    let name = &process.name;
+    log!("apps", "{name}: waiting for {} (after)", left.join(", "));
+    let start = crate::time::uptime_us();
+    while !left.is_empty() {
+        {
+            let mut w = WAITING.lock();
+            w.retain(|(n, _)| n != name);
+            w.push((name.clone(), alloc::format!("{} (after)", left.join(", "))));
+        }
+        crate::timer::sleep_ms(AFTER_POLL_MS).await;
+        left = missing();
+    }
+    WAITING.lock().retain(|(n, _)| n != name);
+    log!(
+        "apps",
+        "{name}: {} ready after {} ms: starting",
+        process.after.join(", "),
+        (crate::time::uptime_us() - start) / 1000
+    );
+}
+
+/// Ждёт секретов, которых у процесса ещё нет ([`crate::vault::awaited`]):
+/// без них он прочёл бы пустые значения. `false` — поколение тем временем
+/// выведено: возврат к нему запускает его программы заново.
+async fn wait_secrets(process: &wsos_manifest::Process, generation: u32) -> bool {
+    let name = &process.name;
+    let mut said = false;
+    let here = loop {
+        let left = crate::vault::awaited(process);
+        if left.is_empty() {
+            break true;
+        }
+        if retired(generation) {
+            break false;
+        }
+        let what = alloc::format!("{SECRETS}{} (secret set)", left.join(", "));
+        if !said {
+            log!("apps", "{name}: waiting for {what}");
+            said = true;
+        }
+        {
+            let mut w = WAITING.lock();
+            w.retain(|(n, _)| n != name);
+            w.push((name.clone(), what));
+        }
+        crate::timer::sleep_ms(SECRETS_POLL_MS).await;
+    };
+    if said {
+        WAITING.lock().retain(|(n, _)| n != name);
+        if here {
+            log!("apps", "{name}: the secrets are here: starting");
+        }
+    }
+    here
+}
+
+const SECRETS_POLL_MS: u64 = 500;
+const AFTER_POLL_MS: u64 = 100;
+
+/// Процессы программы: имя процесса и порт экземпляра на 127.0.0.1
+/// (у программы без порта — `None`).
+pub fn instances_of(p: &wsos_manifest::Program) -> Vec<(String, Option<u16>)> {
+    let name = &p.process.name;
+    if p.instances > 1 {
+        (0..p.instances)
+            .map(|k| (alloc::format!("{name}.{k}"), p.instance_port(k)))
+            .collect()
+    } else {
+        alloc::vec![(name.clone(), p.port)]
+    }
+}
+
+const SIGTERM: u32 = 15;
+/// Опрос при мягкой остановке, мс.
+const STOP_POLL_MS: u64 = 20;
+/// Сколько ждать, пока перезапущенный экземпляр начнёт слушать, мс.
+const RESTART_READY_MS: u64 = 60_000;
+
+/// Мягкая остановка процесса (FAILURES П14): экземпляр выводится из выбора
+/// входной точки, начатые запросы дорабатывают, затем `SIGTERM`; не вышел
+/// за `timeout_s` от начала — `SIGKILL`. Строка — как закончилось.
+/// Экземпляр остаётся выведенным: вернуть — вызывающему.
+async fn stop_process(proc: &user::Process, port: Option<u16>, timeout_s: u32) -> &'static str {
+    let deadline = crate::time::uptime_us() + u64::from(timeout_s) * 1_000_000;
+    let left_ms = || deadline.saturating_sub(crate::time::uptime_us()) / 1000;
+    if let Some(port) = port {
+        crate::gateway::drain(port, true);
+        while crate::gateway::in_flight(port) > 0 && left_ms() > 0 && proc.finished_code().is_none()
+        {
+            crate::timer::sleep_ms(STOP_POLL_MS).await;
+        }
+    }
+    if proc.finished_code().is_some() {
+        return "exited";
+    }
+    user::post_signal(proc, SIGTERM);
+    use embassy_futures::select::{Either, select};
+    match select(proc.finished(), crate::timer::sleep_ms(left_ms())).await {
+        Either::First(_) => "exited on SIGTERM",
+        Either::Second(()) => {
+            proc.kill();
+            proc.finished().await;
+            "killed after stop_timeout_s"
+        }
+    }
+}
+
+/// Программы, которые сейчас перезапускаются по одному.
+static RESTARTING: IrqMutex<Vec<String>> = IrqMutex::new("apps restarting", Vec::new());
+
+/// `restart ПРОГРАММА` с консоли: экземпляры по одному мягко
+/// останавливаются (`stop_timeout_s`), надзор запускает их снова — с
+/// текущими секретами и сертификатом; следующий — когда предыдущий снова
+/// слушает. Пока экземпляр выведен, запросы идут другим, а у программы с
+/// одним экземпляром — ждут замену во входной точке. Число — экземпляров.
+pub fn restart(name: &str) -> Result<usize, Refusal> {
+    let m = get().ok_or("no manifest")?;
+    let p = m
+        .programs
+        .iter()
+        .find(|p| p.process.name == name)
+        .ok_or_else(|| Code::NotFound.with("no such program in the manifest"))?;
+    if crate::quarantine::on(name) {
+        return Err(Code::Already.with("the program is in quarantine (quarantine lift NAME)"));
+    }
+    let list = instances_of(p);
+    let n = list
+        .iter()
+        .filter(|(n, _)| user::find_process(n).is_some())
+        .count();
+    if HUNG_RESTARTING.lock().iter().any(|(n, _)| n == name) {
+        return Err(Code::Busy.with("a hung instance of this program is being restarted: try again later"));
+    }
+    {
+        let mut r = RESTARTING.lock();
+        if r.iter().any(|x| x == name) {
+            return Err(Code::Busy.with("a restart of this program is already in progress"));
+        }
+        r.push(String::from(name));
+    }
+    crate::audit::record("restart-console", name);
+    let (name, timeout_s): (&'static str, u32) = (&p.process.name, p.stop_timeout_s);
+    // По одному экземпляру (FAILURES В8): не стал готов — остальные не
+    // трогаются, а изменения секретов и окружения с консоли, не проверенные
+    // перезапуском, откатываются, и экземпляр поднимается с прежними.
+    crate::executor::spawn(async move {
+        let total = list.len();
+        let mut failed = None;
+        for (i, (pname, port)) in list.into_iter().enumerate() {
+            if !restart_one(&pname, port, timeout_s).await {
+                failed = Some((pname, port, total - i - 1));
+                break;
+            }
+        }
+        match failed {
+            None => {
+                crate::vault::settle(name);
+                crate::envset::settle(name);
+                log!("apps", "restart {name}: done");
+            }
+            Some((pname, port, left)) => {
+                crate::metrics::RESTART_FAILED.inc();
+                log!(
+                    "apps",
+                    "WARNING: restart {name}: {pname} did not get ready in {} s: {left} other instances not restarted",
+                    RESTART_READY_MS / 1000
+                );
+                crate::audit::record("restart-failed", &pname);
+                let secrets = crate::vault::revert(name).await;
+                let env = crate::envset::revert(name).await;
+                if secrets || env {
+                    log!(
+                        "apps",
+                        "restart {name}: console changes reverted, restarting {pname} with the previous values"
+                    );
+                    // Надзор мог остановить экземпляр, падавший с новыми
+                    // значениями: запуск снова.
+                    if user::request_start(&pname).is_err() {
+                        restart_one(&pname, port, timeout_s).await;
+                    }
+                }
+            }
+        }
+        RESTARTING.lock().retain(|x| x != name);
+    });
+    Ok(n)
+}
+
+/// Мягкий перезапуск одного экземпляра: вывод из выбора, остановка, ждать,
+/// пока замена слушает, вернуть в выбор.
+/// `false` — экземпляр с портом не стал готов за [`RESTART_READY_MS`].
+async fn restart_one(pname: &str, port: Option<u16>, timeout_s: u32) -> bool {
+    let Some(proc) = user::find_process(pname) else {
+        return true;
+    };
+    let pid = proc.pid;
+    let generation = proc.policy.generation;
+    // Экземпляр, который и до перезапуска не был готов (нет базы), готовым
+    // после него не обязан стать: ждать только прослушивания.
+    let settled = port.is_some_and(|port| crate::readiness::settled(port, generation));
+    proc.request_restart();
+    let how = stop_process(&proc, port, timeout_s).await;
+    drop(proc);
+    let mut ready = true;
+    if let Some(port) = port {
+        let start = crate::time::uptime_us();
+        let up = || {
+            user::find_process(pname)
+                .is_some_and(|p| p.pid != pid && p.is_ready() && instance_listening(port))
+                && (!settled || crate::readiness::settled(port, generation))
+        };
+        while !up() && crate::time::uptime_us().saturating_sub(start) < RESTART_READY_MS * 1000 {
+            crate::timer::sleep_ms(STOP_POLL_MS).await;
+        }
+        ready = up();
+        crate::gateway::drain(port, false);
+    }
+    log!("apps", "restart {pname}: {how}");
+    ready
+}
+
+/// Адрес машины сменился (FAILURES С10): терминатор TLS получил адрес
+/// входной точки при запуске (`UPSTREAM_HOST`) и подключался бы к старому —
+/// мягкий перезапуск с новым. Слушающие сокеты входной точки к адресу не
+/// привязаны (`tcp::Listen::Public`).
+pub fn address_changed() {
+    let Some(m) = get() else { return };
+    for p in m.programs.iter().filter(|p| p.tls) {
+        match restart(&p.process.name) {
+            Ok(n) if n > 0 => log!(
+                "apps",
+                "address changed: TLS terminator {} restarted for the new gateway address",
+                p.process.name
+            ),
+            Ok(_) => {}
+            Err(e) => log!(
+                "apps",
+                "address changed: TLS terminator {}: {e}",
+                p.process.name
+            ),
+        }
+    }
+    crate::acme::network_changed();
+}
+
+/// Программы, экземпляр которых (порт) перезапускается как зависший: не
+/// больше одного на программу сразу, из какого бы источника ни пришёл повод.
+static HUNG_RESTARTING: IrqMutex<Vec<(String, u16)>> = IrqMutex::new("hung restarts", Vec::new());
+
+/// Зависший экземпляр на порту `port` (FAILURES П5: снова ошибки 502–504
+/// после 30 с вне выбора входной точки; аудит F8: цикл событий стоит
+/// [`crate::config::LOOP_HUNG_MS`]) — мягкий перезапуск. `false` — такого
+/// экземпляра нет или его программа уже перезапускается (и другой её
+/// экземпляр: все сразу не останавливаются).
+pub fn restart_hung(port: u16, why: &str) -> bool {
+    let Some(m) = get() else { return false };
+    let Some((p, pname)) = m.programs.iter().find_map(|p| {
+        instances_of(p)
+            .into_iter()
+            .find(|(_, q)| *q == Some(port))
+            .map(|(n, _)| (p, n))
+    }) else {
+        return false;
+    };
+    if RESTARTING.lock().contains(&p.process.name) || user::find_process(&pname).is_none() {
+        return false;
+    }
+    {
+        let mut h = HUNG_RESTARTING.lock();
+        if h.iter().any(|(n, _)| *n == p.process.name) {
+            return false;
+        }
+        h.push((p.process.name.clone(), port));
+    }
+    crate::metrics::GW_INSTANCE_RESTARTED.inc();
+    log!("apps", "WARNING: {pname}: {why}: restarting the instance");
+    crate::audit::record("restart-hung", &pname);
+    let timeout_s = p.stop_timeout_s;
+    crate::executor::spawn(async move {
+        restart_one(&pname, Some(port), timeout_s).await;
+        HUNG_RESTARTING.lock().retain(|(_, q)| *q != port);
+    });
+    true
+}
+
+/// Штатная остановка (перезагрузка с консоли, `boot::reboot_clean`): все
+/// программы мягко, разом; ждать — до самого долгого `stop_timeout_s`.
+/// Надзор их больше не перезапускает.
+pub async fn stop_all() {
+    user::begin_shutdown();
+    let Some(m) = get() else { return };
+    let mut procs: Vec<(Arc<user::Process>, Option<u16>, u64)> = Vec::new();
+    let start = crate::time::uptime_us();
+    for p in &m.programs {
+        for (pname, port) in instances_of(p) {
+            if let Some(proc) = user::find_process(&pname) {
+                procs.push((proc, port, start + u64::from(p.stop_timeout_s) * 1_000_000));
+            }
+        }
+    }
+    // Идущие задания расписания и консоли — тоже: иначе их запись в `/data`
+    // оборвёт сброс машины.
+    for job in m.jobs.iter().filter(|j| !matches!(j.when, When::Before(_))) {
+        if let Some(proc) = user::find_process(&job.process.name) {
+            let limit = u64::from(wsos_manifest::STOP_TIMEOUT_S) * 1_000_000;
+            procs.push((proc, None, start + limit));
+        }
+    }
+    if procs.is_empty() {
+        return;
+    }
+    for (_, port, _) in &procs {
+        if let Some(port) = port {
+            crate::gateway::drain(*port, true);
+        }
+    }
+    let now = || crate::time::uptime_us();
+    // Начатые запросы.
+    while procs.iter().any(|(p, port, until)| {
+        port.is_some_and(|port| crate::gateway::in_flight(port) > 0)
+            && now() < *until
+            && p.finished_code().is_none()
+    }) {
+        crate::timer::sleep_ms(STOP_POLL_MS).await;
+    }
+    for (p, _, _) in &procs {
+        user::post_signal(p, SIGTERM);
+    }
+    loop {
+        let mut waiting = false;
+        for (p, _, until) in &procs {
+            if p.finished_code().is_none() {
+                if now() >= *until {
+                    p.kill();
+                } else {
+                    waiting = true;
+                }
+            }
+        }
+        if !waiting {
+            break;
+        }
+        crate::timer::sleep_ms(STOP_POLL_MS).await;
+    }
+    log!("apps", "programs stopped in {} ms", (now() - start) / 1000);
+}
+
+/// Задание консоли по имени.
+pub fn console_job(name: &str) -> Option<&'static wsos_manifest::Job> {
+    get()?
+        .jobs
+        .iter()
+        .find(|j| j.when == When::Console && j.process.name == name)
+}
+
+/// Задания консоли.
+pub fn console_jobs() -> impl Iterator<Item = &'static wsos_manifest::Job> {
+    get()
+        .into_iter()
+        .flat_map(|m| m.jobs.iter().filter(|j| j.when == When::Console))
+}
+
+/// Режим пула для `listen` (для `socket.rs`).
+pub fn pool_listen(mode: &ListenMode) -> Listen {
+    match mode {
+        ListenMode::Instance => Listen::Loopback,
+        ListenMode::Tls => Listen::Any,
+        ListenMode::Local => Listen::Local,
+    }
+}
+
+/// Слушает ли порт экземпляра какая-нибудь программа. По каналам входной точки,
+/// а не по пулу TCP: пул закрывается позже, и запрос в этом промежутке ушёл бы
+/// к уже остановленному экземпляру (502).
+pub fn instance_listening(port: u16) -> bool {
+    crate::net::pipe::listening(port)
+}

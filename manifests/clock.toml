@@ -1,0 +1,9 @@
+# Манифест проверки часов (tools/test-clock.sh): серверы времени — на хосте
+# QEMU (tools/ntp-mock.py), программа следит, что время не идёт назад.
+
+ntp = ["10.0.2.2:19901", "10.0.2.2:19902", "10.0.2.2:19903"]
+
+[program.app]
+command = ["/bin/bun", "/app/clock.js"]
+profile = "bun"
+port = 3000

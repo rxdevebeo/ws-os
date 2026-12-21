@@ -1,0 +1,30 @@
+# Манифест проверки заданий по расписанию (tools/test-schedule.sh): каждую
+# минуту — быстрое, всегда неуспешное с повтором и не успевающее за минуту.
+
+[program.app]
+command = ["/bin/bun", "/app/schedule.js"]
+profile = "bun"
+port = 3000
+
+[job.tick]
+command = ["/bin/bun", "/app/schedule.js", "tick"]
+profile = "bun"
+schedule = "* * * * *"
+
+[job.flaky]
+command = ["/bin/bun", "/app/schedule.js", "flaky"]
+profile = "bun"
+schedule = "* * * * *"
+retries = 1
+
+[job.slow]
+command = ["/bin/bun", "/app/schedule.js", "slow"]
+profile = "bun"
+schedule = "* * * * *"
+console = true
+
+# Следующего раза за время теста нет.
+[job.yearly]
+command = ["/bin/bun", "/app/schedule.js", "yearly"]
+profile = "bun"
+schedule = "0 0 29 2 *"

@@ -1,0 +1,8 @@
+# Манифест проверки смены поколения ВМ (tools/test-vmgenid.sh).
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/vmgenid.js"]
+profile = "bun"
+port = 3000

@@ -1,0 +1,63 @@
+// Приложение проверки шлюза исходящего HTTP (tools/test-out.sh,
+// tools/test-broker.sh): передаёт запрос проверки на ?to=АДРЕС и возвращает
+// ответ; /burst?n=N — N одинаковых алертов; /secret — что видно в секретах;
+// /exit — выход с кодом 1.
+import { readFileSync } from "node:fs";
+
+const gateway = "http://127.0.0.1:7001";
+
+/// Шлёт N алертов по нескольким соединениям; сколько принято и за сколько мс.
+async function burst(n) {
+  const started = Date.now();
+  let next = 0;
+  let accepted = 0;
+  const worker = async () => {
+    while (next < n) {
+      const body = `order ${next++} failed: no database`;
+      const r = await fetch(`${gateway}/alerts`, { method: "POST", body });
+      await r.arrayBuffer();
+      if (r.status === 202) accepted++;
+    }
+  };
+  await Promise.all(Array.from({ length: 12 }, worker));
+  return { accepted, ms: Date.now() - started };
+}
+let last = {};
+
+Bun.serve({
+  port: Number(process.env.PORT ?? 3000),
+  fetch: async (req) => {
+    const url = new URL(req.url);
+    if (url.pathname === "/secret") {
+      try {
+        return new Response(readFileSync("/run/secrets/pay_key", "utf8"));
+      } catch (e) {
+        return new Response(`${e.code}\n`);
+      }
+    }
+    if (url.pathname === "/exit") process.exit(1);
+    if (url.pathname === "/burst") {
+      // Дольше срока одного запроса: итог — отдельно, /burst без числа.
+      const n = Number(url.searchParams.get("n"));
+      if (n) {
+        last = {};
+        burst(n).then((r) => (last = r), (e) => (last = { error: String(e) }));
+      }
+      return Response.json(last);
+    }
+    const to = url.searchParams.get("to");
+    if (!to) return new Response("ok\n");
+    const headers = {};
+    for (const name of ["content-type", "idempotency-key", "x-other"]) {
+      if (req.headers.has(name)) headers[name] = req.headers.get(name);
+    }
+    try {
+      const body = req.method === "POST" ? await req.text() : undefined;
+      const r = await fetch(to, { method: req.method, headers, body });
+      return new Response(await r.arrayBuffer(), { status: r.status });
+    } catch (e) {
+      return new Response(`failed: ${e.code}\n`, { status: 599 });
+    }
+  },
+});
+console.log("out app listening");

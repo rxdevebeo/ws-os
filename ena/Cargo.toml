@@ -1,0 +1,15 @@
+[package]
+name = "wsos-ena"
+description = "Протокол Amazon ENA для WS-OS: регистры, админ-команды, кольца с битом фазы, дескрипторы приёма и отправки (в том числе LLQ), проверка ответов устройства. Без ввода-вывода — память колец даёт ядро через трейт Dma; собирается и на хосте (модель устройства в тестах)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Проверка `check::run` против произвольного устройства для фаззера (fuzz/) и тестов.
+check = []
+
+[dependencies]
+
+[dev-dependencies]
+wsos-ena = { path = ".", features = ["check"] }

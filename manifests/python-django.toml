@@ -1,0 +1,22 @@
+# Манифест проверки Django (этап 12, tools/test-python.sh): база SQLite на
+# томе /data, миграции — задание before, статика собрана при сборке rootfs
+# (tools/py-rootfs.sh) и отдаётся whitenoise; uvicorn на asyncio и h11.
+
+volume = true
+
+[job.migrate]
+command = ["/usr/bin/python3.12", "/app/djapp/manage.py", "migrate", "--noinput"]
+profile = "python"
+file_locks = true
+before = "web"
+timeout_s = 600
+env = ["DATA_DIR=/data"]
+
+[program.web]
+command = ["/usr/bin/python3.12", "/app/serve.py", "djsite.asgi:application", "asyncio", "h11"]
+profile = "python"
+file_locks = true
+port = 3000
+memory_mib = 256
+env = ["DATA_DIR=/data", "APP_DIR=/app/djapp", "LOG_LEVEL=warning"]
+seal = true

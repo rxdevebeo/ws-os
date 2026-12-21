@@ -1,0 +1,422 @@
+"""Программа проверки хранилища /db (tools/test-db.sh): правила POSIX, запись
+по любому месту, SQLite, база больше памяти. Только стандартная библиотека."""
+
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import random
+import sqlite3
+import struct
+import sys
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+ROOT = "/db"
+PAGE = 4096
+
+
+def code(call, *args, **kwargs):
+    try:
+        call(*args, **kwargs)
+    except OSError as e:
+        return errno.errorcode.get(e.errno, e.errno)
+    return "ok"
+
+
+def expect(what, got, want):
+    if got != want:
+        raise AssertionError(f"{what}: {got!r}, want {want!r}")
+
+
+def write(path, data, flags=0):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | flags)
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+    finally:
+        os.close(fd)
+
+
+def read(path):
+    with open(path, "rb", buffering=0) as f:
+        return f.read()
+
+
+def rules(_):
+    d = f"{ROOT}/rules"
+    os.mkdir(d)
+    expect("mkdir twice", code(os.mkdir, d), "EEXIST")
+    expect("no parent", code(write, f"{d}/no/x", b"1"), "ENOENT")
+    a, b = f"{d}/a", f"{d}/b"
+    expect("no file", code(os.open, a, os.O_RDWR), "ENOENT")
+    write(a, b"hello world")
+    expect("file as a directory", code(os.stat, f"{a}/x"), "ENOTDIR")
+    expect("O_EXCL", code(os.open, a, os.O_CREAT | os.O_EXCL | os.O_RDWR), "EEXIST")
+    expect("directory for writing", code(os.open, d, os.O_RDWR), "EISDIR")
+    expect("unlink of a directory", code(os.unlink, d), "EISDIR")
+    expect("rmdir of a full one", code(os.rmdir, d), "ENOTEMPTY")
+    expect("rmdir of a file", code(os.rmdir, a), "ENOTDIR")
+    expect("symlink", code(os.symlink, a, f"{d}/link"), "EPERM")
+    expect("rename outside", code(os.rename, a, "/tmp/a"), "EXDEV")
+
+    fd = os.open(a, os.O_RDWR)
+    expect("pread", os.pread(fd, 5, 6), b"world")
+    expect("pwrite", os.pwrite(fd, b"W", 6), 1)
+    expect("seek and read", (os.lseek(fd, 6, 0), os.read(fd, 100)), (6, b"World"))
+    expect("read at the end", os.read(fd, 100), b"")
+    # Блокировка от конца файла (11 байт): последний байт занят, прежний — нет.
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, -1, os.SEEK_END)
+    near = os.open(a, os.O_RDWR)
+    ofd = lambda start: code(fcntl.fcntl, near, 37, struct.pack("hhqqi4x", fcntl.F_WRLCK, 0, start, 1, 0))
+    expect("lock from the end", (ofd(9), ofd(10)), ("ok", "EAGAIN"))
+    os.close(near)
+    expect("preadv", os.preadv(fd, [x := bytearray(3), y := bytearray(30)], 1), 10)
+    expect("preadv data", bytes(x + y[:7]), b"ello World")
+    expect("pwritev", os.pwritev(fd, [b"ab", b"", b"cd"], 9000), 4)
+    expect("hole", os.pread(fd, 9000, 11), b"\0" * 8989 + b"abcd")
+    os.ftruncate(fd, 5)
+    os.ftruncate(fd, 20)
+    expect("shrink and grow", os.pread(fd, 100, 0), b"hello" + b"\0" * 15)
+    os.posix_fallocate(fd, 0, 10000)
+    expect("fallocate", os.fstat(fd).st_size, 10000)
+    os.ftruncate(fd, 5)
+    # Открытый файл живёт без имени, а его место занимает новый.
+    write(b, b"new")
+    os.rename(b, a)
+    expect("replaced but open", os.pread(fd, 10, 0), b"hello")
+    expect("the new one", read(a), b"new")
+    os.pwrite(fd, b"J", 0)
+    os.fsync(fd)
+    expect("write without a name", os.pread(fd, 10, 0), b"Jello")
+    dup = os.dup(fd)
+    os.close(fd)
+    expect("dup keeps it", os.pread(dup, 10, 0), b"Jello")
+    os.close(dup)
+
+    app = os.open(a, os.O_WRONLY | os.O_APPEND)
+    other = os.open(a, os.O_WRONLY | os.O_APPEND)
+    os.write(app, b"1")
+    os.write(other, b"2")
+    os.write(app, b"3")
+    expect("append", read(a), b"new123")
+    expect("read of a write-only", code(os.read, app, 1), "EBADF")
+    os.close(app)
+    os.close(other)
+    ro = os.open(a, os.O_RDONLY)
+    expect("write to a read-only", code(os.write, ro, b"x"), "EBADF")
+    expect("truncate of a read-only", code(os.ftruncate, ro, 1), "EINVAL")
+    os.close(ro)
+    os.truncate(a, 2)
+    expect("truncate by path", read(a), b"ne")
+    os.utime(a, (1, 1234567890))
+    expect("utime", int(os.stat(a).st_mtime), 1234567890)
+
+    # Каталоги: перенос с содержимым, список больше одного ответа ядра.
+    os.makedirs(f"{d}/one/two")
+    write(f"{d}/one/two/f", b"deep")
+    expect("into itself", code(os.rename, f"{d}/one", f"{d}/one/two/x"), "EINVAL")
+    os.rename(f"{d}/one", f"{d}/moved")
+    expect("moved tree", read(f"{d}/moved/two/f"), b"deep")
+    dirfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    os.fsync(dirfd)
+    os.close(dirfd)
+    names = {f"file-with-a-long-name-{i:04}" for i in range(700)}
+    os.mkdir(f"{d}/many")
+    for n in names:
+        write(f"{d}/many/{n}", n.encode())
+    expect("long list", set(os.listdir(f"{d}/many")), names)
+    for n in names:
+        expect("small file", read(f"{d}/many/{n}"), n.encode())
+        os.unlink(f"{d}/many/{n}")
+    expect("empty list", os.listdir(f"{d}/many"), [])
+    expect("db in the root", "db" in os.listdir("/"), True)
+    expect("no shared map", code(mmap_shared, a), "ENODEV")
+    for path in (f"{d}/moved/two/f", a):
+        os.unlink(path)
+    for path in (f"{d}/moved/two", f"{d}/moved", f"{d}/many", d):
+        os.rmdir(path)
+    return "ok"
+
+
+def mmap_shared(path):
+    import mmap
+    with open(path, "r+b") as f:
+        mmap.mmap(f.fileno(), 1)
+
+
+def model(q):
+    """Случайные вызовы над одним файлом против массива в памяти; потоки —
+    каждый со своим файлом."""
+    seed, steps, threads = int(q.get("seed", 1)), int(q.get("n", 3000)), int(q.get("threads", 4))
+    failed = []
+
+    def run(k):
+        rnd = random.Random(seed * 1000 + k)
+        path = f"{ROOT}/model-{k}"
+        want = bytearray()
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+        try:
+            for step in range(steps):
+                what = rnd.random()
+                at = rnd.randrange(0, len(want) + 20000)
+                if rnd.random() < 0.5:
+                    at = at // PAGE * PAGE
+                n = rnd.choice((1, 100, 512, PAGE, PAGE, 2 * PAGE, 16384, 70000))
+                if what < 0.5:
+                    data = rnd.randbytes(n)
+                    expect("pwrite", os.pwrite(fd, data, at), n)
+                    if at > len(want):
+                        want.extend(bytes(at - len(want)))
+                    want[at:at + n] = data
+                elif what < 0.9:
+                    got = os.pread(fd, n, at)
+                    if got != want[at:at + n]:
+                        bad = next((i for i, (a, b) in enumerate(zip(got, want[at:at + n])) if a != b), -1)
+                        raise AssertionError(
+                            f"seed {seed}/{k} step {step}: read {n} at {at} of {len(want)}: "
+                            f"{len(got)} bytes, differ from {bad}")
+                elif what < 0.95:
+                    n = rnd.randrange(0, len(want) + 30000)
+                    os.ftruncate(fd, n)
+                    if n < len(want):
+                        del want[n:]
+                    else:
+                        want.extend(bytes(n - len(want)))
+                elif what < 0.98:
+                    os.fsync(fd)
+                else:
+                    os.close(fd)
+                    if rnd.random() < 0.5:
+                        os.rename(path, path + "x")
+                        os.rename(path + "x", path)
+                    fd = os.open(path, os.O_RDWR)
+                if len(want) > 4 << 20:
+                    os.ftruncate(fd, 0)
+                    want = bytearray()
+            expect("length", os.fstat(fd).st_size, len(want))
+            expect("all", os.pread(fd, len(want) + 1, 0) == want, True)
+        except Exception as e:
+            failed.append(f"{e!r} {traceback.format_exc()[-300:]}")
+        finally:
+            os.close(fd)
+            os.unlink(path)
+
+    all_ = [threading.Thread(target=run, args=(k,)) for k in range(threads)]
+    for t in all_:
+        t.start()
+    for t in all_:
+        t.join()
+    return "ok" if not failed else "\n".join(failed)
+
+
+def page(n, version):
+    """Страница, по которой видно её место и версию."""
+    head = b"%016d%016d" % (n, version)
+    return head + hashlib.sha256(head).digest() * 126 + b"." * (PAGE - 32 - 32 * 126)
+
+
+def big(q):
+    """Файл больше памяти: пишется подряд, правится вразброс, читается."""
+    path = f"{ROOT}/big"
+    op, count = q["op"], int(q["mib"]) * 256
+    start = time.monotonic()
+    if op == "fill":
+        with open(path, "wb", buffering=0) as f:
+            for n in range(0, count, 256):
+                f.write(b"".join(page(i, 0) for i in range(n, n + 256)))
+            os.fsync(f.fileno())
+    elif op == "update":
+        rnd = random.Random(int(q["seed"]))
+        fd = os.open(path, os.O_RDWR)
+        for k in range(int(q["n"])):
+            n = rnd.randrange(count)
+            old = os.pread(fd, PAGE, n * PAGE)
+            version = int(old[16:32])
+            if old != page(n, version):
+                return f"page {n} is damaged"
+            os.pwrite(fd, page(n, version + 1), n * PAGE)
+            if k % 500 == 499:
+                os.fsync(fd)
+        os.fsync(fd)
+        os.close(fd)
+    elif op == "check":
+        total = 0
+        with open(path, "rb", buffering=0) as f:
+            for n in range(0, count, 64):
+                data = f.read(64 * PAGE)
+                for k in range(64):
+                    p = data[k * PAGE:(k + 1) * PAGE]
+                    version = int(p[16:32] or b"-1")
+                    if p != page(n + k, version):
+                        return f"page {n + k} is damaged"
+                    total += version
+        return f"ok {total} {time.monotonic() - start:.1f}"
+    return f"ok {time.monotonic() - start:.1f}"
+
+
+def torn(q):
+    """Записи по 16 КиБ на месте без fsync: сбой не рвёт их пополам."""
+    path, size, count = f"{ROOT}/torn", 4 * PAGE, 2000
+    if q["op"] == "check":
+        seen = set()
+        with open(path, "rb") as f:
+            for n in range(count):
+                data = f.read(size)
+                parts = {data[k:k + 16] for k in range(0, size, 16)}
+                if len(parts) != 1:
+                    return f"record {n} is torn: {sorted(parts)[:4]}"
+                seen |= parts
+        return f"ok {len(seen)}"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    if os.fstat(fd).st_size < size * count:
+        os.pwrite(fd, b"%016d" % 0 * (size * count // 16), 0)
+        os.fsync(fd)
+    rnd = random.Random()
+    until = time.monotonic() + float(q["s"])
+    version = time.monotonic_ns()
+    while time.monotonic() < until:
+        version += 1
+        os.pwrite(fd, b"%016d" % version * (size // 16), rnd.randrange(count) * size)
+    os.close(fd)
+    return "ok"
+
+
+def connect(name="shop"):
+    db = sqlite3.connect(f"{ROOT}/{name}.sqlite", timeout=60, isolation_level=None)
+    db.execute("PRAGMA synchronous=FULL")
+    return db
+
+
+def lite(q):
+    op = q["op"]
+    db = connect()
+    try:
+        if op == "init":
+            mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            db.execute("CREATE TABLE account (id INTEGER PRIMARY KEY, rest INTEGER, note TEXT)")
+            db.execute("CREATE TABLE log (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, n INTEGER)")
+            db.execute("BEGIN")
+            db.executemany("INSERT INTO account VALUES (?, 1000, ?)", ((i, "x" * 200) for i in range(int(q["n"]))))
+            db.execute("COMMIT")
+            return f"ok {mode}"
+        if op == "move":
+            # Переводы в несколько потоков; ответ — последняя запись журнала.
+            def work(k):
+                own = connect()
+                rnd = random.Random(k + time.monotonic_ns())
+                count = own.execute("SELECT count(*) FROM account").fetchone()[0]
+                for _ in range(int(q["n"])):
+                    a, b, n = rnd.randrange(count), rnd.randrange(count), rnd.randrange(50)
+                    own.execute("BEGIN IMMEDIATE")
+                    own.execute("UPDATE account SET rest = rest - ? WHERE id = ?", (n, a))
+                    own.execute("UPDATE account SET rest = rest + ? WHERE id = ?", (n, b))
+                    own.execute("INSERT INTO log (a, b, n) VALUES (?, ?, ?)", (a, b, n))
+                    own.execute("COMMIT")
+                own.close()
+            failed = []
+
+            def guard(k):
+                try:
+                    work(k)
+                except Exception as e:
+                    failed.append(repr(e))
+            ts = [threading.Thread(target=guard, args=(k,)) for k in range(int(q.get("threads", 1)))]
+            start = time.monotonic()
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            if failed:
+                return "\n".join(failed)
+            last = db.execute("SELECT max(id) FROM log").fetchone()[0]
+            return f"ok {last} {time.monotonic() - start:.1f}"
+        if op == "sum":
+            good = db.execute("PRAGMA integrity_check").fetchone()[0]
+            total, count = db.execute("SELECT sum(rest), count(*) FROM account").fetchone()
+            last, rows = db.execute("SELECT coalesce(max(id), 0), count(*) FROM log").fetchone()
+            return f"{good} {total - count * 1000} {last} {rows}"
+        if op == "vacuum":
+            db.execute("VACUUM")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return "ok"
+    finally:
+        db.close()
+    return "?"
+
+
+def rollback(_):
+    """Журнал отката вместо WAL: создаётся и удаляется в каждой транзакции."""
+    db = connect("old")
+    mode = db.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+    db.execute("CREATE TABLE IF NOT EXISTS t (a)")
+    for i in range(50):
+        db.execute("INSERT INTO t VALUES (?)", ("y" * 3000,))
+    db.execute("BEGIN")
+    db.execute("DELETE FROM t")
+    db.execute("ROLLBACK")
+    n = db.execute("SELECT count(*) FROM t").fetchone()[0]
+    db.close()
+    for name in os.listdir(ROOT):
+        if name.startswith("old"):
+            os.unlink(f"{ROOT}/{name}")
+    return f"{mode} {n}"
+
+
+def fill(q):
+    """Занимает место до отказа, освобождает и занимает снова."""
+    out = []
+    for _ in range(int(q.get("rounds", 2))):
+        fd = os.open(f"{ROOT}/fill", os.O_WRONLY | os.O_CREAT)
+        done, why = 0, ""
+        chunk = b"z" * (1 << 20)
+        while not why:
+            try:
+                done += os.write(fd, chunk)
+            except OSError as e:
+                why = errno.errorcode[e.errno]
+        # В полном хранилище прежнее переписывается.
+        for at in range(0, done, done // 50 // PAGE * PAGE + PAGE):
+            os.pwrite(fd, b"w" * PAGE, at)
+        os.fsync(fd)
+        os.close(fd)
+        os.unlink(f"{ROOT}/fill")
+        out.append(f"{done >> 20} {why}")
+    return ", ".join(out)
+
+
+def ls(_):
+    return "\n".join(f"{e.name} {e.stat().st_size}" for e in sorted(os.scandir(ROOT), key=lambda e: e.name))
+
+
+ROUTES = {"/rules": rules, "/model": model, "/big": big, "/torn": torn, "/sqlite": lite,
+          "/rollback": rollback, "/fill": fill, "/ls": ls, "/ready": lambda _: "ok"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        try:
+            text = ROUTES[url.path]({k: v[0] for k, v in parse_qs(url.query).items()})
+            status = 200
+        except Exception as e:
+            text, status = f"{e!r}\n{traceback.format_exc()[-1200:]}", 500
+        body = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+if __name__ == "__main__":
+    print("db app listening", json.dumps(sys.version), flush=True)
+    ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()

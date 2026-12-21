@@ -1,0 +1,26 @@
+# Манифест проверки шлюза исходящего HTTP (tools/test-out.sh, docs/technical/EGRESS.md):
+# всплеск алертов, очередь на томе, адреса, которые добавляет приложение.
+# Получатели — на хосте (tools/out-mock.py), правила пишет сам тест.
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/out-app.js"]
+profile = "bun"
+port = 3000
+outbound = ["127.0.0.1:7001"]
+
+[program.other]
+command = ["/bin/bun", "/app/out-app.js"]
+profile = "bun"
+port = 3100
+
+[program.out]
+command = ["/bin/wsos-out", "/app/out.toml"]
+profile = "bun"
+listen = ["7001"]
+notify = true
+memory_mib = 64
+secrets = ["alerts_url", "mail_key", "hook_key", "ca"]
+env = ["OUT_CA_FILE=/run/secrets/ca", "OUT_HOST=test-vm"]
+outbound = ["dns:*", "*:443", "10.0.2.2:18591"]

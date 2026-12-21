@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Квоты на программу в /data в QEMU (manifests/quota.toml; kernel/src/fs.rs —
+# DataOwner, tmpfs/src/lib.rs — Tree::set_area, store/src/pace.rs):
+#   - hog забивает /data: отказ ENOSPC раньше, чем кончится место, база db
+#     продолжает фиксировать транзакции;
+#   - hog создаёт имена до отказа — то же;
+#   - data_mib и data_files своей области: отказ на них;
+#   - перенос файла в /data мимо счёта — EXDEV;
+#   - диск ступенями медленнее (QMP): p99 транзакции рядом с массовой записью
+#     соседа — против одиночной на той же скорости, сосед продвигается;
+#   - то же, когда сосед пишет через MAP_SHARED, без write;
+#   - read() в отображённый файл доходит до диска;
+#   - сосед крутит fsync: p99 — не больше нескольких фиксаций;
+#   - сброс машины посреди массовой записи: подтверждённые строки на месте.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
+[[ -x $BUN ]] || { echo "skip quota: нет $BUN"; exit 0; }
+source tools/env.sh
+rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+data=out/test-quota-data.img
+rm -f "$data"
+truncate -s 1G "$data"
+source tools/qemu-server.sh
+export ROOTFS=$rootfs MANIFEST=manifests/quota.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data QEMU_REBOOT=1
+app=http://127.0.0.1:$((HOST_PORT + 2))
+get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
+# Строк с образцом в логе и ожидание следующей.
+seen() { grep -ac "$1" "$log" || true; }
+wait_log() { # образец секунд [сколько раз]
+    for ((i = 0; i < $2; i++)); do
+        [[ $(seen "$1") -ge ${3:-1} ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+last() { grep -ao "$1.*" "$log" | tail -1 | tr -d '\r'; }
+phase() { get "/set?who=$1&do=$2" >/dev/null || fail "фаза $2 для $1"; }
+throttle() { # байт/с на запись
+    qmp block_set_io_throttle "{\"device\": \"data\", \"bps\": 0, \"bps_rd\": 0, \"bps_wr\": $1, \"iops\": 0, \"iops_rd\": 0, \"iops_wr\": 0}" >/dev/null ||
+        fail "qmp block_set_io_throttle"
+}
+ready() {
+    wait_log "quota-db: listening" 180 "${1:-1}" || fail "база не запустилась: $(tail -3 "$log")"
+    for ((i = 0; i < 60; i++)); do
+        get /rows 10 >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    fail "база не отвечает"
+}
+
+start_server quota
+ready
+
+phase hog fill
+wait_log "quota-hog: fill stopped" 240 || fail "заполнение не остановлено"
+line=$(last "quota-hog: fill stopped")
+[[ $line == *ENOSPC* ]] || fail "$line"
+mib=$(grep -o '[0-9]* MiB' <<<"$line" | cut -d' ' -f1)
+# 2 ГиБ памяти: под файлы 512 МиБ, области — три четверти.
+((mib > 300 && mib < 400)) || fail "предел по умолчанию: $line"
+out=$(get "/lat?s=5&gap=20") || fail "база при забитом соседом томе: $out"
+(($(metric vol_full) == 0)) || fail "фиксации не поместились: vol_full $(metric vol_full)"
+grep -aq "commit failed" "$log" && fail "$(last "commit failed")"
+echo "ok   hog остановлен на $mib МиБ (ENOSPC), база пишет: $out"
+
+phase hog clean
+wait_log "quota-hog: cleaned" 60 || fail "hog не убрал файл"
+phase hog names
+wait_log "quota-hog: names stopped" 240 || fail "создание имён не остановлено"
+line=$(last "quota-hog: names stopped")
+[[ $line =~ stopped\ at\ (20[0-9][0-9]):\ ENOSPC ]] || fail "предел имён: $line"
+get "/lat?s=2&gap=20" >/dev/null || fail "база при исчерпанных соседом именах"
+echo "ok   ${line#quota-}"
+
+phase small move
+wait_log "quota-small: rename into" 60 || fail "small не ответила"
+[[ $(last "quota-small: rename") == *EXDEV* ]] || fail "$(last "quota-small: rename")"
+phase small fill
+wait_log "quota-small: fill stopped" 60 || fail "small: заполнение не остановлено"
+[[ $(last "quota-small: fill") == *"at 3 MiB: ENOSPC"* ]] || fail "$(last "quota-small: fill")"
+phase small clean
+wait_log "quota-small: cleaned" 60 || fail "small не убрала файл"
+phase small names
+wait_log "quota-small: names stopped" 60 || fail "small: имена не остановлены"
+[[ $(last "quota-small: names") == *"ENOSPC"* ]] || fail "$(last "quota-small: names")"
+echo "ok   data_mib = 4 и data_files = 20: $(last "quota-small: names" | cut -d' ' -f2-) — своей области, перенос в /data — EXDEV"
+
+# Задержка рядом с массовой записью. Порог — одиночная p99 и добавка: до
+# фиксации соседа в полёте и в своей — по порции на ~10 мс, у самого
+# медленного диска порция упирается в наименьшую (128 КиБ).
+beside() { # beside СКОРОСТЬ ФАЗА — база одна и рядом с соседом в этой фазе
+    local speed=$1 what=$2 n
+    throttle "$speed"
+    phase hog idle
+    sleep 2
+    alone=$(get "/lat?s=15&gap=10" 120) || fail "одиночная база: $alone"
+    held=$(metric vol_writes_held)
+    n=$(seen "quota-hog: $what wrote")
+    phase hog "$what"
+    sleep 5
+    both=$(get "/lat?s=30&gap=10" 120) || fail "база рядом с записью: $both"
+    held=$(($(metric vol_writes_held) - held))
+    phase hog idle
+    wait_log "quota-hog: $what wrote" 120 $((n + 1)) || fail "hog не закончил запись"
+    wrote=$(last "quota-hog: $what wrote")
+    echo "     диск $((speed >> 20)) МиБ/с (0 — без предела): одна — $alone; рядом — $both (число p50 p99 max, мс); ${wrote#quota-}, придержано $held"
+    [[ $wrote =~ wrote\ ([0-9]+) ]] && ((BASH_REMATCH[1] > 0)) || fail "hog не продвигается: $wrote"
+    ((held > 0)) || fail "запись соседа не придержана"
+    awk -v a="$(cut -d' ' -f3 <<<"$alone")" -v b="$(cut -d' ' -f3 <<<"$both")" -v slack="${SLACK_MS:-150}" \
+        'BEGIN { exit !(b <= 2 * a + slack) }' || fail "p99 рядом с записью: $both против $alone"
+}
+for speed in 0 41943040 10485760 5242880; do beside $speed bulk; done
+for speed in 0 10485760; do beside $speed map; done
+throttle 0
+echo "ok   p99 транзакции рядом с массовой записью, и через MAP_SHARED, — в пределах, сосед продвигается"
+
+alone=$(get "/lat?s=10&gap=10" 60)
+phase hog sync
+sleep 2
+both=$(get "/lat?s=15&gap=10" 60) || fail "база рядом с fsync: $both"
+phase hog idle
+wait_log "quota-hog: sync made" 60 || fail "hog не закончил fsync"
+awk -v a="$(cut -d' ' -f3 <<<"$alone")" -v b="$(cut -d' ' -f3 <<<"$both")" -v slack="${SLACK_MS:-150}" \
+    'BEGIN { exit !(b <= 3 * a + slack) }' || fail "p99 рядом с fsync: $both против $alone"
+echo "ok   сосед крутит fsync: одна — $alone; рядом — $both; $(last "quota-hog: sync made" | cut -d' ' -f2-)"
+
+# Сброс посреди записи: подтверждённое цело.
+phase hog mapread
+wait_log "quota-hog: mapread" 60 || fail "read() в отображённый файл"
+sum=$(last "quota-hog: mapread" | awk '{print $3}')
+phase hog bulk
+sleep 3
+get "/lat?s=5&gap=5" >/dev/null
+rows=$(get /rows)
+boots=$(seen "quota-db: listening")
+qmp system_reset >/dev/null || fail "qmp system_reset"
+ready $((boots + 1))
+[[ $(get /check) == ok ]] || fail "база повреждена: $(get /check)"
+after=$(get /rows)
+((${after%% *} >= ${rows%% *})) || fail "потеряны подтверждённые строки: $rows → $after"
+phase hog mapsum
+wait_log "quota-hog: mapsum" 60 || fail "файл после сброса не прочитан"
+[[ -n $sum && $(last "quota-hog: mapsum" | awk '{print $3}') == "$sum" ]] || fail "read() в отображённый файл не дошёл до диска"
+echo "ok   read() в отображённый файл после fsync переживает сброс"
+echo "ok   сброс посреди записи соседа: строк $rows → $after, integrity_check ok"
+
+grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+true

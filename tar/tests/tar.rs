@@ -1,0 +1,175 @@
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+use wsos_tar::{END, Entry, Error, Event, Kind, Reader, header, padding};
+
+type Files = Vec<(Entry, Vec<u8>)>;
+
+fn write(files: &Files) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (entry, data) in files {
+        header(&mut out, entry);
+        out.extend_from_slice(data);
+        out.resize(out.len() + padding(data.len() as u64), 0);
+    }
+    out.extend_from_slice(&END);
+    out
+}
+
+/// Reads in pieces of `step` bytes; `None`: the archive is truncated.
+fn read(data: &[u8], step: usize) -> Result<Option<Files>, Error> {
+    let mut reader = Reader::new();
+    let mut files: Files = Vec::new();
+    for mut piece in data.chunks(step) {
+        loop {
+            match reader.next(&mut piece)? {
+                Event::Entry(entry) => files.push((entry, Vec::new())),
+                Event::Data(data) => files.last_mut().unwrap().1.extend_from_slice(data),
+                Event::More | Event::End => break,
+            }
+        }
+    }
+    Ok(reader.finished().then_some(files))
+}
+
+fn entry(path: &str, kind: Kind) -> Entry {
+    Entry {
+        path: path.into(),
+        mode: if kind == Kind::Dir { 0o755 } else { 0o640 },
+        mtime: 1_765_584_000,
+        kind,
+    }
+}
+
+fn sample() -> Files {
+    let long = format!("{}/{}", "d".repeat(120), "имя файла".repeat(9));
+    let data: Vec<u8> = (0..3000u32).map(|i| (i * 7) as u8).collect();
+    vec![
+        (entry("db", Kind::Dir), vec![]),
+        (entry("db/app.sqlite", Kind::File(3000)), data),
+        (entry("empty", Kind::File(0)), vec![]),
+        (entry("d".repeat(120).as_str(), Kind::Dir), vec![]),
+        (entry(&long, Kind::File(512)), vec![7; 512]),
+        (entry("link", Kind::Symlink("db/app.sqlite".into())), vec![]),
+        (
+            entry("long-link", Kind::Symlink("x/".repeat(99) + "y")),
+            vec![],
+        ),
+        (entry("same", Kind::Link("db/app.sqlite".into())), vec![]),
+    ]
+}
+
+#[test]
+fn round_trip_in_any_pieces() {
+    let files = sample();
+    let data = write(&files);
+    for step in [1, 7, 511, 512, 513, 4096, data.len()] {
+        assert_eq!(read(&data, step).unwrap().as_ref(), Some(&files), "{step}");
+    }
+}
+
+#[test]
+fn truncated_archive_is_not_finished() {
+    let data = write(&sample());
+    for cut in (0..data.len() - END.len()).step_by(97) {
+        assert_eq!(read(&data[..cut], 600).unwrap(), None, "{cut}");
+    }
+}
+
+#[test]
+fn damaged_header_is_an_error() {
+    let data = write(&sample());
+    for at in [3, 101, 130, 150, 156, 260] {
+        let mut data = data.clone();
+        data[at] ^= 1;
+        assert!(read(&data, 512).is_err(), "{at}");
+    }
+}
+
+#[test]
+fn large_size_goes_to_pax() {
+    let mut out = Vec::new();
+    header(&mut out, &entry("big", Kind::File(9 << 30)));
+    let mut reader = Reader::new();
+    let mut input = &out[..];
+    assert_eq!(
+        reader.next(&mut input),
+        Ok(Event::Entry(entry("big", Kind::File(9 << 30))))
+    );
+    assert!(out.len() > 512);
+}
+
+#[test]
+#[cfg(unix)]
+fn system_tar_agrees() {
+    let files = sample();
+    let dir = std::env::temp_dir().join(format!("wsos-tar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let archive = dir.join("ours.tar");
+    std::fs::write(&archive, write(&files)).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("tar")
+            .current_dir(&dir)
+            .args(args)
+            .stderr(Stdio::inherit())
+            .output();
+        match out {
+            Ok(out) => {
+                assert!(out.status.success(), "tar {args:?}");
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    std::fs::create_dir_all(dir.join("x")).unwrap();
+    if run(&["-xf", "ours.tar", "-C", "x"]) {
+        assert_eq!(
+            std::fs::read(dir.join("x/db/app.sqlite")).unwrap(),
+            files[1].1
+        );
+        assert_eq!(std::fs::read(dir.join("x/same")).unwrap(), files[1].1);
+        for format in ["gnu", "pax", "ustar"] {
+            // ustar cannot hold the long names.
+            if format == "ustar" {
+                std::fs::remove_dir_all(dir.join("x").join(&files[3].0.path)).unwrap();
+                std::fs::remove_file(dir.join("x/long-link")).unwrap();
+            }
+            let format_arg = format!("--format={format}");
+            run(&[
+                &format_arg,
+                "--sort=name",
+                "-cf",
+                "theirs.tar",
+                "-C",
+                "x",
+                ".",
+            ]);
+            let theirs = read(&std::fs::read(dir.join("theirs.tar")).unwrap(), 777)
+                .unwrap()
+                .unwrap();
+            assert_eq!(theirs[0].0.path, "", "{format}");
+            for (want, data) in &files {
+                if matches!(want.kind, Kind::Link(_) | Kind::File(_)) {
+                    continue;
+                }
+                if format == "ustar" && (want.path == files[3].0.path || want.path == "long-link") {
+                    continue;
+                }
+                let got = theirs.iter().find(|(e, _)| e.path == want.path).unwrap();
+                assert_eq!(&got.0.kind, &want.kind, "{format} {}", want.path);
+                assert_eq!(&got.1, data);
+            }
+            let sizes: u64 = theirs
+                .iter()
+                .map(|(e, d)| match e.kind {
+                    Kind::File(len) => {
+                        assert_eq!(len, d.len() as u64);
+                        len
+                    }
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(sizes, if format == "ustar" { 3000 } else { 3512 });
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -1,0 +1,19 @@
+# Предел памяти программ без memory_mib (tools/test-memory.sh): hog в двух
+# экземплярах занимает всё, что дадут, app при этом отвечает и пишет в базу.
+
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/volume.js"]
+profile = "bun"
+file_locks = true
+port = 3000
+code = ["/app/volume.js"]
+
+[program.hog]
+command = ["/bin/bun", "/app/memory-hog.js"]
+profile = "bun"
+port = 3100
+instances = 2
+restart = true
+code = ["/app/memory-hog.js"]

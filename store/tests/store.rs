@@ -1,0 +1,592 @@
+//! Хранилище против образца в памяти: случайные вызовы, сбой после любой
+//! записи, порча любого блока, полный диск. Всё — с суммами и с пробным
+//! шифром, у которого указатель вдвое шире.
+
+#[path = "model/mod.rs"]
+mod model;
+
+use model::{Content, GUARDS, Mem, Rng, check, guard, mount, page, step};
+use wsos_store::{BLOCK, Block, Disk, Error, GROUP, Kind, MIN_BLOCKS, Need, ROOT, Store, Sum};
+
+#[test]
+fn random_calls_match_a_model() {
+    for id in GUARDS {
+        for seed in 0..12 {
+            let mut d = Mem::new(MIN_BLOCKS);
+            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let (mut r, mut want) = (Rng(seed), Content::new());
+            // Узкие и широкие файлы: от одного узла до трёх уровней.
+            let wide = [4, 300, 40_000][seed as usize % 3];
+            for i in 0..400 {
+                step(&mut s, &mut d, &mut want, &mut r, wide);
+                if r.below(6) == 0 {
+                    s.commit(&mut d, r.below(5) == 0).unwrap();
+                    s.verify(&mut d).unwrap();
+                }
+                if i % 50 == 49 {
+                    s.commit(&mut d, false).unwrap();
+                    check(&mut s, &mut d, &want);
+                    s = mount(&mut d);
+                    assert!(!s.rolled_back());
+                    s.verify(&mut d).unwrap();
+                    check(&mut s, &mut d, &want);
+                }
+            }
+            // Всё удалено — занято столько же, сколько у пустого.
+            for name in ["x", "y", "z", "long-name", "moved"] {
+                for dir in ["", "a", "b"] {
+                    let Ok(dir) = s.resolve(dir) else { continue };
+                    let _ = s.remove(dir, name);
+                }
+            }
+            while s.dirty() || s.reclaimable() {
+                s.commit(&mut d, true).unwrap();
+            }
+            s.verify(&mut d).unwrap();
+            assert!(s.capacity().1 < 280, "leaked: {:?}", s.capacity());
+        }
+    }
+}
+
+/// Сбой после любой записи, причём записи между сбросами доходят до диска в
+/// любом составе: после монтирования — ровно последнее подтверждённое
+/// состояние или следующее за ним.
+#[test]
+fn a_crash_after_any_write_keeps_a_committed_state() {
+    for id in GUARDS {
+        for seed in 0..4 {
+            let mut d = Mem::new(MIN_BLOCKS);
+            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let (mut r, mut want) = (Rng(100 + seed), Content::new());
+            let mut disk = d.clone();
+            let mut before = want.clone();
+            for round in 0..40 {
+                d.log = Some(Vec::new());
+                for _ in 0..r.below(6) {
+                    step(&mut s, &mut d, &mut want, &mut r, 400);
+                }
+                s.commit(&mut d, round % 4 == 3).unwrap();
+                let log = d.log.take().unwrap();
+                for cut in 0..=log.len() {
+                    let flushed = log[..cut].iter().rposition(Option::is_none).unwrap_or(0);
+                    for torn in 0..2 {
+                        let mut c = disk.clone();
+                        for (i, (b, buf)) in log[..cut]
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, w)| Some((i, w.as_ref()?)))
+                        {
+                            if i < flushed || torn == 0 || r.below(2) == 0 {
+                                c.data.insert(*b, buf.clone());
+                            }
+                        }
+                        let mut m = mount(&mut c);
+                        assert!(!m.rolled_back());
+                        m.verify(&mut c).unwrap();
+                        let new = m.generation() == s.generation();
+                        assert!(new || m.generation() + 1 == s.generation());
+                        assert!(new || cut < log.len());
+                        check(&mut m, &mut c, if new { &want } else { &before });
+                    }
+                }
+                disk.data.clone_from(&d.data);
+                before.clone_from(&want);
+            }
+        }
+    }
+}
+
+/// Прежнее состояние цело, пока не записан следующий суперблок: новейший
+/// испорчен — монтируется прежнее, целиком, и об этом известно.
+#[test]
+fn the_previous_state_survives_until_the_next_commit() {
+    for id in GUARDS {
+        for seed in 0..6 {
+            let mut d = Mem::new(MIN_BLOCKS);
+            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let (mut r, mut want) = (Rng(200 + seed), Content::new());
+            for round in 0..60 {
+                let before = want.clone();
+                for _ in 0..4 {
+                    step(&mut s, &mut d, &mut want, &mut r, 400);
+                }
+                d.log = Some(Vec::new());
+                s.commit(&mut d, r.below(3) == 0).unwrap();
+                let log = d.log.take().unwrap();
+                // Последняя запись до суперблоков — новейший блок журнала.
+                let at = log.iter().position(Option::is_none).unwrap() - 1;
+                let (head, _) = log[at].as_ref().unwrap();
+                let mut c = d.clone();
+                c.data.get_mut(head).unwrap()[100] ^= 1;
+                let mut m = mount(&mut c);
+                assert!(m.rolled_back());
+                m.verify(&mut c)
+                    .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+                check(&mut m, &mut c, &before);
+            }
+        }
+    }
+}
+
+#[test]
+fn damage_of_any_block_is_noticed() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let (mut r, mut want) = (Rng(5), Content::new());
+        for round in 0..30 {
+            for _ in 0..5 {
+                step(&mut s, &mut d, &mut want, &mut r, 400);
+            }
+            s.commit(&mut d, round == 20).unwrap();
+        }
+        let blocks: Vec<u64> = d.data.keys().copied().collect();
+        for b in blocks {
+            let mut c = d.clone();
+            let at = r.below(BLOCK as u64) as usize;
+            c.data.get_mut(&b).unwrap()[at] ^= 1 << r.below(8);
+            // Либо блок уже не нужен, либо порча видна; неверных данных и
+            // паники не бывает.
+            match Store::mount(&mut c, guard) {
+                Err(Error::Corrupt(_)) => {}
+                Ok(Some(m)) if m.rolled_back() => {}
+                Ok(Some(mut m)) => {
+                    if m.verify(&mut c).is_ok() {
+                        check(&mut m, &mut c, &want);
+                    }
+                }
+                Ok(None) => panic!("a damaged store looks blank"),
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn damaged_superblocks_are_neither_blank_nor_foreign() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    assert!(Store::blank(&mut d).unwrap());
+    assert!(Store::mount(&mut d, guard).unwrap().is_none());
+    Store::format(&mut d, Box::new(Sum)).unwrap();
+    // Разметку затёрло начало диска: вторая пара цела.
+    for b in 0..256 {
+        d.data.insert(b, Box::new([0x55; BLOCK]));
+    }
+    mount(&mut d).verify(&mut d).unwrap();
+    for b in [16384, 16385] {
+        if let Some(b) = d.data.get_mut(&b) {
+            b[77] ^= 1;
+        }
+    }
+    let e = Store::mount(&mut d, guard).err();
+    assert_eq!(e, Some(Error::Corrupt("all superblocks are damaged")));
+    assert!(!Store::blank(&mut d).unwrap());
+    // Незнакомый шифр — не порча.
+    let mut d = Mem::new(MIN_BLOCKS);
+    Store::format(&mut d, guard(200).unwrap()).unwrap();
+    let sums = |id: u8| guard(id).filter(|_| id == 0);
+    let e = Store::mount(&mut d, sums).err();
+    assert_eq!(e, Some(Error::Invalid("unknown cipher")));
+}
+
+/// Отказ записи на любом шаге фиксации: рабочее состояние не теряется.
+#[test]
+fn a_failed_write_is_retried() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let (mut r, mut want) = (Rng(9), Content::new());
+        for round in 0..120 {
+            for _ in 0..3 {
+                step(&mut s, &mut d, &mut want, &mut r, 400);
+            }
+            d.fail_after = Some(r.below(12) as usize);
+            while s.commit(&mut d, round % 3 == 0).is_err() {
+                d.fail_after = d.fail_after.and(Some(r.below(40) as usize));
+            }
+            d.fail_after = None;
+            s.verify(&mut d).unwrap();
+            let mut m = mount(&mut d);
+            m.verify(&mut d).unwrap();
+            check(&mut m, &mut d, &want);
+        }
+    }
+}
+
+/// Полный диск: `NoSpace`, удаление проходит, место возвращается.
+#[test]
+fn a_full_disk_recovers() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        for round in 0..3 {
+            let f = s.create(ROOT, "big", Kind::File, 0).unwrap();
+            s.set_len(&mut d, f, 1 << 30).unwrap();
+            let mut n = 0u32;
+            loop {
+                match s.write_page(&mut d, f, n * 3, &page(n.into(), BLOCK)) {
+                    Ok(()) => n += 1,
+                    Err(Error::NoSpace) => {
+                        s.commit(&mut d, true).unwrap();
+                        if s.free() < 400 {
+                            break;
+                        }
+                    }
+                    Err(e) => panic!("{e:?}"),
+                }
+                if n.is_multiple_of(3000) {
+                    s.commit(&mut d, false).unwrap();
+                }
+            }
+            assert!(n > 30_000, "round {round}: only {n} pages");
+            s.verify(&mut d).unwrap();
+            if round == 1 {
+                s = mount(&mut d);
+                s.set_len(&mut d, f, 0).unwrap();
+                s.commit(&mut d, false).unwrap();
+            }
+            s.remove(ROOT, "big").unwrap();
+            while s.dirty() || s.reclaimable() {
+                s.commit(&mut d, false).unwrap();
+                if !s.dirty() {
+                    s.commit(&mut d, true).unwrap();
+                }
+            }
+            // Остывающие блоки — ещё через одну фиксацию.
+            s.commit(&mut d, true).unwrap();
+            assert!(s.free() > 32_400, "round {round}: {}", s.free());
+            s.verify(&mut d).unwrap();
+        }
+    }
+}
+
+/// Считает обращения к диску: на сетевом каждое — миллисекунды. Блок `bad` не
+/// читается.
+struct Slow<'a> {
+    disk: &'a mut Mem,
+    calls: u32,
+    bad: u64,
+}
+
+impl Disk for Slow<'_> {
+    fn blocks(&self) -> u64 {
+        self.disk.blocks()
+    }
+    fn read(&mut self, block: u64, buf: &mut Block) -> Result<(), Error> {
+        self.calls += 1;
+        if block == self.bad {
+            return Err(Error::Io);
+        }
+        self.disk.read(block, buf)
+    }
+    fn write(&mut self, _: u64, _: &Block) -> Result<(), Error> {
+        Err(Error::Io)
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        Err(Error::Io)
+    }
+    fn read_many(&mut self, items: &mut [(u64, Box<Block>)]) -> Result<(), Error> {
+        self.calls += 1;
+        if items.iter().any(|(b, _)| *b == self.bad) {
+            return Err(Error::Io);
+        }
+        self.disk.read_many(items)
+    }
+}
+
+#[test]
+fn a_long_journal_mounts_in_few_reads() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
+        s.set_len(&mut d, f, 1 << 30).unwrap();
+        let near = d.data.keys().max().unwrap() + 200;
+        for i in 0..400u32 {
+            s.write_page(&mut d, f, i, &page(u64::from(i) + 1, BLOCK))
+                .unwrap();
+            s.commit(&mut d, false).unwrap();
+        }
+        let mut mounted = |bad| {
+            let mut slow = Slow {
+                disk: &mut d,
+                calls: 0,
+                bad,
+            };
+            let s = Store::mount(&mut slow, guard).unwrap().unwrap();
+            assert!(!s.rolled_back());
+            slow.calls
+        };
+        let calls = mounted(u64::MAX);
+        assert!(calls < 40, "{calls} reads");
+        // Сосед блоков журнала не читается: монтированию он не нужен.
+        let calls = mounted(near);
+        assert!(calls < 400, "{calls} reads");
+    }
+}
+
+/// `fits` обещал место — ни один вызов пачки не откажет, и фиксация пройдёт.
+/// Место переписанного возвращают контрольные точки, пока есть `waste`.
+#[test]
+fn a_promised_batch_never_fails() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut r = Rng(7);
+        let (mut files, mut refused, mut full) = (0u64, 0, 0);
+        while full < 20 {
+            let n = 1 + r.next() % 300;
+            let names = r.next() % 40;
+            // Худший случай: у каждой страницы свой лист.
+            if !s.fits(n, n, names + 1, names) {
+                refused += 1;
+                let before = s.free();
+                while s.waste() {
+                    s.commit(&mut d, true).unwrap();
+                }
+                s.commit(&mut d, false).unwrap();
+                full = if s.free() <= before { full + 1 } else { 0 };
+                continue;
+            }
+            for i in 0..names {
+                let name = format!("{files}-{i}");
+                s.create(ROOT, &name, Kind::File, 0).unwrap();
+            }
+            let f = s.create(ROOT, &format!("f{files}"), Kind::File, 0);
+            let f = f.unwrap();
+            files += 1;
+            s.set_len(&mut d, f, 1 << 36).unwrap();
+            for k in 0..n as u32 {
+                let data = page(u64::from(k) + 1, BLOCK);
+                s.write_page(&mut d, f, k * 1000, &data).unwrap();
+            }
+            s.commit(&mut d, false).unwrap();
+            // Место иногда возвращается, и пачки снова проходят.
+            if refused < 60 && files.is_multiple_of(5) {
+                s.remove(ROOT, &format!("f{}", files - 1)).unwrap();
+            }
+        }
+        assert!(refused >= 20 && files > 30, "{refused} {files}");
+        s.verify(&mut d).unwrap();
+    }
+}
+
+#[test]
+fn a_pinned_state_reads_the_same_until_released() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
+        s.set_len(&mut d, f, 500 * BLOCK as u64).unwrap();
+        for p in 0..500 {
+            s.write_page(&mut d, f, p, &page(p.into(), BLOCK)).unwrap();
+        }
+        s.commit(&mut d, false).unwrap();
+        assert_eq!(s.pin(), Err(Error::Busy));
+        s.commit(&mut d, true).unwrap();
+        s.pin().unwrap();
+        let z = s.freeze(f).unwrap();
+        let used = s.capacity().1;
+        for round in 0..20u64 {
+            for p in (0..500).step_by(7) {
+                s.write_page(&mut d, f, p, &page(round << 32 | 1, BLOCK))
+                    .unwrap();
+            }
+            s.commit(&mut d, round % 2 == 0).unwrap();
+        }
+        s.remove(ROOT, "f").unwrap();
+        while s.dirty() || s.reclaimable() {
+            s.commit(&mut d, true).unwrap();
+        }
+        s.verify(&mut d).unwrap();
+        for p in 0..500 {
+            let at = s.locate_frozen(&mut d, &z, p).unwrap().unwrap();
+            let mut b = [0u8; BLOCK];
+            d.read(at.block(), &mut b).unwrap();
+            assert!(s.open(&at, &mut b));
+            assert!(b == page(p.into(), BLOCK), "page {p}");
+        }
+        let free = s.free();
+        s.unpin();
+        assert!(s.free() >= free + 500);
+        assert!(s.capacity().1 < used);
+        assert_eq!(s.locate_frozen(&mut d, &z, 0), Err(Error::NotFound));
+    }
+}
+
+#[test]
+fn a_grown_disk_gives_its_space() {
+    let mut d = Mem::new(GROUP + 2);
+    let mut s = Store::format(&mut d, Box::new(Sum)).unwrap();
+    assert_eq!(s.capacity().0, GROUP);
+    assert_eq!(s.grow(d.blocks), Ok(false));
+    for blocks in [GROUP + 100, GROUP * 3 + 7] {
+        d.blocks = blocks;
+        assert_eq!(s.grow(blocks), Ok(true));
+        s.commit(&mut d, false).unwrap();
+        s.verify(&mut d).unwrap();
+        s = mount(&mut d);
+        s.verify(&mut d).unwrap();
+        assert_eq!(s.capacity().0, blocks);
+    }
+}
+
+/// Узлы можно прочитать заранее: после [`Store::missing`] операция диск не
+/// трогает.
+#[test]
+fn nodes_can_be_read_ahead() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut dirs = Vec::new();
+        for i in 0..300 {
+            let f = s.create(ROOT, &format!("file-{i}"), Kind::File, 0).unwrap();
+            s.set_len(&mut d, f, 3000 * BLOCK as u64).unwrap();
+            for p in (0..3000).step_by(271) {
+                s.write_page(&mut d, f, p, &page(3, BLOCK)).unwrap();
+            }
+            dirs.push(f);
+        }
+        s.commit(&mut d, true).unwrap();
+        let mut s = mount(&mut d);
+        s.set_node_cache(1 << 16);
+        let feed = |s: &mut Store, d: &mut Mem, need: &Need| {
+            loop {
+                let list = s.missing(need, 64);
+                if list.is_empty() {
+                    break;
+                }
+                for p in list {
+                    let mut b = Box::new([0u8; BLOCK]);
+                    d.read(p.block(), &mut b).unwrap();
+                    assert!(s.offer(p, b));
+                }
+            }
+            d.reads = 0;
+        };
+        feed(&mut s, &mut d, &Need::Pages(dirs[7], &[0, 271, 2000]));
+        for p in [0, 271, 2000] {
+            s.locate(&mut d, dirs[7], p).unwrap();
+        }
+        assert_eq!(d.reads, 0);
+        for (i, &f) in dirs.iter().enumerate() {
+            match i % 3 {
+                0 => s.remove(ROOT, &format!("file-{i}")).unwrap(),
+                1 => s.set_len(&mut d, f, 700 * BLOCK as u64).unwrap(),
+                _ => s.write_page(&mut d, f, 1500, &page(4, BLOCK)).unwrap(),
+            }
+        }
+        feed(&mut s, &mut d, &Need::Checkpoint);
+        s.commit(&mut d, true).unwrap();
+        assert_eq!(d.reads, 0, "the checkpoint read the disk");
+        s.verify(&mut d).unwrap();
+    }
+}
+
+#[test]
+fn links_and_refusals() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d, Box::new(Sum)).unwrap();
+    let a = s.create(ROOT, "a", Kind::Dir, 0).unwrap();
+    let b = s.create(a, "b", Kind::Dir, 0).unwrap();
+    let f = s.create(b, "f", Kind::File, 0).unwrap();
+    s.link(f, ROOT, "g").unwrap();
+    assert_eq!(s.link(a, b, "loop"), Err(Error::Kind));
+    assert_eq!(
+        s.rename(ROOT, "a", b, "x"),
+        Err(Error::Invalid("rename into itself"))
+    );
+    assert_eq!(s.rename(ROOT, "g", ROOT, "a"), Err(Error::Kind));
+    // Два имени одного файла: POSIX — ничего не делать.
+    s.rename(b, "f", ROOT, "g").unwrap();
+    assert_eq!(s.row(f).unwrap().links, 2);
+    for bad in ["", ".", "..", "a/b", "a\0", &"x".repeat(256)] {
+        let e = s.create(ROOT, bad, Kind::File, 0);
+        assert_eq!(e, Err(Error::Invalid("name")));
+    }
+    s.remove(b, "f").unwrap();
+    s.commit(&mut d, false).unwrap();
+    let s = mount(&mut d);
+    assert_eq!(s.resolve("g"), Ok(f));
+    assert_eq!(s.resolve("a/b/f"), Err(Error::NotFound));
+    assert_eq!(s.row(f).unwrap().links, 1);
+}
+
+/// Цена фиксации одной страницы не зависит от числа имён и размера файла.
+#[test]
+fn a_one_page_commit_is_small() {
+    for id in GUARDS {
+        let mut d = Mem::new(GROUP * 4);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        for i in 0..40_000 {
+            s.create(ROOT, &format!("some-file-name-{i}"), Kind::File, 0)
+                .unwrap();
+        }
+        let f = s.resolve("some-file-name-20000").unwrap();
+        s.set_len(&mut d, f, 1 << 30).unwrap();
+        s.commit(&mut d, true).unwrap();
+        let before = d.writes;
+        for i in 0..300u32 {
+            s.set_meta(f, 0, i.into(), 0).unwrap();
+            s.write_page(&mut d, f, i * 811 % 262_144, &page(i.into(), BLOCK))
+                .unwrap();
+            s.commit(&mut d, false).unwrap();
+        }
+        // Страница, запись файла, журнал, два суперблока.
+        assert_eq!(d.writes - before, 300 * 5);
+        s.verify(&mut d).unwrap();
+        let mut m = mount(&mut d);
+        m.verify(&mut d).unwrap();
+    }
+}
+
+/// Чтений узлов на обращение вразброс к файлу, чьи листья в кэш не входят:
+/// верхние узлы держатся в нём, как бы ни теснили листья, и контрольная точка
+/// его не опустошает.
+#[test]
+fn upper_nodes_stay_cached() {
+    const LEAVES: u64 = 4000;
+    const CACHE: u64 = 200;
+    for id in GUARDS {
+        let mut d = Mem::new(4 * MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let fan = s.fan();
+        let f = s.create(ROOT, "base", Kind::File, 0).unwrap();
+        s.set_len(&mut d, f, LEAVES * fan * BLOCK as u64).unwrap();
+        for i in 0..LEAVES {
+            let p = (i * fan + i % fan) as u32;
+            s.write_page(&mut d, f, p, &page(i, BLOCK)).unwrap();
+        }
+        s.commit(&mut d, true).unwrap();
+        let mut s = mount(&mut d);
+        s.set_node_cache(CACHE as usize);
+        let mut r = Rng(5);
+        let mut look = |s: &mut Store, d: &mut Mem, n: u64| {
+            for _ in 0..n {
+                s.locate(d, f, r.below(LEAVES * fan) as u32).unwrap();
+            }
+        };
+        look(&mut s, &mut d, 2000);
+        d.reads = 0;
+        look(&mut s, &mut d, 5000);
+        let random = d.reads;
+        // Правки: столько же листьев, сколько вмещает половина кэша.
+        let mut r = Rng(6);
+        d.reads = 0;
+        for _ in 0..50 {
+            for _ in 0..CACHE / 4 {
+                let p = r.below(LEAVES * fan) as u32;
+                s.write_page(&mut d, f, p, &page(1, BLOCK)).unwrap();
+            }
+            s.commit(&mut d, true).unwrap();
+        }
+        let edits = d.reads;
+        println!(
+            "guard {id}: {random} reads of 5000, {edits} of {}",
+            50 * CACHE / 4
+        );
+        // Читается только лист, и то не всякий раз.
+        assert!(random < 5000, "{random}");
+        assert!(edits < 50 * CACHE as usize / 4, "{edits}");
+    }
+}

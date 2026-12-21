@@ -1,0 +1,20 @@
+[package]
+name = "wsos-manifest"
+description = "Манифест образа WS-OS: программы, задания, профили системных вызовов, порты, исходящие адреса, бюджеты. Собирается и для ядра, и на хосте (тесты, фаззер)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Проверка `check::run` для фаззера (fuzz/) и тестов.
+check = []
+
+[dependencies]
+wsos-tmpfs = { path = "../tmpfs" }
+
+[dev-dependencies]
+wsos-manifest = { path = ".", features = ["check"] }
+
+# Доказательства Kani (src/proofs.rs): `cargo kani -p wsos-manifest`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

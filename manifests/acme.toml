@@ -1,0 +1,48 @@
+# Манифест проверки ACME (этап 14, tools/test-acme.sh): сертификат серверу
+# shop выпускает клиент ACME (/bin/wsos-acme) у тестового УЦ на хосте
+# (tools/acme-mock.py, из гостя — 10.0.2.2) проверкой HTTP-01 через порт 80.
+# Сертификатов в образе нет: терминатор ждёт первый выпуск.
+#
+# В работе вместо этого: acme_directory не задан (Let's Encrypt), у клиента
+# outbound = ["dns", "acme-v02.api.letsencrypt.org:443"] и без ACME_CA_FILE.
+
+volume = true
+acme_directory = "https://10.0.2.2:18290/directory"
+
+[program.shop]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+env = ["APP_NAME=shop"]
+
+[program.blog]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3100
+env = ["APP_NAME=blog"]
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
+seal = true
+
+[program.acme]
+command = ["/bin/wsos-acme"]
+profile = "bun"
+port = 3900
+acme = true
+secrets = ["acme_ca"]
+env = ["ACME_CA_FILE=/run/secrets/acme_ca", "ACME_EMAIL=admin@shop.test"]
+outbound = ["10.0.2.2:18290"]
+
+[server.shop]
+server_name = ["shop.test", "www.shop.test"]
+ssl_certificate = "acme"
+ssl_redirect = true
+proxy_pass = "shop"
+
+[server.blog]
+server_name = ["blog.test"]
+ssl_certificate = "off"
+proxy_pass = "blog"

@@ -1,0 +1,10 @@
+{
+  "name": "wsos-node-apps",
+  "private": true,
+  "description": "Фреймворки, проверенные на Node.js под WS-OS (tools/test-node.sh)",
+  "dependencies": {
+    "express": "5.2.1",
+    "fastify": "5.12.5",
+    "ws": "8.19.0"
+  }
+}

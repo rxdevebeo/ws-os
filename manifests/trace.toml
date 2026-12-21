@@ -1,0 +1,12 @@
+# Манифест проверки самописца запросов (tools/test-trace.sh): срок 1 с, предел
+# 4 одновременных запроса к программе, кэш; `trace_sample` нет.
+
+gateway_deadline_ms = 1000
+gateway_limit_max = 4
+gateway_queue_wait_ms = 5000
+cache_mib = 1
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000

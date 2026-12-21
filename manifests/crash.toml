@@ -1,0 +1,37 @@
+# Манифест проверки отчёта о падении (tools/test-crash-report.sh): задания
+# падают по-разному, их запускает консоль.
+
+[job.segv]
+command = ["/bin/crash", "segv"]
+profile = "bun"
+console = true
+
+[job.frames]
+command = ["/bin/frames", "segv"]
+profile = "bun"
+console = true
+
+[job.reraise]
+command = ["/bin/crash", "reraise"]
+profile = "bun"
+console = true
+
+[job.abort]
+command = ["/bin/crash", "abort"]
+profile = "bun"
+console = true
+
+[job.denied]
+command = ["/bin/crash", "denied"]
+profile = "bun"
+console = true
+
+[job.exit]
+command = ["/bin/crash", "exit"]
+profile = "bun"
+console = true
+
+[job.ok]
+command = ["/bin/crash", "ok"]
+profile = "bun"
+console = true

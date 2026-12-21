@@ -1,0 +1,16 @@
+# Манифест проверки сокетов IPv6 программ (tools/test-ipv6.sh): Bun слушает
+# `::` за входной точкой; fec0::2 — хост в user-сети QEMU.
+
+dhcp = false
+ipv4_address = "10.0.2.15/24"
+ipv4_gateway = "10.0.2.2"
+ipv4_extra = ["10.0.2.16/32"]
+dns = ["10.0.2.3"]
+slaac = true
+
+[program.app]
+command = ["/bin/bun", "/app/ipv6.js"]
+profile = "bun"
+port = 3000
+listen = ["4100", "4101"]
+outbound = ["127.0.0.1:4100", "[::1]:4100", "[::1]:4101", "[fec0::/64]:*"]

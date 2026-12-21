@@ -1,0 +1,18 @@
+# Настройки для ядра (цель x86_64-unknown-none, без ОС и без SSE/AVX).
+[target.x86_64-unknown-none]
+rustflags = [
+    # Источник случайных чисел getrandom задаёт сама программа: функция
+    # __getrandom_v03_custom в sshd/src/main.rs (её вызывает SSH-библиотека sunset).
+    "--cfg", 'getrandom_backend="custom"',
+    # Криптография — программные реализации: в цели выключены SSE и AVX, а
+    # ускоренные варианты для SIMD не собираются (ошибка LLVM «Do not know how to
+    # split the result of this operator»).
+    "--cfg", 'curve25519_dalek_backend="serial"',
+    "--cfg", 'sha2_backend="soft"',
+    "--cfg", 'poly1305_backend="soft"',
+    "--cfg", "chacha20_force_soft",
+    "--cfg", 'aes_backend="soft"',
+    "--cfg", 'keccak_backend="soft"',
+    # Указатели кадров: профиль CPU 0 (kernel/src/profile.rs) идёт по цепочке rbp.
+    "-C", "force-frame-pointers=yes",
+]

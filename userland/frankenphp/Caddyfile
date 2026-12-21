@@ -1,0 +1,29 @@
+# FrankenPHP на WS-OS: TLS, сжатие и пределы — у входной
+# точки ядра. ADMIN выключен: его порт не нужен, настройки меняет выпуск.
+#   PORT      порт экземпляра (ставит ядро)    THREADS  потоков PHP
+#   SITE      каталог сайта                    RULES    файл правил сайта
+#   MAX_TIME  предел времени запроса, секунд по часам (30)
+{
+	admin off
+	auto_https off
+	persist_config off
+	log {
+		output stderr
+		format console
+		level WARN
+	}
+	frankenphp {
+		num_threads {$THREADS:4}
+		php_ini max_execution_time {$MAX_TIME:30}
+		import {$RULES}.worker*
+	}
+	servers {
+		protocols h1
+	}
+}
+
+http://:{$PORT:3000} {
+	root * {$SITE}
+	respond /healthz ok
+	import {$RULES}
+}

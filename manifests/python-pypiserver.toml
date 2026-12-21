@@ -1,0 +1,27 @@
+# Настоящее приложение на Python (этап 12): pypiserver 2.4.3
+# (github.com/pypiserver/pypiserver) — частный индекс PyPI для pip:
+# страница /simple/, ссылки с sha256, выгрузка пакетов multipart-запросом
+# с Basic-аутентификацией (apache htpasswd). Bottle на wsgiref из стандартной
+# библиотеки (один процесс, один запрос за раз — как `php -S`); waitress
+# (потоки) не подошёл: его select.select в glibc идёт вызовом pselect6,
+# которого нет ни в ядре, ни в профиле python (он запланирован для PHP). Пакеты и htpasswd — на томе /data;
+# --disable-fallback — без переходов на pypi.org. Каталог и файл паролей
+# готовит задание seed до веба; passlib проверяет пароль, pip — зависимость
+# pypiserver. Сборка — tools/py-realapps.sh, проверка —
+# tools/test-python-apps.sh.
+
+volume = true
+
+[job.seed]
+command = ["/usr/bin/python3.12", "/app/seed.py"]
+profile = "python"
+before = "web"
+timeout_s = 120
+env = ["DATA_DIR=/data"]
+
+[program.web]
+command = ["/usr/bin/python3.12", "-m", "pypiserver", "run", "-p", "3000", "-i", "127.0.0.1", "-a", "update,download", "-P", "/data/htpasswd", "--disable-fallback", "--server", "wsgiref", "/data/packages"]
+profile = "python"
+port = 3000
+memory_mib = 256
+seal = true
