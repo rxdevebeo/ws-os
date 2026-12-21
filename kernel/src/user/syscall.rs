@@ -86,6 +86,7 @@ const SYS_PRCTL: u64 = 157;
 const SYS_SCHED_GETPARAM: u64 = 143;
 const SYS_SCHED_GETSCHEDULER: u64 = 145;
 const SYS_SCHED_GETAFFINITY: u64 = 204;
+const SYS_GETCPU: u64 = 309;
 const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_RSEQ: u64 = 334;
@@ -556,6 +557,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_UNAME => uname(t, a0),
         SYS_SYSINFO => sysinfo(t, a0),
         SYS_SCHED_GETAFFINITY => sched_getaffinity(t, a1, a2),
+        SYS_GETCPU => getcpu(t, a0, a1),
         // Все потоки — SCHED_OTHER с приоритетом 0 (libuv спрашивает, чтобы
         // передать их своим потокам).
         SYS_SCHED_GETSCHEDULER => 0,
@@ -1481,6 +1483,21 @@ fn sched_getaffinity(t: &mut Thread, size: u64, mask: u64) -> i64 {
     } else {
         -EFAULT
     }
+}
+
+/// Номер ядра, на котором идёт поток, и узел NUMA (всегда 0). На Linux
+/// это vDSO, у WS-OS — вызов: `sched_getcpu` musl без vDSO зовёт ядро,
+/// .NET так раскладывает кэши пулов по ядрам. Третий аргумент (кэш) Linux
+/// не читает с 2.6.24.
+fn getcpu(t: &mut Thread, cpu: u64, node: u64) -> i64 {
+    let mut space = t.proc.space.lock();
+    let index = super::trap::cpu_index() as u32;
+    for (ptr, value) in [(cpu, index), (node, 0u32)] {
+        if ptr != 0 && space.write(ptr, &value.to_le_bytes()).is_err() {
+            return -EFAULT;
+        }
+    }
+    0
 }
 
 /// Лимиты: стек 8 МиБ, дескрипторов MAX_FDS, остальное без ограничений.

@@ -42,9 +42,10 @@ generate() {
         echo "app /app/$(basename "$f") $(sha256sum "$f" | cut -d' ' -f1)"
     done
     # Программы, которые в образ кладут свои сценарии (FrankenPHP, Vaultwarden,
-    # MariaDB, WordPress и другие): суммы архивов закреплены в самих сценариях,
+    # MariaDB, WordPress, Java и C# и другие): суммы архивов закреплены в самих сценариях,
     # здесь — сумма их перечня: новая версия видна и тут.
-    for f in tools/fetch-*.sh tools/*-rootfs.sh tools/php/*.sh tools/ruby/app.sh tools/ruby/Gemfile.lock; do
+    for f in tools/fetch-*.sh tools/*-rootfs.sh tools/php/*.sh tools/ruby/app.sh tools/ruby/Gemfile.lock \
+        tools/java/app.sh tools/dotnet/app.sh; do
         pins=$(grep -oE '\b[0-9a-f]{64}\b' "$f" | sort -u || true)
         [[ -n $pins ]] || continue
         echo "pins $f $(sha256sum <<<"$pins" | cut -d' ' -f1) archives $(wc -l <<<"$pins")"

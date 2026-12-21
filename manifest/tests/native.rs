@@ -22,18 +22,22 @@ fn native_profile_follows_admission_rules() {
         assert_eq!(p.contains(nr(n)), owned, "{n}");
     }
     // Чем musl отличается от Go: старые формы, `brk`, `pwritev2` перед `pwrite64`.
+    // Java и C#: канал для сигналов .NET, поиск cgroup v2, `sched_getcpu`.
     for n in [
-        "open", "unlink", "rename", "brk", "mprotect", "pwritev2", "mremap",
+        "open", "unlink", "rename", "brk", "mprotect", "pwritev2", "mremap", "pipe2", "statfs",
+        "getcpu",
     ] {
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Allow, "{n}");
     }
     for n in profile::NATIVE_QUIET {
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Quiet, "{n}");
     }
+    // Запуск программы с каналом перед ним отказывает на `clone`/`fork`.
+    assert_eq!(p.check(nr("fork"), [0, 0]), Verdict::Quiet);
     for n in [
         "memfd_create",
         "setitimer",
-        "statfs",
+        "sched_setaffinity",
         "flock",
         "ptrace",
         "mount",

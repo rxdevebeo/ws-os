@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- Проверка NativeAOT под профилем native: один статический файл musl.
+       Собирает tools/dotnet/app.sh в chroot с Alpine; пакеты NuGet не нужны. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>dotnet-app</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishAot>true</PublishAot>
+    <!-- Без загрузчика: под native исполняемой памяти нет. -->
+    <StaticExecutable>true</StaticExecutable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <StripSymbols>true</StripSymbols>
+    <!-- Диагностика открывает сокет в /tmp и поток; на сервере не нужна. -->
+    <EventSourceSupport>false</EventSourceSupport>
+    <!-- Server GC (по умолчанию у Web SDK) держит кучу и поток на каждое ядро
+         и привязывает их sched_setaffinity, которого в ядре нет; бюджету
+         памяти программы подходит обычный. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+  <ItemGroup>
+    <DirectPInvoke Include="libc" />
+    <DirectPInvoke Include="sqlite3" />
+    <NativeLibrary Include="/usr/lib/libsqlite3.a" />
+  </ItemGroup>
+</Project>

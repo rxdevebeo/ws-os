@@ -27,10 +27,11 @@
 //!   программ и `memfd_create` — тихий `ENOSYS` ([`PHP_QUIET`]);
 //! - `go` — статические программы на Go (без cgo): трасса `nats-server`,
 //!   `caddy`, `litestream` плюс вызовы рантайма и стандартной библиотеки
-//!   ([`GO`]); `statfs`/`fstatfs` — только у него. `os/exec` — тихий
+//!   ([`GO`]); `statfs`/`fstatfs` — у него и у `native`. `os/exec` — тихий
 //!   `ENOSYS` ([`GO_QUIET`]);
-//! - `native` — статические программы musl на Rust, C, C++, Zig, Nim: трасса
-//!   `tools/native-trace.sh` ([`NATIVE`]); как и `go`, без
+//! - `native` — статические программы musl на Rust, C, C++, Zig, Nim, Java
+//!   (GraalVM native-image), C# (NativeAOT): трассы `tools/native-trace.sh`
+//!   и `tools/aot-trace.sh` ([`NATIVE`]); как и `go`, без
 //!   исполняемой памяти. Запуск программ — тихий `ENOSYS` ([`NATIVE_QUIET`]);
 //! - `frankenphp` — Caddy и PHP с потоками ([`FRANKENPHP`]): вызовы `go` и `php` и таймеры с сигналом потоку;
 //! - `ruby` — Ruby 3.4 (musl), Rails на Puma одним процессом ([`RUBY`]): трасса `tools/ruby-trace.sh`, исполняемая память для YJIT;
@@ -445,6 +446,11 @@ pub const EXCLUSIVE: &[(&str, &str)] = &[
     ("socketpair", "node"),
     // tokio и signal-hook принимают сигналы через пару сокетов.
     ("socketpair", "native"),
+    // .NET принимает сигналы через канал; cgroup v2 ищут Java и .NET.
+    ("pipe2", "native"),
+    ("pipe", "native"),
+    ("statfs", "native"),
+    ("fstatfs", "native"),
     ("statfs", "go"),
     ("fstatfs", "go"),
     // `max_execution_time`; `disk_free_space`.
@@ -1476,9 +1482,12 @@ pub const GO_STARTUP_ONLY: &[&str] = &["arch_prctl", "listen"];
 /// Vaultwarden 1.37.5, 20 декабря 2026; плюс вызовы за
 /// остальными функциями файлов, сокетов, потоков и сигналов libc. musl
 /// пользуется старыми формами (`open`, `unlink`), Zig и `std` Rust — новыми.
-/// `pwritev2` — начало каждого `pwrite` в musl. Без `pipe2`, `memfd_create`,
-/// `statfs`: в трассах их нет. `flock` и блокировки `fcntl` — только с
-/// `file_locks`.
+/// `pwritev2` — начало каждого `pwrite` в musl. Трасса `tools/aot-trace.sh`
+/// — Java (GraalVM native-image) и C# (NativeAOT), 22 декабря 2026 — добавила
+/// `pipe2` (канал, через который .NET принимает сигналы: без него
+/// `SIGTERM` не обработать) и `statfs` (обе среды так ищут cgroup v2). Без
+/// `memfd_create`: в трассах его нет. `flock` и блокировки `fcntl` — только
+/// с `file_locks`.
 pub const NATIVE: &[&str] = &[
     // Трасса.
     "accept4",
@@ -1547,6 +1556,11 @@ pub const NATIVE: &[&str] = &[
     "unlink",
     "write",
     "writev",
+    // Трасса Java и C#; `getcpu` на Linux идёт через vDSO и в трассу не
+    // попадает (`sched_getcpu` в .NET).
+    "getcpu",
+    "pipe2",
+    "statfs",
     // Вне трассы.
     "accept",
     "chdir",
@@ -1568,6 +1582,7 @@ pub const NATIVE: &[&str] = &[
     "fchown",
     "fchownat",
     "fdatasync",
+    "fstatfs",
     "getdents64",
     "getppid",
     "getrlimit",
@@ -1582,6 +1597,7 @@ pub const NATIVE: &[&str] = &[
     "msync",
     "newfstatat",
     "openat",
+    "pipe",
     "ppoll",
     "preadv",
     "preadv2",
@@ -1619,8 +1635,9 @@ pub const NATIVE: &[&str] = &[
 
 /// Вызовы, на которые профиль `native` отвечает `ENOSYS` без лога и без
 /// завершения: запуск программ (`std::process::Command`, `posix_spawn`,
-/// `system` — с каналом перед ним), `io_uring`, слежение за файлами,
-/// закрепление памяти и подсказки чтения.
+/// `system`, `ProcessBuilder` и `Process.Start`; `clone` без `CLONE_THREAD`
+/// — тоже, раз `fork` здесь), `io_uring`, слежение за файлами, закрепление
+/// памяти, подсказки чтения и опрос NUMA (сборщик мусора .NET).
 pub const NATIVE_QUIET: &[&str] = &[
     "fork",
     "vfork",
@@ -1630,8 +1647,6 @@ pub const NATIVE_QUIET: &[&str] = &[
     "waitid",
     "pidfd_open",
     "pidfd_send_signal",
-    "pipe",
-    "pipe2",
     "io_uring_setup",
     "io_uring_enter",
     "io_uring_register",
@@ -1639,6 +1654,7 @@ pub const NATIVE_QUIET: &[&str] = &[
     "mlock",
     "munlock",
     "fadvise64",
+    "get_mempolicy",
 ];
 
 /// Вызовы профиля `native`, которые после запечатывания завершают процесс или

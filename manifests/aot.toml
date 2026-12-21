@@ -1,0 +1,26 @@
+# Java (GraalVM native-image) и C# (NativeAOT) под профилем native
+# (tools/test-aot.sh): статические файлы musl, данные — на /db.
+
+[program.java]
+command = ["/bin/java-app"]
+profile = "native"
+port = 3000
+health = "/healthz"
+db = true
+env = ["DB_PATH=/db/java-notes.log", "DATA_DIR=/tmp"]
+memory_mib = 256
+seal = true
+
+[program.dotnet]
+command = ["/bin/dotnet-app"]
+profile = "native"
+file_locks = true                 # SQLite
+port = 3001
+health = "/healthz"
+db = true
+# Слежение за appsettings.json идёт через inotify, которого под native нет:
+# без этой строки ASP.NET Core не стартует. Файлы программы на сервере не
+# меняются, настройки приходят переменными и секретами.
+env = ["DB_PATH=/db/dotnet-notes.db", "DATA_DIR=/tmp", "DOTNET_hostBuilder__reloadConfigOnChange=false"]
+memory_mib = 256
+seal = true
