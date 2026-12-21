@@ -2,43 +2,215 @@
 
 # WS-OS
 
-WS-OS is a small x86-64 operating system for running web applications on a
-server. The kernel, drivers, network stack, storage and web gateway are written
-in Rust. Your programs (Bun, Node.js, Python, PHP, Ruby, Go or a static binary)
-run in ring 3 on a layer compatible with Linux system calls.
+WS-OS is an x86-64 operating system for running web applications on a server,
+built on the assumption that the applications on it will be attacked and some of
+them captured. The kernel, drivers, network stack, storage and web gateway are
+written in Rust. Your programs (Bun, Node.js, Python, PHP, Ruby, Go or a static
+binary) run in ring 3 on a layer compatible with Linux system calls.
 
-**The project is experimental.** Interfaces, behaviour and storage formats still
-change. Do not keep the only copy of your data on it.
+## Why it exists
+
+AI has made attacks cheap. Finding a bug, writing an exploit for it and trying
+it on thousands of servers now takes hours and costs almost nothing, while a
+fix still has to be written, reviewed, released and installed by people. Systems
+are broken faster than they are repaired, so a server has to stay safe in the
+interval when it already runs vulnerable code.
+
+A general-purpose server OS is not built for that interval. A captured web
+application usually gets a shell, a compiler, a package manager, the whole
+network, every file its user can write, and a place to hide that survives a
+reboot. Each of these turns one bug into a foothold.
+
+WS-OS starts from the opposite assumption: **every program will be captured
+sooner or later**. The system is designed so that a capture
+
+- is **hard**: there is little to attack, and the parts that face the network
+  run with the fewest rights;
+- is **unprofitable**: a captured program cannot be used for mining, proxying,
+  spam, scanning, payments or reaching other machines;
+- is **short-lived**: the attacker cannot change the code, hide or stay, and the
+  owner sees the attack, expels the program and restores its data.
+
+## Why a web server
+
+- **It is attacked first.** A public web service is reachable by anyone, all the
+  time, and automated scanners find it within minutes of its first answer. A new
+  vulnerability in a framework or a library is tried against it before a patch
+  exists.
+- **Its job is narrow and known in advance.** It accepts HTTP, reads and writes
+  its own data, talks to a database and calls a few external services. It has no
+  interactive users, no desktop, and no need to start arbitrary programs, compile
+  code or install packages at run time.
+- **So its rights can be written down.** Everything a web application is allowed
+  to do fits into a manifest, and everything else can be forbidden by default.
+  On a general-purpose system the same rules would break ordinary work; here they
+  cost nothing to the application.
+- **Its code ships as a whole.** A web application is deployed as a unit: code,
+  runtime, static files and settings. That makes it possible to sign the unit,
+  keep it read-only while it runs and replace it only by another signed unit.
+- **Specialization pays for security.** The gateway, TLS, response cache and
+  storage are built for this one task, which leaves room for isolation and checks
+  without losing speed against a general-purpose stack.
 
 ## Goals
+
+The four goals have equal weight.
 
 1. **Security.** A program cannot bring down the kernel or exceed its budgets;
    the kernel trusts neither clients nor programs.
 2. **Performance** no worse than Ubuntu with nginx on the same hardware.
-3. **Convenience.** Deploying and rolling back take one command, settings and
-   secrets change without a rebuild, logs and state are visible at once.
-4. **A captured program is of little use to an attacker.** It has no shell, no
-   other programs to start and no free access to the network, and it is easy to
-   isolate.
+   Security measures are made cheaper, not switched off for speed.
+3. **Convenience** no worse than familiar tools. Deploying and rolling back take
+   one command, settings and secrets change without a rebuild, logs and state
+   are visible at once.
+4. **A captured program is useless and inconvenient to an attacker.** It earns
+   nothing, leads nowhere, offers no place to stay or hide, is easy to expel,
+   and its data is easy to restore.
 
-## What works
+## Advantages
 
-- **One manifest per machine.** `wsos.toml` describes programs, their system
-  call profiles, memory, CPU and network budgets, ports, allowed outbound
-  addresses, jobs and schedules.
-- **Web gateway.** HTTP/1.1, and HTTP/2 to the client over TLS, with domains,
-  ACME certificates, static files, a response cache, per-address limits and
-  protection from overload. HTTP is parsed by a ring 3 process, not the kernel.
-- **Signed releases.** A release can replace the running one without a reboot. If
-  it does not answer or crashes on trial, the previous one comes back.
-- **Storage.** `/data`, `/db` and `/files` with checksums, atomic commits, export
-  and import; `/data` also has snapshots.
-- **Outbound gateway.** Alerts, logs, mail, payments and webhooks go through
-  `wsos-out`: the application sees neither addresses nor keys
-  ([details](docs/technical/EGRESS.md)).
-- **SSH console** with a fixed set of commands instead of a shell, JSON answers,
-  and proposals that a person confirms
-  ([details](docs/technical/CONSOLE.md)).
+- **The machine does only what was declared.** One manifest lists every program
+  and everything it may do. Anything else is refused by the kernel, recorded and
+  reported.
+- **Code does not change after deployment.** Releases are signed; their files are
+  read-only from the first instruction of every program. Persistence by writing
+  to code is not possible.
+- **No shell anywhere.** There is no `fork`, no `execve`, no interactive shell and
+  no package manager on the server. The SSH console has a fixed set of commands.
+- **Keys stay out of reach.** Payment, mail and webhook keys are held by a
+  separate outbound gateway; the application never sees them.
+- **Attacks are visible.** Forbidden actions are logged together with the HTTP
+  requests that were being served at that moment, and the journal is signed.
+- **Recovery is routine.** Quarantine, rollback of code and data, and restoring a
+  program's data from a snapshot are console commands.
+- **Deployment stays simple.** One command deploys, a failed release rolls itself
+  back, and the update happens without a reboot or dropped requests.
+
+## How it is different
+
+### Everything follows the manifest
+
+`wsos.toml` describes the whole machine: programs, their system call profiles,
+memory, CPU, file and network budgets, ports, domains, allowed outbound
+addresses, jobs and schedules. The kernel does not have a second, unwritten set
+of rules: what the manifest does not grant does not exist for the program.
+
+The manifest is part of the signed release. Before a release is written, the
+server prints how its rights differ from the running one, line by line, so a
+change of rights is never silent.
+
+### What is fixed after deployment
+
+| Part | After deployment |
+| --- | --- |
+| Program code, runtimes, libraries, the static site | Read-only for every program, including the one that owns them. Changes come only with a new signed release |
+| The manifest and the rights it grants | Fixed by the release. The console can narrow rights, never widen them |
+| The kernel | Its code and read-only data are checked while it runs. A new kernel arrives only inside a signed release |
+| The boot loader and the image kernel | Change only when a new image is written |
+| Program data in `/data` | Writable, but private to each program, within its byte and file quotas, with snapshots |
+
+### Separate procedures for every kind of change
+
+| Change | Procedure |
+| --- | --- |
+| Code, manifest, rights | A signed release: written to a spare slot, tried, confirmed or rolled back automatically. Old releases with known vulnerabilities cannot come back (`release_epoch`) |
+| Data format | A migration job with a volume snapshot taken before it; code and data roll back together |
+| Ordinary settings | `env set` from the console, applied on restart. Variables that load code or change trust (`LD_*`, `NODE_OPTIONS`, proxies, roots) are set only by the release |
+| Secrets | `secret set` over SSH; they never enter the image if the machine has a TPM |
+| Firewall lists | `allow` from the console. A change to SSH access is rolled back unless confirmed from a new session |
+| Outbound rules | `outbound` from the console can only remove a rule or return one from the manifest |
+| Release signing keys | Working, spare (offline) and code-only keys; revocation is recorded on the release disk |
+
+Each procedure is recorded in the signed journal.
+
+## Security mechanisms
+
+### Small attack surface
+
+- **HTTP is parsed in ring 3.** The web gateway, TLS termination and the SSH
+  protocol each run as separate processes with narrow profiles. The TLS
+  terminator has 62 system calls and no executable memory; each SSH connection
+  gets its own process with six calls and no files or network. The kernel parses
+  no client protocols except TCP/IP.
+- **Gateway limits.** Per-address limits, SYN cookies, overload protection and
+  address decisions (`bans`) apply before a request reaches a program.
+- **Programs are filtered by system call.** Each runtime has a profile built from
+  traces of real applications. A call outside the profile ends the process. Once
+  a program listens on its ports, `seal` narrows the profile further to the calls
+  it needs while running.
+- **No new processes.** `fork`, `execve`, `ptrace` and `io_uring` are in no
+  profile. Several processes are instances and jobs declared in the manifest.
+- **Memory protection.** W^X for programs, SMEP, SMAP and UMIP, a randomized
+  kernel address on every boot, and speculative-execution mitigations chosen per
+  CPU. On the measured servers they cost 1–3 % or less.
+
+### What a captured program gets
+
+| What an attacker wants | What stops it |
+| --- | --- |
+| Mining, long computations | A CPU budget shared by all instances, threads and generations of the program; a restart does not refill it. The kernel and system programs keep a reserve |
+| A proxy, scanner, botnet node | No outbound connections except the addresses in the manifest; DNS answers only names from those rules; limits on connections and bytes per program |
+| Spam, payments, paid APIs | Outbound HTTP only through `wsos-out`: named channels, recipients, amounts and rates fixed in signed rules. The application holds no keys |
+| Keys and other programs' data | Private `/data` and `/tmp` per program; code of other programs is invisible (`code`); secrets are delivered only to the program named in the manifest |
+| Persistence | Release files are read-only; with `noexec` a library written by the program will not load; `/tmp` is cleared on restart |
+| Hosting its own content | Limits on response size and rate; quarantine replaces the program's answers with a maintenance page |
+| Mass damage to data | Write quotas, snapshots and migration snapshots outside the program's control |
+| Taking down neighbours | Budgets for memory, kernel heap, threads, descriptors and disk; one program reaching its limit does not stop the others |
+
+### Detection
+
+- **Breaches.** Every forbidden action — a call outside the profile, a
+  connection outside `outbound`, a write to release files, a request for another
+  program's secret — is recorded together with the requests the instance was
+  serving at that moment (`breaches`), raises an alert and can block the address
+  that sent the request.
+- **Signed journal.** Boots, manifests, SSH logins and commands, restarts,
+  refusals and address decisions form a hash chain whose key moves forward every
+  64 records or 10 minutes. Records that have left the machine cannot be
+  rewritten afterwards. Visitor addresses are stored only as salted HMACs.
+- **Tripwires in the kernel.** Every CPU regularly compares its control
+  registers, IDT and GDT with a reference, and the kernel code and read-only data
+  are re-hashed every few seconds. A mismatch ends in a crash report and a
+  reboot.
+- **Scanners.** Knocks on closed ports, trap paths and foreign `Host` names are
+  counted daily (`scanners`).
+
+### Expelling and restoring
+
+- `quarantine NAME` kills the program at once, closes its HTTP, WebSocket and
+  outbound connections, keeps it from starting again across reboots and releases,
+  and leaves its data intact for investigation.
+- `noexec NAME` forbids running files the program wrote, from the console.
+- `release rollback --data` returns code and `/data` to the snapshot made before
+  a migration; per-program data comes back from volume snapshots.
+- A cloned or snapshot-restored machine notices it (ACPI VMGENID), reseeds its
+  random number generator, closes the network and reboots.
+
+### Secrets and keys
+
+- **Sealed in the TPM.** With TPM 2.0 the machine creates its own vault key and
+  seals it to the measured boot chain. Secrets are delivered over SSH after the
+  first boot and are not in the image; a copied disk or a replaced kernel does not
+  open them.
+- **Signed releases.** Ed25519 keys, optionally on a FIDO2 device that asks for a
+  touch per release. A code-only key for CI or an AI agent can change program
+  files but not rights, migrations or the kernel. A release can be bound to named
+  servers (`release_target`).
+- **The console has no shell.** Login is by key only. Each key has rights, an
+  expiry, allowed addresses and hourly rate limits. A key can only propose an
+  action it has no right to perform; another key confirms it. A stolen console
+  key cannot open new outbound addresses for a captured program.
+
+### What it does not protect against
+
+- A captured program can still misuse what its manifest allows: read its own
+  data and call its permitted channels within their limits.
+- An attacker who controls the kernel can switch off checks made by the kernel
+  itself. Against that WS-OS relies on outside measures: measured boot and TPM
+  sealing, an external journal with a heartbeat, restarting from read-only media.
+- Programs that share one machine share the CPU, and timing side channels
+  between them remain. Programs of owners who do not trust each other belong on
+  different machines.
 
 ## Where it runs
 
@@ -127,7 +299,9 @@ tools/wsos deploy HOST --manifest wsos.toml --app . --live --check https://examp
 
 `tools/wsos help` lists every command.
 [OPERATIONS.md](docs/technical/OPERATIONS.md) has a command for each everyday
-task. More manifests are in [`manifests/`](manifests).
+task, [CONSOLE.md](docs/technical/CONSOLE.md) describes the console and
+[EGRESS.md](docs/technical/EGRESS.md) the outbound gateway. More manifests are in
+[`manifests/`](manifests).
 
 ## Repository
 
