@@ -511,9 +511,7 @@ impl Queue {
             let signature = targets::signature(&key, &m.id, at, &m.body);
             headers.push(("webhook-signature".into(), signature));
         }
-        if let Some((name, value, _)) = core.auth(c)? {
-            headers.push((name, value));
-        }
+        headers.extend(core.headers(c)?);
         let headers: Vec<(&str, &str)> = headers
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_str()))
@@ -521,6 +519,7 @@ impl Queue {
         let limits = Limits {
             deadline: DEADLINE,
             public_only: self.targets.is_some(),
+            ..Limits::default()
         };
         let r =
             core.http
@@ -530,7 +529,7 @@ impl Queue {
     }
 
     fn finish(&self, core: &Core, job: &Job, result: Res<(u16, Option<u64>)>) {
-        let (c, _) = self.rules(core);
+        let (c, q) = self.rules(core);
         let to = if job.target.is_empty() {
             c.name.clone()
         } else {
@@ -554,7 +553,7 @@ impl Queue {
                 drop(t);
                 return self.delete(job.seq);
             }
-            Ok((status, _)) if is_final(status) => {
+            Ok((status, _)) if is_final(status) || q.finals.contains(&status) => {
                 t.remove(&job.target, job.seq);
                 t.refused += 1;
                 t.status = status;
@@ -867,6 +866,26 @@ mod tests {
             core.owner.warnings.lock().unwrap()[1],
             "mail: messages are dropped: 1 not delivered in time"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Коды из `final` не повторяются и не задерживают канал.
+    #[test]
+    fn codes_named_final_drop_the_message() {
+        let dir = scratch("final");
+        let (core, q) = open(&dir, "final = [\"403\"]");
+        let server = receiver(vec![403, 403, 403, 403, 401, 204]);
+        point(&dir, &format!("{}/x", server.url));
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            q.accept(&core, "", &message(Some(id), b"{}")).unwrap();
+        }
+        for _ in 0..6 {
+            assert!(q.step(&core));
+        }
+        assert_eq!(server.requests().len(), 6);
+        // Остался только «e»: 401 здесь не назван.
+        assert_eq!(q.lock().count, 1);
+        assert!(q.lock().peers[""].messages.values().all(|m| m.id == "e"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

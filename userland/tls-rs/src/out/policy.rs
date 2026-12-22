@@ -23,6 +23,7 @@ pub struct App {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum To {
+    /// После хоста бывают `{ИМЯ}` — места для секретов.
     Url(String),
     /// Адрес — секрет: читается при каждой отправке.
     Secret(String),
@@ -40,6 +41,10 @@ pub struct Auth {
 pub struct Channel {
     pub name: String,
     pub auth: Option<Auth>,
+    /// Постоянные заголовки; в значении бывают `{ИМЯ}` — места для секретов.
+    pub headers: Vec<(String, String)>,
+    /// Все секреты адреса и заголовков.
+    pub keys: Vec<String>,
     /// Какие заголовки программы идут получателю.
     pub forward: Vec<String>,
     pub kind: Kind,
@@ -72,6 +77,8 @@ pub enum Kind {
         rules: Vec<Rule>,
         per_minute: Option<u64>,
         per_day: u64,
+        /// Столько поставщик может молчать.
+        wait_s: u64,
     },
 }
 
@@ -87,6 +94,8 @@ pub struct Queue {
     pub max: usize,
     pub max_bytes: u64,
     pub keep_s: u64,
+    /// Коды, после которых повтор бесполезен, сверх обычных.
+    pub finals: Vec<u16>,
 }
 
 #[derive(Debug)]
@@ -323,7 +332,7 @@ impl<'a> Keys<'a> {
     }
 }
 
-/// Эти заголовки шлюз пишет сам.
+/// Эти заголовки шлюз пишет сам; `accept` и `user-agent` меняет `headers`.
 const OWN_HEADERS: [&str; 11] = [
     "host",
     "connection",
@@ -338,7 +347,7 @@ const OWN_HEADERS: [&str; 11] = [
     "webhook-signature",
 ];
 
-const COMMON: [&str; 5] = ["to", "overflow", "secret", "header", "forward"];
+const COMMON: [&str; 6] = ["to", "overflow", "secret", "header", "headers", "forward"];
 
 fn parse_channel(s: &Section) -> Result<Channel, String> {
     let any = Keys { section: s };
@@ -382,21 +391,29 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
         ("merge", Some(_)) => return Err(at("from is kernel, output or log")),
         ("queue", None) => Kind::Queue(parse_queue(s, to)?),
         ("refuse", None) => {
-            let k = keys(&["per_minute", "per_day"])?;
+            let k = keys(&["per_minute", "per_day", "wait"])?;
             Kind::Refuse {
                 to: address(to, &["https://", LOCAL]).ok_or_else(|| at(TO_KEYS))?,
                 rules: Vec::new(),
                 per_minute: k.count("per_minute", None)?,
                 // Нет предела — проверит `check_refuse`.
                 per_day: k.count("per_day", None)?.unwrap_or(0),
+                wait_s: Some(k.duration("wait", 30)?)
+                    .filter(|s| (1..=170).contains(s))
+                    .ok_or_else(|| at("wait is 1s..170s"))?,
             }
         }
         ("queue" | "refuse", Some(_)) => return Err(at("from is for overflow = \"merge\"")),
         _ => return Err(at("overflow is merge, queue or refuse")),
     };
     let auth = parse_auth(&any, &at)?;
-    // Секрет заголовка не уходит открытым текстом.
-    if auth.is_some()
+    let headers = parse_headers(any.list("headers")?, auth.as_ref()).map_err(|e| at(&e))?;
+    let mut keys: Vec<String> = auth.iter().map(|a| a.secret.clone()).collect();
+    for text in headers.iter().map(|(_, v)| v.as_str()).chain([to]) {
+        keys.extend(secrets_in(text).unwrap_or_default());
+    }
+    // Секрет не уходит открытым текстом.
+    if !keys.is_empty()
         && ["http://", "tcp://"]
             .iter()
             .any(|p| to.starts_with(p) && !to.starts_with(LOCAL))
@@ -404,7 +421,7 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
         return Err(at("secret is sent only over https://"));
     }
     let dynamic = matches!(&kind, Kind::Queue(q) if q.dynamic.is_some());
-    if auth.is_some() && dynamic {
+    if !keys.is_empty() && dynamic {
         return Err(at("secret would go to every address: use sign"));
     }
     let forward = any.list("forward")?;
@@ -416,6 +433,7 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
             || auth
                 .as_ref()
                 .is_some_and(|a| f.eq_ignore_ascii_case(&a.header))
+            || headers.iter().any(|(n, _)| f.eq_ignore_ascii_case(n))
             || OWN_HEADERS.contains(&f.to_ascii_lowercase().as_str())
     }) {
         return Err(at(&format!(
@@ -425,6 +443,8 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
     Ok(Channel {
         name: s.name.clone(),
         auth,
+        headers,
+        keys,
         forward: forward.to_vec(),
         kind,
     })
@@ -433,13 +453,60 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
 const LOCAL: &str = "http://127.0.0.1:";
 const TO_ALERTS: &str = "to is https://… or \"secret:NAME\"";
 const TO_LOGS: &str = "to is https://…, http://…, tcp://NAME:PORT or \"secret:NAME\"";
-const TO_KEYS: &str = "to is https://NAME[:PORT][/PATH] or \"secret:NAME\"";
+const TO_KEYS: &str =
+    "to is https://NAME[:PORT][/PATH], {SECRET} may stand in the path, or \"secret:NAME\"";
 
 fn address(to: &str, schemes: &[&str]) -> Option<To> {
     if let Some(name) = to.strip_prefix("secret:") {
         return is_secret(name).then(|| To::Secret(name.into()));
     }
-    is_url(to, schemes).then(|| To::Url(to.into()))
+    (is_url(to, schemes) && secrets_in(to).is_some()).then(|| To::Url(to.into()))
+}
+
+/// Имена секретов из `{ИМЯ}`; `None` — скобка без пары или без имени. В хосте
+/// скобок нет ([`is_url`]): куда уходит ключ, видно в правилах.
+fn secrets_in(text: &str) -> Option<Vec<String>> {
+    let mut parts = text.split('{');
+    let mut names = Vec::new();
+    if parts.next()?.contains('}') {
+        return None;
+    }
+    for part in parts {
+        let (name, rest) = part.split_once('}')?;
+        if !is_secret(name) || rest.contains('}') {
+            return None;
+        }
+        names.push(name.to_string());
+    }
+    Some(names)
+}
+
+/// `headers = ["ИМЯ: ЗНАЧЕНИЕ"]`.
+fn parse_headers(list: &[String], auth: Option<&Auth>) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for text in list {
+        let bad = || format!("headers: {text:?} is not NAME: VALUE, {{SECRET}} may stand in VALUE");
+        let (name, value) = text.split_once(':').ok_or_else(bad)?;
+        let (name, value) = (name.trim(), value.trim());
+        if !is_header_name(name)
+            || value.is_empty()
+            || value.chars().any(char::is_control)
+            || secrets_in(value).is_none()
+        {
+            return Err(bad());
+        }
+        let low = name.to_ascii_lowercase();
+        let own = OWN_HEADERS.contains(&low.as_str()) && low != "accept" && low != "user-agent";
+        if own
+            || low == "idempotency-key"
+            || auth.is_some_and(|a| a.header.eq_ignore_ascii_case(name))
+            || out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            return Err(format!("headers: {name} is set by the gateway or twice"));
+        }
+        out.push((name.into(), value.into()));
+    }
+    Ok(out)
 }
 
 /// Адрес с одной из схем, с именем хоста, без `имя@`, пробелов и `#`.
@@ -505,6 +572,7 @@ fn parse_queue(s: &Section, to: &str) -> Result<Queue, String> {
         "queue_max",
         "queue_mib",
         "keep",
+        "final",
     ]);
     let is_dynamic = to == "dynamic";
     if is_dynamic {
@@ -537,8 +605,20 @@ fn parse_queue(s: &Section, to: &str) -> Result<Queue, String> {
         Some(_) => None,
         None => Some(address(to, &["https://", LOCAL]).ok_or_else(|| at(TO_KEYS))?),
     };
+    let finals = k
+        .list("final")?
+        .iter()
+        .map(|c| {
+            // 408 и 429 — просьба повторить, 5xx — сбой получателя.
+            c.parse::<u16>()
+                .ok()
+                .filter(|c| (400..500).contains(c) && *c != 408 && *c != 429)
+                .ok_or_else(|| at("final is a list of codes \"400\"..\"499\", not 408 or 429"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Queue {
         to,
+        finals,
         dynamic,
         sign: sign.map(str::to_string),
         per_minute: k.count("per_minute", None)?,
@@ -563,6 +643,7 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
         rules,
         per_minute,
         per_day,
+        ..
     } = &c.kind
     else {
         return Ok(());
@@ -579,10 +660,13 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
         return at("with [allow.*] rules the limits are in the rules");
     }
     match to {
-        // Путь берётся из запроса программы.
-        To::Url(url) if url.matches('/').count() == 2 => Ok(()),
-        To::Url(_) => at("with [allow.*] rules to has no path"),
-        To::Secret(_) => at("with [allow.*] rules to is not a secret"),
+        // Путь запроса программы приписывается к этому.
+        To::Url(url) if !url.split('?').next().unwrap_or("").ends_with('/') => Ok(()),
+        To::Url(_) => at("with [allow.*] rules to does not end with /"),
+        // Правила пишут под известный хост: он должен быть в подписанном файле.
+        To::Secret(_) => {
+            at("with [allow.*] rules only a part of to is a secret: https://NAME/{SECRET}")
+        }
     }
 }
 
@@ -646,6 +730,24 @@ mod tests {
         assert!(!d.approve);
     }
 
+    /// Правила из руководства docs/EXTERNAL-APIS.md обязаны разбираться.
+    #[test]
+    fn the_examples_of_the_guide_are_valid() {
+        let doc = include_str!("../../../../docs/EXTERNAL-APIS.md").replace("\r\n", "\n");
+        let examples: Vec<&str> = doc
+            .split("```toml\n")
+            .skip(1)
+            .map(|t| t.split("```").next().unwrap())
+            .filter(|t| t.contains("[channel."))
+            .collect();
+        assert!(examples.len() >= 3, "{}", examples.len());
+        for text in examples {
+            let p = Policy::parse(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            assert!(p.needs_volume());
+            assert!(p.channels.iter().all(|c| !c.keys.is_empty()), "{text}");
+        }
+    }
+
     #[test]
     fn mistakes_are_errors() {
         let ok = "[app.shop]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\n";
@@ -675,6 +777,24 @@ mod tests {
             (refuse, "secret = \"k\"\nheader = \"Authorization\""),
             (hooks, "secret = \"k\""),
             (hooks, "approve = 1"),
+            (hooks, "headers = [\"X-Key: {k}\"]"),
+            (queue, "wait = \"60s\""),
+            (queue, "final = [\"429\"]"),
+            (queue, "final = [\"408\"]"),
+            (queue, "final = [\"500\"]"),
+            (queue, "final = [\"4xx\"]"),
+            (refuse, "final = [\"403\"]"),
+            (refuse, "wait = \"0s\""),
+            (refuse, "wait = \"3m\""),
+            (refuse, "headers = [\"X-Key\"]"),
+            (refuse, "headers = [\"X-Key:\"]"),
+            (refuse, "headers = [\"X-Key: {}\"]"),
+            (refuse, "headers = [\"X-Key: {k\"]"),
+            (refuse, "headers = [\"X-Key: k}\"]"),
+            (refuse, "headers = [\"Host: a\"]"),
+            (refuse, "headers = [\"X-A: 1\", \"x-a: 2\"]"),
+            (refuse, "headers = [\"X-A: 1\"]\nforward = [\"X-A\"]"),
+            (refuse, "headers = [\"Authorization: 1\"]\nsecret = \"k\""),
         ] {
             let text = format!("{base}{extra}\n");
             assert!(check(&text).is_err(), "{text}");
@@ -687,6 +807,13 @@ mod tests {
             "to = \"http://a.test/x\"\noverflow = \"merge\"\nsecret = \"k\"\n",
             "to = \"https://u@a.test/x\"\noverflow = \"queue\"\n",
             "to = \"https://\"\noverflow = \"queue\"\n",
+            // Ключ — не в хосте, не открытым текстом, с именем и парой скобок.
+            "to = \"https://{k}.a.test/x\"\noverflow = \"queue\"\n",
+            "to = \"https://a.test/{}\"\noverflow = \"queue\"\n",
+            "to = \"https://a.test/{k\"\noverflow = \"queue\"\n",
+            "to = \"https://a.test/k}\"\noverflow = \"queue\"\n",
+            "to = \"http://a.test/{k}\"\noverflow = \"merge\"\n",
+            "to = \"http://a.test/\"\noverflow = \"merge\"\nheaders = [\"X-Key: {k}\"]\n",
             "to = \"tcp://a.test:1\"\noverflow = \"merge\"\n",
             "to = \"dynamic\"\noverflow = \"queue\"\nnew_per_day = 1\ntotal = 1\nper_target_day = 1\n",
             "to = \"dynamic\"\noverflow = \"merge\"\n",

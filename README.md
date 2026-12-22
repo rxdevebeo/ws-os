@@ -302,6 +302,8 @@ tools/wsos deploy HOST --manifest wsos.toml --app . --live --check https://examp
 [OPERATIONS.md](docs/technical/OPERATIONS.md) has a command for each everyday
 task, [CONSOLE.md](docs/technical/CONSOLE.md) describes the console and
 [EGRESS.md](docs/technical/EGRESS.md) the outbound gateway.
+[EXTERNAL-APIS.md](docs/EXTERNAL-APIS.md) shows how to call Telegram, Discord and
+other services with a key.
 [JAVA-AND-DOTNET.md](docs/JAVA-AND-DOTNET.md) shows how to build and run Java and
 C# applications. More manifests are in [`manifests/`](manifests).
 

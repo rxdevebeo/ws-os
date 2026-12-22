@@ -68,7 +68,7 @@ impl Core {
     /// Адрес канала. Из секрета — с той же проверкой, что в правилах.
     pub fn address(&self, to: &To, schemes: &[&str]) -> Res<String> {
         match to {
-            To::Url(url) => Ok(url.clone()),
+            To::Url(url) => self.fill(url, true),
             To::Secret(name) => {
                 let url = self.secret(name)?;
                 if policy::is_url(&url, schemes) {
@@ -83,11 +83,47 @@ impl Core {
         }
     }
 
-    /// Заголовок с ключом и сам ключ.
-    pub fn auth(&self, c: &Channel) -> Res<Option<(String, String, String)>> {
-        let Some(a) = &c.auth else { return Ok(None) };
-        let key = self.secret(&a.secret)?;
-        Ok(Some((a.header.clone(), a.value.replace("{}", &key), key)))
+    /// Ставит секреты на места `{ИМЯ}`. В адресе (`encode`) — процентной
+    /// записью: ключ не добавит ни части пути, ни поля.
+    fn fill(&self, text: &str, encode: bool) -> Res<String> {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((before, tail)) = rest.split_once('{') {
+            let (name, after) = tail.split_once('}').ok_or("{ without }")?;
+            let key = self.secret(name)?;
+            if encode && key.bytes().all(|b| b == b'.') {
+                return Err(format!("secret {name}: not a key"));
+            }
+            out.push_str(before);
+            out.push_str(&if encode { percent(&key) } else { key });
+            rest = after;
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
+    /// Заголовки канала: ключ и постоянные.
+    pub fn headers(&self, c: &Channel) -> Res<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        if let Some(a) = &c.auth {
+            let key = self.secret(&a.secret)?;
+            out.push((a.header.clone(), a.value.replace("{}", &key)));
+        }
+        for (name, value) in &c.headers {
+            out.push((name.clone(), self.fill(value, false)?));
+        }
+        Ok(out)
+    }
+
+    /// Ключи канала во всех видах, в которых они уходят получателю.
+    pub fn keys(&self, c: &Channel) -> Res<Vec<String>> {
+        let mut out = Vec::new();
+        for name in &c.keys {
+            let key = self.secret(name)?;
+            out.push(percent(&key));
+            out.push(key);
+        }
+        Ok(out)
     }
 
     /// Имя не задано — машину называет её адрес из лога ядра.
@@ -115,6 +151,19 @@ impl Core {
     pub fn host(&self) -> String {
         self.host.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+}
+
+/// Процентная запись всего, что значит в адресе больше, чем буква.
+fn percent(key: &str) -> String {
+    let mut out = String::new();
+    for b in key.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~:@".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// Строка JSON в кавычках.

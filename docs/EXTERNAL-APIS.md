@@ -1,0 +1,209 @@
+# Calling external APIs: bots, messengers, services with a key
+
+An application on WS-OS calls Telegram, Discord, a mail service or any other
+HTTP API through `wsos-out`, a separate program on the same machine. The
+application sends a plain HTTP request to a local port. `wsos-out` checks it
+against your rules, adds the key and passes on the answer.
+
+The application never has the key. If it is captured, the attacker cannot take
+the token away, and can only do what the rules allow while the application is
+captured.
+
+All keys, limits and answers are described in
+[EGRESS.md](technical/EGRESS.md).
+
+## Setting it up
+
+In the manifest, only the gateway gets the secrets and the way out:
+
+```toml
+volume = true
+
+[program.bot]
+command = ["/bin/bun", "/app/bot.js"]
+profile = "bun"
+port = 3000
+outbound = ["127.0.0.1:7001"]        # the gateway only
+
+[program.out]
+command = ["/bin/wsos-out", "/app/out.toml"]
+profile = "bun"
+listen = ["7001"]
+memory_mib = 64
+secrets = ["telegram_token", "discord_token"]
+outbound = ["dns", "api.telegram.org:443", "discord.com:443"]
+```
+
+The rules are in `out.toml`, next to the application code. They are signed with
+the release, so the application cannot change them.
+
+## Where the service expects its key
+
+| The service wants | In the channel |
+| --- | --- |
+| `Authorization: Bearer KEY` | `secret = "NAME"` |
+| Another header or prefix | `secret = "NAME"` and `header = "Authorization: Bot {}"` |
+| Several headers with keys | `headers = ["X-Api-Key: {KEY_NAME}", "X-App-Key: {APP_NAME}"]` |
+| The key in the path | `to = "https://api.example.com/bot{NAME}"` |
+| The key in the query string | `to = "https://api.example.com/v1?key={NAME}"` |
+| The whole address is a secret (an incoming webhook) | `to = "secret:NAME"`, without `[allow.*]` rules |
+
+`{NAME}` is a name from `secrets` of the gateway. The host name is always
+visible in the rules: a secret cannot stand there. `headers` also sets headers
+without a key, such as an API version or a `User-Agent`.
+
+## Example: a Telegram bot
+
+Telegram expects the token in the path. The secret `telegram_token` is the token
+as BotFather gave it.
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["telegram"]
+
+[channel.telegram]
+to = "https://api.telegram.org/bot{telegram_token}"
+overflow = "refuse"                  # the application gets Telegram's answer
+wait = "60s"                         # for long polling
+
+[allow.updates]
+channel = "telegram"
+request = "GET /getUpdates"
+body = "query"
+fields = ["offset", "limit", "timeout", "allowed_updates"]
+
+[allow.send]
+channel = "telegram"
+request = "POST /sendMessage"
+body = "json"
+fields = ["chat_id", "text", "parse_mode", "reply_markup.inline_keyboard.text", "reply_markup.inline_keyboard.callback_data"]
+per_minute = 600
+per_day = 20000
+```
+
+```js
+await fetch("http://127.0.0.1:7001/telegram/sendMessage", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ chat_id, text: "Hello" }),
+});
+```
+
+- **Receiving messages.** With a webhook, Telegram calls your domain and the
+  gateway is needed only for replies. Call `setWebhook` once from your own
+  computer, with a `secret_token`, and check that value in the application. With
+  long polling, keep `timeout` of `getUpdates` below `wait` of the channel.
+- **A bot that writes only to you.** Add `values = ["chat_id=123456"]` to
+  `[allow.send]`: a captured application cannot write to anyone else.
+- **Downloading files.** Add a second channel with
+  `to = "https://api.telegram.org/file/bot{telegram_token}"` and a rule
+  `GET /*/*`. An answer is at most 4 MiB.
+
+## Example: a Discord bot
+
+Discord takes the token in a header with the prefix `Bot` and asks for its own
+form of `User-Agent`.
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["discord"]
+
+[channel.discord]
+to = "https://discord.com/api/v10"
+secret = "discord_token"
+header = "Authorization: Bot {}"
+headers = ["User-Agent: DiscordBot (https://example.com, 1.0)"]
+overflow = "refuse"
+
+[allow.message]
+channel = "discord"
+request = "POST /channels/*/messages"
+body = "json"
+fields = ["content", "embeds.title", "embeds.description", "allowed_mentions.parse"]
+per_minute = 120
+per_day = 10000
+```
+
+The application calls `POST http://127.0.0.1:7001/discord/channels/ID/messages`.
+
+This covers sending. To receive slash commands and button presses, give Discord
+an interactions endpoint URL on your domain. Events that come only through the
+Discord Gateway, such as ordinary chat messages, need an outgoing WebSocket,
+which `wsos-out` does not support yet.
+
+## Sending many messages
+
+With `overflow = "queue"` the application gets `202` at once, and the message
+waits on the volume until it is delivered:
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["news"]
+
+[channel.news]
+to = "https://api.telegram.org/bot{telegram_token}/sendMessage"
+overflow = "queue"
+per_minute = 1200
+final = ["403"]                      # the user blocked the bot: do not retry
+```
+
+The application posts the body to `http://127.0.0.1:7001/news`.
+
+- **`final`** names the codes after which a retry is useless for this service.
+  Without it, 403 is retried until `keep` runs out, and several such answers in
+  a row slow down the whole channel.
+- Delivery is at least once: after a broken connection a message may arrive
+  twice, unless the service recognizes `Idempotency-Key`.
+- The application does not see the service's answer. When it needs one, for
+  example a message id, use `refuse`.
+
+## Using a client library
+
+A library works if it lets you change the address of the API. Give it the
+address of the channel and any non-empty string instead of the token.
+
+For Telegram libraries, changing only the host is not enough: they add
+`/bot<token>/` to the path themselves, and the gateway already does that.
+Override the whole address:
+
+```js
+// grammY
+const bot = new Bot("unused", {
+  client: { buildUrl: (_root, _token, method) => `http://127.0.0.1:7001/telegram/${method}` },
+});
+```
+
+```python
+# aiogram
+TelegramAPIServer(
+    base="http://127.0.0.1:7001/telegram/{method}",
+    file="http://127.0.0.1:7001/telegram-files/{path}",
+)
+```
+
+Every method the library calls needs a rule, including the ones it calls at
+start, such as `getMe`. The rule must match how the library sends the request:
+many send `POST` with JSON even for `getUpdates`, and then the rule is
+`POST /getUpdates` with `body = "json"` and a `per_day`. A refusal is written to
+the log with its reason.
+
+## What does not work yet
+
+- **Outgoing WebSocket** and other long-lived connections.
+- **Streamed answers.** The gateway passes an answer on when it is complete: up
+  to 4 MiB, within 3 minutes.
+- **File uploads through `[allow.*]` rules** (`multipart/form-data`). A channel
+  without rules takes any body up to 256 KiB. Where the service accepts a link
+  to a file, send the link.
+- **Keys of your users.** A channel has the keys you set as secrets. A service
+  where every customer brings their own bot token is not covered.
+
+## What has been checked
+
+The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
+check, against a local server, keys in the path, the query string and headers,
+`final` and `wait`. Not checked: the real Telegram and Discord services, and the
+libraries named above.

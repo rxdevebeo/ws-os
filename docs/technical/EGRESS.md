@@ -131,9 +131,16 @@ Common channel keys:
 
 | Key | What it sets |
 | --- | --- |
-| `to` | `https://…`, `"secret:NAME"` (the address is in a secret, read on every delivery) or `"dynamic"` |
-| `secret`, `header` | The key and the header for it, `Authorization: Bearer {}` by default. Sent over HTTPS only |
+| `to` | `https://…`, `"secret:NAME"` (the address is in a secret, read on every delivery) or `"dynamic"`. In the path and the query string `{NAME}` stands for a secret: `https://api.example.com/bot{bot_token}` |
+| `secret`, `header` | The key and the header for it, `Authorization: Bearer {}` by default |
+| `headers` | Fixed headers: `["User-Agent: my-app/1", "X-Api-Key: {NAME}"]`, where `{NAME}` stands for a secret |
 | `forward` | Program headers passed to the recipient (`queue`, `refuse`) |
+
+Keys are sent over HTTPS only and are read on every request, so a new secret
+works at once. In an address a key is percent-encoded: it cannot add a path
+segment or a field. A secret cannot stand in the host name, so the rules show
+where each key goes. Examples for bots and other services are in
+[EXTERNAL-APIS.md](../EXTERNAL-APIS.md).
 
 ## Alerts and logs: `merge`
 
@@ -175,7 +182,8 @@ recipient.
 
 - Retries pause from 5 seconds to 5 minutes, or up to an hour by `Retry-After`,
   until `keep` (`"3d"` by default) runs out. Codes 400, 410, 413, 415 and 422
-  are final. The owner is warned about both expired and rejected messages.
+  are final; `final = ["403"]` adds more 4xx codes, except 408 and 429. The owner
+  is warned about both expired and rejected messages.
 - The queue is finite: `queue_max` (1000 messages) and `queue_mib` (16). When it
   is full, the answer is `503` with `Retry-After` and a warning, not a silent
   loss.
@@ -235,7 +243,13 @@ do no more than the rules allow, and only while it is captured.
 
 Without `[allow.*]` a channel is one address: `POST /refund`, and `per_day` is
 required. With `[allow.*]` rules the path comes from the request:
-`POST /pay/v1/charges` goes to `to` + `/v1/charges`.
+`POST /pay/v1/charges` goes to `to` + `/v1/charges`. `to` may have its own path
+and query string; it cannot be `"secret:NAME"` here, because the rules are
+written for a known host.
+
+`wait` (`"30s"` by default, up to `"170s"`) is how long the provider may stay
+silent, for long polling and slow operations. The whole request takes at most
+3 minutes.
 
 | `[allow.*]` key | What it sets |
 | --- | --- |

@@ -11,7 +11,7 @@ use super::quota::{Charge, Denied, Spend};
 use super::rules::{self, Ask, method_name};
 use super::targets;
 use super::{Core, json, unix};
-use crate::https;
+use crate::https::{self, Limits};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -382,6 +382,7 @@ fn forward(
         rules,
         per_minute,
         per_day,
+        wait_s,
     } = &c.kind
     else {
         return Err(Denied::new(503, "no channel"));
@@ -418,22 +419,22 @@ fn forward(
         say!("ERROR: {}: {e}", c.name);
         Denied::new(503, "the key of this channel is not set")
     };
-    let auth = core.auth(c).map_err(no_key)?;
-    let mut headers: Vec<(&str, &str)> = auth
+    let own = core.headers(c).map_err(no_key)?;
+    let mut headers: Vec<(&str, &str)> = own
         .iter()
-        .map(|(name, value, _)| (name.as_str(), value.as_str()))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     headers.extend(forwarded(c, r));
     let mut url = core
         .address(to, &["https://", "http://127.0.0.1:"])
         .map_err(no_key)?;
     if rule.is_some() {
-        url.push_str(rest);
+        url = join(&url, rest);
     }
+    let mut hidden = core.keys(c).map_err(no_key)?;
     // Адрес из секрета программа тоже не узнаёт.
-    let mut hidden: Vec<&str> = auth.iter().map(|(.., key)| key.as_str()).collect();
     if matches!(to, To::Secret(_)) {
-        hidden.push(&url);
+        hidden.push(url.clone());
     }
     let shown = match rule {
         Some(rule) => format!("{rule}: {}", r.shown()),
@@ -441,9 +442,13 @@ fn forward(
     };
     let body = kind.map(|kind| (kind, &r.body[..]));
     let method = method_name(r.method);
+    let limits = Limits {
+        silence: Duration::from_secs(*wait_s),
+        ..Limits::default()
+    };
     let answer = core
         .http
-        .request(method, &url, &headers, body)
+        .request_within(method, &url, &headers, body, limits)
         .map_err(|e| {
             // Ушёл ли запрос, неизвестно: повтор — с ключом идемпотентности.
             say!("{}: {shown}: {e}", c.name);
@@ -485,6 +490,18 @@ fn forward(
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(&answer.body));
     Ok(())
+}
+
+/// Путь и строка запроса программы — после пути и строки запроса канала.
+fn join(base: &str, rest: &str) -> String {
+    let Some((path, own)) = base.split_once('?') else {
+        return format!("{base}{rest}");
+    };
+    match rest.split_once('?') {
+        Some((more, query)) if !query.is_empty() => format!("{path}{more}?{own}&{query}"),
+        Some((more, _)) => format!("{path}{more}?{own}"),
+        None => format!("{path}{rest}?{own}"),
+    }
 }
 
 struct Incoming {
@@ -1000,6 +1017,138 @@ per_target_day = 5
         assert!(!first.contains("X-Hidden"), "{first}");
         assert!(seen[2].contains(&format!("Content-Type: {FORM}\r\n")));
         assert!(seen[2].ends_with("\r\n\r\nname=widget"), "{}", seen[2]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ключи в пути, в строке запроса и в заголовке; свой `User-Agent`.
+    #[test]
+    fn keys_stand_in_the_address_and_in_headers() {
+        let dir = scratch("keys");
+        let ok = || "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string();
+        let echo = |text: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            )
+        };
+        let server = upstream(vec![ok(), ok(), echo("a 12:Ab-c b"), echo("k%2F%261")]);
+        let policy = r#"
+[app.bot]
+listen = 7001
+channels = ["tg", "maps"]
+
+[channel.tg]
+to = "http://127.0.0.1:PORT/bot{tg}"
+headers = ["User-Agent: DiscordBot (https://example.com, 1)", "X-Key: Bot {odd}"]
+overflow = "refuse"
+
+[allow.updates]
+channel = "tg"
+request = "GET /getUpdates"
+body = "query"
+fields = ["offset"]
+
+[channel.maps]
+to = "http://127.0.0.1:PORT/v1?key={odd}"
+overflow = "refuse"
+
+[allow.find]
+channel = "maps"
+request = "GET /find"
+body = "query"
+fields = ["q"]
+"#;
+        let core = test_core(&dir, &policy.replace("PORT", &server.port.to_string()));
+        std::fs::write(dir.join("secrets/tg"), "12:Ab-c\n").unwrap();
+        let gate = Gate::new(core, &dir.display().to_string());
+        let get = |path: &str| {
+            ask(
+                &gate,
+                0,
+                &format!("GET {path} HTTP/1.1\r\nHost: out\r\n\r\n"),
+            )
+        };
+        let none = get("/tg/getUpdates?offset=5");
+        assert!(
+            none.contains("503") && none.contains("is not set"),
+            "{none}"
+        );
+        std::fs::write(dir.join("secrets/odd"), "k/&1").unwrap();
+        assert!(get("/tg/getUpdates?offset=5").ends_with("\r\n\r\nok"));
+        assert!(get("/maps/find?q=a").ends_with("\r\n\r\nok"));
+        for path in ["/tg/getUpdates", "/maps/find"] {
+            let leak = get(path);
+            assert!(leak.contains("the answer contains the key"), "{leak}");
+        }
+        let seen = server.requests();
+        assert!(
+            seen[0].starts_with("GET /bot12:Ab-c/getUpdates?offset=5 HTTP/1.1\r\n"),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[0].contains("X-Key: Bot k/&1\r\n"), "{}", seen[0]);
+        assert_eq!(seen[0].matches("User-Agent:").count(), 1);
+        assert!(seen[0].contains("User-Agent: DiscordBot (https://example.com, 1)\r\n"));
+        assert!(
+            seen[1].starts_with("GET /v1/find?key=k%2F%261&q=a HTTP/1.1\r\n"),
+            "{}",
+            seen[1]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn join_keeps_the_query_of_the_channel() {
+        for (base, rest, want) in [
+            ("https://a/b", "/c?x=1", "https://a/b/c?x=1"),
+            ("https://a/b?k=1", "/c", "https://a/b/c?k=1"),
+            ("https://a/b?k=1", "/c?", "https://a/b/c?k=1"),
+            ("https://a/b?k=1", "/c?x=1", "https://a/b/c?k=1&x=1"),
+        ] {
+            assert_eq!(join(base, rest), want);
+        }
+    }
+
+    /// `wait` — сколько поставщик может молчать.
+    #[test]
+    fn a_silent_provider_is_waited_for_as_long_as_the_channel_says() {
+        let dir = scratch("wait");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]);
+                std::thread::sleep(Duration::from_millis(2000));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        let rules = |name: &str, wait: &str| {
+            format!(
+                "[channel.{name}]\nto = \"http://127.0.0.1:{port}/x\"\noverflow = \"refuse\"\nper_day = 9\nwait = \"{wait}\"\n"
+            )
+        };
+        let policy = format!(
+            "[app.a]\nlisten = 7001\nchannels = [\"short\", \"long\"]\n{}{}",
+            rules("short", "1s"),
+            rules("long", "20s")
+        );
+        let gate = Gate::new(test_core(&dir, &policy), &dir.display().to_string());
+        let app = &gate.core.policy.apps[0];
+        let send = |path: &str| {
+            let (mut client, server) = pair();
+            client
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            client.write_all(post(path, JSON, "{}").as_bytes()).unwrap();
+            serve(&gate, app, server, &|| false);
+            let mut out = String::new();
+            client.read_to_string(&mut out).unwrap();
+            out
+        };
+        assert!(send("/short").starts_with("HTTP/1.1 502 -"));
+        assert!(send("/long").ends_with("\r\n\r\nok"));
+        thread.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

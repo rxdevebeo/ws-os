@@ -71,11 +71,11 @@ impl Sink {
         kind: &str,
         body: &[u8],
     ) -> Res<u16> {
-        let auth = core.auth(channel)?;
+        let headers = core.headers(channel)?;
         // Ключ не уходит открытым текстом.
-        let schemes: &[&str] = match (&channel.kind, &auth) {
-            (_, Some(_)) => &["https://", "http://127.0.0.1:"],
-            (Kind::Lines { .. }, None) => &["https://", "http://", "tcp://"],
+        let schemes: &[&str] = match (&channel.kind, channel.keys.is_empty()) {
+            (_, false) => &["https://", "http://127.0.0.1:"],
+            (Kind::Lines { .. }, true) => &["https://", "http://", "tcp://"],
             _ => &["https://", "http://"],
         };
         let url = core.address(to, schemes)?;
@@ -91,9 +91,9 @@ impl Sink {
             return Ok(200);
         }
         self.stream = None;
-        let headers: Vec<(&str, &str)> = auth
+        let headers: Vec<(&str, &str)> = headers
             .iter()
-            .map(|(name, value, _)| (name.as_str(), value.as_str()))
+            .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
         core.http
             .request("POST", &url, &headers, Some((kind, body)))

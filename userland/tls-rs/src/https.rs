@@ -44,10 +44,23 @@ const DEADLINE: Duration = Duration::from_secs(180);
 /// Пределы запроса.
 #[derive(Clone, Copy)]
 pub struct Limits {
+    /// Весь запрос.
     pub deadline: Duration,
+    /// Столько сервер может молчать.
+    pub silence: Duration,
     /// Только имя, которое указывает наружу: адрес выбрал не владелец, а
     /// пользователь приложения. Проверяется ответ DNS этого соединения.
     pub public_only: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            deadline: DEADLINE,
+            silence: Duration::from_secs(30),
+            public_only: false,
+        }
+    }
 }
 
 /// Адрес в интернете: не петля, не частная сеть, не метаданные облака.
@@ -74,6 +87,7 @@ fn public(host: &str, ip: Ipv4Addr) -> Res<Ipv4Addr> {
 struct Timed {
     tcp: TcpStream,
     until: Instant,
+    silence: Duration,
 }
 
 impl Timed {
@@ -82,7 +96,7 @@ impl Timed {
         if left.is_zero() {
             return Err(std::io::Error::new(ErrorKind::TimedOut, "deadline"));
         }
-        Ok(left.min(Duration::from_secs(30)))
+        Ok(left.min(self.silence))
     }
 }
 
@@ -165,11 +179,7 @@ impl Http {
         headers: &[(&str, &str)],
         body: Option<(&str, &[u8])>,
     ) -> Res<Resp> {
-        let limits = Limits {
-            deadline: DEADLINE,
-            public_only: false,
-        };
-        self.request_within(method, url, headers, body, limits)
+        self.request_within(method, url, headers, body, Limits::default())
     }
 
     /// [`Http::request`] в пределах `limits`.
@@ -226,6 +236,7 @@ impl Http {
         let tcp = Timed {
             tcp,
             until: Instant::now() + limits.deadline,
+            silence: limits.silence,
         };
         let mut s: Box<dyn Stream> = if tls {
             let name =
@@ -236,10 +247,14 @@ impl Http {
         } else {
             Box::new(tcp)
         };
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n",
-            self.agent
-        );
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+        // Свои `User-Agent` и `Accept` вызывающего заменяют обычные.
+        for (name, value) in [("User-Agent", self.agent), ("Accept", "*/*")] {
+            if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                req.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
         for (name, value) in headers {
             req.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -595,8 +610,8 @@ mod tests {
             assert!(public("name", ip.parse().unwrap()).is_ok(), "{ip}");
         }
         let limits = Limits {
-            deadline: DEADLINE,
             public_only: true,
+            ..Limits::default()
         };
         let error = http()
             .request_within("GET", "https://127.0.0.1/", &[], None, limits)
@@ -955,7 +970,7 @@ mod tests {
         let authority = listener.local_addr().unwrap();
         let url = format!("http://{authority}/items");
         let request = format!(
-            "POST /items HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: fixture\r\nAccept: */*\r\nConnection: close\r\nX-Fixture: local\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nnew"
+            "POST /items HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nUser-Agent: fixture\r\nAccept: */*\r\nX-Fixture: local\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nnew"
         );
         std::thread::scope(|scope| {
             scope.spawn(|| {

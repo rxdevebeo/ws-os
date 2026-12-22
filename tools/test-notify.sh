@@ -112,6 +112,7 @@ console() {
 app() { curl -s --max-time 60 "http://127.0.0.1:$((HOST_PORT + 2))$1"; }
 value() { console metrics | awk -v n="$1" '$1 == n { print $2 }'; }
 lost() { (($(value notify_lost_bytes) > 0)); }
+batched() { (($(value notify_batches) > 0)); }
 up() { [[ $(app /) == ok ]]; }
 
 boot first 'wsos-out: channels: alerts, logs, syslog'
@@ -137,7 +138,8 @@ PY
 grep -aq "$token" "$log" && fail "адрес вебхука в логе"
 wait_for 60 up || fail "программа не поднялась"
 (($(value notify_lost_bytes) == 0)) || fail "потеря на ровном месте"
-(($(value notify_batches) > 0)) || fail "ядро не знает об отправленном"
+# Шлюз сообщает ядру об отправленном на следующем тике, а не вместе с вебхуком.
+wait_for 30 batched || fail "ядро не знает об отправленном"
 echo "ok   падение программы — вебхуком по HTTPS, лог — сборщику ($(wc -l <"$mock/logs") записей)"
 
 # Дескрипторы (fds = 64): программа сама держит 52 открытых файла 20 с.
