@@ -11,6 +11,9 @@
 #   6. CMOS на час позади: после сверки ядро пишет время в RTC, и после
 #      перезагрузки (в том же QEMU) без серверов часы верны.
 # Порты серверов — в manifests/clock.toml.
+# Часы хоста должны идти ровно относительно счётчика процессора, по которому
+# считает время гость: в WSL они бывают медленнее на проценты и скачут. С
+# такими часами провал ничего не говорит о ядре, и итог — skip.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -37,8 +40,29 @@ cleanup() {
 }
 trap cleanup EXIT
 fail() {
+    if [[ -s $work/uneven ]]; then
+        echo "skip clock: часы хоста идут неровно ($(head -1 "$work/uneven")); не проверено: $*, лог: $log"
+        exit 0
+    fi
     echo "FAIL clock: $*, лог: $log" >&2
     exit 1
+}
+# Пишет в файл участки по 5 с, где CLOCK_MONOTONIC разошлись с
+# CLOCK_MONOTONIC_RAW больше чем на 10 мс (0,2 %; подстройка NTP — до 0,05 %).
+watch_host_clock() {
+    exec python3 -I - "$work/uneven" <<'EOT'
+import sys, time
+def gap():
+    return time.clock_gettime(time.CLOCK_MONOTONIC) - time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+last = gap()
+while True:
+    time.sleep(5)
+    now = gap()
+    if abs(now - last) > 0.010:
+        with open(sys.argv[1], "a") as out:
+            print(f"{(now - last) * 1000:+.0f} ms in 5 s", file=out)
+    last = now
+EOT
 }
 for key in host_ed25519 client; do ssh-keygen -q -t ed25519 -N '' -f "$keys/$key"; done
 cp "$keys/client.pub" "$keys/authorized_keys"
@@ -52,6 +76,12 @@ say() { # say СДВИГ СДВИГ СДВИГ — что отвечают се�
     for i in 1 2 3; do echo "${!i}" >"$work/ntp$i.new"; mv "$work/ntp$i.new" "$work/ntp$i"; done
 }
 say 0 0 0
+watch_host_clock &
+mocks+=($!)
+sleep 11
+if [[ -s $work/uneven ]]; then
+    fail "проверка не начата"
+fi
 for i in 1 2 3; do
     python3 -I tools/ntp-mock.py "1990$i" "$work/ntp$i" "$work/reference" >"$work/ntp$i.log" 2>&1 &
     mocks+=($!)
