@@ -834,6 +834,10 @@ impl BringUp {
             rx_cqr.head_doorbell,
         ];
         for (i, off) in doorbells.into_iter().enumerate() {
+            // Звонка головы у новых карт нет: смещение 0, и в него не пишут.
+            if off == 0 && i >= 2 {
+                continue;
+            }
             if u64::from(off) + 4 > self.regs_size {
                 return Err("ENA doorbell outside BAR0");
             }
