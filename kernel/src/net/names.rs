@@ -20,6 +20,10 @@ use wsos_manifest::dns::Question;
 
 /// Записей не больше: при переполнении уходит та, что кончается раньше.
 const MAX_ENTRIES: usize = 1024;
+/// Адресов у одного имени: сверх — уходит названный раньше всех. Иначе имя,
+/// чей DNS отвечает каждый раз новыми адресами, заняло бы таблицу, и остальные
+/// имена правил перестали бы открываться.
+const MAX_PER_NAME: usize = 128;
 /// Сколько ждать ответа на запрос, мкс.
 const QUERY_TTL_US: u64 = 30_000_000;
 /// Запросов без ответа на процесс и всего: сверх — уходит самый старый
@@ -165,13 +169,18 @@ pub fn observe(local_port: u16, from: IpAddr, port: u16, data: &[u8]) {
             e.seen_us = now;
             continue;
         }
-        if table.len() >= MAX_ENTRIES
-            && let Some(i) = table
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.until_us)
-                .map(|(i, _)| i)
-        {
+        let own = || {
+            let all = table.iter().enumerate();
+            all.filter(|(_, e)| e.name.eq_ignore_ascii_case(&name))
+        };
+        let out = if own().count() >= MAX_PER_NAME {
+            own().min_by_key(|(_, e)| (e.seen_us, e.until_us))
+        } else if table.len() >= MAX_ENTRIES {
+            table.iter().enumerate().min_by_key(|(_, e)| e.until_us)
+        } else {
+            None
+        };
+        if let Some(i) = out.map(|(i, _)| i) {
             table.swap_remove(i);
         }
         table.push(Entry {
@@ -411,6 +420,31 @@ mod tests {
         assert_eq!(TABLE.lock().len(), 1);
         assert!(resolves("api.example.com", a(40)));
         assert!(!resolves("api.example.com", addr));
+    }
+
+    /// Имя, которое на каждый запрос даёт новые адреса на сутки, не вытесняет
+    /// соседа с коротким TTL, а само открыто по последним.
+    #[test]
+    fn a_name_with_many_addresses_does_not_push_out_others() {
+        let _guard = setup();
+        crate::apps::set_outbound_names(&["api.example.com", "cdn.example.com"]);
+        asked(1, 53000, SERVER, 53, &query_bytes("api.example.com", 1));
+        observe(53000, SERVER, 53, &answer("api.example.com", 1, &[(60, vec![93, 184, 216, 34])]));
+        let rounds = MAX_ENTRIES as u32 / 8 + 8;
+        for i in 0..rounds {
+            crate::time::advance(1000);
+            let records: Vec<_> = (0..8)
+                .map(|n| (86_400, Ipv4Addr::from(0x5DB9_0000 + i * 8 + n).octets().to_vec()))
+                .collect();
+            asked(2, 53001, SERVER, 53, &query_bytes("cdn.example.com", 1));
+            observe(53001, SERVER, 53, &answer("cdn.example.com", 1, &records));
+        }
+        assert!(resolves("api.example.com", a(34)));
+        assert_eq!(TABLE.lock().len(), MAX_PER_NAME + 1);
+        let given = |i: u32| IpAddr::V4(Ipv4Addr::from(0x5DB9_0000 + i));
+        assert!(resolves("cdn.example.com", given(rounds * 8 - 1)));
+        assert!(resolves("cdn.example.com", given(rounds * 8 - MAX_PER_NAME as u32)));
+        assert!(!resolves("cdn.example.com", given(0)));
     }
 
     #[test]
