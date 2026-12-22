@@ -104,13 +104,19 @@ seal = true
 
 ## Running it
 
-Put the binary into the base directory, for example `base/bin/app`, and use the
-manifest above:
+Put the binary into the base directory, for example `base/bin/app`, and the
+other files of the release (configuration, static files) into the application
+directory, for example `app/`; it becomes `/app`. Keep the two apart: by default
+the application directory is the current one, and the binary would be copied
+into the release twice. With the manifest above:
 
 ```bash
 tools/wsos check "$PWD/wsos.toml"
-tools/wsos dev --manifest wsos.toml --base base
+tools/wsos dev --manifest wsos.toml --base base --app app
 ```
+
+The program answers at `http://127.0.0.1:11000/`: guest ports are shifted by
+8000. `tools/wsos deploy` takes the same `--base` and `--app`.
 
 `tools/wsos dev report` lists system calls the program made outside its
 profile. On a server each of them would end the process.
