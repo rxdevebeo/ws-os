@@ -199,10 +199,10 @@ pub fn msi_address() -> u32 {
         .unwrap_or_else(|| panic!("APIC ID {id} of CPU 0 does not fit an MSI address (no interrupt remapping)"))
 }
 
-/// Адрес MSI для ядра с номером `apic_id`; `None` — номер больше 255: поле
-/// назначения в адресе MSI — 8 бит (биты 19..12).
+/// Адрес MSI для ядра с номером `apic_id`; `None` — номер больше 254: поле
+/// назначения в адресе MSI — 8 бит (биты 19..12), а 255 в нём — все ядра.
 pub fn msi_address_for(apic_id: u32) -> Option<u32> {
-    (apic_id <= 0xFF).then_some(0xFEE0_0000 | ((apic_id & 0xFF) << 12))
+    (apic_id < BROADCAST).then_some(0xFEE0_0000 | ((apic_id & 0xFF) << 12))
 }
 
 /// Локальный APIC второстепенного ядра: включён, таймер остановлен (его
@@ -267,12 +267,26 @@ pub fn stop_others(targets: Option<&[u32]>) {
     time::spin_us(10_000);
 }
 
+/// Номер «все ядра» в 8-битном поле назначения. Номера от него и выше в
+/// режиме xAPIC недостижимы: от 256 поле взяло бы младшие 8 бит — чужое ядро.
+const BROADCAST: u32 = 0xFF;
+
+/// Достижимо ли прерыванием ядро с номером APIC `id`.
+pub fn reachable(id: u32) -> bool {
+    x2apic() || id < BROADCAST
+}
+
 fn icr_wait() {
     // У x2APIC нет бита доставки: запись в ICR не ждёт.
     if x2apic() {
         return;
     }
-    while read(reg::ICR_LOW) & ICR_PENDING != 0 {
+    // Доставка занимает микросекунды. Без предела неисправный APIC держал бы
+    // здесь ядро с выключенными прерываниями.
+    for _ in 0..1_000_000 {
+        if read(reg::ICR_LOW) & ICR_PENDING == 0 {
+            return;
+        }
         core::hint::spin_loop();
     }
 }
@@ -288,7 +302,7 @@ fn icr(dest: u32, low: u32) {
         unsafe { core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags)) };
         // SAFETY: см. выше.
         unsafe { Msr::new(X2APIC_ICR).write((u64::from(dest) << 32) | u64::from(low)) };
-    } else {
+    } else if dest < BROADCAST {
         // Прерывание между двумя записями могло бы отправить своё и оставить
         // в старшем слове чужое назначение.
         x86_64::instructions::interrupts::without_interrupts(|| {

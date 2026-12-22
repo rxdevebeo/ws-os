@@ -953,7 +953,16 @@ impl GveNic {
             return;
         }
         self.drain_tx();
-        if !self.failed && !self.rx_ready() && IRQ_PENDING.swap(false, Ordering::AcqRel) {
+        if self.failed {
+            return;
+        }
+        // The flag goes down before the rings are checked: a frame that an interrupt on another CPU
+        // stages after the check raises it again.
+        if IRQ_PENDING.swap(false, Ordering::AcqRel) {
+            if self.rx_ready() {
+                IRQ_PENDING.store(true, Ordering::Release);
+                return;
+            }
             // Preserve the programmed interval and let the device deliver any
             // notification that arrived while the interrupt was masked.
             for pair in &self.pairs {
@@ -1212,7 +1221,9 @@ impl GveNic {
         done: &mut VecDeque<usize>,
         staged: bool,
     ) -> Result<(), &'static str> {
-        loop {
+        // One turn of the ring at most: the rest waits for the next poll, and a device that never
+        // stops completing does not hold the CPU.
+        for _ in 0..=pair.tx_mask {
             let bytes = if staged {
                 #[cfg(feature = "gve-ap")]
                 {
@@ -1244,8 +1255,9 @@ impl GveNic {
             if usize::from(queue) != id {
                 return Err("unexpected TX completion queue ID");
             }
-            // A miss keeps ownership until a reinjection completion or a reset.
-            if kind == 1 {
+            // A miss keeps ownership until a reinjection completion or a reset; a descriptor
+            // completion (4) only tells how far the device has read the ring.
+            if matches!(kind, 1 | 4) {
                 continue;
             }
             if !matches!(kind, 2 | 3) {
@@ -1272,6 +1284,7 @@ impl GveNic {
                 pair.tx_retired = pair.tx_retired.wrapping_add(1);
             }
         }
+        Ok(())
     }
 
     pub fn tx_done_ready(&mut self) -> bool {

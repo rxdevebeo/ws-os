@@ -57,8 +57,9 @@ pub const MERGE: bool = match option_env!("WSOS_NET_MERGE") {
     Some(s) => crate::smp::parse_u64(s) != 0,
     None => true,
 };
-/// Наибольший склеенный кадр: пакет IP и заголовок Ethernet.
-const MERGED_FRAME: usize = ETH_HEADER + 65535;
+/// Наибольший склеенный кадр: заголовки Ethernet и IPv6 (длина в нём — без
+/// него самого) и 65535 байт.
+const MERGED_FRAME: usize = ETH_HEADER + 40 + 65535;
 /// Наибольший кадр для разрезания устройством (с заголовком Ethernet). Хост
 /// обрабатывает каждый кадр отдельно, поэтому с большими крупные ответы
 /// быстрее — но не с 64 КиБ: на Hetzner они почти вдвое медленнее.
@@ -152,6 +153,12 @@ impl State {
     /// Собирает кадр, начало которого — `first`, ещё из `parts - 1` буферов в
     /// `out`: длина кадра. Буферы возвращаются карте. `None` — кадр негодный.
     fn merge(&mut self, first: &[u8], parts: usize, out: &mut [u8]) -> Option<usize> {
+        // Кадр не занимает больше буферов, чем их в кольце: число назвало
+        // устройство, и цикл по нему держал бы CPU 0.
+        if parts > self.rx.len() {
+            self.nic.rx_incomplete();
+            return None;
+        }
         let mut at = first.len();
         let mut fits = at <= out.len();
         if fits {
@@ -552,7 +559,7 @@ fn tcp_frame(frame: &[u8]) -> Option<(usize, usize, IpAddress, IpAddress)> {
         };
         (14 + 40, at(8)?, at(24)?)
     } else {
-        if ip.len() < 20 || ip[0] >> 4 != 4 || ip[9] != 6 {
+        if ip.len() < 20 || ip[0] >> 4 != 4 || ip[0] & 0xf < 5 || ip[9] != 6 {
             return None;
         }
         let at = |at: usize| {
@@ -563,7 +570,18 @@ fn tcp_frame(frame: &[u8]) -> Option<(usize, usize, IpAddress, IpAddress)> {
         (14 + usize::from(ip[0] & 0xf) * 4, at(12)?, at(16)?)
     };
     let data = l4 + usize::from(*frame.get(l4 + 12)? >> 4) * 4;
-    (frame.len() >= l4 + 20 && data <= frame.len()).then_some((l4, data, src, dst))
+    (data >= l4 + 20 && data <= frame.len()).then_some((l4, data, src, dst))
+}
+
+/// Конец пакета IP в кадре: за ним — добивка Ethernet до 60 байт.
+fn packet_end(frame: &[u8]) -> usize {
+    let word = |at: usize| Some(usize::from(u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?])));
+    let end = match frame.get(12..14) {
+        Some([0x08, 0x00]) => word(16).map(|len| ETH_HEADER + len),
+        Some([0x86, 0xDD]) => word(18).map(|len| ETH_HEADER + 40 + len),
+        _ => None,
+    };
+    end.unwrap_or(frame.len()).min(frame.len())
 }
 
 /// Вывод карты о контрольной сумме принятого кадра: `true` — стеку не нужно
@@ -583,8 +601,9 @@ fn checksum_verdict(frame: &mut [u8], verdict: RxChecksum) -> bool {
         #[cfg(feature = "drv-virtio-net")]
         RxChecksum::Partial { start, offset } => {
             let tcp = offset == 16 && plain_tcp(frame) == Some(start);
-            if !tcp && start < frame.len() && start + offset + 2 <= frame.len() {
-                let sum = match !checksum::data(&frame[start..]) {
+            let end = packet_end(frame);
+            if !tcp && start + offset + 2 <= end {
+                let sum = match !checksum::data(&frame[start..end]) {
                     // 0 в UDP — «суммы нет».
                     0 => 0xffff,
                     sum => sum,

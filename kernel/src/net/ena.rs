@@ -50,6 +50,11 @@ const IO_DEPTH: u16 = match option_env!("WSOS_ENA_QUEUE") {
     Some(s) => crate::smp::parse_u64(s) as u16,
     None => 1024,
 };
+// Таблицы буферов — по глубине кольца, а номера буферов — до QUEUE_SIZE.
+const _: () = assert!(
+    IO_DEPTH.is_power_of_two() && IO_DEPTH as usize >= super::QUEUE_SIZE,
+    "WSOS_ENA_QUEUE must be a power of two, not less than WSOS_NET_QUEUE"
+);
 /// Желаемый MTU интерфейса (IP, без заголовка Ethernet). Внутри VPC EC2
 /// пропускает кадры до 9001 байта, а лимит карты — пакеты в секунду
 /// (`ena_pps_allowance_exceeded`): крупный кадр несёт вшестеро больше данных.
@@ -547,7 +552,11 @@ impl BringUp {
 
         // Сброс: бит в DEV_CTL, дождаться «идёт сброс», снять, дождаться конца.
         let reset_timeout = caps.reset_timeout_us.unwrap_or(1_000_000);
-        regs.write(regs::DEV_CTL, regs::reset(ResetReason::Normal));
+        // Остановленная карта сброса уже ждёт, и с настоящей причиной
+        // ([`EnaNic::stop`]): её видит AWS, затирать её нельзя.
+        if first || !regs.status().reset_in_progress() {
+            regs.write(regs::DEV_CTL, regs::reset(ResetReason::Normal));
+        }
         regs.wait_reset(true, reset_timeout).await?;
         regs.write(regs::DEV_CTL, 0);
         regs.wait_reset(false, reset_timeout).await?;
@@ -818,14 +827,19 @@ impl BringUp {
             )
             .await?
             .created_sq();
-        for off in [
+        let doorbells = [
             tx_sqr.doorbell,
             rx_sqr.doorbell,
             tx_cqr.head_doorbell,
             rx_cqr.head_doorbell,
-        ] {
+        ];
+        for (i, off) in doorbells.into_iter().enumerate() {
             if u64::from(off) + 4 > self.regs_size {
                 return Err("ENA doorbell outside BAR0");
+            }
+            // Запись в него меняла бы регистр управления или чужую очередь.
+            if (off as usize) < regs::END || doorbells[..i].contains(&off) {
+                return Err("ENA doorbell overlaps another register");
             }
             if off % 4 != 0 {
                 return Err("ENA doorbell is not aligned");
@@ -968,7 +982,17 @@ impl EnaNic {
             }
             core::hint::spin_loop();
         };
-        nic.live = Some(live?);
+        match live {
+            Ok(live) => nic.live = Some(live),
+            Err(e) => {
+                // Адреса колец карта уже могла получить: сброс и запрет DMA,
+                // раз драйвера у неё не будет.
+                nic.regs.write(regs::DEV_CTL, regs::reset(ResetReason::InitError));
+                let (_, command) = root.get_status_command(df);
+                root.set_command(df, command & !Command::BUS_MASTER);
+                return Err(e);
+            }
+        }
         (nic.mac, nic.mtu) = (up.mac, up.mtu);
         (nic.offload, nic.offload6, nic.segments6) = (up.offload, up.offload6, up.segments6);
         Ok(nic)
@@ -1096,7 +1120,12 @@ impl EnaNic {
         };
         let mut seen = false;
         let mut stop = None;
-        while let Some(event) = live.aenq.poll(&self.rings.aenq) {
+        // За раз — не больше кольца: устройство, которое пишет события без
+        // остановки, не должно занять CPU 0.
+        for _ in 0..ADMIN_DEPTH {
+            let Some(event) = live.aenq.poll(&self.rings.aenq) else {
+                break;
+            };
             seen = true;
             match event {
                 Event::KeepAlive { .. } => self.last_keep_alive = time::uptime_us(),
@@ -1349,7 +1378,8 @@ impl EnaNic {
         // Кадр в буфере — до дескриптора, который на него указывает.
         fence(Ordering::Release);
         // Кадр TCP без VLAN: IP с 14-го байта (`device::tcp_frame`).
-        let offload = offload.filter(|_| self.offload.0).and_then(|o| {
+        let wanted = offload.filter(|_| self.offload.0);
+        let offload = wanted.as_ref().and_then(|o| {
             Some(Offload {
                 l3_offset: 14,
                 l3_len: u8::try_from(o.l4.checked_sub(14)?).ok()?,
@@ -1360,6 +1390,11 @@ impl EnaNic {
                 v6: o.v6,
             })
         });
+        // В кадре — только сумма псевдозаголовка: без разгрузки он ушёл бы
+        // с неверной.
+        if wanted.is_some() && offload.is_none() {
+            return false;
+        }
         let frame = TxFrame {
             req_id: index as u16,
             addr: phys,

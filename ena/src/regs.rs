@@ -35,6 +35,9 @@ pub const AENQ_BASE_HI: usize = 0x3c;
 pub const AENQ_HEAD_DB: usize = 0x40;
 pub const DEV_CTL: usize = 0x54;
 pub const DEV_STS: usize = 0x58;
+/// Регистры управления — до этого смещения (последний, `RSS_IND_ENTRY_UPDATE`,
+/// — 0xe0); звонки очередей — дальше.
+pub const END: usize = 0x100;
 
 /// Значение `*_CAPS` очереди: глубина и размер записи в байтах.
 pub fn queue_caps(depth: u16, entry_size: u16) -> u32 {

@@ -190,6 +190,7 @@ impl<C: ConfigurationAccess> PciRoot<C> {
             configuration_access: &self.configuration_access,
             device_function,
             next_capability_offset: self.capabilities_offset(device_function),
+            left: MAX_CAPABILITIES,
         }
     }
 
@@ -219,6 +220,11 @@ impl<C: ConfigurationAccess> PciRoot<C> {
         device_function: DeviceFunction,
         bar_index: u8,
     ) -> Result<Option<BarInfo>, PciError> {
+        // WSOS: the index may come from a capability of the device; past the last BAR the probe
+        // below would write to other registers.
+        if bar_index >= 6 {
+            return Err(PciError::InvalidBarType);
+        }
         // Disable address decoding while sizing the BAR.
         let (_status, command_orig) = self.get_status_command(device_function);
         let command_disable_decode = command_orig & !(Command::IO_SPACE | Command::MEMORY_SPACE);
@@ -535,13 +541,19 @@ pub struct CapabilityIterator<'a, C: ConfigurationAccess> {
     configuration_access: &'a C,
     device_function: DeviceFunction,
     next_capability_offset: Option<u8>,
+    left: u8,
 }
+
+/// WSOS: as many capabilities as fit into the configuration space after its header. A device
+/// whose list is a loop must not hang the boot.
+const MAX_CAPABILITIES: u8 = 48;
 
 impl<C: ConfigurationAccess> Iterator for CapabilityIterator<'_, C> {
     type Item = CapabilityInfo;
 
     fn next(&mut self) -> Option<Self::Item> {
         let offset = self.next_capability_offset?;
+        self.left = self.left.checked_sub(1)?;
 
         // Read the first 4 bytes of the capability.
         let capability_header = self
@@ -718,6 +730,48 @@ impl From<u8> for HeaderType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device whose every register reads as a capability that points to itself.
+    struct LoopedCam;
+
+    impl ConfigurationAccess for LoopedCam {
+        fn read_word(&self, _: DeviceFunction, register_offset: u8) -> u32 {
+            match register_offset {
+                STATUS_COMMAND_OFFSET => 0x0010_0000,
+                _ => 0x0000_4040,
+            }
+        }
+
+        fn write_word(&mut self, _: DeviceFunction, register_offset: u8, _: u32) {
+            panic!("write to {register_offset:#x}");
+        }
+
+        unsafe fn unsafe_clone(&self) -> Self {
+            Self
+        }
+    }
+
+    /// WSOS: a list of capabilities that is a loop ends, and a BAR index from the device never
+    /// leads to a write past the BARs.
+    #[test]
+    fn hostile_configuration_space() {
+        let device_function = DeviceFunction {
+            bus: 0,
+            device: 1,
+            function: 2,
+        };
+        let mut root = PciRoot::new(LoopedCam);
+        assert_eq!(
+            root.capabilities(device_function).count(),
+            usize::from(MAX_CAPABILITIES)
+        );
+        for bar in [6, 60, u8::MAX] {
+            assert_eq!(
+                root.bar_info(device_function, bar),
+                Err(PciError::InvalidBarType)
+            );
+        }
+    }
 
     #[test]
     fn read_status_command() {

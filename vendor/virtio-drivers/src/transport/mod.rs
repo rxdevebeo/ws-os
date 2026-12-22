@@ -19,6 +19,10 @@ pub use some::SomeTransport;
 use thiserror::Error;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
+/// WSOS: how many times to read the status of a device that has not finished its reset. A read
+/// takes a microsecond or more, and a reset ends at once.
+const RESET_READS: u32 = 200_000;
+
 /// A VirtIO transport layer.
 pub trait Transport {
     /// Gets the device type.
@@ -79,8 +83,17 @@ pub trait Transport {
     fn begin_init<F: Flags<Bits = u64> + BitAnd<Output = F> + Debug>(
         &mut self,
         supported_features: F,
-    ) -> F {
+    ) -> Result<F> {
         self.set_status(DeviceStatus::empty());
+        // WSOS: the reset is over when the status reads as 0 (virtio 1.2, 4.1.4.3.2).
+        let mut left = RESET_READS;
+        while !self.get_status().is_empty() {
+            left -= 1;
+            if left == 0 {
+                return Err(crate::Error::NotReady);
+            }
+            core::hint::spin_loop();
+        }
         self.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER);
 
         let device_feature_bits = self.read_device_features();
@@ -105,9 +118,16 @@ pub trait Transport {
             DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FEATURES_OK,
         );
 
+        // WSOS: the device clears the bit when it does not accept the set (virtio 1.2, 3.1.1).
+        if !self.requires_legacy_layout() && !self.get_status().contains(DeviceStatus::FEATURES_OK)
+        {
+            self.set_status(DeviceStatus::FAILED);
+            return Err(crate::Error::Unsupported);
+        }
+
         self.set_guest_page_size(PAGE_SIZE as u32);
 
-        negotiated_features
+        Ok(negotiated_features)
     }
 
     /// Finishes initializing the device.

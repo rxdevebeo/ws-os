@@ -203,6 +203,7 @@ fn on_nmi(frame: &InterruptStackFrame, rbp: u64) {
     let _gs = crate::user::trap::KernelGs::enter();
     #[cfg(debug_assertions)]
     let _irq = IrqGuard(irq_enter(2));
+    crate::smp::bsp_halted();
     // Другие ядра не пишут в лог (блокировка): NMI им шлёт CPU 0 при
     // зависании, состояние он и выведет.
     // Другое ядро упало: отчёт о сбое пишет CPU 0 (`crash::save`).

@@ -33,6 +33,7 @@ use crate::memory;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use virtio_drivers::transport::pci::bus::DeviceFunction;
 
 /// Частота таймера ACPI PM, Гц.
 pub const PM_TIMER_HZ: u64 = 3_579_545;
@@ -421,15 +422,12 @@ pub fn reset() {
         }
         SPACE_PCI => {
             // Адрес: устройство (биты 32–47), функция (16–31), смещение (0–15) на шине 0.
-            let device = (gas.address >> 32) as u32 & 0x1F;
-            let function = (gas.address >> 16) as u32 & 0x7;
-            let offset = gas.address as u32 & 0xFF;
-            let addr = 0x8000_0000 | (device << 11) | (function << 8) | (offset & 0xFC);
-            // SAFETY: конфигурационное пространство PCI через порты 0xCF8/0xCFC.
-            unsafe {
-                crate::arch::outl(0xCF8, addr);
-                crate::arch::outb(0xCFC + (offset & 3) as u16, value);
-            }
+            let df = DeviceFunction {
+                bus: 0,
+                device: (gas.address >> 32) as u8 & 0x1F,
+                function: (gas.address >> 16) as u8 & 0x7,
+            };
+            crate::pci::write_byte(df, gas.address as u8, value);
         }
         _ => return,
     }

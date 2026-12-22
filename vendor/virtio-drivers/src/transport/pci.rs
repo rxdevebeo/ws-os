@@ -127,7 +127,8 @@ impl PciTransport {
             }
             let cap_len = capability.private_header as u8;
             let cfg_type = (capability.private_header >> 8) as u8;
-            if cap_len < 16 {
+            // WSOS: a capability past the end of the configuration space is not one.
+            if cap_len < 16 || usize::from(capability.offset) + usize::from(cap_len) > 256 {
                 continue;
             }
             let struct_info = VirtioCapabilityInfo {
@@ -430,7 +431,7 @@ fn get_bar_region<H: Hal, T, C: ConfigurationAccess>(
     if bar_address == 0 {
         return Err(VirtioPciError::BarNotAllocated(struct_info.bar));
     }
-    if u64::from(struct_info.offset + struct_info.length) > bar_size
+    if u64::from(struct_info.offset) + u64::from(struct_info.length) > bar_size
         || size_of::<T>() > struct_info.length as usize
     {
         return Err(VirtioPciError::BarOffsetOutOfRange);

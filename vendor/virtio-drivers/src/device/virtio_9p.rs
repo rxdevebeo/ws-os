@@ -24,7 +24,7 @@ pub struct VirtIO9p<H: Hal, T: Transport> {
 impl<H: Hal, T: Transport> VirtIO9p<H, T> {
     /// Create a new VirtIO 9p driver.
     pub fn new(mut transport: T) -> Result<Self> {
-        let features = transport.begin_init(SUPPORTED_FEATURES);
+        let features = transport.begin_init(SUPPORTED_FEATURES)?;
 
         let queue = VirtQueue::new(
             &mut transport,

@@ -62,7 +62,7 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         if merge && offload && transport.read_device_features() & merging.bits() == merging.bits() {
             wanted = wanted | merging | Features::GUEST_TSO4 | Features::GUEST_TSO6;
         }
-        let negotiated_features = transport.begin_init(wanted);
+        let negotiated_features = transport.begin_init(wanted)?;
         info!("negotiated_features {:?}", negotiated_features);
 
         // Read configuration space.
@@ -121,7 +121,7 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
     ///
     /// [`Self::is_reset`] must have returned `true` since [`Self::reset`].
     pub unsafe fn reinit(&mut self) -> Result {
-        if self.transport.begin_init(self.wanted) != self.negotiated {
+        if self.transport.begin_init(self.wanted)? != self.negotiated {
             return Err(Error::Unsupported);
         }
         // SAFETY: The caller promises that the device has been reset.

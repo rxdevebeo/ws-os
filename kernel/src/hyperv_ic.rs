@@ -8,7 +8,7 @@ use crate::vmbus::{self, Channel};
 use alloc::vec;
 use wsos_hyperv::class;
 use wsos_hyperv::ic::{self, Event, Service};
-use wsos_hyperv::ring::{Kind, Received};
+use wsos_hyperv::ring::{Kind, ReceiveError, Received};
 
 /// Страниц в кольце канала: сообщение выключения — около 2 КиБ.
 const RING_FRAMES: u64 = 4;
@@ -49,6 +49,12 @@ async fn serve(mut channel: Channel, service: Service) {
             let packet = match channel.receive(&mut buffer) {
                 Ok(Some(packet)) => packet,
                 Ok(None) => break,
+                // Пакет остался в кольце: с большим буфером он заберётся.
+                Err(ReceiveError::Buffer(len)) => {
+                    log!("hyperv", "{name}: a packet of {len} bytes");
+                    buffer.resize(len, 0);
+                    continue;
+                }
                 Err(e) => {
                     log!("hyperv", "{name}: ERROR: incoming ring: {e:?}");
                     return;

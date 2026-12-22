@@ -1,7 +1,7 @@
 //! Доступ к конфигурационному пространству PCI через порты 0xCF8/0xCFC.
 
-use crate::arch::{inl, outl};
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::arch::{inl, outb, outl};
+use crate::sync::IrqMutex;
 use virtio_drivers::transport::pci::bus::{ConfigurationAccess, DeviceFunction};
 
 const CONFIG_ADDRESS: u16 = 0xCF8;
@@ -9,6 +9,35 @@ const CONFIG_DATA: u16 = 0xCFC;
 
 /// Механизм доступа №1 из спецификации PCI. Состояния нет: адрес задаётся при каждом обращении.
 pub struct PortCam;
+
+/// Адрес и данные — два обращения к портам: между ними другое ядро или
+/// прерывание не должны задать свой адрес.
+static PORTS: IrqMutex<()> = IrqMutex::new("pci ports", ());
+
+/// `f` — один на всю машину. Сбой ядра мог прервать владельца замка, а сброс
+/// машины и запись отчёта тоже идут через PCI: обращение занимает
+/// микросекунды, и того, кто держит его дольше, уже не ждут.
+fn exclusive<R>(f: impl FnOnce() -> R) -> R {
+    let guard = (0..100_000).find_map(|_| {
+        let guard = PORTS.try_lock_fatal();
+        if guard.is_none() {
+            core::hint::spin_loop();
+        }
+        guard
+    });
+    let out = f();
+    drop(guard);
+    out
+}
+
+/// Пишет байт `value` в регистр `offset` функции `df`.
+pub fn write_byte(df: DeviceFunction, offset: u8, value: u8) {
+    // SAFETY: порты 0xCF8/0xCFC принадлежат хост-мосту PCI.
+    exclusive(|| unsafe {
+        outl(CONFIG_ADDRESS, PortCam::address(df, offset));
+        outb(CONFIG_DATA + u16::from(offset & 3), value);
+    });
+}
 
 impl PortCam {
     fn address(df: DeviceFunction, offset: u8) -> u32 {
@@ -23,18 +52,18 @@ impl PortCam {
 impl ConfigurationAccess for PortCam {
     fn read_word(&self, df: DeviceFunction, offset: u8) -> u32 {
         // SAFETY: порты 0xCF8/0xCFC принадлежат хост-мосту PCI.
-        unsafe {
+        exclusive(|| unsafe {
             outl(CONFIG_ADDRESS, Self::address(df, offset));
             inl(CONFIG_DATA)
-        }
+        })
     }
 
     fn write_word(&mut self, df: DeviceFunction, offset: u8, data: u32) {
         // SAFETY: см. read_word.
-        unsafe {
+        exclusive(|| unsafe {
             outl(CONFIG_ADDRESS, Self::address(df, offset));
             outl(CONFIG_DATA, data);
-        }
+        });
     }
 
     unsafe fn unsafe_clone(&self) -> Self {
@@ -58,13 +87,25 @@ const BRIDGE_BUSES: u8 = 0x18;
 /// несколько корневых мостов (на EC2 у m7i-flex ENA не на шине 0 и не за
 /// мостом с неё), а их номера знает только ACPI, которого ядро не читает.
 ///
-/// У машины Hyper-V второго поколения шины PCI нет вовсе, а обход всех номеров
-/// через порты идёт там около секунды: пустой итог запоминается.
+/// Обход — один за загрузку: номера и классы функций не меняются, а каждый
+/// идёт через порты десятки миллисекунд (у машины Hyper-V второго поколения,
+/// где шины PCI нет вовсе, — около секунды). Устройство, вставленное на ходу,
+/// ядро не подключает.
 pub fn devices() -> Vec<(DeviceFunction, DeviceFunctionInfo)> {
-    static NO_PCI: AtomicBool = AtomicBool::new(false);
-    if NO_PCI.load(Ordering::Relaxed) {
-        return Vec::new();
+    static FOUND: IrqMutex<Option<Vec<(DeviceFunction, DeviceFunctionInfo)>>> =
+        IrqMutex::new("pci devices", None);
+    // try_lock: список нужен и коду после сбоя ([`stop_dma`]).
+    if let Some(found) = FOUND.try_lock().and_then(|f| f.clone()) {
+        return found;
     }
+    let found = scan();
+    if let Some(mut f) = FOUND.try_lock() {
+        *f = Some(found.clone());
+    }
+    found
+}
+
+fn scan() -> Vec<(DeviceFunction, DeviceFunctionInfo)> {
     let root = PciRoot::new(PortCam);
     let mut out = Vec::new();
     // Обход в глубину от шины 0, затем все остальные шины по порядку.
@@ -84,7 +125,6 @@ pub fn devices() -> Vec<(DeviceFunction, DeviceFunctionInfo)> {
             out.push((df, info));
         }
     }
-    NO_PCI.store(out.is_empty(), Ordering::Relaxed);
     out.sort_by_key(|(df, _)| (df.bus, df.device, df.function));
     out
 }

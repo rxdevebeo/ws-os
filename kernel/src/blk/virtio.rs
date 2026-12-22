@@ -102,6 +102,10 @@ impl Ring {
         ring!(self, q => unsafe { q.reinit(transport) })
     }
 
+    fn leak_indirect_lists(&mut self) {
+        ring!(self, q => q.leak_indirect_lists())
+    }
+
     /// # Safety
     /// Как у [`VirtQueue::add`]: буферы живут до ответа.
     unsafe fn add<'a>(
@@ -159,6 +163,8 @@ struct Done {
     resp: Vec<u8>,
     /// Блоков данных в запросе.
     blocks: usize,
+    /// См. [`Inflight::frame`].
+    frame: Option<Frame>,
 }
 
 bitflags::bitflags! {
@@ -244,11 +250,12 @@ impl Queue {
             return false;
         }
         self.bus_master(true);
-        self.transport
+        let accepted = self
+            .transport
             .begin_init(RawFeatures::from_bits_retain(self.features));
         // SAFETY: сброс подтверждён выше: ни колец, ни буферов прежних
         // запросов устройство больше не трогает; `pending` пуст (`fail`).
-        match unsafe { self.queue.reinit(&mut self.transport) } {
+        match accepted.and_then(|_| unsafe { self.queue.reinit(&mut self.transport) }) {
             Ok(()) => self.queue.set_dev_notify(false),
             Err(e) => {
                 log!(
@@ -281,6 +288,7 @@ impl Queue {
         head: Vec<u8>,
         resp: Vec<u8>,
         data: Vec<(*mut u8, usize)>,
+        frame: Option<Frame>,
     ) -> Result<u64, Error> {
         if self.dead && !self.revive() {
             return Err(Error::Io);
@@ -297,6 +305,7 @@ impl Queue {
             data,
             since,
             retries: 0,
+            frame,
         };
         // SAFETY: буферы живут до ответа — обязательство вызывающего.
         unsafe { self.enqueue(scsi, &mut inf) }?;
@@ -327,8 +336,10 @@ impl Queue {
         }
         while let Some(token) = self.queue.peek_used() {
             let Some(i) = self.pending.iter().position(|f| f.token == token) else {
-                // Ответ на запрос, которого мы не ставили, — не бывает.
-                break;
+                // Ответ на запрос, которого мы не ставили: кольцу больше нельзя
+                // верить, а без сброса оно стояло бы на этом ответе.
+                self.fail("completed a request it was not given");
+                return;
             };
             let mut inf = self.pending.swap_remove(i);
             let queue = &mut self.queue;
@@ -363,20 +374,19 @@ impl Queue {
             .iter()
             .any(|f| now.saturating_sub(f.since) > TIMEOUT_US)
         {
-            self.fail();
+            self.fail("no response in 30 s");
         }
     }
 
-    /// Устройство не ответило в срок: сброс (по спецификации virtio после
+    /// Устройство не ответило в срок или ответило не на то: сброс (по спецификации virtio после
     /// записи 0 в статус устройство не обращается к памяти), все запросы в
     /// полёте — ошибка, новые не принимаются. Буферы после этого свободны:
     /// у устройства, которое сброс не подтвердило, отбирается DMA.
-    fn fail(&mut self) {
+    fn fail(&mut self, why: &str) {
         log!(
             "blk",
-            "ERROR: disk queue {}: no response in {} s, device reset; its disks are off, reinitialization in {} s",
+            "ERROR: disk queue {}: {why}, device reset; its disks are off, reinitialization in {} s",
             self.index,
-            TIMEOUT_US / 1_000_000,
             REVIVE_US / 1_000_000
         );
         crate::metrics::BLK_RESETS.inc();
@@ -420,12 +430,18 @@ impl Queue {
             core::ptr::write(&mut self.pending, Vec::new());
             core::ptr::write(&mut self.done, Vec::new());
         }
+        self.queue.leak_indirect_lists();
         if !self.reset(1_000_000) {
             return false;
         }
         self.bus_master(true);
-        self.transport
-            .begin_init(RawFeatures::from_bits_retain(self.features));
+        if self
+            .transport
+            .begin_init(RawFeatures::from_bits_retain(self.features))
+            .is_err()
+        {
+            return false;
+        }
         // SAFETY: сброс подтверждён, колец устройство больше не трогает.
         if unsafe { self.queue.reinit(&mut self.transport) }.is_err() {
             return false;
@@ -515,6 +531,9 @@ struct Inflight {
     since: u64,
     /// Сколько раз повторён после UNIT ATTENTION (SCSI).
     retries: u8,
+    /// Кадр с данными, если запрос им владеет: ожидание ответа можно бросить,
+    /// кадр освободится после него ([`VirtioDevice::raw`]).
+    frame: Option<Frame>,
 }
 
 /// Повторов команды SCSI после UNIT ATTENTION, не больше: событий о диске
@@ -585,6 +604,7 @@ impl Inflight {
             ok,
             resp: core::mem::take(&mut self.resp),
             blocks: self.data.len(),
+            frame: self.frame.take(),
         }
     }
 }
@@ -628,6 +648,9 @@ impl VirtioDevice {
         error: &mut Option<Error>,
     ) {
         self.reap(ids, error);
+        if self.skips(op) {
+            *next = items.len();
+        }
         while error.is_none() && *next < items.len() {
             match self.room() {
                 Ok(true) => {}
@@ -757,7 +780,7 @@ impl VirtioDevice {
         data: Vec<(*mut u8, usize)>,
     ) -> Result<u64, Error> {
         let scsi = self.scsi();
-        unsafe { self.queue.borrow_mut().submit(scsi, op, head, resp, data) }
+        unsafe { self.queue.borrow_mut().submit(scsi, op, head, resp, data, None) }
     }
 
     /// Забирает готовые ответы на запросы `tokens` (номера; уходят из
@@ -801,7 +824,7 @@ impl VirtioDevice {
 
     /// Один запрос с ожиданием опросом (загрузка, разметка).
     fn sync_request(&mut self, op: Op, block: u64, data: *mut u8, len: usize) -> Result<(), Error> {
-        if op == Op::Flush && matches!(self.proto, Proto::Blk { flush: false }) {
+        if self.skips(op) {
             return Ok(());
         }
         let (head, resp) = self.encode(op, block, 1);
@@ -882,8 +905,8 @@ impl VirtioDevice {
             } => {
                 let head = scsi::request(lun, &scsi::CAPACITY_CDB, cdb_size);
                 let resp = scsi::response(sense_size);
-                let mut frame = Frame::new().ok_or(Error::NoMemory)?;
-                self.raw(Op::Read, head, resp, &mut frame, 32).await?;
+                let frame = Frame::new().ok_or(Error::NoMemory)?;
+                let mut frame = self.raw(Op::Read, head, resp, frame, 32).await?;
                 let cap: &[u8; 32] = frame.bytes()[..32].try_into().unwrap();
                 match scsi::capacity(cap) {
                     Ok((now, blocks)) if now == sector => blocks,
@@ -896,32 +919,36 @@ impl VirtioDevice {
     }
 
     /// Команда с готовым заголовком и данными в кадре; ждёт ответа, уступая
-    /// процессор. Ожидание не бросать: устройство работает с кадром до
-    /// ответа. Вызывает только задача фиксаций, а она не прерывается.
+    /// процессор, и возвращает кадр. До ответа кадр принадлежит запросу: с ним
+    /// работает устройство, а ожидание могут бросить.
     async fn raw(
         &mut self,
         op: Op,
         head: Vec<u8>,
         resp: Vec<u8>,
-        frame: &mut Frame,
+        mut frame: Frame,
         len: usize,
-    ) -> Result<(), Error> {
+    ) -> Result<Frame, Error> {
         let scsi = self.scsi();
         while !self.room()? {
             self.queue.borrow_mut().collect(scsi);
             crate::timer::sleep_ms(1).await;
         }
-        // SAFETY: кадр живёт до ответа — см. выше.
-        let id = unsafe { self.submit(op, head, resp, vec![(frame.bytes().as_mut_ptr(), len)])? };
+        let data = vec![(frame.bytes().as_mut_ptr(), len)];
+        // SAFETY: кадр живёт до ответа: им владеет запрос.
+        let id = unsafe {
+            self.queue
+                .borrow_mut()
+                .submit(scsi, op, head, resp, data, Some(frame))?
+        };
         let spin = crate::time::uptime_us() + SPIN_US;
         loop {
             let done = self.queue.borrow_mut().take(scsi, id);
             if let Some(done) = done {
                 crate::user::yield_now().await;
-                return if done.ok && self.status_ok(&done.resp) {
-                    Ok(())
-                } else {
-                    Err(Error::Io)
+                return match done.frame {
+                    Some(frame) if done.ok && self.status_ok(&done.resp) => Ok(frame),
+                    _ => Err(Error::Io),
                 };
             }
             if crate::time::uptime_us() < spin {
@@ -985,7 +1012,7 @@ impl VirtioDevice {
                     )
                 }
             };
-            self.raw(Op::Discard, head, resp, &mut frame, len).await?;
+            frame = self.raw(Op::Discard, head, resp, frame, len).await?;
         }
         Ok(())
     }
@@ -1125,7 +1152,7 @@ impl VirtioDevice {
         // SAFETY: см. контракт.
         let queue = unsafe { &mut *self.queue.as_ptr() };
         // SAFETY: кадр живёт до ответа, а без ответа — до сброса машины.
-        let Ok(id) = (unsafe { queue.submit(scsi, op, head, resp, data) }) else {
+        let Ok(id) = (unsafe { queue.submit(scsi, op, head, resp, data, None) }) else {
             return false;
         };
         let until = crate::time::uptime_us() + SEIZED_US;
@@ -1223,7 +1250,10 @@ fn probe_blk(mut transport: PciTransport, df: DeviceFunction, at: &str) -> Optio
         | BlkFeatures::RO
         | BlkFeatures::FLUSH
         | BlkFeatures::DISCARD;
-    let features = transport.begin_init(asked);
+    let features = transport
+        .begin_init(asked)
+        .inspect_err(|e| log!("blk", "virtio-blk at {at}: {e}"))
+        .ok()?;
     // max_discard_sectors и max_discard_seg — есть только с этим флагом.
     let discard = if features.contains(BlkFeatures::DISCARD) {
         let field = |at| transport.read_config_space::<u32>(at).unwrap_or(0);

@@ -104,24 +104,9 @@ fn setup_notify(
     common_cfg: u64,
     index: usize,
 ) -> Result<(), &'static str> {
-    let cam = crate::pci::PortCam;
-    let cap = root
-        .capabilities(df)
-        .take(48)
-        .find(|cap| {
-            cap.id == PCI_CAP_ID_VENDOR
-                && (cap.private_header >> 8) as u8 == VIRTIO_PCI_CAP_NOTIFY_CFG
-        })
-        .ok_or("virtio-net notify capability not found")?;
-    let bar = cam.read_word(df, cap.offset + 4) as u8;
-    let offset = u64::from(cam.read_word(df, cap.offset + 8));
-    let multiplier = u64::from(cam.read_word(df, cap.offset + 16));
-    let (bar_address, _) = root
-        .bar_info(df, bar)
-        .ok()
-        .flatten()
-        .and_then(|info| info.memory_address_size())
-        .ok_or("virtio-net notify BAR is not a memory BAR")?;
+    let (cap, region, size) = config_region(root, df, VIRTIO_PCI_CAP_NOTIFY_CFG)
+        .ok_or("virtio-net notify registers not found")?;
+    let multiplier = u64::from(crate::pci::PortCam.read_word(df, cap + 16));
     let common = common_cfg as *mut u8;
     for queue in 0..NET_QUEUES {
         // SAFETY: common_cfg — отображение virtio_pci_common_cfg (размер COMMON_CFG_SIZE).
@@ -129,7 +114,11 @@ fn setup_notify(
             (common.add(trace::QUEUE_SELECT) as *mut u16).write_volatile(queue);
             (common.add(trace::QUEUE_NOTIFY_OFF) as *const u16).read_volatile()
         };
-        let phys = bar_address + offset + u64::from(queue_off) * multiplier;
+        let at = u64::from(queue_off) * multiplier;
+        if at + 2 > size {
+            return Err("virtio-net notify register is outside its region");
+        }
+        let phys = region + at;
         let virt = crate::memory::map_mmio(phys, 2);
         notify::set_address(index, queue, virt);
         log!("net", "queue {queue}: notify register at {phys:#x}");
@@ -140,14 +129,31 @@ const PCI_CAP_ID_VENDOR: u8 = 0x09;
 
 /// Физический адрес `virtio_pci_common_cfg`: BAR и смещение из vendor capability.
 fn common_cfg_address(root: &mut PciRoot<crate::pci::PortCam>, df: DeviceFunction) -> Option<u64> {
+    let (_, address, size) = config_region(root, df, VIRTIO_PCI_CAP_COMMON_CFG)?;
+    (size >= trace::COMMON_CFG_SIZE).then_some(address)
+}
+
+/// Регистры вида `kind` (VIRTIO_PCI_CAP_*): смещение vendor capability,
+/// физический адрес и размер. Числа — со слов устройства: область за концом
+/// BAR или конфигурационного пространства — не область.
+fn config_region(
+    root: &mut PciRoot<crate::pci::PortCam>,
+    df: DeviceFunction,
+    kind: u8,
+) -> Option<(u8, u64, u64)> {
+    /// Capability области уведомлений; остальные — на 4 байта короче.
+    const LONGEST: usize = 20;
     let cam = crate::pci::PortCam;
     let cap = root.capabilities(df).find(|cap| {
-        cap.id == PCI_CAP_ID_VENDOR && (cap.private_header >> 8) as u8 == VIRTIO_PCI_CAP_COMMON_CFG
+        cap.id == PCI_CAP_ID_VENDOR
+            && (cap.private_header >> 8) as u8 == kind
+            && usize::from(cap.offset) + LONGEST <= 256
     })?;
     let bar = cam.read_word(df, cap.offset + 4) as u8;
     let offset = u64::from(cam.read_word(df, cap.offset + 8));
-    let (address, _) = root.bar_info(df, bar).ok()??.memory_address_size()?;
-    Some(address + offset)
+    let size = u64::from(cam.read_word(df, cap.offset + 12));
+    let (address, bar_size) = root.bar_info(df, bar).ok()??.memory_address_size()?;
+    (address != 0 && offset + size <= bar_size).then_some((cap.offset, address + offset, size))
 }
 
 /// Заголовок virtio-net 1.0 (с `num_buffers`).

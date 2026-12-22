@@ -28,6 +28,10 @@ const TX_FIFO: usize = 16;
 /// Сколько раз ждать освобождения передатчика, прежде чем отбросить байты.
 /// Защищает от зависания, если UART в ВМ не подключён.
 const TX_SPIN_LIMIT: u32 = 100_000;
+/// Передатчик не освободился за [`TX_SPIN_LIMIT`]: дальше ждать его на каждом
+/// байте значило бы отдать мёртвому порту процессор. Байт пробуется без
+/// ожидания; порт ожил — всё как прежде.
+static STUCK: AtomicBool = AtomicBool::new(false);
 /// Кольцо записей: по нему же читает консоль и пишется файл на томе.
 pub const RING_SIZE: usize = 128 * 1024;
 /// Сколько записей могут ждать вывода в COM1, байт. Запись, которая не
@@ -90,12 +94,15 @@ fn put(byte: u8, fifo_free: &mut usize) {
     unsafe {
         if *fifo_free == 0 {
             let mut spins = 0;
+            let limit = if STUCK.load(Ordering::Relaxed) { 1 } else { TX_SPIN_LIMIT };
             while inb(COM1 + 5) & 0x20 == 0 {
                 spins += 1;
-                if spins == TX_SPIN_LIMIT {
+                if spins == limit {
+                    STUCK.store(true, Ordering::Relaxed);
                     return;
                 }
             }
+            STUCK.store(false, Ordering::Relaxed);
             *fifo_free = TX_FIFO;
         }
         outb(COM1, byte);
@@ -519,9 +526,13 @@ pub fn drain(budget_us: u64) -> bool {
     pending
 }
 
-/// Выводит весь буфер: перед завершением QEMU.
+/// Выводит весь буфер: перед завершением QEMU. Со сроком: вывод мог остаться
+/// за кодом, который уже не продолжится.
 pub fn flush() {
-    while drain(u64::MAX / 2) {}
+    /// Полный буфер на 115200 бод — около 6 с.
+    const LIMIT_US: u64 = 15_000_000;
+    let start = crate::time::uptime_us();
+    while drain(100_000) && crate::time::uptime_us() - start < LIMIT_US {}
 }
 
 /// Сколько [`flush_fatal`] выводит лог и сколько код сбоя ждёт его лок.

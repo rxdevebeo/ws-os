@@ -151,6 +151,13 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         })
     }
 
+    /// WSOS: forgets the indirect descriptor lists without freeing them. For a queue whose owner
+    /// was interrupted for good (a crash): a list may be half way through being added or freed.
+    #[cfg(feature = "alloc")]
+    pub fn leak_indirect_lists(&mut self) {
+        self.indirect_lists = [const { None }; SIZE];
+    }
+
     /// WSOS: makes the queue empty again after a device reset, in the same DMA
     /// memory, and registers it with the device. Outstanding buffers are
     /// forgotten (not unshared).
@@ -453,7 +460,10 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
             // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable,
             // readable instance of `UsedRing`.
-            let id = unsafe { (*self.used.as_ptr()).ring[last_used_slot as usize].id };
+            // WSOS: volatile, as in `pop_used`: the device writes this memory.
+            let id = unsafe {
+                (&raw const (*self.used.as_ptr()).ring[last_used_slot as usize].id).read_volatile()
+            };
             // WSOS: the id is 32 bits wide and comes from the device. One that does not fit must
             // not be truncated into a valid token: `u16::MAX` is never one.
             Some(u16::try_from(id).unwrap_or(u16::MAX))
@@ -595,8 +605,9 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable, readable
         // instance of `UsedRing`.
         unsafe {
-            index = (*self.used.as_ptr()).ring[last_used_slot as usize].id;
-            len = (*self.used.as_ptr()).ring[last_used_slot as usize].len;
+            let element = &raw const (*self.used.as_ptr()).ring[last_used_slot as usize];
+            index = (&raw const (*element).id).read_volatile();
+            len = (&raw const (*element).len).read_volatile();
         }
 
         // WSOS: compared in full width, see `peek_used`.

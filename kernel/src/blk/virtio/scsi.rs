@@ -169,7 +169,13 @@ fn lun_addr(target: u16, lun: u16) -> [u8; 8] {
 pub fn probe(mut transport: PciTransport, df: DeviceFunction, at: &str) -> Vec<Found> {
     let mut out = Vec::new();
     let asked = Features::VERSION_1 | Features::INDIRECT;
-    let features = transport.begin_init(asked);
+    let features = match transport.begin_init(asked) {
+        Ok(features) => features,
+        Err(e) => {
+            log!("blk", "virtio-scsi at {at}: {e}");
+            return out;
+        }
+    };
     let cfg = |t: &PciTransport, off: usize| t.read_config_space::<u32>(off).unwrap_or(0);
     let sense_size = (cfg(&transport, CFG_SENSE_SIZE) as usize).clamp(18, 96);
     let cdb_size = (cfg(&transport, CFG_CDB_SIZE) as usize).clamp(16, 32);

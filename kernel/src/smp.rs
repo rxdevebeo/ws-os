@@ -571,10 +571,42 @@ pub fn stop_others() {
     }
 }
 
-/// То же при сбое ядра: без кучи и замков — всем, кроме себя.
+/// То же при сбое ядра: без кучи и замков.
+///
+/// INIT — только прикладным ядрам. Загрузочное (CPU 0) после INIT не ждёт
+/// SIPI, а выполняет прошивку: она остановила бы упавшее ядро до его сброса,
+/// и машина загрузилась бы без аппаратного сброса, с работающими
+/// устройствами. Его останавливает NMI ([`bsp_halted`]).
 pub fn halt_others() {
-    if STARTED.load(Ordering::Relaxed) {
+    if !STARTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if cpu_now() == 0 {
         apic::stop_others(None);
+        return;
+    }
+    HALT_BSP.store(true, Ordering::Release);
+    nmi_bsp();
+    let (me, bsp) = (apic::id(), BSP_APIC.load(Ordering::Relaxed));
+    for cpu in &CPUS {
+        let id = cpu.apic_id.load(Ordering::Relaxed);
+        if cpu.online() && id != me && id != bsp {
+            apic::stop_others(Some(&[id]));
+        }
+    }
+}
+
+/// CPU 0 больше не нужен: машину сбрасывает упавшее ядро.
+static HALT_BSP: AtomicBool = AtomicBool::new(false);
+
+/// Из обработчика NMI: на CPU 0 после [`halt_others`] другого ядра не
+/// возвращается.
+pub fn bsp_halted() {
+    if HALT_BSP.load(Ordering::Acquire) && cpu_now() == 0 {
+        x86_64::instructions::interrupts::disable();
+        loop {
+            x86_64::instructions::hlt();
+        }
     }
 }
 
@@ -690,6 +722,14 @@ pub fn start() {
     // Ядра из MADT, кроме себя; не больше, чем приготовлено стеков.
     let me = apic::id();
     let targets: Option<alloc::vec::Vec<u32>> = crate::acpi::cpus().map(|ids| {
+        let (ids, far): (alloc::vec::Vec<u32>, _) = ids.into_iter().partition(|&id| apic::reachable(id));
+        if !far.is_empty() {
+            log!(
+                "smp",
+                "WARNING: {} CPUs have APIC IDs that need x2APIC, which this CPU lacks: not used",
+                far.len()
+            );
+        }
         ids.into_iter()
             .filter(|&id| id != me)
             .take(prepared)

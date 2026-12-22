@@ -16,6 +16,7 @@ cd "$(dirname "$0")/.."
 if [[ ${1:-} != inside ]]; then
     unshare -Urn true 2>/dev/null || { echo "skip net-csum: нет пространств имён пользователя"; exit 0; }
     [[ -w /dev/net/tun ]] || { echo "skip net-csum: нет /dev/net/tun"; exit 0; }
+    mkdir -p out
     cat >out/test-net-csum.toml <<'EOF'
 dhcp = true
 ipv6_address = "2001:db8:5::15/64"
