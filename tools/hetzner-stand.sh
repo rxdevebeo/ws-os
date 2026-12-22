@@ -75,6 +75,11 @@ up() {
     done
     [[ $(ids volumes | wc -w) == "${disks:-1}" ]] || die "диски не созданы"
     ip=$(address)
+    write_image
+}
+# Образ — на сервер $ip через rescue-систему; ждёт ответа приложения.
+write_image() {
+    local out
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
     out=$(tools/hetzner.sh probe "$ip")
     sed 's/^/    /' <<<"$out"

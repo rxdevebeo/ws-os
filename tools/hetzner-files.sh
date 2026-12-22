@@ -4,9 +4,17 @@
 # X-Accel-Redirect, тело шлёт входная точка WS-OS или nginx. Файлы — на Hetzner
 # Volume (сетевой диск), у Linux — ext4.
 #
-#   tools/hetzner-files.sh all    up, run и down (down — и при ошибке)
+#   tools/hetzner-files.sh all    up, swap и down (down — и при ошибке)
 #   tools/hetzner-files.sh up     серверы WS-OS, Linux и генератор, диски
-#   tools/hetzner-files.sh run    загрузка файлов и замеры, таблица
+#   tools/hetzner-files.sh swap   ROUNDS раз (4): замеры REPS раз (2), затем
+#                                 системы меняются машинами; сводная таблица.
+#                                 Два сервера одного типа расходятся до полутора
+#                                 раз: сравнивать надёжно только так
+#   tools/hetzner-files.sh run [СЕРВЕР_WSOS СЕРВЕР_LINUX]
+#                                 загрузка файлов и замеры, таблица
+#   tools/hetzner-files.sh write СЕРВЕР
+#                                 записать WS-OS из этой копии репозитория: A/B
+#                                 двух сборок на одном сервере
 #   tools/hetzner-files.sh down   удалить всё, что создал сценарий
 #
 # Замеры: файлы 1, 10 и 50 МиБ, которые помещаются в кэш (wrk, D секунд);
@@ -14,18 +22,20 @@
 # перезагрузки WS-OS; 1 МиБ рядом с 40 медленными клиентами (500 КиБ/с).
 #
 # Ресурсы помечены wsos=files; сценарий трогает только их. Платно: два CCX13,
-# генератор и три диска по 10 ГБ — около 0,15 € в час. Переменные — как у
-# tools/hetzner-recovery.sh, и GEN_TYPES, D (20), COLD (80).
+# генератор и шесть дисков по 10 ГБ — около 0,15 € в час. Переменные — как у
+# tools/hetzner-recovery.sh, и GEN_TYPES, D (20), COLD (80), OUT (каталог итогов).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PROFILE=${PROFILE:-release}
-stand=files app_js=filestore.js app_manifest=tools/bench/files.toml app_probe=/ disks=2
+stand=files app_js=filestore.js app_manifest=tools/bench/files.toml app_probe=/ disks=3
 TYPES=${TYPES:-"ccx13 ccx23"}
 source tools/hetzner-stand.sh
 GEN_TYPES=${GEN_TYPES:-"cx43 cpx42 cx33"}
 D=${D:-20}
 COLD=${COLD:-80}
-out=out/bench/files-$(date +%Y%m%d-%H%M)
+ROUNDS=${ROUNDS:-4}
+REPS=${REPS:-2}
+out=${OUT:-out/bench/files-$(date +%Y%m%d-%H%M)}
 
 host_ip() { hapi GET "/servers?label_selector=$label&name=$1" | field "d['servers'][0]['public_net']['ipv4']['ip']"; }
 on() {
@@ -58,19 +68,27 @@ ready() {
 
 stand_up() {
     up
-    local type server linux gen bun
+    local type server gen i
     type=$(hapi GET "/servers?label_selector=$label" | field "d['servers'][0]['server_type']['name']")
     ubuntu wsos-files-linux "$type"
     ubuntu wsos-files-gen $GEN_TYPES
     server=$(hapi GET "/servers?label_selector=$label&name=wsos-files-linux" | field "d['servers'][0]['id']")
-    for _ in $(seq 60); do
-        hapi POST /volumes "{\"name\":\"wsos-files-linux-$(date +%s)\",\"size\":10,\"server\":$server,\"automount\":false,\"labels\":{\"wsos\":\"files\"}}" >/dev/null 2>&1 && break
-        sleep 2
+    # Дисков поровну: на каждой машине побывают обе системы.
+    for ((i = 1; i <= disks; i++)); do
+        for _ in $(seq 60); do
+            hapi POST /volumes "{\"name\":\"wsos-files-linux-$(date +%s)-$i\",\"size\":10,\"server\":$server,\"automount\":false,\"labels\":{\"wsos\":\"files\"}}" >/dev/null 2>&1 && break
+            sleep 2
+        done
     done
-    linux=$(host_ip wsos-files-linux) gen=$(host_ip wsos-files-gen)
-    ready "$linux"
+    gen=$(host_ip wsos-files-gen)
     ready "$gen"
     on "$gen" "DEBIAN_FRONTEND=noninteractive apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y wrk >/dev/null"
+    setup_linux "$(host_ip wsos-files-linux)"
+}
+
+setup_linux() { # setup_linux АДРЕС — nginx и приложение на чистой Ubuntu
+    local linux=$1 bun bun_sum
+    ready "$linux"
     on "$linux" "DEBIAN_FRONTEND=noninteractive apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y nginx unzip >/dev/null"
     on "$linux" "cat >/root/filestore.js" <userland/js/filestore.js
     # Та же сборка под glibc и та же сумма, что в image.lock.
@@ -81,8 +99,14 @@ cd /root
 curl -fsSL -o bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v$1/bun-linux-x64.zip"
 echo "$2  bun.zip" | sha256sum -c --quiet
 unzip -q -j -o bun.zip bun-linux-x64/bun -d /usr/local/bin
-disk=$(ls /dev/disk/by-id/scsi-0HC_Volume_* | head -1)
-mkfs.ext4 -q "$disk"
+# Свой диск, а если его ещё нет — первый пустой: на остальных хранилища WS-OS.
+disk=$(blkid -t LABEL=files-bench -o device || true)
+for d in /dev/disk/by-id/scsi-0HC_Volume_*; do
+    [ -z "$disk" ] && cmp -s -n 8192 "$d" /dev/zero || continue
+    mkfs.ext4 -q -L files-bench "$d"
+    disk=$d
+done
+[ -n "$disk" ] || { echo "нет пустого диска" >&2; exit 1; }
 mkdir -p /files && mount "$disk" /files && chmod 755 /files
 cat >/etc/nginx/nginx.conf <<'CONF'
 user root;
@@ -114,6 +138,20 @@ sleep 2
 curl -sf localhost:3000/
 echo "linux: ядро $(uname -r), nginx $(nginx -v 2>&1 | cut -d/ -f2), $(nproc) ядер"
 EOF
+}
+
+# Сервер — снова с чистой Ubuntu; диски Volume не трогаются.
+rebuild_linux() { # rebuild_linux ИМЯ
+    local id addr
+    id=$(hapi GET "/servers?label_selector=$label&name=$1" | field "d['servers'][0]['id']")
+    addr=$(host_ip "$1")
+    hapi POST "/servers/$id/actions/rebuild" '{"image":"ubuntu-24.04"}' >/dev/null
+    sleep 20
+    for _ in $(seq 60); do
+        [[ $(on "$addr" 'lsb_release -is; systemctl is-system-running --wait' 2>/dev/null | head -1) == Ubuntu ]] && { setup_linux "$addr"; return; }
+        sleep 5
+    done
+    die "$1: Ubuntu не поднялась"
 }
 
 # Загрузка: файлы делает генератор, одинаковые для обеих машин.
@@ -170,8 +208,9 @@ idle() { # занятость процессора за 5 с посреди за
     fi
 }
 
-run() {
-    ip=$(host_ip wsos-files) linux=$(host_ip wsos-files-linux) gen=$(host_ip wsos-files-gen)
+run() { # run [СЕРВЕР_WSOS СЕРВЕР_LINUX]
+    local on_wsos=${1:-wsos-files} on_linux=${2:-wsos-files-linux}
+    ip=$(host_ip "$on_wsos") linux=$(host_ip "$on_linux") gen=$(host_ip wsos-files-gen)
     mkdir -p "$out"
     local t name r cpu row
     declare -A res
@@ -220,15 +259,65 @@ run() {
         echo "| 1 МиБ, 8 соединений рядом с 40 медленными: МиБ/с, p99 мс, ошибок | ${res[wsos.slow]} | ${res[linux.slow]} |"
         echo "| $COLD × 50 МиБ с диска, 8 сразу: МиБ/с, файлов | ${res[wsos.cold]} | ${res[linux.cold]} |"
     } | tee "$out/table.md"
+    # Для сводной таблицы swap: система, машина, замер, значения.
+    for t in "${!res[@]}"; do
+        [[ $t == wsos.* ]] && r=$on_wsos || r=$on_linux
+        echo "${t%%.*}|$r|${t#*.}|${res[$t]}"
+    done >"$out/rows.txt"
+}
+
+swap() {
+    local all=$out a=wsos-files b=wsos-files-linux i j pid
+    for ((i = 1; i <= ROUNDS; i++)); do
+        for ((j = 1; j <= REPS; j++)); do
+            out=$all/$i.$j
+            say "круг $i.$j: WS-OS на $a, Linux на $b"
+            run "$a" "$b"
+        done
+        ((i < ROUNDS)) || break
+        rebuild_linux "$a" &
+        pid=$!
+        ip=$(host_ip "$b")
+        write_image
+        wait "$pid" || die "$a: Linux не готов"
+        read -r a b <<<"$b $a"
+    done
+    summary "$all" | tee "$all/table.md"
+}
+summary() { # summary КАТАЛОГ — все прогоны по машинам и отношение средних
+    python3 -I - "$1"/*/rows.txt <<'EOF'
+import collections, sys
+rows = collections.defaultdict(lambda: collections.defaultdict(list))
+for path in sys.argv[1:]:
+    for line in open(path):
+        system, host, name, values = line.rstrip("\n").split("|")
+        rows[name.split(":")[0]][host, system].append(values.split())
+print("| Замер, МиБ/с | машина | WS-OS | nginx | WS-OS / nginx | p99, мс (W / n) |")
+print("| --- | --- | --- | --- | ---: | --- |")
+mean = lambda v: sum(v) / len(v)
+for name, by in sorted(rows.items()):
+    for host in sorted({h for h, _ in by}):
+        w, n = by[host, "wsos"], by[host, "linux"]
+        speed = [[float(x[0]) for x in s if x] for s in (w, n)]
+        if not all(speed):
+            continue
+        p99 = [" ".join(x[1] for x in s if len(x) > 2) for s in (w, n)]
+        print(f"| {name} | {host} | {'; '.join(x[0] for x in w)} | {'; '.join(x[0] for x in n)} "
+              f"| {mean(speed[0]) / mean(speed[1]):.2f} | {p99[0]} / {p99[1]} |")
+EOF
 }
 
 case ${1:-} in
 up) stand_up ;;
-run | down) "$1" ;;
+run | swap | down) "$@" ;;
+write)
+    ip=$(host_ip "$2")
+    write_image
+    ;;
 all)
     trap down EXIT
     stand_up
-    run
+    swap
     ;;
-*) sed -n '2,22p' "$0"; exit 2 ;;
+*) sed -n '2,30p' "$0"; exit 2 ;;
 esac
