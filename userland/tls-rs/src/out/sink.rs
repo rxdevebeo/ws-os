@@ -71,9 +71,9 @@ impl Sink {
         kind: &str,
         body: &[u8],
     ) -> Res<u16> {
-        let headers = core.headers(channel)?;
+        let headers = core.headers(channel)?.headers;
         // Ключ не уходит открытым текстом.
-        let schemes: &[&str] = match (&channel.kind, channel.keys.is_empty()) {
+        let schemes: &[&str] = match (&channel.kind, !channel.has_key()) {
             (_, false) => &["https://", "http://127.0.0.1:"],
             (Kind::Lines { .. }, true) => &["https://", "http://", "tcp://"],
             _ => &["https://", "http://"],
@@ -95,9 +95,13 @@ impl Sink {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
-        core.http
-            .request("POST", &url, &headers, Some((kind, body)))
-            .map(|r| r.status)
+        let r = core
+            .http
+            .request("POST", &url, &headers, Some((kind, body)))?;
+        if r.status == 401 {
+            core.unauthorized(channel);
+        }
+        Ok(r.status)
     }
 
     fn record(&mut self, result: Res<u16>, now: Instant) -> Sent {

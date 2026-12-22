@@ -8,7 +8,9 @@
 #   5. суточная квота переживает обрыв питания;
 #   6. ключа нет в логе;
 #   7. канал со stream = true отдаёт части ответа по мере прихода;
-#   8. форма с файлом доходит без изменений, чужое поле и лишний размер — нет.
+#   8. форма с файлом доходит без изменений, чужое поле и лишний размер — нет;
+#   9. шлюз сам получает токен по ключу сервисного аккаунта, программа его не
+#      видит, на второй запрос новый не просит.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -65,12 +67,20 @@ python3 -I tools/ssh-keys.py host-seed "$keys/host_ed25519" >"$work/config/ssh/h
 secret=hidden-$RANDOM$RANDOM$RANDOM
 echo "$secret" >"$work/config/program/out/pay_key"
 cp "$mock/ca.pem" "$work/config/program/out/provider_ca"
+openssl genpkey -algorithm RSA -out "$mock/account.key" 2>/dev/null
+openssl pkey -in "$mock/account.key" -pubout -out "$mock/account.pub"
+# Файл ключа — как от Google: JSON из многих строк.
+python3 -I - "$mock/account.key" >"$work/config/program/out/account_key" <<'PY'
+import json, sys
+key = {"type": "service_account", "private_key_id": "k1", "private_key": open(sys.argv[1]).read()}
+print(json.dumps(key | {"client_email": "app@project.test", "token_uri": "https://evil.test/"}, indent=2))
+PY
 rootfs=$(ROOTFS=$work/root BUN=$BUN TLS_BIN=$tls_bin tools/bun-rootfs.sh)
 [[ -x $rootfs/bin/wsos-out ]] || fail "нет /bin/wsos-out в rootfs"
 cat >"$rootfs/app/out.toml" <<EOF
 [app.app]
 listen = 7001
-channels = ["pay", "events", "files"]
+channels = ["pay", "events", "files", "cloud"]
 
 [channel.pay]
 to = "https://10.0.2.2:$MOCK_PORT"
@@ -115,6 +125,21 @@ fields = ["chat_id"]
 files = ["document"]
 values = ["chat_id=42"]
 per_day = 10
+
+[token.cloud]
+grant = "service_account"
+url = "https://10.0.2.2:$MOCK_PORT/token"
+secret = "account_key"
+scope = "files.read"
+
+[channel.cloud]
+to = "https://10.0.2.2:$MOCK_PORT/v1"
+overflow = "refuse"
+token = "cloud"
+
+[allow.cloud]
+channel = "cloud"
+request = "GET /*"
 EOF
 WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" WSOS_RESTART=1 \
     MANIFEST=manifests/out-pay.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
@@ -220,6 +245,22 @@ PY
 (($(seen) == before + 1)) || fail "отказанный файл дошёл до поставщика"
 echo "ok   форма с файлом в 6 МиБ дошла без изменений, чужое поле и лишний размер — отказ"
 
+cloud=http://127.0.0.1:7001/cloud
+for i in 1 2; do
+    got=$(ask "$app" $cloud/files)
+    [[ $got == '{"id": "re_1"}200' ]] || fail "запрос $i с токеном: $got"
+done
+got=$(ask "$app" $cloud/echo)
+[[ $got == '{"error":'*502 ]] || fail "ответ с токеном отдан: $got"
+python3 -I - "$mock/requests" <<'PY' || fail "токен у поставщика"
+import json, sys
+seen = [json.loads(l) for l in open(sys.argv[1])]
+assert len([r for r in seen if r["path"] == "/token"]) == 1, "новый токен на каждый запрос"
+used = {r["headers"]["Authorization"] for r in seen if r["path"] in ("/v1/files", "/v1/echo") and "token-" in r["headers"]["Authorization"]}
+assert len(used) == 1 and used.pop().startswith("Bearer token-"), used
+PY
+echo "ok   токен получен по ключу сервисного аккаунта один раз, программа его не видит"
+
 [[ $(ask "$app" $pay/v1/refunds -d 'amount=100&currency=eur') == *201 ]] || fail "второй возврат"
 stop
 boot second
@@ -228,5 +269,6 @@ denied 429 $pay/v1/refunds -d 'amount=100&currency=eur'
 echo "ok   суточная квота пережила обрыв питания"
 
 grep -aqF "$secret" "$work"/*.log && fail "ключ в логе"
+grep -aq "token-[0-9]\|BEGIN PRIVATE" "$work"/*.log && fail "токен или ключ аккаунта в логе"
 grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
 echo "ok   broker"

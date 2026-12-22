@@ -4,13 +4,34 @@
     out-mock.py АДРЕС:ПОРТ[,АДРЕС:ПОРТ…] OUTDIR
 
 HTTPS с ключом и сертификатом OUTDIR/server.pem. Каждый запрос — строка JSON
-в OUTDIR/requests, вместо тела больше 1 МиБ — sha256 файла из формы. /v1/echo возвращает заголовки запроса, как отладочный
-адрес. /v1/stream шлёт событие, через 3 секунды — второе. Пока есть файл OUTDIR/down — 503, и запрос пишется в OUTDIR/refused.
+в OUTDIR/requests, вместо тела больше 1 МиБ — sha256 файла
+из формы. /v1/echo возвращает заголовки запроса, как отладочный адрес.
+/v1/stream шлёт событие, через 3 секунды — второе. /token выдаёт токен по
+запросу, подписанному ключом OUTDIR/account.pub. Пока есть файл OUTDIR/down —
+503, и запрос пишется в OUTDIR/refused.
 """
-import hashlib, http.server, json, os, ssl, sys, threading, time
+import base64, hashlib, http.server, json, os, ssl, subprocess, sys, tempfile, threading, time, urllib.parse
 
 out = sys.argv[2]
 lock = threading.Lock()
+
+
+def token(body):
+    """Код и ответ сервера токенов (RFC 7523)."""
+    form = dict(urllib.parse.parse_qsl(body))
+    signed, _, signature = form["assertion"].rpartition(".")
+    decode = lambda t: base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(decode(signature))
+        f.flush()
+        check = ["openssl", "dgst", "-sha256", "-verify", f"{out}/account.pub", "-signature", f.name]
+        good = subprocess.run(check, input=signed.encode(), capture_output=True).returncode == 0
+    claims = json.loads(decode(signed.split(".")[1]))
+    # Часы гостя идут от RTC машины: запас в минуту.
+    good = good and abs(time.time() - claims["iat"]) < 60 and claims["aud"].endswith("/token")
+    if not good or claims["iss"] != "app@project.test" or claims["scope"] != "files.read":
+        return 400, {"error": "invalid_grant"}
+    return 200, {"access_token": f"token-{time.time_ns()}", "expires_in": 3600, "token_type": "Bearer"}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -36,8 +57,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if part == b"data: 1\n\n":
                     time.sleep(3)
             return
-        reply = json.dumps(seen["headers"] if self.path == "/v1/echo" else {"id": "re_1"}).encode()
-        self.send_response(503 if down else 201 if self.command == "POST" else 200)
+        code, reply = 201 if self.command == "POST" else 200, {"id": "re_1"}
+        if self.path == "/v1/echo":
+            reply = seen["headers"]
+        elif self.path == "/token":
+            code, reply = token(body)
+        reply = json.dumps(reply).encode()
+        self.send_response(503 if down else code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(reply)))
         self.end_headers()

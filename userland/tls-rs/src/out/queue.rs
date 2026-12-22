@@ -511,7 +511,7 @@ impl Queue {
             let signature = targets::signature(&key, &m.id, at, &m.body);
             headers.push(("webhook-signature".into(), signature));
         }
-        headers.extend(core.headers(c)?);
+        headers.extend(core.headers(c)?.headers);
         let headers: Vec<(&str, &str)> = headers
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_str()))
@@ -524,6 +524,9 @@ impl Queue {
         let r =
             core.http
                 .request_within("POST", &url, &headers, Some((&m.kind, &m.body)), limits)?;
+        if r.status == 401 {
+            core.unauthorized(c);
+        }
         let retry = r.header("retry-after").and_then(|v| v.trim().parse().ok());
         Ok((r.status, retry))
     }

@@ -190,7 +190,7 @@ fn segments(path: &str) -> Option<Vec<String>> {
                 && *p != "."
                 && *p != ".."
                 && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~@:*".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~@:*!".contains(&b))
         })
         .then(|| parts.into_iter().map(str::to_string).collect())
 }
@@ -809,6 +809,11 @@ max = ["limit=100"]
         let mut b = Bench::new();
         assert_eq!(
             b.ask(Method::Get, "/v1/payments/p_1", None, ""),
+            Ok("payment".into())
+        );
+        // Диапазон Google Sheets.
+        assert_eq!(
+            b.ask(Method::Get, "/v1/payments/Sheet1!A1:B2", None, ""),
             Ok("payment".into())
         );
         assert_eq!(

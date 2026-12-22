@@ -21,15 +21,17 @@ pub mod rules;
 pub mod server;
 pub mod sink;
 pub mod targets;
+pub mod token;
 
 use crate::https::{Http, Res};
 use owner::Owner;
-use policy::{Channel, Policy, To};
+use policy::{Channel, Key, Policy, To};
 use quota::Store;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use token::Tokens;
 
 /// Секунды Unix.
 pub fn unix() -> u64 {
@@ -42,6 +44,7 @@ pub fn unix() -> u64 {
 pub struct Core {
     pub policy: Policy,
     pub store: Store,
+    pub tokens: Tokens,
     pub http: Http,
     pub owner: Owner,
     /// Каталог секретов.
@@ -54,10 +57,22 @@ pub struct Core {
     pub warned: Mutex<HashMap<String, Instant>>,
 }
 
+/// Что канал добавляет к запросу.
+pub struct Own {
+    pub headers: Vec<(String, String)>,
+    /// Ключи во всех видах, в которых они уходят получателю.
+    pub keys: Vec<String>,
+}
+
 impl Core {
+    /// Секрет как есть: файл ключа бывает из многих строк.
+    pub fn raw_secret(&self, name: &str) -> Res<String> {
+        std::fs::read_to_string(format!("{}/{name}", self.secrets))
+            .map_err(|e| format!("secret {name}: {e}"))
+    }
+
     pub fn secret(&self, name: &str) -> Res<String> {
-        let path = format!("{}/{name}", self.secrets);
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("secret {name}: {e}"))?;
+        let text = self.raw_secret(name)?;
         let text = text.trim();
         if text.is_empty() || text.chars().any(char::is_control) {
             return Err(format!("secret {name}: one line expected"));
@@ -102,28 +117,27 @@ impl Core {
         Ok(out)
     }
 
-    /// Заголовки канала: ключ и постоянные.
-    pub fn headers(&self, c: &Channel) -> Res<Vec<(String, String)>> {
-        let mut out = Vec::new();
+    /// Заголовки канала — ключ и постоянные — и ключи, которых не должно быть
+    /// в ответе. Токен берётся один раз: ищут тот, который ушёл.
+    pub fn headers(&self, c: &Channel) -> Res<Own> {
+        let mut headers = Vec::new();
+        let mut keys = Vec::new();
+        for name in &c.keys {
+            keys.push(self.secret(name)?);
+        }
         if let Some(a) = &c.auth {
-            let key = self.secret(&a.secret)?;
-            out.push((a.header.clone(), a.value.replace("{}", &key)));
+            let key = match &a.key {
+                Key::Secret(name) => self.secret(name)?,
+                Key::Token(i) => self.token(*i)?,
+            };
+            headers.push((a.header.clone(), a.value.replace("{}", &key)));
+            keys.push(key);
         }
         for (name, value) in &c.headers {
-            out.push((name.clone(), self.fill(value, false)?));
+            headers.push((name.clone(), self.fill(value, false)?));
         }
-        Ok(out)
-    }
-
-    /// Ключи канала во всех видах, в которых они уходят получателю.
-    pub fn keys(&self, c: &Channel) -> Res<Vec<String>> {
-        let mut out = Vec::new();
-        for name in &c.keys {
-            let key = self.secret(name)?;
-            out.push(percent(&key));
-            out.push(key);
-        }
-        Ok(out)
+        let keys = keys.into_iter().flat_map(|k| [percent(&k), k]).collect();
+        Ok(Own { headers, keys })
     }
 
     /// Имя не задано — машину называет её адрес из лога ядра.
@@ -199,8 +213,10 @@ pub fn scratch(name: &str) -> std::path::PathBuf {
 pub fn test_core(dir: &std::path::Path, policy: &str) -> Core {
     let secrets = dir.join("secrets");
     std::fs::create_dir_all(&secrets).unwrap();
+    let policy = Policy::parse(policy).unwrap();
     Core {
-        policy: Policy::parse(policy).unwrap(),
+        tokens: Tokens::new(policy.tokens.len()),
+        policy,
         store: Store::open(dir.join("quotas").display().to_string()),
         http: Http::new("wsos-out-test", rustls::RootCertStore::empty()).unwrap(),
         owner: Owner::new(dir.join("run-out").display().to_string()),

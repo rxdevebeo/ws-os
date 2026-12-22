@@ -46,6 +46,7 @@ the release, so the application cannot change them.
 | Several headers with keys | `headers = ["X-Api-Key: {KEY_NAME}", "X-App-Key: {APP_NAME}"]` |
 | The key in the path | `to = "https://api.example.com/bot{NAME}"` |
 | The key in the query string | `to = "https://api.example.com/v1?key={NAME}"` |
+| A short-lived token (OAuth 2.0) | `token = "NAME"` and `[token.NAME]`, [see below](#example-a-service-with-oauth-20) |
 | The whole address is a secret (an incoming webhook) | `to = "secret:NAME"`, without `[allow.*]` rules |
 
 `{NAME}` is a name from `secrets` of the gateway. The host name is always
@@ -185,6 +186,66 @@ counted, so set a spending limit at the provider too.
 
 One application can have 32 requests in progress at once.
 
+## Example: a service with OAuth 2.0
+
+Google, Microsoft and many others want a token that works for about an hour.
+`wsos-out` gets it and renews it, and the application sends ordinary requests.
+
+Google, with a service account. The secret is the JSON key file as it was
+downloaded: `ssh HOST secret set out google_key < key.json`.
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["sheets"]
+
+[token.google]
+grant = "service_account"
+url = "https://oauth2.googleapis.com/token"
+secret = "google_key"
+scope = "https://www.googleapis.com/auth/spreadsheets.readonly"
+
+[channel.sheets]
+to = "https://sheets.googleapis.com/v4"
+token = "google"
+overflow = "refuse"
+
+[allow.read]
+channel = "sheets"
+request = "GET /spreadsheets/*/values/*"
+```
+
+Microsoft, with a client secret:
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["graph"]
+
+[token.microsoft]
+grant = "client_credentials"
+url = "https://login.microsoftonline.com/TENANT_ID/oauth2/v2.0/token"
+client_id = "CLIENT_ID"
+secret = "graph_secret"
+scope = "https://graph.microsoft.com/.default"
+
+[channel.graph]
+to = "https://graph.microsoft.com/v1.0"
+token = "microsoft"
+overflow = "refuse"
+
+[allow.users]
+channel = "graph"
+request = "GET /users/*"
+```
+
+- Add both hosts to `outbound` of the gateway: the one that issues tokens and
+  the API itself.
+- Other services may need `client_auth = "basic"` or an extra field, such as
+  `params = ["audience=https://api.example.com/"]`.
+- If the application gets `503`, the reason is in the log and in the answer to
+  `ssh HOST out`.
+
 ## Sending many messages
 
 With `overflow = "queue"` the application gets `202` at once, and the message
@@ -247,6 +308,8 @@ the log with its reason.
 - **Outgoing WebSocket** and other long-lived connections.
 - **Uploads over 64 MiB** and uploads in parts straight to storage such as S3.
   Where the service accepts a link to a file, send the link.
+- **OAuth on behalf of a user** (a sign-in page and a refresh token). Only
+  access of the application itself works.
 - **Keys of your users.** A channel has the keys you set as secrets. A service
   where every customer brings their own bot token is not covered.
 
@@ -254,5 +317,6 @@ the log with its reason.
 
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
-`final`, `wait`, `stream` and forms with files. Not checked: the real Telegram and Discord
-services, language model providers, and the libraries named above.
+`final`, `wait`, `stream`, forms with files and both ways to get a token. Not
+checked: the real services (Telegram, Discord, Google, Microsoft, language model
+providers) and the libraries named above.

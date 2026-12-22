@@ -20,6 +20,7 @@ use out::owner::Owner;
 use out::policy::{Kind, Policy};
 use out::server::{self, Gate};
 use out::sink::Sink;
+use out::token::Tokens;
 use out::{Core, quota::Store};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::{Arc, Mutex};
@@ -72,6 +73,7 @@ fn run() -> Res<()> {
     }
     let host = std::env::var("OUT_HOST").ok().filter(|h| !h.is_empty());
     let core = Core {
+        tokens: Tokens::new(policy.tokens.len()),
         policy,
         store: Store::open(format!("{state}/quotas")),
         http: Http::new("wsos-out", roots)?,
@@ -106,6 +108,15 @@ fn run() -> Res<()> {
     for (i, listener) in listeners {
         let gate = gate.clone();
         std::thread::spawn(move || server::accept(&gate, i, &listener));
+    }
+    if !gate.core.policy.tokens.is_empty() {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            loop {
+                gate.core.refresh_tokens();
+                std::thread::sleep(TICK);
+            }
+        });
     }
     for (i, q) in gate.queues.iter().enumerate() {
         let workers = if q.targets.is_some() {

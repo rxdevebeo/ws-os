@@ -91,6 +91,7 @@ impl Gate {
         if let Some(e) = &self.core.store.broken {
             out.push_str(&format!("quotas cannot be read: {e}\n"));
         }
+        self.core.token_status(&mut out);
         for m in &self.merges {
             m.status(&self.core, &mut out);
         }
@@ -430,13 +431,15 @@ fn forward(
         };
         (Some(rule.name.as_str()), charge, kind)
     };
-    core.store.take(&charge)?;
     let no_key = |e| {
         say!("ERROR: {}: {e}", c.name);
-        Denied::new(503, "the key of this channel is not set")
+        Denied::new(503, "the key of this channel is not set or gives no token")
     };
+    // Ключ — до квоты: пока его нет, она не тратится, запрос не уйдёт.
     let own = core.headers(c).map_err(no_key)?;
+    core.store.take(&charge)?;
     let mut headers: Vec<(&str, &str)> = own
+        .headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
@@ -447,7 +450,7 @@ fn forward(
     if rule.is_some() {
         url = join(&url, rest);
     }
-    let mut hidden = core.keys(c).map_err(no_key)?;
+    let mut hidden = own.keys.clone();
     // Адрес из секрета программа тоже не узнаёт.
     if matches!(to, To::Secret(_)) {
         hidden.push(url.clone());
@@ -477,6 +480,9 @@ fn forward(
             .begin(method, &url, &headers, body, limits)
             .map_err(no_answer)?;
         say!("{}: {shown}: {}", c.name, reply.head.status);
+        if reply.head.status == 401 {
+            core.unauthorized(c);
+        }
         return relay(core, c, reply, &hidden, stream);
     }
     let answer = core
@@ -484,6 +490,9 @@ fn forward(
         .request_within(method, &url, &headers, body, limits)
         .map_err(no_answer)?;
     say!("{}: {shown}: {}", c.name, answer.status);
+    if answer.status == 401 {
+        core.unauthorized(c);
+    }
     // Отладочный адрес поставщика, который возвращает заголовки, выдал бы
     // ключ программе.
     if leaks(&hidden, &answer.body) {
@@ -974,7 +983,7 @@ per_target_day = 5
         upstream(answers.collect())
     }
 
-    fn upstream(answers: Vec<String>) -> Receiver {
+    pub fn upstream(answers: Vec<String>) -> Receiver {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let thread = std::thread::spawn(move || {
@@ -1684,6 +1693,7 @@ fields = ["q"]
         std::fs::remove_file(dir.join("secrets/pay_key")).unwrap();
         let answer = ask(&gate, 0, get);
         assert!(answer.contains("503") && answer.contains("is not set"));
+        std::fs::write(dir.join("secrets/pay_key"), "s3cret").unwrap();
         // Квоту не записать — запрос не уходит.
         std::fs::create_dir(dir.join("quotas.new")).unwrap();
         let answer = ask(&gate, 0, &post("/pay/v1/things", FORM, "name=widget"));

@@ -133,6 +133,7 @@ Common channel keys:
 | --- | --- |
 | `to` | `https://…`, `"secret:NAME"` (the address is in a secret, read on every delivery) or `"dynamic"`. In the path and the query string `{NAME}` stands for a secret: `https://api.example.com/bot{bot_token}` |
 | `secret`, `header` | The key and the header for it, `Authorization: Bearer {}` by default |
+| `token` | Instead of `secret`: a token the gateway gets itself, see [Tokens](#tokens-oauth-20) |
 | `headers` | Fixed headers: `["User-Agent: my-app/1", "X-Api-Key: {NAME}"]`, where `{NAME}` stands for a secret |
 | `forward` | Program headers passed to the recipient (`queue`, `refuse`) |
 
@@ -141,6 +142,55 @@ works at once. In an address a key is percent-encoded: it cannot add a path
 segment or a field. A secret cannot stand in the host name, so the rules show
 where each key goes. Examples for bots and other services are in
 [EXTERNAL-APIS.md](../EXTERNAL-APIS.md).
+
+## Tokens: OAuth 2.0
+
+Some services do not accept a permanent key: it has to be exchanged for a token
+that works for about an hour. The gateway does this itself. The application sees
+neither the key nor the token.
+
+```toml
+[app.shop]
+listen = 7001
+channels = ["files"]
+
+[token.google]
+grant = "service_account"
+url = "https://oauth2.googleapis.com/token"
+secret = "google_key"              # the JSON key file as it was downloaded
+scope = "https://www.googleapis.com/auth/drive.readonly"
+
+[channel.files]
+to = "https://www.googleapis.com/drive/v3"
+token = "google"
+overflow = "refuse"
+
+[allow.list]
+channel = "files"
+request = "GET /files"
+```
+
+| Key | What it sets |
+| --- | --- |
+| `grant` | `client_credentials`, or `service_account` for a request signed with an RSA key (RFC 7523, RS256) |
+| `url` | Where tokens are issued: `https://…`. The `token_uri` of a key file is not used: the rules decide where the key goes. The name must be in `outbound` of the gateway |
+| `secret` | The client secret, or the JSON key file with `client_email`, `private_key` and `private_key_id` |
+| `scope` | Permissions, separated by spaces. Ask for the narrowest ones |
+| `client_id` | For `client_credentials` |
+| `client_auth` | `"body"` (by default) or `"basic"`: how `client_credentials` sends the name and the secret |
+| `subject` | For `service_account`: the user to act for, if the service allows it |
+| `params` | More fields: `["audience=https://api.example.com/"]` |
+
+- A token is requested on the first use and kept in memory only. While it is in
+  use, a new one is requested in advance, up to 5 minutes before the end.
+- A new secret works at once. When the provider answers 401, a token older than
+  a minute is dropped and the next request gets a new one. The gateway does not
+  repeat the request itself.
+- When no token can be obtained, the application gets `503` and no quota is
+  spent. The gateway waits from 1 second to 1 minute between attempts. If the
+  server refuses the key, the owner gets a warning; the `out` command shows the
+  reason.
+- Access on behalf of a user (a refresh token) is not supported.
 
 ## Alerts and logs: `merge`
 
@@ -230,7 +280,7 @@ Console commands (`ssh wsos@machine …`, [OPERATIONS.md](OPERATIONS.md)):
 
 | Command | What it does |
 | --- | --- |
-| `out` | Channels: how much was sent, how much waits, which addresses were added or denied |
+| `out` | Channels: how much was sent, how much waits, which addresses were added or denied; tokens and why one is missing |
 | `out approve hooks ID` | Allows an address without waiting for the pause |
 | `out deny hooks ID` | Denies the host of this address: all its addresses and messages are deleted and it cannot be added again |
 | `out deny hooks NAME`, `out approve hooks NAME` | Denies a host in advance; lifts the denial |
@@ -299,7 +349,7 @@ request leaves; a clock set back does not return what was spent.
 | 404 | This program has no such channel |
 | 429 | A limit, with `Retry-After` |
 | 502 | The provider did not answer, or its answer contained the key. The operation may have run: retry with an idempotency key |
-| 503 | The key is not set, the quota cannot be written, or there are more than 32 connections or 2 large requests at once |
+| 503 | The key is not set, no token could be obtained, the quota cannot be written, or there are more than 32 connections or 2 large requests at once |
 
 The log has the operation, the code and the reason for a refusal, without field
 values or the query string.

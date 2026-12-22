@@ -9,6 +9,7 @@ use wsos_manifest::toml::{self, Entry, Section, Value};
 
 #[derive(Debug)]
 pub struct Policy {
+    pub tokens: Vec<Token>,
     pub apps: Vec<App>,
     pub channels: Vec<Channel>,
 }
@@ -33,10 +34,37 @@ pub enum To {
     Secret(String),
 }
 
+/// Как шлюз получает токен OAuth 2.0.
+#[derive(Debug)]
+pub struct Token {
+    pub name: String,
+    pub url: String,
+    pub secret: String,
+    pub scope: Option<String>,
+    /// Поля сверх стандартных, например `audience`.
+    pub params: Vec<(String, String)>,
+    pub grant: Grant,
+}
+
+#[derive(Debug)]
+pub enum Grant {
+    /// `client_credentials`; `basic` — имя и ключ в заголовке, а не в теле.
+    Client { id: String, basic: bool },
+    /// Сервисный аккаунт: запрос подписан ключом RSA (RFC 7523).
+    Account { subject: Option<String> },
+}
+
+#[derive(Debug)]
+pub enum Key {
+    Secret(String),
+    /// Номер токена.
+    Token(usize),
+}
+
 /// Заголовок с ключом: имя и значение с `{}` на месте ключа.
 #[derive(Debug)]
 pub struct Auth {
-    pub secret: String,
+    pub key: Key,
     pub header: String,
     pub value: String,
 }
@@ -52,6 +80,13 @@ pub struct Channel {
     /// Какие заголовки программы идут получателю.
     pub forward: Vec<String>,
     pub kind: Kind,
+}
+
+impl Channel {
+    /// Уходит ли с запросом ключ: открытым текстом его не шлют.
+    pub fn has_key(&self) -> bool {
+        self.auth.is_some() || !self.keys.is_empty()
+    }
 }
 
 #[derive(Debug)]
@@ -118,15 +153,20 @@ pub struct Dynamic {
 impl Policy {
     pub fn parse(text: &str) -> Result<Policy, String> {
         let sections = toml::parse(text).map_err(|e| format!("line {}: {}", e.line, e.msg))?;
+        let tokens = sections
+            .iter()
+            .filter(|s| s.kind == "token")
+            .map(parse_token)
+            .collect::<Result<Vec<_>, _>>()?;
         let mut channels: Vec<Channel> = Vec::new();
         for s in &sections {
             match s.kind.as_str() {
                 "" if s.entries.is_empty() => {}
-                "app" | "allow" => {}
-                "channel" => channels.push(parse_channel(s)?),
+                "app" | "allow" | "token" => {}
+                "channel" => channels.push(parse_channel(s, &tokens)?),
                 _ => {
                     return Err(format!(
-                        "line {}: sections are [app.NAME], [channel.NAME] and [allow.NAME]",
+                        "line {}: sections are [app.NAME], [channel.NAME], [allow.NAME] and [token.NAME]",
                         s.line
                     ));
                 }
@@ -185,7 +225,18 @@ impl Policy {
         if channels.is_empty() {
             return Err("no [channel.NAME]".into());
         }
-        Ok(Policy { apps, channels })
+        for (i, t) in tokens.iter().enumerate() {
+            let uses =
+                |c: &Channel| matches!(&c.auth, Some(Auth { key: Key::Token(n), .. }) if *n == i);
+            if !channels.iter().any(uses) {
+                return Err(format!("token {}: no channel uses it", t.name));
+            }
+        }
+        Ok(Policy {
+            tokens,
+            apps,
+            channels,
+        })
     }
 
     /// Нужен ли лог ядра: программе — `notify = true` в манифесте.
@@ -357,9 +408,11 @@ const OWN_HEADERS: [&str; 12] = [
     "webhook-signature",
 ];
 
-const COMMON: [&str; 6] = ["to", "overflow", "secret", "header", "headers", "forward"];
+const COMMON: [&str; 7] = [
+    "to", "overflow", "secret", "token", "header", "headers", "forward",
+];
 
-fn parse_channel(s: &Section) -> Result<Channel, String> {
+fn parse_channel(s: &Section, tokens: &[Token]) -> Result<Channel, String> {
     let any = Keys { section: s };
     let at = |why: &str| format!("line {}: channel {}: {why}", s.line, s.name);
     let keys = |own: &[&str]| Keys::new(s, &[&COMMON[..], own].concat());
@@ -422,14 +475,16 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
         ("queue" | "refuse", Some(_)) => return Err(at("from is for overflow = \"merge\"")),
         _ => return Err(at("overflow is merge, queue or refuse")),
     };
-    let auth = parse_auth(&any, &at)?;
+    let auth = parse_auth(&any, tokens, &at)?;
     let headers = parse_headers(any.list("headers")?, auth.as_ref()).map_err(|e| at(&e))?;
-    let mut keys: Vec<String> = auth.iter().map(|a| a.secret.clone()).collect();
+    // Ключ из `secret` и токен добавляет к списку сама отправка.
+    let mut keys: Vec<String> = Vec::new();
     for text in headers.iter().map(|(_, v)| v.as_str()).chain([to]) {
         keys.extend(secrets_in(text).unwrap_or_default());
     }
+    let has_key = auth.is_some() || !keys.is_empty();
     // Секрет не уходит открытым текстом.
-    if !keys.is_empty()
+    if has_key
         && ["http://", "tcp://"]
             .iter()
             .any(|p| to.starts_with(p) && !to.starts_with(LOCAL))
@@ -437,7 +492,7 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
         return Err(at("secret is sent only over https://"));
     }
     let dynamic = matches!(&kind, Kind::Queue(q) if q.dynamic.is_some());
-    if !keys.is_empty() && dynamic {
+    if has_key && dynamic {
         return Err(at("secret would go to every address: use sign"));
     }
     let forward = any.list("forward")?;
@@ -554,17 +609,25 @@ fn is_header_name(n: &str) -> bool {
     !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn parse_auth(k: &Keys, at: &impl Fn(&str) -> String) -> Result<Option<Auth>, String> {
+fn parse_auth(
+    k: &Keys,
+    tokens: &[Token],
+    at: &impl Fn(&str) -> String,
+) -> Result<Option<Auth>, String> {
     let header = k.str("header")?;
-    let Some(secret) = k.str("secret")? else {
-        return match header {
-            None => Ok(None),
-            Some(_) => Err(at("header needs secret")),
-        };
+    let key = match (k.str("secret")?, k.str("token")?) {
+        (None, None) if header.is_none() => return Ok(None),
+        (None, None) => return Err(at("header needs secret or token")),
+        (Some(_), Some(_)) => return Err(at("either secret or token")),
+        (Some(name), None) if is_secret(name) => Key::Secret(name.into()),
+        (Some(_), None) => return Err(at("secret is a name from secrets of the manifest")),
+        (None, Some(name)) => Key::Token(
+            tokens
+                .iter()
+                .position(|t| t.name == name)
+                .ok_or_else(|| at(&format!("no [token.{name}]")))?,
+        ),
     };
-    if !is_secret(secret) {
-        return Err(at("secret is a name from secrets of the manifest"));
-    }
     let (header, value) = header
         .unwrap_or("Authorization: Bearer {}")
         .split_once(':')
@@ -572,10 +635,70 @@ fn parse_auth(k: &Keys, at: &impl Fn(&str) -> String) -> Result<Option<Auth>, St
         .filter(|(n, v)| is_header_name(n) && v.matches("{}").count() == 1)
         .ok_or_else(|| at("header is NAME: VALUE with {} for the key"))?;
     Ok(Some(Auth {
-        secret: secret.into(),
+        key,
         header: header.into(),
         value: value.into(),
     }))
+}
+
+fn parse_token(s: &Section) -> Result<Token, String> {
+    let at = |why: &str| format!("line {}: token {}: {why}", s.line, s.name);
+    let any = Keys { section: s };
+    const ALL: [&str; 5] = ["grant", "url", "secret", "scope", "params"];
+    let keys = |own: &[&str]| Keys::new(s, &[&ALL[..], own].concat());
+    let grant = match any.need("grant")? {
+        "client_credentials" => {
+            let k = keys(&["client_id", "client_auth"])?;
+            Grant::Client {
+                id: k.need("client_id")?.into(),
+                basic: match k.str("client_auth")? {
+                    None | Some("body") => false,
+                    Some("basic") => true,
+                    Some(_) => return Err(at("client_auth is body or basic")),
+                },
+            }
+        }
+        "service_account" => Grant::Account {
+            subject: keys(&["subject"])?.str("subject")?.map(str::to_string),
+        },
+        _ => return Err(at("grant is client_credentials or service_account")),
+    };
+    let url = any.need("url")?;
+    if !is_url(url, &["https://", LOCAL]) || url.contains(['{', '}']) {
+        return Err(at("url is https://NAME[:PORT]/PATH, without secrets"));
+    }
+    let secret = any.need("secret")?;
+    if !is_secret(secret) {
+        return Err(at("secret is a name from secrets of the manifest"));
+    }
+    let params = any.pairs("params")?;
+    const STANDARD: [&str; 7] = [
+        "grant_type",
+        "client_id",
+        "client_secret",
+        "scope",
+        "assertion",
+        "client_assertion",
+        "client_assertion_type",
+    ];
+    for (i, (name, _)) in params.iter().enumerate() {
+        if STANDARD.contains(name) || params[..i].iter().any(|(n, _)| n == name) {
+            return Err(at(&format!(
+                "params: {name} is set by the gateway or twice"
+            )));
+        }
+    }
+    Ok(Token {
+        name: s.name.clone(),
+        url: url.into(),
+        secret: secret.into(),
+        scope: any.str("scope")?.map(str::to_string),
+        params: params
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        grant,
+    })
 }
 
 fn parse_queue(s: &Section, to: &str) -> Result<Queue, String> {
@@ -761,8 +884,51 @@ mod tests {
         for text in examples {
             let p = Policy::parse(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
             assert!(p.needs_volume());
-            assert!(p.channels.iter().all(|c| !c.keys.is_empty()), "{text}");
+            assert!(p.channels.iter().all(Channel::has_key), "{text}");
         }
+    }
+
+    #[test]
+    fn tokens_are_checked() {
+        let text = |channel: &str, token: &str| {
+            format!(
+                "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[token.t]\n{token}\n[channel.c]\nto = \"https://a.test/x\"\noverflow = \"refuse\"\nper_day = 1\n{channel}\n"
+            )
+        };
+        let client = "url = \"https://t.test/t\"\nsecret = \"k\"\ngrant = \"client_credentials\"\nclient_id = \"i\"";
+        let account = "url = \"https://t.test/t\"\nsecret = \"k\"\ngrant = \"service_account\"\nscope = \"s\"";
+        let used = "token = \"t\"";
+        for good in [client, account] {
+            let p = Policy::parse(&text(used, good)).unwrap();
+            assert!(p.channels[0].has_key());
+        }
+        for (channel, token) in [
+            // Токен никому не нужен, не тот, вместе с секретом.
+            ("", client.to_string()),
+            ("token = \"other\"", client.into()),
+            ("token = \"t\"\nsecret = \"k\"", client.into()),
+            // Токен не уходит открытым текстом и чужим адресам.
+            (used, client.replace("https://t", "http://t")),
+            (used, client.replace("/t\"", "/{k}\"")),
+            (used, client.replace("\nclient_id = \"i\"", "")),
+            (used, client.replace("client_credentials", "password")),
+            (used, format!("{client}\nsubject = \"u\"")),
+            (used, format!("{client}\nclient_auth = \"jwt\"")),
+            (used, format!("{client}\nparams = [\"client_id=x\"]")),
+            (used, format!("{client}\nparams = [\"a=1\", \"a=2\"]")),
+            (used, format!("{account}\nclient_id = \"i\"")),
+        ] {
+            let text = text(channel, &token);
+            assert!(Policy::parse(&text).is_err(), "{text}");
+        }
+        let plain = text(used, client).replace("https://a", "http://a");
+        assert!(Policy::parse(&plain).is_err());
+        let merge = plain.replace("\"refuse\"\nper_day = 1", "\"merge\"");
+        assert!(
+            Policy::parse(&merge)
+                .unwrap_err()
+                .contains("only over https")
+        );
     }
 
     #[test]
