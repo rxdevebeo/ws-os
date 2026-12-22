@@ -78,15 +78,18 @@ struct State {
     next: u64,
 }
 
-static STATE: IrqMutex<State> = IrqMutex::new(
-    "neighbours",
-    State {
-        ports: BTreeMap::new(),
-        entries: BTreeMap::new(),
-        held: BTreeMap::new(),
-        next: 0,
-    },
-);
+impl State {
+    const fn new() -> Self {
+        Self {
+            ports: BTreeMap::new(),
+            entries: BTreeMap::new(),
+            held: BTreeMap::new(),
+            next: 0,
+        }
+    }
+}
+
+static STATE: IrqMutex<State> = IrqMutex::new("neighbours", State::new());
 
 /// Сколько мест из `room` оставить каждой из `others` программ: вместе — не
 /// больше `room / part`, но хотя бы по одному.
@@ -374,8 +377,17 @@ pub fn report(out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::MutexGuard;
 
-    fn setup(port: u16, sockets: usize, clients: &[&str]) {
+    /// Порты клиентов общие на всю машину ([`State::held`]), поэтому тесты
+    /// идут по очереди, хотя порты серверов у них разные.
+    fn setup() -> MutexGuard<'static, ()> {
+        let guard = crate::testing::setup();
+        *STATE.lock() = State::new();
+        guard
+    }
+
+    fn internal(port: u16, sockets: usize, clients: &[&str]) {
         listen(port, sockets, false, clients.iter().map(|c| (*c).into()).collect());
     }
 
@@ -387,7 +399,8 @@ mod tests {
 
     #[test]
     fn one_client_takes_everything() {
-        setup(1001, 8, &["shop"]);
+        let _guard = setup();
+        internal(1001, 8, &["shop"]);
         let all = land(1001, "shop", 100..200);
         assert_eq!(all.len(), 100, "the pool itself is the limit");
         let from = all.iter().map(|(f, _)| *f);
@@ -396,7 +409,8 @@ mod tests {
 
     #[test]
     fn silent_connections_leave_sockets_and_heap_to_the_other() {
-        setup(1002, 32, &["hog", "calm"]);
+        let _guard = setup();
+        internal(1002, 32, &["hog", "calm"]);
         let hog = land(1002, "hog", 1000..1100);
         assert_eq!(hog.len(), 24, "eight sockets are kept for calm");
         // Повтор того же SYN и следующий вызов хука счёт не меняют.
@@ -440,6 +454,7 @@ mod tests {
 
     #[test]
     fn neighbours_leave_a_public_port_to_the_outside() {
+        let _guard = setup();
         let names = |n: &[&str]| n.iter().map(|c| (*c).into()).collect();
         // Одна соседка — и та не больше четверти.
         listen(1007, 32, true, names(&["hog"]));
@@ -470,7 +485,8 @@ mod tests {
 
     #[test]
     fn accept_goes_round_the_programs() {
-        setup(1003, 32, &["hog", "calm"]);
+        let _guard = setup();
+        internal(1003, 32, &["hog", "calm"]);
         let hog = land(1003, "hog", 1000..1010);
         let calm = land(1003, "calm", 2000..2003);
         let mut queue: Vec<u16> = hog.iter().chain(&calm).map(|(f, _)| *f).collect();
@@ -487,7 +503,8 @@ mod tests {
 
     #[test]
     fn a_port_used_again_belongs_to_the_new_program() {
-        setup(1004, 4, &["a", "b"]);
+        let _guard = setup();
+        internal(1004, 4, &["a", "b"]);
         let sit = |name| connect(1004, 500, name).map(Option::unwrap);
         let old = sit("a").unwrap();
         assert!(may_land(1004, 500));
@@ -516,16 +533,17 @@ mod tests {
 
     #[test]
     fn many_programs_do_not_take_the_pool_from_each_other() {
+        let _guard = setup();
         // Сокетов меньше, чем программ: половина пула остаётся любой.
-        setup(1005, 4, &["a", "b", "c", "d", "e", "f"]);
+        internal(1005, 4, &["a", "b", "c", "d", "e", "f"]);
         assert_eq!(land(1005, "a", 100..110).len(), 2);
         // Ядро и порты без программ не считаются.
         assert!(may_land(1005, 9999) && may_land(1, 1));
         assert!(matches!(connect(1, 1, "a"), Ok(None)));
         assert_eq!(pick(1005, [9999].into_iter(), 0), Some(0));
         // Выпуск убрал программу: места ей больше не держат.
-        setup(1006, 8, &["a", "b"]);
-        setup(1006, 8, &["a"]);
+        internal(1006, 8, &["a", "b"]);
+        internal(1006, 8, &["a"]);
         assert_eq!(land(1006, "a", 200..208).len(), 8);
     }
 }
