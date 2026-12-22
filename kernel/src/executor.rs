@@ -329,7 +329,11 @@ impl Executor {
             // Лог — частями, чтобы итерация не затягивалась (остаток — на
             // следующей итерации, не позже тика таймера).
             let log_start = time::uptime_us();
-            serial::drain(serial::DRAIN_BUDGET_US);
+            serial::drain(if net::busy(log_start) {
+                serial::DRAIN_BUDGET_BUSY_US
+            } else {
+                serial::DRAIN_BUDGET_US
+            });
             let log_us = time::uptime_us() - log_start;
             let end = time::uptime_us();
             let loop_us = end - start;

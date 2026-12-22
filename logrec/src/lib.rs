@@ -10,7 +10,9 @@
 
 #![no_std]
 
+pub mod follow;
 pub mod ring;
+pub mod uart;
 pub mod segment;
 
 use core::fmt::{self, Write};

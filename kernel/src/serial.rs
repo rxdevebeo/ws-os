@@ -6,7 +6,9 @@
 //! прерываниями. Поэтому после запуска исполнителя `log!` только кладёт запись
 //! (`wsos-logrec`: время, уровень, подсистема, сообщение, поля) в кольцо, а
 //! исполнитель выводит её текстом по частям (`drain`) не дольше
-//! DRAIN_BUDGET_US за итерацию, с разрешёнными прерываниями. То же кольцо
+//! DRAIN_BUDGET_US за итерацию, с разрешёнными прерываниями и не дожидаясь
+//! передатчика: на `e2` в Compute Engine порт держит свои 115200 бод, и
+//! ожидание стоило 1,7 мс на итерацию, 0,6 с на строку метрик. То же кольцо
 //! читают консоль (`log`) и файл лога на томе (`logfile.rs`), каждый со своей
 //! позиции; формат выбирается при выводе.
 //!
@@ -18,13 +20,12 @@ use crate::arch::{inb, outb};
 use crate::sync::{IrqGuard, IrqMutex};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
+use wsos_logrec::follow::{Follower, Next};
 use wsos_logrec::ring::Ring;
+use wsos_logrec::uart::{Pace, TX_FIFO};
 use wsos_logrec::{Fields, Format, Level, MAX_RECORD, Meta, Record, encode, set_unix};
 
 const COM1: u16 = 0x3F8;
-/// Глубина FIFO передатчика 16550: после освобождения передатчика (бит THRE)
-/// можно записать столько байт без проверки.
-const TX_FIFO: usize = 16;
 /// Сколько раз ждать освобождения передатчика, прежде чем отбросить байты.
 /// Защищает от зависания, если UART в ВМ не подключён.
 const TX_SPIN_LIMIT: u32 = 100_000;
@@ -34,20 +35,20 @@ const TX_SPIN_LIMIT: u32 = 100_000;
 static STUCK: AtomicBool = AtomicBool::new(false);
 /// Кольцо записей: по нему же читает консоль и пишется файл на томе.
 pub const RING_SIZE: usize = 128 * 1024;
-/// Сколько записей могут ждать вывода в COM1, байт. Запись, которая не
-/// помещается, отбрасывается целиком, а число отброшенных выводится следующей
-/// строкой. 64 КиБ: строка счётчиков — около 2,5 КиБ, а итог процесса при
-/// выходе (вызовы, куча) — серия строк; при 16 КиБ и медленном UART они
-/// терялись (test-bun files).
+/// Сколько записей могут ждать вывода в COM1, байт. Отставший больше порт
+/// пропускает старые, кроме аудита, а число пропущенных выводится строкой. В
+/// кольце, в файле на томе и в консоли они есть. 64 КиБ: строка счётчиков —
+/// около 6,5 КиБ, а итог процесса при выходе (вызовы, куча) — серия строк; при
+/// 16 КиБ и медленном UART они терялись (test-bun files).
 const PENDING_SIZE: u64 = 64 * 1024;
 /// Строка COM1 длиннее обрезается.
 const LINE_SIZE: usize = 9 * 1024;
-/// Запас в общей очереди для аудита. Порядок отправки остаётся общим.
-const AUDIT_RESERVE: u64 = 4 * 1024;
 /// Сколько байт выводить между проверками времени в `drain`.
 const DRAIN_CHUNK: usize = 4;
-/// Сколько выводить за одну итерацию исполнителя.
+/// Сколько выводить за одну итерацию исполнителя: пока идут запросы — меньше,
+/// каждый из них ждёт конца итерации.
 pub const DRAIN_BUDGET_US: u64 = 500;
+pub const DRAIN_BUDGET_BUSY_US: u64 = 100;
 
 pub fn init() {
     // SAFETY: стандартная инициализация 16550: 115200 бод, 8N1, FIFO, без IRQ.
@@ -72,12 +73,6 @@ fn write_bytes(bytes: &[u8]) {
     write_bytes_fifo(bytes, &mut 0);
 }
 
-/// Байты лога и на экран (`fbcon`): COM1 у облачного сервера может быть не виден.
-fn emit(bytes: &[u8], fifo_free: &mut usize) {
-    write_bytes_fifo(bytes, fifo_free);
-    crate::fbcon::write(bytes);
-}
-
 /// Пишет байты в UART: ждёт освобождения передатчика, затем заполняет FIFO;
 /// свободное место в нём знает вызывающий. `\n` превращается в `\r\n`.
 fn write_bytes_fifo(bytes: &[u8], fifo_free: &mut usize) {
@@ -89,13 +84,37 @@ fn write_bytes_fifo(bytes: &[u8], fifo_free: &mut usize) {
     }
 }
 
+/// Передатчик всё отправил: FIFO пуст (бит THRE).
+fn fifo_empty() -> bool {
+    // SAFETY: чтение состояния COM1 ничего не меняет.
+    unsafe { inb(COM1 + 5) & 0x20 != 0 }
+}
+
+/// Как [`write_bytes_fifo`], но без вопросов о месте: оно есть ([`Pace`]).
+/// Возврат — сколько байт ушло в порт.
+fn write_ready(bytes: &[u8]) -> usize {
+    let mut n = 0;
+    let mut out = |byte| {
+        // SAFETY: регистры COM1 инициализированы в init().
+        unsafe { outb(COM1, byte) };
+        n += 1;
+    };
+    for &byte in bytes {
+        if byte == b'\n' {
+            out(b'\r');
+        }
+        out(byte);
+    }
+    n
+}
+
 fn put(byte: u8, fifo_free: &mut usize) {
     // SAFETY: регистры COM1 инициализированы в init().
     unsafe {
         if *fifo_free == 0 {
             let mut spins = 0;
             let limit = if STUCK.load(Ordering::Relaxed) { 1 } else { TX_SPIN_LIMIT };
-            while inb(COM1 + 5) & 0x20 == 0 {
+            while !fifo_empty() {
                 spins += 1;
                 if spins == limit {
                     STUCK.store(true, Ordering::Relaxed);
@@ -155,11 +174,9 @@ struct Log {
     /// Запись, которую кладут или выводят: буфер, а не стек — стеки ядра
     /// малы. Под локом нужна только одна.
     record: [u8; MAX_RECORD],
-    /// Позиция следующей записи для COM1.
-    com1: u64,
+    /// Что уже ушло в COM1.
+    com1: Follower,
     line: Line,
-    /// Отброшено записей с последнего уведомления.
-    dropped: u64,
 }
 
 static LOG: IrqMutex<Log> = IrqMutex::new(
@@ -167,27 +184,18 @@ static LOG: IrqMutex<Log> = IrqMutex::new(
     Log {
         ring: Ring::new(),
         record: [0; MAX_RECORD],
-        com1: 0,
+        com1: Follower::new(),
         line: Line {
             text: [0; LINE_SIZE],
             len: 0,
             at: 0,
         },
-        dropped: 0,
     },
 );
 
 impl Log {
-    /// Кладёт запись целиком или не кладёт ничего. `force` — сбой ядра: место
-    /// есть всегда, ждать вывода уже нечего.
-    fn push(
-        &mut self,
-        level: Option<Level>,
-        subsystem: &str,
-        args: fmt::Arguments,
-        fields: Fields,
-        force: bool,
-    ) -> bool {
+    /// Кладёт запись; самые старые уступают ей место.
+    fn push(&mut self, level: Option<Level>, subsystem: &str, args: fmt::Arguments, fields: Fields) {
         let unix_us = crate::clock::now_unix_us();
         let meta = Meta {
             level,
@@ -197,24 +205,35 @@ impl Log {
             subsystem,
         };
         let n = encode(&mut self.record, &meta, args, fields);
-        let limit = if subsystem == "audit" {
-            PENDING_SIZE
-        } else {
-            PENDING_SIZE - AUDIT_RESERVE
-        };
-        if !force && self.ring.end().saturating_sub(self.com1) + n as u64 > limit {
-            return false;
-        }
-        self.ring.push(&self.record[..n]).is_some()
+        self.ring.push(&self.record[..n]);
+        self.com1.pushed(subsystem == "audit");
     }
 
     /// Забирает до `out.len()` байт текста для COM1.
     fn pop(&mut self, out: &mut [u8]) -> usize {
         while self.line.at == self.line.len {
-            let Some((n, next)) = self.ring.read(self.com1, &mut self.record) else {
-                return 0;
+            let next = self
+                .com1
+                .next(&self.ring, &mut self.record, PENDING_SIZE, |r| r.subsystem == "audit");
+            crate::metrics::AUDIT_LOG_DROPPED.add(self.com1.take_lost());
+            let n = match next {
+                None => return 0,
+                Some(Next::Record(n)) => n,
+                Some(Next::Dropped(dropped)) => {
+                    let meta = Meta {
+                        level: None,
+                        uptime_us: crate::time::uptime_us(),
+                        unix_us: 0,
+                        subsystem: "log",
+                    };
+                    encode(
+                        &mut self.record,
+                        &meta,
+                        format_args!("dropped {dropped} lines (buffer full)"),
+                        &[],
+                    )
+                }
             };
-            self.com1 = next;
             if let Some((record, _)) = Record::parse(&self.record[..n]) {
                 self.line.set(&record);
             }
@@ -226,7 +245,7 @@ impl Log {
     }
 
     fn pending(&self) -> bool {
-        self.line.at < self.line.len || self.com1 < self.ring.end()
+        self.line.at < self.line.len || self.com1.pending(&self.ring)
     }
 
     /// Выводит всё сразу, без локов вывода.
@@ -264,28 +283,7 @@ pub fn log(subsystem: &str, args: fmt::Arguments) {
 /// Запись лога с полями; в тексте они — `ключ=значение` после сообщения.
 pub fn record(level: Option<Level>, subsystem: &str, args: fmt::Arguments, fields: Fields) {
     let mut log = LOG.lock();
-    if log.dropped > 0 {
-        let dropped = log.dropped;
-        if log.push(
-            None,
-            "log",
-            format_args!("dropped {dropped} lines (buffer full)"),
-            &[],
-            false,
-        ) {
-            log.dropped = 0;
-        } else if subsystem != "audit" {
-            log.dropped += 1;
-            return;
-        }
-    }
-    if !log.push(level, subsystem, args, fields, false) {
-        log.dropped += 1;
-        if subsystem == "audit" {
-            crate::metrics::AUDIT_LOG_DROPPED.inc();
-        }
-        return;
-    }
+    log.push(level, subsystem, args, fields);
     // Предупреждения ядра — ещё и в отдельную историю (FAILURES В4): общий лог
     // короткий, и пульс журнала вытеснял бы их за часы. Вывод программ её не
     // заполнит: у него уровня нет.
@@ -501,27 +499,57 @@ pub fn history_snapshot(out: &mut [u8]) -> usize {
     tail.len
 }
 
-/// Выводит буфер, пока он не опустеет или не выйдет `budget_us`.
-/// Возвращает true, если в буфере ещё что-то осталось.
-pub fn drain(budget_us: u64) -> bool {
+/// Место в передатчике; меняет его владелец [`DRAINING`].
+static PACE: IrqMutex<Pace> = IrqMutex::new("uart pace", Pace::new());
+
+/// Выводит буфер, пока он не опустеет, передатчик принимает байты и не вышел
+/// `budget_us`. Занятого передатчика не ждёт: остаток — в следующий раз.
+pub fn drain(budget_us: u64) {
+    drain_with(budget_us, false);
+}
+
+/// `wait` — ждать передатчик. Возвращает true, если в буфере ещё что-то осталось.
+fn drain_with(budget_us: u64, wait: bool) -> bool {
     if DRAINING.swap(true, Ordering::Acquire) {
         return true;
     }
-    let deadline = crate::time::uptime_us() + budget_us;
+    let mut now = crate::time::uptime_us();
+    let deadline = now + budget_us;
+    let mut pace = *PACE.lock();
     // Байт в эмулируемый UART в VirtualBox стоит до ~100 мкс, поэтому время
     // проверяется каждые DRAIN_CHUNK байт, а готовность передатчика — раз на FIFO.
     let mut chunk = [0u8; DRAIN_CHUNK];
     let mut fifo_free = 0;
     let pending = loop {
-        let n = LOG.lock().pop(&mut chunk);
+        // Без записей порт не спрашивать: это выход в гипервизор на итерацию.
+        if !LOG.lock().pending() {
+            break false;
+        }
+        // Перевод строки — два байта в порту.
+        let room = if wait { DRAIN_CHUNK } else { pace.room(now, fifo_empty) / 2 };
+        if room == 0 {
+            break true;
+        }
+        let n = LOG.lock().pop(&mut chunk[..room.min(DRAIN_CHUNK)]);
         if n == 0 {
             break false;
         }
-        emit(&chunk[..n], &mut fifo_free);
-        if crate::time::uptime_us() >= deadline {
+        if wait {
+            write_bytes_fifo(&chunk[..n], &mut fifo_free);
+        } else {
+            pace.sent(write_ready(&chunk[..n]));
+        }
+        // И на экран: COM1 у облачного сервера может быть не виден.
+        crate::fbcon::write(&chunk[..n]);
+        now = crate::time::uptime_us();
+        if now >= deadline {
             break LOG.lock().pending();
         }
     };
+    if wait {
+        pace.forget();
+    }
+    *PACE.lock() = pace;
     DRAINING.store(false, Ordering::Release);
     pending
 }
@@ -532,7 +560,7 @@ pub fn flush() {
     /// Полный буфер на 115200 бод — около 6 с.
     const LIMIT_US: u64 = 15_000_000;
     let start = crate::time::uptime_us();
-    while drain(100_000) && crate::time::uptime_us() - start < LIMIT_US {}
+    while drain_with(100_000, true) && crate::time::uptime_us() - start < LIMIT_US {}
 }
 
 /// Сколько [`flush_fatal`] выводит лог и сколько код сбоя ждёт его лок.
@@ -590,10 +618,9 @@ pub fn busy_test(held: &AtomicBool) {
 pub fn log_raw(level: Level, subsystem: &str, args: fmt::Arguments) {
     if let Some(mut log) = lock_fatal() {
         log.print();
-        if log.push(Some(level), subsystem, args, &[], true) {
-            log.print();
-            return;
-        }
+        log.push(Some(level), subsystem, args, &[]);
+        log.print();
+        return;
     }
     let ms = crate::time::uptime_us() / 1000;
     let _ = write!(Direct, "[{ms:>8}] {subsystem}: ");

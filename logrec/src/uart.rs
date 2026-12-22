@@ -1,0 +1,132 @@
+//! Темп вывода в UART без ожидания. Порт в машине облака может честно
+//! изображать свою скорость (Compute Engine: 115200 бод, 16 байт за 1,4 мс), и
+//! ожидание готовности в главном цикле ядра останавливало бы сеть.
+
+/// Глубина FIFO передатчика 16550: столько байт можно записать, когда он пуст.
+pub const TX_FIFO: usize = 16;
+/// Меньше места — всё равно что нет: перевод строки занимает два байта.
+const MIN_ROOM: usize = 2;
+/// Занятый передатчик спрашивать не чаще, мкс: каждый вопрос — выход в
+/// гипервизор.
+const RETRY_US: u64 = 200;
+/// Передатчик занят дольше — порт мёртв, мкс.
+const DEAD_US: u64 = 1_000_000;
+
+/// Сколько байт передатчик примет сейчас.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    free: usize,
+    retry_at: u64,
+    /// С какого времени передатчик занят.
+    busy_since: Option<u64>,
+}
+
+impl Pace {
+    #[expect(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self {
+            free: 0,
+            retry_at: 0,
+            busy_since: None,
+        }
+    }
+
+    /// Байт, которые можно записать не дожидаясь (не меньше двух); 0 — позже. `empty` — пуст ли
+    /// FIFO: спрашивается, только если место кончилось. Мёртвому порту байты
+    /// отдаются вслепую, в том же темпе: иначе лог встал бы навсегда.
+    pub fn room(&mut self, now: u64, empty: impl FnOnce() -> bool) -> usize {
+        if self.free >= MIN_ROOM {
+            return self.free;
+        }
+        if now < self.retry_at {
+            return 0;
+        }
+        if empty() {
+            self.busy_since = None;
+            self.free = TX_FIFO;
+            return self.free;
+        }
+        self.free = 0;
+        self.retry_at = now + RETRY_US;
+        if now.saturating_sub(*self.busy_since.get_or_insert(now)) >= DEAD_US {
+            self.free = TX_FIFO;
+        }
+        self.free
+    }
+
+    /// Записано `n` байт.
+    pub fn sent(&mut self, n: usize) {
+        self.free = self.free.saturating_sub(n);
+    }
+
+    /// Место неизвестно: в порт писал кто-то ещё.
+    pub fn forget(&mut self) {
+        self.free = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Порт на 115200 бод: 16 байт уходят за 1389 мкс. Возврат — время вывода.
+    fn send(total: usize, step: u64) -> (u64, usize) {
+        let (mut pace, mut now, mut sent) = (Pace::new(), 0, 0);
+        let (mut empty_at, mut asked) = (0, 0);
+        while sent < total {
+            let room = pace.room(now, || {
+                asked += 1;
+                now >= empty_at
+            });
+            assert!(room == 0 || now >= empty_at, "written into a full FIFO");
+            if room > 0 {
+                pace.sent(room);
+                sent += room;
+                empty_at = now + 1389;
+            }
+            now += step;
+        }
+        (now, asked)
+    }
+
+    #[test]
+    fn keeps_the_speed_of_the_port() {
+        // Строка счётчиков, проход цикла 80 мкс: 6560 байт за 0,57 с порта.
+        let (time, asked) = send(6560, 80);
+        assert!((569_000..700_000).contains(&time), "{time}");
+        // Вопросов порту — не чаще раза в RETRY_US, а не на каждом проходе.
+        assert!(asked as u64 <= time / RETRY_US + 1, "{asked}");
+    }
+
+    #[test]
+    fn a_dead_port_does_not_hold_the_log() {
+        let mut pace = Pace::new();
+        let mut sent = 0;
+        for now in (0..2_000_000).step_by(100) {
+            let room = pace.room(now, || false);
+            assert!(now >= DEAD_US || room == 0);
+            pace.sent(room);
+            sent += room;
+        }
+        assert!(sent > 64 * 1024, "{sent}");
+        // Порт ожил: снова ждать его, а не писать вслепую.
+        assert_eq!(pace.room(3_000_000, || true), TX_FIFO);
+        pace.sent(TX_FIFO);
+        assert_eq!(pace.room(3_000_100, || false), 0);
+        assert_eq!(pace.room(3_000_400, || false), 0);
+    }
+
+    #[test]
+    fn asks_only_without_room() {
+        let mut pace = Pace::new();
+        assert_eq!(pace.room(0, || true), TX_FIFO);
+        pace.sent(6);
+        assert_eq!(pace.room(1, || unreachable!()), TX_FIFO - 6);
+        // Одного байта мало для перевода строки: порт спрашивается снова.
+        pace.sent(TX_FIFO - 7);
+        assert_eq!(pace.room(1, || true), TX_FIFO);
+        pace.forget();
+        assert_eq!(pace.room(2, || false), 0);
+        assert_eq!(pace.room(3, || unreachable!()), 0);
+    }
+}
