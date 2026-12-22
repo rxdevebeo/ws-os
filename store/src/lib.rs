@@ -176,12 +176,21 @@ pub fn hash(seed: u64, data: &[u8]) -> u64 {
 /// куска, кроме последнего, кратна 8.
 pub fn hash_pages<'a>(seed: u64, len: usize, pages: impl Iterator<Item = &'a [u8]>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed ^ len as u64;
-    for chunk in pages.flat_map(|p| p.chunks(8)) {
-        let mut w = [0u8; 8];
-        w[..chunk.len()].copy_from_slice(chunk);
+    let mut mix = |w: [u8; 8]| {
         h ^= u64::from_le_bytes(w);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
         h ^= h >> 29;
+    };
+    for page in pages {
+        // Слова целиком — отдельно от хвоста: копия куска переменной длины —
+        // вызов `memcpy` на каждые 8 байт, и сумма шла медленнее диска.
+        let (words, tail) = page.as_chunks::<8>();
+        words.iter().for_each(|w| mix(*w));
+        if !tail.is_empty() {
+            let mut w = [0u8; 8];
+            w[..tail.len()].copy_from_slice(tail);
+            mix(w);
+        }
     }
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
