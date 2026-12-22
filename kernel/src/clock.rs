@@ -32,7 +32,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::net::{IpAddr, SocketAddr};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use wsos_clock::{Adjust, Discipline, Reply, Sample};
+use wsos_clock::{Adjust, Claim, Discipline, PAUSE_US, Reply, Sample, Trust};
 
 // --- Прямая времени ------------------------------------------------------------
 
@@ -123,10 +123,6 @@ pub fn before_start_unix_us(uptime_us: u64) -> Option<u64> {
 
 // --- Подстройка ----------------------------------------------------------------
 
-/// После первой сверки — наибольший скачок, которому верят без RTC, мкс.
-const PANIC_US: i64 = 1_000_000_000;
-/// Расхождение с RTC, по которому видно паузу машины, мкс.
-const PAUSE_US: i64 = 1_000_000;
 /// Погрешность секунды RTC, мкс: её смена ловится опросом раз в 10 мс.
 const RTC_ERROR_US: i64 = 10_000;
 const RTC_PERIOD_MS: u64 = 60_000;
@@ -150,6 +146,8 @@ struct Sync {
     /// Последняя сверка: когда (uptime), сервер, насколько часы впереди
     /// настоящего времени и погрешность.
     last: Option<(u64, SocketAddr, i64, i64)>,
+    /// Время подтвердили RTC или второй сервер (`wsos_clock::trust`).
+    confirmed: bool,
     /// Сколько RTC впереди настоящего времени, мкс.
     rtc_ahead: Option<i64>,
     servers: Vec<SocketAddr>,
@@ -161,6 +159,7 @@ static STATE: IrqMutex<Sync> = IrqMutex::new(
     Sync {
         discipline: Discipline::new(),
         last: None,
+        confirmed: false,
         rtc_ahead: None,
         servers: Vec::new(),
         source: "",
@@ -263,13 +262,15 @@ async fn watch_rtc() {
     }
 }
 
-/// Часы сверены недавно и от сверки не ушли: их время можно писать в RTC.
+/// Часы сверены недавно, не со слов одного сервера и от сверки не ушли: их
+/// время можно писать в RTC.
 fn synced(state: &Sync) -> bool {
     let Some((at, ..)) = state.last else {
         return false;
     };
     let up = uptime();
-    state.discipline.ready()
+    state.confirmed
+        && state.discipline.ready()
         && time::uptime_us().saturating_sub(at) <= RTC_WRITE_SYNC_S * 1_000_000
         && (now_unix_us() as i64 - state.discipline.unix(up)).abs() <= RTC_WRITE_CLOCK_US
 }
@@ -391,10 +392,12 @@ async fn ask_servers() {
 
 /// Замер сервера. `quorum` — с ним согласны два сервера (или сервер один).
 ///
-/// Ответы SNTP не подписаны (аудит 2026-12-16, M3):
+/// Ответы SNTP не подписаны (аудит 2026-12-16, M3; решает
+/// [`wsos_clock::trust`]):
 /// - первая сверка, дальше [`PANIC_US`] от RTC, принимается, только если
 ///   согласны два сервера (RTC мог и врать, но тогда серверов двое);
-/// - после первой — замер дальше [`PANIC_US`] от RTC с его обычным сдвигом
+/// - без RTC первой верят и со слов одного, но такое время исправят двое;
+/// - после подтверждённой — замер дальше [`PANIC_US`] от RTC с его обычным сдвигом
 ///   не принимается вовсе: подделка не уводит часы шаг за шагом;
 /// - обычный сдвиг RTC подделкой не переучивается: только когда сервер
 ///   согласен с часами, а RTC — нет (его перевели).
@@ -402,38 +405,61 @@ fn accept(server: SocketAddr, sample: &Sample, quorum: bool) {
     let mut state = STATE.lock();
     let wall = now_unix_us() as i64;
     let ahead = wall - (uptime() + sample.offset);
-    let first = state.last.is_none();
-    if first && !quorum {
-        // Без RTC сравнить не с чем: как при RTC, показывающем прошлое.
-        let rtc = rtc::read_unix().unwrap_or(0) * 1_000_000;
-        let said = uptime() + sample.offset;
-        if rtc >= wsos_clock::MIN_UNIX_US && (rtc - said).abs() > PANIC_US {
+    let synced = state.last.is_some().then_some(state.confirmed);
+    let rtc_off = match synced {
+        // RTC, показывающий прошлое, — как его отсутствие.
+        None => rtc::read_unix()
+            .map(|s| s * 1_000_000)
+            .filter(|&rtc| rtc >= wsos_clock::MIN_UNIX_US)
+            .map(|rtc| rtc - (uptime() + sample.offset)),
+        Some(_) => by_rtc(&state).map(|rtc| rtc.offset - sample.offset),
+    };
+    let claim = Claim {
+        quorum,
+        synced,
+        clock_off: ahead,
+        rtc_off,
+    };
+    let first = match wsos_clock::trust(&claim) {
+        Trust::Ignore => {
             metrics::TIME_SYNC_FAILURES.inc();
-            log!(
-                "time",
-                "WARNING: {server} says the RTC is off by {} s, no second server agrees: ignored",
-                (rtc - said) / 1_000_000
-            );
+            match (synced, rtc_off) {
+                (None, Some(off)) => log!(
+                    "time",
+                    "WARNING: {server} says the RTC is off by {} s, no second server agrees: ignored",
+                    off / 1_000_000
+                ),
+                (Some(false), _) => log!(
+                    "time",
+                    "WARNING: {server} says the clock is off by {} s, no second server agrees: ignored",
+                    -ahead / 1_000_000
+                ),
+                _ => log!(
+                    "time",
+                    "WARNING: {server} says the clock is off by {} s, RTC does not agree: ignored",
+                    -ahead / 1_000_000
+                ),
+            }
             return;
         }
-    }
-    let rtc_off = by_rtc(&state).map(|rtc| (rtc.offset - sample.offset).abs());
-    if !first && (ahead.abs() > PANIC_US || rtc_off.is_some_and(|d| d > PANIC_US)) {
-        let confirmed = rtc_off.is_some_and(|d| d < 10 * PAUSE_US);
-        if !confirmed {
-            metrics::TIME_SYNC_FAILURES.inc();
-            log!(
-                "time",
-                "WARNING: {server} says the clock is off by {} s, RTC does not agree: ignored",
-                -ahead / 1_000_000
-            );
-            return;
+        Trust::Start { confirmed } => {
+            if !confirmed {
+                log!(
+                    "time",
+                    "WARNING: only {server} answers and there is no RTC to compare with: its time is used until two servers agree"
+                );
+            }
+            // Замеры RTC — с другой погрешностью и другим сдвигом.
+            state.discipline = Discipline::new();
+            state.rtc_ahead = None;
+            state.confirmed = confirmed;
+            true
         }
-    }
-    if first {
-        // Замеры RTC — с другой погрешностью и другим сдвигом.
-        state.discipline = Discipline::new();
-    }
+        Trust::Follow { confirmed } => {
+            state.confirmed = confirmed;
+            false
+        }
+    };
     state.discipline.sample(sample);
     state.last = Some((time::uptime_us(), server, ahead, sample.error));
     metrics::TIME_SYNCS.inc();
@@ -448,7 +474,7 @@ fn accept(server: SocketAddr, sample: &Sample, quorum: bool) {
     }
     // Сервер согласен с часами, RTC — нет: перевели RTC, его сдвиг —
     // заново. Скачок часов сдвиг не трогает: пауза машины RTC не сбивает.
-    if ahead.abs() <= PAUSE_US && rtc_off.is_some_and(|d| d > 10 * PAUSE_US) {
+    if ahead.abs() <= PAUSE_US && rtc_off.is_some_and(|d| d.abs() > 10 * PAUSE_US) {
         state.rtc_ahead = None;
     }
 }

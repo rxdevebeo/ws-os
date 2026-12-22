@@ -126,6 +126,66 @@ pub fn select(samples: &[Sample]) -> Option<Sample> {
         .copied()
 }
 
+/// Наибольший скачок, которому верят без подтверждения, мкс.
+pub const PANIC_US: i64 = 1_000 * US;
+/// Расхождение с RTC, по которому видно паузу машины, мкс.
+pub const PAUSE_US: i64 = US;
+
+/// Что известно о замере сервера, прежде чем ему поверить.
+#[derive(Debug, Clone, Copy)]
+pub struct Claim {
+    /// С замером согласны два сервера (или сервер один на всю настройку).
+    pub quorum: bool,
+    /// Прежние сверки: `None` — их не было, иначе подтверждены ли они
+    /// ([`Trust::Start`]).
+    pub synced: Option<bool>,
+    /// Насколько замер расходится с часами, мкс.
+    pub clock_off: i64,
+    /// То же с RTC: у первой сверки — с его показанием, дальше — с учётом
+    /// его обычного сдвига. `None` — RTC нет или он заведомо неверен.
+    pub rtc_off: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// Часы начинаются с этого замера. Без `confirmed` время принято со слов
+    /// одного сервера: согласие двух его исправит, на сколько бы они ни
+    /// расходились.
+    Start { confirmed: bool },
+    /// Обычная сверка.
+    Follow { confirmed: bool },
+    /// Не верить.
+    Ignore,
+}
+
+/// Верить ли замеру. Ответы SNTP не подписаны, поэтому далёкий от часов замер
+/// подтверждает RTC, а первый — RTC или второй сервер. Без RTC и второго
+/// сервера первый замер всё же принимается: машина без времени не проверит ни
+/// одного сертификата, — но не навсегда.
+pub fn trust(c: &Claim) -> Trust {
+    let far = |off: i64| off.abs() > PANIC_US;
+    match c.synced {
+        None => match c.rtc_off {
+            _ if c.quorum => Trust::Start { confirmed: true },
+            None => Trust::Start { confirmed: false },
+            Some(off) if far(off) => Trust::Ignore,
+            Some(_) => Trust::Start { confirmed: true },
+        },
+        // Сдвиг RTC учили по неподтверждённым часам: он не свидетель.
+        Some(false) if c.quorum && far(c.clock_off) => Trust::Start { confirmed: true },
+        Some(false) if far(c.clock_off) => Trust::Ignore,
+        Some(false) => Trust::Follow { confirmed: c.quorum },
+        Some(true) => {
+            let jump = far(c.clock_off) || c.rtc_off.is_some_and(far);
+            match c.rtc_off {
+                Some(off) if off.abs() < 10 * PAUSE_US => Trust::Follow { confirmed: true },
+                _ if jump => Trust::Ignore,
+                _ => Trust::Follow { confirmed: true },
+            }
+        }
+    }
+}
+
 /// Часы отстают больше чем на столько — шаг вперёд: машину останавливали
 /// (пауза, миграция), догонять медленно незачем.
 pub const STEP_US: i64 = 500_000;

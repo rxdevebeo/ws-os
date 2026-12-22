@@ -198,3 +198,36 @@ fn large_error_at_boot_is_stepped() {
 fn nothing_changes_without_samples() {
     assert_eq!(Discipline::new().adjust(5, NOW), Adjust::Rate(0));
 }
+
+/// Один сервер соврал машине без RTC, пока остальные молчали: часы не остаются
+/// с его временем навсегда.
+#[test]
+fn time_from_a_single_server_is_not_final() {
+    use wsos_clock::{Claim, PANIC_US, Trust, trust};
+    let far = 2 * PANIC_US;
+    let claim = |synced, quorum, clock_off, rtc_off| {
+        trust(&Claim { quorum, synced, clock_off, rtc_off })
+    };
+    // Первая сверка.
+    let start = |confirmed| Trust::Start { confirmed };
+    assert_eq!(claim(None, false, far, None), start(false));
+    assert_eq!(claim(None, true, far, None), start(true));
+    assert_eq!(claim(None, false, far, Some(-US)), start(true));
+    assert_eq!(claim(None, false, far, Some(far)), Trust::Ignore);
+    assert_eq!(claim(None, true, far, Some(far)), start(true));
+    // Время со слов одного: исправляют двое, один — нет.
+    let follow = |confirmed| Trust::Follow { confirmed };
+    assert_eq!(claim(Some(false), false, -far, None), Trust::Ignore);
+    assert_eq!(claim(Some(false), true, -far, None), start(true));
+    assert_eq!(claim(Some(false), true, -far, Some(-far)), start(true));
+    assert_eq!(claim(Some(false), false, US, None), follow(false));
+    assert_eq!(claim(Some(false), true, US, None), follow(true));
+    // Подтверждённое: далёкий замер — только с согласия RTC.
+    for quorum in [false, true] {
+        assert_eq!(claim(Some(true), quorum, far, None), Trust::Ignore);
+        assert_eq!(claim(Some(true), quorum, far, Some(far)), Trust::Ignore);
+        assert_eq!(claim(Some(true), quorum, US, Some(far)), Trust::Ignore);
+        assert_eq!(claim(Some(true), quorum, far, Some(5 * US)), follow(true));
+        assert_eq!(claim(Some(true), quorum, US, Some(20 * US)), follow(true));
+    }
+}
