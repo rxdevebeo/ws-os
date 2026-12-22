@@ -204,6 +204,15 @@ fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answe
         .map(|&i| (i, &channels[i]))
         .find(|(_, c)| c.name == name)
         .ok_or_else(|| Denied::new(404, "this app has no such channel"))?;
+    // Тело сжато или обёрнуто (`aws-chunked`), а заголовок об этом дальше не
+    // идёт: получатель принял бы испорченное содержимое.
+    if let Some((name, _)) = r.headers.iter().find(|(n, v)| {
+        n.eq_ignore_ascii_case("content-encoding")
+            && !v.eq_ignore_ascii_case("identity")
+            && !c.forward.iter().any(|f| f.eq_ignore_ascii_case(n))
+    }) {
+        return Err(Denied::new(415, format!("{name} is not in forward")));
+    }
     match &c.kind {
         Kind::Merge { .. } => {
             only_post(r, rest)?;
@@ -427,6 +436,11 @@ fn forward(
         let kind = match rule.body {
             // С границей частей, которую проверил разбор.
             rules::BodyKind::Multipart => r.content_type.as_deref(),
+            rules::BodyKind::Raw => Some(
+                r.content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream"),
+            ),
             other => other.content_type(),
         };
         (Some(rule.name.as_str()), charge, kind)
@@ -461,6 +475,10 @@ fn forward(
     };
     let body = kind.map(|kind| (kind, &r.body[..]));
     let method = method_name(r.method);
+    let (url, signature) = core
+        .signed(c, method, url, &headers, body)
+        .map_err(no_key)?;
+    headers.extend(signature.iter().map(|(n, v)| (n.as_str(), v.as_str())));
     let limits = Limits {
         silence: Duration::from_secs(*wait_s),
         ..Limits::default()
@@ -1389,6 +1407,35 @@ fields = ["q"]
         busy.store(MAX_LARGE, Ordering::Release);
         assert!(send(head("/up/file", MAX_BODY + 1)).starts_with("HTTP/1.1 503 -"));
         assert_eq!(busy.load(Ordering::Acquire), MAX_LARGE);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Подпись AWS уходит с запросом, ключ — нет; тело в чужой обёртке не
+    /// принимается.
+    #[test]
+    fn a_signed_upload_carries_no_key() {
+        let dir = scratch("aws");
+        let server = upstream(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
+        ]);
+        let policy = format!(
+            "[app.shop]\nlisten = 7001\nchannels = [\"s3\"]\n[aws.main]\nkey_id = \"AKIA1\"\nsecret = \"aws_key\"\nregion = \"eu-central-1\"\nservice = \"s3\"\n[channel.s3]\nto = \"{}\"\naws = \"main\"\noverflow = \"refuse\"\n[allow.put]\nchannel = \"s3\"\nrequest = \"PUT /*\"\nbody = \"raw\"\nper_day = 9\n",
+            server.url
+        );
+        let core = test_core(&dir, &policy);
+        std::fs::write(dir.join("secrets/aws_key"), "s3cret").unwrap();
+        let gate = Arc::new(Gate::new(core, &dir.display().to_string()));
+        let put = post("/s3/a@b.txt", "text/plain", "hello").replacen("POST", "PUT", 1);
+        let wrapped = put.replacen("\r\n", "\r\nContent-Encoding: aws-chunked\r\n", 1);
+        let answer = ask(&gate, 0, &wrapped);
+        assert!(answer.starts_with("HTTP/1.1 415 -"), "{answer}");
+        assert!(ask(&gate, 0, &put).ends_with("\r\n\r\nok"));
+        let sent = &server.requests()[0];
+        assert!(!sent.contains("s3cret"));
+        assert!(sent.contains("/a%40b.txt HTTP/1.1\r\n"), "{sent}");
+        assert!(sent.contains("\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIA1/"));
+        assert!(sent.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date,"));
+        assert!(sent.ends_with("\r\n\r\nhello"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

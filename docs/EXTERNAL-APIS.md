@@ -47,6 +47,7 @@ the release, so the application cannot change them.
 | The key in the path | `to = "https://api.example.com/bot{NAME}"` |
 | The key in the query string | `to = "https://api.example.com/v1?key={NAME}"` |
 | A short-lived token (OAuth 2.0) | `token = "NAME"` and `[token.NAME]`, [see below](#example-a-service-with-oauth-20) |
+| Every request signed for AWS (S3, SES, SNS) | `aws = "NAME"` and `[aws.NAME]`, [see below](#example-files-in-s3) |
 | The whole address is a secret (an incoming webhook) | `to = "secret:NAME"`, without `[allow.*]` rules |
 
 `{NAME}` is a name from `secrets` of the gateway. The host name is always
@@ -246,6 +247,66 @@ request = "GET /users/*"
 - If the application gets `503`, the reason is in the log and in the answer to
   `ssh HOST out`.
 
+## Example: files in S3
+
+AWS wants every request signed. `wsos-out` signs it, and the application uploads
+a file with one ordinary request. The same works for storage that is compatible
+with S3: put its address in `to` and the region it names in `region`.
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["s3"]
+
+[aws.main]
+key_id = "AKIAEXAMPLE"               # not a secret
+secret = "aws_secret"                # the secret access key
+region = "eu-central-1"
+service = "s3"
+
+[channel.s3]
+to = "https://my-bucket.s3.eu-central-1.amazonaws.com"
+aws = "main"
+overflow = "refuse"
+stream = true                        # downloads over 4 MiB
+body_mib = 20                        # uploads up to 20 MiB
+
+[allow.upload]
+channel = "s3"
+request = "PUT /photos/*"
+body = "raw"
+per_day = 5000
+
+[allow.download]
+channel = "s3"
+request = "GET /photos/*"
+
+[allow.list]
+channel = "s3"
+request = "GET /"
+body = "query"
+fields = ["list-type", "prefix", "continuation-token", "max-keys"]
+values = ["list-type=2"]
+```
+
+```js
+await fetch(`http://127.0.0.1:7001/s3/photos/${id}.jpg`, {
+  method: "PUT",
+  headers: { "Content-Type": "image/jpeg" },
+  body: file,
+});
+```
+
+- There is no rule for `DELETE`, so a captured application cannot delete
+  anything. It can still overwrite a file by its name: turn on versioning of the
+  bucket.
+- `*` is one part of the path. Files in nested folders need a rule for each
+  depth: `PUT /photos/*/*`. Use letters, digits and `-_.~@:!` in names.
+- Use plain requests, not the AWS SDK: it signs requests itself and may wrap the
+  body in its own format, which the gateway refuses with `415`.
+- Give the key the narrowest policy in AWS too: this bucket and these actions
+  only.
+
 ## Sending many messages
 
 With `overflow = "queue"` the application gets `202` at once, and the message
@@ -306,8 +367,10 @@ the log with its reason.
 ## What does not work yet
 
 - **Outgoing WebSocket** and other long-lived connections.
-- **Uploads over 64 MiB** and uploads in parts straight to storage such as S3.
-  Where the service accepts a link to a file, send the link.
+- **Uploads over 64 MiB**, also in parts. Where the service accepts a link to a
+  file, send the link.
+- **DynamoDB** and other AWS services with their own type of JSON, and signatures
+  other than AWS: exchanges, some payment systems.
 - **OAuth on behalf of a user** (a sign-in page and a refresh token). Only
   access of the application itself works.
 - **Keys of your users.** A channel has the keys you set as secrets. A service
@@ -317,6 +380,6 @@ the log with its reason.
 
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
-`final`, `wait`, `stream`, forms with files and both ways to get a token. Not
-checked: the real services (Telegram, Discord, Google, Microsoft, language model
+`final`, `wait`, `stream`, forms with files, both ways to get a token and the AWS signature. Not
+checked: the real services (Telegram, Discord, Google, Microsoft, AWS, language model
 providers) and the libraries named above.

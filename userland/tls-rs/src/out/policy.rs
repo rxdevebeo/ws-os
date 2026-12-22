@@ -2,6 +2,7 @@
 //! куда они ведут и каковы пределы. Он подписан вместе с выпуском.
 //! Неизвестный ключ — ошибка запуска: опечатка в пределе его не снимает.
 
+use super::aws;
 use super::rules::{self, Rule};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -54,6 +55,16 @@ pub enum Grant {
     Account { subject: Option<String> },
 }
 
+/// Чем подписывать запросы к AWS (SigV4).
+#[derive(Debug, Clone)]
+pub struct Aws {
+    pub name: String,
+    pub key_id: String,
+    pub secret: String,
+    pub region: String,
+    pub service: String,
+}
+
 #[derive(Debug)]
 pub enum Key {
     Secret(String),
@@ -73,6 +84,7 @@ pub struct Auth {
 pub struct Channel {
     pub name: String,
     pub auth: Option<Auth>,
+    pub aws: Option<Aws>,
     /// Постоянные заголовки; в значении бывают `{ИМЯ}` — места для секретов.
     pub headers: Vec<(String, String)>,
     /// Все секреты адреса и заголовков.
@@ -158,15 +170,20 @@ impl Policy {
             .filter(|s| s.kind == "token")
             .map(parse_token)
             .collect::<Result<Vec<_>, _>>()?;
+        let signers = sections
+            .iter()
+            .filter(|s| s.kind == "aws")
+            .map(parse_aws)
+            .collect::<Result<Vec<_>, _>>()?;
         let mut channels: Vec<Channel> = Vec::new();
         for s in &sections {
             match s.kind.as_str() {
                 "" if s.entries.is_empty() => {}
-                "app" | "allow" | "token" => {}
-                "channel" => channels.push(parse_channel(s, &tokens)?),
+                "app" | "allow" | "token" | "aws" => {}
+                "channel" => channels.push(parse_channel(s, &tokens, &signers)?),
                 _ => {
                     return Err(format!(
-                        "line {}: sections are [app.NAME], [channel.NAME], [allow.NAME] and [token.NAME]",
+                        "line {}: sections are [app.NAME], [channel.NAME], [allow.NAME], [token.NAME] and [aws.NAME]",
                         s.line
                     ));
                 }
@@ -230,6 +247,12 @@ impl Policy {
                 |c: &Channel| matches!(&c.auth, Some(Auth { key: Key::Token(n), .. }) if *n == i);
             if !channels.iter().any(uses) {
                 return Err(format!("token {}: no channel uses it", t.name));
+            }
+        }
+        for a in &signers {
+            let uses = |c: &Channel| c.aws.as_ref().is_some_and(|own| own.name == a.name);
+            if !channels.iter().any(uses) {
+                return Err(format!("aws {}: no channel uses it", a.name));
             }
         }
         Ok(Policy {
@@ -408,11 +431,11 @@ const OWN_HEADERS: [&str; 12] = [
     "webhook-signature",
 ];
 
-const COMMON: [&str; 7] = [
-    "to", "overflow", "secret", "token", "header", "headers", "forward",
+const COMMON: [&str; 8] = [
+    "aws", "to", "overflow", "secret", "token", "header", "headers", "forward",
 ];
 
-fn parse_channel(s: &Section, tokens: &[Token]) -> Result<Channel, String> {
+fn parse_channel(s: &Section, tokens: &[Token], signers: &[Aws]) -> Result<Channel, String> {
     let any = Keys { section: s };
     let at = |why: &str| format!("line {}: channel {}: {why}", s.line, s.name);
     let keys = |own: &[&str]| Keys::new(s, &[&COMMON[..], own].concat());
@@ -477,8 +500,26 @@ fn parse_channel(s: &Section, tokens: &[Token]) -> Result<Channel, String> {
     };
     let auth = parse_auth(&any, tokens, &at)?;
     let headers = parse_headers(any.list("headers")?, auth.as_ref()).map_err(|e| at(&e))?;
+    let aws = match any.str("aws")? {
+        None => None,
+        Some(_) if auth.is_some() => return Err(at("either aws or secret and token")),
+        Some(_) if matches!(kind, Kind::Merge { .. } | Kind::Lines { .. }) => {
+            return Err(at("aws is for overflow = \"queue\" or \"refuse\""));
+        }
+        Some(name) => Some(
+            signers
+                .iter()
+                .find(|a| a.name == name)
+                .ok_or_else(|| at(&format!("no [aws.{name}]")))?
+                .clone(),
+        ),
+    };
+    let signs = |n: &str| aws.is_some() && aws::OWN.contains(&n.to_ascii_lowercase().as_str());
+    if let Some((name, _)) = headers.iter().find(|(n, _)| signs(n)) {
+        return Err(at(&format!("headers: {name} is set by the signature")));
+    }
     // Ключ из `secret` и токен добавляет к списку сама отправка.
-    let mut keys: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = aws.iter().map(|a| a.secret.clone()).collect();
     for text in headers.iter().map(|(_, v)| v.as_str()).chain([to]) {
         keys.extend(secrets_in(text).unwrap_or_default());
     }
@@ -501,6 +542,7 @@ fn parse_channel(s: &Section, tokens: &[Token]) -> Result<Channel, String> {
     }
     if let Some(f) = forward.iter().find(|f| {
         !is_header_name(f)
+            || signs(f)
             || auth
                 .as_ref()
                 .is_some_and(|a| f.eq_ignore_ascii_case(&a.header))
@@ -514,6 +556,7 @@ fn parse_channel(s: &Section, tokens: &[Token]) -> Result<Channel, String> {
     Ok(Channel {
         name: s.name.clone(),
         auth,
+        aws,
         headers,
         keys,
         forward: forward.to_vec(),
@@ -639,6 +682,35 @@ fn parse_auth(
         header: header.into(),
         value: value.into(),
     }))
+}
+
+fn parse_aws(s: &Section) -> Result<Aws, String> {
+    let at = |why: &str| format!("line {}: aws {}: {why}", s.line, s.name);
+    let k = Keys::new(s, &["key_id", "secret", "region", "service"])?;
+    let key_id = k.need("key_id")?;
+    if !is_secret(key_id) {
+        return Err(at("key_id is the access key ID, not a secret"));
+    }
+    let secret = k.need("secret")?;
+    if !is_secret(secret) {
+        return Err(at("secret is a name from secrets of the manifest"));
+    }
+    let (region, service) = (k.need("region")?, k.need("service")?);
+    if ![region, service].iter().all(|t| {
+        t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }) {
+        return Err(at(
+            "region and service are like \"eu-central-1\" and \"s3\"",
+        ));
+    }
+    Ok(Aws {
+        name: s.name.clone(),
+        key_id: key_id.into(),
+        secret: secret.into(),
+        region: region.into(),
+        service: service.into(),
+    })
 }
 
 fn parse_token(s: &Section) -> Result<Token, String> {
@@ -929,6 +1001,35 @@ mod tests {
                 .unwrap_err()
                 .contains("only over https")
         );
+    }
+
+    #[test]
+    fn aws_signatures_are_checked() {
+        let good = "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[aws.main]\nkey_id = \"AKIA1\"\nsecret = \"k\"\nregion = \"eu-central-1\"\nservice = \"s3\"\n[channel.c]\nto = \"https://a.test/x\"\naws = \"main\"\noverflow = \"refuse\"\nper_day = 1\n";
+        let p = Policy::parse(good).unwrap();
+        assert!(p.channels[0].has_key());
+        assert_eq!(p.channels[0].keys, ["k"]);
+        for (from, to) in [
+            ("aws = \"main\"\n", ""),
+            ("aws = \"main\"", "aws = \"other\""),
+            ("aws = \"main\"", "aws = \"main\"\nsecret = \"k\""),
+            (
+                "aws = \"main\"",
+                "aws = \"main\"\nforward = [\"Authorization\"]",
+            ),
+            (
+                "aws = \"main\"",
+                "aws = \"main\"\nheaders = [\"X-Amz-Date: 1\"]",
+            ),
+            ("https://", "http://"),
+            ("\"refuse\"\nper_day = 1", "\"merge\""),
+            ("eu-central-1", "EU central"),
+            ("AKIA1", "a/b"),
+            ("service = \"s3\"\n", ""),
+        ] {
+            let text = good.replace(from, to);
+            assert!(Policy::parse(&text).is_err(), "{text}");
+        }
     }
 
     #[test]

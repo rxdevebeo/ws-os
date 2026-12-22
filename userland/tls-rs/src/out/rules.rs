@@ -23,6 +23,8 @@ pub enum BodyKind {
     Query,
     /// Поля и файлы частями (`multipart/form-data`).
     Multipart,
+    /// Любое тело: файл в хранилище. Содержимое и тип не проверяются.
+    Raw,
 }
 
 impl BodyKind {
@@ -31,7 +33,7 @@ impl BodyKind {
             BodyKind::Json => Some("application/json"),
             BodyKind::Form => Some("application/x-www-form-urlencoded"),
             BodyKind::Multipart => Some("multipart/form-data"),
-            BodyKind::None | BodyKind::Query => None,
+            BodyKind::None | BodyKind::Query | BodyKind::Raw => None,
         }
     }
 }
@@ -118,7 +120,8 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         Some("form") => BodyKind::Form,
         Some("query") => BodyKind::Query,
         Some("multipart") => BodyKind::Multipart,
-        Some(_) => return Err(at("body is none, json, form, query or multipart")),
+        Some("raw") => BodyKind::Raw,
+        Some(_) => return Err(at("body is none, json, form, query, multipart or raw")),
     };
     let fields = k.list("fields")?.to_vec();
     let files = k.list("files")?.to_vec();
@@ -152,7 +155,7 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
             return Err(at(&format!("{f} is limited, but is not in fields")));
         }
     }
-    if body == BodyKind::None && !fields.is_empty() {
+    if matches!(body, BodyKind::None | BodyKind::Raw) && !fields.is_empty() {
         return Err(at(
             "fields need body = \"json\", \"form\", \"query\" or \"multipart\"",
         ));
@@ -182,6 +185,10 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
 /// Части пути. Процентная запись, пустые части и точки — отказ: поставщик мог
 /// бы прочитать такой путь иначе, чем правило.
 fn segments(path: &str) -> Option<Vec<String>> {
+    // Корень — одна пустая часть: список бакета S3, SNS.
+    if path == "/" {
+        return Some(vec![String::new()]);
+    }
     let parts: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
     parts
         .iter()
@@ -245,7 +252,12 @@ impl Rule {
     }
 
     fn matches(&self, path: &[String]) -> bool {
-        self.path.len() == path.len() && self.path.iter().zip(path).all(|(w, p)| w == "*" || w == p)
+        self.path.len() == path.len()
+            && self
+                .path
+                .iter()
+                .zip(path)
+                .all(|(w, p)| w == p || (w == "*" && !p.is_empty()))
     }
 
     fn read(&self, ask: &Ask, query: Option<&str>) -> Result<Vec<(String, String)>, Denied> {
@@ -254,7 +266,7 @@ impl Rule {
             return Err(Denied::new(403, "a query string is not allowed here"));
         }
         match self.body.content_type() {
-            None if !ask.body.is_empty() => {
+            None if !ask.body.is_empty() && self.body != BodyKind::Raw => {
                 return Err(Denied::new(403, "a body is not allowed here"));
             }
             Some(want) => {
@@ -266,7 +278,7 @@ impl Rule {
             None => {}
         }
         match self.body {
-            BodyKind::None => Ok(Vec::new()),
+            BodyKind::None | BodyKind::Raw => Ok(Vec::new()),
             BodyKind::Query => {
                 form(query.unwrap_or("").as_bytes()).ok_or_else(|| bad("bad query string"))
             }
@@ -889,6 +901,27 @@ files = ["document"]
 values = ["chat_id=42"]
 per_day = 100
 "#;
+
+    #[test]
+    fn storage_takes_any_body_and_lists_its_root() {
+        let mut b = Bench::new();
+        let policy = "[app.a]\nlisten = 7001\nchannels = [\"pay\"]\n[channel.pay]\nto = \"https://b.test\"\noverflow = \"refuse\"\n[allow.put]\nchannel = \"pay\"\nrequest = \"PUT /*\"\nbody = \"raw\"\nper_day = 9\n[allow.list]\nchannel = \"pay\"\nrequest = \"GET /\"\nbody = \"query\"\nfields = [\"list-type\"]\n";
+        b.policy = Policy::parse(policy).unwrap();
+        let mut put = |target: &str, kind| b.ask(Method::Put, target, kind, "a=1;\n{");
+        assert_eq!(put("/a.txt", Some("text/plain")), Ok("put".into()));
+        assert_eq!(put("/a.txt", None), Ok("put".into()));
+        // `*` — это имя: корень и чужие действия над файлом не подходят.
+        assert_eq!(put("/", None), Err(403));
+        assert_eq!(put("/a.txt?acl", None), Err(403));
+        let mut get = |target| b.ask(Method::Get, target, None, "");
+        assert_eq!(get("/?list-type=2"), Ok("list".into()));
+        assert_eq!(get("/?list-type=2&x=1"), Err(403));
+        for target in ["", "?list-type=2", "//", "/a.txt"] {
+            assert_eq!(get(target), Err(403), "{target}");
+        }
+        let bad = policy.replace("\"raw\"", "\"raw\"\nfields = [\"a\"]");
+        assert!(Policy::parse(&bad).is_err());
+    }
 
     #[test]
     fn multipart_is_read_strictly() {

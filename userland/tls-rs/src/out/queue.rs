@@ -512,18 +512,21 @@ impl Queue {
             headers.push(("webhook-signature".into(), signature));
         }
         headers.extend(core.headers(c)?.headers);
-        let headers: Vec<(&str, &str)> = headers
+        let mut headers: Vec<(&str, &str)> = headers
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_str()))
             .collect();
+        let body = Some((m.kind.as_str(), &m.body[..]));
+        let (url, signature) = core.signed(c, "POST", url, &headers, body)?;
+        headers.extend(signature.iter().map(|(n, v)| (n.as_str(), v.as_str())));
         let limits = Limits {
             deadline: DEADLINE,
             public_only: self.targets.is_some(),
             ..Limits::default()
         };
-        let r =
-            core.http
-                .request_within("POST", &url, &headers, Some((&m.kind, &m.body)), limits)?;
+        let r = core
+            .http
+            .request_within("POST", &url, &headers, body, limits)?;
         if r.status == 401 {
             core.unauthorized(c);
         }

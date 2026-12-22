@@ -3,6 +3,7 @@
 //! Адрес выдачи — только из подписанных правил: `token_uri` из файла ключа не
 //! читается, подменённый секрет никуда ключ не уведёт.
 
+use super::aws::encoded;
 use super::policy::{Channel, Grant, Key, Token};
 use super::{Core, json, rules, unix};
 use crate::https::{Limits, Res, find};
@@ -331,20 +332,6 @@ fn assertion(rule: &Token, subject: Option<&str>, secret: &str, now: u64) -> Res
     text.push('.');
     text.push_str(&url64(&signature));
     Ok(text)
-}
-
-/// Значение для формы и для пары `Basic`: в отличие от адреса канала, `:` и
-/// `@` здесь тоже процентами.
-fn encoded(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
 }
 
 fn url64(data: &[u8]) -> String {

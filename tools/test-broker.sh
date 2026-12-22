@@ -10,7 +10,9 @@
 #   7. канал со stream = true отдаёт части ответа по мере прихода;
 #   8. форма с файлом доходит без изменений, чужое поле и лишний размер — нет;
 #   9. шлюз сам получает токен по ключу сервисного аккаунта, программа его не
-#      видит, на второй запрос новый не просит.
+#      видит, на второй запрос новый не просит;
+#  10. хранилище с подписью AWS SigV4: файл, список, чтение; чужое действие —
+#      отказ.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -67,6 +69,8 @@ python3 -I tools/ssh-keys.py host-seed "$keys/host_ed25519" >"$work/config/ssh/h
 secret=hidden-$RANDOM$RANDOM$RANDOM
 echo "$secret" >"$work/config/program/out/pay_key"
 cp "$mock/ca.pem" "$work/config/program/out/provider_ca"
+aws=aws/+$RANDOM$RANDOM$RANDOM
+echo "$aws" | tee "$mock/aws_key" >"$work/config/program/out/aws_key"
 openssl genpkey -algorithm RSA -out "$mock/account.key" 2>/dev/null
 openssl pkey -in "$mock/account.key" -pubout -out "$mock/account.pub"
 # Файл ключа — как от Google: JSON из многих строк.
@@ -80,7 +84,7 @@ rootfs=$(ROOTFS=$work/root BUN=$BUN TLS_BIN=$tls_bin tools/bun-rootfs.sh)
 cat >"$rootfs/app/out.toml" <<EOF
 [app.app]
 listen = 7001
-channels = ["pay", "events", "files", "cloud"]
+channels = ["pay", "events", "files", "cloud", "s3"]
 
 [channel.pay]
 to = "https://10.0.2.2:$MOCK_PORT"
@@ -140,6 +144,34 @@ token = "cloud"
 [allow.cloud]
 channel = "cloud"
 request = "GET /*"
+
+[aws.main]
+key_id = "AKIATEST"
+secret = "aws_key"
+region = "eu-central-1"
+service = "s3"
+
+[channel.s3]
+to = "https://10.0.2.2:$MOCK_PORT/bucket"
+overflow = "refuse"
+aws = "main"
+body_mib = 4
+
+[allow.put]
+channel = "s3"
+request = "PUT /photos/*"
+body = "raw"
+per_day = 100
+
+[allow.get]
+channel = "s3"
+request = "GET /photos/*"
+
+[allow.list]
+channel = "s3"
+request = "GET /"
+body = "query"
+fields = ["list-type", "prefix"]
 EOF
 WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" WSOS_RESTART=1 \
     MANIFEST=manifests/out-pay.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
@@ -261,6 +293,23 @@ assert len(used) == 1 and used.pop().startswith("Bearer token-"), used
 PY
 echo "ok   токен получен по ключу сервисного аккаунта один раз, программа его не видит"
 
+s3=http://127.0.0.1:7001/s3
+head -c 1500000 /dev/urandom >"$work/photo"
+sum=$(sha256sum "$work/photo" | cut -d' ' -f1)
+name='a@b:1!.jpg'
+got=$(ask "$app" "$s3/photos/$name" -X PUT -H 'Content-Type: image/jpeg' --data-binary "@$work/photo")
+[[ $got == '{}200' ]] || fail "файл в хранилище: $got"
+got=$(ask "$app" "$s3/photos/$name")
+[[ $got == "{\"sha256\": \"$sum\"}200" ]] || fail "файл из хранилища: $got"
+got=$(ask "$app" "$s3/%3Flist-type=2%26prefix=photos%252Fa")
+[[ $got == "{\"keys\": [\"/bucket/photos/$name\"]}200" ]] || fail "список хранилища: $got"
+before=$(seen)
+denied 403 "$s3/photos/$name%3Facl" -X PUT -d x
+denied 403 "$s3/photos/$name" -X DELETE
+(($(seen) == before)) || fail "чужое действие дошло до хранилища"
+grep -qF "$aws" "$mock/requests" && fail "ключ AWS ушёл с запросом"
+echo "ok   хранилище с подписью AWS: файл, чтение и список; ключ с запросом не уходит"
+
 [[ $(ask "$app" $pay/v1/refunds -d 'amount=100&currency=eur') == *201 ]] || fail "второй возврат"
 stop
 boot second
@@ -269,6 +318,7 @@ denied 429 $pay/v1/refunds -d 'amount=100&currency=eur'
 echo "ok   суточная квота пережила обрыв питания"
 
 grep -aqF "$secret" "$work"/*.log && fail "ключ в логе"
+grep -aqF "$aws" "$work"/*.log && fail "ключ AWS в логе"
 grep -aq "token-[0-9]\|BEGIN PRIVATE" "$work"/*.log && fail "токен или ключ аккаунта в логе"
 grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
 echo "ok   broker"

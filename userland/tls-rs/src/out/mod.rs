@@ -11,6 +11,7 @@ macro_rules! say {
     }};
 }
 
+pub mod aws;
 pub mod klog;
 pub mod merge;
 pub mod owner;
@@ -138,6 +139,25 @@ impl Core {
         }
         let keys = keys.into_iter().flat_map(|k| [percent(&k), k]).collect();
         Ok(Own { headers, keys })
+    }
+
+    /// Подписывает запрос канала с `aws`: адрес, каким он уйдёт, и заголовки
+    /// подписи. Без `aws` — адрес без изменений.
+    pub fn signed(
+        &self,
+        c: &Channel,
+        method: &str,
+        url: String,
+        headers: &[(&str, &str)],
+        body: Option<(&str, &[u8])>,
+    ) -> Res<(String, Vec<(String, String)>)> {
+        match &c.aws {
+            Some(a) => {
+                let secret = self.secret(&a.secret)?;
+                aws::sign(a, &secret, unix(), method, &url, headers, body)
+            }
+            None => Ok((url, Vec::new())),
+        }
     }
 
     /// Имя не задано — машину называет её адрес из лога ядра.

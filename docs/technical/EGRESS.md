@@ -134,6 +134,7 @@ Common channel keys:
 | `to` | `https://…`, `"secret:NAME"` (the address is in a secret, read on every delivery) or `"dynamic"`. In the path and the query string `{NAME}` stands for a secret: `https://api.example.com/bot{bot_token}` |
 | `secret`, `header` | The key and the header for it, `Authorization: Bearer {}` by default |
 | `token` | Instead of `secret`: a token the gateway gets itself, see [Tokens](#tokens-oauth-20) |
+| `aws` | Instead of `secret`: every request is signed for AWS, see [Signatures](#signatures-aws) |
 | `headers` | Fixed headers: `["User-Agent: my-app/1", "X-Api-Key: {NAME}"]`, where `{NAME}` stands for a secret |
 | `forward` | Program headers passed to the recipient (`queue`, `refuse`) |
 
@@ -191,6 +192,45 @@ request = "GET /files"
   server refuses the key, the owner gets a warning; the `out` command shows the
   reason.
 - Access on behalf of a user (a refresh token) is not supported.
+
+## Signatures: AWS
+
+AWS and compatible storage do not take a key in a header: every request is
+signed with it (Signature Version 4). The gateway signs, the application sends a
+plain request.
+
+```toml
+[app.shop]
+listen = 7001
+channels = ["photos"]
+
+[aws.main]
+key_id = "AKIAEXAMPLE"             # the access key ID is not a secret
+secret = "aws_secret"              # the secret access key
+region = "eu-central-1"
+service = "s3"
+
+[channel.photos]
+to = "https://my-bucket.s3.eu-central-1.amazonaws.com"
+aws = "main"
+overflow = "refuse"
+body_mib = 10
+
+[allow.upload]
+channel = "photos"
+request = "PUT /photos/*"
+body = "raw"
+per_day = 1000
+```
+
+- Works with `refuse` and `queue`. The path, the fields, the body and every
+  header from `headers` and `forward` are signed.
+- The machine clock must be right: AWS refuses a signature that is more than
+  15 minutes off.
+- Temporary keys need `headers = ["X-Amz-Security-Token: {NAME}"]`; somebody has
+  to renew the secrets. Roles of an EC2 machine are not supported.
+- JSON goes out as `application/json`. Services that ask for
+  `application/x-amz-json-1.0`, such as DynamoDB, do not work yet.
 
 ## Alerts and logs: `merge`
 
@@ -316,8 +356,8 @@ gateway closes the connection to the provider at the next part of the answer.
 
 | `[allow.*]` key | What it sets |
 | --- | --- |
-| `request` | Method and path; `*` is one path segment: `"GET /v1/payments/*"` |
-| `body` | `json`, `form`, `multipart` (a form with files), `query` (fields in the query string), `none` |
+| `request` | Method and path; `*` is one path segment: `"GET /v1/payments/*"`. `"GET /"` is the root only |
+| `body` | `json`, `form`, `multipart` (a form with files), `query` (fields in the query string), `raw` (any body up to `body_mib`, not checked, with the type the application named), `none` |
 | `fields` | Which fields may be present; no others are allowed |
 | `files` | Which parts of a `multipart` body may be files. A file cannot stand in for a field, nor a field for a file |
 | `max` | `["amount=5000"]` |
@@ -333,6 +373,8 @@ gateway closes the connection to the provider at the next part of the answer.
   six decimal places; repeated `name[]` fields and array elements add up.
 - Nested JSON fields are written with a dot (`customer.email`), array elements
   under the name of the array.
+- A body with `Content-Encoding` is refused with 415 unless that header is in
+  `forward`: the recipient would not know that the body is packed.
 - A repeated key in JSON or in a form is refused: the gateway and the provider
   could read different values. For the same reason a `multipart` body must follow
   the format exactly. What is inside a file, and its name, is not checked.

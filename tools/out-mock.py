@@ -7,10 +7,11 @@ HTTPS с ключом и сертификатом OUTDIR/server.pem. Кажды�
 в OUTDIR/requests, вместо тела больше 1 МиБ — sha256 файла
 из формы. /v1/echo возвращает заголовки запроса, как отладочный адрес.
 /v1/stream шлёт событие, через 3 секунды — второе. /token выдаёт токен по
-запросу, подписанному ключом OUTDIR/account.pub. Пока есть файл OUTDIR/down —
+запросу, подписанному ключом OUTDIR/account.pub. /bucket/… — хранилище с
+подписью AWS SigV4, ключ — в OUTDIR/aws_key. Пока есть файл OUTDIR/down —
 503, и запрос пишется в OUTDIR/refused.
 """
-import base64, hashlib, http.server, json, os, ssl, subprocess, sys, tempfile, threading, time, urllib.parse
+import base64, hashlib, hmac, http.server, json, os, ssl, subprocess, sys, tempfile, threading, time, urllib.parse
 
 out = sys.argv[2]
 lock = threading.Lock()
@@ -34,9 +35,50 @@ def token(body):
     return 200, {"access_token": f"token-{time.time_ns()}", "expires_in": 3600, "token_type": "Bearer"}
 
 
+stored = {}
+
+
+def storage(h, body):
+    """Код и ответ хранилища: подпись SigV4 для S3 считается заново."""
+    quote = lambda t, safe="": urllib.parse.quote(t, safe="-_.~" + safe)
+    head = {k.lower(): v.strip() for k, v in h.headers.items()}
+    path, _, query = h.path.partition("?")
+    path = urllib.parse.unquote(path)
+    fields = sorted((quote(n), quote(v)) for n, v in urllib.parse.parse_qsl(query, keep_blank_values=True))
+    try:
+        kind, _, rest = head["authorization"].partition(" ")
+        auth = dict(p.strip().split("=", 1) for p in rest.split(","))
+        key_id, *scope = auth["Credential"].split("/")
+        names = auth["SignedHeaders"].split(";")
+        when = time.mktime(time.strptime(head["x-amz-date"], "%Y%m%dT%H%M%SZ")) - time.timezone
+    except (KeyError, ValueError):
+        return 403, {"error": "AccessDenied"}
+    digest = hashlib.sha256(body).hexdigest()
+    text = [h.command, quote(path, "/"), "&".join(f"{n}={v}" for n, v in fields)]
+    text += [f"{n}:{' '.join(head[n].split())}" for n in names] + ["", ";".join(names), digest]
+    text = hashlib.sha256("\n".join(text).encode()).hexdigest()
+    text = "\n".join([kind, head["x-amz-date"], "/".join(scope), text])
+    key = b"AWS4" + open(f"{out}/aws_key", "rb").read().strip()
+    for part in [*scope, text]:
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    must = {"host", "content-type"} | {n for n in head if n.startswith("x-amz-")}
+    good = hmac.compare_digest(key.hex(), auth["Signature"]) and (must & set(head)) <= set(names)
+    good = good and abs(time.time() - when) < 60 and scope[1:] == ["eu-central-1", "s3", "aws4_request"]
+    if not good or head["x-amz-content-sha256"] != digest or key_id != "AKIATEST":
+        return 403, {"error": "SignatureDoesNotMatch"}
+    if h.command == "PUT":
+        stored[path] = digest
+        return 200, {}
+    if path == "/bucket/":
+        return 200, {"keys": sorted(stored)}
+    return (200, {"sha256": stored[path]}) if path in stored else (404, {"error": "NoSuchKey"})
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def answer(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.startswith("/bucket/"):
+            body = b""
         if len(body) > 1 << 20:
             # Файл — последняя часть формы.
             part = body.partition(b"filename=")[2].partition(b"\r\n\r\n")[2].rpartition(b"\r\n--")[0]
@@ -62,6 +104,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             reply = seen["headers"]
         elif self.path == "/token":
             code, reply = token(body)
+        elif self.path.startswith("/bucket/"):
+            code, reply = storage(self, raw)
         reply = json.dumps(reply).encode()
         self.send_response(503 if down else code)
         self.send_header("Content-Type", "application/json")
@@ -69,7 +113,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(reply)
 
-    do_GET = do_POST = do_DELETE = answer
+    do_GET = do_POST = do_PUT = do_DELETE = answer
 
     def log_message(self, *_):
         pass
