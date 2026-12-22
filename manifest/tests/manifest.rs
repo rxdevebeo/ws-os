@@ -2934,10 +2934,23 @@ fn console_env_refuses_config_and_proxy_names() {
         "BUNDLE_GEMFILE",
         "BUNDLER_SETUP",
         "BOOTSNAP_CACHE_DIR",
+        "MYSQL_HOME",
+        "MARIADB_HOME",
+        "DOTNET_STARTUP_HOOKS",
+        "CORECLR_PROFILER_PATH",
+        "ASPNETCORE_HOSTINGSTARTUPASSEMBLIES",
     ] {
         assert!(loads_code(name), "{name}");
     }
-    for name in ["DATABASE_URL", "PORT", "LOG_LEVEL", "NO_PROXY", "APP_PROXY_NAME"] {
+    for name in [
+        "DATABASE_URL",
+        "PORT",
+        "LOG_LEVEL",
+        "NO_PROXY",
+        "APP_PROXY_NAME",
+        "MYSQL_HOST",
+        "ASPNETCORE_ENVIRONMENT",
+    ] {
         assert!(!loads_code(name), "{name}");
     }
 }

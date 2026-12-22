@@ -135,7 +135,7 @@ pub fn check(m: &Manifest, program: &str, name: &str) -> Result<(), &'static str
 /// `volume import`) внутри любой программы и читал бы её секреты (аудит
 /// 2026-12-16, H12). В манифесте подписанного выпуска — можно.
 pub fn loads_code(name: &str) -> bool {
-    const PREFIXES: [&str; 14] = [
+    const PREFIXES: [&str; 16] = [
         "LD_",
         "PYTHON",
         "PERL",
@@ -151,8 +151,11 @@ pub fn loads_code(name: &str) -> bool {
         "OPENSSL_",
         "CADDY_",
         "FRANKENPHP_",
+        // .NET: сборки, которые среда загружает до программы, и профилировщик.
+        "DOTNET_",
+        "CORECLR_",
     ];
-    const NAMES: [&str; 25] = [
+    const NAMES: [&str; 28] = [
         "PATH",
         "GCONV_PATH",
         "LOCPATH",
@@ -180,6 +183,10 @@ pub fn loads_code(name: &str) -> bool {
         "NODE_USE_ENV_PROXY",
         // Каталоги, где среда ищет свои настройки.
         "XDG_CONFIG_HOME",
+        // Там же my.cnf, а в нём — подгружаемые модули.
+        "MYSQL_HOME",
+        "MARIADB_HOME",
+        "ASPNETCORE_HOSTINGSTARTUPASSEMBLIES",
         "HOME",
     ];
     let upper = name.to_ascii_uppercase();
