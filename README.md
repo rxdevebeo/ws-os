@@ -53,6 +53,27 @@ sooner or later**. The system is designed so that a capture
   storage are built for this one task, which leaves room for isolation and checks
   without losing speed against a general-purpose stack.
 
+## Who it is for
+
+WS-OS is for solo developers and small teams that run their own web services
+but have no budget for separate security infrastructure and no dedicated
+security engineer: no web application firewall, no intrusion detection, no
+security operations team watching alerts at night.
+
+For them the protection is part of the system rather than a set of products to
+buy, configure and keep in step:
+
+- **The rules are written once.** The manifest that describes the application
+  is also its security policy. There are no separate firewall, sandbox and
+  monitoring configurations to keep in agreement.
+- **Safe defaults need no expertise.** System call profiles for each runtime,
+  outbound restrictions, budgets, read-only code and the signed journal work
+  without tuning.
+- **A capture costs the attacker more than the owner.** When nobody watches the
+  server around the clock, a captured program still cannot earn, spread or
+  stay, and the owner meets the attack with a short list of console commands:
+  see the breaches, quarantine the program, roll back, restore its data.
+
 ## Goals
 
 The four goals have equal weight.
@@ -224,6 +245,12 @@ Each procedure is recorded in the signed journal.
 | AWS Nitro | Works: ENA, NVMe |
 | Google Cloud | Works: gVNIC or virtio, NVMe or virtio-scsi |
 | Azure, Hyper-V | Drivers tested in OpenVMM only, not on Azure itself |
+
+**Network addresses.** IPv4 comes from DHCP or from a static address in the
+manifest or in a deployment secret. IPv6 comes from router advertisements
+(SLAAC), from a DHCPv6 server when the router asks for it, as AWS and Google
+Cloud do, or from a static address. Additional addresses (Floating IP,
+failover IP) are declared per family.
 
 ## Limits
 
