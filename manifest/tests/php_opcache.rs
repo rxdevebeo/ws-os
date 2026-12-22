@@ -48,7 +48,7 @@ fn own_settings_cache() {
             .into_iter()
             .map(|(n, _)| n)
             .collect();
-        assert_eq!(names, ["web", "laravel"]);
+        assert_eq!(names, ["web", "pages", "laravel"]);
     }
 }
 
@@ -96,7 +96,7 @@ fn command_and_caddyfile_override_files() {
     let caddy = "{\n\tfrankenphp {\n\t\tphp_ini opcache.validate_timestamps 0\n\t\tphp_ini {\n\t\t\topcache.file_update_protection 0\n\t\t}\n\t}\n}\n";
     assert_eq!(idle(FRANKEN, &[("etc/frankenphp/Caddyfile", caddy)]), []);
     // Без файлов настроек FrankenPHP берёт умолчания PHP.
-    assert_eq!(idle(FRANKEN, &[]).len(), 2);
+    assert_eq!(idle(FRANKEN, &[]).len(), 3);
 }
 
 #[test]

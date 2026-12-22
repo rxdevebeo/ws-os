@@ -1,5 +1,5 @@
 # FrankenPHP (tools/test-frankenphp.sh): WordPress обычным
-# режимом, Laravel с Octane в режиме worker, самопроверка PHP. APP_KEY
+# режимом и с заранее загруженным ядром (pages), Laravel с Octane в режиме worker, самопроверка PHP. APP_KEY
 # подставляет проверка; на сервере он — секрет (secret_env). MAX_TIME —
 # предел времени запроса по часам, меньше срока ответа шлюза (30 с).
 
@@ -24,6 +24,18 @@ health = "/healthz"
 memory_mib = 768
 seal = true
 env = ["OPENSSL_CONF=/etc/ssl/openssl.cnf", "SITE=/app/wordpress", "RULES=/etc/frankenphp/wordpress.caddy", "MAX_TIME=20"]
+
+# Страницы для посетителей без входа ждут уже загруженного WordPress. Нужен
+# обязательный плагин: сайт собирает tools/frankenphp/wordpress.sh.
+[program.pages]
+command = ["/bin/frankenphp", "run", "--config", "/etc/frankenphp/Caddyfile"]
+profile = "frankenphp"
+file_locks = true
+port = 3002
+health = "/healthz"
+memory_mib = 768
+seal = true
+env = ["OPENSSL_CONF=/etc/ssl/openssl.cnf", "SITE=/app/wordpress", "RULES=/etc/frankenphp/wordpress-worker.caddy", "MAX_TIME=20", "WORKERS=2"]
 
 [job.migrate]
 data = "laravel"

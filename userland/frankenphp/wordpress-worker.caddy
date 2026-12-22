@@ -1,0 +1,25 @@
+# WordPress в режиме worker: страницы для посетителей без входа отдают потоки с
+# загруженным ядром, остальное (админка, вход, REST, cookie WordPress и
+# магазина) — обычный режим. Общая память так не видит ничьей сессии.
+@page {
+	method GET HEAD
+	not file {path}
+	not path *.php *.php/* /wp-admin* /wp-content/* /wp-includes/* /wp-json* /xmlrpc*
+	not query rest_route=* preview=* customize_changeset_uuid=* wc-ajax=* add-to-cart=*
+	not header Authorization *
+	not header_regexp Cookie (?i)(wordpress|wp[-_]|woocommerce|comment_author|phpsessid|session|edd_)
+}
+route {
+	# route идёт раньше respond из Caddyfile: без этой строки проверка
+	# здоровья попала бы в WordPress.
+	respond /healthz ok
+	import /etc/frankenphp/wordpress.caddy.closed
+	handle @page {
+		root * /etc/frankenphp
+		rewrite * /wordpress-worker.php
+		php
+	}
+	handle {
+		php_server
+	}
+}

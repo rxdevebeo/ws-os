@@ -19,7 +19,8 @@ rm -rf "$rootfs"
 mkdir -p "$rootfs"/{bin,tmp,app,etc/ssl,etc/frankenphp}
 cp -L "$bin" "$rootfs/bin/frankenphp"
 cp -a "$certs/certs" "$certs/cert.pem" "$certs/openssl.cnf" "$rootfs/etc/ssl/"
-cp userland/frankenphp/{Caddyfile,*.caddy,*.worker} userland/php/php.ini "$rootfs/etc/frankenphp/"
+cp userland/frankenphp/{Caddyfile,*.caddy,*.closed,*.worker} userland/php/php.ini "$rootfs/etc/frankenphp/"
+cp userland/frankenphp/wordpress/worker.php "$rootfs/etc/frankenphp/wordpress-worker.php"
 cp userland/php/check.php "$rootfs/app/"
 for app in ${PHP_APP:-}; do cp -a "$app" "$rootfs/app/$(basename "$app")"; done
 tools/zoneinfo.sh "$rootfs"

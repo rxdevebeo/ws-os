@@ -1,4 +1,3 @@
 # WordPress обычным режимом: каждый запрос начинается с чистого состояния.
-@closed path_regexp (?i)(/\.|^/wp-config\.php|^/wp-content/uploads/.*\.(php|phtml|phar)|\.(sqlite|sql|log)$)
-respond @closed 404
+import /etc/frankenphp/wordpress.caddy.closed
 php_server

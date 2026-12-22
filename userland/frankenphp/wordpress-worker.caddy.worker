@@ -1,0 +1,4 @@
+worker {
+	file /etc/frankenphp/wordpress-worker.php
+	num {$WORKERS:2}
+}

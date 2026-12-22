@@ -2,6 +2,8 @@
 # FrankenPHP на WS-OS в QEMU, профиль frankenphp (manifests/frankenphp.toml), два ядра, серверы под печатью:
 #   - самопроверка PHP (userland/php/check.php; в этой сборке нет FTS5);
 #   - WordPress на SQLite обычным режимом: установка, вход, REST, картинка;
+#   - WordPress в режиме worker: те же проверки, страницы как обычным
+#     режимом, запросы не видят друг друга (tools/frankenphp/worker.py);
 #   - Laravel с Octane в режиме worker: записи, сессия, приложение в памяти;
 #   - max_execution_time обрывает бесконечный цикл в обоих режимах, серверы
 #     отвечают дальше; 100 страниц в 8 соединений;
@@ -14,9 +16,10 @@ cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 [[ -x $cache/dl-frankenphp/frankenphp && -d $cache/dl-php/root ]] ||
     { echo "skip frankenphp: нет FrankenPHP (tools/fetch-frankenphp.sh, tools/fetch-php.sh)"; exit 0; }
-wordpress=$(tools/php/wordpress.sh "$cache/frankenphp-site/wordpress")
+wordpress=$(tools/frankenphp/wordpress.sh "$cache/frankenphp-site/wordpress")
 laravel=$(tools/frankenphp/laravel.sh "$cache/frankenphp-site/laravel")
 echo '<?php while (true) { $x = ($x ?? 0) + 1; }' >"$wordpress/spin.php"
+cp tools/frankenphp/probe.php "$wordpress/wp-content/mu-plugins/"
 rootfs=$(PHP_APP="$wordpress $laravel" tools/frankenphp-rootfs.sh)
 source tools/qemu-server.sh
 mkdir -p out
@@ -28,6 +31,7 @@ truncate -s 512M "$data"
 export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=${MEMORY:-4G} SMP=${SMP:-2} CPU=max TIMEOUT=1200 APP_PORT=3000 DATA_DISK=$data WSOS_RESTART=1
 app=http://127.0.0.1:$((HOST_PORT + 2))
 second=http://127.0.0.1:$((HOST_PORT + 5))
+third=http://127.0.0.1:$((HOST_PORT + 6))
 said() { tr -d '\r' <"$log" | grep -a "$1" | tail -"${2:-6}"; }
 clean_log() {
     ! tr -d '\r' <"$log" | grep -a "outside profile\|not in the profile\|unsupported syscall\|EXCEPTION\|panic\|killed by\|Fatal error" |
@@ -48,8 +52,10 @@ wait_http() { # АДРЕС ПРОГРАММА
 boot() {
     start_server frankenphp "$@"
     qmp human-monitor-command "{\"command-line\": \"hostfwd_add n0 tcp:127.0.0.1:$((HOST_PORT + 5))-10.0.2.15:3001\"}" >/dev/null
+    qmp human-monitor-command "{\"command-line\": \"hostfwd_add n0 tcp:127.0.0.1:$((HOST_PORT + 6))-10.0.2.15:3002\"}" >/dev/null
     wait_http "$app/healthz" web
     wait_http "$second/up" laravel
+    wait_http "$third/healthz" pages
 }
 boot
 for ((i = 0; i < 600; i++)); do grep -aq "check.php: " "$log" && break; sleep 1; done
@@ -57,6 +63,9 @@ failed=$(tr -d '\r' <"$log" | grep -a "check\[[0-9]*\]: FAIL " || true)
 [[ $(grep -c . <<<"$failed") == 1 && $failed == *"no such module: fts5"* ]] || fail "check.php: $failed $(said 'check' 6)"
 echo "ok   check.php: $(said 'check.php: ' 1 | sed 's/.*check.php: //') (нет FTS5)"
 python3 -I tools/php/site.py "$app" || fail "WordPress: $(said 'web' 8)"
+python3 -I tools/php/site.py "$third" || fail "WordPress worker: $(said 'pages' 8)"
+[[ $(curl -s --max-time 60 "$third/healthz") == ok ]] || fail "WordPress worker: /healthz попал в WordPress"
+python3 -I tools/frankenphp/worker.py "$third" || fail "WordPress worker: $(said 'pages' 8)"
 python3 -I tools/frankenphp/site.py "$second" || fail "Laravel: $(said 'laravel' 8)"
 
 start=$(date +%s)
@@ -77,16 +86,17 @@ start=$(date +%s%N)
 seq 100 | xargs -P 8 -I{} curl -s -o /dev/null -w '%{http_code}\n' --max-time 300 "$app/?x={}" | sort | uniq -c >out/test-frankenphp-load
 [[ $(awk '$2 == 200 { print $1 }' out/test-frankenphp-load) == 100 ]] || fail "100 страниц: $(cat out/test-frankenphp-load)"
 echo "ok   WordPress: 100 страниц в 8 соединений за $((($(date +%s%N) - start) / 1000000)) мс, 4 потока"
-for name in web laravel; do
+for name in web laravel pages; do
     grep -aq "$name\[[0-9]*\]: listening: sealed" "$log" || fail "$name не запечатан: $(said "$name" 4)"
 done
 clean_log
-echo "ok   оба сервера под печатью, вызовов вне профиля нет, тихих ENOSYS $(metric user_syscall_quiet); память программ $(($(metric user_pages) / 256)) МиБ"
+echo "ok   серверы под печатью, вызовов вне профиля нет, тихих ENOSYS $(metric user_syscall_quiet); память программ $(($(metric user_pages) / 256)) МиБ"
 kill -9 "$qemu"
 wait "$qemu" 2>/dev/null || true
 cp "$log" "$log.boot1"
 boot out/test-frankenphp.img
 python3 -I tools/php/site.py "$app" again || fail "WordPress после сброса: $(said 'web' 8)"
+python3 -I tools/php/site.py "$third" again || fail "WordPress worker после сброса: $(said 'pages' 8)"
 python3 -I tools/frankenphp/site.py "$second" 10 || fail "Laravel после сброса: $(said 'laravel' 8)"
 clean_log
 echo "ok   сброс машины: WordPress и Laravel на месте"
