@@ -202,6 +202,8 @@ pub static SSH_LOGINS: Counter = Counter::new();
 pub static SSH_AUTH_FAILURES: Counter = Counter::new();
 /// Соединения SSH, сброшенные: у адреса уже есть неавторизованное (С1).
 pub static SSH_UNAUTH_REJECTED: Counter = Counter::new();
+/// Входы ограниченными ключами сверх мест, отведённых им.
+pub static SSH_LIMITED_REJECTED: Counter = Counter::new();
 pub static SSH_ACTIVE: Counter = Counter::new();
 /// Конец срока действующего сертификата TLS, секунды Unix (0 — нет).
 pub static TLS_CERT_NOT_AFTER: Counter = Counter::new();
@@ -756,6 +758,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("ssh_logins", &SSH_LOGINS),
     ("ssh_auth_failures", &SSH_AUTH_FAILURES),
     ("ssh_unauth_rejected", &SSH_UNAUTH_REJECTED),
+    ("ssh_limited_rejected", &SSH_LIMITED_REJECTED),
     ("ssh_active", &SSH_ACTIVE),
     ("tls_cert_not_after", &TLS_CERT_NOT_AFTER),
     ("boot_kernel_failed", &BOOT_KERNEL_FAILED),

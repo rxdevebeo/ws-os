@@ -28,6 +28,51 @@ struct Waiting<H> {
     known: bool,
 }
 
+/// Сеансов с ограниченными ключами (`role=deploy`, `backup`, `agent`) — всех
+/// вместе и одного ключа. Остальные обработчики ждут администратора: с
+/// украденным ключом выкатки иначе занимали бы все шесть, и отозвать его было
+/// бы неоткуда.
+pub const LIMITED: usize = 4;
+pub const LIMITED_PER_KEY: usize = 3;
+
+/// Вошедшие с ограниченными ключами.
+#[derive(Debug)]
+pub struct Limited([Option<[u8; 32]>; LIMITED]);
+
+impl Default for Limited {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Limited {
+    pub const fn new() -> Self {
+        Self([None; LIMITED])
+    }
+
+    /// `false` — мест больше нет.
+    #[must_use]
+    pub fn enter(&mut self, key: [u8; 32]) -> bool {
+        if self.0.iter().filter(|k| **k == Some(key)).count() >= LIMITED_PER_KEY {
+            return false;
+        }
+        match self.0.iter_mut().find(|k| k.is_none()) {
+            Some(free) => {
+                *free = Some(key);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Сеанс, для которого [`Limited::enter`] ответил `true`, кончился.
+    pub fn leave(&mut self, key: &[u8; 32]) {
+        if let Some(k) = self.0.iter_mut().find(|k| k.as_ref() == Some(key)) {
+            *k = None;
+        }
+    }
+}
+
 /// Ответ новому соединению.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enter<H> {
@@ -157,6 +202,23 @@ mod tests {
         s.leave(1);
         assert_eq!(s.enter(ip(5), 6, 2100, 6), Enter::Busy);
         assert_eq!(s.enter(ip(1), 7, 2150, 6), Enter::Full);
+    }
+
+    #[test]
+    fn limited_keys_leave_room_for_the_administrator() {
+        let mut s = Limited::new();
+        let (a, b) = ([1; 32], [2; 32]);
+        for _ in 0..LIMITED_PER_KEY {
+            assert!(s.enter(a));
+        }
+        assert!(!s.enter(a), "one key");
+        assert!(s.enter(b));
+        assert!(!s.enter(b), "all together");
+        s.leave(&a);
+        assert!(s.enter(b));
+        // Чужой уход места не освобождает.
+        s.leave(&[3; 32]);
+        assert!(!s.enter(a));
     }
 
     #[test]

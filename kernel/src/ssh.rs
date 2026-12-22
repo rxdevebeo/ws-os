@@ -40,7 +40,7 @@ use core::task::{Poll, Waker};
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use picoserve::io::{Read, Socket, Write};
 use smoltcp::iface::SocketHandle;
-use wsos_sshmon::seats::{Enter, Seats};
+use wsos_sshmon::seats::{Enter, Limited, Seats};
 use wsos_sshmon::{HEADER, MAX_PAYLOAD, Monitor, Reply, Request, Step};
 use wsos_vault::Zeroizing;
 
@@ -267,6 +267,8 @@ struct State {
     peer: Option<IpAddr>,
     /// Ключ входа: отзыв обрывает сеанс.
     key: Cell<Option<[u8; 32]>>,
+    /// Ключ ограниченный, и сеанс занял место в [`LIMITED`].
+    limited: Cell<bool>,
     /// Сокет соединения (защита от вытеснения после входа).
     handle: SocketHandle,
     /// Запись в канал `control`: ответы на запросы и код выхода консоли
@@ -313,6 +315,7 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
         pty: Cell::new(false),
         peer,
         key: Cell::new(None),
+        limited: Cell::new(false),
         handle: conn.handle(),
         control_write: crate::sync::AsyncLock::new("ssh control"),
     };
@@ -352,6 +355,9 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
     // оно уже освобождено (и могло быть занято другим соединением адреса).
     if state.authenticated.get() {
         LOGGED_IN.fetch_sub(1, Ordering::Relaxed);
+        if let Some(key) = state.key.get().filter(|_| state.limited.get()) {
+            LIMITED.lock().leave(&key);
+        }
     } else {
         UNAUTH.lock().leave(state.handle);
     }
@@ -372,6 +378,8 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
 static UNAUTH: crate::sync::IrqMutex<Seats<SocketHandle>> = crate::sync::IrqMutex::new("ssh-unauth", Seats::new());
 /// Вошедших сеансов: они держат обработчики.
 static LOGGED_IN: AtomicUsize = AtomicUsize::new(0);
+/// Из них — с ограниченными ключами.
+static LIMITED: crate::sync::IrqMutex<Limited> = crate::sync::IrqMutex::new("ssh-limited", Limited::new());
 
 /// Сколько новое соединение ждёт, пока прежнее неавторизованное с того же
 /// адреса войдёт или закроется (клиент повторяет попытку сразу после отказа).
@@ -551,7 +559,7 @@ async fn requests(control: &End, state: &State) -> Result<(), &'static str> {
                 Reply::Verdict(false)
             }
             Step::LoggedIn(key) => {
-                logged_in(state, key);
+                logged_in(state, key)?;
                 Reply::Verdict(true)
             }
             Step::Start { pty, command } => {
@@ -571,7 +579,21 @@ fn violation(what: &'static str) -> &'static str {
     "ssh process stopped"
 }
 
-fn logged_in(state: &State, key: [u8; 32]) {
+fn logged_in(state: &State, key: [u8; 32]) -> Result<(), &'static str> {
+    // Права — нынешние: `revoked` закроет сеанс, если они сменятся.
+    let rights = crate::keys::admit(&key, state.peer).map_err(|_| "key no longer accepted")?;
+    if rights.role != wsos_manifest::keys::Role::Admin {
+        if !LIMITED.lock().enter(key) {
+            metrics::SSH_LIMITED_REJECTED.inc();
+            log!(
+                "ssh",
+                "login with {} refused: too many sessions with limited keys",
+                crate::keys::fingerprint(&key)
+            );
+            return Err("too many sessions with limited keys");
+        }
+        state.limited.set(true);
+    }
     state.key.set(Some(key));
     state.authenticated.set(true);
     // Вошедший сеанс чужие соединения не вытесняют, и место
@@ -596,6 +618,7 @@ fn logged_in(state: &State, key: [u8; 32]) {
         &alloc::format!("{ip} {fp} session={}", state.session),
     );
     log!("ssh", "login from {ip} with {fp}");
+    Ok(())
 }
 
 /// Обрывает сеанс, когда его ключ отозван (`key del` с консоли), права ключа
