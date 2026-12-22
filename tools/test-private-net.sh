@@ -189,7 +189,12 @@ done
 r=$(ask held)
 [[ $r != *open* ]] || fail "соединения без линка не закрыты: $r"
 refused "линк пропал"
-out=$(grep -a "net: .*network private" "$log" | tail -4)
+# Строка идёт до последовательного порта не сразу.
+for ((i = 0; i < 40; i++)); do
+    out=$(grep -a "net: .*network private" "$log" | tail -4)
+    ! grep -q "ENETUNREACH" <<<"$out" || break
+    sleep 0.5
+done
 grep -q "link down" <<<"$out" && grep -q "2 connections closed" <<<"$out" && grep -q "ENETUNREACH" <<<"$out" || fail "лог: $out"
 [[ $(metric net_links_down) == 1 ]] || fail "net_links_down: $(metric net_links_down)"
 clean "линк пропал"
