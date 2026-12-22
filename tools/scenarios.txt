@@ -52,6 +52,7 @@ frame-reserve full   cause    -          tools/test-frame-reserve.sh
 # partial: a partial failure does not become downtime
 recovery      quick  partial  R5,P15     tools/test-recovery.sh
 private-net   full   partial  -          tools/test-private-net.sh
+backends      full   partial  -          tools/test-backends.sh
 services      quick  partial  P10        tools/test-services.sh
 readiness     full   partial  P5         tools/test-readiness.sh
 manifest-live full   partial  -          tools/test-manifest-live.sh

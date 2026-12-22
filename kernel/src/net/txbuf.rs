@@ -122,13 +122,26 @@ fn free_large(buf: Vec<u8>) {
 /// закрытия. Все вместе — не больше 1/8 кучи; сверх того загрузки идут с
 /// исходным окном, медленнее, но идут. Широкие (`config::RX_WIDE`, дальний
 /// клиент) берутся, только пока занято меньше половины предела.
-static GROWN: IrqMutex<Grown> = IrqMutex::new(
-    "rx grown",
-    Grown {
-        spare: Vec::new(),
-        out: 0,
-    },
-);
+///
+/// Соединения программ с другими машинами (`config::OUT_RX_GROW`) — из своего
+/// запаса, тоже в 1/8 кучи: соединение с базой живёт часами, и его буфер не
+/// должен отнимать место у загрузок клиентов.
+static GROWN: [IrqMutex<Grown>; 2] = [
+    IrqMutex::new(
+        "rx grown",
+        Grown {
+            spare: Vec::new(),
+            out: 0,
+        },
+    ),
+    IrqMutex::new(
+        "rx grown out",
+        Grown {
+            spare: Vec::new(),
+            out: 0,
+        },
+    ),
+];
 
 struct Grown {
     /// Возвращённые буферы, не больше [`GROWN_SPARE`].
@@ -139,10 +152,17 @@ struct Grown {
 
 const GROWN_SPARE: usize = 4;
 
-fn alloc_rx(len: usize) -> Option<Vec<u8>> {
+fn alloc_rx(len: usize, program: bool) -> Option<Vec<u8>> {
     let limit = (crate::memory::heap_size() / 8) as usize;
     let wide = len > crate::config::RX_GROW;
-    let reused = GROWN.with(|g| {
+    let grown = &GROWN[usize::from(program)];
+    // Программе — пока сверх запаса ядра свободна ещё 1/8 кучи: большие буферы
+    // в расчёт куч программ не входят и не должны стоить соседу соединения.
+    if program && !crate::memory::heap_allows((len + limit) as u64) {
+        metrics::RX_GROW_DENIED.inc();
+        return None;
+    }
+    let reused = grown.with(|g| {
         if g.out + len > if wide { limit / 2 } else { limit } {
             return Err(());
         }
@@ -155,7 +175,7 @@ fn alloc_rx(len: usize) -> Option<Vec<u8>> {
         Ok(None) => {
             let b = crate::memory::try_zeroed(len);
             if b.is_none() {
-                GROWN.with(|g| g.out -= len);
+                grown.with(|g| g.out -= len);
             }
             b
         }
@@ -169,9 +189,9 @@ fn alloc_rx(len: usize) -> Option<Vec<u8>> {
     buf
 }
 
-fn free_rx(buf: Vec<u8>) {
+fn free_rx(buf: Vec<u8>, program: bool) {
     let limit = (crate::memory::heap_size() / 8) as usize;
-    GROWN.with(|g| {
+    GROWN[usize::from(program)].with(|g| {
         g.out -= buf.len();
         let kept = g.spare.iter().map(Vec::len).sum::<usize>() + buf.len();
         if g.spare.len() < GROWN_SPARE && kept + g.out <= limit {

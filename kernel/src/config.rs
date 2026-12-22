@@ -254,6 +254,21 @@ pub const RX_WIDE: usize = match option_env!("WSOS_RX_WIDE_KIB") {
     Some(s) => crate::smp::parse_u64(s) as usize * 1024,
     None => 2048 * 1024,
 };
+/// До скольких байт растёт буфер приёма соединения программы с другой машиной
+/// (`user/socket.rs`): большая выборка из базы, поток сообщений очереди. С
+/// постоянными 32 КиБ при 20 мс шло 1,6 МБ/с. `WSOS_OUT_RX_GROW_KIB=0` при
+/// сборке — не растёт (A/B на стенде).
+pub const OUT_RX_GROW: usize = match option_env!("WSOS_OUT_RX_GROW_KIB") {
+    Some(s) => crate::smp::parse_u64(s) as usize * 1024,
+    None => RX_GROW,
+};
+/// И до скольких — у дальней машины, которую держит окно. 100 МБ из PostgreSQL
+/// при 20 мс (Hetzner Networks, декабрь 2026): с 2 МиБ — 1,25 с, с 4 МиБ — 0,89 с,
+/// у Ubuntu — 0,98 с.
+pub const OUT_RX_WIDE: usize = match option_env!("WSOS_OUT_RX_WIDE_KIB") {
+    Some(s) => crate::smp::parse_u64(s) as usize * 1024,
+    None => 4096 * 1024,
+};
 /// `WSOS_GATEWAY_TX_KIB=N` при сборке — `N` КиБ (A/B на стенде).
 pub const GATEWAY_TX_BUFFER: usize = match option_env!("WSOS_GATEWAY_TX_KIB") {
     Some(s) => crate::smp::parse_u64(s) as usize * 1024,

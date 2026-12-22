@@ -14,6 +14,7 @@
 use super::poll::Waiters;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
+use smoltcp::socket::tcp::RxAllowance;
 
 /// Предел кучи ядра на процесс. Bun в тестах держит около 5 МиБ (пул
 /// `listen` на 32 сокета — 3 МиБ).
@@ -38,6 +39,11 @@ pub struct HeapBudget {
     background: bool,
     /// Отказов `connect` из-за кучи ([`HeapBudget::connect_refused`]).
     refused: AtomicU64,
+    /// Большие буферы приёма исходящих соединений (`config::OUT_RX_GROW`): ещё
+    /// столько же, сколько предел, и сверх него — выросшее соединение не отнимает места у
+    /// следующих, пул открывается целиком и после большой выборки. Не больше
+    /// половины запаса всех программ (`net/txbuf.rs`): одна его не займёт.
+    grown: Arc<RxAllowance>,
 }
 
 /// Куча, записанная на процессы без порта, байт.
@@ -53,13 +59,22 @@ pub fn background_limit() -> u64 {
 impl HeapBudget {
     /// Учёт с пределом `limit` байт (из манифеста; не выше `PROC_HEAP_LIMIT` × 8).
     pub fn new(limit: u64, background: bool) -> Arc<Self> {
+        let limit = limit.min(PROC_HEAP_LIMIT * 8);
         Arc::new(Self {
             used: AtomicU64::new(0),
             peak: AtomicU64::new(0),
-            limit: limit.min(PROC_HEAP_LIMIT * 8),
+            limit,
             background,
             refused: AtomicU64::new(0),
+            grown: Arc::new(RxAllowance::new(
+                limit.min(crate::memory::heap_size() / 16) as usize,
+            )),
         })
+    }
+
+    /// Предел больших буферов приёма на все соединения процесса.
+    pub fn grown(&self) -> Arc<RxAllowance> {
+        self.grown.clone()
     }
 
     /// `connect` не получил буферов: программа видит `ENOBUFS`, неотличимый

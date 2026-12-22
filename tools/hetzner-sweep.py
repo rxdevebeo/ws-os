@@ -36,7 +36,7 @@ import urllib.request
 
 API = "https://api.hetzner.cloud/v1"
 # Метки wsos=ИМЯ всех сценариев; сверяет tools/test-hetzner-sweep.py.
-STANDS = frozenset("bench files fsync kernel loadgen private quota recovery smoke swap volume".split())
+STANDS = frozenset("backends bench files fsync kernel loadgen private quota recovery smoke swap volume".split())
 # В порядке удаления: диск, адрес и сеть освобождаются после серверов.
 KINDS = {"servers": "сервер", "volumes": "диск", "primary_ips": "адрес", "networks": "сеть"}
 HOURS = 6

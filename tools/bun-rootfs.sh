@@ -10,6 +10,7 @@
 #   ROOTFS  каталог, по умолчанию ~/.cache/wsos/rootfs-bun[-musl] (пересоздаётся)
 #   TLS_BIN терминатор TLS на Rust (tools/tls-rs.sh) — в /bin/wsos-tls; клиент
 #           ACME из той же сборки (wsos-acme рядом с ним) — в /bin/wsos-acme
+#   NODE_MODULES  каталог node_modules — в /app
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
@@ -62,5 +63,6 @@ printf 'Hello from the WS-OS rootfs!\n' >"$rootfs/etc/motd"
 # База часовых поясов (ключ timezone манифеста, localtime libc).
 tools/zoneinfo.sh "$rootfs"
 cp userland/js/*.js "$rootfs/app/"
+[[ -z ${NODE_MODULES:-} ]] || cp -a "$NODE_MODULES" "$rootfs/app/node_modules"
 tools/base-id.sh "$rootfs"
 echo "$rootfs"

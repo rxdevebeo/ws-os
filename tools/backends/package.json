@@ -1,0 +1,11 @@
+{
+  "name": "wsos-backends",
+  "private": true,
+  "description": "Клиенты внешних базы и очереди, проверенные на WS-OS (tools/test-backends.sh)",
+  "dependencies": {
+    "amqplib": "2.4.4",
+    "kafkajs": "2.2.4",
+    "mysql2": "3.27.0",
+    "pg": "8.23.1"
+  }
+}

@@ -228,8 +228,8 @@ fn hooks() {
     let _ = tcp::set_tx_buffer_hooks(tcp::TxBufferHooks {
         alloc: |n| Some(vec![0; n]),
         free: drop,
-        alloc_rx: |n| Some(vec![0; n]),
-        free_rx: drop,
+        alloc_rx: |n, _| Some(vec![0; n]),
+        free_rx: |_, _| (),
         alloc_large: |n| Some(vec![0; n]),
         free_large: drop,
     });

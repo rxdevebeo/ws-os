@@ -934,6 +934,12 @@ impl Socket {
         // (81 запрос/с против 1400 без TLS, EC2 2026-12-11).
         if remote {
             self.remote.store(true, Ordering::Relaxed);
+            // Одно окно за круг до базы: с 32 КиБ и 20 мс — 1,6 МБ/с.
+            if config::OUT_RX_GROW > RX_BUFFER {
+                socket.set_rx_allowance(budget.grown());
+                socket.set_rx_grow(config::OUT_RX_GROW);
+                socket.set_rx_wide(config::OUT_RX_WIDE);
+            }
         } else {
             socket.set_ack_delay(None);
         }

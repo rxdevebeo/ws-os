@@ -1,0 +1,44 @@
+# Настоящие внешние база и очередь в частной сети (tools/test-backends.sh):
+# PostgreSQL, MariaDB, RabbitMQ и три брокера Kafka на 10.7.0.1.
+
+dhcp = false
+ipv4_address = "10.0.2.15/24"
+ipv4_gateway = "10.0.2.2"
+
+[network.private]
+mac = "52:54:00:07:00:02"
+mtu = 1450
+ipv4_address = "10.7.0.15/24"
+
+[program.app]
+command = ["/bin/bun", "/app/backends.js"]
+profile = "bun"
+port = 3000
+memory_mib = 1024
+env = ["BACKEND_HOST=10.7.0.1"]
+outbound = ["10.7.0.1:15432@private", "10.7.0.1:13306@private", "10.7.0.1:15673@private", "10.7.0.1:19092@private", "10.7.0.1:19093@private", "10.7.0.1:19094@private"]
+outbound_conns_min = 600
+
+# Волна переподключений: четыре экземпляра теряют соединения разом. К
+# PostgreSQL — ровно по одному на экземпляр: закрытые ещё считаются.
+[program.wave]
+command = ["/bin/bun", "/app/backends.js"]
+profile = "bun"
+port = 3010
+instances = 4
+memory_mib = 384
+env = ["BACKEND_HOST=10.7.0.1", "AUTOSTART=1"]
+outbound = ["10.7.0.1:15432@private", "10.7.0.1:13306@private", "10.7.0.1:15673@private", "10.7.0.1:19092@private", "10.7.0.1:19093@private", "10.7.0.1:19094@private"]
+outbound_conns_to = ["10.7.0.1:15432@private=4"]
+outbound_conns_min = 600
+
+# Исчерпание кучи ядра: места — меньше, чем просит программа.
+[program.tight]
+command = ["/bin/bun", "/app/backends.js"]
+profile = "bun"
+port = 3020
+memory_mib = 384
+kernel_heap_kib = 4096
+env = ["BACKEND_HOST=10.7.0.1"]
+outbound = ["10.7.0.1:15432@private"]
+outbound_conns_min = 600

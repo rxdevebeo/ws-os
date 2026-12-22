@@ -1,0 +1,41 @@
+# То же, что manifests/backends.toml, на Hetzner Networks (tools/hetzner-backends.sh):
+# основная сеть — по DHCP, адрес и MAC частной — в секрете net/ipv4, базы — на 10.77.1.20.
+
+
+[network.private]
+mtu = 1450
+ipv4_gateway = "10.77.0.1"
+routes = ["10.77.0.0/16"]
+
+[program.app]
+command = ["/bin/bun", "/app/backends.js"]
+profile = "bun"
+port = 3000
+memory_mib = 3072
+env = ["BACKEND_HOST=10.77.1.20"]
+outbound = ["10.77.1.20:15432@private", "10.77.1.20:13306@private", "10.77.1.20:15673@private", "10.77.1.20:19092@private", "10.77.1.20:19093@private", "10.77.1.20:19094@private"]
+outbound_conns_min = 600
+
+# Волна переподключений: четыре экземпляра теряют соединения разом. К
+# PostgreSQL — ровно по одному на экземпляр: закрытые ещё считаются.
+[program.wave]
+command = ["/bin/bun", "/app/backends.js"]
+profile = "bun"
+port = 3010
+instances = 4
+memory_mib = 384
+env = ["BACKEND_HOST=10.77.1.20", "AUTOSTART=1"]
+outbound = ["10.77.1.20:15432@private", "10.77.1.20:13306@private", "10.77.1.20:15673@private", "10.77.1.20:19092@private", "10.77.1.20:19093@private", "10.77.1.20:19094@private"]
+outbound_conns_to = ["10.77.1.20:15432@private=4"]
+outbound_conns_min = 600
+
+# Исчерпание кучи ядра: места — меньше, чем просит программа.
+[program.tight]
+command = ["/bin/bun", "/app/backends.js"]
+profile = "bun"
+port = 3020
+memory_mib = 384
+kernel_heap_kib = 4096
+env = ["BACKEND_HOST=10.77.1.20"]
+outbound = ["10.77.1.20:15432@private"]
+outbound_conns_min = 600

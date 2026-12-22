@@ -730,11 +730,49 @@ pub struct TxBufferHooks {
     pub alloc: fn(usize) -> Option<alloc::vec::Vec<u8>>,
     pub free: fn(alloc::vec::Vec<u8>),
     /// Большой буфер приёма ([`Socket::set_rx_grow`]) и его возврат.
-    pub alloc_rx: fn(usize) -> Option<alloc::vec::Vec<u8>>,
-    pub free_rx: fn(alloc::vec::Vec<u8>),
+    /// `true` — сокет со своим пределом ([`Socket::set_rx_allowance`]).
+    pub alloc_rx: fn(usize, bool) -> Option<alloc::vec::Vec<u8>>,
+    pub free_rx: fn(alloc::vec::Vec<u8>, bool),
     /// Большой буфер отправки ([`Socket::set_tx_grow`]) и его возврат.
     pub alloc_large: fn(usize) -> Option<alloc::vec::Vec<u8>>,
     pub free_large: fn(alloc::vec::Vec<u8>),
+}
+
+/// WSOS: предел больших буферов приёма на все сокеты одного владельца
+/// ([`Socket::set_rx_allowance`]).
+#[derive(Debug)]
+pub struct RxAllowance {
+    used: core::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+impl RxAllowance {
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            used: core::sync::atomic::AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// Байт в больших буферах сейчас.
+    pub fn used(&self) -> usize {
+        self.used.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn free(&self) -> usize {
+        self.limit.saturating_sub(self.used())
+    }
+
+    fn take(&self, len: usize) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.used
+            .try_update(Relaxed, Relaxed, |u| u.checked_add(len).filter(|&n| n <= self.limit))
+            .is_ok()
+    }
+
+    fn give(&self, len: usize) {
+        self.used.fetch_sub(len, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -806,6 +844,9 @@ pub struct Socket<'a> {
     rx_streak: usize,
     /// WSOS: исходный буфер приёма, пока вместо него большой.
     rx_base: Option<SocketBuffer<'a>>,
+    /// WSOS: чей предел тратит большой буфер приёма.
+    #[cfg(feature = "alloc")]
+    rx_allowance: Option<alloc::sync::Arc<RxAllowance>>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -968,6 +1009,8 @@ impl<'a> Socket<'a> {
             rx_epoch: None,
             rx_streak: 0,
             rx_base: None,
+            #[cfg(feature = "alloc")]
+            rx_allowance: None,
             rx_buffer,
             rx_fin_received: false,
             timeout: None,
@@ -1851,14 +1894,44 @@ impl<'a> Socket<'a> {
         self.reset();
     }
 
+    /// WSOS: большие буферы приёма этого сокета — в пределе `allowance`, общем
+    /// для сокетов владельца: одна программа не заберёт их у остальных.
+    #[cfg(feature = "alloc")]
+    pub fn set_rx_allowance(&mut self, allowance: alloc::sync::Arc<RxAllowance>) {
+        debug_assert!(self.rx_base.is_none());
+        self.rx_allowance = Some(allowance);
+    }
+
+    /// Большой буфер приёма вместо прежнего большого на `held` байт (0 — его
+    /// нет): предел тратит разница, а прежний вернёт [`Self::give_rx`].
+    #[cfg(feature = "alloc")]
+    fn take_rx(&self, len: usize, held: usize) -> Option<alloc::vec::Vec<u8>> {
+        let hooks = TX_HOOKS.0.get()?;
+        let own = self.rx_allowance.as_deref();
+        if own.is_some_and(|a| !a.take(len - held)) {
+            return None;
+        }
+        let storage = (hooks.alloc_rx)(len, own.is_some());
+        if let (None, Some(a)) = (&storage, own) {
+            a.give(len - held);
+        }
+        storage
+    }
+
+    #[cfg(feature = "alloc")]
+    fn give_rx(&self, buffer: SocketBuffer<'a>) {
+        if let (Some(hooks), managed::ManagedSlice::Owned(v)) = (TX_HOOKS.0.get(), buffer.into_storage()) {
+            (hooks.free_rx)(v, self.rx_allowance.is_some());
+        }
+    }
+
     /// WSOS: пришло `arrived` байт. Весь буфер меньше чем за два пути туда и
     /// обратно — отправитель упёрся в окно: взять широкий. Медленному каналу
     /// хватает прежнего. Отказ — следующая попытка через секунду.
     fn widen_rx(&mut self, now: Instant, arrived: usize) {
         #[cfg(feature = "alloc")]
         if self.rx_base.is_some()
-            && self.rx_buffer.capacity() == self.rx_grow
-            && self.rx_wide > self.rx_grow
+            && self.rx_wide > self.rx_buffer.capacity()
             && (WIDE_RTT_MS..u32::MAX).contains(&self.rtte.min_rtt)
         {
             let (since, bytes) = self.rx_epoch.unwrap_or((now, 0));
@@ -1867,23 +1940,39 @@ impl<'a> Socket<'a> {
             }
             let bytes = bytes + arrived;
             self.rx_epoch = Some((since, bytes));
-            if bytes < self.rx_grow {
+            // Уже расширенный наполовину (места было мало) растёт дальше.
+            let held = self.rx_buffer.capacity();
+            if bytes < held {
                 return;
             }
             self.rx_epoch = Some((now, 0));
             if (now - since).total_millis() > 2 * u64::from(self.rtte.min_rtt) {
                 return;
             }
-            let Some(hooks) = TX_HOOKS.0.get() else { return };
-            let Some(storage) = (hooks.alloc_rx)(self.rx_wide) else {
+            // У владельца с пределом широкий — не больше половины свободного:
+            // одно соединение не оставит остальным исходных буферов.
+            let mut size = self.rx_wide;
+            if let Some(own) = &self.rx_allowance {
+                while size > held && size - held > own.free() / 2 {
+                    size /= 2;
+                }
+            }
+            // Общий запас на малой машине меньше широкого буфера: взять, сколько даст.
+            let mut storage = None;
+            while size > held {
+                storage = self.take_rx(size, held);
+                if storage.is_some() || self.rx_allowance.is_none() {
+                    break;
+                }
+                size /= 2;
+            }
+            let Some(storage) = storage else {
                 self.rx_epoch = Some((now + Duration::from_secs(1), 0));
                 return;
             };
             let wide = self.rx_buffer.moved_into(storage);
             let grown = mem::replace(&mut self.rx_buffer, wide);
-            if let managed::ManagedSlice::Owned(v) = grown.into_storage() {
-                (hooks.free_rx)(v);
-            }
+            self.give_rx(grown);
         }
         let _ = (now, arrived);
     }
@@ -1899,8 +1988,7 @@ impl<'a> Socket<'a> {
             if self.remote_win_scale.is_none() {
                 return;
             }
-            let Some(hooks) = TX_HOOKS.0.get() else { return };
-            let Some(storage) = (hooks.alloc_rx)(self.rx_grow) else { return };
+            let Some(storage) = self.take_rx(self.rx_grow, 0) else { return };
             let grown = self.rx_buffer.moved_into(storage);
             self.rx_base = Some(mem::replace(&mut self.rx_buffer, grown));
         }
@@ -1913,9 +2001,10 @@ impl<'a> Socket<'a> {
         if let Some(mut base) = self.rx_base.take() {
             base.clear();
             let grown = mem::replace(&mut self.rx_buffer, base);
-            if let (Some(hooks), managed::ManagedSlice::Owned(v)) = (TX_HOOKS.0.get(), grown.into_storage()) {
-                (hooks.free_rx)(v);
+            if let Some(a) = &self.rx_allowance {
+                a.give(grown.capacity());
             }
+            self.give_rx(grown);
         }
     }
 
@@ -6650,8 +6739,8 @@ mod test {
         let _ = set_tx_buffer_hooks(TxBufferHooks {
             alloc: |n| Some(alloc::vec![0; n]),
             free: drop,
-            alloc_rx: |n| (n < REFUSED_RX).then(|| alloc::vec![0; n]),
-            free_rx: drop,
+            alloc_rx: |n, _| (n < REFUSED_RX).then(|| alloc::vec![0; n]),
+            free_rx: |_, _| (),
             // Больше 1 МиБ «нет памяти»: отказ в большом буфере.
             alloc_large: |n| (n <= 1 << 20).then(|| alloc::vec![0; n]),
             free_large: drop,
@@ -6762,6 +6851,63 @@ mod test {
         let s = run(60, 5, REFUSED_RX, 24);
         assert_eq!(s.rx_buffer.capacity(), GROWN);
         assert_eq!(s.rx_epoch, Some((Instant::from_millis(2035), 0)));
+    }
+
+    // WSOS: sockets of one owner grow within its allowance, and get it back.
+    #[test]
+    fn test_rx_allowance() {
+        set_test_hooks();
+        let own = alloc::sync::Arc::new(RxAllowance::new(3 << 18));
+        let mut sockets: Vec<TestSocket> = (0..4)
+            .map(|_| {
+                let mut s = socket_established_with_buffer_sizes(8, 64);
+                s.rx_grow = 1 << 18;
+                s.remote_win_scale = Some(0);
+                s.set_rx_allowance(own.clone());
+                s.rx_streak = 64;
+                s.rx_buffer.enqueue_slice(b"a");
+                s.grow_rx();
+                s
+            })
+            .collect();
+        let grown = |s: &TestSocket| s.rx_buffer.capacity() == 1 << 18;
+        assert_eq!(sockets.iter().map(grown).collect::<Vec<_>>(), [true, true, true, false]);
+        assert_eq!(own.used(), 3 << 18);
+        sockets[1].reset();
+        sockets[2].release_buffers();
+        assert_eq!(own.used(), 1 << 18);
+        // Широкому — не больше половины свободного (2 << 18): просил
+        // вчетверо больше прежнего, получил вдвое, а прежний большой ему зачтён.
+        let s = &mut sockets[0];
+        s.rx_wide = 1 << 20;
+        s.rtte.min_rtt = 20;
+        s.widen_rx(Instant::from_millis(1), 1 << 18);
+        assert_eq!((s.rx_buffer.capacity(), own.used()), (1 << 19, 1 << 19));
+        // Память не дали: предел не потрачен.
+        let s = &mut sockets[3];
+        s.set_rx_allowance(alloc::sync::Arc::new(RxAllowance::new(REFUSED_RX)));
+        assert!(s.take_rx(REFUSED_RX, 0).is_none());
+        assert_eq!(s.rx_allowance.as_ref().unwrap().used(), 0);
+        assert_eq!(own.used(), 1 << 19);
+        // Широкий целиком не дали — вдвое меньший.
+        let own = alloc::sync::Arc::new(RxAllowance::new(REFUSED_RX * 8));
+        s.set_rx_allowance(own.clone());
+        s.rx_streak = 64;
+        s.rx_buffer.enqueue_slice(b"a");
+        s.grow_rx();
+        s.rtte.min_rtt = 20;
+        s.rx_wide = 1 << 19;
+        s.widen_rx(Instant::from_millis(1), 1 << 18);
+        assert_eq!((s.rx_buffer.capacity(), own.used()), (1 << 19, 1 << 19));
+        // И расширенный наполовину растёт дальше.
+        s.rx_wide = REFUSED_RX;
+        s.widen_rx(Instant::from_millis(2), 1 << 19);
+        assert_eq!((s.rx_buffer.capacity(), own.used()), (REFUSED_RX / 2, REFUSED_RX / 2));
+        s.release_buffers();
+        assert_eq!(own.used(), 0);
+        let own = sockets[0].rx_allowance.clone().unwrap();
+        sockets.iter_mut().for_each(|s| s.release_buffers());
+        assert_eq!(own.used(), 0);
     }
 
     // WSOS: the handshake alone measures the path, and the scale in the
