@@ -42,6 +42,9 @@ function live(to, lines) {
 let last = {};
 
 Bun.serve({
+  // Без KVM файл в 6 МиБ идёт дольше 10 с по умолчанию, и Bun закрыл бы
+  // соединение без ответа.
+  idleTimeout: 120,
   port: Number(process.env.PORT ?? 3000),
   fetch: async (req) => {
     const url = new URL(req.url);
