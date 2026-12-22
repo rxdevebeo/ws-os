@@ -1082,13 +1082,22 @@ impl AhciDisk {
     /// Пишет куски `bufs` подряд с сектора `lba` одной командой (вместе не
     /// больше [`Self::MAX_TRANSFER`]).
     pub async fn write_gather(&self, lba: u64, bufs: &[&[u8]]) -> Result<(), AhciError> {
-        self.check_range(lba, bufs.iter().map(|b| b.len()).sum())?;
+        let len = bufs.iter().map(|b| b.len()).sum();
+        self.check_range(lba, len)?;
+        // Счёт 0 в ATA — 65536 секторов.
+        if len == 0 {
+            return Ok(());
+        }
         self.command(ATA_WRITE_DMA_EXT, lba, bufs, &mut []).await
     }
 
     /// Читает с сектора `lba` подряд в куски `bufs` одной командой.
     pub async fn read_scatter(&self, lba: u64, bufs: &mut [&mut [u8]]) -> Result<(), AhciError> {
-        self.check_range(lba, bufs.iter().map(|b| b.len()).sum())?;
+        let len = bufs.iter().map(|b| b.len()).sum();
+        self.check_range(lba, len)?;
+        if len == 0 {
+            return Ok(());
+        }
         self.command(ATA_READ_DMA_EXT, lba, &[], bufs).await
     }
 

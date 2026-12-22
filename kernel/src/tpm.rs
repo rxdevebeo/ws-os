@@ -161,8 +161,25 @@ const CMD_ADDR: u64 = 0x5c;
 const RSP_SIZE: u64 = 0x64;
 const RSP_ADDR: u64 = 0x68;
 
+/// Локальность 0 за нами, и TPM готов принять команду.
+async fn crb_ready(regs: u64) -> Result<(), &'static str> {
+    write(regs + LOC_CTRL, 1);
+    // locAssigned и tpmRegValidSts.
+    wait("access is not granted", || {
+        read(regs + LOC_STATE) & 0x82 == 0x82
+    })
+    .await?;
+    write(regs + CTRL_REQ, 1);
+    wait("not ready for a command", || read(regs + CTRL_REQ) & 1 == 0).await
+}
+
+async fn crb_idle(regs: u64) -> Result<(), &'static str> {
+    write(regs + CTRL_REQ, 2);
+    wait("does not go idle", || read(regs + CTRL_REQ) & 2 == 0).await
+}
+
 impl Port {
-    fn open(method: u32, control: u64) -> Result<Port, &'static str> {
+    async fn open(method: u32, control: u64) -> Result<Port, &'static str> {
         match method {
             START_TIS => {
                 let regs = crate::memory::map_mmio(BASE, 0x1000);
@@ -173,20 +190,27 @@ impl Port {
                 Ok(Port::Fifo { regs })
             }
             START_CRB => {
-                if control & 0xfff != 0x40 {
+                if control & 0xfff != 0x40 || control >= crate::memory::PHYS_END {
                     return Err("unexpected address of the control area");
                 }
                 let regs = crate::memory::map_mmio(control - 0x40, 0x1000);
+                // Вне готовности адреса буферов могут быть нулями или
+                // единицами (PC Client Platform TPM Profile, 6.5.3).
+                crb_ready(regs).await?;
                 let buffer = |size: u64, addr: u64| {
                     let len = read(regs + size) as usize;
                     let phys = u64::from(read(regs + addr)) | u64::from(read(regs + addr + 4)) << 32;
-                    (64..=1 << 16)
-                        .contains(&len)
+                    let end = phys.checked_add(len as u64);
+                    ((64..=1 << 16).contains(&len)
+                        && phys != 0
+                        && end.is_some_and(|end| end <= crate::memory::PHYS_END))
                         .then(|| (crate::memory::map_mmio(phys, len as u64), len))
                         .ok_or("bad buffer of the TPM")
                 };
-                let (command, command_len) = buffer(CMD_SIZE, CMD_ADDR)?;
-                let (response, response_len) = buffer(RSP_SIZE, RSP_ADDR)?;
+                let buffers = buffer(CMD_SIZE, CMD_ADDR)
+                    .and_then(|command| Ok((command, buffer(RSP_SIZE, RSP_ADDR)?)));
+                crb_idle(regs).await?;
+                let ((command, command_len), (response, response_len)) = buffers?;
                 Ok(Port::Crb {
                     regs,
                     command,
@@ -227,14 +251,7 @@ impl Port {
                 if command.len() > command_len {
                     return Err("the command is too long");
                 }
-                write(regs + LOC_CTRL, 1);
-                // locAssigned и tpmRegValidSts.
-                wait("access is not granted", || {
-                    read(regs + LOC_STATE) & 0x82 == 0x82
-                })
-                .await?;
-                write(regs + CTRL_REQ, 1);
-                wait("not ready for a command", || read(regs + CTRL_REQ) & 1 == 0).await?;
+                crb_ready(regs).await?;
                 for (at, b) in (to..).zip(command) {
                     write_byte(at, *b);
                 }
@@ -246,8 +263,7 @@ impl Port {
                 let take = |len: usize| (0..len as u64).map(|i| read_byte(response + i)).collect::<Vec<u8>>();
                 let len = answer_len(&take(10)).filter(|n| *n <= response_len);
                 let out = len.map(take).ok_or("bad answer");
-                write(regs + CTRL_REQ, 2);
-                wait("does not go idle", || read(regs + CTRL_REQ) & 2 == 0).await?;
+                crb_idle(regs).await?;
                 out
             }
         }
@@ -405,7 +421,7 @@ pub fn init() {
     let Some((method, control)) = crate::acpi::tpm2() else {
         return;
     };
-    match Port::open(method, control) {
+    match block_on(Port::open(method, control)) {
         Ok(port) => *PORT.lock() = Some(port),
         Err(e) => {
             log!("tpm", "WARNING: TPM 2.0 is not used: {e}");

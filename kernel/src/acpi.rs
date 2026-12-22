@@ -50,6 +50,20 @@ const SPACE_MEMORY: u8 = 0;
 const SPACE_IO: u8 = 1;
 const SPACE_PCI: u8 = 2;
 
+impl Gas {
+    /// Регистр существует: порт — 16 бит, физический адрес — до 52. Таблицу
+    /// с другим адресом писала неисправная прошивка: обращение по его части
+    /// попало бы в чужой регистр, отображение остановило бы загрузку.
+    fn exists(&self) -> bool {
+        match self.space {
+            SPACE_MEMORY => self.address != 0 && self.address < memory::PHYS_END,
+            SPACE_IO => self.address != 0 && self.address <= 0xffff,
+            SPACE_PCI => self.address != 0,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Mcfg {
     pub base: u64,
@@ -518,7 +532,7 @@ fn parse(rsdp: u64) -> Result<Info, &'static str> {
             b"HPET" if t.len() >= 56 => {
                 let base = u64_at(t, 44);
                 if t[40] == SPACE_MEMORY && base != 0 {
-                    info.hpet = Some(base);
+                    info.hpet = Some(base).filter(|&b| b < memory::PHYS_END - 0x400);
                 }
             }
             b"TPM2" if t.len() >= 52 => info.tpm2 = Some((u32_at(t, 48), u64_at(t, 40))),
@@ -654,14 +668,14 @@ fn fadt(t: &[u8], info: &mut Info) -> Option<u64> {
             space: t[116],
             address: u64_at(t, 120),
         };
-        if gas.address != 0 && matches!(gas.space, SPACE_MEMORY | SPACE_IO | SPACE_PCI) {
+        if gas.exists() {
             info.reset = Some((gas, t[128]));
         }
     }
     // SLEEP_CONTROL_REG (ACPI 5.0+): только у машин без PM1.
     if flags & HW_REDUCED != 0 && t.len() >= 256 {
         let gas = Gas { space: t[244], address: u64_at(t, 248) };
-        if gas.address != 0 && matches!(gas.space, SPACE_MEMORY | SPACE_IO) {
+        if gas.space != SPACE_PCI && gas.exists() {
             info.sleep_control = Some(gas);
         }
     }

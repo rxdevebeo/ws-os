@@ -1796,6 +1796,9 @@ fn init_pat() {
     );
 }
 
+/// Физический адрес занимает 52 бита.
+pub const PHYS_END: u64 = 1 << 52;
+
 pub fn map_mmio(phys: u64, size: u64) -> u64 {
     map_mmio_as(phys, size, false)
 }

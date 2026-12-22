@@ -125,8 +125,9 @@ fn hw_u64(seed: bool) -> Option<u64> {
 }
 
 fn xor_hw(seed: &mut [u8; 32], use_rdseed: bool) -> bool {
+    let mut words = [0u64; 4];
     let mut prev = None;
-    for chunk in seed.as_chunks_mut::<8>().0 {
+    for word in &mut words {
         let Some(v) = hw_u64(use_rdseed) else {
             return false;
         };
@@ -136,6 +137,9 @@ fn xor_hw(seed: &mut [u8; 32], use_rdseed: bool) -> bool {
             return false;
         }
         prev = Some(v);
+        *word = v;
+    }
+    for (chunk, v) in seed.as_chunks_mut::<8>().0.iter_mut().zip(words) {
         for (b, r) in chunk.iter_mut().zip(v.to_le_bytes()) {
             *b ^= r;
         }
@@ -288,7 +292,19 @@ pub fn virtio_seed() -> Option<[u8; 32]> {
     let mut seed = [0u8; 32];
     let mut filled = 0;
     for _ in 0..16 {
-        filled += device.request_entropy(&mut seed[filled..]).ok()?;
+        let n = device.request_entropy(&mut seed[filled..]).ok()?;
+        // Длину называет устройство: больше запрошенного — оно неисправно.
+        if n > seed.len() - filled {
+            log!(
+                "rng",
+                "WARNING: virtio-rng at {:02x}:{:02x}.{} says it gave more than was asked: ignored",
+                df.bus,
+                df.device,
+                df.function
+            );
+            return None;
+        }
+        filled += n;
         if filled == seed.len() {
             // Как у RDRAND (`hw_u64`, `xor_hw`): нули, единицы или два
             // одинаковых слова подряд — источник неисправен, его вклад не
