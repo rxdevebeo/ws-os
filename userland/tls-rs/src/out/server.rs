@@ -507,7 +507,7 @@ fn forward(
         if reply.head.status == 401 {
             core.unauthorized(c);
         }
-        return relay(core, c, reply, &hidden, stream);
+        return relay(core, c, reply, &hidden, r.method == Method::Head, stream);
     }
     let answer = core
         .http
@@ -523,7 +523,9 @@ fn forward(
         return Err(withheld(core, c));
     }
     let mut head = answer_head(core, c, &answer, &hidden)?;
-    if answer.status != 204 && answer.status != 304 {
+    if r.method == Method::Head {
+        head.push_str(&named_length(&answer));
+    } else if answer.status != 204 && answer.status != 304 {
         head.push_str(&format!("Content-Length: {}\r\n", answer.body.len()));
     }
     head.push_str("\r\n");
@@ -551,6 +553,33 @@ fn withheld(core: &Core, c: &Channel) -> Denied {
     Denied::new(502, "the answer contains the key")
 }
 
+/// Ответ на `HEAD`: длина — только со слов поставщика.
+fn named_length(answer: &https::Resp) -> String {
+    answer
+        .header("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(String::new(), |n| format!("Content-Length: {n}\r\n"))
+}
+
+/// Эти заголовки поставщика программе не идут: они про соединение с ним,
+/// шлюз пишет их сам, либо (`Set-Cookie`) заменяют ключ.
+const NOT_PASSED: [&str; 14] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authentication-info",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "content-type",
+    "retry-after",
+    "set-cookie",
+    "alt-svc",
+];
+
 /// Начало ответа программе: код и заголовки, которые она видит. Без длины и
 /// пустой строки.
 fn answer_head(
@@ -577,6 +606,30 @@ fn answer_head(
     if let Some(v) = retry {
         head.push_str(&format!("Retry-After: {v}\r\n"));
     }
+    // Названное в `Connection` — тоже только про то соединение.
+    let hop = answer.header("connection").unwrap_or("");
+    let hop: Vec<&str> = hop.split(',').map(str::trim).collect();
+    for (name, value) in &answer.headers {
+        if NOT_PASSED.iter().any(|n| name.eq_ignore_ascii_case(n))
+            || hop.iter().any(|n| name.eq_ignore_ascii_case(n))
+        {
+            continue;
+        }
+        // Ссылка на следующую страницу бывает с ключом из адреса: без неё
+        // ответ годен, поэтому пропадает только заголовок.
+        if leaks(hidden, value.as_bytes()) || leaks(hidden, name.as_bytes()) {
+            let _ = withheld(core, c);
+            continue;
+        }
+        // Библиотека программы сама пошла бы по адресу перенаправления, а
+        // ядро приняло бы это соединение за признак взлома.
+        let name = if (300..400).contains(&answer.status) && name.eq_ignore_ascii_case("location") {
+            "X-Redirect-Location"
+        } else {
+            name
+        };
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
     Ok(head)
 }
 
@@ -601,10 +654,14 @@ fn relay(
     c: &Channel,
     mut reply: https::Reply,
     hidden: &[String],
+    is_head: bool,
     stream: &mut TcpStream,
 ) -> Result<(), Denied> {
     let mut head = answer_head(core, c, &reply.head, hidden)?;
-    let empty = matches!(reply.head.status, 204 | 304);
+    if is_head {
+        head.push_str(&named_length(&reply.head));
+    }
+    let empty = is_head || matches!(reply.head.status, 204 | 304);
     let chunked = !empty && reply.length.is_none();
     if chunked {
         head.push_str("Transfer-Encoding: chunked\r\n");
@@ -1414,6 +1471,60 @@ fields = ["q"]
         assert!(send(head("/up/file", MAX_BODY + 1)).starts_with("HTTP/1.1 503 -"));
         assert_eq!(busy.load(Ordering::Acquire), MAX_LARGE);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Заголовки поставщика программа видит, кроме чужих ей и с ключом.
+    #[test]
+    fn answers_keep_their_headers() {
+        for stream in [false, true] {
+            let dir = scratch("headers");
+            let server = upstream(vec![
+                "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nX-RateLimit-Remaining: 7\r\nLink: <https://a.test/?key=s3cret>\r\nLocation: /things/1\r\nSet-Cookie: id=1\r\nConnection: close, X-Hop\r\nX-Hop: 1\r\nX-Split: a\nX-Evil: 1\r\nBad Name: 1\r\nContent-Length: 2\r\n\r\nok".into(),
+                "HTTP/1.1 302 Found\r\nLocation: https://cdn.test/f\r\nContent-Length: 0\r\n\r\n".into(),
+                "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: 1234\r\n\r\n".into(),
+            ]);
+            let policy = format!(
+                "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\nto = \"{}\"\nsecret = \"k\"\noverflow = \"refuse\"\nstream = {stream}\n[allow.get]\nchannel = \"c\"\nrequest = \"GET /x\"\n[allow.head]\nchannel = \"c\"\nrequest = \"HEAD /x\"\n",
+                server.url
+            );
+            let core = test_core(&dir, &policy);
+            std::fs::write(dir.join("secrets/k"), "s3cret").unwrap();
+            let gate = Arc::new(Gate::new(core, &dir.display().to_string()));
+            let get = "GET /c/x HTTP/1.1\r\nHost: out\r\n\r\n";
+
+            let answer = ask(&gate, 0, get);
+            assert!(answer.ends_with("\r\n\r\nok"), "{answer}");
+            for line in [
+                "ETag: \"v1\"",
+                "X-RateLimit-Remaining: 7",
+                "Location: /things/1",
+            ] {
+                assert!(
+                    answer.contains(&format!("\r\n{line}\r\n")),
+                    "{line}: {answer}"
+                );
+            }
+            for no in [
+                "Link", "s3cret", "Cookie", "X-Hop", "X-Split", "X-Evil", "Bad Name",
+            ] {
+                assert!(!answer.contains(no), "{no}: {answer}");
+            }
+            assert_eq!(answer.matches("Content-Length").count(), 1);
+            assert_eq!(gate.core.owner.warnings.lock().unwrap().len(), 1);
+
+            let answer = ask(&gate, 0, get);
+            assert!(answer.contains("\r\nX-Redirect-Location: https://cdn.test/f\r\n"));
+            assert!(!answer.contains("\r\nLocation:"));
+
+            // Размер файла без самого файла; тела у ответа на HEAD нет.
+            let answer = ask(&gate, 0, &get.replacen("GET", "HEAD", 1));
+            assert!(answer.contains("\r\nContent-Length: 1234\r\n"), "{answer}");
+            assert!(answer.contains("ETag: \"v2\"") && answer.ends_with("\r\n\r\n"));
+            assert_eq!(answer.matches("\r\n\r\n").count(), 1, "{answer}");
+            assert!(!answer.contains("chunked"), "{answer}");
+            server.requests();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// Заголовок и тип тела — из правила, а не от программы, и подписаны.

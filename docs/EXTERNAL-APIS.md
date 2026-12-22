@@ -385,6 +385,18 @@ The application posts the body to `http://127.0.0.1:7001/news`.
 - The application does not see the service's answer. When it needs one, for
   example a message id, use `refuse`.
 
+## Headers of the answer
+
+The application gets the code, the body and the headers of the answer: `ETag`,
+`Link`, `X-RateLimit-*` and the rest. It does not get `Set-Cookie`, and any
+header that contains the key is dropped. If your key goes in the query string,
+the links to the next page often contain it: take the page number from the body
+instead.
+
+The gateway does not follow redirects. Their address is in the header
+`X-Redirect-Location`; the application cannot go there unless a channel leads
+to that host.
+
 ## Using a client library
 
 A library works if it lets you change the address of the API. Give it the

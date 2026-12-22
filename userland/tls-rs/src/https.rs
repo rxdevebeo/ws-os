@@ -524,9 +524,16 @@ fn complete(data: &[u8], head_only: bool) -> Option<Res<Resp>> {
     let Some(status) = status else {
         return Some(Err("bad HTTP status line".into()));
     };
+    // Имя — слово, в значении нет управляющих знаков: одиночный `\n` разорвал
+    // бы заголовок у того, кому его перешлют.
     let headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':'))
         .map(|(n, v)| (n.trim().to_string(), v.trim().to_string()))
+        .filter(|(n, v)| {
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_graphic())
+                && !v.chars().any(|c| c.is_control() && c != '\t')
+        })
         .collect();
     let mut r = Resp {
         status,

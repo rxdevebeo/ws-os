@@ -75,7 +75,8 @@ Bun.serve({
     try {
       const body = ["POST", "PUT"].includes(req.method) ? await req.arrayBuffer() : undefined;
       const r = await fetch(to, { method: req.method, headers, body });
-      return new Response(await r.arrayBuffer(), { status: r.status });
+      const etag = r.headers.get("etag") ?? "none";
+      return new Response(await r.arrayBuffer(), { status: r.status, headers: { etag } });
     } catch (e) {
       return new Response(`failed: ${e.code}\n`, { status: 599 });
     }

@@ -112,6 +112,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(503 if down else code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(reply)))
+        self.send_header("ETag", '"v1"')
         self.end_headers()
         self.wfile.write(reply)
 

@@ -395,12 +395,19 @@ request leaves; a clock set back does not return what was spent.
 
 | Answer | When |
 | --- | --- |
-| The provider's code and body | The operation was passed on. Of the headers, `Content-Type` and `Retry-After`; redirects are not followed |
+| The provider's code and body | The operation was passed on, with the headers of the provider, see below |
 | 400, 403, 413, 415 | Cannot be parsed or is not allowed; the body `{"error":"…"}` gives the reason |
 | 404 | This program has no such channel |
 | 429 | A limit, with `Retry-After` |
 | 502 | The provider did not answer, or its answer contained the key. The operation may have run: retry with an idempotency key |
 | 503 | The key is not set, no token could be obtained, the quota cannot be written, or there are more than 32 connections or 2 large requests at once |
+
+Of the provider's headers, the application does not get `Set-Cookie` (it can
+stand in for a key), `Alt-Svc`, those about the connection, and any header with
+the key in it; the owner is warned about the last ones. Redirects are not
+followed. Their address comes as `X-Redirect-Location` instead of `Location`: a
+library would follow it by itself, and the kernel would take the forbidden
+connection for a sign of a break-in.
 
 The log has the operation, the code and the reason for a refusal, without field
 values or the query string.
