@@ -426,10 +426,10 @@ fn bun_profile_follows_admission_rules() {
 fn http_profile_has_only_its_own_calls() {
     let p = Profile::http(500);
     assert_eq!(p.name, "http");
-    assert_eq!(p.count(), Some(6));
+    assert_eq!(p.count(), Some(7));
     assert!(p.contains(500));
     assert!(!p.exec && !p.file_locks);
-    for n in ["write", "epoll_wait", "mmap", "munmap", "exit_group"] {
+    for n in ["read", "write", "epoll_wait", "mmap", "munmap", "exit_group"] {
         assert!(p.contains(u64::from(profile::number(n).unwrap())), "{n}");
     }
     assert_eq!(

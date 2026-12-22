@@ -2330,7 +2330,7 @@ impl Profile {
     /// вызов `service` (`wsos_gateway::ring3`).
     pub fn http(service: u64) -> Self {
         let mut bits = [0u64; 8];
-        let calls = ["write", "epoll_wait", "mmap", "munmap", "exit_group"];
+        let calls = ["read", "write", "epoll_wait", "mmap", "munmap", "exit_group"];
         let calls = calls.map(|c| u64::from(number(c).expect("profile names are in NAMES")));
         for nr in calls.into_iter().chain([service]) {
             bits[(nr / 64) as usize] |= 1 << (nr % 64);
