@@ -97,7 +97,12 @@ echo "ok   $FILES_BUS: у программ свои области и преде
 
 get "/fs?op=writeFile&a=/files/shared.txt&b=shared" >/dev/null || fail "запись shared.txt"
 out=$(console run reader) || fail "reader: $out; $(grep -a 'readonly:' "$log" | tail -1)"
-grep -aq "readonly: /files/shared.txt only reads" "$log" || fail "reader: $(grep -a 'readonly:' "$log" | tail -1)"
+# Последовательный порт отстаёт от консоли.
+for ((i = 0; i < 30; i++)); do
+    grep -aq "readonly: /files/shared.txt only reads" "$log" && break
+    sleep 1
+done
+((i < 30)) || fail "reader: $(grep -a 'readonly:' "$log" | tail -1)"
 get "/fs?op=unlink&a=/files/shared.txt" >/dev/null || fail "удаление shared.txt"
 echo "ok   $FILES_BUS: data_read_only: задание читает чужой файл, а изменить /files не может"
 
