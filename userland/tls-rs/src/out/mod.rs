@@ -298,3 +298,120 @@ pub fn test_core(dir: &std::path::Path, policy: &str) -> Core {
         warned: Mutex::default(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    const RULES: &str = "[app.a]\nlisten = 7001\nchannels = [\"c\", \"s\"]\n[channel.c]\nto = \"https://a.test/bot{bot}/x\"\ncert = \"own\"\nheaders = [\"X-Key: {bot}\"]\noverflow = \"refuse\"\nper_day = 1\n[channel.s]\nto = \"secret:url\"\noverflow = \"refuse\"\nper_day = 1\n";
+
+    #[test]
+    fn a_secret_that_is_not_a_key_or_an_address_is_refused() {
+        let dir = scratch("secrets");
+        let core = test_core(&dir, RULES);
+        let set = |name: &str, text: &str| {
+            std::fs::write(dir.join("secrets").join(name), text).unwrap();
+        };
+        let bot = To::Url("https://a.test/bot{bot}/x".into());
+        let address = |to: &To| core.address(to, &["https://"]);
+        assert!(address(&bot).unwrap_err().starts_with("secret bot: "));
+        for bad in ["", " \n", "a\nb", "a\tb"] {
+            set("bot", bad);
+            assert_eq!(address(&bot).unwrap_err(), "secret bot: one line expected");
+        }
+        // `..` на месте ключа увёл бы запрос на другой путь.
+        for bad in [".", ".."] {
+            set("bot", bad);
+            assert_eq!(address(&bot).unwrap_err(), "secret bot: not a key");
+        }
+        set("bot", "1:a/b?c#d%\n");
+        assert_eq!(
+            address(&bot).unwrap(),
+            "https://a.test/bot1:a%2Fb%3Fc%23d%25/x"
+        );
+        // В заголовке ключ — как есть, а искать в ответе надо обе записи.
+        let own = core.headers(&core.policy.channels[0]).unwrap();
+        assert_eq!(
+            own.headers,
+            [("X-Key".to_string(), "1:a/b?c#d%".to_string())]
+        );
+        assert!(own.keys.iter().any(|k| k == "1:a/b?c#d%"));
+        assert!(own.keys.iter().any(|k| k == "1:a%2Fb%3Fc%23d%25"));
+
+        let secret = To::Secret("url".into());
+        for bad in [
+            "http://a.test/",
+            "https://",
+            "https://a@b/",
+            "https://a.test/#x",
+        ] {
+            set("url", bad);
+            let e = address(&secret).unwrap_err();
+            assert_eq!(
+                e, "secret url: an address with https:// is expected",
+                "{bad}"
+            );
+        }
+        set("url", "https://a.test/in\n");
+        assert_eq!(address(&secret).unwrap(), "https://a.test/in");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_client_certificate_works_at_once() {
+        let dir = scratch("identity");
+        let core = test_core(&dir, RULES);
+        let channel = &core.policy.channels[0];
+        assert!(core.identity(&core.policy.channels[1]).unwrap().is_none());
+        let refused = || core.identity(channel).err().unwrap();
+        assert!(refused().starts_with("secret own: "));
+        std::fs::write(dir.join("secrets/own"), "not a certificate").unwrap();
+        assert!(refused().starts_with("secret own: "));
+        let issue = || {
+            let status = Command::new("openssl")
+                .args(["req", "-x509", "-newkey", "ec", "-pkeyopt"])
+                .args(["ec_paramgen_curve:P-256", "-nodes", "-days", "1"])
+                .args([
+                    "-subj",
+                    "/CN=client",
+                    "-keyout",
+                    "key.pem",
+                    "-out",
+                    "cert.pem",
+                ])
+                .current_dir(&dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "openssl failed");
+            let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+            std::fs::write(dir.join("secrets/own"), read("cert.pem") + &read("key.pem")).unwrap();
+        };
+        issue();
+        let first = core.identity(channel).unwrap().unwrap();
+        let again = core.identity(channel).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "built once");
+        issue();
+        let second = core.identity(channel).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_repeated_warning_does_not_hide_the_others() {
+        let dir = scratch("warn");
+        let core = test_core(&dir, RULES);
+        assert!(core.warn_hourly("a", || "first".into()));
+        assert!(!core.warn_hourly("a", || unreachable!()));
+        assert!(core.warn_hourly("b", || "other".into()));
+        assert_eq!(*core.owner.warnings.lock().unwrap(), ["first", "other"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_json_string_carries_any_text() {
+        assert_eq!(json("a\"b\\c\n\u{2028}я"), "\"a\\\"b\\\\c\\u000a\\u2028я\"");
+    }
+}

@@ -5,6 +5,7 @@ use wsos_approval::proposals::{
     DECIDED, Queue, State, TERM_US, Task, WAITING, WAITING_PER_KEY, consequences, proposable, split,
 };
 use wsos_manifest::commands::{COMMANDS, Code, Effect, Id, Level};
+use wsos_manifest::json::Json;
 
 const AGENT: [u8; 32] = [1; 32];
 const OWNER: [u8; 32] = [2; 32];
@@ -184,4 +185,125 @@ fn plan_waits_in_the_same_queue() {
     let mut q = Queue::new();
     q.resume(p);
     assert_eq!(add(&mut q, AGENT, "reboot", 0).unwrap(), n + 1);
+}
+
+/// Что консоль отдаёт о предложении `n` (`proposals --json`).
+fn shown(q: &mut Queue, n: u32, facts: &[String], now: u64) -> String {
+    let p = q.list(now).iter().find(|p| p.n == n).unwrap().clone();
+    let mut j = Json::answer();
+    p.json(&mut j, "agent key", true, facts, now);
+    j.end()
+}
+
+#[test]
+fn the_answer_names_every_state() {
+    let mut q = Queue::new();
+    let s = 1_000_000;
+    let command = Task::Command("restart web".into());
+    let p = q.add(AGENT, command, "it \"hangs\"", 7, "c0de".into(), 0);
+    let first = p.unwrap().n;
+    let facts = consequences("restart web");
+    assert_eq!(
+        shown(&mut q, first, &facts, TERM_US - 5 * s),
+        "{\"schema\":1,\"n\":1,\"state\":\"waiting\",\"code\":\"c0de\",\"kind\":\"command\",\
+         \"command\":\"restart web\",\"by\":\"agent key\",\"own\":true,\"why\":\"it \\\"hangs\\\"\",\
+         \"consequences\":[\"can be undone by another command\",\"restarts programs\"],\
+         \"revision\":7,\"expires_in_s\":5,\"result\":\"\"}\n"
+    );
+    // Решённое больше не истекает.
+    q.approve(first, "c0de", &OWNER, 7, 1).unwrap();
+    let text = shown(&mut q, first, &[], 1);
+    assert!(text.contains("\"state\":\"approved\""), "{text}");
+    assert!(text.contains("\"expires_in_s\":0,"), "{text}");
+    q.finish(first, Ok("restarted\n"));
+    let text = shown(&mut q, first, &[], 1);
+    assert!(text.contains("\"state\":\"done\"") && text.contains("\"result\":\"restarted\""));
+
+    // Отказ команды — с кодом, чужие символы в нём не проходят.
+    let failed = add(&mut q, AGENT, "restart api", 1).unwrap();
+    q.approve(failed, "c0de", &OWNER, 7, 1).unwrap();
+    q.finish(failed, Err(&Code::NotFound.with("no program \u{1b}[2K")));
+    let p = q.find(failed).unwrap();
+    assert_eq!(p.state, State::Failed);
+    assert_eq!(
+        p.result,
+        format!("{}: no program ?[2K", Code::NotFound.name())
+    );
+    // Итог несуществующего ничего не меняет.
+    q.finish(99, Ok("x"));
+    assert!(q.find(99).is_none());
+
+    let rejected = add(&mut q, AGENT, "restart db", 1).unwrap();
+    q.reject(rejected, 1).unwrap();
+    let stale = add(&mut q, AGENT, "restart db", 1).unwrap();
+    approve(&mut q, stale, "c0de", &OWNER, 8, 1).unwrap_err();
+    let expired = add(&mut q, AGENT, "restart db", 1).unwrap();
+    for (n, state) in [
+        (failed, "failed"),
+        (rejected, "rejected"),
+        (stale, "stale"),
+        (expired, "expired"),
+    ] {
+        let text = shown(&mut q, n, &[], 1 + TERM_US);
+        assert!(text.contains(&format!("\"state\":\"{state}\"")), "{text}");
+        // Решённое не подтвердить и не отклонить, и причина названа.
+        let e = q.get(n, 1 + TERM_US).unwrap_err();
+        assert_eq!(
+            (e.code, e.text),
+            (Code::Already, format!("proposal {n} is {state}"))
+        );
+        assert_eq!(q.reject(n, 1 + TERM_US).unwrap_err().code, Code::Already);
+    }
+    assert_eq!(q.get(99, 1).unwrap_err().code, Code::NotFound);
+}
+
+#[test]
+fn old_decisions_give_way_and_waiting_ones_stay() {
+    let mut q = Queue::new();
+    let kept = add(&mut q, OWNER, "reboot", 0).unwrap();
+    for i in 0..DECIDED as u32 + 3 {
+        let n = add(&mut q, AGENT, "restart web", 0).unwrap();
+        assert_eq!(n, kept + 1 + i);
+        q.reject(n, 0).unwrap();
+    }
+    // Забыты самые старые из решённых.
+    let numbers: Vec<u32> = q.list(0).iter().map(|p| p.n).collect();
+    assert_eq!(numbers.len(), 1 + DECIDED);
+    assert_eq!(numbers[..2], [kept, kept + 4]);
+    assert_eq!(q.get(kept, 0).unwrap().line, "reboot");
+}
+
+#[test]
+fn a_plan_is_named_as_a_plan() {
+    let text =
+        "plan 1\ngoal G\nstate 0123456789abcdef0123456789abcdef 7\nstep restart web\nstep reboot";
+    let mut q = Queue::new();
+    let plan = Task::Plan(Plan::parse(text).unwrap());
+    let n = q.add(AGENT, plan, "", 7, "c0de".into(), 0).unwrap().n;
+    let text = shown(&mut q, n, &[], 0);
+    assert!(
+        text.contains("\"kind\":\"plan\",\"command\":\"plan of 2 steps\""),
+        "{text}"
+    );
+    // Команда с тем же текстом — не этот план.
+    add(&mut q, AGENT, "plan of 2 steps", 0).unwrap();
+}
+
+#[test]
+fn the_person_sees_what_a_command_does() {
+    assert_eq!(consequences("status"), ["changes nothing"]);
+    assert_eq!(consequences("nonsense"), [""; 0]);
+    let danger = consequences("env set web A=1");
+    assert!(
+        danger
+            .iter()
+            .any(|c| c == "the group env can take control of programs"),
+        "{danger:?}"
+    );
+    let long = format!("env set web A={}", "x".repeat(1024));
+    let e = proposable(&long).unwrap_err();
+    assert_eq!(
+        (e.code, e.text.as_str()),
+        (Code::Usage, "the command is too long")
+    );
 }

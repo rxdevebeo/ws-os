@@ -1594,7 +1594,9 @@ day_total = ["n=100"]
         assert_eq!(keys[0].len(), 36);
         assert!(seen.iter().all(|s| s.contains("X-Request: order-1\r\n")));
         std::fs::remove_dir_all(&dir).unwrap();
-        let few = SHARED.replace("PORT", "1").replace("per_day = 4", "per_day = 1");
+        let few = SHARED
+            .replace("PORT", "1")
+            .replace("per_day = 4", "per_day = 1");
         let e = policy::Policy::parse(&few).unwrap_err();
         assert!(e.contains("2 apps share"), "{e}");
     }
@@ -1859,6 +1861,136 @@ fields = ["q"]
         // Обычный запрос на этот путь соединения не открывает.
         let answer = ask(&gate, 0, "GET /c/?v=10 HTTP/1.1\r\nHost: out\r\n\r\n");
         assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Чем кончается соединение: программа узнаёт причину, поставщик — код.
+    #[test]
+    fn a_websocket_ends_with_a_reason() {
+        use ws::tests::{masked, plain};
+        let dir = scratch("websocket-end");
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        std::fs::write(dir.join("secrets/bot"), "s3cret").unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let policy = format!(
+            "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\nto = \"http://127.0.0.1:{}\"\noverflow = \"refuse\"\n[allow.open]\nchannel = \"c\"\nrequest = \"GET /\"\nbody = \"websocket\"\n[allow.hello]\nchannel = \"c\"\nrequest = \"SEND /\"\nbody = \"json\"\nfields = [\"op\", \"token\"]\nvalues = [\"op=2\", \"token={{bot}}\"]\nper_day = 2\n",
+            listener.local_addr().unwrap().port()
+        );
+        let gate = Gate::new(test_core(&dir, &policy), &dir.display().to_string());
+        let close = |code: u16, why: &str| [&code.to_be_bytes()[..], why.as_bytes()].concat();
+        // Кадры поставщика (`None` — он обрывает соединение) и программы; что
+        // получит программа; кадры, которые получит поставщик.
+        type Frames = Vec<(u8, Vec<u8>)>;
+        type Case = (&'static str, Option<Vec<u8>>, Vec<u8>, Vec<u8>, Frames);
+        let cases: Vec<Case> = vec![
+            (
+                "ping of the provider is answered, its reason is passed",
+                Some(
+                    [
+                        plain(9, b"hi"),
+                        plain(2, b"\x00\x01"),
+                        plain(8, &close(4001, "bye")),
+                    ]
+                    .concat(),
+                ),
+                vec![],
+                [plain(2, b"\x00\x01"), plain(8, &close(4001, "bye"))].concat(),
+                vec![(10, b"hi".to_vec()), (8, close(4001, ""))],
+            ),
+            (
+                "a key in the reason is withheld",
+                Some(plain(8, &close(4004, "bad token s3cret"))),
+                vec![],
+                plain(8, &close(4004, "")),
+                vec![(8, close(4004, ""))],
+            ),
+            (
+                "a bad frame of the provider",
+                Some(vec![0xc1, 0]),
+                vec![],
+                plain(8, &close(1002, "a bad frame from the provider")),
+                vec![(8, close(1002, ""))],
+            ),
+            (
+                "a bad frame of the application",
+                Some(vec![]),
+                plain(1, b"no mask"),
+                plain(8, &close(1002, "a bad frame from the application")),
+                vec![(8, close(1002, ""))],
+            ),
+            (
+                "the application closes; its words stay here",
+                Some(vec![]),
+                [masked(10, b""), masked(8, &close(1000, "my secrets"))].concat(),
+                plain(8, &close(1000, "")),
+                vec![(8, close(1000, ""))],
+            ),
+            (
+                "the provider is gone",
+                None,
+                vec![],
+                plain(8, &close(1014, "the provider closed the connection")),
+                vec![],
+            ),
+        ];
+        let open = "GET /c/ HTTP/1.1\r\nHost: out\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        for (name, far, near, app_gets, far_gets) in cases {
+            std::thread::scope(|scope| {
+                let listener = &listener;
+                let provider = scope.spawn(move || {
+                    let (mut s, _) = listener.accept().unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let mut b = [0];
+                        s.read_exact(&mut b).unwrap();
+                        head.push(b[0]);
+                    }
+                    let head = String::from_utf8(head).unwrap();
+                    let key = head.split("Sec-WebSocket-Key: ").nth(1).unwrap();
+                    let key = ws::accept(key.split("\r\n").next().unwrap());
+                    write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {key}\r\n\r\n").unwrap();
+                    let Some(far) = far else {
+                        return Vec::new();
+                    };
+                    s.write_all(&far).unwrap();
+                    let mut wire = Vec::new();
+                    s.read_to_end(&mut wire).unwrap();
+                    let mut frames = Vec::new();
+                    let mut rest = &wire[..];
+                    while let [op, len, m0, m1, m2, m3, tail @ ..] = rest {
+                        let (body, after) = tail.split_at(usize::from(len & 0x7f));
+                        let mask = [m0, m1, m2, m3];
+                        let body = body.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]);
+                        frames.push((op & 0x0f, body.collect()));
+                        rest = after;
+                    }
+                    frames
+                });
+                let (mut app, stream) = pair();
+                app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let gate = &gate;
+                scope.spawn(move || serve(gate, &gate.core.policy.apps[0], stream, &|| false));
+                app.write_all(open.as_bytes()).unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut b = [0];
+                    app.read_exact(&mut b).unwrap();
+                    head.push(b[0]);
+                }
+                assert!(head.starts_with(b"HTTP/1.1 101 "), "{name}");
+                app.write_all(&near).unwrap();
+                let mut got = Vec::new();
+                app.read_to_end(&mut got).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&got),
+                    String::from_utf8_lossy(&app_gets),
+                    "{name}"
+                );
+                drop(app);
+                assert_eq!(provider.join().unwrap(), far_gets, "{name}");
+            });
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

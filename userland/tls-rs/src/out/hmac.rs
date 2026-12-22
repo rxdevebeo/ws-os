@@ -259,6 +259,48 @@ mod tests {
         assert!(sign(&h, |_| Ok("a".into()), at, "GET", url.into(), b"").is_err());
     }
 
+    /// Ключ в шестнадцатеричной записи (пример 2 из RFC 4231), время в
+    /// секундах; подпись base64 в строке запроса не портит адрес.
+    #[test]
+    fn a_hex_key_and_a_base64_signature_in_the_query() {
+        let h = hmac_of(
+            "text = \"{body}\"\nkey = \"hex\"\nheader = \"X-Sign: {}\"\nheaders = [\"X-Time: {time}\"]",
+        );
+        let at = Duration::from_millis(1_499_827_319_559);
+        let url = "https://a.test/x";
+        let body = b"what do ya want for nothing?";
+        let key = |_: &str| Ok("4a656665".to_string());
+        let (got, headers) = sign(&h, key, at, "POST", url.into(), body).unwrap();
+        assert_eq!(got, url);
+        let want = [
+            ("X-Time", "1499827319"),
+            (
+                "X-Sign",
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            ),
+        ];
+        assert_eq!(headers, want.map(|(n, v)| (n.to_string(), v.to_string())));
+        let e = sign(&h, |_| Ok("4a6".into()), at, "POST", url.into(), body).unwrap_err();
+        assert!(e.starts_with("secret k: the key is not in the form"), "{e}");
+        let gone = sign(
+            &h,
+            |n| Err(format!("secret {n}: gone")),
+            at,
+            "POST",
+            url.into(),
+            body,
+        );
+        assert_eq!(gone.unwrap_err(), "secret k: gone");
+
+        let h = hmac_of("text = \"{method}?{query}\"\noutput = \"base64\"\nquery = \"sig\"");
+        let url = "https://a.test/x?n=3".to_string();
+        let (got, _) = sign(&h, |_| Ok("k".into()), at, "GET", url, b"").unwrap();
+        assert_eq!(
+            got,
+            "https://a.test/x?n=3&sig=M%2BLwzx%2BvuEquc07Gt1DCiHo3shEJe%2FLUm5VwQux%2FAV0%3D"
+        );
+    }
+
     #[test]
     fn templates_are_checked() {
         let secret = |n: &str| n == "id";
