@@ -275,6 +275,8 @@ body_mib = 20                        # uploads up to 20 MiB
 channel = "s3"
 request = "PUT /photos/*"
 body = "raw"
+type = "image/jpeg"
+headers = ["If-None-Match: *"]       # do not overwrite files
 per_day = 5000
 
 [allow.download]
@@ -297,15 +299,64 @@ await fetch(`http://127.0.0.1:7001/s3/photos/${id}.jpg`, {
 });
 ```
 
-- There is no rule for `DELETE`, so a captured application cannot delete
-  anything. It can still overwrite a file by its name: turn on versioning of the
-  bucket.
+- A captured application cannot delete anything: there is no rule for `DELETE`.
+  It cannot overwrite a file either: with `If-None-Match: *` S3 answers `412`
+  when the name is taken. Not every compatible storage knows this header: check
+  yours by uploading the same name twice, or turn on versioning.
+- With `type` the application cannot store a web page under the name of a
+  picture. Leave it out if it uploads files of different types.
 - `*` is one part of the path. Files in nested folders need a rule for each
   depth: `PUT /photos/*/*`. Use letters, digits and `-_.~@:!` in names.
 - Use plain requests, not the AWS SDK: it signs requests itself and may wrap the
   body in its own format, which the gateway refuses with `415`.
 - Give the key the narrowest policy in AWS too: this bucket and these actions
   only.
+
+## Example: DynamoDB
+
+All DynamoDB operations go to one address, and the header `X-Amz-Target` names
+the operation. Put it in the rule, one rule for each operation:
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["db"]
+
+[aws.db]
+key_id = "AKIAEXAMPLE"
+secret = "aws_secret"
+region = "eu-central-1"
+service = "dynamodb"
+
+[channel.db]
+to = "https://dynamodb.eu-central-1.amazonaws.com"
+aws = "db"
+overflow = "refuse"
+
+[allow.get]
+channel = "db"
+request = "POST /"
+headers = ["X-Amz-Target: DynamoDB_20120810.GetItem"]
+body = "json"
+type = "application/x-amz-json-1.0"
+fields = ["TableName", "Key.id.S"]
+values = ["TableName=orders"]
+per_day = 100000
+
+[allow.put]
+channel = "db"
+request = "POST /"
+headers = ["X-Amz-Target: DynamoDB_20120810.PutItem"]
+body = "json"
+type = "application/x-amz-json-1.0"
+fields = ["TableName", "Item.id.S", "Item.total.N"]
+values = ["TableName=orders"]
+per_day = 10000
+```
+
+The application sends its request to `http://127.0.0.1:7001/db/` with the same
+`X-Amz-Target`: it selects the rule. Any other operation is refused. Within the
+rules a captured application can still read and write rows of this table.
 
 ## Sending many messages
 
@@ -369,8 +420,7 @@ the log with its reason.
 - **Outgoing WebSocket** and other long-lived connections.
 - **Uploads over 64 MiB**, also in parts. Where the service accepts a link to a
   file, send the link.
-- **DynamoDB** and other AWS services with their own type of JSON, and signatures
-  other than AWS: exchanges, some payment systems.
+- **Signatures other than AWS**: exchanges, some payment systems.
 - **OAuth on behalf of a user** (a sign-in page and a refresh token). Only
   access of the application itself works.
 - **Keys of your users.** A channel has the keys you set as secrets. A service
@@ -380,6 +430,6 @@ the log with its reason.
 
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
-`final`, `wait`, `stream`, forms with files, both ways to get a token and the AWS signature. Not
-checked: the real services (Telegram, Discord, Google, Microsoft, AWS, language model
-providers) and the libraries named above.
+`final`, `wait`, `stream`, forms with files, both ways to get a token, the AWS
+signature and fixed headers. Not checked: the real services (Telegram, Discord,
+Google, Microsoft, AWS, language model providers) and the libraries named above.

@@ -430,10 +430,12 @@ fn forward(
             method: r.method,
             target: rest,
             content_type: r.content_type.as_deref(),
+            headers: &r.headers,
             body: &r.body,
         };
         let (rule, charge) = rules::admit(&c.name, rules, &ask)?;
         let kind = match rule.body {
+            _ if rule.content_type.is_some() => rule.content_type.as_deref(),
             // С границей частей, которую проверил разбор.
             rules::BodyKind::Multipart => r.content_type.as_deref(),
             rules::BodyKind::Raw => Some(
@@ -443,7 +445,7 @@ fn forward(
             ),
             other => other.content_type(),
         };
-        (Some(rule.name.as_str()), charge, kind)
+        (Some(rule), charge, kind)
     };
     let no_key = |e| {
         say!("ERROR: {}: {e}", c.name);
@@ -458,6 +460,10 @@ fn forward(
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     headers.extend(forwarded(c, r));
+    if let Some(rule) = rule {
+        let own = rule.headers.iter();
+        headers.extend(own.map(|(name, value)| (name.as_str(), value.as_str())));
+    }
     let mut url = core
         .address(to, &["https://", "http://127.0.0.1:"])
         .map_err(no_key)?;
@@ -470,7 +476,7 @@ fn forward(
         hidden.push(url.clone());
     }
     let shown = match rule {
-        Some(rule) => format!("{rule}: {}", r.shown()),
+        Some(rule) => format!("{}: {}", rule.name, r.shown()),
         None => r.shown(),
     };
     let body = kind.map(|kind| (kind, &r.body[..]));
@@ -1407,6 +1413,32 @@ fields = ["q"]
         busy.store(MAX_LARGE, Ordering::Release);
         assert!(send(head("/up/file", MAX_BODY + 1)).starts_with("HTTP/1.1 503 -"));
         assert_eq!(busy.load(Ordering::Acquire), MAX_LARGE);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Заголовок и тип тела — из правила, а не от программы, и подписаны.
+    #[test]
+    fn a_rule_sets_the_operation_and_the_type() {
+        let dir = scratch("operation");
+        let server = upstream(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
+        ]);
+        let policy = format!(
+            "[app.shop]\nlisten = 7001\nchannels = [\"db\"]\n[aws.main]\nkey_id = \"AKIA1\"\nsecret = \"aws_key\"\nregion = \"eu-central-1\"\nservice = \"dynamodb\"\n[channel.db]\nto = \"http://127.0.0.1:{}\"\naws = \"main\"\noverflow = \"refuse\"\n[allow.get]\nchannel = \"db\"\nrequest = \"POST /\"\nbody = \"json\"\ntype = \"application/x-amz-json-1.0\"\nheaders = [\"X-Amz-Target: DB.Get\"]\nfields = [\"a\"]\nper_day = 9\n",
+            server.port
+        );
+        let core = test_core(&dir, &policy);
+        std::fs::write(dir.join("secrets/aws_key"), "s3cret").unwrap();
+        let gate = Arc::new(Gate::new(core, &dir.display().to_string()));
+        assert!(ask(&gate, 0, &post("/db/", JSON, "{\"a\":1}")).ends_with("\r\n\r\nok"));
+        let sent = &server.requests()[0];
+        assert!(sent.starts_with("POST / HTTP/1.1\r\n"), "{sent}");
+        assert_eq!(sent.matches("Content-Type:").count(), 1);
+        assert!(sent.contains("\r\nContent-Type: application/x-amz-json-1.0\r\n"));
+        assert!(sent.contains("\r\nX-Amz-Target: DB.Get\r\n"));
+        assert!(sent.contains(
+            "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-target,"
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -66,6 +66,8 @@ def storage(h, body):
     good = good and abs(time.time() - when) < 60 and scope[1:] == ["eu-central-1", "s3", "aws4_request"]
     if not good or head["x-amz-content-sha256"] != digest or key_id != "AKIATEST":
         return 403, {"error": "SignatureDoesNotMatch"}
+    if h.command == "PUT" and path in stored and head.get("if-none-match") == "*":
+        return 412, {"error": "PreconditionFailed"}
     if h.command == "PUT":
         stored[path] = digest
         return 200, {}

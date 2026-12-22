@@ -220,6 +220,8 @@ body_mib = 10
 channel = "photos"
 request = "PUT /photos/*"
 body = "raw"
+type = "image/jpeg"
+headers = ["If-None-Match: *"]     # S3 refuses to overwrite a file
 per_day = 1000
 ```
 
@@ -229,8 +231,10 @@ per_day = 1000
   15 minutes off.
 - Temporary keys need `headers = ["X-Amz-Security-Token: {NAME}"]`; somebody has
   to renew the secrets. Roles of an EC2 machine are not supported.
-- JSON goes out as `application/json`. Services that ask for
-  `application/x-amz-json-1.0`, such as DynamoDB, do not work yet.
+- Some services, such as DynamoDB, name the operation in the header
+  `X-Amz-Target` and have their own type of JSON: set both in the rule with
+  `headers` and `type`. Do not put `X-Amz-Target` in `forward`, otherwise the
+  application chooses the operation.
 
 ## Alerts and logs: `merge`
 
@@ -358,6 +362,8 @@ gateway closes the connection to the provider at the next part of the answer.
 | --- | --- |
 | `request` | Method and path; `*` is one path segment: `"GET /v1/payments/*"`. `"GET /"` is the root only |
 | `body` | `json`, `form`, `multipart` (a form with files), `query` (fields in the query string), `raw` (any body up to `body_mib`, not checked, with the type the application named), `none` |
+| `type` | The `Content-Type` that goes out, for `json` and `raw`. A `raw` body of another type is refused with 415 |
+| `headers` | Fixed headers of this request: `["X-Amz-Target: DynamoDB_20120810.GetItem"]`. The application cannot change them. Secrets belong in `headers` of the channel |
 | `fields` | Which fields may be present; no others are allowed |
 | `files` | Which parts of a `multipart` body may be files. A file cannot stand in for a field, nor a field for a file |
 | `max` | `["amount=5000"]` |
@@ -367,7 +373,10 @@ gateway closes the connection to the provider at the next part of the answer.
 
 - Anything the rules do not name is refused: method, path, field, query string,
   body.
-- The first rule with the method and path of a request applies to it.
+- The first rule with the method and path of a request applies to it. If that
+  rule has `headers` and the application sent one of them with another value,
+  the next rule with the same header names is tried, and no other. This is how
+  several operations share one address.
 - A field from `max`, `values` or `day_total` is required, otherwise the
   provider would use its own value. Numbers have no sign or exponent and at most
   six decimal places; repeated `name[]` fields and array elements add up.

@@ -11,8 +11,8 @@
 #   8. форма с файлом доходит без изменений, чужое поле и лишний размер — нет;
 #   9. шлюз сам получает токен по ключу сервисного аккаунта, программа его не
 #      видит, на второй запрос новый не просит;
-#  10. хранилище с подписью AWS SigV4: файл, список, чтение; чужое действие —
-#      отказ.
+#  10. хранилище с подписью AWS SigV4: файл, список, чтение; чужое действие и
+#      перезапись — отказ.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -161,6 +161,8 @@ body_mib = 4
 channel = "s3"
 request = "PUT /photos/*"
 body = "raw"
+type = "image/jpeg"
+headers = ["If-None-Match: *"]
 per_day = 100
 
 [allow.get]
@@ -299,6 +301,8 @@ sum=$(sha256sum "$work/photo" | cut -d' ' -f1)
 name='a@b:1!.jpg'
 got=$(ask "$app" "$s3/photos/$name" -X PUT -H 'Content-Type: image/jpeg' --data-binary "@$work/photo")
 [[ $got == '{}200' ]] || fail "файл в хранилище: $got"
+got=$(ask "$app" "$s3/photos/$name" -X PUT -H 'Content-Type: image/jpeg' -d other)
+[[ $got == '{"error": "PreconditionFailed"}412' ]] || fail "файл перезаписан: $got"
 got=$(ask "$app" "$s3/photos/$name")
 [[ $got == "{\"sha256\": \"$sum\"}200" ]] || fail "файл из хранилища: $got"
 got=$(ask "$app" "$s3/%3Flist-type=2%26prefix=photos%252Fa")
@@ -306,9 +310,10 @@ got=$(ask "$app" "$s3/%3Flist-type=2%26prefix=photos%252Fa")
 before=$(seen)
 denied 403 "$s3/photos/$name%3Facl" -X PUT -d x
 denied 403 "$s3/photos/$name" -X DELETE
+denied 415 "$s3/photos/page" -X PUT -H 'Content-Type: text/html' -d x
 (($(seen) == before)) || fail "чужое действие дошло до хранилища"
 grep -qF "$aws" "$mock/requests" && fail "ключ AWS ушёл с запросом"
-echo "ok   хранилище с подписью AWS: файл, чтение и список; ключ с запросом не уходит"
+echo "ok   хранилище с подписью AWS: файл, чтение и список; перезаписать нельзя, ключ с запросом не уходит"
 
 [[ $(ask "$app" $pay/v1/refunds -d 'amount=100&currency=eur') == *201 ]] || fail "второй возврат"
 stop

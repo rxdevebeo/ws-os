@@ -1,7 +1,7 @@
 //! Правила канала `refuse` (docs/technical/EGRESS.md): какие запросы пропускать, что
 //! может быть в их полях, сколько это стоит квоте. Без сети и часов.
 
-use super::policy::Keys;
+use super::policy::{Keys, parse_headers, secrets_in};
 use super::quota::{Charge, Denied, Spend};
 use wsos_http1::Method;
 use wsos_manifest::toml::Section;
@@ -45,6 +45,11 @@ pub struct Rule {
     /// Части пути; `*` — любая одна.
     path: Vec<String>,
     pub body: BodyKind,
+    /// Тип, с которым тело уходит; `None` — обычный для `body`.
+    pub content_type: Option<String>,
+    /// Постоянные заголовки. Программа их не меняет, а своим таким же может
+    /// только выбрать правило.
+    pub headers: Vec<(String, String)>,
     fields: Vec<String>,
     /// Имена частей, в которых может быть файл.
     files: Vec<String>,
@@ -60,6 +65,7 @@ pub struct Ask<'a> {
     pub method: Method,
     pub target: &'a str,
     pub content_type: Option<&'a str>,
+    pub headers: &'a [(String, String)],
     pub body: &'a [u8],
 }
 
@@ -94,6 +100,8 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
             "channel",
             "request",
             "body",
+            "type",
+            "headers",
             "fields",
             "files",
             "max",
@@ -127,6 +135,28 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
     let files = k.list("files")?.to_vec();
     if !files.is_empty() && body != BodyKind::Multipart {
         return Err(at("files need body = \"multipart\""));
+    }
+    let content_type = k.str("type")?;
+    if let Some(t) = content_type {
+        if !matches!(body, BodyKind::Json | BodyKind::Raw) {
+            return Err(at("type needs body = \"json\" or \"raw\""));
+        }
+        let word = |w: &str| {
+            !w.is_empty()
+                && w.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+        };
+        if !t.split_once('/').is_some_and(|(a, b)| word(a) && word(b)) {
+            return Err(at("type is like \"application/json\""));
+        }
+    }
+    let headers = parse_headers(k.list("headers")?, None).map_err(|e| at(&e))?;
+    // Фигурные скобки бывают и в самом значении (JSON), но не как секрет.
+    if headers
+        .iter()
+        .any(|(_, v)| secrets_in(v).is_some_and(|names| !names.is_empty()))
+    {
+        return Err(at("headers with a secret belong to the channel"));
     }
     let amounts = |key: &str| -> Result<Vec<(String, Amount)>, String> {
         k.pairs(key)?
@@ -165,6 +195,8 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         method,
         path,
         body,
+        content_type: content_type.map(str::to_string),
+        headers,
         fields,
         files,
         max,
@@ -216,10 +248,18 @@ pub fn admit<'a>(
         .filter(|p| !p.iter().any(|s| s.contains('*')))
         .ok_or_else(|| Denied::new(403, "this path is not allowed"))?;
     // Первое правило с этим методом и путём решает: второе, мягче, не
-    // обходит его пределы.
-    let rule = rules
+    // обходит его пределы. Выбрать другое программа может только среди правил
+    // с теми же заголовками: у AWS в них имя операции.
+    let mut found = rules
         .iter()
-        .find(|r| r.method == ask.method && r.matches(&path))
+        .filter(|r| r.method == ask.method && r.matches(&path));
+    let rule = found
+        .next()
+        .and_then(|first| {
+            std::iter::once(first)
+                .chain(found.filter(|r| r.same_headers(first)))
+                .find(|r| r.agrees(ask.headers))
+        })
         .ok_or_else(|| Denied::new(403, "this request is not allowed"))?;
     let fields = rule.read(ask, query)?;
     let totals = rule.check(&fields)?;
@@ -260,20 +300,46 @@ impl Rule {
                 .all(|(w, p)| w == p || (w == "*" && !p.is_empty()))
     }
 
+    fn same_headers(&self, other: &Rule) -> bool {
+        let has =
+            |r: &Rule, name: &str| r.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+        self.headers.len() == other.headers.len() && self.headers.iter().all(|(n, _)| has(other, n))
+    }
+
+    /// Не просит ли программа другого значения заголовков правила.
+    fn agrees(&self, sent: &[(String, String)]) -> bool {
+        self.headers.iter().all(|(name, value)| {
+            sent.iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                .all(|(_, v)| v.trim() == value)
+        })
+    }
+
     fn read(&self, ask: &Ask, query: Option<&str>) -> Result<Vec<(String, String)>, Denied> {
         let bad = |why: &str| Denied::new(400, why);
         if query.is_some() && self.body != BodyKind::Query {
             return Err(Denied::new(403, "a query string is not allowed here"));
         }
+        let got = ask.content_type.unwrap_or("").split(';').next();
+        let got = got.unwrap_or("").trim();
+        let own = self.content_type.as_deref();
+        let is_own = own.is_some_and(|t| got.eq_ignore_ascii_case(t));
         match self.body.content_type() {
             None if !ask.body.is_empty() && self.body != BodyKind::Raw => {
                 return Err(Denied::new(403, "a body is not allowed here"));
             }
             Some(want) => {
-                let got = ask.content_type.unwrap_or("").split(';').next();
-                if !got.unwrap_or("").trim().eq_ignore_ascii_case(want) {
+                if !is_own && !got.eq_ignore_ascii_case(want) {
+                    let want = own.unwrap_or(want);
                     return Err(Denied::new(415, format!("Content-Type must be {want}")));
                 }
+            }
+            // Любое тело, но тип назван в правиле: другой — не подменять молча.
+            None if !is_own
+                && !got.is_empty()
+                && let Some(want) = own =>
+            {
+                return Err(Denied::new(415, format!("Content-Type must be {want}")));
             }
             None => {}
         }
@@ -766,6 +832,8 @@ max = ["limit=100"]
         quotas: Quotas,
         now: Instant,
         day: u64,
+        /// Заголовки запроса программы.
+        headers: Vec<(String, String)>,
     }
 
     impl Bench {
@@ -775,6 +843,7 @@ max = ["limit=100"]
                 quotas: Quotas::default(),
                 now: Instant::now(),
                 day: 100,
+                headers: Vec::new(),
             }
         }
 
@@ -790,6 +859,7 @@ max = ["limit=100"]
                 method,
                 target,
                 content_type: kind,
+                headers: &self.headers,
                 body: body.as_bytes(),
             };
             let Kind::Refuse { rules, .. } = &self.policy.channels[0].kind else {
@@ -901,6 +971,80 @@ files = ["document"]
 values = ["chat_id=42"]
 per_day = 100
 "#;
+
+    #[test]
+    fn a_header_names_the_operation() {
+        let mut b = Bench::new();
+        let policy = "[app.a]\nlisten = 7001\nchannels = [\"pay\"]\n[channel.pay]\nto = \"https://db.test\"\noverflow = \"refuse\"\n[allow.get]\nchannel = \"pay\"\nrequest = \"POST /\"\nbody = \"json\"\ntype = \"application/x-amz-json-1.0\"\nheaders = [\"X-Amz-Target: DB.Get\"]\nfields = [\"Key.id.S\"]\nper_day = 9\n[allow.put]\nchannel = \"pay\"\nrequest = \"POST /\"\nbody = \"json\"\ntype = \"application/x-amz-json-1.0\"\nheaders = [\"x-amz-target: DB.Put\"]\nfields = [\"Item.id.S\"]\nper_day = 9\n[allow.soft]\nchannel = \"pay\"\nrequest = \"POST /\"\nbody = \"raw\"\nper_day = 9\n";
+        b.policy = Policy::parse(policy).unwrap();
+        const OWN: Option<&str> = Some("application/x-amz-json-1.0");
+        let (get, put) = (
+            r#"{"Key":{"id":{"S":"1"}}}"#,
+            r#"{"Item":{"id":{"S":"1"}}}"#,
+        );
+        let mut post = |targets: &[&str], kind, body| {
+            b.now += Duration::from_secs(60);
+            b.headers = targets
+                .iter()
+                .map(|t| ("X-AMZ-Target".to_string(), t.to_string()))
+                .collect();
+            b.ask(Method::Post, "/", kind, body)
+        };
+        assert_eq!(post(&["DB.Get"], OWN, get), Ok("get".into()));
+        assert_eq!(post(&["DB.Put"], OWN, put), Ok("put".into()));
+        assert_eq!(post(&["DB.Put"], JSON, put), Ok("put".into()));
+        // Без заголовка — первое правило, с его полями.
+        assert_eq!(post(&[], JSON, get), Ok("get".into()));
+        assert_eq!(post(&[], JSON, put), Err(403));
+        assert_eq!(post(&["DB.Get"], OWN, put), Err(403));
+        // Чужая операция и две сразу не доходят до правила без заголовка.
+        assert_eq!(post(&["DB.Delete"], OWN, get), Err(403));
+        assert_eq!(post(&["DB.Get", "DB.Put"], OWN, get), Err(403));
+        assert_eq!(post(&["DB.Get"], Some("text/plain"), get), Err(415));
+
+        for (from, to) in [
+            // Тип — только там, где тело не разбирается по нему.
+            ("body = \"json\"\n", "body = \"form\"\n"),
+            ("type = \"application/x-amz-json-1.0\"", "type = \"json\""),
+            (
+                "type = \"application/x-amz-json-1.0\"",
+                "type = \"a/b\\tc\"",
+            ),
+            // Секрет — в канале, свои заголовки шлюза — никому.
+            ("X-Amz-Target: DB.Get", "X-Key: {k}"),
+            ("X-Amz-Target: DB.Get", "Content-Type: text/plain"),
+            ("X-Amz-Target: DB.Get", "Host: other.test"),
+            // Дважды: в правиле и в канале.
+            (
+                "overflow = \"refuse\"",
+                "overflow = \"refuse\"\nforward = [\"x-amz-target\"]",
+            ),
+            (
+                "overflow = \"refuse\"",
+                "overflow = \"refuse\"\nheaders = [\"X-Amz-Target: a\"]",
+            ),
+            (
+                "overflow = \"refuse\"",
+                "overflow = \"refuse\"\nsecret = \"k\"\nheader = \"X-Amz-Target: {}\"",
+            ),
+        ] {
+            assert!(Policy::parse(&policy.replace(from, to)).is_err(), "{to}");
+        }
+        // Значение с JSON внутри — не секрет.
+        let json = policy.replace("DB.Get", "{'path':'/a'}");
+        assert!(Policy::parse(&json).is_ok());
+    }
+
+    /// Тип из правила: программа не сохранит страницу под видом картинки.
+    #[test]
+    fn a_raw_body_keeps_the_type_of_the_rule() {
+        let mut b = Bench::new();
+        b.policy = Policy::parse("[app.a]\nlisten = 7001\nchannels = [\"pay\"]\n[channel.pay]\nto = \"https://b.test\"\noverflow = \"refuse\"\n[allow.put]\nchannel = \"pay\"\nrequest = \"PUT /*\"\nbody = \"raw\"\ntype = \"image/jpeg\"\nper_day = 9\n").unwrap();
+        let mut put = |kind| b.ask(Method::Put, "/a", kind, "x");
+        assert_eq!(put(Some("image/jpeg")), Ok("put".into()));
+        assert_eq!(put(None), Ok("put".into()));
+        assert_eq!(put(Some("text/html")), Err(415));
+    }
 
     #[test]
     fn storage_takes_any_body_and_lists_its_root() {

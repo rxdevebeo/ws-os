@@ -500,6 +500,9 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &[Aws]) -> Result<Chann
     };
     let auth = parse_auth(&any, tokens, &at)?;
     let headers = parse_headers(any.list("headers")?, auth.as_ref()).map_err(|e| at(&e))?;
+    if let Some((name, _)) = headers.iter().find(|(_, v)| secrets_in(v).is_none()) {
+        return Err(at(&format!("headers: {name}: only {{SECRET}} in braces")));
+    }
     let aws = match any.str("aws")? {
         None => None,
         Some(_) if auth.is_some() => return Err(at("either aws or secret and token")),
@@ -579,7 +582,7 @@ fn address(to: &str, schemes: &[&str]) -> Option<To> {
 
 /// Имена секретов из `{ИМЯ}`; `None` — скобка без пары или без имени. В хосте
 /// скобок нет ([`is_url`]): куда уходит ключ, видно в правилах.
-fn secrets_in(text: &str) -> Option<Vec<String>> {
+pub fn secrets_in(text: &str) -> Option<Vec<String>> {
     let mut parts = text.split('{');
     let mut names = Vec::new();
     if parts.next()?.contains('}') {
@@ -596,17 +599,16 @@ fn secrets_in(text: &str) -> Option<Vec<String>> {
 }
 
 /// `headers = ["ИМЯ: ЗНАЧЕНИЕ"]`.
-fn parse_headers(list: &[String], auth: Option<&Auth>) -> Result<Vec<(String, String)>, String> {
+pub fn parse_headers(
+    list: &[String],
+    auth: Option<&Auth>,
+) -> Result<Vec<(String, String)>, String> {
     let mut out: Vec<(String, String)> = Vec::new();
     for text in list {
         let bad = || format!("headers: {text:?} is not NAME: VALUE, {{SECRET}} may stand in VALUE");
         let (name, value) = text.split_once(':').ok_or_else(bad)?;
         let (name, value) = (name.trim(), value.trim());
-        if !is_header_name(name)
-            || value.is_empty()
-            || value.chars().any(char::is_control)
-            || secrets_in(value).is_none()
-        {
+        if !is_header_name(name) || value.is_empty() || value.chars().any(char::is_control) {
             return Err(bad());
         }
         let low = name.to_ascii_lowercase();
@@ -869,6 +871,23 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
     }
     if *per_day != 0 || per_minute.is_some() {
         return at("with [allow.*] rules the limits are in the rules");
+    }
+    // Заголовок правила уходит один раз и таким, как в правиле.
+    let set = |n: &str| {
+        c.auth
+            .as_ref()
+            .is_some_and(|a| a.header.eq_ignore_ascii_case(n))
+            || c.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(n))
+            || c.forward.iter().any(|h| h.eq_ignore_ascii_case(n))
+            || (c.aws.is_some() && aws::OWN.contains(&n.to_ascii_lowercase().as_str()))
+    };
+    for rule in rules {
+        if let Some((name, _)) = rule.headers.iter().find(|(n, _)| set(n)) {
+            return at(&format!(
+                "{name} is set by [allow.{}] and by the channel",
+                rule.name
+            ));
+        }
     }
     match to {
         // Путь запроса программы приписывается к этому.
