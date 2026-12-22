@@ -5,6 +5,9 @@
 #   - журнал заметок с fsync (Java) и SQLite (C#) на /db, файл в /tmp,
 #     таймер, пул потоков, отказ в запуске программы; у C# — отказ в
 #     исполняемой памяти;
+#   - restart с консоли: начатый запрос доходит, программа сама
+#     останавливается по SIGTERM (её строка «остановлен», без SIGKILL) и
+#     поднимается снова;
 #   - сброс машины: записи на месте, запись идёт.
 # Вызовов вне профиля быть не должно. Нужен tools/fetch-native.sh (musl-gcc
 # для GraalVM); без него тест пропускается. Первая сборка программ — минуты и
@@ -22,14 +25,24 @@ rm -rf "$rootfs"
 mkdir -p "$rootfs/bin" "$rootfs/etc" "$rootfs/tmp"
 cp "$java" "$dotnet" "$rootfs/bin/"
 tools/zoneinfo.sh "$rootfs"
+keys=out/test-aot-ssh
+rm -rf "$keys"
+mkdir -p "$keys"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
+ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
+cp "$keys/client.pub" "$keys/authorized_keys"
 slow=1
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=6
 disk=out/test-aot-db.img
 export ROOTFS=$rootfs MANIFEST=manifests/aot.toml MEMORY=${MEMORY:-1G} SMP=${SMP:-2} CPU=max \
-    TIMEOUT=$((300 * slow)) APP_PORT=3000 FILES_DISK=$disk MACHINE=q35 WSOS_RESTART=1
+    TIMEOUT=$((300 * slow)) APP_PORT=3000 FILES_DISK=$disk MACHINE=q35 WSOS_RESTART=1 WSOS_SSH_DIR=$keys
 java_url=http://127.0.0.1:$((HOST_PORT + 2))
 dotnet_url=http://127.0.0.1:$((HOST_PORT + 5))
 said() { tr -d '\r' <"$log" | grep -a "$1" | tail -"${2:-6}"; }
+console() {
+    timeout $((60 * slow)) ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
+}
 get() { curl -sS --fail-with-body --max-time $((30 * slow)) "$@"; }
 wait_http() { # АДРЕС ПРОГРАММА
     for ((i = 0; i < 120 * slow; i++)); do
@@ -84,7 +97,37 @@ check java "$java_url"
 check dotnet "$dotnet_url"
 [[ $(get "$dotnet_url/exec") == denied ]] || fail "dotnet: исполняемая память разрешена"
 echo "ok   dotnet: mmap с PROT_EXEC отклонён, сервис работает"
+
+# stopped ИМЯ АДРЕС — restart с консоли под начатым запросом: ядро ждёт его,
+# затем SIGTERM; программа должна выйти сама (обработчик пишет «ИМЯ:
+# остановлен»), а не по SIGKILL через stop_timeout_s.
+stopped() {
+    local name=$1 app=$2 before slow_out
+    before=$(grep -ac "$name: остановлен" "$log" || true)
+    get "$app/sleep?ms=2000" >"$keys/$name.slow" 2>&1 &
+    local req=$!
+    sleep 0.5
+    console "restart $name" | grep -q restarting || fail "$name: restart не принят"
+    for ((i = 0; i < 60 * slow; i++)); do
+        ! grep -aq "restart $name: done\|WARNING: restart $name" "$log" || break
+        sleep 1
+    done
+    wait "$req" || true
+    slow_out=$(cat "$keys/$name.slow")
+    [[ $slow_out == slept ]] || fail "$name: начатый запрос оборван: $slow_out"
+    grep -aq "restart $name: done" "$log" || fail "$name: restart не закончился: $(said "restart $name" 4)"
+    grep -aq "restart $name.*exited on SIGTERM" "$log" || fail "$name: не вышел по SIGTERM: $(said "restart $name" 4)"
+    (($(grep -ac "$name: остановлен" "$log" || true) > before)) || fail "$name: обработчик SIGTERM не отработал: $(said "$name" 6)"
+    get -o /dev/null "$app/healthz" || fail "$name: после restart не отвечает"
+    echo "ok   $name: restart — начатый запрос дошёл, остановка по SIGTERM своим обработчиком, снова отвечает"
+}
 clean_log
+stopped java "$java_url"
+stopped dotnet "$dotnet_url"
+# После restart в логе — штатные «exited with code»; остальное — как в clean_log.
+! tr -d '\r' <"$log" | grep -a "outside profile\|killed\|fork) is not supported\|EXCEPTION\|panic" | head -5 | grep . ||
+    fail "после restart: вызов вне профиля, SIGKILL или ошибка ядра"
+[[ $(metric user_syscall_denied) == 0 ]] || fail "после restart: user_syscall_denied = $(metric user_syscall_denied)"
 kill -9 "$qemu"
 wait "$qemu" 2>/dev/null || true
 cp "$log" "$log.boot1"
@@ -98,3 +141,4 @@ clean_log
 echo "ok   aot: после сброса машины данные на месте, запись идёт; вне профиля 0, тихих ENOSYS $(metric user_syscall_quiet)"
 kill "$qemu"
 wait "$qemu" 2>/dev/null || true
+rm -rf "$keys"
