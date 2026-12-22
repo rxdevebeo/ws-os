@@ -23,6 +23,9 @@ volume        full   data     S2,S3      tools/test-volume.sh
 volume-grow   full   data     -          tools/test-volume-grow.sh
 volume-trim   full   data     -          tools/test-volume-trim.sh
 volume-snap   full   data     -          tools/test-volume-snapshot.sh
+volume-full   full   data     -          tools/test-volume-full.sh
+volume-damaged full  data     -          tools/test-volume-damaged.sh
+migrate       full   data     O9         tools/test-migrate.sh
 machine-faults full  data     -          tools/test-machine-faults.sh
 trace         full   cause    -          tools/test-trace.sh
 pressure      full   cause    -          tools/test-pressure.sh
@@ -56,12 +59,17 @@ backends      full   partial  -          tools/test-backends.sh
 services      quick  partial  P10        tools/test-services.sh
 readiness     full   partial  P5         tools/test-readiness.sh
 manifest-live full   partial  -          tools/test-manifest-live.sh
+swap-errors   full   partial  -          tools/test-swap-errors.sh
 swap-memory   full   partial  -          tools/test-swap-memory.sh
 schedule      full   partial  -          tools/test-schedule.sh
 static        full   partial  -          tools/test-static.sh
 seal          quick  partial  P7         tools/test-seal.sh
 breach        full   cause    -          tools/test-breach.sh
 isolation     quick  -        -          tools/test-isolation.sh
+hostile       full   -        -          tools/test-hostile.sh
+ssh-hostile   full   -        -          tools/test-ssh-hostile.sh
+proxy-forge   full   -        -          tools/test-proxy-forge.sh
+resources     full   -        -          tools/test-release.sh
 quota         full   -        -          tools/test-quota.sh
 revert        full   partial  -          tools/test-revert.sh
 stop          full   partial  P14        tools/test-stop.sh
@@ -75,6 +83,8 @@ settings-saved full  data     -          tools/test-settings-saved.sh
 release-key   full   partial  O7         tools/test-release-key.sh
 reimage       full   data     -          tools/test-reimage.sh
 kernel-rel    full   partial  -          tools/test-kernel-release.sh
+ssh-port      full   partial  -          tools/test-ssh-port.sh
+configs       full   partial  -          tools/test-configs.sh
 env           full   partial  -          tools/test-env.sh
 npm           full   -        -          tools/test-npm.sh
 

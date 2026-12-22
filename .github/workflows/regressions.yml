@@ -50,12 +50,54 @@ jobs:
             scenarios: tls,h2
             bun: true
             tls: true
+          # Враждебные программы и сеть.
+          - area: hostile
+            scenarios: hostile,ssh-hostile,resources
+          - area: attacks
+            scenarios: guard,breach,proxy-forge
+            bun: true
+          - area: measured-boot
+            scenarios: tpm,secure-boot
+            tpm: true
+          - area: sealing
+            scenarios: sealing
+            tpm: true
+          # Данные на томе.
+          - area: data
+            scenarios: volume-full,volume-damaged,configs
+            bun: true
+          - area: quota
+            scenarios: quota
+            bun: true
+          # Выкатка и откат.
+          - area: revert
+            scenarios: revert
+            bun: true
+          - area: live-manifest
+            scenarios: manifest-live
+            bun: true
+          - area: migrate
+            scenarios: migrate
+            bun: true
+          - area: releases
+            scenarios: release-key,kernel-rel
+            bun: true
+            tpm: true
+          - area: trial
+            scenarios: swap-errors,ssh-port
+            bun: true
     env:
       TLS_RS_ONLINE: ${{ matrix.tls && '1' || '0' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: QEMU and test tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf fdisk dosfstools mtools openssh-client gcc libc6-dev openssl cpio rsync python3-cryptography
+      # Профиль Ubuntu разрешает swtpm говорить через сокет только с libvirt.
+      - name: Software TPM and Secure Boot tools
+        if: matrix.tpm
+        run: |
+          sudo apt-get install -y --no-install-recommends swtpm sbsigntool python3-virt-firmware
+          sudo apparmor_parser -R /etc/apparmor.d/usr.bin.swtpm || true
       - name: Rust (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -85,6 +127,10 @@ jobs:
             out/dev-test/**/*.log
             out/test-*.log*
             out/test-log.*/*.log
+            out/test-tpm.*/*.log
+            out/test-sealing.*/*.log
+            out/test-volume-damaged.*/*.log
+            out/test-release-key.*/*.log
             out/test-nvme.*/*.log
             out/test-nvme-irq.*/*.log
             out/test-nvme-volume.*/*.log
