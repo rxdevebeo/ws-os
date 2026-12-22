@@ -4,10 +4,10 @@
     out-mock.py АДРЕС:ПОРТ[,АДРЕС:ПОРТ…] OUTDIR
 
 HTTPS с ключом и сертификатом OUTDIR/server.pem. Каждый запрос — строка JSON
-в OUTDIR/requests. /v1/echo возвращает заголовки запроса, как отладочный
+в OUTDIR/requests, вместо тела больше 1 МиБ — sha256 файла из формы. /v1/echo возвращает заголовки запроса, как отладочный
 адрес. /v1/stream шлёт событие, через 3 секунды — второе. Пока есть файл OUTDIR/down — 503, и запрос пишется в OUTDIR/refused.
 """
-import http.server, json, os, ssl, sys, threading, time
+import hashlib, http.server, json, os, ssl, sys, threading, time
 
 out = sys.argv[2]
 lock = threading.Lock()
@@ -15,7 +15,12 @@ lock = threading.Lock()
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def answer(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if len(body) > 1 << 20:
+            # Файл — последняя часть формы.
+            part = body.partition(b"filename=")[2].partition(b"\r\n\r\n")[2].rpartition(b"\r\n--")[0]
+            body = hashlib.sha256(part).hexdigest().encode()
+        body = body.decode()
         seen = {"method": self.command, "path": self.path, "headers": dict(self.headers), "body": body}
         down = os.path.exists(f"{out}/down")
         with lock, open(f"{out}/{'refused' if down else 'requests'}", "a") as f:

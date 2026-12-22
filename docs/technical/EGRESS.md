@@ -251,6 +251,12 @@ written for a known host.
 silent, for long polling and slow operations. The whole request takes at most
 3 minutes.
 
+`body_mib` (up to 64) allows requests larger than 256 KiB, for files. The whole
+request is checked before anything is sent, so it is held in the gateway's
+memory: two such requests at a time per program, a third gets `503`. Add
+2 × `body_mib` for each program that sends files to `memory_mib` of the gateway,
+otherwise it may run out of memory.
+
 `stream = true` passes the answer on as it arrives, for server-sent events and
 answers over 4 MiB. There is no size limit, and the request may take up to an
 hour. When the provider breaks off, or the key turns up in the answer, the
@@ -261,8 +267,9 @@ gateway closes the connection to the provider at the next part of the answer.
 | `[allow.*]` key | What it sets |
 | --- | --- |
 | `request` | Method and path; `*` is one path segment: `"GET /v1/payments/*"` |
-| `body` | `json`, `form`, `query` (fields in the query string), `none` |
+| `body` | `json`, `form`, `multipart` (a form with files), `query` (fields in the query string), `none` |
 | `fields` | Which fields may be present; no others are allowed |
+| `files` | Which parts of a `multipart` body may be files. A file cannot stand in for a field, nor a field for a file |
 | `max` | `["amount=5000"]` |
 | `values` | `["currency=eur\|usd"]`; `"to=*@example.com"` is any address of that domain |
 | `per_minute`, `per_day` | Operations; `per_day` is required for everything except `GET` and `HEAD` |
@@ -277,7 +284,8 @@ gateway closes the connection to the provider at the next part of the answer.
 - Nested JSON fields are written with a dot (`customer.email`), array elements
   under the name of the array.
 - A repeated key in JSON or in a form is refused: the gateway and the provider
-  could read different values.
+  could read different values. For the same reason a `multipart` body must follow
+  the format exactly. What is inside a file, and its name, is not checked.
 
 An operation is counted before it is sent and is not given back, even if the
 provider answered with an error or the connection broke: the gateway does not
@@ -291,7 +299,7 @@ request leaves; a clock set back does not return what was spent.
 | 404 | This program has no such channel |
 | 429 | A limit, with `Retry-After` |
 | 502 | The provider did not answer, or its answer contained the key. The operation may have run: retry with an idempotency key |
-| 503 | The key is not set, the quota cannot be written, or there are more than 32 connections at once |
+| 503 | The key is not set, the quota cannot be written, or there are more than 32 connections or 2 large requests at once |
 
 The log has the operation, the code and the reason for a refusal, without field
 values or the query string.

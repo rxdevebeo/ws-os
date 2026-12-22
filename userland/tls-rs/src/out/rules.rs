@@ -21,6 +21,8 @@ pub enum BodyKind {
     Form,
     /// Поля — в строке запроса.
     Query,
+    /// Поля и файлы частями (`multipart/form-data`).
+    Multipart,
 }
 
 impl BodyKind {
@@ -28,6 +30,7 @@ impl BodyKind {
         match self {
             BodyKind::Json => Some("application/json"),
             BodyKind::Form => Some("application/x-www-form-urlencoded"),
+            BodyKind::Multipart => Some("multipart/form-data"),
             BodyKind::None | BodyKind::Query => None,
         }
     }
@@ -41,6 +44,8 @@ pub struct Rule {
     path: Vec<String>,
     pub body: BodyKind,
     fields: Vec<String>,
+    /// Имена частей, в которых может быть файл.
+    files: Vec<String>,
     max: Vec<(String, Amount)>,
     values: Vec<(String, Vec<String>)>,
     per_minute: Option<u64>,
@@ -88,6 +93,7 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
             "request",
             "body",
             "fields",
+            "files",
             "max",
             "values",
             "per_minute",
@@ -111,9 +117,14 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         Some("json") => BodyKind::Json,
         Some("form") => BodyKind::Form,
         Some("query") => BodyKind::Query,
-        Some(_) => return Err(at("body is none, json, form or query")),
+        Some("multipart") => BodyKind::Multipart,
+        Some(_) => return Err(at("body is none, json, form, query or multipart")),
     };
     let fields = k.list("fields")?.to_vec();
+    let files = k.list("files")?.to_vec();
+    if !files.is_empty() && body != BodyKind::Multipart {
+        return Err(at("files need body = \"multipart\""));
+    }
     let amounts = |key: &str| -> Result<Vec<(String, Amount)>, String> {
         k.pairs(key)?
             .into_iter()
@@ -142,7 +153,9 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         }
     }
     if body == BodyKind::None && !fields.is_empty() {
-        return Err(at("fields need body = \"json\", \"form\" or \"query\""));
+        return Err(at(
+            "fields need body = \"json\", \"form\", \"query\" or \"multipart\"",
+        ));
     }
     let rule = Rule {
         name: s.name.clone(),
@@ -150,6 +163,7 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         path,
         body,
         fields,
+        files,
         max,
         values,
         per_minute: k.int("per_minute")?,
@@ -258,6 +272,17 @@ impl Rule {
             }
             BodyKind::Form => form(ask.body).ok_or_else(|| bad("bad form body")),
             BodyKind::Json => json(ask.body).ok_or_else(|| bad("bad JSON body")),
+            BodyKind::Multipart => {
+                let (fields, files) = ask
+                    .content_type
+                    .and_then(boundary)
+                    .and_then(|b| multipart(ask.body, b))
+                    .ok_or_else(|| bad("bad multipart body"))?;
+                match files.iter().find(|f| !self.files.contains(f)) {
+                    Some(f) => Err(Denied::new(403, format!("a file in {f} is not allowed"))),
+                    None => Ok(fields),
+                }
+            }
         }
     }
 
@@ -383,6 +408,106 @@ fn percent(text: &str) -> Option<String> {
         });
     }
     String::from_utf8(out).ok()
+}
+
+/// Граница частей из `Content-Type`. Других параметров быть не должно.
+fn boundary(content_type: &str) -> Option<&str> {
+    let (_, param) = content_type.split_once(';')?;
+    let (name, value) = param.trim().split_once('=')?;
+    let value = value
+        .strip_prefix('"')
+        .map_or(Some(value), |v| v.strip_suffix('"'))?;
+    (name.eq_ignore_ascii_case("boundary")
+        && (1..=70).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=?".contains(&b)))
+    .then_some(value)
+}
+
+/// Поля со значениями и имена частей с файлами.
+type Parts = (Vec<(String, String)>, Vec<String>);
+
+/// Разбирает тело `multipart/form-data`. Всё, что другой разбор мог
+/// бы понять иначе, — отказ: граница не на своём месте, текст до первой или
+/// после последней части, повтор имени, лишний заголовок части.
+fn multipart(body: &[u8], boundary: &str) -> Option<Parts> {
+    let mark = format!("--{boundary}");
+    let mark = mark.as_bytes();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut rest = body.strip_prefix(mark)?;
+    while !matches!(rest, b"--" | b"--\r\n") {
+        rest = rest.strip_prefix(b"\r\n")?;
+        let at = crate::https::find(rest, mark)?;
+        let part = rest[..at].strip_suffix(b"\r\n")?;
+        rest = &rest[at + mark.len()..];
+        let end = crate::https::find(part, b"\r\n\r\n")?;
+        let (name, is_file) = part_name(std::str::from_utf8(&part[..end]).ok()?)?;
+        let known = fields.iter().map(|(n, _)| n).chain(&files);
+        if fields.len() + files.len() >= MAX_FIELDS
+            || (!name.ends_with("[]") && known.into_iter().any(|n| *n == name))
+        {
+            return None;
+        }
+        if is_file {
+            files.push(name);
+        } else {
+            let value = std::str::from_utf8(&part[end + 4..]).ok()?;
+            fields.push((name, value.to_string()));
+        }
+    }
+    Some((fields, files))
+}
+
+/// Имя части и файл ли это — из её заголовков.
+fn part_name(head: &str) -> Option<(String, bool)> {
+    let mut found = None;
+    for line in head.split("\r\n") {
+        let (name, value) = line.split_once(':')?;
+        if value.chars().any(char::is_control) {
+            return None;
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "content-type" | "content-length" => {}
+            "content-disposition" if found.is_none() => found = Some(disposition(value.trim())?),
+            _ => return None,
+        }
+    }
+    found
+}
+
+/// `form-data; name="…"; filename="…"`. Кавычек и `\\` внутри значений нет:
+/// их снимают по-разному.
+fn disposition(text: &str) -> Option<(String, bool)> {
+    let mut rest = text.strip_prefix("form-data")?;
+    let (mut name, mut is_file, mut encoded) = (None, false, false);
+    while !rest.is_empty() {
+        rest = rest.strip_prefix(';')?.trim_start();
+        if let Some(t) = rest.strip_prefix("filename*=") {
+            let end = t.find(';').unwrap_or(t.len());
+            let ok = |b: u8| b.is_ascii_alphanumeric() || b"%'-._~!#$&+^`|".contains(&b);
+            if encoded || end == 0 || !t[..end].bytes().all(ok) {
+                return None;
+            }
+            (is_file, encoded, rest) = (true, true, &t[end..]);
+            continue;
+        }
+        let (key, t) = rest.split_once("=\"")?;
+        let (value, t) = t.split_once('"')?;
+        if value.contains('\\') {
+            return None;
+        }
+        match key {
+            "name" if name.is_none() && !value.is_empty() && !value.contains('%') => {
+                name = Some(value.to_string());
+            }
+            "filename" if !is_file || encoded => is_file = true,
+            _ => return None,
+        }
+        rest = t;
+    }
+    Some((name?, is_file))
 }
 
 /// JSON как список «путь — значение»: вложенные поля — через точку, элементы
@@ -738,6 +863,129 @@ max = ["limit=100"]
             b.ask(Method::Post, "/v1/refunds", JSON, "amount=1&currency=eur"),
             Err(415)
         );
+    }
+
+    const UPLOAD: &str = r#"
+[app.shop]
+listen = 7001
+channels = ["pay"]
+
+[channel.pay]
+to = "https://api.pay.test"
+overflow = "refuse"
+body_mib = 20
+
+[allow.upload]
+channel = "pay"
+request = "POST /sendDocument"
+body = "multipart"
+fields = ["chat_id", "caption"]
+files = ["document"]
+values = ["chat_id=42"]
+per_day = 100
+"#;
+
+    #[test]
+    fn multipart_is_read_strictly() {
+        let mut b = Bench::new();
+        b.policy = Policy::parse(UPLOAD).unwrap();
+        let mut ask = |kind: &str, body: &str| {
+            b.now += Duration::from_secs(60);
+            b.ask(Method::Post, "/sendDocument", Some(kind), body)
+        };
+        const KIND: &str = "multipart/form-data; boundary=XyZ";
+        let part = |head: &str, value: &str| format!("--XyZ\r\n{head}\r\n\r\n{value}\r\n");
+        let field = |name: &str, value: &str| {
+            part(
+                &format!("Content-Disposition: form-data; name=\"{name}\""),
+                value,
+            )
+        };
+        let file = "Content-Disposition: form-data; name=\"document\"; filename=\"a.txt\"\r\nContent-Type: text/plain";
+        let chat = field("chat_id", "42");
+        let good = format!("{chat}{}--XyZ--\r\n", part(file, "one\r\n\r\n--two"));
+        assert_eq!(ask(KIND, &good), Ok("upload".into()));
+        assert_eq!(
+            ask("multipart/form-data; boundary=\"XyZ\"", &good),
+            Ok("upload".into())
+        );
+        // Как шлёт aiohttp: тип первым, имя файла ещё и с кодировкой.
+        let other = part(
+            "Content-Type: text/plain\r\nContent-Disposition: form-data; name=\"document\"; filename=\"a.txt\"; filename*=utf-8''%D0%B0.txt",
+            "x",
+        );
+        assert_eq!(
+            ask(KIND, &format!("{chat}{other}--XyZ--")),
+            Ok("upload".into())
+        );
+
+        let with = |more: &str| format!("{chat}{more}--XyZ--\r\n");
+        let head = |head: &str| with(&part(head, "x"));
+        for (body, status) in [
+            // Не то поле, не тот файл, не то значение, нет обязательного.
+            (with(&field("reply_markup", "{}")), 403),
+            (with(&field("document", "id")), 403),
+            (
+                head("Content-Disposition: form-data; name=\"photo\"; filename=\"a\""),
+                403,
+            ),
+            (
+                head("Content-Disposition: form-data; name=\"caption\"; filename=\"a\""),
+                403,
+            ),
+            (format!("{}--XyZ--", field("chat_id", "43")), 403),
+            (format!("{}--XyZ--", part(file, "x")), 403),
+            // То, что два разбора поняли бы по-разному.
+            (with(&chat), 400),
+            (with(&format!("{0}{0}", part(file, "x"))), 400),
+            (format!("junk\r\n{good}"), 400),
+            (format!("{good}junk"), 400),
+            (chat.clone(), 400),
+            (with(&part(file, "a\n--XyZ\nb")), 400),
+            (with(&part(file, "a\r\n--XyZ \r\nb")), 400),
+            (with("--XyZ\r\nno headers\r\n"), 400),
+            (head("Content-Type: text/plain"), 400),
+            (head(&format!("{file}\r\n{file}")), 400),
+            (
+                head(
+                    "Content-Disposition: form-data; name=\"caption\"\r\nContent-Transfer-Encoding: base64",
+                ),
+                400,
+            ),
+            (
+                head("Content-Disposition: form-data; name=\"caption\"; name=\"chat_id\""),
+                400,
+            ),
+            (
+                head("Content-Disposition: form-data; name=\"cap\\\"tion\""),
+                400,
+            ),
+            (head("Content-Disposition: form-data; name=caption"), 400),
+            (head("Content-Disposition: form-data; filename=\"a\""), 400),
+            (
+                head("Content-Disposition: attachment; name=\"caption\""),
+                400,
+            ),
+            (String::new(), 400),
+        ] {
+            assert_eq!(ask(KIND, &body), Err(status), "{body}");
+        }
+        for kind in [
+            "multipart/form-data",
+            "multipart/form-data; boundary=",
+            "multipart/form-data; boundary=a b",
+            "multipart/form-data; boundary=XyZ; charset=utf-8",
+            "multipart/form-data; boundary=\"XyZ",
+        ] {
+            assert_eq!(ask(kind, &good), Err(400), "{kind}");
+        }
+        assert_eq!(ask("text/plain", &good), Err(415));
+        for (from, to) in [
+            ("body = \"multipart\"", "body = \"form\""),
+            ("body_mib = 20", "body_mib = 100"),
+        ] {
+            assert!(Policy::parse(&UPLOAD.replace(from, to)).is_err(), "{to}");
+        }
     }
 
     #[test]

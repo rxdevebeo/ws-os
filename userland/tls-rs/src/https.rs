@@ -294,8 +294,16 @@ impl Http {
         }
         req.push_str("\r\n");
         let mut out = req.into_bytes();
-        out.extend_from_slice(body.map_or(&[], |(_, b)| b));
+        let content = body.map_or(&[][..], |(_, b)| b);
+        // Малое тело — одним пакетом с заголовками, большое — без копии.
+        let small = content.len() <= 64 << 10;
+        if small {
+            out.extend_from_slice(content);
+        }
         s.write_all(&out).map_err(|e| format!("{host}: {e}"))?;
+        if !small {
+            s.write_all(content).map_err(|e| format!("{host}: {e}"))?;
+        }
         s.flush().map_err(|e| format!("{host}: {e}"))?;
         Ok((host.to_string(), s))
     }

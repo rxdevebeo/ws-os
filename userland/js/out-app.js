@@ -1,6 +1,7 @@
 // Приложение проверки шлюза исходящего HTTP (tools/test-out.sh,
 // tools/test-broker.sh): передаёт запрос проверки на ?to=АДРЕС и возвращает
-// ответ; /stream?to=АДРЕС — части ответа и когда пришла каждая, мс; /burst?n=N — N одинаковых алертов; /secret — что видно в секретах;
+// ответ; /stream?to=АДРЕС — части ответа и когда пришла каждая, мс;
+// /upload?to=АДРЕС&mib=N — форма с файлом в N МиБ, ответ и sha256 файла; /burst?n=N — N одинаковых алертов; /secret — что видно в секретах;
 // /exit — выход с кодом 1.
 import { readFileSync } from "node:fs";
 
@@ -54,6 +55,16 @@ Bun.serve({
         parts.push({ ms: Date.now() - started, text: text.decode(part) });
       }
       return Response.json(parts);
+    }
+    if (url.pathname === "/upload") {
+      const form = new FormData();
+      form.set("chat_id", url.searchParams.get("chat") ?? "42");
+      const file = new Uint8Array(Number(url.searchParams.get("mib")) << 20);
+      for (let i = 0; i < file.length; i += 997) file[i] = i;
+      form.set("document", new Blob([file]), "файл.bin");
+      const r = await fetch(to, { method: "POST", body: form });
+      const sha256 = new Bun.CryptoHasher("sha256").update(file).digest("hex");
+      return Response.json({ status: r.status, answer: await r.text(), sha256 });
     }
     if (!to) return new Response("ok\n");
     const headers = {};

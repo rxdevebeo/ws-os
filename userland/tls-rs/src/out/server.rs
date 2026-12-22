@@ -24,8 +24,11 @@ const MAX_CONNECTIONS: usize = 32;
 /// Байт тела запроса; у алерта — меньше.
 const MAX_BODY: usize = 256 * 1024;
 const MAX_ALERT: usize = 8 * 1024;
-/// Запрос должен прийти целиком за это время.
+/// Тел больше [`MAX_BODY`] (`body_mib`) в памяти сразу, на программу.
+const MAX_LARGE: usize = 2;
+/// Запрос должен прийти целиком за это время, большой — за [`LARGE_TIME`].
 const REQUEST_TIME: Duration = Duration::from_secs(15);
+const LARGE_TIME: Duration = Duration::from_secs(60);
 /// Ответ по частям (`stream = true`) — не дольше.
 const STREAM_TIME: Duration = Duration::from_secs(3600);
 /// Соединение без запросов держится столько.
@@ -143,7 +146,11 @@ fn serve(gate: &Gate, app: &App, mut stream: TcpStream, crowded: &dyn Fn() -> bo
             return;
         }
         first = false;
-        let request = match read_request(&mut stream, &mut wire, Instant::now()) {
+        let room = |target: &str| Room {
+            limit: body_limit(gate, app, target),
+            large: &app.large,
+        };
+        let request = match read_request(&mut stream, &mut wire, Instant::now(), &room) {
             Ok(Some(r)) => r,
             Ok(None) => return,
             Err((status, why)) => return refuse(&stream, &Denied::new(status, why)),
@@ -386,6 +393,7 @@ fn forward(
         per_day,
         wait_s,
         stream: by_parts,
+        ..
     } = &c.kind
     else {
         return Err(Denied::new(503, "no channel"));
@@ -415,7 +423,12 @@ fn forward(
             body: &r.body,
         };
         let (rule, charge) = rules::admit(&c.name, rules, &ask)?;
-        (Some(rule.name.as_str()), charge, rule.body.content_type())
+        let kind = match rule.body {
+            // С границей частей, которую проверил разбор.
+            rules::BodyKind::Multipart => r.content_type.as_deref(),
+            other => other.content_type(),
+        };
+        (Some(rule.name.as_str()), charge, kind)
     };
     core.store.take(&charge)?;
     let no_key = |e| {
@@ -623,6 +636,63 @@ struct Incoming {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     keep_alive: bool,
+    /// Держит место большого тела, пока запрос в работе.
+    _large: Option<Large>,
+}
+
+/// Сколько может занять тело запроса.
+struct Room<'a> {
+    limit: usize,
+    large: &'a Arc<AtomicUsize>,
+}
+
+impl Room<'_> {
+    /// Тело в `n` байт помещается: место большого занимается один раз.
+    fn take(&self, n: usize, held: &mut Option<Large>) -> Result<(), Bad> {
+        if n > self.limit {
+            return Err((413, "body too large"));
+        }
+        if n > MAX_BODY && held.is_none() {
+            let place = Large(self.large.clone());
+            if self.large.fetch_add(1, Ordering::AcqRel) >= MAX_LARGE {
+                return Err((503, "too many large requests at once"));
+            }
+            *held = Some(place);
+        }
+        Ok(())
+    }
+
+    fn time(&self) -> Duration {
+        if self.limit > MAX_BODY {
+            LARGE_TIME
+        } else {
+            REQUEST_TIME
+        }
+    }
+}
+
+/// Занятое место большого тела.
+struct Large(Arc<AtomicUsize>);
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Предел тела у канала, в который пишет программа.
+fn body_limit(gate: &Gate, app: &App, target: &str) -> usize {
+    let name = target.strip_prefix('/').unwrap_or("");
+    let name = name.split(['/', '?']).next().unwrap_or("");
+    app.channels
+        .iter()
+        .map(|&i| &gate.core.policy.channels[i])
+        .find(|c| c.name == name)
+        .and_then(|c| match c.kind {
+            Kind::Refuse { max_body, .. } => max_body,
+            _ => None,
+        })
+        .unwrap_or(MAX_BODY)
 }
 
 impl Incoming {
@@ -640,15 +710,16 @@ const SHORT: Bad = (400, "request cut short");
 
 /// Читает запрос; `wire` — уже полученные байты, в нём же остаётся начало
 /// следующего.
-fn read_request(
+fn read_request<'a>(
     stream: &mut TcpStream,
     wire: &mut Vec<u8>,
     started: Instant,
+    room: &dyn Fn(&str) -> Room<'a>,
 ) -> Result<Option<Incoming>, Bad> {
     let len = loop {
         match wsos_http1::head_len(wire).map_err(|r| (r.status(), r.reason()))? {
             Some(n) => break n,
-            None if more(stream, wire, started)? == 0 => {
+            None if more(stream, wire, started, REQUEST_TIME)? == 0 => {
                 return if wire.is_empty() {
                     Ok(None)
                 } else {
@@ -661,6 +732,18 @@ fn read_request(
     let rest = wire.split_off(len);
     let head = std::mem::replace(wire, rest);
     let r = wsos_http1::parse_request(&head).map_err(|r| (r.status(), r.reason()))?;
+    let text = |b: &[u8]| {
+        std::str::from_utf8(b)
+            .map(str::to_string)
+            .map_err(|_| (400, "not UTF-8"))
+    };
+    let target = text(r.target(&head))?;
+    let room = room(&target);
+    let mut large = None;
+    if let Body::Length(n) = r.body {
+        let n = usize::try_from(n).unwrap_or(usize::MAX);
+        room.take(n, &mut large)?;
+    }
     if r.expect_continue {
         stream
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -671,12 +754,10 @@ fn read_request(
     match r.body {
         Body::None | Body::UntilClose => {}
         Body::Length(n) => {
-            let n = usize::try_from(n)
-                .ok()
-                .filter(|n| *n <= MAX_BODY)
-                .ok_or((413, "body too large"))?;
+            let n = usize::try_from(n).unwrap_or(usize::MAX);
+            wire.reserve_exact(n.saturating_sub(wire.len()));
             while wire.len() < n {
-                if more(stream, wire, started)? == 0 {
+                if more(stream, wire, started, room.time())? == 0 {
                     return Err(SHORT);
                 }
             }
@@ -690,40 +771,39 @@ fn read_request(
                 let done = chunked
                     .feed_with(wire, |d| body.extend_from_slice(d))
                     .map_err(|_| (400, "bad chunked body"))?;
-                if body.len() > MAX_BODY {
-                    return Err((413, "body too large"));
-                }
+                room.take(body.len(), &mut large)?;
                 if done.is_some() {
                     break;
                 }
                 wire.clear();
-                if more(stream, wire, started)? == 0 {
+                if more(stream, wire, started, room.time())? == 0 {
                     return Err(SHORT);
                 }
             }
         }
     }
-    let text = |b: &[u8]| {
-        std::str::from_utf8(b)
-            .map(str::to_string)
-            .map_err(|_| (400, "not UTF-8"))
-    };
     let mut headers = Vec::new();
     for (name, value) in r.fields(&head) {
         headers.push((text(name)?, text(value)?));
     }
     Ok(Some(Incoming {
         method: r.method,
-        target: text(r.target(&head))?,
+        target,
         content_type: r.header(&head, b"content-type").map(text).transpose()?,
         headers,
         body,
         keep_alive,
+        _large: large,
     }))
 }
 
-fn more(stream: &mut TcpStream, buf: &mut Vec<u8>, started: Instant) -> Result<usize, Bad> {
-    let left = REQUEST_TIME
+fn more(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    started: Instant,
+    time: Duration,
+) -> Result<usize, Bad> {
+    let left = time
         .checked_sub(started.elapsed())
         .filter(|d| !d.is_zero())
         .ok_or((408, "request timeout"))?;
@@ -756,6 +836,19 @@ pub mod tests {
     use super::super::{scratch, test_core};
     use super::*;
     use std::net::{Ipv4Addr, Shutdown};
+
+    /// Запрос с обычным пределом тела.
+    fn read_request(
+        stream: &mut TcpStream,
+        wire: &mut Vec<u8>,
+        started: Instant,
+    ) -> Result<Option<Incoming>, Bad> {
+        let large = Arc::default();
+        super::read_request(stream, wire, started, &|_| Room {
+            limit: MAX_BODY,
+            large: &large,
+        })
+    }
     use std::path::Path;
     use std::thread::JoinHandle;
 
@@ -945,6 +1038,7 @@ per_target_day = 5
             headers: Vec::new(),
             body: Vec::new(),
             keep_alive: false,
+            _large: None,
         };
         assert_eq!(long.shown().chars().count(), "POST ".len() + 120);
         let post = parse(post("/v1/things", FORM, "name=widget").as_bytes())
@@ -1219,6 +1313,74 @@ fields = ["q"]
         ] {
             assert_eq!(join(base, rest), want);
         }
+    }
+
+    /// Файл больше обычного предела: по правилам доходит как есть, больших
+    /// тел в памяти — не больше двух.
+    #[test]
+    fn a_large_file_passes_by_the_rules() {
+        let dir = scratch("upload");
+        let server = upstream(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
+        ]);
+        let policy = format!(
+            "[app.a]\nlisten = 7001\nchannels = [\"up\", \"small\"]\n[channel.up]\nto = \"{0}\"\noverflow = \"refuse\"\nbody_mib = 1\n[allow.file]\nchannel = \"up\"\nrequest = \"POST /file\"\nbody = \"multipart\"\nfiles = [\"f\"]\nper_day = 9\n[channel.small]\nto = \"{0}/x\"\noverflow = \"refuse\"\nper_day = 9\n",
+            server.url
+        );
+        let gate = Arc::new(Gate::new(
+            test_core(&dir, &policy),
+            &dir.display().to_string(),
+        ));
+        const KIND: &str = "multipart/form-data; boundary=b0";
+        let body = |n: usize| {
+            format!(
+                "--b0\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\n{}\r\n--b0--\r\n",
+                "y".repeat(n)
+            )
+        };
+        // Тело не помещается в буфер сокета: читать и писать надо разом.
+        let send = |raw: String| {
+            let (mut client, stream) = pair();
+            client
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let g = gate.clone();
+            let served =
+                std::thread::spawn(move || serve(&g, &g.core.policy.apps[0], stream, &|| false));
+            let _ = client.write_all(raw.as_bytes());
+            let _ = client.shutdown(Shutdown::Write);
+            let mut out = Vec::new();
+            let _ = client.read_to_end(&mut out);
+            served.join().unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let large = body(700 << 10);
+        assert!(send(post("/up/file", KIND, &large)).ends_with("\r\n\r\nok"));
+        assert_eq!(gate.core.policy.apps[0].large.load(Ordering::Acquire), 0);
+        let chunked = format!(
+            "POST /up/file HTTP/1.1\r\nHost: out\r\nContent-Type: {KIND}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{large}\r\n0\r\n\r\n",
+            large.len()
+        );
+        assert!(send(chunked).ends_with("\r\n\r\nok"));
+        assert_eq!(gate.core.policy.apps[0].large.load(Ordering::Acquire), 0);
+        for request in server.requests() {
+            assert!(request.contains(&format!("Content-Type: {KIND}\r\n")));
+            assert!(request.ends_with(&format!("\r\n\r\n{large}")));
+        }
+
+        // Предел — у канала: сверх него и в соседнем канале — отказ сразу.
+        let head = |path: &str, n: usize| {
+            format!("POST {path} HTTP/1.1\r\nHost: out\r\nContent-Length: {n}\r\n\r\n")
+        };
+        assert!(send(head("/up/file", (1 << 20) + 1)).starts_with("HTTP/1.1 413 -"));
+        assert!(send(head("/small", MAX_BODY + 1)).starts_with("HTTP/1.1 413 -"));
+        // Два больших тела уже в работе.
+        let busy = &gate.core.policy.apps[0].large;
+        busy.store(MAX_LARGE, Ordering::Release);
+        assert!(send(head("/up/file", MAX_BODY + 1)).starts_with("HTTP/1.1 503 -"));
+        assert_eq!(busy.load(Ordering::Acquire), MAX_LARGE);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

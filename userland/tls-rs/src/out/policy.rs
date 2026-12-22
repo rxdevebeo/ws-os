@@ -3,6 +3,8 @@
 //! Неизвестный ключ — ошибка запуска: опечатка в пределе его не снимает.
 
 use super::rules::{self, Rule};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use wsos_manifest::toml::{self, Entry, Section, Value};
 
 #[derive(Debug)]
@@ -19,6 +21,8 @@ pub struct App {
     pub listen: u16,
     /// Номера каналов.
     pub channels: Vec<usize>,
+    /// Сколько больших тел программы сейчас в памяти.
+    pub large: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +85,8 @@ pub enum Kind {
         wait_s: u64,
         /// Ответ отдаётся по мере прихода, а не целиком.
         stream: bool,
+        /// Предел тела запроса, байт; `None` — обычный.
+        max_body: Option<usize>,
     },
 }
 
@@ -395,7 +401,7 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
         ("merge", Some(_)) => return Err(at("from is kernel, output or log")),
         ("queue", None) => Kind::Queue(parse_queue(s, to)?),
         ("refuse", None) => {
-            let k = keys(&["per_minute", "per_day", "wait", "stream"])?;
+            let k = keys(&["per_minute", "per_day", "wait", "stream", "body_mib"])?;
             Kind::Refuse {
                 to: address(to, &["https://", LOCAL]).ok_or_else(|| at(TO_KEYS))?,
                 rules: Vec::new(),
@@ -406,6 +412,11 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
                     .filter(|s| (1..=170).contains(s))
                     .ok_or_else(|| at("wait is 1s..170s"))?,
                 stream: k.bool("stream")?,
+                max_body: match k.count("body_mib", None)? {
+                    None => None,
+                    Some(n @ 1..=64) => Some((n as usize) << 20),
+                    Some(_) => return Err(at("body_mib is 1..64")),
+                },
             }
         }
         ("queue" | "refuse", Some(_)) => return Err(at("from is for overflow = \"merge\"")),
@@ -706,6 +717,7 @@ fn parse_app(s: &Section, channels: &[Channel]) -> Result<App, String> {
         name: s.name.clone(),
         listen,
         channels: own,
+        large: Arc::default(),
     })
 }
 
@@ -801,6 +813,9 @@ mod tests {
             (refuse, "forward = [\"Accept-Encoding\"]"),
             (refuse, "stream = 1"),
             (queue, "stream = true"),
+            (queue, "body_mib = 1"),
+            (refuse, "body_mib = 0"),
+            (refuse, "body_mib = 65"),
             (refuse, "headers = [\"X-A: 1\", \"x-a: 2\"]"),
             (refuse, "headers = [\"X-A: 1\"]\nforward = [\"X-A\"]"),
             (refuse, "headers = [\"Authorization: 1\"]\nsecret = \"k\""),

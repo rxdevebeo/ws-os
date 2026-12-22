@@ -100,6 +100,22 @@ await fetch("http://127.0.0.1:7001/telegram/sendMessage", {
   `to = "https://api.telegram.org/file/bot{telegram_token}"` and a rule
   `GET /*/*`. An answer is at most 4 MiB; `stream = true` removes this limit.
 
+- **Sending files.** Set `body_mib = 20` in the channel and add a rule for a
+  form with a file:
+
+  ```toml
+  [allow.document]
+  channel = "telegram"
+  request = "POST /sendDocument"
+  body = "multipart"
+  fields = ["chat_id", "caption"]
+  files = ["document"]
+  per_day = 500
+  ```
+
+  The gateway holds the file in memory while it checks the request: add
+  2 × `body_mib` to its `memory_mib`.
+
 ## Example: a Discord bot
 
 Discord takes the token in a header with the prefix `Bot` and asks for its own
@@ -229,9 +245,8 @@ the log with its reason.
 ## What does not work yet
 
 - **Outgoing WebSocket** and other long-lived connections.
-- **File uploads through `[allow.*]` rules** (`multipart/form-data`). A channel
-  without rules takes any body up to 256 KiB. Where the service accepts a link
-  to a file, send the link.
+- **Uploads over 64 MiB** and uploads in parts straight to storage such as S3.
+  Where the service accepts a link to a file, send the link.
 - **Keys of your users.** A channel has the keys you set as secrets. A service
   where every customer brings their own bot token is not covered.
 
@@ -239,5 +254,5 @@ the log with its reason.
 
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
-`final`, `wait` and `stream`. Not checked: the real Telegram and Discord
+`final`, `wait`, `stream` and forms with files. Not checked: the real Telegram and Discord
 services, language model providers, and the libraries named above.
