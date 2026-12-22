@@ -1,11 +1,11 @@
-// Соединения с базой (tools/test-loopback.sh) для loop-hog.js и loop-calm.js.
+// Соединения с базой и с front (tools/test-loopback.sh) для loop-hog.js и loop-calm.js.
 import net from "node:net";
 
-/** Байт, вернувшихся из `want` отправленных базе по новому соединению. */
-export function exchange(want, ms = 60_000) {
+/** Байт, вернувшихся из `want` отправленных на `port` по новому соединению. */
+export function exchange(want, ms = 60_000, port = 3306) {
   return new Promise((resolve) => {
     let bytes = 0;
-    const s = net.connect({ host: "127.0.0.1", port: 3306 }, () => s.write(Buffer.alloc(want)));
+    const s = net.connect({ host: "127.0.0.1", port }, () => s.write(Buffer.alloc(want)));
     const done = () => {
       clearTimeout(timer);
       s.destroy();

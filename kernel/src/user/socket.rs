@@ -86,6 +86,11 @@ pub const CONN_HEAP: u64 = (RX_BUFFER + TX_BUFFER) as u64;
 /// Буферы UDP: датаграмм в очереди и байт на все.
 const UDP_PACKETS: usize = 32;
 const UDP_BUFFER: usize = 64 * 1024;
+/// Датаграмм подряд, после которых сокет один раз отвечает `EAGAIN`, даже
+/// если есть ещё. Программы читают UDP до `EAGAIN` (Bun — всегда), и сосед,
+/// который шлёт быстрее, чем они читают, не выпускал бы их цикл событий из
+/// этого чтения: остальные соединения сервера ждали бы его секундами.
+const UDP_BURST: u32 = 64;
 /// Куча под UDP-сокет: два буфера и метаданные пакетов.
 const UDP_SOCKET_BYTES: u64 = 2 * UDP_BUFFER as u64 + 4096;
 /// Сколько ждать подтверждения FIN и FIN другой стороны после close.
@@ -164,6 +169,9 @@ pub struct Socket {
     /// Конец канала `pipe2` ([`Fifo`]), а не сокет: различает их `splice`.
     fifo: AtomicU32,
     pub state: IrqMutex<State>,
+    /// Датаграмм прочитано подряд: с последнего `EAGAIN`, который видела
+    /// программа, или опроса готовности ([`UDP_BURST`]).
+    burst: AtomicU32,
     /// Исходящее соединение устанавливается: его результат ещё не сообщён
     /// (connect или SO_ERROR).
     connecting: AtomicBool,
@@ -289,6 +297,12 @@ impl Drop for UdpPort {
     }
 }
 
+/// Слушает ли программа порт из `listen`: TCP или UDP. Чужая программа порт
+/// из манифеста не займёт (`Policy::may_bind`).
+pub fn listening(port: u16) -> bool {
+    tcp::pool_exists(port) || UDP_BOUND.lock().contains(&port)
+}
+
 fn port_in_use(port: u16) -> bool {
     tcp::pool_exists(port)
         || bound(port, |_| true)
@@ -322,7 +336,7 @@ fn ephemeral_port_where(in_use: impl Fn(u16) -> bool) -> Result<u16, i64> {
     };
     for i in 0..span {
         let p = EPHEMERAL_START + (offset + i) % span;
-        if !in_use(p) {
+        if !in_use(p) && !crate::apps::is_claimed(p) {
             *start = if p == u16::MAX {
                 EPHEMERAL_START
             } else {
@@ -412,6 +426,7 @@ impl Socket {
             v6only: AtomicBool::new(false),
             fifo: AtomicU32::new(Fifo::None as u32),
             state: IrqMutex::new("socket", state),
+            burst: AtomicU32::new(0),
             connecting: AtomicBool::new(false),
             proxy: Arc::new(Proxy(Waiters::new())),
             heap: IrqMutex::new("socket heap", heap),
@@ -832,9 +847,7 @@ impl Socket {
             let stack = self.stack();
             tcp::init_program_pool(count, port, RX_BUFFER, TX_BUFFER, per_ip, listen, stack);
         }
-        if !tls {
-            neighbours::listen(port, count, crate::apps::local_clients(policy, port));
-        }
+        neighbours::listen(port, count, tls, crate::apps::local_clients(policy, port));
         // `listen` и `close` в цикле — из запаса строк программы, обе сразу.
         let said = proc.may_log(2);
         if said {
@@ -1045,9 +1058,10 @@ impl Socket {
                 conn.nodelay
                     .store(self.nodelay.load(Ordering::Relaxed), Ordering::Relaxed);
                 conn.apply_nodelay();
+                let neighbour = neighbours::accept(port, from);
                 if conn.peer().is_some_and(|(_, ip)| !tcp::is_local(ip)) {
                     *conn.meter.lock() = Meter::Response(net.clone());
-                } else if let Some(accepted) = neighbours::accept(port, from) {
+                } else if let Some(accepted) = neighbour {
                     *conn.conn.lock() = Some(netbudget::Conn::from_neighbour(accepted));
                 }
                 Ok(if boxes { conn.with_box() } else { conn })
@@ -1109,6 +1123,7 @@ impl Socket {
             r => r,
         };
         if r == Err(-EAGAIN) {
+            self.burst.store(0, Ordering::Relaxed);
             self.proxy.0.bump();
         }
         r
@@ -1133,8 +1148,11 @@ impl Socket {
         if let Some((h, local_port, peer)) = udp {
             return with_udp(h, |s| {
                 self.skip_foreign(s, peer);
-                if !s.can_recv() {
+                if !s.can_recv() || self.burst.load(Ordering::Relaxed) >= UDP_BURST {
                     return Err(-EAGAIN);
+                }
+                if !peek {
+                    self.burst.fetch_add(1, Ordering::Relaxed);
                 }
                 let (data, meta) = if peek {
                     s.peek().map(|(d, m)| (d, *m))
@@ -1888,6 +1906,7 @@ impl Socket {
             }
             State::Udp { handle, peer, .. } => with_udp(handle, |s| {
                 self.skip_foreign(s, peer);
+                self.burst.store(0, Ordering::Relaxed);
                 let mut r = 0;
                 if s.can_recv() {
                     r |= EPOLLIN;
@@ -2738,7 +2757,10 @@ fn msg_within(
             Err(e) => e,
         }
     } else {
-        let size = total.max(if s.is_dgram() { UDP_BUFFER / 2 } else { 0 });
+        // Датаграмма — целиком, иначе не видно `MSG_TRUNC`. Буфер программы
+        // бывает в сотни раз больше (Bun — 64 КиБ на каждую из восьми), а
+        // обнулять его пришлось бы на каждый вызов.
+        let size = if s.is_dgram() { s.pending() } else { s.read_size(total as u64) };
         let Some(mut data) = buffer(size) else {
             return -ENOBUFS;
         };
@@ -2796,13 +2818,20 @@ fn msg_within(
 pub fn mmsg(t: &mut Thread, fd: u64, vec: u64, count: u64, write: bool, flags: u64) -> i64 {
     let mut sent = 0;
     let mut budget = MSG_MAX;
+    let file = sock(t, fd).ok().filter(|_| !write);
     for i in 0..count.min(1024) {
         if budget == 0 {
             break;
         }
         let entry = vec.wrapping_add(i * 64);
+        let burst = file.as_ref().map(|f| as_socket(f).burst.load(Ordering::Relaxed));
         let r = msg_within(t, fd, entry, write, flags, &mut budget);
         if r < 0 {
+            // Этого отказа программа не увидит: счёт подряд прочитанных
+            // продолжается ([`UDP_BURST`]).
+            if let (Some(f), Some(n), true) = (&file, burst, sent > 0) {
+                as_socket(f).burst.store(n, Ordering::Relaxed);
+            }
             return if sent > 0 { sent } else { r };
         }
         if t.proc

@@ -59,6 +59,10 @@ pub mod tcp {
         COOKIE_PORTS.lock().unwrap().contains(&port)
     }
 
+    pub fn may_land(_port: u16, _client: smoltcp::wire::IpEndpoint) -> bool {
+        true
+    }
+
     pub fn syn_drop_policy(
         _src: smoltcp::wire::IpAddress,
         _dst: smoltcp::wire::IpAddress,

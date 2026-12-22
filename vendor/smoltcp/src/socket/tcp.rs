@@ -767,7 +767,7 @@ pub struct Socket<'a> {
     /// в `listen_endpoint` (см. [`Socket::set_listen_filter`]).
     listen_filter: Option<fn(IpAddress, IpAddress) -> bool>,
     /// WSOS: см. [`Socket::set_listen_gate`].
-    listen_gate: Option<fn(u16, u16) -> bool>,
+    listen_gate: Option<fn(u16, IpEndpoint) -> bool>,
     /// WSOS: дескриптор в `SocketSet` — для хука смены состояния.
     wsos_handle: Option<crate::iface::SocketHandle>,
     timer: Timer,
@@ -1306,10 +1306,10 @@ impl<'a> Socket<'a> {
     }
 
     /// WSOS: какие SYN слушающий сокет оставляет другим: `gate` (порт сокета,
-    /// порт клиента) отвечает `true`, если этот клиент может его занять. Зовётся
+    /// клиент) отвечает `true`, если этот клиент может его занять. Зовётся
     /// последним, когда адреса и порт уже подошли, и для одного SYN — не раз.
     /// Остаётся после `abort` и нового `listen`.
-    pub fn set_listen_gate(&mut self, gate: Option<fn(u16, u16) -> bool>) {
+    pub fn set_listen_gate(&mut self, gate: Option<fn(u16, IpEndpoint) -> bool>) {
         self.listen_gate = gate;
     }
 
@@ -2730,7 +2730,9 @@ impl<'a> Socket<'a> {
             addr_ok
                 && repr.dst_port != 0
                 && repr.dst_port == self.listen_endpoint.port
-                && self.listen_gate.is_none_or(|f| f(repr.dst_port, repr.src_port))
+                && self.listen_gate.is_none_or(|f| {
+                    f(repr.dst_port, IpEndpoint::new(ip_repr.src_addr(), repr.src_port))
+                })
         }
     }
 
@@ -4990,9 +4992,9 @@ mod test {
         assert!(!s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
         s.set_listen_filter(Some(|_, dst| dst == REMOTE_ADDR.into()));
         assert!(s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
-        s.set_listen_gate(Some(|to, from| (to, from) != (LOCAL_PORT, REMOTE_PORT)));
+        s.set_listen_gate(Some(|to, from| (to, from) != (LOCAL_PORT, IpEndpoint::new(LOCAL_ADDR.into(), REMOTE_PORT))));
         assert!(!s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
-        s.set_listen_gate(Some(|to, from| (to, from) == (LOCAL_PORT, REMOTE_PORT)));
+        s.set_listen_gate(Some(|to, from| (to, from) == (LOCAL_PORT, IpEndpoint::new(LOCAL_ADDR.into(), REMOTE_PORT))));
         assert!(s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
     }
 

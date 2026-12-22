@@ -1,5 +1,5 @@
-//! Соседи на внутренних портах: кто пришёл на порт `listen` или порт
-//! экземпляра с этой же машины и какую часть сервера занимает.
+//! Соседи на внутренних портах: кто пришёл на порт `listen`, порт экземпляра
+//! или терминатора TLS с этой же машины и какую часть сервера занимает.
 //!
 //! Адрес у всех программ машины один, поэтому лимиты на адрес их не
 //! различают (`net::tcp::is_trusted`), и одна взломанная программа молчащими
@@ -18,6 +18,10 @@
 //! пускает её `outbound`, а вместе — не больше четверти сервера: одна
 //! программа с большим пулом соединений теряет не больше этой четверти.
 //! Когда к порту ходит одна программа, ничего не меняется.
+//!
+//! Порт терминатора TLS открыт и снаружи. Там все соседи вместе занимают не
+//! больше четверти сокетов и кучи, а клиенты снаружи в `accept` — ещё один
+//! участник круга; их самих ограничивают лимиты на адрес.
 //!
 //! Здесь же сервер узнаёт имя программы на другом конце ([`Accepted::name`],
 //! файл `/sys/wsos/peer/АДРЕС:ПОРТ`).
@@ -46,8 +50,12 @@ struct Client {
 struct Port {
     /// Сокетов порта, которые слушают или ждут `accept`.
     sockets: usize,
+    /// Порт открыт и снаружи.
+    public: bool,
     clients: Vec<Client>,
     turn: u64,
+    /// Номер последнего `accept` соединения не от программы.
+    outside: u64,
 }
 
 /// Соединение, которое начала программа этой машины.
@@ -121,8 +129,20 @@ impl Port {
         free > promised.min(most)
     }
 
+    /// Хватит ли `name` четверти от `all` мест — столько на открытом
+    /// снаружи порту занимают все соседи вместе.
+    fn fits_quarter(&self, name: &str, all: usize, held: fn(&Client) -> usize) -> bool {
+        let taken: usize = self.clients.iter().map(held).sum();
+        let most = all / 4;
+        let seats = guarantee(all, self.clients.len(), 4);
+        self.fits(name, most.saturating_sub(taken), (seats, most), held)
+    }
+
     /// Хватит ли сокетов порта.
     fn lands(&self, name: &str) -> bool {
+        if self.public {
+            return self.fits_quarter(name, self.sockets, |c| c.landed);
+        }
         let others = self.clients.iter().filter(|c| c.name.as_ref() != name).count();
         if others == 0 {
             return true;
@@ -135,22 +155,26 @@ impl Port {
 
     /// Хватит ли кучи сервера: на `room` соединений её ещё есть.
     fn admits(&self, name: &str, room: usize) -> bool {
+        let taken: usize = self.clients.iter().map(|c| c.accepted).sum();
+        let all = room + taken;
+        if self.public {
+            return self.fits_quarter(name, all, |c| c.accepted);
+        }
         let others = self.clients.iter().filter(|c| c.name.as_ref() != name).count();
         if others == 0 {
             return true;
         }
-        let taken: usize = self.clients.iter().map(|c| c.accepted).sum();
-        let all = room + taken;
         self.fits(name, room, (guarantee(all, others, 4), all / 4), |c| c.accepted)
     }
 }
 
-/// Программа слушает `port`, сокетов у него `sockets`; `clients` — кого к
-/// нему пускает манифест.
-pub fn listen(port: u16, sockets: usize, clients: Vec<String>) {
+/// Программа слушает `port`, сокетов у него `sockets`; `public` — порт открыт
+/// и снаружи, `clients` — кого к нему пускает манифест.
+pub fn listen(port: u16, sockets: usize, public: bool, clients: Vec<String>) {
     let mut s = STATE.lock();
     let p = s.ports.entry(port).or_default();
     p.sockets = sockets;
+    p.public = public;
     // Ушедшие с выпуском — когда закрыты их соединения.
     p.clients.retain(|c| {
         c.landed + c.accepted > 0 || clients.iter().any(|n| n.as_str() == c.name.as_ref())
@@ -258,13 +282,13 @@ pub fn pick(port: u16, waiting: impl Iterator<Item = u16>, room: usize) -> Optio
     let mut s = STATE.lock();
     let s = &mut *s;
     let mut waiting = waiting.enumerate();
-    let Some(p) = s.ports.get(&port).filter(|p| p.clients.len() > 1) else {
+    let Some(p) = s.ports.get(&port).filter(|p| p.public || p.clients.len() > 1) else {
         return waiting.next().map(|(i, _)| i);
     };
     let mut best: Option<(u64, usize)> = None;
     for (i, from) in waiting {
         let served = match s.entries.get(&(port, from)) {
-            None => 0,
+            None => p.outside,
             Some(e) if !p.admits(&e.name, room) => continue,
             Some(e) => {
                 let c = p.clients.iter().find(|c| c.name == e.name);
@@ -290,8 +314,12 @@ pub struct Accepted {
 pub fn accept(port: u16, from: u16) -> Option<Accepted> {
     let mut s = STATE.lock();
     let s = &mut *s;
-    let e = s.entries.get_mut(&(port, from))?;
     let p = s.ports.get_mut(&port)?;
+    let Some(e) = s.entries.get_mut(&(port, from)) else {
+        p.turn += 1;
+        p.outside = p.turn;
+        return None;
+    };
     if e.accepted {
         return None;
     }
@@ -348,7 +376,7 @@ mod tests {
     use super::*;
 
     fn setup(port: u16, sockets: usize, clients: &[&str]) {
-        listen(port, sockets, clients.iter().map(|c| (*c).into()).collect());
+        listen(port, sockets, false, clients.iter().map(|c| (*c).into()).collect());
     }
 
     /// Соединения `name` с портов `from`: которые заняли сокет.
@@ -408,6 +436,36 @@ mod tests {
         assert!(pick(1002, waiting(0).take(1), 42).is_some());
         assert_eq!(&*seats[0].name, "calm");
         assert_eq!(seats[0].from, 3000);
+    }
+
+    #[test]
+    fn neighbours_leave_a_public_port_to_the_outside() {
+        let names = |n: &[&str]| n.iter().map(|c| (*c).into()).collect();
+        // Одна соседка — и та не больше четверти.
+        listen(1007, 32, true, names(&["hog"]));
+        assert_eq!(land(1007, "hog", 100..200).len(), 8);
+        listen(1008, 32, true, names(&["hog", "calm"]));
+        let hog = land(1008, "hog", 1000..1100);
+        let calm = land(1008, "calm", 2000..2100);
+        assert_eq!((hog.len(), calm.len()), (4, 4));
+        // Снаружи (порт 0) сокеты не считаются, в очереди — круг на всех.
+        assert!(may_land(1008, 0));
+        let mut held = Vec::new();
+        let mut order = Vec::new();
+        let mut queue: Vec<u16> = hog.iter().chain(&calm).map(|(f, _)| *f).collect();
+        queue.extend([0; 4]);
+        while let Some(i) = pick(1008, queue.iter().copied(), 40) {
+            let a = accept(1008, queue.remove(i));
+            order.push(a.as_ref().map_or('o', |a| a.name.chars().next().unwrap()));
+            held.extend(a);
+        }
+        assert_eq!(order.iter().collect::<String>(), "hcohcohcohco");
+        // Кучи осталось на 12 соединений: из 20 соседям — не больше пяти.
+        let more = land(1008, "hog", 3000..3001);
+        assert_eq!(pick(1008, [more[0].0, 0].into_iter(), 12), Some(1));
+        assert_eq!(pick(1008, [more[0].0].into_iter(), 12), None);
+        drop(held);
+        assert_eq!(pick(1008, [more[0].0].into_iter(), 20), Some(0));
     }
 
     #[test]

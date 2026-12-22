@@ -323,6 +323,12 @@ pub fn is_local(addr: IpAddr) -> bool {
     net::own::is_own(addr)
 }
 
+/// Может ли клиент занять сокет порта: сосед — в пределах своей доли
+/// (`user::neighbours`), остальные — всегда.
+pub fn may_land(port: u16, client: smoltcp::wire::IpEndpoint) -> bool {
+    !is_local(client.addr.into()) || crate::user::neighbours::may_land(port, client.port)
+}
+
 /// На каких адресах слушает пул. Ни один не привязан к адресу интерфейса:
 /// адресов несколько, и они меняются (DHCP, SLAAC), а сокет smoltcp слушает
 /// либо один адрес, либо все — поэтому все, с отбором по адресу назначения
@@ -1159,7 +1165,8 @@ fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64, full: bool) -> b
             return false;
         }
         pool.set_remote(i, Some(client_net(full)));
-        pool.entries[i].from = from;
+        // Порты чужих машин с портами соседей не путать (`neighbours`).
+        pool.entries[i].from = if is_local(full) { from } else { 0 };
     }
     // Рукопожатие закончено, адрес клиента настоящий: проверяем лимит на него.
     if let Some(full) = remote
@@ -1223,12 +1230,9 @@ fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64, full: bool) -> b
             pool.set_remote(i, None);
             let socket = n.sockets.get_mut::<tcp::Socket>(handle);
             socket.set_listen_filter(pool.filter);
-            // К остальным пулам программы этой машины не ходят или
-            // считаются по-своему (`program_key`).
-            socket.set_listen_gate(
-                matches!(pool.listen, Listen::Local | Listen::Loopback)
-                    .then_some(crate::user::neighbours::may_land),
-            );
+            // Во входной точке программы этой машины считаются по-своему
+            // (`program_key`).
+            socket.set_listen_gate((pool.listen != Listen::Public).then_some(may_land));
             socket.listen(pool.port).expect("TCP listen failed");
             false
         }

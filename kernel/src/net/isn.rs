@@ -105,7 +105,8 @@ fn issued(port: u16) -> bool {
 }
 
 fn cookie_make(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, mss: u16) -> Option<u32> {
-    if !super::tcp::cookie_mode(local.port) {
+    // Соседу, чья доля порта занята, отказ не обойти и через cookie.
+    if !super::tcp::cookie_mode(local.port) || !super::tcp::may_land(local.port, remote) {
         return None;
     }
     let idx = COOKIE_MSS.iter().rposition(|&m| m <= mss).unwrap_or(0) as u32;

@@ -4,15 +4,16 @@
 //   GET /echo       64 КиБ базе по TCP и назад: мс
 //   GET /turn?n=N   N обменов по 100 байт подряд, каждый — новое соединение: мс
 //   GET /who        как её зовёт база (по IPv4 и IPv6)
-//   GET /hold?n=N   N молчащих соединений с базой, пока не придёт /free
+//   GET /hold?n=N&port=P  N молчащих соединений с базой (или с портом P),
+//                   пока не придёт /free
 //   GET /churn?s=S  S секунд открывать и закрывать соединения с базой в 16
 //                   потоков: сколько открыто
 import net from "node:net";
 import { exchange, who } from "./loop-net.js";
 
 const held = [];
-const silent = (done) => {
-  const s = net.connect({ host: "127.0.0.1", port: 3306 }, () => done?.(s, true));
+const silent = (done, port = 3306) => {
+  const s = net.connect({ host: "127.0.0.1", port }, () => done?.(s, true));
   s.on("error", () => done?.(s, false));
   return s;
 };
@@ -63,7 +64,7 @@ Bun.serve({
       case "/who":
         return new Response(`${await who("127.0.0.1")}, ${await who("::1")}\n`);
       case "/hold":
-        for (let i = 0; i < n; i++) held.push(silent());
+        for (let i = 0; i < n; i++) held.push(silent(null, Number(url.searchParams.get("port") ?? 3306)));
         return new Response("ok\n");
       case "/free": {
         const open = held.filter((s) => s.readyState === "open").length;

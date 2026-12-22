@@ -8,7 +8,11 @@
 #   - база узнаёт у ядра имя программы на другом конце (/sys/wsos/peer);
 #   - hog держит с базой молчащих соединений больше, чем той хватит кучи,
 #     потом открывает и закрывает их без остановки — calm всё это время
-#     открывает новые соединения с базой, и ни одно не теряется.
+#     открывает новые соединения с базой, и ни одно не теряется;
+#   - то же с портом терминатора TLS (front): его не лишаются ни calm, ни
+#     клиенты снаружи;
+#   - поток UDP не держит базу в чтении: calm под ним не ждёт секундами;
+#   - calm ждёт базу по `after`, хотя один порт её `listen` — UDP.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -16,9 +20,32 @@ BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 source tools/env.sh
 source tools/qemu-server.sh
-export ROOTFS=$rootfs MANIFEST=manifests/loopback.toml MEMORY=3G CPU=max SMP=2 TIMEOUT=400 APP_PORT=3000 TLS_PORT=3100
+# Терминатор ждёт сертификат; front его не читает.
+secrets=out/test-loopback-secrets
+rm -rf "$secrets"
+mkdir -p "$secrets/tls"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=wsos.test \
+    -addext subjectAltName=DNS:wsos.test -keyout "$secrets/tls/key.pem" -out "$secrets/tls/cert.pem" 2>/dev/null
+export SECRETS=$secrets ROOTFS=$rootfs MANIFEST=manifests/loopback.toml MEMORY=3G CPU=max SMP=2 TIMEOUT=400 APP_PORT=3000 TLS_PORT=3100
 start_server loopback
-trap 'kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$secrets"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+front=$((HOST_PORT + 6))
+qmp human-monitor-command "{\"command-line\": \"hostfwd_add n0 tcp:127.0.0.1:$front-10.0.2.15:8443\"}" >/dev/null ||
+    fail "hostfwd_add"
+# Обмен с front снаружи: 100 байт туда и обратно по новому соединению.
+outside() {
+    python3 -I - "$front" <<'EOF' || fail "front снаружи, пока hog $1"
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=20)
+s.sendall(b"x" * 100)
+got = 0
+while got < 100:
+    part = s.recv(100)
+    if not part:
+        sys.exit(1)
+    got += len(part)
+EOF
+}
 hog=http://127.0.0.1:$((HOST_PORT + 3))
 wait_log() {
     for ((i = 0; i < $2; i++)); do
@@ -29,6 +56,7 @@ wait_log() {
 }
 wait_log "hog: ready" 180
 wait_log "base: ready" 60
+wait_log "calm: waiting for .*base" 5
 wait_log "calm: [1-9][0-9]* ok" 60
 
 read -r ok limited other ms < <(curl --silent --fail --max-time 120 "$hog/http?n=400") || fail "/http"
@@ -39,6 +67,8 @@ calm=$(grep -ao "calm: [0-9]* ok, [0-9]* refused" "$log" | tail -1)
 [[ $calm == *" 0 refused" ]] || fail "соседка под лимитом hog: $calm"
 echo "ok   hog через входную точку: $ok ответов, $limited отказов за $ms мс; $calm"
 
+base_line() { grep -ao "calm: base [0-9]* ok, [0-9]* failed, worst [0-9]* ms" "$log" | tail -1; }
+calm=$(base_line)
 before=$(metric loop_udp_dropped) tcp=$(metric tx_dropped)
 curl --silent --fail --max-time 60 "$hog/udp?s=10" >"$log.udp" &
 flood=$!
@@ -50,6 +80,12 @@ wait $flood || fail "/udp"
 after=$(metric loop_udp_dropped)
 [[ $(metric tx_dropped) == "$tcp" ]] || fail "отброшены кадры не UDP: $tcp → $(metric tx_dropped)"
 echo "ok   UDP: отправлено $(cat "$log.udp"), сверх четверти очереди $((after - before)); обмен с базой: $echo мс"
+sleep 5
+worst=$(grep -ao "calm: base .* worst [0-9]* ms" "$log" | grep -A9 -F "$calm" | grep -o "[0-9]* ms" | sort -n | tail -1)
+now=$(base_line)
+[[ $(cut -d' ' -f5 <<<"$now") == "$(cut -d' ' -f5 <<<"$calm")" ]] && ((${worst% ms} < 3000)) ||
+    fail "calm под потоком UDP: было «$calm», стало «$now», дольше всего $worst"
+echo "ok   calm под потоком UDP: неудач нет, дольше всего $worst"
 
 who=$(curl --silent --fail --max-time 60 "$hog/who") || fail "/who"
 [[ $who == "hog ENOENT, hog ENOENT" ]] || fail "имя hog у базы: $who"
@@ -57,7 +93,6 @@ wait_log "calm: named calm ENOENT, calm ENOENT" 5
 echo "ok   база знает соседей по имени: IPv4 и IPv6, чужой порт — ENOENT"
 
 echo "     новое соединение и обмен с базой 200 раз: $(curl --silent --fail --max-time 120 "$hog/turn?n=200") мс"
-base_line() { grep -ao "calm: base [0-9]* ok, [0-9]* failed, worst [0-9]* ms" "$log" | tail -1; }
 unharmed() { # что делает hog, строка calm до того
     local now ok failed was_ok was_failed
     now=$(base_line)
@@ -66,19 +101,21 @@ unharmed() { # что делает hog, строка calm до того
     ((failed == was_failed && ok >= was_ok + 8)) || fail "calm, пока hog $1: было «$2», стало «$now»"
     echo "ok   hog $1; calm: обменов $((ok - was_ok)), неудач 0, ${now##*, }"
 }
-# Поток UDP задерживает и саму базу: ждём, пока обмены снова пойдут сразу.
-for ((i = 0; i < 60; i++)); do
-    before=$(base_line)
-    ms=${before##*worst } ms=${ms% ms}
-    ((ms > 0 && ms < 1000)) && break
-    sleep 1
-done
-((ms > 0 && ms < 1000)) || fail "база не отвечает после потока UDP: $before"
+before=$(base_line)
 curl --silent --fail --max-time 20 "$hog/hold?n=200" >/dev/null || fail "/hold"
 sleep 25
 open=$(curl --silent --fail --max-time 20 "$hog/free") || fail "/free"
 ((open >= 20)) || fail "hog удержал только $open соединений"
 unharmed "держал $open молчащих соединений" "$before"
+before=$(base_line)
+curl --silent --fail --max-time 20 "$hog/hold?n=200&port=8443" >/dev/null || fail "/hold front"
+for i in 1 2 3 4 5; do
+    sleep 3
+    outside "держит молчащие соединения"
+done
+open=$(curl --silent --fail --max-time 20 "$hog/free") || fail "/free"
+((open >= 4 && open < 100)) || fail "hog удержал с front $open соединений"
+unharmed "держал $open молчащих соединений с front (клиент снаружи: 5 обменов)" "$before"
 before=$(base_line)
 opened=$(curl --silent --fail --max-time 60 "$hog/churn?s=20") || fail "/churn"
 sleep 5

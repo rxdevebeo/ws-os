@@ -7,7 +7,7 @@
 //! профилем `unrestricted` для сборок тестов). Ошибка в манифесте — в лог, и
 //! ни одна программа не запускается: ядро не угадывает намерения.
 
-use crate::net::tcp::{self, Listen};
+use crate::net::tcp::Listen;
 use crate::sync::IrqMutex;
 use crate::user::{self, Process};
 use alloc::boxed::Box;
@@ -351,6 +351,18 @@ pub fn is_gateway_port(port: u16) -> bool {
     })
 }
 
+fn claims(m: &Manifest, port: u16) -> bool {
+    port == m.tls_port
+        || m.instance_of(port).is_some()
+        || m.programs.iter().any(|p| p.may_listen(port, m.tls_port))
+}
+
+/// Отдан ли порт манифестом программе: временным портом чужого сокета он не
+/// бывает, иначе владелец не смог бы его занять.
+pub fn is_claimed(port: u16) -> bool {
+    get().is_some_and(|m| claims(m, port))
+}
+
 /// Порт входной точки или терминатора TLS перед ней.
 pub fn is_front_port(port: u16) -> bool {
     is_gateway_port(port) || get().is_some_and(|m| m.tls_port == port)
@@ -586,10 +598,7 @@ impl Policy {
         let Some(m) = self.manifest else {
             return true;
         };
-        let claimed = port == m.tls_port
-            || m.instance_of(port).is_some()
-            || m.programs.iter().any(|p| p.may_listen(port, m.tls_port));
-        !claimed || self.listen_mode(port).is_ok()
+        !claims(m, port) || self.listen_mode(port).is_ok()
     }
 
     pub fn listen_mode(&self, port: u16) -> Result<ListenMode, ()> {
@@ -1726,7 +1735,7 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                             if !tls && port == main {
                                 crate::net::pipe::listening_in(port, generation)
                             } else {
-                                crate::net::tcp::pool_exists(port)
+                                user::socket::listening(port)
                             }
                         };
                         if ports.iter().all(|&port| listening(port)) {
@@ -1913,7 +1922,7 @@ fn ready(m: &Manifest, name: &str) -> bool {
         user::find_process(pname).is_some_and(|proc| {
             // Без внешнего порта готовность не отмечается: свои порты.
             if p.port.is_none() && !p.tls {
-                p.listen.iter().all(|&port| tcp::pool_exists(port))
+                p.listen.iter().all(|&port| user::socket::listening(port))
             } else {
                 proc.is_ready()
             }
@@ -2172,7 +2181,7 @@ async fn replaced_well(pname: &str, old: u32, listen: &[u16]) -> bool {
         match &seen {
             None => seen = user::find_process(pname).filter(|p| p.pid != old),
             Some(p) if p.finished_code().is_some() => return p.finished_code() == Some(0),
-            Some(_) if !listen.is_empty() && listen.iter().all(|&port| tcp::pool_exists(port)) => {
+            Some(_) if !listen.is_empty() && listen.iter().all(|&port| user::socket::listening(port)) => {
                 return true;
             }
             Some(_) if listen.is_empty() && waited >= RESTART_ALIVE_MS => return true,

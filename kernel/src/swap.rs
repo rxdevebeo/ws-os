@@ -933,7 +933,7 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
             }
         }
         let up = programs(m, kept).all(|(_, p)| {
-            let own = p.port.is_some() || p.listen.iter().all(|&l| crate::net::tcp::pool_exists(l));
+            let own = p.port.is_some() || p.listen.iter().all(|&l| crate::user::socket::listening(l));
             let wanted = if apps::waits_for_memory(generation) { 1 } else { usize::MAX };
             own && apps::instances_of(p).iter().take(wanted).all(|(name, port)| {
                 user::find_process_in(name, generation).is_some_and(|proc| {
