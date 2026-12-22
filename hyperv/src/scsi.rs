@@ -154,12 +154,17 @@ impl Command {
     pub fn packet(&self, to: Address, timeout_s: u32) -> [u8; PACKET] {
         const QUEUE_ACTION_ENABLE: u32 = 0x02;
         const DISABLE_SYNCH_TRANSFER: u32 = 0x08;
+        const NO_QUEUE_FREEZE: u32 = 0x100;
+        // Commands run in parallel: the host picks the tag of each itself. A tag
+        // of our own must be unique, or the disk aborts overlapped commands.
+        const UNTAGGED: u8 = 0xff;
+        const SIMPLE_TAG: u8 = 0x20;
         let (data_in, flag) = match self.direction {
             Direction::Out => (0, 0x80),
             Direction::In => (1, 0x40),
             Direction::None => (2, 0),
         };
-        let flags: u32 = QUEUE_ACTION_ENABLE | DISABLE_SYNCH_TRANSFER | flag;
+        let flags: u32 = QUEUE_ACTION_ENABLE | NO_QUEUE_FREEZE | DISABLE_SYNCH_TRANSFER | flag;
         let mut packet = header(EXECUTE_SRB);
         let request = &mut packet[REQUEST..];
         request[..2].copy_from_slice(&REQUEST_LEN.to_le_bytes());
@@ -169,6 +174,8 @@ impl Command {
         request[9] = SENSE as u8;
         request[10] = data_in;
         request[12..16].copy_from_slice(&self.bytes.to_le_bytes());
+        request[38] = UNTAGGED;
+        request[39] = SIMPLE_TAG;
         request[40..44].copy_from_slice(&flags.to_le_bytes());
         request[44..48].copy_from_slice(&timeout_s.to_le_bytes());
         packet[CDB..][..16].copy_from_slice(&self.cdb);

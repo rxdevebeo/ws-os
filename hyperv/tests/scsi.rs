@@ -42,7 +42,7 @@ fn a_write_names_the_disk_and_the_sectors() {
     );
     assert_eq!(
         [36, 40, 44, 48].map(|at| word(request, at)),
-        [0, 0x8a, 60, 0]
+        [0x20ff_0000, 0x18a, 60, 0]
     );
 }
 
@@ -52,9 +52,9 @@ fn directions() {
         let packet = command.packet(DISK, 1);
         (packet[22], word(&packet, 52), word(&packet, 24))
     };
-    assert_eq!(of(Command::read(0, 8, 4096)), (1, 0x4a, 4096));
-    assert_eq!(of(Command::flush()), (2, 0x0a, 0));
-    assert_eq!(of(Command::inquiry()), (1, 0x4a, 36));
+    assert_eq!(of(Command::read(0, 8, 4096)), (1, 0x14a, 4096));
+    assert_eq!(of(Command::flush()), (2, 0x10a, 0));
+    assert_eq!(of(Command::inquiry()), (1, 0x14a, 36));
 }
 
 #[test]
