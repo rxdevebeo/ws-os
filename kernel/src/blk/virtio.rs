@@ -279,8 +279,9 @@ impl Queue {
         true
     }
 
-    /// Ставит запрос в очередь; возврат — номер запроса. SAFETY: буферы
-    /// `data` живут до ответа (его забирает [`Queue::take`]).
+    /// Ставит запрос в очередь; возврат — номер запроса. Устройство узнаёт о
+    /// нём от [`Queue::kick`]. SAFETY: буферы `data` живут до ответа (его
+    /// забирает [`Queue::take`]).
     unsafe fn submit(
         &mut self,
         scsi: bool,
@@ -310,10 +311,19 @@ impl Queue {
         // SAFETY: буферы живут до ответа — обязательство вызывающего.
         unsafe { self.enqueue(scsi, &mut inf) }?;
         self.pending.push(inf);
+        Ok(id)
+    }
+
+    /// Звонит устройству о поставленных запросах: один раз на пачку. Каждый
+    /// звонок — выход в гипервизор.
+    fn kick(&mut self, op: Op) {
+        if self.queue.should_notify() {
+            let index = self.index;
+            self.transport.notify(index);
+        }
         if op == Op::Write {
             crate::crash::busy_disk_test();
         }
-        Ok(id)
     }
 
     /// SAFETY: буферы запроса живут до ответа.
@@ -321,10 +331,6 @@ impl Queue {
         let queue = &mut self.queue;
         inf.token =
             unsafe { inf.with_slices(scsi, |i, o| queue.add(i, o)) }.map_err(|_| Error::Io)?;
-        if self.queue.should_notify() {
-            let index = self.index;
-            self.transport.notify(index);
-        }
         Ok(())
     }
 
@@ -361,6 +367,7 @@ impl Queue {
                 // SAFETY: владелец буферов ждёт ответа: он ещё не в `done`.
                 if unsafe { self.enqueue(scsi, &mut inf) }.is_ok() {
                     self.pending.push(inf);
+                    self.kick(Op::Read);
                 } else {
                     self.done.push(inf.done(false));
                 }
@@ -651,6 +658,7 @@ impl VirtioDevice {
         if self.skips(op) {
             *next = items.len();
         }
+        let first = *next;
         while error.is_none() && *next < items.len() {
             match self.room() {
                 Ok(true) => {}
@@ -684,6 +692,9 @@ impl VirtioDevice {
                 Err(e) => *error = Some(e),
             }
             *next += run;
+        }
+        if *next != first {
+            self.queue.borrow_mut().kick(op);
         }
     }
 
@@ -862,6 +873,7 @@ impl VirtioDevice {
         }
         let data = if len == 0 { Vec::new() } else { vec![(data, len)] };
         let id = unsafe { self.submit(op, head, resp, data)? };
+        self.queue.borrow_mut().kick(op);
         loop {
             if let Some(done) = self.queue.borrow_mut().take(scsi, id) {
                 return if done.ok { Ok(done.resp) } else { Err(Error::Io) };
@@ -941,6 +953,7 @@ impl VirtioDevice {
                 .borrow_mut()
                 .submit(scsi, op, head, resp, data, Some(frame))?
         };
+        self.queue.borrow_mut().kick(op);
         let spin = crate::time::uptime_us() + SPIN_US;
         loop {
             let done = self.queue.borrow_mut().take(scsi, id);
@@ -1155,6 +1168,7 @@ impl VirtioDevice {
         let Ok(id) = (unsafe { queue.submit(scsi, op, head, resp, data, None) }) else {
             return false;
         };
+        queue.kick(op);
         let until = crate::time::uptime_us() + SEIZED_US;
         while crate::time::uptime_us() < until {
             if let Some(done) = queue.take(scsi, id) {
