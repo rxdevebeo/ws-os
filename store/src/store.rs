@@ -1089,7 +1089,13 @@ impl Store {
             (false, true) if b.generation >= a.generation => 1,
             (false, false) if a.generation > b.generation => 0,
             (false, false) if b.generation > a.generation => 1,
-            _ => return Err(Error::Corrupt("divergent mirror members")),
+            // Одинокая старше: она уже догнала вторую, но её последнее состояние
+            // испорчено, и осталось прежнее. Разойтись они так не могли: без
+            // отметки половина уходит от общей фиксации не дальше чем на одну, а
+            // одинокая ушла от неё хотя бы на одну.
+            (true, false) => 1,
+            (false, true) => 0,
+            (false, false) => return Err(Error::Corrupt("divergent mirror members")),
         };
         let (last, behind) = if from == 0 { (x, b) } else { (y, a) };
         // Одинокая ушла своей дорогой, возможно, раньше, чем отстала другая.

@@ -836,3 +836,24 @@ fn a_fork_is_not_resolved_silently() {
     let y = alone(&mut b, "z");
     assert!(matches!(Store::choose(&x, &y), Err(Error::Corrupt(_))));
 }
+
+/// Пара снова вместе, но последнее состояние той, что была одна, испорчено:
+/// прежнее помнит отметку, а новее всё равно вторая.
+#[test]
+fn a_member_rolled_back_to_its_lonely_state_is_behind() {
+    let mut a = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut a, guard(0).unwrap()).unwrap();
+    s.set_mirror(ID).unwrap();
+    s.commit(&mut a, false).unwrap();
+    s.set_alone(true).unwrap();
+    s.create(ROOT, "x", Kind::File, 0).unwrap();
+    s.commit(&mut a, false).unwrap();
+    let mut b = a.clone();
+    let lonely = s.generation();
+    s.set_alone(false).unwrap();
+    s.commit(&mut a, false).unwrap();
+    let (new, old) = (mount(&mut a), mount(&mut b));
+    assert!(new.generation() > lonely && old.mirror().unwrap().alone != 0);
+    assert_eq!(Store::choose(&new, &old), Ok((0, Some(lonely))));
+    assert_eq!(Store::choose(&old, &new), Ok((1, Some(lonely))));
+}

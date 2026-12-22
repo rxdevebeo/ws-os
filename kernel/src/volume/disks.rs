@@ -25,6 +25,12 @@ pub(super) enum Disks {
 struct Member {
     disk: Device,
     allow_format: bool,
+    /// Последнее состояние диска прочлось целиком: его суперблок не обещает
+    /// блоков, которых там нет.
+    whole: bool,
+    /// Её отметка «одна» — из прошлого, которое есть и у источника
+    /// ([`Store::choose`]): своих данных на ней нет.
+    ours: bool,
 }
 
 pub(super) struct Pair {
@@ -81,6 +87,8 @@ fn member(selection: Selection) -> Option<Member> {
         Ok((disk, allow_format)) => Some(Member {
             disk: Device::Nvme(disk),
             allow_format,
+            whole: false,
+            ours: false,
         }),
         Err(error) => {
             log!("volume", "mirror member unavailable: {error}");
@@ -119,7 +127,10 @@ impl Disks {
             let probe = Store::probe(&mut m.disk);
             if matches!(&probe, Ok(p) if ours(p)) {
                 match Store::mount(&mut m.disk, guard) {
-                    Ok(store) => stores[i] = store,
+                    Ok(store) => {
+                        m.whole = store.as_ref().is_some_and(|s| !s.rolled_back());
+                        stores[i] = store;
+                    }
                     Err(e) => log!("volume", "mirror member {i}: damaged store ({e:?})"),
                 }
             }
@@ -132,6 +143,10 @@ impl Disks {
             [Some(a), Some(b)] if paired(&a) && paired(&b) => {
                 let (source, behind) = Store::choose(&a, &b)?;
                 live[1 - source] = behind.is_none();
+                let alone = [&a, &b].map(|s| s.mirror().is_some_and(|m| m.alone != 0));
+                if let Some(m) = &mut members[1 - source] {
+                    m.ours = alone[1 - source] && !alone[source];
+                }
                 (source, if source == 0 { a } else { b })
             }
             [Some(a), _] => {
@@ -153,6 +168,7 @@ impl Disks {
                     ));
                 };
                 let store = Store::format_as(&mut m.disk, Box::new(Sum), storage::DATA)?;
+                m.whole = true;
                 log!("volume", "NVMe /data: blank disk formatted");
                 both = false;
                 (0, store)
@@ -574,8 +590,12 @@ impl Pair {
                 generation,
                 role,
             } if half.id == m.id && role == storage::DATA => match half.alone {
+                // Суперблок цел, а состояние под ним не прочлось: какие блоки
+                // на месте, неизвестно — нужны все.
+                0 if !target.whole => 0,
                 0 if m.alone == 0 => generation,
                 0 => generation.min(m.alone),
+                _ if target.ours => 0,
                 // Место общих блоков она могла уже занять своими.
                 _ if replace => 0,
                 _ => return Err(Error::Invalid("mirror target went on alone")),
@@ -619,6 +639,9 @@ impl Pair {
         if head {
             blk::flush_on(self.disk_mut(to)).await?;
             self.live[to] = true;
+            if let Some(m) = &mut self.members[to] {
+                m.whole = true;
+            }
             self.leave();
         }
         Ok(())

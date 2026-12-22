@@ -186,8 +186,41 @@ marker 'mirror check: count'
 (($(started) >= saved)) || { echo "FAIL: the stale member won" >&2; exit 1; }
 stop
 
+# Новейшее состояние половины испорчено, а её суперблок цел и поколение то же:
+# она догоняет с начала, и испорченный блок возвращается.
+damage() { # damage ОБРАЗ — портит запись журнала новейшего поколения
+    python3 -I - "$1" <<'EOF'
+import struct, sys
+with open(sys.argv[1], "r+b") as f:
+    best = (0, 0)
+    for place in (0, 1, 16384, 16385):
+        f.seek(place * 4096)
+        b = f.read(4096)
+        if b[:8] == b"WSOSST01":
+            best = max(best, struct.unpack_from("<Q", b, 16) + struct.unpack_from("<Q", b, 32))
+    assert best[1], "no superblock"
+    f.seek(best[1] * 4096)
+    f.write(b"\xff" * 4096)
+EOF
+}
+damage "$work/b.img"
+boot damaged WSOS-A=a.img WSOS-B=b.img
+# Четвёртый короткий запуск подряд: без сброса счётчика программы ждали бы минуту,
+# а в следующем — пять.
+marker 'ssh: listening on port'
+console boot clear >/dev/null
+marker 'the mirror member has caught up'
+marker 'mirror check: count'
+console volume scrub | tee "$work/scrub-damaged" | grep -q 'repaired 0 blocks' ||
+    { echo "FAIL: scrub after a damaged member: $(cat "$work/scrub-damaged")" >&2; exit 1; }
+stop
+saved=$(last)
+boot held-b WSOS-B=b.img
+marker 'mirror check: refused 5'
+(($(started) >= saved)) || { echo "FAIL: the rebuilt member lost commits" >&2; exit 1; }
+stop
+
 # Догнанная пара снова равноправна: ни одна половина не пишет в одиночку.
-# Частые перезапуски включают режим восстановления: программа стартует через минуту.
 boot held-a WSOS-A=a.img
 marker 'mirror check: refused 5'
 (($(started) >= saved)) || { echo "FAIL: the rebuilt member is stale" >&2; exit 1; }
@@ -204,7 +237,7 @@ marker 'both mirror members went on alone'
 marker 'recovery mode: volume = true, but the data volume is not mounted'
 stop
 sha256sum --status -c "$work/before" || { echo "FAIL: a forked member was written" >&2; exit 1; }
-echo "ok   NVMe mirror: held, accepted, alone, rejoined, forked"
+echo "ok   NVMe mirror: held, accepted, alone, rejoined, damaged, forked"
 
 # --- fsync во время проверки ---
 qmp() { python3 -I tools/qmp.py "127.0.0.1:$((host_port + 4))" "$@"; }
