@@ -100,6 +100,8 @@ pub struct Slaac {
     fixed: bool,
     /// WSOS: advertisements ignored because they came from another router.
     ignored: u32,
+    /// WSOS: the accepted router says that addresses come from DHCPv6 (flag M).
+    managed: bool,
 }
 
 impl Slaac {
@@ -114,6 +116,7 @@ impl Slaac {
             router: None,
             fixed: false,
             ignored: 0,
+            managed: false,
         }
     }
 
@@ -127,6 +130,19 @@ impl Slaac {
     /// WSOS: advertisements ignored because another router is pinned.
     pub(crate) fn ignored(&self) -> u32 {
         self.ignored
+    }
+
+    /// WSOS: note flag M of an advertisement that was just processed; those of
+    /// other routers do not count.
+    pub(crate) fn note_managed(&mut self, source: &Ipv6Address, managed: bool) {
+        if self.router.as_ref() == Some(source) {
+            self.managed = managed;
+        }
+    }
+
+    /// WSOS: whether the accepted router tells to ask a DHCPv6 server.
+    pub(crate) fn managed(&self) -> bool {
+        self.managed
     }
 
     /// WSOS: whether an advertisement from `source` may change the state.
@@ -429,6 +445,10 @@ mod test {
         assert_eq!(slaac.routes().len(), 1);
         assert_eq!(slaac.routes()[0].via_router, SOURCE);
         assert_eq!(slaac.ignored(), 1);
+        slaac.note_managed(&OTHER, true);
+        assert!(!slaac.managed());
+        slaac.note_managed(&SOURCE, true);
+        assert!(slaac.managed());
         // The pinned router withdraws its default route: OTHER is accepted.
         slaac.process_advertisement(&SOURCE, Duration::ZERO, None, now);
         slaac.process_advertisement(&OTHER, VALID, Some(other_prefix), now);

@@ -2,7 +2,8 @@
 //!
 //! Адреса интерфейса: петля (127.0.0.1, `::1`), основной IPv4 (DHCP или
 //! манифест), дополнительные (`ipv4_extra`, `ipv6_extra`), IPv6 — статический
-//! или из объявлений маршрутизатора (SLAAC) — и link-local. Отвечают все
+//! из объявлений маршрутизатора (SLAAC) или от сервера, к которому они
+//! отсылают (DHCPv6, `dhcp6`), — и link-local. Отвечают все
 //! (`own`); шлюз по умолчанию один на семейство. Без адресов IPv6 и SLAAC в
 //! манифесте протокол выключен: `filter` отбрасывает его кадры.
 //!
@@ -14,6 +15,8 @@ pub mod device;
 #[cfg(feature = "drv-ena")]
 mod ena;
 pub mod filter;
+mod dhcp6;
+pub use dhcp6::release as release_address;
 mod icmp;
 #[cfg(feature = "drv-e1000")]
 mod intel;
@@ -84,6 +87,8 @@ pub struct Net {
     /// Адреса IPv6 меняют объявления маршрутизатора; когда smoltcp сделал
     /// это последний раз из учтённых здесь.
     slaac: Option<Instant>,
+    /// Клиент DHCPv6; `None` — адрес IPv6 не спрашиваем.
+    dhcp6: Option<dhcp6::Dhcp6>,
 }
 
 impl Net {
@@ -496,6 +501,7 @@ pub fn poll() -> bool {
             }
         }
         follow_slaac(net);
+        dhcp6::follow(net);
         links::follow(net);
         net.icmp.process(&mut net.sockets);
         mailbox::fill(net);
@@ -870,6 +876,9 @@ pub fn init(
         log!("net", "manifest: extra ip {a}");
     }
     let slaac = network.slaac.then(|| iface.slaac_updated_at());
+    let dhcp6 = link_local(mac)
+        .filter(|_| network.slaac && network.address6.is_none())
+        .map(|local| dhcp6::Dhcp6::new(&mut sockets, mac, local.address(), !network.dns.is_empty()));
     iface.set_slaac_router(network.slaac_router);
     NET.with(|net| {
         *net = Some(Net {
@@ -882,6 +891,7 @@ pub fn init(
             lease: None,
             extra,
             slaac,
+            dhcp6,
         })
     });
     // До первого опроса: link-local нужен запросу маршрутизатора (SLAAC).
@@ -917,7 +927,7 @@ pub fn init(
     // машина может быть только с ним) — адрес NAT QEMU и VirtualBox.
     let only_ipv6 = manual.is_none() && (network.address6.is_some() || dhcp.is_none());
     let set_static = |source: &str| {
-        let (address, gateway, dns) = match manual {
+        let (address, gateway, mut dns) = match manual {
             Some((addr, prefix)) => (
                 Some(Ipv4Cidr::new(addr.into(), prefix)),
                 network.gateway.map(Ipv4Address::from_octets),
@@ -936,6 +946,10 @@ pub fn init(
         match address {
             Some(address) => with(|net| configure(net, address, gateway, source)),
             None => log!("net", "{source}: no main ip, ipv6 only"),
+        }
+        // Серверы из ответа DHCPv6 могли прийти раньше.
+        if network.dns.is_empty() {
+            dns.extend(DNS6.lock().iter());
         }
         log!("net", "{source}: dns {dns:?}");
         *DNS.lock() = dns;

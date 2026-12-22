@@ -1,0 +1,15 @@
+[package]
+name = "wsos-dhcp6"
+description = "Клиент DHCPv6 для WS-OS: запрос одного адреса (IA_NA), продление и конец аренды, серверы DNS, проверка ответов сервера. Без ввода-вывода и часов: время, случайные числа и датаграммы даёт ядро; собирается и на хосте"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Проверка `check::run` против произвольного сервера для фаззера (fuzz/) и тестов.
+check = []
+
+[dependencies]
+
+[dev-dependencies]
+wsos-dhcp6 = { path = ".", features = ["check"] }

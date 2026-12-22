@@ -127,6 +127,12 @@ fn exempt(addr: IpAddr) -> bool {
 /// Порт клиента DHCP: ответы сервера DHCP (аренда адреса) приходят на него.
 const DHCP_CLIENT_PORT: u16 = 68;
 
+/// Ответ сервера DHCPv6: только с канала — чужой маршрутизатор пакеты с
+/// link-local не передаёт.
+fn is_dhcp6(src: IpAddr, dport: u16) -> bool {
+    dport == wsos_dhcp6::CLIENT_PORT && matches!(src, IpAddr::V6(a) if a.is_unicast_link_local())
+}
+
 /// Отбросить ли входящий кадр Ethernet: IPv4 TCP с адреса под жёстким
 /// решением (кроме порта SSH) или на порт, белый список которого адрес не
 /// проходит; IPv4 UDP извне — кроме ответов клиентским сокетам (см. ниже).
@@ -327,7 +333,7 @@ fn drop_udp(src: IpAddr, dport: u16) -> bool {
     if super::own::is_own(src) {
         return false;
     }
-    let dhcp = dport == DHCP_CLIENT_PORT && src.is_ipv4();
+    let dhcp = (dport == DHCP_CLIENT_PORT && src.is_ipv4()) || is_dhcp6(src, dport);
     if !dhcp && dport < crate::user::socket::EPHEMERAL_START {
         metrics::RX_FILTERED.inc();
         crate::scans::udp(src);

@@ -16,5 +16,6 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
     "socket-tcp",
 ] }
 wsos-fat = { path = "../fat" }
+wsos-dhcp6 = { path = "../dhcp6" }
 wsos-manifest = { path = "../manifest" }
 wsos-web = { path = "../web" }

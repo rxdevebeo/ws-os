@@ -15,7 +15,7 @@
 #   5. быстрые сценарии WS-OS в QEMU (tools/wsos dev test --wsos --quick
 #      --strict): 10 сценариев, пропуск считается ошибкой; нужны Bun
 #      (tools/fetch-musl.sh), tcpdump и пространства имён пользователя;
-#   6. фаззинг-смоук: 29 целей tools/fuzz.sh и syscalls в QEMU по
+#   6. фаззинг-смоук: 30 целей tools/fuzz.sh и syscalls в QEMU по
 #      FUZZ_SECONDS (по умолчанию 30 с); нужен cargo-fuzz. Крейты фаззеров
 #      (*/fuzz, vendor/*/fuzz) собираются всегда, и с SKIP_FUZZ=1: иначе
 #      фаззер отстаёт от поменявшегося кода и это видно только в CI.
@@ -70,7 +70,7 @@ fuzz_smoke() {
     local target
     local -a targets=(
         areas tables tree frame elf http proxy control gateway manifest plan store files
-        tar fat sntp log h2 ena ssh ssh-packet respcache runq sshmon gve vault web cli
+        tar fat sntp log h2 dhcp6 ena ssh ssh-packet respcache runq sshmon gve vault web cli
     )
     for target in "${targets[@]}"; do
         printf '.. фаззинг %s: %s с\n' "$target" "$FUZZ_SECONDS"

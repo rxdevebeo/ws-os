@@ -228,7 +228,7 @@ Each procedure is recorded in the signed journal.
 
 - No `fork` or `execve`: several processes are instances and jobs in the
   manifest.
-- No HTTP/3 and no DHCPv6.
+- No HTTP/3.
 - The network and most system calls are served by CPU 0; programs run on all
   CPUs.
 - Physical network cards: Intel e1000, e1000e and igb only.

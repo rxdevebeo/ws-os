@@ -817,6 +817,7 @@ pub async fn reboot_clean() -> ! {
 /// данные уже на диске.
 pub async fn power_off_clean() -> ! {
     stop_clean().await;
+    crate::net::release_address();
     log!("boot", "clean stop done: powering off");
     crate::serial::flush();
     crate::acpi::power_off();

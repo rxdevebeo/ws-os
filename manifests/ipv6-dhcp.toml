@@ -1,0 +1,9 @@
+# Манифест проверки DHCPv6 (tools/test-ipv6.sh, часть dhcp6, стенд
+# tools/netlab.py): адреса IPv6 в манифесте нет, маршрутизатор отсылает за ним
+# к серверу (флаг M), как в AWS и Google Cloud. Серверы DNS — тоже оттуда.
+
+dhcp = false
+ipv4_address = "10.0.2.15/24"
+ipv4_gateway = "10.0.2.2"
+slaac = true
+http_allow = ["0.0.0.0/0", "2001:db8:2::/48"]

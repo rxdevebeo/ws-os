@@ -534,7 +534,7 @@ impl InterfaceInner {
             #[cfg(feature = "proto-ipv6-slaac")]
             NdiscRepr::RouterAdvert {
                 hop_limit: _,
-                flags: _,
+                flags,
                 router_lifetime,
                 reachable_time: _,
                 retrans_time: _,
@@ -552,7 +552,11 @@ impl InterfaceInner {
                         router_lifetime,
                         prefix_info,
                         self.now,
-                    )
+                    );
+                    self.slaac.note_managed(
+                        &ip_repr.src_addr,
+                        flags.contains(NdiscRouterFlags::MANAGED),
+                    );
                 }
                 None
             }
@@ -749,6 +753,12 @@ impl Interface {
     #[cfg(feature = "proto-ipv6-slaac")]
     pub fn slaac_ignored(&self) -> u32 {
         self.inner.slaac.ignored()
+    }
+
+    /// WSOS: the accepted router tells to take an address from DHCPv6 (flag M).
+    #[cfg(feature = "proto-ipv6-slaac")]
+    pub fn slaac_managed(&self) -> bool {
+        self.inner.slaac.managed()
     }
 
     /// Emit a router solicitation when required by the interface's slaac state machine.

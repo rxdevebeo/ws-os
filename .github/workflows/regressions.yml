@@ -193,6 +193,7 @@ jobs:
           - fat
           - sntp
           - log
+          - dhcp6
           - ena
           - h2
           - tcp

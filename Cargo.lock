@@ -1350,6 +1350,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wsos-dhcp6"
+version = "0.1.0"
+dependencies = [
+ "wsos-dhcp6",
+]
+
+[[package]]
 name = "wsos-elf"
 version = "0.1.0"
 dependencies = [
@@ -1446,6 +1453,7 @@ dependencies = [
  "wsos-approval",
  "wsos-clock",
  "wsos-control",
+ "wsos-dhcp6",
  "wsos-elf",
  "wsos-ena",
  "wsos-fat",
@@ -1476,6 +1484,7 @@ version = "0.1.0"
 dependencies = [
  "chacha20",
  "smoltcp",
+ "wsos-dhcp6",
  "wsos-fat",
  "wsos-manifest",
  "wsos-web",

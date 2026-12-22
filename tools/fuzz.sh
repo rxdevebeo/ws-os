@@ -26,6 +26,8 @@
 #   fat   — образ FAT32: MBR, геометрия, каталоги, цепочки и данные (fat/fuzz).
 #   sntp  — ответ сервера времени и подстройка часов по нему (clock/fuzz).
 #   log   — записи лога: разбор с тома, экранирование в JSON и logfmt (logrec/fuzz).
+#   dhcp6 — клиент DHCPv6 против сервера, который отвечает чем угодно:
+#           сроки, адреса, оборванные опции (dhcp6/fuzz).
 #   ena   — очереди ENA против устройства, пишущего что угодно в очереди
 #           завершений: номера в полёте, длины, ответы админ-команд (ena/fuzz).
 #   h2    — HTTP/2 на краю: кадры клиента, перевод в HTTP/1.1 (h2/fuzz).
@@ -66,7 +68,7 @@ RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 export RUSTUP_TOOLCHAIN
 target=${1:-areas}
 secs=${2:-60}
-all="areas tables buddy tree frame elf http proxy control gateway manifest plan store files tar fat sntp log h2 ena tcp ssh ssh-packet respcache runq sshmon gve hyperv vault web cli syscalls"
+all="areas tables buddy tree frame elf http proxy control gateway manifest plan store files tar fat sntp log h2 dhcp6 ena tcp ssh ssh-packet respcache runq sshmon gve hyperv vault web cli syscalls"
 
 if [[ $target == nightly ]]; then
     secs=${2:-600}
@@ -106,6 +108,7 @@ case $target in
     sntp) dir=clock ;;
     log) dir=logrec ;;
     h2) dir=h2 ;;
+    dhcp6) dir=dhcp6 ;;
     ena) dir=ena ;;
     tcp) dir=vendor/smoltcp ;;
     ssh|ssh-packet) dir=vendor/sunset ;;

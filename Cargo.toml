@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "kernel-tests", "image", "web", "fat", "elf", "vmarea", "runq", "tmpfs", "sigframe", "http1", "h2", "control", "gateway", "manifest", "approval", "respcache", "store", "files", "tar", "clock", "logrec", "vault", "tpm", "ena", "gve", "hyperv", "userland", "sshmon", "sshd", "httpd", "cli"]
+members = ["kernel", "kernel-tests", "image", "web", "fat", "elf", "vmarea", "runq", "tmpfs", "sigframe", "http1", "h2", "control", "gateway", "manifest", "approval", "respcache", "store", "files", "tar", "clock", "logrec", "vault", "tpm", "dhcp6", "ena", "gve", "hyperv", "userland", "sshmon", "sshd", "httpd", "cli"]
 # Изменённые копии зависимостей (vendor/README.md) — не члены пространства:
 # их тесты гоняет tools/test-vendor.sh на копии.
 exclude = ["vendor"]
 # Ядро собирается только под x86_64-unknown-none (см. tools/build.sh),
 # поэтому `cargo build` без аргументов собирает лишь крейты для хоста.
-default-members = ["kernel-tests", "image", "web", "fat", "elf", "vmarea", "runq", "tmpfs", "sigframe", "http1", "h2", "control", "gateway", "manifest", "approval", "respcache", "store", "files", "tar", "clock", "logrec", "vault", "tpm", "ena", "gve", "sshmon", "cli"]
+default-members = ["kernel-tests", "image", "web", "fat", "elf", "vmarea", "runq", "tmpfs", "sigframe", "http1", "h2", "control", "gateway", "manifest", "approval", "respcache", "store", "files", "tar", "clock", "logrec", "vault", "tpm", "dhcp6", "ena", "gve", "sshmon", "cli"]
 
 [workspace.package]
 version = "0.1.0"

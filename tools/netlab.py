@@ -36,6 +36,9 @@ UDP-сокет этого скрипта, а кадры скрипта уход�
                                                (С6)
   netlab.py ipv6 ipv6 LISTEN_PORT QEMU_PORT    IPv6 и дополнительные адреса
                                                (tools/test-ipv6.sh)
+  netlab.py dhcp6 ipv6 LISTEN_PORT QEMU_PORT   адрес IPv6 от сервера DHCPv6:
+                                               продление, конец аренды, чужие
+                                               ответы, выключение (QMP_PORT)
   netlab.py ipv6app ipv6 LISTEN_PORT QEMU_PORT программа на Bun за входной
                                                точкой: клиенты IPv6
   netlab.py pmtu ipv6 LISTEN_PORT QEMU_PORT    узкое звено (MTU 1400 для IPv4,
@@ -68,6 +71,7 @@ import random
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import time
 
@@ -141,6 +145,11 @@ class Lab:
         self.solicits = 0
         self.adverts = []
         self.router6 = mode == "ipv6"
+        # Сервер DHCPv6 (dhcp6): None — его нет, и маршрутизатор раздаёт сеть
+        # сам. Адрес, сроки (T1, T2, желательный, полный), молчит ли, порча
+        # ответа; что прислал гость: (время, тип сообщения).
+        self.dhcp6 = None
+        self.dhcp6_log = []
         self.next_port = 40000
         # Выбрасывать каждый N-й сегмент гостя с данными (0 — без потерь).
         self.drop_every = 0
@@ -177,9 +186,11 @@ class Lab:
     def router_advert(self, lifetime=1800):
         # Предел переходов 64, срок; MAC маршрутизатора; сеть /64: на канале
         # и для автонастройки (L, A), сроки сутки и четыре часа.
-        self.send_icmp6(ROUTER6, "ff02::1", struct.pack("!BBHBBHII", 134, 0, 0, 64, 0, lifetime, 0, 0)
+        # С сервером DHCPv6 — флаг M, а сеть не для автонастройки (только L).
+        managed, prefix = (0x80, 0x80) if self.dhcp6 else (0, 0xC0)
+        self.send_icmp6(ROUTER6, "ff02::1", struct.pack("!BBHBBHII", 134, 0, 0, 64, managed, lifetime, 0, 0)
                         + bytes([1, 1]) + LAB_MAC
-                        + struct.pack("!BBBBIII", 3, 4, 64, 0xC0, 86400, 14400, 0) + addr(PREFIX6))
+                        + struct.pack("!BBBBIII", 3, 4, 64, prefix, 86400, 14400, 0) + addr(PREFIX6))
 
     def solicit(self, target, hops=255):
         """Спрашивает MAC адреса `target` у гостя (NDP)."""
@@ -197,6 +208,9 @@ class Lab:
             return
         if proto == 6:
             self.handle_tcp(dst, body)
+        elif proto == 17 and body[2:4] == struct.pack("!H", 547):
+            if self.dhcp6 and dst == "ff02::1:2":
+                self.handle_dhcp6(src, body)
         elif proto == 58 and body[:1] == b"\x85":  # запрос маршрутизатора
             self.solicits += 1
             if self.router6:
@@ -210,6 +224,31 @@ class Lab:
             self.adverts.append((socket.inet_ntop(socket.AF_INET6, body[8:24]), body[-6:]))
         elif proto == 58 and body[:1] == b"\x81":
             self.icmp_replies.append((dst, struct.unpack("!HH", body[4:8])))
+
+    def handle_dhcp6(self, guest, body):
+        """Отвечает на Solicit, Request, Renew и Rebind (UDP 546 → 547)."""
+        if l4_checksum(guest, "ff02::1:2", 17, body) not in (0, 0xFFFF):
+            return
+        msg, server = body[8:], self.dhcp6
+        kind, options, i = msg[0], {}, 4
+        while i + 4 <= len(msg):
+            code, size = struct.unpack("!HH", msg[i:i + 4])
+            options[code] = msg[i + 4:i + 4 + size]
+            i += 4 + size
+        self.dhcp6_log.append((time.monotonic(), kind))
+        if server["mute"] or kind not in (1, 3, 5, 6):
+            return
+
+        def option(code, data):
+            return struct.pack("!HH", code, len(data)) + data
+        t1, t2, preferred, valid = server["times"]
+        lease = option(5, addr(server["address"]) + struct.pack("!II", preferred, valid))
+        reply = (bytes([2 if kind == 1 else 7]) + msg[1:4] + option(1, options[1]) + option(2, b"\0\3\0\1" + LAB_MAC)
+                 + option(3, options[3][:4] + struct.pack("!II", t1, t2) + lease) + option(23, addr("2001:db8:1::53")))
+        for source, data in server["spoil"](guest, reply) + [(ROUTER6, reply)]:
+            udp = struct.pack("!HHHH", 547, 546, 8 + len(data), 0) + data
+            udp = udp[:6] + struct.pack("!H", l4_checksum(source, guest, 17, udp) or 0xFFFF) + udp[8:]
+            self.send_ip(source, 17, udp, guest)
 
     def handle_dhcp(self, body):
         """Отвечает на DISCOVER и REQUEST гостя (UDP 68 → 67)."""
@@ -1384,6 +1423,69 @@ def ipv6(lab):
     return bool(failures)
 
 
+def dhcp6(lab):
+    """Ядро с manifests/ipv6-dhcp.toml: адрес, DNS, продление, конец аренды,
+    другой адрес, порченые ответы, отказ от адреса при выключении."""
+    check, failures = checker("dhcp6")
+    first, second, bad = "2001:db8:1::a1", "2001:db8:1::b2", "2001:db8:1::bad"
+    client = "2001:db8:2::100"
+    lab.guest6.update((first, second, bad))
+
+    def spoil(guest, reply):
+        # Перед верным ответом — чужой адрес: с другой сети, в другом обмене,
+        # оборванным; и групповой адрес вместо своего.
+        forged = reply.replace(addr(lab.dhcp6["address"]), addr(bad))
+        return [("2001:db8:66::1", forged), (ROUTER6, forged[:1] + b"\0\0\0" + forged[4:]), (ROUTER6, forged[:-3]),
+                (ROUTER6, forged[:4]), (ROUTER6, reply.replace(addr(lab.dhcp6["address"]), addr("ff02::5")))]
+    lab.dhcp6 = {"address": first, "times": (4, 8, 12, 14), "mute": False, "spoil": spoil}
+    if not wait_guest(lab, lab.client(250), lab.guest_ip):
+        print("FAIL dhcp6: гость не ответил на /healthz")
+        return True
+
+    def answers(target):
+        """Отвечает ли гость за адрес `target` на канале."""
+        lab.adverts.clear()
+        lab.solicit(target)
+        lab.pump_until(lambda: any(a == target for a, _ in lab.adverts), 2.0)
+        return any(a == target for a, _ in lab.adverts)
+
+    def seen(kind, seconds):
+        """Время следующего сообщения `kind` от гостя."""
+        start = len(lab.dhcp6_log)
+        lab.pump_until(lambda: any(k == kind for _, k in lab.dhcp6_log[start:]), seconds)
+        return next((t for t, k in lab.dhcp6_log[start:] if k == kind), None)
+    lab.pump_until(lambda: any(k == 3 for _, k in lab.dhcp6_log), 20.0)
+    lab.pump(1.0)
+    kinds = [k for _, k in lab.dhcp6_log]
+    check(kinds[:2] == [1, 3], "Solicit, затем Request", f"сообщения гостя: {kinds}")
+    check(answers(first) and not answers(bad), f"адрес {first} от сервера, подделки не приняты",
+          f"адрес сервера: {answers(first)}, чужой: {answers(bad)}")
+    check(not answers(slaac_address(PREFIX6, lab.guest_mac)), "без адреса SLAAC: сеть не для автонастройки",
+          "адрес SLAAC при флаге M")
+    r = get(lab, client, first, "/healthz", None, 10.0)
+    check(r and r[0] == 200, "HTTP по этому адресу через маршрутизатор", f"HTTP: {r}")
+
+    a, b = seen(5, 10.0), seen(5, 10.0)
+    check(a and b and answers(first), "Renew в T1, адрес тот же", f"Renew: {a}, {b}; адрес: {answers(first)}")
+    lab.dhcp6["mute"] = True
+    rebind = seen(6, 15.0)
+    check(rebind and answers(first), "сервер молчит: Rebind в T2, адрес ещё есть", f"Rebind: {rebind}")
+    check(seen(1, 20.0) and not answers(first), "аренда кончилась: адреса нет, снова Solicit",
+          f"после конца аренды: {lab.dhcp6_log[-4:]}, адрес: {answers(first)}")
+    lab.dhcp6.update(mute=False, address=second, times=(2000, 3000, 4000, 5000))
+    lab.pump_until(lambda: lab.dhcp6_log[-1][1] == 3, 60.0)
+    lab.pump(1.0)
+    check(answers(second) and not answers(first), f"сервер вернулся с другим адресом: {second}",
+          f"адреса: {answers(second)}, {answers(first)}")
+    r = get(lab, client, second, "/healthz", None, 10.0)
+    check(r and r[0] == 200, "HTTP по новому адресу", f"HTTP: {r}")
+
+    subprocess.run([sys.executable, "-I", "tools/qmp.py", "127.0.0.1:" + os.environ["QMP_PORT"], "system_powerdown"],
+                   check=True, stdout=subprocess.DEVNULL)
+    check(seen(8, 60.0), "выключение кнопкой питания: Release", f"нет Release: {lab.dhcp6_log[-3:]}")
+    return bool(failures)
+
+
 def ipv6app(lab):
     """Bun (userland/js/ipv6.js) на порту 3000 за входной точкой."""
     check, failures = checker("ipv6 app")
@@ -1983,7 +2085,8 @@ def black_hole(lab, check, clients, ref):
 
 
 def main():
-    commands = {"guard": guard, "fair": fair, "loss": loss, "ipv6": ipv6, "ipv6app": ipv6app, "pmtu": pmtu,
+    commands = {"guard": guard, "fair": fair, "loss": loss, "ipv6": ipv6, "ipv6app": ipv6app, "dhcp6": dhcp6,
+                "pmtu": pmtu,
                 "keepalive": keepalive, "synflood": synflood, "scanners": scanners, "dhcp": dhcp, "slowloris": slowloris,
                 "serve": serve}
     if len(sys.argv) != 5 or sys.argv[1] not in commands or sys.argv[2] not in MODES:

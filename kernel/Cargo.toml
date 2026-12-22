@@ -182,6 +182,7 @@ wsos-sigframe = { path = "../sigframe" }
 wsos-http1 = { path = "../http1" }
 wsos-control = { path = "../control" }
 wsos-gateway = { path = "../gateway" }
+wsos-dhcp6 = { path = "../dhcp6" }
 wsos-ena = { path = "../ena" }
 wsos-manifest = { path = "../manifest" }
 wsos-approval = { path = "../approval" }
