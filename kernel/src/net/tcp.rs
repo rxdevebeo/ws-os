@@ -496,7 +496,9 @@ impl Pool {
                     self.half_open_by.remove(&(addr, seq, handle));
                 }
             }
-            if finished {
+            // Из допущенных: иначе законченных бывает больше, чем `admitted`
+            // (адрес соединения уточнили уже после его FIN).
+            if finished && admitted {
                 bump(&mut self.finished, addr, up);
             }
             if up {
