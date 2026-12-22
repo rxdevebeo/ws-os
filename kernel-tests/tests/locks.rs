@@ -36,7 +36,7 @@ fn bell() -> (Arc<Bell>, Waker) {
 fn span(owner: Owner, file: usize, start: u64, end: u64) -> Span {
     let by = 1;
     Span {
-        file,
+        file: (file, 0),
         owner,
         start,
         end,

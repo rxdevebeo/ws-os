@@ -68,9 +68,14 @@ fn with<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 /// пустые файлы делили бы одну блокировку (аудит 2026-12-17, проход 3, L3).
 /// Файл образа — по номеру узла: он уникален в дереве, а указатели ядра
 /// лежат в верхней половине и с ним не совпадут.
-fn key(f: &OpenFile) -> Option<usize> {
+///
+/// Файлы образа и ядра программы не меняют, а видят их многие: блокировка на
+/// них — только между процессами одной программы. Иначе сосед, взяв `flock`
+/// на чужой код или библиотеку, остановил бы тех, кто так ждёт очереди.
+fn key(t: &Thread, f: &OpenFile) -> Option<(usize, u64)> {
     use super::files::Data;
-    match &f.kind {
+    let shared = matches!(f.kind, FileKind::Mem(_) | FileKind::Db(_));
+    let file = match &f.kind {
         FileKind::Mem(m) => Some(Arc::as_ptr(m) as usize),
         FileKind::Data(Data::Static(_)) if f.ino != 0 => Some(f.ino as usize),
         FileKind::Data(Data::Static(s)) => Some(s.as_ptr() as usize),
@@ -80,12 +85,14 @@ fn key(f: &OpenFile) -> Option<usize> {
         // Номера файлов `/db` с номерами узлов не пересекаются (`dbfile.rs`).
         FileKind::Db(_) => Some(f.ino as usize),
         _ => None,
-    }
+    };
+    Some((file?, if shared { 0 } else { program(t) }))
 }
 
 /// Снимает все POSIX-блокировки процесса на файле (закрытие дескриптора).
-pub fn closed(pid: u32, f: &OpenFile) {
-    if let Some(file) = key(f) {
+pub fn closed(t: &Thread, f: &OpenFile) {
+    let pid = t.proc.pid;
+    if let Some(file) = key(t, f) {
         with(|t| t.release(|s| s.file == file && s.owner == Owner::Process(pid)));
     }
 }
@@ -256,7 +263,7 @@ pub async fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
     if write == Some(true) && acc == 0 || write == Some(false) && acc == 1 {
         return Some(-EBADF);
     }
-    let Some(file) = key(&f) else {
+    let Some(file) = key(t, &f) else {
         return Some(if get {
             write_flock(t, arg, F_UNLCK, start, end, 0)
         } else {
@@ -318,7 +325,7 @@ pub async fn flock(t: &mut Thread, fd: u64, op: u64) -> i64 {
     let Some(f) = t.proc.files.lock().get(fd) else {
         return -EBADF;
     };
-    let Some(file) = key(&f) else { return 0 };
+    let Some(file) = key(t, &f) else { return 0 };
     let write = match op & !LOCK_NB {
         LOCK_SH => Some(false),
         LOCK_EX => Some(true),

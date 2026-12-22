@@ -465,5 +465,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    # Файл выпуска общий, а блокировка на нём — своя у каждой программы:
+    # app и other берут её обе (tools/test-db.sh), второй раз — уже нет.
+    # У none нет ни /db, ни права на блокировки.
+    if os.path.isdir("/db"):
+        mine, again = open(__file__), open(__file__)
+        lock = [code(fcntl.flock, f, fcntl.LOCK_EX | fcntl.LOCK_NB) for f in (mine, again)]
+        print("release file lock:", *lock, flush=True)
     print("db app listening", json.dumps(sys.version), flush=True)
     ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()

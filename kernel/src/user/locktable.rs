@@ -37,8 +37,9 @@ impl Owner {
 /// Участок файла и чей он.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Span {
-    /// Файл: адрес `MemFile` (или данных архива).
-    pub file: usize,
+    /// Файл: адрес `MemFile` (или данных архива) и чья это таблица: файл,
+    /// который программы не меняют, у каждой свой (`locks::key`), 0 — общий.
+    pub file: (usize, u64),
     pub owner: Owner,
     pub start: u64,
     /// Конец (не включая); `u64::MAX` — до конца файла и дальше.

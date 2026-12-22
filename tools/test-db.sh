@@ -182,6 +182,10 @@ EOF
         grep -aq "job reader: exited" "$log" && break
         sleep 1
     done
+    for p in app other; do
+        grep -aq "$p\[[0-9]*\]: release file lock: ok EAGAIN" "$log" ||
+            fail "flock файла выпуска: $(grep -a 'release file lock' "$log")"
+    done
     grep -aq "reader: only reads" "$log" || fail "reader: $out; $(grep -a 'reader: ' "$log" | tail -3)"
     out=$(get "/shared?op=check") || fail "/shared check: $out"
     echo "ok   data_read_only: чужое /db читается, запись и блокировки — EACCES"

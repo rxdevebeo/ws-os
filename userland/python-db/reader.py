@@ -58,6 +58,9 @@ def check(d):
 open("/tmp/mine", "w").close()
 try:
     check("/db/shared")
+    # app держит блокировку своего кода; к другой программе она не относится.
+    with open("/app/app.py") as f:
+        expect("flock of a release file", code(fcntl.flock, f, fcntl.LOCK_EX | fcntl.LOCK_NB), "ok")
 except (AssertionError, OSError) as e:
     sys.exit(f"reader: {e}")
 print("reader: only reads", flush=True)

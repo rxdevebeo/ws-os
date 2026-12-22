@@ -1059,7 +1059,7 @@ pub fn close(t: &mut Thread, fd: u64) -> i64 {
     };
     // POSIX: закрытие любого дескриптора файла снимает блокировки процесса на нём.
     if let Some(f) = f {
-        super::locks::closed(t.proc.pid, &f);
+        super::locks::closed(t, &f);
         forget_in_epoll(&eps, &[f]);
     }
     r
@@ -1120,7 +1120,7 @@ pub fn close_range(t: &mut Thread, first: u64, last: u64, flags: u64) -> i64 {
     let mut closed = Vec::new();
     for fd in first..=end {
         if let Some(f) = files.get(fd) {
-            super::locks::closed(t.proc.pid, &f);
+            super::locks::closed(t, &f);
             files.close(fd);
             closed.push(f);
         }
@@ -2334,7 +2334,7 @@ pub fn dup(t: &mut Thread, fd: u64, min: Option<u64>, target: Option<u64>, cloex
             // Заменённый дескриптор закрыт: его блокировки и подписки epoll
             // снимаются, как у `close`.
             if let Some(old) = replaced {
-                super::locks::closed(t.proc.pid, &old);
+                super::locks::closed(t, &old);
                 forget_in_epoll(&eps, &[old]);
             }
             new as i64
