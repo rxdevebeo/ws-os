@@ -275,6 +275,21 @@ pub async fn apply_held(exclusive: bool) -> Result<String, Refusal> {
     }
     let staged = crate::release::stage().await?;
     let next = staged.manifest;
+    // Секретов, появившихся в новом манифесте, `secret set` ещё не примет.
+    // Проверка — до файлов поколения: отказ не оставляет их в дереве.
+    if let Some(next) = &next {
+        crate::vault::prepare(next.manifest);
+        let awaited = next.manifest.processes().find_map(|p| {
+            let left = crate::vault::awaited(p);
+            (!left.is_empty()).then(|| alloc::format!("{}: {}", p.name, left.join(", ")))
+        });
+        if let Some(what) = awaited {
+            staged.free();
+            return Err(Code::NeedsReboot.with(alloc::format!(
+                "secrets without a value ({what}): apply with a reboot, the programs wait for secret set"
+            )));
+        }
+    }
     // Нарушения пробы — с этой подмены: новое поколение стартует сейчас.
     crate::boot::trial_reset();
     let _overlap = apps::overlap();
@@ -300,20 +315,6 @@ pub async fn apply_held(exclusive: bool) -> Result<String, Refusal> {
         staged.full_id.clone(),
         staged.sha256,
     );
-    // Секретов, появившихся в новом манифесте, `secret set` ещё не примет.
-    if let Some(next) = &next {
-        crate::vault::prepare(next.manifest);
-        let awaited = next.manifest.processes().find_map(|p| {
-            let left = crate::vault::awaited(p);
-            (!left.is_empty()).then(|| alloc::format!("{}: {}", p.name, left.join(", ")))
-        });
-        if let Some(what) = awaited {
-            staged.free();
-            return Err(Code::NeedsReboot.with(alloc::format!(
-                "secrets without a value ({what}): apply with a reboot, the programs wait for secret set"
-            )));
-        }
-    }
     let before = crate::release::running();
     STAGED.lock().push((generation, staged));
     crate::audit::record(
@@ -748,6 +749,9 @@ pub async fn revert_with(why: &str, data: bool) -> Result<String, Refusal> {
     if data && crate::migrate::for_trial().is_none() {
         return Err(Code::NoTrial.with("no migration snapshot of the trial release"));
     }
+    let Some(_verdict) = crate::release::reverting().await else {
+        return Err(Code::NoTrial.with("the release is no longer on trial"));
+    };
     let Some(prev) = PREVIOUS.lock().take() else {
         return Err(Code::NoRelease.with("no previous generation in memory"));
     };

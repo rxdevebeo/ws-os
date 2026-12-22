@@ -75,6 +75,9 @@ struct State {
     /// SHA-256 контейнера, который работает (посчитан по прочитанным
     /// байтам): подтверждается только он (аудит 9 декабря 2026, А6).
     running_sha256: Option<[u8; 32]>,
+    /// Проба отменена только в памяти: на диск отмена не записалась
+    /// ([`cancel`] запишет её снова).
+    unwritten: bool,
     /// Ключ подписи последнего загруженного при старте слота: после
     /// монтирования тома сверяется с отзывами на томе ([`revoked_refusal`]).
     boot_key: Option<[u8; 32]>,
@@ -553,6 +556,14 @@ fn classify(disk: &mut Found) -> Kind {
     }
 }
 
+/// Записывает заголовок после изменения; `old` — каким он был. Не записался —
+/// и в памяти прежний: ошибка значит «ничего не изменилось», и команду можно
+/// повторить. Номер записи не возвращается: часть могла дойти до диска.
+fn save_header(st: &mut State, old: Header) -> Result<(), &'static str> {
+    let seq = st.header.seq;
+    write_header(st).inspect_err(|_| st.header = Header { seq, ..old })
+}
+
 fn write_header(st: &mut State) -> Result<(), &'static str> {
     let mut b = Box::new([0u8; BLOCK]);
     b[..512].copy_from_slice(&st.header.encode());
@@ -576,6 +587,7 @@ fn write_header(st: &mut State) -> Result<(), &'static str> {
             st.disk.name
         );
     }
+    st.unwritten = false;
     Ok(())
 }
 
@@ -604,9 +616,13 @@ async fn write_header_async() -> Result<(), &'static str> {
     let mut written: Option<[u8; 512]> = None;
     for _ in 0..4 {
         let (bytes, mut dev) = {
-            let g = STATE.lock();
-            let st = g.as_ref().ok_or("releases are off")?;
-            (st.header.encode(), st.disk.disk.clone())
+            let mut g = STATE.lock();
+            let st = g.as_mut().ok_or("releases are off")?;
+            let bytes = st.header.encode();
+            if written == Some(bytes) {
+                st.unwritten = false;
+            }
+            (bytes, st.disk.disk.clone())
         };
         if written == Some(bytes) {
             return Ok(());
@@ -772,6 +788,7 @@ pub fn choose(
         slot_blocks,
         running: None,
         running_sha256: None,
+        unwritten: false,
         boot_key: None,
     };
     if format {
@@ -1297,7 +1314,7 @@ pub async fn stage() -> Result<Staged, Refusal> {
         let g = STATE.lock();
         let st = g.as_ref().ok_or_else(|| Code::NoRelease.with("releases are off: no release/ed25519.pub in the image secrets or no release disk"))?;
         let slot = st.header.trial.ok_or_else(|| Code::NoTrial.with("no stored release to apply: cat release.img.sig release.img | ssh HOST release set"))?;
-        if st.running.is_some_and(|(s, _)| s == slot) {
+        if running_in(st) == Some(slot) {
             return Err(Code::Already.with("the stored release is already running"));
         }
         let len = st.header.slots[usize::from(slot)].len;
@@ -1484,6 +1501,15 @@ pub fn claim(slot: u8, sha256: [u8; 32], full_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Слот, в котором лежит работающий выпуск. После отмены его пробы слот могли
+/// переписать: тогда выпуск работает, а на диске его нет.
+fn running_in(st: &State) -> Option<u8> {
+    let (slot, _) = st.running?;
+    let s = &st.header.slots[usize::from(slot)];
+    // Без хеша — записан прежней версией.
+    (s.len != 0 && s.sha256.is_none_or(|h| Some(h) == st.running_sha256)).then_some(slot)
+}
+
 /// Что сейчас работает: слот (и проба ли) и SHA-256 контейнера — чтобы
 /// вернуть их при откате подмены ([`revert_running`]).
 pub type Running = (Option<(u8, bool)>, Option<[u8; 32]>);
@@ -1493,6 +1519,17 @@ pub fn running() -> Running {
         .lock()
         .as_ref()
         .map_or((None, None), |st| (st.running, st.running_sha256))
+}
+
+/// Подтверждение и откат подмены: что-то одно. Откат запускает прежнее
+/// поколение секунды, и подтверждение за это время сделало бы действующим
+/// выпуск, от которого возвращаются.
+static VERDICT: crate::sync::AsyncLock = crate::sync::AsyncLock::new("release verdict");
+
+/// Право на откат пробы; `None` — её успели подтвердить или отменить.
+pub async fn reverting() -> Option<crate::sync::AsyncGuard<'static>> {
+    let turn = VERDICT.lock().await;
+    trial_running().then_some(turn)
 }
 
 /// Откат подмены на ходу (`swap::revert`): проба отменена (со следующей
@@ -1524,7 +1561,12 @@ pub async fn staged_failed() {
 async fn cancelled_header() {
     match write_header_async().await {
         Ok(()) => crate::vaultkey::changed(),
-        Err(e) => log!("release", "WARNING: {e}"),
+        Err(e) => {
+            log!("release", "WARNING: {e}");
+            if let Some(st) = STATE.lock().as_mut() {
+                st.unwritten = true;
+            }
+        }
     }
 }
 
@@ -1540,7 +1582,10 @@ pub fn next_boot_differs() -> bool {
     let g = STATE.lock();
     let Some(st) = g.as_ref() else { return false };
     let next = st.header.trial.or(st.header.active);
-    next != st.running.map(|(slot, _)| slot)
+    match st.running {
+        None => next.is_some(),
+        Some(_) => next.is_none() || next != running_in(st),
+    }
 }
 
 /// Начинается ли с `id` имя или SHA-256 выпуска: работающего (`running`) или
@@ -1549,7 +1594,7 @@ pub fn matches(id: &str, running: bool) -> bool {
     let g = STATE.lock();
     let Some(st) = g.as_ref() else { return false };
     let slot = if running {
-        st.running.map(|(slot, _)| slot)
+        running_in(st)
     } else {
         st.header.trial.or(st.header.active)
     };
@@ -1603,6 +1648,11 @@ pub async fn confirm() -> Option<String> {
     // Запись заголовка идёт без лока `STATE`: `release set` другого сеанса
     // в это время в тот же слот не пишет (находка 4).
     let _turn = OP.lock().await;
+    let Some(_verdict) = VERDICT.try_lock() else {
+        return Some(String::from(
+            "release not confirmed: the previous release is being started again",
+        ));
+    };
     let mut g = STATE.lock();
     let st = g.as_mut()?;
     let (slot, true) = st.running? else {
@@ -1674,6 +1724,11 @@ pub async fn confirm() -> Option<String> {
 pub fn summary() -> String {
     let g = STATE.lock();
     match g.as_ref().and_then(|st| Some((st, st.running?))) {
+        Some((st, (s, _))) if running_in(st).is_none() => alloc::format!(
+            "sha256 {}, no longer on the disk: slot {} holds another release",
+            st.running_sha256.map_or_else(|| String::from("-"), |h| rel::sha_short(&h)),
+            slot_name(s)
+        ),
         Some((st, (s, trial))) => alloc::format!(
             "{} in slot {}{}",
             rel::short(&st.header.slots[usize::from(s)].id),
@@ -1759,6 +1814,9 @@ pub fn text() -> String {
                 h.trial_boots,
                 rel::MAX_TRIAL_BOOTS
             ),
+            Some((s, false)) if running_in(st).is_none() => {
+                alloc::format!("slot {}, rewritten since then", slot_name(s))
+            }
             Some((s, false)) => alloc::format!("slot {}", slot_name(s)),
         }
     );
@@ -1870,7 +1928,9 @@ fn arm_expiry(slot: u8) {
             {
                 return;
             }
-            write_header(st).is_ok()
+            let written = write_header(st).is_ok();
+            st.unwritten |= !written;
+            written
         };
         if cancelled {
             crate::vaultkey::changed();
@@ -2022,14 +2082,16 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
     }
     // Полный список в заголовке (чужие ключи на диске) не мешает отзыву:
     // он держится копией на томе.
+    let old = st.header.clone();
     let header_full = st.header.revoke(work).is_err();
-    if st.header.trial.is_some_and(|t| signed.contains(&t)) {
+    let cancelled = st.header.trial.is_some_and(|t| signed.contains(&t));
+    if cancelled {
         st.header.cancel();
-        if let Some((slot, true)) = st.running {
-            st.running = Some((slot, false));
-        }
     }
-    write_header(st)?;
+    save_header(st, old)?;
+    if cancelled && let Some((slot, true)) = st.running {
+        st.running = Some((slot, false));
+    }
     crate::vaultkey::changed();
     // Копия отзывов — на томе (без тома — только в заголовке). Ответ — после
     // записи: `reboot` сразу за отзывом не теряет его (аудит 16.12, H11).
@@ -2073,10 +2135,11 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
 pub fn cancel() -> Result<String, Refusal> {
     let mut g = STATE.lock();
     let st = g.as_mut().ok_or_else(|| Code::NoRelease.with("releases are off"))?;
-    if !st.header.cancel() {
+    let old = st.header.clone();
+    if !st.header.cancel() && !st.unwritten {
         return Err(Code::NoTrial.with("no trial release"));
     }
-    write_header(st)?;
+    save_header(st, old)?;
     // Идущая проба отменена: слот можно переписать, подтверждать нечего.
     if let Some((slot, true)) = st.running {
         st.running = Some((slot, false));
@@ -2135,11 +2198,12 @@ pub async fn rollback() -> Result<String, Refusal> {
         )));
     }
     // Идёт проба прежнего выпуска — подтверждать нечего (как `cancel`).
+    let old = st.header.clone();
     let msg = st
         .header
         .rollback()
         .map_err(|e| Code::NoRelease.with(e))?;
-    write_header(st)?;
+    save_header(st, old)?;
     if let Some((slot, true)) = st.running {
         st.running = Some((slot, false));
     }
@@ -2208,9 +2272,10 @@ fn set_base_mark(slot: u8, base: Option<BaseRef>) -> Result<(), String> {
     if st.header.bases[usize::from(slot)] == base {
         return Ok(());
     }
+    let old = st.header.clone();
     st.header.bases[usize::from(slot)] = base;
     st.header.seq += 1;
-    write_header(st).map_err(String::from)
+    save_header(st, old).map_err(String::from)
 }
 
 /// Приём выпуска занимает CPU 0 не дольше этого подряд (мкс). Хеши порции в
@@ -2268,12 +2333,13 @@ impl Writer {
             let mut g = STATE.lock();
             let st = g.as_mut().ok_or("releases are off")?;
             // Пока слот пишется, он не пробуется и не действует.
+            let old = st.header.clone();
             if st.header.trial == Some(self.slot) {
                 st.header.cancel();
             }
             st.header.slots[usize::from(self.slot)] = rel::Slot::default();
             st.header.seq += 1;
-            write_header(st)?;
+            save_header(st, old)?;
         }
         self.drop_old_base()?;
         self.dev
@@ -2792,9 +2858,10 @@ pub async fn set_held(src: &mut impl Source, image_kernel: bool) -> Result<Strin
     let mut g = STATE.lock();
     let st = g.as_mut().ok_or_else(|| Code::NoRelease.with("releases are off"))?;
     let sha256: [u8; 32] = core::mem::take(&mut w.container).finalize().into();
+    let old = st.header.clone();
     st.header.stored(slot, len, &id, sha256);
     st.header.slots[usize::from(slot)].floors = Some(floors);
-    write_header(st)?;
+    save_header(st, old)?;
     drop(g);
     learn(sha256, sig.0.key, kernel, floors);
     arm_expiry(slot);

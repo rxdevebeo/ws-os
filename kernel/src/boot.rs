@@ -685,6 +685,8 @@ pub async fn confirm_later() {
             }
             match crate::swap::revert(&why).await {
                 Ok(_) => return,
+                // Пока ждали очереди, пробу подтвердили или отменили.
+                Err(_) if !crate::release::trial_running() => continue,
                 Err(e) => {
                     // Не вернулись: проба с ошибками не должна дожить до
                     // подтверждения — отмена и перезагрузка в прежний выпуск.

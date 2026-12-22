@@ -22,7 +22,10 @@
 #     процесс жив (режим «только в лог», FAILURES П7);
 #   - сборка с пробой 20 с (FEATURES=short-trial): падающий после старта
 #     выпуск откатывается к прежнему поколению сам, без перезагрузки; проба
-#     с вызовом вне профиля не подтверждается сама, ждёт release confirm.
+#     с вызовом вне профиля не подтверждается сама, ждёт release confirm;
+#   - после отмены пробы, включённой перезагрузкой, в её слот кладут новый выпуск: он включается;
+#   - release confirm во время отката не принят, после перезагрузки работает
+#     прежний выпуск.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -333,6 +336,42 @@ out=$(console release confirm </dev/null) || fail "release confirm удержа�
 out=$(console release </dev/null)
 grep -q "trial" <<<"$out" && fail "после release confirm проба осталась: $out"
 echo "ok   проба с вызовом вне профиля ждёт release confirm, не подтверждается сама"
+
+# Проба, включённая перезагрузкой, отменена, но работает (прежнего поколения в
+# памяти нет): в её слот кладут следующий выпуск, и тот включается на ходу, а
+# не считается уже работающим.
+unset FEATURES
+out=$(deploy v3 --no-reboot) || fail "v3 перед отменой: $out"
+out=$(console reboot </dev/null) || true
+for ((i = 0; i < 30; i++)); do kill -0 $qemu 2>/dev/null || break; sleep 1; done
+boot
+[[ $(get /) == v3 ]] || fail "проба после перезагрузки: не v3: $(get / || true)"
+out=$(console release cancel </dev/null) || fail "release cancel идущей пробы: $out"
+[[ $(get /) == v3 ]] || fail "после отмены отвечает не v3: $(get / || true)"
+out=$(deploy slow --live) || fail "выпуск в слот отменённой пробы: $out"
+[[ $(get /) == slow ]] || fail "в слот отменённой пробы: не slow: $(get / || true)"
+out=$(console release confirm </dev/null) || fail "release confirm после отменённой пробы: $out"
+echo "ok   выпуск в слот отменённой, но работающей пробы включается на ходу"
+
+# Подтверждение, пока идёт откат: действующим остаётся прежний выпуск.
+out=$(deploy v2 --live) || fail "v2 перед откатом: $out"
+reverts=$(grep -ac "WARNING: back to generation" "$log" || true)
+console release rollback </dev/null >"$work/rollback.out" 2>&1 &
+rollback_pid=$!
+for ((i = 0; i < 600; i++)); do
+    (($(grep -ac "WARNING: back to generation" "$log" || true) > reverts)) && break
+    sleep 0.1
+done
+out=$(console release confirm </dev/null) || true
+grep -q "not confirmed: the previous release is being started again" <<<"$out" || fail "release confirm во время отката: $out"
+wait $rollback_pid || fail "release rollback: $(cat "$work/rollback.out")"
+[[ $(get /) == slow ]] || fail "после отката не slow: $(get / || true)"
+out=$(console release confirm </dev/null) && fail "откаченный выпуск подтверждён: $out"
+out=$(console reboot </dev/null) || true
+for ((i = 0; i < 30; i++)); do kill -0 $qemu 2>/dev/null || break; sleep 1; done
+boot
+[[ $(get /) == slow ]] || fail "после отката и перезагрузки не slow: $(get / || true)"
+echo "ok   release confirm во время отката не делает откаченный выпуск действующим"
 
 cat "$log".boot* "$log" >"$work/all.log"
 grep -q "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"
