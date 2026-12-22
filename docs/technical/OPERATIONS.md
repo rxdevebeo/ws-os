@@ -178,7 +178,7 @@ not need it.
 | Keep this rule | `ssh HOST rules confirm` |
 | Ban an address for an hour | `ssh HOST ban 198.51.100.7 3600 hard` |
 | Lift the ban | `ssh HOST unban 198.51.100.7` |
-| Export every change made from the console | `ssh HOST state export > web.state` |
+| Export the changes made from the console (of edited config files, only the hash) | `ssh HOST state export > web.state` |
 | How the server differs from the file | `ssh HOST state diff < web.state` |
 | Bring the server to the file | `ssh HOST state apply < web.state` |
 | Deny a program an outbound connection | `ssh HOST outbound app del api.example.com:443` |
@@ -189,6 +189,11 @@ not need it.
 
 Confirm SSH access rules from a **new** session: that shows access is not lost.
 Without confirmation the previous rules return after 10 minutes or a reboot.
+
+A change that the data volume did not take is in effect, but only until the
+reboot. The answer says `not saved`, and `status` shows the problem `not-saved`.
+When the disk works again, repeat the command: it saves what is left, even if
+there is nothing else to change.
 
 ## Data
 
@@ -219,6 +224,7 @@ their own: `ssh HOST files export > files.tar` and `ssh HOST db export > db.tar`
 | A program seems to be captured | `ssh HOST quarantine app`; then fix it, deploy and lift the quarantine |
 | Not enough memory | `ssh HOST budgets` and `ssh HOST pressure` |
 | A program cannot connect somewhere | `ssh HOST rules`; the refusal is also in the program log |
+| `status` shows `not-saved` | Repeat the command that was not saved: `ssh HOST quarantine app`, `ssh HOST release key revoke SHA256:…` |
 | `status` shows `vault-locked` | `ssh HOST vault recover < spare.txt` ([details](#the-vault-key-in-the-tpm)) |
 | The machine reboots by itself | `ssh HOST boot crash`, the kernel crash report |
 | The machine does not answer at all | The provider's serial console |
@@ -261,5 +267,6 @@ If the program does not start and blocks the swap itself, deploy with a reboot
 when the new one has been received and fully checked: signature, manifest,
 rights, kernel. A broken transfer or a refusal leaves the slot alone. There are
 two exceptions: the release carries a new base and the break hit that part, or
-the application is larger than a quarter of free memory (256 MiB), which the
-kernel warns about in the log. The slot then stays empty; repeat `release set`.
+the application does not fit in memory while it is received: it is larger than a
+quarter of the free memory or than 256 MiB, which the kernel warns about in the
+log, or the memory runs out on the way. The slot then stays empty; repeat `release set`.

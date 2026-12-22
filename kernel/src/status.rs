@@ -50,6 +50,7 @@ impl Problem {
             "volume-full" => "volume snapshots",
             "certificate" => "tls",
             "vault-locked" | "tpm-required" => "vault",
+            "not-saved" => "volume status",
             _ => "log",
         }
     }
@@ -202,6 +203,21 @@ fn problems() -> Vec<Problem> {
         bad.push(Problem::new(
             "trial-held",
             "the trial release is not confirmed automatically (the reason is in the log): then release confirm or release cancel",
+        ));
+    }
+    let unsaved = crate::state::unsaved();
+    if !unsaved.is_empty() {
+        bad.push(Problem::new(
+            "not-saved",
+            alloc::format!(
+                "changes from the console are not on the data volume and last until reboot: {} (repeat the command to save them)",
+                unsaved.join(", ")
+            ),
+        ));
+    } else if crate::quarantine::any() && !crate::volume::mounted() {
+        bad.push(Problem::new(
+            "not-saved",
+            "no data volume: the quarantine lasts until reboot",
         ));
     }
     let damaged = crate::volume::damaged();

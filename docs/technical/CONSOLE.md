@@ -127,6 +127,7 @@ or programs: only names from the manifest and words of the kernel.
 | `crash-loop`, `crashed`, `error-rate` | A program keeps crashing; it crashed; many 5xx answers |
 | `certificate`, `volume-full` | The certificate expires soon; the volume is almost full |
 | `volume-error` | The volume does not save data: the disk reports errors or is detached; programs get an error from `fsync` |
+| `not-saved` | Changes from the console (quarantine, rules, settings, keys) are in effect but not on the data volume, so they last until the reboot: repeat the command. Also a quarantine on a machine without a volume |
 | `db-rolled-back`, `files-rolled-back` | The newest state of `/db` or `/files` was damaged and the previous one is mounted: the last commit is lost |
 | `vault-locked` | The vault key did not open: no secrets, TLS or console settings until `vault recover` |
 | `tpm-required` | The manifest has `tpm = "required"` and the key is not sealed: programs are not started |

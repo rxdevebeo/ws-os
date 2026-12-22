@@ -624,12 +624,17 @@ async fn activate() {
     crate::vault::init(m);
     carried |= crate::envset::init(m);
     crate::configs::init(m);
-    crate::quarantine::init();
+    // Запертая машина читает список целиком ([`RESTRICTIVE`]): изменённый с
+    // консоли новее того, что на томе.
+    if !volume::unsaved(crate::quarantine::FILE) {
+        crate::quarantine::init();
+    }
     if carried
         && let Err(e) = crate::state::save().await
     {
         log!("vault", "WARNING: changes made while the vault key was locked are not saved on the volume (error {e})");
     }
+    crate::state::save_unsaved().await;
     // Счётчик загрузок запертая машина писала без подписи.
     executor::spawn(async {
         let _ = crate::boot::save().await;

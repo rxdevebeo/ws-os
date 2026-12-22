@@ -286,6 +286,8 @@ if part image; then
     revoke_locked locked
     out=$(console signal bad-request soft_at 37) || fail "signal: $out"
     out=$(console env set app LOCKED=yes) || fail "env set: $out"
+    out=$(console quarantine once) || fail "quarantine: $out"
+    grep -q "NOT saved on the volume" <<<"$out" || fail "quarantine на запертой машине: $out"
     out=$(run_ssh vault recover <<<"${spare^^}") || fail "vault recover: $out"
     wait_log "token: 11 bytes" 30 || fail "программа не дождалась ключа: $(shown)"
     [[ $(state) == "sealed True ok" ]] || fail "status после ключа: $(state); $(shown)"
@@ -296,12 +298,14 @@ if part image; then
         revoked "$1" locked
         grep -q "soft_at.*37" <<<"$(console state export)" || fail "порог $1: $(console state export)"
         grep -q "LOCKED" <<<"$(console env)" || fail "окружение $1: $(console env)"
+        grep -q "^once " <<<"$(console quarantine)" || fail "карантин $1: $(console quarantine)"
     }
     kept "после запасного ключа"
     reboot
     opened
     [[ $(host_of) == "$host" ]] || fail "ключ хоста после запасного ключа: $(host_of)"
     kept "после запасного ключа и перезагрузки"
+    out=$(console quarantine lift once --same-release) || fail "quarantine lift: $out"
     echo "ok   другой образ: машина заперта и доступна; запасной ключ вернул всё, копии — под новый образ"
 
     console volume export --system >"$work/backup.tar" || fail "volume export"

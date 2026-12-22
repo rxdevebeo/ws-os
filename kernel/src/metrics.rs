@@ -497,6 +497,8 @@ pub static USER_LOG_SUPPRESSED: Counter = Counter::new();
 pub static CPU_IBPB: Counter = Counter::new();
 /// Экземпляры, перезапущенные как зависшие (снова 502–504 после карантина, П5).
 pub static GW_INSTANCE_RESTARTED: Counter = Counter::new();
+/// Из них не стали готовы за срок (`apps::restart_hung`).
+pub static GW_INSTANCE_RESTART_FAILED: Counter = Counter::new();
 /// `restart` с консоли остановлен: новый экземпляр не стал готов (В8).
 pub static RESTART_FAILED: Counter = Counter::new();
 /// Экземпляры с занятым циклом событий (не в `epoll_wait` дольше
@@ -924,6 +926,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("user_log_suppressed", &USER_LOG_SUPPRESSED),
     ("cpu_ibpb", &CPU_IBPB),
     ("gw_instance_restarted", &GW_INSTANCE_RESTARTED),
+    ("gw_instance_restart_failed", &GW_INSTANCE_RESTART_FAILED),
     ("restart_failed", &RESTART_FAILED),
     ("gw_instance_stalled", &GW_INSTANCE_STALLED),
     ("gw_instance_stalls", &GW_INSTANCE_STALLS),

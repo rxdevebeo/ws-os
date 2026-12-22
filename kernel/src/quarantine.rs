@@ -13,7 +13,9 @@
 //!   должен подтвердиться, а мониторинг — не выводить машину с соседями. Виден
 //!   в `status`, `ps`, метрике `programs_quarantined` и журнале.
 //! - Список — служебный файл тома `.wsos/quarantine`: переживает перезагрузку
-//!   и выпуск; архив тома его не меняет. Без тома — до перезагрузки.
+//!   и выпуск; архив тома его не меняет. Без тома и при ошибке записи — до
+//!   перезагрузки: об этом говорят ответ команды и `status` (`not-saved`), а
+//!   повтор команды дописывает список на том.
 //! - Снимает только `quarantine lift ИМЯ`, и на том же выпуске, что работал
 //!   при захвате, — лишь с `--same-release`.
 
@@ -206,7 +208,7 @@ pub fn init() {
     }
 }
 
-async fn save() -> &'static str {
+pub async fn save() -> &'static str {
     if !crate::volume::mounted() {
         return "in effect until reboot: no data volume";
     }
@@ -251,6 +253,10 @@ pub async fn enter(name: &str) -> Result<String, Refusal> {
     let m = crate::apps::get().ok_or("no manifest")?;
     if processes(m, name).is_none() {
         return Err(Code::NotFound.with(alloc::format!("no program or job {name} in the manifest")));
+    }
+    if on(name) && crate::volume::unsaved(FILE) {
+        let saved = save().await;
+        return Ok(alloc::format!("{name}: already in quarantine; {saved}\n"));
     }
     {
         let mut list = LIST.lock();

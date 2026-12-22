@@ -272,9 +272,12 @@ static KERNEL_WRITES: crate::sync::AsyncLock = crate::sync::AsyncLock::new("volu
 /// подставляется вместо старой одним действием; фиксация видит либо
 /// прежнюю, либо новую. Если фиксация не удалась, в памяти возвращается
 /// прежняя версия: на диск её не допишет чужая фиксация позже, и
-/// сообщение «не сохранено, до перезагрузки» остаётся правдой.
+/// сообщение «не сохранено, до перезагрузки» остаётся правдой. Такой файл
+/// запоминается ([`unsaved`]): повтор команды его допишет.
 pub async fn write_kernel_file(name: &str, render: impl FnOnce() -> Vec<u8>) -> Result<(), i64> {
-    may_write(name)?;
+    if let Err(e) = may_write(name) {
+        return Err(not_written(&[name], e));
+    }
     let _turn = KERNEL_WRITES.lock().await;
     replace_kernel_files(alloc::vec![(name, render())]).await
 }
@@ -283,8 +286,11 @@ pub async fn write_kernel_file(name: &str, render: impl FnOnce() -> Vec<u8>) -> 
 pub async fn write_kernel_files(
     files: &[(&str, &(dyn Fn() -> Vec<u8> + Sync))],
 ) -> Result<(), i64> {
-    for (name, _) in files {
-        may_write(name)?;
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    for name in &names {
+        if let Err(e) = may_write(name) {
+            return Err(not_written(&names, e));
+        }
     }
     let _turn = KERNEL_WRITES.lock().await;
     replace_kernel_files(
@@ -294,6 +300,34 @@ pub async fn write_kernel_files(
             .collect(),
     )
     .await
+}
+
+/// Служебные файлы, последняя запись которых не удалась: в памяти ядра
+/// новое, на томе прежнее. Без тома сюда ничего не попадает.
+static UNSAVED: IrqMutex<Vec<String>> = IrqMutex::new("unsaved kernel files", Vec::new());
+/// Сколько записей служебных файлов не удалось.
+static FAILED_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Не записан ли на том служебный файл.
+pub fn unsaved(name: &str) -> bool {
+    UNSAVED.lock().iter().any(|n| n == name)
+}
+
+pub fn failed_writes() -> u64 {
+    FAILED_WRITES.load(Ordering::Acquire)
+}
+
+fn not_written(names: &[&str], e: i64) -> i64 {
+    if mounted() {
+        let mut list = UNSAVED.lock();
+        for name in names {
+            if !list.iter().any(|n| n == name) {
+                list.push(String::from(*name));
+            }
+        }
+        FAILED_WRITES.fetch_add(1, Ordering::AcqRel);
+    }
+    e
 }
 
 /// Ключ хранилища заперт (ENOKEY): подписать файл нечем.
@@ -345,7 +379,18 @@ pub async fn restart_kernel_files(
 
 /// Подставляет новые версии под одним замком и фиксирует том. Зовётся под
 /// очередью [`KERNEL_WRITES`].
-async fn replace_kernel_files(mut data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
+async fn replace_kernel_files(data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
+    let names: Vec<&str> = data.iter().map(|(name, _)| *name).collect();
+    match put_kernel_files(data).await {
+        Ok(()) => {
+            UNSAVED.lock().retain(|n| !names.contains(&n.as_str()));
+            Ok(())
+        }
+        Err(e) => Err(not_written(&names, e)),
+    }
+}
+
+async fn put_kernel_files(mut data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
     let mut new = Vec::with_capacity(data.len());
     for (name, data) in &mut data {
         if !unsigned(name) {

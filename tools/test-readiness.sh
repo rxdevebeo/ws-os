@@ -9,7 +9,9 @@
 #   - завис один процесс (не отвечает ни на один запрос, а запросы идут):
 #     заменён только он, сосед всё это время отвечает;
 #   - deploy --live выпуска, где /ready — 404: подмена отменена, работает
-#     прежняя версия; исправный выпуск подменяется.
+#     прежняя версия; исправный выпуск подменяется;
+#   - замена зависшего не стала готова за срок: gw_instance_restart_failed,
+#     запись в журнале, сосед отвечает.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -45,6 +47,8 @@ const dbDown = () => existsSync(DB) && Date.now() < Number(readFileSync(DB, "utf
 const port = Number(process.env.PORT);
 let downUntil = 0;
 let mute = false;
+// Запущенный после /sick-next готовым не станет.
+const sick = existsSync("/data/sick-next");
 Bun.serve({
   port,
   async fetch(req) {
@@ -59,11 +63,15 @@ Bun.serve({
       writeFileSync(DB, String(Date.now() + Number(u.searchParams.get("ms"))));
       return new Response("ok");
     }
+    if (u.pathname === "/sick-next") {
+      writeFileSync("/data/sick-next", "1");
+      return new Response("ok");
+    }
     if (u.pathname === "/live") {
       return new Response("alive");
     }
     if (u.pathname === "/ready" && VERSION !== "broken") {
-      if (down) return new Response("sick", { status: 503 });
+      if (down || sick) return new Response("sick", { status: 503 });
       return dbDown() ? new Response("no database", { status: 503 }) : new Response("ready");
     }
     if (u.pathname === "/ready") return new Response("no such page", { status: 404 });
@@ -114,7 +122,11 @@ until_ok() {
     done
     return 1
 }
-both() { [[ $(pids | wc -w) == 2 && $(pids) != *none* ]]; }
+both() {
+    local now
+    now=$(pids)
+    [[ $(wc -w <<<"$now") == 2 && $now != *none* ]]
+}
 is() { [[ $(code "$2") == "$1" ]]; }
 
 start_server readiness
@@ -176,5 +188,21 @@ echo "ok   выпуск с 404 на пути готовности: подмен�
 out=$(deploy v2) || fail "v2: $out"
 [[ $(get /) == v2* ]] || fail "после подмены: $(get / || true)"
 echo "ok   исправный выпуск подменён"
+
+until_ok 60 both || fail "после подмены не два экземпляра: $(pids)"
+[[ $(value gw_instance_restart_failed) == 0 ]] || fail "gw_instance_restart_failed $(value gw_instance_restart_failed) до отказа"
+restarted=$(value gw_instance_restarted)
+get /sick-next >/dev/null || fail "/sick-next"
+get /mute >/dev/null || fail "/mute"
+for ((end = SECONDS + 240; SECONDS < end; )); do
+    curl -sf --max-time 2 -o /dev/null "$app_url/" || true
+    [[ $(value gw_instance_restart_failed) == 1 ]] && break
+    sleep .5
+done
+[[ $(value gw_instance_restart_failed) == 1 ]] || fail "неудачный перезапуск не посчитан: $(console ps)"
+[[ $(value gw_instance_restarted) == $((restarted + 1)) ]] || fail "gw_instance_restarted $(value gw_instance_restarted), было $restarted"
+grep -aq "restart-hung-failed app" "$log" || fail "неудачного перезапуска нет в журнале"
+is 200 / || fail "сосед не отвечает"
+echo "ok   замена зависшего не стала готова: посчитана и в журнале, сосед отвечает"
 grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
 true

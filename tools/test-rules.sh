@@ -36,7 +36,12 @@ db=$!
 
 source tools/qemu-server.sh
 export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=manifests/rules.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data
-trap 'rm -rf "$keys" "$secrets"; kill $db 2>/dev/null; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+cleanup() {
+    rm -rf "$keys" "$secrets"
+    kill "$db" ${qemu:-} 2>/dev/null || true
+    wait ${qemu:-} 2>/dev/null || true
+}
+trap cleanup EXIT
 app=http://127.0.0.1:$((HOST_PORT + 2))
 console() {
     timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -51,6 +56,7 @@ wait_log() {
 }
 boot() {
     start_server rules
+    trap cleanup EXIT # start_server ставит свою ловушку: сервер БД остался бы жить
     wait_log "app\[[0-9]*\]: load app listening" 180 || fail "программа не запустилась: $(grep -a 'app\|apps:' "$log" | tail -4)"
 }
 fetch_db() { curl --silent --fail --max-time 15 "$app/fetch?url=http://10.0.2.2:$db_port/"; }

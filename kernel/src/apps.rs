@@ -2255,6 +2255,27 @@ pub fn address_changed() {
 /// больше одного на программу сразу, из какого бы источника ни пришёл повод.
 static HUNG_RESTARTING: IrqMutex<Vec<(String, u16)>> = IrqMutex::new("hung restarts", Vec::new());
 
+/// Стала ли готова замена зависшего экземпляра за [`RESTART_READY_MS`].
+/// [`restart_one`] этого не знает: зависший и сам был не готов, и от его
+/// замены она ждёт только прослушивания. Программа в карантине — не отказ.
+async fn became_ready(program: &str, pname: &str, port: u16) -> bool {
+    let start = crate::time::uptime_us();
+    loop {
+        let ready = user::find_process(pname).is_some_and(|p| {
+            p.is_ready()
+                && instance_listening(port)
+                && crate::readiness::settled(port, p.policy.generation)
+        });
+        if ready || crate::quarantine::on(program) {
+            return true;
+        }
+        if crate::time::uptime_us().saturating_sub(start) >= RESTART_READY_MS * 1000 {
+            return false;
+        }
+        crate::timer::sleep_ms(STOP_POLL_MS).await;
+    }
+}
+
 /// Зависший экземпляр на порту `port` (FAILURES П5: снова ошибки 502–504
 /// после 30 с вне выбора входной точки; аудит F8: цикл событий стоит
 /// [`crate::config::LOOP_HUNG_MS`]) — мягкий перезапуск. `false` — такого
@@ -2285,8 +2306,17 @@ pub fn restart_hung(port: u16, why: &str) -> bool {
     crate::audit::record("restart-hung", &pname);
     let timeout_s = p.stop_timeout_s;
     crate::executor::spawn(async move {
-        restart_one(&pname, Some(port), timeout_s).await;
+        let up = restart_one(&pname, Some(port), timeout_s).await;
         HUNG_RESTARTING.lock().retain(|(_, q)| *q != port);
+        if !(up && became_ready(&p.process.name, &pname, port).await) {
+            crate::metrics::GW_INSTANCE_RESTART_FAILED.inc();
+            log!(
+                "apps",
+                "WARNING: {pname}: did not get ready in {} s after the restart",
+                RESTART_READY_MS / 1000
+            );
+            crate::audit::record("restart-hung-failed", &pname);
+        }
     });
     true
 }

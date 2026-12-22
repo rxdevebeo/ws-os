@@ -87,7 +87,7 @@ struct State {
 /// в hex на строку). Заголовок диска выпусков защищён только контрольной
 /// суммой: кто может писать на этот диск, стёр бы отзыв в нём; копия на
 /// томе данных держит отзыв и тогда (аудит 2026-12-14, п. 3.2).
-const REVOKED_FILE: &str = "release-revoked";
+pub const REVOKED_FILE: &str = "release-revoked";
 
 /// Текст `.wsos/release-revoked`: ключ в hex на строку.
 fn revoked_text(keys: &[[u8; 32]]) -> Vec<u8> {
@@ -2020,6 +2020,37 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
     let st = g.as_mut().ok_or_else(|| Code::NoRelease.with("releases are off"))?;
     let code = st.keys.code.map(|c| c.0).filter(|k| st.keys.only_code(k));
     let code_fp = code.as_ref().map(crate::keys::fingerprint);
+    // Ключ отозван, а копии на томе нет (не было тома или запись не удалась):
+    // повтор её дописывает.
+    let named = match code {
+        Some(code) if confirm.is_some() && confirm == code_fp.as_deref() => Some(code),
+        _ => st.keys.work,
+    };
+    if let Some(key) = named
+        && st.header.is_revoked(&key)
+        && crate::volume::mounted()
+        && !volume_revoked().contains(&key)
+    {
+        let fp = crate::keys::fingerprint(&key);
+        if confirm != Some(fp.as_str()) {
+            return Err(Code::Already.with(alloc::format!(
+                "the key {fp} is already revoked, but only the release disk holds it: release key revoke {fp} saves it on the volume too"
+            )));
+        }
+        let all = st.revoked();
+        drop(g);
+        crate::volume::write_kernel_file(REVOKED_FILE, || revoked_text(&all))
+            .await
+            .map_err(|e| {
+                Code::Failed.with(alloc::format!(
+                    "the key {fp} is already revoked, but the volume is not written (error {e}): only the release disk holds it"
+                ))
+            })?;
+        crate::audit::record("release", &alloc::format!("revocation of {fp} saved on the volume"));
+        return Ok(alloc::format!(
+            "the key {fp} is already revoked; the revocation is now saved on the data volume too\n"
+        ));
+    }
     // Чей отзыв, его название и кто подписывает выпуски после него.
     let (work, name, after) = match code {
         Some(code) if confirm.is_some() && confirm == code_fp.as_deref() => {
@@ -2111,7 +2142,10 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
     crate::audit::record("release", &msg);
     let mut text = alloc::format!("{msg}: {after}\n{note}");
     match saved {
-        Ok(()) | Err(-19) => {}
+        Ok(()) => {}
+        Err(-19) => text.push_str(
+            "no data volume: only the release disk holds the revocation, a new release disk would not know it\n",
+        ),
         Err(e) => {
             log!(
                 "release",

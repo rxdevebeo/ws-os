@@ -1025,6 +1025,19 @@ async fn install(server: &str, text: &str, origin: Origin) -> Result<String, Str
 async fn reset_now(server: &str) -> Result<String, String> {
     let name = terminator().ok_or("no TLS terminator in the manifest")?;
     let _kept = crate::user::keep_running(name);
+    // Сертификата уже нет, а на томе он остался (запись не удалась): без
+    // этого он вернулся бы после перезагрузки.
+    let left = STATE
+        .lock()
+        .iter()
+        .find(|s| s.server == server && s.volume.is_none())
+        .map(|s| (s.file(), String::from(s.label())));
+    if let Some((file, label)) = left
+        && crate::volume::unsaved(&file)
+    {
+        let saved = save(&file, None).await;
+        return Ok(alloc::format!("{label}: already reset; {saved}\n"));
+    }
     let (prev, file, label) = {
         let mut st = STATE.lock();
         let s = st

@@ -100,6 +100,63 @@ pub async fn save() -> Result<(), i64> {
     crate::volume::write_kernel_files(&files).await
 }
 
+/// Служебные файлы с настройками консоли и их имена для человека. Отзывы
+/// ключей выпуска дописывает только повтор самого отзыва (`release.rs`).
+const SETTINGS: [(&str, &str); 8] = [
+    (crate::quarantine::FILE, "quarantine"),
+    (crate::rules::FILE, "rules"),
+    (crate::signals::FILE, "signals"),
+    (crate::envset::FILE, "env"),
+    (crate::configs::FILE, "config"),
+    (crate::vault::FILE, "secrets"),
+    (crate::keys::FILE, "keys"),
+    (crate::release::REVOKED_FILE, "revoked release keys"),
+];
+
+/// Настройки, которые действуют, но не записались на том.
+pub fn unsaved() -> Vec<&'static str> {
+    let left = SETTINGS.iter().filter(|(file, _)| crate::volume::unsaved(file));
+    left.map(|(_, what)| *what).collect()
+}
+
+/// Дописывает на том то, что раньше не записалось. Команда, которой менять
+/// нечего («уже так»), сама не пишет: без этого повтор после ошибки диска
+/// обещал бы сохранённое, а перезагрузка его теряла. Строка — что вышло.
+pub async fn save_unsaved() -> Option<String> {
+    let saved_later = |what: &&str| *what != "revoked release keys";
+    let before: Vec<&str> = unsaved().into_iter().filter(saved_later).collect();
+    if before.is_empty() {
+        return None;
+    }
+    let left = crate::volume::unsaved;
+    if left(crate::quarantine::FILE) {
+        crate::quarantine::save().await;
+    }
+    if left(crate::rules::FILE) || left(crate::signals::FILE) || left(crate::envset::FILE) {
+        let _ = save().await;
+    }
+    if left(crate::configs::FILE) {
+        crate::configs::save().await;
+    }
+    if left(crate::vault::FILE) {
+        crate::vault::save().await;
+    }
+    if left(crate::keys::FILE) {
+        let _ = crate::keys::save().await;
+    }
+    let after: Vec<&str> = unsaved().into_iter().filter(saved_later).collect();
+    let text = if after.is_empty() {
+        alloc::format!("earlier changes saved on the data volume: {}", before.join(", "))
+    } else {
+        alloc::format!(
+            "earlier changes are still not saved on the volume: {}: they last until reboot",
+            after.join(", ")
+        )
+    };
+    log!("state", "{text}");
+    Some(text)
+}
+
 /// `state apply`; `peer` — адрес сеанса.
 pub async fn apply(text: &str, peer: Option<IpAddr>) -> Result<String, Refusal> {
     let (desired, diff) = compare(text)?;

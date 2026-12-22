@@ -197,7 +197,7 @@ fn render() -> Vec<u8> {
     configs::render(reset, &ENTRIES.lock())
 }
 
-async fn save() -> &'static str {
+pub async fn save() -> &'static str {
     if !crate::volume::mounted() {
         return "in effect until reboot: no data volume";
     }

@@ -202,7 +202,9 @@ Each procedure is recorded in the signed journal.
 
 - `quarantine NAME` kills the program at once, closes its HTTP, WebSocket and
   outbound connections, keeps it from starting again across reboots and releases,
-  and leaves its data intact for investigation.
+  and leaves its data intact for investigation. Without a data volume, or when
+  the disk does not take the write, it lasts until the reboot: the answer and
+  `status` say so.
 - `noexec NAME` forbids running files the program wrote, from the console.
 - `release rollback --data` returns code and `/data` to the snapshot made before
   a migration; per-program data comes back from volume snapshots.

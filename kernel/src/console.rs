@@ -720,9 +720,57 @@ async fn spend(out: &Out<'_, '_>, call: &Call) -> Result<(), Refusal> {
     done
 }
 
+/// Меняет ли команда настройки, которые ядро хранит на томе.
+fn changes_settings(call: &Call) -> bool {
+    match call.command.id {
+        Id::Quarantine => !call.args().is_empty(),
+        Id::QuarantineLift
+        | Id::RulesConfirm
+        | Id::RulesReset
+        | Id::Allow
+        | Id::Outbound
+        | Id::Noexec
+        | Id::Signal
+        | Id::EnvSet
+        | Id::EnvDel
+        | Id::ConfigSet
+        | Id::ConfigReset
+        | Id::SecretSet
+        | Id::SecretDel
+        | Id::KeyAdd
+        | Id::KeyDel
+        | Id::StateApply => true,
+        _ => false,
+    }
+}
+
+/// [`perform`]; прежние изменения настроек, не попавшие на том, дописывает,
+/// даже если самой команде менять нечего. Диск, который отказал и ей, второй
+/// раз не ждёт.
+async fn execute(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
+    let retry = changes_settings(call) && !crate::state::unsaved().is_empty();
+    let failed = crate::volume::failed_writes();
+    let mut done = perform(out, call).await;
+    if retry
+        && crate::volume::failed_writes() == failed
+        && let Some(note) = crate::state::save_unsaved().await
+    {
+        match &mut done {
+            Ok(text) => {
+                let _ = writeln!(text, "{note}");
+            }
+            Err(Stop::Refused(e)) => {
+                let _ = write!(e.text, "\n{note}");
+            }
+            Err(Stop::Gone) => {}
+        }
+    }
+    done
+}
+
 /// Выполняет разобранную команду; ответ — текст или документ JSON. Ветки
 /// `match` сверяет компилятор: команда есть в таблице — есть и здесь.
-async fn execute(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
+async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
     let command = call.line.as_str();
     let args = call.args();
     let first = args.first().copied();

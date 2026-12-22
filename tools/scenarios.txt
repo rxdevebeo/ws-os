@@ -70,6 +70,7 @@ cpu-budget    full   partial  P12        tools/test-cpu-budget.sh
 keepalive     full   partial  T1         tools/test-keepalive.sh
 proxies       full   partial  T2,T3      tools/test-proxies.sh
 sse           full   partial  N1         tools/test-sse.sh
+settings-saved full  data     -          tools/test-settings-saved.sh
 release-key   full   partial  O7         tools/test-release-key.sh
 reimage       full   data     -          tools/test-reimage.sh
 kernel-rel    full   partial  -          tools/test-kernel-release.sh

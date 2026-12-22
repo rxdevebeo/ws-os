@@ -23,7 +23,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_vault::{Entry, MAX_ENTRIES, MAX_VALUE};
 
-const FILE: &str = "vault";
+pub const FILE: &str = "vault";
 
 struct State {
     /// Ключ файла тома (от `vault/key`).
@@ -408,7 +408,7 @@ pub fn text() -> String {
 /// Сохраняет значения с консоли на томе (зашифрованными). Строка ответа.
 /// Шифруется состояние на момент записи (`STATE`), а не снимок команды:
 /// две команды подряд не запишут старые значения поверх новых.
-async fn save() -> &'static str {
+pub async fn save() -> &'static str {
     if !crate::volume::mounted() {
         return "in effect until reboot: no data volume";
     }
