@@ -170,7 +170,8 @@ ws=$!
 for ((i = 0; i < 30; i++)); do [[ -s $work/ws ]] && break; sleep 1; done
 grep -q " 101 " "$work/ws" || fail "WebSocket: $(cat "$work/ws")"
 out=$(console quarantine app) || fail "quarantine: $out"
-[[ $out == *"2 processes killed"*"saved on the data volume"* ]] || fail "quarantine: $out"
+# Третий — задание tick, если карантин застал его за работой.
+[[ $out == *": "[23]" processes killed"*"saved on the data volume"* ]] || fail "quarantine: $out"
 wait $ws
 grep -q closed "$work/ws" || fail "WebSocket не оборван: $(cat "$work/ws")"
 sleep 2
