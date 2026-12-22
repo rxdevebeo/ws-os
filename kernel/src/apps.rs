@@ -1419,8 +1419,9 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
     let Some(watch) = crate::quarantine::Watch::new(&p.process.name) else {
         return;
     };
-    wait_after(m, &p.process).await;
-    if !wait_secrets(&p.process, generation).await {
+    if !wait_after(m, &p.process, generation).await
+        || !wait_secrets(&p.process, generation).await
+    {
         return;
     }
     let mut migrated = false;
@@ -1471,7 +1472,16 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                 "job-failed",
                 &alloc::format!("{} code {code}", job.process.name),
             );
-            crate::timer::sleep_ms(delay).await;
+            // Пока задание ждёт повтора, выпуск могли заменить: прежняя
+            // миграция поверх нового выпуска испортила бы его данные.
+            let until = crate::time::uptime_us() + delay * 1000;
+            while crate::time::uptime_us() < until && !retired(generation) {
+                crate::timer::sleep_ms(500).await;
+            }
+            if retired(generation) {
+                BLOCKED.lock().retain(|n| *n != p.process.name);
+                return;
+            }
             delay = (delay * 2).min(JOB_RETRY_MAX_MS);
         }
     }
@@ -1695,7 +1705,9 @@ pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
     if held(m, &job.process) {
         return JOB_QUARANTINED;
     }
-    wait_after(m, &job.process).await;
+    if !wait_after(m, &job.process, generation).await {
+        return -1;
+    }
     if job.schedule.is_some() && user::find_process(&job.process.name).is_some() {
         return JOB_BUSY;
     }
@@ -1788,8 +1800,13 @@ fn ready(m: &Manifest, name: &str) -> bool {
 }
 
 /// Ждёт, пока программы из `after` не начнут слушать порты. Только порядок
-/// старта: если они потом упадут, эту никто не останавливает.
-async fn wait_after(m: &'static Manifest, process: &wsos_manifest::Process) {
+/// старта: если они потом упадут, эту никто не останавливает. `false` —
+/// поколение тем временем выведено ([`wait_secrets`]).
+async fn wait_after(
+    m: &'static Manifest,
+    process: &wsos_manifest::Process,
+    generation: u32,
+) -> bool {
     let missing = || -> Vec<&str> {
         process
             .after
@@ -1800,12 +1817,16 @@ async fn wait_after(m: &'static Manifest, process: &wsos_manifest::Process) {
     };
     let mut left = missing();
     if left.is_empty() {
-        return;
+        return true;
     }
     let name = &process.name;
     log!("apps", "{name}: waiting for {} (after)", left.join(", "));
     let start = crate::time::uptime_us();
     while !left.is_empty() {
+        if retired(generation) {
+            WAITING.lock().retain(|(n, _)| n != name);
+            return false;
+        }
         {
             let mut w = WAITING.lock();
             w.retain(|(n, _)| n != name);
@@ -1821,6 +1842,7 @@ async fn wait_after(m: &'static Manifest, process: &wsos_manifest::Process) {
         process.after.join(", "),
         (crate::time::uptime_us() - start) / 1000
     );
+    true
 }
 
 /// Ждёт секретов, которых у процесса ещё нет ([`crate::vault::awaited`]):

@@ -155,7 +155,13 @@ wait_get "$app_url/" v6
 console release confirm >/dev/null || fail "release confirm v6"
 echo "ok   near падала и до подмены — выпуск не отменён"
 
+# Подмена застаёт near в паузе перед перезапуском: прежнее поколение её не
+# запускает, иначе откат без перезагрузки был бы невозможен.
+paused=$(grep -ac "near: exited with code 1, restarting in 32000 ms" "$log" || true)
+wait_lines $((paused + 1)) "near: exited with code 1, restarting in 32000 ms"
 deploy v7
+wait_lines 1 "near: not started again (release replaced)"
+echo "ok   near ждала перезапуска во время подмены — прежний выпуск её не запустил"
 wait_lines $((before + 1)) "WARNING: back to generation"
 wait_get "$app_url/" v6
 grep -a "WARNING: back to generation" "$log" | tail -1 | grep -q "app: " || fail "в причине нет app: $(grep -a 'WARNING: back' "$log" | tail -1)"

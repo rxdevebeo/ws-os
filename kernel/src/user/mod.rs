@@ -235,6 +235,8 @@ const RESTART: bool = match option_env!("WSOS_RESTART") {
 /// проработал дольше минуты, снова 1 с.
 const RESTART_MIN_MS: u64 = 1_000;
 const RESTART_MAX_MS: u64 = 60_000;
+/// Как часто в паузе смотреть, не заменено ли поколение, мс.
+const RESTART_POLL_MS: u64 = 100;
 
 /// Программы, которые надзор держит запущенными при любом выходе, пока
 /// ядро меняет им окружение (смена сертификата TLS: новый терминатор может
@@ -439,9 +441,9 @@ pub fn stopped() -> alloc::vec::Vec<String> {
 
 /// Ждёт `start` с консоли: остановка — не вечное состояние, но и не
 /// перезапуск без спроса.
-async fn wait_start(name: &str, watch: Option<crate::quarantine::Watch>) {
+async fn wait_start(name: &str, over: impl Fn() -> bool) {
     STOPPED.lock().push(String::from(name));
-    while !watch.is_some_and(|w| w.over()) {
+    while !over() {
         {
             let mut req = START_REQUESTS.lock();
             if let Some(i) = req.iter().position(|n| n == name) {
@@ -451,7 +453,12 @@ async fn wait_start(name: &str, watch: Option<crate::quarantine::Watch>) {
         }
         crate::timer::sleep_ms(500).await;
     }
-    STOPPED.lock().retain(|n| n != name);
+    // Только своя запись: программа нового поколения с тем же именем могла
+    // остановиться тоже.
+    let mut stopped = STOPPED.lock();
+    if let Some(i) = stopped.iter().position(|n| n == name) {
+        stopped.remove(i);
+    }
 }
 
 /// Запускает приложение и перезапускает его по `restart`. Остановленная
@@ -468,8 +475,17 @@ pub async fn supervise(
 ) {
     let mut delay = RESTART_MIN_MS;
     let over = || watch.is_some_and(|w| w.over());
+    // Поколение могут заменить и тогда, когда процесса нет: в паузе перед
+    // перезапуском или пока программа ждёт `start`. Остановка поколения такой
+    // программы не видит, а запуск после неё вернул бы прежний код и не дал бы
+    // откатиться без перезагрузки.
+    let replaced = || generation.is_some_and(|g| crate::apps::replaced(name, g));
     loop {
         if over() {
+            return;
+        }
+        if replaced() {
+            log!("user", "{name}: not started again (release replaced)");
             return;
         }
         let started = crate::time::uptime_us();
@@ -561,8 +577,8 @@ pub async fn supervise(
                 "{name}: stopped with code {code}; ssh HOST start {name} starts it"
             );
             crate::audit::record("stopped", &alloc::format!("{name} code {code}"));
-            wait_start(name, watch).await;
-            if over() {
+            wait_start(name, || over() || replaced()).await;
+            if over() || replaced() {
                 return;
             }
             log!("user", "{name}: starting on request");
@@ -582,7 +598,12 @@ pub async fn supervise(
             &[],
         );
         crate::audit::record("restart", &alloc::format!("{name} code {code}"));
-        crate::timer::sleep_ms(delay).await;
+        // Частями: возврат к этому поколению заводит новый надзор, и прежний
+        // должен кончиться раньше.
+        let until = crate::time::uptime_us() + delay * 1000;
+        while crate::time::uptime_us() < until && !over() && !replaced() {
+            crate::timer::sleep_ms(delay.min(RESTART_POLL_MS)).await;
+        }
         delay = (delay * 2).min(RESTART_MAX_MS);
     }
 }
