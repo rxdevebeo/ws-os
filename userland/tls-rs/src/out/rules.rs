@@ -752,18 +752,22 @@ fn percent(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Граница частей из `Content-Type`. Других параметров быть не должно.
+/// Граница частей из `Content-Type`. Других параметров быть не должно. Без
+/// кавычек в ней — только знаки `token` (RFC 9110, 5.6.2): остальные
+/// разрешённые RFC 2046 разборы режут по-своему — PHP считает концом границы
+/// запятую и нашёл бы в теле другие части.
 fn boundary(content_type: &str) -> Option<&str> {
     let (_, param) = content_type.split_once(';')?;
     let (name, value) = param.trim().split_once('=')?;
-    let value = value
-        .strip_prefix('"')
-        .map_or(Some(value), |v| v.strip_suffix('"'))?;
+    let (value, signs): (_, &[u8]) = match value.strip_prefix('"') {
+        Some(v) => (v.strip_suffix('"')?, b"'()+_,-./:=?"),
+        None => (value, b"'+_-."),
+    };
     (name.eq_ignore_ascii_case("boundary")
         && (1..=70).contains(&value.len())
         && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=?".contains(&b)))
+            .all(|b| b.is_ascii_alphanumeric() || signs.contains(&b)))
     .then_some(value)
 }
 
@@ -1609,6 +1613,24 @@ per_day = 100
             "multipart/form-data; boundary=\"XyZ",
         ] {
             assert_eq!(ask(kind, &good), Err(400), "{kind}");
+        }
+        // Знак, на котором PHP кончает границу без кавычек: он искал бы части
+        // с границей `XyZ`, и `reply_markup` из значения стал бы полем.
+        let cut = |quote: &str| {
+            let hidden = "one\r\n--XyZ\r\nContent-Disposition: form-data; name=\"reply_markup\"\r\n\r\n{}";
+            let body = format!("{chat}{}--XyZ--\r\n", field("caption", hidden));
+            let body = body.replace("--XyZ", "--XyZ,a").replacen("one\r\n--XyZ,a", "one\r\n--XyZ", 1);
+            (format!("multipart/form-data; boundary={quote}XyZ,a{quote}"), body)
+        };
+        let (kind, body) = cut("");
+        assert_eq!(ask(&kind, &body), Err(400), "{body}");
+        let (kind, body) = cut("\"");
+        assert_ne!(ask(&kind, &body), Err(400), "{body}");
+        for sign in [",", "(", ")", "/", ":", "=", "?"] {
+            let kind = format!("multipart/form-data; boundary=X{sign}Z");
+            assert_eq!(boundary(&kind), None, "{kind}");
+            let kind = format!("multipart/form-data; boundary=\"X{sign}Z\"");
+            assert_eq!(boundary(&kind), Some(&*format!("X{sign}Z")));
         }
         assert_eq!(ask("text/plain", &good), Err(415));
         for (from, to) in [

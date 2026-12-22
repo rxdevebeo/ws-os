@@ -20,8 +20,11 @@ const GATHER: Duration = Duration::from_secs(5);
 const MAX_GROUPS: usize = 1000;
 /// Одинаковых целиком, дальше — число.
 const SAMPLES: usize = 3;
-/// Разных сообщений в одном и байт текста (Discord — до 2000 знаков).
+/// Разных сообщений в одном.
 const MAX_EVENTS: usize = 20;
+/// Знаков текста без последних строк об ожидающих и пропущенных ([`length`]):
+/// с ними — меньше 2000. Длиннее Discord не принимает, а отказ 400 —
+/// окончательный: алерты пропали бы.
 const MAX_TEXT: usize = 1800;
 const MAX_LINE: usize = 400;
 const MAX_KEY: usize = 200;
@@ -48,6 +51,20 @@ struct Group {
 impl Group {
     fn is_due(&self, now: Instant, repeat: Duration) -> bool {
         self.fresh > 0 && self.told.is_none_or(|t| now.duration_since(t) >= repeat)
+    }
+
+    /// Строки сообщения: `shown` образцов и число.
+    fn lines(&self, who: &str, shown: usize) -> String {
+        let mut text = String::new();
+        for s in self.samples.iter().take(shown) {
+            let _ = write!(text, "\n{who}{}", s.text);
+        }
+        if self.told.is_some() {
+            let _ = write!(text, " ({} more since the last message)", self.fresh);
+        } else if self.fresh > shown as u64 {
+            let _ = write!(text, " ({} times)", self.fresh);
+        }
+        text
     }
 }
 
@@ -146,18 +163,25 @@ impl Feed {
             .map_or(String::new(), |p| format!("[{p}] "));
         let (mut parts, mut events, mut groups) = (Vec::new(), Vec::new(), Vec::new());
         for (key, g) in &due {
-            if parts.len() >= MAX_EVENTS || text.len() >= MAX_TEXT {
+            if parts.len() >= MAX_EVENTS {
                 break;
             }
-            let shown = if g.told.is_some() { 1 } else { SAMPLES };
-            for s in g.samples.iter().take(shown) {
-                let _ = write!(text, "\n{who}{}", s.text);
+            // Не помещаются все образцы — меньше: числа в них и так разные, а
+            // слова одни.
+            let most = if g.told.is_some() { 1 } else { g.samples.len() };
+            let room = MAX_TEXT.saturating_sub(length(&text));
+            let mut lines = g.lines(&who, most);
+            for shown in (1..most).rev() {
+                if length(&lines) <= room {
+                    break;
+                }
+                lines = g.lines(&who, shown);
             }
-            if g.told.is_some() {
-                let _ = write!(text, " ({} more since the last message)", g.fresh);
-            } else if g.fresh > g.samples.len() as u64 {
-                let _ = write!(text, " ({} times)", g.fresh);
+            // Один образец помещается в пустое сообщение всегда.
+            if length(&lines) > room && !parts.is_empty() {
+                break;
             }
+            text.push_str(&lines);
             events.extend(g.samples.iter().map(|s| s.json.as_str()));
             groups.push(format!(
                 "{{\"text\":{},\"count\":{}}}",
@@ -219,6 +243,12 @@ fn one_line(text: &str) -> String {
         .chars()
         .map(|c| if is_hidden(c) { ' ' } else { c });
     clean.take(MAX_LINE).collect()
+}
+
+/// Длина, как её считает самый строгий получатель: знак вне основной
+/// плоскости Unicode — за два.
+fn length(text: &str) -> usize {
+    text.encode_utf16().count()
 }
 
 /// Управляющие и невидимые знаки: разрывы строк, смена направления письма.
@@ -535,7 +565,59 @@ repeat = "10m"
             f.push(now, None, &text, "{}".into());
         }
         let m = f.compose(now, hour, "edge");
-        assert_eq!(m.parts.len(), 5, "400 characters a line, 1800 in all");
+        assert_eq!(m.parts.len(), 4, "400 characters a line, 1800 in all");
+    }
+
+    /// Текст готового сообщения.
+    fn text(m: &Message) -> String {
+        let v = m.body.strip_prefix("{\"text\":").unwrap();
+        let end = v.find(",\"content\":").unwrap();
+        let (mut out, mut rest) = (String::new(), v[1..end - 1].chars());
+        while let Some(c) = rest.next() {
+            match c {
+                '\\' => match rest.next() {
+                    Some('u') => {
+                        let code: String = rest.by_ref().take(4).collect();
+                        let code = u32::from_str_radix(&code, 16).unwrap();
+                        out.push(char::from_u32(code).unwrap());
+                    }
+                    c => out.extend(c),
+                },
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Discord отвечает на текст длиннее 2000 знаков 400, и алерты пропали бы.
+    #[test]
+    fn a_message_never_exceeds_what_the_receiver_takes() {
+        let now = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let host = "h".repeat(63);
+        for fill in ["x", "ж", "\u{1f525}"] {
+            for repeats in 1..=4u64 {
+                let mut f = Feed::new(Some("p".repeat(32)));
+                f.skipped = u64::MAX / 2;
+                for i in 0..12 {
+                    let word = char::from(b'a' + i);
+                    for n in 0..repeats {
+                        let text = format!("{word} {n} {}", fill.repeat(150 + 60 * usize::from(i)));
+                        f.push(now, None, &text, "{}".into());
+                    }
+                }
+                let mut told = 0;
+                while f.groups.values().any(|g| g.fresh > 0) {
+                    let m = f.compose(now, hour, &host);
+                    let text = text(&m);
+                    assert!(length(&text) < 2000, "{} of {fill}, {repeats}", length(&text));
+                    assert!(!m.parts.is_empty());
+                    told += m.parts.iter().map(|p| p.1).sum::<u64>();
+                    f.commit(&m, now, hour);
+                }
+                assert_eq!(told, 12 * repeats, "nothing is lost");
+            }
+        }
     }
 
     #[test]
