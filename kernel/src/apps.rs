@@ -1624,6 +1624,12 @@ pub fn starting_jobs() -> Vec<&'static str> {
         .collect()
 }
 
+/// Задания `before` программы в этом поколении прошли.
+pub fn jobs_done(generation: u32, program: &str) -> bool {
+    let done = JOBS_DONE.lock();
+    done.iter().any(|(g, n)| *g == generation && n == program)
+}
+
 /// Все задания `before` поколения прошли и данных не изменили.
 pub fn jobs_changed_nothing(generation: u32) -> bool {
     let Some(m) = of(generation) else { return false };

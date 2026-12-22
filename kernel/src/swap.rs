@@ -887,7 +887,13 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
         })
         .map(|j| u64::from(j.timeout_s))
         .sum();
-    let deadline = crate::time::uptime_us() + (READY_MS + jobs_s * 1000) * 1000;
+    let mut deadline = crate::time::uptime_us() + (READY_MS + jobs_s * 1000) * 1000;
+    // Срок задания — предел, а не ожидание: с концом последнего остаётся
+    // [`READY_MS`], иначе неудачный выпуск висел бы до отката `timeout_s`.
+    let mut waits_jobs: Vec<&str> = programs(m, kept)
+        .filter(|&(i, _)| m.jobs.iter().any(|j| j.when == wsos_manifest::When::Before(i)))
+        .map(|(_, p)| p.process.name.as_str())
+        .collect();
     // Проверки готовности нового поколения должны пройти (404 на пути — отказ
     // выпуска), кроме программ, которые не готовы и сейчас: пока нет базы,
     // выпуск с исправлением не хуже прежнего.
@@ -901,6 +907,12 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
     loop {
         if apps::job_failed(generation) {
             return Err(String::from("a before job failed"));
+        }
+        if !waits_jobs.is_empty() {
+            waits_jobs.retain(|name| !apps::jobs_done(generation, name));
+            if waits_jobs.is_empty() {
+                deadline = deadline.min(crate::time::uptime_us() + READY_MS * 1000);
+            }
         }
         let up = programs(m, kept).all(|(_, p)| {
             let own = p.port.is_some() || p.listen.iter().all(|&l| crate::net::tcp::pool_exists(l));
@@ -926,8 +938,9 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
                 return Err(alloc::format!("not ready: {}", unready.join("; ")));
             }
             return Err(alloc::format!(
-                "new instances did not start listening in {} s",
-                (READY_MS / 1000) + jobs_s
+                "new instances did not start listening in {} s{}",
+                READY_MS / 1000,
+                if jobs_s > 0 { " after the before jobs" } else { "" }
             ));
         }
         crate::timer::sleep_ms(POLL_MS).await;
