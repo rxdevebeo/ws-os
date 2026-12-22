@@ -42,6 +42,11 @@ pub trait Read {
 /// Сокет клиента: запись.
 pub trait Write {
     fn write(&mut self, data: &[u8]) -> impl Future<Output = Result<usize, ()>>;
+    /// Как [`Self::write`], но следующая запись будет сейчас же, без ожидания:
+    /// короткое начало можно придержать до неё.
+    fn write_more(&mut self, data: &[u8]) -> impl Future<Output = Result<usize, ()>> {
+        self.write(data)
+    }
     fn flush(&mut self) -> impl Future<Output = Result<(), ()>>;
 }
 
@@ -758,7 +763,7 @@ fn deadline<E: Env>(env: &E, ms: u64) -> u64 {
 }
 
 /// Порция тела за одно чтение.
-const BODY_CHUNK: usize = 16 * 1024;
+pub const BODY_CHUNK: usize = 16 * 1024;
 /// Порция ответа без известной длины, пока не заполнилась целиком: поток
 /// событий держит её весь свой срок.
 const STREAM_CHUNK: usize = 4096;
@@ -2108,7 +2113,12 @@ async fn write_hit<E: Env, W: Write>(
     if let Some(first) = parts.next_if(|p| p.len() <= BODY_CHUNK) {
         head.extend_from_slice(first);
     }
-    write_all(wr, &head).await?;
+    let mut head = head.as_slice();
+    if parts.peek().is_some() {
+        let n = wr.write_more(head).await.map_err(|()| Stop::Close)?;
+        head = &head[n..];
+    }
+    write_all(wr, head).await?;
     for part in parts {
         write_all(wr, part).await?;
     }

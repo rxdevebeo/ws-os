@@ -352,7 +352,11 @@ struct Writer(Rc<State>);
 
 impl Write for Writer {
     async fn write(&mut self, data: &[u8]) -> Result<usize, ()> {
-        self.0.push(|| self.0.conn.try_write(data)).await
+        self.0.push(|| self.0.conn.try_write(data, false)).await
+    }
+
+    async fn write_more(&mut self, data: &[u8]) -> Result<usize, ()> {
+        self.0.push(|| self.0.conn.try_write(data, true)).await
     }
 
     /// Доставку остатка доводит ядро, и после закрытия тоже.

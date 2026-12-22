@@ -47,21 +47,22 @@ pub fn call(op: Op, fd: u32, a: u64, buf: &mut [u8]) -> i64 {
 pub fn read(fd: u32, buf: &mut [u8]) -> i64 {
     let at = buf.as_mut_ptr().expose_provenance();
     // SAFETY: ядро пишет только в `buf`.
-    unsafe { transfer(Op::Read, fd, at, buf.len()) }
+    unsafe { transfer(Op::Read, fd, at, buf.len(), 0) }
 }
 
-/// Запись: ответ [`Op::Write`].
-pub fn write(fd: u32, data: &[u8]) -> i64 {
+/// Запись: ответ [`Op::Write`]. `more` — следующая запись будет сейчас же, без
+/// ожидания: короткое начало уйдёт одним кадром с ней.
+pub fn write(fd: u32, data: &[u8], more: bool) -> i64 {
     // SAFETY: ядро только читает `data`.
-    unsafe { transfer(Op::Write, fd, data.as_ptr().expose_provenance(), data.len()) }
+    unsafe { transfer(Op::Write, fd, data.as_ptr().expose_provenance(), data.len(), more.into()) }
 }
 
 /// # Safety
 /// `at` и `len` — живой срез, который ядру можно читать (`Op::Write`) или
 /// писать (`Op::Read`).
-unsafe fn transfer(op: Op, fd: u32, at: usize, len: usize) -> i64 {
+unsafe fn transfer(op: Op, fd: u32, at: usize, len: usize, more: usize) -> i64 {
     // SAFETY: договор функции.
-    let ret = unsafe { ul::syscall6(SYSCALL as usize, op as usize, fd as usize, at, 0, len, 0) };
+    let ret = unsafe { ul::syscall6(SYSCALL as usize, op as usize, fd as usize, at, more, len, 0) };
     ret as i64
 }
 

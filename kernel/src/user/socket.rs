@@ -522,12 +522,13 @@ impl Socket {
     }
 
     /// [`ring3::Op::Write`]: запись; вошло не всё — с подпиской на место.
-    pub fn write_armed(&self, data: &[u8]) -> i64 {
+    /// `more` — короткое начало подождёт следующей записи.
+    pub fn write_armed(&self, data: &[u8], more: bool) -> i64 {
         let Some(link) = &self.link else {
             return -ENOTCONN;
         };
         match (&*self.state.lock(), &link.mail) {
-            (State::Connected { .. }, Some(mail)) => match mail.write(data) {
+            (State::Connected { .. }, Some(mail)) => match mail.write(data, more) {
                 Some(0) => -EAGAIN,
                 Some(n) => n as i64,
                 None => -EPIPE,

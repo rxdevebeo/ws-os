@@ -696,7 +696,7 @@ pub async fn dispatch(t: &mut Thread) {
                 }
             };
             let len = a4 as usize;
-            crate::gateway::ring3::transfer(&t.proc, read, a1, len, copy).unwrap_or(-EFAULT)
+            crate::gateway::ring3::transfer(&t.proc, read, a1, len, a3 != 0, copy).unwrap_or(-EFAULT)
         }
         wsos_gateway::ring3::SYSCALL if t.proc.is_http() => {
             let mut buf = [0; wsos_gateway::ring3::MAX_BUF];

@@ -451,11 +451,11 @@ fn call(
                 return None;
             }
             let copy = &mut |data: &mut [u8]| mem.write(g.rdx, data);
-            crate::gateway::ring3::transfer(proc, true, g.rsi, len, copy)
+            crate::gateway::ring3::transfer(proc, true, g.rsi, len, false, copy)
         }
         ring3::SYSCALL if g.rdi == ring3::Op::Write as u64 => {
             let copy = &mut |data: &mut [u8]| mem.read(g.rdx, data);
-            crate::gateway::ring3::transfer(proc, false, g.rsi, g.r8 as usize, copy)
+            crate::gateway::ring3::transfer(proc, false, g.rsi, g.r8 as usize, g.r10 != 0, copy)
         }
         ring3::SYSCALL => {
             let mut buf = [0; ring3::MAX_BUF];

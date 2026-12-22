@@ -137,12 +137,13 @@ pub fn is_transfer(op: u64) -> bool {
 
 /// [`Op::Read`] и [`Op::Write`]: данные идут через общий буфер ядра, а не
 /// выделенный на вызов. `copy` — между ним и памятью процесса; `false` — её
-/// страниц нет.
+/// страниц нет. `more` — за этой записью сейчас же будет другая.
 pub fn transfer(
     proc: &Process,
     read: bool,
     fd: u64,
     len: usize,
+    more: bool,
     copy: &mut dyn FnMut(&mut [u8]) -> bool,
 ) -> Option<i64> {
     static BUFFER: IrqMutex<alloc::vec::Vec<u8>> =
@@ -166,7 +167,7 @@ pub fn transfer(
         if !copy(data) {
             return None;
         }
-        socket.write_armed(data)
+        socket.write_armed(data, more)
     };
     Some(ret)
 }

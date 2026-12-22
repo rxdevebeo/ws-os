@@ -21,16 +21,17 @@ use core::cell::Cell;
 use core::future::poll_fn;
 use core::task::{Poll, Waker};
 use embassy_futures::select::{Either, select};
-use wsos_gateway::Metric;
+use wsos_gateway::{BODY_CHUNK, Metric};
 use wsos_gateway::ring3::{CacheState, MAX_BUF, Op, PAGE, Purging, Put, Settings};
 use wsos_http1::{Body, Method, Request, Response};
 use wsos_httpd::local::Local;
 use wsos_respcache::directives::{accepted, freshness, understood};
 use wsos_respcache::{Cache, Config, Fill, Freshness, Insert, Key, Lookup, Purge};
 
-/// Наибольший кусок тела. Размеры кусков — степени двойки: столько же берёт
-/// куча, и место вытесненной записи подходит следующей.
-const PIECE: usize = 16 * 1024;
+/// Наибольший кусок тела: столько ядро берёт за одну запись, а куча держит в
+/// списках. Размеры кусков — степени двойки: столько же берёт куча, и место
+/// вытесненной записи подходит следующей.
+const PIECE: usize = 64 * 1024;
 /// Устаревшие записи удаляются с таким шагом.
 const SWEEP_US: u64 = 10_000_000;
 
@@ -421,7 +422,11 @@ impl Hit {
     /// Заголовок: сохранённый, `Age`, `X-Cache`, `Connection`.
     pub fn head(&self, keep: bool) -> Vec<u8> {
         let stored = &self.stored.head;
+        // Место и под начало тела, если оно уйдёт вместе с заголовком. Под
+        // длинное не просить: такой буфер больше мест кучи, и каждый ответ
+        // отображал бы память заново.
         let first = self.stored.body.first().map_or(0, Vec::len);
+        let first = if first <= BODY_CHUNK { first } else { 0 };
         let mut head = Vec::with_capacity(stored.len() + 96 + first);
         head.extend_from_slice(stored);
         head.extend_from_slice(b"Age: ");

@@ -40,7 +40,7 @@ impl Upstream for Channel {
 
     async fn write(&self, data: &[u8]) -> Result<usize, ()> {
         loop {
-            if let Some(done) = self.conn.try_write(data) {
+            if let Some(done) = self.conn.try_write(data, false) {
                 if let Ok(n) = done {
                     self.written.set(self.written.get() + n as u64);
                 }

@@ -225,13 +225,18 @@ impl Mailbox {
     }
 
     /// Сколько байт записано; `None` — соединение не пишется. Вошло не всё —
-    /// о месте сообщит событие.
-    pub fn write(self: &Arc<Self>, data: &[u8]) -> Option<usize> {
+    /// о месте сообщит событие. `more` — следующая запись будет сейчас же:
+    /// короткое ждёт в ящике, и она заберёт его в сокет с собой. Иначе опрос
+    /// на CPU 0 успевал отправить заголовок ответа отдельным кадром.
+    pub fn write(self: &Arc<Self>, data: &[u8], more: bool) -> Option<usize> {
         {
             let mut mail = self.mail.lock();
             let len = mail.tx.len() + data.len();
             if data.len() <= SMALL && len <= mail.room.min(QUEUED) {
                 mail.tx.extend_from_slice(data);
+                if more {
+                    return Some(data.len());
+                }
                 let queued = core::mem::replace(&mut mail.queued, true);
                 drop(mail);
                 if !queued {

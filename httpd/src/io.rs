@@ -8,7 +8,7 @@ use crate::sys;
 use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::task::{Context, Poll, Waker};
-use wsos_gateway::ring3::{END, MORE, Op};
+use wsos_gateway::ring3::{END, MAX_IO, MORE, Op};
 use wsos_httpd::local::Local;
 
 const EAGAIN: i64 = -11;
@@ -118,11 +118,13 @@ impl Conn {
     }
 
     /// Пишет, сколько войдёт; `None` — места пока нет ([`Conn::room`]).
-    pub fn try_write(&self, data: &[u8]) -> Option<Result<usize, ()>> {
-        let n = self.send(|fd| sys::write(fd, data))?;
+    /// `more` — следом уйдёт ещё ([`sys::write`]).
+    pub fn try_write(&self, data: &[u8], more: bool) -> Option<Result<usize, ()>> {
+        let n = self.send(|fd| sys::write(fd, data, more))?;
         let n = usize::try_from(n).map_err(|_| ());
-        // Вошло не всё: места уже нет, и о новом сообщит ядро.
-        if n.is_ok_and(|n| n < data.len()) {
+        // Вошло не всё: места уже нет, и о новом сообщит ядро. Длиннее
+        // `MAX_IO` оно не берёт и при свободном месте: события не будет.
+        if n.is_ok_and(|n| n < data.len().min(MAX_IO)) {
             with(self.0, |r| r.writable = false);
         }
         Some(n)
