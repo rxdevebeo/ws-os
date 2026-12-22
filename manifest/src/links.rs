@@ -15,7 +15,7 @@ use core::net::{IpAddr, Ipv6Addr};
 /// Частных сетей не больше.
 pub const MAX_LINKS: usize = 3;
 /// Маршрутов у сети не больше.
-pub const MAX_ROUTES: usize = 4;
+pub const MAX_ROUTES: usize = crate::fields::most("network", "routes");
 
 /// Частная сеть `[network.ИМЯ]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -113,18 +113,9 @@ pub(crate) fn link(name: &str, keys: &mut Keys, line: usize) -> Result<Link, Err
         ..Link::default()
     };
     if let Some((v, line)) = keys.string("mac")? {
-        l.mac = Some(mac(&v).ok_or(Error {
-            line,
-            msg: "mac: \"86:00:00:12:34:56\", not a group address",
-        })?);
+        l.mac = Some(mac(&v).ok_or(keys.bad("mac", line))?);
     }
-    if let Some((v, line)) = keys.int("mtu")? {
-        let mtu = u16::try_from(v).ok().filter(|n| (1280..=9216).contains(n));
-        l.mtu = Some(mtu.ok_or(Error {
-            line,
-            msg: "mtu: 1280..9216",
-        })?);
-    }
+    l.mtu = keys.int("mtu")?.map(|(v, _)| v as u16);
     if let Some((v, line)) = keys.string("ipv4_address")? {
         let parsed = v.split_once('/').and_then(|(a, p)| {
             Some((
@@ -132,16 +123,10 @@ pub(crate) fn link(name: &str, keys: &mut Keys, line: usize) -> Result<Link, Err
                 prefix(p, 32).filter(|&p| p >= MIN_ROUTE4)?,
             ))
         });
-        l.address = Some(parsed.ok_or(Error {
-            line,
-            msg: "ipv4_address: \"10.0.0.2/n\" (n 8..32)",
-        })?);
+        l.address = Some(parsed.ok_or(keys.bad("ipv4_address", line))?);
     }
     if let Some((v, line)) = keys.string("ipv4_gateway")? {
-        l.gateway = Some(ipv4(&v).filter(|&a| host4(a)).ok_or(Error {
-            line,
-            msg: "ipv4_gateway: \"a.b.c.d\"",
-        })?);
+        l.gateway = Some(ipv4(&v).filter(|&a| host4(a)).ok_or(keys.bad("ipv4_gateway", line))?);
     }
     if let Some((v, line)) = keys.string("ipv6_address")? {
         let parsed = v.split_once('/').and_then(|(a, p)| {
@@ -150,29 +135,19 @@ pub(crate) fn link(name: &str, keys: &mut Keys, line: usize) -> Result<Link, Err
                 prefix(p, 128).filter(|&p| p >= 16)?,
             ))
         });
-        l.address6 = Some(parsed.ok_or(Error {
-            line,
-            msg: "ipv6_address: \"fd00::2/n\" (n 16..128), not link-local",
-        })?);
+        l.address6 = Some(parsed.ok_or(keys.bad("ipv6_address", line))?);
     }
     if let Some((v, line)) = keys.string("ipv6_gateway")? {
         let gateway =
             parse_ipv6(&v).filter(|a| !a.is_unspecified() && !a.is_loopback() && !a.is_multicast());
-        l.gateway6 = Some(gateway.ok_or(Error {
-            line,
-            msg: "ipv6_gateway: \"fe80::1\" or \"fd00::1\"",
-        })?);
+        l.gateway6 = Some(gateway.ok_or(keys.bad("ipv6_gateway", line))?);
     }
     if let Some((list, line)) = keys.list("routes")? {
-        let msg = "routes: 1..4 networks \"10.0.0.0/16\" (from /8) or \"fd00::/48\" (from /7), not loopback, link-local or multicast";
-        if list.is_empty() || list.len() > MAX_ROUTES {
-            return Err(Error { line, msg });
-        }
         for r in list {
             let net = Cidr::parse(&r)
                 .filter(|n| n.prefix >= if n.addr.is_ipv4() { MIN_ROUTE4 } else { MIN_ROUTE6 })
                 .filter(|n| !l.routes.contains(n))
-                .ok_or(Error { line, msg })?;
+                .ok_or(keys.bad("routes", line))?;
             l.routes.push(net);
         }
     }
@@ -295,10 +270,7 @@ pub fn machine(text: &str) -> Result<(Option<Network>, Vec<Link>), Error> {
     let mut main = None;
     let mut links = Vec::new();
     for section in &toml::parse(text)? {
-        let mut keys = Keys {
-            entries: &section.entries,
-            used: alloc::vec![false; section.entries.len()],
-        };
+        let mut keys = Keys::new(section);
         match section.kind.as_str() {
             "" if section.entries.is_empty() => {}
             "" => main = Some(network(&mut keys)?),

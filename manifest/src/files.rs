@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 /// Наибольшая длина `root` и файла `try_files`.
 const MAX_PATH: usize = 256;
 /// Имён в `index` и шагов в `try_files`.
-const MAX_LIST: usize = 8;
+const MAX_LIST: usize = crate::fields::most("server", "index");
 
 /// Шаг `try_files`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,8 +298,8 @@ pub(crate) fn files(
     let index = match index {
         None => alloc::vec!["index.html".to_string()],
         Some((list, l)) => {
-            if list.is_empty() || list.len() > MAX_LIST || !list.iter().all(|n| index_name(n)) {
-                return Err(err(l, "index: 1..8 file names without / (\"index.html\")"));
+            if !list.iter().all(|n| index_name(n)) {
+                return Err(keys.bad("index", l));
             }
             list
         }
@@ -311,10 +311,7 @@ pub(crate) fn files(
             None,
         ),
         Some((v, l)) => {
-            let (tries, last, name) = parse_try_files(&v).ok_or(err(
-                l,
-                "try_files: \"$uri\", \"$uri.html\", \"$uri/\", then \"=404\", \"/file\" or \"@program\"",
-            ))?;
+            let (tries, last, name) = parse_try_files(&v).ok_or(keys.bad("try_files", l))?;
             if strip != 0 && matches!(last, Last::File(_)) {
                 return Err(err(
                     l,

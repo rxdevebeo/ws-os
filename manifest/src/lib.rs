@@ -201,6 +201,9 @@
 //! Домены (секции `server` и `location`, ключ `acme_directory`) — модуль
 //! [`server`].
 //!
+//! Все ключи с типами, границами и значениями по умолчанию — таблица
+//! [`fields`]; новый ключ начинается с неё.
+//!
 //! Разбор — [`toml`], проверки — [`Manifest::parse`]; ошибка указывает
 //! строку. Крейт собирается и для ядра, и на хосте (тесты, фаззер).
 
@@ -219,6 +222,7 @@ pub mod configs;
 pub mod contracts;
 pub mod dns;
 pub mod envset;
+pub mod fields;
 pub mod files;
 pub mod firstboot;
 pub mod json;
@@ -249,6 +253,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv6Addr};
 pub use profile::Profile;
+use fields::{Field, Kind, Without};
 use toml::{Entry, Value};
 
 /// Ошибка манифеста: строка (с 1; 0 — весь файл) и описание.
@@ -463,7 +468,7 @@ pub const BACKGROUND_HEAP_KIB: u32 = 2048;
 pub const MIN_SERVED_HEAP_KIB: u32 = 1024;
 
 /// Наибольший `cpu_percent`: 16 ядер.
-pub const MAX_CPU_PERCENT: u32 = 1600;
+pub const MAX_CPU_PERCENT: u32 = fields::range("program", "cpu_percent").2;
 
 impl Manifest {
     /// Пределы памяти процессов при `pool_mib` МиБ, свободных для них: что
@@ -547,8 +552,8 @@ impl Budget {
         memory_mib: 0,
         kernel_heap_kib: 8192,
         kernel_heap_shared: false,
-        threads: 256,
-        fds: 1024,
+        threads: fields::default("program", "threads"),
+        fds: fields::default("program", "fds"),
         cpu_percent: 0,
         tmp_mib: 0,
         data_mib: 0,
@@ -916,7 +921,7 @@ pub struct NtpServer {
 }
 
 /// Серверов в `ntp` не больше.
-pub const MAX_NTP: usize = 4;
+pub const MAX_NTP: usize = fields::most("", "ntp");
 
 impl NtpServer {
     /// `имя`, `адрес`, `имя:порт`, `a.b.c.d:порт`, `[IPv6]:порт`.
@@ -940,17 +945,14 @@ impl NtpServer {
     }
 }
 
-/// Список сетей ключа `key` (не больше [`MAX_NETS`]).
+/// Список сетей ключа `key`.
 pub(crate) fn nets(
     keys: &mut Keys,
     key: &'static str,
-    msg: &'static str,
 ) -> Result<Vec<Cidr>, Error> {
     let mut out = Vec::new();
+    let msg = keys.expect(key);
     if let Some((list, line)) = keys.list(key)? {
-        if list.is_empty() || list.len() > MAX_NETS {
-            return Err(Error { line, msg });
-        }
         for n in list {
             out.push(Cidr::parse(&n).ok_or(Error { line, msg })?);
         }
@@ -995,7 +997,7 @@ pub struct Network {
 }
 
 /// Наибольшее число адресов в `ipv4_extra` и в `ipv6_extra`.
-pub const MAX_EXTRA: usize = 4;
+pub const MAX_EXTRA: usize = fields::most("", "ipv4_extra");
 
 impl Network {
     /// Нужен ли протокол IPv6: есть адрес или его дадут объявления.
@@ -1028,23 +1030,13 @@ fn network(keys: &mut Keys) -> Result<Network, Error> {
         let parsed = v
             .split_once('/')
             .and_then(|(a, p)| Some((ipv4(a)?, prefix(p, 32).filter(|&p| p != 0)?)));
-        n.address = Some(parsed.ok_or(Error {
-            line,
-            msg: "ipv4_address: \"a.b.c.d/n\" (n 1..32)",
-        })?);
+        n.address = Some(parsed.ok_or(keys.bad("ipv4_address", line))?);
     }
     if let Some((v, line)) = keys.string("ipv4_gateway")? {
-        n.gateway = Some(ipv4(&v).ok_or(Error {
-            line,
-            msg: "ipv4_gateway: \"a.b.c.d\"",
-        })?);
+        n.gateway = Some(ipv4(&v).ok_or(keys.bad("ipv4_gateway", line))?);
     }
     if let Some((list, line)) = keys.list("ipv4_extra")? {
-        let msg =
-            "ipv4_extra: 1..4 different host addresses \"a.b.c.d\" or \"a.b.c.d/n\" (n 1..32)";
-        if list.is_empty() || list.len() > MAX_EXTRA {
-            return Err(Error { line, msg });
-        }
+        let msg = keys.expect("ipv4_extra");
         for v in list {
             let (a, p) = v.split_once('/').unwrap_or((&v, "32"));
             let own = ipv4(a)
@@ -1064,18 +1056,12 @@ fn network(keys: &mut Keys) -> Result<Network, Error> {
                 prefix(p, 128).filter(|&p| p != 0)?,
             ))
         });
-        n.address6 = Some(parsed.ok_or(Error {
-            line,
-            msg: "ipv6_address: \"2001:db8::1/n\" (n 1..128), not link-local",
-        })?);
+        n.address6 = Some(parsed.ok_or(keys.bad("ipv6_address", line))?);
     }
     if let Some((v, line)) = keys.string("ipv6_gateway")? {
         let gateway =
             parse_ipv6(&v).filter(|a| !a.is_unspecified() && !a.is_loopback() && !a.is_multicast());
-        n.gateway6 = Some(gateway.ok_or(Error {
-            line,
-            msg: "ipv6_gateway: \"fe80::1\" or \"2001:db8::1\"",
-        })?);
+        n.gateway6 = Some(gateway.ok_or(keys.bad("ipv6_gateway", line))?);
         if n.address6.is_none() {
             return Err(Error {
                 line,
@@ -1084,10 +1070,7 @@ fn network(keys: &mut Keys) -> Result<Network, Error> {
         }
     }
     if let Some((list, line)) = keys.list("ipv6_extra")? {
-        let msg = "ipv6_extra: 1..4 different host addresses \"2001:db8::2\" or \"2001:db8::2/n\" (n 1..128)";
-        if list.is_empty() || list.len() > MAX_EXTRA {
-            return Err(Error { line, msg });
-        }
+        let msg = keys.expect("ipv6_extra");
         for v in list {
             let (a, p) = v.split_once('/').unwrap_or((&v, "128"));
             let own = parse_ipv6(a)
@@ -1104,10 +1087,7 @@ fn network(keys: &mut Keys) -> Result<Network, Error> {
     n.slaac = slaac.unwrap_or(n.address6.is_none());
     if let Some((v, line)) = keys.string("slaac_router")? {
         let router = parse_ipv6(&v).filter(|a| a.is_unicast_link_local());
-        n.slaac_router = Some(router.ok_or(Error {
-            line,
-            msg: "slaac_router: a link-local address \"fe80::1\"",
-        })?);
+        n.slaac_router = Some(router.ok_or(keys.bad("slaac_router", line))?);
         if !n.slaac {
             return Err(Error {
                 line,
@@ -1116,17 +1096,12 @@ fn network(keys: &mut Keys) -> Result<Network, Error> {
         }
     }
     if let Some((list, line)) = keys.list("dns")? {
-        let msg = "dns: 1..4 addresses \"a.b.c.d\" or \"2001:db8::53\"";
-        if list.is_empty() || list.len() > 4 {
-            return Err(Error { line, msg });
-        }
+        let msg = keys.expect("dns");
         for a in list {
             n.dns.push(parse_ip(&a).ok_or(Error { line, msg })?);
         }
     }
-    if let Some(dhcp) = keys.bool("dhcp")? {
-        n.dhcp = dhcp;
-    }
+    n.dhcp = keys.flag("dhcp")?;
     if n.address.is_none() && n.gateway.is_some() {
         return Err(Error {
             line: 0,
@@ -1297,8 +1272,8 @@ pub const HEALTH_TIMEOUT_MS: u32 = 2_000;
 pub const HEALTH_FAILURES: u32 = 3;
 
 /// Срок мягкой остановки по умолчанию и предел, с.
-pub const STOP_TIMEOUT_S: u32 = 10;
-pub const MAX_STOP_TIMEOUT_S: u32 = 300;
+pub const STOP_TIMEOUT_S: u32 = fields::default("program", "stop_timeout_s");
+pub const MAX_STOP_TIMEOUT_S: u32 = fields::range("program", "stop_timeout_s").2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlMode {
@@ -1354,11 +1329,11 @@ pub struct Job {
 }
 
 /// Наибольшее число повторов задания по расписанию.
-pub const MAX_RETRIES: u32 = 10;
+pub const MAX_RETRIES: u32 = fields::range("job", "retries").2;
 
 /// Срок задания по умолчанию и наибольший, с.
-pub const JOB_TIMEOUT_S: u32 = 600;
-pub const MAX_JOB_TIMEOUT_S: u32 = 86_400;
+pub const JOB_TIMEOUT_S: u32 = fields::default("job", "timeout_s");
+pub const MAX_JOB_TIMEOUT_S: u32 = fields::range("job", "timeout_s").2;
 
 /// Лимиты входной точки (ключи `gateway_*` в начале манифеста); `None` —
 /// значение ядра. Границы — [`GATEWAY_RANGES`]: те же, в которых их может
@@ -1389,33 +1364,33 @@ pub struct GatewayLimits {
 }
 
 /// Наибольший простой keep-alive клиента, с.
-pub const MAX_KEEPALIVE_S: u32 = 3600;
+pub const MAX_KEEPALIVE_S: u32 = fields::range("", "gateway_keepalive_s").2;
 
 /// Ключ, наименьшее и наибольшее значение.
 pub const GATEWAY_RANGES: [(&str, u32, u32); 6] = [
-    ("gateway_rate_per_ip", 20, 1_000_000),
-    ("gateway_burst_per_ip", 40, 2_000_000),
-    ("gateway_conns_per_ip", 1, 64),
-    ("gateway_limit_max", 4, 128),
-    ("gateway_queue_wait_ms", 200, 10_000),
-    ("gateway_deadline_ms", 0, 600_000),
+    fields::range("", "gateway_rate_per_ip"),
+    fields::range("", "gateway_burst_per_ip"),
+    fields::range("", "gateway_conns_per_ip"),
+    fields::range("", "gateway_limit_max"),
+    fields::range("", "gateway_queue_wait_ms"),
+    fields::range("", "gateway_deadline_ms"),
 ];
 
 /// Порт консоли SSH без ключа `ssh_port`.
-pub const SSH_PORT: u16 = 22;
+pub const SSH_PORT: u16 = fields::default("", "ssh_port") as u16;
 /// Пределы значений.
 pub const MAX_PROGRAMS: usize = 32;
 pub const MAX_JOBS: usize = 32;
-pub const MAX_INSTANCES: u16 = 16;
-pub const MAX_CACHE_MIB: u32 = 4096;
+pub const MAX_INSTANCES: u16 = fields::range("program", "instances").2 as u16;
+pub const MAX_CACHE_MIB: u32 = fields::range("", "cache_mib").2;
 /// Секретов у процесса.
-pub const MAX_SECRETS: usize = 32;
+pub const MAX_SECRETS: usize = fields::most("program", "secrets");
 /// Программ в `after`.
-pub const MAX_AFTER: usize = 8;
+pub const MAX_AFTER: usize = fields::most("program", "after");
 /// Путей в `code` и в `writable`.
-pub const MAX_CODE_PATHS: usize = 16;
+pub const MAX_CODE_PATHS: usize = fields::most("program", "code");
 /// Сетей в белом списке.
-pub const MAX_NETS: usize = 64;
+pub const MAX_NETS: usize = fields::most("program", "allow");
 
 impl Manifest {
     /// Области `/data` (`Process::area`): у программы — `data` или своё
@@ -1587,7 +1562,7 @@ impl Manifest {
     pub fn parse(text: &str) -> Result<Self, Error> {
         let sections = toml::parse(text)?;
         let mut m = Manifest {
-            tls_port: 443,
+            tls_port: 0,
             cache_mib: None,
             gateway: GatewayLimits::default(),
             ssh_port: SSH_PORT,
@@ -1618,61 +1593,26 @@ impl Manifest {
         let mut befores: Vec<(usize, String, usize)> = Vec::new();
         for section in &sections {
             let err = |line, msg| Error { line, msg };
-            let mut keys = Keys {
-                entries: &section.entries,
-                used: alloc::vec![false; section.entries.len()],
-            };
+            let mut keys = Keys::new(section);
             match section.kind.as_str() {
                 "" => {
-                    if let Some((v, line)) = keys.int("tls_port")? {
-                        m.tls_port = port(v).ok_or(err(line, "tls_port: 1..65535"))?;
-                    }
-                    if let Some((v, line)) = keys.int("ssh_port")? {
-                        // Выше — временные порты исходящих соединений.
-                        m.ssh_port = port(v)
-                            .filter(|p| *p < 49152)
-                            .ok_or(err(line, "ssh_port: 1..49151"))?;
-                    }
-                    m.ssh_allow = nets(
-                        &mut keys,
-                        "ssh_allow",
-                        "ssh_allow: 1..64 networks \"a.b.c.d/n\" or \"2001:db8::/n\"",
-                    )?;
+                    m.tls_port = keys.number("tls_port")? as u16;
+                    m.ssh_port = keys.number("ssh_port")? as u16;
+                    m.ssh_allow = nets(&mut keys, "ssh_allow")?;
                     if let Some((list, line)) = keys.list("ssh_keys")? {
-                        m.ssh_keys = firstboot::sources(&list)
-                            .ok_or(err(line, "ssh_keys: \"metadata\", \"disk\" or both"))?;
+                        m.ssh_keys = firstboot::sources(&list).ok_or(keys.bad("ssh_keys", line))?;
                     }
-                    m.http_allow = nets(
-                        &mut keys,
-                        "http_allow",
-                        "http_allow: 1..64 networks \"a.b.c.d/n\" or \"2001:db8::/n\"",
-                    )?;
-                    m.trusted_proxies = nets(
-                        &mut keys,
-                        "trusted_proxies",
-                        "trusted_proxies: 1..64 networks \"a.b.c.d/n\" or \"2001:db8::/n\"",
-                    )?;
+                    m.http_allow = nets(&mut keys, "http_allow")?;
+                    m.trusted_proxies = nets(&mut keys, "trusted_proxies")?;
                     m.network = network(&mut keys)?;
-                    m.audit = keys.bool("audit")?.unwrap_or(false);
-                    if let Some((v, line)) = keys.int("trace_sample")? {
-                        if v > 1000 {
-                            return Err(err(line, "trace_sample: 0..1000"));
-                        }
-                        m.trace_sample = Some(v as u16);
-                    }
+                    m.audit = keys.flag("audit")?;
+                    m.trace_sample = keys.int("trace_sample")?.map(|(v, _)| v as u16);
                     if let Some((list, line)) = keys.list("ntp")? {
-                        let msg = "ntp: up to 4 servers \"name\", \"address\" or with \":port\"";
-                        if list.len() > MAX_NTP {
-                            return Err(err(line, msg));
-                        }
                         let parsed = list.iter().map(|s| NtpServer::parse(s)).collect();
-                        m.ntp = Some(Option::ok_or_else(parsed, || err(line, msg))?);
+                        m.ntp = Some(Option::ok_or(parsed, keys.bad("ntp", line))?);
                     }
-                    m.volume = keys.bool("volume")?.unwrap_or(false);
-                    if let Some((v, line)) = keys.string("tpm")? {
-                        if v != "required" {
-                            return Err(err(line, "tpm: \"required\""));
-                        }
+                    m.volume = keys.flag("volume")?;
+                    if let Some((_, line)) = keys.choice("tpm")? {
                         if !m.volume {
                             return Err(err(
                                 line,
@@ -1686,7 +1626,7 @@ impl Manifest {
                             && v.strip_prefix("https://").is_some_and(|r| !r.is_empty())
                             && v.bytes().all(|b| b.is_ascii_graphic());
                         if !ok {
-                            return Err(err(line, "acme_directory: \"https://...\" up to 256"));
+                            return Err(keys.bad("acme_directory", line));
                         }
                         m.acme_directory = Some(v);
                     }
@@ -1694,76 +1634,42 @@ impl Manifest {
                         let ok =
                             (1..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_graphic());
                         if !ok {
-                            return Err(err(
-                                line,
-                                "rules_reset: 1..64 printable characters without spaces",
-                            ));
+                            return Err(keys.bad("rules_reset", line));
                         }
                         m.rules_reset = Some(v);
                     }
                     // До u32::MAX - 1: заголовок диска выпусков хранит
                     // значение плюс единицу (аудит 2026-12-14, п. 3.4).
-                    if let Some((v, line)) = keys.int("data_format")? {
-                        let n = u32::try_from(v).ok().filter(|n| (1..u32::MAX).contains(n));
-                        m.data_format = Some(n.ok_or(err(line, "data_format: 1..4294967294"))?);
-                    }
-                    if let Some((v, line)) = keys.int("release_epoch")? {
-                        let n = u32::try_from(v).ok().filter(|n| (1..u32::MAX).contains(n));
-                        m.release_epoch = Some(n.ok_or(err(line, "release_epoch: 1..4294967294"))?);
-                    }
+                    m.data_format = keys.int("data_format")?.map(|(v, _)| v);
+                    m.release_epoch = keys.int("release_epoch")?.map(|(v, _)| v);
                     if let Some((v, line)) = keys.string("wsos")? {
                         let v = needs::key(&v);
-                        m.wsos = Some(v.ok_or(err(line, "wsos: \"MAJOR.MINOR\""))?);
+                        m.wsos = Some(v.ok_or(keys.bad("wsos", line))?);
                     }
                     if let Some((list, line)) = keys.list("release_target")? {
-                        let ok = (1..=16).contains(&list.len()) && list.iter().all(|s| is_target(s));
-                        if !ok {
-                            return Err(err(
-                                line,
-                                "release_target: 1..16 names of letters, digits, '.', '_' and '-'",
-                            ));
+                        if !list.iter().all(|s| is_target(s)) {
+                            return Err(keys.bad("release_target", line));
                         }
                         m.release_target = list;
                     }
-                    if let Some((v, line)) = keys.int("log_mib")? {
-                        let mib = u32::try_from(v).ok().filter(|&n| n <= 64);
-                        m.log_mib = Some(mib.ok_or(err(line, "log_mib: 0..64"))?);
-                    }
-                    if let Some((v, line)) = keys.int("cache_mib")? {
-                        let mib = u32::try_from(v).ok().filter(|&n| n <= MAX_CACHE_MIB);
-                        m.cache_mib = Some(mib.ok_or(err(line, "cache_mib: 0..4096"))?);
-                    }
-                    const MSGS: [&str; 6] = [
-                        "gateway_rate_per_ip: 20..1000000",
-                        "gateway_burst_per_ip: 40..2000000",
-                        "gateway_conns_per_ip: 1..64",
-                        "gateway_limit_max: 4..128",
-                        "gateway_queue_wait_ms: 200..10000",
-                        "gateway_deadline_ms: 0 (off) or 100..600000",
-                    ];
+                    m.log_mib = keys.int("log_mib")?.map(|(v, _)| v);
+                    m.cache_mib = keys.int("cache_mib")?.map(|(v, _)| v);
                     let g = &mut m.gateway;
-                    let slots = [
-                        &mut g.rate_per_ip,
-                        &mut g.burst_per_ip,
-                        &mut g.conns_per_ip,
-                        &mut g.limit_max,
-                        &mut g.queue_wait_ms,
-                        &mut g.deadline_ms,
-                    ];
-                    for (((key, lo, hi), msg), slot) in GATEWAY_RANGES.iter().zip(MSGS).zip(slots) {
+                    for (key, slot) in [
+                        ("gateway_rate_per_ip", &mut g.rate_per_ip),
+                        ("gateway_burst_per_ip", &mut g.burst_per_ip),
+                        ("gateway_conns_per_ip", &mut g.conns_per_ip),
+                        ("gateway_limit_max", &mut g.limit_max),
+                        ("gateway_queue_wait_ms", &mut g.queue_wait_ms),
+                        ("gateway_deadline_ms", &mut g.deadline_ms),
+                        ("gateway_keepalive_s", &mut g.keepalive_s),
+                    ] {
                         if let Some((v, line)) = keys.int(key)? {
-                            let ok = u32::try_from(v)
-                                .ok()
-                                .filter(|n| (lo..=hi).contains(&n))
-                                .filter(|&n| *key != "gateway_deadline_ms" || n == 0 || n >= 100);
-                            *slot = Some(ok.ok_or(err(line, msg))?);
+                            if key == "gateway_deadline_ms" && (1..100).contains(&v) {
+                                return Err(keys.bad(key, line));
+                            }
+                            *slot = Some(v);
                         }
-                    }
-                    if let Some((v, line)) = keys.int("gateway_keepalive_s")? {
-                        let s = u32::try_from(v)
-                            .ok()
-                            .filter(|n| (1..=MAX_KEEPALIVE_S).contains(n));
-                        g.keepalive_s = Some(s.ok_or(err(line, "gateway_keepalive_s: 1..3600"))?);
                     }
                     if let (Some(r), Some(b)) = (g.rate_per_ip, g.burst_per_ip)
                         && b < r
@@ -1776,19 +1682,8 @@ impl Manifest {
                         return Err(err(section.line, "more than 32 programs"));
                     }
                     let mut process = process(&section.name, &mut keys, section.line)?;
-                    let port_v = match keys.int("port")? {
-                        Some((v, line)) => Some(port(v).ok_or(err(line, "port: 1..65535"))?),
-                        None => None,
-                    };
-                    let instances = match keys.int("instances")? {
-                        Some((v, line)) => {
-                            let n = u16::try_from(v)
-                                .ok()
-                                .filter(|n| (1..=MAX_INSTANCES).contains(n));
-                            n.ok_or(err(line, "instances: 1..16"))?
-                        }
-                        None => 1,
-                    };
+                    let port_v = keys.int("port")?.map(|(v, _)| v as u16);
+                    let instances = keys.number("instances")? as u16;
                     if instances > 1 && port_v.is_none() {
                         return Err(err(
                             section.line,
@@ -1806,38 +1701,32 @@ impl Manifest {
                                 p.parse::<u16>()
                                     .ok()
                                     .filter(|&p| p != 0)
-                                    .ok_or(err(line, "listen: ports 1..65535"))?,
+                                    .ok_or(keys.bad("listen", line))?,
                             );
                         }
                     }
-                    let tls = keys.bool("tls")?.unwrap_or(false);
+                    let tls = keys.flag("tls")?;
                     if tls && (port_v.is_some() || instances > 1) {
                         return Err(err(section.line, "the TLS terminator has no gateway port"));
                     }
-                    let restart = match keys.bool("restart")? {
-                        Some(false) if port_v.is_some() || tls => {
+                    let restart = keys.flag("restart")?;
+                    if !restart && (port_v.is_some() || tls) {
                             return Err(err(
                                 section.line,
                                 "a program with a port or tls is always restarted: restart = false is for programs without one",
                             ));
-                        }
-                        v => v.unwrap_or(true),
-                    };
-                    let control = match keys.string("control")? {
-                        None => None,
-                        Some((v, _)) if v == "shadow" => Some(ControlMode::Shadow),
-                        Some((v, _)) if v == "active" => Some(ControlMode::Active),
-                        Some((_, line)) => {
-                            return Err(err(line, "control: \"shadow\" or \"active\""));
-                        }
-                    };
+                    }
+                    let control = keys.choice("control")?.map(|(v, _)| match v {
+                        "active" => ControlMode::Active,
+                        _ => ControlMode::Shadow,
+                    });
                     if control.is_some() && (tls || instances > 1) {
                         return Err(err(
                             section.line,
                             "the control process is one instance and not the TLS terminator",
                         ));
                     }
-                    let seal = keys.bool("seal")?.unwrap_or(false);
+                    let seal = keys.flag("seal")?;
                     if seal && port_v.is_none() && !tls {
                         return Err(err(
                             section.line,
@@ -1852,26 +1741,19 @@ impl Manifest {
                         let startup = process.profile.startup_only();
                         for k in list {
                             if !seal || !startup.contains(&k.as_str()) || seal_keep.contains(&k) {
-                                return Err(err(
-                                    kline,
-                                    "seal_keep: with seal = true, calls the seal removes (profile.rs), each once",
-                                ));
+                                return Err(keys.bad("seal_keep", kline));
                             }
                             seal_keep.push(k);
                         }
                     }
-                    let allow = nets(
-                        &mut keys,
-                        "allow",
-                        "allow: 1..64 networks \"a.b.c.d/n\" or \"2001:db8::/n\"",
-                    )?;
+                    let allow = nets(&mut keys, "allow")?;
                     if !allow.is_empty() && port_v.is_none() && !tls {
                         return Err(err(
                             section.line,
                             "allow is for a program with a port or the TLS terminator",
                         ));
                     }
-                    let acme = keys.bool("acme")?.unwrap_or(false);
+                    let acme = keys.flag("acme")?;
                     if acme && (port_v.is_none() || instances > 1 || tls || control.is_some()) {
                         return Err(err(
                             section.line,
@@ -1881,7 +1763,7 @@ impl Manifest {
                     if acme && m.programs.iter().any(|p| p.acme) {
                         return Err(err(section.line, "one program with acme = true at most"));
                     }
-                    let notify = keys.bool("notify")?.unwrap_or(false);
+                    let notify = keys.flag("notify")?;
                     if notify && (instances > 1 || tls || acme || control.is_some()) {
                         return Err(err(
                             section.line,
@@ -1891,62 +1773,43 @@ impl Manifest {
                     if notify && m.programs.iter().any(|p| p.notify) {
                         return Err(err(section.line, "one program with notify = true at most"));
                     }
-                    let stop_timeout_s = match keys.int("stop_timeout_s")? {
-                        Some((v, line)) => u32::try_from(v)
-                            .ok()
-                            .filter(|n| (1..=MAX_STOP_TIMEOUT_S).contains(n))
-                            .ok_or(err(line, "stop_timeout_s: 1..300"))?,
-                        None => STOP_TIMEOUT_S,
-                    };
-                    let stop_first = match keys.string("replace")? {
+                    let stop_timeout_s = keys.number("stop_timeout_s")?;
+                    let stop_first = match keys.choice("replace")? {
                         None => !tls && !listen.is_empty(),
                         Some((_, line)) if tls => {
                             return Err(err(line, "replace: not for the TLS terminator"));
                         }
-                        Some((how, line)) => match how.as_str() {
-                            "stop-first" => true,
-                            "overlap" if listen.is_empty() => false,
-                            "overlap" => {
-                                return Err(err(
-                                    line,
-                                    "replace: two versions cannot share the listen ports: \"stop-first\"",
-                                ));
-                            }
-                            _ => return Err(err(line, "replace: \"overlap\" or \"stop-first\"")),
-                        },
+                        Some(("stop-first", _)) => true,
+                        Some(_) if listen.is_empty() => false,
+                        Some((_, line)) => {
+                            return Err(err(
+                                line,
+                                "replace: two versions cannot share the listen ports: \"stop-first\"",
+                            ));
+                        }
                     };
-                    let mut check = |key: &str, message: &'static str| match keys.string(key)? {
+                    let mut check = |key: &str| match keys.string(key)? {
                         Some((path, line)) => {
                             let ok = path.starts_with('/')
                                 && path.len() <= 128
                                 && path.bytes().all(|b| b.is_ascii_graphic());
                             if !ok || port_v.is_none() {
-                                return Err(err(line, message));
+                                return Err(keys.bad(key, line));
                             }
                             Ok(Some(path))
                         }
                         None => Ok(None),
                     };
-                    let health = check(
-                        "health",
-                        "health: \"/path\" (up to 128 characters) at a program with a port",
-                    )?;
-                    let ready = check(
-                        "ready",
-                        "ready: \"/path\" (up to 128 characters) at a program with a port",
-                    )?;
+                    let health = check("health")?;
+                    let ready = check("ready")?;
                     let config = match keys.list("config")? {
                         Some((list, l)) => release_paths(list)
                             .filter(|c| {
-                                c.len() <= configs::MAX_PATHS
-                                    && c.iter().all(|p| !p.contains(char::is_whitespace))
+                                c.iter().all(|p| !p.contains(char::is_whitespace))
                                     && c.iter().all(|p| process.writable.iter().all(|w| !under(p, w)))
                                     && !c.contains(&process.command[0])
                             })
-                            .ok_or(err(
-                                l,
-                                "config: 1..16 files of the release (\"/app/my.cnf\") without spaces, each once, not in writable, /data, /tmp, /proc, /sys, /dev, /run and not the command",
-                            ))?,
+                            .ok_or(keys.bad("config", l))?,
                         None => Vec::new(),
                     };
                     let config_check = match keys.list("config_check")? {
@@ -1954,20 +1817,14 @@ impl Manifest {
                             let ok = !config.is_empty()
                                 && list.first().is_some_and(|c| c.starts_with('/'))
                                 && list.first().is_some_and(|c| !under(c, "/data") && !under(c, "/tmp"));
-                            ok.then_some(list).ok_or(err(
-                                l,
-                                "config_check: a command of the release (\"/path\", \"arg\"), only with config",
-                            ))?
+                            ok.then_some(list).ok_or(keys.bad("config_check", l))?
                         }
                         None => Vec::new(),
                     };
                     let config_check_error = match keys.string("config_check_error")? {
                         Some((text, l)) => {
                             let ok = !config_check.is_empty() && (1..=128).contains(&text.len());
-                            Some(ok.then_some(text).ok_or(err(
-                                l,
-                                "config_check_error: 1..128 bytes of the output that mean an error, only with config_check",
-                            ))?)
+                            Some(ok.then_some(text).ok_or(keys.bad("config_check_error", l))?)
                         }
                         None => None,
                     };
@@ -2002,25 +1859,15 @@ impl Manifest {
                     let mut process = process(&section.name, &mut keys, section.line)?;
                     process.budget.settle_heap(true, false);
                     let before = keys.string("before")?;
-                    let console = keys.bool("console")?.unwrap_or(false);
-                    let exclusive = match keys.string("mode")? {
+                    let console = keys.flag("console")?;
+                    let exclusive = match keys.choice("mode")? {
                         None => false,
                         Some((_, line)) if before.is_none() => {
                             return Err(err(line, "mode is for jobs with before = \"program\""));
                         }
-                        Some((mode, line)) => match mode.as_str() {
-                            "compatible" => false,
-                            "exclusive" => true,
-                            _ => return Err(err(line, "mode: \"compatible\" or \"exclusive\"")),
-                        },
+                        Some((mode, _)) => mode == "exclusive",
                     };
-                    let timeout_s = match keys.int("timeout_s")? {
-                        Some((v, line)) => u32::try_from(v)
-                            .ok()
-                            .filter(|n| (1..=MAX_JOB_TIMEOUT_S).contains(n))
-                            .ok_or(err(line, "timeout_s: 1..86400"))?,
-                        None => JOB_TIMEOUT_S,
-                    };
+                    let timeout_s = keys.number("timeout_s")?;
                     let schedule = match keys.string("schedule")? {
                         Some((_, line)) if before.is_some() => {
                             return Err(err(line, "schedule: not for jobs with before"));
@@ -2030,16 +1877,10 @@ impl Manifest {
                         }
                         None => None,
                     };
-                    let retries = match keys.int("retries")? {
-                        Some((_, line)) if schedule.is_none() => {
-                            return Err(err(line, "retries is for jobs with schedule"));
-                        }
-                        Some((v, line)) => u32::try_from(v)
-                            .ok()
-                            .filter(|&n| n <= MAX_RETRIES)
-                            .ok_or(err(line, "retries: 0..10"))?,
-                        None => 0,
-                    };
+                    if let (Some((_, line)), None) = (keys.int("retries")?, &schedule) {
+                        return Err(err(line, "retries is for jobs with schedule"));
+                    }
+                    let retries = keys.number("retries")?;
                     let when = match (before, console) {
                         (Some((target, line)), false) => {
                             befores.push((m.jobs.len(), target, line));
@@ -2068,12 +1909,16 @@ impl Manifest {
                         .signals
                         .get_mut(&section.name)
                         .ok_or(err(section.line, "signals: bad-request, login-failed, breach"))?;
+                    let mut last = section.line;
                     for (key, _, _) in signals::KEYS {
                         if let Some((v, line)) = keys.int(key)? {
-                            let v = u32::try_from(v).map_err(|_| err(line, "value too large"))?;
-                            policy.set(key, v).map_err(|msg| err(line, msg))?;
+                            policy.put(key, v);
+                            if key == "soft_at" || key == "hard_at" {
+                                last = line;
+                            }
                         }
                     }
+                    policy.ordered().map_err(|msg| err(last, msg))?;
                 }
                 "server" => {
                     if m.servers.len() >= server::MAX_SERVERS {
@@ -2266,17 +2111,6 @@ impl Manifest {
     }
 }
 
-fn port(v: u64) -> Option<u16> {
-    u16::try_from(v).ok().filter(|&p| p != 0)
-}
-
-/// Предел сети: от `min` до 2^24.
-fn net_limit(v: u64, min: u32) -> Option<u32> {
-    u32::try_from(v)
-        .ok()
-        .filter(|v| (min..=1 << 24).contains(v))
-}
-
 /// Общие ключи программы и задания.
 fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
     let err = |line, msg| Error { line, msg };
@@ -2284,17 +2118,20 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         .list("command")?
         .ok_or(err(line, "command = [\"/path\", \"arg\", ...] is required"))?;
     if command.first().is_none_or(|p| !p.starts_with('/')) {
-        return Err(err(cline, "command: absolute path first"));
+        return Err(keys.bad("command", cline));
     }
     let (pname, pline) = keys
         .string("profile")?
         .ok_or(err(line, "profile is required (see profile.rs)"))?;
-    let file_locks = keys.bool("file_locks")?.unwrap_or(false);
-    let profile = Profile::named(&pname, file_locks).ok_or(err(pline, "unknown profile"))?;
+    let file_locks = keys.flag("file_locks")?;
+    let profile = Some(&pname)
+        .filter(|n| fields::PROFILES.contains(&n.as_str()))
+        .and_then(|n| Profile::named(n, file_locks))
+        .ok_or(err(pline, "unknown profile"))?;
     let mut outbound = Vec::new();
     if let Some((list, oline)) = keys.list("outbound")? {
         for r in list {
-            outbound.push(Rule::parse(&r).ok_or(err(oline, "outbound: \"dns\", \"a.b.c.d[/n]:port\", \"[2001:db8::/n]:port\", port \"*\", \"*:port\" or \"name.example:port\", in a [network.NAME] with \"@NAME\""))?);
+            outbound.push(Rule::parse(&r).ok_or(keys.bad("outbound", oline))?);
         }
     }
     let mut outbound_conns_to: Vec<(Rule, u32)> = Vec::new();
@@ -2303,7 +2140,7 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
             let (rule, n) = s
                 .rsplit_once('=')
                 .and_then(|(r, n)| Some((Rule::parse(r)?, n.parse().ok().filter(|&n| n > 0)?)))
-                .ok_or(err(l, "outbound_conns_to: \"RULE=N\" (\"127.0.0.1:3306=8\")"))?;
+                .ok_or(keys.bad("outbound_conns_to", l))?;
             if !outbound.contains(&rule) || matches!(rule, Rule::Dns | Rule::DnsAny) {
                 return Err(err(
                     l,
@@ -2324,10 +2161,7 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
             });
             // Переменные, которые задаёт ядро, переопределять нельзя.
             if !ok || e.split_once('=').is_some_and(|(k, _)| env_reserved(k)) {
-                return Err(err(
-                    eline,
-                    "env: \"NAME=value\"; PORT, TLS_*, UPSTREAM_*, WSOS_INSTANCE are set by the kernel",
-                ));
+                return Err(keys.bad("env", eline));
             }
             let var = e.split_once('=').map_or("", |(k, _)| k);
             if env
@@ -2341,10 +2175,7 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
     }
     if let Some((tz, tline)) = keys.string("timezone")? {
         if !timezone_ok(&tz) {
-            return Err(err(
-                tline,
-                "timezone: a zone name like \"Europe/Moscow\" or \"UTC\" (/usr/share/zoneinfo)",
-            ));
+            return Err(keys.bad("timezone", tline));
         }
         if env.iter().any(|x: &String| x.starts_with("TZ=")) {
             return Err(err(tline, "timezone: TZ is also set in env"));
@@ -2356,103 +2187,41 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         kernel_heap_kib: 0,
         ..Budget::DEFAULT
     };
-    if let Some((v, l)) = keys.int("memory_mib")? {
-        budget.memory_mib = u32::try_from(v)
-            .ok()
-            .filter(|&v| (16..=1 << 20).contains(&v))
-            .ok_or(err(l, "memory_mib: 16..1048576"))?;
+    for (key, slot) in [
+        ("memory_mib", &mut budget.memory_mib),
+        ("kernel_heap_kib", &mut budget.kernel_heap_kib),
+        ("threads", &mut budget.threads),
+        ("fds", &mut budget.fds),
+        ("cpu_percent", &mut budget.cpu_percent),
+        ("outbound_kib_s", &mut budget.outbound_kib_s),
+        ("response_kib_s", &mut budget.response_kib_s),
+        ("outbound_conns", &mut budget.outbound_conns),
+        ("outbound_conns_min", &mut budget.outbound_conns_min),
+        ("tmp_mib", &mut budget.tmp_mib),
+        ("data_mib", &mut budget.data_mib),
+        ("data_files", &mut budget.data_files),
+    ] {
+        if let Some((v, _)) = keys.int(key)? {
+            *slot = v;
+        }
     }
-    if let Some((v, l)) = keys.int("kernel_heap_kib")? {
-        budget.kernel_heap_kib = u32::try_from(v)
-            .ok()
-            .filter(|&v| (256..=65536).contains(&v))
-            .ok_or(err(l, "kernel_heap_kib: 256..65536"))?;
-    }
-    if let Some((v, l)) = keys.int("threads")? {
-        budget.threads = u32::try_from(v)
-            .ok()
-            .filter(|&v| (1..=256).contains(&v))
-            .ok_or(err(l, "threads: 1..256"))?;
-    }
-    if let Some((v, l)) = keys.int("fds")? {
-        budget.fds = u32::try_from(v)
-            .ok()
-            .filter(|&v| (16..=1024).contains(&v))
-            .ok_or(err(l, "fds: 16..1024"))?;
-    }
-    if let Some((v, l)) = keys.int("cpu_percent")? {
-        budget.cpu_percent = u32::try_from(v)
-            .ok()
-            .filter(|&v| (5..=MAX_CPU_PERCENT).contains(&v))
-            .ok_or(err(l, "cpu_percent: 5..1600"))?;
-    }
-    if let Some((v, l)) = keys.int("outbound_kib_s")? {
-        budget.outbound_kib_s = net_limit(v, 16).ok_or(err(l, "outbound_kib_s: 16..16777216"))?;
-    }
-    if let Some((v, l)) = keys.int("response_kib_s")? {
-        budget.response_kib_s = net_limit(v, 16).ok_or(err(l, "response_kib_s: 16..16777216"))?;
-    }
-    if let Some((v, l)) = keys.int("outbound_conns")? {
-        budget.outbound_conns = net_limit(v, 1).ok_or(err(l, "outbound_conns: 1..16777216"))?;
-    }
-    if let Some((v, l)) = keys.int("outbound_conns_min")? {
-        budget.outbound_conns_min =
-            net_limit(v, 1).ok_or(err(l, "outbound_conns_min: 1..16777216"))?;
-    }
-    if let Some((v, l)) = keys.int("tmp_mib")? {
-        budget.tmp_mib = u32::try_from(v)
-            .ok()
-            .filter(|&v| (1..=65536).contains(&v))
-            .ok_or(err(l, "tmp_mib: 1..65536"))?;
-    }
-    if let Some((v, l)) = keys.int("data_mib")? {
-        budget.data_mib = u32::try_from(v)
-            .ok()
-            .filter(|&v| (1..=65536).contains(&v))
-            .ok_or(err(l, "data_mib: 1..65536"))?;
-    }
-    if let Some((v, l)) = keys.int("data_files")? {
-        budget.data_files = u32::try_from(v)
-            .ok()
-            .filter(|&v| (16..=1_000_000).contains(&v))
-            .ok_or(err(l, "data_files: 16..1000000"))?;
-    }
-    let files = keys.bool("files")?.unwrap_or(false);
+    let files = keys.flag("files")?;
+    let db = keys.flag("db")?;
     let no_files = "files_mib, files_count: only with files = true";
-    if let Some((v, l)) = keys.int("files_mib")? {
-        budget.files_mib = u32::try_from(v)
-            .ok()
-            .filter(|&v| (1..=16_777_216).contains(&v))
-            .ok_or(err(l, "files_mib: 1..16777216"))?;
-        if !files {
-            return Err(err(l, no_files));
-        }
-    }
-    if let Some((v, l)) = keys.int("files_count")? {
-        budget.files_count = u32::try_from(v)
-            .ok()
-            .filter(|&v| (16..=1_000_000).contains(&v))
-            .ok_or(err(l, "files_count: 16..1000000"))?;
-        if !files {
-            return Err(err(l, no_files));
-        }
-    }
-    let db = keys.bool("db")?.unwrap_or(false);
-    if let Some((v, l)) = keys.int("db_mib")? {
-        budget.db_mib = u32::try_from(v)
-            .ok()
-            .filter(|&v| (1..=16_777_216).contains(&v))
-            .ok_or(err(l, "db_mib: 1..16777216"))?;
-        if !db {
-            return Err(err(l, "db_mib: only with db = true"));
+    for (key, slot, on, off) in [
+        ("files_mib", &mut budget.files_mib, files, no_files),
+        ("files_count", &mut budget.files_count, files, no_files),
+        ("db_mib", &mut budget.db_mib, db, "db_mib: only with db = true"),
+    ] {
+        if let Some((v, l)) = keys.int(key)? {
+            if !on {
+                return Err(err(l, off));
+            }
+            *slot = v;
         }
     }
     let mut secrets = Vec::new();
     if let Some((list, sline)) = keys.list("secrets")? {
-        let msg = "secrets: 1..32 names (a-z, 0-9, '_', '-', '.', not starting with '.', up to 64)";
-        if list.is_empty() || list.len() > MAX_SECRETS {
-            return Err(err(sline, msg));
-        }
         for s in list {
             let ok = !s.is_empty()
                 && s.len() <= 64
@@ -2461,7 +2230,7 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
                     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
                 });
             if !ok || secrets.contains(&s) {
-                return Err(err(sline, msg));
+                return Err(keys.bad("secrets", sline));
             }
             secrets.push(s);
         }
@@ -2476,10 +2245,7 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
                     && secrets.iter().any(|s| s == v)
             });
             let Some((var, name)) = pair else {
-                return Err(err(
-                    sline,
-                    "secret_env: \"VARIABLE=secret\" with a secret from secrets",
-                ));
+                return Err(keys.bad("secret_env", sline));
             };
             // Как у `env`: переменные ядра секретом не подменить (аудит
             // 2026-12-14, п. 3.4).
@@ -2501,9 +2267,6 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
     }
     let mut after = Vec::new();
     if let Some((list, aline)) = keys.list("after")? {
-        if list.is_empty() || list.len() > MAX_AFTER {
-            return Err(err(aline, "after: 1..8 program names"));
-        }
         for a in list {
             if a == name || after.contains(&a) {
                 return Err(err(aline, "after: other programs, each once"));
@@ -2513,12 +2276,12 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
     }
     let data = match keys.string("data")? {
         Some((d, dline)) if !toml::is_name(&d) || d == name => {
-            return Err(err(dline, "data: the name of another program"));
+            return Err(keys.bad("data", dline));
         }
         Some((d, _)) => Some(d),
         None => None,
     };
-    let data_read_only = keys.bool("data_read_only")?.unwrap_or(false);
+    let data_read_only = keys.flag("data_read_only")?;
     if data_read_only && data.is_none() {
         return Err(err(
             line,
@@ -2526,10 +2289,7 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         ));
     }
     let code = match keys.list("code")? {
-        Some((list, l)) => release_paths(list).ok_or(err(
-            l,
-            "code: 1..16 paths of the release (\"/app/shop\"), each once, not in /data, /tmp, /proc, /sys, /dev, /run",
-        ))?,
+        Some((list, l)) => release_paths(list).ok_or(keys.bad("code", l))?,
         None => Vec::new(),
     };
     let writable = match keys.list("writable")? {
@@ -2538,14 +2298,11 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
                 // Вложенные: вторая копия закрывала бы часть первой.
                 w.iter().all(|a| w.iter().all(|b| a == b || !under(a, b)))
             })
-            .ok_or(err(
-                l,
-                "writable: 1..16 directories of the release (\"/app/shop/cache\"), not nested, not in /data, /tmp, /proc, /sys, /dev, /run",
-            ))?,
+            .ok_or(keys.bad("writable", l))?,
         None => Vec::new(),
     };
-    let machine_stats = keys.bool("machine_stats")?.unwrap_or(false);
-    let noexec = keys.bool("noexec")?.unwrap_or(false);
+    let machine_stats = keys.flag("machine_stats")?;
+    let noexec = keys.flag("noexec")?;
     if noexec
         && command
             .first()
@@ -2598,79 +2355,138 @@ fn release_paths(list: Vec<String>) -> Option<Vec<String>> {
                 .any(|top| under(p, top))
     };
     let unique = list.iter().enumerate().all(|(i, p)| !list[..i].contains(p));
-    (!list.is_empty() && list.len() <= MAX_CODE_PATHS && unique && list.iter().all(ok))
-        .then_some(list)
+    (unique && list.iter().all(ok)).then_some(list)
 }
 
-/// Ключи секции: каждый берётся по имени, неизвестный — ошибка.
+/// Ключи секции: каждый берётся по имени, неизвестный — ошибка. Тип, границы
+/// и значение по умолчанию — из таблицы [`fields`].
 pub(crate) struct Keys<'a> {
+    kind: &'a str,
     entries: &'a [Entry],
     used: Vec<bool>,
 }
 
-impl Keys<'_> {
-    fn take(&mut self, key: &str) -> Option<&Entry> {
+/// Разбор читает ключ не так, как он описан в таблице: ошибка сборки, её
+/// показывает любой тест такой секции.
+const UNLISTED: &str = "internal error: the key is not in the table of fields (fields.rs)";
+
+impl<'a> Keys<'a> {
+    pub(crate) fn new(section: &'a toml::Section) -> Self {
+        Self {
+            kind: &section.kind,
+            entries: &section.entries,
+            used: alloc::vec![false; section.entries.len()],
+        }
+    }
+
+    fn field(&self, key: &str) -> Result<&'static Field, Error> {
+        fields::find(self.kind, key).ok_or(Error { line: 0, msg: UNLISTED })
+    }
+
+    /// Что ожидается в ключе: текст ошибки.
+    pub(crate) fn expect(&self, key: &str) -> &'static str {
+        fields::find(self.kind, key).map_or(UNLISTED, |f| f.expect)
+    }
+
+    /// Ошибка: значение ключа в строке `line` не то.
+    pub(crate) fn bad(&self, key: &str, line: usize) -> Error {
+        Error { line, msg: self.expect(key) }
+    }
+
+    fn take(&mut self, key: &str) -> Option<&'a Entry> {
         let i = self.entries.iter().position(|e| e.key == key)?;
         self.used[i] = true;
         Some(&self.entries[i])
     }
 
-    pub(crate) fn int(&mut self, key: &str) -> Result<Option<(u64, usize)>, Error> {
-        match self.take(key) {
-            None => Ok(None),
-            Some(Entry {
-                value: Value::Int(v),
-                line,
-                ..
-            }) => Ok(Some((*v, *line))),
-            Some(e) => Err(Error {
-                line: e.line,
-                msg: "expected an integer",
-            }),
+    /// Целое в границах таблицы.
+    pub(crate) fn int(&mut self, key: &str) -> Result<Option<(u32, usize)>, Error> {
+        let field = self.field(key)?;
+        let Kind::Int { min, max } = field.kind else {
+            return Err(Error { line: 0, msg: UNLISTED });
+        };
+        let Some(e) = self.take(key) else { return Ok(None) };
+        let Value::Int(v) = e.value else {
+            return Err(Error { line: e.line, msg: "expected an integer" });
+        };
+        match u32::try_from(v) {
+            Ok(v) if (min..=max).contains(&v) => Ok(Some((v, e.line))),
+            _ => Err(Error { line: e.line, msg: field.expect }),
+        }
+    }
+
+    /// Целое, а без ключа — значение таблицы.
+    pub(crate) fn number(&mut self, key: &str) -> Result<u32, Error> {
+        match (self.int(key)?, self.field(key)?.default) {
+            (Some((v, _)), _) => Ok(v),
+            (None, Without::Int(v)) => Ok(v),
+            _ => Err(Error { line: 0, msg: UNLISTED }),
         }
     }
 
     pub(crate) fn bool(&mut self, key: &str) -> Result<Option<bool>, Error> {
+        if self.field(key)?.kind != Kind::Bool {
+            return Err(Error { line: 0, msg: UNLISTED });
+        }
         match self.take(key) {
             None => Ok(None),
-            Some(Entry {
-                value: Value::Bool(v),
-                ..
-            }) => Ok(Some(*v)),
-            Some(e) => Err(Error {
-                line: e.line,
-                msg: "expected true or false",
-            }),
+            Some(Entry { value: Value::Bool(v), .. }) => Ok(Some(*v)),
+            Some(e) => Err(Error { line: e.line, msg: "expected true or false" }),
+        }
+    }
+
+    /// Да или нет, а без ключа — значение таблицы.
+    pub(crate) fn flag(&mut self, key: &str) -> Result<bool, Error> {
+        match (self.bool(key)?, self.field(key)?.default) {
+            (Some(v), _) => Ok(v),
+            (None, Without::Bool(v)) => Ok(v),
+            _ => Err(Error { line: 0, msg: UNLISTED }),
+        }
+    }
+
+    fn text(&mut self, key: &str) -> Result<Option<(&'a str, usize)>, Error> {
+        match self.take(key) {
+            None => Ok(None),
+            Some(Entry { value: Value::Str(v), line, .. }) => Ok(Some((v, *line))),
+            Some(e) => Err(Error { line: e.line, msg: "expected a string" }),
+        }
+    }
+
+    /// Одно из слов таблицы.
+    pub(crate) fn choice(&mut self, key: &str) -> Result<Option<(&'static str, usize)>, Error> {
+        let field = self.field(key)?;
+        let Kind::Choice(words) = field.kind else {
+            return Err(Error { line: 0, msg: UNLISTED });
+        };
+        let Some((v, line)) = self.text(key)? else { return Ok(None) };
+        match words.iter().find(|w| **w == v) {
+            Some(word) => Ok(Some((word, line))),
+            None => Err(Error { line, msg: field.expect }),
         }
     }
 
     pub(crate) fn string(&mut self, key: &str) -> Result<Option<(String, usize)>, Error> {
-        match self.take(key) {
-            None => Ok(None),
-            Some(Entry {
-                value: Value::Str(v),
-                line,
-                ..
-            }) => Ok(Some((v.clone(), *line))),
-            Some(e) => Err(Error {
-                line: e.line,
-                msg: "expected a string",
-            }),
+        if !matches!(self.field(key)?.kind, Kind::Text(_)) {
+            return Err(Error { line: 0, msg: UNLISTED });
         }
+        Ok(self.text(key)?.map(|(v, line)| (v.into(), line)))
     }
 
+    /// Список строк; сколько их, проверено.
     pub(crate) fn list(&mut self, key: &str) -> Result<Option<(Vec<String>, usize)>, Error> {
+        let field = self.field(key)?;
+        let Kind::List { min, max, .. } = field.kind else {
+            return Err(Error { line: 0, msg: UNLISTED });
+        };
         match self.take(key) {
             None => Ok(None),
-            Some(Entry {
-                value: Value::List(v),
-                line,
-                ..
-            }) => Ok(Some((v.clone(), *line))),
-            Some(e) => Err(Error {
-                line: e.line,
-                msg: "expected a list of strings",
-            }),
+            Some(Entry { value: Value::List(v), line, .. }) => {
+                if !(min..=max).contains(&v.len()) {
+                    return Err(Error { line: *line, msg: field.expect });
+                }
+                Ok(Some((v.clone(), *line)))
+            }
+            Some(e) => Err(Error { line: e.line, msg: "expected a list of strings" }),
         }
     }
 

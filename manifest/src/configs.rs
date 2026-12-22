@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 /// Наибольший размер файла, байт.
 pub const MAX_FILE: usize = 64 * 1024;
 /// Файлов у программы.
-pub const MAX_PATHS: usize = 16;
+pub const MAX_PATHS: usize = crate::fields::most("program", "config");
 /// Записей на машине и текста в них, байт.
 pub const MAX_ENTRIES: usize = 64;
 pub const MAX_TOTAL: usize = 512 * 1024;

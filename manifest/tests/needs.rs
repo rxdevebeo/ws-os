@@ -1,7 +1,13 @@
 use wsos_manifest::needs::{self, Needs, Version, of_with};
 
 const V13: Version = Version { major: 1, minor: 3 };
-const SINCE: &[(&str, &str, u32)] = &[("", "ssh_port", 1), ("program", "http2", 3)];
+fn since(section: &str, key: &str) -> u32 {
+    match (section, key) {
+        ("", "ssh_port") => 1,
+        ("program", "http2") => 3,
+        _ => 0,
+    }
+}
 
 fn v(text: &str) -> Version {
     Version::parse(text).unwrap()
@@ -9,7 +15,7 @@ fn v(text: &str) -> Version {
 
 #[test]
 fn version_comes_from_keys() {
-    let of = |text| of_with(text, V13, SINCE).unwrap();
+    let of = |text| of_with(text, V13, since).unwrap();
     assert_eq!((of("volume = true\n").os, of("").why), (v("1.0"), None));
     let n = of("ssh_port = 2222\n[program.a]\nhttp2 = true\n[program.b]\nhttp2 = true\n");
     assert_eq!((n.os, n.why.as_deref()), (v("1.3"), Some("program.http2")));
@@ -19,16 +25,16 @@ fn version_comes_from_keys() {
 
 #[test]
 fn wsos_only_raises() {
-    let n = of_with("wsos = \"1.7\"\nssh_port = 1\n", V13, SINCE).unwrap();
+    let n = of_with("wsos = \"1.7\"\nssh_port = 1\n", V13, since).unwrap();
     assert_eq!((n.os, n.why.as_deref()), (v("1.7"), Some("wsos")));
-    assert_eq!(of_with("ssh_port = 1\nwsos = \"1.0\"\n", V13, SINCE).unwrap_err().line, 2);
-    let same = of_with("wsos = \"1.1\"\nssh_port = 1\n", V13, SINCE).unwrap();
+    assert_eq!(of_with("ssh_port = 1\nwsos = \"1.0\"\n", V13, since).unwrap_err().line, 2);
+    let same = of_with("wsos = \"1.1\"\nssh_port = 1\n", V13, since).unwrap();
     assert_eq!(same.why.as_deref(), Some("ssh_port"));
 }
 
 #[test]
 fn refuses_other_systems() {
-    let need = |os: &str| Needs { os: v(os), ..of_with("", V13, SINCE).unwrap() };
+    let need = |os: &str| Needs { os: v(os), ..of_with("", V13, since).unwrap() };
     assert_eq!(need("1.0").refusal(V13), None);
     assert_eq!(need("1.3").refusal(V13), None);
     assert!(need("1.4").refusal(V13).unwrap().contains("needs WS-OS 1.4"));
@@ -41,7 +47,7 @@ fn refuses_other_systems() {
 
 #[test]
 fn section_text() {
-    let n = of_with("[program.a]\nhttp2 = true\n", V13, SINCE).unwrap();
+    let n = of_with("[program.a]\nhttp2 = true\n", V13, since).unwrap();
     assert_eq!(Needs::parse(n.text().as_bytes()), Some(n.clone()));
     let later = format!("{}later 5 words\n", n.text());
     assert_eq!(Needs::parse(later.as_bytes()), Some(n.clone()));
@@ -61,7 +67,7 @@ fn section_text() {
 /// Каждая строка списка — настоящий ключ не новее этой сборки.
 #[test]
 fn list_is_not_ahead_of_the_version() {
-    for (kind, key, minor) in needs::SINCE {
-        assert!(*minor <= Version::ours().minor, "{kind}.{key}");
+    for f in wsos_manifest::fields::FIELDS {
+        assert!(f.since <= Version::ours().minor, "{:?}.{}", f.sections, f.key);
     }
 }

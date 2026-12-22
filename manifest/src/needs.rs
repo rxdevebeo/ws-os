@@ -13,12 +13,12 @@
 //! `epoch` — эпоха безопасности ядра, которое несёт выпуск
 //! ([`contracts::EPOCH`]); без ядра строки нет.
 //!
-//! Наименьшая версия — по ключам манифеста ([`SINCE`]); ключ `wsos = "X.Y"`
+//! Наименьшая версия — по ключам манифеста ([`fields::Field::since`]); ключ `wsos = "X.Y"`
 //! её только поднимает. Контейнер без раздела (`tools/bundle.py`) сверяется
 //! по самому манифесту.
 
 use crate::toml::{self, Error, Value};
-use crate::{Manifest, contracts};
+use crate::{Manifest, contracts, fields};
 use alloc::format;
 use alloc::string::{String, ToString};
 use core::fmt;
@@ -58,11 +58,6 @@ impl fmt::Display for Version {
     }
 }
 
-/// Ключи, которых не было в первой версии этого MAJOR: вид секции (у ключей
-/// верхнего уровня пустой), ключ и MINOR, с которым он появился. Новый ключ
-/// манифеста — новая строка здесь; с новым MAJOR список начинается заново.
-pub const SINCE: &[(&str, &str, u32)] = &[];
-
 /// Нужды выпуска.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Needs {
@@ -80,11 +75,14 @@ const OURS: [u32; 3] = [contracts::RELEASE, contracts::MANIFEST, contracts::PROF
 
 /// Нужды манифеста этой сборки.
 pub fn of(text: &str) -> Result<Needs, Error> {
-    of_with(text, Version::ours(), SINCE)
+    of_with(text, Version::ours(), |section, key| {
+        fields::find(section, key).map_or(0, |f| f.since)
+    })
 }
 
-/// То же с версией `ours` и списком `since`: для тестов.
-pub fn of_with(text: &str, ours: Version, since: &[(&str, &str, u32)]) -> Result<Needs, Error> {
+/// То же с версией `ours` и MINOR появления ключа `since(вид секции, ключ)`:
+/// для тестов.
+pub fn of_with(text: &str, ours: Version, since: impl Fn(&str, &str) -> u32) -> Result<Needs, Error> {
     let mut os = Version { major: ours.major, minor: 0 };
     let mut why = None;
     let mut asked = None;
@@ -93,10 +91,8 @@ pub fn of_with(text: &str, ours: Version, since: &[(&str, &str, u32)]) -> Result
             if s.kind.is_empty() && e.key == "wsos" {
                 asked = asked_for(&e.value).map(|v| (v, e.line));
             }
-            let new = since.iter().find(|(kind, key, _)| *kind == s.kind && *key == e.key);
-            if let Some(&(_, _, minor)) = new
-                && minor > os.minor
-            {
+            let minor = since(&s.kind, &e.key);
+            if minor > os.minor {
                 os.minor = minor;
                 why = Some(if s.kind.is_empty() {
                     e.key.clone()

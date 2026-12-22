@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 pub const MAX_SERVERS: usize = 32;
 pub const MAX_LOCATIONS: usize = 64;
 /// Заголовков `add_header` у одного блока.
-pub const MAX_HEADERS: usize = 16;
+pub const MAX_HEADERS: usize = crate::fields::most("server", "add_header");
 /// Длина пути `location`.
 pub const MAX_PATH: usize = 256;
 
@@ -640,7 +640,7 @@ pub(crate) fn directives(keys: &mut Keys) -> Result<(Directives, Pending), Error
         if proxy.is_some() {
             return Err(err(line, "return and proxy_pass exclude each other"));
         }
-        let r = parse_return(&v).ok_or(err(line, "return: \"CODE\" (2xx, 4xx, 5xx) or \"301|302|303|307|308 URL\" with $scheme, $host, $request_uri"))?;
+        let r = parse_return(&v).ok_or(keys.bad("return", line))?;
         d.action = Some(Action::Return(r));
     }
     if proxy.is_some() {
@@ -651,58 +651,28 @@ pub(crate) fn directives(keys: &mut Keys) -> Result<(Directives, Pending), Error
         proxy = program;
     }
     if let Some((v, line)) = keys.string("expires")? {
-        d.expires = Some(Expires::parse(&v).ok_or(err(
-            line,
-            "expires: \"epoch\", \"max\" or 1s..365d (\"10m\", \"1h\", \"30d\")",
-        ))?);
+        d.expires = Some(Expires::parse(&v).ok_or(keys.bad("expires", line))?);
     }
-    let allow = nets(
-        keys,
-        "allow",
-        "allow: 1..64 networks \"a.b.c.d/n\" or \"2001:db8::/n\"",
-    )?;
-    let deny = nets(
-        keys,
-        "deny",
-        "deny: 1..64 networks \"a.b.c.d/n\" or \"2001:db8::/n\"",
-    )?;
+    let allow = nets(keys, "allow")?;
+    let deny = nets(keys, "deny")?;
     if !allow.is_empty() || !deny.is_empty() {
         d.access = Some(Access { allow, deny });
     }
     if let Some((v, line)) = keys.string("limit_req")? {
-        d.limit_req = Some(parse_limit_req(&v).ok_or(err(
-            line,
-            "limit_req: \"rate=Nr/s|Nr/m [burst=N] [nodelay]\"",
-        ))?);
+        d.limit_req = Some(parse_limit_req(&v).ok_or(keys.bad("limit_req", line))?);
     }
-    if let Some((v, line)) = keys.int("limit_conn")? {
-        d.limit_conn = Some(
-            u32::try_from(v)
-                .ok()
-                .filter(|n| (1..=64).contains(n))
-                .ok_or(err(line, "limit_conn: 1..64"))?,
-        );
-    }
+    d.limit_conn = keys.int("limit_conn")?.map(|(v, _)| v);
     if let Some((v, line)) = keys.string("client_max_body_size")? {
-        d.client_max_body_size = Some(parse_size(&v).ok_or(err(
-            line,
-            "client_max_body_size: \"0\" (no limit), \"N\", \"Nk\", \"Nm\" or \"Ng\" up to 1024g",
-        ))?);
+        d.client_max_body_size = Some(parse_size(&v).ok_or(keys.bad("client_max_body_size", line))?);
     }
     if let Some((v, line)) = keys.string("proxy_read_timeout")? {
         let ms = parse_time_ms(&v).filter(|ms| (100..=600_000).contains(ms));
-        d.proxy_read_timeout_ms = Some(ms.ok_or(err(
-            line,
-            "proxy_read_timeout: 100ms..600s (\"500ms\", \"30s\", \"2m\")",
-        ))? as u32);
+        d.proxy_read_timeout_ms = Some(ms.ok_or(keys.bad("proxy_read_timeout", line))? as u32);
     }
     d.proxy_cache = keys.bool("proxy_cache")?;
     d.security_headers = keys.bool("security_headers")?;
     if let Some((list, line)) = keys.list("add_header")? {
-        let msg = "add_header: 1..16 \"Name: value\" (not Connection, Content-Length, Transfer-Encoding, Host, Location or other hop-by-hop)";
-        if list.is_empty() || list.len() > MAX_HEADERS {
-            return Err(err(line, msg));
-        }
+        let msg = keys.expect("add_header");
         let mut headers: Vec<Header> = Vec::new();
         for h in list {
             let h = parse_header(&h).ok_or(err(line, msg))?;
@@ -725,10 +695,7 @@ pub(crate) fn server(
     let err = |line, msg| Error { line, msg };
     let mut names: Vec<Name> = Vec::new();
     if let Some((list, nline)) = keys.list("server_name")? {
-        let msg = "server_name: 1..64 names \"example.com\" or \"*.example.com\" (lowercase)";
-        if list.is_empty() {
-            return Err(err(nline, msg));
-        }
+        let msg = keys.expect("server_name");
         for n in list {
             let n = Name::parse(&n).ok_or(err(nline, msg))?;
             if names.contains(&n) {
@@ -737,26 +704,22 @@ pub(crate) fn server(
             names.push(n);
         }
     }
-    let default = keys.bool("default_server")?.unwrap_or(false);
+    let default = keys.flag("default_server")?;
     if names.is_empty() && !default {
         return Err(err(
             line,
             "server_name is required (or default_server = true)",
         ));
     }
-    let certificate = match keys.string("ssl_certificate")? {
-        None => None,
-        Some((v, l)) => Some((
-            match v.as_str() {
-                "file" => Certificate::File,
-                "acme" => Certificate::Acme,
-                "off" => Certificate::Off,
-                _ => return Err(err(l, "ssl_certificate: \"file\", \"acme\" or \"off\"")),
-            },
-            l,
-        )),
-    };
-    let ssl_redirect = keys.bool("ssl_redirect")?.unwrap_or(false);
+    let certificate = keys.choice("ssl_certificate")?.map(|(v, line)| {
+        let from = match v {
+            "acme" => Certificate::Acme,
+            "off" => Certificate::Off,
+            _ => Certificate::File,
+        };
+        (from, line)
+    });
+    let ssl_redirect = keys.flag("ssl_redirect")?;
     let (directives, proxy) = directives(keys)?;
     if matches!(&directives.action, Some(Action::Files(f)) if f.strip != 0) {
         return Err(err(line, "alias belongs to a location: server has root"));
@@ -785,7 +748,7 @@ pub(crate) fn location(
         .string("server")?
         .ok_or(err(line, "server = \"name\" is required"))?;
     let (p, pline) = keys.string("path")?.ok_or(err(line, "path is required"))?;
-    let path = parse_path(&p).ok_or(err(pline, "path: \"/prefix\", \"= /exact\" or \"^~ /prefix\" without ?, #, . and .. segments, up to 256"))?;
+    let path = parse_path(&p).ok_or(keys.bad("path", pline))?;
     let (mut directives, proxy) = directives(keys)?;
     if let Some(Action::Files(f)) = &mut directives.action
         && f.strip != 0

@@ -37,6 +37,7 @@ mod native;
 mod openssh;
 mod qmp;
 mod report;
+mod schema;
 mod tested;
 mod top;
 #[cfg(windows)]
@@ -56,6 +57,10 @@ wsos — the WS-OS developer command
   wsos check MANIFEST
       parse the manifest with the same code as the kernel; errors carry the
       line number
+  wsos schema [SECTION] [--json | --json-schema]
+      every key of the manifest: type, bounds, default, meaning. SECTION: top,
+      program, job, server, location, network, signal. --json: the same as
+      data, for tools; --json-schema: for editors that check TOML
   wsos sign FILE [--key KEY] [--namespace NS]
       sign FILE into FILE.sig, like ssh-keygen -Y sign -n wsos-release.
       Key: --key, else WSOS_RELEASE_KEY, else .wsos/keys/release_ed25519,
@@ -289,6 +294,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
     match cmd.as_str() {
         "keys" => keys(&Args::parse(rest, &["dir"])?),
         "check" => check(Args::parse(rest, &[])?.one("manifest file")?),
+        "schema" => schema_cmd(&Args::parse_with(rest, &[], &["json", "json-schema"])?),
         "sign" => sign(&Args::parse(rest, &["key", "namespace"])?),
         "verify" => verify(&Args::parse(rest, &["pub", "sig", "namespace"])?),
         "bundle" => bundle_cmd(&Args::parse_with(
@@ -505,6 +511,17 @@ fn check(path: &str) -> Result<(), Failure> {
             "WARNING: {}: profile = \"unrestricted\" turns off the syscall filter, outbound rules and port limits",
             p.name
         );
+    }
+    Ok(())
+}
+
+fn schema_cmd(a: &Args) -> Result<(), Failure> {
+    match (a.positional.as_slice(), a.on("json"), a.on("json-schema")) {
+        ([], true, false) => say_raw!("{}", schema::json()),
+        ([], false, true) => say_raw!("{}", schema::json_schema()),
+        ([], false, false) => say!("{}", schema::text(None)?),
+        ([section], false, false) => say!("{}", schema::text(Some(section))?),
+        _ => return Err(usage("schema: a section, --json or --json-schema")),
     }
     Ok(())
 }

@@ -21,13 +21,19 @@ pub struct Json {
 impl Json {
     /// Объект ответа: открыт, первым полем — номер формата [`SCHEMA`].
     pub fn answer() -> Json {
-        let mut j = Json::default();
-        j.open('{');
+        let mut j = Json::object();
         j.key("schema").num(SCHEMA);
         j
     }
 
-    /// Закрывает объект [`Json::answer`]; документ — одной строкой.
+    /// Объект без номера формата: формат документа задан не нами.
+    pub fn object() -> Json {
+        let mut j = Json::default();
+        j.open('{');
+        j
+    }
+
+    /// Закрывает объект [`Json::answer`] или [`Json::object`]; документ — одной строкой.
     pub fn end(mut self) -> String {
         self.close('}');
         self.out.push('\n');

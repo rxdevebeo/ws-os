@@ -45,10 +45,9 @@ pub fn init(m: &wsos_manifest::Manifest) -> bool {
         None => (manifest.clone(), Vec::new()),
     };
     let before = STATE.lock().as_ref().map_or_else(Vec::new, |st| st.changes.clone());
-    let mut carried = false;
-    for c in before {
-        carried |= signals::apply(&mut policies, &mut changes, c).is_ok();
-    }
+    let made = before.len();
+    let refused = signals::apply_all(&mut policies, &mut changes, before);
+    let carried = refused.len() < made;
     if policies != Policies::default() {
         log!("signals", "thresholds: {}", one_line(&policies));
     }

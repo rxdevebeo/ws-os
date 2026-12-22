@@ -81,12 +81,17 @@ fails to reach confirmation, the machine returns to the previous one by itself.
 | --- | --- |
 | Version, commit, contracts and security epoch of the kernel | `ssh HOST version` |
 | The version that a manifest needs | `tools/wsos check wsos.toml` |
+| Every key a manifest may have, with bounds and defaults | `tools/wsos schema` |
 
 `tools/wsos deploy` writes into the release the lowest version of WS-OS that
 knows every key of the manifest. A machine with an older kernel refuses the
 release before storing it and names the key: update the kernel first, then
 deploy. If your program relies on a fix that the manifest does not show, raise
 the version yourself with `wsos = "1.4"` at the top of the manifest.
+
+`tools/wsos schema --json-schema > wsos.schema.json` writes a JSON Schema: an
+editor that checks TOML against one then completes the keys and marks mistakes.
+Rules that tie keys together are checked by `tools/wsos check` only.
 
 The security epoch grows with a fix that must not be undone. After a kernel is
 confirmed, the data volume remembers its epoch: a release or a rollback with a

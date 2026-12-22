@@ -16,6 +16,7 @@
 //! hard_ttl_s = 3600     # срок жёсткого, с (1..86400)
 //! ```
 
+use crate::fields::{self, range};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -24,11 +25,11 @@ pub const NAMES: [&str; 3] = ["bad-request", "login-failed", "breach"];
 
 /// Ключи порогов: имя, наименьшее и наибольшее значение.
 pub const KEYS: [(&str, u32, u32); 5] = [
-    ("window_s", 10, 86_400),
-    ("soft_at", 0, 10_000),
-    ("hard_at", 0, 10_000),
-    ("soft_ttl_s", 1, 86_400),
-    ("hard_ttl_s", 1, 86_400),
+    range("signal", "window_s"),
+    range("signal", "soft_at"),
+    range("signal", "hard_at"),
+    range("signal", "soft_ttl_s"),
+    range("signal", "hard_ttl_s"),
 ];
 
 /// Пороги сигнала.
@@ -87,6 +88,22 @@ impl Policy {
         p.slot(key).map(|v| *v)
     }
 
+    /// Мягкое решение — раньше жёсткого, если есть оба.
+    pub(crate) fn ordered(&self) -> Result<(), &'static str> {
+        if self.soft_at != 0 && self.hard_at != 0 && self.hard_at <= self.soft_at {
+            return Err("hard_at must be above soft_at (or 0)");
+        }
+        Ok(())
+    }
+
+    /// Ставит значение без проверок: пределы проверил разбор манифеста, а
+    /// порядок ([`Policy::ordered`]) — когда прочитаны все ключи секции.
+    pub(crate) fn put(&mut self, key: &str, value: u32) {
+        if let Some(slot) = self.slot(key) {
+            *slot = value;
+        }
+    }
+
     /// Ставит значение ключа с проверкой пределов и порядка порогов.
     pub fn set(&mut self, key: &str, value: u32) -> Result<(), &'static str> {
         let &(_, lo, hi) = KEYS
@@ -94,17 +111,11 @@ impl Policy {
             .find(|k| k.0 == key)
             .ok_or("keys: window_s, soft_at, hard_at, soft_ttl_s, hard_ttl_s")?;
         if !(lo..=hi).contains(&value) {
-            return Err(match key {
-                "window_s" => "window_s: 10..86400",
-                "soft_at" | "hard_at" => "soft_at, hard_at: 0 (off)..10000",
-                _ => "soft_ttl_s, hard_ttl_s: 1..86400",
-            });
+            return Err(fields::find("signal", key).map_or("value out of range", |f| f.expect));
         }
         let mut next = *self;
-        *next.slot(key).expect("checked key") = value;
-        if next.soft_at != 0 && next.hard_at != 0 && next.hard_at <= next.soft_at {
-            return Err("hard_at must be above soft_at (or 0)");
-        }
+        next.put(key, value);
+        next.ordered()?;
         *self = next;
         Ok(())
     }
@@ -192,6 +203,29 @@ pub fn apply(p: &mut Policies, changes: &mut Vec<Change>, c: Change) -> Result<(
     Ok(())
 }
 
+/// Применяет изменения в том порядке, в котором каждое принимается: новый
+/// `soft_at` может быть выше прежнего `hard_at`, пока не изменён и он.
+/// Возвращает непринятые с причиной.
+pub fn apply_all(
+    p: &mut Policies,
+    changes: &mut Vec<Change>,
+    mut new: Vec<Change>,
+) -> Vec<(Change, &'static str)> {
+    loop {
+        let mut refused = Vec::new();
+        let before = new.len();
+        for c in new {
+            if let Err(why) = apply(p, changes, c.clone()) {
+                refused.push((c, why));
+            }
+        }
+        if refused.is_empty() || refused.len() == before {
+            return refused;
+        }
+        new = refused.into_iter().map(|(c, _)| c).collect();
+    }
+}
+
 /// Применяет файл изменений к порогам манифеста `manifest`. Новая метка
 /// `reset` отбрасывает всё; изменение, значение манифеста под которым с тех
 /// пор поменял образ, пропускается. Возвращает пороги, применённые
@@ -204,6 +238,7 @@ pub fn replay(
     let mut p = manifest.clone();
     let mut changes = Vec::new();
     let mut skipped = Vec::new();
+    let mut accepted = Vec::new();
     let lines = || {
         text.lines()
             .map(str::trim)
@@ -249,9 +284,10 @@ pub fn replay(
             ));
             continue;
         }
-        if let Err(e) = apply(&mut p, &mut changes, c) {
-            skipped.push((line.to_string(), e));
-        }
+        accepted.push(c);
+    }
+    for (c, why) in apply_all(&mut p, &mut changes, accepted) {
+        skipped.push((c.to_string(), why));
     }
     (p, changes, skipped)
 }
