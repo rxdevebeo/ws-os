@@ -17,8 +17,10 @@
 //! gateway_deadline_ms = 10000       # срок ответа программы: X-WSOS-Deadline,
 //!                                   # затем 504 и обрыв; по умолчанию 30000,
 //!                                   # 0 — без срока
+//! ssh_port = 22                     # порт консоли SSH; меняется только выпуском с
+//!                                   # перезагрузкой, новый порт проверяется входом
 //! ssh_allow = ["203.0.113.0/24"]    # белые списки портов ядра (этап 5):
-//! http_allow = ["10.0.0.0/8"]       # SSH (22) и сервер ядра (8080)
+//! http_allow = ["10.0.0.0/8"]       # SSH и сервер ядра (8080)
 //! ssh_keys = ["metadata", "disk"]   # ключи входа SSH при первой загрузке, если
 //!                                   # их нет в образе: от облака, с диска
 //! trusted_proxies = ["10.0.0.0/16"] # балансировщик: PROXY и X-Forwarded-For
@@ -247,7 +249,9 @@ pub struct Manifest {
     /// Бюджет кэша ответов входной точки, МиБ; `None` — по умолчанию ядра.
     pub cache_mib: Option<u32>,
     pub gateway: GatewayLimits,
-    /// Белые списки портов ядра: SSH (22) и сервер ядра (8080); пустой — все.
+    /// Порт консоли SSH.
+    pub ssh_port: u16,
+    /// Белые списки портов ядра: SSH и сервер ядра (8080); пустой — все.
     pub ssh_allow: Vec<Cidr>,
     /// Откуда взять ключи входа SSH при первой загрузке, если их нет в образе
     /// ([`firstboot`]); пусто — ниоткуда.
@@ -1377,6 +1381,8 @@ pub const GATEWAY_RANGES: [(&str, u32, u32); 6] = [
     ("gateway_deadline_ms", 0, 600_000),
 ];
 
+/// Порт консоли SSH без ключа `ssh_port`.
+pub const SSH_PORT: u16 = 22;
 /// Пределы значений.
 pub const MAX_PROGRAMS: usize = 32;
 pub const MAX_JOBS: usize = 32;
@@ -1554,6 +1560,7 @@ impl Manifest {
             tls_port: 443,
             cache_mib: None,
             gateway: GatewayLimits::default(),
+            ssh_port: SSH_PORT,
             ssh_allow: Vec::new(),
             ssh_keys: Vec::new(),
             http_allow: Vec::new(),
@@ -1589,6 +1596,12 @@ impl Manifest {
                 "" => {
                     if let Some((v, line)) = keys.int("tls_port")? {
                         m.tls_port = port(v).ok_or(err(line, "tls_port: 1..65535"))?;
+                    }
+                    if let Some((v, line)) = keys.int("ssh_port")? {
+                        // Выше — временные порты исходящих соединений.
+                        m.ssh_port = port(v)
+                            .filter(|p| *p < 49152)
+                            .ok_or(err(line, "ssh_port: 1..49151"))?;
                     }
                     m.ssh_allow = nets(
                         &mut keys,
@@ -2147,8 +2160,8 @@ impl Manifest {
             return Err(whole("one control process at most"));
         }
         // Порты: внешние (с экземплярами), свои и порт TLS не пересекаются;
-        // 22 (SSH) и 8080 (сервер ядра) заняты ядром.
-        let mut ports: Vec<u16> = alloc::vec![22, 8080];
+        // порт SSH и 8080 (сервер ядра) заняты ядром.
+        let mut ports: Vec<u16> = alloc::vec![self.ssh_port, 8080];
         // С доменами входная точка ядра слушает HTTP на 80.
         if !self.servers.is_empty() {
             ports.push(80);
@@ -2167,7 +2180,7 @@ impl Manifest {
         ports.dedup();
         if ports.len() != n {
             return Err(whole(
-                "ports overlap (22, 8080 and with servers 80 belong to the kernel)",
+                "ports overlap (ssh_port, 8080 and with servers 80 belong to the kernel)",
             ));
         }
         Ok(())

@@ -560,7 +560,7 @@ fn rejects_server_mistakes() {
             ok.replace("port = 3000", "port = 80"),
             (
                 0,
-                "ports overlap (22, 8080 and with servers 80 belong to the kernel)",
+                "ports overlap (ssh_port, 8080 and with servers 80 belong to the kernel)",
             ),
         ),
     ];

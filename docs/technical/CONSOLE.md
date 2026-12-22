@@ -1,6 +1,6 @@
 # SSH console
 
-The kernel console over SSH (port 22). A ring 3 process (`sshd`, the
+The kernel console over SSH (port 22, or `ssh_port` of the manifest). A ring 3 process (`sshd`, the
 [sunset](https://github.com/mkj/sunset) 0.6 library) runs the protocol. The
 kernel owns the connections, the host key and the login decision
 (`kernel/src/ssh.rs`) and runs the commands (`kernel/src/console.rs`). For
@@ -122,6 +122,7 @@ or programs: only names from the manifest and words of the kernel.
 | `recovery` | Recovery mode |
 | `manifest`, `data-format`, `image` | The manifest is invalid, the data format is newer than the release, the image was not verified |
 | `job-failed`, `waiting` | A `before` job failed; a program waits for another |
+| `ssh-port` | A release on trial moved SSH to another port, and nobody has logged in there yet |
 | `not-listening`, `not-ready` | A program does not listen on its port; `ready` does not answer 2xx |
 | `crash-loop`, `crashed`, `error-rate` | A program keeps crashing; it crashed; many 5xx answers |
 | `certificate`, `volume-full` | The certificate expires soon; the volume is almost full |

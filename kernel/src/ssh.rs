@@ -1,4 +1,4 @@
-//! SSH-сервер консоли ядра (порт `config::SSH_PORT`).
+//! SSH-сервер консоли ядра (порт `ssh_port` манифеста).
 //!
 //! Протокол с клиентом — в процессе кольца 3 (`sshd`, библиотека sunset), по
 //! одному на соединение: разбор пакетов анонимного клиента в ядре не идёт.
@@ -206,7 +206,7 @@ pub fn start(seed: &[u8; 32], origin: &'static str) {
     *HOST.lock() = Some((public, origin));
     tcp::init_pool_with_limit(
         config::SSH_MAX_SESSIONS + config::SSH_BACKLOG,
-        config::SSH_PORT,
+        config::ssh_port(),
         config::SSH_TCP_RX_BUFFER,
         config::SSH_TCP_TX_BUFFER,
         config::SSH_PER_IP_MAX_CONNECTIONS,
@@ -220,13 +220,13 @@ pub fn start(seed: &[u8; 32], origin: &'static str) {
         log!(
             "ssh",
             "port {} is open to every address: ssh_allow in the manifest narrows it",
-            config::SSH_PORT
+            config::ssh_port()
         );
     }
     log!(
         "ssh",
         "listening on port {}, {} sessions, host key ed25519 {} ({origin}), {} authorized keys",
-        config::SSH_PORT,
+        config::ssh_port(),
         config::SSH_MAX_SESSIONS,
         crate::keys::fingerprint(&public),
         crate::keys::count()
@@ -235,7 +235,7 @@ pub fn start(seed: &[u8; 32], origin: &'static str) {
 
 async fn session_slot(slot: usize) {
     loop {
-        let mut conn = TcpConn::accept(config::SSH_PORT).await;
+        let mut conn = TcpConn::accept(config::ssh_port()).await;
         metrics::SSH_CONNECTIONS.inc();
         metrics::SSH_ACTIVE.inc();
         let result = session(&mut conn).await;

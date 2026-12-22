@@ -465,7 +465,7 @@ impl Machine {
                 .env("WSOS_URL", &self.url)
                 .env(
                     "WSOS_SSH_PORT",
-                    self.dev.host_port(22).unwrap_or(0).to_string(),
+                    self.dev.host_port(self.dev.manifest().ssh_port).unwrap_or(0).to_string(),
                 )
                 .status()
                 .map_err(|e| format!("--verify: {e}"))?;

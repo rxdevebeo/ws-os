@@ -299,7 +299,7 @@ fn drop_tcp(src: IpAddr, dport: u16) -> bool {
     // до суток. У SSH свои пределы: вход только по ключу, попытки, одно
     // неавторизованное соединение на адрес; доступ сужает `allow ssh`.
     if has_bans
-        && dport != crate::config::SSH_PORT
+        && dport != crate::config::ssh_port()
         && !exempt(src)
         && active(&BANS.lock(), src, time::uptime_us()).is_some_and(|b| b.hard)
     {

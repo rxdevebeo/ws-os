@@ -99,6 +99,9 @@ impl Manifest {
             }
         }
         self.unseen(new, &mut out);
+        if self.ssh_port != new.ssh_port {
+            out.push(format!("~ ssh_port: {} -> {}", self.ssh_port, new.ssh_port));
+        }
         if self.ssh_allow != new.ssh_allow {
             out.push(String::from("~ ssh_allow"));
         }
@@ -239,6 +242,7 @@ impl Manifest {
             data_format,
             release_epoch,
             tls_port: _,
+            ssh_port: _,
             ssh_allow: _,
             ssh_keys: _,
             http_allow: _,

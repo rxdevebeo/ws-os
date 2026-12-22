@@ -1,4 +1,6 @@
-pub const SSH_PORT: u16 = 22;
+pub fn ssh_port() -> u16 {
+    22
+}
 pub const MAX_CONNECTIONS: usize = 8;
 pub const CACHE_SIZE_MIB: usize = 32;
 pub const CACHE_READ_AHEAD_KIB: usize = 64;

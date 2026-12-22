@@ -312,6 +312,7 @@ pub fn init(text: Option<&'static [u8]>) {
                 );
             }
             set_manifest(0, p);
+            crate::config::set_ssh_port(m.ssh_port);
             *MANIFEST.lock() = Some(m);
             crate::net::pipe::changed();
         }

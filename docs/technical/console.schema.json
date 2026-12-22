@@ -152,7 +152,8 @@
                 "files-rolled-back",
                 "trial-held",
                 "vault-locked",
-                "tpm-required"
+                "tpm-required",
+                "ssh-port"
               ]
             },
             "program": {"type": ["string", "null"]},

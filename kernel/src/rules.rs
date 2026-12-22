@@ -226,7 +226,7 @@ pub fn init(m: &wsos_manifest::Manifest) {
 /// Действующие белые списки — фильтру кадров.
 fn apply(l: &Lists) {
     use crate::net::filter::set_allow;
-    set_allow(22, l.ssh.clone());
+    set_allow(crate::config::ssh_port(), l.ssh.clone());
     set_allow(crate::config::HTTP_PORT, l.http.clone());
     let Some(m) = crate::apps::get() else { return };
     for p in &m.programs {

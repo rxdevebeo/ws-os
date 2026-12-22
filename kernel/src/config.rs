@@ -432,7 +432,19 @@ pub const LOOP_HUNG_MS: u64 = 300_000;
 
 // SSH-консоль ядра.
 
-pub const SSH_PORT: u16 = 22;
+static SSH_PORT: core::sync::atomic::AtomicU16 =
+    core::sync::atomic::AtomicU16::new(wsos_manifest::SSH_PORT);
+
+/// Порт консоли SSH (`ssh_port` манифеста).
+pub fn ssh_port() -> u16 {
+    SSH_PORT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Манифест прочитан: один раз, при загрузке.
+pub fn set_ssh_port(port: u16) {
+    SSH_PORT.store(port, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Одновременных сеансов и мест в очереди к ним (FAILURES С1: два адреса
 /// атакующего не занимают консоль; вошедшие сеансы не вытесняются, у
 /// адреса — одно неавторизованное соединение, `ssh.rs`).

@@ -59,6 +59,7 @@ impl Manifest {
         // Разбор без `..`: новый ключ манифеста не попадёт сюда незаметно.
         let Manifest {
             tls_port,
+            ssh_port,
             cache_mib,
             audit,
             ntp,
@@ -90,6 +91,7 @@ impl Manifest {
         let mut out = Vec::new();
         for (name, changed) in [
             ("tls_port", *tls_port != new.tls_port),
+            ("ssh_port", *ssh_port != new.ssh_port),
             ("cache_mib", *cache_mib != new.cache_mib),
             ("audit", *audit != new.audit),
             ("ntp", *ntp != new.ntp),

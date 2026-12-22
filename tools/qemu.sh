@@ -18,6 +18,7 @@
 #         по умолчанию модель QEMU по умолчанию
 #   HOST_PORT  порт на 127.0.0.1 хоста, проброшенный на 10.0.2.15:8080 гостя (8080)
 #   SSH_HOST_PORT  порт хоста для SSH гостя (10.0.2.15:22), по умолчанию HOST_PORT+1
+#   SSH_GUEST_PORT  порт SSH гостя (`ssh_port` манифеста), по умолчанию 22
 #   APP_PORT  порт программы в госте (например, 3000 у Bun.serve): пробрасывается
 #         с порта хоста APP_HOST_PORT (по умолчанию HOST_PORT+2)
 #   TLS_PORT  порт терминатора TLS в госте (443): пробрасывается с порта хоста
@@ -241,7 +242,7 @@ exec qemu-system-x86_64 -machine "$MACHINE" -accel "$accel" -m "${MEMORY:-256M}"
     "${boot[@]}" \
     "${disk[@]}" \
     "${data[@]}" \
-    -netdev "${NETDEV:-user,id=n0,hostfwd=tcp:127.0.0.1:$HOST_PORT-10.0.2.15:8080,hostfwd=tcp:127.0.0.1:$SSH_HOST_PORT-10.0.2.15:22$app_fwd}" \
+    -netdev "${NETDEV:-user,id=n0,hostfwd=tcp:127.0.0.1:$HOST_PORT-10.0.2.15:8080,hostfwd=tcp:127.0.0.1:$SSH_HOST_PORT-10.0.2.15:${SSH_GUEST_PORT:-22}$app_fwd}" \
     "${rng[@]}" \
     -device "${NIC:-virtio-net-pci},netdev=n0${net_bus[*]}" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

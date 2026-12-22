@@ -67,7 +67,7 @@ pub fn run(data: &[u8]) {
     ports.sort_unstable();
     ports.dedup();
     assert_eq!(ports.len(), n, "ports overlap");
-    assert!(!ports.contains(&22) && !ports.contains(&8080));
+    assert!(!ports.contains(&m.ssh_port) && !ports.contains(&8080));
     assert!(m.servers.is_empty() || !ports.contains(&80));
     // Домены: у каждого сервера есть действие, proxy_pass ведёт к программе
     // с портом, default_server — не больше одного; выбор не паникует.

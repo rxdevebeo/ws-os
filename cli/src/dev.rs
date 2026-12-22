@@ -93,7 +93,7 @@ fn parse_manifest(path: &Path) -> Result<(String, wsos_manifest::Manifest), Stri
 /// TLS — ACME и переадресация).
 fn forwards(m: &wsos_manifest::Manifest, offset: u32) -> Result<Vec<Forward>, String> {
     let mut want: BTreeMap<u16, String> = BTreeMap::new();
-    want.insert(22, "SSH console".into());
+    want.insert(m.ssh_port, "SSH console".into());
     for p in &m.programs {
         if p.tls {
             want.insert(m.tls_port, format!("TLS ({})", p.process.name));
@@ -565,7 +565,11 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
     // Выпуски прошлых запусков не нужны: образ — уже текущий код.
     disk(&run.join("releases.img"), 2 * GIB, true)?;
 
-    let ssh_port = forwards.iter().find(|f| f.guest == 22).expect("22").host;
+    let ssh_port = forwards
+        .iter()
+        .find(|f| f.guest == m.ssh_port)
+        .expect("SSH")
+        .host;
     let known = run.join("known_hosts");
     fs::write(
         &known,
@@ -866,7 +870,8 @@ impl Dev {
                 f.what
             );
         }
-        let ssh = self.forwards.iter().find(|f| f.guest == 22).expect("22");
+        let port = self.manifest.ssh_port;
+        let ssh = self.forwards.iter().find(|f| f.guest == port).expect("SSH");
         note!(
             "console: ssh -p {} -i {} -o UserKnownHostsFile={} wsos@127.0.0.1",
             ssh.host,
@@ -949,8 +954,13 @@ impl Dev {
 
     /// Выкатить правку. `true` — машина уходит в перезагрузку.
     fn edit(&mut self) -> Result<bool, String> {
-        let (text, _) = match parse_manifest(&self.opts.manifest) {
-            Ok(x) => x,
+        let text = match parse_manifest(&self.opts.manifest) {
+            // Порты проброшены при запуске: консоль стала бы недоступна.
+            Ok((_, m)) if m.ssh_port != self.manifest.ssh_port => {
+                note!("ssh_port changed, not deploying: restart wsos dev");
+                return Ok(false);
+            }
+            Ok((text, _)) => text,
             Err(e) => {
                 note!("manifest has an error, not deploying: {e}");
                 return Ok(false);

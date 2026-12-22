@@ -52,7 +52,7 @@ pub fn frame(frame: &[u8]) {
     if s.left == 0
         || uptime_us() >= s.until_us
         || !s.filter.matches(&packet)
-        || packet.is_session(crate::config::SSH_PORT, s.peer)
+        || packet.is_session(crate::config::ssh_port(), s.peer)
     {
         return;
     }

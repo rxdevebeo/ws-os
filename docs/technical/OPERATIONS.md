@@ -48,6 +48,21 @@ reboot; it is needed when the volume, the network or the TLS terminator changes.
 While a release is on trial, rolling back needs no reboot. After confirmation it
 does. A rollback with data erases everything written after the snapshot.
 
+**Move SSH to another port:** set `ssh_port = 2222` at the top of the manifest,
+open that port in the firewall of the provider and deploy through a reboot:
+
+```sh
+tools/wsos deploy HOST --manifest wsos.toml --app .
+```
+
+`tools/wsos` follows to the new port by itself. If you connect through a
+forwarded port, name the one that leads to the new port in `WSOS_SSH_PORT_NEW`.
+When nobody logs in on the new port within 5 minutes, the release is cancelled
+and the machine returns to the old port. Afterwards set the port in
+`~/.ssh/config` or `WSOS_SSH_PORT`. Set it back before `tools/wsos rollback` to a
+release with another port. A machine without a data volume does not remember
+the confirmed port: with a port other than 22 every trial there needs a login.
+
 **Update the kernel** with the same release; the machine does not have to be
 reinstalled:
 

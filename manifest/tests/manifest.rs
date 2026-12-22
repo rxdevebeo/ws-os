@@ -241,7 +241,7 @@ fn rejects_mistakes_with_line_numbers() {
     assert_eq!(err(&format!("{base}colour = \"red\"\n")).0, 4);
     assert_eq!(
         err(&format!("{base}port = 8080\n")).1,
-        "ports overlap (22, 8080 and with servers 80 belong to the kernel)"
+        "ports overlap (ssh_port, 8080 and with servers 80 belong to the kernel)"
     );
     assert_eq!(err(&format!("{base}instances = 3\n")).0, 1);
     assert_eq!(err(&format!("{base}port = 70000\n")).0, 4);
@@ -2677,6 +2677,25 @@ fn programs_with_a_port_share_the_heap_of_a_small_machine() {
         })
         .collect();
     assert_eq!(Manifest::parse(&jobs).unwrap_err().msg, "more than 32 jobs");
+}
+
+#[test]
+fn ssh_port_key() {
+    let app = |top: &str| {
+        Manifest::parse(&format!(
+            "{top}\n[program.app]\nprofile = \"go\"\ncommand = [\"/a\"]\nport = 3000\nlisten = [\"22\"]\n"
+        ))
+    };
+    // Порт по умолчанию — за ядром, а с другим портом SSH свободен.
+    assert!(app("").unwrap_err().msg.contains("overlap"));
+    let moved = app("ssh_port = 2222").unwrap();
+    assert_eq!(moved.ssh_port, 2222);
+    for bad in ["ssh_port = 0", "ssh_port = 3000", "ssh_port = 8080", "ssh_port = 49152"] {
+        assert!(app(bad).is_err(), "{bad}");
+    }
+    let other = app("ssh_port = 2200").unwrap();
+    assert_eq!(moved.rights_diff(&other), ["~ ssh_port: 2222 -> 2200"]);
+    assert_eq!(moved.live_obstacles(&other), ["ssh_port changed"]);
 }
 
 /// Бюджет сети: ключи, границы и знак в сравнении прав (без ключа — без

@@ -103,6 +103,55 @@ impl Console {
         }
     }
 
+    /// Та же машина после выпуска, который меняет порт SSH с `old` на `new`.
+    /// `None` — порт прежний. Соединение шло не на `old` (проброс, туннель) —
+    /// куда проброшен новый, знает только человек: `WSOS_SSH_PORT_NEW`.
+    fn after_port_change(&self, old: u16, new: u16) -> Result<Option<Console>, String> {
+        if old == new {
+            return Ok(None);
+        }
+        let mut c = Command::new("ssh");
+        if let Some(cwd) = &self.cwd {
+            c.current_dir(cwd);
+        }
+        let out = c
+            .arg("-G")
+            .args(&self.opts)
+            .arg("--")
+            .arg(&self.host)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(spawn_error)?;
+        let target = SshTarget::parse(&String::from_utf8_lossy(&out.stdout))
+            .ok_or("ssh -G does not name the port of the host")?;
+        let port = match env("WSOS_SSH_PORT_NEW") {
+            Some(p) => p.parse().map_err(|_| "WSOS_SSH_PORT_NEW is not a port")?,
+            None if target.port == old => new,
+            None => {
+                return Err(format!(
+                    "the release moves SSH from port {old} to {new}, and you connect through port {}: say in WSOS_SSH_PORT_NEW which port leads to {new}",
+                    target.port
+                ));
+            }
+        };
+        // Из повторов параметра ssh берёт первый.
+        let mut opts = vec!["-p".to_string(), port.to_string()];
+        // Ключ машины прежний, но known_hosts знает его под старым портом.
+        if target.alias.is_none() {
+            let name = match target.port {
+                22 => target.host,
+                p => format!("[{}]:{p}", target.host),
+            };
+            opts.extend(["-o".into(), format!("HostKeyAlias={name}")]);
+        }
+        opts.extend(self.opts.iter().cloned());
+        Ok(Some(Console {
+            host: self.host.clone(),
+            opts,
+            cwd: self.cwd.clone(),
+        }))
+    }
+
     /// Консоль со своими параметрами ssh (`wsos dev`: ключ и `known_hosts`
     /// проекта), без окружения.
     pub fn with_opts(host: &str, opts: Vec<String>, cwd: PathBuf) -> Console {
@@ -264,41 +313,53 @@ impl Console {
 
     /// Ждать консоль после перезагрузки и показать, что загрузилось.
     pub fn wait_up(&self) -> Result<(), String> {
+        self.wait_up_or(None).map(|_| ())
+    }
+
+    /// То же, а отвечать машина может и как `other`: порт SSH у прежнего и
+    /// нового выпуска разный. Возвращает ответившую.
+    fn wait_up_or<'a>(&'a self, other: Option<&'a Console>) -> Result<&'a Console, String> {
         let limit = env("WSOS_BOOT_TIMEOUT")
             .and_then(|v| v.parse().ok())
             .unwrap_or(300u64);
         let deadline = Instant::now() + Duration::from_secs(limit);
         std::thread::sleep(Duration::from_secs(5));
-        while self.probe().is_err() {
+        let up = loop {
+            let mut all = [Some(self), other].into_iter().flatten();
+            if let Some(c) = all.find(|c| c.probe().is_ok()) {
+                break c;
+            }
             if Instant::now() >= deadline {
-                return Err(format!("the console did not answer within {limit} s"));
+                return Err(format!(
+                    "the console did not answer within {limit} s (does this release have another ssh_port? then set WSOS_SSH_PORT)"
+                ));
             }
             std::thread::sleep(Duration::from_secs(3));
-        }
+        };
         // Ядро без `--json` (до 19 декабря 2026) просто промолчит.
-        if let Ok(v) = self.ask(&["release"]) {
+        if let Ok(v) = up.ask(&["release"]) {
             note!("running: {}", running(&v));
         }
-        Ok(())
+        Ok(up)
     }
 
-    pub fn reboot_into(&self) -> Result<(), String> {
+    fn reboot_into_or<'a>(&'a self, other: Option<&'a Console>) -> Result<&'a Console, String> {
         self.output(&["reboot"])
             .map_err(|e| format!("reboot failed: {e}"))?;
         note!("rebooting...");
-        self.wait_up()
+        self.wait_up_or(other)
     }
 
     /// Перезагрузка в прежний выпуск после отмены пробы — если он ещё не
     /// работает: подменённый на ходу ядро возвращает само.
-    fn reboot_into_previous(&self) -> Result<(), String> {
+    fn reboot_into_previous(&self, other: Option<&Console>) -> Result<(), String> {
         // Не ответило или ядро без `--json` — перезагрузка, как раньше.
         let v = self.ask(&["release"]).unwrap_or(Value::Null);
         if next_boot_runs(&v) {
             note!("running: {}", running(&v));
             return Ok(());
         }
-        self.reboot_into()
+        self.reboot_into_or(other).map(|_| ())
     }
 }
 
@@ -466,11 +527,40 @@ fn kib(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len() / 1024).unwrap_or(0)
 }
 
+/// Работающий на сервере манифест; `None` — сервер его не показал.
+fn running_manifest(console: &Console) -> Option<wsos_manifest::Manifest> {
+    let text = console.output(&["release", "manifest"]).ok()?;
+    wsos_manifest::Manifest::parse(&text).ok()
+}
+
 /// Что манифест `new` меняет в правах против работающего на сервере; `None`
 /// — сервер своего манифеста не показал.
 pub fn rights(console: &Console, new: &wsos_manifest::Manifest) -> Option<Vec<String>> {
-    let text = console.output(&["release", "manifest"]).ok()?;
-    Some(wsos_manifest::Manifest::parse(&text).ok()?.rights_diff(new))
+    Some(running_manifest(console)?.rights_diff(new))
+}
+
+/// Куда ssh пойдёт с этими параметрами (`ssh -G`).
+#[derive(Debug, PartialEq)]
+struct SshTarget {
+    host: String,
+    port: u16,
+    alias: Option<String>,
+}
+
+impl SshTarget {
+    fn parse(text: &str) -> Option<SshTarget> {
+        let value = |key: &str| {
+            text.lines()
+                .filter_map(|l| l.trim_end().split_once(' '))
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        };
+        Some(SshTarget {
+            host: value("hostname")?,
+            port: value("port")?.parse().ok()?,
+            alias: value("hostkeyalias").filter(|a| a != "none"),
+        })
+    }
 }
 
 /// Показывает разницу прав до подписи. Расширение в терминале — с вопросом:
@@ -536,7 +626,13 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         })?;
     }
     let console = Console::new(host);
-    show_rights(host, d, rights(&console, &new).as_deref())?;
+    let old = running_manifest(&console);
+    // До подписи и заливки: после них о порте было бы поздно спрашивать.
+    let moved = match &old {
+        Some(old) => console.after_port_change(old.ssh_port, new.ssh_port)?,
+        None => None,
+    };
+    show_rights(host, d, old.map(|old| old.rights_diff(&new)).as_deref())?;
     fs::create_dir_all(&d.work).map_err(|e| format!("{}: {e}", d.work.display()))?;
     let img = d.work.join("release.img");
     for p in [
@@ -603,10 +699,34 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
     if !d.live {
         if !d.reboot {
             note!("no reboot: the release is tried on the next one (wsos rollback {host} cancels)");
+            if moved.is_some() {
+                note!(
+                    "SSH moves to port {} then: log in there within 5 minutes, or the release is cancelled",
+                    new.ssh_port
+                );
+            }
             return Ok(());
         }
-        console.reboot_into()?;
+        console.reboot_into_or(moved.as_ref())?;
     }
+    // Новый порт отвечает — дальше через него.
+    let back = Some(&console);
+    let console = match &moved {
+        Some(c) => {
+            c.output(&["uptime"]).map_err(|e| {
+                format!(
+                    "SSH does not answer on the new port {} ({e}): open it in the firewall of the provider; without a login there the release is cancelled in 5 minutes",
+                    new.ssh_port
+                )
+            })?;
+            note!(
+                "SSH is on port {} now: set Port in ~/.ssh/config or WSOS_SSH_PORT",
+                new.ssh_port
+            );
+            c
+        }
+        None => &console,
+    };
     let Some(url) = d.check else {
         note!(
             "the release confirms itself in 5 minutes if programs listen on their ports and do not crash (otherwise it rolls back); now: wsos confirm {host}, cancel: wsos rollback {host}"
@@ -625,7 +745,7 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
                 format!("release cancel failed: {e}; roll back with wsos rollback {host}")
             })?;
             println!("{out}");
-            console.reboot_into_previous()?;
+            console.reboot_into_previous(back)?;
             return Err(format!(
                 "the release failed the {url} check: the previous one is running"
             ));
@@ -695,7 +815,7 @@ pub fn rollback(host: &str, reboot: bool) -> Result<(), String> {
     let out = c.output(&["release", "rollback"])?;
     println!("{out}");
     if reboot {
-        c.reboot_into_previous()?;
+        c.reboot_into_previous(None)?;
     }
     Ok(())
 }
@@ -844,6 +964,18 @@ mod tests {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn the_target_of_ssh_is_read_from_its_own_settings() {
+        let parse = |t: &str| super::SshTarget::parse(t);
+        let t = parse("user wsos\r\nhostname 192.0.2.1\r\nport 2222\r\nhostkeyalias shop\r\n");
+        let t = t.unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("192.0.2.1", 2222));
+        assert_eq!(t.alias.as_deref(), Some("shop"));
+        let t = parse("hostname h\nport 22\n").unwrap();
+        assert_eq!((t.port, t.alias), (22, None));
+        assert_eq!(parse("hostname h\n"), None);
+    }
 
     #[test]
     fn reboots_only_into_another_release() {

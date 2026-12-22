@@ -84,6 +84,8 @@ struct Saved {
     /// смену образа: два плохих выпуска не откатываются друг на друга без
     /// конца).
     rolled_back: Vec<String>,
+    /// Порт SSH последней подтверждённой загрузки; 0 — не записан.
+    ssh_port: u16,
 }
 
 impl Saved {
@@ -107,6 +109,8 @@ impl Saved {
                     .filter(|t| !t.is_empty())
                     .map(String::from)
                     .collect();
+            } else if let Some(v) = line.strip_prefix("ssh_port ") {
+                s.ssh_port = v.trim().parse().unwrap_or(0);
             }
         }
         (s, has_clean)
@@ -115,12 +119,13 @@ impl Saved {
     fn render(&self) -> Vec<u8> {
         let crashes: Vec<String> = self.crashes.iter().map(|t| alloc::format!("{t}")).collect();
         alloc::format!(
-            "# WS-OS: boot attempts not yet confirmed (boot.rs)\nimage {}\nattempts {}\nclean {}\ncrashes {}\nrolledback {}\n",
+            "# WS-OS: boot attempts not yet confirmed (boot.rs)\nimage {}\nattempts {}\nclean {}\ncrashes {}\nrolledback {}\nssh_port {}\n",
             self.image,
             self.attempts,
             u8::from(self.clean),
             crashes.join(","),
-            self.rolled_back.join(",")
+            self.rolled_back.join(","),
+            self.ssh_port
         )
         .into_bytes()
     }
@@ -135,6 +140,7 @@ static STATE: IrqMutex<Saved> = IrqMutex::new(
         clean: false,
         crashes: Vec::new(),
         rolled_back: Vec::new(),
+        ssh_port: 0,
     },
 );
 /// Сколько образов помнить в `rolledback`.
@@ -216,6 +222,7 @@ pub fn begin() -> bool {
         image: image.clone(),
         clean: false,
         rolled_back: saved.rolled_back,
+        ssh_port: saved.ssh_port,
         ..Saved::default()
     };
     if same {
@@ -449,6 +456,23 @@ pub fn health() -> Vec<Problem> {
         ));
     }
     bad
+}
+
+/// Выпуск сменил порт SSH, и на новом ещё никто не вошёл: его может закрывать
+/// файрвол площадки. Подтвердить такую пробу — отрезать владельца от машины.
+fn ssh_port_untried() -> Option<Problem> {
+    let port = crate::config::ssh_port();
+    let known = match STATE.lock().ssh_port {
+        0 => wsos_manifest::SSH_PORT,
+        p => p,
+    };
+    (port != known && crate::release::trial_running() && crate::metrics::SSH_LOGINS.get() == 0)
+        .then(|| {
+            Problem::new(
+                "ssh-port",
+                alloc::format!("nobody has logged in on the new SSH port {port}"),
+            )
+        })
 }
 
 /// Проба нездорова (`bad`), но отменять её не время — решает владелец.
@@ -698,7 +722,8 @@ pub async fn confirm_later() {
         if !current() {
             return;
         }
-        let bad = health();
+        let mut bad = health();
+        bad.extend(ssh_port_untried());
         if let Some(note) = owner_decides(&bad) {
             crate::metrics::BOOT_UNHEALTHY.set(1);
             hold(
@@ -846,7 +871,14 @@ pub async fn confirm_now() -> Option<String> {
         // поднимается, иначе прежний выпуск после отката не запустился бы.
         crate::apps::record_format(m, !crate::release::trial_running()).await;
     }
-    STATE.lock().attempts = 0;
+    {
+        let mut st = STATE.lock();
+        st.attempts = 0;
+        // Проба не стала действующей: её порт ещё не прежний.
+        if !crate::release::trial_running() {
+            st.ssh_port = crate::config::ssh_port();
+        }
+    }
     match save().await {
         Ok(()) => {
             crate::metrics::BOOT_ATTEMPTS.set(0);
