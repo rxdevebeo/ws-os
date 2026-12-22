@@ -1,6 +1,15 @@
 # Закрытые пути WordPress. Повторный слэш файловая система схлопывает, поэтому
-# адрес с ним закрыт целиком (сверка — по адресу до нормализации).
-@closed path_regexp (?i)(/\.|^/wp-config\.php|^/wp-content/uploads/.*\.(php|phtml|phar)|\.(sqlite|sql|log)$)
-respond @closed 404
+# адрес с ним закрыт целиком (сверка — по адресу до нормализации). `s`: в имени
+# файла бывает и перевод строки.
+@closed path_regexp (?is)(/\.|^/wp-config\.php|^/wp-content/uploads/.*\.(php|phtml|phar)|\.(sqlite|sql|log)$)
 @slashes expression `{http.request.uri.path}.contains("//")`
-respond @slashes 404
+# Загрузки отдаёт только file_server, до PHP они не доходят: php_server сам
+# дописывает к каталогу index.php, и адрес без .php выполнил бы чужой файл.
+@uploads path /wp-content/uploads /wp-content/uploads/*
+route {
+	respond @closed 404
+	respond @slashes 404
+	handle @uploads {
+		file_server
+	}
+}

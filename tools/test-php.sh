@@ -2,8 +2,8 @@
 # PHP на WS-OS в QEMU, профиль php (manifests/php.toml):
 # самопроверка (userland/php/check.php), WordPress на SQLite под
 # `php -S` в двух экземплярах под печатью — установка, вход, REST, картинки;
-# max_execution_time на бесконечном цикле; 100 страниц в 8 соединений (без
-# KVM — 20 в 2); сброс машины. Вызовов вне профиля быть не должно. Нужен
+# PHP из загрузок не выполняется; max_execution_time на бесконечном цикле;
+# 100 страниц в 8 соединений (без KVM — 20 в 2); сброс машины. Вызовов вне профиля быть не должно. Нужен
 # tools/fetch-php.sh; без него тест пропускается.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,6 +20,7 @@ set_time_limit(5);
 if (isset($_GET['sleep'])) { sleep(8); exit('slept'); }
 while (true) { $x = ($x ?? 0) + 1; }
 P
+cp tools/php/plant.php "$site/"
 rootfs=$(PHP_APP=$site tools/php-rootfs.sh)
 source tools/qemu-server.sh
 data=out/test-php-data.img
@@ -44,6 +45,7 @@ checks=$(tr -d '\r' <"$log" | grep -a "check.php: " | tail -1 | sed 's/.*check.p
 echo "ok   check.php: $checks"
 healthy
 python3 -I tools/php/site.py "$app" || fail "WordPress: $(said 'web' 8)"
+python3 -I tools/php/uploads.py "$app" || fail "PHP из загрузок: $(said 'web' 8)"
 
 start=$(date +%s%N)
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 "$app/spin.php")

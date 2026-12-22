@@ -4,6 +4,7 @@
 #   - WordPress на SQLite обычным режимом: установка, вход, REST, картинка;
 #   - WordPress в режиме worker: те же проверки, страницы как обычным
 #     режимом, запросы не видят друг друга (tools/frankenphp/worker.py);
+#   - PHP из загрузок WordPress не выполняется в обоих режимах;
 #   - Laravel с Octane в режиме worker: записи, сессия, приложение в памяти;
 #   - max_execution_time обрывает бесконечный цикл в обоих режимах, серверы
 #     отвечают дальше; 100 страниц в 8 соединений;
@@ -20,6 +21,7 @@ wordpress=$(tools/frankenphp/wordpress.sh "$cache/frankenphp-site/wordpress")
 laravel=$(tools/frankenphp/laravel.sh "$cache/frankenphp-site/laravel")
 echo '<?php while (true) { $x = ($x ?? 0) + 1; }' >"$wordpress/spin.php"
 cp tools/frankenphp/probe.php "$wordpress/wp-content/mu-plugins/"
+cp tools/php/plant.php "$wordpress/"
 rootfs=$(PHP_APP="$wordpress $laravel" tools/frankenphp-rootfs.sh)
 source tools/qemu-server.sh
 mkdir -p out
@@ -64,6 +66,7 @@ failed=$(tr -d '\r' <"$log" | grep -a "check\[[0-9]*\]: FAIL " || true)
 echo "ok   check.php: $(said 'check.php: ' 1 | sed 's/.*check.php: //') (нет FTS5)"
 python3 -I tools/php/site.py "$app" || fail "WordPress: $(said 'web' 8)"
 python3 -I tools/php/site.py "$third" || fail "WordPress worker: $(said 'pages' 8)"
+for at in "$app" "$third"; do python3 -I tools/php/uploads.py "$at" || fail "PHP из загрузок: $(said 'web' 4) $(said 'pages' 4)"; done
 [[ $(curl -s --max-time 60 "$third/healthz") == ok ]] || fail "WordPress worker: /healthz попал в WordPress"
 python3 -I tools/frankenphp/worker.py "$third" || fail "WordPress worker: $(said 'pages' 8)"
 python3 -I tools/frankenphp/site.py "$second" || fail "Laravel: $(said 'laravel' 8)"
