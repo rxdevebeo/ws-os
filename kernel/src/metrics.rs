@@ -549,6 +549,9 @@ pub static VIRTIO_BAD_ADDRESS: Counter = Counter::new();
 /// Чтения virtio-blk, о которых устройство сообщило «записано меньше, чем
 /// просили» (`blk/virtio.rs`).
 pub static VIRTIO_BLK_SHORT: Counter = Counter::new();
+/// Выполненные команды дисков Hyper-V с ненулевым статусом пакета
+/// (`blk/storvsc.rs`).
+pub static STORVSC_ODD_STATUS: Counter = Counter::new();
 /// Сколько секунд сетевая карта не поднимается после сброса; 0 — работает.
 pub static NET_DEVICE_DOWN_S: Counter = Counter::new();
 pub static VIRTIO_NET_RECOVERED: Counter = Counter::new();
@@ -949,6 +952,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("virtio_net_resets", &VIRTIO_NET_RESETS),
     ("virtio_bad_address", &VIRTIO_BAD_ADDRESS),
     ("virtio_blk_short", &VIRTIO_BLK_SHORT),
+    ("storvsc_odd_status", &STORVSC_ODD_STATUS),
     ("virtio_net_recovered", &VIRTIO_NET_RECOVERED),
     ("net_link_refused", &NET_LINK_REFUSED),
     ("ena_resets", &ENA_RESETS),

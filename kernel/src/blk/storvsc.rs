@@ -231,8 +231,22 @@ impl Controller {
             }
             return true;
         }
-        let outcome = scsi::completion(payload)
-            .and_then(|(_, payload)| scsi::outcome(&slot.command, payload));
+        let completion = scsi::completion(payload);
+        let outcome = completion.and_then(|(_, payload)| scsi::outcome(&slot.command, payload));
+        // Общий статус пакета у выполненной команды должен быть нулём. Пока это
+        // не видели на настоящих хостах, он не отказ, а счётчик: ложный отказ
+        // отключил бы исправные диски.
+        if let (Some((status, _)), Some(Outcome::Done(_))) = (completion, outcome)
+            && status != 0
+        {
+            if metrics::STORVSC_ODD_STATUS.get() == 0 {
+                log!(
+                    "storvsc",
+                    "WARNING: packet status {status:#x} for a command that succeeded (metric storvsc_odd_status)"
+                );
+            }
+            metrics::STORVSC_ODD_STATUS.inc();
+        }
         let delay = match outcome {
             Some(Outcome::Attention) => Some(0),
             Some(Outcome::Busy) => Some(1000 << slot.retries),
