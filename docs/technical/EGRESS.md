@@ -251,6 +251,13 @@ written for a known host.
 silent, for long polling and slow operations. The whole request takes at most
 3 minutes.
 
+`stream = true` passes the answer on as it arrives, for server-sent events and
+answers over 4 MiB. There is no size limit, and the request may take up to an
+hour. When the provider breaks off, or the key turns up in the answer, the
+connection closes without the end of the body, so the application sees an
+incomplete answer and not a short one. If the application disconnects, the
+gateway closes the connection to the provider at the next part of the answer.
+
 | `[allow.*]` key | What it sets |
 | --- | --- |
 | `request` | Method and path; `*` is one path segment: `"GET /v1/payments/*"` |
@@ -308,7 +315,9 @@ values or the query string.
 - The program chooses values the rules do not limit (the recipient of a refund,
   the text of a letter) and sees the provider's answers.
 - Holding back an answer that contains the key catches the key as is, not
-  encoded.
+  encoded. With `stream = true` the text before the key has already been passed
+  on. `Accept-Encoding` cannot be set or forwarded: a compressed answer could
+  not be checked.
 - The gateway holds all the keys; a captured kernel exposes them too.
 - HTTP only: databases, SMTP and the rest still go through `outbound`.
 - A library that calls arbitrary addresses itself needs that call replaced.

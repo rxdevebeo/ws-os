@@ -5,9 +5,9 @@
 
 HTTPS с ключом и сертификатом OUTDIR/server.pem. Каждый запрос — строка JSON
 в OUTDIR/requests. /v1/echo возвращает заголовки запроса, как отладочный
-адрес. Пока есть файл OUTDIR/down — 503, и запрос пишется в OUTDIR/refused.
+адрес. /v1/stream шлёт событие, через 3 секунды — второе. Пока есть файл OUTDIR/down — 503, и запрос пишется в OUTDIR/refused.
 """
-import http.server, json, os, ssl, sys, threading
+import http.server, json, os, ssl, sys, threading, time
 
 out = sys.argv[2]
 lock = threading.Lock()
@@ -20,6 +20,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         down = os.path.exists(f"{out}/down")
         with lock, open(f"{out}/{'refused' if down else 'requests'}", "a") as f:
             f.write(json.dumps(seen) + "\n")
+        if self.path == "/v1/stream" and not down:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for part in (b"data: 1\n\n", b"data: 2\n\n", b""):
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                self.wfile.flush()
+                if part == b"data: 1\n\n":
+                    time.sleep(3)
+            return
         reply = json.dumps(seen["headers"] if self.path == "/v1/echo" else {"id": "re_1"}).encode()
         self.send_response(503 if down else 201 if self.command == "POST" else 200)
         self.send_header("Content-Type", "application/json")

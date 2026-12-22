@@ -17,6 +17,7 @@
 //! Корни Let's Encrypt (ISRG X1, X2) встроены.
 
 #[path = "../https.rs"]
+#[allow(dead_code)] // ответ по частям читает только wsos-out
 mod https;
 
 use https::{Http, Res, Resp, find};

@@ -9,6 +9,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use wsos_http1::Chunked;
 
 pub type Res<T> = Result<T, String>;
 
@@ -191,6 +192,33 @@ impl Http {
         body: Option<(&str, &[u8])>,
         limits: Limits,
     ) -> Res<Resp> {
+        let (host, mut s) = self.send(method, url, headers, body, limits)?;
+        read_whole(&host, &mut *s, method)
+    }
+
+    /// Как [`Http::request_within`], но возвращается с заголовками ответа:
+    /// тело читают по мере прихода ([`Reply::next`]), предела размера нет.
+    pub fn begin(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<(&str, &[u8])>,
+        limits: Limits,
+    ) -> Res<Reply> {
+        let (host, stream) = self.send(method, url, headers, body, limits)?;
+        Reply::read(host, stream, method == "HEAD")
+    }
+
+    /// Соединяется и отправляет запрос; имя хоста — для ошибок.
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<(&str, &[u8])>,
+        limits: Limits,
+    ) -> Res<(String, Box<dyn Stream>)> {
         let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
             (_, Some(rest)) => (false, rest),
@@ -269,61 +297,182 @@ impl Http {
         out.extend_from_slice(body.map_or(&[], |(_, b)| b));
         s.write_all(&out).map_err(|e| format!("{host}: {e}"))?;
         s.flush().map_err(|e| format!("{host}: {e}"))?;
+        Ok((host.to_string(), s))
+    }
+}
+
+/// Ответ целиком, до 4 МиБ.
+fn read_whole(host: &str, s: &mut dyn Stream, method: &str) -> Res<Resp> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    // Ответ блоками (`chunked`) разбирается целиком заново: только когда
+    // он может быть закончен, иначе на мелких чтениях — квадратично
+    // (аудит 2026-12-17, проход 3, M4). Заголовки ищутся в новых байтах.
+    let mut chunked: Option<bool> = None;
+    // Закрыто как положено: у ответа без длины это и есть его конец.
+    let mut closed = false;
+    loop {
+        match s.read(&mut chunk) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Ok(n) => {
+                data.extend_from_slice(&chunk[..n]);
+                if data.len() > 4 << 20 {
+                    return Err(format!("{host}: response too large"));
+                }
+                if chunked.is_none() {
+                    let from = data.len().saturating_sub(n + 3);
+                    match find(&data[from..], b"\r\n\r\n") {
+                        Some(at) => chunked = Some(is_chunked(&data[..from + at])),
+                        None if data.len() > MAX_HEAD => {
+                            return Err(format!("{host}: response headers too large"));
+                        }
+                        None => continue,
+                    }
+                }
+                if chunked == Some(true) && method != "HEAD" && !data.ends_with(b"\r\n\r\n") {
+                    continue;
+                }
+            }
+            // Закрытие без close_notify: ответ целиком — проверяется длиной.
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("{host}: {e}")),
+        }
+        if let Some(r) = complete(&data, method == "HEAD") {
+            return r;
+        }
+    }
+    if closed && let Some(r) = until_close(&data) {
+        return Ok(r);
+    }
+    complete(&data, method == "HEAD").unwrap_or_else(|| {
+        let head = data
+            .iter()
+            .position(|&b| b == b'\r')
+            .map_or(&data[..0], |i| &data[..i]);
+        Err(format!(
+            "{host}: incomplete response ({} bytes: {})",
+            data.len(),
+            String::from_utf8_lossy(head)
+        ))
+    })
+}
+
+/// Чем кончается тело ответа.
+enum Framing {
+    /// Осталось байт.
+    Length(u64),
+    Chunked(Chunked),
+    /// Закрытием соединения.
+    Close,
+}
+
+/// Ответ, тело которого читают по частям.
+pub struct Reply {
+    pub head: Resp,
+    /// Длина тела, если сервер её назвал.
+    pub length: Option<u64>,
+    host: String,
+    stream: Box<dyn Stream>,
+    framing: Framing,
+    /// Пришло вместе с заголовками.
+    early: Vec<u8>,
+    done: bool,
+}
+
+impl Reply {
+    fn read(host: String, mut stream: Box<dyn Stream>, head_only: bool) -> Res<Reply> {
         let mut data = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
-        // Ответ блоками (`chunked`) разбирается целиком заново: только когда
-        // он может быть закончен, иначе на мелких чтениях — квадратично
-        // (аудит 2026-12-17, проход 3, M4). Заголовки ищутся в новых байтах.
-        let mut chunked: Option<bool> = None;
-        // Закрыто как положено: у ответа без длины это и есть его конец.
-        let mut closed = false;
-        loop {
-            match s.read(&mut chunk) {
-                Ok(0) => {
-                    closed = true;
-                    break;
-                }
-                Ok(n) => {
-                    data.extend_from_slice(&chunk[..n]);
-                    if data.len() > 4 << 20 {
-                        return Err(format!("{host}: response too large"));
-                    }
-                    if chunked.is_none() {
-                        let from = data.len().saturating_sub(n + 3);
-                        match find(&data[from..], b"\r\n\r\n") {
-                            Some(at) => chunked = Some(is_chunked(&data[..from + at])),
-                            None if data.len() > MAX_HEAD => {
-                                return Err(format!("{host}: response headers too large"));
-                            }
-                            None => continue,
-                        }
-                    }
-                    if chunked == Some(true) && method != "HEAD" && !data.ends_with(b"\r\n\r\n") {
-                        continue;
-                    }
-                }
-                // Закрытие без close_notify: ответ целиком — проверяется длиной.
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(format!("{host}: {e}")),
+        let end = loop {
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| format!("{host}: {e}"))?;
+            if n == 0 {
+                return Err(format!("{host}: incomplete response headers"));
             }
-            if let Some(r) = complete(&data, method == "HEAD") {
-                return r;
+            let from = data.len().saturating_sub(3);
+            data.extend_from_slice(&chunk[..n]);
+            if let Some(at) = find(&data[from..], b"\r\n\r\n") {
+                break from + at + 4;
             }
-        }
-        if closed && let Some(r) = until_close(&data) {
-            return Ok(r);
-        }
-        complete(&data, method == "HEAD").unwrap_or_else(|| {
-            let head = data
-                .iter()
-                .position(|&b| b == b'\r')
-                .map_or(&data[..0], |i| &data[..i]);
-            Err(format!(
-                "{host}: incomplete response ({} bytes: {})",
-                data.len(),
-                String::from_utf8_lossy(head)
-            ))
+            if data.len() > MAX_HEAD {
+                return Err(format!("{host}: response headers too large"));
+            }
+        };
+        let head = complete(&data[..end], true).ok_or("bad response headers")??;
+        let empty = head_only || head.status == 204 || head.status == 304;
+        let (framing, length) = match (
+            head.header("transfer-encoding"),
+            head.header("content-length"),
+        ) {
+            _ if empty => (Framing::Length(0), None),
+            (Some(t), _) if t.eq_ignore_ascii_case("chunked") => {
+                (Framing::Chunked(Chunked::new()), None)
+            }
+            (Some(_), _) => return Err(format!("{host}: unknown transfer encoding")),
+            (None, Some(n)) => {
+                let n = n
+                    .parse()
+                    .map_err(|_| format!("{host}: bad content length"))?;
+                (Framing::Length(n), Some(n))
+            }
+            (None, None) => (Framing::Close, None),
+        };
+        Ok(Reply {
+            done: matches!(framing, Framing::Length(0)),
+            early: data.split_off(end),
+            head,
+            length,
+            host,
+            stream,
+            framing,
         })
+    }
+
+    /// Следующая часть тела; `None` — тело кончилось. Обрыв до конца тела —
+    /// ошибка.
+    pub fn next(&mut self) -> Res<Option<Vec<u8>>> {
+        while !self.done {
+            let mut data = std::mem::take(&mut self.early);
+            if data.is_empty() {
+                data.resize(16 * 1024, 0);
+                let n = match self.stream.read(&mut data) {
+                    Ok(0) if matches!(self.framing, Framing::Close) => {
+                        self.done = true;
+                        break;
+                    }
+                    Ok(0) => return Err(format!("{}: incomplete response", self.host)),
+                    Ok(n) => n,
+                    Err(e) => return Err(format!("{}: {e}", self.host)),
+                };
+                data.truncate(n);
+            }
+            let part = match &mut self.framing {
+                Framing::Close => data,
+                Framing::Length(left) => {
+                    data.truncate(usize::try_from(*left).unwrap_or(usize::MAX));
+                    *left -= data.len() as u64;
+                    self.done = *left == 0;
+                    data
+                }
+                Framing::Chunked(c) => {
+                    let mut part = Vec::new();
+                    self.done = c
+                        .feed_with(&data, |d| part.extend_from_slice(d))
+                        .map_err(|_| format!("{}: bad chunk", self.host))?
+                        .is_some();
+                    part
+                }
+            };
+            // Разметка блока без данных — ещё не часть тела.
+            if !part.is_empty() {
+                return Ok(Some(part));
+            }
+        }
+        Ok(None)
     }
 }
 

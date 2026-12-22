@@ -1,6 +1,6 @@
 // Приложение проверки шлюза исходящего HTTP (tools/test-out.sh,
 // tools/test-broker.sh): передаёт запрос проверки на ?to=АДРЕС и возвращает
-// ответ; /burst?n=N — N одинаковых алертов; /secret — что видно в секретах;
+// ответ; /stream?to=АДРЕС — части ответа и когда пришла каждая, мс; /burst?n=N — N одинаковых алертов; /secret — что видно в секретах;
 // /exit — выход с кодом 1.
 import { readFileSync } from "node:fs";
 
@@ -46,6 +46,15 @@ Bun.serve({
       return Response.json(last);
     }
     const to = url.searchParams.get("to");
+    if (url.pathname === "/stream") {
+      const started = Date.now();
+      const parts = [];
+      const text = new TextDecoder();
+      for await (const part of (await fetch(to)).body) {
+        parts.push({ ms: Date.now() - started, text: text.decode(part) });
+      }
+      return Response.json(parts);
+    }
     if (!to) return new Response("ok\n");
     const headers = {};
     for (const name of ["content-type", "idempotency-key", "x-other"]) {

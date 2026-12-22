@@ -6,7 +6,8 @@
 #   3. программа без права не достаёт ни шлюза, ни поставщика напрямую;
 #   4. ответ поставщика с ключом внутри программе не отдаётся;
 #   5. суточная квота переживает обрыв питания;
-#   6. ключа нет в логе.
+#   6. ключа нет в логе;
+#   7. канал со stream = true отдаёт части ответа по мере прихода.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -68,7 +69,7 @@ rootfs=$(ROOTFS=$work/root BUN=$BUN TLS_BIN=$tls_bin tools/bun-rootfs.sh)
 cat >"$rootfs/app/out.toml" <<EOF
 [app.app]
 listen = 7001
-channels = ["pay"]
+channels = ["pay", "events"]
 
 [channel.pay]
 to = "https://10.0.2.2:$MOCK_PORT"
@@ -88,6 +89,16 @@ per_day = 2
 [allow.read]
 channel = "pay"
 request = "GET /v1/*"
+
+[channel.events]
+to = "https://10.0.2.2:$MOCK_PORT/v1"
+overflow = "refuse"
+secret = "pay_key"
+stream = true
+
+[allow.events]
+channel = "events"
+request = "GET /stream"
 EOF
 WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" WSOS_RESTART=1 \
     MANIFEST=manifests/out-pay.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
@@ -167,6 +178,16 @@ got=$(ask "$app" $pay/v1/echo)
 [[ $got == '{"error":'*502 ]] || fail "ответ с ключом отдан: $got"
 grep -q '"/v1/echo"' "$mock/requests" || fail "запрос echo не дошёл"
 echo "ok   ответ поставщика с ключом внутри удержан"
+
+got=$(curl -s --max-time 60 "$app/stream?to=http://127.0.0.1:7001/events/stream")
+python3 -I - "$got" <<'PY' || fail "поток: $got"
+import json, sys
+parts = json.loads(sys.argv[1])
+assert "".join(p["text"] for p in parts) == "data: 1\n\ndata: 2\n\n", parts
+# Между событиями поставщик ждёт 3 с: собранный целиком ответ пришёл бы разом.
+assert parts[-1]["ms"] - parts[0]["ms"] > 2000, parts
+PY
+echo "ok   части потокового ответа приходят до его конца"
 
 [[ $(ask "$app" $pay/v1/refunds -d 'amount=100&currency=eur') == *201 ]] || fail "второй возврат"
 stop

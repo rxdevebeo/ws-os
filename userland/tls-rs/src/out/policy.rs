@@ -79,6 +79,8 @@ pub enum Kind {
         per_day: u64,
         /// Столько поставщик может молчать.
         wait_s: u64,
+        /// Ответ отдаётся по мере прихода, а не целиком.
+        stream: bool,
     },
 }
 
@@ -333,7 +335,9 @@ impl<'a> Keys<'a> {
 }
 
 /// Эти заголовки шлюз пишет сам; `accept` и `user-agent` меняет `headers`.
-const OWN_HEADERS: [&str; 11] = [
+/// В сжатом ответе ключа не найти, поэтому `accept-encoding` не просят.
+const OWN_HEADERS: [&str; 12] = [
+    "accept-encoding",
     "host",
     "connection",
     "content-length",
@@ -391,7 +395,7 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
         ("merge", Some(_)) => return Err(at("from is kernel, output or log")),
         ("queue", None) => Kind::Queue(parse_queue(s, to)?),
         ("refuse", None) => {
-            let k = keys(&["per_minute", "per_day", "wait"])?;
+            let k = keys(&["per_minute", "per_day", "wait", "stream"])?;
             Kind::Refuse {
                 to: address(to, &["https://", LOCAL]).ok_or_else(|| at(TO_KEYS))?,
                 rules: Vec::new(),
@@ -401,6 +405,7 @@ fn parse_channel(s: &Section) -> Result<Channel, String> {
                 wait_s: Some(k.duration("wait", 30)?)
                     .filter(|s| (1..=170).contains(s))
                     .ok_or_else(|| at("wait is 1s..170s"))?,
+                stream: k.bool("stream")?,
             }
         }
         ("queue" | "refuse", Some(_)) => return Err(at("from is for overflow = \"merge\"")),
@@ -792,6 +797,10 @@ mod tests {
             (refuse, "headers = [\"X-Key: {k\"]"),
             (refuse, "headers = [\"X-Key: k}\"]"),
             (refuse, "headers = [\"Host: a\"]"),
+            (refuse, "headers = [\"Accept-Encoding: gzip\"]"),
+            (refuse, "forward = [\"Accept-Encoding\"]"),
+            (refuse, "stream = 1"),
+            (queue, "stream = true"),
             (refuse, "headers = [\"X-A: 1\", \"x-a: 2\"]"),
             (refuse, "headers = [\"X-A: 1\"]\nforward = [\"X-A\"]"),
             (refuse, "headers = [\"Authorization: 1\"]\nsecret = \"k\""),

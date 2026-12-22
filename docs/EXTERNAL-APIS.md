@@ -98,7 +98,7 @@ await fetch("http://127.0.0.1:7001/telegram/sendMessage", {
   `[allow.send]`: a captured application cannot write to anyone else.
 - **Downloading files.** Add a second channel with
   `to = "https://api.telegram.org/file/bot{telegram_token}"` and a rule
-  `GET /*/*`. An answer is at most 4 MiB.
+  `GET /*/*`. An answer is at most 4 MiB; `stream = true` removes this limit.
 
 ## Example: a Discord bot
 
@@ -132,6 +132,42 @@ This covers sending. To receive slash commands and button presses, give Discord
 an interactions endpoint URL on your domain. Events that come only through the
 Discord Gateway, such as ordinary chat messages, need an outgoing WebSocket,
 which `wsos-out` does not support yet.
+
+## Example: a language model
+
+Such services send the answer piece by piece (server-sent events).
+`stream = true` passes the pieces on as they arrive:
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["llm"]
+
+[channel.llm]
+to = "https://api.llm.example"
+secret = "llm_key"
+overflow = "refuse"
+stream = true
+wait = "120s"                        # the model may think before it answers
+
+[allow.chat]
+channel = "llm"
+request = "POST /v1/chat"
+body = "json"
+fields = ["model", "stream", "max_tokens", "messages.role", "messages.content"]
+values = ["model=small-model"]
+max = ["max_tokens=2000"]
+per_minute = 60
+per_day = 5000
+day_total = ["max_tokens=2000000"]
+```
+
+`values`, `max` and `day_total` keep a captured application from running up the
+bill: it cannot switch to an expensive model or ask for more tokens a day than
+you allowed. They limit what is asked for. The tokens of the prompt are not
+counted, so set a spending limit at the provider too.
+
+One application can have 32 requests in progress at once.
 
 ## Sending many messages
 
@@ -193,8 +229,6 @@ the log with its reason.
 ## What does not work yet
 
 - **Outgoing WebSocket** and other long-lived connections.
-- **Streamed answers.** The gateway passes an answer on when it is complete: up
-  to 4 MiB, within 3 minutes.
 - **File uploads through `[allow.*]` rules** (`multipart/form-data`). A channel
   without rules takes any body up to 256 KiB. Where the service accepts a link
   to a file, send the link.
@@ -205,5 +239,5 @@ the log with its reason.
 
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
-`final` and `wait`. Not checked: the real Telegram and Discord services, and the
-libraries named above.
+`final`, `wait` and `stream`. Not checked: the real Telegram and Discord
+services, language model providers, and the libraries named above.

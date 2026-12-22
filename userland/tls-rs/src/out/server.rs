@@ -26,6 +26,8 @@ const MAX_BODY: usize = 256 * 1024;
 const MAX_ALERT: usize = 8 * 1024;
 /// Запрос должен прийти целиком за это время.
 const REQUEST_TIME: Duration = Duration::from_secs(15);
+/// Ответ по частям (`stream = true`) — не дольше.
+const STREAM_TIME: Duration = Duration::from_secs(3600);
 /// Соединение без запросов держится столько.
 const IDLE_TIME: Duration = Duration::from_secs(30);
 
@@ -383,6 +385,7 @@ fn forward(
         per_minute,
         per_day,
         wait_s,
+        stream: by_parts,
     } = &c.kind
     else {
         return Err(Denied::new(503, "no channel"));
@@ -446,42 +449,34 @@ fn forward(
         silence: Duration::from_secs(*wait_s),
         ..Limits::default()
     };
+    // Ушёл ли запрос, неизвестно: повтор — с ключом идемпотентности.
+    let no_answer = |e| {
+        say!("{}: {shown}: {e}", c.name);
+        Denied::new(502, "no answer from the provider")
+    };
+    if *by_parts {
+        let limits = Limits {
+            deadline: STREAM_TIME,
+            ..limits
+        };
+        let reply = core
+            .http
+            .begin(method, &url, &headers, body, limits)
+            .map_err(no_answer)?;
+        say!("{}: {shown}: {}", c.name, reply.head.status);
+        return relay(core, c, reply, &hidden, stream);
+    }
     let answer = core
         .http
         .request_within(method, &url, &headers, body, limits)
-        .map_err(|e| {
-            // Ушёл ли запрос, неизвестно: повтор — с ключом идемпотентности.
-            say!("{}: {shown}: {e}", c.name);
-            Denied::new(502, "no answer from the provider")
-        })?;
+        .map_err(no_answer)?;
     say!("{}: {shown}: {}", c.name, answer.status);
-    let kind = answer
-        .header("content-type")
-        .unwrap_or("application/octet-stream");
-    let retry = answer.header("retry-after");
     // Отладочный адрес поставщика, который возвращает заголовки, выдал бы
     // ключ программе.
-    let leaks = |t: &[u8]| {
-        hidden
-            .iter()
-            .any(|key| https::find(t, key.as_bytes()).is_some())
-    };
-    if leaks(&answer.body) || leaks(kind.as_bytes()) || retry.is_some_and(|v| leaks(v.as_bytes())) {
-        core.warn_hourly(&format!("{}/leak", c.name), || {
-            format!(
-                "{}: the answer of the provider contains the key: withheld",
-                c.name
-            )
-        });
-        return Err(Denied::new(502, "the answer contains the key"));
+    if leaks(&hidden, &answer.body) {
+        return Err(withheld(core, c));
     }
-    let mut head = format!(
-        "HTTP/1.1 {} -\r\nContent-Type: {kind}\r\nConnection: close\r\n",
-        answer.status
-    );
-    if let Some(v) = retry {
-        head.push_str(&format!("Retry-After: {v}\r\n"));
-    }
+    let mut head = answer_head(core, c, &answer, &hidden)?;
     if answer.status != 204 && answer.status != 304 {
         head.push_str(&format!("Content-Length: {}\r\n", answer.body.len()));
     }
@@ -490,6 +485,123 @@ fn forward(
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(&answer.body));
     Ok(())
+}
+
+/// Есть ли в тексте ключ канала.
+fn leaks(hidden: &[String], text: &[u8]) -> bool {
+    hidden
+        .iter()
+        .any(|key| https::find(text, key.as_bytes()).is_some())
+}
+
+/// Ответ с ключом внутри: владельцу — предупреждение, программе — отказ.
+fn withheld(core: &Core, c: &Channel) -> Denied {
+    core.warn_hourly(&format!("{}/leak", c.name), || {
+        format!(
+            "{}: the answer of the provider contains the key: withheld",
+            c.name
+        )
+    });
+    Denied::new(502, "the answer contains the key")
+}
+
+/// Начало ответа программе: код и заголовки, которые она видит. Без длины и
+/// пустой строки.
+fn answer_head(
+    core: &Core,
+    c: &Channel,
+    answer: &https::Resp,
+    hidden: &[String],
+) -> Result<String, Denied> {
+    let kind = answer
+        .header("content-type")
+        .unwrap_or("application/octet-stream");
+    let retry = answer.header("retry-after");
+    if [Some(kind), retry]
+        .into_iter()
+        .flatten()
+        .any(|v| leaks(hidden, v.as_bytes()))
+    {
+        return Err(withheld(core, c));
+    }
+    let mut head = format!(
+        "HTTP/1.1 {} -\r\nContent-Type: {kind}\r\nConnection: close\r\n",
+        answer.status
+    );
+    if let Some(v) = retry {
+        head.push_str(&format!("Retry-After: {v}\r\n"));
+    }
+    Ok(head)
+}
+
+/// Сколько последних байт `text` могут быть началом ключа: они ждут
+/// следующей части.
+fn held(hidden: &[String], text: &[u8]) -> usize {
+    hidden
+        .iter()
+        .flat_map(|key| {
+            let key = key.as_bytes();
+            (1..key.len().min(text.len() + 1)).filter(move |&n| text.ends_with(&key[..n]))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Канал со `stream = true`: части ответа уходят программе по мере прихода.
+/// Обрыв и ключ в ответе — соединение закрывается без признака конца: принять
+/// начало за целый ответ программа не может.
+fn relay(
+    core: &Core,
+    c: &Channel,
+    mut reply: https::Reply,
+    hidden: &[String],
+    stream: &mut TcpStream,
+) -> Result<(), Denied> {
+    let mut head = answer_head(core, c, &reply.head, hidden)?;
+    let empty = matches!(reply.head.status, 204 | 304);
+    let chunked = !empty && reply.length.is_none();
+    if chunked {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    } else if let Some(n) = reply.length {
+        head.push_str(&format!("Content-Length: {n}\r\n"));
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).is_err() {
+        return Ok(());
+    }
+    let mut data: Vec<u8> = Vec::new();
+    loop {
+        let more = match reply.next() {
+            Ok(part) => part,
+            Err(e) => {
+                say!("{}: the answer is cut short: {e}", c.name);
+                return Ok(());
+            }
+        };
+        let last = more.is_none();
+        data.extend(more.unwrap_or_default());
+        if leaks(hidden, &data) {
+            withheld(core, c);
+            return Ok(());
+        }
+        let ready = data.len() - if last { 0 } else { held(hidden, &data) };
+        let mut wire = Vec::with_capacity(ready + 16);
+        if chunked && ready > 0 {
+            wire.extend_from_slice(format!("{ready:x}\r\n").as_bytes());
+        }
+        wire.extend(data.drain(..ready));
+        if chunked && ready > 0 {
+            wire.extend_from_slice(b"\r\n");
+        }
+        if chunked && last {
+            wire.extend_from_slice(b"0\r\n\r\n");
+        }
+        // Программа ушла: соединение с поставщиком закрывается вместе с
+        // `reply`, за остаток ответа никто не платит.
+        if stream.write_all(&wire).is_err() || last {
+            return Ok(());
+        }
+    }
 }
 
 /// Путь и строка запроса программы — после пути и строки запроса канала.
@@ -1107,6 +1219,214 @@ fields = ["q"]
         ] {
             assert_eq!(join(base, rest), want);
         }
+    }
+
+    #[test]
+    fn a_tail_that_may_begin_a_key_waits() {
+        let keys = ["abcab".to_string(), "xy".to_string()];
+        for (text, want) in [
+            ("", 0),
+            ("zz", 0),
+            ("zza", 1),
+            ("zabca", 4),
+            ("abcx", 1),
+            ("abc", 3),
+            ("xyz", 0),
+        ] {
+            assert_eq!(held(&keys, text.as_bytes()), want, "{text}");
+        }
+    }
+
+    /// Поставщик, который шлёт части по команде теста; канал `llm` со
+    /// `stream = true` и ключом `s3cret`.
+    fn streaming(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        Arc<Gate>,
+        std::sync::mpsc::Sender<&'static [u8]>,
+        TcpStream,
+        JoinHandle<()>,
+    ) {
+        let dir = scratch(name);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send, parts) = std::sync::mpsc::channel::<&'static [u8]>();
+        let provider = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            for part in parts {
+                if s.write_all(part).is_err() {
+                    return;
+                }
+            }
+        });
+        let policy = format!(
+            "[app.a]\nlisten = 7001\nchannels = [\"llm\"]\n[channel.llm]\nto = \"http://127.0.0.1:{port}/x\"\nsecret = \"k\"\noverflow = \"refuse\"\nper_day = 9\nstream = true\n"
+        );
+        let core = test_core(&dir, &policy);
+        std::fs::write(dir.join("secrets/k"), "s3cret").unwrap();
+        let gate = Arc::new(Gate::new(core, &dir.display().to_string()));
+        let (mut client, server) = pair();
+        client
+            .write_all(post("/llm", JSON, "{}").as_bytes())
+            .unwrap();
+        let g = gate.clone();
+        std::thread::spawn(move || serve(&g, &g.core.policy.apps[0], server, &|| false));
+        (dir, gate, send, client, provider)
+    }
+
+    /// Читает, пока не придёт `end`; дольше срока сокета не ждёт.
+    fn until(client: &mut TcpStream, end: &str) -> String {
+        let mut got = String::new();
+        let mut chunk = [0; 4096];
+        while !got.ends_with(end) {
+            let n = client
+                .read(&mut chunk)
+                .unwrap_or_else(|e| panic!("{e}: {got}"));
+            assert!(n > 0, "closed: {got}");
+            got.push_str(std::str::from_utf8(&chunk[..n]).unwrap());
+        }
+        got
+    }
+
+    const EVENTS: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    #[test]
+    fn parts_of_an_answer_arrive_before_its_end() {
+        let (dir, _gate, send, mut client, provider) = streaming("stream");
+        send.send(EVENTS).unwrap();
+        let head = until(&mut client, "\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200 -\r\n"), "{head}");
+        assert!(head.contains("Content-Type: text/event-stream\r\n"));
+        assert!(head.contains("Transfer-Encoding: chunked\r\n"));
+        // Ответ ещё не кончился, а событие уже у программы.
+        send.send(b"9\r\ndata: 1\n\n\r\n").unwrap();
+        until(&mut client, "9\r\ndata: 1\n\n\r\n");
+        // Блок поставщика разрезан посередине, хвост похож на начало ключа.
+        send.send(b"9\r\nda").unwrap();
+        until(&mut client, "2\r\nda\r\n");
+        send.send(b"ta: s3c\r\n").unwrap();
+        until(&mut client, "4\r\nta: \r\n");
+        send.send(b"0\r\n\r\n").unwrap();
+        until(&mut client, "3\r\ns3c\r\n0\r\n\r\n");
+        drop(send);
+        provider.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_split_between_parts_never_reaches_the_app() {
+        let (dir, gate, send, mut client, provider) = streaming("streamleak");
+        send.send(EVENTS).unwrap();
+        send.send(b"5\r\nok s3\r\n").unwrap();
+        until(&mut client, "3\r\nok \r\n");
+        send.send(b"4\r\ncret\r\n0\r\n\r\n").unwrap();
+        let mut rest = String::new();
+        client.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "", "neither the key nor the end of the body");
+        assert_eq!(gate.core.owner.warnings.lock().unwrap().len(), 1);
+        drop(send);
+        provider.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_stream_has_no_end() {
+        for (name, head, body) in [
+            ("cutchunk", EVENTS, &b"5\r\nhel"[..]),
+            (
+                "cutlength",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"[..],
+                &b"hel"[..],
+            ),
+        ] {
+            let (dir, _gate, send, mut client, provider) = streaming(name);
+            send.send(head).unwrap();
+            send.send(body).unwrap();
+            drop(send);
+            provider.join().unwrap();
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            assert!(got.contains("hel"), "{got}");
+            assert!(!got.contains("0\r\n\r\n"), "{got}");
+            if name == "cutlength" {
+                assert!(got.contains("Content-Length: 9\r\n"), "{got}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn other_answers_of_a_streaming_channel_keep_their_shape() {
+        for (name, raw, want) in [
+            (
+                "until",
+                &b"HTTP/1.0 200 OK\r\n\r\nhello"[..],
+                "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            ),
+            (
+                "none",
+                &b"HTTP/1.1 204 No Content\r\n\r\n"[..],
+                "Connection: close\r\n\r\n",
+            ),
+            (
+                "zero",
+                &b"HTTP/1.1 429 No\r\nRetry-After: 7\r\nContent-Length: 0\r\n\r\n"[..],
+                "Retry-After: 7\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "headleak",
+                &b"HTTP/1.1 200 OK\r\nContent-Type: s3cret\r\n\r\nx"[..],
+                "{\"error\":\"the answer contains the key\"}\n",
+            ),
+            (
+                "badhead",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n"[..],
+                "{\"error\":\"no answer from the provider\"}\n",
+            ),
+        ] {
+            let (dir, _gate, send, mut client, provider) = streaming(name);
+            send.send(raw).unwrap();
+            drop(send);
+            provider.join().unwrap();
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            assert!(got.ends_with(want), "{name}: {got}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Больше 4 МиБ: предел ответа, который собирается целиком, здесь не
+    /// действует, а программа ушла — поставщика закрывают.
+    #[test]
+    fn a_long_answer_passes_and_a_gone_app_stops_the_provider() {
+        let (dir, _gate, send, mut client, provider) = streaming("big");
+        const PART: &[u8] = &[b'x'; 64 * 1024];
+        send.send(b"HTTP/1.1 200 OK\r\nContent-Length: 6553600\r\n\r\n")
+            .unwrap();
+        for _ in 0..100 {
+            send.send(PART).unwrap();
+        }
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert!(got.len() > 6_553_600, "{}", got.len());
+        drop(send);
+        provider.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let (dir, _gate, send, client, provider) = streaming("gone");
+        send.send(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        drop(client);
+        // Поток поставщика кончается сам: запись в закрытое соединение.
+        let started = Instant::now();
+        while !provider.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            let _ = send.send(PART);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `wait` — сколько поставщик может молчать.
