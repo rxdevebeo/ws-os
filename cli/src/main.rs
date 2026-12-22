@@ -345,7 +345,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
             &["fresh", "no-watch"],
         )?),
         "status" => {
-            let a = Args::parse(rest, &["json"])?;
+            let a = Args::parse_with(rest, &[], &["json"])?;
             Ok(console::status(a.one("HOST")?, a.on("json"))?)
         }
         "logs" => {

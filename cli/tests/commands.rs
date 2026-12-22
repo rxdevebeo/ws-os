@@ -850,6 +850,7 @@ case "$*" in
   budgets) printf 'app memory_mib 120 512\n' ;;
   'metrics --json') echo '{"schema":1,"metrics":{"vol_used_blocks":50,"vol_blocks":1000}}' ;;
   uptime) ;;
+  'status --json') echo '{"schema":1}' ;;
   release | ps | 'log 20' | 'release rollback' | 'release confirm') echo "$*" ;;
   *) exit 2 ;;
 esac
@@ -885,6 +886,9 @@ esac
         String::from_utf8(out.stdout).unwrap()
     };
     assert_eq!(ok(&["status", "fixture"]), "release\nps\n");
+    // Ключ без значения: ни перед адресом, ни после он ничего не съедает.
+    assert_eq!(ok(&["status", "fixture", "--json"]), "{\"schema\":1}\n");
+    assert_eq!(ok(&["status", "--json", "fixture"]), "{\"schema\":1}\n");
     assert_eq!(ok(&["logs", "fixture", "20"]), "log 20\n");
     assert_eq!(
         ok(&["rollback", "fixture", "--no-reboot"]),
