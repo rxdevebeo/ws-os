@@ -37,6 +37,9 @@ start_server() {
     # stop_tpm (tools/swtpm.sh) — иначе swtpm упавшего теста работал бы дальше.
     trap 'sleep 0.5; kill $qemu 2>/dev/null || true; ! declare -F stop_tpm >/dev/null || stop_tpm' EXIT
 
+    # Загрузчик UEFI: прошивка сменила карту памяти перед выходом из её служб,
+    # и он повторяет выход (не вышло и второй раз — сброс, и ядра не будет).
+    local firmware_retry="Error retrieving the memory map for exiting the boot services"
     for ((i = 0; i < TIMEOUT; i++)); do
         grep -q "${WSOS_READY_LOG:-http: listening}" "$log" && return 0
         # Предупреждение о сбое прошлой загрузки (отчёт на томе, этап 16) —
@@ -44,7 +47,7 @@ start_server() {
         # WSOS_EXPECT_PANIC — ядро и должно упасть: ждём строку WSOS_READY_LOG.
         # WSOS_EXPECT_ERROR — образец строки ERROR, которая в этой загрузке и должна быть.
         [[ -n ${WSOS_EXPECT_PANIC:-} ]] ||
-            ! grep -v "the previous boot ended with a kernel failure" "$log" | grep -v -e "${WSOS_EXPECT_ERROR:-^\$}" | grep -q "ERROR\|EXCEPTION\|panic" || fail "ядро сообщило об ошибке"
+            ! grep -v -e "the previous boot ended with a kernel failure" -e "$firmware_retry" "$log" | grep -v -e "${WSOS_EXPECT_ERROR:-^\$}" | grep -q "ERROR\|EXCEPTION\|panic" || fail "ядро сообщило об ошибке"
         kill -0 $qemu 2>/dev/null || fail "QEMU завершился$([[ -s $log.reset ]] && echo "; регистры при сбросе: $log.reset")"
         sleep 1
     done
