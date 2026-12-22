@@ -1,14 +1,14 @@
 # Фиксация состава образа WS-OS (tools/lock.sh). Изменение — отдельный коммит:
 # новые версии и суммы, трасса вызовов, тесты; проверка — tools/audit.sh.
 toolchain nightly-2026-11-20
-cargo-lock 21a0590c9db2cddf9b9968226f6437a16ae7e018822fdcc7421977046dae8fba packages 181
+cargo-lock d6166c6bf6279ddf0a584fe666101d292a3ca017da3b8440f260ea3c0cefff90 packages 182
 cargo-lock-tls-rs a9fc98940b62036a07526208acf000ba121414db76c67ff822c233239d7bf903 packages 36
 vendor bootloader 0.11.17 eae1fbe97d4b3be883cbccbe1694b5e11004da3fd64fb69d1f10c769dc4df3d7
 vendor picoserve 0.21.0 c3e87be9a8b65365c01785d3044c5326babb1e032ed4894f6f8529faea4558f7
-vendor smoltcp 0.14.0 386605c61b689f7a9eb66077e7a9815ec08cf50dc14cb9dd98f005bf24d9dd5e
+vendor smoltcp 0.14.0 7eed17aa4ac851ab9534710b7a2512203b401d9e370435c91e56778ebc657ed2
 vendor sunset-async 0.6.0 b134d6f19eaaffc2f5e110bf5cec35d9ba450537b0a6c409010cb4df21b18929
 vendor sunset 0.6.0 224dc3124b086ed87af8e3cd6000823d60a504a25c5b5c11e8feaf5e72b601ee
-vendor virtio-drivers 0.13.0 465a32195ab9e30b591fd5efebea8b7c4250679ecdb4e7f4cb38fb8378987c7d
+vendor virtio-drivers 0.13.0 93fd25ea83299d3259200984c2f7c117d07f3a2bb2f10ba8616098850c36d58b
 bootloader 0.11.17
 bun 1.4.5 9b6bdba1fa0914b6adfe48e4438212e2c106d9199b77ba642a9b8a3968a49a59
 alpine-v3.24 musl 1.2.6-r3 e142255d0fa397f14318996bc10378093dcc069dc3dd1b6818c8f28a789c21da
@@ -137,9 +137,10 @@ app /app/mariadb-shop.js c3781da32f2744d58adcb588bda9bd99cf87d3d18121b631eac7e62
 app /app/memory-hog.js 60e537ecff0105c8fd8a092351045ab5b79b3a927e453d0083f1803351da3df2
 app /app/net-base.js 29e2074ef1fa626aeaa50392bea36536c6df6bad9b93d13fdfb67002d130ec73
 app /app/net-hog.js 18029d7d131ebbc50e38b3003471697172ed43bc6fca55b39e280889f71abe13
+app /app/net-worker.js 52d699d61cd66a3aadae64cc266406dfbf3c2882539f4de1534c84979ad9b4bd
 app /app/net.js 53a3b197610d78ba0d2c64f036740844d2b944eed2d3292ff3e76e79ff5f466e
 app /app/noexec.js bfdfc2090a64425267e2875ce31cbe265e21ca69e9ca8c3b4b13df2d000aaf3c
-app /app/out-app.js 40990605de8293d59af3aebf16e11b6d59ac12c34832685c57f90d19b7e7f014
+app /app/out-app.js 091c77bf820a51707c7c449abb8c3e79dc3cabbf1fac360c127a3af6375a8e0e
 app /app/private-net.js 00c6227b807f7044b9b1e43c1d76b6f931c408d244861e4877a70d742cf10328
 app /app/quota-db.js 22efb5728c1d4d916a569483bf0ea7a2903b926a1d2b055f683f0d3f01c5f85b
 app /app/quota-hog.js 5deb4d25200fed81374367a068b2681879050c02c0b3c2168d32ee15c7c804d9
