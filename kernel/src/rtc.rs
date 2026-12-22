@@ -55,7 +55,7 @@ fn read_raw() -> Option<Raw> {
     let mut reads = 0;
     while updating() {
         reads += 1;
-        if reads >= UPDATE_READS || crate::time::uptime_us() - start > UPDATE_US {
+        if reads >= UPDATE_READS || crate::time::uptime_us().saturating_sub(start) > UPDATE_US {
             return None;
         }
         core::hint::spin_loop();
