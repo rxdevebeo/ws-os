@@ -516,6 +516,14 @@ fn is_notifier(t: &Thread) -> bool {
         .is_some_and(|p| p.notify)
 }
 
+/// Синтетический файл по пути с `/` в конце (`/dev/null/`) — `ENOTDIR`.
+fn as_asked(path: &str, f: &OpenFile) -> Result<(), i64> {
+    if fs::wants_dir(path) && f.mode & S_IFMT != S_IFDIR {
+        return Err(-fs::ENOTDIR);
+    }
+    Ok(())
+}
+
 /// Синтетический файл для `stat`, `statfs`, `access`: размер секрета в
 /// `/run/secrets/` — тоже сведение о нём, и оно идёт в журнал аудита, как
 /// открытие (аудит 2026-12-16, M11).
@@ -874,6 +882,10 @@ pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64)
     if flags & O_TMPFILE == O_TMPFILE {
         return -EOPNOTSUPP;
     }
+    // Как в Linux: файл с `/` в конце имени не создают, есть он или нет.
+    if flags & O_CREAT != 0 && fs::wants_dir(&path) {
+        return -fs::EISDIR;
+    }
     let cloexec = flags & O_CLOEXEC != 0;
     let full = match base_dir(t, dirfd, &path) {
         Ok(base) => fs::normalize(&base, &path),
@@ -922,6 +934,7 @@ pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64)
             .install(special(FileKind::Sys(sys), &full, S_IFREG | 0o600), cloexec);
     }
     if let Some(file) = tri!(synthetic(t, &full)) {
+        tri!(as_asked(&path, &file));
         let secret = file.secret_name().and(full.strip_prefix("/run/secrets/"));
         // Синтетические файлы только для чтения; /dev/null — и на запись.
         if (writing || flags & (O_CREAT | O_TRUNC) != 0) && !matches!(file.kind, FileKind::Null) {
@@ -958,7 +971,7 @@ pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64)
             crate::breach::report(&t.proc, crate::breach::Act::Secret, name);
         }
     }
-    let follow = flags & O_NOFOLLOW == 0;
+    let follow = flags & O_NOFOLLOW == 0 || fs::wants_dir(&path);
     // `O_CREAT` на готовый файл — ещё не запись: дальше его только читают.
     let modifies = writing || flags & (O_CREAT | O_TRUNC) != 0;
     if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
@@ -1993,8 +2006,9 @@ pub fn fstatat(t: &mut Thread, dirfd: i64, path_addr: u64, out: u64, flags: u64)
         Ok(base) => fs::normalize(&base, &path),
         Err(e) => return e,
     };
-    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0 || fs::wants_dir(&path);
     let b = if let Some(f) = tri!(synthetic_meta(t, &full)) {
+        tri!(as_asked(&path, &f));
         file_stat(t, &f)
     } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
         let (mode, ino, size, times) = tri!(stored::stat(&p));
@@ -2044,8 +2058,9 @@ pub fn statx(
             Ok(base) => fs::normalize(&base, &path),
             Err(e) => return e,
         };
-        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0 || fs::wants_dir(&path);
         if let Some(f) = tri!(synthetic_meta(t, &full)) {
+            tri!(as_asked(&path, &f));
             file_stat(t, &f)
         } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
             let (mode, ino, size, times) = tri!(stored::stat(&p));
@@ -2090,7 +2105,8 @@ pub fn faccessat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
         Ok(base) => fs::normalize(&base, &path),
         Err(e) => return e,
     };
-    if tri!(synthetic_meta(t, &full)).is_some() {
+    if let Some(f) = tri!(synthetic_meta(t, &full)) {
+        tri!(as_asked(&path, &f));
         // Синтетические файлы — только для чтения (W_OK = 2), кроме /dev/null.
         return if mode & 2 != 0 && full != "/dev/null" {
             -EACCES
@@ -2673,10 +2689,18 @@ pub fn renameat(
     let from = tri!(place_to_change(t, olddir, &old, false));
     let to = tri!(place_to_change(t, newdir, &new, false));
     if from.is_some() || to.is_some() {
+        if let Some(from) = from.as_ref().filter(|_| fs::wants_dir(&new))
+            && tri!(stored::stat(from)).0 != stored::DIR_MODE
+        {
+            return -fs::ENOTDIR;
+        }
         return stored::rename(from, to, flags & RENAME_NOREPLACE != 0);
     }
     let base = tri!(base_dir(t, olddir, &old));
-    let (from, _) = tri!(fs_lookup(t, &base, &old, false));
+    let (from, node) = tri!(fs_lookup(t, &base, &old, false));
+    if fs::wants_dir(&new) && !matches!(node.kind, Kind::Dir) {
+        return -fs::ENOTDIR;
+    }
     let to = tri!(new_path(t, newdir, &new));
     if is_synthetic_area(&from)
         || is_synthetic_area(&to)
@@ -2707,7 +2731,7 @@ pub fn symlinkat(t: &mut Thread, target_addr: u64, dirfd: i64, path_addr: u64) -
         return -EPERM; // ссылок в хранилище нет
     }
     let canon = tri!(new_path(t, dirfd, &path));
-    if target.is_empty() {
+    if target.is_empty() || fs::wants_dir(&path) {
         return -fs::ENOENT;
     }
     if write_denied(t, &canon) {
@@ -2739,6 +2763,9 @@ pub fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new_addr:
             Ok(_) => -fs::EEXIST,
             Err(_) => -EPERM,
         };
+    }
+    if fs::wants_dir(&new) {
+        return -fs::ENOENT;
     }
     if write_denied(t, &from) || write_denied(t, &to) {
         return -EACCES;

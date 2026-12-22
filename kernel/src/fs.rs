@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 pub use wsos_tmpfs::{
     EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, S_IFCHR, S_IFDIR,
-    S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Times, normalize,
+    S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Times, normalize, wants_dir,
 };
 
 /// Узел дерева: файл архива (срез ramdisk), файл в памяти, каталог, ссылка.

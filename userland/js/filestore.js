@@ -141,6 +141,10 @@ function rules() {
   is("chmod", code(() => fs.chmodSync(`${p}/a`, 0o600)), "ok");
   is("каталог как файл", code(() => fs.readFileSync(p)), "EISDIR");
   is("файл как каталог", code(() => fs.statSync(`${p}/a/b`)), "ENOTDIR");
+  is("файл с / в конце", code(() => fs.statSync(`${p}/a/`)), "ENOTDIR");
+  is("открыть файл с / в конце", code(() => fs.readFileSync(`${p}/a/`)), "ENOTDIR");
+  is("удалить файл с / в конце", code(() => fs.unlinkSync(`${p}/a/`)), "ENOTDIR");
+  is("каталог с / в конце", code(() => fs.statSync(`${p}/`)), "ok");
   is("rmdir непустого", code(() => fs.rmdirSync(p)), "ENOTEMPTY");
   fs.writeFileSync(`${p}/empty`, "");
   is("пустой файл", fs.statSync(`${p}/empty`).size, 0);

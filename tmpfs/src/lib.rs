@@ -266,6 +266,12 @@ pub fn parent_of(path: &str) -> &str {
     }
 }
 
+/// Путь требует каталога: в конце `/` или `/.`. [`normalize`] это теряет, а
+/// программы на это полагаются: `x.php/` — не файл `x.php` (`ENOTDIR`).
+pub fn wants_dir(path: &str) -> bool {
+    path == "." || path.ends_with('/') || path.ends_with("/.")
+}
+
 /// Абсолютный путь без `.`, `..` и лишних `/` (символьные ссылки не раскрываются).
 pub fn normalize(cwd: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -649,6 +655,8 @@ impl<'d, F: FileData> Tree<'d, F> {
 
     /// Находит узел по пути относительно `cwd`. `follow` — раскрывать ли
     /// символьную ссылку в последнем компоненте. Возвращает канонический путь.
+    /// Не каталог при пути с `/` в конце ([`wants_dir`]) — `ENOTDIR`; ссылка без
+    /// `follow` — тоже: `rmdir ссылка/` не трогает каталог, на который она ведёт.
     pub fn lookup(
         &self,
         cwd: &str,
@@ -659,6 +667,7 @@ impl<'d, F: FileData> Tree<'d, F> {
             return Err(-ENAMETOOLONG);
         }
         let start = normalize(cwd, path);
+        let mut dir = wants_dir(path);
         // Компоненты разбираются по одному, ссылки раскрываются по пути.
         let mut comps: Vec<String> = start
             .split('/')
@@ -674,6 +683,7 @@ impl<'d, F: FileData> Tree<'d, F> {
             let node = self.node(&candidate).ok_or(-ENOENT)?;
             match &node.kind {
                 Kind::Symlink(target) if !last || follow => {
+                    dir |= last && wants_dir(target);
                     links += 1;
                     if links > MAX_LINKS {
                         return Err(-ELOOP);
@@ -699,6 +709,9 @@ impl<'d, F: FileData> Tree<'d, F> {
             }
         }
         let node = self.node(&current).ok_or(-ENOENT)?.clone();
+        if dir && !matches!(node.kind, Kind::Dir) {
+            return Err(-ENOTDIR);
+        }
         Ok((current, node))
     }
 

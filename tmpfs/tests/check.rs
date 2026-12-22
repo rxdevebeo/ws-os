@@ -768,3 +768,39 @@ fn tmp_names_are_counted_per_program() {
     assert_eq!(t.max_nodes(), max);
     assert_eq!(t.area_names("/tmp/.apps/a"), None);
 }
+
+#[test]
+fn trailing_slash_means_directory() {
+    use wsos_tmpfs::{ENOTDIR, Kind, wants_dir};
+    let (mut t, _) = wsos_tmpfs::Tree::<wsos_tmpfs::check::TestFile>::from_cpio(&[], 16, |_| true);
+    let link = |to: &str| Kind::Symlink(to.into());
+    for (path, kind) in [
+        ("/d", Kind::Dir),
+        ("/f", Kind::File(b"x")),
+        ("/to-d", link("d")),
+        ("/to-f", link("/f")),
+        ("/slash", link("f/")),
+    ] {
+        t.insert(path.into(), kind, 0o644).unwrap();
+    }
+    let at = |path: &str, follow| t.lookup("/", path, follow).map(|(canon, _)| canon);
+    for path in [
+        "/f/", "/f//", "/f/.", "f/./", "/to-f/", "/slash", "/d/../f/",
+    ] {
+        assert_eq!(at(path, true), Err(-ENOTDIR), "{path}");
+    }
+    // Без раскрытия ссылки её цель не подставляется: удалять нечего.
+    assert_eq!(at("/to-d/", false), Err(-ENOTDIR));
+    assert_eq!(at("/slash", false).as_deref(), Ok("/slash"));
+    for (path, canon) in [
+        ("/d/", "/d"),
+        ("/d/.", "/d"),
+        ("/to-d/", "/d"),
+        ("/", "/"),
+        (".", "/"),
+        ("/f", "/f"),
+    ] {
+        assert_eq!(at(path, true).as_deref(), Ok(canon), "{path}");
+    }
+    assert!(!wants_dir("/a.") && !wants_dir("/a/..b") && !wants_dir(""));
+}

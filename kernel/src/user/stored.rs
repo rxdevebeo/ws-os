@@ -79,7 +79,18 @@ pub struct Place {
 
 /// Место в хранилище, если `path` ведёт в `/files` или `/db`; `follow` —
 /// раскрывать ли ссылку в последнем компоненте. `None` — путь обычного дерева.
+/// Файл по пути с `/` в конце — `ENOTDIR`, как у `Tree::lookup`.
 pub fn place(t: &Thread, dirfd: i64, path: &str, follow: bool) -> Result<Option<Place>, i64> {
+    let place = find(t, dirfd, path, follow)?;
+    if let Some(p) = place.as_ref().filter(|_| fs::wants_dir(path))
+        && stat(p).is_ok_and(|(mode, ..)| mode != DIR_MODE)
+    {
+        return Err(-ENOTDIR);
+    }
+    Ok(place)
+}
+
+fn find(t: &Thread, dirfd: i64, path: &str, follow: bool) -> Result<Option<Place>, i64> {
     let policy = &t.proc.policy;
     if policy.files.is_none() && policy.db.is_none() || path.is_empty() {
         return Ok(None);

@@ -1,7 +1,10 @@
 // Отдача файлов без копирования и файлы в памяти (tools/test-bun.sh, ONLY=files):
 // sendfile (Response с Bun.file), copy_file_range (Bun.write, fs.copyFileSync),
 // MAP_SHARED (Bun.mmap), файл больше кучи ядра (16 МиБ), /etc/passwd и /etc/group.
-import { closeSync, copyFileSync, ftruncateSync, openSync, readFileSync, statSync, writeSync } from "node:fs";
+import {
+  closeSync, copyFileSync, existsSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync,
+  rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync,
+} from "node:fs";
 
 const results = [];
 const check = (ok, what) => {
@@ -97,6 +100,53 @@ await attempt("/etc/passwd", async () => {
   check(/^root:x:0:0:root:\/:\/bin\/false$/m.test(readFileSync("/etc/passwd", "utf8")), "/etc/passwd has uid 0 with home /");
   check(/^root:x:0:$/m.test(readFileSync("/etc/group", "utf8")), "/etc/group has gid 0");
   check(statSync("/etc/passwd").isFile(), "stat /etc/passwd");
+});
+
+// `/` в конце пути — это каталог: `x.php/` не должен открыть `x.php` в обход
+// правил по расширению. Коды — как в Linux.
+await attempt("trailing slash", async () => {
+  const code = (f) => {
+    try {
+      f();
+      return "ok";
+    } catch (e) {
+      return e.code;
+    }
+  };
+  const d = "/tmp/slash";
+  mkdirSync(`${d}/dir`, { recursive: true });
+  writeFileSync(`${d}/f`, "x");
+  symlinkSync("f", `${d}/to-file`);
+  symlinkSync("dir", `${d}/to-dir`);
+  symlinkSync("f/", `${d}/to-slash`);
+  const cases = [
+    ["stat file/", () => statSync(`${d}/f/`), "ENOTDIR"],
+    ["stat file/.", () => statSync(`${d}/f/.`), "ENOTDIR"],
+    ["lstat file/", () => lstatSync(`${d}/f/`), "ENOTDIR"],
+    ["open file/", () => openSync(`${d}/f/`, "r"), "ENOTDIR"],
+    ["open release file/", () => openSync("/app/test.js/", "r"), "ENOTDIR"],
+    ["stat /dev/null/", () => statSync("/dev/null/"), "ENOTDIR"],
+    ["stat link to file/", () => statSync(`${d}/to-file/`), "ENOTDIR"],
+    ["stat link whose target ends with /", () => statSync(`${d}/to-slash`), "ENOTDIR"],
+    ["create file/", () => writeFileSync(`${d}/new/`, "x"), "EISDIR"],
+    ["unlink file/", () => unlinkSync(`${d}/f/`), "ENOTDIR"],
+    ["rename file/", () => renameSync(`${d}/f/`, `${d}/g`), "ENOTDIR"],
+    ["rename file to new/", () => renameSync(`${d}/f`, `${d}/g/`), "ENOTDIR"],
+    ["link to new/", () => linkSync(`${d}/f`, `${d}/g/`), "ENOENT"],
+    ["symlink at new/", () => symlinkSync("f", `${d}/g/`), "ENOENT"],
+    ["rmdir link to dir/", () => rmdirSync(`${d}/to-dir/`), "ENOTDIR"],
+    ["stat dir/", () => statSync(`${d}/dir/`), "ok"],
+    ["stat link to dir/", () => statSync(`${d}/to-dir/`), "ok"],
+    ["mkdir new/", () => mkdirSync(`${d}/made/`), "ok"],
+    ["rename dir/ to new/", () => renameSync(`${d}/made/`, `${d}/moved/`), "ok"],
+    ["rmdir dir/", () => rmdirSync(`${d}/moved/`), "ok"],
+  ];
+  for (const [what, f, want] of cases) {
+    const got = code(f);
+    check(got === want, `${what}: ${got}${got === want ? "" : `, expected ${want}`}`);
+  }
+  check(lstatSync(`${d}/to-dir/`).isDirectory(), "lstat link to dir/ follows the link");
+  check(existsSync(`${d}/dir`) && readFileSync(`${d}/f`, "utf8") === "x" && !existsSync(`${d}/g`) && !existsSync(`${d}/new`), "refused calls changed nothing");
 });
 
 server.stop(true);
