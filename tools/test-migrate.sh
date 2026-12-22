@@ -120,7 +120,7 @@ manifest "$work/m.toml" 1
 manifest "$work/mx.toml" 2 'mode = "exclusive"'
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$(app v1 1 ok)")
 
-export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=900 APP_PORT=3000 \
+export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 APP_PORT=3000 \
     DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
 trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
 app_url=http://127.0.0.1:$((HOST_PORT + 2))
@@ -129,6 +129,8 @@ ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o Us
 console() { timeout 300 ssh "${ssh_opts[@]}" wsos@127.0.0.1 "$@"; }
 slow=1
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=8
+# Без KVM программы поднимаются дольше: запросы ждут их дольше 30 с.
+export WSOS_GATEWAY_DRAIN_HOLD_MS=$((30000 * slow)) LOAD_TIMEOUT_S=$((60 * slow)) TIMEOUT=$((900 * slow))
 wait_log() {
     for ((i = 0; i < $2 * slow; i++)); do
         grep -aq "$1" "$log" && return 0
@@ -175,13 +177,13 @@ reboot_wait() { # reboot_wait [КОМАНДА КОНСОЛИ...]
 # (/work 3 с), начатых до команды. Печатает коды и версии ответов.
 under_load() { # under_load КОМАНДА...
     python3 -I - "$app_url" "$@" <<'EOF'
-import collections, subprocess, sys, threading, time, urllib.request, urllib.error
+import collections, os, subprocess, sys, threading, time, urllib.request, urllib.error
 app, cmd = sys.argv[1], sys.argv[2:]
 codes, versions, slow = collections.Counter(), collections.Counter(), collections.Counter()
 stop = threading.Event()
 def get(path):
     try:
-        with urllib.request.urlopen(app + path, timeout=60) as r:
+        with urllib.request.urlopen(app + path, timeout=float(os.environ["LOAD_TIMEOUT_S"])) as r:
             return r.status, r.read().decode()
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()

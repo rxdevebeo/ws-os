@@ -16,6 +16,11 @@ license = "MIT OR Apache-2.0"
 [profile.dev]
 panic = "abort"
 
+# Ядро сверяет SHA-256 базового слоя (100 МиБ) при каждой загрузке; без
+# оптимизации в QEMU без KVM это больше минуты.
+[profile.dev.package.sha2]
+opt-level = 3
+
 # Перебор состояний в тестах планировщика проходит те же состояния быстрее.
 [profile.test.package.wsos-runq]
 opt-level = 2

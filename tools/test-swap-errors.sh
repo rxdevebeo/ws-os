@@ -105,7 +105,7 @@ wait_get "$app_url/" v1
 wait_get "$near_url/" "near v1"
 (
     while :; do
-        curl --silent --max-time 10 --output /dev/null "$app_url/" "$near_url/" || true
+        curl --silent --max-time 10 --output /dev/null --output /dev/null "$app_url/" "$near_url/" || true
         sleep 0.1
     done
 ) &
