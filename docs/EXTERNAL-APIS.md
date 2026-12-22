@@ -392,13 +392,41 @@ await fetch(`http://127.0.0.1:7001/s3/photos/${id}.jpg`, {
   picture. Leave it out if it uploads files of different types.
 - `*` is one part of the path. Files in nested folders need a rule for each
   depth: `PUT /photos/*/*`. Use letters, digits and `-_.~@:!` in names.
-- Use plain requests, not the AWS SDK: it signs requests itself and may wrap the
-  body in its own format, which the gateway refuses with `415`.
+- Plain requests are enough, but the AWS SDK works too, see
+  [below](#the-aws-sdk).
 - Give the key the narrowest policy in AWS too: this bucket and these actions
   only.
 - On an EC2 machine you do not need a key at all: give the machine a role and
   write `role = "ec2"` instead of `key_id` and `secret`. Only the gateway needs
   `169.254.169.254:80` in `outbound`; never give it to the application.
+
+### The AWS SDK
+
+Point the SDK at the gateway and give it any key: the gateway drops its
+signature, takes the file out of the SDK's own wrapping and signs the request
+again.
+
+```js
+const s3 = new S3Client({
+  endpoint: "http://127.0.0.1:7001/s3",
+  forcePathStyle: true,
+  region: "eu-central-1",
+  credentials: { accessKeyId: "none", secretAccessKey: "none" },
+});
+```
+
+- The SDK puts the bucket in the path, so the bucket moves from `to` to the
+  rules: `to = "https://s3.eu-central-1.amazonaws.com"` and
+  `request = "PUT /my-bucket/photos/*"`.
+- The SDK for JavaScript adds the name of the operation to the address. Allow it:
+  `fields = ["?x-id"]` in a rule with `body = "raw"`, `body = "query"` with
+  `fields = ["x-id"]` in a rule for `GET`.
+- Only headers from `forward` go further. An option of the SDK that becomes a
+  header (`Metadata`, `CacheControl`) has no effect until that header is there.
+- Links signed by the SDK (`getSignedUrl`) do not work: they carry the signature
+  of the key you gave it.
+- Large files that the SDK uploads in parts need rules for the requests of a
+  multipart upload. It is simpler to raise `body_mib` and send one request.
 
 ## Example: DynamoDB
 
@@ -533,4 +561,6 @@ check, against a local server, keys in the path, the query string and headers,
 `final`, `wait`, `stream`, forms with files, all three ways to get a token, the AWS
 and HMAC signatures, fixed headers, a client certificate and messages of a
 WebSocket. Not checked: the real services (Telegram, Discord,
-Google, Microsoft, AWS and roles of its machines, language model providers) and the libraries named above.
+Google, Microsoft, AWS and roles of its machines, language model providers) and the
+libraries named above. For the AWS SDK only the format of its requests is
+checked, not the SDK itself.

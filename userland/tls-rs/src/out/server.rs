@@ -153,12 +153,16 @@ fn serve(gate: &Gate, app: &App, mut stream: TcpStream, crowded: &dyn Fn() -> bo
             limit: body_limit(gate, app, target),
             large: &app.large,
         };
-        let request = match read_request(&mut stream, &mut wire, Instant::now(), &room) {
+        let mut request = match read_request(&mut stream, &mut wire, Instant::now(), &room) {
             Ok(Some(r)) => r,
             Ok(None) => return,
             Err((status, why)) => return refuse(&stream, &Denied::new(status, why)),
         };
-        match answer(gate, app, &request, &mut stream) {
+        let answered = match channel(gate, app, &request.target) {
+            Some((_, c)) if c.aws.is_some() => unwrap(&mut request),
+            _ => Ok(()),
+        };
+        match answered.and_then(|()| answer(gate, app, &request, &mut stream)) {
             Ok(None) => return,
             Ok(Some((status, body))) => {
                 let keep = request.keep_alive && !crowded();
@@ -195,17 +199,25 @@ fn wait(stream: &mut TcpStream, wire: &mut Vec<u8>) -> bool {
 /// Ответ JSON; `None` — ответ получателя уже передан программе.
 type Answer = Result<Option<(u16, String)>, Denied>;
 
-fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answer {
-    let path = r.target.strip_prefix('/').unwrap_or("");
-    let end = path.find(['/', '?']).unwrap_or(path.len());
-    let (name, rest) = path.split_at(end);
-    let channels = &gate.core.policy.channels;
-    let (i, c) = app
-        .channels
+/// Имя канала и остаток адреса.
+fn split(target: &str) -> (&str, &str) {
+    let path = target.strip_prefix('/').unwrap_or("");
+    path.split_at(path.find(['/', '?']).unwrap_or(path.len()))
+}
+
+/// Канал, в который пишет программа, если он ей дан.
+fn channel<'a>(gate: &'a Gate, app: &App, target: &str) -> Option<(usize, &'a Channel)> {
+    let name = split(target).0;
+    app.channels
         .iter()
-        .map(|&i| (i, &channels[i]))
+        .map(|&i| (i, &gate.core.policy.channels[i]))
         .find(|(_, c)| c.name == name)
+}
+
+fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answer {
+    let (i, c) = channel(gate, app, &r.target)
         .ok_or_else(|| Denied::new(404, "this app has no such channel"))?;
+    let rest = split(&r.target).1;
     // Тело сжато или обёрнуто (`aws-chunked`), а заголовок об этом дальше не
     // идёт: получатель принял бы испорченное содержимое.
     if let Some((name, _)) = r.headers.iter().find(|(n, v)| {
@@ -238,6 +250,36 @@ fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answe
         Kind::Refuse { .. } => forward(&gate.core, c, r, rest, stream).map(|()| None),
         Kind::Lines { .. } => Err(Denied::new(404, "this app has no such channel")),
     }
+}
+
+/// Снимает обёртку AWS SDK. Старые клиенты называют её только в
+/// `x-amz-content-sha256`: без проверки она осталась бы внутри файла.
+fn unwrap(r: &mut Incoming) -> Result<(), Denied> {
+    let named = |name: &str| {
+        let mut all = r
+            .headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name));
+        all.next().map(|(_, v)| v.trim())
+    };
+    let coded = named("content-encoding").is_some_and(|v| v.eq_ignore_ascii_case("aws-chunked"));
+    let streamed = named("x-amz-content-sha256").is_some_and(|v| v.starts_with("STREAMING-"));
+    if !coded && !streamed {
+        return Ok(());
+    }
+    let bad = || Denied::new(400, "bad aws-chunked body");
+    let length = named("x-amz-decoded-content-length")
+        .map(|v| v.parse::<usize>().map_err(|_| bad()))
+        .transpose()?;
+    super::aws::unwrap(&mut r.body).ok_or_else(bad)?;
+    if length.is_some_and(|n| n != r.body.len()) {
+        return Err(bad());
+    }
+    if coded {
+        r.headers
+            .retain(|(n, _)| !n.eq_ignore_ascii_case("content-encoding"));
+    }
+    Ok(())
 }
 
 fn only_post(r: &Incoming, rest: &str) -> Result<(), Denied> {
@@ -904,13 +946,8 @@ impl Drop for Large {
 
 /// Предел тела у канала, в который пишет программа.
 fn body_limit(gate: &Gate, app: &App, target: &str) -> usize {
-    let name = target.strip_prefix('/').unwrap_or("");
-    let name = name.split(['/', '?']).next().unwrap_or("");
-    app.channels
-        .iter()
-        .map(|&i| &gate.core.policy.channels[i])
-        .find(|c| c.name == name)
-        .and_then(|c| match c.kind {
+    channel(gate, app, target)
+        .and_then(|(_, c)| match c.kind {
             Kind::Refuse { max_body, .. } => max_body,
             _ => None,
         })
@@ -1821,32 +1858,78 @@ fields = ["q"]
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Подпись AWS уходит с запросом, ключ — нет; тело в чужой обёртке не
-    /// принимается.
+    /// Подпись AWS уходит с запросом, ключ — нет; обёртка и подпись AWS SDK
+    /// сняты.
     #[test]
     fn a_signed_upload_carries_no_key() {
         let dir = scratch("aws");
         let server = upstream(vec![
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
         ]);
         let policy = format!(
-            "[app.shop]\nlisten = 7001\nchannels = [\"s3\"]\n[aws.main]\nkey_id = \"AKIA1\"\nsecret = \"aws_key\"\nregion = \"eu-central-1\"\nservice = \"s3\"\n[channel.s3]\nto = \"{}\"\naws = \"main\"\noverflow = \"refuse\"\n[allow.put]\nchannel = \"s3\"\nrequest = \"PUT /*\"\nbody = \"raw\"\nper_day = 9\n",
+            "[app.shop]\nlisten = 7001\nchannels = [\"s3\"]\n[aws.main]\nkey_id = \"AKIA1\"\nsecret = \"aws_key\"\nregion = \"eu-central-1\"\nservice = \"s3\"\n[channel.s3]\nto = \"{}\"\naws = \"main\"\noverflow = \"refuse\"\n[allow.put]\nchannel = \"s3\"\nrequest = \"PUT /*\"\nbody = \"raw\"\nfields = [\"?x-id\"]\nper_day = 9\n",
             server.url
         );
         let core = test_core(&dir, &policy);
         std::fs::write(dir.join("secrets/aws_key"), "s3cret").unwrap();
         let gate = Arc::new(Gate::new(core, &dir.display().to_string()));
         let put = post("/s3/a@b.txt", "text/plain", "hello").replacen("POST", "PUT", 1);
-        let wrapped = put.replacen("\r\n", "\r\nContent-Encoding: aws-chunked\r\n", 1);
-        let answer = ask(&gate, 0, &wrapped);
-        assert!(answer.starts_with("HTTP/1.1 415 -"), "{answer}");
+        for (coding, status) in [
+            ("gzip", 415),
+            ("aws-chunked, gzip", 415),
+            ("aws-chunked", 400),
+        ] {
+            let wrapped = put.replacen("\r\n", &format!("\r\nContent-Encoding: {coding}\r\n"), 1);
+            let answer = ask(&gate, 0, &wrapped);
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} -")),
+                "{answer}"
+            );
+        }
         assert!(ask(&gate, 0, &put).ends_with("\r\n\r\nok"));
-        let sent = &server.requests()[0];
+        // Как у SDK: своя подпись ненастоящим ключом и тело частями.
+        let sdk = |extra: &str| {
+            post(
+                "/s3/b.txt?x-id=PutObject",
+                "text/plain",
+                "5;chunk-signature=ab\r\nhello\r\n0;chunk-signature=cd\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n",
+            )
+            .replacen("POST", "PUT", 1)
+            .replacen(
+                "\r\n",
+                &format!("\r\nAuthorization: AWS4-HMAC-SHA256 Credential=FAKE/1\r\nX-Amz-Date: 1\r\nX-Amz-Trailer: x-amz-checksum-crc32\r\n{extra}\r\n"),
+                1,
+            )
+        };
+        let streamed = "X-Amz-Content-Sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+        let short = format!("{streamed}\r\nX-Amz-Decoded-Content-Length: 4");
+        assert!(ask(&gate, 0, &sdk(&short)).starts_with("HTTP/1.1 400 -"));
+        let full = "Content-Encoding: aws-chunked\r\nX-Amz-Decoded-Content-Length: 5";
+        for extra in [streamed, full] {
+            assert!(ask(&gate, 0, &sdk(extra)).ends_with("\r\n\r\nok"));
+        }
+        let requests = server.requests();
+        let sent = &requests[0];
         assert!(!sent.contains("s3cret"));
         assert!(sent.contains("/a%40b.txt HTTP/1.1\r\n"), "{sent}");
         assert!(sent.contains("\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIA1/"));
         assert!(sent.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date,"));
         assert!(sent.ends_with("\r\n\r\nhello"));
+        for sent in &requests[1..] {
+            assert!(sent.ends_with("\r\n\r\nhello"), "{sent}");
+            assert!(
+                sent.contains("Credential=AKIA1/") && !sent.contains("FAKE"),
+                "{sent}"
+            );
+            let lower = sent.to_ascii_lowercase();
+            assert!(
+                !lower.contains("streaming-") && !lower.contains("aws-chunked"),
+                "{sent}"
+            );
+            assert!(!lower.contains("x-amz-trailer"), "{sent}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

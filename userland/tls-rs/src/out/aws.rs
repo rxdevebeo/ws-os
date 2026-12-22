@@ -132,6 +132,54 @@ pub fn sign(
     Ok((format!("{scheme}://{host}{path}{query}"), own))
 }
 
+/// Тело в обёртке AWS SDK (`aws-chunked`): части `РАЗМЕР[;подпись]`, за нулевой
+/// — концовка с контрольной суммой. Остаются данные; подписи частей и концовка
+/// отбрасываются: запрос шлюз подписывает сам, целиком. `None` — обёртка
+/// испорчена.
+pub fn unwrap(body: &mut Vec<u8>) -> Option<()> {
+    /// Строка размера с подписью — около 90 байт.
+    const LINE: usize = 512;
+    let line = |body: &[u8], at: usize| {
+        let rest = body.get(at..)?;
+        let rest = &rest[..rest.len().min(LINE)];
+        rest.windows(2).position(|w| w == b"\r\n")
+    };
+    let (mut from, mut to) = (0, 0);
+    loop {
+        let len = line(body, from)?;
+        let head = &body[from..from + len];
+        let size = head.split(|&b| b == b';').next()?;
+        if size.is_empty() || size.len() > 8 || !size.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let size = usize::from_str_radix(std::str::from_utf8(size).ok()?, 16).ok()?;
+        from += len + 2;
+        if size == 0 {
+            break;
+        }
+        let end = from.checked_add(size)?;
+        if body.get(end..end + 2)? != b"\r\n" {
+            return None;
+        }
+        body.copy_within(from..end, to);
+        to += size;
+        from = end + 2;
+    }
+    // Концовка: строки `имя:значение` до пустой; пустую ставят не все.
+    while from < body.len() {
+        let len = line(body, from)?;
+        if len != 0 && !body[from..from + len].contains(&b':') {
+            return None;
+        }
+        from += len + 2;
+        if len == 0 && from != body.len() {
+            return None;
+        }
+    }
+    body.truncate(to);
+    Some(())
+}
+
 /// Процентная запись по правилам AWS; `keep` остаётся разделителем. В строке
 /// запроса (`plus`) `+` — пробел: так его читает и разбор правил.
 fn recoded(text: &str, keep: char, plus: bool) -> Res<String> {
@@ -243,6 +291,38 @@ mod tests {
                     "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders={names}, Signature={signature}"
                 )
             );
+        }
+    }
+
+    #[test]
+    fn the_wrapping_of_the_sdk_is_taken_off() {
+        let open = |text: &str| {
+            let mut body = text.as_bytes().to_vec();
+            unwrap(&mut body).map(|()| String::from_utf8(body).unwrap())
+        };
+        for (text, want) in [
+            ("5\r\nhello\r\n0\r\n\r\n", "hello"),
+            ("5\r\nhello\r\n1\r\n!\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n", "hello!"),
+            ("A;chunk-signature=ab\r\n0123\r\n6789\r\n0;chunk-signature=cd\r\n\r\n", "0123\r\n6789"),
+            ("0\r\n\r\n", ""),
+            ("0\r\n", ""),
+        ] {
+            assert_eq!(open(text).as_deref(), Some(want), "{text:?}");
+        }
+        for bad in [
+            "",
+            "hello",
+            "5\r\nhello",
+            "5\r\nhello\r\n",
+            "4\r\nhello\r\n0\r\n\r\n",
+            "+5\r\nhello\r\n0\r\n\r\n",
+            "\r\n\r\n",
+            "fffffffff\r\n",
+            "ffffffff\r\nx",
+            "0\r\n\r\nmore",
+            "0\r\nmore\r\n\r\n",
+        ] {
+            assert_eq!(open(bad), None, "{bad:?}");
         }
     }
 

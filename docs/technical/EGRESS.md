@@ -234,6 +234,10 @@ per_day = 1000
 
 - Works with `refuse` and `queue`. The path, the fields, the body and every
   header from `headers` and `forward` are signed.
+- The AWS SDK works through such a channel: its own signature is dropped, and a
+  body in its wrapping (`aws-chunked`) is unwrapped before it is checked by the
+  rules and signed. A damaged wrapping is refused with 400. The checksum that the
+  SDK puts after the body is dropped too: the signature covers the whole body.
 - The machine clock must be right: AWS refuses a signature that is more than
   15 minutes off.
 - On an EC2 machine with a role there is no permanent key at all: write
@@ -448,7 +452,8 @@ gateway closes the connection to the provider at the next part of the answer.
   compared with the rules decoded. An encoded `/`, `\`, `.`, `%`, `?`, `#`, `;`
   or `*` is refused.
 - A body with `Content-Encoding` is refused with 415 unless that header is in
-  `forward`: the recipient would not know that the body is packed.
+  `forward`: the recipient would not know that the body is packed. The exception
+  is `aws-chunked` in a channel with `aws`.
 - A repeated key in JSON or in a form is refused: the gateway and the provider
   could read different values. For the same reason a `multipart` body must follow
   the format exactly. What is inside a file, and its name, is not checked.
