@@ -389,12 +389,34 @@ def fill(q):
     return ", ".join(out)
 
 
+def unlinked(_):
+    """Место удалённого файла занято, пока он открыт."""
+    chunk = b"z" * (1 << 20)
+
+    def room(name):
+        fd, done = os.open(f"{ROOT}/{name}", os.O_WRONLY | os.O_CREAT), 0
+        os.unlink(f"{ROOT}/{name}")
+        while True:
+            try:
+                done += os.write(fd, chunk)
+            except OSError as e:
+                expect("предел области", errno.errorcode[e.errno], "ENOSPC")
+                return fd, done >> 20
+    first, whole = room("held-1")
+    second, more = room("held-2")
+    os.close(first)
+    os.close(second)
+    third, again = room("held-3")
+    os.close(third)
+    return f"{whole} {more} {again}"
+
+
 def ls(_):
     return "\n".join(f"{e.name} {e.stat().st_size}" for e in sorted(os.scandir(ROOT), key=lambda e: e.name))
 
 
 ROUTES = {"/rules": rules, "/model": model, "/big": big, "/torn": torn, "/sqlite": lite,
-          "/rollback": rollback, "/fill": fill, "/ls": ls, "/ready": lambda _: "ok"}
+          "/rollback": rollback, "/fill": fill, "/unlinked": unlinked, "/ls": ls, "/ready": lambda _: "ok"}
 
 
 class Handler(BaseHTTPRequestHandler):

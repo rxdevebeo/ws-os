@@ -82,6 +82,15 @@ struct State {
     areas: BTreeMap<String, Usage>,
     /// Недописанные файлы.
     drafts: Vec<Weak<Writer>>,
+    /// Удалённые файлы, которые были открыты: место за областью, пока их
+    /// читают ([`State::settle`]).
+    leaving: Vec<Leaving>,
+}
+
+struct Leaving {
+    file: Weak<File>,
+    area: String,
+    blocks: u64,
 }
 
 static STATE: IrqMutex<Option<State>> = IrqMutex::new("files store", None);
@@ -257,6 +266,7 @@ pub fn init() {
         dev: d.disk,
         areas,
         drafts: Vec::new(),
+        leaving: Vec::new(),
     });
     publish();
     MOUNTED.store(true, Ordering::Release);
@@ -333,12 +343,41 @@ impl State {
         }
     }
 
-    /// Имя снято: вернуть области место.
-    fn dropped(&mut self, path: &str, blocks: u64) {
+    /// Файл `path`, имя которого сейчас снимут. Место под запись о нём — до
+    /// снятия: потом отказать уже нельзя.
+    fn doomed(&mut self, path: &str) -> Result<Option<Leaving>, i64> {
+        self.leaving.try_reserve(1).map_err(|_| ENOMEM)?;
+        Ok(match self.store.get(path) {
+            Some(Node::File(f)) => Some(Leaving {
+                file: Arc::downgrade(f),
+                area: area_of(path).into(),
+                blocks: f.blocks(),
+            }),
+            _ => None,
+        })
+    }
+
+    /// Имя снято: место вернётся области, когда файл `file` дочитают. Иначе
+    /// программа держала бы весь диск удалёнными файлами.
+    fn dropped(&mut self, path: &str, file: Option<Leaving>) {
         if let Ok(u) = self.usage(path) {
             u.names = u.names.saturating_sub(1);
-            u.blocks = u.blocks.saturating_sub(blocks);
         }
+        self.leaving.extend(file);
+        self.settle();
+    }
+
+    /// Возвращает областям место удалённых файлов, которые больше никто не
+    /// читает: ссылка осталась только у хранилища, до фиксации.
+    fn settle(&mut self) {
+        let areas = &mut self.areas;
+        self.leaving.retain(|l| {
+            let read = l.file.strong_count() > 1;
+            if !read && let Some(u) = areas.get_mut(&l.area) {
+                u.blocks = u.blocks.saturating_sub(l.blocks);
+            }
+            read
+        });
     }
 }
 
@@ -603,9 +642,9 @@ pub fn mkdir(path: &str) -> Result<(), i64> {
 
 pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
     with(|s| {
-        let blocks = s.file_blocks(path).unwrap_or(0);
+        let file = s.doomed(path)?;
         s.store.remove(path, dir).map_err(refusal)?;
-        s.dropped(path, blocks);
+        s.dropped(path, file);
         Ok(())
     })?
 }
@@ -614,10 +653,10 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
 pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
     with(|s| {
         let gone = s.store.get(to).is_some() && from != to;
-        let blocks = s.file_blocks(to).unwrap_or(0);
+        let file = s.doomed(to)?;
         s.store.rename(from, to, replace).map_err(refusal)?;
         if gone {
-            s.dropped(to, blocks);
+            s.dropped(to, file);
         }
         Ok(())
     })?
@@ -626,6 +665,7 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
 /// Блоков у области (или диска) и свободных: для `statfs`.
 pub fn space(area: &str) -> (u64, u64) {
     with(|s| {
+        s.settle();
         let (total, free) = (s.store.blocks(), s.store.free());
         match s.areas.get(area) {
             Some(u) if u.max_blocks != 0 => (
@@ -643,6 +683,7 @@ pub fn status() -> String {
     use core::fmt::Write as _;
     let mut out = String::new();
     let r = with(|s| {
+        s.settle();
         let _ = writeln!(
             out,
             "{MOUNT}: {} MiB, {} MiB free, generation {}",
@@ -1146,6 +1187,8 @@ struct Body {
     /// Длину подтвердили `ftruncate`.
     cut: bool,
     end: Option<Result<Arc<File>, i64>>,
+    /// Имя в каталоге есть, а фиксация не прошла: `fsync` начнёт новую.
+    unsaved: bool,
 }
 
 impl Body {
@@ -1239,6 +1282,7 @@ impl Writer {
                     broken: None,
                     cut: false,
                     end: None,
+                    unsaved: false,
                 },
             ),
         });
@@ -1389,6 +1433,7 @@ impl Writer {
             return Ok(());
         }
         with(|s| {
+            s.settle();
             let u = s.usage(&self.path)?;
             if u.blocks + more > u.max_blocks {
                 return Err(ENOSPC);
@@ -1471,8 +1516,15 @@ impl Writer {
     /// Ждёт фиксации. Зовётся отдельной задачей: ожидание не обрывается.
     pub async fn finish(self: &Arc<Self>) -> Result<Arc<File>, i64> {
         let _turn = self.turn.lock().await;
-        let ended = self.body.lock().end.clone();
+        let (ended, unsaved) = {
+            let b = self.body.lock();
+            (b.end.clone(), b.unsaved)
+        };
         if let Some(r) = ended {
+            if unsaved {
+                commit().await?;
+                self.body.lock().unsaved = false;
+            }
             return r;
         }
         let r = self.complete().await;
@@ -1485,11 +1537,13 @@ impl Writer {
         {
             let mut b = self.body.lock();
             b.end = Some(r.clone());
+            b.unsaved = r.is_ok();
             b.buf = Vec::new();
             b.sums = Vec::new();
         }
         let file = r?;
         commit().await?;
+        self.body.lock().unsaved = false;
         Ok(file)
     }
 
@@ -1536,7 +1590,10 @@ impl Writer {
                 sums,
                 extents: Vec::new(),
             };
-            let replaced = s.file_blocks(&self.path).filter(|_| self.replace);
+            let replaced = match self.replace {
+                true => s.doomed(&self.path)?,
+                false => None,
+            };
             if replaced.is_none() {
                 s.name_fits(&self.path)?;
             }
@@ -1545,8 +1602,8 @@ impl Writer {
                 .store
                 .finish(&mut b.draft, &self.path, file, self.replace)
                 .map_err(refusal)?;
-            if let Some(blocks) = replaced {
-                s.dropped(&self.path, blocks);
+            if replaced.is_some() {
+                s.dropped(&self.path, replaced);
             }
             let u = s.usage(&self.path)?;
             u.names += 1;

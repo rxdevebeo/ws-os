@@ -774,6 +774,11 @@ impl State {
         if path.len() > MAX_PATH || path.split('/').any(|c| c.len() > 255) {
             return Err(ENAMETOOLONG);
         }
+        // Тем же правилом, что хранилище: отвергнутое им изменение стояло бы
+        // первым в очереди, и не прошла бы ни одна фиксация.
+        if !wsos_store::valid_path(path) {
+            return Err(EINVAL);
+        }
         match parent(path).and_then(|p| self.names.get(p)) {
             Some(Node::Dir) => {}
             _ => return Err(self.missing(path)),
@@ -799,17 +804,17 @@ impl State {
             .map(|(name, n)| (name.into(), *n))
     }
 
-    /// Имя файла снято: он живёт, пока открыт.
+    /// Имя файла снято: он живёт, пока открыт, и место до тех пор за
+    /// областью. Иначе программа держала бы весь диск удалёнными файлами.
     fn forget(&mut self, path: &str, ino: u64) -> Result<(), i64> {
         let i = self.inode(ino)?;
         i.gone = true;
-        let (dead, size) = (i.dead(), pages(i.len));
+        let dead = i.dead();
         self.names.remove(path);
         self.changes
             .push_back(Change::Rename(path.into(), gone_path(ino)));
         let u = self.usage(path)?;
         u.names = u.names.saturating_sub(1);
-        u.pages = u.pages.saturating_sub(size);
         if dead {
             self.discard(ino);
         }
@@ -818,6 +823,11 @@ impl State {
 
     /// Файл без имени закрыт: страницы и место вернёт фиксация.
     fn discard(&mut self, ino: u64) {
+        if let Some(i) = self.inodes.get(&ino)
+            && let Some(u) = self.areas.get_mut(&i.area)
+        {
+            u.pages = u.pages.saturating_sub(pages(i.len));
+        }
         self.reap.push_back(ino);
     }
 
@@ -1168,7 +1178,7 @@ impl State {
         let i = self.inodes.get_mut(&ino).ok_or(EIO)?;
         let old = core::mem::replace(&mut i.len, len);
         i.resized = true;
-        if !i.gone {
+        if !i.dead() {
             let u = self.areas.get_mut(&i.area).ok_or(EIO)?;
             u.pages = (u.pages + pages(len)).saturating_sub(pages(old));
         }

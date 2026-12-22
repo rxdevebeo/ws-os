@@ -334,8 +334,11 @@ impl State {
         }
         self.names.remove(&from);
         self.changes.push_back(Change::Rename(from, area.into()));
+        // Сверх загруженного — удалённые файлы, которые программа ещё держит
+        // открытыми.
         let u = self.usage(area)?;
-        (u.names, u.pages) = (names, size);
+        u.names = names;
+        u.pages += size;
         Ok(())
     }
 
@@ -364,6 +367,7 @@ fn explain(path: &str, e: i64) -> String {
     let path = path.escape_debug();
     match e {
         ENOSPC => format!("{path}: no space: the old files stay until the new ones are complete"),
+        super::EINVAL => format!("{path}: not a plain path: . and .. are not accepted"),
         e => format!("{path}: error {e}"),
     }
 }

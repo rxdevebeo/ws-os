@@ -152,11 +152,26 @@ part_rules() {
     done
     out=$(near 1 "/fill?rounds=4")
     [[ $out == "24 ENOSPC, 24 ENOSPC, 24 ENOSPC, 24 ENOSPC" ]] || fail "предел соседа: $out"
+    out=$(near 1 /unlinked)
+    [[ $out == "24 0 24" ]] || fail "место удалённых, но открытых файлов: $out"
+    # Имя, которого хранилище не примет, не ложится в очередь фиксации.
+    python3 -I - "$work/dots.tar" <<'EOF'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as t:
+    f = tarfile.TarInfo("other/../dots")
+    f.size = 4
+    t.addfile(f, io.BytesIO(b"dots"))
+EOF
+    out=$(restore --replace --area other <"$work/dots.tar" 2>&1) && fail "путь с .. загружен: $out"
+    [[ $out == *"not a plain path"* ]] || fail "путь с ..: $out"
+    out=$(near 1 "/fill?rounds=1")
+    [[ $out == "24 ENOSPC" ]] || fail "фиксация после отвергнутого архива: $out"
+    clean
     out=$(near 2 /ls)
     [[ $out == *FileNotFoundError* ]] || fail "без права /db: $out"
     out=$(console db) || fail "db: $out"
     [[ $out == *"app: "*"other: "*"of 24 MiB"* && $out != *none:* ]] || fail "области: $out"
-    echo "ok   у программ свои области и предел, место удалённого возвращается, без права /db нет"
+    echo "ok   у программ свои области и предел, место удалённого возвращается, когда он закрыт, без права /db нет"
 }
 
 part_sqlite() {
