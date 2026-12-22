@@ -1,5 +1,10 @@
-body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1d232a; background: #fbfbf8; }
-header { display: flex; align-items: center; gap: 0.75rem; }
-h1 { margin: 0; }
-a { color: #1f5fa8; }
-@media (prefers-color-scheme: dark) { body { color: #e6e6e1; background: #16191d; } a { color: #8bb8ec; } }
+:root { color-scheme: light dark; --b: #f5f7ef; --t: #142f2e; --m: #4b615d; --a: #a34a12; }
+@media (prefers-color-scheme: dark) { :root { --b: #0f1f1e; --t: #f5f7ef; --m: #a9bab4; --a: #f09a62; } }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--b); color: var(--t); font: 1.125rem/1.55 system-ui, sans-serif; }
+main { max-width: 34rem; padding: 2rem 1.5rem; }
+img { display: block; border-radius: 16%; }
+h1 { margin: 1.25rem 0 1.5rem; font-size: 3rem; line-height: 1; }
+p { margin: 0 0 1rem; }
+a { color: var(--a); }
+nav { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; margin-top: 1.5rem; }
+.m { color: var(--m); }

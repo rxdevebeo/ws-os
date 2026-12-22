@@ -135,7 +135,7 @@ boot() {
 held() { # программа в карантине, сосед отвечает версией $1
     local page
     page=$(get "$app_url/")
-    [[ $page == *"Under maintenance"* ]] || fail "вместо страницы обслуживания: $page"
+    [[ $page == *"under maintenance"*"</html>"* ]] || fail "вместо страницы обслуживания: $page"
     [[ $(code "$app_url/") == 503 && $(code "$app_url/cached") == 503 ]] || fail "код $(code "$app_url/"), /cached $(code "$app_url/cached")"
     [[ $(code --data x "$app_url/") == 503 && $(code --head "$app_url/") == 503 ]] || fail "POST или HEAD: не 503"
     [[ $(get "$near_url/") == "near $1" ]] || fail "сосед: $(get "$near_url/")"

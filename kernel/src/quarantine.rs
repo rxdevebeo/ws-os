@@ -121,13 +121,18 @@ pub fn any() -> bool {
     COUNT.load(Ordering::Acquire) != 0
 }
 
+/// Страница обслуживания. Всё своё, без внешних файлов: любой путь программы
+/// отвечает ею же. Логотип — `logo.svg`.
+const BODY: &str = include_str!("quarantine.html");
+/// Место под заголовки в [`page`].
+const HEAD_ROOM: usize = 256;
+// Ответ длиннее буфера запроса входная точка молча не отдала бы.
+const _: () = assert!(BODY.len() + HEAD_ROOM <= wsos_gateway::ring3::MAX_BUF);
+
 /// Ответ входной точки на запрос к программе в карантине; `None` — программа
 /// работает.
 /// `keep` — держать ли соединение, `head` — ответ без тела.
 pub fn page(port: u16, keep: bool, head: bool) -> Option<Vec<u8>> {
-    const BODY: &str = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
-<title>Maintenance</title><h1>Under maintenance</h1>\
-<p>This service is temporarily unavailable.</p></html>\n";
     if !held(port) {
         return None;
     }
