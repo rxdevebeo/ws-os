@@ -129,6 +129,8 @@ struct H2Up {
     token: usize,
     connected: bool,
     eof: bool,
+    /// Как [`Conn::up_broken`].
+    broken: bool,
     /// Готовность по последнему событию mio (события — по фронту): сокет
     /// читается и пишется, пока не вернёт `WouldBlock`, а без события и
     /// без флага не трогается — обход потоков не стоит системного вызова
@@ -184,6 +186,9 @@ struct Conn {
     to_client: Vec<u8>,
     client_eof: bool,
     up_eof: bool,
+    /// Входная точка запрос больше не принимает: остаток выбрасывается, а её
+    /// ответ (413 на большое тело) дочитывается.
+    up_broken: bool,
     up_shut: bool,
     /// Когда по нему последний раз шли данные.
     active: Instant,
@@ -451,6 +456,9 @@ fn progress(
                 }
             }
             if c.up_connected {
+                if c.up_broken {
+                    c.to_up.clear();
+                }
                 while !c.to_up.is_empty() && c.ready.up_write {
                     match up.write(&c.to_up) {
                         Ok(0) => return false,
@@ -460,7 +468,11 @@ fn progress(
                         }
                         Err(e) if would_block(&e) => c.ready.up_write = false,
                         Err(e) if interrupted(&e) => break,
-                        Err(_) => return false,
+                        Err(_) => {
+                            c.up_broken = true;
+                            c.to_up.clear();
+                            c.ready.up_read = true;
+                        }
                     }
                 }
                 if c.client_eof && c.to_up.is_empty() && !c.up_shut {
@@ -475,11 +487,11 @@ fn progress(
                             c.to_client.extend_from_slice(&buf[..n]);
                             moved = true;
                             // Короткое чтение — всё прочитано (см. `ShortRead`).
-                            if n < buf.len() {
+                            if n < buf.len() && !c.up_broken {
                                 c.ready.up_read = false;
                             }
                         }
-                        Err(e) if would_block(&e) => c.ready.up_read = false,
+                        Err(e) if would_block(&e) && !c.up_broken => c.ready.up_read = false,
                         Err(e) if interrupted(&e) => break,
                         Err(_) => c.up_eof = true,
                     }
@@ -724,6 +736,7 @@ fn progress_h2(
                             token,
                             connected: false,
                             eof: false,
+                            broken: false,
                             readable: false,
                             writable: true,
                         },
@@ -771,6 +784,12 @@ fn progress_h2(
                 if pending.is_empty() {
                     break;
                 }
+                if up.broken {
+                    let n = pending.len();
+                    h.conn.up_written(id, n);
+                    moved = true;
+                    continue;
+                }
                 match up.sock.write(pending) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -780,8 +799,8 @@ fn progress_h2(
                     Err(e) if would_block(&e) => up.writable = false,
                     Err(e) if interrupted(&e) => break,
                     Err(_) => {
-                        h.conn.upstream_failed(id);
-                        break;
+                        up.broken = true;
+                        up.readable = true;
                     }
                 }
             }
@@ -801,11 +820,11 @@ fn progress_h2(
                         answered += n;
                         moved = true;
                         // Короткое чтение — всё прочитано (см. `ShortRead`).
-                        if n < room {
+                        if n < room && !up.broken {
                             up.readable = false;
                         }
                     }
-                    Err(e) if would_block(&e) => up.readable = false,
+                    Err(e) if would_block(&e) && !up.broken => up.readable = false,
                     Err(e) if interrupted(&e) => break,
                     Err(_) => {
                         up.eof = true;
@@ -824,7 +843,7 @@ fn progress_h2(
             .collect();
         for (id, reuse) in ready {
             if let Some(up) = h.ups.remove(&id) {
-                if reuse && up.connected && !up.eof && h.idle.len() < H2_IDLE_MAX {
+                if reuse && up.connected && !up.eof && !up.broken && h.idle.len() < H2_IDLE_MAX {
                     h.idle.push((up, Instant::now()));
                 } else {
                     drop_up(up, false, poll, owners);
@@ -836,7 +855,7 @@ fn progress_h2(
         for (id, reset) in h.conn.closed() {
             let reuse = h.conn.reusable(id);
             if let Some(up) = h.ups.remove(&id) {
-                if reuse && !reset && up.connected && !up.eof && h.idle.len() < H2_IDLE_MAX {
+                if reuse && !reset && up.connected && !up.eof && !up.broken && h.idle.len() < H2_IDLE_MAX {
                     h.idle.push((up, Instant::now()));
                 } else {
                     drop_up(up, reset, poll, owners);
@@ -1277,6 +1296,7 @@ fn main() {
                             to_client: Vec::new(),
                             client_eof: false,
                             up_eof: false,
+                            up_broken: false,
                             up_shut: false,
                             active: Instant::now(),
                             no_streams: None,
@@ -1571,6 +1591,7 @@ mod config_tests {
             to_client: Vec::new(),
             client_eof: false,
             up_eof: false,
+            up_broken: false,
             up_shut: false,
             active: Instant::now(),
             no_streams: None,

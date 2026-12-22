@@ -406,6 +406,20 @@ fn h2_get(id: u32, path: &str) -> Vec<u8> {
     h2_frame(1, 0x5, id, &block)
 }
 
+fn h2_post(id: u32, len: usize) -> Vec<u8> {
+    let mut block = Vec::new();
+    for (name, value) in [
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", SERVER_NAME),
+        (":path", "/upload"),
+        ("content-length", &len.to_string()),
+    ] {
+        encode_field(name.as_bytes(), value.as_bytes(), &mut block);
+    }
+    h2_frame(1, 0x4, id, &block)
+}
+
 fn h2_rst(id: u32, code: u32) -> Vec<u8> {
     h2_frame(3, 0, id, &code.to_be_bytes())
 }
@@ -842,6 +856,75 @@ fn h2_reuses_quiet_upstream_reaps_idle_and_resets_cancelled_streams() {
     client.write_all(&h2_goaway()).unwrap();
     assert!(read_tls_to_end(&mut client).is_empty());
     expect_raw_eof(&mut third);
+}
+
+/// Входная точка отказала в большом теле и закрыла соединение, пока тело ещё
+/// шло: клиент получает её 413, а не 502 и не обрыв.
+#[test]
+fn an_early_refusal_reaches_a_client_still_sending() {
+    use std::os::fd::AsRawFd;
+    const BODY: usize = 100_000;
+    let refusal = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbig";
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    // Маленькие буферы: тело застревает в терминаторе, и он ждёт записи.
+    for (level, name, value) in [
+        (libc::SOL_SOCKET, libc::SO_RCVBUF, 1i32),
+        (libc::IPPROTO_TCP, libc::TCP_MAXSEG, 536),
+    ] {
+        // SAFETY: дескриптор открыт, значение — int на стеке.
+        let r = unsafe {
+            libc::setsockopt(
+                upstream.as_raw_fd(),
+                level,
+                name,
+                (&raw const value).cast(),
+                size_of::<i32>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0);
+    }
+    let mut server = Terminator::start(upstream.local_addr().unwrap().port(), &[("HTTP2", "1")]);
+    let port = listening_port(&mut server);
+    let pid = server.child.id().to_string();
+    let signal = |name: &str| {
+        assert!(Command::new("kill").args([name, &pid]).status().unwrap().success());
+    };
+    for h2 in [true, false] {
+        let config = client_config(if h2 { &[b"h2"] } else { &[b"http/1.1"] });
+        let mut client = connect_tls((Ipv4Addr::LOCALHOST, port).into(), &config);
+        // Меньше окна потока HTTP/2 по умолчанию (65 535).
+        let part = vec![b'x'; 15_000];
+        let mut start = Vec::new();
+        if h2 {
+            start.extend_from_slice(&h2_client_start());
+            start.extend_from_slice(&h2_post(1, BODY));
+        } else {
+            start.extend_from_slice(
+                format!("POST /upload HTTP/1.1\r\nHost: {SERVER_NAME}\r\nContent-Length: {BODY}\r\n\r\n").as_bytes(),
+            );
+        }
+        for _ in 0..4 {
+            start.extend_from_slice(&if h2 { h2_frame(0, 0, 1, &part) } else { part.clone() });
+        }
+        client.write_all(&start).unwrap();
+        let mut backend = accept_backend(&upstream);
+        let _ = read_proxy_header(&mut backend);
+        std::thread::sleep(Duration::from_millis(200));
+        // Непрочитанное тело: закрытие шлёт RST вслед за ответом. Оба — к одному
+        // пробуждению терминатора: запись он пробует раньше чтения.
+        signal("-STOP");
+        backend.write_all(refusal).unwrap();
+        drop(backend);
+        std::thread::sleep(Duration::from_millis(50));
+        signal("-CONT");
+        if h2 {
+            assert_eq!(h2_response(&mut client, 1), (413, b"big".to_vec()));
+        } else {
+            let answer = read_tls_to_end(&mut client);
+            assert_eq!(answer, refusal, "{}", String::from_utf8_lossy(&answer));
+        }
+    }
 }
 
 #[test]
