@@ -286,7 +286,7 @@ fn upstream_head() {
 fn provenance_families_dropped() {
     // Не только названные поля: любые `Proxy-*`, `X-Forwarded-*`, `X-WSOS-*`
     // от клиента не доходят до программы, в любом регистре.
-    let head = b"GET /a HTTP/1.1\r\nHost: a\r\nProxy-Foo: 1\r\nX-Forwarded-Port: 1\r\nx-forwarded-scheme: https\r\nX-Forwarded-Prefix: /x\r\nX-WSOS-Anything: 1\r\nX-Real-IP: 6.6.6.6\r\nX-Forwardedx: keep\r\nProxy: keep\r\nAuthorization: keep\r\nCookie: keep\r\n\r\n";
+    let head = b"GET /a HTTP/1.1\r\nHost: a\r\nProxy-Foo: 1\r\nX-Forwarded-Port: 1\r\nx-forwarded-scheme: https\r\nX-Forwarded-Prefix: /x\r\nX-WSOS-Anything: 1\r\nX-Real-IP: 6.6.6.6\r\nX-Forwardedx: keep\r\nProxys: keep\r\nAuthorization: keep\r\nCookie: keep\r\n\r\n";
     let r = parse_request(head).unwrap();
     let mut out = Vec::new();
     r.write_upstream(
@@ -302,7 +302,7 @@ fn provenance_families_dropped() {
     );
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "GET /a HTTP/1.1\r\nHost: a\r\nX-Forwardedx: keep\r\nProxy: keep\r\nAuthorization: keep\r\nCookie: keep\r\nX-Forwarded-For: 1.2.3.4\r\nX-Forwarded-Proto: http\r\nConnection: close\r\n\r\n"
+        "GET /a HTTP/1.1\r\nHost: a\r\nX-Forwardedx: keep\r\nProxys: keep\r\nAuthorization: keep\r\nCookie: keep\r\nX-Forwarded-For: 1.2.3.4\r\nX-Forwarded-Proto: http\r\nConnection: close\r\n\r\n"
     );
     let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nProxy-Foo: 1\r\nX-Forwarded-Port: 1\r\nX-Keep: 1\r\n\r\n";
     let r = parse_response(resp, Method::Get).unwrap();
@@ -424,6 +424,9 @@ fn chunked() {
         b"0\r\nX-Original-URL: /admin\r\n\r\n",
         b"0\r\nX-Request-ID: 1\r\n\r\n",
         b"0\r\ntraceparent: 00\r\n\r\n",
+        b"0\r\nX_Forwarded_For: 10.0.0.1\r\n\r\n",
+        b"0\r\nX.Real.IP: 10.0.0.1\r\n\r\n",
+        b"0\r\nProxy: http://10.0.0.1\r\n\r\n",
         b"0\r\nX-Forwarded-For-Something-Very-Long-Name: 1\r\n\r\n",
     ] {
         assert!(
@@ -432,6 +435,43 @@ fn chunked() {
         );
         assert_eq!(Chunked::new().feed(claim), Ok(Some(claim.len())));
     }
+}
+
+/// CGI, FastCGI и WSGI отдают `X_Real_IP` программе той же переменной, что и
+/// `X-Real-IP`: поле, которое ставит или вырезает входная точка, клиент не
+/// подделает и так.
+#[test]
+fn client_cannot_forge_fields_with_other_separators() {
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\nX_Forwarded_For: 10.0.0.1\r\nx.forwarded.proto: https\r\nX_Forwarded-Host: b\r\nX_Real_IP: 10.0.0.1\r\nX~WSOS~Client: c\r\nX_Original_URL: /admin\r\nX_Request_ID: d\r\nX_Sendfile: /etc/passwd\r\nProxy: http://10.0.0.1\r\nMy_Field: kept\r\nX-Forwarded: kept\r\n\r\n";
+    let req = parse_request(head).unwrap();
+    let up = Upstream {
+        client: b"1.2.3.4",
+        proto: b"http",
+        deadline_unix_ms: None,
+        keep_alive: false,
+        http11: false,
+    };
+    let mut out = Vec::new();
+    req.write_upstream(head, &up, &mut out);
+    let out = String::from_utf8(out).unwrap();
+    let names: Vec<&str> = out
+        .lines()
+        .skip(1)
+        .filter_map(|l| Some(l.split_once(':')?.0))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Host",
+            "My_Field",
+            "X-Forwarded",
+            "X-Forwarded-For",
+            "X-Forwarded-Proto",
+            "Connection"
+        ],
+        "{out}"
+    );
+    assert!(out.contains("X-Forwarded-For: 1.2.3.4\r\n"));
 }
 
 #[test]

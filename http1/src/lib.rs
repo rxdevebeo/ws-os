@@ -365,20 +365,34 @@ fn is_hop_by_hop(name: &[u8]) -> bool {
     // (служебные поля входной точки). Программа не должна получать от клиента
     // ни одного из них, в том числе неизвестных здесь по имени.
     const PREFIXES: &[&[u8]] = &[b"proxy-", b"x-forwarded-", b"x-wsos-"];
-    NAMES.iter().any(|n| n.eq_ignore_ascii_case(name)) || has_prefix(name, PREFIXES)
+    NAMES.iter().any(|n| same_name(name, n)) || has_prefix(name, PREFIXES)
+}
+
+/// То же ли это имя для программы: `X_Forwarded_For` и `X.Forwarded.For` —
+/// тоже `x-forwarded-for`. CGI, FastCGI и WSGI отдают поля переменными
+/// (`HTTP_X_FORWARDED_FOR`), и остальные знаки имени в них — `_`: поле с другим
+/// знаком заменило бы то, что поставила входная точка. `known` — строчными.
+fn same_name(name: &[u8], known: &[u8]) -> bool {
+    let fold = |b: u8| match b.is_ascii_alphanumeric() {
+        true => b.to_ascii_lowercase(),
+        false => b'-',
+    };
+    name.len() == known.len() && name.iter().zip(known).all(|(&a, &b)| fold(a) == b)
 }
 
 fn has_prefix(name: &[u8], prefixes: &[&[u8]]) -> bool {
     prefixes
         .iter()
-        .any(|p| name.len() >= p.len() && name[..p.len()].eq_ignore_ascii_case(p))
+        .any(|p| name.get(..p.len()).is_some_and(|n| same_name(n, p)))
 }
 
 /// Поля, которыми прокси говорят с программой за ними (исходный путь и
 /// адрес, внутренняя переадресация, отдача файла): программы и их
 /// промежуточный код считают их признаком внутреннего запроса. Входная точка
 /// их не ставит, поэтому в запросе они только от клиента. В ответе остаются:
-/// `X-Accel-*` программа может слать прокси перед этой машиной.
+/// `X-Accel-*` программа может слать прокси перед этой машиной. `Proxy` в CGI
+/// становится `HTTP_PROXY`, и клиент HTTP программы ходил бы через чужой
+/// прокси (httpoxy).
 fn is_client_claim(name: &[u8]) -> bool {
     const PREFIXES: &[&[u8]] = &[
         b"x-original-",
@@ -388,7 +402,7 @@ fn is_client_claim(name: &[u8]) -> bool {
         b"x-reproxy-",
         b"x-real-",
     ];
-    name.eq_ignore_ascii_case(b"x-sendfile") || has_prefix(name, PREFIXES)
+    same_name(name, b"x-sendfile") || same_name(name, b"proxy") || has_prefix(name, PREFIXES)
 }
 
 /// Общее для запроса и ответа: длина тела и токены `Connection`.
@@ -762,13 +776,18 @@ fn not_from_client(name: &[u8], whole: bool) -> bool {
         || whole
             && (is_hop_by_hop(name)
                 || is_client_claim(name)
-                || [&b"x-request-id"[..], b"traceparent", b"tracestate"]
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(name)))
+                || is_trace(name))
+}
+
+/// Поля трассировки.
+fn is_trace(name: &[u8]) -> bool {
+    [&b"x-request-id"[..], b"traceparent", b"tracestate"]
+        .iter()
+        .any(|n| same_name(name, n))
 }
 
 fn trace_header(line: &[u8]) -> bool {
-    named(line, b"x-request-id:") || named(line, b"traceparent:") || named(line, b"tracestate:")
+    line.split(|&b| b == b':').next().is_some_and(is_trace)
 }
 
 /// Контекст, созданный доверенной входной точкой. Формат Trace Context v00.

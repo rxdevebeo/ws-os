@@ -144,6 +144,20 @@ fn chunked_split(data: &[u8]) {
     }
 }
 
+/// Полей, которые программа за CGI или WSGI примет за `name`: знаки между
+/// словами для неё одинаковы.
+fn count_alike(head: &[u8], name: &str) -> usize {
+    let alike = |l: &[u8]| {
+        let field = l.split(|&b| b == b':').next().unwrap_or(b"");
+        field.len() == name.len()
+            && field.iter().zip(name.bytes()).all(|(&a, b)| match b {
+                b'-' => !a.is_ascii_alphanumeric(),
+                _ => a.eq_ignore_ascii_case(&b),
+            })
+    };
+    head.split(|&b| b == b'\n').skip(1).filter(|l| alike(l)).count()
+}
+
 fn count_lines(head: &[u8], prefix: &[u8]) -> usize {
     head.split(|&b| b == b'\n')
         .filter(|l| l.len() >= prefix.len() && l[..prefix.len()].eq_ignore_ascii_case(prefix))
@@ -220,12 +234,25 @@ fn check_request(head: &[u8], req: &Request) {
         b"te:",
         b"keep-alive:",
         b"proxy-connection:",
+        b"proxy:",
     ] {
         assert_eq!(
             count_lines(&out, name),
             0,
             "hop-by-hop {name:?} forwarded: {out:?}"
         );
+    }
+    for (name, n) in [
+        ("x-forwarded-for", 1),
+        ("x-forwarded-proto", 1),
+        ("x-forwarded-host", 0),
+        ("x-wsos-deadline", 1),
+        ("x-real-ip", 0),
+        ("x-original-url", 0),
+        ("x-request-id", 0),
+        ("proxy", 0),
+    ] {
+        assert_eq!(count_alike(&out, name), n, "forged {name}: {out:?}");
     }
 }
 
@@ -298,6 +325,10 @@ const FIELDS: &[(&[u8], Effect)] = &[
     (b"Connection: close, Transfer-Encoding", Effect::Bad),
     (b"X-Secret: dropped", Effect::None),
     (b"X-Forwarded-For: 10.0.0.1", Effect::None),
+    (b"X_Forwarded_For: 10.0.0.1", Effect::None),
+    (b"x.real_ip: 10.0.0.1", Effect::None),
+    (b"X_WSOS-Deadline: 1", Effect::None),
+    (b"Proxy: http://10.0.0.1", Effect::None),
     (b"Forwarded: for=10.0.0.1", Effect::None),
     (b"Keep-Alive: timeout=5", Effect::None),
     (b"TE: trailers", Effect::None),
