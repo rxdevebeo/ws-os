@@ -134,12 +134,6 @@ pub fn tx(address: u64, length: u16, tag: u16, checksum: bool, last: bool) -> [u
     bytes
 }
 
-pub fn tx_context() -> [u8; TX] {
-    let mut bytes = [0; TX];
-    bytes[8] = 0x04; // General context with version 0 and no flow metadata
-    bytes
-}
-
 /// Cut of one TCP frame into segments by the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Segmentation {
@@ -165,7 +159,7 @@ impl Segmentation {
     }
 }
 
-/// Context descriptor of a frame the device cuts; replaces [`tx_context`].
+/// Context descriptor of a frame the device cuts; a frame sent whole has none.
 pub fn tx_segmentation(cut: Segmentation) -> [u8; TX] {
     let mut bytes = [0; TX];
     bytes[..3].copy_from_slice(&cut.payload.to_le_bytes()[..3]);

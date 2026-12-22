@@ -65,6 +65,5 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = dqo::without_length(entries, a as u32);
     let _ = dqo::rx(a, entries);
-    let _ = dqo::tx_context();
     let _ = dqo::tx_flow_hash(data);
 });

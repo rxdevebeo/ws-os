@@ -83,10 +83,6 @@ fn dqo_uses_big_endian_admin_and_little_endian_io_fields() {
         ]
     );
     assert_eq!(&command[48..58], &[255, 255, 255, 255, 4, 0, 8, 0, 4, 0]);
-    assert_eq!(
-        tx_context(),
-        [0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
-    );
     let packet = tx(0x1234, 0x345, 0x67, false, true);
     assert_eq!(
         packet,

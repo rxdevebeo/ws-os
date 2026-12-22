@@ -1122,10 +1122,11 @@ impl GveNic {
                 let length = (buf.len() - o.l4) as u32;
                 buf[o.l4 + 16..o.l4 + 18]
                     .copy_from_slice(&wire::without_length(sum, length).to_be_bytes());
-                wire::tx_segmentation(cut)
+                Some(wire::tx_segmentation(cut))
             }
             _ if buf.len() > self.mtu + 14 => return false,
-            _ => wire::tx_context(),
+            // A context descriptor carries only the cut: other frames go without it.
+            _ => None,
         };
         let id = if self.pairs.len() == 1 {
             0
@@ -1149,12 +1150,15 @@ impl GveNic {
                     .write(descriptor)
             };
         };
-        put(0, context);
+        let head = usize::from(context.is_some());
+        if let Some(context) = context {
+            put(0, context);
+        }
         for part in 0..parts {
             let offset = part * wire::TX_MAX_BUFFER;
             let length = (buf.len() - offset).min(wire::TX_MAX_BUFFER);
             put(
-                1 + part,
+                head + part,
                 wire::tx(
                     phys + offset as u64,
                     length as u16,
@@ -1166,10 +1170,10 @@ impl GveNic {
         }
         pair.tx_flight[index] = Some(InFlight {
             seq: first,
-            descriptors: 1 + parts,
+            descriptors: head + parts,
             at: time::uptime_us(),
         });
-        pair.tx_tail = first.wrapping_add(1 + parts);
+        pair.tx_tail = first.wrapping_add(head + parts);
         true
     }
 
@@ -1279,10 +1283,12 @@ impl GveNic {
         let now = time::uptime_us();
         #[cfg(feature = "gve-reset-test")]
         {
-            use core::sync::atomic::AtomicBool;
+            use core::sync::atomic::AtomicU64;
 
-            static RESET_TESTED: AtomicBool = AtomicBool::new(false);
-            if !self.failed && now >= 30_000_000 && !RESET_TESTED.swap(true, Ordering::Relaxed) {
+            const PERIOD: u64 = 30_000_000;
+            static NEXT: AtomicU64 = AtomicU64::new(PERIOD);
+            if !self.failed && now >= NEXT.load(Ordering::Relaxed) {
+                NEXT.store(now + PERIOD, Ordering::Relaxed);
                 self.fault("reset requested by the recovery test");
             }
         }
