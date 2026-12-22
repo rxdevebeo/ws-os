@@ -92,6 +92,7 @@ const ENV_KEYS: &[&str] = &[
     "MAX_HANDSHAKES_PER_IP",
     "MAX_CONNS_PER_IP",
     "MAX_CONNS",
+    "H2_QUEUED_KIB",
     "HANDSHAKE_S",
     "IDLE_S",
 ];
@@ -874,6 +875,74 @@ fn h2_second_wave_of_parallel_streams_opens_no_connections() {
         assert!(read_http1_request(b).starts_with(b"GET /wave HTTP/1.1\r\n"));
     }
     expect_no_backend(&upstream);
+}
+
+/// Память процесса, КиБ.
+fn resident(server: &Terminator) -> usize {
+    let status = fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// Клиенты, закрывшие окна потоков, не занимают ответами память терминатора,
+/// а остальные в это время получают свои ответы целиком.
+#[test]
+fn h2_answers_nobody_takes_stay_within_the_shared_memory() {
+    const CLIENTS: usize = 6;
+    const STREAMS: u32 = 40;
+    const BODY: usize = 100_000;
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let up_port = upstream.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for sock in upstream.incoming() {
+            let mut sock = sock.unwrap();
+            std::thread::spawn(move || {
+                sock.set_read_timeout(Some(TIMEOUT)).unwrap();
+                let _ = read_proxy_header(&mut sock);
+                let _ = read_http1_request(&mut sock);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\r\n");
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&vec![b'x'; BODY]);
+                let _ = sock.read(&mut [0; 1]);
+            });
+        }
+    });
+    let grown = |limit: &str| {
+        let mut server = Terminator::start(up_port, &[("HTTP2", "1"), ("H2_QUEUED_KIB", limit)]);
+        let port = listening_port(&mut server);
+        let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+        let config = client_config(&[b"h2"]);
+        let mut held: Vec<_> = (0..CLIENTS).map(|_| connect_tls(addr, &config)).collect();
+        let before = resident(&server);
+        for client in &mut held {
+            let mut start = PREFACE.to_vec();
+            // SETTINGS_INITIAL_WINDOW_SIZE = 0.
+            start.extend_from_slice(&h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, 0]));
+            for i in 0..STREAMS {
+                start.extend_from_slice(&h2_get(1 + i * 2, "/held"));
+            }
+            client.write_all(&start).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        let grown = resident(&server).saturating_sub(before);
+        // Обычный клиент: окно потока открыто на 65535 байт, дальше — по мере
+        // чтения.
+        let mut client = connect_tls(addr, &config);
+        client.write_all(&h2_client_start()).unwrap();
+        client
+            .write_all(&h2_frame(8, 0, 0, &1_000_000u32.to_be_bytes()))
+            .unwrap();
+        client.write_all(&h2_get(1, "/taken")).unwrap();
+        client
+            .write_all(&h2_frame(8, 0, 1, &1_000_000u32.to_be_bytes()))
+            .unwrap();
+        assert_eq!(h2_response(&mut client, 1), (200, vec![b'x'; BODY]));
+        grown
+    };
+    // 6 соединений по 40 потоков по 64 КиБ — 15 МиБ.
+    let (free, bounded) = (grown("65536"), grown("1024"));
+    assert!(free > 12 * 1024, "the test no longer fills the memory: {free} KiB");
+    assert!(bounded < 5 * 1024, "{bounded} KiB with a limit of 1 MiB");
 }
 
 #[test]

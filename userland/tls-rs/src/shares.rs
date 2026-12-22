@@ -53,6 +53,8 @@ pub struct Owners {
     /// Занято сетями, по /64 и по /48 (у IPv4 это один ключ).
     by_net: HashMap<IpAddr, usize>,
     by_wide: HashMap<IpAddr, usize>,
+    /// Память всех соединений HTTP/2 под ждущие байты.
+    queued: usize,
 }
 
 fn count(map: &mut HashMap<IpAddr, usize>, net: IpAddr, up: bool) {
@@ -84,6 +86,14 @@ impl Owners {
             count(&mut self.by_net, client_net(ip), false);
             count(&mut self.by_wide, wide_net(ip), false);
         }
+    }
+
+    /// У соединения было посчитано `counted` байт, стало `now`; возвращает
+    /// сумму по всем.
+    pub fn recount(&mut self, counted: &mut usize, now: usize) -> usize {
+        self.queued = self.queued - *counted + now;
+        *counted = now;
+        self.queued
     }
 
     pub fn get(&self, token: usize) -> Option<usize> {

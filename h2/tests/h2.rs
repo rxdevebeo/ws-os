@@ -1193,6 +1193,29 @@ fn upstream_is_free_before_the_client_took_the_answer() {
     assert_eq!((c.active(), c.upstream_done(1)), (0, None));
 }
 
+/// Терминатор ограничивает память всех соединений по [`Conn::queued`]:
+/// отданное не должно в ней оставаться.
+#[test]
+fn queued_memory_is_counted_and_returned() {
+    let mut c = started();
+    c.recv(&settings(4, 0)).unwrap();
+    c.recv(&headers(1, &get("/"), true)).unwrap();
+    c.opened();
+    assert!(c.queued().to_up > 0);
+    let n = c.up_pending(1).len();
+    c.up_written(1, n);
+    assert_eq!(c.queued().to_up, 0);
+    c.response(1, b"HTTP/1.1 200 OK\r\nContent-Length: 40000\r\n\r\n");
+    c.response(1, &[7; 40000]);
+    assert!(c.queued().to_client >= 40000);
+    c.recv(&frame(8, 0, 1, &40000u32.to_be_bytes())).unwrap();
+    c.flush();
+    let sent = frames(&mut c);
+    assert_eq!(data_sent(&sent, 1), 40000);
+    *c.out() = Vec::new();
+    assert_eq!(c.queued(), wsos_h2::Queued::default());
+}
+
 #[test]
 fn streams_share_connection_window() {
     // Поток 5 выбрал окно соединения (65535); у потоков 1 и 3 данные ждут.

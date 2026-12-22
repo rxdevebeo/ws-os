@@ -27,6 +27,6 @@ mod tables;
 #[cfg(feature = "check")]
 pub mod check;
 
-pub use conn::{Conn, ConnError, Counters, Limits, MAX_CONTINUATIONS, MAX_OUT, PREFACE, code};
+pub use conn::{Conn, ConnError, Counters, Limits, MAX_CONTINUATIONS, MAX_OUT, PREFACE, Queued, code};
 pub use request::{Malformed, ReqBody, ReqInfo, check_trailers, to_http1};
 pub use response::{BadGateway, Parsed, Response};

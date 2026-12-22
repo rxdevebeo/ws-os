@@ -191,6 +191,15 @@ struct Stream {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnError(pub u32, pub &'static str);
 
+/// Память соединения под ждущие байты ([`Conn::queued`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Queued {
+    /// Запросы: заберёт входная точка.
+    pub to_up: usize,
+    /// Ответы и кадры: заберёт клиент.
+    pub to_client: usize,
+}
+
 /// Счётчики соединения.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counters {
@@ -371,6 +380,9 @@ impl Conn {
             return;
         };
         s.to_up.drain(..n.min(s.to_up.len()));
+        if s.to_up.is_empty() {
+            s.to_up = Vec::new();
+        }
         self.credit(id);
     }
 
@@ -398,6 +410,16 @@ impl Conn {
     /// Закончить соединение без ошибки: `GOAWAY(NO_ERROR)`.
     pub fn goaway(&mut self) {
         self.fail(ConnError(code::NO_ERROR, "idle"));
+    }
+
+    /// Память под байты, которых ждут входная точка и клиент. Пустые буферы
+    /// отдаются сразу, поэтому непустая память значит, что есть чего ждать.
+    pub fn queued(&self) -> Queued {
+        let sum = |f: fn(&Stream) -> usize| self.streams.values().map(f).sum();
+        Queued {
+            to_up: sum(|s| s.to_up.capacity()),
+            to_client: sum(|s| s.to_client.capacity()) + self.out.capacity(),
+        }
     }
 
     /// Сколько байт ответа поток примет сейчас.
@@ -629,6 +651,9 @@ impl Conn {
                 frame_header(&mut self.out, n, DATA, if end { END_STREAM } else { 0 }, id);
                 self.out.extend_from_slice(&s.to_client[..n]);
                 s.to_client.drain(..n);
+                if s.to_client.is_empty() {
+                    s.to_client = Vec::new();
+                }
                 s.send_window -= n as i64;
                 self.send_window -= n as i64;
                 if end {

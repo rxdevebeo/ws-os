@@ -139,6 +139,8 @@ struct H2Up {
 
 struct H2 {
     conn: wsos_h2::Conn,
+    /// Память соединения, посчитанная в [`Owners::queued`].
+    queued: usize,
     ups: HashMap<u32, H2Up>,
     /// Свободные соединения с входной точкой (keep-alive) и с какого
     /// времени свободны: следующий поток берёт соединение отсюда, без нового
@@ -147,6 +149,12 @@ struct H2 {
     idle: Vec<(H2Up, Instant)>,
 }
 
+/// Своя память соединения HTTP/2 под ждущие байты в каждую сторону: до неё
+/// общий предел (`H2_QUEUED_KIB`) соединение не останавливает. Иначе клиенты,
+/// которые не забирают ответы, остановили бы всех.
+const H2_QUEUED_MIN: usize = 64 * 1024;
+/// Опустевший буфер кадров больше этого отдаётся.
+const H2_OUT_KEEP: usize = 16 * 1024;
 /// Свободных соединений с входной точкой на соединение HTTP/2. Меньше, чем
 /// одновременных потоков, — и часть запросов каждой волны открывает
 /// соединение заново: с 6 при 8 потоках это были 22% запросов и около
@@ -218,6 +226,11 @@ struct Config {
     /// Всего соединений (С4, этап 18): ~190 КиБ кучи ядра на соединение,
     /// сверх предела — вытеснение старого соединения самого занятого адреса.
     max_conns: u64,
+    /// Память всех соединений HTTP/2 под байты, которых ждут клиенты и
+    /// входная точка. Без предела на всех 48 потоков по 64 КиБ с закрытым
+    /// окном в каждом из 160 соединений — 0,5 ГиБ при памяти терминатора
+    /// 256 МиБ.
+    max_queued: usize,
     handshake: Duration,
     idle: Duration,
     /// Соединения с входной точкой переиспользуются потоками HTTP/2
@@ -369,6 +382,7 @@ fn progress(
                         keep_alive: cfg.h2_reuse,
                         ..wsos_h2::Limits::default()
                     }),
+                    queued: 0,
                     ups: HashMap::new(),
                     idle: Vec::new(),
                 }));
@@ -602,11 +616,21 @@ fn progress_h2(
     loop {
         let mut moved = false;
         h.conn.set_now(cfg.start.elapsed().as_millis() as u64);
+        // Памяти на всех больше нет: соединение, у которого своей уже много,
+        // ждёт, пока её заберут, и новых байт не читает. Разбудит то же
+        // событие, что освободит память, или обход раз в 0,5 с.
+        let own = h.conn.queued();
+        let all = owners.recount(&mut h.queued, own.to_up + own.to_client);
+        let full = |own: usize, more: usize| {
+            all + more >= cfg.max_queued && own + more >= H2_QUEUED_MIN
+        };
+        let reads_client = !full(own.to_up, 0);
+        let mut answered = 0;
         // Клиент → rustls → wsos-h2 (пока ответы клиенту не копятся). Как
         // в HTTP/1.1, чтение — по готовности: без неё каждый проход цикла
         // (на каждое событие соединения с входной точкой) читал клиента
         // впустую — при скачивании это была половина вызовов терминатора.
-        if !c.client_eof && h.conn.wants_read() && c.ready.client_read {
+        if !c.client_eof && reads_client && h.conn.wants_read() && c.ready.client_read {
             let mut r = ShortRead {
                 inner: &mut c.client,
                 short: false,
@@ -628,7 +652,7 @@ fn progress_h2(
                 return false;
             }
         }
-        while h.conn.wants_read() {
+        while reads_client && h.conn.wants_read() {
             match c.tls.reader().read(&mut buf) {
                 Ok(0) => {
                     c.client_eof = true;
@@ -763,7 +787,7 @@ fn progress_h2(
             }
             while !up.eof && up.readable {
                 let room = h.conn.response_room(id).min(CHUNK);
-                if room == 0 {
+                if room == 0 || full(own.to_client, answered) {
                     break;
                 }
                 match up.sock.read(&mut buf[..room]) {
@@ -774,6 +798,7 @@ fn progress_h2(
                     }
                     Ok(n) => {
                         h.conn.response(id, &buf[..n]);
+                        answered += n;
                         moved = true;
                         // Короткое чтение — всё прочитано (см. `ShortRead`).
                         if n < room {
@@ -835,6 +860,9 @@ fn progress_h2(
                     moved = true;
                 }
                 _ => {}
+            }
+            if out.is_empty() && out.capacity() > H2_OUT_KEEP {
+                out.shrink_to_fit();
             }
         }
         // rustls → клиент.
@@ -1085,6 +1113,7 @@ fn main() {
         max_handshakes_per_ip: num("MAX_HANDSHAKES_PER_IP", 4),
         max_conns_per_ip: num("MAX_CONNS_PER_IP", 32),
         max_conns: num("MAX_CONNS", 160),
+        max_queued: num("H2_QUEUED_KIB", 64 * 1024) as usize * 1024,
         // 10 с (RESILIENCE Т5): на плохих сетях рукопожатие с повторами
         // пакетов дольше 5 с; от медленных атак — бюджет рукопожатий и
         // предел на адрес.
@@ -1326,7 +1355,8 @@ fn main() {
                 if let Some(up) = c.up.as_mut() {
                     let _ = poll.registry().deregister(up);
                 }
-                if let Some(h) = c.h2.take() {
+                if let Some(mut h) = c.h2.take() {
+                    owners.recount(&mut h.queued, 0);
                     // Клиент ушёл: брошенные потоки — сбросом.
                     for (_, up) in h.ups {
                         drop_up(up, true, &poll, &mut owners);
@@ -1475,6 +1505,7 @@ mod config_tests {
             max_handshakes_per_ip: 4,
             max_conns_per_ip: 32,
             max_conns: 160,
+            max_queued: 1 << 20,
             handshake: Duration::from_secs(10),
             idle: Duration::from_secs(75),
             h2_reuse: true,
