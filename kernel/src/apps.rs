@@ -356,6 +356,29 @@ pub fn is_front_port(port: u16) -> bool {
     is_gateway_port(port) || get().is_some_and(|m| m.tls_port == port)
 }
 
+/// Программы и задания, которых `outbound` пускает к порту `port` этой машины,
+/// кроме самой `server`: им ядро держит место на этом порту
+/// (`user::neighbours`). Правила консоли сюда не входят: такая программа
+/// учитывается с первого соединения.
+pub fn local_clients(server: &Policy, port: u16) -> Vec<String> {
+    use core::net::{Ipv4Addr, Ipv6Addr};
+    let Some(m) = server.manifest else {
+        return Vec::new();
+    };
+    let mut own = crate::net::own::all();
+    own.extend([IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+    let host = |r: &wsos_manifest::Rule| match r.base() {
+        wsos_manifest::Rule::Addr { net: Some(n), port: p } => {
+            p.is_none_or(|p| p == port) && own.iter().any(|ip| n.contains(*ip))
+        }
+        _ => false,
+    };
+    m.processes()
+        .filter(|p| p.name != server.name && p.outbound.iter().any(host))
+        .map(|p| p.name.clone())
+        .collect()
+}
+
 /// Порты экземпляров программы за внешним портом `port`.
 pub fn instance_ports(port: u16) -> core::ops::Range<u16> {
     get()

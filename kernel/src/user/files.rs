@@ -371,6 +371,16 @@ impl FdTable {
             .map(|f| f.file.clone())
     }
 
+    /// Имя программы на другом конце принятого соединения с порта `port`
+    /// этой машины. Порт за соединением, пока процесс его не закрыл
+    /// (`neighbours::is_held`), поэтому такое одно.
+    fn peer_program(&self, port: u16) -> Option<Arc<str>> {
+        self.fds.iter().flatten().find_map(|f| match &f.file.kind {
+            FileKind::Socket(s) => s.accepted_from(port),
+            _ => None,
+        })
+    }
+
     /// Слот `i` (уже в пределах `fds`) — единственное место записи в
     /// таблицу: заодно ведёт список [`FdTable::epolls`].
     fn set(&mut self, i: usize, fd: Option<Fd>) {
@@ -494,6 +504,9 @@ fn is_acme_client(t: &Thread) -> bool {
         .is_some_and(|p| p.acme)
 }
 
+/// `/sys/wsos/peer/АДРЕС:ПОРТ`: имя программы, которая пришла с этого адреса.
+const PEER: &str = "/sys/wsos/peer/";
+
 /// Программа с `notify = true` в манифесте.
 fn is_notifier(t: &Thread) -> bool {
     t.proc
@@ -520,6 +533,17 @@ fn synthetic(t: &Thread, path: &str) -> Result<Option<Arc<OpenFile>>, i64> {
         let kind = owned(t, s.into_bytes())?;
         Ok(Some(special(kind, path, S_IFREG | 0o444)))
     };
+    // Кто на другом конце соединения, которое процесс принял от соседа: в
+    // адресе — только 127.0.0.1 и случайный порт. Нет такого — `ENOENT`.
+    if let Some(peer) = path.strip_prefix(PEER) {
+        let from = peer.rsplit_once(':').and_then(|(ip, port)| {
+            let ip = ip.strip_prefix('[').and_then(|a| a.strip_suffix(']')).unwrap_or(ip);
+            let ip: core::net::IpAddr = ip.parse().ok()?;
+            crate::net::own::is_own(ip).then_some(port.parse().ok()?)
+        });
+        let name = from.and_then(|port| t.proc.files.lock().peer_program(port));
+        return name.map_or(Ok(None), |n| text(alloc::format!("{n}\n")));
+    }
     // Интерфейс управления (этап 8) — сведения о всей машине: нагрузка и
     // расход соседей, журнал настроек, адреса посетителей. Читает
     // управляющий процесс и программа с `machine_stats`; остальным файлов

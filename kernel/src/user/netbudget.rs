@@ -22,6 +22,7 @@
 //! Сверх числа соединений — отказ `connect` (`EADDRNOTAVAIL`) до выделения
 //! буферов: разрыв или долгое ожидание скрыли бы причину.
 
+use super::neighbours::{self, Accepted, Seat};
 use super::poll::Waiters;
 use crate::sync::IrqMutex;
 use alloc::string::String;
@@ -217,11 +218,25 @@ struct Slot {
     used: AtomicU32,
 }
 
-/// Исходящее соединение в счёте; снимается, когда сокет удалён из сети.
+/// Соединение в счёте; снимается, когда сокет удалён из сети.
+#[derive(Default)]
 pub struct Conn {
     /// Счёт `outbound_conns`: соединение с другой машиной.
     remote: Option<Arc<NetBudget>>,
     slots: Vec<Arc<Slot>>,
+    /// Место на внутреннем порту: соединение с соседом.
+    seat: Option<Seat>,
+    /// Принятое от программы этой машины.
+    pub accepted: Option<Accepted>,
+}
+
+impl Conn {
+    /// Соединение, принятое от программы этой машины.
+    pub fn from_neighbour(accepted: Accepted) -> Self {
+        let mut conn = Self::default();
+        conn.accepted = Some(accepted);
+        conn
+    }
 }
 
 impl Drop for Conn {
@@ -336,10 +351,7 @@ impl NetBudget {
     /// Место для ещё одного исходящего соединения с `ip:port`, `remote` — на
     /// другой машине; `None` — предел.
     pub fn connect(self: &Arc<Self>, ip: IpAddr, port: u16, remote: bool) -> Option<Conn> {
-        let mut conn = Conn {
-            remote: None,
-            slots: Vec::new(),
-        };
+        let mut conn = Conn::default();
         let slots = self.slots.lock().clone();
         let dns = if slots.is_empty() {
             Vec::new()
@@ -386,6 +398,17 @@ impl NetBudget {
             log!("user", "{}: connect refused: {why} is used up", self.name);
         }
         None
+    }
+
+    /// Соединение `conn` идёт с порта `from` на внутренний порт `port` этой
+    /// машины. Раньше, чем уйдёт SYN. Процессы ядра не считаются. `false` —
+    /// порт `from` ещё занят на той стороне.
+    pub fn sit(&self, conn: &mut Conn, port: u16, from: u16) -> bool {
+        if !self.listed {
+            return true;
+        }
+        let seat = neighbours::connect(port, from, &self.name);
+        seat.map(|s| conn.seat = s).is_ok()
     }
 
     /// Ещё один вопрос к DNS.

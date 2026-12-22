@@ -96,6 +96,9 @@ struct PoolEntry {
     /// Клиент (адрес IPv4 или сеть /64 IPv6, [`client_net`]): с момента SYN
     /// до освобождения сокета (для лимита на IP).
     remote: Option<IpAddr>,
+    /// Порт клиента: по нему узнают программу этой машины
+    /// (`user::neighbours`).
+    from: u16,
     /// Когда сокет перешёл в SynReceived (для тайм-аута рукопожатия), мкс.
     syn_since: Option<u64>,
     /// Номер SYN в порядке прихода: у всей пачки, принятой за один опрос
@@ -607,6 +610,14 @@ impl Pool {
         Some(self.entries[i].handle)
     }
 
+    /// Запись соединения, которое сервер примет следующим ([`has_ready`]).
+    fn pick(&self, room: usize) -> Option<usize> {
+        let at = |h: &SocketHandle| self.slot[h];
+        let waiting = self.queue.values().map(|h| self.entries[at(h)].from);
+        let n = crate::user::neighbours::pick(self.port, waiting, room)?;
+        self.queue.values().nth(n).map(at)
+    }
+
     /// Справедливая доля отданных обработчикам: `⌈занято / адресов⌉`.
     fn claimed_fair(&self) -> usize {
         self.claimed_total.div_ceil(self.claimed_by.len().max(1))
@@ -729,6 +740,7 @@ fn new_entry(rx: alloc::vec::Vec<u8>, tx: usize) -> PoolEntry {
         claimed: false,
         queued: None,
         remote: None,
+        from: 0,
         syn_since: None,
         syn_seq: 0,
         admitted: false,
@@ -919,6 +931,15 @@ pub fn remove_pool(port: u16) {
     }
 }
 
+/// Есть ли у пула порта соединение, которое сервер может принять: кучи у него
+/// ещё на `room` соединений, и часть её обещана другим программам
+/// ([`neighbours::pick`]).
+///
+/// [`neighbours::pick`]: crate::user::neighbours::pick
+pub fn has_ready(port: u16, room: usize) -> bool {
+    POOLS.with(|pools| find(pools, port, false).is_some_and(|p| p.pick(room).is_some()))
+}
+
 /// Есть ли у пула порта установленное соединение в очереди.
 pub fn has_queued(port: u16) -> bool {
     POOLS.with(|pools| {
@@ -940,14 +961,15 @@ pub fn register_acceptor(port: u16, waker: &core::task::Waker) {
     });
 }
 
-/// Забирает из очереди порта самое раннее соединение насовсем: сокет уходит из
-/// пула (его владелец сам удалит его из набора сокетов), а пул получает новый.
+/// Забирает из очереди порта соединение насовсем: сокет уходит из пула (его
+/// владелец сам удалит его из набора сокетов), а пул получает новый. Ответ —
+/// сокет и порт клиента. Какое соединение и что такое `room` — [`has_ready`].
 ///
 /// Без `maintain`: исполнитель обходит пулы сразу после опроса сети и до
 /// опроса задач, состояние свежее (раньше обход шёл и здесь, и в каждом
 /// `accept` обработчика — при сотне ждущих обработчиков сто обходов на одно
 /// новое соединение).
-pub fn take_queued(port: u16) -> Option<SocketHandle> {
+pub fn take_queued(port: u16, room: usize) -> Option<(SocketHandle, u16)> {
     // Пулу нужен новый сокет взамен отданного: если его буферы не
     // помещаются вне запаса кучи или куча раздроблена, соединение остаётся в
     // очереди (accept — EAGAIN), пока программа не закроет другие.
@@ -959,13 +981,12 @@ pub fn take_queued(port: u16) -> Option<SocketHandle> {
         return None;
     }
     let rx = crate::memory::try_zeroed(rx)?;
-    let handle = POOLS.with(|pools| {
+    let taken = POOLS.with(|pools| {
         let pool = find(pools, port, false)?;
-        let (_, handle) = pool.queue.first_key_value()?;
-        let i = pool.slot[handle];
+        let i = pool.pick(room)?;
         let entry = pool.swap_remove(i);
         metrics::CONN_QUEUED.sub(1);
-        Some(entry.handle)
+        Some((entry.handle, entry.from))
     })?;
     let entry = new_entry(rx, tx);
     mark_dirty();
@@ -978,7 +999,7 @@ pub fn take_queued(port: u16) -> Option<SocketHandle> {
             net.sockets.remove(entry.handle);
         }),
     });
-    Some(handle)
+    Some(taken)
 }
 
 /// Пулы или сокеты сети изменились: следующий [`maintain`] обходит пулы.
@@ -1120,9 +1141,10 @@ fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64, full: bool) -> b
     }
     // Чтение — через `get`: `get_mut` сбрасывает отметку smoltcp
     // «сокету нечего отправлять» (`egress_at`).
-    let (state, remote) = {
+    let (state, remote, from) = {
         let s = n.sockets.get::<tcp::Socket>(handle);
-        (s.state(), s.remote_endpoint().map(|e| IpAddr::from(e.addr)))
+        let e = s.remote_endpoint();
+        (s.state(), e.map(|e| IpAddr::from(e.addr)), e.map_or(0, |e| e.port))
     };
 
     // Новый клиент на этом сокете.
@@ -1137,6 +1159,7 @@ fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64, full: bool) -> b
             return false;
         }
         pool.set_remote(i, Some(client_net(full)));
+        pool.entries[i].from = from;
     }
     // Рукопожатие закончено, адрес клиента настоящий: проверяем лимит на него.
     if let Some(full) = remote
@@ -1200,6 +1223,12 @@ fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64, full: bool) -> b
             pool.set_remote(i, None);
             let socket = n.sockets.get_mut::<tcp::Socket>(handle);
             socket.set_listen_filter(pool.filter);
+            // К остальным пулам программы этой машины не ходят или
+            // считаются по-своему (`program_key`).
+            socket.set_listen_gate(
+                matches!(pool.listen, Listen::Local | Listen::Loopback)
+                    .then_some(crate::user::neighbours::may_land),
+            );
             socket.listen(pool.port).expect("TCP listen failed");
             false
         }

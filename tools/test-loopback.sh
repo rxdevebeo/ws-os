@@ -4,7 +4,11 @@
 #     (20 запросов/с, всплеск 40), calm со своим лимитом отказов не видит;
 #   - под потоком UDP от hog базе кадры TCP не отбрасываются (tx_dropped) и
 #     обмен с базой по TCP идёт. Сама доля UDP в очереди петли — тест хоста
-#     web/tests/loopq.rs: в QEMU очередь до неё не растёт.
+#     web/tests/loopq.rs: в QEMU очередь до неё не растёт;
+#   - база узнаёт у ядра имя программы на другом конце (/sys/wsos/peer);
+#   - hog держит с базой молчащих соединений больше, чем той хватит кучи,
+#     потом открывает и закрывает их без остановки — calm всё это время
+#     открывает новые соединения с базой, и ни одно не теряется.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -46,5 +50,39 @@ wait $flood || fail "/udp"
 after=$(metric loop_udp_dropped)
 [[ $(metric tx_dropped) == "$tcp" ]] || fail "отброшены кадры не UDP: $tcp → $(metric tx_dropped)"
 echo "ok   UDP: отправлено $(cat "$log.udp"), сверх четверти очереди $((after - before)); обмен с базой: $echo мс"
+
+who=$(curl --silent --fail --max-time 60 "$hog/who") || fail "/who"
+[[ $who == "hog ENOENT, hog ENOENT" ]] || fail "имя hog у базы: $who"
+wait_log "calm: named calm ENOENT, calm ENOENT" 5
+echo "ok   база знает соседей по имени: IPv4 и IPv6, чужой порт — ENOENT"
+
+echo "     новое соединение и обмен с базой 200 раз: $(curl --silent --fail --max-time 120 "$hog/turn?n=200") мс"
+base_line() { grep -ao "calm: base [0-9]* ok, [0-9]* failed, worst [0-9]* ms" "$log" | tail -1; }
+unharmed() { # что делает hog, строка calm до того
+    local now ok failed was_ok was_failed
+    now=$(base_line)
+    read -r _ _ was_ok _ was_failed _ <<<"$2"
+    read -r _ _ ok _ failed _ <<<"$now"
+    ((failed == was_failed && ok >= was_ok + 8)) || fail "calm, пока hog $1: было «$2», стало «$now»"
+    echo "ok   hog $1; calm: обменов $((ok - was_ok)), неудач 0, ${now##*, }"
+}
+# Поток UDP задерживает и саму базу: ждём, пока обмены снова пойдут сразу.
+for ((i = 0; i < 60; i++)); do
+    before=$(base_line)
+    ms=${before##*worst } ms=${ms% ms}
+    ((ms > 0 && ms < 1000)) && break
+    sleep 1
+done
+((ms > 0 && ms < 1000)) || fail "база не отвечает после потока UDP: $before"
+curl --silent --fail --max-time 20 "$hog/hold?n=200" >/dev/null || fail "/hold"
+sleep 25
+open=$(curl --silent --fail --max-time 20 "$hog/free") || fail "/free"
+((open >= 20)) || fail "hog удержал только $open соединений"
+unharmed "держал $open молчащих соединений" "$before"
+before=$(base_line)
+opened=$(curl --silent --fail --max-time 60 "$hog/churn?s=20") || fail "/churn"
+sleep 5
+((opened >= 100)) || fail "hog открыл только $opened соединений"
+unharmed "открыл и закрыл $opened соединений за 20 с" "$before"
 grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
 true

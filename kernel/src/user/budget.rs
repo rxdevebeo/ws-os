@@ -148,6 +148,20 @@ impl HeapBudget {
                 .is_some_and(|n| n <= most(self.limit))
     }
 
+    /// Сколько соединений по `bytes` ещё поместится в пределы процесса.
+    pub fn conns_left(&self, bytes: u64) -> usize {
+        let left = |used: &AtomicU64, limit: u64| {
+            (limit - spare(limit)).saturating_sub(used.load(Ordering::Relaxed)) / bytes
+        };
+        let own = left(&self.used, self.limit);
+        let all = if self.background {
+            own.min(left(&BACKGROUND_USED, background_limit()))
+        } else {
+            own
+        };
+        all as usize
+    }
+
     /// Предел, байт.
     pub fn limit(&self) -> u64 {
         self.limit
@@ -210,6 +224,7 @@ mod tests {
         assert_eq!(b.usage(), (0, 0));
         assert!(b.fits_conn(875));
         assert!(!b.fits_conn(876));
+        assert_eq!((b.conns_left(100), b.conns_left(876)), (8, 0));
         let c1 = b.charge(300).unwrap();
         let c2 = b.charge(300).unwrap();
         assert_eq!(b.usage(), (600, 600));

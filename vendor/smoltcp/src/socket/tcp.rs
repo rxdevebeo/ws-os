@@ -766,6 +766,8 @@ pub struct Socket<'a> {
     /// WSOS: какие адреса назначения принимает слушающий сокет без адреса
     /// в `listen_endpoint` (см. [`Socket::set_listen_filter`]).
     listen_filter: Option<fn(IpAddress, IpAddress) -> bool>,
+    /// WSOS: см. [`Socket::set_listen_gate`].
+    listen_gate: Option<fn(u16, u16) -> bool>,
     /// WSOS: дескриптор в `SocketSet` — для хука смены состояния.
     wsos_handle: Option<crate::iface::SocketHandle>,
     timer: Timer,
@@ -974,6 +976,7 @@ impl<'a> Socket<'a> {
             listen_endpoint: IpListenEndpoint::default(),
             tuple: None,
             listen_filter: None,
+            listen_gate: None,
             wsos_handle: None,
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
@@ -1300,6 +1303,14 @@ impl<'a> Socket<'a> {
     /// остальных. Остаётся после `abort` и нового `listen`.
     pub fn set_listen_filter(&mut self, filter: Option<fn(IpAddress, IpAddress) -> bool>) {
         self.listen_filter = filter;
+    }
+
+    /// WSOS: какие SYN слушающий сокет оставляет другим: `gate` (порт сокета,
+    /// порт клиента) отвечает `true`, если этот клиент может его занять. Зовётся
+    /// последним, когда адреса и порт уже подошли, и для одного SYN — не раз.
+    /// Остаётся после `abort` и нового `listen`.
+    pub fn set_listen_gate(&mut self, gate: Option<fn(u16, u16) -> bool>) {
+        self.listen_gate = gate;
     }
 
     /// WSOS: MTU пути из ICMP «Fragmentation Needed» (RFC 1191) или «Packet
@@ -2716,7 +2727,10 @@ impl<'a> Socket<'a> {
                 // WSOS: см. `set_listen_filter`.
                 None => self.listen_filter.is_none_or(|f| f(ip_repr.src_addr(), ip_repr.dst_addr())),
             };
-            addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
+            addr_ok
+                && repr.dst_port != 0
+                && repr.dst_port == self.listen_endpoint.port
+                && self.listen_gate.is_none_or(|f| f(repr.dst_port, repr.src_port))
         }
     }
 
@@ -4975,6 +4989,10 @@ mod test {
         s.listen(LOCAL_PORT).unwrap();
         assert!(!s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
         s.set_listen_filter(Some(|_, dst| dst == REMOTE_ADDR.into()));
+        assert!(s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
+        s.set_listen_gate(Some(|to, from| (to, from) != (LOCAL_PORT, REMOTE_PORT)));
+        assert!(!s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
+        s.set_listen_gate(Some(|to, from| (to, from) == (LOCAL_PORT, REMOTE_PORT)));
         assert!(s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
     }
 

@@ -1,5 +1,9 @@
 // Соседка hog (tools/test-loopback.sh): 5 запросов в секунду к app через
-// входную точку; в лог — раз в 5 с число ответов 200 и остальных.
+// входную точку и одно новое соединение с базой; в лог — раз в 5 с число
+// ответов 200 и остальных, обменов с базой и неудач. При старте — как её
+// зовёт база.
+import { exchange, who } from "./loop-net.js";
+
 const seen = { ok: 0, other: 0 };
 setInterval(async () => {
   for (let i = 0; i < 5; i++) {
@@ -8,4 +12,16 @@ setInterval(async () => {
     seen[status === 200 ? "ok" : "other"]++;
   }
 }, 1000);
+const base = { ok: 0, failed: 0, worst: 0 };
+setInterval(async () => {
+  const start = performance.now();
+  const got = await exchange(100, 10_000);
+  base[got === 100 ? "ok" : "failed"]++;
+  base.worst = Math.max(base.worst, Math.round(performance.now() - start));
+}, 1000);
+setInterval(() => {
+  console.log(`calm: base ${base.ok} ok, ${base.failed} failed, worst ${base.worst} ms`);
+  base.worst = 0;
+}, 5000);
+console.log(`calm: named ${await who("127.0.0.1")}, ${await who("::1")}`);
 setInterval(() => console.log(`calm: ${seen.ok} ok, ${seen.other} refused`), 5000);

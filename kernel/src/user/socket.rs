@@ -29,6 +29,7 @@
 //! затем сокет удаляется из набора smoltcp.
 
 use super::budget::{Charge, HeapBudget};
+use super::neighbours;
 use super::netbudget::{self, NetBudget};
 use super::poll::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, Waiters};
 use super::vm::AddressSpace;
@@ -289,7 +290,10 @@ impl Drop for UdpPort {
 }
 
 fn port_in_use(port: u16) -> bool {
-    tcp::pool_exists(port) || bound(port, |_| true) || tcp::local_port_in_use(port)
+    tcp::pool_exists(port)
+        || bound(port, |_| true)
+        || tcp::local_port_in_use(port)
+        || neighbours::is_held(port)
 }
 
 /// Порт экземпляра слушает только другое поколение выпуска (подмена на
@@ -828,6 +832,9 @@ impl Socket {
             let stack = self.stack();
             tcp::init_program_pool(count, port, RX_BUFFER, TX_BUFFER, per_ip, listen, stack);
         }
+        if !tls {
+            neighbours::listen(port, count, crate::apps::local_clients(policy, port));
+        }
         // `listen` и `close` в цикле — из запаса строк программы, обе сразу.
         let said = proc.may_log(2);
         if said {
@@ -867,7 +874,7 @@ impl Socket {
             _ => return -EINVAL,
         };
         let remote = !tcp::is_local(destination(to.0));
-        let Some(conn) = net.connect(to.0, to.1, remote) else {
+        let Some(mut conn) = net.connect(to.0, to.1, remote) else {
             return -EADDRNOTAVAIL;
         };
         // Закрытые сокеты ещё до CLOSE_TIMEOUT_US держат буферы в наборе
@@ -904,6 +911,13 @@ impl Socket {
         socket.set_keep_alive(keep);
         socket.set_timeout(timeout);
         let peer = IpEndpoint::new(dest.into(), to.1);
+        // На свой адрес порт входной точки слушает она, а не программа.
+        if !remote
+            && (dest.is_loopback() || !crate::apps::is_front_port(to.1))
+            && !net.sit(&mut conn, to.1, port)
+        {
+            return -EADDRNOTAVAIL;
+        }
         let handle = crate::net::with(|n| {
             socket.connect(n.context(dest)?, peer, port).ok()?;
             Some(n.sockets.add(socket))
@@ -1014,7 +1028,8 @@ impl Socket {
             _ => return Err(-EINVAL),
         };
         let local = pipe::has_queued(port, generation);
-        if !(local || tcp::has_queued(port)) || !self.can_accept() {
+        let room = self.room();
+        if !(local || tcp::has_ready(port, room)) || !self.can_accept() {
             self.proxy.0.bump();
             return Err(-EAGAIN);
         }
@@ -1024,14 +1039,16 @@ impl Socket {
             *conn.meter.lock() = Meter::Response(net.clone());
             return Ok(conn);
         }
-        match tcp::take_queued(port) {
-            Some(handle) => {
+        match tcp::take_queued(port, room) {
+            Some((handle, from)) => {
                 let conn = Self::with_state(self.family, State::Connected { handle }, Some(heap));
                 conn.nodelay
                     .store(self.nodelay.load(Ordering::Relaxed), Ordering::Relaxed);
                 conn.apply_nodelay();
                 if conn.peer().is_some_and(|(_, ip)| !tcp::is_local(ip)) {
                     *conn.meter.lock() = Meter::Response(net.clone());
+                } else if let Some(accepted) = neighbours::accept(port, from) {
+                    *conn.conn.lock() = Some(netbudget::Conn::from_neighbour(accepted));
                 }
                 Ok(if boxes { conn.with_box() } else { conn })
             }
@@ -1048,6 +1065,22 @@ impl Socket {
             }
             None => crate::memory::heap_allows(2 * CONN_HEAP),
         }
+    }
+
+    /// На сколько ещё соединений у слушающей программы есть куча.
+    fn room(&self) -> usize {
+        // Без записи о пуле предел один — куча ядра ([`Self::can_accept`]).
+        const MANY: usize = 1 << 20;
+        let heap = self.heap.lock();
+        heap.as_ref().map_or(MANY, |c| c.budget().conns_left(CONN_HEAP))
+    }
+
+    /// Имя программы этой машины, которая начала принятое соединение с
+    /// порта `port`; `None` — соединение не то или не от программы.
+    pub fn accepted_from(&self, port: u16) -> Option<Arc<str>> {
+        let conn = self.conn.lock();
+        let a = conn.as_ref()?.accepted.as_ref()?;
+        (a.from == port).then(|| a.name.clone())
     }
 
     fn handle(&self) -> Option<SocketHandle> {
@@ -1775,7 +1808,7 @@ impl Socket {
             State::Listening {
                 port, generation, ..
             } => {
-                if (pipe::has_queued(port, generation) || tcp::has_queued(port))
+                if (pipe::has_queued(port, generation) || tcp::has_ready(port, self.room()))
                     && self.can_accept()
                 {
                     EPOLLIN
@@ -1943,8 +1976,10 @@ impl Socket {
             } => {
                 tcp::register_acceptor(port, &proxy);
                 pipe::register_acceptor(port, generation, &proxy);
-                if (pipe::has_queued(port, generation) || tcp::has_queued(port))
-                    && !self.can_accept()
+                let piped = pipe::has_queued(port, generation);
+                // Соединение ждёт кучи — или места, обещанного не ему.
+                if (piped || tcp::has_queued(port))
+                    && !(self.can_accept() && (piped || tcp::has_ready(port, self.room())))
                 {
                     super::budget::RELEASED.register(&proxy);
                 }
@@ -1998,11 +2033,11 @@ impl Drop for Socket {
                 }
             }
             State::Connected { handle } if self.linger_zero.load(Ordering::Relaxed) => {
-                let held = (self.heap.lock().take(), self.conn.lock().take());
+                let held = (self.conn.lock().take(), self.heap.lock().take());
                 executor::spawn(close_reset(handle, held))
             }
             State::Connected { handle } => {
-                let held = (self.heap.lock().take(), self.conn.lock().take());
+                let held = (self.conn.lock().take(), self.heap.lock().take());
                 executor::spawn(close_gracefully(handle, held))
             }
             State::Udp { handle, port, .. } => {
@@ -2044,9 +2079,11 @@ fn boxed_result(r: Result<usize, Refused>) -> Result<usize, i64> {
     })
 }
 
-/// Что закрытое соединение занимает до удаления сокета из сети: кучу и
-/// место среди исходящих соединений программы.
-type Held = (Option<Charge>, Option<netbudget::Conn>);
+/// Что закрытое соединение занимает до удаления сокета из сети: место в счёте
+/// соединений и кучу. В этом порядке и освобождается: возврат кучи будит
+/// слушающие сокеты ([`super::budget::RELEASED`]), место к тому времени
+/// свободно.
+type Held = (Option<netbudget::Conn>, Option<Charge>);
 
 /// Закрытие сбросом (SO_LINGER 0): RST сразу.
 async fn close_reset(handle: SocketHandle, _held: Held) {

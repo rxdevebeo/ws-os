@@ -2,7 +2,20 @@
 //   GET /http?n=N   N запросов к app через входную точку: «200 429 прочие мс»
 //   GET /udp?s=S    S секунд лить UDP на 127.0.0.1:5300: сколько отправлено
 //   GET /echo       64 КиБ базе по TCP и назад: мс
+//   GET /turn?n=N   N обменов по 100 байт подряд, каждый — новое соединение: мс
+//   GET /who        как её зовёт база (по IPv4 и IPv6)
+//   GET /hold?n=N   N молчащих соединений с базой, пока не придёт /free
+//   GET /churn?s=S  S секунд открывать и закрывать соединения с базой в 16
+//                   потоков: сколько открыто
 import net from "node:net";
+import { exchange, who } from "./loop-net.js";
+
+const held = [];
+const silent = (done) => {
+  const s = net.connect({ host: "127.0.0.1", port: 3306 }, () => done?.(s, true));
+  s.on("error", () => done?.(s, false));
+  return s;
+};
 
 const packet = Buffer.alloc(100, 121);
 
@@ -39,13 +52,40 @@ Bun.serve({
       }
       case "/echo": {
         const want = 64 << 10;
-        const got = await new Promise((resolve) => {
-          let bytes = 0;
-          const s = net.connect({ host: "127.0.0.1", port: 3306 }, () => s.write(Buffer.alloc(want)));
-          s.on("data", (d) => (bytes += d.length) >= want && (s.end(), resolve(bytes)));
-          s.on("error", () => resolve(0));
-        });
+        const got = await exchange(want);
         return new Response(`${got} ${ms()}\n`, { status: got >= want ? 200 : 500 });
+      }
+      case "/turn":
+        for (let i = 0; i < n; i++) {
+          if ((await exchange(100)) !== 100) return new Response(`turn ${i} failed\n`, { status: 500 });
+        }
+        return new Response(`${ms()}\n`);
+      case "/who":
+        return new Response(`${await who("127.0.0.1")}, ${await who("::1")}\n`);
+      case "/hold":
+        for (let i = 0; i < n; i++) held.push(silent());
+        return new Response("ok\n");
+      case "/free": {
+        const open = held.filter((s) => s.readyState === "open").length;
+        for (const s of held.splice(0)) s.destroy();
+        return new Response(`${open}\n`);
+      }
+      case "/churn": {
+        const until = start + 1000 * Number(url.searchParams.get("s"));
+        let opened = 0;
+        const loop = async () => {
+          while (performance.now() < until) {
+            await new Promise((next) => {
+              silent((s, ok) => {
+                opened += ok;
+                s.destroy();
+                next();
+              });
+            });
+          }
+        };
+        await Promise.race([Promise.all(Array.from({ length: 16 }, loop)), Bun.sleep(until - start + 5000)]);
+        return new Response(`${opened}\n`);
       }
     }
     return new Response("hog\n");

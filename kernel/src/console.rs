@@ -1452,6 +1452,7 @@ fn ps_text(text: &mut String) {
     }
     crate::user::cpu::report(text);
     crate::user::netbudget::report(text);
+    crate::user::neighbours::report(text);
     crate::user::denials::report(text);
     crate::user::crash_report(text);
 }

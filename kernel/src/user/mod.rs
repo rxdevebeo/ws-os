@@ -30,6 +30,7 @@ mod ifaddrs;
 mod itimer;
 mod locks;
 mod locktable;
+pub mod neighbours;
 pub mod netbudget;
 pub mod poll;
 mod posix_timer;

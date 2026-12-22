@@ -7,6 +7,8 @@ use core::sync::atomic::AtomicU64;
 pub mod budget;
 #[path = "../../../kernel/src/user/denials.rs"]
 pub mod denials;
+#[path = "../../../kernel/src/user/neighbours.rs"]
+pub mod neighbours;
 #[allow(clippy::new_without_default)]
 #[path = "../../../kernel/src/user/itimer.rs"]
 pub mod itimer;
