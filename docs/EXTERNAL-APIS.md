@@ -312,6 +312,9 @@ await fetch(`http://127.0.0.1:7001/s3/photos/${id}.jpg`, {
   body in its own format, which the gateway refuses with `415`.
 - Give the key the narrowest policy in AWS too: this bucket and these actions
   only.
+- On an EC2 machine you do not need a key at all: give the machine a role and
+  write `role = "ec2"` instead of `key_id` and `secret`. Only the gateway needs
+  `169.254.169.254:80` in `outbound`; never give it to the application.
 
 ## Example: DynamoDB
 
@@ -445,4 +448,4 @@ The rules on this page are parsed by the unit tests of `wsos-out`. The tests als
 check, against a local server, keys in the path, the query string and headers,
 `final`, `wait`, `stream`, forms with files, both ways to get a token, the AWS
 and HMAC signatures and fixed headers. Not checked: the real services (Telegram, Discord,
-Google, Microsoft, AWS, language model providers) and the libraries named above.
+Google, Microsoft, AWS and roles of its machines, language model providers) and the libraries named above.

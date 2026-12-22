@@ -73,7 +73,8 @@ fn run() -> Res<()> {
     }
     let host = std::env::var("OUT_HOST").ok().filter(|h| !h.is_empty());
     let core = Core {
-        tokens: Tokens::new(policy.tokens.len()),
+        tokens: Tokens::new(policy.tokens.len() + policy.roles.len()),
+        metadata: "http://169.254.169.254".into(),
         policy,
         store: Store::open(format!("{state}/quotas")),
         http: Http::new("wsos-out", roots)?,
@@ -109,7 +110,7 @@ fn run() -> Res<()> {
         let gate = gate.clone();
         std::thread::spawn(move || server::accept(&gate, i, &listener));
     }
-    if !gate.core.policy.tokens.is_empty() {
+    if !(gate.core.policy.tokens.is_empty() && gate.core.policy.roles.is_empty()) {
         let gate = gate.clone();
         std::thread::spawn(move || {
             loop {

@@ -12,6 +12,8 @@ use wsos_manifest::toml::{self, Entry, Section, Value};
 #[derive(Debug)]
 pub struct Policy {
     pub tokens: Vec<Token>,
+    /// Имена `[aws.*]` с ролью машины: их ключи лежат рядом с токенами.
+    pub roles: Vec<String>,
     pub apps: Vec<App>,
     pub channels: Vec<Channel>,
 }
@@ -60,10 +62,19 @@ pub enum Grant {
 #[derive(Debug, Clone)]
 pub struct Aws {
     pub name: String,
-    pub key_id: String,
-    pub secret: String,
+    pub key: AwsKey,
     pub region: String,
     pub service: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum AwsKey {
+    Fixed {
+        id: String,
+        secret: String,
+    },
+    /// Временный ключ роли EC2; номер — общий с токенами.
+    Role(usize),
 }
 
 /// Подпись HMAC: что подписать, чем и где она стоит в запросе.
@@ -133,7 +144,7 @@ pub struct Channel {
 impl Channel {
     /// Уходит ли с запросом ключ: открытым текстом его не шлют.
     pub fn has_key(&self) -> bool {
-        self.auth.is_some() || !self.keys.is_empty()
+        self.auth.is_some() || self.aws.is_some() || !self.keys.is_empty()
     }
 }
 
@@ -211,6 +222,14 @@ impl Policy {
             .filter(|s| s.kind == "aws")
             .map(parse_aws)
             .collect::<Result<Vec<_>, _>>()?;
+        let mut signers = signers;
+        let mut roles = Vec::new();
+        for a in &mut signers {
+            if let AwsKey::Role(i) = &mut a.key {
+                *i = tokens.len() + roles.len();
+                roles.push(a.name.clone());
+            }
+        }
         let hmacs = sections
             .iter()
             .filter(|s| s.kind == "hmac")
@@ -307,6 +326,7 @@ impl Policy {
             }
         }
         Ok(Policy {
+            roles,
             tokens,
             apps,
             channels,
@@ -587,6 +607,12 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     let mut signature: Vec<String> = Vec::new();
     if aws.is_some() {
         signature.extend(aws::OWN.map(str::to_string));
+        if aws
+            .as_ref()
+            .is_some_and(|a| matches!(a.key, AwsKey::Role(_)))
+        {
+            signature.push(aws::SESSION.into());
+        }
     }
     if let Some(h) = &hmac {
         signature.extend(h.headers.iter().map(|(n, _)| n.clone()));
@@ -600,7 +626,10 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
         return Err(at(&format!("{name} is set by the signature")));
     }
     // Ключ из `secret` и токен добавляет к списку сама отправка.
-    let mut keys: Vec<String> = aws.iter().map(|a| a.secret.clone()).collect();
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(AwsKey::Fixed { secret, .. }) = aws.as_ref().map(|a| &a.key) {
+        keys.push(secret.clone());
+    }
     if let Some(h) = &hmac {
         let parts = h.headers.iter().flat_map(|(_, v)| v).chain(&h.text);
         keys.push(h.secret.clone());
@@ -612,7 +641,7 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     for text in headers.iter().map(|(_, v)| v.as_str()).chain([to]) {
         keys.extend(secrets_in(text).unwrap_or_default());
     }
-    let has_key = auth.is_some() || !keys.is_empty();
+    let has_key = auth.is_some() || aws.is_some() || !keys.is_empty();
     // Секрет не уходит открытым текстом.
     if has_key
         && ["http://", "tcp://"]
@@ -880,15 +909,25 @@ fn parse_hmac(s: &Section) -> Result<Hmac, String> {
 
 fn parse_aws(s: &Section) -> Result<Aws, String> {
     let at = |why: &str| format!("line {}: aws {}: {why}", s.line, s.name);
-    let k = Keys::new(s, &["key_id", "secret", "region", "service"])?;
-    let key_id = k.need("key_id")?;
-    if !is_secret(key_id) {
-        return Err(at("key_id is the access key ID, not a secret"));
-    }
-    let secret = k.need("secret")?;
-    if !is_secret(secret) {
-        return Err(at("secret is a name from secrets of the manifest"));
-    }
+    let k = Keys::new(s, &["key_id", "secret", "role", "region", "service"])?;
+    let key = match k.str("role")? {
+        Some("ec2") if k.str("key_id")?.is_none() && k.str("secret")?.is_none() => AwsKey::Role(0),
+        Some("ec2") => return Err(at("either role or key_id and secret")),
+        Some(_) => return Err(at("role is ec2")),
+        None => {
+            let (id, secret) = (k.need("key_id")?, k.need("secret")?);
+            if !is_secret(id) {
+                return Err(at("key_id is the access key ID, not a secret"));
+            }
+            if !is_secret(secret) {
+                return Err(at("secret is a name from secrets of the manifest"));
+            }
+            AwsKey::Fixed {
+                id: id.into(),
+                secret: secret.into(),
+            }
+        }
+    };
     let (region, service) = (k.need("region")?, k.need("service")?);
     if ![region, service].iter().all(|t| {
         t.bytes()
@@ -900,8 +939,7 @@ fn parse_aws(s: &Section) -> Result<Aws, String> {
     }
     Ok(Aws {
         name: s.name.clone(),
-        key_id: key_id.into(),
-        secret: secret.into(),
+        key,
         region: region.into(),
         service: service.into(),
     })
@@ -1256,6 +1294,21 @@ mod tests {
         let p = Policy::parse(good).unwrap();
         assert!(p.channels[0].has_key());
         assert_eq!(p.channels[0].keys, ["k"]);
+        let role = good.replace("key_id = \"AKIA1\"\nsecret = \"k\"", "role = \"ec2\"");
+        let p = Policy::parse(&role).unwrap();
+        assert!(p.channels[0].has_key() && p.channels[0].keys.is_empty());
+        assert_eq!(p.roles, ["main"]);
+        for (from, to) in [
+            ("\"ec2\"", "\"ecs\""),
+            ("\"ec2\"", "\"ec2\"\nkey_id = \"AKIA1\""),
+            ("https://", "http://"),
+            (
+                "aws = \"main\"",
+                "aws = \"main\"\nforward = [\"X-Amz-Security-Token\"]",
+            ),
+        ] {
+            assert!(Policy::parse(&role.replace(from, to)).is_err(), "{to}");
+        }
         for (from, to) in [
             ("aws = \"main\"\n", ""),
             ("aws = \"main\"", "aws = \"other\""),

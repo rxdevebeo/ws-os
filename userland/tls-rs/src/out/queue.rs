@@ -511,13 +511,14 @@ impl Queue {
             let signature = targets::signature(&key, &m.id, at, &m.body);
             headers.push(("webhook-signature".into(), signature));
         }
-        headers.extend(core.headers(c)?.headers);
+        let own = core.headers(c)?;
+        headers.extend(own.headers.iter().cloned());
         let mut headers: Vec<(&str, &str)> = headers
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_str()))
             .collect();
         let body = Some((m.kind.as_str(), &m.body[..]));
-        let (url, signature) = core.signed(c, "POST", url, &headers, body)?;
+        let (url, signature) = core.signed(c, &own, "POST", url, &headers, body)?;
         headers.extend(signature.iter().map(|(n, v)| (n.as_str(), v.as_str())));
         let limits = Limits {
             deadline: DEADLINE,

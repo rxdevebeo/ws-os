@@ -10,12 +10,23 @@ use wsos_manifest::tls::civil_from_days;
 
 /// Заголовки, которые добавляет подпись.
 pub const OWN: [&str; 3] = ["authorization", "x-amz-date", "x-amz-content-sha256"];
+/// Его при роли машины добавляет тоже подпись.
+pub const SESSION: &str = "x-amz-security-token";
+
+/// Ключ AWS: постоянный или временный, от роли машины.
+#[derive(Debug, Clone)]
+pub struct Creds {
+    pub id: String,
+    pub secret: String,
+    /// Есть у временного ключа и уходит с запросом.
+    pub session: Option<String>,
+}
 
 /// Адрес, каким он должен уйти, и заголовки подписи. Подписаны все `headers`
 /// и тип тела; `at` — секунды Unix.
 pub fn sign(
     a: &Aws,
-    secret: &str,
+    key: &Creds,
     at: u64,
     method: &str,
     url: &str,
@@ -58,6 +69,7 @@ pub fn sign(
             ("x-amz-date", &time),
             ("x-amz-content-sha256", &content),
         ])
+        .chain(key.session.as_deref().map(|t| (SESSION, t)))
         .map(|(n, v)| {
             let v: Vec<&str> = v.split(' ').filter(|w| !w.is_empty()).collect();
             (n.to_ascii_lowercase(), v.join(" "))
@@ -89,34 +101,35 @@ pub fn sign(
     let scope = format!("{date}/{}/{}/aws4_request", a.region, a.service);
     let text = hex(digest::digest(&digest::SHA256, text.as_bytes()).as_ref());
     let text = format!("AWS4-HMAC-SHA256\n{time}\n{scope}\n{text}");
-    let mut key = hmac::sign(
-        &hmac::Key::new(hmac::HMAC_SHA256, format!("AWS4{secret}").as_bytes()),
+    let mut tag = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, format!("AWS4{}", key.secret).as_bytes()),
         date.as_bytes(),
     );
     for part in [&a.region, &a.service, "aws4_request", &text] {
-        key = hmac::sign(
-            &hmac::Key::new(hmac::HMAC_SHA256, key.as_ref()),
+        tag = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, tag.as_ref()),
             part.as_bytes(),
         );
     }
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={}",
-        a.key_id,
-        hex(key.as_ref())
+        key.id,
+        hex(tag.as_ref())
     );
     let query = if query.is_empty() {
         query
     } else {
         format!("?{query}")
     };
-    Ok((
-        format!("{scheme}://{host}{path}{query}"),
-        vec![
-            ("X-Amz-Date".into(), time),
-            ("X-Amz-Content-Sha256".into(), content),
-            ("Authorization".into(), authorization),
-        ],
-    ))
+    let mut own = vec![
+        ("X-Amz-Date".into(), time),
+        ("X-Amz-Content-Sha256".into(), content),
+        ("Authorization".into(), authorization),
+    ];
+    if let Some(session) = &key.session {
+        own.push(("X-Amz-Security-Token".into(), session.clone()));
+    }
+    Ok((format!("{scheme}://{host}{path}{query}"), own))
 }
 
 /// Процентная запись по правилам AWS; `keep` остаётся разделителем. В строке
@@ -169,17 +182,25 @@ pub fn hex(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::policy::AwsKey;
     use super::*;
 
     // Ключ, время и подписи — из примеров документации AWS.
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
     const AT: u64 = 1_369_353_600;
 
+    fn creds() -> Creds {
+        Creds {
+            id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret: SECRET.into(),
+            session: None,
+        }
+    }
+
     fn aws(region: &str, service: &str) -> Aws {
         Aws {
             name: "a".into(),
-            key_id: "AKIAIOSFODNN7EXAMPLE".into(),
-            secret: "k".into(),
+            key: AwsKey::Role(0),
             region: region.into(),
             service: service.into(),
         }
@@ -213,7 +234,7 @@ mod tests {
         ] {
             let host = "https://examplebucket.s3.amazonaws.com";
             let url = format!("{host}{path}");
-            let (url, own) = sign(&a, SECRET, AT, "GET", &url, headers, None).unwrap();
+            let (url, own) = sign(&a, &creds(), AT, "GET", &url, headers, None).unwrap();
             assert_eq!(url, format!("{host}{sent}"));
             assert_eq!(own[0].1, "20130524T000000Z");
             assert_eq!(
@@ -231,7 +252,7 @@ mod tests {
     fn other_services_encode_the_path_twice() {
         let (url, own) = sign(
             &aws("eu-west-1", "ses"),
-            SECRET,
+            &creds(),
             AT,
             "POST",
             "https://email.eu-west-1.amazonaws.com/v2/a@b%3ac?b&a=1+2",
@@ -252,7 +273,7 @@ mod tests {
         );
         for bad in ["/%", "/%4", "/%zz", "/?a=%+1"] {
             let url = format!("https://a.test{bad}");
-            assert!(sign(&aws("r", "s3"), SECRET, AT, "GET", &url, &[], None).is_err());
+            assert!(sign(&aws("r", "s3"), &creds(), AT, "GET", &url, &[], None).is_err());
         }
     }
 }

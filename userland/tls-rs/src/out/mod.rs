@@ -26,8 +26,9 @@ pub mod targets;
 pub mod token;
 
 use crate::https::{Http, Res};
+use aws::Creds;
 use owner::Owner;
-use policy::{Channel, Key, Policy, To};
+use policy::{AwsKey, Channel, Key, Policy, To};
 use quota::Store;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -47,6 +48,8 @@ pub struct Core {
     pub policy: Policy,
     pub store: Store,
     pub tokens: Tokens,
+    /// Сервис метаданных облака: у него берётся роль машины.
+    pub metadata: String,
     pub http: Http,
     pub owner: Owner,
     /// Каталог секретов.
@@ -64,6 +67,8 @@ pub struct Own {
     pub headers: Vec<(String, String)>,
     /// Ключи во всех видах, в которых они уходят получателю.
     pub keys: Vec<String>,
+    /// Ключ подписи AWS: тот же, который ищут в ответе.
+    aws: Option<Creds>,
 }
 
 impl Core {
@@ -135,11 +140,25 @@ impl Core {
             headers.push((a.header.clone(), a.value.replace("{}", &key)));
             keys.push(key);
         }
+        let aws = match c.aws.as_ref().map(|a| &a.key) {
+            None => None,
+            Some(AwsKey::Fixed { id, secret }) => Some(Creds {
+                id: id.clone(),
+                secret: self.secret(secret)?,
+                session: None,
+            }),
+            Some(AwsKey::Role(i)) => {
+                let key = self.role(*i)?;
+                keys.push(key.secret.clone());
+                keys.extend(key.session.clone());
+                Some(key)
+            }
+        };
         for (name, value) in &c.headers {
             headers.push((name.clone(), self.fill(value, false)?));
         }
         let keys = keys.into_iter().flat_map(|k| [percent(&k), k]).collect();
-        Ok(Own { headers, keys })
+        Ok(Own { headers, keys, aws })
     }
 
     /// Подписывает запрос канала с `aws` или `hmac`: адрес, каким он уйдёт, и
@@ -147,16 +166,14 @@ impl Core {
     pub fn signed(
         &self,
         c: &Channel,
+        own: &Own,
         method: &str,
         url: String,
         headers: &[(&str, &str)],
         body: Option<(&str, &[u8])>,
     ) -> Res<(String, Vec<(String, String)>)> {
-        match (&c.aws, &c.hmac) {
-            (Some(a), _) => {
-                let secret = self.secret(&a.secret)?;
-                aws::sign(a, &secret, unix(), method, &url, headers, body)
-            }
+        match (c.aws.as_ref().zip(own.aws.as_ref()), &c.hmac) {
+            (Some((a, key)), _) => aws::sign(a, key, unix(), method, &url, headers, body),
             (None, Some(h)) => {
                 let body = body.map_or(&[][..], |(_, b)| b);
                 hmac::sign(h, |name| self.secret(name), hmac::now(), method, url, body)
@@ -240,7 +257,8 @@ pub fn test_core(dir: &std::path::Path, policy: &str) -> Core {
     std::fs::create_dir_all(&secrets).unwrap();
     let policy = Policy::parse(policy).unwrap();
     Core {
-        tokens: Tokens::new(policy.tokens.len()),
+        tokens: Tokens::new(policy.tokens.len() + policy.roles.len()),
+        metadata: "http://127.0.0.1:1".into(),
         policy,
         store: Store::open(dir.join("quotas").display().to_string()),
         http: Http::new("wsos-out-test", rustls::RootCertStore::empty()).unwrap(),

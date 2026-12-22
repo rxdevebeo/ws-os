@@ -482,7 +482,7 @@ fn forward(
     let body = kind.map(|kind| (kind, &r.body[..]));
     let method = method_name(r.method);
     let (url, signature) = core
-        .signed(c, method, url, &headers, body)
+        .signed(c, &own, method, url, &headers, body)
         .map_err(no_key)?;
     headers.extend(signature.iter().map(|(n, v)| (n.as_str(), v.as_str())));
     let limits = Limits {

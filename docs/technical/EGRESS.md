@@ -230,8 +230,13 @@ per_day = 1000
   header from `headers` and `forward` are signed.
 - The machine clock must be right: AWS refuses a signature that is more than
   15 minutes off.
-- Temporary keys need `headers = ["X-Amz-Security-Token: {NAME}"]`; somebody has
-  to renew the secrets. Roles of an EC2 machine are not supported.
+- On an EC2 machine with a role there is no permanent key at all: write
+  `role = "ec2"` instead of `key_id` and `secret`, and add `169.254.169.254:80`
+  to `outbound` of the gateway only. The gateway takes the temporary key from the
+  metadata service (IMDSv2) and renews it. Do not use this outside AWS: in
+  someone else's network anyone may answer at that address.
+- Other temporary keys need `headers = ["X-Amz-Security-Token: {NAME}"]`;
+  somebody has to renew the secrets.
 - Some services, such as DynamoDB, name the operation in the header
   `X-Amz-Target` and have their own type of JSON: set both in the rule with
   `headers` and `type`. Do not put `X-Amz-Target` in `forward`, otherwise the
