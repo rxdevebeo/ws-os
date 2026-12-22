@@ -174,12 +174,13 @@ request = "GET /files"
 
 | Key | What it sets |
 | --- | --- |
-| `grant` | `client_credentials`, or `service_account` for a request signed with an RSA key (RFC 7523, RS256) |
+| `grant` | `client_credentials`; `service_account` for a request signed with an RSA key (RFC 7523, RS256); `refresh_token` for access on behalf of a user |
 | `url` | Where tokens are issued: `https://…`. The `token_uri` of a key file is not used: the rules decide where the key goes. The name must be in `outbound` of the gateway |
-| `secret` | The client secret, or the JSON key file with `client_email`, `private_key` and `private_key_id` |
+| `secret` | The client secret; the JSON key file with `client_email`, `private_key` and `private_key_id`; or the refresh token |
 | `scope` | Permissions, separated by spaces. Ask for the narrowest ones |
-| `client_id` | For `client_credentials` |
-| `client_auth` | `"body"` (by default) or `"basic"`: how `client_credentials` sends the name and the secret |
+| `client_id` | For `client_credentials` and `refresh_token` |
+| `client_secret` | For `refresh_token`: the name of the secret with the client secret, if the service gave one |
+| `client_auth` | `"body"` (by default) or `"basic"`: how the name and the client secret are sent |
 | `subject` | For `service_account`: the user to act for, if the service allows it |
 | `params` | More fields: `["audience=https://api.example.com/"]` |
 
@@ -192,7 +193,11 @@ request = "GET /files"
   spent. The gateway waits from 1 second to 1 minute between attempts. If the
   server refuses the key, the owner gets a warning; the `out` command shows the
   reason.
-- Access on behalf of a user (a refresh token) is not supported.
+- Some services replace the refresh token on every use. The gateway keeps the new
+  one on its volume, encrypted with a key made from the secret: a copy of the
+  volume is useless without it. A new secret cancels what was kept. Restoring an
+  old copy of the volume may bring back a token that no longer works; then set
+  the secret again.
 
 ## Signatures: AWS
 
@@ -411,7 +416,7 @@ gateway closes the connection to the provider at the next part of the answer.
 | `body` | `json`, `form`, `multipart` (a form with files), `query` (fields in the query string), `raw` (any body up to `body_mib`, not checked, with the type the application named), `none` |
 | `type` | The `Content-Type` that goes out, for `json` and `raw`. A `raw` body of another type is refused with 415 |
 | `headers` | Fixed headers of this request: `["X-Amz-Target: DynamoDB_20120810.GetItem"]`. The application cannot change them. Secrets belong in `headers` of the channel |
-| `fields` | Which fields may be present; no others are allowed |
+| `fields` | Which fields may be present; no others are allowed. `"embeds.*"` in JSON and `"metadata[*]"` in a form allow everything inside a field; `"?wait"` is a field of the query string next to a body |
 | `files` | Which parts of a `multipart` body may be files. A file cannot stand in for a field, nor a field for a file |
 | `max` | `["amount=5000"]` |
 | `values` | `["currency=eur\|usd"]`; `"to=*@example.com"` is any address of that domain |
@@ -429,6 +434,12 @@ gateway closes the connection to the provider at the next part of the answer.
   six decimal places; repeated `name[]` fields and array elements add up.
 - Nested JSON fields are written with a dot (`customer.email`), array elements
   under the name of the array.
+- A field from `max`, `values` or `day_total` cannot be inside `NAME.*`: the
+  application could send it once more in other letters (`Amount`), and some
+  providers read that as the same field.
+- A path may have percent-encoded characters, such as emoji and spaces. It is
+  compared with the rules decoded. An encoded `/`, `\`, `.`, `%`, `?`, `#`, `;`
+  or `*` is refused.
 - A body with `Content-Encoding` is refused with 415 unless that header is in
   `forward`: the recipient would not know that the body is packed.
 - A repeated key in JSON or in a form is refused: the gateway and the provider

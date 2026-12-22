@@ -52,6 +52,8 @@ pub struct Core {
     pub metadata: String,
     pub http: Http,
     pub owner: Owner,
+    /// Каталог состояния на томе.
+    pub state: String,
     /// Каталог секретов.
     pub secrets: String,
     /// Имя машины в сообщениях.
@@ -263,6 +265,7 @@ pub fn test_core(dir: &std::path::Path, policy: &str) -> Core {
         store: Store::open(dir.join("quotas").display().to_string()),
         http: Http::new("wsos-out-test", rustls::RootCertStore::empty()).unwrap(),
         owner: Owner::new(dir.join("run-out").display().to_string()),
+        state: dir.display().to_string(),
         secrets: secrets.display().to_string(),
         host: Mutex::new("edge".into()),
         named: false,

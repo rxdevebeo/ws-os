@@ -1473,6 +1473,34 @@ fields = ["q"]
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Знак вне ASCII в пути и строка запроса рядом с телом доходят как есть.
+    #[test]
+    fn an_encoded_path_and_a_query_reach_the_provider() {
+        let dir = scratch("encoded");
+        let server = upstream(vec!["HTTP/1.1 204 No Content\r\n\r\n".into()]);
+        let policy = format!(
+            "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\nto = \"{}\"\noverflow = \"refuse\"\n[allow.put]\nchannel = \"c\"\nrequest = \"PUT /r/*\"\nbody = \"json\"\nfields = [\"a\", \"?wait\"]\nper_day = 9\n",
+            server.url
+        );
+        let gate = Arc::new(Gate::new(
+            test_core(&dir, &policy),
+            &dir.display().to_string(),
+        ));
+        let answer = ask(
+            &gate,
+            0,
+            "PUT /c/r/%F0%9F%91%8D?wait=true HTTP/1.1\r\nHost: out\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}",
+        );
+        assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+        let sent = server.requests();
+        assert!(
+            sent[0].starts_with("PUT /r/%F0%9F%91%8D?wait=true HTTP/1.1\r\n"),
+            "{}",
+            sent[0]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Заголовки поставщика программа видит, кроме чужих ей и с ключом.
     #[test]
     fn answers_keep_their_headers() {

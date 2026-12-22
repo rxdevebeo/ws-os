@@ -7,7 +7,9 @@ use super::aws::{Creds, encoded};
 use super::policy::{Channel, Grant, Key, Token};
 use super::{Core, json, rules, unix};
 use crate::https::{Limits, Res, find};
-use ring::rand::SystemRandom;
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard};
@@ -74,6 +76,8 @@ struct Slot {
     held: Mutex<Option<Held>>,
     /// Закрыт на время запроса: за токеном ходит один поток.
     fetch: Mutex<Pause>,
+    /// Новый refresh token, который не записался на том, и из чего он.
+    unsaved: Mutex<Option<(String, String)>>,
 }
 
 pub struct Tokens(Vec<Slot>);
@@ -111,7 +115,16 @@ impl Core {
     /// Из чего получают: у роли машины секрета нет.
     fn made_of(&self, source: &Source) -> Res<String> {
         match source {
-            Source::Token(t) => self.raw_secret(&t.secret),
+            Source::Token(t) => match &t.grant {
+                Grant::Refresh { client, .. } => {
+                    let client = match client {
+                        Some(name) => self.secret(name)?,
+                        None => String::new(),
+                    };
+                    Ok(format!("{}\n{client}", self.secret(&t.secret)?))
+                }
+                _ => self.raw_secret(&t.secret),
+            },
             Source::Role(_) => Ok(String::new()),
         }
     }
@@ -184,7 +197,7 @@ impl Core {
         }
         let asked = Instant::now();
         let got = match rule {
-            Source::Token(t) => self.ask(t, secret),
+            Source::Token(t) => self.ask(t, slot, secret),
             Source::Role(_) => self.ask_role(),
         };
         let name = rule.name();
@@ -224,9 +237,51 @@ impl Core {
         }
     }
 
+    fn refresh_path(&self, rule: &Token) -> String {
+        format!("{}/token-{}", self.state, encoded(&rule.name))
+    }
+
+    /// Действующий refresh token: последний, который выдал сервер, либо
+    /// исходный из секрета. Запись от прежнего секрета не расшифруется.
+    fn refresh_token(&self, rule: &Token, slot: &Slot, secret: &str) -> String {
+        let first = secret.split('\n').next().unwrap_or("");
+        if let Some((made_of, token)) = &*lock(&slot.unsaved)
+            && made_of == secret
+        {
+            return token.clone();
+        }
+        std::fs::read(self.refresh_path(rule))
+            .ok()
+            .and_then(|sealed| open(first, &rule.name, sealed))
+            .unwrap_or_else(|| first.to_string())
+    }
+
+    /// Сервер сменил refresh token: прежний скоро или уже не годится.
+    fn keep_refresh(&self, rule: &Token, slot: &Slot, secret: &str, token: &str) {
+        let first = secret.split('\n').next().unwrap_or("");
+        let saved = seal(first, &rule.name, token).and_then(|sealed| {
+            super::quota::save(&self.refresh_path(rule), &sealed).map_err(|e| e.to_string())
+        });
+        *lock(&slot.unsaved) = match saved {
+            Ok(()) => None,
+            Err(e) => {
+                let name = format!("token {}", rule.name);
+                say!("ERROR: {name}: the new refresh token is not saved: {e}");
+                self.warn_hourly(&format!("{name}/save"), || {
+                    format!("{name}: the new refresh token is not saved, a restart will lose access: {e}")
+                });
+                Some((secret.into(), token.into()))
+            }
+        };
+    }
+
     /// Токен и срок его жизни в секундах.
-    fn ask(&self, rule: &Token, secret: &str) -> Result<(String, u64), Failed> {
-        let (headers, body) = request(rule, secret, unix())?;
+    fn ask(&self, rule: &Token, slot: &Slot, secret: &str) -> Result<(String, u64), Failed> {
+        let refresh = match rule.grant {
+            Grant::Refresh { .. } => self.refresh_token(rule, slot, secret),
+            _ => String::new(),
+        };
+        let (headers, body) = request(rule, secret, &refresh, unix())?;
         let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
         let kind = "application/x-www-form-urlencoded";
         let body = Some((kind, body.as_bytes()));
@@ -235,21 +290,36 @@ impl Core {
             .request_within("POST", &rule.url, &headers, body, LIMITS)?;
         let fields = rules::json(&r.body).unwrap_or_default();
         let field = |name: &str| fields.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+        let is_token = |t: &&String| {
+            (1..=16 << 10).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic())
+        };
         if r.status != 200 {
+            let sent = match rule.grant {
+                Grant::Refresh { .. } => secret.split('\n').chain([refresh.as_str()]).collect(),
+                _ => vec![secret.trim()],
+            };
             let mut why = format!("HTTP {}", r.status);
             for text in ["error", "error_description"].into_iter().filter_map(field) {
                 let text: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
                 // Сервер мог вернуть присланное.
-                if find(text.as_bytes(), secret.trim().as_bytes()).is_none() {
+                let shows =
+                    |s: &&str| !s.is_empty() && find(text.as_bytes(), s.as_bytes()).is_some();
+                if !sent.iter().any(shows) {
                     let _ = write!(why, ": {text}");
                 }
             }
             let refused = (400..500).contains(&r.status) && r.status != 408 && r.status != 429;
             return Err(Failed { why, refused });
         }
+        // До проверки остального: прежний мог уже отмениться.
+        if !refresh.is_empty()
+            && let Some(new) = field("refresh_token").filter(is_token)
+            && *new != refresh
+        {
+            self.keep_refresh(rule, slot, secret, new);
+        }
         let text = field("access_token")
-            .filter(|t| !t.is_empty() && t.len() <= 16 << 10)
-            .filter(|t| t.bytes().all(|b| b.is_ascii_graphic()))
+            .filter(is_token)
             .ok_or_else(|| "no access_token in the answer".to_string())?;
         let life = field("expires_in")
             .and_then(|v| v.parse().ok())
@@ -373,8 +443,58 @@ impl From<String> for Failed {
 
 type Request = (Vec<(&'static str, String)>, String);
 
-/// Заголовки и тело запроса токена.
-fn request(rule: &Token, secret: &str, now: u64) -> Res<Request> {
+/// Ключ записи на томе — из исходного refresh token: он лежит только в
+/// секретах, без него копия тома бесполезна.
+fn sealing(first: &str, name: &str) -> Res<LessSafeKey> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, first.as_bytes());
+    let key = hmac::sign(&key, format!("wsos-out refresh token {name}").as_bytes());
+    let key = UnboundKey::new(&CHACHA20_POLY1305, key.as_ref()).map_err(|_| "bad key")?;
+    Ok(LessSafeKey::new(key))
+}
+
+fn seal(first: &str, name: &str, token: &str) -> Res<Vec<u8>> {
+    let mut nonce = [0; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "no random numbers")?;
+    let mut data = token.as_bytes().to_vec();
+    sealing(first, name)?
+        .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data)
+        .map_err(|_| "cannot encrypt")?;
+    Ok([&nonce[..], &data].concat())
+}
+
+fn open(first: &str, name: &str, mut sealed: Vec<u8>) -> Option<String> {
+    let (nonce, data) = sealed.split_first_chunk_mut::<NONCE_LEN>()?;
+    let text = sealing(first, name)
+        .ok()?
+        .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::empty(), data)
+        .ok()?;
+    String::from_utf8(text.to_vec()).ok()
+}
+
+/// Имя и секрет приложения: в заголовке (`basic`) либо в теле.
+fn client(
+    id: &str,
+    secret: &str,
+    basic: bool,
+    headers: &mut Vec<(&'static str, String)>,
+    form: &mut Vec<(&str, String)>,
+) {
+    if basic {
+        let pair = format!("{}:{}", encoded(id), encoded(secret));
+        let pair = base64_encode(pair.as_bytes(), true);
+        headers.push(("Authorization", format!("Basic {pair}")));
+        return;
+    }
+    form.push(("client_id", id.into()));
+    if !secret.is_empty() {
+        form.push(("client_secret", secret.into()));
+    }
+}
+
+/// Заголовки и тело запроса токена. `refresh` — действующий refresh token.
+fn request(rule: &Token, secret: &str, refresh: &str, now: u64) -> Res<Request> {
     let mut headers = vec![("Accept", "application/json".to_string())];
     let mut form: Vec<(&str, String)> = Vec::new();
     match &rule.grant {
@@ -384,14 +504,16 @@ fn request(rule: &Token, secret: &str, now: u64) -> Res<Request> {
                 return Err(format!("secret {}: one line expected", rule.secret));
             }
             form.push(("grant_type", "client_credentials".into()));
-            if *basic {
-                let pair = format!("{}:{}", encoded(id), encoded(secret));
-                let pair = base64_encode(pair.as_bytes(), true);
-                headers.push(("Authorization", format!("Basic {pair}")));
-            } else {
-                form.push(("client_id", id.clone()));
-                form.push(("client_secret", secret.into()));
+            client(id, secret, *basic, &mut headers, &mut form);
+            if let Some(scope) = &rule.scope {
+                form.push(("scope", scope.clone()));
             }
+        }
+        Grant::Refresh { id, basic, .. } => {
+            let secret = secret.split_once('\n').map_or("", |(_, client)| client);
+            form.push(("grant_type", "refresh_token".into()));
+            form.push(("refresh_token", refresh.into()));
+            client(id, secret, *basic, &mut headers, &mut form);
             if let Some(scope) = &rule.scope {
                 form.push(("scope", scope.clone()));
             }
@@ -624,6 +746,71 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Сменённый сервером refresh token переживает перезапуск; новый секрет
+    /// отменяет сохранённое.
+    #[test]
+    fn a_refresh_token_is_replaced_and_kept() {
+        let dir = scratch("token-refresh");
+        let pair = |access: &str, refresh: &str| {
+            answer(
+                200,
+                &format!(
+                    r#"{{"access_token":"{access}","refresh_token":"{refresh}","expires_in":3600}}"#
+                ),
+            )
+        };
+        let server = upstream(vec![
+            pair("a1", "r2"),
+            pair("a2", "r3"),
+            issued("a3"),
+            answer(
+                400,
+                r#"{"error":"invalid_grant","error_description":"r3 is revoked"}"#,
+            ),
+            pair("a4", "n2"),
+            pair("a5", "n3"),
+            issued("a6"),
+        ]);
+        let rules = "grant = \"refresh_token\"\nclient_id = \"app\"\nclient_secret = \"cs\"";
+        let rules = policy(&server.url, rules);
+        let start = || test_core(&dir, &rules);
+        let core = start();
+        std::fs::write(dir.join("secrets/k"), "r1\n").unwrap();
+        std::fs::write(dir.join("secrets/cs"), "app-key\n").unwrap();
+        assert_eq!(core.token(0).unwrap(), "a1");
+        let kept = std::fs::read(dir.join("token-t")).unwrap();
+        assert!(find(&kept, b"r2").is_none());
+        assert_eq!(open("r1", "t", kept.clone()).unwrap(), "r2");
+        assert!(open("r1", "other", kept.clone()).is_none() && open("x", "t", kept).is_none());
+        // Перезапуск.
+        assert_eq!(start().token(0).unwrap(), "a2");
+        // Сервер не прислал нового — остаётся прежний.
+        assert_eq!(start().token(0).unwrap(), "a3");
+        let core = start();
+        assert_eq!(
+            core.token(0).unwrap_err(),
+            "token t: HTTP 400: invalid_grant"
+        );
+        assert!(lock(&core.warned).contains_key("token t"));
+        std::fs::write(dir.join("secrets/k"), "n1").unwrap();
+        assert_eq!(core.token(0).unwrap(), "a4");
+        // Не записалось — новый токен хотя бы в памяти, владелец знает.
+        std::fs::create_dir(dir.join("token-t.new")).unwrap();
+        for want in ["a5", "a6"] {
+            *lock(&core.tokens.0[0].held) = None;
+            assert_eq!(core.token(0).unwrap(), want);
+        }
+        assert!(lock(&core.warned).contains_key("token t/save"));
+        let bodies = server.bodies();
+        let form = |r: &str| {
+            format!(
+                "grant_type=refresh_token&refresh_token={r}&client_id=app&client_secret=app-key"
+            )
+        };
+        assert_eq!(bodies, ["r1", "r2", "r3", "r3", "n1", "n2", "n3"].map(form));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_refusal_is_remembered_and_shows_no_secret() {
         let dir = scratch("token-refused");
@@ -665,7 +852,7 @@ mod tests {
     fn basic_and_extra_fields() {
         let rules = "grant = \"client_credentials\"\nclient_id = \"id:1\"\nclient_auth = \"basic\"\nscope = \"a b\"\nparams = [\"audience=https://x.test/\"]";
         let p = super::super::policy::Policy::parse(&policy("https://a.test/t", rules)).unwrap();
-        let (headers, body) = request(&p.tokens[0], "p/w\n", 0).unwrap();
+        let (headers, body) = request(&p.tokens[0], "p/w\n", "", 0).unwrap();
         // `:` в имени — процентами: иначе пара разделилась бы не там.
         let pair = base64_encode(b"id%3A1:p%2Fw", true);
         assert_eq!(headers[1], ("Authorization", format!("Basic {pair}")));
@@ -673,7 +860,7 @@ mod tests {
             body,
             "grant_type=client_credentials&scope=a%20b&audience=https%3A%2F%2Fx.test%2F"
         );
-        assert!(request(&p.tokens[0], "two\nlines", 0).is_err());
+        assert!(request(&p.tokens[0], "two\nlines", "", 0).is_err());
     }
 
     /// Подпись сверяет openssl.
@@ -695,7 +882,7 @@ mod tests {
         );
         let rules = "grant = \"service_account\"\nscope = \"s1 s2\"\nsubject = \"user@b.test\"";
         let p = super::super::policy::Policy::parse(&policy("https://a.test/t", rules)).unwrap();
-        let (_, body) = request(&p.tokens[0], &file, 1000).unwrap();
+        let (_, body) = request(&p.tokens[0], &file, "", 1000).unwrap();
         let jwt = body
             .strip_prefix(
                 "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=",
@@ -726,10 +913,10 @@ mod tests {
             ("BEGIN PRIVATE", "BEGIN RSA PRIVATE"),
             ("\"private_key\": \"", "\"private_key\": \"x"),
         ] {
-            let e = request(&p.tokens[0], &file.replace(from, to), 0).unwrap_err();
+            let e = request(&p.tokens[0], &file.replace(from, to), "", 0).unwrap_err();
             assert!(e.starts_with("secret k: "), "{e}");
         }
-        assert!(request(&p.tokens[0], &pem, 0).is_err());
+        assert!(request(&p.tokens[0], &pem, "", 0).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

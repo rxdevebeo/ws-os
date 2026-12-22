@@ -50,6 +50,8 @@ pub struct Rule {
     /// Постоянные заголовки. Программа их не меняет, а своим таким же может
     /// только выбрать правило.
     pub headers: Vec<(String, String)>,
+    /// Имена; `имя.*` (JSON) и `имя[*]` (форма) — всё вложенное, `?имя` —
+    /// поле строки запроса рядом с телом.
     fields: Vec<String>,
     /// Имена частей, в которых может быть файл.
     files: Vec<String>,
@@ -181,11 +183,31 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         .map(|(f, _)| f)
         .chain(values.iter().map(|(f, _)| f));
     for f in limited {
-        if !fields.contains(f) {
+        if !fields.contains(f) || f.ends_with('*') {
             return Err(at(&format!("{f} is limited, but is not in fields")));
         }
+        // Под образцом прошло бы и другое написание имени (`Amount`), а часть
+        // поставщиков читает его так же.
+        if let Some(p) = fields.iter().find(|p| p.ends_with('*') && covers(p, f)) {
+            return Err(at(&format!("{f} is limited, but {p} lets it in")));
+        }
     }
-    if matches!(body, BodyKind::None | BodyKind::Raw) && !fields.is_empty() {
+    for f in fields.iter().filter(|f| f.contains('*')) {
+        let start = match body {
+            BodyKind::Json if !f.starts_with('?') => f.strip_suffix(".*"),
+            _ => f.strip_suffix("[*]"),
+        };
+        if start.is_none_or(|s| s.trim_start_matches('?').is_empty() || s.contains('*')) {
+            return Err(at(&format!(
+                "fields: {f}: * stands only at the end, NAME.* in JSON and NAME[*] in a form"
+            )));
+        }
+    }
+    let in_query = |f: &String| f.starts_with('?');
+    if body == BodyKind::Query && fields.iter().any(in_query) {
+        return Err(at("with body = \"query\" names are written without ?"));
+    }
+    if matches!(body, BodyKind::None | BodyKind::Raw) && !fields.iter().all(in_query) {
         return Err(at(
             "fields need body = \"json\", \"form\", \"query\" or \"multipart\"",
         ));
@@ -214,24 +236,55 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
 
 // ----------------------------------------------------------------- решение
 
-/// Части пути. Процентная запись, пустые части и точки — отказ: поставщик мог
-/// бы прочитать такой путь иначе, чем правило.
+/// Подходит ли имя поля под запись в `fields`.
+fn covers(pattern: &str, field: &str) -> bool {
+    if let Some(name) = pattern.strip_suffix(".*") {
+        // И само поле: вместо массива бывает `[]` или `null`.
+        return field
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+    }
+    match pattern.strip_suffix("[*]") {
+        Some(name) => field
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('[') && rest.ends_with(']')),
+        None => pattern == field,
+    }
+}
+
+/// Часть пути без процентной записи. Знаки, которые меняют разбор пути
+/// (`/`, `\`, `.`, `%`, `?`, `#`, `;`), в этой записи — отказ.
+fn plain(part: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut bytes = part.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            let ok = b.is_ascii_alphanumeric() || b"-_.~@:*!".contains(&b);
+            out.push(ok.then_some(b)?);
+            continue;
+        }
+        let digit = |b: Option<u8>| char::from(b?).to_digit(16);
+        let b = (digit(bytes.next())? * 16 + digit(bytes.next())?) as u8;
+        let ok = !b.is_ascii() || b.is_ascii_alphanumeric() || b"-_~@:! +,=&()'".contains(&b);
+        out.push(ok.then_some(b)?);
+    }
+    String::from_utf8(out)
+        .ok()
+        .filter(|t| !t.chars().any(char::is_control))
+}
+
+/// Части пути, уже раскодированные: `%64elete` — то же, что `delete`, и мимо
+/// строгого правила не пройдёт. Пустые части и точки — отказ: поставщик мог бы
+/// прочитать такой путь иначе, чем правило.
 fn segments(path: &str) -> Option<Vec<String>> {
     // Корень — одна пустая часть: список бакета S3, SNS.
     if path == "/" {
         return Some(vec![String::new()]);
     }
-    let parts: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
-    parts
-        .iter()
-        .all(|p| {
-            !p.is_empty()
-                && *p != "."
-                && *p != ".."
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~@:*!".contains(&b))
-        })
-        .then(|| parts.into_iter().map(str::to_string).collect())
+    path.strip_prefix('/')?
+        .split('/')
+        .map(|p| plain(p).filter(|p| !matches!(p.as_str(), "" | "." | "..")))
+        .collect()
 }
 
 /// Разрешён ли запрос каналу; что он потратит.
@@ -317,8 +370,17 @@ impl Rule {
 
     fn read(&self, ask: &Ask, query: Option<&str>) -> Result<Vec<(String, String)>, Denied> {
         let bad = |why: &str| Denied::new(400, why);
-        if query.is_some() && self.body != BodyKind::Query {
-            return Err(Denied::new(403, "a query string is not allowed here"));
+        let mut beside = Vec::new();
+        if let Some(query) = query
+            && self.body != BodyKind::Query
+        {
+            if !self.fields.iter().any(|f| f.starts_with('?')) {
+                return Err(Denied::new(403, "a query string is not allowed here"));
+            }
+            beside = form(query.as_bytes()).ok_or_else(|| bad("bad query string"))?;
+            for (name, _) in &mut beside {
+                name.insert(0, '?');
+            }
         }
         let got = ask.content_type.unwrap_or("").split(';').next();
         let got = got.unwrap_or("").trim();
@@ -343,7 +405,7 @@ impl Rule {
             }
             None => {}
         }
-        match self.body {
+        let mut fields = match self.body {
             BodyKind::None | BodyKind::Raw => Ok(Vec::new()),
             BodyKind::Query => {
                 form(query.unwrap_or("").as_bytes()).ok_or_else(|| bad("bad query string"))
@@ -361,13 +423,22 @@ impl Rule {
                     None => Ok(fields),
                 }
             }
+        }?;
+        // Поле тела не выдаст себя за поле строки запроса.
+        if fields.iter().any(|(f, _)| f.starts_with('?')) {
+            return Err(bad("a field name starts with ?"));
         }
+        fields.append(&mut beside);
+        Ok(fields)
     }
 
     /// Поля и их значения; возвращает суммы для `day_total`.
     fn check(&self, fields: &[(String, String)]) -> Result<Vec<(String, Amount)>, Denied> {
         let no = |why: String| Denied::new(403, why);
-        if let Some((f, _)) = fields.iter().find(|(f, _)| !self.fields.contains(f)) {
+        if let Some((f, _)) = fields
+            .iter()
+            .find(|(f, _)| !self.fields.iter().any(|p| covers(p, f)))
+        {
             let shown: String = f.chars().filter(|c| !c.is_control()).take(60).collect();
             return Err(no(format!("field {shown} is not allowed")));
         }
@@ -1046,6 +1117,95 @@ per_day = 100
         assert_eq!(put(Some("text/html")), Err(415));
     }
 
+    /// Правило `rule` канала `pay`; ответ — код отказа.
+    fn bench_of(rule: &str) -> Bench {
+        let (head, _) = POLICY.split_once("[allow.refund]").unwrap();
+        let mut b = Bench::new();
+        b.policy = Policy::parse(&format!("{head}{rule}")).unwrap();
+        b
+    }
+
+    #[test]
+    fn nested_fields_may_be_allowed_together() {
+        let mut b = bench_of(
+            "[allow.a]\nchannel = \"pay\"\nrequest = \"POST /m\"\nbody = \"json\"\nfields = [\"content\", \"embeds.*\"]\nper_day = 100\n[allow.b]\nchannel = \"pay\"\nrequest = \"POST /f\"\nbody = \"form\"\nfields = [\"meta[*]\"]\nper_day = 100\n",
+        );
+        for (body, want) in [
+            (
+                r#"{"content":"a","embeds":[{"title":"b","fields":[{"name":"c"}]}]}"#,
+                Ok("a"),
+            ),
+            (r#"{"embeds":[]}"#, Ok("a")),
+            (r#"{"embedsx":1}"#, Err(403)),
+            (r#"{"content":{"x":1}}"#, Err(403)),
+            (r#"{"x":{"embeds":1}}"#, Err(403)),
+        ] {
+            let got = b.ask(Method::Post, "/m", JSON, body);
+            assert_eq!(got, want.map(str::to_string), "{body}");
+        }
+        for (body, want) in [
+            ("meta[a]=1&meta[b][c]=2", Ok("b")),
+            ("meta=1", Err(403)),
+            ("meta[a]x=1", Err(403)),
+            ("metax[a]=1", Err(403)),
+        ] {
+            let got = b.ask(Method::Post, "/f", FORM, body);
+            assert_eq!(got, want.map(str::to_string), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_query_goes_beside_a_body() {
+        let mut b = bench_of(
+            "[allow.a]\nchannel = \"pay\"\nrequest = \"POST /m\"\nbody = \"json\"\nfields = [\"content\", \"?wait\"]\nvalues = [\"?wait=true\"]\nper_day = 100\n[allow.b]\nchannel = \"pay\"\nrequest = \"PUT /f\"\nbody = \"raw\"\nfields = [\"?part\"]\nmax = [\"?part=10\"]\nper_day = 100\n",
+        );
+        for (target, body, want) in [
+            ("/m?wait=true", r#"{"content":"a"}"#, Ok("a")),
+            ("/m?wait=false", r#"{"content":"a"}"#, Err(403)),
+            ("/m", r#"{"content":"a"}"#, Err(403)),
+            ("/m?wait=true&content=b", r#"{"content":"a"}"#, Err(403)),
+            ("/m?wait=true&wait=true", r#"{"content":"a"}"#, Err(400)),
+            ("/m", r#"{"content":"a","?wait":"true"}"#, Err(400)),
+        ] {
+            let got = b.ask(Method::Post, target, JSON, body);
+            assert_eq!(got, want.map(str::to_string), "{target} {body}");
+        }
+        assert_eq!(b.ask(Method::Put, "/f?part=3", None, "x"), Ok("b".into()));
+        assert_eq!(b.ask(Method::Put, "/f?part=11", None, "x"), Err(403));
+    }
+
+    #[test]
+    fn an_encoded_path_is_compared_decoded() {
+        let mut b = bench_of(
+            "[allow.strict]\nchannel = \"pay\"\nrequest = \"PUT /r/delete\"\nper_day = 1\n[allow.any]\nchannel = \"pay\"\nrequest = \"PUT /r/*\"\nper_day = 100\n",
+        );
+        for (path, want) in [
+            ("%F0%9F%91%8D", Ok("any")),
+            ("a%20b%3a1", Ok("any")),
+            ("%64elete", Ok("strict")),
+            ("a%2Fb", Err(403)),
+            ("a%5cb", Err(403)),
+            ("%2e%2e", Err(403)),
+            (".%2e", Err(403)),
+            ("%2A", Err(403)),
+            ("a%252Fb", Err(403)),
+            ("a%3Fb", Err(403)),
+            ("a%23b", Err(403)),
+            ("a%3Bb", Err(403)),
+            ("a%0Ab", Err(403)),
+            ("a%00", Err(403)),
+            ("%C2%85", Err(403)),
+            ("%C0%AF", Err(403)),
+            ("%FF", Err(403)),
+            ("%4", Err(403)),
+            ("%+4", Err(403)),
+            ("%", Err(403)),
+        ] {
+            let got = b.ask(Method::Put, &format!("/r/{path}"), None, "");
+            assert_eq!(got, want.map(str::to_string), "{path}");
+        }
+    }
+
     #[test]
     fn storage_takes_any_body_and_lists_its_root() {
         let mut b = Bench::new();
@@ -1250,6 +1410,12 @@ per_day = 100
             ("max = [\"amount=5000\"]", "maximum = [\"amount=5000\"]"),
             ("max = [\"amount=5000\"]", "max = [\"amuont=5000\"]"),
             ("max = [\"amount=5000\"]", "max = [\"amount=5k\"]"),
+            ("\"meta.tag\"]", "\"meta.*\", \"*\"]"),
+            ("\"meta.tag\"]", "\"meta.*.tag\"]"),
+            ("\"meta.tag\"]", "\"meta[*]\"]"),
+            ("\"meta.tag\"]", "\".*\"]"),
+            ("\"to\", \"subject\"", "\"to.*\", \"to\""),
+            ("fields = [\"limit\"]", "fields = [\"limit\", \"?all\"]"),
             ("https://api.pay.test", "http://api.pay.test"),
             ("https://api.pay.test", "https://api.pay.test/v1/"),
             ("https://api.pay.test", "https://{pay_key}.test"),

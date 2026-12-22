@@ -56,6 +56,13 @@ pub enum Grant {
     Client { id: String, basic: bool },
     /// Сервисный аккаунт: запрос подписан ключом RSA (RFC 7523).
     Account { subject: Option<String> },
+    /// Доступ от имени пользователя: `secret` — refresh token, `client` —
+    /// секрет приложения, если он есть.
+    Refresh {
+        id: String,
+        basic: bool,
+        client: Option<String>,
+    },
 }
 
 /// Чем подписывать запросы к AWS (SigV4).
@@ -965,7 +972,28 @@ fn parse_token(s: &Section) -> Result<Token, String> {
         "service_account" => Grant::Account {
             subject: keys(&["subject"])?.str("subject")?.map(str::to_string),
         },
-        _ => return Err(at("grant is client_credentials or service_account")),
+        "refresh_token" => {
+            let k = keys(&["client_id", "client_auth", "client_secret"])?;
+            let client = k.str("client_secret")?;
+            if client.is_some_and(|n| !is_secret(n)) {
+                return Err(at("client_secret is a name from secrets of the manifest"));
+            }
+            Grant::Refresh {
+                id: k.need("client_id")?.into(),
+                basic: match k.str("client_auth")? {
+                    None | Some("body") => false,
+                    Some("basic") if client.is_some() => true,
+                    Some("basic") => return Err(at("client_auth = \"basic\" needs client_secret")),
+                    Some(_) => return Err(at("client_auth is body or basic")),
+                },
+                client: client.map(str::to_string),
+            }
+        }
+        _ => {
+            return Err(at(
+                "grant is client_credentials, service_account or refresh_token",
+            ));
+        }
     };
     let url = any.need("url")?;
     if !is_url(url, &["https://", LOCAL]) || url.contains(['{', '}']) {
@@ -976,7 +1004,8 @@ fn parse_token(s: &Section) -> Result<Token, String> {
         return Err(at("secret is a name from secrets of the manifest"));
     }
     let params = any.pairs("params")?;
-    const STANDARD: [&str; 7] = [
+    const STANDARD: [&str; 8] = [
+        "refresh_token",
         "grant_type",
         "client_id",
         "client_secret",
@@ -1219,7 +1248,8 @@ mod tests {
         let client = "url = \"https://t.test/t\"\nsecret = \"k\"\ngrant = \"client_credentials\"\nclient_id = \"i\"";
         let account = "url = \"https://t.test/t\"\nsecret = \"k\"\ngrant = \"service_account\"\nscope = \"s\"";
         let used = "token = \"t\"";
-        for good in [client, account] {
+        let refresh = "url = \"https://t.test/t\"\nsecret = \"k\"\ngrant = \"refresh_token\"\nclient_id = \"i\"";
+        for good in [client, account, refresh] {
             let p = Policy::parse(&text(used, good)).unwrap();
             assert!(p.channels[0].has_key());
         }
@@ -1238,6 +1268,10 @@ mod tests {
             (used, format!("{client}\nparams = [\"client_id=x\"]")),
             (used, format!("{client}\nparams = [\"a=1\", \"a=2\"]")),
             (used, format!("{account}\nclient_id = \"i\"")),
+            (used, refresh.replace("\nclient_id = \"i\"", "")),
+            (used, format!("{refresh}\nclient_auth = \"basic\"")),
+            (used, format!("{refresh}\nclient_secret = \"a b\"")),
+            (used, format!("{refresh}\nparams = [\"refresh_token=x\"]")),
         ] {
             let text = text(channel, &token);
             assert!(Policy::parse(&text).is_err(), "{text}");

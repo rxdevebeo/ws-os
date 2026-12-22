@@ -140,10 +140,17 @@ overflow = "refuse"
 channel = "discord"
 request = "POST /channels/*/messages"
 body = "json"
-fields = ["content", "embeds.title", "embeds.description", "allowed_mentions.parse"]
+fields = ["content", "embeds.*", "allowed_mentions.parse"]
 per_minute = 120
 per_day = 10000
+
+[allow.reaction]
+channel = "discord"
+request = "PUT /channels/*/messages/*/reactions/*/@me"
+per_day = 10000
 ```
+
+`embeds.*` allows everything inside `embeds`.
 
 The application calls `POST http://127.0.0.1:7001/discord/channels/ID/messages`.
 
@@ -239,6 +246,33 @@ overflow = "refuse"
 [allow.users]
 channel = "graph"
 request = "GET /users/*"
+```
+
+A mailbox or a calendar of one person, where the service gives access only
+after that person has signed in. Sign in once on your own computer, by the
+service's guide for command-line applications, and save the refresh token as a
+secret. The gateway renews access from then on:
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["calendar"]
+
+[token.owner]
+grant = "refresh_token"
+url = "https://oauth2.googleapis.com/token"
+client_id = "CLIENT_ID"
+client_secret = "google_client"
+secret = "google_refresh"            # the refresh token
+
+[channel.calendar]
+to = "https://www.googleapis.com/calendar/v3"
+token = "owner"
+overflow = "refuse"
+
+[allow.events]
+channel = "calendar"
+request = "GET /calendars/primary/events"
 ```
 
 - Add both hosts to `outbound` of the gateway: the one that issues tokens and
@@ -437,8 +471,8 @@ the log with its reason.
 - **Uploads over 64 MiB**, also in parts. Where the service accepts a link to a
   file, send the link.
 - **Client certificates** (mTLS) and signatures with a private key.
-- **OAuth on behalf of a user** (a sign-in page and a refresh token). Only
-  access of the application itself works.
+- **An OAuth sign-in page.** The gateway works for one user whose refresh token
+  you give it; it does not sign in the users of your application.
 - **Keys of your users.** A channel has the keys you set as secrets. A service
   where every customer brings their own bot token is not covered.
 
@@ -446,6 +480,6 @@ the log with its reason.
 
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
-`final`, `wait`, `stream`, forms with files, both ways to get a token, the AWS
+`final`, `wait`, `stream`, forms with files, all three ways to get a token, the AWS
 and HMAC signatures and fixed headers. Not checked: the real services (Telegram, Discord,
 Google, Microsoft, AWS and roles of its machines, language model providers) and the libraries named above.

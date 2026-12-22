@@ -79,6 +79,7 @@ fn run() -> Res<()> {
         store: Store::open(format!("{state}/quotas")),
         http: Http::new("wsos-out", roots)?,
         owner: Owner::new(owner),
+        state: state.clone(),
         secrets: var("OUT_SECRETS", "/run/secrets"),
         named: host.is_some(),
         warned: Mutex::default(),
