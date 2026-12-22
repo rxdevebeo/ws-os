@@ -160,7 +160,7 @@ fn encoded_bytes(text: &[u8]) -> String {
     out
 }
 
-fn hex(data: &[u8]) -> String {
+pub fn hex(data: &[u8]) -> String {
     data.iter().fold(String::new(), |mut out, b| {
         let _ = write!(out, "{b:02x}");
         out

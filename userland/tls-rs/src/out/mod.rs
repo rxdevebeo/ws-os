@@ -12,6 +12,7 @@ macro_rules! say {
 }
 
 pub mod aws;
+pub mod hmac;
 pub mod klog;
 pub mod merge;
 pub mod owner;
@@ -141,8 +142,8 @@ impl Core {
         Ok(Own { headers, keys })
     }
 
-    /// Подписывает запрос канала с `aws`: адрес, каким он уйдёт, и заголовки
-    /// подписи. Без `aws` — адрес без изменений.
+    /// Подписывает запрос канала с `aws` или `hmac`: адрес, каким он уйдёт, и
+    /// заголовки подписи. Без них — адрес без изменений.
     pub fn signed(
         &self,
         c: &Channel,
@@ -151,12 +152,16 @@ impl Core {
         headers: &[(&str, &str)],
         body: Option<(&str, &[u8])>,
     ) -> Res<(String, Vec<(String, String)>)> {
-        match &c.aws {
-            Some(a) => {
+        match (&c.aws, &c.hmac) {
+            (Some(a), _) => {
                 let secret = self.secret(&a.secret)?;
                 aws::sign(a, &secret, unix(), method, &url, headers, body)
             }
-            None => Ok((url, Vec::new())),
+            (None, Some(h)) => {
+                let body = body.map_or(&[][..], |(_, b)| b);
+                hmac::sign(h, |name| self.secret(name), hmac::now(), method, url, body)
+            }
+            (None, None) => Ok((url, Vec::new())),
         }
     }
 

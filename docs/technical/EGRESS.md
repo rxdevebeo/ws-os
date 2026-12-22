@@ -135,6 +135,7 @@ Common channel keys:
 | `secret`, `header` | The key and the header for it, `Authorization: Bearer {}` by default |
 | `token` | Instead of `secret`: a token the gateway gets itself, see [Tokens](#tokens-oauth-20) |
 | `aws` | Instead of `secret`: every request is signed for AWS, see [Signatures](#signatures-aws) |
+| `hmac` | Every request is signed with HMAC, see [Signatures: HMAC](#signatures-hmac) |
 | `headers` | Fixed headers: `["User-Agent: my-app/1", "X-Api-Key: {NAME}"]`, where `{NAME}` stands for a secret |
 | `forward` | Program headers passed to the recipient (`queue`, `refuse`) |
 
@@ -235,6 +236,47 @@ per_day = 1000
   `X-Amz-Target` and have their own type of JSON: set both in the rule with
   `headers` and `type`. Do not put `X-Amz-Target` in `forward`, otherwise the
   application chooses the operation.
+
+## Signatures: HMAC
+
+Exchanges, payment systems and others sign a text made of the time, the method,
+the path and the body. Each has its own order, so the rules describe it:
+
+```toml
+[app.shop]
+listen = 7001
+channels = ["bank"]
+
+[hmac.bank]
+secret = "bank_secret"
+text = "{time}{method}{path}{body}"
+time = "ms"
+headers = ["X-Timestamp: {time}"]
+header = "X-Signature: {}"
+
+[channel.bank]
+to = "https://api.bank.example"
+hmac = "bank"
+overflow = "refuse"
+
+[allow.balance]
+channel = "bank"
+request = "GET /v1/balance"
+```
+
+| Key | What it sets |
+| --- | --- |
+| `secret` | The key of the signature. It never leaves the gateway |
+| `key` | How the key is written: `"text"` (by default), `"base64"` or `"hex"` |
+| `text` | What is signed. `{path}` includes the query string, `{query}` is the query string alone, `{NAME}` is a secret. It must cover the path, the query or the body |
+| `hash`, `output` | `"sha256"` (by default) or `"sha512"`; `"hex"` (by default) or `"base64"` |
+| `time` | `{time}` in seconds `"s"` (by default), milliseconds `"ms"` or as `"iso"` |
+| `headers` | Headers with the time and other parts |
+| `time_field` | The field of the query string for the time; it is signed with the rest |
+| `header` or `query` | Where the signature goes: a header with `{}`, or the last field of the query string |
+
+An access key next to the signature is set as usual, with `secret` and `header`
+of the channel. Schemes with several rounds of hashing do not fit this template.
 
 ## Alerts and logs: `merge`
 

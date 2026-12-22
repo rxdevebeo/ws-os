@@ -3,6 +3,7 @@
 //! Неизвестный ключ — ошибка запуска: опечатка в пределе его не снимает.
 
 use super::aws;
+use super::hmac::{self, Clock, Form, Part};
 use super::rules::{self, Rule};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -65,6 +66,38 @@ pub struct Aws {
     pub service: String,
 }
 
+/// Подпись HMAC: что подписать, чем и где она стоит в запросе.
+#[derive(Debug, Clone)]
+pub struct Hmac {
+    pub name: String,
+    pub secret: String,
+    /// Запись ключа в секрете.
+    pub key: Form,
+    pub hash: Hash,
+    pub text: Vec<Part>,
+    /// Запись подписи.
+    pub output: Form,
+    pub time: Clock,
+    /// Поле строки запроса, в которое шлюз пишет время.
+    pub time_field: Option<String>,
+    pub headers: Vec<(String, Vec<Part>)>,
+    pub place: Place,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Hash {
+    Sha256,
+    Sha512,
+}
+
+#[derive(Debug, Clone)]
+pub enum Place {
+    /// Имя и значение с `{}` на месте подписи.
+    Header(String, String),
+    /// Последнее поле строки запроса.
+    Query(String),
+}
+
 #[derive(Debug)]
 pub enum Key {
     Secret(String),
@@ -85,6 +118,9 @@ pub struct Channel {
     pub name: String,
     pub auth: Option<Auth>,
     pub aws: Option<Aws>,
+    pub hmac: Option<Hmac>,
+    /// Заголовки, которые пишет подпись.
+    pub signature: Vec<String>,
     /// Постоянные заголовки; в значении бывают `{ИМЯ}` — места для секретов.
     pub headers: Vec<(String, String)>,
     /// Все секреты адреса и заголовков.
@@ -175,15 +211,24 @@ impl Policy {
             .filter(|s| s.kind == "aws")
             .map(parse_aws)
             .collect::<Result<Vec<_>, _>>()?;
+        let hmacs = sections
+            .iter()
+            .filter(|s| s.kind == "hmac")
+            .map(parse_hmac)
+            .collect::<Result<Vec<_>, _>>()?;
+        let signers = Signers {
+            aws: signers,
+            hmac: hmacs,
+        };
         let mut channels: Vec<Channel> = Vec::new();
         for s in &sections {
             match s.kind.as_str() {
                 "" if s.entries.is_empty() => {}
-                "app" | "allow" | "token" | "aws" => {}
+                "app" | "allow" | "token" | "aws" | "hmac" => {}
                 "channel" => channels.push(parse_channel(s, &tokens, &signers)?),
                 _ => {
                     return Err(format!(
-                        "line {}: sections are [app.NAME], [channel.NAME], [allow.NAME], [token.NAME] and [aws.NAME]",
+                        "line {}: sections are [app.NAME], [channel.NAME], [allow.NAME], [token.NAME], [aws.NAME] and [hmac.NAME]",
                         s.line
                     ));
                 }
@@ -249,7 +294,13 @@ impl Policy {
                 return Err(format!("token {}: no channel uses it", t.name));
             }
         }
-        for a in &signers {
+        for h in &signers.hmac {
+            let uses = |c: &Channel| c.hmac.as_ref().is_some_and(|own| own.name == h.name);
+            if !channels.iter().any(uses) {
+                return Err(format!("hmac {}: no channel uses it", h.name));
+            }
+        }
+        for a in &signers.aws {
             let uses = |c: &Channel| c.aws.as_ref().is_some_and(|own| own.name == a.name);
             if !channels.iter().any(uses) {
                 return Err(format!("aws {}: no channel uses it", a.name));
@@ -431,11 +482,11 @@ const OWN_HEADERS: [&str; 12] = [
     "webhook-signature",
 ];
 
-const COMMON: [&str; 8] = [
-    "aws", "to", "overflow", "secret", "token", "header", "headers", "forward",
+const COMMON: [&str; 9] = [
+    "aws", "hmac", "to", "overflow", "secret", "token", "header", "headers", "forward",
 ];
 
-fn parse_channel(s: &Section, tokens: &[Token], signers: &[Aws]) -> Result<Channel, String> {
+fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Channel, String> {
     let any = Keys { section: s };
     let at = |why: &str| format!("line {}: channel {}: {why}", s.line, s.name);
     let keys = |own: &[&str]| Keys::new(s, &[&COMMON[..], own].concat());
@@ -503,26 +554,61 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &[Aws]) -> Result<Chann
     if let Some((name, _)) = headers.iter().find(|(_, v)| secrets_in(v).is_none()) {
         return Err(at(&format!("headers: {name}: only {{SECRET}} in braces")));
     }
+    let hmac = match any.str("hmac")? {
+        None => None,
+        Some(_) if matches!(kind, Kind::Merge { .. } | Kind::Lines { .. }) => {
+            return Err(at("hmac is for overflow = \"queue\" or \"refuse\""));
+        }
+        Some(name) => Some(
+            signers
+                .hmac
+                .iter()
+                .find(|h| h.name == name)
+                .ok_or_else(|| at(&format!("no [hmac.{name}]")))?
+                .clone(),
+        ),
+    };
     let aws = match any.str("aws")? {
         None => None,
+        Some(_) if hmac.is_some() => return Err(at("either aws or hmac")),
         Some(_) if auth.is_some() => return Err(at("either aws or secret and token")),
         Some(_) if matches!(kind, Kind::Merge { .. } | Kind::Lines { .. }) => {
             return Err(at("aws is for overflow = \"queue\" or \"refuse\""));
         }
         Some(name) => Some(
             signers
+                .aws
                 .iter()
                 .find(|a| a.name == name)
                 .ok_or_else(|| at(&format!("no [aws.{name}]")))?
                 .clone(),
         ),
     };
-    let signs = |n: &str| aws.is_some() && aws::OWN.contains(&n.to_ascii_lowercase().as_str());
-    if let Some((name, _)) = headers.iter().find(|(n, _)| signs(n)) {
-        return Err(at(&format!("headers: {name} is set by the signature")));
+    let mut signature: Vec<String> = Vec::new();
+    if aws.is_some() {
+        signature.extend(aws::OWN.map(str::to_string));
+    }
+    if let Some(h) = &hmac {
+        signature.extend(h.headers.iter().map(|(n, _)| n.clone()));
+        if let Place::Header(name, _) = &h.place {
+            signature.push(name.clone());
+        }
+    }
+    let signs = |n: &str| signature.iter().any(|s| s.eq_ignore_ascii_case(n));
+    let own = auth.iter().map(|a| &a.header);
+    if let Some(name) = own.chain(headers.iter().map(|(n, _)| n)).find(|n| signs(n)) {
+        return Err(at(&format!("{name} is set by the signature")));
     }
     // Ключ из `secret` и токен добавляет к списку сама отправка.
     let mut keys: Vec<String> = aws.iter().map(|a| a.secret.clone()).collect();
+    if let Some(h) = &hmac {
+        let parts = h.headers.iter().flat_map(|(_, v)| v).chain(&h.text);
+        keys.push(h.secret.clone());
+        keys.extend(parts.filter_map(|p| match p {
+            Part::Secret(name) => Some(name.clone()),
+            _ => None,
+        }));
+    }
     for text in headers.iter().map(|(_, v)| v.as_str()).chain([to]) {
         keys.extend(secrets_in(text).unwrap_or_default());
     }
@@ -560,6 +646,8 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &[Aws]) -> Result<Chann
         name: s.name.clone(),
         auth,
         aws,
+        hmac,
+        signature,
         headers,
         keys,
         forward: forward.to_vec(),
@@ -684,6 +772,110 @@ fn parse_auth(
         header: header.into(),
         value: value.into(),
     }))
+}
+
+/// Чем каналы подписывают запросы.
+struct Signers {
+    aws: Vec<Aws>,
+    hmac: Vec<Hmac>,
+}
+
+fn parse_hmac(s: &Section) -> Result<Hmac, String> {
+    let at = |why: &str| format!("line {}: hmac {}: {why}", s.line, s.name);
+    let k = Keys::new(
+        s,
+        &[
+            "secret",
+            "key",
+            "hash",
+            "text",
+            "output",
+            "time",
+            "time_field",
+            "headers",
+            "header",
+            "query",
+        ],
+    )?;
+    let secret = k.need("secret")?;
+    if !is_secret(secret) {
+        return Err(at("secret is a name from secrets of the manifest"));
+    }
+    let template = |text: &str| {
+        hmac::parse(text, is_secret).ok_or_else(|| {
+            at("in braces there may be time, method, path, query, body and names of secrets")
+        })
+    };
+    let field = |key: &str| -> Result<Option<String>, String> {
+        match k.str(key)? {
+            Some(n) if !is_secret(n) => Err(at(&format!("{key} is a name of a field"))),
+            n => Ok(n.map(str::to_string)),
+        }
+    };
+    let text = template(k.need("text")?)?;
+    // Подпись одного только времени подошла бы к любому запросу.
+    if !text
+        .iter()
+        .any(|p| matches!(p, Part::Path | Part::Query | Part::Body))
+    {
+        return Err(at("text must cover {path}, {query} or {body}"));
+    }
+    let place = match (k.str("header")?, field("query")?) {
+        (Some(h), None) => {
+            let (name, value) = h.split_once(':').unwrap_or((h, ""));
+            let (name, value) = (name.trim(), value.trim());
+            // Имя проверяется так же, как у обычных заголовков.
+            parse_headers(&[format!("{name}: x")], None).map_err(|e| at(&e))?;
+            if value.matches("{}").count() != 1 || value.chars().any(char::is_control) {
+                return Err(at("header is NAME: VALUE with {} for the signature"));
+            }
+            Place::Header(name.into(), value.into())
+        }
+        (None, Some(name)) => Place::Query(name),
+        _ => return Err(at("either header or query says where the signature goes")),
+    };
+    let mut headers = Vec::new();
+    for (name, value) in parse_headers(k.list("headers")?, None).map_err(|e| at(&e))? {
+        let value = template(&value)?;
+        // Тело в заголовок не поместится, а перевод строки его разорвёт.
+        if value.contains(&Part::Body) {
+            return Err(at("headers: {body} is for text only"));
+        }
+        if matches!(&place, Place::Header(n, _) if n.eq_ignore_ascii_case(&name)) {
+            return Err(at(&format!("{name} is set twice")));
+        }
+        headers.push((name, value));
+    }
+    Ok(Hmac {
+        name: s.name.clone(),
+        secret: secret.into(),
+        key: match k.str("key")? {
+            None | Some("text") => Form::Text,
+            Some("hex") => Form::Hex,
+            Some("base64") => Form::Base64,
+            Some(_) => return Err(at("key is text, hex or base64")),
+        },
+        hash: match k.str("hash")? {
+            None | Some("sha256") => Hash::Sha256,
+            Some("sha512") => Hash::Sha512,
+            Some(_) => return Err(at("hash is sha256 or sha512")),
+        },
+        text,
+        output: match k.str("output")? {
+            None | Some("hex") => Form::Hex,
+            Some("base64") => Form::Base64,
+            Some(_) => return Err(at("output is hex or base64")),
+        },
+        time: match k.str("time")? {
+            None | Some("s") => Clock::Seconds,
+            Some("ms") => Clock::Millis,
+            Some("iso") => Clock::Iso,
+            Some(_) => return Err(at("time is s, ms or iso")),
+        },
+        time_field: field("time_field")?,
+        headers,
+        place,
+    })
 }
 
 fn parse_aws(s: &Section) -> Result<Aws, String> {
@@ -879,7 +1071,7 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
             .is_some_and(|a| a.header.eq_ignore_ascii_case(n))
             || c.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(n))
             || c.forward.iter().any(|h| h.eq_ignore_ascii_case(n))
-            || (c.aws.is_some() && aws::OWN.contains(&n.to_ascii_lowercase().as_str()))
+            || c.signature.iter().any(|h| h.eq_ignore_ascii_case(n))
     };
     for rule in rules {
         if let Some((name, _)) = rule.headers.iter().find(|(n, _)| set(n)) {
@@ -1020,6 +1212,42 @@ mod tests {
                 .unwrap_err()
                 .contains("only over https")
         );
+    }
+
+    #[test]
+    fn hmac_signatures_are_checked() {
+        let good = "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[hmac.main]\nsecret = \"k\"\ntext = \"{time}{path}{id}\"\nheader = \"X-Sign: {}\"\nheaders = [\"X-Time: {time}\"]\n[channel.c]\nto = \"https://a.test/x\"\nhmac = \"main\"\noverflow = \"refuse\"\nper_day = 1\n";
+        let p = Policy::parse(good).unwrap();
+        assert_eq!(p.channels[0].keys, ["k", "id"]);
+        // Ключ доступа рядом с подписью — обычное дело.
+        let key = "hmac = \"main\"\nsecret = \"api\"\nheader = \"X-Api-Key: {}\"";
+        assert!(Policy::parse(&good.replace("hmac = \"main\"", key)).is_ok());
+        for (from, to) in [
+            ("hmac = \"main\"\n", ""),
+            ("hmac = \"main\"", "hmac = \"other\""),
+            ("hmac = \"main\"", "hmac = \"main\"\nforward = [\"x-time\"]"),
+            (
+                "hmac = \"main\"",
+                "hmac = \"main\"\nheaders = [\"x-sign: 1\"]",
+            ),
+            (
+                "hmac = \"main\"",
+                "hmac = \"main\"\nsecret = \"api\"\nheader = \"X-Sign: {}\"",
+            ),
+            ("https://", "http://"),
+            ("\"refuse\"\nper_day = 1", "\"merge\""),
+            ("{time}{path}{id}", "{time}"),
+            ("{time}{path}{id}", "{path}{no such}"),
+            ("X-Sign: {}", "X-Sign"),
+            ("X-Sign: {}", "Host: {}"),
+            ("X-Sign: {}", "X-Time: {}"),
+            ("X-Sign: {}\"", "X-Sign: {}\"\nquery = \"sign\""),
+            ("X-Time: {time}", "X-Time: {body}"),
+            ("secret = \"k\"", "secret = \"k\"\nhash = \"md5\""),
+        ] {
+            let text = good.replace(from, to);
+            assert!(Policy::parse(&text).is_err(), "{text}");
+        }
     }
 
     #[test]

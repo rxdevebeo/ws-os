@@ -48,6 +48,7 @@ the release, so the application cannot change them.
 | The key in the query string | `to = "https://api.example.com/v1?key={NAME}"` |
 | A short-lived token (OAuth 2.0) | `token = "NAME"` and `[token.NAME]`, [see below](#example-a-service-with-oauth-20) |
 | Every request signed for AWS (S3, SES, SNS) | `aws = "NAME"` and `[aws.NAME]`, [see below](#example-files-in-s3) |
+| Every request signed with HMAC (exchanges, payment systems) | `hmac = "NAME"` and `[hmac.NAME]`, [see EGRESS.md](technical/EGRESS.md#signatures-hmac) |
 | The whole address is a secret (an incoming webhook) | `to = "secret:NAME"`, without `[allow.*]` rules |
 
 `{NAME}` is a name from `secrets` of the gateway. The host name is always
@@ -432,7 +433,7 @@ the log with its reason.
 - **Outgoing WebSocket** and other long-lived connections.
 - **Uploads over 64 MiB**, also in parts. Where the service accepts a link to a
   file, send the link.
-- **Signatures other than AWS**: exchanges, some payment systems.
+- **Client certificates** (mTLS) and signatures with a private key.
 - **OAuth on behalf of a user** (a sign-in page and a refresh token). Only
   access of the application itself works.
 - **Keys of your users.** A channel has the keys you set as secrets. A service
@@ -443,5 +444,5 @@ the log with its reason.
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
 `final`, `wait`, `stream`, forms with files, both ways to get a token, the AWS
-signature and fixed headers. Not checked: the real services (Telegram, Discord,
+and HMAC signatures and fixed headers. Not checked: the real services (Telegram, Discord,
 Google, Microsoft, AWS, language model providers) and the libraries named above.
