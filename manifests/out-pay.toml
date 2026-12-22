@@ -24,6 +24,6 @@ command = ["/bin/wsos-out", "/app/out.toml"]
 profile = "bun"
 listen = ["7001"]
 memory_mib = 64
-secrets = ["pay_key", "account_key", "aws_key", "provider_ca"]
+secrets = ["pay_key", "account_key", "aws_key", "client_pem", "provider_ca"]
 env = ["OUT_CA_FILE=/run/secrets/provider_ca"]
 outbound = ["10.0.2.2:18491"]

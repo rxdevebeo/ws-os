@@ -24,6 +24,7 @@ pub mod server;
 pub mod sink;
 pub mod targets;
 pub mod token;
+pub mod ws;
 
 use crate::https::{Http, Res};
 use aws::Creds;

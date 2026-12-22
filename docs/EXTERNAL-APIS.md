@@ -50,6 +50,7 @@ the release, so the application cannot change them.
 | Every request signed for AWS (S3, SES, SNS) | `aws = "NAME"` and `[aws.NAME]`, [see below](#example-files-in-s3) |
 | A client certificate (banks, some payment systems) | `cert = "NAME"`, the secret holds the certificate and its key in PEM: `cat cert.pem key.pem \| ssh HOST secret set out NAME` |
 | Every request signed with HMAC (exchanges, payment systems) | `hmac = "NAME"` and `[hmac.NAME]`, [see EGRESS.md](technical/EGRESS.md#signatures-hmac) |
+| The key inside a JSON or form body | `values = ["token={NAME}"]` in `[allow.*]`; the application sends the text `{NAME}` |
 | The whole address is a secret (an incoming webhook) | `to = "secret:NAME"`, without `[allow.*]` rules |
 
 `{NAME}` is a name from `secrets` of the gateway. The host name is always
@@ -157,8 +158,50 @@ The application calls `POST http://127.0.0.1:7001/discord/channels/ID/messages`.
 
 This covers sending. To receive slash commands and button presses, give Discord
 an interactions endpoint URL on your domain. Events that come only through the
-Discord Gateway, such as ordinary chat messages, need an outgoing WebSocket,
-which `wsos-out` does not support yet.
+Discord Gateway, such as ordinary chat messages, need a WebSocket. Discord wants
+the token inside the first message, so the gateway puts it there:
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["events"]
+
+[channel.events]
+to = "https://gateway.discord.gg"    # https, not wss
+overflow = "refuse"
+
+[allow.open]
+channel = "events"
+request = "GET /"
+body = "websocket"
+fields = ["?v", "?encoding"]
+values = ["?encoding=json"]
+
+[allow.identify]
+channel = "events"
+request = "SEND /"
+body = "json"
+fields = ["op", "d.token", "d.intents", "d.properties.*"]
+values = ["op=2", "d.token={discord_token}"]
+per_day = 900
+
+[allow.heartbeat]
+channel = "events"
+request = "SEND /"
+body = "json"
+fields = ["op", "d"]
+values = ["op=1"]
+per_minute = 10
+```
+
+- Connect to `ws://127.0.0.1:7001/events/?v=10&encoding=json` and write the text
+  `{discord_token}` where the token should be.
+- After a disconnect, connect to the same address and send `identify` again. The
+  address from `resume_gateway_url` is another host, and the application cannot
+  go there.
+- A library that takes the address of the gateway from Discord itself will not
+  work without changing that address.
+- Leave `compress` out: a packed message cannot be checked for the key.
 
 ## Example: a language model
 
@@ -468,7 +511,7 @@ the log with its reason.
 
 ## What does not work yet
 
-- **Outgoing WebSocket** and other long-lived connections.
+- **Long-lived connections other than WebSocket**, and HTTP/2 (gRPC).
 - **Uploads over 64 MiB**, also in parts. Where the service accepts a link to a
   file, send the link.
 - **Signatures with a private key** (RSA, ECDSA) for every request.
@@ -482,6 +525,6 @@ the log with its reason.
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
 `final`, `wait`, `stream`, forms with files, all three ways to get a token, the AWS
-and HMAC signatures, fixed headers and a client
-certificate. Not checked: the real services (Telegram, Discord,
+and HMAC signatures, fixed headers, a client certificate and messages of a
+WebSocket. Not checked: the real services (Telegram, Discord,
 Google, Microsoft, AWS and roles of its machines, language model providers) and the libraries named above.

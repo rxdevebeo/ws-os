@@ -10,6 +10,7 @@ use super::queue::{self, Queue};
 use super::quota::{Charge, Denied, Spend};
 use super::rules::{self, Ask, method_name};
 use super::targets;
+use super::ws;
 use super::{Core, json, unix};
 use crate::https::{self, Limits};
 use std::io::{Read, Write};
@@ -447,6 +448,16 @@ fn forward(
         };
         (Some(rule), charge, kind)
     };
+    // Не WebSocket — отказ до квоты.
+    let socket = match rule {
+        Some(rule) if rule.body == rules::BodyKind::WebSocket => {
+            if !r.websocket {
+                return Err(Denied::new(400, "a WebSocket handshake is expected here"));
+            }
+            Some((rule, ws::asked(&r.headers)?))
+        }
+        _ => None,
+    };
     let no_key = |e| {
         say!("ERROR: {}: {e}", c.name);
         Denied::new(503, "the key of this channel is not set or gives no token")
@@ -481,7 +492,13 @@ fn forward(
         Some(rule) => format!("{}: {}", rule.name, r.shown()),
         None => r.shown(),
     };
-    let body = kind.map(|kind| (kind, &r.body[..]));
+    let filled = match rule {
+        Some(rule) => rule
+            .fill(&r.body, |name| core.secret(name))
+            .map_err(no_key)?,
+        None => None,
+    };
+    let body = kind.map(|kind| (kind, filled.as_deref().unwrap_or(&r.body)));
     let method = method_name(r.method);
     let (url, signature) = core
         .signed(c, &own, method, url, &headers, body)
@@ -496,6 +513,56 @@ fn forward(
         say!("{}: {shown}: {e}", c.name);
         Denied::new(502, "no answer from the provider")
     };
+    if let Some((rule, key)) = socket {
+        let own_key = ws::new_key().map_err(no_key)?;
+        headers.extend([
+            ("Connection", "Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", &own_key),
+        ]);
+        let limits = Limits {
+            deadline: ws::LIFE + REQUEST_TIME,
+            ..limits
+        };
+        let reply = http
+            .begin(method, &url, &headers, body, limits)
+            .map_err(no_answer)?;
+        say!("{}: {shown}: {}", c.name, reply.head.status);
+        if reply.head.status == 401 {
+            core.unauthorized(c);
+        }
+        if reply.head.status != 101 {
+            return relay(core, c, reply, &hidden, false, stream);
+        }
+        let named = |name| reply.head.header(name);
+        if named("sec-websocket-accept") != Some(&ws::accept(&own_key))
+            || named("sec-websocket-extensions").is_some()
+        {
+            return Err(no_answer("a bad WebSocket handshake".into()));
+        }
+        let mut head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
+            ws::accept(&key)
+        );
+        if let Some(v) = named("sec-websocket-protocol").filter(|v| !leaks(&hidden, v.as_bytes())) {
+            head.push_str(&format!("Sec-WebSocket-Protocol: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        if stream.write_all(head.as_bytes()).is_err() {
+            return Ok(());
+        }
+        let mut judge = Messages {
+            core,
+            c,
+            rules,
+            opened: rule,
+            hidden: &hidden,
+        };
+        let why = ws::run(stream, reply.into_duplex(), &mut judge);
+        say!("{}: {shown}: {why}", c.name);
+        return Ok(());
+    }
     if *by_parts {
         let limits = Limits {
             deadline: STREAM_TIME,
@@ -707,6 +774,38 @@ fn relay(
     }
 }
 
+/// Правила о сообщениях одного соединения WebSocket.
+struct Messages<'a> {
+    core: &'a Core,
+    c: &'a Channel,
+    rules: &'a [rules::Rule],
+    opened: &'a rules::Rule,
+    hidden: &'a [String],
+}
+
+impl ws::Judge for Messages<'_> {
+    fn send(&mut self, text: bool, data: Vec<u8>) -> Result<Vec<u8>, Denied> {
+        let name = &self.c.name;
+        let (rule, charge) = rules::admit_message(name, self.rules, self.opened, text, &data)?;
+        let filled = rule
+            .fill(&data, |name| self.core.secret(name))
+            .map_err(|e| {
+                say!("ERROR: {name}: {e}");
+                Denied::new(503, "the key of this channel is not set")
+            })?;
+        self.core.store.take(&charge)?;
+        Ok(filled.unwrap_or(data))
+    }
+
+    fn leaks(&mut self, data: &[u8]) -> bool {
+        let found = leaks(self.hidden, data);
+        if found {
+            withheld(self.core, self.c);
+        }
+        found
+    }
+}
+
 /// Путь и строка запроса программы — после пути и строки запроса канала.
 fn join(base: &str, rest: &str) -> String {
     let Some((path, own)) = base.split_once('?') else {
@@ -726,6 +825,8 @@ struct Incoming {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     keep_alive: bool,
+    /// Просит соединение WebSocket.
+    websocket: bool,
     /// Держит место большого тела, пока запрос в работе.
     _large: Option<Large>,
 }
@@ -883,6 +984,7 @@ fn read_request<'a>(
         headers,
         body,
         keep_alive,
+        websocket: r.websocket,
         _large: large,
     }))
 }
@@ -1128,6 +1230,7 @@ per_target_day = 5
             headers: Vec::new(),
             body: Vec::new(),
             keep_alive: false,
+            websocket: false,
             _large: None,
         };
         assert_eq!(long.shown().chars().count(), "POST ".len() + 120);
@@ -1470,6 +1573,112 @@ fields = ["q"]
         busy.store(MAX_LARGE, Ordering::Release);
         assert!(send(head("/up/file", MAX_BODY + 1)).starts_with("HTTP/1.1 503 -"));
         assert_eq!(busy.load(Ordering::Acquire), MAX_LARGE);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Соединение WebSocket целиком: ключ в первом сообщении, правила для
+    /// остальных, ключ в сообщении поставщика.
+    #[test]
+    fn a_websocket_is_checked_message_by_message() {
+        use ws::tests::{masked, plain};
+        let dir = scratch("websocket");
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        std::fs::write(dir.join("secrets/bot"), "s3cret").unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let policy = format!(
+            "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\nto = \"http://127.0.0.1:{}\"\noverflow = \"refuse\"\n[allow.open]\nchannel = \"c\"\nrequest = \"GET /\"\nbody = \"websocket\"\nfields = [\"?v\"]\n[allow.hello]\nchannel = \"c\"\nrequest = \"SEND /\"\nbody = \"json\"\nfields = [\"op\", \"token\"]\nvalues = [\"op=2\", \"token={{bot}}\"]\nper_day = 2\n",
+            listener.local_addr().unwrap().port()
+        );
+        let provider = std::thread::spawn(move || {
+            for leak in [false, true] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut b = [0];
+                    s.read_exact(&mut b).unwrap();
+                    head.push(b[0]);
+                }
+                let head = String::from_utf8(head).unwrap();
+                assert!(head.starts_with("GET /?v=10 HTTP/1.1\r\n"), "{head}");
+                assert!(head.contains("\r\nConnection: Upgrade\r\n") && !head.contains("close"));
+                let key = head.split("Sec-WebSocket-Key: ").nth(1).unwrap();
+                let key = key.split("\r\n").next().unwrap();
+                // Первый кадр — сразу вслед за заголовками.
+                let mut hello = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    ws::accept(key)
+                )
+                .into_bytes();
+                hello.extend(plain(1, b"hello"));
+                s.write_all(&hello).unwrap();
+                let mut frame = [0; 6];
+                s.read_exact(&mut frame).unwrap();
+                let mut body = vec![0; usize::from(frame[1] & 0x7f)];
+                s.read_exact(&mut body).unwrap();
+                for (i, b) in body.iter_mut().enumerate() {
+                    *b ^= frame[2 + i % 4];
+                }
+                assert_eq!(body, br#"{"op":2,"token":"s3cret"}"#);
+                s.write_all(&plain(1, if leak { b"it is s3cret" } else { b"ready" }))
+                    .unwrap();
+                let mut rest = Vec::new();
+                let _ = s.read_to_end(&mut rest);
+                // Дальше — только закрытие, без причины.
+                assert_eq!((rest[0], rest[1], rest.len()), (0x88, 0x82, 8));
+            }
+        });
+        let gate = Arc::new(Gate::new(
+            test_core(&dir, &policy),
+            &dir.display().to_string(),
+        ));
+        let open = "GET /c/?v=10 HTTP/1.1\r\nHost: out\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        for leak in [false, true] {
+            let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut app = TcpStream::connect(port.local_addr().unwrap()).unwrap();
+            let (stream, _) = port.accept().unwrap();
+            let gate = gate.clone();
+            let served = std::thread::spawn(move || {
+                serve(&gate, &gate.core.policy.apps[0], stream, &|| false);
+            });
+            app.write_all(open.as_bytes()).unwrap();
+            let mut expect = |want: &[u8]| {
+                let mut got = vec![0; want.len()];
+                app.read_exact(&mut got).unwrap();
+                assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(want));
+            };
+            expect(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+            expect(&plain(1, b"hello"));
+            app.write_all(&masked(9, b"p")).unwrap();
+            app.write_all(&masked(1, br#"{"op":2,"token":"{bot}"}"#))
+                .unwrap();
+            let mut expect = |want: &[u8]| {
+                let mut got = vec![0; want.len()];
+                app.read_exact(&mut got).unwrap();
+                assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(want));
+            };
+            expect(&plain(10, b"p"));
+            if !leak {
+                expect(&plain(1, b"ready"));
+                app.write_all(&masked(1, br#"{"op":3,"note":"x"}"#))
+                    .unwrap();
+            }
+            let mut rest = Vec::new();
+            app.read_to_end(&mut rest).unwrap();
+            let why = if leak {
+                "the message contains the key"
+            } else {
+                "this message is not allowed"
+            };
+            assert_eq!(
+                rest,
+                plain(8, &[&1008u16.to_be_bytes()[..], why.as_bytes()].concat())
+            );
+            served.join().unwrap();
+        }
+        provider.join().unwrap();
+        // Обычный запрос на этот путь соединения не открывает.
+        let answer = ask(&gate, 0, "GET /c/?v=10 HTTP/1.1\r\nHost: out\r\n\r\n");
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

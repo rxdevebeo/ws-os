@@ -71,6 +71,11 @@ echo "$secret" >"$work/config/program/out/pay_key"
 cp "$mock/ca.pem" "$work/config/program/out/provider_ca"
 aws=aws/+$RANDOM$RANDOM$RANDOM
 echo "$aws" | tee "$mock/aws_key" >"$work/config/program/out/aws_key"
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=shop client" \
+    -keyout "$mock/client.key" -out "$mock/client.csr" 2>/dev/null
+openssl x509 -req -in "$mock/client.csr" -CA "$mock/ca.pem" -CAkey "$mock/ca.key" -CAcreateserial -days 30 \
+    -extfile <(echo basicConstraints=CA:FALSE) 2>/dev/null |
+    cat - "$mock/client.key" >"$work/config/program/out/client_pem"
 openssl genpkey -algorithm RSA -out "$mock/account.key" 2>/dev/null
 openssl pkey -in "$mock/account.key" -pubout -out "$mock/account.pub"
 # Файл ключа — как от Google: JSON из многих строк.
@@ -84,7 +89,7 @@ rootfs=$(ROOTFS=$work/root BUN=$BUN TLS_BIN=$tls_bin tools/bun-rootfs.sh)
 cat >"$rootfs/app/out.toml" <<EOF
 [app.app]
 listen = 7001
-channels = ["pay", "events", "files", "cloud", "s3"]
+channels = ["pay", "events", "files", "cloud", "s3", "live"]
 
 [channel.pay]
 to = "https://10.0.2.2:$MOCK_PORT"
@@ -140,6 +145,7 @@ scope = "files.read"
 to = "https://10.0.2.2:$MOCK_PORT/v1"
 overflow = "refuse"
 token = "cloud"
+cert = "client_pem"
 
 [allow.cloud]
 channel = "cloud"
@@ -174,6 +180,32 @@ channel = "s3"
 request = "GET /"
 body = "query"
 fields = ["list-type", "prefix"]
+
+[channel.live]
+to = "https://10.0.2.2:$MOCK_PORT/live"
+overflow = "refuse"
+
+[allow.live]
+channel = "live"
+request = "GET /"
+body = "websocket"
+fields = ["?v"]
+
+[allow.hello]
+channel = "live"
+request = "SEND /"
+body = "json"
+fields = ["op", "d.token", "d.name"]
+values = ["op=2|9", "d.token={pay_key}"]
+per_day = 10
+
+[allow.beat]
+channel = "live"
+request = "SEND /"
+body = "json"
+fields = ["op"]
+values = ["op=1|5"]
+per_minute = 100
 EOF
 WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" WSOS_RESTART=1 \
     MANIFEST=manifests/out-pay.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
@@ -294,6 +326,14 @@ used = {r["headers"]["Authorization"] for r in seen if r["path"] in ("/v1/files"
 assert len(used) == 1 and used.pop().startswith("Bearer token-"), used
 PY
 echo "ok   токен получен по ключу сервисного аккаунта один раз, программа его не видит"
+python3 -I - "$mock/requests" <<'PY' || fail "сертификат клиента"
+import json, sys
+seen = {(r["path"].startswith("/v1/"), "token-" in r["headers"].get("Authorization", ""), r["client"])
+        for r in map(json.loads, open(sys.argv[1]))}
+assert (True, True, "shop client") in seen and (True, False, None) in seen, seen
+assert (True, True, None) not in seen and (True, False, "shop client") not in seen, seen
+PY
+echo "ok   сертификат клиента видит только поставщик своего канала"
 
 s3=http://127.0.0.1:7001/s3
 head -c 1500000 /dev/urandom >"$work/photo"
@@ -316,6 +356,26 @@ denied 415 "$s3/photos/page" -X PUT -H 'Content-Type: text/html' -d x
 (($(seen) == before)) || fail "чужое действие дошло до хранилища"
 grep -qF "$aws" "$mock/requests" && fail "ключ AWS ушёл с запросом"
 echo "ok   хранилище с подписью AWS: файл, чтение и список; перезаписать нельзя, ключ с запросом не уходит"
+
+live() { # live СООБЩЕНИЕ… — ответ приложения
+    local send
+    send=$(python3 -I -c 'import json, sys, urllib.parse as u; print(u.quote(json.dumps(sys.argv[1:])))' "$@")
+    curl -s --max-time 60 "$app/live?to=ws://127.0.0.1:7001/live/%3Fv=10&send=$send"
+}
+got=$(live '{"op":2,"d":{"token":"{pay_key}","name":"{pay_key}"}}' '{"op":1}' '{"op":5}')
+[[ $got == '{"got":["hello","op 2","op 1",300000],"code":1000,"reason":""}' ]] || fail "WebSocket: $got"
+tail -3 "$mock/requests" | head -1 | python3 -I -c 'import json, sys
+d = json.loads(json.loads(sys.stdin.read())["body"])["d"]
+assert d == {"token": sys.argv[1], "name": "{pay_key}"}, d' "$secret" || fail "первое сообщение WebSocket"
+before=$(seen)
+got=$(live '{"op":3}')
+[[ $got == '{"got":["hello"],"code":1008,"reason":"this message is not allowed"}' ]] || fail "чужое сообщение: $got"
+got=$(live '{"op":2,"d":{"token":"mine"}}')
+[[ $got == *1008* ]] || fail "свой ключ в сообщении: $got"
+(($(seen) == before)) || fail "чужое сообщение дошло до поставщика"
+got=$(live '{"op":9,"d":{"token":"{pay_key}"}}')
+[[ $got == '{"got":["hello"],"code":1008,"reason":"the message contains the key"}' ]] || fail "ключ в сообщении: $got"
+echo "ok   WebSocket: ключ в первом сообщении ставит шлюз, чужое сообщение и ответ с ключом закрывают соединение"
 
 [[ $(ask "$app" $pay/v1/refunds -d 'amount=100&currency=eur') == *201 ]] || fail "второй возврат"
 stop

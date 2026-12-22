@@ -8,10 +8,12 @@ HTTPS с ключом и сертификатом OUTDIR/server.pem. Кажды�
 из формы. /v1/echo возвращает заголовки запроса, как отладочный адрес.
 /v1/stream шлёт событие, через 3 секунды — второе. /token выдаёт токен по
 запросу, подписанному ключом OUTDIR/account.pub. /bucket/… — хранилище с
-подписью AWS SigV4, ключ — в OUTDIR/aws_key. Пока есть файл OUTDIR/down —
+подписью AWS SigV4, ключ — в OUTDIR/aws_key. /live — WebSocket: каждое
+сообщение — тоже строка в OUTDIR/requests, ответ — его op; на op 5 — 300 КБ, на
+op 9 — присланное целиком. `client` — имя из сертификата клиента. Пока есть файл OUTDIR/down —
 503, и запрос пишется в OUTDIR/refused.
 """
-import base64, hashlib, hmac, http.server, json, os, ssl, subprocess, sys, tempfile, threading, time, urllib.parse
+import base64, hashlib, hmac, http.server, json, os, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.parse
 
 out = sys.argv[2]
 lock = threading.Lock()
@@ -76,8 +78,39 @@ def storage(h, body):
     return (200, {"sha256": stored[path]}) if path in stored else (404, {"error": "NoSuchKey"})
 
 
+def frame(text):
+    data = text.encode()
+    n = len(data)
+    size = bytes([n]) if n < 126 else b"\x7e" + struct.pack(">H", n) if n < 65536 else b"\x7f" + struct.pack(">Q", n)
+    return b"\x81" + size + data
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
+    def live(self):
+        key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+        self.end_headers()
+        self.wfile.write(frame("hello"))
+        while head := self.rfile.read(2):
+            size = head[1] & 0x7F
+            if size == 126:
+                size = struct.unpack(">H", self.rfile.read(2))[0]
+            mask = self.rfile.read(4)
+            text = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
+            if head[0] == 0x88:
+                break
+            with lock, open(f"{out}/requests", "a") as f:
+                f.write(json.dumps({"method": "SEND", "path": self.path, "headers": {}, "body": text.decode()}) + "\n")
+            op = json.loads(text)["op"]
+            self.wfile.write(frame({5: "x" * 300000, 9: text.decode()}.get(op, f"op {op}")))
+        self.close_connection = True
+
     def answer(self):
+        if self.path.startswith("/live") and self.headers.get("Upgrade") == "websocket":
+            return self.live()
         body = raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.path.startswith("/bucket/"):
             body = b""
@@ -87,6 +120,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = hashlib.sha256(part).hexdigest().encode()
         body = body.decode()
         seen = {"method": self.command, "path": self.path, "headers": dict(self.headers), "body": body}
+        names = dict(n for part in (self.connection.getpeercert() or {}).get("subject", ()) for n in part)
+        seen["client"] = names.get("commonName")
         down = os.path.exists(f"{out}/down")
         with lock, open(f"{out}/{'refused' if down else 'requests'}", "a") as f:
             f.write(json.dumps(seen) + "\n")
@@ -124,6 +159,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(f"{out}/server.pem")
+if os.path.exists(f"{out}/ca.pem"):
+    tls.load_verify_locations(f"{out}/ca.pem")
+    tls.verify_mode = ssl.CERT_OPTIONAL
 for address in sys.argv[1].split(","):
     host, port = address.rsplit(":", 1)
     server = http.server.ThreadingHTTPServer((host, int(port)), Handler)

@@ -2,6 +2,8 @@
 // tools/test-broker.sh): передаёт запрос проверки на ?to=АДРЕС и возвращает
 // ответ; /stream?to=АДРЕС — части ответа и когда пришла каждая, мс;
 // /upload?to=АДРЕС&mib=N — форма с файлом в N МиБ, ответ и sha256 файла;
+// /live?to=АДРЕС&send=JSON — WebSocket: шлёт строки списка по одной на каждое
+// полученное сообщение; длины или тексты ответов, код и причина закрытия;
 // /burst?n=N — N одинаковых алертов; /secret — что видно в секретах;
 // /exit — выход с кодом 1.
 import { readFileSync } from "node:fs";
@@ -23,6 +25,19 @@ async function burst(n) {
   };
   await Promise.all(Array.from({ length: 12 }, worker));
   return { accepted, ms: Date.now() - started };
+}
+/// Соединение WebSocket до закрытия или до ответа на последнюю строку.
+function live(to, lines) {
+  return new Promise((done) => {
+    const got = [];
+    const ws = new WebSocket(to);
+    ws.onmessage = ({ data }) => {
+      got.push(data.length > 100 ? data.length : data);
+      if (lines.length) ws.send(lines.shift());
+      else ws.close(1000);
+    };
+    ws.onclose = ({ code, reason }) => done({ got, code, reason });
+  });
 }
 let last = {};
 
@@ -56,6 +71,9 @@ Bun.serve({
         parts.push({ ms: Date.now() - started, text: text.decode(part) });
       }
       return Response.json(parts);
+    }
+    if (url.pathname === "/live") {
+      return Response.json(await live(to, JSON.parse(url.searchParams.get("send"))));
     }
     if (url.pathname === "/upload") {
       const form = new FormData();

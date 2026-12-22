@@ -264,12 +264,13 @@ impl Policy {
         }
         for s in sections.iter().filter(|s| s.kind == "allow") {
             let (channel, rule) = rules::parse_rule(s)?;
-            match channels
-                .iter_mut()
-                .find(|c| c.name == channel)
-                .map(|c| &mut c.kind)
-            {
-                Some(Kind::Refuse { rules, .. }) => rules.push(rule),
+            let found = channels.iter_mut().find(|c| c.name == channel);
+            match found.map(|c| (&mut c.kind, &mut c.keys)) {
+                Some((Kind::Refuse { rules, .. }, keys)) => {
+                    // Ключ из тела тоже ищут в ответе.
+                    keys.extend(rule.keys().map(str::to_string));
+                    rules.push(rule);
+                }
                 _ => {
                     return Err(format!(
                         "line {}: no [channel.{channel}] with overflow = \"refuse\"",
@@ -496,7 +497,12 @@ impl<'a> Keys<'a> {
 
 /// Эти заголовки шлюз пишет сам; `accept` и `user-agent` меняет `headers`.
 /// В сжатом ответе ключа не найти, поэтому `accept-encoding` не просят.
-const OWN_HEADERS: [&str; 12] = [
+const OWN_HEADERS: [&str; 17] = [
+    "upgrade",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-extensions",
+    "sec-websocket-accept",
     "accept-encoding",
     "host",
     "connection",
@@ -1144,6 +1150,12 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
     if *per_day != 0 || per_minute.is_some() {
         return at("with [allow.*] rules the limits are in the rules");
     }
+    if let Some(r) = rules.iter().find(|r| r.is_orphan(rules)) {
+        return at(&format!(
+            "allow {}: no rule with body = \"websocket\" and this path",
+            r.name
+        ));
+    }
     // Заголовок правила уходит один раз и таким, как в правиле.
     let set = |n: &str| {
         c.auth
@@ -1297,6 +1309,31 @@ mod tests {
                 .unwrap_err()
                 .contains("only over https")
         );
+    }
+
+    #[test]
+    fn websocket_rules_are_checked() {
+        let good = "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\nto = \"https://a.test\"\noverflow = \"refuse\"\n[allow.open]\nchannel = \"c\"\nrequest = \"GET /\"\nbody = \"websocket\"\nfields = [\"?v\"]\n[allow.hello]\nchannel = \"c\"\nrequest = \"SEND /\"\nbody = \"json\"\nfields = [\"op\", \"token\"]\nvalues = [\"op=2\", \"token={bot}\"]\nper_minute = 5\n";
+        let p = Policy::parse(good).unwrap();
+        assert_eq!(p.channels[0].keys, ["bot"]);
+        for (from, to) in [
+            ("GET /", "POST /"),
+            ("GET /", "GET /x"),
+            ("SEND /", "SEND /x"),
+            ("[\"?v\"]", "[\"v\"]"),
+            ("\"json\"", "\"form\""),
+            ("\"json\"", "\"json\"\ntype = \"a/b\""),
+            ("\"json\"", "\"json\"\nheaders = [\"A: b\"]"),
+            ("per_minute = 5\n", ""),
+            ("\"token={bot}\"", "\"token={bot} x\""),
+            (
+                "\"https://a.test\"",
+                "\"https://a.test\"\nforward = [\"Upgrade\"]",
+            ),
+        ] {
+            assert!(good.contains(from), "{from}");
+            assert!(Policy::parse(&good.replacen(from, to, 1)).is_err(), "{to}");
+        }
     }
 
     #[test]

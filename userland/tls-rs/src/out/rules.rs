@@ -25,6 +25,8 @@ pub enum BodyKind {
     Multipart,
     /// Любое тело: файл в хранилище. Содержимое и тип не проверяются.
     Raw,
+    /// Тела нет, соединение становится WebSocket.
+    WebSocket,
 }
 
 impl BodyKind {
@@ -33,7 +35,7 @@ impl BodyKind {
             BodyKind::Json => Some("application/json"),
             BodyKind::Form => Some("application/x-www-form-urlencoded"),
             BodyKind::Multipart => Some("multipart/form-data"),
-            BodyKind::None | BodyKind::Query | BodyKind::Raw => None,
+            BodyKind::None | BodyKind::Query | BodyKind::Raw | BodyKind::WebSocket => None,
         }
     }
 }
@@ -42,6 +44,8 @@ impl BodyKind {
 pub struct Rule {
     pub name: String,
     method: Method,
+    /// Правило о сообщении WebSocket (`SEND /ПУТЬ`), а не о запросе.
+    message: bool,
     /// Части пути; `*` — любая одна.
     path: Vec<String>,
     pub body: BodyKind,
@@ -56,6 +60,7 @@ pub struct Rule {
     /// Имена частей, в которых может быть файл.
     files: Vec<String>,
     max: Vec<(String, Amount)>,
+    /// `{ИМЯ}` — заглушка: программа пишет её, а шлюз ставит секрет.
     values: Vec<(String, Vec<String>)>,
     per_minute: Option<u64>,
     per_day: Option<u64>,
@@ -118,10 +123,15 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         .need("request")?
         .split_once(' ')
         .ok_or_else(|| at("request is METHOD /PATH"))?;
-    let method = METHODS
-        .into_iter()
-        .find(|m| method_name(*m) == method)
-        .ok_or_else(|| at("unknown method"))?;
+    let message = method == "SEND";
+    let method = if message {
+        Method::Get
+    } else {
+        METHODS
+            .into_iter()
+            .find(|m| method_name(*m) == method)
+            .ok_or_else(|| at("unknown method"))?
+    };
     let path = segments(path)
         .ok_or_else(|| at("request is METHOD /PATH; * stands for one part of the path"))?;
     let body = match k.str("body")? {
@@ -131,8 +141,19 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         Some("query") => BodyKind::Query,
         Some("multipart") => BodyKind::Multipart,
         Some("raw") => BodyKind::Raw,
-        Some(_) => return Err(at("body is none, json, form, query, multipart or raw")),
+        Some("websocket") => BodyKind::WebSocket,
+        Some(_) => {
+            return Err(at(
+                "body is none, json, form, query, multipart, raw or websocket",
+            ));
+        }
     };
+    if body == BodyKind::WebSocket && (message || method != Method::Get) {
+        return Err(at("body = \"websocket\" needs request = \"GET /PATH\""));
+    }
+    if message && !matches!(body, BodyKind::Json | BodyKind::Raw) {
+        return Err(at("a message (SEND) has body = \"json\" or \"raw\""));
+    }
     let fields = k.list("fields")?.to_vec();
     let files = k.list("files")?.to_vec();
     if !files.is_empty() && body != BodyKind::Multipart {
@@ -153,6 +174,9 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         }
     }
     let headers = parse_headers(k.list("headers")?, None).map_err(|e| at(&e))?;
+    if message && (content_type.is_some() || !headers.is_empty()) {
+        return Err(at("a message (SEND) has no type and no headers"));
+    }
     // Фигурные скобки бывают и в самом значении (JSON), но не как секрет.
     if headers
         .iter()
@@ -177,6 +201,20 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         .into_iter()
         .map(|(f, v)| (f.to_string(), v.split('|').map(str::to_string).collect()))
         .collect();
+    for (f, all) in &values {
+        let keys = || all.iter().filter_map(|v| secrets_in(v)).flatten();
+        if keys().next().is_none() {
+            continue;
+        }
+        if !matches!(body, BodyKind::Json | BodyKind::Form) || f.starts_with('?') {
+            return Err(at(&format!(
+                "values: {f}: a {{SECRET}} goes only into a json or form body"
+            )));
+        }
+        if !all.iter().all(|v| placeholder(v).is_some()) {
+            return Err(at(&format!("values: {f}: {{SECRET}} is the whole value")));
+        }
+    }
     let limited = max
         .iter()
         .chain(&day_total)
@@ -207,7 +245,11 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
     if body == BodyKind::Query && fields.iter().any(in_query) {
         return Err(at("with body = \"query\" names are written without ?"));
     }
-    if matches!(body, BodyKind::None | BodyKind::Raw) && !fields.iter().all(in_query) {
+    if message && fields.iter().any(in_query) {
+        return Err(at("a message (SEND) has no query string"));
+    }
+    let empty = matches!(body, BodyKind::None | BodyKind::Raw | BodyKind::WebSocket);
+    if empty && !fields.iter().all(in_query) {
         return Err(at(
             "fields need body = \"json\", \"form\", \"query\" or \"multipart\"",
         ));
@@ -215,6 +257,7 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
     let rule = Rule {
         name: s.name.clone(),
         method,
+        message,
         path,
         body,
         content_type: content_type.map(str::to_string),
@@ -228,6 +271,9 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         day_total,
     };
     // Чтение без предела — обычное дело, действие — нет.
+    if message && rule.per_day.is_none() && rule.per_minute.is_none() {
+        return Err(at("per_minute or per_day is required for messages"));
+    }
     if rule.per_day.is_none() && !matches!(method, Method::Get | Method::Head) {
         return Err(at("per_day is required for requests that change something"));
     }
@@ -305,7 +351,7 @@ pub fn admit<'a>(
     // с теми же заголовками: у AWS в них имя операции.
     let mut found = rules
         .iter()
-        .filter(|r| r.method == ask.method && r.matches(&path));
+        .filter(|r| !r.message && r.method == ask.method && r.matches(&path));
     let rule = found
         .next()
         .and_then(|first| {
@@ -319,7 +365,110 @@ pub fn admit<'a>(
     Ok((rule, rule.charge(channel, &totals)))
 }
 
+/// Сообщение программы в соединении, которое открыло правило `opened`. Из
+/// правил `SEND` с тем же путём решает первое, у которого сошлись `values`:
+/// по ним и отличаются операции.
+pub fn admit_message<'a>(
+    channel: &str,
+    rules: &'a [Rule],
+    opened: &Rule,
+    text: bool,
+    data: &[u8],
+) -> Result<(&'a Rule, Charge), Denied> {
+    let fields = if text { json(data) } else { None };
+    let rule = rules
+        .iter()
+        .filter(|r| r.message && r.path == opened.path)
+        .find(|r| match (r.body, &fields) {
+            (BodyKind::Raw, _) => true,
+            (_, Some(fields)) => r.chosen(fields),
+            _ => false,
+        })
+        .ok_or_else(|| Denied::new(403, "this message is not allowed"))?;
+    let fields = match rule.body {
+        BodyKind::Raw => Vec::new(),
+        _ => fields.unwrap_or_default(),
+    };
+    let totals = rule.check(&fields)?;
+    Ok((rule, rule.charge(channel, &totals)))
+}
+
+/// Имя секрета, если всё значение — `{ИМЯ}`.
+fn placeholder(value: &str) -> Option<&str> {
+    let name = value.strip_prefix('{')?.strip_suffix('}')?;
+    (secrets_in(value)?.len() == 1).then_some(name)
+}
+
 impl Rule {
+    /// Секреты, которые шлюз ставит в тело.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        let all = self.values.iter().flat_map(|(_, all)| all);
+        all.filter_map(|v| placeholder(v))
+    }
+
+    /// Правило о сообщениях соединения, которого никто не откроет.
+    pub fn is_orphan(&self, rules: &[Rule]) -> bool {
+        let opens = |r: &Rule| r.body == BodyKind::WebSocket && r.path == self.path;
+        self.message && !rules.iter().any(opens)
+    }
+
+    fn chosen(&self, fields: &[(String, String)]) -> bool {
+        self.values.iter().all(|(name, allowed)| {
+            let mut found = fields.iter().filter(|(f, _)| f == name).peekable();
+            found.peek().is_some()
+                && found.all(|(_, v)| allowed.iter().any(|a| value_matches(a, v)))
+        })
+    }
+
+    /// Ставит секреты на места заглушек — только в поля, которые назвало
+    /// правило: в другом поле такой же текст остаётся текстом. `None` — в
+    /// теле менять нечего.
+    pub fn fill(
+        &self,
+        data: &[u8],
+        secret: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if self.keys().next().is_none() {
+            return Ok(None);
+        }
+        let name_in = |field: &str, value: &str| {
+            let (_, all) = self.values.iter().find(|(f, _)| f == field)?;
+            let v = all.iter().find(|a| *a == value)?;
+            placeholder(v).map(str::to_string)
+        };
+        let mut out = Vec::new();
+        if self.body == BodyKind::Form {
+            for pair in data.split(|b| *b == b'&') {
+                if !out.is_empty() {
+                    out.push(b'&');
+                }
+                let split = std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|p| p.split_once('='));
+                let name = split.and_then(|(n, v)| name_in(&percent(n)?, &percent(v)?));
+                match (split, name) {
+                    (Some((field, _)), Some(name)) => {
+                        let value = super::aws::encoded(&secret(&name)?);
+                        out.extend_from_slice(format!("{field}={value}").as_bytes());
+                    }
+                    _ => out.extend_from_slice(pair),
+                }
+            }
+            return Ok(Some(out));
+        }
+        let read = Json::read(data).ok_or("bad JSON")?;
+        let mut done = 0;
+        for ((field, value), (from, to)) in read.out.iter().zip(&read.spans) {
+            if let Some(name) = name_in(field, value) {
+                out.extend_from_slice(&data[done..*from]);
+                out.extend_from_slice(super::json(&secret(&name)?).as_bytes());
+                done = *to;
+            }
+        }
+        out.extend_from_slice(&data[done..]);
+        Ok(Some(out))
+    }
+
     fn charge(&self, channel: &str, totals: &[(String, Amount)]) -> Charge {
         let key = format!("{channel}/{}", self.name);
         let count = self.per_day.map(|limit| Spend {
@@ -406,7 +555,7 @@ impl Rule {
             None => {}
         }
         let mut fields = match self.body {
-            BodyKind::None | BodyKind::Raw => Ok(Vec::new()),
+            BodyKind::None | BodyKind::Raw | BodyKind::WebSocket => Ok(Vec::new()),
             BodyKind::Query => {
                 form(query.unwrap_or("").as_bytes()).ok_or_else(|| bad("bad query string"))
             }
@@ -663,27 +812,34 @@ fn disposition(text: &str) -> Option<(String, bool)> {
 /// массива — под именем массива. Повтор ключа, точка в ключе и всё не по RFC
 /// 8259 — отказ: иначе поставщик прочитал бы тело иначе.
 pub fn json(text: &[u8]) -> Option<Vec<(String, String)>> {
-    let mut p = Json {
-        s: std::str::from_utf8(text).ok()?.as_bytes(),
-        at: 0,
-        out: Vec::new(),
-    };
-    p.space();
-    if p.s.get(p.at) != Some(&b'{') {
-        return None;
-    }
-    p.value("", 0)?;
-    p.space();
-    (p.at == p.s.len()).then_some(p.out)
+    Json::read(text).map(|p| p.out)
 }
 
 struct Json<'a> {
     s: &'a [u8],
     at: usize,
     out: Vec<(String, String)>,
+    /// Где в тексте стоит каждое значение из `out`.
+    spans: Vec<(usize, usize)>,
 }
 
 impl Json<'_> {
+    fn read(text: &[u8]) -> Option<Json<'_>> {
+        let mut p = Json {
+            s: std::str::from_utf8(text).ok()?.as_bytes(),
+            at: 0,
+            out: Vec::new(),
+            spans: Vec::new(),
+        };
+        p.space();
+        if p.s.get(p.at) != Some(&b'{') {
+            return None;
+        }
+        p.value("", 0)?;
+        p.space();
+        (p.at == p.s.len()).then_some(p)
+    }
+
     fn space(&mut self) {
         while self.s.get(self.at).is_some_and(|b| b" \t\r\n".contains(b)) {
             self.at += 1;
@@ -695,8 +851,12 @@ impl Json<'_> {
         (self.s.get(self.at) == Some(&b)).then(|| self.at += 1)
     }
 
-    fn leaf(&mut self, path: &str, value: String) -> Option<()> {
-        (self.out.len() < MAX_FIELDS).then(|| self.out.push((path.into(), value)))
+    /// Значение, которое началось в `from` и кончилось перед `at`.
+    fn leaf(&mut self, path: &str, value: String, from: usize) -> Option<()> {
+        (self.out.len() < MAX_FIELDS).then(|| {
+            self.out.push((path.into(), value));
+            self.spans.push((from, self.at));
+        })
     }
 
     fn value(&mut self, path: &str, depth: usize) -> Option<()> {
@@ -704,12 +864,13 @@ impl Json<'_> {
             return None;
         }
         self.space();
+        let from = self.at;
         match *self.s.get(self.at)? {
             b'{' => self.object(path, depth),
             b'[' => {
                 self.at += 1;
                 if self.eat(b']').is_some() {
-                    return self.leaf(path, String::new());
+                    return self.leaf(path, String::new(), from);
                 }
                 loop {
                     self.value(path, depth + 1)?;
@@ -720,10 +881,9 @@ impl Json<'_> {
             }
             b'"' => {
                 let v = self.string()?;
-                self.leaf(path, v)
+                self.leaf(path, v, from)
             }
             _ => {
-                let from = self.at;
                 while self
                     .s
                     .get(self.at)
@@ -736,18 +896,19 @@ impl Json<'_> {
                     return None;
                 }
                 let word = word.to_string();
-                self.leaf(path, word)
+                self.leaf(path, word, from)
             }
         }
     }
 
     fn object(&mut self, path: &str, depth: usize) -> Option<()> {
+        let from = self.at;
         self.at += 1;
         if self.eat(b'}').is_some() {
             // Пустой объект внутри тела тоже виден правилу.
             return match path {
                 "" => Some(()),
-                _ => self.leaf(path, String::new()),
+                _ => self.leaf(path, String::new(), from),
             };
         }
         let mut seen: Vec<String> = Vec::new();
@@ -1152,6 +1313,90 @@ per_day = 100
             let got = b.ask(Method::Post, "/f", FORM, body);
             assert_eq!(got, want.map(str::to_string), "{body}");
         }
+    }
+
+    /// Ключ встаёт только в поле, которое назвало правило.
+    #[test]
+    fn a_key_is_put_into_its_field_only() {
+        let mut b = bench_of(
+            "[allow.a]\nchannel = \"pay\"\nrequest = \"POST /m\"\nbody = \"json\"\nfields = [\"d.token\", \"text\", \"x.*\"]\nvalues = [\"d.token={bot}\"]\nper_day = 100\n[allow.b]\nchannel = \"pay\"\nrequest = \"POST /f\"\nbody = \"form\"\nfields = [\"token\", \"text\"]\nvalues = [\"token={bot}|{other}\"]\nper_day = 100\n",
+        );
+        let Kind::Refuse { rules, .. } = &b.policy.channels[0].kind else {
+            panic!()
+        };
+        let key = |name: &str| match name {
+            "bot" => Ok("k\"1&2".to_string()),
+            _ => Err(format!("no {name}")),
+        };
+        let filled = |i: usize, body: &str| {
+            let out = rules[i].fill(body.as_bytes(), key).unwrap().unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            filled(0, r#"{"text":"{bot}", "d" : {"token" : "{bot}" } }"#),
+            r#"{"text":"{bot}", "d" : {"token" : "k\"1&2" } }"#
+        );
+        // Поле записано иначе, а рядом стоят похожие строки и имена.
+        assert_eq!(
+            filled(
+                0,
+                r#"{"text":"\"{bot}","x":{"{bot}":"{bot}"},"d":{"token":"\u007bbot}"}}"#
+            ),
+            r#"{"text":"\"{bot}","x":{"{bot}":"{bot}"},"d":{"token":"k\"1&2"}}"#
+        );
+        assert_eq!(
+            filled(1, "text=%7Bbot%7D&token=%7Bbot%7D"),
+            "text=%7Bbot%7D&token=k%221%262"
+        );
+        assert_eq!(filled(1, "token={bot}&text="), "token=k%221%262&text=");
+        assert!(rules[1].fill(b"token={other}", key).is_err());
+        // Свой ключ вместо заглушки — отказ.
+        let mine = r#"{"d":{"token":"mine"}}"#;
+        assert_eq!(b.ask(Method::Post, "/m", JSON, mine), Err(403));
+        for body in ["raw", "query", "multipart"] {
+            let text = format!(
+                "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\nto = \"https://a.test\"\noverflow = \"refuse\"\n[allow.a]\nchannel = \"c\"\nrequest = \"POST /m\"\nbody = \"{body}\"\nfields = [\"token\"]\nvalues = [\"token={{bot}}\"]\nper_day = 1\n"
+            );
+            assert!(Policy::parse(&text).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_message_is_chosen_by_its_values() {
+        let b = bench_of(
+            "[allow.open]\nchannel = \"pay\"\nrequest = \"GET /\"\nbody = \"websocket\"\n[allow.beat]\nchannel = \"pay\"\nrequest = \"SEND /\"\nbody = \"json\"\nfields = [\"op\", \"d\"]\nvalues = [\"op=1\"]\nper_minute = 2\n[allow.hello]\nchannel = \"pay\"\nrequest = \"SEND /\"\nbody = \"json\"\nfields = [\"op\", \"d.size\"]\nvalues = [\"op=2\"]\nmax = [\"d.size=9\"]\nper_day = 1\n",
+        );
+        let Kind::Refuse { rules, .. } = &b.policy.channels[0].kind else {
+            panic!()
+        };
+        let say = |text: bool, data: &str| {
+            admit_message("pay", rules, &rules[0], text, data.as_bytes())
+                .map(|(r, _)| r.name.clone())
+                .map_err(|d| d.status)
+        };
+        assert_eq!(say(true, r#"{"op":1,"d":null}"#), Ok("beat".into()));
+        assert_eq!(say(true, r#"{"op":2,"d":{"size":3}}"#), Ok("hello".into()));
+        for bad in [
+            r#"{"op":2,"d":{"size":30}}"#,
+            r#"{"op":1,"d":{"size":3}}"#,
+            r#"{"op":3}"#,
+            r#"{"d":1}"#,
+            "[1]",
+            "",
+        ] {
+            assert_eq!(say(true, bad), Err(403), "{bad}");
+        }
+        assert_eq!(say(false, r#"{"op":1}"#), Err(403));
+        // Сообщение — не запрос.
+        let ask = Ask {
+            method: Method::Get,
+            target: "/",
+            content_type: None,
+            headers: &[],
+            body: b"",
+        };
+        assert_eq!(admit("pay", rules, &ask).unwrap().0.name, "open");
+        assert!(admit("pay", &rules[1..], &ask).is_err());
     }
 
     #[test]

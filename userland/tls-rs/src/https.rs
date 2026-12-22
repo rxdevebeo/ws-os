@@ -121,8 +121,21 @@ impl Write for Timed {
 }
 
 /// Соединение с сервером: с TLS или без.
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
+trait Stream: Read + Write {
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl Stream for Timed {
+    fn tcp(&self) -> &TcpStream {
+        &self.tcp
+    }
+}
+
+impl Stream for rustls::StreamOwned<rustls::ClientConnection, Timed> {
+    fn tcp(&self) -> &TcpStream {
+        &self.sock.tcp
+    }
+}
 
 /// Добавляет корни из PEM.
 pub fn add_roots(roots: &mut rustls::RootCertStore, pem: &[u8]) -> Res<()> {
@@ -307,10 +320,13 @@ impl Http {
         } else {
             Box::new(tcp)
         };
-        let mut req =
-            format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
-        // Свои `User-Agent` и `Accept` вызывающего заменяют обычные.
-        for (name, value) in [("User-Agent", self.agent), ("Accept", "*/*")] {
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
+        // Свои заголовки вызывающего заменяют обычные.
+        for (name, value) in [
+            ("Connection", "close"),
+            ("User-Agent", self.agent),
+            ("Accept", "*/*"),
+        ] {
             if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
                 req.push_str(&format!("{name}: {value}\r\n"));
             }
@@ -472,6 +488,15 @@ impl Reply {
         })
     }
 
+    /// После ответа 101 это соединение — уже не HTTP.
+    #[allow(dead_code)] // Нужно только `wsos-out`.
+    pub fn into_duplex(self) -> Duplex {
+        Duplex {
+            stream: self.stream,
+            early: self.early,
+        }
+    }
+
     /// Следующая часть тела; `None` — тело кончилось. Обрыв до конца тела —
     /// ошибка.
     pub fn next(&mut self) -> Res<Option<Vec<u8>>> {
@@ -513,6 +538,60 @@ impl Reply {
             }
         }
         Ok(None)
+    }
+}
+
+/// Соединение, в котором обе стороны пишут, когда хотят.
+#[allow(dead_code)]
+pub struct Duplex {
+    stream: Box<dyn Stream>,
+    /// Пришло вместе с заголовками ответа.
+    pub early: Vec<u8>,
+}
+
+#[allow(dead_code)]
+impl Duplex {
+    pub fn fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(self.stream.tcp())
+    }
+
+    /// Дописывает в `buf` то, что уже пришло, и не ждёт остального. `true` —
+    /// могло остаться ещё: TLS держит его у себя, `poll` о нём не скажет.
+    pub fn read_now(&mut self, buf: &mut Vec<u8>) -> Res<bool> {
+        let block = |s: &Self, on: bool| {
+            let done = s.stream.tcp().set_nonblocking(on);
+            done.map_err(|e| e.to_string())
+        };
+        block(self, true)?;
+        let mut chunk = [0; 16 << 10];
+        let mut out = Ok(true);
+        for _ in 0..16 {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    out = Err("the connection is closed".into());
+                    break;
+                }
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    out = Ok(false);
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    out = Err(e.to_string());
+                    break;
+                }
+            }
+        }
+        block(self, false)?;
+        out
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Res<()> {
+        self.stream
+            .write_all(data)
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| e.to_string())
     }
 }
 

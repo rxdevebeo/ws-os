@@ -414,13 +414,13 @@ gateway closes the connection to the provider at the next part of the answer.
 | `[allow.*]` key | What it sets |
 | --- | --- |
 | `request` | Method and path; `*` is one path segment: `"GET /v1/payments/*"`. `"GET /"` is the root only |
-| `body` | `json`, `form`, `multipart` (a form with files), `query` (fields in the query string), `raw` (any body up to `body_mib`, not checked, with the type the application named), `none` |
+| `body` | `json`, `form`, `multipart` (a form with files), `query` (fields in the query string), `raw` (any body up to `body_mib`, not checked, with the type the application named), `websocket`, see [below](#websocket), `none` |
 | `type` | The `Content-Type` that goes out, for `json` and `raw`. A `raw` body of another type is refused with 415 |
 | `headers` | Fixed headers of this request: `["X-Amz-Target: DynamoDB_20120810.GetItem"]`. The application cannot change them. Secrets belong in `headers` of the channel |
 | `fields` | Which fields may be present; no others are allowed. `"embeds.*"` in JSON and `"metadata[*]"` in a form allow everything inside a field; `"?wait"` is a field of the query string next to a body |
 | `files` | Which parts of a `multipart` body may be files. A file cannot stand in for a field, nor a field for a file |
 | `max` | `["amount=5000"]` |
-| `values` | `["currency=eur\|usd"]`; `"to=*@example.com"` is any address of that domain |
+| `values` | `["currency=eur\|usd"]`; `"to=*@example.com"` is any address of that domain. `"token={NAME}"` puts a secret into a `json` or `form` body: the application sends the text `{NAME}` in this field, and the gateway replaces it there and nowhere else |
 | `per_minute`, `per_day` | Operations; `per_day` is required for everything except `GET` and `HEAD` |
 | `day_total` | `["amount=100000"]`: the sum of a field per UTC day |
 
@@ -470,6 +470,60 @@ connection for a sign of a break-in.
 
 The log has the operation, the code and the reason for a refusal, without field
 values or the query string.
+
+### WebSocket
+
+One rule opens the connection, others say what may be sent in it:
+
+```toml
+[app.bot]
+listen = 7001
+channels = ["events"]
+
+[channel.events]
+to = "https://events.example.com"
+overflow = "refuse"
+
+[allow.open]
+channel = "events"
+request = "GET /"
+body = "websocket"
+fields = ["?v"]
+
+[allow.login]
+channel = "events"
+request = "SEND /"
+body = "json"
+fields = ["op", "d.token"]
+values = ["op=2", "d.token={bot_token}"]
+per_day = 500
+
+[allow.heartbeat]
+channel = "events"
+request = "SEND /"
+body = "json"
+fields = ["op", "d"]
+values = ["op=1"]
+per_minute = 10
+```
+
+The application opens `ws://127.0.0.1:7001/events/?v=1`.
+
+- `SEND /PATH` describes a message of the application in connections with that
+  path. The first rule whose `values` match the message applies to it, and then
+  everything else in the message must fit the rule. `per_minute` or `per_day` is
+  required; prefer `per_minute` for frequent messages, because `per_day` is
+  written to the volume for each of them.
+- With `body = "raw"` any message is allowed, binary ones too.
+- A message that is not allowed, a used-up limit or the key in a message of the
+  provider closes the connection with the code 1008 and the reason.
+- Messages of the provider are not limited by rules, except for the size: 4 MiB,
+  and 256 KiB for those of the application.
+- The gateway answers pings itself and pings a silent provider; after 2 minutes
+  of silence it closes the connection. Messages are not compressed.
+- A connection lives up to 24 hours and does not survive a restart of the
+  gateway: the application must be able to connect again. It counts as one of
+  the 32 connections of the program.
 
 ## Failures
 
