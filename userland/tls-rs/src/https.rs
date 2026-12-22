@@ -339,6 +339,11 @@ impl Http {
                 "Content-Type: {kind}\r\nContent-Length: {}\r\n",
                 b.len()
             ));
+        } else if matches!(method, "POST" | "PUT" | "PATCH")
+            && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+        {
+            // Без длины часть серверов отвечает 411 (RFC 9110, 8.6).
+            req.push_str("Content-Length: 0\r\n");
         }
         req.push_str("\r\n");
         let mut out = req.into_bytes();
@@ -1288,6 +1293,30 @@ mod tests {
             "{error}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_post_without_a_body_says_so() {
+        for (method, wants) in [("POST", true), ("PUT", true), ("PATCH", true), ("GET", false), ("DELETE", false)] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+                String::from_utf8(head).unwrap()
+            });
+            let http = Http::new("fixture", rustls::RootCertStore::empty()).unwrap();
+            assert_eq!(http.request(method, &url, &[], None).unwrap().status, 204);
+            let head = server.join().unwrap();
+            assert_eq!(head.contains("\r\nContent-Length: 0\r\n"), wants, "{method}: {head}");
+        }
     }
 
     #[test]
