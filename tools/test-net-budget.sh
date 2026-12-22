@@ -8,6 +8,9 @@
 #     приёмник на хосте видит вместе не больше предела, соединения не рвутся;
 #   - response_kib_s: большой ответ идёт со скоростью предела и целиком;
 #   - p99 ответов соседней программы под этим потоком близко к одиночному;
+#   - kernel_heap_kib: фоновая программа без порта открывает и держит
+#     соединения до своего предела кучи ядра (2 МиБ), причина отказа — в логе;
+#     остальные проверки идут рядом с ней;
 #   - перезапуск программы счёт соединений в минуту не пополняет.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -55,6 +58,15 @@ latency() { # p99 из 200 запросов, мс
     done | sort -n | awk '{ t[NR] = $1 } END { if (NR != 200) exit 1; printf "%d\n", t[198] * 1000 }'
 }
 alone=$(latency) || fail "соседка не ответила"
+
+for ((i = 0; i < 60; i++)); do
+    grep -aq "worker: open" "$log" && break
+    sleep 1
+done
+read -r ok no <<<"$(grep -ao 'worker: open [0-9]* refused [0-9]*' "$log" | head -1 | awk '{ print $3, $5 }')"
+((ok >= 8 && ok <= 21 && ok + no == 40)) || fail "куча фоновой программы: открыто $ok, отказано $no"
+grep -aq "worker: connect refused: kernel_heap_kib is used up" "$log" || fail "нет причины отказа в логе"
+echo "ok   kernel_heap_kib: фоновая программа держит $ok соединений из 40, причина отказа — в логе"
 
 read -r ok no <<<"$(get "$hog/hold?n=20")"
 [[ $ok == 5 && $no == 15 ]] || fail "outbound_conns: открыто $ok, отказано $no"
@@ -115,5 +127,7 @@ echo "ok   outbound_kib_s: $rate КиБ/с от двух экземпляров 
 ((loaded <= alone * 3 + 50)) || fail "p99 соседки: одна — $alone мс, под потоком — $loaded мс"
 echo "ok   соседка: p99 $alone мс одна, $loaded мс под потоком"
 console ps | grep '^net hog'
+grep -aq "worker: still open $(grep -ao 'worker: open [0-9]*' "$log" | head -1 | awk '{ print $3 }')$" <(tr -d '\r' <"$log") ||
+    fail "фоновая программа потеряла соединения: $(grep -a 'worker: still' "$log" | tail -1)"
 grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
 true

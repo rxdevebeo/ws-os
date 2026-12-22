@@ -22,6 +22,14 @@ response_kib_s = 512
 outbound_conns = 5
 outbound_conns_min = 30
 
+# Фоновая: порта нет, и куча ядра у неё по умолчанию меньше.
+[program.worker]
+command = ["/bin/bun", "/app/net-worker.js"]
+profile = "bun"
+code = ["/app/net-worker.js"]
+outbound = ["10.0.2.2:SINK_TCP"]
+env = ["SINK_HOST=10.0.2.2", "SINK_TCP=SINK_TCP"]
+
 # Вместо общей базы: 8 мест на всех.
 [program.base]
 command = ["/bin/bun", "/app/net-base.js"]

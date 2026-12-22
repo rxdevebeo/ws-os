@@ -1698,7 +1698,10 @@ fn rights_diff_reports_port_seal_and_resource_changes() {
     let with_seal = format!("{with_port}seal = true\n");
     assert_eq!(
         old.rights_diff(&Manifest::parse(&with_port).unwrap()),
-        ["~ port app: None -> Some(3000)"]
+        [
+            "~ port app: None -> Some(3000)",
+            "+ kernel_heap_kib app: 2048 -> 8192"
+        ]
     );
     for (change, expected) in [
         ("allow = [\"192.0.2.0/24\"]", "~ allow app"),
@@ -1824,8 +1827,15 @@ fn rights_diff_reports_all_program_flags_and_port_rights() {
             .rights_diff(&Manifest::parse(new).unwrap())
     };
 
-    assert_eq!(diff(app, &tls), ["+ tls app"]);
-    assert_eq!(diff(&tls, app), ["- tls app"]);
+    // С портом или TLS больше и куча ядра по умолчанию.
+    assert_eq!(
+        diff(app, &tls),
+        ["+ tls app", "+ kernel_heap_kib app: 2048 -> 8192"]
+    );
+    assert_eq!(
+        diff(&tls, app),
+        ["- tls app", "- kernel_heap_kib app: 8192 -> 2048"]
+    );
     assert_eq!(diff(app, &shadow), ["+ control app"]);
     assert_eq!(diff(&shadow, &active), ["~ control app"]);
     assert_eq!(diff(&active, app), ["- control app"]);
@@ -1835,8 +1845,20 @@ fn rights_diff_reports_all_program_flags_and_port_rights() {
     assert_eq!(diff(&kept, &sealed), ["- seal_keep app: chdir"]);
     assert_eq!(diff(app, &notify), ["+ notify app: reads the whole log"]);
     assert_eq!(diff(&notify, app), ["- notify app: reads the whole log"]);
-    assert_eq!(diff(&port, app), ["~ port app: Some(3000) -> None"]);
-    assert_eq!(diff(app, &port), ["~ port app: None -> Some(3000)"]);
+    assert_eq!(
+        diff(&port, app),
+        [
+            "~ port app: Some(3000) -> None",
+            "- kernel_heap_kib app: 8192 -> 2048"
+        ]
+    );
+    assert_eq!(
+        diff(app, &port),
+        [
+            "~ port app: None -> Some(3000)",
+            "+ kernel_heap_kib app: 2048 -> 8192"
+        ]
+    );
     assert_eq!(
         diff(&port, &listen),
         ["~ stop_first app: false -> true", "+ listen app: 3200"]
@@ -2598,6 +2620,30 @@ fn memory_plan_shares_the_rest() {
         Manifest::parse("[program.a]\nprofile = \"go\"\ncommand = [\"/a\"]\nmemory_mib = 256")
             .unwrap();
     assert_eq!(one.memory_plan(100).fair_mib(1), None);
+}
+
+#[test]
+fn background_programs_and_jobs_get_a_smaller_kernel_heap() {
+    let heap = |keys: &str| {
+        let m = Manifest::parse(&format!(
+            "[program.app]\nprofile = \"go\"\ncommand = [\"/a\"]\n{keys}"
+        ))
+        .unwrap();
+        m.programs[0].process.budget.kernel_heap_kib
+    };
+    assert_eq!(heap(""), 2048);
+    assert_eq!(heap("port = 3000\n"), 8192);
+    assert_eq!(heap("listen = [\"3306\"]\n"), 8192);
+    assert_eq!(heap("tls = true\n"), 8192);
+    assert_eq!(heap("kernel_heap_kib = 8192\n"), 8192);
+    assert_eq!(heap("port = 3000\nkernel_heap_kib = 512\n"), 512);
+    let m = Manifest::parse(
+        "[job.a]\nprofile = \"go\"\ncommand = [\"/a\"]\nconsole = true\n\
+         [job.b]\nprofile = \"go\"\ncommand = [\"/a\"]\nconsole = true\nkernel_heap_kib = 4096\n",
+    )
+    .unwrap();
+    let jobs: Vec<u32> = m.jobs.iter().map(|j| j.process.budget.kernel_heap_kib).collect();
+    assert_eq!(jobs, [2048, 4096]);
 }
 
 /// Бюджет сети: ключи, границы и знак в сравнении прав (без ключа — без

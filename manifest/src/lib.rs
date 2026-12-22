@@ -81,7 +81,9 @@
 //! secrets = ["db_password"]        # секреты: /run/secrets/db_password (vault.rs)
 //! secret_env = ["DB_PASSWORD=db_password"]  # и переменная окружения
 //! memory_mib = 1024                 # страницы памяти процесса
-//! kernel_heap_kib = 8192            # куча ядра на процесс (буферы сокетов и пр.)
+//! kernel_heap_kib = 8192            # куча ядра на процесс (буферы сокетов и пр.);
+//!                                   # по умолчанию 8192, а программе без
+//!                                   # port, tls и listen и заданию — 2048
 //! threads = 64
 //! fds = 1024
 //! cpu_percent = 150                 # процессор на программу (100 — одно
@@ -381,7 +383,9 @@ pub struct Budget {
     /// Страницы памяти процесса, МиБ (0 — доля свободной памяти машины:
     /// [`Manifest::memory_plan`]).
     pub memory_mib: u32,
-    /// Куча ядра на процесс, КиБ.
+    /// Куча ядра на процесс, КиБ. Без ключа — [`Budget::DEFAULT`], а
+    /// программе, которая никого не слушает, и заданию —
+    /// [`BACKGROUND_HEAP_KIB`].
     pub kernel_heap_kib: u32,
     pub threads: u32,
     pub fds: u32,
@@ -421,6 +425,12 @@ pub struct Budget {
     /// предела.
     pub outbound_conns_min: u32,
 }
+
+/// Куча ядра фоновой программы (без `port`, `tls` и `listen`) и задания, КиБ:
+/// потоки рантайма и около полутора десятков соединений к базе или брокеру.
+/// Они делят половину кучи программ, и с общим умолчанием одна забирала бы
+/// у остальных фоновых всё.
+pub const BACKGROUND_HEAP_KIB: u32 = 2048;
 
 /// Наибольший `cpu_percent`: 16 ядер.
 pub const MAX_CPU_PERCENT: u32 = 1600;
@@ -463,6 +473,17 @@ impl Manifest {
 }
 
 impl Budget {
+    /// Умолчание кучи ядра, если ключа не было.
+    fn settle_heap(&mut self, background: bool) {
+        if self.kernel_heap_kib == 0 {
+            self.kernel_heap_kib = if background {
+                BACKGROUND_HEAP_KIB
+            } else {
+                Self::DEFAULT.kernel_heap_kib
+            };
+        }
+    }
+
     pub const DEFAULT: Self = Self {
         memory_mib: 0,
         kernel_heap_kib: 8192,
@@ -1661,7 +1682,7 @@ impl Manifest {
                     if m.programs.len() >= MAX_PROGRAMS {
                         return Err(err(section.line, "more than 16 programs"));
                     }
-                    let process = process(&section.name, &mut keys, section.line)?;
+                    let mut process = process(&section.name, &mut keys, section.line)?;
                     let port_v = match keys.int("port")? {
                         Some((v, line)) => Some(port(v).ok_or(err(line, "port: 1..65535"))?),
                         None => None,
@@ -1821,6 +1842,8 @@ impl Manifest {
                         "ready",
                         "ready: \"/path\" (up to 128 characters) at a program with a port",
                     )?;
+                    let background = port_v.is_none() && !tls && listen.is_empty();
+                    process.budget.settle_heap(background);
                     m.programs.push(Program {
                         process,
                         port: port_v,
@@ -1844,7 +1867,8 @@ impl Manifest {
                     if m.jobs.len() >= MAX_JOBS {
                         return Err(err(section.line, "more than 16 jobs"));
                     }
-                    let process = process(&section.name, &mut keys, section.line)?;
+                    let mut process = process(&section.name, &mut keys, section.line)?;
+                    process.budget.settle_heap(true);
                     let before = keys.string("before")?;
                     let console = keys.bool("console")?.unwrap_or(false);
                     let exclusive = match keys.string("mode")? {
@@ -2195,7 +2219,11 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         }
         env.push(alloc::format!("TZ={tz}"));
     }
-    let mut budget = Budget::DEFAULT;
+    // Куча ядра без ключа — 0 до `settle_heap`: умолчание зависит от портов.
+    let mut budget = Budget {
+        kernel_heap_kib: 0,
+        ..Budget::DEFAULT
+    };
     if let Some((v, l)) = keys.int("memory_mib")? {
         budget.memory_mib = u32::try_from(v)
             .ok()

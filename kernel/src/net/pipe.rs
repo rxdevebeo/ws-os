@@ -747,7 +747,7 @@ pub fn has_room(port: u16, generation: u32) -> bool {
     };
     let reserve = (8 * CONN_HEAP).min(x.budget.limit() / 4);
     x.budget
-        .fits((x.queue.len() as u64 + 1) * CONN_HEAP + reserve)
+        .fits_conn((x.queue.len() as u64 + 1) * CONN_HEAP + reserve)
 }
 
 /// Порт закрыт: соединения в очереди сбрасываются.

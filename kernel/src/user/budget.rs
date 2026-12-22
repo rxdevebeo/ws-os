@@ -19,6 +19,16 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// `listen` на 32 сокета — 3 МиБ).
 pub const PROC_HEAP_LIMIT: u64 = 8 * 1024 * 1024;
 
+/// Соединения не занимают последнее: отказ в соединении программа
+/// переживает, а без потока или подписки epoll среда выполнения завершается
+/// (`abort()` у Bun, когда пул соединений забрал весь предел). Столько — на
+/// восемь потоков, но не больше восьмой части предела.
+const CONN_SPARE: u64 = 256 * 1024;
+
+fn spare(limit: u64) -> u64 {
+    (limit / 8).min(CONN_SPARE)
+}
+
 pub struct HeapBudget {
     used: AtomicU64,
     peak: AtomicU64,
@@ -26,6 +36,8 @@ pub struct HeapBudget {
     /// Процесс не обслуживает входную точку (задание, программа без порта):
     /// учитывается и в общей доле таких [`background_limit`].
     background: bool,
+    /// Отказов `connect` из-за кучи ([`HeapBudget::connect_refused`]).
+    refused: AtomicU64,
 }
 
 /// Куча, записанная на процессы без порта, байт.
@@ -46,17 +58,53 @@ impl HeapBudget {
             peak: AtomicU64::new(0),
             limit: limit.min(PROC_HEAP_LIMIT * 8),
             background,
+            refused: AtomicU64::new(0),
         })
+    }
+
+    /// `connect` не получил буферов: программа видит `ENOBUFS`, неотличимый
+    /// от отказа сети, поэтому причина — в лог (первые четыре раза и на
+    /// степенях двойки, как у пределов соединений). `bytes` — сколько просили.
+    pub fn connect_refused(&self, name: &str, bytes: u64) {
+        let n = self.refused.fetch_add(1, Ordering::Relaxed);
+        if n >= 4 && !n.is_power_of_two() {
+            return;
+        }
+        let why = self.shortage(bytes);
+        log!("user", "{name}: connect refused: {why} is used up");
+    }
+
+    /// Какой из пределов не пускает ещё `bytes`.
+    fn shortage(&self, bytes: u64) -> &'static str {
+        let within = |used: &AtomicU64, limit: u64| {
+            used.load(Ordering::Relaxed).saturating_add(bytes) <= limit - spare(limit)
+        };
+        if !within(&self.used, self.limit) {
+            "kernel_heap_kib"
+        } else if self.background && !within(&BACKGROUND_USED, background_limit()) {
+            "the kernel heap share of programs without a port"
+        } else {
+            "the kernel heap of this machine"
+        }
     }
 
     /// Записывает `bytes` на процесс, если не превышен ни его предел, ни
     /// запас кучи ядра. `None` — отказ (вызов отвечает ENOBUFS/ENOMEM/EAGAIN).
     pub fn charge(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
+        self.charge_within(bytes, |limit| limit)
+    }
+
+    /// То же для буферов соединения: запас [`CONN_SPARE`] остаётся потокам.
+    pub fn charge_conn(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
+        self.charge_within(bytes, |limit| limit - spare(limit))
+    }
+
+    fn charge_within(self: &Arc<Self>, bytes: u64, most: fn(u64) -> u64) -> Option<Charge> {
         if !crate::memory::heap_allows(bytes) {
             return None;
         }
         if self.background {
-            let limit = background_limit();
+            let limit = most(background_limit());
             BACKGROUND_USED
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
                     u.checked_add(bytes).filter(|&n| n <= limit)
@@ -66,7 +114,7 @@ impl HeapBudget {
         if self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
-                u.checked_add(bytes).filter(|&n| n <= self.limit)
+                u.checked_add(bytes).filter(|&n| n <= most(self.limit))
             })
             .is_err()
         {
@@ -83,20 +131,21 @@ impl HeapBudget {
         })
     }
 
-    /// Поместились бы `bytes` (без записи): так слушающий сокет решает,
-    /// сообщать ли готовность к `accept`.
-    pub fn fits(&self, bytes: u64) -> bool {
+    /// Поместились бы соединения на `bytes` (без записи): так слушающий сокет
+    /// решает, сообщать ли готовность к `accept`.
+    pub fn fits_conn(&self, bytes: u64) -> bool {
+        let most = |limit: u64| limit - spare(limit);
         crate::memory::heap_allows(bytes)
             && (!self.background
                 || BACKGROUND_USED
                     .load(Ordering::Relaxed)
                     .saturating_add(bytes)
-                    <= background_limit())
+                    <= most(background_limit()))
             && self
                 .used
                 .load(Ordering::Relaxed)
                 .checked_add(bytes)
-                .is_some_and(|n| n <= self.limit)
+                .is_some_and(|n| n <= most(self.limit))
     }
 
     /// Предел, байт.
@@ -159,13 +208,14 @@ mod tests {
         let b = HeapBudget::new(1000, false);
         assert_eq!(b.limit(), 1000);
         assert_eq!(b.usage(), (0, 0));
-        assert!(b.fits(1000));
-        assert!(!b.fits(1001));
+        assert!(b.fits_conn(875));
+        assert!(!b.fits_conn(876));
         let c1 = b.charge(300).unwrap();
         let c2 = b.charge(300).unwrap();
         assert_eq!(b.usage(), (600, 600));
-        assert!(b.fits(400));
-        assert!(!b.fits(401));
+        // Соединениям — без запаса в восьмую часть предела.
+        assert!(b.fits_conn(275));
+        assert!(!b.fits_conn(276));
         assert!(b.charge(401).is_none());
         assert_eq!(b.usage(), (600, 600));
         let c3 = b.charge(400).unwrap();
@@ -202,18 +252,63 @@ mod tests {
         let _guard = setup();
         crate::memory::set_heap(1024, 0, false);
         let b = HeapBudget::new(1024, false);
-        assert!(!b.fits(1));
+        assert!(!b.fits_conn(1));
         assert!(b.charge(1).is_none());
         assert_eq!(b.usage(), (0, 0));
         crate::memory::set_heap(1024, 0, true);
-        assert!(b.fits(1024));
-        assert!(!b.fits(1025));
+        assert!(b.fits_conn(896));
+        assert!(!b.fits_conn(897));
         assert!(b.charge(1025).is_none());
         let c = b.charge(1024).unwrap();
-        assert!(!b.fits(1));
+        assert!(!b.fits_conn(1));
         assert!(b.charge(1).is_none());
         drop(c);
-        assert!(b.fits(1024));
+        assert!(b.fits_conn(896));
+    }
+
+    /// Пул соединений забрал всё, что мог, — поток всё равно создаётся.
+    #[test]
+    fn connections_leave_room_for_threads() {
+        let _guard = setup();
+        crate::memory::set_heap(1 << 30, 0, true);
+        let (conn, thread) = (96 * 1024, 32 * 1024);
+        for kib in [2048, 8192] {
+            let b = HeapBudget::new(kib * 1024, true);
+            let mut held = Vec::new();
+            while let Some(c) = b.charge_conn(conn) {
+                held.push(c);
+            }
+            assert!(!b.fits_conn(conn));
+            assert_eq!(b.shortage(conn), "kernel_heap_kib");
+            for _ in 0..8 {
+                held.push(b.charge(thread).expect("no room for a thread"));
+            }
+        }
+        // Соединения одной фоновой не отнимают последнего и у соседних.
+        crate::memory::set_heap(1 << 22, 0, true);
+        let b = HeapBudget::new(u64::MAX, true);
+        let mut held = Vec::new();
+        while let Some(c) = b.charge_conn(conn) {
+            held.push(c);
+        }
+        assert!(HeapBudget::new(1 << 20, true).charge(thread).is_some());
+    }
+
+    #[test]
+    fn a_refused_connect_names_the_limit() {
+        let _guard = setup();
+        crate::memory::set_heap(4096, 0, true);
+        let own = HeapBudget::new(1000, true);
+        assert_eq!(own.shortage(1001), "kernel_heap_kib");
+        let one = HeapBudget::new(u64::MAX, true);
+        let other = HeapBudget::new(u64::MAX, true);
+        let _held = one.charge(2000).unwrap();
+        assert_eq!(
+            other.shortage(100),
+            "the kernel heap share of programs without a port"
+        );
+        let served = HeapBudget::new(u64::MAX, false);
+        assert_eq!(served.shortage(100), "the kernel heap of this machine");
     }
 
     #[test]
@@ -235,8 +330,8 @@ mod tests {
         assert_eq!(BACKGROUND_USED.load(Ordering::Relaxed), 1500);
         assert!(b2.charge(600).is_none());
         assert_eq!(BACKGROUND_USED.load(Ordering::Relaxed), 1500);
-        assert!(b2.fits(548));
-        assert!(!b2.fits(549));
+        assert!(b2.fits_conn(292));
+        assert!(!b2.fits_conn(293));
         let c2 = b2.charge(500).unwrap();
         assert_eq!(BACKGROUND_USED.load(Ordering::Relaxed), 2000);
         assert!(b2.charge(49).is_none());

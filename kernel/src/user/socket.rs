@@ -853,7 +853,7 @@ impl Socket {
         };
         // Закрытые сокеты ещё до CLOSE_TIMEOUT_US держат буферы в наборе
         // smoltcp, поэтому предел — свободная куча, а не число дескрипторов.
-        let Some(heap) = budget.charge((RX_BUFFER + TX_BUFFER) as u64) else {
+        let Some(heap) = budget.charge_conn(CONN_HEAP) else {
             return -ENOBUFS;
         };
         let (Some(rx), Some(tx)) = (buffer(RX_BUFFER), buffer(TX_BUFFER)) else {
@@ -924,7 +924,7 @@ impl Socket {
         if !matches!(*state, State::Fresh) || !pipe::terminator_listening(port) {
             return None;
         }
-        let Some(heap) = budget.charge(CONN_HEAP) else {
+        let Some(heap) = budget.charge_conn(CONN_HEAP) else {
             return Some(-ENOBUFS);
         };
         let Some(end) = pipe::connect_terminator(port) else {
@@ -999,7 +999,7 @@ impl Socket {
             self.proxy.0.bump();
             return Err(-EAGAIN);
         }
-        let heap = budget.charge(CONN_HEAP).ok_or(-EAGAIN)?;
+        let heap = budget.charge_conn(CONN_HEAP).ok_or(-EAGAIN)?;
         if local && let Some(end) = pipe::accept(port, generation) {
             let conn = Self::with_state(self.family, State::Pipe { end }, Some(heap));
             *conn.meter.lock() = Meter::Response(net.clone());
@@ -1025,7 +1025,7 @@ impl Socket {
     fn can_accept(&self) -> bool {
         match &*self.heap.lock() {
             Some(charge) => {
-                charge.budget().fits(CONN_HEAP) && crate::memory::heap_allows(2 * CONN_HEAP)
+                charge.budget().fits_conn(CONN_HEAP) && crate::memory::heap_allows(2 * CONN_HEAP)
             }
             None => crate::memory::heap_allows(2 * CONN_HEAP),
         }
@@ -2224,8 +2224,8 @@ fn put_pair(t: &mut Thread, sv: u64, a: i64, b: i64) -> i64 {
 /// Пара сокетов программы на одном `net::pipe` (этап 12): чтение, запись,
 /// `shutdown`, epoll — как у соединения входной точки.
 fn pair_sockets(t: &Thread) -> Result<(Socket, Socket), i64> {
-    let ha = t.proc.heap.charge(CONN_HEAP).ok_or(-ENOBUFS)?;
-    let hb = t.proc.heap.charge(CONN_HEAP).ok_or(-ENOBUFS)?;
+    let ha = t.proc.heap.charge_conn(CONN_HEAP).ok_or(-ENOBUFS)?;
+    let hb = t.proc.heap.charge_conn(CONN_HEAP).ok_or(-ENOBUFS)?;
     let (a, b) = pipe::pair(PAIR_CAP);
     Ok((
         Socket::with_state(AF_UNIX, State::Pipe { end: a }, Some(ha)),
@@ -2414,6 +2414,9 @@ pub fn connect(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
                     return r;
                 }
                 let r = s.connect((ip, port), &t.proc.heap, &t.proc.net);
+                if r == -ENOBUFS {
+                    t.proc.heap.connect_refused(&t.proc.policy.name, CONN_HEAP);
+                }
                 // Терминатор TLS к входной точке этой машины: только таким
                 // соединениям она верит строку PROXY (аудит, находка 3).
                 if r == -EINPROGRESS
