@@ -123,7 +123,7 @@ esac
 max_len=2048
 [[ $target == h2 || $target == ssh || $target == files || $target == elf || $target == tar ]] && max_len=8192
 cd "$dir"
-if [[ $target == ssh* && ! -d fuzz/corpus/$target ]]; then
+if [[ ($target == ssh || $target == ssh-packet) && ! -d fuzz/corpus/$target ]]; then
     mkdir -p fuzz/corpus/ssh fuzz/corpus/ssh-packet
     python3 fuzz/seed.py fuzz/corpus
 fi

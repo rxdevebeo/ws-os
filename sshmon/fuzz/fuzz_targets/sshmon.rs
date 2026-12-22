@@ -66,7 +66,13 @@ impl Keys for TestKeys {
         self.allow
     }
 
-    fn verify(&self, _key: &[u8; 32], _data: &[u8], _signature: &[u8; 64]) -> bool {
+    fn verify(
+        &self,
+        _key: &[u8; 32],
+        _data: &[u8],
+        _signature: &[u8; 64],
+        _stamp: Option<&[u8; 5]>,
+    ) -> bool {
         self.verify
     }
 }
@@ -107,11 +113,17 @@ fuzz_target!(|data: &[u8]| {
     let key: [u8; 32] = r.array();
     let user_len = usize::from(r.u8()) % (MAX_USER + 8);
     let user = r.take(user_len);
-    match SignedData::new(&session, user, &key) {
+    let hardware = r.u8() & 1 != 0;
+    match SignedData::new(&session, user, &key, hardware) {
         Some(signed) => {
             assert!(user.len() <= MAX_USER);
             assert_eq!(&signed.bytes()[4..36], &session);
             assert!(signed.bytes().len() >= 143 + user.len());
+            // Аппаратному ключу — своё имя и приложение: данные длиннее.
+            assert_eq!(
+                signed.bytes().len(),
+                143 + user.len() + if hardware { 38 } else { 0 }
+            );
         }
         None => assert!(user.len() > MAX_USER),
     }
@@ -130,6 +142,8 @@ fuzz_target!(|data: &[u8]| {
         let h: [u8; 32] = r.array();
         let k: [u8; 32] = r.array();
         let signature: [u8; 64] = r.array();
+        let stamp: [u8; 5] = r.array();
+        let stamp = (r.u8() & 1 != 0).then_some(&stamp);
         let user_len = usize::from(r.u8()) % (MAX_USER + 8);
         let user = r.take(user_len);
         let command_len = usize::from(r.u8()) % (MAX_COMMAND + 8);
@@ -142,6 +156,7 @@ fuzz_target!(|data: &[u8]| {
             3 => Request::Login {
                 key: &k,
                 signature: &signature,
+                stamp,
                 user,
             },
             4 => Request::Refused,

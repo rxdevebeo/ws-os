@@ -16,11 +16,13 @@
 #      --strict): 10 сценариев, пропуск считается ошибкой; нужны Bun
 #      (tools/fetch-musl.sh), tcpdump и пространства имён пользователя;
 #   6. фаззинг-смоук: 29 целей tools/fuzz.sh и syscalls в QEMU по
-#      FUZZ_SECONDS (по умолчанию 30 с); нужен cargo-fuzz.
+#      FUZZ_SECONDS (по умолчанию 30 с); нужен cargo-fuzz. Крейты фаззеров
+#      (*/fuzz, vendor/*/fuzz) собираются всегда, и с SKIP_FUZZ=1: иначе
+#      фаззер отстаёт от поменявшегося кода и это видно только в CI.
 # Длительные сценарии (ночной фаззинг, нагрузка, TLS, том) — отдельно:
 # tools/test-*.sh по изменяемой области.
 #   SKIP_QEMU=1  без шагов 4–5 и syscalls
-#   SKIP_FUZZ=1  без шага 6
+#   SKIP_FUZZ=1  без запуска фаззеров (сборка их крейтов остаётся)
 #   FUZZ_SECONDS=60  длительность одной цели фаззинга
 #   REQUIRE_TLS=1  отсутствие зависимостей TLS в кэше считается ошибкой
 set -euo pipefail
@@ -58,6 +60,12 @@ locked() {
     tools/lock.sh check
 }
 
+fuzz_build() {
+    local manifest
+    for manifest in */fuzz/Cargo.toml vendor/*/fuzz/Cargo.toml; do
+        cargo check -q --bins --manifest-path "$manifest" --target-dir "$WSOS_TARGET_DIR/fuzz-check"
+    done
+}
 fuzz_smoke() {
     local target
     local -a targets=(
@@ -106,6 +114,7 @@ for profile in dev release; do
 done
 
 step "kernel driver sets (platforms, each driver off)" tools/check-drivers.sh
+step "fuzz targets compile" fuzz_build
 
 if [[ ${SKIP_QEMU:-0} != 1 ]]; then
     step "QEMU smoke" tools/test-boot.sh

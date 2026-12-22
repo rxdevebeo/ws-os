@@ -67,7 +67,11 @@ fn key(r: &mut Reader<'_>, owners: u16) -> Key {
 fuzz_target!(|data: &[u8]| {
     let out = canonical(data);
     assert_eq!(out.first(), Some(&b'/'));
-    assert!(!out.contains(&b'#'));
+    // `#…` отброшен; `#` в пути бывает только из раскрытого `%23`.
+    let escaped_hash = data
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1] == b'2' && w[2] | 0x20 == b'3');
+    assert!(escaped_hash || !out.contains(&b'#'));
     assert_eq!(canonical(b""), b"/");
 
     // `Cache-Control` и `Age` из произвольных полей.
@@ -135,6 +139,9 @@ fuzz_target!(|data: &[u8]| {
                         age_s: u32::from(r.u8() % 4),
                         ttl_s: 1 + u32::from(r.u8() % 8),
                         swr_s: u32::from(r.u8() % 4),
+                        sie_s: u32::from(r.u8() % 8),
+                        strict: r.u8() & 1 != 0,
+                        varies: r.u8() & 1 != 0,
                     };
                     match cache.insert(&fill, &k, id, frames, fresh, now) {
                         Insert::Stored { evicted } => {

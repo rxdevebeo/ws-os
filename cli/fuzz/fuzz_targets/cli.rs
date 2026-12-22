@@ -17,23 +17,40 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let summary = report::parse(text);
+    // Ответ `metrics` — пары «имя значение» по строке.
+    let metrics: std::collections::BTreeMap<String, String> = text
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
     let live = report::Live {
         budgets: report::parse_budgets(text),
-        volume: report::volume_fill(text),
+        volume: report::volume_fill(&metrics),
     };
     let (out, code) = report::render(&summary, Some(&live));
     assert!(code <= 1);
     assert!(!out.is_empty());
     let _ = report::render(&summary, None);
     let _ = report::parse_budgets(text);
-    let _ = report::volume_fill(text);
-
-    if let Ok(key) = openssh::parse_public(text) {
-        let line = openssh::public_line(&key, "fuzz");
-        assert_eq!(openssh::parse_public(&line), Ok(key));
-        assert!(openssh::fingerprint(&key).starts_with("SHA256:"));
+    if let Some((used, total)) = report::volume_fill(&metrics) {
+        assert_eq!(metrics["vol_used_blocks"].parse(), Ok(used));
+        assert_eq!(metrics["vol_blocks"].parse(), Ok(total));
     }
 
-    let key = [0u8; 32];
+    if let Ok(key) = openssh::parse_public(text) {
+        assert!(openssh::key_fingerprint(&key).starts_with("SHA256:"));
+        // Обычный ключ переживает `public_line`; у аппаратного другая строка.
+        if key.blob() == openssh::public_blob(&key.key) {
+            let line = openssh::public_line(&key.key, "fuzz");
+            let back = openssh::parse_public(&line).expect("public_line");
+            assert_eq!((back.key, back.blob()), (key.key, key.blob()));
+            assert_eq!(
+                openssh::fingerprint(&key.key),
+                openssh::key_fingerprint(&key)
+            );
+        }
+    }
+
+    let key = wsos_manifest::keys::Key::admin([0u8; 32], "fuzz");
     let _ = openssh::verify(text, &key, "wsos-release", data);
 });
