@@ -150,6 +150,22 @@ const NO_ASK: usize = 4096;
 /// То же для чтения из TCP: буфер терминатора TLS.
 const READ_NO_ASK: usize = 16 * 1024;
 
+/// `WSOS_ARM_DELAY_US=N` при сборке — пауза до и после взвода: другое ядро
+/// успевает изменить сокет между шагами просмотра (`tools/test-tls.sh`).
+const ARM_DELAY_US: Option<u64> = match option_env!("WSOS_ARM_DELAY_US") {
+    Some(s) => Some(crate::smp::parse_u64(s)),
+    None => None,
+};
+
+fn arm_delay() {
+    if let Some(us) = ARM_DELAY_US {
+        let from = crate::time::uptime_us();
+        while crate::time::uptime_us() - from < us {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 struct Proxy(Waiters);
 
 impl Wake for Proxy {
@@ -1815,14 +1831,20 @@ impl Socket {
         }
     }
 
-    /// Поколение прочитано после взвода и до готовности. У TCP всё это — одной
-    /// блокировкой сети: её почти всё время держит опрос на CPU 0.
+    /// Поколение прочитано до взвода, а готовность — после. Наоборот нельзя:
+    /// изменение на другом ядре между ними израсходовало бы взвод, а поколение
+    /// запомнилось бы уже новое — сокет считался бы взведённым, и о следующем
+    /// изменении никто бы не узнал. Так лишним бывает только просмотр. У TCP
+    /// взвод и поколение — под одной блокировкой сети: её почти всё время
+    /// держит опрос на CPU 0.
     fn transport_readiness(&self, arm: bool) -> (u64, u32) {
+        let mut generation = self.generation();
         let tcp = matches!(*self.state.lock(), State::Connected { .. });
         if arm && !tcp {
+            arm_delay();
             self.arm();
+            arm_delay();
         }
-        let mut generation = self.generation();
         let r = match *self.state.lock() {
             State::Listening {
                 port, generation, ..

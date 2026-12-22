@@ -7,6 +7,7 @@
 #     адрес клиента, а не терминатора);
 #   - у приложения в окружении нет TLS_CERT и TLS_KEY;
 #   - тело 1 МиБ туда и обратно (SHA-256);
+#   - соединения keep-alive с ответами 64 КиБ не встают;
 #   - WebSocket: 101, приветствие программы и эхо через терминатор;
 #   - бюджет рукопожатий: молчащие соединения (TCP без ClientHello) сверх
 #     предела на адрес закрываются сразу, остальные — через HANDSHAKE_S (10 с),
@@ -42,6 +43,8 @@ export WSOS_SSH_DIR=$keys
 trap 'rm -rf "$secrets" "$keys" out/host out/host.pub; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
 
 export ROOTFS=$rootfs SECRETS=$secrets MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 TLS_PORT=443
+# Канал терминатора меняют с другого ядра.
+export SMP=${SMP:-4} WSOS_ARM_DELAY_US=${WSOS_ARM_DELAY_US:-20}
 WSOS_INIT="/bin/bun /app/load.js" WSOS_TLS_INIT=/bin/wsos-tls start_server tls
 trap 'rm -rf "$secrets" "$keys" out/host out/host.pub; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
 tls_port=$((HOST_PORT + 3))
@@ -73,6 +76,38 @@ got=$("${https[@]}" --data-binary @out/test-tls.body -H "Content-Type: applicati
 rm -f out/test-tls.body
 [[ $got == "1048576 $want" ]] || fail "тело 1 МиБ через TLS: «$got»"
 echo "ok   тело 1 МиБ через TLS, SHA-256 совпадает"
+
+# Соединения keep-alive не встают: входная точка и терминатор на разных ядрах
+# меняют канал, пока его просматривает epoll (WSOS_ARM_DELAY_US расширяет
+# окно), и ни одно пробуждение не теряется.
+python3 -I - "$tls_port" "$secrets/tls/cert.pem" <<'EOF' || fail "соединение HTTPS встало"
+import concurrent.futures, socket, ssl, sys, time
+port, ca = int(sys.argv[1]), sys.argv[2]
+ctx = ssl.create_default_context(cafile=ca)
+end = time.monotonic() + 12
+
+def load(kb):
+    done = 0
+    raw = socket.create_connection(("127.0.0.1", port), timeout=8)
+    with ctx.wrap_socket(raw, server_hostname="wsos.test") as s:
+        f = s.makefile("rb")
+        while time.monotonic() < end:
+            s.sendall(f"GET /asset/{kb} HTTP/1.1\r\nHost: wsos.test\r\n\r\n".encode())
+            assert b" 200 " in f.readline()
+            size = 0
+            while (line := f.readline().strip()):
+                name, value = line.split(b":", 1)
+                if name.lower() == b"content-length":
+                    size = int(value)
+            assert size == kb * 1024 and len(f.read(size)) == size
+            done += 1
+    return done
+
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    done = list(pool.map(load, (64, 64, 64, 200)))
+print("     ответов по соединениям:", *done)
+EOF
+echo "ok   HTTPS keep-alive: ни одно соединение не встало"
 
 # WebSocket через терминатор: 101, приветствие программы и эхо (туннель
 # входной точки с каналом терминатора — `pipe::tunnel_pipes`).
