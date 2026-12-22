@@ -415,7 +415,32 @@ def ls(_):
     return "\n".join(f"{e.name} {e.stat().st_size}" for e in sorted(os.scandir(ROOT), key=lambda e: e.name))
 
 
-ROUTES = {"/rules": rules, "/model": model, "/big": big, "/torn": torn, "/sqlite": lite,
+def shared(q):
+    """Файлы для reader.py: положить (op=make) или проверить и убрать."""
+    d = f"{ROOT}/shared"
+    if q["op"] == "make":
+        os.mkdir(d)
+        write(f"{d}/a", b"hello")
+        db = sqlite3.connect(f"{d}/ten.db")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE t (a)")
+        db.executemany("INSERT INTO t VALUES (?)", [(i,) for i in range(10)])
+        db.commit()
+        db.close()
+        return "ok"
+    expect("files", sorted(os.listdir(d)), ["a", "ten.db"])
+    expect("content", read(f"{d}/a"), b"hello")
+    # Блокировка владельца не ждёт читателя.
+    with open(f"{d}/a", "r+b") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for name in os.listdir(d):
+        os.unlink(f"{d}/{name}")
+    os.rmdir(d)
+    return "ok"
+
+
+ROUTES = {"/shared": shared, "/rules": rules, "/model": model, "/big": big, "/torn": torn, "/sqlite": lite,
           "/rollback": rollback, "/fill": fill, "/unlinked": unlinked, "/ls": ls, "/ready": lambda _: "ok"}
 
 

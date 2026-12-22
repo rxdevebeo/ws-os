@@ -5,6 +5,7 @@
 //   GET /burst?from=N  вставки N, N+1, ... без конца (до сброса машины); в лог
 //                      каждые 50 — номер последней подтверждённой
 //   GET /count         число строк и наибольший k; ?from=A&to=B — строк с k в [A, B]
+//   GET /plain         база plain.db без WAL с 10 строками, закрыта
 //   GET /delete?from=A&to=B  удалить строки с k в [A, B]
 //   GET /check         PRAGMA integrity_check
 //   GET /bench?n=N     N транзакций по строке: мс на транзакцию
@@ -127,6 +128,13 @@ Bun.serve({
           }
           const r = open().query("SELECT count(*) AS n, max(k) AS m FROM t").get();
           return new Response(`${r.n} ${r.m}\n`);
+        }
+        case "/plain": {
+          const plain = new Database(`${DIR}/plain.db`, { create: true });
+          plain.exec("CREATE TABLE t (k INTEGER PRIMARY KEY)");
+          for (let k = 0; k < 10; k++) plain.query("INSERT INTO t VALUES (?)").run(k);
+          plain.close();
+          return new Response("ok\n");
         }
         case "/delete":
           open().query("DELETE FROM t WHERE k BETWEEN ? AND ?").run(Number(q("from")), Number(q("to")));

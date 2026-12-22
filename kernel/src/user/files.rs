@@ -957,15 +957,21 @@ pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64)
             crate::breach::report(&t.proc, crate::breach::Act::Secret, name);
         }
     }
-    let place = stored::place(t, dirfd, &path, flags & O_NOFOLLOW == 0);
-    if let Some(p) = tri!(place) {
+    let follow = flags & O_NOFOLLOW == 0;
+    // `O_CREAT` на готовый файл — ещё не запись: дальше его только читают.
+    let modifies = writing || flags & (O_CREAT | O_TRUNC) != 0;
+    if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+        let reads = !writing && flags & O_TRUNC == 0 && stored::stat(&p).is_ok();
+        if modifies && !reads && t.proc.policy.data_read_only {
+            data_refused(t, &full);
+            return -EACCES;
+        }
         return stored::open(t, p, flags, cloexec);
     }
     // Запись судится по настоящему месту файла: ссылка из выпуска в `/data`
     // (`wp-content/uploads` → `/data/uploads`) пишет в `/data`. FrankenPHP
     // открывает файл по пути со ссылкой, `php -S` — по `realpath`.
-    let modifies = writing || flags & (O_CREAT | O_TRUNC) != 0;
-    let found = resolve(t, dirfd, &path, flags & O_NOFOLLOW == 0);
+    let found = resolve(t, dirfd, &path, follow);
     let (canon, node) = match found {
         Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return -fs::EEXIST,
         Ok(r) => r,
@@ -2092,6 +2098,9 @@ pub fn faccessat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
         };
     }
     if let Some(p) = tri!(stored::place(t, dirfd, &path, true)) {
+        if mode & 2 != 0 && t.proc.policy.data_read_only {
+            return -EACCES;
+        }
         return stored::access(&p, mode);
     }
     match resolve(t, dirfd, &path, true) {
@@ -2480,6 +2489,10 @@ fn write_denied(t: &Thread, path: &str) -> bool {
     if !read_only(t, path) {
         return false;
     }
+    if t.proc.policy.data_read_only && in_data(path) {
+        data_refused(t, path);
+        return true;
+    }
     let why = if t.proc.is_sealed() {
         crate::metrics::USER_SEAL_DENIED.inc();
         crate::breach::report(&t.proc, crate::breach::Act::Write, path);
@@ -2499,6 +2512,37 @@ fn write_denied(t: &Thread, path: &str) -> bool {
     true
 }
 
+/// Попытка изменить чужие данные, открытые программе на чтение
+/// (`data_read_only`): счётчик и строка в логе. Не признак взлома: базы
+/// данных пробуют открыть файл на запись и сами переходят к чтению.
+fn data_refused(t: &Thread, path: &str) {
+    crate::metrics::USER_CODE_DENIED.inc();
+    if super::denials::count(&t.proc.policy.name, super::denials::Kind::Write, None) {
+        log_quoting!(
+            "user",
+            "{}[{}]: data_read_only: write to {path} refused (EACCES)",
+            t.proc.name,
+            t.proc.pid
+        );
+    }
+}
+
+/// [`stored::place`] для вызова, который меняет хранилище: чужое, открытое
+/// на чтение, — `EACCES`.
+fn place_to_change(
+    t: &Thread,
+    dirfd: i64,
+    path: &str,
+    follow: bool,
+) -> Result<Option<stored::Place>, i64> {
+    let place = stored::place(t, dirfd, path, follow)?;
+    if place.is_some() && t.proc.policy.data_read_only {
+        data_refused(t, path);
+        return Err(-EACCES);
+    }
+    Ok(place)
+}
+
 /// Закрыт ли `path` для записи (без последствий: строки и счётчика). Профиль
 /// `unrestricted` — сборки тестов: пишет куда угодно.
 fn read_only(t: &Thread, path: &str) -> bool {
@@ -2506,7 +2550,8 @@ fn read_only(t: &Thread, path: &str) -> bool {
     if policy.is_unrestricted() || path == "/dev/null" {
         return false;
     }
-    !policy.binds.as_ref().is_some_and(|v| v.mounted(path))
+    policy.data_read_only && in_data(path)
+        || !policy.binds.as_ref().is_some_and(|v| v.mounted(path))
 }
 
 /// Путь в своей копии каталога выпуска (`writable`).
@@ -2525,6 +2570,14 @@ fn is_synthetic_area(path: &str) -> bool {
 pub fn mkdirat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
     let path = tri!(path_arg(t, path_addr));
     if let Some(p) = tri!(stored::place(t, dirfd, &path, false)) {
+        if t.proc.policy.data_read_only {
+            // Как ниже: готовый каталог — `EEXIST`.
+            if stored::stat(&p).is_ok() {
+                return -fs::EEXIST;
+            }
+            data_refused(t, &path);
+            return -EACCES;
+        }
         return stored::mkdir(&p);
     }
     let canon = tri!(new_path(t, dirfd, &path));
@@ -2554,7 +2607,7 @@ pub fn unlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64) -> i64 {
         return -EINVAL;
     }
     let path = tri!(path_arg(t, path_addr));
-    if let Some(p) = tri!(stored::place(t, dirfd, &path, false)) {
+    if let Some(p) = tri!(place_to_change(t, dirfd, &path, false)) {
         return stored::unlink(&p, flags & AT_REMOVEDIR != 0);
     }
     // Ссылка в последнем компоненте не раскрывается: удаляется сама ссылка.
@@ -2579,7 +2632,7 @@ fn in_tmp(path: &str) -> bool {
 }
 
 /// Путь под `/data`: счёт области (`fs::DataOwner`).
-fn in_data(path: &str) -> bool {
+pub fn in_data(path: &str) -> bool {
     path.strip_prefix(crate::volume::MOUNT)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
@@ -2606,8 +2659,8 @@ pub fn renameat(
     }
     let old = tri!(path_arg(t, old_addr));
     let new = tri!(path_arg(t, new_addr));
-    let from = tri!(stored::place(t, olddir, &old, false));
-    let to = tri!(stored::place(t, newdir, &new, false));
+    let from = tri!(place_to_change(t, olddir, &old, false));
+    let to = tri!(place_to_change(t, newdir, &new, false));
     if from.is_some() || to.is_some() {
         return stored::rename(from, to, flags & RENAME_NOREPLACE != 0);
     }
@@ -2748,7 +2801,7 @@ pub fn truncate(t: &mut Thread, path_addr: u64, len: u64) -> i64 {
     if (len as i64) < 0 {
         return -EINVAL;
     }
-    if let Some(p) = tri!(stored::place(t, AT_FDCWD, &path, true)) {
+    if let Some(p) = tri!(place_to_change(t, AT_FDCWD, &path, true)) {
         return stored::truncate_path(&p, len);
     }
     let (canon, node) = tri!(resolve(t, AT_FDCWD, &path, true));
@@ -2878,7 +2931,7 @@ pub fn utimens(
     let (canon, node) = match path {
         Some(path) => {
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-            if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+            if let Some(p) = tri!(place_to_change(t, dirfd, &path, follow)) {
                 return stored::set_times_path(&p, |old| changed_times(old, mtime).mtime);
             }
             tri!(resolve(t, dirfd, &path, follow))
@@ -2889,6 +2942,10 @@ pub fn utimens(
                 return -EBADF;
             }
             if let Some((_, old)) = stored::open_stat(&f) {
+                if t.proc.policy.data_read_only {
+                    data_refused(t, &f.path);
+                    return -EACCES;
+                }
                 let old = match f.kind {
                     FileKind::Db(_) => old,
                     _ => fs::Times::at(fs::now_ns()),
@@ -2899,6 +2956,9 @@ pub fn utimens(
                 (Some(found), _) => found,
                 // Имени уже нет, файл ещё открыт.
                 (None, FileKind::Mem(m)) => {
+                    if write_denied(t, &f.path) {
+                        return -EACCES;
+                    }
                     m.set_times(changed_times(m.times(), mtime));
                     return 0;
                 }

@@ -118,6 +118,8 @@
 //!                                   # по умолчанию у каждой программы свой /data
 //!                                   # (/data/.apps/ИМЯ на томе), у job с before —
 //!                                   # /data той программы
+//! data_read_only = true             # вместе с data: чужие /data, /files и /db —
+//!                                   # только читать; блокировок файлов нет
 //! code = ["/app/shop"]              # файлы и каталоги выпуска, которые видит
 //!                                   # только эта программа (и у job; у job с
 //!                                   # before по умолчанию — код той программы)
@@ -1191,6 +1193,8 @@ pub struct Process {
     /// свой у программы, у задания с `before` — той программы, у
     /// остальных заданий — свой.
     pub data: Option<String>,
+    /// Чужую область (`data`) процесс только читает (`data_read_only`).
+    pub data_read_only: bool,
     /// Область `/data` процесса с учётом умолчаний (заполняет
     /// [`Manifest::parse`]): на томе это `/data/.apps/ОБЛАСТЬ`, процесс видит
     /// её как `/data`.
@@ -2451,6 +2455,13 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         Some((d, _)) => Some(d),
         None => None,
     };
+    let data_read_only = keys.bool("data_read_only")?.unwrap_or(false);
+    if data_read_only && data.is_none() {
+        return Err(err(
+            line,
+            "data_read_only = true: needs data, the name of the program whose files it reads",
+        ));
+    }
     let code = match keys.list("code")? {
         Some((list, l)) => release_paths(list).ok_or(err(
             l,
@@ -2485,6 +2496,7 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
     Ok(Process {
         after,
         data,
+        data_read_only,
         area: String::new(),
         code,
         foreign_code: Vec::new(),

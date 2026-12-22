@@ -1,6 +1,7 @@
 # Манифест проверки изоляции программ (tools/test-isolation.sh): victim
 # кладёт файлы в свои /data и /tmp, app пытается добраться до них, до кода
-# victim и до общих файлов выпуска. Обе — без seal.
+# victim и до общих файлов выпуска. Обе — без seal. Задание reader читает
+# /data программы app, но не меняет.
 
 volume = true
 
@@ -18,3 +19,11 @@ command = ["/bin/bun", "/app/isolation-victim.js"]
 profile = "bun"
 restart = true
 code = ["/app/isolation-victim.js"]
+
+[job.reader]
+command = ["/bin/bun", "/app/readonly.js", "/data/mine.txt", "app-data", "/data/plain.db"]
+profile = "bun"
+file_locks = true
+data = "app"
+data_read_only = true
+console = true

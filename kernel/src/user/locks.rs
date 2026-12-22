@@ -14,7 +14,7 @@
 //! выход процесса. Процессы, ждущие друг друга в `F_SETLKW`, — `EDEADLK`.
 
 use super::Thread;
-use super::files::{EAGAIN, EBADF, EFAULT, EINVAL, FileKind, OpenFile};
+use super::files::{EACCES, EAGAIN, EBADF, EFAULT, EINVAL, FileKind, OpenFile};
 use super::locktable::{Lock, Owner, Span, Table};
 use crate::sync::IrqMutex;
 use alloc::sync::Arc;
@@ -142,6 +142,18 @@ fn write_flock(t: &Thread, addr: u64, kind: i16, start: u64, end: u64, pid: i32)
     }
 }
 
+/// Файл чужих данных, открытых программе на чтение (`data_read_only`):
+/// блокировок на нём не даётся. И общая, взятая навсегда, остановила бы
+/// запись владельца.
+fn foreign(t: &Thread, f: &OpenFile) -> bool {
+    // Общая память базы (`-shm`) — обычный файл с путём в `/db`.
+    let db = |path: &str| {
+        let rest = path.strip_prefix(crate::dbstore::MOUNT);
+        t.proc.policy.db.is_some() && rest.is_some_and(|r| r.starts_with('/'))
+    };
+    t.proc.policy.data_read_only && (db(&f.path) || super::files::in_data(&f.path))
+}
+
 /// Диапазон `[start, end)` из struct flock.
 fn range(f: &OpenFile, fl: &Flock) -> Result<(u64, u64), i64> {
     let base: i64 = match fl.whence {
@@ -251,6 +263,9 @@ pub async fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
             0
         });
     };
+    if write.is_some() && !get && foreign(t, &f) {
+        return Some(-EACCES);
+    }
     let span = Span {
         file,
         owner,
@@ -310,6 +325,9 @@ pub async fn flock(t: &mut Thread, fd: u64, op: u64) -> i64 {
         LOCK_UN => None,
         _ => return -EINVAL,
     };
+    if write.is_some() && foreign(t, &f) {
+        return -EACCES;
+    }
     let span = Span {
         file,
         owner: Owner::Flock(Arc::as_ptr(&f) as usize),

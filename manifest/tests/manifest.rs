@@ -2422,6 +2422,26 @@ fn go_profile_follows_admission_rules() {
     assert_eq!(m.programs[0].process.profile.name, "go");
 }
 
+/// `data_read_only`: чужая область только для чтения, и только вместе с
+/// `data`; снятие запрета — расширение прав.
+#[test]
+fn data_of_another_program_read_only() {
+    let text = |more: &str| {
+        format!(
+            "[program.db]\ncommand = [\"/bin/db\"]\nprofile = \"native\"\nrestart = true\n[job.report]\ncommand = [\"/bin/report\"]\nprofile = \"native\"\nconsole = true\n{more}"
+        )
+    };
+    let m = Manifest::parse(&text("data = \"db\"\ndata_read_only = true\n")).unwrap();
+    assert!(m.jobs[0].process.data_read_only && !m.programs[0].process.data_read_only);
+    assert_eq!(m.jobs[0].process.area, "db");
+    assert!(Manifest::parse(&text("data_read_only = true\n")).is_err());
+    let writes = Manifest::parse(&text("data = \"db\"\n")).unwrap();
+    let wider = m.rights_diff(&writes);
+    assert_eq!(wider, ["+ data report: can change /data, /files and /db of db"]);
+    let back = writes.rights_diff(&m);
+    assert_eq!(back, ["- data report: only reads /data, /files and /db of db"]);
+}
+
 /// `code`, `writable`, `machine_stats`: чей код кому не виден, что
 /// отклоняется и что видно в сравнении прав.
 #[test]

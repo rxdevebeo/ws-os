@@ -431,6 +431,9 @@ pub struct Policy {
     pub files: Option<alloc::sync::Arc<str>>,
     /// Область `/db` (`dbstore.rs`); `None` — программа его не видит.
     pub db: Option<Arc<str>>,
+    /// `/data`, `/files` и `/db` — чужие и только для чтения
+    /// (`data_read_only`).
+    pub data_read_only: bool,
     /// Читает сведения о всей машине в `/sys/wsos` (`machine_stats`).
     pub machine_stats: bool,
 }
@@ -464,6 +467,7 @@ impl Policy {
             data: None,
             files: None,
             db: None,
+            data_read_only: false,
             machine_stats: true,
         }
     }
@@ -503,6 +507,7 @@ impl Policy {
             data: None,
             files: None,
             db: None,
+            data_read_only: false,
             machine_stats: false,
         }
     }
@@ -834,6 +839,7 @@ fn start(
         data: Some(data),
         files,
         db,
+        data_read_only: p.data_read_only,
         machine_stats: p.machine_stats,
     };
     if let Some(mode) = control {

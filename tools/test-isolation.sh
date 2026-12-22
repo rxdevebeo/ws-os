@@ -14,6 +14,7 @@
 #   - writable: app правит свою копию /etc, victim после перезапуска читает
 #     файл выпуска, перезапуск app правки снимает;
 #   - /sys/wsos для app нет, rss каждой программы — её собственный;
+#   - data_read_only: задание читает /data программы app и ничего не меняет;
 #   - перезапуск app — её файлы на месте, чужих по-прежнему не видно.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -159,6 +160,13 @@ theirs=$(grep -a "victim: rss" "$log" | tail -1 | grep -o "rss [0-9]*" | cut -d'
 echo "     rss: app $own МиБ, victim $theirs МиБ; ps: $(grep -E '(app|victim)' <<<"$ps" | tr -s ' ' | tr '\n' ';')"
 ((theirs >= 96 && theirs > own + 40)) || fail "rss app $own МиБ, victim $theirs МиБ"
 echo "ok   /sys/wsos закрыт, rss программ — свой у каждой"
+
+[[ $(get /plain) == ok ]] || fail "/plain"
+out=$(console run reader) || fail "reader: $out; $(grep -a 'readonly:' "$log" | tail -1)"
+wait_log "readonly: /data/mine.txt only reads" 10 || fail "reader: $(grep -a 'readonly:' "$log" | tail -1)"
+grep -aq "reader\[[0-9]*\]: data_read_only: write to /data/mine.txt refused (EACCES)" "$log" || fail "нет строки об отказе reader"
+[[ $(get "/read?name=mine.txt") == app-data ]] || fail "reader изменил файл app"
+echo "ok   data_read_only: задание читает файл app, а 16 способов изменить её /data и блокировка — отказ"
 
 console restart app >/dev/null || fail "restart app"
 wait_log "app\[[0-9]*\]: exited\|app\[[0-9]*\]: stopped\|app\[[0-9]*\]: killed" 60 || true

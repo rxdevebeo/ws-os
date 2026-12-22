@@ -21,3 +21,12 @@ files_count = 20
 command = ["/bin/bun", "/app/filestore.js"]
 profile = "bun"
 port = 3002
+
+# Читает /files программы app, но не меняет.
+[job.reader]
+command = ["/bin/bun", "/app/readonly.js", "/files/shared.txt", "shared"]
+profile = "bun"
+data = "app"
+data_read_only = true
+files = true
+console = true

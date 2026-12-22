@@ -4,6 +4,8 @@
 #     открытого файла, каталоги, коды ошибок;
 #   - случайные вызовы против образца в памяти, в несколько потоков;
 #   - области программ: у соседа свой каталог и предел, без права /db нет;
+#   - data_read_only: задание читает чужое /db, но не меняет и не
+#     блокирует;
 #   - файл больше памяти машины: подряд, вразброс, снова подряд;
 #   - SQLite: WAL и журнал отката, переводы в несколько потоков, VACUUM;
 #   - выгрузка на ходу: база в архиве цела и не старше начала выгрузки,
@@ -172,6 +174,17 @@ EOF
     out=$(console db) || fail "db: $out"
     [[ $out == *"app: "*"other: "*"of 24 MiB"* && $out != *none:* ]] || fail "области: $out"
     echo "ok   у программ свои области и предел, место удалённого возвращается, когда он закрыт, без права /db нет"
+
+    out=$(get "/shared?op=make") || fail "/shared make: $out"
+    out=$(console run reader) || true
+    # Последовательный порт отстаёт от консоли.
+    for ((i = 0; i < 30; i++)); do
+        grep -aq "job reader: exited" "$log" && break
+        sleep 1
+    done
+    grep -aq "reader: only reads" "$log" || fail "reader: $out; $(grep -a 'reader: ' "$log" | tail -3)"
+    out=$(get "/shared?op=check") || fail "/shared check: $out"
+    echo "ok   data_read_only: чужое /db читается, запись и блокировки — EACCES"
 }
 
 part_sqlite() {

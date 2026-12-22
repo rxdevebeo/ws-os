@@ -216,6 +216,7 @@ fn new_process(n: &Process, out: &mut Vec<String>) -> Process {
     none.writable.clear();
     none.area = n.name.clone();
     (none.files, none.db, none.machine_stats) = (false, false, false);
+    none.data_read_only = false;
     none
 }
 
@@ -344,6 +345,7 @@ fn unseen_process(o: &Process, n: &Process, out: &mut Vec<String>) {
         after,
         // Из него получается `area`.
         data: _,
+        data_read_only,
         // Из `code` всех программ.
         foreign_code: _,
         name: _,
@@ -366,6 +368,17 @@ fn unseen_process(o: &Process, n: &Process, out: &mut Vec<String>) {
         let sign = if n.area == n.name { '-' } else { '+' };
         out.push(format!(
             "{sign} data {name}: /data, /files and /db of {area} -> {}",
+            n.area
+        ));
+    }
+    if *data_read_only != n.data_read_only {
+        let (sign, what) = if n.data_read_only {
+            ('-', "only reads")
+        } else {
+            ('+', "can change")
+        };
+        out.push(format!(
+            "{sign} data {name}: {what} /data, /files and /db of {}",
             n.area
         ));
     }

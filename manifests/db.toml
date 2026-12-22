@@ -1,5 +1,6 @@
 # Манифест проверки хранилища /db (tools/test-db.sh): app — правила, SQLite и
-# база больше памяти, other — соседняя программа с пределом, none — без права.
+# база больше памяти, other — соседняя программа с пределом, none — без права,
+# задание reader читает /db программы app, но не меняет.
 
 # Запись и чтение большого файла — один ответ: без KVM он идёт минутами.
 gateway_deadline_ms = 0
@@ -25,3 +26,12 @@ db_mib = 24
 command = ["/usr/bin/python3.12", "/app/app.py"]
 profile = "python"
 port = 3002
+
+[job.reader]
+command = ["/usr/bin/python3.12", "/app/reader.py"]
+profile = "python"
+file_locks = true
+data = "app"
+data_read_only = true
+db = true
+console = true

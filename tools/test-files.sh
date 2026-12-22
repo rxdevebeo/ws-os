@@ -95,6 +95,12 @@ out=$(near 2 "/fs?op=readdir&a=/files")
 get "/fs?op=unlink&a=/files/uploads/mine" >/dev/null && get "/fs?op=rmdir&a=/files/uploads" >/dev/null || fail "удаление"
 echo "ok   $FILES_BUS: у программ свои области и пределы, без права /files нет, ссылка выпуска ведёт в хранилище"
 
+get "/fs?op=writeFile&a=/files/shared.txt&b=shared" >/dev/null || fail "запись shared.txt"
+out=$(console run reader) || fail "reader: $out; $(grep -a 'readonly:' "$log" | tail -1)"
+grep -aq "readonly: /files/shared.txt only reads" "$log" || fail "reader: $(grep -a 'readonly:' "$log" | tail -1)"
+get "/fs?op=unlink&a=/files/shared.txt" >/dev/null || fail "удаление shared.txt"
+echo "ok   $FILES_BUS: data_read_only: задание читает чужой файл, а изменить /files не может"
+
 # Загрузки: всеми способами, файлы разной длины; сверка — по sha256.
 ways=(write writer stream sync copy temp)
 sizes=(0 1 4095 4096 65535 65536 65537 262144 262145 1000003)
