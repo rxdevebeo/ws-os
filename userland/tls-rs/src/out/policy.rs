@@ -135,6 +135,8 @@ pub struct Auth {
 pub struct Channel {
     pub name: String,
     pub auth: Option<Auth>,
+    /// Секрет с сертификатом клиента и его ключом.
+    pub cert: Option<String>,
     pub aws: Option<Aws>,
     pub hmac: Option<Hmac>,
     /// Заголовки, которые пишет подпись.
@@ -509,8 +511,8 @@ const OWN_HEADERS: [&str; 12] = [
     "webhook-signature",
 ];
 
-const COMMON: [&str; 9] = [
-    "aws", "hmac", "to", "overflow", "secret", "token", "header", "headers", "forward",
+const COMMON: [&str; 10] = [
+    "cert", "aws", "hmac", "to", "overflow", "secret", "token", "header", "headers", "forward",
 ];
 
 fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Channel, String> {
@@ -581,6 +583,16 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     if let Some((name, _)) = headers.iter().find(|(_, v)| secrets_in(v).is_none()) {
         return Err(at(&format!("headers: {name}: only {{SECRET}} in braces")));
     }
+    let cert = match any.str("cert")? {
+        None => None,
+        Some(_) if matches!(kind, Kind::Merge { .. } | Kind::Lines { .. }) => {
+            return Err(at("cert is for overflow = \"queue\" or \"refuse\""));
+        }
+        Some(name) if !is_secret(name) => {
+            return Err(at("cert is a name from secrets of the manifest"));
+        }
+        Some(name) => Some(name.to_string()),
+    };
     let hmac = match any.str("hmac")? {
         None => None,
         Some(_) if matches!(kind, Kind::Merge { .. } | Kind::Lines { .. }) => {
@@ -648,7 +660,7 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     for text in headers.iter().map(|(_, v)| v.as_str()).chain([to]) {
         keys.extend(secrets_in(text).unwrap_or_default());
     }
-    let has_key = auth.is_some() || aws.is_some() || !keys.is_empty();
+    let has_key = auth.is_some() || aws.is_some() || cert.is_some() || !keys.is_empty();
     // Секрет не уходит открытым текстом.
     if has_key
         && ["http://", "tcp://"]
@@ -681,6 +693,7 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     Ok(Channel {
         name: s.name.clone(),
         auth,
+        cert,
         aws,
         hmac,
         signature,
@@ -1284,6 +1297,20 @@ mod tests {
                 .unwrap_err()
                 .contains("only over https")
         );
+    }
+
+    #[test]
+    fn a_client_certificate_needs_tls() {
+        let good = "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\nto = \"https://a.test/x\"\ncert = \"bank\"\nsecret = \"k\"\noverflow = \"refuse\"\nper_day = 1\n";
+        let p = Policy::parse(good).unwrap();
+        assert_eq!(p.channels[0].cert.as_deref(), Some("bank"));
+        for (from, to) in [
+            ("https://", "http://"),
+            ("\"bank\"", "\"/etc/bank\""),
+            ("\"refuse\"\nper_day = 1", "\"merge\""),
+        ] {
+            assert!(Policy::parse(&good.replace(from, to)).is_err(), "{to}");
+        }
     }
 
     #[test]

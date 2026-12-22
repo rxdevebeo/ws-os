@@ -135,6 +135,7 @@ Common channel keys:
 | `secret`, `header` | The key and the header for it, `Authorization: Bearer {}` by default |
 | `token` | Instead of `secret`: a token the gateway gets itself, see [Tokens](#tokens-oauth-20) |
 | `aws` | Instead of `secret`: every request is signed for AWS, see [Signatures](#signatures-aws) |
+| `cert` | A client certificate (mTLS): the name of a secret with the certificate chain and its private key in PEM, the key without a password. Works together with the other keys; a new secret works at once |
 | `hmac` | Every request is signed with HMAC, see [Signatures: HMAC](#signatures-hmac) |
 | `headers` | Fixed headers: `["User-Agent: my-app/1", "X-Api-Key: {NAME}"]`, where `{NAME}` stands for a secret |
 | `forward` | Program headers passed to the recipient (`queue`, `refuse`) |

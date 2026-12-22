@@ -525,9 +525,9 @@ impl Queue {
             public_only: self.targets.is_some(),
             ..Limits::default()
         };
-        let r = core
-            .http
-            .request_within("POST", &url, &headers, body, limits)?;
+        let http = core.identity(c)?;
+        let http = http.as_deref().unwrap_or(&core.http);
+        let r = http.request_within("POST", &url, &headers, body, limits)?;
         if r.status == 401 {
             core.unauthorized(c);
         }

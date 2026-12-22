@@ -78,6 +78,7 @@ fn run() -> Res<()> {
         policy,
         store: Store::open(format!("{state}/quotas")),
         http: Http::new("wsos-out", roots)?,
+        identities: Mutex::default(),
         owner: Owner::new(owner),
         state: state.clone(),
         secrets: var("OUT_SECRETS", "/run/secrets"),

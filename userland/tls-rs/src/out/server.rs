@@ -453,6 +453,8 @@ fn forward(
     };
     // Ключ — до квоты: пока его нет, она не тратится, запрос не уйдёт.
     let own = core.headers(c).map_err(no_key)?;
+    let http = core.identity(c).map_err(no_key)?;
+    let http = http.as_deref().unwrap_or(&core.http);
     core.store.take(&charge)?;
     let mut headers: Vec<(&str, &str)> = own
         .headers
@@ -499,8 +501,7 @@ fn forward(
             deadline: STREAM_TIME,
             ..limits
         };
-        let reply = core
-            .http
+        let reply = http
             .begin(method, &url, &headers, body, limits)
             .map_err(no_answer)?;
         say!("{}: {shown}: {}", c.name, reply.head.status);
@@ -509,8 +510,7 @@ fn forward(
         }
         return relay(core, c, reply, &hidden, r.method == Method::Head, stream);
     }
-    let answer = core
-        .http
+    let answer = http
         .request_within(method, &url, &headers, body, limits)
         .map_err(no_answer)?;
     say!("{}: {shown}: {}", c.name, answer.status);

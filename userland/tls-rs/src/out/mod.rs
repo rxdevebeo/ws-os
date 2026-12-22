@@ -32,7 +32,7 @@ use policy::{AwsKey, Channel, Key, Policy, To};
 use quota::Store;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use token::Tokens;
 
@@ -51,6 +51,8 @@ pub struct Core {
     /// Сервис метаданных облака: у него берётся роль машины.
     pub metadata: String,
     pub http: Http,
+    /// Клиенты каналов с `cert`: секрет и из чего собран.
+    pub identities: Mutex<HashMap<String, (String, Arc<Http>)>>,
     pub owner: Owner,
     /// Каталог состояния на томе.
     pub state: String,
@@ -87,6 +89,27 @@ impl Core {
             return Err(format!("secret {name}: one line expected"));
         }
         Ok(text.to_string())
+    }
+
+    /// Клиент канала с `cert`; новый секрет действует сразу.
+    pub fn identity(&self, c: &Channel) -> Res<Option<Arc<Http>>> {
+        let Some(name) = &c.cert else {
+            return Ok(None);
+        };
+        let pem = self.raw_secret(name)?;
+        let mut all = self.identities.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((of, http)) = all.get(name)
+            && *of == pem
+        {
+            return Ok(Some(http.clone()));
+        }
+        let http = self
+            .http
+            .with_identity(pem.as_bytes())
+            .map_err(|e| format!("secret {name}: {e}"))?;
+        let http = Arc::new(http);
+        all.insert(name.clone(), (pem, http.clone()));
+        Ok(Some(http))
     }
 
     /// Адрес канала. Из секрета — с той же проверкой, что в правилах.
@@ -264,6 +287,7 @@ pub fn test_core(dir: &std::path::Path, policy: &str) -> Core {
         policy,
         store: Store::open(dir.join("quotas").display().to_string()),
         http: Http::new("wsos-out-test", rustls::RootCertStore::empty()).unwrap(),
+        identities: Mutex::default(),
         owner: Owner::new(dir.join("run-out").display().to_string()),
         state: dir.display().to_string(),
         secrets: secrets.display().to_string(),

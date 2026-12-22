@@ -4,7 +4,7 @@
 
 use ring::rand::SystemRandom;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
@@ -35,6 +35,7 @@ impl Resp {
 
 pub struct Http {
     agent: &'static str,
+    roots: Arc<rustls::RootCertStore>,
     config: Arc<rustls::ClientConfig>,
 }
 
@@ -159,14 +160,45 @@ fn connect_with(
 
 impl Http {
     pub fn new(agent: &'static str, roots: rustls::RootCertStore) -> Res<Http> {
+        Http::build(agent, Arc::new(roots), None)
+    }
+
+    /// Такой же клиент, который показывает серверу сертификат: `pem` — цепочка
+    /// и закрытый ключ.
+    #[allow(dead_code)] // `wsos-acme` сертификат не показывает.
+    pub fn with_identity(&self, pem: &[u8]) -> Res<Http> {
+        Http::build(self.agent, self.roots.clone(), Some(pem))
+    }
+
+    fn build(
+        agent: &'static str,
+        roots: Arc<rustls::RootCertStore>,
+        identity: Option<&[u8]>,
+    ) -> Res<Http> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("TLS: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_root_certificates(roots.clone());
+        let config = match identity {
+            None => config.with_no_client_auth(),
+            Some(pem) => {
+                let chain: Vec<_> = CertificateDer::pem_slice_iter(pem)
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "a certificate in PEM is expected")?;
+                if chain.is_empty() {
+                    return Err("no certificate in PEM".into());
+                }
+                let key = PrivateKeyDer::from_pem_slice(pem)
+                    .map_err(|_| "no private key without a password in PEM")?;
+                config
+                    .with_client_auth_cert(chain, key)
+                    .map_err(|e| format!("client certificate: {e}"))?
+            }
+        };
         Ok(Http {
             agent,
+            roots,
             config: Arc::new(config),
         })
     }
@@ -1030,6 +1062,57 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             (cert_pem, key_pem)
         })
+    }
+
+    #[test]
+    fn a_client_certificate_is_shown() {
+        let (cert, key) = self_signed_127();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        add_roots(&mut roots, cert).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots.clone()),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let certs = CertificateDer::pem_slice_iter(cert)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, PrivateKeyDer::from_pem_slice(key).unwrap())
+            .unwrap();
+        let config = Arc::new(config);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!(
+            "https://127.0.0.1:{}/",
+            listener.local_addr().unwrap().port()
+        );
+        let server = std::thread::spawn(move || {
+            for shown in [false, true] {
+                let (tcp, _) = listener.accept().unwrap();
+                let tls = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(tls, tcp);
+                let mut chunk = [0u8; 1024];
+                assert_eq!(stream.read(&mut chunk).is_ok(), shown);
+                if shown {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .unwrap();
+                }
+            }
+        });
+        let http = Http::new("fixture", roots).unwrap();
+        assert!(http.request("GET", &url, &[], None).is_err());
+        let own = http.with_identity(&[&cert[..], &key[..]].concat()).unwrap();
+        assert_eq!(own.request("GET", &url, &[], None).unwrap().body, b"ok");
+        server.join().unwrap();
+        for bad in [&b""[..], cert, key] {
+            assert!(http.with_identity(bad).is_err());
+        }
     }
 
     #[test]
