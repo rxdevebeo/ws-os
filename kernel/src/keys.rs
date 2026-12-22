@@ -44,6 +44,10 @@ struct State {
     dropped: usize,
     /// Когда ключи меняли в последний раз: раньше — часы неверны.
     written: u64,
+    /// Изменения с консоли, которых на томе ещё нет (ключ хранилища заперт
+    /// или запись не удалась), по одному на ключ, с номером. Чтение файла
+    /// заново их не отменяет: отозванный ключ не должен ожить.
+    unsaved: Vec<(u64, Change)>,
     /// Ключи, о сроке которых уже предупреждали, и стадия предупреждения.
     warned: Vec<([u8; 32], Warned)>,
 }
@@ -62,6 +66,8 @@ const WATCH_MS: u64 = 60_000;
 const REFUSED_LOG_US: u64 = 10_000_000;
 
 static STATE: IrqMutex<Option<State>> = IrqMutex::new("keys", None);
+/// Номер последнего изменения с консоли.
+static CHANGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Ключи образа (без них — первой загрузки, `firstboot.rs`) и изменения с
 /// тома. Зовётся из `ssh::spawn`, после монтирования тома, и ещё раз — когда
@@ -93,15 +99,72 @@ pub fn init(image: Keys) {
     for k in image.keys.iter().chain(changes.iter().map(|c| &c.key)) {
         remember(k);
     }
-    *STATE.lock() = Some(State {
+    let mut st = STATE.lock();
+    let mut unsaved = Vec::new();
+    if let Some(old) = st.take() {
+        unsaved = old.unsaved;
+        if !unsaved.is_empty() {
+            written = written.max(old.written);
+        }
+    }
+    for (_, c) in &unsaved {
+        let steps = list.steps(c.clone());
+        match list.apply(c) {
+            Ok(()) => changes.extend(steps),
+            // На томе то же самое уже есть.
+            Err(e) => log!("keys", "{} {}: {e}", if c.add { "add" } else { "del" }, fingerprint(&c.key.key)),
+        }
+    }
+    if changes.len() > keys::MAX_CHANGES
+        && let Some(short) = keys::compact(&image, &list)
+    {
+        changes = short;
+    }
+    *st = Some(State {
         image,
         keys: list,
         changes,
         reset,
         dropped,
         written,
+        unsaved,
         warned: Vec::new(),
     });
+}
+
+/// Файл изменений и номер последнего из них ([`saved`]).
+pub fn file() -> (Vec<u8>, u64) {
+    let st = STATE.lock();
+    let last = CHANGE.load(core::sync::atomic::Ordering::Relaxed);
+    let text = st.as_ref().map_or_else(String::new, |st| {
+        keys::render(st.reset.as_deref(), st.written, &st.changes)
+    });
+    (text.into_bytes(), last)
+}
+
+/// Изменения по номер `last` — на томе.
+pub fn saved(last: u64) {
+    if let Some(st) = STATE.lock().as_mut() {
+        st.unsaved.retain(|(n, _)| *n > last);
+    }
+}
+
+/// Есть ли изменения, которых нет на томе.
+pub fn unsaved() -> bool {
+    STATE.lock().as_ref().is_some_and(|st| !st.unsaved.is_empty())
+}
+
+/// Записать изменения на том.
+pub async fn save() -> Result<(), i64> {
+    let mut last = 0;
+    crate::volume::write_kernel_file(FILE, || {
+        let (text, n) = file();
+        last = n;
+        text
+    })
+    .await?;
+    saved(last);
+    Ok(())
 }
 
 /// Те же ключи образа, изменения — с тома заново.
@@ -427,7 +490,7 @@ pub async fn command(line: &str, session: Option<[u8; 32]>) -> Result<String, Re
         "usage: key add [role=deploy|backup|agent] [can=GROUP,...] [expires=30d|DATE|never] [from=NET,...] [pin=required] ssh-ed25519|sk-ssh-ed25519@openssh.com AAAA... [comment], key del SHA256:...|KEY",
     )?;
     let arg = arg.trim();
-    let (keys, changes, change, reset, written) = {
+    let (keys, changes, change, written) = {
         let st = STATE.lock();
         let st = st.as_ref().ok_or("SSH is off: no keys")?;
         let now = now(st.written);
@@ -493,14 +556,17 @@ pub async fn command(line: &str, session: Option<[u8; 32]>) -> Result<String, Re
             );
         }
         let written = now.unwrap_or(st.written);
-        (keys, changes, change, st.reset.clone(), written)
+        (keys, changes, change, written)
     };
     {
         let mut st = STATE.lock();
         let st = st.as_mut().ok_or("SSH is off: no keys")?;
         st.keys = keys;
-        st.changes = changes.clone();
+        st.changes = changes;
         st.written = written;
+        let n = CHANGE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        st.unsaved.retain(|(_, c)| c.key.key != change.key.key);
+        st.unsaved.push((n, change.clone()));
         st.warned.retain(|(k, _)| *k != change.key.key);
     }
     remember(&change.key);
@@ -527,13 +593,7 @@ pub async fn command(line: &str, session: Option<[u8; 32]>) -> Result<String, Re
         }
     }
     if crate::volume::mounted() {
-        match crate::volume::write_kernel_file(FILE, || {
-            let st = STATE.lock();
-            let changes = st.as_ref().map_or(&changes, |st| &st.changes);
-            keys::render(reset.as_deref(), written, changes).into_bytes()
-        })
-        .await
-        {
+        match save().await {
             Ok(()) => out.push_str("saved on the data volume\n"),
             Err(e) => {
                 let _ = writeln!(

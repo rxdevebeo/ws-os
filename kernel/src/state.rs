@@ -89,6 +89,16 @@ pub fn diff(text: &str, json: bool) -> Result<String, Refusal> {
     Ok(j.end())
 }
 
+/// Правила, пороги и окружение — на том, одной фиксацией.
+pub async fn save() -> Result<(), i64> {
+    let files: [(&str, &(dyn Fn() -> Vec<u8> + Sync)); 3] = [
+        (crate::rules::FILE, &crate::rules::file),
+        (crate::signals::FILE, &crate::signals::file),
+        (crate::envset::FILE, &crate::envset::file),
+    ];
+    crate::volume::write_kernel_files(&files).await
+}
+
 /// `state apply`; `peer` — адрес сеанса.
 pub async fn apply(text: &str, peer: Option<IpAddr>) -> Result<String, Refusal> {
     let (desired, diff) = compare(text)?;
@@ -116,12 +126,7 @@ pub async fn apply(text: &str, peer: Option<IpAddr>) -> Result<String, Refusal> 
         }
     }
     if crate::volume::mounted() {
-        let files: [(&str, &(dyn Fn() -> Vec<u8> + Sync)); 3] = [
-            (crate::rules::FILE, &crate::rules::file),
-            (crate::signals::FILE, &crate::signals::file),
-            (crate::envset::FILE, &crate::envset::file),
-        ];
-        match crate::volume::write_kernel_files(&files).await {
+        match save().await {
             Ok(()) => t.push_str("saved on the data volume\n"),
             Err(e) => {
                 let _ = writeln!(

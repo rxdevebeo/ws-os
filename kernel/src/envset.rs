@@ -60,12 +60,15 @@ pub async fn revert(program: &str) -> bool {
 }
 
 /// Значения с тома поверх манифеста; зовётся до запуска программ.
-pub fn init(m: &wsos_manifest::Manifest) {
+///
+/// Второй раз — когда открылся ключ хранилища: заданное с консоли без него
+/// остаётся поверх значений с тома (`true` — такое есть).
+pub fn init(m: &wsos_manifest::Manifest) -> bool {
     let Some(text) = crate::volume::kernel_file(FILE) else {
-        return;
+        return !ENTRIES.lock().is_empty();
     };
     let text = String::from_utf8_lossy(&text);
-    let (entries, skipped) = envset::replay(m, &text, m.rules_reset.as_deref());
+    let (mut entries, skipped) = envset::replay(m, &text, m.rules_reset.as_deref());
     for (line, why) in &skipped {
         log!("env", "skipped \"{line}\": {why}");
     }
@@ -81,7 +84,13 @@ pub fn init(m: &wsos_manifest::Manifest) {
         entries.len(),
         skipped.len()
     );
-    *ENTRIES.lock() = entries;
+    let mut st = ENTRIES.lock();
+    let mut carried = false;
+    for e in core::mem::take(&mut *st) {
+        carried |= envset::apply(m, &mut entries, &Change::Set(e)).is_ok();
+    }
+    *st = entries;
+    carried
 }
 
 /// Окружение процесса из манифеста со значениями консоли.

@@ -506,7 +506,7 @@ pub async fn recover(text: &str) -> Result<String, Refusal> {
         }
         settle_held(Settle::Fill).await;
         let sealed = STATE.lock().sealed;
-        activate();
+        activate().await;
         crate::audit::record("vault-key", "opened with the spare key");
         log!("vault", "the vault key is opened with the spare key");
         Ok(if sealed {
@@ -533,13 +533,15 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
     let turn = OP.lock().await;
     executor::detached(async move {
         let _turn = turn;
-        // Из ключей входа — отзывы ([`unverified`]): отозванный ключ образа не
-        // должен заработать снова.
-        let kept: Vec<(&str, Vec<u8>)> = RESTRICTIVE
+        let mut kept: Vec<(&str, Vec<u8>)> = RESTRICTIVE
             .into_iter()
-            .chain([crate::keys::FILE])
             .filter_map(|n| Some((n, volume::kernel_file(n)?)))
             .collect();
+        // Ключи входа — действующие: отзывы с тома ([`unverified`]) и сделанное
+        // с консоли, пока машина заперта. Отозванный ключ образа не должен
+        // заработать снова.
+        let (keys, last) = crate::keys::file();
+        kept.push((crate::keys::FILE, keys));
         let spare = STATE.lock().spare;
         let why = String::from(STATE.lock().why.as_str());
         let new = match tpm::measured() {
@@ -558,7 +560,8 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
             STATE.lock().spare = spare;
             return Err(Code::Failed.with(alloc::format!("the volume is not written (error {e}): nothing changed")));
         }
-        activate();
+        crate::keys::saved(last);
+        activate().await;
         settle_held(Settle::Fill).await;
         crate::audit::record("vault-key", "reset: a new key");
         log!("vault", "WARNING: vault reset: a new vault key, the old secrets are gone");
@@ -602,19 +605,30 @@ pub fn unverified(name: &str, data: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// Ключ открылся во время работы: всё, что лежит под ним, читается заново.
-/// Программы, ждущие секретов, запускаются сами.
-fn activate() {
+/// Программы, ждущие секретов, запускаются сами. Сделанное с консоли, пока
+/// машина была заперта, остаётся и пишется на том.
+async fn activate() {
     crate::ssh::reload_keys();
+    if crate::keys::unsaved()
+        && let Err(e) = crate::keys::save().await
+    {
+        log!("vault", "WARNING: changes of the login keys are not saved on the volume (error {e})");
+    }
     let Some(m) = crate::apps::get() else { return };
     if m.audit && !crate::audit::on() {
         crate::audit::enable();
     }
-    crate::rules::init(m);
+    let mut carried = crate::rules::init(m);
     crate::tls::reload(m);
-    crate::signals::init(m);
+    carried |= crate::signals::init(m);
     crate::vault::init(m);
-    crate::envset::init(m);
+    carried |= crate::envset::init(m);
     crate::quarantine::init();
+    if carried
+        && let Err(e) = crate::state::save().await
+    {
+        log!("vault", "WARNING: changes made while the vault key was locked are not saved on the volume (error {e})");
+    }
     // Счётчик загрузок запертая машина писала без подписи.
     executor::spawn(async {
         let _ = crate::boot::save().await;

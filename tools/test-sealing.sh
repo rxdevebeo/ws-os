@@ -54,8 +54,8 @@ random_hex() { python3 -c 'import secrets; print(secrets.token_hex(32))'; }
 ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
 ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
 ssh-keygen -q -t ed25519 -N "" -C release -f "$keys/release"
-ssh-keygen -q -t ed25519 -N "" -C wsos-test-revoked -f "$keys/revoked"
-cat "$keys/client.pub" "$keys/revoked.pub" >"$keys/authorized_keys"
+for key in revoked locked other-tpm; do ssh-keygen -q -t ed25519 -N "" -C "wsos-test-$key" -f "$keys/$key"; done
+cat "$keys/client.pub" "$keys/revoked.pub" "$keys/locked.pub" "$keys/other-tpm.pub" >"$keys/authorized_keys"
 image_host=$(ssh-keygen -lf "$keys/host_ed25519.pub" | cut -d' ' -f2)
 # Закрытые секреты в образе — нарочно: машина с TPM их не берёт.
 random_hex >"$secrets/audit/key"
@@ -109,11 +109,17 @@ run_ssh() {
 }
 console() { run_ssh "$@" </dev/null; }
 # Отозванный ключ образа (key del) не входит — и запертая машина это помнит.
-revoked() {
+revoked() { # revoked КОГДА [КЛЮЧ]
     timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/revoked" wsos@127.0.0.1 version \
-        </dev/null >/dev/null 2>&1 && fail "отозванный ключ входит: $1"
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/${2:-revoked}" wsos@127.0.0.1 version \
+        </dev/null >/dev/null 2>&1 && fail "отозванный ключ ${2:-revoked} входит: $1"
     return 0
+}
+# Отзыв на запертой машине: на том его не записать.
+revoke_locked() {
+    out=$(console key del "$(ssh-keygen -lf "$keys/$1.pub" | cut -d' ' -f2)") || fail "key del $1: $out"
+    grep -q "not saved on the volume" <<<"$out" || fail "key del $1: $out"
+    revoked "после key del на запертой машине" "$1"
 }
 retry() { # retry СЕКУНД КОМАНДА…
     local n=$1
@@ -276,14 +282,26 @@ if part image; then
     grep -q "vault recover first" <<<"$out" || fail "release set: $out"
     out=$(random_hex | run_ssh vault recover) && fail "чужой запасной ключ принят: $out"
     grep -aq "token: " "$log" && fail "программа запущена без секрета"
+    # Сделанное с консоли без ключа остаётся, когда он открылся.
+    revoke_locked locked
+    out=$(console signal bad-request soft_at 37) || fail "signal: $out"
+    out=$(console env set app LOCKED=yes) || fail "env set: $out"
     out=$(run_ssh vault recover <<<"${spare^^}") || fail "vault recover: $out"
     wait_log "token: 11 bytes" 30 || fail "программа не дождалась ключа: $(shown)"
     [[ $(state) == "sealed True ok" ]] || fail "status после ключа: $(state); $(shown)"
     grep -aq "audit: journal on" "$log" || fail "журнал после ключа: $(shown)"
     copies 3
+    kept() { # kept КОГДА
+        revoked "$1"
+        revoked "$1" locked
+        grep -q "soft_at.*37" <<<"$(console state export)" || fail "порог $1: $(console state export)"
+        grep -q "LOCKED" <<<"$(console env)" || fail "окружение $1: $(console env)"
+    }
+    kept "после запасного ключа"
     reboot
     opened
     [[ $(host_of) == "$host" ]] || fail "ключ хоста после запасного ключа: $(host_of)"
+    kept "после запасного ключа и перезагрузки"
     echo "ok   другой образ: машина заперта и доступна; запасной ключ вернул всё, копии — под новый образ"
 
     console volume export --system >"$work/backup.tar" || fail "volume export"
@@ -296,11 +314,14 @@ if part image; then
     WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
     retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
     [[ $(state) == "locked True unhealthy" ]] || fail "другой TPM: $(state)"
+    revoke_locked other-tpm
     out=$(console vault reset) || fail "vault reset: $out"
     [[ $(state) == "locked True unhealthy" ]] || fail "vault reset без confirm: $(state)"
     out=$(console vault reset confirm) || fail "vault reset confirm: $out"
     [[ $(state) == "sealed False unhealthy" ]] || fail "после vault reset: $(state)"
     revoked "после vault reset"
+    revoked "после vault reset" locked
+    revoked "после vault reset" other-tpm
     # Доставка всего каталога; ключ хоста — только с верным отпечатком.
     deliver() {
         WSOS_KNOWN_HOSTS=$keys/pinned WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1)) \
@@ -316,6 +337,7 @@ if part image; then
     reboot
     opened
     wait_log "token: 6 bytes" 30 || fail "секрет после vault reset: $(shown)"
+    revoked "после vault reset и перезагрузки" other-tpm
     # Выгрузка машины с другим ключом: данные принимаются, её служебные файлы — нет.
     out=$(run_ssh volume import --replace --system <"$work/backup.tar") || fail "volume import: $out"
     grep -q "system files are from a machine with another vault key" <<<"$out" || fail "volume import: $out"

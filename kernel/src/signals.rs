@@ -22,9 +22,12 @@ struct State {
 static STATE: IrqMutex<Option<State>> = IrqMutex::new("signals", None);
 
 /// Пороги манифеста и изменения с тома; зовётся до запуска программ.
-pub fn init(m: &wsos_manifest::Manifest) {
+///
+/// Второй раз — когда открылся ключ хранилища: сделанное с консоли без него
+/// остаётся поверх изменений с тома (`true` — такое есть).
+pub fn init(m: &wsos_manifest::Manifest) -> bool {
     let manifest = m.signals.clone();
-    let (policies, changes) = match crate::volume::kernel_file(FILE) {
+    let (mut policies, mut changes) = match crate::volume::kernel_file(FILE) {
         Some(text) => {
             let text = String::from_utf8_lossy(&text);
             let (p, applied, skipped) = signals::replay(&manifest, &text, m.rules_reset.as_deref());
@@ -41,6 +44,11 @@ pub fn init(m: &wsos_manifest::Manifest) {
         }
         None => (manifest.clone(), Vec::new()),
     };
+    let before = STATE.lock().as_ref().map_or_else(Vec::new, |st| st.changes.clone());
+    let mut carried = false;
+    for c in before {
+        carried |= signals::apply(&mut policies, &mut changes, c).is_ok();
+    }
     if policies != Policies::default() {
         log!("signals", "thresholds: {}", one_line(&policies));
     }
@@ -49,6 +57,7 @@ pub fn init(m: &wsos_manifest::Manifest) {
         policies,
         changes,
     });
+    carried
 }
 
 /// Пороги нового манифеста с теми же изменениями консоли (подмена на ходу).

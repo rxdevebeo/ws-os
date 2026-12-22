@@ -165,8 +165,10 @@ pub fn settled() {
 }
 
 /// Списки манифеста и изменения с тома; применяет их. Зовётся до запуска
-/// программ.
-pub fn init(m: &wsos_manifest::Manifest) {
+/// программ и ещё раз — когда открылся ключ хранилища: сделанное с консоли без
+/// него остаётся поверх изменений с тома. `true` — такое есть, и на том его
+/// надо записать.
+pub fn init(m: &wsos_manifest::Manifest) -> bool {
     crate::keys::record_boot();
     crate::net::tcp::set_trusted_proxies(m.trusted_proxies.clone());
     let base = Lists::from_manifest(m);
@@ -200,6 +202,22 @@ pub fn init(m: &wsos_manifest::Manifest) {
         );
         changes = applied;
     }
+    let before = STATE.lock().as_ref().map_or_else(Vec::new, |st| {
+        st.pending.as_ref().map_or(&st.changes, |p| &p.changes).clone()
+    });
+    let mut carried = false;
+    for c in before {
+        // Отказ — на томе то же самое уже есть.
+        if lists.apply(&c).is_ok() {
+            changes.push(c);
+            carried = true;
+        }
+    }
+    if changes.len() > overlay::MAX_CHANGES
+        && let Some(short) = overlay::compact(&base, &lists)
+    {
+        changes = short;
+    }
     apply(&lists);
     // Мест на 8080 немного, и при живых программах он нужен только владельцу:
     // здоровье отвечает и входная точка. Без программ это порт сайта.
@@ -221,6 +239,7 @@ pub fn init(m: &wsos_manifest::Manifest) {
         parked: Vec::new(),
         pending: None,
     });
+    carried
 }
 
 /// Действующие белые списки — фильтру кадров.
