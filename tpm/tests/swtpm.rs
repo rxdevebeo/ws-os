@@ -1,6 +1,6 @@
 //! Запечатывание на настоящем TPM 2.0 — программном (swtpm). Путь к нему — в
 //! переменной `SWTPM` (tools/test-tpm.sh); без неё тест только сообщает, что
-//! пропущен.
+//! пропущен, а с `REQUIRE_TPM=1` (CI) падает.
 #![cfg(unix)]
 
 use sha2::{Digest, Sha256};
@@ -115,6 +115,8 @@ fn sha(parts: &[&[u8]]) -> [u8; 32] {
 #[test]
 fn seals_and_unseals() {
     let Ok(swtpm) = std::env::var("SWTPM") else {
+        let required = std::env::var("REQUIRE_TPM").is_ok_and(|v| v == "1");
+        assert!(!required, "REQUIRE_TPM=1, а SWTPM не задан");
         eprintln!("пропущен: нет SWTPM");
         return;
     };

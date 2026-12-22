@@ -25,6 +25,8 @@
 #   SKIP_FUZZ=1  без запуска фаззеров (сборка их крейтов остаётся)
 #   FUZZ_SECONDS=60  длительность одной цели фаззинга
 #   REQUIRE_TLS=1  отсутствие зависимостей TLS в кэше считается ошибкой
+#   REQUIRE_TPM=1  отсутствие программного TPM (SWTPM — путь к swtpm)
+#                  считается ошибкой
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh

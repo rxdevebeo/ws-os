@@ -16,7 +16,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: QEMU, disk image and scenario tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf fdisk dosfstools mtools openssl openssh-client gcc libc6-dev binutils tcpdump iproute2
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf fdisk dosfstools mtools openssl openssh-client gcc libc6-dev binutils tcpdump iproute2 swtpm
+      # Профиль Ubuntu разрешает swtpm говорить через сокет только с libvirt.
+      - name: Let the tests talk to swtpm
+        run: sudo apparmor_parser -R /etc/apparmor.d/usr.bin.swtpm || true
       - name: Rust (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -49,6 +52,8 @@ jobs:
       - run: tools/ci.sh
         env:
           REQUIRE_TLS: '1'
+          REQUIRE_TPM: '1'
+          SWTPM: /usr/bin/swtpm
           FUZZ_SECONDS: '30'
       - name: QEMU logs
         if: always()
@@ -63,8 +68,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Certificate test dependency
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssl
+      - name: Certificate and TPM test dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssl swtpm
+      # Профиль Ubuntu разрешает swtpm говорить через сокет только с libvirt.
+      - name: Let the tests talk to swtpm
+        run: sudo apparmor_parser -R /etc/apparmor.d/usr.bin.swtpm || true
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -76,6 +84,9 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           cargo llvm-cov --version | grep -qx 'cargo-llvm-cov 0.9.1' || cargo install --locked --force --version 0.9.1 cargo-llvm-cov
       - run: bash tools/coverage.sh
+        env:
+          REQUIRE_TPM: '1'
+          SWTPM: /usr/bin/swtpm
       - name: Coverage report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
