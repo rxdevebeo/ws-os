@@ -46,6 +46,7 @@ mod cache;
 mod chain;
 mod clock;
 mod config;
+mod configs;
 mod console;
 mod crash;
 mod domains;

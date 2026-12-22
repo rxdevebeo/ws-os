@@ -354,6 +354,35 @@ fn php_warnings(spec: &Spec) -> Vec<String> {
         .collect()
 }
 
+/// Раздел с SHA-256 файлов из `config` манифеста: сервер сверяет с ними
+/// правки с консоли до записи выпуска. `None` — менять нечего или базы нет
+/// под рукой, а файл может быть в ней.
+fn config_section(spec: &Spec) -> Result<Option<String>, String> {
+    let section = |name| spec.sections.iter().find(|(n, _)| *n == name).map(|(_, d)| d);
+    let manifest = section("manifest")
+        .and_then(|d| std::str::from_utf8(d).ok())
+        .and_then(|t| wsos_manifest::Manifest::parse(t).ok());
+    let mut files: Vec<(String, [u8; 32])> = Vec::new();
+    let layers: Vec<Vec<Entry<'_>>> = [section("rootfs"), spec.base.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|l| entries(l))
+        .collect::<Result<_, _>>()?;
+    for path in manifest.iter().flat_map(|m| &m.programs).flat_map(|p| &p.config) {
+        if files.iter().any(|(p, _)| p == path) {
+            continue;
+        }
+        let name = path.trim_start_matches('/').as_bytes();
+        let found = layers.iter().find_map(|l| l.iter().rev().find(|(n, _)| *n == name));
+        match found {
+            Some((_, data)) => files.push((path.clone(), Sha256::digest(data).into())),
+            None if spec.base.is_none() && section("base").is_some() => return Ok(None),
+            None => return Err(format!("config: {path} is not in the release")),
+        }
+    }
+    Ok((!files.is_empty()).then(|| wsos_manifest::configs::section(&files)))
+}
+
 /// Ссылка на архив базы — текст раздела `base`.
 pub fn base_ref(archive: &[u8]) -> Vec<u8> {
     format!("{} {}", hex(&Sha256::digest(archive)), archive.len()).into_bytes()
@@ -477,6 +506,9 @@ pub fn write(out: &Path, mut spec: Spec) -> Result<Written, String> {
     for w in php_warnings(&spec) {
         eprintln!("wsos: {w}");
     }
+    if let Some(text) = config_section(&spec)? {
+        spec.add(wsos_manifest::configs::SECTION, text.into_bytes());
+    }
     // Секреты в контейнере — файл только для владельца (аудит 2026-12-17,
     // P2-H7); база секретов не несёт.
     let private = spec.sections.iter().any(|(n, _)| *n == "secrets");
@@ -590,6 +622,31 @@ mod tests {
         // Каждый раздел — с границы 4 КиБ.
         assert_eq!(parsed[1].offset, 2 * ALIGN as u64);
         assert_eq!(parsed[1].len, 64);
+    }
+
+    #[test]
+    fn config_files_are_named_with_their_hashes() {
+        let manifest = b"[program.a]\ncommand = [\"/bin/a\"]\nprofile = \"go\"\nconfig = [\"/app/a.conf\", \"/etc/b.conf\"]\n";
+        let cpio = |files: &[(&str, &str)]| {
+            let mut c = Cpio::new();
+            for (name, data) in files {
+                c.entry(name.as_bytes(), 0o100_644, data.as_bytes());
+            }
+            c.finish()
+        };
+        let mut spec = Spec::default();
+        spec.add("rootfs", cpio(&[("app/a.conf", "new")]));
+        spec.add("manifest", manifest.to_vec());
+        assert!(config_section(&spec).is_err());
+        spec.set_base(cpio(&[("app/a.conf", "old"), ("etc/b.conf", "b")]));
+        let text = config_section(&spec).unwrap().unwrap();
+        let files = wsos_manifest::configs::parse_section(text.as_bytes()).unwrap();
+        let sha = |d: &str| -> [u8; 32] { Sha256::digest(d.as_bytes()).into() };
+        let want = [("/app/a.conf".to_string(), sha("new")), ("/etc/b.conf".to_string(), sha("b"))];
+        assert_eq!(files, want);
+        // База известна только ссылкой.
+        spec.base = None;
+        assert_eq!(config_section(&spec).unwrap(), None);
     }
 
     #[test]

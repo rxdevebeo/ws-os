@@ -624,6 +624,7 @@ fn foreign_code_is_hidden() {
     let view = |own: &[&str], foreign: &[&str]| {
         Some(Arc::new(View {
             mounts: Vec::new(),
+            fixed: Vec::new(),
             own: s(own),
             foreign: s(foreign),
         }))

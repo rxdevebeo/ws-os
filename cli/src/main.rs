@@ -27,6 +27,7 @@ macro_rules! say_raw {
 }
 
 mod bundle;
+mod configs;
 mod console;
 mod dev;
 mod devkeys;
@@ -110,7 +111,7 @@ Deployment and operations (HOST: address or user@address of the SSH console):
               [--key KEY] [--no-reboot | --live [--exclusive]] [--check URL]
               [--work DIR] [--skip-native-check] [--same-rights] [--hold]
               [--dir .wsos | --untested]
-              [--kernel FILE | --image-kernel]
+              [--kernel FILE | --image-kernel] [--config release|keep]
       build a release (base DIR, the app DIR as /app), sign it, upload it to
       the inactive slot and reboot into it. The base is uploaded only if the
       server has a different one. --check URL: wait 120 s for a 2xx and
@@ -137,6 +138,9 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       --kernel FILE: the release brings its own kernel (the .kernel file of
       tools/build.sh); the image must accept it (secret release/kernel =
       allow). --image-kernel: back to the kernel of the image.
+      --config: a config file edited from the console (wsos config edit) that
+      differs in this release stops the deployment; release takes the file of
+      the release, keep keeps the edit (admin key).
       tools/wsos deploy builds the default Bun base when --base is missing.
       --base here and in dev is a directory or a ready archive (OUT.base of wsos bundle): the
       archive is the same on Linux, macOS and Windows.
@@ -148,6 +152,10 @@ Deployment and operations (HOST: address or user@address of the SSH console):
   wsos logs HOST [N|-f]                kernel and program log (default -f)
   wsos rollback HOST [--no-reboot]     previous release (or cancel the trial)
   wsos confirm HOST                    confirm a trial release
+  wsos config edit HOST PROGRAM PATH   edit a config file of a program (config = [...]
+      in the manifest) without a release: opens it in VISUAL or EDITOR, shows
+      the difference, sends it; the server checks it (config_check), restarts
+      the program and returns the previous file if it does not come up
   wsos backup HOST FILE.tar [--data-only] [--snapshot NAME]
       volume export; without --data-only it includes the kernel's own files
       (secrets, login keys, certificates: keep it like keys)
@@ -287,6 +295,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
             rest,
             &[
                 "manifest", "app", "base", "site", "check", "key", "work", "kernel", "dir",
+                "config",
             ],
             &[
                 "no-reboot",
@@ -360,6 +369,10 @@ fn run(args: &[String]) -> Result<(), Failure> {
             let a = Args::parse_with(rest, &[], &["no-reboot"])?;
             Ok(console::rollback(a.one("HOST")?, !a.on("no-reboot"))?)
         }
+        "config" => match Args::parse(rest, &[])?.positional.as_slice() {
+            ["edit", host, program, path] => Ok(configs::edit(host, program, path)?),
+            _ => Err(usage("config edit HOST PROGRAM PATH")),
+        },
         "confirm" => Ok(console::confirm(Args::parse(rest, &[])?.one("HOST")?)?),
         "backup" => {
             let a = Args::parse_with(rest, &["snapshot"], &["data-only"])?;
@@ -628,6 +641,12 @@ fn deploy(a: &Args) -> Result<(), Failure> {
         live: a.on("live"),
         exclusive: a.on("exclusive"),
         hold: a.on("hold"),
+        config: match a.flag("config") {
+            Some(c) if !matches!(c, "release" | "keep") => {
+                return Err(usage("deploy: --config release or --config keep"));
+            }
+            c => c,
+        },
         same_rights: a.on("same-rights"),
         tested: (!a.on("untested"))
             .then(|| PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR))),

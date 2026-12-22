@@ -357,5 +357,8 @@ pub fn text() -> String {
     for p in &problems {
         let _ = writeln!(t, "{}: {} (see {})", p.code, p.text, p.next());
     }
+    for line in crate::apps::get().map(crate::configs::notes).unwrap_or_default() {
+        let _ = writeln!(t, "config {line} (see config)");
+    }
     t
 }

@@ -106,6 +106,51 @@ Instances restart one at a time: with more than one there is no downtime. The
 file in `/run/secrets` is updated at once, the environment only after `restart`.
 Changes survive reboots and releases.
 
+### Edit a config file
+
+`my.cnf`, `php.ini` or a `Caddyfile` of the release can change without a release
+if the manifest names it:
+
+```toml
+[program.db]
+config = ["/app/my.cnf"]
+config_check = ["/bin/mariadbd", "--defaults-file=/app/my.cnf", "--verbose", "--help"]
+config_check_error = "[ERROR]"
+```
+
+| What | Command |
+| --- | --- |
+| Edit in your editor, see the difference, send | `tools/wsos config edit HOST db /app/my.cnf` |
+| Files, their source and hash | `ssh HOST config` |
+| Take the file | `ssh HOST config get db /app/my.cnf > my.cnf` |
+| Send a new one | `ssh HOST config set db /app/my.cnf < my.cnf` |
+| Return to the file of the release | `ssh HOST config reset db /app/my.cnf` |
+
+- **Check first.** The server runs `config_check` with the new file at its usual
+  path, with the profile of the program but without its `/data` and the network, for 60 s at
+  most. A non-zero exit code, or the text of `config_check_error` in the output,
+  refuses the file; the running program is not touched. `config_check` is
+  optional, but without it a mistake that does not stop the program from starting
+  goes unnoticed.
+- **Then a restart**, one instance at a time. If the program does not come up,
+  the previous file returns. `--no-restart` leaves the restart to you.
+- **Limits.** UTF-8 text up to 64 KiB, 16 files per program. The program itself
+  can only read the file. The journal gets the name and the SHA-256, not the
+  text.
+- **Rights.** A config file can make a program run other code, so only an admin
+  key or one with the group `app-config` may change it; a deploy key may not.
+
+An edit survives reboots and belongs to the file it was made from. When a new
+release brings another version of that file, the deployment stops before anything
+is stored and names the file. Copy the edit to the repository and deploy again,
+or choose: `tools/wsos deploy … --config release` takes the file of the release,
+`--config keep` keeps the edit (an admin key only). The same check repeats when a
+stored release is applied with `release live`. A rollback brings back the old file
+together with its edit. `status` reminds you of edits that are not in the release.
+
+`state export` holds only the hash of an edited file, not its text: move the
+files themselves with `config get` and `config set`.
+
 ### The vault key in the TPM
 
 On a machine with a TPM the image holds no secrets. They are on the volume under

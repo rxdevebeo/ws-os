@@ -2341,6 +2341,10 @@ fn outbound(proc: &super::Process, ip: IpAddr, port: u16) -> Result<(), i64> {
     if proc.policy.may_connect(ip, port) {
         return Ok(());
     }
+    // Проверка конфига: отказ не в счёт программы и не повод отменить пробу.
+    if proc.policy.is_check() {
+        return Err(-EACCES);
+    }
     crate::metrics::USER_OUTBOUND_DENIED.inc();
     crate::breach::report(proc, crate::breach::Act::Outbound, &alloc::format!("{}", SocketAddr::new(ip, port)));
     // В лог — первые отказы, новые адреса и дальше всё реже: программа может

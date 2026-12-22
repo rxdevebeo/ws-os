@@ -46,6 +46,7 @@ impl Manifest {
                     none.allow.clear();
                     (none.port, none.control) = (None, None);
                     (none.tls, none.acme, none.notify) = (false, false, false);
+                    none.config.clear();
                     program_diff(&none, n, &mut out);
                 }
                 Some(o) => program_diff(o, n, &mut out),
@@ -124,7 +125,7 @@ impl Manifest {
         // берёт адреса, имена, время и сертификаты.
         if self.rules_reset != new.rules_reset {
             out.push(String::from(
-                "~ rules_reset: console rules, secrets, env and key revocations are dropped",
+                "~ rules_reset: console rules, secrets, env, config edits and key revocations are dropped",
             ));
         }
         if self.tpm_required != new.tpm_required {
@@ -324,6 +325,9 @@ fn unseen_program(o: &Program, n: &Program, out: &mut Vec<String>) {
         acme: _,
         notify: _,
         seal_keep: _,
+        config,
+        config_check,
+        config_check_error,
     } = o;
     changed(&format!("restart {name}"), restart, &n.restart, out);
     changed(
@@ -335,6 +339,15 @@ fn unseen_program(o: &Program, n: &Program, out: &mut Vec<String>) {
     changed(&format!("health {name}"), health, &n.health, out);
     changed(&format!("ready {name}"), ready, &n.ready, out);
     changed(&format!("stop_first {name}"), stop_first, &n.stop_first, out);
+    for p in n.config.iter().filter(|p| !config.contains(p)) {
+        out.push(format!("+ config {name}: {p} can be changed from the console"));
+    }
+    for p in config.iter().filter(|p| !n.config.contains(p)) {
+        out.push(format!("- config {name}: {p}"));
+    }
+    if *config_check != n.config_check || *config_check_error != n.config_check_error {
+        out.push(format!("~ config_check {name}"));
+    }
 }
 
 /// Чьи данные видит процесс и после кого он стартует.

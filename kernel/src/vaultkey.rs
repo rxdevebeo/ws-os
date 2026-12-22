@@ -623,6 +623,7 @@ async fn activate() {
     carried |= crate::signals::init(m);
     crate::vault::init(m);
     carried |= crate::envset::init(m);
+    crate::configs::init(m);
     crate::quarantine::init();
     if carried
         && let Err(e) = crate::state::save().await

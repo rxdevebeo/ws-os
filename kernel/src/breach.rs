@@ -107,7 +107,8 @@ static STATE: IrqMutex<State> = IrqMutex::new(
 /// Процесс `proc` сделал запрещённое: `what` — вызов, адрес или путь.
 pub fn report(proc: &Process, act: Act, what: &str) {
     let program = &proc.policy.name;
-    if program.is_empty() || proc.policy.is_unrestricted() || proc.policy.is_ssh() {
+    // Отказ проверке конфига не улика против программы и её посетителей.
+    if program.is_empty() || proc.policy.is_unrestricted() || proc.policy.is_ssh() || proc.policy.is_check() {
         return;
     }
     crate::metrics::BREACHES.inc();

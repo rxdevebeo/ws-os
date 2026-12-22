@@ -20,9 +20,9 @@ key may do.
 | Network | `net`, `resolve NAME` (answers of all DNS servers), `connect PROGRAM HOST:PORT` and `probe PROGRAM http://…` (by the program's `outbound` rules), `capture` (frames as pcap) |
 | Rules | `rules`, `rules confirm`, `rules reset`, `allow`, `outbound`, `out`, `out approve CHANNEL ADDRESS`, `out deny CHANNEL ADDRESS` ([EGRESS.md](EGRESS.md#application-addresses-to--dynamic)) |
 | Programs | `restart`, `start` (a program stopped by its own restart policy), `jobs`, `run`, `cache`, `purge` |
-| Settings and secrets | `env`, `env set`, `env del`, `secrets`, `secret`, `tls`, `tls set`, `tls reset`, `tls renew` |
+| Settings and secrets | `env`, `env set`, `env del`, `config`, `config get`, `config set`, `config reset` ([files the manifest allows](OPERATIONS.md#edit-a-config-file)), `secrets`, `secret`, `tls`, `tls set`, `tls reset`, `tls renew` |
 | Keys | `keys`, `key`, `audit rekey`, `vault` (is the vault key sealed and for which kernels), `vault spare [new]`, `vault recover < KEY`, `vault reset [confirm]` |
-| Releases | `release`, `release manifest`, `release set`, `release live [--exclusive]`, `release confirm`, `release cancel`, `release rollback [--data [SNAPSHOT]]`, `release key [revoke [FINGERPRINT]]` |
+| Releases | `release`, `release manifest`, `release set`, `release live [--exclusive]` (both take `--config release` or `--config keep`), `release confirm`, `release cancel`, `release rollback [--data [SNAPSHOT]]`, `release key [revoke [FINGERPRINT]]` |
 | Boot | `boot`, `boot crash`, `boot confirm`, `boot clear`, `reboot` (in the interactive shell, `reboot now`: a word typed by accident does not take the machine down) |
 | Changes by request | `propose COMMAND`, `proposals`, `approve`, `reject`, `plan`, `plan check`, `plan propose` |
 | Diagnostics | `locks`, `locks order`, `locks reset`, `profile [seconds]` (samples of CPU 0 at 1 kHz, up to 16 s; names come from `tools/profile.py`), `signal` |

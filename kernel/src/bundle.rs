@@ -136,7 +136,7 @@ pub fn sections(addr: u64, len: u64) -> Ramdisk {
             wsos_manifest::needs::SECTION => {
                 out.needs = Some(&bytes[off as usize..(off + size) as usize]);
             }
-            "base" => {}
+            "base" | wsos_manifest::configs::SECTION => {}
             other => log!("bundle", "unknown section {other}"),
         }
         log!("bundle", "{name}: {} KiB", size / 1024);

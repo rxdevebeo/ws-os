@@ -109,6 +109,13 @@
 //! tmp_mib = 64                      # свои файлы в /tmp (по умолчанию — половина
 //!                                   # общего предела /tmp); чистятся при
 //!                                   # перезапуске
+//! config = ["/app/my.cnf"]          # файлы выпуска, которые владелец меняет с
+//!                                   # консоли (config set) без выпуска; сама
+//!                                   # программа их только читает (configs.rs)
+//! config_check = ["/bin/mariadbd", "--defaults-file=/app/my.cnf", "--verbose", "--help"]
+//!                                   # проверка нового файла: видит его на
+//!                                   # обычном месте, код не 0 — отказ
+//! config_check_error = "[ERROR]"    # и такой текст в её выводе — отказ
 //! restart = true                    # у программы с портом или tls — всегда
 //! stop_timeout_s = 10               # остановка: дождаться начатых запросов,
 //!                                   # SIGTERM, через столько секунд — SIGKILL
@@ -208,6 +215,7 @@ pub mod base;
 pub mod bundle;
 pub mod capture;
 pub mod commands;
+pub mod configs;
 pub mod contracts;
 pub mod dns;
 pub mod envset;
@@ -1275,6 +1283,12 @@ pub struct Program {
     /// каталоге, порты `listen`) — при подмене выпуска прежний сначала
     /// останавливается, а неизменённую программу подмена не трогает.
     pub stop_first: bool,
+    /// Файлы выпуска, которые меняет консоль (`config`, [`configs`]).
+    pub config: Vec<String>,
+    /// Команда проверки нового файла (`config_check`); пусто — её нет.
+    pub config_check: Vec<String>,
+    /// Текст в выводе проверки, который тоже считается ошибкой.
+    pub config_check_error: Option<String>,
 }
 
 /// Проверка живости: период, срок ответа и неудач подряд до перезапуска.
@@ -1459,6 +1473,16 @@ impl Manifest {
                 return Err(Error {
                     line: 0,
                     msg: "writable: a directory in the code of another program",
+                });
+            }
+        }
+        for p in &self.programs {
+            let Process { code, foreign_code, .. } = &p.process;
+            let hidden = |path: &String| wsos_tmpfs::hides(code, foreign_code, path);
+            if p.config.iter().any(hidden) {
+                return Err(Error {
+                    line: 0,
+                    msg: "config: a file in the code of another program",
                 });
             }
         }
@@ -1911,6 +1935,42 @@ impl Manifest {
                         "ready",
                         "ready: \"/path\" (up to 128 characters) at a program with a port",
                     )?;
+                    let config = match keys.list("config")? {
+                        Some((list, l)) => release_paths(list)
+                            .filter(|c| {
+                                c.len() <= configs::MAX_PATHS
+                                    && c.iter().all(|p| !p.contains(char::is_whitespace))
+                                    && c.iter().all(|p| process.writable.iter().all(|w| !under(p, w)))
+                                    && !c.contains(&process.command[0])
+                            })
+                            .ok_or(err(
+                                l,
+                                "config: 1..16 files of the release (\"/app/my.cnf\") without spaces, each once, not in writable, /data, /tmp, /proc, /sys, /dev, /run and not the command",
+                            ))?,
+                        None => Vec::new(),
+                    };
+                    let config_check = match keys.list("config_check")? {
+                        Some((list, l)) => {
+                            let ok = !config.is_empty()
+                                && list.first().is_some_and(|c| c.starts_with('/'))
+                                && list.first().is_some_and(|c| !under(c, "/data") && !under(c, "/tmp"));
+                            ok.then_some(list).ok_or(err(
+                                l,
+                                "config_check: a command of the release (\"/path\", \"arg\"), only with config",
+                            ))?
+                        }
+                        None => Vec::new(),
+                    };
+                    let config_check_error = match keys.string("config_check_error")? {
+                        Some((text, l)) => {
+                            let ok = !config_check.is_empty() && (1..=128).contains(&text.len());
+                            Some(ok.then_some(text).ok_or(err(
+                                l,
+                                "config_check_error: 1..128 bytes of the output that mean an error, only with config_check",
+                            ))?)
+                        }
+                        None => None,
+                    };
                     let background = port_v.is_none() && !tls && listen.is_empty();
                     process.budget.settle_heap(background, port_v.is_some() || tls);
                     m.programs.push(Program {
@@ -1930,6 +1990,9 @@ impl Manifest {
                         ready,
                         seal_keep,
                         stop_first,
+                        config,
+                        config_check,
+                        config_check_error,
                     });
                 }
                 "job" => {

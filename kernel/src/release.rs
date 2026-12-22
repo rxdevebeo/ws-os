@@ -2475,6 +2475,7 @@ impl Writer {
                 "manifest" => "manifest",
                 "kernel.ref" => "kernel.ref",
                 wsos_manifest::needs::SECTION => wsos_manifest::needs::SECTION,
+                wsos_manifest::configs::SECTION => wsos_manifest::configs::SECTION,
                 _ => continue,
             };
             // Манифест — для проверки формата данных (О9), прав и
@@ -2485,7 +2486,12 @@ impl Writer {
                     "manifest section is too long: the release is not stored",
                 ));
             }
-            if name != "manifest" && s.len > bnd::MAX_BASE_REF {
+            let most = match name {
+                "manifest" => MAX_MANIFEST,
+                wsos_manifest::configs::SECTION => wsos_manifest::configs::MAX_SECTION,
+                _ => bnd::MAX_BASE_REF,
+            };
+            if s.len > most {
                 return Err(alloc::format!("section {name} is too long"));
             }
             self.capture.push((
@@ -2531,7 +2537,11 @@ impl Writer {
 ///
 /// Под уже взятым [`begin`]. `image_kernel` — с работающего ядра выпуска
 /// можно вернуться на ядро образа.
-pub async fn set_held(src: &mut impl Source, image_kernel: bool) -> Result<String, Refusal> {
+pub async fn set_held(
+    src: &mut impl Source,
+    image_kernel: bool,
+    config: Option<wsos_manifest::configs::Choice>,
+) -> Result<String, Refusal> {
     crate::vaultkey::ready()?;
     let (slot, start, max, key) = {
         let mut g = STATE.lock();
@@ -2774,6 +2784,12 @@ pub async fn set_held(src: &mut impl Source, image_kernel: bool) -> Result<Strin
             p.process.name
         )));
     }
+    // Правки конфигов с консоли, которых новый выпуск не знает.
+    let configs = match &manifest {
+        Some(m) => crate::configs::accept(m, w.section(wsos_manifest::configs::SECTION), config)?,
+        None => crate::configs::Verdict::default(),
+    };
+    crate::configs::adopt(&configs).await?;
     // Что новый манифест меняет в правах — в ответ и журнал (аудит
     // 2026-12-14, п. 3.4: раньше `release set` молчал).
     let rights = manifest_diff(RUNNING_PARTS.lock().0, w.section("manifest"));
@@ -2865,6 +2881,7 @@ pub async fn set_held(src: &mut impl Source, image_kernel: bool) -> Result<Strin
     drop(g);
     learn(sha256, sig.0.key, kernel, floors);
     arm_expiry(slot);
+    let config_note = &configs.note;
     crate::audit::record(
         "release",
         &alloc::format!(
@@ -2903,7 +2920,7 @@ pub async fn set_held(src: &mut impl Source, image_kernel: bool) -> Result<Strin
         crate::audit::record("release", kernel_note.trim_end());
     }
     Ok(alloc::format!(
-        "release {} ({} KiB{base_note}) stored in slot {}, signature ok\n{kernel_note}{rights}it is tried from the next boot (ssh HOST reboot) within {} h, otherwise cancelled; not confirmed in {} boots — back to the release in effect\n",
+        "release {} ({} KiB{base_note}) stored in slot {}, signature ok\n{kernel_note}{rights}{config_note}it is tried from the next boot (ssh HOST reboot) within {} h, otherwise cancelled; not confirmed in {} boots — back to the release in effect\n",
         rel::short(&id),
         len / 1024,
         slot_name(slot),

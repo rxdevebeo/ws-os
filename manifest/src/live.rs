@@ -23,11 +23,11 @@ impl Manifest {
 
     /// Программы, которых подмена на `new` не касается: две версии рядом не
     /// живут (`replace = "stop-first"`), а менять нечего. Команда с файлами
-    /// `/app` меняется с каждым выпуском.
+    /// `/app` и файлы `config` меняются с выпуском.
     pub fn kept_programs(&self, new: &Manifest) -> Vec<String> {
         let from_release = |p: &Program| {
             let mut texts = p.process.command.iter().chain(&p.process.env);
-            texts.any(|t| t.contains("/app"))
+            !p.config.is_empty() || texts.any(|t| t.contains("/app"))
         };
         new.programs
             .iter()

@@ -436,6 +436,8 @@ pub struct Policy {
     pub data_read_only: bool,
     /// Читает сведения о всей машине в `/sys/wsos` (`machine_stats`).
     pub machine_stats: bool,
+    /// Вывод процесса — сюда, а не в лог (проверка конфига).
+    pub capture: Option<Arc<IrqMutex<wsos_manifest::configs::Report>>>,
 }
 
 /// Как программа слушает порт.
@@ -469,6 +471,7 @@ impl Policy {
             db: None,
             data_read_only: false,
             machine_stats: true,
+            capture: None,
         }
     }
 
@@ -509,6 +512,7 @@ impl Policy {
             db: None,
             data_read_only: false,
             machine_stats: false,
+            capture: None,
         }
     }
 
@@ -636,7 +640,18 @@ impl Policy {
         }
     }
 
+    /// Процесс — `config_check`: имя у него как у программы, поэтому всё, что
+    /// решают по имени (правила сети, учёт взломов, проба выпуска), его
+    /// исключает.
+    pub fn is_check(&self) -> bool {
+        self.capture.is_some()
+    }
+
     pub fn may_connect(&self, ip: IpAddr, port: u16) -> bool {
+        // Проверке конфига сеть не нужна.
+        if self.is_check() {
+            return false;
+        }
         if self.is_unrestricted() {
             return true;
         }
@@ -784,14 +799,76 @@ fn start(
     extra: &[String],
     generation: u32,
 ) -> Result<Arc<Process>, user::elf::ElfError> {
+    start_as(m, p, name, program, extra, generation, None)
+}
+
+/// Проверка конфига вместо самой программы: права её, порты — нет.
+struct Trial<'a> {
+    command: &'a [String],
+    configs: Vec<(String, Arc<str>)>,
+    report: Arc<IrqMutex<wsos_manifest::configs::Report>>,
+}
+
+/// `config_check` программы с файлами `configs`: код возврата и вывод. Дольше
+/// срока — `SIGKILL`, код 137.
+pub async fn check_config(
+    p: &'static wsos_manifest::Program,
+    configs: Vec<(String, Arc<str>)>,
+) -> Result<(i32, wsos_manifest::configs::Report), user::elf::ElfError> {
+    use embassy_futures::select::{Either, select};
+    use wsos_manifest::configs::{CHECK_TIMEOUT_S, Report};
+    let m = get().ok_or(user::elf::ElfError::Unsupported("no manifest"))?;
+    let generation = live();
+    let name = alloc::format!("{}.check", p.process.name);
+    let report = Arc::new(IrqMutex::new("config check", Report::new(p.config_check_error.clone())));
+    let trial = Trial {
+        command: &p.config_check,
+        configs,
+        report: report.clone(),
+    };
+    let mut extra = alloc::vec![String::from("WSOS_INSTANCE=0")];
+    extra.extend(p.port.map(|port| alloc::format!("PORT={port}")));
+    let started = start_as(m, &p.process, &name, None, &extra, generation, Some(trial));
+    let code = match &started {
+        Ok(proc) => {
+            let limit = crate::timer::sleep_ms(u64::from(CHECK_TIMEOUT_S) * 1000);
+            let code = match select(proc.finished(), limit).await {
+                Either::First(code) => code,
+                Either::Second(()) => {
+                    proc.kill();
+                    proc.finished().await;
+                    137
+                }
+            };
+            proc.end_output();
+            code
+        }
+        Err(_) => 0,
+    };
+    crate::fs::end_trial(generation, &name);
+    started?;
+    let report = core::mem::replace(&mut *report.lock(), Report::new(None));
+    Ok((code, report))
+}
+
+fn start_as(
+    m: &'static Manifest,
+    p: &'static wsos_manifest::Process,
+    name: &str,
+    program: Option<usize>,
+    extra: &[String],
+    generation: u32,
+    trial: Option<Trial<'_>>,
+) -> Result<Arc<Process>, user::elf::ElfError> {
     if held(m, p) {
         return Err(user::elf::ElfError::Unsupported("in quarantine"));
     }
     // `{PORT}` в `command` — порт экземпляра: `php -S` и другие серверы берут
     // адрес из аргументов, а не из окружения.
     let port = extra.iter().find_map(|e| e.strip_prefix("PORT="));
-    let args: Vec<String> = p
-        .command
+    let args: Vec<String> = trial
+        .as_ref()
+        .map_or(&p.command[..], |t| t.command)
         .iter()
         .map(|a| port.map_or_else(|| a.clone(), |port| a.replace("{PORT}", port)))
         .collect();
@@ -807,7 +884,11 @@ fn start(
     let sealed = spec
         .filter(|s| s.seal)
         .and_then(|prog| p.profile.sealed_keeping(&prog.seal_keep));
-    let binds = crate::fs::areas(generation, p, name).map_err(|_| {
+    let configs = match &trial {
+        Some(t) => t.configs.clone(),
+        None => crate::configs::for_process(m, &p.name, generation),
+    };
+    let binds = crate::fs::areas(generation, p, name, &configs, trial.is_some()).map_err(|_| {
         user::elf::ElfError::Unsupported(
             "no room for the /data and /tmp areas or no directory for writable",
         )
@@ -815,12 +896,12 @@ fn start(
     let alone = m.areas().len() < 2;
     let (mib, files) = (p.budget.data_mib, p.budget.data_files);
     let data = crate::fs::limit_area(&p.area, mib, files, alone);
-    let files = p.files.then(|| {
+    let files = (p.files && trial.is_none()).then(|| {
         let sharing = m.files_areas().len();
         let b = &p.budget;
         crate::filestore::open_area(&p.area, b.files_mib, b.files_count, sharing)
     });
-    let db = p.db.then(|| {
+    let db = (p.db && trial.is_none()).then(|| {
         let sharing = m.db_areas().len();
         crate::dbstore::open_area(&p.area, p.budget.db_mib, sharing)
     });
@@ -839,8 +920,10 @@ fn start(
         data: Some(data),
         files,
         db,
-        data_read_only: p.data_read_only,
+        // У проверки конфига /data своя и пустая.
+        data_read_only: p.data_read_only && trial.is_none(),
         machine_stats: p.machine_stats,
+        capture: trial.map(|t| t.report),
     };
     if let Some(mode) = control {
         crate::tuning::control_started(mode);
@@ -909,6 +992,7 @@ pub fn spawn_all() {
     // Секреты программ (`vault.rs`).
     crate::vault::init(m);
     crate::envset::init(m);
+    crate::configs::init(m);
     crate::quarantine::init();
     if m.gateway != wsos_manifest::GatewayLimits::default() {
         crate::tuning::set_defaults(&m.gateway);
@@ -976,6 +1060,15 @@ pub fn start_problems() -> Vec<String> {
                         p.name
                     ));
                 }
+            }
+        }
+        let configs = m.programs.iter().filter(|q| core::ptr::eq(&q.process, p));
+        for path in configs.flat_map(|q| &q.config) {
+            if !crate::fs::is_release_path(live(), path, false) {
+                out.push(alloc::format!(
+                    "{}: config: {path} is not a file of the image (or goes through a link)",
+                    p.name
+                ));
             }
         }
         // Программа без секретов на томе не запущена, а ждёт их.
@@ -1995,6 +2088,7 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
     }
     crate::audit::record("restart-console", name);
     let (name, timeout_s): (&'static str, u32) = (&p.process.name, p.stop_timeout_s);
+    let listen: &'static [u16] = &p.listen;
     // По одному экземпляру (FAILURES В8): не стал готов — остальные не
     // трогаются, а изменения секретов и окружения с консоли, не проверенные
     // перезапуском, откатываются, и экземпляр поднимается с прежними.
@@ -2002,7 +2096,12 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
         let total = list.len();
         let mut failed = None;
         for (i, (pname, port)) in list.into_iter().enumerate() {
-            if !restart_one(&pname, port, timeout_s).await {
+            let pid = user::find_process(&pname).map(|p| p.pid);
+            let mut up = restart_one(&pname, port, timeout_s).await;
+            if let (true, None, Some(pid)) = (up, port, pid) {
+                up = replaced_well(&pname, pid, listen).await;
+            }
+            if !up {
                 failed = Some((pname, port, total - i - 1));
                 break;
             }
@@ -2011,6 +2110,7 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
             None => {
                 crate::vault::settle(name);
                 crate::envset::settle(name);
+                crate::configs::settle(name);
                 log!("apps", "restart {name}: done");
             }
             Some((pname, port, left)) => {
@@ -2023,7 +2123,8 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
                 crate::audit::record("restart-failed", &pname);
                 let secrets = crate::vault::revert(name).await;
                 let env = crate::envset::revert(name).await;
-                if secrets || env {
+                let configs = crate::configs::revert(name).await;
+                if secrets || env || configs {
                     log!(
                         "apps",
                         "restart {name}: console changes reverted, restarting {pname} with the previous values"
@@ -2039,6 +2140,49 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
         RESTARTING.lock().retain(|x| x != name);
     });
     Ok(n)
+}
+
+/// Идёт ли перезапуск программы командой `restart`.
+pub fn restarting(name: &str) -> bool {
+    RESTARTING.lock().iter().any(|x| x == name)
+}
+
+/// Запускает остановленные экземпляры программы: сколько их.
+pub fn start_stopped(name: &str) -> usize {
+    let program = get().and_then(|m| m.programs.iter().find(|p| p.process.name == name));
+    let stopped = program.map(instances_of).unwrap_or_default();
+    stopped
+        .iter()
+        .filter(|(n, _)| user::find_process(n).is_none() && user::request_start(n).is_ok())
+        .count()
+}
+
+/// Сколько процесс без портов должен проработать после перезапуска, мс.
+const RESTART_ALIVE_MS: u64 = 5_000;
+
+/// Поднялся ли после перезапуска процесс `old` программы без внешнего порта
+/// (база, рабочий процесс): замена слушает `listen`, а без него работает
+/// [`RESTART_ALIVE_MS`]. Вышла раньше — нет. Долгое восстановление базы —
+/// не отказ: к сроку она жива.
+async fn replaced_well(pname: &str, old: u32, listen: &[u16]) -> bool {
+    let start = crate::time::uptime_us();
+    let mut seen: Option<Arc<Process>> = None;
+    loop {
+        let waited = crate::time::uptime_us().saturating_sub(start) / 1000;
+        match &seen {
+            None => seen = user::find_process(pname).filter(|p| p.pid != old),
+            Some(p) if p.finished_code().is_some() => return p.finished_code() == Some(0),
+            Some(_) if !listen.is_empty() && listen.iter().all(|&port| tcp::pool_exists(port)) => {
+                return true;
+            }
+            Some(_) if listen.is_empty() && waited >= RESTART_ALIVE_MS => return true,
+            Some(_) => {}
+        }
+        if waited >= RESTART_READY_MS {
+            return seen.is_some();
+        }
+        crate::timer::sleep_ms(STOP_POLL_MS).await;
+    }
 }
 
 /// Мягкий перезапуск одного экземпляра: вывод из выбора, остановка, ждать,

@@ -200,6 +200,21 @@ impl Console {
             .ok_or_else(|| format!("{}: {status}", args.join(" ")))
     }
 
+    /// Вывод команды байт в байт (файл с сервера).
+    pub fn bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        let out = self
+            .command(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(spawn_error)?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        Err(if text.is_empty() { format!("{}: {}", args.join(" "), out.status) } else { text })
+    }
+
     /// Вывод команды. `Err` — вывод при неуспехе (в нём причина от ядра).
     pub fn output(&self, args: &[&str]) -> Result<String, String> {
         self.feed(args, &mut std::io::empty())
@@ -514,6 +529,8 @@ pub struct Deploy<'a> {
     pub exclusive: bool,
     /// Падения и ошибки программ пробу не отменяют (`release set --hold`).
     pub hold: bool,
+    /// Правленный с консоли конфиг разошёлся с выпуском: `release` или `keep`.
+    pub config: Option<&'a str>,
     /// Отказаться, если выпуск меняет права программ (`--same-rights`).
     pub same_rights: bool,
     /// Каталог сеансов `wsos dev`, которые должны были проверить этот код
@@ -692,6 +709,9 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         if on {
             args.push(flag);
         }
+    }
+    if let Some(choice) = d.config {
+        args.extend(["--config", choice]);
     }
     let out = console.feed_showing(&args, &mut input, |l| l.starts_with("job "))?;
     println!("{out}");

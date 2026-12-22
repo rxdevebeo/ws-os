@@ -1206,6 +1206,9 @@ pub const AREAS: &str = ".apps";
 /// Свои копии каталогов выпуска (`writable` манифеста) в `/tmp`: процесс
 /// `app.0` видит `/tmp/.rw/app.0/0` как первый каталог своего списка.
 const COPIES: &str = "/tmp/.rw";
+/// Конфиги с консоли (`configs.rs`) процесса и всё своё у проверки конфига:
+/// `/tmp/.cfg/app.0/0` — первый файл.
+const CONFIGS: &str = "/tmp/.cfg";
 
 /// `path` — каталог выпуска, и путь к нему не идёт через ссылки: правила
 /// `code` и `writable` сравнивают пути после раскрытия ссылок.
@@ -1217,14 +1220,26 @@ pub fn is_release_path(generation: u32, path: &str, directory: bool) -> bool {
 /// Создаёт области процесса `instance` программы `p` (`/data` — если есть сам
 /// `/data`) в поколении `generation` и возвращает дерево его глазами.
 /// Каталоги `writable` копируются из выпуска заново: правки прошлого запуска
-/// не переживают перезапуск, как и `/tmp`.
+/// не переживают перезапуск, как и `/tmp`. `configs` — файлы выпуска с
+/// правкой: путь и текст. `trial` — проверка конфига: `/data` и `/tmp` у неё
+/// свои и пустые, уходят с [`end_trial`].
 pub fn areas(
     generation: u32,
     p: &wsos_manifest::Process,
     instance: &str,
+    configs: &[(String, Arc<str>)],
+    trial: bool,
 ) -> Result<wsos_tmpfs::Binds, i64> {
-    let data = area_dir(&p.area);
-    let tmp = alloc::format!("/tmp/{AREAS}/{}", p.name);
+    let own = alloc::format!("{CONFIGS}/{instance}");
+    let (data, tmp) = if trial {
+        (alloc::format!("{own}/data"), alloc::format!("{own}/tmp"))
+    } else {
+        (area_dir(&p.area), alloc::format!("/tmp/{AREAS}/{}", p.name))
+    };
+    let mut texts = Vec::new();
+    for (_, text) in configs {
+        texts.push(MemFile::new(text.as_bytes())?);
+    }
     let copies = alloc::format!("{COPIES}/{instance}");
     let mut mounts = Vec::new();
     with(generation, |t| -> Result<(), i64> {
@@ -1236,7 +1251,23 @@ pub fn areas(
         if t.lookup("/", crate::volume::MOUNT, false).is_ok() {
             let top = alloc::format!("{}/{AREAS}", crate::volume::MOUNT);
             dir(t, &top, 0o700)?;
+            if !trial {
+                dir(t, &data, 0o755)?;
+            }
+        }
+        t.remove_dir(&own);
+        if trial || !configs.is_empty() {
+            dir(t, CONFIGS, 0o700)?;
+            dir(t, &own, 0o700)?;
+            t.set_area(&own, 0, |_| wsos_tmpfs::TMP_NODES_MAX);
+        }
+        if trial {
             dir(t, &data, 0o755)?;
+        }
+        for (i, ((path, _), text)) in configs.iter().zip(texts).enumerate() {
+            let to = alloc::format!("{own}/{i}");
+            t.insert(to.clone(), Kind::Mem(text), S_IFREG | 0o644)?;
+            mounts.push((path.clone(), to));
         }
         dir(t, &alloc::format!("/tmp/{AREAS}"), 0o700)?;
         dir(t, &tmp, 0o1777)?;
@@ -1264,9 +1295,15 @@ pub fn areas(
     mounts.push((String::from("/tmp"), tmp));
     Ok(Arc::new(wsos_tmpfs::View {
         mounts,
+        fixed: configs.iter().map(|(path, _)| path.clone()).collect(),
         own: p.code.clone(),
         foreign: p.foreign_code.clone(),
     }))
+}
+
+/// Файлы проверки конфига больше не нужны.
+pub fn end_trial(generation: u32, instance: &str) {
+    let _ = with(generation, |t| t.remove_dir(&alloc::format!("{CONFIGS}/{instance}")));
 }
 
 /// Новое поколение файлов программ из архивов (база, слой приложения).

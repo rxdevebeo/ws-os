@@ -265,14 +265,14 @@ pub fn parse(m: &Manifest, text: &str) -> Result<Desired, String> {
             }
             "have" => {
                 let fact = line.split_whitespace().collect::<Vec<_>>().join(" ");
-                let known = ["have key ", "have secret ", "have tls "];
+                let known = ["have key ", "have secret ", "have tls ", "have config "];
                 if known.iter().any(|k| fact.starts_with(k)) {
                     if !facts.contains(&fact) {
                         facts.push(fact);
                     }
                     Ok(())
                 } else {
-                    Err("have key, have secret or have tls")
+                    Err("have key, have secret, have tls or have config")
                 }
             }
             _ => Err("allow, outbound, noexec, signal, env set or have"),

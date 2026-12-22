@@ -160,6 +160,7 @@ fn command_facts(line: &str) -> Vec<String> {
         | Id::Noexec
         | Id::Outbound
         | Id::EnvSet
+        | Id::ConfigReset
         | Id::EnvDel => {
             if let Some(name) = args.first() {
                 out.push(crate::status::program_line(name));

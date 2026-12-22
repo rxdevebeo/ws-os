@@ -199,6 +199,11 @@ fn documented() {
         let there = doc.contains(&format!("`{}`", c.name()));
         assert!(there, "{} is not in CONSOLE.md", c.name());
     }
+    // И схема ответов — каждую группу прав.
+    let schema = include_str!("../../docs/technical/console.schema.json");
+    for g in Group::ALL {
+        assert!(schema.contains(&format!("\"{}\"", g.name())), "{}", g.name());
+    }
 }
 
 #[test]
@@ -217,7 +222,7 @@ fn answers() {
     let start = "{\"schema\":1,\"role\":\"backup\",\"commands\":[{\"command\":\"help\"";
     assert!(list.starts_with(start), "{list}");
     assert!(!list.contains("\"release\""), "{list}");
-    assert!(list_text(Role::Deploy.into()).contains("release live [--exclusive] [--hold]"));
+    assert!(list_text(Role::Deploy.into()).contains("release live [--exclusive] [--hold] [--config release | keep]"));
 }
 
 /// Команды из документа эксплуатации существуют (docs/technical/OPERATIONS.md).

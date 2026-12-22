@@ -48,6 +48,8 @@ pub enum Group {
     Propose,
     /// Желаемое состояние файлом: правила, пороги и окружение вместе.
     Config,
+    /// Конфиги программ: файлы выпуска, открытые для правки.
+    AppConfig,
 }
 
 impl Group {
@@ -69,12 +71,13 @@ impl Group {
             Group::Data => "data",
             Group::Propose => "propose",
             Group::Config => "config",
+            Group::AppConfig => "app-config",
         }
     }
 }
 
 impl Group {
-    pub const ALL: [Group; 16] = [
+    pub const ALL: [Group; 17] = [
         Group::Base,
         Group::Status,
         Group::Log,
@@ -91,6 +94,7 @@ impl Group {
         Group::Data,
         Group::Propose,
         Group::Config,
+        Group::AppConfig,
     ];
 
     /// Группа `can=ИМЯ`. `base` есть у каждого ключа, а `keys` — только у
@@ -113,6 +117,7 @@ impl Group {
             Group::Env => "can take control of programs",
             Group::Rules => "opens ports and SSH to other addresses",
             Group::Config => "opens ports to other addresses and can take control of programs",
+            Group::AppConfig => "reads program configs and can take control of programs",
             _ => return None,
         })
     }
@@ -120,7 +125,7 @@ impl Group {
 
 /// Набор групп.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Groups(u16);
+pub struct Groups(u32);
 
 impl Groups {
     pub const NONE: Groups = Groups(0);
@@ -284,8 +289,8 @@ commands! {
 
     Release "release" "" Release Read Nothing Agent Own;
     ReleaseManifest "release manifest" "" Release Read Nothing Human Text;
-    ReleaseSet "release set" "[--live [--exclusive]] [--hold] [--image-kernel] < RELEASE" Release Undo Programs Approve Outcome;
-    ReleaseLive "release live" "[--exclusive] [--hold]" Release Undo Programs Approve Outcome;
+    ReleaseSet "release set" "[--live [--exclusive]] [--hold] [--image-kernel] [--config release | keep] < RELEASE" Release Undo Programs Approve Outcome;
+    ReleaseLive "release live" "[--exclusive] [--hold] [--config release | keep]" Release Undo Programs Approve Outcome;
     ReleaseConfirm "release confirm" "" Release Final Nothing Approve Outcome;
     ReleaseCancel "release cancel" "" Release Undo Programs Agent Outcome;
     ReleaseRollback "release rollback" "" Release Undo Programs Agent Outcome;
@@ -364,6 +369,11 @@ commands! {
     Env "env" "" Env Read Nothing Human Text;
     EnvSet "env set" "PROGRAM NAME=VALUE" Env Undo Nothing Approve Outcome;
     EnvDel "env del" "PROGRAM NAME" Env Undo Nothing Approve Outcome;
+
+    Config "config" "" AppConfig Read Nothing Human Text;
+    ConfigGet "config get" "PROGRAM PATH [--release]" AppConfig Read Nothing Human Text;
+    ConfigSet "config set" "PROGRAM PATH [--from SHA256] [--no-restart] < FILE" AppConfig Undo Programs Approve Outcome;
+    ConfigReset "config reset" "PROGRAM PATH [--no-restart]" AppConfig Undo Programs Approve Outcome;
 
     StateExport "state export" "" Config Read Nothing Human Text;
     StateDiff "state diff" "< FILE" Config Read Nothing Agent Own;

@@ -680,7 +680,7 @@ fn deny(proc: &Process, profile: &str, nr: u64, sealed: bool, bit: Option<(usize
     metrics::USER_SYSCALL_DENIED.inc();
     if by_seal {
         metrics::USER_SEAL_DENIED.inc();
-    } else if !fatal {
+    } else if !fatal && !proc.policy.is_check() {
         crate::boot::trial_denial(&proc.policy.name, crate::boot::TrialDenial::Syscall);
     }
     let first =
@@ -1194,7 +1194,20 @@ impl Process {
         Self::take_lines(&mut self.state.lock(), lines)
     }
 
+    /// Незаконченные строки вывода — в [`crate::apps::Policy::capture`].
+    pub fn end_output(&self) {
+        let Some(report) = &self.policy.capture else { return };
+        let lines = core::mem::take(&mut self.state.lock().out_line);
+        for (i, line) in lines.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+            report.lock().line(i == Stream::Err as usize, line);
+        }
+    }
+
     fn output_line(&self, st: &mut ProcState, stream: Stream, line: &[u8]) {
+        if let Some(report) = &self.policy.capture {
+            report.lock().line(stream == Stream::Err, line);
+            return;
+        }
         if !Self::take_lines(st, 1 + (line.len() / OUT_LINE_UNIT) as u64) {
             return;
         }

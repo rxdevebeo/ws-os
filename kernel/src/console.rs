@@ -129,7 +129,7 @@ commands:
                role=backup  volume and db export, files list and export: for the keeper of copies
                role=agent   state, release cancel and rollback without data: for an AI agent, for a day
                can=G,G      groups of commands (see commands): status, log!, release, reboot, restart,
-                            diag, rules!, secrets!, env!, capture!, backup!, data!
+                            diag, rules!, secrets!, env!, app-config!, capture!, backup!, data!
                             (! opens data or lets its owner take control of programs)
                expires=30d  or a date or never; a restricted key needs one
                from=NET,NET login only from these networks (within the allow list of ssh)
@@ -145,8 +145,15 @@ commands:
   secret del P N  drop the console value: the image one again
   env          environment of programs: variable, source (manifest, console, secret), value
   env set P N=V  variable N of program P over the manifest (after restart P); env del P N: back to it
+  config       config files of programs that may change without a release (config = [...] in the
+               manifest): in effect from the release or the console
+  config get P F  file F of program P as is (--release: the one of the release)
+  config set P F  new text of it from stdin: config_check of the manifest, then a restart one
+               instance at a time; refused or not up: the previous file stays
+               (--from SHA256: only if the file is still that one; --no-restart)
+  config reset P F  the file of the release again
   restart P    restart program P one instance at a time, gracefully (new secrets in its environment);
-               an instance not ready in 60 s stops it: console secrets and env of P go back
+               an instance not ready in 60 s stops it: console secrets, env and configs of P go back
   start P      start program P stopped by its restart policy
   quarantine P kill program (or job) P at once and keep it down: maintenance page, no restarts,
                no jobs on its /data; survives reboots and releases (without P: the list);
@@ -171,7 +178,9 @@ commands:
   release manifest  the manifest in effect, as is
   release set  new release from stdin: cat r.img.sig r.img [r.base] | ssh HOST release set
                (the base layer may be left out when the running one has the same;
-               --live: then apply it without a reboot, as release live)
+               --live: then apply it without a reboot, as release live;
+               --config release|keep: which text wins where a config file edited from the
+               console differs in the new release; also of release live)
   release live [--exclusive] [--hold]  apply the stored release without a reboot: new
                instances start beside the running ones, requests move over, the
                old ones finish (same site and base, and a manifest that
@@ -559,7 +568,7 @@ async fn run(out: &mut Out<'_, '_>, command: &str) -> Result<u32, ()> {
     let mut exact = json;
     let done = match admitted {
         Ok(call) => {
-            exact |= matches!(call.command.id, Id::StateExport | Id::ReleaseManifest);
+            exact |= matches!(call.command.id, Id::StateExport | Id::ReleaseManifest | Id::ConfigGet);
             // Предложение ничего не меняет, остальное — чужой шаг для плана.
             if call.command.effect != commands::Effect::Read
                 && !matches!(call.command.id, Id::Propose | Id::PlanPropose | Id::Reject)
@@ -1015,6 +1024,40 @@ async fn execute(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             let rest = command.strip_prefix("env").unwrap_or("");
             text = crate::envset::command(rest).await?;
         }
+        Id::Config => text = crate::configs::text()?,
+        Id::ConfigGet => {
+            text = match args[..] {
+                [prog, path] => crate::configs::get(prog, path, false)?,
+                [prog, path, "--release"] => crate::configs::get(prog, path, true)?,
+                _ => return Err(misuse()),
+            };
+        }
+        Id::ConfigSet => {
+            let [prog, path, ref options @ ..] = args[..] else {
+                return Err(misuse());
+            };
+            let (mut from, mut restart) = (None, true);
+            let mut options = options.iter();
+            while let Some(o) = options.next() {
+                match *o {
+                    "--no-restart" => restart = false,
+                    "--from" => {
+                        let sha = options.next().and_then(|s| wsos_manifest::configs::parse_hex(s));
+                        from = Some(sha.ok_or_else(misuse)?);
+                    }
+                    _ => return Err(misuse()),
+                }
+            }
+            let file = stdin(out, command, wsos_manifest::configs::MAX_FILE).await?;
+            text = crate::configs::set(prog, path, file, from, restart).await?;
+        }
+        Id::ConfigReset => {
+            text = match args[..] {
+                [prog, path] => crate::configs::reset(prog, path, true).await?,
+                [prog, path, "--no-restart"] => crate::configs::reset(prog, path, false).await?,
+                _ => return Err(misuse()),
+            };
+        }
         Id::StateExport => text = crate::state::export()?,
         Id::StateDiff => {
             let file = stdin(out, command, wsos_manifest::state::MAX_BYTES).await?;
@@ -1186,10 +1229,25 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
     let exclusive = args.contains(&"--exclusive");
     let hold = args.contains(&"--hold");
     if args.iter().any(|a| {
-        a.starts_with("--") && !matches!(*a, "--live" | "--exclusive" | "--hold" | "--image-kernel")
+        a.starts_with("--")
+            && !matches!(*a, "--live" | "--exclusive" | "--hold" | "--image-kernel" | "--config")
     }) {
         return Err(call.command.misuse());
     }
+    let config = match args.iter().position(|a| *a == "--config") {
+        None => None,
+        Some(i) => {
+            let word = args.get(i + 1).and_then(|w| wsos_manifest::configs::Choice::parse(w));
+            let choice = word.ok_or_else(|| call.command.misuse())?;
+            // Ключ выкатки чужих правок не отменяет и не закрепляет.
+            if !may_run(out, "config reset") {
+                return Err(Code::Denied.with(
+                    "--config needs an admin key: it decides what becomes of the config edits from the console",
+                ));
+            }
+            Some(choice)
+        }
+    };
     if exclusive && !live {
         return Err(Code::Usage.with(
             "--exclusive is for release live and release set --live (a reboot stops all programs anyway; mode = \"exclusive\" in the manifest for a rollback with data)",
@@ -1205,7 +1263,7 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
             if hold {
                 crate::release::hold().await?;
             }
-            with_job_output(out, quiet, crate::swap::apply_held(exclusive)).await
+            with_job_output(out, quiet, crate::swap::apply_held(exclusive, config)).await
         }
         Id::ReleaseRollbackData => crate::migrate::rollback_data(args.first().copied()).await,
         Id::ReleaseRollback => {
@@ -1239,7 +1297,7 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
             // Запись, `--hold` и подмена под одной блокировкой: другой сеанс
             // не подменит выпуск между ними.
             let _turn = crate::release::begin()?;
-            let mut stored = crate::release::set_held(&mut input, image_kernel).await?;
+            let mut stored = crate::release::set_held(&mut input, image_kernel, config).await?;
             if hold {
                 crate::release::hold().await?;
                 stored.push_str("the trial is held: only release confirm or release cancel ends it\n");
@@ -1247,7 +1305,7 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
             if !live {
                 return Ok(stored);
             }
-            match with_job_output(out, call.json, crate::swap::apply_held(exclusive)).await {
+            match with_job_output(out, call.json, crate::swap::apply_held(exclusive, config)).await {
                 Ok(live) => Ok(alloc::format!("{stored}{live}")),
                 Err(e) => Err(e.code.with(alloc::format!("{stored}{e}"))),
             }

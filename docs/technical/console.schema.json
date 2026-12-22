@@ -23,7 +23,8 @@
         "backup",
         "data",
         "propose",
-        "config"
+        "config",
+        "app-config"
       ]
     },
     "moment": {"type": ["string", "null"]},

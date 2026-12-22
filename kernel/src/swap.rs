@@ -263,7 +263,10 @@ fn start(generation: u32, jobs: bool, kept: &[String]) {
 /// `release live`: подмена на записанный выпуск. Текст — итог. Под уже взятым
 /// `release::begin` (`release set --live`: запись и подмена без окна для
 /// другого сеанса).
-pub async fn apply_held(exclusive: bool) -> Result<String, Refusal> {
+pub async fn apply_held(
+    exclusive: bool,
+    config: Option<wsos_manifest::configs::Choice>,
+) -> Result<String, Refusal> {
     let m = apps::get().ok_or("no manifest")?;
     if crate::boot::recovery() {
         return Err(Code::Recovery.with(
@@ -308,6 +311,17 @@ pub async fn apply_held(exclusive: bool) -> Result<String, Refusal> {
                 "no memory for the release files (error {e})"
             )));
         }
+    }
+    // Правки конфигов с консоли: после записи выпуска их могли поменять.
+    let target = next.as_ref().map_or(m, |n| n.manifest);
+    let accepted = match crate::configs::accept_live(target, generation, config) {
+        Ok(v) => crate::configs::adopt(&v).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = accepted {
+        crate::fs::remove_generation(generation);
+        staged.free();
+        return Err(e);
     }
     let (slot, id, full_id, sha256) = (
         staged.slot,

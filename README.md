@@ -104,7 +104,7 @@ change of rights is never silent.
 
 | Part | After deployment |
 | --- | --- |
-| Program code, runtimes, libraries, the static site | Read-only for every program, including the one that owns them. Changes come only with a new signed release |
+| Program code, runtimes, libraries, the static site | Read-only for every program, including the one that owns them. Changes come only with a new signed release. The exception is the config files that the manifest opens to the administrator |
 | The manifest and the rights it grants | Fixed by the release. The console can narrow rights, never widen them |
 | The kernel | Its code and read-only data are checked while it runs. A new kernel arrives only inside a signed release |
 | The boot loader and the image kernel | Change only when a new image is written |
@@ -117,6 +117,7 @@ change of rights is never silent.
 | Code, manifest, rights | A signed release: written to a spare slot, tried, confirmed or rolled back automatically. Old releases with known vulnerabilities cannot come back (`release_epoch`) |
 | Data format | A migration job with a volume snapshot taken before it; code and data roll back together |
 | Ordinary settings | `env set` from the console, applied on restart. Variables that load code or change trust (`LD_*`, `NODE_OPTIONS`, proxies, roots) are set only by the release |
+| Config files of applications | Only the files that the manifest names, with `wsos config edit` or `config set`: checked by the application's own command, then applied on restart; the previous file returns if the program does not come up. The program itself cannot write them |
 | Secrets | `secret set` over SSH; they never enter the image if the machine has a TPM |
 | Firewall lists | `allow` from the console. A change to SSH access is rolled back unless confirmed from a new session |
 | Outbound rules | `outbound` from the console can only remove a rule or return one from the manifest |

@@ -35,6 +35,7 @@ fn current(m: &wsos_manifest::Manifest) -> Result<State, Refusal> {
     let mut facts = crate::keys::facts();
     facts.extend(crate::vault::facts(m));
     facts.extend(crate::tls::facts());
+    facts.extend(crate::configs::facts(m));
     Ok(State {
         lists,
         rules,
