@@ -1454,7 +1454,7 @@ fn spawn_process(
     let loaded = elf::load(&mut space, elf_bytes, exe, argv, envp, policy.generation)?;
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     let heap = budget::HeapBudget::new(
-        u64::from(policy.budget.kernel_heap_kib) * 1024,
+        u64::from(policy.heap_kib()) * 1024,
         !policy.serves(),
     );
     let fds = policy.budget.fds as usize;

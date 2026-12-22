@@ -2646,6 +2646,39 @@ fn background_programs_and_jobs_get_a_smaller_kernel_heap() {
     assert_eq!(jobs, [2048, 4096]);
 }
 
+#[test]
+fn programs_with_a_port_share_the_heap_of_a_small_machine() {
+    let parse = |text: &str| Manifest::parse(text).unwrap();
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| {
+                format!(
+                    "[program.p{i}]\nprofile = \"go\"\ncommand = [\"/a\"]\nport = {}\n",
+                    3000 + i
+                )
+            })
+            .collect::<String>()
+    };
+    let mib = 1024;
+    assert_eq!(parse(&many(1)).served_heap_kib(120 * mib), 8192);
+    assert_eq!(parse(&many(32)).served_heap_kib(120 * mib), 120 * 1024 / 32);
+    assert_eq!(parse(&many(32)).served_heap_kib(12 * mib), 1024);
+    // Своё значение и фоновые программы вычитаются.
+    let own = many(3)
+        + "kernel_heap_kib = 16384\n[program.back]\nprofile = \"go\"\ncommand = [\"/a\"]\n";
+    assert_eq!(parse(&own).served_heap_kib(30 * mib), (30 - 16 - 2) * 1024 / 2);
+    // Предел числа программ и заданий.
+    let error = Manifest::parse(&many(33)).unwrap_err();
+    assert_eq!(error.msg, "more than 32 programs");
+    assert_eq!(error.line, 32 * 4 + 1);
+    let jobs: String = (0..33)
+        .map(|i| {
+            format!("[job.j{i}]\nprofile = \"go\"\ncommand = [\"/a\"]\nconsole = true\n")
+        })
+        .collect();
+    assert_eq!(Manifest::parse(&jobs).unwrap_err().msg, "more than 32 jobs");
+}
+
 /// Бюджет сети: ключи, границы и знак в сравнении прав (без ключа — без
 /// предела, то есть больше любого числа).
 #[test]

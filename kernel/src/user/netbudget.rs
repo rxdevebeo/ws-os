@@ -195,6 +195,8 @@ impl New {
 
 pub struct NetBudget {
     name: String,
+    /// Счёт программы или задания манифеста.
+    listed: bool,
     pub outbound: Rate,
     pub response: Rate,
     /// Предел соединений сразу; 0 — нет.
@@ -239,13 +241,19 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// Счёт программы `policy.name`; пределы — из политики последнего
 /// запущенного процесса.
 pub fn for_policy(policy: &crate::apps::Policy) -> Arc<NetBudget> {
+    let known = crate::apps::known_names();
     let budget = {
         let mut all = BUDGETS.lock();
+        // Ушедшие с выпуском имена, как у счетов процессора (`cpu.rs`).
+        all.retain(|b| {
+            !b.listed || Arc::strong_count(b) > 1 || known.contains(&b.name.as_str())
+        });
         match all.iter().find(|b| b.name == policy.name) {
             Some(b) => b.clone(),
             None => {
                 let b = Arc::new(NetBudget {
                     name: policy.name.clone(),
+                    listed: policy.manifest.is_some() && !policy.is_http() && !policy.is_ssh(),
                     outbound: Rate::new(),
                     response: Rate::new(),
                     conns_max: AtomicU32::new(0),

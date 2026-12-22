@@ -84,7 +84,10 @@ const MIN_DEFAULT_PERCENT: u32 = 50;
 
 pub struct CpuBudget {
     name: String,
-    /// Порядковый номер счёта: программа в очереди ядер (`runq`).
+    /// Счёт программы или задания манифеста: уходит вместе с именем.
+    listed: bool,
+    /// Номер счёта: программа в очереди ядер (`runq`). Освобождается со
+    /// счётом, иначе после многих выпусков у двух программ был бы один.
     pub number: u8,
     /// Круг исполнителя и время в нём, мкс ([`Self::turn_over`]).
     turn: AtomicU64,
@@ -155,14 +158,22 @@ fn percent_for(policy: &crate::apps::Policy) -> u32 {
 /// политики последнего запущенного).
 pub fn for_policy(policy: &crate::apps::Policy) -> Arc<CpuBudget> {
     let quota_us = u64::from(percent_for(policy)) * PERIOD_US / 100;
+    let known = crate::apps::known_names();
     let budget = {
         let mut all = BUDGETS.lock();
+        // Программы этого имени нет ни в одном поколении, и процессов её нет.
+        all.retain(|b| {
+            !b.listed || Arc::strong_count(b) > 1 || known.contains(&b.name.as_str())
+        });
         match all.iter().find(|b| b.name == policy.name) {
             Some(b) => b.clone(),
             None => {
                 let b = Arc::new(CpuBudget {
                     name: policy.name.clone(),
-                    number: all.len() as u8,
+                    listed: policy.manifest.is_some() && !policy.is_http() && !policy.is_ssh(),
+                    number: (0..u8::MAX)
+                        .find(|n| all.iter().all(|b| b.number != *n))
+                        .unwrap_or(u8::MAX),
                     turn: AtomicU64::new(0),
                     turn_us: AtomicU64::new(0),
                     quota_us: AtomicU64::new(quota_us),
@@ -218,6 +229,7 @@ pub fn watch_load() {
         b.pressure.mark();
     }
     let mut loads = LOADS.lock();
+    loads.retain(|l| budgets.iter().any(|b| b.name == l.name));
     for b in budgets {
         let quota = b.quota_us.load(Ordering::Relaxed);
         if quota == 0 {

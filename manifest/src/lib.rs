@@ -82,7 +82,8 @@
 //! secret_env = ["DB_PASSWORD=db_password"]  # и переменная окружения
 //! memory_mib = 1024                 # страницы памяти процесса
 //! kernel_heap_kib = 8192            # куча ядра на процесс (буферы сокетов и пр.);
-//!                                   # по умолчанию 8192, а программе без
+//!                                   # по умолчанию 8192 (с port или tls на
+//!                                   # малой машине меньше), а программе без
 //!                                   # port, tls и listen и заданию — 2048
 //! threads = 64
 //! fds = 1024
@@ -387,6 +388,9 @@ pub struct Budget {
     /// программе, которая никого не слушает, и заданию —
     /// [`BACKGROUND_HEAP_KIB`].
     pub kernel_heap_kib: u32,
+    /// Ключа не было, а программа отвечает входной точке: на малой машине её
+    /// предел меньше ([`Manifest::served_heap_kib`]).
+    pub kernel_heap_shared: bool,
     pub threads: u32,
     pub fds: u32,
     /// Процессор на программу (или задание), % одного ядра: один счёт на
@@ -432,6 +436,10 @@ pub struct Budget {
 /// у остальных фоновых всё.
 pub const BACKGROUND_HEAP_KIB: u32 = 2048;
 
+/// Меньше этого умолчание программы с портом не бывает, КиБ: около восьми
+/// соединений с входной точкой и потоки рантайма.
+pub const MIN_SERVED_HEAP_KIB: u32 = 1024;
+
 /// Наибольший `cpu_percent`: 16 ядер.
 pub const MAX_CPU_PERCENT: u32 = 1600;
 
@@ -472,10 +480,39 @@ impl Manifest {
     }
 }
 
+impl Manifest {
+    /// Куча ядра экземпляра с портом (или терминатора) без `kernel_heap_kib`,
+    /// КиБ: они делят поровну то, что от кучи программ `heap_kib` остаётся
+    /// после остальных. Программам без порта больше половины не достаётся.
+    pub fn served_heap_kib(&self, heap_kib: u64) -> u32 {
+        let (mut fixed, mut background, mut sharing) = (0, 0, 0);
+        for p in &self.programs {
+            let n = u64::from(p.instances);
+            let heap = n * u64::from(p.process.budget.kernel_heap_kib);
+            if p.process.budget.kernel_heap_shared {
+                sharing += n;
+            } else if p.port.is_some() || p.tls {
+                fixed += heap;
+            } else {
+                background += heap;
+            }
+        }
+        let jobs = self.jobs.iter();
+        background += jobs
+            .map(|j| u64::from(j.process.budget.kernel_heap_kib))
+            .sum::<u64>();
+        let left = heap_kib.saturating_sub(fixed + background.min(heap_kib / 2));
+        u32::try_from(left / sharing.max(1))
+            .unwrap_or(u32::MAX)
+            .clamp(MIN_SERVED_HEAP_KIB, Budget::DEFAULT.kernel_heap_kib)
+    }
+}
+
 impl Budget {
     /// Умолчание кучи ядра, если ключа не было.
-    fn settle_heap(&mut self, background: bool) {
+    fn settle_heap(&mut self, background: bool, served: bool) {
         if self.kernel_heap_kib == 0 {
+            self.kernel_heap_shared = served;
             self.kernel_heap_kib = if background {
                 BACKGROUND_HEAP_KIB
             } else {
@@ -487,6 +524,7 @@ impl Budget {
     pub const DEFAULT: Self = Self {
         memory_mib: 0,
         kernel_heap_kib: 8192,
+        kernel_heap_shared: false,
         threads: 256,
         fds: 1024,
         cpu_percent: 0,
@@ -1333,8 +1371,8 @@ pub const GATEWAY_RANGES: [(&str, u32, u32); 6] = [
 ];
 
 /// Пределы значений.
-pub const MAX_PROGRAMS: usize = 16;
-pub const MAX_JOBS: usize = 16;
+pub const MAX_PROGRAMS: usize = 32;
+pub const MAX_JOBS: usize = 32;
 pub const MAX_INSTANCES: u16 = 16;
 pub const MAX_CACHE_MIB: u32 = 4096;
 /// Секретов у процесса.
@@ -1680,7 +1718,7 @@ impl Manifest {
                 }
                 "program" => {
                     if m.programs.len() >= MAX_PROGRAMS {
-                        return Err(err(section.line, "more than 16 programs"));
+                        return Err(err(section.line, "more than 32 programs"));
                     }
                     let mut process = process(&section.name, &mut keys, section.line)?;
                     let port_v = match keys.int("port")? {
@@ -1843,7 +1881,7 @@ impl Manifest {
                         "ready: \"/path\" (up to 128 characters) at a program with a port",
                     )?;
                     let background = port_v.is_none() && !tls && listen.is_empty();
-                    process.budget.settle_heap(background);
+                    process.budget.settle_heap(background, port_v.is_some() || tls);
                     m.programs.push(Program {
                         process,
                         port: port_v,
@@ -1865,10 +1903,10 @@ impl Manifest {
                 }
                 "job" => {
                     if m.jobs.len() >= MAX_JOBS {
-                        return Err(err(section.line, "more than 16 jobs"));
+                        return Err(err(section.line, "more than 32 jobs"));
                     }
                     let mut process = process(&section.name, &mut keys, section.line)?;
-                    process.budget.settle_heap(true);
+                    process.budget.settle_heap(true, false);
                     let before = keys.string("before")?;
                     let console = keys.bool("console")?.unwrap_or(false);
                     let exclusive = match keys.string("mode")? {

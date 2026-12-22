@@ -95,6 +95,17 @@ pub fn set_manifest(generation: u32, p: Parsed) {
     all.push((generation, p));
 }
 
+/// Имена программ и заданий всех поколений.
+pub fn known_names() -> Vec<&'static str> {
+    let all = MANIFESTS.lock();
+    let of = |(_, p): &(u32, Parsed)| {
+        let m = p.manifest;
+        let programs = m.programs.iter().map(|p| p.process.name.as_str());
+        programs.chain(m.jobs.iter().map(|j| j.process.name.as_str()))
+    };
+    all.iter().flat_map(of).collect()
+}
+
 /// Поколение освобождено.
 pub fn forget_manifest(generation: u32) {
     MANIFESTS.lock().retain(|(g, _)| *g != generation);
@@ -446,6 +457,7 @@ impl Policy {
             budget: Budget {
                 memory_mib: 4,
                 kernel_heap_kib: 256,
+                kernel_heap_shared: false,
                 threads: 1,
                 fds: 5,
                 cpu_percent: 0,
@@ -498,6 +510,17 @@ impl Policy {
             mib => mib,
         };
         u64::from(mib) * 256
+    }
+
+    /// Куча ядра на процесс, КиБ: `kernel_heap_kib`, без ключа у программы с
+    /// портом — доля машины ([`check_memory`]).
+    pub fn heap_kib(&self) -> u32 {
+        let own = self.budget.kernel_heap_kib;
+        if self.budget.kernel_heap_shared {
+            own.min(DEFAULT_HEAP_KIB.load(Ordering::Relaxed))
+        } else {
+            own
+        }
     }
 
     pub fn is_unrestricted(&self) -> bool {
@@ -942,6 +965,8 @@ pub fn start_problems() -> Vec<String> {
 
 /// Предел памяти процесса без `memory_mib`, МиБ (0 — ещё не посчитан).
 static DEFAULT_MEMORY_MIB: AtomicU32 = AtomicU32::new(0);
+/// Куча ядра программы с портом без `kernel_heap_kib`, КиБ.
+static DEFAULT_HEAP_KIB: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Гарантированная доля процесса, страниц ([`wsos_manifest::MemoryPlan`]):
 /// обычно и пока работают два поколения выпуска; предел меньше — он.
 static FAIR_PAGES: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
@@ -1025,10 +1050,24 @@ pub fn check_memory(m: &Manifest) {
     // может забрать кучу, на которой экземпляры с портом принимают
     // соединения (`accept` → 502/503).
     let heap_kib = crate::memory::heap_size().saturating_sub(crate::memory::heap_headroom()) >> 10;
+    let shared = m.served_heap_kib(heap_kib);
+    DEFAULT_HEAP_KIB.store(shared, Ordering::Relaxed);
+    if shared < Budget::DEFAULT.kernel_heap_kib
+        && m.programs.iter().any(|p| p.process.budget.kernel_heap_shared)
+    {
+        log!(
+            "apps",
+            "programs with a port share the kernel heap: {shared} KiB per process without kernel_heap_kib"
+        );
+    }
     let progs: u64 = m
         .programs
         .iter()
-        .map(|p| u64::from(p.process.budget.kernel_heap_kib) * u64::from(p.instances))
+        .map(|p| {
+            let b = &p.process.budget;
+            let heap = if b.kernel_heap_shared { shared } else { b.kernel_heap_kib };
+            u64::from(heap) * u64::from(p.instances)
+        })
         .sum();
     let jobs: u64 = m
         .jobs
