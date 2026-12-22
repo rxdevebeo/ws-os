@@ -230,12 +230,18 @@ max = ["max_tokens=2000"]
 per_minute = 60
 per_day = 5000
 day_total = ["max_tokens=2000000"]
+day_actual = ["max_tokens=usage.output_tokens"]
 ```
 
 `values`, `max` and `day_total` keep a captured application from running up the
 bill: it cannot switch to an expensive model or ask for more tokens a day than
-you allowed. They limit what is asked for. The tokens of the prompt are not
-counted, so set a spending limit at the provider too.
+you allowed. A request takes all of its `max_tokens` from the day, and
+`day_actual` gives back what the answer did not use. Write there the field where
+your provider names it: `usage.output_tokens`, `usage.completion_tokens` or
+another. Some providers send it in a stream only when asked, for example with
+`stream_options.include_usage`. If the answer does not name it, the full
+`max_tokens` stays counted. The tokens of the prompt are not counted, so set a
+spending limit at the provider too.
 
 One application can have 32 requests in progress at once.
 

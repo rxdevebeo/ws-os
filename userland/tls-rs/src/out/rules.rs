@@ -7,7 +7,7 @@ use wsos_http1::Method;
 use wsos_manifest::toml::Section;
 
 /// Суммы и пределы — в миллионных долях: `12.50` — это 12 500 000.
-type Amount = u64;
+pub type Amount = u64;
 const SCALE: u64 = 1_000_000;
 /// Вложенность JSON и полей в теле.
 const MAX_DEPTH: usize = 16;
@@ -65,6 +65,8 @@ pub struct Rule {
     per_minute: Option<u64>,
     per_day: Option<u64>,
     day_total: Vec<(String, Amount)>,
+    /// Поле `day_total` → поле ответа с настоящим расходом.
+    day_actual: Vec<(String, String)>,
 }
 
 /// Запрос программы.
@@ -116,6 +118,7 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
             "per_minute",
             "per_day",
             "day_total",
+            "day_actual",
         ],
     )?;
     let at = |why: &str| format!("line {}: allow {}: {why}", s.line, s.name);
@@ -196,6 +199,24 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
     };
     let max = amounts("max")?;
     let day_total = amounts("day_total")?;
+    let day_actual: Vec<(String, String)> = k
+        .pairs("day_actual")?
+        .into_iter()
+        .map(|(f, v)| (f.to_string(), v.to_string()))
+        .collect();
+    for (i, (f, answer)) in day_actual.iter().enumerate() {
+        if !day_total.iter().any(|(t, _)| t == f) || day_actual[..i].iter().any(|(t, _)| t == f) {
+            return Err(at(&format!(
+                "day_actual: {f} is not in day_total or is named twice"
+            )));
+        }
+        if answer.is_empty() || answer.contains('*') {
+            return Err(at("day_actual is [\"FIELD=FIELD_OF_THE_ANSWER\"]"));
+        }
+    }
+    if message && !day_actual.is_empty() {
+        return Err(at("a message (SEND) has no answer: no day_actual"));
+    }
     let values: Vec<(String, Vec<String>)> = k
         .pairs("values")?
         .into_iter()
@@ -269,6 +290,7 @@ pub fn parse_rule(s: &Section) -> Result<(String, Rule), String> {
         per_minute: k.int("per_minute")?,
         per_day: k.int("per_day")?,
         day_total,
+        day_actual,
     };
     // Чтение без предела — обычное дело, действие — нет.
     if message && rule.per_day.is_none() && rule.per_minute.is_none() {
@@ -469,6 +491,28 @@ impl Rule {
         Ok(Some(out))
     }
 
+    /// Поля ответа, где поставщик называет расход.
+    pub fn answer_fields(&self) -> impl Iterator<Item = &str> {
+        self.day_actual.iter().map(|(_, answer)| answer.as_str())
+    }
+
+    /// Траты запроса, о которых сказал ответ: списанное и настоящее число.
+    pub fn told<'a>(
+        &self,
+        channel: &str,
+        charge: &'a Charge,
+        told: &[Option<Amount>],
+    ) -> Vec<(&'a Spend, Amount)> {
+        self.day_actual
+            .iter()
+            .zip(told)
+            .filter_map(|((field, _), told)| {
+                let key = format!("{channel}/{}/{field}", self.name);
+                Some((charge.day.iter().find(|s| s.key == key)?, (*told)?))
+            })
+            .collect()
+    }
+
     fn charge(&self, channel: &str, totals: &[(String, Amount)]) -> Charge {
         let key = format!("{channel}/{}", self.name);
         let count = self.per_day.map(|limit| Spend {
@@ -644,7 +688,7 @@ fn value_matches(pattern: &str, value: &str) -> bool {
 }
 
 /// Неотрицательное число без знака, показателя и лишних нулей.
-fn amount(text: &str) -> Option<Amount> {
+pub fn amount(text: &str) -> Option<Amount> {
     let (whole, part) = match text.split_once('.') {
         Some((w, p)) if !p.is_empty() && p.len() <= 6 => (w, p),
         Some(_) => return None,
@@ -1645,6 +1689,36 @@ per_day = 100
             "day 5\nday 6\n",
         ] {
             assert!(Quotas::damaged(damaged), "{damaged:?}");
+        }
+    }
+
+    #[test]
+    fn the_answer_corrects_the_daily_total() {
+        let rule = |extra: &str| {
+            format!(
+                "[allow.pay]\nchannel = \"bank\"\nrequest = \"POST /v1\"\nbody = \"json\"\nfields = [\"n\"]\nper_day = 9\n{extra}\n"
+            )
+        };
+        let parse = |extra: &str| {
+            let text = rule(extra);
+            let s = wsos_manifest::toml::parse(&text).unwrap();
+            parse_rule(s.iter().find(|s| s.name == "pay").unwrap())
+        };
+        let (_, r) = parse("day_total = [\"n=100\"]\nday_actual = [\"n=usage.out\"]").unwrap();
+        assert_eq!(r.answer_fields().collect::<Vec<_>>(), ["usage.out"]);
+        let charge = r.charge("bank", &[("n".into(), 50)]);
+        let told = r.told("bank", &charge, &[Some(7)]);
+        assert_eq!(
+            (told[0].0.key.as_str(), told[0].0.add, told[0].1),
+            ("bank/pay/n", 50, 7)
+        );
+        assert!(r.told("bank", &charge, &[None]).is_empty());
+        for bad in [
+            "day_actual = [\"n=usage.out\"]",
+            "day_total = [\"n=100\"]\nday_actual = [\"n=a\", \"n=b\"]",
+            "day_total = [\"n=100\"]\nday_actual = [\"n=usage.*\"]",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

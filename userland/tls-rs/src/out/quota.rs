@@ -104,6 +104,20 @@ impl Quotas {
         Ok(())
     }
 
+    /// Поправляет трату дня `day` до настоящей. Настоящая бывает и больше
+    /// списанной, и предела тоже: тогда не пройдёт следующий запрос.
+    pub fn correct(&mut self, spend: &Spend, actual: u64, day: u64) {
+        self.roll(day);
+        // Сутки сменились — списанного на счёте уже нет.
+        if day != self.day {
+            return;
+        }
+        if let Some(sum) = self.spent.get_mut(&spend.key) {
+            *sum = sum.saturating_sub(spend.add).saturating_add(actual);
+            self.dirty = true;
+        }
+    }
+
     /// Сколько отправлено за последний час.
     pub fn hour(&mut self, key: &str, unix: u64) -> u64 {
         let Some(sent) = self.hours.get_mut(key) else {
@@ -215,6 +229,22 @@ impl Store {
         })
     }
 
+    /// Поправляет траты, списанные в день `day`. Не записалось — счёт в
+    /// памяти, а в файле остаётся большее.
+    pub fn correct(&self, told: &[(&Spend, u64)], day: u64) {
+        if told.is_empty() || super::unix() / DAY != day {
+            return;
+        }
+        self.with(|q| {
+            for (spend, actual) in told {
+                q.correct(spend, *actual, day);
+            }
+            if let Err(e) = self.save(q) {
+                say!("ERROR: {}: {e}", self.path);
+            }
+        });
+    }
+
     /// Отмечает отправленный алерт. Не записалось — счёт в памяти.
     pub fn sent_now(&self, key: &str) {
         self.with(|q| {
@@ -284,6 +314,35 @@ mod tests {
         // Часы назад: отправленное не забыто, но и не вечно.
         assert_eq!(q.hour("alerts/kernel", 5_000), 2);
         assert_eq!(q.hour("alerts/kernel", 5_000 + HOUR), 0);
+    }
+
+    #[test]
+    fn a_spend_is_corrected_within_its_day() {
+        let mut q = Quotas::default();
+        let spend = |add| Spend {
+            key: "llm/ask/max_tokens".into(),
+            add,
+            limit: 100,
+            over: "over".into(),
+        };
+        let charge = |add| Charge {
+            day: vec![spend(add)],
+            minute: None,
+        };
+        let now = Instant::now();
+        q.take(&charge(80), 5, now).unwrap();
+        assert!(q.take(&charge(80), 5, now).is_err());
+        q.correct(&spend(80), 10, 5);
+        assert_eq!(q.spent("llm/ask/max_tokens", 5), 10);
+        q.take(&charge(80), 5, now).unwrap();
+        // Настоящее больше обещанного: дальше — отказ.
+        q.correct(&spend(80), 95, 5);
+        assert_eq!(q.spent("llm/ask/max_tokens", 5), 105);
+        assert!(q.take(&charge(1), 5, now).is_err());
+        // Ответ пришёл на следующий день.
+        q.take(&charge(30), 6, now).unwrap();
+        q.correct(&spend(80), 0, 5);
+        assert_eq!(q.spent("llm/ask/max_tokens", 6), 30);
     }
 
     #[test]

@@ -4,11 +4,12 @@
 //! может только та, в `outbound` которой он назван. Канал не из её списка —
 //! 404.
 
+use super::actual;
 use super::merge::Merge;
 use super::policy::{self, App, Channel, Dynamic, Kind, To};
 use super::queue::{self, Queue};
-use super::quota::{Charge, Denied, Spend};
-use super::rules::{self, Ask, method_name};
+use super::quota::{Charge, DAY, Denied, Spend};
+use super::rules::{self, Ask, Rule, method_name};
 use super::targets;
 use super::ws;
 use super::{Core, json, unix};
@@ -466,7 +467,22 @@ fn forward(
     let own = core.headers(c).map_err(no_key)?;
     let http = core.identity(c).map_err(no_key)?;
     let http = http.as_deref().unwrap_or(&core.http);
+    let day = unix() / DAY;
     core.store.take(&charge)?;
+    // Успешный ответ целиком: расход — тот, который он назвал.
+    let settle = |told: actual::Reader| {
+        if let Some(rule) = rule {
+            let told = rule.told(&c.name, &charge, &told.done());
+            core.store.correct(&told, day);
+        }
+    };
+    let reader = |answer: &https::Resp| {
+        let fields = rule.filter(|_| (200..300).contains(&answer.status));
+        actual::Reader::new(
+            fields.into_iter().flat_map(Rule::answer_fields),
+            answer.header("content-type").unwrap_or(""),
+        )
+    };
     let mut headers: Vec<(&str, &str)> = own
         .headers
         .iter()
@@ -533,7 +549,7 @@ fn forward(
             core.unauthorized(c);
         }
         if reply.head.status != 101 {
-            return relay(core, c, reply, &hidden, false, stream);
+            return relay(core, c, reply, &hidden, false, stream, |_| ()).map(|_| ());
         }
         let named = |name| reply.head.header(name);
         if named("sec-websocket-accept") != Some(&ws::accept(&own_key))
@@ -575,7 +591,14 @@ fn forward(
         if reply.head.status == 401 {
             core.unauthorized(c);
         }
-        return relay(core, c, reply, &hidden, r.method == Method::Head, stream);
+        let mut told = reader(&reply.head);
+        let head = r.method == Method::Head;
+        if relay(core, c, reply, &hidden, head, stream, |part| {
+            told.feed(part)
+        })? {
+            settle(told);
+        }
+        return Ok(());
     }
     let answer = http
         .request_within(method, &url, &headers, body, limits)
@@ -584,6 +607,9 @@ fn forward(
     if answer.status == 401 {
         core.unauthorized(c);
     }
+    let mut told = reader(&answer);
+    told.feed(&answer.body);
+    settle(told);
     // Отладочный адрес поставщика, который возвращает заголовки, выдал бы
     // ключ программе.
     if leaks(&hidden, &answer.body) {
@@ -715,7 +741,8 @@ fn held(hidden: &[String], text: &[u8]) -> usize {
 
 /// Канал со `stream = true`: части ответа уходят программе по мере прихода.
 /// Обрыв и ключ в ответе — соединение закрывается без признака конца: принять
-/// начало за целый ответ программа не может.
+/// начало за целый ответ программа не может. `seen` видит каждую часть;
+/// `true` — ответ пришёл и ушёл целиком.
 fn relay(
     core: &Core,
     c: &Channel,
@@ -723,7 +750,8 @@ fn relay(
     hidden: &[String],
     is_head: bool,
     stream: &mut TcpStream,
-) -> Result<(), Denied> {
+    mut seen: impl FnMut(&[u8]),
+) -> Result<bool, Denied> {
     let mut head = answer_head(core, c, &reply.head, hidden)?;
     if is_head {
         head.push_str(&named_length(&reply.head));
@@ -737,7 +765,7 @@ fn relay(
     }
     head.push_str("\r\n");
     if stream.write_all(head.as_bytes()).is_err() {
-        return Ok(());
+        return Ok(false);
     }
     let mut data: Vec<u8> = Vec::new();
     loop {
@@ -745,14 +773,16 @@ fn relay(
             Ok(part) => part,
             Err(e) => {
                 say!("{}: the answer is cut short: {e}", c.name);
-                return Ok(());
+                return Ok(false);
             }
         };
         let last = more.is_none();
-        data.extend(more.unwrap_or_default());
+        let more = more.unwrap_or_default();
+        seen(&more);
+        data.extend(more);
         if leaks(hidden, &data) {
             withheld(core, c);
-            return Ok(());
+            return Ok(false);
         }
         let ready = data.len() - if last { 0 } else { held(hidden, &data) };
         let mut wire = Vec::with_capacity(ready + 16);
@@ -768,8 +798,9 @@ fn relay(
         }
         // Программа ушла: соединение с поставщиком закрывается вместе с
         // `reply`, за остаток ответа никто не платит.
-        if stream.write_all(&wire).is_err() || last {
-            return Ok(());
+        let gone = stream.write_all(&wire).is_err();
+        if gone || last {
+            return Ok(last);
         }
     }
 }
@@ -1928,6 +1959,48 @@ fields = ["q"]
         drop(send);
         provider.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Расход из ответа заменяет списанное, если ответ пришёл целиком.
+    #[test]
+    fn the_answer_tells_what_was_spent() {
+        const USAGE: &[u8] = b"2c\r\ndata: {\"usage\":{\"output_tokens\":30}}\n\ndata: \r\n";
+        for (name, streamed, cut, spent) in [
+            ("spentall", true, false, 30),
+            ("spentcut", true, true, 100),
+            ("spentjson", false, false, 30),
+        ] {
+            let dir = scratch(name);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let provider = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]);
+                if streamed {
+                    s.write_all(EVENTS).unwrap();
+                    s.write_all(USAGE).unwrap();
+                    if !cut {
+                        s.write_all(b"0\r\n\r\n").unwrap();
+                    }
+                } else {
+                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{\"usage\":{\"output_tokens\":30}}").unwrap();
+                }
+            });
+            let policy = format!(
+                "[app.a]\nlisten = 7001\nchannels = [\"llm\"]\n[channel.llm]\nto = \"http://127.0.0.1:{port}\"\nsecret = \"k\"\noverflow = \"refuse\"\nstream = {streamed}\n\
+                 [allow.ask]\nchannel = \"llm\"\nrequest = \"POST /v1\"\nbody = \"json\"\nfields = [\"n\"]\nper_day = 9\nday_total = [\"n=100\"]\nday_actual = [\"n=usage.output_tokens\"]\n"
+            );
+            let core = test_core(&dir, &policy);
+            std::fs::write(dir.join("secrets/k"), "s3cret").unwrap();
+            let gate = Gate::new(core, &dir.display().to_string());
+            let got = ask(&gate, 0, &post("/llm/v1", JSON, "{\"n\":100}"));
+            assert!(got.contains("output_tokens"), "{got}");
+            provider.join().unwrap();
+            let day = unix() / DAY;
+            let sum = gate.core.store.with(|q| q.spent("llm/ask/n", day));
+            assert_eq!(sum, spent * 1_000_000, "{name}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

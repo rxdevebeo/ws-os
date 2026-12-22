@@ -423,6 +423,7 @@ gateway closes the connection to the provider at the next part of the answer.
 | `values` | `["currency=eur\|usd"]`; `"to=*@example.com"` is any address of that domain. `"token={NAME}"` puts a secret into a `json` or `form` body: the application sends the text `{NAME}` in this field, and the gateway replaces it there and nowhere else |
 | `per_minute`, `per_day` | Operations; `per_day` is required for everything except `GET` and `HEAD` |
 | `day_total` | `["amount=100000"]`: the sum of a field per UTC day |
+| `day_actual` | `["max_tokens=usage.output_tokens"]`: the field of the answer that names what a `day_total` field really came to |
 
 - Anything the rules do not name is refused: method, path, field, query string,
   body.
@@ -433,6 +434,11 @@ gateway closes the connection to the provider at the next part of the answer.
 - A field from `max`, `values` or `day_total` is required, otherwise the
   provider would use its own value. Numbers have no sign or exponent and at most
   six decimal places; repeated `name[]` fields and array elements add up.
+- `day_total` takes the amount from the request before it is sent. With
+  `day_actual` the sum is corrected when a successful answer has arrived in
+  full, JSON or a stream of events. An answer that is cut short, is closed by
+  the application or does not name the amount changes nothing, so the day never
+  gets cheaper than it was.
 - Nested JSON fields are written with a dot (`customer.email`), array elements
   under the name of the array.
 - A field from `max`, `values` or `day_total` cannot be inside `NAME.*`: the

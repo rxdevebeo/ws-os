@@ -11,6 +11,7 @@ macro_rules! say {
     }};
 }
 
+pub mod actual;
 pub mod aws;
 pub mod hmac;
 pub mod klog;
