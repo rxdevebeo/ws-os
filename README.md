@@ -5,8 +5,9 @@
 WS-OS is an x86-64 operating system for running web applications on a server,
 built on the assumption that the applications on it will be attacked and some of
 them captured. The kernel, drivers, network stack, storage and web gateway are
-written in Rust. Your programs (Bun, Node.js, Python, PHP, Ruby, Go or a static
-binary) run in ring 3 on a layer compatible with Linux system calls.
+written in Rust. Your programs (Bun, Node.js, Python, PHP, Ruby, Go, a static
+binary, or Java and C# compiled ahead of time) run in ring 3 on a layer
+compatible with Linux system calls.
 
 ## Why it exists
 
@@ -300,8 +301,9 @@ tools/wsos deploy HOST --manifest wsos.toml --app . --live --check https://examp
 `tools/wsos help` lists every command.
 [OPERATIONS.md](docs/technical/OPERATIONS.md) has a command for each everyday
 task, [CONSOLE.md](docs/technical/CONSOLE.md) describes the console and
-[EGRESS.md](docs/technical/EGRESS.md) the outbound gateway. More manifests are in
-[`manifests/`](manifests).
+[EGRESS.md](docs/technical/EGRESS.md) the outbound gateway.
+[JAVA-AND-DOTNET.md](docs/JAVA-AND-DOTNET.md) shows how to build and run Java and
+C# applications. More manifests are in [`manifests/`](manifests).
 
 ## Repository
 
@@ -316,6 +318,7 @@ task, [CONSOLE.md](docs/technical/CONSOLE.md) describes the console and
 | `cli/` | The `wsos` command |
 | `userland/` | Ring 3 programs, the TLS terminator, test applications |
 | `tools/` | Build, QEMU, test and cloud scripts |
+| `docs/` | Guides for users |
 | `docs/technical/` | Technical documents that the build and tests depend on |
 | `vendor/` | [Modified dependencies](vendor/README.md) |
 
