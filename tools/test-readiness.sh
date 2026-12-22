@@ -6,7 +6,8 @@
 #   - база недоступна минуту: ни одного перезапуска, быстрый 503 с
 #     Retry-After, причина в ps и /.wsos/healthz; база вернулась — ответы
 #     восстанавливаются сами, процессы те же;
-#   - завис один процесс (/live молчит): заменён только он;
+#   - завис один процесс (не отвечает ни на один запрос, а запросы идут):
+#     заменён только он, сосед всё это время отвечает;
 #   - deploy --live выпуска, где /ready — 404: подмена отменена, работает
 #     прежняя версия; исправный выпуск подменяется.
 set -euo pipefail
@@ -48,6 +49,7 @@ Bun.serve({
   port,
   async fetch(req) {
     const u = new URL(req.url);
+    if (mute) await new Promise(() => {});
     const down = Date.now() < downUntil;
     if (u.pathname === "/down") {
       downUntil = Date.now() + Number(u.searchParams.get("ms"));
@@ -58,7 +60,6 @@ Bun.serve({
       return new Response("ok");
     }
     if (u.pathname === "/live") {
-      if (mute) await new Promise(() => {});
       return new Response("alive");
     }
     if (u.pathname === "/ready" && VERSION !== "broken") {
@@ -151,14 +152,22 @@ until_ok 30 both || fail "не оба экземпляра вернулись"
 echo "ok   база недоступна минуту: быстрый 503, ноль перезапусков, восстановилось само"
 
 hung=$(get /mute | awk '{ print $2 }')
-until_ok 90 eval '[[ $(value user_health_restarts) == 1 ]]' || fail "зависший не перезапущен"
+answered=0
+for ((end = SECONDS + 90; SECONDS < end; )); do
+    out=$(curl -sf --max-time 2 "$app_url/") && answered=$((answered + 1))
+    [[ -z $out || ${out#* } != "$hung" ]] || fail "зависший $hung ответил"
+    [[ $(value user_health_restarts) == 1 ]] && break
+    sleep .5
+done
+[[ $(value user_health_restarts) == 1 ]] || fail "зависший не перезапущен"
+((answered >= 5)) || fail "пока один завис, сосед ответил $answered раз"
 until_ok 60 both || fail "замена не отвечает"
 now=$(pids)
 [[ " $now" != *" $hung "* ]] || fail "завис $hung, но он ещё отвечает: $now"
 for p in $first; do
     [[ $p == "$hung" || " $now" == *" $p "* ]] || fail "перезапущен и исправный $p: $now"
 done
-echo "ok   завис $hung: заменён только он ($first→ $now)"
+echo "ok   завис $hung: заменён только он ($first→ $now), сосед ответил $answered раз"
 
 out=$(deploy broken) && fail "выпуск с 404 на /ready подменён: $out"
 grep -q 'not ready: app: ready /ready: HTTP 404' <<<"$out" || fail "причина отказа: $out"
