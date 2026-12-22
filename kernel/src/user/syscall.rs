@@ -959,7 +959,9 @@ async fn wait_and_retry(
                     return -files::EAGAIN;
                 }
             }
-            None => wait.await,
+            None => {
+                wait.await;
+            }
         }
         if t.proc.exiting() {
             return -EINTR;
@@ -1015,6 +1017,9 @@ async fn poll_fds(t: &mut Thread, fds: u64, nfds: u64, timeout_us: Option<u64>) 
     }
     let always = (poll::EPOLLERR | poll::EPOLLHUP) as u16;
     let ready = wait_fds(t, &mut raw, always, timeout_us).await;
+    if ready < 0 {
+        return ready;
+    }
     // Только revents: fd и events программа могла поменять, пока мы ждали;
     // ядро решало по своей копии и чужое не затирает.
     let mut space = t.proc.space.lock();
@@ -1037,6 +1042,7 @@ async fn wait_fds(t: &mut Thread, raw: &mut [u8], always: u16, timeout_us: Optio
     loop {
         let mut opened = Vec::new();
         let mut ready = 0;
+        let mut pass = poll::Pass::default();
         for e in raw.as_chunks_mut::<8>().0 {
             let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
             let events = u16::from_le_bytes([e[4], e[5]]);
@@ -1045,7 +1051,7 @@ async fn wait_fds(t: &mut Thread, raw: &mut [u8], always: u16, timeout_us: Optio
             } else {
                 match files::get(t, fd as u64) {
                     Some(f) => {
-                        let r = poll::readiness(&f) as u16 & (events | always);
+                        let r = poll::readiness(&f, &mut pass) as u16 & (events | always);
                         opened.push(f);
                         r
                     }
@@ -1057,16 +1063,20 @@ async fn wait_fds(t: &mut Thread, raw: &mut [u8], always: u16, timeout_us: Optio
                 ready += 1;
             }
         }
+        if ready == 0 && pass.short() {
+            return -ENOMEM;
+        }
         let expired = deadline.is_some_and(|d| time::uptime_us() >= d);
         if ready > 0 || expired || t.proc.exiting() {
             return ready;
         }
         let wait = change.wait(&opened);
-        match deadline {
+        let all = match deadline {
             None => wait.await,
-            Some(d) => {
-                let _ = select(wait, sleep_until(d)).await;
-            }
+            Some(d) => !matches!(select(wait, sleep_until(d)).await, Either::First(false)),
+        };
+        if !all {
+            return -ENOMEM;
         }
     }
 }
@@ -1109,7 +1119,10 @@ async fn select_fds(t: &mut Thread, nfds: i64, sets: [u64; 3], timeout_us: Optio
         raw.extend_from_slice(&events.to_le_bytes());
         raw.extend_from_slice(&[0, 0]);
     }
-    wait_fds(t, &mut raw, 0, timeout_us).await;
+    let ready = wait_fds(t, &mut raw, 0, timeout_us).await;
+    if ready < 0 {
+        return ready;
+    }
     let mut out = [const { Vec::new() }; 3];
     for m in &mut out {
         *m = alloc::vec![0u8; words * 8];
@@ -1306,6 +1319,7 @@ pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<alloc::vec::Ve
     let mut list = ep.interests.lock();
     let mut scanned = 0;
     let mut full = false;
+    let mut pass = poll::Pass::default();
     for i in list.iter_mut() {
         // Событие — 12 байт. Сравнивать длину буфера с числом событий
         // нельзя: из `max` готовых дескрипторов наружу выходило около max/12.
@@ -1318,9 +1332,9 @@ pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<alloc::vec::Ve
             continue;
         }
         let r = if i.events & poll::EPOLLET != 0 {
-            i.edge()
+            i.edge(&mut pass)
         } else {
-            i.readiness()
+            i.readiness(&mut pass)
         };
         if r != 0 {
             out.extend_from_slice(&r.to_le_bytes());
@@ -1334,7 +1348,8 @@ pub(super) fn epoll_collect(ep: &poll::Epoll, max: u64) -> Option<alloc::vec::Ve
     if full {
         list.rotate_left(scanned);
     }
-    Some(out)
+    // Собранное отдаётся и при нехватке: эти события уже отмечены.
+    (!out.is_empty() || !pass.short()).then_some(out)
 }
 
 /// epoll_pwait и epoll_pwait2: ожидание с маской сигналов из памяти программы.
@@ -1390,13 +1405,15 @@ async fn epoll_wait(
             return 0;
         }
         let wait = change.wait(core::slice::from_ref(&ep_file));
-        match deadline {
+        let all = match deadline {
             None => wait.await,
-            Some(d) => {
-                if let Either::Second(()) = select(wait, sleep_until(d)).await {
-                    return 0;
-                }
-            }
+            Some(d) => match select(wait, sleep_until(d)).await {
+                Either::First(all) => all,
+                Either::Second(()) => return 0,
+            },
+        };
+        if !all {
+            return -ENOMEM;
         }
     }
 }

@@ -22,6 +22,11 @@
 //!   hostile-limits — упирается в каждый предел объектов ядра (находка 6):
 //!                  узлы tmpfs, сокеты UDP и TCP, потоки, области памяти.
 //!                  Каждый раз — ошибка вызова, а не паника кучи ядра.
+//!   hostile-maps — открывает `/proc/self/maps` при 16 тысячах областей, пока
+//!                  не откажут: текст каждого открытия — на счёте процесса,
+//!                  и отображение держит его после `close`;
+//!   hostile-epoll — `poll`, `epoll_wait` и `close` с одним epoll, до которого
+//!                  ведут тысячи путей: время — по числу подписок, а не путей;
 //!   hostile-timers — `timer_create` и его вызовы: неверные аргументы, предел,
 //!                  случайные вызовы, выход потока и процесса со взведёнными;
 //!   hostile-crash — сразу завершается с кодом 3: ядро перезапускает
@@ -109,6 +114,8 @@ extern "C" fn main(stack: *const usize) -> ! {
         b"hostile-sig" => bad_handler(),
         b"hostile-refault" => refault(),
         b"hostile-limits" => limits(),
+        b"hostile-maps" => maps_memory(),
+        b"hostile-epoll" => repeated_epoll(),
         b"hostile-timers" => timers::run(),
         b"hostile-crash" => wsos_userland::exit(3),
         b"hostile-umip" => umip(),
@@ -1306,6 +1313,188 @@ fn path(prefix: &[u8], i: usize, buf: &mut [u8; 32]) -> usize {
     }
     buf[n] = 0;
     buf.as_ptr() as usize
+}
+
+/// Аудит 22 декабря 2026, В-1: текст `/proc/self/maps` (до 786 КиБ) не
+/// записывался на процесс, и открытия выбирали всю кучу ядра.
+fn maps_memory() -> ! {
+    const PAGES: usize = 15_000;
+    let area = mmap(0, PAGES * 4096, PROT_READ, 0x4022);
+    check(area > 0, b"mmap 15000 pages");
+    // Права через страницу разные: каждая — отдельная область.
+    let (split, _) = until_error(PAGES / 2, |i| {
+        // SAFETY: страница своего отображения, данных в ней нет.
+        unsafe { syscall3(SYS_MPROTECT, area as usize + i * 8192, 4096, 0) }
+    });
+    check(split == PAGES / 2, b"15000 areas");
+    // SAFETY: путь — строка с нулём в конце.
+    let open = || unsafe {
+        syscall3(
+            SYS_OPEN,
+            c"/proc/self/maps".as_ptr() as usize,
+            O_RDONLY,
+            0,
+        )
+    };
+    let close = |fd: usize| {
+        // SAFETY: закрытие своего дескриптора.
+        unsafe { syscall3(SYS_CLOSE, fd, 0, 0) };
+    };
+    // Предел кучи процесса — 8 МиБ, текст — около 700 КиБ.
+    const MOST: usize = 12;
+    let mut fds = [0usize; 1024];
+    let (opened, r) = until_error(fds.len(), |i| {
+        let fd = open();
+        if fd >= 0 {
+            fds[i] = fd as usize;
+        }
+        fd
+    });
+    check(
+        r == -ENOMEM && opened > 0 && opened <= MOST,
+        b"open /proc/self/maps: ENOMEM at the heap limit",
+    );
+    // Текст цел: последняя строка — область стека или vDSO с концом строки.
+    let mut text = [0u8; 4096];
+    let (mut size, mut last) = (0usize, 0u8);
+    loop {
+        let n = read(fds[0], &mut text);
+        if n <= 0 {
+            break;
+        }
+        size += n as usize;
+        last = text[n as usize - 1];
+    }
+    check(
+        size > PAGES * 40 && last == b'\n',
+        b"/proc/self/maps is complete",
+    );
+    for &fd in &fds[..opened] {
+        close(fd);
+    }
+    // Отображение держит текст и без дескриптора.
+    let mut held = [0usize; 1024];
+    let (mapped, r) = until_error(held.len(), |i| {
+        let fd = open();
+        if fd < 0 {
+            return fd;
+        }
+        // SAFETY: новое отображение своего файла.
+        let at = unsafe { syscall6(SYS_MMAP, 0, 4096, PROT_READ, MAP_PRIVATE, fd as usize, 0) };
+        close(fd as usize);
+        if at > 0 {
+            held[i] = at as usize;
+        }
+        at
+    });
+    check(
+        r == -ENOMEM && mapped > 0 && mapped <= MOST,
+        b"mapped /proc/self/maps: ENOMEM at the heap limit",
+    );
+    for &at in &held[..mapped] {
+        // SAFETY: своё отображение, ссылок на него нет.
+        unsafe { syscall3(SYS_MUNMAP, at, 4096, 0) };
+    }
+    let fd = open();
+    check(fd >= 0, b"the heap is returned after munmap");
+    exit(0)
+}
+
+/// Аудит 22 декабря 2026, В-2: `poll` с 1024 записями одного epoll обходил
+/// вложенные подписки заново для каждой записи и каждого пути — сотни
+/// миллионов шагов без уступки, и машину сбрасывал сторож CPU 0.
+fn repeated_epoll() -> ! {
+    const SYS_DUP: usize = 32;
+    const SYS_DUP2: usize = 33;
+    const SYS_EVENTFD2: usize = 290;
+    const SYS_EPOLL_CREATE1: usize = 291;
+    const SYS_EPOLL_CTL: usize = 233;
+    const SYS_EPOLL_WAIT: usize = 232;
+    const FILES: usize = 12;
+    const SLOTS: usize = 800;
+    /// Путей: 1 + 7 × (1 + 7) = 57 при пределе ядра 64.
+    const WAYS: usize = 7;
+    const SOON_US: u64 = 5_000_000;
+    // SAFETY: все указатели ниже — на живые переменные программы.
+    unsafe {
+        let ctl = |ep: usize, fd: usize| {
+            let ev = [1u32, fd as u32, 0];
+            syscall6(SYS_EPOLL_CTL, ep, 1, fd, ev.as_ptr() as usize, 0, 0)
+        };
+        let new_epoll = || {
+            let ep = syscall3(SYS_EPOLL_CREATE1, 0, 0, 0);
+            check(ep >= 0, b"epoll_create1");
+            ep as usize
+        };
+        let mut files = [0usize; FILES];
+        for f in &mut files {
+            let r = syscall3(SYS_EVENTFD2, 0, 0, 0);
+            check(r >= 0, b"eventfd2");
+            *f = r as usize;
+        }
+        let (inner, middle, outer) = (new_epoll(), new_epoll(), new_epoll());
+        // Подписка — на пару «номер, файл»: под тем же номером другой файл —
+        // ещё одна, пока прежний открыт.
+        let mut added = 0;
+        for &f in &files {
+            for slot in 0..SLOTS {
+                let fd = 100 + slot;
+                if syscall3(SYS_DUP2, f, fd, 0) >= 0 && ctl(inner, fd) == 0 {
+                    added += 1;
+                }
+            }
+        }
+        check(added == FILES * SLOTS, b"9600 subscriptions");
+        for fd in 100..100 + SLOTS {
+            syscall3(SYS_CLOSE, fd, 0, 0);
+        }
+        for (up, down) in [(middle, inner), (outer, middle)] {
+            for _ in 0..WAYS {
+                let fd = syscall3(SYS_DUP, down, 0, 0);
+                check(fd >= 0 && ctl(up, fd as usize) == 0, b"epoll by one more way");
+            }
+        }
+        let mut fds: [PollFd; 1024] = core::array::from_fn(|_| PollFd::new(outer, POLLIN));
+        let timed = |what: &[u8], f: &mut dyn FnMut() -> isize| {
+            let from = clock_us(CLOCK_MONOTONIC);
+            let r = f();
+            check(clock_us(CLOCK_MONOTONIC) - from < SOON_US, what);
+            r
+        };
+        // Со сроком: и готовность, и подписка на пробуждение.
+        for ms in [0, 50] {
+            let r = timed(b"poll of 1024 equal epolls is quick", &mut || {
+                syscall3(SYS_POLL, fds.as_mut_ptr() as usize, fds.len(), ms)
+            });
+            check(r == 0, b"nothing is ready");
+        }
+        let one = 1u64;
+        let n = syscall3(SYS_WRITE, files[FILES - 1], &one as *const u64 as usize, 8);
+        check(n == 8, b"eventfd write");
+        let r = timed(b"poll of ready epolls is quick", &mut || {
+            syscall3(SYS_POLL, fds.as_mut_ptr() as usize, fds.len(), usize::MAX)
+        });
+        check(
+            r == 1024 && fds.iter().all(|p| p.revents == POLLIN),
+            b"every record is ready",
+        );
+        let mut events = [0u32; 3 * 16];
+        let r = timed(b"epoll_wait is quick", &mut || {
+            syscall6(SYS_EPOLL_WAIT, outer, events.as_mut_ptr() as usize, 16, 0, 0, 0)
+        });
+        check(r == WAYS as isize, b"every way is reported");
+        // `close` обходит подписки каждого epoll один раз, а не каждого `dup`.
+        let mut dups = 0;
+        while syscall3(SYS_DUP, inner, 0, 0) >= 0 {
+            dups += 1;
+        }
+        check(dups > 900, b"epoll duplicated up to the fd limit");
+        let r = timed(b"closing 50 of them is quick", &mut || {
+            (0..50).fold(0, |r, i| r | syscall3(SYS_CLOSE, 900 + i, 0, 0))
+        });
+        check(r == 0, b"close");
+    }
+    exit(0)
 }
 
 static PARK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

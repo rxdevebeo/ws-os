@@ -75,6 +75,13 @@ peak=$(grep -a -o "hostile-limits\[[0-9]*\]: kernel heap: .*peak [0-9]*" out/tes
 [[ -n $peak && $peak -le 8192 ]] || fail "hostile-limits: пик кучи ядра на процесс ${peak:-?} КиБ > 8192"
 echo "ok   hostile-limits: пик кучи ядра на процесс $peak КиБ"
 
+# Аудит 22 декабря 2026: куча ядра под текстом /proc/self/maps и число шагов
+# poll с одним epoll. Раньше первая роняла ядро, вторая — сторож CPU 0.
+for smp in 1 2; do
+    SMP=$smp WAIT=180 run hostile-maps "hostile-maps\[[0-9]*\]: exited with code 0"
+    SMP=$smp WAIT=180 run hostile-epoll "hostile-epoll\[[0-9]*\]: exited with code 0"
+done
+
 # Таймеры timer_create: неверные аргументы, предел, случайные вызовы, выход
 # потоков и процесса со взведёнными таймерами; на одном ядре и на двух. Сроки
 # последних — до 0,5 с после выхода: ядро должно их пережить.

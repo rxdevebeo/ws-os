@@ -41,13 +41,46 @@ pub const O_NONBLOCK: u32 = 0o4000;
 #[derive(Clone)]
 pub enum Data {
     Static(&'static [u8]),
-    Owned(Arc<Vec<u8>>),
+    /// Текст, который ядро составило при открытии.
+    Owned(Arc<Held<Vec<u8>>>),
     Secret(Arc<SecretData>),
     /// Ключи TLS для терминатора: затираются при закрытии, в журнал чтения
     /// секретов не идут.
-    Keys(Arc<wsos_vault::Zeroizing<String>>),
+    Keys(Arc<Held<wsos_vault::Zeroizing<String>>>),
     /// Файл выпуска, который шлёт процесс HTTP: держит поколение.
     Asset(Arc<crate::assets::Body>),
+}
+
+/// Копия в куче ядра, записанная на процесс, который открыл файл. Её держит и
+/// отображение (`mmap`) после `close`, поэтому предел дескрипторов её не
+/// ограничивает: без записи программа забирала бы всю кучу ядра.
+pub struct Held<T> {
+    value: T,
+    _heap: super::budget::Charge,
+}
+
+impl<T> Held<T> {
+    /// `bytes` — сколько кучи занимает `value`; `ENOMEM` — не помещается в
+    /// предел процесса.
+    fn new(t: &Thread, value: T, bytes: usize) -> Result<Arc<Self>, i64> {
+        let heap = charge(t, bytes)?;
+        Ok(Arc::new(Self { value, _heap: heap }))
+    }
+}
+
+/// Запись `bytes` и самого открытого файла на процесс.
+fn charge(t: &Thread, bytes: usize) -> Result<super::budget::Charge, i64> {
+    /// `OpenFile`, `Held` и короткий путь.
+    const FILE_HEAP: usize = 512;
+    t.proc
+        .heap
+        .charge((bytes + FILE_HEAP) as u64)
+        .ok_or(-ENOMEM)
+}
+
+fn owned(t: &Thread, bytes: Vec<u8>) -> Result<FileKind, i64> {
+    let size = bytes.capacity();
+    Ok(FileKind::Data(Data::Owned(Held::new(t, bytes, size)?)))
 }
 
 pub struct SecretData {
@@ -56,15 +89,16 @@ pub struct SecretData {
     value: wsos_vault::Zeroizing<Vec<u8>>,
     /// Общий флаг для dup и для разных способов передачи из одного открытия.
     read_reported: AtomicBool,
+    _heap: super::budget::Charge,
 }
 
 impl Data {
     pub fn bytes(&self) -> &[u8] {
         match self {
             Data::Static(s) => s,
-            Data::Owned(v) => v,
+            Data::Owned(v) => &v.value,
             Data::Secret(s) => &s.value,
-            Data::Keys(s) => s.as_bytes(),
+            Data::Keys(s) => s.value.as_bytes(),
             Data::Asset(a) => (**a).as_ref(),
         }
     }
@@ -391,19 +425,31 @@ impl FdTable {
     }
 
     /// Объекты epoll процесса: при закрытии дескриптора подписка на него снимается.
+    /// Каждый один раз, сколько бы дескрипторов (`dup`) на него ни указывало:
+    /// список подписок каждого просматривается целиком.
     fn epoll_files(&self) -> Vec<Arc<OpenFile>> {
-        self.epolls
+        let mut eps: Vec<_> = self
+            .epolls
             .iter()
             .filter_map(|&e| self.get(u64::from(e)))
-            .collect()
+            .collect();
+        eps.sort_unstable_by_key(Arc::as_ptr);
+        eps.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        eps
     }
 }
 
 // --- Синтетические файлы -------------------------------------------------
 
-fn proc_maps(t: &Thread) -> Vec<u8> {
-    let mut s = String::new();
+/// Областей до `vm::MAX_VMAS`, текст — до 786 КиБ: место под него
+/// записывается на процесс и выделяется до составления, без паники.
+fn proc_maps(t: &Thread) -> Result<FileKind, i64> {
+    /// Строка области: адреса нижней половины — ровно 12 цифр.
+    const LINE: usize = "000000000000-000000000000 rwxp 00000000 00:00 0\n".len();
     let space = t.proc.space.lock();
+    let size = space.vmas().count() * LINE;
+    let heap = charge(t, size)?;
+    let mut s = Text(crate::memory::try_with_capacity(size).ok_or(-ENOMEM)?);
     for v in space.vmas() {
         let _ = writeln!(
             s,
@@ -420,7 +466,24 @@ fn proc_maps(t: &Thread) -> Vec<u8> {
             },
         );
     }
-    s.into_bytes()
+    let text = Held {
+        value: s.0,
+        _heap: heap,
+    };
+    Ok(FileKind::Data(Data::Owned(Arc::new(text))))
+}
+
+/// Запись текста в выделенный буфер; сверх него — ошибка, а не рост.
+struct Text(Vec<u8>);
+
+impl core::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        if self.0.capacity() - self.0.len() < s.len() {
+            return Err(core::fmt::Error);
+        }
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
 }
 
 /// Программа с `acme = true` в манифесте.
@@ -442,21 +505,20 @@ fn is_notifier(t: &Thread) -> bool {
 /// Синтетический файл для `stat`, `statfs`, `access`: размер секрета в
 /// `/run/secrets/` — тоже сведение о нём, и оно идёт в журнал аудита, как
 /// открытие (аудит 2026-12-16, M11).
-fn synthetic_meta(t: &Thread, path: &str) -> Option<Arc<OpenFile>> {
+fn synthetic_meta(t: &Thread, path: &str) -> Result<Option<Arc<OpenFile>>, i64> {
     let f = synthetic(t, path)?;
-    if let Some(name) = f.secret_name() {
+    if let Some(name) = f.as_ref().and_then(|f| f.secret_name()) {
         crate::audit::vault_access(&t.proc, "stat", "ok", Some(name));
     }
-    Some(f)
+    Ok(f)
 }
 
-fn synthetic(t: &Thread, path: &str) -> Option<Arc<OpenFile>> {
+/// `None` — такого синтетического файла нет; ошибка — его текст не помещается
+/// в кучу ядра процесса.
+fn synthetic(t: &Thread, path: &str) -> Result<Option<Arc<OpenFile>>, i64> {
     let text = |s: String| {
-        Some(special(
-            FileKind::Data(Data::Owned(Arc::new(s.into_bytes()))),
-            path,
-            S_IFREG | 0o444,
-        ))
+        let kind = owned(t, s.into_bytes())?;
+        Ok(Some(special(kind, path, S_IFREG | 0o444)))
     };
     // Интерфейс управления (этап 8) — сведения о всей машине: нагрузка и
     // расход соседей, журнал настроек, адреса посетителей. Читает
@@ -465,11 +527,11 @@ fn synthetic(t: &Thread, path: &str) -> Option<Arc<OpenFile>> {
     if path.starts_with("/sys/wsos/") && !t.proc.policy.sees_machine() {
         return match (path, t.proc.policy.app_port()) {
             ("/sys/wsos/cache", Some(port)) => text(crate::respcache::own_text(port)),
-            _ => None,
+            _ => Ok(None),
         };
     }
     match path {
-        "/dev/null" => Some(special(FileKind::Null, path, S_IFCHR | 0o666)),
+        "/dev/null" => Ok(Some(special(FileKind::Null, path, S_IFCHR | 0o666))),
         "/sys/wsos/metrics" => {
             use wsos_web::Metrics;
             let mut s = String::new();
@@ -492,70 +554,70 @@ fn synthetic(t: &Thread, path: &str) -> Option<Arc<OpenFile>> {
                 .spec()
                 .is_some_and(|p| p.tls);
             if !terminator {
-                return None;
+                return Ok(None);
             }
-            Some(special(
-                FileKind::Data(Data::Keys(Arc::new(if path == "/run/wsos/tls" {
-                    crate::tls::set_file()
-                } else {
-                    crate::tls::tickets_file()
-                }))),
-                path,
-                S_IFREG | 0o400,
-            ))
+            let keys = if path == "/run/wsos/tls" {
+                crate::tls::set_file()
+            } else {
+                crate::tls::tickets_file()
+            };
+            let size = keys.capacity();
+            let data = Data::Keys(Held::new(t, keys, size)?);
+            Ok(Some(special(FileKind::Data(data), path, S_IFREG | 0o400)))
         }
         // Состояние ACME (`acme.rs`): только клиенту ACME.
         "/run/wsos/acme" => {
             if !is_acme_client(t) {
-                return None;
+                return Ok(None);
             }
-            Some(special(
-                FileKind::Data(Data::Owned(Arc::new(
-                    crate::acme::status_text().into_bytes(),
-                ))),
-                path,
-                S_IFREG | 0o400,
-            ))
+            let kind = owned(t, crate::acme::status_text().into_bytes())?;
+            Ok(Some(special(kind, path, S_IFREG | 0o400)))
         }
         // Решения владельца (`out.rs`) и записи лога (`notify.rs`): только
         // программе с `notify = true`.
-        crate::out::PATH if is_notifier(t) => Some(special(
-            FileKind::Data(Data::Owned(Arc::new(crate::out::read().into_bytes()))),
-            path,
-            S_IFREG | 0o600,
-        )),
+        crate::out::PATH if is_notifier(t) => {
+            let kind = owned(t, crate::out::read().into_bytes())?;
+            Ok(Some(special(kind, path, S_IFREG | 0o600)))
+        }
         p if p == crate::notify::PATH || p.starts_with(crate::notify::FROM) => {
             if !is_notifier(t) {
-                return None;
+                return Ok(None);
             }
             let from = match p.strip_prefix(crate::notify::FROM) {
-                Some(n) => Some(n.parse().ok()?),
+                Some(n) => match n.parse() {
+                    Ok(n) => Some(n),
+                    Err(_) => return Ok(None),
+                },
                 None => None,
             };
-            Some(special(
-                FileKind::Data(Data::Owned(Arc::new(crate::notify::read(from)))),
-                path,
-                S_IFREG | 0o400,
-            ))
+            let kind = owned(t, crate::notify::read(from))?;
+            Ok(Some(special(kind, path, S_IFREG | 0o400)))
         }
         // Секреты процесса (`vault.rs`): только объявленные в манифесте для
         // этой программы или задания, значение — на момент открытия.
         p if p.starts_with("/run/secrets/") => {
             let name = &p["/run/secrets/".len()..];
-            let value = crate::vault::get(t.proc.policy.declared()?, name)?;
+            let value = t
+                .proc
+                .policy
+                .declared()
+                .and_then(|p| crate::vault::get(p, name));
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            // Копия затирается и при отказе.
+            let value = wsos_vault::Zeroizing::new(value);
+            let heap = charge(t, value.capacity())?;
             let data = Data::Secret(Arc::new(SecretData {
-                value: wsos_vault::Zeroizing::new(value),
+                value,
                 read_reported: AtomicBool::new(false),
+                _heap: heap,
             }));
-            Some(special(FileKind::Data(data), path, S_IFREG | 0o400))
+            Ok(Some(special(FileKind::Data(data), path, S_IFREG | 0o400)))
         }
-        "/dev/zero" => Some(special(FileKind::Zero, path, S_IFCHR | 0o666)),
-        "/dev/urandom" | "/dev/random" => Some(special(FileKind::Random, path, S_IFCHR | 0o666)),
-        "/proc/self/maps" => Some(special(
-            FileKind::Data(Data::Owned(Arc::new(proc_maps(t)))),
-            path,
-            S_IFREG | 0o444,
-        )),
+        "/dev/zero" => Ok(Some(special(FileKind::Zero, path, S_IFCHR | 0o666))),
+        "/dev/urandom" | "/dev/random" => Ok(Some(special(FileKind::Random, path, S_IFCHR | 0o666))),
+        "/proc/self/maps" => Ok(Some(special(proc_maps(t)?, path, S_IFREG | 0o444))),
         "/proc/self/statm" => {
             // Как в Linux: общие страницы файлов — в `resident` и `shared`.
             let (own, shared) = {
@@ -643,7 +705,7 @@ fn synthetic(t: &Thread, path: &str) -> Option<Arc<OpenFile>> {
                 "MemTotal:       {total_kb} kB\nMemFree:        {free_kb} kB\nMemAvailable:   {free_kb} kB\n"
             ))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -834,7 +896,7 @@ pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64)
             .lock()
             .install(special(FileKind::Sys(sys), &full, S_IFREG | 0o600), cloexec);
     }
-    if let Some(file) = synthetic(t, &full) {
+    if let Some(file) = tri!(synthetic(t, &full)) {
         let secret = file.secret_name().and(full.strip_prefix("/run/secrets/"));
         // Синтетические файлы только для чтения; /dev/null — и на запись.
         if (writing || flags & (O_CREAT | O_TRUNC) != 0) && !matches!(file.kind, FileKind::Null) {
@@ -1852,10 +1914,14 @@ pub fn statfs(t: &mut Thread, path_addr: u64, out: u64) -> i64 {
     let full = match resolve(t, AT_FDCWD, &path, true) {
         Ok((full, _)) => full,
         Err(e) => match base_dir(t, AT_FDCWD, &path) {
-            Ok(base) if synthetic_meta(t, &fs::normalize(&base, &path)).is_some() => {
-                fs::normalize(&base, &path)
+            Ok(base) => {
+                let full = fs::normalize(&base, &path);
+                if tri!(synthetic_meta(t, &full)).is_none() {
+                    return e;
+                }
+                full
             }
-            _ => return e,
+            Err(_) => return e,
         },
     };
     let b = statfs_bytes(t, &full);
@@ -1897,7 +1963,7 @@ pub fn fstatat(t: &mut Thread, dirfd: i64, path_addr: u64, out: u64, flags: u64)
         Err(e) => return e,
     };
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    let b = if let Some(f) = synthetic_meta(t, &full) {
+    let b = if let Some(f) = tri!(synthetic_meta(t, &full)) {
         file_stat(t, &f)
     } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
         let (mode, ino, size, times) = tri!(stored::stat(&p));
@@ -1948,7 +2014,7 @@ pub fn statx(
             Err(e) => return e,
         };
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-        if let Some(f) = synthetic_meta(t, &full) {
+        if let Some(f) = tri!(synthetic_meta(t, &full)) {
             file_stat(t, &f)
         } else if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
             let (mode, ino, size, times) = tri!(stored::stat(&p));
@@ -1993,7 +2059,7 @@ pub fn faccessat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
         Ok(base) => fs::normalize(&base, &path),
         Err(e) => return e,
     };
-    if synthetic_meta(t, &full).is_some() {
+    if tri!(synthetic_meta(t, &full)).is_some() {
         // Синтетические файлы — только для чтения (W_OK = 2), кроме /dev/null.
         return if mode & 2 != 0 && full != "/dev/null" {
             -EACCES

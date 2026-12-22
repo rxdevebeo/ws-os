@@ -595,7 +595,8 @@ fn recv(
             wait.done();
             return None;
         };
-        super::poll::register(f, &w.waker);
+        // Сокет, а не epoll: памяти о пройденных не нужно.
+        super::poll::register(f, &w.waker, &mut super::poll::Pass::default());
         watch_signals(proc, sig, &w.waker);
         // Данные и сигнал могли прийти до регистрации.
         r = read();
@@ -834,7 +835,11 @@ fn epoll(
         }
         // Сначала регистрация, потом проверка: изменение между ними разбудит
         // ожидание.
-        super::poll::register(&f, &w.waker);
+        let mut pass = super::poll::Pass::default();
+        super::poll::register(&f, &w.waker, &mut pass);
+        if pass.short() {
+            break None;
+        }
         watch_signals(proc, sig, &w.waker);
         wait.arm(&w.waker);
         registered = true;

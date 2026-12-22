@@ -111,6 +111,55 @@ const MAX_PATHS: u16 = 64;
 /// Подписок epoll на epoll в процессе.
 const MAX_EDGES: usize = 256;
 
+/// Один просмотр готовности или одна подписка набора файлов: каждый epoll
+/// обходится в нём не больше раза. Программа повторяет один epoll в `poll`
+/// (до 1024 записей, `dup`) и приходит к вложенному разными путями
+/// ([`MAX_PATHS`]); без памяти о пройденных список его подписок просматривался
+/// бы столько же раз — миллиарды шагов за один вызов на CPU 0. С ней шагов не
+/// больше, чем подписок у процесса, а их число держит его куча ядра.
+#[derive(Default)]
+pub struct Pass {
+    /// Адреса пройденных [`Epoll`] по возрастанию и их готовность.
+    seen: Vec<(usize, u32)>,
+    short: bool,
+}
+
+impl Pass {
+    /// На память о пройденных не хватило кучи: обход неполон, вызов отвечает
+    /// `ENOMEM`.
+    pub fn short(&self) -> bool {
+        self.short
+    }
+
+    fn place(&self, ep: &Epoll) -> Result<usize, usize> {
+        let id = core::ptr::from_ref(ep) as usize;
+        self.seen.binary_search_by_key(&id, |s| s.0)
+    }
+
+    /// Готовность, если `ep` уже пройден; иначе он запоминается как не
+    /// готовый — до [`Self::set`]. Колец нет ([`within_limits`]).
+    fn enter(&mut self, ep: &Epoll) -> Option<u32> {
+        match self.place(ep) {
+            Ok(i) => Some(self.seen[i].1),
+            Err(_) if self.short => Some(0),
+            Err(_) if !crate::memory::try_grow(&mut self.seen, 1) => {
+                self.short = true;
+                Some(0)
+            }
+            Err(i) => {
+                self.seen.insert(i, (core::ptr::from_ref(ep) as usize, 0));
+                None
+            }
+        }
+    }
+
+    fn set(&mut self, ep: &Epoll, ready: u32) {
+        if let Ok(i) = self.place(ep) {
+            self.seen[i].1 = ready;
+        }
+    }
+}
+
 /// Почему epoll не подписать на epoll.
 pub enum NestError {
     /// Кольцо или вложенность глубже [`MAX_NESTS`] (`ELOOP`).
@@ -274,7 +323,7 @@ pub fn watch(
 }
 
 /// Текущая готовность файла (маска EPOLL*).
-pub fn readiness(file: &OpenFile) -> u32 {
+pub fn readiness(file: &OpenFile, pass: &mut Pass) -> u32 {
     match &file.kind {
         FileKind::EventFd(e) => {
             let count = *e.counter.lock();
@@ -289,16 +338,17 @@ pub fn readiness(file: &OpenFile) -> u32 {
             r
         }
         FileKind::Epoll(ep) => {
-            if ep
+            if let Some(known) = pass.enter(ep) {
+                return known;
+            }
+            let any = ep
                 .interests
                 .lock()
                 .iter_mut()
-                .any(|i| !i.fired && i.readiness() != 0)
-            {
-                EPOLLIN
-            } else {
-                0
-            }
+                .any(|i| !i.fired && i.readiness(pass) != 0);
+            let r = if any { EPOLLIN } else { 0 };
+            pass.set(ep, r);
+            r
         }
         FileKind::Socket(s) => s.readiness(),
         FileKind::Http if crate::gateway::ring3::has_items() => EPOLLIN,
@@ -322,10 +372,10 @@ pub fn generation(file: &OpenFile) -> u64 {
 
 impl Interest {
     /// Готовность к `events`. Молчащий сокет узнаётся по поколению.
-    pub fn readiness(&mut self) -> u32 {
+    pub fn readiness(&mut self, pass: &mut Pass) -> u32 {
         let wanted = self.events | EPOLLERR | EPOLLHUP;
         let FileKind::Socket(s) = &self.file.kind else {
-            return readiness(&self.file) & wanted;
+            return readiness(&self.file, pass) & wanted;
         };
         if self.quiet == Some(s.generation()) {
             if CHECK_QUIET {
@@ -351,7 +401,7 @@ impl Interest {
     }
 
     /// EPOLLET: готовность, если она — новый фронт, иначе 0.
-    pub fn edge(&mut self) -> u32 {
+    pub fn edge(&mut self, pass: &mut Pass) -> u32 {
         let wanted = self.events | EPOLLERR | EPOLLHUP;
         if let FileKind::Socket(s) = &self.file.kind {
             // Сокет взведён при прошлом просмотре, и с тех пор ничего не
@@ -376,7 +426,7 @@ impl Interest {
             return r & wanted;
         }
         let g = generation(&self.file);
-        let r = readiness(&self.file) & wanted;
+        let r = readiness(&self.file, pass) & wanted;
         // Готовность запоминается и когда её нет: следующий переход «не готов →
         // готов» — фронт.
         let before = self.reported.replace((g, r));
@@ -387,9 +437,9 @@ impl Interest {
         }
     }
 
-    fn register(&mut self, waker: &Waker) {
+    fn register(&mut self, waker: &Waker, pass: &mut Pass) {
         let FileKind::Socket(s) = &self.file.kind else {
-            return register(&self.file, waker);
+            return register(&self.file, waker, pass);
         };
         let now = s.generation();
         let armed = if self.events & EPOLLET != 0 {
@@ -417,7 +467,7 @@ impl Interest {
 }
 
 /// Регистрирует waker у объекта, чья готовность может измениться.
-pub fn register(file: &OpenFile, waker: &Waker) {
+pub fn register(file: &OpenFile, waker: &Waker, pass: &mut Pass) {
     match &file.kind {
         FileKind::EventFd(e) => e.waiters.register(waker),
         FileKind::Http => crate::gateway::ring3::WAITERS.register(waker),
@@ -425,9 +475,12 @@ pub fn register(file: &OpenFile, waker: &Waker) {
             s.register(waker);
         }
         FileKind::Epoll(ep) => {
+            if pass.enter(ep).is_some() {
+                return;
+            }
             ep.waiters.register(waker);
             for i in ep.interests.lock().iter_mut() {
-                i.register(waker);
+                i.register(waker, pass);
             }
         }
         _ => {}
@@ -446,19 +499,22 @@ pub struct Change {
 }
 
 impl Change {
-    pub async fn wait(&mut self, files: &[Arc<OpenFile>]) {
+    /// `false` — подписаться не на всё: не хватило кучи ядра ([`Pass::short`]).
+    /// Бывает только с epoll среди `files`.
+    pub async fn wait(&mut self, files: &[Arc<OpenFile>]) -> bool {
         let mut slept = false;
         core::future::poll_fn(|cx| {
             if slept {
                 self.armed = false;
-                return core::task::Poll::Ready(());
+                return core::task::Poll::Ready(true);
             }
             if !self.armed {
+                let mut pass = Pass::default();
                 for f in files {
-                    register(f, cx.waker());
+                    register(f, cx.waker(), &mut pass);
                 }
                 self.armed = true;
-                return core::task::Poll::Ready(());
+                return core::task::Poll::Ready(!pass.short());
             }
             slept = true;
             core::task::Poll::Pending
