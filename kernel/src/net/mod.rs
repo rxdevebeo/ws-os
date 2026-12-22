@@ -452,7 +452,7 @@ const POLL_PERIOD_US: u64 = 1_000;
 /// все сокеты набора (этап 11а).
 pub fn poll_if_needed() -> bool {
     let now = time::uptime_us();
-    #[cfg(feature = "gve-msix")]
+    #[cfg(feature = "drv-gve")]
     if crate::gve::irq_pending() {
         return poll();
     }

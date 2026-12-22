@@ -1,10 +1,10 @@
 //! Монотонное время на основе TSC.
 //!
 //! Частота TSC берётся из CPUID, если её сообщает гипервизор (лист 0x40000010)
-//! или процессор (лист 0x15). Иначе она калибруется по каналу 2 PIT
-//! (пять замеров по 200 мс, медиана) или по таймерам ACPI, а без них её
-//! спрашивают у Hyper-V.
-//! Калибровка по PIT выполняется всегда и выводится в лог как перекрёстная проверка.
+//! или процессор (лист 0x15), под KVM — из его часов (pvclock), как в Linux.
+//! Иначе она калибруется по каналу 2 PIT (пять замеров по 200 мс, медиана)
+//! или по таймерам ACPI, а без них её спрашивают у Hyper-V.
+//! Частота из CPUID сверяется с таймером, итог — в логе.
 
 use crate::arch::{inb, outb};
 use core::arch::x86_64::{__cpuid, _rdtsc};
@@ -19,6 +19,9 @@ const CALIBRATION_PIT_TICKS: u64 = PIT_HZ * CALIBRATION_MS / 1000;
 /// FAST_READ_FACTOR самых быстрых чтений.
 const FAST_READ_FACTOR: u64 = 3;
 const CALIBRATION_RUNS: usize = 5;
+/// Дольше замер не идёт: таймер отвечает, но не считает (PIT на Compute
+/// Engine). Частота ещё неизвестна, поэтому предел — в тактах: 2 с на 4 ГГц.
+const MEASURE_LIMIT_TICKS: u64 = 1 << 33;
 /// Разброс замеров PIT выше этого порога (в миллионных долях) считается нестабильным.
 const MAX_SPREAD_PPM: u64 = 1000;
 /// Расхождение частоты из CPUID и по PIT выше этого порога даёт предупреждение.
@@ -105,31 +108,40 @@ pub fn init() {
         );
     }
 
-    // Источник калибровки: PIT, если он считает; иначе таймеры ACPI (на
-    // части современных платформ 8254 выключен). `WSOS_TSC_CALIBRATION=pm`
-    // или `hpet` при сборке — выбрать таймер ACPI и при живом PIT (проверка).
+    // `WSOS_TSC_CALIBRATION=pm` или `hpet` при сборке — выбрать таймер ACPI
+    // и при живом PIT (проверка).
     let forced = option_env!("WSOS_TSC_CALIBRATION");
-    let pm = crate::acpi::pm_timer();
+    let reported = reported_tsc_hz();
+    if forced.is_none()
+        && reported.is_none()
+        && let Some(hz) = kvm_tsc_hz()
+    {
+        let hz = set_rate(hz);
+        log!("time", "TSC {}.{:03} MHz from KVM pvclock", hz / 1_000_000, hz / 1_000 % 1_000);
+        return;
+    }
+
+    // Источник калибровки: PIT, если он считает; иначе таймеры ACPI (на
+    // части современных платформ 8254 выключен).
     let hpet = crate::acpi::hpet().and_then(Hpet::open);
-    let counted: Option<([PitSample; CALIBRATION_RUNS], &str)> = match (forced, pm, hpet) {
-        (Some("pm"), Some(pm), _) => Some((core::array::from_fn(|_| measure_pm(pm)), "ACPI PM timer")),
-        (Some("hpet"), _, Some(h)) => Some((core::array::from_fn(|_| measure_hpet(&h)), "HPET")),
-        _ if pit_alive() => Some((
-            core::array::from_fn(|_| measure_tsc_hz().expect("PIT channel 2 did not count down")),
-            "PIT",
-        )),
-        (_, Some(pm), _) => Some((core::array::from_fn(|_| measure_pm(pm)), "ACPI PM timer")),
-        (_, None, Some(h)) => Some((core::array::from_fn(|_| measure_hpet(&h)), "HPET")),
-        _ => None,
+    let by_pit = || {
+        let samples = pit_alive().then(|| measure_runs(&measure_tsc_hz));
+        samples.and_then(|s| counted(s, "PIT"))
     };
-    let Some((samples, calibration)) = counted else {
+    let by_pm = || crate::acpi::pm_timer().and_then(|pm| counted(measure_runs(&|| measure_pm(pm)), "ACPI PM timer"));
+    let by_hpet = || hpet.as_ref().and_then(|h| counted(measure_runs(&|| measure_hpet(h)), "HPET"));
+    let measured = match forced {
+        Some("pm") => by_pm().or_else(by_pit).or_else(by_hpet),
+        Some("hpet") => by_hpet().or_else(by_pit).or_else(by_pm),
+        _ => by_pit().or_else(by_pm).or_else(by_hpet),
+    };
+    let Some((samples, calibration)) = measured else {
         // Мерить нечем: у машин Hyper-V второго поколения нет ни PIT, ни HPET,
         // а PM timer прошивка объявлять не обязана.
-        let (hz, source) = reported_tsc_hz().or_else(hyperv_tsc_hz).expect(
+        let (hz, source) = reported.or_else(hyperv_tsc_hz).expect(
             "no timer to calibrate the TSC: PIT does not count, no ACPI PM timer or HPET, and the hypervisor does not tell the frequency",
         );
-        US_PER_TICK_FP32.store(((1_000_000u128 << 32) / u128::from(hz)) as u64, Ordering::Relaxed);
-        TSC_HZ.store(hz, Ordering::Relaxed);
+        let hz = set_rate(hz);
         log!("time", "TSC {}.{:03} MHz from {source}, no timer to check it", hz / 1_000_000, hz / 1_000 % 1_000);
         return;
     };
@@ -144,19 +156,8 @@ pub fn init() {
     let pit_median = hz[CALIBRATION_RUNS / 2];
     let spread_ppm = (hz[CALIBRATION_RUNS - 1] - hz[0]) * 1_000_000 / pit_median;
 
-    let reported = reported_tsc_hz();
     let (tsc_hz, source) = reported.unwrap_or((pit_median, calibration));
-    // Ошибка частоты, как от неточной калибровки или миграции
-    // (tools/test-clock.sh).
-    let tsc_hz = match option_env!("WSOS_TSC_SKEW_PPM") {
-        Some(ppm) => tsc_hz - tsc_hz / 1_000_000 * crate::smp::parse_u64(ppm),
-        None => tsc_hz,
-    };
-    US_PER_TICK_FP32.store(
-        ((1_000_000u128 << 32) / tsc_hz as u128) as u64,
-        Ordering::Relaxed,
-    );
-    TSC_HZ.store(tsc_hz, Ordering::Relaxed);
+    let tsc_hz = set_rate(tsc_hz);
 
     log!(
         "time",
@@ -196,6 +197,39 @@ pub fn init() {
             "WARNING: TSC calibration unstable, consider ACPI PM timer"
         );
     }
+}
+
+/// Запоминает частоту TSC и возвращает её.
+fn set_rate(hz: u64) -> u64 {
+    // Ошибка частоты, как от неточной калибровки или миграции
+    // (tools/test-clock.sh).
+    let hz = match option_env!("WSOS_TSC_SKEW_PPM") {
+        Some(ppm) => hz - hz / 1_000_000 * crate::smp::parse_u64(ppm),
+        None => hz,
+    };
+    US_PER_TICK_FP32.store(((1_000_000u128 << 32) / u128::from(hz)) as u64, Ordering::Relaxed);
+    TSC_HZ.store(hz, Ordering::Relaxed);
+    hz
+}
+
+/// Замеры с именем таймера; о таймере, который ответил и встал, — в лог.
+fn counted(
+    samples: Option<[PitSample; CALIBRATION_RUNS]>,
+    name: &'static str,
+) -> Option<([PitSample; CALIBRATION_RUNS], &'static str)> {
+    if samples.is_none() {
+        log!("time", "{name} does not count: trying another timer");
+    }
+    samples.map(|s| (s, name))
+}
+
+/// Все замеры одним таймером. `None` — он не считает.
+fn measure_runs(measure: &dyn Fn() -> Option<PitSample>) -> Option<[PitSample; CALIBRATION_RUNS]> {
+    let mut samples = [PitSample::default(); CALIBRATION_RUNS];
+    for sample in &mut samples {
+        *sample = measure()?;
+    }
+    Some(samples)
 }
 
 /// Частота TSC, которую сообщает гипервизор или процессор, и её источник.
@@ -248,36 +282,14 @@ fn hyperv_tsc_hz() -> Option<(u64, &'static str)> {
         .then_some((hz, "Hyper-V TSC frequency register"))
 }
 
-/// Establish a BSP-only clock for the early PCI diagnostic, before LAPIC/SMP init.
-#[cfg(any(feature = "gve-probe", feature = "drv-gve"))]
-pub fn init_probe() -> Result<(), &'static str> {
-    let source = if let Some(source) = reported_tsc_hz() {
-        source
-    } else if hypervisor_vendor().is_some_and(|vendor| &vendor[..9] == b"KVMKVMKVM") {
-        (
-            probe_kvm_tsc_hz().ok_or("KVM did not supply a usable TSC frequency")?,
-            "KVM pvclock",
-        )
-    } else {
-        init();
-        return Ok(());
-    };
-    let (hz, name) = source;
-    BOOT_TSC.store(rdtsc(), Ordering::Relaxed);
-    US_PER_TICK_FP32.store(
-        ((1_000_000u128 << 32) / u128::from(hz)) as u64,
-        Ordering::Relaxed,
-    );
-    TSC_HZ.store(hz, Ordering::Relaxed);
-    log!("time", "probe TSC {hz} Hz from {name}");
-    Ok(())
-}
-
-#[cfg(any(feature = "gve-probe", feature = "drv-gve"))]
-fn probe_kvm_tsc_hz() -> Option<u64> {
+/// Частота TSC из часов KVM: гипервизор пишет её множителем в страницу
+/// памяти. Страница нужна только на время чтения. Памяти без отображения
+/// физической памяти нет: звать после `memory::init`.
+fn kvm_tsc_hz() -> Option<u64> {
     use core::sync::atomic::fence;
     use x86_64::registers::model_specific::Msr;
 
+    hypervisor_vendor().filter(|vendor| &vendor[..9] == b"KVMKVMKVM")?;
     let flags = cpuid(0x4000_0001).eax;
     let register = if flags & (1 << 3) != 0 {
         0x4b56_4d01
@@ -348,7 +360,7 @@ fn cpuid(leaf: u32) -> core::arch::x86_64::CpuidResult {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct PitSample {
     hz: u64,
     /// Самое долгое чтение счётчика PIT в тиках TSC: в ВМ каждое обращение
@@ -431,7 +443,7 @@ fn measure_tsc_hz() -> Option<PitSample> {
 
     let mut prev = start.count;
     let mut elapsed = 0u64;
-    for _ in 0..100_000_000u64 {
+    loop {
         let end = stats.read();
         // Между чтениями проходит намного меньше 55 мс, поэтому разность по модулю
         // 2^16 учитывает переполнение счётчика.
@@ -447,8 +459,10 @@ fn measure_tsc_hz() -> Option<PitSample> {
                 edge_read_cycles: start.cycles.max(end.cycles),
             });
         }
+        if end.tsc.wrapping_sub(start.tsc) > MEASURE_LIMIT_TICKS {
+            return None;
+        }
     }
-    None
 }
 
 /// PIT считает: счётчик канала 2 меняется за 2000 чтений. Без 8254 порты
@@ -467,7 +481,7 @@ fn pit_alive() -> bool {
 
 /// Замер частоты TSC по свободно идущему счётчику `read` частоты `hz`
 /// разрядности `mask` (PM timer, HPET): границы — быстрые чтения, как у PIT.
-fn measure_counter(read: &dyn Fn() -> u64, hz: u64, mask: u64, ms: u64) -> PitSample {
+fn measure_counter(read: &dyn Fn() -> u64, hz: u64, mask: u64, ms: u64) -> Option<PitSample> {
     let sample = || {
         let before = rdtsc();
         let v = read();
@@ -491,26 +505,25 @@ fn measure_counter(read: &dyn Fn() -> u64, hz: u64, mask: u64, ms: u64) -> PitSa
         }
     }
     let target = hz * ms / 1000;
-    let mut end = start;
-    for _ in 0..100_000_000u64 {
-        let (s, m) = take();
-        end = s;
+    let (end, elapsed) = loop {
+        let (end, m) = take();
         let elapsed = end.1.wrapping_sub(start.1) & mask;
         if elapsed >= target && (end.2 <= m * FAST_READ_FACTOR || elapsed >= 2 * target) {
-            break;
+            break (end, elapsed);
         }
-    }
-    let elapsed = end.1.wrapping_sub(start.1) & mask;
-    let tsc_hz = ((end.0 - start.0) as u128 * hz as u128 / elapsed.max(1) as u128) as u64;
-    PitSample {
-        hz: tsc_hz,
+        if end.0.wrapping_sub(start.0) > MEASURE_LIMIT_TICKS {
+            return None;
+        }
+    };
+    Some(PitSample {
+        hz: ((end.0 - start.0) as u128 * hz as u128 / elapsed as u128) as u64,
         max_read_cycles: max,
         edge_read_cycles: start.2.max(end.2),
-    }
+    })
 }
 
 /// Замер по таймеру ACPI PM (порт, разрядность).
-fn measure_pm((port, bits): (u16, u8)) -> PitSample {
+fn measure_pm((port, bits): (u16, u8)) -> Option<PitSample> {
     let mask = (1u64 << bits) - 1;
     measure_counter(
         &|| u64::from(crate::acpi::pm_timer_read(port)) & mask,
@@ -560,7 +573,7 @@ impl Hpet {
     }
 }
 
-fn measure_hpet(h: &Hpet) -> PitSample {
+fn measure_hpet(h: &Hpet) -> Option<PitSample> {
     measure_counter(&|| h.read(), h.hz, h.mask, CALIBRATION_MS)
 }
 

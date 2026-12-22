@@ -7,21 +7,10 @@ use wsos_gve::{self as gve, PAGE};
 
 #[cfg(feature = "drv-gve")]
 mod dqo;
-#[cfg(feature = "drv-gve")]
-pub use dqo::GveNic;
 #[cfg(feature = "gve-ap")]
 pub use dqo::interrupt_on_ap;
-#[cfg(feature = "gve-msix")]
-pub use dqo::{enable_runtime_irqs, interrupt, irq_pending};
-
 #[cfg(feature = "drv-gve")]
-pub fn present() -> bool {
-    let root = PciRoot::new(pci::PortCam);
-    (0..=u8::MAX).any(|bus| {
-        root.enumerate_bus(bus)
-            .any(|(_, info)| (info.vendor_id, info.device_id) == (gve::VENDOR, gve::DEVICE))
-    })
-}
+pub use dqo::{GveNic, enable_runtime_irqs, interrupt, irq_pending};
 
 const DEVICE_STATUS: usize = 0;
 const DRIVER_STATUS: usize = 4;
@@ -43,7 +32,7 @@ const TIMEOUT_US: u64 = 2_000_000;
 struct Registers {
     base: usize,
     revision: u8,
-    #[cfg(feature = "gve-msix")]
+    #[cfg(feature = "drv-gve")]
     bar: (u64, u64),
 }
 
@@ -275,7 +264,7 @@ fn open_pci(df: DeviceFunction, revision: u8) -> Result<(Registers, Command), &'
     let regs = Registers {
         base: memory::map_mmio(base, BAR0_REGISTERS) as usize,
         revision,
-        #[cfg(feature = "gve-msix")]
+        #[cfg(feature = "drv-gve")]
         bar: (base, size),
     };
     let (_, old) = root.get_status_command(df);
@@ -340,7 +329,8 @@ fn probe() -> Result<(), &'static str> {
 
 #[cfg(feature = "gve-probe")]
 pub fn run() -> ! {
-    match time::init_probe().and_then(|()| probe()) {
+    time::init();
+    match probe() {
         Ok(()) => {
             log!("gve", "probe complete; Admin Queue released");
             crate::qemu::exit(crate::qemu::ExitCode::Success);

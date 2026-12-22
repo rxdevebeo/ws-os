@@ -507,7 +507,7 @@ mod irq {
             crate::gve::interrupt_on_ap();
             return;
         }
-        #[cfg(feature = "gve-msix")]
+        #[cfg(feature = "drv-gve")]
         if _context == IrqContext::BspUser
             || (_context == IrqContext::Kernel && crate::user::trap::cpu_index() == 0)
         {

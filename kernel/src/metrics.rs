@@ -572,7 +572,7 @@ pub static ENA_LINKLOCAL_EXCEEDED: Counter = Counter::new();
 pub static ENA_RX_DROPS: Counter = Counter::new();
 pub static ENA_TX_DROPS: Counter = Counter::new();
 pub static ENA_RX_OVERRUNS: Counter = Counter::new();
-#[cfg(feature = "gve-msix")]
+#[cfg(feature = "drv-gve")]
 pub static GVE_IRQS: Counter = Counter::new();
 #[cfg(feature = "gve-rss")]
 pub static GVE_RX_QUEUE: [Counter; 2] = [const { Counter::new() }; 2];
@@ -964,7 +964,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("ena_rx_drops", &ENA_RX_DROPS),
     ("ena_tx_drops", &ENA_TX_DROPS),
     ("ena_rx_overruns", &ENA_RX_OVERRUNS),
-    #[cfg(feature = "gve-msix")]
+    #[cfg(feature = "drv-gve")]
     ("gve_irqs", &GVE_IRQS),
     #[cfg(feature = "gve-rss")]
     ("gve_rx_queue0_frames", &GVE_RX_QUEUE[0]),

@@ -36,25 +36,19 @@ const RSS_PAIRS: usize = 2;
 const RX_REFILL_BATCH: usize = 32;
 const RSS_TABLE_OFFSET: usize = 64;
 
-#[cfg(feature = "gve-msix")]
 use core::sync::atomic::AtomicBool;
-#[cfg(feature = "gve-msix")]
 static IRQ_PENDING: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "gve-msix")]
 static RUNTIME_IRQS: AtomicBool = AtomicBool::new(false);
 
-#[cfg(feature = "gve-msix")]
 pub fn enable_runtime_irqs() {
     RUNTIME_IRQS.store(true, Ordering::Release);
 }
 
-#[cfg(feature = "gve-msix")]
 pub fn interrupt() {
     crate::metrics::GVE_IRQS.inc();
     IRQ_PENDING.store(true, Ordering::Release);
 }
 
-#[cfg(feature = "gve-msix")]
 pub fn irq_pending() -> bool {
     IRQ_PENDING.load(Ordering::Acquire)
 }
@@ -166,7 +160,6 @@ struct Pair {
     resources: Region,
     tx_db: usize,
     rx_db: usize,
-    #[cfg(feature = "gve-msix")]
     irq_doorbells: [usize; 2],
     tx_mask: usize,
     rx_mask: usize,
@@ -192,7 +185,6 @@ impl Pair {
             resources: Region::alloc(PAGE)?,
             tx_db: 0,
             rx_db: 0,
-            #[cfg(feature = "gve-msix")]
             irq_doorbells: [0; 2],
             tx_mask: tx - 1,
             rx_mask: rx - 1,
@@ -269,9 +261,9 @@ pub struct GveNic {
     notifications: u32,
     doorbell_base: usize,
     doorbell_words: usize,
-    #[cfg(feature = "gve-msix")]
     msix: Option<crate::pci_msix::Msix>,
-    #[cfg(feature = "gve-msix")]
+    /// MSI-X works and the device named valid doorbells for it.
+    irqs: bool,
     irq_armed: bool,
     #[cfg(feature = "gve-ap")]
     remote_active: bool,
@@ -444,7 +436,6 @@ impl GveNic {
         let doorbell_base = memory::map_mmio(phys, size) as usize;
         let admin = DmaPage::alloc()?;
         let info = DmaPage::alloc()?;
-        #[cfg(feature = "gve-msix")]
         let msix = Self::configure_msix(&mut root, df, &regs, notifications, desired_pairs);
         root.set_command(df, command | Command::BUS_MASTER);
         let result = regs.start(admin.0).and_then(|()| {
@@ -461,7 +452,6 @@ impl GveNic {
             Err(error) => {
                 let released = regs.reset();
                 root.set_command(df, command);
-                #[cfg(feature = "gve-msix")]
                 if let Some(msix) = msix {
                     msix.disable();
                 }
@@ -531,7 +521,6 @@ impl GveNic {
             Err(error) => {
                 let released = regs.reset();
                 root.set_command(df, command);
-                #[cfg(feature = "gve-msix")]
                 if let Some(msix) = msix {
                     msix.disable();
                 }
@@ -555,9 +544,8 @@ impl GveNic {
             notifications,
             doorbell_base,
             doorbell_words: size as usize / 4,
-            #[cfg(feature = "gve-msix")]
             msix,
-            #[cfg(feature = "gve-msix")]
+            irqs: false,
             irq_armed: false,
             #[cfg(feature = "gve-ap")]
             remote_active: false,
@@ -577,14 +565,12 @@ impl GveNic {
             if !nic.stop() {
                 core::mem::forget(nic);
             } else {
-                #[cfg(feature = "gve-msix")]
                 if let Some(msix) = nic.msix.take() {
                     msix.disable();
                 }
             }
             return Err(error);
         }
-        #[cfg(feature = "gve-msix")]
         nic.prepare_irq_doorbells();
         let mode = nic.completion_mode();
         let pairs = nic.pairs.len();
@@ -724,7 +710,6 @@ impl GveNic {
     }
 
     fn stop(&self) -> bool {
-        #[cfg(feature = "gve-msix")]
         self.mask_msix();
         #[cfg(feature = "gve-ap")]
         if self.remote_active {
@@ -737,7 +722,6 @@ impl GveNic {
 
     fn fault(&mut self, why: &str) {
         if !self.failed {
-            #[cfg(feature = "gve-msix")]
             self.mask_msix();
             log!("gve", "{why}; queues paused");
             self.failed = true;
@@ -755,7 +739,6 @@ impl GveNic {
         let now = time::uptime_us();
         match self.recovery {
             Recovery::Idle => {
-                #[cfg(feature = "gve-msix")]
                 self.mask_msix();
                 #[cfg(feature = "gve-ap")]
                 if self.remote_active {
@@ -793,7 +776,6 @@ impl GveNic {
                 if let Some(next) = self.startup_answer(step, status)? {
                     return self.command_step(next, producer);
                 }
-                #[cfg(feature = "gve-msix")]
                 self.prepare_irq_doorbells();
                 for index in 0..self.rx_owned.len() {
                     if self.rx_owned[index] {
@@ -825,18 +807,10 @@ impl GveNic {
             pair.reset(&mut self.tx_done);
         }
         self.next_rx = 0;
-        #[cfg(feature = "gve-msix")]
-        {
-            if let Some(msix) = self.msix.take() {
-                msix.disable();
-            }
-            self.msix = Self::configure_msix(
-                &mut root,
-                self.df,
-                &self.regs,
-                self.notifications,
-                self.pairs.len(),
-            );
+        // The table stays mapped: a card that keeps resetting takes no more addresses.
+        if let Some(msix) = &self.msix {
+            let entries = Self::msix_entries(self.notifications);
+            msix.program(&entries[..2 * self.pairs.len()], crate::apic::GVE_VECTOR);
         }
         root.set_command(self.df, self.command | Command::BUS_MASTER);
         self.regs.start(self.admin.0)?;
@@ -845,14 +819,9 @@ impl GveNic {
     }
 
     fn completion_mode(&self) -> &'static str {
-        #[cfg(feature = "gve-msix")]
-        if self.msix.is_some() {
-            return "MSI-X";
-        }
-        "polling"
+        if self.irqs { "MSI-X" } else { "polling" }
     }
 
-    #[cfg(feature = "gve-msix")]
     fn mask_msix(&self) {
         if let Some(msix) = &self.msix {
             msix.mask(true);
@@ -860,7 +829,6 @@ impl GveNic {
         IRQ_PENDING.store(false, Ordering::Release);
     }
 
-    #[cfg(feature = "gve-msix")]
     fn configure_msix(
         root: &mut PciRoot<pci::PortCam>,
         df: DeviceFunction,
@@ -869,37 +837,41 @@ impl GveNic {
         pairs: usize,
     ) -> Option<crate::pci_msix::Msix> {
         // PCI BAR sizing may interrupt DMA. Configure MSI-X before starting AQ.
-        let bsp = crate::apic::msi_address();
-        #[cfg(feature = "gve-ap")]
-        let second = crate::smp::first_ap_msi_address().unwrap_or(bsp);
-        #[cfg(not(feature = "gve-ap"))]
-        let second = bsp;
-        let entries = [
-            (0, bsp),
-            ((notifications / 2) as u16, bsp),
-            (1, second),
-            ((notifications / 2 + 1) as u16, second),
-        ];
         crate::pci_msix::Msix::configure(
             root,
             df,
             regs.bar,
             super::BAR0_REGISTERS,
-            &entries[..2 * pairs],
+            &Self::msix_entries(notifications)[..2 * pairs],
             crate::apic::GVE_VECTOR,
         )
     }
 
-    #[cfg(feature = "gve-msix")]
+    /// Notification block and MSI address: TX and RX of the first pair, then of the second.
+    fn msix_entries(notifications: u32) -> [(u16, u32); 2 * RSS_PAIRS] {
+        let bsp = crate::apic::msi_address();
+        #[cfg(feature = "gve-ap")]
+        let second = crate::smp::first_ap_msi_address().unwrap_or(bsp);
+        #[cfg(not(feature = "gve-ap"))]
+        let second = bsp;
+        [
+            (0, bsp),
+            ((notifications / 2) as u16, bsp),
+            (1, second),
+            ((notifications / 2 + 1) as u16, second),
+        ]
+    }
+
     fn prepare_irq_doorbells(&mut self) {
         self.irq_armed = false;
+        self.irqs = false;
         #[cfg(feature = "gve-ap")]
         {
             self.remote_active = false;
         }
-        if self.msix.is_none() {
+        let Some(msix) = &self.msix else {
             return;
-        }
+        };
         // CONFIGURE_DEVICE_RESOURCES returns a BE doorbell index per notification block.
         let mut seen = [usize::MAX; RSS_PAIRS * 2];
         let mut valid = true;
@@ -918,12 +890,11 @@ impl GveNic {
                 .iter()
                 .any(|pair| seen.contains(&pair.tx_db) || seen.contains(&pair.rx_db))
         {
-            if let Some(msix) = self.msix.take() {
-                msix.disable();
-            }
-            log!("gve", "invalid DQO interrupt doorbells; polling");
+            msix.disable();
+            log!("gve", "WARNING: invalid DQO interrupt doorbells; polling, an idle machine answers late");
             return;
         }
+        self.irqs = true;
         #[cfg(feature = "gve-ap")]
         if self.pairs.len() == RSS_PAIRS && crate::smp::first_ap_msi_address().is_some() {
             remote::attach(&self.pairs[1]);
@@ -935,9 +906,8 @@ impl GveNic {
         }
     }
 
-    #[cfg(feature = "gve-msix")]
     fn rearm_msix(&mut self) {
-        if self.msix.is_none() {
+        if !self.irqs {
             return;
         }
         if !self.irq_armed {
@@ -1369,7 +1339,6 @@ impl GveNic {
                 pair.rx_announced = aligned_rx;
             }
         }
-        #[cfg(feature = "gve-msix")]
         self.rearm_msix();
     }
 }

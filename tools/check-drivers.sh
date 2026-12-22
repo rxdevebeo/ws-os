@@ -61,8 +61,7 @@ done
 for nic in drv-virtio-net drv-ena drv-gve drv-e1000 drv-netvsc; do
     build "only $nic" "$nic"
 done
-build "GCE with MSI-X" "platform-gce,gve-msix"
-build "GCE with RSS and MSI-X" "platform-gce,gve-msix,gve-rss"
+build "GCE with RSS" "platform-gce,gve-rss"
 build "GCE with AP completions" "platform-gce,gve-ap"
 
 # Содержимое программы для сборки не важно.

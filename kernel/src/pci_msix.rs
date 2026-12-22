@@ -11,6 +11,9 @@ const ENTRY_BYTES: u64 = 16;
 pub struct Msix {
     df: DeviceFunction,
     offset: u8,
+    /// Отображённая таблица и число записей в ней.
+    table: u64,
+    entries: u64,
 }
 
 impl Msix {
@@ -40,7 +43,7 @@ impl Msix {
         {
             return None;
         }
-        let mut cam = PortCam;
+        let cam = PortCam;
         let table = cam.read_word(df, cap.offset + 4);
         let bir = (table & 7) as u8;
         // BIR должен указывать на младший регистр BAR, а не на его
@@ -78,11 +81,24 @@ impl Msix {
         let base = phys.checked_add(offset)?;
         base.checked_add(length)?;
 
-        let control = cam.read_word(df, cap.offset);
-        cam.write_word(df, cap.offset, control | ENABLE | FUNCTION_MASK);
-        let mapped = memory::map_mmio(base, length);
-        for index in 0..entries {
-            let registers = (mapped + index * ENTRY_BYTES) as *mut u32;
+        let msix = Self {
+            df,
+            offset: cap.offset,
+            table: memory::map_mmio(base, length),
+            entries,
+        };
+        msix.program(active_entries, vector);
+        Some(msix)
+    }
+
+    /// Записать таблицу заново (после сброса устройства) и включить доставку. Записи вне таблицы
+    /// пропускаются.
+    pub fn program(&self, active_entries: &[(u16, u32)], vector: u8) {
+        let mut cam = PortCam;
+        let control = cam.read_word(self.df, self.offset);
+        cam.write_word(self.df, self.offset, control | ENABLE | FUNCTION_MASK);
+        for index in 0..self.entries {
+            let registers = (self.table + index * ENTRY_BYTES) as *mut u32;
             // SAFETY: вся таблица внутри BAR. Функция замаскирована,
             // пока адрес, данные и маска каждой записи не настроены.
             unsafe {
@@ -100,14 +116,10 @@ impl Msix {
                 let _ = registers.add(3).read_volatile();
             }
         }
-        cam.write_word(df, cap.offset, (control | ENABLE) & !FUNCTION_MASK);
-        Some(Self {
-            df,
-            offset: cap.offset,
-        })
+        cam.write_word(self.df, self.offset, (control | ENABLE) & !FUNCTION_MASK);
     }
 
-    pub fn disable(self) {
+    pub fn disable(&self) {
         let mut cam = PortCam;
         let control = cam.read_word(self.df, self.offset);
         cam.write_word(self.df, self.offset, (control | FUNCTION_MASK) & !ENABLE);

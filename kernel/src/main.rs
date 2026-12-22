@@ -184,22 +184,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         .ramdisk_addr
         .into_option()
         .map(|addr| (addr, boot_info.ramdisk_len));
-    // On Compute Engine the legacy PIT can be absent. Initialize physical
-    // memory first so KVM can publish the TSC scale into a guest page.
-    #[cfg(feature = "drv-gve")]
-    let use_gve_clock = gve::present();
-    #[cfg(not(feature = "drv-gve"))]
-    let use_gve_clock = false;
-    // Память — до часов: таблицы ACPI (таймеры для калибровки без PIT)
-    // читаются через отображение физической памяти.
+    // Память — до часов: таблицы ACPI (таймеры для калибровки без PIT) и часы
+    // KVM читаются через отображение физической памяти.
     memory::init(boot_info);
     acpi::init(boot_info.rsdp_addr.into_option());
-    if use_gve_clock {
-        #[cfg(feature = "drv-gve")]
-        time::init_probe().expect("gVNIC platform clock unavailable");
-    } else {
-        time::init();
-    }
+    time::init();
     acpi::start();
     clock::init();
     memory::prefill_kernel_half();

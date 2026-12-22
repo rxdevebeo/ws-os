@@ -241,7 +241,7 @@ impl Executor {
     pub fn run(mut self) -> ! {
         serial::start_buffering();
         interrupts::enable();
-        #[cfg(feature = "gve-msix")]
+        #[cfg(feature = "drv-gve")]
         crate::gve::enable_runtime_irqs();
         let mut window_start = time::uptime_us();
         let mut halted_us = 0;

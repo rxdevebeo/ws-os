@@ -50,9 +50,8 @@ platform-azure = ["drv-netvsc", "drv-storvsc", "drv-fbcon"]
 qemu-exit = []
 # The shared kernel still compiles the network stack in the diagnostic image.
 gve-probe = ["dep:wsos-gve", "drv-virtio-net"]
-gve-msix = ["drv-gve"]
 gve-rss = ["drv-gve"]
-gve-ap = ["gve-rss", "gve-msix"]
+gve-ap = ["gve-rss"]
 gve-reset-test = ["drv-gve"]
 # Чтение и запись диска Hyper-V при загрузке, прерывание шины и отключение от
 # неё (tools/test-openvmm.sh с STORVSC=1). Портит диск на 64 МиБ.
