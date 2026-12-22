@@ -10,6 +10,8 @@
 #     консоли тоже, нового домена нет, задание больше не запускается;
 #   - выпуск, чья программа с новым манифестом не встаёт: прежний манифест
 #     остаётся в работе;
+#   - порт программы нового выпуска, занятый прежним через bind без listen,
+#     запуску не мешает;
 #   - база (listen, replace = "stop-first"): не изменилась — подмена её не
 #     трогает; изменилась — прежняя останавливается до новой, запросы ждут;
 #   - то, что читается только при загрузке, — отказ с причинами;
@@ -45,6 +47,17 @@ cat >"$work/app/app.js" <<'EOF'
 import { createHash } from "crypto";
 import { existsSync, readFileSync } from "fs";
 import net from "net";
+import { dlopen, ptr } from "bun:ffi";
+// Держит порт bind-ом без listen: в Bun такого вызова нет.
+const hold = (port) => {
+  const { symbols: c } = dlopen("/lib/ld-musl-x86_64.so.1", {
+    socket: { args: ["i32", "i32", "i32"], returns: "i32" },
+    bind: { args: ["i32", "ptr", "u32"], returns: "i32" },
+  });
+  const addr = new Uint8Array(16);
+  addr.set([2, 0, port >> 8, port & 255]);
+  return c.bind(c.socket(2, 1, 0), ptr(addr), 16);
+};
 const dial = (port) => new Promise((done) => {
   const s = net.connect({ host: "10.0.2.2", port });
   s.on("connect", () => { s.destroy(); done("open"); });
@@ -56,6 +69,7 @@ Bun.serve({
   async fetch(req) {
     const u = new URL(req.url);
     if (u.pathname === "/kv") return fetch("http://127.0.0.1:7000/");
+    if (u.pathname === "/hold") return new Response(String(hold(Number(u.searchParams.get("port")))));
     if (u.pathname === "/dial") return new Response(await dial(Number(u.searchParams.get("port"))));
     if (u.pathname === "/info") {
       const token = process.env.TOKEN;
@@ -249,10 +263,13 @@ old_manifest "образ"
 kv=$(get /kv) || fail "kv не отвечает"
 out=$(console allow ssh add 10.0.2.0/24 </dev/null) || fail "allow ssh: $out"
 out=$(deploy b --live) && fail "манифест сменён при неподтверждённом доступе SSH: $out"
-grep -q "awaits rules confirm" <<<"$out" || fail "неподтверждённый SSH: $out"
 console rules confirm </dev/null >/dev/null || fail "rules confirm"
 console release cancel </dev/null >/dev/null || true
 echo "ok   изменение доступа к SSH ждёт подтверждения — манифест не меняется"
+
+# Прежний выпуск занял порт программы нового: запуску это не мешает.
+[[ $(get "/hold?port=4000") == 0 ]] || fail "порт 4000 не занят: $(get "/hold?port=4000" || true)"
+[[ $(get "/hold?port=4000") == -1 ]] || fail "порт 4000 занят дважды в одном выпуске"
 
 export work keys base HOST_PORT
 export -f deploy

@@ -104,6 +104,7 @@ pub enum State {
     Fresh,
     Bound {
         port: u16,
+        generation: u32,
     },
     /// `instance` — порт экземпляра за входной точкой: соединения от неё —
     /// через `net::pipe` по паре (порт, поколение выпуска).
@@ -244,8 +245,21 @@ impl Meter {
     }
 }
 
-/// Порты, занятые bind без listen (у слушающих есть пул).
-static BOUND: IrqMutex<Vec<u16>> = IrqMutex::new("bound ports", Vec::new());
+/// Порты, занятые bind без listen (у слушающих есть пул), и поколение выпуска.
+static BOUND: IrqMutex<Vec<(u16, u32)>> = IrqMutex::new("bound ports", Vec::new());
+
+/// Привязан ли порт процессом поколения, для которого верно `whose`.
+fn bound(port: u16, whose: impl Fn(u32) -> bool) -> bool {
+    BOUND.lock().iter().any(|&(p, g)| p == port && whose(g))
+}
+
+/// Снимает одну бронь: другое поколение могло занять тот же порт.
+fn unbind(port: u16, generation: u32) {
+    let mut taken = BOUND.lock();
+    if let Some(i) = taken.iter().position(|&b| b == (port, generation)) {
+        taken.swap_remove(i);
+    }
+}
 /// Порты UDP-сокетов программ. smoltcp отдаёт датаграмму первому сокету с
 /// этим портом, поэтому два сокета на одном порту — это кража чужих ответов
 /// (DNS другой программы). Занятый порт — `EADDRINUSE`, как в Linux.
@@ -275,14 +289,14 @@ impl Drop for UdpPort {
 }
 
 fn port_in_use(port: u16) -> bool {
-    tcp::pool_exists(port) || BOUND.lock().contains(&port) || tcp::local_port_in_use(port)
+    tcp::pool_exists(port) || bound(port, |_| true) || tcp::local_port_in_use(port)
 }
 
 /// Порт экземпляра слушает только другое поколение выпуска (подмена на
 /// ходу, этап 15): новое поколение занимает тот же порт, пул TCP для
 /// соединений с этой машины у них общий.
 fn other_generation_instance(port: u16, generation: u32) -> bool {
-    pipe::listening(port) && !pipe::listening_in(port, generation) && !BOUND.lock().contains(&port)
+    pipe::listening(port) && !pipe::listening_in(port, generation) && !bound(port, |g| g == generation)
 }
 
 /// Свободный эфемерный порт, со случайного места диапазона (RFC 6056,
@@ -682,7 +696,10 @@ impl Socket {
         matches!(*self.state.lock(), State::Udp { .. })
     }
 
-    pub fn bind(&self, port: u16, generation: u32) -> i64 {
+    /// `own` — порт даёт программе её манифест: бронь или исходящее соединение
+    /// другого поколения с этого порта ему не мешают, иначе прежний выпуск не
+    /// дал бы запустить следующий.
+    pub fn bind(&self, port: u16, generation: u32, own: bool) -> i64 {
         let mut state = self.state.lock();
         match &mut *state {
             State::Udp {
@@ -719,16 +736,16 @@ impl Socket {
                         Err(e) => return e,
                     }
                 } else if (tcp::pool_exists(port)
-                    || BOUND.lock().contains(&port)
-                    || tcp::local_port_bound(port))
+                    || bound(port, |g| g == generation || !own)
+                    || !own && tcp::local_port_bound(port))
                     && !other_generation_instance(port, generation)
                 {
                     return -EADDRINUSE;
                 } else {
                     port
                 };
-                BOUND.lock().push(port);
-                *state = State::Bound { port };
+                BOUND.lock().push((port, generation));
+                *state = State::Bound { port, generation };
                 0
             }
             _ => -EINVAL,
@@ -739,11 +756,11 @@ impl Socket {
         let (budget, policy) = (&proc.heap, &proc.policy);
         let mut state = self.state.lock();
         let port = match *state {
-            State::Bound { port } => port,
+            State::Bound { port, .. } => port,
             State::Listening { .. } => return 0,
             State::Fresh => {
                 drop(state);
-                let r = self.bind(0, policy.generation);
+                let r = self.bind(0, policy.generation, false);
                 if r < 0 {
                     return r;
                 }
@@ -786,7 +803,9 @@ impl Socket {
         let Some(heap) = budget.charge((count * (RX_BUFFER + TX_BUFFER)) as u64) else {
             return -ENOBUFS;
         };
-        BOUND.lock().retain(|&p| p != port);
+        if let State::Bound { port, generation } = *state {
+            unbind(port, generation);
+        }
         *self.heap.lock() = Some(heap);
         let what = match mode {
             crate::apps::ListenMode::Instance => "behind the gateway",
@@ -844,7 +863,7 @@ impl Socket {
             State::Connected { .. } if self.connecting.load(Ordering::Relaxed) => return -EALREADY,
             State::Connected { .. } => return -EISCONN,
             State::Fresh => None,
-            State::Bound { port } => Some(*port),
+            State::Bound { port, generation } => Some((*port, *generation)),
             _ => return -EINVAL,
         };
         let remote = !tcp::is_local(destination(to.0));
@@ -860,7 +879,7 @@ impl Socket {
             return -ENOBUFS;
         };
         let port = match local_port {
-            Some(p) => p,
+            Some((p, _)) => p,
             None => match ephemeral_port() {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -895,7 +914,7 @@ impl Socket {
         // Бронь `bind` снимается только теперь: после отказа выше сокет
         // остаётся привязанным, и порт — его.
         if let Some(p) = local_port {
-            BOUND.lock().retain(|&b| b != p);
+            unbind(p.0, p.1);
         }
         *state = State::Connected { handle };
         *self.heap.lock() = Some(heap);
@@ -973,7 +992,7 @@ impl Socket {
     /// UDP: привязка к эфемерному порту перед первой отправкой.
     fn ensure_bound(&self) -> i64 {
         let unbound = matches!(*self.state.lock(), State::Udp { port: 0, .. });
-        if unbound { self.bind(0, 0) } else { 0 }
+        if unbound { self.bind(0, 0, false) } else { 0 }
     }
 
     /// Установленное соединение из очереди (или EAGAIN).
@@ -1676,7 +1695,7 @@ impl Socket {
     /// Порт и адрес этой стороны.
     pub fn local(&self) -> (u16, IpAddr) {
         match *self.state.lock() {
-            State::Bound { port } | State::Listening { port, .. } => (port, UNSPECIFIED),
+            State::Bound { port, .. } | State::Listening { port, .. } => (port, UNSPECIFIED),
             // Подключённый UDP-сокет: адрес, с которого уйдут датаграммы (glibc
             // getaddrinfo так выбирает адрес источника и для AF_INET6 ждёт
             // ::ffff:a.b.c.d, а не ::).
@@ -1959,7 +1978,7 @@ impl Drop for Socket {
             mail.close();
         }
         match core::mem::replace(&mut *self.state.lock(), State::Closed) {
-            State::Bound { port } => BOUND.lock().retain(|&p| p != port),
+            State::Bound { port, generation } => unbind(port, generation),
             State::Listening {
                 port,
                 generation,
@@ -2365,7 +2384,9 @@ pub fn bind(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
             -EACCES
         }
         Ok((port, _)) => {
-            let r = as_socket(&f).bind(port, t.proc.policy.generation);
+            let policy = &t.proc.policy;
+            let own = !policy.is_unrestricted() && policy.listen_mode(port).is_ok();
+            let r = as_socket(&f).bind(port, policy.generation, own);
             if r == -EADDRINUSE && t.proc.policy.shares_port(port) {
                 log!(
                     "user",
