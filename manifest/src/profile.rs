@@ -1637,7 +1637,8 @@ pub const NATIVE: &[&str] = &[
 /// завершения: запуск программ (`std::process::Command`, `posix_spawn`,
 /// `system`, `ProcessBuilder` и `Process.Start`; `clone` без `CLONE_THREAD`
 /// — тоже, раз `fork` здесь), `io_uring`, слежение за файлами, закрепление
-/// памяти, подсказки чтения и опрос NUMA (сборщик мусора .NET).
+/// памяти, подсказки чтения, опрос NUMA (сборщик мусора .NET) и `openat2`:
+/// wasmtime открывает им файлы модуля, а без него проходит путь по частям.
 pub const NATIVE_QUIET: &[&str] = &[
     "fork",
     "vfork",
@@ -1655,6 +1656,7 @@ pub const NATIVE_QUIET: &[&str] = &[
     "munlock",
     "fadvise64",
     "get_mempolicy",
+    "openat2",
 ];
 
 /// Вызовы профиля `native`, которые после запечатывания завершают процесс или

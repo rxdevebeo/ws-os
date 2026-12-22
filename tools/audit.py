@@ -48,7 +48,7 @@ def http_json(url, body=None):
 
 # Рабочее пространство (в нём и httpd/), программы со своим файлом блокировки
 # и ступени загрузчика.
-CARGO_LOCKS = ("Cargo.lock", "userland/tls-rs/Cargo.lock", "userland/native/Cargo.lock",
+CARGO_LOCKS = ("Cargo.lock", "userland/tls-rs/Cargo.lock", "userland/native/Cargo.lock", "userland/wasm/Cargo.lock",
                *sorted(glob.glob("vendor/bootloader/**/Cargo.lock", root_dir=ROOT, recursive=True)))
 
 

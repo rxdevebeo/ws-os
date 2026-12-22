@@ -1,0 +1,13 @@
+# WebAssembly под профилем native (tools/test-wasm.sh): HTTP-компонент WASI
+# 0.2, переведённый при сборке в байткод Pulley (tools/wasm/app.sh). На каждый
+# запрос — новый экземпляр со своей памятью; из файлов он видит только /data.
+# pooling-allocator=n — память экземпляра по запросу, а не общим резервом;
+# timeout и max-memory-size — пределы одного запроса.
+[program.wasm]
+command = ["/bin/wasmtime", "serve", "--addr", "127.0.0.1:{PORT}", "--target", "pulley64", "--allow-precompiled", "-O", "pooling-allocator=n", "-W", "timeout=10s,max-memory-size=67108864", "-S", "cli", "--dir", "/db::/data", "/app/app.cwasm"]
+profile = "native"
+port = 3000
+health = "/healthz"
+db = true
+memory_mib = 256
+seal = true

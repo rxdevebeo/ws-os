@@ -171,5 +171,6 @@ pins tools/ruby/app.sh 2f6fb989174c6bfb078d3b8403ee1dfc221b814a823824de47b89cb63
 pins tools/ruby/Gemfile.lock b1279c4c7047c5c0f18358467739e3ce31aa31428622f563698537a3c59fe2de archives 81
 pins tools/java/app.sh 2ae3640bd2f7a555119a691de2d61668180b26327a68bdd9a941e11aa1aead23 archives 2
 pins tools/dotnet/app.sh 2f6fb989174c6bfb078d3b8403ee1dfc221b814a823824de47b89cb63fad9f63 archives 1
+pins tools/wasm/app.sh ae1ab939d3b03bfd37c21e4ba2fb15e720a106501239ef4e90ae6357f4feef8d archives 1
 npm none
 pip none

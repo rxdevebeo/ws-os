@@ -54,7 +54,7 @@ python_tests() {
 # image.lock совпадает с деревом (аудит 2026-12-21, И-4).
 locked() {
     local dir
-    for dir in . userland/tls-rs userland/native; do
+    for dir in . userland/tls-rs userland/native userland/wasm; do
         cargo metadata --locked --format-version 1 --manifest-path "$dir/Cargo.toml" >/dev/null
     done
     tools/lock.sh check
