@@ -34,7 +34,7 @@ use crate::memory::{self, PAGE_SIZE, phys_to_virt};
 
 /// Версия соглашения: `BootInfo` из `bootloader_api` 0.11.17, раскладка
 /// [`Marker`], передача — cpio. Меняется при несовместимой правке.
-pub const ABI: u64 = 1;
+pub const ABI: u64 = wsos_manifest::contracts::CHAIN as u64;
 /// Не вина выпуска: слот за это не бракуется (`release.rs`).
 pub const NO_MEMORY: &str = "no memory for the kernel of the release";
 
@@ -49,6 +49,8 @@ struct Marker {
     /// Физический адрес и длина передачи; 0 — ядро запустил загрузчик.
     handoff: AtomicU64,
     handoff_len: AtomicU64,
+    /// Эпоха безопасности ядра: её читает сборка выпуска.
+    epoch: AtomicU64,
 }
 
 /// Изменяемые поля — в данных ядра: их заполняет первая ступень до запуска.
@@ -59,6 +61,7 @@ static MARKER: Marker = Marker {
     abi: AtomicU64::new(ABI),
     handoff: AtomicU64::new(0),
     handoff_len: AtomicU64::new(0),
+    epoch: AtomicU64::new(crate::about::EPOCH as u64),
 };
 
 /// Что передал загрузчик: нужно для карты памяти нового ядра.
@@ -93,6 +96,9 @@ pub struct Chosen {
     /// SHA-256 контейнера выпуска и раздела `kernel` в нём.
     pub release: [u8; 32],
     pub kernel: [u8; 32],
+    /// Эпоха безопасности ядра образа — первой ступени; `None` — оно о ней
+    /// не сказало.
+    pub image_epoch: Option<u32>,
 }
 
 const CHOSEN: &str = "chain/release";
@@ -104,11 +110,12 @@ fn hex(bytes: &[u8]) -> String {
 impl Chosen {
     fn render(&self) -> String {
         alloc::format!(
-            "{} {} {} {}",
+            "{} {} {} {} {}",
             self.slot,
             u8::from(self.trial),
             hex(&self.release),
-            hex(&self.kernel)
+            hex(&self.kernel),
+            crate::about::EPOCH
         )
     }
 
@@ -119,6 +126,7 @@ impl Chosen {
             trial: words.next()? == "1",
             release: crate::ssh::hex32(words.next()?)?,
             kernel: crate::ssh::hex32(words.next()?)?,
+            image_epoch: words.next().and_then(|w| w.parse().ok()),
         })
     }
 }

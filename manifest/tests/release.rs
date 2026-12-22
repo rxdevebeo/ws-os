@@ -278,13 +278,15 @@ fn slot_floors_round_trip_and_old_headers_read_as_unknown() {
     h.slots[0].floors = Some(Floors {
         data_format: 0,
         release_epoch: 3,
+        os_epoch: Some(0),
     });
     let back = Header::decode(&h.encode()).unwrap();
     assert_eq!(
         back.slots[0].floors,
         Some(Floors {
             data_format: 0,
-            release_epoch: 3
+            release_epoch: 3,
+            os_epoch: Some(0),
         })
     );
     assert_eq!(back.slots[1].floors, None);

@@ -253,6 +253,7 @@ impl Manifest {
             servers: _,
             acme_directory: _,
             release_target: _,
+            wsos: _,
             tpm_required: _,
         } = self;
         for name in crate::signals::NAMES {

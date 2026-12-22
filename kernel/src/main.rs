@@ -28,6 +28,7 @@ extern crate alloc;
 // Модуль с макросом log! объявляется первым, чтобы макрос был виден остальным.
 #[macro_use]
 mod serial;
+mod about;
 mod acme;
 mod acpi;
 #[cfg_attr(not(feature = "drv-ahci"), path = "off/ahci.rs")]
@@ -165,7 +166,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         chain::remember_screen(&framebuffer);
         fbcon::init(framebuffer);
     }
-    log!("boot", "kernel_main: WS-OS {}", env!("CARGO_PKG_VERSION"));
+    log!("boot", "kernel_main: WS-OS {} commit {}", about::VERSION, about::COMMIT);
 
     gdt::init();
     interrupts::init();

@@ -311,7 +311,8 @@ pub fn json() -> String {
     let mut j = Json::answer();
     j.key("boot_id").str(&boot_id());
     j.key("revision").num(revision(&programs, &problems));
-    j.key("version").str(env!("CARGO_PKG_VERSION"));
+    j.key("version").str(crate::about::VERSION);
+    j.key("build").obj(crate::about::json);
     j.key("image").str(&crate::boot::image_id());
     j.key("unix_time")
         .num(crate::clock::now_unix_us() / 1_000_000);

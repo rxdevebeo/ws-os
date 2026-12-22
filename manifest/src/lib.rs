@@ -33,6 +33,8 @@
 //! volume = true                     # том данных в /data (этап 10): первый диск
 //!                                   # с томом WS-OS или первый пустой
 //! rules_reset = "2026-12-01"        # новая метка сбрасывает изменения с консоли
+//! wsos = "1.4"                      # не ниже этой версии ОС: только выше той,
+//!                                   # которую требуют сами ключи (`needs`)
 //! release_target = ["production"]  # для каких серверов выпуск
 //! release_epoch = 3                 # эпоха выпусков: после подтверждения выпуски
 //!                                   # с меньшей не запускаются (исправление уязвимости)
@@ -197,9 +199,11 @@ extern crate alloc;
 #[cfg(kani)]
 mod proofs;
 
+pub mod base;
 pub mod bundle;
 pub mod capture;
 pub mod commands;
+pub mod contracts;
 pub mod dns;
 pub mod envset;
 pub mod files;
@@ -210,6 +214,7 @@ pub mod keys;
 pub mod limits;
 pub mod links;
 pub mod live;
+pub mod needs;
 pub mod overlay;
 pub mod php;
 pub mod profile;
@@ -298,6 +303,8 @@ pub struct Manifest {
     /// Для каких серверов выпуск (`release_target`): имена серверов или групп.
     /// Свои имена сервер знает из секретов образа ([`target_refusal`]).
     pub release_target: Vec<String>,
+    /// Наименьшая версия ОС по слову владельца (`wsos`, см. [`needs`]).
+    pub wsos: Option<needs::Version>,
 }
 
 /// Имя сервера или группы.
@@ -1568,6 +1575,7 @@ impl Manifest {
             data_format: None,
             release_epoch: None,
             release_target: Vec::new(),
+            wsos: None,
         };
         let mut pend = server::Pend::default();
         let mut befores: Vec<(usize, String, usize)> = Vec::new();
@@ -1659,6 +1667,10 @@ impl Manifest {
                     if let Some((v, line)) = keys.int("release_epoch")? {
                         let n = u32::try_from(v).ok().filter(|n| (1..u32::MAX).contains(n));
                         m.release_epoch = Some(n.ok_or(err(line, "release_epoch: 1..4294967294"))?);
+                    }
+                    if let Some((v, line)) = keys.string("wsos")? {
+                        let v = needs::key(&v);
+                        m.wsos = Some(v.ok_or(err(line, "wsos: \"MAJOR.MINOR\""))?);
                     }
                     if let Some((list, line)) = keys.list("release_target")? {
                         let ok = (1..=16).contains(&list.len()) && list.iter().all(|s| is_target(s));

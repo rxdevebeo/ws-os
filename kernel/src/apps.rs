@@ -1164,7 +1164,8 @@ fn start_checked(m: &'static Manifest) {
         });
         return;
     }
-    let refusal = format_refusal(m)
+    let refusal = os_epoch_refusal(crate::about::EPOCH)
+        .or_else(|| format_refusal(m))
         .or_else(|| crate::release::revoked_refusal().map(|why| ("release-revoked", why)));
     if let Some((kind, why)) = refusal {
         log!("apps", "ERROR: {why}: no programs started");
@@ -1261,6 +1262,8 @@ static FORMAT_REFUSED: IrqMutex<Option<String>> = IrqMutex::new("data format ref
 
 /// Служебный файл тома с эпохой выпусков (`.wsos/epoch`, `release_epoch`).
 const EPOCH_FILE: &str = "epoch";
+/// То же с эпохой безопасности ОС (`wsos_manifest::contracts::EPOCH`).
+pub(crate) const OS_EPOCH_FILE: &str = "os-epoch";
 
 /// Число из служебного файла тома; `None` — не записано (или тома нет).
 pub(crate) fn recorded(file: &str) -> Option<u32> {
@@ -1277,6 +1280,18 @@ pub(crate) fn recorded(file: &str) -> Option<u32> {
 ///   `release rollback`) не запускается, даже если формат данных тот же.
 pub fn format_refusal(m: &Manifest) -> Option<(&'static str, String)> {
     floor_refusal(m.data_format.unwrap_or(0), m.release_epoch.unwrap_or(0))
+}
+
+/// Почему ядро с эпохой безопасности `epoch` не годится этому тому: на нём уже
+/// работало ядро с исправлением, к которому возвращаться нельзя.
+pub fn os_epoch_refusal(epoch: u32) -> Option<(&'static str, String)> {
+    let have = recorded(OS_EPOCH_FILE).filter(|&have| epoch < have)?;
+    Some((
+        "os-epoch",
+        alloc::format!(
+            "security epoch {epoch} of the kernel is below {have} recorded on the volume (a newer kernel fixed a vulnerability): use a kernel of epoch >= {have}"
+        ),
+    ))
 }
 
 /// То же по самим значениям (`release rollback`: границы выпуска из
@@ -1321,6 +1336,16 @@ pub async fn record_format(m: &Manifest, confirmed: bool) {
             "data-format",
             "data format",
             "data_format",
+        )
+        .await;
+    }
+    if confirmed {
+        record_floor(
+            OS_EPOCH_FILE,
+            crate::about::EPOCH,
+            "os-epoch",
+            "security epoch of WS-OS",
+            "kernel epoch",
         )
         .await;
     }

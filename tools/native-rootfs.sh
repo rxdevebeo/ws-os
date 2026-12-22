@@ -30,4 +30,5 @@ for f in "$rootfs"/bin/*; do
     fi
 done
 tools/zoneinfo.sh "$rootfs"
+tools/base-id.sh "$rootfs"
 echo "$rootfs"

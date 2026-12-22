@@ -591,7 +591,7 @@ impl BringUp {
             &admin::host_info(
                 HOST_OS,
                 "WSOS",
-                env!("CARGO_PKG_VERSION"),
+                crate::about::VERSION,
                 DRIVER_VERSION,
                 self.bdf,
                 crate::smp::count() as u16,

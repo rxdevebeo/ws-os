@@ -59,6 +59,24 @@ The image must allow it (the `release/kernel` secret). If the new kernel twice
 fails to reach confirmation, the machine returns to the previous one by itself.
 `--image-kernel` instead of `--kernel` returns to the kernel of the image.
 
+**What runs now, and does a release fit it:**
+
+| What | Command |
+| --- | --- |
+| Version, commit, contracts and security epoch of the kernel | `ssh HOST version` |
+| The version that a manifest needs | `tools/wsos check wsos.toml` |
+
+`tools/wsos deploy` writes into the release the lowest version of WS-OS that
+knows every key of the manifest. A machine with an older kernel refuses the
+release before storing it and names the key: update the kernel first, then
+deploy. If your program relies on a fix that the manifest does not show, raise
+the version yourself with `wsos = "1.4"` at the top of the manifest.
+
+The security epoch grows with a fix that must not be undone. After a kernel is
+confirmed, the data volume remembers its epoch: a release or a rollback with a
+kernel of a lower epoch is refused, and an old image on that volume does not
+start programs until it gets a newer kernel.
+
 ## Change a setting or a secret
 
 | What | Command |

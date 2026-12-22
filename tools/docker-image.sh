@@ -49,6 +49,7 @@ stage() {
     # маршрутов), но без ключей SSH: их даст ramdisk.
     (
         unset WSOS_SSH_HOST_KEY WSOS_SSH_AUTHORIZED_KEYS
+        source tools/build-id.sh
         export WSOS_TRUST_GATEWAY=1 WSOS_TEST_ROUTES=0 WSOS_MANIFEST_NORESTART=0
         for profile in release dev; do
             cargo build -q -p wsos-kernel --target x86_64-unknown-none --profile $profile \

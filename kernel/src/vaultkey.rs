@@ -574,9 +574,10 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
 /// Служебные файлы, которые действуют и без проверки подписи: они только
 /// запрещают. Подложить их значит остановить машину, а это тот, кто пишет её
 /// диск, может и так.
-const RESTRICTIVE: [&str; 5] = [
+const RESTRICTIVE: [&str; 6] = [
     "release-revoked",
     "epoch",
+    crate::apps::OS_EPOCH_FILE,
     "format",
     crate::quarantine::FILE,
     "boot",

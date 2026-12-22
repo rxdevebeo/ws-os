@@ -83,6 +83,7 @@ impl Manifest {
             data_format: _,
             release_epoch: _,
             release_target: _,
+            wsos: _,
             // Только для первой загрузки.
             ssh_keys: _,
         } = self;

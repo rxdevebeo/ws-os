@@ -367,6 +367,8 @@ pub struct Spec {
     /// Архив базы: в `OUT.base` или (с `append_base`) в конец OUT.
     pub base: Option<Vec<u8>>,
     pub append_base: bool,
+    /// Эпоха безопасности ядра выпуска, если он его несёт.
+    pub epoch: Option<u32>,
 }
 
 impl Spec {
@@ -384,13 +386,30 @@ impl Spec {
                 elf.len() >> 20
             ));
         }
-        let abi = wsos_elf::image::chain_abi(&elf)
+        let (abi, epoch) = wsos_elf::image::chain_marker(&elf)
             .map_err(|e| format!("{name} is not a WS-OS kernel for a release: {e:?}"))?;
         self.add(
             "kernel.ref",
             format!("{abi} {}", hex(&Sha256::digest(&elf))).into_bytes(),
         );
         self.add("kernel", elf);
+        self.epoch = Some(epoch);
+        Ok(())
+    }
+
+    /// Раздел `needs` по манифесту `text`; ядро и база — раньше.
+    pub fn add_needs(&mut self, text: &str) -> Result<(), String> {
+        let mut needs = wsos_manifest::needs::of(text)
+            .map_err(|e| format!("manifest:{}: {}", e.line, e.msg))?;
+        needs.epoch = self.epoch;
+        // База, собранная раньше или позже этой программы, говорит о себе сама.
+        let files = entries(self.base.as_deref().unwrap_or_default()).unwrap_or_default();
+        let path = wsos_manifest::base::FILE.trim_start_matches('/').as_bytes();
+        let id = files.iter().find(|(name, _)| *name == path);
+        if let Some(profiles) = id.and_then(|(_, text)| wsos_manifest::base::parse(text).profiles) {
+            needs.set_profiles(profiles);
+        }
+        self.add(wsos_manifest::needs::SECTION, needs.text().into_bytes());
         Ok(())
     }
 

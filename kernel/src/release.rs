@@ -174,14 +174,36 @@ fn learn_from(r: &crate::bundle::Ramdisk, sha256: [u8; 32], key: [u8; 32]) -> Fa
         .and_then(|t| core::str::from_utf8(t).ok())
         .and_then(|t| wsos_manifest::Manifest::parse(t).ok());
     let kernel = kernel_change(r.kernel_ref).unwrap_or(None);
-    learn(sha256, key, kernel, floors_of(manifest.as_ref()))
+    learn(sha256, key, kernel, floors_of(manifest.as_ref(), kernel.map(|_| epoch_of(r.needs))))
 }
 
-fn floors_of(m: Option<&wsos_manifest::Manifest>) -> rel::Floors {
-    m.map_or_else(rel::Floors::default, |m| rel::Floors {
-        data_format: m.data_format.unwrap_or(0),
-        release_epoch: m.release_epoch.unwrap_or(0),
-    })
+fn floors_of(m: Option<&wsos_manifest::Manifest>, os_epoch: Option<u32>) -> rel::Floors {
+    rel::Floors {
+        data_format: m.and_then(|m| m.data_format).unwrap_or(0),
+        release_epoch: m.and_then(|m| m.release_epoch).unwrap_or(0),
+        os_epoch,
+    }
+}
+
+/// Эпоха безопасности ядра, которое несёт выпуск, по разделу `needs`.
+/// Не названа — 0: ниже любой записанной.
+fn epoch_of(needs: Option<&[u8]>) -> u32 {
+    needs
+        .and_then(wsos_manifest::needs::Needs::parse)
+        .and_then(|n| n.epoch)
+        .unwrap_or(0)
+}
+
+/// Отказ ядру, с которым загрузится выпуск, по эпохе на томе: `epoch` — эпоха
+/// ядра в нём, `None` — загрузится ядро образа. Образ может о своей эпохе не
+/// говорить: тогда решает он сам при загрузке.
+fn kernel_epoch_refusal(epoch: Option<u32>) -> Option<(&'static str, String)> {
+    let epoch = match (epoch, crate::chain::chosen()) {
+        (Some(epoch), _) => epoch,
+        (None, None) => crate::about::EPOCH,
+        (None, Some(c)) => c.image_epoch?,
+    };
+    crate::apps::os_epoch_refusal(epoch)
 }
 
 /// Ядра, которые может запустить следующая загрузка (`vaultkey.rs`): образа,
@@ -259,7 +281,10 @@ async fn slot_kernel(slot: u8) -> Result<Option<[u8; 32]>, &'static str> {
         return Err("signed by a revoked key");
     }
     let f = facts.floors;
-    if crate::apps::floor_refusal(f.data_format, f.release_epoch).is_some() {
+    if crate::apps::floor_refusal(f.data_format, f.release_epoch)
+        .or_else(|| kernel_epoch_refusal(f.os_epoch))
+        .is_some()
+    {
         return Err("the release is older than the data on the volume");
     }
     Ok(facts.kernel)
@@ -876,6 +901,7 @@ pub fn choose(
                     base_error: r.base_error,
                     kernel: r.kernel,
                     kernel_ref: r.kernel_ref,
+                    needs: r.needs,
                 };
                 st.running = Some((slot, trial));
                 st.running_sha256 = Some(sha256);
@@ -944,6 +970,7 @@ fn start_kernel(
         trial,
         release: sha256,
         kernel,
+        image_epoch: Some(crate::about::EPOCH),
     };
     match crate::chain::boot(file, &chosen) {
         Ok(never) => match never {},
@@ -2098,6 +2125,7 @@ pub async fn rollback() -> Result<String, Refusal> {
     if let Some(slot) = st.header.rollback_target()
         && let Some(f) = st.header.slots[usize::from(slot)].floors
         && let Some((kind, why)) = crate::apps::floor_refusal(f.data_format, f.release_epoch)
+            .or_else(|| kernel_epoch_refusal(f.os_epoch))
     {
         let id = rel::short(&st.header.slots[usize::from(slot)].id);
         crate::audit::record(kind, &alloc::format!("rollback refused: {id}: {why}"));
@@ -2380,6 +2408,7 @@ impl Writer {
                 "id" => "id",
                 "manifest" => "manifest",
                 "kernel.ref" => "kernel.ref",
+                wsos_manifest::needs::SECTION => wsos_manifest::needs::SECTION,
                 _ => continue,
             };
             // Манифест — для проверки формата данных (О9), прав и
@@ -2601,6 +2630,12 @@ pub async fn set_held(src: &mut impl Source, image_kernel: bool) -> Result<Strin
         .filter(|_| complete)
         .and_then(|t| core::str::from_utf8(t).ok())
         .and_then(|t| wsos_manifest::Manifest::parse(t).ok());
+    // Раньше «манифест не читается»: незнакомый ключ — чаще всего новая версия.
+    let needs = w.section(wsos_manifest::needs::SECTION);
+    if let Some(why) = wsos_manifest::needs::refusal(needs, manifest.as_ref()) {
+        crate::audit::record("release", &alloc::format!("refused: {why}"));
+        return Err(Code::BadRelease.with(alloc::format!("{why}: the release is not stored")));
+    }
     if manifest.is_none() {
         return Err(Code::BadRelease.with(
             "no readable manifest in the release: the release is not stored",
@@ -2625,6 +2660,12 @@ pub async fn set_held(src: &mut impl Source, image_kernel: bool) -> Result<Strin
         return Err(Code::BadRelease.with(
             "sections kernel and kernel.ref come together: the release is not stored",
         ));
+    }
+    let os_epoch = kernel.map(|_| epoch_of(w.section(wsos_manifest::needs::SECTION)));
+    // Подписанный старый выпуск не возвращает машину к ядру с уязвимостью.
+    if let Some((kind, why)) = kernel_epoch_refusal(os_epoch) {
+        crate::audit::record(kind, &alloc::format!("release refused: {why}"));
+        return Err(Code::TooOld.with(alloc::format!("{why}: the release is not stored")));
     }
     // Молчаливый возврат к ядру образа: старее, и том может его не принять.
     if kernel.is_none() && running_kernel.is_some() && !image_kernel {
@@ -2671,7 +2712,7 @@ pub async fn set_held(src: &mut impl Source, image_kernel: bool) -> Result<Strin
     // 2026-12-14, п. 3.4: раньше `release set` молчал).
     let rights = manifest_diff(RUNNING_PARTS.lock().0, w.section("manifest"));
     // Границы — в заголовок: откат к этому выпуску потом проверяется заранее.
-    let floors = floors_of(manifest.as_ref());
+    let floors = floors_of(manifest.as_ref(), os_epoch);
     // Откуда база: прислана следом, уже в конце слота или есть в памяти.
     let sent = !got.is_empty();
     let mut kept = false;

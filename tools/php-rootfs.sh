@@ -26,4 +26,5 @@ cp userland/php/php.ini "$rootfs/etc/php84/php.ini"
 cp "$php/usr/bin/php84" "$rootfs/bin/php"
 cp userland/php/check.php userland/php/mariadb-seed.php "$rootfs/app/"
 for app in ${PHP_APP:-}; do cp -a "$app" "$rootfs/app/$(basename "$app")"; done
+tools/base-id.sh "$rootfs"
 echo "$rootfs"

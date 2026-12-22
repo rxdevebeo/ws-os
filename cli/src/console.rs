@@ -554,11 +554,12 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         );
     }
     spec.add("rootfs", layer);
-    spec.add("manifest", text.into_bytes());
     if let Some(kernel) = d.kernel {
         spec.set_kernel(kernel)?;
     }
+    spec.add("manifest", text.clone().into_bytes());
     spec.set_base(bundle::base_archive(d.base)?);
+    spec.add_needs(&text)?;
     let w = bundle::write(&img, spec)?;
     eprintln!("{}", w.summary);
     sign_file(&d.key, &img)?;

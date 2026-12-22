@@ -97,6 +97,29 @@
       "boot_id": {"$ref": "#/$defs/text"},
       "revision": {"$ref": "#/$defs/count"},
       "version": {"$ref": "#/$defs/text"},
+      "build": {
+        "type": "object",
+        "properties": {
+          "commit": {"$ref": "#/$defs/text"},
+          "date": {"$ref": "#/$defs/text"},
+          "kernel_from": {"enum": ["image", "slot A", "slot B"]},
+          "epoch": {"$ref": "#/$defs/count"},
+          "base": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {"$ref": "#/$defs/text"},
+                "version": {"$ref": "#/$defs/text"},
+                "revision": {"$ref": "#/$defs/count"}
+              },
+              "required": ["name", "version", "revision"]
+            }
+          },
+          "contracts": {"type": "object", "additionalProperties": {"$ref": "#/$defs/count"}}
+        },
+        "required": ["commit", "date", "kernel_from", "epoch", "base", "contracts"]
+      },
       "image": {"$ref": "#/$defs/text"},
       "unix_time": {"$ref": "#/$defs/count"},
       "uptime_s": {"$ref": "#/$defs/count"},
@@ -145,6 +168,7 @@
       "boot_id",
       "revision",
       "version",
+      "build",
       "image",
       "unix_time",
       "uptime_s",

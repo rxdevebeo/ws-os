@@ -62,4 +62,5 @@ printf 'Hello from the WS-OS rootfs!\n' >"$rootfs/etc/motd"
 # База часовых поясов (ключ timezone манифеста, localtime libc).
 tools/zoneinfo.sh "$rootfs"
 cp userland/js/*.js "$rootfs/app/"
+tools/base-id.sh "$rootfs"
 echo "$rootfs"

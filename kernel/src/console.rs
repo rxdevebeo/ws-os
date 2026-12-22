@@ -311,7 +311,7 @@ pub async fn shell(
 async fn shell_loop(out: &mut Out<'_, '_>) -> Result<(), ()> {
     out.text(&alloc::format!(
         "WS-OS {} kernel console. Type help for commands.\n",
-        env!("CARGO_PKG_VERSION")
+        crate::about::VERSION
     ))
     .await?;
     let mut line = String::new();
@@ -1138,8 +1138,7 @@ async fn execute(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             );
         }
         Id::Version => {
-            let _ = writeln!(text, "WS-OS {}", env!("CARGO_PKG_VERSION"));
-            let _ = writeln!(text, "drivers: {}", crate::drivers::built());
+            text.push_str(&crate::about::text());
         }
     }
     Ok(text)

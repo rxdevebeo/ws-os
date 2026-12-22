@@ -30,6 +30,8 @@ pub struct Ramdisk {
     /// SHA-256.
     pub kernel: Option<&'static [u8]>,
     pub kernel_ref: Option<&'static [u8]>,
+    /// Что выпуску нужно от системы (`wsos_manifest::needs`).
+    pub needs: Option<&'static [u8]>,
     /// Отпечаток содержимого контейнера (SHA-256 разделов, hex; `boot.rs`).
     pub id: Option<&'static [u8]>,
     /// Слой базы (архив cpio за контейнером), проверенный по ссылке.
@@ -47,6 +49,7 @@ impl Ramdisk {
             manifest: None,
             kernel: None,
             kernel_ref: None,
+            needs: None,
             id: None,
             base: None,
             base_error: None,
@@ -130,6 +133,9 @@ pub fn sections(addr: u64, len: u64) -> Ramdisk {
             "id" => out.id = Some(&bytes[off as usize..(off + size) as usize]),
             "kernel" => out.kernel = Some(&bytes[off as usize..(off + size) as usize]),
             "kernel.ref" => out.kernel_ref = Some(&bytes[off as usize..(off + size) as usize]),
+            wsos_manifest::needs::SECTION => {
+                out.needs = Some(&bytes[off as usize..(off + size) as usize]);
+            }
             "base" => {}
             other => log!("bundle", "unknown section {other}"),
         }

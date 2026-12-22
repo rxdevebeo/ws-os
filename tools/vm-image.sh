@@ -31,6 +31,7 @@ export WSOS_SSH_AUTHORIZED_KEYS=$(python3 -I tools/ssh-keys.py authorized "$ssh_
 export WSOS_TRUST_GATEWAY=${WSOS_TRUST_GATEWAY:-1}
 export WSOS_TEST_ROUTES=${WSOS_TEST_ROUTES:-1}
 
+source tools/build-id.sh
 cargo build -q -p wsos-kernel --target x86_64-unknown-none --profile "$profile" --target-dir "$WSOS_TARGET_DIR"
 
 image=target/release/wsos-image

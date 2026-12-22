@@ -134,4 +134,5 @@ ln -sf /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$rootfs/lib64/ld-linux-x86-64
 # База часовых поясов: без неё даже ZoneInfo("UTC") падает (Healthchecks).
 tools/zoneinfo.sh "$rootfs"
 printf 'Hello from the WS-OS Python rootfs!\n' >"$rootfs/etc/motd"
+tools/base-id.sh "$rootfs"
 echo "$rootfs"

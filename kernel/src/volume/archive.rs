@@ -41,7 +41,7 @@ const NOT_IMPORTED: [&str; 4] = [
 ];
 /// Границы отката (`apps::floor_refusal`): из архива — только не ниже
 /// нынешних, иначе архив снимал бы защиту от старого подписанного выпуска.
-const FLOORS: [&str; 2] = ["epoch", "format"];
+const FLOORS: [&str; 3] = ["epoch", crate::apps::OS_EPOCH_FILE, "format"];
 /// Отзывы ключей выпусков: из архива — только вдобавок к нынешним.
 const REVOKED: &str = "release-revoked";
 /// Служебных файлов в архиве не больше: их список растёт в куче ядра

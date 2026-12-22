@@ -457,6 +457,12 @@ fn check(path: &str) -> Result<(), Failure> {
     for j in &m.jobs {
         say!("job {}", j.process.name);
     }
+    let needs = wsos_manifest::needs::of(&text)
+        .map_err(|e| format!("{path}:{}: {}", e.line, e.msg))?;
+    match &needs.why {
+        Some(key) => say!("needs WS-OS {} (key {key})", needs.os),
+        None => say!("needs WS-OS {}", needs.os),
+    }
     // Без фильтра вызовов, `outbound` и пределов портов (аудит 2026-12-14,
     // п. 3.4): манифест принимается, но выкатывать его на рабочую машину —
     // осознанно.
@@ -568,6 +574,15 @@ fn bundle_cmd(a: &Args) -> Result<(), Failure> {
             "kernel" => spec.set_kernel(Path::new(value))?,
             _ => unreachable!("options are listed in run"),
         }
+    }
+    // Эпоха ядра — только для выпуска с ядром: без него контейнер побайтно
+    // тот же, что у bundle.py.
+    if spec.epoch.is_some() {
+        let manifest = spec.sections.iter().find(|(name, _)| *name == "manifest");
+        let text = manifest
+            .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+            .ok_or_else(|| usage("--kernel needs --manifest"))?;
+        spec.add_needs(&text)?;
     }
     spec.append_base = a.on("append-base");
     if spec.append_base && spec.base.is_none() {

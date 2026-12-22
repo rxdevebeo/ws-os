@@ -164,22 +164,26 @@ pub fn place(file: &[u8], memory: &mut [u8], base: u64) -> Result<(), Error> {
 }
 
 /// Раздел, по которому узнаётся ядро WS-OS, способное запускаться из выпуска:
-/// [`CHAIN_MAGIC`], затем версия соглашения (u64).
+/// [`CHAIN_MAGIC`], версия соглашения (u64), два поля передачи и эпоха
+/// безопасности (u64).
 pub const CHAIN_SECTION: &str = ".wsos-chain";
 pub const CHAIN_MAGIC: [u8; 8] = *b"WSOSCHN\0";
 
-/// Версия соглашения ядра `file`, полностью проверенного: так же его
-/// разложит ядро образа.
-pub fn chain_abi(file: &[u8]) -> Result<u64, Error> {
+/// Версия соглашения и эпоха безопасности ядра `file`, полностью проверенного:
+/// так же его разложит ядро образа. У ядра без эпохи она 0.
+pub fn chain_marker(file: &[u8]) -> Result<(u64, u32), Error> {
     let plan = image(file)?;
     let mut memory = alloc::vec![0u8; plan.pages.len() * PAGE as usize];
     place(file, &mut memory, 0)?;
-    let (at, _) = section(file, CHAIN_SECTION).ok_or(Error::Unsupported("not a WS-OS kernel that can start from a release"))?;
+    let (at, len) = section(file, CHAIN_SECTION).ok_or(Error::Unsupported("not a WS-OS kernel that can start from a release"))?;
     let at = usize::try_from(at).map_err(|_| Error::Format("section address"))?;
     if bytes(&memory, at)? != CHAIN_MAGIC {
         return Err(Error::Format("kernel marker"));
     }
-    bytes(&memory, at.saturating_add(8)).map(u64::from_le_bytes)
+    let word = |offset: usize| bytes(&memory, at.saturating_add(offset)).map(u64::from_le_bytes);
+    let epoch = if len < 40 { 0 } else { word(32)? };
+    let epoch = u32::try_from(epoch).map_err(|_| Error::Format("kernel marker"))?;
+    Ok((word(8)?, epoch))
 }
 
 /// Адрес и длина раздела `name` от начала образа. Разделы остаются и после

@@ -92,6 +92,14 @@ field is removed or changes its meaning, the number changes.
 One command with everything to know before acting. It has no lines from visitors
 or programs: only names from the manifest and words of the kernel.
 
+- `build` tells which sources the running kernel is made of: `commit` (with
+  `+dirty` if the sources were changed after it, `unknown` if the build had no
+  Git), `date` of that commit, `kernel_from` (`image` or the slot of the
+  release), `epoch`, the security epoch of the system, and `contracts`, the
+  numbers of the formats and interfaces it speaks. A number grows only with a
+  change that breaks them. `base` lists the runtimes in the base of the running
+  release: `version` of the runtime and `revision` of the base built around it.
+  The command `version` prints the same.
 - `health` is `ok`, `unhealthy` or `recovery` (programs are not started).
 - `programs[].state` is `running`, `partial` (not all instances work),
   `not-ready`, `starting`, `stopped`, `waiting`, `job-failed`, `quarantine`,

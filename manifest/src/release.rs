@@ -110,6 +110,9 @@ pub struct Slot {
 pub struct Floors {
     pub data_format: u32,
     pub release_epoch: u32,
+    /// Эпоха безопасности ядра выпуска; `None` — ядра в нём нет или
+    /// заголовок её не знает.
+    pub os_epoch: Option<u32>,
 }
 
 /// Первые 16 знаков SHA-256 в шестнадцатеричном виде.
@@ -156,7 +159,9 @@ const SLOT_SHA_AT: usize = 280;
 const FLOORS_AT: usize = 344;
 /// Смещение отозванных ключей: по 32 байта, нули — пусто.
 const REVOKED_AT: usize = 360;
-const _: () = assert!(REVOKED_AT + REVOKED_MAX * 32 <= 504);
+/// Смещение эпох ОС слотов ([`Floors::os_epoch`]): u32 на слот, значение + 1.
+const OS_EPOCH_AT: usize = REVOKED_AT + REVOKED_MAX * 32;
+const _: () = assert!(OS_EPOCH_AT + 2 * 4 <= 504);
 
 /// Блоков на базу длиной `len`.
 pub fn base_blocks(len: u64) -> u64 {
@@ -222,9 +227,12 @@ impl Header {
             let o = FLOORS_AT + i * 8;
             let f = u32::from_le_bytes(b[o..o + 4].try_into().ok()?);
             let e = u32::from_le_bytes(b[o + 4..o + 8].try_into().ok()?);
+            let o = OS_EPOCH_AT + i * 4;
+            let os = u32::from_le_bytes(b[o..o + 4].try_into().ok()?);
             s.floors = (f != 0 && e != 0).then(|| Floors {
                 data_format: f - 1,
                 release_epoch: e - 1,
+                os_epoch: os.checked_sub(1),
             });
         }
         let mut bases = [None, None];
@@ -284,6 +292,9 @@ impl Header {
                 let o = FLOORS_AT + i * 8;
                 b[o..o + 4].copy_from_slice(&f.data_format.saturating_add(1).to_le_bytes());
                 b[o + 4..o + 8].copy_from_slice(&f.release_epoch.saturating_add(1).to_le_bytes());
+                let os = f.os_epoch.map_or(0, |e| e.saturating_add(1));
+                let o = OS_EPOCH_AT + i * 4;
+                b[o..o + 4].copy_from_slice(&os.to_le_bytes());
             }
         }
         for (i, base) in self.bases.iter().enumerate() {

@@ -41,4 +41,5 @@ done
 tools/zoneinfo.sh "$rootfs"
 # Без таблиц стран и поясов tzinfo не признаёт базу, и Rails не стартует.
 cp "${ZONEINFO:-/usr/share/zoneinfo}"/{iso3166,zone,zone1970}.tab "$rootfs/usr/share/zoneinfo/"
+tools/base-id.sh "$rootfs"
 echo "$rootfs"

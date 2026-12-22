@@ -151,6 +151,7 @@ if [[ -n ${ROOTFS:-} || -n ${SECRETS:-} || -n $manifest ]]; then
     RAMDISK=$bundle
 fi
 
+source tools/build-id.sh
 cargo build -p wsos-kernel --target x86_64-unknown-none --profile "$PROFILE" \
     --target-dir "$WSOS_TARGET_DIR" \
     "${platform_flags[@]}" ${FEATURES:+--features "$FEATURES"}

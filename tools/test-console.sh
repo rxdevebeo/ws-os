@@ -115,6 +115,17 @@ out=$(console env set --json app "GREETING=two  spaces" </dev/null) || fail "env
 python3 -I tools/console-schema.py ok <<<"$out" || fail "env set: $out"
 echo "ok   ответы --json по схеме: status, commands, release, ps, metrics, rules, keys, итоги действий"
 
+# Сборка названа своим коммитом: и в `version`, и в `status --json`.
+source tools/build-id.sh
+want=${WSOS_COMMIT:-unknown}
+out=$(console version </dev/null) || fail "version: $out"
+grep -qF "kernel: commit $want, " <<<"$out" && grep -q "^contracts: chain [0-9]" <<<"$out" || fail "version, ждали коммит $want: $out"
+json status status
+[[ $(field 'v["build"]["commit"]') == "$want" && $(field 'v["build"]["kernel_from"]') == image ]] || fail "build в status: $out"
+grep -qE "^base: bun [0-9.]+ r[0-9]+$" <<<"$(console version </dev/null)" &&
+    [[ $(field 'v["build"]["base"][0]["name"]') == bun ]] || fail "среда базы не названа: $out"
+echo "ok   version и status называют коммит сборки ($want) и среду базы"
+
 # 2. Отказы.
 refused unknown-command 2 commands frobnicate
 refused usage 2 help secret set app

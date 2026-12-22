@@ -54,4 +54,5 @@ if [[ -n ${SEED_SQL:-} ]]; then
         --innodb-log-file-size=32M <"$SEED_SQL" >"$log" 2>&1 || { tail -20 "$log" >&2; exit 1; }
     ! grep -q "ERROR" "$log" || { grep ERROR "$log" >&2; exit 1; }
 fi
+tools/base-id.sh "$rootfs"
 echo "$rootfs"

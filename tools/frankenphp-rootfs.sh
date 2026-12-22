@@ -23,4 +23,5 @@ cp userland/frankenphp/{Caddyfile,*.caddy,*.worker} userland/php/php.ini "$rootf
 cp userland/php/check.php "$rootfs/app/"
 for app in ${PHP_APP:-}; do cp -a "$app" "$rootfs/app/$(basename "$app")"; done
 tools/zoneinfo.sh "$rootfs"
+tools/base-id.sh "$rootfs"
 echo "$rootfs"
