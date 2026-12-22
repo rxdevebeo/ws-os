@@ -247,7 +247,7 @@ fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answe
                 }
             }
         }
-        Kind::Refuse { .. } => forward(&gate.core, c, r, rest, stream).map(|()| None),
+        Kind::Refuse { .. } => forward(&gate.core, app, c, r, rest, stream).map(|()| None),
         Kind::Lines { .. } => Err(Denied::new(404, "this app has no such channel")),
     }
 }
@@ -359,6 +359,36 @@ fn forwarded<'a>(c: &'a Channel, r: &'a Incoming) -> impl Iterator<Item = (&'a s
         .map(|(n, v)| (n.as_str(), v.as_str()))
 }
 
+/// Ключ повтора — чтобы поставщик не выполнил операцию дважды.
+fn is_retry_key(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("idempoten") || name == "paypal-request-id"
+}
+
+/// Ключ повтора программы `app` в общем канале. Поставщик видит одного
+/// клиента: под своим именем ключа взломанная программа заняла бы чужой, и
+/// платёж соседа не прошёл бы, а она получила бы ответ на него. Вид UUID
+/// принимают все: у одних поставщиков ключ не длиннее 36–64 знаков, другие
+/// ждут именно UUID.
+fn retry_key(app: &str, key: &str) -> String {
+    let text = format!("{app}\n{key}");
+    let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&hash.as_ref()[..16]);
+    b[6] = b[6] & 0x0f | 0x80; // версия 8: содержимое своё
+    b[8] = b[8] & 0x3f | 0x80;
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    let part = |r: std::ops::Range<usize>| &hex[r];
+    format!(
+        "{}-{}-{}-{}-{}",
+        part(0..8),
+        part(8..12),
+        part(12..16),
+        part(16..20),
+        part(20..32)
+    )
+}
+
 /// `POST /КАНАЛ/targets` — добавить адрес, `GET` и `DELETE
 /// /КАНАЛ/targets/НОМЕР` — состояние и удаление, `POST /КАНАЛ/НОМЕР` —
 /// сообщение.
@@ -437,6 +467,7 @@ fn master_key(core: &Core, c: &Channel) -> Result<Vec<u8>, Denied> {
 /// после обрыва, неизвестно.
 fn forward(
     core: &Core,
+    app: &App,
     c: &Channel,
     r: &Incoming,
     rest: &str,
@@ -449,6 +480,7 @@ fn forward(
         per_day,
         wait_s,
         stream: by_parts,
+        writers,
         ..
     } = &c.kind
     else {
@@ -493,6 +525,7 @@ fn forward(
         };
         (Some(rule), charge, kind)
     };
+    let charge = charge.of_app(&app.name, *writers);
     // Не WebSocket — отказ до квоты.
     let socket = match rule {
         Some(rule) if rule.body == rules::BodyKind::WebSocket => {
@@ -516,7 +549,7 @@ fn forward(
     // Успешный ответ целиком: расход — тот, который он назвал.
     let settle = |told: actual::Reader| {
         if let Some(rule) = rule {
-            let told = rule.told(&c.name, &charge, &told.done());
+            let told = rule.told(&charge, &told.done());
             core.store.correct(&told, day);
         }
     };
@@ -527,12 +560,18 @@ fn forward(
             answer.header("content-type").unwrap_or(""),
         )
     };
+    let asked: Vec<(&str, String)> = forwarded(c, r)
+        .map(|(name, value)| match *writers > 1 && is_retry_key(name) {
+            true => (name, retry_key(&app.name, value)),
+            false => (name, value.to_string()),
+        })
+        .collect();
     let mut headers: Vec<(&str, &str)> = own
         .headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
-    headers.extend(forwarded(c, r));
+    headers.extend(asked.iter().map(|(name, value)| (*name, value.as_str())));
     if let Some(rule) = rule {
         let own = rule.headers.iter();
         headers.extend(own.map(|(name, value)| (name.as_str(), value.as_str())));
@@ -614,6 +653,8 @@ fn forward(
         }
         let mut judge = Messages {
             core,
+            app,
+            writers: *writers,
             c,
             rules,
             opened: rule,
@@ -852,6 +893,8 @@ fn relay(
 /// Правила о сообщениях одного соединения WebSocket.
 struct Messages<'a> {
     core: &'a Core,
+    app: &'a App,
+    writers: usize,
     c: &'a Channel,
     rules: &'a [rules::Rule],
     opened: &'a rules::Rule,
@@ -868,6 +911,7 @@ impl ws::Judge for Messages<'_> {
                 say!("ERROR: {name}: {e}");
                 Denied::new(503, "the key of this channel is not set")
             })?;
+        let charge = charge.of_app(&self.app.name, self.writers);
         self.core.store.take(&charge)?;
         Ok(filled.unwrap_or(data))
     }
@@ -1487,6 +1531,72 @@ per_target_day = 5
         assert!(seen[2].contains(&format!("Content-Type: {FORM}\r\n")));
         assert!(seen[2].ends_with("\r\n\r\nname=widget"), "{}", seen[2]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const SHARED: &str = r#"
+[app.shop]
+listen = 7001
+channels = ["pay"]
+
+[app.blog]
+listen = 7002
+channels = ["pay"]
+
+[channel.pay]
+to = "http://127.0.0.1:PORT"
+overflow = "refuse"
+secret = "pay_key"
+forward = ["Idempotency-Key", "X-Request"]
+
+[allow.create]
+channel = "pay"
+request = "POST /v1/things"
+body = "form"
+fields = ["n"]
+per_day = 4
+day_total = ["n=100"]
+"#;
+
+    /// Две программы в одном канале: у каждой своя доля пределов и свои ключи
+    /// повтора у поставщика.
+    #[test]
+    fn apps_of_a_refuse_channel_do_not_hinder_each_other() {
+        let dir = scratch("refuse-shared");
+        let ok = || "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string();
+        let server = upstream(vec![ok(), ok(), ok()]);
+        let core = test_core(&dir, &SHARED.replace("PORT", &server.port.to_string()));
+        std::fs::write(dir.join("secrets/pay_key"), "s3cret\n").unwrap();
+        let gate = Gate::new(core, &dir.display().to_string());
+        let pay = |app: usize, n: u64| {
+            let body = format!("n={n}");
+            let raw = format!(
+                "POST /pay/v1/things HTTP/1.1\r\nHost: pay\r\nIdempotency-Key: order-1\r\nX-Request: order-1\r\nContent-Type: {FORM}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            ask(&gate, app, &raw)
+        };
+        assert!(pay(1, 1).starts_with("HTTP/1.1 200 "));
+        // Больше доли — отказ, и ничего не потрачено.
+        let over = pay(1, 50);
+        assert!(over.starts_with("HTTP/1.1 429 "), "{over}");
+        assert!(over.contains("the share of blog"), "{over}");
+        assert!(pay(1, 49).starts_with("HTTP/1.1 200 "));
+        assert!(pay(1, 0).starts_with("HTTP/1.1 429 "));
+        assert!(pay(0, 50).starts_with("HTTP/1.1 200 "));
+        let seen = server.requests();
+        let key = |text: &str| {
+            let at = text.find("Idempotency-Key: ").unwrap() + 17;
+            text[at..].split("\r\n").next().unwrap().to_string()
+        };
+        let keys: Vec<String> = seen.iter().map(|s| key(s)).collect();
+        assert_eq!(keys[0], keys[1], "a retry keeps its key");
+        assert_ne!(keys[1], keys[2], "another app has another key");
+        assert_eq!(keys[0].len(), 36);
+        assert!(seen.iter().all(|s| s.contains("X-Request: order-1\r\n")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let few = SHARED.replace("PORT", "1").replace("per_day = 4", "per_day = 1");
+        let e = policy::Policy::parse(&few).unwrap_err();
+        assert!(e.contains("2 apps share"), "{e}");
     }
 
     /// Ключи в пути, в строке запроса и в заголовке; свой `User-Agent`.

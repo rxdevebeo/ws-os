@@ -53,6 +53,36 @@ pub struct Charge {
     pub minute: Option<(String, u64)>,
 }
 
+impl Charge {
+    /// Трата программы `app` в канале, куда пишут `writers` программ: у каждой
+    /// равная доля пределов, чужую она не займёт. Общий счёт суток остаётся:
+    /// число программ меняется с выпуском, а предел канала — нет. Доля в
+    /// минуту — без общего счёта: доли вместе не больше предела.
+    pub fn of_app(self, app: &str, writers: usize) -> Charge {
+        if writers < 2 {
+            return self;
+        }
+        let share = |limit: u64| limit / writers as u64;
+        // Ключ — `КАНАЛ/…`; `@` в именах не бывает.
+        let own = |key: &str| {
+            let (channel, rest) = key.split_once('/').unwrap_or((key, ""));
+            format!("{channel}@{app}/{rest}")
+        };
+        let mine = self.day.iter().map(|s| Spend {
+            key: own(&s.key),
+            add: s.add,
+            limit: share(s.limit),
+            over: format!("{} (the share of {app})", s.over),
+        });
+        let mut day: Vec<Spend> = mine.collect();
+        day.extend(self.day);
+        Charge {
+            day,
+            minute: self.minute.map(|(key, n)| (own(&key), share(n))),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Quotas {
     day: u64,
@@ -343,6 +373,38 @@ mod tests {
         q.take(&charge(30), 6, now).unwrap();
         q.correct(&spend(80), 0, 5);
         assert_eq!(q.spent("llm/ask/max_tokens", 6), 30);
+    }
+
+    #[test]
+    fn apps_of_one_channel_spend_equal_shares() {
+        let mut q = Quotas::default();
+        let charge = |app: &str, writers| {
+            Charge {
+                day: vec![Spend {
+                    key: "pay/create".into(),
+                    add: 1,
+                    limit: 5,
+                    over: "over".into(),
+                }],
+                minute: Some(("pay/create".into(), 4)),
+            }
+            .of_app(app, writers)
+        };
+        let now = Instant::now();
+        let mut take = |app: &str, writers| q.take(&charge(app, writers), 5, now);
+        // Взломанная выбирает своё — и в минуту, и за сутки.
+        take("blog", 2).unwrap();
+        take("blog", 2).unwrap();
+        assert!(take("blog", 2).is_err());
+        take("shop", 2).unwrap();
+        take("shop", 2).unwrap();
+        // Выпуск оставил одну программу: потраченное в канале не забыто.
+        take("shop", 1).unwrap();
+        assert!(take("shop", 1).is_err());
+        assert_eq!(q.spent("pay@blog/create", 5), 2);
+        assert_eq!(q.spent("pay/create", 5), 5);
+        q = q.reopened();
+        assert_eq!(q.spent("pay@blog/create", 5), 2);
     }
 
     #[test]

@@ -190,6 +190,8 @@ pub enum Kind {
         stream: bool,
         /// Предел тела запроса, байт; `None` — обычный.
         max_body: Option<usize>,
+        /// Сколько программ пишет в канал: пределы у них поровну.
+        writers: usize,
     },
 }
 
@@ -343,10 +345,30 @@ impl Policy {
                     c.name
                 ));
             }
-            if let Kind::Queue(q) = &mut c.kind {
-                q.writers = writers;
-                q.check_shares()
-                    .map_err(|e| format!("channel {}: {e}", c.name))?;
+            match &mut c.kind {
+                Kind::Queue(q) => {
+                    q.writers = writers;
+                    q.check_shares()
+                        .map_err(|e| format!("channel {}: {e}", c.name))?;
+                }
+                Kind::Refuse {
+                    writers: w,
+                    rules,
+                    per_minute,
+                    per_day,
+                    ..
+                } => {
+                    *w = writers;
+                    let own = per_minute.iter().copied().chain((*per_day > 0).then_some(*per_day));
+                    let mut all = own.chain(rules.iter().flat_map(Rule::limits));
+                    if all.any(|limit| limit < writers as u64) {
+                        return Err(format!(
+                            "channel {}: {writers} apps share per_minute, per_day and day_total equally: raise them or give each app its own channel",
+                            c.name
+                        ));
+                    }
+                }
+                Kind::Merge { .. } | Kind::Lines { .. } => {}
             }
         }
         if channels.is_empty() {
@@ -615,6 +637,7 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
                     Some(n @ 1..=64) => Some((n as usize) << 20),
                     Some(_) => return Err(at("body_mib is 1..64")),
                 },
+                writers: 1,
             }
         }
         ("queue" | "refuse", Some(_)) => return Err(at("from is for overflow = \"merge\"")),

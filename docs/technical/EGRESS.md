@@ -464,6 +464,17 @@ gateway closes the connection to the provider at the next part of the answer.
   could read different values. For the same reason a `multipart` body must follow
   the format exactly. What is inside a file, and its name, is not checked.
 
+Several applications may use one channel, and a captured one does not stop the
+others. `per_minute`, `per_day` and `day_total`, of the channel and of every
+rule, are split between them equally, and a share that is not used is not lent.
+The provider sees one client, so a retry key from `forward` (`Idempotency-Key`
+and the like, `PayPal-Request-Id`) is replaced with a UUID made from the key and
+the application name: the same key gives the same UUID, and nobody can take the
+key of another application. A retry key inside the body goes out as it is, and
+whatever the rules let one application read at the provider, the others can read
+too: give such applications channels with different provider keys. Limits too
+small to split are a startup error.
+
 An operation is counted before it is sent and is not given back, even if the
 provider answered with an error or the connection broke: the gateway does not
 know what became of it. The daily count is written to the volume before the

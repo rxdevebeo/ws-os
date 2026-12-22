@@ -496,21 +496,27 @@ impl Rule {
         self.day_actual.iter().map(|(_, answer)| answer.as_str())
     }
 
-    /// Траты запроса, о которых сказал ответ: списанное и настоящее число.
+    /// Траты запроса, о которых сказал ответ: списанное и настоящее число — и
+    /// по счёту канала, и по доле программы ([`Charge::of_app`]).
     pub fn told<'a>(
         &self,
-        channel: &str,
         charge: &'a Charge,
         told: &[Option<Amount>],
     ) -> Vec<(&'a Spend, Amount)> {
-        self.day_actual
-            .iter()
-            .zip(told)
-            .filter_map(|((field, _), told)| {
-                let key = format!("{channel}/{}/{field}", self.name);
-                Some((charge.day.iter().find(|s| s.key == key)?, (*told)?))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for ((field, _), told) in self.day_actual.iter().zip(told) {
+            let Some(told) = *told else { continue };
+            let what = format!("{}/{field}", self.name);
+            let of = |s: &&Spend| s.key.split_once('/').is_some_and(|(_, w)| w == what);
+            out.extend(charge.day.iter().filter(of).map(|s| (s, told)));
+        }
+        out
+    }
+
+    /// Пределы правила, которые делят программы общего канала.
+    pub fn limits(&self) -> impl Iterator<Item = u64> {
+        let counts = self.per_minute.into_iter().chain(self.per_day);
+        counts.chain(self.day_total.iter().map(|(_, limit)| *limit))
     }
 
     fn charge(&self, channel: &str, totals: &[(String, Amount)]) -> Charge {
@@ -1729,12 +1735,12 @@ per_day = 100
         let (_, r) = parse("day_total = [\"n=100\"]\nday_actual = [\"n=usage.out\"]").unwrap();
         assert_eq!(r.answer_fields().collect::<Vec<_>>(), ["usage.out"]);
         let charge = r.charge("bank", &[("n".into(), 50)]);
-        let told = r.told("bank", &charge, &[Some(7)]);
+        let told = r.told(&charge, &[Some(7)]);
         assert_eq!(
             (told[0].0.key.as_str(), told[0].0.add, told[0].1),
             ("bank/pay/n", 50, 7)
         );
-        assert!(r.told("bank", &charge, &[None]).is_empty());
+        assert!(r.told(&charge, &[None]).is_empty());
         for bad in [
             "day_actual = [\"n=usage.out\"]",
             "day_total = [\"n=100\"]\nday_actual = [\"n=a\", \"n=b\"]",
