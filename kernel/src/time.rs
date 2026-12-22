@@ -2,7 +2,8 @@
 //!
 //! Частота TSC берётся из CPUID, если её сообщает гипервизор (лист 0x40000010)
 //! или процессор (лист 0x15). Иначе она калибруется по каналу 2 PIT
-//! (пять замеров по 200 мс, медиана).
+//! (пять замеров по 200 мс, медиана) или по таймерам ACPI, а без них её
+//! спрашивают у Hyper-V.
 //! Калибровка по PIT выполняется всегда и выводится в лог как перекрёстная проверка.
 
 use crate::arch::{inb, outb};
@@ -110,16 +111,27 @@ pub fn init() {
     let forced = option_env!("WSOS_TSC_CALIBRATION");
     let pm = crate::acpi::pm_timer();
     let hpet = crate::acpi::hpet().and_then(Hpet::open);
-    let (samples, calibration): ([PitSample; CALIBRATION_RUNS], &str) = match (forced, pm, hpet) {
-        (Some("pm"), Some(pm), _) => (core::array::from_fn(|_| measure_pm(pm)), "ACPI PM timer"),
-        (Some("hpet"), _, Some(h)) => (core::array::from_fn(|_| measure_hpet(&h)), "HPET"),
-        _ if pit_alive() => (
+    let counted: Option<([PitSample; CALIBRATION_RUNS], &str)> = match (forced, pm, hpet) {
+        (Some("pm"), Some(pm), _) => Some((core::array::from_fn(|_| measure_pm(pm)), "ACPI PM timer")),
+        (Some("hpet"), _, Some(h)) => Some((core::array::from_fn(|_| measure_hpet(&h)), "HPET")),
+        _ if pit_alive() => Some((
             core::array::from_fn(|_| measure_tsc_hz().expect("PIT channel 2 did not count down")),
             "PIT",
-        ),
-        (_, Some(pm), _) => (core::array::from_fn(|_| measure_pm(pm)), "ACPI PM timer"),
-        (_, None, Some(h)) => (core::array::from_fn(|_| measure_hpet(&h)), "HPET"),
-        _ => panic!("no timer to calibrate the TSC: PIT does not count, no ACPI PM timer or HPET"),
+        )),
+        (_, Some(pm), _) => Some((core::array::from_fn(|_| measure_pm(pm)), "ACPI PM timer")),
+        (_, None, Some(h)) => Some((core::array::from_fn(|_| measure_hpet(&h)), "HPET")),
+        _ => None,
+    };
+    let Some((samples, calibration)) = counted else {
+        // Мерить нечем: у машин Hyper-V второго поколения нет ни PIT, ни HPET,
+        // а PM timer прошивка объявлять не обязана.
+        let (hz, source) = reported_tsc_hz().or_else(hyperv_tsc_hz).expect(
+            "no timer to calibrate the TSC: PIT does not count, no ACPI PM timer or HPET, and the hypervisor does not tell the frequency",
+        );
+        US_PER_TICK_FP32.store(((1_000_000u128 << 32) / u128::from(hz)) as u64, Ordering::Relaxed);
+        TSC_HZ.store(hz, Ordering::Relaxed);
+        log!("time", "TSC {}.{:03} MHz from {source}, no timer to check it", hz / 1_000_000, hz / 1_000 % 1_000);
+        return;
     };
     let max_read_cycles = samples.iter().map(|s| s.max_read_cycles).max().unwrap_or(0);
     let max_edge_cycles = samples
@@ -216,6 +228,24 @@ fn reported_tsc_hz() -> Option<(u64, &'static str)> {
         }
     }
     None
+}
+
+/// Частота TSC из регистра Hyper-V (TLFS, `HV_X64_MSR_TSC_FREQUENCY`), если он
+/// объявлен: другой гипервизор на чтение ответил бы #GP.
+fn hyperv_tsc_hz() -> Option<(u64, &'static str)> {
+    const TSC_FREQUENCY: u32 = 0x4000_0022;
+    hypervisor_vendor().filter(|v| v == b"Microsoft Hv")?;
+    if cpuid(0x4000_0000).eax < 0x4000_0003 {
+        return None;
+    }
+    let features = cpuid(0x4000_0003);
+    if features.eax & (1 << 11) == 0 || features.edx & (1 << 8) == 0 {
+        return None;
+    }
+    let hz = crate::smp::rdmsr(TSC_FREQUENCY);
+    (100_000_000..=10_000_000_000)
+        .contains(&hz)
+        .then_some((hz, "Hyper-V TSC frequency register"))
 }
 
 /// Establish a BSP-only clock for the early PCI diagnostic, before LAPIC/SMP init.

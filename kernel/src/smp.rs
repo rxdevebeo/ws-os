@@ -360,8 +360,9 @@ const MSR_SFMASK: u32 = 0xC000_0084;
 const MSR_PAT: u32 = 0x277;
 const CR4_OSXSAVE: u64 = 1 << 18;
 
-fn rdmsr(n: u32) -> u64 {
-    // SAFETY: только архитектурные MSR, которые есть на любом x86-64.
+pub(crate) fn rdmsr(n: u32) -> u64 {
+    // SAFETY: только архитектурные MSR, которые есть на любом x86-64, и
+    // объявленные гипервизором (`time.rs`).
     unsafe { Msr::new(n).read() }
 }
 
