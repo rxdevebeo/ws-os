@@ -298,6 +298,29 @@
     "type": "object",
     "properties": {
       "schema": {"const": 1},
+      "uptime_us": {"$ref": "#/$defs/count"},
+      "cpus": {"$ref": "#/$defs/count"},
+      "memory": {
+        "type": "object",
+        "properties": {
+          "total_kib": {"$ref": "#/$defs/count"},
+          "free_kib": {"$ref": "#/$defs/count"}
+        },
+        "required": ["total_kib", "free_kib"]
+      },
+      "cpu": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {"$ref": "#/$defs/text"},
+            "used_us": {"$ref": "#/$defs/count"},
+            "throttled_us": {"$ref": "#/$defs/count"},
+            "limit_percent": {"$ref": "#/$defs/count"}
+          },
+          "required": ["name", "used_us", "throttled_us", "limit_percent"]
+        }
+      },
       "programs": {"$ref": "#/$defs/programs"},
       "processes": {
         "type": "array",
@@ -325,12 +348,22 @@
         }
       }
     },
-    "required": ["schema", "programs", "processes"]
+    "required": ["schema", "uptime_us", "cpus", "memory", "cpu", "programs", "processes"]
   },
   "metrics": {
     "type": "object",
     "properties": {"schema": {"const": 1}, "metrics": {"type": "object", "additionalProperties": {"type": "number"}}},
     "required": ["schema", "metrics"]
+  },
+  "watch": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "status": {"$ref": "#/status"},
+      "ps": {"$ref": "#/ps"},
+      "metrics": {"$ref": "#/metrics"}
+    },
+    "required": ["schema", "status", "ps", "metrics"]
   },
   "rules": {
     "type": "object",

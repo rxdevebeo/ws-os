@@ -38,6 +38,7 @@ mod openssh;
 mod qmp;
 mod report;
 mod tested;
+mod top;
 #[cfg(windows)]
 mod windows;
 
@@ -149,6 +150,10 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       only the changes of rights: + wider, - narrower, ~ other
   wsos status HOST [--json]            slots, what runs, programs; --json: summary for
                                        scripts (health, problems with codes)
+  wsos top HOST [--interval 2] [--once]  live screen: CPU and memory of each program
+      and its closest limit, requests, errors, latency, forbidden actions,
+      problems. Only looks; a key with the group status is enough. --once: one
+      frame and exit; not into a terminal: frames one after another
   wsos logs HOST [N|-f]                kernel and program log (default -f)
   wsos rollback HOST [--no-reboot]     previous release (or cancel the trial)
   wsos confirm HOST                    confirm a trial release
@@ -356,6 +361,16 @@ fn run(args: &[String]) -> Result<(), Failure> {
         "status" => {
             let a = Args::parse_with(rest, &[], &["json"])?;
             Ok(console::status(a.one("HOST")?, a.on("json"))?)
+        }
+        "top" => {
+            let a = Args::parse_with(rest, &["interval"], &["once"])?;
+            let seconds = match a.flag("interval").map(str::parse) {
+                None => 2,
+                Some(Ok(n @ 1..=60)) => n,
+                Some(_) => return Err(usage("--interval: expected 1 to 60 seconds")),
+            };
+            let once = a.on("once");
+            Ok(top::top(a.one("HOST")?, &top::Options { seconds, once })?)
         }
         "logs" => {
             let a = Args::parse(rest, &[])?;

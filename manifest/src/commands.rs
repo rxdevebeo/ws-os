@@ -282,6 +282,7 @@ commands! {
     Status "status" "" Status Read Nothing Agent Own;
     Ps "ps" "" Status Read Nothing Agent Own;
     Metrics "metrics" "" Status Read Nothing Agent Own;
+    Watch "watch" "[SECONDS] --json" Status Read Nothing Agent Own;
     Boot "boot" "" Status Read Nothing Agent Text;
     Time "time" "" Status Read Nothing Agent Text;
 

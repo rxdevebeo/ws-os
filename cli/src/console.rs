@@ -191,6 +191,18 @@ impl Console {
             .ok_or_else(|| format!("{}: {status}", args.join(" ")))
     }
 
+    /// Команда, вывод которой читает вызвавший по мере появления. Ввод открыт,
+    /// пока жив `Child`: по его концу `watch` на сервере заканчивается, даже
+    /// если этот процесс убит.
+    pub fn stream(&self, args: &[&str]) -> Result<std::process::Child, String> {
+        self.command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(spawn_error)
+    }
+
     /// Команда с вводом из терминала (`log -f`: прервать — Ctrl+C).
     pub fn interactive(&self, args: &[&str]) -> Result<(), String> {
         let status = self.command(args).status().map_err(spawn_error)?;
@@ -286,10 +298,7 @@ impl Console {
         match self.feed(&args, input) {
             Ok(text) => Value::parse(&text).map_err(Refusal::from),
             Err(text) => Err(match Value::parse(&text) {
-                Ok(v) => Refusal {
-                    code: v.get("error").get("code").str().map(String::from),
-                    text: v.get("error").get("text").str().unwrap_or(&text).into(),
-                },
+                Ok(v) => Refusal::answer(&v, &text),
                 Err(_) => Refusal::from(text),
             }),
         }
@@ -389,6 +398,15 @@ pub struct Refusal {
 impl Refusal {
     pub fn is(&self, code: &str) -> bool {
         self.code.as_deref() == Some(code)
+    }
+
+    /// Отказ из ответа `v`; `text` — ответ целиком, если слов в нём нет.
+    pub fn answer(v: &Value, text: &str) -> Refusal {
+        let error = v.get("error");
+        Refusal {
+            code: error.get("code").str().map(String::from),
+            text: error.get("text").str().unwrap_or(text).into(),
+        }
     }
 }
 

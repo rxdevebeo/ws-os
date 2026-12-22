@@ -35,6 +35,8 @@ commands:
                a program; exit codes: 1 failed, 2 bad command, 3 no rights, 4 something
                else comes first, 5 busy, try again
   metrics      counters, the same as GET /metrics
+  watch [SECONDS] --json  status, ps and metrics together, a line every 1 to 60 s (2),
+               until Ctrl-C or the end of input (< /dev/null: one line); for a person: wsos top HOST on your computer
   volume status|scrub|replace  NVMe mirror status, verify and repair, or rebuild the configured peer
   volume accept  go on with the only mirror member present; commits only the missing one has are lost
   volume grow    take the new space after the disk was enlarged at the provider (a reboot does it too)
@@ -575,7 +577,7 @@ async fn run(out: &mut Out<'_, '_>, command: &str) -> Result<u32, ()> {
             {
                 crate::status::acted();
             }
-            let stream = call.command.id == Id::Log;
+            let stream = matches!(call.command.id, Id::Log | Id::Watch);
             let outcome = call.json && call.command.answer == commands::Answer::Outcome;
             match execute(out, &call).await {
                 Ok(text) if outcome => Ok(commands::done_json(&text)),
@@ -882,6 +884,17 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             text = files(out, call).await?;
         }
         Id::LogWarnings => text = serial::warnings(),
+        Id::Watch => {
+            let seconds = match args[..] {
+                [] => WATCH_S,
+                [n] => n.parse().map_err(|_| misuse())?,
+                _ => return Err(misuse()),
+            };
+            if !call.json || !(1..=WATCH_MAX_S).contains(&seconds) {
+                return Err(misuse());
+            }
+            watch(out, seconds * 1000).await.map_err(|()| Stop::Gone)?;
+        }
         Id::Log => {
             let log_args = LogArgs::parse(command).ok_or_else(misuse)?;
             let end = serial::end();
@@ -1460,8 +1473,61 @@ fn metrics_json(text: &str) -> String {
     j.end()
 }
 
+/// Период `watch`, с: по умолчанию и наибольший.
+const WATCH_S: u64 = 2;
+const WATCH_MAX_S: u64 = 60;
+
+/// `watch`: ответы `status`, `ps` и `metrics` одной строкой раз в `period_ms`.
+/// Один вход и одна запись журнала на всё наблюдение: опрос отдельными
+/// командами вытеснял бы из журнала чужие записи. Конец ввода — конец потока:
+/// `ssh`, чей хозяин умер, иначе держал бы сеанс сутки.
+async fn watch(out: &mut Out<'_, '_>, period_ms: u64) -> Result<(), ()> {
+    loop {
+        let status = crate::status::json();
+        crate::user::yield_now().await;
+        let ps = ps_json();
+        crate::user::yield_now().await;
+        let mut metrics = String::new();
+        wsos_web::Metrics::render(&crate::metrics::KernelMetrics, &mut metrics);
+        let metrics = metrics_json(&metrics);
+        let line = alloc::format!(
+            "{{\"schema\":{},\"status\":{},\"ps\":{},\"metrics\":{}}}\n",
+            wsos_manifest::json::SCHEMA,
+            status.trim_end(),
+            ps.trim_end(),
+            metrics.trim_end()
+        );
+        out.text(&line).await?;
+        let next = time::uptime_us() + period_ms * 1000;
+        loop {
+            let left = next.saturating_sub(time::uptime_us()) / 1000;
+            if left == 0 {
+                break;
+            }
+            let mut input = [0u8; 16];
+            match select(out.read(&mut input), sleep_ms(left)).await {
+                Either::First(Ok(0)) => return Ok(()),
+                Either::First(Err(())) => return Err(()),
+                Either::First(Ok(n)) if input[..n].contains(&0x03) => {
+                    return out.text("^C\n").await;
+                }
+                Either::First(Ok(_)) | Either::Second(()) => {}
+            }
+        }
+    }
+}
+
 fn ps_json() -> String {
     let mut j = wsos_manifest::json::Json::answer();
+    // Время — для долей: `used_us` и `throttled_us` растут с загрузки.
+    j.key("uptime_us").num(time::uptime_us());
+    j.key("cpus").num(crate::smp::count());
+    let (total, free) = crate::memory::usage();
+    j.key("memory").obj(|j| {
+        j.key("total_kib").num(total / 1024);
+        j.key("free_kib").num(free / 1024);
+    });
+    crate::user::cpu::json(&mut j);
     crate::status::programs_json(&mut j);
     j.key("processes").arr(|j| {
         crate::user::each_process(|p| {

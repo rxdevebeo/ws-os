@@ -415,6 +415,25 @@ pub fn pressure_render(out: &mut String) {
     pressure::render(&all, out);
 }
 
+/// Счета для `ps --json`: время нарастающим итогом, долю за промежуток
+/// считает читающий.
+pub fn json(j: &mut wsos_manifest::json::Json) {
+    let all: Vec<Arc<CpuBudget>> = BUDGETS.lock().clone();
+    j.key("cpu").arr(|j| {
+        for b in all {
+            j.obj(|j| {
+                j.key("name").str(&b.name);
+                j.key("used_us").num(b.used_us.load(Ordering::Relaxed));
+                j.key("throttled_us")
+                    .num(b.throttled_us.load(Ordering::Relaxed));
+                // 0 — предела нет.
+                j.key("limit_percent")
+                    .num(b.quota_us.load(Ordering::Relaxed) * 100 / PERIOD_US);
+            });
+        }
+    });
+}
+
 /// Строки консоли: имя, квота (% ядра), всего, ожидание пополнения.
 pub fn report(out: &mut String) {
     use core::fmt::Write;

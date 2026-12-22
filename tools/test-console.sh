@@ -106,10 +106,26 @@ json metrics metrics
 [[ $(field 'v["metrics"]["ssh_logins"] > 0') == True ]] || fail "metrics: $out"
 json ps ps
 [[ $(field '[p["name"] for p in v["processes"] if p["budgets"]]') == "['app']" ]] || fail "ps: $out"
+[[ $(field '[c["used_us"] > 0 and c["limit_percent"] > 0 for c in v["cpu"] if c["name"] == "app"]') == "[True]" ]] || fail "ps: процессор app: $out"
+[[ $(field 'v["memory"]["total_kib"] > v["memory"]["free_kib"] > 0 and v["cpus"] >= 1') == True ]] || fail "ps: память: $out"
 json keys keys
 [[ $(field 'v["keys"][0]["session"]') == True ]] || fail "keys: $out"
 out=$(console log 20 --json </dev/null) || fail "log: $out"
 python3 -I -c 'import json, sys; [json.loads(l) for l in sys.stdin]' <<<"$out" || fail "log --json: $out"
+# Поток: каждая строка — по схеме, время идёт; конец ввода его заканчивает.
+json watch watch
+[[ $(wc -l <<<"$out") == 1 ]] || fail "watch без ввода: не одна строка"
+sleep 4 | timeout 20 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$keys/client" wsos@127.0.0.1 \
+    "watch 1 --json" >"$work/watch" || fail "watch не закончился со вводом: $(cut -c1-300 "$work/watch")"
+(($(wc -l <"$work/watch") >= 2)) || fail "watch: одна строка за 4 с: $(cut -c1-300 "$work/watch")"
+while IFS= read -r out; do
+    python3 -I tools/console-schema.py watch <<<"$out" || fail "watch: $out"
+done <"$work/watch"
+python3 -I -c '
+import json, sys
+t = [json.loads(l)["ps"]["uptime_us"] for l in sys.stdin]
+sys.exit(not all(0.5e6 < b - a < 10e6 for a, b in zip(t, t[1:])))' <"$work/watch" || fail "watch: период не 1 с"
 json ok locks reset
 out=$(console env set --json app "GREETING=two  spaces" </dev/null) || fail "env set: $out"
 python3 -I tools/console-schema.py ok <<<"$out" || fail "env set: $out"
@@ -130,6 +146,8 @@ echo "ok   version и status называют коммит сборки ($want) 
 refused unknown-command 2 commands frobnicate
 refused usage 2 help secret set app
 refused usage 2 help keys all
+refused usage 2 help watch 0
+refused usage 2 help watch 61
 # Без `--json` команда верна: сверяется только ответ JSON.
 rc=0
 out=$(console version --json </dev/null) || rc=$?
@@ -159,7 +177,7 @@ echo "ok   отказы: код причины, следующая команд�
 console key add "role=deploy expires=never $(cat "$keys/ci.pub")" </dev/null >/dev/null || fail "key add"
 json commands commands
 field '"\n".join(c["command"] for c in v["commands"])' >"$work/all"
-field '"\n".join(c["command"] for c in v["commands"] if c["effect"] == "read" and c["command"] not in ("log", "plan", "capture", "profile", "exit", "quit") and not any(w[0].isupper() for w in c["args"].split() if w.isalpha()))' >"$work/read"
+field '"\n".join(c["command"] for c in v["commands"] if c["effect"] == "read" and c["command"] not in ("log", "watch", "plan", "capture", "profile", "exit", "quit") and not any(w[0].isupper() for w in c["args"].split() if w.isalpha()))' >"$work/read"
 key=ci
 json commands commands
 [[ $(field 'v["role"]') == deploy ]] || fail "commands: $out"

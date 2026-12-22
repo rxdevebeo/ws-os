@@ -294,3 +294,38 @@ impl Job {
         Ok(child)
     }
 }
+
+/// Терминал для `wsos top`.
+pub mod terminal {
+    use std::mem::zeroed;
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
+        GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+
+    /// Включает знаки управления; `false` — консоль их не понимает.
+    pub fn prepare() -> bool {
+        let mut mode = 0;
+        // SAFETY: дескриптор вывода этого процесса; `mode` жива на время вызова.
+        unsafe {
+            let out = GetStdHandle(STD_OUTPUT_HANDLE);
+            GetConsoleMode(out, &mut mode) != 0
+                && SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+        }
+    }
+
+    /// Столбцов и строк видимого окна.
+    pub fn size() -> Option<(usize, usize)> {
+        // SAFETY: структура из чисел, нули для неё верны; вызов её заполняет.
+        let info = unsafe {
+            let mut info: CONSOLE_SCREEN_BUFFER_INFO = zeroed();
+            if GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) == 0 {
+                return None;
+            }
+            info
+        };
+        let w = info.srWindow;
+        let side = |from: i16, to: i16| usize::try_from(i32::from(to) - i32::from(from) + 1).ok();
+        Some((side(w.Left, w.Right)?, side(w.Top, w.Bottom)?))
+    }
+}

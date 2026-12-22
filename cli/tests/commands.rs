@@ -491,6 +491,11 @@ fn help_version_and_invalid_command_lines() {
             "dev report: unexpected arguments",
         ),
         (&["status"][..], "missing HOST"),
+        (&["top"][..], "missing HOST"),
+        (
+            &["top", "HOST", "--interval", "0"][..],
+            "--interval: expected 1 to 60 seconds",
+        ),
         (&["logs"][..], "logs HOST [N|-f]"),
         (&["rollback", "--no-reboot"][..], "missing HOST"),
         (&["confirm", "first", "second"][..], "unexpected arguments"),
@@ -856,6 +861,9 @@ case "$*" in
   budgets) printf 'app memory_mib 120 512\n' ;;
   'metrics --json') echo '{"schema":1,"metrics":{"vol_used_blocks":50,"vol_blocks":1000}}' ;;
   uptime) ;;
+  'watch 1 --json') for t in 1 2; do printf '{"schema":1,"status":{"boot_id":"b","health":"ok"},"ps":{"uptime_us":%s000000,"cpus":2,"cpu":[{"name":"app","used_us":%s000000,"throttled_us":0,"limit_percent":0}]},"metrics":{"metrics":{}}}\n' $t $t; done ;;
+  'watch 7 --json') echo '{"schema":1,"ok":false,"error":{"code":"denied","text":"not for this key"}}'; exit 3 ;;
+  'watch 8 --json') echo 'Permission denied (publickey).' >&2; exit 255 ;;
   'status --json') echo '{"schema":1}' ;;
   release | ps | 'log 20' | 'release rollback' | 'release confirm') echo "$*" ;;
   *) exit 2 ;;
@@ -895,6 +903,16 @@ esac
     // Ключ без значения: ни перед адресом, ни после он ничего не съедает.
     assert_eq!(ok(&["status", "fixture", "--json"]), "{\"schema\":1}\n");
     assert_eq!(ok(&["status", "--json", "fixture"]), "{\"schema\":1}\n");
+    // Один кадр — по двум строкам потока: 1,0 с работы за секунду.
+    let frame = ok(&["top", "fixture", "--once", "--interval", "1"]);
+    assert!(frame.contains("programs 100% of 200%"), "{frame}");
+    assert!(!frame.contains('\u{1b}'), "{frame:?}");
+    for (interval, why) in [("7", "not for this key"), ("8", "Permission denied")] {
+        let out = invoke(&["top", "fixture", "--interval", interval]);
+        assert_eq!(out.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(why), "{error}");
+    }
     assert_eq!(ok(&["logs", "fixture", "20"]), "log 20\n");
     assert_eq!(
         ok(&["rollback", "fixture", "--no-reboot"]),

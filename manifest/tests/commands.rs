@@ -101,6 +101,7 @@ fn roles_over_the_whole_table() {
             "status",
             "ps",
             "metrics",
+            "watch",
             "boot",
             "time",
             "log",

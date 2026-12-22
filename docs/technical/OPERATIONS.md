@@ -13,6 +13,7 @@ file: a command that does not exist cannot get in here.
 | --- | --- |
 | Is everything all right | `tools/wsos status HOST` |
 | The same for a script | `tools/wsos status HOST --json` |
+| What loads the machine right now, what is close to its limit | `tools/wsos top HOST` |
 | Live logs | `tools/wsos logs HOST` |
 | Program errors in the last hour | `ssh HOST log --program app --since 1h --grep error` |
 | Kernel warnings | `ssh HOST log warnings` |

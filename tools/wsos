@@ -10,7 +10,7 @@
 #                                             пределом расходов (tools/cloud-smoke.sh)
 #   tools/wsos deploy HOST --manifest M.toml [--app DIR] [--site FAT.img]
 #                     [--base DIR] [--no-reboot | --live [--exclusive]] [--check URL]
-#   tools/wsos status|logs|rollback|confirm|backup|restore HOST ...
+#   tools/wsos status|top|logs|rollback|confirm|backup|restore HOST ...
 #
 # Здесь остаётся одно: dev и deploy без --base собирают базу по умолчанию —
 # Bun или Node.js с библиотеками (tools/runtime-rootfs.sh) и терминатор TLS, если манифест его

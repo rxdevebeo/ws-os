@@ -14,7 +14,7 @@ key may do.
 
 | Area | Commands |
 | --- | --- |
-| State | `status` (health, release, programs, problems), `metrics`, `ps`, `budgets` (peaks since boot), `syscalls`, `params`, `forecast`, `history`, `signals`, `uptime`, `version`, `time` |
+| State | `status` (health, release, programs, problems), `metrics`, `ps`, `watch [SECONDS] --json` (all three as a stream; the screen for a person is `wsos top HOST`), `budgets` (peaks since boot), `syscalls`, `params`, `forecast`, `history`, `signals`, `uptime`, `version`, `time` |
 | Log | `log [N]` (with `--json` or `--logfmt`; earlier boots too if there is a volume), `log -f` (new lines, Ctrl-C to stop), `log [--program NAME] [--since 10m] [--grep TEXT]` (`--grep` goes last; `N` counts matching lines), `log warnings` (the last 32 of this boot), `journal` |
 | Attacks | `breaches` (forbidden actions of programs and the requests they were serving), `scanners` (who knocks on closed ports, a daily count), `bans`, `ban`, `unban`, `quarantine`, `quarantine NAME`, `quarantine lift NAME [--same-release]`, `noexec NAME` (the program no longer runs files it wrote; lifted by a release or `rules reset`) |
 | Network | `net`, `resolve NAME` (answers of all DNS servers), `connect PROGRAM HOST:PORT` and `probe PROGRAM http://…` (by the program's `outbound` rules), `capture` (frames as pcap) |
@@ -72,6 +72,7 @@ word. The schema is [console.schema.json](console.schema.json), the test is
 | `status --json` | Server summary: health, release and trial, programs, problems with codes |
 | `commands --json` | Commands open to this key and the effects of each |
 | `release --json`, `ps --json`, `metrics --json`, `rules --json`, `keys --json` | The same as the text |
+| `watch [SECONDS] --json` | `status`, `ps` and `metrics` together, one line every 1 to 60 s (2) until the input ends; with `< /dev/null` one line |
 | `proposals --json` | Proposals: command, effects, confirmation code, outcome |
 | `plan --json` | Task plan: steps, checks, where it stopped |
 | `state diff --json` | Differences from a state file |
@@ -86,6 +87,22 @@ value, and such a command is refused.
 
 `schema` is the format number. Fields are only added, so skip unknown ones. If a
 field is removed or changes its meaning, the number changes.
+
+### Processor and memory in `ps --json`
+
+- `cpu[]` has one account per program: all its instances, threads and restarts
+  together. `used_us` is processor time and `throttled_us` the time its threads
+  waited for the quota, both since boot. The load is the difference of two
+  answers divided by the difference of their `uptime_us`; 1.0 is one processor.
+  `limit_percent` is the quota in percent of one processor, 0 means no limit.
+- `memory` is the memory of the machine for programs; `cpus` is the number of
+  processors.
+- `processes[].budgets[]` has `used` and `limit` (0: no limit) in the units of
+  the kernel: `memory_mib` in pages of 4 KiB, `kernel_heap_kib`, `tmp_mib` and
+  `data_mib` in bytes, the others are counts.
+
+To follow these numbers use `watch`, not a loop of commands: it is one login and
+one record in the signed journal however long it runs.
 
 ### The `status --json` summary
 
