@@ -44,7 +44,11 @@ pub fn open_virtio(
 
     root.set_command(
         df,
-        Command::IO_SPACE | Command::MEMORY_SPACE | Command::BUS_MASTER,
+        // Очереди опрашиваются: линия INTx не нужна.
+        Command::IO_SPACE
+            | Command::MEMORY_SPACE
+            | Command::BUS_MASTER
+            | Command::INTERRUPT_DISABLE,
     );
     let transport = PciTransport::new::<KernelHal, _>(&mut root, df).map_err(|err| {
         log!("net", "virtio 1.0 PCI transport unavailable: {err:?}");

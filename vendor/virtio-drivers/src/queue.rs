@@ -66,6 +66,8 @@ pub struct VirtQueue<H: Hal, const SIZE: usize> {
     last_used_idx: u16,
     /// Whether the `VIRTIO_F_EVENT_IDX` feature has been negotiated.
     event_idx: bool,
+    /// WSOS: whether the device should interrupt about used buffers, see `set_dev_notify`.
+    dev_notify: bool,
     #[cfg(feature = "alloc")]
     indirect: bool,
     #[cfg(feature = "alloc")]
@@ -144,6 +146,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             checked_idx: 0,
             last_used_idx: 0,
             event_idx,
+            dev_notify: true,
             #[cfg(feature = "alloc")]
             indirect,
             #[cfg(feature = "alloc")]
@@ -199,6 +202,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         self.avail_idx = 0;
         self.checked_idx = 0;
         self.last_used_idx = 0;
+        self.set_dev_notify(self.dev_notify);
         transport.queue_set(
             self.queue_idx,
             SIZE as u32,
@@ -396,9 +400,27 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     /// Advise the device whether used buffer notifications are needed.
     ///
     /// See Virtio v1.1 2.6.7 Used Buffer Notification Suppression
+    ///
+    /// WSOS: with `event_idx` the flag means nothing, and the original left interrupts on. Here
+    /// `used_event` stays behind the used index, so that the device passes it once in 65536
+    /// buffers.
     pub fn set_dev_notify(&mut self, enable: bool) {
+        self.dev_notify = enable;
         let avail_ring_flags = if enable { 0x0000 } else { 0x0001 };
-        if !self.event_idx {
+        if self.event_idx {
+            let used_event = if enable {
+                self.last_used_idx
+            } else {
+                self.last_used_idx.wrapping_sub(1)
+            };
+            // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable, readable
+            // instance of `AvailRing`.
+            unsafe {
+                (*self.avail.as_ptr())
+                    .used_event
+                    .store(used_event, Ordering::Release)
+            }
+        } else {
             // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable, readable
             // instance of `AvailRing`.
             unsafe {
@@ -622,7 +644,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         }
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
 
-        if self.event_idx {
+        if self.event_idx && self.dev_notify {
             // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable,
             // readable instance of `AvailRing`.
             unsafe {
@@ -1155,6 +1177,38 @@ mod tests {
         unsafe { (*queue.used.as_ptr()).ring[0].id = u32::from(token) };
         assert_eq!(queue.peek_used(), Some(token));
         unsafe { queue.pop_used(token, &[&[42]], &mut []) }.unwrap();
+    }
+
+    /// WSOS: a driver that polls gets no interrupts with `event_idx` either.
+    #[test]
+    fn event_idx_without_interrupts() {
+        let mut header = VirtIOHeader::make_fake_header(MODERN_VERSION, 1, 0, 0, 4);
+        let mut transport = MmioTransport::new_from_unique(
+            UniqueMmioPointer::from(&mut header),
+            UniqueMmioPointer::from([].as_mut_slice()),
+        )
+        .unwrap();
+        let mut queue = VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, true).unwrap();
+        // Uses one buffer; returns whether the device would interrupt (virtio 1.2, 2.7.7.2).
+        let mut used = 0u16;
+        let mut step = |queue: &mut VirtQueue<FakeHal, 4>| {
+            let token = unsafe { queue.add(&[&[42]], &mut []) }.unwrap();
+            let old = used;
+            used = used.wrapping_add(1);
+            // SAFETY: the rings are valid and nothing else accesses them.
+            let event = unsafe {
+                (*queue.used.as_ptr()).ring[usize::from(old) % 4].id = u32::from(token);
+                (*queue.used.as_ptr()).idx.store(used, Ordering::Release);
+                (*queue.avail.as_ptr()).used_event.load(Ordering::Acquire)
+            };
+            unsafe { queue.pop_used(token, &[&[42]], &mut []) }.unwrap();
+            used.wrapping_sub(event).wrapping_sub(1) < used.wrapping_sub(old)
+        };
+        assert!((0..10).all(|_| step(&mut queue)));
+        queue.set_dev_notify(false);
+        assert_eq!((0..60000).filter(|_| step(&mut queue)).count(), 0);
+        queue.set_dev_notify(true);
+        assert!((0..10).all(|_| step(&mut queue)));
     }
 
     #[test]
