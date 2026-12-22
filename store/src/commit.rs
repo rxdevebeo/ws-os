@@ -530,6 +530,7 @@ impl Store {
 
     /// Суперблок на носителе: состояние плана зафиксировано.
     pub fn apply(&mut self, next: Pending) {
+        self.fresh = false;
         for b in self.cooling.drain(..).chain(self.held.drain(..)) {
             self.busy.clear(b);
         }

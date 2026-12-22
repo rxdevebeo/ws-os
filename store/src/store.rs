@@ -195,6 +195,9 @@ pub struct Store {
     pub(crate) attempted: u64,
     pub(crate) slot: usize,
     rolled_back: bool,
+    /// После монтирования ещё не было фиксации: блоки прежнего состояния
+    /// числятся свободными.
+    pub(crate) fresh: bool,
     pub(crate) nodes: Nodes,
     pub(crate) table: Table,
     pub(crate) names: Table,
@@ -288,6 +291,7 @@ impl Store {
             attempted: 0,
             slot: 1,
             rolled_back: false,
+            fresh: false,
             nodes: Nodes::new(guard, 0),
             table: Table::new(TABLE),
             names: Table::new(NAMES),
@@ -523,6 +527,7 @@ impl Store {
         }
         let mut st = Store::empty(guard, s.blocks)?;
         (st.generation, st.attempted, st.slot) = (s.generation, s.generation, slot);
+        st.fresh = true;
         st.head = s.head;
         st.mirror = s.half();
         st.role = s.role;
@@ -687,6 +692,12 @@ impl Store {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// После монтирования ещё не было фиксации: какие блоки держит прежнее
+    /// состояние, неизвестно, и [`Store::trim_begin`] откажет.
+    pub fn fresh(&self) -> bool {
+        self.fresh
     }
 
     /// Новейшее состояние оказалось испорчено, смонтировано прежнее:
@@ -1536,8 +1547,12 @@ impl Store {
 
     /// Начинает сообщать диску о свободных блоках (TRIM): сначала те, о
     /// которых он ещё не знает; после монтирования — все. Блоков прежнего
-    /// состояния среди них нет: они освобождаются через фиксацию.
+    /// состояния среди них нет: они освобождаются через фиксацию. До первой
+    /// фиксации после монтирования ([`Store::fresh`]) — [`Error::Busy`].
     pub fn trim_begin(&mut self) -> Result<(), Error> {
+        if self.fresh {
+            return Err(Error::Busy);
+        }
         match &mut self.told {
             Some((_, from)) => *from = 0,
             None => self.told = Some((Bitmap::new(self.blocks)?, 0)),

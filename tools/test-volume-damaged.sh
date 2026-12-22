@@ -3,6 +3,8 @@
 #   - испорчен блок одного файла: том монтируется, этот файл отвечает EIO,
 #     остальные читаются, причина — в логе, `status` и метрике; выгрузка его
 #     пропускает и доходит до конца; записанный заново файл снова цел;
+#   - испорченные файл и ссылка не мешают смотреть снимок и вернуться к нему:
+#     они остаются как есть, остальное возвращается;
 #   - служебный файл, подписанный другим `vault/key`, не принимается:
 #     добавленный в него ключ входа не действует;
 #   - испорчены все суперблоки, рядом пустой диск: ядро его не размечает, а
@@ -100,6 +102,10 @@ bad=BAD-$(printf 'x%.0s' {1..80})
 boot first "$ready"
 [[ $(get "/file?name=good.txt&data=good-v1") == ok ]] || fail "good.txt"
 [[ $(get "/file?name=bad.txt&data=$bad") == ok ]] || fail "bad.txt"
+target=LINK-$(printf 'y%.0s' {1..80})
+[[ $(get "/symlink?from=$target&to=/data/link") == ok ]] || fail "symlink"
+console client volume snapshot base </dev/null >/dev/null || fail "volume snapshot"
+[[ $(get "/file?name=good.txt&data=good-v2") == ok ]] || fail "good.txt v2"
 console client key add "$(cat "$keys/second.pub")" </dev/null >/dev/null || fail "key add"
 console second version </dev/null >/dev/null || fail "добавленный ключ не действует"
 stop
@@ -113,9 +119,10 @@ stop
 echo "ok   служебный файл с чужой подписью не принят, ключ из него не действует"
 
 spoil "$bad" || fail "порча bad.txt"
+spoil "$target" || fail "порча ссылки"
 boot damaged "$ready"
 grep -aq "ERROR: file .*bad.txt: .*answers EIO" "$log" || fail "нет строки об испорченном файле: $(grep -a 'volume:' "$log" | head -5)"
-[[ $(get "/read?name=good.txt") == good-v1 ]] || fail "good.txt не читается"
+[[ $(get "/read?name=good.txt") == good-v2 ]] || fail "good.txt не читается"
 out=$(get "/read?name=bad.txt")
 [[ $out == *EIO* ]] || fail "bad.txt вместо EIO: $out"
 console second version </dev/null >/dev/null || fail "подписанный файл ключей не принят своим ядром"
@@ -126,9 +133,19 @@ console client volume export </dev/null >"$work/export.tar" || fail "volume expo
 list=$(tar -tf "$work/export.tar") || fail "архив не читается"
 grep -q "good.txt" <<<"$list" || fail "в архиве нет good.txt: $list"
 grep -q "bad.txt" <<<"$list" && fail "в архиве испорченный файл"
+list=$(console client volume ls .apps/app base </dev/null) || fail "снимок с испорченной ссылкой не открыть: $list"
+grep -q "good.txt" <<<"$list" || fail "volume ls снимка: $list"
+echo "ok   испорченный файл отвечает EIO, остальной том работает, выгрузка полная без него"
+out=$(console client volume restore base </dev/null) || fail "volume restore: $out"
+grep -aq "WARNING: .*bad.txt is damaged on the disk, in the snapshot too" "$log" || fail "нет строки о пропущенном файле: $out"
+stop
+
+boot restored "$ready"
+[[ $(get "/read?name=good.txt") == good-v1 ]] || fail "good.txt не вернулся к снимку: $(get "/read?name=good.txt")"
+[[ $(get "/read?name=bad.txt") == *EIO* ]] || fail "bad.txt после возврата к снимку: $(get "/read?name=bad.txt")"
+echo "ok   возврат к снимку: целое возвращено, испорченное — как было"
 [[ $(get "/file?name=bad.txt&data=bad-v2") == ok ]] || fail "bad.txt не записать заново"
 stop
-echo "ok   испорченный файл отвечает EIO, остальной том работает, выгрузка полная без него"
 
 boot again "$ready"
 grep -aq "answers EIO" "$log" && fail "файл всё ещё испорчен"

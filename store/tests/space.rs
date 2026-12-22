@@ -123,7 +123,40 @@ fn trim_is_incremental() {
     assert_eq!(all(&mut s), 3000);
     s.commit(&mut d, true).unwrap();
     let mut s = mount(&mut d);
+    s.commit(&mut d, true).unwrap();
     assert_eq!(all(&mut s), s.free());
+}
+
+/// Сразу после монтирования диску не отдают блоки прежнего состояния: если
+/// новейшее окажется испорчено, том вернётся к нему.
+#[test]
+fn trim_after_a_mount_keeps_the_previous_state() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
+    s.set_len(&mut d, f, 50 * BLOCK as u64).unwrap();
+    for round in 0..3u64 {
+        for p in 0..50 {
+            s.write_page(&mut d, f, p, &page(round * 100 + u64::from(p), BLOCK)).unwrap();
+        }
+        s.commit(&mut d, true).unwrap();
+    }
+    let mut s = mount(&mut d);
+    assert!(s.fresh());
+    assert!(matches!(s.trim_begin(), Err(Error::Busy)));
+    assert!(s.trim_next(1000, 1 << 20).unwrap().is_empty());
+    s.commit(&mut d, true).unwrap();
+    s.trim_begin().unwrap();
+    let part = s.trim_next(1000, 1 << 20).unwrap();
+    assert!(!part.is_empty());
+    discard(&mut d, &part);
+    s.trim_done(&part, true);
+    for b in s.superblock().1 {
+        d.data.get_mut(&b).unwrap()[40] ^= 1;
+    }
+    let mut m = mount(&mut d);
+    assert_eq!(m.generation() + 1, s.generation());
+    m.verify(&mut d).unwrap();
 }
 
 /// Имена меняются местами одной фиксацией, содержимое остаётся у своего

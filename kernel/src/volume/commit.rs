@@ -94,7 +94,7 @@ pub(super) async fn tidy(st: &mut State, idle: bool) -> Result<(), Error> {
         true => s.rewritten().max(s.retained()),
         false => 0,
     };
-    if st.torn || st.disks.held() || s.deleted().max(more) < TIDY {
+    if st.torn || st.half || st.disks.held() || s.deleted().max(more) < TIDY {
         return Ok(());
     }
     write(st, Vec::new(), true).await
@@ -111,6 +111,7 @@ async fn commit_as(st: &mut State, kernel_only: bool) -> Result<bool, Error> {
     let mut capture = names::gather(st, kernel_only)?;
     if !names::differs(st, &capture) && !st.store.dirty() {
         capture.saved = true;
+        st.half = false; // незафиксированного в хранилище нет
         return Ok(false);
     }
     if st.disks.held() {
@@ -119,6 +120,7 @@ async fn commit_as(st: &mut State, kernel_only: bool) -> Result<bool, Error> {
     room(st, &capture, kernel_only).await?;
     // Отсюда часть изменений уже в хранилище: без остальных их не записать.
     st.torn |= !kernel_only;
+    st.half = true;
     let r = carry(st, &capture).await;
     // Список изменений разошёлся с хранилищем: следующая фиксация сверит всё.
     st.lost = matches!(
@@ -134,6 +136,7 @@ async fn commit_as(st: &mut State, kernel_only: bool) -> Result<bool, Error> {
     r?;
     capture.saved = true;
     st.torn &= kernel_only;
+    st.half = false;
     Ok(true)
 }
 
@@ -241,7 +244,7 @@ async fn carry(st: &mut State, c: &Capture) -> Result<(), Error> {
 
 /// Фиксация того, что уже в хранилище. `checkpoint` — влить журнал в деревья.
 pub(super) async fn store(st: &mut State, checkpoint: bool) -> Result<(), Error> {
-    if st.torn {
+    if st.torn || st.half {
         // Часть чужих изменений без остальных: сперва полная фиксация.
         return Err(Error::Io);
     }

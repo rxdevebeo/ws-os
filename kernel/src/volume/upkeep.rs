@@ -458,10 +458,18 @@ async fn open(st: &mut State, name: &str) -> Result<Contents, Error> {
         if len > wsos_store::MAX_PATH {
             return Err(Error::Corrupt("link"));
         }
-        let data = pages(st, &view, n.id, 0, 1).await?;
+        // Испорченная ссылка — как в работающем томе: остальное открывается.
+        let data = match pages(st, &view, n.id, 0, 1).await {
+            Ok(data) => data,
+            Err(Error::Corrupt(_)) => Vec::new(),
+            Err(e) => return Err(e),
+        };
         let data = data.first().and_then(Option::as_ref);
         let text = data.and_then(|d| core::str::from_utf8(&d[..len]).ok());
-        *to = String::from(text.ok_or(Error::Corrupt("link"))?);
+        if text.is_none() {
+            log!("volume", "WARNING: snapshot: link {} is damaged on the disk", n.path.escape_debug());
+        }
+        *to = String::from(text.unwrap_or("(damaged)"));
     }
     Ok(Contents { view, names })
 }
@@ -566,8 +574,12 @@ async fn trim(st: &mut State, start: bool) -> Result<u64, Error> {
         return Err(Error::Invalid("mirror writes are held"));
     }
     if start {
-        if !st.torn {
+        if !st.torn && !st.half {
             commit::reclaim(st).await?;
+            // Диску — только то, что не нужно и прежнему состоянию.
+            if st.store.fresh() {
+                commit::store(st, true).await?;
+            }
         }
         st.store.trim_begin()?;
     }

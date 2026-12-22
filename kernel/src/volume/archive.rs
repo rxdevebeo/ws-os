@@ -699,6 +699,16 @@ impl Sink for IntoFile<'_> {
     }
 }
 
+/// Нынешний файл `path`, если он не прочёлся с диска: в снимке — те же блоки, и
+/// возврат к снимку его не чинит и не портит.
+fn same_damage(path: &str) -> Option<Arc<MemFile>> {
+    let full = format!("{MOUNT}/{path}");
+    match fs::lookup(crate::apps::live(), "/", &full, false).ok()?.1.kind {
+        TreeKind::Mem(file) if file.damaged() => Some(file),
+        _ => None,
+    }
+}
+
 async fn from_snapshot(name: &str, area: Option<String>) -> Result<Staged, String> {
     let source = Source::open(name).await?;
     let mut staged = Staged {
@@ -718,11 +728,27 @@ async fn from_snapshot(name: &str, area: Option<String>) -> Result<Staged, Strin
                     Some(file) => file.clone(),
                     None => {
                         let file = MemFile::new(&[]).map_err(|_| "out of memory for files")?;
-                        source.file(n.id, &mut IntoFile(&file)).await?;
-                        file.set_times(fs::Times {
-                            mtime: source.contents.times(n.id).mtime,
-                            ctime: fs::now_ns(),
-                        });
+                        let file = match source.file(n.id, &mut IntoFile(&file)).await {
+                            Ok(()) => {
+                                file.set_times(fs::Times {
+                                    mtime: source.contents.times(n.id).mtime,
+                                    ctime: fs::now_ns(),
+                                });
+                                file
+                            }
+                            Err(e) => {
+                                let live = super::was_damaged(n.id).then(|| same_damage(&n.path));
+                                let live = live.flatten().ok_or_else(|| {
+                                    format!("{}: {e}", n.path.escape_debug())
+                                })?;
+                                log!(
+                                    "volume",
+                                    "WARNING: {} is damaged on the disk, in the snapshot too: left as it is",
+                                    n.path.escape_debug()
+                                );
+                                live
+                            }
+                        };
                         staged.files += 1;
                         staged.bytes += file.len();
                         files.insert(n.id, file.clone());
