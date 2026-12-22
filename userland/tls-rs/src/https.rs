@@ -123,17 +123,79 @@ impl Write for Timed {
 /// Соединение с сервером: с TLS или без.
 trait Stream: Read + Write {
     fn tcp(&self) -> &TcpStream;
+
+    /// Чтение, которое сперва не дописывает неотправленное: запись в это
+    /// соединение уже не проходит.
+    fn read_only(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+}
+
+/// Соединение, в которое запрос не ушёл целиком: сервер мог ответить до конца
+/// тела (например, `413`) и закрыть его. Читается только ответ; нет его —
+/// ошибка отправки.
+struct Refused {
+    stream: Box<dyn Stream>,
+    error: Option<std::io::Error>,
+}
+
+impl Read for Refused {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let got = self.stream.read_only(buf);
+        match (got, self.error.take()) {
+            // Причину назвал сам сервер (TLS: например, нужен сертификат).
+            (Err(e), Some(_)) if e.kind() == ErrorKind::InvalidData => Err(e),
+            (Ok(0) | Err(_), Some(error)) => Err(error),
+            (got, _) => got,
+        }
+    }
+}
+
+impl Write for Refused {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(ErrorKind::BrokenPipe.into())
+    }
+}
+
+impl Stream for Refused {
+    fn tcp(&self) -> &TcpStream {
+        self.stream.tcp()
+    }
+
+    fn read_only(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read(buf)
+    }
 }
 
 impl Stream for Timed {
     fn tcp(&self) -> &TcpStream {
         &self.tcp
     }
+
+    fn read_only(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read(buf)
+    }
 }
 
 impl Stream for rustls::StreamOwned<rustls::ClientConnection, Timed> {
     fn tcp(&self) -> &TcpStream {
         &self.sock.tcp
+    }
+
+    fn read_only(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.conn.reader().read(buf) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                done => return done,
+            }
+            // Конец соединения `reader` потом покажет сам.
+            self.conn.read_tls(&mut self.sock)?;
+            self.conn
+                .process_new_packets()
+                .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+        }
     }
 }
 
@@ -353,12 +415,16 @@ impl Http {
         if small {
             out.extend_from_slice(content);
         }
-        s.write_all(&out).map_err(|e| format!("{host}: {e}"))?;
-        if !small {
-            s.write_all(content).map_err(|e| format!("{host}: {e}"))?;
+        let rest = if small { &[][..] } else { content };
+        let sent = s.write_all(&out).and_then(|()| s.write_all(rest)).and_then(|()| s.flush());
+        match sent {
+            Ok(()) => Ok((host.to_string(), s)),
+            Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
+                let stream = Refused { stream: s, error: Some(e) };
+                Ok((host.to_string(), Box::new(stream)))
+            }
+            Err(e) => Err(format!("{host}: {e}")),
         }
-        s.flush().map_err(|e| format!("{host}: {e}"))?;
-        Ok((host.to_string(), s))
     }
 }
 
@@ -1293,6 +1359,83 @@ mod tests {
             "{error}"
         );
         server.join().unwrap();
+    }
+
+    /// Сервер отказал до конца тела и закрыл соединение: виден его ответ, а не
+    /// ошибка отправки. Без ответа — ошибка отправки.
+    #[test]
+    fn an_early_refusal_is_the_answer() {
+        const REFUSAL: &[u8] =
+            b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbig";
+        let (cert_pem, key_pem) = self_signed_127();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let certs = CertificateDer::pem_slice_iter(cert_pem).collect::<Result<Vec<_>, _>>().unwrap();
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, PrivateKeyDer::from_pem_slice(key_pem).unwrap())
+                .unwrap(),
+        );
+        let body = vec![b'x'; 16 << 20];
+        for (tls, answer, by_parts) in [
+            (false, REFUSAL, false),
+            (false, REFUSAL, true),
+            (true, REFUSAL, false),
+            (true, REFUSAL, true),
+            (false, &b""[..], false),
+            (true, &b""[..], false),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let config = config.clone();
+            let server = std::thread::spawn(move || {
+                fn refuse(stream: &mut (impl Read + Write), answer: &[u8]) {
+                    let mut got = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while find(&got, b"\r\n\r\n").is_none() {
+                        let n = stream.read(&mut chunk).unwrap();
+                        got.extend_from_slice(&chunk[..n]);
+                    }
+                    stream.write_all(answer).unwrap();
+                    stream.flush().unwrap();
+                    // Клиент упирается в полные буферы и ждёт места.
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let (mut tcp, _) = listener.accept().unwrap();
+                if tls {
+                    let conn = rustls::ServerConnection::new(config).unwrap();
+                    refuse(&mut rustls::StreamOwned::new(conn, tcp), answer);
+                } else {
+                    refuse(&mut tcp, answer);
+                }
+            });
+            let mut roots = rustls::RootCertStore::empty();
+            add_roots(&mut roots, cert_pem).unwrap();
+            let http = Http::new("fixture", roots).unwrap();
+            let url = format!("{}://127.0.0.1:{port}/", if tls { "https" } else { "http" });
+            let body = Some(("text/plain", &body[..]));
+            let case = format!("tls {tls}, by parts {by_parts}");
+            let got = if by_parts {
+                http.begin("POST", &url, &[], body, Limits::default()).map(|mut reply| {
+                    let mut all = Vec::new();
+                    while let Some(part) = reply.next().unwrap() {
+                        all.extend_from_slice(&part);
+                    }
+                    (reply.head.status, all)
+                })
+            } else {
+                http.request("POST", &url, &[], body).map(|r| (r.status, r.body))
+            };
+            if answer.is_empty() {
+                let error = got.unwrap_err();
+                assert!(error.contains("os error"), "{case}: {error}");
+            } else {
+                assert_eq!(got.expect(&case), (413, b"big".to_vec()), "{case}");
+            }
+            server.join().unwrap();
+        }
     }
 
     #[test]

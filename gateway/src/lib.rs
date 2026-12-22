@@ -446,6 +446,27 @@ pub enum Stop {
     Close,
 }
 
+/// Почему запрос не ушёл программе целиком.
+enum Unsent {
+    /// Программа больше не берёт его: закрыла соединение или не читает. Она
+    /// могла уже ответить, например отказать в большом теле.
+    Refused(Stop),
+    Stop(Stop),
+}
+
+impl From<Stop> for Unsent {
+    fn from(stop: Stop) -> Self {
+        Unsent::Stop(stop)
+    }
+}
+
+impl From<Unsent> for Stop {
+    fn from(unsent: Unsent) -> Self {
+        let (Unsent::Refused(stop) | Unsent::Stop(stop)) = unsent;
+        stop
+    }
+}
+
 impl From<Reject> for Stop {
     fn from(r: Reject) -> Self {
         Stop::Error(r.status(), r.reason(), None)
@@ -707,16 +728,16 @@ async fn write_up<E: Env>(
     mut data: &[u8],
     timeout_ms: u64,
     failed: impl Fn() -> Stop,
-) -> Result<(), Stop> {
+) -> Result<(), Unsent> {
     while !data.is_empty() {
         let write = until(env, deadline(env, timeout_ms), up.write(data));
         let n = match select(write, env.peer_gone()).await {
             Either::First(Some(Ok(n))) if n > 0 => n,
-            Either::First(Some(_)) => return Err(failed()),
-            Either::First(None) => return Err(Stop::Error(504, "Gateway Timeout", None)),
+            Either::First(Some(_)) => return Err(Unsent::Refused(failed())),
+            Either::First(None) => return Err(Unsent::Refused(Stop::Error(504, "Gateway Timeout", None))),
             Either::Second(()) => {
                 env.count(Metric::AbandonedUpstream);
-                return Err(Stop::Close);
+                return Err(Stop::Close.into());
             }
         };
         data = &data[n..];
@@ -1463,6 +1484,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                     asked: asked.as_deref(),
                     send: &mut send,
                     spare: fallback.is_some(),
+                    reused,
                 },
                 cache.take(),
                 &site,
@@ -1578,6 +1600,8 @@ struct Flow<'a, E: Env> {
     send: &'a mut Option<accel::Send<E::File>>,
     /// Есть прежний ответ из кэша: ошибку программы клиент не увидит.
     spare: bool,
+    /// Соединение с программой уже служило другим запросам.
+    reused: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1592,7 +1616,7 @@ async fn stream_request<E: Env, R: Read, W: Write>(
     site: &Site,
     trace: Option<&TraceContext>,
     out: &mut Vec<u8>,
-) -> Result<(), Stop> {
+) -> Result<(), Unsent> {
     let cfg = *env.config();
     let bad = || Stop::Error(502, "Bad Gateway", None);
     buf.drain(..head_end);
@@ -1651,7 +1675,7 @@ async fn stream_request<E: Env, R: Read, W: Write>(
             )
             .await?;
             if n == 0 {
-                return Err(Stop::Close);
+                return Err(Stop::Close.into());
             }
             body_rate(n)?;
         },
@@ -1667,7 +1691,7 @@ async fn stream_request<E: Env, R: Read, W: Write>(
                 sent += take as u64;
                 if site.max_body.is_some_and(|max| sent > max) {
                     env.count(Metric::BodyTooLarge);
-                    return Err(Stop::Error(413, "Content Too Large", None));
+                    return Err(Stop::Error(413, "Content Too Large", None).into());
                 }
                 write_up(env, up, &buf[..take], site.timeout_ms, body_failed).await?;
                 buf.drain(..take);
@@ -1683,7 +1707,7 @@ async fn stream_request<E: Env, R: Read, W: Write>(
                 )
                 .await?;
                 if n == 0 {
-                    return Err(Stop::Close);
+                    return Err(Stop::Close.into());
                 }
                 body_rate(n)?;
             }
@@ -1720,14 +1744,27 @@ async fn exchange<E: Env, R: Read, W: Write>(
     let cfg = *env.config();
     let bad = || Stop::Error(502, "Bad Gateway", None);
 
-    if let Some(sent) = buffered_sent {
-        write_up(env, up, &out[sent..], site.timeout_ms, bad).await?;
+    let sent = if let Some(sent) = buffered_sent {
+        write_up(env, up, &out[sent..], site.timeout_ms, bad).await
     } else {
         stream_request(
             env, rd, wr, buf, head_end, request, up, site, trace, &mut out,
         )
-        .await?;
-    }
+        .await
+    };
+    // Программа не взяла запрос целиком. Ответ, который она уже прислала,
+    // получает клиент; нет его — прежняя ошибка. На соединении из свободных,
+    // откуда она не взяла ни байта, ответ — не на этот запрос (например,
+    // `408` по простою): запрос повторяется.
+    let refused = match sent {
+        Ok(()) => None,
+        Err(Unsent::Refused(stop)) if !(flow.reused && up.untouched()) => Some(stop),
+        Err(unsent) => return Err(unsent.into()),
+    };
+    let bad = || refused.unwrap_or_else(bad);
+    // Остаток тела от клиента не прочитан: следующего запроса на этом
+    // соединении не разобрать.
+    let whole_request = refused.is_none() || buffered_sent.is_some();
 
     // Заголовок ответа (информационные 1xx пересылаются и ждётся следующий).
     // Пока программа готовит ответ, уход клиента прерывает обмен.
@@ -1736,7 +1773,10 @@ async fn exchange<E: Env, R: Read, W: Write>(
     mark(Phase::Sent);
     // Срок заголовка: блока (`proxy_read_timeout`) или общий, а с
     // `gateway_deadline_ms` — не позже жёсткого срока.
-    let soft = deadline(env, site.timeout_ms);
+    // Программа, которая не читает, свой срок уже выбрала: ответ берётся,
+    // только если он пришёл.
+    let stalled = matches!(refused, Some(Stop::Error(504, ..)));
+    let soft = deadline(env, if stalled { 0 } else { site.timeout_ms });
     let hard = site.deadline_ms.map(|ms| deadline(env, ms));
     let response_deadline = hard.map_or(soft, |h| h.min(soft));
     let (response, end) = loop {
@@ -1756,6 +1796,9 @@ async fn exchange<E: Env, R: Read, W: Write>(
                         }
                     };
                     let Some(got) = got else {
+                        if let Some(stop) = refused {
+                            return Err(stop);
+                        }
                         if hard.is_some_and(|h| h <= soft) {
                             *flow.deadline_hit = true;
                             env.count(Metric::DeadlineExceeded);
@@ -1777,6 +1820,9 @@ async fn exchange<E: Env, R: Read, W: Write>(
         }
         .map_err(|_| bad())?;
         if response.switching {
+            if refused.is_some() {
+                return Err(bad());
+            }
             // `101` на WebSocket: заголовок и всё, что программа прислала
             // следом, — клиенту; что клиент прислал после запроса — программе.
             *flow.rtt = Some(env.now_us() - sent_at);
@@ -1823,7 +1869,7 @@ async fn exchange<E: Env, R: Read, W: Write>(
         && (200..300).contains(&response.status)
         && let Some(path) = accel::path(&response, &ubuf[..end])
     {
-        let keep = request.keep_alive && !env.should_yield();
+        let keep = request.keep_alive && whole_request && !env.should_yield();
         let found = path.and_then(|p| env.stored(flow.target, &p));
         let mut send = accel::answer(request, asked, &response, &ubuf[..end], found);
         site.tag(&mut send.head);
@@ -1842,7 +1888,8 @@ async fn exchange<E: Env, R: Read, W: Write>(
         let body = (ubuf.len() - end) as u64;
         let whole = matches!(response.body, Body::None if body == 0)
             || matches!(response.body, Body::Length(n) if n == body);
-        *flow.keep_upstream = added.keep_alive && !response.upstream_close && whole;
+        *flow.keep_upstream =
+            added.keep_alive && !response.upstream_close && whole && refused.is_none();
         let status = response_status(&send.head).unwrap_or(response.status);
         *flow.send = Some(send);
         return Ok((keep, status));
@@ -1877,9 +1924,15 @@ async fn exchange<E: Env, R: Read, W: Write>(
     // Клиент HTTP/1.0 не понимает chunked: тело — без разметки, до
     // закрытия соединения.
     let unchunk = request.minor == 0 && response.body == Body::Chunked;
-    let keep = request.keep_alive && response.body != Body::UntilClose && !unchunk && !yielding;
-    *flow.keep_upstream =
-        added.keep_alive && !response.upstream_close && response.body != Body::UntilClose;
+    let keep = request.keep_alive
+        && whole_request
+        && response.body != Body::UntilClose
+        && !unchunk
+        && !yielding;
+    *flow.keep_upstream = added.keep_alive
+        && !response.upstream_close
+        && response.body != Body::UntilClose
+        && refused.is_none();
     // Ведущий промах кэша: ответ сохраняется по мере пересылки клиенту.
     let mut capture = cache
         .as_mut()

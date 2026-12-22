@@ -188,6 +188,13 @@ struct World {
     test_response: RefCell<Option<Vec<u8>>>,
     #[cfg(test)]
     test_response_close: bool,
+    /// Программа отвечает, получив столько байт, и больше не читает: закрыла
+    /// соединение (`true`) или молчит.
+    #[cfg(test)]
+    early_answer: RefCell<Option<(usize, Vec<u8>, bool)>>,
+    /// Что программа прислала в свободное соединение, прежде чем закрыть его.
+    #[cfg(test)]
+    idle_answer: Option<Vec<u8>>,
     /// Файл хранилища программы `/files/a.txt`.
     #[cfg(test)]
     stored_file: Option<Vec<u8>>,
@@ -877,6 +884,17 @@ impl Upstream for SimUp {
         };
         s.input.extend_from_slice(&data[..n]);
         s.taken += n as u64;
+        #[cfg(test)]
+        if w.early_answer.borrow().as_ref().is_some_and(|e| s.input.len() >= e.0) {
+            let (_, answer, closes) = w.early_answer.take().unwrap();
+            if !answer.is_empty() {
+                s.out.push_back((w.now.get(), answer));
+            }
+            s.close_after = closes;
+            s.write_fails = closes;
+            s.stuck = !closes;
+            return Ok(n);
+        }
         if !s.reads_zero {
             s.receive(w);
         }
@@ -1538,6 +1556,12 @@ impl<'w> Env for Sim<'w> {
             1 => {
                 w.fault();
                 up.st.borrow_mut().write_fails = true;
+                #[cfg(test)]
+                if let Some(answer) = &w.idle_answer {
+                    let mut st = up.st.borrow_mut();
+                    st.out.push_back((w.now.get(), answer.clone()));
+                    st.close_after = true;
+                }
             }
             2 => {
                 w.fault();
@@ -1789,6 +1813,10 @@ fn world(data: &[u8]) -> World {
         test_response: RefCell::new(None),
         #[cfg(test)]
         test_response_close: false,
+        #[cfg(test)]
+        early_answer: RefCell::new(None),
+        #[cfg(test)]
+        idle_answer: None,
         #[cfg(test)]
         stored_file: None,
         #[cfg(test)]
@@ -2956,6 +2984,73 @@ fn fragmented_proxy_headers_and_terminator_guards() {
     });
     assert_eq!(status, None);
     assert_eq!(model.routed_client.get(), Some((addr, true)));
+}
+
+/// Программа ответила до конца тела и больше его не берёт: клиент получает её
+/// ответ, а остаток тела за следующий запрос не принимается.
+#[test]
+fn an_early_answer_reaches_the_client() {
+    const REFUSAL: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\n\r\nbig";
+    let rest = b"GET /inside HTTP/1.1\r\nHost: x\r\n\r\n";
+    let length = format!("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\nabc", 3 + 2 * rest.len());
+    let chunked = "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n";
+    let sent = |head: &str, answer: &[u8], closes: bool| {
+        let part = if head.contains("chunked") {
+            [format!("{:x}\r\n", rest.len()).as_bytes(), rest, b"\r\n"].concat()
+        } else {
+            rest.to_vec()
+        };
+        let chunks = VecDeque::from([
+            (0, head.as_bytes().to_vec()),
+            (1_000, part.clone()),
+            (2_000, part),
+        ]);
+        driven(b"", peer_conn(false), |m| {
+            m.chunks = RefCell::new(chunks);
+            m.early_answer = RefCell::new(Some((head.len(), answer.to_vec(), closes)));
+        })
+    };
+    for head in [length.as_str(), chunked] {
+        for closes in [true, false] {
+            let (model, status) = sent(head, REFUSAL, closes);
+            let out = client_bytes(&model);
+            let text = String::from_utf8_lossy(&out);
+            assert_eq!(status, None, "{text}");
+            assert!(out.starts_with(b"HTTP/1.1 413 "), "{text}");
+            assert!(text.contains("\r\nConnection: close\r\n"), "{text}");
+            assert!(out.ends_with(b"\r\n\r\nbig"), "{text}");
+            assert_eq!(text.matches("HTTP/1.1 ").count(), 1, "{text}");
+            assert!(model.app_reqs.borrow().is_empty());
+            assert!(model.idle.borrow().is_empty());
+            assert_eq!(metric_count(&model, Metric::UpstreamErrors), 0);
+
+            // Ответа нет или он неполон: ошибка прежняя.
+            for answer in [&b""[..], b"HTTP/1.1 413 Con"] {
+                let (model, status) = sent(head, answer, closes);
+                assert_eq!(status, Some(if closes { 502 } else { 504 }));
+                assert_eq!(metric_count(&model, Metric::UpstreamErrors), 1);
+            }
+        }
+    }
+}
+
+/// Прощальный ответ в свободном соединении — не на новый запрос: тот
+/// повторяется на новом соединении.
+#[test]
+fn a_farewell_in_an_idle_connection_is_not_the_answer() {
+    let two = b"POST /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\naPOST /2 HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb";
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let (model, status) = driven(two, peer_conn(false), |m| {
+        m.test_response = RefCell::new(Some(raw.to_vec()));
+        m.idle_fail_override = Some(1);
+        m.idle_answer = Some(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n".to_vec());
+    });
+    assert_eq!(status, None);
+    let out = client_bytes(&model);
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 2, "{text}");
+    assert_eq!(metric_count(&model, Metric::UpstreamRetried), 1);
+    assert_eq!(model.app_reqs.borrow().len(), 2);
 }
 
 #[test]

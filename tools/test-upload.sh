@@ -12,6 +12,8 @@
 #   - 400 коротких тел `chunked` подряд (их нельзя повторить, как и большие):
 #     каждое открывает новое соединение с программой, и свободные не должны занять всю её кучу (96 КиБ на каждое,
 #     `gateway::idle_make_room`): раньше после ~80 программа переставала отвечать.
+#   - программа отказала (413) и закрыла соединение, пока тело ещё идёт:
+#     клиент получает её ответ, а не 502.
 # RX_GROW_OFF=1 — для сравнения: без роста, скорость только печатается.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -29,6 +31,11 @@ dhcp = true
 command = ["/bin/bun", "/app/load.js"]
 profile = "bun"
 port = 3000
+
+[program.refuse]
+command = ["/bin/bun", "/app/refuse.js"]
+profile = "bun"
+port = 3001
 EOF
     [[ ${RX_GROW_OFF:-0} == 1 ]] && export WSOS_RX_GROW_KIB=0
     ROOTFS=$(BUN=$BUN tools/bun-rootfs.sh) MANIFEST=out/test-upload.toml WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 \
@@ -69,7 +76,7 @@ start_server upload out/test-upload.img
 trap 'kill $dhcp $qemu 2>/dev/null || true' EXIT
 for _ in $(seq 60); do curl -sf -o /dev/null --max-time 3 http://10.0.2.15:3000/ && break; sleep 1; done
 python3 -I - "${RX_GROW_OFF:-0}" <<'EOF' || fail "загрузка"
-import hashlib, http.client, os, subprocess, sys, threading, time
+import collections, hashlib, http.client, os, socket, subprocess, sys, threading, time
 off = sys.argv[1] == "1"
 failed = False
 
@@ -130,6 +137,37 @@ for what, opts in (("20 мс", "delay 20ms limit 100000"), ("20 мс, потер
     speed = len(big) / (time.time() - started) / 1e6
     print(f"     {what}: {speed:.1f} МБ/с")
     check(f"8 МиБ, {what}: целы" + ("" if off or "потери" in what else ", быстрее 2 МБ/с"), ok and (off or "потери" in what or speed > 2), f"{ok} {speed:.2f}")
+netem("delay 0ms limit 100000")
+
+def refused():
+    s = socket.create_connection(("10.0.2.15", 3001), 20)
+    body = bytes(2 << 20)
+
+    def send():
+        try:
+            s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        except OSError:
+            pass
+
+    t = threading.Thread(target=send)
+    t.start()
+    got = b""
+    try:
+        while part := s.recv(4096):
+            got += part
+    except OSError as e:
+        got += type(e).__name__.encode()
+    t.join()
+    s.close()
+    whole = got.startswith(b"HTTP/1.1 413 ") and got.endswith(b"\r\n\r\nbig")
+    return "413" if whole else got[:60]
+
+for _ in range(30):
+    if refused() == "413":
+        break
+    time.sleep(1)
+answers = collections.Counter(refused() for _ in range(20))
+check("отказ программы посреди тела доходит до клиента", answers == {"413": 20}, answers)
 netem("delay 20ms limit 100000")
 small = os.urandom(1 << 20)
 good = []
