@@ -118,7 +118,7 @@ rebuild() {
     ready "$(address)" "$guest"
 }
 deploy() {
-    local mac fw=bios
+    local mac fw
     pkgs
     ip=$(address)
     mac=$(pick wsos "['private_net'][0]['mac_address']")
@@ -130,7 +130,7 @@ deploy() {
     fi
     printf '[network.private]\nmac = "%s"\nipv4_address = "%s/32"\n' "$mac" "$guest" >"$work/secrets/net/ipv4"
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
-    ! tools/hetzner.sh probe "$ip" | grep -q '^== прошивка: UEFI' || fw=uefi
+    fw=$(firmware "$ip") || die "прошивка не определена"
     echo "$ip" | NODE_MODULES=$cache/npm-backends/node_modules RESCUE_TOFU=1 BUN=1 APP=$app_js MANIFEST=$app_manifest \
         tools/hetzner.sh deploy "$ip" /dev/sda "$fw" >"$work/deploy.log" 2>&1 || die "запись: $(tail -5 "$work/deploy.log")"
     alive

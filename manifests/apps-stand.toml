@@ -1,0 +1,21 @@
+# Образ машины WS-OS для стенда tools/hetzner-apps.sh: том данных, слоты
+# выпусков и одна программа, которая проверяет связь со службами. Сервисы
+# приходят выпусками. {STAND}, {PASSWORD}, {CA} подставляет сценарий.
+
+volume = true
+
+[network.private]
+mtu = 1450
+ipv4_gateway = "10.78.0.1"
+routes = ["10.78.0.0/16"]
+
+[program.probe]
+command = ["/bin/bun", "/app/apps-stand.js"]
+profile = "bun"
+port = 3000
+seal = true
+noexec = true
+code = ["/app/apps-stand.js"]
+memory_mib = 512
+env = ["STAND_HOST=10.78.1.20", "STAND_PASSWORD={PASSWORD}", "STAND_CA={CA}"]
+outbound = ["dns", "10.78.1.20:5432@private", "10.78.1.20:3306@private", "10.78.1.20:3307@private", "10.78.1.20:6379@private", "10.78.1.20:5672@private", "10.78.1.20:27017@private", "10.78.1.20:9200@private", "10.78.1.20:9201@private", "10.78.1.20:1025@private", "db.apps.test:5432", "db.apps.test:3306", "db.apps.test:3307", "db.apps.test:6380", "db.apps.test:5671"]

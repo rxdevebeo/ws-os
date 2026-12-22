@@ -77,13 +77,23 @@ up() {
     ip=$(address)
     write_image
 }
+firmware() { # firmware АДРЕС: bios или uefi, сервер — в rescue
+    # Вывод — целиком: у grep -q в канале probe обрывается, и UEFI сошла бы за BIOS.
+    local out
+    out=$(tools/hetzner.sh probe "$1") || return 1
+    case $out in
+    *"== прошивка: UEFI"*) echo uefi ;;
+    *"== прошивка: "*) echo bios ;;
+    *) return 1 ;;
+    esac
+}
 # Образ — на сервер $ip через rescue-систему; ждёт ответа приложения.
 write_image() {
     local out
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
     out=$(tools/hetzner.sh probe "$ip")
     sed 's/^/    /' <<<"$out"
-    # У серверов CCX прошивка UEFI, у остальных — BIOS.
+    # У CCX и CPX42 прошивка UEFI, у CX23 — BIOS.
     local fw=bios
     ! grep -q '^== прошивка: UEFI' <<<"$out" || fw=uefi
     echo "$ip" | RESCUE_TOFU=1 BUN=1 APP=$app_js MANIFEST=$app_manifest tools/hetzner.sh deploy "$ip" /dev/sda "$fw" | sed 's/^/    /'

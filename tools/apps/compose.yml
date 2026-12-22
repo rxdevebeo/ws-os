@@ -1,0 +1,85 @@
+# Базы и очереди стенда tools/hetzner-apps.sh: контейнеры на сервере рядом с
+# машиной WS-OS. Запускает tools/apps/stand.sh, он же пишет .env (PASSWORD,
+# PRIVATE) и сертификаты в tls/. Сеть — самого сервера: порты закрывает nft.
+#
+# Без профиля — нужны почти всем группам; остальные запускаются по имени.
+x-common: &common
+  network_mode: host
+  restart: unless-stopped
+  logging: { driver: local, options: { max-size: 20m } }
+
+services:
+  pg:
+    <<: *common
+    image: pgvector/pgvector:0.8.7-pg16
+    command: >-
+      postgres -c max_connections=500 -c shared_buffers=1GB -c ssl=on
+      -c ssl_cert_file=/tls/cert.pem -c ssl_key_file=/tls/key.pem
+    environment: { POSTGRES_USER: stand, POSTGRES_PASSWORD: "${PASSWORD}", POSTGRES_INITDB_ARGS: "--locale=C.UTF-8 --encoding=UTF8" }
+    volumes: ["pg:/var/lib/postgresql/data", "./tls:/tls:ro"]
+    shm_size: 256m
+    mem_limit: 3g
+  mariadb:
+    <<: *common
+    image: mariadb:12.3.4
+    command: >-
+      --max-connections=500 --innodb-buffer-pool-size=1G --max-allowed-packet=64M
+      --ssl-cert=/tls/cert.pem --ssl-key=/tls/key.pem --ssl-ca=/tls/ca.pem
+    environment: { MARIADB_ROOT_PASSWORD: "${PASSWORD}" }
+    volumes: ["mariadb:/var/lib/mysql", "./tls:/tls:ro"]
+    mem_limit: 2g
+  valkey:
+    <<: *common
+    image: valkey/valkey:9.2.2
+    command: >-
+      valkey-server --requirepass ${PASSWORD} --databases 64 --appendonly yes
+      --maxmemory 1536mb --maxmemory-policy noeviction --tls-port 6380 --tls-auth-clients no
+      --tls-cert-file /tls/cert.pem --tls-key-file /tls/key.pem --tls-ca-cert-file /tls/ca.pem
+    volumes: ["valkey:/data", "./tls:/tls:ro"]
+    mem_limit: 2g
+  mailpit:
+    <<: *common
+    image: axllent/mailpit:v1.35.1
+    environment: { MP_SMTP_AUTH_ACCEPT_ANY: "1", MP_SMTP_AUTH_ALLOW_INSECURE: "1" }
+    mem_limit: 256m
+  rabbit:
+    <<: *common
+    profiles: [rabbit]
+    image: rabbitmq:4.4.2-management
+    environment: { RABBITMQ_NODENAME: rabbit@localhost, RABBITMQ_DEFAULT_USER: stand, RABBITMQ_DEFAULT_PASS: "${PASSWORD}" }
+    volumes: ["rabbit:/var/lib/rabbitmq", "./tls:/tls:ro", "./rabbit.conf:/etc/rabbitmq/conf.d/20-stand.conf:ro"]
+    mem_limit: 1g
+  mysql:
+    <<: *common
+    profiles: [mysql]
+    image: mysql:8.4.13
+    command: >-
+      --port=3307 --mysqlx=0 --max-connections=300 --innodb-buffer-pool-size=512M
+      --ssl-cert=/tls/cert.pem --ssl-key=/tls/key.pem --ssl-ca=/tls/ca.pem
+    environment: { MYSQL_ROOT_PASSWORD: "${PASSWORD}" }
+    volumes: ["mysql:/var/lib/mysql", "./tls:/tls:ro"]
+    mem_limit: 1536m
+  mongo:
+    <<: *common
+    profiles: [mongo]
+    image: mongo:8.3.18
+    command: --bind_ip_all --replSet rs0 --keyFile /tls/mongo.key --wiredTigerCacheSizeGB 1
+    environment: { MONGO_INITDB_ROOT_USERNAME: stand, MONGO_INITDB_ROOT_PASSWORD: "${PASSWORD}" }
+    volumes: ["mongo:/data/db", "./tls:/tls:ro"]
+    mem_limit: 2g
+  opensearch:
+    <<: *common
+    profiles: [opensearch]
+    image: opensearchproject/opensearch:3.10.1
+    environment: { discovery.type: single-node, DISABLE_SECURITY_PLUGIN: "true", DISABLE_INSTALL_DEMO_CONFIG: "true", OPENSEARCH_JAVA_OPTS: "-Xms2g -Xmx2g", http.port: "9200", transport.port: "9300" }
+    volumes: ["opensearch:/usr/share/opensearch/data"]
+    mem_limit: 4g
+  elastic:
+    <<: *common
+    profiles: [elastic]
+    image: elasticsearch:8.19.26
+    environment: { discovery.type: single-node, xpack.security.enabled: "false", ES_JAVA_OPTS: "-Xms1g -Xmx1g", http.port: "9201", transport.port: "9301" }
+    volumes: ["elastic:/usr/share/elasticsearch/data"]
+    mem_limit: 2g
+
+volumes: { pg: , mariadb: , valkey: , rabbit: , mysql: , mongo: , opensearch: , elastic: }
