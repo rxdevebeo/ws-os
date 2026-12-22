@@ -64,8 +64,8 @@ struct Place {
 
 pub struct NetvscNic {
     channel: vmbus::Channel,
-    /// Канал отозван или кольцо испорчено.
-    dead: bool,
+    /// Когда канал отозван или кольцо испорчено: сам он не вернётся.
+    dead_since: Option<u64>,
     link: bool,
     mac: [u8; 6],
     mtu: usize,
@@ -102,7 +102,7 @@ impl NetvscNic {
         let memory = |frames| vmbus::Shared::new(frames).ok_or("no memory for the network card");
         let mut nic = Self {
             channel: vmbus::open(offer, RING_FRAMES)?,
-            dead: false,
+            dead_since: None,
             link: true,
             mac: [0; 6],
             mtu: MTU,
@@ -232,7 +232,7 @@ impl NetvscNic {
             if ours && self.control_sent {
                 break;
             }
-            if self.dead {
+            if self.dead_since.is_some() {
                 return Err("netvsc: the channel is gone");
             }
             if time::uptime_us() > until {
@@ -255,12 +255,13 @@ impl NetvscNic {
     /// Разбирает пакеты хоста: принятые кадры, завершённые отправки,
     /// управляющие сообщения.
     fn pump(&mut self) {
-        if self.dead {
+        if let Some(since) = self.dead_since {
+            super::device::still_down(since);
             return;
         }
         if self.channel.gone() {
             log!("net", "ERROR: netvsc: the host has removed the card");
-            self.dead = true;
+            self.dead_since = Some(time::uptime_us());
             return;
         }
         self.answer();
@@ -271,7 +272,7 @@ impl NetvscNic {
                 Ok(None) => break,
                 Err(e) => {
                     log!("net", "ERROR: netvsc: incoming ring: {e:?}");
-                    self.dead = true;
+                    self.dead_since = Some(time::uptime_us());
                     break;
                 }
             };
@@ -365,7 +366,7 @@ impl NetvscNic {
                 Err(SendError::Full(_)) => return,
                 Err(e) => {
                     log!("net", "ERROR: netvsc: outgoing ring: {e:?}");
-                    self.dead = true;
+                    self.dead_since = Some(time::uptime_us());
                     return;
                 }
             }
@@ -373,7 +374,7 @@ impl NetvscNic {
     }
 
     pub fn link_up(&self) -> bool {
-        self.link && !self.dead
+        self.link && self.dead_since.is_none()
     }
 
     pub fn mac(&self) -> [u8; 6] {
@@ -404,14 +405,14 @@ impl NetvscNic {
 
     /// Кадр или непрочитанный пакет: им может оказаться и завершённая отправка.
     pub fn rx_ready(&self) -> bool {
-        !self.dead && (!self.places.is_empty() || self.channel.has_input())
+        self.dead_since.is_none() && (!self.places.is_empty() || self.channel.has_input())
     }
 
     pub fn rx_next(&mut self) -> Option<usize> {
         if self.places.is_empty() {
             self.pump();
         }
-        if self.dead || self.places.is_empty() {
+        if self.dead_since.is_some() || self.places.is_empty() {
             return None;
         }
         let index = self.posted.pop_front()?;
@@ -448,7 +449,7 @@ impl NetvscNic {
     }
 
     pub fn can_send(&self) -> bool {
-        !self.dead && self.channel.room() >= SEND_ROOM
+        self.dead_since.is_none() && self.channel.room() >= SEND_ROOM
     }
 
     /// # Safety
@@ -517,7 +518,7 @@ impl NetvscNic {
     }
 
     pub fn flush(&mut self) {
-        if self.dead {
+        if self.dead_since.is_some() {
             return;
         }
         self.answer();

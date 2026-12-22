@@ -283,6 +283,8 @@ pub struct GveNic {
     /// The device verified the checksums of the last received frame.
     rx_csum_ok: bool,
     failed: bool,
+    /// Когда очереди остановлены.
+    failed_at: u64,
     retry_at: u64,
     recovery: Recovery,
     check_at: u64,
@@ -566,6 +568,7 @@ impl GveNic {
             rx_frame: None,
             rx_csum_ok: false,
             failed: false,
+            failed_at: 0,
             retry_at: 0,
             recovery: Recovery::Idle,
             check_at: 0,
@@ -738,7 +741,8 @@ impl GveNic {
             self.mask_msix();
             log!("gve", "{why}; queues paused");
             self.failed = true;
-            self.retry_at = time::uptime_us() + 1_000_000;
+            self.failed_at = time::uptime_us();
+            self.retry_at = self.failed_at + 1_000_000;
         }
     }
 
@@ -1323,10 +1327,12 @@ impl GveNic {
             self.recovery = Recovery::Idle;
             if let Err(error) = result {
                 log!("gve", "reset retry failed: {error}");
+                crate::net::device::still_down(self.failed_at);
                 self.retry_at = time::uptime_us() + TIMEOUT;
                 return;
             }
             log!("gve", "queues recovered ({})", self.completion_mode());
+            crate::net::device::up_again();
             self.failed = false;
         }
         if now >= self.check_at {

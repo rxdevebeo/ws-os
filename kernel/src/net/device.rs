@@ -727,7 +727,7 @@ impl TxToken for NetTxToken<'_> {
 }
 
 /// Сколько ждать карту, которая не поднимается после сброса, мкс.
-#[cfg(any(feature = "drv-ena", feature = "drv-virtio-net"))]
+#[cfg(any(feature = "drv-ena", feature = "drv-virtio-net", feature = "drv-gve", feature = "drv-netvsc"))]
 const DEVICE_DOWN_REBOOT_US: u64 = 15 * 60 * 1_000_000;
 
 /// Карта снова не поднялась (`since_us` — когда её остановили). Повторы идут
@@ -735,7 +735,7 @@ const DEVICE_DOWN_REBOOT_US: u64 = 15 * 60 * 1_000_000;
 /// отказало в разгрузке, под которую сделаны буферы, и других кадров драйвер
 /// не пошлёт. Через четверть часа без сети машина перезагружается: без сети
 /// её всё равно никто не поправит (аудит 2026-12-21, Д-4).
-#[cfg(any(feature = "drv-ena", feature = "drv-virtio-net"))]
+#[cfg(any(feature = "drv-ena", feature = "drv-virtio-net", feature = "drv-gve", feature = "drv-netvsc"))]
 pub fn still_down(since_us: u64) {
     static REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     let down = crate::time::uptime_us().saturating_sub(since_us);
@@ -749,7 +749,7 @@ pub fn still_down(since_us: u64) {
 }
 
 /// Карта работает.
-#[cfg(any(feature = "drv-ena", feature = "drv-virtio-net"))]
+#[cfg(any(feature = "drv-ena", feature = "drv-virtio-net", feature = "drv-gve"))]
 pub fn up_again() {
     crate::metrics::NET_DEVICE_DOWN_S.set(0);
 }
