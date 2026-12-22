@@ -242,19 +242,15 @@ impl Device {
     pub fn sync_batch<B: BlockBuf>(&mut self, op: Op, items: &mut [(u64, B)]) -> Result<(), Error> {
         match self {
             Self::Virtio(dev) => dev.sync_batch(op, items),
-            Self::Nvme(dev) => {
-                for (block, buf) in items {
-                    match op {
-                        Op::Read => dev.sync(op, *block, None, Some(buf.bytes()))?,
-                        Op::Write => dev.sync(op, *block, Some(buf.bytes()), None)?,
-                        Op::Flush => dev.sync(op, 0, None, None)?,
-                        Op::Discard => return Err(Error::Invalid("discard is asynchronous")),
-                    }
-                }
-                Ok(())
-            }
+            Self::Nvme(dev) => dev.sync_batch(op, items),
             Self::Ahci(dev) => crate::executor::block_on(run_ahci(dev, op, items)),
             Self::Storvsc(dev) => dev.sync_batch(op, items),
+            Self::ReleasePair(primary, _)
+                if op == Op::Read && primary.sync_batch(op, items).is_ok() =>
+            {
+                Ok(())
+            }
+            // Чтение с ошибкой — по блоку: каждый с того диска, где он цел.
             Self::ReleasePair(_, _) => {
                 for (block, buf) in items {
                     match op {

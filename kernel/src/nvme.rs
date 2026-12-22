@@ -1599,6 +1599,39 @@ impl Disk {
         Ok(())
     }
 
+    /// Как [`Self::run`], но с ожиданием на месте: до загрузки программ (чтение
+    /// выпуска, тома). Сетевой диск отвечает за сотни микросекунд, и по одному
+    /// блоку за раз 50 МиБ читались бы секунды.
+    pub fn sync_batch<B: BlockBuf>(
+        &self,
+        op: Op,
+        items: &mut [(u64, B)],
+    ) -> core::result::Result<(), Error> {
+        if op == Op::Discard {
+            return Err(Error::Invalid("discard is asynchronous"));
+        }
+        let mut batch = Batch::new(self, op);
+        let mut next = 0;
+        loop {
+            let odd = batch.step(items, &mut next) == Step::Odd;
+            if batch.slots == 0 {
+                if let Some(error) = batch.error.take() {
+                    return Err(error);
+                }
+                if next == items.len() {
+                    return Ok(());
+                }
+            }
+            // Гнёзда могут держать готовые команды чужих задач: пока ядро ждёт
+            // здесь, их никто не заберёт. Гнездо `sync` от них не зависит.
+            if odd || batch.slots == 0 {
+                self.run_odd(op, &mut items[next])?;
+                next += 1;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
     /// Блок в буфере, который контроллеру не отдать (адрес не кратен четырём):
     /// через страницу драйвера.
     fn run_odd<B: BlockBuf>(
@@ -1995,6 +2028,22 @@ fn probe_batches(disk: &Disk, hash: u64) -> Result<()> {
         }
     }
     log!("nvme", "unaligned buffers passed");
+    let mut items = Vec::new();
+    for block in 0..blocks {
+        items.push((block, Frame::new().ok_or("no memory")?));
+    }
+    disk.sync_batch(Op::Read, &mut items)
+        .map_err(|_| "polled batch failed")?;
+    if !items
+        .iter()
+        .all(|(block, data)| wsos_store::hash(0, data.data()) == expected[*block as usize])
+    {
+        return Err("polled batch mismatch");
+    }
+    if disk.sync_batch(Op::Read, &mut [(disk.blocks(), Frame::new().ok_or("no memory")?)]).is_ok() {
+        return Err("polled batch read beyond the disk");
+    }
+    log!("nvme", "polled batch passed");
     Ok(())
 }
 

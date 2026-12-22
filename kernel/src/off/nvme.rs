@@ -59,6 +59,10 @@ impl Disk {
         match *self {}
     }
 
+    pub fn sync_batch<B: BlockBuf>(&self, _op: Op, _items: &mut [(u64, B)]) -> Result<(), Error> {
+        match *self {}
+    }
+
     pub async fn run<B: BlockBuf>(&self, _op: Op, _items: &mut [(u64, B)]) -> Result<(), Error> {
         match *self {}
     }

@@ -52,6 +52,7 @@ print("synchronous read preserved the pending read")
 print("batch of 256 blocks: up to ")
 print("batch of 256 blocks in reverse: up to 24 commands at once")
 print("unaligned buffers passed")
+print("polled batch passed")
 PY
 
 msix_size=${NVME_TEST_MSIX_SIZE:-65}
