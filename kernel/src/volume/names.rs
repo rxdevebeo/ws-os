@@ -272,6 +272,11 @@ pub(super) fn gather(st: &mut State, kernel_only: bool) -> Result<Capture, Error
                 seen: m.freeze(false),
                 fresh: false,
             });
+        } else if m.is_listed() {
+            // Записан другим процессором уже после своего снимка: из списка он
+            // только что взят, и без этого следующая фиксация о записи не
+            // узнала бы.
+            m.relist();
         }
     }
     Ok(capture)

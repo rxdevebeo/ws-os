@@ -451,6 +451,11 @@ impl MemFile {
         }
     }
 
+    /// Менялся ли файл после последнего снимка.
+    pub fn is_listed(&self) -> bool {
+        self.listed.load(Ordering::Acquire)
+    }
+
     /// Вернуть в список файл, взятый из него [`take_changed`].
     pub fn relist(&self) {
         self.listed.store(false, Ordering::Release);
