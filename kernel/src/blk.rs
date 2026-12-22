@@ -431,7 +431,7 @@ unsafe impl Send for Frame {}
 
 impl Frame {
     pub fn new() -> Option<Frame> {
-        crate::memory::alloc_frame().map(Frame)
+        crate::memory::alloc_disk_frame().map(Frame)
     }
 
     /// Кадр сверх запаса ядра ([`crate::memory::alloc_frame_user`]).
@@ -455,7 +455,7 @@ impl BlockBuf for Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        crate::memory::free_frame(self.0);
+        crate::memory::free_disk_frame(self.0);
     }
 }
 

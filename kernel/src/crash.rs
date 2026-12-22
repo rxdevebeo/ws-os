@@ -9,7 +9,8 @@
 //! После загрузки отчёт виден в `boot` (последние
 //! строки) и `boot crash` (весь), `boot clear` его гасит.
 //!
-//! Запись — синхронная, опросом, только на CPU 0. Если очередь диска занята
+//! Запись — синхронная, опросом, только на CPU 0, и без кучи ядра: память —
+//! из отложенного запаса (`memory::crash_mode`). Если очередь диска занята
 //! прерванным кодом (сбой посреди фиксации тома) или запись не удалась,
 //! virtio и NVMe сбрасываются и заводят очередь заново в той же памяти
 //! (`Device::seize`); AHCI так не умеет — отчёта не будет. Вложенная паника
@@ -219,6 +220,7 @@ pub fn early_begin(nvme: &crate::nvme::Selection, mirror: &crate::nvme::Selectio
         );
         return;
     }
+    crate::memory::crash_reserve();
     DEV.store(Box::into_raw(Box::new(disk)), Ordering::Release);
 }
 
@@ -276,6 +278,7 @@ pub fn attach(disk: &mut Device) {
             log!("volume", "crash report area: write error");
         }
     }
+    crate::memory::crash_reserve();
     DEV.store(Box::into_raw(Box::new(disk.clone())), Ordering::Release);
 }
 
@@ -362,7 +365,9 @@ fn save_on_bsp() -> bool {
     if SAVING.swap(true, Ordering::AcqRel) {
         return false;
     }
+    crate::memory::crash_mode(true);
     let seized = save_once();
+    crate::memory::crash_mode(false);
     SAVED.store(true, Ordering::Release);
     seized
 }

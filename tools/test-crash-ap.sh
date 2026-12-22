@@ -68,6 +68,7 @@ for ((round = 1; round <= ${ROUNDS:-3}; round++)); do
     vm=
     grep -aq "ap-panic-test: deliberate kernel panic on CPU [1-9]" "$log" || fail "сбой $round: паники не было"
     grep -aq "crash report saved on the data volume" "$log" || fail "сбой $round: отчёт не записан"
+    ! grep -aq "kernel heap .* inside interrupt vector 0x2" "$log" || fail "сбой $round: отчёт пользуется кучей ядра"
     start plain
     for ((i = 0; i < 60; i++)); do
         grep -aq "the previous boot ended with a kernel failure" "$log" && break

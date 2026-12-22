@@ -199,10 +199,92 @@ impl CountingHeap {
     }
 }
 
+/// Память отчёта о сбое (`crash.rs`). Его пишет CPU 0 из паники или NMI, прервав
+/// что угодно: замок кучи или списка кадров может держать прерванный код, и
+/// обращение к ним зависло бы навсегда. Кадры берутся заранее
+/// ([`crash_reserve`]), раздаются подряд и не возвращаются: за отчётом —
+/// перезагрузка.
+struct CrashMemory {
+    /// Начало запаса в прямом отображении памяти (0 — запаса нет).
+    start: AtomicU64,
+    used: AtomicU64,
+    /// CPU 0 пишет отчёт.
+    active: AtomicBool,
+}
+
+/// На отчёт уходит около 60 КиБ, с повторами команд SCSI — до 100.
+const CRASH_PAGES: u64 = 32;
+static CRASH: CrashMemory = CrashMemory {
+    start: AtomicU64::new(0),
+    used: AtomicU64::new(0),
+    active: AtomicBool::new(false),
+};
+
+impl CrashMemory {
+    /// Выделять отсюда, а не из кучи: отчёт пишется, и это делает CPU 0.
+    fn serves(&self) -> bool {
+        self.active.load(Ordering::Relaxed) && crate::smp::cpu_now() == 0
+    }
+
+    fn holds(&self, at: u64) -> bool {
+        let start = self.start.load(Ordering::Relaxed);
+        start != 0 && (start..start + CRASH_PAGES * PAGE_SIZE).contains(&at)
+    }
+
+    /// Гонок нет: выделяет один CPU 0, и второй отчёт первый не прерывает.
+    fn take(&self, layout: Layout) -> *mut u8 {
+        let start = self.start.load(Ordering::Relaxed);
+        let at = align_up(start + self.used.load(Ordering::Relaxed), layout.align() as u64);
+        let end = at + layout.size() as u64;
+        if end > start + CRASH_PAGES * PAGE_SIZE {
+            return core::ptr::null_mut();
+        }
+        self.used.store(end - start, Ordering::Relaxed);
+        at as *mut u8
+    }
+}
+
+/// Откладывает память для отчёта о сбое; зовётся, когда известен его диск.
+pub fn crash_reserve() {
+    if CRASH.start.load(Ordering::Relaxed) == 0
+        && let Some(phys) = alloc_frames(CRASH_PAGES)
+    {
+        CRASH.start.store(phys_to_virt(phys), Ordering::Relaxed);
+    }
+}
+
+/// CPU 0 пишет отчёт о сбое: с `true` до `false` он не трогает кучу и список
+/// кадров.
+pub fn crash_mode(on: bool) {
+    let reserved = CRASH.start.load(Ordering::Relaxed) != 0;
+    CRASH.active.store(on && reserved, Ordering::Relaxed);
+}
+
+/// Кадр для буфера диска: при записи отчёта о сбое — из его запаса.
+pub fn alloc_disk_frame() -> Option<u64> {
+    if !CRASH.serves() {
+        return alloc_frame();
+    }
+    let page = Layout::from_size_align(PAGE_SIZE as usize, PAGE_SIZE as usize).ok()?;
+    let at = CRASH.take(page) as u64;
+    if at == 0 { None } else { direct_phys(at, PAGE_SIZE) }
+}
+
+/// Возвращает кадр [`alloc_disk_frame`].
+pub fn free_disk_frame(frame: u64) {
+    if !CRASH.serves() && !CRASH.holds(phys_to_virt(frame)) {
+        free_frame(frame);
+    }
+}
+
 // SAFETY: блоки классов — блоки кучи с раскладкой класса; в список попадает
-// только освобождённый блок, и отдаётся он один раз.
+// только освобождённый блок, и отдаётся он один раз. Блоки запаса отчёта о
+// сбое ([`CrashMemory`]) не пересекаются и в кучу не попадают.
 unsafe impl GlobalAlloc for CountingHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if CRASH.serves() {
+            return CRASH.take(layout);
+        }
         #[cfg(debug_assertions)]
         crate::interrupts::heap_in_irq("alloc");
         let timer = Timer::start(Op::HeapAlloc);
@@ -225,6 +307,9 @@ unsafe impl GlobalAlloc for CountingHeap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if CRASH.serves() || CRASH.holds(ptr as u64) {
+            return;
+        }
         #[cfg(debug_assertions)]
         crate::interrupts::heap_in_irq("dealloc");
         let timer = Timer::start(Op::HeapFree);

@@ -87,6 +87,7 @@ for bus in ${BUSES:-blk scsi nvme}; do
         grep -aq "$kind: deliberate" "$log" || fail "$bus, $kind: сбоя не было"
         grep -aq "crash report: disk queue busy, resetting the disk" "$log" || fail "$bus, $kind: очередь была свободна"
         grep -aq "crash report saved on the data volume" "$log" || fail "$bus, $kind: отчёт не записан"
+        ! grep -aq "kernel heap .* inside interrupt vector 0x2" "$log" || fail "$bus, $kind: отчёт пользуется кучей ядра"
         start plain "$bus"
         for ((i = 0; i < 120; i++)); do
             grep -aq "writer\[[0-9]*\]: exited with code" "$log" && break
