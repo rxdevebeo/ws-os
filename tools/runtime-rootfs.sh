@@ -22,7 +22,7 @@ if [[ -z ${PHP_APP+x} ]] && runs php; then
     PHP_APP=
     for recipe in wordpress drupal bookstack; do
         grep -q "\"/app/$recipe/" "$manifest" || continue
-        PHP_APP+=" $("tools/php/$recipe.sh" "${XDG_CACHE_HOME:-$HOME/.cache}/wsos/php-site/$recipe")"
+        PHP_APP+=" $("tools/php/$recipe.sh" "${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/php-site/$recipe")"
     done
     export PHP_APP
 fi

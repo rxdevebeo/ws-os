@@ -7,11 +7,12 @@
 #   SEED_SQL  файл SQL для пустой базы: пользователи, права, таблицы
 #   WITH_PHP=1  основа — tools/php-rootfs.sh (с его PHP_APP, WITH_BUN), а не Bun
 #   BUN       Bun под musl (tools/bun-rootfs.sh)
-#   ROOTFS    каталог, по умолчанию ~/.cache/wsos/rootfs-mariadb (пересоздаётся)
+#   ROOTFS    каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-mariadb (пересоздаётся)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
-export ROOTFS=${ROOTFS:-$cache/rootfs-mariadb}
+built=${WSOS_TARGET_DIR:-$cache/target}
+export ROOTFS=${ROOTFS:-$built/rootfs-mariadb}
 version=12.3.4
 name=mariadb-$version-linux-systemd-x86_64
 sum=26868ab54e3fffa822ffe433537e9c6dde0bdaa45f45a83ef43bd72e29b58baa

@@ -15,10 +15,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 [[ -x $cache/dl-frankenphp/frankenphp && -d $cache/dl-php/root ]] ||
     { echo "skip frankenphp: нет FrankenPHP (tools/fetch-frankenphp.sh, tools/fetch-php.sh)"; exit 0; }
-wordpress=$(tools/frankenphp/wordpress.sh "$cache/frankenphp-site/wordpress")
-laravel=$(tools/frankenphp/laravel.sh "$cache/frankenphp-site/laravel")
+wordpress=$(tools/frankenphp/wordpress.sh "$built/frankenphp-site/wordpress")
+laravel=$(tools/frankenphp/laravel.sh "$built/frankenphp-site/laravel")
 echo '<?php while (true) { $x = ($x ?? 0) + 1; }' >"$wordpress/spin.php"
 cp tools/frankenphp/probe.php "$wordpress/wp-content/mu-plugins/"
 cp tools/php/plant.php "$wordpress/"

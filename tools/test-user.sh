@@ -95,7 +95,7 @@ kill $qemu; wait $qemu 2>/dev/null || true
 
 # Этап 4: программа и файлы — в архиве rootfs ramdisk-контейнера.
 # Вне общей папки VirtualBox (out/): она не разрешает символьные ссылки.
-rootfs=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-test
+rootfs=$WSOS_TARGET_DIR/rootfs-test
 rm -rf "$rootfs"
 mkdir -p "$rootfs/bin" "$rootfs/etc/sub"
 cp "$bin/files" "$rootfs/bin/files"
@@ -117,7 +117,7 @@ printf 'A\n' >"$rootfs/etc/sub/a.txt"
 file_checks=$(cat out/test-user-files.count)
 
 # Этап 5: динамическая программа с glibc этой Linux-системы (ничего не скачивается).
-grootfs=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-glibc
+grootfs=$WSOS_TARGET_DIR/rootfs-glibc
 rm -rf "$grootfs"
 mkdir -p "$grootfs/bin" "$grootfs/lib/x86_64-linux-gnu" "$grootfs/lib64" "$grootfs/etc"
 gcc -O2 -pthread -o "$grootfs/bin/chello" userland/c/chello.c

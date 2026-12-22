@@ -26,7 +26,7 @@ ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
 cp "$keys/client.pub" "$keys/authorized_keys"
 export WSOS_SSH_DIR=$keys
 
-grootfs=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-tables
+grootfs=$WSOS_TARGET_DIR/rootfs-tables
 rm -rf "$grootfs"
 mkdir -p "$grootfs/bin" "$grootfs/lib/x86_64-linux-gnu" "$grootfs/lib64" "$grootfs/tmp"
 gcc -O2 -o "$grootfs/bin/tables" userland/c/tables.c

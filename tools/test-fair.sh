@@ -28,7 +28,7 @@ if tls_bin=$(tools/tls-rs.sh 2>/dev/null); then
     mkdir -p "$secrets/tls"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=wsos.test \
         -addext subjectAltName=DNS:wsos.test -keyout "$secrets/tls/key.pem" -out "$secrets/tls/cert.pem" 2>/dev/null
-    rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-tls tools/bun-rootfs.sh)
+    rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-tls tools/bun-rootfs.sh)
     tls=(SECRETS=$secrets WSOS_TLS_INIT=/bin/wsos-tls)
     export FAIR_H2=1
 else

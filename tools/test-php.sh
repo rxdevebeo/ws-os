@@ -8,8 +8,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 [[ -x $cache/dl-php/root/usr/bin/php84 ]] || { echo "skip php: нет PHP (tools/fetch-php.sh)"; exit 0; }
-site=$(tools/php/wordpress.sh "$cache/php-site/wordpress")
+site=$(tools/php/wordpress.sh "$built/php-site/wordpress")
 cat >"$site/spin.php" <<'P'
 <?php
 // Бесконечный цикл: его обрывает предел времени. Предел из манифеста (20 с

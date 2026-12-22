@@ -55,6 +55,7 @@ wait_log() {
     return 1
 }
 reboot_with() {
+    log_settled
     kill $qemu
     wait $qemu 2>/dev/null || true
     cp "$log" "$log.boot$1"

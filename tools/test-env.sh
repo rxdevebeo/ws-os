@@ -74,6 +74,7 @@ grep -q "^app            FEATURE_X            console  on and off$" <<<"$out" ||
 grep -q "^app            DB_PASSWORD          secret   (secret)$" <<<"$out" || fail "env: $out"
 echo "ok   отказы (PORT, переменная секрета, чужой процесс); env — источник и значения"
 
+log_settled
 kill $qemu
 wait $qemu 2>/dev/null || true
 cp "$log" "$log.boot1"

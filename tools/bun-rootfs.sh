@@ -7,21 +7,22 @@
 #           библиотеки glibc этой Linux-системы (ничего не скачивается)
 #   BUN     путь к bun, по умолчанию ~/.cache/wsos/bun/bun-linux-x64/bun
 #           (для musl — ~/.cache/wsos/bun-musl/bun-linux-x64-musl/bun)
-#   ROOTFS  каталог, по умолчанию ~/.cache/wsos/rootfs-bun[-musl] (пересоздаётся)
+#   ROOTFS  каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-bun[-musl] (пересоздаётся)
 #   TLS_BIN терминатор TLS на Rust (tools/tls-rs.sh) — в /bin/wsos-tls; клиент
 #           ACME из той же сборки (wsos-acme рядом с ним) — в /bin/wsos-acme
 #   NODE_MODULES  каталог node_modules — в /app
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 LIBC=${LIBC:-musl}
 case $LIBC in
 glibc)
     BUN=${BUN:-$cache/bun/bun-linux-x64/bun}
-    rootfs=${ROOTFS:-$cache/rootfs-bun} ;;
+    rootfs=${ROOTFS:-$built/rootfs-bun} ;;
 musl)
     BUN=${BUN:-$cache/bun-musl/bun-linux-x64-musl/bun}
-    rootfs=${ROOTFS:-$cache/rootfs-bun-musl}
+    rootfs=${ROOTFS:-$built/rootfs-bun-musl}
     alpine=$cache/dl-musl/root
     [[ -e $alpine/lib/ld-musl-x86_64.so.1 ]] || { echo "нет библиотек Alpine в $alpine (tools/fetch-musl.sh)" >&2; exit 3; } ;;
 *) echo "LIBC: glibc или musl" >&2; exit 2 ;;

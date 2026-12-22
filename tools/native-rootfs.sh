@@ -5,12 +5,13 @@
 # Нужны tools/fetch-native.sh и цель Rust x86_64-unknown-linux-musl; без них —
 # код 3.
 #   PROGRAMS  ещё программы через пробел (статические файлы) — в /bin
-#   ROOTFS    каталог, по умолчанию ~/.cache/wsos/rootfs-native (пересоздаётся)
+#   ROOTFS    каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-native (пересоздаётся)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 cc=$cache/dl-native/bin/musl-gcc
-rootfs=${ROOTFS:-$cache/rootfs-native}
+rootfs=${ROOTFS:-$built/rootfs-native}
 [[ -x $cc ]] || { echo "нет musl-gcc (tools/fetch-native.sh)" >&2; exit 3; }
 target=$cache/target-native
 (cd userland/native && CC_x86_64_unknown_linux_musl=$cc \

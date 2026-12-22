@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip recovery: нет $BUN"; exit 0; }
 tls_bin=$(tools/tls-rs.sh) || { echo "skip recovery: терминатор на Rust не собрался"; exit 0; }
-rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-tls tools/bun-rootfs.sh)
+rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-tls tools/bun-rootfs.sh)
 source tools/env.sh
 source tools/qemu-server.sh
 

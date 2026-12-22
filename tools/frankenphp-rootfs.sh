@@ -5,14 +5,15 @@
 # (tools/fetch-frankenphp.sh).
 # OpenSSL внутри FrankenPHP ищет openssl.cnf не там: нужна переменная
 # OPENSSL_CONF=/etc/ssl/openssl.cnf, иначе не экспортируются ключи.
-#   ROOTFS   каталог, по умолчанию ~/.cache/wsos/rootfs-frankenphp (пересоздаётся)
+#   ROOTFS   каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-frankenphp (пересоздаётся)
 #   PHP_APP="КАТАЛОГ …"  сайты, которые войдут в образ как /app/ИМЯ
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 bin=$cache/dl-frankenphp/frankenphp
 certs=$cache/dl-php/root/etc/ssl
-rootfs=${ROOTFS:-$cache/rootfs-frankenphp}
+rootfs=${ROOTFS:-$built/rootfs-frankenphp}
 [[ -x $bin ]] || { echo "нет $bin (tools/fetch-frankenphp.sh)" >&2; exit 3; }
 [[ -d $certs ]] || { echo "нет $certs (tools/fetch-php.sh)" >&2; exit 3; }
 rm -rf "$rootfs"

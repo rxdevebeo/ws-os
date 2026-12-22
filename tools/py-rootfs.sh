@@ -15,14 +15,15 @@
 #            tools/test-python.sh
 #   PY_APP   каталог приложения для /app, по умолчанию userland/python; если
 #            в нём есть djapp/manage.py — собирается статика Django
-#   ROOTFS   каталог, по умолчанию ~/.cache/wsos/rootfs-python (пересоздаётся)
+#   ROOTFS   каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-python (пересоздаётся)
 #   PY_SOURCES=1  класть и исходники (трассировки со строками кода)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 PY=${PY:-/usr/bin/python3.12}
 VENV=${VENV:-$cache/pylibs/venv}
-rootfs=${ROOTFS:-$cache/rootfs-python}
+rootfs=${ROOTFS:-$built/rootfs-python}
 PY_PKGS=${PY_PKGS:-fastapi uvicorn uvloop httptools python-multipart django whitenoise sqlalchemy orjson msgspec cryptography bcrypt argon2-cffi pyjwt}
 [[ -x $PY ]] || { echo "нет $PY" >&2; exit 3; }
 [[ -x $VENV/bin/python ]] || { echo "нет окружения $VENV (tools/pylibs-trace.sh)" >&2; exit 3; }

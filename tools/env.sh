@@ -5,6 +5,9 @@
 # флагом --target-dir, а не переменной CARGO_TARGET_DIR: переменную унаследует
 # вложенный `cargo install` из build.rs крейта bootloader и зависнет на
 # блокировке того же каталога.
+# Здесь же всё, что тесты пересобирают с нуля (rootfs-*, php-site): в общем
+# ~/.cache/wsos параллельный прогон подменил бы файлы между двумя загрузками.
+# Там остаётся только скачанное.
 WSOS_TARGET_DIR=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}
 unset CARGO_TARGET_DIR
 

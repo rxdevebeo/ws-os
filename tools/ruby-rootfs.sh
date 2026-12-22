@@ -2,7 +2,7 @@
 # Rootfs с Ruby под musl: /usr/bin/ruby, его библиотека,
 # jemalloc, корневые сертификаты, часовые пояса; приложение — в /app со своими
 # пакетами (/app/vendor/bundle). Печатает путь.
-#   ROOTFS    каталог, по умолчанию ~/.cache/wsos/rootfs-ruby (пересоздаётся)
+#   ROOTFS    каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-ruby (пересоздаётся)
 #   RUBY_APP  каталог приложения; по умолчанию — проверочное (tools/ruby/app.sh).
 #             Расширения его пакетов должны быть собраны под musl этой же
 #             версией Ruby; библиотеки Alpine, которые им нужны, кладутся сами.
@@ -10,7 +10,8 @@ set -euo pipefail
 app=${RUBY_APP:+$(realpath -e "$RUBY_APP")}
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
-rootfs=${ROOTFS:-$cache/rootfs-ruby}
+built=${WSOS_TARGET_DIR:-$cache/target}
+rootfs=${ROOTFS:-$built/rootfs-ruby}
 root=$(tools/ruby/app.sh)
 rm -rf "$rootfs"
 mkdir -p "$rootfs"/{etc/ssl,lib,tmp,data,usr/bin,usr/lib}

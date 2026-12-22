@@ -18,7 +18,7 @@ BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip acme: нет $BUN"; exit 0; }
 python3 -c "import cryptography" 2>/dev/null || { echo "skip acme: нет python3-cryptography"; exit 0; }
 tls_bin=$(tools/tls-rs.sh) || { echo "skip acme: терминатор на Rust не собрался"; exit 0; }
-rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-tls tools/bun-rootfs.sh)
+rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-tls tools/bun-rootfs.sh)
 export HOST_PORT=${HOST_PORT:-18380}
 source tools/qemu-server.sh
 [[ -x $rootfs/bin/wsos-acme ]] || fail "нет /bin/wsos-acme в rootfs"

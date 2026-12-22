@@ -17,7 +17,7 @@ rustup target list --installed | grep -qx wasm32-wasip2 || { echo "skip wasm: н
 source tools/qemu-server.sh
 mkdir -p out
 built=$(tools/wasm/app.sh)
-rootfs=$cache/rootfs-wasm
+rootfs=${WSOS_TARGET_DIR:-$cache/target}/rootfs-wasm
 rm -rf "$rootfs"
 mkdir -p "$rootfs"/{bin,etc,tmp,app}
 cp -L "$built/wasmtime" "$rootfs/bin/"

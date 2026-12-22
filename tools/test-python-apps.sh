@@ -24,6 +24,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 [[ -x /usr/bin/python3.12 ]] || { echo "skip python-apps: нет /usr/bin/python3.12"; exit 0; }
 APPS=${ONLY:-datasette healthchecks httpbin pypiserver} tools/py-realapps.sh >/dev/null
 source tools/qemu-server.sh
@@ -65,7 +66,7 @@ no_denials() {
 }
 
 if [[ -z ${ONLY:-} || $ONLY == datasette ]]; then
-ROOTFS=$cache/rootfs-datasette MANIFEST=manifests/python-datasette.toml start_server python-datasette
+ROOTFS=$built/rootfs-datasette MANIFEST=manifests/python-datasette.toml start_server python-datasette
 wait_http / 600 || fail "Datasette не отвечает: $(tr -d '\r' <"$log" | grep -a 'datasette\[' | tail -5)"
 start=$(date +%s%N)
 get / "fixtures"
@@ -92,7 +93,7 @@ rm -f "$data"
 truncate -s 256M "$data"
 export DATA_DISK=$data
 key="X-Api-Key: wsos-test-api-key-0123456789abcd"
-ROOTFS=$cache/rootfs-healthchecks MANIFEST=manifests/python-healthchecks.toml start_server python-hc
+ROOTFS=$built/rootfs-healthchecks MANIFEST=manifests/python-healthchecks.toml start_server python-hc
 wait_log "seed\[[0-9]*\]: seed:" 900 || fail "миграция или заполнение: $(tr -d '\r' <"$log" | grep -a 'migrate\[\|seed\[\|apps: job' | tail -6)"
 grep -aq "job migrate: exited with code 0" "$log" || fail "миграция"
 wait_log "alerts\[[0-9]*\]: sendalerts is now running" 600 || fail "sendalerts не запустился: $(tr -d '\r' <"$log" | grep -a 'alerts\[' | tail -5)"
@@ -129,7 +130,7 @@ kill $qemu; wait $qemu 2>/dev/null || true
 fi
 
 if [[ -z ${ONLY:-} || $ONLY == httpbin ]]; then
-ROOTFS=$cache/rootfs-httpbin MANIFEST=manifests/python-httpbin.toml start_server python-httpbin
+ROOTFS=$built/rootfs-httpbin MANIFEST=manifests/python-httpbin.toml start_server python-httpbin
 wait_http /get 600 || fail "httpbin не отвечает: $(tr -d '\r' <"$log" | grep -a 'httpbin\[' | tail -5)"
 start=$(date +%s%N)
 get / "httpbin"
@@ -192,7 +193,7 @@ data=out/test-python-pypi-data.img
 rm -f "$data"
 truncate -s 256M "$data"
 export DATA_DISK=$data
-ROOTFS=$cache/rootfs-pypiserver MANIFEST=manifests/python-pypiserver.toml start_server python-pypi
+ROOTFS=$built/rootfs-pypiserver MANIFEST=manifests/python-pypiserver.toml start_server python-pypi
 wait_log "job seed: exited with code 0" 600 || fail "seed: $(tr -d '\r' <"$log" | grep -a 'seed\[' | tail -5)"
 wait_http / 300 || fail "pypiserver не отвечает: $(tr -d '\r' <"$log" | grep -a 'web\[' | tail -5)"
 start=$(date +%s%N)

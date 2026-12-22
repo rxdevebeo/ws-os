@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip tls-set: нет $BUN"; exit 0; }
 tls_bin=$(tools/tls-rs.sh) || { echo "skip tls-set: терминатор на Rust не собрался"; exit 0; }
-rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-tls tools/bun-rootfs.sh)
+rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-tls tools/bun-rootfs.sh)
 source tools/env.sh
 source tools/qemu-server.sh
 
@@ -67,6 +67,7 @@ wait_log() {
 }
 not_after() { date -d "$(openssl x509 -in "$certs/$1.pem" -noout -enddate | cut -d= -f2)" +%s; }
 reboot() {
+    log_settled
     kill $qemu
     wait $qemu 2>/dev/null || true
     cp "$log" "$log.boot$1"

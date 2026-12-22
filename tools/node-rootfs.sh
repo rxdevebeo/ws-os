@@ -3,15 +3,16 @@
 # OpenSSL, ICU со всеми языками), база часовых поясов; userland/node — в /app.
 # Основа — tools/bun-rootfs.sh без самого Bun. Печатает путь к каталогу; код 3,
 # если Node.js нет (tools/fetch-node.sh).
-#   ROOTFS    каталог, по умолчанию ~/.cache/wsos/rootfs-node (пересоздаётся)
+#   ROOTFS    каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-node (пересоздаётся)
 #   WITH_BUN=1  оставить и Bun со скриптами userland/js
 #   TLS_BIN   терминатор TLS — как у tools/bun-rootfs.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 node=$cache/dl-node/root
 [[ -x $node/usr/bin/node ]] || { echo "нет $node/usr/bin/node (tools/fetch-node.sh)" >&2; exit 3; }
-rootfs=$(LIBC=musl ROOTFS=${ROOTFS:-$cache/rootfs-node} tools/bun-rootfs.sh)
+rootfs=$(LIBC=musl ROOTFS=${ROOTFS:-$built/rootfs-node} tools/bun-rootfs.sh)
 if [[ ${WITH_BUN:-0} != 1 ]]; then
     rm -f "$rootfs/bin/bun" "$rootfs"/app/*.js
 fi

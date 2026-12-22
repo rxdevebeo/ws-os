@@ -106,6 +106,7 @@ out=$(console allow ssh add 203.0.113.0/24) || fail "allow ssh add 203: $out"
 echo "ok   С3: изменение SSH ждёт rules confirm, подтверждённое — на томе"
 
 # Перезагрузка: изменения — с тома.
+log_settled
 kill $qemu
 wait $qemu 2>/dev/null || true
 cp "$log" "$log.boot1"

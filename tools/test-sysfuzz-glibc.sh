@@ -35,7 +35,7 @@ seconds=${SYSFUZZ_SECONDS:-300}
 seed=${SYSFUZZ_SEED:-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')}
 seed=0x${seed#0x}
 
-grootfs=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-sysfuzz-glibc
+grootfs=$WSOS_TARGET_DIR/rootfs-sysfuzz-glibc
 rm -rf "$grootfs"
 mkdir -p "$grootfs/bin" "$grootfs/lib/x86_64-linux-gnu" "$grootfs/lib64" "$grootfs/tmp"
 gcc -O2 -o "$grootfs/bin/sysfuzz" userland/c/sysfuzz.c

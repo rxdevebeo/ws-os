@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip static: нет $BUN"; exit 0; }
-rootfs=$(BUN=$BUN ROOTFS=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-static tools/bun-rootfs.sh)
+rootfs=$(BUN=$BUN ROOTFS=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-static tools/bun-rootfs.sh)
 source tools/env.sh
 export HOST_PORT=${HOST_PORT:-18380}
 source tools/qemu-server.sh

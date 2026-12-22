@@ -9,12 +9,13 @@
 # (сверен с файлом сумм выпуска 4 декабря 2026): другой архив
 # под тем же именем — ошибка, не подмена.
 #   BUN     Bun под musl (по умолчанию ~/.cache/wsos/bun-musl/...)
-#   ROOTFS  каталог, по умолчанию ~/.cache/wsos/rootfs-go (пересоздаётся)
+#   ROOTFS  каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-go (пересоздаётся)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 dl=$cache/stack/dl
-export ROOTFS=${ROOTFS:-$cache/rootfs-go}
+export ROOTFS=${ROOTFS:-$built/rootfs-go}
 # имя в кэше, SHA-256, адрес, путь программы в архиве
 releases=(
     "nats.tgz 32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797 https://github.com/nats-io/nats-server/releases/download/v2.15.3/nats-server-v2.15.3-linux-amd64.tar.gz nats-server-v2.15.3-linux-amd64/nats-server"

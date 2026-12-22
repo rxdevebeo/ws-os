@@ -127,6 +127,7 @@ grep -q "^have secret" "$work/first" && want_rc=1
 [[ $rc == "$want_rc" ]] || fail "fleet status после apply: $rc $out"
 echo "ok   fleet.py: отличия видны, apply их убирает"
 
+log_settled
 kill $qemu
 wait $qemu 2>/dev/null || true
 cp "$log" "$log.boot1"

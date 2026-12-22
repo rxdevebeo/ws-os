@@ -201,7 +201,7 @@ for ((end = SECONDS + 240; SECONDS < end; )); do
 done
 [[ $(value gw_instance_restart_failed) == 1 ]] || fail "неудачный перезапуск не посчитан: $(console ps)"
 [[ $(value gw_instance_restarted) == $((restarted + 1)) ]] || fail "gw_instance_restarted $(value gw_instance_restarted), было $restarted"
-grep -aq "restart-hung-failed app" "$log" || fail "неудачного перезапуска нет в журнале"
+until_ok 30 grep -aq "restart-hung-failed app" "$log" || fail "неудачного перезапуска нет в журнале"
 is 200 / || fail "сосед не отвечает"
 echo "ok   замена зависшего не стала готова: посчитана и в журнале, сосед отвечает"
 grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"

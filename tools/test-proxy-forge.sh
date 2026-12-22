@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip proxy-forge: нет $BUN"; exit 0; }
-rootfs=$(BUN=$BUN ROOTFS=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-forge tools/bun-rootfs.sh)
+rootfs=$(BUN=$BUN ROOTFS=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-forge tools/bun-rootfs.sh)
 source tools/qemu-server.sh
 cp tools/tls-forge.js "$rootfs/app/"
 secrets=out/test-proxy-forge-secrets

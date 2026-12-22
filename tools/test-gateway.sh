@@ -72,7 +72,7 @@ kill $qemu; wait $qemu 2>/dev/null || true
 # (userland/c/upclose.c, glibc этой системы): POST, из которого программа не
 # прочла ни байта, повторяется и доходит один раз; прочитанный POST — 502 без
 # повтора; GET повторяется всегда.
-grootfs=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rootfs-upclose
+grootfs=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-upclose
 rm -rf "$grootfs"
 mkdir -p "$grootfs/bin" "$grootfs/lib/x86_64-linux-gnu" "$grootfs/lib64"
 gcc -O2 -o "$grootfs/bin/upclose" userland/c/upclose.c

@@ -18,7 +18,7 @@
 #                     проверка пароля, pip — зависимость проекта (для
 #                     `update`); waitress в образ не кладётся: ему нужен
 #                     pselect6, которого нет в профиле python
-# Всё — в ~/.cache/wsos/realapp; rootfs — ~/.cache/wsos/rootfs-datasette и
+# Всё — в ~/.cache/wsos/realapp; rootfs — $WSOS_TARGET_DIR/rootfs-datasette и
 # rootfs-healthchecks (и rootfs-httpbin, rootfs-pypiserver). Печатает пути
 # к rootfs.
 #   APPS  какие собрать: "datasette healthchecks httpbin pypiserver"
@@ -28,6 +28,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 work=$cache/realapp
 PY=${PY:-/usr/bin/python3.12}
 APPS=${APPS:-datasette healthchecks httpbin pypiserver}
@@ -68,7 +69,7 @@ datasette)
     printf 'def fixture(*a, **k):\n    return (lambda f: f) if not (a and callable(a[0])) else a[0]\n' >"$work/stub/pytest.py"
     (cd "$work/src/datasette" && PYTHONPATH=$work/stub "$work/venv-datasette/bin/python" tests/fixtures.py \
         "$dst/fixtures.db" "$dst/metadata.json" --recreate >/dev/null)
-    VENV=$work/venv-datasette PY_PKGS=datasette PY_APP=$dst ROOTFS=$cache/rootfs-datasette tools/py-rootfs.sh
+    VENV=$work/venv-datasette PY_PKGS=datasette PY_APP=$dst ROOTFS=$built/rootfs-datasette tools/py-rootfs.sh
     ;;
 healthchecks)
     fetch healthchecks https://github.com/healthchecks/healthchecks.git v5.1 484ecda4c6e0ff5779ee417811d58ccfb72c9803
@@ -82,7 +83,7 @@ healthchecks)
     (cd "$dst" && DEBUG=False SECRET_KEY=build-key "$work/venv-healthchecks/bin/python" manage.py collectstatic --noinput -v 0 &&
         DEBUG=False SECRET_KEY=build-key "$work/venv-healthchecks/bin/python" manage.py compress >/dev/null)
     # Пакеты — requirements.txt проекта (extras [argon2], [crypto] — явно) и uvicorn.
-    VENV=$work/venv-healthchecks PY_APP=$dst ROOTFS=$cache/rootfs-healthchecks \
+    VENV=$work/venv-healthchecks PY_APP=$dst ROOTFS=$built/rootfs-healthchecks \
         PY_PKGS="django argon2-cffi django-compressor django-stubs-ext cronsim fido2 minismtpd oncalendar psycopg pycurl pydantic pyjwt cryptography pyotp segno statsd whitenoise uvicorn" \
         tools/py-rootfs.sh
     ;;
@@ -98,7 +99,7 @@ httpbin)
     mkdir -p "$dst"
     VENV=$work/venv-httpbin \
         PY_PKGS="httpbin flask werkzeug jinja2 markupsafe itsdangerous click blinker brotlicffi cffi pycparser decorator six greenlet" \
-        PY_APP=$dst ROOTFS=$cache/rootfs-httpbin tools/py-rootfs.sh
+        PY_APP=$dst ROOTFS=$built/rootfs-httpbin tools/py-rootfs.sh
     ;;
 pypiserver)
     # passlib 1.7.4 — версия из extra [passlib] самого pypiserver (1.9.x
@@ -112,7 +113,7 @@ pypiserver)
     cp userland/python-apps/pypiserver/*.py "$dst/"
     VENV=$work/venv-pypiserver \
         PY_PKGS="pypiserver passlib defusedxml packaging pip" \
-        PY_APP=$dst ROOTFS=$cache/rootfs-pypiserver tools/py-rootfs.sh
+        PY_APP=$dst ROOTFS=$built/rootfs-pypiserver tools/py-rootfs.sh
     ;;
 *) echo "неизвестное приложение $app" >&2; exit 2 ;;
 esac

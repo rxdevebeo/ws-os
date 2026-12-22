@@ -8,6 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 [[ -w /dev/kvm ]] || { echo "нет /dev/kvm: замер не имеет смысла" >&2; exit 3; }
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 export SMP=${SMP:-2} MEMORY=${MEMORY:-3G} PROFILE=${PROFILE:-release} CPU=${CPU:-max} APP_PORT=3000 TIMEOUT=300 WSOS_RESTART=1
 pages=${PAGES:-300}
 mkdir -p out
@@ -68,9 +69,9 @@ site=$(tools/frankenphp/wordpress.sh "$cache/bench-php/wordpress")
 for kind in ${KINDS:-php classic worker}; do
     (
         if [[ $kind == php ]]; then
-            ROOTFS=$(PHP_APP=$site ROOTFS=$cache/rootfs-bench-php tools/php-rootfs.sh)
+            ROOTFS=$(PHP_APP=$site ROOTFS=$built/rootfs-bench-php tools/php-rootfs.sh)
         else
-            ROOTFS=$(PHP_APP=$site ROOTFS=$cache/rootfs-bench-frankenphp tools/frankenphp-rootfs.sh)
+            ROOTFS=$(PHP_APP=$site ROOTFS=$built/rootfs-bench-frankenphp tools/frankenphp-rootfs.sh)
         fi
         export ROOTFS MANIFEST=out/bench-php-$kind.toml DATA_DISK=out/bench-php-$kind-data.img
         manifest "$kind" >"$MANIFEST"

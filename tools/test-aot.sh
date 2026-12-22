@@ -15,10 +15,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
+built=${WSOS_TARGET_DIR:-$cache/target}
 [[ -x $cache/dl-native/bin/musl-gcc ]] || { echo "skip aot: нет musl-gcc (tools/fetch-native.sh)"; exit 0; }
 source tools/qemu-server.sh
 mkdir -p out
-rootfs=${ROOTFS:-$cache/rootfs-aot}
+rootfs=${ROOTFS:-$built/rootfs-aot}
 java=$(tools/java/app.sh)
 dotnet=$(tools/dotnet/app.sh)
 rm -rf "$rootfs"

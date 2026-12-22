@@ -54,6 +54,20 @@ start_server() {
     fail "сервер не запустился за $TIMEOUT с"
 }
 
+# Ядро выводит лог в порт, не задерживая работу, и последние записи приходят
+# позже ответа на команду. Ждёт, пока лог не перестанет расти: перед остановкой
+# QEMU, если тест потом ищет в логе запись о только что сделанном.
+log_settled() {
+    local size=-1 now i
+    for ((i = 0; i < 20; i++)); do
+        now=$(stat -c %s "$log")
+        [[ $now != "$size" ]] || return 0
+        size=$now
+        sleep 1
+    done
+    fail "лог растёт без остановки"
+}
+
 # metric <имя> — значение счётчика из /metrics
 metric() {
     curl --silent --fail --max-time 5 "$url/metrics" | awk -v name="$1" '$1 == name { print $2 }'
