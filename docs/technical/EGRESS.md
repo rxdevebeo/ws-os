@@ -345,6 +345,12 @@ recipient.
   the application sent itself (up to 64 letters, digits, `-` and `_`). While a
   message with that key is queued, a second one is not accepted and the answer
   is the same.
+- Several applications may write to one channel, and a captured one does not
+  stop the others. `queue_max`, `queue_mib`, `per_minute` and `per_day` are
+  split between them equally, and a share that is not used is not lent. Each has
+  its own order and its own pauses. The recipient and the answer get the key with
+  the application name, `shop:order-7`, so nobody can take the key of another
+  application. Limits too small to split are a startup error.
 - `sign` signs the body by
   [Standard Webhooks](https://www.standardwebhooks.com/): `webhook-id`,
   `webhook-timestamp`, `webhook-signature`. The secret is `whsec_…` or any

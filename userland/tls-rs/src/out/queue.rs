@@ -4,6 +4,11 @@
 //!
 //! Файл на сообщение, имя — порядковый номер. У каждого адреса своя очередь
 //! и своя пауза: молчащий получатель не держит остальных.
+//!
+//! В канал с постоянным адресом могут писать несколько программ, и любая из
+//! них бывает взломана. Тогда очередь, пауза, место и пределы — свои у каждой,
+//! а ключ идемпотентности уходит получателю с её именем: чужой ключ нельзя
+//! занять ни здесь, ни у получателя.
 
 use super::policy::{self, Dynamic, Kind};
 use super::quota::{Charge, Denied, Spend};
@@ -38,7 +43,7 @@ struct Message {
     busy: bool,
 }
 
-/// Очередь одного адреса.
+/// Очередь одного адреса или одной программы общего канала.
 struct Peer {
     messages: BTreeMap<u64, Message>,
     failures: u32,
@@ -50,7 +55,8 @@ struct Peer {
 }
 
 struct Table {
-    /// Номер адреса (`targets.rs`); у постоянного — пусто.
+    /// Номер адреса (`targets.rs`); у постоянного — имя программы, а если
+    /// она в канале одна — пусто.
     peers: BTreeMap<String, Peer>,
     count: usize,
     bytes: u64,
@@ -181,7 +187,10 @@ impl Queue {
             let file = format!("{state}/targets-{}", c.name);
             Targets::open(file, &c.name)
         });
-        let (table, broken) = match load(&dir) {
+        // Чья это очередь, у постоянного адреса решают нынешние правила: одна
+        // программа в канале или несколько.
+        let is_shared = matches!(&c.kind, Kind::Queue(q) if q.is_shared());
+        let (table, broken) = match load(&dir, dynamic || is_shared) {
             Ok(table) => (table, None),
             Err(e) => (Table::new(), Some(format!("{}: {e}", dir.display()))),
         };
@@ -225,9 +234,17 @@ impl Queue {
         self.dir.join(seq.to_string())
     }
 
-    /// Принимает сообщение: после ответа оно переживёт перезагрузку.
-    pub fn accept(&self, core: &Core, target: &str, m: &Incoming) -> Result<String, Denied> {
+    /// Принимает сообщение программы `app`: после ответа оно переживёт
+    /// перезагрузку.
+    pub fn accept(
+        &self,
+        core: &Core,
+        app: &str,
+        target: &str,
+        m: &Incoming,
+    ) -> Result<String, Denied> {
         let (c, q) = self.rules(core);
+        let target = if q.is_shared() { app } else { target };
         if self.broken.is_some() {
             return Err(Denied::new(503, "the queue cannot be read"));
         }
@@ -247,6 +264,8 @@ impl Queue {
             return Err(Denied::new(404, "no such address"));
         }
         let id = match m.key {
+            // Двоеточия в ключе не бывает: чужое имя так не подставить.
+            Some(key) if q.is_shared() => format!("{app}:{key}"),
             Some(key) => key.to_string(),
             None => targets::random_id('m')?,
         };
@@ -274,7 +293,21 @@ impl Queue {
             } else {
                 q.max
             };
-            let own = t.peers.get(target).map_or(0, |p| p.messages.len());
+            let peer = t.peers.get(target);
+            let own = peer.map_or(0, |p| p.messages.len());
+            if q.is_shared() {
+                let bytes = peer.map_or(0, |p| p.messages.values().map(|m| m.size).sum::<u64>());
+                if own as u64 >= q.share(q.max as u64) || bytes + size > q.share(q.max_bytes) {
+                    core.warn_hourly(&format!("{}/full/{app}", c.name), || {
+                        format!(
+                            "{}: the share of {app} in the queue is full ({own} messages, {} KiB): its new ones are refused",
+                            c.name,
+                            bytes / 1024
+                        )
+                    });
+                    return Err(Denied::new(503, "the queue of this app is full").retry(60));
+                }
+            }
             if own >= share && t.count < q.max {
                 return Err(Denied::new(503, "the queue of this address is full").retry(60));
             }
@@ -428,7 +461,12 @@ impl Queue {
     fn pick(&self, core: &Core) -> Option<Job> {
         let (c, q) = self.rules(core);
         let now = Instant::now();
-        let at_once = if q.dynamic.is_some() { 1 } else { 4 };
+        // Отправки, на которых получатель молчит, не занимают все потоки.
+        let at_once = if q.dynamic.is_some() {
+            1
+        } else {
+            (4 / q.writers.max(1)).max(1)
+        };
         let mut t = self.lock();
         if now < t.paused_until {
             return None;
@@ -462,6 +500,12 @@ impl Queue {
                     }
                 }
                 if core.store.take(&charge(&c.name, q, &target)).is_err() {
+                    // Своя доля кончилась — остальные программы не ждут.
+                    if q.is_shared() {
+                        peer.not_before =
+                            now + LIMIT_PAUSE.min(minute_share(q.per_minute.map(|n| q.share(n))));
+                        continue;
+                    }
                     t.paused_until = now + LIMIT_PAUSE.min(minute_share(q.per_minute));
                     return None;
                 }
@@ -616,6 +660,32 @@ impl Queue {
         }
         let t = self.lock();
         let silent = t.peers.values().filter(|p| p.failures > 0).count();
+        if q.is_shared() {
+            let _ = writeln!(
+                out,
+                "{}: {} of {} messages wait, {} KiB, {} per app",
+                c.name,
+                t.count,
+                q.max,
+                t.bytes / 1024,
+                q.share(q.max as u64)
+            );
+            for (app, p) in &t.peers {
+                let _ = writeln!(
+                    out,
+                    "{}: {}: {} wait{}",
+                    c.name,
+                    if app.is_empty() { "earlier" } else { app },
+                    p.messages.len(),
+                    if p.failures > 0 {
+                        ", delivery fails"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            return;
+        }
         let _ = writeln!(
             out,
             "{}: {} of {} messages wait, {} KiB{}",
@@ -644,6 +714,15 @@ fn charge(channel: &str, q: &policy::Queue, target: &str) -> Charge {
         .dynamic
         .as_ref()
         .map(|d| spend(format!("{channel}/{target}"), d.per_target_day));
+    if q.is_shared() {
+        // Предел канала остаётся общим: число программ могло смениться днём.
+        let own = format!("{channel}/sent/{target}");
+        let day = q.per_day.map(|n| spend(own.clone(), q.share(n)));
+        return Charge {
+            day: all.into_iter().chain(day).collect(),
+            minute: q.per_minute.map(|n| (own, q.share(n))),
+        };
+    }
     Charge {
         day: all.into_iter().chain(one).collect(),
         minute: q.per_minute.map(|n| (format!("{channel}/sent"), n)),
@@ -673,7 +752,8 @@ impl Table {
     }
 }
 
-fn load(dir: &std::path::Path) -> std::io::Result<Table> {
+/// `is_split` — у канала несколько очередей; иначе всё лежит в одной.
+fn load(dir: &std::path::Path, is_split: bool) -> std::io::Result<Table> {
     std::fs::create_dir_all(dir)?;
     let mut t = Table::new();
     for entry in std::fs::read_dir(dir)? {
@@ -705,7 +785,7 @@ fn load(dir: &std::path::Path) -> std::io::Result<Table> {
             busy: false,
         };
         t.peers
-            .entry(m.target)
+            .entry(if is_split { m.target } else { String::new() })
             .or_insert_with(Peer::new)
             .messages
             .insert(seq, message);
@@ -765,10 +845,12 @@ mod tests {
         let (core, q) = open(&dir, "sign = \"k\"\nforward = [\"X-Tag\"]");
         std::fs::write(dir.join("secrets/k"), "whsec_a2V5").unwrap();
         point(&dir, "http://127.0.0.1:1/x");
-        let id = q.accept(&core, "", &message(None, b"one\n\ntwo")).unwrap();
-        q.accept(&core, "", &message(Some("order-7"), b"{}"))
+        let id = q
+            .accept(&core, "shop", "", &message(None, b"one\n\ntwo"))
             .unwrap();
-        let same = q.accept(&core, "", &message(Some("order-7"), b"{}"));
+        q.accept(&core, "shop", "", &message(Some("order-7"), b"{}"))
+            .unwrap();
+        let same = q.accept(&core, "shop", "", &message(Some("order-7"), b"{}"));
         assert_eq!(same.unwrap(), "order-7");
         assert!(q.step(&core), "tried and failed");
         assert!(!q.step(&core), "the receiver is silent: both wait");
@@ -807,14 +889,19 @@ mod tests {
         let dir = scratch("full");
         let (core, q) = open(&dir, "queue_max = 2\nqueue_mib = 1");
         let big = vec![b'x'; 700 << 10];
-        q.accept(&core, "", &message(None, &big)).unwrap();
+        q.accept(&core, "shop", "", &message(None, &big)).unwrap();
         for _ in 0..2 {
-            let d = q.accept(&core, "", &message(None, &big)).unwrap_err();
+            let d = q
+                .accept(&core, "shop", "", &message(None, &big))
+                .unwrap_err();
             assert_eq!((d.status, d.retry_after), (503, Some(60)));
         }
-        q.accept(&core, "", &message(None, b"small")).unwrap();
+        q.accept(&core, "shop", "", &message(None, b"small"))
+            .unwrap();
         assert_eq!(
-            q.accept(&core, "", &message(None, b"x")).unwrap_err().why,
+            q.accept(&core, "shop", "", &message(None, b"x"))
+                .unwrap_err()
+                .why,
             "the queue is full"
         );
         let warnings = core.owner.warnings.lock().unwrap().clone();
@@ -824,12 +911,16 @@ mod tests {
         std::fs::remove_dir_all(dir.join("queue")).unwrap();
         q.lock().remove("", 1);
         assert_eq!(
-            q.accept(&core, "", &message(None, b"x")).unwrap_err().why,
+            q.accept(&core, "shop", "", &message(None, b"x"))
+                .unwrap_err()
+                .why,
             "the message cannot be saved"
         );
         assert_eq!(q.lock().count, 1);
         for bad in ["", "a b", &"x".repeat(65)] {
-            let d = q.accept(&core, "", &message(Some(bad), b"x")).unwrap_err();
+            let d = q
+                .accept(&core, "shop", "", &message(Some(bad), b"x"))
+                .unwrap_err();
             assert_eq!(d.status, 400);
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -842,7 +933,8 @@ mod tests {
         let server = receiver(vec![500, 204, 400, 503, 503, 503]);
         point(&dir, &format!("{}/x", server.url));
         for id in ["a", "b", "c"] {
-            q.accept(&core, "", &message(Some(id), b"{}")).unwrap();
+            q.accept(&core, "shop", "", &message(Some(id), b"{}"))
+                .unwrap();
         }
         // «a» — 500 и ждёт, «b» доставлено, «c» отвергнуто навсегда.
         assert!(q.step(&core) && q.step(&core) && q.step(&core) && !q.step(&core));
@@ -884,7 +976,8 @@ mod tests {
         let server = receiver(vec![403, 403, 403, 403, 401, 204]);
         point(&dir, &format!("{}/x", server.url));
         for id in ["a", "b", "c", "d", "e", "f"] {
-            q.accept(&core, "", &message(Some(id), b"{}")).unwrap();
+            q.accept(&core, "shop", "", &message(Some(id), b"{}"))
+                .unwrap();
         }
         for _ in 0..6 {
             assert!(q.step(&core));
@@ -902,8 +995,10 @@ mod tests {
         let (core, q) = open(&dir, "per_day = 1");
         let server = receiver(vec![503, 204]);
         point(&dir, &format!("{}/x", server.url));
-        q.accept(&core, "", &message(Some("a"), b"{}")).unwrap();
-        q.accept(&core, "", &message(Some("b"), b"{}")).unwrap();
+        q.accept(&core, "shop", "", &message(Some("a"), b"{}"))
+            .unwrap();
+        q.accept(&core, "shop", "", &message(Some("b"), b"{}"))
+            .unwrap();
         // Повтор места в квоте не занимает.
         assert!(q.step(&core));
         assert!(!q.step(&core));
@@ -929,12 +1024,16 @@ mod tests {
         let d = q.rules(&core).1.dynamic.as_ref().unwrap();
         let targets = q.targets.as_ref().unwrap();
         let (id, ..) = targets.add(&core, d, "https://a.example.com/").unwrap();
-        let none = q.accept(&core, "t0", &message(None, b"{}")).unwrap_err();
+        let none = q
+            .accept(&core, "shop", "t0", &message(None, b"{}"))
+            .unwrap_err();
         assert_eq!(none.status, 404);
-        q.accept(&core, &id, &message(None, b"{}")).unwrap();
-        q.accept(&core, &id, &message(None, b"{}")).unwrap();
+        q.accept(&core, "shop", &id, &message(None, b"{}")).unwrap();
+        q.accept(&core, "shop", &id, &message(None, b"{}")).unwrap();
         // Половина очереди: остальное — другим адресам.
-        let own = q.accept(&core, &id, &message(None, b"{}")).unwrap_err();
+        let own = q
+            .accept(&core, "shop", &id, &message(None, b"{}"))
+            .unwrap_err();
         assert_eq!(own.why, "the queue of this address is full");
         assert!(!q.step(&core), "held");
         targets.approve(&id).unwrap();
@@ -952,5 +1051,167 @@ mod tests {
         let left = std::fs::read_dir(dir.join("queue/hooks")).unwrap().count();
         assert_eq!(left, 0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const SHARED: &str = "[app.shop]\nlisten = 7001\nchannels = [\"mail\"]\n[app.blog]\nlisten = 7002\nchannels = [\"mail\"]\n[channel.mail]\nto = \"secret:url\"\noverflow = \"queue\"\n";
+
+    fn open_shared(dir: &Path, extra: &str) -> (Core, Queue) {
+        let core = test_core(dir, &format!("{SHARED}{extra}\n"));
+        let queue = Queue::open(&core, 0, &dir.display().to_string());
+        (core, queue)
+    }
+
+    /// Взломанная программа заранее занимает угаданный ключ соседки: письмо
+    /// соседки всё равно принято и уходит со своим ключом.
+    #[test]
+    fn a_key_of_one_app_does_not_swallow_a_message_of_another() {
+        let dir = scratch("sharedkey");
+        let (core, q) = open_shared(&dir, "");
+        let key = Some("order-7");
+        q.accept(&core, "blog", "", &message(key, b"fake")).unwrap();
+        let id = q.accept(&core, "shop", "", &message(key, b"real")).unwrap();
+        assert_eq!(id, "shop:order-7");
+        let again = q.accept(&core, "shop", "", &message(key, b"real"));
+        assert_eq!(again.unwrap(), id);
+        assert_eq!(q.lock().count, 2);
+        let named = message(Some("shop:order-8"), b"fake");
+        assert_eq!(q.accept(&core, "blog", "", &named).unwrap_err().status, 400);
+        // После перезапуска ключи всё так же раздельны.
+        drop(q);
+        let (core, q) = open_shared(&dir, "");
+        assert_eq!(
+            q.accept(&core, "shop", "", &message(key, b"real")).unwrap(),
+            id
+        );
+        assert_eq!(q.lock().count, 2);
+        let server = receiver(vec![204, 204]);
+        point(&dir, &format!("{}/x", server.url));
+        assert!(q.step(&core) && q.step(&core));
+        let seen = server.requests();
+        let sent = |id: &str, body: &str| {
+            let id = format!("Idempotency-Key: {id}\r\n");
+            seen.iter().any(|r| r.contains(&id) && r.ends_with(body))
+        };
+        assert!(sent("shop:order-7", "real") && sent("blog:order-7", "fake"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_app_does_not_take_the_queue_of_another() {
+        let dir = scratch("sharedfull");
+        let (core, q) = open_shared(&dir, "queue_max = 5\nqueue_mib = 1");
+        for _ in 0..2 {
+            q.accept(&core, "blog", "", &message(None, b"x")).unwrap();
+        }
+        let full = q
+            .accept(&core, "blog", "", &message(None, b"x"))
+            .unwrap_err();
+        assert_eq!(
+            (full.status, full.why.as_str()),
+            (503, "the queue of this app is full")
+        );
+        // Место в байтах — тоже поровну.
+        let big = vec![b'x'; 300 << 10];
+        q.accept(&core, "shop", "", &message(None, &big)).unwrap();
+        assert!(q.accept(&core, "shop", "", &message(None, &big)).is_err());
+        q.accept(&core, "shop", "", &message(None, b"x")).unwrap();
+        let warnings = core.owner.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("the share of blog"), "{warnings:?}");
+        let mut status = String::new();
+        q.status(&core, &mut status);
+        assert_eq!(
+            status,
+            "mail: 4 of 5 messages wait, 300 KiB, 2 per app\nmail: blog: 2 wait\nmail: shop: 2 wait\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Свой суточный и минутный предел: исчерпала одна — вторая отправляет.
+    #[test]
+    fn one_app_does_not_spend_the_limits_of_another() {
+        for limit in ["per_day = 2", "per_minute = 2"] {
+            let dir = scratch("sharedlimit");
+            let (core, q) = open_shared(&dir, limit);
+            for id in ["a", "b", "c"] {
+                q.accept(&core, "blog", "", &message(Some(id), b"{}"))
+                    .unwrap();
+            }
+            let server = receiver(vec![204, 204]);
+            point(&dir, &format!("{}/x", server.url));
+            assert!(q.step(&core), "{limit}");
+            assert!(!q.step(&core), "{limit}: blog has used its share");
+            q.accept(&core, "shop", "", &message(Some("a"), b"{}"))
+                .unwrap();
+            assert!(q.step(&core), "{limit}: shop has its own");
+            assert_eq!(q.lock().count, 2);
+            assert!(server.requests()[1].contains("Idempotency-Key: shop:a\r\n"));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Сообщения, на которых получатель молчит или отвечает ошибкой, держат
+    /// только свою программу.
+    #[test]
+    fn failures_of_one_app_do_not_hold_another() {
+        let dir = scratch("sharedslow");
+        let (core, q) = open_shared(&dir, "");
+        for id in ["a", "b", "c", "d"] {
+            q.accept(&core, "blog", "", &message(Some(id), b"{}"))
+                .unwrap();
+        }
+        q.accept(&core, "shop", "", &message(Some("a"), b"{}"))
+            .unwrap();
+        let jobs: Vec<Job> = std::iter::from_fn(|| q.pick(&core)).collect();
+        let of = |app: &str| jobs.iter().filter(|j| j.target == app).count();
+        assert_eq!((of("blog"), of("shop")), (2, 1));
+        for job in jobs.iter().filter(|j| j.target == "blog") {
+            q.finish(&core, job, Err("silence".into()));
+        }
+        assert!(q.pick(&core).is_none(), "blog waits");
+        q.accept(&core, "shop", "", &message(Some("b"), b"{}"))
+            .unwrap();
+        assert_eq!(q.pick(&core).unwrap().id, "shop:b");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Сообщений и очередей.
+    fn sizes(q: &Queue) -> (usize, usize) {
+        let t = q.lock();
+        (t.count, t.peers.len())
+    }
+
+    /// Очередь переживает выпуск, в котором канал стал общим или перестал.
+    #[test]
+    fn the_queue_survives_a_change_of_writers() {
+        let dir = scratch("writers");
+        let (core, q) = open(&dir, "");
+        q.accept(&core, "shop", "", &message(Some("a"), b"{}"))
+            .unwrap();
+        drop(q);
+        let (core, q) = open_shared(&dir, "");
+        q.accept(&core, "shop", "", &message(Some("b"), b"{}"))
+            .unwrap();
+        assert_eq!(sizes(&q), (2, 2));
+        drop((core, q));
+        let (core, q) = open(&dir, "");
+        assert_eq!(sizes(&q), (2, 1));
+        let server = receiver(vec![204, 204]);
+        point(&dir, &format!("{}/x", server.url));
+        assert!(q.step(&core) && q.step(&core));
+        assert_eq!(q.lock().count, 0);
+        let seen = server.requests();
+        assert!(seen[0].contains("Idempotency-Key: a\r\n"));
+        assert!(seen[1].contains("Idempotency-Key: shop:b\r\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_share_too_small_for_an_app_is_an_error() {
+        for few in ["per_day = 1", "per_minute = 1", "queue_max = 1"] {
+            let e = policy::Policy::parse(&format!("{SHARED}{few}\n")).unwrap_err();
+            assert!(e.contains("2 apps share"), "{e}");
+            assert!(policy::Policy::parse(&rules(few)).is_ok());
+        }
     }
 }

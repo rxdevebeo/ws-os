@@ -240,10 +240,10 @@ fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answe
                 .find(|q| q.channel == i)
                 .ok_or_else(|| Denied::new(503, "no queue"))?;
             match &q.dynamic {
-                Some(d) => dynamic(&gate.core, c, d, queue, r, rest).map(Some),
+                Some(d) => dynamic(&gate.core, app, c, d, queue, r, rest).map(Some),
                 None => {
                     only_post(r, rest)?;
-                    enqueue(&gate.core, c, queue, "", r).map(Some)
+                    enqueue(&gate.core, app, c, queue, "", r).map(Some)
                 }
             }
         }
@@ -327,6 +327,7 @@ fn alert(merge: Option<&Merge>, app: &App, r: &Incoming) -> Result<(u16, String)
 
 fn enqueue(
     core: &Core,
+    app: &App,
     c: &Channel,
     queue: &Queue,
     target: &str,
@@ -346,7 +347,7 @@ fn enqueue(
         headers: forwarded(c, r).filter(|(n, _)| !key(n)).collect(),
         body: &r.body,
     };
-    let id = queue.accept(core, target, &m)?;
+    let id = queue.accept(core, &app.name, target, &m)?;
     Ok((202, format!("{{\"id\":{}}}\n", json(&id))))
 }
 
@@ -363,6 +364,7 @@ fn forwarded<'a>(c: &'a Channel, r: &'a Incoming) -> impl Iterator<Item = (&'a s
 /// сообщение.
 fn dynamic(
     core: &Core,
+    app: &App,
     c: &Channel,
     d: &Dynamic,
     queue: &Queue,
@@ -407,7 +409,7 @@ fn dynamic(
             queue.forget(id);
             Ok((200, "{\"removed\":true}\n".into()))
         }
-        (Method::Post, [id]) => enqueue(core, c, queue, id, r),
+        (Method::Post, [id]) => enqueue(core, app, c, queue, id, r),
         _ => Err(Denied::new(
             404,
             "the path is /CHANNEL/targets or /CHANNEL/ID",

@@ -207,6 +207,37 @@ pub struct Queue {
     pub keep_s: u64,
     /// Коды, после которых повтор бесполезен, сверх обычных.
     pub finals: Vec<u16>,
+    /// Сколько программ пишет в канал: место и пределы у них поровну.
+    pub writers: usize,
+}
+
+/// Доля одной программы в очереди — не меньше: в неё помещается сообщение
+/// наибольшего размера с заголовками.
+const MIN_SHARE: u64 = 320 * 1024;
+
+impl Queue {
+    /// В канал пишет не одна программа, и друг другу они не верят.
+    pub fn is_shared(&self) -> bool {
+        self.writers > 1
+    }
+
+    /// Доля одной программы в пределе канала.
+    pub fn share(&self, limit: u64) -> u64 {
+        limit / self.writers.max(1) as u64
+    }
+
+    /// Каждой программе общего канала хватает её доли.
+    fn check_shares(&self) -> Result<(), String> {
+        let short = |limit: Option<u64>| limit.is_some_and(|n| self.share(n) == 0);
+        let few = short(self.per_minute) || short(self.per_day) || short(Some(self.max as u64));
+        if self.is_shared() && (few || self.share(self.max_bytes) < MIN_SHARE) {
+            return Err(format!(
+                "{} apps share per_minute, per_day, queue_max and queue_mib equally: raise them or give each app its own channel",
+                self.writers
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -296,7 +327,7 @@ impl Policy {
             }
             apps.push(app);
         }
-        for (i, c) in channels.iter().enumerate() {
+        for (i, c) in channels.iter_mut().enumerate() {
             let fed = matches!(
                 c.kind,
                 Kind::Merge { kernel: true, .. } | Kind::Lines { .. }
@@ -311,6 +342,11 @@ impl Policy {
                     "channel {}: with to = \"dynamic\" it belongs to one app",
                     c.name
                 ));
+            }
+            if let Kind::Queue(q) = &mut c.kind {
+                q.writers = writers;
+                q.check_shares()
+                    .map_err(|e| format!("channel {}: {e}", c.name))?;
             }
         }
         if channels.is_empty() {
@@ -1124,6 +1160,7 @@ fn parse_queue(s: &Section, to: &str) -> Result<Queue, String> {
             .unwrap_or(16)
             .saturating_mul(1 << 20),
         keep_s: k.duration("keep", 3 * 86400)?.max(1),
+        writers: 1,
     })
 }
 
