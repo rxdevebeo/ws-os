@@ -113,7 +113,17 @@ if [[ ${BOOT_BUS:-default} == nvme ]]; then
             -device nvme-ns,bus=peerboot,drive=bootpeer,nsid=1)
     fi
 fi
+# VIRTIO_LEGACY=1 — старый интерфейс virtio (порты, без 1.0), как у машин `e2` в
+# Compute Engine. Там кольца длиннее, чем нужно ядру, и нет списков дескрипторов
+# вне кольца — поэтому и здесь так же.
+vio=,disable-legacy=on vio_blk= vio_scsi=
 net_bus=()
+if [[ -n ${VIRTIO_LEGACY:-} ]]; then
+    vio=,disable-legacy=off,disable-modern=on,indirect_desc=off
+    vio_blk=,queue-size=1024 vio_scsi=,virtqueue_size=1024
+    rng=(-device "virtio-rng-pci$vio")
+    net_bus=("$vio,rx_queue_size=1024")
+fi
 if [[ $MACHINE == hetzner ]]; then
     [[ $FIRMWARE == bios ]] || { echo "MACHINE=hetzner: нужен FIRMWARE=bios" >&2; exit 2; }
     MACHINE=q35
@@ -154,7 +164,7 @@ if [[ -n ${DATA_DISK:-} ]]; then
     fi
     case ${DATA_BUS:-blk} in
         scsi)
-            data=(-device virtio-scsi-pci,id=scsi9,disable-legacy=on "${data_drive[@]}" -device scsi-hd,id=datadev,drive=data,bus=scsi9.0,scsi-id=0,lun=0)
+            data=(-device "virtio-scsi-pci,id=scsi9$vio$vio_scsi" "${data_drive[@]}" -device scsi-hd,id=datadev,drive=data,bus=scsi9.0,scsi-id=0,lun=0)
             ;;
         nvme)
             [[ $MACHINE == q35 ]] || { echo "DATA_BUS=nvme: нужен q35" >&2; exit 2; }
@@ -169,7 +179,7 @@ if [[ -n ${DATA_DISK:-} ]]; then
             data=("${data_drive[@]}" -device ide-hd,drive=data,bus=ide.2)
             ;;
         *)
-            data=("${data_drive[@]}" -device virtio-blk-pci,drive=data,disable-legacy=on)
+            data=("${data_drive[@]}" -device "virtio-blk-pci,drive=data$vio$vio_blk")
             ;;
     esac
 fi
@@ -191,7 +201,7 @@ if [[ -n ${RELEASE_DISK:-} ]]; then
         fi
         data+=(-device "nvme-ns,bus=nvme0,drive=releases,nsid=$nsid,logical_block_size=$lba,physical_block_size=$lba")
     else
-        data+=(-device virtio-blk-pci,drive=releases,disable-legacy=on)
+        data+=(-device "virtio-blk-pci,drive=releases$vio$vio_blk")
     fi
 fi
 # Диск хранилища /files (этап 17) — последним: том и выпуски берут свои
@@ -199,9 +209,9 @@ fi
 if [[ -n ${FILES_DISK:-} ]]; then
     data+=(-drive if=none,id=files,format=raw,cache=writeback,file="$FILES_DISK")
     if [[ ${FILES_BUS:-blk} == scsi ]]; then
-        data+=(-device virtio-scsi-pci,id=scsi8,disable-legacy=on -device scsi-hd,drive=files,bus=scsi8.0,scsi-id=0,lun=0)
+        data+=(-device "virtio-scsi-pci,id=scsi8$vio$vio_scsi" -device scsi-hd,drive=files,bus=scsi8.0,scsi-id=0,lun=0)
     else
-        data+=(-device virtio-blk-pci,drive=files,disable-legacy=on)
+        data+=(-device "virtio-blk-pci,drive=files$vio$vio_blk")
     fi
 fi
 qmp=()

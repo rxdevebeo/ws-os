@@ -54,6 +54,12 @@ pub trait Transport {
     /// Ref: 2.6.2 Legacy Interfaces: A Note on Virtqueue Layout
     fn requires_legacy_layout(&self) -> bool;
 
+    /// WSOS: whether the device alone sets the queue size, and rings must have exactly
+    /// [`Self::max_queue_size`] entries (virtio 1.2, 4.1.5.1.3.1: the legacy PCI interface).
+    fn fixed_queue_size(&self) -> bool {
+        false
+    }
+
     /// Sets up the given queue.
     fn queue_set(
         &mut self,

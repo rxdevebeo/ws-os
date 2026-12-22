@@ -275,7 +275,6 @@ fn plausible(seed: &[u8; 32]) -> bool {
 pub fn virtio_seed() -> Option<[u8; 32]> {
     use virtio_drivers::device::rng::VirtIORng;
     use virtio_drivers::transport::DeviceType;
-    use virtio_drivers::transport::pci::PciTransport;
     use virtio_drivers::transport::pci::bus::{Command, PciRoot};
     use virtio_drivers::transport::pci::virtio_device_type;
 
@@ -287,7 +286,7 @@ pub fn virtio_seed() -> Option<[u8; 32]> {
         df,
         Command::IO_SPACE | Command::MEMORY_SPACE | Command::BUS_MASTER,
     );
-    let transport = PciTransport::new::<crate::virtio::KernelHal, _>(&mut root, df).ok()?;
+    let transport = crate::virtio::pci::open(&mut root, df).ok()?;
     let mut device = VirtIORng::<crate::virtio::KernelHal, _>::new(transport).ok()?;
     let mut seed = [0u8; 32];
     let mut filled = 0;

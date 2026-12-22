@@ -4,6 +4,8 @@ use crate::memory::{self, PAGE_SIZE};
 use core::ptr::NonNull;
 use virtio_drivers::{BufferDirection, Hal, PhysAddr};
 
+pub mod pci;
+
 pub struct KernelHal;
 
 /// Кадры отскока для `share` на случай, когда кадры кончились (FAILURES Я3).

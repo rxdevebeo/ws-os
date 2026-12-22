@@ -24,6 +24,10 @@ pub struct VirtIONetRaw<H: Hal, T: Transport, const QUEUE_SIZE: usize> {
     send_queue: VirtQueue<H, QUEUE_SIZE>,
     /// Whether `num_buffers` is missing in the `virtio_net_hdr` struct.
     pub(crate) legacy_header: bool,
+    /// WSOS: the header of a sent frame needs a descriptor of its own: a legacy device without
+    /// `ANY_LAYOUT` (virtio 1.2, 5.1.6.6.1). Received frames need not: Linux gives such devices
+    /// one buffer, too.
+    split_header: bool,
     /// WSOS: the device takes partial checksums (`CSUM`) and TCPv4
     /// segmentation offload (`HOST_TSO4`), as negotiated.
     offload: (bool, bool),
@@ -62,6 +66,10 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         if merge && offload && transport.read_device_features() & merging.bits() == merging.bits() {
             wanted = wanted | merging | Features::GUEST_TSO4 | Features::GUEST_TSO6;
         }
+        // The bit is reserved for devices with virtio 1.0.
+        if transport.requires_legacy_layout() {
+            wanted = wanted | Features::ANY_LAYOUT;
+        }
         let negotiated_features = transport.begin_init(wanted)?;
         info!("negotiated_features {:?}", negotiated_features);
 
@@ -92,6 +100,8 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
             send_queue,
             legacy_header: !negotiated_features.contains(Features::VERSION_1)
                 && !negotiated_features.contains(Features::MRG_RXBUF),
+            split_header: !negotiated_features.contains(Features::VERSION_1)
+                && !negotiated_features.contains(Features::ANY_LAYOUT),
             offload: (
                 negotiated_features.contains(Features::CSUM),
                 negotiated_features.contains(Features::CSUM | Features::HOST_TSO4),
@@ -202,14 +212,18 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         }
     }
 
-    /// Whether the length of the transmit buffer is valid.
-    fn check_tx_buf_len(&self, tx_buf: &[u8]) -> Result<()> {
-        let hdr_size = if self.legacy_header {
+    fn header_len(&self) -> usize {
+        if self.legacy_header {
             size_of::<VirtioNetHdrLegacy>()
         } else {
             size_of::<VirtioNetHdr>()
-        };
-        if tx_buf.len() < hdr_size {
+        }
+    }
+
+    /// Whether the length of the transmit buffer is valid.
+    fn check_tx_buf_len(&self, tx_buf: &[u8]) -> Result<()> {
+        // WSOS: a descriptor may not be empty.
+        if tx_buf.len() < self.header_len() + usize::from(self.split_header) {
             warn!("Transmit buffer len {} is too small", tx_buf.len());
             Err(Error::InvalidParam)
         } else {
@@ -264,8 +278,15 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
     /// [`transmit_complete`]: Self::transmit_complete
     pub unsafe fn transmit_begin(&mut self, tx_buf: &[u8]) -> Result<u16> {
         self.check_tx_buf_len(tx_buf)?;
-        // SAFETY: The caller promises that `tx_buf` is not accessed before the request completes.
-        let token = unsafe { self.send_queue.add(&[tx_buf], &mut [])? };
+        let token = if self.split_header {
+            let (header, frame) = tx_buf.split_at(self.header_len());
+            // SAFETY: As below.
+            unsafe { self.send_queue.add(&[header, frame], &mut [])? }
+        } else {
+            // SAFETY: The caller promises that `tx_buf` is not accessed before the request
+            // completes.
+            unsafe { self.send_queue.add(&[tx_buf], &mut [])? }
+        };
         if self.send_queue.should_notify() {
             self.transport.notify(QUEUE_TRANSMIT);
         }
@@ -289,9 +310,17 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
     ///
     /// [`transmit_begin`]: Self::transmit_begin
     pub unsafe fn transmit_complete(&mut self, token: u16, tx_buf: &[u8]) -> Result<usize> {
-        // SAFETY: The caller promises that `tx_buf` is the same one passed to the corresponding
-        // call to `transmit_begin`.
-        let len = unsafe { self.send_queue.pop_used(token, &[tx_buf], &mut [])? };
+        let len = if self.split_header {
+            let (header, frame) = tx_buf
+                .split_at_checked(self.header_len())
+                .ok_or(Error::InvalidParam)?;
+            // SAFETY: As below.
+            unsafe { self.send_queue.pop_used(token, &[header, frame], &mut [])? }
+        } else {
+            // SAFETY: The caller promises that `tx_buf` is the same one passed to the
+            // corresponding call to `transmit_begin`.
+            unsafe { self.send_queue.pop_used(token, &[tx_buf], &mut [])? }
+        };
         Ok(len as usize)
     }
 
@@ -354,11 +383,7 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         // SAFETY: The caller promises that `rx_buf` is the same one passed to the corresponding
         // call to `receive_begin`.
         let len = unsafe { self.recv_queue.pop_used(token, &[], &mut [rx_buf])? } as usize;
-        let hdr_size = if self.legacy_header {
-            size_of::<VirtioNetHdrLegacy>()
-        } else {
-            size_of::<VirtioNetHdr>()
-        };
+        let hdr_size = self.header_len();
         let packet_len = len.checked_sub(hdr_size).ok_or(Error::IoError)?;
         Ok((hdr_size, packet_len))
     }

@@ -50,6 +50,10 @@ pub struct VirtQueue<H: Hal, const SIZE: usize> {
     avail: NonNull<AvailRing<SIZE>>,
     /// Used ring
     used: NonNull<UsedRing<SIZE>>,
+    /// WSOS: entries in the rings, a power of 2. More than `SIZE` when the device alone sets the
+    /// size (`Transport::fixed_queue_size`): the driver then uses the first `SIZE` descriptors,
+    /// and the fields past the ring are not where `AvailRing` and `UsedRing` have them.
+    slots: u16,
 
     /// The index of queue
     queue_idx: u16,
@@ -100,16 +104,24 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             return Err(Error::InvalidParam);
         }
         let size = SIZE as u16;
+        let slots = if transport.fixed_queue_size() {
+            u16::try_from(transport.max_queue_size(idx))
+                .ok()
+                .filter(|n| n.is_power_of_two())
+                .ok_or(Error::InvalidParam)?
+        } else {
+            size
+        };
 
         let layout = if transport.requires_legacy_layout() {
-            VirtQueueLayout::allocate_legacy(size)?
+            VirtQueueLayout::allocate_legacy(slots)?
         } else {
-            VirtQueueLayout::allocate_flexible(size)?
+            VirtQueueLayout::allocate_flexible(slots)?
         };
 
         transport.queue_set(
             idx,
-            size.into(),
+            slots.into(),
             layout.descriptors_paddr(),
             layout.driver_area_paddr(),
             layout.device_area_paddr(),
@@ -138,6 +150,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             desc,
             avail,
             used,
+            slots,
             queue_idx: idx,
             num_used: 0,
             free_head: 0,
@@ -173,7 +186,8 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         if transport.queue_used(self.queue_idx) {
             return Err(Error::AlreadyUsed);
         }
-        if transport.max_queue_size(self.queue_idx) < SIZE as u32 {
+        let max = transport.max_queue_size(self.queue_idx);
+        if max < SIZE as u32 || (transport.fixed_queue_size() && max != u32::from(self.slots)) {
             return Err(Error::InvalidParam);
         }
         #[cfg(feature = "alloc")]
@@ -191,8 +205,9 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         // SAFETY: The pointers are valid for the types they point to for as long as `self.layout`
         // lives, all-zero bytes are valid for both rings, and the device doesn't access them.
         unsafe {
-            self.avail.as_ptr().write_bytes(0, 1);
-            self.used.as_ptr().write_bytes(0, 1);
+            let (_, avail, used) = queue_part_sizes(self.slots);
+            self.avail.cast::<u8>().as_ptr().write_bytes(0, avail);
+            self.used.cast::<u8>().as_ptr().write_bytes(0, used);
         }
         for i in 0..SIZE as u16 {
             self.write_desc(i);
@@ -205,12 +220,38 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         self.set_dev_notify(self.dev_notify);
         transport.queue_set(
             self.queue_idx,
-            SIZE as u32,
+            self.slots.into(),
             self.layout.descriptors_paddr(),
             self.layout.driver_area_paddr(),
             self.layout.device_area_paddr(),
         );
         Ok(())
+    }
+
+    /// WSOS: the available ring entry for index `idx`.
+    fn avail_entry(&self, idx: u16) -> *mut u16 {
+        let slot = usize::from(idx & (self.slots - 1));
+        // SAFETY: the ring has `slots` entries (`queue_part_sizes`) after `flags` and `idx`.
+        unsafe { self.avail.cast::<u16>().as_ptr().add(2 + slot) }
+    }
+
+    /// WSOS: `used_event`, past the available ring.
+    fn used_event(&self) -> &AtomicU16 {
+        // SAFETY: as in `avail_entry`; the memory lives as long as `self.layout`.
+        unsafe { &*self.avail.cast::<AtomicU16>().as_ptr().add(2 + usize::from(self.slots)) }
+    }
+
+    /// WSOS: the used ring entry for index `idx`.
+    fn used_entry(&self, idx: u16) -> *mut UsedElem {
+        let slot = usize::from(idx & (self.slots - 1));
+        // SAFETY: the ring has `slots` entries (`queue_part_sizes`) after `flags` and `idx`.
+        unsafe { self.used.cast::<u16>().as_ptr().add(2).cast::<UsedElem>().add(slot) }
+    }
+
+    /// WSOS: `avail_event`, past the used ring.
+    fn avail_event(&self) -> &AtomicU16 {
+        // SAFETY: as in `used_entry`; the memory lives as long as `self.layout`.
+        unsafe { &*self.used.cast::<AtomicU16>().as_ptr().add(2 + 4 * usize::from(self.slots)) }
     }
 
     /// Add buffers to the virtqueue, return a token.
@@ -255,10 +296,9 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         #[cfg(not(feature = "alloc"))]
         let head = self.add_direct(inputs, outputs);
 
-        let avail_slot = self.avail_idx & (SIZE as u16 - 1);
-        // SAFETY: `self.avail` is properly aligned, dereferenceable and initialised.
+        // SAFETY: `avail_entry` points into the available ring, which only the driver writes.
         unsafe {
-            (*self.avail.as_ptr()).ring[avail_slot as usize] = head;
+            self.avail_entry(self.avail_idx).write(head);
         }
 
         // Write barrier so that device sees changes to descriptor table and available ring before
@@ -413,13 +453,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             } else {
                 self.last_used_idx.wrapping_sub(1)
             };
-            // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable, readable
-            // instance of `AvailRing`.
-            unsafe {
-                (*self.avail.as_ptr())
-                    .used_event
-                    .store(used_event, Ordering::Release)
-            }
+            self.used_event().store(used_event, Ordering::Release);
         } else {
             // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable, readable
             // instance of `AvailRing`.
@@ -445,9 +479,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         fence(Ordering::SeqCst);
         let old = core::mem::replace(&mut self.checked_idx, self.avail_idx);
         if self.event_idx {
-            // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable, readable
-            // instance of `UsedRing`.
-            let avail_event = unsafe { (*self.used.as_ptr()).avail_event.load(Ordering::Acquire) };
+            let avail_event = self.avail_event().load(Ordering::Acquire);
             self.avail_idx.wrapping_sub(avail_event).wrapping_sub(1)
                 < self.avail_idx.wrapping_sub(old)
         } else {
@@ -479,12 +511,10 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     /// `None` if the used ring is empty.
     pub fn peek_used(&self) -> Option<u16> {
         if self.can_pop() {
-            let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
-            // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable,
-            // readable instance of `UsedRing`.
+            // SAFETY: `used_entry` points into the used ring.
             // WSOS: volatile, as in `pop_used`: the device writes this memory.
             let id = unsafe {
-                (&raw const (*self.used.as_ptr()).ring[last_used_slot as usize].id).read_volatile()
+                (&raw const (*self.used_entry(self.last_used_idx)).id).read_volatile()
             };
             // WSOS: the id is 32 bits wide and comes from the device. One that does not fit must
             // not be truncated into a valid token: `u16::MAX` is never one.
@@ -621,13 +651,11 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         }
 
         // Get the index of the start of the descriptor chain for the next element in the used ring.
-        let last_used_slot = self.last_used_idx & (SIZE as u16 - 1);
         let index;
         let len;
-        // SAFETY: `self.used` points to a valid, aligned, initialised, dereferenceable, readable
-        // instance of `UsedRing`.
+        // SAFETY: `used_entry` points into the used ring.
         unsafe {
-            let element = &raw const (*self.used.as_ptr()).ring[last_used_slot as usize];
+            let element = self.used_entry(self.last_used_idx).cast_const();
             index = (&raw const (*element).id).read_volatile();
             len = (&raw const (*element).len).read_volatile();
         }
@@ -645,13 +673,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
 
         if self.event_idx && self.dev_notify {
-            // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable,
-            // readable instance of `AvailRing`.
-            unsafe {
-                (*self.avail.as_ptr())
-                    .used_event
-                    .store(self.last_used_idx, Ordering::Release);
-            }
+            self.used_event().store(self.last_used_idx, Ordering::Release);
         }
 
         Ok(len)
@@ -1177,6 +1199,101 @@ mod tests {
         unsafe { (*queue.used.as_ptr()).ring[0].id = u32::from(token) };
         assert_eq!(queue.peek_used(), Some(token));
         unsafe { queue.pop_used(token, &[&[42]], &mut []) }.unwrap();
+    }
+
+    /// WSOS: the legacy PCI interface: the device alone sets the ring size, and it may be larger
+    /// than the driver needs.
+    struct Fixed {
+        size: u32,
+        set: Option<(u32, PhysAddr, PhysAddr, PhysAddr)>,
+    }
+
+    impl Transport for Fixed {
+        fn device_type(&self) -> DeviceType {
+            DeviceType::Network
+        }
+        fn read_device_features(&mut self) -> u64 {
+            0
+        }
+        fn write_driver_features(&mut self, _: u64) {}
+        fn max_queue_size(&mut self, _: u16) -> u32 {
+            self.size
+        }
+        fn notify(&mut self, _: u16) {}
+        fn get_status(&self) -> crate::transport::DeviceStatus {
+            crate::transport::DeviceStatus::empty()
+        }
+        fn set_status(&mut self, _: crate::transport::DeviceStatus) {}
+        fn set_guest_page_size(&mut self, _: u32) {}
+        fn requires_legacy_layout(&self) -> bool {
+            true
+        }
+        fn fixed_queue_size(&self) -> bool {
+            true
+        }
+        fn queue_set(&mut self, _: u16, size: u32, d: PhysAddr, a: PhysAddr, u: PhysAddr) {
+            self.set = Some((size, d, a, u));
+        }
+        fn queue_unset(&mut self, _: u16) {}
+        fn queue_used(&mut self, _: u16) -> bool {
+            false
+        }
+        fn ack_interrupt(&mut self) -> crate::transport::InterruptStatus {
+            Default::default()
+        }
+        fn read_config_generation(&self) -> u32 {
+            0
+        }
+        fn read_config_space<T: FromBytes + IntoBytes>(&self, _: usize) -> Result<T> {
+            Err(Error::ConfigSpaceMissing)
+        }
+        fn write_config_space<T: IntoBytes + Immutable>(&mut self, _: usize, _: T) -> Result<()> {
+            Err(Error::ConfigSpaceMissing)
+        }
+    }
+
+    #[test]
+    fn device_sets_ring_size() {
+        let mut transport = Fixed { size: 256, set: None };
+        let mut queue = VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, true).unwrap();
+        for round in 0..2u16 {
+            let (size, desc, avail, used) = transport.set.take().unwrap();
+            // The layout of virtio 1.2, 2.7.2, for 256 entries.
+            assert_eq!((size, avail - desc, used - desc), (256, 4096, 8192));
+            let (avail, used) = (avail as *mut u16, used as *mut u16);
+            // More than one turn of the ring.
+            for i in 0..700u16 {
+                let slot = usize::from(i % 256);
+                let token = unsafe { queue.add(&[&[1]], &mut [&mut [0]]) }.unwrap();
+                // SAFETY: the test is the device, and the memory belongs to the queue.
+                unsafe {
+                    assert_eq!(avail.add(1).read_volatile(), i + 1);
+                    assert_eq!(avail.add(2 + slot).read_volatile(), token);
+                    // `avail_event` = the next index: the device wants to be told.
+                    used.add(2 + 4 * 256).write_volatile(i);
+                    assert!(queue.should_notify());
+                    assert!(queue.peek_used().is_none());
+                    used.add(2 + 4 * slot).cast::<u32>().write_unaligned(token.into());
+                    used.add(4 + 4 * slot).cast::<u32>().write_unaligned(1);
+                    used.add(1).write_volatile(i + 1);
+                    assert_eq!(queue.peek_used(), Some(token));
+                    assert_eq!(queue.pop_used(token, &[&[1]], &mut [&mut [0]]), Ok(1));
+                    assert_eq!(avail.add(2 + 256).read_volatile(), i + 1);
+                }
+            }
+            if round == 0 {
+                // A device that changed the size over a reset does not get the old rings.
+                transport.size = 512;
+                assert_eq!(unsafe { queue.reinit(&mut transport) }, Err(Error::InvalidParam));
+                transport.size = 256;
+                unsafe { queue.reinit(&mut transport) }.unwrap();
+            }
+        }
+        for size in [0, 2, 100, 0x10000] {
+            let mut transport = Fixed { size, set: None };
+            let queue = VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false);
+            assert!(queue.is_err() && transport.set.is_none());
+        }
     }
 
     /// WSOS: a driver that polls gets no interrupts with `event_idx` either.

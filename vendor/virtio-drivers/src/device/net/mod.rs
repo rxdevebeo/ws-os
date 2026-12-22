@@ -74,6 +74,8 @@ bitflags! {
         const CTL_MAC_ADDR = 1 << 23;
 
         // device independent
+        /// WSOS: a legacy device takes the header and the frame in one descriptor.
+        const ANY_LAYOUT = 1 << 27;
         const RING_INDIRECT_DESC = 1 << 28;
         const RING_EVENT_IDX = 1 << 29;
         const VERSION_1 = 1 << 32; // legacy

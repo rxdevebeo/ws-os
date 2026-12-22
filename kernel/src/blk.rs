@@ -353,7 +353,7 @@ fn release_peer(
 }
 
 /// Что сделать с блоком.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Read,
     Write,

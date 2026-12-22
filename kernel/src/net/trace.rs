@@ -44,7 +44,8 @@ pub use common_cfg::{QUEUE_NOTIFY_OFF, QUEUE_SELECT, SIZE as COMMON_CFG_SIZE};
 
 pub struct Traced<T> {
     inner: T,
-    /// Виртуальный адрес общей конфигурации устройства (некешируемое отображение).
+    /// Виртуальный адрес общей конфигурации устройства (некешируемое отображение);
+    /// 0 — её нет (старый интерфейс).
     common_cfg: *mut u8,
     /// Номер карты в `notify`.
     device: usize,
@@ -149,6 +150,10 @@ impl<T: Transport> Transport for Traced<T> {
         self.inner.requires_legacy_layout()
     }
 
+    fn fixed_queue_size(&self) -> bool {
+        self.inner.fixed_queue_size()
+    }
+
     fn queue_set(
         &mut self,
         queue: u16,
@@ -165,6 +170,11 @@ impl<T: Transport> Transport for Traced<T> {
             self,
             "queue {queue}: set size {size}, desc {descriptors:#x}, driver {driver_area:#x}, device {device_area:#x}"
         );
+        if self.common_cfg.is_null() {
+            self.inner
+                .queue_set(queue, size, descriptors, driver_area, device_area);
+            return;
+        }
         self.write16(common_cfg::QUEUE_SELECT, queue);
         self.write16(common_cfg::QUEUE_SIZE, size as u16);
         trace!(self, "queue {queue}: size written");

@@ -5,18 +5,18 @@
 use super::nic::{Nic, RxChecksum, TxOffload};
 use super::{QUEUE_SIZE, device, notify, trace};
 use crate::virtio::KernelHal;
+use crate::virtio::pci::{self, VirtioPci};
 use crate::{metrics, time};
 use alloc::collections::VecDeque;
 use virtio_drivers::Error;
 use virtio_drivers::device::net::VirtIONetRaw;
 use virtio_drivers::transport::Transport;
-use virtio_drivers::transport::pci::PciTransport;
 use virtio_drivers::transport::pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot};
 
-/// PCI ID transitional-устройства virtio-net: оно поддерживает и legacy, и virtio 1.0.
+/// PCI ID transitional-устройства virtio-net: старый интерфейс, а чаще и virtio 1.0.
 const VIRTIO_NET_TRANSITIONAL_ID: u16 = 0x1000;
 
-pub type VirtioNetRaw = VirtIONetRaw<KernelHal, trace::Traced<PciTransport>, QUEUE_SIZE>;
+pub type VirtioNetRaw = VirtIONetRaw<KernelHal, trace::Traced<VirtioPci>, QUEUE_SIZE>;
 
 /// virtio-net в функции PCI `df` с идентификатором устройства `device_id`;
 /// `index` — какая это карта по счёту (`notify::DEVICES`).
@@ -50,17 +50,23 @@ pub fn open_virtio(
             | Command::BUS_MASTER
             | Command::INTERRUPT_DISABLE,
     );
-    let transport = PciTransport::new::<KernelHal, _>(&mut root, df).map_err(|err| {
-        log!("net", "virtio 1.0 PCI transport unavailable: {err:?}");
-        "virtio-net has no virtio 1.0 capabilities (legacy-only devices are not supported)"
+    let transport = pci::open(&mut root, df).map_err(|err| {
+        log!("net", "virtio PCI transport unavailable: {err:?}");
+        "virtio-net has neither a virtio 1.0 nor a legacy interface"
     })?;
-    let common_cfg =
-        common_cfg_address(&mut root, df).ok_or("virtio-net common config not found")?;
-    let common_cfg = crate::memory::map_mmio(common_cfg, trace::COMMON_CFG_SIZE);
+    // Старый интерфейс уведомляют через один порт, у 1.0 регистры ищутся ниже.
+    let (port, common_cfg, version) = match &transport {
+        VirtioPci::Legacy(ports) => (Some(ports.notify_port()), 0, "legacy"),
+        VirtioPci::Modern(_) => {
+            let phys =
+                common_cfg_address(&mut root, df).ok_or("virtio-net common config not found")?;
+            (None, crate::memory::map_mmio(phys, trace::COMMON_CFG_SIZE), "1.0")
+        }
+    };
     let mut transport = trace::Traced::new(transport, common_cfg, index);
     log!(
         "net",
-        "transport virtio 1.0 PCI, device features {:#018x}",
+        "transport virtio {version} PCI, device features {:#018x}",
         transport.read_device_features()
     );
 
@@ -71,7 +77,14 @@ pub fn open_virtio(
     })?;
     // Ядро опрашивает устройство, прерывания не нужны.
     virtio.disable_interrupts();
-    setup_notify(&mut root, df, common_cfg, index)?;
+    match port {
+        Some(port) => {
+            for queue in 0..NET_QUEUES {
+                notify::set_address(index, queue, port.into());
+            }
+        }
+        None => setup_notify(&mut root, df, common_cfg, index)?,
+    }
     trace::finish();
     if device::TSO {
         let (csum, tso) = virtio.offload();
@@ -160,7 +173,7 @@ fn config_region(
     (address != 0 && offset + size <= bar_size).then_some((cap.offset, address + offset, size))
 }
 
-/// Заголовок virtio-net 1.0 (с `num_buffers`).
+/// Заголовок virtio-net с `num_buffers`: у старого без склейки его нет, и он короче.
 const VNET_HDR: usize = 12;
 
 /// Пауза перед повторной инициализацией: первая и наибольшая.

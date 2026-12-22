@@ -7,6 +7,7 @@
 //! virtio-blk (`blk.rs`); здесь — формат запроса и ответа и поиск дисков.
 
 use super::{Found, Queue};
+use crate::virtio::pci::VirtioPci;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -14,7 +15,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use virtio_drivers::transport::Transport;
-use virtio_drivers::transport::pci::PciTransport;
 use virtio_drivers::transport::pci::bus::DeviceFunction;
 use wsos_store::BLOCK;
 
@@ -41,6 +41,12 @@ pub(super) fn request(lun: [u8; 8], cdb: &[u8], cdb_size: usize) -> Vec<u8> {
     req[..8].copy_from_slice(&lun);
     req[19..19 + cdb.len()].copy_from_slice(cdb);
     req
+}
+
+/// Тег команды: у команд в полёте он разный. Две с одним тегом диск Compute
+/// Engine считает наложенными и отменяет (ABORTED COMMAND, 4Eh).
+pub(super) fn set_tag(req: &mut [u8], tag: u64) {
+    req[8..16].copy_from_slice(&tag.to_le_bytes());
 }
 
 /// Место под ответ (virtio_scsi_resp_cmd). Нули в status и response значат
@@ -79,6 +85,23 @@ pub(super) fn unit_attention(resp: &[u8]) -> bool {
         _ => None,
     };
     resp.len() >= 12 && resp[10] == 2 && resp[11] == 0 && key.is_some_and(|key| key & 0x0F == 6)
+}
+
+/// Ответ словами для лога: коды virtio и SCSI, остаток, ключ и код причины.
+pub(super) fn describe(resp: &[u8]) -> String {
+    let at = |i: usize| resp.get(i).copied().unwrap_or(0xFF);
+    // Причина: у формата с дескрипторами байты 1..=3, у обычного — 2, 12, 13.
+    let sense = match at(12) & 0x7F {
+        0x72 | 0x73 => [at(13), at(14), at(15)],
+        _ => [at(14), at(24), at(25)],
+    };
+    format!(
+        "response {}, status {:#04x}, residual {}, sense {:02x?}",
+        at(11),
+        at(10),
+        residual(resp),
+        sense
+    )
 }
 
 /// READ CAPACITY (16): команда и ответ — размер сектора и блоков тома.
@@ -166,7 +189,7 @@ fn lun_addr(target: u16, lun: u16) -> [u8; 8] {
 }
 
 /// Инициализирует контроллер и находит диски (тип устройства 0) на нём.
-pub fn probe(mut transport: PciTransport, df: DeviceFunction, at: &str) -> Vec<Found> {
+pub fn probe(mut transport: VirtioPci, df: DeviceFunction, at: &str) -> Vec<Found> {
     let mut out = Vec::new();
     let asked = Features::VERSION_1 | Features::INDIRECT;
     let features = match transport.begin_init(asked) {
@@ -176,7 +199,7 @@ pub fn probe(mut transport: PciTransport, df: DeviceFunction, at: &str) -> Vec<F
             return out;
         }
     };
-    let cfg = |t: &PciTransport, off: usize| t.read_config_space::<u32>(off).unwrap_or(0);
+    let cfg = |t: &VirtioPci, off: usize| t.read_config_space::<u32>(off).unwrap_or(0);
     let sense_size = (cfg(&transport, CFG_SENSE_SIZE) as usize).clamp(18, 96);
     let cdb_size = (cfg(&transport, CFG_CDB_SIZE) as usize).clamp(16, 32);
     let max_target = transport

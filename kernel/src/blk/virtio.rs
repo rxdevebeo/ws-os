@@ -3,13 +3,14 @@
 //! в `blk.rs`; без фичи вместо этого модуля — `off/virtio_disk.rs`.
 
 use crate::virtio::KernelHal;
+use crate::virtio::pci::VirtioPci;
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 use virtio_drivers::queue::VirtQueue;
-use virtio_drivers::transport::pci::PciTransport;
 use virtio_drivers::transport::pci::bus::{Command, DeviceFunction, PciRoot};
 use virtio_drivers::transport::{DeviceStatus, DeviceType, Transport};
 use wsos_store::{BLOCK, BlockBuf, Disk, Error};
@@ -57,7 +58,7 @@ macro_rules! ring {
 
 impl Ring {
     fn new(
-        transport: &mut PciTransport,
+        transport: &mut VirtioPci,
         index: u16,
         indirect: bool,
     ) -> Result<Self, virtio_drivers::Error> {
@@ -97,7 +98,7 @@ impl Ring {
 
     /// # Safety
     /// Как у [`VirtQueue::reinit`]: устройство сброшено.
-    unsafe fn reinit(&mut self, transport: &mut PciTransport) -> Result<(), virtio_drivers::Error> {
+    unsafe fn reinit(&mut self, transport: &mut VirtioPci) -> Result<(), virtio_drivers::Error> {
         // SAFETY: обязательство вызывающего.
         ring!(self, q => unsafe { q.reinit(transport) })
     }
@@ -132,7 +133,7 @@ impl Ring {
 
 /// Очередь устройства (у контроллера SCSI — общая для его LUN).
 pub struct Queue {
-    transport: PciTransport,
+    transport: VirtioPci,
     /// Функция PCI: у не принявшего сброс устройства отбирается DMA.
     df: DeviceFunction,
     queue: Ring,
@@ -180,7 +181,7 @@ impl Queue {
     /// инициализации после сброса), `indirect` — устройство согласилось на
     /// списки дескрипторов вне кольца.
     pub fn new(
-        mut transport: PciTransport,
+        mut transport: VirtioPci,
         df: DeviceFunction,
         index: u16,
         features: u64,
@@ -286,7 +287,7 @@ impl Queue {
         &mut self,
         scsi: bool,
         op: Op,
-        head: Vec<u8>,
+        mut head: Vec<u8>,
         resp: Vec<u8>,
         data: Vec<(*mut u8, usize)>,
         frame: Option<Frame>,
@@ -296,6 +297,9 @@ impl Queue {
         }
         let id = self.next_id;
         self.next_id += 1;
+        if scsi {
+            scsi::set_tag(&mut head, id);
+        }
         let since = crate::time::uptime_us();
         let mut inf = Inflight {
             token: 0,
@@ -546,6 +550,9 @@ struct Inflight {
 /// Повторов команды SCSI после UNIT ATTENTION, не больше: событий о диске
 /// может накопиться несколько, каждое — на свою команду.
 const UNIT_ATTENTION_RETRIES: u8 = 4;
+
+/// Отказов диска SCSI в логе, не больше: дальше их считает `vol_errors`.
+const REFUSALS_LOGGED: u32 = 8;
 
 impl Inflight {
     /// Чтение virtio-blk, о котором устройство сообщило меньше байт, чем
@@ -806,6 +813,7 @@ impl VirtioDevice {
             };
             tokens.swap_remove(k);
             if !(done.ok && self.complete(done.op, &done.resp)) {
+                self.log_refusal(done.op, &done.resp);
                 crate::metrics::VOL_ERRORS.inc();
                 error.get_or_insert(Error::Io);
             }
@@ -816,6 +824,16 @@ impl VirtioDevice {
                 Op::Discard => {}
             }
         }
+    }
+
+    /// Почему диск не выполнил команду: по ответу SCSI видно, отказал он,
+    /// шина или контроллер. Первые [`REFUSALS_LOGGED`] отказов.
+    fn log_refusal(&self, op: Op, resp: &[u8]) {
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if !self.scsi() || LOGGED.fetch_add(1, Ordering::Relaxed) >= REFUSALS_LOGGED {
+            return;
+        }
+        log!("blk", "WARNING: {op:?} refused: {}", scsi::describe(resp));
     }
 
     /// Команда над блоками выполнена целиком: чтение, о котором устройство
@@ -849,6 +867,7 @@ impl VirtioDevice {
         if self.complete(op, &resp) {
             Ok(())
         } else {
+            self.log_refusal(op, &resp);
             crate::metrics::VOL_ERRORS.inc();
             Err(Error::Io)
         }
@@ -1239,10 +1258,10 @@ pub fn probe() -> Vec<Found> {
             df,
             Command::IO_SPACE | Command::MEMORY_SPACE | Command::BUS_MASTER,
         );
-        let transport = match PciTransport::new::<KernelHal, _>(&mut root, df) {
+        let transport = match crate::virtio::pci::open(&mut root, df) {
             Ok(t) => t,
             Err(e) => {
-                log!("blk", "{at}: no virtio 1.0 transport: {e:?}");
+                log!("blk", "{at}: no usable virtio interface: {e:?}");
                 continue;
             }
         };
@@ -1257,7 +1276,7 @@ pub fn probe() -> Vec<Found> {
     out
 }
 
-fn probe_blk(mut transport: PciTransport, df: DeviceFunction, at: &str) -> Option<Found> {
+fn probe_blk(mut transport: VirtioPci, df: DeviceFunction, at: &str) -> Option<Found> {
     let asked = BlkFeatures::VERSION_1
         | BlkFeatures::INDIRECT
         | BlkFeatures::SEG_MAX

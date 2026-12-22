@@ -44,7 +44,7 @@ drv-fbcon = []
 platform-qemu = ["all-drivers"]
 platform-hetzner = ["drv-virtio-net", "drv-virtio-disk", "drv-fbcon"]
 platform-aws = ["drv-ena", "drv-nvme"]
-platform-gce = ["drv-gve", "drv-nvme"]
+platform-gce = ["drv-gve", "drv-virtio-net", "drv-nvme", "drv-virtio-disk"]
 platform-azure = ["drv-netvsc", "drv-storvsc", "drv-fbcon"]
 # Завершать QEMU через isa-debug-exit (порт 0xF4) вместо остановки CPU.
 qemu-exit = []

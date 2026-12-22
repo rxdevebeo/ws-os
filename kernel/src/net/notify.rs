@@ -17,7 +17,8 @@ const QUEUES: usize = 2;
 /// Карт virtio-net не больше (по биту на очередь в [`PENDING`]).
 pub const DEVICES: usize = 4;
 
-/// Виртуальный адрес 16-битного регистра уведомления очереди; 0 — не настроен
+/// Виртуальный адрес 16-битного регистра уведомления очереди или, у старого
+/// virtio, номер порта (меньше 2^16: таких адресов у ядра нет); 0 — не настроен
 /// (до `init` уведомления идут через транспорт virtio-drivers).
 static ADDR: [[AtomicU64; QUEUES]; DEVICES] =
     [const { [const { AtomicU64::new(0) }; QUEUES] }; DEVICES];
@@ -30,7 +31,7 @@ static PENDING: AtomicU8 = AtomicU8::new(0);
 static WRITES: [AtomicU64; QUEUES] = [AtomicU64::new(0), AtomicU64::new(0)];
 static WRITE_US: [AtomicU64; QUEUES] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// Запоминает адрес регистра уведомления очереди `queue` карты `device`.
+/// Запоминает адрес (или порт) регистра уведомления очереди `queue` карты `device`.
 pub fn set_address(device: usize, queue: u16, virt: u64) {
     ADDR[device][usize::from(queue)].store(virt, Ordering::Release);
 }
@@ -72,9 +73,15 @@ fn write(device: usize, q: usize) {
     // Записи в кольцо очереди должны быть видны устройству до уведомления.
     fence(Ordering::SeqCst);
     let start = crate::time::uptime_us();
-    let addr = ADDR[device][q].load(Ordering::Acquire) as *mut u16;
-    // SAFETY: адрес — некешируемое отображение регистра уведомления, заданное в init.
-    unsafe { addr.write_volatile(q as u16) };
+    let addr = ADDR[device][q].load(Ordering::Acquire);
+    // SAFETY: адрес — некешируемое отображение регистра уведомления, а порт —
+    // этот же регистр старого устройства; заданы в init.
+    unsafe {
+        match u16::try_from(addr) {
+            Ok(port) => crate::arch::outw(port, q as u16),
+            Err(_) => (addr as *mut u16).write_volatile(q as u16),
+        }
+    }
     WRITE_US[q].fetch_add(crate::time::uptime_us() - start, Ordering::Relaxed);
     WRITES[q].fetch_add(1, Ordering::Relaxed);
 }
