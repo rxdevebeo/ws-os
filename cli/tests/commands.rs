@@ -3,7 +3,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Command, Output};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 fn wsos_command(dir: &Path) -> Command {
@@ -17,6 +20,9 @@ fn wsos_command(dir: &Path) -> Command {
         .env_remove("WSOS_KNOWN_HOSTS")
         .env_remove("WSOS_SSH_KEY")
         .env_remove("WSOS_SSH_PORT")
+        .env_remove("WSOS_SSH_PORT_NEW")
+        .env_remove("VISUAL")
+        .env_remove("EDITOR")
         .env_remove("WSOS_SSH_INSECURE")
         .env_remove("WSOS_LISTEN")
         .env_remove("WSOS_PORT_OFFSET")
@@ -43,6 +49,7 @@ fn wsos_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     command.args(args).output().unwrap()
 }
 
+#[cfg(unix)]
 fn wsos_env_owned(dir: &Path, args: &[&str], envs: &[(String, String)]) -> Output {
     let refs: Vec<(&str, &str)> = envs
         .iter()
@@ -337,7 +344,6 @@ if [ -n "${WSOS_FAKE_VERIFY_FAIL:-}" ]; then echo "verify failed" >&2; exit 1; f
 exit 0
 "#;
 
-#[cfg(unix)]
 const TEST_MANIFEST: &str = "\
 volume = true
 
@@ -3513,4 +3519,393 @@ fn dev_watch_reports_manifest_build_release_and_reboot_errors() {
         "stderr: {}",
         err()
     );
+}
+
+/// Runs a command on a pseudoterminal and answers its `[y/N]` questions with
+/// the words of the first argument; when they run out, with the end of input.
+#[cfg(unix)]
+const ON_TERMINAL_PY: &str = r#"
+import os, pty, signal, sys
+
+answers = sys.argv[1].split()
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[2], sys.argv[2:])
+# A question nobody expected must not hang the test: closing the terminal
+# stops the command too.
+signal.alarm(60)
+out, asked = b"", 0
+while True:
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    out += data
+    while out.count(b"[y/N] ") > asked:
+        asked += 1
+        os.write(fd, answers.pop(0).encode() + b"\n" if answers else b"\x04")
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(out.replace(b"\r\n", b"\n"))
+sys.stdout.flush()
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 99)
+"#;
+
+/// A server with one config file, and an editor that saves `new.1` on its
+/// first start, `new.2` on the second one.
+#[cfg(unix)]
+struct ConfigServer {
+    scratch: Scratch,
+}
+
+#[cfg(unix)]
+impl ConfigServer {
+    const EDIT: [&str; 5] = ["config", "edit", "fixture", "app", "/app/a.conf"];
+
+    fn new(config: &str) -> Self {
+        let scratch = Scratch::new();
+        let dir = &scratch.0;
+        fs::create_dir(dir.join("bin")).unwrap();
+        fs::create_dir(dir.join("tmp")).unwrap();
+        fs::write(dir.join("server.conf"), config).unwrap();
+        fs::write(dir.join("terminal.py"), ON_TERMINAL_PY).unwrap();
+        write_exec(
+            &dir.join("bin/ssh"),
+            r#"#!/bin/sh
+cd "$WSOS_TEST_DIR" || exit 9
+printf '%s\n' "$*" >> calls
+case "$*" in
+  *" fixture config get app /app/a.conf" | *" fixture config get app /app/") cat server.conf ;;
+  *" fixture config get app /silent") exit 3 ;;
+  *" fixture config get "*) echo 'no such config'; exit 1 ;;
+  *" fixture config set app /app/a.conf --from "*)
+    cat > sent
+    if [ -f reject ]; then rm reject; echo 'config_check: bad line'; exit 1; fi
+    cp sent server.conf
+    echo 'saved, app restarted' ;;
+  *) exit 2 ;;
+esac
+"#,
+        );
+        write_exec(
+            &dir.join("bin/editor"),
+            r#"#!/bin/sh
+for file in "$@"; do :; done
+cd "$WSOS_TEST_DIR" || exit 9
+printf '%s\n' "$*" >> editor-calls
+ls -ld "$(dirname "$file")" > private
+[ -f editor-fail ] && exit 4
+n=$(($(cat starts 2>/dev/null || echo 0) + 1))
+echo "$n" > starts
+[ ! -f "new.$n" ] || cp "new.$n" "$file"
+"#,
+        );
+        Self { scratch }
+    }
+
+    fn dir(&self) -> &Path {
+        &self.scratch.0
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.dir().join(name), text).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.dir().join(name)).unwrap_or_default()
+    }
+
+    fn envs(&self, command: &mut Command, editor: &str) {
+        let dir = self.dir();
+        command
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
+            .env("WSOS_TEST_DIR", dir)
+            .env("TMPDIR", dir.join("tmp"))
+            .env("EDITOR", editor);
+    }
+
+    /// Without a terminal: exit code, stdout and stderr.
+    fn run(&self, args: &[&str], editor: &str) -> (Option<i32>, String, String) {
+        let mut command = wsos_command(self.dir());
+        self.envs(&mut command, editor);
+        let out = command.args(args).output().unwrap();
+        self.nothing_left();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+
+    /// On a terminal: exit code and what the screen shows.
+    fn on_terminal(&self, answers: &str) -> (Option<i32>, String) {
+        // The variables wsos_command removes must not reach wsos through python.
+        let clean = wsos_command(self.dir());
+        let mut command = Command::new("python3");
+        command.current_dir(self.dir());
+        for (name, _) in clean.get_envs() {
+            command.env_remove(name);
+        }
+        self.envs(&mut command, "editor --wait");
+        let out = command
+            .args(["terminal.py", answers, env!("CARGO_BIN_EXE_wsos")])
+            .args(Self::EDIT)
+            .output()
+            .unwrap();
+        self.nothing_left();
+        let screen = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.code(), screen)
+    }
+
+    /// The copy of a config may hold passwords: it goes away in any case.
+    fn nothing_left(&self) {
+        assert_eq!(fs::read_dir(self.dir().join("tmp")).unwrap().count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn config_edit_sends_the_file_the_server_accepts() {
+    use sha2::{Digest, Sha256};
+    let server = ConfigServer::new("port = 1\nname = a\n");
+    server.write("new.1", "port = x\nname = a\n");
+    // The editor changed the line ends, the file on the server has none of these.
+    server.write("new.2", "port = 2\r\nname = a\r\n");
+    server.write("reject", "");
+    let (code, screen) = server.on_terminal("y y yes");
+    assert_eq!(code, Some(0), "{screen}");
+    for expected in [
+        "@ line 1\n-port = 1\n+port = x\n",
+        "send to fixture and restart app? [y/N] ",
+        "config_check: bad line\n",
+        "edit again? [y/N] ",
+        "@ line 1\n-port = 1\n+port = 2\n",
+        "saved, app restarted\n",
+    ] {
+        assert!(screen.contains(expected), "{expected:?}: {screen}");
+    }
+    assert_eq!(server.read("server.conf"), "port = 2\nname = a\n");
+    // The server compares its file with what the edit started from.
+    let from: String = Sha256::digest("port = 1\nname = a\n")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let calls = server.read("calls");
+    let sent = format!("config set app /app/a.conf --from {from}");
+    assert_eq!(calls.lines().filter(|l| l.ends_with(&sent)).count(), 2, "{calls}");
+    // The editor gets its own options and a file named like the one on the
+    // server, in a directory closed to others.
+    let editor = server.read("editor-calls");
+    assert!(
+        editor.lines().all(|l| l.starts_with("--wait ") && l.ends_with("/a.conf")),
+        "{editor}"
+    );
+    assert!(server.read("private").starts_with("drwx------"), "{}", server.read("private"));
+}
+
+#[cfg(unix)]
+#[test]
+fn config_edit_keeps_the_server_file_without_consent() {
+    // No answer is a refusal as well.
+    for answers in ["n", ""] {
+        let server = ConfigServer::new("a\n");
+        server.write("new.1", "b\n");
+        let (code, screen) = server.on_terminal(answers);
+        assert_eq!(code, Some(1), "{screen}");
+        assert!(screen.contains("not sent"), "{screen}");
+        assert_eq!(server.read("server.conf"), "a\n");
+        assert!(!server.read("calls").contains("config set"));
+    }
+    let server = ConfigServer::new("a\n");
+    server.write("new.1", "b\n");
+    server.write("reject", "");
+    let (code, screen) = server.on_terminal("y n");
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(screen.contains("the server keeps the previous file"), "{screen}");
+    assert_eq!(server.read("server.conf"), "a\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_edit_without_changes_or_terminal_and_its_errors() {
+    let server = ConfigServer::new("a\n");
+    let edit = ConfigServer::EDIT;
+    let (code, out, err) = server.run(&edit, "editor");
+    assert_eq!((code, out.as_str()), (Some(0), "no changes\n"), "{err}");
+    // An editor whose path has a space; a path without a file name.
+    let spaced = server.dir().join("my editor");
+    fs::copy(server.dir().join("bin/editor"), &spaced).unwrap();
+    let args = ["config", "edit", "fixture", "app", "/app/"];
+    let (code, out, err) = server.run(&args, spaced.to_str().unwrap());
+    assert_eq!((code, out.as_str()), (Some(0), "no changes\n"), "{err}");
+    assert!(server.read("editor-calls").trim_end().ends_with("/config"));
+
+    server.write("new.3", "b\n");
+    let (code, out, err) = server.run(&edit, "editor");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(out.contains("-a\n+b\n"), "{out}");
+    assert!(err.contains("config edit needs a terminal"), "{err}");
+
+    let (code, _, err) = server.run(&edit, "no-such-editor");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("editor no-such-editor: ") && err.contains("set EDITOR"), "{err}");
+    server.write("editor-fail", "");
+    let (code, _, err) = server.run(&edit, "editor");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("editor editor: exit status: 4"), "{err}");
+
+    let args = |program, path| ["config", "edit", "fixture", program, path];
+    for (args, code, expected) in [
+        (&args("app", "/other")[..], 1, "no such config"),
+        (&args("app", "/silent"), 1, "config get app /silent: exit status: 3"),
+        (&args("app x", "/app/a.conf"), 1, "PROGRAM: one word without spaces"),
+        (&args("app", "/app/a b"), 1, "PATH: one word without spaces"),
+        (&["config", "edit", "fixture"], 2, "config edit HOST PROGRAM PATH"),
+        (&["config", "show", "fixture", "app", "/a"], 2, "config edit HOST PROGRAM PATH"),
+    ] {
+        let (status, _, err) = server.run(args, "editor");
+        assert_eq!(status, Some(code), "{args:?}: {err}");
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
+    fs::write(server.dir().join("server.conf"), b"\xff\n").unwrap();
+    let (code, _, err) = server.run(&edit, "editor");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("/app/a.conf: not UTF-8 text"), "{err}");
+    assert!(!server.read("calls").contains("config set"));
+}
+
+/// A server whose running release has SSH on port 22, and a release that moves
+/// it to 2200. `target` is the answer of `ssh -G`; after a reboot the server
+/// answers only on the port `after` (`old`: without a port of its own in the
+/// command).
+#[cfg(unix)]
+fn moving_server(target: &str, after: &str) -> Scratch {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    for name in ["bin", "app", "base"] {
+        fs::create_dir(dir.join(name)).unwrap();
+    }
+    fs::write(dir.join("app/a"), "a").unwrap();
+    fs::write(dir.join("base/b"), "b").unwrap();
+    fs::write(dir.join("running.toml"), "").unwrap();
+    fs::write(dir.join("wsos.toml"), "ssh_port = 2200\n").unwrap();
+    fs::write(dir.join("target"), target).unwrap();
+    fs::write(dir.join("after"), after).unwrap();
+    fs::write(dir.join("up"), "old").unwrap();
+    write_exec(
+        &dir.join("bin/ssh"),
+        r#"#!/bin/sh
+cd "$WSOS_TEST_DIR" || exit 9
+printf '%s\n' "$*" >> calls
+if [ "$1" = -G ]; then cat target; exit 0; fi
+port=old
+[ "$1" != -p ] || port=$2
+if [ "$port" != "$(cat up)" ]; then echo "port $port: refused" >&2; exit 255; fi
+case "$*" in
+  *" fixture release manifest") cat running.toml ;;
+  *" fixture release --json") echo '{"schema":1,"running":"b","trial":true}' ;;
+  *" fixture release set"*) cat > upload; echo staged ;;
+  *" fixture reboot") cp after up ;;
+  *" fixture uptime") ;;
+  *" fixture release confirm") echo confirmed ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    write_exec(&dir.join("bin/curl"), "#!/bin/sh\nexit 0\n");
+    success(dir, &["keys", "--dir", "dev"]);
+    scratch
+}
+
+#[cfg(unix)]
+fn deploy_moving(dir: &Path, extra: &[&str], envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let path = format!("{}:/usr/bin:/bin", dir.join("bin").display());
+    let envs = [&[("PATH", path.as_str()), ("WSOS_TEST_DIR", dir.to_str().unwrap())], envs].concat();
+    let args = [
+        &[
+            "deploy", "--untested", "fixture", "--manifest", "wsos.toml", "--app", "app",
+            "--base", "base", "--key", "dev/keys/release_ed25519", "--work", "work",
+        ],
+        extra,
+    ]
+    .concat();
+    let out = wsos_env(dir, &args, &envs);
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn deploy_follows_ssh_to_its_new_port() {
+    let scratch = moving_server("hostname 192.0.2.1\nport 22\n", "2200");
+    let dir = &scratch.0;
+    // Without a reboot the move is only announced.
+    let (code, out, err) = deploy_moving(dir, &["--no-reboot", "--config", "keep"], &[]);
+    assert_eq!((code, out.as_str()), (Some(0), "staged\n"), "{err}");
+    assert!(err.contains("~ ssh_port: 22 -> 2200"), "{err}");
+    assert!(err.contains("SSH moves to port 2200 then: log in there within 5 minutes"), "{err}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(calls.lines().any(|l| l.ends_with(" release set --config keep")), "{calls}");
+    assert!(!calls.lines().any(|l| l.starts_with("-p ") || l.ends_with(" reboot")), "{calls}");
+
+    let (code, out, err) = deploy_moving(dir, &["--check", "http://fixture.invalid/"], &[]);
+    assert_eq!((code, out.as_str()), (Some(0), "staged\nconfirmed\n"), "{err}");
+    assert!(err.contains("running: slot b (trial"), "{err}");
+    assert!(err.contains("SSH is on port 2200 now"), "{err}");
+    // The key of the machine is the one known under the old port.
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    let last = calls.lines().last().unwrap();
+    assert!(last.starts_with("-p 2200 -o HostKeyAlias=192.0.2.1 "), "{last}");
+    assert!(last.ends_with(" -- fixture release confirm"), "{last}");
+}
+
+#[cfg(unix)]
+#[test]
+fn deploy_tells_when_the_new_ssh_port_is_closed() {
+    // The previous release is back, or a firewall lets only the old port in.
+    let scratch = moving_server("hostname 192.0.2.1\nport 22\nhostkeyalias shop\n", "old");
+    let dir = &scratch.0;
+    let (code, out, err) = deploy_moving(dir, &["--check", "http://fixture.invalid/"], &[]);
+    assert_eq!((code, out.as_str()), (Some(1), "staged\n"), "{err}");
+    assert!(err.contains("SSH does not answer on the new port 2200"), "{err}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    let last = calls.lines().last().unwrap();
+    // The alias from the settings of the user stays.
+    assert!(last.starts_with("-p 2200 ") && !last.contains("HostKeyAlias"), "{last}");
+    assert!(!calls.contains("release confirm"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn deploy_through_a_forwarded_ssh_port_asks_for_the_new_one() {
+    let scratch = moving_server("hostname 192.0.2.1\nport 2233\n", "2244");
+    let dir = &scratch.0;
+    for (envs, expected) in [
+        (&[][..], "you connect through port 2233: say in WSOS_SSH_PORT_NEW which port leads to 2200"),
+        (&[("WSOS_SSH_PORT_NEW", "ssh")], "WSOS_SSH_PORT_NEW is not a port"),
+    ] {
+        let (code, _, err) = deploy_moving(dir, &[], envs);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains(expected), "{err}");
+    }
+    let (code, _, err) = deploy_moving(dir, &["--config", "both"], &[]);
+    assert_eq!(code, Some(2), "{err}");
+    fs::write(dir.join("target"), "hostname 192.0.2.1\n").unwrap();
+    let (code, _, err) = deploy_moving(dir, &[], &[]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("ssh -G does not name the port"), "{err}");
+    // All of that is known before anything is signed or sent.
+    assert!(!dir.join("work").exists() && !dir.join("upload").exists());
+
+    fs::write(dir.join("target"), "hostname 192.0.2.1\nport 2233\n").unwrap();
+    let (code, out, err) = deploy_moving(dir, &[], &[("WSOS_SSH_PORT_NEW", "2244")]);
+    assert_eq!((code, out.as_str()), (Some(0), "staged\n"), "{err}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    let last = calls.lines().last().unwrap();
+    assert!(last.starts_with("-p 2244 -o HostKeyAlias=[192.0.2.1]:2233 "), "{last}");
 }
