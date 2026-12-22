@@ -1316,6 +1316,12 @@ impl Writer {
         b.size == 0 && !b.cut && b.end.is_none() && self.old.is_some_and(|old| old > 0)
     }
 
+    /// Открыт поверх непустого файла и прежнее содержимое не отрезано: конец
+    /// нового — не конец прежнего.
+    pub fn replaces(&self) -> bool {
+        !self.body.lock().cut && self.old.is_some_and(|old| old > 0)
+    }
+
     /// Дописанный файл (после `fsync`).
     pub fn done(&self) -> Option<Arc<File>> {
         self.body.lock().end.as_ref()?.as_ref().ok().cloned()

@@ -839,6 +839,25 @@ static void file_times(void) {
     puts("ABI files keep modification times");
 }
 
+/* fcntl(F_SETFL, O_APPEND): from now on every write goes to the end, pwrite
+   included; without the flag the position works again. */
+static void append_later(void) {
+    char path[] = "/tmp/abi-append-XXXXXX", text[16] = {0};
+    int fd = mkstemp(path);
+    require(fd >= 0 && write(fd, "one", 3) == 3 && lseek(fd, 0, SEEK_SET) == 0, "file to append to");
+    int flags = fcntl(fd, F_GETFL);
+    require(flags >= 0 && !(flags & O_APPEND) && fcntl(fd, F_SETFL, flags | O_APPEND) == 0, "set O_APPEND");
+    require(fcntl(fd, F_GETFL) == (flags | O_APPEND), "O_APPEND is reported");
+    require(write(fd, "two", 3) == 3 && pwrite(fd, "3", 1, 0) == 1, "append");
+    require(pread(fd, text, sizeof text - 1, 0) == 7 && strcmp(text, "onetwo3") == 0, "O_APPEND writes to the end");
+    require(fcntl(fd, F_SETFL, flags) == 0 && fcntl(fd, F_GETFL) == flags, "clear O_APPEND");
+    require(pwrite(fd, "O", 1, 0) == 1 && pread(fd, text, sizeof text - 1, 0) == 7 && strcmp(text, "Onetwo3") == 0,
+            "position works again");
+    close(fd);
+    unlink(path);
+    puts("ABI F_SETFL changes O_APPEND");
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--memory-budget") == 0) {
         memory_budget();
@@ -852,6 +871,7 @@ int main(int argc, char **argv) {
     v6only();
     locks();
     file_times();
+    append_later();
     {
         static const char self[] = "/bin/abi-contract";
         size_t n = strlen(argv[0]), k = sizeof self - 1;

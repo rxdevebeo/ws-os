@@ -167,7 +167,8 @@ pub struct OpenFile {
     pub path: String,
     pub mode: u32,
     pub ino: u64,
-    /// Флаги open (O_NONBLOCK меняется fcntl F_SETFL и ioctl FIONBIO).
+    /// Флаги open (O_NONBLOCK и O_APPEND меняет fcntl F_SETFL, O_NONBLOCK — и
+    /// ioctl FIONBIO).
     pub flags: AtomicU32,
     /// Сколько дескрипторов на него указывает: с последним из них снимаются
     /// подписки epoll ([`forget_in_epoll`]).
@@ -2386,12 +2387,22 @@ pub fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> i64 {
             Ok(f) => i64::from(f.flags.load(Ordering::Relaxed) | access_mode(&f.kind)),
             Err(e) => e,
         },
-        // Меняется только O_NONBLOCK (O_APPEND и прочие для этих файлов не важны).
+        // Меняются O_NONBLOCK и O_APPEND, остальные флаги Linux здесь молча
+        // пропускает или ядро их не различает. Потерянный O_APPEND портит
+        // данные: программа пишет «в конец», а запись идёт поверх начала.
         F_SETFL => match file(t, fd) {
             Ok(f) => {
-                let nb = arg as u32 & O_NONBLOCK;
+                const CHANGED: u32 = O_NONBLOCK | O_APPEND;
+                let new = arg as u32 & CHANGED;
+                // Дописать закрытый файл хранилища нельзя, как и в open.
+                if new & O_APPEND != 0
+                    && let FileKind::Draft(w) = &f.kind
+                    && w.replaces()
+                {
+                    return -EPERM;
+                }
                 let v = f.flags.load(Ordering::Relaxed);
-                f.flags.store((v & !O_NONBLOCK) | nb, Ordering::Relaxed);
+                f.flags.store((v & !CHANGED) | new, Ordering::Relaxed);
                 0
             }
             Err(e) => e,
