@@ -35,6 +35,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
@@ -1135,6 +1136,77 @@ impl<'d, F: FileData> Tree<'d, F> {
             self.take(&k);
         }
         self.take(&key);
+    }
+
+    /// Удаляет из каталога `dir` очередную порцию узлов, которые выбрал
+    /// `pick`: дерево живёт под замком, и тысячи файлов за один его захват
+    /// останавливали бы ядро на секунды. Смотрит не больше `seen` узлов,
+    /// удаляет не больше `gone`. `at` — где остановились (сначала `None`).
+    ///
+    /// Обход — с конца: содержимое каталога уходит раньше него самого, и
+    /// между порциями в дереве нет узлов без родителя. Сам `dir` и общие
+    /// поддеревья внутри него остаются. Узлы отдаются вызывающему: освобождать их
+    /// содержимое лучше уже без замка. Второе значение — осталось ли что
+    /// смотреть.
+    pub fn prune(
+        &mut self,
+        dir: &str,
+        at: &mut Option<String>,
+        seen: usize,
+        gone: usize,
+        pick: impl Fn(&Node<'d, F>) -> bool,
+    ) -> (Vec<Node<'d, F>>, bool) {
+        let key = self.raw_key(Cow::Borrowed(dir)).into_owned();
+        let prefix = if key.ends_with('/') {
+            key
+        } else {
+            alloc::format!("{key}/")
+        };
+        // Первый ключ после всех `prefix…`: `0` в ASCII идёт сразу за `/`.
+        let mut end = at
+            .take()
+            .unwrap_or_else(|| alloc::format!("{}0", &prefix[..prefix.len() - 1]));
+        let mut out = Vec::new();
+        let mut parent = String::new();
+        let mut more = true;
+        for _ in 0..seen {
+            if out.len() >= gone {
+                break;
+            }
+            let from = Bound::Excluded(prefix.as_str());
+            let Some((k, n)) = self
+                .nodes
+                .range::<str, _>((from, Bound::Excluded(end.as_str())))
+                .next_back()
+            else {
+                more = false;
+                break;
+            };
+            let mut inner = self.shared.iter().filter(|s| s.starts_with(&prefix));
+            if let Some(top) = inner.find(|s| under(k, s)) {
+                // Общее поддерево — целиком мимо: в `/data` много имён.
+                end = if k == top {
+                    k.clone()
+                } else {
+                    alloc::format!("{top}/")
+                };
+                continue;
+            }
+            let picked = pick(n);
+            end = k.clone();
+            if picked && let Some(n) = self.take(&end) {
+                out.push(n);
+                if parent_of(&end) != parent {
+                    parent = String::from(parent_of(&end));
+                    let now = (self.clock)();
+                    if let Some(p) = self.nodes.get_mut(&parent) {
+                        p.times = Times::at(now);
+                    }
+                }
+            }
+        }
+        *at = more.then_some(end);
+        (out, more)
     }
 
     /// Узлов под `/tmp` (глазами текущего поколения) вне областей, не

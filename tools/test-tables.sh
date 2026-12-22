@@ -10,7 +10,8 @@
 #   - программа userland/c/tables.c: дескрипторы, созданные файлы, области
 #     памяти, блокировки диапазонов — и поиск по ним;
 # и запас сверяется по метрикам (локи — с `locks reset` после загрузки): lock_hold_us_max — меньше 10% порога
-# детектора (200 мс), loop_us_max — меньше 10% порога сторожа (4,5 с). В QEMU
+# детектора (200 мс), loop_us_max — меньше 1 с (сторож — 45 с): круг держит
+# и уборка файлов завершившейся программы. В QEMU
 # без KVM всё в десятки раз медленнее железа: проходит здесь — на железе
 # запас ещё больше.
 set -euo pipefail
@@ -70,7 +71,7 @@ wait=$(metric lock_wait_us_max)
 loop=$(metric loop_us_max)
 top=$(console locks | sed -n '2,4p' | awk '{ printf "%s %s us; ", $1, $NF }')
 ((hold < 200000)) || fail "лок держали $hold мкс (порог детектора 2 с): $top"
-((loop < 4500000)) || fail "круг исполнителя $loop мкс (сторож 45 с)"
+((loop < 1000000)) || fail "круг исполнителя $loop мкс, ждали меньше 1 с (сторож 45 с)"
 echo "ok   после загрузки: lock_hold_us_max $hold, lock_wait_us_max $wait мкс; loop_us_max $loop мкс (при загрузке $loop0); дольше всех: $top"
 grep -aq "EXCEPTION\|panicked\|^\[ *[0-9]*\] watchdog:" "$log" && fail "ошибка в логе ядра"
 echo "ok   tables"

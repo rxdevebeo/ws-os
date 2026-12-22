@@ -319,7 +319,7 @@ pub async fn apply_held(
         Err(e) => Err(e),
     };
     if let Err(e) = accepted {
-        crate::fs::remove_generation(generation);
+        crate::fs::remove_generation(generation).await;
         staged.free();
         return Err(e);
     }
@@ -1041,7 +1041,7 @@ fn free_later(generation: u32) {
         }
         crate::rules::forget(generation);
         apps::forget_manifest(generation);
-        let nodes = crate::fs::remove_generation(generation);
+        let nodes = crate::fs::remove_generation(generation).await;
         // Файл выпуска мог ещё уходить клиенту: его байты — память слоя.
         while crate::assets::pinned(generation) {
             crate::timer::sleep_ms(FREE_POLL_MS).await;

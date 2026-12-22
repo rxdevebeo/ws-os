@@ -523,6 +523,8 @@ pub async fn supervise(
         if let Some(g) = generation
             && crate::apps::parked(name, g)
         {
+            // Запуск убирает прежние копии за один захват дерева: до него.
+            crate::fs::clear_own(g, name).await;
             while crate::apps::parked(name, g) && !crate::apps::replaced(name, g) && !over() {
                 crate::timer::sleep_ms(100).await;
             }
@@ -536,9 +538,9 @@ pub async fn supervise(
         }
         // Свои файлы в /tmp — до следующего запуска (FAILURES П10).
         if let Some((g, program)) = generation_run {
-            let gone = crate::fs::clean_tmp(g, name);
-            if !program.is_empty() && !program_alive(&program, g) {
-                crate::fs::clear_tmp(g, &program);
+            let gone = crate::fs::clean_tmp(g, name).await;
+            if !program.is_empty() {
+                crate::fs::clear_tmp(g, &program, || !program_alive(&program, g)).await;
             }
             if gone > 0 {
                 log!("user", "{name}: removed {gone} files it left in /tmp");

@@ -320,7 +320,7 @@ or quarantine lift NAME --same-release if the release is not to blame and /data 
         purge(m, name);
         if let Some(i) = m.programs.iter().position(|p| p.process.name == name) {
             for pname in processes(m, name).unwrap_or_default() {
-                crate::fs::clean_tmp(crate::apps::live(), &pname);
+                crate::fs::clean_tmp(crate::apps::live(), &pname).await;
             }
             // В режиме восстановления программы ждут `boot clear`.
             if !crate::boot::recovery() {

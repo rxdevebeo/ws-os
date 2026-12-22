@@ -1058,49 +1058,68 @@ pub fn tmp_owner(name: &str, mib: u32) -> Arc<TmpOwner> {
     o
 }
 
+/// Порция уборки за один захват дерева: сколько узлов посмотреть и сколько
+/// удалить. Под замком дерева запрещены прерывания, и 4096 файлов за раз
+/// останавливали машину (в QEMU без KVM — на 3–5 с).
+const PRUNE_SEEN: usize = 256;
+const PRUNE_GONE: usize = 32;
+
+/// Удаляет содержимое каталога `dir` поколения `generation`, выбранное `pick`,
+/// порциями, пока `go`: перед каждой порцией — вопрос, после — уступка
+/// исполнителю. Возврат — сколько узлов удалено.
+async fn prune(
+    generation: u32,
+    dir: &str,
+    pick: impl Fn(&Node) -> bool,
+    go: impl Fn() -> bool,
+) -> usize {
+    let mut at = None;
+    let mut gone = 0;
+    while go() {
+        let part = with(generation, |t| {
+            t.prune(dir, &mut at, PRUNE_SEEN, PRUNE_GONE, &pick)
+        });
+        let Ok((nodes, more)) = part else { break };
+        gone += nodes.len();
+        // Кадры файлов освобождаются здесь, уже без замка дерева.
+        drop(nodes);
+        if !more {
+            break;
+        }
+        crate::user::yield_now().await;
+    }
+    gone
+}
+
 /// Перезапуск процесса `name`: его файлы в `/tmp` поколения `generation`
 /// удаляются (как `PrivateTmp` у systemd) — упавшая программа не получает
 /// снова `ENOSPC` от своих же остатков. Открытые дескрипторы других
 /// процессов держат файл до закрытия, как после `unlink`. Возврат — сколько
-/// файлов удалено.
-pub fn clean_tmp(generation: u32, name: &str) -> usize {
-    with(generation, |t| {
-        // Обход каталогов под /tmp; файлы процесса — на удаление.
-        let mut dirs = alloc::vec![String::from("/tmp")];
-        let mut files = Vec::new();
-        while let Some(dir) = dirs.pop() {
-            for (child, node) in t.list(&dir) {
-                let path = alloc::format!("{dir}/{child}");
-                match &node.kind {
-                    Kind::Dir if dirs.len() < 256 => dirs.push(path),
-                    Kind::Mem(m) if m.tmp_of(name) => files.push(path),
-                    _ => {}
-                }
-            }
-        }
-        files
-            .iter()
-            .filter(|path| t.remove(path, false).is_ok())
-            .count()
-    })
-    .unwrap_or(0)
+/// файлов удалено. Процесса `name` в это время нет.
+pub async fn clean_tmp(generation: u32, name: &str) -> usize {
+    let own = |n: &Node| matches!(&n.kind, Kind::Mem(m) if m.tmp_of(name));
+    let gone = prune(generation, "/tmp", own, || true).await;
+    clear_own(generation, name).await;
+    gone
 }
 
 /// Весь `/tmp` программы `program` поколения `generation`: ни одного её
-/// процесса не осталось. Каталоги и ссылки хозяина не помнят, и без этого
-/// переживали бы перезапуск (аудит 21 декабря 2026, Ф-1, Ф-2).
-pub fn clear_tmp(generation: u32, program: &str) {
+/// процесса не осталось (`idle`). Каталоги и ссылки хозяина не помнят, и без
+/// этого переживали бы перезапуск (аудит 21 декабря 2026, Ф-1, Ф-2).
+/// Запустился другой её экземпляр — уборка прекращается: `/tmp` у них общий.
+pub async fn clear_tmp(generation: u32, program: &str, idle: impl Fn() -> bool) {
     let top = alloc::format!("/tmp/{AREAS}/{program}");
-    let _ = with(generation, |t| {
-        for (child, node) in t.list(&top) {
-            let path = alloc::format!("{top}/{child}");
-            if matches!(node.kind, Kind::Dir) {
-                t.remove_dir(&path);
-            } else {
-                let _ = t.remove(&path, false);
-            }
-        }
-    });
+    prune(generation, &top, |_| true, idle).await;
+}
+
+/// Свои копии каталогов выпуска и конфиги процесса `instance`, которого
+/// сейчас нет. [`areas`] заводит их заново и убирает прежние за один захват
+/// дерева: до запуска они должны быть уже пусты.
+pub async fn clear_own(generation: u32, instance: &str) {
+    for top in [COPIES, CONFIGS] {
+        let own = alloc::format!("{top}/{instance}");
+        prune(generation, &own, |_| true, || true).await;
+    }
 }
 
 /// Байт в файлах, созданных под `/tmp`.
@@ -1302,7 +1321,8 @@ pub fn areas(
 }
 
 /// Файлы проверки конфига больше не нужны.
-pub fn end_trial(generation: u32, instance: &str) {
+pub async fn end_trial(generation: u32, instance: &str) {
+    clear_own(generation, instance).await;
     let _ = with(generation, |t| t.remove_dir(&alloc::format!("{CONFIGS}/{instance}")));
 }
 
@@ -1314,9 +1334,11 @@ pub fn add_generation(
     with(generation, |t| t.add_generation(generation, layers))?
 }
 
-/// Удаляет файлы программ поколения (его процессы завершились).
-pub fn remove_generation(generation: u32) -> usize {
-    with(0, |t| t.remove_generation(generation)).unwrap_or(0)
+/// Удаляет файлы программ поколения (его процессы завершились): порциями, а
+/// корень и счёт поколения — в конце.
+pub async fn remove_generation(generation: u32) -> usize {
+    let gone = prune(generation, "/", |_| true, || true).await;
+    gone + with(0, |t| t.remove_generation(generation)).unwrap_or(0)
 }
 
 /// Разбирает архивы cpio newc: база, затем слой приложения поверх неё.

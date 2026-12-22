@@ -745,8 +745,12 @@ fn tmp_names_are_counted_per_program() {
         .unwrap();
     let deep = format!("{}/{}", &name[..name.len() - 2], "m".repeat(250));
     let link = |t: &mut T, p: &str, target: &str| {
-        t.insert(String::from(p), Kind::Symlink(String::from(target)), 0o120777)
-            .map(|_| ())
+        t.insert(
+            String::from(p),
+            Kind::Symlink(String::from(target)),
+            0o120777,
+        )
+        .map(|_| ())
     };
     assert_eq!(link(&mut t, &deep, &"t".repeat(4300)), Err(-ENOSPC));
     let mut made = 0;
@@ -803,4 +807,83 @@ fn trailing_slash_means_directory() {
         assert_eq!(at(path, true).as_deref(), Ok(canon), "{path}");
     }
     assert!(!wants_dir("/a.") && !wants_dir("/a/..b") && !wants_dir(""));
+}
+
+/// Уборка порциями: за вызов — не больше заданного, дети раньше родителя,
+/// чужое и общее на месте, счёт области сходится.
+#[test]
+fn prune_works_in_bounded_steps() {
+    use wsos_tmpfs::{Kind, TMP_NODES_MAX, Tree};
+    type T<'d> = Tree<'d, wsos_tmpfs::check::TestFile>;
+    let base = cpio(&[("data", 0o40755, b""), ("data-x", 0o100644, b"x")]);
+    for generation in [0, 1] {
+        let (mut t, _) = T::from_layers(&[&base], 9000, |_| true);
+        t.set_shared("/data");
+        t.insert(String::from("/data/keep"), Kind::Dir, 0o40755)
+            .unwrap();
+        if generation == 1 {
+            t.add_generation(1, &[&base]).unwrap();
+        }
+        t.view(generation);
+        for d in ["/tmp/.apps", "/tmp/.apps/a", "/tmp/.apps/ab"] {
+            t.insert(String::from(d), Kind::Dir, 0o40755).unwrap();
+        }
+        t.insert(String::from("/tmp/.apps/ab/f"), Kind::File(b"n"), 0o100644)
+            .unwrap();
+        t.set_area("/tmp/.apps/a", 0, |_| TMP_NODES_MAX);
+        let kept = t.len();
+        for d in 0..10 {
+            let dir = format!("/tmp/.apps/a/d{d}");
+            t.insert(dir.clone(), Kind::Dir, 0o40755).unwrap();
+            // Имя между каталогом и его содержимым по порядку ключей.
+            t.insert(
+                format!("{dir}-x"),
+                Kind::Symlink(String::from("y")),
+                0o120777,
+            )
+            .unwrap();
+            for f in 0..20 {
+                t.insert(format!("{dir}/f{f}"), Kind::File(b"n"), 0o100644)
+                    .unwrap();
+            }
+        }
+        // Только файлы: каталоги и ссылки остаются.
+        let (mut at, mut files, mut steps) = (None, 0, 0);
+        loop {
+            let before = t.len();
+            let (gone, more) = t.prune("/tmp/.apps/a", &mut at, 16, 7, |n| {
+                matches!(n.kind, Kind::File(_))
+            });
+            assert!(gone.len() <= 7);
+            assert_eq!(t.len(), before - gone.len());
+            files += gone.len();
+            steps += 1;
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(files, 200);
+        assert!(steps >= 200 / 7);
+        assert_eq!(t.len(), kept + 20);
+        // Всё остальное.
+        at = None;
+        while t.prune("/tmp/.apps/a", &mut at, 16, 7, |_| true).1 {
+            for (k, _) in t.iter() {
+                if let Some((up, _)) = k.rsplit_once('/').filter(|(up, _)| up.contains('/')) {
+                    assert!(t.iter().any(|(p, _)| p == up), "нет родителя у {k}");
+                }
+            }
+        }
+        assert_eq!(t.len(), kept);
+        assert!(t.lookup("/", "/tmp/.apps/a", false).is_ok());
+        assert!(t.lookup("/", "/tmp/.apps/ab/f", false).is_ok());
+        // Поколение целиком: общее поддерево не тронуто.
+        at = None;
+        while t.prune("/", &mut at, 3, 2, |_| true).1 {}
+        assert!(t.lookup("/", "/data-x", false).is_err());
+        t.remove_generation(generation);
+        t.view(1 - generation);
+        assert!(t.iter().any(|(k, _)| k == "/data/keep"), "{generation}");
+        assert!(t.iter().any(|(k, _)| k == "/data"));
+    }
 }

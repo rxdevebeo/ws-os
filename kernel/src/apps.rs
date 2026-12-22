@@ -854,7 +854,7 @@ pub async fn check_config(
         }
         Err(_) => 0,
     };
-    crate::fs::end_trial(generation, &name);
+    crate::fs::end_trial(generation, &name).await;
     started?;
     let report = core::mem::replace(&mut *report.lock(), Report::new(None));
     Ok((code, report))
@@ -1863,6 +1863,7 @@ pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
         job.process.name,
         job.process.command.join(" ")
     );
+    crate::fs::clear_own(generation, &job.process.name).await;
     match start(m, &job.process, &job.process.name, None, &[], generation) {
         Ok(proc) => {
             let deadline = crate::timer::sleep_ms(u64::from(job.timeout_s) * 1000);
