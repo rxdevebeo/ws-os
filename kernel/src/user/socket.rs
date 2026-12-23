@@ -26,7 +26,8 @@
 //!
 //! Закрытие TCP-соединения — корректное: FIN, ожидание подтверждения и FIN
 //! другой стороны в отдельной задаче ядра (не дольше `CLOSE_TIMEOUT_US`),
-//! затем сокет удаляется из набора smoltcp.
+//! затем сокет удаляется из набора smoltcp. Собеседник, который замолчал, о
+//! закрытии узнаёт, когда связь вернётся ([`knock`]).
 
 use super::budget::{Charge, HeapBudget};
 use super::neighbours;
@@ -98,6 +99,15 @@ const CLOSE_TIMEOUT_US: u64 = 10_000_000;
 /// То же, когда у процесса кончается куча: другая сторона уже всё забрала, а
 /// её молчание держало бы буферы, которых ждут новые клиенты.
 const CLOSE_TIMEOUT_TIGHT_US: u64 = 1_000_000;
+/// Сколько стучаться к собеседнику, который замолчал ([`knock`]): Linux
+/// повторяет передачу примерно столько же (`tcp_retries2` = 15, 924 с).
+const KNOCK_FOR_US: u64 = 15 * 60 * 1_000_000;
+/// Пауза между попытками: первая и самая длинная.
+const KNOCK_FIRST_US: u64 = 2_000_000;
+const KNOCK_MAX_US: u64 = 30_000_000;
+/// К скольким собеседникам сразу: сокет без буферов — около 1 КиБ кучи ядра.
+const KNOCKING_MAX: u32 = 256;
+static KNOCKING: AtomicU32 = AtomicU32::new(0);
 /// Меньше стольких соединений в остатке кучи — она кончается.
 const TIGHT_CONNS: usize = 16;
 /// Сколько блокирующий connect ждёт установления соединения.
@@ -1026,7 +1036,8 @@ impl Socket {
     }
 
     /// Результат исходящего соединения: `None` — ещё устанавливается,
-    /// `Some(0)` — установлено, `Some(-ECONNREFUSED)` — отказ или сброс.
+    /// `Some(0)` — установлено, `Some(-ECONNREFUSED)` — отказ или сброс,
+    /// `Some(-ETIMEDOUT)` — собеседник не ответил за срок keep-alive.
     /// Сообщается один раз (дальше — `Some(0)`).
     pub fn connect_result(&self) -> Option<i64> {
         if !self.connecting.load(Ordering::Relaxed) {
@@ -1035,7 +1046,7 @@ impl Socket {
         let handle = self.handle()?;
         let r = tcp::with_socket(handle, |s| match s.state() {
             TcpState::SynSent | TcpState::SynReceived => None,
-            TcpState::Closed => Some(-ECONNREFUSED),
+            TcpState::Closed => Some(timeout_of(s).unwrap_or(-ECONNREFUSED)),
             _ => Some(0),
         })?;
         self.connecting.store(false, Ordering::Relaxed);
@@ -1049,6 +1060,33 @@ impl Socket {
         match self.connect_result() {
             Some(r) if r < 0 => Err(r),
             _ => Ok(()),
+        }
+    }
+
+    /// `SO_ERROR`: ошибка соединения, один раз.
+    fn take_error(&self) -> i64 {
+        match self.connect_result() {
+            Some(0) => {}
+            r => return r.unwrap_or(0),
+        }
+        self.tcp_handle()
+            .and_then(|h| tcp::with_socket(h, timeout_of))
+            .unwrap_or(0)
+    }
+
+    /// Результат записи в ящик в кодах Linux.
+    fn boxed_sent(&self, r: Result<usize, Refused>) -> Result<usize, i64> {
+        match r {
+            Err(Refused::Closed) => self.boxed_end(Err(-EPIPE)),
+            r => boxed_result(r),
+        }
+    }
+
+    /// Ящик соединения закрыт: по сроку — `ETIMEDOUT`, иначе `other`.
+    fn boxed_end(&self, other: Result<usize, i64>) -> Result<usize, i64> {
+        match self.tcp_handle().and_then(|h| tcp::with_socket(h, timeout_of)) {
+            Some(e) => Err(e),
+            None => other,
         }
     }
 
@@ -1251,7 +1289,9 @@ impl Socket {
                 last = !peek && !s.may_recv();
                 r.map(|n| (n, None)).map_err(|_| -ENOTCONN)
             } else if !s.may_recv() {
-                Ok((0, None)) // конец потока: другая сторона закрыла свою или сброс
+                // Конец потока: другая сторона закрыла свою или сброс. Срок —
+                // ошибка: иначе оборванный ответ сошёл бы за целый.
+                timeout_of(s).map_or(Ok((0, None)), Err)
             } else {
                 Err(-EAGAIN)
             }
@@ -1275,7 +1315,7 @@ impl Socket {
                 self.ended(n, last);
                 Ok(n)
             }
-            Received::End => Ok(0),
+            Received::End => self.boxed_end(Ok(0)),
             Received::Empty => Err(-EAGAIN),
             Received::Fault => Err(-EFAULT),
         }
@@ -1338,7 +1378,7 @@ impl Socket {
                 last = !s.may_recv();
                 r.ok_or(-EFAULT)
             } else if !s.may_recv() {
-                Ok(0)
+                timeout_of(s).map_or(Ok(0), Err)
             } else {
                 Err(-EAGAIN)
             }
@@ -1366,13 +1406,13 @@ impl Socket {
             }
             let handle = self.handle().ok_or(-ENOTCONN)?;
             if let Some(mail) = &self.boxed {
-                return boxed_result(mail.send_with(n, put));
+                return self.boxed_sent(mail.send_with(n, put));
             }
             tcp::with_socket(handle, |s| {
                 if matches!(s.state(), TcpState::SynSent | TcpState::SynReceived) {
                     Err(-EAGAIN)
                 } else if !s.may_send() {
-                    Err(-EPIPE)
+                    Err(timeout_of(s).unwrap_or(-EPIPE))
                 } else if n == 0 {
                     Ok(0)
                 } else if s.can_send() {
@@ -1582,7 +1622,7 @@ impl Socket {
         }
         let handle = self.handle().ok_or(-ENOTCONN)?;
         if let Some(mail) = &self.boxed {
-            return boxed_result(mail.send_with(data.len(), |part, at| {
+            return self.boxed_sent(mail.send_with(data.len(), |part, at| {
                 part.copy_from_slice(&data[at..at + part.len()]);
                 true
             }));
@@ -1591,7 +1631,7 @@ impl Socket {
             if matches!(s.state(), TcpState::SynSent | TcpState::SynReceived) {
                 Err(-EAGAIN)
             } else if !s.may_send() {
-                Err(-EPIPE)
+                Err(timeout_of(s).unwrap_or(-EPIPE))
             } else if data.is_empty() {
                 Ok(0)
             } else if s.can_send() {
@@ -1667,7 +1707,7 @@ impl Socket {
                 return Err(-EAGAIN);
             }
             if !s.may_send() {
-                return Err(-EPIPE);
+                return Err(timeout_of(s).unwrap_or(-EPIPE));
             }
             if max == 0 {
                 return Ok(0);
@@ -2027,8 +2067,8 @@ impl Socket {
         }
         if state == TcpState::Closed {
             r |= EPOLLHUP | EPOLLIN;
-            if connecting {
-                r |= EPOLLERR; // соединение не установилось
+            if connecting || s.expired() {
+                r |= EPOLLERR; // соединение не установилось или умерло по сроку
             }
         }
         r
@@ -2125,7 +2165,8 @@ impl Drop for Socket {
             }
             State::Connected { handle } => {
                 let held = (self.conn.lock().take(), self.heap.lock().take());
-                executor::spawn(close_gracefully(handle, held))
+                let remote = self.remote.load(Ordering::Relaxed);
+                executor::spawn(close_gracefully(handle, held, remote))
             }
             State::Udp { handle, port, .. } => {
                 if port != 0 {
@@ -2144,6 +2185,11 @@ impl Drop for Socket {
             State::Fresh | State::Interfaces { .. } | State::Local | State::Closed => {}
         }
     }
+}
+
+/// Соединение умерло по сроку keep-alive: `ETIMEDOUT`, как в Linux, один раз.
+fn timeout_of(s: &mut stcp::Socket<'_>) -> Option<i64> {
+    s.take_expired().then_some(-ETIMEDOUT)
 }
 
 /// Результат записи в соединение входной точки в кодах Linux.
@@ -2205,8 +2251,9 @@ async fn close_reset(handle: SocketHandle, _held: Held) {
 }
 
 /// FIN, ожидание подтверждения ([`tcp::deliver`]) и FIN другой стороны; по
-/// тайм-ауту — сброс.
-async fn close_gracefully(handle: SocketHandle, held: Held) {
+/// тайм-ауту — сброс. `remote` — исходящее соединение не к этой машине: если
+/// собеседник молчит, к нему ещё постучатся ([`knock`]).
+async fn close_gracefully(handle: SocketHandle, held: Held, remote: bool) {
     tcp::with_socket(handle, |s| s.close());
     let delivered = tcp::deliver(handle).await;
     let tight = held.1.as_ref().is_some_and(|c| c.budget().conns_left(CONN_HEAP) < TIGHT_CONNS);
@@ -2235,16 +2282,43 @@ async fn close_gracefully(handle: SocketHandle, held: Held) {
     if let embassy_futures::select::Either::Second(()) =
         embassy_futures::select::select(closed, timer::sleep_until(deadline)).await
     {
-        tcp::with_socket(handle, |s| s.abort());
+        // Всё подтверждено — собеседник на связи, и сброс до него дойдёт.
+        tcp::with_socket(handle, |s| if delivered { s.abort() } else { s.give_up() });
         // Даём сети отправить RST до удаления сокета.
         timer::sleep_until(time::uptime_us() + 50_000).await;
     }
     tcp::forget_proxy_sender(handle);
-    net::with(|n| {
-        n.sockets.get_mut::<stcp::Socket>(handle).release_buffers();
-        n.sockets.remove(handle);
+    let lost = tcp::with_socket(handle, |s| {
+        s.release_buffers();
+        s.is_lost()
     });
     drop(held);
+    if remote && lost {
+        knock(handle).await;
+    }
+    net::with(|n| {
+        n.sockets.remove(handle);
+    });
+}
+
+/// Соединение брошено, а собеседник об этом не знает: RST потерялся вместе со
+/// связью. База держала бы открытую транзакцию с её блокировками часами, и
+/// новые соединения той же программы ждали бы их (Ghost и MySQL после обрыва
+/// на 5 минут). Проба keep-alive время от времени: собеседник, который ещё
+/// помнит соединение, отвечает, и стек сбрасывает его точным номером.
+async fn knock(handle: SocketHandle) {
+    if KNOCKING.fetch_add(1, Ordering::Relaxed) < KNOCKING_MAX {
+        let until = time::uptime_us() + KNOCK_FOR_US;
+        let mut pause = KNOCK_FIRST_US;
+        while time::uptime_us() < until {
+            timer::sleep_until(time::uptime_us() + pause).await;
+            tcp::with_socket(handle, |s| s.knock());
+            pause = (pause * 2).min(KNOCK_MAX_US);
+        }
+        // Последняя проба должна уйти до удаления сокета.
+        timer::sleep_until(time::uptime_us() + 50_000).await;
+    }
+    KNOCKING.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// sockaddr: порт и адрес. `::ffff:a.b.c.d` — это адрес IPv4: так его видит
@@ -3251,7 +3325,7 @@ pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp:
                 SOCK_STREAM as u32
             }
         }
-        (SOL_SOCKET, SO_ERROR) => s.connect_result().map_or(0, |r| (-r) as u32),
+        (SOL_SOCKET, SO_ERROR) => (-s.take_error()) as u32,
         (SOL_SOCKET, SO_SNDBUF) => TX_BUFFER as u32,
         (SOL_SOCKET, SO_RCVBUF) => RX_BUFFER as u32,
         (IPPROTO_TCP, TCP_NODELAY) => u32::from(s.nodelay.load(Ordering::Relaxed)),

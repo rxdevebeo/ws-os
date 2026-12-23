@@ -599,10 +599,10 @@ class Passive:
         self.lab.send_ip(PEER, 6, hdr, self.lab.guest_ip)
 
     def segment(self, seq, flags, payload):
-        if flags & RST:
-            self.reset = True
-            return
         if not self.alive:
+            return  # обрыв: до собеседника не доходит и RST
+        if flags & RST:
+            self.reset = seq == self.rcv_nxt
             return
         # Проба smoltcp: байт 0 с номером на единицу меньше ожидаемого.
         if len(payload) == 1 and seq == (self.rcv_nxt - 1) & 0xFFFFFFFF:
@@ -667,6 +667,12 @@ def keepalive(lab):
     check(bool(state and state.startswith("closed")),
           f"собеседник пропал без FIN — соединение закрыто через {gone:.0f} с ({state})",
           f"соединение к пропавшему собеседнику не закрылось за {gone:.0f} с: {state}")
+    check(bool(state and "ETIMEDOUT" in state), "программа узнала причину: ETIMEDOUT", f"вместо ETIMEDOUT — {state}")
+    # Связь вернулась: собеседник ещё держит соединение и должен узнать о конце.
+    a.alive, t0 = True, time.monotonic()
+    lab.pump_until(lambda: a.reset, 45)
+    check(a.reset, f"связь вернулась — собеседник получил RST точным номером через {time.monotonic() - t0:.0f} с",
+          "собеседник так и держит брошенное соединение: RST не пришёл")
     lab.pump_until(lambda: b.probes > 0, 90)
     check(b.probes > 0 and ask("/state?id=b").startswith("open"),
           f"по умолчанию (без setKeepAlive): проба после 60 с простоя, собеседник ответил — открыто",

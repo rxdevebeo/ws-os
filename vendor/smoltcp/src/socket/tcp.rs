@@ -865,6 +865,14 @@ pub struct Socket<'a> {
     rx_allowance: Option<alloc::sync::Arc<RxAllowance>>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
+    /// WSOS: the connection ended by `timeout`, and nobody has asked yet, see
+    /// [`take_expired`](Socket::take_expired).
+    expired: bool,
+    /// WSOS: the peer of a connection given up in silence, see
+    /// [`knock`](Socket::knock).
+    lost: Option<Tuple>,
+    /// WSOS: the closed socket sends a probe and not a reset.
+    knocking: bool,
     /// Interval at which keep-alive packets will be sent.
     keep_alive: Option<Duration>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -1030,6 +1038,9 @@ impl<'a> Socket<'a> {
             rx_buffer,
             rx_fin_received: false,
             timeout: None,
+            expired: false,
+            lost: None,
+            knocking: false,
             keep_alive: None,
             hop_limit: None,
             listen_endpoint: IpListenEndpoint::default(),
@@ -1523,6 +1534,9 @@ impl<'a> Socket<'a> {
         self.release_tx();
         self.rx_buffer.clear();
         self.rx_fin_received = false;
+        self.expired = false;
+        self.lost = None;
+        self.knocking = false;
         // WSOS: what the previous peer was sent says nothing about the next.
         self.tx_large = false;
         self.tx_was_wide = false;
@@ -1762,6 +1776,49 @@ impl<'a> Socket<'a> {
     /// the `CLOSED` state.
     pub fn abort(&mut self) {
         self.set_state(State::Closed);
+    }
+
+    /// WSOS: aborts a connection whose peer keeps silent: the reset may get
+    /// lost like everything before it, so the peer is remembered for
+    /// [`knock`](Self::knock).
+    pub fn give_up(&mut self) {
+        if !matches!(
+            self.state,
+            State::Closed | State::Listen | State::SynSent | State::SynReceived
+        ) {
+            self.lost = self.tuple;
+        }
+        self.set_state(State::Closed);
+    }
+
+    /// WSOS: whether the connection was given up ([`give_up`](Self::give_up)
+    /// or the timeout) and its peer may still hold it.
+    pub fn is_lost(&self) -> bool {
+        self.state == State::Closed && self.lost.is_some()
+    }
+
+    /// WSOS: whether the connection ended by its timeout. Says so once, like
+    /// `SO_ERROR`.
+    pub fn take_expired(&mut self) -> bool {
+        mem::take(&mut self.expired)
+    }
+
+    /// WSOS: same, for the readiness: does not take the answer.
+    pub fn expired(&self) -> bool {
+        self.expired
+    }
+
+    /// WSOS: sends one keep-alive probe to the peer of a lost connection. A
+    /// peer that still holds it answers with its sequence number, and as no
+    /// socket takes the answer, the interface resets the connection exactly.
+    /// A blind reset would have to guess that number.
+    pub fn knock(&mut self) {
+        if self.is_lost() && self.tuple.is_none() {
+            self.tuple = self.lost;
+            self.knocking = true;
+            self.timeout = None;
+            self.timer = Timer::new();
+        }
     }
 
     /// WSOS: forgets the connection without telling the peer.
@@ -3895,7 +3952,8 @@ impl<'a> Socket<'a> {
         if self.timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
-            self.set_state(State::Closed);
+            self.expired = true;
+            self.give_up();
         } else if self.timer.should_retransmit(cx.now()) {
             if let (Timer::Retransmit { .. }, true) = (self.timer, self.probe_armed) {
                 // WSOS: loss probe. Nothing was ACKed for 2·SRTT with
@@ -4072,6 +4130,11 @@ impl<'a> Socket<'a> {
         match self.state {
             // We transmit an RST in the CLOSED state. If we ended up in the CLOSED state
             // with a specified endpoint, it means that the socket was aborted.
+            State::Closed if self.knocking => {
+                // The same probe as the keep-alive below.
+                repr.seq_number = self.local_seq_no - 1;
+                repr.payload = b"\x00";
+            }
             State::Closed => {
                 repr.control = TcpControl::Rst;
             }
@@ -11555,6 +11618,7 @@ mod test {
             ..RECV_TEMPL
         }));
         assert_eq!(s.state, State::Closed);
+        assert!(s.take_expired() && !s.is_lost());
     }
 
     #[test]
@@ -11595,6 +11659,95 @@ mod test {
             ..RECV_TEMPL
         }));
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_knock_after_timeout() {
+        let mut s = socket_established();
+        s.set_timeout(Some(Duration::from_millis(100)));
+        recv_nothing!(s, time 0);
+        assert!(!s.is_lost());
+        s.knock();
+        recv_nothing!(s, time 0);
+        recv!(s, time 100, Ok(TcpRepr {
+            control:    TcpControl::Rst,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
+        assert_eq!(s.state, State::Closed);
+        assert!(s.is_lost());
+        assert!(s.expired() && s.take_expired() && !s.take_expired());
+        recv_nothing!(s, time 200);
+        for time in [300, 400_000] {
+            s.knock();
+            assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+            recv!(s, time time, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &[0],
+                ..RECV_TEMPL
+            }));
+            recv_nothing!(s, time time);
+            assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+        }
+        // The answer is nobody's: the interface replies with a reset.
+        assert!(!s.socket.accepts(
+            &mut s.cx,
+            &IpReprIpvX(IpvXRepr {
+                src_addr: REMOTE_ADDR,
+                dst_addr: LOCAL_ADDR,
+                next_header: IpProtocol::Tcp,
+                payload_len: 20,
+                hop_limit: 64,
+            }),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        ));
+        assert!(!s.take_expired());
+    }
+
+    #[test]
+    fn test_knock_needs_a_peer() {
+        // Not connected yet: nobody holds the connection.
+        let mut s = socket_syn_sent();
+        s.give_up();
+        assert!(!s.is_lost());
+        // Closed for a peer that answers.
+        let mut s = socket_established();
+        s.abort();
+        assert!(!s.is_lost());
+        // Given up with data on the way: the peer may or may not have it.
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        s.give_up();
+        recv!(s, time 10, Ok(TcpRepr {
+            control:    TcpControl::Rst,
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
+        s.knock();
+        recv!(s, time 20, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &[0],
+            ..RECV_TEMPL
+        }));
+        // A new connection of the same socket starts clean.
+        s.reset();
+        assert!(!s.is_lost());
+        s.knock();
+        recv_nothing!(s, time 30);
     }
 
     #[test]
