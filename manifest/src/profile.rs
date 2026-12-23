@@ -414,6 +414,16 @@ pub const NAMES: &[(u16, &str)] = &[
     (454, "futex_wake"),
     (455, "futex_wait"),
     (456, "futex_requeue"),
+    (457, "statmount"),
+    (458, "listmount"),
+    (459, "lsm_get_self_attr"),
+    (460, "lsm_set_self_attr"),
+    (461, "lsm_list_modules"),
+    (462, "mseal"),
+    (463, "setxattrat"),
+    (464, "getxattrat"),
+    (465, "listxattrat"),
+    (466, "removexattrat"),
 ];
 
 /// Имя вызова по номеру.
@@ -668,8 +678,10 @@ pub const BUN: &[&str] = &[
 /// завершения процесса: закрепление памяти (`sodium-native`,
 /// `sodium_malloc`). Подкачки у WS-OS нет, страницы и так не уходят на диск;
 /// без вызова libsodium работает дальше.
-/// `fadvise64` — подсказка перед копированием файла в `/db`.
-pub const BUN_QUIET: &[&str] = &["mlock", "munlock", "fadvise64"];
+/// `fadvise64` — подсказка перед копированием файла в `/db`. `mseal` здесь и у
+/// остальных профилей: распределитель памяти (mimalloc 3) закрывает им от
+/// изменений свои таблицы, а без вызова работает дальше.
+pub const BUN_QUIET: &[&str] = &["mlock", "munlock", "fadvise64", "mseal"];
 
 /// Вызовы профиля `bun`, которые после запечатывания ([`Profile::sealed`],
 /// `seal = true` в манифесте) завершают процесс: нужны только до того, как
@@ -963,6 +975,7 @@ pub const PYTHON: &[&str] = &[
 /// внедрением ошибок и `userland/python/check.py`). Сами вызовы остаются
 /// красными линиями ([`NEVER`]): ни один профиль их не исполняет.
 pub const PYTHON_QUIET: &[&str] = &[
+    "mseal",
     "fork",
     "vfork",
     "execve",
@@ -1143,6 +1156,7 @@ pub const NODE: &[&str] = &[
 /// `io_uring` работает через `epoll` и пул потоков, без `capget` считает, что
 /// прав нет; `fs.watch` и `fs.statfs` отвечают ошибкой.
 pub const NODE_QUIET: &[&str] = &[
+    "mseal",
     "fork",
     "vfork",
     "execve",
@@ -1322,6 +1336,7 @@ pub const PHP: &[&str] = &[
 /// с `pipe2` перед ним), группы и сеансы `posix_*`,
 /// `memfd_create` (OPcache берёт файл блокировки в `/tmp`).
 pub const PHP_QUIET: &[&str] = &[
+    "mseal",
     "alarm",
     "fork",
     "vfork",
@@ -1493,6 +1508,7 @@ pub const GO: &[&str] = &[
 /// `CLONE_THREAD`, `execve`, ожидание). `exec.Command` возвращает ошибку,
 /// программа продолжает работу. Процессы — красная линия ([`NEVER`]).
 pub const GO_QUIET: &[&str] = &[
+    "mseal",
     "fork",
     "vfork",
     "execve",
@@ -1683,6 +1699,7 @@ pub const NATIVE: &[&str] = &[
 /// памяти, подсказки чтения, опрос NUMA (сборщик мусора .NET) и `openat2`:
 /// wasmtime открывает им файлы модуля, а без него проходит путь по частям.
 pub const NATIVE_QUIET: &[&str] = &[
+    "mseal",
     "fork",
     "vfork",
     "execve",
@@ -1859,6 +1876,7 @@ pub const FRANKENPHP: &[&str] = &[
 /// завершения: то же, что у `php` и `go` (`mail` через sendmail, `exec`,
 /// файл блокировки OPcache, `times`).
 pub const FRANKENPHP_QUIET: &[&str] = &[
+    "mseal",
     "alarm",
     "execve",
     "execveat",
@@ -2054,6 +2072,7 @@ pub const RUBY: &[&str] = &[
 /// `UNIXSocket.pair`, `Process.setpriority`, `Process.times` и другое, на что
 /// Ruby бросает обычное исключение `Errno::ENOSYS`.
 pub const RUBY_QUIET: &[&str] = &[
+    "mseal",
     "alarm",
     "execve",
     "execveat",
@@ -2250,6 +2269,7 @@ pub const MARIADB: &[&str] = &[
 /// без завершения: асинхронный ввод-вывод InnoDB (сервер переходит на свои
 /// потоки), запуск программ (`system()` у `wsrep` и обработчика падений).
 pub const MARIADB_QUIET: &[&str] = &[
+    "mseal",
     "times",
     "io_setup",
     "io_uring_setup",

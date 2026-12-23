@@ -475,6 +475,7 @@ fn python_profile_follows_admission_rules() {
     // Не красные линии тихо отклоняются по одной, с причиной в списке: пробы,
     // без которых библиотека работает дальше.
     let probes = [
+        "mseal",
         "pidfd_open",
         "alarm",
         "inotify_init",
@@ -2393,7 +2394,7 @@ fn go_profile_follows_admission_rules() {
     }
     for n in profile::GO_QUIET {
         assert!(
-            profile::NEVER.contains(n) || *n == "inotify_init1",
+            profile::NEVER.contains(n) || ["inotify_init1", "mseal"].contains(n),
             "{n}: тихий отказ — только красным линиям"
         );
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Quiet, "{n}");
