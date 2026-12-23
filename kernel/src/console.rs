@@ -755,9 +755,23 @@ fn changes_settings(call: &Call) -> bool {
     }
 }
 
+/// Обещает ли успех команды, что изменение переживёт перезагрузку.
+fn keeps(call: &Call) -> bool {
+    changes_settings(call)
+        || matches!(
+            call.command.id,
+            Id::TlsSet | Id::TlsReset | Id::AuditRekey | Id::ReleaseKeyRevoke
+        )
+}
+
 /// [`perform`]; прежние изменения настроек, не попавшие на том, дописывает,
 /// даже если самой команде менять нечего. Диск, который отказал и ей, второй
 /// раз не ждёт.
+///
+/// Изменение, которое том не принял, — отказ [`Code::NotSaved`]: оно
+/// действует, но скрипт, который смотрит только на код выхода, считал бы
+/// карантин или отзыв ключа вечным. Без тома отказа нет: сохранить негде, и
+/// ответ говорит об этом.
 async fn execute(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
     let retry = changes_settings(call) && !crate::state::unsaved().is_empty();
     let failed = crate::volume::failed_writes();
@@ -776,7 +790,12 @@ async fn execute(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             Err(Stop::Gone) => {}
         }
     }
-    done
+    match done {
+        Ok(text) if keeps(call) && crate::volume::failed_writes() != failed => {
+            Err(Code::NotSaved.with(text.trim_end()).into())
+        }
+        done => done,
+    }
 }
 
 /// Выполняет разобранную команду; ответ — текст или документ JSON. Ветки

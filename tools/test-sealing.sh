@@ -118,8 +118,8 @@ revoked() { # revoked КОГДА [КЛЮЧ]
 }
 # Отзыв на запертой машине: на том его не записать.
 revoke_locked() {
-    out=$(console key del "$(ssh-keygen -lf "$keys/$1.pub" | cut -d' ' -f2)") || fail "key del $1: $out"
-    grep -q "not saved on the volume" <<<"$out" || fail "key del $1: $out"
+    out=$(console key del "$(ssh-keygen -lf "$keys/$1.pub" | cut -d' ' -f2)") && fail "key del $1 обещает сохранённое: $out"
+    grep -q "not saved on the volume" <<<"$out" && grep -q "not-saved" <<<"$out" || fail "key del $1: $out"
     revoked "после key del на запертой машине" "$1"
 }
 retry() { # retry СЕКУНД КОМАНДА…
