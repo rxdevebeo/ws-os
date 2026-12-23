@@ -546,7 +546,18 @@ def ssh_env():
             "WSOS_RELEASE_KEY": str(WORK / "keys/release"), "WSOS_REPO": str(REPO)}
 
 
-def console(*command, timeout=60, data=None):
+def console(*command, timeout=60, data=None, again=True):
+    """Молчание консоли — находка: оно видно в логе прогона, но цикл не обрывает."""
+    try:
+        return console_once(command, timeout, data)
+    except subprocess.TimeoutExpired:
+        print(f"FAIL консоль: {' '.join(command)}: нет ответа {timeout} с, {time.strftime('%T', time.gmtime())} UTC", flush=True)
+        if not again or data is not None:
+            raise
+        return console(*command, timeout=timeout, again=False)
+
+
+def console_once(command, timeout, data):
     return subprocess.run(["ssh", "-F", "/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={WORK}/keys/known_hosts",
                            "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=5",
                            "-i", WORK / "keys/client", f"wsos@{SUT}", *command], capture_output=True, timeout=timeout,
