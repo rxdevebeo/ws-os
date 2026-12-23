@@ -433,9 +433,13 @@ struct Pool {
     filter: Option<fn(IpAddress, IpAddress) -> bool>,
     /// Обработчики, ждущие соединение из очереди.
     acceptors: alloc::vec::Vec<core::task::Waker>,
+    /// Сколько обработчиков ждут в [`TcpConn::accept`], вместе с уже
+    /// разбуженными: те заберут соединение из очереди при ближайшем опросе, и
+    /// молчащие не должны уступать ему место.
+    waiting: usize,
     /// Свободные обработчики, если их считает владелец пула (входная точка:
     /// одна задача приёма на порт, обработчик — на соединение). Без счёта
-    /// свободный обработчик — тот, кто ждёт в `accept` (`acceptors`).
+    /// свободный обработчик — тот, кто ждёт в `accept` (`waiting`).
     free_handlers: usize,
     /// Режим SYN cookies: с какого времени и с какого числа выданных cookie
     /// идёт счёт, не кончился ли флуд ([`update_cookie_mode`]).
@@ -459,6 +463,13 @@ fn bump<K: Ord>(map: &mut BTreeMap<K, usize>, key: K, up: bool) {
 /// событие съедал CPU 0 (этап 11а: 2 048 сокетов — минус 39% коротких
 /// запросов, `maintain` — 19% профиля).
 impl Pool {
+    /// Есть ли обработчик, который возьмёт соединение из очереди. Не по
+    /// `acceptors`: приход соединения забирает оттуда wakers, и до опроса
+    /// разбуженных список пуст, хотя свободны все.
+    fn has_free_handler(&self) -> bool {
+        self.waiting > 0 || self.free_handlers > 0
+    }
+
     fn new(
         port: u16,
         buffers: (usize, usize),
@@ -488,6 +499,7 @@ impl Pool {
             listen,
             filter: listen.filter(stack),
             acceptors: alloc::vec::Vec::new(),
+            waiting: 0,
             free_handlers: 0,
         }
     }
@@ -1466,6 +1478,33 @@ pub fn cookie_mode(port: u16) -> bool {
     COOKIE_PORTS[usize::from(port / 64)].load(Ordering::Relaxed) & (1u64 << (port % 64)) != 0
 }
 
+/// Обработчик ждёт соединение пула (`Pool::waiting`), пока значение живо.
+struct Waiting {
+    port: u16,
+    public: bool,
+}
+
+impl Waiting {
+    fn enter(port: u16, public: bool) -> Self {
+        POOLS.with(|pools| {
+            if let Some(pool) = find(pools, port, public) {
+                pool.waiting += 1;
+            }
+        });
+        Self { port, public }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        POOLS.with(|pools| {
+            if let Some(pool) = find(pools, self.port, self.public) {
+                pool.waiting = pool.waiting.saturating_sub(1);
+            }
+        });
+    }
+}
+
 /// Соединение, отданное обработчику. Сокет принадлежит пулу и переиспользуется.
 #[derive(Clone, Copy)]
 pub struct TcpConn {
@@ -1485,6 +1524,7 @@ impl TcpConn {
     }
 
     async fn accept_in(port: u16, public: bool) -> Self {
+        let _waiting = Waiting::enter(port, public);
         poll_fn(|cx| {
             POOLS.with(|pools| {
                 let pool = find(pools, port, public).expect("no TCP pool for this port");
@@ -1672,7 +1712,7 @@ pub fn evict_quiet(handle: SocketHandle) -> bool {
 }
 
 /// Уступить ли место соединению `handle`: в его пуле ждут установленные
-/// соединения, а все обработчики заняты (никто не ждёт в `accept`). Первыми
+/// соединения, а все обработчики заняты ([`Pool::has_free_handler`]). Первыми
 /// уступают адреса, держащие больше своей доли обработчиков
 /// (`⌈занято / адресов⌉`): клиент за общим NAT не теряет keep-alive из-за
 /// соседа, держащего десятки соединений. Если таких адресов нет, уступает
@@ -1683,8 +1723,7 @@ fn under_pressure(handle: SocketHandle) -> bool {
             return false;
         };
         if p.entries[i].protected
-            || !p.acceptors.is_empty()
-            || p.free_handlers > 0
+            || p.has_free_handler()
             || p.queue.is_empty()
         {
             return false;
@@ -1710,7 +1749,7 @@ pub fn should_yield(handle: SocketHandle) -> bool {
         let Some((p, i)) = locate(pools, handle) else {
             return false;
         };
-        if !p.acceptors.is_empty() || p.free_handlers > 0 || p.queue.is_empty() {
+        if p.has_free_handler() || p.queue.is_empty() {
             return false;
         }
         let entry = &p.entries[i];

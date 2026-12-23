@@ -63,6 +63,21 @@ done
 heap_before=$(heap_floor)
 spare_before=$(value before tx_buffers_spare)
 
+# 0. Молчащие соединения не уступают место, пока есть свободные обработчики,
+# сколько бы новых ни приходило: иначе недописанный запрос обрывался бы сразу.
+clients idle 4 4 &
+idle=$!
+sleep 0.5
+for ((i = 0; i < 200; i++)); do
+    kill -0 $idle 2>/dev/null || break
+    curl --silent --max-time 5 --output /dev/null "$url/healthz" || true
+done
+wait $idle
+snapshot quiet
+[[ $(value quiet conn_evicted) == "$(value before conn_evicted)" ]] ||
+    fail "молчащие соединения вытеснены при свободных обработчиках: $(value before conn_evicted) → $(value quiet conn_evicted)"
+echo "ok   release: молчащие соединения не вытесняются, пока есть свободные обработчики"
+
 # 1. Клиент перестаёт читать посреди файла: сработает тайм-аут записи.
 clients stall /BIG.BIN $((write_timeout + 10)) &
 stall=$!
@@ -116,7 +131,7 @@ for name in conn_active res_open buf_bytes; do
     [[ $(value after $name) == "$(value before $name)" ]] ||
         fail "$name: было $(value before $name), стало $(value after $name)"
 done
-timeouts=$(( $(value after conn_timeout) - $(value before conn_timeout) ))
+timeouts=$(( $(value after conn_timeout) - $(value quiet conn_timeout) ))
 slow=$(( $(value after conn_slow) - $(value before conn_slow) ))
 # Недописанный запрос — тайм-аут заголовков (conn_timeout). Простой без единого
 # байта picoserve завершает без ошибки. Остановившегося читателя сбрасывает
