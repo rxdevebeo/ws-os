@@ -104,6 +104,20 @@ impl Disk for VirtioDevice {
     }
 }
 
+pub fn poll() {}
+
+pub fn answered() -> bool {
+    false
+}
+
+pub fn waiting() -> bool {
+    false
+}
+
+pub fn may_halt() -> bool {
+    true
+}
+
 /// Дисков virtio нет: драйвер не собран (устройства на шине отмечает
 /// `drivers::report`).
 pub fn probe() -> Vec<Found> {

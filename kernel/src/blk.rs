@@ -13,10 +13,8 @@
 //!   запросов, сколько она вмещает;
 //! - асинхронный ([`run`]): фиксация тома. Запросы ставятся в очередь
 //!   пачкой (сколько вмещает очередь), задача засыпает; исполнитель на
-//!   каждой итерации (тик таймера 1 мс, прерывания сети) проверяет очередь
-//!   ([`poll`]) и будит её. [`run_on`] — то же для другого диска (запись
-//!   выпуска в слот): ответа ждёт, просыпаясь на тик. Пока диск пишет, ядро обслуживает сеть и
-//!   программы. Прерывания устройства выключены: ответ виден не позже
+//!   каждой итерации проверяет очередь ([`poll`]) и будит её. [`run_on`] — то
+//!   же для другого диска. Пока диск пишет, ядро обслуживает сеть и программы. Прерывания устройства выключены: ответ виден не позже
 //!   следующего тика (MSI-X для virtio — если замеры покажут, что
 //!   миллисекунда на шаг фиксации заметна). Первые 100 мкс ответа ждём на
 //!   месте: быстрый диск успевает, и шаг не ждёт тика.
@@ -39,8 +37,6 @@ use crate::sync::IrqMutex;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::future::poll_fn;
-use core::task::{Poll, Waker};
 use wsos_store::{BLOCK, BlockBuf, Disk, Error};
 
 // Драйвер virtio-blk и virtio-scsi. Без фичи — заглушка с тем же
@@ -58,6 +54,30 @@ pub mod cancel_test;
 
 /// Сколько ждать ответа на месте, прежде чем отдать процессор, мкс.
 pub(crate) const SPIN_US: u64 = 100;
+
+/// Ответа нет столько — предупреждение, мкс; ожидание продолжается.
+pub(crate) const SLOW_US: u64 = 30_000_000;
+/// Срок ответа для задачи, мкс; дальше устройство сбрасывается. Облачный диск
+/// подвисает и на минуты, а ошибка `fsync` останавливает базу данных
+/// (PostgreSQL, InnoDB): дождаться дешевле.
+/// `WSOS_DISK_PATIENCE_S=N` при сборке — `N` секунд (`tools/test-volume.sh`).
+pub(crate) const PATIENCE_US: u64 = match option_env!("WSOS_DISK_PATIENCE_S") {
+    Some(s) => crate::smp::parse_u64(s) * 1_000_000,
+    None => 300_000_000,
+};
+/// То же, когда ответа ждёт всё ядро, а не задача: меньше срока сторожа
+/// (`watchdog.rs`).
+pub(crate) const ON_THE_SPOT_US: u64 = 30_000_000;
+
+/// Запрос ждёт ответа дольше [`SLOW_US`].
+pub(crate) fn report_slow(name: core::fmt::Arguments<'_>, waited_us: u64) {
+    crate::metrics::BLK_SLOW.inc();
+    log!(
+        "blk",
+        "WARNING: {name}: no answer for {} s, still waiting (metric blk_slow)",
+        waited_us / 1_000_000
+    );
+}
 
 /// Найденный диск.
 pub struct Found {
@@ -264,13 +284,6 @@ impl Device {
             }
         }
     }
-
-    fn virtio(&self) -> Option<&VirtioDevice> {
-        match self {
-            Self::Virtio(dev) => Some(dev),
-            Self::Nvme(_) | Self::ReleasePair(_, _) | Self::Ahci(_) | Self::Storvsc(_) => None,
-        }
-    }
 }
 
 impl Disk for Device {
@@ -362,10 +375,11 @@ pub enum Op {
     Discard,
 }
 
-/// Как [`run`], для диска не тома (запись выпуска в слот): в очереди сразу
-/// столько запросов, сколько она вмещает; пока диск отвечает, задача спит
-/// (будит её не [`poll`], а таймер: проверка — раз в тик). Брошенная
-/// пачка дожидается своих запросов в `Drop`.
+/// Выполняет `op` над блоками `items`: в очереди сразу столько запросов,
+/// сколько она вмещает; пока диск отвечает, задача спит (будит её [`poll`]).
+/// Порядок выполнения не задан; возврат — когда завершились все, первая ошибка
+/// останавливает постановку новых. Брошенная пачка дожидается своих запросов
+/// в `Drop`.
 pub async fn run_on<B: BlockBuf>(
     dev: &mut Device,
     op: Op,
@@ -459,8 +473,6 @@ impl Drop for Frame {
 
 /// Диск тома после монтирования: только для [`run`].
 static ACTIVE: IrqMutex<Option<Device>> = IrqMutex::new("disk", None);
-/// Задача, ждущая устройства: её запросы и ждёт ли она места в очереди.
-static WAITER: IrqMutex<Option<(Waker, Vec<u64>, bool)>> = IrqMutex::new("disk waiter", None);
 
 /// Диск тома переходит на асинхронный путь.
 pub fn activate(dev: Device) {
@@ -475,124 +487,33 @@ pub async fn rescan_active() -> Result<Device, Error> {
     Ok(dev)
 }
 
-/// Вызывается исполнителем на каждой итерации: пришёл ответ на запрос
-/// ждущей задачи — будит. Забирает и чужие ответы общей очереди (их владелец
-/// найдёт их в `done`) и следит за сроком ответа.
+/// Вызывается исполнителем на каждой итерации: будит задачи, чей ответ пришёл.
 pub fn poll() {
     storvsc::poll();
-    let woken = {
-        let mut waiter = WAITER.lock();
-        let ready = waiter.as_ref().is_some_and(|(_, ids, room)| {
-            ACTIVE
-                .lock()
-                .as_ref()
-                .and_then(Device::virtio)
-                .is_some_and(|d| d.ready_for(ids) || (*room && d.has_room()))
-        });
-        if ready { waiter.take() } else { None }
-    };
-    if let Some((w, _, _)) = woken {
-        w.wake();
-    }
+    virtio::poll();
 }
 
-/// Задача ждёт диска: ответ заметит только [`poll`].
+/// Задача ждёт диска, который не даёт прерывания: ответ заметит только
+/// [`poll`], и CPU 0 нужен тик 1 мс.
 pub fn waiting() -> bool {
-    WAITER.lock().is_some()
+    virtio::waiting() || storvsc::waiting()
 }
 
-/// Запросы пачки в очереди; `Drop` дожидается их опросом (буферы живы).
-struct Batch {
-    inflight: Vec<u64>,
-    error: Option<Error>,
+/// Диск ответил ждущей задаче: исполнителю пора на новый круг.
+pub fn answered() -> bool {
+    virtio::answered()
 }
 
-impl Drop for Batch {
-    fn drop(&mut self) {
-        // Замок — на один шаг: он выключает прерывания, а молчащего диска
-        // ждать до 30 с.
-        while !self.inflight.is_empty() {
-            let mut dev = ACTIVE.lock();
-            let Some(Device::Virtio(dev)) = dev.as_mut() else {
-                return;
-            };
-            dev.reap(&mut self.inflight, &mut self.error);
-            core::hint::spin_loop();
-        }
-    }
+/// CPU 0 можно остановить: ответ диска его разбудит ([`virtio::may_halt`]).
+pub fn may_halt() -> bool {
+    virtio::may_halt()
 }
 
-/// Выполняет `op` над блоками `items` (для `Flush` — один пустой элемент)
-/// асинхронно: в очереди сразу столько, сколько она вмещает. Порядок
-/// выполнения не задан; возврат — когда завершились все. Первая ошибка
-/// останавливает постановку новых.
+/// Выполняет `op` над блоками `items` диска тома (для `Flush` — один пустой
+/// элемент), как [`run_on`].
 pub async fn run<B: BlockBuf>(op: Op, items: &mut [(u64, B)]) -> Result<(), Error> {
-    let direct = match ACTIVE.lock().as_ref() {
-        Some(dev @ (Device::Nvme(_) | Device::Ahci(_) | Device::Storvsc(_))) => Some(dev.clone()),
-        _ => None,
-    };
-    if let Some(mut dev) = direct {
-        return run_on(&mut dev, op, items).await;
-    }
-    let mut batch = Batch {
-        inflight: Vec::new(),
-        error: None,
-    };
-    let mut next = 0;
-    loop {
-        {
-            let mut guard = ACTIVE.lock();
-            let Some(Device::Virtio(dev)) = guard.as_mut() else {
-                return Err(Error::Io);
-            };
-            if dev.skips(op) {
-                return Ok(());
-            }
-            // SAFETY: буферы `items` живут дольше пачки: её `Drop` ждёт ответов.
-            unsafe { dev.fill(op, items, &mut next, &mut batch.inflight, &mut batch.error) };
-            if batch.inflight.is_empty() && (next == items.len() || batch.error.is_some()) {
-                return batch.error.take().map_or(Ok(()), Err);
-            }
-        }
-        // Быстрый диск (локальный SSD, QEMU) отвечает за десятки микросекунд:
-        // столько подождать на месте дешевле, чем тик таймера.
-        let until = crate::time::uptime_us() + SPIN_US;
-        // Готово: ответ на свой запрос или — если ещё есть что ставить —
-        // место в очереди. Без второго пачка, у которой в полёте ничего нет,
-        // а очередь занята чужими запросами (запись выпуска на том же
-        // контроллере SCSI), ждала бы своих ответов вечно.
-        let room = batch.error.is_none() && next < items.len();
-        let ready = || {
-            ACTIVE
-                .lock()
-                .as_ref()
-                .and_then(Device::virtio)
-                .is_some_and(|d| d.ready_for(&batch.inflight) || (room && d.has_room()))
-        };
-        while crate::time::uptime_us() < until && !ready() {
-            core::hint::spin_loop();
-        }
-        // Ответ уже есть — уступить исполнителю один круг (как в [`run_on`]):
-        // иначе фиксация большого тома шла бы без единой уступки.
-        if ready() {
-            crate::user::yield_now().await;
-            continue;
-        }
-        // Ждём ответа: исполнитель будит через `poll`.
-        poll_fn(|cx| {
-            if ready() {
-                return Poll::Ready(());
-            }
-            *WAITER.lock() = Some((cx.waker().clone(), batch.inflight.clone(), room));
-            // Ответ мог прийти между проверкой и регистрацией.
-            if ready() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-    }
+    let dev = ACTIVE.lock().clone();
+    run_on(&mut dev.ok_or(Error::Io)?, op, items).await
 }
 
 /// Сброс кэша диска (асинхронно).

@@ -7,14 +7,14 @@
 //! опоздавший или пришедший брошенной задаче, ничего не портит.
 //!
 //! Сбросить контроллер Hyper-V нельзя: хост обязан ответить на каждый запрос.
-//! Запрос без ответа за [`TIMEOUT_US`] — ошибка владельцу, но место остаётся
-//! занятым, и новых запросов контроллер не берёт, пока хост не ответит на
+//! Поэтому задача ждёт ответа без срока, как в Linux. Срок есть только у того, кто
+//! ждёт на месте ([`ON_THE_SPOT_US`]): ошибка владельцу, но место остаётся занятым, и новых запросов контроллер не берёт, пока хост не ответит на
 //! старые: иначе опоздавшая запись легла бы поверх более новой.
 //!
 //! Ответы забирает исполнитель ([`poll`]) по прерыванию шины или тику; любой
 //! ждущий забирает ответы для всех.
 
-use super::{Device, Found, Op};
+use super::{Device, Found, ON_THE_SPOT_US, Op, SLOW_US};
 use crate::sync::IrqMutex;
 use crate::{metrics, time, vmbus};
 use alloc::vec::Vec;
@@ -31,7 +31,6 @@ const SLOTS: usize = 8;
 const SLOT_PAGES: usize = 64;
 /// Страниц в кольце канала.
 const RING_FRAMES: u64 = 5;
-const TIMEOUT_US: u64 = 30_000_000;
 /// Срок, который называется хосту.
 const HOST_TIMEOUT_S: u32 = 60;
 /// Повторов команды, которую диск отложил, не больше; паузы — от 1 мс, вдвое
@@ -74,6 +73,10 @@ struct Slot {
     command: Command,
     to: Address,
     since: u64,
+    /// Срок ответа, мкс; `None` — ждать, сколько понадобится.
+    limit: Option<u64>,
+    /// Предупреждение о долгом ожидании уже было.
+    slow: bool,
     retries: u32,
 }
 
@@ -112,6 +115,8 @@ impl Controller {
             command: Command::flush(),
             to: Address { target: 0, lun: 0 },
             since: 0,
+            limit: None,
+            slow: false,
             retries: 0,
         });
         true
@@ -185,13 +190,19 @@ impl Controller {
         let now = time::uptime_us();
         for index in 0..self.slots.len() {
             let slot = &mut self.slots[index];
-            let expired = now.saturating_sub(slot.since) > TIMEOUT_US;
+            let waited = now.saturating_sub(slot.since);
+            let expired = slot.limit.is_some_and(|limit| waited > limit);
+            let waits = matches!(slot.state, State::InFlight | State::Abandoned);
+            if waits && waited > SLOW_US && !slot.slow {
+                slot.slow = true;
+                super::report_slow(format_args!("storvsc"), waited);
+            }
             match slot.state {
                 State::InFlight | State::Abandoned if expired => {
                     log!(
                         "storvsc",
                         "ERROR: no answer in {} s; the disks of the controller are off until the host answers",
-                        TIMEOUT_US / 1_000_000
+                        ON_THE_SPOT_US / 1_000_000
                     );
                     // Ошибку владелец увидит по состоянию места.
                     slot.state = State::Lost;
@@ -298,6 +309,12 @@ pub fn poll() {
     CONTROLLERS.with(|controllers| controllers.iter_mut().for_each(Controller::collect));
 }
 
+/// Задача ждёт ответа хоста.
+pub fn waiting() -> bool {
+    PRESENT.load(Ordering::Acquire)
+        && CONTROLLERS.with(|controllers| controllers.iter().any(|c| !c.waiters.is_empty()))
+}
+
 fn with<R>(controller: usize, f: impl FnOnce(&mut Controller) -> R) -> R {
     CONTROLLERS.with(|controllers| f(&mut controllers[controller]))
 }
@@ -346,12 +363,18 @@ impl Request {
             let slot = &mut c.slots[self.slot];
             (slot.to, slot.command, slot.retries) = (to, command, 0);
             slot.since = time::uptime_us();
+            (slot.limit, slot.slow) = (Some(ON_THE_SPOT_US), false);
             c.start(self.slot)
         })?;
         if command.direction == Direction::Out {
             crate::crash::busy_disk_test();
         }
         Ok(())
+    }
+
+    /// Владелец ждёт ответа задачей, а не на месте: срока нет.
+    fn unhurried(&mut self) {
+        with(self.controller, |c| c.slots[self.slot].limit = None);
     }
 
     /// Результат, если он есть: меньше байт, чем просили, — ошибка.
@@ -456,9 +479,12 @@ impl StorvscDisk {
             return Ok(());
         }
         let command = self.command(op, block, 1)?;
+        let since = time::uptime_us();
         let mut request = loop {
             match Request::reserve(self.controller).map_err(error)? {
                 Some(request) => break request,
+                // Все места — у задач, а они ждут без срока.
+                None if time::uptime_us() - since > ON_THE_SPOT_US => return Err(error(Fault::Io)),
                 None => with(self.controller, Controller::collect),
             }
         };
@@ -497,6 +523,7 @@ impl StorvscDisk {
             }
         };
         request.start(self.to, Command::capacity()).map_err(error)?;
+        request.unhurried();
         let result = loop {
             match request.result() {
                 Some(result) => break result,
@@ -516,8 +543,15 @@ impl StorvscDisk {
 
     /// Пачка с ожиданием опросом (до загрузки программ).
     pub fn sync_batch<B: BlockBuf>(&self, op: Op, items: &mut [(u64, B)]) -> Result<(), Error> {
-        let mut batch = Batch::new(self, op, items);
+        let mut batch = Batch::new(self, op, items, false);
+        let mut since = time::uptime_us();
         while !batch.step() {
+            // Срок своих запросов — у них самих, здесь — ожидание места.
+            if !batch.active.is_empty() {
+                since = time::uptime_us();
+            } else if time::uptime_us() - since > ON_THE_SPOT_US {
+                return Err(error(Fault::Io));
+            }
             core::hint::spin_loop();
         }
         batch.finish()
@@ -531,7 +565,7 @@ impl StorvscDisk {
         items: &mut [(u64, B)],
         spin_us: u64,
     ) -> Result<(), Error> {
-        let mut batch = Batch::new(self, op, items);
+        let mut batch = Batch::new(self, op, items, true);
         while !batch.step() {
             let until = time::uptime_us() + spin_us;
             while !batch.ready() && time::uptime_us() < until {
@@ -569,13 +603,14 @@ struct Batch<'a, B> {
     /// Запросы в полёте: первый элемент и число.
     active: Vec<(Request, usize, usize)>,
     error: Option<Error>,
+    unhurried: bool,
 }
 
 impl<'a, B: BlockBuf> Batch<'a, B> {
-    fn new(disk: &'a StorvscDisk, op: Op, items: &'a mut [(u64, B)]) -> Self {
+    fn new(disk: &'a StorvscDisk, op: Op, items: &'a mut [(u64, B)], unhurried: bool) -> Self {
         let skip = op == Op::Flush && !disk.flushes;
         let next = if skip { items.len() } else { 0 };
-        Self { disk, op, items, next, active: Vec::new(), error: None }
+        Self { disk, op, items, next, active: Vec::new(), error: None, unhurried }
     }
 
     /// Забирает ответы, ставит новые запросы; `true` — пачка закончена. После
@@ -634,6 +669,9 @@ impl<'a, B: BlockBuf> Batch<'a, B> {
             }
         }
         request.start(self.disk.to, command).map_err(error)?;
+        if self.unhurried {
+            request.unhurried();
+        }
         self.active.push((request, self.next, len));
         self.next += len;
         Ok(true)

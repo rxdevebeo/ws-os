@@ -37,11 +37,9 @@ mod common_cfg {
     pub const QUEUE_DESC: usize = 0x20;
     pub const QUEUE_DRIVER: usize = 0x28;
     pub const QUEUE_DEVICE: usize = 0x30;
-    /// Размер структуры.
-    pub const SIZE: u64 = 0x38;
 }
 
-pub use common_cfg::{QUEUE_NOTIFY_OFF, QUEUE_SELECT, SIZE as COMMON_CFG_SIZE};
+pub use common_cfg::{QUEUE_NOTIFY_OFF, QUEUE_SELECT};
 
 pub struct Traced<T> {
     inner: T,
@@ -72,7 +70,7 @@ impl<T: Transport> Traced<T> {
     }
 
     fn write16(&mut self, offset: usize, value: u16) {
-        // SAFETY: common_cfg указывает на отображённую структуру размером COMMON_CFG_SIZE.
+        // SAFETY: common_cfg указывает на отображённую структуру размером `pci::COMMON_CFG_SIZE`.
         unsafe { (self.common_cfg.add(offset) as *mut u16).write_volatile(value) }
     }
 

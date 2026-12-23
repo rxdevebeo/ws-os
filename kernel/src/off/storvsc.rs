@@ -51,6 +51,10 @@ impl StorvscDisk {
 
 pub fn poll() {}
 
+pub fn waiting() -> bool {
+    false
+}
+
 pub fn disks() -> Vec<Found> {
     Vec::new()
 }

@@ -49,6 +49,41 @@ pub fn open(
     }
 }
 
+const PCI_CAP_ID_VENDOR: u8 = 0x09;
+/// Тип vendor capability virtio с общей конфигурацией (VIRTIO_PCI_CAP_COMMON_CFG).
+const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+/// Размер `virtio_pci_common_cfg`.
+pub const COMMON_CFG_SIZE: u64 = 0x38;
+
+/// Физический адрес `virtio_pci_common_cfg`: BAR и смещение из vendor capability.
+pub fn common_cfg_address(root: &mut PciRoot<PortCam>, df: DeviceFunction) -> Option<u64> {
+    let (_, address, size) = config_region(root, df, VIRTIO_PCI_CAP_COMMON_CFG)?;
+    (size >= COMMON_CFG_SIZE).then_some(address)
+}
+
+/// Регистры вида `kind` (VIRTIO_PCI_CAP_*): смещение vendor capability,
+/// физический адрес и размер. Числа — со слов устройства: область за концом
+/// BAR или конфигурационного пространства — не область.
+pub fn config_region(
+    root: &mut PciRoot<PortCam>,
+    df: DeviceFunction,
+    kind: u8,
+) -> Option<(u8, u64, u64)> {
+    /// Capability области уведомлений; остальные — на 4 байта короче.
+    const LONGEST: usize = 20;
+    let cam = PortCam;
+    let cap = root.capabilities(df).find(|cap| {
+        cap.id == PCI_CAP_ID_VENDOR
+            && (cap.private_header >> 8) as u8 == kind
+            && usize::from(cap.offset) + LONGEST <= 256
+    })?;
+    let bar = cam.read_word(df, cap.offset + 4) as u8;
+    let offset = u64::from(cam.read_word(df, cap.offset + 8));
+    let size = u64::from(cam.read_word(df, cap.offset + 12));
+    let (address, bar_size) = root.bar_info(df, bar).ok()??.memory_address_size()?;
+    (address != 0 && offset + size <= bar_size).then_some((cap.offset, address + offset, size))
+}
+
 /// Устройство virtio со старым интерфейсом.
 pub struct Ports {
     kind: DeviceType,

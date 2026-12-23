@@ -466,6 +466,7 @@ fn spin(until: u64) -> bool {
             || net::has_input()
             || net::tx_unblocked()
             || crate::nvme::interrupt_pending()
+            || crate::blk::answered()
             || crate::smp::has_done_work()
             // Записанное другим ядром: без этого ответ процесса
             // HTTP ждал чужого кадра или тика таймера.
@@ -516,6 +517,7 @@ fn halt(wakes: bool) {
         && !net::has_input()
         && !net::tx_unblocked()
         && !crate::nvme::interrupt_pending()
+        && crate::blk::may_halt()
         && crate::smp::bsp_may_halt()
     {
         WAITS.fetch_add(1, Ordering::Relaxed);

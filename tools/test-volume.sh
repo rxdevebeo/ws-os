@@ -22,14 +22,14 @@ data=out/test-volume-data.img
 rm -f "$data"
 truncate -s 256M "$data"
 source tools/qemu-server.sh
-export ROOTFS=$rootfs MANIFEST=manifests/volume.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data
+export ROOTFS=$rootfs MANIFEST=manifests/volume.toml MEMORY=2G CPU=max TIMEOUT=480 WSOS_DISK_PATIENCE_S=60 APP_PORT=3000 DATA_DISK=$data
 export DATA_BUS=${DATA_BUS:-blk}
 app=http://127.0.0.1:$((HOST_PORT + 2))
 # Без KVM отладочное ядро не успевает создать 2000 файлов, а прочитать — и 400,
 # за срок ответа входной точки (30 с).
 tree=${TREE:-2000}
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || tree=${TREE:-100}
-get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
+get() { curl --silent --show-error --fail-with-body --max-time "${2:-180}" "$app$1"; }
 wait_log() {
     for ((i = 0; i < $2; i++)); do
         grep -aq "$1" "$log" && return 0
@@ -98,7 +98,8 @@ echo "ok   после сброса: integrity_check ok, все подтверж�
 echo "ok   до сброса: $metrics"
 slow=$(grep -ac "volume: slow commit" "$log.boot1" || true)
 ((slow == 0)) || echo "     фиксаций дольше 100 мс: $slow, самая долгая: $(grep -ao 'slow commit: [0-9]* ms.*' "$log.boot1" | sort -t: -k2 -n | tail -1)"
-# Х2: диск подвис больше 30 с (QMP: предел 1 байт/с на диск тома) —
+# Х2: диск подвис (QMP: предел 1 байт/с на диск тома). Дольше 30 с — ядро ждёт,
+# запись доходит без ошибки. Дольше срока (в сборке теста — 60 с) —
 # очередь сбрасывается; когда диск снова отвечает, она инициализируется
 # заново, и фиксации идут дальше без перезагрузки.
 throttle() {
@@ -108,16 +109,39 @@ throttle() {
 if [[ $DATA_BUS == ahci ]]; then
     echo "skip диск подвис: сброс очереди есть только у virtio (у AHCI — перезапуск порта по таймауту команды)"
 else
-if [[ $DATA_BUS == nvme ]]; then # предел команды — 30 с, сбрасывается контроллер
+if [[ $DATA_BUS == nvme ]]; then # сбрасывается контроллер
     hung="nvme: ns 1: command timeout; controller offline" back="nvme: .*controller reinitialized"
 else
-    hung="blk: ERROR: disk queue .*no response in 30 s, device reset" back="blk: disk queue .*device reinitialized"
+    hung="blk: ERROR: disk queue .*no response in 60 s, device reset" back="blk: disk queue .*device reinitialized"
 fi
 dma=$(metric virtio_dma_pages)
+read -r slow0 errors0 resets0 < <(echo "$(metric blk_slow) $(metric vol_errors) $(metric blk_resets)")
+throttle 1
+get "/file?name=wait.txt&data=w" 120 >/dev/null 2>&1 &
+stalled=$!
+# По счётчику, а не по логу: COM1 отстаёт от занятой машины, и строка могла
+# прийти, когда срок уже истёк.
+for ((i = 0; i < 120; i++)); do
+    now=$(metric blk_slow) && [[ -n $now ]] && ((now > slow0)) && break
+    sleep 0.5
+done
+((now > slow0)) || fail "blk_slow не вырос"
+sleep 5
+throttle 0
+wait $stalled 2>/dev/null || true
+for _ in $(seq 1 30); do
+    [[ $(get "/read?name=wait.txt") == w ]] && break
+    sleep 1
+done
+[[ $(get "/read?name=wait.txt") == w ]] || fail "wait.txt не записан"
+wait_log "blk: WARNING: .*no answer for [0-9]* s, still waiting" 120 || fail "молчащий диск не назван: $(grep -a 'blk\|nvme\|volume' "$log" | tail -3)"
+[[ $(metric vol_errors) == "$errors0" && $(metric blk_resets) == "$resets0" ]] ||
+    fail "диск молчал дольше 30 с, и это дало ошибку: vol_errors $errors0 → $(metric vol_errors), blk_resets $resets0 → $(metric blk_resets)"
+echo "ok   диск молчал дольше 30 с: запись дождалась, ошибок нет"
 throttle 1
 get "/file?name=stall.txt&data=s" 120 >/dev/null 2>&1 &
 stalled=$!
-wait_log "$hung" 90 || fail "подвисший диск не сброшен: $(grep -a 'blk\|nvme\|volume' "$log" | tail -3)"
+wait_log "$hung" 120 || fail "подвисший диск не сброшен: $(grep -a 'blk\|nvme\|volume' "$log" | tail -3)"
 throttle 0
 wait $stalled 2>/dev/null || true
 for _ in $(seq 1 30); do

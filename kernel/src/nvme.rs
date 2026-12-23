@@ -20,7 +20,7 @@ use core::task::{Poll, Waker};
 use virtio_drivers::transport::pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot};
 use wsos_store::{BlockBuf, Error};
 
-use crate::blk::Op;
+use crate::blk::{ON_THE_SPOT_US, Op, PATIENCE_US, SLOW_US};
 use crate::sync::IrqMutex;
 use crate::{memory, pci, time};
 
@@ -60,11 +60,12 @@ const MAX_DOORBELL_STRIDE: usize = 4 << 15;
 const ENABLE: u32 = 1;
 const READY: u32 = 1;
 const FATAL: u32 = 2;
-/// Срок команды. Сетевой диск (EBS, Persistent Disk) может молчать
-/// секунды, а сброс контроллера рвёт все команды в полёте; у Linux — те же
-/// 30 с (`nvme_core.io_timeout`), у virtio-blk ядра WS-OS — тоже. Мёртвый
-/// контроллер виден раньше: по `CSTS.CFS` раз в [`STATUS_CHECK_US`].
-const COMMAND_TIMEOUT_US: u64 = 30_000_000;
+/// Срок команды, которую ждут на месте, и команд управления. Сетевой диск (EBS,
+/// Persistent Disk) может молчать долго, а сброс контроллера рвёт все команды в
+/// полёте: у задачи срок больше ([`PATIENCE_US`]; для EBS в AWS советуют
+/// наибольший). Мёртвый контроллер виден раньше: по `CSTS.CFS` раз в
+/// [`STATUS_CHECK_US`].
+const COMMAND_TIMEOUT_US: u64 = ON_THE_SPOT_US;
 /// Сколько ядро ждёт ответа на отменённый запрос: ждёт всё ядро, поэтому
 /// меньше срока самой команды.
 const CANCEL_WAIT_US: u64 = 2_000_000;
@@ -80,8 +81,6 @@ static INJECTED: AtomicBool = AtomicBool::new(false);
 /// Процессор уже отнимали у ожидания этой команды ([`Batch::wait`]).
 #[cfg(feature = "nvme-timeout-test")]
 static STOLEN: AtomicBool = AtomicBool::new(false);
-/// Срок Dataset Management: диск вправе освобождать блоки долго.
-const DISCARD_TIMEOUT_US: u64 = 60_000_000;
 /// Участков в одной команде Dataset Management.
 const DISCARD_RANGES: usize = 256;
 // NVM, MPS=0 (4 КиБ), IOSQES=6 (64 Б), IOCQES=4 (16 Б).
@@ -407,6 +406,8 @@ struct Slot {
     blocks: u8,
     submitted: u64,
     deadline: u64,
+    /// Предупреждение о долгом ожидании уже было.
+    slow: bool,
     #[cfg(feature = "nvme-timeout-test")]
     test_timeout: bool,
 }
@@ -427,6 +428,7 @@ impl Slot {
         blocks: 0,
         submitted: 0,
         deadline: 0,
+        slow: false,
         #[cfg(feature = "nvme-timeout-test")]
         test_timeout: false,
     };
@@ -486,6 +488,7 @@ impl IoQueue {
             blocks: blocks as u8,
             submitted: now,
             deadline: now + timeout,
+            slow: false,
             #[cfg(feature = "nvme-timeout-test")]
             test_timeout: false,
         };
@@ -522,7 +525,12 @@ impl IoQueue {
         if seen {
             self.queue.acknowledge(regs);
         }
-        for slot in &self.slots {
+        for slot in &mut self.slots {
+            if slot.state == SlotState::Busy && !slot.slow && now > slot.submitted + SLOW_US {
+                slot.slow = true;
+                let waited = now - slot.submitted;
+                crate::blk::report_slow(format_args!("NVMe queue {}", self.queue.id), waited);
+            }
             if slot.state == SlotState::Busy && now >= slot.deadline {
                 #[cfg(feature = "nvme-timeout-test")]
                 if slot.test_timeout {
@@ -1611,6 +1619,7 @@ impl Disk {
             return Err(Error::Invalid("discard is asynchronous"));
         }
         let mut batch = Batch::new(self, op);
+        batch.limit_us = ON_THE_SPOT_US;
         let mut next = 0;
         loop {
             let odd = batch.step(items, &mut next) == Step::Odd;
@@ -1666,6 +1675,8 @@ struct Batch<'a> {
     error: Option<Error>,
     /// Прошлый ответ пришёл быстро.
     fast: bool,
+    /// Срок ответа на команду: у пачки, которую ждут на месте, короче.
+    limit_us: u64,
     id: u64,
     waiting: bool,
 }
@@ -1680,6 +1691,7 @@ impl<'a> Batch<'a> {
             slots: 0,
             error: None,
             fast: false,
+            limit_us: PATIENCE_US,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             waiting: false,
         }
@@ -1742,14 +1754,11 @@ impl<'a> Batch<'a> {
             };
             match self.command(io, slot, &mut items[*next..], max_blocks) {
                 Ok(Some((sqe, blocks))) => {
-                    let timeout = match self.op {
-                        Op::Discard => DISCARD_TIMEOUT_US,
-                        _ => COMMAND_TIMEOUT_US,
-                    };
-                    io.push(slot, sqe, blocks, timeout);
+                    io.push(slot, sqe, blocks, self.limit_us);
                     #[cfg(feature = "nvme-timeout-test")]
                     if self.injected_timeout(&mut items[*next..*next + blocks]) {
                         io.slots[slot].test_timeout = true;
+                        io.slots[slot].deadline = time::uptime_us() + COMMAND_TIMEOUT_US;
                     }
                     self.slots |= 1 << slot;
                     *next += blocks;

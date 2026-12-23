@@ -551,6 +551,8 @@ pub static VOL_READS: Counter = Counter::new();
 pub static VOL_WRITES: Counter = Counter::new();
 pub static VOL_FLUSHES: Counter = Counter::new();
 /// Сбросы очереди диска, не ответившей 30 с, и удачные повторные инициализации (Х2).
+/// Запросов к диску, ждавших ответа дольше 30 с.
+pub static BLK_SLOW: Counter = Counter::new();
 pub static BLK_RESETS: Counter = Counter::new();
 /// Сбросы virtio-net драйвером (`net/virtio_net.rs`): устройство нарушило
 /// протокол очереди; удачные повторные инициализации.
@@ -970,6 +972,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("vol_reads", &VOL_READS),
     ("vol_writes", &VOL_WRITES),
     ("vol_flushes", &VOL_FLUSHES),
+    ("blk_slow", &BLK_SLOW),
     ("blk_resets", &BLK_RESETS),
     ("virtio_net_resets", &VIRTIO_NET_RESETS),
     ("virtio_bad_address", &VIRTIO_BAD_ADDRESS),

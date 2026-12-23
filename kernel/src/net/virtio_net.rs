@@ -60,8 +60,8 @@ pub fn open_virtio(
         VirtioPci::Legacy(ports) => (Some(ports.notify_port()), 0, "legacy"),
         VirtioPci::Modern(_) => {
             let phys =
-                common_cfg_address(&mut root, df).ok_or("virtio-net common config not found")?;
-            (None, crate::memory::map_mmio(phys, trace::COMMON_CFG_SIZE), "1.0")
+                pci::common_cfg_address(&mut root, df).ok_or("virtio-net common config not found")?;
+            (None, crate::memory::map_mmio(phys, pci::COMMON_CFG_SIZE), "1.0")
         }
     };
     let msix = configure_msix(&mut root, df);
@@ -144,8 +144,6 @@ fn configure_msix(root: &mut PciRoot<crate::pci::PortCam>, df: DeviceFunction) -
     crate::pci_msix::Msix::configure(root, df, bar0, 0, &[(0, address)], vector).is_some()
 }
 
-/// Тип vendor capability virtio с общей конфигурацией (VIRTIO_PCI_CAP_COMMON_CFG).
-const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 /// Тип vendor capability с областью уведомлений (VIRTIO_PCI_CAP_NOTIFY_CFG).
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 /// Очереди virtio-net: 0 — приём, 1 — отправка.
@@ -158,7 +156,7 @@ fn setup_notify(
     common_cfg: u64,
     index: usize,
 ) -> Result<(), &'static str> {
-    let (cap, region, size) = config_region(root, df, VIRTIO_PCI_CAP_NOTIFY_CFG)
+    let (cap, region, size) = pci::config_region(root, df, VIRTIO_PCI_CAP_NOTIFY_CFG)
         .ok_or("virtio-net notify registers not found")?;
     let multiplier = u64::from(crate::pci::PortCam.read_word(df, cap + 16));
     let common = common_cfg as *mut u8;
@@ -178,36 +176,6 @@ fn setup_notify(
         log!("net", "queue {queue}: notify register at {phys:#x}");
     }
     Ok(())
-}
-const PCI_CAP_ID_VENDOR: u8 = 0x09;
-
-/// Физический адрес `virtio_pci_common_cfg`: BAR и смещение из vendor capability.
-fn common_cfg_address(root: &mut PciRoot<crate::pci::PortCam>, df: DeviceFunction) -> Option<u64> {
-    let (_, address, size) = config_region(root, df, VIRTIO_PCI_CAP_COMMON_CFG)?;
-    (size >= trace::COMMON_CFG_SIZE).then_some(address)
-}
-
-/// Регистры вида `kind` (VIRTIO_PCI_CAP_*): смещение vendor capability,
-/// физический адрес и размер. Числа — со слов устройства: область за концом
-/// BAR или конфигурационного пространства — не область.
-fn config_region(
-    root: &mut PciRoot<crate::pci::PortCam>,
-    df: DeviceFunction,
-    kind: u8,
-) -> Option<(u8, u64, u64)> {
-    /// Capability области уведомлений; остальные — на 4 байта короче.
-    const LONGEST: usize = 20;
-    let cam = crate::pci::PortCam;
-    let cap = root.capabilities(df).find(|cap| {
-        cap.id == PCI_CAP_ID_VENDOR
-            && (cap.private_header >> 8) as u8 == kind
-            && usize::from(cap.offset) + LONGEST <= 256
-    })?;
-    let bar = cam.read_word(df, cap.offset + 4) as u8;
-    let offset = u64::from(cam.read_word(df, cap.offset + 8));
-    let size = u64::from(cam.read_word(df, cap.offset + 12));
-    let (address, bar_size) = root.bar_info(df, bar).ok()??.memory_address_size()?;
-    (address != 0 && offset + size <= bar_size).then_some((cap.offset, address + offset, size))
 }
 
 /// Заголовок virtio-net с `num_buffers`: у старого без склейки его нет, и он короче.

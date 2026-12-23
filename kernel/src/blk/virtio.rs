@@ -9,20 +9,17 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use core::task::{Poll, Waker};
 use virtio_drivers::queue::VirtQueue;
 use virtio_drivers::transport::pci::bus::{Command, DeviceFunction, PciRoot};
 use virtio_drivers::transport::{DeviceStatus, DeviceType, Transport};
 use wsos_store::{BLOCK, BlockBuf, Disk, Error};
 
-use super::{Device, Found, Frame, Op, SPIN_US};
+use super::{Device, Found, Frame, ON_THE_SPOT_US, Op, PATIENCE_US, SLOW_US, SPIN_US};
+use crate::sync::IrqMutex;
 
 pub mod scsi;
-
-/// Срок ответа на запрос, мкс. Не ответило — устройство сбрасывается
-/// ([`Queue::fail`]): ожидание опросом не может стоять вечно, а после сброса
-/// устройство не трогает буферы, и их можно освободить.
-const TIMEOUT_US: u64 = 30_000_000;
 
 /// Пауза перед повторной инициализацией сброшенного устройства и между
 /// попытками, мкс (FAILURES Х2): облачное хранилище, подвисшее на десятки
@@ -131,12 +128,67 @@ impl Ring {
     }
 }
 
+/// Прерывание MSI-X очереди диска: будит CPU 0 из `hlt`, если кто-то ждёт
+/// ответа ([`may_halt`]). Ответы забирает опрос, поэтому всё остальное время
+/// очередь просит не прерывать.
+struct Irq {
+    /// Отображённая `virtio_pci_common_cfg`.
+    common_cfg: u64,
+}
+
+impl Irq {
+    const QUEUE_SELECT: u64 = 0x16;
+    const QUEUE_MSIX_VECTOR: u64 = 0x1A;
+
+    /// `None` — старый интерфейс, нет таблицы MSI-X или номер CPU 0 не
+    /// помещается в адрес: из сна будит тик таймера.
+    fn new(transport: &VirtioPci, df: DeviceFunction) -> Option<Self> {
+        /// `WSOS_DISK_IRQ=0` при сборке — без прерываний (замеры).
+        const ENABLED: bool = match option_env!("WSOS_DISK_IRQ") {
+            Some(s) => crate::smp::parse_u64(s) != 0,
+            None => true,
+        };
+        if !ENABLED || !matches!(transport, VirtioPci::Modern(_)) {
+            return None;
+        }
+        let mut root = PciRoot::new(crate::pci::PortCam);
+        let phys = crate::virtio::pci::common_cfg_address(&mut root, df)?;
+        let address = crate::apic::msi_address_for(crate::apic::id())?;
+        let bar0 = root
+            .bar_info(df, 0)
+            .ok()
+            .flatten()
+            .and_then(|bar| bar.memory_address_size())
+            .unwrap_or((0, 0));
+        let vector = crate::apic::DISK_VECTOR;
+        crate::pci_msix::Msix::configure(&mut root, df, bar0, 0, &[(0, address)], vector)?;
+        Some(Self {
+            common_cfg: crate::memory::map_mmio(phys, crate::virtio::pci::COMMON_CFG_SIZE),
+        })
+    }
+
+    /// Запись 0 таблицы — очереди `index`. До её включения и заново после
+    /// сброса; `false` — устройство вектор не приняло.
+    fn attach(&self, index: u16) -> bool {
+        let vector = (self.common_cfg + Self::QUEUE_MSIX_VECTOR) as *mut u16;
+        // SAFETY: `common_cfg` — отображение `virtio_pci_common_cfg`.
+        unsafe {
+            ((self.common_cfg + Self::QUEUE_SELECT) as *mut u16).write_volatile(index);
+            vector.write_volatile(0);
+            vector.read_volatile() == 0
+        }
+    }
+}
+
 /// Очередь устройства (у контроллера SCSI — общая для его LUN).
 pub struct Queue {
     transport: VirtioPci,
     /// Функция PCI: у не принявшего сброс устройства отбирается DMA.
     df: DeviceFunction,
     queue: Ring,
+    irq: Option<Irq>,
+    /// Очередь просит прерывание об ответе ([`Queue::arm`]).
+    armed: bool,
     index: u16,
     /// Списки дескрипторов — вне кольца.
     indirect: bool,
@@ -149,6 +201,8 @@ pub struct Queue {
     /// Устройство не ответило в срок и сброшено: новые запросы — ошибка,
     /// пока повторная инициализация ([`Queue::revive`]) не удалась.
     dead: bool,
+    /// Диск молчит дольше [`SLOW_US`], предупреждение уже было.
+    slow: bool,
     /// Когда пробовать оживить устройство, мкс от старта.
     revive_at: u64,
     /// Флаги, запрошенные при инициализации (для повторной).
@@ -187,22 +241,51 @@ impl Queue {
         features: u64,
         indirect: bool,
     ) -> Result<Self, virtio_drivers::Error> {
+        let irq = Irq::new(&transport, df).filter(|irq| irq.attach(index));
         let mut queue = Ring::new(&mut transport, index, indirect)?;
-        // Ответы забираются опросом: прерывания не нужны.
+        // Ответы забираются опросом; прерывание — только на время сна.
         queue.set_dev_notify(false);
         Ok(Queue {
             transport,
             df,
             queue,
+            irq,
+            armed: false,
             index,
             indirect,
             pending: Vec::new(),
             done: Vec::new(),
             next_id: 0,
             dead: false,
+            slow: false,
             revive_at: 0,
             features,
         })
+    }
+
+    /// Пустая очередь в той же памяти.
+    ///
+    /// # Safety
+    /// Как у [`VirtQueue::reinit`]: устройство сброшено.
+    unsafe fn reinit(&mut self) -> Result<(), virtio_drivers::Error> {
+        let index = self.index;
+        self.irq = self.irq.take().filter(|irq| irq.attach(index));
+        // SAFETY: обязательство вызывающего.
+        unsafe { self.queue.reinit(&mut self.transport) }?;
+        self.armed = false;
+        self.queue.set_dev_notify(false);
+        Ok(())
+    }
+
+    /// Просит прерывание о следующем ответе; `false` — ответ уже пришёл.
+    fn arm(&mut self) -> bool {
+        if self.irq.is_some() && !self.armed && !self.dead {
+            self.armed = true;
+            self.queue.set_dev_notify(true);
+            // Просьба видна устройству раньше, чем проверка кольца здесь.
+            fence(Ordering::SeqCst);
+        }
+        self.queue.peek_used().is_none()
     }
 
     /// Сброс; `true` — устройство его подтвердило (статус стал нулём) и по
@@ -256,8 +339,8 @@ impl Queue {
             .begin_init(RawFeatures::from_bits_retain(self.features));
         // SAFETY: сброс подтверждён выше: ни колец, ни буферов прежних
         // запросов устройство больше не трогает; `pending` пуст (`fail`).
-        match accepted.and_then(|_| unsafe { self.queue.reinit(&mut self.transport) }) {
-            Ok(()) => self.queue.set_dev_notify(false),
+        match accepted.and_then(|_| unsafe { self.reinit() }) {
+            Ok(()) => {}
             Err(e) => {
                 log!(
                     "blk",
@@ -339,8 +422,12 @@ impl Queue {
     }
 
     /// Забирает из кольца все готовые ответы (чьи бы они ни были); запрос
-    /// старше [`TIMEOUT_US`] — сброс устройства.
+    /// старше [`PATIENCE_US`] — сброс устройства.
     fn collect(&mut self, scsi: bool) {
+        if self.armed {
+            self.armed = false;
+            self.queue.set_dev_notify(false);
+        }
         if self.dead {
             return;
         }
@@ -379,13 +466,27 @@ impl Queue {
             }
             self.done.push(inf.done(r.is_ok()));
         }
-        let now = crate::time::uptime_us();
-        if self
-            .pending
-            .iter()
-            .any(|f| now.saturating_sub(f.since) > TIMEOUT_US)
-        {
-            self.fail("no response in 30 s");
+        let waited = self.oldest_us();
+        if waited > SLOW_US && !self.slow {
+            self.slow = true;
+            super::report_slow(format_args!("disk queue {}", self.index), waited);
+        } else if waited <= SLOW_US {
+            self.slow = false;
+        }
+        self.expire(waited, PATIENCE_US);
+    }
+
+    /// Сколько ждёт самый старый запрос в полёте.
+    fn oldest_us(&self) -> u64 {
+        let since = self.pending.iter().map(|f| f.since).min();
+        since.map_or(0, |since| crate::time::uptime_us().saturating_sub(since))
+    }
+
+    /// Сбрасывает устройство, чьего ответа ждали дольше `limit_us`: после
+    /// сброса оно не трогает буферы, и их можно освободить.
+    fn expire(&mut self, waited_us: u64, limit_us: u64) {
+        if !self.dead && waited_us > limit_us {
+            self.fail(&alloc::format!("no response in {} s", limit_us / 1_000_000));
         }
     }
 
@@ -454,10 +555,9 @@ impl Queue {
             return false;
         }
         // SAFETY: сброс подтверждён, колец устройство больше не трогает.
-        if unsafe { self.queue.reinit(&mut self.transport) }.is_err() {
+        if unsafe { self.reinit() }.is_err() {
             return false;
         }
-        self.queue.set_dev_notify(false);
         self.transport.finish_init();
         self.dead = false;
         true
@@ -741,6 +841,20 @@ impl VirtioDevice {
         self.queue.borrow_mut().ready_for(scsi, ids)
     }
 
+    /// Шаг ожидания, при котором стоит всё ядро с `since_us`: срок короче, чем
+    /// у задачи. Считается само ожидание, а не возраст чужих запросов в той же
+    /// очереди: им положен [`PATIENCE_US`].
+    fn wait_on_the_spot(&self, since_us: u64) {
+        let waited = crate::time::uptime_us().saturating_sub(since_us);
+        self.queue.borrow_mut().expire(waited, ON_THE_SPOT_US);
+        core::hint::spin_loop();
+    }
+
+    /// Дождалась ли пачка: ответа на `ids` или, если `room`, места.
+    fn can_go(&self, ids: &[u64], room: bool) -> bool {
+        self.ready_for(ids) || (room && self.has_room())
+    }
+
     /// Заголовок и место под ответ запроса над `count` блоками.
     fn encode(&self, op: Op, block: u64, count: u64) -> (Vec<u8>, Vec<u8>) {
         match self.proto {
@@ -886,18 +1000,20 @@ impl VirtioDevice {
         let scsi = self.scsi();
         // Очередь может быть занята фиксацией тома на другом LUN: ждём места,
         // забирая готовые ответы (их владелец найдёт их в `done`).
+        let since = crate::time::uptime_us();
         while !self.room()? {
             self.queue.borrow_mut().collect(scsi);
-            core::hint::spin_loop();
+            self.wait_on_the_spot(since);
         }
         let data = if len == 0 { Vec::new() } else { vec![(data, len)] };
         let id = unsafe { self.submit(op, head, resp, data)? };
         self.queue.borrow_mut().kick(op);
+        let since = crate::time::uptime_us();
         loop {
             if let Some(done) = self.queue.borrow_mut().take(scsi, id) {
                 return if done.ok { Ok(done.resp) } else { Err(Error::Io) };
             }
-            core::hint::spin_loop();
+            self.wait_on_the_spot(since);
         }
     }
 }
@@ -963,7 +1079,7 @@ impl VirtioDevice {
         let scsi = self.scsi();
         while !self.room()? {
             self.queue.borrow_mut().collect(scsi);
-            crate::timer::sleep_ms(1).await;
+            answer(self, &[], true).await;
         }
         let data = vec![(frame.bytes().as_mut_ptr(), len)];
         // SAFETY: кадр живёт до ответа: им владеет запрос.
@@ -986,7 +1102,7 @@ impl VirtioDevice {
             if crate::time::uptime_us() < spin {
                 core::hint::spin_loop();
             } else {
-                crate::timer::sleep_ms(1).await;
+                answer(self, &[id], false).await;
             }
         }
     }
@@ -1059,12 +1175,17 @@ impl VirtioDevice {
             error: None,
         };
         let mut next = 0;
+        let (mut since, mut seen) = (0, None);
         loop {
             batch.step(op, items, &mut next);
             if batch.ids.is_empty() && (next == items.len() || batch.error.is_some()) {
                 return batch.error.take().map_or(Ok(()), Err);
             }
-            core::hint::spin_loop();
+            // Срок — с последнего ответа или постановки.
+            if seen.replace((next, batch.ids.len())) != Some((next, batch.ids.len())) {
+                since = crate::time::uptime_us();
+            }
+            batch.dev.wait_on_the_spot(since);
         }
     }
 }
@@ -1090,16 +1211,20 @@ impl OwnedBatch<'_> {
 
 impl Drop for OwnedBatch<'_> {
     fn drop(&mut self) {
-        while !self.ids.is_empty() {
+        let since = crate::time::uptime_us();
+        loop {
             self.dev.reap(&mut self.ids, &mut self.error);
-            core::hint::spin_loop();
+            if self.ids.is_empty() {
+                break;
+            }
+            self.dev.wait_on_the_spot(since);
         }
     }
 }
 
 impl VirtioDevice {
     /// Тело [`super::run_on`] для virtio: пачками, ожидание на месте
-    /// `spin_us`, затем тик таймера.
+    /// `spin_us`, затем [`answer`].
     pub async fn run_on<B: BlockBuf>(
         &mut self,
         op: Op,
@@ -1117,20 +1242,126 @@ impl VirtioDevice {
             if batch.ids.is_empty() && (next == items.len() || batch.error.is_some()) {
                 return batch.error.take().map_or(Ok(()), Err);
             }
+            // Без места в очереди пачка, у которой в полёте ничего нет, а
+            // кольцо занято чужими запросами (другой LUN того же контроллера),
+            // ждала бы своих ответов вечно.
+            let room = batch.error.is_none() && next < items.len();
             let until = crate::time::uptime_us() + spin_us;
-            while crate::time::uptime_us() < until && !batch.dev.ready_for(&batch.ids) {
+            while crate::time::uptime_us() < until && !batch.dev.can_go(&batch.ids, room) {
                 core::hint::spin_loop();
             }
-            if batch.dev.ready_for(&batch.ids) {
+            if batch.dev.can_go(&batch.ids, room) {
                 // Быстрый диск (KVM, SSD) готов за время ожидания на месте: без
                 // уступки цикл записи 100 МиБ базы держал бы исполнитель
                 // секундами — сеть стоит, клиенты повторяют SYN.
                 crate::user::yield_now().await;
             } else {
-                crate::timer::sleep_ms(1).await;
+                answer(batch.dev, &batch.ids, room).await;
             }
         }
     }
+}
+
+/// Задача, ждущая устройства: ответа на `ids` или, если `room`, места в очереди.
+struct Waiter {
+    key: u64,
+    dev: VirtioDevice,
+    ids: Vec<u64>,
+    room: bool,
+    waker: Waker,
+}
+
+static WAITERS: IrqMutex<Vec<Waiter>> = IrqMutex::new("disk waiters", Vec::new());
+/// Сколько их: опрос на каждом круге исполнителя не берёт замок зря.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
+
+/// Место в [`WAITERS`]: брошенное ожидание его освобождает.
+struct Place(u64);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut waiters = WAITERS.lock();
+        if let Some(i) = waiters.iter().position(|w| w.key == self.0) {
+            // Удалить после замка: последний дескриптор освобождает очередь.
+            let waiter = waiters.swap_remove(i);
+            WAITING.store(waiters.len(), Ordering::Release);
+            drop(waiters);
+            drop(waiter);
+        }
+    }
+}
+
+/// Ждёт ответа на один из `ids` или, если `room`, места в очереди. Готовность
+/// проверяется и при каждом опросе: до исполнителя будить некому.
+async fn answer(dev: &VirtioDevice, ids: &[u64], room: bool) {
+    let mut place = None;
+    core::future::poll_fn(|cx| {
+        if dev.can_go(ids, room) {
+            return Poll::Ready(());
+        }
+        let mut waiters = WAITERS.lock();
+        match &place {
+            Some(Place(key)) => {
+                if let Some(w) = waiters.iter_mut().find(|w| w.key == *key) {
+                    w.waker.clone_from(cx.waker());
+                }
+            }
+            None => {
+                let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+                waiters.push(Waiter {
+                    key,
+                    dev: dev.clone(),
+                    ids: ids.to_vec(),
+                    room,
+                    waker: cx.waker().clone(),
+                });
+                WAITING.store(waiters.len(), Ordering::Release);
+                place = Some(Place(key));
+            }
+        }
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Есть кого будить (опрос исполнителя вместо сна). Только CPU 0.
+pub fn answered() -> bool {
+    WAITING.load(Ordering::Acquire) != 0
+        && WAITERS.lock().iter().any(|w| w.dev.can_go(&w.ids, w.room))
+}
+
+/// Будит дождавшихся. Заодно — срок ответа ([`PATIENCE_US`]).
+pub fn poll() {
+    if WAITING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for w in WAITERS.lock().iter() {
+        if w.dev.can_go(&w.ids, w.room) {
+            w.waker.wake_by_ref();
+        }
+    }
+}
+
+/// Кто-то ждёт устройства без прерывания.
+pub fn waiting() -> bool {
+    WAITING.load(Ordering::Acquire) != 0
+        && WAITERS.lock().iter().any(|w| w.dev.queue.borrow().irq.is_none())
+}
+
+/// CPU 0 можно остановить: никто не дождался, а ответ, который придёт позже,
+/// разбудит прерыванием. Вызывается с выключенными прерываниями.
+pub fn may_halt() -> bool {
+    if WAITING.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    if answered() {
+        return false;
+    }
+    WAITERS
+        .lock()
+        .iter()
+        .all(|w| w.dev.queue.borrow_mut().arm())
 }
 
 impl VirtioDevice {

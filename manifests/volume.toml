@@ -2,6 +2,8 @@
 # SQLite на нём.
 
 volume = true
+# Срок ответа не проверяется: отладочное ядро в QEMU без KVM не успевает.
+gateway_deadline_ms = 0
 
 [program.app]
 command = ["/bin/bun", "/app/volume.js"]
