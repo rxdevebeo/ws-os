@@ -737,8 +737,8 @@ fn gateway_limits() {
         (1, "gateway_deadline_ms: 0 (off) or 100..600000")
     );
     assert_eq!(
-        err(&format!("gateway_limit_max = 256\n{app}")),
-        (1, "gateway_limit_max: 4..128")
+        err(&format!("gateway_limit_max = 5000\n{app}")),
+        (1, "gateway_limit_max: 4..4096")
     );
     assert_eq!(
         err(&format!("gateway_rate_per_ip = 5\n{app}")),
@@ -746,7 +746,7 @@ fn gateway_limits() {
     );
     assert_eq!(
         err(&format!("gateway_conns_per_ip = 0\n{app}")),
-        (1, "gateway_conns_per_ip: 1..64")
+        (1, "gateway_conns_per_ip: 1..4096")
     );
     assert_eq!(
         err(&format!(
@@ -2721,6 +2721,9 @@ fn background_programs_and_jobs_get_a_smaller_kernel_heap() {
     assert_eq!(heap(""), 2048);
     assert_eq!(heap("port = 3000\n"), 8192);
     assert_eq!(heap("listen = [\"3306\"]\n"), 8192);
+    // Шлюз исходящего HTTP: порт на приложение, по 32 запроса на каждом, и
+    // мегабайт на свои потоки.
+    assert_eq!(heap("listen = [\"7001\", \"7002\", \"7003\"]\n"), 3 * 4608 + 1024);
     assert_eq!(heap("tls = true\n"), 49152);
     let fds = |keys: &str| {
         let text = format!("[program.app]\ncommand = [\"/bin/app\"]\nprofile = \"native\"\n{keys}");
@@ -2733,11 +2736,17 @@ fn background_programs_and_jobs_get_a_smaller_kernel_heap() {
     assert_eq!(heap("port = 3000\nkernel_heap_kib = 512\n"), 512);
     let m = Manifest::parse(
         "[job.a]\nprofile = \"go\"\ncommand = [\"/a\"]\nconsole = true\n\
-         [job.b]\nprofile = \"go\"\ncommand = [\"/a\"]\nconsole = true\nkernel_heap_kib = 4096\n",
+         [job.b]\nprofile = \"go\"\ncommand = [\"/a\"]\nconsole = true\nkernel_heap_kib = 4096\n\
+         [job.c]\nprofile = \"go\"\ncommand = [\"/a\"]\nbefore = \"app\"\n\
+         [program.app]\nprofile = \"go\"\ncommand = [\"/a\"]\nport = 3000\n",
     )
     .unwrap();
     let jobs: Vec<u32> = m.jobs.iter().map(|j| j.process.budget.kernel_heap_kib).collect();
-    assert_eq!(jobs, [2048, 4096]);
+    assert_eq!(jobs, [2048, 4096, 8192]);
+    // Не больше половины кучи — заданиям, остальное — программе.
+    assert_eq!(m.jobs_heap_kib(), 2048 + 4096 + 8192);
+    assert_eq!(m.heap_shares(12 * 1024).0, 6 * 1024);
+    assert_eq!(m.heap_shares(24 * 1024).0, 8192);
 }
 
 #[test]
@@ -2765,7 +2774,10 @@ fn programs_with_a_port_share_the_heap_of_a_small_machine() {
     let tls = |n: usize| {
         parse(&(many(n) + "[program.tls]\nprofile = \"tls\"\ncommand = [\"/t\"]\ntls = true\n"))
     };
-    assert_eq!(tls(1).heap_shares(1000 * mib), (8192, 49152));
+    // На большой машине — до 1/16 кучи, но не больше предела ключа.
+    assert_eq!(parse(&many(1)).heap_shares(1600 * mib).0, 100 * 1024);
+    assert_eq!(parse(&many(1)).heap_shares(1 << 40).0, 1 << 20);
+    assert_eq!(tls(1).heap_shares(1000 * mib), (1000 * 1024 / 16, 49152));
     assert_eq!(tls(1).heap_shares(120 * mib), (8192, 30 * 1024));
     assert_eq!(tls(30).heap_shares(120 * mib), (90 * 1024 / 30, 30 * 1024));
     assert_eq!(tls(1).heap_shares(28 * mib), (8192, 8192));

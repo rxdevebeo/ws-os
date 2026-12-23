@@ -1193,23 +1193,63 @@ pub struct ProcState {
     pub last_code: i32,
     /// Код выхода, когда завершился последний поток (`Process::finished`).
     pub finished: Option<i32>,
-    /// Незаконченная строка вывода программы (stdout/stderr идут в лог).
+    /// Незаконченная строка вывода программы (stdout/stderr идут в лог) и
+    /// сколько её байт уже не поместилось в [`OUT_LINE`].
     pub out_line: [Vec<u8>; 2],
-    /// Ведро строк вывода (FAILURES П11): токены в тысячных строки, время
-    /// последнего пополнения, мкс; подавленные с последней выведенной.
-    pub out_tokens: u64,
-    pub out_refill_us: u64,
+    pub out_cut: [usize; 2],
+    /// Свой запас строк вывода (FAILURES П11); подавленные с последней
+    /// выведенной.
+    pub out_lines: Lines,
     pub out_suppressed: u64,
 }
 
 /// Строк вывода программы в лог: в секунду и запас (FAILURES П11) — одна
-/// программа не заливает лог, строки ядра и безопасности не теряются.
+/// программа не заливает лог, строки ядра и безопасности не теряются. Столько
+/// есть у каждой всегда.
 const OUT_LINES_PER_S: u64 = 50;
 const OUT_LINES_BURST: u64 = 200;
+/// Сверх того — на все программы вместе, в секунду и запас: журнал запросов
+/// сервера не теряется, пока соседи молчат. Больше не вместило бы кольцо
+/// (`serial::RING_SIZE`).
+const OUT_SPARE: u64 = 500;
+static SPARE_LINES: IrqMutex<Lines> = IrqMutex::new(
+    "spare log lines",
+    Lines {
+        left: OUT_SPARE * LINE,
+        at_us: 0,
+    },
+);
 /// Длинная строка стоит как несколько по столько байт.
 const OUT_LINE_UNIT: usize = 200;
+/// Строка в счёте [`Lines`].
+const LINE: u64 = 1_000_000;
 /// Строка длиннее обрезается.
 const OUT_LINE: usize = 4096;
+
+/// Сколькими строками считается строка в `len` байт.
+pub fn line_price(len: usize) -> u64 {
+    1 + (len / OUT_LINE_UNIT) as u64
+}
+
+/// Запас строк: в миллионных строки (в тысячных пополнение за несколько мкс
+/// округлялось до нуля, и пишущий без остановки не получал ничего), и когда
+/// пополнялся, мкс.
+pub struct Lines {
+    left: u64,
+    at_us: u64,
+}
+
+impl Lines {
+    fn take(&mut self, lines: u64, per_s: u64, most: u64) -> bool {
+        let now = crate::time::uptime_us();
+        let refill = now.saturating_sub(self.at_us).saturating_mul(per_s);
+        self.left = self.left.saturating_add(refill).min(most * LINE);
+        self.at_us = now;
+        let left = self.left.checked_sub(LINE * lines);
+        self.left = left.unwrap_or(self.left);
+        left.is_some()
+    }
+}
 
 /// Стандартный поток вывода программы.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1235,34 +1275,36 @@ impl Process {
         for &b in bytes {
             let line = &mut st.out_line[stream as usize];
             if b == b'\n' {
-                let line = core::mem::take(line);
+                let mut line = core::mem::take(line);
+                let cut = core::mem::take(&mut st.out_cut[stream as usize]);
+                if cut > 0 {
+                    line.extend_from_slice(alloc::format!("... ({cut} more bytes)").as_bytes());
+                }
                 self.output_line(&mut st, stream, &line);
             } else if line.len() < OUT_LINE {
                 line.push(b);
+            } else {
+                st.out_cut[stream as usize] += 1;
             }
         }
     }
 
-    /// `lines` строк из запаса программы; `false` — запас кончился.
-    fn take_lines(st: &mut ProcState, lines: u64) -> bool {
-        let now = crate::time::uptime_us();
-        let refill = now.saturating_sub(st.out_refill_us) * OUT_LINES_PER_S / 1000;
-        st.out_tokens = (st.out_tokens + refill).min(OUT_LINES_BURST * 1000);
-        st.out_refill_us = now;
-        let price = 1000 * lines;
-        if st.out_tokens < price {
+    /// `lines` строк из запаса программы, а кончился — при `spare` из общего;
+    /// `false` — нет и там.
+    fn take_lines(st: &mut ProcState, lines: u64, spare: bool) -> bool {
+        let taken = st.out_lines.take(lines, OUT_LINES_PER_S, OUT_LINES_BURST)
+            || spare && SPARE_LINES.lock().take(lines, OUT_SPARE, OUT_SPARE);
+        if !taken {
             st.out_suppressed += 1;
             metrics::USER_LOG_SUPPRESSED.inc();
-            return false;
         }
-        st.out_tokens -= price;
-        true
+        taken
     }
 
     /// Можно ли ядру написать `lines` строк о действии, которое программа
-    /// может повторять: из того же запаса, что её вывод.
+    /// может повторять: из её же запаса строк, но не из общего.
     pub fn may_log(&self, lines: u64) -> bool {
-        Self::take_lines(&mut self.state.lock(), lines)
+        Self::take_lines(&mut self.state.lock(), lines, false)
     }
 
     /// Незаконченные строки вывода — в [`crate::apps::Policy::capture`].
@@ -1279,13 +1321,13 @@ impl Process {
             report.lock().line(stream == Stream::Err, line);
             return;
         }
-        if !Self::take_lines(st, 1 + (line.len() / OUT_LINE_UNIT) as u64) {
+        if !Self::take_lines(st, line_price(line.len()), true) {
             return;
         }
         if st.out_suppressed > 0 {
             log!(
                 "user",
-                "{}[{}]: ({} lines suppressed: more than {OUT_LINES_PER_S} a second)",
+                "{}[{}]: ({} lines suppressed: more than {OUT_LINES_PER_S} a second and the {OUT_SPARE} that all programs share; a line counts once per {OUT_LINE_UNIT} bytes)",
                 self.name,
                 self.pid,
                 st.out_suppressed
@@ -1647,8 +1689,11 @@ fn spawn_process(
                 last_code: 0,
                 finished: None,
                 out_line: [Vec::new(), Vec::new()],
-                out_tokens: OUT_LINES_BURST * 1000,
-                out_refill_us: crate::time::uptime_us(),
+                out_cut: [0; 2],
+                out_lines: Lines {
+                    left: OUT_LINES_BURST * LINE,
+                    at_us: crate::time::uptime_us(),
+                },
                 out_suppressed: 0,
             },
         ),

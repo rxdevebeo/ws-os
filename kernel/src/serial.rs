@@ -34,7 +34,17 @@ const TX_SPIN_LIMIT: u32 = 100_000;
 /// ожидания; порт ожил — всё как прежде.
 static STUCK: AtomicBool = AtomicBool::new(false);
 /// Кольцо записей: по нему же читает консоль и пишется файл на томе.
-pub const RING_SIZE: usize = 128 * 1024;
+///
+/// Хватает на секунду самого большого потока программ (`user::OUT_SPARE`) с
+/// запасом: файл забирает записи раз в секунду.
+pub const RING_SIZE: usize = 512 * 1024;
+/// Строк программ в COM1: в секунду и запас; длинная — за несколько
+/// (`user::OUT_LINE_UNIT`). Байт в порт — выход из виртуальной машины, и поток
+/// строк отнимал бы время у запросов. В кольце, в файле и в консоли они есть.
+const COM1_OUT_PER_S: u64 = 100;
+const COM1_OUT_BURST: u64 = 800;
+/// Пропущенных подряд за один захват лока.
+const SKIP_MOST: u32 = 64;
 /// Сколько записей могут ждать вывода в COM1, байт. Отставший больше порт
 /// пропускает старые, кроме аудита, а число пропущенных выводится строкой. В
 /// кольце, в файле на томе и в консоли они есть. 64 КиБ: строка счётчиков —
@@ -159,10 +169,14 @@ impl Write for Line {
 }
 
 impl Line {
-    fn set(&mut self, record: &Record) {
+    fn clear(&mut self) {
         (self.len, self.at) = (0, 0);
+    }
+
+    fn add(&mut self, record: &Record) {
+        let from = self.len;
         let _ = record.write(Format::Uptime, self);
-        if self.len == 0 || self.text[self.len - 1] != b'\n' {
+        if self.len == from || self.text[self.len - 1] != b'\n' {
             self.text[self.len] = b'\n';
             self.len += 1;
         }
@@ -176,7 +190,36 @@ struct Log {
     record: [u8; MAX_RECORD],
     /// Что уже ушло в COM1.
     com1: Follower,
+    out: Output,
     line: Line,
+}
+
+/// Строки программ в COM1 ([`COM1_OUT_PER_S`]).
+struct Output {
+    /// Запас в миллионных строки и время пополнения.
+    left: u64,
+    at_us: u64,
+    /// Не выведено с последнего сообщения об этом.
+    held: u64,
+}
+
+impl Output {
+    fn allows(&mut self, record: &Record) -> bool {
+        if record.output_of().is_none() {
+            return true;
+        }
+        let past = record.uptime_us.saturating_sub(self.at_us);
+        self.at_us = record.uptime_us;
+        let refill = past.saturating_mul(COM1_OUT_PER_S);
+        self.left = self.left.saturating_add(refill).min(COM1_OUT_BURST * 1_000_000);
+        let price = 1_000_000 * crate::user::line_price(record.message.len());
+        let Some(left) = self.left.checked_sub(price) else {
+            self.held += 1;
+            return false;
+        };
+        self.left = left;
+        true
+    }
 }
 
 static LOG: IrqMutex<Log> = IrqMutex::new(
@@ -185,6 +228,11 @@ static LOG: IrqMutex<Log> = IrqMutex::new(
         ring: Ring::new(),
         record: [0; MAX_RECORD],
         com1: Follower::new(),
+        out: Output {
+            left: COM1_OUT_BURST * 1_000_000,
+            at_us: 0,
+            held: 0,
+        },
         line: Line {
             text: [0; LINE_SIZE],
             len: 0,
@@ -211,6 +259,7 @@ impl Log {
 
     /// Забирает до `out.len()` байт текста для COM1.
     fn pop(&mut self, out: &mut [u8]) -> usize {
+        let mut skipped = 0;
         while self.line.at == self.line.len {
             let next = self
                 .com1
@@ -234,9 +283,26 @@ impl Log {
                     )
                 }
             };
-            if let Some((record, _)) = Record::parse(&self.record[..n]) {
-                self.line.set(&record);
+            let Some((record, _)) = Record::parse(&self.record[..n]) else {
+                continue;
+            };
+            if !self.out.allows(&record) {
+                skipped += 1;
+                if skipped == SKIP_MOST {
+                    return 0;
+                }
+                continue;
             }
+            self.line.clear();
+            let held = core::mem::take(&mut self.out.held);
+            if held > 0 {
+                let at = record.uptime_us / 1000;
+                let _ = writeln!(
+                    self.line,
+                    "[{at:>8}] log: {held} program lines are not on this port: more than {COM1_OUT_PER_S} a second"
+                );
+            }
+            self.line.add(&record);
         }
         let n = out.len().min(self.line.len - self.line.at);
         out[..n].copy_from_slice(&self.line.text[self.line.at..self.line.at + n]);
@@ -254,6 +320,10 @@ impl Log {
         loop {
             let n = self.pop(&mut chunk);
             if n == 0 {
+                // Прочитано всё или пропущена пачка строк программ.
+                if self.pending() {
+                    continue;
+                }
                 break;
             }
             write_bytes(&chunk[..n]);
@@ -543,7 +613,12 @@ fn drain_with(budget_us: u64, wait: bool) -> bool {
         }
         let n = LOG.lock().pop(&mut chunk[..room.min(DRAIN_CHUNK)]);
         if n == 0 {
-            break false;
+            // Прочитано всё или пропущена пачка строк программ.
+            now = crate::time::uptime_us();
+            if now < deadline {
+                continue;
+            }
+            break LOG.lock().pending();
         }
         if wait {
             write_bytes_fifo(&chunk[..n], &mut fifo_free);
@@ -587,10 +662,10 @@ pub fn flush_fatal() {
     let mut chunk = [0u8; DRAIN_CHUNK];
     let mut fifo_free = 0;
     loop {
-        let Some(n) = lock_fatal().map(|mut log| log.pop(&mut chunk)) else {
+        let Some((n, more)) = lock_fatal().map(|mut log| (log.pop(&mut chunk), log.pending())) else {
             return;
         };
-        if n == 0 || crate::time::uptime_us() - start > FATAL_FLUSH_US {
+        if (n == 0 && !more) || crate::time::uptime_us() - start > FATAL_FLUSH_US {
             return;
         }
         write_bytes_fifo(&chunk[..n], &mut fifo_free);

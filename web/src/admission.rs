@@ -18,18 +18,23 @@ pub trait Admission: Sync {
 }
 
 /// Скорость, поступление жетонов в секунду, и ёмкость ведра (всплеск).
-/// Жетоны хранятся в тысячных долях, чтобы пополнять ведро без дробей.
+/// Жетоны хранятся в миллионных долях: пополнение за любое число мкс — целое.
+/// В тысячных оно при частых обращениях округлялось до нуля, и под потоком
+/// ведро не давало ничего.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenBucket {
-    milli_tokens: u64,
+    micro_tokens: u64,
     last_us: u64,
 }
+
+/// Жетон в счёте [`TokenBucket`].
+const TOKEN: u64 = 1_000_000;
 
 impl TokenBucket {
     /// Полное ведро на момент `now_us`.
     pub const fn full(burst: u64, now_us: u64) -> Self {
         Self {
-            milli_tokens: burst * 1000,
+            micro_tokens: burst * TOKEN,
             last_us: now_us,
         }
     }
@@ -44,17 +49,17 @@ impl TokenBucket {
     pub fn take(&mut self, now_us: u64, per_sec: u64, burst: u64) -> Result<(), u32> {
         let elapsed = now_us.saturating_sub(self.last_us);
         self.last_us = now_us;
-        // per_sec жетонов в секунду = per_sec тысячных жетона в миллисекунду.
-        let refill = elapsed.saturating_mul(per_sec) / 1000;
-        self.milli_tokens = (self.milli_tokens.saturating_add(refill)).min(burst * 1000);
-        if self.milli_tokens >= 1000 {
-            self.milli_tokens -= 1000;
+        // per_sec жетонов в секунду = per_sec миллионных жетона в микросекунду.
+        let refill = elapsed.saturating_mul(per_sec);
+        self.micro_tokens = (self.micro_tokens.saturating_add(refill)).min(burst * TOKEN);
+        if self.micro_tokens >= TOKEN {
+            self.micro_tokens -= TOKEN;
             Ok(())
         } else if per_sec == 0 {
             Err(u32::MAX)
         } else {
-            let missing = 1000 - self.milli_tokens;
-            Err(missing.div_ceil(per_sec).div_ceil(1000).max(1) as u32)
+            let missing = TOKEN - self.micro_tokens;
+            Err(missing.div_ceil(per_sec).div_ceil(1_000_000).max(1) as u32)
         }
     }
 }
@@ -297,6 +302,14 @@ mod tests {
             assert!(b.take(100_000_000, 2, 3).is_ok());
         }
         assert!(b.take(100_000_000, 2, 3).is_err());
+    }
+
+    /// Обращение каждые 50 мкс: ведро всё равно даёт свои 10 жетонов в секунду.
+    #[test]
+    fn a_flood_does_not_stop_the_refill() {
+        let mut b = TokenBucket::full(10, 0);
+        let taken = (0..20_000u64).filter(|i| b.take(i * 50, 10, 10).is_ok()).count();
+        assert!((19..=20).contains(&taken), "{taken}");
     }
 
     #[test]

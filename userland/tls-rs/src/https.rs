@@ -5,9 +5,10 @@
 use ring::rand::SystemRandom;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use wsos_http1::Chunked;
 
@@ -227,7 +228,11 @@ fn connect_with(
         Err(_) => resolve(host)?,
     };
     let tcp = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_secs(15))
-        .map_err(|e| format!("{host}:{port}: {e}"))?;
+        .map_err(|e| {
+            // Сервер мог переехать: следующий запрос спросит имя заново.
+            NAMES.forget(host);
+            format!("{host}:{port}: {e}")
+        })?;
     tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(30))).ok();
     Ok((host, tcp))
@@ -789,13 +794,69 @@ fn dns_query(host: &str, id: [u8; 2]) -> Res<Vec<u8>> {
     Ok(q)
 }
 
-/// Адрес IPv4 имени: запрос A серверам из /etc/resolv.conf.
-pub fn resolve(host: &str) -> Res<Ipv4Addr> {
-    let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    resolve_conf(&conf, 53, Duration::from_secs(3), host)
+/// Адрес живёт столько, сколько сказал сервер DNS, но в этих границах, с.
+/// Верхняя — меньше минуты, на которую ядро пускает к адресу имени
+/// (`kernel/src/net/names.rs`): его счёт начат раньше, с ответа DNS.
+const NAME_LIFE: (u32, u32) = (1, 55);
+/// Имён в памяти: свыше — просроченные забываются.
+const NAMES_MAX: usize = 256;
+
+/// Что известно об имени и до какого времени.
+type Known = Option<(Res<Ipv4Addr>, Instant)>;
+
+/// Адреса имён. Без них каждый запрос наружу — вопрос к DNS, а их ядро даёт
+/// программе 600 в минуту: через шлюз идут запросы всех приложений.
+#[derive(Default)]
+struct Names(Mutex<HashMap<String, Arc<Mutex<Known>>>>);
+
+static NAMES: LazyLock<Names> = LazyLock::new(Names::default);
+
+impl Names {
+    /// Адрес из памяти или от `ask` (адрес и TTL). Пока один спрашивает,
+    /// остальные ждут его ответа, и отказа тоже: он годен секунду.
+    fn get(&self, host: &str, ask: impl FnOnce() -> Res<(Ipv4Addr, u32)>) -> Res<Ipv4Addr> {
+        let slot = {
+            let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if all.len() >= NAMES_MAX {
+                let now = Instant::now();
+                // Занятое имя сейчас спрашивают.
+                all.retain(|_, slot| {
+                    slot.try_lock()
+                        .map_or(true, |k| k.as_ref().is_some_and(|(_, until)| *until > now))
+                });
+            }
+            all.entry(host.to_ascii_lowercase()).or_default().clone()
+        };
+        let mut known = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((answer, until)) = &*known
+            && *until > Instant::now()
+        {
+            return answer.clone();
+        }
+        let asked = ask();
+        let life = asked.as_ref().map_or(NAME_LIFE.0, |(_, ttl)| *ttl);
+        let until = Instant::now() + Duration::from_secs(life.clamp(NAME_LIFE.0, NAME_LIFE.1).into());
+        let answer = asked.map(|(ip, _)| ip);
+        *known = Some((answer.clone(), until));
+        answer
+    }
+
+    fn forget(&self, host: &str) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.remove(&host.to_ascii_lowercase());
+    }
 }
 
-fn resolve_conf(conf: &str, port: u16, wait: Duration, host: &str) -> Res<Ipv4Addr> {
+/// Адрес IPv4 имени: из памяти или запросом A серверам из /etc/resolv.conf.
+pub fn resolve(host: &str) -> Res<Ipv4Addr> {
+    NAMES.get(host, || {
+        let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+        resolve_conf(&conf, 53, Duration::from_secs(3), host)
+    })
+}
+
+/// Адрес и TTL, с.
+fn resolve_conf(conf: &str, port: u16, wait: Duration, host: &str) -> Res<(Ipv4Addr, u32)> {
     let servers = resolv_servers(conf);
     if servers.is_empty() {
         return Err(format!("{host}: no nameserver in /etc/resolv.conf"));
@@ -825,7 +886,7 @@ fn resolve_conf(conf: &str, port: u16, wait: Duration, host: &str) -> Res<Ipv4Ad
                     continue;
                 }
                 match answer_a(&buf[..n]) {
-                    Some(ip) => return Ok(ip),
+                    Some(found) => return Ok(found),
                     None => return Err(format!("{host}: no A record")),
                 }
             }
@@ -857,7 +918,9 @@ fn is_reply_to(m: &[u8], query: &[u8]) -> bool {
         && m[12..12 + question.len()].eq_ignore_ascii_case(question)
 }
 
-fn answer_a(m: &[u8]) -> Option<Ipv4Addr> {
+/// Первый адрес и наименьший TTL записей до него: имя-псевдоним живёт не
+/// дольше любого звена цепочки.
+fn answer_a(m: &[u8]) -> Option<(Ipv4Addr, u32)> {
     if m.len() < 12 || m[3] & 0x0f != 0 {
         return None;
     }
@@ -867,15 +930,17 @@ fn answer_a(m: &[u8]) -> Option<Ipv4Addr> {
     for _ in 0..qd {
         i = skip_name(m, i)? + 4;
     }
+    let mut life = u32::MAX;
     for _ in 0..an {
         i = skip_name(m, i)?;
         let t = u16::from_be_bytes([*m.get(i)?, *m.get(i + 1)?]);
         let class = u16::from_be_bytes([*m.get(i + 2)?, *m.get(i + 3)?]);
         let len = u16::from_be_bytes([*m.get(i + 8)?, *m.get(i + 9)?]) as usize;
+        life = life.min(u32::from_be_bytes(m.get(i + 4..i + 8)?.try_into().ok()?));
         i += 10;
         if t == 1 && class == 1 && len == 4 {
             let a = m.get(i..i + 4)?;
-            return Some(Ipv4Addr::new(a[0], a[1], a[2], a[3]));
+            return Some((Ipv4Addr::new(a[0], a[1], a[2], a[3]), life));
         }
         i += len;
     }
@@ -1142,9 +1207,9 @@ mod tests {
         message.extend_from_slice(b"\x03www\x07example\x03com\x00");
         message.extend_from_slice(&[0, 1, 0, 1]);
         // CNAME на тот же вопрос, затем A с указателем на имя.
-        message.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 0x0c]);
+        message.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 30, 0, 2, 0xc0, 0x0c]);
         message.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
-        assert_eq!(answer_a(&message), Some(Ipv4Addr::new(192, 0, 2, 7)));
+        assert_eq!(answer_a(&message), Some((Ipv4Addr::new(192, 0, 2, 7), 30)));
 
         let mut bad_rcode = message.clone();
         bad_rcode[3] = 0x83;
@@ -1578,9 +1643,49 @@ mod tests {
         let conf = "search example.test\nnameserver bogus\nnameserver 127.0.0.1\n";
         assert_eq!(
             resolve_conf(conf, port, Duration::from_millis(40), "a.example.test.").unwrap(),
-            ip
+            (ip, 60)
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_name_is_asked_once_while_its_answer_lives() {
+        let names = Names::default();
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let count = || asked.load(std::sync::atomic::Ordering::Relaxed);
+        let ip = Ipv4Addr::new(192, 0, 2, 7);
+        let ask = |answer: Res<(Ipv4Addr, u32)>| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+            answer
+        };
+        // Запросы сразу ждут одного ответа.
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| assert_eq!(names.get("A.test", || ask(Ok((ip, 600)))), Ok(ip)));
+            }
+        });
+        assert_eq!(count(), 1);
+        assert_eq!(names.get("a.TEST", || ask(Err("asked".into()))), Ok(ip));
+        // Срок — не больше того, на который пускает ядро.
+        let until = names.0.lock().unwrap()["a.test"].lock().unwrap().as_ref().unwrap().1;
+        assert!(until <= Instant::now() + Duration::from_secs(60));
+        names.forget("A.test");
+        assert_eq!(names.get("a.test", || ask(Err("no".into()))), Err("no".into()));
+        assert_eq!(names.get("a.test", || ask(Ok((ip, 0)))), Err("no".into()));
+        assert_eq!(count(), 2);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(names.get("a.test", || ask(Ok((ip, 0)))), Ok(ip));
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(names.get("a.test", || ask(Ok((ip, 1)))), Ok(ip));
+        assert_eq!(count(), 4);
+        // Просроченные имена места не держат.
+        for i in 0..2 * NAMES_MAX {
+            let _ = names.get(&format!("n{i}.test"), || Err(String::new()));
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        let _ = names.get("last.test", || Ok((ip, 60)));
+        assert_eq!(names.0.lock().unwrap().len(), 1);
     }
 
     #[test]

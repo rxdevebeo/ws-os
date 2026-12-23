@@ -343,6 +343,13 @@ pub fn get() -> Option<&'static Manifest> {
     *MANIFEST.lock()
 }
 
+/// Экземпляров у программы за входной точкой, у которой их больше всего.
+pub fn most_instances() -> usize {
+    let programs = get().map_or(&[][..], |m| &m.programs);
+    let served = programs.iter().filter(|p| p.port.is_some());
+    served.map(|p| usize::from(p.instances)).max().unwrap_or(1)
+}
+
 /// Экземпляров всех программ за входной точкой (без манифеста — 1).
 pub fn instance_count() -> usize {
     get().map_or(1, |m| {
@@ -1146,7 +1153,10 @@ fn heap_kib(budget: &Budget) -> u32 {
         return own;
     }
     if own != wsos_manifest::TLS_HEAP_KIB {
-        return own.min(DEFAULT_HEAP_KIB.load(Ordering::Relaxed));
+        return match DEFAULT_HEAP_KIB.load(Ordering::Relaxed) {
+            u32::MAX => own,
+            share => share,
+        };
     }
     match DEFAULT_TLS_HEAP_KIB.load(Ordering::Relaxed) {
         u32::MAX => own,
@@ -1214,6 +1224,26 @@ pub fn check_memory(m: &Manifest) {
     if DONE.swap(this, Ordering::Relaxed) == this {
         return;
     }
+    let tmp = m.tmp_claims_mib();
+    crate::fs::claim_tmp(tmp << 20);
+    let most = crate::fs::tmp_limit() >> 20;
+    if tmp > most {
+        log!(
+            "apps",
+            "WARNING: tmp_mib of all processes is {tmp} MiB, /tmp of this machine holds {most} MiB"
+        );
+    }
+    let most = crate::fs::mem_limit() >> 20;
+    for p in m.programs.iter().map(|p| &p.process) {
+        if u64::from(p.budget.data_mib) > most {
+            log!(
+                "apps",
+                "WARNING: {}: data_mib is {} MiB, /data of this machine holds {most} MiB",
+                p.name,
+                p.budget.data_mib
+            );
+        }
+    }
     // Куча при старте, а не сейчас: рост не обещан — память могли занять
     // программы, — а доли не должны зависеть от минуты перезагрузки манифеста.
     let heap_kib = crate::memory::heap_base().saturating_sub(crate::memory::heap_headroom()) >> 10;
@@ -1273,7 +1303,7 @@ pub fn check_memory(m: &Manifest) {
     let heap_kib = heap_kib + (kept >> 10);
     DEFAULT_HEAP_KIB.store(shared, Ordering::Relaxed);
     DEFAULT_TLS_HEAP_KIB.store(front, Ordering::Relaxed);
-    if shared < Budget::DEFAULT.kernel_heap_kib
+    if shared != Budget::DEFAULT.kernel_heap_kib
         && m.programs.iter().any(|p| p.process.budget.kernel_heap_shared && !p.tls)
     {
         log!(
@@ -1294,11 +1324,7 @@ pub fn check_memory(m: &Manifest) {
             u64::from(heap) * u64::from(p.instances)
         })
         .sum();
-    let jobs: u64 = m
-        .jobs
-        .iter()
-        .map(|j| u64::from(j.process.budget.kernel_heap_kib))
-        .sum();
+    let jobs = m.jobs_heap_kib();
     if progs + jobs > heap_kib {
         log!(
             "apps",
@@ -1802,6 +1828,10 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                 let fds = u64::from(p.process.budget.fds).saturating_sub(32);
                 let sockets = user::socket::terminator_sockets(heap).min(fds);
                 extra.push(alloc::format!("TLS_SOCKETS={sockets}"));
+                // Предел оператора — на соединения и с TLS, и без него.
+                if let Some(n) = get().and_then(|m| m.gateway.conns_per_ip) {
+                    extra.push(alloc::format!("MAX_CONNS_PER_IP={n}"));
+                }
                 // Адрес мог смениться (DHCP): берётся при каждом запуске.
                 let Some(addr) = crate::net::primary() else {
                     return Err(user::elf::ElfError::Unsupported(

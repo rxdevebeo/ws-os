@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # Программа с пределами больше всей машины заполняет /tmp и /db, пока ядро не
 # откажет: соседке остаётся обещанное место (store/src/room.rs), и она пишет.
-#   tools/test-room.sh
+# Программа без своих ключей сохраняет в /tmp тело запроса наибольшего размера
+# (раньше на 1 ГБ — 32 МиБ из 64), а tmp_mib больше обычного предела /tmp
+# поднимает его. Случай names, машина с 4 ГБ: область без data_files заводит
+# 5000 файлов в /data (раньше — 2048 при любой памяти).
+#   tools/test-room.sh [room|names]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+what=${1:-room}
+[[ $what =~ ^(room|names)$ ]] || { echo "нет случая $what: room, names" >&2; exit 2; }
+[[ $what == room ]] || MEMORY=${MEMORY:-4G}
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip room: нет $BUN"; exit 0; }
 source tools/env.sh
@@ -23,10 +30,17 @@ for ((i = 0; i < 180; i++)); do
     sleep 1
 done
 ((i < 180)) || fail "программы не запустились: $(tail -4 "$log")"
+if [[ $what == names ]]; then
+    names=$(get "$small/names?dir=/data&n=5000")
+    [[ $names == "5000 ok" ]] || fail "имена /data без data_files: $names"
+    echo "ok   small без data_files завела 5000 файлов в /data"
+    ! grep -aq "panicked at" "$log" || fail "ядро упало"
+    exit 0
+fi
 bad=0
 # check КАТАЛОГ МИБ — сколько соседке обещано
 check() {
-    local full out
+    local out
     full=$(get "$big/fill?dir=$1")
     [[ $full == *ENOSPC* ]] || fail "$1 не заполнен: $full"
     out=$(get "$small/put?dir=$1&mib=$2")
@@ -37,8 +51,17 @@ check() {
         bad=1
     fi
 }
+out=$(get "$small/put?dir=/tmp&mib=60")
+if [[ $out == ok && $(get "$small/drop?dir=/tmp&file=put") == ok ]]; then
+    echo "ok   /tmp без tmp_mib: small записала 60 МиБ"
+else
+    echo "FAIL room: /tmp без tmp_mib: 60 МиБ — $out"
+    bad=1
+fi
+log_has "WARNING: tmp_mib of all processes is 4000 MiB" || { echo "FAIL room: о недостижимом tmp_mib не сказано"; bad=1; }
 # Восьмая часть от 55 МиБ — на двоих: свой /tmp есть и у процесса HTTP.
 check /tmp 3
+((${full%% *} >= 90)) || { echo "FAIL room: tmp_mib = 4000, а big получила ${full% *} МиБ"; bad=1; }
 check /db 50
 # Пустые файлы места не занимают, и предел имён — отдельный.
 [[ $(get "$big/drop?dir=/db") == ok ]] || fail "файл big не удалён"

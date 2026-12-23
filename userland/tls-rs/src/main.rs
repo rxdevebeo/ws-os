@@ -1178,6 +1178,7 @@ fn main() {
     } else {
         port
     };
+    let max_conns = num("MAX_CONNS", (num("TLS_SOCKETS", 0) / 2).max(160));
     let cfg = Config {
         start: Instant::now(),
         port: bound_port,
@@ -1185,9 +1186,10 @@ fn main() {
         trace_prefix,
         max_handshakes: num("MAX_HANDSHAKES", 64),
         max_handshakes_per_ip: num("MAX_HANDSHAKES_PER_IP", 4),
-        max_conns_per_ip: num("MAX_CONNS_PER_IP", 32),
         // Мест — на сколько хватит сокетов; у клиента их два.
-        max_conns: num("MAX_CONNS", (num("TLS_SOCKETS", 0) / 2).max(160)),
+        max_conns,
+        // За одним адресом бывает офис: восьмая часть мест, как у входной точки.
+        max_conns_per_ip: num("MAX_CONNS_PER_IP", (max_conns / 8).clamp(32, 512)),
         sockets: Sockets(num("TLS_SOCKETS", 1 << 20) as usize),
         max_queued: num("H2_QUEUED_KIB", 64 * 1024) as usize * 1024,
         // 10 с (RESILIENCE Т5): на плохих сетях рукопожатие с повторами

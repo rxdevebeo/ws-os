@@ -1,0 +1,11 @@
+# Манифест проверки пределов на адрес и на программу (tools/test-office.sh):
+# шесть экземпляров, пределы соединений и запросов в работе — по умолчанию.
+
+gateway_rate_per_ip = 100000
+gateway_burst_per_ip = 100000
+
+[program.app]
+command = ["/bin/bun", "/app/doors.js"]
+profile = "bun"
+port = 3000
+instances = 6

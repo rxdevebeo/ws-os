@@ -806,7 +806,8 @@ impl wsos_gateway::Env for Env {
                 _ => Stop::Error(502, "Bad Gateway", None),
             });
         }
-        if ret >> 32 != 0 {
+        let limit = self.client.setup.settings.upstream_idle as usize;
+        if ret >> 32 != 0 || upstream::many(port, limit) {
             upstream::make_room(port);
         }
         let generation = self.client.instance().map_or(u32::MAX, |(_, g)| g);

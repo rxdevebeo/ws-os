@@ -85,6 +85,9 @@ def frame(text):
     return b"\x81" + size + data
 
 
+slow = peak = 0
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def live(self):
         key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -137,6 +140,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     time.sleep(3)
             return
         code, reply = 201 if self.command == "POST" else 200, {"id": "re_1"}
+        if self.path == "/slow":
+            # Ответ — сколько таких запросов шло сразу, самое большее.
+            global slow, peak
+            with lock:
+                slow += 1
+                peak = max(peak, slow)
+            time.sleep(40)
+            with lock:
+                slow -= 1
+                reply = {"peak": peak}
         if self.path == "/v1/echo":
             reply = seen["headers"]
         elif self.path == "/token":
@@ -157,6 +170,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Server(http.server.ThreadingHTTPServer):
+    # По умолчанию 5: соединения волны запросов терялись бы.
+    request_queue_size = 128
+
+
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(f"{out}/server.pem")
 if os.path.exists(f"{out}/ca.pem"):
@@ -164,7 +182,7 @@ if os.path.exists(f"{out}/ca.pem"):
     tls.verify_mode = ssl.CERT_OPTIONAL
 for address in sys.argv[1].split(","):
     host, port = address.rsplit(":", 1)
-    server = http.server.ThreadingHTTPServer((host, int(port)), Handler)
+    server = Server((host, int(port)), Handler)
     server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     threading.Thread(target=server.serve_forever).start()
 print("ready", flush=True)

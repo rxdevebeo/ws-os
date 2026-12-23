@@ -31,7 +31,8 @@
 //! ntp = ["ntp1.example.com", "192.0.2.1:123"]  # серверы времени (до 4); без
 //!                                   # ключа — от DHCP, облака или pool.ntp.org,
 //!                                   # [] — не сверяться
-//! log_mib = 4                       # лог на томе, МиБ (0..64, 0 — не хранить);
+//! log_mib = 4                       # лог на томе, МиБ (0..64, 0 — не хранить;
+//!                                   # без ключа — 4..32 по памяти машины);
 //!                                   # не больше 1/32 тома
 //! volume = true                     # том данных в /data (этап 10): первый диск
 //!                                   # с томом WS-OS или первый пустой
@@ -88,9 +89,10 @@
 //! secret_env = ["DB_PASSWORD=db_password"]  # и переменная окружения
 //! memory_mib = 1024                 # страницы памяти процесса
 //! kernel_heap_kib = 8192            # куча ядра на процесс (буферы сокетов и пр.);
-//!                                   # по умолчанию 8192, с tls — 49152 (на
-//!                                   # малой машине обоим меньше), а программе
-//!                                   # без port, tls и listen и заданию — 2048
+//!                                   # по умолчанию 8192 (на малой машине
+//!                                   # меньше, на большой с port — 1/16 кучи),
+//!                                   # с tls — 49152, а программе без port, tls
+//!                                   # и listen и заданию без before — 2048
 //! threads = 64
 //! fds = 1024
 //! cpu_percent = 150                 # процессор на программу (100 — одно
@@ -460,11 +462,23 @@ pub struct Budget {
     pub outbound_conns_min: u32,
 }
 
-/// Куча ядра фоновой программы (без `port`, `tls` и `listen`) и задания, КиБ:
+/// Куча ядра фоновой программы (без `port`, `tls` и `listen`) и задания без
+/// `before`, КиБ:
 /// потоки рантайма и около трёх десятков соединений к базе или брокеру.
 /// Они делят половину кучи программ, и с общим умолчанием одна забирала бы
-/// у остальных фоновых всё.
+/// у остальных фоновых всё. Заданию `before` — общее умолчание: миграция
+/// запускает приложение целиком, со всеми его потоками, а соседей у неё нет.
 pub const BACKGROUND_HEAP_KIB: u32 = 2048;
+
+/// Куча ядра на порт `listen`, КиБ, когда их у программы несколько: шлюз
+/// `wsos-out` держит на своём порту каждого приложения 32 запроса, по
+/// соединению с приложением и получателем и потоку на каждый (112 КиБ), и
+/// очередь порта (1 МиБ).
+const LISTEN_HEAP_KIB: u32 = 32 * 112 + 1024;
+/// И сверх портов, КиБ: свои потоки процесса и их соединения (у `wsos-out` —
+/// отложенная доставка и обновление токенов). Без них последним из 32
+/// запросов на соединение с получателем уже не хватало.
+const LISTEN_BASE_KIB: u32 = 1024;
 
 /// Умолчание терминатора TLS, КиБ: по ~64 КиБ на соединение — на 160 мест и
 /// запас. На машине с малой кучей меньше ([`Manifest::heap_shares`]), с
@@ -477,6 +491,9 @@ pub const TLS_FDS: u32 = 4096;
 /// Меньше этого умолчание программы с портом не бывает, КиБ: около восьми
 /// соединений с входной точкой и потоки рантайма.
 pub const MIN_SERVED_HEAP_KIB: u32 = 1024;
+
+/// Наибольший `kernel_heap_kib`.
+const MAX_KERNEL_HEAP_KIB: u32 = fields::range("program", "kernel_heap_kib").2;
 
 /// Наибольший `cpu_percent`: 16 ядер.
 pub const MAX_CPU_PERCENT: u32 = fields::range("program", "cpu_percent").2;
@@ -519,11 +536,31 @@ impl Manifest {
 }
 
 impl Manifest {
+    /// Сумма `tmp_mib` всех экземпляров и заданий, МиБ.
+    pub fn tmp_claims_mib(&self) -> u64 {
+        let programs = self.programs.iter().map(|p| (p.instances, &p.process));
+        let jobs = self.jobs.iter().map(|j| (1, &j.process));
+        let all = programs.chain(jobs);
+        all.map(|(n, p)| u64::from(n) * u64::from(p.budget.tmp_mib)).sum()
+    }
+
+    /// Куча ядра, которую могут занять задания вместе, КиБ. Задания `before`
+    /// одной программы идут по очереди и до её запуска: из них — самое большое.
+    pub fn jobs_heap_kib(&self) -> u64 {
+        let heap = |before: bool| {
+            let of = move |j: &&Job| matches!(j.when, When::Before(_)) == before;
+            let jobs = self.jobs.iter().filter(of);
+            jobs.map(|j| u64::from(j.process.budget.kernel_heap_kib))
+        };
+        heap(false).sum::<u64>() + heap(true).max().unwrap_or(0)
+    }
+
     /// Куча ядра экземпляра с портом и терминатора TLS без `kernel_heap_kib`,
     /// КиБ. Они делят то, что от кучи программ `heap_kib` остаётся после
     /// остальных: поровну, но терминатору, через который идут все клиенты, —
     /// до четверти кучи и [`TLS_HEAP_KIB`]. Программам без порта больше
-    /// половины не достаётся.
+    /// половины не достаётся. Экземпляру — до 1/16 кучи: одна программа
+    /// всей не займёт, а на большой машине обслужит больше клиентов.
     pub fn heap_shares(&self, heap_kib: u64) -> (u32, u32) {
         let (mut fixed, mut background, mut sharing, mut tls) = (0, 0, 0, 0);
         for p in &self.programs {
@@ -541,21 +578,23 @@ impl Manifest {
                 background += heap;
             }
         }
-        let jobs = self.jobs.iter();
-        background += jobs
-            .map(|j| u64::from(j.process.budget.kernel_heap_kib))
-            .sum::<u64>();
+        background += self.jobs_heap_kib();
         let left = heap_kib.saturating_sub(fixed + background.min(heap_kib / 2));
+        let most = u32::try_from(heap_kib / 16)
+            .unwrap_or(u32::MAX)
+            .clamp(Budget::DEFAULT.kernel_heap_kib, MAX_KERNEL_HEAP_KIB);
         let share = |left: u64, n: u64| {
             u32::try_from(left / n.max(1))
                 .unwrap_or(u32::MAX)
-                .clamp(MIN_SERVED_HEAP_KIB, Budget::DEFAULT.kernel_heap_kib)
+                .clamp(MIN_SERVED_HEAP_KIB, most)
         };
         if tls == 0 {
             return (share(left, sharing), TLS_HEAP_KIB);
         }
         let quarter = u32::try_from(heap_kib.min(left) / 4 / tls).unwrap_or(u32::MAX);
-        let front = share(left, sharing + tls).max(quarter.min(TLS_HEAP_KIB));
+        let front = share(left, sharing + tls)
+            .min(Budget::DEFAULT.kernel_heap_kib)
+            .max(quarter.min(TLS_HEAP_KIB));
         let rest = left.saturating_sub(tls * u64::from(front));
         (share(rest, sharing), front)
     }
@@ -563,7 +602,8 @@ impl Manifest {
 
 impl Budget {
     /// Умолчания кучи ядра и дескрипторов, если ключей не было.
-    fn settle_heap(&mut self, background: bool, served: bool, tls: bool) {
+    /// `ports` — сколько портов программа слушает для соседей.
+    fn settle_heap(&mut self, background: bool, served: bool, tls: bool, ports: usize) {
         if self.kernel_heap_kib == 0 {
             self.kernel_heap_shared = served;
             self.kernel_heap_kib = if background {
@@ -571,7 +611,8 @@ impl Budget {
             } else if tls {
                 TLS_HEAP_KIB
             } else {
-                Self::DEFAULT.kernel_heap_kib
+                (ports as u32 * LISTEN_HEAP_KIB + LISTEN_BASE_KIB)
+                    .clamp(Self::DEFAULT.kernel_heap_kib, MAX_KERNEL_HEAP_KIB)
             };
         }
         if self.fds == 0 {
@@ -1869,7 +1910,9 @@ impl Manifest {
                         None => None,
                     };
                     let background = port_v.is_none() && !tls && listen.is_empty();
-                    process.budget.settle_heap(background, port_v.is_some() || tls, tls);
+                    let served = port_v.is_some() || tls;
+                    let ports = if served { 0 } else { listen.len() };
+                    process.budget.settle_heap(background, served, tls, ports);
                     m.programs.push(Program {
                         process,
                         port: port_v,
@@ -1898,8 +1941,8 @@ impl Manifest {
                         return Err(err(section.line, "more than 32 jobs"));
                     }
                     let mut process = process(&section.name, &mut keys, section.line)?;
-                    process.budget.settle_heap(true, false, false);
                     let before = keys.string("before")?;
+                    process.budget.settle_heap(before.is_none(), false, false, 0);
                     let console = keys.flag("console")?;
                     let exclusive = match keys.choice("mode")? {
                         None => false,

@@ -7,6 +7,19 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+/* N short lines at once, or one line of N bytes. */
+static void print_many(unsigned count, int one) {
+    if (one) {
+        for (unsigned i = 0; i < count; ++i)
+            putchar('a' + (int)(i % 26));
+        putchar('\n');
+    } else {
+        for (unsigned i = 0; i < count; ++i)
+            printf("flood %u GET /api/orders 200 12 ms\n", i);
+    }
+    fflush(stdout);
+}
+
 static void serve(FILE *input) {
     char line[512], method[8], path[80];
     if (!fgets(line, sizeof(line), input) || sscanf(line, "%7s %79s", method, path) != 2)
@@ -29,6 +42,10 @@ static void serve(FILE *input) {
             return;
     } else {
         unsigned first, count;
+        if (sscanf(path, "/flood?n=%u", &count) == 1)
+            print_many(count, 0);
+        if (sscanf(path, "/long?n=%u", &count) == 1)
+            print_many(count, 1);
         if (sscanf(path, "/spam?from=%u&n=%u", &first, &count) == 2 && count <= 12) {
             char padding[3001];
             memset(padding, 'x', sizeof(padding) - 1);

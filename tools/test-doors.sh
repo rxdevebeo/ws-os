@@ -5,6 +5,9 @@
 #     всех портов сравнивали с местами одного, и он рвался через 1 с;
 #   - программа, которая ненадолго перестала принимать соединения, получает
 #     потом все запросы, пущенные к ней: раньше шестьдесят пятый отвечал 503;
+#   - программа с кучей ядра по умолчанию держит все запросы, которые к ней
+#     пускают: раньше — около 65 из 128, остальные ждали в очереди;
+#   - большие тела и ответы многих клиентов сразу доходят целиком;
 #   - брошенные клиентами запросы не занимают её очередь: новые отвечают 200.
 #   tools/test-doors.sh
 set -euo pipefail
@@ -24,7 +27,7 @@ for p in $one $two; do
     for _ in $(seq 180); do curl -sf -o /dev/null --max-time 3 "http://127.0.0.1:$p/" && break; sleep 1; done
 done
 python3 -I - "$one" "$two" "$url" <<'PY' || fail "входная точка"
-import collections, http.client, itertools, sys, threading, time, urllib.request
+import collections, hashlib, http.client, itertools, sys, threading, time, urllib.request
 one, two, url = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 failed = False
 # Одинаковые адреса кэш ответов свёл бы к одному запросу.
@@ -106,6 +109,31 @@ time.sleep(38)
 print("     предел запросов:", metric("gw_limit"), flush=True)
 [t.join() for t in threads]
 refused("нагрузка до потолка предела", codes)
+peak = int(urllib.request.urlopen(f"http://127.0.0.1:{one}/peak?n=peak", timeout=20).read())
+check("запросов в работе сразу при пределе 128", peak >= 110, peak)
+
+# Каналы больших тел и ответов растут за счёт кучи программы; кому её не
+# хватило, идёт узким каналом, но доходит целиком.
+body = bytes(range(251)) * 1200
+want = f"{len(body)} {hashlib.sha256(body).hexdigest()}\n".encode()
+answer = bytes(i % 251 for i in range(400 * 1024))
+def whole(up):
+    c = http.client.HTTPConnection("127.0.0.1", one, timeout=90)
+    try:
+        connect(c)
+        c.request(*(("POST", f"/echo?n={next(serial)}", body) if up else ("GET", f"/big?kib=400&n={next(serial)}")))
+        r = c.getresponse()
+        ok = r.read() == (want if up else answer)
+        return r.status if ok else "искажён"
+    except Exception as e:
+        return type(e).__name__
+    finally:
+        c.close()
+got = []
+threads = [threading.Thread(target=lambda up=i % 2: got.append(whole(up))) for i in range(100)]
+[t.start() for t in threads]
+[t.join() for t in threads]
+refused("50 загрузок по 294 КиБ и 50 ответов по 400 КиБ", collections.Counter(got))
 threading.Thread(target=get, args=(one, "/block?ms=1700")).start()
 time.sleep(0.1)
 threads, got = many(120, one, "/slow?ms=0")

@@ -9,7 +9,8 @@
 #     бы 1); XMM каждого потока цел после переходов между ядрами; futex между
 #     ядрами; срок ожидания в 1 мс, поставленный на другом ядре, будит
 #     спящее CPU 0 вовремя;
-#   - SMP=1: всё то же на одном ядре (cpus 1, ap_runs 0).
+#   - SMP=1: всё то же на одном ядре (cpus 1, ap_runs 0);
+#   - SMP=18: ядро берёт 16 и предупреждает о лишних.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
@@ -51,3 +52,9 @@ echo "ok   smp 4: $(grep -a -o 'smp: [0-9]* CPUs.*' "$log" | head -1); TLB: 300 
 run 1
 ((ap_runs == 0)) || fail "ap_runs=$ap_runs на одном ядре"
 echo "ok   smp 1: те же проверки на одном ядре (один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)))"
+
+# Процессоров больше, чем умеет ядро: о лишних сказано в логе.
+export SMP=18
+start_server smp-18
+log_has "WARNING: 2 CPUs of 18 are not used" || fail "о лишних процессорах не сказано: $(grep -a 'smp: ' "$log" | head -3)"
+echo "ok   smp 18: $(grep -a -o 'smp: WARNING.*' "$log" | tr -d '\r')"

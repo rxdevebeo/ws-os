@@ -4,7 +4,8 @@
 // /upload?to=АДРЕС&mib=N — форма с файлом в N МиБ, ответ и sha256 файла;
 // /live?to=АДРЕС&send=JSON — WebSocket: шлёт строки списка по одной на каждое
 // полученное сообщение; длины или тексты ответов, код и причина закрытия;
-// /burst?n=N — N одинаковых алертов; /secret — что видно в секретах;
+// /burst?n=N — N одинаковых алертов; /many?to=АДРЕС&n=N — N запросов сразу,
+// /many без адреса — их ответы; /secret — что видно в секретах;
 // /exit — выход с кодом 1.
 import { readFileSync } from "node:fs";
 
@@ -40,6 +41,7 @@ function live(to, lines) {
   });
 }
 let last = {};
+let many = [];
 
 Bun.serve({
   // Без KVM файл в 6 МиБ идёт дольше 10 с по умолчанию, и Bun закрыл бы
@@ -66,6 +68,18 @@ Bun.serve({
       return Response.json(last);
     }
     const to = url.searchParams.get("to");
+    if (url.pathname === "/many") {
+      // Как /burst: предел запросов у входной точки тут ни при чём.
+      if (to) {
+        many = [];
+        for (let i = 0; i < Number(url.searchParams.get("n")); i++) {
+          fetch(to, { method: "POST", body: `${i}` })
+            .then(async (r) => many.push(`${r.status} ${await r.text()}`.trim()))
+            .catch((e) => many.push(`failed: ${e.code}`));
+        }
+      }
+      return new Response(many.map((line) => `${line}\n`).join(""));
+    }
     if (url.pathname === "/stream") {
       const started = Date.now();
       const parts = [];

@@ -158,7 +158,7 @@ impl HeapBudget {
     /// Канал туннеля, по которому идёт много данных, растёт на `bytes`. Вместе
     /// с самими туннелями — не больше трёх четвертей предела: четверть остаётся
     /// обычным запросам.
-    pub fn charge_tunnel(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
+    fn charge_tunnel(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
         self.tunnels
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 n.checked_add(bytes).filter(|&n| n <= self.limit() / 4 * 3)
@@ -172,11 +172,30 @@ impl HeapBudget {
         Some(charge)
     }
 
+    /// Канал с программой (`net::pipe`) растёт на `bytes`: туннель — в доле
+    /// туннелей, запрос — пока занято не больше трёх четвертей предела.
+    /// Остальное — новым соединениям: узкий канал медленнее, а без места
+    /// клиент ждёт в очереди.
+    pub fn charge_growth(self: &Arc<Self>, bytes: u64, tunnel: bool) -> Option<Charge> {
+        if tunnel {
+            return self.charge_tunnel(bytes);
+        }
+        self.charge_within(bytes, |limit| limit / 4 * 3)
+    }
+
+    /// Пора ли каналу, из которого всё прочитали, вернуть добавку.
+    pub fn crowded(&self, tunnel: bool) -> bool {
+        if tunnel {
+            return self.tunnels_crowded();
+        }
+        self.used.load(Ordering::Relaxed) > self.limit() / 8 * 5
+    }
+
     /// Туннели держат больше половины предела: выросшему каналу, из которого
     /// всё прочитали, пора вернуть добавку. Молчащие туннели иначе держали бы
     /// её, пока живут, а новым (им — половина предела, `tunnels::room`)
     /// пришлось бы занимать четверть обычных запросов.
-    pub fn tunnels_crowded(&self) -> bool {
+    fn tunnels_crowded(&self) -> bool {
         self.tunnels.load(Ordering::Relaxed) > self.limit() / 2
     }
 
@@ -422,6 +441,20 @@ mod tests {
     }
 
     #[test]
+    fn growing_requests_leave_a_quarter_to_new_ones() {
+        let _guard = setup();
+        let b = HeapBudget::new(8000, false);
+        let mut held: Vec<_> = (0..5).map(|_| b.charge_growth(1000, false).unwrap()).collect();
+        assert!(!b.crowded(false));
+        held.push(b.charge_growth(1000, false).unwrap());
+        assert!(b.crowded(false) && !b.crowded(true));
+        assert!(b.charge_growth(1, false).is_none());
+        assert!(b.charge_conn(1000).is_some());
+        // Туннели — в своей доле: занятое запросами ей не помеха.
+        assert!(b.charge_growth(1000, true).is_some());
+    }
+
+    #[test]
     fn heap_allows_gates_charge_and_fits() {
         let _guard = setup();
         crate::memory::set_heap(1024, 0, false);
@@ -445,7 +478,7 @@ mod tests {
     fn connections_leave_room_for_threads() {
         let _guard = setup();
         crate::memory::set_heap(1 << 30, 0, true);
-        let (conn, thread) = (crate::user::socket::PIPE_HEAP, 32 * 1024);
+        let (conn, thread) = (crate::user::socket::CONN_HEAP, 32 * 1024);
         for kib in [2048, 8192] {
             let b = HeapBudget::new(kib * 1024, true);
             let mut held = Vec::new();

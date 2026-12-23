@@ -248,7 +248,7 @@ fn per_ip() -> usize {
     config::gateway_per_ip_override().unwrap_or_else(|| {
         crate::apps::get()
             .and_then(|m| m.gateway.conns_per_ip)
-            .map_or(config::GATEWAY_PER_IP, |n| n as usize)
+            .map_or_else(config::gateway_per_ip, |n| n as usize)
     })
 }
 
@@ -543,7 +543,7 @@ impl WebSocketSlot {
         let trusted = crate::net::tcp::is_trusted(ip);
         let ip = client_net(ip);
         let (own, own_per_addr) = pipe::heap_limit(port).map_or((usize::MAX, usize::MAX), |heap| {
-            wsos_gateway::tunnels::room(heap, pipe::TUNNEL_HEAP)
+            wsos_gateway::tunnels::room(heap, pipe::START_HEAP)
         });
         let mut t = TUNNELS.lock();
         let own_live = |x: &&Tunnel| !x.evicted && x.port == port;

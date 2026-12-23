@@ -48,6 +48,7 @@ diag          quick  cause    -          tools/test-diag.sh
 capture       quick  cause    -          tools/test-capture.sh
 log-power     full   cause    O4         tools/test-log.sh power
 log-wrap      full   cause    O4         tools/test-log.sh wrap
+log-flood     full   cause    O4         tools/test-log.sh flood
 notify        full   cause    O4         tools/test-notify.sh
 clock         full   cause    O1         tools/test-clock.sh
 tables        full   cause    K1         tools/test-tables.sh
@@ -76,6 +77,7 @@ quota         full   -        -          tools/test-quota.sh
 quota-flood   full   partial  -          tools/test-quota-flood.sh
 quota-fill    full   partial  -          tools/test-quota-flood.sh fill
 room          full   partial  -          tools/test-room.sh
+room-names    full   partial  -          tools/test-room.sh names
 revert        full   partial  -          tools/test-revert.sh
 stop          full   partial  P14        tools/test-stop.sh
 deadline      full   partial  P5         tools/test-deadline.sh
@@ -97,6 +99,7 @@ ssh-port      full   partial  -          tools/test-ssh-port.sh
 slow-uploads  full   partial  -          tools/test-slow-uploads.sh
 long-answers  full   partial  -          tools/test-long-answers.sh
 doors         full   partial  -          tools/test-doors.sh
+office        full   partial  -          tools/test-office.sh
 trial-jobs    full   partial  -          tools/test-trial-jobs.sh
 configs       full   partial  -          tools/test-configs.sh
 env           full   partial  -          tools/test-env.sh

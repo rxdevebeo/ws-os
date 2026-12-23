@@ -96,8 +96,6 @@ const TX_BUFFER: usize = 64 * 1024;
 pub const CONN_HEAP: u64 = (RX_BUFFER + TX_START) as u64;
 /// На исходящее.
 const OUT_HEAP: u64 = (OUT_RX_BUFFER + TX_START) as u64;
-/// На соединение входной точки с программой (`net::pipe`).
-pub const PIPE_HEAP: u64 = 96 * 1024;
 /// Буферы UDP: датаграмм в очереди и байт на все.
 const UDP_PACKETS: usize = 32;
 const UDP_BUFFER: usize = 64 * 1024;
@@ -138,7 +136,7 @@ const UNSPECIFIED: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 /// Куча на соединение, которое примет слушающий сокет: у порта экземпляра это
 /// почти всегда канал от входной точки.
 fn accepted_heap(instance: bool) -> u64 {
-    if instance { PIPE_HEAP } else { CONN_HEAP }
+    if instance { pipe::START_HEAP } else { CONN_HEAP }
 }
 
 pub enum State {

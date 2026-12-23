@@ -979,9 +979,15 @@ fn names_spare() -> u64 {
     crate::memory::heap_size() / 8
 }
 
-/// Новых имён области без своего `data_files`, когда областей несколько:
-/// это меньше общего предела [`MAX_CREATED_NODES`] — соседям имена остаются.
+/// Столько новых имён есть у области на любой машине: запас кучи соседям
+/// ([`names_spare`]) её не касается.
 const AREA_NAMES: usize = 2048;
+
+/// Новых имён области без своего `data_files`, когда областей несколько:
+/// четверть общего предела ([`max_created_nodes`]) — соседям имена остаются.
+fn area_names() -> usize {
+    (max_created_nodes() / 4).clamp(AREA_NAMES, 20_000)
+}
 
 /// Каталог области на томе.
 fn area_dir(area: &str) -> String {
@@ -1029,9 +1035,9 @@ pub fn limit_area(area: &str, mib: u32, files: u32, alone: bool) -> Arc<DataOwne
     owner.shared.store(!alone, Ordering::Relaxed);
     let dir = area_dir(area);
     let _ = with(0, |t| {
-        t.set_area(&dir, AREA_NAMES, |base| match (files, alone) {
+        t.set_area(&dir, area_names(), |base| match (files, alone) {
             (0, true) => usize::MAX,
-            (0, false) => base + AREA_NAMES,
+            (0, false) => base + area_names(),
             (files, _) => files as usize,
         });
     });
@@ -1103,11 +1109,15 @@ impl TmpOwner {
 
 static TMP_OWNERS: IrqMutex<Vec<Arc<TmpOwner>>> = IrqMutex::new("tmp owners", Vec::new());
 
-/// Счёт `/tmp` процесса `name` с пределом `mib` МиБ (0 — половина общего
-/// предела `/tmp`).
+/// Файл из запроса, который пропустила входная точка, программа кладёт в
+/// `/tmp`: меньше предела тела умолчание не бывает, если машина столько даёт.
+const TMP_DEFAULT_MIN: u64 = crate::config::GATEWAY_MAX_BODY + (1 << 20);
+
+/// Счёт `/tmp` процесса `name` с пределом `mib` МиБ (0 — половина обычного
+/// предела `/tmp`, но не меньше [`TMP_DEFAULT_MIN`]).
 pub fn tmp_owner(name: &str, mib: u32) -> Arc<TmpOwner> {
     let limit = if mib == 0 {
-        tmp_limit() / 2
+        (mem_limit() / 8).max(TMP_DEFAULT_MIN).min(tmp_limit())
     } else {
         u64::from(mib) << 20
     };
@@ -1191,10 +1201,20 @@ pub async fn clear_own(generation: u32, instance: &str) {
 /// Байт в файлах, созданных под `/tmp`.
 static TMP_USED: AtomicU64 = AtomicU64::new(0);
 
-/// Предел `/tmp`: четверть общего предела (1/16 памяти) — `/tmp` не
-/// отнимает место у `/data` (FAILURES П10).
+/// Сумма `tmp_mib` манифеста, байт ([`claim_tmp`]).
+static TMP_CLAIMS: AtomicU64 = AtomicU64::new(0);
+
+/// Сколько `/tmp` просят ключи манифеста, байт.
+pub fn claim_tmp(bytes: u64) {
+    TMP_CLAIMS.store(bytes, Ordering::Relaxed);
+}
+
+/// Предел `/tmp`: четверть общего предела (1/16 памяти) — `/tmp` не отнимает
+/// место у `/data` (FAILURES П10). Просит больше сам манифест — больше, но
+/// половина остаётся `/data`.
 pub fn tmp_limit() -> u64 {
-    mem_limit() / 4
+    let claims = TMP_CLAIMS.load(Ordering::Relaxed);
+    claims.clamp(mem_limit() / 4, mem_limit() / 2)
 }
 
 /// До скольких байт всех файлов в `/tmp` растёт процесс, которому нужно ещё
@@ -1318,9 +1338,13 @@ fn reserve(bytes: u64, owner: Option<&Owner>) -> Result<(), i64> {
     }
 }
 
-/// Сколько узлов программы могут создать сверх архива: ключ узла — полный
-/// путь в куче ядра, поэтому число ограничено (сверх — `ENOSPC`).
-pub const MAX_CREATED_NODES: usize = 8192;
+/// Сколько узлов программы могут создать сверх архива (сверх — `ENOSPC`).
+/// Имена лежат в куче ядра и ещё раз — в указателе хранилища и в журнале,
+/// пока идёт фиксация: узел на 4 КиБ начальной кучи. Кончится она раньше —
+/// остановит запас соседям и ядру.
+pub fn max_created_nodes() -> usize {
+    ((crate::memory::heap_base() / 4096) as usize).clamp(8192, 100_000)
+}
 
 static TREE: SharedMutex<Option<Tree>> = SharedMutex::new("rootfs", None);
 
@@ -1554,7 +1578,7 @@ pub async fn remove_generation(generation: u32) -> usize {
 /// Разбирает архивы cpio newc: база, затем слой приложения поверх неё.
 pub fn init(layers: &crate::bundle::Layers) {
     let g = wsos_tmpfs::Growth::dated(&layers.archives, layers.base_times);
-    let (mut tree, stats) = Tree::from_growth(g, MAX_CREATED_NODES, crate::memory::heap_allows);
+    let (mut tree, stats) = Tree::from_growth(g, max_created_nodes(), crate::memory::heap_allows);
     tree.set_spare(AREA_NAMES, names_spare);
     if let Some(pos) = stats.bad_header {
         log!("fs", "bad cpio header at {pos}");

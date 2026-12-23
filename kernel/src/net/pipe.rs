@@ -16,10 +16,7 @@
 
 use crate::metrics;
 use crate::sync::IrqMutex;
-use crate::user::{
-    budget::{Charge, HeapBudget},
-    socket::PIPE_HEAP,
-};
+use crate::user::budget::{Charge, HeapBudget};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -38,7 +35,11 @@ pub const PROGRAM: usize = 1;
 /// запросы, которые контур пускает к ней сразу, ещё половина — загрузки, и
 /// запас на пробы здоровья. Меньше — и программа, занятая одним вызовом или
 /// принимающая по соединению на рабочего, отвечала бы 503 вместо ожидания.
-const BACKLOG: usize = crate::config::GATEWAY_SLOTS * 2;
+fn backlog() -> usize {
+    use crate::{config, tuning};
+    let limit = (tuning::get(tuning::P::LimitMax) as usize).min(config::gateway_conns());
+    2 * limit.max(config::GATEWAY_SLOTS)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeError {
@@ -113,7 +114,9 @@ struct Inner {
     data: [VecDeque<u8>; 2],
     /// Ёмкость направления `s`.
     cap: [usize; 2],
-    /// Ёмкость обычного соединения: до неё туннель растёт за счёт программы.
+    /// С неё направление начинает и до неё сужается.
+    start: [usize; 2],
+    /// Обычная ёмкость: до неё канал растёт за счёт программы.
     full: [usize; 2],
     /// До скольких байт она вырастет, когда запись не поместится; 0 — не
     /// растёт.
@@ -142,18 +145,24 @@ struct Inner {
     /// Куча программы, принявшей соединение, и добавки к ней по направлениям
     /// ([`End::settle`]).
     charge: Option<Charge>,
+    /// Кто платит за рост, пока соединение не принято: программа, которая
+    /// слушает порт. Иначе тело загрузки шло бы к ней первым куском в 8 КиБ, и
+    /// она просыпалась бы лишний раз.
+    payer: Option<Arc<HeapBudget>>,
     more: [Option<Charge>; 2],
     /// Возвращённая куча: сбросить вне блокировки канала (сброс будит ждущих).
     freed: Option<Charge>,
-    /// Канал туннеля: до обычной ёмкости растёт за счёт кучи программы.
+    /// Туннель: растёт в доле туннелей, а не запросов.
     settled: bool,
 }
 
-/// Ёмкость канала туннеля: к программе и от неё. Туннель чаще молчит, а
-/// обычное соединение записано на программу целиком ([`PIPE_HEAP`]).
-const TUNNEL_CAP: [usize; 2] = [8 * 1024, 16 * 1024];
-/// Куча программы на молчащий туннель.
-pub const TUNNEL_HEAP: u64 = (TUNNEL_CAP[0] + TUNNEL_CAP[1]) as u64;
+/// С этой ёмкости начинает канал к программе и от неё, до неё же сужается
+/// туннель. Короткому запросу и ответу хватает, а ждущий ответа клиент
+/// большего не держит: иначе медленная программа принимала бы вчетверо меньше
+/// запросов, чем к ней пускает контур.
+const START_CAP: [usize; 2] = [8 * 1024, 16 * 1024];
+/// Куча программы на принятое соединение и на молчащий туннель.
+pub const START_HEAP: u64 = (START_CAP[0] + START_CAP[1]) as u64;
 
 /// Байт, на которые выросли каналы, до их закрытия. Все вместе — не больше
 /// 1/16 кучи: программа с большими ответами и медленные читатели её не займут,
@@ -164,14 +173,16 @@ impl Inner {
     /// Растит направление `side`, если память есть.
     fn make_room(&mut self, side: usize) {
         let want = core::mem::take(&mut self.grow[side]);
-        if self.settled && self.cap[side] < want.min(self.full[side]) {
+        if self.cap[side] < want.min(self.full[side]) {
             let to = want.min(self.full[side]);
             let more = to - self.cap[side];
             let budget = self.charge.as_ref().map(|c| c.budget().clone());
-            let paid = budget.and_then(|b| b.charge_tunnel(more as u64));
-            let queued = self.data[side].len();
+            let budget = budget.or_else(|| self.payer.clone());
+            let paid = budget.and_then(|b| b.charge_growth(more as u64, self.settled));
             // Нет кучи — канал остаётся узким, следующая запись попробует снова.
-            if paid.is_some() && self.data[side].try_reserve_exact(to - queued).is_ok() {
+            // Память под добавку берёт сама запись, удвоением: загрузке редко
+            // нужна вся, а новый канал открывает каждая.
+            if paid.is_some() {
                 self.cap[side] = to;
                 match (&mut self.more[side], paid) {
                     (Some(had), Some(mut paid)) => {
@@ -182,7 +193,6 @@ impl Inner {
                 }
             } else {
                 self.grow[side] = want;
-                self.freed = paid.or(self.freed.take());
                 return;
             }
         }
@@ -206,11 +216,11 @@ impl Inner {
         metrics::PIPE_GROWN.inc();
     }
 
-    /// Из направления `side` туннеля прочитали всё: если туннелям тесно,
-    /// добавка возвращается. Пойдут данные — канал вырастет снова.
+    /// Из направления `side` прочитали всё: если куча программы кончается
+    /// (у туннеля — доля туннелей), добавка возвращается. Пойдут данные — канал вырастет снова.
     fn narrow(&mut self, side: usize) {
         let more = self.more[side].as_ref();
-        if self.freed.is_some() || !more.is_some_and(|c| c.budget().tunnels_crowded()) {
+        if self.freed.is_some() || !more.is_some_and(|c| c.budget().crowded(self.settled)) {
             return;
         }
         self.freed = self.more[side].take();
@@ -218,8 +228,8 @@ impl Inner {
         self.grown -= shared;
         GROWN.fetch_sub(shared, Ordering::Relaxed);
         self.grow[side] = self.grow[side].max(self.cap[side]);
-        self.cap[side] = TUNNEL_CAP[side];
-        self.data[side].shrink_to(TUNNEL_CAP[side]);
+        self.cap[side] = self.start[side];
+        self.data[side].shrink_to(self.start[side]);
     }
 }
 
@@ -245,6 +255,7 @@ impl Pipe {
                 Inner {
                     data: [VecDeque::new(), VecDeque::new()],
                     cap: [to_program, to_gateway],
+                    start: [to_program, to_gateway],
                     full: [to_program, to_gateway],
                     grow: [0; 2],
                     grown: 0,
@@ -257,6 +268,7 @@ impl Pipe {
                     torn: [false; 2],
                     wakers: Default::default(),
                     charge: None,
+                    payer: None,
                     more: [None, None],
                     freed: None,
                     settled: false,
@@ -614,7 +626,9 @@ impl End {
 
     /// То, что пишет другая сторона, вырастет до `bytes`, если не поместится.
     pub fn grow_incoming(&self, bytes: usize) {
-        self.pipe.inner.lock().grow[self.peer()] = bytes;
+        let mut s = self.pipe.inner.lock();
+        let side = self.peer();
+        s.grow[side] = s.grow[side].max(bytes);
     }
 
     /// Куча программы, принявшей соединение: числится за ним до закрытия.
@@ -623,7 +637,7 @@ impl End {
     }
 
     /// Соединение стало туннелем (WebSocket, поток событий): канал сужается до
-    /// [`TUNNEL_CAP`], остальная куча возвращается программе. Пойдёт много
+    /// [`START_CAP`], добавки возвращаются программе. Пойдёт много
     /// данных — вырастет снова, пока туннелям хватает их доли кучи программы.
     pub fn settle(&self) {
         let freed = {
@@ -633,19 +647,26 @@ impl End {
                 return;
             };
             s.settled = true;
+            charge.mark_tunnel();
+            let mut freed = [None, None];
             for side in 0..2 {
                 // Непрочитанное остаётся в канале.
-                let cap = TUNNEL_CAP[side].max(s.data[side].len());
-                s.grow[side] = s.grow[side].max(s.cap[side]);
-                s.cap[side] = cap.min(s.cap[side]);
-                s.data[side].shrink_to(cap);
+                let cap = s.start[side].max(s.data[side].len());
+                if cap < s.cap[side] {
+                    s.grow[side] = s.grow[side].max(s.cap[side]);
+                    s.cap[side] = cap;
+                    s.data[side].shrink_to(cap);
+                }
+                if let Some(more) = s.more[side].as_mut() {
+                    freed[side] = more.split_above((cap.min(s.full[side]) - s.start[side]) as u64);
+                    more.mark_tunnel();
+                }
             }
-            // Канал снова узкий: общую долю роста — остальным.
-            if s.cap == TUNNEL_CAP {
-                GROWN.fetch_sub(core::mem::take(&mut s.grown), Ordering::Relaxed);
-            }
-            let freed = charge.split_above((s.cap[0] + s.cap[1]) as u64);
-            charge.mark_tunnel();
+            // Общую долю роста сверх оставшейся ёмкости — остальным.
+            let kept: usize = (0..2).map(|i| s.cap[i].saturating_sub(s.full[i])).sum();
+            let back = s.grown.saturating_sub(kept);
+            s.grown -= back;
+            GROWN.fetch_sub(back, Ordering::Relaxed);
             freed
         };
         // Вне блокировки: возврат кучи будит ждущих.
@@ -878,9 +899,9 @@ pub fn has_room(port: u16, generation: u32) -> bool {
     else {
         return true;
     };
-    let reserve = (8 * PIPE_HEAP).min(x.budget.limit() / 4);
+    let reserve = (8 * START_HEAP).min(x.budget.limit() / 4);
     x.budget
-        .fits_conn((x.queue.len() as u64 + 1) * PIPE_HEAP + reserve)
+        .fits_conn((x.queue.len() as u64 + 1) * START_HEAP + reserve)
 }
 
 /// Предел кучи ядра у экземпляра на `port`; `None` — его никто не слушает.
@@ -943,21 +964,29 @@ pub fn connect(port: u16, generation: u32, to_program: usize, to_gateway: usize)
         *p = if v == u16::MAX { 49152 } else { v + 1 };
         v
     };
-    let pipe = Pipe::new(to_program, to_gateway, None);
+    let full = [to_program, to_gateway];
+    let start = [0, 1].map(|side: usize| full[side].min(START_CAP[side]));
+    let pipe = Pipe::new(start[0], start[1], None);
+    {
+        let mut s = pipe.inner.lock();
+        (s.full, s.grow) = (full, full);
+    }
+    let most = backlog();
     let abandoned: Vec<Arc<Pipe>>;
     let wakers = {
         let mut l = LISTENERS.lock();
         let listener = l
             .iter_mut()
             .find(|x| x.port == port && x.generation == generation)?;
-        abandoned = if listener.queue.len() >= BACKLOG {
+        abandoned = if listener.queue.len() >= most {
             listener.drop_abandoned()
         } else {
             Vec::new()
         };
-        if listener.queue.len() >= BACKLOG {
+        if listener.queue.len() >= most {
             return None;
         }
+        pipe.inner.lock().payer = Some(listener.budget.clone());
         listener.queue.push_back((pipe.clone(), peer_port));
         core::mem::take(&mut listener.wakers)
     };

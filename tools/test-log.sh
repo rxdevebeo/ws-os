@@ -6,13 +6,16 @@
 #   2. после штатной перезагрузки `log N` показывает и прошлую загрузку;
 #   3. после обрыва питания — всё, что старше периода записи; предупреждение —
 #      сразу;
-#   4. файл лога — кольцо в пределах `log_mib`, порядок строк не нарушен.
+#   4. журнал запросов программы не теряется, пока соседи молчат: 600 строк
+#      разом (раньше — 200); поток больше предела не вытесняет строки ядра и не
+#      идёт в COM1; обрезанная строка помечена;
+#   5. файл лога — кольцо в пределах `log_mib`, порядок строк не нарушен.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test_case=${1:-all}
 case "$test_case" in
-    all|core|power|wrap) ;;
-    *) echo "usage: $0 [all|core|power|wrap]" >&2; exit 2 ;;
+    all|core|flood|power|wrap) ;;
+    *) echo "usage: $0 [all|core|flood|power|wrap]" >&2; exit 2 ;;
 esac
 source tools/env.sh
 mkdir -p out
@@ -143,6 +146,27 @@ for l in sys.stdin: json.loads(l)' || fail "NDJSON с прошлой загру�
 echo "ok   после перезагрузки: $(wc -l <"$work/second") строк, две загрузки"
 fi
 
+if [[ $test_case == flood ]]; then
+    app "/flood?n=600"
+    sleep 3
+    got=$(console log 3000 | grep -c 'flood [0-9]* GET') || true
+    echo "log: из 600 строк разом в логе $got"
+    ((got == 600)) || fail "из 600 строк в логе $got"
+    app "/long?n=6000"
+    app "/flood?n=20000"
+    sleep 5
+    app /out -d "after the flood"
+    sleep 35
+    console log 100000 >"$work/flood"
+    grep -q 'abcdefg.*\.\.\. (1904 more bytes)$' "$work/flood" || fail "обрезанная строка не помечена"
+    grep -q 'lines suppressed: more than 50 a second' "$work/flood" || fail "о потере строк не сказано"
+    grep -q 'did not reach the volume' "$work/flood" && fail "часть лога не дошла до тома"
+    grep -q ' user: app\[[0-9]*\]: started' "$work/flood" || fail "поток вытеснил строки ядра"
+    com1=$(grep -ac 'flood [0-9]* GET' "$log")
+    ((com1 < 1700)) || fail "в COM1 ушло $com1 строк потока"
+    log_flood=$(grep -c 'flood [0-9]* GET' "$work/flood")
+    echo "ok   поток в 20000 строк: в логе $log_flood, в COM1 $com1; строки ядра целы"
+fi
 if [[ $test_case == all || $test_case == power ]]; then
 app /out -d "before the power cut"
 sleep 40

@@ -25,14 +25,17 @@ use wsos_logrec::{MAX_RECORD, Record};
 
 /// Имя служебного файла.
 pub const NAME: &str = "log";
-/// Размер без `log_mib` в манифесте, МиБ; файл целиком живёт в памяти.
-const DEFAULT_MIB: u32 = 4;
+/// Размер без `log_mib` в манифесте, МиБ: 1/64 памяти файлов в этих границах.
+/// Файл целиком живёт в памяти и читается при монтировании, поэтому не больше.
+const DEFAULT_MIB: (u64, u64) = (4, 32);
 /// Не больше такой доли тома и памяти файлов.
 const SHARE: u64 = 32;
 const PERIOD_US: u64 = 30_000_000;
 const POLL_MS: u64 = 1_000;
 /// Треть кольца: за [`POLL_MS`] остальное не заполнится.
 const BATCH: u64 = serial::RING_SIZE as u64 / 3;
+/// Записей подряд, после которых процессор — другим задачам.
+const TURN_RECORDS: u32 = 64;
 
 struct Writer {
     /// Позиция в кольце.
@@ -113,8 +116,11 @@ static BOOT: AtomicU64 = AtomicU64::new(0);
 pub fn start(capacity: u64) {
     let mib = crate::apps::get()
         .and_then(|m| m.log_mib)
-        .unwrap_or(DEFAULT_MIB);
-    let size = (u64::from(mib) << 20)
+        .map_or_else(
+            || (crate::fs::mem_limit() >> 26).clamp(DEFAULT_MIB.0, DEFAULT_MIB.1),
+            u64::from,
+        );
+    let size = (mib << 20)
         .min(capacity / SHARE)
         .min(crate::fs::mem_limit() / SHARE);
     let slots = size / SIZE as u64;
@@ -208,6 +214,7 @@ pub async fn flush() {
     let w = &mut writer;
     let mut buf = alloc::vec![0u8; MAX_RECORD];
     let mut changed = false;
+    let mut moved = 0u32;
     let lost = serial::start().saturating_sub(w.pos);
     if lost > 0 && w.pos > 0 {
         log!(
@@ -242,6 +249,10 @@ pub async fn flush() {
         }
         w.pos = next;
         changed = true;
+        moved += 1;
+        if moved.is_multiple_of(TURN_RECORDS) {
+            crate::user::yield_now().await;
+        }
     }
     if changed {
         for (_, slot, head) in &w.heads {

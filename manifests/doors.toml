@@ -1,11 +1,11 @@
 # Манифест проверки входной точки без доменов (tools/test-doors.sh): у каждой
-# программы — свой порт, а процесс HTTP у них один.
+# программы — свой порт, а процесс HTTP у них один. У one куча ядра — по
+# умолчанию: её должно хватать на все запросы, которые к ней пускают.
 
 [program.one]
 command = ["/bin/bun", "/app/doors.js"]
 profile = "bun"
 port = 3000
-kernel_heap_kib = 32768
 
 [program.two]
 command = ["/bin/bun", "/app/doors.js"]

@@ -108,6 +108,9 @@ fn specs() -> &'static [ParamSpec] {
 /// проверяет теми же числами (`wsos_manifest::GATEWAY_RANGES`).
 pub fn set_defaults(g: &wsos_manifest::GatewayLimits) {
     let mut v = SPECS.to_vec();
+    let slots = config::gateway_slots() as u64;
+    let limit = &mut v[P::LimitMax as usize];
+    (limit.default, limit.max) = (slots, slots);
     for (p, value) in [
         (P::RatePerIp, g.rate_per_ip),
         (P::BurstPerIp, g.burst_per_ip),

@@ -255,7 +255,7 @@ fields! {
     "dhcp" bool() Bool(true), Advanced 0, "Ask DHCP for an IPv4 address";
     "ntp" list(Host, 0, 4, "up to 4 servers \"name\", \"address\" or with \":port\"") Unset, Advanced 0,
         "Time servers. Without the key: from DHCP, the cloud or pool.ntp.org; an empty list turns synchronization off", like "ntp1.example.com", "192.0.2.1:123";
-    "log_mib" int(0, 64) Unset, Advanced 0, "Size of the log on the volume, MiB; 0: do not keep it. At most 1/32 of the volume";
+    "log_mib" int(0, 64) Unset, Advanced 0, "Size of the log on the volume, MiB; 0: do not keep it. Without the key: 4 to 32 by the memory of the machine. At most 1/32 of the volume";
     "cache_mib" int(0, 4096) Unset, Advanced 0, "Response cache of the gateway, MiB; 0: off. Without the key the kernel decides";
     "audit" bool() Bool(false), Advanced 0, "Signed journal of boots, logins, commands and refusals. Needs the secret audit/key";
     "tpm" choice("required") Unset, Advanced 0,
@@ -264,8 +264,8 @@ fields! {
         "ACME server that issues certificates. Without the key: Let's Encrypt", like "https://acme-v02.api.letsencrypt.org/directory";
     "gateway_rate_per_ip" int(20, 1_000_000) Unset, Advanced 0, "Requests per second allowed from one address";
     "gateway_burst_per_ip" int(40, 2_000_000) Unset, Advanced 0, "Requests from one address allowed in a burst; not below gateway_rate_per_ip";
-    "gateway_conns_per_ip" int(1, 64) Unset, Advanced 0, "Connections allowed from one address";
-    "gateway_limit_max" int(4, 128) Unset, Expert 0, "Upper bound of simultaneous requests to one program";
+    "gateway_conns_per_ip" int(1, 4096) Unset, Advanced 0, "Connections allowed from one address. Without the key: 1/8 of all, 48 to 512";
+    "gateway_limit_max" int(4, 4096) Unset, Expert 0, "Upper bound of simultaneous requests to one program. Without the key: 32 per instance, at least 128";
     "gateway_queue_wait_ms" int(200, 10_000) Unset, Expert 0, "How long a request may wait in the gateway queue, ms";
     "gateway_deadline_ms" int(0, 600_000, "gateway_deadline_ms: 0 (off) or 100..600000") Unset, Advanced 0,
         "Time a program has to answer, ms, then 504; 0: an hour. Without the key: 30000, or a longer proxy_read_timeout";
@@ -305,7 +305,7 @@ fields! {
     "threads" int(1, 256) Int(256), Advanced 0, "Threads of one process";
     "fds" int(16, 4096) Int(1024), Advanced 0, "Open files and connections of one process. Without the key: 1024, for the TLS terminator 4096";
     "kernel_heap_kib" int(256, 1_048_576) Unset, Expert 0,
-        "Kernel memory for the process (socket buffers and the like), KiB. Without the key: up to 8192, for background programs and jobs 2048, for the TLS terminator a share of the machine";
+        "Kernel memory for the process (socket buffers and the like), KiB. Without the key: for a program with a port 1/16 of the kernel heap of the machine and at least 8192 if there is room, for background programs and jobs 2048, for a job with `before` 8192, for the TLS terminator a share of the machine";
     "outbound_kib_s" int(16, 16_777_216) Unset, Advanced 0, "Outgoing traffic to other servers, KiB/s; above it the program waits. Without the key: no limit";
     "outbound_conns" int(1, 16_777_216) Unset, Advanced 0, "Simultaneous outgoing connections. Without the key: no limit";
     "outbound_conns_min" int(1, 16_777_216) Unset, Advanced 0, "New outgoing connections per minute. Without the key: no limit";

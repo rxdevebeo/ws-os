@@ -8,7 +8,9 @@
 #   3. адрес приложения: пауза, разрешение с консоли, подпись; квота новых
 #      переживает удаление, обрыв питания и смену выпуска;
 #   4. имя, которое стало указывать на частный адрес, не открывается;
-#   5. запрет с консоли удаляет адрес, хост нельзя добавить снова.
+#   5. запрет с консоли удаляет адрес, хост нельзя добавить снова;
+#   6. у двух приложений по 32 запроса в работе сразу: шлюзу хватает кучи ядра
+#      на все, а имя получателя он спрашивает у DNS один раз на TTL ответа.
 # Свой DNS на порту 53 и «адрес в интернете» — в отдельном пространстве имён.
 #
 #   BURST=N  алертов во всплеске (50000; без KVM — 3000: около 70 в секунду)
@@ -22,8 +24,12 @@ MOCK_PORT=18591      # как в manifests/out.toml
 PUBLIC=203.0.113.50  # получатель веб-хуков
 HOOK=hook.example.test
 MOVED=moved.example.test
+SLOW=slow.example.test
+today=$(date -u +%F)
 fail() {
     echo "FAIL out: $*, каталог: $work" >&2
+    # Суточные квоты обнуляются в полночь UTC: прогон через неё не удастся.
+    [[ $(date -u +%F) == "$today" ]] || echo "     за время теста сменились сутки UTC: повторите" >&2
     exit 1
 }
 if [[ ${1:-} != inside ]]; then
@@ -59,7 +65,17 @@ if [[ ${1:-} != inside ]]; then
     cat >"$rootfs/app/out.toml" <<EOF
 [app.app]
 listen = 7001
-channels = ["alerts", "mail", "hooks"]
+channels = ["alerts", "mail", "hooks", "slow"]
+
+[app.other]
+listen = 7002
+channels = ["slow"]
+
+[channel.slow]
+to = "https://$SLOW/slow"
+wait = "120s"
+overflow = "refuse"
+per_day = 1000
 
 [channel.alerts]
 to = "secret:alerts_url"
@@ -115,8 +131,9 @@ ip link set lo up
 ip addr add "$PUBLIC/32" dev lo
 echo "nameserver 127.0.0.1" >"$work/resolv.conf"
 mount --bind "$work/resolv.conf" /etc/resolv.conf
-printf '%s %s\n' "$HOOK" "$PUBLIC" "$MOVED" "$PUBLIC" >"$work/names"
-# Имена читаются заново при каждом вопросе.
+names() { printf '%s %s %s\n' "$HOOK" "$PUBLIC" 1 "$MOVED" "$1" 1 "$SLOW" "$PUBLIC" 300 >"$work/names"; } # имя, адрес, TTL
+names "$PUBLIC"
+# Имена читаются заново при каждом вопросе, вопросы — в asked.
 python3 -I - "$work/names" <<'PY' &
 import socket, struct, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -127,10 +144,13 @@ while True:
     while q[at]:
         labels.append(q[at + 1 : at + 1 + q[at]].decode())
         at += 1 + q[at]
-    names = dict(line.split() for line in open(sys.argv[1]))
-    ip = names.get(".".join(labels).lower())
+    names = {name: rest for name, *rest in map(str.split, open(sys.argv[1]))}
+    name = ".".join(labels).lower()
+    ip, ttl = names.get(name, (None, 0))
+    with open(sys.argv[1] + ".asked", "a") as f:
+        f.write(name + "\n")
     kind = struct.unpack(">H", q[at + 1 : at + 3])[0]
-    rr = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 1, 4) + socket.inet_aton(ip) if ip and kind == 1 else b""
+    rr = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, int(ttl), 4) + socket.inet_aton(ip) if ip and kind == 1 else b""
     s.sendto(q[:2] + struct.pack(">HHHHH", 0x8180 if ip else 0x8183, 1, bool(rr), 0, 0) + q[12 : at + 5] + rr, peer)
 PY
 net=$!
@@ -278,7 +298,7 @@ echo "ok   адрес: пауза, разрешение владельца, по
 console out approve hooks "$moved" >/dev/null || fail "второй адрес не разрешён"
 [[ $(ask "/hooks/$moved" -d one) == *202 ]] || fail "веб-хук не принят"
 wait_for 30 came '"/in2"' || fail "веб-хук на второй адрес не дошёл"
-printf '%s %s\n' "$HOOK" "$PUBLIC" "$MOVED" 10.0.2.2 >"$work/names"
+names 10.0.2.2
 sleep 3
 [[ $(ask "/hooks/$moved" -d two) == *202 ]] || fail "веб-хук не принят"
 wait_for 30 in_log "$MOVED: points to 10.0.2.2, not to the internet" || fail "частный адрес: $(grep -a wsos-out "$log" | tail -3)"
@@ -293,6 +313,19 @@ console out deny hooks "$id" | grep -q "$HOOK is denied" || fail "адрес н�
 console out deny hooks t0 >/dev/null 2>&1 && fail "запрещён несуществующий адрес"
 wait_for 10 shows "denied: $HOOK" || fail "запрета нет в команде out"
 echo "ok   запрет с консоли: адрес удалён, хост не добавить"
+
+# 6. Два приложения по 32 запроса.
+curl -sf --max-time 30 "$app/many?to=http://127.0.0.1:7001/slow&n=32" >/dev/null || fail "app не ответила"
+curl -sf --max-time 30 "$other/many?to=http://127.0.0.1:7002/slow&n=32" >/dev/null || fail "other не ответила"
+answered() { { curl -s --max-time 10 "$app/many"; curl -s --max-time 10 "$other/many"; } >"$work/slow"; (($(wc -l <"$work/slow") == 64)); }
+wait_for 150 answered || true
+codes=$(cut -c1-3 "$work/slow" | sort | uniq -c | tr -s ' \n' ' ')
+peak=$(sed -nE 's/.*"peak": ([0-9]+).*/\1/p' "$work/slow" | sort -n | tail -1)
+[[ $codes == " 64 201 " ]] || fail "64 запроса двух приложений:$codes, сразу ${peak:-0}, $(grep -a 'used up' "$log" | tail -3)"
+((peak == 64)) || fail "сразу шло $peak запросов из 64"
+asked=$(grep -cx "$SLOW" "$work/names.asked")
+((asked <= 3)) || fail "вопросов DNS об одном имени: $asked"
+echo "ok   два приложения по 32 запроса сразу, вопросов DNS: $asked"
 
 grep -aqF -f "$work/config/program/out/mail_key" "$work"/*.log && fail "ключ в логе"
 grep -a 'out: exited with code' "$work"/*.log && fail "шлюз падал"

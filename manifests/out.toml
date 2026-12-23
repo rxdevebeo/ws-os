@@ -14,11 +14,12 @@ outbound = ["127.0.0.1:7001"]
 command = ["/bin/bun", "/app/out-app.js"]
 profile = "bun"
 port = 3100
+outbound = ["127.0.0.1:7002"]
 
 [program.out]
 command = ["/bin/wsos-out", "/app/out.toml"]
 profile = "bun"
-listen = ["7001"]
+listen = ["7001", "7002"]
 notify = true
 memory_mib = 64
 secrets = ["alerts_url", "mail_key", "hook_key", "ca"]

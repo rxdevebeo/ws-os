@@ -15,7 +15,7 @@ pub mod itimer;
 
 pub mod socket {
     pub const EPHEMERAL_START: u16 = 49152;
-    pub const PIPE_HEAP: u64 = 96 * 1024;
+    pub const CONN_HEAP: u64 = 32 * 1024;
 }
 
 pub mod poll {

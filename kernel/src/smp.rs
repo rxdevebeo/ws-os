@@ -743,10 +743,18 @@ pub fn start() {
                 far.len()
             );
         }
-        ids.into_iter()
-            .filter(|&id| id != me)
-            .take(prepared)
-            .collect()
+        let mut others: alloc::vec::Vec<u32> = ids.into_iter().filter(|&id| id != me).collect();
+        if others.len() > prepared {
+            log!(
+                "smp",
+                "WARNING: {} CPUs of {} are not used: at most {} can run",
+                others.len() - prepared,
+                1 + others.len(),
+                1 + prepared
+            );
+            others.truncate(prepared);
+        }
+        others
     });
     if let Some(t) = &targets {
         log!("smp", "starting {} CPUs listed in ACPI MADT", t.len());
