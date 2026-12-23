@@ -24,18 +24,18 @@
 //!   `fs`, `net`, `os`; `child_process`, `io_uring`, `fs.watch` — тихий
 //!   `ENOSYS` ([`NODE_QUIET`]);
 //! - `php` — PHP 8.4 (musl): трасса `tools/php-trace.sh` ([`PHP`]), запуск
-//!   программ и `memfd_create` — тихий `ENOSYS` ([`PHP_QUIET`]);
+//!   программ — тихий `EACCES`, `memfd_create` — `ENOSYS` ([`PHP_QUIET`]);
 //! - `go` — статические программы на Go (без cgo): трасса `nats-server`,
 //!   `caddy`, `litestream` плюс вызовы рантайма и стандартной библиотеки
 //!   ([`GO`]); `statfs`/`fstatfs` — у него и у `native`. `os/exec` — тихий
-//!   `ENOSYS` ([`GO_QUIET`]);
+//!   `EACCES` ([`GO_QUIET`]);
 //! - `native` — статические программы musl на Rust, C, C++, Zig, Nim, Java
 //!   (GraalVM native-image), C# (NativeAOT): трассы `tools/native-trace.sh`
 //!   и `tools/aot-trace.sh` ([`NATIVE`]); как и `go`, без
-//!   исполняемой памяти. Запуск программ — тихий `ENOSYS` ([`NATIVE_QUIET`]);
+//!   исполняемой памяти. Запуск программ — тихий `EACCES` ([`NATIVE_QUIET`]);
 //! - `frankenphp` — Caddy и PHP с потоками ([`FRANKENPHP`]): вызовы `go` и `php` и таймеры с сигналом потоку;
 //! - `ruby` — Ruby 3.4 (musl), Rails на Puma одним процессом ([`RUBY`]): трасса `tools/ruby-trace.sh`, исполняемая память для YJIT;
-//!   запуск программ — тихий `ENOSYS` ([`RUBY_QUIET`]);
+//!   запуск программ — тихий `EACCES` ([`RUBY_QUIET`]);
 //! - `ssh` — процесс SSH консоли ядра; из манифеста не выбирается;
 //! - `unrestricted` — без фильтра: сборки тестов (`tools/build.sh` без
 //!   MANIFEST), где запускаются программы проверки слоя Linux.
@@ -2328,7 +2328,7 @@ pub struct Profile {
     /// загрузчику хватает, а новый код в памяти или в `/data` не запустить.
     /// Имеет смысл при `exec = false`.
     pub exec_files: bool,
-    /// Вне профиля, но `ENOSYS` без лога и без завершения ([`PYTHON_QUIET`]).
+    /// Вне профиля, но отказ без лога и без завершения ([`PYTHON_QUIET`]).
     quiet: [u64; 8],
 }
 
@@ -2521,7 +2521,8 @@ impl Profile {
         Verdict::Allow
     }
 
-    /// Отвечает ли профиль на вызов вне себя тихим `ENOSYS` ([`Verdict::Quiet`]).
+    /// Отвечает ли профиль на вызов вне себя тихим отказом ([`Verdict::Quiet`]):
+    /// `EACCES` на новый процесс, на прочее `ENOSYS`.
     pub fn is_quiet(&self, nr: u64) -> bool {
         nr < 512 && self.quiet[(nr / 64) as usize] & (1 << (nr % 64)) != 0
     }

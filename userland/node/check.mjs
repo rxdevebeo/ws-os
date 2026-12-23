@@ -41,7 +41,7 @@ if (!isMainThread) {
       console.log(`ok ${name}: ${(await f()) ?? "ok"}`);
     } catch (e) {
       bad++;
-      console.log(`FAIL ${name}: ${e?.stack?.split("\n").slice(0, 3).join(" | ") ?? e}`);
+      console.log(`FAIL ${name}: ${e?.stack?.split("\n").slice(0, 3).join(" | ") ?? e}${e?.cause ? ` | cause: ${e.cause.code ?? ""} ${e.cause.message ?? e.cause}` : ""}`);
     }
   };
 
@@ -248,10 +248,10 @@ if (!isMainThread) {
   });
   // Процессов слой Linux не создаёт: ошибка, а не падение.
   await check("no-processes", async () => {
-    // ENOSYS Node бросает из самого вызова, а не отдаёт обработчику.
-    const error = await new Promise((ok) => child.execFile("/bin/node", ["-v"], ok)).catch((e) => e);
+    // Обработчику, а не исключением из самого вызова: его программы не ждут.
+    const error = await new Promise((ok) => child.execFile("/bin/node", ["-v"], ok));
     if (process.env.CHECK_HOST) return "skipped on the host";
-    assert.ok(error, "child_process worked");
+    assert.equal(error?.code, "EACCES");
     return error.code;
   });
   await check("gc", () => {

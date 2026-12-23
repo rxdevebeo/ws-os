@@ -46,7 +46,8 @@ if ENV["CHECK_PORT"]
     [-> { Process.spawn("/usr/bin/ruby") }, -> { fork {} }].all? do |start|
       start.call
       false
-    rescue Errno::ENOSYS, NotImplementedError
+    # spawn спотыкается раньше, на getresuid.
+    rescue Errno::EACCES, Errno::ENOSYS, NotImplementedError
       true
     end
   end

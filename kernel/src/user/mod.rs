@@ -1953,10 +1953,10 @@ async fn run_thread(mut t: Thread) {
                     });
                 let verdict = profile.check(nr, [t.ctx.gprs.rdi, t.ctx.gprs.rsi]);
                 // Тихий отказ: программа обходится без вызова (попытка
-                // запустить программу, io_uring) — ENOSYS без лога.
+                // запустить программу, io_uring) — отказ без лога.
                 if !dropped && verdict == wsos_manifest::profile::Verdict::Quiet {
                     metrics::USER_SYSCALL_QUIET.inc();
-                    t.ctx.gprs.rax = (-syscall::ENOSYS) as u64;
+                    t.ctx.gprs.rax = syscall::refusal(nr) as u64;
                     continue;
                 }
                 if dropped || verdict == wsos_manifest::profile::Verdict::Deny {
@@ -1971,7 +1971,7 @@ async fn run_thread(mut t: Thread) {
                         proc.exit_group(128 + 31);
                         break;
                     }
-                    t.ctx.gprs.rax = (-syscall::ENOSYS) as u64;
+                    t.ctx.gprs.rax = syscall::refusal(nr) as u64;
                     continue;
                 }
                 let sig = t.sig.clone();

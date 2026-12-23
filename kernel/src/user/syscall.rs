@@ -1726,7 +1726,11 @@ const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 
 /// clone(flags, newsp, parent_tid, child_tid, tls) — только потоки.
 fn clone(t: &mut Thread, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
-    new_thread(t, flags, stack, parent_tid, child_tid, tls)
+    match new_thread(t, flags, stack, parent_tid, child_tid, tls) {
+        // `clone3` остаётся с ENOSYS: по нему glibc переходит на `clone`.
+        ret if ret == -ENOSYS => -EACCES,
+        ret => ret,
+    }
 }
 
 /// clone3(struct clone_args *, size): flags, pidfd, child_tid, parent_tid,
@@ -1746,6 +1750,18 @@ fn clone3(t: &mut Thread, args: u64, size: u64) -> i64 {
         return -EINVAL;
     };
     new_thread(t, flags, top, parent_tid, child_tid, tls)
+}
+
+/// Ответ на вызов вне профиля. Новый процесс — запрет, а не «вызова нет»:
+/// Node (libuv) отдаёт EACCES обработчику ошибки, а ENOSYS бросает из самого
+/// вызова, и программа, которая только искала `git`, останавливалась на полпути.
+pub fn refusal(nr: u64) -> i64 {
+    const NEW_PROCESS: [u64; 4] = [57, 58, 59, 322]; // fork, vfork, execve, execveat
+    if NEW_PROCESS.contains(&nr) {
+        -EACCES
+    } else {
+        -ENOSYS
+    }
 }
 
 /// Вызов заводит поток.
