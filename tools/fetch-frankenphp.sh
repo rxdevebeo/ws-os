@@ -4,7 +4,7 @@
 # Обновление версии — отдельный коммит: версия и сумма здесь, трасса
 # (tools/frankenphp-trace.sh) и tools/test-frankenphp.sh.
 set -euo pipefail
-VERSION=1.14.2 SHA=377e5cd03c8c002b6ed2c0ebf4c412dba1ce2058276ab75b69052074b03ebd58
+VERSION=1.14.1 SHA=9638b3e3c0378c200df266d8135b07d117194d25e2529cb47c6747a39a048806
 [[ ${1:-} != --print-pins ]] || { echo "frankenphp $VERSION $SHA"; exit 0; }
 dl=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/dl-frankenphp
 bin=$dl/frankenphp-$VERSION
