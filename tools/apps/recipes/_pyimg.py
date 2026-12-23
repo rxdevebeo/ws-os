@@ -48,8 +48,9 @@ class ImageApp(PyApp):
     def finish(self, b):
         super_serve = PyApp.finish.__globals__["SERVE"]
         (b.out / "serve.py").write_text(super_serve)
-        python = f"{self.app}/_py/bin/python{self.python}" if self.python else "/usr/local/bin/python3"
-        self.inside(b, f"cd $O; find lib -name tests -type d -prune -exec rm -rf {{}} + ; find . -name '*.pyi' -delete; find . -name __pycache__ -type d -prune -exec rm -rf {{}} + ; " + (f"PYTHONHOME=$O/_py LD_LIBRARY_PATH=$O/_lib " if self.python else "") + f"{python} -m compileall -q -j 4 --invalidation-mode unchecked-hash . >/dev/null || true")
+        python = f"$O/_py/bin/python{self.python}" if self.python else "/usr/local/bin/python3"
+        self.inside(b, f"cd $O; find lib -name tests -type d -prune -exec rm -rf {{}} + ; find . -name '*.pyi' -delete; find . -name __pycache__ -type d -prune -exec rm -rf {{}} + ; " + (f"PYTHONHOME=$O/_py LD_LIBRARY_PATH=$O/_lib " if self.python else "") + f"{python} -m compileall -q -j 4 --invalidation-mode unchecked-hash . >/dev/null || true; "
+                       "[ \"$(find . -name '*.pyc' | wc -l)\" -gt 100 ] || { echo нет байт-кода; exit 1; }")
 
     def env(self, v):
         e = super().env(v) | {"LD_LIBRARY_PATH": f"{self.app}/_lib"}
