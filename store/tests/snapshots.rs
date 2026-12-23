@@ -8,8 +8,8 @@ mod model;
 use model::{Content, GUARDS, Mem, Rng, check, check_view, guard, mount, page, step};
 use std::collections::BTreeMap;
 use wsos_store::{
-    BLOCK, Block, Disk, Error, Kind, MAX_SNAPSHOTS, MIN_BLOCKS, Need, Place, Probe, Progress, ROOT,
-    Store, Walk,
+    BLOCK, Block, Disk, Error, Kind, MAX_SNAPSHOTS, MIN_BLOCKS, Need, Place, Plan, Probe, Progress,
+    ROOT, Store, Walk,
 };
 
 /// Доводит до контрольной точки и фиксирует снимок.
@@ -565,7 +565,7 @@ impl Pair {
     /// Фиксация; `true` — все, кто начал, в строю.
     fn commit(&mut self, s: &mut Store, from: usize, checkpoint: bool) {
         let before = self.live;
-        let mut plan = s.prepare(&mut self.disks[from], checkpoint).unwrap();
+        let mut plan: Plan = s.prepare(&mut self.disks[from], checkpoint).unwrap();
         for i in self.targets() {
             let d = &mut self.disks[i];
             let mut w = plan.writes.iter();
@@ -667,7 +667,7 @@ fn catch_up(
     loop {
         // Пара ещё не собрана: отметка снимается раньше, чем вторая
         // половина станет пригодной.
-        let plan = s.prepare(&mut pair.disks[from], !s.settled()).unwrap();
+        let plan: Plan = s.prepare(&mut pair.disks[from], !s.settled()).unwrap();
         for d in &mut pair.disks {
             for (b, buf) in &plan.writes {
                 d.write(*b, buf).unwrap();

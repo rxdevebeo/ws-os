@@ -10,11 +10,75 @@ use alloc::vec::Vec;
 
 const SPAN: u32 = 128;
 
+/// Группы по номеру. Одна — у файла до [`SPAN`] страниц, а таких в фиксации
+/// бывают десятки тысяч: узел дерева на 11 групп ей не нужен.
+#[derive(Clone, Default)]
+enum Few<V> {
+    #[default]
+    None,
+    One(u32, V),
+    Many(BTreeMap<u32, V>),
+}
+
+impl<V: Default> Few<V> {
+    fn get(&self, k: u32) -> Option<&V> {
+        match self {
+            Few::None => None,
+            Few::One(i, v) => (*i == k).then_some(v),
+            Few::Many(m) => m.get(&k),
+        }
+    }
+
+    fn get_mut(&mut self, k: u32) -> Option<&mut V> {
+        match self {
+            Few::None => None,
+            Few::One(i, v) => (*i == k).then_some(v),
+            Few::Many(m) => m.get_mut(&k),
+        }
+    }
+
+    /// Группа `k`; нет — пустая новая.
+    fn entry(&mut self, k: u32) -> &mut V {
+        *self = match core::mem::take(self) {
+            Few::None => Few::One(k, V::default()),
+            Few::One(i, v) if i != k => Few::Many(BTreeMap::from([(i, v)])),
+            same => same,
+        };
+        match self {
+            Few::One(_, v) => v,
+            Few::Many(m) => m.entry(k).or_default(),
+            Few::None => unreachable!(),
+        }
+    }
+
+    /// Группы с номера `from`, по возрастанию.
+    fn from(&self, from: u32) -> impl DoubleEndedIterator<Item = (u32, &V)> {
+        let one = match self {
+            Few::One(i, v) if *i >= from => Some((*i, v)),
+            _ => None,
+        };
+        let many = match self {
+            Few::Many(m) => Some(m.range(from..).map(|(&i, v)| (i, v))),
+            _ => None,
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
+    /// Убирает группы с номера `from`.
+    fn cut(&mut self, from: u32) {
+        match self {
+            Few::One(i, _) if *i >= from => *self = Few::None,
+            Few::Many(m) => _ = m.split_off(&from),
+            _ => {}
+        }
+    }
+}
+
 /// Страницы и указатели на их блоки, по возрастанию номера.
 #[derive(Clone, Default)]
 pub(crate) struct Pages {
     /// Пустых групп нет; внутри — по возрастанию.
-    groups: BTreeMap<u32, Vec<(u32, Ptr)>>,
+    groups: Few<Vec<(u32, Ptr)>>,
     len: usize,
 }
 
@@ -24,13 +88,17 @@ impl Pages {
     }
 
     pub fn get(&self, page: &u32) -> Option<&Ptr> {
-        let g = self.groups.get(&(page / SPAN))?;
+        let g = self.groups.get(page / SPAN)?;
         let i = g.binary_search_by_key(page, |e| e.0).ok()?;
         Some(&g[i].1)
     }
 
     pub fn insert(&mut self, page: u32, p: Ptr) -> Option<Ptr> {
-        let g = self.groups.entry(page / SPAN).or_default();
+        let g = self.groups.entry(page / SPAN);
+        if g.capacity() == 0 {
+            // Файл в одну страницу — самый частый; дальше растёт вдвое.
+            g.reserve_exact(1);
+        }
         match g.binary_search_by_key(&page, |e| e.0) {
             Ok(i) => Some(core::mem::replace(&mut g[i].1, p)),
             Err(i) => {
@@ -48,12 +116,12 @@ impl Pages {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u32, Ptr)> {
-        self.groups.values().flatten().copied()
+        self.groups.from(0).flat_map(|(_, g)| g).copied()
     }
 
     /// Страницы начиная с `from`.
     pub fn since(&self, from: u32) -> impl Iterator<Item = (u32, Ptr)> {
-        let groups = self.groups.range(from / SPAN..);
+        let groups = self.groups.from(from / SPAN);
         let all = groups.flat_map(|(_, g)| g).copied();
         all.skip_while(move |e| e.0 < from)
     }
@@ -67,19 +135,19 @@ impl Pages {
     }
 
     pub fn last(&self) -> Option<u32> {
-        Some(self.groups.last_key_value()?.1.last()?.0)
+        Some(self.groups.from(0).next_back()?.1.last()?.0)
     }
 
     /// Убирает страницы начиная с `from`.
     pub fn cut(&mut self, from: u32) {
-        self.groups.split_off(&from.div_ceil(SPAN));
-        if let Some(g) = self.groups.get_mut(&(from / SPAN)) {
+        self.groups.cut(from.div_ceil(SPAN));
+        if let Some(g) = self.groups.get_mut(from / SPAN) {
             g.truncate(g.partition_point(|e| e.0 < from));
             if g.is_empty() {
-                self.groups.remove(&(from / SPAN));
+                self.groups.cut(from / SPAN);
             }
         }
-        self.len = self.groups.values().map(Vec::len).sum();
+        self.len = self.groups.from(0).map(|(_, g)| g.len()).sum();
     }
 
     pub fn clear(&mut self) {
@@ -89,19 +157,19 @@ impl Pages {
 
 /// Множество номеров страниц.
 #[derive(Default)]
-pub(crate) struct Marks(BTreeMap<u32, u128>);
+pub(crate) struct Marks(Few<u128>);
 
 impl Marks {
     pub fn len(&self) -> usize {
-        self.0.values().map(|w| w.count_ones() as usize).sum()
+        self.0.from(0).map(|(_, w)| w.count_ones() as usize).sum()
     }
 
     pub fn insert(&mut self, page: u32) {
-        *self.0.entry(page / SPAN).or_default() |= 1 << (page % SPAN);
+        *self.0.entry(page / SPAN) |= 1 << (page % SPAN);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = u32> {
-        self.0.iter().flat_map(|(&g, &w)| {
+        self.0.from(0).flat_map(|(g, &w)| {
             let mut left = w;
             core::iter::from_fn(move || {
                 let bit = (left != 0).then(|| left.trailing_zeros())?;
@@ -113,8 +181,8 @@ impl Marks {
 
     /// Убирает номера начиная с `from`.
     pub fn cut(&mut self, from: u32) {
-        self.0.split_off(&from.div_ceil(SPAN));
-        if let Some(w) = self.0.get_mut(&(from / SPAN)) {
+        self.0.cut(from.div_ceil(SPAN));
+        if let Some(w) = self.0.get_mut(from / SPAN) {
             *w &= (1 << (from % SPAN)) - 1;
         }
     }

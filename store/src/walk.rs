@@ -31,8 +31,10 @@ pub enum Progress {
     Done,
 }
 
-/// Узлов, которые шаг просит прочитать вперёд.
-const AHEAD: usize = 16;
+/// Узлов, которые шаг просит прочитать вперёд: соседей и корней следующих
+/// файлов. Мелкие файлы — по узлу на файл, и по одному ожиданию диска на
+/// каждый обход десятков тысяч имён шёл бы минутами.
+const AHEAD: usize = 128;
 
 /// Открытый снимок: таблица файлов и имена в памяти. Страницы файлов —
 /// [`Store::locate_view`], пока снимок не удалён.
@@ -157,6 +159,9 @@ struct Cursor {
     level: u8,
     /// Узел своего дерева, без которого дальше не пойти.
     want: Option<Ptr>,
+    /// Узел чужого дерева, без которого шаг не ответит. Прочее из списка
+    /// читается вперёд: не прочлось — ещё спросят.
+    need: Option<Ptr>,
     /// Непрочитанных узлов: что под ними, неизвестно.
     lost: u64,
     /// Сколько ещё может встретиться блоков и узлов; чтение — за восемь.
@@ -170,6 +175,7 @@ impl Cursor {
             page: 0,
             level: MAX_HEIGHT,
             want: None,
+            need: None,
             lost: 0,
             left: 8 * blocks,
         }
@@ -185,7 +191,7 @@ impl Cursor {
         if self.want == Some(place.ptr) {
             self.lost += 1;
             self.jump(u64::from(place.at.page) + span);
-        } else if self.want.is_none() {
+        } else if self.need == Some(place.ptr) {
             return Err(Error::Corrupt("tree node"));
         }
         Ok(())
@@ -204,6 +210,37 @@ fn root([table, names]: [&Table; 2], n: u64) -> Option<(u32, (Ptr, u8))> {
             Some((id, r.map_or((Ptr::HOLE, 0), |r| (r.root, r.height))))
         }
     }
+}
+
+/// Добавляет к чтению корни файлов после `n`: они понадобятся следом.
+fn next_roots(
+    nodes: &Nodes,
+    own: [&Table; 2],
+    other: Option<[&Table; 2]>,
+    floor: u64,
+    n: u64,
+    out: &mut Vec<Place>,
+) -> Result<(), Error> {
+    let most = AHEAD.min(nodes.limit / 4);
+    for n in n + 1..n + 1 + 16 * AHEAD as u64 {
+        let Some((file, mine)) = root(own, n) else {
+            break;
+        };
+        let there = other.and_then(|o| root(o, n)).map_or((Ptr::HOLE, 0), |r| r.1);
+        if out.len() + 1 >= most {
+            break;
+        }
+        if mine.0.is_hole() || mine.0.birth <= floor || mine == there {
+            continue;
+        }
+        for (p, h) in [mine, there] {
+            let good = !p.is_hole() && (1..=MAX_HEIGHT).contains(&h) && p.block < nodes.blocks;
+            if good && !nodes.has(&p) {
+                push(out, Place::new(file, 0, h, p))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Шаг обхода деревьев `own`: блоки новее `floor`, которых нет на том же
@@ -256,9 +293,10 @@ fn step(
                 Ok(same) => same,
                 Err(_) if !out.is_empty() => break 'next,
                 Err(place) => {
-                    c.want = None;
+                    (c.want, c.need) = (None, Some(place.ptr));
                     spend(&mut c.left, 8)?;
                     push(&mut out, place)?;
+                    next_roots(nodes, own, other, floor, c.file, &mut out)?;
                     return Ok(Progress::Read(out));
                 }
             };
@@ -273,7 +311,7 @@ fn step(
                 if !out.is_empty() {
                     break 'next;
                 }
-                c.want = Some(p);
+                (c.want, c.need) = (Some(p), None);
                 spend(&mut c.left, 8)?;
                 push(&mut out, Place::new(file, start as u32, h, p))?;
                 // Соседи понадобятся следом.
@@ -286,6 +324,7 @@ fn step(
                         push(&mut out, Place::new(file, at as u32, h, *q))?;
                     }
                 }
+                next_roots(nodes, own, other, floor, c.file, &mut out)?;
                 return Ok(Progress::Read(out));
             };
             if h > 1 {

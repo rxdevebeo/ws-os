@@ -17,14 +17,15 @@ use super::{
 };
 use crate::fs::{self, MemFile};
 use crate::sync::IrqMutex;
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
-use wsos_store::{BLOCK, Error, MAX_PATH, MAX_SNAPSHOTS, valid_path};
+use wsos_store::{BLOCK, Block, Error, MAX_PATH, MAX_SNAPSHOTS, valid_path};
 use wsos_tar as tar;
 use wsos_tmpfs::Kind as TreeKind;
 
@@ -189,6 +190,11 @@ pub async fn snapshots() -> Result<String, String> {
 struct Source {
     contents: Arc<Contents>,
     _reading: Reading,
+    /// Файлы в том порядке, в каком их попросят ([`Source::expect`]), и
+    /// первый, до которого пачки ещё не дошли.
+    order: Vec<u32>,
+    next: usize,
+    ahead: BTreeMap<u32, Vec<Option<Box<Block>>>>,
 }
 
 impl Source {
@@ -198,15 +204,53 @@ impl Source {
             Ok(Reply::Opened(contents)) => Ok(Self {
                 contents,
                 _reading: reading,
+                order: Vec::new(),
+                next: 0,
+                ahead: BTreeMap::new(),
             }),
             Ok(_) => Err(String::from("unexpected reply")),
             Err(e) => Err(explain(e)),
         }
     }
 
+    /// Скоро попросят все файлы с этими именами, по порядку: мелкие читать
+    /// пачками, а не ждать диск на каждом.
+    fn expect(&mut self, wanted: impl Fn(&str) -> bool) {
+        let mut seen = BTreeSet::new();
+        let names = self.contents.names().iter();
+        let files = names.filter(|n| n.kind == Entry::File && wanted(&n.path));
+        self.order = files.map(|n| n.id).filter(|&id| seen.insert(id)).collect();
+        self.next = 0;
+    }
+
+    /// Файл `id`, если он дошёл в пачке; за следующей пачкой идёт сам.
+    async fn early(&mut self, id: u32) -> Option<Vec<Option<Box<Block>>>> {
+        if !self.ahead.contains_key(&id) {
+            let rest = &self.order[self.next..];
+            let at = rest.iter().position(|&o| o == id)?;
+            let len = |id| self.contents.len(id);
+            let (seen, ids) = super::upkeep::together(rest[at..].iter().copied(), len);
+            self.next += at + seen;
+            let view = self.contents.clone();
+            self.ahead = match ask(Request::Files { view, ids }).await {
+                Ok(Reply::Files(files)) => files,
+                // Причину назовёт чтение по одному.
+                _ => BTreeMap::new(),
+            };
+        }
+        self.ahead.remove(&id)
+    }
+
     /// Содержимое файла по порядку, кусками не больше страницы.
-    async fn file(&self, id: u32, out: &mut impl Sink) -> Result<(), String> {
+    async fn file(&mut self, id: u32, out: &mut impl Sink) -> Result<(), String> {
         let mut left = self.contents.len(id);
+        for page in self.early(id).await.into_iter().flatten() {
+            let n = left.min(BLOCK as u64) as usize;
+            let data = page.as_deref().unwrap_or(&[0; BLOCK]);
+            let sent = out.send(&data[..n]).await;
+            sent.map_err(|()| "the receiver is gone")?;
+            left -= n as u64;
+        }
         let mut first = 0;
         while left > 0 {
             let request = Request::Pages {
@@ -250,7 +294,9 @@ pub async fn export(
             name
         }
     };
-    let source = Source::open(&name).await.map_err(before)?;
+    let mut source = Source::open(&name).await.map_err(before)?;
+    let contents = source.contents.clone();
+    source.expect(|path| system || !path.starts_with(KERNEL_DIR));
     let now = now_s();
     let mut head = Vec::new();
     let (mut files, mut bytes) = (0u64, 0u64);
@@ -258,7 +304,7 @@ pub async fn export(
     let mut written: BTreeMap<u32, &str> = BTreeMap::new();
     let mut skipped = 0;
     let gone = |()| (true, String::from("the receiver is gone"));
-    for n in source.contents.names() {
+    for n in contents.names() {
         // Копии ключа хранилища годятся только этой машине.
         let own = n.path.strip_prefix(KERNEL_DIR) == Some(crate::vaultkey::FILE);
         if own || n.path.starts_with(KERNEL_DIR) && !system {
@@ -426,7 +472,7 @@ pub async fn get(
 ) -> Result<(), (bool, String)> {
     let before = |e: String| (false, e);
     if let Some(snapshot) = snapshot {
-        let source = Source::open(snapshot).await.map_err(before)?;
+        let mut source = Source::open(snapshot).await.map_err(before)?;
         let path = relative(path).map_err(before)?;
         let found = source.contents.names().iter().find(|n| n.path == path);
         return match found {
@@ -717,13 +763,15 @@ fn same_damage(path: &str) -> Option<Arc<MemFile>> {
 }
 
 async fn from_snapshot(name: &str, area: Option<String>) -> Result<Staged, String> {
-    let source = Source::open(name).await?;
+    let mut source = Source::open(name).await?;
     let mut staged = Staged {
         area,
         ..Staged::default()
     };
+    let contents = source.contents.clone();
+    source.expect(|path| !path.starts_with(KERNEL_DIR) && staged.wants(path));
     let mut files: BTreeMap<u32, Arc<MemFile>> = BTreeMap::new();
-    for n in source.contents.names() {
+    for n in contents.names() {
         if n.path.starts_with(KERNEL_DIR) || !staged.wants(&n.path) {
             continue;
         }
@@ -889,7 +937,7 @@ async fn replace(staged: Staged, turn: Turn, what: &'static str) -> Result<Strin
         let _turn = turn;
         log!("volume", "{what}: stopping programs");
         crate::apps::stop_all().await;
-        let done = replace_stopped(staged, what, true).await;
+        let done = replace_stopped(staged, what, true, true).await;
         match &done {
             Ok(text) => {
                 log!("volume", "{}", text.trim_end());
@@ -915,7 +963,14 @@ async fn replace(staged: Staged, turn: Turn, what: &'static str) -> Result<Strin
     }
 }
 
-async fn replace_stopped(staged: Staged, what: &str, keep_old: bool) -> Result<String, String> {
+/// `last` — дальше только перезагрузка: прежние файлы вернёт она, и держать их
+/// в памяти на случай отказа незачем.
+async fn replace_stopped(
+    staged: Staged,
+    what: &str,
+    keep_old: bool,
+    last: bool,
+) -> Result<String, String> {
     let mut text = format!(
         "{what}: {} files, {} KiB, {} system files\n",
         staged.files,
@@ -935,8 +990,14 @@ async fn replace_stopped(staged: Staged, what: &str, keep_old: bool) -> Result<S
         .filter(|(path, _)| area.as_ref().is_none_or(|a| within(path, a)))
         .map(|(path, (mode, kind))| (format!("{MOUNT}/{path}"), mode, kind))
         .collect();
-    let old =
+    let mut old =
         swap(&nodes, area.as_deref()).map_err(|e| format!("cannot place the files (error {e})"))?;
+    // Фиксации сотни тысяч имён нужна вся куча, какая есть.
+    slices::free(nodes).await;
+    if last {
+        super::commit::last_chance();
+        slices::free(core::mem::take(&mut old)).await;
+    }
     let old_system = {
         let mut files = KERNEL_FILES.lock();
         let old = files.clone();
@@ -950,14 +1011,19 @@ async fn replace_stopped(staged: Staged, what: &str, keep_old: bool) -> Result<S
         }
         old
     };
-    let synced = sync().await;
+    let synced = match sync().await {
+        // Подмену уже отвергла фиксация, начатая раньше этой.
+        Ok(()) if super::commit::abandoned() => Err(-ENOMEM),
+        r => r,
+    };
     if synced.is_err() {
         *KERNEL_FILES.lock() = old_system;
-        let _ = swap(&old, area.as_deref());
+        if !last {
+            let _ = swap(&old, area.as_deref());
+        }
         let _ = sync().await;
     }
     slices::free(old).await;
-    slices::free(nodes).await;
     if let Err(e) = synced {
         return Err(if e == -28 {
             String::from("no free space on the volume")
@@ -1091,7 +1157,7 @@ pub(crate) async fn restore_stopped(
     };
     let mut staged = from_snapshot(name, None).await?;
     staged.system = sealed(system)?;
-    let mut text = replace_stopped(staged, "restore", room).await?;
+    let mut text = replace_stopped(staged, "restore", room, false).await?;
     if !room {
         text.push_str("no room for a snapshot of the replaced files: they are gone\n");
     }

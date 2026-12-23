@@ -209,6 +209,17 @@ impl CountingHeap {
         Some(p)
     }
 
+    /// Все свободные блоки классов — назад в кучу.
+    #[cold]
+    fn trim(&self) {
+        for c in 0..CLASSES {
+            while let Some(p) = self.pop(c) {
+                // SAFETY: блок выделен с раскладкой класса и снят со списка.
+                unsafe { self.heap.dealloc(p) };
+            }
+        }
+    }
+
     /// Куча отказала: свободные блоки классов — назад в кучу, от крупных к
     /// мелким, и попытка после каждого класса. Иначе ядро паниковало бы от
     /// нехватки памяти, держа её свободной в списках.
@@ -463,6 +474,24 @@ pub fn heap_allows(bytes: u64) -> bool {
         .ok()
         .filter(|&b| b <= 1 << 40)
         .map_or(u64::MAX, |b| wsos_heap::cost(b) as u64);
+    heap_has(bytes)
+}
+
+/// То же для множества мелких выделений на `bytes` вместе: как одно большое
+/// их округлять не нужно.
+pub fn heap_allows_many(bytes: u64) -> bool {
+    if refuse_for_test() {
+        return false;
+    }
+    // Свободные блоки классов тоже считаются занятыми: отказывать из-за них
+    // рано.
+    heap_has(bytes) || {
+        ALLOCATOR.trim();
+        heap_has(bytes)
+    }
+}
+
+fn heap_has(bytes: u64) -> bool {
     crate::metrics::HEAP_USED
         .get()
         .saturating_add(crate::metrics::HEAP_CACHED.get())

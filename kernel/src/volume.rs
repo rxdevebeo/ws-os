@@ -520,6 +520,11 @@ pub enum Request {
         first: u32,
         count: u32,
     },
+    /// Небольшие файлы снимка целиком, одной пачкой ([`upkeep::together`]).
+    Files {
+        view: Arc<Contents>,
+        ids: Vec<u32>,
+    },
     Snapshots,
 }
 
@@ -533,6 +538,9 @@ pub enum Reply {
     Opened(Arc<Contents>),
     /// `None` — нули.
     Pages(Vec<Option<Box<Block>>>),
+    /// Файл и его страницы. Чего здесь нет, читать через [`Request::Pages`]:
+    /// там видна причина.
+    Files(BTreeMap<u32, Vec<Option<Box<Block>>>>),
     Snapshots(Vec<SnapshotInfo>),
 }
 
@@ -859,13 +867,6 @@ fn nvme_given(candidates: &[blk::Found]) -> bool {
         .any(|f| matches!(f.disk, blk::Device::Nvme(_)))
 }
 
-/// Пачка чтения нескольких файлов: столько файлов, страниц во всех и страниц
-/// в одном. Страницы до разбора лежат в куче (2 МиБ), узлы — в кэше: их
-/// меньше, чем вмещает самый малый ([`State::leaves`]).
-const AHEAD_FILES: usize = 256;
-const AHEAD_PAGES: u64 = 512;
-const AHEAD_FILE: u64 = 128;
-
 /// Файлы тома — в дерево под `/data`. Возвращает число имён и объём файлов.
 fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
     const NO_MEMORY: &str = "out of memory for files";
@@ -895,23 +896,9 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
             continue;
         }
         if n >= asked {
-            let mut list: Vec<u32> = Vec::new();
-            let mut pages = 0;
-            asked = n;
-            for &(_, id, _) in &order[n..] {
-                let len = st.store.row(id).map_or(0, |r| r.len.div_ceil(BLOCK as u64));
-                // Большой файл читается сам, такими же пачками.
-                let own = if len <= AHEAD_FILE { len } else { 0 };
-                if list.len() >= AHEAD_FILES || pages + own > AHEAD_PAGES {
-                    break;
-                }
-                asked += 1;
-                pages += own;
-                // Второе имя того же файла стоит рядом с первым.
-                if own > 0 && list.last() != Some(&id) {
-                    list.push(id);
-                }
-            }
+            let next = order[n..].iter().map(|&(_, id, _)| id);
+            let (seen, list) = upkeep::together(next, |id| st.store.row(id).map_or(0, |r| r.len));
+            asked = n + seen;
             ahead = st.store.read_files(&mut st.disks, &list).into_iter().collect();
         }
         let m = MemFile::new(&[]).map_err(|_| NO_MEMORY)?;
@@ -1302,11 +1289,13 @@ fn reply(answer: Option<Arc<Answer>>, result: Result<Reply, Error>) {
     }
 }
 
-/// Один запрос или порция начатой работы; `false` — делать нечего.
+/// Один запрос или порции начатой работы, пока не прошло `share_us`; `false` —
+/// делать нечего.
 async fn upkeep_turn(
     st: &mut State,
     running: &mut Option<Running>,
     later: &mut VecDeque<(Request, Option<Arc<Answer>>)>,
+    share_us: u64,
 ) -> bool {
     let next = if running.is_none() && !later.is_empty() {
         later.pop_front()
@@ -1335,25 +1324,34 @@ async fn upkeep_turn(
                 reply(answer, Err(error));
             }
         }
-    } else if let Some((mut job, answer)) = running.take() {
-        match upkeep::step(st, &mut job).await {
-            Ok(None) => *running = Some((job, answer)),
-            Ok(Some(done)) => reply(answer, Ok(done)),
-            Err(error) => {
-                if matches!(job, upkeep::Job::Join { .. }) {
-                    log!("volume", "mirror synchronization stopped: {error:?}");
+    } else if running.is_some() {
+        let until = crate::time::uptime_us() + share_us;
+        while let Some((mut job, answer)) = running.take() {
+            match upkeep::step(st, &mut job).await {
+                Ok(None) => *running = Some((job, answer)),
+                Ok(Some(done)) => reply(answer, Ok(done)),
+                Err(error) => {
+                    if matches!(job, upkeep::Job::Join { .. }) {
+                        log!("volume", "mirror synchronization stopped: {error:?}");
+                    }
+                    reply(answer, Err(error));
                 }
-                reply(answer, Err(error));
+            }
+            // Порции не занимают процессор подряд.
+            crate::user::yield_now().await;
+            if crate::time::uptime_us() >= until {
+                break;
             }
         }
-        // Порции не занимают процессор подряд.
-        crate::user::yield_now().await;
     } else {
         return false;
     }
     commit::settle(st).await;
     true
 }
+
+/// Дольше фиксация обслуживания не ждёт: тома одного хватает на обоих.
+const SHARE_MOST_US: u64 = 10_000;
 
 /// Задача фиксаций: по запросу или раз в [`COMMIT_PERIOD_MS`].
 async fn committer(mut st: State) {
@@ -1376,6 +1374,7 @@ async fn committer(mut st: State) {
     let period_us = COMMIT_PERIOD_MS * 1000;
     let mut due = crate::time::uptime_us() + period_us;
     let mut tidied = due;
+    let mut share_us = 0;
     let mut running: Option<Running> = None;
     let mut later = VecDeque::new();
     loop {
@@ -1391,7 +1390,7 @@ async fn committer(mut st: State) {
             let left = due.saturating_sub(crate::time::uptime_us()).div_ceil(1000);
             embassy_futures::select::select(wanted, crate::timer::sleep_ms(left)).await;
         }
-        let worked = upkeep_turn(&mut st, &mut running, &mut later).await;
+        let worked = upkeep_turn(&mut st, &mut running, &mut later, share_us).await;
         // Обслуживание не должно фиксировать том на каждой порции.
         let wanted = {
             let c = CTL.lock();
@@ -1407,11 +1406,14 @@ async fn committer(mut st: State) {
             c.started
         };
         let started = crate::time::uptime_us();
+        // Под потоком фиксаций между двумя — одна доля работы: треть времени
+        // тома. По одной порции удаление снимка шло бы минутами.
         let (writes, flushes) = (
             crate::metrics::VOL_WRITES.get(),
             crate::metrics::VOL_FLUSHES.get(),
         );
         let result = commit::commit(&mut st).await;
+        share_us = ((crate::time::uptime_us() - started) / 2).min(SHARE_MOST_US);
         commit::settle(&mut st).await;
         let shares = core::mem::take(&mut st.shares);
         if result.is_err() {

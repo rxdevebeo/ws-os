@@ -6,7 +6,9 @@ use crate::store::{
     COPIES, JOURNAL, MAP, MAX_CHAIN, MAX_OVERLAY, Mirror, NAMES, Store, TABLE, map_block, parts,
 };
 use crate::tree::{Fold, MAX_HEIGHT, Nodes, Swap};
-use crate::{At, BLOCK, Block, Disk, Error, GROUP, Ptr, Row, pages, push, room};
+use crate::{
+    At, Block, Disk, Error, GROUP, NewBuf, Ptr, Row, new_buf, pages, push, room,
+};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -17,14 +19,14 @@ use alloc::vec::Vec;
 /// 4. сброс; затем [`Store::apply`].
 ///
 /// Ошибка на шагах 1–2 — [`Store::abort`], на 3–4 — [`Store::hold`].
-pub struct Plan {
-    pub writes: Vec<(u64, Box<Block>)>,
+pub struct Plan<B = Box<Block>> {
+    pub writes: Vec<(u64, B)>,
     pub superblock: Box<Block>,
     pub supers: [u64; 2],
     pub next: Pending,
 }
 
-impl Plan {
+impl<B> Plan<B> {
     /// Вторая половина зеркала отказала на шагах 1–2: суперблок, который
     /// запишет оставшаяся, сразу говорит, что она одна. Отказ на суперблоке —
     /// [`Store::set_alone`] и ещё одна фиксация до ответа.
@@ -79,13 +81,24 @@ impl Pending {
 }
 
 /// Что копит план.
-#[derive(Default)]
-struct Draft {
-    writes: Vec<(u64, Box<Block>)>,
+struct Draft<B> {
+    writes: Vec<(u64, B)>,
     taken: Vec<u64>,
     released: Vec<(u64, u64)>,
     orphans: Vec<Orphan>,
     swaps: Vec<Swap>,
+}
+
+impl<B> Default for Draft<B> {
+    fn default() -> Self {
+        Self {
+            writes: Vec::new(),
+            taken: Vec::new(),
+            released: Vec::new(),
+            orphans: Vec::new(),
+            swaps: Vec::new(),
+        }
+    }
 }
 
 /// Запись файла после контрольной точки.
@@ -119,17 +132,17 @@ impl Store {
 
     /// План фиксации; `checkpoint` — влить страницы в деревья, даже если ещё
     /// не пора. Пока план не применён, хранилище не меняется.
-    pub fn prepare<D: Disk + ?Sized>(
+    pub fn prepare<D: Disk + ?Sized, B: NewBuf>(
         &mut self,
         disk: &mut D,
         checkpoint: bool,
-    ) -> Result<Plan, Error> {
+    ) -> Result<Plan<B>, Error> {
         self.idle()?;
         if !self.nameless.is_empty() {
             return Err(Error::Invalid("file without a name"));
         }
         let checkpoint = checkpoint || self.due();
-        let mut d = Draft::default();
+        let mut d = Draft::<B>::default();
         let r = if checkpoint {
             self.plan_checkpoint(disk, &mut d)
         } else {
@@ -139,7 +152,7 @@ impl Store {
             Ok((superblock, slot, mut next)) => {
                 self.pending = true;
                 for s in &d.swaps {
-                    self.nodes.swap(s, &d.writes[s.write].1);
+                    self.nodes.swap(s, d.writes[s.write].1.bytes());
                 }
                 next.taken = d.taken;
                 next.released = d.released;
@@ -159,7 +172,7 @@ impl Store {
         }
     }
 
-    fn plan_delta(&mut self, d: &mut Draft) -> Result<(Box<Block>, usize, Pending), Error> {
+    fn plan_delta<B: NewBuf>(&mut self, d: &mut Draft<B>) -> Result<(Box<Block>, usize, Pending), Error> {
         let inner = self.inner_pages(&[], d)?;
         let mut ops = Vec::new();
         let count: usize = self.changes.values().map(|c| c.pages.len() + 1).sum();
@@ -181,10 +194,10 @@ impl Store {
         self.finish(Some(self.head), roots, &ops, chain, inner, None, d)
     }
 
-    fn plan_checkpoint<D: Disk + ?Sized>(
+    fn plan_checkpoint<D: Disk + ?Sized, B: NewBuf>(
         &mut self,
         disk: &mut D,
-        d: &mut Draft,
+        d: &mut Draft<B>,
     ) -> Result<(Box<Block>, usize, Pending), Error> {
         self.drain(disk, d)?;
         let mut rows = Vec::new();
@@ -249,7 +262,7 @@ impl Store {
         self.finish(None, roots, &ops, chain, inner, Some(folded), d)
     }
 
-    fn journal_blocks(&mut self, ops: usize, d: &mut Draft) -> Result<Vec<u64>, Error> {
+    fn journal_blocks<B>(&mut self, ops: usize, d: &mut Draft<B>) -> Result<Vec<u64>, Error> {
         let n = ops.div_ceil(journal::capacity(self.nodes.wide)).max(1);
         let mut chain = Vec::new();
         room(&mut chain, n)?;
@@ -262,7 +275,7 @@ impl Store {
     /// Блоки журнала, суперблок и место под всё, что изменит
     /// [`Store::apply`]: он не отказывает.
     #[allow(clippy::too_many_arguments)]
-    fn finish(
+    fn finish<B: NewBuf>(
         &mut self,
         mut prev: Option<Ptr>,
         roots: [(Ptr, u8); 2],
@@ -270,7 +283,7 @@ impl Store {
         chain: Vec<u64>,
         inner: [Vec<(u32, Ptr)>; 2],
         folded: Option<Folded>,
-        d: &mut Draft,
+        d: &mut Draft<B>,
     ) -> Result<(Box<Block>, usize, Pending), Error> {
         let birth = self.next_generation();
         let counts = [&self.table, &self.names].map(|t| t.pages.len() as u32);
@@ -285,7 +298,8 @@ impl Store {
         room(&mut links, chain.len())?;
         for &block in &chain {
             let part = parts.next().unwrap_or(&[]);
-            let mut b = journal::encode(prev, &state, part, self.nodes.wide);
+            let mut b: B = new_buf()?;
+            *b.bytes() = *journal::encode(prev, &state, part, self.nodes.wide);
             let at = At {
                 block,
                 birth,
@@ -293,7 +307,7 @@ impl Store {
                 page: 0,
                 level: 0,
             };
-            head = self.nodes.seal(at, &mut b);
+            head = self.nodes.seal(at, b.bytes());
             prev = Some(head);
             links.push(head);
             push(&mut d.writes, (block, b))?;
@@ -337,7 +351,7 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fold<D: Disk + ?Sized>(
+    fn fold<D: Disk + ?Sized, B: NewBuf>(
         &mut self,
         disk: &mut D,
         file: u32,
@@ -345,7 +359,7 @@ impl Store {
         limit: u64,
         pages: u64,
         ops: &[(u32, Ptr)],
-        d: &mut Draft,
+        d: &mut Draft<B>,
     ) -> Result<(Ptr, u8), Error> {
         let birth = self.next_generation();
         let blank = Nodes::new(Box::new(crate::Sum), 0);
@@ -370,10 +384,10 @@ impl Store {
 
     /// Новые блоки изменённых страниц внутренних файлов; `rows` — корни,
     /// которые получат файлы, по возрастанию номера.
-    fn inner_pages(
+    fn inner_pages<B: NewBuf>(
         &mut self,
         rows: &[(u32, (Ptr, u8))],
-        d: &mut Draft,
+        d: &mut Draft<B>,
     ) -> Result<[Vec<(u32, Ptr)>; 2], Error> {
         let birth = self.next_generation();
         let mut out = [Vec::new(), Vec::new()];
@@ -384,7 +398,9 @@ impl Store {
             dirty.extend(rows.iter().map(|&(id, _)| parts(id).0 as u32));
             for page in dirty {
                 let t = [&self.table, &self.names][i];
-                let mut b = t.pages[page as usize].clone();
+                let mut buf: B = new_buf()?;
+                let b = buf.bytes();
+                *b = *t.pages[page as usize];
                 if let Some(old) = t.overlay.get(&page) {
                     push(&mut d.released, (old.block, old.birth))?;
                 }
@@ -393,9 +409,9 @@ impl Store {
                     if id / ROWS != page {
                         break;
                     }
-                    if let Some(mut r) = Row::get(&b, id % ROWS)? {
+                    if let Some(mut r) = Row::get(b, id % ROWS)? {
                         settle(&mut r, root);
-                        Row::put(Some(&r), &mut b, id % ROWS);
+                        Row::put(Some(&r), b, id % ROWS);
                     }
                 }
                 let at = At {
@@ -405,8 +421,8 @@ impl Store {
                     page,
                     level: 0,
                 };
-                push(out, (page, self.nodes.seal(at, &mut b)))?;
-                push(&mut d.writes, (at.block, b))?;
+                push(out, (page, self.nodes.seal(at, b)))?;
+                push(&mut d.writes, (at.block, buf))?;
             }
         }
         Ok(out)
@@ -415,7 +431,7 @@ impl Store {
     /// Разбирает узлы удалённых деревьев — только известные до этой
     /// контрольной точки: их вызывающий мог прочитать заранее. Остальное и
     /// узлы под ними ждут следующей, в журнале.
-    fn drain<D: Disk + ?Sized>(&mut self, disk: &mut D, d: &mut Draft) -> Result<(), Error> {
+    fn drain<D: Disk + ?Sized, B>(&mut self, disk: &mut D, d: &mut Draft<B>) -> Result<(), Error> {
         let (rest, now) = self.orphans.split_at(self.orphans.len() - self.drained());
         room(&mut d.orphans, rest.len())?;
         d.orphans.extend_from_slice(rest);
@@ -450,7 +466,11 @@ impl Store {
     }
 
     /// Карты групп, какими они станут после плана.
-    fn group_maps(&mut self, d: &mut Draft, sweep: bool) -> Result<Vec<(u32, Ptr)>, Error> {
+    fn group_maps<B: NewBuf>(
+        &mut self,
+        d: &mut Draft<B>,
+        sweep: bool,
+    ) -> Result<Vec<(u32, Ptr)>, Error> {
         let birth = self.next_generation();
         let mut diff: Vec<(u64, bool)> = Vec::new();
         let add = self.staged.iter().chain(&d.taken);
@@ -480,7 +500,8 @@ impl Store {
         let mut out = Vec::new();
         for g in dirty {
             let base = u64::from(g) * GROUP;
-            let mut b = Box::new([0u8; BLOCK]);
+            let mut buf: B = new_buf()?;
+            let b = buf.bytes();
             for (w, out) in b.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let at = base + w as u64 * 64;
                 if at < self.blocks {
@@ -506,8 +527,8 @@ impl Store {
                 page: g,
                 level: 0,
             };
-            push(&mut out, (g, self.nodes.seal(at, &mut b)))?;
-            push(&mut d.writes, (at.block, b))?;
+            push(&mut out, (g, self.nodes.seal(at, b)))?;
+            push(&mut d.writes, (at.block, buf))?;
         }
         Ok(out)
     }
@@ -599,7 +620,7 @@ impl Store {
             }
             self.stale.clear();
             self.live.clear();
-            (self.overlaid, self.leaves, self.cut) = (0, 0, 0);
+            (self.overlaid, self.leaves, self.folds, self.cut) = (0, 0, 0, 0);
             self.orphans = f.orphans;
             self.chain.clear();
             self.base = next.chain.len();
@@ -622,7 +643,7 @@ impl Store {
         disk: &mut D,
         checkpoint: bool,
     ) -> Result<(), Error> {
-        let plan = self.prepare(disk, checkpoint)?;
+        let plan: Plan = self.prepare(disk, checkpoint)?;
         let mut writes = plan.writes.iter();
         let data = writes
             .try_for_each(|(b, buf)| disk.write(*b, buf))

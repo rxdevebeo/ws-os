@@ -3,7 +3,7 @@
 //! ([`Fold`]); страницы новее неё лежат поверх, в памяти и в журнале.
 
 use crate::journal::Orphan;
-use crate::{At, BLOCK, Block, Disk, Error, Guard, Ptr, push};
+use crate::{At, BLOCK, Block, Disk, Error, Guard, NewBuf, Ptr, new_buf, push};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
@@ -338,11 +338,11 @@ enum Old {
 }
 
 /// Перестройка дерева одного файла на контрольной точке.
-pub(crate) struct Fold<'a, D: Disk + ?Sized> {
+pub(crate) struct Fold<'a, D: Disk + ?Sized, B> {
     pub nodes: &'a mut Nodes,
     pub disk: &'a mut D,
     pub alloc: &'a mut dyn FnMut() -> Result<u64, Error>,
-    pub writes: &'a mut Vec<(u64, Box<Block>)>,
+    pub writes: &'a mut Vec<(u64, B)>,
     /// Блоки прежнего дерева, которых нет в новом.
     pub released: &'a mut Vec<(u64, u64)>,
     /// Усечённые поддеревья: разбираются потом, порциями.
@@ -355,7 +355,7 @@ pub(crate) struct Fold<'a, D: Disk + ?Sized> {
     pub limit: u64,
 }
 
-impl<D: Disk + ?Sized> Fold<'_, D> {
+impl<D: Disk + ?Sized, B: NewBuf> Fold<'_, D, B> {
     /// Новое дерево на `pages` страниц: прежнее ниже `limit` плюс `ops` по
     /// возрастанию. Неизменённые поддеревья остаются на месте.
     pub fn run(&mut self, pages: u64, ops: &[(u32, Ptr)]) -> Result<(Ptr, u8), Error> {
@@ -470,8 +470,8 @@ impl<D: Disk + ?Sized> Fold<'_, D> {
             return Ok(Ptr::HOLE);
         }
         let (wide, size) = (self.nodes.wide, Ptr::size(self.nodes.wide));
-        let mut b = Box::new([0u8; BLOCK]);
-        for (p, b) in after.iter().zip(b.chunks_exact_mut(size)) {
+        let mut b: B = new_buf()?;
+        for (p, b) in after.iter().zip(b.bytes().chunks_exact_mut(size)) {
             p.put(b, wide);
         }
         let at = At {
@@ -481,7 +481,7 @@ impl<D: Disk + ?Sized> Fold<'_, D> {
             page: start as u32,
             level: h,
         };
-        let new = self.nodes.seal(at, &mut b);
+        let new = self.nodes.seal(at, b.bytes());
         if let Old::Real(old) = old
             && !old.is_hole()
         {

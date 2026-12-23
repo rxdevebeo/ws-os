@@ -7,6 +7,7 @@ use crate::blk::{self, Op};
 use crate::fs::Times;
 use crate::storage::{Gate, empty_block};
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -90,6 +91,7 @@ pub(super) async fn serve(st: &mut State, request: Request) -> Result<Result<Rep
             first,
             count,
         } => Reply::Pages(pages(st, &view.view, id, first, count).await?),
+        Request::Files { view, ids } => Reply::Files(files(st, &view.view, &ids).await?),
         Request::Snapshots => {
             let info = |s: &wsos_store::Snapshot| SnapshotInfo {
                 name: s.name.clone(),
@@ -450,6 +452,10 @@ async fn open(st: &mut State, name: &str) -> Result<Contents, Error> {
         }
     }
     names.sort_by(|a, b| a.path.cmp(&b.path));
+    let links = names.iter().filter(|n| n.kind != Entry::File && n.kind != Entry::Dir);
+    let links: Vec<u32> = links.map(|n| n.id).collect();
+    let (mut seen, mut ahead) = (0, BTreeMap::new());
+    let mut link = 0;
     for n in &mut names {
         let Entry::Link(to) = &mut n.kind else {
             continue;
@@ -458,11 +464,21 @@ async fn open(st: &mut State, name: &str) -> Result<Contents, Error> {
         if len > wsos_store::MAX_PATH {
             return Err(Error::Corrupt("link"));
         }
+        if link == seen {
+            let next = links[link..].iter().copied();
+            let (count, list) = together(next, |id| view.row(id).map_or(0, |r| r.len));
+            seen += count.max(1);
+            ahead = files(st, &view, &list).await.unwrap_or_default();
+        }
+        link += 1;
         // Испорченная ссылка — как в работающем томе: остальное открывается.
-        let data = match pages(st, &view, n.id, 0, 1).await {
-            Ok(data) => data,
-            Err(Error::Corrupt(_)) => Vec::new(),
-            Err(e) => return Err(e),
+        let data = match ahead.remove(&n.id) {
+            Some(data) => data,
+            None => match pages(st, &view, n.id, 0, 1).await {
+                Ok(data) => data,
+                Err(Error::Corrupt(_)) => Vec::new(),
+                Err(e) => return Err(e),
+            },
         };
         let data = data.first().and_then(Option::as_ref);
         let text = data.and_then(|d| core::str::from_utf8(&d[..len]).ok());
@@ -472,6 +488,96 @@ async fn open(st: &mut State, name: &str) -> Result<Contents, Error> {
         *to = String::from(text.unwrap_or("(damaged)"));
     }
     Ok(Contents { view, names })
+}
+
+/// Пачка чтения нескольких файлов: столько файлов, страниц во всех и страниц
+/// в одном. Страницы до разбора лежат в куче (2 МиБ), узлы — в кэше: их
+/// меньше, чем вмещает самый малый ([`State::leaves`]).
+const AHEAD_FILES: usize = 256;
+const AHEAD_PAGES: u64 = 512;
+const AHEAD_FILE: u64 = 128;
+
+/// Файлы из начала `ids`, которые читать одной пачкой; `len` — длина файла.
+/// Первое число — сколько номеров разобрано: пустые, повторные и большие
+/// (они читаются сами, по [`STEP`]) в список не входят.
+pub(super) fn together(
+    ids: impl Iterator<Item = u32>,
+    len: impl Fn(u32) -> u64,
+) -> (usize, Vec<u32>) {
+    let (mut seen, mut pages) = (0, 0);
+    let mut list = Vec::new();
+    for id in ids {
+        let own = Some(len(id).div_ceil(BLOCK as u64)).filter(|&n| n <= AHEAD_FILE);
+        let own = own.unwrap_or(0);
+        if list.len() >= AHEAD_FILES || pages + own > AHEAD_PAGES {
+            break;
+        }
+        seen += 1;
+        pages += own;
+        // Второе имя того же файла стоит рядом с первым.
+        if own > 0 && list.last() != Some(&id) {
+            list.push(id);
+        }
+    }
+    (seen, list)
+}
+
+/// Файлы снимка целиком: узлы, затем данные, каждое — одной пачкой. Файла,
+/// который не прочёлся, в ответе нет.
+async fn files(
+    st: &mut State,
+    view: &View,
+    ids: &[u32],
+) -> Result<BTreeMap<u32, Vec<Option<Box<Block>>>>, Error> {
+    let mut lists: Vec<(u32, Vec<u32>)> = Vec::new();
+    for &id in ids {
+        let n = view.row(id)?.len.div_ceil(BLOCK as u64) as u32;
+        lists.push((id, (0..n).collect()));
+    }
+    // Узлы, которые кэш не удержал, прочтёт чтение по одному.
+    for _ in 0..8 {
+        let nodes = lists.iter().flat_map(|(id, list)| {
+            let need = Need::View(view, *id, list);
+            st.store.missing(&need, list.len())
+        });
+        let mut nodes: Vec<Place> = nodes.collect();
+        if nodes.is_empty() {
+            break;
+        }
+        nodes.sort_unstable_by_key(Place::block);
+        let found = st.disks.fetch(&st.store, &nodes, false).await?;
+        for (p, data) in nodes.into_iter().zip(found) {
+            let ok = data.is_some_and(|data| st.store.offer(p, data));
+            if !ok {
+                lists.retain(|(id, _)| *id != p.file());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    let mut wanted: Vec<(Place, usize)> = Vec::new();
+    let mut gate = Gate::default();
+    for (id, list) in &lists {
+        let own: Result<Vec<_>, Error> = list
+            .iter()
+            .map(|&page| st.store.locate_view(&mut gate, view, *id, page))
+            .collect();
+        // Узел вытеснен или снимка уже нет.
+        let Ok(own) = own else { continue };
+        let blank: Vec<Option<Box<Block>>> = own.iter().map(|_| None).collect();
+        out.insert(*id, blank);
+        let own = own.into_iter().enumerate();
+        wanted.extend(own.filter_map(|(i, p)| Some((p?, i))));
+    }
+    wanted.sort_unstable_by_key(|(p, _)| p.block());
+    let places: Vec<Place> = wanted.iter().map(|(p, _)| *p).collect();
+    let found = st.disks.fetch(&st.store, &places, true).await?;
+    for ((p, i), data) in wanted.into_iter().zip(found) {
+        match (data, out.get_mut(&p.file())) {
+            (Some(data), Some(own)) => own[i] = Some(data),
+            _ => _ = out.remove(&p.file()),
+        }
+    }
+    Ok(out)
 }
 
 /// Страницы файла в снимке; `None` — нули.

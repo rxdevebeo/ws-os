@@ -405,7 +405,7 @@ fn a_promised_batch_never_fails() {
             let n = 1 + r.next() % 300;
             let names = r.next() % 40;
             // Худший случай: у каждой страницы свой лист.
-            if !s.fits(n, n, names + 1, names) {
+            if !s.fits(n, s.fold_cost(None, 1 << 36, n), names + 1, names) {
                 refused += 1;
                 let before = s.free();
                 while s.waste() {
@@ -435,6 +435,53 @@ fn a_promised_batch_never_fails() {
         }
         assert!(refused >= 20 && files > 30, "{refused} {files}");
         s.verify(&mut d).unwrap();
+    }
+}
+
+/// То же для мелких файлов: том заполняют они, обещание сдержано до
+/// последнего, а место, которое `fits` требует сверх нужного, невелико.
+#[test]
+fn small_files_fill_the_store_without_a_refusal() {
+    for id in GUARDS {
+        for (seed, long) in [(1, false), (2, true)] {
+            let mut d = Mem::new(MIN_BLOCKS);
+            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let mut r = Rng(seed);
+            let (mut files, mut idle) = (Vec::new(), 0);
+            while idle < 3 {
+                let new = 1 + r.next() % 400;
+                let old = (r.next() % 60).min(files.len() as u64);
+                let n = new + old;
+                if !s.fits(n, 2 * n, n, new) {
+                    let before = s.free();
+                    while s.waste() {
+                        s.commit(&mut d, true).unwrap();
+                    }
+                    s.commit(&mut d, false).unwrap();
+                    idle = if s.free() <= before { idle + 1 } else { 0 };
+                    continue;
+                }
+                for _ in 0..new {
+                    let tail = if long { "n".repeat(240) } else { String::new() };
+                    let name = format!("{}{tail}", files.len());
+                    let f = s.create(ROOT, &name, Kind::File, 0).unwrap();
+                    assert_eq!(s.fold_cost(Some(f), BLOCK as u64, 1), 2);
+                    s.set_len(&mut d, f, BLOCK as u64).unwrap();
+                    s.write_page(&mut d, f, 0, &page(1, BLOCK)).unwrap();
+                    files.push(f);
+                }
+                for _ in 0..old {
+                    let f = files[r.below(files.len() as u64) as usize];
+                    s.write_page(&mut d, f, 0, &page(r.next(), BLOCK)).unwrap();
+                }
+                s.commit(&mut d, r.below(4) == 0).unwrap();
+            }
+            s.verify(&mut d).unwrap();
+            // Файл — страница и узел; прочее — таблица, имена и запасы.
+            let (all, _) = s.capacity();
+            let least = if long { all / 4 } else { all / 3 };
+            assert!(files.len() as u64 > least, "{} of {all}", files.len());
+        }
     }
 }
 

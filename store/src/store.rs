@@ -49,6 +49,8 @@ pub(crate) struct Live {
     pub overlay: Pages,
     /// Узлы высоты 1 под ними: их перепишет контрольная точка.
     pub leaves: BTreeSet<u32>,
+    /// Доля файла в [`Store::folds`].
+    pub cost: usize,
 }
 
 /// Внутренний файл: страницы в памяти целиком.
@@ -124,6 +126,10 @@ impl Place {
 
     pub fn block(&self) -> u64 {
         self.ptr.block
+    }
+
+    pub fn file(&self) -> u32 {
+        self.at.file
     }
 
     /// Файл и страница, если это данные файла, а не узел и не каталог.
@@ -212,6 +218,8 @@ pub struct Store {
     pub(crate) live: BTreeMap<u32, Live>,
     pub(crate) overlaid: usize,
     pub(crate) leaves: usize,
+    /// Сколько блоков под узлы файлов может взять контрольная точка.
+    pub(crate) folds: usize,
     /// Усечено страниц после контрольной точки: их место вернёт она.
     pub(crate) cut: u64,
     pub(crate) orphans: Vec<Orphan>,
@@ -304,6 +312,7 @@ impl Store {
             live: BTreeMap::new(),
             overlaid: 0,
             leaves: 0,
+            folds: 0,
             cut: 0,
             orphans: Vec::new(),
             new_orphans: Vec::new(),
@@ -680,13 +689,15 @@ impl Store {
         let fan = self.nodes.fan() as u32;
         let mut live = core::mem::take(&mut self.live);
         live.retain(|&id, _| self.row(id).is_ok());
-        for l in live.values_mut() {
+        for (&id, l) in &mut live {
             // Не `collect`: он собрал бы весь список во временный `Vec`.
             for p in l.overlay.keys() {
                 l.leaves.insert(p / fan);
             }
             self.overlaid += l.overlay.len();
             self.leaves += l.leaves.len();
+            l.cost = self.fold_cost(Some(id), 0, l.leaves.len() as u64) as usize;
+            self.folds += l.cost;
         }
         self.live = live;
     }
@@ -737,13 +748,44 @@ impl Store {
         self.cut > 0 || self.overlaid > 0 || !self.orphans.is_empty()
     }
 
-    /// Хватит ли места на изменения: `pages` страниц под `leaves` узлами в
-    /// `files` файлах и `names` действий с именами. Если да, ни одно из них не
-    /// откажет посередине.
-    pub fn fits(&self, pages: u64, leaves: u64, files: u64, names: u64) -> bool {
+    /// Хватит ли места на изменения: `pages` страниц, `nodes` блоков под узлы
+    /// (сумма [`Store::fold_cost`]), `files` файлов и `names` действий с
+    /// именами. Если да, ни одно из них не откажет посередине.
+    pub fn fits(&self, pages: u64, nodes: u64, files: u64, names: u64) -> bool {
+        // Больше страниц таблицы и имён, чем есть и прибавится, не изменить:
+        // строк в странице 32, имён наибольшей длины — 15.
         let inner = (self.table.pages.len() + self.names.pages.len()) as u64;
-        let names = (3 * names).min(inner + names / 16 + 2);
-        self.free() > self.reserve() + pages + 4 * leaves + 8 * files + 4 * names
+        let grown = files / u64::from(ROWS) + names / 8 + 3;
+        let inner = (3 * names + files).min(inner + grown);
+        let ops = pages + 2 * files + names + inner;
+        let journal = ops / journal::capacity(self.nodes.wide) as u64 + 2;
+        self.free() > self.reserve() + pages + nodes + 4 * inner + journal
+    }
+
+    /// Сколько блоков под узлы оставить файлу длиной `len`, в котором
+    /// изменятся страницы под `leaves` узлами; `id` — он уже есть. Файл не
+    /// выше одного узла — это он сам и место на повтор неудавшейся фиксации;
+    /// у прочих над каждым изменённым — до трёх.
+    pub fn fold_cost(&self, id: Option<u32>, len: u64, leaves: u64) -> u64 {
+        let old = id.and_then(|id| self.row(id).ok());
+        let (height, before) = old.map_or((0, 0), |r| (r.height, r.len));
+        if height <= 1 && pages(len.max(before)) <= self.nodes.fan() {
+            2
+        } else {
+            4 * leaves + 4
+        }
+    }
+
+    /// Пересчитывает долю файла в [`Store::folds`].
+    fn weigh(&mut self, id: u32) {
+        let Some(l) = self.live.get(&id) else {
+            return;
+        };
+        let cost = self.fold_cost(Some(id), 0, l.leaves.len() as u64) as usize;
+        if let Some(l) = self.live.get_mut(&id) {
+            self.folds = self.folds + cost - l.cost;
+            l.cost = cost;
+        }
     }
 
     /// Контрольная точка освободит место.
@@ -756,7 +798,7 @@ impl Store {
         let ops = self.maps.len() + self.orphans.len() + self.overlaid;
         let journal = ops / journal::capacity(self.nodes.wide);
         let inner = 4 * (self.table.dirty.len() + self.names.dirty.len());
-        (64 + journal + inner + 4 * self.leaves + 4 * self.live.len()) as u64
+        (64 + journal + inner + self.folds) as u64
     }
 
     pub fn row(&self, id: u32) -> Result<Row, Error> {
@@ -1326,7 +1368,10 @@ impl Store {
             Some(_) => {}
             None => self.overlaid += 1,
         }
-        self.leaves += usize::from(l.leaves.insert(leaf));
+        if l.leaves.insert(leaf) {
+            self.leaves += 1;
+            self.weigh(id);
+        }
         self.changes.entry(id).or_default().pages.insert(page);
         Ok((!new.is_hole()).then_some(new.block))
     }
@@ -1389,6 +1434,7 @@ impl Store {
         }
         r.len = len;
         self.put_row(id, Some(&r));
+        self.weigh(id);
         Ok(())
     }
 
@@ -1547,6 +1593,7 @@ impl Store {
         self.drop_overlay(id, 0)?;
         if let Some(l) = self.live.remove(&id) {
             self.leaves -= l.leaves.len();
+            self.folds -= l.cost;
         }
         // Дерево из снимка не разбирают: оно ещё нужно целиком.
         if !r.root.is_hole() && r.root.birth > self.floor() {

@@ -27,7 +27,7 @@ use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use wsos_store::{
-    BLOCK, BlockBuf, Disk, Error, Kind, MAX_FILE, Need, Pending, Place, Probe, ROOT, Row, Store,
+    BLOCK, Block, BlockBuf, Disk, Error, Kind, MAX_FILE, Need, Pending, Place, Probe, ROOT, Row, Store,
     Sum,
 };
 
@@ -2019,18 +2019,26 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
 /// записала бы и её.
 async fn ensure(names: usize, parts: &[Part], owed: &mut Owed) -> Result<(), Error> {
     let leaf = state(|s| s.leaf)?;
-    let (mut count, mut leaves) = (0, 0);
+    let mut count = 0;
+    let mut sizes = Vec::new();
     for part in parts {
         count += part.pages.len() as u64;
-        let mut last = None;
+        let (mut last, mut leaves) = (None, 0);
         for (p, _) in &part.pages {
             let at = Some(u64::from(*p) / leaf);
             leaves += u64::from(at != last);
             last = at;
         }
+        let id = state(|s| s.inodes.get(&part.ino).and_then(|i| i.id))?;
+        sizes.push((id, part.len, leaves));
     }
     let files = parts.len() as u64;
-    let enough = || on_store(|s| s.fits(count, leaves, files, names as u64));
+    let enough = || {
+        on_store(|s| {
+            let nodes = sizes.iter().map(|&(id, len, n)| s.fold_cost(id, len, n));
+            s.fits(count, nodes.sum(), files, names as u64)
+        })
+    };
     if enough().await? {
         return Ok(());
     }
@@ -2248,7 +2256,7 @@ async fn write_plan(half: usize, pin: bool, owed: &mut Owed) -> Result<(), Error
         fetch(Need::Checkpoint).await?;
         metrics::DB_CHECKPOINTS.inc();
     }
-    let plan = attempt(|s, gate| s.prepare(gate, checkpoint)).await?;
+    let plan = attempt(|s, gate| s.prepare::<_, Box<Block>>(gate, checkpoint)).await?;
     let mut writes = plan.writes;
     let data = async {
         // Порядок между ними не важен: до суперблока их никто не прочтёт.

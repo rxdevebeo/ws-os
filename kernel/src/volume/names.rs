@@ -137,8 +137,14 @@ fn programs(st: &State, names: &Changes) -> Result<Vec<Entry>, Error> {
         // Программа, создавшая тысячи длинных имён, не роняет ядро нехваткой
         // кучи (аудит 2026-12-14, п. 2.2): имя здесь, в указателе хранилища и
         // в журнале.
-        let bytes: u64 = paths.iter().map(|p| p.len() as u64 * 3 + 512).sum();
-        if !crate::memory::heap_allows(bytes) {
+        let cost = |p: &&str| match st.store.resolve(p) {
+            // Имя уже в хранилище: копия здесь и запись о нём.
+            Ok(_) => p.len() as u64 + 256,
+            Err(_) => p.len() as u64 * 3 + 512,
+        };
+        let bytes: u64 = paths.iter().map(cost).sum();
+        if !crate::memory::heap_allows_many(bytes) {
+            super::commit::no_heap(paths.len() as u64, "names", bytes);
             return Err(Error::NoMemory);
         }
         let mut out = Vec::new();
@@ -238,6 +244,7 @@ pub(super) fn gather(st: &mut State, kernel_only: bool) -> Result<Capture, Error
     let mut entries = kernel(st);
     if let Ok(entries) = &mut entries {
         match programs(st, &names) {
+            Ok(_) if kernel_only && !super::commit::may_erase() => {}
             Ok(list) if kernel_only => entries.extend(deleted(st, list)),
             Ok(list) => entries.extend(list),
             // Служебным файлам имена программ не помеха.

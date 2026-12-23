@@ -108,6 +108,23 @@ impl BlockBuf for Box<Block> {
     }
 }
 
+/// Буфер, который хранилище берёт само: блоки плана фиксации. Узлов в нём —
+/// по одному на каждый изменённый мелкий файл, десятки тысяч.
+pub trait NewBuf: BlockBuf + Sized {
+    /// Буфер из нулей; `None` — нет памяти.
+    fn zeroed() -> Option<Self>;
+}
+
+impl NewBuf for Box<Block> {
+    fn zeroed() -> Option<Self> {
+        Some(Box::new([0; BLOCK]))
+    }
+}
+
+pub(crate) fn new_buf<B: NewBuf>() -> Result<B, Error> {
+    B::zeroed().ok_or(Error::NoMemory)
+}
+
 /// Место блока: входит в печать, поэтому блок, прочитанный не оттуда или
 /// переставленный, не сойдётся.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

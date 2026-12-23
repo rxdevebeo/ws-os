@@ -9,8 +9,8 @@ use crate::fs;
 use crate::storage::Gate;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
-use wsos_store::{BLOCK, Block, BlockBuf, Error, Need, Store};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use wsos_store::{BLOCK, Block, BlockBuf, Error, Need, NewBuf, Plan, Store};
 
 /// Блок для диска: страница файла или метаданные.
 enum Buf {
@@ -27,6 +27,16 @@ impl BlockBuf for Buf {
     }
 }
 
+/// Узлы контрольной точки — в кадрах: их бывает десятки тысяч (по одному на
+/// мелкий файл), и куча ядра столько не вмещает.
+impl NewBuf for Buf {
+    fn zeroed() -> Option<Self> {
+        let mut page = Frame::new()?;
+        page.bytes().fill(0);
+        Some(Self::Page(page))
+    }
+}
+
 type Writes = Vec<(u64, Buf)>;
 
 /// Столько скопированных страниц пишется на диск, не дожидаясь остальных:
@@ -36,9 +46,52 @@ const BATCH: usize = 2048;
 const NODES: usize = 128;
 /// Кучи на страницу фиксации: место в журнале страниц и списки блоков.
 const PAGE_HEAP: u64 = 160;
+/// То же на узел над страницами: запись о файле и списки плана. Измерено:
+/// `store/tests/weight.rs`; заниженное — паника посреди фиксации.
+const LEAF_HEAP: u64 = 896;
+/// На удалённое имя: его дерево ждёт разбора в трёх списках.
+const GONE_HEAP: u64 = 256;
+
+/// Подмена файлов программ перед перезагрузкой ([`last_chance`]).
+static SWAP: AtomicU8 = AtomicU8::new(0);
+const SWAP_TRIED_ONCE: u8 = 1;
+const SWAP_ABANDONED: u8 = 2;
+
+/// Файлы программ подменены целиком, прежних в памяти нет: не удастся
+/// следующая фиксация — на диске до перезагрузки остаются прежние, и
+/// записываются только служебные файлы ядра. Вызывать, когда программы
+/// остановлены, а всё прежнее зафиксировано.
+pub(super) fn last_chance() {
+    SWAP.store(SWAP_TRIED_ONCE, Ordering::Release);
+}
 
 /// Одна фиксация; `Ok(false)` — изменений не было.
 pub(super) async fn commit(st: &mut State) -> Result<bool, Error> {
+    if SWAP.load(Ordering::Acquire) == SWAP_ABANDONED {
+        return match st.torn {
+            true => Err(Error::Io),
+            false => commit_as(st, true).await,
+        };
+    }
+    let r = commit_or_reclaim(st).await;
+    if SWAP.load(Ordering::Acquire) == SWAP_TRIED_ONCE {
+        let next = if r.is_ok() { 0 } else { SWAP_ABANDONED };
+        SWAP.store(next, Ordering::Release);
+    }
+    r
+}
+
+pub(super) fn abandoned() -> bool {
+    SWAP.load(Ordering::Acquire) == SWAP_ABANDONED
+}
+
+/// Удалённое программами можно убрать и без остальных их изменений. Файлы,
+/// которых нет в подменённом дереве, никто не удалял.
+pub(super) fn may_erase() -> bool {
+    SWAP.load(Ordering::Acquire) == 0
+}
+
+async fn commit_or_reclaim(st: &mut State) -> Result<bool, Error> {
     // Записи через MAP_SHARED — в карты изменённых страниц (Х6).
     crate::user::harvest_shared();
     st.shares = fs::take_fresh();
@@ -149,12 +202,25 @@ async fn commit_capture(
     Ok(true)
 }
 
+/// Какой фиксации не хватило кучи: иначе в журнале одно `NoMemory`.
+pub(super) fn no_heap(count: u64, what: &str, bytes: u64) {
+    log!(
+        "volume",
+        "commit of {count} {what} needs {} MiB of the kernel heap, {} of {} MiB used, {} MiB kept in reserve",
+        bytes >> 20,
+        crate::metrics::HEAP_USED.get() >> 20,
+        crate::memory::heap_size() >> 20,
+        crate::memory::heap_headroom() >> 20
+    );
+}
+
 /// Хватит ли места и кучи на изменения — до того, как хранилище тронуто.
 async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
     let fan = st.store.fan();
-    let (mut pages, mut leaves) = (0, 0);
+    let (mut pages, mut leaves, mut nodes) = (0, 0, 0);
     for f in &c.files {
         pages += f.file.pages_to_write();
+        let before: u64 = leaves;
         let mut at = f.file.next_changed(0);
         while let Some(i) = at {
             leaves += 1;
@@ -163,6 +229,9 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
                 crate::user::yield_now().await;
             }
         }
+        let id = f.file.id();
+        let id = st.holds(Some(id), &f.file).then_some(id);
+        nodes += st.store.fold_cost(id, f.seen.len, leaves - before);
     }
     let files = c.files.len() as u64;
     let names = 2 * c.entries.len() as u64;
@@ -172,7 +241,7 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
         (_, 0) => kernel_reserve(st.store.capacity().0) / 2,
         _ => kernel_reserve(st.store.capacity().0),
     };
-    if !st.store.fits(pages + reserve, leaves, files, names) {
+    if !st.store.fits(pages + reserve, nodes, files, names) {
         // Нули и дыры места не занимают: сосчитать точно.
         pages = 0;
         for f in &c.files {
@@ -184,13 +253,26 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
                 crate::user::yield_now().await;
             }
         }
-        if !st.store.fits(pages + reserve, leaves, files, names) {
+        if !st.store.fits(pages + reserve, nodes, files, names) {
             return Err(Error::NoSpace);
         }
     }
     // Мелкая фиксация обходится запасом ядра.
-    let heap = pages * PAGE_HEAP + leaves * 2 * BLOCK as u64;
-    if heap > 1 << 20 && !crate::memory::heap_allows(heap) {
+    let gone = c.entries.iter().filter(|(_, want)| want.is_none()).count() as u64;
+    let heap = pages * PAGE_HEAP + leaves * LEAF_HEAP + gone * GONE_HEAP;
+    if heap > 1 << 20 && !crate::memory::heap_allows_many(heap) {
+        no_heap(files, "files", heap);
+        return Err(Error::NoMemory);
+    }
+    let frames = nodes.min(2 * leaves) * BLOCK as u64;
+    let free = crate::memory::usage().1;
+    if frames > 1 << 20 && free < frames + 2 * crate::memory::user_reserve() {
+        log!(
+            "volume",
+            "commit of {files} files needs {} MiB of memory, {} MiB free",
+            frames >> 20,
+            free >> 20
+        );
         return Err(Error::NoMemory);
     }
     Ok(())
@@ -296,7 +378,7 @@ async fn write(st: &mut State, mut writes: Writes, checkpoint: bool) -> Result<(
         }
         // Чего не оказалось в кэше, читается по одному.
         let mut gate = Gate::default();
-        let mut plan = loop {
+        let mut plan: Plan<Buf> = loop {
             let r = st.store.prepare(&mut gate, checkpoint);
             let Some(block) = gate.want.take() else {
                 break r?;
@@ -311,8 +393,7 @@ async fn write(st: &mut State, mut writes: Writes, checkpoint: bool) -> Result<(
         if checkpoint {
             st.store.set_node_cache(8 * st.leaves);
         }
-        let meta = core::mem::take(&mut plan.writes);
-        writes.extend(meta.into_iter().map(|(b, d)| (b, Buf::Meta(d))));
+        writes.append(&mut plan.writes);
         let data = match st.disks.write(&mut writes).await {
             Ok(()) => st.disks.flush().await,
             e => e,
