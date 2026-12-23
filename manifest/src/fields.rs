@@ -256,7 +256,7 @@ fields! {
     "ntp" list(Host, 0, 4, "up to 4 servers \"name\", \"address\" or with \":port\"") Unset, Advanced 0,
         "Time servers. Without the key: from DHCP, the cloud or pool.ntp.org; an empty list turns synchronization off", like "ntp1.example.com", "192.0.2.1:123";
     "log_mib" int(0, 64) Unset, Advanced 0, "Size of the log on the volume, MiB; 0: do not keep it. Without the key: 4 to 32 by the memory of the machine. At most 1/32 of the volume";
-    "cache_mib" int(0, 4096) Unset, Advanced 0, "Response cache of the gateway, MiB; 0: off. Without the key the kernel decides";
+    "cache_mib" int(0, 4096) Unset, Advanced 0, "Response cache of the gateway, MiB; 0: off. Without the key 1/64 of memory, 16 to 1024";
     "audit" bool() Bool(false), Advanced 0, "Signed journal of boots, logins, commands and refusals. Needs the secret audit/key";
     "tpm" choice("required") Unset, Advanced 0,
         "Start programs only when the vault key is sealed in the TPM", needs "volume";
@@ -344,6 +344,8 @@ fields! {
     "restart_always" bool() Bool(false), Advanced 0,
         "Restart also after a normal exit (code 0): queue workers that end by themselves when the database restarts, after N tasks or on a new release";
     "stop_timeout_s" int(1, 300) Int(10), Advanced 0, "Time to finish before the program is killed on a stop, s";
+    "start_timeout_s" int(1, 600) Int(60), Advanced 0,
+        "Time to become ready after a start, s: a live release or a restart that takes longer is undone";
     "replace" choice("overlap", "stop-first") Unset, Advanced 0,
         "On a live release: run the old and the new version together, or stop the old one first. Without the key: stop-first for programs with listen, otherwise overlap";
     "seal" bool() Bool(false), Advanced 0, "Drop the system calls needed only at the start once the program listens on its port", needs "port | tls";

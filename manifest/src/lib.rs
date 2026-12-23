@@ -124,6 +124,8 @@
 //!                                   # которые сами выходят (Laravel, Celery)
 //! stop_timeout_s = 10               # остановка: дождаться начатых запросов,
 //!                                   # SIGTERM, через столько секунд — SIGKILL
+//! start_timeout_s = 60              # столько подмена на ходу и перезапуск ждут
+//!                                   # готовности, дольше — отказ и возврат
 //! after = ["db"]                    # старт после того, как все экземпляры db
 //!                                   # слушают свои порты (и у job)
 //! data = "db"                       # /data программы db вместо своего (и у job);
@@ -493,7 +495,7 @@ pub const TLS_FDS: u32 = 4096;
 pub const MIN_SERVED_HEAP_KIB: u32 = 1024;
 
 /// Наибольший `kernel_heap_kib`.
-const MAX_KERNEL_HEAP_KIB: u32 = fields::range("program", "kernel_heap_kib").2;
+pub const MAX_KERNEL_HEAP_KIB: u32 = fields::range("program", "kernel_heap_kib").2;
 
 /// Наибольший `cpu_percent`: 16 ядер.
 pub const MAX_CPU_PERCENT: u32 = fields::range("program", "cpu_percent").2;
@@ -1319,6 +1321,9 @@ pub struct Program {
     /// точки, начатые запросы дорабатывают, затем `SIGTERM`; не вышел за
     /// срок (от начала остановки) — `SIGKILL`.
     pub stop_timeout_s: u32,
+    /// Срок готовности после запуска, с: подмена выпуска на ходу и перезапуск
+    /// ждут не дольше.
+    pub start_timeout_s: u32,
     /// Путь проверки живости (`health`): `GET` к каждому экземпляру по
     /// loopback раз в [`HEALTH_INTERVAL_S`]; [`HEALTH_FAILURES`] раз подряд
     /// нет ответа — мягкий перезапуск экземпляра, 5xx — он не готов.
@@ -1539,6 +1544,36 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// Долгие ответы, которые остановка программы оборвёт: срок ответа из
+    /// манифеста больше `stop_timeout_s`. Готовые предупреждения.
+    pub fn cut_answers(&self) -> Vec<String> {
+        let mut longest = alloc::vec![0; self.programs.len()];
+        for s in &self.servers {
+            for d in s.locations.iter().map(|l| &l.directives).chain([&s.directives]) {
+                let ms = d.proxy_read_timeout_ms.or(s.directives.proxy_read_timeout_ms);
+                if let (Some(server::Action::Proxy(i)), Some(ms)) =
+                    (d.action.as_ref().or(s.directives.action.as_ref()), ms)
+                {
+                    longest[*i] = ms.max(longest[*i]);
+                }
+            }
+        }
+        let common = match self.gateway.deadline_ms {
+            Some(0) => 3_600_000,
+            ms if self.servers.is_empty() => ms.unwrap_or(0),
+            _ => 0,
+        };
+        let served = self.programs.iter().zip(longest).filter(|(p, _)| p.port.is_some());
+        served
+            .map(|(p, ms)| (p, ms.max(common) / 1000))
+            .filter(|&(p, s)| s > p.stop_timeout_s)
+            .map(|(p, s)| {
+                let (name, stop) = (&p.process.name, p.stop_timeout_s);
+                alloc::format!("{name}: answers may take {s} s, but a stop or a release cuts them after stop_timeout_s = {stop} s")
+            })
+            .collect()
     }
 
     /// Программы, чей код видят соседи: программ несколько, а `code` нет.
@@ -1855,6 +1890,7 @@ impl Manifest {
                         return Err(err(section.line, "one program with notify = true at most"));
                     }
                     let stop_timeout_s = keys.number("stop_timeout_s")?;
+                    let start_timeout_s = keys.number("start_timeout_s")?;
                     let stop_first = match keys.choice("replace")? {
                         None => !tls && !listen.is_empty(),
                         Some((_, line)) if tls => {
@@ -1927,6 +1963,7 @@ impl Manifest {
                         acme,
                         notify,
                         stop_timeout_s,
+                        start_timeout_s,
                         health,
                         ready,
                         seal_keep,

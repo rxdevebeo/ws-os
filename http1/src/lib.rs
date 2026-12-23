@@ -32,15 +32,17 @@ pub use proxy::{
 
 use alloc::vec::Vec;
 
-/// Предел заголовка запроса или ответа вместе с пустой строкой, байт.
-pub const MAX_HEAD: usize = 8 * 1024;
+/// Предел заголовка запроса или ответа вместе с пустой строкой, байт. Столько
+/// же берёт Node и объявляет клиенту HTTP/2 (`h2`, `max_list`): браузер с
+/// двумя токенами в cookie и аналитикой в 8 КиБ не укладывался.
+pub const MAX_HEAD: usize = 16 * 1024;
 /// Запас на строки, которые добавляет перезапись (`X-Forwarded-For`,
 /// `X-Forwarded-Proto`, `X-WSOS-Deadline`, `Upgrade`, `Connection`):
 /// перезаписанный заголовок разбирается тем же кодом.
 pub const REWRITE_SLACK: usize = 160;
 /// Предел числа полей заголовка (без строки запроса): проверяет
 /// [`head_len`], разбор допускает ещё [`REWRITE_LINES`].
-pub const MAX_HEADERS: usize = 64;
+pub const MAX_HEADERS: usize = 100;
 /// Сколько строк добавляет перезапись.
 pub const REWRITE_LINES: usize = 5;
 /// Запас ответа, прошедшего входную точку: она добавляет к заголовку

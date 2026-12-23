@@ -16,9 +16,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use smoltcp::socket::tcp::RxAllowance;
 
-/// Больше предел процесса не бывает: столько же, сколько берёт ключ
-/// `kernel_heap_kib`.
-const PROC_HEAP_MOST: u64 = 1 << 30;
+/// Больше предел процесса не бывает: столько берёт ключ `kernel_heap_kib`.
+const PROC_HEAP_MOST: u64 = (wsos_manifest::MAX_KERNEL_HEAP_KIB as u64) << 10;
 
 /// Соединения не занимают последнее: отказ в соединении программа
 /// переживает, а без потока или подписки epoll среда выполнения завершается

@@ -690,16 +690,17 @@ fn proxy_v2_with_authority() {
 
 #[test]
 fn many_fields_rewritten() {
+    use wsos_http1::MAX_HEADERS;
     // Заголовок на пределе числа строк: перезаписанный (плюс X-Forwarded-For,
     // X-Forwarded-Proto, X-WSOS-Deadline, Connection) разбирается тем же кодом.
-    for n in 60..80 {
+    for n in MAX_HEADERS - 4..MAX_HEADERS + 16 {
         let mut head = String::from("GET / HTTP/1.1\r\nHost: a\r\n");
         for i in 0..n {
             head.push_str(&format!("X-{i}: v\r\n"));
         }
         head.push_str("\r\n");
         let accepted = matches!(head_len(head.as_bytes()), Ok(Some(_)));
-        assert_eq!(accepted, n < 64, "{n} fields + Host");
+        assert_eq!(accepted, n < MAX_HEADERS, "{n} fields + Host");
         if !accepted {
             continue;
         }

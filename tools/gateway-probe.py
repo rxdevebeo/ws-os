@@ -92,7 +92,8 @@ for name, raw, want in [
       for h in ("", "x y", "%", "x/y", "user@host", "a:65536", "1.2.3.999", "[::1")),
     ("Host с портом", b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:3000\r\nConnection: close\r\n\r\n", 200),
     ("HTTP/1.0 без Host", b"GET / HTTP/1.0\r\n\r\n", 200),
-    ("длинный заголовок", b"GET / HTTP/1.1\r\nHost: t\r\nX-Big: " + b"a" * 9000 + b"\r\n\r\n", 431),
+    ("длинный заголовок", b"GET / HTTP/1.1\r\nHost: t\r\nX-Big: " + b"a" * 17000 + b"\r\n\r\n", 431),
+    ("cookie в 12 КиБ", b"GET /headers HTTP/1.1\r\nHost: t\r\nConnection: close\r\nCookie: s=" + b"a" * 12000 + b"\r\n\r\n", 200),
 ]:
     status, _, _ = request(raw)
     check(f"{name} — {want}", status == want, f"получен {status}")

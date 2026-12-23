@@ -72,8 +72,12 @@ pub mod code {
 /// Наш `SETTINGS_MAX_FRAME_SIZE` (по умолчанию протокола) и размер кадров,
 /// которые пишем мы.
 const FRAME: usize = 16384;
-/// Окно потока, которое мы объявляем (по умолчанию протокола).
-const STREAM_WINDOW: i64 = 65535;
+/// Окна потока и соединения до `SETTINGS` и `WINDOW_UPDATE` (RFC 9113, 6.9.2).
+const DEFAULT_WINDOW: i64 = 65535;
+/// Окно потока, которое мы объявляем: загрузка идёт не быстрее окна за время
+/// пути туда и обратно, с окном протокола при 50 мс — 1,3 МБ/с. Памяти больше
+/// не нужно: непринятое программой ограничивает [`CONN_WINDOW`].
+const STREAM_WINDOW: i64 = 512 * 1024;
 /// Окно соединения после первого `WINDOW_UPDATE`.
 const CONN_WINDOW: i64 = 1 << 20;
 const MAX_WINDOW: i64 = (1 << 31) - 1;
@@ -110,8 +114,8 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        // 48 — потолок входной точки на адрес: больше потоков всё равно
-        // ждали бы в её очереди.
+        // Страницы с сотней ресурсов идут в несколько волн; каждый поток —
+        // соединение с входной точкой, и мест у терминатора не бесконечно.
         Self {
             max_streams: 48,
             max_block: 32 * 1024,
@@ -270,8 +274,8 @@ impl Conn {
             rr: 0,
             streams: BTreeMap::new(),
             last_id: 0,
-            peer_window: STREAM_WINDOW,
-            send_window: STREAM_WINDOW,
+            peer_window: DEFAULT_WINDOW,
+            send_window: DEFAULT_WINDOW,
             recv_window: CONN_WINDOW,
             conn_unacked: 0,
             peer_frame: FRAME,
@@ -289,11 +293,12 @@ impl Conn {
             counters: Counters::default(),
         };
         // SETTINGS: ENABLE_PUSH = 0, MAX_CONCURRENT_STREAMS,
-        // MAX_HEADER_LIST_SIZE. ENABLE_CONNECT_PROTOCOL (RFC 8441) не
+        // INITIAL_WINDOW_SIZE, MAX_HEADER_LIST_SIZE. ENABLE_CONNECT_PROTOCOL (RFC 8441) не
         // объявляется: WebSocket — по HTTP/1.1.
-        let settings: [(u16, u32); 3] = [
+        let settings: [(u16, u32); 4] = [
             (0x2, 0),
             (0x3, limits.max_streams),
+            (0x4, STREAM_WINDOW as u32),
             (0x6, limits.max_list as u32),
         ];
         frame_header(&mut c.out, settings.len() * 6, SETTINGS, 0, 0);
@@ -303,7 +308,7 @@ impl Conn {
         }
         frame_header(&mut c.out, 4, WINDOW_UPDATE, 0, 0);
         c.out
-            .extend_from_slice(&((CONN_WINDOW - STREAM_WINDOW) as u32).to_be_bytes());
+            .extend_from_slice(&((CONN_WINDOW - DEFAULT_WINDOW) as u32).to_be_bytes());
         c
     }
 

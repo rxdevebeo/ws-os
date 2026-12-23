@@ -347,10 +347,12 @@ pub fn gateway_per_ip_override() -> Option<usize> {
 pub const GATEWAY_REQUESTS_PER_SEC: u64 = 200;
 pub const GATEWAY_REQUEST_BURST: u64 = 400;
 /// Кэш ответов входной точки (этап 9, `respcache.rs`): бюджет по умолчанию
-/// (манифест: `cache_mib`, 0 — выключен), наибольший ответ, предел
+/// (манифест: `cache_mib`, 0 — выключен) — 1/64 памяти, от 16 МиБ до 1 ГиБ; наибольший ответ, предел
 /// `stale-while-revalidate` и `stale-if-error`, сколько адрес с некэшируемым ответом идёт мимо
 /// кэша, сколько прежний ответ отдаётся после мягкого сброса.
-pub const RESPONSE_CACHE_MIB: u32 = 16;
+pub fn response_cache_mib() -> u32 {
+    (crate::memory::usage().0 >> 26).clamp(16, 1024) as u32
+}
 pub const RESPONSE_CACHE_MAX_OBJECT_KIB: usize = 1024;
 pub const RESPONSE_CACHE_MAX_STALE_S: u32 = 24 * 3600;
 pub const RESPONSE_CACHE_PASS_MS: u64 = 10_000;

@@ -100,6 +100,8 @@ slow-uploads  full   partial  -          tools/test-slow-uploads.sh
 long-answers  full   partial  -          tools/test-long-answers.sh
 doors         full   partial  -          tools/test-doors.sh
 office        full   partial  -          tools/test-office.sh
+stall         full   partial  -          tools/test-stall.sh
+far           full   partial  -          tools/test-far.sh
 trial-jobs    full   partial  -          tools/test-trial-jobs.sh
 configs       full   partial  -          tools/test-configs.sh
 env           full   partial  -          tools/test-env.sh

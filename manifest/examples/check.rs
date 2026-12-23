@@ -31,6 +31,9 @@ fn main() {
             for name in m.exposed_code() {
                 eprintln!("manifest: WARNING: {name}: no code = [...]: other programs can read its files in the release");
             }
+            for warning in m.cut_answers() {
+                eprintln!("manifest: WARNING: {warning}");
+            }
             let open = m.may_run_written();
             if !open.is_empty() {
                 eprintln!(

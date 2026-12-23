@@ -186,9 +186,9 @@ fn started() -> Conn {
     let mut c = Conn::new(Limits::default());
     c.recv(&client_start()).unwrap();
     let f = frames(&mut c);
-    // Наши SETTINGS (push выключен, 48 потоков), окно соединения, ACK.
+    // Наши SETTINGS (push выключен, 48 потоков, окно потока 512 КиБ), окно соединения, ACK.
     assert_eq!(f[0].0, 4);
-    assert_eq!(f[0].3, hex("0002 0000 0000 0003 0000 0030 0006 0000 4000"));
+    assert_eq!(f[0].3, hex("0002 0000 0000 0003 0000 0030 0004 0008 0000 0006 0000 4000"));
     assert_eq!(f[1].0, 8);
     assert!(f.iter().any(|x| x.0 == 4 && x.1 == 1));
     c
@@ -1076,15 +1076,14 @@ fn window_overflows() {
         c.recv(&settings(4, 65536)).unwrap_err().0,
         code::FLOW_CONTROL_ERROR
     );
-    // Клиент шлёт сверх окна потока (65535), мы его не открывали.
+    // Клиент шлёт сверх окна потока (512 КиБ), мы его не открывали.
     let mut post = get("/p");
     post[0].1 = "POST";
     let mut c = started();
     c.recv(&headers(1, &post, false)).unwrap();
-    for _ in 0..3 {
+    for _ in 0..32 {
         c.recv(&frame(0, 0, 1, &[0; 16384])).unwrap();
     }
-    c.recv(&frame(0, 0, 1, &[0; 16383])).unwrap();
     assert_eq!(rst(&frames(&mut c), 1), None);
     c.recv(&frame(0, 0, 1, b"x")).unwrap();
     assert_eq!(rst(&frames(&mut c), 1), Some(code::FLOW_CONTROL_ERROR));

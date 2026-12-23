@@ -312,6 +312,7 @@ fn unseen_program(o: &Program, n: &Program, out: &mut Vec<String>) {
         restart,
         restart_always,
         stop_timeout_s,
+        start_timeout_s,
         health,
         ready,
         stop_first,
@@ -341,6 +342,12 @@ fn unseen_program(o: &Program, n: &Program, out: &mut Vec<String>) {
         &format!("stop_timeout_s {name}"),
         stop_timeout_s,
         &n.stop_timeout_s,
+        out,
+    );
+    changed(
+        &format!("start_timeout_s {name}"),
+        start_timeout_s,
+        &n.start_timeout_s,
         out,
     );
     changed(&format!("health {name}"), health, &n.health, out);

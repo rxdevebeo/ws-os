@@ -66,7 +66,7 @@ wait_log "WARNING: filler\[[0-9]*\]: data_files at" 20 || fail "нет пред�
 echo "ok   задание filler: предел data_files назван в логе, бюджет задания наблюдается"
 
 phase hog fill
-wait_log "quota-hog: fill stopped" 240 || fail "заполнение не остановлено"
+wait_log "quota-hog: fill stopped" 600 || fail "заполнение не остановлено"
 line=$(last "quota-hog: fill stopped")
 [[ $line == *ENOSPC* ]] || fail "$line"
 mib=$(grep -o '[0-9]* MiB' <<<"$line" | cut -d' ' -f1)
@@ -81,9 +81,10 @@ echo "ok   hog остановлен на $mib МиБ (ENOSPC), база пише
 phase hog clean
 wait_log "quota-hog: cleaned" 60 || fail "hog не убрал файл"
 phase hog names
-wait_log "quota-hog: names stopped" 240 || fail "создание имён не остановлено"
+wait_log "quota-hog: names stopped" 600 || fail "создание имён не остановлено"
 line=$(last "quota-hog: names stopped")
-[[ $line =~ stopped\ at\ (20[0-9][0-9]):\ ENOSPC ]] || fail "предел имён: $line"
+# Четверть таблицы имён: на 2 ГБ без образа в памяти — 3500–4000 (на 1 ГБ — 2048).
+[[ $line =~ stopped\ at\ (3[3-9][0-9][0-9]|4[01][0-9][0-9]):\ ENOSPC ]] || fail "предел имён: $line"
 named hog "data_files is used up: [0-9]* of [0-9]* (ENOSPC)"
 get "/lat?s=2&gap=20" >/dev/null || fail "база при исчерпанных соседом именах"
 echo "ok   ${line#quota-}"

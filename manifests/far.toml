@@ -1,0 +1,15 @@
+# Манифест проверки дальнего клиента (tools/test-far.sh): загрузка по HTTP/2
+# и поток stdin команды SSH при большой задержке; кэш ответов — по умолчанию.
+gateway_rate_per_ip = 100000
+gateway_burst_per_ip = 100000
+volume = true
+
+[program.load]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true

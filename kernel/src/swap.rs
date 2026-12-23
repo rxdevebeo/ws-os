@@ -198,9 +198,6 @@ fn worse_than(before: &[Before], what: &str) -> Option<String> {
 
 static PREVIOUS: IrqMutex<Option<Previous>> = IrqMutex::new("previous generation", None);
 
-/// Сколько ждать, пока новые экземпляры начнут слушать, сверх заданий
-/// `before`, мс.
-const READY_MS: u64 = 60_000;
 const POLL_MS: u64 = 50;
 const GUARD_POLL_MS: u64 = 200;
 /// Как часто проверять, что процессов прежнего поколения не осталось, мс.
@@ -960,10 +957,12 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
         })
         .map(|j| u64::from(j.timeout_s))
         .sum();
-    let mut deadline = crate::time::uptime_us() + (READY_MS + jobs_s * 1000) * 1000;
+    // Сколько ждать, пока новые экземпляры начнут слушать, сверх заданий.
+    let start_s = programs(m, kept).map(|(_, p)| u64::from(p.start_timeout_s)).max().unwrap_or(0);
+    let mut deadline = crate::time::uptime_us() + (start_s + jobs_s) * 1_000_000;
     let began = crate::clock::now_unix_us();
     // Срок задания — предел, а не ожидание: с концом последнего остаётся
-    // [`READY_MS`], иначе неудачный выпуск висел бы до отката `timeout_s`.
+    // `start_s`, иначе неудачный выпуск висел бы до отката `timeout_s`.
     let mut waits_jobs: Vec<&str> = programs(m, kept)
         .filter(|&(i, _)| m.jobs.iter().any(|j| j.when == wsos_manifest::When::Before(i)))
         .map(|(_, p)| p.process.name.as_str())
@@ -987,7 +986,7 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
         if !waits_jobs.is_empty() {
             waits_jobs.retain(|name| !apps::jobs_done(generation, name));
             if waits_jobs.is_empty() {
-                deadline = deadline.min(crate::time::uptime_us() + READY_MS * 1000);
+                deadline = deadline.min(crate::time::uptime_us() + start_s * 1_000_000);
             }
         }
         let listens = |p: &wsos_manifest::Program| {
@@ -1030,7 +1029,7 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
                 .collect();
             return Err(alloc::format!(
                 "new instances did not start listening in {} s{}: {}",
-                READY_MS / 1000,
+                start_s,
                 if jobs_s > 0 { " after the before jobs" } else { "" },
                 silent.join(", ")
             ));

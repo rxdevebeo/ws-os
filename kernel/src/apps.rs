@@ -135,7 +135,7 @@ fn adopt(next: Parsed) {
         crate::gateway::set_per_ip(port);
     }
     if m.programs.iter().any(|p| p.port.is_some()) {
-        crate::respcache::init(m.cache_mib.unwrap_or(crate::config::RESPONSE_CACHE_MIB));
+        crate::respcache::init(m.cache_mib.unwrap_or_else(crate::config::response_cache_mib));
         crate::gateway::ring3::widen();
     }
     crate::schedule::spawn(m);
@@ -1046,7 +1046,7 @@ pub fn spawn_all() {
         log!("apps", "gateway limits from the manifest: {:?}", m.gateway);
     }
     if m.programs.iter().any(|p| p.port.is_some()) {
-        crate::respcache::init(m.cache_mib.unwrap_or(crate::config::RESPONSE_CACHE_MIB));
+        crate::respcache::init(m.cache_mib.unwrap_or_else(crate::config::response_cache_mib));
     }
     check_memory(m);
     for name in m.exposed_code() {
@@ -1062,6 +1062,9 @@ pub fn spawn_all() {
             "no noexec = true, files written to /data and /tmp can run as code: {}",
             open.join(", ")
         );
+    }
+    for warning in m.cut_answers() {
+        log!("apps", "WARNING: {warning}");
     }
     for problem in start_problems() {
         log!("apps", "WARNING: {problem}");
@@ -1211,7 +1214,7 @@ pub fn check_memory(m: &Manifest) {
     static POOL_MIB: AtomicU64 = AtomicU64::new(0);
     if POOL_MIB.load(Ordering::Relaxed) == 0 {
         let (_, free) = crate::memory::usage();
-        let cache = m.cache_mib.unwrap_or(crate::config::RESPONSE_CACHE_MIB);
+        let cache = m.cache_mib.unwrap_or_else(crate::config::response_cache_mib);
         let taken =
             crate::fs::mem_left() + crate::memory::user_reserve() + (u64::from(cache) << 20);
         // Память, которую куча оставила за собой, вычитается ниже.
@@ -1945,16 +1948,14 @@ pub fn jobs_changed_nothing(generation: u32) -> bool {
     }) && !MIGRATED.lock().contains(&generation)
 }
 
-/// Сколько ждать первый экземпляр при загрузке, мс: он может и падать, а
-/// остальные — работать. При подмене на ходу срок — у неё самой.
-const FIRST_READY_MS: u64 = 60_000;
-
-/// Ждёт, пока первый экземпляр программы начнёт слушать.
+/// Ждёт, пока первый экземпляр программы начнёт слушать. При загрузке — не
+/// дольше `start_timeout_s`: он может и падать, а остальные — работать. При
+/// подмене на ходу срок — у неё самой.
 async fn first_ready(p: &wsos_manifest::Program, generation: u32) {
     let Some((name, _)) = instances_of(p).into_iter().next() else {
         return;
     };
-    let deadline = crate::time::uptime_us() + FIRST_READY_MS * 1000;
+    let deadline = crate::time::uptime_us() + u64::from(p.start_timeout_s) * 1_000_000;
     while !user::find_process_in(&name, generation).is_some_and(|proc| proc.is_ready())
         && !retired(generation)
         && (generation != 0 || crate::time::uptime_us() < deadline)
@@ -2300,8 +2301,6 @@ pub fn instances_of(p: &wsos_manifest::Program) -> Vec<(String, Option<u16>)> {
 const SIGTERM: u32 = 15;
 /// Опрос при мягкой остановке, мс.
 const STOP_POLL_MS: u64 = 20;
-/// Сколько ждать, пока перезапущенный экземпляр начнёт слушать, мс.
-const RESTART_READY_MS: u64 = 60_000;
 
 /// Мягкая остановка процесса (FAILURES П14): экземпляр выводится из выбора
 /// входной точки, начатые запросы дорабатывают, затем `SIGTERM`; не вышел
@@ -2366,7 +2365,8 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
         r.push(String::from(name));
     }
     crate::audit::record("restart-console", name);
-    let (name, timeout_s): (&'static str, u32) = (&p.process.name, p.stop_timeout_s);
+    let name: &'static str = &p.process.name;
+    let (timeout_s, ready_s) = (p.stop_timeout_s, p.start_timeout_s);
     let listen: &'static [u16] = &p.listen;
     // По одному экземпляру (FAILURES В8): не стал готов — остальные не
     // трогаются, а изменения секретов и окружения с консоли, не проверенные
@@ -2376,9 +2376,9 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
         let mut failed = None;
         for (i, (pname, port)) in list.into_iter().enumerate() {
             let pid = user::find_process(&pname).map(|p| p.pid);
-            let mut up = restart_one(&pname, port, timeout_s).await;
+            let mut up = restart_one(&pname, port, timeout_s, ready_s).await;
             if let (true, None, Some(pid)) = (up, port, pid) {
-                up = replaced_well(&pname, pid, listen).await;
+                up = replaced_well(&pname, pid, listen, ready_s).await;
             }
             if !up {
                 failed = Some((pname, port, total - i - 1));
@@ -2397,7 +2397,7 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
                 log!(
                     "apps",
                     "WARNING: restart {name}: {pname} did not get ready in {} s: {left} other instances not restarted",
-                    RESTART_READY_MS / 1000
+                    ready_s
                 );
                 crate::audit::record("restart-failed", &pname);
                 let secrets = crate::vault::revert(name).await;
@@ -2411,7 +2411,7 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
                     // Надзор мог остановить экземпляр, падавший с новыми
                     // значениями: запуск снова.
                     if user::request_start(&pname).is_err() {
-                        restart_one(&pname, port, timeout_s).await;
+                        restart_one(&pname, port, timeout_s, ready_s).await;
                     }
                 }
             }
@@ -2443,7 +2443,7 @@ const RESTART_ALIVE_MS: u64 = 5_000;
 /// (база, рабочий процесс): замена слушает `listen`, а без него работает
 /// [`RESTART_ALIVE_MS`]. Вышла раньше — нет. Долгое восстановление базы —
 /// не отказ: к сроку она жива.
-async fn replaced_well(pname: &str, old: u32, listen: &[u16]) -> bool {
+async fn replaced_well(pname: &str, old: u32, listen: &[u16], ready_s: u32) -> bool {
     let start = crate::time::uptime_us();
     let mut seen: Option<Arc<Process>> = None;
     loop {
@@ -2457,7 +2457,7 @@ async fn replaced_well(pname: &str, old: u32, listen: &[u16]) -> bool {
             Some(_) if listen.is_empty() && waited >= RESTART_ALIVE_MS => return true,
             Some(_) => {}
         }
-        if waited >= RESTART_READY_MS {
+        if waited >= u64::from(ready_s) * 1000 {
             return seen.is_some();
         }
         crate::timer::sleep_ms(STOP_POLL_MS).await;
@@ -2466,17 +2466,17 @@ async fn replaced_well(pname: &str, old: u32, listen: &[u16]) -> bool {
 
 /// Мягкий перезапуск одного экземпляра: вывод из выбора, остановка, ждать,
 /// пока замена слушает, вернуть в выбор.
-/// `false` — экземпляр с портом не стал готов за [`RESTART_READY_MS`].
-async fn restart_one(pname: &str, port: Option<u16>, timeout_s: u32) -> bool {
+/// `false` — экземпляр с портом не стал готов за `ready_s`.
+async fn restart_one(pname: &str, port: Option<u16>, timeout_s: u32, ready_s: u32) -> bool {
     match user::find_process(pname) {
-        Some(proc) => restart_process(proc, pname, port, timeout_s).await,
+        Some(proc) => restart_process(proc, pname, port, timeout_s, ready_s).await,
         None => true,
     }
 }
 
 /// [`restart_one`] для процесса `proc`: за время до остановки под именем мог
 /// появиться другой.
-async fn restart_process(proc: Arc<user::Process>, pname: &str, port: Option<u16>, timeout_s: u32) -> bool {
+async fn restart_process(proc: Arc<user::Process>, pname: &str, port: Option<u16>, timeout_s: u32, ready_s: u32) -> bool {
     if proc.finished_code().is_some() {
         return true;
     }
@@ -2496,7 +2496,7 @@ async fn restart_process(proc: Arc<user::Process>, pname: &str, port: Option<u16
                 .is_some_and(|p| p.pid != pid && p.is_ready() && instance_listening(port))
                 && (!settled || crate::readiness::settled(port, generation))
         };
-        while !up() && crate::time::uptime_us().saturating_sub(start) < RESTART_READY_MS * 1000 {
+        while !up() && crate::time::uptime_us().saturating_sub(start) < u64::from(ready_s) * 1_000_000 {
             crate::timer::sleep_ms(STOP_POLL_MS).await;
         }
         ready = up();
@@ -2534,10 +2534,10 @@ pub fn address_changed() {
 /// больше одного на программу сразу, из какого бы источника ни пришёл повод.
 static HUNG_RESTARTING: IrqMutex<Vec<(String, u16)>> = IrqMutex::new("hung restarts", Vec::new());
 
-/// Стала ли готова замена зависшего экземпляра за [`RESTART_READY_MS`].
+/// Стала ли готова замена зависшего экземпляра за `ready_s`.
 /// [`restart_one`] этого не знает: зависший и сам был не готов, и от его
 /// замены она ждёт только прослушивания. Программа в карантине — не отказ.
-async fn became_ready(program: &str, pname: &str, port: u16) -> bool {
+async fn became_ready(program: &str, pname: &str, port: u16, ready_s: u32) -> bool {
     let start = crate::time::uptime_us();
     loop {
         let ready = user::find_process(pname).is_some_and(|p| {
@@ -2548,7 +2548,7 @@ async fn became_ready(program: &str, pname: &str, port: u16) -> bool {
         if ready || crate::quarantine::on(program) {
             return true;
         }
-        if crate::time::uptime_us().saturating_sub(start) >= RESTART_READY_MS * 1000 {
+        if crate::time::uptime_us().saturating_sub(start) >= u64::from(ready_s) * 1_000_000 {
             return false;
         }
         crate::timer::sleep_ms(STOP_POLL_MS).await;
@@ -2588,16 +2588,16 @@ pub fn restart_hung(port: u16, pid: Option<u32>, why: &str) -> bool {
     crate::metrics::GW_INSTANCE_RESTARTED.inc();
     log!("apps", "WARNING: {pname}: {why}: restarting the instance");
     crate::audit::record("restart-hung", &pname);
-    let timeout_s = p.stop_timeout_s;
+    let (timeout_s, ready_s) = (p.stop_timeout_s, p.start_timeout_s);
     crate::executor::spawn(async move {
-        let up = restart_process(proc, &pname, Some(port), timeout_s).await;
+        let up = restart_process(proc, &pname, Some(port), timeout_s, ready_s).await;
         HUNG_RESTARTING.lock().retain(|(_, q)| *q != port);
-        if !(up && became_ready(&p.process.name, &pname, port).await) {
+        if !(up && became_ready(&p.process.name, &pname, port, ready_s).await) {
             crate::metrics::GW_INSTANCE_RESTART_FAILED.inc();
             log!(
                 "apps",
                 "WARNING: {pname}: did not get ready in {} s after the restart",
-                RESTART_READY_MS / 1000
+                ready_s
             );
             crate::audit::record("restart-hung-failed", &pname);
         }

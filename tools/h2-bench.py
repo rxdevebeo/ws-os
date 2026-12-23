@@ -129,4 +129,5 @@ def main():
     print(f"HTTP/2 быстрее в {res['1.1'] / res['2']:.2f} раза")
 
 
-main()
+if __name__ == "__main__":
+    main()

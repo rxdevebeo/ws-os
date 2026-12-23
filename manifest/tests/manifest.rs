@@ -3083,3 +3083,31 @@ fn file_hint_is_allowed_everywhere() {
         assert!(!p.is_quiet(nr), "{name}");
     }
 }
+
+/// Срок ответа больше срока остановки — предупреждение; умолчания — нет.
+#[test]
+fn answers_longer_than_the_stop_are_reported() {
+    let program = "[program.app]\ncommand = [\"/bin/a\"]\nprofile = \"bun\"\nport = 3000\n";
+    let cut = |text: String| Manifest::parse(&text).unwrap().cut_answers();
+    assert!(cut(program.into()).is_empty());
+    assert!(cut(format!("gateway_deadline_ms = 10000\n{program}")).is_empty());
+    let long = cut(format!("gateway_deadline_ms = 90000\n{program}"));
+    assert!(long.len() == 1 && long[0].contains("90 s") && long[0].contains("stop_timeout_s = 10"), "{long:?}");
+    assert_eq!(cut(format!("gateway_deadline_ms = 0\n{program}")).len(), 1);
+    assert!(cut(format!("gateway_deadline_ms = 90000\n{program}stop_timeout_s = 90\n")).is_empty());
+    let server = "[server.a]\nserver_name = [\"a.test\"]\nproxy_pass = \"app\"\n";
+    assert!(cut(format!("{program}{server}")).is_empty());
+    let long = cut(format!("{program}{server}proxy_read_timeout = \"2m\"\n"));
+    assert!(long.len() == 1 && long[0].contains("120 s"), "{long:?}");
+}
+
+/// Срок готовности: умолчание, свой и границы.
+#[test]
+fn start_timeout() {
+    let base = "[program.app]\ncommand = [\"/bin/a\"]\nprofile = \"bun\"\nport = 3000\n";
+    let of = |text: &str| Manifest::parse(text).map(|m| m.programs[0].start_timeout_s);
+    assert_eq!(of(base).unwrap(), 60);
+    assert_eq!(of(&format!("{base}start_timeout_s = 300\n")).unwrap(), 300);
+    assert!(of(&format!("{base}start_timeout_s = 0\n")).is_err());
+    assert!(of(&format!("{base}start_timeout_s = 601\n")).is_err());
+}
