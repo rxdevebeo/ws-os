@@ -147,6 +147,23 @@ pub fn plain_question(msg: &[u8]) -> Option<String> {
     (at == msg.len()).then_some(question.name)
 }
 
+/// Ответ, который даёт само ядро, когда спрашивать нельзя: на обычный вопрос
+/// ([`plain_question`]) — «такого имени нет» (NXDOMAIN), на вопрос о записях
+/// другого вида (MX, TXT) — «таких записей нет». Отказ в отправке резолвер musl
+/// не замечает и ждёт ответа, пока не выйдет срок; REFUSED он пропускает тоже.
+pub fn no_such_name(msg: &[u8]) -> Option<Vec<u8>> {
+    question(msg, false)?;
+    let code = if plain_question(msg).is_some() { 3 } else { 0 };
+    let (_, end) = name(msg, 12)?;
+    let mut reply = msg.get(..end + 4)?.to_vec();
+    // Ответ с рекурсией (QR, RA); от вопроса остаются RD и CD.
+    reply[2] = 0x80 | reply[2] & 0x01;
+    reply[3] = 0x80 | reply[3] & 0x10 | code;
+    // Один вопрос, записей нет — и OPT вопроса тоже.
+    reply[6..12].fill(0);
+    Some(reply)
+}
+
 /// Записей ответа, которые разбираются, не больше. Длинные ответы приходят по
 /// TCP.
 const MAX_RECORDS: u16 = 128;

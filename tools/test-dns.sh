@@ -128,8 +128,12 @@ out=$(get "$app/get?url=http://big.test:18131/")
 echo "ok   длинный ответ: musl, c-ares и Go повторяют по TCP, адреса из него — по правилу"
 
 for backend in libc c-ares; do
+    began=$(date +%s%N)
     out=$(get "$app/lookup?name=secret.evil.test&backend=$backend")
+    took=$((($(date +%s%N) - began) / 1000000))
     [[ $out != *.*.*.* ]] || fail "$backend: secret.evil.test: $out"
+    # Ответ «имени нет» — от ядра и сразу: отказа в отправке musl не замечает.
+    ((took < 2000)) || fail "$backend: отказ для secret.evil.test занял $took мс"
 done
 raw() { # что ждём, байты в hex
     local out
@@ -139,10 +143,10 @@ raw() { # что ждём, байты в hex
 api=0361706904746573740000
 head=000701000001000000000000
 raw ok "${head}${api}010001"
-raw EACCES "${head}${api}100001"                                     # TXT
-raw EACCES "${head}${api}010001736563726574"                         # хвост
-raw EACCES "${head}06736563726574${api}010001"                       # secret.api.test
-raw EACCES "00070100000100000000000103${api:2}010001"                # обещан OPT, его нет
+raw ok "${head}${api}100001"                                         # TXT: «таких записей нет», наружу не идёт
+raw ok "${head}${api}010001736563726574"                             # хвост — тоже
+raw ok "${head}06736563726574${api}010001"                           # secret.api.test: «нет такого имени»
+raw ok "00070100000100000000000103${api:2}010001"                    # обещан OPT, его нет
 raw EACCES 736563726574                                              # не DNS
 tcp() { # что ждём, байты в hex
     local out
@@ -159,7 +163,7 @@ grep -aq "DNS question about secret.evil.test: not a name in its outbound: refus
 # Время (pool.ntp.org) спрашивает само ядро.
 sleep 1
 grep -qv '^\(api\|big\).test \(1\|28\|65\)\( tcp\)\?$\|^other.test \|^pool.ntp.org ' "$work/hits" && fail "до сервера дошло: $(grep -v '^api.test\|^big.test\|^other.test\|^pool.ntp.org' "$work/hits" | head -3)"
-echo "ok   чужое имя, TXT, хвост, не DNS — отказ и по UDP, и по TCP, до сервера не доходят"
+echo "ok   чужое имя, TXT, хвост — «нет» сразу, не DNS — отказ и по UDP, и по TCP, до сервера не доходят"
 
 grep -aq "any: other.test 10.0.2.9" "$log" || fail "dns:*: $(grep -a 'any: ' "$log" | tail -1)"
 echo "ok   dns:* — любые имена"

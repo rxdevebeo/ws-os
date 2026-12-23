@@ -1491,9 +1491,11 @@ impl Socket {
         if let Some((h, peer)) = udp {
             let (ip, port) = to.or(peer).ok_or(-EDESTADDRREQ)?;
             let owner = self.owner();
-            if let Some(proc) = &owner {
-                outbound(proc, ip, port)?;
-                dns_question(proc, ip, port, data)?;
+            if let Some(proc) = &owner
+                && let Err(e) =
+                    outbound(proc, ip, port).and_then(|()| dns_question(proc, ip, port, data))
+            {
+                return self.no_such_name(h, (ip, port), data, e);
             }
             if data.len() > UDP_BUFFER / 2 {
                 return Err(-EMSGSIZE);
@@ -1535,6 +1537,30 @@ impl Socket {
         }
         let meter = self.meter.lock().clone();
         self.metered(meter, data.len(), false, |n| self.send_stream(&data[..n]))
+    }
+
+    /// Вопрос DNS-серверу машины, который задавать нельзя: наружу он не идёт,
+    /// а программа сразу читает «такого имени нет». Одной ошибки `e` мало:
+    /// резолвер musl её не замечает и ждёт ответа секундами — со всеми
+    /// запросами, где он нужен.
+    fn no_such_name(
+        &self,
+        handle: SocketHandle,
+        (ip, port): Addr,
+        data: &[u8],
+        e: i64,
+    ) -> Result<usize, i64> {
+        let server = destination(ip);
+        if e != -EACCES || port != 53 || !net::dns_servers().contains(&server) {
+            return Err(e);
+        }
+        let reply = wsos_manifest::dns::no_such_name(data).ok_or(e)?;
+        let r = self.ensure_bound();
+        if r < 0 {
+            return Err(r);
+        }
+        with_udp(handle, |s| s.deliver(&reply, IpEndpoint::new(server.into(), port)));
+        Ok(data.len())
     }
 
     fn send_stream(&self, data: &[u8]) -> Result<usize, i64> {

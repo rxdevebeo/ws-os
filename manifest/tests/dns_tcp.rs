@@ -1,6 +1,6 @@
 //! Сообщения DNS в потоке TCP (kernel/src/user/socket.rs, `DnsTcp`).
 
-use wsos_manifest::dns::{Stream, answers, frames, plain_question, query};
+use wsos_manifest::dns::{Stream, answers, frames, no_such_name, plain_question, query, question};
 
 fn framed(message: &[u8]) -> Vec<u8> {
     let mut out = (message.len() as u16).to_be_bytes().to_vec();
@@ -27,6 +27,32 @@ fn frames_are_whole_messages() {
     tail.extend_from_slice(b"secret");
     let tail = framed(&tail);
     assert_eq!(plain_question(frames(&tail).unwrap()[0]), None);
+}
+
+/// Ответ ядра на вопрос, который задавать нельзя: тот же номер и вопрос.
+#[test]
+fn no_such_name_repeats_only_the_question() {
+    let mut ask = query(0xBEEF, "secret.evil.test", 28).unwrap();
+    let end = ask.len();
+    ask[3] = 0x30; // AD и CD
+    // EDNS с cookie: в ответ не переходит.
+    ask[11] = 1;
+    ask.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8]);
+    ask.extend_from_slice(b"12345678");
+    let reply = no_such_name(&ask).unwrap();
+    assert_eq!(reply.len(), end);
+    assert_eq!(reply[2..12], [0x81, 0x93, 0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(question(&reply, true), question(&ask, false));
+    assert_eq!(answers(&reply), None);
+    // MX: имя может и быть, записей нет. Хвост вопроса в ответ не переходит.
+    let mut mx = query(1, "a.test", 15).unwrap();
+    let end = mx.len();
+    mx.extend_from_slice(b"secret");
+    let reply = no_such_name(&mx).unwrap();
+    assert_eq!((reply[2], reply[3], reply.len()), (0x81, 0x80, end));
+    // Ответ и не DNS — без ответа.
+    assert_eq!(no_such_name(&reply), None);
+    assert_eq!(no_such_name(b"secret"), None);
 }
 
 #[test]

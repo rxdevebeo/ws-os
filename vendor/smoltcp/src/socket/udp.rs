@@ -532,6 +532,23 @@ impl<'a> Socket<'a> {
         self.rx_waker.wake();
     }
 
+    /// WSOS: a datagram made by the kernel itself: the owner reads it as if
+    /// it came from `from`. `false`: no room.
+    pub fn deliver(&mut self, payload: &[u8], from: IpEndpoint) -> bool {
+        let metadata = UdpMetadata {
+            endpoint: from,
+            local_address: None,
+            meta: PacketMeta::default(),
+        };
+        let Ok(buf) = self.rx_buffer.enqueue(payload.len(), metadata) else {
+            return false;
+        };
+        buf.copy_from_slice(payload);
+        #[cfg(feature = "async")]
+        self.rx_waker.wake();
+        true
+    }
+
     /// WSOS: destination of the next datagram to send.
     pub(crate) fn next_remote(&mut self) -> Option<crate::wire::IpAddress> {
         self.tx_buffer.peek().ok().map(|(m, _)| m.endpoint.addr)
