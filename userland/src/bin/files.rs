@@ -306,7 +306,8 @@ extern "C" fn _start() -> ! {
 
         // Больше мегабайта за вызов: файл пишется и читается целиком, как в
         // Linux. Короткую запись LMDB считает отказом диска.
-        let long = &mut *(&raw mut LONG_DATA);
+        let long = &raw mut LONG_DATA;
+        let long = &mut *long;
         for (i, b) in long.iter_mut().enumerate() {
             *b = (i / 4096 + i) as u8;
         }

@@ -300,8 +300,8 @@ fn rejects_mistakes_with_line_numbers() {
             .restart
     );
     let worker = |keys: &str| Manifest::parse(&format!("{base}{keys}")).map(|m| m.programs[0].restart_always);
-    assert_eq!(worker("").unwrap(), false);
-    assert_eq!(worker("restart_always = true\n").unwrap(), true);
+    assert!(!worker("").unwrap());
+    assert!(worker("restart_always = true\n").unwrap());
     assert_eq!(
         err(&format!("{base}restart = false\nrestart_always = true\n")).1,
         "restart_always = true contradicts restart = false"
