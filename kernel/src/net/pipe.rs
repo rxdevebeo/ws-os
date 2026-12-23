@@ -16,7 +16,10 @@
 
 use crate::metrics;
 use crate::sync::IrqMutex;
-use crate::user::{budget::HeapBudget, socket::CONN_HEAP};
+use crate::user::{
+    budget::{Charge, HeapBudget},
+    socket::CONN_HEAP,
+};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -173,11 +176,15 @@ impl Drop for Inner {
 
 pub struct Pipe {
     inner: IrqMutex<Inner>,
+    /// Запись о буферах пары в куче программы: живёт, пока живы они, а не
+    /// пока открыт один из концов.
+    _heap: Option<Charge>,
 }
 
 impl Pipe {
-    fn new(to_program: usize, to_gateway: usize) -> Arc<Self> {
+    fn new(to_program: usize, to_gateway: usize, heap: Option<Charge>) -> Arc<Self> {
         Arc::new(Self {
+            _heap: heap,
             inner: IrqMutex::new(
                 "local connection",
                 Inner {
@@ -439,7 +446,10 @@ impl End {
             return Err(PipeError::WouldBlock);
         }
         let n = room.min(len);
-        if s.data[side].try_reserve(n).is_err() {
+        // Удвоением, но не дальше ёмкости: на неё рассчитан учёт кучи.
+        let (queued, held) = (s.data[side].len(), s.data[side].capacity());
+        let want = (2 * held).clamp(queued + n, s.cap[side]);
+        if held < queued + n && s.data[side].try_reserve_exact(want - queued).is_err() {
             s.starved[side] = true;
             return Err(PipeError::WouldBlock);
         }
@@ -811,7 +821,7 @@ pub fn connect(port: u16, generation: u32, to_program: usize, to_gateway: usize)
         *p = if v == u16::MAX { 49152 } else { v + 1 };
         v
     };
-    let pipe = Pipe::new(to_program, to_gateway);
+    let pipe = Pipe::new(to_program, to_gateway, None);
     let wakers = {
         let mut l = LISTENERS.lock();
         let listener = l
@@ -844,9 +854,10 @@ pub fn connect(port: u16, generation: u32, to_program: usize, to_gateway: usize)
 
 /// Анонимная пара без порта: `socketpair(AF_UNIX, SOCK_STREAM)` и `pipe2`
 /// программы (этап 12). Обе стороны — программы; порт 0 в учёт открытых
-/// соединений входной точки не попадает.
-pub fn pair(cap: usize) -> (End, End) {
-    let pipe = Pipe::new(cap, cap);
+/// соединений входной точки не попадает. `heap` — запись о буферах в куче
+/// программы (у каналов SSH её нет).
+pub fn pair(cap: usize, heap: Option<Charge>) -> (End, End) {
+    let pipe = Pipe::new(cap, cap, heap);
     (
         End {
             pipe: pipe.clone(),
@@ -1088,7 +1099,7 @@ pub fn connect_terminator(port: u16) -> Option<End> {
         *p = if v == u16::MAX { 49152 } else { v + 1 };
         v
     };
-    let pipe = Pipe::new(TERMINATOR_RESPONSE_BUFFER, TERMINATOR_REQUEST_BUFFER);
+    let pipe = Pipe::new(TERMINATOR_RESPONSE_BUFFER, TERMINATOR_REQUEST_BUFFER, None);
     let wakers = {
         let mut q = TERMINATOR_QUEUES.lock();
         let entry = q.iter_mut().find(|x| x.port == port)?;

@@ -2374,6 +2374,8 @@ pub fn socket(t: &mut Thread, domain: u64, ty: u64, protocol: u64) -> i64 {
 pub const AF_UNIX: u16 = 1;
 /// Ёмкость каждого направления пары, как у канала Linux.
 const PAIR_CAP: usize = 64 * 1024;
+/// Куча на сам канал: два сокета, ждущие.
+const PAIR_HEAP: u64 = 4096;
 
 /// Пишет два дескриптора в `sv` программы; если не вышло — закрывает их.
 fn put_pair(t: &mut Thread, sv: u64, a: i64, b: i64) -> i64 {
@@ -2398,13 +2400,15 @@ fn put_pair(t: &mut Thread, sv: u64, a: i64, b: i64) -> i64 {
 
 /// Пара сокетов программы на одном `net::pipe` (этап 12): чтение, запись,
 /// `shutdown`, epoll — как у соединения входной точки.
-fn pair_sockets(t: &Thread) -> Result<(Socket, Socket), i64> {
-    let ha = t.proc.heap.charge_conn(CONN_HEAP).ok_or(-ENOBUFS)?;
-    let hb = t.proc.heap.charge_conn(CONN_HEAP).ok_or(-ENOBUFS)?;
-    let (a, b) = pipe::pair(PAIR_CAP);
+/// `ways` — направлений, по которым пойдут данные: в счёт идут их буферы.
+/// Каналов, которыми потоки будят друг друга, у среды бывает десяток.
+fn pair_sockets(t: &Thread, ways: u64) -> Result<(Socket, Socket), i64> {
+    let bytes = ways * PAIR_CAP as u64 + PAIR_HEAP;
+    let heap = t.proc.heap.charge_conn(bytes).ok_or(-ENOBUFS)?;
+    let (a, b) = pipe::pair(PAIR_CAP, Some(heap));
     Ok((
-        Socket::with_state(AF_UNIX, State::Pipe { end: a }, Some(ha)),
-        Socket::with_state(AF_UNIX, State::Pipe { end: b }, Some(hb)),
+        Socket::with_state(AF_UNIX, State::Pipe { end: a }, None),
+        Socket::with_state(AF_UNIX, State::Pipe { end: b }, None),
     ))
 }
 
@@ -2420,7 +2424,7 @@ pub fn socketpair(t: &mut Thread, domain: u64, ty: u64, protocol: u64, sv: u64) 
     if ty & !(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return -EINVAL;
     }
-    let (a, b) = match pair_sockets(t) {
+    let (a, b) = match pair_sockets(t, 2) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -2439,7 +2443,7 @@ pub fn pipe2(t: &mut Thread, fds: u64, flags: u64) -> i64 {
     if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return -EINVAL;
     }
-    let (r, w) = match pair_sockets(t) {
+    let (r, w) = match pair_sockets(t, 1) {
         Ok(p) => p,
         Err(e) => return e,
     };

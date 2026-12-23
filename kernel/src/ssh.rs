@@ -320,9 +320,9 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
         control_write: crate::sync::AsyncLock::new("ssh control"),
     };
     let run = async {
-        let (net, net_end) = pipe::pair(NET_PIPE);
-        let (control, control_end) = pipe::pair(CONTROL_PIPE);
-        let (data, data_end) = pipe::pair(DATA_PIPE);
+        let (net, net_end) = pipe::pair(NET_PIPE, None);
+        let (control, control_end) = pipe::pair(CONTROL_PIPE, None);
+        let (data, data_end) = pipe::pair(DATA_PIPE, None);
         let process = crate::user::spawn_ssh(net_end, control_end, data_end).map_err(|e| {
             log!("ssh", "cannot start the ssh process: {e}");
             "no ssh process"

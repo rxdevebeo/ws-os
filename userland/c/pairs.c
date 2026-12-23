@@ -141,6 +141,30 @@ int main(void) {
     close(p[0]);
     close(p[1]);
 
+    /* Канал берёт из кучи ядра программы столько, сколько в нём помещается:
+     * 60 полных каналов — меньше 8 МиБ, а бесконечно их всё же не открыть. */
+    static int many[1024][2];
+    static char full[64 * 1024];
+    int opened = 0, filled = 0, why = 0;
+    while (opened < 1024) {
+        if (pipe2(many[opened], O_NONBLOCK) != 0) {
+            why = errno;
+            break;
+        }
+        opened++;
+    }
+    for (int i = 0; i < opened; i++) filled += write(many[i][1], full, sizeof full) == (ssize_t)sizeof full;
+    printf("pipes: %d opened, %d filled, errno %d\n", opened, filled, why);
+    CHECK(opened >= 60 && filled == opened, "60 pipes at once, each takes 64 KiB");
+    CHECK(why == ENOBUFS || why == EMFILE, "the number of pipes is limited");
+    for (int i = 0; i < opened; i++) {
+        close(many[i][0]);
+        close(many[i][1]);
+    }
+    CHECK(pipe2(p, 0) == 0, "closed pipes give the memory back");
+    close(p[0]);
+    close(p[1]);
+
     struct statfs sf;
     CHECK(statfs("/", &sf) == 0 && sf.f_bsize == 4096 && sf.f_blocks > 0 && sf.f_bfree <= sf.f_blocks, "statfs /");
     CHECK(statfs("/no/such/path", &sf) == -1 && errno == ENOENT, "statfs of a missing path: ENOENT");
