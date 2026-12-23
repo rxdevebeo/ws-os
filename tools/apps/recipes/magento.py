@@ -17,6 +17,7 @@ class Recipe(PhpApp):
     services = ("mariadb", "opensearch")
     variants = ("p",)
     root = "pub"
+    stored = ("/data/env.php",)
     links = {"var": "/data/var", "pub/media": "/data/media", "app/etc/env.php": "/data/env.php"}
     dirs = ("/data/var", "/data/media")
     php = ("memory_limit=1G",)

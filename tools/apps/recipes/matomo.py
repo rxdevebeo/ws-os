@@ -5,6 +5,7 @@ from _php import PhpApp
 
 class Recipe(PhpApp):
     versions = ("5.14.4", "6.0.1")
+    stored = ("/data/config/config.ini.php",)
     links = {"config": "/data/config", "tmp": "/data/tmp", "matomo.js": "/data/matomo.js", "piwik.js": "/data/piwik.js"}
     dirs = ("/data/config", "/data/tmp")
     deny = "#^/(config|tmp|core|lang|vendor|console)(/|$)#"

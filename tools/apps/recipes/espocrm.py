@@ -6,6 +6,7 @@ from _php import PhpApp
 class Recipe(PhpApp):
     versions = ("10.1.7", "10.1.8")
     root = "public"
+    stored = ("/data/data/config.php", "/data/data/config-internal.php",)
     links = {"data": "/data/data", "custom": "/data/custom", "client/custom": "/data/client-custom", "public/client": "../client"}
     dirs = ("/data/data", "/data/custom", "/data/client-custom")
     # Интерфейс REST — отдельная точка входа.

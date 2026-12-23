@@ -6,6 +6,7 @@ from _php import PhpApp
 class Recipe(PhpApp):
     versions = ("35.0.3", "35.0.4")
     services = ("mariadb", "valkey")
+    stored = ("/data/config/config.php",)
     links = {"config": "/data/config"}
     dirs = ("/data/config", "/data/files", "/data/apps")
     deny = "#^/(config|data|lib|3rdparty|templates|build|tests|console|occ|autotest|indie|db_|issue)(/|$)#"

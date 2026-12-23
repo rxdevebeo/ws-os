@@ -6,6 +6,7 @@ class Recipe(PhpApp):
     versions = ("1.30.4", "1.31.0")
     services = ("pg",)
     root = "p"
+    stored = ("/data/rss/config.php",)
     links = {"data": "/data/rss"}
     dirs = ("/data/rss",)
 

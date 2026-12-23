@@ -4,6 +4,7 @@ from _php import PhpApp
 
 class Recipe(PhpApp):
     versions = ("1.18.4", "1.18.5")
+    stored = ("/data/ost-config.php",)
     links = {"include/ost-config.php": "/data/ost-config.php"}
     deny = "#^/include/#"
     php = ("error_reporting=6135",)

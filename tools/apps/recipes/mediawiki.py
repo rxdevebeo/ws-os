@@ -5,6 +5,7 @@ from _php import PhpApp
 
 class Recipe(PhpApp):
     versions = ("1.46.5", "1.47.1")
+    stored = ("/data/LocalSettings.php",)
     links = {"LocalSettings.php": "/data/LocalSettings.php", "images": "/data/images", "cache": "/data/cache"}
     dirs = ("/data/images", "/data/cache")
     deny = "#^/(maintenance|includes|languages|vendor|tests|cache|sql|LocalSettings)#"

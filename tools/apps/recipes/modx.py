@@ -4,6 +4,7 @@ from _php import PhpApp
 
 class Recipe(PhpApp):
     versions = ("3.2.1", "3.2.2")
+    stored = ("/data/core-config/config.inc.php",)
     links = {"core/config": "/data/core-config", "core/cache": "/data/core-cache", "core/export": "/data/core-export", "core/packages": "/data/core-packages", "assets": "/data/assets", "core/components": "/data/core-components",
              "config.core.php": "/data/config.core.php", "manager/config.core.php": "/data/config.core.php", "connectors/config.core.php": "/data/config.core.php"}
     dirs = ("/data/core-config", "/data/core-cache", "/data/core-export", "/data/core-packages", "/data/assets", "/data/core-components")

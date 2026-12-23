@@ -10,6 +10,7 @@ WHOAMI = "function_exists('exec') || eval('function exec($c, &$o = null, &$r = n
 class Recipe(PhpApp):
     versions = ("8.10.3", "8.10.4")
     root = "public"
+    stored = ("/data/legacy/config.php",)
     links = {"cache": "/data/cache", "logs": "/data/logs", "tmp": "/data/tmp", "public/legacy/cache": "/data/legacy/cache", "public/legacy/custom": "/data/legacy/custom", "public/legacy/upload": "/data/legacy/upload",
              "public/legacy/config.php": "/data/legacy/config.php", "public/legacy/config_override.php": "/data/legacy/config_override.php",
              "public/legacy/suitecrm.log": "/data/legacy/suitecrm.log", "public/legacy/install.log": "/data/legacy/install.log"}

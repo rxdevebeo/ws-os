@@ -5,6 +5,7 @@ from _php import PhpApp
 
 class Recipe(PhpApp):
     versions = ("7.2.4", "7.3.0")
+    stored = ("/data/config/local.php",)
     links = {"config": "/data/config", "var": "/data/var", "media/files": "/data/media/files", "media/images": "/data/media/images"}
     dirs = ("/data/config", "/data/var", "/data/media")
     deny = "#^/(app/(?!.*/Assets/)|config|var|bin|vendor|plugins/.*\\.php|themes/.*\\.twig|translations)#"

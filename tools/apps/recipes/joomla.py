@@ -5,6 +5,7 @@ from _php import PhpApp
 
 class Recipe(PhpApp):
     versions = ("6.2.1", "6.2.2")
+    stored = ("/data/configuration.php",)
     links = {"configuration.php": "/data/configuration.php", "images/up": "/data/images", "tmp": "/data/tmp", "administrator/logs": "/data/logs",
              "cache": "/data/cache", "administrator/cache": "/data/acache"}
     dirs = ("/data/images", "/data/logs", "/data/cache", "/data/acache")

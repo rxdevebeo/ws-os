@@ -4,6 +4,7 @@ from _php import PhpApp
 
 class Recipe(PhpApp):
     versions = ("4.1.0.3", "4.1.0.4")
+    stored = ("/data/config.php", "/data/admin-config.php",)
     links = {"config.php": "/data/config.php", "admin/config.php": "/data/admin-config.php", "system/storage": "/data/storage", "image/cache": "/data/image-cache", "image/catalog": "/data/catalog"}
     dirs = ("/data/storage", "/data/image-cache", "/data/catalog")
     deny = "#^/(system|config\\.php)#"

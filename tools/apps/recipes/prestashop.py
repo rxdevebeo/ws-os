@@ -10,6 +10,7 @@ FILES = ("app/config/parameters.php", "app/config/parameters.yml", ".htaccess", 
 
 class Recipe(PhpApp):
     versions = ("9.2.1", "9.2.2")
+    stored = ("/data/shop/parameters.php",)
     links = {p: "/data/shop/" + p.replace("/", "_") for p in KEEP} | {p: "/data/shop/" + p.rsplit("/", 1)[-1].lstrip(".") for p in FILES}
     dirs = ("/data/shop",)
     deny = "#^/(var|config|app|src|vendor|classes|bin|download|log|tests|_stand)/|^/[^/]+\\.(yml|json|lock)$#"

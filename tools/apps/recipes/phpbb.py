@@ -5,6 +5,7 @@ from _php import PhpApp
 
 class Recipe(PhpApp):
     versions = ("3.3.19", "3.3.20")
+    stored = ("/data/config.php",)
     links = {"config.php": "/data/config.php", "cache": "/data/cache", "store": "/data/store", "files": "/data/files", "images/avatars/upload": "/data/avatars"}
     dirs = ("/data/cache", "/data/store", "/data/files", "/data/avatars")
     deny = "#^/(config|common)\\.php|^/(cache|files|store|includes|phpbb|vendor|config)/#"

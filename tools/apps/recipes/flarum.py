@@ -8,6 +8,7 @@ class Recipe(PhpApp):
     versions = ("2.0.0", "2.1.0")
     root = "public"
     writable = True
+    stored = ("/data/config.php",)
     links = {"config.php": "/data/config.php", "public/assets": "/data/assets"}
     php = ("memory_limit=256M",)
 

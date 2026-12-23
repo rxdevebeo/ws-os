@@ -1,7 +1,7 @@
 """Общее для сервисов на PHP: `php -S` в двух экземплярах, код только на чтение,
 данные — ссылками в /data, установка — заданием перед стартом."""
 import json, re, subprocess
-from group import App, Failed
+from group import App, DB, Failed, NAME
 
 ROUTER = r'''<?php
 // PHP выполняется только из выпуска: загруженный .php лежит в /data и не запустится.
@@ -46,6 +46,11 @@ function wsos_copy(string $from, string $to): void {
     }
 }
 foreach ({DIRS} as $d) { is_dir($d) || mkdir($d, 0755, true); }
+// Адрес базы, записанный при установке: вариант T подключается по имени.
+$old = array_diff(explode(',', getenv('DB_HOSTS') ?: ''), [getenv('DB_HOST'), '']);
+foreach ($old ? {STORED} : [] as $f) {
+    if (is_file($f) && ($was = file_get_contents($f)) !== ($now = str_replace($old, getenv('DB_HOST'), $was))) { file_put_contents($f, $now); }
+}
 '''
 
 
@@ -59,6 +64,7 @@ class PhpApp(App):
     rules = ""                # код PHP перед выбором файла: меняет $path
     dirs = ()                 # каталоги в /data
     links = {}                # путь в коде: куда ведёт
+    stored = ()               # файлы /data, где установщик записал адрес базы
     memory = 320
     writable = False          # установщик пишет рядом с собой: копия кода только у задания
     instances = 2
@@ -72,7 +78,7 @@ class PhpApp(App):
         (b.out / "_stand").mkdir(exist_ok=True)
         root = home + ("/" + self.root if self.root else "")
         (b.out / "_stand/router.php").write_text(ROUTER.replace("{ROOT}", json.dumps(root)).replace("{DENY}", php(self.deny)).replace("{FRONT}", php(self.front)).replace("{RULES}", self.rules))
-        (b.out / "_stand/setup.php").write_text("<?php\n" + COPY.replace("{DIRS}", "[" + ", ".join(php(d) for d in ("/data/tmp", *self.dirs)) + "]") + setup)
+        (b.out / "_stand/setup.php").write_text("<?php\n" + COPY.replace("{DIRS}", "[" + ", ".join(php(d) for d in ("/data/tmp", *self.dirs)) + "]").replace("{STORED}", "[" + ", ".join(php(f) for f in self.stored) + "]") + setup)
 
     def composer(self, b, command):
         b.sh("docker run --rm -u 0 -e COMPOSER_ALLOW_SUPERUSER=1 -e COMPOSER_CACHE_DIR=/cache -v /srv/apps/composer:/cache "
@@ -80,7 +86,7 @@ class PhpApp(App):
 
     def env(self, v):
         t = self.target
-        return {"DB_HOST": t.host if v == "p" else "127.0.0.1", "DB_PORT": "3306", "DB_NAME": self.name, "DB_USER": self.name, "DB_PASSWORD": self.pw,
+        return ({"DB_HOSTS": f"{DB},{NAME}"} if v == "p" else {}) | {"DB_HOST": t.host if v == "p" else "127.0.0.1", "DB_PORT": "3306", "DB_NAME": self.name, "DB_USER": self.name, "DB_PASSWORD": self.pw,
                 "SITE_URL": self.site, "ADMIN_PASSWORD": "Stand-" + self.pw[:20]}
 
     def programs(self, v):
