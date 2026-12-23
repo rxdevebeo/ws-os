@@ -37,7 +37,7 @@ int main(void) {
         perror("starts");
         return 1;
     }
-    printf("start %ld\n", (long)lseek(starts, 0, SEEK_END));
+    printf("start %ld;\n", (long)lseek(starts, 0, SEEK_END));
     for (unsigned round = 1;; ++round) {
         page[0] = (char)round;
         if (pwrite(db, page, sizeof(page), 0) < 0 || pwrite(data, page, sizeof(page), 0) < 0)

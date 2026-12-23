@@ -195,9 +195,11 @@ grep -q 'not ready: app: ready /ready: HTTP 404' <<<"$out" || fail "причин
 [[ $(get /) == v1* && $(pids) == "$now" ]] || fail "после отказа: $(get /), $(pids)"
 echo "ok   выпуск с 404 на пути готовности: подмена отменена, прежний работает"
 health=$(value user_health_restarts)
+swaps() { grep -ac 'swap: release .* as generation [0-9]*: .* files' "$log" || true; }
+swaps_before=$(swaps)
 deploy hang >"$work/hang.txt" &
 hang=$!
-until_ok 120 grep -aq 'swap: release .* as generation [0-9]*: .* files' <(tail -n +"$(grep -an 'app: ready /ready: HTTP 404' "$log" | tail -1 | cut -d: -f1)" "$log") ||
+until_ok 120 eval '(($(swaps) > swaps_before))' ||
     fail "подмена на зависший выпуск не началась: $(cat "$work/hang.txt")"
 echo write >"$work/faults"
 wait "$hang" && fail "зависший выпуск подменён: $(cat "$work/hang.txt")"

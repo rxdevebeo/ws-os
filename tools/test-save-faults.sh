@@ -95,14 +95,14 @@ boot() {
 gone() { ! kill -0 "$qemu" 2>/dev/null; }
 # Строки программы за время отказа: круг, начатый до него, не в счёт.
 rounds() {
-    grep -ac "saved [0-9]* db=" "$log" || true
+    grep -ac "saved [0-9]* db=.* bad=[0-9]*;" "$log" || true
 }
 during() { # СЕКУНД: строки, напечатанные за это время
     local from
     sleep 3
     from=$(rounds)
     sleep "$1"
-    grep -a "saved [0-9]* db=" "$log" | tail -n "+$((from + 2))"
+    grep -a "saved [0-9]* db=.* bad=[0-9]*;" "$log" | tail -n "+$((from + 2))"
 }
 
 boot
@@ -143,7 +143,7 @@ echo "ok   проба ждёт, пока том не пишет, и подтве
 out=$(console volume snapshot early </dev/null) || fail "volume snapshot: $out"
 late=$(cut -d' ' -f1,2 "$keys/release.pub")
 out=$(console "key add role=deploy expires=never $late after-snapshot" </dev/null) || fail "key add: $out"
-starts=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | awk '{ print $NF }')
+starts=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | sed -n 's/.*start \([0-9]*\);.*/\1/p')
 console volume restore early </dev/null >"$work/restore.txt" 2>&1 &
 restore=$!
 wait_log "test: the files are about to be replaced" 90 || fail "возврат не дошёл до подмены: $(cat "$work/restore.txt") $(shown)"
@@ -153,7 +153,7 @@ grep -q "the old files are in place" "$work/restore.txt" || fail "volume restore
 retry 90 gone || fail "после возврата QEMU не остановился"
 fix_disk data
 boot
-now=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | awk '{ print $NF }')
+now=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | sed -n 's/.*start \([0-9]*\);.*/\1/p')
 [[ $now == $((starts + 1)) ]] || fail "после неудачного возврата файлы не прежние: запусков $now, было $starts"
 console keys </dev/null | grep -q "after-snapshot" || fail "служебные записи не прежние: $(console keys </dev/null)"
 echo "ok   возврат к снимку не записался: файлы и служебные записи прежние"
