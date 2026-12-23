@@ -104,7 +104,10 @@ done
 [[ $ok == 3 ]] || fail "outbound_conns_to: к базе открыто $ok вместо 3"
 console ps | grep -q "^net hog:.*127.0.0.1:3306 3 of 3" || fail "ps: $(console ps | grep '^net hog')"
 # Последовательный порт отстаёт от ответов.
-for ((i = 0; i < 20; i++)); do grep -aq "base: open 3" "$log" && break; sleep 1; done
+for ((i = 0; i < 20; i++)); do
+    grep -aq "base: open 3" "$log" && grep -aq "hog: connect refused: outbound_conns_to is used up" "$log" && break
+    sleep 1
+done
 grep -aq "base: open 3" "$log" || fail "база не видела соединений"
 grep -aq "base: open 4" "$log" && fail "у базы больше трёх соединений"
 grep -aq "hog: connect refused: outbound_conns_to is used up" "$log" || fail "нет строки об отказе outbound_conns_to"
