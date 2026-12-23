@@ -1189,6 +1189,17 @@ pub fn machine_full(area: Option<&DataOwner>) -> Option<(&'static str, String)> 
         .then(|| ("the number of files of this machine", alloc::format!("{nodes} of {most}")))
 }
 
+/// Куча ядра, которой не хватило области с большим числом имён: другим
+/// программам она должна оставить долю (`Tree::set_spare`).
+pub fn names_heap(p: &crate::user::Process) -> Option<String> {
+    let area = &p.policy.data.as_ref()?.area;
+    let spare = with(p.policy.generation, |t| t.area_spare(&area_dir(area))).ok()?;
+    (spare > 0 && !crate::memory::heap_allows(spare + PAGE)).then(|| {
+        let left = spare.div_ceil(1 << 20);
+        crate::memory::heap_state() + &alloc::format!("; a program with many files leaves {left} MiB to others")
+    })
+}
+
 /// Полный счёт имён в `/tmp`, конфигах и копиях `writable` процесса:
 /// занято и предел.
 pub fn tmp_names(p: &crate::user::Process) -> Option<(usize, usize)> {

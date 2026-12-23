@@ -899,6 +899,12 @@ impl<'d, F: FileData> Tree<'d, F> {
             .map(|a| (a.used, a.limit))
     }
 
+    /// Сколько кучи область `dir` (путь глазами ядра) обязана оставить,
+    /// создавая имя; 0 — область небольшая.
+    pub fn area_spare(&self, dir: &str) -> u64 {
+        self.spare_for(&alloc::format!("{}/", self.raw_key(Cow::Borrowed(dir))))
+    }
+
     fn area_of(&self, key: &str) -> Option<usize> {
         self.areas.iter().position(|a| key.starts_with(&a.prefix))
     }

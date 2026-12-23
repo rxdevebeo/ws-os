@@ -161,6 +161,42 @@ pub fn heap_kept() -> u64 {
     heap_base() + HEAP_KEEP.load(Ordering::Relaxed)
 }
 
+/// Растит кучу заранее, пока память ещё не разобрали программы нового
+/// выпуска: сверх занятого, запаса ядра и доли соседей ([`crate::fs`]) —
+/// четверть начального размера на файлы, которые выпуск создаст.
+pub fn heap_ahead() {
+    let used = crate::metrics::HEAP_USED.get() + crate::metrics::HEAP_CACHED.get();
+    let want = used + heap_headroom() + heap_size() / 8 + heap_base() / 4;
+    if want > heap_size() && !heap_grow(want.min(heap_limit())) {
+        log!(
+            "mem",
+            "WARNING: the kernel heap may run short: {}; programs would get ENOSPC and ENOBUFS",
+            heap_state()
+        );
+    }
+}
+
+/// Почему в куче не нашлось места: занято, размер и что мешает расти.
+pub fn heap_state() -> alloc::string::String {
+    let mib = |bytes: u64| bytes >> 20;
+    let (size, limit) = (heap_size(), heap_limit());
+    let used = crate::metrics::HEAP_USED.get() + crate::metrics::HEAP_CACHED.get();
+    let (total, free) = usage();
+    let floor = total / HEAP_GROW_FLOOR;
+    let why = if size >= limit {
+        alloc::string::String::from("it cannot grow further")
+    } else if free < floor + PART_MIN {
+        alloc::format!(
+            "it does not grow: {} MiB of memory is free, {} must stay so",
+            mib(free),
+            mib(floor)
+        )
+    } else {
+        alloc::format!("it may grow to {} MiB, {} MiB of memory is free", mib(limit), mib(free))
+    };
+    alloc::format!("{} of {} MiB, {why}", mib(used), mib(size))
+}
+
 /// Возвращает машине куски кучи, в которых ничего не осталось: память
 /// кончается. Обещанное ([`heap_kept`]) и запас ядра сверх занятого остаются.
 pub fn heap_shrink() {

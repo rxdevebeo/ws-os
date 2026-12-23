@@ -668,7 +668,15 @@ fn append(file: &MemFile, data: &[u8]) -> Result<(), String> {
     let end = file.len() + data.len() as u64;
     match file.write_at(None, data) {
         Ok(at) if at == end => Ok(()),
-        _ => Err(String::from("out of memory for files")),
+        _ => Err(no_memory()),
+    }
+}
+
+/// Памяти для файла тома не нашлось: какой именно.
+fn no_memory() -> String {
+    match fs::machine_full(None) {
+        Some((what, numbers)) => format!("out of memory for files: {what}, {numbers}"),
+        None => format!("out of memory for files: the kernel heap holds {}", crate::memory::heap_state()),
     }
 }
 
@@ -744,11 +752,12 @@ impl Sink for Nowhere {
     }
 }
 
-struct IntoFile<'a>(&'a MemFile);
+/// Файл в памяти; второе поле — почему запись не удалась.
+struct IntoFile<'a>(&'a MemFile, Option<String>);
 
 impl Sink for IntoFile<'_> {
     async fn send(&mut self, data: &[u8]) -> Result<(), ()> {
-        append(self.0, data).map_err(|_| ())
+        append(self.0, data).map_err(|e| self.1 = Some(e))
     }
 }
 
@@ -782,8 +791,14 @@ async fn from_snapshot(name: &str, area: Option<String>) -> Result<Staged, Strin
                 let file = match files.get(&n.id) {
                     Some(file) => file.clone(),
                     None => {
-                        let file = MemFile::new(&[]).map_err(|_| "out of memory for files")?;
-                        let file = match source.file(n.id, &mut IntoFile(&file)).await {
+                        let file = MemFile::new(&[]).map_err(|_| no_memory())?;
+                        let mut into = IntoFile(&file, None);
+                        let read = source.file(n.id, &mut into).await;
+                        // Не поместилось в память — не ошибка чтения снимка.
+                        if let Some(why) = into.1 {
+                            return Err(format!("{}: {why}", n.path.escape_debug()));
+                        }
+                        let file = match read {
                             Ok(()) => {
                                 file.set_times(fs::Times {
                                     mtime: source.contents.times(n.id).mtime,

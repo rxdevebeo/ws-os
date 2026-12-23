@@ -205,6 +205,8 @@ const POLL_MS: u64 = 50;
 const GUARD_POLL_MS: u64 = 200;
 /// Как часто проверять, что процессов прежнего поколения не осталось, мс.
 const FREE_POLL_MS: u64 = 5_000;
+/// Столько возврат данных ждёт память сорванного выпуска.
+const FREE_WAIT_MS: u64 = 20_000;
 const SIGTERM: u32 = 15;
 
 /// Программы, которые подменяются: все, кроме терминатора TLS.
@@ -312,6 +314,8 @@ pub async fn apply_held(
             )));
         }
     }
+    // Файлы двух выпусков — в куче сразу; её росту нужна свободная память.
+    crate::memory::heap_ahead();
     // Правки конфигов с консоли: после записи выпуска их могли поменять.
     let target = next.as_ref().map_or(m, |n| n.manifest);
     let accepted = match crate::configs::accept_live(target, generation, config) {
@@ -669,6 +673,11 @@ async fn apply_stopped(
         retire(generation, &[]);
         stop(generation, false, &[]).await;
         gone(generation).await;
+        // Возврат держит в памяти вторую копию /data: сорванный выпуск место
+        // ей уступает. Отмена пробы — после возврата: сбой питания между ними
+        // оставил бы прежнему выпуску новые данные.
+        let freed = core::pin::pin!(free(generation));
+        let kept = embassy_futures::select::select(freed, crate::timer::sleep_ms(FREE_WAIT_MS)).await;
         let data = if crate::migrate::for_release(&release.sha256).is_some() {
             match crate::migrate::restore(&alloc::format!("{what} failed")).await {
                 Ok(text) => text
@@ -686,7 +695,9 @@ async fn apply_stopped(
         let back = restart_previous(old).await;
         hold(&ports, false);
         crate::release::staged_failed().await;
-        free_later(generation);
+        if matches!(kept, embassy_futures::select::Either::Second(())) {
+            free_later(generation);
+        }
         return Err(Code::ProgramFailed.with(match back {
             Ok(()) => alloc::format!(
                 "{e}: the release is cancelled; {data}; the running release serves again\n"
@@ -1048,26 +1059,29 @@ fn settle_memory() {
 /// Файлы и память поколения — когда его процессов не осталось (терминатор
 /// TLS держит поколение, в котором запущен, до своего перезапуска).
 fn free_later(generation: u32) {
-    crate::executor::spawn(async move {
-        while user::generation_alive(generation, &[]) {
-            crate::timer::sleep_ms(FREE_POLL_MS).await;
-        }
-        crate::rules::forget(generation);
-        apps::forget_manifest(generation);
-        let nodes = crate::fs::remove_generation(generation).await;
-        // Файл выпуска мог ещё уходить клиенту: его байты — память слоя.
-        while crate::assets::pinned(generation) {
-            crate::timer::sleep_ms(FREE_POLL_MS).await;
-        }
-        let staged = {
-            let mut s = STAGED.lock();
-            s.iter()
-                .position(|e| e.0 == generation)
-                .map(|i| s.remove(i).1)
-        };
-        if let Some(st) = staged {
-            st.free();
-        }
-        log!("swap", "generation {generation} freed ({nodes} files)");
-    });
+    crate::executor::spawn(free(generation));
+}
+
+/// То же, дождавшись. Прерванное начало повторить можно.
+async fn free(generation: u32) {
+    while user::generation_alive(generation, &[]) {
+        crate::timer::sleep_ms(FREE_POLL_MS).await;
+    }
+    crate::rules::forget(generation);
+    apps::forget_manifest(generation);
+    let nodes = crate::fs::remove_generation(generation).await;
+    // Файл выпуска мог ещё уходить клиенту: его байты — память слоя.
+    while crate::assets::pinned(generation) {
+        crate::timer::sleep_ms(FREE_POLL_MS).await;
+    }
+    let staged = {
+        let mut s = STAGED.lock();
+        s.iter()
+            .position(|e| e.0 == generation)
+            .map(|i| s.remove(i).1)
+    };
+    if let Some(st) = staged {
+        st.free();
+    }
+    log!("swap", "generation {generation} freed ({nodes} files)");
 }
