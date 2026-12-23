@@ -328,12 +328,13 @@ pub async fn apply_held(
         staged.free();
         crate::release::staged_failed().await;
         return Err(Code::ProgramFailed.with(alloc::format!(
-            "{}: the release is cancelled, the running one keeps serving",
-            missing.join("; ")
+            "{}: the release is cancelled, the running one keeps serving\n{}",
+            missing.join("; "),
+            crate::release::cancel_note()
         )));
     }
     let accepted = match crate::configs::accept_live(target, generation, config) {
-        Ok(v) => crate::configs::adopt(&v).await,
+        Ok(mut v) => crate::configs::adopt(&mut v).await,
         Err(e) => Err(e),
     };
     if let Err(e) = accepted {
@@ -464,7 +465,8 @@ pub async fn apply_held(
         };
         crate::migrate::over().await;
         return Err(Code::ProgramFailed.with(alloc::format!(
-            "{e}: the release is cancelled, the running one keeps serving\n{hint}{ignored}"
+            "{e}: the release is cancelled, the running one keeps serving\n{hint}{ignored}{}",
+            crate::release::cancel_note()
         )));
     }
     let up_ms = (crate::time::uptime_us() - started) / 1000;
@@ -731,10 +733,12 @@ async fn apply_stopped(
         }
         return Err(Code::ProgramFailed.with(match back {
             Ok(()) => alloc::format!(
-                "{e}: the release is cancelled; {data}; the running release serves again\n"
+                "{e}: the release is cancelled; {data}; the running release serves again\n{}",
+                crate::release::cancel_note()
             ),
             Err(b) => alloc::format!(
-                "{e}: the release is cancelled; {data}; the running release did not start again ({b}): ssh HOST reboot\n"
+                "{e}: the release is cancelled; {data}; the running release did not start again ({b}): ssh HOST reboot\n{}",
+                crate::release::cancel_note()
             ),
         }));
     }
@@ -886,7 +890,8 @@ pub async fn revert_with(why: &str, data: bool) -> Result<String, Refusal> {
         &alloc::format!("reverted: generation {back} in service, trial cancelled"),
     );
     Ok(alloc::format!(
-        "back to the previous release without a reboot (started in {up_ms} ms); the trial release is cancelled\n"
+        "back to the previous release without a reboot (started in {up_ms} ms); the trial release is cancelled\n{}",
+        crate::release::cancel_note()
     ))
 }
 
@@ -935,7 +940,8 @@ async fn revert_stopped(
     );
     match up {
         Ok(()) => Ok(alloc::format!(
-            "back to the previous release without a reboot (requests held {held_ms} ms); {data}; the trial release is cancelled\n"
+            "back to the previous release without a reboot (requests held {held_ms} ms); {data}; the trial release is cancelled\n{}",
+            crate::release::cancel_note()
         )),
         Err(e) => Err(Code::ProgramFailed.with(alloc::format!(
             "{data}; the previous release did not start: {e}"

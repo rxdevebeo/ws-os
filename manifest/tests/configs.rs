@@ -94,17 +94,22 @@ fn rights_show_new_config_files() {
     assert!(new.kept_programs(&new).is_empty());
 }
 
+/// [`put`] одной записи, когда беречь нечего.
+fn put_free(entries: &mut Vec<Edit>, new: Edit) -> Result<(), &'static str> {
+    put(entries, [new], |_| false)
+}
+
 #[test]
 fn an_edit_follows_its_release_file() {
     let mut entries = Vec::new();
-    put(&mut entries, edit("/app/my.cnf", "v1", Some("mine"))).unwrap();
+    put_free(&mut entries, edit("/app/my.cnf", "v1", Some("mine"))).unwrap();
     let text = |entries: &[Edit], base: &str| {
         active(entries, "db", "/app/my.cnf", &hash(base.as_bytes())).map(|t| t.data.to_string())
     };
     assert_eq!(text(&entries, "v1").as_deref(), Some("mine"));
     assert_eq!(text(&entries, "v2"), None);
     // Выбор для нового выпуска прежнего не трогает: откат вернёт правку.
-    put(&mut entries, edit("/app/my.cnf", "v2", None)).unwrap();
+    put_free(&mut entries, edit("/app/my.cnf", "v2", None)).unwrap();
     assert_eq!(text(&entries, "v2"), None);
     assert_eq!(text(&entries, "v1").as_deref(), Some("mine"));
     assert!(remove(&mut entries, "db", "/app/my.cnf", &hash(b"v1")));
@@ -155,11 +160,11 @@ fn an_old_edit_does_not_come_back_with_a_release() {
     for choice in [Choice::Keep, Choice::Release] {
         let mut after = entries.clone();
         for e in settle(&out.conflicts, choice).unwrap() {
-            put(&mut after, e).unwrap();
+            put_free(&mut after, e).unwrap();
         }
         assert_eq!(to_v2(&after), Outlook::default(), "{choice:?}");
         // Правка после выбора — снова вопрос.
-        put(&mut after, edit("/app/my.cnf", "v3", Some("newer"))).unwrap();
+        put_free(&mut after, edit("/app/my.cnf", "v3", Some("newer"))).unwrap();
         assert_eq!(to_v2(&after).conflicts.len(), 1);
     }
     // Правки сейчас нет: работает файл выпуска, и это записано.
@@ -170,7 +175,7 @@ fn an_old_edit_does_not_come_back_with_a_release() {
         assert!(out.conflicts.is_empty());
         assert_eq!(out.stale, [edit("/app/my.cnf", "v2", None)]);
         for e in out.stale {
-            put(&mut entries, e).unwrap();
+            put_free(&mut entries, e).unwrap();
         }
         assert!(to_v2(&entries).stale.is_empty());
     }
@@ -213,17 +218,51 @@ fn the_file_on_the_volume() {
 fn limits() {
     let mut entries = Vec::new();
     for i in 0..6 {
-        put(&mut entries, edit("/app/my.cnf", &i.to_string(), Some("x"))).unwrap();
+        put_free(&mut entries, edit("/app/my.cnf", &i.to_string(), Some("x"))).unwrap();
     }
     assert_eq!(entries.len(), 4);
     assert_eq!(entries[0].base, hash(b"2"));
     let big = "x".repeat(MAX_FILE);
     let full =
-        (0..20).find(|i| put(&mut entries, edit(&format!("/f{i}"), "v", Some(&big))).is_err());
+        (0..20).find(|i| put_free(&mut entries, edit(&format!("/f{i}"), "v", Some(&big))).is_err());
     assert_eq!(full, Some(7));
     assert!(check_text(&big).is_ok());
     assert!(check_text(&(big + "x")).is_err());
     assert!(check_text("a\0").is_err());
+}
+
+/// Правка работающего выпуска — самая старая, а выкатки одна за другой не
+/// удались: она остаётся.
+#[test]
+fn edits_in_use_are_not_pushed_out() {
+    let live = edit("/app/my.cnf", "live", Some("mine"));
+    let in_use = |e: &Edit| e.base == live.base;
+    let mut entries = vec![live.clone()];
+    for i in 0..9 {
+        put(&mut entries, [edit("/app/my.cnf", &i.to_string(), None)], in_use).unwrap();
+        assert!(entries.contains(&live), "{i}");
+    }
+    assert_eq!(entries.len(), 4);
+    // Беречь надо все: отказ, и ничего не изменилось.
+    let before = entries.clone();
+    assert!(put(&mut entries, [edit("/app/my.cnf", "x", None)], |_| true).is_err());
+    assert_eq!(entries, before);
+    // Замена записи о той же версии места не просит.
+    put(&mut entries, [edit("/app/my.cnf", "live", Some("new"))], |_| true).unwrap();
+    assert_eq!(entries.len(), 4);
+}
+
+/// Группа правок одной выкатки: все или ни одной.
+#[test]
+fn a_group_is_put_whole_or_not_at_all() {
+    let mut entries: Vec<Edit> = (0..63).map(|i| edit(&format!("/f{i}"), "v", None)).collect();
+    let before = entries.clone();
+    let pair = [edit("/a", "v", None), edit("/b", "v", None)];
+    assert!(put(&mut entries, pair.clone(), |_| false).is_err());
+    assert_eq!(entries, before);
+    entries.pop();
+    put(&mut entries, pair, |_| false).unwrap();
+    assert_eq!(entries.len(), 64);
 }
 
 #[test]

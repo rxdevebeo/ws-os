@@ -61,7 +61,10 @@ break_disk() { echo write >"$work/$1.faults"; }
 fix_disk() { rm -f "$work/$1.faults"; }
 
 export WSOS_SSH_DIR=$keys ROOTFS=$work/rootfs SECRETS=$secrets MANIFEST=$work/image.toml MEMORY=1G TIMEOUT=300 \
-    FEATURES=short-trial DATA_DISK=$data FILES_DISK=$db RELEASE_DISK=$work/releases.img
+    FEATURES=short-trial DATA_DISK=$data
+# Пустые диски ядро разбирает по порядку: /data, /db, под выпуски — последний;
+# а диск из RELEASE_DISK стоит перед диском из FILES_DISK.
+export RELEASE_DISK=$db FILES_DISK=$work/releases.img
 img=$work/wsos.img
 OUT=$img tools/build.sh >"$work/build.txt" 2>&1 || { tail -20 "$work/build.txt" >&2; exit 1; }
 console() {
@@ -101,6 +104,7 @@ during() { # СЕКУНД: строки, напечатанные за это в
 }
 
 boot
+grep -aq "db: virtio-blk 00:03.0: .*mounted on /db" "$log" || fail "/db не на своём диске: $(shown)"
 break_disk db
 lines=$(during 10)
 fix_disk db

@@ -1788,9 +1788,13 @@ async fn run_thread(mut t: Thread) {
         };
         // Бюджет процессора программы кончился — новый заход только после
         // пополнения (`cpu.rs`): программа замедляется, а не завершается.
-        // Выход процесса ждёт не дольше периода.
+        // Выход процесса пополнения не ждёт.
         if proc.cpu.exhausted() {
-            proc.cpu.throttle().await;
+            let leaving = |waker: &core::task::Waker| {
+                proc.register_exit(waker);
+                proc.exiting()
+            };
+            proc.cpu.throttle(leaving).await;
             now = crate::time::uptime_us();
             slice_start = now;
             continue;

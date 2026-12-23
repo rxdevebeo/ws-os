@@ -127,11 +127,28 @@ pub fn remove(entries: &mut Vec<Edit>, program: &str, path: &str, base: &Sha) ->
     entries.len() != before
 }
 
-/// Ставит запись вместо прежней о том же файле. При ошибке ничего не
-/// меняется.
-pub fn put(entries: &mut Vec<Edit>, new: Edit) -> Result<(), &'static str> {
+/// Ставит записи вместо прежних о тех же файлах: все или, при ошибке, ни
+/// одной. `in_use` — записи выпусков, которые работают или вернутся: место
+/// новым они не уступают, каким бы старым ни был их выпуск.
+pub fn put(
+    entries: &mut Vec<Edit>,
+    new: impl IntoIterator<Item = Edit>,
+    in_use: impl Fn(&Edit) -> bool,
+) -> Result<(), &'static str> {
     let mut next = entries.clone();
-    remove(&mut next, &new.program, &new.path, &new.base);
+    for e in new {
+        put_one(&mut next, e, &in_use)?;
+    }
+    *entries = next;
+    Ok(())
+}
+
+fn put_one(
+    next: &mut Vec<Edit>,
+    new: Edit,
+    in_use: &impl Fn(&Edit) -> bool,
+) -> Result<(), &'static str> {
+    remove(next, &new.program, &new.path, &new.base);
     // Самые старые записи о нём: их выпусков на машине давно нет.
     while next
         .iter()
@@ -139,8 +156,11 @@ pub fn put(entries: &mut Vec<Edit>, new: Edit) -> Result<(), &'static str> {
         .count()
         >= MAX_VERSIONS
     {
-        let oldest = next.iter().position(|e| e.about(&new.program, &new.path));
-        next.remove(oldest.unwrap_or(0));
+        let oldest = next
+            .iter()
+            .position(|e| e.about(&new.program, &new.path) && !in_use(e))
+            .ok_or("this file has edits for 4 releases, and the running ones may need them: release confirm or release cancel first")?;
+        next.remove(oldest);
     }
     next.push(new);
     let total: usize = next
@@ -153,7 +173,6 @@ pub fn put(entries: &mut Vec<Edit>, new: Edit) -> Result<(), &'static str> {
             "too many config edits on this machine (64 files, 512 KiB): config reset the ones not needed",
         );
     }
-    *entries = next;
     Ok(())
 }
 

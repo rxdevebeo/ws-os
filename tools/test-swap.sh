@@ -354,17 +354,25 @@ out=$(console release confirm </dev/null) || fail "release confirm после о
 echo "ok   выпуск в слот отменённой, но работающей пробы включается на ходу"
 
 # Подтверждение, пока идёт откат: действующим остаётся прежний выпуск.
-out=$(deploy v2 --live) || fail "v2 перед откатом: $out"
-reverts=$(grep -ac "WARNING: back to generation" "$log" || true)
-console release rollback </dev/null >"$work/rollback.out" 2>&1 &
-rollback_pid=$!
-for ((i = 0; i < 600; i++)); do
-    (($(grep -ac "WARNING: back to generation" "$log" || true) > reverts)) && break
-    sleep 0.1
+# На загруженной машине откат бывает быстрее входа по SSH: тогда подтверждать
+# уже нечего, и попытка повторяется.
+caught=
+for try in 1 2 3; do
+    out=$(deploy v2 --live) || fail "v2 перед откатом: $out"
+    reverts=$(grep -ac "WARNING: back to generation" "$log" || true)
+    console release rollback </dev/null >"$work/rollback.out" 2>&1 &
+    rollback_pid=$!
+    for ((i = 0; i < 600; i++)); do
+        (($(grep -ac "WARNING: back to generation" "$log" || true) > reverts)) && break
+        sleep 0.1
+    done
+    out=$(console release confirm </dev/null) || true
+    wait $rollback_pid || fail "release rollback: $(cat "$work/rollback.out")"
+    grep -q "not confirmed: the previous release is being started again" <<<"$out" && caught=1 && break
+    grep -q "no trial release is running" <<<"$out" || fail "release confirm во время отката: $out"
+    [[ $(get /) == slow ]] || fail "после отката $try не slow: $(get / || true)"
 done
-out=$(console release confirm </dev/null) || true
-grep -q "not confirmed: the previous release is being started again" <<<"$out" || fail "release confirm во время отката: $out"
-wait $rollback_pid || fail "release rollback: $(cat "$work/rollback.out")"
+[[ -n $caught ]] || fail "release confirm трижды опоздал к откату: $out"
 [[ $(get /) == slow ]] || fail "после отката не slow: $(get / || true)"
 out=$(console release confirm </dev/null) && fail "откаченный выпуск подтверждён: $out"
 out=$(console reboot </dev/null) || true

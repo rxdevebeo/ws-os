@@ -292,19 +292,23 @@ pub async fn watch(
                     pause = interval;
                     continue;
                 }
-                let name = proc.name.clone();
+                let (name, pid) = (proc.name.clone(), proc.pid);
                 drop(proc);
                 if crate::apps::restart_hung(
                     port,
+                    Some(pid),
                     &format!("health {path} failed {silent} times in a row ({why})"),
                 ) {
                     crate::metrics::USER_HEALTH_RESTARTS.inc();
                     return;
                 }
                 // Перезапускается другой экземпляр программы: этот — после.
+                // Или он из выпуска, который ещё не в работе: о нём решает
+                // подмена (`swap::ready`), а под его именем и портом
+                // отвечает исправный прежний.
                 log!(
                     "apps",
-                    "{name}: health {path}: {why}: another instance is restarting, waiting"
+                    "{name}: health {path}: {why}: not restarted now: another instance is restarting, or this one is not in service"
                 );
                 pause = interval;
                 continue;

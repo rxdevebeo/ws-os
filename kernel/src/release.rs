@@ -1610,8 +1610,44 @@ async fn cancelled_header() {
             if let Some(st) = STATE.lock().as_mut() {
                 st.unwritten = true;
             }
+            write_later();
         }
     }
+}
+
+/// Отмена пробы только в памяти: перезагрузка сейчас снова начала бы пробу.
+/// Строка для ответа — пустая, если отмена на диске.
+pub fn cancel_note() -> &'static str {
+    if !cancel_unwritten() {
+        return "";
+    }
+    "WARNING: the release disk did not save the cancellation: a reboot now may try this release again; the kernel repeats the write, release cancel does it at once\n"
+}
+
+pub fn cancel_unwritten() -> bool {
+    STATE.lock().as_ref().is_some_and(|st| st.unwritten)
+}
+
+/// Пауза между повторами записи отмены, мс.
+const REWRITE_MS: u64 = 30_000;
+
+/// Повторяет запись отмены, пока диск её не примет.
+fn write_later() {
+    static WAITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    use core::sync::atomic::Ordering;
+    if WAITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::executor::spawn(async {
+        while cancel_unwritten() {
+            crate::timer::sleep_ms(REWRITE_MS).await;
+            if cancel_unwritten() && write_header_async().await.is_ok() {
+                log!("release", "the cancelled trial is saved on the release disk");
+                crate::vaultkey::changed();
+            }
+        }
+        WAITING.store(false, Ordering::Release);
+    });
 }
 
 /// Слот, с которого загружен выпуск (`None` — контейнер образа).
@@ -1901,6 +1937,9 @@ pub fn text() -> String {
             );
         }
     }
+    if st.unwritten {
+        t.push_str("trial cancelled, but the release disk did not save it: a reboot now may try it again; release cancel repeats the write\n");
+    }
     // Взведённая проба (FAILURES О3): когда отменится.
     if let Some(s) = h.trial
         && st.running != Some((s, true))
@@ -1978,6 +2017,8 @@ fn arm_expiry(slot: u8) {
         };
         if cancelled {
             crate::vaultkey::changed();
+        } else {
+            write_later();
         }
         let msg = alloc::format!(
             "trial release in slot {} was stored {} h ago and never tried: cancelled{}",
@@ -2883,11 +2924,11 @@ pub async fn set_held(
         )));
     }
     // Правки конфигов с консоли, которых новый выпуск не знает.
-    let configs = match &manifest {
+    let mut configs = match &manifest {
         Some(m) => crate::configs::accept(m, w.section(wsos_manifest::configs::SECTION), config)?,
         None => crate::configs::Verdict::default(),
     };
-    crate::configs::adopt(&configs).await?;
+    crate::configs::adopt(&mut configs).await?;
     // Что новый манифест меняет в правах — в ответ и журнал (аудит
     // 2026-12-14, п. 3.4: раньше `release set` молчал).
     let rights = manifest_diff(RUNNING_PARTS.lock().0, w.section("manifest"));

@@ -3,11 +3,15 @@
 
 use super::names::{self, Capture};
 use super::slices::Slices;
-use super::{GENERATION, MOUNT, State, mib};
+use super::{GENERATION, KERNEL_FILES, MOUNT, State, mib};
 use crate::blk::Frame;
 use crate::fs;
+use crate::fs::MemFile;
 use crate::storage::Gate;
+use crate::sync::{AsyncGuard, AsyncLock, IrqMutex};
 use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use wsos_store::{BLOCK, Block, BlockBuf, Error, Need, NewBuf, Plan, Store};
@@ -52,21 +56,86 @@ const LEAF_HEAP: u64 = 896;
 /// На удалённое имя: его дерево ждёт разбора в трёх списках.
 const GONE_HEAP: u64 = 256;
 
-/// Подмена файлов программ перед перезагрузкой ([`last_chance`]).
+/// Подмена файлов программ целиком ([`publish`]), ещё не дошедшая до диска.
 static SWAP: AtomicU8 = AtomicU8::new(0);
+/// Прежние файлы ещё в памяти: не вышло — их вернёт [`withdraw`].
+const SWAP_WHOLE: u8 = 3;
+/// Прежних в памяти нет: попытка одна.
 const SWAP_TRIED_ONCE: u8 = 1;
 const SWAP_ABANDONED: u8 = 2;
 
-/// Файлы программ подменены целиком, прежних в памяти нет: не удастся
-/// следующая фиксация — на диске до перезагрузки остаются прежние, и
+/// Идёт фиксация — или подмена файлов: фиксация видит её всю или не видит.
+static TURN: AsyncLock = AsyncLock::new("volume commit turn");
+
+/// Служебный файл подмены: имя, новый и прежний.
+type Changed = (String, Arc<MemFile>, Option<Arc<MemFile>>);
+
+/// Служебные файлы, подменённые вместе с файлами программ: не вышла фиксация —
+/// вернутся прежние.
+static UNDO: IrqMutex<Vec<Changed>> = IrqMutex::new("volume swap", Vec::new());
+
+/// Право подменить файлы: начатая фиксация закончена, следующая ждёт.
+pub(super) async fn hold() -> AsyncGuard<'static> {
+    TURN.lock().await
+}
+
+/// Файлы программ подменены целиком, а с ними — служебные файлы `system`. До
+/// диска это дойдёт одной фиксацией или не дойдёт вовсе: без отдельной записи
+/// удалений и служебных файлов. `last` — прежних в памяти нет: не удастся
+/// первая фиксация — на диске до перезагрузки остаются прежние, и дальше
 /// записываются только служебные файлы ядра. Вызывать, когда программы
-/// остановлены, а всё прежнее зафиксировано.
-pub(super) fn last_chance() {
-    SWAP.store(SWAP_TRIED_ONCE, Ordering::Release);
+/// остановлены, под тем же [`hold`], что и подмена дерева, без ожиданий между
+/// ними.
+pub(super) fn publish(_turn: &AsyncGuard<'_>, system: Vec<(String, Arc<MemFile>)>, last: bool) {
+    let mut files = KERNEL_FILES.lock();
+    let changed = system.into_iter().map(|(name, new)| {
+        let old = match files.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, m)) => Some(core::mem::replace(m, new.clone())),
+            None => {
+                files.push((name.clone(), new.clone()));
+                None
+            }
+        };
+        (name, new, old)
+    });
+    let changed: Vec<Changed> = changed.collect();
+    drop(files);
+    *UNDO.lock() = changed;
+    SWAP.store(if last { SWAP_TRIED_ONCE } else { SWAP_WHOLE }, Ordering::Release);
+}
+
+/// Возвращает прежние служебные файлы: те, что с подмены никто не переписал.
+fn undo() {
+    let changed = core::mem::take(&mut *UNDO.lock());
+    let mut files = KERNEL_FILES.lock();
+    for (name, new, old) in changed {
+        let Some(i) = files.iter().position(|(n, m)| *n == name && Arc::ptr_eq(m, &new)) else {
+            continue;
+        };
+        match old {
+            Some(old) => files[i].1 = old,
+            None => {
+                files.remove(i);
+            }
+        }
+    }
+}
+
+/// Подмена с прежними файлами в памяти отменяется; дерево сразу за этим
+/// возвращает вызывающий, под тем же [`hold`]. `false` — поздно: она уже на
+/// диске.
+pub(super) fn withdraw(_turn: &AsyncGuard<'_>) -> bool {
+    if SWAP.load(Ordering::Acquire) != SWAP_WHOLE {
+        return false;
+    }
+    undo();
+    SWAP.store(0, Ordering::Release);
+    true
 }
 
 /// Одна фиксация; `Ok(false)` — изменений не было.
 pub(super) async fn commit(st: &mut State) -> Result<bool, Error> {
+    let _turn = TURN.lock().await;
     if SWAP.load(Ordering::Acquire) == SWAP_ABANDONED {
         return match st.torn {
             true => Err(Error::Io),
@@ -74,9 +143,16 @@ pub(super) async fn commit(st: &mut State) -> Result<bool, Error> {
         };
     }
     let r = commit_or_reclaim(st).await;
-    if SWAP.load(Ordering::Acquire) == SWAP_TRIED_ONCE {
-        let next = if r.is_ok() { 0 } else { SWAP_ABANDONED };
-        SWAP.store(next, Ordering::Release);
+    match (SWAP.load(Ordering::Acquire), &r) {
+        (SWAP_TRIED_ONCE | SWAP_WHOLE, Ok(_)) => {
+            UNDO.lock().clear();
+            SWAP.store(0, Ordering::Release);
+        }
+        (SWAP_TRIED_ONCE, Err(_)) => {
+            undo();
+            SWAP.store(SWAP_ABANDONED, Ordering::Release);
+        }
+        _ => {}
     }
     r
 }
@@ -111,7 +187,11 @@ async fn commit_or_reclaim(st: &mut State) -> Result<bool, Error> {
     if error == Error::NoSpace {
         crate::metrics::VOL_FULL.inc();
     }
-    commit_as(st, true).await?;
+    // Подмена файлов — вся или никак: ни удалений, ни служебных файлов без
+    // остального.
+    if may_erase() {
+        commit_as(st, true).await?;
+    }
     // Удалённое программами освобождает место за две контрольные точки.
     if error == Error::NoSpace && reclaim(st).await? {
         return commit_as(st, false).await;

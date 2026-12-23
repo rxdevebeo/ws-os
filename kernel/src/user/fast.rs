@@ -263,6 +263,15 @@ pub unsafe fn program_number(owner: Owner) -> u8 {
     unsafe { &*owner.proc }.cpu.number
 }
 
+/// Бюджет программы потока на этот период кончился.
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn exhausted(owner: Owner) -> bool {
+    // SAFETY: см. контракт.
+    !owner.proc.is_null() && unsafe { &*owner.proc }.cpu.exhausted()
+}
+
 /// Записывает `us` мкс на бюджет программы потока; `true` — бюджет
 /// исчерпан, потоку пора вернуться на CPU 0 (там он подождёт пополнения).
 ///

@@ -13,7 +13,7 @@
 
 use super::slices;
 use super::{
-    Contents, Entry, KERNEL_DIR, KERNEL_FILES, MOUNT, Reply, Request, ask, mib, post, sync,
+    Contents, Entry, KERNEL_DIR, MOUNT, Reply, Request, ask, mib, post, sync,
 };
 use crate::fs::{self, MemFile};
 use crate::sync::IrqMutex;
@@ -1008,9 +1008,16 @@ async fn replace_stopped(
         .filter(|(path, _)| area.as_ref().is_none_or(|a| within(path, a)))
         .map(|(path, (mode, kind))| (format!("{MOUNT}/{path}"), mode, kind))
         .collect();
+    // Данные из копии не снимают карантин и не возвращают его.
+    let mut system = staged.system;
+    system.retain(|(name, _)| *name != crate::quarantine::FILE);
+    // Дерево и служебные файлы меняются между фиксациями: на диске — либо
+    // прежнее, либо всё новое.
+    let turn = super::commit::hold().await;
     let mut old = match swap(&nodes, area.as_deref()) {
         Ok(old) => old,
         Err(e) => {
+            drop(turn);
             // Прежние файлы на месте: повторы не должны занять все снимки.
             if let Some(name) = before.filter(|_| !last) {
                 let _ = drop_snapshot(&name).await;
@@ -1018,39 +1025,33 @@ async fn replace_stopped(
             return Err(format!("cannot place the files (error {e})"));
         }
     };
+    super::commit::publish(&turn, system, last);
     // Фиксации сотни тысяч имён нужна вся куча, какая есть.
     slices::free(nodes).await;
     if last {
-        super::commit::last_chance();
         slices::free(core::mem::take(&mut old)).await;
     }
-    let old_system = {
-        let mut files = KERNEL_FILES.lock();
-        let old = files.clone();
-        for (name, file) in staged.system {
-            // Данные из копии не снимают карантин и не возвращают его.
-            if name == crate::quarantine::FILE {
-                continue;
-            }
-            files.retain(|(n, _)| *n != name);
-            files.push((name, file));
-        }
-        old
-    };
-    let synced = match sync().await {
+    drop(turn);
+    let mut synced = match sync().await {
         // Подмену уже отвергла фиксация, начатая раньше этой.
         Ok(()) if super::commit::abandoned() => Err(-ENOMEM),
         r => r,
     };
-    if synced.is_err() {
-        *KERNEL_FILES.lock() = old_system;
-        let back = !last && swap(&old, area.as_deref()).is_ok();
-        // Копия нужна, пока прежние файлы не вернулись и на диск.
-        if sync().await.is_ok()
-            && back
-            && let Some(name) = before
-        {
-            let _ = drop_snapshot(&name).await;
+    if synced.is_err() && !last {
+        let turn = super::commit::hold().await;
+        if super::commit::withdraw(&turn) {
+            let back = swap(&old, area.as_deref());
+            drop(turn);
+            // Копия нужна, пока прежние файлы не вернулись и на диск.
+            if sync().await.is_ok()
+                && back.is_ok()
+                && let Some(name) = before
+            {
+                let _ = drop_snapshot(&name).await;
+            }
+        } else {
+            // Следующая фиксация, по таймеру, удалась: подмена на диске.
+            synced = Ok(());
         }
     }
     slices::free(old).await;

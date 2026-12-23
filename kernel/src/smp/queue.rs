@@ -385,12 +385,19 @@ fn slice(
     if let Some(wait) = &mut state.wait {
         state.parked_us += wait.resumed();
     }
+    // Пока поток ждал или стоял в очереди, бюджет мог кончиться: списанное
+    // при уходе с ядра и другими потоками программы видно только здесь.
+    let mut check = true;
     let end = loop {
         if cpu.kick.swap(false, Ordering::AcqRel) {
             break End::Requeue;
         }
         let exit = if core::mem::take(&mut resume) {
             Exit::Syscall
+        // SAFETY: процесс потока жив, пока он на ядре.
+        } else if core::mem::take(&mut check) && unsafe { fast::exhausted(job.owner) } {
+            // Вызов, которого поток ждал, уже окончен, его ответ — в `ctx`.
+            break End::Finish(Ran::Preempted);
         } else {
             cpu.phase.store(2, Ordering::Relaxed);
             cpu.entries.fetch_add(1, Ordering::Relaxed);

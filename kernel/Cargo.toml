@@ -131,6 +131,8 @@ migrate-fault-test = []
 # Ядро выпуска не может прочитать свой выпуск во второй раз
 # (tools/test-kernel-release.sh).
 chain-lost-test = []
+# Подготовка файлов задания длится 5 с (`tools/test-job-races.sh`).
+slow-job-test = []
 # Паузы между записями ключа хранилища и диска выпусков: в них обрывает
 # питание tools/test-sealing.sh.
 seal-cut-test = []

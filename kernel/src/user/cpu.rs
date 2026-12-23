@@ -34,10 +34,8 @@ use crate::sync::IrqMutex;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::future::Future;
-use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use core::task::{Context, Poll};
+use core::task::Poll;
 
 /// Период пополнения, мкс (как `cfs_period_us` по умолчанию).
 pub const PERIOD_US: u64 = 100_000;
@@ -373,33 +371,29 @@ impl CpuBudget {
         self.quota_us.load(Ordering::Relaxed) != 0 && self.left_us.load(Ordering::Relaxed) <= 0
     }
 
-    /// Ждёт пополнения; время ожидания идёт в счёт ограничения.
-    pub async fn throttle(&self) {
+    /// Ждёт пополнения или конца процесса: `leaving` подписывает на него и
+    /// говорит, начался ли он. Долг программы конца не задерживает и остаётся
+    /// за ней. Время ожидания идёт в счёт ограничения.
+    pub async fn throttle(&self, leaving: impl Fn(&core::task::Waker) -> bool) {
         let start = crate::time::uptime_us();
         crate::metrics::USER_CPU_THROTTLES.inc();
         self.throttles.fetch_add(1, Ordering::Relaxed);
         {
             let _wait = pressure::Wait::new(&self.pressure.quota);
-            Refilled(self).await;
+            core::future::poll_fn(|cx| {
+                // Сначала подписка, потом проверка: пополнение или конец между
+                // ними не теряются.
+                self.refill.register(cx.waker());
+                match leaving(cx.waker()) || !self.exhausted() {
+                    true => Poll::Ready(()),
+                    false => Poll::Pending,
+                }
+            })
+            .await;
         }
         let us = crate::time::uptime_us() - start;
         self.throttled_us.fetch_add(us, Ordering::Relaxed);
         crate::metrics::USER_CPU_THROTTLED_US.add(us);
-    }
-}
-
-struct Refilled<'a>(&'a CpuBudget);
-
-impl Future for Refilled<'_> {
-    type Output = ();
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        // Сначала регистрация, потом проверка: пополнение между ними не теряется.
-        self.0.refill.register(cx.waker());
-        if self.0.exhausted() {
-            Poll::Pending
-        } else {
-            Poll::Ready(())
-        }
     }
 }
 

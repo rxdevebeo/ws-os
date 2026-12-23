@@ -192,6 +192,14 @@ fn change(
     Ok(())
 }
 
+/// Записи, которым место уступать нельзя: файлов работающего выпуска, а пока
+/// идёт проба — всех: какие файлы у действующего выпуска на диске, после
+/// перезагрузки в пробу неизвестно.
+fn in_use() -> impl Fn(&Edit) -> bool {
+    let (trial, now) = (crate::release::trial_running(), now());
+    move |e| trial || now.iter().any(|(p, f, b)| (p, f, b) == (&e.program, &e.path, &e.base))
+}
+
 fn render() -> Vec<u8> {
     let reset = crate::apps::get().and_then(|m| m.rules_reset.as_deref());
     configs::render(reset, &ENTRIES.lock())
@@ -326,6 +334,7 @@ pub async fn set(
         configs::hex(&new.sha),
         configs::hex(&now)
     );
+    let in_use = in_use();
     change(program, |entries| {
         if new.sha == base {
             configs::remove(entries, program, path, &base);
@@ -333,12 +342,13 @@ pub async fn set(
         }
         configs::put(
             entries,
-            Edit {
+            [Edit {
                 program: program.into(),
                 path: path.into(),
                 base,
                 text: Some(new.clone()),
-            },
+            }],
+            in_use,
         )
     })?;
     finish(t, program, path, &what, new.sha, restart).await
@@ -543,25 +553,31 @@ pub fn accept_live(
 }
 
 /// Записывает выбор: он относится к файлам нового выпуска и на работающий
-/// не влияет.
-pub async fn adopt(v: &Verdict) -> Result<(), Refusal> {
+/// не влияет. Всё или, при ошибке, ничего; не записалось на том — в `note`.
+pub async fn adopt(v: &mut Verdict) -> Result<(), Refusal> {
     if v.edits.is_empty() {
         return Ok(());
     }
+    let in_use = in_use();
+    let failed = |e| Code::Failed.with(e);
     {
         let mut entries = ENTRIES.lock();
-        for e in &v.edits {
-            configs::put(&mut entries, e.clone()).map_err(|e| Code::Failed.with(e))?;
-        }
+        let mut before = BEFORE.lock();
+        let mut next = entries.clone();
+        configs::put(&mut next, v.edits.iter().cloned(), &in_use).map_err(failed)?;
         // Возврат после неудачного перезапуска выбора не отменяет.
-        for (program, before) in BEFORE.lock().iter_mut() {
-            for e in v.edits.iter().filter(|e| e.program == *program) {
-                let _ = configs::put(before, e.clone());
-            }
+        let mut back = before.clone();
+        for (program, kept) in &mut back {
+            let mine = v.edits.iter().filter(|e| e.program == *program).cloned();
+            configs::put(kept, mine, &in_use).map_err(failed)?;
         }
+        (*entries, *before) = (next, back);
     }
     crate::audit::record("config", v.note.trim_end());
     let saved = save().await;
     log!("config", "choice for the new release: {saved}");
+    if crate::volume::unsaved(FILE) || !crate::volume::mounted() {
+        let _ = writeln!(v.note, "config: this choice is {saved}");
+    }
     Ok(())
 }

@@ -898,6 +898,7 @@ async fn start_as(
     let env_owned = wsos_vault::Zeroizing::new(env_owned);
     let envp: Vec<&str> = env_owned.iter().map(String::as_str).collect();
     zone_present(&envp, generation)?;
+    let checking = trial.is_some();
     let spec = program.map(|i| &m.programs[i]);
     let control = spec.and_then(|s| s.control);
     let sealed = spec
@@ -946,6 +947,16 @@ async fn start_as(
     };
     if let Some(mode) = control {
         crate::tuning::control_started(mode);
+    }
+    #[cfg(feature = "slow-job-test")]
+    if program.is_none() && !checking {
+        crate::timer::sleep_ms(5_000).await;
+    }
+    // Пока готовились файлы, машина начала останавливаться или поколение
+    // вывели: остановка этого задания не видела, и его запись попала бы в
+    // последнюю фиксацию или в снимок. Дальше до запуска ожиданий нет.
+    if program.is_none() && !checking && (user::shutting_down() || retired(generation)) {
+        return Err(user::elf::ElfError::Unsupported("stopping"));
     }
     let proc = user::spawn_path_with(name, argv[0], &argv, &envp, policy, &secret_env)?;
     // Карантин мог начаться, пока процесс создавался, и его не увидеть.
@@ -1443,7 +1454,8 @@ async fn watch_loops() {
                 }
                 crate::gateway::set_stalled(port, busy > crate::config::LOOP_STALL_MS * 1000);
                 if busy > crate::config::LOOP_HUNG_MS * 1000 {
-                    restart_hung(port, "event loop busy for 5 minutes");
+                    let pid = proc.as_ref().map(|p| p.pid);
+                    restart_hung(port, pid, "event loop busy for 5 minutes");
                 }
             }
         }
@@ -1875,7 +1887,7 @@ async fn first_ready(p: &wsos_manifest::Program, generation: u32) {
     }
 }
 
-/// Код [`run_job`]: задание с расписанием уже выполняется.
+/// Код [`run_job`]: задание уже выполняется.
 pub const JOB_BUSY: i32 = i32::MIN;
 /// Код [`run_job`]: задание или его программа в карантине.
 pub const JOB_QUARANTINED: i32 = i32::MIN + 1;
@@ -1898,12 +1910,82 @@ pub async fn stop_jobs(generation: u32) {
             log!("apps", "job {name}: {how}");
         }
     }
+    jobs_over(Some(generation)).await;
+}
+
+/// Задания расписания и консоли, начатые и не оконченные: от подготовки файлов
+/// до выхода процесса.
+static ACTIVE: IrqMutex<Vec<(&'static str, u32)>> = IrqMutex::new("active jobs", Vec::new());
+
+/// Право выполнять задание `name`: второго с тем же именем нет — у них общие
+/// файлы.
+struct Active(&'static str);
+
+impl Active {
+    fn take(name: &'static str, generation: u32) -> Option<Self> {
+        let mut all = ACTIVE.lock();
+        if all.iter().any(|(n, _)| *n == name) {
+            return None;
+        }
+        all.push((name, generation));
+        Some(Self(name))
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.lock().retain(|(n, _)| *n != self.0);
+    }
+}
+
+/// Ждёт заданий, которые остановка застала в подготовке: процесса у них не
+/// будет, но файлы они ещё готовят. Не дольше [`wsos_manifest::STOP_TIMEOUT_S`].
+async fn jobs_over(generation: Option<u32>) {
+    let until = crate::time::uptime_us() + u64::from(wsos_manifest::STOP_TIMEOUT_S) * 1_000_000;
+    let left = || -> Vec<&'static str> {
+        let all = ACTIVE.lock();
+        let ours = all.iter().filter(|(_, g)| generation.is_none_or(|own| *g == own));
+        ours.map(|(n, _)| *n).collect()
+    };
+    while !left().is_empty() {
+        if crate::time::uptime_us() >= until {
+            log!("apps", "WARNING: jobs still stopping: {}", left().join(", "));
+            return;
+        }
+        crate::timer::sleep_ms(STOP_POLL_MS).await;
+    }
 }
 
 /// Выполняет задание и ждёт его кода возврата, не дольше `timeout_s`
 /// (FAILURES П2): дольше — `SIGKILL`, код 137. Вывод — в лог ядра, как у
-/// любой программы.
+/// любой программы. Задание расписания и консоли — отдельной задачей: закрытый
+/// сеанс консоли не снимает с него ни срока, ни права на имя.
 pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
+    if matches!(job.when, When::Before(_)) {
+        return do_job(job, generation).await;
+    }
+    let Some(active) = Active::take(&job.process.name, generation) else {
+        return JOB_BUSY;
+    };
+    let result = Arc::new(IrqMutex::new("job result", None));
+    let reply = result.clone();
+    crate::executor::spawn(async move {
+        let code = do_job(job, generation).await;
+        drop(active);
+        *reply.lock() = Some(code);
+    });
+    loop {
+        if let Some(code) = result.lock().take() {
+            return code;
+        }
+        crate::timer::sleep_ms(JOB_POLL_MS).await;
+    }
+}
+
+/// Как часто [`run_job`] смотрит, окончено ли задание, мс.
+const JOB_POLL_MS: u64 = 20;
+
+async fn do_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
     use embassy_futures::select::{Either, select};
     let Some(m) = of(generation) else { return -1 };
     if held(m, &job.process) {
@@ -1912,7 +1994,7 @@ pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
     if !wait_after(m, &job.process, generation).await {
         return -1;
     }
-    if job.schedule.is_some() && user::find_process(&job.process.name).is_some() {
+    if !matches!(job.when, When::Before(_)) && user::find_process(&job.process.name).is_some() {
         return JOB_BUSY;
     }
     // `run` с консоли: программы с `tpm = "required"` ждут, и задания тоже.
@@ -2060,8 +2142,13 @@ async fn wait_after(
     let name = &process.name;
     log!("apps", "{name}: waiting for {} (after)", left.join(", "));
     let start = crate::time::uptime_us();
+    // Остановка машины ждёт и таких заданий ([`jobs_over`]).
+    let alone = |j: &wsos_manifest::Job| {
+        core::ptr::eq(&j.process, process) && !matches!(j.when, When::Before(_))
+    };
+    let job = m.jobs.iter().any(alone);
     while !left.is_empty() {
-        if retired(generation) {
+        if retired(generation) || (job && user::shutting_down()) {
             WAITING.lock().retain(|(n, _)| n != name);
             return false;
         }
@@ -2305,9 +2392,18 @@ async fn replaced_well(pname: &str, old: u32, listen: &[u16]) -> bool {
 /// пока замена слушает, вернуть в выбор.
 /// `false` — экземпляр с портом не стал готов за [`RESTART_READY_MS`].
 async fn restart_one(pname: &str, port: Option<u16>, timeout_s: u32) -> bool {
-    let Some(proc) = user::find_process(pname) else {
+    match user::find_process(pname) {
+        Some(proc) => restart_process(proc, pname, port, timeout_s).await,
+        None => true,
+    }
+}
+
+/// [`restart_one`] для процесса `proc`: за время до остановки под именем мог
+/// появиться другой.
+async fn restart_process(proc: Arc<user::Process>, pname: &str, port: Option<u16>, timeout_s: u32) -> bool {
+    if proc.finished_code().is_some() {
         return true;
-    };
+    }
     let pid = proc.pid;
     let generation = proc.policy.generation;
     // Экземпляр, который и до перезапуска не был готов (нет базы), готовым
@@ -2387,8 +2483,10 @@ async fn became_ready(program: &str, pname: &str, port: u16) -> bool {
 /// после 30 с вне выбора входной точки; аудит F8: цикл событий стоит
 /// [`crate::config::LOOP_HUNG_MS`]) — мягкий перезапуск. `false` — такого
 /// экземпляра нет или его программа уже перезапускается (и другой её
-/// экземпляр: все сразу не останавливаются).
-pub fn restart_hung(port: u16, why: &str) -> bool {
+/// экземпляр: все сразу не останавливаются). `pid` — процесс, который завис:
+/// при подмене выпуска под тем же именем и портом работают два, и
+/// перезапускать другой нельзя.
+pub fn restart_hung(port: u16, pid: Option<u32>, why: &str) -> bool {
     let Some(m) = get() else { return false };
     let Some((p, pname)) = m.programs.iter().find_map(|p| {
         instances_of(p)
@@ -2398,7 +2496,10 @@ pub fn restart_hung(port: u16, why: &str) -> bool {
     }) else {
         return false;
     };
-    if RESTARTING.lock().contains(&p.process.name) || user::find_process(&pname).is_none() {
+    let Some(proc) = user::find_process(&pname).filter(|f| pid.is_none_or(|pid| f.pid == pid)) else {
+        return false;
+    };
+    if RESTARTING.lock().contains(&p.process.name) {
         return false;
     }
     {
@@ -2413,7 +2514,7 @@ pub fn restart_hung(port: u16, why: &str) -> bool {
     crate::audit::record("restart-hung", &pname);
     let timeout_s = p.stop_timeout_s;
     crate::executor::spawn(async move {
-        let up = restart_one(&pname, Some(port), timeout_s).await;
+        let up = restart_process(proc, &pname, Some(port), timeout_s).await;
         HUNG_RESTARTING.lock().retain(|(_, q)| *q != port);
         if !(up && became_ready(&p.process.name, &pname, port).await) {
             crate::metrics::GW_INSTANCE_RESTART_FAILED.inc();
@@ -2452,7 +2553,7 @@ pub async fn stop_all() {
         }
     }
     if procs.is_empty() {
-        return;
+        return jobs_over(None).await;
     }
     for (_, port, _) in &procs {
         if let Some(port) = port {
@@ -2487,6 +2588,7 @@ pub async fn stop_all() {
         }
         crate::timer::sleep_ms(STOP_POLL_MS).await;
     }
+    jobs_over(None).await;
     log!("apps", "programs stopped in {} ms", (now() - start) / 1000);
 }
 
