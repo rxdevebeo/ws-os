@@ -25,6 +25,18 @@ export default buildConfig({
 })
 """
 
+# В имени миграции — время создания: у отдельно собранной новой версии оно
+# другое, и она создавала бы таблицы заново. У проекта эти файлы в репозитории.
+RENAME = """import fs from 'node:fs'
+for (const d of ['src/migrations-pg', 'src/migrations-lite']) {
+  for (const f of fs.readdirSync(d)) {
+    const to = f.replace(/^[0-9]{8}_[0-9]{6}_start/, '20260101_000000_start')
+    fs.renameSync(d + '/' + f, d + '/' + to)
+    if (to.endsWith('.ts')) fs.writeFileSync(d + '/' + to, fs.readFileSync(d + '/' + to, 'utf8').replace(/[0-9]{8}_[0-9]{6}_start/g, '20260101_000000_start'))
+  }
+}
+"""
+
 
 class Recipe(NodeApp):
     versions = ("3.96.0", "3.97.0")
@@ -40,6 +52,7 @@ class Recipe(NodeApp):
         full = CONFIG.replace("MIGRATIONS", "import { migrations as moves } from './migrations-pg'\nimport { migrations as steps } from './migrations-lite'").replace("PGMOVE", "prodMigrations: moves").replace("LITEMOVE", "prodMigrations: steps")
         (w / "src/payload.config.ts").write_text(plain)
         (w / "full.ts").write_text(full)
+        (w / "rename.mjs").write_text(RENAME)
         b.sh(r"""cd p/templates/blank; rm -rf 'src/app/(frontend)' src/app/my-route tests .npmrc .yarnrc playwright.config.ts vitest.config.mts vitest.setup.ts
 sed -i "s/const nextConfig: NextConfig = {/&\n  output: 'standalone',/" next.config.ts; grep -q standalone next.config.ts""")
         p = json.loads((w / "package.json").read_text())
@@ -47,7 +60,7 @@ sed -i "s/const nextConfig: NextConfig = {/&\n  output: 'standalone',/" next.con
         deps = {k.replace("mongodb", "sqlite"): x.replace("workspace:*", b.v) for k, x in p["dependencies"].items()} | {"@payloadcms/db-postgres": b.v}
         (w / "package.json").write_text(json.dumps({"name": "stand", "version": "1.0.0", "type": "module", "dependencies": deps, "devDependencies": {k: x for k, x in p["devDependencies"].items() if k in keep}}))
         self.node(b, "cd /w && npm install --no-audit --no-fund --legacy-peer-deps && export NODE_OPTIONS=--no-deprecation PAYLOAD_SECRET=build NEXT_TELEMETRY_DISABLED=1 && "
-                     "DB_KIND=pg DATABASE_URL=postgres://x npx payload migrate:create start --skip-empty && DB_KIND=lite npx payload migrate:create start --skip-empty && mv full.ts src/payload.config.ts && npx payload generate:importmap && npx next build && "
+                     "DB_KIND=pg DATABASE_URL=postgres://x npx payload migrate:create start --skip-empty && DB_KIND=lite npx payload migrate:create start --skip-empty && node rename.mjs && cat src/migrations-pg/index.ts && mv full.ts src/payload.config.ts && npx payload generate:importmap && npx next build && "
                      "cp -a .next/standalone/. /app/payload/ && mkdir -p /app/payload/.next && cp -a .next/static /app/payload/.next/ && ls -a /app/payload", args='-v "$PWD/p/templates/blank":/w')
         self.launcher(b)
 
