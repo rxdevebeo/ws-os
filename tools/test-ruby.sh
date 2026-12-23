@@ -106,6 +106,7 @@ echo "ok   check.rb: $checks проверок, YJIT работает"
 id=$(site new "Привет")
 echo "ok   Rails: CSRF, вложение 1 МиБ, JSON, очередь в потоках Puma, живая страница по WebSocket"
 echo "ok   Rails: $(site load 30)"
+grep -a "compile-cache" "$log" | grep -aq "refused" && fail "Bootsnap пишет в файлы выпуска: $(said compile-cache 1)"
 clean_log
 echo "ok   Puma под печатью, вызовов вне профиля нет, тихих ENOSYS $(metric user_syscall_quiet); память программ $(($(metric user_pages) / 256)) МиБ, до первого ответа $took с"
 

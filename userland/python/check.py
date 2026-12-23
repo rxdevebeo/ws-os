@@ -149,6 +149,27 @@ def _():
     return f"processor={platform.processor()!r}, getnode={node:#x}, find_library={lib}"
 
 
+@check("pause")
+def _():
+    import signal
+    got = []
+    signal.signal(signal.SIGUSR1, lambda *a: got.append(1))
+    # Обработчик Python выполняет главный поток, поэтому сигнал — ему.
+    main = threading.get_ident()
+    threading.Timer(0.2, lambda: signal.pthread_kill(main, signal.SIGUSR1)).start()
+    signal.pause()
+    assert got == [1], got
+    return f"dont_write_bytecode={sys.dont_write_bytecode}"
+
+
+@check("cpu-number")
+def _():
+    # На Linux — vDSO, у WS-OS — вызов getcpu: его зовут uvloop и gRPC.
+    import ctypes
+    cpu = ctypes.CDLL(None).sched_getcpu()
+    assert cpu >= 0, cpu
+
+
 @check("data")
 def _():
     import msgspec, orjson

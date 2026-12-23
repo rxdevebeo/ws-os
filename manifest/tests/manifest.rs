@@ -580,6 +580,18 @@ fn names_table_is_consistent() {
     assert_eq!(profile::number("pipe2"), Some(293));
 }
 
+/// На Linux номер процессора отдаёт vDSO, и трассы вызова не видят, а
+/// нативные модули (uvloop, gRPC, InnoDB) зовут его в любой среде.
+#[test]
+fn every_runtime_may_ask_for_its_cpu() {
+    let nr = |n: &str| u64::from(profile::number(n).unwrap());
+    for name in ["bun", "python", "node", "php", "cgo", "native", "frankenphp", "ruby", "mariadb"] {
+        let p = Profile::named(name, false).unwrap();
+        assert!(p.contains(nr("getcpu")), "{name}");
+        assert!(p.sealed().unwrap().contains(nr("getcpu")), "{name}, под печатью");
+    }
+}
+
 #[test]
 fn check_on_samples() {
     wsos_manifest::check::run(FULL.as_bytes());

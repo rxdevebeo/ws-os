@@ -260,7 +260,7 @@ fn restartable(nr: u64) -> bool {
         nr,
         7 | 23 | 232 | 270 | 271 | 281 | 441 // poll, select, epoll_wait, pselect6, ppoll, epoll_pwait, epoll_pwait2
             | 35 | 230 // nanosleep, clock_nanosleep
-            | 130 | 128 // rt_sigsuspend, rt_sigtimedwait
+            | 34 | 130 | 128 // pause, rt_sigsuspend, rt_sigtimedwait
     )
 }
 

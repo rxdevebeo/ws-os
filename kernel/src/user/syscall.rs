@@ -182,6 +182,7 @@ const SYS_RT_SIGTIMEDWAIT: u64 = 128;
 const SYS_SELECT: u64 = 23;
 const SYS_PSELECT6: u64 = 270;
 const SYS_RT_SIGSUSPEND: u64 = 130;
+const SYS_PAUSE: u64 = 34;
 const SYS_TKILL: u64 = 200;
 const SYS_TGKILL: u64 = 234;
 const SYS_SENDMMSG: u64 = 307;
@@ -595,6 +596,8 @@ pub async fn dispatch(t: &mut Thread) {
             Err(e) => e,
         },
         SYS_RT_SIGSUSPEND => signal::sigsuspend(t, a0).await,
+        // Ждёт сигнала с прежней маской.
+        SYS_PAUSE => core::future::pending().await,
         SYS_KILL => signal::kill(t, int(a0), a1),
         SYS_TKILL => signal::tgkill(t, None, int(a0), a1),
         SYS_TGKILL => signal::tgkill(t, Some(int(a0)), int(a1), a2),

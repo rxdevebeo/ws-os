@@ -82,6 +82,9 @@ if [[ ! -e $out/app-$stamp.ok ]]; then
         rm -rf storage; ln -s /data storage
         export RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1
         bin/rails assets:precompile
+        # Кеш сверяется со временем исходников, а у файлов базы в выпуске оно 0:
+        # иначе библиотека Ruby разбирается заново при каждом запуске.
+        find /usr/lib/ruby -type f -exec touch -d @0 {} +
         bundle exec bootsnap precompile --gemfile app/ lib/ config/
         rm -rf log/* tmp/pids/* tmp/cache/assets'
     touch "$out/app-$stamp.ok"

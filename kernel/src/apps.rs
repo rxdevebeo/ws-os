@@ -773,6 +773,15 @@ fn env<'a>(
     if p.profile.name == "ruby" {
         env.push(String::from("RAILS_ENV=production"));
         env.push(String::from("RACK_ENV=production"));
+        // Кэш путей Bootsnap — в файлах выпуска: дописывать его нельзя (см.
+        // ниже о Python). Кэш кода он при промахе пишет и с этим ключом.
+        env.push(String::from("BOOTSNAP_READONLY=1"));
+    }
+    // Без готового байт-кода Python при первом импорте пишет `__pycache__`
+    // рядом с модулем: в файлах выпуска это отказ и признак взлома
+    // (`breach.rs`), а клиент того запроса — под подозрением.
+    if p.profile.name == "python" {
+        env.push(String::from("PYTHONDONTWRITEBYTECODE=1"));
     }
     // Манифест и значения с консоли (`env set`, `envset.rs`).
     env.extend(crate::envset::env_for(p));

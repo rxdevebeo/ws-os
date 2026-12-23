@@ -676,6 +676,8 @@ pub const BUN: &[&str] = &[
     "preadv",
     "pwritev2",
     "preadv2",
+    // На Linux — vDSO, в трассу не попадает (`sched_getcpu`).
+    "getcpu",
 ];
 
 /// Вызовы, на которые профиль `bun` отвечает `ENOSYS` без записи в лог и без
@@ -973,6 +975,9 @@ pub const PYTHON: &[&str] = &[
     "listxattr",
     "llistxattr",
     "flistxattr",
+    // На Linux — vDSO, в трассу не попадает (`sched_getcpu`).
+    "getcpu",
+    "pause", // signal.pause
 ];
 
 /// Вызовы, на которые профиль `python` отвечает `ENOSYS` без записи в лог и
@@ -1157,6 +1162,8 @@ pub const NODE: &[&str] = &[
     "getgroups",
     "getpgrp",
     "getpriority",
+    // На Linux — vDSO, в трассу не попадает (`sched_getcpu`).
+    "getcpu",
 ];
 
 /// Вызовы, на которые профиль `node` отвечает `ENOSYS` без записи в лог и без
@@ -1337,6 +1344,8 @@ pub const PHP: &[&str] = &[
     "tkill",
     "truncate",
     "unlinkat",
+    // На Linux — vDSO, в трассу не попадает (`sched_getcpu`).
+    "getcpu",
 ];
 
 /// Вызовы, на которые профиль `php` отвечает `ENOSYS` без лога и без
@@ -1698,6 +1707,7 @@ pub const NATIVE: &[&str] = &[
     "uname",
     "unlinkat",
     "utimensat",
+    "pause",
 ];
 
 /// Вызовы, на которые профиль `native` отвечает `ENOSYS` без лога и без
@@ -1878,6 +1888,8 @@ pub const FRANKENPHP: &[&str] = &[
     "time",
     "tkill",
     "truncate",
+    // На Linux — vDSO, в трассу не попадает (`sched_getcpu`).
+    "getcpu",
 ];
 
 /// Вызовы, на которые профиль `frankenphp` отвечает `ENOSYS` без лога и без
@@ -2075,6 +2087,8 @@ pub const RUBY: &[&str] = &[
     "truncate",
     "unlinkat",
     "utimensat",
+    // На Linux — vDSO, в трассу не попадает (`sched_getcpu`).
+    "getcpu",
 ];
 
 /// Вызовы, на которые профиль `ruby` отвечает `ENOSYS` без лога и без
@@ -2273,6 +2287,8 @@ pub const MARIADB: &[&str] = &[
     "getppid",
     "sysinfo",
     "membarrier",
+    // На Linux — vDSO, в трассу не попадает (`sched_getcpu`).
+    "getcpu",
 ];
 
 /// Вызовы, на которые профиль `mariadb` отвечает `ENOSYS` без записи в лог и

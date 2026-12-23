@@ -50,7 +50,9 @@ wait_log "job check: exited with code" 600 || fail "задание check не з
 tr -d '\r' <"$log" | grep -a "check\[[0-9]*\]: FAIL" && fail "check.py: проверки не прошли"
 grep -aq "job check: exited with code 0" "$log" || fail "check.py: $(tr -d '\r' <"$log" | grep -a 'check\[' | tail -4)"
 checks=$(tr -d '\r' <"$log" | grep -ac "check\[[0-9]*\]: ok ")
-((checks >= 11)) || fail "check.py: $checks проверок из 11"
+((checks >= 13)) || fail "check.py: $checks проверок из 13"
+# Байт-код рядом с файлами выпуска ядро приняло бы за взлом.
+grep -aq "ok pause: dont_write_bytecode=True" "$log" || fail "Python пишет __pycache__: $(tr -d '\r' <"$log" | grep -a 'ok pause')"
 env_line=$(tr -d '\r' <"$log" | grep -ao '"version": "[^"]*"' | head -1)
 procs=$(tr -d '\r' <"$log" | grep -ao "check\[[0-9]*\]: ok no-processes: .*" | head -1)
 echo "ok   python check.py: $checks проверок ($env_line); ${procs#*: ok }"
