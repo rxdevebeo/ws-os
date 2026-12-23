@@ -336,6 +336,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Выпуск со своего диска (подписанный) вместо контейнера образа.
     release::set_image_site(ramdisk.site);
     let ramdisk = release::choose(ramdisk, nvme_releases, nvme_release_mirror);
+    // Ядро выпуска без его программ: программы образа с ним не проверяли.
+    if chain::chosen().is_some() && release::running_slot().is_none() {
+        log!(
+            "release",
+            "ERROR: this kernel is from a release, but the release cannot be read again: rebooting in {} s",
+            NET_RETRY_US / 1_000_000
+        );
+        serial::flush();
+        time::spin_us(NET_RETRY_US);
+        arch::reset();
+    }
     // Ядро выпуска измерило ядро образа перед переходом.
     if chain::chosen().is_none() {
         tpm::measure_image();

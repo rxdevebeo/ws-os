@@ -1777,13 +1777,22 @@ pub enum Scope {
     Space,
 }
 
-/// Учёт фиксаций, как у тома (`volume.rs`).
+/// Итог одной фиксации. Общего номера, как у тома (`volume.rs`), мало:
+/// фиксации берут разное, и удачная запись имён ничего не говорит о файле,
+/// который не записала предыдущая.
+struct Outcome(IrqMutex<Option<Result<(), i64>>>);
+
+impl Outcome {
+    const fn new() -> Self {
+        Self(IrqMutex::new("db commit", None))
+    }
+}
+
+/// Учёт фиксаций.
 struct Ctl {
-    wanted: u64,
-    started: u64,
-    finished: u64,
-    ok: u64,
-    error: i64,
+    /// Итог следующей фиксации: его ждут те, кто просит сейчас. `None` — не
+    /// просил никто.
+    next: Option<Arc<Outcome>>,
     all: bool,
     space: bool,
     files: BTreeSet<u64>,
@@ -1794,11 +1803,7 @@ struct Ctl {
 static CTL: IrqMutex<Ctl> = IrqMutex::new(
     "db commits",
     Ctl {
-        wanted: 0,
-        started: 0,
-        finished: 0,
-        ok: 0,
-        error: 0,
+        next: None,
         all: false,
         space: false,
         files: BTreeSet::new(),
@@ -1812,7 +1817,7 @@ pub async fn commit(scope: Scope) -> Result<(), i64> {
     if !mounted() {
         return Err(EIO);
     }
-    let (seq, waker) = {
+    let (outcome, waker) = {
         let mut c = CTL.lock();
         match scope {
             Scope::Names => {}
@@ -1822,17 +1827,16 @@ pub async fn commit(scope: Scope) -> Result<(), i64> {
                 c.files.insert(ino);
             }
         }
-        let seq = c.started + 1;
-        c.wanted = c.wanted.max(seq);
-        (seq, c.committer.take())
+        let outcome = c.next.get_or_insert_with(|| Arc::new(Outcome::new())).clone();
+        (outcome, c.committer.take())
     };
     if let Some(w) = waker {
         w.wake();
     }
     poll_fn(|cx| {
         let mut c = CTL.lock();
-        if c.finished >= seq {
-            return Poll::Ready(if c.ok >= seq { Ok(()) } else { Err(c.error) });
+        if let Some(r) = *outcome.0.lock() {
+            return Poll::Ready(r);
         }
         if !c.waiters.iter().any(|w| w.will_wake(cx.waker())) {
             c.waiters.push(cx.waker().clone());
@@ -1848,7 +1852,7 @@ async fn committer() {
     loop {
         let wanted = poll_fn(|cx| {
             let mut c = CTL.lock();
-            if c.wanted > c.started {
+            if c.next.is_some() {
                 return Poll::Ready(());
             }
             c.committer = Some(cx.waker().clone());
@@ -1861,12 +1865,11 @@ async fn committer() {
             embassy_futures::select::Either::First(())
         );
         let idle = !asked && !reaping;
-        let (seq, all, space, files) = {
+        let (outcome, all, space, files) = {
             let mut c = CTL.lock();
-            c.started += 1;
             let all = core::mem::take(&mut c.all) || idle;
             let space = core::mem::take(&mut c.space) || idle;
-            (c.started, all, space, core::mem::take(&mut c.files))
+            (c.next.take(), all, space, core::mem::take(&mut c.files))
         };
         let start = crate::time::uptime_us();
         let mut result = write_changes(all, &files, &mut owed).await;
@@ -1896,10 +1899,8 @@ async fn committer() {
         });
         let waiters = {
             let mut c = CTL.lock();
-            c.finished = seq;
-            match result {
-                Ok(_) => c.ok = seq,
-                Err(e) => c.error = errno(e),
+            if let Some(outcome) = outcome {
+                *outcome.0.lock() = Some(result.map(|_| ()).map_err(errno));
             }
             core::mem::take(&mut c.waiters)
         };

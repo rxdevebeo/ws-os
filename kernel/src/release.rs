@@ -852,10 +852,11 @@ pub fn choose(
             }
         }
         // Ядро выпуска уже работает: слот не бракуется и другой не берётся.
-        // Без программ выпуска проба не подтвердится, и её отменят следующие
-        // загрузки.
+        // Без программ выпуска машина перезагрузится (`main.rs`), и пару ядра
+        // и программ снова выберет ядро образа; проба ограничена счётом.
         if let Some(c) = &chained {
             let refused = match &loaded {
+                _ if cfg!(feature = "chain-lost-test") => Some("chain-lost-test"),
                 Ok((_, sha256)) if *sha256 == c.release => None,
                 Ok(_) => Some("the release changed since the image kernel read it"),
                 Err(e) => Some(*e),
@@ -863,7 +864,7 @@ pub fn choose(
             if let Some(e) = refused {
                 log!(
                     "release",
-                    "ERROR: slot {}: {e}: image bundle for this boot",
+                    "ERROR: slot {}: {e}",
                     slot_name(slot)
                 );
                 break;

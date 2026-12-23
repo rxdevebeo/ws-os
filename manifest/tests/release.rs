@@ -215,6 +215,45 @@ fn rollback_tries_the_previous_release_or_drops_the_trial() {
     );
 }
 
+/// Отменённая и неподтвердившаяся проба — не прежний выпуск: откат к ней не
+/// ведёт. Подтверждённый выпуск остаётся им и после неудачного возврата.
+#[test]
+fn rollback_never_returns_to_an_unconfirmed_release() {
+    let mut h = Header::default();
+    h.stored(0, 100, "first", [1; 32]);
+    h.choose();
+    assert!(h.confirm(0));
+    let ends: [fn(&mut Header); 2] = [
+        |h| assert!(h.cancel()),
+        |h| {
+            for _ in 0..=MAX_TRIAL_BOOTS {
+                h.choose();
+            }
+        },
+    ];
+    for end in ends {
+        let mut h = h.clone();
+        h.stored(1, 200, "second", [2; 32]);
+        end(&mut h);
+        // Признак переживает запись на диск.
+        let mut h = Header::decode(&h.encode()).unwrap();
+        assert!(h.rollback().unwrap_err().contains("never confirmed"));
+        assert_eq!(h.trial, None);
+        // Повтор — новой записью; после подтверждения назад — к первому.
+        h.stored(1, 200, "second", [2; 32]);
+        h.choose();
+        assert!(h.confirm(1));
+        assert!(h.rollback().unwrap().contains("slot A"));
+        end(&mut h);
+        assert!(h.rollback().is_ok(), "первый был подтверждён");
+    }
+    // Заголовок прежнего ядра о подтверждении не говорит: откат разрешён.
+    h.stored(1, 200, "second", [2; 32]);
+    h.cancel();
+    h.slots[1].confirmed = None;
+    assert!(Header::decode(&h.encode()).unwrap().rollback().is_ok());
+}
+
 #[test]
 fn base_sits_at_the_end_of_the_slot_and_the_header_remembers_it() {
     use wsos_manifest::bundle::BaseRef;

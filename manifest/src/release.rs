@@ -103,6 +103,9 @@ pub struct Slot {
     /// по ним откат видит заранее, что прежний выпуск не запустит программ.
     /// `None` — неизвестно (записан до этого поля или манифест не разобран).
     pub floors: Option<Floors>,
+    /// Был ли этот выпуск подтверждён: откат ведёт только к такому. `None` —
+    /// неизвестно (заголовок записало прежнее ядро).
+    pub confirmed: Option<bool>,
 }
 
 /// Нижние границы, которые выпуск должен пройти на томе (`apps::format_refusal`).
@@ -161,7 +164,10 @@ const FLOORS_AT: usize = 344;
 const REVOKED_AT: usize = 360;
 /// Смещение эпох ОС слотов ([`Floors::os_epoch`]): u32 на слот, значение + 1.
 const OS_EPOCH_AT: usize = REVOKED_AT + REVOKED_MAX * 32;
-const _: () = assert!(OS_EPOCH_AT + 2 * 4 <= 504);
+/// Смещение признаков [`Slot::confirmed`]: байт на слот, 0 — неизвестно, 1 —
+/// нет, 2 — да.
+const CONFIRMED_AT: usize = OS_EPOCH_AT + 2 * 4;
+const _: () = assert!(CONFIRMED_AT + 2 <= 504);
 
 /// Блоков на базу длиной `len`.
 pub fn base_blocks(len: u64) -> u64 {
@@ -234,6 +240,11 @@ impl Header {
                 release_epoch: e - 1,
                 os_epoch: os.checked_sub(1),
             });
+            s.confirmed = match b[CONFIRMED_AT + i] {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            };
         }
         let mut bases = [None, None];
         for (i, base) in bases.iter_mut().enumerate() {
@@ -296,6 +307,7 @@ impl Header {
                 let o = OS_EPOCH_AT + i * 4;
                 b[o..o + 4].copy_from_slice(&os.to_le_bytes());
             }
+            b[CONFIRMED_AT + i] = s.confirmed.map_or(0, |c| 1 + u8::from(c));
         }
         for (i, base) in self.bases.iter().enumerate() {
             if let Some(r) = base {
@@ -403,6 +415,7 @@ impl Header {
             return false;
         }
         self.active = Some(slot);
+        self.slots[usize::from(slot)].confirmed = Some(true);
         self.trial = None;
         self.trial_boots = 0;
         self.trial_hold = false;
@@ -434,6 +447,7 @@ impl Header {
             },
             sha256: Some(sha256),
             floors: None,
+            confirmed: Some(false),
         };
         self.trial = Some(slot);
         self.trial_boots = 0;
@@ -471,6 +485,12 @@ impl Header {
         let other = self.target();
         if self.slots[usize::from(other)].len == 0 {
             return Err("the other slot is empty: nothing to roll back to");
+        }
+        // Отменённая или неподтвердившаяся проба — не прежний выпуск.
+        if self.slots[usize::from(other)].confirmed == Some(false) {
+            return Err(
+                "the release in the other slot was never confirmed: nothing to roll back to; to try it again: release set",
+            );
         }
         self.trial = Some(other);
         self.trial_boots = 0;

@@ -7,6 +7,8 @@
 #   - после подтверждения выпуск без ядра принимается только с
 #     --image-kernel, --live с другим ядром — отказ;
 #   - ядро, которое падает при старте: две пробы и возврат к прежнему;
+#   - ядро, которое не прочитало свой выпуск: программы образа с ним не
+#     запускаются, две пробы и возврат;
 #   - ядро, которое перестало доходить до тома, будучи действующим: после
 #     трёх таких загрузок тот же выпуск работает с ядром образа;
 #   - --image-kernel: снова ядро образа, данные тома на месте;
@@ -16,7 +18,7 @@
 #   - база ядра (KASLR) не повторяется ни у ядра образа, ни у ядра выпуска.
 #   DATA_BUS  blk, scsi, nvme: через что ядро выпуска заново берёт диски
 #   FIRMWARE  bios или uefi
-#   KERNELS   каталог с new.kernel и broken.kernel прошлого прогона: не собирать
+#   KERNELS   каталог с k-*.kernel прошлого прогона: не собирать
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
@@ -87,6 +89,7 @@ kernel() { # kernel ИМЯ [ФИЧИ]
 }
 kernel new short-trial
 kernel broken early-panic-test
+kernel lost chain-lost-test
 BUN=$BUN ROOTFS="$keys/rootfs" tools/bun-rootfs.sh >/dev/null
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$keys/rootfs")
 
@@ -102,6 +105,7 @@ release() { # release ИМЯ [КЛЮЧИ wsos bundle]
 }
 release new --kernel "$work/k-new.kernel"
 release broken --kernel "$work/k-broken.kernel"
+release lost --kernel "$work/k-lost.kernel"
 release plain
 new_sha=$(sha256sum "$work/k-new.kernel" | cut -c1-16)
 wsos_bundle "$work/x.img" --kernel "$BUN" >"$work/x.txt" 2>&1 && fail "wsos bundle взял ядром чужой ELF"
@@ -236,6 +240,23 @@ serves /check || fail "после отката программа не отве�
 out=$(console release </dev/null)
 grep -q "^kernel: $new_sha from the release in slot A" <<<"$out" || fail "после отката не прежнее ядро: $out"
 echo "ok   ядро, падающее при старте: две пробы, затем прежний выпуск со своим ядром"
+
+out=$(set_release lost) || fail "release set: $out"
+out=$(console reboot </dev/null) || fail "reboot: $out"
+retry 60 gone || fail "после reboot QEMU не остановился"
+for boots in 1 2; do
+    WSOS_READY_LOG="the release cannot be read again: rebooting" boot
+    retry 60 gone || fail "ядро без своего выпуска не перезагрузилось: $(shown)"
+    grep -aq "apps: " "$log" && fail "с ядром выпуска запущены программы образа: $(shown)"
+done
+boot
+wait_log "was not confirmed in 2 boots: back to" 60 || fail "нет отката: $(shown)"
+serves /check || fail "после отката программа не отвечает: $(shown)"
+out=$(console release </dev/null)
+grep -q "^kernel: $new_sha from the release in slot A" <<<"$out" || fail "после отката не прежнее ядро: $out"
+out=$(console release rollback </dev/null) && fail "откат к неподтверждённой пробе принят: $out"
+grep -q "never confirmed" <<<"$out" || fail "release rollback: $out"
+echo "ok   ядро без своего выпуска: программы образа не запущены, две пробы и прежний выпуск; откат к пробе — отказ"
 
 out=$(set_release plain --image-kernel) || fail "release set --image-kernel: $out"
 grep -q "^kernel: back to the one of the image" <<<"$out" || fail "release set --image-kernel: $out"

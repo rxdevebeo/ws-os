@@ -128,6 +128,9 @@ short-trial = []
 # Возврат данных и удаление снимка миграции отказывают, пока на томе есть
 # снимок fault-restore или fault-forget (tools/test-migrate.sh).
 migrate-fault-test = []
+# Ядро выпуска не может прочитать свой выпуск во второй раз
+# (tools/test-kernel-release.sh).
+chain-lost-test = []
 # Паузы между записями ключа хранилища и диска выпусков: в них обрывает
 # питание tools/test-sealing.sh.
 seal-cut-test = []

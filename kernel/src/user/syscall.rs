@@ -440,6 +440,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_FCHMOD => files::fchmod(t, a0, a1),
         // Файлы в памяти; том /data (этап 10) фиксируется на диск целиком —
         // возврат после сброса кэша диска. Без тома — сбрасывать нечего.
+        SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS if files::get(t, a0).is_none() => -files::EBADF,
         SYS_FSYNC | SYS_FDATASYNC | SYS_SYNC | SYS_SYNCFS => {
             let stored = match nr {
                 SYS_SYNC => None,
@@ -775,6 +776,8 @@ fn optional_timespec(t: &Thread, addr: u64) -> Result<Option<u64>, i64> {
 
 /// Фиксация тома по просьбе программы.
 async fn sync(t: &Thread) -> Result<(), i64> {
+    // Как в Linux: ожидание диска сигнал не прерывает.
+    t.sig.shield(true);
     let _wait = super::pressure::Wait::new(&t.proc.cpu.pressure.disk);
     match t.proc.policy.data.clone() {
         Some(owner) => crate::volume::sync_for(&owner).await,
@@ -838,7 +841,8 @@ async fn db_call(t: &mut Thread, nr: u64, [fd, a1, a2, a3, _, a5]: [u64; 6]) -> 
         SYS_PREADV2 => (Call::Read, true, (a3 as i64 != -1).then_some(a3)),
         SYS_PWRITEV2 => (Call::Write, true, (a3 as i64 != -1).then_some(a3)),
         SYS_FSYNC | SYS_FDATASYNC => (Call::Sync, false, None),
-        SYS_SYNC | SYS_SYNCFS => {
+        SYS_SYNCFS => return dbfile::sync_store(t, fd).await,
+        SYS_SYNC => {
             dbfile::sync_all(t).await;
             return None;
         }

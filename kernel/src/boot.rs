@@ -318,9 +318,10 @@ pub fn begin() -> bool {
                         st.rolled_back.push(image);
                         st.clean = true;
                     }
-                    let _ = save().await;
-                    let _ = crate::volume::sync().await;
-                    let _ = crate::dbstore::commit(crate::dbstore::Scope::All).await;
+                    if let Err(e) = save().await {
+                        log!("boot", "the rollback mark is not saved (error {e})");
+                    }
+                    let _ = save_data().await;
                     crate::serial::flush();
                     crate::arch::reset()
                 }
@@ -750,6 +751,19 @@ pub async fn confirm_later() {
         }
         if bad.is_empty() {
             crate::metrics::BOOT_UNHEALTHY.set(0);
+            // Подтверждение стирает путь назад, а том не принял бы ни данных
+            // нового выпуска, ни границ версий: проба ждёт диска.
+            if crate::release::trial_running() {
+                let lost = unsaved().await;
+                if !lost.is_empty() {
+                    hold(&mut held, &alloc::format!("not saved: {}", lost.join(", ")));
+                    crate::timer::sleep_ms(RECHECK_MS).await;
+                    continue;
+                }
+                if !current() {
+                    return;
+                }
+            }
             // Идёт `release set` или `release live`: его проба не наша.
             // Иначе таймер загрузки, дождавшись замка выпуска, подтвердил бы
             // выпуск, только что записанный подменой, без её пробы (поколение
@@ -770,8 +784,14 @@ pub async fn confirm_later() {
             if held && !crate::release::trial_running() {
                 return;
             }
-            confirm_now().await;
-            return;
+            let c = confirm_now().await;
+            if c.saved.is_ok() {
+                return;
+            }
+            // Счётчик загрузок не записан: следующая сочла бы эту
+            // неподтверждённой.
+            crate::timer::sleep_ms(RECHECK_MS).await;
+            continue;
         }
         crate::metrics::BOOT_UNHEALTHY.set(1);
         let why = crate::status::join(&bad);
@@ -868,22 +888,90 @@ async fn stop_clean() {
     // Сверенное время — в RTC (до секунды ожидания): следующая загрузка
     // начнётся с него, даже без сети.
     crate::clock::save_rtc().await;
+    // Сначала данные программ: об отказе остаётся запись в журнале на томе.
+    // `clean` — «остановка намеренная», а не «всё сохранено».
+    let _ = save_data().await;
     if crate::volume::mounted() {
         STATE.lock().clean = true;
         if let Err(e) = save().await {
             log!("boot", "clean reboot mark not saved (error {e})");
         }
         crate::logfile::flush().await;
-        let _ = crate::volume::sync().await;
+        if let Err(e) = crate::volume::sync().await {
+            log!("boot", "WARNING: the end of the log is not saved on the volume (error {e})");
+        }
     }
-    let _ = crate::dbstore::commit(crate::dbstore::Scope::All).await;
     crate::serial::flush();
+}
+
+/// Сколько ждать ответа хранилищ в [`unsaved`], мс: диск может молчать.
+const SAVE_WAIT_MS: u64 = 10_000;
+/// Попыток записать данные перед остановкой и пауза между ними.
+const SAVE_TRIES: u32 = 3;
+const SAVE_PAUSE_MS: u64 = 1_000;
+
+/// Фиксирует все подключённые хранилища; строки — о тех, что не приняли
+/// данных. Пусто — всё, что изменено до вызова, на дисках.
+pub async fn unsaved() -> Vec<String> {
+    use crate::{dbstore, filestore, volume};
+    let mut lost = Vec::new();
+    let mut check = |name: &str, r: Option<Result<(), i64>>| match r {
+        Some(Ok(())) => {}
+        Some(Err(e)) => lost.push(alloc::format!("{name} (error {e})")),
+        None => lost.push(alloc::format!("{name} (the disk does not answer)")),
+    };
+    if volume::mounted() {
+        check("/data", in_time(volume::sync()).await);
+    }
+    if dbstore::mounted() {
+        check("/db", in_time(dbstore::commit(dbstore::Scope::All)).await);
+    }
+    if filestore::mounted() {
+        check("/files", in_time(filestore::commit()).await);
+    }
+    lost
+}
+
+async fn in_time<T>(work: impl Future<Output = T>) -> Option<T> {
+    use embassy_futures::select::{Either, select};
+    match select(work, crate::timer::sleep_ms(SAVE_WAIT_MS)).await {
+        Either::First(r) => Some(r),
+        Either::Second(()) => None,
+    }
+}
+
+/// Данные программ — на диски перед остановкой машины; `false` — часть не
+/// записана, и это в журнале.
+async fn save_data() -> bool {
+    let mut lost = unsaved().await;
+    for _ in 1..SAVE_TRIES {
+        if lost.is_empty() {
+            return true;
+        }
+        crate::timer::sleep_ms(SAVE_PAUSE_MS).await;
+        lost = unsaved().await;
+    }
+    if lost.is_empty() {
+        return true;
+    }
+    let lost = lost.join(", ");
+    log!("boot", "WARNING: the last writes are lost, not saved: {lost}");
+    crate::audit::record("boot", &alloc::format!("stopped with unsaved data: {lost}"));
+    false
+}
+
+/// Что вышло из подтверждения загрузки.
+pub struct Confirmed {
+    /// О пробном выпуске; `None` — подтверждать было нечего.
+    pub release: Option<String>,
+    /// Записан ли на том сброшенный счётчик загрузок.
+    pub saved: Result<(), i64>,
 }
 
 /// Загрузка подтверждена (здорова через [`HEALTHY_MS`] или владелец
 /// подтвердил выпуск с консоли, `release confirm`): счётчик 0, пробный
 /// выпуск — действующий.
-pub async fn confirm_now() -> Option<String> {
+pub async fn confirm_now() -> Confirmed {
     let released = crate::release::confirm().await;
     crate::metrics::BOOT_TRIAL_HELD.set(0);
     // Проба подтверждена (не «слот держит другой контейнер»): прежнее
@@ -895,7 +983,10 @@ pub async fn confirm_now() -> Option<String> {
         log!("release", "{t}");
     }
     if !crate::volume::mounted() {
-        return released;
+        return Confirmed {
+            release: released,
+            saved: Ok(()),
+        };
     }
     // Работает не действующий выпуск (заголовок не записался или проба
     // отменена и ждёт перезагрузки): границы не поднимаются, иначе
@@ -912,22 +1003,31 @@ pub async fn confirm_now() -> Option<String> {
             "the running release is not the one in effect: its versions and SSH port are not recorded"
         );
     }
-    {
+    let attempts = {
         let mut st = STATE.lock();
-        st.attempts = 0;
+        let attempts = core::mem::replace(&mut st.attempts, 0);
         // Проба не стала действующей: её порт ещё не прежний.
         if settled {
             st.ssh_port = crate::config::ssh_port();
         }
-    }
-    match save().await {
+        attempts
+    };
+    let saved = save().await;
+    match saved {
         Ok(()) => {
             crate::metrics::BOOT_ATTEMPTS.set(0);
             log!("boot", "boot confirmed");
         }
-        Err(e) => log!("boot", "boot confirmation not saved (error {e})"),
+        Err(e) => {
+            // На диске прежний счётчик: `boot` показывает его.
+            STATE.lock().attempts = attempts;
+            log!("boot", "boot confirmation not saved (error {e})");
+        }
     }
-    released
+    Confirmed {
+        release: released,
+        saved,
+    }
 }
 
 /// Команда консоли `boot confirm`: подтвердить загрузку сейчас, не дожидаясь
@@ -940,10 +1040,16 @@ pub async fn confirm_console() -> Result<String, Refusal> {
         ));
     }
     crate::audit::record("boot", "confirmed from the console");
-    let released = confirm_now().await;
+    let done = confirm_now().await;
     let mut t = String::new();
-    if let Some(r) = released {
+    if let Some(r) = done.release {
         let _ = writeln!(t, "{r}");
+    }
+    if let Err(e) = done.saved {
+        return Err(Code::Failed.with(alloc::format!(
+            "{t}boot NOT confirmed: the volume did not save it (error {e}); it is tried again every {} s",
+            RECHECK_MS / 1000
+        )));
     }
     t.push_str(if crate::volume::mounted() {
         "boot confirmed\n"

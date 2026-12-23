@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Том /data или диск /db не принимает записей (tools/nbd-faults.py), в QEMU:
+#   - fsync и syncfs говорят об ошибке своего диска, а не соседнего, и удачная
+#     фиксация имён не прячет ошибку файла; syncfs с чужим номером — EBADF;
+#   - boot confirm и reboot говорят, что не записано;
+#   - проба выпуска ждёт, пока том снова пишет, и подтверждается сама;
+#   - остановка с неисправным диском оставляет запись в журнале.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source tools/env.sh
+source tools/qemu-server.sh
+
+mkdir -p out
+work=$(mktemp -d out/test-save-faults.XXXXXX)
+keys=$(mktemp -d)
+secrets=$keys/secrets
+qemu=
+disks=()
+off() {
+    [[ -n $qemu ]] || return 0
+    kill "$qemu" 2>/dev/null || true
+    wait "$qemu" 2>/dev/null || true
+    qemu=
+}
+cleanup() {
+    off
+    ((!${#disks[@]})) || kill "${disks[@]}" 2>/dev/null || true
+    rm -rf "$keys"
+}
+trap cleanup EXIT
+mkdir -p "$secrets/audit" "$secrets/release" "$work/rootfs/bin"
+for k in host_ed25519 client release; do ssh-keygen -q -t ed25519 -N "" -C "wsos-test-$k" -f "$keys/$k"; done
+cp "$keys/client.pub" "$keys/authorized_keys"
+cp "$keys/release.pub" "$secrets/release/ed25519.pub"
+python3 -c 'import secrets; print(secrets.token_hex(32))' >"$secrets/audit/key"
+gcc -Wall -Wextra -Werror -static -O2 userland/c/save-faults.c -o "$work/rootfs/bin/save-faults" -pthread
+truncate -s 160M "$work/data.img" "$work/releases.img" "$work/db.img"
+cat >"$work/image.toml" <<'TOML'
+volume = true
+audit = true
+
+[program.app]
+command = ["/bin/save-faults"]
+profile = "unrestricted"
+threads = 4
+db = true
+db_mib = 32
+TOML
+{ echo "# выпуск"; cat "$work/image.toml"; } >"$work/next.toml"
+wsos_bundle "$work/next.img" --rootfs "$work/rootfs" --manifest "$work/next.toml" >/dev/null
+ssh-keygen -q -Y sign -f "$keys/release" -n wsos-release "$work/next.img" </dev/null
+
+port=$((HOST_PORT + 20))
+for d in data db; do
+    python3 -I tools/nbd-faults.py "$port" "$work/$d.img" "$work/$d.faults" >"$work/nbd-$d.log" 2>&1 &
+    disks+=($!)
+    declare "$d"=nbd://127.0.0.1:$port
+    port=$((port + 1))
+done
+break_disk() { echo write >"$work/$1.faults"; }
+fix_disk() { rm -f "$work/$1.faults"; }
+
+export WSOS_SSH_DIR=$keys ROOTFS=$work/rootfs SECRETS=$secrets MANIFEST=$work/image.toml MEMORY=1G TIMEOUT=300 \
+    FEATURES=short-trial DATA_DISK=$data FILES_DISK=$db RELEASE_DISK=$work/releases.img
+img=$work/wsos.img
+OUT=$img tools/build.sh >"$work/build.txt" 2>&1 || { tail -20 "$work/build.txt" >&2; exit 1; }
+console() {
+    timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@"
+}
+retry() {
+    local n=$1
+    shift
+    for ((i = 0; i < n; i++)); do
+        "$@" && return 0
+        sleep 1
+    done
+    return 1
+}
+wait_log() { retry "$2" grep -aq "$1" "$log"; }
+shown() { grep -a "boot:\|release:\|db:\|volume:\|saved " "$log" | tail -20; }
+n=0
+boot() {
+    [[ $n == 0 ]] || cp "$log" "$work/boot$n.log"
+    n=$((n + 1))
+    start_server save-faults "$img"
+    trap cleanup EXIT
+    wait_log "saved [0-9]* db=0 dbfs=0 data=0 datafs=0 bad=9;" 90 || fail "программа не пишет: $(shown)"
+}
+gone() { ! kill -0 "$qemu" 2>/dev/null; }
+# Строки программы за время отказа: круг, начатый до него, не в счёт.
+rounds() {
+    grep -ac "saved [0-9]* db=" "$log" || true
+}
+during() { # СЕКУНД: строки, напечатанные за это время
+    local from
+    sleep 3
+    from=$(rounds)
+    sleep "$1"
+    grep -a "saved [0-9]* db=" "$log" | tail -n "+$((from + 2))"
+}
+
+boot
+break_disk db
+lines=$(during 10)
+fix_disk db
+[[ $(wc -l <<<"$lines") -ge 5 ]] || fail "мало кругов при отказе /db: $lines"
+grep -v " db=[1-9][0-9]* dbfs=[1-9][0-9]* data=0 datafs=0 " <<<"$lines" && fail "отказ /db скрыт или достался /data"
+echo "ok   /db не пишет: fsync и syncfs на /db — ошибка, на /data — успех ($(wc -l <<<"$lines") кругов)"
+
+break_disk data
+lines=$(during 10)
+out=$(console boot confirm </dev/null) && fail "boot confirm при отказе тома: $out"
+grep -q "boot NOT confirmed: the volume did not save it" <<<"$out" || fail "boot confirm: $out"
+fix_disk data
+[[ $(wc -l <<<"$lines") -ge 5 ]] || fail "мало кругов при отказе /data: $lines"
+grep -v " db=0 dbfs=0 data=[1-9][0-9]* datafs=[1-9][0-9]* " <<<"$lines" && fail "отказ /data скрыт или достался /db"
+out=$(console boot confirm </dev/null) || fail "boot confirm на исправном томе: $out"
+echo "ok   /data не пишет: ошибка только на /data; boot confirm — отказ, затем удача"
+
+out=$(cat "$work/next.img.sig" "$work/next.img" | console release set) || fail "release set: $out"
+out=$(console reboot </dev/null) || fail "reboot: $out"
+grep -q "WARNING" <<<"$out" && fail "предупреждение на исправных дисках: $out"
+retry 60 gone || fail "после reboot QEMU не остановился"
+boot
+break_disk data
+wait_log "trial release not confirmed automatically: not saved: /data" 90 || fail "проба не ждёт тома: $(shown)"
+sleep 8
+grep -aq "confirmed: it is in effect" "$log" && fail "проба подтверждена при отказе тома"
+out=$(console release </dev/null)
+grep -q "^running: slot A (trial boot" <<<"$out" || fail "проба не идёт: $out"
+fix_disk data
+wait_log "confirmed: it is in effect" 60 || fail "проба не подтверждена на исправном томе: $(shown)"
+wait_log "boot: boot confirmed" 20 || fail "загрузка не подтверждена: $(shown)"
+echo "ok   проба ждёт, пока том не пишет, и подтверждается, когда он исправен"
+
+break_disk db
+sleep 1
+out=$(console reboot </dev/null) || fail "reboot: $out"
+grep -q "WARNING: not saved: /db (error" <<<"$out" || fail "reboot молчит о /db: $out"
+retry 90 gone || fail "после reboot QEMU не остановился"
+grep -aq "the last writes are lost, not saved: /db" "$log" || fail "остановка молчит о /db: $(shown)"
+fix_disk db
+boot
+out=$(console boot </dev/null)
+grep -q "^crashed boots in the last hour: 0" <<<"$out" || fail "намеренная остановка посчитана сбоем: $out"
+echo "ok   остановка с неисправным /db: предупреждение в ответе и запись в журнале"
+
+off
+cp "$log" "$work/boot$n.log"
+grep -l "EXCEPTION\|panicked" "$work"/boot*.log && fail "ошибка в логе ядра"
+rm -rf "$work"
+echo "ok   save-faults"

@@ -394,12 +394,22 @@ async fn sync(t: &mut Thread, fd: u64) -> Option<i64> {
     Some(dbstore::commit(scope).await.err().unwrap_or(0))
 }
 
-/// `sync` и `syncfs`: всё хранилище.
-pub async fn sync_all(t: &Thread) {
-    if t.proc.policy.db.is_some() {
-        let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
-        let _ = dbstore::commit(Scope::All).await;
+/// `syncfs`: всё хранилище, если `fd` из него.
+pub async fn sync_store(t: &Thread, fd: u64) -> Option<i64> {
+    match &files::get(t, fd)?.kind {
+        FileKind::Db(_) => {}
+        FileKind::StoreDir(d) if d.db => {}
+        _ => return None,
     }
+    t.sig.shield(true);
+    let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
+    Some(dbstore::commit(Scope::All).await.err().unwrap_or(0))
+}
+
+/// `sync`: всё хранилище; об ошибке этот вызов не сообщает.
+pub async fn sync_all(t: &Thread) {
+    let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
+    let _ = dbstore::commit(Scope::All).await;
 }
 
 /// Участвует ли `fd` как файл `/db` в передаче между дескрипторами (sendfile,

@@ -1041,6 +1041,15 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         Id::Reboot => {
             crate::audit::record("boot", "reboot from the console");
             log!("boot", "reboot from the console");
+            // Перезагрузка бывает и лечением диска: не отказ, а предупреждение.
+            let lost = crate::boot::unsaved().await;
+            if !lost.is_empty() {
+                let _ = writeln!(
+                    text,
+                    "WARNING: not saved: {}: these writes are lost unless the disk recovers before the programs stop",
+                    lost.join(", ")
+                );
+            }
             crate::boot::leave();
             crate::executor::spawn(async {
                 // Ответ успевает уйти; том — зафиксировать с отметкой
@@ -1473,8 +1482,25 @@ async fn confirm(out: &Out<'_, '_>) -> Result<String, Refusal> {
             crate::status::join(&bad)
         )));
     }
-    let text = crate::boot::confirm_now().await.ok_or_else(no_trial)?;
-    Ok(alloc::format!("{text}\n"))
+    if limited {
+        let lost = crate::boot::unsaved().await;
+        if !lost.is_empty() {
+            return Err(Code::Unhealthy.with(alloc::format!(
+                "not saved: {}; a restricted key does not confirm the trial release now (an admin key does)",
+                lost.join(", ")
+            )));
+        }
+    }
+    let done = crate::boot::confirm_now().await;
+    let mut text = done.release.ok_or_else(no_trial)?;
+    text.push('\n');
+    if let Err(e) = done.saved {
+        let _ = writeln!(
+            text,
+            "WARNING: the volume did not save the confirmed boot (error {e}): versions of the release may be not recorded"
+        );
+    }
+    Ok(text)
 }
 
 /// Счётчики `ИМЯ ЧИСЛО` построчно — в один объект.
