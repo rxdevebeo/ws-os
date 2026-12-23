@@ -1119,6 +1119,7 @@ async fn free(generation: u32) {
     }
     crate::rules::forget(generation);
     apps::forget_manifest(generation);
+    apps::forget_generation(generation);
     let nodes = crate::fs::remove_generation(generation).await;
     // Файл выпуска мог ещё уходить клиенту: его байты — память слоя.
     while crate::assets::pinned(generation) {

@@ -274,6 +274,16 @@ pub fn job_failed(generation: u32) -> Option<(&'static str, i32)> {
     let first = failed.iter().find(|(g, ..)| *g == generation)?;
     Some((first.1, first.2))
 }
+
+/// Поколение освобождено: записи о его заданиях не нужны, а номера
+/// поколений не повторяются — таблицы росли бы с каждой подменой. `RETIRED`
+/// остаётся: опоздавшая задача не должна принять его за живое.
+pub fn forget_generation(generation: u32) {
+    JOB_FAILED.lock().retain(|(g, ..)| *g != generation);
+    JOBS_DONE.lock().retain(|(g, _)| *g != generation);
+    MIGRATED.lock().retain(|g| *g != generation);
+}
+
 /// Манифест есть, но не разобран: загрузка нездорова (`boot.rs`), пробный
 /// выпуск с таким манифестом откатывается.
 static MANIFEST_ERROR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -1758,7 +1768,7 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
         }
         extra.push(alloc::format!("WSOS_INSTANCE={k}"));
         let name: &'static str = if p.instances > 1 {
-            Box::leak(alloc::format!("{}.{k}", p.process.name).into_boxed_str())
+            instance_name(&p.process.name, k)
         } else {
             &p.process.name
         };
@@ -1843,6 +1853,20 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
             Ok(proc)
         }));
     }
+}
+
+/// Имя экземпляра `k`. Живёт вечно, поэтому одно и то же — одна строка на все
+/// подмены выпуска.
+fn instance_name(program: &str, k: u16) -> &'static str {
+    static NAMES: IrqMutex<Vec<&'static str>> = IrqMutex::new("instance names", Vec::new());
+    let name = alloc::format!("{program}.{k}");
+    let mut names = NAMES.lock();
+    if let Some(known) = names.iter().find(|n| **n == name) {
+        return known;
+    }
+    let name: &'static str = Box::leak(name.into_boxed_str());
+    names.push(name);
+    name
 }
 
 /// Программы, чьи задания `before` прошли: (поколение, имя).
