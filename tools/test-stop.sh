@@ -6,7 +6,8 @@
 #     одному, все ответы 200, начатые медленные запросы (/work 2 с) доходят;
 #   - то же при instances = 1: пока замена поднимается, запросы ждут во
 #     входной точке, а не получают 502;
-#   - reboot с консоли: начатый медленный запрос доходит до перезагрузки.
+#   - reboot с консоли: начатый медленный запрос доходит до перезагрузки,
+#     новым командам консоль отказывает.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -121,13 +122,18 @@ for n in 2 1; do
 done
 
 # reboot: начатый медленный запрос доходит, программы остановлены до сброса.
-curl --silent --max-time 30 --write-out '%{http_code}' "$app/work?ms=3000" >"$work/slow.out" &
+curl --silent --max-time 30 --write-out '%{http_code}' "$app/work?ms=8000" >"$work/slow.out" &
 slow_pid=$!
 sleep 0.5
 console reboot >/dev/null || true
+# Машина ещё останавливается: менять что-либо поздно, смотреть можно.
+code=0
+out=$(console release) || code=$?
+[[ $code == 5 && $out == *"the machine is restarting"* ]] || fail "release после reboot: $code $out"
+console ps >/dev/null || fail "ps после reboot"
 wait $slow_pid || true
-grep -q "work 3000 ms" "$work/slow.out" || fail "reboot оборвал начатый запрос: $(cat "$work/slow.out")"
+grep -q "work 8000 ms" "$work/slow.out" || fail "reboot оборвал начатый запрос: $(cat "$work/slow.out")"
 wait_log "apps: programs stopped in" 30 || fail "reboot без мягкой остановки: $(grep -a 'apps:\|user:' "$log" | tail -3)"
-echo "ok   reboot: начатый запрос дошёл, программы остановлены ($(grep -ao 'programs stopped in [0-9]* ms' "$log"))"
+echo "ok   reboot: начатый запрос дошёл, новым командам отказано, программы остановлены ($(grep -ao 'programs stopped in [0-9]* ms' "$log"))"
 grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
 echo "ok   stop"

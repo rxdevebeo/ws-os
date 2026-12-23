@@ -948,6 +948,7 @@ async fn replace(staged: Staged, turn: Turn, what: &'static str) -> Result<Strin
                 crate::audit::record("volume", &format!("{what} failed: {why}"));
             }
         }
+        crate::boot::leave();
         *reply.lock() = Some(done);
         // Ответ успевает уйти.
         crate::timer::sleep_ms(500).await;

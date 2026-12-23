@@ -493,6 +493,7 @@ async fn swap(areas: BTreeSet<String>, what: String, turn: Turn) -> Result<Strin
         };
         log!("db", "{text}");
         crate::audit::record("db", &text);
+        crate::boot::leave();
         *reply.lock() = Some(done);
         // Ответ успевает уйти.
         crate::timer::sleep_ms(500).await;

@@ -831,8 +831,24 @@ pub async fn power_off_clean() -> ! {
     crate::arch::halt_forever()
 }
 
+/// Остановка машины решена: команды консоли больше не принимаются.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// Перезагрузка или выключение начнётся сейчас. Программы останавливаются до
+/// `stop_timeout_s`, и всё это время консоль ещё отвечает: команда, начатая
+/// тут, пропала бы без ответа, а `release` показала бы прежний выпуск тому,
+/// кто ждёт новой загрузки.
+pub fn leave() {
+    LEAVING.store(true, Ordering::Release);
+}
+
+pub fn leaving() -> bool {
+    LEAVING.load(Ordering::Acquire)
+}
+
 /// Мягкая остановка программ, отметка `clean` на томе, фиксация тома.
 async fn stop_clean() {
+    leave();
     // Программы — мягко: начатые запросы, SIGTERM, `stop_timeout_s`
     // (FAILURES П14); их последние записи попадают в фиксацию тома ниже.
     crate::apps::stop_all().await;

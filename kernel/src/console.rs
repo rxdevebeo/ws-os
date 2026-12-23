@@ -560,6 +560,13 @@ async fn run(out: &mut Out<'_, '_>, command: &str) -> Result<u32, ()> {
             record(out, "ssh-command", command);
             match commands::parse(command) {
                 Ok(_) if !clean => Err("control or invisible characters in the command".into()),
+                // Смотреть, чего ждёт остановка, можно.
+                Ok(call)
+                    if crate::boot::leaving()
+                        && !matches!(call.command.id, Id::Log | Id::Watch | Id::Ps | Id::Metrics) =>
+                {
+                    Err(Code::Busy.with("the machine is restarting or shutting down: wait until it is back"))
+                }
                 Ok(call) => spend(out, &call).await.map(|()| call),
                 Err(e) => Err(e),
             }
@@ -1032,6 +1039,7 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         Id::Reboot => {
             crate::audit::record("boot", "reboot from the console");
             log!("boot", "reboot from the console");
+            crate::boot::leave();
             crate::executor::spawn(async {
                 // Ответ успевает уйти; том — зафиксировать с отметкой
                 // штатной перезагрузки (не считается сбоем, `boot.rs`).

@@ -172,6 +172,10 @@ code and the next command are in the last line of the text. The exit code of
 
 255 is an error of `ssh` itself: there is no connection.
 
+From the moment a restart is ordered until the machine goes down, every command
+except `log`, `watch`, `ps` and `metrics` is refused with `busy`: repeat it when the
+machine is back.
+
 ### Commands and effects
 
 `commands` prints the table by which the kernel parses a line and checks the
