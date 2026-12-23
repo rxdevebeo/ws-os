@@ -11,6 +11,7 @@
 //! - Служебные файлы ядра (`.wsos/`: секреты, ключи входа, сертификаты,
 //!   правила) выгружаются только по `--system`.
 
+use super::slices;
 use super::{
     Contents, Entry, KERNEL_DIR, KERNEL_FILES, MOUNT, Reply, Request, ask, mib, post, sync,
 };
@@ -49,6 +50,7 @@ const REVOKED: &str = "release-revoked";
 const MAX_SYSTEM_FILES: usize = 64;
 /// Страниц за одно чтение снимка.
 const BATCH: u32 = 32;
+const ENOMEM: i64 = 12;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFREG: u32 = 0o100_000;
 const S_IFLNK: u32 = 0o120_000;
@@ -494,6 +496,15 @@ fn within(path: &str, dir: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Есть ли в куче место ещё под одно имя с файлом. Числом имена не
+/// ограничены: сколько их помещалось на томе, решали `data_files` программ, и
+/// своя же копия тома обязана загрузиться обратно.
+fn name_fits(path: &str) -> Result<(), String> {
+    crate::memory::heap_allows(path.len() as u64 + 1024)
+        .then_some(())
+        .ok_or_else(|| String::from("out of kernel memory for the names of files"))
+}
+
 impl Staged {
     fn wants(&self, path: &str) -> bool {
         self.area.as_ref().is_none_or(|a| within(path, a))
@@ -519,9 +530,7 @@ impl Staged {
                 Some(_) => return Err(format!("{}: not a directory", path[..i].escape_debug())),
                 None => {
                     // Каждый неявный каталог — тоже узел (проход 3, L1).
-                    if self.nodes.len() >= fs::MAX_CREATED_NODES {
-                        return Err(String::from("too many files"));
-                    }
+                    name_fits(path)?;
                     let dir = (S_IFDIR | 0o755, TreeKind::Dir);
                     self.nodes.insert(String::from(&path[..i]), dir);
                 }
@@ -536,9 +545,7 @@ impl Staged {
         if repeated {
             return Err(format!("{}: twice in the archive", path.escape_debug()));
         }
-        if self.nodes.len() >= fs::MAX_CREATED_NODES {
-            return Err(String::from("too many files"));
-        }
+        name_fits(path)?;
         self.nodes.insert(String::from(path), (mode, kind));
         Ok(())
     }
@@ -782,17 +789,26 @@ fn swap(new: &Nodes, area: Option<&str>) -> Result<Nodes, i64> {
     // области заново не создают.
     let areas = super::Areas::of_manifest();
     let mut said = Vec::new();
+    // Списки прежних и новых имён и сами новые имена — в куче ядра.
+    let cost = |path: &str| path.len() as u64 + 512;
+    let mut need: u64 = new.iter().map(|(p, ..)| cost(p)).sum();
     let r = fs::with(crate::apps::live(), |t| {
         let prefix = format!("{MOUNT}/");
         let ours = |p: &str| match area {
             Some(a) => p.strip_prefix(&prefix).is_some_and(|p| within(p, a)),
             None => p.starts_with(&prefix),
         };
+        need += t.iter().filter(|(p, _)| ours(p)).map(|(p, _)| cost(p)).sum::<u64>();
+        if !crate::memory::heap_allows(need) {
+            return Err(-ENOMEM);
+        }
         let old: Nodes = t
             .iter()
             .filter(|(p, _)| ours(p))
             .map(|(p, n)| (String::from(p), n.mode, n.kind.clone()))
             .collect();
+        // Как при загрузке тома: его имена — сверх запаса, оставленного программам.
+        t.grow_node_limit(new.len().saturating_sub(old.len()));
         clear(t, &old);
         for (i, (path, mode, kind)) in new.iter().enumerate() {
             if let Err(e) = t.insert(path.clone(), kind.clone(), *mode) {
@@ -934,10 +950,15 @@ async fn replace_stopped(staged: Staged, what: &str, keep_old: bool) -> Result<S
         }
         old
     };
-    if let Err(e) = sync().await {
+    let synced = sync().await;
+    if synced.is_err() {
         *KERNEL_FILES.lock() = old_system;
         let _ = swap(&old, area.as_deref());
         let _ = sync().await;
+    }
+    slices::free(old).await;
+    slices::free(nodes).await;
+    if let Err(e) = synced {
         return Err(if e == -28 {
             String::from("no free space on the volume")
         } else {

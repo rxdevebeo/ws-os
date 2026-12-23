@@ -2,6 +2,7 @@
 //! запись на диск — пока ядро обслуживает сеть и программы.
 
 use super::names::{self, Capture};
+use super::slices::Slices;
 use super::{GENERATION, MOUNT, State, mib};
 use crate::blk::Frame;
 use crate::fs;
@@ -28,8 +29,6 @@ impl BlockBuf for Buf {
 
 type Writes = Vec<(u64, Buf)>;
 
-/// Сколько времени копировать страницы подряд, не уступая исполнителю.
-const SLICE_US: u64 = 1_000;
 /// Столько скопированных страниц пишется на диск, не дожидаясь остальных:
 /// снимок 400 МиБ не занимает ещё столько же памяти.
 const BATCH: usize = 2048;
@@ -109,7 +108,17 @@ fn kernel_reserve(blocks: u64) -> u64 {
 /// программ остаются несохранёнными.
 async fn commit_as(st: &mut State, kernel_only: bool) -> Result<bool, Error> {
     let mut capture = names::gather(st, kernel_only)?;
-    if !names::differs(st, &capture) && !st.store.dirty() {
+    let r = commit_capture(st, &mut capture, kernel_only).await;
+    capture.let_go().await;
+    r
+}
+
+async fn commit_capture(
+    st: &mut State,
+    capture: &mut Capture,
+    kernel_only: bool,
+) -> Result<bool, Error> {
+    if !names::differs(st, capture) && !st.store.dirty() {
         capture.saved = true;
         st.half = false; // незафиксированного в хранилище нет
         return Ok(false);
@@ -117,11 +126,11 @@ async fn commit_as(st: &mut State, kernel_only: bool) -> Result<bool, Error> {
     if st.disks.held() {
         return Err(Error::Invalid("mirror writes are held"));
     }
-    room(st, &capture, kernel_only).await?;
+    room(st, capture, kernel_only).await?;
     // Отсюда часть изменений уже в хранилище: без остальных их не записать.
     st.torn |= !kernel_only;
     st.half = true;
-    let r = carry(st, &capture).await;
+    let r = carry(st, capture).await;
     // Список изменений разошёлся с хранилищем: следующая фиксация сверит всё.
     st.lost = matches!(
         r,
@@ -189,10 +198,12 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
 
 /// Переносит снимок в хранилище и фиксирует его.
 async fn carry(st: &mut State, c: &Capture) -> Result<(), Error> {
-    let links = names::apply(st, c)?;
+    let links = names::apply(st, c).await?;
     let mut writes: Writes = links.into_iter().map(|(b, d)| (b, Buf::Meta(d))).collect();
-    let mut since = crate::time::uptime_us();
+    let mut slices = Slices::new();
     for f in &c.files {
+        // И файлы без страниц: их бывают тысячи.
+        slices.step().await;
         let id = f.file.id();
         if !st.holds(Some(id), &f.file) {
             continue; // удалён
@@ -230,12 +241,8 @@ async fn carry(st: &mut State, c: &Capture) -> Result<(), Error> {
             if writes.len() >= BATCH {
                 st.disks.write(&mut writes).await?;
                 writes.clear();
-            } else if crate::time::uptime_us() - since < SLICE_US {
-                continue;
-            } else {
-                crate::user::yield_now().await;
             }
-            since = crate::time::uptime_us();
+            slices.step().await;
         }
     }
     let due = st.store.leaves() + st.store.changed_files() >= st.leaves;

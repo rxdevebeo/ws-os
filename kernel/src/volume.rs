@@ -46,6 +46,7 @@ pub mod archive;
 mod commit;
 mod disks;
 mod names;
+mod slices;
 mod upkeep;
 
 pub use upkeep::{Contents, Entry};

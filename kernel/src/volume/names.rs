@@ -6,6 +6,7 @@
 //! зависит от числа файлов тома. Сверка ([`apply`]) приводит хранилище к
 //! дереву и повторяема: после ошибки посередине следующая доделает начатое.
 
+use super::slices::{self, Slices};
 use super::{KERNEL_DIR, KERNEL_FILES, MOUNT, State};
 use crate::fs::{self, MemFile, Times};
 use crate::storage::Gate;
@@ -49,6 +50,25 @@ pub(super) struct Capture {
     pub saved: bool,
     /// Имена программ взяты из списка дерева: вернуть, если не записаны.
     names: Option<Changes>,
+}
+
+impl Capture {
+    /// То же, что при удалении, но по частям.
+    pub async fn let_go(mut self) {
+        let mut slices = Slices::new();
+        while let Some(f) = self.files.pop() {
+            f.file.thaw(self.saved);
+            drop(f);
+            slices.step().await;
+        }
+        if let Some(names) = self.names.take() {
+            match self.saved {
+                true => slices::free(names.paths).await,
+                false => put_back(names),
+            }
+        }
+        slices::free(core::mem::take(&mut self.entries)).await;
+    }
 }
 
 impl Drop for Capture {
@@ -327,11 +347,13 @@ fn parent(path: &str) -> (&str, &str) {
 type Blocks = Vec<(u64, Box<[u8; BLOCK]>)>;
 
 /// Приводит имена хранилища к снимку; возвращает записи целей ссылок.
-pub(super) fn apply(st: &mut State, c: &Capture) -> Result<Blocks, Error> {
+pub(super) async fn apply(st: &mut State, c: &Capture) -> Result<Blocks, Error> {
     let mut writes = Vec::new();
     let mut modes: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut slices = Slices::new();
     // Лишнее — от детей к родителям: каталог убирают пустым.
     for (path, want) in c.entries.iter().rev() {
+        slices.step().await;
         let Ok(id) = st.store.resolve(path) else {
             continue;
         };
@@ -348,6 +370,7 @@ pub(super) fn apply(st: &mut State, c: &Capture) -> Result<Blocks, Error> {
     }
     // Нужное — от родителей к детям.
     for (path, want) in &c.entries {
+        slices.step().await;
         let Some(w) = want else { continue };
         let (dir, name) = parent(path);
         let dir = st.store.resolve(dir)?;

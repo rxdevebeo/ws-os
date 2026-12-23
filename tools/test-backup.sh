@@ -220,6 +220,45 @@ console volume ls </dev/null | grep -Eq ' (app\.db|config\.json)$' && fail "фа
 grep -q "/data/config.json moved to /data/.apps/app/config.json" "$work"/b*.log || fail "нет строки о переносе в логе"
 echo "ok   выгрузка прежней раскладки разложена по областям программ"
 
+# --- Имён больше, чем программы могут создать сверх тома (8192) ---------------
+# Копия тома, где их столько, обязана вернуться: и архивом, и снимком.
+python3 -I - "$work/legacy.tar" "$work/many.tar" <<'EOF'
+import io
+import shutil
+import sys
+import tarfile
+
+shutil.copy(sys.argv[1], sys.argv[2])
+with tarfile.open(sys.argv[2], "a", format=tarfile.USTAR_FORMAT) as tar:
+    for i in range(9000):
+        entry = tarfile.TarInfo(f"many/d{i // 100}/f{i}")
+        # Пустые: важно число имён.
+        body = b"last" if i == 8999 else b""
+        entry.size = len(body)
+        tar.addfile(entry, io.BytesIO(body))
+EOF
+stop
+truncate -s 1G "$work/c.img" # на фиксацию оценка просит до 32 КиБ на файл
+boot c1 "$work/c.img"
+many() { console volume ls ".apps/app/many/d$1" </dev/null | grep -Ec ' f[0-9]+$' || true; }
+out=$(console volume import --replace <"$work/many.tar") || fail "архив из 9000 файлов: $out"
+halted
+boot c2 "$work/c.img"
+[[ $(many 0) == 100 && $(many 89) == 100 ]] || fail "файлы архива из 9000: $(many 0), $(many 89)"
+[[ $(app '/read?name=many/d89/f8999') == last ]] || fail "последний файл из 9000"
+console volume snapshot many </dev/null >/dev/null || fail "снимок тома из 9000 файлов"
+out=$(console volume import --replace <"$work/legacy.tar") || fail "загрузка поверх 9000 файлов: $out"
+halted
+boot c3 "$work/c.img"
+[[ $(many 0) == 0 ]] || fail "файлы прежнего тома остались"
+out=$(console volume restore many </dev/null) || fail "возврат к снимку из 9000 файлов: $out"
+halted
+boot c4 "$work/c.img"
+[[ $(many 0) == 100 && $(app '/read?name=many/d89/f8999') == last ]] || fail "файлы снимка из 9000"
+app '/file?name=new.json&data=v3' >/dev/null || fail "запись после возврата"
+[[ $(app /check) == ok ]] || fail "integrity_check после возврата"
+echo "ok   том из 9000 файлов возвращается архивом и снимком"
+
 # --- «Потерян доступ по SSH»: образ с новым ключом на прежнем диске ------------
 stop
 image "$work/second.img" second
