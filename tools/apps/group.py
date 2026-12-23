@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""Прогон группы сервисов на стенде tools/hetzner-apps.sh; выполняется на его
+сервере со службами.
+
+  group.py build  ГРУППА [--old] [ИМЯ…]   собрать файлы сервисов (--old — прежние версии)
+  group.py deploy ГРУППА [--old] [--live] [--public] [--only ИМЯ,…] [--without ИМЯ,…]
+                                           выпуск на машину WS-OS; --public — вариант T
+  group.py run    ГРУППА [--only …] [--steps …]   сценарии и сбои; итог — results.jsonl
+  group.py fresh  ГРУППА                   очистить внешние базы группы
+  group.py rollback ГРУППА                 вернуть прежний выпуск с перезагрузкой
+  group.py trace  ГРУППА [--only …]        те же программы и основной сценарий здесь, под strace:
+                                           какие вызовы не входят в профиль
+  group.py show   ГРУППА                   манифест группы
+
+Рецепт сервиса — recipes/ИМЯ.py, класс Recipe(App). Вариант l — данные на
+машине WS-OS, p — внешние база и очередь; обе программы запускают один код.
+Программы получают внешние порты с 3001 с шагом 5.
+
+Шаги run: main — установка и основной сценарий; restart — перезапуск каждой
+программы; services — перезапуск баз; cut — обрыв до баз на 30 с; long — на
+5 минут; reset — сброс питания; denied — отказы защиты в логе. Во время сбоев
+в каждый сервис идёт запись; подтверждённая запись не должна пропасть.
+"""
+import argparse, concurrent.futures as cf, fcntl, hashlib, http.cookiejar, importlib.util, inspect, json, os, pathlib, re, shutil
+import subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+WORK = pathlib.Path(os.environ.get("APPS_WORK", "/srv/apps"))
+REPO = HERE.parent.parent
+SUT, DB, NAME = "10.78.1.10", "10.78.1.20", "db.apps.test"
+PORTS = {"pg": 5432, "mariadb": 3306, "mysql": 3307, "valkey": 6379, "rabbit": 5672, "mongo": 27017,
+         "opensearch": 9200, "elastic": 9201, "smtp": 1025}
+TLS_PORTS = {"valkey": 6380, "rabbit": 5671}
+PINS = HERE / "pins.txt"
+GROUPS = {
+    "go": "grafana mattermost pocketbase miniflux listmonk vikunja gotify memos navidrome filebrowser authelia gitea",
+    "js": "next_ nuxt svelte remix astro express nest fastify hono elysia",
+    "py": "django_ wagtail_ healthchecks datasette_ fastapi_ flask_ mealie pypi",
+    "php3": "nextcloud matomo laravel symfony freescout kanboard freshrss firefly wallabag",
+    "php2": "mediawiki moodle prestashop opencart modx statamic craft osticket limesurvey",
+    "php1": "wordpress woocommerce joomla drupal phpbb flarum bookstack grav dokuwiki",
+}
+
+
+def password():
+    return re.search(r"^PASSWORD=(.*)$", pathlib.Path("/srv/stand/.env").read_text(), re.M)[1]
+
+
+# ---- Сборка -----------------------------------------------------------------
+
+pin_lock = threading.Lock()
+
+
+def pinned(what, digest):
+    """Первая загрузка записывает сумму в pins.txt, следующие — сверяют."""
+    with pin_lock:
+        have = dict(line.split() for line in PINS.read_text().splitlines()) if PINS.exists() else {}
+        if have.setdefault(what, digest) != digest:
+            raise SystemExit(f"сумма изменилась: {what}")
+        PINS.write_text("".join(f"{k} {v}\n" for k, v in sorted(have.items())))
+
+
+class Build:
+    """Помощники рецепта: загрузка, распаковка, файлы из образов Docker."""
+
+    def __init__(self, app, version):
+        self.v, self.out = version, WORK / "files" / app.name / version
+        self.tmp = WORK / "tmp" / f"{app.name}-{version}"
+
+    def sh(self, command, **env):
+        r = subprocess.run(["bash", "-euo", "pipefail", "-c", command], cwd=self.tmp, text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, env={**os.environ, "OUT": str(self.out), "V": self.v, "PS1": "", **env})
+        if r.returncode:
+            raise RuntimeError(f"{command[:80]}…: {r.stdout[-1500:]}")
+        return r.stdout
+
+    def fetch(self, url, name=None):
+        cache = WORK / "dl" / hashlib.sha256(url.encode()).hexdigest()[:24]
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        if not cache.exists():
+            self.sh(f"curl -sSfL --retry 3 --proto '=https' -o '{cache}.part' '{url}' && mv '{cache}.part' '{cache}'")
+        with cache.open("rb") as f:
+            pinned(url, "sha256:" + hashlib.file_digest(f, "sha256").hexdigest())
+        to = self.tmp / (name or url.rsplit("/", 1)[1].split("?")[0])
+        shutil.copyfile(cache, to)
+        return to.name
+
+    def unpack(self, url, to="$OUT", strip=0):
+        name = self.fetch(url)
+        if name.endswith(".zip"):
+            self.sh(f"unzip -qo '{name}' -d {to}")
+        else:
+            self.sh(f"mkdir -p {to} && tar -xf '{name}' -C {to} --strip-components={strip}")
+
+    def image(self, ref, *paths):
+        """Файлы образа Docker: пары «путь в образе», «путь в $OUT»."""
+        self.sh(f"docker image inspect '{ref}' >/dev/null 2>&1 || docker pull -q '{ref}'")
+        pinned("docker:" + ref, self.sh(f"docker image inspect -f '{{{{index .RepoDigests 0}}}}' '{ref}'").strip().split("@")[1])
+        copies = "; ".join(f"mkdir -p \"$(dirname \"$OUT/{b}\")\"; docker cp -qL $c:'{a}' \"$OUT/{b}\"" for a, b in paths)
+        self.sh(f"c=$(docker create '{ref}'); trap 'docker rm $c >/dev/null' EXIT; {copies}")
+
+
+def stamp_of(app):
+    """Отпечаток сборки: правка сценария пересборки не требует."""
+    skip = {"setup", "main", "write", "has", "programs", "env", "form", "token", "rpc", "login", "hash"}
+    parts = []
+    for c in type(app).__mro__:
+        for k, x in sorted(vars(c).items()):
+            if k in skip or k.startswith("__") or c in (App, object):
+                continue
+            parts.append(inspect.getsource(x) if inspect.isfunction(x) else f"{k}={x!r}")
+        if c is not object and c is not App:
+            parts += [x for k, x in sorted(vars(sys.modules[c.__module__]).items()) if k.isupper() and isinstance(x, str)]
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def build(app, version, force=False):
+    b = Build(app, version)
+    # Два прогона сразу не собирают один каталог.
+    b.out.parent.mkdir(parents=True, exist_ok=True)
+    with open(b.out.parent / f".{version}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return build_locked(b, app, version, force)
+
+
+def build_locked(b, app, version, force):
+    done = b.out / ".done"
+    stamp = stamp_of(app)
+    if not force and done.exists() and done.read_text() == stamp:
+        return "готово"
+    for d in (b.out, b.tmp):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+    app.build(b)
+    shutil.rmtree(b.tmp, ignore_errors=True)
+    done.write_text(stamp)
+    return subprocess.run(["du", "-sh", b.out], capture_output=True, text=True).stdout.split()[0]
+
+
+def build_all(names, force=False):
+    def one(name):
+        app = load(name)
+        for version in dict.fromkeys(app.versions):
+            try:
+                size = build(app, version, force)
+                if size != "готово":
+                    print(f"{name} {version}: {size}", flush=True)
+            except Exception as e:
+                print(f"FAIL {name} {version}: {short(e)}", flush=True)
+    with cf.ThreadPoolExecutor(6) as pool:
+        list(pool.map(one, names))
+
+
+# ---- Рецепт -----------------------------------------------------------------
+
+class Http:
+    """Клиент одного пользователя: куки, JSON и формы; перенаправления — по желанию."""
+
+    def __init__(self, base, headers=None):
+        self.base, self.headers = base, dict(headers or {})
+        self.jar = http.cookiejar.CookieJar(http.cookiejar.DefaultCookiePolicy(rfc2965=True))
+        self.open = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar)).open
+
+    def __call__(self, method, path, json_=None, form=None, raw=None, headers=None, ok=(200, 201, 202, 204), timeout=20, files=None):
+        h, body = {**self.headers, **(headers or {})}, raw
+        if json_ is not None:
+            body, h["Content-Type"] = json.dumps(json_).encode(), "application/json"
+        elif files is not None:
+            edge = "----apps" + os.urandom(8).hex()
+            parts = [f'--{edge}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in (form or {}).items()]
+            for k, (fname, data, kind) in files.items():
+                parts.append(f'--{edge}\r\nContent-Disposition: form-data; name="{k}"; filename="{fname}"\r\nContent-Type: {kind}\r\n\r\n'.encode() + data + b"\r\n")
+            body, h["Content-Type"] = b"".join(parts) + f"--{edge}--\r\n".encode(), f"multipart/form-data; boundary={edge}"
+        elif form is not None:
+            body, h["Content-Type"] = urllib.parse.urlencode(form, doseq=True).encode(), "application/x-www-form-urlencoded"
+        url = path if path.startswith("http") else self.base + path
+        try:
+            with self.open(urllib.request.Request(url, data=body, headers=h, method=method), timeout=timeout) as r:
+                a = Answer(r.status, r.read(), r.headers, r.url)
+        except urllib.error.HTTPError as e:
+            a = Answer(e.code, e.read(), e.headers, e.url or url)
+        if ok and a.status not in ok:
+            moved = "" if a.url == url else f" (после {a.url})"
+            raise Failed(f"{method} {path}{moved}: {a.status} {a.plain[:300]}")
+        return a
+
+
+class Answer:
+    def __init__(self, status, body, headers, url):
+        self.status, self.body, self.headers, self.url = status, body, headers, url
+        self.text = body.decode("utf-8", "replace")
+
+    @property
+    def json(self):
+        return json.loads(self.text)
+
+    @property
+    def plain(self):
+        """Текст страницы без разметки — для сообщений об ошибке."""
+        return re.sub(r"\s+", " ", re.sub(r"(?s)<(script|style|head)\b.*?</\1>|<[^>]*>", " ", self.text)).strip()
+
+    def find(self, pattern):
+        m = re.search(pattern, self.text, re.S)
+        if not m:
+            raise Failed(f"{self.url}: нет «{pattern}»: {self.plain[:300]}")
+        return m[1]
+
+
+class Failed(Exception):
+    pass
+
+
+class App:
+    """Рецепт. versions — (прежняя, новая); services — что нужно варианту p."""
+    name = file = ""
+    profile = "go"
+    versions = ("", "")
+    services = ()
+    variants = ("l", "p")
+    public = False  # есть ли вариант T
+
+    # Сборка: файлы — в b.out, в выпуске это /app/ИМЯ.
+    def build(self, b): ...
+
+    # {суффикс: ключи манифеста}; "" — сама программа, она получает порт
+    # {PORT}. Ключ job = True — задание. env — словарь.
+    def programs(self, v): ...
+
+    # Сценарий: s — состояние варианта: s.http, s.url, s.v, s.db, свои поля.
+    def setup(self, s): ...
+    def main(self, s): ...
+    # Запись с меткой и её проверка: этим идёт нагрузка во время сбоев.
+    def write(self, s, mark): ...
+    def has(self, s, mark): ...
+
+
+class Target:
+    """Куда подключаться варианту p: частный адрес или имя с TLS."""
+
+    def __init__(self, public):
+        self.public, self.host, self.pw = public, NAME if public else DB, password()
+
+    def port(self, service):
+        return TLS_PORTS.get(service, PORTS[service]) if self.public else PORTS[service]
+
+    def rule(self, service):
+        # Почта и поиск — без TLS, поэтому всегда частной сетью.
+        if self.public and service in ("pg", "mariadb", "mysql", "valkey", "rabbit"):
+            return f"{NAME}:{self.port(service)}"
+        return f"{DB}:{PORTS[service]}@private"
+
+
+def load(name):
+    path = HERE / "recipes" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location("recipe_" + name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    sys.modules.setdefault("group", sys.modules[__name__])
+    sys.path[:0] = [str(HERE / "recipes")] if str(HERE / "recipes") not in sys.path else []
+    spec.loader.exec_module(module)
+    app = module.Recipe()
+    app.name, app.file = name, str(path)
+    return app
+
+
+# ---- Манифест и выпуск --------------------------------------------------------
+
+def toml(value):
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(toml(v) for v in value) + "]"
+    return str(value) if isinstance(value, int) else json.dumps(value, ensure_ascii=False)
+
+
+def layout(group):
+    """Порты и номера баз Valkey — по месту в группе, одинаковые у всех выпусков."""
+    port, out = 3001, {}
+    for n, name in enumerate(GROUPS[group].split()):
+        app = load(name)
+        app.target = None
+        for v in app.variants:
+            out[name, v] = (app, port, n * 2 + 1)
+            port += 5  # экземпляр i слушает порт + i
+    return out
+
+
+# База вариантов l: одна на группу. Пользователи — из init.sql выпуска.
+MARIADB = """
+[job.mariadb-seed]
+data = "mariadb"
+command = ["/bin/php", "/app/mariadb/seed.php"]
+profile = "php"
+noexec = true
+file_locks = true
+before = "mariadb"
+
+[program.mariadb]
+command = ["/bin/mariadbd", "--defaults-file=/app/mariadb/my.cnf", "--basedir=/", "--lc-messages-dir=/share", "--character-sets-dir=/share/charsets", "--datadir=/data/mysql", "--tmpdir=/tmp", "--port=3306", "--user=root", "--pid-file=/tmp/mariadbd.pid", "--init-file=/app/mariadb/init.sql"]
+profile = "mariadb"
+noexec = true
+code = ["/app/mariadb"]
+file_locks = true
+listen = ["3306"]
+memory_mib = 1536
+threads = 160
+"""
+
+
+def local_mariadb(apps):
+    return any(load(n).profile == "php" and "mariadb" in load(n).services and "l" in load(n).variants for n in apps)
+
+
+def shared_mariadb(release, apps):
+    """Настройки, засев и пользователи общей базы — в выпуск."""
+    shutil.copytree(WORK / "shared/mariadb", release / "mariadb", copy_function=os.link)
+    pw = password()
+    lines = []
+    for n in apps:
+        if "mariadb" in load(n).services:
+            lines += [f"CREATE DATABASE IF NOT EXISTS `{n}`;", f"CREATE USER IF NOT EXISTS '{n}'@'%' IDENTIFIED BY '{pw}';",
+                      f"GRANT ALL ON `{n}`.* TO '{n}'@'%';"]
+    (release / "mariadb/init.sql").write_text("\n".join(lines) + "\n")
+
+
+def manifest(group, apps, public, old=False):
+    probe = (REPO / "manifests/apps-stand.toml").read_text()
+    pw = password()
+    ca = subprocess.run(["base64", "-w0", "/srv/stand/tls/ca.pem"], capture_output=True, text=True).stdout
+    text = [probe[probe.index("volume = true"):].replace("{PASSWORD}", pw).replace("{CA}", ca)]
+    target = Target(public)
+    if local_mariadb(apps):
+        text.append(MARIADB)
+    for (name, v), (app, port, db) in layout(group).items():
+        if name not in apps:
+            continue
+        app.target, app.pw, app.db, app.port, app.site = target, pw, db, port, f"http://{SUT}:{port}"
+        app.version = app.versions[0 if old else 1]
+        for suffix, keys in app.programs(v).items():
+            keys = dict(keys)
+            kind = "job" if keys.pop("job", False) else "program"
+            base = {"profile": app.profile, "noexec": True, "code": [f"/app/{name}"]}
+            if kind == "program":
+                base["seal"] = suffix == ""
+                if suffix == "":
+                    base["port"] = port
+            else:
+                base["before"] = f"{name}-{v}"
+            if suffix:
+                base["data"] = f"{name}-{v}"
+            keys = {**base, **keys}
+            # В command порт подставит система: у второго экземпляра он свой.
+            keys["env"] = [f"{k}={x}".replace("{PORT}", str(port)) for k, x in ({"HOME": "/data"} | keys.pop("env", {})).items()]
+            if v == "p" and app.services and "outbound" not in keys:
+                keys["outbound"] = [target.rule(s) for s in app.services] + (["dns"] if public else [])
+            if keys.get("data") is None:
+                keys.pop("data", None)
+            body = "\n".join(f"{k} = {toml(x)}" for k, x in keys.items() if x is not None)
+            text.append(f"[{kind}.{name}-{v}{suffix and '-' + suffix}]\n{body}\n")
+    return "\n".join(text)
+
+
+def base_dir(group):
+    """Общая база группы; у Go — только сертификаты и часовые пояса."""
+    kind = {"go": "bun", "php1": "php", "php2": "php", "php3": "php", "php4": "php", "js": "node", "py": "python"}.get(group, group)
+    return WORK / "base" / kind
+
+
+def deploy(group, args):
+    apps = chosen(group, args)
+    release = WORK / "release" / group
+    shutil.rmtree(release, ignore_errors=True)
+    release.mkdir(parents=True)
+    build_all(apps)
+    for name in apps:
+        version = load(name).versions[0 if args.old else 1]
+        # Ссылками: файлы собраны один раз, выпуск только читает их.
+        subprocess.run(["cp", "-al", WORK / "files" / name / version, release / name], check=True)
+        (release / name / ".done").unlink()
+    if local_mariadb(apps):
+        shared_mariadb(release, apps)
+    shutil.copy(REPO / "userland/js/apps-stand.js", release)
+    file = WORK / f"{group}.toml"
+    file.write_text(manifest(group, apps, args.public, args.old))
+    file.chmod(0o600)
+    services(group, apps)
+    command = [WORK / "wsos", "deploy", f"wsos@{SUT}", "--manifest", file, "--app", release, "--base", base_dir(group), "--untested",
+               "--skip-native-check", "--hold", "--work", WORK / "bundle"] + (["--live"] if args.live else []) + (
+        ["--kernel", WORK / "kernel"] if (WORK / "kernel").exists() else [])
+    if "trial held" in console("release"):
+        console("release", "confirm")
+    began = time.time()
+    r = subprocess.run(command, env=ssh_env(), cwd=WORK, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    code = re.search(r"^code: (\S+)", r.stdout, re.M)
+    print("\n".join(l for l in r.stdout.splitlines() if not re.match(r"  [+~-] ", l)), f"\nвыпуск передан за {time.time() - began:.0f} с", flush=True)
+    if code and code[1] == "needs-reboot":
+        console("reboot", "now")
+        return booted()
+    return r.returncode
+
+
+def stand(*args):
+    subprocess.run(["/srv/stand/stand.sh", *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def services(group, apps):
+    """Службы группы запущены, у каждого варианта p есть своя база."""
+    stand("start", "pg", "mariadb", "valkey", "mailpit", *extra(apps))
+    for (name, v), (_, _, db) in layout(group).items():
+        if name in apps and v == "p":
+            stand("app", name, str(db))
+
+
+def fresh(group, apps):
+    """Чистые внешние базы: перед первой установкой и после трассы."""
+    for (name, v), (_, _, db) in layout(group).items():
+        if name in apps and v == "p":
+            stand("drop", name, str(db))
+            stand("app", name, str(db))
+
+
+def booted():
+    time.sleep(8)
+    end = time.time() + 120
+    while time.time() < end:
+        found = re.search(r"running: .*", console("release"))
+        if found:
+            print("после перезагрузки:", found[0], flush=True)
+            return 0
+        time.sleep(1)
+    print("машина не вернулась")
+    return 1
+
+
+def extra(apps):
+    return sorted({s for name in apps for s in load(name).services} & {"rabbit", "mysql", "mongo", "opensearch", "elastic"})
+
+
+def ssh_env():
+    return {**os.environ, "WSOS_SSH_KEY": str(WORK / "keys/client"), "WSOS_KNOWN_HOSTS": str(WORK / "keys/known_hosts"),
+            "WSOS_RELEASE_KEY": str(WORK / "keys/release"), "WSOS_REPO": str(REPO)}
+
+
+def console(*command, timeout=60):
+    return subprocess.run(["ssh", "-F", "/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={WORK}/keys/known_hosts",
+                           "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=5",
+                           "-i", WORK / "keys/client", f"wsos@{SUT}", *command], capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace").stdout
+
+
+def chosen(group, args):
+    names = GROUPS[group].split()
+    if args.only:
+        names = [n for n in names if n in args.only.split(",")]
+    return [n for n in names if n not in (args.without or "").split(",")]
+
+
+# ---- Прогон -------------------------------------------------------------------
+
+class State:
+    """Вариант сервиса во время прогона; поля рецепта сохраняются между запусками."""
+
+    def __init__(self, app, v, port, db):
+        self.app, self.v, self.db, self.pw = app, v, db, password()
+        self.admin = "Stand-" + self.pw[:20]
+        self.url = f"http://{SUT}:{port}"
+        self.http = Http(self.url)
+        self.id = f"{app.name}-{v}"
+        self.file = WORK / "state" / f"{self.id}.json"
+        self.memo = json.loads(self.file.read_text()) if self.file.exists() else {}
+        self.confirmed, self.failed, self.last_ok, self.gap, self.errors = [], 0, 0.0, 0.0, {}
+        self.stop = threading.Event()
+
+    def save(self):
+        self.file.parent.mkdir(exist_ok=True)
+        self.file.write_text(json.dumps(self.memo))
+
+    def writer(self, run):
+        n = 0
+        self.last_ok = time.time()
+        while not self.stop.is_set():
+            mark = f"{run}n{n}"
+            n += 1
+            try:
+                self.app.write(self, mark)
+                now = time.time()
+                self.gap, self.last_ok = max(self.gap, now - self.last_ok), now
+                self.confirmed.append(mark)
+            except Exception as e:  # сбой — то, что проверяется
+                self.failed += 1
+                k = short(e)[:120]
+                self.errors[k] = self.errors.get(k, 0) + 1
+            self.stop.wait(0.4)
+
+
+def short(e):
+    return f"{type(e).__name__}: {e}".replace("\n", " ")[:400]
+
+
+def each(states, call, limit=150):
+    """Вызов по всем вариантам сразу: {вариант: ошибка или None}."""
+    out = {}
+    with cf.ThreadPoolExecutor(len(states) or 1) as pool:
+        jobs = {pool.submit(call, s): s for s in states}
+        for job in cf.as_completed(jobs):
+            try:
+                job.result()
+                out[jobs[job].id] = None
+                print("  прошёл", jobs[job].id, flush=True)
+            except Exception as e:
+                out[jobs[job].id] = short(e)
+                print("  ошибка", jobs[job].id, short(e), flush=True)
+                if os.environ.get("TRACE"):
+                    traceback.print_exception(e)
+    return out
+
+
+def ready(s, limit=90, alive=lambda: True):
+    end = time.time() + limit
+    while True:
+        if not alive():
+            raise Failed("программа завершилась")
+        try:
+            if s.http("GET", getattr(s.app, "health", "/"), ok=None, timeout=5).status < 500:
+                return
+        except OSError:
+            pass
+        if time.time() > end:
+            raise Failed("не отвечает")
+        time.sleep(1)
+
+
+def fault(states, act, settle=60):
+    """Сбой под записью: сколько каждый сервис молчал, что потерял, ожил ли сам."""
+    run = "m" + os.urandom(4).hex()
+    for s in states:
+        s.confirmed, s.failed, s.gap, s.errors = [], 0, 0.0, {}
+        s.stop.clear()
+    threads = [threading.Thread(target=s.writer, args=(run,), daemon=True) for s in states]
+    for t in threads:
+        t.start()
+    time.sleep(3)
+    began = time.time()
+    act()
+    healed = time.time()
+    end = healed + settle
+    while time.time() < end and any(s.last_ok < healed for s in states):
+        time.sleep(0.5)
+    time.sleep(2)
+    for s in states:
+        s.stop.set()
+    for t in threads:
+        t.join(25)
+    out = {}
+    for s in states:
+        r = {"written": len(s.confirmed), "failed": s.failed, "gap": round(max(s.gap, 0), 1), "act": round(healed - began, 1)}
+        lost = []
+        if s.last_ok < healed:
+            r["error"] = f"не ожил за {settle} с: {list(s.errors)[-1:]}"
+        else:
+            try:
+                lost = [m for m in s.confirmed if not s.app.has(s, m)]
+            except Exception as e:
+                r["error"] = "проверка записей: " + short(e)
+        if lost:
+            r["error"] = f"потеряно {len(lost)} из {len(s.confirmed)}: {lost[:3]}"
+        out[s.id] = r
+    return out
+
+
+# ---- Трасса ---------------------------------------------------------------------
+
+def profiles():
+    """Списки вызовов из manifest/src/profile.rs: имя — (разрешены, тихий отказ)."""
+    text = (REPO / "manifest/src/profile.rs").read_text()
+    lists = {m[1]: re.findall(r'^    "(\w+)",', m[2], re.M) for m in re.finditer(r"pub const (\w+): &\[&str\] =\s*&\[(.*?)\];", text, re.S)}
+    lists |= {m[1]: re.findall(r'"(\w+)"', m[2]) for m in re.finditer(r"pub const (\w+): &\[&str\] = &\[([^\n]*)\];", text)}
+    lists["CGO"] += lists["GO"] + lists["NATIVE"]
+    lists["CGO_QUIET"] = lists["GO_QUIET"] + lists["NATIVE_QUIET"]
+    return lists
+
+
+def trace(group, args):
+    """Программы группы здесь же, в той же базе и с тем же окружением: лишние вызовы видны разом."""
+    import shlex
+    lists, names = profiles(), chosen(group, args)
+
+    def one(item):
+        (name, v), (app, port, db) = item
+        port += 1000 * (1 + list(GROUPS).index(group))  # трассы разных групп идут рядом
+        db += 32  # и базы Valkey — не те, что у машины WS-OS
+        app.target, app.pw, app.db, app.port, app.site = Target(False), password(), db, port, f"http://127.0.0.1:{port}"
+        root = WORK / "trace" / f"{name}-{v}"
+        shutil.rmtree(root, ignore_errors=True)
+        (root / "data").mkdir(parents=True)
+        version = app.version = app.versions[1]
+        run, out, profile = [], [], app.profile
+        jail = ["bwrap", "--die-with-parent", *sum((["--ro-bind", x, f"/{x.name}"] for x in base_dir(group).iterdir() if x.name != "data"), []), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                "--bind", root / "data", "/data"]
+        code = WORK / "files" / name / version
+        programs = sorted(app.programs(v).items(), key=lambda i: (not i[1].get("job"), i[0] == ""))
+        try:
+            for suffix, keys in programs:
+                profile = keys.get("profile", app.profile)
+                env = {k: str(x).replace("{PORT}", str(port)) for k, x in keys.get("env", {}).items()}
+                env = {"PORT": str(port), "HOME": "/data", "PATH": "/bin", "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"} | env
+                command = ["setpriv", "--pdeathsig", "KILL", "strace", "-f", "-qq", "-o", root / f"{suffix or 'main'}.st", "-e", "signal=none", *jail,
+                           *(["--bind", own_copy(code, root / "code"), f"/app/{name}"] if keys.get("writable") else ["--ro-bind", code, f"/app/{name}"]), "--clearenv",
+                           *sum((["--setenv", k, x] for k, x in env.items()), []), *[c.replace("{PORT}", str(port)) for c in keys["command"]]]
+                log = (root / f"{suffix or 'main'}.log").open("w")
+                child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+                if keys.get("job"):
+                    out.append(f"задание {suffix}: код {child.wait(60)}")
+                else:
+                    run.append(child)
+            s = State(app, v, port, db)
+            s.url = s.http.base = f"http://127.0.0.1:{port}"
+            s.memo = {}
+            try:
+                ready(s, 60, lambda: run[-1].poll() is None)
+                app.setup(s)
+                app.main(s)
+                app.write(s, "trace1")
+                out.append("сценарий прошёл" if app.has(s, "trace1") else "запись не найдена")
+            except Exception as e:
+                out.append(f"FAIL {short(e)} | {tail(root / 'main.log')}")
+        finally:
+            for signal, pause in (15, 1.5), (9, 0):
+                for c in run:
+                    try:
+                        os.killpg(c.pid, signal)
+                    except ProcessLookupError:
+                        pass
+                time.sleep(pause)
+        used = {}
+        for f in root.glob("*.st"):
+            own = False
+            with f.open(errors="replace") as lines:
+                for line in lines:
+                    # До последнего execve работает bwrap, а не программа.
+                    if " execve(" in line and not own:
+                        own = f'"{programs_path(line)}"' in "".join(json.dumps(k["command"]) for _, k in programs)
+                        continue
+                    m = re.match(r"\d+ +(\w+)\(", line) if own else None
+                    if m:
+                        used.setdefault(m[1], line.strip()[:110])
+        allowed, quiet = set(lists[profile.upper()]), set(lists[profile.upper() + "_QUIET"])
+        extra = {k: x for k, x in used.items() if k not in allowed | quiet | {"exit_group", "restart_syscall", "flock"}}
+        return f"{name}-{v} [{profile}] {'; '.join(out)}\n    вне профиля: {' '.join(sorted(extra)) or 'нет'}; тихий отказ: {' '.join(sorted(set(used) & quiet)) or 'нет'}"
+
+    # Вариант l у PHP — тот же код с той же MariaDB: здесь хватает p.
+    items = [i for i in layout(group).items() if i[0][0] in names and not (i[0][1] == "l" and local_mariadb([i[0][0]]))]
+    build_all(names)
+    services(group, names)
+    fresh(group, names)
+    with cf.ThreadPoolExecutor(8) as pool:
+        for line in pool.map(one, items):
+            print(line, flush=True)
+    fresh(group, names)
+
+
+def own_copy(code, to):
+    if not to.exists():
+        subprocess.run(["cp", "-a", code, to], check=True)
+    return to
+
+
+def tail(path):
+    return " / ".join([l for l in path.read_text(errors="replace").splitlines() if not re.search(r"(Accepted|Closing)$", l)][-4:])[-500:]
+
+
+def programs_path(line):
+    m = re.search(r'execve\("([^"]*)"', line)
+    return m[1] if m else "?"
+
+
+def run(group, args):
+    names = chosen(group, args)
+    states = [State(app, v, port, db) for (name, v), (app, port, db) in layout(group).items() if name in names and (args.variant or v) == v]
+    steps = args.steps.split(",")
+    results = {s.id: {} for s in states}
+
+    def record(step, out):
+        for k, r in out.items():
+            r = {"error": r} if isinstance(r, str) else (r or {})
+            results[k][step] = r
+            print(f"{'FAIL' if r.get('error') else 'ok  '} {step:9} {k:16} {json.dumps(r, ensure_ascii=False) if r else ''}", flush=True)
+        with (WORK / "results.jsonl").open("a") as f:
+            for k, r in out.items():
+                r = {"error": r} if isinstance(r, str) else (r or {})
+                f.write(json.dumps({"at": time.strftime("%F %T"), "group": group, "app": k, "step": step, "public": args.public, **r}, ensure_ascii=False) + "\n")
+
+    def first(s):
+        ready(s)
+        s.app.setup(s)
+        s.save()
+        s.app.main(s)
+        s.app.write(s, "first" + os.urandom(3).hex())
+
+    if "main" in steps:
+        record("main", each(states, first))
+    else:
+        record("login", each(states, lambda s: (ready(s), s.app.setup(s))))
+    broken = {k for k, r in results.items() if any(x.get("error") for x in r.values())}
+    alive = [s for s in states if s.id not in broken]
+    outside = [s for s in alive if s.v == "p" and s.app.services]
+    used = sorted({x for s in outside for x in s.app.services} - {"smtp"})
+
+    def restart_all():
+        with cf.ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda s: console("restart", s.id), alive))
+
+    if "restart" in steps:
+        record("restart", fault(alive, restart_all))
+    if "services" in steps and outside:
+        record("services", fault(outside, lambda: subprocess.run(["/srv/stand/stand.sh", "restart", *used], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
+    for step, seconds in (("cut", 30), ("long", 300)):
+        if step in steps and outside:
+            record(step, fault(outside, lambda: subprocess.run(["/srv/stand/stand.sh", "cut", str(seconds)], check=True), 90))
+    if "reset" in steps:
+        def reset():
+            subprocess.run([WORK / "reset"], check=True)
+            time.sleep(5)
+            for s in alive:
+                ready(s)
+        record("reset", fault(alive, reset, 90))
+        # Три сброса за час ядро приняло бы за цикл падений.
+        console("boot", "confirm")
+    if "denied" in steps:
+        lines = [l for l in console("log", "4000").splitlines() if " metrics: " not in l]
+        bad = re.compile(r"outside profile|EACCES|: killed|not in the manifest|out of memory|ENOBUFS|panicked|EXCEPTION|exited with code|crash loop", re.I)
+        out = {}
+        for s in states:
+            mine = [l for l in lines if re.search(rf"\b{re.escape(s.id)}\b", l) and bad.search(l) and not l.endswith("exited with code 0")]
+            kinds = {}
+            for l in mine:
+                k = re.sub(r"^\S+ \S+ ", "", l)
+                k = re.sub(r"\d+", "N", k)[:220]
+                kinds[k] = kinds.get(k, 0) + 1
+            out[s.id] = {"error": json.dumps(kinds, ensure_ascii=False)} if kinds else {}
+        record("denied", out)
+    print(f"итого без ошибок: {sum(not any(x.get('error') for x in r.values()) for r in results.values())} из {len(results)}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=["build", "deploy", "run", "show", "trace", "rollback", "fresh"])
+    p.add_argument("group", choices=GROUPS)
+    p.add_argument("names", nargs="*")
+    for flag in ("--old", "--live", "--public", "--force"):
+        p.add_argument(flag, action="store_true")
+    p.add_argument("--only")
+    p.add_argument("--without")
+    p.add_argument("--variant")
+    p.add_argument("--steps", default="main,restart,services,cut,reset,denied")
+    args = p.parse_args()
+    WORK.mkdir(exist_ok=True)
+    if args.command == "build":
+        build_all(args.names or GROUPS[args.group].split(), args.force)
+    elif args.command == "deploy":
+        sys.exit(deploy(args.group, args))
+    elif args.command == "rollback":
+        print(console("release", "rollback").strip())
+        console("reboot", "now")
+        sys.exit(booted())
+    elif args.command == "fresh":
+        fresh(args.group, chosen(args.group, args))
+    elif args.command == "trace":
+        trace(args.group, args)
+    elif args.command == "show":
+        print(manifest(args.group, chosen(args.group, args), args.public, args.old))
+    else:
+        run(args.group, args)
+
+
+if __name__ == "__main__":
+    main()

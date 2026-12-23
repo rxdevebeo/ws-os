@@ -9,9 +9,10 @@
 #                                 valkey mailpit, ещё есть rabbit mysql mongo
 #                                 opensearch elastic
 #   stand.sh stop|restart|kill ИМЯ…
+#   stand.sh drop ИМЯ НОМЕР   удалить данные сервиса
 #   stand.sh app ИМЯ НОМЕР        база и пользователь ИМЯ во всех запущенных базах,
 #                                 vhost RabbitMQ; НОМЕР — база Valkey (0–63)
-#   stand.sh cut СЕКУНД           машина WS-OS отрезана: кадры молча теряются
+#   stand.sh cut СЕКУНД           службы отрезаны от машины WS-OS: кадры молча теряются
 #   stand.sh name ИМЯ АДРЕС       адрес имени в DNS стенда (вариант T: смена адреса)
 #   stand.sh status
 #
@@ -145,8 +146,7 @@ app)
 SELECT 'CREATE ROLE $1 LOGIN PASSWORD ''$pw''' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '$1') \gexec
 SELECT 'CREATE DATABASE $1 OWNER $1' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '$1') \gexec
 \c $1
-CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE EXTENSION IF NOT EXISTS hstore;
-CREATE EXTENSION IF NOT EXISTS unaccent; CREATE EXTENSION IF NOT EXISTS citext; CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS vector;
 EOF
         made+=" pg"
     fi
@@ -168,10 +168,23 @@ EOF
     ! running valkey || made+=" valkey/$2"
     echo "$1:$made"
     ;;
+drop) # drop ИМЯ НОМЕР: данные сервиса во всех базах, дальше — app
+    name_ok "${1:-}"
+    [[ ${2:-} =~ ^[0-9]+$ ]] && (($2 < 64)) || { echo "номер базы Valkey: 0–63" >&2; exit 2; }
+    pw=$(env_of PASSWORD)
+    ! running pg || dc exec -T pg psql -q -U stand postgres -c "DROP DATABASE IF EXISTS \"$1\" WITH (FORCE)"
+    for s in mariadb mysql; do
+        port=3306; [[ $s == mariadb ]] || port=3307
+        ! running $s || dc exec -T -e MYSQL_PWD="$pw" $s $s -h 127.0.0.1 -P $port -u root -e "DROP DATABASE IF EXISTS \`$1\`"
+    done
+    ! running rabbit || dc exec -T rabbit rabbitmqctl -q delete_vhost "$1" >/dev/null 2>&1 || true
+    ! running valkey || dc exec -T -e REDISCLI_AUTH="$pw" valkey valkey-cli -n "$2" FLUSHDB >/dev/null
+    ;;
 cut)
     [[ ${1:-} =~ ^[0-9]+$ ]] || { echo "сколько секунд?" >&2; exit 2; }
-    sut=$(cat sut)
-    nft "table inet cut { chain i { type filter hook input priority -10; ip saddr { 10.78.1.10, $sut } drop; }; chain o { type filter hook output priority -10; ip daddr { 10.78.1.10, $sut } drop; }; }"
+    sut=$(cat sut) ports="3306, 3307, 5432, 5671, 5672, 6379, 6380, 9200, 9201, 27017"
+    # Только порты служб: клиент проверок на этом же сервере остаётся на связи.
+    nft "table inet cut { chain i { type filter hook input priority -10; ip saddr { 10.78.1.10, $sut } tcp dport { $ports } drop; }; chain o { type filter hook output priority -10; ip daddr { 10.78.1.10, $sut } tcp sport { $ports } drop; }; }"
     trap 'nft delete table inet cut' EXIT
     sleep "$1"
     ;;

@@ -14,6 +14,7 @@
 #                                       из стенда), остальное — ключи wsos deploy;
 #                                       без ключей — выпуск проверки связи
 #   tools/hetzner-apps.sh reset         сброс питания машины WS-OS
+#   tools/hetzner-apps.sh serve         сбрасывать питание по просьбе group.py
 #   tools/hetzner-apps.sh size ТИП      сменить тип машины WS-OS, диск прежний
 #                                       (cpx62 — тяжёлые группы, cpx42 — обычные)
 #   tools/hetzner-apps.sh down          снять защиту и удалить всё
@@ -25,7 +26,7 @@
 # tools/hetzner-sweep.py их оставляет. Платно, около 0,25 $ в час, и выключенный
 # тоже: в конце — down. Остальные переменные — как у tools/hetzner-recovery.sh.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export PROFILE=${PROFILE:-release}
 TYPES=${TYPES:-"cpx42 ccx23"} DB_TYPES=${DB_TYPES:-"cpx52 cpx42 ccx23"}
 stand=apps app_js=apps-stand.js app_probe=/ disks=0
@@ -150,6 +151,8 @@ image() {
     # Адрес — статический: DNS стенда вместо того, что раздаёт DHCP.
     printf 'dhcp = false\nipv4_address = "%s/32"\nipv4_gateway = "172.31.1.1"\ndns = ["%s"]\n[network.private]\nmac = "%s"\nipv4_address = "%s/32"\n' \
         "$ip" "$(address db)" "$mac" "$guest" >"$work/secrets/net/ipv4"
+    # Исправленное ядро приезжает с выпуском, без записи образа.
+    printf 'allow\n' >"$work/secrets/release/kernel"
     render manifests/apps-stand.toml "$app_manifest"
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
     fw=$(firmware "$ip") || die "прошивка не определена"
@@ -192,14 +195,30 @@ down_all() {
     [[ -z $(ids servers)$(ids volumes)$(ids networks) ]] || { echo "ВНИМАНИЕ: стенд удалён не весь" >&2; return 1; }
 }
 
+serve() { # просьбы о сбросе питания от tools/apps/group.py: токен облака — только здесь
+    local id
+    id=$(pick wsos "['id']")
+    while :; do
+        if on "while [ ! -e /srv/apps/reset.ask ]; do sleep 1; done; rm -f /srv/apps/reset.ask"; then
+            action "/servers/$id/actions/reset" '{}'
+            on "touch /srv/apps/reset.done"
+            say "сброс питания"
+        else
+            sleep 5
+        fi
+    done
+}
+
+# tools/apps/sync.sh берёт отсюда только функции.
+[[ ${1:-} != --library ]] || return 0
 cmd=${1:-}
 shift || true
 case $cmd in
 up) up_all ;;
 down) down_all ;;
-image | check | push | size | services | deploy) "$cmd" "$@" ;;
+image | check | push | size | services | deploy | serve) "$cmd" "$@" ;;
 stand) on "/srv/stand/stand.sh $(printf '%q ' "$@")" ;;
 console) ip=$(address); console "$@" ;;
 reset) action "/servers/$(pick wsos "['id']")/actions/reset" '{}'; ip=$(address); sleep 3; alive ;;
-*) sed -n '2,30p' "$0"; exit 2 ;;
+*) sed -n '2,31p' "$0"; exit 2 ;;
 esac
