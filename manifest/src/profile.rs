@@ -463,6 +463,10 @@ pub const EXCLUSIVE: &[(&str, &str)] = &[
     ("fstatfs", "native"),
     ("statfs", "python"),
     ("fstatfs", "python"),
+    // `shutil.copy2`, `copytree` спрашивают свойства файла.
+    ("listxattr", "python"),
+    ("llistxattr", "python"),
+    ("flistxattr", "python"),
     ("statfs", "go"),
     ("pipe2", "go"),
     ("fstatfs", "go"),
@@ -965,6 +969,10 @@ pub const PYTHON: &[&str] = &[
     // `shutil.disk_usage`.
     "statfs",
     "fstatfs",
+    // `shutil.copy2`, `copytree`: отказ, кроме ENOTSUP, — ошибка копирования.
+    "listxattr",
+    "llistxattr",
+    "flistxattr",
 ];
 
 /// Вызовы, на которые профиль `python` отвечает `ENOSYS` без записи в лог и

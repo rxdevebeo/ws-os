@@ -2097,6 +2097,20 @@ pub fn statx(
 }
 
 pub fn faccessat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
+    access(t, dirfd, path_addr, mode, true)
+}
+
+/// listxattr, llistxattr: расширенных свойств у файлов нет, список пуст — как
+/// на ext4 без них. Python спрашивает его в `shutil.copy2` и `copytree`.
+pub fn listxattr(t: &mut Thread, path_addr: u64, follow: bool) -> i64 {
+    access(t, AT_FDCWD, path_addr, 0, follow)
+}
+
+pub fn flistxattr(t: &mut Thread, fd: u64) -> i64 {
+    file(t, fd).map_or_else(|e| e, |_| 0)
+}
+
+fn access(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64, follow: bool) -> i64 {
     let path = match read_path(t, path_addr) {
         Ok(p) => p,
         Err(e) => return e,
@@ -2114,13 +2128,13 @@ pub fn faccessat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
             0
         };
     }
-    if let Some(p) = tri!(stored::place(t, dirfd, &path, true)) {
+    if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
         if mode & 2 != 0 && t.proc.policy.data_read_only {
             return -EACCES;
         }
         return stored::access(&p, mode);
     }
-    match resolve(t, dirfd, &path, true) {
+    match resolve(t, dirfd, &path, follow) {
         Ok((_, n)) if mode & 1 != 0 && n.mode & 0o111 == 0 && n.mode & S_IFMT != S_IFDIR => -EACCES,
         // W_OK — по правилам записи, как потом у openat: проверка не обещает
         // записи, в которой откажут, и не отрицает той, что удастся, — по

@@ -31,6 +31,9 @@ const SYS_STAT: u64 = 4;
 const SYS_FSTAT: u64 = 5;
 const SYS_STATFS: u64 = 137;
 const SYS_FSTATFS: u64 = 138;
+const SYS_LISTXATTR: u64 = 194;
+const SYS_LLISTXATTR: u64 = 195;
+const SYS_FLISTXATTR: u64 = 196;
 const SYS_LSTAT: u64 = 6;
 const SYS_LSEEK: u64 = 8;
 const SYS_IOCTL: u64 = 16;
@@ -257,7 +260,8 @@ pub async fn dispatch(t: &mut Thread) {
     // Вызовы с именем файла: недописанный файл `/files` — сначала дождаться.
     const CWD: u64 = -100i64 as u64;
     match nr {
-        SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS | SYS_UNLINK | SYS_TRUNCATE => {
+        SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS | SYS_UNLINK | SYS_TRUNCATE | SYS_LISTXATTR
+        | SYS_LLISTXATTR => {
             stored::settle(t, CWD, a0).await;
         }
         SYS_RENAME => {
@@ -375,6 +379,9 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_FSTAT => files::fstat(t, a0, a1),
         SYS_STATFS => files::statfs(t, a0, a1),
         SYS_FSTATFS => files::fstatfs(t, a0, a1),
+        SYS_LISTXATTR => files::listxattr(t, a0, true),
+        SYS_LLISTXATTR => files::listxattr(t, a0, false),
+        SYS_FLISTXATTR => files::flistxattr(t, a0),
         SYS_NEWFSTATAT => files::fstatat(t, int(a0), a1, a2, a3),
         SYS_STATX => files::statx(t, int(a0), a1, a2, a3, a4),
         SYS_LSEEK => files::lseek(t, a0, a1 as i64, a2),

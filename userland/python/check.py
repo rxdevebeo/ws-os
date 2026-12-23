@@ -56,6 +56,29 @@ def _():
     return "wal, 2 readers"
 
 
+@check("copy")
+def _():
+    # copy2 и copytree спрашивают расширенные свойства (listxattr).
+    import shutil
+    top = os.path.join(DIR, "copy")
+    shutil.rmtree(top, ignore_errors=True)
+    os.makedirs(top + "/a")
+    with open(top + "/a/f", "w") as f:
+        f.write("text")
+    os.symlink("f", top + "/a/link")
+    os.utime(top + "/a/f", (1e9, 1e9))
+    shutil.copy2(top + "/a/f", top + "/g")
+    shutil.copytree(top + "/a", top + "/b", symlinks=True)
+    assert os.stat(top + "/g").st_mtime == os.stat(top + "/b/f").st_mtime == 1e9
+    assert os.readlink(top + "/b/link") == "f"
+    assert os.listxattr(top + "/g") == []
+    try:
+        os.listxattr(top + "/absent")
+    except FileNotFoundError:
+        return "copy2, copytree, no attributes"
+    raise AssertionError("listxattr of a missing file")
+
+
 async def stream_roundtrip():
     # Потоки asyncio по паре socketpair (слушать порт заданию манифест не
     # даёт; HTTP поверх цикла проверяют серверы uvicorn теста), сон и пул

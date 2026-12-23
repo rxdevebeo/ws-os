@@ -50,7 +50,7 @@ wait_log "job check: exited with code" 600 || fail "задание check не з
 tr -d '\r' <"$log" | grep -a "check\[[0-9]*\]: FAIL" && fail "check.py: проверки не прошли"
 grep -aq "job check: exited with code 0" "$log" || fail "check.py: $(tr -d '\r' <"$log" | grep -a 'check\[' | tail -4)"
 checks=$(tr -d '\r' <"$log" | grep -ac "check\[[0-9]*\]: ok ")
-((checks >= 10)) || fail "check.py: $checks проверок из 10"
+((checks >= 11)) || fail "check.py: $checks проверок из 11"
 env_line=$(tr -d '\r' <"$log" | grep -ao '"version": "[^"]*"' | head -1)
 procs=$(tr -d '\r' <"$log" | grep -ao "check\[[0-9]*\]: ok no-processes: .*" | head -1)
 echo "ok   python check.py: $checks проверок ($env_line); ${procs#*: ok }"
