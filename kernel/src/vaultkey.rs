@@ -51,6 +51,12 @@ struct State {
     key: Option<Key>,
     /// Следующая загрузка откроет его сама.
     sealed: bool,
+    /// Копии нет у ядра выпуска, слот которого не прочитался: с ним ключ не
+    /// откроется.
+    partial: bool,
+    /// Копия для ядра этой загрузки есть. Нет — ядро уже не запустится само
+    /// (отменённая проба), и ключ запечатан только следующим.
+    current: bool,
     /// Запасной ключ у владельца.
     spare: bool,
     /// Почему не запечатан или заперт.
@@ -63,6 +69,8 @@ static STATE: IrqMutex<State> = IrqMutex::new(
         mode: Mode::Image,
         key: None,
         sealed: false,
+        partial: false,
+        current: true,
         spare: false,
         why: String::new(),
     },
@@ -300,7 +308,8 @@ async fn save(file: &KeyFile) -> Result<(), String> {
 
 /// Дописывает недостающие копии для ядер `kernels`; `renew` — все заново:
 /// прежние мог сделать другой TPM, и они не откроются.
-async fn add(kernels: &[Option<[u8; 32]>], renew: bool) -> Result<(), String> {
+async fn add(needed: &release::Needed, renew: bool) -> Result<(), String> {
+    let kernels = &needed.kernels;
     let values = tpm::measured()?;
     let key = STATE.lock().key.clone().ok_or("the vault key is locked")?;
     let mut file = file().ok_or("no file with the copies of the key")??;
@@ -325,8 +334,42 @@ async fn add(kernels: &[Option<[u8; 32]>], renew: bool) -> Result<(), String> {
             missing.len()
         );
     }
-    STATE.lock().sealed = true;
+    let current = file.copy(&wsos_tpm::policy(&values)).is_some();
+    {
+        let mut st = STATE.lock();
+        st.sealed = true;
+        st.current = current;
+        st.partial = needed.unread;
+    }
+    if needed.unread {
+        complete_later();
+    }
     Ok(())
+}
+
+/// Через сколько снова читать слот, который не прочитался, мс.
+const REREAD_MS: u64 = 60_000;
+
+/// Дописывает копии, когда слоты прочитаются.
+fn complete_later() {
+    static WAITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    use core::sync::atomic::Ordering;
+    if WAITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    log!(
+        "vault",
+        "WARNING: a release slot did not read: the vault key has no copy for its kernel, trying again every {} s",
+        REREAD_MS / 1000
+    );
+    executor::spawn(async {
+        while STATE.lock().partial {
+            crate::timer::sleep_ms(REREAD_MS).await;
+            settle(Settle::Fill).await;
+        }
+        WAITING.store(false, Ordering::Release);
+        log!("vault", "every release slot is read: the copies of the vault key are complete");
+    });
 }
 
 /// Копии для нового ядра на томе; до записи заголовка выпусков их никто не
@@ -364,9 +407,9 @@ pub async fn prepare(kernel: Option<[u8; 32]>) -> Result<Prepared, Refusal> {
     }
     let turn = OP.lock().await;
     executor::detached(async move {
-        let mut kernels = release::needed().await.kernels;
-        kernels.push(kernel);
-        add(&kernels, false).await?;
+        let mut needed = release::needed().await;
+        needed.kernels.push(kernel);
+        add(&needed, false).await?;
         cut("copies written, the release header is not").await;
         Ok(Prepared(Some(turn)))
     })
@@ -424,7 +467,7 @@ async fn settle_held(when: Settle) {
     }
     let needed = release::needed().await;
     if matches!(when, Settle::Fill | Settle::Renew)
-        && let Err(e) = add(&needed.kernels, when == Settle::Renew).await
+        && let Err(e) = add(&needed, when == Settle::Renew).await
     {
         log!("vault", "WARNING: {e}");
         return;
@@ -518,11 +561,16 @@ pub async fn recover(text: &str) -> Result<String, Refusal> {
             st.sealed = false;
         }
         settle_held(Settle::Renew).await;
-        let sealed = STATE.lock().sealed;
+        let (sealed, gap) = {
+            let st = STATE.lock();
+            (st.sealed, gap(&st))
+        };
         activate().await;
         crate::audit::record("vault-key", "opened with the spare key");
         log!("vault", "the vault key is opened with the spare key");
-        Ok(if sealed {
+        Ok(if let Some(gap) = gap.filter(|_| sealed) {
+            alloc::format!("the vault key is open and sealed again, but {gap}\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n")
+        } else if sealed {
             String::from("the vault key is open and sealed again for this image and its releases\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n")
         } else {
             let why = tpm::measured().err().unwrap_or("the reason is in the log");
@@ -654,11 +702,25 @@ async fn activate() {
     });
 }
 
+/// Чего не хватает запечатанному ключу.
+fn gap(st: &State) -> Option<&'static str> {
+    if st.partial {
+        Some("not for every release: a slot does not read, and a boot from it would need the spare key (tried again every minute)")
+    } else if !st.current {
+        Some("not for the running kernel: the next boot starts another one")
+    } else {
+        None
+    }
+}
+
 fn state_text(st: &State) -> String {
     match st.mode {
         Mode::Image => alloc::format!("the vault key is not sealed: {}", st.why),
         Mode::Locked => alloc::format!("the vault key is locked: {}", st.why),
-        Mode::Open if st.sealed => String::from("the vault key is sealed in the TPM"),
+        Mode::Open if st.sealed => match gap(st) {
+            Some(gap) => alloc::format!("the vault key is sealed in the TPM, but {gap}"),
+            None => String::from("the vault key is sealed in the TPM"),
+        },
         Mode::Open => String::from("the vault key is open only until the reboot, it is not sealed"),
     }
 }
@@ -698,8 +760,9 @@ pub fn json(j: &mut Json) {
         Mode::Open => "until-reboot",
     });
     j.key("spare_taken").bool(st.spare);
+    let gap = gap(&st).filter(|_| st.mode == Mode::Open && st.sealed);
     j.key("reason")
-        .opt((!st.why.is_empty()).then_some(st.why.as_str()));
+        .opt(gap.or((!st.why.is_empty()).then_some(st.why.as_str())));
 }
 
 /// `vault`: состояние, копии и что делать.

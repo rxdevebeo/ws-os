@@ -183,8 +183,11 @@ pub fn heap_state() -> alloc::string::String {
     let used = crate::metrics::HEAP_USED.get() + crate::metrics::HEAP_CACHED.get();
     let (total, free) = usage();
     let floor = total / HEAP_GROW_FLOOR;
+    let parts = GROWN.with(|_, len| *len);
     let why = if size >= limit {
         alloc::string::String::from("it cannot grow further")
+    } else if parts == PARTS {
+        alloc::format!("it does not grow: it already consists of {PARTS} parts, the memory is fragmented")
     } else if free < floor + PART_MIN {
         alloc::format!(
             "it does not grow: {} MiB of memory is free, {} must stay so",
@@ -216,7 +219,9 @@ pub fn heap_shrink() {
             let (at, size) = list[i];
             let used = crate::metrics::HEAP_USED.get() + crate::metrics::HEAP_CACHED.get();
             if heap_size() - size < (used + heap_headroom()).max(heap_kept()) {
-                break;
+                // Следующий кусок может быть меньше этого.
+                i += 1;
+                continue;
             }
             let start = phys_to_virt(at) as *mut u8;
             // SAFETY: кусок отдан куче в `heap_grow` и ещё в списке.
@@ -686,6 +691,17 @@ pub fn heap_allows(bytes: u64) -> bool {
         .filter(|&b| b <= 1 << 40)
         .map_or(u64::MAX, |b| wsos_heap::cost(b) as u64);
     heap_has(bytes)
+}
+
+/// То же служебному процессу SSH: ему — и половина запаса ядра.
+pub fn heap_allows_service(bytes: u64) -> bool {
+    heap_allows(bytes)
+        || crate::metrics::HEAP_USED
+            .get()
+            .saturating_add(crate::metrics::HEAP_CACHED.get())
+            .saturating_add(bytes.next_power_of_two())
+            .saturating_add(heap_headroom() / 2)
+            <= heap_size()
 }
 
 /// То же для множества мелких выделений на `bytes` вместе: как одно большое
@@ -1340,7 +1356,12 @@ pub fn init(boot_info: &'static BootInfo) {
     );
     HEAP_BASE.store(heap, Ordering::Relaxed);
     HEAP_BYTES.store(heap, Ordering::Relaxed);
-    let limit = (total / HEAP_LIMIT_SHARE).max(heap) & !((1 << 20) - 1);
+    // Больше кусков, чем помещается в список, куча не получит: недостижимый
+    // предел отнял бы память у программ и ничего не дал бы ядру.
+    let limit = (total / HEAP_LIMIT_SHARE)
+        .min(heap + PARTS as u64 * PART_MAX)
+        .max(heap)
+        & !((1 << 20) - 1);
     HEAP_LIMIT.store(limit, Ordering::Relaxed);
     crate::metrics::HEAP_SIZE.set(heap);
     frames.ranges[largest].0 = start + heap;
@@ -1882,8 +1903,43 @@ pub fn alloc_frame_user() -> Option<u64> {
     if refuse_for_test() {
         return None;
     }
+    frame_above(1)
+}
+
+/// Проверка входа без памяти (tools/test-boot-unsaved.sh): через 20 с кадры для
+/// программ кончаются и больше не появляются.
+#[cfg(feature = "memory-out-test")]
+pub fn run_out_for_test() {
+    crate::executor::spawn(async {
+        crate::timer::sleep_ms(20_000).await;
+        let mut said = false;
+        loop {
+            let mut taken = 0u64;
+            while alloc_frame_user().is_some() {
+                taken += 1;
+                if taken.is_multiple_of(10_000) {
+                    crate::timer::sleep_ms(1).await;
+                }
+            }
+            if !core::mem::replace(&mut said, true) {
+                log!("test", "memory-out-test: no frames are left for programs");
+            }
+            crate::timer::sleep_ms(50).await;
+        }
+    });
+}
+
+/// То же служебному процессу SSH: ему — и половина резерва. Когда память
+/// заняли программы, владелец должен войти и остановить лишнее; остальная
+/// половина — по-прежнему только ядру.
+pub fn alloc_frame_service() -> Option<u64> {
+    frame_above(2)
+}
+
+/// Кадр, если свободным останется резерв, делённый на `part`.
+fn frame_above(part: u64) -> Option<u64> {
     let (total, free) = usage();
-    if free < reserve_of(total) + PAGE_SIZE {
+    if free < reserve_of(total) / part + PAGE_SIZE {
         crate::metrics::FRAMES_RESERVE_REFUSED.inc();
         return None;
     }

@@ -4,56 +4,67 @@
 //! flag and takes down only its own: a flag shared by the cards would be
 //! cleared by the first one, and the others would never re-arm notifications.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const CARDS: usize = u32::BITS as usize;
 
-pub struct Pending {
-    armed: AtomicU32,
-    raised: AtomicU32,
+/// Armed cards are the upper half, raised flags the lower one: a card disarmed
+/// between two separate words would keep a flag nobody takes down.
+pub struct Pending(AtomicU64);
+
+const fn raised(card: usize) -> u64 {
+    1 << card
+}
+
+const fn armed(card: usize) -> u64 {
+    1 << (card + CARDS)
 }
 
 impl Pending {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
-        Self {
-            armed: AtomicU32::new(0),
-            raised: AtomicU32::new(0),
-        }
+        Self(AtomicU64::new(0))
     }
 
     /// The card expects interrupts from now on.
     pub fn arm(&self, card: usize) {
-        self.armed.fetch_or(1 << card, Ordering::AcqRel);
+        self.0.fetch_or(armed(card), Ordering::AcqRel);
     }
 
     /// The card expects none: polling, or a reset is under way.
     pub fn disarm(&self, card: usize) {
-        self.armed.fetch_and(!(1 << card), Ordering::AcqRel);
-        self.raised.fetch_and(!(1 << card), Ordering::AcqRel);
+        self.0
+            .fetch_and(!(armed(card) | raised(card)), Ordering::AcqRel);
     }
 
     /// An interrupt arrived: it may belong to any armed card.
     pub fn interrupt(&self) {
-        self.raised
-            .fetch_or(self.armed.load(Ordering::Acquire), Ordering::AcqRel);
+        let mut now = self.0.load(Ordering::Acquire);
+        while let Err(changed) = self.0.compare_exchange_weak(
+            now,
+            now | now >> CARDS,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            now = changed;
+        }
     }
 
     pub fn any(&self) -> bool {
-        self.raised.load(Ordering::Acquire) != 0
+        self.0.load(Ordering::Acquire) as u32 != 0
     }
 
     pub fn raised(&self, card: usize) -> bool {
-        self.raised.load(Ordering::Acquire) & 1 << card != 0
+        self.0.load(Ordering::Acquire) & raised(card) != 0
     }
 
     /// Takes the flag of one card down; `true` if it was up.
     pub fn take(&self, card: usize) -> bool {
-        self.raised.fetch_and(!(1 << card), Ordering::AcqRel) & 1 << card != 0
+        self.0.fetch_and(!raised(card), Ordering::AcqRel) & raised(card) != 0
     }
 
     /// Puts the flag of one card back up.
     pub fn put(&self, card: usize) {
-        self.raised.fetch_or(1 << card, Ordering::AcqRel);
+        self.0.fetch_or(raised(card), Ordering::AcqRel);
     }
 }

@@ -255,8 +255,7 @@ impl NetvscNic {
     /// Разбирает пакеты хоста: принятые кадры, завершённые отправки,
     /// управляющие сообщения.
     fn pump(&mut self) {
-        if let Some(since) = self.dead_since {
-            super::device::still_down(since);
+        if self.dead_since.is_some() {
             return;
         }
         if self.channel.gone() {
@@ -371,6 +370,11 @@ impl NetvscNic {
                 }
             }
         }
+    }
+
+    /// С каких пор карта не работает.
+    pub fn down_since(&self) -> Option<u64> {
+        self.dead_since
     }
 
     pub fn link_up(&self) -> bool {

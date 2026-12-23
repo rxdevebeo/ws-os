@@ -655,14 +655,15 @@ pub fn reconfigure(limit_max: u32, queue_wait_us: u64) {
     }
 }
 
-/// Запросы в работе по портам экземпляров (127.0.0.1).
-static INSTANCE_LOAD: IrqMutex<Vec<(u16, u32)>> = IrqMutex::new("gateway instances", Vec::new());
+/// Запросы в работе по экземплярам: порт (127.0.0.1), поколение, сколько.
+static INSTANCE_LOAD: IrqMutex<Vec<(u16, u32, u32)>> = IrqMutex::new("gateway instances", Vec::new());
 /// Очередь среди одинаково занятых экземпляров.
 static INSTANCE_TURN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Экземпляр программы, выбранный для запроса: пока жив, числится за ним.
 struct Instance {
     port: u16,
+    generation: u32,
 }
 
 impl Instance {
@@ -694,7 +695,7 @@ impl Instance {
         let ports = crate::apps::instance_ports(port);
         let mut load = INSTANCE_LOAD.lock();
         let busy =
-            |p: u16, load: &Vec<(u16, u32)>| load.iter().find(|e| e.0 == p).map_or(0, |e| e.1);
+            |p: u16, load: &Vec<(u16, u32, u32)>| load.iter().filter(|e| e.0 == p).map(|e| e.2).sum::<u32>();
         // Наименее занятый; среди равных — по кругу: иначе при коротких
         // запросах (ответ раньше следующего) всё шло бы первому экземпляру.
         let n = ports.len().max(1);
@@ -737,11 +738,15 @@ impl Instance {
             None if fallback => ports.start,
             None => return None,
         };
-        match load.iter_mut().find(|e| e.0 == chosen) {
-            Some(e) => e.1 += 1,
-            None => load.push((chosen, 1)),
+        let generation = pipe::pick_generation(chosen, crate::apps::live()).unwrap_or(u32::MAX);
+        match load.iter_mut().find(|e| (e.0, e.1) == (chosen, generation)) {
+            Some(e) => e.2 += 1,
+            None => load.push((chosen, generation, 1)),
         }
-        Some(Self { port: chosen })
+        Some(Self {
+            port: chosen,
+            generation,
+        })
     }
 }
 
@@ -788,25 +793,34 @@ fn suspect(port: u16, now: u64) -> bool {
         .any(|e| e.0 == port && e.1 >= SUSPECT_FAILS && now < e.2)
 }
 
-/// Когда экземпляр последний раз ответил на запрос: порт, мкс.
-static ANSWERED: IrqMutex<Vec<(u16, u64)>> = IrqMutex::new("gateway answers", Vec::new());
+/// Когда экземпляр последний раз ответил на запрос: порт, поколение, мкс.
+static ANSWERED: IrqMutex<Vec<(u16, u32, u64)>> = IrqMutex::new("gateway answers", Vec::new());
 
-fn answered(port: u16) {
+fn answered(port: u16, generation: u32) {
     let now = time::uptime_us();
     let mut a = ANSWERED.lock();
-    match a.iter_mut().find(|e| e.0 == port) {
-        Some(e) => e.1 = now,
-        None => a.push((port, now)),
+    match a.iter_mut().find(|e| (e.0, e.1) == (port, generation)) {
+        Some(e) => e.2 = now,
+        None => {
+            // На одном порту — не больше двух поколений: в работе и на смену.
+            if a.iter().filter(|e| e.0 == port).count() > 1
+                && let Some((i, _)) = a.iter().enumerate().filter(|(_, e)| e.0 == port).min_by_key(|(_, e)| e.2)
+            {
+                a.swap_remove(i);
+            }
+            a.push((port, generation, now));
+        }
     }
 }
 
-/// Отвечал ли экземпляр на порту `port` за последние `ms` миллисекунд.
-pub fn answered_within(port: u16, ms: u64) -> bool {
+/// Отвечал ли экземпляр поколения `generation` на порту `port` за последние
+/// `ms` миллисекунд.
+pub fn answered_within(port: u16, generation: u32, ms: u64) -> bool {
     let now = time::uptime_us();
     ANSWERED
         .lock()
         .iter()
-        .any(|e| e.0 == port && now.saturating_sub(e.1) < ms * 1000)
+        .any(|e| (e.0, e.1) == (port, generation) && now.saturating_sub(e.2) < ms * 1000)
 }
 
 fn suspect_ok(port: u16) {
@@ -909,19 +923,30 @@ pub fn close_idle_of(generation: u32) {
     ring3::drain_idle(0, generation);
 }
 
-/// Запросов в работе у экземпляра на порту `port`.
+/// Запросов в работе у экземпляров всех поколений на порту `port`.
 pub fn in_flight(port: u16) -> u32 {
+    let load = INSTANCE_LOAD.lock();
+    load.iter().filter(|e| e.0 == port).map(|e| e.2).sum()
+}
+
+/// Есть ли запросы в работе у экземпляра поколения `generation`.
+pub fn busy(port: u16, generation: u32) -> bool {
     INSTANCE_LOAD
         .lock()
         .iter()
-        .find(|e| e.0 == port)
-        .map_or(0, |e| e.1)
+        .any(|e| (e.0, e.1) == (port, generation) && e.2 > 0)
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        if let Some(e) = INSTANCE_LOAD.lock().iter_mut().find(|e| e.0 == self.port) {
-            e.1 = e.1.saturating_sub(1);
+        let own = (self.port, self.generation);
+        let mut load = INSTANCE_LOAD.lock();
+        if let Some(i) = load.iter().position(|e| (e.0, e.1) == own) {
+            load[i].2 = load[i].2.saturating_sub(1);
+            // Прежние поколения списка не растят.
+            if load[i].2 == 0 {
+                load.swap_remove(i);
+            }
         }
     }
 }

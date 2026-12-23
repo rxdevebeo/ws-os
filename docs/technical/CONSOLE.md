@@ -125,8 +125,8 @@ or programs: only names from the manifest and words of the kernel.
 - `vault` is the vault key. `state`: `sealed` in the TPM, `image` if it is not
   and secrets come from the image, `locked` if it did not open, `until-reboot`
   if it was opened with the spare key but is not sealed. `spare_taken` tells
-  whether the spare key was taken, `reason` why the key is not sealed or is
-  locked. A key that is not sealed or a spare one not taken does not make the
+  whether the spare key was taken, `reason` why the key is not sealed, is
+  locked or has no copy for a release whose slot does not read. A key that is not sealed or a spare one not taken does not make the
   machine unhealthy: watch these fields.
 - `problems[]` has `code`, the program, an explanation and `next`, the command
   to start with.

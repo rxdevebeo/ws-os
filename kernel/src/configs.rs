@@ -53,7 +53,7 @@ fn hash(data: &[u8]) -> Sha {
 
 /// Файл выпуска поколения.
 fn release_file(generation: u32, path: &str) -> Option<&'static [u8]> {
-    if !crate::fs::is_release_path(generation, path, false) {
+    if !crate::fs::is_release_path(generation, path, crate::fs::Place::File) {
         return None;
     }
     match crate::fs::lookup(generation, "/", path, true).ok()?.1.kind {

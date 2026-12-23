@@ -369,6 +369,11 @@ impl IntelNic {
         self.write(reg::TCTL, tctl);
     }
 
+    /// Сбросов у этой карты нет.
+    pub fn down_since(&self) -> Option<u64> {
+        None
+    }
+
     pub fn link_up(&self) -> bool {
         self.read(reg::STATUS) & reg::STATUS_LU != 0
     }

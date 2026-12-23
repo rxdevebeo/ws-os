@@ -1355,11 +1355,36 @@ const COPIES: &str = "/tmp/.rw";
 /// `/tmp/.cfg/app.0/0` — первый файл.
 const CONFIGS: &str = "/tmp/.cfg";
 
-/// `path` — каталог выпуска, и путь к нему не идёт через ссылки: правила
-/// `code` и `writable` сравнивают пути после раскрытия ссылок.
-pub fn is_release_path(generation: u32, path: &str, directory: bool) -> bool {
-    lookup(generation, "/", path, true)
-        .is_ok_and(|(canon, n)| canon == path && (!directory || matches!(n.kind, Kind::Dir)))
+/// Что должно лежать по пути манифеста.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Файл или каталог.
+    Any,
+    Directory,
+    File,
+}
+
+impl Place {
+    pub fn name(self) -> &'static str {
+        match self {
+            Place::Any => "path",
+            Place::Directory => "directory",
+            Place::File => "file",
+        }
+    }
+}
+
+/// `path` есть в выпуске, вид у него `place`, и путь к нему не идёт через
+/// ссылки: правила `code` и `writable` сравнивают пути после их раскрытия.
+pub fn is_release_path(generation: u32, path: &str, place: Place) -> bool {
+    lookup(generation, "/", path, true).is_ok_and(|(canon, n)| {
+        canon == path
+            && match place {
+                Place::Any => true,
+                Place::Directory => matches!(n.kind, Kind::Dir),
+                Place::File => matches!(n.kind, Kind::File(_)),
+            }
+    })
 }
 
 /// Создаёт области процесса `instance` программы `p` (`/data` — если есть сам

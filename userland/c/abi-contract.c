@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <linux/close_range.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <pthread.h>
 #include <signal.h>
@@ -146,8 +148,39 @@ static void on_segv(int sig) {
     _exit(1);
 }
 
+static void *sleep_long(void *arg) {
+    pause();
+    return arg;
+}
+
+/* Refusals WS-OS has and Linux does not: the kernel says no instead of doing
+   something else. */
+static void refusals(void) {
+    int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+    int parent = 77;
+    char *stack = malloc(65536);
+    require(stack != NULL, "stack");
+    errno = 0;
+    require(syscall(SYS_clone, flags | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID, stack + 65536, &parent, (int *)16,
+                    0) == -1 &&
+                errno == EFAULT && parent == 77,
+            "clone with a bad address starts no thread and writes nothing");
+    errno = 0;
+    require(syscall(SYS_clone, flags & ~CLONE_FILES, stack + 65536, NULL, NULL, 0) == -1 && errno == EINVAL,
+            "a thread with files of its own is refused");
+    free(stack);
+    require(syscall(SYS_close_range, 900, 901, CLOSE_RANGE_UNSHARE) == 0, "CLOSE_RANGE_UNSHARE of the only thread");
+    pthread_t thread;
+    require(pthread_create(&thread, NULL, sleep_long, NULL) == 0, "second thread");
+    errno = 0;
+    require(syscall(SYS_close_range, 900, 901, CLOSE_RANGE_UNSHARE) == -1 && errno == EINVAL,
+            "CLOSE_RANGE_UNSHARE with other threads is refused");
+    puts("memory budget: clone and close_range refuse what they cannot do");
+}
+
 static void memory_budget(void) {
     const size_t mib = 1024 * 1024;
+    refusals();
     for (int round = 0; round < 3; ++round) {
         volatile char *pages = touch_pages(10 * mib);
         require(munmap((void *)pages, 10 * mib) == 0, "release fixture memory");
@@ -467,6 +500,43 @@ static void shared_past_eof(void) {
     puts("ABI MAP_SHARED past end of file is SIGBUS");
 }
 
+/* ftruncate takes the pages past the new end out of every mapping, and what
+   was there is gone when the file grows again. */
+static void truncated_mapping(void) {
+    char path[] = "/tmp/abi-truncate-XXXXXX";
+    int fd = mkstemp(path);
+    size_t size = (size_t)sysconf(_SC_PAGESIZE);
+    require(fd >= 0 && ftruncate(fd, 4 * (off_t)size) == 0, "file to truncate");
+    volatile char *map = mmap(NULL, 4 * size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    require(map != MAP_FAILED, "map a file to truncate");
+    for (size_t i = 0; i < 4 * size; ++i)
+        map[i] = 'x';
+    struct sigaction action = {.sa_sigaction = bus_handler, .sa_flags = SA_SIGINFO};
+    struct sigaction previous;
+    sigemptyset(&action.sa_mask);
+    require(sigaction(SIGBUS, &action, &previous) == 0, "SIGBUS handler");
+    require(ftruncate(fd, (off_t)size + 100) == 0, "truncate a mapped file");
+    bus_signal = 0;
+    if (sigsetjmp(bus_jump, 1) == 0) {
+        map[2 * size] = 'y';
+        require(0, "write to a page cut off faults");
+    }
+    require(bus_signal == SIGBUS && bus_code == BUS_ADRERR, "a page cut off is SIGBUS/BUS_ADRERR");
+    require(map[size + 99] == 'x', "what is left stays");
+    map[size + 200] = 'y';
+    require(ftruncate(fd, 4 * (off_t)size) == 0, "grow a mapped file");
+    require(map[size + 100] == 0 && map[size + 200] == 0 && map[2 * size] == 0 && map[4 * size - 1] == 0,
+            "a file grows with zeros");
+    map[3 * size] = 'z';
+    char byte = 0;
+    require(pread(fd, &byte, 1, 3 * (off_t)size) == 1 && byte == 'z', "the mapping is of the same file");
+    sigaction(SIGBUS, &previous, NULL);
+    munmap((void *)map, 4 * size);
+    close(fd);
+    unlink(path);
+    puts("ABI ftruncate revokes mapped pages");
+}
+
 static int64_t nanoseconds(struct timespec time) {
     require(time.tv_nsec >= 0 && time.tv_nsec < 1000000000L, "normalized timespec");
     return (int64_t)time.tv_sec * INT64_C(1000000000) + time.tv_nsec;
@@ -580,6 +650,14 @@ static void remap_moves(void) {
     munmap(map + size, size);
     close(fd);
     unlink(path);
+    // A range of two mappings is not one to move.
+    map = mmap(NULL, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(map != MAP_FAILED && mprotect(map + size, size, PROT_READ) == 0, "two kinds of pages side by side");
+    map[0] = '1';
+    errno = 0;
+    require(mremap(map, 2 * size, 4 * size, MREMAP_MAYMOVE) == MAP_FAILED && errno == EFAULT && map[0] == '1',
+            "mremap of two mappings is EFAULT");
+    munmap(map, 2 * size);
     puts("ABI mremap moves memory");
 }
 
@@ -777,6 +855,45 @@ static void shutdown_wakes_readers(void) {
     puts("ABI shutdown ends a blocked read");
 }
 
+static void *poll_one(void *arg) {
+    int *job = arg;
+    struct epoll_event event;
+    job[1] = epoll_wait(job[0], &event, 1, 10000);
+    return NULL;
+}
+
+/* A call that waits keeps its file: the number may be closed and given to
+   another one meanwhile. */
+static void waits_keep_their_file(void) {
+    struct timespec some = {0, 50000000};
+    pthread_t thread;
+    int pair[2], other[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0 && pipe(other) == 0, "files to swap");
+    int job[2] = {pair[0], -2};
+    require(pthread_create(&thread, NULL, read_one, job) == 0, "start a reader");
+    nanosleep(&some, NULL);
+    require(dup2(other[0], pair[0]) == pair[0], "take the number of a file being read");
+    nanosleep(&some, NULL);
+    require(write(pair[1], "x", 1) == 1 && pthread_join(thread, NULL) == 0 && job[1] == 1,
+            "the reader gets the data of its own file");
+    close(pair[0]);
+    close(pair[1]);
+
+    int poll_fd = epoll_create1(0);
+    struct epoll_event event = {.events = EPOLLIN};
+    require(poll_fd >= 0 && epoll_ctl(poll_fd, EPOLL_CTL_ADD, other[0], &event) == 0, "epoll to swap");
+    int waiting[2] = {poll_fd, -2};
+    require(pthread_create(&thread, NULL, poll_one, waiting) == 0, "start a waiter");
+    nanosleep(&some, NULL);
+    close(poll_fd);
+    nanosleep(&some, NULL);
+    require(write(other[1], "x", 1) == 1 && pthread_join(thread, NULL) == 0 && waiting[1] == 1,
+            "epoll_wait ends with the event of its own epoll");
+    close(other[0]);
+    close(other[1]);
+    puts("ABI a waiting call keeps its file");
+}
+
 static void *wait_for_term(void *out) {
     sigset_t set;
     sigemptyset(&set);
@@ -915,6 +1032,62 @@ static void append_later(void) {
     puts("ABI F_SETFL changes O_APPEND");
 }
 
+enum { PIECE = 300000, PIECES = 6 };
+
+struct writer {
+    int fd;
+    char letter;
+};
+
+static void *write_pieces(void *arg) {
+    const struct writer *w = arg;
+    char *piece = malloc(PIECE);
+    require(piece != NULL, "memory for a piece");
+    memset(piece, w->letter, PIECE);
+    for (int i = 0; i < PIECES; ++i)
+        require(write(w->fd, piece, PIECE) == PIECE, "write a piece");
+    free(piece);
+    return NULL;
+}
+
+/* A large write is one: another one to the same file does not get into the
+   middle of it, neither at the end (O_APPEND) nor at a shared position. */
+static void whole_writes(void) {
+    for (int shared = 0; shared < 2; ++shared) {
+        char path[] = "/tmp/abi-whole-XXXXXX";
+        int fd = mkstemp(path);
+        require(fd >= 0, "file for two writers");
+        struct writer w[2];
+        pthread_t threads[2];
+        for (int i = 0; i < 2; ++i) {
+            w[i].letter = (char)('a' + i);
+            w[i].fd = shared ? fd : open(path, O_WRONLY | O_APPEND);
+            require(w[i].fd >= 0, "open for a writer");
+        }
+        for (int i = 0; i < 2; ++i)
+            require(pthread_create(&threads[i], NULL, write_pieces, &w[i]) == 0, "start a writer");
+        for (int i = 0; i < 2; ++i)
+            pthread_join(threads[i], NULL);
+        char *all = malloc(PIECE);
+        int count[2] = {0, 0};
+        require(all != NULL, "memory to check");
+        for (int i = 0; i < 2 * PIECES; ++i) {
+            require(pread(fd, all, PIECE, (off_t)i * PIECE) == PIECE, "read a piece");
+            require(all[0] == 'a' || all[0] == 'b', "a piece of one of the writers");
+            require(memcmp(all, all + 1, PIECE - 1) == 0, "a write is not torn by another one");
+            ++count[all[0] - 'a'];
+        }
+        require(count[0] == PIECES && count[1] == PIECES && pread(fd, all, 1, 2 * PIECES * (off_t)PIECE) == 0,
+                "no write is lost");
+        free(all);
+        for (int i = 0; i < 2 && !shared; ++i)
+            close(w[i].fd);
+        close(fd);
+        unlink(path);
+    }
+    puts("ABI large writes of two threads are whole");
+}
+
 /* setproctitle, libuv and others write over argv[0]..end of the last string. */
 static void argument_strings(int argc, char **argv) {
     char *at = argv[0];
@@ -949,6 +1122,7 @@ int main(int argc, char **argv) {
     locks();
     file_times();
     append_later();
+    whole_writes();
     {
         static const char self[] = "/bin/abi-contract";
         size_t n = strlen(argv[0]), k = sizeof self - 1;
@@ -961,9 +1135,11 @@ int main(int argc, char **argv) {
     select_waits();
     select_after_hangup();
     shutdown_wakes_readers();
+    waits_keep_their_file();
     waits_for_signals();
     resource_usage();
     shared_past_eof();
+    truncated_mapping();
     remap_probe();
     remap_moves();
     splices();

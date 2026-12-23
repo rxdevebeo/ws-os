@@ -4,6 +4,8 @@
 #     фиксация имён не прячет ошибку файла; syncfs с чужим номером — EBADF;
 #   - boot confirm и reboot говорят, что не записано;
 #   - проба выпуска ждёт, пока том снова пишет, и подтверждается сама;
+#   - возврат к снимку, который том не записал: прежние файлы и служебные
+#     записи целы, следующая загрузка — с ними;
 #   - остановка с неисправным диском оставляет запись в журнале.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -61,7 +63,7 @@ break_disk() { echo write >"$work/$1.faults"; }
 fix_disk() { rm -f "$work/$1.faults"; }
 
 export WSOS_SSH_DIR=$keys ROOTFS=$work/rootfs SECRETS=$secrets MANIFEST=$work/image.toml MEMORY=1G TIMEOUT=300 \
-    FEATURES=short-trial DATA_DISK=$data
+    FEATURES=short-trial,restore-pause-test DATA_DISK=$data
 # Пустые диски ядро разбирает по порядку: /data, /db, под выпуски — последний;
 # а диск из RELEASE_DISK стоит перед диском из FILES_DISK.
 export RELEASE_DISK=$db FILES_DISK=$work/releases.img
@@ -137,6 +139,24 @@ fix_disk data
 wait_log "confirmed: it is in effect" 60 || fail "проба не подтверждена на исправном томе: $(shown)"
 wait_log "boot: boot confirmed" 20 || fail "загрузка не подтверждена: $(shown)"
 echo "ok   проба ждёт, пока том не пишет, и подтверждается, когда он исправен"
+
+out=$(console volume snapshot early </dev/null) || fail "volume snapshot: $out"
+late=$(cut -d' ' -f1,2 "$keys/release.pub")
+out=$(console "key add role=deploy expires=never $late after-snapshot" </dev/null) || fail "key add: $out"
+starts=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | awk '{ print $NF }')
+console volume restore early </dev/null >"$work/restore.txt" 2>&1 &
+restore=$!
+wait_log "test: the files are about to be replaced" 90 || fail "возврат не дошёл до подмены: $(cat "$work/restore.txt") $(shown)"
+break_disk data
+wait "$restore" && fail "возврат на неисправный том удался: $(cat "$work/restore.txt")"
+grep -q "the old files are in place" "$work/restore.txt" || fail "volume restore: $(cat "$work/restore.txt")"
+retry 90 gone || fail "после возврата QEMU не остановился"
+fix_disk data
+boot
+now=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | awk '{ print $NF }')
+[[ $now == $((starts + 1)) ]] || fail "после неудачного возврата файлы не прежние: запусков $now, было $starts"
+console keys </dev/null | grep -q "after-snapshot" || fail "служебные записи не прежние: $(console keys </dev/null)"
+echo "ok   возврат к снимку не записался: файлы и служебные записи прежние"
 
 break_disk db
 sleep 1

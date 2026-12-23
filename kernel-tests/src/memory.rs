@@ -46,6 +46,10 @@ pub fn heap_allows(bytes: u64) -> bool {
     ALLOWS.load(Ordering::Relaxed) && bytes <= heap_size().saturating_sub(heap_headroom())
 }
 
+pub fn heap_allows_service(bytes: u64) -> bool {
+    ALLOWS.load(Ordering::Relaxed) && bytes <= heap_size().saturating_sub(heap_headroom() / 2)
+}
+
 pub fn try_zeroed(len: usize) -> Option<Vec<u8>> {
     ALLOWS.load(Ordering::Relaxed).then(|| alloc::vec![0; len])
 }

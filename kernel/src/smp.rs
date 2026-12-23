@@ -195,6 +195,7 @@ impl Job {
 #[derive(Clone, Copy)]
 struct JobResult {
     ran: Ran,
+    /// Время потока без простоя ядра (`user::cpu::stolen`), как у очередей.
     user_us: u64,
     /// Сколько системных вызовов выполнено здесь, без CPU 0.
     fast: u32,
@@ -1079,13 +1080,11 @@ fn run_job(cpu: &Cpu, ticking: &mut bool) {
         // SAFETY: таблица ядра действительна всегда; таблицу процесса больше не держим.
         unsafe { Cr3::write(memory::kernel_pml4(), Cr3Flags::empty()) };
     }
-    let user_us = time::uptime_us() - start;
+    let user_us = (time::uptime_us() - start).saturating_sub(stolen);
     // SAFETY: процесс потока жив до DONE.
     unsafe {
-        crate::user::fast::charge(
-            job.owner,
-            user_us.saturating_sub(stolen).saturating_sub(charged),
-        )
+        crate::user::fast::stolen(job.owner, stolen);
+        crate::user::fast::charge(job.owner, user_us.saturating_sub(charged));
     };
     // SAFETY: результат читает CPU 0 только после DONE.
     unsafe { *cpu.result.get() = JobResult { ran, user_us, fast } };

@@ -42,10 +42,28 @@ enum What {
 
 static COMMANDS: IrqMutex<VecDeque<Command>> =
     IrqMutex::new("response cache commands", VecDeque::new());
-/// Последняя отданная команда, последняя выполненная и сколько ответов она
-/// сбросила.
+/// Последняя отданная команда.
 static TICKET: AtomicU32 = AtomicU32::new(0);
-static DONE: IrqMutex<(u32, usize)> = IrqMutex::new("response cache purged", (0, 0));
+/// Команды, итога которых ждут. Порядок замков: [`COMMANDS`], затем этот.
+static WAITED: IrqMutex<Vec<Waited>> = IrqMutex::new("response cache purged", Vec::new());
+
+/// Команды одной записи: номера подряд, сколько ответов сброшено и все ли
+/// выполнены.
+struct Waited {
+    first: u32,
+    last: u32,
+    purged: usize,
+    done: bool,
+}
+
+/// Ждущий ушёл (дождался, срок, обрыв сеанса) — запись снимается.
+struct Waiting(u32);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITED.lock().retain(|w| w.last != self.0);
+    }
+}
 /// Состояние и доли программ: порт, записи, страницы.
 static STATE: IrqMutex<(CacheState, Vec<[u32; 3]>)> = IrqMutex::new(
     "response cache state",
@@ -134,14 +152,18 @@ fn parse(text: &str, owner: Option<u16>) -> Result<Vec<Command>, &'static str> {
 
 /// Инвалидация (`/sys/wsos/cache`, консоль). `owner` — только ответы программы
 /// с этим портом, во всех поколениях; `None` — все. Процесс HTTP выполнит
-/// команду раньше, чем возьмётся за следующий запрос. Возвращает номер
-/// последней команды.
-pub fn command(text: &str, owner: Option<u16>) -> Result<u32, &'static str> {
+/// команду раньше, чем возьмётся за следующий запрос.
+pub fn command(text: &str, owner: Option<u16>) -> Result<(), &'static str> {
+    enqueue(text, owner, false).map(drop)
+}
+
+/// То же; `wait` — итог нужен. `None` — сбрасывать нечего.
+fn enqueue(text: &str, owner: Option<u16>, wait: bool) -> Result<Option<Waiting>, &'static str> {
     let parsed = parse(text, owner)?;
-    if budget() == 0 {
-        return Ok(0);
+    if budget() == 0 || parsed.is_empty() {
+        return Ok(None);
     }
-    let last = {
+    let waiting = {
         let mut queue = COMMANDS.lock();
         let own = queue.iter().filter(|c| c.owner == owner).count();
         let full = match owner {
@@ -154,14 +176,25 @@ pub fn command(text: &str, owner: Option<u16>) -> Result<u32, &'static str> {
         if full {
             return Err("too many purges in progress");
         }
+        let first = TICKET.load(Ordering::Relaxed).wrapping_add(1);
         for mut c in parsed {
-            c.ticket = TICKET.fetch_add(1, Ordering::Relaxed) + 1;
+            c.ticket = TICKET.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             queue.push_back(c);
         }
-        TICKET.load(Ordering::Relaxed)
+        let last = TICKET.load(Ordering::Relaxed);
+        // До того, как команду увидит процесс HTTP: он мог бы ответить раньше.
+        wait.then(|| {
+            WAITED.lock().push(Waited {
+                first,
+                last,
+                purged: 0,
+                done: false,
+            });
+            Waiting(last)
+        })
     };
     crate::gateway::ring3::purge();
-    Ok(last)
+    Ok(waiting)
 }
 
 /// Карантин: сбросить всё, что ответила программа с портом `owner`. Её
@@ -187,14 +220,17 @@ pub fn forget_owner(owner: u16) {
 /// Команда консоли: ждёт, пока её выполнят, и возвращает число сброшенных
 /// ответов.
 pub async fn purge(text: &str) -> Result<usize, &'static str> {
-    let ticket = command(text, None)?;
-    if ticket == 0 {
+    let Some(waiting) = enqueue(text, None, true)? else {
         return Ok(0);
-    }
+    };
     let late = time::uptime_us() + 2_000_000;
     while time::uptime_us() < late {
-        let (done, n) = *DONE.lock();
-        if done.wrapping_sub(ticket) as i32 >= 0 {
+        let done = WAITED
+            .lock()
+            .iter()
+            .find(|w| w.last == waiting.0 && w.done)
+            .map(|w| w.purged);
+        if let Some(n) = done {
             return Ok(n);
         }
         crate::timer::sleep_ms(1).await;
@@ -223,9 +259,17 @@ pub fn next_command(out: &mut Put<'_>) -> bool {
     true
 }
 
-/// Процесс HTTP выполнил команду `ticket`.
+/// Процесс HTTP выполнил команду `ticket`. Выполняет он их по порядку, и
+/// команда позже последней ждущего значит, что его прежние тоже позади — их
+/// взял процесс, который упал вместе с кэшем.
 pub fn purged(ticket: u32, n: u64) {
-    *DONE.lock() = (ticket, n as usize);
+    let reached = |own: u32| ticket.wrapping_sub(own) as i32 >= 0;
+    for w in WAITED.lock().iter_mut().filter(|w| reached(w.first) && !w.done) {
+        if !reached(w.last) || ticket == w.last {
+            w.purged += n as usize;
+        }
+        w.done = reached(w.last);
+    }
 }
 
 /// Новое состояние кэша от процесса HTTP.

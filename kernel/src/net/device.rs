@@ -17,6 +17,7 @@ use wsos_web::txring::TxRing;
 use super::QUEUE_SIZE;
 use super::nic::{Nic, RxChecksum, TxOffload};
 use crate::metrics;
+use crate::sync::IrqMutex;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -79,6 +80,8 @@ struct State {
     nic: Nic,
     /// Частная сеть карты (`links`); `None` — основная.
     link: Option<usize>,
+    /// Карта не работает дольше секунды ([`card_down`]).
+    down: bool,
     /// Буферы приёма; пока кадр обрабатывается, его буфер у токена приёма.
     rx: Vec<Option<Buffer>>,
     /// Сюда собирается кадр из нескольких буферов; пока он обрабатывается,
@@ -236,6 +239,7 @@ impl NetDevice {
             nic: *nic,
             merged,
             link,
+            down: false,
             mac,
             max_frame,
             looped: LoopQueue::default(),
@@ -282,7 +286,17 @@ impl NetDevice {
     /// Конец опроса сети: устройство узнаёт о поставленных кадрах и буферах
     /// (ENA — один звонок на очередь за опрос).
     pub fn end_poll(&self) {
-        self.state.borrow_mut().nic.flush();
+        let mut s = self.state.borrow_mut();
+        s.nic.flush();
+        // Сброс, который кончился за доли секунды, — не отказ.
+        let since = s
+            .nic
+            .down_since()
+            .filter(|at| crate::time::uptime_us().saturating_sub(*at) >= 1_000_000);
+        if since.is_some() || s.down {
+            s.down = since.is_some();
+            card_down(s.link, since);
+        }
     }
 
     /// Есть входящие кадры (петля или устройство): опрос что-то найдёт.
@@ -733,29 +747,64 @@ impl TxToken for NetTxToken<'_> {
 }
 
 /// Сколько ждать карту, которая не поднимается после сброса, мкс.
-#[cfg(any(feature = "drv-ena", feature = "drv-virtio-net", feature = "drv-gve", feature = "drv-netvsc"))]
-const DEVICE_DOWN_REBOOT_US: u64 = 15 * 60 * 1_000_000;
+/// `WSOS_NIC_DOWN_S` при сборке — для тестов.
+const DEVICE_DOWN_US: u64 = match option_env!("WSOS_NIC_DOWN_S") {
+    Some(s) => crate::smp::parse_u64(s),
+    None => 15 * 60,
+} * 1_000_000;
 
-/// Карта снова не поднялась (`since_us` — когда её остановили). Повторы идут
-/// без предела, но причина бывает и в самой загрузке: устройство после сброса
-/// отказало в разгрузке, под которую сделаны буферы, и других кадров драйвер
-/// не пошлёт. Через четверть часа без сети машина перезагружается: без сети
-/// её всё равно никто не поправит (аудит 2026-12-21, Д-4).
-#[cfg(any(feature = "drv-ena", feature = "drv-virtio-net", feature = "drv-gve", feature = "drv-netvsc"))]
-pub fn still_down(since_us: u64) {
-    static REBOOTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    let down = crate::time::uptime_us().saturating_sub(since_us);
-    crate::metrics::NET_DEVICE_DOWN_S.set((down / 1_000_000).max(1));
-    if down >= DEVICE_DOWN_REBOOT_US && !REBOOTING.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        let why = "the network device has not come back after a reset for 15 min: rebooting";
-        log!("net", "ERROR: {why}");
-        crate::audit::record("net", why);
-        crate::executor::spawn(async { crate::boot::reboot_clean().await });
+/// Неработающие карты: сеть (`None` — основная), с какого времени и сказано ли
+/// о ней.
+static DOWN: IrqMutex<Vec<(Option<usize>, u64, bool)>> = IrqMutex::new("network cards down", Vec::new());
+
+/// Состояние карты сети `link` изменилось или она всё ещё не работает.
+///
+/// Повторы драйвера идут без предела, но причина бывает и в самой загрузке:
+/// устройство после сброса отказало в разгрузке, под которую сделаны буферы, и
+/// других кадров драйвер не пошлёт. Через четверть часа без основной карты
+/// машина перезагружается: без неё её всё равно никто не поправит (аудит
+/// 2026-12-21, Д-4). Карта частной сети на это не влияет: машина доступна и
+/// обслуживает клиентов.
+fn card_down(link: Option<usize>, since: Option<u64>) {
+    let now = crate::time::uptime_us();
+    let mut late = false;
+    let longest = {
+        let mut down = DOWN.lock();
+        match since {
+            None => down.retain(|d| d.0 != link),
+            Some(at) => {
+                let i = down.iter().position(|d| d.0 == link).unwrap_or_else(|| {
+                    down.push((link, at, false));
+                    down.len() - 1
+                });
+                down[i].1 = at;
+                late = now.saturating_sub(at) >= DEVICE_DOWN_US && !core::mem::replace(&mut down[i].2, true);
+            }
+        }
+        down.iter().map(|d| now.saturating_sub(d.1)).max()
+    };
+    crate::metrics::NET_DEVICE_DOWN_S.set(longest.map_or(0, |us| us / 1_000_000));
+    if !late {
+        return;
     }
-}
-
-/// Карта работает.
-#[cfg(any(feature = "drv-ena", feature = "drv-virtio-net", feature = "drv-gve"))]
-pub fn up_again() {
-    crate::metrics::NET_DEVICE_DOWN_S.set(0);
+    let after = DEVICE_DOWN_US / 1_000_000;
+    let Some(link) = link else {
+        crate::executor::spawn(async move {
+            // Пока задача ждала очереди, карта могла вернуться.
+            if !DOWN.lock().iter().any(|d| d.0.is_none()) {
+                return;
+            }
+            let why = alloc::format!("the main network card has not come back after a reset for {after} s: rebooting");
+            log!("net", "ERROR: {why}");
+            crate::audit::record("net", &why);
+            crate::boot::reboot_clean().await
+        });
+        return;
+    };
+    let why = alloc::format!(
+        "the card of the private network {} has not come back after a reset for {after} s",
+        super::links::name(link)
+    );
+    log!("net", "ERROR: {why}: the other cards work, no reboot");
+    crate::audit::record("net", &why);
 }

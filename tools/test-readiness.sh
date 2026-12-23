@@ -10,6 +10,11 @@
 #     заменён только он, сосед всё это время отвечает;
 #   - deploy --live выпуска, где /ready — 404: подмена отменена, работает
 #     прежняя версия; исправный выпуск подменяется;
+#   - deploy --live выпуска, который не отвечает на /live: подмена отменена,
+#     здоровые прежние экземпляры не перезапущены;
+#   - диск выпусков не принял отмену пробы: предупреждение в ответе и в
+#     состоянии, запись повторяется сама;
+#   - экземпляр перестал слушать порт, а процесс жив: заменён;
 #   - замена зависшего не стала готова за срок: gw_instance_restart_failed,
 #     запись в журнале, сосед отвечает.
 set -euo pipefail
@@ -46,10 +51,10 @@ const DB = "/data/db-down-until";
 const dbDown = () => existsSync(DB) && Date.now() < Number(readFileSync(DB, "utf8"));
 const port = Number(process.env.PORT);
 let downUntil = 0;
-let mute = false;
+let mute = VERSION === "hang";
 // Запущенный после /sick-next готовым не станет.
 const sick = existsSync("/data/sick-next");
-Bun.serve({
+const server = Bun.serve({
   port,
   async fetch(req) {
     const u = new URL(req.url);
@@ -76,6 +81,7 @@ Bun.serve({
     }
     if (u.pathname === "/ready") return new Response("no such page", { status: 404 });
     if (u.pathname === "/mute") mute = true;
+    if (u.pathname === "/deaf") server.stop();
     return new Response(VERSION + " " + process.pid);
   },
 });
@@ -96,9 +102,11 @@ health = "/live"
 ready = "/ready"
 EOF
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$(app v1)")
+python3 -I tools/nbd-faults.py $((HOST_PORT + 20)) "$work/releases.img" "$work/faults" >"$work/nbd.log" 2>&1 &
+nbd=$!
 export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=600 APP_PORT=3000 \
-    DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+    DATA_DISK=$work/data.img RELEASE_DISK=nbd://127.0.0.1:$((HOST_PORT + 20))
+trap 'rm -rf "$keys"; kill $qemu $nbd 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
 app_url=http://127.0.0.1:$((HOST_PORT + 2))
 console() {
     timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -130,6 +138,7 @@ both() {
 is() { [[ $(code "$2") == "$1" ]]; }
 
 start_server readiness
+trap 'rm -rf "$keys"; kill $qemu $nbd 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
 until_ok 300 both || fail "нет двух экземпляров: $(pids)"
 first=$(pids)
 restarts=$(value user_restarts)
@@ -185,11 +194,33 @@ out=$(deploy broken) && fail "выпуск с 404 на /ready подменён: 
 grep -q 'not ready: app: ready /ready: HTTP 404' <<<"$out" || fail "причина отказа: $out"
 [[ $(get /) == v1* && $(pids) == "$now" ]] || fail "после отказа: $(get /), $(pids)"
 echo "ok   выпуск с 404 на пути готовности: подмена отменена, прежний работает"
+health=$(value user_health_restarts)
+deploy hang >"$work/hang.txt" &
+hang=$!
+until_ok 120 grep -aq 'swap: release .* as generation [0-9]*: .* files' <(tail -n +"$(grep -an 'app: ready /ready: HTTP 404' "$log" | tail -1 | cut -d: -f1)" "$log") ||
+    fail "подмена на зависший выпуск не началась: $(cat "$work/hang.txt")"
+echo write >"$work/faults"
+wait "$hang" && fail "зависший выпуск подменён: $(cat "$work/hang.txt")"
+out=$(<"$work/hang.txt")
+[[ $(pids) == "$now" ]] || fail "зависший выпуск стоил работающему экземпляров: $now → $(pids)"
+[[ $(value user_health_restarts) == "$health" ]] || fail "зависший выпуск: user_health_restarts $health → $(value user_health_restarts)"
+echo "ok   выпуск, который не отвечает: подмена отменена, прежние экземпляры не тронуты"
+grep -q 'the release disk did not save the cancellation' <<<"$out" || fail "ответ молчит о диске: $out"
+console status | grep -q 'cancelled trial release' || fail "status молчит об отмене: $(console status)"
+rm "$work/faults"
+until_ok 60 grep -aq 'release: the cancelled trial is saved on the release disk' "$log" || fail "отмена не дописана"
+console status | grep -q 'cancelled trial release' && fail "status об отмене, которая уже на диске: $(console status)"
+echo "ok   диск выпусков не принял отмену: предупреждение, потом записано само"
 out=$(deploy v2) || fail "v2: $out"
 [[ $(get /) == v2* ]] || fail "после подмены: $(get / || true)"
 echo "ok   исправный выпуск подменён"
 
 until_ok 60 both || fail "после подмены не два экземпляра: $(pids)"
+health=$(value user_health_restarts)
+get /deaf >/dev/null || fail "/deaf"
+until_ok 90 eval '[[ $(value user_health_restarts) -gt $health ]]' || fail "экземпляр не слушает порт, но не заменён: $(console ps)"
+until_ok 60 both || fail "после замены глухого не два экземпляра: $(pids)"
+echo "ok   экземпляр перестал слушать порт: заменён"
 [[ $(value gw_instance_restart_failed) == 0 ]] || fail "gw_instance_restart_failed $(value gw_instance_restart_failed) до отказа"
 restarted=$(value gw_instance_restarted)
 get /sick-next >/dev/null || fail "/sick-next"

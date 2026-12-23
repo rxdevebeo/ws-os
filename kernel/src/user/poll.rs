@@ -60,6 +60,18 @@ impl Waiters {
         self.generation()
     }
 
+    /// Ждущий больше не вернётся: его подписку никто другой не снимет.
+    pub fn forget(&self, waker: &Waker) {
+        let mut gone = None;
+        let mut list = self.list.lock();
+        if let Some(i) = list.iter().position(|w| w.will_wake(waker)) {
+            gone = Some(list.swap_remove(i));
+        }
+        // Последняя ссылка на задачу освобождается вне замка.
+        drop(list);
+        drop(gone);
+    }
+
     /// Изменение состояния: новое поколение и пробуждение ждущих.
     pub fn wake_all(&self) {
         let list = {

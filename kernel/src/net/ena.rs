@@ -1086,7 +1086,6 @@ impl EnaNic {
                     (now - self.stopped_at) / 1000
                 );
                 metrics::ENA_RECOVERED.inc();
-                super::device::up_again();
                 self.down_since = None;
                 self.live = Some(live);
                 self.retry_us = RETRY_MIN_US;
@@ -1105,7 +1104,7 @@ impl EnaNic {
                 self.regs
                     .write(regs::DEV_CTL, regs::reset(ResetReason::InitError));
                 self.stopped_at = time::uptime_us();
-                super::device::still_down(*self.down_since.get_or_insert(now));
+                self.down_since.get_or_insert(now);
             }
         }
     }
@@ -1310,6 +1309,11 @@ impl EnaNic {
 
     pub(super) fn tx_headroom(&self) -> usize {
         0
+    }
+
+    /// С каких пор карта не поднимается.
+    pub(super) fn down_since(&self) -> Option<u64> {
+        self.down_since
     }
 
     pub(super) fn link_up(&self) -> bool {

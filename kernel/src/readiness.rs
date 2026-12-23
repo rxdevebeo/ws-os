@@ -16,8 +16,8 @@
 //!
 //! Не готовый экземпляр входная точка не выбирает; не готов ни один —
 //! быстрый 503. Нет свободного места в очереди сокета — не ответ: такой
-//! опрос не считается никак (зависшего с полной очередью найдёт входная
-//! точка по серии ошибок, FAILURES П5).
+//! опрос не считается, пока экземпляр отвечает на другие запросы. Не отвечает
+//! и на них дольше [`BUSY_MS`] — очередь стоит, и это молчание.
 
 use crate::sync::IrqMutex;
 use crate::user::{self, Process};
@@ -177,15 +177,28 @@ enum Answer {
     /// Соединение закрыто без ответа HTTP или срок вышел.
     Silent(String),
     /// Опросить не удалось: очередь непринятых соединений полна, или опрос
-/// не дождался своей очереди у экземпляра, который отвечает на другие.
+    /// не дождался своей очереди у экземпляра, который отвечает на другие.
     Busy,
+}
+
+/// Экземпляр отвечает на другие запросы. С запросами в работе ответы идут не
+/// чаще, чем страницы готовятся: живым считается ответивший за срок, который
+/// ответу дал манифест.
+fn answering(port: u16, generation: u32, ms: u64) -> bool {
+    use crate::gateway::{answered_within, busy, longest_answer_ms};
+    answered_within(port, generation, ms)
+        || (busy(port, generation) && answered_within(port, generation, longest_answer_ms()))
 }
 
 /// `GET` по каналу входной точки, как у обычного запроса.
 async fn probe(port: u16, generation: u32, path: &str) -> Answer {
     use embassy_futures::select::{Either, select};
     let Some(end) = crate::net::pipe::connect(port, generation, 1024, 1024) else {
-        return Answer::Busy;
+        return if crate::net::pipe::listening_in(port, generation) {
+            Answer::Busy
+        } else {
+            Answer::Silent(String::from("the port is not listened on any more"))
+        };
     };
     let ask = async {
         let request = format!(
@@ -219,13 +232,7 @@ async fn probe(port: u16, generation: u32, path: &str) -> Answer {
     // Программа с одним запросом за раз (`php -S`) под нагрузкой отвечает на
     // опрос в порядке очереди: пока другие запросы получают ответы, она
     // занята, а не зависла.
-    // С запросами в работе ответы идут не чаще, чем страницы готовятся:
-    // живым считается ответивший за срок, который ответу дал манифест.
-    let answering = || {
-        crate::gateway::answered_within(port, ANSWER_MS)
-            || (crate::gateway::in_flight(port) > 0
-                && crate::gateway::answered_within(port, crate::gateway::longest_answer_ms()))
-    };
+    let answering = || answering(port, generation, ANSWER_MS);
     let limit = async {
         let mut waited = u64::from(HEALTH_TIMEOUT_MS);
         crate::timer::sleep_ms(waited).await;
@@ -256,6 +263,8 @@ pub async fn watch(
     let (mut silent, mut bad, mut good) = (0, 0, 0);
     let (mut passed, mut ready) = (false, kind == Kind::Health);
     let mut pause = START_MS;
+    // С каких пор опрос не удаётся, мкс.
+    let mut busy_since = None;
     loop {
         crate::timer::sleep_ms(pause).await;
         pause = if !passed { START_MS } else { RETRY_MS };
@@ -272,6 +281,25 @@ pub async fn watch(
             return;
         }
         let key = kind.key();
+        let answer = match answer {
+            Answer::Busy => {
+                let now = crate::time::uptime_us();
+                if answering(port, generation, BUSY_MS) {
+                    busy_since = Some(now);
+                }
+                let stuck_ms = (now - *busy_since.get_or_insert(now)) / 1000;
+                // Ни одного ответа с тех пор, как место в очереди кончилось:
+                // её никто не разбирает.
+                if stuck_ms < BUSY_MS {
+                    continue;
+                }
+                Answer::Silent(format!("the queue is full and nothing was answered in {stuck_ms} ms"))
+            }
+            answer => {
+                busy_since = None;
+                answer
+            }
+        };
         let (fine, why) = match answer {
             Answer::Busy => continue,
             Answer::Status(s) => {

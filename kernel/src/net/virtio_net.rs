@@ -308,7 +308,6 @@ impl VirtioNic {
                         }
                     }
                     metrics::VIRTIO_NET_RECOVERED.inc();
-                    super::device::up_again();
                     log!(
                         "net",
                         "virtio-net: up again after {} ms",
@@ -320,7 +319,6 @@ impl VirtioNic {
             }
         }
         self.raw.reset();
-        super::device::still_down(since);
         self.retry_us = (self.retry_us * 2).min(RETRY_MAX_US);
         self.down = Some(Down {
             since_us: since,
@@ -575,6 +573,11 @@ impl VirtioNic {
             return false;
         }
         true
+    }
+
+    /// С каких пор карта не работает.
+    pub fn down_since(&self) -> Option<u64> {
+        self.down.as_ref().map(|d| d.since_us)
     }
 
     /// virtio-net звонит на каждый кадр сам (`notify` в `tx_post`).

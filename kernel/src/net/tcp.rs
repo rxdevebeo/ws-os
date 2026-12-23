@@ -6,6 +6,7 @@
 //! `maintain`, который исполнитель вызывает на каждой итерации.
 
 use crate::sync::IrqMutex;
+use crate::user::budget::Charge;
 use crate::{config, metrics, net};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
@@ -935,8 +936,10 @@ pub fn set_free_handlers(port: u16, free: usize) {
 }
 
 /// Удаляет пул порта: соединения в очереди сбрасываются, сокеты освобождаются.
-/// Для пулов программ (у них нет отданных обработчикам сокетов).
-pub fn remove_pool(port: u16) {
+/// Для пулов программ (у них нет отданных обработчикам сокетов). `heap` —
+/// запись слушателя, `each` — доля одного сокета: сокеты, которым ещё уходит
+/// RST, оплачены, пока не освободятся.
+pub fn remove_pool(port: u16, mut heap: Option<Charge>, each: u64) {
     let pool = POOLS.with(|pools| {
         let i = pools
             .iter()
@@ -967,6 +970,11 @@ pub fn remove_pool(port: u16) {
             }
         });
         if !resets.is_empty() {
+            // Остальное — программе сразу: она может слушать порт снова.
+            let rest = heap
+                .as_mut()
+                .and_then(|h| h.split_above(resets.len() as u64 * each));
+            drop(rest);
             crate::executor::spawn(async move {
                 crate::timer::sleep_ms(RESET_WAIT_US / 1000).await;
                 net::with(|net| {
@@ -975,6 +983,7 @@ pub fn remove_pool(port: u16) {
                         net.sockets.remove(handle);
                     }
                 });
+                drop(heap);
             });
         }
         metrics::CONN_QUEUED.sub(pool.queue.len() as u64);

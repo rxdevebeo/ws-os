@@ -6,7 +6,6 @@
 use super::{IRQ_PENDING, Pair, cq_ready, read_completion, wire};
 use crate::sync::IrqMutex;
 use alloc::collections::VecDeque;
-use core::sync::atomic::Ordering;
 
 const CAPACITY: usize = 64;
 const IRQ_BUDGET: usize = 32;
@@ -92,9 +91,18 @@ pub(super) fn attach(pair: &Pair) -> bool {
     })
 }
 
-pub(super) fn detach() {
+/// Only the owner's rings: a second reset of a card that has already let the
+/// AP go must not take it from another card.
+pub(super) fn detach(pair: &Pair) {
     // Wait for any bounded AP fetch to finish before resetting or freeing the rings.
-    REMOTE.with(|remote| *remote = None);
+    REMOTE.with(|remote| {
+        if remote
+            .as_ref()
+            .is_some_and(|remote| remote.rx.base == pair.rx_cq.ptr(0) as usize)
+        {
+            *remote = None;
+        }
+    });
 }
 
 pub(super) fn rx_ready() -> bool {

@@ -133,6 +133,13 @@ migrate-fault-test = []
 chain-lost-test = []
 # Подготовка файлов задания длится 5 с (`tools/test-job-races.sh`).
 slow-job-test = []
+# Счётчик загрузок не записывается на том; через 20 с после старта программ
+# вся память сверх резерва ядра занята (tools/test-boot-unsaved.sh).
+boot-save-test = []
+# Возврат данных ждёт 6 с перед подменой файлов: в паузе тест ломает диск
+# (tools/test-save-faults.sh).
+restore-pause-test = []
+memory-out-test = []
 # Паузы между записями ключа хранилища и диска выпусков: в них обрывает
 # питание tools/test-sealing.sh.
 seal-cut-test = []

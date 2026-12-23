@@ -25,10 +25,14 @@ use x86_64::instructions::interrupts;
 /// Задачи, которые надо опросить.
 /// Активное ожидание CPU 0 за раз (см. `net::busy`), мкс.
 const BUSY_POLL_US: u64 = 1_000;
-static READY: IrqMutex<VecDeque<usize>> = IrqMutex::new("ready queue", VecDeque::new());
+static READY: IrqMutex<VecDeque<TaskId>> = IrqMutex::new("ready queue", VecDeque::new());
+
+/// Место задачи в таблице и номер её рождения: место занимают снова, а запись
+/// в очереди от прежней задачи новой не касается.
+type TaskId = (usize, u64);
 
 struct TaskWaker {
-    id: usize,
+    id: TaskId,
     /// Задача уже стоит в очереди READY (у завершившейся — навсегда).
     scheduled: AtomicBool,
     /// Программа потока: от пробуждения до опроса он ждёт CPU 0
@@ -105,10 +109,12 @@ pub struct Executor {
     /// Очередь готовых задач текущей итерации: меняется местами с
     /// [`READY`], а не забирается из неё — ёмкость обеих переживает
     /// итерацию, и ни очередь, ни постановка в неё не выделяют память.
-    ready: VecDeque<usize>,
+    ready: VecDeque<TaskId>,
     /// Потоки программ, чья доля круга кончилась
     /// ([`CpuBudget::turn_over`]): они первые в следующем.
-    later: Vec<usize>,
+    later: Vec<TaskId>,
+    /// Сколько задач уже родилось.
+    born: u64,
 }
 
 /// Ёмкость очереди готовых, которую исполнитель держит после всплеска.
@@ -186,6 +192,7 @@ impl Executor {
             free: Vec::new(),
             ready: VecDeque::new(),
             later: Vec::new(),
+            born: 0,
         }
     }
 
@@ -200,8 +207,9 @@ impl Executor {
         program: Option<Arc<CpuBudget>>,
     ) {
         let id = self.free.pop().unwrap_or(self.tasks.len());
+        self.born += 1;
         let waker = Arc::new(TaskWaker {
-            id,
+            id: (id, self.born),
             scheduled: AtomicBool::new(false),
             program,
         });
@@ -281,7 +289,13 @@ impl Executor {
                     now = time::uptime_us();
                     serviced = now;
                 }
-                let Some(task) = self.tasks.get_mut(id).and_then(Option::as_mut) else {
+                let slot = id.0;
+                let Some(task) = self
+                    .tasks
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .filter(|t| t.waker.id == id)
+                else {
                     continue;
                 };
                 if task.waker.program.as_ref().is_some_and(|p| p.turn_over(turn)) {
@@ -303,7 +317,7 @@ impl Executor {
                     p.took_turn(turn, poll_us);
                 }
                 if poll_us > slowest.1 {
-                    slowest = (id, poll_us);
+                    slowest = (slot, poll_us);
                 }
                 if done {
                     // Запись, пережившая задачу, больше её не поставит; стоит
@@ -311,8 +325,8 @@ impl Executor {
                     if task.waker.scheduled.swap(true, Ordering::AcqRel) {
                         task.waker.waits(false);
                     }
-                    self.tasks[id] = None;
-                    self.free.push(id);
+                    self.tasks[slot] = None;
+                    self.free.push(slot);
                 }
             }
             if self.ready.capacity() > READY_KEEP {

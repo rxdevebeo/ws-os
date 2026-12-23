@@ -215,12 +215,16 @@ pub struct Needed {
     pub kernels: alloc::vec::Vec<Option<[u8; 32]>>,
     /// Прочитаны все слоты: остальных ядер точно не будет.
     pub complete: bool,
+    /// Слот выпуска не прочитался сейчас, но следующая загрузка может его
+    /// запустить.
+    pub unread: bool,
 }
 
 pub async fn needed() -> Needed {
     let mut out = Needed {
         kernels: alloc::vec![None],
         complete: true,
+        unread: false,
     };
     let slots = {
         let g = STATE.lock();
@@ -237,6 +241,7 @@ pub async fn needed() -> Needed {
             Err(e) if transient(e) => {
                 log!("release", "WARNING: slot {}: {e}", slot_name(slot));
                 out.complete = false;
+                out.unread = true;
             }
             // Такой слот и загрузка не примет.
             Err(_) => {}

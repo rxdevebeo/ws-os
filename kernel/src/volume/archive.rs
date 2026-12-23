@@ -1014,6 +1014,10 @@ async fn replace_stopped(
     // Дерево и служебные файлы меняются между фиксациями: на диске — либо
     // прежнее, либо всё новое.
     let turn = super::commit::hold().await;
+    if cfg!(feature = "restore-pause-test") {
+        log!("volume", "test: the files are about to be replaced");
+        crate::timer::sleep_ms(6_000).await;
+    }
     let mut old = match swap(&nodes, area.as_deref()) {
         Ok(old) => old,
         Err(e) => {

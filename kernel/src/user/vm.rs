@@ -275,9 +275,13 @@ fn image_frame(source: &Backing, off: u64) -> Option<u64> {
 pub type Vma = Area<Backing>;
 
 /// Обнулённый кадр для страницы или таблицы.
-fn zeroed_frame() -> Option<u64> {
+fn zeroed_frame(service: bool) -> Option<u64> {
     let timer = Timer::start(Op::Frame);
-    let phys = memory::alloc_frame_user()?;
+    let phys = if service {
+        memory::alloc_frame_service()?
+    } else {
+        memory::alloc_frame_user()?
+    };
     timer.stop();
     // SAFETY: кадр только что выделен и доступен через отображение памяти.
     unsafe { core::ptr::write_bytes(memory::phys_to_virt(phys) as *mut u8, 0, PAGE_SIZE as usize) };
@@ -286,6 +290,9 @@ fn zeroed_frame() -> Option<u64> {
 
 pub struct AddressSpace {
     pml4: PhysFrame,
+    /// Служебный процесс SSH: ему — и часть резерва ядра
+    /// ([`memory::alloc_frame_service`]).
+    service: bool,
     /// Области, упорядочены по адресу, не пересекаются (`wsos_vmarea`).
     vmas: Areas<Backing>,
     /// Верх области `mmap` без адреса: `MMAP_TOP` минус случайный сдвиг
@@ -433,8 +440,8 @@ fn flush(va: u64) {
 
 impl AddressSpace {
     /// Пустая память программы и общая с ядром верхняя половина.
-    pub fn new() -> Result<Self, VmError> {
-        let root = zeroed_frame().ok_or(VmError::NoMemory)?;
+    pub fn new(service: bool) -> Result<Self, VmError> {
+        let root = zeroed_frame(service).ok_or(VmError::NoMemory)?;
         let pml4 = PhysFrame::containing_address(PhysAddr::new(root));
         let (current, _) = Cr3::read();
         // SAFETY: обе таблицы — целые кадры, доступные через отображение памяти.
@@ -448,6 +455,7 @@ impl AddressSpace {
         }
         Ok(Self {
             pml4,
+            service,
             vmas: Areas::new(MAX_VMAS),
             mmap_top: MMAP_TOP,
             pages: 0,
@@ -824,11 +832,12 @@ impl AddressSpace {
             limit => limit.saturating_sub(self.pages + extra),
         };
         let mut taken = 0;
+        let service = self.service;
         let mapped = self.tables().map(&mut Physical, va, entry, || {
             if left == 0 {
                 return None;
             }
-            let frame = zeroed_frame()?;
+            let frame = zeroed_frame(service)?;
             left -= 1;
             taken += 1;
             Some(frame)
@@ -1119,7 +1128,7 @@ impl AddressSpace {
                     crate::metrics::USER_MEMORY_UNFAIR.inc();
                     return Err(VmError::NoMemory);
                 }
-                let frame = zeroed_frame().ok_or(VmError::NoMemory)?;
+                let frame = zeroed_frame(self.service).ok_or(VmError::NoMemory)?;
                 // SAFETY: кадр новый (уже обнулён), доступен через отображение памяти.
                 let dst = unsafe {
                     core::slice::from_raw_parts_mut(

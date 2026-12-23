@@ -37,6 +37,9 @@ pub struct HeapBudget {
     /// Процесс не обслуживает входную точку (задание, программа без порта):
     /// учитывается и в общей доле таких [`background_limit`].
     background: bool,
+    /// Служебный процесс SSH: ему — и часть запаса ядра
+    /// ([`crate::memory::heap_allows_service`]).
+    service: bool,
     /// Отказов `connect` из-за кучи ([`HeapBudget::connect_refused`]).
     refused: AtomicU64,
     /// Сколько просила последняя запись, которая не поместилась; 0 — нет.
@@ -74,12 +77,23 @@ impl HeapBudget {
             peak: AtomicU64::new(0),
             limit: AtomicU64::new(limit),
             background,
+            service: false,
             refused: AtomicU64::new(0),
             lacked: AtomicU64::new(0),
             grown: Arc::new(RxAllowance::new(most)),
             grown_tx: Arc::new(RxAllowance::new(most)),
             tunnels: AtomicU64::new(0),
         })
+    }
+
+    /// Куча процесса SSH: ни доля фоновых программ, ни занятая ими куча вход
+    /// на машину не закрывают.
+    pub fn for_service(limit: u64) -> Arc<Self> {
+        let mut b = Self::new(limit, false);
+        if let Some(b) = Arc::get_mut(&mut b) {
+            b.service = true;
+        }
+        b
     }
 
     /// Предел больших буферов приёма на все соединения процесса.
@@ -167,7 +181,14 @@ impl HeapBudget {
     }
 
     fn charge_within(self: &Arc<Self>, bytes: u64, most: fn(u64) -> u64) -> Option<Charge> {
-        if !crate::memory::heap_allows(bytes) {
+        // Свой предел — первым: вопрос к куче машины может её вырастить, а
+        // запрос всё равно отклонят.
+        let room = if self.service {
+            crate::memory::heap_allows_service
+        } else {
+            crate::memory::heap_allows
+        };
+        if !self.fits(bytes, most) || !room(bytes) {
             return None;
         }
         if self.background {
@@ -202,18 +223,18 @@ impl HeapBudget {
     /// Поместились бы соединения на `bytes` (без записи): так слушающий сокет
     /// решает, сообщать ли готовность к `accept`.
     pub fn fits_conn(&self, bytes: u64) -> bool {
-        let most = |limit: u64| limit - spare(limit);
-        crate::memory::heap_allows(bytes)
-            && (!self.background
-                || BACKGROUND_USED
-                    .load(Ordering::Relaxed)
-                    .saturating_add(bytes)
-                    <= most(background_limit()))
-            && self
-                .used
-                .load(Ordering::Relaxed)
+        self.fits(bytes, |limit| limit - spare(limit)) && crate::memory::heap_allows(bytes)
+    }
+
+    /// Помещается ли `bytes` в пределы процесса и фоновых программ.
+    fn fits(&self, bytes: u64, most: fn(u64) -> u64) -> bool {
+        let within = |used: &AtomicU64, limit: u64| {
+            used.load(Ordering::Relaxed)
                 .checked_add(bytes)
-                .is_some_and(|n| n <= most(self.limit()))
+                .is_some_and(|n| n <= most(limit))
+        };
+        within(&self.used, self.limit())
+            && (!self.background || within(&BACKGROUND_USED, background_limit()))
     }
 
     /// Сколько соединений по `bytes` ещё поместится в пределы процесса.

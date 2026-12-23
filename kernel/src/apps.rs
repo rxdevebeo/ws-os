@@ -1051,10 +1051,10 @@ pub fn spawn_all() {
     }
     // Цикл перезагрузок: программы ждут `boot clear` (`boot.rs`), кроме
     // помощника оповещений: о режиме восстановления и должен узнать владелец.
-    if crate::boot::begin() {
-        start_programs();
-    } else {
-        start_notifier(m);
+    match crate::boot::begin() {
+        crate::boot::Begin::Start => start_programs(),
+        crate::boot::Begin::Counting => {}
+        crate::boot::Begin::Recovery => start_notifier(m),
     }
 }
 
@@ -1106,25 +1106,25 @@ pub fn missing_files(m: &Manifest, generation: u32) -> Vec<String> {
                 p.name
             ));
         }
-        for (key, paths, directory) in [("code", &p.code, false), ("writable", &p.writable, true)] {
-            for path in paths {
-                if !crate::fs::is_release_path(generation, path, directory) {
-                    let what = if directory { "directory" } else { "path" };
-                    out.push(alloc::format!(
-                        "{}: {key}: {path} is not a {what} of the image (or goes through a link)",
-                        p.name
-                    ));
-                }
+        use crate::fs::Place;
+        let mut check = |key: &str, path: &str, place: Place| {
+            if !crate::fs::is_release_path(generation, path, place) {
+                out.push(alloc::format!(
+                    "{}: {key}: {path} is not a {} of the image (or goes through a link)",
+                    p.name,
+                    place.name()
+                ));
             }
+        };
+        for path in &p.code {
+            check("code", path, Place::Any);
+        }
+        for path in &p.writable {
+            check("writable", path, Place::Directory);
         }
         let configs = m.programs.iter().filter(|q| core::ptr::eq(&q.process, p));
         for path in configs.flat_map(|q| &q.config) {
-            if !crate::fs::is_release_path(generation, path, false) {
-                out.push(alloc::format!(
-                    "{}: config: {path} is not a file of the image (or goes through a link)",
-                    p.name
-                ));
-            }
+            check("config", path, Place::File);
         }
     }
     out
@@ -1328,6 +1328,13 @@ fn count_gateway_ports() -> usize {
     })
 }
 
+/// Помощник оповещений режиму восстановления, который начался позже.
+pub fn notifier() {
+    if let Some(m) = get() {
+        start_notifier(m);
+    }
+}
+
 /// Помощник оповещений (`notify = true`) — один раз за загрузку.
 fn start_notifier(m: &'static Manifest) {
     static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -1357,6 +1364,8 @@ pub fn start_programs() {
         return;
     }
     start_checked(m);
+    #[cfg(feature = "memory-out-test")]
+    crate::memory::run_out_for_test();
 }
 
 /// Программы манифеста `m` после проверок формата данных и отзыва выпуска.

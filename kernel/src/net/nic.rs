@@ -309,6 +309,11 @@ impl Nic {
         each!(self, n => unsafe { n.tx_finish(index, buf) })
     }
 
+    /// С каких пор карта не работает (сброс, отказ), мкс.
+    pub fn down_since(&self) -> Option<u64> {
+        each!(self, n => n.down_since())
+    }
+
     /// Конец опроса сети: сообщить устройству поставленное (звонки пачкой).
     pub fn flush(&mut self) {
         each!(self, n => n.flush())

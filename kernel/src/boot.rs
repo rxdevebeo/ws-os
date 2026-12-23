@@ -152,6 +152,7 @@ static RECOVERY: AtomicBool = AtomicBool::new(false);
 static REASON: AtomicU8 = AtomicU8::new(0);
 const REASON_CRASHES: u8 = 1;
 const REASON_NO_VOLUME: u8 = 2;
+const REASON_NOT_COUNTED: u8 = 3;
 
 /// Отпечаток образа: раздел `id` контейнера или SHA-256 манифеста.
 pub fn set_image(id: Option<&[u8]>, manifest: Option<&[u8]>) {
@@ -186,12 +187,47 @@ fn now_s() -> u64 {
 }
 
 pub async fn save() -> Result<(), i64> {
+    if cfg!(feature = "boot-save-test") {
+        return Err(-5); // EIO
+    }
     crate::volume::write_kernel_file(FILE, || STATE.lock().render()).await
 }
 
-/// Начало загрузки, до программ. `true` — запускать программы, `false` —
-/// режим восстановления.
-pub fn begin() -> bool {
+/// Сколько раз пробовать записать начало загрузки и пауза между ними, мс.
+const COUNT_TRIES: u32 = 3;
+const COUNT_PAUSE_MS: u64 = 1_000;
+
+/// Записывает на том, что загрузка началась. Без этой записи следующая прочла
+/// бы прежний счётчик, и машина, которую роняют программы, перезагружалась бы
+/// без конца.
+async fn count_start() -> Result<(), String> {
+    let mut why = String::new();
+    for left in (0..COUNT_TRIES).rev() {
+        // Запись — отдельной задачей: срок её не обрывает на полпути.
+        match in_time(crate::executor::detached(save())).await {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(e)) => why = alloc::format!("error {e}"),
+            None => return Err(String::from("the disk does not answer")),
+        }
+        if left > 0 {
+            crate::timer::sleep_ms(COUNT_PAUSE_MS).await;
+        }
+    }
+    Err(why)
+}
+
+/// Что делать с программами в начале загрузки.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Begin {
+    Start,
+    /// Начало загрузки ещё пишется на том: запустит [`begin`] сама.
+    Counting,
+    /// Режим восстановления.
+    Recovery,
+}
+
+/// Начало загрузки, до программ.
+pub fn begin() -> Begin {
     let volume_required = crate::apps::get().is_some_and(|m| m.volume);
     if !crate::volume::mounted() {
         if volume_required {
@@ -201,11 +237,11 @@ pub fn begin() -> bool {
                 "WARNING: recovery mode: volume = true, but the data volume is not mounted: programs are not started (writes to /data would be lost); ssh HOST boot clear --no-volume starts them anyway"
             );
             crate::audit::record("boot", "recovery mode: no data volume");
-            return false;
+            return Begin::Recovery;
         }
         // Счётчика нет, но пробный выпуск подтверждается так же.
         crate::executor::spawn(confirm_later());
-        return true;
+        return Begin::Start;
     }
     let image = STATE.lock().image.clone();
     let (saved, has_clean) = crate::volume::kernel_file(FILE)
@@ -255,12 +291,23 @@ pub fn begin() -> bool {
     let recovery = attempts > MAX_ATTEMPTS || crashes >= MAX_CRASHES_HOUR;
     if !recovery {
         crate::executor::spawn(async move {
-            if let Err(e) = save().await {
+            if let Err(why) = count_start().await {
+                enter_recovery(REASON_NOT_COUNTED);
+                let pause = RECOVERY_PAUSES_MS[0];
                 log!(
                     "boot",
-                    "attempt {attempts} not saved on the volume (error {e})"
+                    "WARNING: recovery mode: attempt {attempts} is not saved on the volume ({why}), so a loop of crashes would not be noticed: programs start by themselves in {} min, ssh HOST boot clear starts them now",
+                    pause / 60_000
                 );
+                crate::audit::record("boot", "recovery mode: the boot counter is not saved");
+                crate::apps::notifier();
+                crate::timer::sleep_ms(pause).await;
+                if !leave_recovery() {
+                    return;
+                }
+                log!("boot", "recovery pause over: starting programs");
             }
+            crate::apps::start_programs();
             confirm_later().await;
         });
         if attempts > 1 {
@@ -276,7 +323,7 @@ pub fn begin() -> bool {
                 "{crashes} crashed boots of this image in the last hour (recovery at {MAX_CRASHES_HOUR})"
             );
         }
-        return true;
+        return Begin::Counting;
     }
     enter_recovery(REASON_CRASHES);
     let why = if attempts > MAX_ATTEMPTS {
@@ -331,10 +378,10 @@ pub fn begin() -> bool {
                 }
             }
         });
-        return false;
+        return Begin::Recovery;
     }
     recover_later(attempts, crashes);
-    false
+    Begin::Recovery
 }
 
 /// Режим восстановления без отката: программы запустятся позже.
@@ -1087,6 +1134,9 @@ pub fn text() -> String {
             "crashed boots in the last hour: {} (recovery at {MAX_CRASHES_HOUR})",
             st.crashes.len()
         );
+    }
+    if crate::volume::unsaved(FILE) || recovery() && REASON.load(Ordering::Acquire) == REASON_NOT_COUNTED {
+        t.push_str("WARNING: these counters are not saved on the data volume: the next boot will not know about this one\n");
     }
     let bad = monitor_health();
     if bad.is_empty() {

@@ -37,3 +37,25 @@ fn a_flag_put_back_belongs_to_the_same_card() {
     pending.put(31);
     assert!(pending.raised(31) && !pending.raised(0));
 }
+
+/// An interrupt that meets a reset of the card must not leave a flag behind:
+/// nobody would take it down, and the CPU would never sleep again.
+#[test]
+fn a_disarmed_card_keeps_no_flag() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let pending = Pending::new();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                pending.interrupt();
+            }
+        });
+        for _ in 0..200_000 {
+            pending.arm(3);
+            pending.disarm(3);
+            assert!(!pending.any());
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+}

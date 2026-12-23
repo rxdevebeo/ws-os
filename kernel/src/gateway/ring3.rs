@@ -870,8 +870,7 @@ fn settle(client: &Client, result: Result<(InFlight, Instance), Stop>) -> Admitt
             };
         }
     };
-    let port = instance.port;
-    let generation = pipe::pick_generation(port, crate::apps::live()).unwrap_or(u32::MAX);
+    let (port, generation) = (instance.port, instance.generation);
     let mut pair = Some((Some(flight), instance));
     if let Some(r) = client.state.lock().request.as_mut() {
         r.trace.mark(Phase::Admitted);
@@ -1152,14 +1151,14 @@ fn finish(client: &Client, report: &Report) -> i64 {
     }
     let mut tight = false;
     if let Some((mut flight, instance)) = request.admitted.take() {
-        let port = instance.port;
+        let (port, generation) = (instance.port, instance.generation);
         if let Some(f) = &mut flight {
             f.outcome = report.outcome.into();
         }
         drop((flight, instance));
         match report.suspect {
             Some(true) => {
-                answered(port);
+                answered(port, generation);
                 suspect_ok(port);
             }
             Some(false) => suspect_fail(port),

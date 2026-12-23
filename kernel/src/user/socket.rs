@@ -2193,7 +2193,7 @@ impl Drop for Socket {
                 }
                 // Пул — когда порт не слушает больше ни одно поколение.
                 if !instance || !pipe::listening(port) {
-                    tcp::remove_pool(port);
+                    tcp::remove_pool(port, self.heap.lock().take(), CONN_HEAP);
                 }
                 if said {
                     log!("user", "port {port} closed");

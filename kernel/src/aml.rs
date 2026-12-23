@@ -22,9 +22,17 @@ fn package(p: &[u8]) -> Option<(u8, u8)> {
     if *p.first()? != 0x12 {
         return None;
     }
-    // PkgLength: старшие два бита первого байта — число следующих байтов.
-    let extra = usize::from(*p.get(1)? >> 6);
-    let mut p = p.get(2 + extra + 1..)?;
+    // PkgLength: старшие два бита первого байта — число следующих байтов, в
+    // них — старшие разряды длины. Длина считает и сами эти байты.
+    let lead = *p.get(1)?;
+    let extra = usize::from(lead >> 6);
+    let mut len = usize::from(lead & if extra == 0 { 0x3F } else { 0x0F });
+    for (i, &b) in p.get(2..2 + extra)?.iter().enumerate() {
+        len |= usize::from(b) << (4 + 8 * i);
+    }
+    // Дальше пакета — чужие байты таблицы.
+    let p = p.get(1..)?.get(..len)?.get(1 + extra..)?;
+    let (&count, mut p) = p.split_first()?;
     // Zero, One, ByteConst, WordConst, DWordConst; SLP_TYP — три младших бита.
     let mut value = || -> Option<u8> {
         let (v, len) = match *p.first()? {
@@ -37,8 +45,11 @@ fn package(p: &[u8]) -> Option<(u8, u8)> {
         p = p.get(len..)?;
         Some(v & 7)
     };
-    let a = value()?;
-    Some((a, value().unwrap_or(0)))
+    match count {
+        0 => None,
+        1 => Some((value()?, 0)),
+        _ => Some((value()?, value()?)),
+    }
 }
 
 #[cfg(test)]
@@ -68,16 +79,18 @@ mod tests {
     #[test]
     fn every_way_to_write_a_number() {
         for (body, want) in [
-            (&b"\x08_S5_\x12\x0a\x04\x0a\x05\x0a\x06\0\0"[..], (5, 6)),
+            (&b"\x08_S5_\x12\x08\x04\x0a\x05\x0a\x06\0\0"[..], (5, 6)),
             (b"\x08\\_S5_\x12\x06\x04\x01\0\0\0", (1, 0)),
-            (b"\x08_S5_\x12\x0c\x04\x0b\x07\0\x0b\x02\0\0\0", (7, 2)),
+            (b"\x08_S5_\x12\x0a\x04\x0b\x07\0\x0b\x02\0\0\0", (7, 2)),
             (
-                b"\x08_S5_\x12\x10\x04\x0c\x05\0\0\0\x0c\x05\0\0\0\0\0",
+                b"\x08_S5_\x12\x0e\x04\x0c\x05\0\0\0\x0c\x05\0\0\0\0\0",
                 (5, 5),
             ),
-            (b"\x08_S5_\x12\x40\x01\x04\x0a\x05\x01\0\0", (5, 1)),
+            (b"\x08_S5_\x12\x48\0\x04\x0a\x05\x01\0\0", (5, 1)),
             // Один элемент — и таблица кончилась.
             (b"\x08_S5_\x12\x04\x01\x0a\x05", (5, 0)),
+            // За пакетом из одного элемента — чужое число.
+            (b"\x08_S5_\x12\x04\x01\x0a\x05\x0a\x07", (5, 0)),
         ] {
             assert_eq!(s5(&table(body)), Some(want), "{body:x?}");
         }
@@ -86,18 +99,23 @@ mod tests {
     /// Упоминание имени в методе до самого объекта поиску не мешает.
     #[test]
     fn a_mention_is_not_the_object() {
-        let both = b"\x14\x0c_PTS\x01\xa0\x05_S5_\x12\x08_S5_\x12\x06\x04\x0a\x05\0\0\0";
+        let both = b"\x14\x0c_PTS\x01\xa0\x05_S5_\x12\x08_S5_\x12\x07\x04\x0a\x05\0\0\0";
         assert_eq!(s5(&table(both)), Some((5, 0)));
         assert_eq!(s5(&table(b"\xa0\x05_S5_\x12\x06\x04\x01\x01\0\0")), None);
     }
 
     #[test]
     fn damaged_tables_are_refused() {
-        let whole = table(b"\x08_S5_\x12\x40\x01\x04\x0c\x05\0\0\0\x0a\x05");
+        let whole = table(b"\x08_S5_\x12\x4a\0\x02\x0c\x05\0\0\0\x0a\x05");
+        assert_eq!(s5(&whole), Some((5, 5)));
         for n in 0..whole.len() {
-            // Обрывок — `None` или первое число, но не паника.
-            assert!(matches!(s5(&whole[..n]), None | Some((5, 0))), "{n}");
+            assert_eq!(s5(&whole[..n]), None, "{n}");
         }
+        // Элементов объявлено два, а в пакете один: второй — не за пакетом.
+        assert_eq!(s5(&table(b"\x08_S5_\x12\x04\x02\x0a\x05\x0a\x07")), None);
+        // Длина больше таблицы и пакет без элементов.
+        assert_eq!(s5(&table(b"\x08_S5_\x12\x3f\x02\x0a\x05\x0a\x07")), None);
+        assert_eq!(s5(&table(b"\x08_S5_\x12\x02\0\x0a\x05")), None);
         assert_eq!(s5(&table(b"\x08_S5_\x0a\x05")), None);
         assert_eq!(s5(&table(b"\x08_S5_\x12\x06\x04\x70\x01")), None);
     }

@@ -1471,8 +1471,13 @@ pub fn spawn_ssh(
     use wsos_sshmon::{CONTROL_FD, DATA_FD, NET_FD};
     static ELF: &[u8] = include_bytes!(env!("WSOS_SSHD"));
     let name = crate::apps::SSH_PROCESS;
-    let policy = crate::apps::Policy::ssh();
-    let proc = spawn_process(name, name, ELF, &[name], &[], policy, &[])?;
+    let start = || spawn_process(name, name, ELF, &[name], &[], crate::apps::Policy::ssh(), &[]);
+    let proc = match start() {
+        // Память заняли программы и кэши: последние отдают своё, как и при
+        // обращении программы к странице.
+        Err(elf::ElfError::Vm(vm::VmError::NoMemory)) if crate::reclaim::caches() > 0 => start()?,
+        started => started?,
+    };
     // Поток уже в очереди исполнителя, но до возврата туда не начнётся.
     let mut files = proc.files.lock();
     for (fd, end, nonblocking) in [
@@ -1540,14 +1545,17 @@ fn spawn_process(
     policy: crate::apps::Policy,
     secret_env: &[crate::vault::EnvAccess<'_>],
 ) -> Result<Arc<Process>, elf::ElfError> {
-    let mut space = AddressSpace::new()?;
+    let service = policy.is_ssh();
+    let mut space = AddressSpace::new(service)?;
     space.set_page_limit(policy.page_limit());
     let loaded = elf::load(&mut space, elf_bytes, exe, argv, envp, policy.generation)?;
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    let heap = budget::HeapBudget::new(
-        u64::from(policy.heap_kib()) * 1024,
-        !policy.serves(),
-    );
+    let limit = u64::from(policy.heap_kib()) * 1024;
+    let heap = if service {
+        budget::HeapBudget::for_service(limit)
+    } else {
+        budget::HeapBudget::new(limit, !policy.serves())
+    };
     let fds = policy.budget.fds as usize;
     let files = files::FdTable::new(fds, heap.clone());
     let main_heap = heap
@@ -2206,6 +2214,13 @@ async fn run_thread(mut t: Thread) {
     if t.tid != proc.pid {
         metrics::USER_THREADS.sub(1);
     }
+    // Ждавший вызова поток подписан на конец процесса ([`signal::interrupt`]);
+    // иначе в процессе, который живёт месяцами, подписки ушедших копились бы.
+    core::future::poll_fn(|cx| {
+        proc.exit_waiters.forget(cx.waker());
+        core::task::Poll::Ready(())
+    })
+    .await;
     drop(t);
     if last {
         let code = {

@@ -94,6 +94,8 @@ EOF
     echo 'ok   ELF: PT_LOAD, BSS и RELATIVE без интерпретатора'
     grep -q 'memory-budget\[[0-9]*\]: memory budget: reused 10 MiB in three rounds' "$log" ||
         fail "повторное выделение после munmap"
+    grep -q 'memory-budget\[[0-9]*\]: memory budget: clone and close_range refuse' "$log" ||
+        fail "clone или close_range сделали не то, о чём просили"
     grep -q 'memory-budget\[[0-9]*\]: memory budget: MADV_FREE gives pages back' "$log" ||
         fail "MADV_FREE не вернул память"
     grep -q 'memory-budget\[[0-9]*\]: memory budget: mmap and brk over the budget are ENOMEM' "$log" ||

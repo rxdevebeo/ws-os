@@ -720,7 +720,7 @@ impl GveNic {
         self.mask_msix();
         #[cfg(feature = "gve-ap")]
         if self.remote_active {
-            remote::detach();
+            remote::detach(&self.pairs[1]);
         }
         let released = self.regs.reset();
         PciRoot::new(pci::PortCam).set_command(self.df, self.command);
@@ -748,8 +748,8 @@ impl GveNic {
             Recovery::Idle => {
                 self.mask_msix();
                 #[cfg(feature = "gve-ap")]
-                if self.remote_active {
-                    remote::detach();
+                if core::mem::take(&mut self.remote_active) {
+                    remote::detach(&self.pairs[1]);
                 }
                 self.regs.request_reset();
                 self.recovery = Recovery::Resetting {
@@ -1289,6 +1289,11 @@ impl GveNic {
         true
     }
 
+    /// Since when the queues have been down.
+    pub fn down_since(&self) -> Option<u64> {
+        self.failed.then_some(self.failed_at)
+    }
+
     pub fn flush(&mut self) {
         let now = time::uptime_us();
         #[cfg(feature = "gve-reset-test")]
@@ -1313,12 +1318,10 @@ impl GveNic {
             self.recovery = Recovery::Idle;
             if let Err(error) = result {
                 log!("gve", "reset retry failed: {error}");
-                crate::net::device::still_down(self.failed_at);
                 self.retry_at = time::uptime_us() + TIMEOUT;
                 return;
             }
             log!("gve", "queues recovered ({})", self.completion_mode());
-            crate::net::device::up_again();
             self.failed = false;
         }
         if now >= self.check_at {
