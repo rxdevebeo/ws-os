@@ -29,6 +29,15 @@ pub fn heap_size() -> u64 {
     HEAP_SIZE.load(Ordering::Relaxed)
 }
 
+/// Куча заглушки не растёт: с чего начала, тем и ограничена.
+pub fn heap_base() -> u64 {
+    heap_size()
+}
+
+pub fn heap_limit() -> u64 {
+    heap_size()
+}
+
 pub fn heap_headroom() -> u64 {
     HEADROOM.load(Ordering::Relaxed)
 }
