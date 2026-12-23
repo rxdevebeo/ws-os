@@ -495,6 +495,7 @@ fn counter(metric: Metric) -> &'static metrics::Counter {
         Metric::DomainMisdirected => &metrics::GW_DOMAIN_MISDIRECTED,
         Metric::DomainForbidden => &metrics::GW_DOMAIN_FORBIDDEN,
         Metric::DomainLimited => &metrics::GW_DOMAIN_LIMITED,
+        Metric::LimitOverflow => &metrics::RATE_TABLE_OVERFLOW,
         Metric::Files => &metrics::GW_FILES,
     }
 }

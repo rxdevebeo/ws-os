@@ -132,6 +132,21 @@ impl RateTable {
         self.slots.len()
     }
 
+    /// Вдвое больше мест; вёдра адресов остаются. Адрес, которому не
+    /// хватило окна и в новой таблице, начинает с полного ведра.
+    pub fn grow(&mut self) {
+        let old = core::mem::take(&mut self.slots);
+        self.slots.resize(old.len() * 2, None);
+        let mask = self.slots.len() - 1;
+        for slot in old.into_iter().flatten() {
+            let home = self.home(slot.0);
+            let window = (0..Self::PROBE).map(|k| (home + k) & mask);
+            if let Some(i) = window.into_iter().find(|&i| self.slots[i].is_none()) {
+                self.slots[i] = Some(slot);
+            }
+        }
+    }
+
     fn home(&self, addr: u64) -> usize {
         // Умножение 64×64 со сложением половин: индекс зависит от всех бит
         // ключа. Младшие биты одного произведения зависят только от младших
@@ -411,5 +426,21 @@ mod tests {
         }
         // Адрес на своём месте узнаётся.
         assert_eq!(t.take(1007, 1_000_002, rate, burst), (Slot::Own, Ok(())));
+    }
+
+    #[test]
+    fn a_grown_table_keeps_buckets_and_takes_more_addresses() {
+        let mut t = RateTable::new(1024, 0x9E37_79B9_7F4A_7C15);
+        for _ in 0..5 {
+            assert_eq!(t.take(7, 1, 1, 5), (Slot::Own, Ok(())));
+        }
+        while t.capacity() < 16384 {
+            t.grow();
+        }
+        // Исчерпанное ведро таким и осталось.
+        assert!(matches!(t.take(7, 1, 1, 5), (Slot::Own, Err(_))));
+        let own = (100..5100).filter(|&a| t.take(a, 1, 1, 5).0 == Slot::Own).count();
+        // Окно поиска короткое: единицам места может не найтись.
+        assert!(own > 4900, "{own}");
     }
 }

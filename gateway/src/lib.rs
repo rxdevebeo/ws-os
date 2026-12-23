@@ -268,6 +268,8 @@ pub enum Metric {
     DomainMisdirected,
     DomainForbidden,
     DomainLimited,
+    /// `limit_req`: адресу не хватило места в таблице, жетон — из общего ведра.
+    LimitOverflow,
     /// Ответ файлом выпуска.
     Files,
     Responses,

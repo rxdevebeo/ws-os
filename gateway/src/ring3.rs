@@ -182,7 +182,7 @@ impl Op {
 }
 
 /// Метрики автомата в том порядке, в каком их несёт [`Report`].
-pub const METRICS: [Metric; 39] = [
+pub const METRICS: [Metric; 40] = [
     Metric::Requests,
     Metric::H2Conns,
     Metric::ProxyRejected,
@@ -220,6 +220,7 @@ pub const METRICS: [Metric; 39] = [
     Metric::DomainMisdirected,
     Metric::DomainForbidden,
     Metric::DomainLimited,
+    Metric::LimitOverflow,
     Metric::Files,
     Metric::SourceWithheld,
 ];

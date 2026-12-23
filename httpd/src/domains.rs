@@ -21,12 +21,17 @@ use wsos_http1::{Body, Method, Request};
 use wsos_httpd::local::Local;
 use wsos_manifest::files::{Expires, Last};
 use wsos_manifest::server::{self, Action, Certificate, Header, LimitReq, Return, Server};
-use wsos_web::admission::{RateTable, client_key, client_net};
+use wsos_web::admission::{RateTable, Slot, client_key, client_net};
 
 /// Путь проверки HTTP-01.
 pub const ACME_CHALLENGE: &[u8] = b"/.well-known/acme-challenge/";
-/// Адресов в таблице `limit_req` одного блока.
+/// Адресов в таблице `limit_req` одного блока сначала. Когда новым адресам не
+/// хватает мест (их разом приходят тысячи), таблица растёт вдвое, пока все
+/// вместе не займут [`REQ_TABLES`]; дальше новые делят общее ведро.
 const REQ_TABLE: usize = 1024;
+/// Мест во всех таблицах, по 64 байта: 4 МиБ (память процесса —
+/// `http_memory_mib` ядра).
+const REQ_TABLES: usize = 65536;
 
 /// Заголовки `security_headers = true`. `Strict-Transport-Security`
 /// — только по HTTPS (RFC 6797, 7.2) и без `includeSubDomains`: про
@@ -467,16 +472,18 @@ async fn limit_req(state: &State, block: u32, client: IpAddr, limit: LimitReq) -
                 tables.len() - 1
             }
         };
-        tables[i]
-            .1
-            .take(
-                key,
-                clock::now_us() / 60,
-                u64::from(limit.per_minute),
-                capacity,
-            )
-            .1
-            .is_ok()
+        let all: usize = tables.iter().map(|(_, table)| table.capacity()).sum();
+        let table = &mut tables[i].1;
+        let (now, rate) = (clock::now_us() / 60, u64::from(limit.per_minute));
+        let (mut slot, mut taken) = table.take(key, now, rate, capacity);
+        if slot == Slot::Overflow && all + table.capacity() <= REQ_TABLES {
+            table.grow();
+            (slot, taken) = table.take(key, now, rate, capacity);
+        }
+        if slot == Slot::Overflow {
+            count(Metric::LimitOverflow);
+        }
+        taken.is_ok()
     };
     if take() {
         return true;
