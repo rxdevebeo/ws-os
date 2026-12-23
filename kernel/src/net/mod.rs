@@ -651,7 +651,7 @@ impl Found {
             #[cfg(feature = "drv-ena")]
             Found::Ena(df) => nic::Nic::Ena(ena::EnaNic::open(df)?),
             #[cfg(feature = "drv-gve")]
-            Found::Gve(df, revision) => nic::Nic::Gve(crate::gve::GveNic::open(df, revision)?),
+            Found::Gve(df, revision) => nic::Nic::Gve(crate::gve::GveNic::open(df, revision, index)?),
             #[cfg(feature = "drv-netvsc")]
             Found::Netvsc(offer) => nic::Nic::Netvsc(netvsc::NetvscNic::open(&offer)?),
             #[cfg(feature = "drv-virtio-net")]

@@ -37,7 +37,7 @@ const RX_REFILL_BATCH: usize = 32;
 const RSS_TABLE_OFFSET: usize = 64;
 
 use core::sync::atomic::AtomicBool;
-static IRQ_PENDING: AtomicBool = AtomicBool::new(false);
+static IRQ_PENDING: gve::irq::Pending = gve::irq::Pending::new();
 static RUNTIME_IRQS: AtomicBool = AtomicBool::new(false);
 
 pub fn enable_runtime_irqs() {
@@ -46,11 +46,11 @@ pub fn enable_runtime_irqs() {
 
 pub fn interrupt() {
     crate::metrics::GVE_IRQS.inc();
-    IRQ_PENDING.store(true, Ordering::Release);
+    IRQ_PENDING.interrupt();
 }
 
 pub fn irq_pending() -> bool {
-    IRQ_PENDING.load(Ordering::Acquire)
+    IRQ_PENDING.any()
 }
 
 struct Region {
@@ -246,6 +246,8 @@ impl Pair {
 }
 
 pub struct GveNic {
+    /// Its flag in `IRQ_PENDING`.
+    card: usize,
     df: DeviceFunction,
     command: Command,
     regs: Registers,
@@ -400,7 +402,11 @@ fn driver_accepted(status: u32) -> Result<(), &'static str> {
 }
 
 impl GveNic {
-    pub fn open(df: DeviceFunction, revision: u8) -> Result<Self, &'static str> {
+    /// `card` is the number of the card among the open ones.
+    pub fn open(df: DeviceFunction, revision: u8, card: usize) -> Result<Self, &'static str> {
+        if card >= gve::irq::CARDS {
+            return Err("too many gVNIC cards");
+        }
         let (regs, command) = open_pci(df, revision)?;
         let mut root = PciRoot::new(pci::PortCam);
         let (phys, size) = root
@@ -531,6 +537,7 @@ impl GveNic {
             }
         };
         let mut nic = Self {
+            card,
             df,
             command,
             regs,
@@ -826,7 +833,7 @@ impl GveNic {
         if let Some(msix) = &self.msix {
             msix.mask(true);
         }
-        IRQ_PENDING.store(false, Ordering::Release);
+        IRQ_PENDING.disarm(self.card);
     }
 
     fn configure_msix(
@@ -896,8 +903,10 @@ impl GveNic {
         }
         self.irqs = true;
         #[cfg(feature = "gve-ap")]
-        if self.pairs.len() == RSS_PAIRS && crate::smp::first_ap_msi_address().is_some() {
-            remote::attach(&self.pairs[1]);
+        if self.pairs.len() == RSS_PAIRS
+            && crate::smp::first_ap_msi_address().is_some()
+            && remote::attach(&self.pairs[1])
+        {
             self.remote_active = true;
             log!(
                 "gve",
@@ -914,6 +923,7 @@ impl GveNic {
             // The executor enables IRQs after DHCP. The network lock masks IRQs
             // locally, including during normal executor polls.
             if RUNTIME_IRQS.load(Ordering::Acquire) {
+                IRQ_PENDING.arm(self.card);
                 // Intervals are in 2 us units, beginning at bit 5.
                 for pair in &self.pairs {
                     Self::ring(self.doorbell_base, pair.irq_doorbells[0], 1 | (25 << 5));
@@ -923,7 +933,7 @@ impl GveNic {
             }
             return;
         }
-        if !irq_pending() {
+        if !IRQ_PENDING.raised(self.card) {
             return;
         }
         self.drain_tx();
@@ -932,9 +942,9 @@ impl GveNic {
         }
         // The flag goes down before the rings are checked: a frame that an interrupt on another CPU
         // stages after the check raises it again.
-        if IRQ_PENDING.swap(false, Ordering::AcqRel) {
+        if IRQ_PENDING.take(self.card) {
             if self.rx_ready() {
-                IRQ_PENDING.store(true, Ordering::Release);
+                IRQ_PENDING.put(self.card);
                 return;
             }
             // Preserve the programmed interval and let the device deliver any

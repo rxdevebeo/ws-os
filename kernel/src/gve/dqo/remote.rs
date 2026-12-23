@@ -78,13 +78,18 @@ struct Remote {
 
 static REMOTE: IrqMutex<Option<Remote>> = IrqMutex::new("gve-ap", None);
 
-pub(super) fn attach(pair: &Pair) {
+/// `false`: another card already uses the AP, and the BSP serves this pair itself.
+pub(super) fn attach(pair: &Pair) -> bool {
     REMOTE.with(|remote| {
+        if remote.is_some() {
+            return false;
+        }
         *remote = Some(Remote {
             tx: CompletionQueue::new(pair.tx_cq.ptr(0) as usize, pair.tx_mask, 1, 0x80),
             rx: CompletionQueue::new(pair.rx_cq.ptr(0) as usize, pair.rx_mask, 5, 0x40),
         });
-    });
+        true
+    })
 }
 
 pub(super) fn detach() {
@@ -118,6 +123,6 @@ pub fn interrupt() {
         crate::metrics::GVE_AP_RX_COMPLETIONS.add(remote.rx.fetch() as u64);
         crate::metrics::GVE_AP_TX_COMPLETIONS.add(remote.tx.fetch() as u64);
     }
-    IRQ_PENDING.store(true, Ordering::Release);
+    IRQ_PENDING.interrupt();
     crate::smp::notify_bsp();
 }

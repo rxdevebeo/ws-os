@@ -2,6 +2,7 @@
 #![no_std]
 
 pub mod dqo;
+pub mod irq;
 
 #[cfg(kani)]
 mod proofs;
