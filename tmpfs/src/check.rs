@@ -60,7 +60,7 @@ pub fn run(data: &[u8]) {
         let (tree, _) = T::from_cpio(input.0, 4, |_| true);
         invariants(&tree);
         for (path, _) in tree.iter() {
-            let _ = tree.lookup("/", path, true);
+            let _ = tree.lookup("/", &path, true);
         }
         return;
     }
@@ -231,15 +231,20 @@ pub fn run(data: &[u8]) {
 /// Копия поддерева, которую обновляют только по списку изменений, совпадает с
 /// ним.
 fn follow(tree: &mut T<'_>, copy: &mut BTreeMap<String, u64>) {
-    for path in tree.take_changes().paths {
+    let changes = tree.take_changes();
+    for top in &changes.trees {
+        copy.retain(|k, _| !k.starts_with(&format!("{top}/")));
+        copy.extend(tree.inside(top).map(|(k, n)| (k, n.ino)));
+    }
+    for path in changes.paths {
         match tree.get(&path).map(|n| n.ino) {
             Some(ino) => copy.insert(path, ino),
             None => copy.remove(&path),
         };
     }
-    let ours = |(k, n): (&str, &Node<'_, TestFile>)| {
+    let ours = |(k, n): (String, &Node<'_, TestFile>)| {
         let inside = k == "/a" || k.starts_with("/a/");
-        inside.then(|| (String::from(k), n.ino))
+        inside.then_some((k, n.ino))
     };
     let now: BTreeMap<String, u64> = tree.iter().filter_map(ours).collect();
     assert_eq!(&now, copy, "list of changed names");
@@ -265,20 +270,22 @@ fn invariants(tree: &T<'_>) {
         tree.len(),
         tree.max_nodes()
     );
-    let keys: Vec<(&str, bool)> = tree
+    let keys: Vec<(String, bool)> = tree
         .iter()
         .map(|(k, n)| (k, matches!(n.kind, Kind::Dir)))
         .collect();
     assert!(
-        keys.iter().any(|&(k, d)| k == "/" && d),
+        keys.iter().any(|(k, d)| k == "/" && *d),
         "no root directory"
     );
-    for &(k, _) in &keys {
+    assert_eq!(keys.len(), tree.len(), "nodes outside of the tree");
+    tree.assert_sums();
+    for (k, _) in &keys {
         check_normalized(k);
         if k != "/" {
             let parent = parent_of(k);
             assert!(
-                keys.iter().any(|&(p, d)| p == parent && d),
+                keys.iter().any(|(p, d)| p == parent && *d),
                 "{k:?}: parent {parent:?} is not a directory"
             );
         }

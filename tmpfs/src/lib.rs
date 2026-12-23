@@ -1,7 +1,8 @@
 //! Дерево файлов WS-OS: архив rootfs (cpio newc) и файлы, созданные
 //! программами (tmpfs).
 //!
-//! Узлы хранятся по каноническому пути (`BTreeMap`), каталог — префикс.
+//! Ключ узла — номер его каталога и имя: перенос каталога меняет одну запись,
+//! сколько бы имён в нём ни было, а список каталога — это соседние записи.
 //! Содержимое файла в памяти — тип `F` ядра (страницы в кадрах физической
 //! памяти, `kernel/src/fs.rs`); крейт знает о нём только длину ([`FileData`]).
 //! Рост дерева спрашивает разрешение у ядра ([`Tree::new`], `heap`): отказ —
@@ -9,9 +10,10 @@
 //!
 //! Поколения (этап 15, сине-зелёная подмена): у каждого поколения выпуска
 //! своё дерево — база и слой приложения, свой `/tmp`, — а общие поддеревья
-//! (том `/data`, [`Tree::set_shared`]) одни на всех. Всё в одной карте: ключ
-//! узла поколения 0 — сам путь, поколения `g > 0` — путь с префиксом
-//! `"\x01" + g`; ключ общего узла — путь у любого поколения. Методы смотрят
+//! (том `/data`, [`Tree::set_shared`]) одни на всех. Всё в одной карте: корни
+//! поколений и общие поддеревья — записи особого каталога [`TOPS`]. Снаружи
+//! ([`Tree::iter`], счёт областей) путь узла поколения `g > 0` — с префиксом
+//! `"\x01" + g`, общего узла — без него у любого поколения. Методы смотрят
 //! глазами поколения, заданного [`Tree::view`]: процессы старого и нового
 //! поколений видят каждый свои файлы программ, а данные — одни и те же.
 //!
@@ -31,10 +33,13 @@ extern crate alloc;
 pub mod check;
 
 use alloc::borrow::Cow;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, btree_map};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::borrow::Borrow;
+use core::cmp::Ordering;
 use core::ops::Bound;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -148,8 +153,81 @@ pub struct CpioStats {
     pub bad_header: Option<usize>,
 }
 
+/// Каталог корней: корень поколения — под именем [`ns`], общее поддерево — под
+/// своим путём. Номер узла 0 никому не выдаётся.
+const TOPS: u64 = 0;
+
+/// Ключ узла: номер каталога ([`Node::ino`]) и имя в нём.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    dir: u64,
+    name: Box<str>,
+}
+
+/// Поиск по [`Key`] без копии имени.
+trait AsKey {
+    fn parts(&self) -> (u64, &str);
+}
+
+impl AsKey for Key {
+    fn parts(&self) -> (u64, &str) {
+        (self.dir, &self.name)
+    }
+}
+
+impl AsKey for (u64, &str) {
+    fn parts(&self) -> (u64, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn AsKey + 'a> for Key {
+    fn borrow(&self) -> &(dyn AsKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn AsKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn AsKey + '_ {}
+
+impl PartialOrd for dyn AsKey + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Порядок — как у [`Key`].
+impl Ord for dyn AsKey + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.parts().cmp(&other.parts())
+    }
+}
+
+/// Что известно о каталоге без обхода.
+#[derive(Debug, Clone, Copy)]
+struct Dir {
+    /// Каталог, в котором он лежит.
+    up: u64,
+    /// Длина его имени.
+    name: u32,
+    /// Узлов внутри, на всю глубину.
+    count: u32,
+    /// Не меньше длины самого длинного пути внутри (от каталога, без первого
+    /// `/`). После удалений бывает больше.
+    deep: u32,
+    /// Сумма длин путей внутри (таких же) и целей ссылок.
+    bytes: u64,
+}
+
 pub struct Tree<'d, F> {
-    nodes: BTreeMap<String, Node<'d, F>>,
+    nodes: BTreeMap<Key, Node<'d, F>>,
+    /// Каталоги по номеру узла.
+    dirs: BTreeMap<u64, Dir>,
     next_ino: u64,
     /// Предел числа узлов: архив плюс созданные программами.
     max_nodes: usize,
@@ -178,6 +256,10 @@ pub struct Tree<'d, F> {
 #[derive(Debug, Default)]
 pub struct Changes {
     pub paths: BTreeSet<String>,
+    /// Перенесённые каталоги, прежний путь и новый: под ними менялось всё.
+    pub trees: BTreeSet<String>,
+    /// Имён в перенесённых каталогах, для оценки кучи.
+    pub moved: u64,
     /// Списку не хватило кучи: смотреть всё поддерево.
     pub all: bool,
 }
@@ -186,8 +268,7 @@ pub struct Changes {
 struct Area {
     /// Префикс ключей узлов, с `/` на конце.
     prefix: String,
-    /// Занято, в единицах [`weight`].
-    used: usize,
+    used: Load,
     /// Занято, когда область завели: имена с диска.
     base: usize,
     limit: usize,
@@ -201,16 +282,49 @@ pub const NAME_UNIT: usize = 256;
 /// (`names::programs` и `commit::room` ядра).
 const COMMIT_HEAP: u64 = 1600;
 
-/// Сколько единиц счёта занимает имя: путь и цель ссылки копируются в кучу
-/// ядра при каждой фиксации тома, и путь в 4 КиБ стоит ей как шестнадцать
-/// коротких. Иначе область в пределах числа имён отнимала бы кучу у фиксации
-/// всех.
-fn weight<F>(key_len: usize, kind: &Kind<'_, F>) -> usize {
-    let target = match kind {
+/// Место имён в области. Путь и цель ссылки копируются в кучу ядра при каждой
+/// фиксации тома: предел в N имён — это и не больше N × [`NAME_UNIT`] байт
+/// путей и целей. Иначе область в пределах числа имён отнимала бы кучу у
+/// фиксации всех. Суммы, а не цена каждого пути: перенос каталога
+/// пересчитывает их, не обходя имён.
+#[derive(Debug, Clone, Copy, Default)]
+struct Load {
+    names: i64,
+    bytes: i64,
+}
+
+impl Load {
+    /// Одно имя: путь длиной `path` и цель ссылки.
+    fn one<F>(path: usize, kind: &Kind<'_, F>) -> Self {
+        Load {
+            names: 1,
+            bytes: (path + target_len(kind)) as i64,
+        }
+    }
+
+    fn add(&mut self, other: Load) {
+        self.names += other.names;
+        self.bytes += other.bytes;
+    }
+
+    fn sub(&mut self, other: Load) {
+        self.names -= other.names;
+        self.bytes -= other.bytes;
+    }
+
+    /// Занято из предела области.
+    fn units(self) -> usize {
+        let bytes = self.bytes.max(0) as usize;
+        (self.names.max(0) as usize).max(bytes.div_ceil(NAME_UNIT))
+    }
+}
+
+/// Длина цели ссылки; у остальных узлов — 0.
+fn target_len<F>(kind: &Kind<'_, F>) -> usize {
+    match kind {
         Kind::Symlink(t) => t.len(),
         _ => 0,
-    };
-    1 + (key_len + target) / NAME_UNIT
+    }
 }
 
 /// Дерево глазами одной программы.
@@ -269,6 +383,74 @@ pub fn parent_of(path: &str) -> &str {
     match path.rfind('/') {
         Some(0) | None => "/",
         Some(i) => &path[..i],
+    }
+}
+
+/// Имя в каталоге: последняя часть пути.
+fn name_of(path: &str) -> &str {
+    &path[path.rfind('/').map_or(0, |i| i + 1)..]
+}
+
+/// Обход каталога в глубину: каталог, затем его содержимое, имена по порядку.
+struct Walk<'t, 'd, F> {
+    tree: &'t Tree<'d, F>,
+    /// Начатые каталоги: остаток записей, номер, длина пути.
+    stack: Vec<(btree_map::Range<'t, Key, Node<'d, F>>, u64, usize)>,
+    /// Путь последнего узла.
+    path: String,
+}
+
+impl<'t, 'd, F: FileData> Walk<'t, 'd, F> {
+    fn enter(&mut self, dir: u64) {
+        let left = self.tree.after(dir, None);
+        self.stack.push((left, dir, self.path.len()));
+    }
+
+    /// Продолжает после узла с путём `last` (от начала обхода); если его уже
+    /// нет — с того, что шло бы за ним.
+    fn skip_to(&mut self, last: &str) {
+        for name in last.split('/').filter(|c| !c.is_empty()) {
+            let Some((left, dir, _)) = self.stack.last_mut() else {
+                return;
+            };
+            *left = self.tree.after(*dir, Some(name));
+            match self.tree.at(*dir, name) {
+                Some(n) if matches!(n.kind, Kind::Dir) => {
+                    self.path.push('/');
+                    self.path.push_str(name);
+                    self.enter(n.ino);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Следующий узел; его путь — в [`Walk::path`].
+    fn step(&mut self) -> Option<&'t Node<'d, F>> {
+        loop {
+            let (left, dir, len) = self.stack.last_mut()?;
+            self.path.truncate(*len);
+            match left.next() {
+                Some((k, n)) if k.dir == *dir => {
+                    self.path.push('/');
+                    self.path.push_str(&k.name);
+                    if matches!(n.kind, Kind::Dir) {
+                        self.enter(n.ino);
+                    }
+                    return Some(n);
+                }
+                _ => _ = self.stack.pop(),
+            }
+        }
+    }
+}
+
+impl<'t, 'd, F: FileData> Iterator for Walk<'t, 'd, F> {
+    type Item = (String, &'t Node<'d, F>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let n = self.step()?;
+        Some((self.path.clone(), n))
     }
 }
 
@@ -494,33 +676,243 @@ impl<'d, F: FileData> Tree<'d, F> {
         let Growth {
             nodes, ino, stats, ..
         } = g;
-        let max_nodes = nodes.len() + created;
-        let gens = alloc::vec![(0, nodes.len())];
-        (
-            Tree {
-                nodes,
-                next_ino: ino + 1,
-                max_nodes,
-                heap,
-                spare: (usize::MAX, || 0),
-                clock: || 0,
-                shared: Vec::new(),
-                generation: 0,
-                gens,
-                binds: None,
-                areas: Vec::new(),
-                log: None,
-            },
-            stats,
-        )
+        let mut tree = Tree {
+            max_nodes: nodes.len() + created,
+            gens: alloc::vec![(0, nodes.len())],
+            nodes: BTreeMap::new(),
+            dirs: BTreeMap::new(),
+            next_ino: ino + 1,
+            heap,
+            spare: (usize::MAX, || 0),
+            clock: || 0,
+            shared: Vec::new(),
+            generation: 0,
+            binds: None,
+            areas: Vec::new(),
+            log: None,
+        };
+        let mut near = None;
+        for (path, node) in nodes {
+            tree.settle(0, &path, node, &mut near);
+        }
+        (tree, stats)
+    }
+
+    /// Кладёт узел архива `path` в дерево поколения. Архив идёт по порядку
+    /// путей: каталог уже есть, и обычно тот же, что в прошлый раз (`near`).
+    fn settle(
+        &mut self,
+        generation: u32,
+        path: &str,
+        node: Node<'d, F>,
+        near: &mut Option<(String, u64)>,
+    ) {
+        if path == "/" {
+            return self.attach(TOPS, &ns(generation), node);
+        }
+        let parent = parent_of(path);
+        let dir = match near {
+            Some((p, dir)) if p == parent => *dir,
+            _ => {
+                let Some(dir) = self.dir_from(TOPS, &ns(generation), parent) else {
+                    return;
+                };
+                *near = Some((String::from(parent), dir));
+                dir
+            }
+        };
+        self.attach(dir, name_of(path), node);
+    }
+
+    fn at(&self, dir: u64, name: &str) -> Option<&Node<'d, F>> {
+        self.nodes.get(&(dir, name) as &dyn AsKey)
+    }
+
+    fn at_mut(&mut self, dir: u64, name: &str) -> Option<&mut Node<'d, F>> {
+        self.nodes.get_mut(&(dir, name) as &dyn AsKey)
+    }
+
+    /// Номер каталога по пути `rest` от узла `name` каталога `dir`.
+    fn dir_from(&self, dir: u64, name: &str, rest: &str) -> Option<u64> {
+        let id = |n: &Node<'d, F>| matches!(n.kind, Kind::Dir).then_some(n.ino);
+        let top = id(self.at(dir, name)?)?;
+        rest.split('/')
+            .filter(|c| !c.is_empty())
+            .try_fold(top, |dir, c| id(self.at(dir, c)?))
+    }
+
+    /// Каталог и имя узла по пути в дереве (без подмен) глазами текущего
+    /// поколения; самого узла может и не быть.
+    fn place<'p>(&self, raw: &'p str) -> Option<(u64, Cow<'p, str>)> {
+        if let Some(top) = self.shared.iter().find(|s| under(raw, s)) {
+            if raw == top {
+                return Some((TOPS, Cow::Borrowed(raw)));
+            }
+            let dir = self.dir_from(TOPS, top, &parent_of(raw)[top.len()..])?;
+            return Some((dir, Cow::Borrowed(name_of(raw))));
+        }
+        if raw == "/" {
+            return Some((TOPS, Cow::Owned(ns(self.generation))));
+        }
+        let dir = self.dir_from(TOPS, &ns(self.generation), parent_of(raw))?;
+        Some((dir, Cow::Borrowed(name_of(raw))))
+    }
+
+    /// Узел по пути в дереве (без подмен).
+    fn raw(&self, raw: &str) -> Option<&Node<'d, F>> {
+        let (dir, name) = self.place(raw)?;
+        self.at(dir, &name)
+    }
+
+    /// Дети каталога по порядку имён.
+    fn kids(&self, dir: u64) -> impl Iterator<Item = (&str, &Node<'d, F>)> {
+        self.after(dir, None)
+            .take_while(move |(k, _)| k.dir == dir)
+            .map(|(k, n)| (&*k.name, n))
+    }
+
+    /// Записи каталога `dir` после имени `name` (и всё, что за ними).
+    fn after(&self, dir: u64, name: Option<&str>) -> btree_map::Range<'_, Key, Node<'d, F>> {
+        let key = Key {
+            dir,
+            name: name.unwrap_or("").into(),
+        };
+        let start = match name {
+            Some(_) => Bound::Excluded(key),
+            None => Bound::Included(key),
+        };
+        self.nodes.range((start, Bound::Unbounded))
+    }
+
+    /// Прибавляет каталогу и всем над ним `count` узлов: сумма длин путей к ним
+    /// от каталога (и целей ссылок) — `bytes`, самый длинный путь — `len`.
+    fn grown(&mut self, mut dir: u64, count: u32, mut bytes: u64, mut len: u32) {
+        while let Some(d) = self.dirs.get_mut(&dir) {
+            d.count += count;
+            d.bytes += bytes;
+            d.deep = d.deep.max(len);
+            bytes += u64::from(count) * u64::from(d.name + 1);
+            len = len.saturating_add(d.name + 1);
+            dir = d.up;
+        }
+    }
+
+    /// Обратное к [`Tree::grown`]; самый длинный путь остаётся.
+    fn shrunk(&mut self, mut dir: u64, count: u32, mut bytes: u64) {
+        while let Some(d) = self.dirs.get_mut(&dir) {
+            d.count -= count;
+            d.bytes -= bytes;
+            bytes += u64::from(count) * u64::from(d.name + 1);
+            dir = d.up;
+        }
+    }
+
+    /// Узел с именем длиной `name` и всё внутри него — от его каталога: число
+    /// узлов, сумма длин путей и целей ссылок, самый длинный путь.
+    fn whole(&self, node: &Node<'d, F>, name: usize) -> (u32, u64, u32) {
+        let own = (name + target_len(&node.kind)) as u64;
+        let dir = matches!(node.kind, Kind::Dir).then(|| self.dirs.get(&node.ino));
+        match dir.flatten() {
+            Some(d) if d.count > 0 => (
+                1 + d.count,
+                own + d.bytes + u64::from(d.count) * (name as u64 + 1),
+                (name as u32 + 1).saturating_add(d.deep),
+            ),
+            _ => (1, own, name as u32),
+        }
+    }
+
+    /// Кладёт узел: счётов областей и списка изменений не касается.
+    fn attach(&mut self, dir: u64, name: &str, node: Node<'d, F>) {
+        if matches!(node.kind, Kind::Dir) {
+            self.dirs.insert(
+                node.ino,
+                Dir {
+                    up: dir,
+                    name: name.len() as u32,
+                    count: 0,
+                    deep: 0,
+                    bytes: 0,
+                },
+            );
+        }
+        let (count, bytes, len) = self.whole(&node, name.len());
+        let key = Key {
+            dir,
+            name: name.into(),
+        };
+        if self.nodes.insert(key, node).is_none() {
+            self.grown(dir, count, bytes, len);
+        }
+    }
+
+    /// Снимает узел; каталог — только пустой.
+    fn detach(&mut self, dir: u64, name: &str) -> Option<Node<'d, F>> {
+        let node = self.nodes.remove(&(dir, name) as &dyn AsKey)?;
+        let (count, bytes, _) = self.whole(&node, name.len());
+        if matches!(node.kind, Kind::Dir) {
+            self.dirs.remove(&node.ino);
+        }
+        self.shrunk(dir, count, bytes);
+        Some(node)
+    }
+
+    /// Переносит узел на свободное место; каталог — вместе с содержимым.
+    fn shift(&mut self, from: (u64, &str), to: (u64, &str)) {
+        let Some(node) = self.nodes.remove(&from as &dyn AsKey) else {
+            return;
+        };
+        let (count, bytes, _) = self.whole(&node, from.1.len());
+        self.shrunk(from.0, count, bytes);
+        if matches!(node.kind, Kind::Dir)
+            && let Some(d) = self.dirs.get_mut(&node.ino)
+        {
+            (d.up, d.name) = (to.0, to.1.len() as u32);
+        }
+        let (count, bytes, len) = self.whole(&node, to.1.len());
+        let key = Key {
+            dir: to.0,
+            name: to.1.into(),
+        };
+        self.nodes.insert(key, node);
+        self.grown(to.0, count, bytes, len);
+    }
+
+    /// Обход содержимого каталога `dir`, путь которого — `path`.
+    fn walk(&self, dir: u64, path: &str) -> Walk<'_, 'd, F> {
+        let mut w = Walk {
+            tree: self,
+            stack: Vec::new(),
+            path: String::from(path.trim_end_matches('/')),
+        };
+        w.enter(dir);
+        w
+    }
+
+    /// Обход содержимого каталога по пути в дереве (без подмен).
+    fn walk_raw(&self, raw: &str) -> Option<Walk<'_, 'd, F>> {
+        let node = self.raw(raw)?;
+        matches!(node.kind, Kind::Dir).then(|| self.walk(node.ino, raw))
+    }
+
+    /// Всё, что лежит под каталогом `path` (глазами ядра); каталог — раньше
+    /// своего содержимого.
+    pub fn inside(&self, path: &str) -> impl Iterator<Item = (String, &Node<'d, F>)> {
+        self.walk_raw(path).into_iter().flatten()
     }
 
     /// Поддерево `path` — общее у всех поколений (том). Задаётся до
     /// [`Tree::add_generation`]: узлы под ним в архивах поколений
-    /// пропускаются.
+    /// пропускаются. Одно общее поддерево внутри другого не бывает.
     pub fn set_shared(&mut self, path: &str) {
-        if !self.shared.iter().any(|s| s == path) {
-            self.shared.push(String::from(path));
+        if self.shared.iter().any(|s| under(path, s) || under(s, path)) {
+            return;
+        }
+        // Что уже есть под этим путём — под корень, один на всех.
+        let old = self.place(path).map(|(dir, name)| (dir, name.into_owned()));
+        self.shared.push(String::from(path));
+        if let Some((dir, name)) = old {
+            self.shift((dir, &name), (TOPS, path));
         }
     }
 
@@ -557,14 +949,29 @@ impl<'d, F: FileData> Tree<'d, F> {
         if self.hides(path) {
             return None;
         }
-        self.nodes.get(&*self.key(path))
+        self.raw(&self.bound(path))
+    }
+
+    /// Узел по пути программы `path`, когда его каталог уже найден: `dir`.
+    /// Подмена и общее поддерево начинаются не там, где их путь.
+    fn step(&self, dir: u64, path: &str) -> Option<&Node<'d, F>> {
+        if self.hides(path) {
+            return None;
+        }
+        let mounted = |b: &Binds| b.mounts.iter().any(|(user, _)| user == path);
+        if !self.binds.as_ref().is_some_and(mounted)
+            && let Some(n) = self.at(dir, name_of(path))
+        {
+            return Some(n);
+        }
+        self.raw(&self.bound(path))
     }
 
     fn hides(&self, path: &str) -> bool {
         self.binds.as_ref().is_some_and(|v| v.hides(path))
     }
 
-    /// Ключ узла по пути в дереве (без подмен) глазами текущего поколения.
+    /// Путь узла с префиксом поколения по пути в дереве (без подмен).
     fn raw_key<'p>(&self, path: Cow<'p, str>) -> Cow<'p, str> {
         if self.generation == 0 || self.is_shared(&path) {
             path
@@ -573,11 +980,6 @@ impl<'d, F: FileData> Tree<'d, F> {
             k.push_str(&path);
             Cow::Owned(k)
         }
-    }
-
-    /// Ключ узла `path` (путь программы) глазами текущего поколения.
-    fn key<'p>(&self, path: &'p str) -> Cow<'p, str> {
-        self.raw_key(self.bound(path))
     }
 
     /// Дальше методы смотрят глазами поколения `generation`, без подмен.
@@ -638,7 +1040,7 @@ impl<'d, F: FileData> Tree<'d, F> {
                 base
             }
         };
-        let prefix = ns(generation);
+        let mut near = None;
         for _ in 0..count {
             let Some((path, mut node)) = g.nodes.pop_first() else {
                 return Ok(false);
@@ -651,9 +1053,7 @@ impl<'d, F: FileData> Tree<'d, F> {
                 continue;
             }
             node.ino += base;
-            let mut k = prefix.clone();
-            k.push_str(&path);
-            self.nodes.insert(k, node);
+            self.settle(generation, &path, node, &mut near);
         }
         Ok(!g.nodes.is_empty())
     }
@@ -680,21 +1080,18 @@ impl<'d, F: FileData> Tree<'d, F> {
             !gone
         });
         self.shared = shared;
-        if generation == 0 {
-            let shared = core::mem::take(&mut self.shared);
-            self.nodes
-                .retain(|k, _| !k.starts_with('/') || shared.iter().any(|s| under(k, s)));
-            self.shared = shared;
-        } else {
-            let prefix = ns(generation);
-            let keys: Vec<String> = self
-                .nodes
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in keys {
-                self.nodes.remove(&k);
+        let mut left = Vec::new();
+        if let Some(root) = self.detach(TOPS, &ns(generation)) {
+            left.push(root.ino);
+        }
+        while let Some(dir) = left.pop() {
+            while let Some((k, _)) = self.after(dir, None).next().filter(|(k, _)| k.dir == dir) {
+                let k = k.clone();
+                if let Some(n) = self.nodes.remove(&k)
+                    && self.dirs.remove(&n.ino).is_some()
+                {
+                    left.push(n.ino);
+                }
             }
         }
         self.max_nodes = self.max_nodes.saturating_sub(count);
@@ -722,49 +1119,47 @@ impl<'d, F: FileData> Tree<'d, F> {
         if path.len() > PATH_MAX {
             return Err(-ENAMETOOLONG);
         }
-        let start = normalize(cwd, path);
+        let mut full = normalize(cwd, path);
         let mut dir = wants_dir(path);
-        // Компоненты разбираются по одному, ссылки раскрываются по пути.
-        let mut comps: Vec<String> = start
-            .split('/')
-            .filter(|c| !c.is_empty())
-            .map(String::from)
-            .collect();
-        comps.reverse();
-        let mut current = String::from("/");
+        let mut node = self.node("/").ok_or(-ENOENT)?;
         let mut links = 0;
-        while let Some(comp) = comps.pop() {
-            let last = comps.is_empty();
-            let candidate = normalize(&current, &comp);
-            let node = self.node(&candidate).ok_or(-ENOENT)?;
-            match &node.kind {
+        // Сколько байт `full` уже пройдено: в пройденном ссылок нет.
+        let mut done = 0;
+        while done < full.len() && full != "/" {
+            if !matches!(node.kind, Kind::Dir) {
+                return Err(-ENOTDIR);
+            }
+            let end = full[done + 1..]
+                .find('/')
+                .map_or(full.len(), |i| done + 1 + i);
+            let last = end == full.len();
+            let next = self.step(node.ino, &full[..end]).ok_or(-ENOENT)?;
+            match &next.kind {
                 Kind::Symlink(target) if !last || follow => {
                     dir |= last && wants_dir(target);
                     links += 1;
                     if links > MAX_LINKS {
                         return Err(-ELOOP);
                     }
-                    let target_path = normalize(&current, target);
-                    if target_path.len() + comps.iter().map(|c| c.len() + 1).sum::<usize>()
-                        > PATH_MAX
-                    {
+                    let mut to = normalize(parent_of(&full[..end]), target);
+                    if to.len() + full.len() - end > PATH_MAX {
                         return Err(-ENAMETOOLONG);
                     }
-                    comps.extend(
-                        target_path
-                            .split('/')
-                            .filter(|c| !c.is_empty())
-                            .rev()
-                            .map(String::from),
-                    );
-                    current = String::from("/");
+                    if to == "/" && !last {
+                        to.clear();
+                    }
+                    to.push_str(&full[end..]);
+                    full = to;
+                    done = 0;
+                    node = self.node("/").ok_or(-ENOENT)?;
                 }
-                Kind::Dir => current = candidate,
-                _ if !last => return Err(-ENOTDIR),
-                _ => current = candidate,
+                _ => {
+                    node = next;
+                    done = end;
+                }
             }
         }
-        let node = self.node(&current).ok_or(-ENOENT)?.clone();
+        let (current, node) = (full, node.clone());
         if dir && !matches!(node.kind, Kind::Dir) {
             return Err(-ENOTDIR);
         }
@@ -781,18 +1176,24 @@ impl<'d, F: FileData> Tree<'d, F> {
                 return Some(rest);
             }
             // Первая ссылка пути; без неё путь из дерева не выйдет.
-            let ends = rest
-                .match_indices('/')
-                .map(|(i, _)| i)
-                .skip(1)
-                .chain([rest.len()]);
-            let (end, target) = ends
-                .filter(|&end| follow || end < rest.len())
-                .map_while(|end| Some((end, self.node(&rest[..end])?)))
-                .find_map(|(end, n)| match &n.kind {
-                    Kind::Symlink(target) => Some((end, target)),
-                    _ => None,
-                })?;
+            let mut node = self.node("/")?;
+            let mut done = 0;
+            let (end, target) = loop {
+                if rest == "/" || done >= rest.len() || !matches!(node.kind, Kind::Dir) {
+                    return None;
+                }
+                let end = rest[done + 1..]
+                    .find('/')
+                    .map_or(rest.len(), |i| done + 1 + i);
+                if end == rest.len() && !follow {
+                    return None;
+                }
+                node = self.step(node.ino, &rest[..end])?;
+                if let Kind::Symlink(target) = &node.kind {
+                    break (end, target);
+                }
+                done = end;
+            };
             let next = normalize(parent_of(&rest[..end]), target);
             rest = normalize("/", &alloc::format!("{next}{}", &rest[end..]));
             if rest.len() > PATH_MAX {
@@ -863,16 +1264,15 @@ impl<'d, F: FileData> Tree<'d, F> {
         let i = match self.areas.iter().position(|a| a.prefix == prefix) {
             Some(i) => i,
             None => {
-                let used = self
-                    .nodes
-                    .range(prefix.clone()..)
-                    .take_while(|(k, _)| k.starts_with(&prefix))
-                    .map(|(k, n)| weight(k.len(), &n.kind))
-                    .sum();
+                let dir = self.raw(dir).and_then(|n| self.dirs.get(&n.ino));
+                let used = dir.map_or(Load::default(), |d| Load {
+                    names: d.count.into(),
+                    bytes: d.bytes as i64 + i64::from(d.count) * prefix.len() as i64,
+                });
                 self.areas.push(Area {
                     prefix,
                     used,
-                    base: used,
+                    base: used.units(),
                     limit: usize::MAX,
                     extra: 0,
                 });
@@ -896,7 +1296,7 @@ impl<'d, F: FileData> Tree<'d, F> {
         self.areas
             .iter()
             .find(|a| a.prefix.strip_suffix('/') == Some(&*key))
-            .map(|a| (a.used, a.limit))
+            .map(|a| (a.used.units(), a.limit))
     }
 
     /// Сколько кучи область `dir` (путь глазами ядра) обязана оставить,
@@ -915,10 +1315,10 @@ impl<'d, F: FileData> Tree<'d, F> {
     fn spare_for(&self, key: &str) -> u64 {
         let (usual, spare) = self.spare;
         let area = self.binds.as_ref().and_then(|_| self.area_of(key));
-        if area.is_none_or(|i| self.areas[i].used <= usual) {
+        if area.is_none_or(|i| self.areas[i].used.units() <= usual) {
             return 0;
         }
-        let waiting = self.log.as_ref().map_or(0, |(_, c)| c.paths.len() as u64);
+        let waiting = self.log.as_ref().map_or(0, |(_, c)| c.paths.len() as u64 + c.moved);
         spare() + waiting * COMMIT_HEAP
     }
 
@@ -928,12 +1328,14 @@ impl<'d, F: FileData> Tree<'d, F> {
         self.spare = (usual, spare);
     }
 
-    /// Помещаются ли в область ключа `key` ещё `more` единиц имён.
-    fn area_allows(&self, key: &str, more: usize) -> bool {
+    /// Помещается ли в область ключа `key` ещё `more`.
+    fn area_allows(&self, key: &str, more: Load) -> bool {
         self.binds.is_none()
-            || self
-                .area_of(key)
-                .is_none_or(|i| self.areas[i].used.saturating_add(more) <= self.areas[i].limit)
+            || self.area_of(key).is_none_or(|i| {
+                let mut used = self.areas[i].used;
+                used.add(more);
+                used.units() <= self.areas[i].limit
+            })
     }
 
     /// Дальше помнить изменения имён под `path` (общее поддерево): фиксация
@@ -953,21 +1355,36 @@ impl<'d, F: FileData> Tree<'d, F> {
         if let Some((_, c)) = &mut self.log {
             c.all |= old.all;
             c.paths.extend(old.paths);
+            c.trees.extend(old.trees);
+            c.moved += old.moved;
         }
     }
 
-    fn note(&mut self, key: &str) {
+    /// Узел по пути в дереве (без подмен) изменился.
+    fn note(&mut self, raw: &str) {
+        self.note_moved(raw, 0);
+    }
+
+    /// То же для каталога, который перенесли вместе с `count` узлами в нём.
+    fn note_moved(&mut self, raw: &str, count: u32) {
+        let ours = self.generation == 0 || self.is_shared(raw);
         let Some((top, c)) = &mut self.log else {
             return;
         };
-        if c.all || !under(key, top) || c.paths.contains(key) {
+        let known = c.paths.contains(raw) && (count == 0 || c.trees.contains(raw));
+        if c.all || !ours || !under(raw, top) || known {
             return;
         }
-        if (self.heap)(key.len() as u64 + 128) {
-            c.paths.insert(String::from(key));
+        if (self.heap)(2 * (raw.len() as u64 + 128)) {
+            c.paths.insert(String::from(raw));
+            if count > 0 && c.trees.insert(String::from(raw)) {
+                c.moved += u64::from(count);
+            }
         } else {
-            c.all = true;
-            c.paths.clear();
+            *c = Changes {
+                all: true,
+                ..Changes::default()
+            };
         }
     }
 
@@ -976,27 +1393,43 @@ impl<'d, F: FileData> Tree<'d, F> {
         self.node(path)
     }
 
-    /// Кладёт узел по ключу и ведёт счёт области.
-    fn put(&mut self, key: String, node: Node<'d, F>) {
-        self.note(&key);
-        let area = self
-            .area_of(&key)
-            .map(|i| (i, weight(key.len(), &node.kind)));
-        if self.nodes.insert(key, node).is_none()
-            && let Some((i, w)) = area
-        {
-            self.areas[i].used += w;
-        }
-    }
-
-    /// Снимает узел по ключу и ведёт счёт области.
-    fn take(&mut self, key: &str) -> Option<Node<'d, F>> {
-        let node = self.nodes.remove(key)?;
-        self.note(key);
-        if let Some(i) = self.area_of(key) {
-            self.areas[i].used -= weight(key.len(), &node.kind);
+    /// Снимает узел по пути в дереве и ведёт счёт области.
+    fn take(&mut self, raw: &str) -> Option<Node<'d, F>> {
+        let (dir, name) = self.place(raw)?;
+        let node = self.detach(dir, &name)?;
+        self.note(raw);
+        let key = self.raw_key(Cow::Borrowed(raw));
+        if let Some(i) = self.area_of(&key) {
+            self.areas[i].used.sub(Load::one(key.len(), &node.kind));
         }
         Some(node)
+    }
+
+    /// Сводки каталогов и счёт областей сходятся с обходом.
+    #[cfg(any(test, feature = "check"))]
+    pub fn assert_sums(&self) {
+        let is_dir = |n: &&Node<'d, F>| matches!(n.kind, Kind::Dir);
+        assert_eq!(self.dirs.len(), self.nodes.values().filter(is_dir).count());
+        for (k, n) in self.nodes.iter().filter(|(_, n)| is_dir(n)) {
+            let d = &self.dirs[&n.ino];
+            assert_eq!((d.up, d.name as usize), (k.dir, k.name.len()));
+            let (mut count, mut bytes, mut deep) = (0, 0, 0);
+            for (path, n) in self.walk(n.ino, "/") {
+                count += 1;
+                bytes += (path.len() - 1 + target_len(&n.kind)) as u64;
+                deep = deep.max(path.len() as u32 - 1);
+            }
+            assert_eq!((d.count, d.bytes), (count, bytes));
+            assert!(d.deep >= deep);
+        }
+        for a in &self.areas {
+            let mut used = Load::default();
+            for (path, n) in self.iter().filter(|(p, _)| p.starts_with(&a.prefix)) {
+                used.add(Load::one(path.len(), &n.kind));
+            }
+            let have = (a.used.names, a.used.bytes);
+            assert_eq!(have, (used.names, used.bytes), "area {}", a.prefix);
+        }
     }
 
     /// Поднимает предел узлов на `n`: имена, пришедшие не от программ
@@ -1010,12 +1443,19 @@ impl<'d, F: FileData> Tree<'d, F> {
         self.clock = clock;
     }
 
+    /// Узел по пути программы — для правки.
+    fn node_mut(&mut self, path: &str) -> Option<&mut Node<'d, F>> {
+        let raw = self.bound(path);
+        let (dir, name) = self.place(&raw)?;
+        self.at_mut(dir, &name)
+    }
+
     /// Метки узла (utimensat, загрузка тома).
     pub fn set_times(&mut self, path: &str, times: Times) {
-        let key = self.key(path).into_owned();
-        if let Some(n) = self.nodes.get_mut(&key) {
+        if let Some(n) = self.node_mut(path) {
             n.times = times;
-            self.note(&key);
+            let raw = self.bound(path).into_owned();
+            self.note(&raw);
         }
     }
 
@@ -1034,17 +1474,15 @@ impl<'d, F: FileData> Tree<'d, F> {
     ) -> Result<Node<'d, F>, i64> {
         // По пути в дереве: свои копии каталогов выпуска (`writable`) тоже
         // лежат в `/tmp` и в том же пределе.
-        let in_tmp = self.bound(&path).starts_with("/tmp/");
         let user_path = path;
-        let path = self.key(&user_path).into_owned();
-        if self.nodes.contains_key(&path) {
+        let raw = self.bound(&user_path).into_owned();
+        let in_tmp = raw.starts_with("/tmp/");
+        let (dir, name) = self.place(&raw).ok_or(-ENOENT)?;
+        if self.at(dir, &name).is_some() {
             return Err(-EEXIST);
         }
-        let target = match &kind {
-            Kind::Symlink(t) => t.len(),
-            _ => 0,
-        };
-        let bytes = (path.len() + target) as u64 + 256 + self.spare_for(&path);
+        let path = self.raw_key(Cow::Borrowed(&raw));
+        let bytes = (path.len() + target_len(&kind)) as u64 + 256 + self.spare_for(&path);
         if self.nodes.len() >= self.max_nodes || !(self.heap)(bytes) {
             return Err(-ENOSPC);
         }
@@ -1057,9 +1495,11 @@ impl<'d, F: FileData> Tree<'d, F> {
             return Err(-ENOSPC);
         }
         // Область программы в `/data` или `/tmp` — в своём счёте имён.
-        if !self.area_allows(&path, weight(path.len(), &kind)) {
+        let load = Load::one(path.len(), &kind);
+        if !self.area_allows(&path, load) {
             return Err(-ENOSPC);
         }
+        let area = self.area_of(&path);
         self.next_ino += 1;
         let node = Node {
             kind,
@@ -1067,45 +1507,56 @@ impl<'d, F: FileData> Tree<'d, F> {
             ino: self.next_ino,
             times: Times::at((self.clock)()),
         };
-        self.put(path, node.clone());
+        self.attach(dir, &name, node.clone());
+        self.note(&raw);
+        if let Some(i) = area {
+            self.areas[i].used.add(load);
+        }
         self.touch_parent(&user_path);
         Ok(node)
     }
 
     /// Заменяет узел по каноническому пути (запись в файл архива, chmod).
     pub fn replace(&mut self, path: &str, node: Node<'d, F>) {
-        let key = self.key(path).into_owned();
-        if let Some(n) = self.nodes.get_mut(&key) {
-            *n = node;
-            self.note(&key);
+        if let Some(n) = self.node_mut(path) {
+            // Каталог остаётся собой: содержимое записано под его номером.
+            if matches!(n.kind, Kind::Dir) || matches!(node.kind, Kind::Dir) {
+                (n.mode, n.times) = (node.mode, node.times);
+            } else {
+                *n = node;
+            }
+            let raw = self.bound(path).into_owned();
+            self.note(&raw);
         }
     }
 
     /// Удаляет файл или ссылку (`dir == false`) либо пустой каталог.
     pub fn remove(&mut self, path: &str, dir: bool) -> Result<(), i64> {
-        let key = self.key(path).into_owned();
-        let node = self.nodes.get(&key).ok_or(-ENOENT)?;
+        let raw = self.bound(path).into_owned();
+        let node = self.raw(&raw).ok_or(-ENOENT)?;
         match (&node.kind, dir) {
             (Kind::Dir, false) => return Err(-EISDIR),
             (Kind::Dir, true) => {
                 if path == "/" || self.is_mount(path) {
                     return Err(-EBUSY);
                 }
-                if self.has_children(path) {
+                if self.has_children(&raw) {
                     return Err(-ENOTEMPTY);
                 }
             }
             (_, true) => return Err(-ENOTDIR),
             _ => {}
         }
-        self.take(&key);
+        self.take(&raw);
         self.touch_parent(path);
         Ok(())
     }
 
     /// Переименование (канонические пути; родитель `to` проверен
     /// `new_path`). Существующая цель заменяется, если она того же типа
-    /// (каталог — только пустой); каталог переносится вместе с содержимым.
+    /// (каталог — только пустой); каталог переносится вместе с содержимым, и
+    /// время от числа имён в нём не зависит. Обходить их приходится, только
+    /// когда путь внутри, возможно, выйдет за [`PATH_MAX`].
     pub fn rename(&mut self, from: &str, to: &str, noreplace: bool) -> Result<(), i64> {
         if from == to {
             return Ok(());
@@ -1114,47 +1565,31 @@ impl<'d, F: FileData> Tree<'d, F> {
         if from == "/" || to == "/" || self.is_mount(from) || self.is_mount(to) {
             return Err(-EBUSY);
         }
-        let (kf, kt) = (self.key(from).into_owned(), self.key(to).into_owned());
-        let node = self.nodes.get(&kf).ok_or(-ENOENT)?.clone();
+        let (rf, rt) = (self.bound(from).into_owned(), self.bound(to).into_owned());
+        let node = self.raw(&rf).ok_or(-ENOENT)?.clone();
         let is_dir = matches!(node.kind, Kind::Dir);
-        if is_dir && to.starts_with(from) && to.as_bytes().get(from.len()) == Some(&b'/') {
+        if is_dir && (under(to, from) || under(&rt, &rf)) {
             return Err(-EINVAL); // в собственный подкаталог
         }
-        // Перенесённые пути — не длиннее PATH_MAX, и куча под новые ключи
-        // есть: до изменения дерева. Иначе путь длиннее предела, которого
-        // не создать иначе, навсегда ломал фиксацию тома (аудит 2026-12-16,
-        // H8).
+        // Перенесённые пути — не длиннее PATH_MAX: до изменения дерева. Иначе
+        // путь длиннее предела, которого не создать иначе, навсегда ломал
+        // фиксацию тома (аудит 2026-12-16, H8).
         if to.len() > PATH_MAX {
             return Err(-ENAMETOOLONG);
         }
-        let mut moved_keys: Vec<String> = Vec::new();
-        // Насколько длиннее станут имена в счёте области: перенос каталога
-        // под длинное имя удлиняет все пути в нём.
-        let mut grown = weight(kt.len(), &node.kind).saturating_sub(weight(kf.len(), &node.kind));
-        if is_dir {
-            let prefix = alloc::format!("{kf}/");
-            let mut bytes = 0u64;
-            for (k, n) in self
-                .nodes
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-            {
-                if to.len() + (k.len() - kf.len()) > PATH_MAX {
-                    return Err(-ENAMETOOLONG);
-                }
-                bytes += (to.len() + k.len() + 64) as u64;
-                let new = kt.len() + (k.len() - kf.len());
-                grown += weight(new, &n.kind).saturating_sub(weight(k.len(), &n.kind));
-                moved_keys.push(k.clone());
-            }
-            if !(self.heap)(bytes) {
-                return Err(-ENOMEM);
-            }
+        if is_dir && !(self.heap)(to.len() as u64 + 256) {
+            return Err(-ENOMEM);
         }
-        if grown > 0 && !self.area_allows(&kt, grown) {
-            return Err(-ENOSPC);
-        }
-        if let Some(target) = self.nodes.get(&kt) {
+        let (moves, deep) = self.recount(&node, (&rf, &rt), to.len())?;
+        let place = |t: &Self, raw: &str| {
+            let (dir, name) = t.place(raw)?;
+            Some((dir, name.into_owned()))
+        };
+        let (pf, pt) = (place(self, &rf), place(self, &rt));
+        let (Some(pf), Some(pt)) = (pf, pt) else {
+            return Err(-ENOENT);
+        };
+        if let Some(target) = self.at(pt.0, &pt.1) {
             if noreplace {
                 return Err(-EEXIST);
             }
@@ -1167,27 +1602,102 @@ impl<'d, F: FileData> Tree<'d, F> {
             match (is_dir, matches!(target.kind, Kind::Dir)) {
                 (true, false) => return Err(-ENOTDIR),
                 (false, true) => return Err(-EISDIR),
-                (true, true) if self.has_children(to) => return Err(-ENOTEMPTY),
+                (true, true) if self.has_children(&rt) => return Err(-ENOTEMPTY),
                 _ => {}
             }
-            self.take(&kt);
+            self.take(&rt);
         }
-        if is_dir {
-            // Ключи содержимого — глазами поколения: перенос между общим
-            // поддеревом и файлами поколения меняет и префикс ключа.
-            for k in moved_keys {
-                if let Some(n) = self.take(&k) {
-                    let path = alloc::format!("{to}{}", &k[kf.len()..]);
-                    let key = self.key(&path).into_owned();
-                    self.put(key, n);
-                }
-            }
+        for (a, more) in self.areas.iter_mut().zip(moves) {
+            a.used.add(more);
         }
-        self.take(&kf);
-        self.put(kt, node);
+        let mut count = 0;
+        if let Some(d) = self.dirs.get_mut(&node.ino).filter(|_| is_dir) {
+            d.deep = deep.unwrap_or(d.deep);
+            count = d.count;
+        }
+        self.shift((pf.0, &pf.1), (pt.0, &pt.1));
+        self.note_moved(&rf, count);
+        self.note_moved(&rt, count);
         self.touch_parent(from);
         self.touch_parent(to);
         Ok(())
+    }
+
+    /// Проверка переноса узла `node` по путям в дереве: на сколько изменится
+    /// счёт каждой области и, если имена пришлось обойти, точная
+    /// [`Dir::deep`]. `to_len` — длина нового пути глазами программы.
+    fn recount(
+        &self,
+        node: &Node<'d, F>,
+        (rf, rt): (&str, &str),
+        to_len: usize,
+    ) -> Result<(Vec<Load>, Option<u32>), i64> {
+        let (kf, kt) = (
+            self.raw_key(Cow::Borrowed(rf)),
+            self.raw_key(Cow::Borrowed(rt)),
+        );
+        let mut moves = alloc::vec![Load::default(); self.areas.len()];
+        let mut shift = |from: Option<usize>, to: Option<usize>, old: Load, new: Load| {
+            if let Some(i) = from {
+                moves[i].sub(old);
+            }
+            if let Some(i) = to {
+                moves[i].add(new);
+            }
+        };
+        // Каталог области лежит внутри переносимого или на его новом месте:
+        // бывает только у ядра.
+        let nested = self.areas.iter().any(|a| {
+            let top = a.prefix.trim_end_matches('/');
+            under(top, &kf) || under(top, &kt)
+        });
+        let all = |key: &str| {
+            let (names, bytes, _) = self.whole(node, key.len());
+            Load {
+                names: names.into(),
+                bytes: bytes as i64,
+            }
+        };
+        if !nested {
+            shift(self.area_of(&kf), self.area_of(&kt), all(&kf), all(&kt));
+        }
+        let inside = self.dirs.get(&node.ino).filter(|d| d.count > 0);
+        let long = inside.is_some_and(|d| to_len + 1 + d.deep as usize > PATH_MAX);
+        let mut deep = None;
+        if nested || long {
+            let mut each = |rel: &str, kind: &Kind<'d, F>| {
+                let (from, to) = (alloc::format!("{kf}{rel}"), alloc::format!("{kt}{rel}"));
+                let (old, new) = (Load::one(from.len(), kind), Load::one(to.len(), kind));
+                shift(self.area_of(&from), self.area_of(&to), old, new);
+            };
+            if nested {
+                each("", &node.kind);
+            }
+            if inside.is_some() {
+                let mut longest = 0;
+                let mut w = self.walk(node.ino, rf);
+                while let Some(n) = w.step() {
+                    let rel = &w.path[rf.len()..];
+                    if to_len + rel.len() > PATH_MAX {
+                        return Err(-ENAMETOOLONG);
+                    }
+                    longest = longest.max(rel.len() - 1);
+                    if nested {
+                        each(rel, &n.kind);
+                    }
+                }
+                deep = Some(longest as u32);
+            }
+        }
+        let over = |(a, more): (&Area, &Load)| {
+            let mut used = a.used;
+            used.add(*more);
+            used.units() > a.limit && used.units() > a.used.units()
+        };
+        if self.binds.is_some() && self.areas.iter().zip(&moves).any(over) {
+            return Err(-ENOSPC);
+        }
+        Ok((moves, deep))
     }
 
     /// Копирует каталог `from` вместе с содержимым под новый путь `to`
@@ -1218,31 +1728,29 @@ impl<'d, F: FileData> Tree<'d, F> {
         if !matches!(top.kind, Kind::Dir) {
             return Err(-ENOTDIR);
         }
-        let key = self.key(from).into_owned();
-        let prefix = alloc::format!("{key}/");
-        let start = match at.take() {
-            Some(last) => Bound::Excluded(last),
-            None => {
-                self.insert(String::from(to), Kind::Dir, top.mode)?;
-                Bound::Included(prefix.clone())
-            }
-        };
-        let inside: Vec<(String, Node<'d, F>)> = self
-            .nodes
-            .range((start, Bound::Unbounded))
-            .take_while(|(k, _)| k.starts_with(&prefix))
+        let base = self.bound(from).into_owned();
+        let last = at.take();
+        if last.is_none() {
+            self.insert(String::from(to), Kind::Dir, top.mode)?;
+        }
+        let mut walk = self.walk(top.ino, &base);
+        if let Some(last) = &last {
+            walk.skip_to(last);
+        }
+        let inside: Vec<(String, Node<'d, F>)> = walk
             .take(max)
-            .map(|(k, n)| (k.clone(), n.clone()))
+            .map(|(k, n)| (String::from(&k[base.len()..]), n.clone()))
             .collect();
         if inside.len() == max {
             *at = inside.last().map(|(k, _)| k.clone());
         }
-        let target = self.key(to).into_owned();
+        let target = self.raw_key(self.bound(to)).into_owned();
         if let Some(i) = self.area_of(&target)
             && self.areas[i].limit != usize::MAX
         {
+            // Не меньше, чем прибавит каждое имя по отдельности.
             let grown = |k: &str, n: &Node<'d, F>| {
-                weight(k.len() - key.len() + target.len(), &n.kind)
+                1 + (k.len() + target.len() + target_len(&n.kind)) / NAME_UNIT
             };
             let more = inside.iter().map(|(k, n)| grown(k, n)).sum::<usize>();
             let a = &mut self.areas[i];
@@ -1251,7 +1759,7 @@ impl<'d, F: FileData> Tree<'d, F> {
             self.max_nodes = self.max_nodes.saturating_add(more);
         }
         for (k, n) in inside {
-            let path = alloc::format!("{to}{}", &k[key.len()..]);
+            let path = alloc::format!("{to}{k}");
             let dir = matches!(n.kind, Kind::Dir);
             self.insert(path.clone(), n.kind, n.mode)?;
             // Файлы — с прежними метками: копия делается при каждом запуске,
@@ -1265,18 +1773,68 @@ impl<'d, F: FileData> Tree<'d, F> {
 
     /// Удаляет каталог `dir` вместе с содержимым (если он есть).
     pub fn remove_dir(&mut self, dir: &str) {
-        let key = self.key(dir).into_owned();
-        let prefix = alloc::format!("{key}/");
-        let inside: Vec<String> = self
-            .nodes
-            .range(prefix.clone()..)
-            .take_while(|(k, _)| k.starts_with(&prefix))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in inside {
-            self.take(&k);
+        let raw = self.bound(dir).into_owned();
+        let mut inside: Vec<String> = Vec::new();
+        if let Some(w) = self.walk_raw(&raw) {
+            inside.extend(w.map(|(path, _)| path));
         }
-        self.take(&key);
+        // Дети — раньше каталогов.
+        for path in inside.iter().rev() {
+            self.take(path);
+        }
+        self.take(&raw);
+    }
+
+    /// Узел, который в обходе каталога `top` (номер, путь) идёт перед узлом с
+    /// путём `end`, а без него — последний: номер его каталога и путь.
+    fn before(&self, top: (u64, &str), end: Option<&str>) -> Option<(u64, String)> {
+        let last = |dir: u64, name: Option<&str>| {
+            let key = |dir, name: &str| Key {
+                dir,
+                name: name.into(),
+            };
+            let end = name.map_or(key(dir + 1, ""), |n| key(dir, n));
+            self.nodes.range(key(dir, "")..end).next_back()
+        };
+        let (mut dir, mut path) = (top.0, String::from(top.1.trim_end_matches('/')));
+        let mut up = None;
+        let mut next = None;
+        for name in end.map_or("", |e| &e[path.len()..]).split('/') {
+            if name.is_empty() {
+                continue;
+            }
+            // Прежнее имя — каталог на пути к `end`.
+            if let Some(name) = next.replace(name) {
+                match self.at(dir, name) {
+                    Some(n) if matches!(n.kind, Kind::Dir) => {
+                        up = Some(dir);
+                        dir = n.ino;
+                        path.push('/');
+                        path.push_str(name);
+                    }
+                    // Каталога уже нет: перед его местом.
+                    _ => {
+                        next = Some(name);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((k, n)) = last(dir, next) else {
+            return up.map(|up| (up, path));
+        };
+        path.push('/');
+        path.push_str(&k.name);
+        let mut node = n;
+        while matches!(node.kind, Kind::Dir)
+            && let Some((k, n)) = last(node.ino, None)
+        {
+            dir = node.ino;
+            path.push('/');
+            path.push_str(&k.name);
+            node = n;
+        }
+        Some((dir, path))
     }
 
     /// Удаляет из каталога `dir` очередную порцию узлов, которые выбрал
@@ -1297,67 +1855,56 @@ impl<'d, F: FileData> Tree<'d, F> {
         gone: usize,
         pick: impl Fn(&Node<'d, F>) -> bool,
     ) -> (Vec<Node<'d, F>>, bool) {
-        let key = self.raw_key(Cow::Borrowed(dir)).into_owned();
-        let prefix = if key.ends_with('/') {
-            key
-        } else {
-            alloc::format!("{key}/")
-        };
-        // Первый ключ после всех `prefix…`: `0` в ASCII идёт сразу за `/`.
-        let mut end = at
-            .take()
-            .unwrap_or_else(|| alloc::format!("{}0", &prefix[..prefix.len() - 1]));
         let mut out = Vec::new();
+        let Some(top) = self.raw(dir).map(|n| n.ino) else {
+            return (out, false);
+        };
         let mut parent = String::new();
         let mut more = true;
         for _ in 0..seen {
             if out.len() >= gone {
                 break;
             }
-            let from = Bound::Excluded(prefix.as_str());
-            let Some((k, n)) = self
-                .nodes
-                .range::<str, _>((from, Bound::Excluded(end.as_str())))
-                .next_back()
-            else {
+            let Some((up, path)) = self.before((top, dir), at.as_deref()) else {
                 more = false;
                 break;
             };
-            let mut inner = self.shared.iter().filter(|s| s.starts_with(&prefix));
-            if let Some(top) = inner.find(|s| under(k, s)) {
-                // Общее поддерево — целиком мимо: в `/data` много имён.
-                end = if k == top {
-                    k.clone()
-                } else {
-                    alloc::format!("{top}/")
-                };
-                continue;
-            }
-            let picked = pick(n);
-            end = k.clone();
-            if picked && let Some(n) = self.take(&end) {
+            let full = |n: &Node<'d, F>| self.dirs.get(&n.ino).is_some_and(|d| d.count > 0);
+            let picked = self
+                .at(up, name_of(&path))
+                .is_some_and(|n| pick(n) && !(matches!(n.kind, Kind::Dir) && full(n)));
+            if picked && let Some(n) = self.take(&path) {
                 out.push(n);
-                if parent_of(&end) != parent {
-                    parent = String::from(parent_of(&end));
+                if parent_of(&path) != parent {
+                    parent = String::from(parent_of(&path));
                     let now = (self.clock)();
-                    if let Some(p) = self.nodes.get_mut(&parent) {
+                    if let Some((dir, name)) = self.place(&parent)
+                        && let Some(p) = self.at_mut(dir, &name)
+                    {
                         p.times = Times::at(now);
                     }
                 }
             }
+            *at = Some(path);
         }
-        *at = more.then_some(end);
+        if !more {
+            *at = None;
+        }
         (out, more)
     }
 
     /// Узлов под `/tmp` (глазами текущего поколения) вне областей, не
     /// больше [`TMP_NODES_MAX`] + 1 — дальше не считаются.
     fn tmp_nodes(&self) -> usize {
-        let prefix = alloc::format!("{}/", self.raw_key(Cow::Borrowed("/tmp")));
-        self.nodes
-            .range(prefix.clone()..)
-            .take_while(|(k, _)| k.starts_with(&prefix))
-            .filter(|(k, _)| self.area_of(k).is_none())
+        let dir = self.raw("/tmp").and_then(|n| self.dirs.get(&n.ino));
+        let count = dir.map_or(0, |d| d.count as usize);
+        if count < TMP_NODES_MAX || self.areas.is_empty() {
+            return count;
+        }
+        self.walk_raw("/tmp")
+            .into_iter()
+            .flatten()
+            .filter(|(path, _)| self.area_of(&self.raw_key(Cow::Borrowed(path))).is_none())
             .take(TMP_NODES_MAX + 1)
             .count()
     }
@@ -1366,55 +1913,53 @@ impl<'d, F: FileData> Tree<'d, F> {
     /// списке нет.
     pub fn list(&self, dir: &str) -> Vec<(String, Node<'d, F>)> {
         let top = if dir == "/" { "" } else { dir };
-        self.children(dir)
+        let raw = self.bound(dir);
+        let mut out: Vec<(String, Node<'d, F>)> = self
+            .children(&raw)
             .filter(|(name, _)| {
                 self.binds.as_ref().is_none_or(|v| {
                     v.foreign.is_empty() || !v.hides(&alloc::format!("{top}/{name}"))
                 })
             })
             .map(|(name, n)| (name.to_string(), n.clone()))
-            .collect()
+            .collect();
+        // Общие поддеревья — среди остальных имён.
+        if self.shared.iter().any(|s| parent_of(s) == raw) {
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        out
     }
 
-    fn has_children(&self, dir: &str) -> bool {
-        self.children(dir).next().is_some()
+    fn has_children(&self, raw: &str) -> bool {
+        self.children(raw).next().is_some()
     }
 
-    fn children<'a>(&'a self, dir: &str) -> impl Iterator<Item = (&'a str, &'a Node<'d, F>)> + 'a
-    where
-        'd: 'a,
-    {
-        let key = self.key(dir);
-        let prefix = if key.ends_with('/') {
-            key.into_owned()
-        } else {
-            alloc::format!("{key}/")
-        };
-        let n = prefix.len();
-        let own = self
-            .nodes
-            .range(prefix.clone()..)
-            .take_while(move |(k, _)| k.starts_with(&prefix))
-            .filter(move |(k, _)| k.len() > n && !k[n..].contains('/'))
-            .map(move |(k, node)| (&k[n..], node));
-        // Общие поддеревья прямо в `dir` у поколения `g > 0` (у поколения 0
-        // их ключи и так в `own`).
-        let dir = String::from(dir);
-        let mounts = self
-            .shared
-            .iter()
-            .filter(move |s| self.generation != 0 && parent_of(s) == dir && *s != "/")
-            .filter_map(move |s| {
-                let node = self.nodes.get(&*self.key(s))?;
-                Some((s.rsplit('/').next().unwrap_or(""), node))
-            });
-        own.chain(mounts)
+    /// Имена и узлы каталога по пути в дереве (без подмен).
+    fn children(&self, raw: &str) -> impl Iterator<Item = (&str, &Node<'d, F>)> {
+        let dir = self.raw(raw).filter(|n| matches!(n.kind, Kind::Dir));
+        let own = dir.map(|n| self.kids(n.ino)).into_iter().flatten();
+        let mounts = self.shared.iter().filter(move |s| parent_of(s) == raw);
+        own.chain(mounts.filter_map(|s| Some((name_of(s), self.at(TOPS, s)?))))
     }
 
-    /// Все узлы всех поколений: ключ — путь (у поколения 0 и общих
-    /// поддеревьев) или путь с префиксом поколения.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &Node<'d, F>)> {
-        self.nodes.iter().map(|(k, n)| (k.as_str(), n))
+    /// Все узлы всех поколений: путь (у поколения 0 и общих поддеревьев) или
+    /// путь с префиксом поколения. Каталог — раньше своего содержимого.
+    pub fn iter(&self) -> impl Iterator<Item = (String, &Node<'d, F>)> {
+        let gens = self.gens.iter().map(|&(g, _)| {
+            let base = if g == 0 { String::new() } else { ns(g) };
+            (ns(g), base)
+        });
+        let shared = self.shared.iter().map(|s| (s.clone(), s.clone()));
+        gens.chain(shared)
+            .filter_map(|(name, base)| Some((self.at(TOPS, &name)?, base)))
+            .flat_map(|(top, base)| {
+                let path = if base.starts_with('/') {
+                    base.clone()
+                } else {
+                    alloc::format!("{base}/")
+                };
+                core::iter::once((path, top)).chain(self.walk(top.ino, &base))
+            })
     }
 
     pub fn max_nodes(&self) -> usize {

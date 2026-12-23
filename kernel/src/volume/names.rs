@@ -63,7 +63,10 @@ impl Capture {
         }
         if let Some(names) = self.names.take() {
             match self.saved {
-                true => slices::free(names.paths).await,
+                true => {
+                    slices::free(names.paths).await;
+                    slices::free(names.trees).await;
+                }
                 false => put_back(names),
             }
         }
@@ -95,8 +98,13 @@ fn reserved(path: &str) -> bool {
 
 /// Все имена хранилища, каталог — раньше своего содержимого.
 pub(super) fn walk(s: &Store) -> Result<Vec<(String, u32)>, Error> {
+    walk_dir(s, String::new(), ROOT)
+}
+
+/// Все имена хранилища под каталогом `top` (его путь и номер).
+fn walk_dir(s: &Store, top: String, id: u32) -> Result<Vec<(String, u32)>, Error> {
     let mut out: Vec<(String, u32)> = Vec::new();
-    let mut dirs: Vec<(String, u32)> = alloc::vec![(String::new(), ROOT)];
+    let mut dirs: Vec<(String, u32)> = alloc::vec![(top, id)];
     while let Some((path, dir)) = dirs.pop() {
         for (name, id) in s.list(dir)? {
             if !crate::memory::heap_allows(2 * (path.len() + name.len()) as u64 + 128) {
@@ -124,16 +132,32 @@ fn programs(st: &State, names: &Changes) -> Result<Vec<Entry>, Error> {
         stored.extend(all.filter(|p| !reserved(p)));
     }
     let prefix = alloc::format!("{MOUNT}/");
-    fs::with(crate::apps::live(), |t| {
-        let mut paths: BTreeSet<&str> = BTreeSet::new();
-        let logged = names.paths.iter().map(String::as_str);
-        if names.all {
-            let keys = t.iter().map(|(p, _)| p);
-            paths.extend(keys.filter_map(|p| p.strip_prefix(&prefix)));
-            paths.extend(stored.iter().map(String::as_str));
-        } else {
-            paths.extend(logged.filter_map(|p| p.strip_prefix(&prefix)));
+    // Перенесённый каталог дерево помнит одним путём: прежние имена в нём знает
+    // хранилище, новые — дерево.
+    let trees = || names.trees.iter().filter(|_| !names.all);
+    for top in trees().filter_map(|p| p.strip_prefix(&prefix)) {
+        if let Ok(id) = st.store.resolve(top)
+            && st.store.row(id)?.kind == Kind::Dir
+        {
+            let inside = walk_dir(&st.store, String::from(top), id)?;
+            stored.extend(inside.into_iter().map(|(path, _)| path));
         }
+    }
+    fs::with(crate::apps::live(), |t| {
+        let mut found: Vec<String> = Vec::new();
+        let tops = trees().map(String::as_str);
+        for top in tops.chain(names.all.then_some(MOUNT)) {
+            for (path, _) in t.inside(top) {
+                if !crate::memory::heap_allows(2 * path.len() as u64 + 128) {
+                    super::commit::no_heap(found.len() as u64, "names", path.len() as u64);
+                    return Err(Error::NoMemory);
+                }
+                found.push(path);
+            }
+        }
+        let mut paths: BTreeSet<&str> = stored.iter().map(String::as_str).collect();
+        let logged = names.paths.iter().filter(|_| !names.all);
+        paths.extend(found.iter().chain(logged).filter_map(|p| p.strip_prefix(&prefix)));
         // Программа, создавшая тысячи длинных имён, не роняет ядро нехваткой
         // кучи (аудит 2026-12-14, п. 2.2): имя здесь, в указателе хранилища и
         // в журнале.

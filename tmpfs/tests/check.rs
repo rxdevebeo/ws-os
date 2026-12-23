@@ -451,20 +451,34 @@ fn area_names_are_limited() {
     t.rename("/data/f1", "/data/f2", false).unwrap();
     assert_eq!(t.area_names("/data/.apps/a"), Some((8, 9)));
     file(&mut t, "/data/f8").unwrap();
-    // Каталог с файлом под длинное имя: оба пути — лишняя единица каждый.
+    // Перенос каталога под длинное имя удлиняет все пути в нём: байт путей
+    // тоже не больше предела.
+    for i in 4..9 {
+        t.rename(&format!("/data/f{i}"), &format!("/data/old/f{i}"), false)
+            .unwrap();
+    }
     let long = format!("/data/{}", "n".repeat(250));
-    assert!("/data/.apps/a/".len() + 250 > NAME_UNIT);
-    assert_eq!(t.rename("/data/old", &long, false), Err(-ENOSPC));
+    assert!(7 * ("/data/.apps/a/".len() + 250) < 9 * NAME_UNIT);
+    let longer = format!("{long}/{}", "m".repeat(120));
     t.remove("/data/f2", false).unwrap();
     t.remove("/data/f3", false).unwrap();
     t.rename("/data/old", &long, false).unwrap();
-    assert_eq!(t.area_names("/data/.apps/a"), Some((9, 9)));
+    assert_eq!(t.area_names("/data/.apps/a"), Some((8, 9)));
+    let deeper = format!("{long}2");
+    t.insert(deeper.clone(), Kind::Dir, 0o40755).unwrap();
+    assert_eq!(
+        t.rename(&long, &format!("{deeper}/{}", &longer[long.len() + 1..]), false),
+        Err(-ENOSPC)
+    );
+    t.remove(&deeper, true).unwrap();
+    // Отказ счёта не тронул.
+    assert_eq!(t.area_names("/data/.apps/a"), Some((8, 9)));
     // Повторный предел считается от имён при заведении, а не от нынешних.
     t.set_area("/data/.apps/a", 64, |base| base + 8);
-    assert_eq!(t.area_names("/data/.apps/a"), Some((9, 9)));
-    // Длинная цель ссылки — тоже место.
+    assert_eq!(t.area_names("/data/.apps/a"), Some((8, 9)));
     t.rename(&long, "/data/old", false).unwrap();
     assert_eq!(t.area_names("/data/.apps/a"), Some((7, 9)));
+    // Длинная цель ссылки — тоже место.
     let link = |t: &mut T, n: usize| {
         t.insert(
             String::from("/data/l"),
@@ -474,7 +488,7 @@ fn area_names_are_limited() {
         .map(|_| ())
     };
     assert_eq!(link(&mut t, 4000), Err(-ENOSPC));
-    link(&mut t, 300).unwrap();
+    link(&mut t, 2150).unwrap();
     assert_eq!(t.area_names("/data/.apps/a"), Some((9, 9)));
     // Ядро (архив тома) кладёт и сверх предела.
     t.view(0);
@@ -1087,4 +1101,40 @@ fn a_crowded_area_leaves_heap_to_others() {
         t.remove(&format!("/data/f{i}"), false).unwrap();
     }
     file(&mut t, String::from("/data/again")).unwrap();
+}
+
+/// Перенос каталога — одна запись дерева и одна запись в списке изменений,
+/// сколько бы имён в нём ни было: под замком дерева запрещены прерывания.
+#[test]
+fn a_directory_moves_as_one_record() {
+    use wsos_tmpfs::{Kind, Tree};
+    type T<'d> = Tree<'d, wsos_tmpfs::check::TestFile>;
+    let base = cpio(&[("data", 0o40755, b"")]);
+    let (mut t, _) = T::from_layers(&[&base], 6000, |_| true);
+    t.set_shared("/data");
+    t.watch("/data");
+    t.insert(String::from("/data/old"), Kind::Dir, 0o40755)
+        .unwrap();
+    for d in 0..50 {
+        t.insert(format!("/data/old/{d}"), Kind::Dir, 0o40755)
+            .unwrap();
+        for f in 0..100 {
+            t.insert(format!("/data/old/{d}/{f}"), Kind::File(b"x"), 0o100600)
+                .unwrap();
+        }
+    }
+    let ino = t.get("/data/old/7/42").unwrap().ino;
+    let before = t.len();
+    t.take_changes();
+    t.rename("/data/old", "/data/new", false).unwrap();
+    let c = t.take_changes();
+    let paths: Vec<&str> = c.paths.iter().map(String::as_str).collect();
+    assert_eq!(paths, ["/data", "/data/new", "/data/old"]);
+    let trees: Vec<&str> = c.trees.iter().map(String::as_str).collect();
+    assert_eq!(trees, ["/data/new", "/data/old"]);
+    assert_eq!((c.moved, c.all), (2 * 5050, false));
+    assert_eq!((t.len(), t.inside("/data/new").count()), (before, 5050));
+    assert_eq!(t.get("/data/new/7/42").unwrap().ino, ino);
+    assert!(t.get("/data/old").is_none() && t.get("/data/old/7/42").is_none());
+    t.assert_sums();
 }
