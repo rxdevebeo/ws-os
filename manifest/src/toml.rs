@@ -211,3 +211,14 @@ fn string(s: &str) -> Result<(String, &str), &'static str> {
     }
     Err("unclosed string")
 }
+
+/// Где в строке `ключ = значение # комментарий` записано значение: диапазон
+/// байт. Строка — без конца строки. Правка манифеста формой (`wsos ui`)
+/// заменяет только его. `None` — строка не такая или значение не разобрать.
+pub fn value_range(line: &str) -> Option<core::ops::Range<usize>> {
+    let after = &line[line.find('=')? + 1..];
+    let body = after.trim_start_matches([' ', '\t']);
+    let (_, tail) = value(body).ok()?;
+    let start = line.len() - body.len();
+    is_blank_or_comment(tail).then(|| start..line.len() - tail.len())
+}

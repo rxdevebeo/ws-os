@@ -32,6 +32,7 @@ mod console;
 mod dev;
 mod devkeys;
 mod devtest;
+mod edit;
 mod init;
 mod json;
 mod native;
@@ -41,6 +42,7 @@ mod report;
 mod schema;
 mod tested;
 mod top;
+mod ui;
 #[cfg(windows)]
 mod windows;
 
@@ -67,6 +69,12 @@ wsos — the WS-OS developer command
       a signed release, wait for its answer. The machine stays up until Ctrl+C;
       --once: stop it after the answer. tools/wsos try builds the kernel and
       the base first
+  wsos ui [DIR] [--port 7700]
+      the same steps in a browser on this computer, for the project in DIR
+      (default .): the wizard of wsos init, a form for every key of wsos.toml
+      with the file beside it, rights in plain words, wsos dev, dev test and
+      deploy. Prints a link that works once. Listens on 127.0.0.1 only;
+      wsos.toml stays the source: comments and manual edits are kept
   wsos keys [--dir DIR]
       development keys in DIR (default .wsos): release signing, SSH console,
       host key, image secrets. Created on the first run and never changed
@@ -325,6 +333,16 @@ fn run(args: &[String]) -> Result<(), Failure> {
             &["scenario", "base", "port-offset", "listen", "memory", "smp"],
             &["once"],
         )?),
+        "ui" => {
+            let a = Args::parse(rest, &["port"])?;
+            let dir = match a.positional.as_slice() {
+                [] => ".",
+                [dir] => dir,
+                _ => return Err(usage("ui: one directory")),
+            };
+            let port = a.flag("port").map(|p| p.parse().map_err(|_| usage(format!("--port: expected a port, got {p}"))));
+            Ok(ui::run(Path::new(dir), port.transpose()?)?)
+        }
         "check" => check(Args::parse(rest, &[])?.one("manifest file")?),
         "schema" => schema_cmd(&Args::parse_with(rest, &[], &["json", "json-schema"])?),
         "sign" => sign(&Args::parse(rest, &["key", "namespace"])?),

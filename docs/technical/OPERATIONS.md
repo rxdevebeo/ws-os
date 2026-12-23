@@ -86,6 +86,15 @@ MariaDB project gets a random password in `.wsos/secrets`, for development only.
 On a server the programs wait until `secret set` gives them the secrets `db_init`
 of `mariadb` and `db_password` of `app`: do it right after the first deployment.
 
+**In a browser:** `tools/wsos ui [DIR]` serves a page on 127.0.0.1 of the
+developer's computer; there is no web panel on the server. The link works once,
+and a new link closes the page opened before. The page can start only `dev`,
+`dev test --quick`, `rights`, `status` and `deploy`. It never reads keys or
+`.wsos`. A deployment that changes rights is refused (`--same-rights`) until you
+mark that you compared them. The commands have no terminal: a signing key with a
+passphrase must be in `ssh-agent`, or run the shown command yourself. The server
+must already run WS-OS: the page does not write images.
+
 **`wsos` on Windows or macOS itself, without the container:** take the kernel and
 the base from the container build,
 

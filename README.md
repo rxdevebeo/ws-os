@@ -318,6 +318,27 @@ a broken network:
 $WSOS/tools/wsos dev test --manifest wsos.toml --quick
 ```
 
+### In the browser
+
+The same steps, from an empty directory to a deployment, on a page that runs on
+your computer:
+
+```bash
+$WSOS/tools/wsos ui
+```
+
+Open the link it prints; it works once. The page has the questions of
+`wsos init`, a form for every key of `wsos.toml` with the file beside it, the
+rights of every program in plain words, and buttons for `wsos dev`, `wsos dev
+test` and `wsos deploy` with the equivalent command. `wsos.toml` stays the
+source: comments and manual edits are kept.
+
+On Windows with WSL2 run it from PowerShell and open the link in Windows:
+
+```powershell
+wsl -- /path/to/ws-os/tools/wsos ui /path/to/project
+```
+
 ### Without Linux
 
 On macOS or Windows, or without Rust, build the `wsos-dev` image. The kernel and
@@ -334,7 +355,8 @@ docker run --rm -it -e HOME=/app -v "$PWD:/app" -p 3000:3000 wsos-dev try
 The example answers at `http://127.0.0.1:3000/`. For your own project replace
 `try` with `init`, then with `dev --manifest wsos.toml`; an HTTPS site also needs
 `-p 443:443`, a static one `-p 80:80`. The image has Bun only: PHP, Node.js and
-Python need `tools/wsos` on Linux or WSL2. So far this path has been tested with
+Python need `tools/wsos` on Linux or WSL2. For the page of `wsos ui` add
+`-p 127.0.0.1:7700:7700`. So far this path has been tested with
 Docker on Linux only.
 
 ### Deploy

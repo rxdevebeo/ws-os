@@ -16,6 +16,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use wsos_manifest::Manifest;
 use wsos_manifest::fields::{DOCS, FIELDS, Kind};
+use wsos_manifest::json::Json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scenario {
@@ -603,6 +604,28 @@ fn database_secrets(dir: &Path) -> Result<bool, String> {
     devkeys::write(&init, &include_str!("init/db_init.sql").replace("PASSWORD", &word), true)?;
     devkeys::write(&password, &format!("{word}\n"), true)?;
     Ok(true)
+}
+
+/// Выбор мастера данными: по нему форма `wsos ui` задаёт те же вопросы.
+pub fn choices(dir: &Path, j: &mut Json) {
+    let guess = Scenario::guess(dir).unwrap_or(Scenario::Bun);
+    j.key("scenarios").arr(|j| {
+        for (name, about, scenario) in SCENARIOS {
+            j.obj(|j| {
+                j.key("name").str(name).key("text").str(about);
+                j.key("guess").bool(*scenario == guess);
+                j.key("program").bool(*scenario != Scenario::Static);
+                j.key("memory").num(scenario.memory());
+                j.key("databases").arr(|j| {
+                    for (name, about, _) in scenario.databases() {
+                        j.obj(|j| {
+                            j.key("name").str(name).key("text").str(about);
+                        });
+                    }
+                });
+            });
+        }
+    });
 }
 
 /// Имя команды в подсказках: `tools/wsos` называет себя.
