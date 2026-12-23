@@ -20,7 +20,7 @@ impl Memory {
     fn heap(&self, cut: usize) -> Heap {
         let mut h = Heap::new();
         // SAFETY: память своя, куча одна.
-        unsafe { h.init(self.at.add(cut), self.layout.size() - 2 * cut) };
+        unsafe { h.add(self.at.add(cut), self.layout.size() - 2 * cut) };
         h
     }
 }
@@ -178,7 +178,7 @@ fn tiny_and_empty_memory() {
     let mut h = Heap::new();
     assert!(h.alloc(Layout::new::<u64>()).is_null());
     // SAFETY: память своя; на блок её не хватает.
-    unsafe { h.init(m.at, 40) };
+    unsafe { h.add(m.at, 40) };
     assert!(h.alloc(Layout::new::<u64>()).is_null());
 }
 
@@ -200,4 +200,55 @@ fn many_holes_cost_nothing() {
     }
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     assert_eq!(walk(&h, m.at).1, 1);
+}
+
+/// Несколько кусков: выделения не заходят за край своего, пустой кусок куча
+/// отдаёт, занятый — нет, и после возврата всё цело.
+#[test]
+fn parts_come_and_go() {
+    let parts: Vec<_> = (0..4).map(|_| Memory::new(1 << 16)).collect();
+    let mut h = Heap::new();
+    let l = Layout::from_size_align(1000, 16).unwrap();
+    let mut live = Vec::new();
+    for part in &parts {
+        // SAFETY: память своя, каждый кусок отдаётся один раз.
+        unsafe { h.add(part.at, part.layout.size()) };
+        loop {
+            let p = h.alloc(l);
+            if p.is_null() {
+                break;
+            }
+            let of = |m: &&Memory| (m.at as usize..m.at as usize + (1 << 16)).contains(&(p as usize));
+            let home = parts.iter().find(of).expect("блок вне кусков");
+            assert!(p as usize + 1000 < home.at as usize + (1 << 16));
+            // SAFETY: блок только что выдан.
+            unsafe { p.write_bytes(0xa5, 1000) };
+            live.push(p);
+        }
+    }
+    // Больше одного куска подряд не бывает, сколько бы ни было свободно.
+    assert!(live.len() >= 4 * 60);
+    let last = &parts[3];
+    // SAFETY: куски отданы выше; блоки живы и возвращаются по разу.
+    unsafe {
+        assert!(!h.remove_empty(last.at, 1 << 16), "занятый кусок остаётся");
+        live.retain(|&p| {
+            let inside = (last.at as usize..last.at as usize + (1 << 16)).contains(&(p as usize));
+            if inside {
+                h.dealloc(p);
+            }
+            !inside
+        });
+        assert!(h.remove_empty(last.at, 1 << 16));
+        last.at.write_bytes(0xff, 1 << 16);
+        assert!(h.alloc(l).is_null(), "забранный кусок больше не раздаётся");
+        for p in live {
+            h.dealloc(p);
+        }
+        assert!(h.alloc(Layout::from_size_align(1 << 16, 16).unwrap()).is_null());
+        for part in &parts[..3] {
+            assert!(h.remove_empty(part.at, 1 << 16));
+        }
+    }
+    assert_eq!(h.fl, 0, "куча пуста");
 }

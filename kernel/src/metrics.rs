@@ -453,6 +453,9 @@ pub static DISK_IRQS: Counter = Counter::new();
 /// Занятый объём кучи (по запрошенным размерам), сейчас и максимум.
 pub static HEAP_USED: Counter = Counter::new();
 pub static HEAP_PEAK: Counter = Counter::new();
+/// Размер кучи сейчас и сколько раз ей отказали в росте (`memory::heap_grow`).
+pub static HEAP_SIZE: Counter = Counter::new();
+pub static HEAP_GROW_REFUSED: Counter = Counter::new();
 /// Свободные блоки в списках классов размера перед кучей, байт.
 pub static HEAP_CACHED: Counter = Counter::new();
 /// Куча отказала, и память нашлась в списках классов (`memory::reclaim`):
@@ -902,6 +905,8 @@ const ALL: &[(&str, &Counter)] = &[
     ("disk_irqs", &DISK_IRQS),
     ("heap_used", &HEAP_USED),
     ("heap_peak", &HEAP_PEAK),
+    ("heap_size", &HEAP_SIZE),
+    ("heap_grow_refused", &HEAP_GROW_REFUSED),
     ("heap_cached", &HEAP_CACHED),
     ("heap_reclaims", &HEAP_RECLAIMS),
     ("stack_peak", &STACK_PEAK),

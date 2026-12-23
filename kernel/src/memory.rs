@@ -34,13 +34,147 @@ const HEAP_MIN: u64 = 32 * 1024 * 1024;
 const HEAP_MAX: u64 = 1024 * 1024 * 1024;
 /// 1/32 памяти: 128 МиБ на 4 ГБ, 1 ГиБ на 32 ГБ.
 const HEAP_SHARE: u64 = 32;
+/// До такой доли памяти куча растёт, когда начального размера не хватило
+/// ([`heap_grow`]): 512 МиБ на 4 ГБ, 4 ГиБ на 32 ГБ.
+const HEAP_LIMIT_SHARE: u64 = 8;
+/// Столько памяти машины рост кучи оставляет свободной.
+const HEAP_GROW_FLOOR: u64 = 8;
+static HEAP_BASE: AtomicU64 = AtomicU64::new(HEAP_MIN);
 static HEAP_BYTES: AtomicU64 = AtomicU64::new(HEAP_MIN);
-/// Виртуальный адрес начала кучи (0 — ещё не заведена).
-static HEAP_START: AtomicU64 = AtomicU64::new(0);
+static HEAP_LIMIT: AtomicU64 = AtomicU64::new(HEAP_MIN);
 
-/// Размер кучи ядра, байт (задаётся при старте по объёму памяти).
+/// Размер кучи ядра сейчас, байт.
 pub fn heap_size() -> u64 {
     HEAP_BYTES.load(Ordering::Relaxed)
+}
+
+/// Размер кучи при старте, байт: от него считается всё, что заводится один
+/// раз (таблицы, пулы соединений) и вместе с кучей не растёт.
+pub fn heap_base() -> u64 {
+    HEAP_BASE.load(Ordering::Relaxed)
+}
+
+/// Больше этого куча не вырастет, байт.
+pub fn heap_limit() -> u64 {
+    HEAP_LIMIT.load(Ordering::Relaxed)
+}
+
+/// Кусков, которыми куча выросла, не больше.
+const PARTS: usize = 256;
+/// Наименьший кусок: наибольший блок свободных кадров.
+const PART_MIN: u64 = PAGE_SIZE << buddy::MAX_ORDER;
+const PART_MAX: u64 = 64 << 20;
+
+/// Куски, добавленные куче после старта: физический адрес и размер.
+struct Parts {
+    locked: AtomicBool,
+    list: core::cell::UnsafeCell<([(u64, u64); PARTS], usize)>,
+}
+
+// SAFETY: список — за `locked`.
+unsafe impl Sync for Parts {}
+
+static GROWN: Parts = Parts {
+    locked: AtomicBool::new(false),
+    list: core::cell::UnsafeCell::new(([(0, 0); PARTS], 0)),
+};
+
+impl Parts {
+    /// Порядок замков: этот, затем кадры или куча. Как и замок кучи,
+    /// обработчики прерываний его не берут.
+    fn with<R>(&self, f: impl FnOnce(&mut [(u64, u64); PARTS], &mut usize) -> R) -> R {
+        lock(&self.locked);
+        // SAFETY: под `locked`.
+        let (list, len) = unsafe { &mut *self.list.get() };
+        let r = f(list, len);
+        self.locked.store(false, Ordering::Release);
+        r
+    }
+}
+
+/// Непрерывная память под кусок кучи. Больше [`PART_MIN`] — только из ещё не
+/// тронутой: поиск соседних свободных блоков идёт по всем кадрам машины с
+/// закрытыми прерываниями.
+fn take_part(size: u64) -> Option<(u64, u64)> {
+    if let Some(at) = advance(size, PAGE_SIZE) {
+        return Some((at, size));
+    }
+    let mut free = FREE.lock();
+    let block = free.buddy.take(&mut Physical, buddy::MAX_ORDER, buddy::MAX_ORDER);
+    free.publish();
+    block.map(|frame| (frame * PAGE_SIZE, PART_MIN))
+}
+
+/// Растит кучу, пока в ней не станет `want` байт. `false` — столько нельзя:
+/// предел ([`heap_limit`]) или память машины нужна программам. Не пишет в
+/// лог: зовётся из любого выделения, в том числе самого лога.
+#[cold]
+fn heap_grow(want: u64) -> bool {
+    if CRASH.active.load(Ordering::Relaxed) || want > heap_limit() {
+        return heap_size() >= want;
+    }
+    GROWN.with(|list, len| {
+        while heap_size() < want {
+            let (total, free) = usage();
+            let step = (heap_limit() / 32).clamp(PART_MIN, PART_MAX) & !(PAGE_SIZE - 1);
+            let step = step.min(heap_limit() - heap_size());
+            // Весь запрос должен поместиться: иначе расти незачем.
+            let need = (want - heap_size()).max(step);
+            if *len == PARTS || step < PART_MIN || free < need + total / HEAP_GROW_FLOOR {
+                crate::metrics::HEAP_GROW_REFUSED.inc();
+                return false;
+            }
+            let Some((at, size)) = take_part(step) else {
+                crate::metrics::HEAP_GROW_REFUSED.inc();
+                return false;
+            };
+            // SAFETY: кадры только что выделены, доступны через прямое
+            // отображение и принадлежат куче, пока их не заберёт
+            // `heap_shrink`.
+            ALLOCATOR.heap.with(|h| unsafe { h.add(phys_to_virt(at) as *mut u8, size as usize) });
+            list[*len] = (at, size);
+            *len += 1;
+            let now = HEAP_BYTES.fetch_add(size, Ordering::Relaxed) + size;
+            crate::metrics::HEAP_SIZE.set(now);
+        }
+        true
+    })
+}
+
+/// Возвращает машине куски кучи, в которых ничего не осталось: память
+/// кончается. Начальный размер и запас ядра сверх занятого остаются.
+pub fn heap_shrink() {
+    if heap_size() == heap_base() {
+        return;
+    }
+    // Свободные блоки классов держали бы свои куски.
+    for c in 0..CLASSES {
+        while let Some(p) = ALLOCATOR.pop(c) {
+            // SAFETY: блок выделен с раскладкой класса и снят со списка.
+            unsafe { ALLOCATOR.heap.dealloc(p) };
+        }
+    }
+    GROWN.with(|list, len| {
+        let mut i = 0;
+        while i < *len {
+            let (at, size) = list[i];
+            let used = crate::metrics::HEAP_USED.get() + crate::metrics::HEAP_CACHED.get();
+            if heap_size() - size < used + heap_headroom() {
+                break;
+            }
+            let start = phys_to_virt(at) as *mut u8;
+            // SAFETY: кусок отдан куче в `heap_grow` и ещё в списке.
+            if !ALLOCATOR.heap.with(|h| unsafe { h.remove_empty(start, size as usize) }) {
+                i += 1;
+                continue;
+            }
+            *len -= 1;
+            list[i] = list[*len];
+            let now = HEAP_BYTES.fetch_sub(size, Ordering::Relaxed) - size;
+            crate::metrics::HEAP_SIZE.set(now);
+            free_frames(at, size / PAGE_SIZE);
+        }
+    });
 }
 /// Сколько непрерывных свободных диапазонов учитываем. Остальные игнорируются с предупреждением.
 const MAX_RANGES: usize = 64;
@@ -343,7 +477,18 @@ unsafe impl GlobalAlloc for CountingHeap {
             let slow = Timer::start(Op::HeapSlow);
             let p = self.heap.alloc(layout);
             slow.stop();
-            if p.is_null() { self.reclaim(layout) } else { p }
+            if !p.is_null() {
+                return p;
+            }
+            // Непрерывного места нет: кусок побольше, затем блоки классов.
+            let more = (accounted(layout) + layout.align() as u64).max(PART_MIN / 2);
+            if more < PART_MIN && heap_grow(heap_size() + more) {
+                let p = self.heap.alloc(layout);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+            self.reclaim(layout)
         });
         if !ptr.is_null() {
             let used = crate::metrics::HEAP_USED.add_get(accounted(layout));
@@ -399,7 +544,7 @@ pub const HEAP_HEADROOM: u64 = 4 * 1024 * 1024;
 /// того — буферы отправки служебного порта ([`service_tx_reserve`]).
 pub fn heap_headroom() -> u64 {
     let conns = crate::config::gateway_conns() as u64 * 24 * 1024;
-    conns.min(heap_size() / 8).max(HEAP_HEADROOM) + service_tx_reserve()
+    conns.min(heap_base() / 8).max(HEAP_HEADROOM) + service_tx_reserve()
 }
 
 /// Буферы отправки сокетов служебного порта (`server.rs`) при всех занятых
@@ -424,7 +569,17 @@ pub fn heap_low() -> bool {
     let used = crate::metrics::HEAP_USED
         .get()
         .saturating_add(crate::metrics::HEAP_CACHED.get());
-    used.saturating_add(heap_headroom() / 2) > heap_size()
+    let want = used.saturating_add(heap_headroom() / 2);
+    want > heap_size() && !heap_grow(want)
+}
+
+/// Предел большим буферам сокетов на доле `1 / share` кучи, занято из него
+/// `out`, просят `len`: до доли начальной кучи — как есть, а дальше, до доли
+/// предельной, — только пока программам остаётся ещё половина начальной.
+pub fn heap_share_allows(out: usize, len: usize, share: u64) -> bool {
+    let want = (out + len) as u64;
+    want <= heap_base() / share
+        || want <= heap_limit() / share && heap_allows(len as u64 + heap_base() / 2)
 }
 
 const ONE_IN: u64 = match option_env!("WSOS_ALLOC_FAULTS") {
@@ -492,12 +647,12 @@ pub fn heap_allows_many(bytes: u64) -> bool {
 }
 
 fn heap_has(bytes: u64) -> bool {
-    crate::metrics::HEAP_USED
+    let want = crate::metrics::HEAP_USED
         .get()
         .saturating_add(crate::metrics::HEAP_CACHED.get())
         .saturating_add(bytes)
-        .saturating_add(heap_headroom())
-        <= heap_size()
+        .saturating_add(heap_headroom());
+    want <= heap_size() || heap_grow(want)
 }
 
 /// Проверка `heap-reclaim-test`: куча занята блоками по 64 и 32 КиБ до отказа,
@@ -553,6 +708,51 @@ pub fn heap_reclaim_for_test() -> bool {
     drain(smalls, small);
     drain(rest, big);
     !got.is_null()
+}
+
+/// Проверка там же: куча растёт до предела, оставляя машине свободную
+/// память, а пустая отдаёт взятое до последнего кадра.
+#[cfg(feature = "heap-reclaim-test")]
+pub fn heap_growth_for_test() -> bool {
+    use alloc::alloc::{alloc, dealloc};
+    let layout = class_layout(CLASSES - 1);
+    let (total, before) = usage();
+    let mut head: *mut u8 = core::ptr::null_mut();
+    while heap_allows(layout.size() as u64) {
+        // SAFETY: раскладка класса не нулевая.
+        let p = unsafe { alloc(layout) };
+        if p.is_null() {
+            break;
+        }
+        // SAFETY: блок только что выделен, места под указатель хватает.
+        unsafe { p.cast::<*mut u8>().write(head) };
+        head = p;
+    }
+    let (grown, left) = (heap_size(), usage().1);
+    while !head.is_null() {
+        // SAFETY: в начале блока — следующий; каждый возвращается один раз.
+        unsafe {
+            let next = head.cast::<*mut u8>().read();
+            dealloc(head, layout);
+            head = next;
+        }
+    }
+    heap_shrink();
+    log!(
+        "test",
+        "heap-reclaim-test: heap {} KiB grew to {} of {} KiB, {} KiB left free; after: heap {} KiB, frames {before} -> {}",
+        heap_base() >> 10,
+        grown >> 10,
+        heap_limit() >> 10,
+        left >> 10,
+        heap_size() >> 10,
+        usage().1
+    );
+    grown > heap_base()
+        && grown <= heap_limit()
+        && left >= total / HEAP_GROW_FLOOR
+        && heap_size() == heap_base()
+        && usage().1 == before
 }
 
 /// Проверка там же: отображение окна, которое вместе с защитной страницей
@@ -1082,20 +1282,24 @@ pub fn init(boot_info: &'static BootInfo) {
         end - start >= heap,
         "largest usable range is smaller than the heap"
     );
+    HEAP_BASE.store(heap, Ordering::Relaxed);
     HEAP_BYTES.store(heap, Ordering::Relaxed);
-    HEAP_START.store(phys_to_virt(start), Ordering::Relaxed);
+    let limit = (total / HEAP_LIMIT_SHARE).max(heap) & !((1 << 20) - 1);
+    HEAP_LIMIT.store(limit, Ordering::Relaxed);
+    crate::metrics::HEAP_SIZE.set(heap);
     frames.ranges[largest].0 = start + heap;
 
     // SAFETY: диапазон свободен по карте памяти, исключён из выделения кадров
     // и доступен через отображение физической памяти.
     unsafe {
         let at = phys_to_virt(start) as *mut u8;
-        ALLOCATOR.heap.with(|h| h.init(at, heap as usize));
+        ALLOCATOR.heap.with(|h| h.add(at, heap as usize));
     }
     log!(
         "mem",
-        "heap {} KiB at phys {start:#x} (memory {} MiB)",
+        "heap {} KiB at phys {start:#x}, grows to {} MiB (memory {} MiB)",
         heap / 1024,
+        limit >> 20,
         total >> 20
     );
 

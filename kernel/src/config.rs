@@ -176,7 +176,7 @@ pub const RATE_TABLE_SIZE: usize = 4096;
 /// Две таблицы занимают около 3% кучи (место ~32 байта); не меньше
 /// `RATE_TABLE_SIZE`, не больше 262144.
 pub fn rate_table_size() -> usize {
-    ((crate::memory::heap_size() / 2048) as usize).clamp(RATE_TABLE_SIZE, 262_144)
+    ((crate::memory::heap_base() / 2048) as usize).clamp(RATE_TABLE_SIZE, 262_144)
 }
 
 /// Минимальная средняя скорость, с которой клиент забирает ответ, байт/с.
@@ -233,7 +233,7 @@ pub fn gateway_conns() -> usize {
         return n;
     }
     let ports = crate::apps::gateway_ports().max(1) as u64;
-    ((crate::memory::heap_size() / 4 / (ports * GATEWAY_CONN_COST)) as usize).clamp(64, 4096)
+    ((crate::memory::heap_base() / 4 / (ports * GATEWAY_CONN_COST)) as usize).clamp(64, 4096)
 }
 /// Куча на принятое соединение входной точки при расчёте пула (замер — ~21 КиБ).
 const GATEWAY_CONN_COST: u64 = 24 * 1024;

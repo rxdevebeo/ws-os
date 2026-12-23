@@ -10,7 +10,8 @@
 #   6. база ядра у каждой загрузки своя (KASLR), адрес сбоя по ней
 #      раскрывается в функцию (tools/kernel-trace.py);
 #   7. куча ядра из обработчика прерывания — предупреждение в отладочной сборке;
-#   8. полная куча возвращает себе свободные блоки из списков классов (memory::reclaim);
+#   8. куча растёт до предела и отдаёт пустые куски (memory::heap_grow), а полная
+#      возвращает себе свободные блоки из списков классов (memory::reclaim);
 #   9. машина без экрана (UEFI): загрузчик пишет журнал в COM1, ядро загружается.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -88,7 +89,9 @@ SMP=2 run guard qemu-exit,guard-test \
     "CPU 0 interrupt stacks moved under guard pages" "2 CPUs: 1 more started" \
     "guard-test: writing below the kernel stack" "EXCEPTION page fault"
 # Полная куча возвращает себе свободные блоки из списков классов размера.
-run heap-reclaim qemu-exit,heap-reclaim-test \
+# 1 ГБ: на 256 МБ начальная куча уже равна пределу.
+MEMORY=1G run heap-reclaim qemu-exit,heap-reclaim-test \
+    "heap-reclaim-test: the heap grew and gave everything back" \
     "heap-reclaim-test: a full heap got a block back from the class lists" \
     "heap-reclaim-test: the window returned every frame"
 # Куча из обработчика прерывания поверх кода ядра — предупреждение в

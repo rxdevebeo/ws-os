@@ -11,7 +11,10 @@
 //! Блок — по адресу `p`, кратному 16; перед ним (`p - 8`) заголовок: размер
 //! до следующего блока и флаги. Пользователю достаётся `размер - 8` байт.
 //! В свободном блоке — `[p]` следующий и `[p + 8]` предыдущий в списке, в
-//! последних восьми байтах — сам `p`. Кучу замыкает занятый блок размера 0.
+//! последних восьми байтах — сам `p`. Память замыкает занятый блок размера 0.
+//!
+//! Кусков памяти бывает несколько ([`Heap::add`]): каждый замкнут сам, блоки
+//! через границу не сливаются, а списки общие.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -111,25 +114,48 @@ impl Heap {
         }
     }
 
-    /// Отдаёт куче память `[start, start + len)`.
-    ///
-    /// # Safety
-    /// Память доступна на запись, больше никем не используется и живёт, пока
-    /// живы выделения. Зовётся один раз.
-    pub unsafe fn init(&mut self, start: *mut u8, len: usize) {
+    /// Первый блок куска `[start, start + len)` и его размер, пока он один.
+    fn whole(start: *mut u8, len: usize) -> Option<(*mut u8, usize)> {
         let from = start as usize;
         let first = (from + HEADER).next_multiple_of(ALIGN);
         let end = (from + len) & !(ALIGN - 1);
-        if end < first + MIN {
+        (end >= first + MIN).then(|| (start.wrapping_add(first - from), end - first))
+    }
+
+    /// Отдаёт куче ещё кусок памяти `[start, start + len)`.
+    ///
+    /// # Safety
+    /// Память доступна на запись, больше никем не используется и живёт, пока
+    /// живы выделения или пока её не вернёт [`Heap::remove_empty`].
+    pub unsafe fn add(&mut self, start: *mut u8, len: usize) {
+        let Some((p, n)) = Self::whole(start, len) else {
             return;
-        }
-        // SAFETY: оба адреса внутри отданной памяти.
+        };
+        // SAFETY: блок и замок за ним — внутри отданной памяти.
         unsafe {
-            let p = start.add(first - from);
-            set_head(start.add(end - from), PREV_FREE);
-            set_head(p, end - first);
+            set_head(p.add(n), PREV_FREE);
+            set_head(p, n);
             self.insert(p);
         }
+    }
+
+    /// Забирает у кучи кусок, если в нём нет ни одного выделения: дальше эта
+    /// память куче не нужна. `false` — кусок занят и остаётся.
+    ///
+    /// # Safety
+    /// Кусок с этими `start` и `len` отдан [`Heap::add`] и ещё не забран.
+    pub unsafe fn remove_empty(&mut self, start: *mut u8, len: usize) -> bool {
+        let Some((p, n)) = Self::whole(start, len) else {
+            return true;
+        };
+        // SAFETY: по контракту `p` — первый блок куска.
+        unsafe {
+            if head(p) & FREE == 0 || size(p) != n {
+                return false;
+            }
+            self.remove(p);
+        }
+        true
     }
 
     /// Блок `p` — в список; его размер в заголовке, соседи уже знают, что он

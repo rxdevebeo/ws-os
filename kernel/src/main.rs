@@ -231,6 +231,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         x86_64::instructions::interrupts::disable();
     }
     #[cfg(feature = "heap-reclaim-test")]
+    if memory::heap_growth_for_test() {
+        log!("test", "heap-reclaim-test: the heap grew and gave everything back");
+    } else {
+        log!("test", "FAIL heap-reclaim-test: the heap did not grow or kept memory");
+    }
+    #[cfg(feature = "heap-reclaim-test")]
     if memory::heap_reclaim_for_test() {
         log!("test", "heap-reclaim-test: a full heap got a block back from the class lists");
     } else {

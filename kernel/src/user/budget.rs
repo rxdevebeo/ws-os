@@ -55,7 +55,7 @@ static BACKGROUND_USED: AtomicU64 = AtomicU64::new(0);
 /// (без запаса ядра) остаётся экземплярам с портом — им нужна куча на
 /// `accept`, иначе 502/503.
 pub fn background_limit() -> u64 {
-    crate::memory::heap_size().saturating_sub(crate::memory::heap_headroom()) / 2
+    crate::memory::heap_base().saturating_sub(crate::memory::heap_headroom()) / 2
 }
 
 impl HeapBudget {
@@ -70,7 +70,7 @@ impl HeapBudget {
             refused: AtomicU64::new(0),
             lacked: AtomicU64::new(0),
             grown: Arc::new(RxAllowance::new(
-                limit.min(crate::memory::heap_size() / 16) as usize,
+                limit.min(crate::memory::heap_limit() / 16) as usize,
             )),
         })
     }

@@ -15,7 +15,10 @@ source tools/qemu-server.sh
 mkdir -p out
 work=$(mktemp -d out/test-memory.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
-export ROOTFS=$rootfs MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$work/data.img
+# Без KVM hog занимает память в разы дольше.
+slow=1
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=6
+export ROOTFS=$rootfs MEMORY=2G CPU=max TIMEOUT=$((300 * slow)) APP_PORT=3000 DATA_DISK=$work/data.img
 app=http://127.0.0.1:$((HOST_PORT + 2))
 
 check() { # имя, манифест, метрика отказа
@@ -24,12 +27,12 @@ check() { # имя, манифест, метрика отказа
     truncate -s 160M "$DATA_DISK"
     export MANIFEST=$2
     start_server "$1"
-    for ((i = 0; i < 120; i++)); do
+    for ((i = 0; i < 120 * slow; i++)); do
         [[ $(curl --silent --max-time 10 "$app/init") == ok* ]] && break
         sleep 1
     done
-    ((i < 120)) || fail "$1: app не запустилась"
-    for ((i = 0; i < 120; i++)); do
+    ((i < 120 * slow)) || fail "$1: app не запустилась"
+    for ((i = 0; i < 120 * slow; i++)); do
         [[ $(metric "$3") -gt 0 ]] && break
         n=$((n + 1))
         out=$(curl --silent --max-time 20 "$app/insert?k=$n") && [[ $out == ok ]] || fail "$1: транзакция $n: $out"

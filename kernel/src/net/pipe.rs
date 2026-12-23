@@ -148,11 +148,9 @@ impl Inner {
         let Some(more) = want.checked_sub(self.cap[side]).filter(|&n| n > 0) else {
             return;
         };
-        let limit = (crate::memory::heap_size() / 16) as usize;
-        let taken = GROWN.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n + more <= limit).then_some(n + more)
-        });
-        if taken.is_err() {
+        let out = GROWN.fetch_add(more, Ordering::Relaxed);
+        if !crate::memory::heap_share_allows(out, more, 16) {
+            GROWN.fetch_sub(more, Ordering::Relaxed);
             // Другие каналы закроются — попробовать снова при следующей записи.
             self.grow[side] = want;
             return;

@@ -1174,9 +1174,13 @@ pub fn check_memory(m: &Manifest) {
         return;
     }
     let plan = m.memory_plan(POOL_MIB.load(Ordering::Relaxed));
+    // Обещанная доля — без того, что ещё может занять куча ядра.
+    let grown = (crate::memory::heap_limit() - crate::memory::heap_base()) >> 20;
+    let mut sure = plan.clone();
+    sure.pool_mib = sure.pool_mib.saturating_sub(grown);
     DEFAULT_MEMORY_MIB.store(plan.default_mib, Ordering::Relaxed);
     for (cell, generations) in FAIR_PAGES.iter().zip(1..) {
-        let pages = plan.fair_mib(generations).map_or(u64::MAX, |mib| mib * 256);
+        let pages = sure.fair_mib(generations).map_or(u64::MAX, |mib| mib * 256);
         cell.store(pages, Ordering::Relaxed);
     }
     let processes = m.programs.iter().map(|p| &p.process);
@@ -1193,19 +1197,23 @@ pub fn check_memory(m: &Manifest) {
             names.join(", ")
         );
     }
-    if let Some(fair) = plan.fair_mib(1) {
+    // Предупреждать — только о пределах из манифеста: умолчания владелец не
+    // задавал, а рост кучи их сумму превышает всегда.
+    if let (Some(_), Some(fair)) = (plan.fair_mib(1), sure.fair_mib(1)) {
         log!(
             "apps",
             "WARNING: memory limits of all processes are {} MiB, memory for them {} MiB: when memory runs out, a process keeps {fair} MiB of its limit",
             plan.claims_mib(),
-            plan.pool_mib
+            sure.pool_mib
         );
     }
     // Куча ядра (FAILURES П9): бюджеты `kernel_heap_kib` всех экземпляров и
     // заданий против кучи без запаса ядра. Сумма больше — одна программа
     // может забрать кучу, на которой экземпляры с портом принимают
     // соединения (`accept` → 502/503).
-    let heap_kib = crate::memory::heap_size().saturating_sub(crate::memory::heap_headroom()) >> 10;
+    // Куча при старте, а не сейчас: рост не обещан — память могли занять
+    // программы, — а доли не должны зависеть от минуты перезагрузки манифеста.
+    let heap_kib = crate::memory::heap_base().saturating_sub(crate::memory::heap_headroom()) >> 10;
     let (shared, front) = m.heap_shares(heap_kib);
     DEFAULT_HEAP_KIB.store(shared, Ordering::Relaxed);
     DEFAULT_TLS_HEAP_KIB.store(front, Ordering::Relaxed);

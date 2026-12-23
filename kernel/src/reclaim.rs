@@ -18,6 +18,7 @@ pub fn caches() -> u64 {
     if crate::memory::is_tight() {
         crate::cache::release();
     }
+    crate::memory::heap_shrink();
     let freed = crate::memory::usage().1.saturating_sub(before);
     if freed > 0 {
         metrics::CACHE_RECLAIMS.inc();
