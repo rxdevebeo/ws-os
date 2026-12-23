@@ -15,7 +15,6 @@ use bootloader_api::BootInfo;
 use bootloader_api::info::MemoryRegionKind;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use linked_list_allocator::LockedHeap;
 use wsos_vmarea::buddy::{self, Buddy};
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
@@ -48,22 +47,75 @@ const MAX_RANGES: usize = 64;
 
 #[global_allocator]
 static ALLOCATOR: CountingHeap = CountingHeap {
-    heap: LockedHeap::empty(),
+    heap: SharedHeap::new(),
     classes: [const { ClassList::new() }; CLASSES],
 };
+
+/// Сама куча: [`wsos_heap::Heap`] под блокировкой. Прерываний она не
+/// запрещает, как и [`ClassList`].
+struct SharedHeap {
+    locked: AtomicBool,
+    heap: core::cell::UnsafeCell<wsos_heap::Heap>,
+}
+
+// SAFETY: куча — за `locked`.
+unsafe impl Sync for SharedHeap {}
+
+impl SharedHeap {
+    const fn new() -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            heap: core::cell::UnsafeCell::new(wsos_heap::Heap::new()),
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut wsos_heap::Heap) -> R) -> R {
+        lock(&self.locked);
+        // SAFETY: под `locked`.
+        let r = f(unsafe { &mut *self.heap.get() });
+        self.locked.store(false, Ordering::Release);
+        r
+    }
+
+    fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.with(|h| h.alloc(layout))
+    }
+
+    /// # Safety
+    /// `p` выдан [`SharedHeap::alloc`] и ещё не возвращён.
+    unsafe fn dealloc(&self, p: *mut u8) {
+        // SAFETY: контракт вызывающего.
+        self.with(|h| unsafe { h.dealloc(p) });
+    }
+}
+
+/// Ждёт и занимает `locked`; ожидание попадает в счёт кучи.
+fn lock(locked: &AtomicBool) {
+    let take = || {
+        locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    };
+    if !take() {
+        let timer = Timer::start(Op::HeapWait);
+        while !take() {
+            core::hint::spin_loop();
+        }
+        timer.stop();
+    }
+}
 
 /// Куча с учётом занятого объёма: счётчики `heap_used` и `heap_peak` показывают,
 /// возвращается ли память после соединений (этап 6).
 ///
-/// Перед кучей (первый подходящий в списке дыр — поиск по всему списку) —
+/// Перед кучей (`wsos_heap`: постоянное время, одна блокировка на все ядра) —
 /// списки свободных блоков по классам размера, степени двойки от 16 байт до
 /// 64 КиБ: короткоживущие объекты сети и системных вызовов (заголовки,
-/// буферы, `Vec`) берутся и возвращаются без поиска (куча занимала 9% CPU 0
-/// под нагрузкой). Класс держит свободных блоков не больше
+/// буферы, `Vec`) берутся и возвращаются без общей блокировки. Класс держит свободных блоков не больше
 /// [`class_cache_limit`] байт, лишнее возвращается в кучу; эти байты входят
 /// в занятое для [`heap_allows`] (`heap_cached`).
 struct CountingHeap {
-    heap: LockedHeap,
+    heap: SharedHeap,
     classes: [ClassList; CLASSES],
 }
 
@@ -96,18 +148,7 @@ impl ClassList {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut *mut u8, &mut usize) -> R) -> R {
-        let take = || {
-            self.locked
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-        };
-        if !take() {
-            let timer = Timer::start(Op::HeapWait);
-            while !take() {
-                core::hint::spin_loop();
-            }
-            timer.stop();
-        }
+        lock(&self.locked);
         // SAFETY: под `locked`.
         let r = unsafe { f(&mut *self.head.get(), &mut *self.bytes.get()) };
         self.locked.store(false, Ordering::Release);
@@ -127,11 +168,10 @@ fn size_class(layout: Layout) -> Option<usize> {
 /// Сколько кучи на самом деле занимает выделение (FAILURES Я4): блок класса —
 /// весь класс (степень двойки), а не запрошенный размер; учёт по запрошенному
 /// занижал занятое, и запас ядра кончался раньше, чем видел `heap_allows`.
+/// Заголовок блока кучи — тоже занятое.
 fn accounted(layout: Layout) -> u64 {
-    match size_class(layout) {
-        Some(c) => class_layout(c).size() as u64,
-        None => layout.size() as u64,
-    }
+    let size = size_class(layout).map_or(layout.size(), |c| class_layout(c).size());
+    wsos_heap::cost(size) as u64
 }
 
 fn class_layout(class: usize) -> Layout {
@@ -145,15 +185,14 @@ fn class_cache_limit() -> usize {
     ((heap_size() / 256) as usize).clamp(64 * 1024, 1024 * 1024)
 }
 
-/// Сколько блоков [`CountingHeap::reclaim`] вернёт за раз: возврат в кучу ищет
-/// место в списке дыр, и десятки тысяч мелких блоков держали бы лок секундами.
-/// Классы от 512 байт помещаются целиком при любом [`class_cache_limit`].
+/// Сколько блоков [`CountingHeap::reclaim`] вернёт за раз. Классы от 512 байт
+/// помещаются целиком при любом [`class_cache_limit`].
 const RECLAIM_BLOCKS: usize = 4096;
 
 impl CountingHeap {
     /// Свободный блок класса `c` из списка.
     fn pop(&self, c: usize) -> Option<*mut u8> {
-        let size = class_layout(c).size();
+        let size = accounted(class_layout(c)) as usize;
         let p = self.classes[c].with(|head, bytes| {
             let p = *head;
             if !p.is_null() {
@@ -182,14 +221,13 @@ impl CountingHeap {
                 && let Some(p) = self.pop(c)
             {
                 // SAFETY: блок выделен с раскладкой класса и снят со списка.
-                unsafe { self.heap.dealloc(p, class_layout(c)) };
+                unsafe { self.heap.dealloc(p) };
                 left -= 1;
             }
             if left == before {
                 continue;
             }
-            // SAFETY: раскладка — от вызывающего `alloc`, не нулевая.
-            let p = unsafe { self.heap.alloc(layout) };
+            let p = self.heap.alloc(layout);
             if !p.is_null() {
                 crate::metrics::HEAP_RECLAIMS.inc();
                 return p;
@@ -291,10 +329,8 @@ unsafe impl GlobalAlloc for CountingHeap {
         let class = size_class(layout);
         let ptr = class.and_then(|c| self.pop(c)).unwrap_or_else(|| {
             let layout = class.map_or(layout, class_layout);
-            // SAFETY: раскладка класса не нулевая; без класса — контракт
-            // GlobalAlloc передаётся вызывающим.
             let slow = Timer::start(Op::HeapSlow);
-            let p = unsafe { self.heap.alloc(layout) };
+            let p = self.heap.alloc(layout);
             slow.stop();
             if p.is_null() { self.reclaim(layout) } else { p }
         });
@@ -316,7 +352,7 @@ unsafe impl GlobalAlloc for CountingHeap {
         crate::metrics::HEAP_USED.sub(accounted(layout));
         match size_class(layout) {
             Some(c) => {
-                let size = class_layout(c).size();
+                let size = accounted(layout) as usize;
                 let limit = class_cache_limit();
                 let kept = self.classes[c].with(|head, bytes| {
                     if *bytes + size > limit {
@@ -332,11 +368,11 @@ unsafe impl GlobalAlloc for CountingHeap {
                     crate::metrics::HEAP_CACHED.add(size as u64);
                 } else {
                     // SAFETY: блок выделен с раскладкой класса.
-                    unsafe { self.heap.dealloc(ptr, class_layout(c)) };
+                    unsafe { self.heap.dealloc(ptr) };
                 }
             }
             // SAFETY: см. alloc.
-            None => unsafe { self.heap.dealloc(ptr, layout) },
+            None => unsafe { self.heap.dealloc(ptr) },
         }
         timer.stop();
     }
@@ -423,6 +459,10 @@ pub fn heap_allows(bytes: u64) -> bool {
     } else {
         bytes
     };
+    let bytes = usize::try_from(bytes)
+        .ok()
+        .filter(|&b| b <= 1 << 40)
+        .map_or(u64::MAX, |b| wsos_heap::cost(b) as u64);
     crate::metrics::HEAP_USED
         .get()
         .saturating_add(crate::metrics::HEAP_CACHED.get())
@@ -1020,11 +1060,9 @@ pub fn init(boot_info: &'static BootInfo) {
     // SAFETY: диапазон свободен по карте памяти, исключён из выделения кадров
     // и доступен через отображение физической памяти.
     unsafe {
-        ALLOCATOR
-            .heap
-            .lock()
-            .init(phys_to_virt(start) as *mut u8, heap as usize)
-    };
+        let at = phys_to_virt(start) as *mut u8;
+        ALLOCATOR.heap.with(|h| h.init(at, heap as usize));
+    }
     log!(
         "mem",
         "heap {} KiB at phys {start:#x} (memory {} MiB)",

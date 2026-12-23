@@ -1,0 +1,8 @@
+[package]
+name = "wsos-heap"
+description = "Куча ядра WS-OS: выделение и возврат за постоянное время (TLSF). Собирается и для ядра, и на хосте"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
