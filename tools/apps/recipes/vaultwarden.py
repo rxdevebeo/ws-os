@@ -7,6 +7,7 @@ class Recipe(App):
     versions = ("1.37.5", "1.38.0")
     services = ("pg",)
     health = "/alive"
+    synced = False  # SQLite: PRAGMA synchronous = NORMAL
 
     def build(self, b):
         b.image(f"vaultwarden/server:{b.v}-alpine", ("/vaultwarden", "vaultwarden"), ("/web-vault/.", "web/"))
@@ -30,6 +31,7 @@ class Recipe(App):
         login = {"grant_type": "password", "username": "root@apps.test", "password": h, "scope": "api offline_access", "client_id": "web", "device_type": "9",
                  "device_identifier": "5a1f1f6e-0c1b-4f0c-9d6e-000000000001", "device_name": "stand"}
         s.http.headers["Authorization"] = "Bearer " + s.http("POST", "/identity/connect/token", form=login).json["access_token"]
+        s.memo["user"] = s.http("GET", "/api/accounts/profile").json["id"]
 
     def main(self, s):
         self.write(s, "hello")
@@ -37,7 +39,7 @@ class Recipe(App):
         s.http("GET", "/").find("(<html|<!doctype html|<!DOCTYPE html)")
 
     def write(self, s, mark):
-        s.http("POST", "/api/ciphers", {"type": 2, "name": mark, "notes": None, "secureNote": {"type": 0}, "favorite": False, "folderId": None, "organizationId": None}, timeout=15)
+        s.http("POST", "/api/ciphers", {"type": 2, "encryptedFor": s.memo["user"], "name": mark, "notes": None, "secureNote": {"type": 0}, "favorite": False, "folderId": None, "organizationId": None}, timeout=15)
 
     def has(self, s, mark):
         return any(c["name"] == mark for c in s.http("GET", "/api/ciphers").json["data"])

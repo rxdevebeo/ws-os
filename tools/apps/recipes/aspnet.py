@@ -71,6 +71,7 @@ class Recipe(App):
     versions = ("1", "2")
     services = ("pg",)
     health = "/healthz"
+    synced = "last"  # база создана без EF: журнал DELETE
 
     def build(self, b):
         for kind in "sqlite", "pg":

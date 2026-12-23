@@ -23,11 +23,13 @@ class Recipe(App):
 
     def programs(self, v):
         env = {"LEMMY_DATABASE_URL": f"postgresql://lemmy:{self.pw}@{self.target.host}:5432/lemmy", "LEMMY_CONFIG_LOCATION": "/data/lemmy.hjson", "LD_LIBRARY_PATH": "/app/lemmy/lib", "RUST_LOG": "warn"}
-        return {"": dict(profile="cgo", command=["/app/lemmy/lemmy_server"], env=env, memory_mib=384),
+        return {"": dict(profile="cgo", command=["/app/lemmy/lemmy_server"], env=env, memory_mib=384, seal_keep=["listen"]),
                 "config": dict(job=True, profile="python", command=["/usr/local/bin/python3.14", "/app/lemmy/config.py"], env=env | {"LEMMY_PORT": "{PORT}", "ADMIN_PASSWORD": self.pw})}
 
     def setup(self, s):
         s.http.headers["Authorization"] = "Bearer " + s.http("POST", "/api/v3/user/login", {"username_or_email": "root1", "password": s.pw}).json["jwt"]
+        # По умолчанию — шесть публикаций за десять минут с одного адреса.
+        s.http("PUT", "/api/v3/site", {f"rate_limit_{k}": 9999 for k in ("message", "post", "comment", "search")} | {f"rate_limit_{k}_per_second": 1 for k in ("message", "post", "comment", "search")})
         if "place" not in s.memo:
             s.http("POST", "/api/v3/community", {"name": "stand", "title": "Stand"}, ok=None)
             s.memo["place"] = s.http("GET", "/api/v3/community?name=stand").json["community_view"]["community"]["id"]

@@ -116,7 +116,7 @@ class Build:
 
 def stamp_of(app):
     """Отпечаток сборки: правка сценария пересборки не требует."""
-    skip = {"names", "memory", "setup", "main", "write", "has", "programs", "env", "form", "token", "rpc", "login", "hash"}
+    skip = {"names", "memory", "alone", "setup", "main", "write", "has", "programs", "env", "form", "token", "rpc", "login", "hash"}
     parts = []
     for c in type(app).__mro__:
         for k, x in sorted(vars(c).items()):
@@ -232,6 +232,7 @@ class App:
     services = ()
     variants = ("l", "p")
     public = False  # есть ли вариант T; без него сервис и на шаге public идёт частной сетью
+    alone = False   # базу открывает только один процесс: при живой замене прежний останавливается первым
     dns = False     # сервису нужны имена и без варианта T
     # Подтверждает запись после fsync. False — сброс питания отнимает последние
     # секунды, "last" — одну последнюю запись: SQLite с журналом DELETE не
@@ -414,7 +415,8 @@ def deploy(group, args):
         shared_mariadb(release, apps)
     shutil.copy(REPO / "userland/js/apps-stand.js", release)
     services(group, apps)
-    return ship(group, release, manifest(group, apps, args.public, args.old), group, ["--live"] if args.live else [])
+    flags = ["--live", *["--exclusive"] * any(load(name).alone for name in apps)] if args.live else []
+    return ship(group, release, manifest(group, apps, args.public, args.old), group, flags)
 
 
 def ship(group, release, text, name, flags):
