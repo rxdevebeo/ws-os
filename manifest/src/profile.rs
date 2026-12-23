@@ -1944,6 +1944,8 @@ pub const RUBY: &[&str] = &[
     "chdir",
     "clock_gettime",
     "clone",
+    // Потоки у Ruby под glibc (сборки чужих образов).
+    "clone3",
     "close",
     "connect",
     "epoll_create1",
