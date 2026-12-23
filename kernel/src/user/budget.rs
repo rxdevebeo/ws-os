@@ -49,6 +49,9 @@ pub struct HeapBudget {
     /// Каналы туннелей ([`Charge::mark_tunnel`]) и добавки к ним
     /// ([`HeapBudget::charge_tunnel`]), байт.
     tunnels: AtomicU64,
+    /// То же для буферов отправки, выросших из начального (`net/txbuf.rs`):
+    /// соединение записано с начальным, большее берут только отвечающие.
+    grown_tx: Arc<RxAllowance>,
 }
 
 /// Куча, записанная на процессы без порта, байт.
@@ -65,6 +68,7 @@ impl HeapBudget {
     /// Учёт с пределом `limit` байт (из манифеста; не выше [`PROC_HEAP_MOST`]).
     pub fn new(limit: u64, background: bool) -> Arc<Self> {
         let limit = limit.min(PROC_HEAP_MOST);
+        let most = limit.min(crate::memory::heap_limit() / 16) as usize;
         Arc::new(Self {
             used: AtomicU64::new(0),
             peak: AtomicU64::new(0),
@@ -72,9 +76,8 @@ impl HeapBudget {
             background,
             refused: AtomicU64::new(0),
             lacked: AtomicU64::new(0),
-            grown: Arc::new(RxAllowance::new(
-                limit.min(crate::memory::heap_limit() / 16) as usize,
-            )),
+            grown: Arc::new(RxAllowance::new(most)),
+            grown_tx: Arc::new(RxAllowance::new(most)),
             tunnels: AtomicU64::new(0),
         })
     }
@@ -82,6 +85,11 @@ impl HeapBudget {
     /// Предел больших буферов приёма на все соединения процесса.
     pub fn grown(&self) -> Arc<RxAllowance> {
         self.grown.clone()
+    }
+
+    /// Предел выросших буферов отправки на все соединения процесса.
+    pub fn grown_tx(&self) -> Arc<RxAllowance> {
+        self.grown_tx.clone()
     }
 
     /// `connect` не получил буферов: программа видит `ENOBUFS`, неотличимый
@@ -411,7 +419,7 @@ mod tests {
     fn connections_leave_room_for_threads() {
         let _guard = setup();
         crate::memory::set_heap(1 << 30, 0, true);
-        let (conn, thread) = (96 * 1024, 32 * 1024);
+        let (conn, thread) = (crate::user::socket::PIPE_HEAP, 32 * 1024);
         for kib in [2048, 8192] {
             let b = HeapBudget::new(kib * 1024, true);
             let mut held = Vec::new();

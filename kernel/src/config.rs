@@ -303,6 +303,13 @@ pub const TX_LAZY: bool = match option_env!("WSOS_NET_TX_LAZY") {
     Some(s) => crate::smp::parse_u64(s) != 0,
     None => true,
 };
+/// Буферу отправки сокета программы можно вырасти из начального
+/// (`net/txbuf.rs`); `WSOS_TX_FULL=0` при сборке — всегда отказ: проверка пути,
+/// на котором общий предел исчерпан.
+pub const TX_FULL: bool = match option_env!("WSOS_TX_FULL") {
+    Some(s) => crate::smp::parse_u64(s) != 0,
+    None => true,
+};
 /// Ответ программы, ещё не взятый входной точкой.
 pub const GATEWAY_UP_RX_BUFFER: usize = 32 * 1024;
 /// До скольких байт он растёт, когда программа пишет больше (`net/pipe.rs`).

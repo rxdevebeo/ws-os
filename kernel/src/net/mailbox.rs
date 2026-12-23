@@ -141,7 +141,7 @@ impl Mail {
 
     fn measure(&mut self, s: &Socket<'_>) {
         self.room = if s.may_send() {
-            s.send_capacity() - s.send_queue()
+            s.send_certain()
         } else {
             0
         };

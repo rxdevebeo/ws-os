@@ -18,7 +18,7 @@ use crate::metrics;
 use crate::sync::IrqMutex;
 use crate::user::{
     budget::{Charge, HeapBudget},
-    socket::CONN_HEAP,
+    socket::PIPE_HEAP,
 };
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -147,7 +147,7 @@ struct Inner {
 }
 
 /// Ёмкость канала туннеля: к программе и от неё. Туннель чаще молчит, а
-/// обычное соединение записано на программу целиком ([`CONN_HEAP`]).
+/// обычное соединение записано на программу целиком ([`PIPE_HEAP`]).
 const TUNNEL_CAP: [usize; 2] = [8 * 1024, 16 * 1024];
 /// Куча программы на молчащий туннель.
 pub const TUNNEL_HEAP: u64 = (TUNNEL_CAP[0] + TUNNEL_CAP[1]) as u64;
@@ -858,9 +858,9 @@ pub fn has_room(port: u16, generation: u32) -> bool {
     else {
         return true;
     };
-    let reserve = (8 * CONN_HEAP).min(x.budget.limit() / 4);
+    let reserve = (8 * PIPE_HEAP).min(x.budget.limit() / 4);
     x.budget
-        .fits_conn((x.queue.len() as u64 + 1) * CONN_HEAP + reserve)
+        .fits_conn((x.queue.len() as u64 + 1) * PIPE_HEAP + reserve)
 }
 
 /// Предел кучи ядра у экземпляра на `port`; `None` — его никто не слушает.

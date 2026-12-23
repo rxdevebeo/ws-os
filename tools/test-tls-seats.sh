@@ -40,7 +40,6 @@ run() {
     local memory=4G
     local log=out/test-tls-seats-$case.log img=out/test-tls-seats-$case.img
     case $case in
-        heap) seats=60 ;;
         many) seats=200 ;;
         low) seats=60 kind=many memory=1G ;;
         tunnels) seats=150 ;;

@@ -80,10 +80,23 @@ const ECONNRESET: i64 = 104;
 const MAX_BACKLOG: usize = 32;
 /// Сокетов TCP у слушающего порта экземпляра (входная точка — через `net::pipe`).
 const INSTANCE_TCP_POOL: usize = 4;
-const RX_BUFFER: usize = 32 * 1024;
+/// Буфер приёма принятого соединения: запись TLS помещается, а загрузке он
+/// вырастет (`config::RX_GROW`).
+const RX_BUFFER: usize = 16 * 1024;
+/// Буфер приёма исходящего. Не меньше: выросших у программы на все соединения
+/// с базой не хватит (`HeapBudget::grown`).
+const OUT_RX_BUFFER: usize = 32 * 1024;
+/// Буфер отправки: с какой ёмкости начинает и до какой вырастает, когда запись
+/// не поместилась. Нет данных — нет и буфера (`net/txbuf.rs`).
+const TX_START: usize = 16 * 1024;
 const TX_BUFFER: usize = 64 * 1024;
-/// Куча на одно принятое соединение.
-pub const CONN_HEAP: u64 = (RX_BUFFER + TX_BUFFER) as u64;
+/// Куча на одно принятое соединение TCP; выросшее сверх неё — в своих пределах
+/// ([`HeapBudget::grown_tx`], `net/txbuf.rs`).
+pub const CONN_HEAP: u64 = (RX_BUFFER + TX_START) as u64;
+/// На исходящее.
+const OUT_HEAP: u64 = (OUT_RX_BUFFER + TX_START) as u64;
+/// На соединение входной точки с программой (`net::pipe`).
+pub const PIPE_HEAP: u64 = 96 * 1024;
 /// Буферы UDP: датаграмм в очереди и байт на все.
 const UDP_PACKETS: usize = 32;
 const UDP_BUFFER: usize = 64 * 1024;
@@ -120,6 +133,12 @@ pub type Addr = (IpAddr, u16);
 
 /// Адрес, которого у сокета ещё нет: 0.0.0.0 у `AF_INET`, `::` у `AF_INET6`.
 const UNSPECIFIED: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+/// Куча на соединение, которое примет слушающий сокет: у порта экземпляра это
+/// почти всегда канал от входной точки.
+fn accepted_heap(instance: bool) -> u64 {
+    if instance { PIPE_HEAP } else { CONN_HEAP }
+}
 
 pub enum State {
     Fresh,
@@ -866,7 +885,7 @@ impl Socket {
         };
         // При отказе порт остаётся за сокетом (`Bound`): снять резерв раньше —
         // и другой процесс займёт порт между отказом и повтором `listen`.
-        let Some(heap) = budget.charge((count * (RX_BUFFER + TX_BUFFER)) as u64) else {
+        let Some(heap) = budget.charge(count as u64 * CONN_HEAP) else {
             return -ENOBUFS;
         };
         if let State::Bound { port, generation } = *state {
@@ -892,7 +911,8 @@ impl Socket {
                 config::APP_PER_IP_MAX_CONNECTIONS
             };
             let stack = self.stack();
-            tcp::init_program_pool(count, port, RX_BUFFER, TX_BUFFER, per_ip, listen, stack);
+            let start = (TX_START, budget.grown_tx());
+            tcp::init_program_pool(count, port, RX_BUFFER, TX_BUFFER, per_ip, listen, stack, start);
         }
         neighbours::listen(port, count, tls, crate::apps::local_clients(policy, port));
         // `listen` и `close` в цикле — из запаса строк программы, обе сразу.
@@ -939,10 +959,10 @@ impl Socket {
         };
         // Закрытые сокеты ещё до CLOSE_TIMEOUT_US держат буферы в наборе
         // smoltcp, поэтому предел — свободная куча, а не число дескрипторов.
-        let Some(heap) = budget.charge_conn(CONN_HEAP) else {
+        let Some(heap) = budget.charge_conn(OUT_HEAP) else {
             return -ENOBUFS;
         };
-        let (Some(rx), Some(tx)) = (buffer(RX_BUFFER), buffer(TX_BUFFER)) else {
+        let Some(rx) = buffer(OUT_RX_BUFFER) else {
             return -ENOBUFS;
         };
         let port = match local_port {
@@ -953,8 +973,9 @@ impl Socket {
             },
         };
         let rx = stcp::SocketBuffer::new(rx);
-        let tx = stcp::SocketBuffer::new(tx);
-        let mut socket = stcp::Socket::new(rx, tx);
+        let mut socket = stcp::Socket::new(rx, stcp::SocketBuffer::new(Vec::new()));
+        socket.set_tx_lazy(TX_BUFFER);
+        socket.set_tx_start(TX_START, budget.grown_tx());
         socket.set_nagle_enabled(!self.nodelay.load(Ordering::Relaxed));
         let dest = destination(to.0);
         // К своей же машине — без отложенного ACK: на петле он ничего не
@@ -965,7 +986,7 @@ impl Socket {
         if remote {
             self.remote.store(true, Ordering::Relaxed);
             // Одно окно за круг до базы: с 32 КиБ и 20 мс — 1,6 МБ/с.
-            if config::OUT_RX_GROW > RX_BUFFER {
+            if config::OUT_RX_GROW > OUT_RX_BUFFER {
                 socket.set_rx_allowance(budget.grown());
                 socket.set_rx_grow(config::OUT_RX_GROW);
                 socket.set_rx_wide(config::OUT_RX_WIDE);
@@ -1111,23 +1132,24 @@ impl Socket {
     /// и делал на `ENOBUFS` — 2 млн вызовов в секунду). Соединения ждут в
     /// очереди; когда пул заполнен, новые получают отказ.
     pub fn accept(&self, budget: &Arc<HeapBudget>, net: &Arc<NetBudget>) -> Result<Socket, i64> {
-        let (port, generation, boxes) = match *self.state.lock() {
+        let (port, generation, boxes, conn) = match *self.state.lock() {
             State::Listening {
                 port,
                 generation,
+                instance,
                 boxes,
                 ..
-            } => (port, generation, boxes),
+            } => (port, generation, boxes, accepted_heap(instance)),
             State::Udp { .. } => return Err(-EOPNOTSUPP),
             _ => return Err(-EINVAL),
         };
         let local = pipe::has_queued(port, generation);
-        let room = self.room();
-        if !(local || tcp::has_ready(port, room)) || !self.can_accept() {
+        let room = self.room(conn);
+        if !(local || tcp::has_ready(port, room)) || !self.can_accept(conn) {
             self.proxy.0.bump();
             return Err(-EAGAIN);
         }
-        let heap = budget.charge_conn(CONN_HEAP).ok_or(-EAGAIN)?;
+        let heap = budget.charge_conn(conn).ok_or(-EAGAIN)?;
         if local && let Some(end) = pipe::accept(port, generation) {
             // Запись о куче — у канала: у туннеля она меньше ([`pipe::End::settle`]).
             end.keep(heap);
@@ -1155,21 +1177,17 @@ impl Socket {
 
     /// Хватит ли кучи принять соединение: буферы соединения на процесс и
     /// замена в пуле (запас ядра). Без записи о пуле (сокет не слушающий) — да.
-    fn can_accept(&self) -> bool {
-        match &*self.heap.lock() {
-            Some(charge) => {
-                charge.budget().fits_conn(CONN_HEAP) && crate::memory::heap_allows(2 * CONN_HEAP)
-            }
-            None => crate::memory::heap_allows(2 * CONN_HEAP),
-        }
+    fn can_accept(&self, conn: u64) -> bool {
+        let own = self.heap.lock().as_ref().is_none_or(|c| c.budget().fits_conn(conn));
+        own && crate::memory::heap_allows(2 * conn)
     }
 
-    /// На сколько ещё соединений у слушающей программы есть куча.
-    fn room(&self) -> usize {
+    /// На сколько ещё соединений по `conn` байт у слушающей программы есть куча.
+    fn room(&self, conn: u64) -> usize {
         // Без записи о пуле предел один — куча ядра ([`Self::can_accept`]).
         const MANY: usize = 1 << 20;
         let heap = self.heap.lock();
-        heap.as_ref().map_or(MANY, |c| c.budget().conns_left(CONN_HEAP))
+        heap.as_ref().map_or(MANY, |c| c.budget().conns_left(conn))
     }
 
     /// Имя программы этой машины, которая начала принятое соединение с
@@ -1482,7 +1500,7 @@ impl Socket {
         let meter = self.meter.lock().clone();
         let sent = self.metered(meter, data.len(), true, |_| {
             let handle = self.handle().ok_or(-ENOTCONN)?;
-            if tcp::with_socket(handle, |s| s.send_capacity() - s.send_queue()) < data.len() {
+            if tcp::with_socket(handle, |s| s.reserve_tx(data.len())) < data.len() {
                 return Err(-EAGAIN);
             }
             self.send_stream(data)
@@ -1946,10 +1964,14 @@ impl Socket {
         }
         let r = match *self.state.lock() {
             State::Listening {
-                port, generation, ..
+                port,
+                generation,
+                instance,
+                ..
             } => {
-                if (pipe::has_queued(port, generation) || tcp::has_ready(port, self.room()))
-                    && self.can_accept()
+                let conn = accepted_heap(instance);
+                if (pipe::has_queued(port, generation) || tcp::has_ready(port, self.room(conn)))
+                    && self.can_accept(conn)
                 {
                     EPOLLIN
                 } else {
@@ -2113,14 +2135,18 @@ impl Socket {
         let proxy = Waker::from(self.proxy.clone());
         match *self.state.lock() {
             State::Listening {
-                port, generation, ..
+                port,
+                generation,
+                instance,
+                ..
             } => {
+                let conn = accepted_heap(instance);
                 tcp::register_acceptor(port, &proxy);
                 pipe::register_acceptor(port, generation, &proxy);
                 let piped = pipe::has_queued(port, generation);
                 // Соединение ждёт кучи — или места, обещанного не ему.
                 if (piped || tcp::has_queued(port))
-                    && !(self.can_accept() && (piped || tcp::has_ready(port, self.room())))
+                    && !(self.can_accept(conn) && (piped || tcp::has_ready(port, self.room(conn))))
                 {
                     super::budget::RELEASED.register(&proxy);
                 }
@@ -2242,7 +2268,7 @@ const CLOSING: u64 = 8;
 
 /// На сколько сокетов ему хватает этой кучи сверх очереди порта
 /// (`TLS_SOCKETS`). У клиента их два: соединение с ним и канал к входной
-/// точке дешевле; считается среднее. Закрытое соединение с клиентом держит
+/// точке; считается среднее. Закрытое соединение с клиентом держит
 /// буферы целиком, пока тот не подтвердит конец, — на [`CLOSING`] таких куча
 /// оставлена.
 pub fn terminator_sockets(heap: u64) -> u64 {
@@ -2729,7 +2755,7 @@ pub fn connect(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
                 }
                 let r = s.connect((ip, port), &t.proc.heap, &t.proc.net);
                 if r == -ENOBUFS {
-                    t.proc.heap.connect_refused(&t.proc.policy.name, CONN_HEAP);
+                    t.proc.heap.connect_refused(&t.proc.policy.name, OUT_HEAP);
                 }
                 // Терминатор TLS к входной точке этой машины: только таким
                 // соединениям она верит строку PROXY (аудит, находка 3).
@@ -3341,7 +3367,7 @@ pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp:
         }
         (SOL_SOCKET, SO_ERROR) => (-s.take_error()) as u32,
         (SOL_SOCKET, SO_SNDBUF) => TX_BUFFER as u32,
-        (SOL_SOCKET, SO_RCVBUF) => RX_BUFFER as u32,
+        (SOL_SOCKET, SO_RCVBUF) => OUT_RX_BUFFER as u32,
         (IPPROTO_TCP, TCP_NODELAY) => u32::from(s.nodelay.load(Ordering::Relaxed)),
         (IPPROTO_IPV6, IPV6_V6ONLY) => u32::from(s.v6only.load(Ordering::Relaxed)),
         (SOL_SOCKET, SO_KEEPALIVE) => u32::from(s.keepalive_settings().0.is_some()),

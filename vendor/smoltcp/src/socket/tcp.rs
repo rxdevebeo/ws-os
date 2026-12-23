@@ -750,6 +750,10 @@ pub struct TxBufferHooks {
     pub free_rx: fn(alloc::vec::Vec<u8>, bool),
     /// Большой буфер отправки ([`Socket::set_tx_grow`]) и его возврат.
     pub alloc_large: fn(usize) -> Option<alloc::vec::Vec<u8>>,
+    /// Обычный буфер отправки вместо начального ([`Socket::set_tx_start`]) и
+    /// его возврат.
+    pub alloc_full: fn(usize) -> Option<alloc::vec::Vec<u8>>,
+    pub free_full: fn(alloc::vec::Vec<u8>),
     pub free_large: fn(alloc::vec::Vec<u8>),
 }
 
@@ -831,6 +835,17 @@ pub struct Socket<'a> {
     tx_buffer: SocketBuffer<'a>,
     /// WSOS: ёмкость буфера отправки по требованию (0 — буфер постоянный).
     tx_lazy: usize,
+    /// WSOS: с какой ёмкости буфер по требованию начинает
+    /// ([`Socket::set_tx_start`]); 0 — сразу с `tx_lazy`.
+    tx_start: usize,
+    /// WSOS: прошлый ответ не уместился в `tx_start` — следующий буфер сразу
+    /// обычный.
+    tx_was_full: bool,
+    /// WSOS: в обычном буфере отказано: не просить, пока не освободится место.
+    tx_full_denied: bool,
+    /// WSOS: чей предел тратят обычные буферы вместо начальных.
+    #[cfg(feature = "alloc")]
+    tx_allowance: Option<alloc::sync::Arc<RxAllowance>>,
     /// WSOS: буфер отправки растёт до стольких байт; 0 — не растёт.
     tx_grow: usize,
     /// WSOS: прошлый ответ не уместился в `tx_lazy` — следующий буфер сразу
@@ -1019,6 +1034,11 @@ impl<'a> Socket<'a> {
             assembler: Assembler::new(),
             tx_buffer,
             tx_lazy: 0,
+            tx_start: 0,
+            tx_was_full: false,
+            tx_full_denied: false,
+            #[cfg(feature = "alloc")]
+            tx_allowance: None,
             tx_grow: 0,
             tx_wide: 0,
             tx_was_wide: false,
@@ -1538,6 +1558,7 @@ impl<'a> Socket<'a> {
         self.knocking = false;
         // WSOS: what the previous peer was sent says nothing about the next.
         self.tx_large = false;
+        self.tx_was_full = false;
         self.tx_was_wide = false;
         self.tx_wide_after = Instant::from_secs(0);
         self.tx_woken = Instant::from_secs(0);
@@ -1942,6 +1963,18 @@ impl<'a> Socket<'a> {
         self.release_tx();
     }
 
+    /// WSOS: буфер по требованию начинает с `capacity` и вырастает до
+    /// [`set_tx_lazy`](Self::set_tx_lazy), когда запись в него не поместилась:
+    /// короткий ответ не держит 64 КиБ, пока клиент его не подтвердит. Выросшие
+    /// буферы — в пределе `allowance`, общем для сокетов владельца; отказ —
+    /// отправка идёт с начальным.
+    #[cfg(feature = "alloc")]
+    pub fn set_tx_start(&mut self, capacity: usize, allowance: alloc::sync::Arc<RxAllowance>) {
+        debug_assert!(self.tx_buffer.capacity() == 0 && capacity < self.tx_lazy);
+        self.tx_start = capacity;
+        self.tx_allowance = Some(allowance);
+    }
+
     /// WSOS: буфер приёма вырастет до `capacity`, когда другая сторона пришлёт
     /// подряд больше, чем он вмещает: окном в 8 КиБ она отправляла бы по 8 КиБ
     /// за время пути. Большой буфер берётся у [`set_tx_buffer_hooks`] и
@@ -2092,6 +2125,14 @@ impl<'a> Socket<'a> {
 
     fn tx_growable(&self) -> bool {
         self.tx_buffer.capacity() < self.tx_lazy
+            && !(self.tx_full_denied && self.tx_buffer.capacity() > 0)
+    }
+
+    /// WSOS: приготовить буфер отправки под запись `size` байт; ответ — сколько
+    /// в него поместится сейчас.
+    pub fn reserve_tx(&mut self, size: usize) -> usize {
+        self.grow_tx(size);
+        self.tx_buffer.window()
     }
 
     /// WSOS: буфер отправки по требованию ([`set_tx_lazy`](Self::set_tx_lazy))
@@ -2150,6 +2191,10 @@ impl<'a> Socket<'a> {
     /// [`set_tx_grow`](Self::set_tx_grow) был почти полон, взять широкий.
     /// Отказ — следующая просьба через секунду.
     fn widen_tx(&mut self, now: Instant, acked: usize) {
+        // Место появилось: отказ в обычном буфере больше не держит.
+        if acked > 0 {
+            self.tx_full_denied = false;
+        }
         #[cfg(feature = "alloc")]
         if acked > 0
             && self.tx_buffer.capacity() == self.tx_grow
@@ -2177,13 +2222,57 @@ impl<'a> Socket<'a> {
             self.tx_buffer.dequeue_many_with(|chunk| (grown.enqueue_slice(chunk), ()));
         }
         let old = mem::replace(&mut self.tx_buffer, grown);
-        if let managed::ManagedSlice::Owned(v) = old.into_storage() {
-            if v.len() > self.tx_lazy {
-                (hooks.free_large)(v);
-            } else if !v.is_empty() {
-                (hooks.free)(v);
+        self.give_tx(hooks, old);
+    }
+
+    /// WSOS: буфер отправки — туда, откуда взят.
+    #[cfg(feature = "alloc")]
+    fn give_tx(&self, hooks: &TxBufferHooks, buffer: SocketBuffer<'a>) {
+        let managed::ManagedSlice::Owned(v) = buffer.into_storage() else { return };
+        if v.len() > self.tx_lazy {
+            (hooks.free_large)(v);
+        } else if self.tx_start > 0 && v.len() == self.tx_lazy {
+            if let Some(a) = &self.tx_allowance {
+                a.give(v.len());
             }
+            (hooks.free_full)(v);
+        } else if !v.is_empty() {
+            (hooks.free)(v);
         }
+    }
+
+    /// WSOS: обычный буфер вместо начального — в пределе владельца.
+    #[cfg(feature = "alloc")]
+    fn take_full(&self, hooks: &TxBufferHooks) -> Option<alloc::vec::Vec<u8>> {
+        let own = self.tx_allowance.as_deref();
+        if own.is_some_and(|a| !a.take(self.tx_lazy)) {
+            return None;
+        }
+        let storage = (hooks.alloc_full)(self.tx_lazy);
+        if let (None, Some(a)) = (&storage, own) {
+            a.give(self.tx_lazy);
+        }
+        storage
+    }
+
+    /// WSOS: буфер не больше обычного под запись `size` байт: начальный, если
+    /// она поместится. `None` — остаётся прежний.
+    #[cfg(feature = "alloc")]
+    fn take_usual(&mut self, hooks: &TxBufferHooks, size: usize) -> Option<alloc::vec::Vec<u8>> {
+        if self.tx_start == 0 {
+            return (hooks.alloc)(self.tx_lazy);
+        }
+        let absent = self.tx_buffer.capacity() == 0;
+        let room = self.tx_start - self.tx_buffer.len();
+        let tight = size > room || (size == 0 && room <= self.tx_start / 2);
+        if !self.tx_full_denied && (tight || (absent && self.tx_was_full)) {
+            let full = self.take_full(hooks);
+            if full.is_some() {
+                return full;
+            }
+            self.tx_full_denied = true;
+        }
+        if absent { (hooks.alloc)(self.tx_start) } else { None }
     }
 
     /// WSOS: взять буфер отправки под запись `size` байт (0 — неизвестно
@@ -2193,7 +2282,7 @@ impl<'a> Socket<'a> {
         #[cfg(feature = "alloc")]
         {
             let (len, capacity) = (self.tx_buffer.len(), self.tx_buffer.capacity());
-            let absent = self.tx_growable();
+            let absent = capacity < self.tx_lazy;
             let room = capacity.max(self.tx_lazy) - len;
             let tight = size > room || (size == 0 && !absent && room <= capacity / 2);
             let grows = self.tx_lazy > 0 && self.tx_grow > capacity.max(self.tx_lazy);
@@ -2211,7 +2300,7 @@ impl<'a> Socket<'a> {
             };
             let storage = match large {
                 Some(v) => Some(v),
-                None if absent => (hooks.alloc)(self.tx_lazy),
+                None if absent => self.take_usual(hooks, size),
                 None => None,
             };
             let Some(storage) = storage else { return };
@@ -2226,15 +2315,13 @@ impl<'a> Socket<'a> {
         if self.tx_lazy > 0 && self.tx_buffer.is_empty() && self.tx_buffer.capacity() > 0 {
             let Some(hooks) = TX_HOOKS.0.get() else { return };
             let old = mem::replace(&mut self.tx_buffer, SocketBuffer::new(alloc::vec::Vec::new()));
-            if let managed::ManagedSlice::Owned(v) = old.into_storage() {
-                if v.len() > self.tx_lazy {
-                    self.tx_large = self.tx_peak > self.tx_lazy;
-                    self.tx_was_wide = self.tx_peak > self.tx_grow;
-                    (hooks.free_large)(v);
-                } else {
-                    (hooks.free)(v);
-                }
+            if old.capacity() > self.tx_lazy {
+                self.tx_large = self.tx_peak > self.tx_lazy;
+                self.tx_was_wide = self.tx_peak > self.tx_grow;
             }
+            self.give_tx(hooks, old);
+            self.tx_was_full = self.tx_peak > self.tx_start;
+            self.tx_full_denied = false;
             self.tx_peak = 0;
         }
     }
@@ -2248,7 +2335,23 @@ impl<'a> Socket<'a> {
     /// Return the maximum number of bytes inside the transmit buffer.
     #[inline]
     pub fn send_capacity(&self) -> usize {
-        self.tx_buffer.capacity().max(self.tx_lazy)
+        let capacity = self.tx_buffer.capacity();
+        if self.tx_full_denied && capacity > 0 {
+            return capacity;
+        }
+        capacity.max(self.tx_lazy)
+    }
+
+    /// WSOS: сколько войдёт в буфер отправки наверняка: рост начального
+    /// ([`set_tx_start`](Self::set_tx_start)) не обещан.
+    pub fn send_certain(&self) -> usize {
+        let capacity = self.tx_buffer.capacity();
+        let sure = if self.tx_start > 0 && capacity < self.tx_lazy {
+            self.tx_start
+        } else {
+            capacity.max(self.tx_lazy)
+        };
+        sure - self.tx_buffer.len()
     }
 
     /// WSOS: the most a write can take now: the room in the transmit buffer,
@@ -6831,7 +6934,83 @@ mod test {
             // Больше 1 МиБ «нет памяти»: отказ в большом буфере.
             alloc_large: |n| (n <= 1 << 20).then(|| alloc::vec![0; n]),
             free_large: drop,
+            alloc_full: |n| Some(alloc::vec![0; n]),
+            free_full: drop,
         });
+    }
+
+    // WSOS: a short response keeps a small buffer, a longer one gets the usual
+    // one within the owner's limit, and past the limit the small one goes on.
+    #[test]
+    fn test_tx_start() {
+        set_test_hooks();
+        let own = alloc::sync::Arc::new(RxAllowance::new(64));
+        let socket = || {
+            let mut s = socket_established();
+            s.set_tx_lazy(64);
+            s.set_tx_start(16, own.clone());
+            s
+        };
+        let ack = |s: &mut TestSocket, acked: usize| {
+            s.remote_last_seq = s.local_seq_no + s.tx_buffer.len();
+            let ack_number = Some(s.local_seq_no + acked);
+            let _ = send(
+                s,
+                Instant::ZERO,
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number,
+                    ..SEND_TEMPL
+                },
+            );
+        };
+        let mut s = socket();
+        assert_eq!((s.send_capacity(), s.send_certain()), (64, 16));
+        // Fills the small one to the brim: there is still room to write.
+        assert_eq!(s.send_slice(&[b'a'; 16]).unwrap(), 16);
+        assert_eq!((s.tx_buffer.capacity(), own.used()), (16, 0));
+        assert!(s.can_send());
+        assert_eq!(s.send_certain(), 0);
+        assert_eq!(s.send_slice(&[b'b'; 30]).unwrap(), 30);
+        assert_eq!((s.tx_buffer.capacity(), own.used()), (64, 64));
+        assert_eq!(s.send_certain(), 18);
+        assert_eq!(s.tx_buffer.get_allocated(0, 16), &[b'a'; 16]);
+        assert_eq!(s.tx_buffer.get_allocated(16, 30), &[b'b'; 30]);
+
+        // The limit is used up: the other socket writes with the small one,
+        // is not told there is room, and is told so again after an ACK.
+        let mut other = socket();
+        assert_eq!(other.send_slice(&[b'c'; 40]).unwrap(), 16);
+        assert_eq!(other.tx_buffer.capacity(), 16);
+        assert_eq!(other.send_capacity(), 16);
+        assert!(!other.can_send());
+        ack(&mut other, 6);
+        assert!(other.can_send());
+        assert_eq!(other.send_slice(&[b'd'; 40]).unwrap(), 6);
+        assert!(!other.can_send());
+
+        // All acknowledged: given back; the next one starts where it ended.
+        ack(&mut s, 46);
+        assert_eq!((s.tx_buffer.capacity(), own.used()), (0, 0));
+        assert_eq!(s.send_slice(b"e").unwrap(), 1);
+        assert_eq!((s.tx_buffer.capacity(), own.used()), (64, 64));
+        ack(&mut s, 1);
+        assert_eq!(s.send_slice(b"f").unwrap(), 1);
+        assert_eq!((s.tx_buffer.capacity(), own.used()), (16, 0));
+
+        // The unread remains are dropped with the socket, the limit is not.
+        ack(&mut other, 16);
+        assert_eq!(other.reserve_tx(40), 64);
+        assert_eq!(own.used(), 64);
+        other.release_buffers();
+        assert_eq!(own.used(), 0);
+
+        // Past the usual one the buffer grows as before.
+        let mut s = socket();
+        s.set_tx_grow(256);
+        assert_eq!(s.send_slice(&[b'g'; 10]).unwrap(), 10);
+        assert_eq!(s.send_slice(&[b'h'; 100]).unwrap(), 100);
+        assert_eq!((s.tx_buffer.capacity(), own.used()), (256, 0));
     }
 
     // WSOS: a peer that sends more than the buffer in a row gets a larger

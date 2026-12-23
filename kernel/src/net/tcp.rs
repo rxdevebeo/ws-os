@@ -8,6 +8,7 @@
 use crate::sync::IrqMutex;
 use crate::{config, metrics, net};
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec;
 use core::future::{Future, poll_fn};
 use core::net::{IpAddr, Ipv6Addr};
@@ -419,6 +420,9 @@ struct Pool {
     port: u16,
     /// Размеры буферов сокетов (для замены сокета, отданного программе).
     buffers: (usize, usize),
+    /// С какой ёмкости начинает буфер отправки и чей предел тратит выросший:
+    /// у пулов программ.
+    start: Option<TxStart>,
     /// Сокетов пула с одного IP, не больше (см. `maintain`). Сокеты ядра
     /// остаются в пуле, пока соединение обслуживается, поэтому лимит
     /// учитывает и принятые соединения, не только ждущие.
@@ -478,6 +482,7 @@ impl Pool {
             next_seq: 0,
             port,
             buffers,
+            start: None,
             per_ip,
             listen,
             filter: listen.filter(stack),
@@ -676,7 +681,12 @@ pub fn init_pool_with_limit(
     );
 }
 
+/// Начальная ёмкость буфера отправки и предел программы на выросшие
+/// (`Socket::set_tx_start`).
+pub type TxStart = (usize, Arc<tcp::RxAllowance>);
+
 /// Пул слушающего сокета программы.
+#[allow(clippy::too_many_arguments)]
 pub fn init_program_pool(
     count: usize,
     port: u16,
@@ -685,8 +695,11 @@ pub fn init_program_pool(
     per_ip: usize,
     listen: Listen,
     stack: Stack,
+    start: TxStart,
 ) {
-    create_pool(count, Pool::new(port, (rx, tx), per_ip, listen, stack));
+    let mut pool = Pool::new(port, (rx, tx), per_ip, listen, stack);
+    pool.start = Some(start);
+    create_pool(count, pool);
 }
 
 /// Предел сокетов пула `port` на один адрес; открытых соединений не рвёт.
@@ -701,7 +714,7 @@ pub fn set_per_ip(port: u16, per_ip: usize) {
 fn create_pool(count: usize, mut pool: Pool) {
     let port = pool.port;
     for _ in 0..count {
-        pool.push(new_entry(vec![0; pool.buffers.0], pool.buffers.1));
+        pool.push(new_entry(vec![0; pool.buffers.0], pool.buffers.1, pool.start.as_ref()));
     }
     POOLS.with(|pools| {
         pools.push(pool);
@@ -712,7 +725,7 @@ fn create_pool(count: usize, mut pool: Pool) {
     maintain();
 }
 
-fn new_entry(rx: alloc::vec::Vec<u8>, tx: usize) -> PoolEntry {
+fn new_entry(rx: alloc::vec::Vec<u8>, tx: usize, start: Option<&TxStart>) -> PoolEntry {
     let rx_len = rx.len();
     let rx_buf = tcp::SocketBuffer::new(rx);
     // Буфер отправки — по требованию (`net/txbuf.rs`): берётся при записи
@@ -720,6 +733,9 @@ fn new_entry(rx: alloc::vec::Vec<u8>, tx: usize) -> PoolEntry {
     let mut socket = if config::TX_LAZY {
         let mut socket = tcp::Socket::new(rx_buf, tcp::SocketBuffer::new(vec![]));
         socket.set_tx_lazy(tx);
+        if let Some((size, allowance)) = start {
+            socket.set_tx_start(*size, allowance.clone());
+        }
         socket
     } else {
         tcp::Socket::new(rx_buf, tcp::SocketBuffer::new(vec![0; tx]))
@@ -1008,11 +1024,13 @@ pub fn take_queued(port: u16, room: usize) -> Option<(SocketHandle, u16)> {
     // Пулу нужен новый сокет взамен отданного: если его буферы не
     // помещаются вне запаса кучи или куча раздроблена, соединение остаётся в
     // очереди (accept — EAGAIN), пока программа не закроет другие.
-    let (rx, tx) = POOLS.with(|pools| {
+    let (rx, tx, start) = POOLS.with(|pools| {
         let pool = find(pools, port, false)?;
-        (!pool.queue.is_empty()).then_some(pool.buffers)
+        let (rx, tx) = pool.buffers;
+        (!pool.queue.is_empty()).then(|| (rx, tx, pool.start.clone()))
     })?;
-    if !crate::memory::heap_allows((rx + tx) as u64) {
+    let sent = start.as_ref().map_or(tx, |s| s.0);
+    if !crate::memory::heap_allows((rx + sent) as u64) {
         return None;
     }
     let rx = crate::memory::try_zeroed(rx)?;
@@ -1023,7 +1041,7 @@ pub fn take_queued(port: u16, room: usize) -> Option<(SocketHandle, u16)> {
         metrics::CONN_QUEUED.sub(1);
         Some((entry.handle, entry.from))
     })?;
-    let entry = new_entry(rx, tx);
+    let entry = new_entry(rx, tx, start.as_ref());
     mark_dirty();
     POOLS.with(|pools| match find(pools, port, false) {
         Some(pool) => pool.push(entry),

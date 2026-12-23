@@ -10,6 +10,7 @@
 use crate::metrics;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 static SPARE: IrqMutex<Spare> = IrqMutex::new(
     "tx spare",
@@ -210,6 +211,32 @@ fn free_rx(buf: Vec<u8>, program: bool) {
     });
 }
 
+/// Байт в обычных буферах отправки, взятых сокетами программ вместо начальных
+/// (`Socket::set_tx_start`). Все вместе — не больше 1/8 кучи; каждая программа —
+/// в своём пределе (`HeapBudget::grown_tx`), сверх него — начальный буфер.
+static FULL: AtomicUsize = AtomicUsize::new(0);
+
+fn alloc_full(len: usize) -> Option<Vec<u8>> {
+    let out = FULL.fetch_add(len, Ordering::Relaxed);
+    // Как у буферов приёма: пока сверх запаса ядра свободна ещё 1/8 кучи.
+    let spare = len as u64 + crate::memory::heap_base() / 8;
+    let buf = (crate::config::TX_FULL
+        && crate::memory::heap_share_allows(out, len, 8)
+        && crate::memory::heap_allows(spare))
+        .then(|| alloc(len))
+        .flatten();
+    if buf.is_none() {
+        FULL.fetch_sub(len, Ordering::Relaxed);
+        metrics::TX_FULL_DENIED.inc();
+    }
+    buf
+}
+
+fn free_full(buf: Vec<u8>) {
+    FULL.fetch_sub(buf.len(), Ordering::Relaxed);
+    free(buf);
+}
+
 pub(super) fn init() {
     let _ = smoltcp::socket::tcp::set_tx_buffer_hooks(smoltcp::socket::tcp::TxBufferHooks {
         alloc,
@@ -218,5 +245,7 @@ pub(super) fn init() {
         free_rx,
         alloc_large,
         free_large,
+        alloc_full,
+        free_full,
     });
 }

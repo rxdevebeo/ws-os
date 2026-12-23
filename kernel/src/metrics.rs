@@ -104,6 +104,8 @@ pub static RX_WIDENED: Counter = Counter::new();
 pub static VM_AUDITS: Counter = Counter::new();
 /// Выдачи большого буфера отправки и отказы в нём (`TX_GROW`).
 pub static TX_GROWN: Counter = Counter::new();
+/// Сокет программы остался с начальным буфером отправки.
+pub static TX_FULL_DENIED: Counter = Counter::new();
 /// Выдачи широкого буфера отправки дальним клиентам (`TX_WIDE`).
 pub static TX_WIDENED: Counter = Counter::new();
 /// Каналы «программа → входная точка», выросшие под большой ответ.
@@ -709,6 +711,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("rx_grow_denied", &RX_GROW_DENIED),
     ("rx_widened", &RX_WIDENED),
     ("tx_grown", &TX_GROWN),
+    ("tx_full_denied", &TX_FULL_DENIED),
     ("tx_widened", &TX_WIDENED),
     ("pipe_grown", &PIPE_GROWN),
     #[cfg(feature = "vm-audit")]
