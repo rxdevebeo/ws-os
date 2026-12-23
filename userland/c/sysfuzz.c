@@ -389,6 +389,7 @@ static const struct call calls[] = {
     C(symlink, "pP"), C(readlink, "pal"), C(chmod, "pn"), C(fchmod, "fn"), C(chown, "pnn"),
     C(fchown, "fnn"), C(lchown, "pnn"), C(umask, "n"), C(gettimeofday, "aa"), C(getrlimit, "na"),
     C(getrusage, "na"), C(sysinfo, "a"), C(getuid, ""), C(getgid, ""), C(geteuid, ""),
+    C(getresuid, "aaa"), C(getresgid, "aaa"),
     C(getegid, ""), C(getppid, ""), C(rt_sigpending, "al"), C(sigaltstack, "aa"), C(utime, "pa"),
     C(statfs, "pa"), C(fstatfs, "fa"), C(prctl, "nnnnn"), C(arch_prctl, "na"), C(sync, ""),
     C(gettid, ""), C(time, "a"), C(futex, "anntan"), C(sched_getaffinity, "Ila"),

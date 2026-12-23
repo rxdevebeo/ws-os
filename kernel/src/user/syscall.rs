@@ -80,6 +80,8 @@ const SYS_GETUID: u64 = 102;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
+const SYS_GETRESUID: u64 = 118;
+const SYS_GETRESGID: u64 = 120;
 const SYS_SIGALTSTACK: u64 = 131;
 const SYS_SETITIMER: u64 = 38;
 const SYS_TIMER_CREATE: u64 = 222;
@@ -572,6 +574,13 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_GETSOCKOPT => socket::getsockopt(t, a0, a1, a2, a3, a4),
         SYS_MMAP => mmap(t, a0, a1, a2, a3, int(a4), a5),
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
+        // Ruby спрашивает перед `system`: с ошибкой здесь он бросает
+        // исключение, а без процессов возвращает nil, как без программы.
+        SYS_GETRESUID | SYS_GETRESGID => {
+            let mut space = t.proc.space.lock();
+            let mut put = |at| space.write(at, &0u32.to_le_bytes()).is_ok();
+            if put(a0) && put(a1) && put(a2) { 0 } else { -EFAULT }
+        }
         SYS_UMASK => i64::from(
             t.proc
                 .umask

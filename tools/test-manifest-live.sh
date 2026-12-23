@@ -178,7 +178,7 @@ ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o Us
     -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client")
 console() { timeout 300 ssh "${ssh_opts[@]}" wsos@127.0.0.1 "$@"; }
 slow=1
-[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=8
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=${WSOS_TEST_SLOW:-8}
 export WSOS_GATEWAY_DRAIN_HOLD_MS=$((30000 * slow)) LOAD_TIMEOUT_S=$((60 * slow))
 deploy() { # deploy МАНИФЕСТ [ключи]
     local m=$1
@@ -323,6 +323,7 @@ echo "ok   база: без изменений не тронута, изменё
 out=$(deploy broken --live --exclusive) && fail "выпуск с падающей программой подменён: $out"
 grep -q -- "--exclusive had no effect" <<<"$out" || fail "--exclusive без заданий before промолчал: $out"
 grep -q "the release is cancelled" <<<"$out" || fail "broken: $out"
+grep -q "(exited with code 1; its output: ssh HOST log)" <<<"$out" || fail "broken: причина не названа: $out"
 old_manifest "после неудачной подмены"
 echo "ok   программа нового манифеста не встала: прежний манифест в работе"
 
