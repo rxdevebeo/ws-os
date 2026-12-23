@@ -1,0 +1,9 @@
+# Манифест проверки просевшего предела входной точки (tools/test-stall.sh).
+
+gateway_rate_per_ip = 100000
+gateway_burst_per_ip = 100000
+
+[program.app]
+command = ["/bin/bun", "/app/stall.js"]
+profile = "bun"
+port = 3000

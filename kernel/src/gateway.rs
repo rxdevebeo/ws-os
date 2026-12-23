@@ -147,10 +147,10 @@ async fn acquire(port: u16, client: IpAddr, upload: bool) -> Result<Ticket, Stop
     };
     let mut guard = Pending(port, Some(ticket));
     loop {
-        let expiry = control(port, |c| c.next_expiry()).unwrap_or(time::uptime_us() + 1_000_000);
+        let expiry = control(port, |c| c.next_wake(ticket)).unwrap_or(time::uptime_us() + 1_000_000);
         let ready = poll_fn(|cx| {
             let (wait, next) = control(port, |c| {
-                (c.poll(ticket, time::uptime_us()), c.next_expiry())
+                (c.poll(ticket, time::uptime_us()), c.next_wake(ticket))
             });
             // Срок ожидания сократили (`reconfigure`): таймер ниже стоит на
             // прежний — выйти и поставить его заново.

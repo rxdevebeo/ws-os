@@ -483,3 +483,63 @@ fn slow_upload_does_not_hold_the_probe() {
     c.finish(probe, 700, Outcome::Ok { rtt_us: 100 });
     assert!(matches!(c.breaker(), BreakerState::Closed { .. }));
 }
+
+/// Предел просел, а места заняли долгие запросы: никто не заканчивает, учиться
+/// не на чем. Процессор свободен — очередь возвращает предел к начальному, но
+/// не выше, и успевает до своего срока.
+#[test]
+fn a_standing_queue_brings_a_shrunk_limit_back() {
+    let shrunk = |idle: u8| {
+        let mut cfg = Config::DEFAULT;
+        (cfg.limit.min, cfg.limit.initial, cfg.limit.max) = (8, 64, 128);
+        let mut c: Controller<u8> = Controller::new(cfg);
+        c.set_cpu_idle(0);
+        let mut now = 0;
+        // Перегрузка: задержка растёт, пока предел не упадёт до наименьшего.
+        while c.limit() > 8 {
+            now += 1_000;
+            let Admit::Go(t) = c.admit(1, now) else { panic!() };
+            let more: Vec<_> = (0..40)
+                .filter_map(|_| match c.admit(1, now) {
+                    Admit::Go(t) | Admit::Queued(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            c.finish(t, now, Outcome::Ok { rtt_us: now * 10 });
+            more.into_iter().rev().for_each(|t| c.finish(t, now, Outcome::Ignore));
+        }
+        c.set_cpu_idle(idle);
+        (c, now)
+    };
+    let stand = |c: &mut Controller<u8>, start: u64| {
+        let tickets: Vec<_> = (0..70)
+            .map(|_| match c.admit(1, start) {
+                Admit::Go(t) | Admit::Queued(t) => t,
+                r => panic!("{r:?}"),
+            })
+            .collect();
+        c.pump(start);
+        c.take_woken();
+        // Будят только тех, кому есть что узнать: таймер — у первого в очереди.
+        let mut now = start;
+        while let Some(at) = tickets.iter().filter_map(|&t| c.next_wake(t)).min() {
+            if at > start + 1_900_000 {
+                break;
+            }
+            now = at;
+            c.pump(now);
+        }
+        (c.limit(), c.inflight(), now - start)
+    };
+    let (mut c, now) = shrunk(90);
+    let (limit, inflight, took) = stand(&mut c, now);
+    assert_eq!((limit, inflight), (64, 64), "after {took} us");
+    // Процессор занят: предел прав, лишние ждут.
+    let (mut c, now) = shrunk(5);
+    assert_eq!(stand(&mut c, now).0, 8);
+    // Программа отвечает ошибками: больше запросов ей не нужно.
+    let (mut c, now) = shrunk(90);
+    let Admit::Go(t) = c.admit(1, now) else { panic!() };
+    c.finish(t, now, Outcome::Failed);
+    assert_eq!(stand(&mut c, now).0, 8);
+}

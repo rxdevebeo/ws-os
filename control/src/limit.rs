@@ -13,6 +13,10 @@
 //! падает. У ядра есть сигнал, которого нет у обычного прокси, — загрузка
 //! процессора: пока он простаивает больше `idle_pct`, рост задержки предел
 //! не уменьшает (только потери).
+//!
+//! Предел учится на законченных запросах. Если он просел, а все места заняли
+//! долгие запросы, учиться не на чём: его возвращает к начальному сама очередь
+//! ([`Gradient::recover`]).
 
 /// Настройки предела.
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +146,23 @@ impl Gradient {
     /// Потеря: ошибка или тайм-аут апстрима.
     pub fn on_drop(&mut self) {
         self.set(self.milli * self.cfg.backoff_pct / 100);
+    }
+
+    /// Просел ли предел: ниже начального — того, что получает только что
+    /// запущенная программа.
+    pub fn is_low(&self) -> bool {
+        self.limit() < self.cfg.initial.min(self.cfg.max)
+    }
+
+    /// Шаг просевшего предела к начальному, `√предел`, если процессор
+    /// простаивает.
+    pub fn recover(&mut self) {
+        if self.cpu_idle < self.cfg.idle_pct || !self.is_low() {
+            return;
+        }
+        let limit = u64::from(self.limit());
+        let most = u64::from(self.cfg.initial.min(self.cfg.max));
+        self.set((limit + isqrt(limit)).min(most) * 1000);
     }
 
     /// Отсчёт задержки `rtt_us` при `inflight` запросах в работе (вместе с

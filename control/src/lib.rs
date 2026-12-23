@@ -173,10 +173,21 @@ impl<A> Load<A> {
     }
 }
 
+/// Столько очередь стоит без единого ответа программы, прежде чем просевший
+/// предел сделает шаг вверх ([`Gradient::recover`]). От наименьшего до
+/// обычного начального — около полутора секунд, меньше срока в очереди.
+const STALL_US: u64 = 100_000;
+
 #[derive(Debug, Clone)]
 pub struct Controller<A> {
     cfg: Config,
     limit: Gradient,
+    /// Последний ответ программы или попытка вернуть предел.
+    moved_us: u64,
+    /// Последний запрос кончился ошибкой: предел без ответов не растёт.
+    failing: bool,
+    /// Кому из очереди сказано проснуться к следующему шагу.
+    scout: Option<Ticket>,
     breaker: Breaker,
     running: Vec<Running<A>>,
     /// В порядке прихода: билеты возрастают (поиск билета — двоичный), а
@@ -207,6 +218,9 @@ impl<A: Copy + Eq> Controller<A> {
         Self {
             cfg,
             limit: Gradient::new(cfg.limit),
+            moved_us: 0,
+            failing: false,
+            scout: None,
             breaker: Breaker::new(cfg.breaker),
             running: Vec::new(),
             queued: VecDeque::new(),
@@ -549,7 +563,23 @@ impl<A: Copy + Eq> Controller<A> {
         }
     }
 
-    /// Когда истекает ожидание самого давнего в очереди (для таймера).
+    /// Когда стоящая очередь попробует поднять предел, если до того никто не
+    /// закончит. Простой процессора смотрит сам шаг: он меняется без событий
+    /// контура.
+    fn next_step(&self) -> Option<u64> {
+        let first = self.queued.front()?;
+        let stalled = !self.failing && self.limit.is_low();
+        stalled.then(|| first.since.max(self.moved_us) + STALL_US)
+    }
+
+    /// Когда опросить билет снова (для таймера): истекает ожидание самого
+    /// давнего в очереди, а ему самому — ещё и к шагу предела.
+    pub fn next_wake(&self, ticket: Ticket) -> Option<u64> {
+        let step = self.next_step().filter(|_| self.scout == Some(ticket));
+        self.next_expiry().into_iter().chain(step).min()
+    }
+
+    /// Когда истекает ожидание самого давнего в очереди.
     pub fn next_expiry(&self) -> Option<u64> {
         let normal = self.queued.front().map(|q| q.since + self.wait_us(false));
         let upload = self.queued_uploads.front();
@@ -602,6 +632,10 @@ impl<A: Copy + Eq> Controller<A> {
                 self.woken.push(q.ticket);
             }
         }
+        if self.next_step().is_some_and(|at| now >= at) {
+            self.limit.recover();
+            self.moved_us = now;
+        }
         while self.occupied() < self.limit() {
             // Меньше всего запросов в работе у адреса, при равенстве — давний
             // (порядок очереди — порядок прихода).
@@ -619,6 +653,12 @@ impl<A: Copy + Eq> Controller<A> {
             });
             self.count(q.addr, upload, 1, -1);
             self.woken.push(q.ticket);
+        }
+        // Первый в очереди ведёт счёт шагам: сменился — новому поставить таймер.
+        let scout = self.next_step().and(self.queued.front()).map(|q| q.ticket);
+        if scout != self.scout {
+            self.scout = scout;
+            self.woken.extend(scout);
         }
     }
 
@@ -653,6 +693,7 @@ impl<A: Copy + Eq> Controller<A> {
             let current = r.epoch == self.breaker.epoch();
             match outcome {
                 Outcome::Ok { rtt_us } => {
+                    (self.moved_us, self.failing) = (now, false);
                     self.limit.on_sample(rtt_us, inflight, now);
                     if current {
                         self.fail_from = None;
@@ -661,6 +702,7 @@ impl<A: Copy + Eq> Controller<A> {
                     }
                 }
                 Outcome::Failed => {
+                    self.failing = true;
                     self.limit.on_drop();
                     if current {
                         match self.fail_from {
