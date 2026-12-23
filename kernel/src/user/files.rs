@@ -1328,6 +1328,16 @@ pub fn data_owner(t: &Thread, fd: u64) -> Option<Arc<fs::DataOwner>> {
     }
 }
 
+/// Файл в памяти: tmpfs, `/data`, memfd.
+pub fn in_memory(t: &Thread, fd: u64) -> bool {
+    get(t, fd).is_some_and(|f| matches!(f.kind, FileKind::Mem(_)))
+}
+
+/// Обычный файл, открытый на чтение.
+pub fn regular(t: &Thread, fd: u64) -> bool {
+    get(t, fd).is_some_and(|f| transfer_source(&f).is_ok())
+}
+
 /// write (`at == None`) и pwrite64 (запись с позиции, позиция файла не меняется).
 pub fn write_at(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64 {
     let f = match file(t, fd) {
@@ -1756,7 +1766,6 @@ pub fn readv_writev(
     count: u64,
     write_op: bool,
     mut at: Option<u64>,
-    cap: u64,
 ) -> i64 {
     if count > 1024 {
         return -EINVAL;
@@ -1790,9 +1799,9 @@ pub fn readv_writev(
         let base = u64::from_le_bytes(chunk[..8].try_into().unwrap());
         // Весь вызов — не больше MAX_TRANSFER, как один read: 1024 элемента
         // по 1 МиБ — гигабайт через ядро за один круг исполнителя (из
-        // /dev/urandom — секунды, tools/test-sysfuzz-glibc.sh). Короткий результат
-        // допустим, программы повторяют вызов.
-        let budget = cap.min(MAX_TRANSFER as u64).saturating_sub(total as u64);
+        // /dev/urandom — секунды, tools/test-sysfuzz-glibc.sh). Обычные файлы
+        // сюда за большим не приходят: их вызов идёт порциями (`syscall.rs`).
+        let budget = (MAX_TRANSFER as u64).saturating_sub(total as u64);
         if budget == 0 {
             break;
         }

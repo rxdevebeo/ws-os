@@ -300,6 +300,15 @@ pub async fn dispatch(t: &mut Thread) {
     };
     let ret: i64 = match nr {
         _ if let Some(r) = on_db => r,
+        SYS_READ | SYS_READV | SYS_PREAD64 | SYS_PREADV
+            if let Some(parts) = long_read(t, a0, a1, a2, matches!(nr, SYS_READ | SYS_PREAD64)) =>
+        {
+            let at = matches!(nr, SYS_PREAD64 | SYS_PREADV).then_some(a3);
+            read_file(t, a0, &parts, at).await
+        }
+        SYS_PREADV2 if a5 == 0 && let Some(parts) = long_read(t, a0, a1, a2, false) => {
+            read_file(t, a0, &parts, (a3 as i64 != -1).then_some(a3)).await
+        }
         SYS_READ | SYS_PREAD64 | SYS_READV | SYS_PREADV | SYS_PREADV2 if stored::readable(t, a0) => {
             stored_read(t, nr, a0, a1, a2, a3, a5).await
         }
@@ -309,7 +318,7 @@ pub async fn dispatch(t: &mut Thread) {
         // Блокирующий сокет или eventfd ждут, как в read/write (раньше — EAGAIN).
         SYS_READV => {
             blocking(t, a0, poll::EPOLLIN, |t| {
-                files::readv_writev(t, a0, a1, a2, false, None, u64::MAX)
+                files::readv_writev(t, a0, a1, a2, false, None)
             })
             .await
         }
@@ -319,25 +328,25 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_PWRITEV2 if a5 == 0 && let Some(f) = stored::draft(t, a0) => {
             stored::writev(t, &f, a1, a2, (a3 as i64 != -1).then_some(a3)).await
         }
+        SYS_WRITEV | SYS_PWRITEV if files::in_memory(t, a0) => {
+            write_parts(t, a0, a1, a2, (nr == SYS_PWRITEV).then_some(a3)).await
+        }
+        SYS_PWRITEV2 if a5 == 0 && files::in_memory(t, a0) => {
+            write_parts(t, a0, a1, a2, (a3 as i64 != -1).then_some(a3)).await
+        }
         SYS_WRITEV => {
-            let cap = admit(t, a0).await;
             blocking(t, a0, poll::EPOLLOUT, |t| {
-                files::readv_writev(t, a0, a1, a2, true, None, cap)
+                files::readv_writev(t, a0, a1, a2, true, None)
             })
             .await
         }
-        SYS_PREADV => files::readv_writev(t, a0, a1, a2, false, Some(a3), u64::MAX),
-        SYS_PWRITEV => {
-            let cap = admit(t, a0).await;
-            files::readv_writev(t, a0, a1, a2, true, Some(a3), cap)
-        }
+        SYS_PREADV => files::readv_writev(t, a0, a1, a2, false, Some(a3)),
+        SYS_PWRITEV => files::readv_writev(t, a0, a1, a2, true, Some(a3)),
         // Флаги RWF_* (a5) не поддерживаются; позиция -1 — текущая.
         SYS_PREADV2 | SYS_PWRITEV2 if a5 != 0 => -files::EOPNOTSUPP,
         SYS_PREADV2 | SYS_PWRITEV2 => {
             let at = (a3 as i64 != -1).then_some(a3);
-            let write = nr == SYS_PWRITEV2;
-            let cap = if write { admit(t, a0).await } else { u64::MAX };
-            files::readv_writev(t, a0, a1, a2, write, at, cap)
+            files::readv_writev(t, a0, a1, a2, nr == SYS_PWRITEV2, at)
         }
         SYS_OPEN => files::openat(t, AT_FDCWD, a0, a1, a2),
         SYS_OPENAT => files::openat(t, int(a0), a1, a2, a3),
@@ -803,7 +812,7 @@ async fn stored_read(t: &mut Thread, nr: u64, fd: u64, buf: u64, n: u64, at: u64
         if whole {
             files::read(t, fd, buf, n, at)
         } else {
-            files::readv_writev(t, fd, buf, n, false, at, u64::MAX)
+            files::readv_writev(t, fd, buf, n, false, at)
         }
     })
     .await
@@ -880,35 +889,134 @@ async fn splice(
     }
 }
 
-/// write и pwrite64. Запись в `/data` под ожиданием соседей идёт порциями,
-/// но вызов отвечает за все байты сразу: коротких записей в файл программы
-/// не ждут. Между порциями другой поток может дописать в тот же файл.
+/// Байт за один вызов над файлом, как в Linux.
+const MAX_RW: u64 = 0x7fff_f000;
+/// Порция копирования: между порциями исполнитель идёт к другим задачам.
+const PIECE: u64 = 1 << 20;
+
+/// write и pwrite64.
 async fn write(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64 {
     if let Some(f) = stored::draft(t, fd) {
         return stored::write(t, &f, buf, len, at).await;
     }
-    // Как в `files::write_at`: больше за один вызов не пишется.
-    let len = match files::data_owner(t, fd) {
-        Some(_) => len.min(1 << 20),
-        None if at.is_some() => return files::write_at(t, fd, buf, len, at),
-        None => return blocking(t, fd, poll::EPOLLOUT, |t| files::write(t, fd, buf, len)).await,
-    };
-    loop {
-        let done = t.written;
-        let piece = admit(t, fd).await.min(len - done);
-        let pos = match at.map(|a| a.checked_add(done)) {
-            Some(None) => return if done == 0 { -EINVAL } else { done as i64 },
-            p => p.flatten(),
-        };
-        let r = files::write_at(t, fd, buf.wrapping_add(done), piece, pos);
-        if r < 0 {
-            return if done == 0 { r } else { done as i64 };
-        }
-        t.written += r as u64;
-        if (r as u64) < piece || t.written == len {
-            return t.written as i64;
+    if files::in_memory(t, fd) {
+        return write_file(t, fd, &[(buf, len)], at).await;
+    }
+    match at {
+        Some(_) => files::write_at(t, fd, buf, len, at),
+        None => blocking(t, fd, poll::EPOLLOUT, |t| files::write(t, fd, buf, len)).await,
+    }
+}
+
+/// writev, pwritev и pwritev2 в файл из памяти.
+async fn write_parts(t: &mut Thread, fd: u64, iov: u64, count: u64, at: Option<u64>) -> i64 {
+    match stored::iovecs(t, iov, count) {
+        Ok(parts) => write_file(t, fd, &parts, at).await,
+        Err(e) => e,
+    }
+}
+
+/// Запись в файл из памяти: порциями, а в `/data` — ещё и под ожиданием
+/// соседей, но вызов отвечает за все байты сразу и сигналом не прерывается.
+/// Коротких записей в файл программы не ждут: LMDB считает её отказом диска.
+/// Между порциями другой поток может дописать в тот же файл.
+async fn write_file(t: &mut Thread, fd: u64, parts: &[(u64, u64)], at: Option<u64>) -> i64 {
+    if at.is_some_and(|at| at > i64::MAX as u64) {
+        return -EINVAL;
+    }
+    if parts.iter().all(|&(_, len)| len == 0) {
+        return files::write_at(t, fd, 0, 0, at);
+    }
+    hold_file(t, fd);
+    let mut room = 0;
+    for &(base, len) in parts {
+        let len = len.min(MAX_RW - t.written);
+        let mut done = 0;
+        while done < len {
+            if room == 0 {
+                if t.written != 0 {
+                    super::yield_now().await;
+                }
+                room = admit(t, fd).await.min(PIECE);
+            }
+            let piece = room.min(len - done);
+            // Позиция не больше i64::MAX, а записано меньше 2 ГиБ.
+            let pos = at.map(|a| a + t.written);
+            let r = files::write_at(t, fd, base.wrapping_add(done), piece, pos);
+            if r < 0 {
+                return if t.written == 0 { r } else { t.written as i64 };
+            }
+            t.written += r as u64;
+            if (r as u64) < piece {
+                return t.written as i64;
+            }
+            done += piece;
+            room -= piece;
         }
     }
+    t.written as i64
+}
+
+/// Вызов идёт порциями: до его конца — с тем же файлом и без сигналов.
+fn hold_file(t: &mut Thread, fd: u64) {
+    if t.pinned.is_none() {
+        t.pinned = files::get(t, fd).map(|f| (fd, f));
+    }
+    t.sig.shield(true);
+}
+
+/// Чтение обычного файла, которому мало одной порции: как и запись, целиком.
+/// Короткий ответ — только конец файла.
+async fn read_file(t: &mut Thread, fd: u64, parts: &[(u64, u64)], at: Option<u64>) -> i64 {
+    if at.is_some_and(|at| at > i64::MAX as u64) {
+        return -EINVAL;
+    }
+    hold_file(t, fd);
+    let (mut total, mut room) = (0, PIECE);
+    for &(base, len) in parts {
+        let len = len.min(MAX_RW - total);
+        let mut done = 0;
+        while done < len {
+            if room == 0 {
+                super::yield_now().await;
+                room = PIECE;
+            }
+            let piece = room.min(len - done);
+            let pos = at.map(|a| a + total);
+            let read = |t: &mut Thread| files::read(t, fd, base.wrapping_add(done), piece, pos);
+            let r = if stored::readable(t, fd) {
+                let r = stored::reading(t, fd, pos, piece, read).await;
+                // `stored::hold` свой запрет сигналов снимает.
+                t.sig.shield(true);
+                r
+            } else {
+                read(t)
+            };
+            if r < 0 {
+                return if total == 0 { r } else { total as i64 };
+            }
+            total += r as u64;
+            if (r as u64) < piece {
+                return total as i64;
+            }
+            done += piece;
+            room -= piece;
+        }
+    }
+    total as i64
+}
+
+/// Части чтения, если файл обычный, а просят больше порции ([`read_file`]).
+fn long_read(t: &Thread, fd: u64, buf: u64, n: u64, whole: bool) -> Option<Vec<(u64, u64)>> {
+    if whole && n <= PIECE || !files::regular(t, fd) {
+        return None;
+    }
+    if whole {
+        return Some(alloc::vec![(buf, n)]);
+    }
+    let parts = stored::iovecs(t, buf, n).ok()?;
+    let total: u64 = parts.iter().map(|&(_, len)| len).sum();
+    (total > PIECE).then_some(parts)
 }
 
 /// Блокирующий read/write: если файл не готов (`EAGAIN`) и открыт без

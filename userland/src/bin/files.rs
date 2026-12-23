@@ -15,6 +15,8 @@ const SYS_FSTAT: usize = 5;
 const SYS_LSEEK: usize = 8;
 const SYS_PREAD64: usize = 17;
 const SYS_WRITEV: usize = 20;
+const SYS_PREADV: usize = 295;
+const SYS_PWRITEV: usize = 296;
 const SYS_ACCESS: usize = 21;
 const SYS_GETCWD: usize = 79;
 const SYS_CHDIR: usize = 80;
@@ -50,6 +52,10 @@ fn fwrite(fd: isize, data: &[u8]) -> isize {
     // SAFETY: буфер программы.
     unsafe { syscall3(SYS_WRITE, fd as usize, data.as_ptr() as usize, data.len()) }
 }
+
+/// Две порции ядра и ещё немного.
+const LONG: usize = (2 << 20) + 5000;
+static mut LONG_DATA: [u8; LONG] = [0; LONG];
 
 fn path_call(nr: usize, a: &[u8], b: &[u8]) -> isize {
     // SAFETY: пути — строки с нулём в конце.
@@ -296,6 +302,35 @@ extern "C" fn _start() -> ! {
         check(
             syscall3(SYS_WRITEV, 1, iov.as_ptr() as usize, 2) == 13,
             b"writev to stdout",
+        );
+
+        // Больше мегабайта за вызов: файл пишется и читается целиком, как в
+        // Linux. Короткую запись LMDB считает отказом диска.
+        let long = &mut *(&raw mut LONG_DATA);
+        for (i, b) in long.iter_mut().enumerate() {
+            *b = (i / 4096 + i) as u8;
+        }
+        let fd = open(b"/tmp/long\0", O_RDWR | O_CREAT | O_TRUNC);
+        check(fwrite(fd, long) == LONG as isize, b"a long write is whole");
+        let half = LONG / 2 + 3;
+        let iov = [long.as_ptr() as usize, half, long.as_ptr() as usize + half, LONG - half];
+        let at = |nr: usize| syscall6(nr, fd as usize, iov.as_ptr() as usize, 2, LONG, 0, 0);
+        check(at(SYS_PWRITEV) == LONG as isize, b"a long pwritev is whole");
+        long.fill(0);
+        check(at(SYS_PREADV) == LONG as isize, b"a long preadv is whole");
+        let same = |d: &[u8]| d.iter().enumerate().all(|(i, &b)| b == (i / 4096 + i) as u8);
+        check(same(long), b"a long pwritev is written in order");
+        long.fill(0);
+        check(
+            syscall3(SYS_LSEEK, fd as usize, 0, 0) == 0
+                && read(fd as usize, long) == LONG as isize
+                && same(long),
+            b"a long read is whole",
+        );
+        check(
+            syscall3(SYS_LSEEK, fd as usize, LONG + 100, 0) >= 0
+                && read(fd as usize, long) == LONG as isize - 100,
+            b"a long read stops at the end of the file",
         );
 
         // sendfile в UDP-сокет без адреса: ядро брало лок сокета дважды и

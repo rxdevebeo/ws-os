@@ -47,8 +47,10 @@ pub const FILE_MODE: u32 = 0o100644;
 /// Порция не в кэше: её не держали. Наружу не выходит ([`reading`]).
 pub const NOT_HELD: i64 = i64::MIN + 1;
 
-/// Больше этого за вызов не читается и не пишется (как у остальных файлов).
+/// Больше этого за раз в кэше не держится: длинное чтение идёт порциями.
 const MAX_CALL: u64 = 1 << 20;
+/// Больше этого за вызов не пишется, как в Linux.
+const MAX_WRITE: u64 = 0x7fff_f000;
 /// Одна порция копирования между дескрипторами.
 const COPY: u64 = 256 * 1024;
 
@@ -538,7 +540,7 @@ pub async fn write(
     t.sig.shield(true);
     // Сколько записали прежние части writev.
     let before = t.written;
-    let len = len.min(MAX_CALL);
+    let len = len.min(MAX_WRITE);
     let proc = t.proc.clone();
     let _wait = pressure::Wait::new(&proc.cpu.pressure.disk);
     let mut done = 0;
@@ -583,7 +585,7 @@ pub async fn writev(
     };
     let mut total = 0u64;
     for (base, len) in parts {
-        let len = len.min(MAX_CALL - total);
+        let len = len.min(MAX_WRITE - total);
         if len == 0 {
             continue;
         }
