@@ -308,7 +308,9 @@ if METRICS:
     check("клиент ушёл (FIN и RST) — запрос к программе отменён", up1 - up0 == 2 and ab1 - ab0 == 2,
           f"gw_abandoned_upstream +{up1 - up0}, aborted в Bun +{ab1 - ab0}")
 
-    q0, u0 = gauge("gw_abandoned_queued"), gauge("gw_abandoned_upstream")
+    # Чем кончается запрос: снят в очереди, снят у программы, отказ, ответ.
+    ENDS = ("gw_abandoned_queued", "gw_abandoned_upstream", "gw_rejected_queue", "gw_responses")
+    seen0, ends0 = gauge("gw_requests"), [gauge(k) for k in ENDS]
     many = []
     for i in range(48):
         s = connect()
@@ -324,23 +326,28 @@ if METRICS:
             inflight = gauge("gw_inflight")
             break
         time.sleep(0.1)
-    # Между чтением gw_queued и закрытием предел к программе может подрасти, и
-    # часть ждавших пройдёт к программе (соединение с ней — сразу, без TCP):
-    # их уход считается там (gw_abandoned_upstream). Учтены должны быть все.
     # С конца: последние ждут в очереди, а закрытие первых (уже у программы)
     # освобождает место, и ждущие успевали пройти к программе раньше, чем
     # ядро замечало их уход.
     for s in reversed(many):
         s.close()
-    time.sleep(1.0)
-    q1, u1 = gauge("gw_abandoned_queued"), gauge("gw_abandoned_upstream")
+    # На загруженной машине уход замечен не сразу, а часть ждавших до закрытия
+    # получила 503 по сроку очереди. Поэтому считается судьба каждого
+    # принятого запроса, и только когда новых нет, а очередь пуста.
+    deadline, calm, seen = time.monotonic() + 20.0, 0, -1
+    while calm < 3 and time.monotonic() < deadline:
+        time.sleep(0.2)
+        last, seen = seen, gauge("gw_requests") - seen0
+        calm = calm + 1 if seen == last and gauge("gw_queued") == gauge("gw_inflight") == 0 else 0
+    ends = [gauge(k) - was for k, was in zip(ENDS, ends0)]
     start = time.monotonic()
     status, _, _ = request(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", timeout=10)
     elapsed = time.monotonic() - start
     check(f"ушедшие из очереди сняты (в очереди было {queued}), следующий запрос — {elapsed:.1f} с",
-          queued > 0 and q1 - q0 >= 1 and (q1 - q0) + (u1 - u0) >= queued + inflight - 2 and gauge("gw_queued") == 0
-          and gauge("gw_inflight") <= 1 and status == 200 and elapsed < 2.0,
-          f"gw_abandoned_queued +{q1 - q0}, gw_abandoned_upstream +{u1 - u0}, gw_queued {gauge('gw_queued')}, gw_inflight {gauge('gw_inflight')}, {status}")
+          queued > 0 and calm >= 3 and ends[0] >= 1 and seen >= queued + inflight and sum(ends) >= seen
+          and status == 200 and elapsed < 2.0,
+          f"запросов {seen}, у программы было {inflight}, покой {calm >= 3}, "
+          f"{dict(zip(ENDS, ends))}, {status}")
 
 # Обзор, третья очередь: тело по байту в секунду — 408 после окна скорости
 # (раньше срок был только на каждое чтение, и место держалось без конца).

@@ -121,6 +121,8 @@ struct PoolEntry {
     /// Когда соединение отдано обработчику, мкс (`should_yield`: очередь
     /// обработчиков по кругу).
     claimed_at: u64,
+    /// С какого времени сокет сброшен, а RST ещё не ушёл.
+    reset_at: Option<u64>,
 }
 
 /// Не применяются ли к адресу лимиты на IP: адреса этой машины (петля и
@@ -754,6 +756,7 @@ fn new_entry(rx: alloc::vec::Vec<u8>, tx: usize) -> PoolEntry {
         finished: false,
         protected: false,
         claimed_at: 0,
+        reset_at: None,
     }
 }
 
@@ -926,12 +929,34 @@ pub fn remove_pool(port: u16) {
         Some(pool)
     });
     if let Some(pool) = pool {
+        // Клиенту, для которого соединение установлено, — RST: его запрос уже
+        // подтверждён, и без сброса он ждал бы ответа вечно.
+        let mut resets = alloc::vec::Vec::new();
         net::with(|net| {
             for e in &pool.entries {
-                net.sockets.get_mut::<tcp::Socket>(e.handle).release_buffers();
-                net.sockets.remove(e.handle);
+                let socket = net.sockets.get_mut::<tcp::Socket>(e.handle);
+                // У сброшенного сокета собеседник есть, пока не ушёл RST.
+                let open = !matches!(socket.state(), State::Listen | State::SynReceived);
+                if open && socket.remote_endpoint().is_some() {
+                    socket.abort();
+                    resets.push(e.handle);
+                } else {
+                    socket.release_buffers();
+                    net.sockets.remove(e.handle);
+                }
             }
         });
+        if !resets.is_empty() {
+            crate::executor::spawn(async move {
+                crate::timer::sleep_ms(RESET_WAIT_US / 1000).await;
+                net::with(|net| {
+                    for handle in resets {
+                        net.sockets.get_mut::<tcp::Socket>(handle).release_buffers();
+                        net.sockets.remove(handle);
+                    }
+                });
+            });
+        }
         metrics::CONN_QUEUED.sub(pool.queue.len() as u64);
         mark_dirty();
     }
@@ -1013,6 +1038,9 @@ static DIRTY: AtomicBool = AtomicBool::new(true);
 static LAST_MAINTAIN_US: AtomicU64 = AtomicU64::new(0);
 /// Обход без изменений — не реже (тайм-аут полуоткрытых, `syn_since`).
 const MAINTAIN_PERIOD_US: u64 = 100_000;
+/// Сколько сброшенный сокет ждёт отправки RST, прежде чем снова слушать или
+/// уйти из набора сокетов.
+const RESET_WAIT_US: u64 = 100_000;
 
 /// Отметка для [`maintain`]: опрос сети что-то изменил, сокет вернулся в пул,
 /// пул создан или удалён.
@@ -1076,13 +1104,13 @@ pub fn maintain() {
             for handle in changed {
                 if let Some(k) = pools.iter().position(|p| p.slot.contains_key(&handle)) {
                     let i = pools[k].slot[&handle];
-                    arrived[k] += visit(&mut pools[k], i, n, now, false) as usize;
+                    arrived[k] += visit(&mut pools[k], i, n, now) as usize;
                 }
             }
             if full {
                 for (k, pool) in pools.iter_mut().enumerate() {
                     for i in 0..pool.entries.len() {
-                        arrived[k] += visit(pool, i, n, now, true) as usize;
+                        arrived[k] += visit(pool, i, n, now) as usize;
                     }
                 }
             }
@@ -1122,9 +1150,8 @@ pub fn maintain() {
 
 /// Обход одной записи пула: слушать снова, лимит на IP и справедливая доля
 /// для нового клиента, тайм-аут рукопожатия, очередь установленных.
-/// `full` — обход всех сокетов, раз в [`MAINTAIN_PERIOD_US`]. `true` —
-/// соединение только что встало в очередь.
-fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64, full: bool) -> bool {
+/// `true` — соединение только что встало в очередь.
+fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64) -> bool {
     let handle = pool.entries[i].handle;
     if pool.entries[i].claimed {
         // Клиент прислал FIN — с его стороны соединение закончено, хотя

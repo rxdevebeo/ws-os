@@ -1575,7 +1575,17 @@ class Burst(Conn):
     REQ = b"GET /healthz HTTP/1.1\r\nHost: wsos\r\n\r\n"
     acked = False
 
+    def __init__(self, *args):
+        super().__init__(*args)
+        # Кадры соединения: (время, направление, флаги, длина данных).
+        self.frames = []
+
+    def send_tcp(self, flags, payload=b"", options=b""):
+        self.frames.append((time.monotonic(), "->", flags, len(payload)))
+        super().send_tcp(flags, payload, options)
+
     def segment(self, seq, ack, flags, payload):
+        self.frames.append((time.monotonic(), "<-", flags, len(payload)))
         first = self.rcv_nxt is None
         super().segment(seq, ack, flags, payload)
         if self.reset:
@@ -1660,9 +1670,10 @@ def synflood(lab):
     check(after.get("syn_cookie_mode", 0) > base.get("syn_cookie_mode", 0) and sent > 0,
           f"флуд: порт перешёл в режим cookie, отправлено {sent} SYN-ACK с cookie",
           f"режима cookie не было: syn_cookie_mode {after.get('syn_cookie_mode')}, sent {sent}")
-    # На медленной машине полуоткрытое флуда успевает истечь, и клиент попадает
-    # на его место без cookie.
-    check(ok == 5 and good >= 3,
+    # Сколько из них по cookie, зависит от скорости машины: на медленной
+    # полуоткрытое флуда успевает истечь, и клиент попадает на его место без
+    # cookie. Что cookie принимаются, проверяется по всему прогону ниже.
+    check(ok == 5,
           f"честные клиенты во время флуда: 5 из 5 запросов прошли, принято по cookie {good}",
           f"честные клиенты: прошло {ok} из 5 ({[r and r[0] for r in results]}), принято по cookie {good}")
 
@@ -1688,10 +1699,12 @@ def synflood(lab):
 
     # Пачка соединений с одного адреса, часть — по cookie. Лимит на адрес тут
     # проверяется уже после рукопожатия, и отказ обязан дойти до клиента:
-    # иначе тот, чьи данные подтверждены, ждёт ответа вечно.
+    # иначе тот, чьи данные подтверждены, ждёт ответа вечно. Пачек много: RST
+    # терялся, когда сброс попадал на полный обход пула, у одного соединения
+    # из тысячи (23 декабря 2026).
     stuck = served = refused = 0
-    for n in range(8):
-        burst = [Burst(lab, lab.client(210 + n), random.randrange(1024, 65535), 65535) for _ in range(12)]
+    for n in range(24):
+        burst = [Burst(lab, lab.client(210 + n % 8), random.randrange(1024, 65535), 65535) for _ in range(12)]
         flood(300)
         for c in burst:
             lab.conns[(c.src, c.port)] = c
@@ -1707,14 +1720,18 @@ def synflood(lab):
         stuck += len(lost)
         for c in lost:
             print(f"  завис: SYN-ACK {c.rcv_nxt is not None}, данные подтверждены {c.acked}")
+            t0 = c.frames[0][0]
+            print("    " + " ".join(f"{t - t0:.2f}{way}{flags:#x}/{size}" for t, way, flags, size in c.frames))
         for c in burst:
             c.close()
     check(stuck == 0 and served > 0,
-          f"96 соединений пачками по 12 с адреса: ответ {served}, отказ {refused}, зависших нет",
-          f"зависло {stuck} из 96 (ответ {served}, отказ {refused})")
+          f"288 соединений пачками по 12 с адреса: ответ {served}, отказ {refused}, зависших нет",
+          f"зависло {stuck} из 288 (ответ {served}, отказ {refused})")
 
     lab.pump(5.0)
     burst_ok = metrics(lab).get("syn_cookies_ok", 0)
+    by_cookie = burst_ok - base.get("syn_cookies_ok", 0)
+    check(by_cookie > 0, f"за прогон принято по cookie {by_cookie}", "по cookie не принято ни одно соединение")
     # ACK с подобранным номером: соединения нет, ответ — RST.
     forged = 0
     for i in range(20):
