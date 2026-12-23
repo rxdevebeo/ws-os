@@ -233,6 +233,7 @@ class App:
     variants = ("l", "p")
     public = False  # есть ли вариант T
     dns = False     # сервису нужны имена и без варианта T
+    synced = True   # подтверждает запись после fsync; False — может потерять последние секунды
     usual = ""      # отказы в логе, которые сервису не мешают: образец
 
     # Сборка: файлы — в b.out, в выпуске это /app/ИМЯ.
@@ -581,6 +582,7 @@ class State:
                 now = time.time()
                 self.gap, self.last_ok = max(self.gap, now - self.last_ok), now
                 self.confirmed.append(mark)
+                self.times[mark] = now
             except Exception as e:  # сбой — то, что проверяется
                 self.failed += 1
                 k = short(e)[:120]
@@ -626,11 +628,11 @@ def ready(s, limit=90, alive=lambda: True):
         time.sleep(1)
 
 
-def fault(states, act, settle=60):
+def fault(states, act, settle=60, power=False):
     """Сбой под записью: сколько каждый сервис молчал, что потерял, ожил ли сам."""
     run = "m" + os.urandom(4).hex()
     for s in states:
-        s.confirmed, s.failed, s.gap, s.errors = [], 0, 0.0, {}
+        s.confirmed, s.times, s.failed, s.gap, s.errors = [], {}, 0, 0.0, {}
         s.stop.clear()
     threads = [threading.Thread(target=s.writer, args=(run,), daemon=True) for s in states]
     for t in threads:
@@ -662,6 +664,12 @@ def fault(states, act, settle=60):
                             break
             except Exception as e:
                 r["error"] = "проверка записей: " + short(e)
+        if lost and power and not s.app.synced:
+            # Программа не зовёт fsync: последние секунды до сброса питания том не обещает.
+            at = sorted([began, *s.times.values()])
+            off = max(zip(at, at[1:]), key=lambda x: x[1] - x[0])[0]  # перед самым долгим молчанием
+            tail = [m for m in lost if off - 6 <= s.times[m] <= off]
+            r["unsynced"], lost = len(tail), [m for m in lost if m not in tail]
         if lost:
             r["error"] = f"потеряно {len(lost)}{'+' * (len(lost) == 3)} из {len(s.confirmed)}: {lost}"
         out[s.id] = r
@@ -841,7 +849,7 @@ def run(group, args):
             for s in alive:
                 with contextlib.suppress(Failed):  # кто не ожил, скажет fault
                     ready(s)
-        record("reset", fault(alive, reset, 90))
+        record("reset", fault(alive, reset, 90, power=True))
         # Три сброса за час ядро приняло бы за цикл падений.
         console("boot", "confirm")
     if "denied" in steps:

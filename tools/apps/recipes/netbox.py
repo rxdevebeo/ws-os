@@ -51,7 +51,7 @@ threading.Thread(target=plan, daemon=True).start()
 while True:
     try:
         for job, kwargs in registry["system_jobs"].items(): job.enqueue_once(**kwargs)
-        Worker([django_rq.get_queue(n) for n in names], connection=django_rq.get_connection("default"), maintenance_interval=20).work(with_scheduler=False, logging_level="WARNING")
+        Worker([django_rq.get_queue(n) for n in names], connection=django_rq.get_connection("default"), maintenance_interval=20, worker_ttl=35).work(with_scheduler=False, logging_level="WARNING")
         break
     except Exception as e:
         print("worker:", e, flush=True); time.sleep(1)

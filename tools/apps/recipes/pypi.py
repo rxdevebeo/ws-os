@@ -8,6 +8,7 @@ class Recipe(PyApp):
     services = ()
     variants = ("l",)
     memory = 256
+    synced = False
 
     def build(self, b):
         self.pip(b, "pypiserver=={V}", "passlib")

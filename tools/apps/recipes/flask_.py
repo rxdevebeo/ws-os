@@ -51,13 +51,15 @@ sys.path[:0] = [os.environ["APP_DIR"]]
 import notes
 with notes.db.begin() as c: c.execute(notes.text("create table if not exists notes (title varchar(200) primary key)"))
 '''
+# Valkey отдаёт задание и соединению, оборванному сбросом питания. RQ находит такие
+# между ожиданиями новых заданий, а одно ожидание длится worker_ttl - 15 с.
 WORKER = '''import os, sys, time
 sys.path[:0] = [os.environ["APP_DIR"]]
 import notes
 from rq import SimpleWorker, Queue
 while True:
     try:
-        SimpleWorker([Queue(connection=notes.redis())], connection=notes.redis(), maintenance_interval=20).work(with_scheduler=False, logging_level="WARNING")
+        SimpleWorker([Queue(connection=notes.redis())], connection=notes.redis(), maintenance_interval=20, worker_ttl=35).work(with_scheduler=False, logging_level="WARNING")
         break
     except Exception as e:
         print("worker:", e, flush=True); time.sleep(1)
