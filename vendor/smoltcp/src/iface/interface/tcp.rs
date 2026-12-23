@@ -37,6 +37,24 @@ impl InterfaceInner {
             &checksum_caps
         ));
 
+        // WSOS: while the port hands out SYN cookies, a SYN of no connection
+        // gets one even if a socket listens: under a flood every SYN took a
+        // socket only to be evicted, and that costs five times as much as the
+        // answer. The free sockets are left to the clients that return the
+        // cookie. The kernel's own connections keep the usual way.
+        #[cfg(feature = "alloc")]
+        if tcp_repr.control == TcpControl::Syn
+            && tcp_repr.ack_number.is_none()
+            && src_addr != dst_addr
+            && !core::net::IpAddr::from(src_addr).is_loopback()
+            && sockets
+                .tcp_connection(&(src_addr, tcp_repr.src_port, dst_addr, tcp_repr.dst_port))
+                .is_none()
+            && let Some(reply) = self.syn_cookie(&ip_repr, &tcp_repr)
+        {
+            return Some(reply);
+        }
+
         // WSOS: the connection's socket, or a listening one for a segment that
         // is not an answer, without a walk over the set (`SocketSet::tcp_index`).
         #[cfg(feature = "alloc")]
@@ -64,17 +82,7 @@ impl InterfaceInner {
             && tcp_repr.ack_number.is_none()
             && crate::socket::tcp::drop_unmatched_syn(src_addr, dst_addr, tcp_repr.dst_port)
         {
-            let local = IpEndpoint::new(dst_addr, tcp_repr.dst_port);
-            let remote = IpEndpoint::new(src_addr, tcp_repr.src_port);
-            let client_mss = tcp_repr.max_seg_size.unwrap_or(536);
-            let cookie = crate::socket::tcp::syn_cookies().and_then(|c| {
-                (c.make)(local, remote, tcp_repr.seq_number.0 as u32, client_mss)
-            });
-            let our_mss = (self.ip_mtu() - ip_repr.header_len() - 20).min(u16::MAX as usize) as u16;
-            return cookie.map(|cookie| {
-                let (ip, tcp) = tcp::Socket::cookie_reply(&ip_repr, &tcp_repr, cookie, our_mss);
-                Packet::new(ip, IpPayload::Tcp(tcp))
-            });
+            return self.syn_cookie(&ip_repr, &tcp_repr);
         }
 
         // WSOS: ACK на SYN cookie — соединение принимает свободный
@@ -115,6 +123,19 @@ impl InterfaceInner {
             let (ip, tcp) = tcp::Socket::rst_reply(&ip_repr, &tcp_repr);
             Some(Packet::new(ip, IpPayload::Tcp(tcp)))
         }
+    }
+
+    /// WSOS: a SYN-ACK whose number is a cookie, if the port hands them out.
+    fn syn_cookie(&self, ip_repr: &IpRepr, tcp_repr: &TcpRepr) -> Option<Packet<'static>> {
+        let cookie = (crate::socket::tcp::syn_cookies()?.make)(
+            IpEndpoint::new(ip_repr.dst_addr(), tcp_repr.dst_port),
+            IpEndpoint::new(ip_repr.src_addr(), tcp_repr.src_port),
+            tcp_repr.seq_number.0 as u32,
+            tcp_repr.max_seg_size.unwrap_or(536),
+        )?;
+        let our_mss = (self.ip_mtu() - ip_repr.header_len() - 20).min(u16::MAX as usize) as u16;
+        let (ip, tcp) = tcp::Socket::cookie_reply(ip_repr, tcp_repr, cookie, our_mss);
+        Some(Packet::new(ip, IpPayload::Tcp(tcp)))
     }
 
     /// WSOS: gives the segment to its socket.

@@ -273,6 +273,12 @@ impl NetDevice {
         self.state.borrow_mut().budget = RX_BUDGET;
     }
 
+    /// Опрос принял столько кадров, сколько можно за раз, — считая и те, что
+    /// отбросил фильтр.
+    pub fn exhausted(&self) -> bool {
+        self.state.borrow().budget == 0
+    }
+
     /// Конец опроса сети: устройство узнаёт о поставленных кадрах и буферах
     /// (ENA — один звонок на очередь за опрос).
     pub fn end_poll(&self) {

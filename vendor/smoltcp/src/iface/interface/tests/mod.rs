@@ -303,6 +303,83 @@ pub fn tcp_listen_drops_unspecified_src() {
     assert!(sockets.get_mut::<tcp::Socket>(handle).is_listening());
 }
 
+// WSOS: while a port hands out SYN cookies, a SYN gets one and leaves the
+// listening socket alone; the client that returns the cookie takes the socket.
+// A port without cookies and the kernel's own connections go the usual way.
+#[test]
+#[cfg(all(feature = "alloc", feature = "medium-ip", feature = "socket-tcp", feature = "proto-ipv4"))]
+pub fn tcp_syn_cookie_before_listener() {
+    use crate::socket::tcp;
+
+    const COOKIE_PORT: u16 = 4242;
+    const COOKIE: i32 = 0x1234_5678;
+    // One for the whole process: other tests do not use this port.
+    let _ = tcp::set_syn_cookies(tcp::SynCookies {
+        make: |local, _, _, _| (local.port == COOKIE_PORT).then_some(COOKIE as u32),
+        check: |local, _, _, n| (local.port == COOKIE_PORT && n == COOKIE as u32).then_some(1460),
+    });
+    let own = Ipv4Address::new(127, 0, 0, 1);
+    let stranger = Ipv4Address::new(192, 0, 2, 7);
+    for (port, src_addr, cookie) in [
+        (COOKIE_PORT, stranger, true),
+        (1234, stranger, false),
+        (COOKIE_PORT, Ipv4Address::new(127, 0, 0, 2), false),
+        (COOKIE_PORT, own, false),
+    ] {
+        let (mut iface, mut sockets, _) = setup(Medium::Ip);
+        let handle = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 64]),
+            tcp::SocketBuffer::new(vec![0; 64]),
+        ));
+        sockets.get_mut::<tcp::Socket>(handle).listen(port).unwrap();
+        let mut send = |sockets: &mut SocketSet, control, seq, ack_number| {
+            let tcp = TcpRepr {
+                src_port: 65000,
+                dst_port: port,
+                control,
+                seq_number: TcpSeqNumber(seq),
+                ack_number,
+                window_len: 1024,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            };
+            let mut bytes = vec![0u8; tcp.buffer_len()];
+            tcp.emit(
+                &mut TcpPacket::new_unchecked(&mut bytes),
+                &src_addr.into(),
+                &own.into(),
+                &ChecksumCapabilities::default(),
+            );
+            let ip = IpRepr::Ipv4(Ipv4Repr {
+                src_addr,
+                dst_addr: own,
+                next_header: IpProtocol::Tcp,
+                payload_len: tcp.buffer_len(),
+                hop_limit: 64,
+            });
+            iface
+                .inner
+                .process_tcp(sockets, PacketMeta::default(), false, ip, &bytes)
+                .is_some()
+        };
+        let answered = send(&mut sockets, TcpControl::Syn, 0, None);
+        assert_eq!(answered, cookie, "{port} {src_addr}");
+        let state = sockets.get_mut::<tcp::Socket>(handle).state();
+        if !cookie {
+            assert_eq!(state, tcp::State::SynReceived, "{port} {src_addr}");
+            continue;
+        }
+        assert_eq!(state, tcp::State::Listen);
+        send(&mut sockets, TcpControl::None, 1, Some(TcpSeqNumber(COOKIE + 1)));
+        let state = sockets.get_mut::<tcp::Socket>(handle).state();
+        assert_eq!(state, tcp::State::Established);
+    }
+}
+
 // WSOS: a checksum verified by the device is not computed again; without the
 // verdict a bad checksum drops the segment.
 #[test]

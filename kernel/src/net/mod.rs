@@ -484,6 +484,7 @@ pub fn poll() -> bool {
         notify::begin_batch();
         mailbox::drain(net);
         let mut changed = false;
+        let mut flood = false;
         // Кадры петли, отправленные на шаге отправки, принимаются на следующем
         // круге. Кругов не больше LOOP_ROUNDS: остаток — на следующей итерации
         // исполнителя (он не засыпает, пока очередь петли не пуста).
@@ -496,6 +497,7 @@ pub fn poll() -> bool {
                 changed |= l.iface.poll(now(), &mut l.device, &mut net.sockets)
                     == smoltcp::iface::PollResult::SocketStateChanged;
             }
+            flood |= net.any_device(NetDevice::exhausted);
             if !net.any_device(NetDevice::has_looped) {
                 break;
             }
@@ -551,7 +553,11 @@ pub fn poll() -> bool {
         TOUCHED.store(REPOLL_ON_RING_FULL && blocked, Ordering::Relaxed);
         RING_BLOCKED.store(blocked, Ordering::Relaxed);
         LAST_POLL_US.store(start, Ordering::Relaxed);
-        if metrics::RX_FRAMES.get() != rx {
+        // Отброшенные фильтром в `RX_FRAMES` не входят, и одиночный мусор
+        // простою не мешает. Но под их потоком CPU 0 засыпал до тика, а кольцо
+        // приёма (256 кадров) переполнялось за это время: терялись и честные
+        // кадры — потолок в 256 тысяч в секунду при простое процессора.
+        if flood || metrics::RX_FRAMES.get() != rx {
             LAST_RX_US.store(start, Ordering::Relaxed);
         }
         if changed || metrics::RX_FRAMES.get() != rx {

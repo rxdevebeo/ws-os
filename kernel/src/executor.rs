@@ -401,6 +401,7 @@ impl Executor {
                 interrupts::disable();
                 if READY.lock().is_empty()
                     && !net::has_pending()
+                    && !net::has_input()
                     && !crate::nvme::interrupt_pending()
                     && crate::smp::bsp_may_halt()
                 {

@@ -432,6 +432,9 @@ struct Pool {
     /// одна задача приёма на порт, обработчик — на соединение). Без счёта
     /// свободный обработчик — тот, кто ждёт в `accept` (`acceptors`).
     free_handlers: usize,
+    /// Режим SYN cookies: с какого времени и с какого числа выданных cookie
+    /// идёт счёт, не кончился ли флуд ([`update_cookie_mode`]).
+    cookies_since: (u64, u64),
 }
 
 fn bump<K: Ord>(map: &mut BTreeMap<K, usize>, key: K, up: bool) {
@@ -469,6 +472,7 @@ impl Pool {
             claimed_total: 0,
             listening: 0,
             half_open: 0,
+            cookies_since: (0, 0),
             half_open_by: BTreeSet::new(),
             admitted: BTreeMap::new(),
             next_seq: 0,
@@ -1118,7 +1122,7 @@ pub fn maintain() {
             for (k, pool) in pools.iter_mut().enumerate() {
                 evict_half_open(pool, n);
                 if matches!(pool.listen, Listen::Any | Listen::Public) {
-                    update_cookie_mode(pool);
+                    update_cookie_mode(pool, now);
                 }
                 // Только новое соединение в очереди: соединения, которые ждут
                 // (программе не хватает кучи на accept), будили бы ждущих на
@@ -1242,17 +1246,21 @@ fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64) -> bool {
     }
     pool.set_free(i, matches!(state, State::Listen | State::Closed));
     match state {
-        // Сброшен, а RST ещё не ушёл (его отправит следующий опрос): `listen`
-        // стёр бы его. Так терялись отказы по лимиту на адрес: сокет, принятый
-        // по SYN cookie, стоит в списке обхода дважды, и клиент, для которого
-        // соединение установлено, ждал ответа вечно (замер 19 декабря 2026:
-        // половина соединений wrk). Полный обход не ждёт: без адреса соседа
-        // RST не уйдёт никогда, а сокет пулу нужен.
-        State::Closed if remote.is_some() && !full => {
-            touch(handle);
-            false
-        }
         State::Closed => {
+            // Сброшен, а RST ещё не ушёл (его отправит следующий опрос):
+            // `listen` стёр бы его, и клиент, чей запрос уже подтверждён,
+            // ждал бы ответа вечно (замеры 19 и 23 декабря 2026). Полный обход
+            // ждёт тоже: он идёт сразу за обходом изменений, который сокет и
+            // сбросил. Не дольше `RESET_WAIT_US`: без адреса соседа RST не
+            // уйдёт никогда, а сокет пулу нужен.
+            if remote.is_some() {
+                let since = *pool.entries[i].reset_at.get_or_insert(now);
+                if now.saturating_sub(since) < RESET_WAIT_US {
+                    touch(handle);
+                    return false;
+                }
+            }
+            pool.entries[i].reset_at = None;
             pool.set_queued(i, None);
             pool.set_remote(i, None);
             let socket = n.sockets.get_mut::<tcp::Socket>(handle);
@@ -1384,15 +1392,16 @@ fn evict_half_open_of(pool: &mut Pool, i: usize, n: &mut net::Net) {
 
 /// Порты в режиме SYN cookies (FAILURES С5), бит на порт: в пуле, открытом
 /// снаружи (сервер и SSH ядра, терминатор TLS, входная точка),
-/// полуоткрытых не меньше четверти сокетов. Тогда SYN, которому не досталось
-/// слушающего сокета, получает SYN-ACK с номером-cookie (`net/isn.rs`), а не
-/// тишину: честный клиент заканчивает рукопожатие и без места в пуле, и его
-/// ACK занимает первый освободившийся сокет. Режим снимается, когда
-/// полуоткрытых меньше восьмой части (без дрожания на границе). Читает
+/// полуоткрытых не меньше четверти сокетов. Тогда SYN получает SYN-ACK с
+/// номером-cookie (`net/isn.rs`) и сокета не занимает: честный клиент
+/// заканчивает рукопожатие и без места в пуле, и его ACK занимает свободный
+/// сокет. Режим снимается, когда полуоткрытых меньше восьмой части (без
+/// дрожания на границе), а cookie за секунду выдано меньше восьмой части пула:
+/// полуоткрытых в этом режиме не прибавляется, хотя флуд идёт. Читает
 /// хук smoltcp во время опроса сети — без захвата `POOLS`.
 static COOKIE_PORTS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 
-fn update_cookie_mode(pool: &Pool) {
+fn update_cookie_mode(pool: &mut Pool, now: u64) {
     let (word, bit) = (
         &COOKIE_PORTS[usize::from(pool.port / 64)],
         1u64 << (pool.port % 64),
@@ -1401,6 +1410,7 @@ fn update_cookie_mode(pool: &Pool) {
     let size = pool.entries.len();
     if !on && pool.half_open * 4 >= size && pool.half_open > 0 {
         word.fetch_or(bit, Ordering::Relaxed);
+        pool.cookies_since = (now, metrics::SYN_COOKIES_SENT.get());
         metrics::SYN_COOKIE_MODE.inc();
         log!(
             "net",
@@ -1410,6 +1420,16 @@ fn update_cookie_mode(pool: &Pool) {
             size
         );
     } else if on && pool.half_open * 8 < size {
+        // Счёт общий на все порты: флуд на соседний лишь продлит режим.
+        let sent = metrics::SYN_COOKIES_SENT.get();
+        let (since, before) = pool.cookies_since;
+        if (sent - before) * 8 >= size as u64 {
+            pool.cookies_since = (now, sent);
+            return;
+        }
+        if now.saturating_sub(since) < 1_000_000 {
+            return;
+        }
         word.fetch_and(!bit, Ordering::Relaxed);
         log!("net", "port {}: SYN cookies off", pool.port);
     }
