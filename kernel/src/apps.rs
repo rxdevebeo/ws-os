@@ -261,12 +261,17 @@ pub fn release_single(name: &str) {
     SINGLE.lock().retain(|(n, _)| n != name);
 }
 
-/// Поколения, у которых задание `before` не прошло при подмене: подмена
-/// отменяется (при загрузке задание повторяется — FAILURES П1).
-static JOB_FAILED: IrqMutex<Vec<u32>> = IrqMutex::new("failed generations", Vec::new());
+/// Поколения, у которых задание `before` не прошло при подмене, с именем
+/// задания и кодом: подмена отменяется (при загрузке задание повторяется —
+/// FAILURES П1).
+static JOB_FAILED: IrqMutex<Vec<(u32, &'static str, i32)>> =
+    IrqMutex::new("failed generations", Vec::new());
 
-pub fn job_failed(generation: u32) -> bool {
-    JOB_FAILED.lock().contains(&generation)
+/// Первое не прошедшее задание поколения: имя и код.
+pub fn job_failed(generation: u32) -> Option<(&'static str, i32)> {
+    let failed = JOB_FAILED.lock();
+    let first = failed.iter().find(|(g, ..)| *g == generation)?;
+    Some((first.1, first.2))
 }
 /// Манифест есть, но не разобран: загрузка нездорова (`boot.rs`), пробный
 /// выпуск с таким манифестом откатывается.
@@ -1583,7 +1588,9 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                     "job-failed",
                     &alloc::format!("{} code {code}", job.process.name),
                 );
-                JOB_FAILED.lock().push(generation);
+                JOB_FAILED
+                    .lock()
+                    .push((generation, job.process.name.as_str(), code));
                 return;
             }
             {

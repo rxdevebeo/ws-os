@@ -244,7 +244,7 @@ echo "ok   проба выпуска: вызов вне профиля — ENOSY
 out=$(console release confirm </dev/null) || fail "release confirm: $out"
 wait_log "swap: generation 0 freed" 30 || fail "поколение 0 не освобождено после подтверждения: $(grep -a 'swap:' "$log")"
 out=$(deploy bad --live) && fail "выпуск с падающим before подменён: $out"
-grep -q "a before job failed: the release is cancelled" <<<"$out" || fail "bad: $out"
+grep -q "before job [a-z-]* failed with code 3 (its output: ssh HOST log): the release is cancelled" <<<"$out" || fail "bad: $out"
 [[ $(get /) == v2 ]] || fail "после неудачи не v2: $(get / || true)"
 out=$(console release </dev/null)
 grep -q "trial" <<<"$out" && fail "неудачный выпуск остался на пробе: $out"

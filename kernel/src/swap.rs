@@ -432,7 +432,7 @@ pub async fn apply_held(
         // Совместимая миграция могла примениться наполовину: старые
         // экземпляры писали рядом, поэтому том к снимку сам не возвращается.
         let hint = match crate::migrate::for_release(&sha256) {
-            Some(r) if apps::job_failed(generation) => alloc::format!(
+            Some(r) if apps::job_failed(generation).is_some() => alloc::format!(
                 "the migration may be partly applied: ssh HOST volume restore {} returns /data to the state before it ({})\n",
                 r.snapshot,
                 r.loss()
@@ -923,8 +923,10 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
     .map(|(name, _)| name)
     .collect();
     loop {
-        if apps::job_failed(generation) {
-            return Err(String::from("a before job failed"));
+        if let Some((job, code)) = apps::job_failed(generation) {
+            return Err(alloc::format!(
+                "before job {job} failed with code {code} (its output: ssh HOST log)"
+            ));
         }
         if !waits_jobs.is_empty() {
             waits_jobs.retain(|name| !apps::jobs_done(generation, name));

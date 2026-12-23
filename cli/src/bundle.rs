@@ -40,6 +40,8 @@ struct Cpio {
     sealed: bool,
     /// Наибольшее время файла, с; 0 — без времени.
     newest: u32,
+    /// Файлы `.env*`, которые в архив не пошли.
+    left: Vec<String>,
 }
 
 /// `SOURCE_DATE_EPOCH`, если задано число.
@@ -58,6 +60,7 @@ impl Cpio {
             follow: false,
             sealed: false,
             newest: 0,
+            left: Vec::new(),
         }
     }
 
@@ -145,6 +148,10 @@ impl Cpio {
             }
             let name = name_bytes(&item.file_name())?;
             if skip(&name) {
+                if name.starts_with(b".env") {
+                    let rel = join(prefix, &name);
+                    self.left.push(String::from_utf8_lossy(&rel).into_owned());
+                }
                 continue;
             }
             if self.sealed {
@@ -243,27 +250,29 @@ fn executable(_meta: &fs::Metadata, data: &[u8]) -> bool {
 /// Архив cpio каталога `dir` без времени файлов (база): файлы — от корня
 /// архива.
 pub fn cpio(dir: &Path) -> Result<Vec<u8>, String> {
-    archive(dir, b"", 0, |_| false)
+    Ok(archive(dir, b"", 0, |_| false)?.0)
 }
 
 /// Архив `dir` со временем файлов (`--rootfs`).
 pub fn cpio_dated(dir: &Path) -> Result<Vec<u8>, String> {
-    archive(dir, b"", newest(), |_| false)
+    Ok(archive(dir, b"", newest(), |_| false)?.0)
 }
 
+/// Архив и файлы `.env*`, которые в него не пошли.
 fn archive(
     dir: &Path,
     prefix: &[u8],
     newest: u32,
     skip: fn(&[u8]) -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Vec<String>), String> {
     if !dir.is_dir() {
         return Err(format!("{}: not a directory", dir.display()));
     }
     let mut c = Cpio::new();
     c.newest = newest;
     c.tree(dir, prefix, skip)?;
-    Ok(c.finish())
+    let left = std::mem::take(&mut c.left);
+    Ok((c.finish(), left))
 }
 
 /// Архив секретов: вместо ссылки — файл, на который она ведёт. Ядро ссылок в
@@ -296,8 +305,35 @@ pub fn app_skipped(name: &[u8]) -> bool {
 }
 
 /// Слой приложения: каталог `app` в `/app` выпуска, без [`app_skipped`].
+/// О пропущенных `.env*` говорит: программа, которой нужен сам файл, на
+/// машине ищет его и не находит.
 pub fn app_layer(app: &Path) -> Result<Vec<u8>, String> {
-    archive(app, b"app", newest(), app_skipped)
+    let (layer, left) = archive(app, b"app", newest(), app_skipped)?;
+    if let Some(note) = left_out(&left) {
+        eprintln!("wsos: {note}");
+    }
+    Ok(layer)
+}
+
+/// Строка о файлах `.env*`, не попавших в выпуск. Чужие пакеты держат свои
+/// образцы таких файлов: о них — молча.
+fn left_out(left: &[String]) -> Option<String> {
+    let own: Vec<&str> = left
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.split('/').any(|d| d == "node_modules" || d == "vendor"))
+        .collect();
+    let (first, rest) = own.split_at(own.len().min(3));
+    let more = match rest.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    (!first.is_empty()).then(|| {
+        format!(
+            "not in the release: {}{more} (such files usually hold secrets). Give the values with env or secrets of the manifest; a file the program reads itself needs another name",
+            first.join(", ")
+        )
+    })
 }
 
 /// Архив базы: каталог — укладывается, файл — готовый архив (`OUT.base`).
@@ -674,7 +710,7 @@ mod tree_tests {
         symlink("lib", app.join("l")).unwrap();
         assert_eq!(
             cpio_dated(&d.join("layer")).unwrap(),
-            archive(&app, b"app", newest(), |_| false).unwrap()
+            archive(&app, b"app", newest(), |_| false).unwrap().0
         );
         let _ = fs::remove_dir_all(&d);
     }
@@ -717,6 +753,22 @@ mod tree_tests {
             let at = archive.windows(data.len()).position(|w| w == data.as_bytes());
             assert_eq!(at.unwrap() % ALIGN, 0, "{n}");
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn left_out_names_own_env_files() {
+        let of = |l: &[&str]| left_out(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&["app/node_modules/x/.env", "app/vendor/y/.env.dist"]), None);
+        assert!(of(&["app/.env"]).unwrap().starts_with("not in the release: app/.env (such"));
+        let many = of(&["app/.env", "app/vendor/.env", "app/b/.env", "app/c/.env", "app/d/.env.x"]);
+        assert!(many.unwrap().contains("app/.env, app/b/.env, app/c/.env and 1 more ("));
+        let d = scratch("left");
+        fs::create_dir_all(d.join("api")).unwrap();
+        fs::write(d.join("api/.env"), "SECRET=1").unwrap();
+        assert_eq!(archive(&d, b"app", 0, app_skipped).unwrap().1, ["app/api/.env"]);
+        assert_eq!(archive(&d, b"", 0, |_| false).unwrap().1, [""; 0]);
         let _ = fs::remove_dir_all(&d);
     }
 
