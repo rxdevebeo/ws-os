@@ -252,21 +252,24 @@ pub fn load(
     let mut bytes = Vec::with_capacity((3 + argv.len() + envp.len() + 2 * AUX_COUNT) * 8);
     let mut word = |value: u64| bytes.extend_from_slice(&value.to_le_bytes());
     word(argv.len() as u64);
-    let mut execfn = 0;
-    for (i, arg) in argv.iter().enumerate() {
-        push(space, &[0])?;
-        let ptr = push(space, arg.as_bytes())?;
-        if i == 0 {
-            execfn = ptr;
+    // Порядок строк — как у Linux: путь для AT_EXECFN, ниже — окружение, ниже —
+    // `argv`; `argv` и окружение идут подряд по возрастанию. На это
+    // полагаются все, кто меняет заголовок процесса: libuv
+    // (`process.title`), `setproctitle`, PHP, Ruby и PostgreSQL пишут от
+    // `argv[0]` до конца последней строки.
+    push(space, &[0])?;
+    let execfn = push(space, argv.first().unwrap_or(&"").as_bytes())?;
+    let size = |list: &[&str]| list.iter().map(|s| s.len() + 1).sum::<usize>();
+    let block = alloc::vec![0u8; size(argv) + size(envp)];
+    let mut at = push(space, &block)?;
+    for list in [argv, envp] {
+        for s in list {
+            space.write_init(at, s.as_bytes())?;
+            word(at);
+            at += s.len() as u64 + 1;
         }
-        word(ptr);
+        word(0);
     }
-    word(0);
-    for e in envp {
-        push(space, &[0])?;
-        word(push(space, e.as_bytes())?);
-    }
-    word(0);
     let random_ptr = push(space, random)?;
 
     // vDSO (часы без системного вызова); не вышло — программа зовёт ядро.

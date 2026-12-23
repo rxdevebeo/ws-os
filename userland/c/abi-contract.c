@@ -858,11 +858,30 @@ static void append_later(void) {
     puts("ABI F_SETFL changes O_APPEND");
 }
 
+/* setproctitle, libuv and others write over argv[0]..end of the last string. */
+static void argument_strings(int argc, char **argv) {
+    char *at = argv[0];
+    for (int i = 0; i < argc; i++) {
+        require(argv[i] == at, "argv strings are adjacent, in order");
+        at += strlen(at) + 1;
+    }
+    require(argv[argc] == NULL, "argv ends with NULL");
+    for (char **e = argv + argc + 1; *e; e++) {
+        require(*e == at, "environment strings follow argv, in order");
+        at += strlen(at) + 1;
+    }
+    const char *exe = (const char *)getauxval(AT_EXECFN);
+    require(exe && exe >= at, "AT_EXECFN is a copy above the environment");
+    require(strlen(exe) > 0, "AT_EXECFN is not empty");
+    printf("ABI argument strings: %d\n", argc);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--memory-budget") == 0) {
         memory_budget();
         return 1;
     }
+    argument_strings(argc, argv);
     dynamic_elf();
     memory();
     mapping_rules(argv[0]);

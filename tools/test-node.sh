@@ -53,7 +53,7 @@ if [[ ${ONLY:-app} == app ]]; then
     tr -d '\r' <"$log" | grep -a "check\[[0-9]*\]: FAIL" && fail "check.mjs"
     grep -aq "check\[[0-9]*\]: exited with code 0" "$log" || fail "check.mjs: $(said 'check\[')"
     checks=$(tr -d '\r' <"$log" | grep -ac "check\[[0-9]*\]: ok ")
-    ((checks >= 18)) || fail "check.mjs: $checks проверок"
+    ((checks >= 19)) || fail "check.mjs: $checks проверок"
     echo "ok   check.mjs: $checks проверок; $(said 'ok version:' 1 | sed 's/.*ok version: //'); $(said 'ok no-processes:' 1 | sed 's/.*ok //')"
 
     [[ $(get "$app/") == *'"framework":"express"'* ]] || fail "express: $(get "$app/")"
@@ -66,7 +66,9 @@ if [[ ${ONLY:-app} == app ]]; then
     [[ $(curl -s -o /dev/null -w '%{http_code}' "$app/bad") == 500 ]] || fail "ошибка обработчика не 500"
     x=$(get "$app/work?n=100000")
     # Строка — одной записью: иначе ответы двадцати curl перемешаются.
-    seq 60 | xargs -P 20 -I{} sh -c 'r=$(curl -sf --max-time 120 "$0") && printf "%s\n" "$r"' "$app/work?n=100000" >out/test-node-work || fail "worker_threads под печатью: $(said 'web' 6)"
+    # Без KVM двадцать сразу не укладываются в срок ответа шлюза (60 с).
+    [[ ${WSOS_QEMU_ACCEL:-} == tcg ]] && workers=6 || workers=20
+    seq 60 | xargs -P "$workers" -I{} sh -c 'r=$(curl -sf --max-time 120 "$0") && printf "%s\n" "$r"' "$app/work?n=100000" >out/test-node-work || fail "worker_threads под печатью: $(said 'web' 6)"
     [[ $(sort -u out/test-node-work) == "$x" && $(wc -l <out/test-node-work) == 60 ]] || fail "worker_threads: ответы разные"
     seq 2000 | xargs -P 40 -n 50 sh -c 'for i; do echo "url = '"$app"'/"; echo "output = /dev/null"; done | curl -sS --fail --config -' _ || fail "2000 запросов"
     echo "ok   express: JSON, node:sqlite на томе, тело и файл 20 МБ, Range, 60 worker_threads, 2000 запросов в 40 соединений"

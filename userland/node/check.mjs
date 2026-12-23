@@ -46,6 +46,12 @@ if (!isMainThread) {
   };
 
   await check("version", () => `node ${process.version}, v8 ${process.versions.v8}, ${os.availableParallelism()} cpu, ${os.totalmem() >> 20} MiB`);
+  await check("title", () => {
+    // libuv пишет заголовок поверх строк argv: не подряд — затёр бы стек.
+    process.title = "wsos-check";
+    if (process.title !== "wsos-check") throw new Error(process.title);
+    return process.title;
+  });
   await check("jit", () => {
     let x = 0;
     for (let i = 0; i < 2e7; i++) x = (x + i * 7) | 0;
