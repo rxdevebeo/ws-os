@@ -781,7 +781,8 @@ impl State {
         ENOENT
     }
 
-    /// Можно ли завести имя `path`.
+    /// Годится ли имя `path`. Перенос на него места не требует: прежнее имя
+    /// освобождается ([`State::has_name`] — только для нового).
     fn may_create(&self, path: &str) -> Result<(), i64> {
         if path.len() > MAX_PATH || path.split('/').any(|c| c.len() > 255) {
             return Err(ENAMETOOLONG);
@@ -795,10 +796,29 @@ impl State {
             Some(Node::Dir) => {}
             _ => return Err(self.missing(path)),
         }
-        if self.names.len() >= MAX_NAMES || !crate::memory::heap_allows(1024) {
+        Ok(())
+    }
+
+    /// Есть ли место ещё одному имени.
+    fn has_name(&self, path: &str) -> Result<(), i64> {
+        if self.names.len() >= self.names_for(area_of(path)) || !crate::memory::heap_allows(1024) {
             return Err(ENOSPC);
         }
         Ok(())
+    }
+
+    /// До скольких имён всех программ заводит новые область `area`: обещанное
+    /// соседям она не займёт ([`wsos_store::room`]). Имена идут и без места на
+    /// диске, поэтому `db_mib` от этого не спасает.
+    fn names_for(&self, area: &str) -> usize {
+        let others = || {
+            let others = self.areas.iter().filter(move |(name, _)| name.as_str() != area);
+            others.map(|(_, u)| {
+                let most = if u.max_pages > 0 { MAX_NAMES } else { 0 };
+                (u.names as u64, most as u64)
+            })
+        };
+        room::limit(MAX_NAMES as u64, self.names.len() as u64, 1, others) as usize
     }
 
     fn usage(&mut self, path: &str) -> Result<&mut Usage, i64> {
@@ -903,6 +923,7 @@ pub fn mkdir(path: &str) -> Result<(), i64> {
             return Err(EEXIST);
         }
         s.may_create(path)?;
+        s.has_name(path)?;
         s.names.insert(path.into(), Node::Dir);
         s.changes.push_back(Change::Mkdir(path.into()));
         s.usage(path)?.names += 1;
@@ -1002,8 +1023,13 @@ pub fn full(area: &str) -> Option<(&'static str, u64, u64)> {
             };
             return Some((what, mib(total), mib(most)));
         }
-        (s.names.len() >= MAX_NAMES)
-            .then_some(("the number of files in /db", s.names.len() as u64, MAX_NAMES as u64))
+        let (names, most) = (s.names.len(), s.names_for(area));
+        let what = if names < MAX_NAMES {
+            "the number of files in /db without those kept for other programs"
+        } else {
+            "the number of files in /db"
+        };
+        (names >= most).then_some((what, names as u64, most as u64))
     })
     .ok()?
 }
@@ -1139,6 +1165,7 @@ pub fn open(path: &str, create: bool, truncate: bool) -> Result<Handle, i64> {
             None if !create => return Err(s.missing(path)),
             None => {
                 s.may_create(path)?;
+                s.has_name(path)?;
                 let ino = s.next_ino;
                 s.next_ino += 1;
                 let i = Inode::new(area_of(path), crate::fs::now_ns());

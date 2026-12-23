@@ -215,7 +215,33 @@ impl Drop for InFlight {
 }
 
 /// Порты, для которых уже есть входная точка.
-static STARTED: IrqMutex<Vec<u16>> = IrqMutex::new("gateway ports", Vec::new());
+static STARTED: IrqMutex<Vec<(u16, Arc<Handlers>)>> = IrqMutex::new("gateway ports", Vec::new());
+/// Обработчиков на всех портах вместе ([`conns`]).
+static CONNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Соединений клиентов на всех портах входной точки, сколько их бывает сразу.
+/// Процесс HTTP у портов один, и пределы ему — отсюда, а не из
+/// [`config::gateway_conns`] одного порта.
+pub fn conns() -> usize {
+    CONNS.load(Ordering::Relaxed)
+}
+
+fn handlers(port: u16) -> Option<Arc<Handlers>> {
+    let started = STARTED.lock();
+    started.iter().find(|(p, _)| *p == port).map(|(_, h)| h.clone())
+}
+
+/// Занято больше трёх четвертей обработчиков порта. Чужие порты не в счёт: их
+/// соединения мест этого не занимают.
+pub fn pressure(port: u16) -> bool {
+    handlers(port).is_some_and(|h| h.busy.load(Ordering::Relaxed) * 4 > h.conns * 3)
+}
+
+/// Туннелей WebSocket и потоков событий на порт — не больше половины его
+/// обработчиков (туннель держит обработчик, остальным запросам нужно место).
+fn tunnels(port: u16) -> usize {
+    handlers(port).map_or_else(config::gateway_conns, |h| h.conns) / 2
+}
 
 /// Соединений с одного адреса.
 fn per_ip() -> usize {
@@ -233,14 +259,21 @@ pub fn set_per_ip(port: u16) {
 
 /// Запускает входную точку порта (один раз; программа может перезапускаться).
 pub fn ensure(port: u16) {
+    let conns = config::gateway_conns();
+    let handlers = Arc::new(Handlers {
+        conns,
+        busy: AtomicUsize::new(0),
+        acceptor: IrqMutex::new("gateway acceptor", None),
+    });
     {
         let mut started = STARTED.lock();
-        if started.contains(&port) {
+        if started.iter().any(|(p, _)| *p == port) {
             return;
         }
-        started.push(port);
+        started.push((port, handlers.clone()));
     }
-    let conns = config::gateway_conns();
+    CONNS.fetch_add(conns, Ordering::Relaxed);
+    ring3::widen();
     tcp::init_pool_with_limit(
         conns + config::GATEWAY_BACKLOG,
         port,
@@ -250,7 +283,7 @@ pub fn ensure(port: u16) {
         tcp::Listen::Public,
     );
     pipe::listen_terminator(port);
-    crate::executor::spawn(acceptor(port, conns));
+    crate::executor::spawn(acceptor(port, handlers));
     if crate::domains::enabled() {
         let names: Vec<&str> = crate::apps::get().map_or(Vec::new(), |m| {
             m.servers.iter().map(|s| s.name.as_str()).collect()
@@ -281,6 +314,7 @@ pub fn ensure(port: u16) {
 
 /// Обработчики порта: сколько заняты и задача приёма, ждущая свободного.
 struct Handlers {
+    conns: usize,
     busy: AtomicUsize,
     acceptor: IrqMutex<Option<core::task::Waker>>,
 }
@@ -291,11 +325,8 @@ struct Handlers {
 /// Число свободных обработчиков пул знает (`tcp::set_free_handlers`): пока
 /// они есть, keep-alive соединения не уступают и молчащие не вытесняются,
 /// даже когда задача приёма ещё не успела забрать пришедшее соединение.
-async fn acceptor(port: u16, conns: usize) {
-    let handlers = Arc::new(Handlers {
-        busy: AtomicUsize::new(0),
-        acceptor: IrqMutex::new("gateway acceptor", None),
-    });
+async fn acceptor(port: u16, handlers: Arc<Handlers>) {
+    let conns = handlers.conns;
     tcp::set_free_handlers(port, conns);
     loop {
         poll_fn(|cx| {
@@ -477,6 +508,8 @@ struct Tunnel {
     ip: IpAddr,
     /// Порт экземпляра программы.
     port: u16,
+    /// Порт входной точки, чей обработчик занят.
+    door: u16,
     /// Доверенный шлюз: за адресом все клиенты.
     shared: bool,
     last_us: u64,
@@ -484,23 +517,23 @@ struct Tunnel {
     waker: Option<core::task::Waker>,
 }
 
-/// Туннели входной точки, не больше `config::gateway_websockets()` живых
-/// (и вытесненных, которые ещё не закрылись).
+/// Туннели входной точки, на каждый порт — не больше [`tunnels`] живых (и
+/// вытесненных, которые ещё не закрылись).
 static TUNNELS: crate::sync::IrqMutex<Vec<Tunnel>> =
     crate::sync::IrqMutex::new("websockets", Vec::new());
 static TUNNEL_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 impl WebSocketSlot {
-    /// Место для адреса `ip` у экземпляра на `port`: мест всего
-    /// `config::gateway_websockets()`, а у экземпляра — сколько позволяет его
+    /// Место для адреса `ip`, пришедшего на порт `door`, у экземпляра на
+    /// `port`: мест у `door` — [`tunnels`], а у экземпляра — сколько позволяет его
     /// куча (`wsos_gateway::tunnels::room`). Все заняты — уступает туннель по
     /// `wsos_gateway::tunnels::victim`: дольше всех молчащий (не меньше
     /// `GATEWAY_WEBSOCKET_EVICT_IDLE_MS`), иначе — самый тихий у клиента с
     /// наибольшим числом туннелей. Иначе молчащие туннели держали бы места до
     /// 5 минут, а говорящие раз в полминуты — без срока, и новые получали 503.
     /// Отказ — код ответа: 503 (мест нет), 429 (у адреса своя доля).
-    fn take(ip: IpAddr, port: u16) -> Result<Self, u16> {
-        let total = config::gateway_websockets();
+    fn take(ip: IpAddr, door: u16, port: u16) -> Result<Self, u16> {
+        let total = tunnels(door);
         let per_addr = (total / 8).max(4);
         let now = crate::time::uptime_us();
         // Доверенный шлюз (NAT QEMU, `WSOS_TRUST_GATEWAY`) — все клиенты с
@@ -517,15 +550,16 @@ impl WebSocketSlot {
             return Err(429);
         }
         let own_full = t.iter().filter(own_live).count() >= own;
-        if !trusted && t.iter().filter(|x| !x.evicted && x.ip == ip).count() >= per_addr {
+        let live = |x: &&Tunnel| !x.evicted && x.door == door;
+        if !trusted && t.iter().filter(live).filter(|x| x.ip == ip).count() >= per_addr {
             return Err(429);
         }
-        if own_full || t.iter().filter(|x| !x.evicted).count() >= total {
+        if own_full || t.iter().filter(live).count() >= total {
             let idle = config::GATEWAY_WEBSOCKET_EVICT_IDLE_MS * 1000;
             let (index, live): (Vec<usize>, Vec<wsos_gateway::tunnels::Live>) = t
                 .iter()
                 .enumerate()
-                .filter(|(_, x)| !x.evicted && (!own_full || x.port == port))
+                .filter(|(_, x)| if own_full { own_live(x) } else { live(x) })
                 .map(|(i, x)| {
                     let live = wsos_gateway::tunnels::Live {
                         client: x.ip,
@@ -552,6 +586,7 @@ impl WebSocketSlot {
             id,
             ip,
             port,
+            door,
             shared: trusted,
             last_us: now,
             evicted: false,
@@ -892,7 +927,7 @@ impl Drop for Instance {
 }
 
 /// Соединение с программой на 127.0.0.1 (`net::pipe`, без TCP): порт не
-/// слушают — 502, очередь непринятых полна — 503.
+/// слушают — 502, очередь непринятых полна — 503 (программе не в вину).
 fn open_channel(port: u16) -> Result<pipe::End, Stop> {
     // Поколение выпуска в работе, а пока его экземпляр не слушает — прежнее
     // (подмена на ходу, этап 15).

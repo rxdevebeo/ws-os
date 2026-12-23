@@ -599,7 +599,7 @@ pub const HEAP_HEADROOM: u64 = 4 * 1024 * 1024;
 /// на соединение; не меньше [`HEAP_HEADROOM`], не больше 1/8 кучи. Сверх
 /// того — буферы отправки служебного порта ([`service_tx_reserve`]).
 pub fn heap_headroom() -> u64 {
-    let conns = crate::config::gateway_conns() as u64 * 24 * 1024;
+    let conns = crate::gateway::conns() as u64 * 24 * 1024;
     conns.min(heap_base() / 8).max(HEAP_HEADROOM) + service_tx_reserve()
 }
 

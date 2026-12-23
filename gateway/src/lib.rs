@@ -1533,7 +1533,12 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                 Ok(_) => return Err(Stop::Close),
                 Err(e) => {
                     if let Some(f) = flight.as_mut() {
-                        f.set_outcome(Outcome::Failed);
+                        // 503 — места не нашлось у самой входной точки или в
+                        // очереди программы: запрос до неё не дошёл.
+                        f.set_outcome(match e {
+                            Stop::Error(503, ..) => Outcome::Ignore,
+                            _ => Outcome::Failed,
+                        });
                     }
                     if matches!(e, Stop::Error(502 | 504, ..)) {
                         env.answered(target, true);

@@ -33,7 +33,7 @@ pub fn spare(limit: u64) -> u64 {
 pub struct HeapBudget {
     used: AtomicU64,
     peak: AtomicU64,
-    limit: u64,
+    limit: AtomicU64,
     /// Процесс не обслуживает входную точку (задание, программа без порта):
     /// учитывается и в общей доле таких [`background_limit`].
     background: bool,
@@ -72,7 +72,7 @@ impl HeapBudget {
         Arc::new(Self {
             used: AtomicU64::new(0),
             peak: AtomicU64::new(0),
-            limit,
+            limit: AtomicU64::new(limit),
             background,
             refused: AtomicU64::new(0),
             lacked: AtomicU64::new(0),
@@ -109,7 +109,7 @@ impl HeapBudget {
         let within = |used: &AtomicU64, limit: u64| {
             used.load(Ordering::Relaxed).saturating_add(bytes) <= limit - spare(limit)
         };
-        if !within(&self.used, self.limit) {
+        if !within(&self.used, self.limit()) {
             "kernel_heap_kib"
         } else if self.background && !within(&BACKGROUND_USED, background_limit()) {
             "the kernel heap share of programs without a port"
@@ -147,7 +147,7 @@ impl HeapBudget {
     pub fn charge_tunnel(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
         self.tunnels
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                n.checked_add(bytes).filter(|&n| n <= self.limit / 4 * 3)
+                n.checked_add(bytes).filter(|&n| n <= self.limit() / 4 * 3)
             })
             .ok()?;
         let Some(mut charge) = self.charge_conn(bytes) else {
@@ -163,7 +163,7 @@ impl HeapBudget {
     /// её, пока живут, а новым (им — половина предела, `tunnels::room`)
     /// пришлось бы занимать четверть обычных запросов.
     pub fn tunnels_crowded(&self) -> bool {
-        self.tunnels.load(Ordering::Relaxed) > self.limit / 2
+        self.tunnels.load(Ordering::Relaxed) > self.limit() / 2
     }
 
     fn charge_within(self: &Arc<Self>, bytes: u64, most: fn(u64) -> u64) -> Option<Charge> {
@@ -181,7 +181,7 @@ impl HeapBudget {
         if self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
-                u.checked_add(bytes).filter(|&n| n <= most(self.limit))
+                u.checked_add(bytes).filter(|&n| n <= most(self.limit()))
             })
             .is_err()
         {
@@ -213,7 +213,7 @@ impl HeapBudget {
                 .used
                 .load(Ordering::Relaxed)
                 .checked_add(bytes)
-                .is_some_and(|n| n <= most(self.limit))
+                .is_some_and(|n| n <= most(self.limit()))
     }
 
     /// Сколько соединений по `bytes` ещё поместится в пределы процесса.
@@ -221,7 +221,7 @@ impl HeapBudget {
         let left = |used: &AtomicU64, limit: u64| {
             (limit - spare(limit)).saturating_sub(used.load(Ordering::Relaxed)) / bytes
         };
-        let own = left(&self.used, self.limit);
+        let own = left(&self.used, self.limit());
         let all = if self.background {
             own.min(left(&BACKGROUND_USED, background_limit()))
         } else {
@@ -232,7 +232,12 @@ impl HeapBudget {
 
     /// Предел, байт.
     pub fn limit(&self) -> u64 {
-        self.limit
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// Предел работающего процесса вырос (процесс HTTP, `user::widen_http`).
+    pub fn raise_limit(&self, limit: u64) {
+        self.limit.fetch_max(limit.min(PROC_HEAP_MOST), Ordering::Relaxed);
     }
 
     /// Занято сейчас и наибольшее занятое, байт.

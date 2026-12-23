@@ -34,8 +34,11 @@ pub const GATEWAY: usize = 0;
 /// Сторона программы.
 pub const PROGRAM: usize = 1;
 
-/// Соединений в очереди одного порта, не принятых программой, не больше.
-const BACKLOG: usize = 64;
+/// Соединений в очереди одного порта, не принятых программой, не больше: все
+/// запросы, которые контур пускает к ней сразу, ещё половина — загрузки, и
+/// запас на пробы здоровья. Меньше — и программа, занятая одним вызовом или
+/// принимающая по соединению на рабочего, отвечала бы 503 вместо ожидания.
+const BACKLOG: usize = crate::config::GATEWAY_SLOTS * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeError {
@@ -800,6 +803,23 @@ struct Listener {
     wakers: Vec<Waker>,
 }
 
+impl Listener {
+    /// Забирает из очереди соединения, которые входная точка уже закрыла:
+    /// клиент ушёл, не дождавшись `accept`, и отвечать некому. Иначе клиенты,
+    /// бросающие запросы, заняли бы очередь занятой программы.
+    fn drop_abandoned(&mut self) -> Vec<Arc<Pipe>> {
+        let mut gone = Vec::new();
+        self.queue.retain(|(pipe, _)| {
+            let live = !pipe.inner.lock().gone[GATEWAY];
+            if !live {
+                gone.push(pipe.clone());
+            }
+            live
+        });
+        gone
+    }
+}
+
 static LISTENERS: IrqMutex<Vec<Listener>> = IrqMutex::new("local listeners", Vec::new());
 /// Открытые соединения входной точки по (порт, поколение): старое поколение
 /// останавливается, когда его соединения закрыты (`swap.rs`).
@@ -924,17 +944,24 @@ pub fn connect(port: u16, generation: u32, to_program: usize, to_gateway: usize)
         v
     };
     let pipe = Pipe::new(to_program, to_gateway, None);
+    let abandoned: Vec<Arc<Pipe>>;
     let wakers = {
         let mut l = LISTENERS.lock();
         let listener = l
             .iter_mut()
             .find(|x| x.port == port && x.generation == generation)?;
+        abandoned = if listener.queue.len() >= BACKLOG {
+            listener.drop_abandoned()
+        } else {
+            Vec::new()
+        };
         if listener.queue.len() >= BACKLOG {
             return None;
         }
         listener.queue.push_back((pipe.clone(), peer_port));
         core::mem::take(&mut listener.wakers)
     };
+    drop(abandoned);
     {
         let mut open = OPEN.lock();
         match open.iter_mut().find(|e| e.0 == port && e.1 == generation) {

@@ -344,12 +344,8 @@ pub const RESPONSE_CACHE_MAX_OBJECT_KIB: usize = 1024;
 pub const RESPONSE_CACHE_MAX_STALE_S: u32 = 24 * 3600;
 pub const RESPONSE_CACHE_PASS_MS: u64 = 10_000;
 pub const RESPONSE_CACHE_SOFT_PURGE_S: u64 = 30;
-/// WebSocket через входную точку: туннелей одновременно не больше половины
-/// обработчиков (туннель держит обработчик, остальным запросам нужно место),
-/// простой туннеля без единого байта — не дольше 5 минут.
-pub fn gateway_websockets() -> usize {
-    gateway_conns() / 2
-}
+/// WebSocket через входную точку: простой туннеля без единого байта — не
+/// дольше 5 минут.
 pub const GATEWAY_WEBSOCKET_IDLE_MS: u64 = 300_000;
 /// Предел тела запроса через входную точку, если блок домена не задал свой
 /// `client_max_body_size` (`0` там — без предела): `Content-Length` больше —

@@ -1,5 +1,8 @@
 // Программы проверки общего места (tools/test-room.sh, manifests/room.toml).
 //   GET /fill?dir=D       файл растёт, пока не откажут; ответ — "МиБ причина"
+//   GET /drop?dir=D       удаляет файл, оставленный /fill
+//   GET /names?dir=D&n=N  до N пустых файлов, пока не откажут; ответ — "сколько причина"
+//   GET /rename?dir=D     перенос файла на новое имя, когда имён больше нет
 //   GET /put?dir=D&mib=N  файл на N МиБ и fsync; ответ — "ok" или причина
 import fs from "node:fs";
 
@@ -31,7 +34,7 @@ function write(path, mib) {
 Bun.serve({
   port: Number(process.env.PORT),
   idleTimeout: 255,
-  fetch(req) {
+  async fetch(req) {
     const url = new URL(req.url);
     const dir = url.searchParams.get("dir");
     if (url.pathname === "/fill") {
@@ -41,6 +44,32 @@ Bun.serve({
     if (url.pathname === "/put") {
       const [bytes, why] = write(`${dir}/put`, Number(url.searchParams.get("mib")));
       return new Response(why === "ok" ? "ok\n" : `${why} after ${bytes >> 20} MiB\n`);
+    }
+    if (url.pathname === "/drop") {
+      fs.unlinkSync(`${dir}/fill`);
+      return new Response("ok\n");
+    }
+    if (url.pathname === "/names") {
+      const n = Number(url.searchParams.get("n"));
+      fs.mkdirSync(`${dir}/names`, { recursive: true });
+      for (let i = 0; i < n; i++) {
+        try {
+          fs.closeSync(fs.openSync(`${dir}/names/${i}`, "w"));
+        } catch (e) {
+          return new Response(`${i} ${e.code ?? e}\n`);
+        }
+        // Проверка здоровья не должна принять цикл за зависание.
+        if (i % 500 === 0) await Bun.sleep(1);
+      }
+      return new Response(`${n} ok\n`);
+    }
+    if (url.pathname === "/rename") {
+      try {
+        fs.renameSync(`${dir}/names/0`, `${dir}/names/moved`);
+        return new Response("ok\n");
+      } catch (e) {
+        return new Response(`${e.code ?? e}\n`);
+      }
     }
     return new Response("room\n");
   },

@@ -869,9 +869,15 @@ async fn fetch(
 ) -> Result<(), ()> {
     let mut ticket = env.acquire(target, LOOPBACK, false).await.map_err(|_| ())?;
     let port = env.instance(target).await.port();
-    let Ok(up) = env.connect(port).await else {
-        ticket.set_outcome(Outcome::Failed);
-        return Err(());
+    let up = match env.connect(port).await {
+        Ok(up) => up,
+        Err(e) => {
+            // 503 — места не нашлось до программы: ей не в вину.
+            if !matches!(e, Stop::Error(503, ..)) {
+                ticket.set_outcome(Outcome::Failed);
+            }
+            return Err(());
+        }
     };
     count(Metric::Upstream);
     let mut late = false;

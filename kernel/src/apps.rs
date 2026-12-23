@@ -136,6 +136,7 @@ fn adopt(next: Parsed) {
     }
     if m.programs.iter().any(|p| p.port.is_some()) {
         crate::respcache::init(m.cache_mib.unwrap_or(crate::config::RESPONSE_CACHE_MIB));
+        crate::gateway::ring3::widen();
     }
     crate::schedule::spawn(m);
     crate::audit::record(

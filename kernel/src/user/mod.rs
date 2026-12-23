@@ -1475,25 +1475,41 @@ pub const HTTP_PROCESS: &str = "wsos:http";
 /// Память процесса HTTP, МиБ: соединение с запросом в работе занимает до
 /// 40 КиБ (буферы и задача), вдвое больше — запас на раздробленность.
 pub fn http_memory_mib() -> u64 {
-    16 + crate::config::gateway_conns() as u64 * 80 / 1024
+    16 + crate::gateway::conns() as u64 * 80 / 1024
+}
+
+/// Пределы процесса HTTP — по соединениям всех портов входной точки: страниц,
+/// кучи ядра (КиБ) и дескрипторов.
+fn http_limits() -> (u64, u64, usize) {
+    let conns = crate::gateway::conns();
+    // Кэш ответов — сверх того, с запасом на отдаваемые вытесненные записи и
+    // раздробленность.
+    let cache = crate::respcache::budget() >> 20;
+    let pages = ((http_memory_mib() + cache * 2) << 20) / crate::memory::PAGE_SIZE;
+    // На клиента — его соединение и канал к программе; сверх них —
+    // свободные каналы.
+    (pages, 256 + conns as u64 * 2, conns * 2 + 1024)
+}
+
+/// Выпуск открыл новый порт или увеличил кэш ответов: пределы работающего
+/// процесса HTTP растут. Меньше они не становятся: занятое уже занято.
+pub fn widen_http(proc: &Process) {
+    let (pages, heap_kib, fds) = http_limits();
+    proc.space.lock().raise_page_limit(pages);
+    proc.heap.raise_limit(heap_kib * 1024);
+    proc.files.lock().raise_limit(fds);
 }
 
 /// Процесс HTTP: ведёт соединения клиентов (`gateway::ring3`).
 pub fn spawn_http() -> Result<Arc<Process>, elf::ElfError> {
     static ELF: &[u8] = include_bytes!(env!("WSOS_HTTPD"));
-    let conns = crate::config::gateway_conns();
+    let (pages, heap_kib, fds) = http_limits();
     let mut policy = crate::apps::Policy::ssh();
     policy.name = HTTP_PROCESS.into();
     policy.profile = wsos_manifest::Profile::http(wsos_gateway::ring3::SYSCALL);
-    // Кэш ответов — сверх того, с запасом на отдаваемые вытесненные записи и
-    // раздробленность.
-    let cache = crate::respcache::budget() >> 20;
-    policy.budget.memory_mib = (http_memory_mib() + cache * 2) as u32;
-    policy.budget.kernel_heap_kib = 256 + conns as u32 * 2;
+    policy.budget.memory_mib = (pages * crate::memory::PAGE_SIZE >> 20) as u32;
+    policy.budget.kernel_heap_kib = heap_kib as u32;
     let proc = spawn_process(HTTP_PROCESS, HTTP_PROCESS, ELF, &[HTTP_PROCESS], &[], policy, &[])?;
-    // На клиента — его соединение и канал к программе; сверх них —
-    // свободные каналы.
-    let fds = conns * 2 + 1024;
     proc.files.lock().open_http(&proc, fds);
     Ok(proc)
 }

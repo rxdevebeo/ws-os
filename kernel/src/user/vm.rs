@@ -611,6 +611,10 @@ impl AddressSpace {
         self.page_limit = pages;
     }
 
+    pub fn raise_page_limit(&mut self, pages: u64) {
+        self.page_limit = self.page_limit.max(pages);
+    }
+
     /// Верх области `mmap` (не выше `MMAP_TOP`, выровнен по странице).
     pub fn set_mmap_top(&mut self, top: u64) {
         self.mmap_top = page_down(top.clamp(MMAP_MIN, MMAP_TOP));

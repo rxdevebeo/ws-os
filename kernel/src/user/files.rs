@@ -364,6 +364,10 @@ impl FdTable {
         self.place(EPOLL_FD as usize, epoll);
     }
 
+    pub fn raise_limit(&mut self, limit: usize) {
+        self.limit = self.limit.max(limit);
+    }
+
     fn place(&mut self, fd: usize, file: Arc<OpenFile>) {
         if fd >= self.fds.len() {
             self.fds.resize(fd + 1, None);

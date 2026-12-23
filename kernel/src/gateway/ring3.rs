@@ -422,6 +422,8 @@ pub async fn supervise() {
             Ok(proc) => {
                 metrics::GW_HTTP_STARTS.inc();
                 *PROCESS.lock() = Arc::downgrade(&proc);
+                // Порт мог открыться, пока процесс запускался.
+                crate::user::widen_http(&proc);
                 let code = proc.finished().await;
                 log!(
                     "gateway",
@@ -435,6 +437,15 @@ pub async fn supervise() {
         }
         crate::timer::sleep_ms(pause_ms).await;
         pause_ms = (pause_ms * 2).clamp(50, 5_000);
+    }
+}
+
+/// Мест у входной точки или кэша ответов прибавилось: пределы — и работающему процессу.
+pub fn widen() {
+    let proc = PROCESS.lock().upgrade();
+    if let Some(proc) = proc {
+        crate::user::widen_http(&proc);
+        settings_changed();
     }
 }
 
@@ -484,7 +495,7 @@ fn settings() -> ring3::Settings {
         upstream_idle_ms: config::GATEWAY_UPSTREAM_IDLE_MS,
         send_stall_ms: config::SEND_STALL_MS,
         memory: crate::user::http_memory_mib() << 20,
-        conns: config::gateway_conns() as u64,
+        conns: super::conns() as u64,
         salt: SALT.load(Ordering::Relaxed),
         manifest_len: crate::apps::current().map_or(0, |p| p.text.len() as u64),
         cache_memory: crate::respcache::budget(),
@@ -694,7 +705,7 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             let admitted = request.request.as_ref().and_then(|r| r.admitted.as_ref());
             let port = admitted.map_or(0, |(_, instance)| instance.port);
             drop(request);
-            match WebSocketSlot::take(key, port) {
+            match WebSocketSlot::take(key, client.port, port) {
                 Ok(slot) => {
                     if a & 1 != 0 {
                         metrics::GW_STREAMS_TOTAL.inc();
@@ -754,7 +765,7 @@ fn events(proc: &Process, buf: &mut [u8]) -> (i64, usize) {
                     port: client.port,
                     from_terminator: client.from_terminator,
                     from_proxy: client.from_proxy,
-                    pressure: pressure(),
+                    pressure: super::pressure(client.port),
                     peer: client.peer,
                 }
             }
@@ -794,11 +805,6 @@ fn with_channel(proc: &Process, fd: u64, f: impl FnOnce(&pipe::End) -> i64) -> i
     .unwrap_or(-EBADF)
 }
 
-/// Почти все обработчики заняты ([`Env::under_pressure`]).
-fn pressure() -> bool {
-    metrics::GW_ACTIVE.get() * 4 > config::gateway_conns() as u64 * 3
-}
-
 fn begin(client: &Client, begin: &Begin<'_>) -> Begun {
     client.idle_us.store(0, Ordering::Relaxed);
     let addr = client.checked(begin.client);
@@ -829,7 +835,7 @@ fn begin(client: &Client, begin: &Begin<'_>) -> Begun {
         },
         heap_low: crate::memory::heap_low(),
         should_yield: client.tcp.is_some_and(tcp::should_yield),
-        pressure: pressure(),
+        pressure: super::pressure(client.port),
         notice: crate::quarantine::any(),
         trusted: tcp::is_trusted(key),
         events: !ITEMS.lock().is_empty(),

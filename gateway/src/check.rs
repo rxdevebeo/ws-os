@@ -226,6 +226,9 @@ struct World {
     cache_wait_us_override: Option<u64>,
     #[cfg(test)]
     metrics: RefCell<Vec<Metric>>,
+    /// Что контур узнал о программе от каждого допуска.
+    #[cfg(test)]
+    outcomes: RefCell<Vec<Outcome>>,
     /// Допуски (`true` — тело ещё шло) и сколько тел пришло после них.
     uploads: RefCell<(Vec<bool>, u32)>,
     /// Что входная точка сказала об экземпляре: ответил ли он.
@@ -953,6 +956,8 @@ impl Flight for SimFlight<'_> {
 
 impl Drop for SimFlight<'_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        self.0.outcomes.borrow_mut().push(self.1);
         self.0.open.borrow_mut().flights -= 1;
     }
 }
@@ -1874,6 +1879,8 @@ fn world(data: &[u8]) -> World {
         cache_wait_us_override: None,
         #[cfg(test)]
         metrics: RefCell::new(Vec::new()),
+        #[cfg(test)]
+        outcomes: RefCell::default(),
         uploads: RefCell::default(),
         suspects: RefCell::default(),
         domains,
@@ -3234,11 +3241,14 @@ fn upstream_connection_errors_and_queue_cancellation() {
         error_response(502, "Bad Gateway", None)
     );
     assert_eq!(metric_count(&model, Metric::UpstreamErrors), 1);
+    assert_eq!(model.outcomes.take(), [Outcome::Failed]);
 
     let (model, status) = driven(request, peer_conn(false), |m| {
         m.connect_fail_override = Some(2);
     });
     assert_eq!(status, Some(503));
+    // Места не нашлось до программы: автомат её за это не закрывает.
+    assert_eq!(model.outcomes.take(), [Outcome::Ignore]);
     assert_eq!(
         client_bytes(&model),
         error_response(503, "Service Unavailable", Some(1))
