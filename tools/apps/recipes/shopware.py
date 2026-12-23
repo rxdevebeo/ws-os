@@ -10,6 +10,7 @@ class Recipe(PhpApp):
     php = ("memory_limit=512M", "variables_order=EGPCS")
     memory = 640
     names = 40000
+    usual = r"write to /app/shopware/vendor/symfony/cache/.* refused"  # свои файлы — замки: открывает r+, затем r
 
     def build(self, b):
         b.sh("rmdir $OUT; mkdir -p $OUT")
