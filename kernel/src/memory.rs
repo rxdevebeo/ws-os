@@ -42,6 +42,8 @@ const HEAP_GROW_FLOOR: u64 = 8;
 static HEAP_BASE: AtomicU64 = AtomicU64::new(HEAP_MIN);
 static HEAP_BYTES: AtomicU64 = AtomicU64::new(HEAP_MIN);
 static HEAP_LIMIT: AtomicU64 = AtomicU64::new(HEAP_MIN);
+/// Прирост, который куча не возвращает ([`heap_keep`]).
+static HEAP_KEEP: AtomicU64 = AtomicU64::new(0);
 
 /// Размер кучи ядра сейчас, байт.
 pub fn heap_size() -> u64 {
@@ -141,10 +143,28 @@ fn heap_grow(want: u64) -> bool {
     })
 }
 
+/// Растит кучу на `extra` байт сверх начального размера и больше их не
+/// возвращает: на них рассчитана чья-то доля (`apps::check_memory`). Обычный
+/// рост не обещан — свободные кадры к тому времени могли занять программы.
+/// `false` — столько нельзя, доля остаётся прежней.
+pub fn heap_keep(extra: u64) -> bool {
+    let want = heap_base() + extra;
+    let kept = want <= heap_limit() && (heap_size() >= want || heap_grow(want));
+    if kept {
+        HEAP_KEEP.store(extra, Ordering::Relaxed);
+    }
+    kept
+}
+
+/// Размер, меньше которого куча не станет, байт.
+pub fn heap_kept() -> u64 {
+    heap_base() + HEAP_KEEP.load(Ordering::Relaxed)
+}
+
 /// Возвращает машине куски кучи, в которых ничего не осталось: память
-/// кончается. Начальный размер и запас ядра сверх занятого остаются.
+/// кончается. Обещанное ([`heap_kept`]) и запас ядра сверх занятого остаются.
 pub fn heap_shrink() {
-    if heap_size() == heap_base() {
+    if heap_size() <= heap_kept() {
         return;
     }
     // Свободные блоки классов держали бы свои куски.
@@ -159,7 +179,7 @@ pub fn heap_shrink() {
         while i < *len {
             let (at, size) = list[i];
             let used = crate::metrics::HEAP_USED.get() + crate::metrics::HEAP_CACHED.get();
-            if heap_size() - size < used + heap_headroom() {
+            if heap_size() - size < (used + heap_headroom()).max(heap_kept()) {
                 break;
             }
             let start = phys_to_virt(at) as *mut u8;

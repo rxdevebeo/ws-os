@@ -9,6 +9,8 @@ command = ["/bin/wsos-tls"]
 profile = "tls"
 tls = true
 seal = true
+# Мест без ключа — от кучи ядра; здесь столько, сколько адресов у стенда.
+env = ["MAX_CONNS=160"]
 # ~190 КиБ кучи ядра на соединение: 48 МиБ — на все 160.
 memory_mib = 256
 kernel_heap_kib = 49152

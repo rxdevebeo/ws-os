@@ -1050,8 +1050,14 @@ pub async fn tunnel(
 // терминатор (`user/socket.rs`), поэтому строку PROXY по нему входная точка
 // принимает без сверки сокетов (`tcp::from_proxy_sender`).
 
-/// Буфер ответа (входная точка → терминатор) и запроса (обратно), байт; в
-/// сумме — запись соединения на процесс терминатора (`CONN_HEAP`).
+/// С этой ёмкости канал терминатора начинает в обе стороны: запись TLS в неё
+/// помещается, а молчащий клиент большего не держит.
+const TERMINATOR_BUFFER: usize = 16 * 1024;
+/// Запись канала на процесс терминатора; выросшее — в общем пределе
+/// ([`GROWN`]).
+pub const TERMINATOR_HEAP: u64 = 2 * TERMINATOR_BUFFER as u64;
+/// До скольких байт вырастают ответ (входная точка → терминатор) и запрос
+/// (обратно), когда не помещаются.
 pub const TERMINATOR_RESPONSE_BUFFER: usize = 64 * 1024;
 pub const TERMINATOR_REQUEST_BUFFER: usize = 32 * 1024;
 /// Каналов в очереди порта, ещё не взятых входной точкой, не больше: дальше
@@ -1097,7 +1103,8 @@ pub fn connect_terminator(port: u16) -> Option<End> {
         *p = if v == u16::MAX { 49152 } else { v + 1 };
         v
     };
-    let pipe = Pipe::new(TERMINATOR_RESPONSE_BUFFER, TERMINATOR_REQUEST_BUFFER, None);
+    let pipe = Pipe::new(TERMINATOR_BUFFER, TERMINATOR_BUFFER, None);
+    pipe.inner.lock().grow = [TERMINATOR_RESPONSE_BUFFER, TERMINATOR_REQUEST_BUFFER];
     let wakers = {
         let mut q = TERMINATOR_QUEUES.lock();
         let entry = q.iter_mut().find(|x| x.port == port)?;

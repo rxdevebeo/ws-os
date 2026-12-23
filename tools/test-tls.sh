@@ -142,9 +142,9 @@ echo "ok   WebSocket через TLS: 101, приветствие и эхо"
 
 # Билеты сессий: ключи держит ядро, и сессия возобновляется у нового
 # процесса терминатора.
-python3 -I - "$tls_port" "$secrets/tls/cert.pem" "$((HOST_PORT + 1))" "$keys/client" <<'EOF' || fail "сессии TLS после перезапуска терминатора"
-import socket, ssl, subprocess, sys, time
-port, ca, ssh_port, client = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+python3 -I - "$tls_port" "$secrets/tls/cert.pem" "$((HOST_PORT + 1))" "$keys/client" "$log" <<'EOF' || fail "сессии TLS после перезапуска терминатора"
+import re, socket, ssl, subprocess, sys, time
+port, ca, ssh_port, client, log = int(sys.argv[1]), *sys.argv[2:6]
 
 def request(ctx, session=None):
     raw = socket.create_connection(("127.0.0.1", port), timeout=20)
@@ -166,7 +166,16 @@ out = subprocess.run(
      "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "wsos@127.0.0.1", "restart", "tls"],
     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
 print("     restart tls:", (out.stdout + out.stderr).strip())
-time.sleep(3)
+# Билеты проверяет новый процесс, а не прежний: ждать его строки, она под
+# нагрузкой отстаёт.
+def started():
+    with open(log, "rb") as f:
+        return len(re.findall(rb"tls\[\d+\]: tls listening on 443", f.read()))
+for _ in range(60):
+    if started() >= 2:
+        break
+    time.sleep(1)
+assert started() >= 2, "терминатор не перезапускался"
 for _ in range(60):
     try:
         request(next(contexts()))
@@ -178,7 +187,6 @@ for ctx, session in kept:
     print(f"     {ctx.minimum_version.name}: возобновлена {reused}")
     assert reused
 EOF
-[[ $(grep -ac "tls\[[0-9]*\]: tls listening on 443" "$log") -ge 2 ]] || fail "терминатор не перезапускался"
 echo "ok   сессии TLS 1.2 и 1.3 возобновляются после перезапуска терминатора"
 
 # Бюджет рукопожатий: 12 соединений без ClientHello с одного адреса (у NAT

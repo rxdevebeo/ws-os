@@ -1166,7 +1166,8 @@ fn main() {
         max_handshakes: num("MAX_HANDSHAKES", 64),
         max_handshakes_per_ip: num("MAX_HANDSHAKES_PER_IP", 4),
         max_conns_per_ip: num("MAX_CONNS_PER_IP", 32),
-        max_conns: num("MAX_CONNS", 160),
+        // Мест — на сколько хватит сокетов; у клиента их два.
+        max_conns: num("MAX_CONNS", (num("TLS_SOCKETS", 0) / 2).max(160)),
         sockets: Sockets(num("TLS_SOCKETS", 1 << 20) as usize),
         max_queued: num("H2_QUEUED_KIB", 64 * 1024) as usize * 1024,
         // 10 с (RESILIENCE Т5): на плохих сетях рукопожатие с повторами

@@ -1861,11 +1861,19 @@ fn rights_diff_reports_all_program_flags_and_port_rights() {
     // С портом или TLS больше и куча ядра по умолчанию.
     assert_eq!(
         diff(app, &tls),
-        ["+ tls app", "+ kernel_heap_kib app: 2048 -> 49152"]
+        [
+            "+ tls app",
+            "+ kernel_heap_kib app: 2048 -> 49152",
+            "+ fds app: 1024 -> 4096"
+        ]
     );
     assert_eq!(
         diff(&tls, app),
-        ["- tls app", "- kernel_heap_kib app: 49152 -> 2048"]
+        [
+            "- tls app",
+            "- kernel_heap_kib app: 49152 -> 2048",
+            "- fds app: 4096 -> 1024"
+        ]
     );
     assert_eq!(diff(app, &shadow), ["+ control app"]);
     assert_eq!(diff(&shadow, &active), ["~ control app"]);
@@ -2714,6 +2722,13 @@ fn background_programs_and_jobs_get_a_smaller_kernel_heap() {
     assert_eq!(heap("port = 3000\n"), 8192);
     assert_eq!(heap("listen = [\"3306\"]\n"), 8192);
     assert_eq!(heap("tls = true\n"), 49152);
+    let fds = |keys: &str| {
+        let text = format!("[program.app]\ncommand = [\"/bin/app\"]\nprofile = \"native\"\n{keys}");
+        Manifest::parse(&text).unwrap().programs[0].process.budget.fds
+    };
+    assert_eq!(fds("tls = true\n"), 4096);
+    assert_eq!(fds("tls = true\nfds = 1024\n"), 1024);
+    assert_eq!(fds("port = 3000\n"), 1024);
     assert_eq!(heap("kernel_heap_kib = 8192\n"), 8192);
     assert_eq!(heap("port = 3000\nkernel_heap_kib = 512\n"), 512);
     let m = Manifest::parse(

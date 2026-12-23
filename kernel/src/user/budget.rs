@@ -7,7 +7,7 @@
 //! задаче закрытия, поэтому байты возвращаются, когда smoltcp отдал буферы,
 //! а не когда программа закрыла дескриптор.
 //!
-//! Две границы: свой предел процесса (`PROC_HEAP_LIMIT`) и общий запас
+//! Две границы: свой предел процесса (`kernel_heap_kib`) и общий запас
 //! ядра (`memory::heap_allows`). Первая не даёт одной программе забрать
 //! всё у других, вторая — у ядра.
 
@@ -16,9 +16,9 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use smoltcp::socket::tcp::RxAllowance;
 
-/// Предел кучи ядра на процесс. Bun в тестах держит около 5 МиБ (пул
-/// `listen` на 32 сокета — 3 МиБ).
-pub const PROC_HEAP_LIMIT: u64 = 8 * 1024 * 1024;
+/// Больше предел процесса не бывает: столько же, сколько берёт ключ
+/// `kernel_heap_kib`.
+const PROC_HEAP_MOST: u64 = 1 << 30;
 
 /// Соединения не занимают последнее: отказ в соединении программа
 /// переживает, а без потока или подписки epoll среда выполнения завершается
@@ -59,9 +59,9 @@ pub fn background_limit() -> u64 {
 }
 
 impl HeapBudget {
-    /// Учёт с пределом `limit` байт (из манифеста; не выше `PROC_HEAP_LIMIT` × 8).
+    /// Учёт с пределом `limit` байт (из манифеста; не выше [`PROC_HEAP_MOST`]).
     pub fn new(limit: u64, background: bool) -> Arc<Self> {
-        let limit = limit.min(PROC_HEAP_LIMIT * 8);
+        let limit = limit.min(PROC_HEAP_MOST);
         Arc::new(Self {
             used: AtomicU64::new(0),
             peak: AtomicU64::new(0),
@@ -279,15 +279,15 @@ mod tests {
     }
 
     #[test]
-    fn limit_clamped_to_eight_times_process_limit() {
+    fn limit_clamped_to_the_most() {
         let _guard = setup();
         assert_eq!(
             HeapBudget::new(u64::MAX, false).limit(),
-            PROC_HEAP_LIMIT * 8
+            PROC_HEAP_MOST
         );
         assert_eq!(
-            HeapBudget::new(PROC_HEAP_LIMIT * 8 + 1, false).limit(),
-            PROC_HEAP_LIMIT * 8
+            HeapBudget::new(PROC_HEAP_MOST + 1, false).limit(),
+            PROC_HEAP_MOST
         );
         assert_eq!(HeapBudget::new(123, true).limit(), 123);
     }

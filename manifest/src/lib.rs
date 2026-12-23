@@ -464,9 +464,13 @@ pub struct Budget {
 /// у остальных фоновых всё.
 pub const BACKGROUND_HEAP_KIB: u32 = 2048;
 
-/// Умолчание терминатора TLS, КиБ: по ~190 КиБ на соединение — на все 160 его
-/// мест. На машине с малой кучей меньше ([`Manifest::heap_shares`]).
+/// Умолчание терминатора TLS, КиБ: по ~190 КиБ на соединение — на 160 мест и
+/// запас. На машине с малой кучей меньше ([`Manifest::heap_shares`]), с
+/// большой ядро даёт больше.
 pub const TLS_HEAP_KIB: u32 = 48 * 1024;
+
+/// Дескрипторов терминатора TLS без ключа `fds`: на клиента их два.
+pub const TLS_FDS: u32 = 4096;
 
 /// Меньше этого умолчание программы с портом не бывает, КиБ: около восьми
 /// соединений с входной точкой и потоки рантайма.
@@ -556,7 +560,7 @@ impl Manifest {
 }
 
 impl Budget {
-    /// Умолчание кучи ядра, если ключа не было.
+    /// Умолчания кучи ядра и дескрипторов, если ключей не было.
     fn settle_heap(&mut self, background: bool, served: bool, tls: bool) {
         if self.kernel_heap_kib == 0 {
             self.kernel_heap_shared = served;
@@ -567,6 +571,9 @@ impl Budget {
             } else {
                 Self::DEFAULT.kernel_heap_kib
             };
+        }
+        if self.fds == 0 {
+            self.fds = if tls { TLS_FDS } else { Self::DEFAULT.fds };
         }
     }
 
@@ -2212,9 +2219,11 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         }
         env.push(alloc::format!("TZ={tz}"));
     }
-    // Куча ядра без ключа — 0 до `settle_heap`: умолчание зависит от портов.
+    // Куча ядра и дескрипторы без ключа — 0 до `settle_heap`: умолчание
+    // зависит от портов.
     let mut budget = Budget {
         kernel_heap_kib: 0,
+        fds: 0,
         ..Budget::DEFAULT
     };
     for (key, slot) in [

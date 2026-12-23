@@ -1870,7 +1870,9 @@ def tlsseats(lab):
       seats    все места (MAX_CONNS, 160): по одному соединению keep-alive с
                адреса, запрос раз в 10 с. Уступает тот, кто дольше всех молчит
                между запросами; начатый запрос и поток событий — нет.
-      heap     то же, но куча ядра терминатора кончается раньше мест; запрос раз
+      many     мест больше, чем адресов: новые клиенты обслужены и никто из
+               чужих не вытеснен;
+      heap     то же, что seats, но куча ядра терминатора кончается раньше мест; запрос раз
                в 3 с — чаще, чем входная точка закрывает молчащие (5 с).
       events   по потоку событий с адреса: между запросами не ждёт никто.
       streams  потоками событий HTTP/2 с нескольких адресов: мест много,
@@ -1931,6 +1933,13 @@ def tlsseats(lab):
         end = time.monotonic() + 12
         while time.monotonic() < end:
             attack()
+    if case == "many":
+        # Ушедших не возвращать: иначе вытеснения не видно.
+        before = set(held)
+        result = tls_newcomers(lab, check, failures, events, attack, lambda: None)
+        kept = sum(n in held and not held[n].gone() for n in before)
+        check(kept == len(before), f"никто не вытеснен: {kept}", f"осталось {kept} из {len(before)}")
+        return result or len(failures)
     return tls_newcomers(lab, check, failures, events, attack,
                          lambda: take([m for m in range(1, count + 1) if m not in held]))
 

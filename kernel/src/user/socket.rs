@@ -1006,7 +1006,7 @@ impl Socket {
         if !matches!(*state, State::Fresh) || !pipe::terminator_listening(port) {
             return None;
         }
-        let Some(heap) = budget.charge_conn(CONN_HEAP) else {
+        let Some(heap) = budget.charge_conn(pipe::TERMINATOR_HEAP) else {
             return Some(-ENOBUFS);
         };
         let Some(end) = pipe::connect_terminator(port) else {
@@ -2177,10 +2177,19 @@ fn terminator_backlog(heap: u64) -> usize {
     ((heap / 4 / CONN_HEAP) as usize).clamp(MAX_BACKLOG, config::TLS_BACKLOG)
 }
 
-/// На сколько соединений ему хватает этой кучи сверх очереди порта
-/// (`TLS_SOCKETS`).
+/// Закрывающихся соединений терминатора, под которые оставлена куча, не больше.
+const CLOSING: u64 = 8;
+
+/// На сколько сокетов ему хватает этой кучи сверх очереди порта
+/// (`TLS_SOCKETS`). У клиента их два: соединение с ним и канал к входной
+/// точке дешевле; считается среднее. Закрытое соединение с клиентом держит
+/// буферы целиком, пока тот не подтвердит конец, — на [`CLOSING`] таких куча
+/// оставлена.
 pub fn terminator_sockets(heap: u64) -> u64 {
-    ((heap - super::budget::spare(heap)) / CONN_HEAP).saturating_sub(terminator_backlog(heap) as u64)
+    let backlog = terminator_backlog(heap) as u64 * CONN_HEAP;
+    let free = (heap - super::budget::spare(heap)).saturating_sub(backlog);
+    let closing = (free / 8).min(CLOSING * CONN_HEAP);
+    (free - closing) / ((CONN_HEAP + pipe::TERMINATOR_HEAP) / 2)
 }
 
 /// Закрытие сбросом (SO_LINGER 0): RST сразу.
