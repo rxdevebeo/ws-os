@@ -28,7 +28,19 @@
 #     владелец (аудит 2026-12-17, P2-H1);
 #   - пробная загрузка с монопольной миграцией не подтверждена за две
 #     загрузки (QEMU убит): прежний слот, том до программ — к снимку
-#     миграции (P2-M1).
+#     миграции (P2-M1);
+#   - отменённая проба до перезагрузки границ версий на томе не поднимает:
+#     действующий выпуск после неё запускается;
+#   - монопольная миграция без снимка (все места заняты) не начинается, а
+#     с освободившимся местом идёт сама;
+#   - данные брошенной пробы не возвращаются: прежний выпуск не запускается,
+#     пока возврат не удался (фича migrate-fault-test);
+#   - снимок подтверждённого выпуска не удалился: проба следующего его
+#     удаляет, а не возвращает к нему данные;
+#   - то же при подмене на ходу: возврат не удался — прежний выпуск ждёт
+#     перезагрузки.
+# ONLY=safety — только образ и последние пять случаев, ONLY=main — без них:
+# две части идут рядом в разных копиях.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -120,7 +132,8 @@ manifest "$work/m.toml" 1
 manifest "$work/mx.toml" 2 'mode = "exclusive"'
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$(app v1 1 ok)")
 
-export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 APP_PORT=3000 \
+export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 \
+    FEATURES=migrate-fault-test APP_PORT=3000 \
     DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
 trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
 app_url=http://127.0.0.1:$((HOST_PORT + 2))
@@ -152,7 +165,7 @@ up() {
     done
     return 1
 }
-boot() {
+boot_only() { # загрузить и не ждать ответа программы
     if [[ -n ${qemu:-} ]]; then
         kill $qemu 2>/dev/null || true
         wait $qemu 2>/dev/null || true
@@ -160,17 +173,23 @@ boot() {
     fi
     n=$((${n:-0} + 1))
     start_server migrate
+}
+boot() {
+    boot_only
     up
 }
 # Перезагрузка: QEMU в тестах выходит при сбросе машины — дождаться выхода
 # и загрузить снова с теми же дисками.
 reboot_wait() { # reboot_wait [КОМАНДА КОНСОЛИ...]
-    console "${@:-reboot}" </dev/null >/dev/null || true
+    leave "${@:-reboot}"
+    boot
+}
+leave() { # leave КОМАНДА КОНСОЛИ...
+    console "$@" </dev/null >/dev/null || true
     for ((i = 0; i < 60 * slow; i++)); do
         kill -0 $qemu 2>/dev/null || break
         sleep 1
     done
-    boot
 }
 
 # Нагрузка во время команды: 8 потоков коротких запросов и 4 медленных
@@ -220,6 +239,8 @@ boot || fail "v1 не поднялся"
 [[ $(get /race) == "one by one" ]] || fail "экземпляры образа мигрировали разом"
 echo "ok   образ: v1, схема 1, экземпляры стартовали по одному"
 
+cur=v1
+if [[ ${ONLY:-} != safety ]]; then
 # --- Совместимая подмена: снимок перед миграцией, подтверждение его удаляет.
 out=$(deploy v2 1 ok --live) || fail "v2: $out"
 v2_out=$out
@@ -368,6 +389,84 @@ log_has "migrate: WARNING: returning /data to snapshot migrate-" || fail "том
 log_has "audit: .*data returned to snapshot migrate-.*does not run any more" || fail "нет записи журнала о возврате тома"
 [[ $(get /) == v2 && $(get /schema) == 1 ]] || fail "после брошенной пробы: $(get / || true) $(get /schema || true)"
 echo "ok   проба с монопольной миграцией не подтверждена за 2 загрузки: прежний слот, том — к снимку"
+cur=v2
+fi
+if [[ ${ONLY:-} != main ]]; then
+
+# --- Отменённая проба до перезагрузки: её эпоха на том не попадает.
+manifest "$work/me.toml" 1
+sed -i '1i release_epoch = 5' "$work/me.toml"
+out=$(MANIFEST_V=$work/me.toml deploy v9 1 none --no-reboot) || fail "v9: $out"
+reboot_wait || fail "v9 не поднялся"
+[[ $(get /) == v9 ]] || fail "v9: $(get / || true)"
+out=$(console release cancel </dev/null) || fail "v9, release cancel: $out"
+out=$(console boot confirm </dev/null) || fail "v9, boot confirm: $out"
+log_has "the running release is not the one in effect" || fail "отменённая проба подтвердила загрузку как действующая"
+reboot_wait || fail "после отменённой пробы $cur не поднялся: $(grep -a 'ERROR' "$log" | tail -2)"
+[[ $(get /) == "$cur" && $(get /schema) == 1 ]] || fail "после отменённой пробы: $(get / || true)"
+echo "ok   отменённая проба до перезагрузки: границы версий не подняты, $cur запустился"
+
+# --- Монопольная миграция без снимка: все места снимков заняты.
+out=$(MANIFEST_V=$work/mx.toml deploy v10 10 ok --no-reboot) || fail "v10: $out"
+# Снимок прежней миграции ядро удалило бы само и заняло бы его место.
+for old in $(grep -o '^migrate-[0-9a-f]*' <<<"$(snapshots)"); do
+    console volume drop "$old" </dev/null >/dev/null || fail "volume drop $old"
+done
+full=0
+while ((full < 20)) && console volume snapshot "full-$full" </dev/null >/dev/null 2>&1; do full=$((full + 1)); done
+((full > 0 && full < 20)) || fail "места снимков не заполнились: $full"
+leave reboot
+boot_only
+wait_log "programs held: no snapshot before the exclusive migration" 90 || fail "нет удержания без снимка: $(grep -a 'migrate:\|apps:' "$log" | tail -3)"
+grep -aq "migrating to schema 10" "$log" && fail "миграция началась без снимка"
+grep -q "no snapshot before the exclusive migration" <<<"$(console boot </dev/null)" || fail "boot не называет причину: $(console boot </dev/null)"
+for ((i = 0; i < full; i++)); do console volume drop "full-$i" </dev/null >/dev/null || fail "volume drop full-$i"; done
+up || fail "v10 не поднялся, когда место освободилось: $(grep -a 'migrate:' "$log" | tail -3)"
+[[ $(get /) == v10 && $(get /schema) == 10 ]] || fail "v10: $(get / || true) $(get /schema || true)"
+grep -q "^migrate-" <<<"$(snapshots)" || fail "v10: миграция прошла без снимка"
+echo "ok   монопольная миграция: без места под снимок ждала, освободилось — прошла"
+
+# --- Брошенная проба, а данные не возвращаются.
+console volume snapshot fault-restore </dev/null >/dev/null || fail "volume snapshot fault-restore"
+boot || fail "v10, вторая пробная загрузка"
+boot_only
+wait_log "programs held: .*/data is not back to its snapshot" 90 || fail "нет удержания без возврата: $(grep -a 'migrate:\|apps:' "$log" | tail -3)"
+sleep $((3 * slow))
+get / >/dev/null && fail "прежний выпуск запущен на данных новой схемы"
+grep -q "is not back to its snapshot" <<<"$(console boot </dev/null)" || fail "boot не называет причину: $(console boot </dev/null)"
+console volume drop fault-restore </dev/null >/dev/null || fail "volume drop fault-restore"
+up || fail "после повтора возврата $cur не поднялся: $(grep -a 'migrate:' "$log" | tail -3)"
+[[ $(get /) == "$cur" && $(get /schema) == 1 ]] || fail "после повтора: $(get / || true) $(get /schema || true)"
+echo "ok   данные брошенной пробы не вернулись: $cur ждал и запустился после удачного повтора"
+
+# --- Снимок подтверждённого выпуска остался, следующий — на пробе.
+manifest "$work/mc.toml" 2
+out=$(MANIFEST_V=$work/mx.toml deploy v11 11 ok --no-reboot) || fail "v11: $out"
+reboot_wait || fail "v11 не поднялся"
+console volume snapshot fault-forget </dev/null >/dev/null || fail "volume snapshot fault-forget"
+out=$(console release confirm </dev/null) || fail "v11, release confirm: $out"
+log_has "test: snapshot migrate-.* not dropped" || fail "отказ удаления снимка не сработал"
+grep -q "^migrate-" <<<"$(snapshots)" || fail "снимок v11 удалён"
+out=$(MANIFEST_V=$work/mc.toml deploy v12 11 none --no-reboot) || fail "v12: $out"
+console volume drop fault-forget </dev/null >/dev/null || fail "volume drop fault-forget"
+reboot_wait || fail "v12 не поднялся: $(grep -a 'migrate:\|ERROR' "$log" | tail -3)"
+[[ $(get /) == v12 && $(get /schema) == 11 ]] || fail "данные подтверждённого выпуска потеряны: $(get / || true) $(get /schema || true)"
+log_has "returning /data to snapshot" && fail "том возвращён к снимку подтверждённого выпуска"
+wait_log "snapshot migrate-.* dropped: its release is confirmed" 30 || fail "ненужный снимок не удалён"
+out=$(console release confirm </dev/null) || fail "v12, release confirm: $out"
+echo "ok   снимок подтверждённого выпуска пережил подтверждение: данные на месте, снимок удалён загрузкой"
+
+# --- Подмена на ходу упала, а данные не возвращаются.
+console volume snapshot fault-restore </dev/null >/dev/null || fail "volume snapshot fault-restore"
+out=$(MANIFEST_V=$work/mc.toml deploy v13 13 fail --live --exclusive) && fail "v13 подменён: $out"
+grep -q "/data is not back to the snapshot" <<<"$out" || fail "v13: $out"
+get / >/dev/null && fail "после неудачного возврата прежний выпуск запущен на полуготовой схеме"
+console volume drop fault-restore </dev/null >/dev/null || fail "volume drop fault-restore"
+reboot_wait || fail "v12 не поднялся после подмены: $(grep -a 'migrate:\|ERROR' "$log" | tail -3)"
+[[ $(get /) == v12 && $(get /schema) == 11 ]] || fail "после подмены: $(get / || true) $(get /schema || true)"
+echo "ok   подмена упала, данные не вернулись: v12 не запускался, перезагрузка вернула данные"
+
+fi
 
 cat "$log".boot* "$log" >"$work/all.log"
 grep -q "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"

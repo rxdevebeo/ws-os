@@ -993,10 +993,12 @@ async fn replace_stopped(
         staged.bytes / 1024,
         staged.system.len()
     );
+    let mut before = None;
     if keep_old && has_files() {
         let name = format!("before-{}", stamp());
         pin(&name).await?;
         let _ = writeln!(text, "the old files are in snapshot {name}");
+        before = Some(name);
     }
     let area = staged.area;
     let nodes: Nodes = staged
@@ -1006,8 +1008,16 @@ async fn replace_stopped(
         .filter(|(path, _)| area.as_ref().is_none_or(|a| within(path, a)))
         .map(|(path, (mode, kind))| (format!("{MOUNT}/{path}"), mode, kind))
         .collect();
-    let mut old =
-        swap(&nodes, area.as_deref()).map_err(|e| format!("cannot place the files (error {e})"))?;
+    let mut old = match swap(&nodes, area.as_deref()) {
+        Ok(old) => old,
+        Err(e) => {
+            // Прежние файлы на месте: повторы не должны занять все снимки.
+            if let Some(name) = before.filter(|_| !last) {
+                let _ = drop_snapshot(&name).await;
+            }
+            return Err(format!("cannot place the files (error {e})"));
+        }
+    };
     // Фиксации сотни тысяч имён нужна вся куча, какая есть.
     slices::free(nodes).await;
     if last {
@@ -1034,10 +1044,14 @@ async fn replace_stopped(
     };
     if synced.is_err() {
         *KERNEL_FILES.lock() = old_system;
-        if !last {
-            let _ = swap(&old, area.as_deref());
+        let back = !last && swap(&old, area.as_deref()).is_ok();
+        // Копия нужна, пока прежние файлы не вернулись и на диск.
+        if sync().await.is_ok()
+            && back
+            && let Some(name) = before
+        {
+            let _ = drop_snapshot(&name).await;
         }
-        let _ = sync().await;
     }
     slices::free(old).await;
     if let Err(e) = synced {

@@ -139,6 +139,7 @@ or programs: only names from the manifest and words of the kernel.
 | --- | --- |
 | `recovery` | Recovery mode |
 | `manifest`, `data-format`, `image` | The manifest is invalid, the data format is newer than the release, the image was not verified |
+| `migration` | The programs are held: `/data` is not back to its state before an exclusive migration, or there is no snapshot to start one |
 | `job-failed`, `waiting` | A `before` job failed; a program waits for another |
 | `ssh-port` | A release on trial moved SSH to another port, and nobody has logged in there yet |
 | `not-listening`, `not-ready` | A program does not listen on its port; `ready` does not answer 2xx |

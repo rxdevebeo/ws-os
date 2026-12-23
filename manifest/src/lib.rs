@@ -234,6 +234,7 @@ pub mod keys;
 pub mod limits;
 pub mod links;
 pub mod live;
+pub mod migration;
 pub mod needs;
 pub mod overlay;
 pub mod profile;

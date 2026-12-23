@@ -125,6 +125,9 @@ single-cpu = []
 # Проба выпуска — 20 с вместо 5 минут (tools/test-swap.sh: откат нездоровой
 # пробы без перезагрузки).
 short-trial = []
+# Возврат данных и удаление снимка миграции отказывают, пока на томе есть
+# снимок fault-restore или fault-forget (tools/test-migrate.sh).
+migrate-fault-test = []
 # Паузы между записями ключа хранилища и диска выпусков: в них обрывает
 # питание tools/test-sealing.sh.
 seal-cut-test = []

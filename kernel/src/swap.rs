@@ -278,6 +278,10 @@ pub async fn apply_held(
     if let Some(why) = crate::vaultkey::refusal() {
         return Err(Code::Failed.with(alloc::format!("{why}: programs are not running")));
     }
+    // Новая миграция удалила бы снимок, к которому данные ещё не вернулись.
+    if let Some(why) = crate::migrate::held() {
+        return Err(Code::Failed.with(alloc::format!("{why}: programs are not running")));
+    }
     let staged = crate::release::stage().await?;
     let next = staged.manifest;
     // Секретов, появившихся в новом манифесте, `secret set` ещё не примет.
@@ -454,10 +458,11 @@ pub async fn apply_held(
             Some(r) if apps::job_failed(generation).is_some() => alloc::format!(
                 "the migration may be partly applied: ssh HOST volume restore {} returns /data to the state before it ({})\n",
                 r.snapshot,
-                r.loss()
+                crate::migrate::loss_of(&r)
             ),
             _ => String::new(),
         };
+        crate::migrate::over().await;
         return Err(Code::ProgramFailed.with(alloc::format!(
             "{e}: the release is cancelled, the running one keeps serving\n{hint}{ignored}"
         )));
@@ -623,6 +628,18 @@ async fn restart_previous(back: u32) -> Result<(), String> {
     r
 }
 
+/// [`restart_previous`], если данные вернулись к снимку (`returned`). Не
+/// вернулись — прежний код на новой схеме испортил бы их: он не запускается,
+/// а возврат повторит загрузка (`migrate::settle_before_start`).
+async fn restart_on(back: u32, returned: bool) -> Result<(), String> {
+    if returned {
+        return restart_previous(back).await;
+    }
+    let why = "/data is not back to the snapshot before the migration, a reboot tries again";
+    crate::migrate::hold(String::from(why));
+    Err(String::from(why))
+}
+
 /// Подмена с монопольной миграцией (`exclusive`) или с программами `in_place`,
 /// которые рядом с прежними не живут: старые останавливаются до задания и
 /// новых, запросы ждут во входной точке.
@@ -688,6 +705,7 @@ async fn apply_stopped(
         // оставил бы прежнему выпуску новые данные.
         let freed = core::pin::pin!(free(generation));
         let kept = embassy_futures::select::select(freed, crate::timer::sleep_ms(FREE_WAIT_MS)).await;
+        let mut returned = true;
         let data = if crate::migrate::for_release(&release.sha256).is_some() {
             match crate::migrate::restore(&alloc::format!("{what} failed")).await {
                 Ok(text) => text
@@ -697,12 +715,15 @@ async fn apply_stopped(
                         || String::from("/data is back to the snapshot before the migration"),
                         String::from,
                     ),
-                Err(why) => alloc::format!("WARNING: /data is not back to the snapshot: {why}"),
+                Err(why) => {
+                    returned = false;
+                    alloc::format!("WARNING: /data is not back to the snapshot: {why}")
+                }
             }
         } else {
             String::from("no snapshot of /data was taken")
         };
-        let back = restart_previous(old).await;
+        let back = restart_on(old, returned).await;
         hold(&ports, false);
         crate::release::staged_failed().await;
         if matches!(kept, embassy_futures::select::Either::Second(())) {
@@ -847,6 +868,7 @@ pub async fn revert_with(why: &str, data: bool) -> Result<String, Refusal> {
     apps::set_live(back, true);
     crate::gateway::close_idle_of(cur);
     crate::release::revert_running(prev.running).await;
+    crate::migrate::over().await;
     retire(cur, &kept);
     log!(
         "swap",
@@ -889,11 +911,12 @@ async fn revert_stopped(
         true => Some(crate::migrate::restore(why).await),
         false => None,
     };
-    let up = restart_previous(back).await;
+    let up = restart_on(back, !matches!(data, Some(Err(_)))).await;
     settle_memory();
     hold(&ports, false);
     if up.is_ok() {
         crate::release::revert_running(prev.running).await;
+        crate::migrate::over().await;
     } else {
         // Прежнее не поднялось: проба остаётся отменённой только на диске —
         // вызывающий перезагружает машину в действующий выпуск.
