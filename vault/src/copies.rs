@@ -100,6 +100,24 @@ impl KeyFile {
         out
     }
 
+    /// Дописывает копии `new`. Без диска выпусков лишние не стираются, и каждая
+    /// смена образа добавляет одну: сверх [`MAX_COPIES`] файл не прочитать,
+    /// поэтому уходят самые старые не из `wanted`.
+    pub fn add(&mut self, new: Vec<Copy>, wanted: &[[u8; 32]]) {
+        self.copies.extend(new);
+        while self.copies.len() > MAX_COPIES
+            && let Some(old) = self.copies.iter().position(|c| !wanted.contains(&c.policy))
+        {
+            self.copies.remove(old);
+        }
+    }
+
+    /// Забывает копии из `wanted`: их мог запечатать другой TPM. Политика у
+    /// машин с одним образом общая, и по ней чужую копию не отличить.
+    pub fn forget(&mut self, wanted: &[[u8; 32]]) {
+        self.copies.retain(|c| !wanted.contains(&c.policy));
+    }
+
     /// Стирает копии не из `wanted`; возвращает, сколько стёрто.
     pub fn keep(&mut self, wanted: &[[u8; 32]]) -> usize {
         let before = self.copies.len();
@@ -205,6 +223,32 @@ mod tests {
         assert_eq!(file.copies.len(), 1);
         assert!(file.copy(&[1; 32]).is_some() && file.copy(&[2; 32]).is_none());
         assert_eq!(file.keep(&[[1; 32]]), 0);
+    }
+
+    #[test]
+    fn forgotten_copies_are_missing_again() {
+        let mut file = sample();
+        file.forget(&[[1; 32], [4; 32]]);
+        assert_eq!(file.missing(&[[1; 32], [2; 32]]), [[1; 32]]);
+        assert_eq!(file.copies.len(), 2);
+        assert!(file.open_spare(&[7; 32]).is_some());
+    }
+
+    /// Смена образа за сменой без диска выпусков: файл читается всегда.
+    #[test]
+    fn copies_never_outgrow_the_file() {
+        let mut file = sample();
+        for n in 4..100 {
+            let new = Copy {
+                policy: [n; 32],
+                blob: vec![n; 100],
+            };
+            file.add(vec![new], &[[1; 32], [n; 32]]);
+            assert_eq!(KeyFile::decode(&file.encode()).as_ref(), Some(&file), "{n}");
+            assert!(file.copy(&[1; 32]).is_some() && file.copy(&[n; 32]).is_some());
+        }
+        assert_eq!(file.copies.len(), MAX_COPIES);
+        assert!(file.copy(&[98; 32]).is_some() && file.copy(&[50; 32]).is_none());
     }
 
     #[test]

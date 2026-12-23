@@ -298,15 +298,26 @@ async fn save(file: &KeyFile) -> Result<(), String> {
         })
 }
 
-/// Дописывает недостающие копии для ядер `kernels`.
-async fn add(kernels: &[Option<[u8; 32]>]) -> Result<(), String> {
+/// Дописывает недостающие копии для ядер `kernels`; `renew` — все заново:
+/// прежние мог сделать другой TPM, и они не откроются.
+async fn add(kernels: &[Option<[u8; 32]>], renew: bool) -> Result<(), String> {
     let values = tpm::measured()?;
     let key = STATE.lock().key.clone().ok_or("the vault key is locked")?;
     let mut file = file().ok_or("no file with the copies of the key")??;
     let wanted: Vec<_> = kernels.iter().map(|k| policy(&values, *k)).collect();
+    if renew {
+        file.forget(&wanted);
+    }
     let missing = file.missing(&wanted);
     if !missing.is_empty() {
-        file.copies.extend(seal(&key, &missing).await?);
+        file.add(seal(&key, &missing).await?, &wanted);
+        // «Запечатан» — только если TPM копию для этой загрузки открывает.
+        if renew
+            && let Some(own) = file.copy(&wsos_tpm::policy(&values))
+            && unseal(&own.blob).await? != key
+        {
+            return Err("the TPM returned another key".into());
+        }
         save(&file).await?;
         log!(
             "vault",
@@ -355,7 +366,7 @@ pub async fn prepare(kernel: Option<[u8; 32]>) -> Result<Prepared, Refusal> {
     executor::detached(async move {
         let mut kernels = release::needed().await.kernels;
         kernels.push(kernel);
-        add(&kernels).await?;
+        add(&kernels, false).await?;
         cut("copies written, the release header is not").await;
         Ok(Prepared(Some(turn)))
     })
@@ -387,8 +398,10 @@ enum Settle {
     /// Обычная загрузка: только стереть лишние.
     Boot,
     Changed,
-    /// Ключ новый или введён запасной: дописать недостающие.
+    /// Ключ новый: дописать недостающие.
     Fill,
+    /// Введён запасной ключ: записать все заново.
+    Renew,
 }
 
 async fn settle(when: Settle) {
@@ -410,8 +423,8 @@ async fn settle_held(when: Settle) {
         return;
     }
     let needed = release::needed().await;
-    if when == Settle::Fill
-        && let Err(e) = add(&needed.kernels).await
+    if matches!(when, Settle::Fill | Settle::Renew)
+        && let Err(e) = add(&needed.kernels, when == Settle::Renew).await
     {
         log!("vault", "WARNING: {e}");
         return;
@@ -504,7 +517,7 @@ pub async fn recover(text: &str) -> Result<String, Refusal> {
             st.key = Some(key);
             st.sealed = false;
         }
-        settle_held(Settle::Fill).await;
+        settle_held(Settle::Renew).await;
         let sealed = STATE.lock().sealed;
         activate().await;
         crate::audit::record("vault-key", "opened with the spare key");

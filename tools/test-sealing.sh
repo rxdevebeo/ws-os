@@ -11,7 +11,8 @@
 #             её заново (обрыв до заголовка);
 #   image     другой образ: машина заперта, но доступна; чужой запасной ключ —
 #             отказ, верный открывает всё без перезагрузки, и копии пишутся
-#             заново; другой TPM — vault reset и tools/secrets-send.sh;
+#             заново; другой TPM — запасной ключ и перезагрузка, ещё один —
+#             vault reset и tools/secrets-send.sh;
 #   none      без TPM ключ не запечатан, и status это говорит; tpm =
 #             "required" не даёт программам запуститься.
 #   PARTS     какие части выполнить (все; каждая следующая продолжает прежнюю,
@@ -312,9 +313,27 @@ if part image; then
     tar tf "$work/backup.tar" >"$work/backup.txt"
     grep -q "wsos/vault$" "$work/backup.txt" || fail "в выгрузке нет секретов: $(cat "$work/backup.txt")"
     grep -q "vault-key" "$work/backup.txt" && fail "копии ключа — в выгрузке"
-    off
-    stop_tpm
-    start_tpm "$work/tpm2" || fail "swtpm: $(cat "$work/tpm2/log")"
+    # Тот же образ на другой машине: значения PCR те же, а копии прежнего TPM не
+    # открываются. Запасной ключ запечатывает их заново — и до следующей загрузки.
+    other_tpm() {
+        off
+        stop_tpm
+        start_tpm "$work/$1" || fail "swtpm: $(cat "$work/$1/log")"
+    }
+    other_tpm tpm2
+    WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    [[ $(state) == "locked True unhealthy" ]] || fail "другой TPM: $(state)"
+    out=$(run_ssh vault recover <<<"$spare") || fail "vault recover с другим TPM: $out"
+    wait_log "token: 11 bytes" 30 || fail "программа с другим TPM: $(shown)"
+    [[ $(state) == "sealed True ok" ]] || fail "другой TPM после запасного ключа: $(state); $(shown)"
+    reboot
+    opened
+    [[ $(host_of) == "$host" ]] || fail "ключ хоста с другим TPM: $(host_of)"
+    wait_log "token: 11 bytes" 30 || fail "секрет с другим TPM: $(shown)"
+    echo "ok   другой TPM: запасной ключ открыл всё, после перезагрузки ключ открывается сам"
+
+    other_tpm tpm3
     WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
     retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
     [[ $(state) == "locked True unhealthy" ]] || fail "другой TPM: $(state)"
