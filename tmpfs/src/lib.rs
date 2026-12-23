@@ -1171,6 +1171,9 @@ impl<'d, F: FileData> Tree<'d, F> {
     /// Очередная порция [`Tree::copy_dir`], не больше `max` узлов: дерево живёт
     /// под замком. `at` — где остановились (сначала `None`). Возврат — осталось
     /// ли что копировать; начатую копию при ошибке убирает вызывающий.
+    ///
+    /// Скопированное — сверх предела области, где лежит копия, и общего предела
+    /// дерева: иначе каталог в сто тысяч файлов забрал бы имена у остальных.
     pub fn copy_part(
         &mut self,
         from: &str,
@@ -1200,6 +1203,19 @@ impl<'d, F: FileData> Tree<'d, F> {
             .collect();
         if inside.len() == max {
             *at = inside.last().map(|(k, _)| k.clone());
+        }
+        let target = self.key(to).into_owned();
+        if let Some(i) = self.area_of(&target)
+            && self.areas[i].limit != usize::MAX
+        {
+            let grown = |k: &str, n: &Node<'d, F>| {
+                weight(k.len() - key.len() + target.len(), &n.kind)
+            };
+            let more = inside.iter().map(|(k, n)| grown(k, n)).sum::<usize>();
+            let a = &mut self.areas[i];
+            a.limit = a.limit.saturating_add(more);
+            a.extra += more;
+            self.max_nodes = self.max_nodes.saturating_add(more);
         }
         for (k, n) in inside {
             let path = alloc::format!("{to}{}", &k[key.len()..]);

@@ -1300,6 +1300,7 @@ pub async fn areas(
             t.remove_dir(&copies);
             dir(t, COPIES, 0o700)?;
             dir(t, &copies, 0o700)?;
+            // Сверх скопированного — столько же, сколько в `/tmp`.
             t.set_area(&copies, 0, |_| wsos_tmpfs::TMP_NODES_MAX);
         }
         Ok(())
@@ -1318,14 +1319,6 @@ pub async fn areas(
             }
         }
         mounts.push((from.clone(), to));
-    }
-    if !p.writable.is_empty() {
-        // Сверх скопированного — столько же, сколько в `/tmp`.
-        with(generation, |t| {
-            if let Some((copied, _)) = t.area_names(&copies) {
-                t.set_area(&copies, 0, |_| copied + wsos_tmpfs::TMP_NODES_MAX);
-            }
-        })?;
     }
     mounts.push((String::from(crate::volume::MOUNT), data));
     mounts.push((String::from("/tmp"), tmp));

@@ -724,6 +724,38 @@ fn private_copy_of_a_directory() {
     assert!(t.lookup("/", "/tmp/.rw/a/sub/y", true).is_ok());
 }
 
+/// Копия большого каталога не отнимает имён у остальных: ни пока копируется,
+/// ни после; удаление возвращает предел.
+#[test]
+fn copy_is_over_the_name_limits() {
+    use wsos_tmpfs::{ENOSPC, Kind, TMP_NODES_MAX, Tree};
+    type T<'d> = Tree<'d, wsos_tmpfs::check::TestFile>;
+    let names: Vec<String> = (0..3 * TMP_NODES_MAX)
+        .map(|i| format!("app/{}/f{i}", i % 50))
+        .collect();
+    let files: Vec<_> = names.iter().map(|n| (n.as_str(), 0o100644, &b"v"[..])).collect();
+    let base = cpio(&files);
+    let (mut t, _) = T::from_layers(&[&base], 8, |_| true);
+    let (max, before) = (t.max_nodes(), t.len());
+    for d in ["/tmp/.rw", "/tmp/.rw/a"] {
+        t.insert(String::from(d), Kind::Dir, 0o40700).unwrap();
+    }
+    let free = |t: &T| t.max_nodes() - t.len();
+    t.set_area("/tmp/.rw/a", 0, |_| TMP_NODES_MAX);
+    let (least, mut at) = (free(&t), None);
+    while t.copy_part("/app", "/tmp/.rw/a/0", &mut at, 128).unwrap() {
+        assert!(free(&t) + 1 >= least, "копия заняла чужой запас");
+    }
+    assert!(free(&t) + 1 >= least);
+    let (used, limit) = t.area_names("/tmp/.rw/a").unwrap();
+    assert_eq!(limit - used, TMP_NODES_MAX - 1, "кроме самого каталога");
+    t.remove_dir("/tmp/.rw");
+    t.set_area("/tmp/.rw/a", 0, |_| 0);
+    assert_eq!((t.max_nodes(), t.len()), (max, before));
+    // Без области предел прежний.
+    assert_eq!(t.copy_dir("/app", "/copy"), Err(-ENOSPC));
+}
+
 /// Аудит 21 декабря 2026, Ф-1 и Ф-2: `/tmp` у каждой программы — свой счёт
 /// имён с длиной путей и целей; удаление поколения возвращает запас узлов.
 #[test]
