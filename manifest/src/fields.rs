@@ -301,7 +301,7 @@ fields! {
     "secret_env" list(Variable, 0, 64, "\"VARIABLE=secret\" with a secret from secrets") Unset, Basic 0,
         "Secrets passed as environment variables", needs "secrets", like "DB_PASSWORD=db_password";
     "memory_mib" int(16, 1_048_576) Unset, Basic 0, "Memory of one process, MiB. Without the key: an equal share of what is free";
-    "cpu_percent" int(5, 1600) Unset, Advanced 0, "CPU for all instances together, 100 is one core. Without the key: all cores but the kernel's reserve";
+    "cpu_percent" int(5, 1600) Unset, Advanced 0, "CPU for all instances together, 100 is one core. Without the key: all cores but the kernel's reserve, and the reserve too while it is idle";
     "threads" int(1, 256) Int(256), Advanced 0, "Threads of one process";
     "fds" int(16, 4096) Int(1024), Advanced 0, "Open files and connections of one process. Without the key: 1024, for the TLS terminator 4096";
     "kernel_heap_kib" int(256, 1_048_576) Unset, Expert 0,

@@ -29,27 +29,31 @@ sleep 3
 python3 -I - "$port" "$low" <<'PY' || fail "очередь за долгими запросами"
 import collections, http.client, sys, threading, time
 port, low, clients = int(sys.argv[1]), sys.argv[2], 40
-codes, door, start = collections.Counter(), threading.Lock(), time.monotonic()
+codes, times, door, start = collections.Counter(), [], threading.Lock(), time.monotonic()
 
-def client():
+def client(number):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=40)
     try:
         # Проброс порта в QEMU держит в очереди одно соединение.
         with door:
             c.connect()
-        c.request("GET", "/wait?ms=12000")
+        sent = time.monotonic()
+        # Одинаковые адреса кэш свёл бы в один запрос.
+        c.request("GET", f"/wait?n={number}&ms=12000")
         codes[c.getresponse().status] += 1
+        times.append(round(time.monotonic() - sent, 1))
     except Exception as e:
         codes[type(e).__name__] += 1
     finally:
         c.close()
 
-threads = [threading.Thread(target=client) for _ in range(clients)]
+threads = [threading.Thread(target=client, args=[n]) for n in range(clients)]
 [t.start() for t in threads]
 [t.join() for t in threads]
 took = time.monotonic() - start
-ok = set(codes) == {200} and took < 22
-print("ok  " if ok else "FAIL", f"stall: предел {low}, долгих запросов {clients}: ответы {dict(codes)} за {took:.0f} с")
+# Все места — за срок в очереди (2 с): второго круга ожидания нет.
+ok = set(codes) == {200} and max(times) < 20
+print("ok  " if ok else "FAIL", f"stall: предел {low}, долгих запросов {clients}: ответы {dict(codes)} за {took:.0f} с, самый долгий {max(times)} с, медиана {sorted(times)[len(times) // 2]} с")
 sys.exit(not ok)
 PY
 ! grep -aq "panicked at" "$log" || fail "ядро упало"

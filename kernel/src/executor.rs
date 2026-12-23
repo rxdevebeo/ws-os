@@ -422,7 +422,13 @@ impl Executor {
                 );
             }
 
-            if !has_tasks() && crate::smp::reclaim() {
+            let reclaimed = !has_tasks() && crate::smp::reclaim();
+            if !reclaimed && !has_tasks() && !crate::smp::overloaded() {
+                // Процессор не нужен никому: сверх квоты — тем, кто её
+                // исчерпал. Кого разбудит, увидят проверки ниже.
+                crate::user::cpu::lend();
+            }
+            if reclaimed {
                 // Все другие ядра заняты, а CPU 0 — нет: поток из их очереди.
             } else {
                 // Карта с прерыванием разбудит и из `hlt`: перед ним — короткий

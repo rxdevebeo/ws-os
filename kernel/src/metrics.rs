@@ -342,6 +342,9 @@ pub static GW_UPSTREAM: Counter = Counter::new();
 /// Запросы входной точки по окнам (как `REQUESTS` у сервера ядра).
 pub static GW_STATS: wsos_web::latency::RequestStats = wsos_web::latency::RequestStats::new();
 pub static USER_PREEMPTIONS: Counter = Counter::new();
+/// Время сверх квоты по умолчанию, отданное программам, пока CPU 0
+/// простаивал, мкс (`user/cpu.rs`).
+pub static USER_CPU_LENT_US: Counter = Counter::new();
 /// Потоки ждали пополнения бюджета процессора программы (`user/cpu.rs`):
 /// сколько раз и сколько всего, мкс.
 pub static USER_CPU_THROTTLES: Counter = Counter::new();
@@ -852,6 +855,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("gw_upstream", &GW_UPSTREAM),
     ("user_preemptions", &USER_PREEMPTIONS),
     ("user_cpu_throttles", &USER_CPU_THROTTLES),
+    ("user_cpu_lent_us", &USER_CPU_LENT_US),
     ("user_cpu_throttled_us", &USER_CPU_THROTTLED_US),
     ("user_cpu_stolen_us", &USER_CPU_STOLEN_US),
     ("user_faults", &USER_FAULTS),

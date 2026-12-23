@@ -16,7 +16,10 @@
 //! другом ядре возвращается на ближайшем тике таймера. Ядро ОС на CPU 0
 //! (входная точка, сеть, консоль) и системные программы (терминатор TLS,
 //! клиент ACME, управляющий процесс) живут в запасе [`RESERVE_PERCENT`]: по
-//! умолчанию программе — все ядра без него.
+//! умолчанию программе — все ядра без него. Пока CPU 0 простаивает, запас
+//! не пропадает: исчерпавшей квоту по умолчанию программе исполнитель даёт
+//! время взаймы без возврата ([`lend`]). Заданный `cpu_percent` — предел
+//! жёсткий.
 //!
 //! Время, когда ядро процессора не работало (остановка ВМ), на счёт не
 //! идёт: по счётчику KVM ([`crate::steal`]), без него — см.
@@ -34,7 +37,7 @@ use crate::sync::IrqMutex;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use core::task::Poll;
 
 /// Период пополнения, мкс (как `cfs_period_us` по умолчанию).
@@ -42,6 +45,13 @@ pub const PERIOD_US: u64 = 100_000;
 /// Запас для ядра ОС и системных программ, % одного ядра: по умолчанию
 /// программа получает все ядра без него.
 pub const RESERVE_PERCENT: u32 = 20;
+/// Сколько программа получает за раз сверх квоты по умолчанию, пока CPU 0
+/// простаивает, мкс: дольше ядро своей очереди не ждёт и так ([`TURN_US`]).
+/// `WSOS_CPU_LEND=0` при сборке — ничего (замеры).
+const LEND_US: i64 = match option_env!("WSOS_CPU_LEND") {
+    Some(s) => crate::smp::parse_u64(s) as i64,
+    None => TURN_US as i64,
+};
 /// Непрерывный заход в программу длиннее этого, мкс, — время сверх него не
 /// идёт на счёт. В кольце 3 прерывания разрешены, тик таймера приходит
 /// каждую миллисекунду и выводит программу в ядро; сама она запретить их
@@ -77,9 +87,6 @@ pub fn stolen(span_us: u64, steal_at_entry: Option<u64>) -> u64 {
 /// одним сотню заходов (аудит 21 декабря 2026, Я-2).
 const TURN_US: u64 = 2_000;
 
-/// Наименьшая квота по умолчанию, % одного ядра (одно ядро без запаса).
-const MIN_DEFAULT_PERCENT: u32 = 50;
-
 pub struct CpuBudget {
     name: String,
     /// Счёт программы или задания манифеста: уходит вместе с именем.
@@ -92,6 +99,10 @@ pub struct CpuBudget {
     turn_us: AtomicU64,
     /// Квота на период, мкс; 0 — без предела.
     quota_us: AtomicU64,
+    /// Квота по умолчанию: сверх неё — простой ([`lend`]).
+    soft: AtomicBool,
+    /// Потоков, ждущих пополнения.
+    waiting: AtomicU32,
     /// Остаток на этот период, мкс (меньше нуля — долг).
     left_us: AtomicI64,
     /// Всего на счёте, мкс (для консоли).
@@ -131,9 +142,7 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Квота по умолчанию, % одного ядра: все ядра без запаса.
 pub fn default_percent() -> u32 {
-    (crate::smp::count() as u32 * 100)
-        .saturating_sub(RESERVE_PERCENT)
-        .max(MIN_DEFAULT_PERCENT)
+    crate::smp::count() as u32 * 100 - RESERVE_PERCENT
 }
 
 /// Квота программы с политикой `policy`, % одного ядра; 0 — без предела.
@@ -175,6 +184,8 @@ pub fn for_policy(policy: &crate::apps::Policy) -> Arc<CpuBudget> {
                     turn: AtomicU64::new(0),
                     turn_us: AtomicU64::new(0),
                     quota_us: AtomicU64::new(quota_us),
+                    soft: AtomicBool::new(false),
+                    waiting: AtomicU32::new(0),
                     left_us: AtomicI64::new(quota_us as i64),
                     used_us: AtomicU64::new(0),
                     throttled_us: AtomicU64::new(0),
@@ -192,6 +203,7 @@ pub fn for_policy(policy: &crate::apps::Policy) -> Arc<CpuBudget> {
         }
     };
     budget.quota_us.store(quota_us, Ordering::Relaxed);
+    budget.soft.store(policy.budget.cpu_percent == 0, Ordering::Relaxed);
     if !STARTED.swap(true, Ordering::Relaxed) {
         crate::executor::spawn(refiller());
     }
@@ -380,6 +392,7 @@ impl CpuBudget {
         self.throttles.fetch_add(1, Ordering::Relaxed);
         {
             let _wait = pressure::Wait::new(&self.pressure.quota);
+            let _place = Waiting::new(self);
             core::future::poll_fn(|cx| {
                 // Сначала подписка, потом проверка: пополнение или конец между
                 // ними не теряются.
@@ -394,6 +407,43 @@ impl CpuBudget {
         let us = crate::time::uptime_us() - start;
         self.throttled_us.fetch_add(us, Ordering::Relaxed);
         crate::metrics::USER_CPU_THROTTLED_US.add(us);
+    }
+}
+
+/// Поток ждёт пополнения; сколько таких всего — [`WAITING`].
+struct Waiting<'a>(&'a CpuBudget);
+
+static WAITING: AtomicU32 = AtomicU32::new(0);
+
+impl<'a> Waiting<'a> {
+    fn new(budget: &'a CpuBudget) -> Self {
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        budget.waiting.fetch_add(1, Ordering::Relaxed);
+        Self(budget)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// CPU 0 остался без дела: программам, исчерпавшим квоту по умолчанию, —
+/// [`LEND_US`]. Долг при этом прощается: время, которое никому больше не
+/// понадобилось, соседей не ущемило. Из исполнителя, перед сном.
+pub fn lend() {
+    if LEND_US == 0 || WAITING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let budgets = BUDGETS.lock();
+    for b in budgets.iter() {
+        if b.soft.load(Ordering::Relaxed) && b.waiting.load(Ordering::Relaxed) != 0 && b.exhausted() {
+            b.left_us.store(LEND_US, Ordering::Relaxed);
+            crate::metrics::USER_CPU_LENT_US.add(LEND_US as u64);
+            b.refill.wake_all();
+        }
     }
 }
 
