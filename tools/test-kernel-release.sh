@@ -10,7 +10,7 @@
 #   - ядро, которое перестало доходить до тома, будучи действующим: после
 #     трёх таких загрузок тот же выпуск работает с ядром образа;
 #   - --image-kernel: снова ядро образа, данные тома на месте;
-#   - с TPM (swtpm): PCR 11 — ядро выпуска, а с ядром образа — нули. С UEFI
+#   - с TPM (swtpm): PCR 11 — ядро выпуска, а с ядром образа — его метка. С UEFI
 #     там же запечатан ключ хранилища (tools/test-sealing.sh): ключ хоста делает
 #     машина, а после смены образа вводится запасной ключ;
 #   - база ядра (KASLR) не повторяется ни у ядра образа, ни у ядра выпуска.
@@ -42,7 +42,7 @@ cleanup() {
 }
 trap cleanup EXIT
 if command -v swtpm >/dev/null; then start_tpm "$work/tpm"; fi
-# PCR 11 этой загрузки — как ожидалось (64 нуля — ядро выпуска не измерено)
+# PCR 11 этой загрузки — как ожидалось (64 нуля — ядро не измерено)
 measured() {
     [[ -n ${TPM:-} ]] || return 0
     out=$(console boot </dev/null | awk '$1 == "PCR" && $2 == 11 { print $3 }')
@@ -244,7 +244,7 @@ serves /check || fail "с ядром образа программа не отв
 grep -q ok "$work/answer" || fail "integrity_check: $(cat "$work/answer")"
 out=$(console release </dev/null)
 grep -q "^kernel: image" <<<"$out" || fail "release: $out"
-measured "$(printf '0%.0s' {1..64})"
+measured "$(tools/pcr.py --image-kernel)"
 grep -aq "chain: starting" "$log" && fail "запущено ядро выпуска"
 grep -av "the previous boot ended with a kernel failure" "$log" | grep -q "panicked\|EXCEPTION" && fail "ошибка в логе ядра"
 echo "ok   --image-kernel: снова ядро образа, база на томе цела"

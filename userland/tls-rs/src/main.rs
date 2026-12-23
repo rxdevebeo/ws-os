@@ -1237,13 +1237,8 @@ fn main() {
                         .collect();
                     // Все места заняты — одно уступает новому клиенту, а если
                     // уступить некому, он получает отказ.
-                    let place = if seats.len() as u64 >= cfg.max_conns {
-                        Some(shares::victim(&seats, ip, Instant::now()))
-                    } else if seats.iter().filter(|s| s.handshaking).count() as u64 >= cfg.max_handshakes {
-                        Some(shares::oldest_handshake(&seats))
-                    } else {
-                        None
-                    };
+                    let place =
+                        shares::place(&seats, ip, Instant::now(), cfg.max_conns, cfg.max_handshakes);
                     match place {
                         None => {}
                         Some(Some(v)) => {

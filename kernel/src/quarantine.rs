@@ -244,7 +244,7 @@ fn purge(m: &Manifest, name: &str) {
         .find(|p| p.process.name == name)
         .and_then(|p| p.port);
     if let Some(port) = port {
-        let _ = crate::respcache::command("all", Some(port));
+        crate::respcache::forget_owner(port);
     }
 }
 

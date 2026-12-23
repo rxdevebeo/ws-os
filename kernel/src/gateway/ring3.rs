@@ -33,6 +33,7 @@ use wsos_gateway::Phase;
 const ENOENT: i64 = 2;
 const EIO: i64 = 5;
 const EBADF: i64 = 9;
+const EFAULT: i64 = 14;
 const EAGAIN: i64 = 11;
 const EINVAL: i64 = 22;
 const EINPROGRESS: i64 = 115;
@@ -160,9 +161,9 @@ pub fn transfer(
     let ret = if read {
         let ret = socket.read_armed(data);
         let n = ret.max(0) as u32 as usize;
-        // Страницы проверены до чтения.
-        copy(&mut data[..n]);
-        ret
+        // Быстрый путь проверил страницы до чтения. На медленном данных уже
+        // не вернуть, но об успехе не сообщается; `None` повторил бы чтение.
+        if copy(&mut data[..n]) { ret } else { -EFAULT }
     } else {
         if !copy(data) {
             return None;
@@ -869,6 +870,7 @@ fn open(client: &Arc<Client>, target: u16) -> Option<Admitted> {
         })
     };
     let key = client.limit_key(named.unwrap_or(client.peer));
+    crate::limits::visit(key, target);
     let mut waiting: Pin<Box<_>> = Box::pin(admit(target, key));
     let mut cx = Context::from_waker(Waker::noop());
     if let Poll::Ready(r) = waiting.as_mut().poll(&mut cx) {

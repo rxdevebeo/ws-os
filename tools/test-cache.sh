@@ -236,6 +236,9 @@ hit = lambda at, k: get(f"/cached?ttl=600&k={k}", at=at)[1].get("x-cache") == "h
 for at in (port, other):
     get("/cached?ttl=600&k=mine", at=at)
     get("/cached?ttl=600&k=mine", at=at)
+# Очередь сбросов общая: одной программе — не больше 256 команд.
+r = [get("/purge?path=/no" + "%0Aall" * n, at=other)[2] for n in (100, 256)]
+check(r == [b"purged\n", b"error EINVAL\n"], f"больше 256 сбросов одной записью — отказ ({r})")
 r = [get(f"/purge?path={p}", at=other)[2] for p in ("all", "/*")]
 check(r == [b"purged\n"] * 2 and hit(port, "mine") and not hit(other, "mine"),
       f"all и prefix / соседней программы: её ответы сброшены, ответы app целы ({r})")

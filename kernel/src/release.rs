@@ -988,6 +988,7 @@ fn start_kernel(
         release: sha256,
         kernel,
         image_epoch: Some(crate::about::EPOCH),
+        image_measured: true,
     };
     match crate::chain::boot(file, &chosen) {
         Ok(never) => match never {},
@@ -2303,6 +2304,8 @@ struct Writer {
     signature: Box<[u8; BLOCK]>,
     /// Слот ещё не тронут: блоки копятся в памяти до [`Writer::open`].
     held: bool,
+    /// Памяти не хватило: можно стереть слот до проверки подписи.
+    may_erase: bool,
 }
 
 /// Какая база записана в конце слота (заголовок диска).
@@ -2360,6 +2363,11 @@ impl Writer {
                     match blk::Frame::for_user().filter(|_| self.held) {
                         Some(frame) => self.items.push((0, frame)),
                         // Память кончилась: дальше сразу в слот.
+                        None if self.held && !self.may_erase => {
+                            return Err(String::from(
+                                "no memory for the bundle: the slot of the rollback would be erased before the signature is checked, and that needs an admin key",
+                            ));
+                        }
                         None if self.held => self.open().await?,
                         None => self.write_full().await?,
                     }
@@ -2580,11 +2588,13 @@ impl Writer {
 /// недействующий слот.
 ///
 /// Под уже взятым [`begin`]. `image_kernel` — с работающего ядра выпуска
-/// можно вернуться на ядро образа.
+/// можно вернуться на ядро образа. `may_erase` — ключу можно стереть слот до
+/// проверки подписи, если контейнер не помещается в память.
 pub async fn set_held(
     src: &mut impl Source,
     image_kernel: bool,
     config: Option<wsos_manifest::configs::Choice>,
+    may_erase: bool,
 ) -> Result<String, Refusal> {
     crate::vaultkey::ready()?;
     let (slot, start, max, key) = {
@@ -2688,6 +2698,7 @@ pub async fn set_held(
         at_base: false,
         signature: block,
         held: true,
+        may_erase,
     };
     // Прежний выпуск слота — то, к чему ведёт откат. Поэтому контейнер
     // копится в памяти, и слот стирается, только когда проверены подпись,
@@ -2695,7 +2706,17 @@ pub async fn set_held(
     // не оставляют (аудит 2026-12-21, П-5). Не помещается в память — пишется
     // сразу, как прежде: подпись покрывает весь контейнер, и обрыв виден лишь
     // в конце.
-    if app_len > (crate::memory::usage().1 / STAGE_SHARE).min(STAGE_MAX) {
+    // Длина — из заголовка, который ещё никто не проверил: ключу выкатки она
+    // дала бы стереть откат и без ключа подписи (аудит 2026-12-23, С-1).
+    let stage = (crate::memory::usage().1 / STAGE_SHARE).min(STAGE_MAX);
+    if app_len > stage {
+        if !may_erase {
+            return Err(Code::Denied.with(alloc::format!(
+                "the bundle ({} MiB) does not fit in memory ({} MiB for it): the slot of the rollback would be erased before the signature is checked, and that needs an admin key",
+                app_len >> 20,
+                stage >> 20
+            )));
+        }
         log!(
             "release",
             "WARNING: the bundle ({} MiB) does not fit in memory: slot {} is erased before the signature is checked",

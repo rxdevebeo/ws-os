@@ -99,6 +99,8 @@ pub struct Chosen {
     /// Эпоха безопасности ядра образа — первой ступени; `None` — оно о ней
     /// не сказало.
     pub image_epoch: Option<u32>,
+    /// Ядро образа измеряет в PCR 11 и себя (`tpm::measure_image`).
+    pub image_measured: bool,
 }
 
 const CHOSEN: &str = "chain/release";
@@ -110,7 +112,7 @@ fn hex(bytes: &[u8]) -> String {
 impl Chosen {
     fn render(&self) -> String {
         alloc::format!(
-            "{} {} {} {} {}",
+            "{} {} {} {} {} measured",
             self.slot,
             u8::from(self.trial),
             hex(&self.release),
@@ -127,6 +129,7 @@ impl Chosen {
             release: crate::ssh::hex32(words.next()?)?,
             kernel: crate::ssh::hex32(words.next()?)?,
             image_epoch: words.next().and_then(|w| w.parse().ok()),
+            image_measured: words.next() == Some("measured"),
         })
     }
 }

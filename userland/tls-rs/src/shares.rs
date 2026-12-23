@@ -121,6 +121,26 @@ pub fn oldest_handshake(seats: &[Seat]) -> Option<usize> {
     seats.iter().filter(|s| s.handshaking).map(|s| s.id).min()
 }
 
+/// Место новому клиенту `ip`: `None` — есть, `Some(None)` — отказ,
+/// `Some(Some(id))` — уступает соединение `id`. Бюджет рукопожатий — раньше
+/// полноты таблицы: давнее рукопожатие освобождает и то и другое, а наоборот
+/// их число росло бы до размера таблицы.
+pub fn place(
+    seats: &[Seat],
+    ip: IpAddr,
+    now: Instant,
+    max_conns: u64,
+    max_handshakes: u64,
+) -> Option<Option<usize>> {
+    if seats.iter().filter(|s| s.handshaking).count() as u64 >= max_handshakes {
+        Some(oldest_handshake(seats))
+    } else if seats.len() as u64 >= max_conns {
+        Some(victim(seats, ip, now))
+    } else {
+        None
+    }
+}
+
 /// Кому уступить место нового клиента `ip` в полной таблице: старому
 /// соединению (рукопожатие — раньше остальных) сети, которая держит больше
 /// всех и больше нового клиента больше чем на одно; если таких нет — дольше
@@ -206,6 +226,25 @@ mod tests {
             o.remove(t);
         }
         assert!(o.by_net.is_empty() && o.by_wide.is_empty() && o.by_token.is_empty());
+    }
+
+    #[test]
+    fn handshakes_stay_in_budget_when_the_table_is_full() {
+        let now = Instant::now() + Duration::from_secs(100);
+        let seat = |id, handshaking| Seat {
+            id,
+            ip: v4(id),
+            handshaking,
+            quiet_h2: false,
+            active: now - Duration::from_secs(50),
+        };
+        // 6 мест, 2 рукопожатия — оба предела исчерпаны: уступает рукопожатие.
+        let mut seats: Vec<Seat> = (0..6).map(|n| seat(n, n >= 4)).collect();
+        assert_eq!(place(&seats, v4(99), now, 6, 2), Some(Some(4)));
+        assert_eq!(place(&seats, v4(99), now, 7, 3), None);
+        // Рукопожатий меньше предела — уступает молчащее соединение.
+        seats[5].handshaking = false;
+        assert_eq!(place(&seats, v4(99), now, 6, 2), Some(Some(0)));
     }
 
     #[test]

@@ -273,6 +273,33 @@ fn old_decisions_give_way_and_waiting_ones_stay() {
     assert_eq!(q.get(kept, 0).unwrap().line, "reboot");
 }
 
+/// Аудит 2026-12-23, С-2: ключ с правом предлагать вытеснял план, который
+/// выполняется, и рядом с ним запускался второй.
+#[test]
+fn a_running_plan_is_not_pushed_out() {
+    let mut q = Queue::new();
+    let text = "plan 1\ngoal G\nstate 0123456789abcdef0123456789abcdef 7\nstep restart web";
+    let task = Task::Plan(Plan::parse(text).unwrap());
+    let plan = q.add(AGENT, task, "", 7, "c0de".into(), 0).unwrap().n;
+    approve(&mut q, plan, "c0de", &OWNER, 7, 0).unwrap();
+    let command = add(&mut q, AGENT, "restart web", 0).unwrap();
+    approve(&mut q, command, "c0de", &OWNER, 7, 0).unwrap();
+    for _ in 0..DECIDED + 3 {
+        let n = add(&mut q, AGENT, "restart web", 0).unwrap();
+        q.reject(n, 0).unwrap();
+    }
+    assert_eq!(q.list(0).len(), 1 + DECIDED);
+    assert_eq!(q.find(plan).unwrap().state, State::Approved);
+    // Команда, об итоге которой никто не сказал, места не держит.
+    assert!(q.find(command).is_none());
+    // Законченный план — обычная решённая запись.
+    q.finish(plan, Ok("done"));
+    let n = add(&mut q, AGENT, "restart web", 0).unwrap();
+    q.reject(n, 0).unwrap();
+    q.list(0);
+    assert!(q.find(plan).is_none());
+}
+
 #[test]
 fn a_plan_is_named_as_a_plan() {
     let text =

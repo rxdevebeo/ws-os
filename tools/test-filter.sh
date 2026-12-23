@@ -99,6 +99,12 @@ out=$(curl --silent --fail --max-time 10 "$app/bans?cmd=ban%20198.51.100.10%2060
 [[ $out == "error EACCES"* ]] || fail "приложение приняло решение само: $out"
 out=$(curl --silent --fail --max-time 10 "$app/bans?cmd=nonsense")
 [[ $out == "error EINVAL"* ]] || fail "неизвестная команда: $out"
+# Запись длиннее 4 КиБ — отказ: каждая строка разбирается на CPU 0.
+spaces=$(printf '+%.0s' $(seq 4100))
+out=$(curl --silent --fail --max-time 10 "$app/bans?cmd=login-failed+198.51.100.9${spaces:0:3000}")
+[[ $out != "error "* ]] || fail "запись 3 КиБ: $out"
+out=$(curl --silent --fail --max-time 10 "$app/bans?cmd=login-failed+198.51.100.9$spaces")
+[[ $out == "error EINVAL"* ]] || fail "запись больше 4 КиБ принята: $out"
 echo "ok   60 сигналов login-failed об адресе без запросов — без решения; решения приложению запрещены (EACCES)"
 
 # Пороги: из манифеста и с консоли, действуют сразу.

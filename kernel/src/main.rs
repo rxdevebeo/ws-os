@@ -330,6 +330,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Выпуск со своего диска (подписанный) вместо контейнера образа.
     release::set_image_site(ramdisk.site);
     let ramdisk = release::choose(ramdisk, nvme_releases, nvme_release_mirror);
+    // Ядро выпуска измерило ядро образа перед переходом.
+    if chain::chosen().is_none() {
+        tpm::measure_image();
+    }
     // Её база в памяти: выпуск с той же базой может её не нести.
     release::set_running_base(ramdisk.base);
     release::set_running_parts(ramdisk.manifest, ramdisk.site);

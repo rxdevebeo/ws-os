@@ -39,7 +39,10 @@ const SHOWN: [(u8, &str); wsos_tpm::PCRS.len()] = [
     (4, "boot loader"),
     (7, "Secure Boot keys"),
     (PCR_IMAGE, "kernel and ramdisk of the image"),
-    (PCR_RELEASE, "kernel of the release"),
+    (
+        PCR_RELEASE,
+        "running kernel: of the image or of the release",
+    ),
 ];
 
 /// Регистр не меняется дольше — TPM неисправен.
@@ -71,7 +74,7 @@ static TURN: AsyncLock = AsyncLock::new("tpm turn");
 static BLOCKING: AtomicBool = AtomicBool::new(false);
 /// Значения [`SHOWN`] при загрузке.
 static VALUES: IrqMutex<Option<[[u8; 32]; 4]>> = IrqMutex::new("tpm values", None);
-/// Строки для консоли: после загрузки ядро свои PCR не меняет.
+/// Строки для консоли: после выбора ядра ([`measure_image`]) PCR не меняются.
 static TEXT: IrqMutex<String> = IrqMutex::new("tpm text", String::new());
 
 fn read(at: u64) -> u32 {
@@ -369,6 +372,9 @@ pub fn measured() -> Result<[[u8; 32]; 4], &'static str> {
     if values[2] == [0; 32] {
         return Err("the boot is not measured (BIOS instead of UEFI)");
     }
+    if values[3] == [0; 32] {
+        return Err("the running kernel is not measured");
+    }
     Ok(values)
 }
 
@@ -380,12 +386,15 @@ fn run(tag: u16, code: u32, body: &[u8]) -> Result<Vec<u8>, String> {
     command.extend(code.to_be_bytes());
     command.extend(body);
     let port = (*PORT.lock()).ok_or("no TPM")?;
-    let mut answer = block_on(port.exchange(&command, false))?;
-    let rc = u32::from_be_bytes(answer[6..10].try_into().unwrap_or([0xff; 4]));
-    if rc != 0 {
-        return Err(alloc::format!("command {code:#x}: error {rc:#x}"));
+    for _ in 0..wsos_tpm::RETRIES {
+        let mut answer = block_on(port.exchange(&command, false))?;
+        match u32::from_be_bytes(answer[6..10].try_into().unwrap_or([0xff; 4])) {
+            0 => return Ok(answer.split_off(10)),
+            rc if wsos_tpm::busy(rc) => crate::time::spin_us(5_000),
+            rc => return Err(alloc::format!("command {code:#x}: error {rc:#x}")),
+        }
     }
-    Ok(answer.split_off(10))
+    Err(alloc::format!("command {code:#x}: the TPM stays busy"))
 }
 
 /// Значение PCR из банка SHA-256.
@@ -428,13 +437,43 @@ pub fn init() {
             return;
         }
     }
+    show();
+}
+
+fn show() {
     let text = values();
     text.lines().for_each(|l| log!("tpm", "{l}"));
     *TEXT.lock() = text;
 }
 
+/// Ядро образа остаётся работать само: выпуск уже выбран. Не вышло — PCR 11
+/// нулевой, и ключ хранилища не откроется ([`measured`]).
+pub fn measure_image() {
+    if PORT.lock().is_none() {
+        return;
+    }
+    if let Err(e) = event(PCR_RELEASE, &wsos_tpm::IMAGE_TAG) {
+        log!(
+            "tpm",
+            "WARNING: the kernel of the image is not measured: {e}"
+        );
+    }
+    show();
+}
+
+/// PCR 11, под который запечатывают ключ для ядра `kernel`; `None` — ядро
+/// образа. Прежние образы себя не измеряли, и их PCR 11 — ноль: ядро выпуска
+/// на таком образе обязано сохранить копию под него, иначе возврат к ядру
+/// образа запер бы машину.
+pub fn release_pcr(kernel: Option<&[u8; 32]>) -> [u8; 32] {
+    match crate::chain::chosen() {
+        Some(c) if kernel.is_none() && !c.image_measured => [0; 32],
+        _ => wsos_tpm::release_pcr(kernel),
+    }
+}
+
 /// Измеряет ядро выпуска до перехода в него. Не вышло — переход всё равно
-/// будет: PCR останется другим, и запечатанное под это ядро не откроется.
+/// будет: PCR останется нулевым, а под ноль ничего не запечатано.
 pub fn measure_kernel(sha256: &[u8; 32]) {
     if PORT.lock().is_none() {
         return;

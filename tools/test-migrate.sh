@@ -316,6 +316,14 @@ grep -q "migration snapshot migrate-.* (exclusive mode)" <<<"$(console release <
     fail "нет монопольного снимка: $(console release </dev/null)"
 reboot_wait || fail "v5 после повторной загрузки не поднялся"
 wait_log "snapshot migrate-.* kept: the state before the first attempt" 30 || fail "снимок переснят при повторной загрузке"
+# Роль agent отменяет пробы «без данных»: здесь отмена вернула бы и /data.
+ssh-keygen -q -t ed25519 -N "" -C agent -f "$keys/agent"
+out=$(console "key add role=agent $(cat "$keys/agent.pub")" </dev/null) || fail "key add role=agent: $out"
+out=$(timeout 60 ssh "${ssh_opts[@]/$keys\/client/$keys/agent}" wsos@127.0.0.1 release cancel </dev/null 2>&1) &&
+    fail "role=agent отменил пробу с данными: $out"
+grep -q "release cancel returns the data too" <<<"$out" || fail "role=agent, release cancel: $out"
+[[ $(get /) == v5 && $(get /schema) == 5 ]] || fail "после отказа роли agent: $(get / || true) $(get /schema || true)"
+echo "ok   role=agent: release cancel монопольной пробы — отказ, данные на месте"
 out=$(console release cancel </dev/null) || fail "release cancel: $out"
 grep -q "/data is back to snapshot migrate-.* (data_format 1)" <<<"$out" || fail "cancel: $out"
 grep -q "programs are stopped until the reboot" <<<"$out" || fail "cancel: $out"

@@ -131,7 +131,8 @@ fn seals_and_unseals() {
     tpm.event(9, b"image");
     let blobs = wait(seal(&tpm, &secret, &[image, release])).unwrap();
     assert_eq!(blobs.len(), 2);
-    assert_eq!(**wait(unseal(&tpm, &blobs[0])).unwrap(), secret);
+    // Ядро не измерено: не открывается ничего (аудит 2026-12-23, В-1).
+    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
     let refused = wait(unseal(&tpm, &blobs[1])).unwrap_err();
     assert!(refused.contains("0x15e"), "{refused}");
 
@@ -175,12 +176,17 @@ fn seals_and_unseals() {
     let tpm = Tpm::start(&swtpm, &base.join("a"));
     assert!(wait(unseal(&tpm, &blobs[0])).is_err());
     tpm.event(9, b"image");
+    assert!(wait(unseal(&tpm, &blobs[0])).is_err());
+    // Ядро образа измерило себя: открывается его копия, копия выпуска — нет.
+    tpm.event(11, &wsos_tpm::IMAGE_TAG);
     assert_eq!(**wait(unseal(&tpm, &blobs[0])).unwrap(), secret);
+    assert!(wait(unseal(&tpm, &blobs[1])).is_err());
     drop(tpm);
 
     // Другой TPM с теми же значениями регистров.
     let tpm = Tpm::start(&swtpm, &base.join("b"));
     tpm.event(9, b"image");
+    tpm.event(11, &wsos_tpm::IMAGE_TAG);
     assert!(wait(unseal(&tpm, &blobs[0])).is_err());
     drop(tpm);
     std::fs::remove_dir_all(&base).unwrap();

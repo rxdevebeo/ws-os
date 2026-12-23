@@ -194,6 +194,12 @@ propose a command or a plan 20 times and make 60 other changes. The refusal is
 remembered on the volume, the other counts start again with a boot. An
 administrator key has no limits.
 
+`release cancel` during the trial of a release that migrated `/data` in
+exclusive mode returns the data to the snapshot too, so everything written since
+the trial began is lost. A key with `role=agent` gets `needs-data-rollback` instead,
+unless it also has `can=data`. A deploy key may do it: `wsos deploy --check`
+cancels a failed deploy this way.
+
 ### Proposal and confirmation
 
 A key without the right to a command can propose it, and another key that has

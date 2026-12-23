@@ -5,7 +5,9 @@
 //! У-3). Поэтому:
 //! - у адреса — одно соединение до входа (FAILURES С1);
 //! - [`RESERVE`] обработчиков незнакомым адресам не даётся: они ждут тех, с
-//!   кого уже входили;
+//!   кого уже входил администратор. Соединение, которое ждёт прежнего с того
+//!   же адреса ([`Enter::Busy`]), тоже держит обработчик и считается вместе с
+//!   ними (аудит 23 декабря 2026, В-3);
 //! - среди незнакомых место уступает самое давнее, если оно не моложе
 //!   [`GRACE_MS`]: вход по ключу столько не длится.
 
@@ -78,7 +80,8 @@ impl Limited {
 pub enum Enter<H> {
     /// Место есть; соединение `H`, если названо, уступило его и сбрасывается.
     Yes(Option<H>),
-    /// С этого адреса уже ждут входа.
+    /// С этого адреса уже ждут входа: можно повторить. Соединение держит
+    /// обработчик и посчитано — отказавшись ждать, вызвать [`Seats::leave`].
     Busy,
     /// Мест для незнакомых нет.
     Full,
@@ -88,6 +91,8 @@ pub enum Enter<H> {
 #[derive(Debug)]
 pub struct Seats<H> {
     waiting: [Option<Waiting<H>>; SEATS],
+    /// Незнакомые, которым ответили [`Enter::Busy`].
+    repeats: [Option<H>; SEATS],
     /// Последний вошедший — первым.
     known: [Option<IpAddr>; KNOWN],
 }
@@ -102,6 +107,7 @@ impl<H: Copy + PartialEq> Seats<H> {
     pub const fn new() -> Self {
         Self {
             waiting: [const { None }; SEATS],
+            repeats: [const { None }; SEATS],
             known: [None; KNOWN],
         }
     }
@@ -109,22 +115,34 @@ impl<H: Copy + PartialEq> Seats<H> {
     /// Соединение `handle` адреса `net`; `handlers` — обработчиков без
     /// вошедших сеансов.
     pub fn enter(&mut self, net: IpAddr, handle: H, now_ms: u64, handlers: usize) -> Enter<H> {
-        if self.waiting.iter().flatten().any(|w| w.net == net) {
-            return Enter::Busy;
-        }
         let known = self.known.contains(&Some(net));
-        let mut evicted = None;
-        if !known {
-            let strangers = || self.waiting.iter().flatten().filter(|w| !w.known);
-            if strangers().count() >= handlers.saturating_sub(RESERVE).max(1) {
-                let Some(oldest) = strangers()
-                    .min_by_key(|w| w.since)
-                    .filter(|w| now_ms.saturating_sub(w.since) >= GRACE_MS)
-                else {
+        // Своё прежнее ожидание место уже не занимает.
+        self.repeats
+            .iter_mut()
+            .filter(|r| **r == Some(handle))
+            .for_each(|r| *r = None);
+        let strangers = || self.waiting.iter().flatten().filter(|w| !w.known);
+        let taken = strangers().count() + self.repeats.iter().flatten().count();
+        let full = taken >= handlers.saturating_sub(RESERVE).max(1);
+        if self.waiting.iter().flatten().any(|w| w.net == net) {
+            if !known {
+                let free = self.repeats.iter_mut().find(|r| r.is_none());
+                let Some(free) = free.filter(|_| !full) else {
                     return Enter::Full;
                 };
-                evicted = Some(oldest.handle);
+                *free = Some(handle);
             }
+            return Enter::Busy;
+        }
+        let mut evicted = None;
+        if !known && full {
+            let Some(oldest) = strangers()
+                .min_by_key(|w| w.since)
+                .filter(|w| now_ms.saturating_sub(w.since) >= GRACE_MS)
+            else {
+                return Enter::Full;
+            };
+            evicted = Some(oldest.handle);
         }
         if let Some(h) = evicted {
             self.leave(h);
@@ -141,8 +159,12 @@ impl<H: Copy + PartialEq> Seats<H> {
         Enter::Yes(evicted)
     }
 
-    /// Соединение закрыто или вошло.
+    /// Соединение закрыто, вошло или больше не ждёт.
     pub fn leave(&mut self, handle: H) {
+        self.repeats
+            .iter_mut()
+            .filter(|r| **r == Some(handle))
+            .for_each(|r| *r = None);
         for w in &mut self.waiting {
             if w.is_some_and(|w| w.handle == handle) {
                 *w = None;
@@ -150,7 +172,7 @@ impl<H: Copy + PartialEq> Seats<H> {
         }
     }
 
-    /// С адреса вошли по ключу.
+    /// С адреса вошёл администратор.
     pub fn login(&mut self, net: IpAddr) {
         let at = self.known.iter().position(|k| *k == Some(net)).unwrap_or(KNOWN - 1);
         self.known[..=at].rotate_right(1);
@@ -200,8 +222,35 @@ mod tests {
         assert_eq!(s.enter(ip(5), 5, 2100, 6), Enter::Yes(Some(1)));
         // Ушедший закрывается позже, и его уход новому не мешает.
         s.leave(1);
-        assert_eq!(s.enter(ip(5), 6, 2100, 6), Enter::Busy);
+        assert_eq!(s.enter(ip(5), 6, 2100, 6), Enter::Full);
         assert_eq!(s.enter(ip(1), 7, 2150, 6), Enter::Full);
+    }
+
+    #[test]
+    fn repeated_connections_do_not_take_the_reserve() {
+        // Три адреса по три соединения: обработчиков у них — не больше четырёх.
+        let mut s = Seats::new();
+        s.login(ip(200));
+        let mut held = 0;
+        for round in 0..3 {
+            for n in 1..=3 {
+                held += usize::from(s.enter(ip(n), round * 10 + n, 0, 6) != Enter::Full);
+            }
+        }
+        assert_eq!(held, 4);
+        assert_eq!(s.enter(ip(200), 200, 0, 6), Enter::Yes(None));
+        // Повтор того же соединения второй раз не считается, и знакомый
+        // адрес ждёт своего прежнего соединения.
+        assert_eq!(s.enter(ip(1), 11, 100, 6), Enter::Busy);
+        assert_eq!(s.enter(ip(200), 201, 100, 6), Enter::Busy);
+        // Прежнее закрылось — ждавшее занимает его место.
+        s.leave(1);
+        assert_eq!(s.enter(ip(1), 11, 200, 6), Enter::Yes(None));
+        // Переставшее ждать места не держит.
+        assert_eq!(s.enter(ip(2), 12, 200, 6), Enter::Busy);
+        assert_eq!(s.enter(ip(4), 4, 200, 6), Enter::Full);
+        s.leave(12);
+        assert_eq!(s.enter(ip(4), 4, 200, 6), Enter::Yes(None));
     }
 
     #[test]

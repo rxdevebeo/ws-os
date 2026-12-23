@@ -351,15 +351,11 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
     let result = match select3(run, auth_deadline, revoked(&state)).await {
         Either3::First(r) | Either3::Second(r) | Either3::Third(r) => r,
     };
-    // Вход не состоялся — место неавторизованного свободно. После входа
-    // оно уже освобождено (и могло быть занято другим соединением адреса).
     if state.authenticated.get() {
         LOGGED_IN.fetch_sub(1, Ordering::Relaxed);
         if let Some(key) = state.key.get().filter(|_| state.limited.get()) {
             LIMITED.lock().leave(&key);
         }
-    } else {
-        UNAUTH.lock().leave(state.handle);
     }
     // Корректное закрытие: FIN, подтверждение клиентом, короткое ожидание
     // его FIN. Без входа — с коротким сроком, затем сброс (`release`):
@@ -371,6 +367,12 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
         &UNAUTH_SHUTDOWN_TIMEOUTS
     };
     let _ = (*conn).shutdown(timeouts, &crate::timer::KernelTimer).await;
+    // Без входа место свободно только теперь: закрытие тоже держит обработчик,
+    // и клиент, не подтверждающий FIN, занимал бы ими резерв. После входа оно
+    // уже освобождено (и могло быть занято другим соединением адреса).
+    if !state.authenticated.get() {
+        UNAUTH.lock().leave(state.handle);
+    }
     result
 }
 
@@ -413,6 +415,7 @@ async fn unauth_enter(peer: Option<IpAddr>, handle: SocketHandle) -> Result<(), 
             Enter::Busy => sleep_ms(100).await,
         }
     }
+    UNAUTH.lock().leave(handle);
     metrics::SSH_UNAUTH_REJECTED.inc();
     Err(refused)
 }
@@ -603,7 +606,8 @@ fn logged_in(state: &State, key: [u8; 32]) -> Result<(), &'static str> {
     {
         let mut seats = UNAUTH.lock();
         seats.leave(state.handle);
-        if let Some(a) = state.peer {
+        // Резерв — администратору: адресу ограниченного ключа он не положен.
+        if let Some(a) = state.peer.filter(|_| !state.limited.get()) {
             seats.login(wsos_web::admission::client_net(a));
         }
     }

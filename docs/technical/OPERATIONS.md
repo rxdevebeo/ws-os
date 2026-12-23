@@ -301,3 +301,5 @@ two exceptions: the release carries a new base and the break hit that part, or
 the application does not fit in memory while it is received: it is larger than a
 quarter of the free memory or than 256 MiB, which the kernel warns about in the
 log, or the memory runs out on the way. The slot then stays empty; repeat `release set`.
+The second exception is only for an admin key: a deploy key gets a refusal, and
+the slot stays, because the size comes from a header nobody has checked yet.

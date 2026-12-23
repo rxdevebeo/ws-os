@@ -629,11 +629,15 @@ pub fn text() -> String {
 ///   (управляющий процесс, консоль);
 /// - `login-failed A.B.C.D` — сигнал приложения (учитывается, только если
 ///   с адреса были запросы за окно сигнала; решений по сигналам одной
-///   программы — не больше [`PROGRAM_BANS`] за окно). `from` — программа,
-///   `None` — консоль.
+///   программы — не больше [`PROGRAM_BANS`] за окно). `from` — программа и её
+///   порт входной точки, `None` — консоль.
 ///
 /// Адрес IPv6 — `2001:db8::1` или, как в [`text`], сеть `2001:db8::/64`.
-pub fn command(line: &str, may_decide: bool, from: Option<&str>) -> Result<(), &'static str> {
+pub fn command(
+    line: &str,
+    may_decide: bool,
+    from: Option<(&str, Option<u16>)>,
+) -> Result<(), &'static str> {
     let mut w = line.split_ascii_whitespace();
     let parse_ip = |s: Option<&str>| {
         s.and_then(|s| match s.strip_suffix("/64") {
@@ -648,12 +652,14 @@ pub fn command(line: &str, may_decide: bool, from: Option<&str>) -> Result<(), &
         Some("login-failed") => {
             let ip = parse_ip(w.next())?;
             // От приложения — только об адресе, с которого недавно были
-            // запросы: иначе скомпрометированная программа банит любой
+            // запросы к нему самому (аудит 2026-12-23, С-3): иначе скомпрометированная программа банит любой
             // адрес полусотней строк (аудит 2026-12-14, п. 2.4). Об ином
             // адресе сигнал молча не учитывается.
             let (window_s, ..) = Signal::LoginFailed.policy();
-            if may_decide || crate::limits::seen_within(ip, window_s.saturating_mul(1_000_000)) {
-                signal_from(ip, Signal::LoginFailed, from);
+            let own =
+                |port| crate::limits::seen_within(ip, port, window_s.saturating_mul(1_000_000));
+            if may_decide || from.and_then(|f| f.1).is_some_and(own) {
+                signal_from(ip, Signal::LoginFailed, from.map(|f| f.0));
             }
             Ok(())
         }
@@ -1335,20 +1341,38 @@ mod tests {
         );
         crate::limits::set_seen(false);
         assert_eq!(
-            command("login-failed 198.51.100.7", false, Some("prog")),
+            command(
+                "login-failed 198.51.100.7",
+                false,
+                Some(("prog", Some(3000)))
+            ),
             Ok(())
         );
         assert!(!is_restricted(CLIENT));
         crate::limits::set_seen(true);
         assert_eq!(
-            command("login-failed 198.51.100.7", false, Some("prog")),
+            command(
+                "login-failed 198.51.100.7",
+                false,
+                Some(("prog", Some(3000)))
+            ),
             Ok(())
         );
         assert!(is_restricted(CLIENT));
         assert_eq!(command("unban 198.51.100.7", true, None), Ok(()));
+        // Программа без порта входной точки своих клиентов не имеет.
+        assert_eq!(
+            command("login-failed 198.51.100.7", false, Some(("job", None))),
+            Ok(())
+        );
+        assert!(!is_restricted(CLIENT));
         crate::limits::set_seen(false);
         assert_eq!(
-            command("login-failed 198.51.100.8", true, Some("prog")),
+            command(
+                "login-failed 198.51.100.8",
+                true,
+                Some(("prog", Some(3000)))
+            ),
             Ok(())
         );
         assert!(is_restricted(CLIENT2));

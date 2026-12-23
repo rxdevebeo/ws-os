@@ -144,21 +144,24 @@ impl Queue {
         }
     }
 
-    /// Просроченные — решены; решённых — не больше [`DECIDED`].
+    /// Просроченные — решены; решённых — не больше [`DECIDED`]. План, который
+    /// ещё идёт, не вытесняется: по записи узнают его итог и не пускают второй.
+    /// Команда без итога остаться может (сеанс оборвался) и место уступает.
     fn settle(&mut self, now: u64) {
         for p in &mut self.list {
             if p.state == State::Waiting && now >= p.expires_us {
                 p.state = State::Expired;
             }
         }
-        let decided = self
-            .list
-            .iter()
-            .filter(|p| p.state != State::Waiting)
-            .count();
+        let old = |p: &Proposal| match p.state {
+            State::Waiting => false,
+            State::Approved => p.plan.is_none(),
+            _ => true,
+        };
+        let decided = self.list.iter().filter(|p| old(p)).count();
         let mut extra = decided.saturating_sub(DECIDED);
         self.list.retain(|p| {
-            let drop = extra > 0 && p.state != State::Waiting;
+            let drop = extra > 0 && old(p);
             extra -= usize::from(drop);
             !drop
         });

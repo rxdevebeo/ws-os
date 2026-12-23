@@ -1314,6 +1314,13 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
             "--exclusive is for release live and release set --live (a reboot stops all programs anyway; mode = \"exclusive\" in the manifest for a rollback with data)",
         ));
     }
+    if call.command.id == Id::ReleaseCancel
+        && let Some(key) = out.key
+        && let Ok(rights) = crate::keys::admit(&key, out.peer)
+        && let Some(why) = crate::migrate::refuse_cancel(rights)
+    {
+        return Err(Code::NeedsData.with(why));
+    }
     // Проба выпуска, подменённого на ходу: назад к прежнему поколению без
     // перезагрузки (оно ещё в памяти).
     let revert = || crate::release::trial_running() && crate::swap::can_revert();
@@ -1351,6 +1358,9 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
                 ));
             }
             let image_kernel = args.contains(&"--image-kernel");
+            let full = out.key.is_none_or(|k| {
+                crate::keys::admit(&k, out.peer).is_ok_and(|r| r.role == Role::Admin)
+            });
             let mut input = Stdin {
                 out,
                 idle_ms: 30_000,
@@ -1358,7 +1368,7 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
             // Запись, `--hold` и подмена под одной блокировкой: другой сеанс
             // не подменит выпуск между ними.
             let _turn = crate::release::begin()?;
-            let mut stored = crate::release::set_held(&mut input, image_kernel, config).await?;
+            let mut stored = crate::release::set_held(&mut input, image_kernel, config, full).await?;
             if hold {
                 crate::release::hold().await?;
                 stored.push_str("the trial is held: only release confirm or release cancel ends it\n");

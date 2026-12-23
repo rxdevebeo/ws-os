@@ -89,16 +89,23 @@ impl Admission for KernelAdmission {
     }
 }
 
-/// С адреса `addr` был запрос (к входной точке или веб-серверу ядра) за
-/// последние `window_us`: адрес сейчас в одной из таблиц лимитов.
-pub fn seen_within(addr: IpAddr, window_us: u64) -> bool {
+/// Запрос адреса `addr` отдан программе с портом входной точки `port`.
+pub fn visit(addr: IpAddr, port: u16) {
+    if let Some(t) = GATEWAY_TABLE.lock().as_mut() {
+        t.visit(client_key(addr), port);
+    }
+}
+
+/// С адреса `addr` за последние `window_us` был запрос, и программе с портом
+/// `port` входная точка его запросы отдавала: чужих клиентов программа не
+/// называет.
+pub fn seen_within(addr: IpAddr, port: u16, window_us: u64) -> bool {
     let key = client_key(addr);
     let now = time::uptime_us();
-    [&GATEWAY_TABLE, &TABLE].into_iter().any(|t| {
-        t.lock()
-            .as_ref()
-            .and_then(|t| t.last_seen(key))
-            .is_some_and(|last| now.saturating_sub(last) < window_us)
+    GATEWAY_TABLE.lock().as_ref().is_some_and(|t| {
+        t.visited(key, port)
+            && t.last_seen(key)
+                .is_some_and(|last| now.saturating_sub(last) < window_us)
     })
 }
 

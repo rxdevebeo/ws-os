@@ -125,7 +125,7 @@ fn set(mode: Mode, key: Option<Key>, why: impl Into<String>) {
 
 fn policy(values: &[[u8; 32]; 4], kernel: Option<[u8; 32]>) -> [u8; 32] {
     let [loader, boot, image, _] = *values;
-    wsos_tpm::policy(&[loader, boot, image, wsos_tpm::release_pcr(kernel.as_ref())])
+    wsos_tpm::policy(&[loader, boot, image, tpm::release_pcr(kernel.as_ref())])
 }
 
 /// Файл копий с тома; `None` — файла нет, `Err` — он испорчен.

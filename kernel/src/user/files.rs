@@ -1394,8 +1394,10 @@ fn write_bytes(t: &Thread, f: &OpenFile, data: &[u8], at: Option<u64>) -> i64 {
         FileKind::Sys(sys) => {
             // Параметры и прогноз — десятки строк: большее — отказ, а не
             // копия в куче ядра и строка лога на каждую строку (аудит
-            // 2026-12-17, P2-M4).
-            if matches!(sys, SysFile::Params | SysFile::Forecast)
+            // 2026-12-17, P2-M4). Решения по адресам — тоже: каждая строка —
+            // несколько блокировок на CPU 0, и мегабайт строк останавливал
+            // машину (аудит 2026-12-23, С-3).
+            if matches!(sys, SysFile::Params | SysFile::Forecast | SysFile::Bans)
                 && data.len() > crate::tuning::WRITE_MAX
             {
                 return -EINVAL;
@@ -1442,7 +1444,7 @@ fn write_bytes(t: &Thread, f: &OpenFile, data: &[u8], at: Option<u64>) -> i64 {
                         match crate::net::filter::command(
                             line,
                             may_decide,
-                            Some(&t.proc.policy.name),
+                            Some((&t.proc.policy.name, t.proc.policy.app_port())),
                         ) {
                             Ok(()) => {}
                             Err("decisions: control process and console only") => return -EACCES,

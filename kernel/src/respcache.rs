@@ -21,6 +21,11 @@ use wsos_gateway::ring3::{CacheState, Get, PAGE, Purging, Put};
 static PAGES: AtomicU32 = AtomicU32::new(0);
 /// Команд в очереди не больше: процесс не успевает — отказ, а не память ядра.
 const QUEUE: usize = 1024;
+/// Из них от одной программы, и сколько мест программам не достаётся: иначе
+/// одна заняла бы очередь, и соседи, консоль и управляющий процесс получали бы
+/// отказ (аудит 2026-12-23, С-3).
+const QUEUE_PER_OWNER: usize = 256;
+const QUEUE_RESERVE: usize = 128;
 
 struct Command {
     ticket: u32,
@@ -93,6 +98,11 @@ pub fn object() -> u64 {
 /// Разбирает команды: строки `purge /путь`, `prefix /начало`, `all`, мягко —
 /// `soft …`.
 fn parse(text: &str, owner: Option<u16>) -> Result<Vec<Command>, &'static str> {
+    let limit = if owner.is_some() {
+        QUEUE_PER_OWNER
+    } else {
+        QUEUE
+    };
     let mut out = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let (soft, line) = match line.strip_prefix("soft ") {
@@ -108,6 +118,10 @@ fn parse(text: &str, owner: Option<u16>) -> Result<Vec<Command>, &'static str> {
             (Some("all"), None, None) => What::All,
             _ => return Err("expected: [soft] purge /path | prefix /path | all"),
         };
+        // До разбора остального: в мегабайте строк — сотни тысяч команд.
+        if out.len() == limit {
+            return Err("too many purges in one write");
+        }
         out.push(Command {
             ticket: 0,
             owner,
@@ -118,7 +132,7 @@ fn parse(text: &str, owner: Option<u16>) -> Result<Vec<Command>, &'static str> {
     Ok(out)
 }
 
-/// Инвалидация (`/sys/wsos/cache`, карантин). `owner` — только ответы программы
+/// Инвалидация (`/sys/wsos/cache`, консоль). `owner` — только ответы программы
 /// с этим портом, во всех поколениях; `None` — все. Процесс HTTP выполнит
 /// команду раньше, чем возьмётся за следующий запрос. Возвращает номер
 /// последней команды.
@@ -129,7 +143,15 @@ pub fn command(text: &str, owner: Option<u16>) -> Result<u32, &'static str> {
     }
     let last = {
         let mut queue = COMMANDS.lock();
-        if queue.len() + parsed.len() > QUEUE {
+        let own = queue.iter().filter(|c| c.owner == owner).count();
+        let full = match owner {
+            Some(_) => {
+                own + parsed.len() > QUEUE_PER_OWNER
+                    || queue.len() + parsed.len() > QUEUE - QUEUE_RESERVE
+            }
+            None => queue.len() + parsed.len() > QUEUE,
+        };
+        if full {
             return Err("too many purges in progress");
         }
         for mut c in parsed {
@@ -140,6 +162,26 @@ pub fn command(text: &str, owner: Option<u16>) -> Result<u32, &'static str> {
     };
     crate::gateway::ring3::purge();
     Ok(last)
+}
+
+/// Карантин: сбросить всё, что ответила программа с портом `owner`. Её
+/// прежние команды это заменяет, поэтому места ждать не нужно: своей очередью
+/// взломанная программа сброс не отменит.
+pub fn forget_owner(owner: u16) {
+    if budget() == 0 {
+        return;
+    }
+    {
+        let mut queue = COMMANDS.lock();
+        queue.retain(|c| c.owner != Some(owner));
+        queue.push_back(Command {
+            ticket: TICKET.fetch_add(1, Ordering::Relaxed) + 1,
+            owner: Some(owner),
+            soft: false,
+            what: What::All,
+        });
+    }
+    crate::gateway::ring3::purge();
 }
 
 /// Команда консоли: ждёт, пока её выполнят, и возвращает число сброшенных

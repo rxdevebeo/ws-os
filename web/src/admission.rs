@@ -90,7 +90,7 @@ pub fn client_key(ip: IpAddr) -> u64 {
 ///   ведра переполнения: перебор множества адресов не обнуляет вёдра
 ///   знакомых клиентов, а суммарный поток новых адресов ограничен.
 pub struct RateTable {
-    slots: alloc::vec::Vec<Option<(u64, TokenBucket)>>,
+    slots: alloc::vec::Vec<Option<(u64, TokenBucket, u128)>>,
     salt: u64,
     overflow: TokenBucket,
 }
@@ -152,10 +152,10 @@ impl RateTable {
         for k in 0..Self::PROBE {
             let i = (home + k) & mask;
             match &mut self.slots[i] {
-                Some((a, bucket)) if *a == addr => {
+                Some((a, bucket, _)) if *a == addr => {
                     return (Slot::Own, bucket.take(now_us, rate, burst));
                 }
-                Some((_, bucket)) => {
+                Some((_, bucket, _)) => {
                     if free.is_none() && idle(bucket, now_us, rate, burst) {
                         free = Some(i);
                     }
@@ -171,7 +171,7 @@ impl RateTable {
             Some(i) => {
                 let mut bucket = TokenBucket::full(burst, now_us);
                 let r = bucket.take(now_us, rate, burst);
-                self.slots[i] = Some((addr, bucket));
+                self.slots[i] = Some((addr, bucket, 0));
                 (Slot::Own, r)
             }
             None => {
@@ -190,12 +190,37 @@ impl RateTable {
     /// Время последнего жетона адреса `addr` (мкс), если адрес ещё в
     /// таблице.
     pub fn last_seen(&self, addr: u64) -> Option<u64> {
+        let i = self.find(addr)?;
+        self.slots[i].as_ref().map(|s| s.1.last_us())
+    }
+
+    fn find(&self, addr: u64) -> Option<usize> {
         let mask = self.slots.len() - 1;
         let home = self.home(addr);
-        (0..Self::PROBE).find_map(|k| match &self.slots[(home + k) & mask] {
-            Some((a, bucket)) if *a == addr => Some(bucket.last_us()),
-            _ => None,
-        })
+        (0..Self::PROBE)
+            .map(|k| (home + k) & mask)
+            .find(|&i| matches!(&self.slots[i], Some(s) if s.0 == addr))
+    }
+
+    /// Запрос адреса `addr` достался программе с портом `port`.
+    pub fn visit(&mut self, addr: u64, port: u16) {
+        if let Some(i) = self.find(addr)
+            && let Some(s) = &mut self.slots[i]
+        {
+            s.2 |= Self::bit(port);
+        }
+    }
+
+    /// Был ли адрес `addr`, пока он в таблице, у программы с портом `port`.
+    pub fn visited(&self, addr: u64, port: u16) -> bool {
+        self.find(addr)
+            .and_then(|i| self.slots[i].as_ref())
+            .is_some_and(|s| s.2 & Self::bit(port) != 0)
+    }
+
+    /// Порты программ идут подряд: у 128 соседних биты разные.
+    fn bit(port: u16) -> u128 {
+        1 << (port % 128)
     }
 
     /// Занятых мест.
@@ -309,6 +334,19 @@ mod tests {
             admitted <= (burst * RateTable::OVERFLOW_FACTOR) as usize + t.capacity(),
             "admitted {admitted}"
         );
+    }
+
+    #[test]
+    fn a_program_knows_only_its_own_clients() {
+        let mut t = RateTable::new(64, 5);
+        t.visit(7, 3000);
+        assert!(!t.visited(7, 3000), "адреса нет в таблице");
+        let _ = t.take(7, 1, 20, 40);
+        t.visit(7, 3000);
+        assert!(t.visited(7, 3000));
+        assert!(!t.visited(7, 3001) && !t.visited(8, 3000));
+        let _ = t.take(7, 2, 20, 40);
+        assert!(t.visited(7, 3000));
     }
 
     #[test]

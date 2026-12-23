@@ -43,9 +43,23 @@ pub const MAX_SECRET: usize = 128;
 /// Начало данных события PCR 11, за ним — SHA-256 ядра (`tools/pcr.py`).
 pub const RELEASE_TAG: [u8; 16] = *b"WSOS-REL-KERNEL1";
 
-/// PCR 11 у ядра выпуска с таким SHA-256; у ядра образа (`None`) — ноль.
+/// Данные события PCR 11 у ядра образа, которое остаётся работать само.
+pub const IMAGE_TAG: [u8; 16] = *b"WSOS-IMG-KERNEL1";
+
+/// PCR 11 у ядра выпуска с таким SHA-256; `None` — у ядра образа. Ноля нет ни
+/// у кого: он значит, что измерить ядро не вышло, и под него не запечатывают —
+/// иначе неизмеренное ядро выпуска получало бы копию ядра образа.
 pub fn release_pcr(kernel: Option<&[u8; 32]>) -> [u8; 32] {
-    kernel.map_or([0; 32], |k| hash(&[&[0; 32], &hash(&[&RELEASE_TAG, k])]))
+    let event = match kernel {
+        Some(k) => hash(&[&RELEASE_TAG, k]),
+        None => hash(&[&IMAGE_TAG]),
+    };
+    hash(&[&[0; 32], &event])
+}
+
+/// TPM просит повторить команду: она не выполнена.
+pub fn busy(rc: u32) -> bool {
+    matches!(rc, RC_YIELDED | RC_TESTING | RC_NV_RATE | RC_RETRY)
 }
 
 const NO_SESSIONS: u16 = 0x8001;
@@ -91,7 +105,8 @@ const RC_YIELDED: u32 = 0x908;
 const RC_TESTING: u32 = 0x90a;
 const RC_NV_RATE: u32 = 0x920;
 const RC_RETRY: u32 = 0x922;
-const RETRIES: u32 = 100;
+/// Столько раз повторять команду по просьбе TPM.
+pub const RETRIES: u32 = 100;
 
 fn hash(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -294,7 +309,7 @@ async fn call(t: &impl Transport, tag: u16, code: u32, body: &[u8]) -> Result<Ve
         head.take(6)?;
         match head.u32()? {
             0 => return Ok(answer.split_off(10)),
-            RC_YIELDED | RC_TESTING | RC_NV_RATE | RC_RETRY => t.pause().await,
+            rc if busy(rc) => t.pause().await,
             rc => return Err(format!("TPM command {code:#x}: error {rc:#x}")),
         }
     }

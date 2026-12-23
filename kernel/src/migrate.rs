@@ -384,6 +384,22 @@ pub fn refuse_code_only() -> Option<String> {
     ))
 }
 
+/// `release cancel` пробы с монопольной миграцией возвращает и данные. Роли
+/// `agent` это не положено («откат без данных»), если группа `data` не дана ей
+/// отдельно: отказ и почему. Ключу выкатки — можно: так отменяет неудачную
+/// выкатку `wsos deploy --check`.
+pub fn refuse_cancel(rights: wsos_manifest::keys::Rights) -> Option<String> {
+    use wsos_manifest::{commands::Group, keys::Role};
+    if rights.role != Role::Agent || rights.can.contains(Group::Data) {
+        return None;
+    }
+    let r = for_trial().filter(|r| r.exclusive)?;
+    Some(format!(
+        "the trial release migrated /data in exclusive mode: release cancel returns the data too, and this key has no right to it ({})",
+        r.loss()
+    ))
+}
+
 /// Пробная загрузка с монопольной миграцией: `release cancel` — программы
 /// стоят, данные к снимку, проба отменена; дальше — перезагрузка.
 pub async fn cancel_exclusive() -> Result<String, Refusal> {
