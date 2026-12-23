@@ -13,7 +13,7 @@ class Recipe(App):
         # Переменные GITEA__* читает только образ Docker, поэтому — файл. Без первого
         # ключа программа выходит: считает себя запущенной от root.
         (b.out / "app.ini").write_text("I_AM_BEING_UNSAFE_RUNNING_AS_ROOT = true\nRUN_USER = root\n[server]\nHTTP_ADDR = 127.0.0.1\nDISABLE_SSH = true\n"
-                                       "[database]\nDB_TYPE = sqlite3\n[security]\nINSTALL_LOCK = true\nSECRET_KEY = stand\nINTERNAL_TOKEN = stand\n")
+                                       "[database]\nDB_TYPE = sqlite3\n[security]\nINSTALL_LOCK = true\nSECRET_KEY = stand\nINTERNAL_TOKEN = stand\n[oauth2]\nJWT_SECRET = " + "A" * 43 + "\n")
 
     def programs(self, v):
         env = {"GITEA_WORK_DIR": "/data", "USER": "root"}

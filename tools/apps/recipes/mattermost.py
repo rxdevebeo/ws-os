@@ -8,6 +8,7 @@ class Recipe(App):
     variants = ("p",)
     public = True
     health = "/api/v4/system/ping"
+    usual = r"client/root\.html refused"  # при каждом запуске переписывает адрес сайта в странице
 
     def build(self, b):
         b.image(f"mattermost/mattermost-team-edition:{b.v}", ("/mattermost", "mm"))

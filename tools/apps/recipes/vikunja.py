@@ -7,6 +7,8 @@ class Recipe(App):
     services = ("pg", "valkey")
     public = True
     health = "/api/v1/info"
+    synced = False  # SQLite: WAL, а драйвер собран с DEFAULT_WAL_SYNCHRONOUS=1
+    usual = r"vikunja-p.*(exited with code 1|Job panicked)"  # без базы: сама выходит, её задания пишут о панике
 
     def build(self, b):
         # Файл выпуска с GitHub сжат UPX: он распаковывает код в память и
@@ -22,7 +24,8 @@ class Recipe(App):
                     "VIKUNJA_DATABASE_DATABASE": "vikunja", "VIKUNJA_REDIS_ENABLED": "true", "VIKUNJA_REDIS_HOST": f"{t.host}:{t.port('valkey')}",
                     "VIKUNJA_REDIS_PASSWORD": self.pw, "VIKUNJA_REDIS_DB": str(self.db), "VIKUNJA_KEYVALUE_TYPE": "redis"}
             if t.public:
-                env |= {"VIKUNJA_DATABASE_SSLMODE": "verify-full", "VIKUNJA_DATABASE_SSLROOTCERT": "/etc/stand-ca.pem", "VIKUNJA_REDIS_USETLS": "true"}
+                env |= {"VIKUNJA_DATABASE_SSLMODE": "verify-full", "VIKUNJA_DATABASE_SSLROOTCERT": "/etc/stand-ca.pem",
+                        "VIKUNJA_REDIS_ENABLED": "false", "VIKUNJA_KEYVALUE_TYPE": "memory"}  # TLS до Redis Vikunja не умеет
         return {"": dict(profile="cgo", command=["/app/vikunja/vikunja"], env=env, file_locks=True, memory_mib=256)}
 
     def setup(self, s):

@@ -5,6 +5,7 @@ from group import App
 class Recipe(App):
     versions = ("2.63.22", "2.63.23")
     variants = ("l",)
+    alone = True  # BoltDB открывает файл один процесс
     health = "/health"
 
     def build(self, b):

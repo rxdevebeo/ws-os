@@ -13,6 +13,10 @@
   group.py cycle  ГРУППА [--from ШАГ] [--without …]   всё по порядку: прежние версии и сбои,
                                            обновление на ходу, откат, снова новые, вариант T
   group.py show   ГРУППА                   манифест группы
+  group.py host   ГРУППА --only ИМЯ --variant l|p   сервис на этой машине Linux за nginx:
+                                           те же файлы, база и окружение; до сигнала
+  group.py bench  ГРУППА --only ИМЯ --variant l|p --label СЛОВО   скорость чтения записи,
+                                           итог — bench.jsonl. Адрес машины — APPS_SUT
 
 Рецепт сервиса — recipes/ИМЯ.py, класс Recipe(App). Вариант l — данные на
 машине WS-OS, p — внешние база и очередь; обе программы запускают один код.
@@ -30,7 +34,7 @@ import subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, 
 HERE = pathlib.Path(__file__).resolve().parent
 WORK = pathlib.Path(os.environ.get("APPS_WORK", "/srv/apps"))
 REPO = HERE.parent.parent
-SUT, DB, NAME = "10.78.1.10", "10.78.1.20", "db.apps.test"
+SUT, DB, NAME = os.environ.get("APPS_SUT", "10.78.1.10"), "10.78.1.20", "db.apps.test"
 PORTS = {"pg": 5432, "mariadb": 3306, "mysql": 3307, "valkey": 6379, "rabbit": 5672, "mongo": 27017,
          "opensearch": 9200, "elastic": 9201, "smtp": 1025}
 TLS_PORTS = {"valkey": 6380, "rabbit": 5671}
@@ -173,6 +177,7 @@ class Http:
     def __init__(self, base, headers=None):
         self.base, self.headers = base, dict(headers or {})
         self.jar = http.cookiejar.CookieJar(http.cookiejar.DefaultCookiePolicy(rfc2965=True))
+        self.last = None  # последний GET: адрес и заголовки, для bench
         self.open = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar)).open
 
     def __call__(self, method, path, json_=None, form=None, raw=None, headers=None, ok=(200, 201, 202, 204), timeout=20, files=None):
@@ -188,8 +193,11 @@ class Http:
         elif form is not None:
             body, h["Content-Type"] = urllib.parse.urlencode(form, doseq=True).encode(), "application/x-www-form-urlencoded"
         url = path if path.startswith("http") else self.base + path
+        request = urllib.request.Request(url, data=body, headers=h, method=method)
+        if method == "GET":
+            self.last = request
         try:
-            with self.open(urllib.request.Request(url, data=body, headers=h, method=method), timeout=timeout) as r:
+            with self.open(request, timeout=timeout) as r:
                 a = Answer(r.status, r.read(), r.headers, r.url)
         except urllib.error.HTTPError as e:
             a = Answer(e.code, e.read(), e.headers, e.url or url)
@@ -232,7 +240,7 @@ class App:
     services = ()
     variants = ("l", "p")
     public = False  # есть ли вариант T; без него сервис и на шаге public идёт частной сетью
-    alone = False   # базу открывает только один процесс: при живой замене прежний останавливается первым
+    alone = False   # базу варианта l открывает только один процесс: при живой замене прежний останавливается первым
     dns = False     # сервису нужны имена и без варианта T
     # Подтверждает запись после fsync. False — сброс питания отнимает последние
     # секунды, "last" — одну последнюю запись: SQLite с журналом DELETE не
@@ -369,6 +377,8 @@ def manifest(group, apps, public, old=False):
                 base["seal"] = suffix == ""
                 if suffix == "":
                     base["port"] = port
+                    if app.alone and v == "l":
+                        base["replace"] = "stop-first"
                 elif always:  # обработчики очередей выходят с кодом 0, потеряв базу
                     base["restart_always"] = True
             else:
@@ -415,7 +425,7 @@ def deploy(group, args):
         shared_mariadb(release, apps)
     shutil.copy(REPO / "userland/js/apps-stand.js", release)
     services(group, apps)
-    flags = ["--live", *["--exclusive"] * any(load(name).alone for name in apps)] if args.live else []
+    flags = ["--live"] if args.live else []
     return ship(group, release, manifest(group, apps, args.public, args.old), group, flags)
 
 
@@ -709,6 +719,86 @@ def profiles():
     return lists
 
 
+def jailed(group, root):
+    """bwrap с базой группы: каталоги те же, что у программы WS-OS."""
+    base = base_dir(group)
+    return ["bwrap", "--die-with-parent", *sum((["--ro-bind", x, f"/{x.name}"] for x in base.iterdir() if x.name != "data"), []), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/etc",
+            *sum((["--ro-bind", x, f"/etc/{x.name}"] for x in (base / "etc").iterdir() if x.name != "resolv.conf"), []), "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
+            "--bind", root / "data", "/data"]
+
+
+NGINX = """server {{
+    listen {sut}:{port} backlog=4096;
+    client_max_body_size 64m;
+    location / {{
+        proxy_pass http://127.0.0.1:{own};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }}
+}}
+"""
+
+
+def host(group, args):
+    """Сервис на Linux: файлы, база и окружение выпуска, снаружи nginx."""
+    (name, v), (app, port, db) = next(i for i in layout(group).items() if i[0] == (args.only, args.variant))
+    app.target, app.pw, app.db, app.port, app.site = Target(False), password(), db, port, f"http://{SUT}:{port}"
+    version = app.version = app.versions[1]
+    root, own, code = WORK / "host" / f"{name}-{v}", port + 20000, WORK / "files" / name / version
+    shutil.rmtree(root, ignore_errors=True)
+    (root / "data").mkdir(parents=True)
+    # Внешний порт — у nginx, поэтому программе достаётся свой.
+    pathlib.Path("/etc/nginx/conf.d/app.conf").write_text(NGINX.format(sut=SUT, port=port, own=own))
+    subprocess.run(["systemctl", "reload-or-restart", "nginx"], check=True)
+    run = []
+    for suffix, keys in sorted(app.programs(v).items(), key=lambda i: (not i[1].get("job"), i[0] == "")):
+        env = {"PORT": str(own), "HOME": "/data", "PATH": "/bin", "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"} | {k: str(x).replace("{PORT}", str(own)) for k, x in keys.get("env", {}).items()}
+        bind = ["--bind", own_copy(code, root / "code")] if keys.get("writable") else ["--ro-bind", code]
+        command = [*jailed(group, root), *bind, f"/app/{name}", "--clearenv", *sum((["--setenv", k, x] for k, x in env.items()), []), *[c.replace("{PORT}", str(own)) for c in keys["command"]]]
+        child = subprocess.Popen(command, stdout=(root / f"{suffix or 'main'}.log").open("w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        if not keys.get("job"):
+            run.append(child)
+        elif child.wait(2400):
+            sys.exit(f"задание {suffix}: код {child.returncode}: {tail(root / f'{suffix}.log')}")
+    print("запущен", flush=True)
+    for c in run:
+        c.wait()
+    sys.exit("программа завершилась")
+
+
+def bench(group, args):
+    """Нагрузка wrk на запрос, которым рецепт ищет свою запись: 1, 16 и 64 соединения."""
+    (name, v), (app, port, db) = next(i for i in layout(group).items() if i[0] == (args.only, args.variant))
+    app.target, app.pw, app.db, app.port, app.site = Target(False), password(), db, port, f"http://{SUT}:{port}"
+    s = State(app, v, port, db)
+    s.memo = {}
+    ready(s, 900)
+    app.setup(s)
+    app.main(s)
+    app.write(s, "bench1")
+    if not app.has(s, "bench1"):
+        sys.exit("запись не найдена")
+    q = s.http.last
+    headers = {**dict(q.header_items()), "Host": f"{SUT}:{port}"}
+    a = s.http("GET", q.full_url, headers=dict(q.headers))
+    flags = sum((["-H", f"{k}: {x}"] for k, x in headers.items()), [])
+    for c in 1, 16, 64:
+        for seconds in 5, args.seconds:  # первый прогон — прогрев
+            out = subprocess.run(["wrk", "-t", str(min(c, 4)), "-c", str(c), "-d", str(seconds), "--timeout", "30s", "--latency", *flags, q.full_url], capture_output=True, text=True, check=True).stdout
+        unit = {"us": 0.001, "ms": 1, "s": 1000, "m": 60000}
+        ms = {p: float(x) * unit[u] for p, x, u in re.findall(r"^ +(50|99)% +([\d.]+)(us|ms|s|m)$", out, re.M)}
+        bad = re.search(r"Non-2xx or 3xx responses: (\d+)", out)
+        errors = re.search(r"Socket errors: (.*)", out)
+        row = {"at": time.strftime("%F %T"), "label": args.label, "app": s.id, "c": c, "rps": float(re.search(r"Requests/sec: +([\d.]+)", out)[1]), "p50": ms["50"], "p99": ms["99"],
+               "bytes": len(a.body), "bad": int(bad[1]) if bad else 0, "errors": errors[1] if errors else ""}
+        print(json.dumps(row, ensure_ascii=False), flush=True)
+        with (WORK / "bench.jsonl").open("a") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
 def trace(group, args):
     """Программы группы здесь же, в той же базе и с тем же окружением: лишние вызовы видны разом."""
     lists, names = profiles(), chosen(group, args)
@@ -727,9 +817,7 @@ def trace(group, args):
         (root / "data").mkdir(parents=True)
         version = app.version = app.versions[1]
         run, out = [], []
-        jail = ["bwrap", "--die-with-parent", *sum((["--ro-bind", x, f"/{x.name}"] for x in base_dir(group).iterdir() if x.name != "data"), []), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/etc",
-                *sum((["--ro-bind", x, f"/etc/{x.name}"] for x in (base_dir(group) / "etc").iterdir() if x.name != "resolv.conf"), []), "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
-                "--bind", root / "data", "/data"]
+        jail = jailed(group, root)
         code = WORK / "files" / name / version
         programs = sorted(app.programs(v).items(), key=lambda i: (not i[1].get("job"), i[0] == ""))
         try:
@@ -898,7 +986,7 @@ def run(group, args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["build", "deploy", "run", "show", "trace", "rollback", "fresh", "cycle"])
+    p.add_argument("command", choices=["build", "deploy", "run", "show", "trace", "rollback", "fresh", "cycle", "host", "bench"])
     p.add_argument("group", choices=GROUPS)
     p.add_argument("names", nargs="*")
     for flag in ("--old", "--live", "--public", "--force"):
@@ -906,6 +994,8 @@ def main():
     p.add_argument("--only")
     p.add_argument("--without")
     p.add_argument("--variant")
+    p.add_argument("--label")
+    p.add_argument("--seconds", type=int, default=20)
     p.add_argument("--from", dest="start", choices=list(CYCLE), default="old")
     p.add_argument("--steps", default="main,restart,services,cut,reset,denied")
     args = p.parse_args()
@@ -927,6 +1017,8 @@ def main():
         fresh(args.group, chosen(args.group, args))
     elif args.command == "trace":
         trace(args.group, args)
+    elif args.command in ("host", "bench"):
+        {"host": host, "bench": bench}[args.command](args.group, args)
     elif args.command == "show":
         print(manifest(args.group, chosen(args.group, args), args.public, args.old))
     else:
