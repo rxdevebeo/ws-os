@@ -6,9 +6,9 @@ class Recipe(PhpApp):
     versions = ("24.0.3", "24.0.4")
     root = "htdocs"
     links = {"htdocs/conf/conf.php": "/data/conf.php"}
-    dirs = ("/data/documents",)
+    dirs = ("/data/documents", "/data/sessions")
     deny = "#^/(conf|install)/#"
-    php = ("memory_limit=256M",)
+    php = ("memory_limit=256M", "session.save_path=/data/sessions")  # /tmp не переживает перезапуск
     names = 8000
 
     def build(self, b):
@@ -56,6 +56,7 @@ require "step$n.php";
 
     def write(self, s, mark):
         a = s.http("GET", "/societe/card.php?action=create", timeout=15)
+        assert 'name="actionlogin"' not in a.text, "вход забыт"
         s.http("POST", "/societe/card.php", form={"token": a.find(r'name="token" value="([^"]*)"'), "action": "add", "name": mark, "client": "1", "fournisseur": "0", "status": "1", "customer_code": "", "code_client": "", "private": "0"}, timeout=15)
 
     def has(self, s, mark):

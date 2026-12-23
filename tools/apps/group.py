@@ -461,7 +461,14 @@ def wipe(group, apps):
     shutil.copy(REPO / "userland/js/apps-stand.js", release)
     ship(group, release, manifest(group, [], False), "empty", [])
     tar = subprocess.run(["tar", "cf", "-", "-T", "/dev/null"], stdout=subprocess.PIPE, check=True).stdout
-    print("том:", console("volume", "import", "--replace", data=tar).strip()[-300:], flush=True)
+    for _ in range(12):  # после отменённого выпуска машина ещё возвращает /data к снимку
+        said = console("volume", "import", "--replace", data=tar)
+        if "is running" not in said:
+            break
+        time.sleep(10)
+    print("том:", said.strip()[-300:], flush=True)
+    if "import: 0 files" not in said:
+        sys.exit("том не очищен")
     booted()
     for name in re.findall(r"^\s*(before-\S+)", console("volume", "snapshots"), re.M):
         console("volume", "drop", name, timeout=300)
@@ -675,7 +682,6 @@ def profiles():
 
 def trace(group, args):
     """Программы группы здесь же, в той же базе и с тем же окружением: лишние вызовы видны разом."""
-    import shlex
     lists, names = profiles(), chosen(group, args)
     # Базы — с теми же именами, что у машины WS-OS: трасса их пересоздаёт.
     if subprocess.run(["pgrep", "-f", f"group.py cycle {group}( |$)"], stdout=subprocess.DEVNULL).returncode == 0:
@@ -691,7 +697,7 @@ def trace(group, args):
         shutil.rmtree(root, ignore_errors=True)
         (root / "data").mkdir(parents=True)
         version = app.version = app.versions[1]
-        run, out, profile = [], [], app.profile
+        run, out = [], []
         jail = ["bwrap", "--die-with-parent", *sum((["--ro-bind", x, f"/{x.name}"] for x in base_dir(group).iterdir() if x.name != "data"), []), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/etc",
                 *sum((["--ro-bind", x, f"/etc/{x.name}"] for x in (base_dir(group) / "etc").iterdir() if x.name != "resolv.conf"), []), "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
                 "--bind", root / "data", "/data"]
@@ -699,7 +705,6 @@ def trace(group, args):
         programs = sorted(app.programs(v).items(), key=lambda i: (not i[1].get("job"), i[0] == ""))
         try:
             for suffix, keys in programs:
-                profile = keys.get("profile", app.profile)
                 env = {k: str(x).replace("{PORT}", str(port)) for k, x in keys.get("env", {}).items()}
                 env = {"PORT": str(port), "HOME": "/data", "PATH": "/bin", "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"} | env
                 command = ["setpriv", "--pdeathsig", "KILL", "strace", "-f", "-qq", "-o", root / f"{suffix or 'main'}.st", "-e", "signal=none", *jail,
@@ -730,9 +735,9 @@ def trace(group, args):
                     except ProcessLookupError:
                         pass
                 time.sleep(pause)
-        used = {}
+        extra, silent = {}, set()
         for f in root.glob("*.st"):
-            own = False
+            own, seen = False, {}
             with f.open(errors="replace") as lines:
                 for line in lines:
                     # До последнего execve работает bwrap, а не программа.
@@ -741,10 +746,14 @@ def trace(group, args):
                         continue
                     m = re.match(r"\d+ +(\w+)\(", line) if own else None
                     if m:
-                        used.setdefault(m[1], line.strip()[:110])
-        allowed, quiet = set(lists[profile.upper()]), set(lists[profile.upper() + "_QUIET"])
-        extra = {k: x for k, x in used.items() if k not in allowed | quiet | {"exit_group", "restart_syscall", "flock"}}
-        return f"{name}-{v} [{profile}] {'; '.join(out)}\n    вне профиля: {' '.join(sorted(extra)) or 'нет'}; тихий отказ: {' '.join(sorted(set(used) & quiet)) or 'нет'}"
+                        seen.setdefault(m[1], line.strip()[:110])
+            # У программ сервиса профили бывают разные: Rails и поток на Node.
+            suffix = "" if f.stem == "main" else f.stem
+            kind = next((k.get("profile", app.profile) for x, k in programs if x == suffix), app.profile).upper()
+            allowed, quiet = set(lists[kind]), set(lists[kind + "_QUIET"])
+            extra |= {k: x for k, x in seen.items() if k not in allowed | quiet | {"exit_group", "restart_syscall", "flock"}}
+            silent |= set(seen) & quiet
+        return f"{name}-{v} [{app.profile}] {'; '.join(out)}\n    вне профиля: {' '.join(sorted(extra)) or 'нет'}; тихий отказ: {' '.join(sorted(silent)) or 'нет'}"
 
     # Вариант l у PHP — тот же код с той же MariaDB: здесь хватает p.
     items = [i for i in layout(group).items() if i[0][0] in names and not (i[0][1] == "l" and local_mariadb([i[0][0]]))]
@@ -801,6 +810,11 @@ def run(group, args):
         s.app.write(s, "first" + os.urandom(3).hex())
 
     if "main" in steps:
+        # Первая установка: задания всех сервисов идут разом и делят процессор и
+        # базу; сценарий рядом с ними упирался бы в срок ответа шлюза.
+        began = time.time()
+        each(states, lambda s: ready(s, 900), 930)
+        print(f"установка: {time.time() - began:.0f} с", flush=True)
         record("main", each(states, first))
     else:
         record("login", each(states, lambda s: (ready(s), s.app.setup(s))))

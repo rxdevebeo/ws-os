@@ -13,10 +13,10 @@ class Recipe(PhpApp):
     links = {"cache": "/data/cache", "logs": "/data/logs", "tmp": "/data/tmp", "public/legacy/cache": "/data/legacy/cache", "public/legacy/custom": "/data/legacy/custom", "public/legacy/upload": "/data/legacy/upload",
              "public/legacy/config.php": "/data/legacy/config.php", "public/legacy/config_override.php": "/data/legacy/config_override.php",
              "public/legacy/suitecrm.log": "/data/legacy/suitecrm.log", "public/legacy/install.log": "/data/legacy/install.log"}
-    dirs = ("/data/cache", "/data/logs", "/data/legacy/cache", "/data/legacy/custom", "/data/legacy/upload")
+    dirs = ("/data/cache", "/data/logs", "/data/legacy/cache", "/data/legacy/custom", "/data/legacy/upload", "/data/sessions")
     deny = "#^/legacy/(cache/(?!.*\\.(js|css|png|gif|svg)$)|custom|upload|config|install|vendor)#"
     rules = WHOAMI
-    php = ("memory_limit=512M", "variables_order=EGPCS")
+    php = ("memory_limit=512M", "variables_order=EGPCS", "session.save_path=/data/sessions")
     memory = 640
     writable = True
     names = 40000

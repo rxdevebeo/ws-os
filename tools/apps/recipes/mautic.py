@@ -14,7 +14,7 @@ class Recipe(PhpApp):
 
     def build(self, b):
         b.unpack(f"https://github.com/mautic/mautic/releases/download/{b.v}/{b.v}.zip")
-        b.sh("mkdir $OUT/_orig; for d in files images; do cp -a $OUT/media/$d $OUT/_orig/$d; done; echo '<?php return [];' >/dev/null")
+        b.sh("mkdir $OUT/_orig; for d in files images; do cp -a $OUT/media/$d $OUT/_orig/$d; done; cp $OUT/.env $OUT/_env; sed -i \"s#'/.env', null#'/_env', null#\" $OUT/app/config/bootstrap.php; grep -q '/_env' $OUT/app/config/bootstrap.php")  # файлы .env* в выпуск не идут
         self.finish(b, r'''
 $root = dirname(__DIR__);
 foreach (['files', 'images'] as $d) { wsos_copy("$root/_orig/$d", "/data/media/$d"); }

@@ -22,10 +22,15 @@ if (!is_file($ls)) {
     $argv = ['run.php', 'install', '--confpath', '/data', '--dbtype', 'mysql', '--dbserver', $e('DB_HOST') . ':' . $e('DB_PORT'), '--dbname', $e('DB_NAME'), '--dbuser', $e('DB_USER'), '--dbpassfile', '/tmp/dbpass',
         '--server', $e('SITE_URL'), '--scriptpath', '', '--passfile', '/tmp/pass', '--extensions=ParserFunctions,Cite', '--skins', 'Vector', 'Stand', 'Root1'];
     register_shutdown_function(function () use ($ls) { is_file($ls) && file_put_contents($ls, "\n\$wgMainCacheType = CACHE_ACCEL; \$wgSessionCacheType = CACHE_DB; \$wgJobRunRate = 1; \$wgUseImageMagick = false; \$wgDiff3 = false; \$wgRateLimits = [];\n", FILE_APPEND); });
-} else { $argv = ['run.php', 'update', '--quick']; }
+} else {
+    // update чистит objectcache вместе с сеансами: только при смене версии.
+    if (@file_get_contents('/data/version') === __VERSION__) { exit; }
+    $argv = ['run.php', 'update', '--quick', '--skip-external-dependencies'];
+}
+register_shutdown_function(function () use ($ls) { is_file($ls) && (error_get_last()['type'] ?? 0) !== E_ERROR && file_put_contents('/data/version', __VERSION__); });
 $_SERVER['argv'] = $argv; $_SERVER['argc'] = $argc = count($argv);
 require $root . '/maintenance/run.php';
-''')
+'''.replace('__VERSION__', repr(b.v)))
 
     def api(self, s, **form):
         a = s.http("POST", "/api.php", form={"format": "json", **form}, timeout=30).json
