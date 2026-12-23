@@ -297,7 +297,7 @@ pub async fn apply_held(
     crate::boot::trial_reset();
     let _overlap = apps::overlap();
     let generation = NEXT.fetch_add(1, Ordering::AcqRel);
-    match crate::fs::add_generation(generation, &staged.layers) {
+    match crate::fs::add_generation(generation, &staged.layers).await {
         Ok(stats) => log!(
             "swap",
             "release {} as generation {generation}: {} files, {} KiB",

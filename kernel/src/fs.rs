@@ -1327,12 +1327,25 @@ pub async fn end_trial(generation: u32, instance: &str) {
 }
 
 /// Новое поколение файлов программ из архивов (база, слой приложения).
-pub fn add_generation(
+///
+/// Порциями: разбор — без замка дерева, перенос — по [`GRAFT`] узлов за один
+/// захват. 85 тысяч файлов сразу останавливали машину на полсекунды.
+pub async fn add_generation(
     generation: u32,
     layers: &[&'static [u8]],
 ) -> Result<wsos_tmpfs::CpioStats, i64> {
-    with(generation, |t| t.add_generation(generation, layers))?
+    let mut g = wsos_tmpfs::Growth::new(layers);
+    while g.read(GRAFT) {
+        crate::user::yield_now().await;
+    }
+    while with(generation, |t| t.graft(generation, &mut g, GRAFT))?? {
+        crate::user::yield_now().await;
+    }
+    Ok(g.stats)
 }
+
+/// Записей архива и узлов дерева за одну порцию: доли миллисекунды.
+const GRAFT: usize = 128;
 
 /// Удаляет файлы программ поколения (его процессы завершились): порциями, а
 /// корень и счёт поколения — в конце.

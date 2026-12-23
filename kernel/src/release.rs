@@ -1395,6 +1395,9 @@ fn next_manifest(text: Option<&[u8]>) -> Result<Option<crate::apps::Parsed>, Ref
 
 /// Контейнер слота в окно `base` пачками, не занимая исполнителя; подпись
 /// проверена. Возвращает его и его SHA-256.
+/// Сколько байт выпуска хешируется между уступками исполнителю: около 1 мс.
+const HASH_SLICE: usize = 256 * 1024;
+
 async fn read_container(
     dev: &mut blk::Device,
     sig: &(SshSig, KeyKind),
@@ -1422,10 +1425,17 @@ async fn read_container(
     // SAFETY: `pages` страниц прочитаны; `app_len` не больше.
     let container: &'static [u8] =
         unsafe { core::slice::from_raw_parts(base as *const u8, app_len as usize) };
+    // Два хеша сотен мегабайт подряд занимали исполнитель на секунды: сеть и
+    // работающие программы ждали.
     let mut hasher = Hasher::new(sig.0.hash);
-    hasher.update(container);
+    let mut sha256 = sha2::Sha256::new();
+    for part in container.chunks(HASH_SLICE) {
+        hasher.update(part);
+        sha256.update(part);
+        crate::user::yield_now().await;
+    }
     verify(sig, &hasher.finish())?;
-    Ok((container, sha2::Sha256::digest(container).into()))
+    Ok((container, sha256.finalize().into()))
 }
 
 async fn stage_in(

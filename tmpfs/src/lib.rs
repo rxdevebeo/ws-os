@@ -71,7 +71,7 @@ pub trait FileData {
     fn len(&self) -> u64;
 }
 
-/// Метки времени узла, наносекунды Unix (0 — у файлов архива). У файла в
+/// Метки времени узла, наносекунды Unix (у файлов архива — его, 0 — нет). У файла в
 /// памяти они свои ([`Kind::Mem`]): их делят жёсткие ссылки и дескрипторы.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Times {
@@ -292,6 +292,181 @@ pub fn normalize(cwd: &str, path: &str) -> String {
     out
 }
 
+/// Архивы cpio newc по порядку, разобранные в узлы ещё вне дерева: десятки
+/// тысяч файлов за один раз останавливали бы ядро на доли секунды.
+/// Разбор — [`Growth::read`], перенос в дерево — [`Tree::graft`].
+pub struct Growth<'d, F> {
+    layers: Vec<&'d [u8]>,
+    /// Очередной архив и место в нём.
+    layer: usize,
+    pos: usize,
+    nodes: BTreeMap<String, Node<'d, F>>,
+    ino: u64,
+    /// Прибавка к номерам узлов в дереве; есть — перенос начат.
+    base: Option<u64>,
+    pub stats: CpioStats,
+}
+
+impl<'d, F: FileData> Growth<'d, F> {
+    pub fn new(layers: &[&'d [u8]]) -> Self {
+        let mut g = Growth {
+            layers: layers.to_vec(),
+            layer: 0,
+            pos: 0,
+            nodes: BTreeMap::new(),
+            ino: 0,
+            base: None,
+            stats: CpioStats::default(),
+        };
+        g.dir("/", 0o755);
+        g
+    }
+
+    fn dir(&mut self, path: &str, mode: u32) {
+        self.ino += 1;
+        self.nodes.insert(
+            String::from(path),
+            Node {
+                kind: Kind::Dir,
+                mode: S_IFDIR | mode,
+                ino: self.ino,
+                times: Times::default(),
+            },
+        );
+    }
+
+    /// Разбирает очередные `count` записей; `true` — остались ещё.
+    pub fn read(&mut self, count: usize) -> bool {
+        let Some(cpio) = self.layers.get(self.layer).copied() else {
+            // /tmp для временных файлов программ, если его нет в архиве.
+            if !self.nodes.contains_key("/tmp") {
+                self.dir("/tmp", 0o1777);
+            }
+            return false;
+        };
+        let (nodes, ino, stats) = (&mut self.nodes, &mut self.ino, &mut self.stats);
+        if !Self::add_layer(nodes, ino, stats, cpio, &mut self.pos, count) {
+            self.layer += 1;
+            self.pos = 0;
+        }
+        true
+    }
+
+    /// Архив cpio newc поверх узлов `nodes`: не больше `count` записей с места
+    /// `pos`. `true` — архив не кончился.
+    fn add_layer(
+        nodes: &mut BTreeMap<String, Node<'d, F>>,
+        ino: &mut u64,
+        stats: &mut CpioStats,
+        cpio: &'d [u8],
+        pos: &mut usize,
+        count: usize,
+    ) -> bool {
+        let hex = |b: &[u8]| -> Option<u32> {
+            u32::from_str_radix(core::str::from_utf8(b).ok()?, 16).ok()
+        };
+        for _ in 0..count {
+            let at = *pos;
+            if at + 110 > cpio.len() {
+                return false;
+            }
+            let h = &cpio[at..at + 110];
+            if &h[..6] != b"070701" {
+                stats.bad_header = Some(at);
+                return false;
+            }
+            let field = |i: usize| hex(&h[6 + i * 8..14 + i * 8]).unwrap_or(0);
+            let (mode, filesize, namesize) = (field(1), field(6) as usize, field(11) as usize);
+            let times = Times::at(i64::from(field(5)) * 1_000_000_000);
+            let name_start = at + 110;
+            let Some(name) = name_start
+                .checked_add(namesize.saturating_sub(1))
+                .and_then(|e| cpio.get(name_start..e))
+            else {
+                return false;
+            };
+            let name = core::str::from_utf8(name).unwrap_or("");
+            let Some(data_start) = (name_start + namesize).checked_next_multiple_of(4) else {
+                return false;
+            };
+            let Some(data) = data_start
+                .checked_add(filesize)
+                .and_then(|e| cpio.get(data_start..e))
+            else {
+                return false;
+            };
+            *pos = (data_start + filesize).next_multiple_of(4);
+            if name == "TRAILER!!!" {
+                return false;
+            }
+            let path = normalize("/", name);
+            if path == "/" {
+                continue; // корень уже есть
+            }
+            let kind = match mode & S_IFMT {
+                S_IFDIR => Kind::Dir,
+                S_IFLNK => Kind::Symlink(String::from(core::str::from_utf8(data).unwrap_or(""))),
+                S_IFREG => Kind::File(data),
+                _ => continue,
+            };
+            // Недостающие родительские каталоги; родитель-не-каталог
+            // (испорченный архив) — запись пропускается.
+            let mut parent = parent_of(&path);
+            let mut ok = true;
+            while parent != "/" {
+                match nodes.get(parent) {
+                    Some(Node {
+                        kind: Kind::Dir, ..
+                    }) => {}
+                    Some(_) => {
+                        ok = false;
+                        break;
+                    }
+                    None => {
+                        *ino += 1;
+                        nodes.insert(
+                            parent.to_string(),
+                            Node {
+                                kind: Kind::Dir,
+                                mode: S_IFDIR | 0o755,
+                                ino: *ino,
+                                times: Times::default(),
+                            },
+                        );
+                    }
+                }
+                parent = parent_of(parent);
+            }
+            // Каталог не заменяет непустой каталог другим типом.
+            let replaces_dir = matches!(
+                nodes.get(&path),
+                Some(Node {
+                    kind: Kind::Dir,
+                    ..
+                })
+            ) && !matches!(kind, Kind::Dir);
+            if ok && !replaces_dir {
+                if let Kind::File(d) = kind {
+                    stats.files += 1;
+                    stats.bytes += d.len() as u64;
+                }
+                // Номер — после родителей: свой у каждого узла.
+                *ino += 1;
+                nodes.insert(
+                    path,
+                    Node {
+                        kind,
+                        mode,
+                        ino: *ino,
+                        times,
+                    },
+                );
+            }
+        }
+        true
+    }
+}
+
 impl<'d, F: FileData> Tree<'d, F> {
     /// Дерево из архива cpio newc: недостающие каталоги создаются, `/tmp`
     /// добавляется, если его нет. Программы могут создать ещё `created`
@@ -309,37 +484,11 @@ impl<'d, F: FileData> Tree<'d, F> {
         created: usize,
         heap: fn(u64) -> bool,
     ) -> (Self, CpioStats) {
-        let mut nodes = BTreeMap::new();
-        let mut ino = 1;
-        nodes.insert(
-            String::from("/"),
-            Node {
-                kind: Kind::Dir,
-                mode: S_IFDIR | 0o755,
-                ino,
-                times: Times::default(),
-            },
-        );
-        let hex = |b: &[u8]| -> Option<u32> {
-            u32::from_str_radix(core::str::from_utf8(b).ok()?, 16).ok()
-        };
-        let mut stats = CpioStats::default();
-        for cpio in layers.iter().copied() {
-            Self::add_layer(&mut nodes, &mut ino, &mut stats, cpio, hex);
-        }
-        // /tmp для временных файлов программ, если его нет в архиве.
-        if !nodes.contains_key("/tmp") {
-            ino += 1;
-            nodes.insert(
-                String::from("/tmp"),
-                Node {
-                    kind: Kind::Dir,
-                    mode: S_IFDIR | 0o1777,
-                    ino,
-                    times: Times::default(),
-                },
-            );
-        }
+        let mut g = Growth::new(layers);
+        while g.read(usize::MAX) {}
+        let Growth {
+            nodes, ino, stats, ..
+        } = g;
         let max_nodes = nodes.len() + created;
         let gens = alloc::vec![(0, nodes.len())];
         (
@@ -445,59 +594,62 @@ impl<'d, F: FileData> Tree<'d, F> {
 
     /// Новое поколение `generation` из архивов `layers` (как [`Tree::from_layers`]);
     /// общие поддеревья — прежние. Предел узлов растёт на узлы архивов.
+    /// За один раз; в ядре, где дерево под замком, — порциями ([`Growth`]).
     pub fn add_generation(
         &mut self,
         generation: u32,
         layers: &[&'d [u8]],
     ) -> Result<CpioStats, i64> {
-        if generation == 0 || self.gens.iter().any(|g| g.0 == generation) {
-            return Err(-EEXIST);
-        }
-        let mut nodes = BTreeMap::new();
-        let mut ino = self.next_ino;
-        nodes.insert(
-            String::from("/"),
-            Node {
-                kind: Kind::Dir,
-                mode: S_IFDIR | 0o755,
-                ino,
-                times: Times::default(),
-            },
-        );
-        let hex = |b: &[u8]| -> Option<u32> {
-            u32::from_str_radix(core::str::from_utf8(b).ok()?, 16).ok()
+        let mut g = Growth::new(layers);
+        while g.read(usize::MAX) {}
+        while self.graft(generation, &mut g, usize::MAX)? {}
+        Ok(g.stats)
+    }
+
+    /// Переносит в дерево очередные `count` узлов разобранного `g` как
+    /// поколение `generation`; `true` — остались ещё. Пока перенос идёт,
+    /// поколение уже числится в дереве, и бросить его можно через
+    /// [`Tree::remove_generation`]; программ у него ещё нет.
+    pub fn graft(
+        &mut self,
+        generation: u32,
+        g: &mut Growth<'d, F>,
+        count: usize,
+    ) -> Result<bool, i64> {
+        let base = match g.base {
+            Some(base) => base,
+            None => {
+                if generation == 0 || self.gens.iter().any(|x| x.0 == generation) {
+                    return Err(-EEXIST);
+                }
+                // Номера и место в пределе — сразу на всё: другие программы
+                // создают файлы между порциями.
+                let base = self.next_ino;
+                self.next_ino += g.ino + 1;
+                self.max_nodes += g.nodes.len();
+                self.gens.push((generation, g.nodes.len()));
+                g.base = Some(base);
+                base
+            }
         };
-        let mut stats = CpioStats::default();
-        for cpio in layers.iter().copied() {
-            Self::add_layer(&mut nodes, &mut ino, &mut stats, cpio, hex);
-        }
-        if !nodes.contains_key("/tmp") {
-            ino += 1;
-            nodes.insert(
-                String::from("/tmp"),
-                Node {
-                    kind: Kind::Dir,
-                    mode: S_IFDIR | 0o1777,
-                    ino,
-                    times: Times::default(),
-                },
-            );
-        }
         let prefix = ns(generation);
-        let mut count = 0;
-        for (path, node) in nodes {
+        for _ in 0..count {
+            let Some((path, mut node)) = g.nodes.pop_first() else {
+                return Ok(false);
+            };
             if self.is_shared(&path) {
+                self.max_nodes -= 1;
+                if let Some(x) = self.gens.iter_mut().find(|x| x.0 == generation) {
+                    x.1 -= 1;
+                }
                 continue;
             }
+            node.ino += base;
             let mut k = prefix.clone();
             k.push_str(&path);
             self.nodes.insert(k, node);
-            count += 1;
         }
-        self.next_ino = ino + 1;
-        self.max_nodes += count;
-        self.gens.push((generation, count));
-        Ok(stats)
+        Ok(!g.nodes.is_empty())
     }
 
     /// Удаляет поколение `generation` (его файлы программ; общие поддеревья
@@ -541,109 +693,6 @@ impl<'d, F: FileData> Tree<'d, F> {
         }
         self.max_nodes = self.max_nodes.saturating_sub(count);
         before - self.nodes.len()
-    }
-
-    /// Один архив cpio newc поверх узлов `nodes`.
-    fn add_layer(
-        nodes: &mut BTreeMap<String, Node<'d, F>>,
-        ino: &mut u64,
-        stats: &mut CpioStats,
-        cpio: &'d [u8],
-        hex: impl Fn(&[u8]) -> Option<u32>,
-    ) {
-        let mut pos = 0;
-        while pos + 110 <= cpio.len() {
-            let h = &cpio[pos..pos + 110];
-            if &h[..6] != b"070701" {
-                stats.bad_header = Some(pos);
-                break;
-            }
-            let field = |i: usize| hex(&h[6 + i * 8..14 + i * 8]).unwrap_or(0);
-            let (mode, filesize, namesize) = (field(1), field(6) as usize, field(11) as usize);
-            let name_start = pos + 110;
-            let Some(name) = name_start
-                .checked_add(namesize.saturating_sub(1))
-                .and_then(|e| cpio.get(name_start..e))
-            else {
-                break;
-            };
-            let name = core::str::from_utf8(name).unwrap_or("");
-            let Some(data_start) = (name_start + namesize).checked_next_multiple_of(4) else {
-                break;
-            };
-            let Some(data) = data_start
-                .checked_add(filesize)
-                .and_then(|e| cpio.get(data_start..e))
-            else {
-                break;
-            };
-            pos = (data_start + filesize).next_multiple_of(4);
-            if name == "TRAILER!!!" {
-                break;
-            }
-            let path = normalize("/", name);
-            if path == "/" {
-                continue; // корень уже есть
-            }
-            *ino += 1;
-            let kind = match mode & S_IFMT {
-                S_IFDIR => Kind::Dir,
-                S_IFLNK => Kind::Symlink(String::from(core::str::from_utf8(data).unwrap_or(""))),
-                S_IFREG => Kind::File(data),
-                _ => continue,
-            };
-            // Недостающие родительские каталоги; родитель-не-каталог
-            // (испорченный архив) — запись пропускается.
-            let mut parent = parent_of(&path);
-            let mut ok = true;
-            while parent != "/" {
-                match nodes.get(parent) {
-                    Some(Node {
-                        kind: Kind::Dir, ..
-                    }) => {}
-                    Some(_) => {
-                        ok = false;
-                        break;
-                    }
-                    None => {
-                        *ino += 1;
-                        nodes.insert(
-                            parent.to_string(),
-                            Node {
-                                kind: Kind::Dir,
-                                mode: S_IFDIR | 0o755,
-                                ino: *ino,
-                                times: Times::default(),
-                            },
-                        );
-                    }
-                }
-                parent = parent_of(parent);
-            }
-            // Каталог не заменяет непустой каталог другим типом.
-            let replaces_dir = matches!(
-                nodes.get(&path),
-                Some(Node {
-                    kind: Kind::Dir,
-                    ..
-                })
-            ) && !matches!(kind, Kind::Dir);
-            if ok && !replaces_dir {
-                if let Kind::File(d) = kind {
-                    stats.files += 1;
-                    stats.bytes += d.len() as u64;
-                }
-                nodes.insert(
-                    path,
-                    Node {
-                        kind,
-                        mode,
-                        ino: *ino,
-                        times: Times::default(),
-                    },
-                );
-            }
-        }
     }
 
     pub fn len(&self) -> usize {

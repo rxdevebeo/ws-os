@@ -809,6 +809,86 @@ fn trailing_slash_means_directory() {
     assert!(!wants_dir("/a.") && !wants_dir("/a/..b") && !wants_dir(""));
 }
 
+/// Время файла — из архива: по нему программы узнают новое содержимое.
+#[test]
+fn archive_times_reach_nodes() {
+    let mut a = cpio(&[("app/x", 0o100644, b"1")]);
+    // Шестое поле заголовка — время, с.
+    a[46..54].copy_from_slice(b"65432100");
+    let (t, _) = wsos_tmpfs::Tree::<wsos_tmpfs::check::TestFile>::from_layers(&[&a], 4, |_| true);
+    let time = |p: &str| t.lookup("/", p, true).unwrap().1.times.mtime;
+    assert_eq!(time("/app/x"), 0x6543_2100 * 1_000_000_000);
+    assert_eq!(time("/app"), 0, "каталога в архиве нет");
+}
+
+/// Поколение переносится в дерево порциями, а программы прежнего между ними
+/// создают файлы: номера узлов не повторяются, предел узлов — их, а не
+/// выпуска.
+#[test]
+fn generation_grows_in_bounded_steps() {
+    use wsos_tmpfs::{Growth, Kind, Tree};
+    type T<'d> = Tree<'d, wsos_tmpfs::check::TestFile>;
+    let base = cpio(&[("bin/x", 0o100755, b"b"), ("data/f", 0o100644, b"no")]);
+    let names: Vec<String> = (0..100).map(|i| format!("app/d{}/f{i}", i % 7)).collect();
+    let files: Vec<_> = names.iter().map(|n| (n.as_str(), 0o100644, &b"v"[..])).collect();
+    let app = cpio(&files);
+    let (mut t, _) = T::from_layers(&[&base], 40, |_| true);
+    t.set_shared("/data");
+
+    let mut g = Growth::new(&[&base, &app]);
+    let mut reads = 0;
+    while g.read(8) {
+        reads += 1;
+    }
+    assert!(reads >= 13, "{reads}");
+    assert_eq!(g.stats.files, 102);
+    let mut steps = 0;
+    loop {
+        let before = t.len();
+        let more = t.graft(1, &mut g, 8).unwrap();
+        assert!(t.len() <= before + 8);
+        t.view(0);
+        if steps < 5 {
+            t.insert(format!("/tmp/n{steps}"), Kind::Dir, 0o40755).unwrap();
+        }
+        steps += 1;
+        if !more {
+            break;
+        }
+    }
+    assert!(steps >= 13, "{steps}");
+    let mut inos: Vec<u64> = t.iter().map(|(_, n)| n.ino).collect();
+    let all = inos.len();
+    inos.sort();
+    inos.dedup();
+    assert_eq!(inos.len(), all, "номер узла повторился");
+    // Свои 40 узлов программам остались, лишних нет.
+    let mut own = 5;
+    while t.insert(format!("/tmp/n{own}"), Kind::Dir, 0o40755).is_ok() {
+        own += 1;
+    }
+    assert_eq!(own, 40);
+
+    // То же дерево, что и за один раз.
+    t.add_generation(2, &[&base, &app]).unwrap();
+    let list = |g: &str| -> Vec<String> {
+        t.iter()
+            .filter_map(|(k, _)| k.strip_prefix(g).map(String::from))
+            .collect()
+    };
+    let one = list("\u{1}00000001");
+    assert_eq!(one, list("\u{1}00000002"));
+    assert!(one.iter().any(|k| k == "/app/d3/f3") && one.iter().all(|k| k != "/data/f"));
+    // Недоношенное поколение удаляется, как готовое.
+    let mut g = Growth::new(&[&base, &app]);
+    while g.read(50) {}
+    let before = t.len();
+    assert!(t.graft(3, &mut g, 20).unwrap());
+    assert!(t.graft(1, &mut Growth::new(&[&base]), 20).is_err());
+    t.remove_generation(3);
+    assert_eq!(t.len(), before);
+}
+
 /// Уборка порциями: за вызов — не больше заданного, дети раньше родителя,
 /// чужое и общее на месте, счёт области сходится.
 #[test]
