@@ -47,7 +47,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerSessionMemoryCache};
 use rustls::sign::CertifiedKey;
-use shares::{Owners, Seat, client_net, wide_net};
+use shares::{Owners, Seat, Turn, client_net, wide_net};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -194,12 +194,27 @@ struct Conn {
     active: Instant,
     /// С какого времени в соединении HTTP/2 нет потоков.
     no_streams: Option<Instant>,
+    /// Ждёт ли запроса соединение HTTP/1.1.
+    turn: Turn,
     /// Готовность сокетов по событиям mio (по фронту), как у [`H2Up`]:
     /// сокет читается и пишется, пока не вернёт `WouldBlock`, а после — не
     /// трогается до нового события. Без флагов каждый обход делал по
     /// пустому `read` с обеих сторон (EAGAIN): шесть из тринадцати
     /// системных вызовов запроса keep-alive, а их все обслуживает CPU 0.
     ready: Ready,
+}
+
+impl Conn {
+    /// С какого времени ждёт следующего запроса; `None` — запрос идёт или
+    /// ответ ещё не отдан клиенту.
+    fn idle(&self) -> Option<Instant> {
+        if self.h2.is_some() {
+            return self.no_streams;
+        }
+        self.turn
+            .idle()
+            .filter(|_| self.to_client.is_empty() && !self.tls.wants_write())
+    }
 }
 
 /// Флаги готовности соединения HTTP/1.1 (клиент и входная точка).
@@ -302,6 +317,7 @@ fn read_client(c: &mut Conn, buf: &mut [u8]) -> bool {
         c.ready.client_read = false;
     }
     let mut input = &buf[..n];
+    let before = c.to_up.len();
     while !input.is_empty() && !c.client_eof {
         // Место у rustls есть всегда: расшифрованное забирается тут же.
         if c.tls.read_tls(&mut input).is_err() || c.tls.process_new_packets().is_err() {
@@ -313,6 +329,9 @@ fn read_client(c: &mut Conn, buf: &mut [u8]) -> bool {
             Err(e) if would_block(&e) => {}
             Err(_) => c.client_eof = true,
         }
+    }
+    if c.to_up.len() > before {
+        c.turn.asked();
     }
     true
 }
@@ -380,6 +399,7 @@ fn progress(
             stats.accepted += 1;
             trace_connection(c, cfg, "accepted");
             c.deadline = Instant::now() + cfg.idle;
+            c.turn = Turn::opened(Instant::now());
             if c.tls.alpn_protocol() == Some(b"h2") {
                 stats.h2_conns += 1;
                 c.h2 = Some(Box::new(H2 {
@@ -429,6 +449,7 @@ fn progress(
                     }
                     Ok(n) => {
                         c.to_up.extend_from_slice(&buf[..n]);
+                        c.turn.asked();
                         moved = true;
                     }
                     Err(e) if would_block(&e) => break,
@@ -485,6 +506,7 @@ fn progress(
                         Ok(0) => c.up_eof = true,
                         Ok(n) => {
                             c.to_client.extend_from_slice(&buf[..n]);
+                            c.turn.answered(&buf[..n], Instant::now());
                             moved = true;
                             // Короткое чтение — всё прочитано (см. `ShortRead`).
                             if n < buf.len() && !c.up_broken {
@@ -1231,7 +1253,7 @@ fn main() {
                             id,
                             ip: c.ip,
                             handshaking: c.handshaking,
-                            quiet_h2: c.no_streams.is_some(),
+                            idle: c.idle(),
                             active: c.active,
                         })
                         .collect();
@@ -1295,6 +1317,7 @@ fn main() {
                             up_shut: false,
                             active: Instant::now(),
                             no_streams: None,
+                            turn: Turn::default(),
                             ready: Ready::ALL,
                         },
                     );
@@ -1590,6 +1613,7 @@ mod config_tests {
             up_shut: false,
             active: Instant::now(),
             no_streams: None,
+            turn: Turn::default(),
             ready: Ready::ALL,
         }
     }

@@ -108,6 +108,7 @@ hardware-keys full   -        -          tools/test-hardware-keys.sh
 ssh-firstboot full   -        -          tools/test-ssh-firstboot.sh
 slowloris     full   -        N6         tools/test-slowloris.sh
 synflood      full   -        N5         tools/test-synflood.sh
+tls-seats     full   -        -          tools/test-tls-seats.sh
 scanners      full   -        -          tools/test-scanners.sh
 dhcp          full   -        N10        tools/test-dhcp.sh
 guard         full   -        -          tools/test-guard.sh

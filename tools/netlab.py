@@ -34,6 +34,10 @@ UDP-сокет этого скрипта, а кадры скрипта уход�
                                                адресов: честные клиенты
                                                обслужены, медленные закрыты
                                                (С6)
+  netlab.py tlsseats MODE LISTEN_PORT QEMU_PORT  места терминатора TLS заняты
+                                               160 адресами по одному
+                                               соединению: новые клиенты
+                                               обслужены
   netlab.py ipv6 ipv6 LISTEN_PORT QEMU_PORT    IPv6 и дополнительные адреса
                                                (tools/test-ipv6.sh)
   netlab.py dhcp6 ipv6 LISTEN_PORT QEMU_PORT   адрес IPv6 от сервера DHCPv6:
@@ -678,12 +682,14 @@ class TlsH2:
     """Клиент HTTP/2 поверх TLS поверх TCP стенда (`ssl.MemoryBIO`): поток
     HTTP/2 с адреса клиента стенда до терминатора wsos-tls в госте."""
 
+    ALPN = "h2"
+
     def __init__(self, lab, src, port=443, sni="wsos.test"):
         self.lab, self.tcp = lab, lab.conn(src, dport=port)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        ctx.set_alpn_protocols(["h2"])
+        ctx.set_alpn_protocols([self.ALPN])
         self.inc, self.outb = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.tls = ctx.wrap_bio(self.inc, self.outb, server_hostname=sni)
         self.fed, self.buf, self.authority = 0, b"", sni
@@ -701,7 +707,7 @@ class TlsH2:
         if new:
             self.inc.write(new)
 
-    def connect(self, timeout=60.0):
+    def handshake(self, timeout=60.0):
         if not self.tcp.connect(5.0):
             return False
         deadline = time.monotonic() + timeout
@@ -718,7 +724,10 @@ class TlsH2:
                 self.feed()
             except ssl.SSLError:
                 return False
-        if self.tls.selected_alpn_protocol() != "h2":
+        return self.tls.selected_alpn_protocol() == self.ALPN
+
+    def connect(self, timeout=60.0):
+        if not self.handshake(timeout):
             return False
         # Окно соединения — 16 МиБ: ответы не ждут WINDOW_UPDATE.
         self.write(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2frame(4, 0, 0)
@@ -770,6 +779,53 @@ class TlsH2:
                 self.status.setdefault(0, "GOAWAY")
             if kind in (0, 1) and flags & 1:
                 self.ended.add(sid)
+
+
+class TlsH1(TlsH2):
+    """Клиент HTTP/1.1 поверх TLS: запросы по одному в соединении keep-alive."""
+
+    ALPN = "http/1.1"
+    connect = TlsH2.handshake
+
+    def step(self):
+        """Рукопожатие без ожидания: True — закончено."""
+        if self.tcp.rcv_nxt is None or self.gone():
+            return False
+        if not self.tcp.established:
+            self.tcp.send_tcp(ACK)
+            self.tcp.established = True
+        self.feed()
+        try:
+            self.tls.do_handshake()
+        except ssl.SSLWantReadError:
+            return False
+        finally:
+            self.flush()
+        return True
+
+    def begin(self, path):
+        self.read()
+        self.buf = b""
+        self.write(f"GET {path} HTTP/1.1\r\nHost: wsos.test\r\n\r\n".encode())
+
+    def read(self):
+        """Расшифровывает пришедшее в `buf`."""
+        self.feed()
+        try:
+            while d := self.tls.read(65536):
+                self.buf += d
+        except ssl.SSLError:
+            pass
+        return self.buf
+
+    def gone(self):
+        return self.tcp.reset or self.tcp.fin
+
+    def get(self, path, timeout=30.0):
+        """Код ответа или None."""
+        self.begin(path)
+        self.lab.pump_until(lambda: b"\r\n\r\n" in self.read() or self.gone(), timeout)
+        return int(self.buf.split()[1]) if b"\r\n\r\n" in self.buf else None
 
 
 def metrics(lab):
@@ -1808,6 +1864,87 @@ def slowloris(lab):
     return 1 if failures else 0
 
 
+def tlsseats(lab):
+    """Все места терминатора TLS (MAX_CONNS, 160) держат разные адреса: по
+    одному соединению keep-alive, запрос раз в 10 с. Предел на адрес тут ни
+    при чём, а новый клиент обязан получить место: уступает тот, кто дольше
+    всех молчит между запросами. Начатый запрос и поток событий места не
+    уступают."""
+    check, failures = checker(f"tlsseats ({lab.mode})")
+    if not wait_guest(lab, lab.client(250), lab.guest_ip, APP_PORT, "/"):
+        print(f"FAIL tlsseats ({lab.mode}): программа не ответила")
+        return 1
+    count = int(os.environ.get("TLS_SEATS", "160"))
+    events = TlsH1(lab, lab.client(240))
+    if not events.connect():
+        check(False, "", "соединение TLS не установлено")
+        return 1
+    events.begin("/sse?gap=3&n=1000")
+    # Чужие адреса: сначала открываются, потом запросы по кругу.
+    held, due = {}, {}
+
+    def attack():
+        """Запросы, которым пора; закрытое соединение открывается заново."""
+        for n in range(1, count + 1):
+            if n in held and held[n].gone():
+                held.pop(n).tcp.close()
+            if n in held and time.monotonic() >= due[n]:
+                held[n].begin("/")
+                due[n] = time.monotonic() + 10
+        lab.pump(0.05)
+
+    def take(numbers):
+        """Открывает соединения с адресов `numbers` одновременно."""
+        fresh = {n: TlsH1(lab, lab.client(n)) for n in numbers}
+        for c in fresh.values():
+            c.tcp.syn()
+        end = time.monotonic() + 10
+        while fresh and time.monotonic() < end:
+            lab.pump(0.02)
+            for n in [n for n, c in fresh.items() if c.step()]:
+                held[n], due[n] = fresh.pop(n), 0.0
+            for n in [n for n, c in fresh.items() if c.gone()]:
+                fresh.pop(n).tcp.close()
+        for c in fresh.values():
+            c.tcp.close()
+
+    t0 = time.monotonic()
+    for _ in range(3):
+        missing = [n for n in range(1, count + 1) if n not in held]
+        for i in range(0, len(missing), 16):
+            take(missing[i:i + 16])
+            attack()
+    alive = sum(not c.gone() for c in held.values())
+    print(f"     чужих соединений {alive} из {count} за {time.monotonic() - t0:.0f} с")
+    check(alive >= count - 2, "все места заняты чужими адресами", f"занято только {alive} мест из {count}")
+
+    codes, times = [], []
+    slow = TlsH1(lab, lab.client(241))
+    slow_ok = slow.connect(20.0)
+    if slow_ok:
+        slow.begin("/work?ms=8000")
+    for n in range(10):
+        attack()
+        t = time.monotonic()
+        c = TlsH1(lab, lab.client(201 + n))
+        codes.append(c.get("/") if c.connect(20.0) else None)
+        times.append(time.monotonic() - t)
+        c.tcp.close()
+        # Потерявший место возвращается.
+        take([m for m in range(1, count + 1) if m not in held])
+    check(codes == [200] * 10,
+          f"новые клиенты: 10 ответов из 10, дольше всех {max(times):.1f} с",
+          f"новые клиенты: {codes}")
+    if slow_ok:
+        lab.pump_until(lambda: b"\r\n\r\n" in slow.read() or slow.gone(), 30)
+    check(slow_ok and b" 200 " in slow.buf, "начатый запрос на 8 с закончен", f"начатый запрос: {slow.buf[:80]}")
+    before = events.read().count(b"data:")
+    lab.pump(4.0)
+    after = events.read().count(b"data:")
+    check(after > before and not events.gone(), f"поток событий жив: {after}", f"поток событий оборван: {before}, {after}")
+    return 1 if failures else 0
+
+
 DEBUG = os.environ.get("NETLAB_DEBUG") == "1"
 
 
@@ -2088,6 +2225,7 @@ def main():
     commands = {"guard": guard, "fair": fair, "loss": loss, "ipv6": ipv6, "ipv6app": ipv6app, "dhcp6": dhcp6,
                 "pmtu": pmtu,
                 "keepalive": keepalive, "synflood": synflood, "scanners": scanners, "dhcp": dhcp, "slowloris": slowloris,
+                "tlsseats": tlsseats,
                 "serve": serve}
     if len(sys.argv) != 5 or sys.argv[1] not in commands or sys.argv[2] not in MODES:
         sys.exit(__doc__)

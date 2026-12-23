@@ -1,0 +1,14 @@
+# tools/test-tls-seats.sh: вся таблица терминатора TLS занята чужими адресами.
+[program.load]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
+seal = true
+# ~190 КиБ кучи ядра на соединение: 48 МиБ — на все 160.
+memory_mib = 256
+kernel_heap_kib = 49152

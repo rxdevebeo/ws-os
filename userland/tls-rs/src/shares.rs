@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 pub const MAX_H2_UPS: usize = 640;
 pub const MAX_H2_UPS_PER_IP: usize = 256;
 
-/// Молчит дольше — при полной таблице место можно отдать: соединение HTTP/2
-/// без потоков (клиент откроет новое) и любое другое (там может идти
-/// длинный запрос).
-const IDLE_H2: Duration = Duration::from_secs(5);
+/// Дольше — при полной таблице место можно отдать: столько соединение ждёт
+/// следующего запроса (клиент откроет новое) или молчит посреди начатого.
+/// Первое — коротко: иначе соединения с запросом раз в несколько секунд, по
+/// одному с адреса, занимали бы всю таблицу, и новый клиент получал бы отказ.
+const IDLE_BETWEEN: Duration = Duration::from_millis(250);
 const IDLE_ANY: Duration = Duration::from_secs(30);
 
 fn v6_net(a: Ipv6Addr, prefix: u32) -> IpAddr {
@@ -108,8 +109,9 @@ pub struct Seat {
     pub id: usize,
     pub ip: IpAddr,
     pub handshaking: bool,
-    /// HTTP/2 без потоков.
-    pub quiet_h2: bool,
+    /// С какого времени ждёт запроса; `None` — запрос идёт. PING здесь не в
+    /// счёт, в отличие от `active`.
+    pub idle: Option<Instant>,
     /// Когда по нему последний раз шли данные.
     pub active: Instant,
 }
@@ -143,8 +145,9 @@ pub fn place(
 
 /// Кому уступить место нового клиента `ip` в полной таблице: старому
 /// соединению (рукопожатие — раньше остальных) сети, которая держит больше
-/// всех и больше нового клиента больше чем на одно; если таких нет — дольше
-/// всех молчащему: сначала HTTP/2 без потоков.
+/// всех и больше нового клиента больше чем на одно; если таких нет — тому,
+/// кто дольше всех ждёт следующего запроса, а без них — дольше всех
+/// молчащему посреди запроса.
 pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant) -> Option<usize> {
     let mut held: HashMap<IpAddr, usize> = HashMap::new();
     for s in seats {
@@ -158,12 +161,63 @@ pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant) -> Option<usize> {
             .min_by_key(|s| (!s.handshaking, s.id))
             .map(|s| s.id);
     }
-    let silent = |s: &&Seat| now.saturating_duration_since(s.active);
-    seats
-        .iter()
-        .filter(|s| !s.handshaking && silent(s) >= if s.quiet_h2 { IDLE_H2 } else { IDLE_ANY })
-        .min_by_key(|s| (!s.quiet_h2, s.active))
-        .map(|s| s.id)
+    let long = |since: Instant, limit| now.saturating_duration_since(since) >= limit;
+    let open = || seats.iter().filter(|s| !s.handshaking);
+    open()
+        .filter_map(|s| s.idle.filter(|&t| long(t, IDLE_BETWEEN)).map(|t| (t, s.id)))
+        .min()
+        .or_else(|| open().filter(|s| long(s.active, IDLE_ANY)).map(|s| (s.active, s.id)).min())
+        .map(|(_, id)| id)
+}
+
+/// Чем занято соединение HTTP/1.1: ждёт запроса или обслуживает его. Границы
+/// ответов терминатор не разбирает: запрос начат, когда клиент прислал байты,
+/// а с последним байтом ответа соединение снова ждёт. Пауза посреди обычного
+/// ответа выглядит так же, поэтому ответы, где она — норма (WebSocket, поток
+/// событий), узнаются по заголовку и ждущими не считаются.
+#[derive(Debug, Default)]
+pub struct Turn {
+    since: Option<Instant>,
+    /// Начало ответа уже видели.
+    replied: bool,
+    stream: bool,
+}
+
+impl Turn {
+    /// Рукопожатие закончено, запроса ещё не было.
+    pub fn opened(now: Instant) -> Self {
+        Self {
+            since: Some(now),
+            ..Self::default()
+        }
+    }
+
+    /// Клиент прислал байты запроса.
+    pub fn asked(&mut self) {
+        self.since = None;
+        self.replied = false;
+    }
+
+    /// Программа прислала `data`.
+    pub fn answered(&mut self, data: &[u8], now: Instant) {
+        if !self.replied {
+            self.replied = true;
+            self.stream |= is_stream(data);
+        }
+        self.since = Some(now);
+    }
+
+    pub fn idle(&self) -> Option<Instant> {
+        self.since.filter(|_| !self.stream)
+    }
+}
+
+/// Ответ 101 или `text/event-stream`: `data` — его первая порция.
+fn is_stream(data: &[u8]) -> bool {
+    let end = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(data.len());
+    let head = &data[..end];
+    let kind = b"text/event-stream";
+    head.get(8..12) == Some(b" 101") || head.windows(kind.len()).any(|w| w.eq_ignore_ascii_case(kind))
 }
 
 #[cfg(test)]
@@ -235,7 +289,7 @@ mod tests {
             id,
             ip: v4(id),
             handshaking,
-            quiet_h2: false,
+            idle: None,
             active: now - Duration::from_secs(50),
         };
         // 6 мест, 2 рукопожатия — оба предела исчерпаны: уступает рукопожатие.
@@ -254,7 +308,7 @@ mod tests {
             id,
             ip,
             handshaking: false,
-            quiet_h2: false,
+            idle: None,
             active: now - Duration::from_secs(silent),
         };
         // Сеть с тремя соединениями уступает давнее, но рукопожатие — раньше.
@@ -268,15 +322,62 @@ mod tests {
         // Разные /64 одной /48 считаются вместе.
         let seats: Vec<Seat> = (0..5).map(|n| seat(n, v6(1, n as u16), 0)).collect();
         assert_eq!(victim(&seats, v4(9), now), Some(0));
-        // По одному на сеть: уступает молчащее, HTTP/2 без потоков — раньше.
+        // По одному на сеть: уступает молчащее, ждущее запроса — раньше.
         let mut seats = vec![seat(1, v4(1), 0), seat(2, v4(2), 20), seat(3, v4(3), 31), seat(4, v4(4), 40)];
         assert_eq!(victim(&seats, v4(9), now), Some(4));
-        seats[1].quiet_h2 = true;
+        seats[1].idle = Some(now - Duration::from_secs(1));
         assert_eq!(victim(&seats, v4(9), now), Some(2));
-        seats[1].active = now - Duration::from_secs(4);
-        seats[2].active = now;
-        seats[3].active = now;
+        // PING и редкие запросы места не держат: важно, кто ждёт дольше.
+        seats[1].active = now;
+        seats[0].idle = Some(now - Duration::from_secs(2));
+        assert_eq!(victim(&seats, v4(9), now), Some(1));
+        // Только что ответившие и занятые запросом не уступают.
+        for s in &mut seats {
+            s.active = now;
+            s.idle = s.idle.map(|_| now - Duration::from_millis(100));
+        }
         assert_eq!(victim(&seats, v4(9), now), None);
         assert_eq!(oldest_handshake(&seats), None);
+    }
+
+    #[test]
+    fn single_connections_of_many_addresses_do_not_close_the_door() {
+        // 160 адресов по соединению, запрос раз в 10 с.
+        let now = Instant::now() + Duration::from_secs(100);
+        let seats: Vec<Seat> = (0..160)
+            .map(|n| {
+                let last = now - Duration::from_millis(60 * n as u64);
+                Seat {
+                    id: n,
+                    ip: v4(n),
+                    handshaking: false,
+                    idle: Some(last),
+                    active: last,
+                }
+            })
+            .collect();
+        assert_eq!(victim(&seats, v4(999), now), Some(159));
+    }
+
+    #[test]
+    fn a_connection_waits_only_between_requests() {
+        let now = Instant::now();
+        let mut t = Turn::opened(now);
+        assert_eq!(t.idle(), Some(now));
+        t.asked();
+        assert_eq!(t.idle(), None);
+        let later = now + Duration::from_secs(1);
+        t.answered(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\ntext/event-stream", later);
+        assert_eq!(t.idle(), Some(later));
+        t.asked();
+        t.answered(b"HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream\r\n\r\n", later);
+        t.answered(b"data: 1\n\n", later);
+        assert_eq!(t.idle(), None);
+        let mut ws = Turn::opened(now);
+        ws.asked();
+        ws.answered(b"HTTP/1.1 101 Switching Protocols\r\n\r\n", later);
+        ws.asked();
+        ws.answered(b"\x81\x02hi", later);
+        assert_eq!(ws.idle(), None);
     }
 }
