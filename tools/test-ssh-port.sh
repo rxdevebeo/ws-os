@@ -84,9 +84,9 @@ out=$(WSOS_SSH_PORT=$p22 WSOS_SSH_PORT_NEW=$p2222 deploy "$work/new.toml" --no-r
 n=$(boots)
 console "$p22" reboot >/dev/null || true
 until_ok $((240 * slow)) booted "$n" || fail "нет загрузки на пробу"
-grep -aq 'ssh: listening on port 2222' "$log" || fail "проба не на 2222"
+log_has 'ssh: listening on port 2222' || fail "проба не на 2222"
 until_ok $((240 * slow)) booted $((n + 1)) || fail "проба без входа не отменена: $(tail -3 "$log")"
-grep -aq 'nobody has logged in on the new SSH port 2222' "$log" || fail "нет причины отмены"
+log_has 'nobody has logged in on the new SSH port 2222' || fail "нет причины отмены"
 until_ok $((120 * slow)) console "$p22" uptime || fail "порт 22 не вернулся"
 echo "ok   никто не вошёл на новый порт: проба отменена, снова 22"
 

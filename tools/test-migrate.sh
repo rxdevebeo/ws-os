@@ -251,7 +251,7 @@ grep -q "'v8'" <<<"$res" || fail "ломающая без флага: v8 не о
 read -r good bad < <(python3 -I -c 'import ast,re,sys
 c=ast.literal_eval(re.search(r"short (\{.*?\})", sys.argv[1])[1]); print(c.get(200,0), sum(c.values())-c.get(200,0))' "$res")
 ((bad < good)) || fail "ломающая без флага: ошибок $bad, ответов $good: $res"
-grep -aq "the migration breaks the running release, requests wait" "$log" || fail "ломающая без флага: нет строки в логе"
+log_has "the migration breaks the running release, requests wait" || fail "ломающая без флага: нет строки в логе"
 snap=$(grep -o '^migrate-[0-9a-f]*' <<<"$(snapshots)")
 out=$(console release rollback --data "$snap" </dev/null) || fail "ломающая без флага, rollback --data: $out"
 [[ $(get /schema) == 1 && $(get /) == v2 ]] || fail "ломающая без флага, после отката: $(get /schema || true) $(get / || true)"
@@ -297,7 +297,7 @@ res=$(grep '^RESULT' <<<"$out")
 grep -Eq "short \{200: [0-9]+\}" <<<"$res" || fail "rollback --data: не все ответы 200: $res"
 [[ $(get /schema) == 1 && $(get /) == v2 ]] || fail "после отката: схема $(get /schema || true), ответ $(get / || true)"
 grep -q "^migrate-" <<<"$(snapshots)" && fail "снимок миграции остался после возврата к нему"
-grep -aq "audit: .*release rollback --data $snap" "$log" || fail "нет записи журнала об откате с данными"
+log_has "audit: .*release rollback --data $snap" || fail "нет записи журнала об откате с данными"
 echo "ok   release rollback: без --data — отказ; с --data — код и данные назад: ${res#RESULT }"
 
 # --- Совместимая, задание падает: том сам не возвращается, подсказка.
@@ -334,7 +334,7 @@ wait_log "trial release held, not reverted: " 60 || fail "проба с 5xx не
 [[ $(curl --silent --max-time 10 "$app_url/") == bad6 ]] || fail "удержание: отвечает не bad6, выпуск откатан"
 grep -q "trial" <<<"$(console release </dev/null)" || fail "удержанный выпуск не на пробе: $(console release </dev/null)"
 grep -q "^boot_trial_held 1" <<<"$(console metrics </dev/null)" || fail "boot_trial_held не 1"
-grep -aq "audit: .*trial held: " "$log" || fail "нет записи журнала об удержании"
+log_has "audit: .*trial held: " || fail "нет записи журнала об удержании"
 # Решает владелец: код и данные назад.
 out=$(console release rollback --data </dev/null) || fail "rollback --data: $out"
 snap=$(grep -o 'confirm: release rollback --data migrate-[0-9a-f]*' <<<"$out" | awk '{print $NF}')
@@ -352,12 +352,12 @@ out=$(MANIFEST_V=$work/mx.toml deploy v7 7 ok --no-reboot) || fail "v7: $out"
 reboot_wait || fail "v7 не поднялся"
 [[ $(get /) == v7 && $(get /schema) == 7 ]] || fail "v7: $(get / || true) $(get /schema || true)"
 boot || fail "v7, вторая пробная загрузка: не поднялся"
-grep -aq "trial boot 2 of 2" "$log" || fail "нет второй пробной загрузки: $(grep -a 'release:' "$log" | tail -2)"
+log_has "trial boot 2 of 2" || fail "нет второй пробной загрузки: $(grep -a 'release:' "$log" | tail -2)"
 [[ $(get /) == v7 ]] || fail "вторая пробная загрузка: $(get / || true)"
 boot || fail "после брошенной пробы прежний выпуск не поднялся: $(grep -a 'ERROR\|migrate:' "$log" | tail -3)"
-grep -aq "was not confirmed in 2 boots: back to slot" "$log" || fail "загрузчик выпусков не вернулся к прежнему слоту"
-grep -aq "migrate: WARNING: returning /data to snapshot migrate-" "$log" || fail "том не возвращён к снимку брошенной пробы"
-grep -aq "audit: .*data returned to snapshot migrate-.*does not run any more" "$log" || fail "нет записи журнала о возврате тома"
+log_has "was not confirmed in 2 boots: back to slot" || fail "загрузчик выпусков не вернулся к прежнему слоту"
+log_has "migrate: WARNING: returning /data to snapshot migrate-" || fail "том не возвращён к снимку брошенной пробы"
+log_has "audit: .*data returned to snapshot migrate-.*does not run any more" || fail "нет записи журнала о возврате тома"
 [[ $(get /) == v2 && $(get /schema) == 1 ]] || fail "после брошенной пробы: $(get / || true) $(get /schema || true)"
 echo "ok   проба с монопольной миграцией не подтверждена за 2 загрузки: прежний слот, том — к снимку"
 

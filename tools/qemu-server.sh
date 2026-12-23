@@ -68,6 +68,17 @@ log_settled() {
     fail "лог растёт без остановки"
 }
 
+# log_has ОБРАЗЕЦ [СЕКУНД] — ждёт строку о том, что уже произошло: она приходит
+# позже ответа программы или команды.
+log_has() {
+    local i
+    for ((i = 0; i < ${2:-20}; i++)); do
+        grep -aq -- "$1" "$log" && return 0
+        sleep 1
+    done
+    return 1
+}
+
 # metric <имя> — значение счётчика из /metrics
 metric() {
     curl --silent --fail --max-time 5 "$url/metrics" | awk -v name="$1" '$1 == name { print $2 }'

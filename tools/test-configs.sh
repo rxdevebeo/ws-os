@@ -101,14 +101,15 @@ trap cleanup EXIT
 answers "release 1" 120
 out=$(console config) || fail "config: $out"
 [[ $(grep -c " release .* /app/" <<<"$out") == 3 ]] || fail "config: $out"
-grep -aq 'web: config "release 1", write: Permission denied' "$log" || fail "файл выпуска открыт на запись"
+log_has 'web: config "release 1", write: Permission denied' || fail "файл выпуска открыт на запись"
 
 out=$(set_config web /app/web.conf "edited 1") || fail "config set: $out"
 [[ $out == *"config_check: ok"*"web restarted with it"* ]] || fail "config set: $out"
 answers "edited 1"
 [[ $(console config get web /app/web.conf) == "edited 1" ]] || fail "config get"
 console config get web /app/web.conf --release | cmp - "$work/v1/web.conf" || fail "config get --release"
-grep -aq 'web: config "edited 1", write: Permission denied' "$log" || fail "правка открыта программе на запись"
+log_has 'web: config "edited 1", write: Permission denied' || fail "правка открыта программе на запись"
+log_settled
 grep -aq "setting-1 = 0" "$log" && fail "вывод проверки попал в журнал"
 grep -a "config set\|set web" "$log" | grep -q "edited 1" && fail "текст конфига в журнале"
 console status | grep -q "config web /app/web.conf: edited" || fail "status не говорит о правке"
@@ -230,6 +231,7 @@ truncate -s 200M "$work/releases.img"
 start_server configs
 trap cleanup EXIT
 answers "release 1" 120
+log_settled
 [[ $(grep -ac "web /app/web.conf: the edit from the console is dropped" "$log") == 1 ]] || fail "сброс записан не один раз"
 [[ $(console config get db /app/db.conf) == "db 1" ]] || fail "rules_reset не отбросил правку"
 grep -aq "web /app/web.conf: the edit from the console is dropped" "$log" || fail "нет строки о сброшенной правке"

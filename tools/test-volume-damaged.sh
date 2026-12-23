@@ -112,7 +112,7 @@ stop
 
 # Другой vault/key: подпись .wsos/keys не сходится.
 boot other "$ready" "$work/other.img"
-grep -aq "WARNING: .wsos/keys is ignored: its signature does not match" "$log" || fail "нет строки о подписи: $(grep -a 'volume:' "$log" | head -5)"
+marker "WARNING: .wsos/keys is ignored: its signature does not match"
 console second version </dev/null >/dev/null 2>&1 && fail "ключ из файла с чужой подписью действует"
 console client status </dev/null | grep -q "volume-files-refused\|without a valid signature" || fail "status молчит о непринятом файле"
 stop
@@ -121,7 +121,7 @@ echo "ok   служебный файл с чужой подписью не пр�
 spoil "$bad" || fail "порча bad.txt"
 spoil "$target" || fail "порча ссылки"
 boot damaged "$ready"
-grep -aq "ERROR: file .*bad.txt: .*answers EIO" "$log" || fail "нет строки об испорченном файле: $(grep -a 'volume:' "$log" | head -5)"
+marker "ERROR: file .*bad.txt: .*answers EIO"
 [[ $(get "/read?name=good.txt") == good-v2 ]] || fail "good.txt не читается"
 out=$(get "/read?name=bad.txt")
 [[ $out == *EIO* ]] || fail "bad.txt вместо EIO: $out"
@@ -137,7 +137,7 @@ list=$(console client volume ls .apps/app base </dev/null) || fail "снимок
 grep -q "good.txt" <<<"$list" || fail "volume ls снимка: $list"
 echo "ok   испорченный файл отвечает EIO, остальной том работает, выгрузка полная без него"
 out=$(console client volume restore base </dev/null) || fail "volume restore: $out"
-grep -aq "WARNING: .*bad.txt is damaged on the disk, in the snapshot too" "$log" || fail "нет строки о пропущенном файле: $out"
+marker "WARNING: .*bad.txt is damaged on the disk, in the snapshot too"
 stop
 
 boot restored "$ready"
@@ -166,7 +166,7 @@ for block in (0, 1, 16384, 16385):
     disk.write(bytes([byte[0] ^ 1]))
 EOF
 boot lost "recovery mode" "$work/wsos.img" "$blank"
-grep -aq "ERROR: .*blank, but not formatted" "$log" || fail "нет отказа размечать пустой диск: $(grep -a 'volume:' "$log" | head -5)"
+marker "ERROR: .*blank, but not formatted"
 grep -aq "blank disk formatted" "$log" && fail "пустой диск размечен"
 stop
 python3 -I - "$blank" <<'EOF' || fail "на пустой диск что-то записано"

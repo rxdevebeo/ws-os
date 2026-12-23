@@ -42,11 +42,11 @@ print(" ".join(data.decode().split()))
 EOF
     ) || fail "$1: соединение не закрыто за 30 с"
     [[ $got == "$2" ]] || fail "$1: процесс получил «$got» вместо «$2»"
-    sleep 1
-    grep -aq "$3" "$log" || fail "$1: в логе нет «$3»"
+    log_has "$3" || fail "$1: в логе нет «$3»"
 }
 attack c "" "broke the protocol: console before login"
 attack l "signed no" "broke the protocol: console before login"
+log_settled
 [[ $(grep -ac "broke the protocol: console before login" "$log") == 2 ]] || fail "l: консоль после отказа во входе"
 attack s "signed" "broke the protocol: second host signature before login"
 attack q "no no no no" "too many authentication failures"

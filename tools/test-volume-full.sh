@@ -26,7 +26,17 @@ wait_log() {
 start_server "volume-full"
 wait_log "app\[[0-9]*\]: volume app listening" 180 || fail "приложение не запустилось: $(grep -a 'app\|volume' "$log" | tail -4)"
 
-get "/fill?name=big1&mb=120" 180 >/dev/null || fail "запись big1"
+used0=$(metric vol_used_blocks)
+# На медленной машине запись дольше срока ответа шлюза — 504, а программа пишет
+# дальше. Мера успеха — зафиксированные блоки, как в test-volume.sh.
+code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 180 "$app/fill?name=big1&mb=120" || true)
+[[ $code == 200 || $code == 504 ]] || fail "запись big1: HTTP $code"
+for ((i = 0; i < 180; i++)); do
+    used=$(metric vol_used_blocks)
+    [[ -n $used ]] && ((used >= used0 + 118 * 256)) && break
+    sleep 1
+done
+((i < 180)) || fail "big1 не зафиксирован: vol_used_blocks $used, было $used0"
 full0=$(metric vol_full)
 get "/fill?name=big2&mb=260" 180 >/dev/null 2>&1 || true
 full1=

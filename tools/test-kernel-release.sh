@@ -228,7 +228,7 @@ out=$(console reboot </dev/null) || fail "reboot: $out"
 retry 60 gone || fail "после reboot QEMU не остановился"
 for boots in 1 2; do
     WSOS_EXPECT_PANIC=1 WSOS_READY_LOG="crash report saved on the data volume" boot
-    grep -aq "early-panic-test: deliberate kernel panic" "$log" || fail "ядро не упало: $(shown)"
+    log_has "early-panic-test: deliberate kernel panic" || fail "ядро не упало: $(shown)"
 done
 boot
 wait_log "was not confirmed in 2 boots: back to" 60 || fail "нет отката: $(shown)"

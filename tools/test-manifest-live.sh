@@ -281,7 +281,7 @@ new_manifest "после подмены"
 [[ $(get /kv) == "$kv" ]] || fail "неизменённая база перезапущена"
 wait_log "swap: kv: not changed, keeps running" 30 || fail "нет строки о базе"
 [[ $(console ps </dev/null | grep -c 'web\.[012]') == 3 ]] || fail "не три экземпляра: $(console ps </dev/null)"
-grep -a "audit: " "$log" | grep -aq "live with another manifest: .*program api" || fail "в журнале нет расширения прав"
+log_has "audit: .*live with another manifest: .*program api" || fail "в журнале нет расширения прав"
 out=$(console release manifest </dev/null)
 grep -q "GREETING=two" <<<"$out" || fail "release manifest: $out"
 echo "ok   новый манифест под нагрузкой: $(grep '^RESULT' <<<"$(under_load true)")"
