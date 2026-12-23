@@ -50,8 +50,10 @@ for c in $crates; do
     if [[ $c == smoltcp && ${RUN_NETSIM:-0} != 0 ]]; then
         net_args=()
         [[ $RUN_NETSIM == full ]] || net_args=(wsos_net_smoke --exact)
+        # С возможностями ядра: без CUBIC и сегментации модель
+        # описывала бы не тот TCP, который работает на сервере.
         if ! cargo test -q --release --manifest-path "$work/src/$c/Cargo.toml" \
-            --target-dir "$work/target" --features _netsim --test netsim -- "${net_args[@]}"; then
+            --target-dir "$work/target" "${features[@]}" --features _netsim --test netsim -- "${net_args[@]}"; then
             echo "FAIL: vendor/$c netsim"
             fail=1
         fi

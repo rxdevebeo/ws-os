@@ -403,6 +403,22 @@ impl RttEstimator {
         }
     }
 
+    /// WSOS: the peer has the segment being measured, though something below
+    /// it is missing (`has` tells by the end of a segment). It went out once,
+    /// or the measurement would be off, so the time is no less than the round
+    /// trip (Karn's algorithm holds). Without this only a cumulative ACK
+    /// counted, and on a path that loses every fifth packet each of them came
+    /// after a retransmission: the timeout stayed at the minute it had backed
+    /// off to, with a round trip of 100 ms. `true` — there is a sample.
+    fn on_sack(&mut self, timestamp: Instant, has: impl Fn(TcpSeqNumber) -> bool) -> bool {
+        let Some((sent_timestamp, _)) = self.timestamp.filter(|&(_, seq)| has(seq)) else {
+            return false;
+        };
+        self.sample((timestamp - sent_timestamp).total_millis() as u32);
+        self.timestamp = None;
+        true
+    }
+
     fn on_rto(&mut self) {
         // RFC 6298 (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
         // maximum value discussed in (2.5) above may be used to provide
@@ -2488,7 +2504,7 @@ impl<'a> Socket<'a> {
     }
 
     /// WSOS: takes the reports of the peer in an ACK.
-    fn take_sack(&mut self, repr: &TcpRepr, ack: TcpSeqNumber) {
+    fn take_sack(&mut self, now: Instant, repr: &TcpRepr, ack: TcpSeqNumber) {
         if !self.remote_has_sack {
             return;
         }
@@ -2498,6 +2514,15 @@ impl<'a> Socket<'a> {
         for &(start, end) in repr.sack_ranges.iter().flatten() {
             let (start, end) = (TcpSeqNumber(start as i32), TcpSeqNumber(end as i32));
             self.sack.insert(start, end, ack, next);
+        }
+        if self.rtte.on_sack(now, |end| self.sack.has_end(end)) {
+            // The timer may still run for the timeout before the sample.
+            let rto = self.rtte.retransmission_timeout();
+            if let Timer::Retransmit { expires_at } = self.timer
+                && now + rto < expires_at
+            {
+                self.timer.set_for_retransmit(now, rto);
+            }
         }
         if let Some(mut r) = self.reduction {
             let acked = ack - self.local_seq_no;
@@ -3376,7 +3401,7 @@ impl<'a> Socket<'a> {
                         && ack_number < self.remote_last_seq
                         && !is_window_update =>
                 {
-                    self.take_sack(repr, ack_number);
+                    self.take_sack(cx.now(), repr, ack_number);
 
                     // Increment duplicate ACK count
                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
@@ -3427,7 +3452,7 @@ impl<'a> Socket<'a> {
                     }
                     self.local_rx_last_ack = Some(ack_number);
                     if ack_number >= self.local_seq_no {
-                        self.take_sack(repr, ack_number);
+                        self.take_sack(cx.now(), repr, ack_number);
                     }
 
                     // Notify of fresh ACK
@@ -9773,6 +9798,41 @@ mod test {
         recv!(s, time 9000, Ok(sack_data(0, b"aaa")));
         assert!(s.sack.is_clear());
         recv!(s, time 9001, Ok(sack_data(3, b"bbb")));
+    }
+
+    /// The round trip is measured by a SACK too: with a hole below, no other
+    /// ACK would tell it before a retransmission, and the timeout would stay
+    /// backed off, the running one included.
+    #[test]
+    fn test_sack_gives_round_trip() {
+        let mut s = sack_socket();
+        send!(s, time 1100, sack_ack(3, &[]));
+        let backed_off = |s: &mut TestSocket| {
+            s.rtte.rto = RTTE_MAX_RTO;
+            s.probe_used = true;
+            s.probe_armed = false;
+            s.timer
+                .set_for_retransmit(Instant::from_millis(1101), Duration::from_millis(RTTE_MAX_RTO as _));
+        };
+        s.send_slice(b"iii").unwrap();
+        recv!(s, time 1101, Ok(sack_data(24, b"iii")));
+        backed_off(&mut s);
+        // Another segment is reported: it is not the one measured.
+        send!(s, time 1150, sack_ack(3, &[(6, 9)]));
+        assert_eq!(s.rtte.rto, RTTE_MAX_RTO);
+        send!(s, time 1201, sack_ack(3, &[(24, 27), (6, 9)]));
+        assert!(s.rtte.rto < 1000, "{}", s.rtte.rto);
+        let Timer::Retransmit { expires_at } = s.timer else {
+            panic!("{:?}", s.timer);
+        };
+        assert_eq!(expires_at, Instant::from_millis(1201 + s.rtte.rto as i64));
+
+        // After a retransmission it is not known which copy arrived.
+        backed_off(&mut s);
+        s.rtte.timestamp = Some((Instant::from_millis(1101), LOCAL_SEQ + 1 + 27));
+        s.rtte.on_retransmit();
+        send!(s, time 1202, sack_ack(3, &[(24, 27), (6, 12)]));
+        assert_eq!(s.rtte.rto, RTTE_MAX_RTO);
     }
 
     /// Eight segments of three bytes in flight to a peer with SACK.

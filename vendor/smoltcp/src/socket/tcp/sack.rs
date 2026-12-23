@@ -91,6 +91,11 @@ impl Scoreboard {
         self.ranges[from] = (start, end);
     }
 
+    /// The peer has the segment that ends at `end`.
+    pub(super) fn has_end(&self, end: TcpSeqNumber) -> bool {
+        self.ranges().iter().any(|r| r.0 < end && end <= r.1)
+    }
+
     /// Bytes received out of order.
     pub(super) fn received(&self) -> usize {
         self.ranges().iter().map(|r| r.1 - r.0).sum()

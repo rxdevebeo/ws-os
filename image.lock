@@ -1,11 +1,11 @@
 # Фиксация состава образа WS-OS (tools/lock.sh). Изменение — отдельный коммит:
 # новые версии и суммы, трасса вызовов, тесты; проверка — tools/audit.sh.
 toolchain nightly-2026-11-20
-cargo-lock d6166c6bf6279ddf0a584fe666101d292a3ca017da3b8440f260ea3c0cefff90 packages 182
+cargo-lock ccb847603a7065e67780ad163f24913c8bc7f7e263ec4878928f6e00ccda5d7f packages 179
 cargo-lock-tls-rs a9fc98940b62036a07526208acf000ba121414db76c67ff822c233239d7bf903 packages 36
 vendor bootloader 0.11.17 eae1fbe97d4b3be883cbccbe1694b5e11004da3fd64fb69d1f10c769dc4df3d7
 vendor picoserve 0.21.0 c3e87be9a8b65365c01785d3044c5326babb1e032ed4894f6f8529faea4558f7
-vendor smoltcp 0.14.0 5bb73b165720640ad65123d488628b01506a9f53a0ec887e93e2152d448cd0d3
+vendor smoltcp 0.14.0 b1c7bfb9a0d2d6f7b5358338f4abe4e0a00f79630ec425648b4ef06482da43df
 vendor sunset-async 0.6.0 b134d6f19eaaffc2f5e110bf5cec35d9ba450537b0a6c409010cb4df21b18929
 vendor sunset 0.6.0 224dc3124b086ed87af8e3cd6000823d60a504a25c5b5c11e8feaf5e72b601ee
 vendor virtio-drivers 0.13.0 f45b82e6422f4326bb8733f3b880d408a71b15402670b125827c0879e1fa0866
@@ -148,6 +148,7 @@ app /app/out-app.js 4e50e6640a7fd1dc8c874712058180acdbc8eb816a41b61599b82c6e2a72
 app /app/private-net.js 00c6227b807f7044b9b1e43c1d76b6f931c408d244861e4877a70d742cf10328
 app /app/quota-db.js 22efb5728c1d4d916a569483bf0ea7a2903b926a1d2b055f683f0d3f01c5f85b
 app /app/quota-hog.js 5deb4d25200fed81374367a068b2681879050c02c0b3c2168d32ee15c7c804d9
+app /app/quota-job.js a77ee5d54547efb86f95d76a2dce4245630f60a5484f73f235c0a269b335356d
 app /app/readonly.js f615f0698f3f8e5a35ff26f211bc9a144c56d0757fc676d29cbf867345c5075a
 app /app/refuse.js c1cb691c012c6d002e190c4cb74ff226a6c5ade56869adf321e08a1f44207d89
 app /app/schedule.js 5a2821f4d3249e8af0964181a2d7cbdfcf4327b84293ed1688f4cf7f6698b4f7
