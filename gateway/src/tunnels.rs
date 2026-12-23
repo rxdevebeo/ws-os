@@ -14,6 +14,15 @@
 
 use core::net::IpAddr;
 
+/// Туннелей к экземпляру программы, у которого кучи ядра на `conns`
+/// соединений: всего и с одного адреса. Туннель держит соединение, пока живёт,
+/// и без предела туннели — хоть с одного адреса — забирали бы всю кучу:
+/// программа отвечала бы 503 на каждый запрос. Четверть остаётся коротким.
+pub fn room(conns: usize) -> (usize, usize) {
+    let all = (conns * 3 / 4).max(1);
+    (all, all.div_ceil(2))
+}
+
 /// Живой туннель.
 #[derive(Debug, Clone, Copy)]
 pub struct Live {
@@ -68,6 +77,18 @@ mod tests {
     }
 
     const IDLE: u64 = 30_000_000;
+
+    #[test]
+    fn tunnels_leave_room_for_requests() {
+        // Куча 8 МиБ — 82 соединения.
+        assert_eq!(room(82), (61, 31));
+        assert_eq!(room(10), (7, 4));
+        assert_eq!(room(0), (1, 1));
+        for conns in 4..500 {
+            let (all, one) = room(conns);
+            assert!(all < conns && one <= all, "{conns}");
+        }
+    }
 
     #[test]
     fn quiet_tunnel_first() {

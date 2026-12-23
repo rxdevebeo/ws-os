@@ -23,6 +23,9 @@ pub const MAX_H2_UPS_PER_IP: usize = 256;
 /// одному с адреса, занимали бы всю таблицу, и новый клиент получал бы отказ.
 const IDLE_BETWEEN: Duration = Duration::from_millis(250);
 const IDLE_ANY: Duration = Duration::from_secs(30);
+/// Начатым запросам и потокам, когда не ждёт никто, — три четверти мест, самым
+/// давним; из остальной четверти уступает старший, но не раньше этого срока.
+const BUSY_SPARED: Duration = Duration::from_secs(3);
 
 fn v6_net(a: Ipv6Addr, prefix: u32) -> IpAddr {
     Ipv6Addr::from_bits(a.to_bits() >> (128 - prefix) << (128 - prefix)).into()
@@ -67,9 +70,14 @@ fn count(map: &mut HashMap<IpAddr, usize>, net: IpAddr, up: bool) {
 }
 
 impl Owners {
-    /// Нет места ещё одному соединению клиента `ip`.
-    pub fn full(&self, ip: IpAddr) -> bool {
-        let free = MAX_H2_UPS.saturating_sub(self.by_token.len());
+    pub fn len(&self) -> usize {
+        self.by_token.len()
+    }
+
+    /// Нет места ещё одному соединению клиента `ip`, если всего их можно
+    /// `most` ([`Sockets::streams`]).
+    pub fn full(&self, ip: IpAddr, most: usize) -> bool {
+        let free = most.saturating_sub(self.by_token.len());
         let held = |map: &HashMap<IpAddr, usize>, net| map.get(&net).copied().unwrap_or(0);
         held(&self.by_net, client_net(ip)) >= free.min(MAX_H2_UPS_PER_IP)
             || held(&self.by_wide, wide_net(ip)) >= free
@@ -97,8 +105,50 @@ impl Owners {
         self.queued
     }
 
+    /// Соединение с наибольшим числом потоков у сети, у которой их больше
+    /// всех, кроме `gone`.
+    pub fn heaviest(&self, gone: &[usize]) -> Option<usize> {
+        let mut nets: HashMap<IpAddr, usize> = HashMap::new();
+        let mut conns: HashMap<(IpAddr, usize), usize> = HashMap::new();
+        for &(conn, ip) in self.by_token.values().filter(|(conn, _)| !gone.contains(conn)) {
+            *nets.entry(wide_net(ip)).or_insert(0) += 1;
+            *conns.entry((wide_net(ip), conn)).or_insert(0) += 1;
+        }
+        let (&net, _) = nets.iter().max_by_key(|(_, n)| **n)?;
+        conns
+            .iter()
+            .filter(|((of, _), _)| *of == net)
+            .max_by_key(|(_, n)| **n)
+            .map(|((_, conn), _)| *conn)
+    }
+
     pub fn get(&self, token: usize) -> Option<usize> {
         self.by_token.get(&token).map(|&(conn, _)| conn)
+    }
+}
+
+/// Сокеты, на которые хватает кучи ядра у процесса (`TLS_SOCKETS`). Кончится
+/// она — ядро перестаёт сообщать о новых клиентах, и вытеснять было бы не для
+/// кого: места надо освобождать раньше.
+#[derive(Debug, Clone, Copy)]
+pub struct Sockets(pub usize);
+
+impl Sockets {
+    /// Соединение клиента и его соединение с входной точкой.
+    const PER_CONN: usize = 2;
+
+    /// Сколько потоков HTTP/2 можно при `conns` соединениях клиентов: четверть
+    /// сокетов — всегда новым соединениям.
+    pub fn streams(self, conns: usize) -> usize {
+        let taken = self.0 / 4 + conns * Self::PER_CONN;
+        self.0.saturating_sub(taken).min(MAX_H2_UPS)
+    }
+
+    /// Не хватит ещё одному клиенту. Запас — закрытым: их буферы ядро держит,
+    /// пока клиент не подтвердит конец.
+    pub fn tight(self, conns: usize, streams: usize) -> bool {
+        let spare = (self.0 / 8).min(16);
+        (conns + 1) * Self::PER_CONN + streams + spare > self.0
     }
 }
 
@@ -112,6 +162,8 @@ pub struct Seat {
     /// С какого времени ждёт запроса; `None` — запрос идёт. PING здесь не в
     /// счёт, в отличие от `active`.
     pub idle: Option<Instant>,
+    /// Когда начат запрос, который идёт.
+    pub busy: Instant,
     /// Когда по нему последний раз шли данные.
     pub active: Instant,
 }
@@ -121,6 +173,14 @@ pub struct Seat {
 /// сетей закрывали приём всем на срок рукопожатия (Т-2).
 pub fn oldest_handshake(seats: &[Seat]) -> Option<usize> {
     seats.iter().filter(|s| s.handshaking).map(|s| s.id).min()
+}
+
+/// Хватит ли кучи ядра ещё одному клиенту ([`Sockets::tight`]).
+#[derive(Debug, Clone, Copy)]
+pub enum Heap {
+    Enough,
+    /// Нет; соединение, потоки которого её заняли, если дело в них.
+    Short(Option<usize>),
 }
 
 /// Место новому клиенту `ip`: `None` — есть, `Some(None)` — отказ,
@@ -133,11 +193,14 @@ pub fn place(
     now: Instant,
     max_conns: u64,
     max_handshakes: u64,
+    heap: Heap,
 ) -> Option<Option<usize>> {
     if seats.iter().filter(|s| s.handshaking).count() as u64 >= max_handshakes {
         Some(oldest_handshake(seats))
-    } else if seats.len() as u64 >= max_conns {
-        Some(victim(seats, ip, now))
+    } else if let Heap::Short(Some(streams)) = heap {
+        Some(Some(streams))
+    } else if matches!(heap, Heap::Short(_)) || seats.len() as u64 >= max_conns {
+        Some(victim(seats, ip, now).or_else(|| oldest_handshake(seats)))
     } else {
         None
     }
@@ -146,8 +209,10 @@ pub fn place(
 /// Кому уступить место нового клиента `ip` в полной таблице: старому
 /// соединению (рукопожатие — раньше остальных) сети, которая держит больше
 /// всех и больше нового клиента больше чем на одно; если таких нет — тому,
-/// кто дольше всех ждёт следующего запроса, а без них — дольше всех
-/// молчащему посреди запроса.
+/// кто дольше всех ждёт следующего запроса, без них — дольше всех молчащему
+/// посреди запроса, а если заняты все — старшему из тех, чей запрос начат
+/// позже, чем у трёх четвертей: медленные запросы и потоки с многих адресов
+/// не занимают последнюю четверть, и короткие запросы проходят.
 pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant) -> Option<usize> {
     let mut held: HashMap<IpAddr, usize> = HashMap::new();
     for s in seats {
@@ -167,6 +232,11 @@ pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant) -> Option<usize> {
         .filter_map(|s| s.idle.filter(|&t| long(t, IDLE_BETWEEN)).map(|t| (t, s.id)))
         .min()
         .or_else(|| open().filter(|s| long(s.active, IDLE_ANY)).map(|s| (s.active, s.id)).min())
+        .or_else(|| {
+            let mut busy: Vec<_> = open().filter(|s| s.idle.is_none()).map(|s| (s.busy, s.id)).collect();
+            busy.sort_unstable();
+            busy.get(seats.len() * 3 / 4).copied().filter(|&(t, _)| long(t, BUSY_SPARED))
+        })
         .map(|(_, id)| id)
 }
 
@@ -175,9 +245,10 @@ pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant) -> Option<usize> {
 /// а с последним байтом ответа соединение снова ждёт. Пауза посреди обычного
 /// ответа выглядит так же, поэтому ответы, где она — норма (WebSocket, поток
 /// событий), узнаются по заголовку и ждущими не считаются.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Turn {
     since: Option<Instant>,
+    begun: Instant,
     /// Начало ответа уже видели.
     replied: bool,
     stream: bool,
@@ -188,13 +259,17 @@ impl Turn {
     pub fn opened(now: Instant) -> Self {
         Self {
             since: Some(now),
-            ..Self::default()
+            begun: now,
+            replied: false,
+            stream: false,
         }
     }
 
     /// Клиент прислал байты запроса.
-    pub fn asked(&mut self) {
-        self.since = None;
+    pub fn asked(&mut self, now: Instant) {
+        if self.since.take().is_some() && !self.stream {
+            self.begun = now;
+        }
         self.replied = false;
     }
 
@@ -209,6 +284,11 @@ impl Turn {
 
     pub fn idle(&self) -> Option<Instant> {
         self.since.filter(|_| !self.stream)
+    }
+
+    /// Когда начат последний запрос.
+    pub fn begun(&self) -> Instant {
+        self.begun
     }
 }
 
@@ -238,7 +318,7 @@ mod tests {
         loop {
             let before = *token;
             for &ip in ips {
-                if !o.full(ip) {
+                if !o.full(ip, MAX_H2_UPS) {
                     o.insert(*token, 1, ip);
                     *token += 1;
                 }
@@ -258,14 +338,14 @@ mod tests {
             assert!(token <= MAX_H2_UPS_PER_IP * nets);
             let left = MAX_H2_UPS - token;
             assert!(left >= MAX_H2_UPS / (nets + 1), "{nets} сетей: осталось {left}");
-            assert!(!o.full(v4(1000)));
+            assert!(!o.full(v4(1000), MAX_H2_UPS));
         }
         // 256 сетей /64 одной /56 — один клиент.
         let (mut o, mut token) = (Owners::default(), 0);
         let ips: Vec<IpAddr> = (0..256).map(|n| v6(1, n)).collect();
         grab(&mut o, &mut token, &ips);
         assert!((MAX_H2_UPS / 2..=MAX_H2_UPS / 2 + 1).contains(&token));
-        assert!(!o.full(v6(2, 0)) && o.full(v6(1, 300)));
+        assert!(!o.full(v6(2, 0), MAX_H2_UPS) && o.full(v6(1, 300), MAX_H2_UPS));
     }
 
     #[test]
@@ -290,15 +370,21 @@ mod tests {
             ip: v4(id),
             handshaking,
             idle: None,
+            busy: now,
             active: now - Duration::from_secs(50),
         };
         // 6 мест, 2 рукопожатия — оба предела исчерпаны: уступает рукопожатие.
         let mut seats: Vec<Seat> = (0..6).map(|n| seat(n, n >= 4)).collect();
-        assert_eq!(place(&seats, v4(99), now, 6, 2), Some(Some(4)));
-        assert_eq!(place(&seats, v4(99), now, 7, 3), None);
+        assert_eq!(place(&seats, v4(99), now, 6, 2, Heap::Enough), Some(Some(4)));
+        assert_eq!(place(&seats, v4(99), now, 7, 3, Heap::Enough), None);
         // Рукопожатий меньше предела — уступает молчащее соединение.
         seats[5].handshaking = false;
-        assert_eq!(place(&seats, v4(99), now, 6, 2), Some(Some(0)));
+        assert_eq!(place(&seats, v4(99), now, 6, 2, Heap::Enough), Some(Some(0)));
+        // Мест хватает, а кучи нет: уступает занявший её потоками, без таких —
+        // молчащее соединение; рукопожатие сверх бюджета — раньше.
+        assert_eq!(place(&seats, v4(99), now, 9, 2, Heap::Short(Some(3))), Some(Some(3)));
+        assert_eq!(place(&seats, v4(99), now, 9, 2, Heap::Short(None)), Some(Some(0)));
+        assert_eq!(place(&seats, v4(99), now, 9, 1, Heap::Short(Some(3))), Some(Some(4)));
     }
 
     #[test]
@@ -309,6 +395,7 @@ mod tests {
             ip,
             handshaking: false,
             idle: None,
+            busy: now,
             active: now - Duration::from_secs(silent),
         };
         // Сеть с тремя соединениями уступает давнее, но рукопожатие — раньше.
@@ -352,6 +439,7 @@ mod tests {
                     ip: v4(n),
                     handshaking: false,
                     idle: Some(last),
+                    busy: last,
                     active: last,
                 }
             })
@@ -364,20 +452,78 @@ mod tests {
         let now = Instant::now();
         let mut t = Turn::opened(now);
         assert_eq!(t.idle(), Some(now));
-        t.asked();
+        t.asked(now);
         assert_eq!(t.idle(), None);
         let later = now + Duration::from_secs(1);
         t.answered(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\ntext/event-stream", later);
         assert_eq!(t.idle(), Some(later));
-        t.asked();
+        t.asked(now);
         t.answered(b"HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream\r\n\r\n", later);
         t.answered(b"data: 1\n\n", later);
         assert_eq!(t.idle(), None);
         let mut ws = Turn::opened(now);
-        ws.asked();
+        ws.asked(now);
         ws.answered(b"HTTP/1.1 101 Switching Protocols\r\n\r\n", later);
-        ws.asked();
+        ws.asked(now);
         ws.answered(b"\x81\x02hi", later);
         assert_eq!(ws.idle(), None);
+    }
+
+    #[test]
+    fn busy_connections_leave_a_quarter_for_new_clients() {
+        // 160 адресов, у каждого идёт запрос: 120 давних мест не уступают, из
+        // остальных — старший, и только если запрос идёт не первую секунду.
+        let now = Instant::now() + Duration::from_secs(1000);
+        let seats = |step: u64| -> Vec<Seat> {
+            (0..160)
+                .map(|n| Seat {
+                    id: n,
+                    ip: v4(n),
+                    handshaking: false,
+                    idle: None,
+                    busy: now - Duration::from_millis(step * (160 - n as u64)),
+                    active: now,
+                })
+                .collect()
+        };
+        assert_eq!(victim(&seats(1000), v4(999), now), Some(120));
+        assert_eq!(victim(&seats(10), v4(999), now), None);
+    }
+
+    #[test]
+    fn streams_and_connections_fit_the_kernel_heap() {
+        // Куча 8 МиБ — 50 сокетов, 48 МиБ — 445.
+        for all in [50, 445] {
+            let s = Sockets(all);
+            let (mut o, mut token) = (Owners::default(), 0);
+            let ips: Vec<IpAddr> = (0..20).map(v4).collect();
+            loop {
+                let before = token;
+                for (i, &ip) in ips.iter().enumerate() {
+                    if !o.full(ip, s.streams(ips.len().min(all / 8))) {
+                        o.insert(token, i, ip);
+                        token += 1;
+                    }
+                }
+                if token == before {
+                    break;
+                }
+            }
+            assert!(!s.tight(ips.len().min(all / 8), o.len()), "{all}");
+        }
+        assert!(Sockets(50).tight(22, 0) && !Sockets(50).tight(20, 0));
+        assert_eq!(Sockets(usize::MAX / 8).streams(160), MAX_H2_UPS);
+        assert_eq!(Sockets(50).streams(30), 0);
+    }
+
+    #[test]
+    fn the_heaviest_network_gives_up_its_busiest_connection() {
+        let mut o = Owners::default();
+        for (token, conn, ip) in [(1, 1, 1), (2, 1, 1), (3, 2, 2), (4, 3, 2), (5, 3, 2)] {
+            o.insert(token, conn, v4(ip));
+        }
+        assert_eq!(o.heaviest(&[]), Some(3));
+        assert_eq!(o.heaviest(&[3]), Some(1));
+        assert_eq!(o.heaviest(&[1, 2, 3]), None);
     }
 }

@@ -95,6 +95,11 @@ const UDP_BURST: u32 = 64;
 const UDP_SOCKET_BYTES: u64 = 2 * UDP_BUFFER as u64 + 4096;
 /// Сколько ждать подтверждения FIN и FIN другой стороны после close.
 const CLOSE_TIMEOUT_US: u64 = 10_000_000;
+/// То же, когда у процесса кончается куча: другая сторона уже всё забрала, а
+/// её молчание держало бы буферы, которых ждут новые клиенты.
+const CLOSE_TIMEOUT_TIGHT_US: u64 = 1_000_000;
+/// Меньше стольких соединений в остатке кучи — она кончается.
+const TIGHT_CONNS: usize = 16;
 /// Сколько блокирующий connect ждёт установления соединения.
 pub const CONNECT_TIMEOUT_US: u64 = 75_000_000;
 /// Первый порт, назначаемый bind с портом 0 и исходящим соединениям.
@@ -834,7 +839,7 @@ impl Socket {
         // нужен только соединениям процессов этой машины — их мало.
         let tls = matches!(mode, crate::apps::ListenMode::Tls);
         let most = if tls {
-            ((budget.limit() / 4 / CONN_HEAP) as usize).clamp(MAX_BACKLOG, config::TLS_BACKLOG)
+            terminator_backlog(budget.limit())
         } else {
             MAX_BACKLOG
         };
@@ -2167,6 +2172,17 @@ fn boxed_result(r: Result<usize, Refused>) -> Result<usize, i64> {
 /// свободно.
 type Held = (Option<netbudget::Conn>, Option<Charge>);
 
+/// Сокетов в очереди порта у терминатора с кучей ядра `heap` байт.
+fn terminator_backlog(heap: u64) -> usize {
+    ((heap / 4 / CONN_HEAP) as usize).clamp(MAX_BACKLOG, config::TLS_BACKLOG)
+}
+
+/// На сколько соединений ему хватает этой кучи сверх очереди порта
+/// (`TLS_SOCKETS`).
+pub fn terminator_sockets(heap: u64) -> u64 {
+    ((heap - super::budget::spare(heap)) / CONN_HEAP).saturating_sub(terminator_backlog(heap) as u64)
+}
+
 /// Закрытие сбросом (SO_LINGER 0): RST сразу.
 async fn close_reset(handle: SocketHandle, _held: Held) {
     tcp::with_socket(handle, |s| s.abort());
@@ -2181,10 +2197,16 @@ async fn close_reset(handle: SocketHandle, _held: Held) {
 
 /// FIN, ожидание подтверждения ([`tcp::deliver`]) и FIN другой стороны; по
 /// тайм-ауту — сброс.
-async fn close_gracefully(handle: SocketHandle, _held: Held) {
+async fn close_gracefully(handle: SocketHandle, held: Held) {
     tcp::with_socket(handle, |s| s.close());
     let delivered = tcp::deliver(handle).await;
-    let deadline = time::uptime_us() + if delivered { CLOSE_TIMEOUT_US } else { 0 };
+    let tight = held.1.as_ref().is_some_and(|c| c.budget().conns_left(CONN_HEAP) < TIGHT_CONNS);
+    let wait = match (delivered, tight) {
+        (false, _) => 0,
+        (true, true) => CLOSE_TIMEOUT_TIGHT_US,
+        (true, false) => CLOSE_TIMEOUT_US,
+    };
+    let deadline = time::uptime_us() + wait;
     let closed = poll_fn(|cx| {
         tcp::with_socket(handle, |s| {
             // Непрочитанные данные закрывают окно и мешают прислать FIN.
@@ -2213,6 +2235,7 @@ async fn close_gracefully(handle: SocketHandle, _held: Held) {
         n.sockets.get_mut::<stcp::Socket>(handle).release_buffers();
         n.sockets.remove(handle);
     });
+    drop(held);
 }
 
 /// sockaddr: порт и адрес. `::ffff:a.b.c.d` — это адрес IPv4: так его видит

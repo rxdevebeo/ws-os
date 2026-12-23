@@ -447,6 +447,8 @@ struct WebSocketSlot(u64);
 struct Tunnel {
     id: u64,
     ip: IpAddr,
+    /// Порт экземпляра программы.
+    port: u16,
     /// Доверенный шлюз: за адресом все клиенты.
     shared: bool,
     last_us: u64,
@@ -461,13 +463,15 @@ static TUNNELS: crate::sync::IrqMutex<Vec<Tunnel>> =
 static TUNNEL_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 impl WebSocketSlot {
-    /// Место для адреса `ip`. Все места заняты — уступает туннель по
+    /// Место для адреса `ip` у экземпляра на `port`: мест всего
+    /// `config::gateway_websockets()`, а у экземпляра — сколько позволяет его
+    /// куча (`wsos_gateway::tunnels::room`). Все заняты — уступает туннель по
     /// `wsos_gateway::tunnels::victim`: дольше всех молчащий (не меньше
     /// `GATEWAY_WEBSOCKET_EVICT_IDLE_MS`), иначе — самый тихий у клиента с
     /// наибольшим числом туннелей. Иначе молчащие туннели держали бы места до
     /// 5 минут, а говорящие раз в полминуты — без срока, и новые получали 503.
     /// Отказ — код ответа: 503 (мест нет), 429 (у адреса своя доля).
-    fn take(ip: IpAddr) -> Result<Self, u16> {
+    fn take(ip: IpAddr, port: u16) -> Result<Self, u16> {
         let total = config::gateway_websockets();
         let per_addr = (total / 8).max(4);
         let now = crate::time::uptime_us();
@@ -476,16 +480,23 @@ impl WebSocketSlot {
         // пределы на адрес.
         let trusted = crate::net::tcp::is_trusted(ip);
         let ip = client_net(ip);
+        let (own, own_per_addr) = crate::net::pipe::conns_most(port)
+            .map_or((usize::MAX, usize::MAX), wsos_gateway::tunnels::room);
         let mut t = TUNNELS.lock();
+        let own_live = |x: &&Tunnel| !x.evicted && x.port == port;
+        if !trusted && t.iter().filter(own_live).filter(|x| x.ip == ip).count() >= own_per_addr {
+            return Err(429);
+        }
+        let own_full = t.iter().filter(own_live).count() >= own;
         if !trusted && t.iter().filter(|x| !x.evicted && x.ip == ip).count() >= per_addr {
             return Err(429);
         }
-        if t.iter().filter(|x| !x.evicted).count() >= total {
+        if own_full || t.iter().filter(|x| !x.evicted).count() >= total {
             let idle = config::GATEWAY_WEBSOCKET_EVICT_IDLE_MS * 1000;
             let (index, live): (Vec<usize>, Vec<wsos_gateway::tunnels::Live>) = t
                 .iter()
                 .enumerate()
-                .filter(|(_, x)| !x.evicted)
+                .filter(|(_, x)| !x.evicted && (!own_full || x.port == port))
                 .map(|(i, x)| {
                     let live = wsos_gateway::tunnels::Live {
                         client: x.ip,
@@ -511,6 +522,7 @@ impl WebSocketSlot {
         t.push(Tunnel {
             id,
             ip,
+            port,
             shared: trusted,
             last_us: now,
             evicted: false,

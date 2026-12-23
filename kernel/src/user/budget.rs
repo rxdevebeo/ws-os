@@ -26,7 +26,7 @@ pub const PROC_HEAP_LIMIT: u64 = 8 * 1024 * 1024;
 /// восемь потоков, но не больше восьмой части предела.
 const CONN_SPARE: u64 = 256 * 1024;
 
-fn spare(limit: u64) -> u64 {
+pub fn spare(limit: u64) -> u64 {
     (limit / 8).min(CONN_SPARE)
 }
 

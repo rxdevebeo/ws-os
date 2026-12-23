@@ -678,7 +678,11 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
         },
         Op::Slot => {
             let key = client.limit_key(client.checked(client.peer));
-            match WebSocketSlot::take(key) {
+            let request = client.state.lock();
+            let admitted = request.request.as_ref().and_then(|r| r.admitted.as_ref());
+            let port = admitted.map_or(0, |(_, instance)| instance.port);
+            drop(request);
+            match WebSocketSlot::take(key, port) {
                 Ok(slot) => {
                     if a == 1 {
                         metrics::GW_STREAMS_TOTAL.inc();

@@ -750,6 +750,14 @@ pub fn has_room(port: u16, generation: u32) -> bool {
         .fits_conn((x.queue.len() as u64 + 1) * CONN_HEAP + reserve)
 }
 
+/// На сколько соединений входной точки хватает кучи экземпляра на `port`;
+/// `None` — его никто не слушает.
+pub fn conns_most(port: u16) -> Option<usize> {
+    let l = LISTENERS.lock();
+    let x = l.iter().filter(|x| x.port == port).max_by_key(|x| x.generation)?;
+    Some((x.budget.limit() / CONN_HEAP) as usize)
+}
+
 /// Порт закрыт: соединения в очереди сбрасываются.
 pub fn unlisten(port: u16, generation: u32) {
     let removed = {

@@ -565,12 +565,7 @@ impl Policy {
     /// Куча ядра на процесс, КиБ: `kernel_heap_kib`, без ключа у программы с
     /// портом — доля машины ([`check_memory`]).
     pub fn heap_kib(&self) -> u32 {
-        let own = self.budget.kernel_heap_kib;
-        if self.budget.kernel_heap_shared {
-            own.min(DEFAULT_HEAP_KIB.load(Ordering::Relaxed))
-        } else {
-            own
-        }
+        heap_kib(&self.budget)
     }
 
     pub fn is_unrestricted(&self) -> bool {
@@ -1100,10 +1095,25 @@ pub fn start_problems() -> Vec<String> {
     out
 }
 
+fn heap_kib(budget: &Budget) -> u32 {
+    let own = budget.kernel_heap_kib;
+    if !budget.kernel_heap_shared {
+        return own;
+    }
+    let share = if own == wsos_manifest::TLS_HEAP_KIB {
+        &DEFAULT_TLS_HEAP_KIB
+    } else {
+        &DEFAULT_HEAP_KIB
+    };
+    own.min(share.load(Ordering::Relaxed))
+}
+
 /// Предел памяти процесса без `memory_mib`, МиБ (0 — ещё не посчитан).
 static DEFAULT_MEMORY_MIB: AtomicU32 = AtomicU32::new(0);
 /// Куча ядра программы с портом без `kernel_heap_kib`, КиБ.
 static DEFAULT_HEAP_KIB: AtomicU32 = AtomicU32::new(u32::MAX);
+/// То же терминатора TLS: его умолчание — [`wsos_manifest::TLS_HEAP_KIB`].
+static DEFAULT_TLS_HEAP_KIB: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Гарантированная доля процесса, страниц ([`wsos_manifest::MemoryPlan`]):
 /// обычно и пока работают два поколения выпуска; предел меньше — он.
 static FAIR_PAGES: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
@@ -1187,10 +1197,11 @@ pub fn check_memory(m: &Manifest) {
     // может забрать кучу, на которой экземпляры с портом принимают
     // соединения (`accept` → 502/503).
     let heap_kib = crate::memory::heap_size().saturating_sub(crate::memory::heap_headroom()) >> 10;
-    let shared = m.served_heap_kib(heap_kib);
+    let (shared, front) = m.heap_shares(heap_kib);
     DEFAULT_HEAP_KIB.store(shared, Ordering::Relaxed);
+    DEFAULT_TLS_HEAP_KIB.store(front, Ordering::Relaxed);
     if shared < Budget::DEFAULT.kernel_heap_kib
-        && m.programs.iter().any(|p| p.process.budget.kernel_heap_shared)
+        && m.programs.iter().any(|p| p.process.budget.kernel_heap_shared && !p.tls)
     {
         log!(
             "apps",
@@ -1202,7 +1213,11 @@ pub fn check_memory(m: &Manifest) {
         .iter()
         .map(|p| {
             let b = &p.process.budget;
-            let heap = if b.kernel_heap_shared { shared } else { b.kernel_heap_kib };
+            let heap = match b.kernel_heap_shared {
+                true if p.tls => front,
+                true => shared,
+                false => b.kernel_heap_kib,
+            };
             u64::from(heap) * u64::from(p.instances)
         })
         .sum();
@@ -1705,6 +1720,10 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                 }
                 extra.push(String::from("TLS_SET=/run/wsos/tls"));
                 extra.push(String::from("TLS_TICKETS=/run/wsos/tls-tickets"));
+                // Терминатор освобождает места раньше, чем кончится его куча
+                // ядра: иначе `accept` перестал бы сообщать о новых клиентах.
+                let heap = u64::from(heap_kib(&p.process.budget)) * 1024;
+                extra.push(alloc::format!("TLS_SOCKETS={}", user::socket::terminator_sockets(heap)));
                 // Адрес мог смениться (DHCP): берётся при каждом запуске.
                 let Some(addr) = crate::net::primary() else {
                     return Err(user::elf::ElfError::Unsupported(

@@ -47,7 +47,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerSessionMemoryCache};
 use rustls::sign::CertifiedKey;
-use shares::{Owners, Seat, Turn, client_net, wide_net};
+use shares::{Heap, Owners, Seat, Sockets, Turn, client_net, wide_net};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -192,6 +192,8 @@ struct Conn {
     up_shut: bool,
     /// Когда по нему последний раз шли данные.
     active: Instant,
+    /// С какого времени в соединении HTTP/2 есть потоки.
+    streams_since: Instant,
     /// С какого времени в соединении HTTP/2 нет потоков.
     no_streams: Option<Instant>,
     /// Ждёт ли запроса соединение HTTP/1.1.
@@ -214,6 +216,11 @@ impl Conn {
         self.turn
             .idle()
             .filter(|_| self.to_client.is_empty() && !self.tls.wants_write())
+    }
+
+    /// Когда начат запрос, который идёт.
+    fn busy(&self) -> Instant {
+        if self.h2.is_some() { self.streams_since } else { self.turn.begun() }
     }
 }
 
@@ -246,6 +253,9 @@ struct Config {
     /// Всего соединений (С4, этап 18): ~190 КиБ кучи ядра на соединение,
     /// сверх предела — вытеснение старого соединения самого занятого адреса.
     max_conns: u64,
+    /// Сокетов на кучу ядра процесса (`TLS_SOCKETS` — от ядра; без неё
+    /// предела нет).
+    sockets: Sockets,
     /// Память всех соединений HTTP/2 под байты, которых ждут клиенты и
     /// входная точка. Без предела на всех 48 потоков по 64 КиБ с закрытым
     /// окном в каждом из 160 соединений — 0,5 ГиБ при памяти терминатора
@@ -331,7 +341,7 @@ fn read_client(c: &mut Conn, buf: &mut [u8]) -> bool {
         }
     }
     if c.to_up.len() > before {
-        c.turn.asked();
+        c.turn.asked(Instant::now());
     }
     true
 }
@@ -449,7 +459,7 @@ fn progress(
                     }
                     Ok(n) => {
                         c.to_up.extend_from_slice(&buf[..n]);
-                        c.turn.asked();
+                        c.turn.asked(Instant::now());
                         moved = true;
                     }
                     Err(e) if would_block(&e) => break,
@@ -727,7 +737,7 @@ fn progress_h2(
                 moved = true;
                 continue;
             }
-            if owners.full(c.ip) {
+            if owners.full(c.ip, cfg.sockets.streams(stats.conns as usize)) {
                 stats.h2_refused += 1;
                 h.conn.refuse(id);
                 moved = true;
@@ -921,6 +931,9 @@ fn progress_h2(
             c.deadline = c.deadline.max(c.active + cfg.idle);
         }
         // Служебные кадры (PING) соединение без потоков не продлевают.
+        if c.no_streams.is_some() && h.conn.active() != 0 {
+            c.streams_since = Instant::now();
+        }
         c.no_streams = (h.conn.active() == 0).then(|| c.no_streams.unwrap_or_else(Instant::now));
         if c.no_streams.is_some_and(|t| t.elapsed() >= cfg.idle) {
             h.conn.goaway();
@@ -1154,6 +1167,7 @@ fn main() {
         max_handshakes_per_ip: num("MAX_HANDSHAKES_PER_IP", 4),
         max_conns_per_ip: num("MAX_CONNS_PER_IP", 32),
         max_conns: num("MAX_CONNS", 160),
+        sockets: Sockets(num("TLS_SOCKETS", 1 << 20) as usize),
         max_queued: num("H2_QUEUED_KIB", 64 * 1024) as usize * 1024,
         // 10 с (RESILIENCE Т5): на плохих сетях рукопожатие с повторами
         // пакетов дольше 5 с; от медленных атак — бюджет рукопожатий и
@@ -1254,13 +1268,23 @@ fn main() {
                             ip: c.ip,
                             handshaking: c.handshaking,
                             idle: c.idle(),
+                            busy: c.busy(),
                             active: c.active,
                         })
                         .collect();
-                    // Все места заняты — одно уступает новому клиенту, а если
-                    // уступить некому, он получает отказ.
+                    // Все места заняты или кончается куча ядра — одно уступает
+                    // новому клиенту, а если уступить некому, он получает
+                    // отказ. Кучу занимают больше потоки, чем соединения, —
+                    // уступает соединение с потоками.
+                    let heap = if !cfg.sockets.tight(seats.len(), owners.len()) {
+                        Heap::Enough
+                    } else if owners.len() > 2 * seats.len() {
+                        Heap::Short(owners.heaviest(&doomed))
+                    } else {
+                        Heap::Short(None)
+                    };
                     let place =
-                        shares::place(&seats, ip, Instant::now(), cfg.max_conns, cfg.max_handshakes);
+                        shares::place(&seats, ip, Instant::now(), cfg.max_conns, cfg.max_handshakes, heap);
                     match place {
                         None => {}
                         Some(Some(v)) => {
@@ -1317,7 +1341,8 @@ fn main() {
                             up_shut: false,
                             active: Instant::now(),
                             no_streams: None,
-                            turn: Turn::default(),
+                            streams_since: Instant::now(),
+                            turn: Turn::opened(Instant::now()),
                             ready: Ready::ALL,
                         },
                     );
@@ -1543,6 +1568,7 @@ mod config_tests {
             max_handshakes_per_ip: 4,
             max_conns_per_ip: 32,
             max_conns: 160,
+            sockets: Sockets(1 << 20),
             max_queued: 1 << 20,
             handshake: Duration::from_secs(10),
             idle: Duration::from_secs(75),
@@ -1613,7 +1639,8 @@ mod config_tests {
             up_shut: false,
             active: Instant::now(),
             no_streams: None,
-            turn: Turn::default(),
+            streams_since: Instant::now(),
+            turn: Turn::opened(Instant::now()),
             ready: Ready::ALL,
         }
     }

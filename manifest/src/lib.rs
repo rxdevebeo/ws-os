@@ -87,9 +87,9 @@
 //! secret_env = ["DB_PASSWORD=db_password"]  # и переменная окружения
 //! memory_mib = 1024                 # страницы памяти процесса
 //! kernel_heap_kib = 8192            # куча ядра на процесс (буферы сокетов и пр.);
-//!                                   # по умолчанию 8192 (с port или tls на
-//!                                   # малой машине меньше), а программе без
-//!                                   # port, tls и listen и заданию — 2048
+//!                                   # по умолчанию 8192, с tls — 49152 (на
+//!                                   # малой машине обоим меньше), а программе
+//!                                   # без port, tls и listen и заданию — 2048
 //! threads = 64
 //! fds = 1024
 //! cpu_percent = 150                 # процессор на программу (100 — одно
@@ -417,7 +417,7 @@ pub struct Budget {
     /// [`BACKGROUND_HEAP_KIB`].
     pub kernel_heap_kib: u32,
     /// Ключа не было, а программа отвечает входной точке: на малой машине её
-    /// предел меньше ([`Manifest::served_heap_kib`]).
+    /// предел меньше ([`Manifest::heap_shares`]).
     pub kernel_heap_shared: bool,
     pub threads: u32,
     pub fds: u32,
@@ -464,6 +464,10 @@ pub struct Budget {
 /// у остальных фоновых всё.
 pub const BACKGROUND_HEAP_KIB: u32 = 2048;
 
+/// Умолчание терминатора TLS, КиБ: по ~190 КиБ на соединение — на все 160 его
+/// мест. На машине с малой кучей меньше ([`Manifest::heap_shares`]).
+pub const TLS_HEAP_KIB: u32 = 48 * 1024;
+
 /// Меньше этого умолчание программы с портом не бывает, КиБ: около восьми
 /// соединений с входной точкой и потоки рантайма.
 pub const MIN_SERVED_HEAP_KIB: u32 = 1024;
@@ -509,16 +513,22 @@ impl Manifest {
 }
 
 impl Manifest {
-    /// Куча ядра экземпляра с портом (или терминатора) без `kernel_heap_kib`,
-    /// КиБ: они делят поровну то, что от кучи программ `heap_kib` остаётся
-    /// после остальных. Программам без порта больше половины не достаётся.
-    pub fn served_heap_kib(&self, heap_kib: u64) -> u32 {
-        let (mut fixed, mut background, mut sharing) = (0, 0, 0);
+    /// Куча ядра экземпляра с портом и терминатора TLS без `kernel_heap_kib`,
+    /// КиБ. Они делят то, что от кучи программ `heap_kib` остаётся после
+    /// остальных: поровну, но терминатору, через который идут все клиенты, —
+    /// до четверти кучи и [`TLS_HEAP_KIB`]. Программам без порта больше
+    /// половины не достаётся.
+    pub fn heap_shares(&self, heap_kib: u64) -> (u32, u32) {
+        let (mut fixed, mut background, mut sharing, mut tls) = (0, 0, 0, 0);
         for p in &self.programs {
             let n = u64::from(p.instances);
             let heap = n * u64::from(p.process.budget.kernel_heap_kib);
             if p.process.budget.kernel_heap_shared {
-                sharing += n;
+                if p.tls {
+                    tls += n;
+                } else {
+                    sharing += n;
+                }
             } else if p.port.is_some() || p.tls {
                 fixed += heap;
             } else {
@@ -530,19 +540,30 @@ impl Manifest {
             .map(|j| u64::from(j.process.budget.kernel_heap_kib))
             .sum::<u64>();
         let left = heap_kib.saturating_sub(fixed + background.min(heap_kib / 2));
-        u32::try_from(left / sharing.max(1))
-            .unwrap_or(u32::MAX)
-            .clamp(MIN_SERVED_HEAP_KIB, Budget::DEFAULT.kernel_heap_kib)
+        let share = |left: u64, n: u64| {
+            u32::try_from(left / n.max(1))
+                .unwrap_or(u32::MAX)
+                .clamp(MIN_SERVED_HEAP_KIB, Budget::DEFAULT.kernel_heap_kib)
+        };
+        if tls == 0 {
+            return (share(left, sharing), TLS_HEAP_KIB);
+        }
+        let quarter = u32::try_from(heap_kib.min(left) / 4 / tls).unwrap_or(u32::MAX);
+        let front = share(left, sharing + tls).max(quarter.min(TLS_HEAP_KIB));
+        let rest = left.saturating_sub(tls * u64::from(front));
+        (share(rest, sharing), front)
     }
 }
 
 impl Budget {
     /// Умолчание кучи ядра, если ключа не было.
-    fn settle_heap(&mut self, background: bool, served: bool) {
+    fn settle_heap(&mut self, background: bool, served: bool, tls: bool) {
         if self.kernel_heap_kib == 0 {
             self.kernel_heap_shared = served;
             self.kernel_heap_kib = if background {
                 BACKGROUND_HEAP_KIB
+            } else if tls {
+                TLS_HEAP_KIB
             } else {
                 Self::DEFAULT.kernel_heap_kib
             };
@@ -1837,7 +1858,7 @@ impl Manifest {
                         None => None,
                     };
                     let background = port_v.is_none() && !tls && listen.is_empty();
-                    process.budget.settle_heap(background, port_v.is_some() || tls);
+                    process.budget.settle_heap(background, port_v.is_some() || tls, tls);
                     m.programs.push(Program {
                         process,
                         port: port_v,
@@ -1866,7 +1887,7 @@ impl Manifest {
                         return Err(err(section.line, "more than 32 jobs"));
                     }
                     let mut process = process(&section.name, &mut keys, section.line)?;
-                    process.budget.settle_heap(true, false);
+                    process.budget.settle_heap(true, false, false);
                     let before = keys.string("before")?;
                     let console = keys.flag("console")?;
                     let exclusive = match keys.choice("mode")? {

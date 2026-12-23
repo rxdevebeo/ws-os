@@ -1865,12 +1865,18 @@ def slowloris(lab):
 
 
 def tlsseats(lab):
-    """Все места терминатора TLS (MAX_CONNS, 160) держат разные адреса: по
-    одному соединению keep-alive, запрос раз в 10 с. Предел на адрес тут ни
-    при чём, а новый клиент обязан получить место: уступает тот, кто дольше
-    всех молчит между запросами. Начатый запрос и поток событий места не
-    уступают."""
-    check, failures = checker(f"tlsseats ({lab.mode})")
+    """Терминатор TLS занят чужими адресами, а новый клиент обязан получить
+    ответ. TLS_CASE — чем занят:
+      seats    все места (MAX_CONNS, 160): по одному соединению keep-alive с
+               адреса, запрос раз в 10 с. Уступает тот, кто дольше всех молчит
+               между запросами; начатый запрос и поток событий — нет.
+      heap     то же, но куча ядра терминатора кончается раньше мест; запрос раз
+               в 3 с — чаще, чем входная точка закрывает молчащие (5 с).
+      events   по потоку событий с адреса: между запросами не ждёт никто.
+      streams  потоками событий HTTP/2 с нескольких адресов: мест много,
+               кончаются соединения с входной точкой."""
+    case = os.environ.get("TLS_CASE", "seats")
+    check, failures = checker(f"tlsseats {case} ({lab.mode})")
     if not wait_guest(lab, lab.client(250), lab.guest_ip, APP_PORT, "/"):
         print(f"FAIL tlsseats ({lab.mode}): программа не ответила")
         return 1
@@ -1880,6 +1886,8 @@ def tlsseats(lab):
         check(False, "", "соединение TLS не установлено")
         return 1
     events.begin("/sse?gap=3&n=1000")
+    if case == "streams":
+        return tls_streams(lab, check, failures, events)
     # Чужие адреса: сначала открываются, потом запросы по кругу.
     held, due = {}, {}
 
@@ -1889,8 +1897,8 @@ def tlsseats(lab):
             if n in held and held[n].gone():
                 held.pop(n).tcp.close()
             if n in held and time.monotonic() >= due[n]:
-                held[n].begin("/")
-                due[n] = time.monotonic() + 10
+                held[n].begin("/sse?gap=3&n=1000" if case == "events" else "/")
+                due[n] = time.monotonic() + {"events": 3600, "heap": 3}.get(case, 10)
         lab.pump(0.05)
 
     def take(numbers):
@@ -1916,7 +1924,47 @@ def tlsseats(lab):
             attack()
     alive = sum(not c.gone() for c in held.values())
     print(f"     чужих соединений {alive} из {count} за {time.monotonic() - t0:.0f} с")
-    check(alive >= count - 2, "все места заняты чужими адресами", f"занято только {alive} мест из {count}")
+    if case != "heap":
+        check(alive >= count - 2, "все места заняты чужими адресами", f"занято только {alive} мест из {count}")
+    if case == "events":
+        # Чтобы чужие потоки стали долгими (LONG терминатора — 10 с).
+        end = time.monotonic() + 12
+        while time.monotonic() < end:
+            attack()
+    return tls_newcomers(lab, check, failures, events, attack,
+                         lambda: take([m for m in range(1, count + 1) if m not in held]))
+
+
+def tls_streams(lab, check, failures, events):
+    """Случай streams: TLS_ADDRS адресов по два соединения HTTP/2, в каждом 40
+    потоков событий."""
+    conns = []
+    for i in range(int(os.environ.get("TLS_ADDRS", "8")) * 2):
+        c = TlsH2(lab, lab.client(1 + i // 2))
+        if c.connect(20.0):
+            conns.append(c)
+            for k in range(40):
+                c.get(1 + 2 * k, "/sse?gap=3&n=1000")
+        lab.pump(0.1)
+
+    def attack():
+        for c in conns:
+            if not c.tcp.reset and not c.tcp.fin:
+                c.poll()
+        lab.pump(0.05)
+
+    end = time.monotonic() + 8
+    while time.monotonic() < end:
+        attack()
+    codes = [v for c in conns for v in c.status.values()]
+    print(f"     соединений {len(conns)}, потоков принято {codes.count(200)}, отказано {len(codes) - codes.count(200)}")
+    check(codes.count(200) >= 10, "потоки HTTP/2 открыты", f"потоки не открылись: {codes[:8]}")
+    return tls_newcomers(lab, check, failures, events, attack, lambda: None)
+
+
+def tls_newcomers(lab, check, failures, events, attack, refill):
+    """Десять новых клиентов, запрос на 8 с и поток событий `events` — пока
+    `attack` держит терминатор занятым, а `refill` возвращает потерянные места."""
 
     codes, times = [], []
     slow = TlsH1(lab, lab.client(241))
@@ -1931,7 +1979,7 @@ def tlsseats(lab):
         times.append(time.monotonic() - t)
         c.tcp.close()
         # Потерявший место возвращается.
-        take([m for m in range(1, count + 1) if m not in held])
+        refill()
     check(codes == [200] * 10,
           f"новые клиенты: 10 ответов из 10, дольше всех {max(times):.1f} с",
           f"новые клиенты: {codes}")

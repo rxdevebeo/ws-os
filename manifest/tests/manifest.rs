@@ -1849,11 +1849,11 @@ fn rights_diff_reports_all_program_flags_and_port_rights() {
     // С портом или TLS больше и куча ядра по умолчанию.
     assert_eq!(
         diff(app, &tls),
-        ["+ tls app", "+ kernel_heap_kib app: 2048 -> 8192"]
+        ["+ tls app", "+ kernel_heap_kib app: 2048 -> 49152"]
     );
     assert_eq!(
         diff(&tls, app),
-        ["- tls app", "- kernel_heap_kib app: 8192 -> 2048"]
+        ["- tls app", "- kernel_heap_kib app: 49152 -> 2048"]
     );
     assert_eq!(diff(app, &shadow), ["+ control app"]);
     assert_eq!(diff(&shadow, &active), ["~ control app"]);
@@ -2701,7 +2701,7 @@ fn background_programs_and_jobs_get_a_smaller_kernel_heap() {
     assert_eq!(heap(""), 2048);
     assert_eq!(heap("port = 3000\n"), 8192);
     assert_eq!(heap("listen = [\"3306\"]\n"), 8192);
-    assert_eq!(heap("tls = true\n"), 8192);
+    assert_eq!(heap("tls = true\n"), 49152);
     assert_eq!(heap("kernel_heap_kib = 8192\n"), 8192);
     assert_eq!(heap("port = 3000\nkernel_heap_kib = 512\n"), 512);
     let m = Manifest::parse(
@@ -2727,13 +2727,21 @@ fn programs_with_a_port_share_the_heap_of_a_small_machine() {
             .collect::<String>()
     };
     let mib = 1024;
-    assert_eq!(parse(&many(1)).served_heap_kib(120 * mib), 8192);
-    assert_eq!(parse(&many(32)).served_heap_kib(120 * mib), 120 * 1024 / 32);
-    assert_eq!(parse(&many(32)).served_heap_kib(12 * mib), 1024);
+    assert_eq!(parse(&many(1)).heap_shares(120 * mib).0, 8192);
+    assert_eq!(parse(&many(32)).heap_shares(120 * mib).0, 120 * 1024 / 32);
+    assert_eq!(parse(&many(32)).heap_shares(12 * mib).0, 1024);
     // Своё значение и фоновые программы вычитаются.
     let own = many(3)
         + "kernel_heap_kib = 16384\n[program.back]\nprofile = \"go\"\ncommand = [\"/a\"]\n";
-    assert_eq!(parse(&own).served_heap_kib(30 * mib), (30 - 16 - 2) * 1024 / 2);
+    assert_eq!(parse(&own).heap_shares(30 * mib).0, (30 - 16 - 2) * 1024 / 2);
+    // Терминатору — до четверти кучи, программы делят остаток.
+    let tls = |n: usize| {
+        parse(&(many(n) + "[program.tls]\nprofile = \"tls\"\ncommand = [\"/t\"]\ntls = true\n"))
+    };
+    assert_eq!(tls(1).heap_shares(1000 * mib), (8192, 49152));
+    assert_eq!(tls(1).heap_shares(120 * mib), (8192, 30 * 1024));
+    assert_eq!(tls(30).heap_shares(120 * mib), (90 * 1024 / 30, 30 * 1024));
+    assert_eq!(tls(1).heap_shares(28 * mib), (8192, 8192));
     // Предел числа программ и заданий.
     let error = Manifest::parse(&many(33)).unwrap_err();
     assert_eq!(error.msg, "more than 32 programs");
