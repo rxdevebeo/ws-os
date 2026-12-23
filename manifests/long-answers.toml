@@ -1,0 +1,36 @@
+# Манифест проверки долгих ответов и длинных датаграмм
+# (tools/test-long-answers.sh): у long.test свой срок ответа, у plain.test —
+# общий (30 с и секунда запаса).
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+outbound = ["10.0.2.2:*", "127.0.0.1:*"]
+
+# Отвечает на один запрос за раз: пока считает, молчит и на пробу здоровья.
+[program.busy]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3100
+health = "/work"
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
+seal = true
+
+[server.long]
+server_name = ["long.test"]
+proxy_pass = "app"
+proxy_read_timeout = "120s"
+
+[server.busy]
+server_name = ["busy.test"]
+proxy_pass = "busy"
+proxy_read_timeout = "120s"
+
+[server.plain]
+server_name = ["plain.test"]
+proxy_pass = "app"

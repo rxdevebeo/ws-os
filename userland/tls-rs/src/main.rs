@@ -19,7 +19,8 @@
 //! Бюджет рукопожатий: одновременно не больше
 //! MAX_HANDSHAKES (с адреса — MAX_HANDSHAKES_PER_IP), каждое — не дольше
 //! HANDSHAKE_S секунд; соединений с адреса — не больше MAX_CONNS_PER_IP;
-//! лишние закрываются сразу, до разбора ClientHello. Простой — IDLE_S.
+//! лишние закрываются сразу, до разбора ClientHello. Простой — IDLE_S
+//! (пока ждут входную точку, срок — её).
 //!
 //! Один поток, цикл событий `mio`; на соединение — буферы не больше
 //! MAX_QUEUED в каждую сторону (сверх — чтение источника приостанавливается).
@@ -162,8 +163,8 @@ const H2_OUT_KEEP: usize = 16 * 1024;
 /// соединение заново: с 6 при 8 потоках это были 22% запросов и около
 /// половины времени терминатора (создание сокета ядро делает только на CPU 0).
 const H2_IDLE_MAX: usize = 16;
-/// Свободное соединение живёт меньше простоя keep-alive входной точки (5 с,
-/// `HEADER_TIMEOUT_MS`): иначе запрос ушёл бы в соединение, которое она как
+/// Свободное соединение живёт меньше простоя keep-alive входной точки (75 с,
+/// под нагрузкой и по манифесту — меньше): иначе запрос ушёл бы в соединение, которое она как
 /// раз закрывает.
 const H2_IDLE: Duration = Duration::from_secs(2);
 
@@ -186,6 +187,10 @@ struct Conn {
     to_client: Vec<u8>,
     client_eof: bool,
     up_eof: bool,
+    /// Клиент уже прислал запрос (или его начало).
+    asked: bool,
+    /// Место отдано новому клиенту: закрыть, чего бы соединение ни ждало.
+    evicted: bool,
     /// Входная точка запрос больше не принимает: остаток выбрасывается, а её
     /// ответ (413 на большое тело) дочитывается.
     up_broken: bool,
@@ -221,6 +226,19 @@ impl Conn {
     /// Когда начат запрос, который идёт.
     fn busy(&self) -> Instant {
         if self.h2.is_some() { self.streams_since } else { self.turn.begun() }
+    }
+
+    /// Запрос у входной точки, клиенту ничего не должны: сколько ждать
+    /// ответа, порции потока и следующего запроса, решает она (сроки
+    /// манифеста длиннее простоя терминатора). Закроет — закроется и клиент.
+    fn waits_for_gateway(&self) -> bool {
+        if self.handshaking || self.client_eof || self.tls.wants_write() {
+            return false;
+        }
+        match &self.h2 {
+            Some(h) => !h.ups.is_empty(),
+            None => self.asked && self.up_connected && !self.up_eof && self.to_client.is_empty(),
+        }
     }
 }
 
@@ -341,6 +359,7 @@ fn read_client(c: &mut Conn, buf: &mut [u8]) -> bool {
         }
     }
     if c.to_up.len() > before {
+        c.asked = true;
         c.turn.asked(Instant::now());
     }
     true
@@ -458,6 +477,7 @@ fn progress(
                         break;
                     }
                     Ok(n) => {
+                        c.asked = true;
                         c.to_up.extend_from_slice(&buf[..n]);
                         c.turn.asked(Instant::now());
                         moved = true;
@@ -1290,7 +1310,7 @@ fn main() {
                         None => {}
                         Some(Some(v)) => {
                             if let Some(c) = conns.get_mut(&v) {
-                                c.deadline = Instant::now();
+                                c.evicted = true;
                                 touched.push(v);
                                 doomed.push(v);
                                 stats.evicted += 1;
@@ -1338,6 +1358,8 @@ fn main() {
                             to_client: Vec::new(),
                             client_eof: false,
                             up_eof: false,
+                            asked: false,
+                            evicted: false,
                             up_broken: false,
                             up_shut: false,
                             active: Instant::now(),
@@ -1404,7 +1426,7 @@ fn main() {
             let Some(c) = conns.get_mut(&id) else {
                 continue;
             };
-            let expired = c.deadline <= Instant::now();
+            let expired = c.evicted || c.deadline <= Instant::now() && !c.waits_for_gateway();
             let alive = if expired {
                 if c.handshaking {
                     stats.timeouts += 1;
@@ -1636,6 +1658,8 @@ mod config_tests {
             to_client: Vec::new(),
             client_eof: false,
             up_eof: false,
+            asked: false,
+            evicted: false,
             up_broken: false,
             up_shut: false,
             active: Instant::now(),

@@ -81,7 +81,7 @@ const server = Bun.serve({
       if (srv.upgrade(req)) return;
       return new Response("upgrade failed\n", { status: 426 });
     }
-    const ms = Math.min(Number(url.searchParams.get("ms") ?? 0) || 0, 60_000);
+    const ms = Math.min(Number(url.searchParams.get("ms") ?? 0) || 0, 600_000);
     hits++;
     if (url.pathname === "/degrade") {
       degrade = ms;
@@ -209,6 +209,23 @@ const server = Bun.serve({
         return new Response(`error ${e?.code ?? e?.name ?? e}\n`);
       }
     }
+    if (url.pathname === "/datagram") {
+      // Датаграммы длиной sizes (через запятую) на host:port: что вернула
+      // отправка каждой (tools/test-long-answers.sh).
+      const dgram = await import("node:dgram");
+      const [host, port] = [url.searchParams.get("host"), Number(url.searchParams.get("port"))];
+      const sock = dgram.createSocket("udp4");
+      sock.on("error", () => {});
+      const lines = [];
+      for (const size of url.searchParams.get("sizes").split(",").map(Number)) {
+        const sent = await new Promise((done) => {
+          sock.send(Buffer.alloc(size, 120), port, host, (e) => done(e ? (e.code ?? String(e)) : "sent"));
+        }).catch((e) => e?.code ?? String(e));
+        lines.push(`${size} ${sent}`);
+      }
+      sock.close();
+      return new Response(lines.join("\n") + "\n");
+    }
     if (url.pathname === "/sys-write") {
       try {
         (await import("node:fs")).writeFileSync("/sys/wsos/params", "gw_limit_max 28\n");
@@ -288,6 +305,8 @@ const server = Bun.serve({
     }
     if (degrade > 0) await sleep(degrade);
     if (url.pathname === "/work") {
+      // Bun сам закрывает соединение после 10 с простоя (idleTimeout).
+      if (ms >= 10000) srv.timeout(req, 0);
       const gone = new Promise((r) => req.signal.addEventListener("abort", () => r(true), { once: true }));
       if (await Promise.race([sleep(ms).then(() => false), gone])) {
         aborted++;

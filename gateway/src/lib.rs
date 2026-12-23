@@ -157,6 +157,62 @@ pub struct FileReply<H, F> {
     pub hold: Option<H>,
 }
 
+/// Срок ответа программы из манифеста (`gateway_deadline_ms`), мс.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Deadline {
+    /// Ключа нет: общий срок. Блок с `proxy_read_timeout` может ждать дольше.
+    Default(u64),
+    /// Задан: блок может его только сократить.
+    Set(u64),
+    /// `0` — без срока, кроме [`WAIT_MOST_MS`].
+    Off,
+}
+
+/// Дольше ответа не ждёт никто: клиент, пропавший без FIN и RST, держал бы
+/// место у программы вечно.
+pub const WAIT_MOST_MS: u64 = 3_600_000;
+
+/// Сколько ждать заголовка ответа.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Wait {
+    /// Мс с момента, когда программа получила запрос целиком.
+    pub header_ms: u64,
+    /// Жёсткий срок: `504` по нему — не сбой экземпляра.
+    pub hard: bool,
+    /// Срок для программы (`X-WSOS-Deadline`), мс от разбора запроса.
+    pub announced_ms: Option<u64>,
+}
+
+impl Deadline {
+    /// Срок запроса; `route_ms` — `proxy_read_timeout` блока, `grace_ms` —
+    /// запас к жёсткому сроку.
+    pub fn wait(self, route_ms: Option<u64>, grace_ms: u64) -> Wait {
+        let hard = |ms: u64| Wait {
+            header_ms: ms + grace_ms,
+            hard: true,
+            announced_ms: Some(ms),
+        };
+        let route = |ms, announced_ms| Wait {
+            header_ms: ms,
+            hard: false,
+            announced_ms,
+        };
+        match (self, route_ms) {
+            (Self::Off, None) => Wait {
+                header_ms: WAIT_MOST_MS,
+                hard: true,
+                announced_ms: None,
+            },
+            (Self::Off, Some(ms)) => route(ms, None),
+            (Self::Default(all), Some(ms)) if ms > all => hard(ms),
+            (Self::Default(all) | Self::Set(all), Some(ms)) if ms < all + grace_ms => {
+                route(ms, Some(ms.min(all)))
+            }
+            (Self::Default(all) | Self::Set(all), _) => hard(all),
+        }
+    }
+}
+
 /// Блок домена: куда и с какими настройками.
 pub struct Proxy<H> {
     pub port: u16,
@@ -231,7 +287,8 @@ pub struct Config {
     pub keepalive_idle_ms: u64,
     /// То же, когда обработчики почти все заняты.
     pub header_pressure_ms: u64,
-    /// Ожидание заголовка ответа и каждой порции тела, мс.
+    /// Ожидание каждой порции тела ответа и записи программе, мс (заголовок
+    /// ответа — [`Env::deadline`]).
     pub response_timeout_ms: u64,
     /// Простой долгого ответа (`text/event-stream`) между
     /// порциями, мс — как у туннеля WebSocket.
@@ -316,11 +373,10 @@ pub trait Env {
     fn heap_low(&self) -> bool;
     /// Здорова ли машина (`/.wsos/healthz`).
     fn healthy(&self) -> bool;
-    /// Срок ответа программы, мс (`gateway_deadline_ms`; `None` — без
-    /// срока). Программа видит его в `X-WSOS-Deadline`; не начала ответ к
-    /// сроку с запасом (`deadline_grace_ms`) — `504`, соединение с ней
-    /// обрывается.
-    fn deadline_ms(&self) -> Option<u64>;
+    /// Срок ответа программы. Программа видит его в `X-WSOS-Deadline`; не
+    /// начала ответ к сроку с запасом (`deadline_grace_ms`) — `504`,
+    /// соединение с ней обрывается.
+    fn deadline(&self) -> Deadline;
     /// Время Unix, мс (для `X-WSOS-Deadline`).
     fn unix_ms(&self) -> u64;
     fn trace(&self, method: Method, h2: bool) -> Option<Self::Trace>;
@@ -353,7 +409,7 @@ pub trait Env {
         up: &wsos_http1::Upstream<'_>,
         target: u16,
         h2: bool,
-        deadline_us: u64,
+        wait: Wait,
     ) -> impl Future<Output = Option<Found<Self::Hit, Self::Fill>>>;
     fn hit_head(&self, hit: &Self::Hit, keep: bool) -> Vec<u8>;
     fn hit_body<'a>(&self, hit: &'a Self::Hit) -> impl Iterator<Item = &'a [u8]>;
@@ -864,11 +920,11 @@ struct Site {
     headers: Vec<u8>,
     defaults: Vec<u8>,
     neighbours: neighbours::Neighbours,
+    /// Каждая порция тела ответа и запись программе, мс.
     timeout_ms: u64,
     max_body: Option<u64>,
-    /// Жёсткий срок заголовка ответа с запасом, мс от момента, когда
-    /// программа получила запрос целиком (очередь и тело не в счёт).
-    deadline_ms: Option<u64>,
+    /// Срок заголовка ответа (очередь и тело запроса не в счёт).
+    wait: Wait,
 }
 
 /// Текущий запрос соединения: для ответа-ошибки, если обмен прерван.
@@ -1163,9 +1219,8 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             }
             continue;
         }
-        let deadline_ms = env.deadline_ms();
-        let deadline_unix_ms = deadline_ms.map(|ms| env.unix_ms() + ms);
-        let hard_ms = deadline_ms.map(|ms| ms + cfg.deadline_grace_ms);
+        let parsed_unix_ms = env.unix_ms();
+        let wait = |route_ms| env.deadline().wait(route_ms, cfg.deadline_grace_ms);
         // Домены (этап 14): сервер по `Host`, `location` по пути, доступ,
         // лимиты блока; ответ `return` и редирект — без программы.
         let mut site = Site {
@@ -1174,7 +1229,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             neighbours: Default::default(),
             timeout_ms: cfg.response_timeout_ms,
             max_body: cfg.max_body,
-            deadline_ms: hard_ms,
+            wait: wait(None),
         };
         let mut use_cache = true;
         let mut _hold = None;
@@ -1262,7 +1317,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                         neighbours: p.neighbours,
                         timeout_ms: p.timeout_ms.map_or(cfg.response_timeout_ms, u64::from),
                         max_body: p.max_body,
-                        deadline_ms: hard_ms,
+                        wait: wait(p.timeout_ms.map(u64::from)),
                     };
                     use_cache = p.cache;
                     _hold = p.hold;
@@ -1308,7 +1363,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         let up = wsos_http1::Upstream {
             client: ip.as_bytes(),
             proto,
-            deadline_unix_ms,
+            deadline_unix_ms: site.wait.announced_ms.map(|ms| parsed_unix_ms + ms),
             keep_alive: false,
             http11: true,
         };
@@ -1342,18 +1397,15 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         let mut cache = None;
         let mut fallback = None;
         if !request.websocket && use_cache {
-            // Чужой промах ждут не дольше жёсткого срока: ведущий за него
-            // тоже не выйдет.
-            let wait_ms = site.deadline_ms.map_or(cfg.response_timeout_ms, |ms| {
-                ms.min(cfg.response_timeout_ms)
-            });
+            // Чужой промах ждут не дольше срока ответа: ведущий за него тоже
+            // не выйдет.
             let lookup = env.cache_lookup(
                 &request,
                 &buf[..head_end],
                 &up,
                 target,
                 h2,
-                deadline(env, wait_ms),
+                site.wait,
             );
             // Ждущий чужой промах по тому же адресу клиент тоже может уйти.
             let found = match select(lookup, env.peer_gone()).await {
@@ -1869,14 +1921,10 @@ async fn exchange<E: Env, R: Read, W: Write>(
     let mut ubuf: Vec<u8> = Vec::new();
     let sent_at = env.now_us();
     mark(Phase::Sent);
-    // Срок заголовка: блока (`proxy_read_timeout`) или общий, а с
-    // `gateway_deadline_ms` — не позже жёсткого срока.
     // Программа, которая не читает, свой срок уже выбрала: ответ берётся,
     // только если он пришёл.
     let stalled = matches!(refused, Some(Stop::Error(504, ..)));
-    let soft = deadline(env, if stalled { 0 } else { site.timeout_ms });
-    let hard = site.deadline_ms.map(|ms| deadline(env, ms));
-    let response_deadline = hard.map_or(soft, |h| h.min(soft));
+    let response_deadline = deadline(env, if stalled { 0 } else { site.wait.header_ms });
     let (response, end) = loop {
         let mut scan = wsos_http1::HeadScan::default();
         let end = loop {
@@ -1897,7 +1945,7 @@ async fn exchange<E: Env, R: Read, W: Write>(
                         if let Some(stop) = refused {
                             return Err(stop);
                         }
-                        if hard.is_some_and(|h| h <= soft) {
+                        if site.wait.hard {
                             *flow.deadline_hit = true;
                             env.count(Metric::DeadlineExceeded);
                         }

@@ -268,7 +268,7 @@ fields! {
     "gateway_limit_max" int(4, 128) Unset, Expert 0, "Upper bound of simultaneous requests to one program";
     "gateway_queue_wait_ms" int(200, 10_000) Unset, Expert 0, "How long a request may wait in the gateway queue, ms";
     "gateway_deadline_ms" int(0, 600_000, "gateway_deadline_ms: 0 (off) or 100..600000") Unset, Advanced 0,
-        "Time a program has to answer, ms, then 504; 0: no limit. Without the key: 30000";
+        "Time a program has to answer, ms, then 504; 0: an hour. Without the key: 30000, or a longer proxy_read_timeout";
     "gateway_keepalive_s" int(1, 3600) Unset, Advanced 0, "How long an idle client connection stays open, s. Without the key: 75";
     "trace_sample" int(0, 1000) Unset, Expert 0, "Gateway tracing: how many of every 1000 ordinary requests to record";
     "rules_reset" text(Text, "1..64 printable characters without spaces") Unset, Expert 0,

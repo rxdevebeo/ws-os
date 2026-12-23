@@ -354,8 +354,10 @@ settings! {
     min_send_rate,
     cache_slow_leader_ms,
     deadline_grace_ms,
-    /// 0 — без срока.
+    /// Срок ответа программы; 0 — без срока.
     deadline_ms,
+    /// 1 — срок задан манифестом, 0 — общий.
+    deadline_set,
     /// Запросам нужны идентификаторы (`trace_sample`).
     tracing,
     upstream_idle,

@@ -741,6 +741,79 @@ fn garbage_is_rejected_and_handshake_and_idle_timeouts_fire() {
     expect_raw_eof(&mut backend);
 }
 
+/// The gateway decides how long a program may think: the idle limit of the
+/// terminator does not cut a request that waits for its answer.
+#[test]
+fn slow_answers_outlive_the_idle_timeout() {
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    for h2 in [false, true] {
+        let mut server = Terminator::start(
+            upstream.local_addr().unwrap().port(),
+            &[("HTTP2", if h2 { "1" } else { "0" }), ("IDLE_S", "1")],
+        );
+        let port = listening_port(&mut server);
+        let config = client_config(&[if h2 { b"h2".as_slice() } else { b"http/1.1" }]);
+        let mut client = connect_tls((Ipv4Addr::LOCALHOST, port).into(), &config);
+        if h2 {
+            client.write_all(&h2_client_start()).unwrap();
+            client.write_all(&h2_get(1, "/slow")).unwrap();
+        } else {
+            client
+                .write_all(b"GET /slow HTTP/1.1\r\nHost: wsos.test\r\n\r\n")
+                .unwrap();
+        }
+        let mut backend = accept_backend(&upstream);
+        read_proxy_header(&mut backend);
+        read_http1_request(&mut backend);
+        std::thread::sleep(Duration::from_millis(3_000));
+        backend
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow")
+            .unwrap();
+        if h2 {
+            assert_eq!(h2_response(&mut client, 1), (200, b"slow".to_vec()));
+        } else {
+            let mut answer = [0u8; 42];
+            client.read_exact(&mut answer).unwrap();
+            assert!(answer.ends_with(b"\r\n\r\nslow"), "{answer:?}");
+            // The gateway closes an idle connection, the terminator follows.
+            drop(backend);
+            expect_tls_eof(&mut client, true);
+        }
+    }
+}
+
+/// A connection that waits for its next request gives its place to a new
+/// client, although the gateway, not the terminator, times it.
+#[test]
+fn answered_connection_gives_its_place_to_a_new_client() {
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let mut server = Terminator::start(
+        upstream.local_addr().unwrap().port(),
+        &[("HTTP2", "0"), ("MAX_CONNS", "1")],
+    );
+    let addr: SocketAddr = (Ipv4Addr::LOCALHOST, listening_port(&mut server)).into();
+    let config = client_config(&[b"http/1.1"]);
+    let mut first = connect_tls(addr, &config);
+    first
+        .write_all(b"GET / HTTP/1.1\r\nHost: wsos.test\r\n\r\n")
+        .unwrap();
+    let mut backend = accept_backend(&upstream);
+    read_proxy_header(&mut backend);
+    read_http1_request(&mut backend);
+    backend
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .unwrap();
+    let mut answer = [0u8; 40];
+    first.read_exact(&mut answer).unwrap();
+    // A seat is given up only after a short quiet time.
+    std::thread::sleep(Duration::from_millis(1_500));
+    let mut second = connect_tls(addr, &config);
+    expect_tls_eof(&mut first, false);
+    assert_tls_open(&mut second);
+}
+
 #[test]
 fn refused_upstream_closes_client() {
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

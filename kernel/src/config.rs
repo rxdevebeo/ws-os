@@ -428,8 +428,9 @@ const SHARE_QUEUE: bool = match option_env!("WSOS_GATEWAY_SHARE_QUEUE") {
     Some(s) => crate::smp::parse_u64(s) != 0,
     None => true,
 };
-/// `WSOS_GATEWAY_RESPONSE_TIMEOUT_MS` при сборке — для тестов с долгими
-/// ответами (`tools/test-db.sh` без KVM).
+/// Порция тела ответа и запись программе, мс; срок заголовка ответа —
+/// [`GATEWAY_DEADLINE_MS`]. `WSOS_GATEWAY_RESPONSE_TIMEOUT_MS` при сборке —
+/// для тестов с долгими ответами (`tools/test-db.sh` без KVM).
 pub const GATEWAY_RESPONSE_TIMEOUT_MS: u64 = match option_env!("WSOS_GATEWAY_RESPONSE_TIMEOUT_MS") {
     Some(s) => crate::smp::parse_u64(s),
     None => 60_000,

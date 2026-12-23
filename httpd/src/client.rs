@@ -19,8 +19,8 @@ use wsos_gateway::ring3::{
     Admitted, Begin, Begun, Event, Get, MAX_BUF, MAX_TARGET, Op, Put, Report, Settings, UPLOAD,
 };
 use wsos_gateway::{
-    Capture as _, Config, Conn as Info, Env as _, Fill as _, Flight, Instance, Metric, Outcome,
-    Phase, Read, Stop, Trace, Upstream as _, Write, accel,
+    Capture as _, Config, Conn as Info, Deadline, Env as _, Fill as _, Flight, Instance, Metric,
+    Outcome, Phase, Read, Stop, Trace, Upstream as _, Wait, Write, accel,
 };
 use wsos_http1::{Body, Method, Request, TraceContext, Upstream};
 use wsos_httpd::local::Local;
@@ -575,8 +575,13 @@ impl wsos_gateway::Env for Env {
         self.client.call(Op::Healthy, 0, &mut []) == 1
     }
 
-    fn deadline_ms(&self) -> Option<u64> {
-        Some(self.client.setup.settings.deadline_ms).filter(|&ms| ms != 0)
+    fn deadline(&self) -> Deadline {
+        let s = &self.client.setup.settings;
+        match (s.deadline_ms, s.deadline_set) {
+            (0, _) => Deadline::Off,
+            (ms, 0) => Deadline::Default(ms),
+            (ms, _) => Deadline::Set(ms),
+        }
     }
 
     fn unix_ms(&self) -> u64 {
@@ -635,14 +640,15 @@ impl wsos_gateway::Env for Env {
         up: &Upstream<'_>,
         target: u16,
         h2: bool,
-        deadline_us: u64,
+        wait: Wait,
     ) -> Option<Found> {
         let key = cache::key(request, head, up.proto, target, self.client.begun.get().epoch)?;
         if request.method == Method::Head {
             return Some(Found::Hit(cache::peek(&key)?));
         }
+        let deadline_us = clock::now_us() + wait.header_ms * 1000;
         let found = cache::lookup(&key, deadline_us, |guard| {
-            refresh(self.port, (request, head, up, h2), target, guard)
+            refresh(self.port, (request, head, up, h2), target, wait, guard)
         });
         Some(found.await)
     }
@@ -814,7 +820,13 @@ type Asked<'a> = (&'a Request, &'a [u8], &'a Upstream<'a>, bool);
 
 /// Обновляет устаревший ответ в фоне (`stale-while-revalidate`): тот же запрос
 /// к программе от имени самой машины, ответ — в кэш.
-fn refresh(port: u16, (request, head, up, h2): Asked<'_>, target: u16, guard: FillGuard) {
+fn refresh(
+    port: u16,
+    (request, head, up, h2): Asked<'_>,
+    target: u16,
+    wait: Wait,
+    guard: FillGuard,
+) {
     let fd = sys::call(Op::Local, 0, port.into(), &mut []);
     let Ok(fd) = u32::try_from(fd) else { return };
     let Some(listed) = Listed::new(Conn::new(fd), false) else {
@@ -839,7 +851,7 @@ fn refresh(port: u16, (request, head, up, h2): Asked<'_>, target: u16, guard: Fi
     wsos_httpd::task::spawn(async move {
         let _listed = listed;
         count(Metric::CacheRefreshes);
-        let completed = fetch(&env, target, &out, guard, trace.context().is_some()).await;
+        let completed = fetch(&env, target, &out, wait, guard, trace.context().is_some()).await;
         if completed.is_err() {
             count(Metric::CacheRefreshFailed);
         }
@@ -851,6 +863,7 @@ async fn fetch(
     env: &Env,
     target: u16,
     request: &[u8],
+    wait: Wait,
     guard: FillGuard,
     traced: bool,
 ) -> Result<(), ()> {
@@ -862,7 +875,7 @@ async fn fetch(
     };
     count(Metric::Upstream);
     let mut late = false;
-    let result = exchange(env, &up, request, guard, traced, &mut late).await;
+    let result = exchange(env, &up, request, wait, guard, traced, &mut late).await;
     ticket.set_outcome(match result {
         Ok(rtt_us) => Outcome::Ok { rtt_us },
         Err(()) if late => Outcome::Ignore,
@@ -880,6 +893,7 @@ async fn exchange(
     env: &Env,
     up: &Channel,
     request: &[u8],
+    wait: Wait,
     mut guard: FillGuard,
     traced: bool,
     late: &mut bool,
@@ -891,12 +905,9 @@ async fn exchange(
     }
     let sent_at = clock::now_us();
     let config = env.config();
-    let soft = config.response_timeout_ms * 1000;
-    // Жёсткий срок, как у запросов клиентов: обновление не держит место
-    // контура дольше; по сроку — не сбой экземпляра.
-    let hard = env.deadline_ms();
-    let hard = hard.map(|ms| (ms + config.deadline_grace_ms) * 1000);
-    let deadline = sent_at + hard.map_or(soft, |h| h.min(soft));
+    // Срок, как у запроса клиента: обновление не держит место контура дольше;
+    // по жёсткому сроку — не сбой экземпляра.
+    let deadline = sent_at + wait.header_ms * 1000;
     let mut buf = Vec::new();
     let mut chunk = alloc::vec![0; 16 * 1024];
     let (response, end) = loop {
@@ -906,7 +917,7 @@ async fn exchange(
                 break n;
             }
             let Some(got) = read_until(deadline, up, &mut chunk).await else {
-                if hard.is_some_and(|h| h <= soft) {
+                if wait.hard {
                     *late = true;
                     count(Metric::DeadlineExceeded);
                 }
@@ -932,7 +943,7 @@ async fn exchange(
     left = left.saturating_sub(body.len() as u64);
     while left > 0 {
         let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        let deadline = clock::now_us() + soft;
+        let deadline = clock::now_us() + config.response_timeout_ms * 1000;
         let n = read_until(deadline, up, &mut chunk[..want]).await;
         let n = n.ok_or(())??;
         capture.push(&chunk[..n]);

@@ -36,7 +36,9 @@
 //!   закрывается только по причине (запрос без keep-alive, ответ до
 //!   закрытия, отказ разбора).
 
-use crate::write_all;
+#[cfg(test)]
+use crate::WAIT_MOST_MS;
+use crate::{Deadline, Wait, write_all};
 use crate::{
     Capture, Config, Conn, Decision, Env, Fill, Flight, Found, Instance, Metric, Outcome, Phase,
     Proxy, Read, Stop, Trace, Upstream, Write,
@@ -245,13 +247,19 @@ struct World {
     violation: RefCell<Option<String>>,
     /// Срок ответа программы, мс (`None` — без срока).
     deadline: Option<u64>,
+    /// Срок общий, а не из манифеста: блок домена (5 с) его удлиняет.
+    deadline_default: bool,
 }
+
+/// `proxy_read_timeout` блоков модели, мс.
+const ROUTE_MS: u32 = 5_000;
 
 impl World {
     /// Жёсткий срок заголовка, мкс от получения запроса программой.
     fn hard_us(&self) -> Option<u64> {
+        let route = if self.domains && self.deadline_default { ROUTE_MS } else { 0 };
         self.deadline
-            .map(|ms| (ms + self.cfg.deadline_grace_ms) * 1000)
+            .map(|ms| (ms.max(route.into()) + self.cfg.deadline_grace_ms) * 1000)
     }
     /// Ожидание заголовка дольше жёсткого срока к моменту `at`.
     fn overdue(&self, at: u64) -> Option<usize> {
@@ -1211,8 +1219,12 @@ impl<'w> Env for Sim<'w> {
         self.0.below(4) != 1
     }
 
-    fn deadline_ms(&self) -> Option<u64> {
-        self.0.deadline
+    fn deadline(&self) -> Deadline {
+        match self.0.deadline {
+            None => Deadline::Off,
+            Some(ms) if self.0.deadline_default => Deadline::Default(ms),
+            Some(ms) => Deadline::Set(ms),
+        }
     }
 
     fn unix_ms(&self) -> u64 {
@@ -1265,7 +1277,7 @@ impl<'w> Env for Sim<'w> {
                 5 => Decision::Proxy(Proxy {
                     port: PORT,
                     cache: false,
-                    timeout_ms: Some(5_000),
+                    timeout_ms: Some(ROUTE_MS),
                     max_body: Some(2),
                     headers: b"X-Domain: d\r\n".to_vec(),
                     defaults: b"X-Default: 1\r\n".to_vec(),
@@ -1294,7 +1306,7 @@ impl<'w> Env for Sim<'w> {
                 Decision::Proxy(Proxy {
                     port: PORT + w.below(2) as u16 * 100,
                     cache: w.below(2) == 1,
-                    timeout_ms: (w.below(2) == 1).then_some(5_000),
+                    timeout_ms: (w.below(2) == 1).then_some(ROUTE_MS),
                     max_body: [None, Some(MAX_BODY), Some(100)][w.below(3) as usize],
                     headers: if w.below(2) == 1 {
                         b"X-Domain: d\r\n".to_vec()
@@ -1344,9 +1356,10 @@ impl<'w> Env for Sim<'w> {
         _up: &wsos_http1::Upstream<'_>,
         _target: u16,
         _h2: bool,
-        deadline_us: u64,
+        wait: Wait,
     ) -> Option<Found<Vec<Vec<u8>>, SimFill<'w>>> {
         let w = self.0;
+        let deadline_us = w.now.get() + wait.header_ms * 1000;
         // Как у ядра (`respcache::key`): только GET и HEAD без тела.
         if !w.cache
             || !matches!(request.method, Method::Get | Method::Head)
@@ -1785,6 +1798,7 @@ fn world(data: &[u8]) -> World {
         NEVER
     };
     let deadline = [None, None, Some(1_000), Some(10_000), Some(30_000)][inp.below(5) as usize];
+    let deadline_default = inp.below(2) == 1;
     let cfg = Config {
         deadline_grace_ms: 500,
         header_timeout_ms: 5_000,
@@ -1876,6 +1890,7 @@ fn world(data: &[u8]) -> World {
         stored: RefCell::new(Vec::new()),
         violation: RefCell::new(None),
         deadline,
+        deadline_default,
     }
 }
 
@@ -2835,6 +2850,44 @@ fn program_bodies_progress_until_close_and_timeouts() {
     });
     assert_eq!(status, None);
     assert!(client_bytes(&model).is_empty());
+}
+
+#[test]
+fn deadline_of_the_manifest_is_the_one_in_force() {
+    use Deadline::{Default, Off, Set};
+    let wait = |d: Deadline, route| {
+        let w = d.wait(route, 1_000);
+        (w.header_ms, w.hard, w.announced_ms)
+    };
+    assert_eq!(wait(Default(30_000), None), (31_000, true, Some(30_000)));
+    assert_eq!(wait(Default(30_000), Some(300_000)), (301_000, true, Some(300_000)));
+    assert_eq!(wait(Default(30_000), Some(5_000)), (5_000, false, Some(5_000)));
+    assert_eq!(wait(Set(600_000), None), (601_000, true, Some(600_000)));
+    assert_eq!(wait(Set(3_000), Some(300_000)), (4_000, true, Some(3_000)));
+    assert_eq!(wait(Set(600_000), Some(300_000)), (300_000, false, Some(300_000)));
+    assert_eq!(wait(Off, None), (WAIT_MOST_MS, true, None));
+    assert_eq!(wait(Off, Some(300_000)), (300_000, false, None));
+
+    // Программа молчит: когда клиент получает 504.
+    let get = b"GET /d HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let silent = |deadline, default, mode| {
+        let (model, status) = driven(get, peer_conn(false), |m| {
+            m.test_response = RefCell::new(Some(Vec::new()));
+            m.test_response_close = false;
+            m.deadline = deadline;
+            m.deadline_default = default;
+            m.domains = mode != 0;
+            m.domain_mode = Some(mode);
+            m.cfg.max_body = None;
+        });
+        assert_eq!(status, Some(504));
+        model.now.get() / 1_000
+    };
+    let near = |ms: u64, want: u64| assert!((want..want + 1_000).contains(&ms), "{ms} ms, not {want}");
+    near(silent(Some(300_000), false, 0), 300_500);
+    near(silent(None, false, 0), WAIT_MOST_MS);
+    near(silent(Some(1_000), true, 5), u64::from(ROUTE_MS) + 500);
+    near(silent(Some(1_000), false, 5), 1_500);
 }
 
 #[test]

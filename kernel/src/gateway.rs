@@ -397,13 +397,31 @@ async fn handle_pipe(end: pipe::End, port: u16) {
     metrics::GW_ACTIVE.sub(1);
 }
 
-/// Срок ответа программы, мс: `gateway_deadline_ms` манифеста (0 — без
-/// срока) или значение ядра.
-fn deadline_ms() -> Option<u64> {
-    let ms = crate::apps::get()
+/// Срок ответа программы из манифеста, мс (`gateway_deadline_ms`; 0 — без
+/// срока); `None` — ключа нет.
+fn set_deadline_ms() -> Option<u64> {
+    crate::apps::get()
         .and_then(|m| m.gateway.deadline_ms)
-        .map_or(config::GATEWAY_DEADLINE_MS, u64::from);
-    (ms > 0).then_some(ms)
+        .map(u64::from)
+}
+
+/// Сколько программе самое большее разрешено готовить ответ, мс. Без срока
+/// (0) — как с наибольшим значением ключа: зависшую программу надо увидеть.
+pub fn longest_answer_ms() -> u64 {
+    const MOST_MS: u64 = 600_000;
+    let all = match set_deadline_ms() {
+        Some(0) => return MOST_MS,
+        // Блок такой срок только сокращает.
+        Some(ms) => return ms.max(config::GATEWAY_DEADLINE_MS),
+        None => config::GATEWAY_DEADLINE_MS,
+    };
+    let routes = crate::apps::get()
+        .iter()
+        .flat_map(|m| &m.servers)
+        .flat_map(|s| s.locations.iter().map(|l| &l.directives).chain([&s.directives]))
+        .filter_map(|d| d.proxy_read_timeout_ms)
+        .max();
+    all.max(routes.unwrap_or(0).into())
 }
 
 fn counter(metric: Metric) -> &'static metrics::Counter {

@@ -220,11 +220,11 @@ async fn probe(port: u16, generation: u32, path: &str) -> Answer {
     // опрос в порядке очереди: пока другие запросы получают ответы, она
     // занята, а не зависла.
     // С запросами в работе ответы идут не чаще, чем страницы готовятся:
-    // живым считается ответивший за срок входной точки.
+    // живым считается ответивший за срок, который ответу дал манифест.
     let answering = || {
         crate::gateway::answered_within(port, ANSWER_MS)
             || (crate::gateway::in_flight(port) > 0
-                && crate::gateway::answered_within(port, crate::config::GATEWAY_DEADLINE_MS))
+                && crate::gateway::answered_within(port, crate::gateway::longest_answer_ms()))
     };
     let limit = async {
         let mut waited = u64::from(HEALTH_TIMEOUT_MS);

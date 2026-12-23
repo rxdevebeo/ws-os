@@ -1568,6 +1568,11 @@ impl Socket {
             }
             let dest = destination(ip);
             reachable(self.stack(), dest)?;
+            // Иначе программа считала бы датаграмму отправленной, а она
+            // пропала бы в стеке: QUIC и DNS по этой ошибке берут короче.
+            if data.len() > net::with(|n| n.udp_most(dest)) {
+                return Err(-EMSGSIZE);
+            }
             let to = IpEndpoint::new(dest.into(), port);
             let meter = match &owner {
                 Some(proc) if !tcp::is_local(dest) => Meter::Outbound(proc.net.clone()),

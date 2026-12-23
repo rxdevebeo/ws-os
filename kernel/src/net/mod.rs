@@ -104,6 +104,17 @@ impl Net {
             .map(|l| l.iface.context())
     }
 
+    /// Наибольшие данные датаграммы UDP на `to`: длиннее MTU smoltcp не
+    /// отправит (фрагментов IPv4 и IPv6 здесь нет), а отправителю об этом не
+    /// скажет. На свои адреса — тот же MTU: петля идёт через ту же карту.
+    pub fn udp_most(&self, to: IpAddr) -> usize {
+        use smoltcp::phy::Device;
+        let link = links::of(to).and_then(|i| self.links.iter().find(|l| l.index == i));
+        let device = link.map_or(&self.device, |l| &l.device);
+        let ip = if to.is_ipv4() { 20 } else { 40 };
+        device.capabilities().ip_mtu().saturating_sub(ip + 8)
+    }
+
     /// Есть ли у какого-нибудь адаптера то, о чём спрашивает `f`.
     fn any_device(&self, f: impl Fn(&NetDevice) -> bool) -> bool {
         f(&self.device) || self.links.iter().any(|l| f(&l.device))
