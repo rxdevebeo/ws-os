@@ -75,6 +75,7 @@ revert        full   partial  -          tools/test-revert.sh
 stop          full   partial  P14        tools/test-stop.sh
 deadline      full   partial  P5         tools/test-deadline.sh
 loop-stall    full   partial  P5         tools/test-loop-stall.sh
+bad-answers   full   partial  P5         tools/test-bad-answers.sh
 cpu-budget    full   partial  P12        tools/test-cpu-budget.sh
 keepalive     full   partial  T1         tools/test-keepalive.sh
 proxies       full   partial  T2,T3      tools/test-proxies.sh

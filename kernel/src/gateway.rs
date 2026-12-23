@@ -764,7 +764,11 @@ fn suspect_fail(port: u16) {
     }
     drop(s);
     if hung {
-        crate::apps::restart_hung(port, "gateway errors (502-504) again after quarantine");
+        // Процесс входной точки сообщает об отказах с любого ядра, а задачи
+        // программ запускает только CPU 0.
+        crate::executor::spawn_from_any(async move {
+            crate::apps::restart_hung(port, "gateway errors (502-504) again after quarantine");
+        });
     }
 }
 
