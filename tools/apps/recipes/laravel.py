@@ -70,7 +70,7 @@ require dirname(__DIR__) . '/artisan';
         s.http("POST", "/api/notes", {"title": mark}, timeout=10)
 
     def has(self, s, mark):
-        for _ in range(60):
+        for _ in range(240):  # прерванное задание очередь возвращает через 90 с
             if s.http("GET", f"/api/notes?title={mark}").json:
                 return True
             time.sleep(0.5)

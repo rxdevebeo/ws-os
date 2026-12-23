@@ -20,6 +20,8 @@ ASGI = "import pymysql\npymysql.version_info = (2, 2, 7, 'final', 0)\npymysql.in
 class Recipe(PyApp):
     versions = ("5.0.3", "5.1")
     public = True
+    # При обрыве базы рассылка завершается сама и ждёт, что её запустят снова.
+    usual = r"healthchecks-.-alerts(\[\d+\])?: exited with code 1\b"
 
     def build(self, b):
         b.unpack(f"https://github.com/healthchecks/healthchecks/archive/refs/tags/v{b.v}.tar.gz", strip=1)
@@ -40,13 +42,14 @@ class Recipe(PyApp):
                 "alerts": self.run(v, "{HERE}/manage.py", "sendalerts", "--skip-checks", memory_mib=256)}
 
     def setup(self, s):
-        s.http.headers["X-Api-Key"] = (self.pw * 2)[:32]
+        s.http.headers["X-Api-Key"] = (s.pw * 2)[:32]
 
     def main(self, s):
         s.http("GET", "/").find("(<html)")
         a = s.http("POST", "/api/v3/checks/", {"name": "hello", "tags": "hello", "timeout": 60, "grace": 60}).json
         s.http("GET", "/ping/" + a["ping_url"].rsplit("/", 1)[1])
-        assert s.http("GET", "/api/v3/checks/?tag=hello").json["checks"][0]["status"] == "up"
+        # Проверок с этим именем столько, сколько было проходов: нужна своя.
+        assert next(c for c in s.http("GET", "/api/v3/checks/?tag=hello").json["checks"] if c["ping_url"] == a["ping_url"])["status"] == "up"
 
     def write(self, s, mark):
         s.http("POST", "/api/v3/checks/", {"name": mark, "tags": mark}, timeout=15)

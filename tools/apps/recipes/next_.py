@@ -19,7 +19,7 @@ class Recipe(JsApp):
     }
     command = ("/bin/node", "{HERE}/server.js")
     # ISR переписывает собранные страницы: своя копия каталога на каждый запуск.
-    more = {"writable": ["/app/next_/.next"]}
+    more = {"writable": ["/app/next/.next"]}
 
     def main(self, s):
         import time

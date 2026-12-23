@@ -30,7 +30,7 @@ exit($app->run());
 
     def env(self, v):
         e = super().env(v)
-        return e | {"CRAFT_APP_ID": "stand", "CRAFT_ENVIRONMENT": "production", "CRAFT_SECURITY_KEY": self.pw, "CRAFT_DB_DRIVER": "mysql", "CRAFT_DB_SERVER": e["DB_HOST"], "CRAFT_DB_PORT": "3306", "CRAFT_DB_DATABASE": self.name, "CRAFT_DB_USER": self.name, "CRAFT_DB_PASSWORD": self.pw,
+        return e | {"CRAFT_ELEVATED_SESSION_DURATION": "0", "CRAFT_APP_ID": "stand", "CRAFT_ENVIRONMENT": "production", "CRAFT_SECURITY_KEY": self.pw, "CRAFT_DB_DRIVER": "mysql", "CRAFT_DB_SERVER": e["DB_HOST"], "CRAFT_DB_PORT": "3306", "CRAFT_DB_DATABASE": self.name, "CRAFT_DB_USER": self.name, "CRAFT_DB_PASSWORD": self.pw,
                     "CRAFT_ALLOW_ADMIN_CHANGES": "true", "CRAFT_ALLOW_UPDATES": "false", "CRAFT_STREAM_LOG": "true", "PRIMARY_SITE_URL": self.site, "CRAFT_RUN_QUEUE_AUTOMATICALLY": "false", "CRAFT_CP_TRIGGER": "admin", "CRAFT_OMIT_SCRIPT_NAME_IN_URLS": "true"}
 
     def token(self, a):
@@ -39,14 +39,17 @@ exit($app->run());
     def setup(self, s):
         s.http.jar.clear()
         t = self.token(s.http("GET", "/admin/login", timeout=60))
-        a = s.http("POST", "/index.php?p=admin/actions/users/login", form={"loginName": "root1", "password": s.admin, "CRAFT_CSRF_TOKEN": t}, headers={"Accept": "application/json"}, timeout=60).json
+        a = s.http("POST", "/admin/actions/users/login", form={"loginName": "root1", "password": s.admin, "CRAFT_CSRF_TOKEN": t}, headers={"Accept": "application/json"}, timeout=60).json
         s.token = a.get("csrfTokenValue") or self.token(s.http("GET", "/admin/dashboard", timeout=60))
+        if "schema" not in s.memo:
+            s.http("POST", "/admin/actions/graphql/save-schema", form={"name": "stand", "CRAFT_CSRF_TOKEN": s.token}, headers={"Accept": "application/json"}, ok=(200, 405), timeout=60)  # 405 — после перенаправления на тот же адрес
+            s.memo["schema"] = s.http("GET", "/admin/graphql/schemas").find(r'"id":"?(\d+)"?[^{}]*?"(?:title|name)":"stand"')
 
     def main(self, s):
         self.write(s, "hello")
 
     def write(self, s, mark):
-        s.http("POST", "/index.php?p=admin/actions/graphql/save-token", form={"name": mark, "accessToken": mark, "enabled": "1", "schema": "", "CRAFT_CSRF_TOKEN": s.token}, headers={"Accept": "application/json"}, timeout=20)
+        s.http("POST", "/admin/actions/graphql/save-token", form={"name": mark, "accessToken": mark, "enabled": "1", "schema": s.memo["schema"], "CRAFT_CSRF_TOKEN": s.token}, headers={"Accept": "application/json"}, ok=(200, 405), timeout=20)
 
     def has(self, s, mark):
-        return mark in s.http("GET", "/index.php?p=admin/actions/graphql/fetch-tokens" if False else "/admin/graphql/tokens").text
+        return mark in s.http("GET", "/admin/graphql/tokens").text

@@ -4,14 +4,18 @@ from _php import PhpApp
 
 class Recipe(PhpApp):
     # Ветка 2 различает MySQL и MariaDB: с драйвером mysql запросы к JSON — ошибка синтаксиса.
-    versions = ("1.8.23.1", "2.1.0")
+    # Откат с ветки 2 на 1 Flarum не поддерживает: база уже переделана.
+    versions = ("2.0.0", "2.1.0")
     root = "public"
     writable = True
-    links = {"config.php": "/data/config.php", "storage": "/data/storage", "public/assets": "/data/assets"}
-    dirs = tuple("/data/storage/" + d for d in ("cache", "formatter", "less", "locale", "logs", "sessions", "tmp", "views")) + ("/data/assets",)
+    links = {"config.php": "/data/config.php", "public/assets": "/data/assets"}
     php = ("memory_limit=256M",)
 
     def build(self, b):
+        # Кэш — у каждой версии свой: во время подмены прежняя ещё пишет в него.
+        store = f"/data/storage-{b.v}"
+        self.links = Recipe.links | {"storage": store}
+        self.dirs = tuple(f"{store}/{d}" for d in ("cache", "formatter", "less", "locale", "logs", "sessions", "tmp", "views")) + ("/data/assets",)
         b.sh("rmdir $OUT; mkdir -p $OUT")
         self.composer(b, f"composer create-project --no-install --no-interaction flarum/flarum . v{b.v} && composer config platform.php 8.4.29 && "
                          "composer install --no-dev --no-interaction --no-progress --ignore-platform-req=ext-*")

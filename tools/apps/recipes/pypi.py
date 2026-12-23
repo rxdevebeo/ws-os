@@ -19,7 +19,8 @@ class Recipe(PyApp):
                 "": self.run(v, "-m", "pypiserver", "run", "-i", "127.0.0.1", "-p", "{PORT}", "-P", ".", "-a", ".", "--server", "wsgiref", "--disable-fallback", "/data/packages")}
 
     def main(self, s):
-        self.write(s, "hello")
+        if not self.has(s, "hello"):  # пакет той же версии второй раз не принимается
+            self.write(s, "hello")
         s.http("GET", "/simple/").find("(hello)")
 
     def write(self, s, mark):

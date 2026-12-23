@@ -7,6 +7,8 @@ class Recipe(wordpress.Recipe):
     versions = ("11.4.0", "11.4.1")
     plugins = ("woocommerce/woocommerce.php",)
     memory = 448
+    # Проверяет, может ли писать в свой каталог.
+    usual = r"write to /app/woocommerce/\.well-known refused"
     php = ("memory_limit=256M",)
 
     def build(self, b):

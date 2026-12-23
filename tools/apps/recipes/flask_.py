@@ -50,7 +50,7 @@ import notes
 from rq import SimpleWorker, Queue
 while True:
     try:
-        SimpleWorker([Queue(connection=notes.redis())], connection=notes.redis()).work(with_scheduler=False, logging_level="WARNING")
+        SimpleWorker([Queue(connection=notes.redis())], connection=notes.redis(), maintenance_interval=20).work(with_scheduler=False, logging_level="WARNING")
         break
     except Exception as e:
         print("worker:", e, flush=True); time.sleep(1)
@@ -90,8 +90,10 @@ class Recipe(PyApp):
     def write(self, s, mark):
         s.http("POST", "/api/notes", {"title": mark}, timeout=10)
 
+    # Задание, взятое в работу перед сбросом питания, RQ возвращает в очередь
+    # только по сроку: полторы минуты без вестей от рабочего и обход очередей.
     def has(self, s, mark):
-        for _ in range(60):
+        for _ in range(360):
             if s.http("GET", f"/api/notes?title={mark}").json:
                 return True
             time.sleep(0.5)

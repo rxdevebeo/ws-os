@@ -70,6 +70,9 @@ wp_upgrade();
         assert s.http("GET", m["source_url"]).body[:4] == b"\x89PNG"
         p = s.http("POST", "/?rest_route=/wp/v2/posts", {"title": "Hello", "content": "<p>text</p>", "status": "publish", "featured_media": m["id"]}).json
         s.http("GET", f"/?p={p['id']}").find("(Hello)")
+        # После отката база новее кода: панель просит подтвердить её версию.
+        if "upgrade.php" in s.http("GET", "/wp-admin/").url:
+            s.http("GET", "/wp-admin/upgrade.php?step=1", timeout=60)
         s.http("GET", "/wp-admin/").find("(wp-admin-bar)")
 
     def write(self, s, mark):

@@ -10,7 +10,7 @@ SECRET_KEY, DEBUG, ALLOWED_HOSTS = E["SECRET_KEY"], False, ["*"]
 CSRF_TRUSTED_ORIGINS = [E["SITE_URL"]]
 WAGTAILADMIN_BASE_URL = E["SITE_URL"]
 MIDDLEWARE.insert(1, "whitenoise.middleware.WhiteNoiseMiddleware")
-STATIC_ROOT, MEDIA_ROOT = "/app/wagtail_/static", "/data/media"
+STATIC_ROOT, MEDIA_ROOT = "/app/wagtail/static", "/data/media"
 STORAGES["staticfiles"] = {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"}
 if E.get("DB_HOST"):
     INSTALLED_APPS += ["django.contrib.postgres"]
@@ -55,7 +55,8 @@ class Recipe(PyApp):
         s.form = self.token(s.http("GET", "/admin/pages/add/home/homepage/3/"))
 
     def main(self, s):
-        self.write(s, "hellopage")
+        if not self.has(s, "hellopage"):  # адрес страницы занят со второго раза
+            self.write(s, "hellopage")
         s.http("GET", "/hellopage/").find("(hellopage)")
         assert s.http("GET", "/static/wagtailadmin/css/core.css").body
 

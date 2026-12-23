@@ -16,6 +16,9 @@ class Recipe(PhpApp):
         self.finish(b, r'''
 $root = dirname(__DIR__);
 chdir($root);
+// Оба варианта ставятся из одного каталога install, а phpBB в конце его удаляет.
+$lock = fopen(__DIR__ . '/lock', 'c');
+flock($lock, LOCK_EX) || exit(1);
 $done = is_file('/data/config.php') && filesize('/data/config.php') > 10;
 wsos_copy(__DIR__ . '/install', $root . '/install');
 $e = fn($n) => getenv($n);

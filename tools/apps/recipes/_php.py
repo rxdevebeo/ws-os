@@ -14,6 +14,7 @@ if (str_contains($path, "\0") || str_contains($path, '//') || preg_match('#^/_st
     http_response_code(404);
     return true;
 }
+{RULES}
 $script = null; $info = '';
 if (preg_match('#^(.+?\.php)(/.*)?$#', $path, $m) && is_file($root . $m[1])) { [$script, $info] = [$m[1], $m[2] ?? '']; }
 elseif (is_dir($root . $path) && is_file($root . rtrim($path, '/') . '/index.php')) {
@@ -55,13 +56,14 @@ class PhpApp(App):
     root = ""                 # каталог сайта внутри /app/ИМЯ
     front = "/index.php"
     deny = ""                 # закрытые пути, выражение PHP с разделителями
+    rules = ""                # код PHP перед выбором файла: меняет $path
     dirs = ()                 # каталоги в /data
     links = {}                # путь в коде: куда ведёт
     memory = 320
     writable = False          # установщик пишет рядом с собой: копия кода только у задания
     instances = 2
     php = ()                  # ключи -d
-    names = None              # data_files, если сервис держит в /data тысячи файлов
+    names = 20000             # data_files: 2048 имён по умолчанию мало уже для MODX и OpenCart
 
     def finish(self, b, setup):
         home = f"/app/{self.name}"
@@ -69,7 +71,7 @@ class PhpApp(App):
             b.sh(f'rm -rf "$OUT/{path}"; mkdir -p "$(dirname "$OUT/{path}")"; ln -s "{to}" "$OUT/{path}"')
         (b.out / "_stand").mkdir(exist_ok=True)
         root = home + ("/" + self.root if self.root else "")
-        (b.out / "_stand/router.php").write_text(ROUTER.replace("{ROOT}", json.dumps(root)).replace("{DENY}", php(self.deny)).replace("{FRONT}", php(self.front)))
+        (b.out / "_stand/router.php").write_text(ROUTER.replace("{ROOT}", json.dumps(root)).replace("{DENY}", php(self.deny)).replace("{FRONT}", php(self.front)).replace("{RULES}", self.rules))
         (b.out / "_stand/setup.php").write_text("<?php\n" + COPY.replace("{DIRS}", "[" + ", ".join(php(d) for d in ("/data/tmp", *self.dirs)) + "]") + setup)
 
     def composer(self, b, command):

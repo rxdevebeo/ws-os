@@ -41,4 +41,5 @@ class Recipe(PhpApp):
         self.rpc(s, "createTask", title=mark, project_id=s.memo["project"])
 
     def has(self, s, mark):
-        return len(self.rpc(s, "searchTasks", project_id=s.memo["project"], query=f"title:{mark}")) == 1
+        # Поиск — по части названия: n1 находит и n10.
+        return [t["title"] for t in self.rpc(s, "searchTasks", project_id=s.memo["project"], query=f"title:{mark}")].count(mark) == 1

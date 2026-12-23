@@ -5,11 +5,14 @@ from _php import PhpApp
 class Recipe(PhpApp):
     versions = ("1.8.255", "1.8.256")
     root = "public"
-    links = {"storage": "/data/storage", ".env": "/data/env", "bootstrap/cache": "/data/bootstrap", "public/css/builds": "/data/css", "public/js/builds": "/data/js", "public/storage": "/data/storage/app/public", "public/modules": "/data/modules", "Modules": "/data/Modules"}
+    links = {"storage": "/data/storage", "_env": "/data/env", "bootstrap/cache": "/data/bootstrap", "public/css/builds": "/data/css", "public/js/builds": "/data/js", "public/storage": "/data/storage/app/public", "public/modules": "/data/modules", "Modules": "/data/Modules"}
     dirs = tuple("/data/storage/" + d for d in ("app/public", "app/attachment", "app/updater", "framework/cache/data", "framework/sessions", "framework/views", "logs")) + ("/data/bootstrap", "/data/css", "/data/js", "/data/modules", "/data/Modules")
 
     def build(self, b):
         b.unpack(f"https://github.com/freescout-help-desk/freescout/archive/refs/tags/{b.v}.tar.gz", strip=1)
+        # Файлы .env в выпуск не попадают: настройки — под своим именем.
+        boot = b.out / "bootstrap/app.php"
+        boot.write_text(boot.read_text().replace("return $app;", "$app->loadEnvironmentFrom('_env');\nreturn $app;"))
         self.finish(b, r'''
 chdir(dirname(__DIR__));
 $e = fn($n) => getenv($n);

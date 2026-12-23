@@ -20,8 +20,8 @@ $ls = '/data/LocalSettings.php';
 if (!is_file($ls)) {
     file_put_contents('/tmp/pass', $e('ADMIN_PASSWORD')); file_put_contents('/tmp/dbpass', $e('DB_PASSWORD'));
     $argv = ['run.php', 'install', '--confpath', '/data', '--dbtype', 'mysql', '--dbserver', $e('DB_HOST') . ':' . $e('DB_PORT'), '--dbname', $e('DB_NAME'), '--dbuser', $e('DB_USER'), '--dbpassfile', '/tmp/dbpass',
-        '--server', $e('SITE_URL'), '--scriptpath', '', '--passfile', '/tmp/pass', '--with-extensions=ParserFunctions,Cite', '--skins', 'Vector', 'Stand', 'Root1'];
-    register_shutdown_function(function () use ($ls) { is_file($ls) && file_put_contents($ls, "\n\$wgMainCacheType = CACHE_ACCEL; \$wgJobRunRate = 1; \$wgUseImageMagick = false; \$wgDiff3 = false; \$wgRateLimits = [];\n", FILE_APPEND); });
+        '--server', $e('SITE_URL'), '--scriptpath', '', '--passfile', '/tmp/pass', '--extensions=ParserFunctions,Cite', '--skins', 'Vector', 'Stand', 'Root1'];
+    register_shutdown_function(function () use ($ls) { is_file($ls) && file_put_contents($ls, "\n\$wgMainCacheType = CACHE_ACCEL; \$wgSessionCacheType = CACHE_DB; \$wgJobRunRate = 1; \$wgUseImageMagick = false; \$wgDiff3 = false; \$wgRateLimits = [];\n", FILE_APPEND); });
 } else { $argv = ['run.php', 'update', '--quick']; }
 $_SERVER['argv'] = $argv; $_SERVER['argc'] = $argc = count($argv);
 require $root . '/maintenance/run.php';

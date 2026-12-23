@@ -20,7 +20,7 @@ wsos_copy(__DIR__ . '/storage', '/data/storage'); wsos_copy(__DIR__ . '/catalog'
 if (is_file('/data/config.php') && filesize('/data/config.php') > 100) { exit; }
 touch('/data/config.php'); touch('/data/admin-config.php');
 wsos_copy(__DIR__ . '/install', $root . '/install');
-$argv = $_SERVER['argv'] = ['cli_install.php', 'install', '--username', 'root1', '--email', 'r@example.com', '--password', $e('ADMIN_PASSWORD'), '--http_server', $e('SITE_URL') . '/', '--db_driver', 'mysqli', '--db_hostname', $e('DB_HOST'), '--db_username', $e('DB_USER'), '--db_password', $e('DB_PASSWORD'), '--db_database', $e('DB_NAME'), '--db_port', $e('DB_PORT'), '--db_prefix', 'oc_', '--language', 'en-gb'];
+$argv = $_SERVER['argv'] = ['cli_install.php', 'install', '--username', 'root1', '--email', 'r@example.com', '--password', substr($e('ADMIN_PASSWORD'), 0, 20), '--http_server', $e('SITE_URL') . '/', '--db_driver', 'mysqli', '--db_hostname', $e('DB_HOST'), '--db_username', $e('DB_USER'), '--db_password', $e('DB_PASSWORD'), '--db_database', $e('DB_NAME'), '--db_port', $e('DB_PORT'), '--db_prefix', 'oc_', '--language', 'en-gb'];
 $_SERVER['argc'] = $argc = count($argv);
 chdir($root . '/install');
 register_shutdown_function(function () { if (filesize('/data/config.php') < 100) { exit(1); } });
@@ -30,7 +30,7 @@ require $root . '/install/cli_install.php';
     def setup(self, s):
         s.http.jar.clear()
         t = s.http("GET", "/admin/index.php?route=common/login").find(r"login_token=([0-9a-f]+)")
-        a = s.http("POST", f"/admin/index.php?route=common/login.login&login_token={t}", form={"username": "root1", "password": s.admin}).json
+        a = s.http("POST", f"/admin/index.php?route=common/login.login&login_token={t}", form={"username": "root1", "password": s.admin[:20]}).json
         assert "redirect" in a, a
         s.token = a["redirect"].split("user_token=")[1]
 

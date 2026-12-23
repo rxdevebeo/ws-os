@@ -6,8 +6,8 @@ class Recipe(PhpApp):
     versions = ("6.4.22", "6.4.23")
     services = ("pg",)
     root = "public"
-    links = {"storage": "/data/storage"}
-    dirs = tuple("/data/storage/" + d for d in ("app/public", "build", "database", "debugbar", "export", "framework/cache/data", "framework/sessions", "framework/views/v1", "framework/views/v2", "framework/views/twig", "logs", "upload"))
+    links = {"storage": "/data/storage", "bootstrap/cache": "/data/bootstrap"}
+    dirs = tuple("/data/storage/" + d for d in ("app/public", "build", "database", "debugbar", "export", "framework/cache/data", "framework/sessions", "framework/views/v1", "framework/views/v2", "framework/views/twig", "logs", "upload")) + ("/data/bootstrap",)
     php = ("memory_limit=384M",)
     memory = 512
 
@@ -59,4 +59,4 @@ foreach ([['migrate', ['--force' => true, '--seed' => true]], ['firefly-iii:upgr
         assert "/tags/create" not in a.url, a.plain[:300]
 
     def has(self, s, mark):
-        return any(x["name"] == mark for x in s.http("GET", f"/api/v1/autocomplete/tags?query={mark}&limit=10", headers={"Accept": "application/json"}).json)
+        return mark in s.http("GET", "/tags").text

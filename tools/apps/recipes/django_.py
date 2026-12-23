@@ -9,7 +9,9 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "site_.settings")
 from celery import Celery
 app = Celery("site_", broker=os.environ.get("BROKER"))
 app.conf.update(task_ignore_result=True, task_acks_late=True, broker_connection_retry_on_startup=True, broker_connection_timeout=4, broker_heartbeat=10,
-                broker_transport_options={"confirm_publish": True}, worker_send_task_events=False, broker_connection_max_retries=None)
+                broker_transport_options={"confirm_publish": True}, worker_send_task_events=False,
+                worker_enable_remote_control=False,  # очередь управления одна на имя узла: при замене на ходу её ещё держит прежний рабочий
+                broker_connection_max_retries=None)
 if os.environ.get("DB_CA"):
     import ssl
     app.conf.broker_use_ssl = {"ca_certs": os.environ["DB_CA"], "cert_reqs": ssl.CERT_REQUIRED, "server_hostname": os.environ["DB_HOST"]}
@@ -22,7 +24,7 @@ CSRF_TRUSTED_ORIGINS = [E["SITE_URL"]]
 INSTALLED_APPS = ["django.contrib.admin", "django.contrib.auth", "django.contrib.contenttypes", "django.contrib.sessions", "django.contrib.messages", "django.contrib.staticfiles", "notes"]
 MIDDLEWARE = ["django.middleware.security.SecurityMiddleware", "whitenoise.middleware.WhiteNoiseMiddleware", "django.contrib.sessions.middleware.SessionMiddleware", "django.middleware.common.CommonMiddleware",
               "django.middleware.csrf.CsrfViewMiddleware", "django.contrib.auth.middleware.AuthenticationMiddleware", "django.contrib.messages.middleware.MessageMiddleware"]
-ROOT_URLCONF, WSGI_APPLICATION, STATIC_URL, STATIC_ROOT = "notes.urls", None, "static/", "/app/django_/static"
+ROOT_URLCONF, WSGI_APPLICATION, STATIC_URL, STATIC_ROOT = "notes.urls", None, "static/", "/app/django/static"
 TEMPLATES = [{"BACKEND": "django.template.backends.django.DjangoTemplates", "APP_DIRS": True, "OPTIONS": {"context_processors": ["django.template.context_processors.request", "django.contrib.auth.context_processors.auth", "django.contrib.messages.context_processors.messages"]}}]
 DATABASES = {"default": {"ENGINE": "django.db.backends.postgresql", "NAME": E["DB_NAME"], "USER": E["DB_USER"], "PASSWORD": E["DB_PASSWORD"], "HOST": E["DB_HOST"], "PORT": E["DB_PORT"], "CONN_HEALTH_CHECKS": True, "CONN_MAX_AGE": 60, "OPTIONS": {"connect_timeout": 5}}
              if E.get("DB_HOST") else {"ENGINE": "django.db.backends.sqlite3", "NAME": "/data/db.sqlite3", "OPTIONS": {"timeout": 10, "transaction_mode": "IMMEDIATE", "init_command": "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL"}}}

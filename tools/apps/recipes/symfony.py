@@ -6,15 +6,15 @@ class Recipe(PhpApp):
     versions = ("3.1.0", "3.2.0")
     services = ("pg",)
     root = "public"
-    links = {"var": "/data/var"}
-    dirs = ("/data/var/log", "/data/var/cache", "/data/var/share")
-    php = ("memory_limit=256M",)
+    links = {f"var/{d}": f"/data/var/{d}" for d in ("cache", "log", "share")}  # var/assets — часть выпуска
+    dirs = ("/data/var/log", "/data/var/cache", "/data/var/share", "/data/var/sessions")
+    php = ("memory_limit=256M", "variables_order=EGPCS", "session.save_path=/data/var/sessions")  # /tmp не переживает сброс; среда — без .env: в выпуск он не идёт
     names = 20000
 
     def build(self, b):
         b.unpack(f"https://github.com/symfony/demo/archive/refs/tags/v{b.v}.tar.gz", strip=1)
         self.composer(b, "composer config platform.php 8.4.29 && APP_ENV=prod composer install --no-dev --optimize-autoloader --no-interaction --ignore-platform-req=ext-* --no-scripts; composer require --no-scripts --no-interaction --update-no-dev --ignore-platform-req=ext-* doctrine/doctrine-fixtures-bundle; "
-                         "sed -i \"s/DoctrineFixturesBundle::class => .*/DoctrineFixturesBundle::class => ['all' => true],/\" config/bundles.php; rm -f .env.local .env.local.php; APP_ENV=prod php bin/console importmap:install; APP_ENV=prod php bin/console sass:build; APP_ENV=prod php bin/console asset-map:compile; rm -rf var")
+                         "sed -i \"s/DoctrineFixturesBundle::class => .*/DoctrineFixturesBundle::class => ['all' => true],/\" config/bundles.php; composer config extra.runtime.disable_dotenv --json true; composer dump-autoload --no-dev -o --no-scripts --ignore-platform-req=ext-*; export APP_ENV=prod APP_DEBUG=0 APP_SECRET=x DATABASE_URL=sqlite:////tmp/x MAILER_DSN=null://null DEFAULT_URI=http://localhost; php bin/console importmap:install && php bin/console sass:build && php bin/console asset-map:compile && rm -rf var/cache var/dart-sass")
         self.finish(b, r'''
 chdir(dirname(__DIR__));
 require dirname(__DIR__) . '/vendor/autoload.php';
@@ -34,7 +34,7 @@ if (!is_file('/data/done')) {
         url = "sqlite:////data/app.sqlite"
         if v == "p":
             url = f"postgresql://{self.name}:{self.pw}@{t.host}:5432/{self.name}?serverVersion=18&charset=utf8" + ("&sslmode=verify-full&sslrootcert=/etc/stand-ca.pem" if t.public else "")
-        return {"APP_ENV": "prod", "APP_SECRET": self.pw, "DATABASE_URL": url, "MAILER_DSN": "null://null", "APP_SHARE_DIR": "/data/var/share", "SITE_URL": self.site, "ADMIN_PASSWORD": "x"}
+        return {"APP_ENV": "prod", "APP_SECRET": self.pw, "DATABASE_URL": url, "MAILER_DSN": "null://null", "DEFAULT_URI": self.site, "APP_SHARE_DIR": "/data/var/share", "SITE_URL": self.site, "ADMIN_PASSWORD": "x"}
 
     def setup(self, s):
         s.http.jar.clear()
@@ -48,7 +48,7 @@ if (!is_file('/data/done')) {
 
     def write(self, s, mark):
         token = s.http("GET", "/en/admin/post/new", timeout=15).find(r'name="post\[_token\]"[^>]*value="([^"]*)"')
-        a = s.http("POST", "/en/admin/post/new", form={"post[title]": mark, "post[summary]": "short text", "post[content]": "long enough content of the post", "post[publishedAt]": "2026-01-01T10:00", "post[tags]": "", "post[_token]": token}, timeout=15)
+        a = s.http("POST", "/en/admin/post/new", form={"post[title]": mark, "post[summary]": "short text", "post[content]": "long enough content of the post", "post[publishedAt]": "2026-01-01 10:00", "post[tags]": "", "post[_token]": token}, timeout=15)
         assert "/new" not in a.url, "запись не принята: " + a.plain[:300]
 
     def has(self, s, mark):

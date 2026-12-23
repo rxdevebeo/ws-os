@@ -7,6 +7,7 @@ class Recipe(PhpApp):
     links = {"include/ost-config.php": "/data/ost-config.php"}
     deny = "#^/include/#"
     php = ("error_reporting=6135",)
+    dns = True  # проверяет почтовый домен заявителя
 
     def build(self, b):
         b.unpack(f"https://github.com/osTicket/osTicket/releases/download/v{b.v}/osTicket-v{b.v}.zip", to="z")
@@ -28,9 +29,10 @@ if ($m->query("SELECT 1 FROM ost_api_key LIMIT 1")) {
         if not s.memo.get("ready"):
             s.http("GET", "/setup/install.php")
             s.http("POST", "/setup/install.php", form={"s": "prereq"})
-            a = s.http("POST", "/setup/install.php", form={"s": "install", "name": "Stand", "email": "help@example.com", "lang_id": "en_US", "fname": "Root", "lname": "One", "admin_email": "r@example.com", "username": "rootone", "passwd": s.admin, "passwd2": s.admin,
+            a = s.http("POST", "/setup/install.php", form={"s": "install", "helpdesk_url": s.http.base + "/", "name": "Stand", "email": "help@example.com", "lang_id": "en_US", "fname": "Root", "lname": "One", "admin_email": "r@example.com", "username": "rootone", "passwd": s.admin, "passwd2": s.admin,
                                                             "prefix": "ost_", "dbhost": e["DB_HOST"] + ":3306", "dbname": self.name, "dbuser": self.name, "dbpass": self.pw, "timezone": "UTC"}, timeout=120)
-            a.find("(Congratulations)")
+            import re
+            assert "Congratulations" in a.text, re.findall(r'class="error">\s*(?:<strong>)?([^<]+)', a.text)
             s.memo["ready"] = 1
         s.http.headers["X-API-Key"] = hashlib.md5(self.pw.encode()).hexdigest().upper()
         s.http.jar.clear()
@@ -44,7 +46,7 @@ if ($m->query("SELECT 1 FROM ost_api_key LIMIT 1")) {
     def write(self, s, mark):
         a = s.http("GET", "/open.php")
         t = a.find(r'name="__CSRFToken__" value="([^"]*)"')
-        form = s.http("GET", "/ajax.php/form/help-topic/2").json["html"]
+        form = s.http("GET", "/ajax.php/form/help-topic/2", headers={"Referer": s.http.base + "/open.php"}).json["html"]
         import re
         names = re.findall(r'(?:name|id)="([0-9a-f]{12,16})"', form)
         user = re.findall(r'type="(?:text|email|tel)"[^>]*?(?:name|id)="_?([0-9a-f]{12,16})"', a.text)

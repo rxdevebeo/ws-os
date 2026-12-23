@@ -13,6 +13,7 @@ class Recipe(PhpApp):
     links = {"tmp": "/data/lime-tmp", "upload": "/data/upload", "application/config/security.php": "/data/security.php"}
     dirs = ("/data/lime-tmp/assets", "/data/lime-tmp/runtime", "/data/lime-tmp/upload", "/data/upload")
     deny = "#^/(application|vendor|docs|tests)/|^/upload/surveys/.*/fu_#"
+    writable = True
     memory = 384
     names = 20000
 

@@ -7,17 +7,22 @@ class Recipe(PhpApp):
     services = ("pg",)
     root = "web"
     front = "/app.php"
-    links = {"var": "/data/var", "data": "/data/bag", "web/assets/images": "/data/images", "app/config/parameters.yml": "/data/parameters.yml"}
-    dirs = ("/data/var/cache", "/data/var/logs", "/data/var/sessions", "/data/bag/db", "/data/images")
+    links = {"data": "/data/bag", "web/assets/images": "/data/images", "app/config/parameters.yml": "/data/parameters.yml"}
+    dirs = ("/data/logs", "/data/sessions", "/data/bag/db", "/data/images")
     php = ("memory_limit=320M", "error_reporting=22527")
     names = 20000
 
     def build(self, b):
         b.unpack(f"https://github.com/wallabag/wallabag/releases/download/{b.v}/wallabag-{b.v}.tar.gz", strip=1)
         b.sh("cp $OUT/app/config/parameters.yml.dist $OUT/app/config/parameters.dist.yml 2>/dev/null || cp $OUT/app/config/parameters.yml $OUT/app/config/parameters.dist.yml")
+        # Кэш — свой у каждой версии: старая работает, пока готовится новая, а
+        # после сброса он остаётся (cache:clear второй раз ломает сам себя).
+        self.links = Recipe.links | {"var/cache": f"/data/cache-{b.v}", "var/logs": "/data/logs", "var/sessions": "/data/sessions"}
+        b.sh("rm -rf $OUT/var; mkdir $OUT/var")
         self.finish(b, r'''
 $root = dirname(__DIR__);
 chdir($root);
+@mkdir(readlink("$root/var/cache"));
 require $root . '/vendor/autoload.php';
 $e = fn($n) => getenv($n);
 $p = Symfony\Component\Yaml\Yaml::parseFile($root . '/app/config/parameters.dist.yml');
@@ -29,7 +34,6 @@ $k = new AppKernel('prod', false);
 $app = new Symfony\Bundle\FrameworkBundle\Console\Application($k);
 $app->setAutoExit(false);
 $run = fn(array $a) => $app->run(new Symfony\Component\Console\Input\ArrayInput($a + ['--no-interaction' => true]));
-$run(['command' => 'cache:clear']);
 if (!is_file('/data/done')) { $run(['command' => 'wallabag:install']) === 0 || exit(1); touch('/data/done'); } else { $run(['command' => 'doctrine:migrations:migrate']) === 0 || exit(1); }
 ''')
 

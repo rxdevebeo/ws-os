@@ -1,4 +1,4 @@
-"""FreshRSS: категории лент через веб."""
+"""FreshRSS: подписки через API."""
 from _php import PhpApp
 
 
@@ -11,7 +11,7 @@ class Recipe(PhpApp):
 
     def build(self, b):
         b.unpack(f"https://github.com/FreshRSS/FreshRSS/archive/refs/tags/{b.v}.tar.gz", strip=1)
-        b.sh("mkdir -p $OUT/_stand; mv $OUT/data $OUT/_stand/data")
+        b.sh("mkdir -p $OUT/_stand; mv $OUT/data $OUT/_stand/data; sed -i 's/transformer(getopt(/transformer(stand_getopt(/I' $OUT/cli/CliOptionsParser.php; grep -q stand_getopt $OUT/cli/CliOptionsParser.php")
         self.finish(b, r'''
 $root = dirname(__DIR__);
 wsos_copy(__DIR__ . '/data', '/data/rss');
@@ -20,9 +20,12 @@ $e = fn($n) => getenv($n);
 if (is_file('/data/rss/config.php') && is_file('/data/rss/users/root1/config.php')) { echo "готово\n"; exit; }
 $pg = $e('DB_HOST') !== '127.0.0.1';
 $first = !is_file('/data/rss/config.php');
-$argv = $_SERVER['argv'] = $first ? array_merge(['do-install.php', '--default-user', 'root1', '--auth-type', 'form', '--base-url', $e('SITE_URL'), '--language', 'en', '--title', 'Stand', '--disable-update'],
-    $pg ? ['--db-type', 'pgsql', '--db-host', $e('DB_HOST') . ':5432', '--db-user', $e('DB_USER'), '--db-password', $e('DB_PASSWORD'), '--db-base', $e('DB_NAME'), '--db-prefix', 'f_'] : ['--db-type', 'sqlite'])
-  : ['create-user.php', '--user', 'root1', '--password', $e('ADMIN_PASSWORD'), '--no-default-feeds'];
+$o = $first ? ['default-user' => 'root1', 'auth-type' => 'form', 'base-url' => $e('SITE_URL'), 'language' => 'en', 'title' => 'Stand', 'api-enabled' => 'true', 'disable-update' => 'true']
+    + ($pg ? ['db-type' => 'pgsql', 'db-host' => $e('DB_HOST') . ':5432', 'db-user' => $e('DB_USER'), 'db-password' => $e('DB_PASSWORD'), 'db-base' => $e('DB_NAME'), 'db-prefix' => 'f_'] : ['db-type' => 'sqlite'])
+  : ['user' => 'root1', 'password' => $e('ADMIN_PASSWORD'), 'api-password' => $e('ADMIN_PASSWORD')];
+$argv = $_SERVER['argv'] = [$first ? 'do-install.php' : 'create-user.php'];
+// getopt() видит только настоящую командную строку, а пароли в неё не пишут.
+function stand_getopt() { return $GLOBALS['o']; }
 $_SERVER['argc'] = $argc = count($argv);
 require $root . '/cli/' . $argv[0];
 ''')
@@ -32,29 +35,17 @@ require $root . '/cli/' . $argv[0];
         p = super().programs(v)
         return {"setup0": dict(p["setup"]), **p}
 
-    def token(self, a):
-        return a.find(r'name="_csrf" value="([^"]*)"')
-
     def setup(self, s):
-        s.http.jar.clear()
-        # Вход — вызовом с хешем в браузере; API с паролем проще.
-        a = s.http("GET", "/i/?c=auth&a=formLogin&u=root1&p=" + s.admin + "&unsafe=1", ok=None)
-        import re
-        j = s.http("GET", "/i/?c=javascript&a=nonce&user=root1").json
-        s.nonce = j
-        hashed = self.hash(j["salt1"], j["nonce"], s.admin)
-        s.http("POST", "/i/?c=auth&a=login", form={"_csrf": self.token(s.http("GET", "/i/?c=auth&a=login")), "username": "root1", "challenge": hashed})
-        s.token = self.token(s.http("GET", "/i/?c=subscription&a=add"))
-
-    def hash(self, salt, nonce, password):
-        import crypt_
-        return crypt_.bcrypt(crypt_.bcrypt(password, salt) and nonce + crypt_.bcrypt(password, salt), crypt_.salt(4))
+        s.http.headers.pop("Authorization", None)
+        s.http.headers["Authorization"] = "GoogleLogin auth=" + s.http("POST", "/api/greader.php/accounts/ClientLogin", form={"Email": "root1", "Passwd": s.admin}).find(r"Auth=(\S+)")
 
     def main(self, s):
+        s.http("GET", "/i/", headers={"Authorization": ""}).find("(<html)")
         self.write(s, "hello")
 
     def write(self, s, mark):
-        s.http("POST", "/i/?c=category&a=create", form={"_csrf": s.token, "new-category": mark}, timeout=15)
+        opml = f'<?xml version="1.0"?><opml version="2.0"><head><title>s</title></head><body><outline text="{mark}"><outline text="{mark}" type="rss" xmlUrl="http://stand.example.com/{mark}.xml"/></outline></body></opml>'
+        s.http("POST", "/api/greader.php/reader/api/0/subscription/import", raw=opml.encode(), headers={"Content-Type": "text/xml"}, timeout=15)
 
     def has(self, s, mark):
-        return mark in s.http("GET", "/i/?c=subscription").text
+        return mark in s.http("GET", "/api/greader.php/reader/api/0/subscription/list?output=json").text

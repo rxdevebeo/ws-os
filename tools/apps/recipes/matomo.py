@@ -18,6 +18,9 @@ class Recipe(PhpApp):
 $root = dirname(__DIR__);
 foreach (scandir(__DIR__ . '/config') as $n) { if (is_file(__DIR__ . "/config/$n")) { copy(__DIR__ . "/config/$n", "/data/config/$n"); } }
 wsos_copy(__DIR__ . '/config', '/data/config');
+// Отчёты по запросу браузера Matomo считает запросом к самому себе: у `php -S`
+// один работник, он ждал бы себя. Посещения видны и без отчётов.
+file_put_contents('/data/config/common.config.ini.php', "; <?php exit; ?>\n[General]\nenable_browser_archiving_triggering = 0\nbrowser_archiving_disabled_enforce = 1\n");
 foreach (['matomo.js', 'piwik.js'] as $n) { copy(__DIR__ . "/$n", "/data/$n"); }
 if (is_file('/data/config/config.ini.php')) {
     $argv = $_SERVER['argv'] = ['console', 'core:update', '--yes', '--no-interaction'];

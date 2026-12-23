@@ -10,6 +10,8 @@
   group.py rollback ГРУППА                 вернуть прежний выпуск с перезагрузкой
   group.py trace  ГРУППА [--only …]        те же программы и основной сценарий здесь, под strace:
                                            какие вызовы не входят в профиль
+  group.py cycle  ГРУППА [--from ШАГ] [--without …]   всё по порядку: прежние версии и сбои,
+                                           обновление на ходу, откат, снова новые, вариант T
   group.py show   ГРУППА                   манифест группы
 
 Рецепт сервиса — recipes/ИМЯ.py, класс Recipe(App). Вариант l — данные на
@@ -21,6 +23,7 @@
 5 минут; reset — сброс питания; denied — отказы защиты в логе. Во время сбоев
 в каждый сервис идёт запись; подтверждённая запись не должна пропасть.
 """
+import contextlib, copy
 import argparse, concurrent.futures as cf, fcntl, hashlib, http.cookiejar, importlib.util, inspect, json, os, pathlib, re, shutil
 import subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 
@@ -34,8 +37,19 @@ TLS_PORTS = {"valkey": 6380, "rabbit": 5671}
 PINS = HERE / "pins.txt"
 GROUPS = {
     "go": "grafana mattermost pocketbase miniflux listmonk vikunja gotify memos navidrome filebrowser authelia gitea",
-    "js": "next_ nuxt svelte remix astro express nest fastify hono elysia",
-    "py": "django_ wagtail_ healthchecks datasette_ fastapi_ flask_ mealie pypi",
+    "js": "next nuxt svelte remix astro express nest fastify hono elysia",
+    "js2": "ghost wikijs hedgedoc etherpad kuma nodered nodebb umami actual",
+    "py": "django wagtail healthchecks datasette fastapi flask mealie pypi",
+    "native": "vaultwarden meilisearch lemmy petclinic aspnet",
+    "js3": "directus outline strapi payload medusa",
+    "js4": "n8n rocket",
+    "js5": "calcom",
+    "py2": "netbox saleor pretix",
+    "py3": "baserow paperless openwebui labelstudio",
+    "ruby": "rails redmine",
+    "ruby2": "discourse mastodon chatwoot zammad",
+    "php5": "ninja akaunting shopware magento",
+    "php4": "espocrm dolibarr suitecrm mautic",
     "php3": "nextcloud matomo laravel symfony freescout kanboard freshrss firefly wallabag",
     "php2": "mediawiki moodle prestashop opencart modx statamic craft osticket limesurvey",
     "php1": "wordpress woocommerce joomla drupal phpbb flarum bookstack grav dokuwiki",
@@ -102,7 +116,7 @@ class Build:
 
 def stamp_of(app):
     """Отпечаток сборки: правка сценария пересборки не требует."""
-    skip = {"setup", "main", "write", "has", "programs", "env", "form", "token", "rpc", "login", "hash"}
+    skip = {"names", "memory", "setup", "main", "write", "has", "programs", "env", "form", "token", "rpc", "login", "hash"}
     parts = []
     for c in type(app).__mro__:
         for k, x in sorted(vars(c).items()):
@@ -110,7 +124,7 @@ def stamp_of(app):
                 continue
             parts.append(inspect.getsource(x) if inspect.isfunction(x) else f"{k}={x!r}")
         if c is not object and c is not App:
-            parts += [x for k, x in sorted(vars(sys.modules[c.__module__]).items()) if k.isupper() and isinstance(x, str)]
+            parts += [x if isinstance(x, str) else repr(x) for k, x in sorted(vars(sys.modules[c.__module__]).items()) if k.isupper() and isinstance(x, (str, dict, tuple))]
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
@@ -218,6 +232,8 @@ class App:
     services = ()
     variants = ("l", "p")
     public = False  # есть ли вариант T
+    dns = False     # сервису нужны имена и без варианта T
+    usual = ""      # отказы в логе, которые сервису не мешают: образец
 
     # Сборка: файлы — в b.out, в выпуске это /app/ИМЯ.
     def build(self, b): ...
@@ -251,7 +267,8 @@ class Target:
 
 
 def load(name):
-    path = HERE / "recipes" / f"{name}.py"
+    # Рецепт с именем пакета Python назван с «_»: иначе он закрыл бы сам пакет.
+    path = next(p for p in (HERE / "recipes" / f"{name}.py", HERE / "recipes" / f"{name}_.py") if p.exists())
     spec = importlib.util.spec_from_file_location("recipe_" + name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -304,6 +321,7 @@ file_locks = true
 listen = ["3306"]
 memory_mib = 1536
 threads = 160
+data_files = 20000
 """
 
 
@@ -331,6 +349,7 @@ def manifest(group, apps, public, old=False):
     target = Target(public)
     if local_mariadb(apps):
         text.append(MARIADB)
+    always = b"restart_always" in (WORK / "wsos").read_bytes() if (WORK / "wsos").exists() else True
     for (name, v), (app, port, db) in layout(group).items():
         if name not in apps:
             continue
@@ -344,25 +363,32 @@ def manifest(group, apps, public, old=False):
                 base["seal"] = suffix == ""
                 if suffix == "":
                     base["port"] = port
+                elif always:  # обработчики очередей выходят с кодом 0, потеряв базу
+                    base["restart_always"] = True
             else:
                 base["before"] = f"{name}-{v}"
             if suffix:
                 base["data"] = f"{name}-{v}"
             keys = {**base, **keys}
             # В command порт подставит система: у второго экземпляра он свой.
-            keys["env"] = [f"{k}={x}".replace("{PORT}", str(port)) for k, x in ({"HOME": "/data"} | keys.pop("env", {})).items()]
+            keys["env"] = [f"{k}={x}".replace("{PORT}", str(port)) for k, x in ({"HOME": "/data"} | keys.pop("env", {})).items() if (k, x) != ("PORT", "{PORT}")]  # PORT даёт система
             if v == "p" and app.services and "outbound" not in keys:
                 keys["outbound"] = [target.rule(s) for s in app.services] + (["dns"] if public else [])
+            if app.dns:
+                keys["outbound"] = list(dict.fromkeys([*keys.get("outbound", []), "dns"]))
             if keys.get("data") is None:
                 keys.pop("data", None)
             body = "\n".join(f"{k} = {toml(x)}" for k, x in keys.items() if x is not None)
             text.append(f"[{kind}.{name}-{v}{suffix and '-' + suffix}]\n{body}\n")
+    # Все запросы стенда — с одного адреса: решение по нему закрыло бы прогон.
+    # Сами события видны командой breaches.
+    text.append("[signal.breach]\nsoft_at = 0\nhard_at = 0\n")
     return "\n".join(text)
 
 
 def base_dir(group):
     """Общая база группы; у Go — только сертификаты и часовые пояса."""
-    kind = {"go": "bun", "php1": "php", "php2": "php", "php3": "php", "php4": "php", "js": "node", "py": "python"}.get(group, group)
+    kind = {"go": "bun", "php1": "php", "php2": "php", "php3": "php", "php4": "php", "php5": "php", "js3": "node", "js4": "node", "js": "node", "js2": "node", "js5": "node", "py": "python", "py2": "python", "py3": "python", "ruby2": "ruby", "native": "python"}.get(group, group)
     return WORK / "base" / kind
 
 
@@ -380,14 +406,19 @@ def deploy(group, args):
     if local_mariadb(apps):
         shared_mariadb(release, apps)
     shutil.copy(REPO / "userland/js/apps-stand.js", release)
-    file = WORK / f"{group}.toml"
-    file.write_text(manifest(group, apps, args.public, args.old))
-    file.chmod(0o600)
     services(group, apps)
+    return ship(group, release, manifest(group, apps, args.public, args.old), group, ["--live"] if args.live else [])
+
+
+def ship(group, release, text, name, flags):
+    """Каталог и манифест — на машину; без --live — с перезагрузкой."""
+    file = WORK / f"{name}.toml"
+    file.write_text(text)
+    file.chmod(0o600)
     command = [WORK / "wsos", "deploy", f"wsos@{SUT}", "--manifest", file, "--app", release, "--base", base_dir(group), "--untested",
-               "--skip-native-check", "--hold", "--work", WORK / "bundle"] + (["--live"] if args.live else []) + (
+               "--skip-native-check", "--hold", "--work", WORK / "bundle", *flags] + (
         ["--kernel", WORK / "kernel"] if (WORK / "kernel").exists() else [])
-    if "trial held" in console("release"):
+    if re.search(r"trial (held|boot|running)", console("release")):
         console("release", "confirm")
     began = time.time()
     r = subprocess.run(command, env=ssh_env(), cwd=WORK, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -400,23 +431,80 @@ def deploy(group, args):
 
 
 def stand(*args):
-    subprocess.run(["/srv/stand/stand.sh", *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Соседний прогон мог как раз перезапускать службы.
+    for n in range(8):
+        r = subprocess.run(["/srv/stand/stand.sh", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if not r.returncode:
+            return
+        time.sleep(8)
+    raise RuntimeError(f"stand.sh {' '.join(args)}: {r.stdout[-300:]}")
 
 
-def services(group, apps):
+def services(group, apps, shift=0):
     """Службы группы запущены, у каждого варианта p есть своя база."""
     stand("start", "pg", "mariadb", "valkey", "mailpit", *extra(apps))
     for (name, v), (_, _, db) in layout(group).items():
         if name in apps and v == "p":
-            stand("app", name, str(db))
+            stand("app", name, str(db + shift))
 
 
-def fresh(group, apps):
+def wipe(group, apps):
+    """Перед циклом: пустой том машины, пустые базы, забытые поля сценариев.
+
+    Сначала — выпуск без программ: прежние тут же установились бы заново.
+    """
+    for name in apps:
+        for v in "lp":
+            (WORK / "state" / f"{name}-{v}.json").unlink(missing_ok=True)
+    release = WORK / "release/empty"
+    release.mkdir(parents=True, exist_ok=True)
+    shutil.copy(REPO / "userland/js/apps-stand.js", release)
+    ship(group, release, manifest(group, [], False), "empty", [])
+    tar = subprocess.run(["tar", "cf", "-", "-T", "/dev/null"], stdout=subprocess.PIPE, check=True).stdout
+    print("том:", console("volume", "import", "--replace", data=tar).strip()[-300:], flush=True)
+    booted()
+    for name in re.findall(r"^\s*(before-\S+)", console("volume", "snapshots"), re.M):
+        console("volume", "drop", name, timeout=300)
+    fresh(group, apps)
+
+
+def fresh(group, apps, shift=0):
     """Чистые внешние базы: перед первой установкой и после трассы."""
     for (name, v), (_, _, db) in layout(group).items():
         if name in apps and v == "p":
-            stand("drop", name, str(db))
-            stand("app", name, str(db))
+            stand("drop", name, str(db + shift))
+            stand("app", name, str(db + shift))
+
+
+# Базы Valkey у трассы — не те, что у машины WS-OS: номера у всех групп одни,
+# и трасса одной группы стёрла бы очередь другой, идущей на машине.
+TRACED = 32
+
+
+CYCLE = {
+    "old": ["deploy --old", "run --steps main,restart,services,cut,reset,denied"],
+    "live": ["deploy --live", "run --steps main,denied"],
+    "back": ["rollback", "run --steps main"],
+    "new": ["deploy --live", "run --steps main,long,denied"],
+    "public": ["deploy --public --live", "run --public --steps main,services,denied"],
+}
+
+
+def cycle(group, args):
+    """Шаг с отказом выпуска обрывает цикл; отказ одного сервиса — нет."""
+    if args.start == "old":
+        wipe(group, chosen(group, args))
+    for name in list(CYCLE)[list(CYCLE).index(args.start):]:
+        for command in CYCLE[name]:
+            print(f"=== {group} {name}: {command}", flush=True)
+            verb, *flags = command.split()
+            chosen_ = [f"--{k}={v}" for k in ("only", "without") if (v := getattr(args, k))]
+            if subprocess.run([sys.executable, __file__, verb, group, *flags, *chosen_]).returncode:
+                print(f"=== {group} {name}: ОБРЫВ", flush=True)
+                return 1
+    console("release", "confirm")
+    print(f"=== {group}: конец", flush=True)
+    return 0
 
 
 def booted():
@@ -441,11 +529,11 @@ def ssh_env():
             "WSOS_RELEASE_KEY": str(WORK / "keys/release"), "WSOS_REPO": str(REPO)}
 
 
-def console(*command, timeout=60):
+def console(*command, timeout=60, data=None):
     return subprocess.run(["ssh", "-F", "/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={WORK}/keys/known_hosts",
                            "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=5",
-                           "-i", WORK / "keys/client", f"wsos@{SUT}", *command], capture_output=True, text=True, timeout=timeout,
-                          stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace").stdout
+                           "-i", WORK / "keys/client", f"wsos@{SUT}", *command], capture_output=True, timeout=timeout,
+                          input=data or b"").stdout.decode("utf-8", errors="replace")
 
 
 def chosen(group, args):
@@ -479,7 +567,7 @@ class State:
         n = 0
         self.last_ok = time.time()
         while not self.stop.is_set():
-            mark = f"{run}n{n}"
+            mark = f"{run}n{n:04}"  # одной длины: иначе n1 находится внутри n10
             n += 1
             try:
                 self.app.write(self, mark)
@@ -494,7 +582,8 @@ class State:
 
 
 def short(e):
-    return f"{type(e).__name__}: {e}".replace("\n", " ")[:400]
+    text = f"{type(e).__name__}: {e}".replace("\n", " ")
+    return text if len(text) < 700 else text[:120] + " … " + text[-560:]  # причина чаще в конце
 
 
 def each(states, call, limit=150):
@@ -559,11 +648,15 @@ def fault(states, act, settle=60):
             r["error"] = f"не ожил за {settle} с: {list(s.errors)[-1:]}"
         else:
             try:
-                lost = [m for m in s.confirmed if not s.app.has(s, m)]
+                for m in s.confirmed:
+                    if not s.app.has(s, m):
+                        lost.append(m)
+                        if len(lost) == 3:  # has ждёт очередь до двух минут
+                            break
             except Exception as e:
                 r["error"] = "проверка записей: " + short(e)
         if lost:
-            r["error"] = f"потеряно {len(lost)} из {len(s.confirmed)}: {lost[:3]}"
+            r["error"] = f"потеряно {len(lost)}{'+' * (len(lost) == 3)} из {len(s.confirmed)}: {lost}"
         out[s.id] = r
     return out
 
@@ -584,18 +677,23 @@ def trace(group, args):
     """Программы группы здесь же, в той же базе и с тем же окружением: лишние вызовы видны разом."""
     import shlex
     lists, names = profiles(), chosen(group, args)
+    # Базы — с теми же именами, что у машины WS-OS: трасса их пересоздаёт.
+    if subprocess.run(["pgrep", "-f", f"group.py cycle {group}( |$)"], stdout=subprocess.DEVNULL).returncode == 0:
+        sys.exit(f"идёт цикл группы {group}: трасса испортила бы его базы")
 
     def one(item):
         (name, v), (app, port, db) = item
+        app = copy.copy(app)  # варианты идут рядом, а адреса у них свои
         port += 1000 * (1 + list(GROUPS).index(group))  # трассы разных групп идут рядом
-        db += 32  # и базы Valkey — не те, что у машины WS-OS
+        db += TRACED
         app.target, app.pw, app.db, app.port, app.site = Target(False), password(), db, port, f"http://127.0.0.1:{port}"
         root = WORK / "trace" / f"{name}-{v}"
         shutil.rmtree(root, ignore_errors=True)
         (root / "data").mkdir(parents=True)
         version = app.version = app.versions[1]
         run, out, profile = [], [], app.profile
-        jail = ["bwrap", "--die-with-parent", *sum((["--ro-bind", x, f"/{x.name}"] for x in base_dir(group).iterdir() if x.name != "data"), []), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+        jail = ["bwrap", "--die-with-parent", *sum((["--ro-bind", x, f"/{x.name}"] for x in base_dir(group).iterdir() if x.name != "data"), []), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/etc",
+                *sum((["--ro-bind", x, f"/etc/{x.name}"] for x in (base_dir(group) / "etc").iterdir() if x.name != "resolv.conf"), []), "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
                 "--bind", root / "data", "/data"]
         code = WORK / "files" / name / version
         programs = sorted(app.programs(v).items(), key=lambda i: (not i[1].get("job"), i[0] == ""))
@@ -610,14 +708,14 @@ def trace(group, args):
                 log = (root / f"{suffix or 'main'}.log").open("w")
                 child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
                 if keys.get("job"):
-                    out.append(f"задание {suffix}: код {child.wait(60)}")
+                    out.append(f"задание {suffix}: код {child.wait(2400)}")
                 else:
                     run.append(child)
             s = State(app, v, port, db)
             s.url = s.http.base = f"http://127.0.0.1:{port}"
             s.memo = {}
             try:
-                ready(s, 60, lambda: run[-1].poll() is None)
+                ready(s, 240, lambda: run[-1].poll() is None)
                 app.setup(s)
                 app.main(s)
                 app.write(s, "trace1")
@@ -651,12 +749,12 @@ def trace(group, args):
     # Вариант l у PHP — тот же код с той же MariaDB: здесь хватает p.
     items = [i for i in layout(group).items() if i[0][0] in names and not (i[0][1] == "l" and local_mariadb([i[0][0]]))]
     build_all(names)
-    services(group, names)
-    fresh(group, names)
+    services(group, names, TRACED)
+    fresh(group, names, TRACED)
     with cf.ThreadPoolExecutor(8) as pool:
         for line in pool.map(one, items):
             print(line, flush=True)
-    fresh(group, names)
+    fresh(group, names, TRACED)
 
 
 def own_copy(code, to):
@@ -676,7 +774,12 @@ def programs_path(line):
 
 def run(group, args):
     names = chosen(group, args)
-    states = [State(app, v, port, db) for (name, v), (app, port, db) in layout(group).items() if name in names and (args.variant or v) == v]
+    states = []
+    for (name, v), (app, port, db) in layout(group).items():
+        if name in names and (args.variant or v) == v:
+            app = copy.copy(app)  # у варианта свои адреса и порт
+            app.target, app.pw, app.db, app.port, app.site = Target(args.public), password(), db, port, f"http://{SUT}:{port}"
+            states.append(State(app, v, port, db))
     steps = args.steps.split(",")
     results = {s.id: {} for s in states}
 
@@ -722,16 +825,19 @@ def run(group, args):
             subprocess.run([WORK / "reset"], check=True)
             time.sleep(5)
             for s in alive:
-                ready(s)
+                with contextlib.suppress(Failed):  # кто не ожил, скажет fault
+                    ready(s)
         record("reset", fault(alive, reset, 90))
         # Три сброса за час ядро приняло бы за цикл падений.
         console("boot", "confirm")
     if "denied" in steps:
         lines = [l for l in console("log", "4000").splitlines() if " metrics: " not in l]
-        bad = re.compile(r"outside profile|EACCES|: killed|not in the manifest|out of memory|ENOBUFS|panicked|EXCEPTION|exited with code|crash loop", re.I)
+        bad = re.compile(r"outside profile|EACCES|: killed|not in the manifest|out of memory|ENOBUFS|panicked|(?-i:EXCEPTION)|exited with code|crash loop", re.I)
+        # Прежние процессы при подмене выпуска; проверка обновлений и статистика — в интернет.
+        usual = re.compile(r"\(SIGTERM\)|exited with code 143|: outbound .* is not in the manifest", re.I)
         out = {}
         for s in states:
-            mine = [l for l in lines if re.search(rf"\b{re.escape(s.id)}\b", l) and bad.search(l) and not l.endswith("exited with code 0")]
+            mine = [l for l in lines if re.search(rf"\b{re.escape(s.id)}\b", l) and bad.search(l) and not l.endswith("exited with code 0") and not usual.search(l) and not (s.app.usual and re.search(s.app.usual, l))]
             kinds = {}
             for l in mine:
                 k = re.sub(r"^\S+ \S+ ", "", l)
@@ -739,12 +845,17 @@ def run(group, args):
                 kinds[k] = kinds.get(k, 0) + 1
             out[s.id] = {"error": json.dumps(kinds, ensure_ascii=False)} if kinds else {}
         record("denied", out)
+        # Отказ мог принести решение по адресу стенда: оно закрыло бы ему порты.
+        for l in console("bans").splitlines():
+            if l.startswith("ban "):
+                print("решение снято:", l)
+                console("unban", l.split()[1])
     print(f"итого без ошибок: {sum(not any(x.get('error') for x in r.values()) for r in results.values())} из {len(results)}")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["build", "deploy", "run", "show", "trace", "rollback", "fresh"])
+    p.add_argument("command", choices=["build", "deploy", "run", "show", "trace", "rollback", "fresh", "cycle"])
     p.add_argument("group", choices=GROUPS)
     p.add_argument("names", nargs="*")
     for flag in ("--old", "--live", "--public", "--force"):
@@ -752,6 +863,7 @@ def main():
     p.add_argument("--only")
     p.add_argument("--without")
     p.add_argument("--variant")
+    p.add_argument("--from", dest="start", choices=list(CYCLE), default="old")
     p.add_argument("--steps", default="main,restart,services,cut,reset,denied")
     args = p.parse_args()
     WORK.mkdir(exist_ok=True)
@@ -760,9 +872,14 @@ def main():
     elif args.command == "deploy":
         sys.exit(deploy(args.group, args))
     elif args.command == "rollback":
-        print(console("release", "rollback").strip())
-        console("reboot", "now")
-        sys.exit(booted())
+        out = console("release", "rollback").strip()
+        print(out)
+        # Подменённый на ходу выпуск ядро возвращает само.
+        if "without a reboot" not in out:
+            console("reboot", "now")
+            sys.exit(booted())
+    elif args.command == "cycle":
+        sys.exit(cycle(args.group, args))
     elif args.command == "fresh":
         fresh(args.group, chosen(args.group, args))
     elif args.command == "trace":
