@@ -33,6 +33,9 @@ start_server() {
     # процессора — так видно, где ядро упало, если оно не успело ничего сказать.
     rm -f "$log.reset"
     [[ -n ${NETDEV:-} ]] || (source tools/env.sh && free_port "$HOST_PORT" $((HOST_PORT + 1))) || fail "порты заняты"
+    # Лог прошлой загрузки очищается до запуска: фоновый процесс сделает это
+    # позже, и цикл ниже нашёл бы в прежнем логе строку о готовности.
+    : >"$log"
     QMP_PORT=$((HOST_PORT + 4)) IMG=$img ${QEMU_WRAP:-} tools/qemu.sh -d cpu_reset -D "$log.reset" </dev/null >"$log" 2>&1 &
     qemu=$!
     # Всё, что тест запустил в фоне (nbd-faults.py и другое), и stop_tpm
