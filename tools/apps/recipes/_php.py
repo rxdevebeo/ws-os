@@ -39,6 +39,15 @@ return true;
 '''
 
 COPY = r'''
+// Собранный кэш — свой у каждой версии: после отката прежний код не прочтёт
+// чужой, а перезагрузка не ждёт сборки заново. $warm возвращает код выхода.
+function wsos_cache(string $link, callable $warm): void {
+    $dir = readlink($link);
+    if (is_file("$dir/.ready")) { return; }
+    is_dir($dir) || mkdir($dir, 0755, true);
+    $warm() === 0 || exit(1);
+    touch("$dir/.ready");
+}
 function wsos_copy(string $from, string $to): void {
     is_dir($to) || mkdir($to, 0755, true);
     foreach (array_diff(scandir($from), ['.', '..']) as $n) {

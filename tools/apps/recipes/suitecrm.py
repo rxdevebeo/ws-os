@@ -11,10 +11,10 @@ class Recipe(PhpApp):
     versions = ("8.10.3", "8.10.4")
     root = "public"
     stored = ("/data/legacy/config.php",)
-    links = {"cache": "/data/cache", "logs": "/data/logs", "tmp": "/data/tmp", "public/legacy/cache": "/data/legacy/cache", "public/legacy/custom": "/data/legacy/custom", "public/legacy/upload": "/data/legacy/upload",
+    links = {"logs": "/data/logs", "tmp": "/data/tmp", "public/legacy/cache": "/data/legacy/cache", "public/legacy/custom": "/data/legacy/custom", "public/legacy/upload": "/data/legacy/upload",
              "public/legacy/config.php": "/data/legacy/config.php", "public/legacy/config_override.php": "/data/legacy/config_override.php",
              "public/legacy/suitecrm.log": "/data/legacy/suitecrm.log", "public/legacy/install.log": "/data/legacy/install.log"}
-    dirs = ("/data/cache", "/data/logs", "/data/legacy/cache", "/data/legacy/custom", "/data/legacy/upload", "/data/sessions")
+    dirs = ("/data/logs", "/data/legacy/cache", "/data/legacy/custom", "/data/legacy/upload", "/data/sessions")
     deny = "#^/legacy/(cache/(?!.*\\.(js|css|png|gif|svg)$)|custom|upload|config|install|vendor)#"
     rules = WHOAMI
     php = ("memory_limit=512M", "variables_order=EGPCS", "session.save_path=/data/sessions")
@@ -24,25 +24,35 @@ class Recipe(PhpApp):
 
     def build(self, b):
         b.unpack(f"https://github.com/SuiteCRM/SuiteCRM-Core/releases/download/v{b.v}/SuiteCRM-{b.v}.zip")
-        b.sh("mkdir $OUT/_orig; for d in cache custom upload; do cp -a $OUT/public/legacy/$d $OUT/_orig/$d; done; cp $OUT/.env $OUT/_env; sed -i \"s#'/.env'#'/_env'#\" $OUT/config/bootstrap.php; grep -q '/_env' $OUT/config/bootstrap.php")  # файлы .env* в выпуск не идут
+        b.sh("mkdir $OUT/_orig; for d in cache custom upload; do cp -a $OUT/public/legacy/$d $OUT/_orig/$d; done; cp $OUT/.env $OUT/_env; sed -i \"s#'/.env'#'/_env'#\" $OUT/config/bootstrap.php; grep -q '/_env' $OUT/config/bootstrap.php; "
+             "sed -i \"s#'project_dir' => dirname(__DIR__, 1),#& 'dotenv_path' => '_env',#\" $OUT/vendor/autoload_runtime.php; grep -q dotenv_path $OUT/vendor/autoload_runtime.php")  # файлы .env* в выпуск не идут
+        self.links = Recipe.links | {"cache": f"/data/cache-{b.v}"}
         self.finish(b, WHOAMI + r'''
 $root = dirname(__DIR__);
 foreach (['cache', 'custom', 'upload'] as $d) { wsos_copy("$root/_orig/$d", "/data/legacy/$d"); }
 chdir($root);
 $e = fn($n) => getenv($n);
-if (is_file('/data/done')) { array_map('unlink', glob('/data/cache/prod/*.php') ?: []); exit(0); }
+// Кэш собирает задание: вместе с ним Symfony заново раскладывает public/extensions,
+// а веб-процессу запись в код запрещена.
+$run = function ($input) {
+    require_once 'vendor/autoload.php';
+    require_once 'config/bootstrap.php';
+    $app = new Symfony\Bundle\FrameworkBundle\Console\Application(new App\Kernel('prod', false));
+    $app->setAutoExit(false);
+    return $app->run($input());
+};
+$warm = fn() => wsos_cache("$root/cache", fn() => $run(fn() => new Symfony\Component\Console\Input\ArrayInput(['command' => 'cache:clear', '--no-interaction' => true])));
+if (is_file('/data/done')) { $warm(); exit(0); }
 $_SERVER['argv'] = $argv = ['bin/console', 'suitecrm:app:install', '-u', 'root1', '-p', $e('ADMIN_PASSWORD'), '-U', $e('DB_USER'), '-P', $e('DB_PASSWORD'), '-H', $e('DB_HOST'), '-Z', $e('DB_PORT'), '-N', $e('DB_NAME'), '-S', $e('SITE_URL'), '-d', 'no', '-W', 'true', '--no-interaction'];
 $_SERVER['argc'] = $argc = count($argv);
-require 'vendor/autoload.php';
-require 'config/bootstrap.php';
-$app = new Symfony\Bundle\FrameworkBundle\Console\Application(new App\Kernel('prod', false));
-$app->setAutoExit(false);
-$code = $app->run(new Symfony\Component\Console\Input\ArgvInput($argv));
+is_dir(readlink('cache')) || mkdir(readlink('cache'));
+$code = $run(fn() => new Symfony\Component\Console\Input\ArgvInput($argv));
 echo 'install: ', $code, "\n";
 is_file('/data/legacy/config.php') || exit(1);
 // Расширение redis в среде есть, а сервера у этой программы нет: кэш — в файлах.
 file_put_contents('/data/legacy/config_override.php', "<?php\n\$sugar_config['external_cache_disabled_redis'] = true;\n\$sugar_config['external_cache_disabled'] = true;\n");
 touch('/data/done');
+$warm();
 ''')
 
     def env(self, v):

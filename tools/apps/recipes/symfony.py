@@ -7,8 +7,8 @@ class Recipe(PhpApp):
     versions = ("3.1.0", "3.2.0")
     services = ("pg",)
     root = "public"
-    links = {f"var/{d}": f"/data/var/{d}" for d in ("cache", "log", "share")}  # var/assets — часть выпуска
-    dirs = ("/data/var/log", "/data/var/cache", "/data/var/share", "/data/var/sessions")
+    links = {f"var/{d}": f"/data/var/{d}" for d in ("log", "share")}  # var/assets — часть выпуска
+    dirs = ("/data/var/log", "/data/var/share", "/data/var/sessions")
     php = ("memory_limit=256M", "variables_order=EGPCS", "session.save_path=/data/var/sessions")  # /tmp не переживает сброс; среда — без .env: в выпуск он не идёт
     names = 20000
 
@@ -16,6 +16,7 @@ class Recipe(PhpApp):
         b.unpack(f"https://github.com/symfony/demo/archive/refs/tags/v{b.v}.tar.gz", strip=1)
         self.composer(b, "composer config platform.php 8.4.29 && APP_ENV=prod composer install --no-dev --optimize-autoloader --no-interaction --ignore-platform-req=ext-* --no-scripts; composer require --no-scripts --no-interaction --update-no-dev --ignore-platform-req=ext-* doctrine/doctrine-fixtures-bundle; "
                          "sed -i \"s/DoctrineFixturesBundle::class => .*/DoctrineFixturesBundle::class => ['all' => true],/\" config/bundles.php; composer config extra.runtime.disable_dotenv --json true; composer dump-autoload --no-dev -o --no-scripts --ignore-platform-req=ext-*; export APP_ENV=prod APP_DEBUG=0 APP_SECRET=x DATABASE_URL=sqlite:////tmp/x MAILER_DSN=null://null DEFAULT_URI=http://localhost; php bin/console importmap:install && php bin/console sass:build && php bin/console asset-map:compile && rm -rf var/cache var/dart-sass")
+        self.links = Recipe.links | {"var/cache": f"/data/cache-{b.v}"}
         self.finish(b, r'''
 chdir(dirname(__DIR__));
 require dirname(__DIR__) . '/vendor/autoload.php';
@@ -23,7 +24,7 @@ $k = new App\Kernel('prod', false);
 $app = new Symfony\Bundle\FrameworkBundle\Console\Application($k);
 $app->setAutoExit(false);
 $run = fn(array $a) => $app->run(new Symfony\Component\Console\Input\ArrayInput($a + ['--no-interaction' => true]));
-$run(['command' => 'cache:clear']);
+wsos_cache('var/cache', fn() => $run(['command' => 'cache:clear']));
 if (!is_file('/data/done')) {
     $run(['command' => 'doctrine:schema:create']) === 0 && $run(['command' => 'doctrine:fixtures:load', '--append' => true]) === 0 || exit(1);
     touch('/data/done');
