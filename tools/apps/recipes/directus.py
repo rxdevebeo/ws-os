@@ -5,7 +5,8 @@ from _node import NodeApp
 class Recipe(NodeApp):
     versions = ("12.7.0", "12.8.0")
     services = ("pg", "valkey")
-    entry = "stand.js"
+    entry = "stand.cjs"
+    synced = "last"
     binary = "/app/directus/_node"
     memory = 768
     health = "/server/ping"
@@ -15,12 +16,12 @@ class Recipe(NodeApp):
              "find $OUT/node_modules -name '*.node' | grep -E 'darwin|win32|freebsd|arm|linux-[a-z0-9]*-gnu' | xargs -r rm -f")
         self.launcher(b)
         # cli.js сначала идёт в npm за новой версией: здесь это лишнее.
-        (b.out / "stand.js").write_text("import('@directus/api/cli/run.js');\n")
+        (b.out / "stand.cjs").write_text("for (const d of ['uploads', 'extensions']) require('node:fs').mkdirSync('/data/' + d, { recursive: true });\nimport('@directus/api/cli/run.js');\n")
 
     def programs(self, v):
         t = self.target
         env = {"SECRET": self.pw, "PUBLIC_URL": self.site, "HOST": "127.0.0.1", "PORT": "{PORT}", "ADMIN_EMAIL": "root@example.com", "ADMIN_PASSWORD": self.pw, "TELEMETRY": "false", "ACCESS_TOKEN_TTL": "1d",
-               "STORAGE_LOCAL_ROOT": "/data/uploads", "EXTENSIONS_PATH": "/data/extensions", "NODE_ENV": "production", "LD_LIBRARY_PATH": "/app/directus/_lib"}
+               "STORAGE_LOCAL_ROOT": "/data/uploads", "EXTENSIONS_PATH": "/data/extensions", "TEMP_PATH": "/tmp/directus", "NODE_ENV": "production", "LD_LIBRARY_PATH": "/app/directus/_lib"}
         if v == "l":
             env |= {"DB_CLIENT": "sqlite3", "DB_FILENAME": "/data/data.db"}
         else:
