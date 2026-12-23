@@ -25,7 +25,15 @@ cp tools/php/plant.php "$site/"
 rootfs=$(PHP_APP=$site tools/php-rootfs.sh)
 source tools/qemu-server.sh
 data=out/test-php-data.img
-export ROOTFS=$rootfs MANIFEST=manifests/php.toml MEMORY=3G CPU=max TIMEOUT=900 APP_PORT=3000 DATA_DISK=$data WSOS_RESTART=1
+# Без KVM первая страница WordPress идёт десятки секунд: сроки ответа (504) и
+# перезапуск по health там сработали бы не по существу.
+manifest=manifests/php.toml
+if [[ ${WSOS_QEMU_ACCEL:-auto} == tcg || ! -w /dev/kvm ]]; then
+    manifest=out/test-php.toml
+    export WSOS_GATEWAY_RESPONSE_TIMEOUT_MS=300000
+    { echo "gateway_deadline_ms = 0"; sed '/^health = /d' manifests/php.toml; } >"$manifest"
+fi
+export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=3G CPU=max TIMEOUT=900 APP_PORT=3000 DATA_DISK=$data WSOS_RESTART=1
 app=http://127.0.0.1:$((HOST_PORT + 2))
 said() { tr -d '\r' <"$log" | grep -a "$1" | tail -"${2:-4}"; }
 clean_log() {
@@ -38,8 +46,11 @@ healthy() {
 }
 rm -f "$data"
 truncate -s 256M "$data"
+checked() { # самопроверка занимает процессор: страницы — после неё
+    for ((i = 0; i < 300; i++)); do grep -aq "check.php: " "$log" && break; sleep 1; done
+}
 start_server php
-for ((i = 0; i < 300; i++)); do grep -aq "check.php: " "$log" && break; sleep 1; done
+checked
 tr -d '\r' <"$log" | grep -a "FAIL " && fail "check.php"
 checks=$(tr -d '\r' <"$log" | grep -a "check.php: " | tail -1 | sed 's/.*check.php: //')
 [[ $checks == *"ошибок 0"* ]] || fail "check.php: $checks $(said 'check' 6)"
@@ -74,6 +85,7 @@ clean_log
 kill -9 "$qemu"
 wait "$qemu" 2>/dev/null || true
 start_server php out/test-php.img
+checked
 healthy
 python3 -I tools/php/site.py "$app" again || fail "после сброса: $(said 'web' 8)"
 clean_log

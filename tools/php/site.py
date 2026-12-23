@@ -26,7 +26,7 @@ def get(path, data=None, headers={}, code=200):
     if isinstance(data, dict):
         data = urllib.parse.urlencode(data).encode()
     try:
-        r = web.open(urllib.request.Request(base + path, data, headers), timeout=60)
+        r = web.open(urllib.request.Request(base + path, data, headers), timeout=180)
     except urllib.error.HTTPError as e:
         r = e
     body = r.read()
