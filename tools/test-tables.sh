@@ -33,7 +33,7 @@ mkdir -p "$grootfs/bin" "$grootfs/lib/x86_64-linux-gnu" "$grootfs/lib64" "$groot
 gcc -O2 -o "$grootfs/bin/tables" userland/c/tables.c
 cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/libc.so.6 "$grootfs/lib/x86_64-linux-gnu/"
 ln -s /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$grootfs/lib64/ld-linux-x86-64.so.2"
-export ROOTFS=$grootfs MANIFEST=manifests/tables.toml TIMEOUT=300
+export ROOTFS=$grootfs MANIFEST=manifests/tables.toml MEMORY=1G TIMEOUT=300
 start_server tables
 trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
 ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "$keys/client")
@@ -53,6 +53,10 @@ wait_log "tables\[.*\]: exited with code" 600 || fail "tables не заверш�
 grep -aq "tables done" "$log" || fail "tables: $(grep -a 'tables' "$log" | tail -3)"
 grep -aq "tables locks: FAIL" "$log" && fail "блокировки не взяты: $(grep -a 'tables locks' "$log")"
 locks=$(grep -ao 'tables locks: [0-9]*' "$log" | awk '{ print $3 }')
+fds=$(grep -ao 'tables fds: [0-9]*' "$log" | awk '{ print $3 }')
+((fds > 4000 && fds < 4096)) || fail "дескрипторов $fds, ждали предел манифеста (4096)"
+vmas=$(grep -ao 'tables vmas: [0-9]*' "$log" | awk '{ print $3 }')
+((vmas >= 1000)) || fail "областей памяти $vmas: $(grep -a 'tables vmas' "$log")"
 ((locks >= 1000)) || fail "блокировок $locks, ждали предел процесса (1024)"
 echo "ok   программа у пределов: $(grep -ao 'tables [a-z ]*: [0-9]*, [0-9]* ms' "$log" | sed 's/^tables //' | paste -sd ';' | sed 's/;/; /g')"
 

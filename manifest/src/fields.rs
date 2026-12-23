@@ -303,7 +303,7 @@ fields! {
     "memory_mib" int(16, 1_048_576) Unset, Basic 0, "Memory of one process, MiB. Without the key: an equal share of what is free";
     "cpu_percent" int(5, 1600) Unset, Advanced 0, "CPU for all instances together, 100 is one core. Without the key: all cores but the kernel's reserve";
     "threads" int(1, 256) Int(256), Advanced 0, "Threads of one process";
-    "fds" int(16, 1024) Int(1024), Advanced 0, "Open files and connections of one process";
+    "fds" int(16, 4096) Int(1024), Advanced 0, "Open files and connections of one process";
     "kernel_heap_kib" int(256, 65536) Unset, Expert 0,
         "Kernel memory for the process (socket buffers and the like), KiB. Without the key: up to 8192, for background programs and jobs 2048";
     "outbound_kib_s" int(16, 16_777_216) Unset, Advanced 0, "Outgoing traffic to other servers, KiB/s; above it the program waits. Without the key: no limit";

@@ -68,10 +68,11 @@ impl<T> Held<T> {
     }
 }
 
+/// `OpenFile`, `Held` и короткий путь.
+const FILE_HEAP: usize = 512;
+
 /// Запись `bytes` и самого открытого файла на процесс.
 fn charge(t: &Thread, bytes: usize) -> Result<super::budget::Charge, i64> {
-    /// `OpenFile`, `Held` и короткий путь.
-    const FILE_HEAP: usize = 512;
     t.proc
         .heap
         .charge((bytes + FILE_HEAP) as u64)
@@ -257,6 +258,10 @@ pub struct FdTable {
     /// каждый запрос, и обход был заметной долей CPU 0). Меняется только в
     /// [`FdTable::set`].
     epolls: Vec<u32>,
+    /// Куча процесса и записи на неё за дескрипторы с номера [`FREE_FDS`].
+    /// `None` — процесс HTTP: его таблицу ядро рассчитало само.
+    heap: Option<Arc<super::budget::HeapBudget>>,
+    charges: Vec<Option<super::budget::Charge>>,
     pub cwd: String,
     /// Предел дескрипторов процесса (бюджет `fds` манифеста).
     pub limit: usize,
@@ -289,8 +294,13 @@ pub fn close_now(proc: &super::Process, fd: u64) -> i64 {
     0
 }
 
-/// Наибольший номер дескриптора + 1 (RLIMIT_NOFILE).
-pub const MAX_FDS: usize = 1024;
+/// Наибольший номер дескриптора + 1 (RLIMIT_NOFILE): граница ключа `fds`.
+pub const MAX_FDS: usize = 4096;
+/// Столько дескрипторов у процесса без записи на его кучу ядра: открытый файл
+/// (кроме его данных) — расход ядра, ограниченный их числом. Остальные
+/// записываются ([`FdTable::reserve`]), иначе `fds = 4096` вчетверо увеличил
+/// бы то, что программа берёт у ядра сверх бюджета.
+const FREE_FDS: usize = 1024;
 
 fn special(kind: FileKind, path: &str, mode: u32) -> Arc<OpenFile> {
     Arc::new(OpenFile {
@@ -306,10 +316,12 @@ fn special(kind: FileKind, path: &str, mode: u32) -> Arc<OpenFile> {
 
 impl FdTable {
     /// Таблица с пределом `limit` дескрипторов (из манифеста, не больше `MAX_FDS`).
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: usize, heap: Arc<super::budget::HeapBudget>) -> Self {
         let mut t = Self {
             fds: Vec::new(),
             epolls: Vec::new(),
+            heap: Some(heap),
+            charges: Vec::new(),
             cwd: String::from("/"),
             limit: limit.clamp(3, MAX_FDS),
         };
@@ -340,6 +352,7 @@ impl FdTable {
         use super::poll::{EPOLLIN, Epoll, watch};
         use wsos_gateway::ring3::{EPOLL_FD, HOST_FD};
         self.limit = limit;
+        self.heap = None;
         let host = special(FileKind::Http, "wsos:events", S_IFCHR | 0o600);
         let epoll = special(
             FileKind::Epoll(Epoll::new()),
@@ -400,20 +413,48 @@ impl FdTable {
         if was && !is {
             self.epolls.retain(|&e| e as usize != i);
         } else if is && !was {
-            // Не длиннее предела дескрипторов (`MAX_FDS`, 4 КиБ).
+            // Не длиннее предела дескрипторов (`MAX_FDS`, 16 КиБ).
             self.epolls.push(i as u32);
         }
+        if self.fds[i].is_none()
+            && let Some(k) = i.checked_sub(FREE_FDS)
+            && let Some(c) = self.charges.get_mut(k)
+        {
+            *c = None;
+        }
+    }
+
+    /// Готовит слот `i` под `file`: место в таблице и, с номера
+    /// [`FREE_FDS`], запись на кучу процесса.
+    fn reserve(&mut self, i: usize, file: &OpenFile) -> Result<(), i64> {
+        if i >= self.fds.len() {
+            let extra = i + 1 - self.fds.len();
+            if !crate::memory::try_grow(&mut self.fds, extra) {
+                return Err(-ENOMEM);
+            }
+            self.fds.resize(i + 1, None);
+        }
+        let (Some(k), Some(heap)) = (i.checked_sub(FREE_FDS), &self.heap) else {
+            return Ok(());
+        };
+        let bytes = FILE_HEAP + file.path.capacity();
+        let charge = heap.charge(bytes as u64).ok_or(-ENOMEM)?;
+        if k >= self.charges.len() {
+            let extra = k + 1 - self.charges.len();
+            if !crate::memory::try_grow(&mut self.charges, extra) {
+                return Err(-ENOMEM);
+            }
+            self.charges.resize_with(k + 1, || None);
+        }
+        self.charges[k] = Some(charge);
+        Ok(())
     }
 
     fn install_at(&mut self, min: usize, file: Arc<OpenFile>, cloexec: bool) -> i64 {
         let slot = (min..self.limit).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none()));
         let Some(i) = slot else { return -EMFILE };
-        if i >= self.fds.len() {
-            let extra = i + 1 - self.fds.len();
-            if !crate::memory::try_grow(&mut self.fds, extra) {
-                return -ENOMEM;
-            }
-            self.fds.resize(i + 1, None);
+        if let Err(e) = self.reserve(i, &file) {
+            return e;
         }
         self.set(i, Some(Fd { file, cloexec }));
         i as i64
@@ -2367,8 +2408,8 @@ pub fn dup(t: &mut Thread, fd: u64, min: Option<u64>, target: Option<u64>, cloex
             if new == fd {
                 return new as i64;
             }
-            if new as usize >= files.fds.len() {
-                files.fds.resize(new as usize + 1, None);
+            if let Err(e) = files.reserve(new as usize, &f) {
+                return e;
             }
             let replaced = files.get(new);
             let eps = if replaced.is_some() {

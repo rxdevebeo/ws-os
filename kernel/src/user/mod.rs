@@ -1510,6 +1510,7 @@ fn spawn_process(
         !policy.serves(),
     );
     let fds = policy.budget.fds as usize;
+    let files = files::FdTable::new(fds, heap.clone());
     let main_heap = heap
         .charge(THREAD_HEAP)
         .ok_or(elf::ElfError::Vm(vm::VmError::NoMemory))?;
@@ -1537,7 +1538,7 @@ fn spawn_process(
         name: String::from(name),
         exe: String::from(exe),
         space: IrqMutex::new("process space", space),
-        files: IrqMutex::new("process files", files::FdTable::new(fds)),
+        files: IrqMutex::new("process files", files),
         exit_waiters: poll::Waiters::new(),
         syscalls: syscall::Counts::new(),
         restart_requested: core::sync::atomic::AtomicBool::new(false),

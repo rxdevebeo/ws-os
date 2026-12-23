@@ -38,7 +38,7 @@ int main(void) {
     double t0 = now();
     /* Дескрипторы: до EMFILE. */
     int fds = 0;
-    while (fds < 4096 && dup(1) >= 0)
+    while (fds < 5000 && dup(1) >= 0)
         fds++;
     phase("fds", fds, t0);
     /* Половину — назад: дальше нужны дескрипторы для файлов. */
@@ -86,6 +86,8 @@ int main(void) {
             vmas += 2;
         }
     }
+    if (vmas == 0)
+        printf("tables vmas: errno %d\n", errno);
     phase("vmas", vmas, t0);
     t0 = now();
     if (base != MAP_FAILED && vmas > 4) {
