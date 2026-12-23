@@ -71,8 +71,9 @@ run() { # run ИМЯ КОМАНДА…: в фоне, номер процесса
 start_one() {
     case $1 in
     pg) run pg "$pgbin/postgres" -D "$DATA/pg" ;;
+    # Сама MariaDB закрывает соединение после 8 ч простоя; сценарий ждёт сутки.
     mariadb) run mariadb /usr/sbin/mariadbd --no-defaults --datadir="$DATA/mariadb" --bind-address="$LISTEN" --port=13306 \
-        --socket="$DATA/mariadb.sock" --pid-file="$DATA/mariadbd.pid" --max-allowed-packet=64M --innodb-buffer-pool-size=256M --max-connections=200 ;;
+        --socket="$DATA/mariadb.sock" --pid-file="$DATA/mariadbd.pid" --max-allowed-packet=64M --innodb-buffer-pool-size=256M --max-connections=200 --wait-timeout=172800 ;;
     rabbit) (rabbit_env; run rabbit /usr/lib/rabbitmq/lib/rabbitmq_server-*/sbin/rabbitmq-server) ;;
     kafka?) run "$1" "$java" ${KAFKA_HEAP_OPTS} -cp "$kafka/libs/*" "-Dlog4j2.configurationFile=$kafka/config/log4j2.yaml" \
         "-Dkafka.logs.dir=$DATA/$1-logs" kafka.Kafka "$DATA/$1.properties" ;;

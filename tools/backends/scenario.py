@@ -209,9 +209,9 @@ def idle():
     for n in MQ:
         if after[n]["connects"] != before[n]["connects"]:
             raise Failed(f"{n}: переподключение на простое: {before[n]} → {after[n]}, {after['errors']}")
-    for n, c in checks.items():
-        if not isinstance(c, dict) or not c["same"] or c["ms"] > 2000:
-            raise Failed(f"{n}: после простоя {c}")
+    bad = {n: c for n, c in checks.items() if not isinstance(c, dict) or not c["same"] or c["ms"] > 2000}
+    if bad:
+        raise Failed(f"после простоя: {bad}")
     recovered(f"простой {a.idle:g} с, соединения прежние", [n for n in SQL + MQ if n in after])  # базы остановил ledger
 
 
