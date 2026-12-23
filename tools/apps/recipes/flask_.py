@@ -11,6 +11,13 @@ def link():
     import psycopg
     return psycopg.connect(host=E["DB_HOST"], port=E["DB_PORT"], dbname=E["DB_NAME"], user=E["DB_USER"], password=E["DB_PASSWORD"], connect_timeout=5)
 db = create_engine("postgresql+psycopg://", creator=link, pool_pre_ping=True, pool_size=5) if P else create_engine("sqlite:////data/app.db", connect_args={"timeout": 10})
+def add_later(title):
+    # Отложенный повтор RQ запускает только его планировщик, а тот — через fork.
+    try: add(title)
+    except Exception:
+        import time
+        time.sleep(1)
+        raise
 def add(title):
     with db.begin() as c:
         c.execute(text("insert into notes values (:t) on conflict (title) do nothing"), {"t": title})
@@ -35,7 +42,7 @@ def post():
     title = request.json["title"]
     if P:
         from rq import Retry
-        queue().enqueue("notes.add", title, retry=Retry(max=300, interval=1), result_ttl=0)
+        queue().enqueue("notes.add_later", title, retry=Retry(max=300), result_ttl=0)
     else: add(title)
     return {"title": title}
 '''
