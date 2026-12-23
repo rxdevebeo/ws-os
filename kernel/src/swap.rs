@@ -369,6 +369,11 @@ pub async fn apply_held(
     crate::assets::check_roots(m, generation);
     let old = apps::live();
     let jobs = crate::migrate::has_jobs(m);
+    let ignored = if exclusive && !jobs {
+        "--exclusive had no effect: this release has no before jobs. To stop the old version of one program first, set replace = \"stop-first\" for it\n"
+    } else {
+        ""
+    };
     let exclusive = jobs && (exclusive || crate::migrate::exclusive_in(m));
     let in_place = running.replaced_in_place(m);
     if exclusive || !in_place.is_empty() {
@@ -440,17 +445,17 @@ pub async fn apply_held(
             _ => String::new(),
         };
         return Err(Code::ProgramFailed.with(alloc::format!(
-            "{e}: the release is cancelled, the running one keeps serving\n{hint}"
+            "{e}: the release is cancelled, the running one keeps serving\n{hint}{ignored}"
         )));
     }
     let up_ms = (crate::time::uptime_us() - started) / 1000;
     // Переключение: новые запросы — новому поколению.
     apps::set_live(generation, false);
-    let mut notes = String::new();
+    let mut notes = String::from(ignored);
     if let Some(since) = held.get() {
         hold(&ports, false);
         let ms = (crate::time::uptime_us() - since) / 1000;
-        notes = alloc::format!(
+        notes += &alloc::format!(
             "the running release answered with errors during the migration: requests waited {ms} ms for the new one; a breaking migration goes with --exclusive\n"
         );
         log!("swap", "requests waited {ms} ms for generation {generation}");
