@@ -163,6 +163,13 @@ fn note(proc: &Process, cause: &str, stack: String) {
     });
 }
 
+/// Причина последнего падения `name`, если оно случилось после `unix_us`.
+pub fn since(name: &str, unix_us: u64) -> Option<String> {
+    let crashes = CRASHES.lock();
+    let c = crashes.iter().find(|c| c.name == name && c.unix_us >= unix_us)?;
+    Some(c.cause.clone())
+}
+
 /// Хвост `ps`: последнее падение каждой программы с загрузки.
 pub fn report(out: &mut String) {
     let crashes = CRASHES.lock();

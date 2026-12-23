@@ -932,6 +932,7 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
         .map(|j| u64::from(j.timeout_s))
         .sum();
     let mut deadline = crate::time::uptime_us() + (READY_MS + jobs_s * 1000) * 1000;
+    let began = crate::clock::now_unix_us();
     // Срок задания — предел, а не ожидание: с концом последнего остаётся
     // [`READY_MS`], иначе неудачный выпуск висел бы до отката `timeout_s`.
     let mut waits_jobs: Vec<&str> = programs(m, kept)
@@ -984,9 +985,19 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
             if up {
                 return Err(alloc::format!("not ready: {}", unready.join("; ")));
             }
-            let silent: Vec<&str> = programs(m, kept)
+            // Программа не слушает, потому что падает: причина — сразу в ответ.
+            let silent: Vec<String> = programs(m, kept)
                 .filter(|(_, p)| !listens(p))
-                .map(|(_, p)| p.process.name.as_str())
+                .map(|(_, p)| {
+                    let crash = apps::instances_of(p)
+                        .iter()
+                        .find_map(|(name, _)| user::crash_since(name, began));
+                    let name = p.process.name.as_str();
+                    match crash {
+                        Some(why) => alloc::format!("{name} ({why}; its output: ssh HOST log)"),
+                        None => String::from(name),
+                    }
+                })
                 .collect();
             return Err(alloc::format!(
                 "new instances did not start listening in {} s{}: {}",

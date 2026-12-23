@@ -46,10 +46,10 @@ if ENV["CHECK_PORT"]
     [-> { Process.spawn("/usr/bin/ruby") }, -> { fork {} }].all? do |start|
       start.call
       false
-    # spawn спотыкается раньше, на getresuid.
     rescue Errno::EACCES, Errno::ENOSYS, NotImplementedError
       true
-    end
+    # Так библиотеки ищут редактор и утилиты (pry): нет программы — nil.
+    end && system("which", "vi").nil?
   end
 end
 puts "yjit #{defined?(RubyVM::YJIT) ? (RubyVM::YJIT.enable; RubyVM::YJIT.enabled?) : "not built"}"

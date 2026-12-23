@@ -20,6 +20,7 @@ mod crash;
 mod dbfile;
 pub mod denials;
 pub use crash::report as crash_report;
+pub use crash::since as crash_since;
 pub mod elf;
 pub mod fast;
 mod exhausted;
@@ -912,12 +913,12 @@ impl Process {
         self.prof.expired(self.cpu_us.load(Ordering::Relaxed))
     }
 
-    /// Что делают потоки — для лога о застрявшем цикле событий: «поток вызов
+    /// Что делают потоки — для лога о застрявшем цикле событий и `syscalls`: «поток вызов
     /// сколько», главный — первым.
     pub fn describe_calls(&self, now: u64) -> String {
         use core::fmt::Write as _;
         let mut out = String::new();
-        for t in self.threads.lock().iter().take(16) {
+        for t in self.threads.lock().iter().take(48) {
             let (call, us) = t.at(now);
             let name = match call {
                 Some(nr) => wsos_manifest::profile::name(nr).unwrap_or("?"),

@@ -94,7 +94,9 @@ commands:
   profile [SECONDS [all]]  where CPU 0 (or every CPU) spends its time: samples
                at 1 kHz, up to 16 s
                (names: tools/profile.py)
-  syscalls     system calls each running program has made (for its profile), after start
+  syscalls     system calls each running program has made (for its profile), after start;
+               the call every thread is in now and for how long (running:
+               its own code or a wait for a futex)
   pressure     why programs waited: for a CPU, for their CPU quota, for the disk, for
                the hypervisor (share of the last 10 s and 60 s, total)
   budgets      peak use of each budget per program since boot: PROGRAM BUDGET PEAK LIMIT
@@ -1654,6 +1656,8 @@ fn syscalls_text(text: &mut String) {
         let _ = writeln!(text, "{}[{}]: {}", p.name, p.pid, p.syscalls_used());
         let _ = writeln!(text, "  most frequent: {}", p.syscalls_top(16));
         let _ = writeln!(text, "  main thread ms: {}", p.main_time_text());
+        // Где стоят потоки: программа не отвечает, а процессор не занят.
+        let _ = writeln!(text, "  threads now: {}", p.describe_calls(time::uptime_us()));
         let after = p.calls_after_ready();
         if !after.is_empty() {
             let names: alloc::vec::Vec<&str> = after
