@@ -47,6 +47,7 @@ end
 
 class Recipe(RbApp):
     versions = ("7.0.3", "7.0.4")
+    synced = False  # SQLite в Rails: WAL и synchronous = NORMAL
     services = ("pg",)
     ref = "redmine:{V}-alpine"
     at = "/usr/src/redmine"

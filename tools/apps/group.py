@@ -120,7 +120,7 @@ class Build:
 
 def stamp_of(app):
     """Отпечаток сборки: правка сценария пересборки не требует."""
-    skip = {"names", "memory", "alone", "setup", "main", "write", "has", "programs", "env", "form", "token", "rpc", "login", "hash"}
+    skip = {"usual", "names", "memory", "alone", "setup", "main", "write", "has", "programs", "env", "form", "token", "rpc", "login", "hash"}
     parts = []
     for c in type(app).__mro__:
         for k, x in sorted(vars(c).items()):

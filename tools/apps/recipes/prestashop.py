@@ -10,6 +10,7 @@ FILES = ("app/config/parameters.php", "app/config/parameters.yml", ".htaccess", 
 
 class Recipe(PhpApp):
     versions = ("9.2.1", "9.2.2")
+    usual = r"write to /app/prestashop/vendor/symfony/cache/.* refused"  # свои файлы — замки: открывает r+, затем r
     stored = ("/data/shop/parameters.php",)
     links = {p: "/data/shop/" + p.replace("/", "_") for p in KEEP} | {p: "/data/shop/" + p.rsplit("/", 1)[-1].lstrip(".") for p in FILES}
     dirs = ("/data/shop",)

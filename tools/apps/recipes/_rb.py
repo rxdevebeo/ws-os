@@ -37,6 +37,7 @@ RubyVM::YJIT.define_singleton_method(:enable) { |*, **| false } if defined?(Ruby
 
 class RbApp(App):
     profile = "ruby"
+    usual = r"write to /app/\w+/_boot\b.* refused"  # Bootsnap при промахе кэша пишет и с BOOTSNAP_READONLY
     memory = 768
     ref = ""                  # образ; {V} — версия
     at = "/app"               # каталог приложения в нём

@@ -14,6 +14,8 @@ DATABASE = """production:
   adapter: sqlite3
   database: /data/production.sqlite3
   timeout: 10000
+  pragmas:
+    synchronous: full  # умолчание Rails (normal) теряет последние записи при сбросе питания
 <% end %>
   max_connections: 12
 """
@@ -39,6 +41,7 @@ bundle install --quiet
 rm -rf vendor/bundle/ruby/*/cache; find vendor/bundle \( -name '*.[ocha]' -o -name '*.cc' -o -name '*.cpp' \) -type f -delete
 export RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1
 bin/rails generate model note title:string words:integer --no-test-framework
+mv db/migrate/*_create_notes.rb db/migrate/20260101000001_create_notes.rb
 bin/rails solid_queue:install
 (echo 'class SolidQueueTables < ActiveRecord::Migration[8.0]'; echo '  def change'; sed -n '/^ActiveRecord::Schema/,$p' db/queue_schema.rb | sed '1d; $d'; echo '  end'; echo end) >db/migrate/20260101000000_solid_queue_tables.rb
 sed -i 's/force: :cascade/if_not_exists: true/' db/migrate/20260101000000_solid_queue_tables.rb
@@ -48,6 +51,7 @@ sed -i 's/^ *config.assume_ssl = true/  config.assume_ssl = false/; s/^ *config.
 grep -q 'queue_adapter = :solid_queue' config/environments/production.rb
 rm -rf log tmp storage; mkdir tmp
 bin/rails assets:precompile
+find /usr/lib/ruby -type f -exec touch -d @0 {} +
 BOOTSNAP_CACHE_DIR=/app/rails/_boot bundle exec bootsnap precompile --gemfile app/ lib/ config/
 rm -rf log tmp storage db/*_schema.rb config/master.key
 """

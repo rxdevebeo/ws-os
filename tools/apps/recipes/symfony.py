@@ -6,6 +6,7 @@ from _php import PhpApp
 class Recipe(PhpApp):
     public = True
     versions = ("3.1.0", "3.2.0")
+    usual = r"write to /app/symfony/vendor/symfony/cache/.* refused"  # свои файлы — замки: открывает r+, затем r
     services = ("pg",)
     root = "public"
     links = {f"var/{d}": f"/data/var/{d}" for d in ("log", "share")}  # var/assets — часть выпуска
