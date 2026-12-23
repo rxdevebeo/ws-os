@@ -83,7 +83,8 @@ Bun.serve({
   },
 });
 console.log("listening: " + VERSION);
-if (VERSION === "crash") setTimeout(() => process.exit(1), 3000);
+// Позже, чем успеет подняться второй экземпляр, но в пределах пробы (20 с).
+if (VERSION === "crash") setTimeout(() => process.exit(1), 10_000);
 EOF
     cat >"$d/migrate.js" <<EOF
 import { appendFileSync } from "fs";

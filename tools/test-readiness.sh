@@ -210,8 +210,9 @@ echo "ok   выпуск, который не отвечает: подмена о
 grep -q 'the release disk did not save the cancellation' <<<"$out" || fail "ответ молчит о диске: $out"
 console status | grep -q 'cancelled trial release' || fail "status молчит об отмене: $(console status)"
 rm "$work/faults"
-until_ok 60 grep -aq 'release: the cancelled trial is saved on the release disk' "$log" || fail "отмена не дописана"
-console status | grep -q 'cancelled trial release' && fail "status об отмене, которая уже на диске: $(console status)"
+# По состоянию, а не по логу: на загруженной машине COM1 отстаёт на десятки секунд.
+saved() { local s; s=$(console status) && ! grep -q 'cancelled trial release' <<<"$s"; }
+until_ok 90 saved || fail "отмена не дописана: $(console status)"
 echo "ok   диск выпусков не принял отмену: предупреждение, потом записано само"
 out=$(deploy v2) || fail "v2: $out"
 [[ $(get /) == v2* ]] || fail "после подмены: $(get / || true)"
