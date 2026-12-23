@@ -75,6 +75,10 @@ The image must allow it (the `release/kernel` secret). If the new kernel twice
 fails to reach confirmation, the machine returns to the previous one by itself.
 `--image-kernel` instead of `--kernel` returns to the kernel of the image.
 
+From then on every release carries its kernel. To deploy one without a reboot,
+pass the kernel that runs now: `--live --kernel out/wsos-uefi.kernel`. Another
+kernel is refused before the upload.
+
 **What runs now, and does a release fit it:**
 
 | What | Command |

@@ -449,6 +449,12 @@ impl Spec {
     }
 }
 
+/// Имя ядра, каким его показывает `release --json`.
+pub fn kernel_short(file: &Path) -> Result<String, String> {
+    let elf = fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(wsos_manifest::release::sha_short(&Sha256::digest(&elf).into()))
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

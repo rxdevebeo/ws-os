@@ -865,6 +865,7 @@ case "$*" in
   'watch 7 --json') echo '{"schema":1,"ok":false,"error":{"code":"denied","text":"not for this key"}}'; exit 3 ;;
   'watch 8 --json') echo 'Permission denied (publickey).' >&2; exit 255 ;;
   'status --json') echo '{"schema":1}' ;;
+  'release --json') /bin/cat release.json ;;
   release | ps | 'log 20' | 'release rollback' | 'release confirm') echo "$*" ;;
   *) exit 2 ;;
 esac
@@ -1028,6 +1029,24 @@ esac
             .any(|line| line == "release set --live --exclusive")
     );
     assert!(!calls.lines().any(|line| line == "reboot"));
+
+    // `--live` берёт ядро выпуска, только если оно и работает: другое — отказ
+    // до заливки, такое же проходит дальше (здесь — до разбора самого файла).
+    fs::write(dir.join("k.kernel"), "kernel").unwrap();
+    let with_kernel = [deploy.as_slice(), &["--live", "--kernel", "k.kernel"]].concat();
+    let _ = fs::remove_file(dir.join("upload"));
+    for (running, expected) in [
+        ("0011223344556677", "runs the kernel 0011223344556677"),
+        ("6923dd1bc0460082", "is not a WS-OS kernel"),
+    ] {
+        let state = format!(r#"{{"schema":1,"kernel":"{running}"}}"#);
+        fs::write(dir.join("release.json"), state).unwrap();
+        let out = invoke(&with_kernel);
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert!(!dir.join("upload").exists());
+    }
 }
 
 /// With `UserKnownHostsFile=none` OpenSSH 9.6 fails with "Host key

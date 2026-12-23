@@ -143,7 +143,9 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       or optional modules).
       --kernel FILE: the release brings its own kernel (the .kernel file of
       tools/build.sh); the image must accept it (secret release/kernel =
-      allow). --image-kernel: back to the kernel of the image.
+      allow). With --live it must be the kernel that runs now: a server
+      whose kernel came with a release takes only releases with a kernel.
+      --image-kernel: back to the kernel of the image.
       --config: a config file edited from the console (wsos config edit) that
       differs in this release stops the deployment; release takes the file of
       the release, keep keeps the edit (admin key).
@@ -649,9 +651,9 @@ fn deploy(a: &Args) -> Result<(), Failure> {
     if !manifest.is_file() {
         return Err(format!("--manifest: no file {}", manifest.display()).into());
     }
-    if a.flag("kernel").is_some() && (a.on("live") || a.on("image-kernel")) {
+    if a.on("image-kernel") && (a.flag("kernel").is_some() || a.on("live")) {
         return Err(usage(
-            "deploy: --kernel needs a reboot and excludes --live and --image-kernel",
+            "deploy: --image-kernel needs a reboot and excludes --live and --kernel",
         ));
     }
     if a.on("live") && a.on("no-reboot") {

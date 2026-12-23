@@ -667,6 +667,19 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         Some(old) => console.after_port_change(old.ssh_port, new.ssh_port)?,
         None => None,
     };
+    // Другое ядро на ходу не сменить: отказ до подписи и заливки.
+    if let (true, Some(kernel)) = (d.live, d.kernel) {
+        let ours = bundle::kernel_short(kernel)?;
+        let state = console.ask(&["release"]).unwrap_or(Value::Null);
+        if let Some(running) = state.get("kernel").str()
+            && running != ours
+        {
+            return Err(format!(
+                "--live: {} is {ours}, {host} runs the kernel {running}: deploy it without --live (needs a reboot)",
+                kernel.display()
+            ));
+        }
+    }
     show_rights(host, d, old.map(|old| old.rights_diff(&new)).as_deref())?;
     fs::create_dir_all(&d.work).map_err(|e| format!("{}: {e}", d.work.display()))?;
     let img = d.work.join("release.img");
@@ -766,6 +779,10 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         None => &console,
     };
     let Some(url) = d.check else {
+        if d.hold {
+            note!("the trial is held; now: wsos confirm {host}, cancel: wsos rollback {host}");
+            return Ok(());
+        }
         note!(
             "the release confirms itself in 5 minutes if programs listen on their ports and do not crash (otherwise it rolls back); now: wsos confirm {host}, cancel: wsos rollback {host}"
         );
