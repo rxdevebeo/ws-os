@@ -33,6 +33,7 @@ mod acme;
 mod acpi;
 #[cfg_attr(not(feature = "drv-ahci"), path = "off/ahci.rs")]
 mod ahci;
+mod aml;
 mod apic;
 mod apps;
 mod arch;

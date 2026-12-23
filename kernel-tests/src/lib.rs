@@ -21,6 +21,8 @@ macro_rules! log_quoting {
     ($($arg:tt)*) => { log!($($arg)*) };
 }
 
+#[path = "../../kernel/src/aml.rs"]
+pub mod aml;
 pub mod apps;
 pub mod arch;
 pub mod audit;

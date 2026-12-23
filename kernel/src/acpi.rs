@@ -7,8 +7,8 @@
 //! - **FADT** (`FACP`) — регистр сброса (штатная перезагрузка, `arch::reset`)
 //!   и порт таймера управления питанием (PM timer, 3,579545 МГц) — калибровка
 //!   TSC, если PIT нет (`time.rs`); блоки PM1 — кнопка питания и выключение;
-//! - **DSDT** — только пакет `\_S5` (значение SLP_TYP для выключения): его
-//!   ищут по имени в байт-коде AML, без интерпретатора.
+//! - **DSDT** и **SSDT** — пакет `\_S5` (значение SLP_TYP для выключения): его
+//!   ищут по имени в байт-коде AML, без интерпретатора (`aml.rs`).
 //!
 //! Кнопка питания. «Shutdown» и «Stop» у провайдера (Hetzner, AWS, GCP,
 //! `virsh shutdown`, `system_powerdown` в QEMU) — нажатие кнопки ACPI. Её
@@ -19,7 +19,7 @@
 //! фиксация тома, отметка `clean`, затем S5. Кнопка-устройство AML
 //! (`PWR_BUTTON` в флагах FADT) и платформы «HW-reduced ACPI» (кнопка через
 //! GED) без интерпретатора не поддерживаются: об этом — предупреждение.
-//! - **SSDT** — только устройство поколения ВМ (`vmgenid.rs`);
+//! - **SSDT** — ещё и устройство поколения ВМ (`vmgenid.rs`);
 //! - **HPET** — адрес таймера HPET: та же калибровка без PIT и PM timer
 //!   (платформы «HW-reduced ACPI»);
 //! - **TPM2** — где регистры TPM 2.0 (`tpm.rs`);
@@ -191,7 +191,7 @@ pub fn init(rsdp: Option<u64>) {
                 pm1.evt_a,
                 match info.s5 {
                     Some((a, b)) => alloc::format!("S5 (SLP_TYP {a}, {b})"),
-                    None => "no \\_S5 in DSDT".into(),
+                    None => "no \\_S5 in DSDT and SSDT".into(),
                 }
             );
         }
@@ -525,7 +525,10 @@ fn parse(rsdp: u64) -> Result<Info, &'static str> {
         };
         match sig {
             b"APIC" => madt(t, &mut info),
-            b"SSDT" => crate::vmgenid::ssdt(t),
+            b"SSDT" => {
+                crate::vmgenid::ssdt(t);
+                info.s5 = info.s5.or_else(|| crate::aml::s5(t));
+            }
             b"FACP" => dsdt = fadt(t, &mut info),
             b"HPET" if t.len() >= 56 => {
                 let base = u64_at(t, 44);
@@ -548,38 +551,9 @@ fn parse(rsdp: u64) -> Result<Info, &'static str> {
         }
     }
     if let Some((b"DSDT", t)) = dsdt.and_then(table) {
-        info.s5 = s5(t);
+        info.s5 = crate::aml::s5(t).or(info.s5);
     }
     Ok(info)
-}
-
-/// SLP_TYPa и SLP_TYPb из `Name (_S5, Package () { a, b, … })` в AML:
-/// NameOp (0x08), имя (возможно с `\`), PackageOp (0x12), длина пакета,
-/// число элементов, затем числа — ByteConst (0x0A), Zero (0x00), One (0x01).
-fn s5(t: &[u8]) -> Option<(u8, u8)> {
-    let body = t.get(36..)?;
-    let at = body.windows(4).position(|w| w == b"_S5_")?;
-    let named = at >= 1 && body[at - 1] == 0x08 || at >= 2 && body[at - 2..at] == [0x08, b'\\'];
-    let mut p = body.get(at + 4..)?;
-    if !named || *p.first()? != 0x12 {
-        return None;
-    }
-    // PkgLength: старшие два бита первого байта — число следующих байтов.
-    let extra = usize::from(*p.get(1)? >> 6);
-    p = p.get(2 + extra + 1..)?;
-    let mut value = || -> Option<u8> {
-        let (v, n) = match *p.first()? {
-            0x0A => (*p.get(1)?, 2),
-            0x00 => (0, 1),
-            0x01 => (1, 1),
-            _ => return None,
-        };
-        p = &p[n..];
-        Some(v)
-    };
-    let a = value()?;
-    let b = value().unwrap_or(0);
-    Some((a & 7, b & 7))
 }
 
 fn madt(t: &[u8], info: &mut Info) {

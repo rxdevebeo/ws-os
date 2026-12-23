@@ -823,7 +823,7 @@ pub async fn power_off_clean() -> ! {
     log!("boot", "clean stop done: powering off");
     crate::serial::flush();
     crate::acpi::power_off();
-    // Так у AWS: `\_S5` в DSDT нет. Без этого сторож через 45 с счёл бы
+    // Нет `\_S5` в таблицах прошивки. Без этого сторож через 45 с счёл бы
     // остановку зависанием: отчёт о сбое, сброс, отмена пробного выпуска.
     crate::watchdog::disarm();
     log!("boot", "WARNING: ACPI power off failed: halting");
