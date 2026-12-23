@@ -3,6 +3,8 @@ from _php import PhpApp
 
 CONFIG = r'''<?php
 unset($CFG); global $CFG; $CFG = new stdClass();
+// Экземпляры слушают разные порты, а Moodle сверяет порт с адресом сайта и перенаправляет, теряя форму.
+if (isset($_SERVER['SERVER_PORT'])) $_SERVER['SERVER_PORT'] = (string) (parse_url(getenv('SITE_URL'), PHP_URL_PORT) ?: 80);
 $CFG->dbtype = 'mariadb'; $CFG->dblibrary = 'native'; $CFG->dbhost = getenv('DB_HOST'); $CFG->dbname = getenv('DB_NAME'); $CFG->dbuser = getenv('DB_USER'); $CFG->dbpass = getenv('DB_PASSWORD'); $CFG->prefix = 'mdl_';
 $CFG->dboptions = ['dbpersist' => 0, 'dbport' => getenv('DB_PORT'), 'dbsocket' => '', 'dbcollation' => 'utf8mb4_unicode_ci'];
 $CFG->wwwroot = getenv('SITE_URL'); $CFG->dataroot = '/data/moodle'; $CFG->localcachedir = '/data/localcache'; $CFG->admin = 'admin'; $CFG->directorypermissions = 0777;
@@ -22,6 +24,7 @@ class Recipe(PhpApp):
     def build(self, b):
         b.unpack(f"https://github.com/moodle/moodle/archive/refs/tags/v{b.v}.tar.gz", strip=1)
         self.composer(b, "composer config platform.php 8.4.29; composer install --no-dev --no-interaction --no-progress --classmap-authoritative --ignore-platform-reqs")
+        # Порт сайта — из адреса, а не из экземпляра (CONFIG в отпечаток сборки не входит).
         (b.out / "config.php").write_text(CONFIG)
         self.finish(b, r'''
 $root = dirname(__DIR__);
