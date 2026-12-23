@@ -11,6 +11,7 @@ app.initial_data.main()
 
 
 class Recipe(PyApp):
+    public = True
     versions = ("0.11.1", "0.12.0")
     variants = ("p",)
 

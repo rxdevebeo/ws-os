@@ -29,6 +29,7 @@ User.objects.filter(username="root1").exists() or User.objects.create_superuser(
 
 
 class Recipe(PyApp):
+    public = True
     versions = ("8.0.2", "8.1.1")
 
     def build(self, b):

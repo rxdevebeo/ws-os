@@ -3,6 +3,7 @@ from _py import PyApp
 
 
 class Recipe(PyApp):
+    public = True
     versions = ("3.32.0", "3.33.0")
     memory = 768
     names = 20000

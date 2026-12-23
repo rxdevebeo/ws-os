@@ -3,6 +3,7 @@ from _php import PhpApp
 
 
 class Recipe(PhpApp):
+    public = True
     versions = ("6.4.22", "6.4.23")
     services = ("pg",)
     root = "public"

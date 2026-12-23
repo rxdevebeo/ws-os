@@ -67,6 +67,7 @@ partial class Json : JsonSerializerContext;
 
 
 class Recipe(App):
+    public = True
     versions = ("1", "2")
     services = ("pg",)
     health = "/healthz"

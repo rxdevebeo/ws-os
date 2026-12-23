@@ -231,7 +231,7 @@ class App:
     versions = ("", "")
     services = ()
     variants = ("l", "p")
-    public = False  # есть ли вариант T
+    public = False  # есть ли вариант T; без него сервис и на шаге public идёт частной сетью
     dns = False     # сервису нужны имена и без варианта T
     # Подтверждает запись после fsync. False — сброс питания отнимает последние
     # секунды, "last" — одну последнюю запись: SQLite с журналом DELETE не
@@ -350,14 +350,15 @@ def manifest(group, apps, public, old=False):
     pw = password()
     ca = subprocess.run(["base64", "-w0", "/srv/stand/tls/ca.pem"], capture_output=True, text=True).stdout
     text = [probe[probe.index("volume = true"):].replace("{PASSWORD}", pw).replace("{CA}", ca)]
-    target = Target(public)
     if local_mariadb(apps):
         text.append(MARIADB)
     always = b"restart_always" in (WORK / "wsos").read_bytes() if (WORK / "wsos").exists() else True
     for (name, v), (app, port, db) in layout(group).items():
         if name not in apps:
             continue
-        app.target, app.pw, app.db, app.port, app.site = target, pw, db, port, f"http://{SUT}:{port}"
+        wide = public and app.public
+        app.target = target = Target(wide)
+        app.pw, app.db, app.port, app.site = pw, db, port, f"http://{SUT}:{port}"
         app.version = app.versions[0 if old else 1]
         for suffix, keys in app.programs(v).items():
             keys = dict(keys)
@@ -377,7 +378,7 @@ def manifest(group, apps, public, old=False):
             # В command порт подставит система: у второго экземпляра он свой.
             keys["env"] = [f"{k}={x}".replace("{PORT}", str(port)) for k, x in ({"HOME": "/data"} | keys.pop("env", {})).items() if (k, x) != ("PORT", "{PORT}")]  # PORT даёт система
             if v == "p" and app.services and "outbound" not in keys:
-                keys["outbound"] = [target.rule(s) for s in app.services] + (["dns"] if public else [])
+                keys["outbound"] = [target.rule(s) for s in app.services] + (["dns"] if wide else [])
             if app.dns:
                 keys["outbound"] = list(dict.fromkeys([*keys.get("outbound", []), "dns"]))
             if keys.pop("own", False):  # программа ходит на свои же порты listen
@@ -508,6 +509,9 @@ def cycle(group, args):
     if args.start == "old":
         wipe(group, chosen(group, args))
     for name in list(CYCLE)[list(CYCLE).index(args.start):]:
+        if name == "public" and not any(load(n).public for n in chosen(group, args)):
+            print(f"=== {group} public: пропуск, варианта T нет ни у кого", flush=True)
+            continue
         for command in CYCLE[name]:
             print(f"=== {group} {name}: {command}", flush=True)
             verb, *flags = command.split()
@@ -797,7 +801,7 @@ def run(group, args):
     names = chosen(group, args)
     states = []
     for (name, v), (app, port, db) in layout(group).items():
-        if name in names and (args.variant or v) == v:
+        if name in names and (args.variant or v) == v and (app.public or not args.public):
             app = copy.copy(app)  # у варианта свои адреса и порт
             app.target, app.pw, app.db, app.port, app.site = Target(args.public), password(), db, port, f"http://{SUT}:{port}"
             states.append(State(app, v, port, db))
