@@ -325,6 +325,73 @@ fn a_long_journal_mounts_in_few_reads() {
     }
 }
 
+/// Много файлов — одной пачкой: содержимое то же, что по странице, обращений
+/// к диску — единицы, а порча и отказ диска видны только у своих файлов.
+#[test]
+fn many_files_are_read_in_one_batch() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..200u32 {
+            let f = s.create(ROOT, &format!("f{i}"), Kind::File, 0).unwrap();
+            let n = [0, 1, 1, 3, 9][i as usize % 5];
+            s.set_len(&mut d, f, n * BLOCK as u64).unwrap();
+            // У файлов из девяти страниц — дыра.
+            for p in (0..n as u32).filter(|&p| p != 4) {
+                s.write_page(&mut d, f, p, &page(u64::from(i * 16 + p) + 1, BLOCK)).unwrap();
+            }
+            ids.push(f);
+        }
+        s.commit(&mut d, true).unwrap();
+        // Часть — новее контрольной точки: её страницы ещё в журнале.
+        for (i, &f) in ids.iter().enumerate().filter(|(i, _)| i % 7 == 1) {
+            s.set_len(&mut d, f, BLOCK as u64).unwrap();
+            s.write_page(&mut d, f, 0, &page(9_000 + i as u64, BLOCK)).unwrap();
+        }
+        s.commit(&mut d, false).unwrap();
+
+        let read = |disk: &mut Mem, bad: u64| {
+            let mut s = Store::mount(disk, guard).unwrap().unwrap();
+            let mut slow = Slow { disk, calls: 0, bad };
+            let got = s.read_files(&mut slow, &ids);
+            (got, slow.calls)
+        };
+        let (got, calls) = read(&mut d, u64::MAX);
+        assert_eq!(got.len(), ids.len());
+        assert!(calls <= 4, "{calls} reads");
+        let mut s = mount(&mut d);
+        for (f, own) in &got {
+            let n = s.row(*f).unwrap().len.div_ceil(BLOCK as u64) as u32;
+            let mut own = own.iter().peekable();
+            for p in 0..n {
+                let mut want = [0; BLOCK];
+                s.read_page(&mut d, *f, p, &mut want).unwrap();
+                match own.next_if(|(at, _)| *at == p) {
+                    Some((_, b)) => assert!(**b == want),
+                    None => assert!(want == [0; BLOCK]),
+                }
+            }
+            assert!(own.next().is_none());
+        }
+
+        // Испорчен блок данных, затем узел над ними: нет только этого файла.
+        let victim = ids[13];
+        let data = s.locate(&mut d, victim, 1).unwrap().unwrap().block();
+        let cold = mount(&mut d);
+        let node = cold.missing(&Need::Pages(victim, &[1]), 1)[0].block();
+        for block in [data, node] {
+            let mut hurt = d.clone();
+            hurt.data.get_mut(&block).unwrap()[77] ^= 1;
+            let (got, _) = read(&mut hurt, u64::MAX);
+            assert_eq!(got.len(), ids.len() - 1);
+            assert!(got.iter().all(|(f, _)| *f != victim));
+            // Блок не читается: пачка не отдаёт ничего, и читают по одному.
+            assert!(read(&mut d, block).0.is_empty());
+        }
+    }
+}
+
 /// `fits` обещал место — ни один вызов пачки не откажет, и фиксация пройдёт.
 /// Место переписанного возвращают контрольные точки, пока есть `waste`.
 #[test]

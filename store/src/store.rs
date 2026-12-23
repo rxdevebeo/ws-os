@@ -151,6 +151,9 @@ pub enum Need<'a> {
     View(&'a View, u32, &'a [u32]),
 }
 
+/// Файл и его страницы ([`Store::read_files`]).
+pub type FilePages = (u32, Vec<(u32, Box<Block>)>);
+
 /// Что на диске, по суперблокам ([`Store::probe`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Probe {
@@ -941,6 +944,81 @@ impl Store {
                 Ok(())
             }
         }
+    }
+
+    /// Где на диске начинается файл: его первая страница в журнале или корень
+    /// дерева; 0 — пуст. Файлы, прочитанные в этом порядке, лежат рядом.
+    pub fn place(&self, id: u32) -> u64 {
+        let over = self.live.get(&id).and_then(|l| l.overlay.values().next());
+        let root = || self.row(id).map_or(0, |r| r.root.block);
+        over.map_or_else(root, |p| p.block)
+    }
+
+    /// Читает сразу все страницы файлов `ids`: узлы, затем данные, каждое —
+    /// одной пачкой по порядку на диске. По одному файлу каждый ждал бы
+    /// ответа диска дважды, и том из десятков тысяч имён читался бы минуту.
+    ///
+    /// Отдаёт файлы, прочитанные целиком (без дыр: их страниц в списке нет).
+    /// Остальные — порча, отказ диска — читать по странице
+    /// ([`Store::locate`]): там видна причина. Пачка держит в памяти все
+    /// свои страницы, а их узлы должны поместиться в кэш.
+    pub fn read_files<D: Disk + ?Sized>(&mut self, disk: &mut D, ids: &[u32]) -> Vec<FilePages> {
+        let lists: Vec<(u32, Vec<u32>)> = ids
+            .iter()
+            .filter_map(|&id| Some((id, (0..pages(self.row(id).ok()?.len) as u32).collect())))
+            .collect();
+        for _ in 0..crate::tree::MAX_HEIGHT {
+            let mut nodes: Vec<Place> = lists
+                .iter()
+                .flat_map(|(id, list)| self.missing(&Need::Pages(*id, list), list.len()))
+                .collect();
+            if nodes.is_empty() {
+                break;
+            }
+            nodes.sort_unstable_by_key(Place::block);
+            let mut items: Vec<_> = nodes
+                .iter()
+                .map(|p| (p.block(), Box::new([0u8; BLOCK])))
+                .collect();
+            if disk.read_many(&mut items).is_err() {
+                return Vec::new();
+            }
+            for (p, (_, data)) in nodes.into_iter().zip(items) {
+                self.offer(p, data);
+            }
+        }
+        let mut whole = BTreeMap::new();
+        let mut places = Vec::new();
+        for (id, list) in &lists {
+            // Без узла в кэше `locate` пошёл бы на диск сам, по блоку.
+            if !self.missing(&Need::Pages(*id, list), 1).is_empty() {
+                continue;
+            }
+            let own: Result<Vec<_>, Error> = list
+                .iter()
+                .map(|&page| self.locate(disk, *id, page))
+                .collect();
+            if let Ok(own) = own {
+                whole.insert(*id, Vec::new());
+                places.extend(own.into_iter().flatten());
+            }
+        }
+        places.sort_unstable_by_key(Place::block);
+        let mut items: Vec<_> = places
+            .iter()
+            .map(|p| (p.block(), Box::new([0u8; BLOCK])))
+            .collect();
+        if disk.read_many(&mut items).is_err() {
+            return Vec::new();
+        }
+        for (p, (_, mut data)) in places.into_iter().zip(items) {
+            if !self.open(&p, &mut data) {
+                whole.remove(&p.at.file);
+            } else if let Some(own) = whole.get_mut(&p.at.file) {
+                own.push((p.at.page, data));
+            }
+        }
+        whole.into_iter().collect()
     }
 
     // --- закреплённое состояние

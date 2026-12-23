@@ -674,6 +674,7 @@ pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
         lost: false,
         leaves,
     };
+    let started = crate::time::uptime_us();
     match load(&mut st) {
         Ok((names, bytes)) => {
             let (blocks, used) = st.store.capacity();
@@ -681,11 +682,12 @@ pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
             crate::metrics::VOL_USED_BLOCKS.set(used);
             log!(
                 "volume",
-                "{name}: generation {}, {names} names, {} KiB of files, {} of {} MiB used, mounted on {MOUNT}",
+                "{name}: generation {}, {names} names, {} KiB of files, {} of {} MiB used, read in {} ms, mounted on {MOUNT}",
                 st.store.generation(),
                 bytes / 1024,
                 mib(used),
-                mib(blocks)
+                mib(blocks),
+                (crate::time::uptime_us() - started) / 1000
             );
             crate::crash::attach(&mut st.disks.device());
             if let Disks::One(disk) = &st.disks {
@@ -857,6 +859,13 @@ fn nvme_given(candidates: &[blk::Found]) -> bool {
         .any(|f| matches!(f.disk, blk::Device::Nvme(_)))
 }
 
+/// Пачка чтения нескольких файлов: столько файлов, страниц во всех и страниц
+/// в одном. Страницы до разбора лежат в куче (2 МиБ), узлы — в кэше: их
+/// меньше, чем вмещает самый малый ([`State::leaves`]).
+const AHEAD_FILES: usize = 256;
+const AHEAD_PAGES: u64 = 512;
+const AHEAD_FILE: u64 = 128;
+
 /// Файлы тома — в дерево под `/data`. Возвращает число имён и объём файлов.
 fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
     const NO_MEMORY: &str = "out of memory for files";
@@ -868,10 +877,42 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
     let started = crate::time::uptime_us();
     let mut next_report = 64u64 << 20;
     let mut read_errors = 0;
+    // Файлы — по порядку на диске, а не имён: соседние блоки уходят диску
+    // одним запросом.
+    let mut order: Vec<(u64, u32, &String)> = Vec::new();
     for (path, id) in &names {
         let r = st.store.row(*id).map_err(|_| "damaged catalogue")?;
-        if r.kind == Kind::Dir || st.files.contains_key(id) {
+        if r.kind != Kind::Dir {
+            order.push((st.store.place(*id), *id, path));
+        }
+    }
+    order.sort_unstable();
+    let mut ahead: BTreeMap<u32, _> = BTreeMap::new();
+    let mut asked = 0;
+    for (n, &(_, ref id, path)) in order.iter().enumerate() {
+        let r = st.store.row(*id).map_err(|_| "damaged catalogue")?;
+        if st.files.contains_key(id) {
             continue;
+        }
+        if n >= asked {
+            let mut list: Vec<u32> = Vec::new();
+            let mut pages = 0;
+            asked = n;
+            for &(_, id, _) in &order[n..] {
+                let len = st.store.row(id).map_or(0, |r| r.len.div_ceil(BLOCK as u64));
+                // Большой файл читается сам, такими же пачками.
+                let own = if len <= AHEAD_FILE { len } else { 0 };
+                if list.len() >= AHEAD_FILES || pages + own > AHEAD_PAGES {
+                    break;
+                }
+                asked += 1;
+                pages += own;
+                // Второе имя того же файла стоит рядом с первым.
+                if own > 0 && list.last() != Some(&id) {
+                    list.push(id);
+                }
+            }
+            ahead = st.store.read_files(&mut st.disks, &list).into_iter().collect();
         }
         let m = MemFile::new(&[]).map_err(|_| NO_MEMORY)?;
         // Длину ссылки с диска проверить до выделения памяти под неё.
@@ -886,6 +927,8 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
         };
         let read = if long {
             Err(Error::Corrupt("link length"))
+        } else if let Some(pages) = ahead.remove(id) {
+            pages.iter().try_for_each(|(page, data)| put(u64::from(*page), data))
         } else {
             upkeep::load(&mut st.store, &mut st.disks, *id, put)
         };
