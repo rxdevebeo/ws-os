@@ -17,7 +17,7 @@ class Recipe(NodeApp):
                                           "db:\n  type: $(DB_TYPE)\n  host: '$(DB_HOST)'\n  port: 5432\n  user: wikijs\n  pass: '$(DB_PASS)'\n  db: wikijs\n  storage: /data/wiki.db\n")
 
     def programs(self, v):
-        return {"": self.run({"DB_TYPE": "sqlite" if v == "l" else "postgres", "DB_HOST": self.target.host, "DB_PASS": self.pw}, seal=False)}  # после установки открывает порт заново
+        return {"": self.run({"DB_TYPE": "sqlite" if v == "l" else "postgres", "DB_HOST": self.target.host, "DB_PASS": self.pw}, seal_keep=["listen"])}  # после установки открывает порт заново
 
     def ql(self, s, query, timeout=20, **variables):
         a = s.http("POST", "/graphql", {"query": query, "variables": variables}, timeout=timeout).json

@@ -1,4 +1,5 @@
 """Symfony Demo: блог, записи через панель управления."""
+import time
 from _php import PhpApp
 
 
@@ -46,10 +47,14 @@ if (!is_file('/data/done')) {
 
     def main(self, s):
         s.http("GET", "/en/blog/").find("(Symfony)")
-        self.write(s, "Hello post")
+        self.write(s, f"Hello post {time.time_ns()}")  # заголовок не повторяется
 
     def write(self, s, mark):
-        token = s.http("GET", "/en/admin/post/new", timeout=15).find(r'name="post\[_token\]"[^>]*value="([^"]*)"')
+        page = s.http("GET", "/en/admin/post/new", timeout=15)
+        if "/login" in page.url:  # запрос без ответа базы стирает вход из сеанса
+            self.setup(s)
+            page = s.http("GET", "/en/admin/post/new", timeout=15)
+        token = page.find(r'name="post\[_token\]"[^>]*value="([^"]*)"')
         a = s.http("POST", "/en/admin/post/new", form={"post[title]": mark, "post[summary]": "short text", "post[content]": "long enough content of the post", "post[publishedAt]": "2026-01-01 10:00", "post[tags]": "", "post[_token]": token}, timeout=15)
         assert "/new" not in a.url, "запись не принята: " + a.plain[:300]
 

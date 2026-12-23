@@ -1,4 +1,5 @@
 """Firefly III: метки через веб."""
+import time
 from _php import PhpApp
 
 
@@ -52,7 +53,7 @@ foreach ([['migrate', ['--force' => true, '--seed' => true]], ['firefly-iii:upgr
         s.token = self.token(s.http("GET", "/tags/create"))
 
     def main(self, s):
-        self.write(s, "hello")
+        self.write(s, f"hello{time.time_ns()}")  # метка не повторяется
         s.http("GET", "/").find("(Firefly)")
 
     def write(self, s, mark):

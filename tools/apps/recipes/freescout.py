@@ -1,4 +1,5 @@
 """FreeScout: почтовые ящики через панель управления."""
+import time
 from _php import PhpApp
 
 
@@ -40,8 +41,9 @@ touch('/data/storage/.installed');
         s.token = self.token(s.http("GET", "/mailbox/new"))
 
     def main(self, s):
-        self.write(s, "hello")
-        s.http("GET", "/mailboxes").find("(hello)")
+        mark = f"hello{time.time_ns()}"  # адрес ящика второй раз не принимается
+        self.write(s, mark)
+        s.http("GET", "/mailboxes").find(f"({mark})")
 
     def write(self, s, mark):
         a = s.http("POST", "/mailbox/new", form={"_token": s.token, "email": mark + "@example.com", "name": mark, "users[]": "1"}, timeout=15)
