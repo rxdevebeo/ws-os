@@ -847,6 +847,8 @@ pub struct DataOwner {
     /// До какого времени оплачено занятое время диска
     /// (`wsos_store::pace::paid_until`).
     paid_us: AtomicU64,
+    /// Область на томе не одна: место в памяти делится с соседями.
+    shared: AtomicBool,
 }
 
 /// Сосед, просивший фиксацию не раньше этого срока, ждёт её и сейчас.
@@ -855,6 +857,19 @@ const SYNC_ACTIVE_US: u64 = 5_000_000;
 impl DataOwner {
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// До скольких байт всех файлов в памяти эта область ещё растёт: та, что
+    /// заняла больше четверти, оставляет соседям восьмую часть. `data_mib`
+    /// бывает больше всей этой памяти, и без запаса сосед после перезагрузки
+    /// не создал бы и служебного файла своей базы.
+    fn machine_limit(&self) -> u64 {
+        let all = mem_limit();
+        if self.shared.load(Ordering::Relaxed) && self.used() > all / 4 {
+            all - all / 8
+        } else {
+            all
+        }
     }
 
     /// Предел в байтах; 0 — нет.
@@ -943,6 +958,7 @@ pub fn data_owner(area: &str) -> Arc<DataOwner> {
         fresh: AtomicU64::new(0),
         synced_us: AtomicU64::new(0),
         paid_us: AtomicU64::new(0),
+        shared: AtomicBool::new(false),
     });
     owners.push(o.clone());
     o
@@ -967,6 +983,7 @@ pub fn limit_area(area: &str, mib: u32, files: u32, alone: bool) -> Arc<DataOwne
         (mib, _) => u64::from(mib) << 20,
     };
     owner.limit.store(limit, Ordering::Relaxed);
+    owner.shared.store(!alone, Ordering::Relaxed);
     let dir = area_dir(area);
     let _ = with(0, |t| {
         t.set_area(&dir, AREA_NAMES, |base| match (files, alone) {
@@ -1151,11 +1168,12 @@ pub fn mib_of(used: u64, limit: u64) -> String {
 }
 
 /// Общие пределы машины, из-за которых отказывают всем: что кончилось и
-/// сколько занято.
-pub fn machine_full() -> Option<(&'static str, String)> {
+/// сколько занято. `area` — чья программа спрашивает.
+pub fn machine_full(area: Option<&DataOwner>) -> Option<(&'static str, String)> {
     let (used, limit) = (MEM_USED.load(Ordering::Relaxed), mem_limit());
-    if used + PAGE > limit {
-        return Some(("the memory for files of this machine", mib_of(used, limit)));
+    if used + PAGE > area.map_or(limit, DataOwner::machine_limit) {
+        let rest = if used + PAGE > limit { "" } else { ", the rest is left to other programs" };
+        return Some(("the memory for files of this machine", mib_of(used, limit) + rest));
     }
     let (used, limit) = (TMP_USED.load(Ordering::Relaxed), tmp_limit());
     if used + PAGE > limit {
@@ -1201,7 +1219,11 @@ fn reserve(bytes: u64, owner: Option<&Owner>) -> Result<(), i64> {
         }
         None => {}
     }
-    match charge(&MEM_USED, bytes, mem_limit()) {
+    let all = match owner {
+        Some(Owner::Data(o)) => o.machine_limit(),
+        _ => mem_limit(),
+    };
+    match charge(&MEM_USED, bytes, all) {
         Ok(now) => {
             crate::metrics::TMPFS_BYTES.set(now);
             Ok(())

@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Программа с огромным data_files плодит мелкие файлы, пока ядро не откажет
-# (manifests/quota.toml): предел имён её не остановит, кончается куча ядра.
+# (manifests/quota.toml): предел имён её не остановит, кончается куча ядра
+# или память под файлы. `fill` — то же одним растущим файлом: data_mib больше
+# этой памяти.
 # Ядро живо, соседняя база всё это время фиксирует транзакции, после сброса
 # её строки на месте.
+#   tools/test-quota-flood.sh [flood|fill]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+what=${1:-flood}
+[[ $what =~ ^(flood|fill)$ ]] || { echo "нет случая $what: flood, fill" >&2; exit 2; }
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip quota-flood: нет $BUN"; exit 0; }
 source tools/env.sh
@@ -38,14 +43,14 @@ ready() {
 alive() { grep -aq "panicked at" "$log" && fail "ядро упало: $(grep -a "panicked at" "$log" | head -1)"; return 0; }
 start_server quota-flood
 ready
-phase flood
+phase $what
 for ((n = 0; n < 80; n++)); do
     alive
     out=$(get "/lat?s=5&gap=20" 90) || { alive; fail "база рядом с потоком файлов: $out; $(say)"; }
-    grep -aq "quota-small: flood stopped" "$log" && break
+    grep -aq "quota-small: $what stopped" "$log" && break
 done
-grep -aq "quota-small: flood stopped" "$log" || fail "поток файлов не остановлен: $(say)"
-stopped=$(grep -ao "flood stopped.*" "$log" | tail -1 | tr -d '\r')
+grep -aq "quota-small: $what stopped" "$log" || fail "$what не остановлен: $(say)"
+stopped=$(grep -ao "$what stopped.*" "$log" | tail -1 | tr -d '\r')
 [[ $stopped == *ENOSPC* || $stopped == *ENOMEM* ]] || fail "$stopped"
 out=$(get "/lat?s=10&gap=20" 90) || { alive; fail "база после отказа соседу: $out; $(say)"; }
 alive

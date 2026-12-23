@@ -133,7 +133,7 @@ fn space(p: &Process) {
     {
         full(key, format!("{used} of {limit}"));
     }
-    if let Some((what, numbers)) = fs::machine_full() {
+    if let Some((what, numbers)) = fs::machine_full(p.policy.data.as_deref()) {
         full(what, numbers);
     }
     // Длинное имя занимает несколько единиц: последним местам его мало.
