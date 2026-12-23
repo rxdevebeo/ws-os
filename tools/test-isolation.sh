@@ -126,7 +126,7 @@ out=$(get "/symlink?from=/app&to=/tmp/app-link") && [[ $out == ok ]] || fail "с
 refused EACCES append /tmp/app-link/serve.js x
 [[ $(fsop stat /app/serve.js) == "$size" ]] || fail "/app/serve.js изменился"
 [[ $(metric user_code_denied) -ge 15 ]] || fail "user_code_denied $(metric user_code_denied)"
-grep -aq "app\[[0-9]*\]: read-only release files: write to /app/serve.js refused (EACCES)" "$log" || fail "нет строки об отказе в записи"
+log_has "app\[[0-9]*\]: read-only release files: write to /app/serve.js refused (EACCES)" || fail "нет строки об отказе в записи"
 echo "ok   файлы выпуска без seal — только чтение: запись, усечение, удаление, перенос, права, ссылки"
 
 code=/app/isolation-victim.js
@@ -164,7 +164,7 @@ echo "ok   /sys/wsos закрыт, rss программ — свой у кажд
 [[ $(get /plain) == ok ]] || fail "/plain"
 out=$(console run reader) || fail "reader: $out; $(grep -a 'readonly:' "$log" | tail -1)"
 wait_log "readonly: /data/mine.txt only reads" 10 || fail "reader: $(grep -a 'readonly:' "$log" | tail -1)"
-grep -aq "reader\[[0-9]*\]: data_read_only: write to /data/mine.txt refused (EACCES)" "$log" || fail "нет строки об отказе reader"
+log_has "reader\[[0-9]*\]: data_read_only: write to /data/mine.txt refused (EACCES)" || fail "нет строки об отказе reader"
 [[ $(get "/read?name=mine.txt") == app-data ]] || fail "reader изменил файл app"
 echo "ok   data_read_only: задание читает файл app, а 16 способов изменить её /data и блокировка — отказ"
 
