@@ -53,6 +53,7 @@ pub fn spawn(executor: &mut Executor, site: Option<&'static KernelSite>) {
         None => log!("http", "no built-in server in this build"),
     }
     executor.spawn(log_metrics());
+    executor.spawn(crate::reclaim::watch());
     executor.spawn(crate::tuning::watch());
     crate::clock::spawn(executor);
     executor.spawn(crate::user::usage::watch());

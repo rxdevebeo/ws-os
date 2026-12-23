@@ -724,7 +724,7 @@ pub fn status() -> String {
     let c = CACHE.lock();
     let _ = writeln!(
         out,
-        "  cache: {} of {} KiB",
+        "  cache: {} KiB, {} without free memory",
         c.ring.len() * CHUNK / 1024,
         c.limit * CHUNK / 1024
     );
@@ -841,10 +841,15 @@ static CACHE: IrqMutex<Cache> = IrqMutex::new(
     },
 );
 
+/// Кучи на порцию кэша сверх предела: список её страниц и места в карте и
+/// очереди.
+const CHUNK_COST: usize = 512;
+
 impl Cache {
     /// Вытесняет до `keep` порций, кроме тех, что сейчас отдаются.
+    /// Просматривает не больше стольких за раз: прерывания закрыты.
     fn evict(&mut self, keep: usize) {
-        let mut tries = 2 * self.ring.len();
+        let mut tries = (2 * self.ring.len()).min(crate::reclaim::PART);
         while self.ring.len() > keep && tries > 0 {
             tries -= 1;
             let Some(key) = self.ring.pop_front() else {
@@ -972,11 +977,7 @@ async fn load(file: Arc<File>, first: u64, waiting: Vec<Arc<Pending>>) {
             }
         }
         let limit = cache.limit;
-        let keep = if crate::memory::is_tight() {
-            limit / 8
-        } else {
-            limit
-        };
+        let keep = crate::memory::cache_keep(&mut cache.ring, limit, CHUNK_COST);
         cache.evict(keep);
     }
     for (p, r) in waiting.iter().zip(results) {
@@ -984,9 +985,22 @@ async fn load(file: Arc<File>, first: u64, waiting: Vec<Arc<Pending>>) {
     }
 }
 
-/// Отдаёт кэш, кроме порций в работе: память машины кончилась (`reclaim`).
-pub fn shrink() {
-    CACHE.lock().evict(0);
+/// Кэш больше своего предела: занимает свободную память.
+pub fn grown() -> bool {
+    let cache = CACHE.lock();
+    cache.ring.len() > cache.limit
+}
+
+/// Отдаёт кэш, кроме порций в работе, пока не станет `enough` (`reclaim`):
+/// весь (`keep` — 0) или только сверх `keep` пределов.
+pub fn shrink(keep: usize, enough: fn() -> bool) {
+    crate::reclaim::in_parts(enough, || {
+        let mut cache = CACHE.lock();
+        let before = cache.ring.len();
+        let keep = keep * cache.limit;
+        cache.evict(keep);
+        (before, cache.ring.len())
+    });
 }
 
 fn frame() -> Result<Frame, i64> {

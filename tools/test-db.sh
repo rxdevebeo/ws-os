@@ -7,13 +7,15 @@
 #   - data_read_only: задание читает чужое /db, но не меняет и не
 #     блокирует;
 #   - файл больше памяти машины: подряд, вразброс, снова подряд;
+#   - кэш занимает свободную память: файл больше доли кэша второй раз читается
+#     из памяти, а программе она возвращается без отказов;
 #   - SQLite: WAL и журнал отката, переводы в несколько потоков, VACUUM;
 #   - выгрузка на ходу: база в архиве цела и не старше начала выгрузки,
 #     уступает место программам; загрузка заменяет области;
 #   - сбой питания посреди записи (tools/nbd-power.py): подтверждённые
 #     транзакции целы, база и прежние файлы не повреждены; рост диска.
 # Части независимы, у каждой свой диск и своя машина:
-#   tools/test-db.sh [rules] [sqlite] [big] [cut] [copy] [power]   без имён — все
+#   tools/test-db.sh [rules] [sqlite] [big] [cache] [cut] [copy] [power]   без имён — все
 # Одновременно — в разных копиях репозитория и с разными HOST_PORT.
 #   BIG_MIB  размер большого файла (768; без KVM — 512)
 #   ASIDE_MIB  большой файл рядом с базой в copy и power (как BIG_MIB; без
@@ -26,9 +28,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 parts=("$@")
-((${#parts[@]})) || parts=(rules sqlite big cut copy power)
+((${#parts[@]})) || parts=(rules sqlite big cache cut copy power)
 for part in "${parts[@]}"; do
-    [[ $part =~ ^(rules|sqlite|big|cut|copy|power)$ ]] || { echo "нет части $part: rules, sqlite, big, cut, copy, power" >&2; exit 2; }
+    [[ $part =~ ^(rules|sqlite|big|cache|cut|copy|power)$ ]] || { echo "нет части $part: rules, sqlite, big, cache, cut, copy, power" >&2; exit 2; }
 done
 source tools/env.sh
 export HOST_PORT=${HOST_PORT:-19780}
@@ -228,6 +230,35 @@ part_big() {
     echo "ok   файл больше памяти: подряд и вразброс, содержимое то же"
 }
 
+# Доля кэша — 1/8 памяти (2 ГБ — 250 МиБ), файл — в полтора раза больше.
+part_cache() {
+    local size=384 before again held kept
+    out=$(get "/big?op=fill&mib=$size" 1200) || fail "большой файл: $out"
+    out=$(get "/big?op=check&mib=$size" 1200) || fail "первое чтение: $out"
+    [[ $out == "ok 0 "* ]] || fail "первое чтение: $out"
+    before=$(metric db_reads)
+    out=$(get "/big?op=check&mib=$size" 1200) || fail "второе чтение: $out"
+    [[ $out == "ok 0 "* ]] || fail "второе чтение: $out"
+    again=$(($(metric db_reads) - before)) held=$(metric db_cache_bytes)
+    ((again < size * 256 / 100)) || fail "второе чтение взяло с диска $again страниц из $((size * 256)), в кэше $((held >> 20)) МиБ"
+    # Память нужна программе: 1400 МиБ с кэшем и кучей не помещаются, оставив
+    # свободной 1/8. Кэш отдаёт своё, программа и ядро живы.
+    out=$(get "/eat?mib=${EAT_MIB:-1400}" 1200) || fail "память программе: $out"
+    [[ $out == ok* ]] || fail "память программе: $out"
+    for ((i = 0; i < 30; i++)); do
+        kept=$(metric db_cache_bytes)
+        ((kept < held)) && break
+        sleep 1
+    done
+    ((kept < held)) || fail "кэш не отдал память: $((held >> 20)) МиБ"
+    (($(metric frames_reserve_refused) == 0)) || fail "память машины кончилась"
+    ! grep -a 'app\[[0-9]*\]: .*out of memory\|panicked' "$log" || fail "отказ в памяти при занятом кэше"
+    out=$(get "/eat?mib=0") && out=$(get "/big?op=check&mib=$size" 1200) || fail "чтение после: $out"
+    [[ $out == "ok 0 "* ]] || fail "чтение после: $out"
+    clean
+    echo "ok   кэш в свободной памяти: $((held >> 20)) МиБ, второе чтение — $again страниц с диска; программе отдано $(((held - kept) >> 20)) МиБ"
+}
+
 # Места на диске меньше, чем снимку выгрузки и новому файлу вместе.
 part_cut() {
     local big=$cut_file more=$((cut_disk - cut_file + 120))
@@ -336,8 +367,18 @@ part_power() {
     echo "ok   сбой питания: подтверждённые транзакции целы, база и файлы не повреждены, записи по 16 КиБ не рвутся"
 }
 
+given=$MEMORY
 for part in "${parts[@]}"; do
     since=$SECONDS
+    if [[ $part == cache ]]; then
+        # Программе хватает своего предела на всю память машины.
+        sed '0,/^db_mib = 1600$/s//&\nmemory_mib = 1500/' manifests/db.toml >"$work/cache.toml"
+        export MEMORY=2G MANIFEST=$work/cache.toml
+        rm -f "$work/built"
+    elif [[ $MANIFEST != manifests/db.toml ]]; then
+        export MEMORY=$given MANIFEST=manifests/db.toml
+        rm -f "$work/built"
+    fi
     fresh "$([[ $part != cut ]] || echo "$cut_disk")"
     "part_$part"
     stop

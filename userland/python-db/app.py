@@ -259,6 +259,17 @@ def big(q):
     return f"ok {time.monotonic() - start:.1f}"
 
 
+def eat(q):
+    """Занимает память страницами и держит, пока не попросят другое число."""
+    eaten.clear()
+    for _ in range(int(q["mib"])):
+        eaten.append(b"\1" * (1 << 20))
+    return f"ok {len(eaten)}"
+
+
+eaten = []
+
+
 def torn(q):
     """Записи по 16 КиБ на месте без fsync: сбой не рвёт их пополам."""
     path, size, count = f"{ROOT}/torn", 4 * PAGE, 2000
@@ -440,7 +451,7 @@ def shared(q):
     return "ok"
 
 
-ROUTES = {"/shared": shared, "/rules": rules, "/model": model, "/big": big, "/torn": torn, "/sqlite": lite,
+ROUTES = {"/eat": eat, "/shared": shared, "/rules": rules, "/model": model, "/big": big, "/torn": torn, "/sqlite": lite,
           "/rollback": rollback, "/fill": fill, "/unlinked": unlinked, "/ls": ls, "/ready": lambda _: "ok"}
 
 

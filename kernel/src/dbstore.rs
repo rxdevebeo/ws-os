@@ -250,15 +250,26 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, i64> {
     STATE.lock().as_mut().map(f).ok_or(EIO)
 }
 
-/// Отдаёт чистые страницы кэша: память машины кончилась (`reclaim`).
-pub fn shrink() {
+/// Кучи на страницу кэша сверх предела: её место в карте и очереди.
+const PAGE_COST: usize = 128;
+
+/// Кэш больше своего предела: занимает свободную память.
+pub fn grown() -> bool {
+    with(|s| s.ring.len() > s.limit) == Ok(true)
+}
+
+/// Отдаёт чистые страницы кэша, пока не станет `enough` (`reclaim`): все
+/// (`keep` — 0) или только сверх `keep` пределов.
+pub fn shrink(keep: usize, enough: fn() -> bool) {
     // Порциями: каждый проход держит лок не дольше обычного вытеснения.
-    while with(|s| {
-        let before = s.ring.len();
-        s.evict(0);
-        s.ring.len() < before
-    }) == Ok(true)
-    {}
+    crate::reclaim::in_parts(enough, || {
+        with(|s| {
+            let before = s.ring.len();
+            s.evict(keep * s.limit);
+            (before, s.ring.len())
+        })
+        .unwrap_or((0, 0))
+    });
 }
 
 /// То же в фиксации: хранилище смонтировано, раз она идёт.
@@ -1033,7 +1044,7 @@ pub fn status() -> String {
         }
         let _ = writeln!(
             out,
-            "  cache: {} of {} MiB",
+            "  cache: {} MiB, {} without free memory",
             mib(s.ring.len() as u64),
             mib(s.limit as u64)
         );
@@ -1237,7 +1248,7 @@ impl State {
 
     /// Вытесняет до `keep` страниц, кроме изменённых и занятых.
     fn evict(&mut self, keep: usize) {
-        let mut tries = (2 * self.ring.len()).min(8192);
+        let mut tries = (2 * self.ring.len()).min(crate::reclaim::PART);
         while self.ring.len() > keep && tries > 0 {
             tries -= 1;
             let Some(key) = self.ring.pop_front() else {
@@ -1460,11 +1471,7 @@ async fn load(run: Run) {
                 }
             });
         }
-        let keep = if crate::memory::is_tight() {
-            s.limit / 8
-        } else {
-            s.limit
-        };
+        let keep = crate::memory::cache_keep(&mut s.ring, s.limit, PAGE_COST);
         s.evict(keep);
         out
     });
@@ -1683,7 +1690,8 @@ impl State {
                 (page.dirty, page.used) = (true, true);
             }
         }
-        self.evict(self.limit);
+        let keep = crate::memory::cache_keep(&mut self.ring, self.limit, PAGE_COST);
+        self.evict(keep);
         let i = self.inodes.get_mut(&ino).ok_or(EIO)?;
         i.mtime = crate::fs::now_ns();
         // Соседи по группе уже ждут фиксации — и новые с ними.

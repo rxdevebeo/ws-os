@@ -1780,6 +1780,44 @@ pub fn is_tight() -> bool {
     free < 3 * reserve_of(total)
 }
 
+/// Столько памяти машины кэши диска оставляют свободной, пока растут сверх
+/// своего предела, и до стольких её возвращают, когда занимают программы.
+const CACHE_FLOOR: u64 = 4;
+const CACHE_GIVE: u64 = 8;
+
+/// Сколько страниц или порций оставить кэшу диска с очередью `ring`: без спроса
+/// можно `base`, запись о каждой стоит куче `heap` байт. Пока свободна
+/// четверть памяти, кэш растёт; меньше — понемногу возвращается к `base`:
+/// освободить много разом значило бы надолго закрыть прерывания.
+pub fn cache_keep<T>(ring: &mut alloc::collections::VecDeque<T>, base: usize, heap: usize) -> usize {
+    /// Столько добавит одно чтение или запись до следующего вопроса.
+    const STEP: usize = 1024;
+    let now = ring.len();
+    let (total, free) = usage();
+    if free < 3 * reserve_of(total) {
+        base / 8
+    } else if now <= base {
+        base
+    } else if free > total / CACHE_FLOOR
+        && heap_allows(heap_base() / 2)
+        && ((now - base) * heap) as u64 <= heap_limit() / 4
+        // Очередь — один массив: непрерывного места под вдвое больший может не
+        // найтись, а обычный рост при этом роняет ядро.
+        && (ring.capacity() - now > STEP
+            || heap_allows((4 * now * core::mem::size_of::<T>()) as u64) && ring.try_reserve(STEP).is_ok())
+    {
+        now
+    } else {
+        base.max((now - now / 64).saturating_sub(128))
+    }
+}
+
+/// Программы заняли память, которую держат выросшие кэши: пора отдавать.
+pub fn caches_must_give() -> bool {
+    let (total, free) = usage();
+    free < total / CACHE_GIVE
+}
+
 /// Кадр для программы или её файлов (страница, таблица страниц, tmpfs):
 /// последние кадры машины остаются ядру (FAILURES Я3) — DMA virtio, кэш и
 /// фиксация тома не должны паниковать оттого, что программа съела память.
