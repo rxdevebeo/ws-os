@@ -2118,16 +2118,24 @@ pub fn flistxattr(t: &mut Thread, fd: u64) -> i64 {
 }
 
 fn access(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64, follow: bool) -> i64 {
-    let path = match read_path(t, path_addr) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    let full = match base_dir(t, dirfd, &path) {
-        Ok(base) => fs::normalize(&base, &path),
+    match read_path(t, path_addr) {
+        Ok(path) => access_path(t, dirfd, &path, mode, follow),
+        Err(e) => e,
+    }
+}
+
+/// Есть ли файл `path`: 0 или ошибка.
+pub fn exists(t: &mut Thread, path: &str) -> i64 {
+    access_path(t, AT_FDCWD, path, 0, true)
+}
+
+fn access_path(t: &mut Thread, dirfd: i64, path: &str, mode: u64, follow: bool) -> i64 {
+    let full = match base_dir(t, dirfd, path) {
+        Ok(base) => fs::normalize(&base, path),
         Err(e) => return e,
     };
     if let Some(f) = tri!(synthetic_meta(t, &full)) {
-        tri!(as_asked(&path, &f));
+        tri!(as_asked(path, &f));
         // Синтетические файлы — только для чтения (W_OK = 2), кроме /dev/null.
         return if mode & 2 != 0 && full != "/dev/null" {
             -EACCES
@@ -2135,13 +2143,13 @@ fn access(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64, follow: bool) -
             0
         };
     }
-    if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
+    if let Some(p) = tri!(stored::place(t, dirfd, path, follow)) {
         if mode & 2 != 0 && t.proc.policy.data_read_only {
             return -EACCES;
         }
         return stored::access(&p, mode);
     }
-    match resolve(t, dirfd, &path, follow) {
+    match resolve(t, dirfd, path, follow) {
         Ok((_, n)) if mode & 1 != 0 && n.mode & 0o111 == 0 && n.mode & S_IFMT != S_IFDIR => -EACCES,
         // W_OK — по правилам записи, как потом у openat: проверка не обещает
         // записи, в которой откажут, и не отрицает той, что удастся, — по

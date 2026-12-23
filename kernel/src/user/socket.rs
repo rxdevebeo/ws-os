@@ -141,6 +141,9 @@ pub enum State {
     Interfaces {
         reply: Vec<u8>,
     },
+    /// Локальный сокет с именем (`socket(AF_UNIX)`): слушать его некому,
+    /// поэтому `connect` отвечает отказом, как Linux без нужного демона.
+    Local,
     Closed,
 }
 
@@ -726,6 +729,11 @@ impl Socket {
     /// Поколение состояния для EPOLLET (см. `poll.rs`).
     pub fn generation(&self) -> u64 {
         self.proxy.0.generation()
+    }
+
+    /// Локальный сокет с именем ([`State::Local`]).
+    fn is_local(&self) -> bool {
+        matches!(*self.state.lock(), State::Local)
     }
 
     pub fn is_dgram(&self) -> bool {
@@ -2128,7 +2136,7 @@ impl Drop for Socket {
                 }
                 drop(end)
             }
-            State::Fresh | State::Interfaces { .. } | State::Closed => {}
+            State::Fresh | State::Interfaces { .. } | State::Local | State::Closed => {}
         }
     }
 }
@@ -2260,6 +2268,7 @@ const EFAULT: i64 = 14;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
 const SOCK_RAW: u64 = 3;
+const SOCK_SEQPACKET: u64 = 5;
 const AF_NETLINK: u16 = 16;
 const SOCK_NONBLOCK: u64 = 0o4000;
 const SOCK_CLOEXEC: u64 = 0o2000000;
@@ -2300,6 +2309,18 @@ pub fn socket(t: &mut Thread, domain: u64, ty: u64, protocol: u64) -> i64 {
         let s = Socket::with_state(family, state, None);
         return files::install_object(t, FileKind::Socket(s), fd_flags(ty));
     }
+    // Программы проверяют, нет ли рядом демона (pm2, syslog, nscd): отказ уже
+    // здесь, а не в `connect`, многие считают неожиданным и падают.
+    if family == AF_UNIX {
+        return match (ty & 0xf, protocol as u32) {
+            (SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET, 0 | 1) => {
+                let s = Socket::with_state(family, State::Local, None);
+                files::install_object(t, FileKind::Socket(s), fd_flags(ty))
+            }
+            (SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET, _) => -EPROTONOSUPPORT,
+            _ => -ESOCKTNOSUPPORT,
+        };
+    }
     if family != AF_INET && family != AF_INET6 {
         return -EAFNOSUPPORT;
     }
@@ -2325,7 +2346,8 @@ pub fn socket(t: &mut Thread, domain: u64, ty: u64, protocol: u64) -> i64 {
     }
 }
 
-/// Семейство локальных сокетов (только анонимные пары `socketpair`).
+/// Семейство локальных сокетов: связь — только через пары `socketpair`,
+/// у сокета с именем ([`State::Local`]) `connect` и `bind` отвечают отказом.
 pub const AF_UNIX: u16 = 1;
 /// Ёмкость каждого направления пары, как у канала Linux.
 const PAIR_CAP: usize = 64 * 1024;
@@ -2487,6 +2509,9 @@ pub fn bind(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
         Ok(f) => f,
         Err(e) => return e,
     };
+    if as_socket(&f).is_local() {
+        return -EAFNOSUPPORT;
+    }
     match read_addr(t, addr, len) {
         Ok((port, _)) if port != 0 && !t.proc.policy.may_bind(port) => {
             let name = &t.proc.policy.name;
@@ -2522,6 +2547,32 @@ pub fn listen(t: &mut Thread, fd: u64, backlog: u64) -> i64 {
     }
 }
 
+/// connect сокета с именем: ошибки как в Linux, где нет слушающего.
+fn connect_local(t: &mut Thread, addr: u64, len: u64) -> i64 {
+    // sockaddr_un: семейство и до 108 байт пути, `\0` в конце не обязателен.
+    if len <= 2 || len > 110 {
+        return -EINVAL;
+    }
+    let mut b = vec![0u8; len as usize];
+    if t.proc.space.lock().read(addr, &mut b).is_err() {
+        return -EFAULT;
+    }
+    if b[..2] != AF_UNIX.to_le_bytes() {
+        return -EINVAL;
+    }
+    let name = b[2..].split(|&c| c == 0).next().unwrap_or_default();
+    if name.is_empty() {
+        return -ECONNREFUSED; // отвлечённое имя
+    }
+    let Ok(path) = core::str::from_utf8(name) else {
+        return -crate::fs::ENOENT;
+    };
+    match files::exists(t, path) {
+        0 => -ECONNREFUSED,
+        e => e,
+    }
+}
+
 /// connect без ожидания: `EINPROGRESS` у TCP (ждёт вызывающий, если сокет
 /// блокирующий).
 pub fn connect(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
@@ -2529,6 +2580,9 @@ pub fn connect(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
         Ok(f) => f,
         Err(e) => return e,
     };
+    if as_socket(&f).is_local() {
+        return connect_local(t, addr, len);
+    }
     match read_addr(t, addr, len) {
         // UDP: connect только задаёт адрес (так программы узнают свой адрес,
         // ничего не посылая); проверка — при отправке.

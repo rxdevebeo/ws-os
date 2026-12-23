@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -180,6 +181,29 @@ static void memory_budget(void) {
     (void)touch_pages(10 * mib);
     (void)touch_pages(10 * mib);
     require(0, "memory budget was not enforced");
+}
+
+/* Демона рядом нет: сокет создаётся, а connect отвечает, как в Linux. */
+static void local_sockets(void) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    int kinds[] = {SOCK_STREAM, SOCK_DGRAM};
+    for (int i = 0; i < 2; i++) {
+        int s = socket(AF_UNIX, kinds[i] | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        require(s >= 0, "socket(AF_UNIX)");
+        strcpy(a.sun_path, "/tmp/no-daemon.sock");
+        require(connect(s, (void *)&a, sizeof a) == -1 && errno == ENOENT, "connect: no such socket");
+        strcpy(a.sun_path, "/tmp/not-a-socket");
+        int f = open(a.sun_path, O_CREAT | O_WRONLY, 0600);
+        require(f >= 0 && close(f) == 0, "plain file");
+        require(connect(s, (void *)&a, sizeof a) == -1 && errno == ECONNREFUSED, "connect to a plain file");
+        memcpy(a.sun_path, "\0name", 5);
+        require(connect(s, (void *)&a, 2 + 5) == -1 && errno == ECONNREFUSED, "connect to an abstract name");
+        require(connect(s, (void *)&a, 2) == -1 && errno == EINVAL, "connect without a name");
+        require(write(s, "x", 1) == -1 && errno == ENOTCONN, "write without a peer");
+        require(close(s) == 0, "close");
+    }
+    require(unlink("/tmp/not-a-socket") == 0, "unlink");
+    require(socket(AF_UNIX, SOCK_RAW + 7, 0) == -1 && errno == ESOCKTNOSUPPORT, "unknown kind");
 }
 
 static void socket_options(void) {
@@ -897,6 +921,7 @@ int main(int argc, char **argv) {
     memory();
     mapping_rules(argv[0]);
     epoll_oneshot();
+    local_sockets();
     socket_options();
     v6only();
     locks();
