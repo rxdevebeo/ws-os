@@ -79,6 +79,12 @@ check('файлы', function () use ($dir) {
     same(count(iterator_to_array(new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$dir/d", FilesystemIterator::SKIP_DOTS)))), 1);
     $t = tempnam($dir, 'tmp');
     same(is_writable($t), true);
+    // Ссылка из выпуска в /data: проверка отвечает то же, что и запись.
+    $up = '/app/wordpress/wp-content/uploads';
+    is_dir('/data/uploads') || mkdir('/data/uploads');
+    same([is_link($up), is_writable($up), is_writable(dirname($up))], [true, true, false]);
+    same(file_put_contents("$up/.probe", 'x'), 1);
+    unlink("$up/.probe");
     foreach ([$t, "$dir/b.txt", "$dir/c.txt", "$dir/d/e/x"] as $x) {
         unlink($x);
     }

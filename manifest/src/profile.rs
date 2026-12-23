@@ -451,7 +451,10 @@ pub const EXCLUSIVE: &[(&str, &str)] = &[
     ("pipe", "native"),
     ("statfs", "native"),
     ("fstatfs", "native"),
+    ("statfs", "python"),
+    ("fstatfs", "python"),
     ("statfs", "go"),
+    ("pipe2", "go"),
     ("fstatfs", "go"),
     // `max_execution_time`; `disk_free_space`.
     ("setitimer", "php"),
@@ -947,6 +950,9 @@ pub const PYTHON: &[&str] = &[
     "epoll_create",
     "epoll_pwait2",
     "eventfd",
+    // `shutil.disk_usage`.
+    "statfs",
+    "fstatfs",
 ];
 
 /// Вызовы, на которые профиль `python` отвечает `ENOSYS` без записи в лог и
@@ -966,6 +972,17 @@ pub const PYTHON_QUIET: &[&str] = &[
     "io_uring_setup",
     "io_uring_enter",
     "io_uring_register",
+    // Python 3.14 пробует pidfd_open при загрузке subprocess; alarm — предел
+    // времени задания у RQ, сигнал по часам не приходит.
+    "pidfd_open",
+    "alarm",
+    // watchdog следит за каталогом через inotify, без него — ошибка запуска
+    // наблюдателя, а не конец процесса.
+    "inotify_init",
+    "inotify_init1",
+    "inotify_add_watch",
+    // Распределитель памяти в расширениях на Rust выбирает узел NUMA.
+    "mbind",
 ];
 
 /// Вызовы профиля `python`, которые после запечатывания завершают процесс.
@@ -1350,9 +1367,8 @@ pub const PHP_STARTUP_ONLY: &[&str] = &["arch_prctl", "set_tid_address", "listen
 /// прокси, статика, gzip) и `litestream` 0.5.18 (реплика SQLite) — 15
 /// декабря 2026, Go 1.26–1.27; плюс вызовы рантайма и стандартной
 /// библиотеки, до которых может дойти программа (`os`, `net`, `io` с
-/// `sendfile`/`splice`/`copy_file_range`, `syscall`). Без `pipe2` (рантайм
-/// будит `netpoll` через `eventfd2`), `memfd_create`, `mprotect` (нет cgo и
-/// JIT). `flock` и блокировки `fcntl` — только с `file_locks`.
+/// `sendfile`/`splice`/`copy_file_range`, `syscall`) и SQLite на чистом Go.
+/// Без `memfd_create`, `mprotect` (нет cgo и JIT; программы с cgo — [`CGO`]). `flock` и блокировки `fcntl` — только с `file_locks`.
 pub const GO: &[&str] = &[
     // Трасса.
     "read",
@@ -1454,6 +1470,22 @@ pub const GO: &[&str] = &[
     "clock_nanosleep",
     "gettimeofday",
     "getrlimit",
+    // SQLite на чистом Go (modernc.org/sqlite — PocketBase, Memos, Grafana)
+    // зовёт ядро именами libc, без `*at`; прочее — пакет `syscall`.
+    "access",
+    "unlink",
+    "mkdir",
+    "rmdir",
+    "rename",
+    "readlink",
+    "chmod",
+    "umask",
+    "mremap",
+    "msync",
+    "fallocate",
+    "getrusage",
+    // `os.Pipe` и перекачка TCP → TCP через `splice` (обратный прокси).
+    "pipe2",
 ];
 
 /// Вызовы, на которые профиль `go` отвечает `ENOSYS` без записи в лог и без
@@ -1469,6 +1501,8 @@ pub const GO_QUIET: &[&str] = &[
     "waitid",
     "pidfd_open",
     "pidfd_send_signal",
+    // fsnotify: программа узнаёт об ошибке и не следит за файлами.
+    "inotify_init1",
 ];
 
 /// Вызовы профиля `go`, которые после запечатывания завершают процесс. Потоки
@@ -1476,6 +1510,15 @@ pub const GO_QUIET: &[&str] = &[
 /// `listen` — новые порты: перезагрузка настроек Caddy с новым адресом
 /// требует `seal_keep = ["listen"]`.
 pub const GO_STARTUP_ONLY: &[&str] = &["arch_prctl", "listen"];
+
+/// Вызовы профиля `cgo` сверх `go` и `native`: программы на Go, собранные с
+/// cgo (SQLite на C, `net` через libc), — динамические, под glibc или musl.
+/// В них живут обе среды: рантайм Go и libc с её потоками, кучей и
+/// загрузчиком. Нового исполняемого кода они не создают: `PROT_EXEC` —
+/// только у отображения файлов выпуска ([`Profile::exec_files`]). Трасса —
+/// Mattermost, Gotify, Authelia, Navidrome, 22 декабря 2026
+/// (`tools/apps/group.py trace`).
+pub const CGO: &[&str] = &["rseq", "clone3"];
 
 /// Вызовы профиля `native`: статические программы musl — Rust, C, C++, Zig,
 /// Nim. Трасса `tools/native-trace.sh` — axum с SQLite (`userland/native`) и
@@ -2251,6 +2294,10 @@ pub struct Profile {
     /// `mprotect`): нужна JIT и динамическому загрузчику, не статической
     /// программе.
     pub exec: bool,
+    /// Исполняемыми бывают только отображения файлов выпуска: динамическому
+    /// загрузчику хватает, а новый код в памяти или в `/data` не запустить.
+    /// Имеет смысл при `exec = false`.
+    pub exec_files: bool,
     /// Вне профиля, но `ENOSYS` без лога и без завершения ([`PYTHON_QUIET`]).
     quiet: [u64; 8],
 }
@@ -2279,7 +2326,7 @@ impl Profile {
     /// Профиль по имени из манифеста.
     pub fn named(name: &str, file_locks: bool) -> Option<Self> {
         match name {
-            "bun" | "tls" | "python" | "node" | "php" | "go" | "native" | "frankenphp" | "ruby"
+            "bun" | "tls" | "python" | "node" | "php" | "go" | "cgo" | "native" | "frankenphp" | "ruby"
             | "mariadb" => {
                 let (name, list, quiet) = match name {
                     "tls" => ("tls", TLS, &[][..]),
@@ -2287,13 +2334,22 @@ impl Profile {
                     "node" => ("node", NODE, NODE_QUIET),
                     "php" => ("php", PHP, PHP_QUIET),
                     "go" => ("go", GO, GO_QUIET),
+                    "cgo" => ("cgo", CGO, GO_QUIET),
                     "native" => ("native", NATIVE, NATIVE_QUIET),
                     "frankenphp" => ("frankenphp", FRANKENPHP, FRANKENPHP_QUIET),
                     "ruby" => ("ruby", RUBY, RUBY_QUIET),
                     "mariadb" => ("mariadb", MARIADB, MARIADB_QUIET),
                     _ => ("bun", BUN, BUN_QUIET),
                 };
-                let mut allowed = bits(list);
+                let (mut allowed, mut quiet) = (bits(list), bits(quiet));
+                if name == "cgo" {
+                    for more in [bits(GO), bits(NATIVE)] {
+                        allowed.iter_mut().zip(more).for_each(|(a, b)| *a |= b);
+                    }
+                    quiet.iter_mut().zip(bits(NATIVE_QUIET)).for_each(|(a, b)| *a |= b);
+                    // Тихий отказ одного списка не закрывает вызов другого.
+                    quiet.iter_mut().zip(allowed).for_each(|(q, a)| *q &= !a);
+                }
                 if file_locks {
                     allowed[(FLOCK / 64) as usize] |= 1 << (FLOCK % 64);
                 }
@@ -2301,8 +2357,9 @@ impl Profile {
                     name,
                     allowed: Some(allowed),
                     file_locks,
-                    exec: !matches!(name, "tls" | "go" | "native"),
-                    quiet: bits(quiet),
+                    exec: !matches!(name, "tls" | "go" | "cgo" | "native"),
+                    exec_files: name == "cgo",
+                    quiet,
                 })
             }
             "unrestricted" => Some(Self::unrestricted()),
@@ -2322,6 +2379,7 @@ impl Profile {
             allowed: Some(bits),
             file_locks: false,
             exec: false,
+            exec_files: false,
             quiet: [0; 8],
         }
     }
@@ -2340,6 +2398,7 @@ impl Profile {
             allowed: Some(bits),
             file_locks: false,
             exec: false,
+            exec_files: false,
             quiet: [0; 8],
         }
     }
@@ -2350,6 +2409,7 @@ impl Profile {
             allowed: None,
             file_locks: true,
             exec: true,
+            exec_files: false,
             quiet: [0; 8],
         }
     }
@@ -2368,7 +2428,7 @@ impl Profile {
             "python" => PYTHON_STARTUP_ONLY,
             "node" => NODE_STARTUP_ONLY,
             "php" => PHP_STARTUP_ONLY,
-            "go" => GO_STARTUP_ONLY,
+            "go" | "cgo" => GO_STARTUP_ONLY,
             "native" => NATIVE_STARTUP_ONLY,
             "frankenphp" => FRANKENPHP_STARTUP_ONLY,
             "ruby" => RUBY_STARTUP_ONLY,
@@ -2394,6 +2454,7 @@ impl Profile {
             allowed: Some(bits),
             file_locks: self.file_locks,
             exec: self.exec,
+            exec_files: self.exec_files,
             quiet: self.quiet,
         })
     }

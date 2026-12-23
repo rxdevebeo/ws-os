@@ -932,7 +932,7 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
                 deadline = deadline.min(crate::time::uptime_us() + READY_MS * 1000);
             }
         }
-        let up = programs(m, kept).all(|(_, p)| {
+        let listens = |p: &wsos_manifest::Program| {
             let own = p.port.is_some() || p.listen.iter().all(|&l| crate::user::socket::listening(l));
             let wanted = if apps::waits_for_memory(generation) { 1 } else { usize::MAX };
             own && apps::instances_of(p).iter().take(wanted).all(|(name, port)| {
@@ -942,7 +942,8 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
                     })
                 })
             })
-        });
+        };
+        let up = programs(m, kept).all(|(_, p)| listens(p));
         let unready: Vec<String> = crate::readiness::never(generation)
             .into_iter()
             .filter(|(name, _)| !before.contains(name))
@@ -955,10 +956,15 @@ async fn ready(generation: u32, kept: &[String]) -> Result<(), String> {
             if up {
                 return Err(alloc::format!("not ready: {}", unready.join("; ")));
             }
+            let silent: Vec<&str> = programs(m, kept)
+                .filter(|(_, p)| !listens(p))
+                .map(|(_, p)| p.process.name.as_str())
+                .collect();
             return Err(alloc::format!(
-                "new instances did not start listening in {} s{}",
+                "new instances did not start listening in {} s{}: {}",
                 READY_MS / 1000,
-                if jobs_s > 0 { " after the before jobs" } else { "" }
+                if jobs_s > 0 { " after the before jobs" } else { "" },
+                silent.join(", ")
             ));
         }
         crate::timer::sleep_ms(POLL_MS).await;

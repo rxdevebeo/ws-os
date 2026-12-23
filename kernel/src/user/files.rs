@@ -2123,9 +2123,10 @@ pub fn faccessat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
     match resolve(t, dirfd, &path, true) {
         Ok((_, n)) if mode & 1 != 0 && n.mode & 0o111 == 0 && n.mode & S_IFMT != S_IFDIR => -EACCES,
         // W_OK — по правилам записи, как потом у openat: проверка не обещает
-        // записи, в которой откажут. Без строки в логе и счётчика: это вопрос,
-        // а не попытка записи.
-        Ok((canon, _)) if mode & 2 != 0 && (read_only(t, &full) || read_only(t, &canon)) => -EACCES,
+        // записи, в которой откажут, и не отрицает той, что удастся, — по
+        // ссылке из выпуска в `/data`. Без строки в логе и счётчика: это
+        // вопрос, а не попытка записи.
+        Ok((canon, _)) if mode & 2 != 0 && read_only(t, &canon) => -EACCES,
         Ok(_) => 0,
         Err(e) => e,
     }

@@ -466,19 +466,30 @@ fn python_profile_follows_admission_rules() {
         "accept4",
         "getrandom",
         "fdatasync",
+        "statfs",
     ] {
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Allow, "{n}");
     }
     // Попытки запустить программу и io_uring — тихий ENOSYS, а не
     // завершение; прочее вне профиля — завершение.
+    // Не красные линии тихо отклоняются по одной, с причиной в списке: пробы,
+    // без которых библиотека работает дальше.
+    let probes = [
+        "pidfd_open",
+        "alarm",
+        "inotify_init",
+        "inotify_init1",
+        "inotify_add_watch",
+        "mbind",
+    ];
     for n in profile::PYTHON_QUIET {
         assert!(
-            profile::NEVER.contains(n),
-            "{n}: тихий отказ — только красным линиям"
+            profile::NEVER.contains(n) || probes.contains(n),
+            "{n}: тихий отказ — красным линиям и перечисленным пробам"
         );
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Quiet, "{n}");
     }
-    for n in ["memfd_create", "statfs", "ptrace", "mount", "flock"] {
+    for n in ["memfd_create", "inotify_rm_watch", "ptrace", "mount", "flock"] {
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Deny, "{n}");
     }
     assert_eq!(
@@ -2382,14 +2393,17 @@ fn go_profile_follows_admission_rules() {
     }
     for n in profile::GO_QUIET {
         assert!(
-            profile::NEVER.contains(n),
+            profile::NEVER.contains(n) || *n == "inotify_init1",
             "{n}: тихий отказ — только красным линиям"
         );
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Quiet, "{n}");
     }
+    // SQLite на чистом Go и пакет `syscall`: вызовы без `*at`.
+    for n in ["access", "unlink", "rename", "umask", "mremap", "pipe2"] {
+        assert_eq!(p.check(nr(n), [0, 0]), Verdict::Allow, "{n}");
+    }
     for n in [
         "memfd_create",
-        "pipe2",
         "mprotect",
         "io_uring_setup",
         "flock",
@@ -2420,6 +2434,31 @@ fn go_profile_follows_admission_rules() {
     )
     .unwrap();
     assert_eq!(m.programs[0].process.profile.name, "go");
+}
+
+/// Go с cgo: рантайм Go и libc вместе, но новый исполняемый код — нет.
+#[test]
+fn cgo_profile_runs_dynamic_go_programs() {
+    let p = Profile::named("cgo", false).unwrap();
+    let nr = |n: &str| u64::from(profile::number(n).unwrap());
+    assert!(!p.exec && p.exec_files, "код — только из файлов выпуска");
+    assert!(!Profile::named("go", false).unwrap().exec_files);
+    for n in profile::NEVER {
+        assert!(!p.contains(nr(n)), "{n}");
+    }
+    for n in profile::GO.iter().chain(profile::NATIVE).chain(profile::CGO) {
+        assert_eq!(p.check(nr(n), [0, 0]), Verdict::Allow, "{n}");
+    }
+    for n in profile::GO_QUIET.iter().chain(profile::NATIVE_QUIET) {
+        assert_eq!(p.check(nr(n), [0, 0]), Verdict::Quiet, "{n}");
+    }
+    for n in ["memfd_create", "io_uring_register", "setitimer", "flock", "timer_create"] {
+        assert_ne!(p.check(nr(n), [0, 0]), Verdict::Allow, "{n}");
+    }
+    let sealed = p.sealed().unwrap();
+    assert!(!sealed.exec && sealed.exec_files);
+    assert_eq!(sealed.check(nr("listen"), [0, 0]), Verdict::Deny);
+    assert_eq!(sealed.check(nr("mprotect"), [0, 0]), Verdict::Allow);
 }
 
 /// `data_read_only`: чужая область только для чтения, и только вместе с

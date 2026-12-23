@@ -105,7 +105,7 @@ impl Format {
 /// Профили, которые принимает ключ `profile`: новый профиль без строки здесь
 /// манифесту недоступен.
 pub const PROFILES: &[&str] = &[
-    "bun", "node", "python", "php", "ruby", "go", "native", "frankenphp", "mariadb", "tls", "unrestricted",
+    "bun", "node", "python", "php", "ruby", "go", "cgo", "native", "frankenphp", "mariadb", "tls", "unrestricted",
 ];
 
 /// Тип значения.

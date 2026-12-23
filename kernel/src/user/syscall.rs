@@ -2079,7 +2079,10 @@ fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off
         }
         _ => return -EINVAL,
     }
-    if exec_denied(t, prot) {
+    // Профилю с `exec_files` код дают только файлы выпуска: проверка — ниже,
+    // когда известен источник.
+    let from_release = t.proc.policy.profile.exec_files && flags & MAP_ANONYMOUS == 0;
+    if exec_denied(t, prot) && !from_release {
         return -EACCES;
     }
     let Some(len) = round_up(len) else {
@@ -2106,8 +2109,12 @@ fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off
         match files::mmap_source(t, fd as u64, shared, prot & 2 != 0) {
             Ok((data, secret)) => {
                 image = files::path_of(t, fd as u64);
-                if !matches!(data, super::vm::Backing::Data(..))
-                    && noexec_denied(t, prot, image.as_deref())
+                let written = !matches!(data, super::vm::Backing::Data(..));
+                // Отображение, доступное и на запись, кодом не бывает.
+                if exec_denied(t, prot) && (written || prot & 2 != 0) {
+                    return -EACCES;
+                }
+                if written && noexec_denied(t, prot, image.as_deref())
                 {
                     return -EACCES;
                 }
