@@ -805,7 +805,7 @@ fn env<'a>(
     (out, accesses)
 }
 
-fn start(
+async fn start(
     m: &'static Manifest,
     p: &'static wsos_manifest::Process,
     name: &str,
@@ -813,7 +813,7 @@ fn start(
     extra: &[String],
     generation: u32,
 ) -> Result<Arc<Process>, user::elf::ElfError> {
-    start_as(m, p, name, program, extra, generation, None)
+    start_as(m, p, name, program, extra, generation, None).await
 }
 
 /// Проверка конфига вместо самой программы: права её, порты — нет.
@@ -842,7 +842,7 @@ pub async fn check_config(
     };
     let mut extra = alloc::vec![String::from("WSOS_INSTANCE=0")];
     extra.extend(p.port.map(|port| alloc::format!("PORT={port}")));
-    let started = start_as(m, &p.process, &name, None, &extra, generation, Some(trial));
+    let started = start_as(m, &p.process, &name, None, &extra, generation, Some(trial)).await;
     let code = match &started {
         Ok(proc) => {
             let limit = crate::timer::sleep_ms(u64::from(CHECK_TIMEOUT_S) * 1000);
@@ -865,7 +865,7 @@ pub async fn check_config(
     Ok((code, report))
 }
 
-fn start_as(
+async fn start_as(
     m: &'static Manifest,
     p: &'static wsos_manifest::Process,
     name: &str,
@@ -902,7 +902,7 @@ fn start_as(
         Some(t) => t.configs.clone(),
         None => crate::configs::for_process(m, &p.name, generation),
     };
-    let binds = crate::fs::areas(generation, p, name, &configs, trial.is_some()).map_err(|_| {
+    let binds = crate::fs::areas(generation, p, name, &configs, trial.is_some()).await.map_err(|_| {
         user::elf::ElfError::Unsupported(
             "no room for the /data and /tmp areas or no directory for writable",
         )
@@ -1695,7 +1695,7 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
         // Терминатор TLS один на все поколения (порт открыт снаружи): при
         // перезапуске берёт файлы поколения в работе.
         let tied = if tls { None } else { Some(generation) };
-        crate::executor::spawn(user::supervise(name, Some(watch), restart, tied, move || {
+        crate::executor::spawn(user::supervise(name, Some(watch), restart, tied, async move || {
             let mut extra = extra.clone();
             if tls {
                 // Сертификаты — файлом `/run/wsos/tls` (`tls.rs`, этап 14):
@@ -1716,7 +1716,7 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
             // Программа, пережившая подмену, перезапускается уже в поколении
             // в работе: файлов её прежнего может не быть.
             let home = tied.filter(|&g| !kept(&p.process.name, g));
-            let proc = start(m, &p.process, name, Some(i), &extra, home.unwrap_or_else(live))?;
+            let proc = start(m, &p.process, name, Some(i), &extra, home.unwrap_or_else(live)).await?;
             // Готовность — начал слушать свой порт: трасса вызовов после
             // старта, с `seal` — запечатывание.
             // Все порты программы: внешний (или TLS) и `listen` — иначе
@@ -1870,8 +1870,7 @@ pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
         job.process.name,
         job.process.command.join(" ")
     );
-    crate::fs::clear_own(generation, &job.process.name).await;
-    match start(m, &job.process, &job.process.name, None, &[], generation) {
+    match start(m, &job.process, &job.process.name, None, &[], generation).await {
         Ok(proc) => {
             let deadline = crate::timer::sleep_ms(u64::from(job.timeout_s) * 1000);
             let code = match select(proc.finished(), deadline).await {

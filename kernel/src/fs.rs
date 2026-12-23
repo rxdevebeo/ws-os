@@ -1113,8 +1113,7 @@ pub async fn clear_tmp(generation: u32, program: &str, idle: impl Fn() -> bool) 
 }
 
 /// Свои копии каталогов выпуска и конфиги процесса `instance`, которого
-/// сейчас нет. [`areas`] заводит их заново и убирает прежние за один захват
-/// дерева: до запуска они должны быть уже пусты.
+/// сейчас нет.
 pub async fn clear_own(generation: u32, instance: &str) {
     for top in [COPIES, CONFIGS] {
         let own = alloc::format!("{top}/{instance}");
@@ -1242,7 +1241,10 @@ pub fn is_release_path(generation: u32, path: &str, directory: bool) -> bool {
 /// не переживают перезапуск, как и `/tmp`. `configs` — файлы выпуска с
 /// правкой: путь и текст. `trial` — проверка конфига: `/data` и `/tmp` у неё
 /// свои и пустые, уходят с [`end_trial`].
-pub fn areas(
+///
+/// Копия — порциями по [`COPY`] узлов: каталог магазина из 30 тысяч файлов за
+/// один захват дерева останавливал ядро на четверть секунды.
+pub async fn areas(
     generation: u32,
     p: &wsos_manifest::Process,
     instance: &str,
@@ -1261,6 +1263,7 @@ pub fn areas(
     }
     let copies = alloc::format!("{COPIES}/{instance}");
     let mut mounts = Vec::new();
+    clear_own(generation, instance).await;
     with(generation, |t| -> Result<(), i64> {
         let dir = |t: &mut Tree, path: &str, mode: u32| match t.lookup("/", path, false) {
             Ok((_, n)) if matches!(n.kind, Kind::Dir) => Ok(()),
@@ -1299,17 +1302,31 @@ pub fn areas(
             dir(t, &copies, 0o700)?;
             t.set_area(&copies, 0, |_| wsos_tmpfs::TMP_NODES_MAX);
         }
-        for (i, from) in p.writable.iter().enumerate() {
-            let to = alloc::format!("{copies}/{i}");
-            t.copy_dir(from, &to)?;
-            mounts.push((from.clone(), to));
-        }
-        // Сверх скопированного — столько же, сколько в `/tmp`.
-        if let Some((copied, _)) = t.area_names(&copies) {
-            t.set_area(&copies, 0, |_| copied + wsos_tmpfs::TMP_NODES_MAX);
-        }
         Ok(())
     })??;
+    for (i, from) in p.writable.iter().enumerate() {
+        let to = alloc::format!("{copies}/{i}");
+        let mut at = None;
+        loop {
+            match with(generation, |t| t.copy_part(from, &to, &mut at, COPY)).flatten() {
+                Ok(true) => crate::user::yield_now().await,
+                Ok(false) => break,
+                Err(e) => {
+                    clear_own(generation, instance).await;
+                    return Err(e);
+                }
+            }
+        }
+        mounts.push((from.clone(), to));
+    }
+    if !p.writable.is_empty() {
+        // Сверх скопированного — столько же, сколько в `/tmp`.
+        with(generation, |t| {
+            if let Some((copied, _)) = t.area_names(&copies) {
+                t.set_area(&copies, 0, |_| copied + wsos_tmpfs::TMP_NODES_MAX);
+            }
+        })?;
+    }
     mounts.push((String::from(crate::volume::MOUNT), data));
     mounts.push((String::from("/tmp"), tmp));
     Ok(Arc::new(wsos_tmpfs::View {
@@ -1319,6 +1336,9 @@ pub fn areas(
         foreign: p.foreign_code.clone(),
     }))
 }
+
+/// Узлов каталога `writable` за один захват дерева.
+const COPY: usize = 128;
 
 /// Файлы проверки конфига больше не нужны.
 pub async fn end_trial(generation: u32, instance: &str) {

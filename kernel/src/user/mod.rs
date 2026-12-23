@@ -204,7 +204,7 @@ pub fn spawn_init(executor: &mut crate::executor::Executor) {
         } else {
             Restart::Never
         };
-        crate::executor::spawn(supervise(name, None, restart, None, move || {
+        crate::executor::spawn(supervise(name, None, restart, None, async move || {
             spawn_process(
                 name,
                 name,
@@ -472,7 +472,7 @@ pub async fn supervise(
     watch: Option<crate::quarantine::Watch>,
     restart: Restart,
     generation: Option<u32>,
-    start: impl Fn() -> Result<Arc<Process>, elf::ElfError>,
+    start: impl AsyncFn() -> Result<Arc<Process>, elf::ElfError>,
 ) {
     let mut delay = RESTART_MIN_MS;
     let over = || watch.is_some_and(|w| w.over());
@@ -490,7 +490,18 @@ pub async fn supervise(
             return;
         }
         let started = crate::time::uptime_us();
-        let (code, requested, generation_run) = match start() {
+        let run = start().await;
+        // Пока готовились файлы, поколение могли заменить или остановить:
+        // остановка этого процесса ещё не видела.
+        if let Ok(proc) = &run
+            && (over()
+                || replaced()
+                || SHUTDOWN.load(Ordering::Acquire)
+                || generation.is_some_and(|g| crate::apps::parked(name, g)))
+        {
+            proc.kill();
+        }
+        let (code, requested, generation_run) = match run {
             Ok(proc) => (
                 proc.finished().await,
                 proc.restart_requested(),
@@ -523,7 +534,7 @@ pub async fn supervise(
         if let Some(g) = generation
             && crate::apps::parked(name, g)
         {
-            // Запуск убирает прежние копии за один захват дерева: до него.
+            // Копии держат место, пока программа ждёт.
             crate::fs::clear_own(g, name).await;
             while crate::apps::parked(name, g) && !crate::apps::replaced(name, g) && !over() {
                 crate::timer::sleep_ms(100).await;

@@ -1143,32 +1143,57 @@ impl<'d, F: FileData> Tree<'d, F> {
     /// (канонические пути, родитель `to` есть): содержимое файлов архива —
     /// те же срезы. Не хватило места — копии нет вовсе.
     pub fn copy_dir(&mut self, from: &str, to: &str) -> Result<(), i64> {
+        let r = self.copy_part(from, to, &mut None, usize::MAX);
+        if r.is_err() {
+            self.remove_dir(to);
+        }
+        r.map(|_| ())
+    }
+
+    /// Очередная порция [`Tree::copy_dir`], не больше `max` узлов: дерево живёт
+    /// под замком. `at` — где остановились (сначала `None`). Возврат — осталось
+    /// ли что копировать; начатую копию при ошибке убирает вызывающий.
+    pub fn copy_part(
+        &mut self,
+        from: &str,
+        to: &str,
+        at: &mut Option<String>,
+        max: usize,
+    ) -> Result<bool, i64> {
         let top = self.node(from).ok_or(-ENOENT)?.clone();
         if !matches!(top.kind, Kind::Dir) {
             return Err(-ENOTDIR);
         }
         let key = self.key(from).into_owned();
         let prefix = alloc::format!("{key}/");
+        let start = match at.take() {
+            Some(last) => Bound::Excluded(last),
+            None => {
+                self.insert(String::from(to), Kind::Dir, top.mode)?;
+                Bound::Included(prefix.clone())
+            }
+        };
         let inside: Vec<(String, Node<'d, F>)> = self
             .nodes
-            .range(prefix.clone()..)
+            .range((start, Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(&prefix))
-            .map(|(k, n)| (alloc::format!("{to}{}", &k[key.len()..]), n.clone()))
+            .take(max)
+            .map(|(k, n)| (k.clone(), n.clone()))
             .collect();
-        self.insert(String::from(to), Kind::Dir, top.mode)?;
-        for (path, n) in inside {
+        if inside.len() == max {
+            *at = inside.last().map(|(k, _)| k.clone());
+        }
+        for (k, n) in inside {
+            let path = alloc::format!("{to}{}", &k[key.len()..]);
             let dir = matches!(n.kind, Kind::Dir);
-            if let Err(e) = self.insert(path.clone(), n.kind, n.mode) {
-                self.remove_dir(to);
-                return Err(e);
-            }
+            self.insert(path.clone(), n.kind, n.mode)?;
             // Файлы — с прежними метками: копия делается при каждом запуске,
             // и `.pyc` рядом с исходником не должен устаревать.
             if !dir {
                 self.set_times(&path, n.times);
             }
         }
-        Ok(())
+        Ok(at.is_some())
     }
 
     /// Удаляет каталог `dir` вместе с содержимым (если он есть).

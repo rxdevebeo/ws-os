@@ -710,6 +710,18 @@ fn private_copy_of_a_directory() {
     assert!(t.lookup("/", "/app/cache/new", true).is_err());
     t.remove_dir("/tmp/.rw/a");
     assert_eq!(t.len(), before);
+    // По одному узлу за раз — то же, что целиком.
+    let (mut at, mut parts) = (None, 1);
+    while t
+        .copy_part("/app/cache", "/tmp/.rw/a", &mut at, 1)
+        .unwrap()
+    {
+        parts += 1;
+        assert!(parts < 10, "копия не кончается");
+    }
+    assert_eq!(parts, 4, "x, sub, sub/y и пустая порция");
+    assert_eq!(t.len(), before + 4);
+    assert!(t.lookup("/", "/tmp/.rw/a/sub/y", true).is_ok());
 }
 
 /// Аудит 21 декабря 2026, Ф-1 и Ф-2: `/tmp` у каждой программы — свой счёт
