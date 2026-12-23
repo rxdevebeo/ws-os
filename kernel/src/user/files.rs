@@ -13,7 +13,7 @@ use super::socket::Fifo;
 use super::{Stream, Thread, stored};
 use crate::fs::{self, Kind, Node, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use crate::memory::try_zeroed as buffer;
-use crate::sync::IrqMutex;
+use crate::sync::{AsyncLock, IrqMutex};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -164,6 +164,9 @@ pub struct OpenFile {
     pub kind: FileKind,
     /// Позиция: общая для дескрипторов, полученных dup (как в Linux).
     pub pos: IrqMutex<u64>,
+    /// Очередь вызовов с общей позицией: у вызова из нескольких порций между
+    /// ними позицию не двигает никто (`syscall::write_file`, `read_file`).
+    pub turn: AsyncLock,
     /// Канонический путь (для fstat, getdents64, /proc/self/fd).
     pub path: String,
     pub mode: u32,
@@ -307,6 +310,7 @@ fn special(kind: FileKind, path: &str, mode: u32) -> Arc<OpenFile> {
         fds: AtomicU32::new(0),
         kind,
         pos: IrqMutex::new("file pos", 0),
+        turn: AsyncLock::new("file position"),
         path: path.to_string(),
         mode,
         ino: 0,
@@ -1110,6 +1114,7 @@ pub fn install_file(
         fds: AtomicU32::new(0),
         kind,
         pos: IrqMutex::new("file pos", 0),
+        turn: AsyncLock::new("file position"),
         path,
         mode,
         ino,
@@ -1155,13 +1160,17 @@ fn forget_in_epoll(eps: &[Arc<OpenFile>], closed: &[Arc<OpenFile>]) {
 /// close_range(first, last, flags): закрыть дескрипторы в диапазоне.
 /// `first > last` — `EINVAL` (диапазон Rust `first..=end` иначе паникует и
 /// перезагружает машину). Номер выше таблицы — пустой диапазон, как в Linux: 0.
-/// Флаги: CLOSE_RANGE_UNSHARE (2) — таблица и так своя у процесса;
+/// Флаги: CLOSE_RANGE_UNSHARE (2) — своя таблица потоку; она общая у потоков
+/// процесса, поэтому только пока поток один, иначе `EINVAL`;
 /// CLOSE_RANGE_CLOEXEC (4) — не закрывать, а пометить close-on-exec (раньше
 /// флаг не смотрелся, и такой вызов закрывал все дескрипторы процесса).
 pub fn close_range(t: &mut Thread, first: u64, last: u64, flags: u64) -> i64 {
     const UNSHARE: u64 = 2;
     const CLOEXEC: u64 = 4;
     if first > last || flags & !(UNSHARE | CLOEXEC) != 0 {
+        return -EINVAL;
+    }
+    if flags & UNSHARE != 0 && t.proc.threads() > 1 {
         return -EINVAL;
     }
     let end = last.min(MAX_FDS as u64 - 1);
@@ -1752,6 +1761,7 @@ pub fn install_object(t: &Thread, kind: FileKind, flags: u32) -> i64 {
         fds: AtomicU32::new(0),
         kind,
         pos: IrqMutex::new("file pos", 0),
+        turn: AsyncLock::new("file position"),
         path: String::from(path),
         mode,
         ino: 0,
@@ -2920,7 +2930,7 @@ pub fn fallocate(t: &mut Thread, fd: u64, mode: u64, off: u64, len: u64) -> i64 
     0
 }
 
-pub fn truncate(t: &mut Thread, path_addr: u64, len: u64) -> i64 {
+pub async fn truncate(t: &mut Thread, path_addr: u64, len: u64) -> i64 {
     let path = tri!(path_arg(t, path_addr));
     if (len as i64) < 0 {
         return -EINVAL;
@@ -2932,7 +2942,9 @@ pub fn truncate(t: &mut Thread, path_addr: u64, len: u64) -> i64 {
     if write_denied(t, &canon) {
         return -EACCES;
     }
-    match mem_of(t, &canon, &node).and_then(|m| m.truncate(len)) {
+    let m = tri!(mem_of(t, &canon, &node));
+    let _turn = m.turn.lock().await;
+    match m.truncate(len) {
         Ok(()) => 0,
         Err(e) => e,
     }

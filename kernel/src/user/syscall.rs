@@ -299,6 +299,12 @@ pub async fn dispatch(t: &mut Thread) {
         Some(_) => db_call(t, nr, [a0, a1, a2, a3, a4, a5]).await,
         None => None,
     };
+    match nr {
+        SYS_READ | SYS_READV | SYS_LSEEK => settled(t, Some(a0), None).await,
+        SYS_PREADV2 if a3 as i64 == -1 => settled(t, Some(a0), None).await,
+        SYS_FTRUNCATE | SYS_FALLOCATE => settled(t, None, Some(a0)).await,
+        _ => {}
+    }
     let ret: i64 = match nr {
         _ if let Some(r) = on_db => r,
         SYS_READ | SYS_READV | SYS_PREAD64 | SYS_PREADV
@@ -360,6 +366,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_SENDFILE => {
             let cap = admit(t, a0).await.min(stored::transfer_step(t, a1));
             let held = stored::hold_source(t, a1, a2, a3.min(cap)).await;
+            settled(t, Some(a1), Some(a0)).await;
             let r = blocking(t, a0, poll::EPOLLOUT, |t| {
                 files::sendfile(t, a0, a1, a2, a3.min(cap))
             })
@@ -372,6 +379,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_COPY_FILE_RANGE => {
             let cap = admit(t, a2).await.min(stored::transfer_step(t, a0));
             let held = stored::hold_source(t, a0, a1, a4.min(cap)).await;
+            settled(t, Some(a0), Some(a2)).await;
             let r = files::copy_file_range(t, a0, a1, a2, a3, a4.min(cap), a5);
             stored::checked(held, r)
         }
@@ -432,7 +440,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_SYMLINKAT => files::symlinkat(t, a0, int(a1), a2),
         SYS_LINK => files::linkat(t, AT_FDCWD, a0, AT_FDCWD, a1),
         SYS_LINKAT => files::linkat(t, int(a0), a1, int(a2), a3),
-        SYS_TRUNCATE => files::truncate(t, a0, a1),
+        SYS_TRUNCATE => files::truncate(t, a0, a1).await,
         SYS_FTRUNCATE => files::ftruncate(t, a0, a1),
         SYS_CHMOD => files::fchmodat(t, AT_FDCWD, a0, a1, 0),
         SYS_FCHMODAT => files::fchmodat(t, int(a0), a1, a2, 0),
@@ -872,6 +880,7 @@ async fn splice(
     loop {
         // Без ожидания: аргументы проверяются раньше, чем ждут данных.
         let cap = admit(t, out).await.min(len);
+        settled(t, Some(input), Some(out)).await;
         let r = files::splice(t, input, in_ptr, out, out_ptr, cap, flags);
         let r = match r {
             files::SPLICE_EMPTY => {
@@ -926,7 +935,8 @@ async fn write_parts(t: &mut Thread, fd: u64, iov: u64, count: u64, at: Option<u
 /// Запись в файл из памяти: порциями, а в `/data` — ещё и под ожиданием
 /// соседей, но вызов отвечает за все байты сразу и сигналом не прерывается.
 /// Коротких записей в файл программы не ждут: LMDB считает её отказом диска.
-/// Между порциями другой поток может дописать в тот же файл.
+/// Другие записи в тот же файл ждут конца вызова, как и вызовы с той же
+/// позицией: ни чужих байт внутри, ни дыры на месте оборванного.
 async fn write_file(t: &mut Thread, fd: u64, parts: &[(u64, u64)], at: Option<u64>) -> i64 {
     if at.is_some_and(|at| at > i64::MAX as u64) {
         return -EINVAL;
@@ -935,6 +945,17 @@ async fn write_file(t: &mut Thread, fd: u64, parts: &[(u64, u64)], at: Option<u6
         return files::write_at(t, fd, 0, 0, at);
     }
     hold_file(t, fd);
+    let Some(f) = files::get(t, fd) else {
+        return -files::EBADF;
+    };
+    let _cursor = match at {
+        None => Some(f.turn.lock().await),
+        Some(_) => None,
+    };
+    let _file = match &f.kind {
+        files::FileKind::Mem(m) => Some(m.turn.lock().await),
+        _ => None,
+    };
     let mut room = 0;
     for &(base, len) in parts {
         let len = len.min(MAX_RW - t.written);
@@ -964,6 +985,35 @@ async fn write_file(t: &mut Thread, fd: u64, parts: &[(u64, u64)], at: Option<u6
     t.written as i64
 }
 
+/// Ждёт вызовы из нескольких порций ([`write_file`], [`read_file`]), которые
+/// ведут позицию `cursor` или пишут в `target`. Дальше вызывающий работает без
+/// ожидания, и занимать очередь ему незачем.
+async fn settled(t: &mut Thread, cursor: Option<u64>, target: Option<u64>) {
+    loop {
+        let mut waited = false;
+        for (fd, writes) in [(cursor, false), (target, true)] {
+            let Some((fd, f)) = fd.and_then(|fd| Some((fd, files::get(t, fd)?))) else {
+                continue;
+            };
+            let lock = match &f.kind {
+                _ if f.turn.busy() => &f.turn,
+                files::FileKind::Mem(m) if writes && m.turn.busy() => &m.turn,
+                _ => continue,
+            };
+            // Пока вызов ждёт, дескриптор могут закрыть: дальше — тот же файл.
+            if t.pinned.is_none() {
+                t.pinned = Some((fd, f.clone()));
+            }
+            drop(lock.lock().await);
+            waited = true;
+        }
+        // Пока ждали одну очередь, могли занять другую.
+        if !waited {
+            return;
+        }
+    }
+}
+
 /// Вызов идёт порциями: до его конца — с тем же файлом и без сигналов.
 fn hold_file(t: &mut Thread, fd: u64) {
     if t.pinned.is_none() {
@@ -979,6 +1029,13 @@ async fn read_file(t: &mut Thread, fd: u64, parts: &[(u64, u64)], at: Option<u64
         return -EINVAL;
     }
     hold_file(t, fd);
+    let Some(f) = files::get(t, fd) else {
+        return -files::EBADF;
+    };
+    let _cursor = match at {
+        None => Some(f.turn.lock().await),
+        Some(_) => None,
+    };
     let (mut total, mut room) = (0, PIECE);
     for &(base, len) in parts {
         let len = len.min(MAX_RW - total);
@@ -1512,7 +1569,9 @@ async fn epoll_wait(
         return -EINVAL;
     }
     let mut change = poll::Change::default();
-    let deadline = timeout_us.map(|us| time::uptime_us().saturating_add(us));
+    let started = t.deadline;
+    let deadline =
+        timeout_us.map(|us| started.unwrap_or_else(|| time::uptime_us().saturating_add(us)));
     loop {
         let files::FileKind::Epoll(ep) = &ep_file.kind else {
             unreachable!()
@@ -1725,6 +1784,9 @@ fn getrandom(t: &mut Thread, buf: u64, len: u64, flags: u64) -> i64 {
 // --- Потоки ---------------------------------------------------------------
 
 const CLONE_VM: u64 = 0x100;
+const CLONE_FS: u64 = 0x200;
+const CLONE_FILES: u64 = 0x400;
+const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_THREAD: u64 = 0x1_0000;
 const CLONE_SETTLS: u64 = 0x8_0000;
 const CLONE_PARENT_SETTID: u64 = 0x10_0000;
@@ -1802,6 +1864,11 @@ fn new_thread(
         }
         return -ENOSYS;
     }
+    // Память, дескрипторы, каталог и обработчики сигналов у потоков процесса
+    // общие: поток со своими ядро не заводит, и обещать это нельзя.
+    if flags & (CLONE_FS | CLONE_FILES | CLONE_SIGHAND) != CLONE_FS | CLONE_FILES | CLONE_SIGHAND {
+        return -EINVAL;
+    }
     // Поток — задача исполнителя, состояние FPU и сигналов в куче ядра.
     let (threads, most) = t.proc.thread_limit();
     if threads >= most {
@@ -1839,9 +1906,13 @@ fn new_thread(
     } else {
         0
     };
+    let Some(thread) = super::prepare_thread(t, ctx, clear, heap) else {
+        return -EAGAIN;
+    };
     // Адреса номера потока — проверены до его запуска: после запуска
     // `EFAULT` оставил бы работать поток, о котором программа не знает
-    // (аудит 2026-12-16, M11). Проба пишет 0, номер — ниже.
+    // (аудит 2026-12-16, M11). Сначала оба, потом запись: при отказе память
+    // программы прежняя.
     let settid = |want: bool, at: u64| want.then_some(at);
     let targets = [
         settid(flags & CLONE_PARENT_SETTID != 0, parent_tid),
@@ -1849,23 +1920,17 @@ fn new_thread(
     ];
     {
         let mut space = t.proc.space.lock();
-        if targets
-            .iter()
-            .flatten()
-            .any(|&at| space.write(at, &0u32.to_le_bytes()).is_err())
-        {
+        let mut each = targets.iter().flatten();
+        if each.any(|&at| space.check_write(at, 4).is_err()) {
             return -EFAULT;
         }
+        // Под той же блокировкой: отображения между ними не меняются.
+        for &at in targets.iter().flatten() {
+            let _ = space.write(at, &thread.tid.to_le_bytes());
+        }
     }
-    let Some(tid) = super::spawn_thread(t, ctx, clear, heap) else {
-        return -EAGAIN;
-    };
-    let mut space = t.proc.space.lock();
-    for &at in targets.iter().flatten() {
-        // Проверено выше; память могли снять другим потоком — тогда номер
-        // просто не записан, как у Linux.
-        let _ = space.write(at, &tid.to_le_bytes());
-    }
+    let tid = thread.tid;
+    super::start_thread(thread);
     i64::from(tid)
 }
 
@@ -1907,7 +1972,10 @@ async fn futex_call(
                     Err(e) => return e,
                 };
                 Some(if cmd == FUTEX_WAIT {
-                    Deadline::Uptime(time::uptime_us().saturating_add(us))
+                    let started = t.deadline;
+                    Deadline::Uptime(
+                        started.unwrap_or_else(|| time::uptime_us().saturating_add(us)),
+                    )
                 } else if op & FUTEX_CLOCK_REALTIME != 0 {
                     Deadline::Wall(us)
                 } else {
@@ -2353,9 +2421,9 @@ fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64) -> i
     let Some(cur) = Pages::new(old, old_len) else {
         return -EFAULT;
     };
-    let Some(first) = space.vma_at(old) else {
+    if space.vma_at(old).is_none() {
         return -EFAULT;
-    };
+    }
     // Уменьшение снимает хвост, что бы в нём ни было.
     if new_len <= cur.len() {
         if let Some(tail) = cur.sub(old + new_len, cur.end())
@@ -2365,26 +2433,13 @@ fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64) -> i
         }
         return old as i64;
     }
-    // Растёт одна область Linux. Здесь она может быть из нескольких соседних
-    // (после роста или `mprotect` туда и обратно), но одинаковых.
-    let like = |v: &super::vm::Vma| v.prot == first.prot && v.file.is_some() == first.file.is_some();
+    // Растёт одно отображение Linux, на месте и с переносом — по одному
+    // правилу.
     let end = cur.end();
-    if !space.is_covered(cur)
-        || !space
-            .vmas()
-            .filter(|v| v.start < end && old < v.end)
-            .all(like)
-    {
-        return -EFAULT;
-    }
-    let Some(vma) = space.vmas().find(|v| v.start < end && end <= v.end) else {
+    let Some((prot, file)) = space.mapping(cur) else {
         return -EFAULT;
     };
-    let prot = vma.prot;
-    let file = vma
-        .file
-        .as_ref()
-        .map(|(b, off)| (b.clone(), off + (end - vma.start)));
+    let file = file.map(|(b, off)| (b, off + cur.len()));
     let accounted = prot.write && !matches!(file, Some((super::vm::Backing::Shared(_), _)));
     // Как у `mmap`: заведомо лишнее — ENOMEM сразу, а не SIGKILL потом.
     if accounted && over_budget(&t.proc, &space, new_len) {

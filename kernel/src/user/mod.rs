@@ -652,6 +652,19 @@ pub fn harvest_shared() {
     }
 }
 
+/// Файл `file` стал короче: его страницы с номера `from` — из отображений
+/// MAP_SHARED всех процессов.
+pub fn revoke_pages(file: &crate::fs::MemFile, from: u64) {
+    let all: alloc::vec::Vec<Arc<Process>> = PROCESSES
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .collect();
+    for p in all {
+        p.space.lock().revoke(file, from);
+    }
+}
+
 /// Живой процесс с наименьшим номером больше `pid`; `true` — таких нет, и
 /// отсчёт начат сначала.
 fn after(pid: u32) -> (alloc::sync::Weak<Process>, bool) {
@@ -1333,6 +1346,9 @@ pub struct Thread {
     /// Дескриптор и файл ждущего вызова: повтор операции после ожидания
     /// берёт этот файл, а не то, что теперь под номером.
     pub pinned: Option<(u64, Arc<files::OpenFile>)>,
+    /// Срок вызова, который уже ждал на другом ядре ([`fast::Wait`]), мкс от
+    /// старта: на CPU 0 он не начинается заново.
+    pub deadline: Option<u64>,
     /// Сколько байт вызов уже записал до ожидания: сигнал обрывает его
     /// короткой записью, а не `EINTR` — повтор записал бы их ещё раз.
     pub written: u64,
@@ -1615,6 +1631,7 @@ fn spawn_process(
         saved_mask: None,
         interrupted: None,
         pinned: None,
+        deadline: None,
         written: 0,
         _heap: main_heap,
         cpu_us: 0,
@@ -1640,21 +1657,20 @@ fn spawn_process(
     Ok(proc)
 }
 
-/// Новый поток процесса (`clone`): копия регистров и FPU родителя.
+/// Новый поток процесса (`clone`): копия регистров и FPU родителя. Ещё не
+/// заведён и не идёт ([`start_thread`]): его можно просто отпустить.
 /// `None` — нет кучи под состояние FPU (`clone` отвечает `EAGAIN`).
-pub fn spawn_thread(
+pub fn prepare_thread(
     parent: &Thread,
     ctx: UserContext,
     clear_child_tid: u64,
     heap: budget::Charge,
-) -> Option<u32> {
+) -> Option<Thread> {
     let fpu = fpu::FpuState::copy_of(u64::from(parent.tid), &parent.fpu)?;
     let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    parent.proc.state.lock().threads += 1;
     // Новый поток наследует маску сигналов; альтернативный стек — нет.
     let sig = signal::ThreadSig::new(tid, parent.sig.mask());
-    parent.proc.threads.lock().push(sig.clone());
-    let thread = Thread {
+    Some(Thread {
         tid,
         proc: parent.proc.clone(),
         ctx,
@@ -1667,14 +1683,21 @@ pub fn spawn_thread(
         saved_mask: None,
         interrupted: None,
         pinned: None,
+        deadline: None,
         written: 0,
         _heap: heap,
         cpu_us: 0,
         last_fault: None,
-    };
+    })
+}
+
+/// Заводит и запускает поток из [`prepare_thread`].
+pub fn start_thread(thread: Thread) {
+    let proc = thread.proc.clone();
+    proc.state.lock().threads += 1;
+    proc.threads.lock().push(thread.sig.clone());
     metrics::USER_THREADS.inc();
-    crate::executor::spawn_for(parent.proc.cpu.clone(), run_thread(thread));
-    Some(tid)
+    crate::executor::spawn_for(proc.cpu.clone(), run_thread(thread));
 }
 
 /// Имя главного потока — имя программы, первые 15 байт.
@@ -1837,6 +1860,7 @@ async fn run_thread(mut t: Thread) {
         }
         let tid = u64::from(t.tid);
         let mut remote = None;
+        let mut carried = None;
         if !core::mem::take(&mut local) && prefer_ap && crate::smp::available() {
             let root = proc.space.lock().root();
             t.fpu.release(tid);
@@ -1847,9 +1871,8 @@ async fn run_thread(mut t: Thread) {
                 let r = job.await;
                 let (mut ran, user_us, fast_calls, parked_us) =
                     (r.ran, r.user_us, r.fast, r.parked_us);
-                if matches!(ran, Ran::Reclaimed)
-                    && let Some(mut wait) = Some(r.wait).filter(Option::is_some)
-                {
+                let mut wait = r.wait;
+                if matches!(ran, Ran::Reclaimed) && wait.is_some() {
                     // Вызов, в котором поток ждал, продолжается на CPU 0.
                     let pending = core::future::poll_fn(|cx| {
                         let mut w = fast::Waiting::new(cx.waker().clone(), &mut wait);
@@ -1865,6 +1888,11 @@ async fn run_thread(mut t: Thread) {
                         Some(ret) => t.ctx.gprs.rax = ret as u64,
                         None => ran = Ran::Syscall,
                     }
+                }
+                // Вызов уже ждал на том ядре: CPU 0 продолжает его с тем же
+                // файлом и тем же сроком.
+                if matches!(ran, Ran::Syscall) {
+                    carried = wait.map(fast::Wait::carried);
                 }
                 now = crate::time::uptime_us();
                 let total = now - s;
@@ -2002,6 +2030,11 @@ async fn run_thread(mut t: Thread) {
                 // конец последнего — `last`.
                 let spent = core::cell::Cell::new(0u64);
                 let last = core::cell::Cell::new(0u64);
+                if let Some((file, deadline)) = carried.take() {
+                    // Дескриптор у вызовов с ожиданием — первый аргумент.
+                    t.pinned = file.map(|f| (t.ctx.gprs.rdi, f));
+                    t.deadline = deadline;
+                }
                 sig.calling(Some(nr), call_start);
                 let interrupted = {
                     let mut call = core::pin::pin!(syscall::dispatch(&mut t));
@@ -2020,6 +2053,7 @@ async fn run_thread(mut t: Thread) {
                     embassy_futures::select::select(timed, signal::interrupt(&sig, &proc)).await
                 };
                 t.pinned = None;
+                t.deadline = None;
                 t.sig.shield(false);
                 let shared = proc.space.lock().take_wrote_shared();
                 if let Some(owner) = shared {

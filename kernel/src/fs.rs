@@ -13,7 +13,7 @@
 //! там его проверяет фаззер); здесь — файлы в памяти (`MemFile`, кадры
 //! физической памяти) и общее дерево под локом.
 
-use crate::sync::IrqMutex;
+use crate::sync::{AsyncLock, IrqMutex};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -43,9 +43,12 @@ impl wsos_tmpfs::FileData for MemFile {
 /// отображение `mmap`).
 ///
 /// Кадры файла может отображать `MAP_SHARED` (`frame_for_map`): пока такие
-/// отображения есть (`maps`), усечение кадры не освобождает, а только обнуляет
-/// хвост — страница остаётся в чужой таблице страниц.
+/// отображения есть (`maps`), усечение кадры не освобождает: снимает страницы
+/// за концом из всех таблиц и обнуляет хвост.
 pub struct MemFile {
+    /// Очередь записей: вызов из нескольких порций — один, и чужая запись в
+    /// его середину не попадает. Порядок: сначала `OpenFile::turn`, затем этот.
+    pub turn: AsyncLock,
     pages: IrqMutex<Pages>,
     maps: AtomicU64,
     /// Метки времени, наносекунды Unix: меняются записью и усечением.
@@ -340,6 +343,12 @@ impl Pages {
         self.leaves.shrink_to_fit();
     }
 
+    /// Обнуляет остаток последней страницы за концом файла: туда пишут через
+    /// отображение, а вырасти файл должен нулями.
+    fn clear_tail(&mut self) {
+        self.zero(self.len, self.len.next_multiple_of(PAGE));
+    }
+
     /// Обнуляет байты `[from, to)` в уже выделенных кадрах.
     fn zero(&mut self, from: u64, to: u64) {
         let mut at = from;
@@ -361,6 +370,7 @@ impl Pages {
 impl MemFile {
     pub fn new(data: &[u8]) -> Result<Arc<Self>, i64> {
         let file = Arc::new(Self {
+            turn: AsyncLock::new("mem file turn"),
             pages: IrqMutex::new(
                 "mem file",
                 Pages {
@@ -504,6 +514,9 @@ impl MemFile {
             return Ok(start);
         }
         self.touch();
+        if start > pages.len {
+            pages.clear_tail();
+        }
         let mut done = 0;
         while done < bytes.len() {
             let at = start + done as u64;
@@ -541,7 +554,11 @@ impl MemFile {
         }
         self.touch();
         let mut pages = self.pages.lock();
-        if len < pages.len {
+        let shrunk = len < pages.len;
+        if len > pages.len {
+            pages.clear_tail();
+        }
+        if shrunk {
             // Длину за пределом (`frame_mut`) запись не выставляет, но циклы
             // по страницам ниже идут под замком без `await` и не должны от
             // этого зависеть (аудит 2026-12-14, п. 2.1).
@@ -559,11 +576,20 @@ impl MemFile {
                 pages.mark(i);
             }
         }
-        pages.len = len;
+        let old = core::mem::replace(&mut pages.len, len);
         if len == 0 {
             self.damaged.store(false, Ordering::Release);
         }
         self.list();
+        drop(pages);
+        // Длина уже новая: снятую страницу обращение не вернёт (`SIGBUS`).
+        // Без блокировки страниц: снятие ждёт потоки на других ядрах.
+        if shrunk && self.maps.load(Ordering::Acquire) != 0 {
+            crate::user::revoke_pages(self, len.div_ceil(PAGE));
+            // Записанное между обнулением и снятием.
+            let end = old.min(mem_limit()).next_multiple_of(PAGE);
+            self.pages.lock().zero(len, end);
+        }
         Ok(())
     }
 

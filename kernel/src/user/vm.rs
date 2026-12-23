@@ -195,6 +195,20 @@ impl Clone for SharedMap {
     }
 }
 
+impl Backing {
+    /// Тот же файл, отображённый так же.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Backing::Data(a, x), Backing::Data(b, y)) => {
+                x == y && core::ptr::eq(a.bytes(), b.bytes())
+            }
+            (Backing::Private(a), Backing::Private(b)) => Arc::ptr_eq(a, b),
+            (Backing::Shared(a), Backing::Shared(b)) => a.1 == b.1 && Arc::ptr_eq(&a.0, &b.0),
+            _ => false,
+        }
+    }
+}
+
 impl Source for Backing {
     /// Право записи нельзя дать MAP_SHARED файла, открытого только на чтение.
     fn may_write(&self) -> bool {
@@ -642,27 +656,61 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// `p` как одно отображение Linux: права и источник с начала `p`. Областей
+    /// может быть несколько (после роста или `mprotect` туда и обратно), но
+    /// права у них одни, а у файла — ещё и объект, режим и смещения подряд.
+    /// `None` — это разные отображения или в `p` есть пропуск.
+    pub fn mapping(&self, p: Pages) -> Option<(Prot, Option<(Backing, u64)>)> {
+        if !self.is_covered(p) {
+            return None;
+        }
+        let first = self.vma_at(p.start())?;
+        let from = |at: u64| first.file.as_ref().map(|(b, off)| (b, off + (at - first.start)));
+        let whole = self.vmas.within(p.start(), p.end()).all(|a| {
+            a.prot == first.prot
+                && match (&a.file, from(a.start.max(first.start))) {
+                    (None, None) => true,
+                    (Some((b, off)), Some((source, want))) => b.same(source) && *off == want,
+                    _ => false,
+                }
+        });
+        whole.then(|| (first.prot, from(p.start()).map(|(b, off)| (b.clone(), off))))
+    }
+
+    /// Снимает страницы файла `file` с номера `from` во всех его отображениях
+    /// MAP_SHARED: файл стал короче. Без кучи: отказать усечению нельзя.
+    pub fn revoke(&mut self, file: &MemFile, from: u64) {
+        let mut evicted = None;
+        let from = from * PAGE_SIZE;
+        for a in self.vmas.within(0, USER_END) {
+            let Some((Backing::Shared(m), off)) = &a.file else {
+                continue;
+            };
+            let start = a.start + from.saturating_sub(*off);
+            if !core::ptr::eq(Arc::as_ptr(&m.0), file) || start >= a.end {
+                continue;
+            }
+            // Потоки процесса на других ядрах помнят записи в TLB.
+            if evicted.is_none() {
+                evicted = Some(crate::smp::evict(self.root()));
+            }
+            self.tables().walk(&mut Physical, start, a.end, |_, _| 0);
+        }
+        drop(evicted);
+    }
+
+    /// Доступны ли программе на запись `len` байт с `va`: страницы
+    /// выделяются, содержимое не меняется.
+    pub fn check_write(&mut self, va: u64, len: usize) -> Result<(), VmError> {
+        self.copy(va, len, Some(Access::Write), |_, _, _| {})
+    }
+
     /// Отображение `old` вместо прежнего места — на свободном, длиной `len`
     /// (`mremap` с MREMAP_MAYMOVE); возвращает новое начало. Свои страницы
     /// переезжают без копирования, страницы файла (MAP_SHARED) отобразятся
     /// заново по обращению. При отказе ничего не меняется.
     pub fn move_to_free(&mut self, old: Pages, len: u64) -> Result<u64, VmError> {
-        let first = self.vma_at(old.start()).ok_or(VmError::Fault)?;
-        let prot = first.prot;
-        let file = first
-            .file
-            .as_ref()
-            .map(|(b, off)| (b.clone(), off + (old.start() - first.start)));
-        // Анонимная память после роста — несколько соседних областей;
-        // отображение файла — одна, иначе смещения не сошлись бы.
-        let whole = old.end() <= first.end
-            || self
-                .vmas
-                .within(old.start(), old.end())
-                .all(|a| a.file.is_none() && a.prot == prot);
-        if !whole {
-            return Err(VmError::Fault);
-        }
+        let (prot, file) = self.mapping(old).ok_or(VmError::Fault)?;
         let new = self.find_free(len).ok_or(VmError::NoSpace)?;
         let evicted = crate::smp::evict(self.root());
         self.harvest_held(old.start(), old.end(), Some(&evicted));

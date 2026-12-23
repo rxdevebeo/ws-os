@@ -78,7 +78,7 @@ const EINVAL: i64 = 22;
 pub enum Outcome {
     /// Выполнен: результат для `rax`.
     Done(i64),
-    /// Вызов для CPU 0 (без следов здесь).
+    /// Вызов для CPU 0; если он уже ждал, его продолжение — в [`Wait`].
     Cpu0,
     /// Ждать нечего: пробуждение зарегистрировано, продолжение — в [`Wait`].
     Wait,
@@ -155,9 +155,24 @@ impl Wait {
         self.futex.take().is_some_and(super::futex::Parked::finish)
     }
 
-    /// Вызов продолжит CPU 0: `Some` — он всё же закончен здесь.
-    fn cancel(self) -> Option<i64> {
-        self.done().then_some(0)
+    /// Вызов продолжит CPU 0: `Ok` — он всё же закончен здесь, `Err` — его
+    /// файл и срок для CPU 0 ([`Self::carried`]).
+    fn cancel(mut self) -> Result<i64, Self> {
+        self.timer = None;
+        if self.futex.take().is_some_and(super::futex::Parked::finish) {
+            self.done();
+            return Ok(0);
+        }
+        Err(self)
+    }
+
+    /// Что CPU 0 нужно от вызова, который уже начат: файл, с которым он
+    /// начат, и срок, посчитанный тогда же.
+    pub fn carried(mut self) -> (Option<Arc<OpenFile>>, Option<u64>) {
+        if self.since != 0 {
+            metrics::AP_PARK_DONE.inc();
+        }
+        (self.file.take(), self.deadline)
     }
 }
 
@@ -186,6 +201,17 @@ impl<'a> Waiting<'a> {
         }
         *self.state = Some(wait);
         self.sleep = true;
+    }
+
+    /// Вызов доделает CPU 0. Если он уже ждал — с тем же файлом и сроком: под
+    /// номером дескриптора теперь может быть другой файл.
+    fn hand_over(&mut self, wait: Wait) -> Option<i64> {
+        if wait.since != 0 {
+            *self.state = Some(wait);
+        } else {
+            wait.done();
+        }
+        None
     }
 }
 
@@ -378,9 +404,14 @@ pub unsafe fn syscall(
         }
         (None, None) => Outcome::Cpu0,
         (None, Some(w)) if w.sleep => Outcome::Wait,
-        // Вызов ушёл на CPU 0, не дойдя до своего ожидания (сигнал, выход).
-        (None, Some(w)) => match w.state.take().and_then(Wait::cancel) {
-            Some(ret) => Outcome::Done(ret),
+        // Вызов ушёл на CPU 0, уже начав ждать: продолжение остаётся в
+        // [`Wait`], его заберёт поток.
+        (None, Some(w)) => match w.state.take().map(Wait::cancel) {
+            Some(Ok(ret)) => Outcome::Done(ret),
+            Some(Err(wait)) => {
+                *w.state = Some(wait);
+                Outcome::Cpu0
+            }
             None => Outcome::Cpu0,
         },
         (Some(_), Some(_)) => unreachable!("finished call keeps waiting"),
@@ -633,10 +664,14 @@ fn recv(
     let mut r = read();
     if empty(&r) {
         // Срок SO_RCVTIMEO и ожидание без очередей — на CPU 0.
-        let Some(w) = w.filter(|_| socket::timeout_us(f, false).is_none()) else {
+        let limited = socket::timeout_us(f, false).is_some();
+        let Some(w) = w.filter(|_| !limited || wait.since != 0) else {
             wait.done();
             return None;
         };
+        if limited {
+            return w.hand_over(wait);
+        }
         // Сокет, а не epoll: памяти о пройденных не нужно.
         super::poll::register(f, &w.waker, &mut super::poll::Pass::default());
         watch_signals(proc, sig, &w.waker);
@@ -645,11 +680,17 @@ fn recv(
         if empty(&r) {
             if !interrupted(proc, sig) {
                 w.sleep(wait);
-            } else {
-                wait.done();
+                return None;
             }
-            return None;
+            return w.hand_over(wait);
         }
+        if r.is_none() {
+            return w.hand_over(wait);
+        }
+    } else if r.is_none()
+        && let Some(w) = w
+    {
+        return w.hand_over(wait);
     }
     wait.done();
     r
@@ -886,11 +927,13 @@ fn epoll(
         wait.arm(&w.waker);
         registered = true;
     };
-    wait.done();
     release(f);
     if r.is_some() {
         proc.loop_leave(sig.tid);
+    } else if let Some(w) = w {
+        return w.hand_over(wait);
     }
+    wait.done();
     r
 }
 
@@ -981,11 +1024,15 @@ fn futex(
                 metrics::FUTEX_SLEEP_US.add(crate::time::uptime_us().saturating_sub(wait.since));
             }
             // Снятие с таблицы решает: разбуженный до него — разбужен.
-            match wait.done() {
-                true => Some(0),
-                false if expired => Some(-ETIMEDOUT),
-                false => None,
+            if wait.futex.take().is_some_and(super::futex::Parked::finish) {
+                wait.done();
+                return Some(0);
             }
+            if expired {
+                wait.done();
+                return Some(-ETIMEDOUT);
+            }
+            w.hand_over(wait)
         }
         _ => None,
     }
