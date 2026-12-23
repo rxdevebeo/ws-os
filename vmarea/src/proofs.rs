@@ -2,7 +2,8 @@
 //! для всех значений `u64`, а не для выборки, как в тестах и фаззере.
 
 use crate::tables::{ENTRIES, MapError, Memory, Tables, after, index};
-use crate::{Areas, PAGE_SIZE, Pages, Prot, Source, USER_END, UserAddr, round_up};
+use crate::{Area, Areas, PAGE_SIZE, Pages, Prot, Source, USER_END, UserAddr, round_up};
+use alloc::vec;
 
 #[derive(Clone)]
 struct NoFile;
@@ -95,19 +96,31 @@ fn any_pages() -> Pages {
     Pages::between(start * PAGE_SIZE, (start + len) * PAGE_SIZE).unwrap()
 }
 
-/// `find_free` находит действительно свободный участок внутри `[min, top)`.
+fn area(p: Pages) -> Area<NoFile> {
+    Area {
+        start: p.start(),
+        end: p.end(),
+        prot: Prot::RW,
+        file: None,
+    }
+}
+
+/// `find_free` находит действительно свободный участок внутри `[min, top)`,
+/// какие бы две области ни были в списке. Список собран готовым: вместе со
+/// вставкой решателю не хватало 15 ГиБ, а её проверяет фаззер с моделью.
 #[kani::proof]
 #[kani::unwind(4)]
 fn find_free_is_free() {
-    let mut areas: Areas<NoFile> = Areas::new(2);
-    let mut heap = |_| true;
-    let _ = areas.insert(any_pages(), Prot::RW, None, &mut heap);
+    let (a, b) = (any_pages(), any_pages());
+    kani::assume(a.end() <= b.start());
+    let areas = Areas::of(vec![area(a), area(b)]);
     let len: u64 = kani::any_where(|&l: &u64| l > 0 && l <= 3 * PAGE_SIZE);
     let min: u64 = kani::any_where(|&m: &u64| m <= 20 * PAGE_SIZE);
     let top: u64 = kani::any_where(|&t: &u64| t <= 20 * PAGE_SIZE && t.is_multiple_of(PAGE_SIZE));
     if let Some(p) = areas.find_free(len, min, top) {
         assert_valid(p);
-        assert!(areas.is_free(p));
+        assert!(p.end() <= a.start() || a.end() <= p.start());
+        assert!(p.end() <= b.start() || b.end() <= p.start());
         assert!(min <= p.start() && p.end() <= top && p.len() >= len);
     }
 }

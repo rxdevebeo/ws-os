@@ -132,6 +132,21 @@ pub struct Areas<B> {
     limit: usize,
 }
 
+#[cfg(kani)]
+impl<B: Source> Areas<B> {
+    /// Готовый список из одного куска: доказательства поиска не разбирают
+    /// заодно вставку. Области — по порядку и не пересекаются.
+    pub(crate) fn of(list: Vec<Area<B>>) -> Self {
+        let len = list.len();
+        let mut chunk = Chunk { list, gap: 0 };
+        chunk.measure();
+        let mut areas = Self::new(len);
+        areas.chunks.push(chunk);
+        areas.len = len;
+        areas
+    }
+}
+
 impl<B: Source> Areas<B> {
     /// Пустой список, не больше `limit` областей.
     pub const fn new(limit: usize) -> Self {
