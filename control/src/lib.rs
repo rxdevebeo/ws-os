@@ -19,6 +19,13 @@
 //! - из очереди первым идёт запрос адреса, у которого меньше всего запросов
 //!   в работе (при равенстве — самый давний): один адрес с длинной очередью
 //!   не задерживает остальных;
+//! - **загрузки**: запрос, тело которого ещё идёт от клиента, ждёт клиента, а
+//!   не приложение. Таких в счёт предела — не больше половины, от одного
+//!   адреса — не больше четверти ([`Controller::admit_upload`]): иначе
+//!   несколько клиентов, шлющих тело по капле, заняли бы весь предел. Тело
+//!   пришло ([`Controller::received`]) — запрос обычный. Лишние загрузки
+//!   ждут в своей очереди (`upload_wait_us`): она не признак нагрузки, и
+//!   обычные запросы её не замечают;
 //! - **автомат отключения** ([`Breaker`]): серия ошибок приложения —
 //!   быстрый отказ, затем пробный запрос. При открытии вся очередь снимается
 //!   с отказом ([`Wait::Refused`]): ждать ей нечего, а пробе она мешала бы.
@@ -53,6 +60,9 @@ pub struct Config {
     pub queue_len: usize,
     /// Сколько запрос ждёт в очереди, мкс.
     pub queue_wait_us: u64,
+    /// Сколько ждёт своей очереди загрузка: места держат тела чужих клиентов,
+    /// а не приложение, и срок отказа ему не поможет.
+    pub upload_wait_us: u64,
     /// Доля адреса под нагрузкой — не меньше.
     pub min_share: u32,
     /// Места очереди входят в долю (`⌈(предел + очередь) / адресов⌉`);
@@ -66,6 +76,7 @@ impl Config {
         limit: LimitConfig::DEFAULT,
         queue_len: 64,
         queue_wait_us: 2_000_000,
+        upload_wait_us: 30_000_000,
         min_share: 2,
         share_queue: true,
         breaker: BreakerConfig::DEFAULT,
@@ -125,6 +136,8 @@ pub enum Outcome {
 struct Running<A> {
     ticket: Ticket,
     addr: A,
+    /// Тело ещё идёт от клиента.
+    upload: bool,
     probe: bool,
     /// Поколение автомата при пуске ([`Breaker::epoch`]).
     epoch: u64,
@@ -145,6 +158,19 @@ struct Load<A> {
     addr: A,
     running: u32,
     queued: u32,
+    /// Из них загрузки.
+    running_uploads: u32,
+    queued_uploads: u32,
+}
+
+impl<A> Load<A> {
+    /// Ждущих в очереди загрузок или обычных запросов.
+    fn waiting(&self, upload: bool) -> u32 {
+        match upload {
+            true => self.queued_uploads,
+            false => self.queued - self.queued_uploads,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,8 +183,12 @@ pub struct Controller<A> {
     /// время прихода не убывает (`now` у вызывающего монотонно) — первым
     /// истекает первый.
     queued: VecDeque<Queued<A>>,
+    /// То же для загрузок.
+    queued_uploads: VecDeque<Queued<A>>,
     /// Активные адреса (есть запросы в работе или в очереди).
     loads: Vec<Load<A>>,
+    /// Загрузок в работе.
+    uploads: u32,
     next: u64,
     /// Адрес ошибок текущей серии и были ли в ней другие адреса (С9).
     fail_from: Option<A>,
@@ -180,7 +210,9 @@ impl<A: Copy + Eq> Controller<A> {
             breaker: Breaker::new(cfg.breaker),
             running: Vec::new(),
             queued: VecDeque::new(),
+            queued_uploads: VecDeque::new(),
             loads: Vec::new(),
+            uploads: 0,
             next: 1,
             fail_from: None,
             fail_multi: false,
@@ -231,12 +263,44 @@ impl<A: Copy + Eq> Controller<A> {
     }
 
     pub fn queued(&self) -> usize {
-        self.queued.len()
+        self.queued.len() + self.queued_uploads.len()
     }
 
-    /// Предел занят или в очереди ждут.
+    fn line(&mut self, upload: bool) -> &mut VecDeque<Queued<A>> {
+        match upload {
+            true => &mut self.queued_uploads,
+            false => &mut self.queued,
+        }
+    }
+
+    /// Предел занят или в очереди ждут (загрузки ждут своих мест, а не
+    /// приложения).
     pub fn under_pressure(&self) -> bool {
-        self.running.len() >= self.limit() as usize || !self.queued.is_empty()
+        self.occupied() >= self.limit() || !self.queued.is_empty()
+    }
+
+    /// Загрузок в работе: всего и от одного адреса.
+    pub fn upload_limits(&self) -> (u32, u32) {
+        let all = (self.limit() / 2).max(1);
+        (all, (all / 2).max(1))
+    }
+
+    /// Занято мест предела. Предел мог опуститься, когда загрузки уже шли:
+    /// лишние места обычных запросов не занимают.
+    pub fn occupied(&self) -> u32 {
+        self.running.len() as u32 - self.uploads + self.uploads.min(self.upload_limits().0)
+    }
+
+    /// Есть ли место загрузке адреса, у которого их уже `own`.
+    fn upload_room(&self, own: u32) -> bool {
+        let (all, one) = self.upload_limits();
+        self.uploads < all && own < one
+    }
+
+    /// Можно ли пустить запрос адреса сейчас.
+    fn fits(&self, addr: A, upload: bool) -> bool {
+        let own = || self.load(addr).map_or(0, |l| l.running_uploads);
+        self.occupied() < self.limit() && (!upload || self.upload_room(own()))
     }
 
     /// Запросов адреса в работе и в очереди.
@@ -250,7 +314,7 @@ impl<A: Copy + Eq> Controller<A> {
 
     /// Счётчики адреса: `running` и `queued` меняются на `dr` и `dq`;
     /// адрес без запросов уходит из активных.
-    fn count(&mut self, addr: A, dr: i32, dq: i32) {
+    fn count(&mut self, addr: A, upload: bool, dr: i32, dq: i32) {
         let i = match self.loads.iter().position(|l| l.addr == addr) {
             Some(i) => i,
             None => {
@@ -258,6 +322,8 @@ impl<A: Copy + Eq> Controller<A> {
                     addr,
                     running: 0,
                     queued: 0,
+                    running_uploads: 0,
+                    queued_uploads: 0,
                 });
                 self.loads.len() - 1
             }
@@ -265,6 +331,12 @@ impl<A: Copy + Eq> Controller<A> {
         let l = &mut self.loads[i];
         l.running = l.running.checked_add_signed(dr).expect("running count");
         l.queued = l.queued.checked_add_signed(dq).expect("queued count");
+        if upload {
+            let (r, q) = (&mut l.running_uploads, &mut l.queued_uploads);
+            *r = r.checked_add_signed(dr).expect("running uploads");
+            *q = q.checked_add_signed(dq).expect("queued uploads");
+            self.uploads = self.uploads.checked_add_signed(dr).expect("uploads");
+        }
         if l.running == 0 && l.queued == 0 {
             self.loads.swap_remove(i);
         }
@@ -309,9 +381,35 @@ impl<A: Copy + Eq> Controller<A> {
 
     /// Допуск запроса от `addr`.
     pub fn admit(&mut self, addr: A, now: u64) -> Admit {
+        self.enter(addr, false, now)
+    }
+
+    /// Допуск запроса, тело которого ещё не пришло.
+    pub fn admit_upload(&mut self, addr: A, now: u64) -> Admit {
+        self.enter(addr, true, now)
+    }
+
+    /// Тело запроса пришло: дальше он ждёт только приложение. Места он не
+    /// теряет, даже если предел уже занят.
+    pub fn received(&mut self, ticket: Ticket, now: u64) {
+        let found = self.running.iter_mut().find(|r| r.ticket == ticket);
+        if let Some(r) = found.filter(|r| r.upload) {
+            r.upload = false;
+            let addr = r.addr;
+            let l = self.loads.iter_mut().find(|l| l.addr == addr);
+            l.expect("running address").running_uploads -= 1;
+            self.uploads -= 1;
+            self.pump(now);
+        }
+    }
+
+    fn enter(&mut self, addr: A, upload: bool, now: u64) -> Admit {
         self.pump(now);
         let probe = match self.breaker.check(now) {
             Ok(p) => p,
+            // Пробой стала загрузка, и её тело ещё идёт: клиент по капле
+            // держал бы программу закрытой для всех. Проба — этот запрос.
+            Err(_) if !upload && self.fits(addr, false) && self.take_probe() => true,
             Err(wait_us) => {
                 return Admit::Reject {
                     reason: Reason::Breaker,
@@ -326,7 +424,9 @@ impl<A: Copy + Eq> Controller<A> {
                 retry_after_s: 1,
             };
         }
-        let free = self.running.len() < self.limit() as usize && self.queued.is_empty();
+        // После `pump` в очереди только те, кому места нет: загрузки сверх
+        // своей доли обычному запросу не мешают.
+        let free = self.fits(addr, upload);
         if probe {
             // Пробный запрос идёт сразу или не идёт: очереди за ним нет.
             if !free {
@@ -342,23 +442,25 @@ impl<A: Copy + Eq> Controller<A> {
             self.running.push(Running {
                 ticket,
                 addr,
+                upload,
                 probe,
                 epoch: self.breaker.epoch(),
             });
-            self.count(addr, 1, 0);
+            self.count(addr, upload, 1, 0);
             return Admit::Go(ticket);
         }
-        if self.queued.len() >= self.cfg.queue_len && self.cfg.queue_len > 0 {
-            self.displace(addr);
+        let most = self.cfg.queue_len;
+        if self.line(upload).len() >= most && most > 0 {
+            self.displace(addr, upload);
         }
-        if self.queued.len() < self.cfg.queue_len {
+        if self.line(upload).len() < most {
             let ticket = self.ticket();
-            self.queued.push_back(Queued {
+            self.line(upload).push_back(Queued {
                 ticket,
                 addr,
                 since: now,
             });
-            self.count(addr, 0, 1);
+            self.count(addr, upload, 0, 1);
             return Admit::Queued(ticket);
         }
         Admit::Reject {
@@ -367,17 +469,28 @@ impl<A: Copy + Eq> Controller<A> {
         }
     }
 
+    /// Забирает пробу у загрузки, тело которой ещё идёт.
+    fn take_probe(&mut self) -> bool {
+        // Пробы прежних поколений автомат уже не ждёт.
+        let epoch = self.breaker.epoch();
+        let slow = self
+            .running
+            .iter_mut()
+            .find(|r| r.probe && r.upload && r.epoch == epoch);
+        slow.map(|r| r.probe = false).is_some()
+    }
+
     /// Очередь полна: снимает самый новый запрос самого нагруженного адреса
     /// в очереди, если у него запросов больше, чем у `addr`, больше чем на
     /// один. При равной нагрузке — адрес с самым новым запросом.
-    fn displace(&mut self, addr: A) {
+    fn displace(&mut self, addr: A, upload: bool) {
         let mine = self.held(addr);
         // Самый нагруженный из адресов в очереди; при равенстве — тот, чей
         // запрос в очереди новее.
         let Some(most) = self
             .loads
             .iter()
-            .filter(|l| l.queued > 0)
+            .filter(|l| l.waiting(upload) > 0)
             .map(|l| l.running + l.queued)
             .max()
         else {
@@ -386,19 +499,31 @@ impl<A: Copy + Eq> Controller<A> {
         if most <= mine + 1 {
             return;
         }
-        let i = self
-            .queued
+        let line = match upload {
+            true => &self.queued_uploads,
+            false => &self.queued,
+        };
+        let i = line
             .iter()
             .rposition(|q| self.held(q.addr) == most)
             .expect("victim is queued");
-        let q = self.queued.remove(i).expect("victim is queued");
-        self.count(q.addr, 0, -1);
+        let q = self.line(upload).remove(i).expect("victim is queued");
+        self.count(q.addr, upload, 0, -1);
         self.woken.push(q.ticket);
     }
 
-    /// Место билета в очереди.
-    fn queued_at(&self, ticket: Ticket) -> Option<usize> {
-        self.queued.binary_search_by_key(&ticket, |q| q.ticket).ok()
+    /// Место билета в очереди: загрузок ли она и какое.
+    fn queued_at(&self, ticket: Ticket) -> Option<(bool, usize)> {
+        let at = |line: &VecDeque<Queued<A>>| line.binary_search_by_key(&ticket, |q| q.ticket);
+        let normal = at(&self.queued).map(|i| (false, i));
+        normal.or_else(|_| at(&self.queued_uploads).map(|i| (true, i))).ok()
+    }
+
+    fn wait_us(&self, upload: bool) -> u64 {
+        match upload {
+            true => self.cfg.upload_wait_us,
+            false => self.cfg.queue_wait_us,
+        }
     }
 
     /// Состояние билета из очереди. `Expired` — запрос снят (дольше
@@ -426,9 +551,10 @@ impl<A: Copy + Eq> Controller<A> {
 
     /// Когда истекает ожидание самого давнего в очереди (для таймера).
     pub fn next_expiry(&self) -> Option<u64> {
-        self.queued
-            .front()
-            .map(|q| q.since + self.cfg.queue_wait_us)
+        let normal = self.queued.front().map(|q| q.since + self.wait_us(false));
+        let upload = self.queued_uploads.front();
+        let upload = upload.map(|q| q.since + self.wait_us(true));
+        normal.into_iter().chain(upload).min()
     }
 
     /// Билеты, чьё состояние изменилось с прошлого вызова (пущены из
@@ -441,11 +567,14 @@ impl<A: Copy + Eq> Controller<A> {
     /// Автомат открылся: вся очередь — отказ. Пустить её в неисправное
     /// приложение нельзя, а оставшись, она не дала бы начать пробу.
     fn refuse_queued(&mut self) {
-        while let Some(q) = self.queued.pop_front() {
-            self.count(q.addr, 0, -1);
-            self.woken.push(q.ticket);
-            self.refused.push(q.ticket);
+        for upload in [false, true] {
+            while let Some(q) = self.line(upload).pop_front() {
+                self.count(q.addr, upload, 0, -1);
+                self.woken.push(q.ticket);
+                self.refused.push(q.ticket);
+            }
         }
+        self.refused.sort_unstable();
     }
 
     /// Убирает билет из снятых автоматом; `true` — он там был.
@@ -462,49 +591,64 @@ impl<A: Copy + Eq> Controller<A> {
     /// Снимает просроченные запросы очереди и пускает ждущих на свободные
     /// места (изменения — в [`Controller::take_woken`]).
     pub fn pump(&mut self, now: u64) {
-        let wait = self.cfg.queue_wait_us;
-        while let Some(q) = self.queued.front().copied() {
-            if now.saturating_sub(q.since) <= wait {
-                break;
+        for upload in [false, true] {
+            let wait = self.wait_us(upload);
+            while let Some(q) = self.line(upload).front().copied() {
+                if now.saturating_sub(q.since) <= wait {
+                    break;
+                }
+                self.line(upload).pop_front();
+                self.count(q.addr, upload, 0, -1);
+                self.woken.push(q.ticket);
             }
-            self.queued.pop_front();
-            self.count(q.addr, 0, -1);
-            self.woken.push(q.ticket);
         }
-        while self.running.len() < self.limit() as usize && !self.queued.is_empty() {
+        while self.occupied() < self.limit() {
             // Меньше всего запросов в работе у адреса, при равенстве — давний
             // (порядок очереди — порядок прихода).
-            let least = self
-                .loads
-                .iter()
-                .filter(|l| l.queued > 0)
-                .map(|l| l.running)
-                .min()
-                .expect("queue is not empty");
-            let i = self
-                .queued
-                .iter()
-                .position(|q| self.load(q.addr).is_some_and(|l| l.running == least))
-                .expect("address with the least running is queued");
-            let q = self.queued.remove(i).expect("queued index");
+            let next = [false, true].into_iter().filter_map(|u| self.next_in(u));
+            let Some((_, _, upload, i)) = next.min() else {
+                break;
+            };
+            let q = self.line(upload).remove(i).expect("queued index");
             self.running.push(Running {
                 ticket: q.ticket,
                 addr: q.addr,
+                upload,
                 probe: false,
                 epoch: self.breaker.epoch(),
             });
-            self.count(q.addr, 1, -1);
+            self.count(q.addr, upload, 1, -1);
             self.woken.push(q.ticket);
         }
+    }
+
+    /// Кто первый в очереди: запросов его адреса в работе, билет, загрузок ли
+    /// очередь и место в ней. Загрузки сверх своей доли ждут дальше.
+    fn next_in(&self, upload: bool) -> Option<(u32, Ticket, bool, usize)> {
+        let ready = |l: &Load<A>| !upload || self.upload_room(l.running_uploads);
+        let waits = self.loads.iter().filter(|l| l.waiting(upload) > 0 && ready(l));
+        let least = waits.map(|l| l.running).min()?;
+        let line = match upload {
+            true => &self.queued_uploads,
+            false => &self.queued,
+        };
+        let i = line
+            .iter()
+            .position(|q| {
+                self.load(q.addr)
+                    .is_some_and(|l| l.running == least && ready(l))
+            })
+            .expect("address with the least running is queued");
+        Some((least, line[i].ticket, upload, i))
     }
 
     /// Запрос завершён (или снят из очереди). Кого разбудить — в
     /// [`Controller::take_woken`].
     pub fn finish(&mut self, ticket: Ticket, now: u64, outcome: Outcome) {
         if let Some(i) = self.running.iter().position(|r| r.ticket == ticket) {
+            let inflight = self.occupied();
             let r = self.running.swap_remove(i);
-            self.count(r.addr, -1, 0);
-            let inflight = self.running.len() as u32 + 1;
+            self.count(r.addr, r.upload, -1, 0);
             // Предел учит любой ответ, автомат — только своего поколения.
             let current = r.epoch == self.breaker.epoch();
             match outcome {
@@ -533,14 +677,14 @@ impl<A: Copy + Eq> Controller<A> {
                     }
                 }
                 Outcome::Ignore => {
-                    if r.probe {
+                    if r.probe && current {
                         self.breaker.probe_abandoned();
                     }
                 }
             }
-        } else if let Some(i) = self.queued_at(ticket) {
-            let q = self.queued.remove(i).expect("queued index");
-            self.count(q.addr, 0, -1);
+        } else if let Some((upload, i)) = self.queued_at(ticket) {
+            let q = self.line(upload).remove(i).expect("queued index");
+            self.count(q.addr, upload, 0, -1);
         } else {
             self.forget_refused(ticket);
         }

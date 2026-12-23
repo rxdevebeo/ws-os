@@ -1013,6 +1013,8 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         Id::Release if call.json => {
             let mut j = wsos_manifest::json::Json::answer();
             crate::release::json(&mut j);
+            // Не в `status`: по его полям считается `revision`.
+            j.key("before_jobs").strs(crate::apps::running_jobs());
             text = j.end();
         }
         Id::Release => {

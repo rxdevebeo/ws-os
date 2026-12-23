@@ -18,6 +18,7 @@ use std::io::{BufRead as _, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use wsos_manifest::When;
 
 macro_rules! note {
     ($($arg:tt)*) => { eprintln!("wsos: {}", format!($($arg)*)) };
@@ -784,17 +785,31 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
             return Ok(());
         }
         note!(
-            "the release confirms itself in 5 minutes if programs listen on their ports and do not crash (otherwise it rolls back); now: wsos confirm {host}, cancel: wsos rollback {host}"
+            "the release confirms itself 5 minutes after its before jobs if programs listen on their ports and do not crash (otherwise it rolls back); now: wsos confirm {host}, cancel: wsos rollback {host}"
         );
         return Ok(());
     };
-    let deadline = Instant::now() + Duration::from_secs(120);
+    // Пока идёт миграция, приложение и не должно отвечать: срок проверки — с
+    // её конца. Дольше суммы `timeout_s` сервер заданиям не даёт и сам.
+    let jobs = new.jobs.iter().filter(|j| matches!(j.when, When::Before(_)));
+    let jobs_most = Duration::from_secs(jobs.map(|j| u64::from(j.timeout_s)).sum());
+    let mut deadline = Instant::now() + CHECK_WAIT;
+    let last = deadline + jobs_most;
+    let mut asked = Instant::now();
     while !http_ok(url)? {
+        if !jobs_most.is_zero() && asked.elapsed() >= CHECK_JOBS_EVERY {
+            asked = Instant::now();
+            let state = console.ask(&["release"]).unwrap_or(Value::Null);
+            if !state.get("before_jobs").items().is_empty() {
+                deadline = last.min(Instant::now() + CHECK_WAIT);
+            }
+        }
         if Instant::now() >= deadline {
             // Не ждать подтверждения по здоровью ядра: проверка приложения не
             // прошла — прежний выпуск сейчас же (FAILURES О2).
             note!(
-                "{url} gave no 2xx within 120 s: cancelling the trial, back to the previous release"
+                "{url} gave no 2xx within {} s: cancelling the trial, back to the previous release",
+                CHECK_WAIT.as_secs()
             );
             let out = console.output(&["release", "cancel"]).map_err(|e| {
                 format!("release cancel failed: {e}; roll back with wsos rollback {host}")
@@ -809,6 +824,11 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
     }
     console.run(&["release", "confirm"])
 }
+
+/// Сколько `--check` ждёт 2xx после заданий `before`.
+const CHECK_WAIT: Duration = Duration::from_secs(120);
+/// Как часто узнавать, идут ли они ещё.
+const CHECK_JOBS_EVERY: Duration = Duration::from_secs(10);
 
 /// 2xx по `url` за 5 секунд (`curl -sf`).
 fn http_ok(url: &str) -> Result<bool, String> {

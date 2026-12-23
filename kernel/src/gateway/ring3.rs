@@ -621,10 +621,21 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             };
             return (0, put(buf, &|p| begun.put(p)));
         }
-        Op::Open => match open(&client, a as u16) {
+        Op::Open => match open(&client, a as u16, a & ring3::UPLOAD != 0) {
             Some(result) => return (0, put(buf, &|p| result.put(p))),
             None => -EINPROGRESS,
         },
+        Op::Received => {
+            // Под блокировкой клиента контур не берут: билет — наружу.
+            let state = client.state.lock();
+            let admitted = state.request.as_ref().and_then(|r| r.admitted.as_ref());
+            let ticket = admitted.and_then(|(f, _)| f.as_ref()).map(|f| (f.port, f.ticket));
+            drop(state);
+            if let Some((port, ticket)) = ticket {
+                super::received(port, ticket);
+            }
+            0
+        }
         Op::Cancel => {
             let waiting = client.state.lock().waiting.take();
             if let Some(c) = waiting {
@@ -827,8 +838,8 @@ fn begin(client: &Client, begin: &Begin<'_>) -> Begun {
     }
 }
 
-async fn admit(target: u16, key: IpAddr) -> Result<(InFlight, Instance), Stop> {
-    let ticket = acquire(target, key).await?;
+async fn admit(target: u16, key: IpAddr, upload: bool) -> Result<(InFlight, Instance), Stop> {
+    let ticket = acquire(target, key, upload).await?;
     let flight = InFlight {
         port: target,
         ticket,
@@ -864,7 +875,7 @@ fn settle(client: &Client, result: Result<(InFlight, Instance), Stop>) -> Admitt
     Admitted::Instance { port, generation }
 }
 
-fn open(client: &Arc<Client>, target: u16) -> Option<Admitted> {
+fn open(client: &Arc<Client>, target: u16, upload: bool) -> Option<Admitted> {
     let own = target == client.port && !crate::domains::enabled();
     if !own && !crate::domains::serves(target) {
         return Some(Admitted::Refused {
@@ -881,7 +892,7 @@ fn open(client: &Arc<Client>, target: u16) -> Option<Admitted> {
     };
     let key = client.limit_key(named.unwrap_or(client.peer));
     crate::limits::visit(key, target);
-    let mut waiting: Pin<Box<_>> = Box::pin(admit(target, key));
+    let mut waiting: Pin<Box<_>> = Box::pin(admit(target, key, upload));
     let mut cx = Context::from_waker(Waker::noop());
     if let Poll::Ready(r) = waiting.as_mut().poll(&mut cx) {
         return Some(settle(client, r));

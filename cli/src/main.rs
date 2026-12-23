@@ -151,7 +151,7 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       server has a different one. --check URL: wait 120 s for a 2xx and
       confirm the release, otherwise cancel the trial and return to the old
       one; without it the release confirms itself after 5 minutes without a
-      failure. --live: no reboot (release set --live). --exclusive (with
+      failure. Both waits start when the before jobs (migrations) end. --live: no reboot (release set --live). --exclusive (with
       --live): a migration the old code does not survive: old instances stop
       until the job is done, requests wait in the gateway, on failure the
       volume returns to the snapshot taken before the migration

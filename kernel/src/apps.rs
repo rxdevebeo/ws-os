@@ -1929,6 +1929,7 @@ pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
         job.process.name,
         job.process.command.join(" ")
     );
+    let _running = matches!(job.when, When::Before(_)).then(|| Running::new(&job.process.name));
     match start(m, &job.process, &job.process.name, None, &[], generation).await {
         Ok(proc) => {
             let deadline = crate::timer::sleep_ms(u64::from(job.timeout_s) * 1000);
@@ -1956,6 +1957,39 @@ pub async fn run_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
             -1
         }
     }
+}
+
+/// Задания `before`, которые сейчас идут.
+static RUNNING: IrqMutex<Vec<&'static str>> = IrqMutex::new("running before jobs", Vec::new());
+
+struct Running(&'static str);
+
+impl Running {
+    fn new(name: &'static str) -> Self {
+        RUNNING.lock().push(name);
+        Self(name)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut all = RUNNING.lock();
+        if let Some(i) = all.iter().position(|n| *n == self.0) {
+            all.swap_remove(i);
+        }
+    }
+}
+
+/// Имена заданий `before`, которые сейчас идут.
+pub fn running_jobs() -> Vec<&'static str> {
+    RUNNING.lock().clone()
+}
+
+/// Наибольшее время заданий `before` работающего выпуска, мс.
+pub fn jobs_most_ms() -> u64 {
+    let Some(m) = of(live()) else { return 0 };
+    let before = m.jobs.iter().filter(|j| matches!(j.when, When::Before(_)));
+    before.map(|j| u64::from(j.timeout_s) * 1000).sum()
 }
 
 /// Кто ждёт `after` или секретов и чего (для `ps` и здоровья загрузки).

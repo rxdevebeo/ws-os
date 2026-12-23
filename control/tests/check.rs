@@ -128,6 +128,7 @@ fn cfg(limit: u32) -> Config {
         },
         queue_len: 4,
         queue_wait_us: 1000,
+        upload_wait_us: 5000,
         min_share: 1,
         share_queue: true,
         breaker: BreakerConfig {
@@ -396,4 +397,89 @@ fn shorter_wait_wakes_the_queue() {
     assert_eq!(c.take_woken(), vec![q]);
     assert_eq!(c.next_expiry(), Some(300));
     assert_eq!(c.poll(q, 301), Wait::Expired);
+}
+
+fn go(a: Admit) -> wsos_control::Ticket {
+    match a {
+        Admit::Go(t) => t,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn slow_uploads_leave_places_to_the_rest() {
+    let mut c: Controller<u8> = Controller::new(cfg(8));
+    // Один адрес шлёт тела по капле: в работе — четверть предела, остальные
+    // ждут, и это не нагрузка.
+    let first = go(c.admit_upload(1, 0));
+    go(c.admit_upload(1, 0));
+    let Admit::Queued(third) = c.admit_upload(1, 0) else {
+        panic!()
+    };
+    assert!(!c.under_pressure());
+    // Второй адрес берёт вторую четверть, третий ждёт.
+    go(c.admit_upload(2, 0));
+    go(c.admit_upload(2, 0));
+    let Admit::Queued(other) = c.admit_upload(3, 0) else {
+        panic!()
+    };
+    // Обычным запросам — вся другая половина, даже от тех же адресов.
+    for a in [1, 2, 3, 4] {
+        go(c.admit(a, 0));
+    }
+    assert!(matches!(c.admit(4, 0), Admit::Queued(_)));
+    // Обычный запрос ждёт недолго, загрузка — дольше.
+    c.pump(1001);
+    assert_eq!((c.queued(), c.next_expiry()), (2, Some(5000)));
+    // Тело пришло: место загрузок освободилось, предел занят обычными.
+    c.received(first, 1001);
+    assert_eq!(c.poll(third, 1001), Wait::Pending);
+    c.finish(first, 1001, Outcome::Ignore);
+    // Первым — адрес, у которого в работе меньше.
+    assert_eq!(c.poll(other, 1001), Wait::Go);
+    assert_eq!(c.poll(third, 1001), Wait::Pending);
+}
+
+#[test]
+fn held_uploads_do_not_close_a_shrunk_limit() {
+    let mut c: Controller<u8> = Controller::new(Config {
+        limit: LimitConfig {
+            min: 2,
+            max: 8,
+            initial: 8,
+            ..LimitConfig::DEFAULT
+        },
+        ..cfg(8)
+    });
+    for a in [1, 1, 2, 2] {
+        go(c.admit_upload(a, 0));
+    }
+    // Ошибки опускают предел ниже числа загрузок, что уже идут.
+    while c.limit() > 2 {
+        let t = go(c.admit(3, 0));
+        c.finish(t, 0, Outcome::Failed);
+        let t = go(c.admit(3, 0));
+        c.finish(t, 0, Outcome::Ok { rtt_us: 100 });
+        assert!(c.inflight() == 4);
+    }
+    go(c.admit(3, 0));
+}
+
+#[test]
+fn slow_upload_does_not_hold_the_probe() {
+    let mut c: Controller<u8> = Controller::new(cfg(4));
+    for i in 0..3 {
+        let t = go(c.admit(i, 0));
+        c.finish(t, 0, Outcome::Failed);
+    }
+    assert!(matches!(c.breaker(), BreakerState::Open { .. }));
+    let slow = go(c.admit_upload(1, 600));
+    assert!(matches!(c.admit_upload(2, 600), Admit::Reject { .. }));
+    let probe = go(c.admit(2, 600));
+    assert!(matches!(c.admit(3, 600), Admit::Reject { .. }));
+    // Загрузка ушла, не сказав ничего: проба идёт дальше.
+    c.finish(slow, 700, Outcome::Ignore);
+    assert!(matches!(c.admit(3, 700), Admit::Reject { .. }));
+    c.finish(probe, 700, Outcome::Ok { rtt_us: 100 });
+    assert!(matches!(c.breaker(), BreakerState::Closed { .. }));
 }

@@ -71,7 +71,8 @@ word. The schema is [console.schema.json](console.schema.json), the test is
 | --- | --- |
 | `status --json` | Server summary: health, release and trial, programs, problems with codes |
 | `commands --json` | Commands open to this key and the effects of each |
-| `release --json`, `ps --json`, `metrics --json`, `rules --json`, `keys --json` | The same as the text |
+| `release --json` | Slots, the running release and trial, `before_jobs` — the `before` jobs running now |
+| `ps --json`, `metrics --json`, `rules --json`, `keys --json` | The same as the text |
 | `watch [SECONDS] --json` | `status`, `ps` and `metrics` together, one line every 1 to 60 s (2) until the input ends; with `< /dev/null` one line |
 | `proposals --json` | Proposals: command, effects, confirmation code, outcome |
 | `plan --json` | Task plan: steps, checks, where it stopped |

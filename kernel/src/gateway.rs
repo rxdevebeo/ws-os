@@ -101,8 +101,14 @@ fn wake(port: u16, tickets: Vec<Ticket>) {
     }
 }
 
+/// Тело запроса пришло: место загрузки свободно для следующей.
+fn received(port: u16, ticket: Ticket) {
+    control(port, |c| c.received(ticket, time::uptime_us()));
+}
+
 /// Допуск запроса к программе `port`: сразу, после очереди или отказ `503`.
-async fn acquire(port: u16, client: IpAddr) -> Result<Ticket, Stop> {
+/// `upload` — тело запроса ещё идёт от клиента.
+async fn acquire(port: u16, client: IpAddr, upload: bool) -> Result<Ticket, Stop> {
     // Ни один экземпляр не готов (`readiness.rs`): ответ сразу, без очереди
     // и без счёта ошибок — перезапуск тут не поможет.
     if nobody_ready(port) {
@@ -127,7 +133,11 @@ async fn acquire(port: u16, client: IpAddr) -> Result<Ticket, Stop> {
         }
         Stop::Error(503, "Service Unavailable", Some(retry))
     };
-    let ticket = match control(port, |c| c.admit(addr, time::uptime_us())) {
+    let admitted = control(port, |c| match upload {
+        true => c.admit_upload(addr, time::uptime_us()),
+        false => c.admit(addr, time::uptime_us()),
+    });
+    let ticket = match admitted {
         Admit::Go(t) => return Ok(t),
         Admit::Queued(t) => t,
         Admit::Reject {

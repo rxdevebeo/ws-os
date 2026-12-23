@@ -43,6 +43,14 @@ impl Value {
         }
     }
 
+    /// Элементы массива; не массив — пусто.
+    pub fn items(&self) -> &[Value] {
+        match self {
+            Value::Arr(a) => a,
+            _ => &[],
+        }
+    }
+
     pub fn is_true(&self) -> bool {
         *self == Value::Bool(true)
     }

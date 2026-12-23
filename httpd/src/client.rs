@@ -16,7 +16,7 @@ use core::ops::Range;
 use core::task::{Poll, Waker};
 use embassy_futures::select::{Either, select};
 use wsos_gateway::ring3::{
-    Admitted, Begin, Begun, Event, Get, MAX_BUF, MAX_TARGET, Op, Put, Report, Settings,
+    Admitted, Begin, Begun, Event, Get, MAX_BUF, MAX_TARGET, Op, Put, Report, Settings, UPLOAD,
 };
 use wsos_gateway::{
     Capture as _, Config, Conn as Info, Env as _, Fill as _, Flight, Instance, Metric, Outcome,
@@ -433,6 +433,10 @@ impl Flight for Ticket {
         }
         self.0.report.borrow_mut().outcome = outcome.into();
     }
+
+    fn received(&mut self) {
+        self.0.call(Op::Received, 0, &mut []);
+    }
 }
 
 /// Запрос ждёт допуска; сброс — больше не ждёт.
@@ -720,9 +724,10 @@ impl wsos_gateway::Env for Env {
         self.client.raised(&self.client.evicted)
     }
 
-    async fn acquire(&self, target: u16, _: IpAddr) -> Result<Ticket, Stop> {
+    async fn acquire(&self, target: u16, _: IpAddr, upload: bool) -> Result<Ticket, Stop> {
         let mut buf = [0; Admitted::SIZE];
-        let ret = self.client.call(Op::Open, target.into(), &mut buf);
+        let ask = u64::from(target) | if upload { UPLOAD } else { 0 };
+        let ret = self.client.call(Op::Open, ask, &mut buf);
         let done = if ret == -EINPROGRESS {
             self.client.admission.set(Admission::Waiting);
             let _waits = Waits(&self.client);
@@ -849,7 +854,7 @@ async fn fetch(
     guard: FillGuard,
     traced: bool,
 ) -> Result<(), ()> {
-    let mut ticket = env.acquire(target, LOOPBACK).await.map_err(|_| ())?;
+    let mut ticket = env.acquire(target, LOOPBACK, false).await.map_err(|_| ())?;
     let port = env.instance(target).await.port();
     let Ok(up) = env.connect(port).await else {
         ticket.set_outcome(Outcome::Failed);

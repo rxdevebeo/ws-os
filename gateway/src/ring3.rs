@@ -51,9 +51,11 @@ pub enum Op {
     Gone,
     /// Начать запрос ([`Begin`], `a` байт): ответ — [`Begun`].
     Begin,
-    /// Допуск к программе на порту `a`: [`Admitted`] сразу или событием
-    /// (`EINPROGRESS`).
+    /// Допуск к программе на порту `a` (бит 16 — тело запроса ещё идёт от
+    /// клиента, [`UPLOAD`]): [`Admitted`] сразу или событием (`EINPROGRESS`).
     Open,
+    /// Тело запроса, допущенного с [`UPLOAD`], пришло целиком.
+    Received,
     /// Запрос больше не ждёт допуска.
     Cancel,
     /// Канал к выбранному экземпляру: дескриптор.
@@ -122,6 +124,9 @@ pub enum Op {
     Write,
 }
 
+/// [`Op::Open`]: тело запроса ещё идёт от клиента.
+pub const UPLOAD: u64 = 1 << 16;
+
 /// Байт за одно чтение или запись.
 pub const MAX_IO: usize = 64 * 1024;
 /// Ответ [`Op::Read`]: прочитано ещё не всё.
@@ -130,7 +135,7 @@ pub const MORE: i64 = 1 << 32;
 pub const END: i64 = 1 << 33;
 
 impl Op {
-    const ALL: [Op; 37] = [
+    const ALL: [Op; 38] = [
         Op::Settings,
         Op::Events,
         Op::Proxied,
@@ -142,6 +147,7 @@ impl Op {
         Op::Gone,
         Op::Begin,
         Op::Open,
+        Op::Received,
         Op::Cancel,
         Op::Connect,
         Op::Release,

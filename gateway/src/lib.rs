@@ -100,6 +100,8 @@ pub enum Phase {
 /// Запрос, допущенный контуром: итог уходит контуру при сбросе.
 pub trait Flight {
     fn set_outcome(&mut self, outcome: Outcome);
+    /// Тело запроса пришло целиком: дальше он ждёт только программу.
+    fn received(&mut self);
 }
 
 /// Экземпляр программы, выбранный для запроса (держит счёт нагрузки).
@@ -375,16 +377,23 @@ pub trait Env {
     fn stream_evicted(&self, _slot: &Self::Slot) -> impl Future<Output = ()> {
         core::future::pending()
     }
-    /// Допуск контура: сразу, после очереди или отказ.
+    /// Допуск контура: сразу, после очереди или отказ. `upload` — тело
+    /// запроса ещё идёт от клиента.
     fn acquire(
         &self,
         target: u16,
         client: IpAddr,
+        upload: bool,
     ) -> impl Future<Output = Result<Self::Flight, Stop>>;
     /// Проверка ухода клиента должна выполняться там, где находится очередь.
     #[allow(async_fn_in_trait)]
-    async fn acquire_connected(&self, target: u16, client: IpAddr) -> Result<Self::Flight, Stop> {
-        match select(self.acquire(target, client), self.peer_gone()).await {
+    async fn acquire_connected(
+        &self,
+        target: u16,
+        client: IpAddr,
+        upload: bool,
+    ) -> Result<Self::Flight, Stop> {
+        match select(self.acquire(target, client, upload), self.peer_gone()).await {
             // Билет и уход клиента могли прийти вместе.
             Either::First(Ok(flight)) if self.peer_gone_now() => drop(flight),
             Either::First(result) => return result,
@@ -457,7 +466,22 @@ enum Unsent {
     /// Программа больше не берёт его: закрыла соединение или не читает. Она
     /// могла уже ответить, например отказать в большом теле.
     Refused(Stop),
+    /// То же, но закрыла его, пока тело ещё шло от клиента.
+    Cut(Stop),
     Stop(Stop),
+}
+
+impl Unsent {
+    /// Отказ на середине тела: `more` — от клиента пришло ещё не всё. Не
+    /// читает (504) — дело программы, чьё бы тело ни шло.
+    fn midway(self, more: bool) -> Self {
+        match self {
+            Unsent::Refused(stop) if more && !matches!(stop, Stop::Error(504, ..)) => {
+                Unsent::Cut(stop)
+            }
+            other => other,
+        }
+    }
 }
 
 impl From<Stop> for Unsent {
@@ -468,7 +492,7 @@ impl From<Stop> for Unsent {
 
 impl From<Unsent> for Stop {
     fn from(unsent: Unsent) -> Self {
-        let (Unsent::Refused(stop) | Unsent::Stop(stop)) = unsent;
+        let (Unsent::Refused(stop) | Unsent::Cut(stop) | Unsent::Stop(stop)) = unsent;
         stop
     }
 }
@@ -1395,7 +1419,11 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                 }
             };
         }
-        let admitted = env.acquire_connected(target, client).await;
+        // Место у программы занимают, когда ей есть что делать: короткое тело
+        // сначала приходит целиком, а длинное ждёт клиента в счёт своей доли
+        // (`control`), иначе несколько медленных загрузок закрыли бы программу.
+        let upload = !receive_start(env, rd, &mut buf, head_end, &request).await?;
+        let admitted = env.acquire_connected(target, client, upload).await;
         rescue!(&admitted);
         let mut flight = Some(admitted?);
         mark(Phase::Admitted);
@@ -1410,6 +1438,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         let mut tunnel = false;
         let mut keep_upstream = false;
         let mut deadline_hit = false;
+        let mut cut = false;
         // Заголовок запроса для ответа файлом хранилища (`Range`,
         // `If-None-Match`): сам он уходит из `buf` вместе с телом.
         let asked = env.stores(target).then(|| buf[..head_end].to_vec());
@@ -1483,6 +1512,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                     tunnel: &mut tunnel,
                     keep_upstream: &mut keep_upstream,
                     deadline_hit: &mut deadline_hit,
+                    cut: &mut cut,
                     client,
                     flight: &mut flight,
                     long: &mut long,
@@ -1491,6 +1521,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                     send: &mut send,
                     spare: fallback.is_some(),
                     reused,
+                    upload,
                 },
                 cache.take(),
                 &site,
@@ -1546,6 +1577,11 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         let outcome = match (&result, rtt) {
             (_, Some(rtt_us)) => Outcome::Ok { rtt_us },
             _ if deadline_hit => Outcome::Ignore,
+            // Программы сами рвут слишком медленные загрузки (Bun — через 10 с):
+            // чужое тело по капле не должно выводить экземпляр из выбора,
+            // перезапускать его и отменять пробу выпуска. Упавшую программу
+            // видит надзор.
+            _ if cut => Outcome::Ignore,
             (Err(Stop::Error(502..=504, ..)), None) => Outcome::Failed,
             _ => Outcome::Ignore,
         };
@@ -1559,7 +1595,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         }
         match &result {
             Ok((_, status)) => env.answered(target, *status >= 500),
-            Err(Stop::Error(502 | 504, ..)) => env.answered(target, true),
+            Err(Stop::Error(502 | 504, ..)) if !cut => env.answered(target, true),
             Err(_) => {}
         }
         drop(long);
@@ -1592,6 +1628,8 @@ struct Flow<'a, E: Env> {
     keep_upstream: &'a mut bool,
     /// Заголовок ответа не пришёл к жёсткому сроку.
     deadline_hit: &'a mut bool,
+    /// Программа закрыла соединение, пока тело шло от клиента.
+    cut: &'a mut bool,
     /// Адрес клиента (место долгого ответа — по нему).
     client: IpAddr,
     /// Билет контура: отпускается, когда ответ оказался долгим (SSE).
@@ -1608,6 +1646,54 @@ struct Flow<'a, E: Env> {
     spare: bool,
     /// Соединение с программой уже служило другим запросам.
     reused: bool,
+    /// Запрос допущен, пока его тело ещё шло от клиента.
+    upload: bool,
+}
+
+/// Дочитывает начало тела с известной длиной, пока его ждёт только клиент: до
+/// конца тела или до [`BODY_CHUNK`]. `true` — тело здесь целиком. Клиент с
+/// `Expect` ждёт ответа, а в `chunked` тело может быть беседой с программой:
+/// их начало не ждут.
+async fn receive_start<E: Env, R: Read>(
+    env: &E,
+    rd: &mut R,
+    buf: &mut Vec<u8>,
+    head_end: usize,
+    request: &Request,
+) -> Result<bool, Stop> {
+    let len = match request.body {
+        Body::None => return Ok(true),
+        Body::UntilClose => return Ok(false),
+        Body::Chunked => {
+            let end = Chunked::request().feed(&buf[head_end..]);
+            // Испорченное тело клиента уже не ждёт: отказ — при пересылке.
+            return Ok(!matches!(end, Ok(None)));
+        }
+        Body::Length(n) => usize::try_from(n).unwrap_or(usize::MAX),
+    };
+    let cfg = *env.config();
+    let start = env.now_us();
+    let want = len.min(BODY_CHUNK);
+    loop {
+        let got = buf.len() - head_end;
+        if got >= want || request.expect_continue {
+            return Ok(got >= len);
+        }
+        // Память — по принятому: обещанная длина ничего не стоит клиенту.
+        let more = (want - got).min(got.max(2048));
+        let until = deadline(env, cfg.write_progress_timeout_ms);
+        let n = fill_up_to(env, rd, buf, until, more).await?;
+        if n == 0 {
+            return Err(Stop::Close);
+        }
+        let elapsed = env.now_us() - start;
+        if elapsed > cfg.send_rate_window_ms * 1000
+            && ((got + n) as u64) < cfg.min_body_rate * elapsed / 1_000_000
+        {
+            env.count(Metric::ConnSlow);
+            return Err(Stop::Error(408, "Request Timeout", None));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1666,7 +1752,8 @@ async fn stream_request<E: Env, R: Read, W: Write>(
         Body::None | Body::UntilClose => {}
         Body::Length(mut left) => loop {
             let take = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-            write_up(env, up, &buf[..take], site.timeout_ms, body_failed).await?;
+            let sent = write_up(env, up, &buf[..take], site.timeout_ms, body_failed).await;
+            sent.map_err(|e| e.midway(take as u64 != left))?;
             buf.drain(..take);
             left -= take as u64;
             if left == 0 {
@@ -1699,7 +1786,8 @@ async fn stream_request<E: Env, R: Read, W: Write>(
                     env.count(Metric::BodyTooLarge);
                     return Err(Stop::Error(413, "Content Too Large", None).into());
                 }
-                write_up(env, up, &buf[..take], site.timeout_ms, body_failed).await?;
+                let sent = write_up(env, up, &buf[..take], site.timeout_ms, body_failed).await;
+                sent.map_err(|e| e.midway(end.is_none()))?;
                 buf.drain(..take);
                 if end.is_some() {
                     break;
@@ -1758,13 +1846,17 @@ async fn exchange<E: Env, R: Read, W: Write>(
         )
         .await
     };
+    if let Some(flight) = flow.flight.as_mut().filter(|_| flow.upload) {
+        flight.received();
+    }
     // Программа не взяла запрос целиком. Ответ, который она уже прислала,
     // получает клиент; нет его — прежняя ошибка. На соединении из свободных,
     // откуда она не взяла ни байта, ответ — не на этот запрос (например,
     // `408` по простою): запрос повторяется.
+    *flow.cut = matches!(sent, Err(Unsent::Cut(_)));
     let refused = match sent {
         Ok(()) => None,
-        Err(Unsent::Refused(stop)) if !(flow.reused && up.untouched()) => Some(stop),
+        Err(Unsent::Refused(stop) | Unsent::Cut(stop)) if !(flow.reused && up.untouched()) => Some(stop),
         Err(unsent) => return Err(unsent.into()),
     };
     let bad = || refused.unwrap_or_else(bad);

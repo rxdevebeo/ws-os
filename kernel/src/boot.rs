@@ -11,7 +11,9 @@
 //!   [`HEALTHY_MS`] манифест разобран, задания `before` прошли, все
 //!   экземпляры программ с портом и терминатор TLS (если у него есть
 //!   сертификат) слушают, и ни одна программа не падала последние
-//!   [`QUIET_MS`]. Тогда счётчик снова 0, пробный выпуск — действующий.
+//!   [`QUIET_MS`]. Срок считается с конца последнего задания `before`:
+//!   долгая миграция — не нездоровье. Тогда счётчик снова 0, пробный выпуск —
+//!   действующий.
 //!   Пробный выпуск, нездоровый к этому сроку, отменяется, машина
 //!   перезагружается в прежний (или, если это не его вина, ждёт владельца:
 //!   [`owner_decides`]); нездоровая загрузка без пробы перепроверяется
@@ -653,11 +655,19 @@ pub async fn confirm_later() {
     let current = || CONFIRM_EPOCH.load(Ordering::Acquire) == epoch;
     // Проба подменённого выпуска: доля ошибок смотрится всё время пробы —
     // при всплеске 5xx назад к прежнему поколению сразу, не через 5 минут.
-    let until = crate::time::uptime_us() + HEALTHY_MS * 1000;
+    let mut until = crate::time::uptime_us() + HEALTHY_MS * 1000;
+    // Пока идёт задание `before`, программа не слушает, и судить о выпуске
+    // рано: срок — с конца последнего, иначе долгую миграцию обрывала бы
+    // отмена пробы. Повторы упавшего задания продлевают его не дальше суммы
+    // `timeout_s`.
+    let last = until + crate::apps::jobs_most_ms() * 1000;
     while crate::time::uptime_us() < until {
         crate::timer::sleep_ms(ERRORS_POLL_MS.min(HEALTHY_MS)).await;
         if !current() {
             return;
+        }
+        if !crate::apps::running_jobs().is_empty() {
+            until = last.min(crate::time::uptime_us() + HEALTHY_MS * 1000);
         }
         if let Some(why) = crate::swap::errors_bad()
             && crate::release::trial_running()

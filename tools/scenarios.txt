@@ -87,6 +87,8 @@ release-key   full   partial  O7         tools/test-release-key.sh
 reimage       full   data     -          tools/test-reimage.sh
 kernel-rel    full   partial  -          tools/test-kernel-release.sh
 ssh-port      full   partial  -          tools/test-ssh-port.sh
+slow-uploads  full   partial  -          tools/test-slow-uploads.sh
+trial-jobs    full   partial  -          tools/test-trial-jobs.sh
 configs       full   partial  -          tools/test-configs.sh
 env           full   partial  -          tools/test-env.sh
 npm           full   -        -          tools/test-npm.sh

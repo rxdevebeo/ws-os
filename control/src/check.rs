@@ -7,6 +7,8 @@
 //! Инварианты:
 //! - новый запрос идёт к приложению только при свободном месте и пустой
 //!   очереди; в работе не больше предела на момент допуска;
+//! - загрузок (тело ещё идёт от клиента) в счёт предела — не больше половины,
+//!   от адреса — не больше четверти; обычные запросы их очереди не ждут;
 //! - очередь не длиннее `queue_len`, запрос в ней не дольше `queue_wait_us`;
 //! - контур работает без простоя: после `pump` свободное место и пустая
 //!   очередь не бывают одновременно с ждущими;
@@ -53,6 +55,7 @@ pub fn run(data: &[u8]) {
         },
         queue_len: usize::from(c % 5),
         queue_wait_us: 1000 + u64::from(c / 5) * 100,
+        upload_wait_us: 3000 + u64::from(c / 5) * 100,
         min_share: u32::from(a / 4 % 3),
         share_queue: a / 12 % 2 == 0,
         breaker: BreakerConfig {
@@ -62,7 +65,7 @@ pub fn run(data: &[u8]) {
         },
     };
     let mut ctl: Controller<u8> = Controller::new(cfg);
-    let mut model: Vec<(Ticket, u8, Where)> = Vec::new();
+    let mut model: Vec<Entry> = Vec::new();
     let mut now: u64 = 0;
     let mut consecutive_failures = 0u32;
     // Адреса ошибок серии: автомат открывается только от двух разных (С9).
@@ -81,10 +84,11 @@ pub fn run(data: &[u8]) {
             .map(|m| m.0)
             .collect();
         let mut finished: Option<Ticket> = None;
-        match op % 5 {
+        match op % 6 {
             // Новый запрос.
             0 | 1 => {
                 let addr = arg % 4;
+                let upload = arg / 4 % 3 == 0;
                 let pressure = ctl.under_pressure();
                 // Доля — независимо от контроллера, по учёту билетов.
                 let held = model.iter().filter(|m| m.1 == addr).count() as u32;
@@ -105,9 +109,9 @@ pub fn run(data: &[u8]) {
                 // Вытеснение из полной очереди — независимо: самый нагруженный
                 // адрес в очереди (при равенстве — с самым новым билетом), если
                 // у него больше чем на один запрос больше, чем у `addr`.
-                let queued_now: Vec<&(Ticket, u8, Where)> = model
+                let queued_now: Vec<&Entry> = model
                     .iter()
-                    .filter(|m| matches!(m.2, Where::Queued(_)))
+                    .filter(|m| matches!(m.2, Where::Queued(_)) && m.3 == upload)
                     .collect();
                 let full = cfg.queue_len > 0 && queued_now.len() >= cfg.queue_len;
                 let load = |a: u8| model.iter().filter(|m| m.1 == a).count() as u32;
@@ -121,11 +125,14 @@ pub fn run(data: &[u8]) {
                 } else {
                     None
                 };
-                let running_before = model.iter().filter(|m| m.2 == Where::Running).count();
-                let limit = ctl.limit() as usize;
+                let queue_full = queued_now.len() >= cfg.queue_len;
+                let free = room(&model, ctl.limit(), addr, upload);
                 let breaker_open =
                     matches!(ctl.breaker(), BreakerState::Open { until, .. } if now < until);
-                let result = ctl.admit(addr, now);
+                let result = match upload {
+                    true => ctl.admit_upload(addr, now),
+                    false => ctl.admit(addr, now),
+                };
                 // Под нагрузкой адрес, занявший долю, обязан получить отказ.
                 if pressure && others && held >= share && !breaker_open {
                     assert!(
@@ -142,16 +149,14 @@ pub fn run(data: &[u8]) {
                 match result {
                     Admit::Go(t) => {
                         assert!(!breaker_open, "admitted while breaker open");
+                        assert!(free, "Go over limit, upload {upload}");
                         assert!(
-                            running_before < limit,
-                            "Go over limit {running_before}/{limit}"
-                        );
-                        assert!(
-                            !model.iter().any(|m| matches!(m.2, Where::Queued(_)))
-                                || queue_expired(&model, now, cfg.queue_wait_us),
+                            upload
+                                || !model.iter().any(|m| matches!(m.2, Where::Queued(_)) && !m.3)
+                                || queue_expired(&model, now, &cfg),
                             "Go while others queued"
                         );
-                        model.push((t, addr, Where::Running));
+                        model.push((t, addr, Where::Running, upload));
                     }
                     Admit::Queued(t) => {
                         assert!(!breaker_open);
@@ -166,7 +171,7 @@ pub fn run(data: &[u8]) {
                                 "displaced {v:?} still known"
                             );
                         }
-                        model.push((t, addr, Where::Queued(now)));
+                        model.push((t, addr, Where::Queued(now), upload));
                     }
                     Admit::Reject {
                         reason,
@@ -184,7 +189,7 @@ pub fn run(data: &[u8]) {
                             }
                             Reason::QueueFull => {
                                 assert!(
-                                    ctl.queued() >= cfg.queue_len,
+                                    queue_full,
                                     "queue not full: {}",
                                     ctl.queued()
                                 );
@@ -205,7 +210,7 @@ pub fn run(data: &[u8]) {
                     continue;
                 }
                 let i = usize::from(arg) % model.len();
-                let (t, who, w) = model.remove(i);
+                let (t, who, w, _) = model.remove(i);
                 finished = Some(t);
                 let outcome = match arg % 3 {
                     0 => Outcome::Ok {
@@ -273,6 +278,17 @@ pub fn run(data: &[u8]) {
                 now += u64::from(arg) * 20;
                 ctl.set_cpu_idle(arg % 101);
             }
+            // Тело пришло: запрос в работе становится обычным.
+            4 => {
+                if model.is_empty() {
+                    continue;
+                }
+                let i = usize::from(arg) % model.len();
+                ctl.received(model[i].0, now);
+                if model[i].2 == Where::Running {
+                    model[i].3 = false;
+                }
+            }
             // Опрос билета.
             _ => {
                 if model.is_empty() {
@@ -281,7 +297,7 @@ pub fn run(data: &[u8]) {
                 let i = usize::from(arg) % model.len();
                 let t = model[i].0;
                 let w = ctl.poll(t, now);
-                sync(&mut ctl, &mut model, now, cfg.queue_wait_us);
+                sync(&mut ctl, &mut model, now, &cfg);
                 let after = model.iter().find(|m| m.0 == t).map(|m| m.2);
                 match (w, after) {
                     (Wait::Go, Some(Where::Running))
@@ -292,7 +308,7 @@ pub fn run(data: &[u8]) {
                 continue;
             }
         }
-        sync(&mut ctl, &mut model, now, cfg.queue_wait_us);
+        sync(&mut ctl, &mut model, now, &cfg);
         if !matches!(ctl.breaker(), BreakerState::Closed { .. }) {
             assert_eq!(ctl.queued(), 0, "queue while {:?}", ctl.breaker());
         }
@@ -308,9 +324,22 @@ pub fn run(data: &[u8]) {
     }
 }
 
+type Entry = (Ticket, u8, Where, bool);
+
+/// Есть ли место запросу адреса — по учёту билетов (`true` — загрузка).
+fn room(model: &[Entry], limit: u32, addr: u8, upload: bool) -> bool {
+    let running = || model.iter().filter(|m| m.2 == Where::Running);
+    let uploads = running().filter(|m| m.3).count() as u32;
+    let own = running().filter(|m| m.3 && m.1 == addr).count() as u32;
+    let all = (limit / 2).max(1);
+    let taken = running().count() as u32 - uploads + uploads.min(all);
+    taken < limit && (!upload || (uploads < all && own < (all / 2).max(1)))
+}
+
 /// Есть ли в очереди только просроченные (их снимает `pump` до допуска).
-fn queue_expired(model: &[(Ticket, u8, Where)], now: u64, wait: u64) -> bool {
-    model.iter().all(|m| match m.2 {
+fn queue_expired(model: &[Entry], now: u64, cfg: &Config) -> bool {
+    let wait = cfg.queue_wait_us;
+    model.iter().filter(|m| !m.3).all(|m| match m.2 {
         Where::Queued(since) => now.saturating_sub(since) > wait,
         Where::Running => true,
     })
@@ -319,7 +348,7 @@ fn queue_expired(model: &[(Ticket, u8, Where)], now: u64, wait: u64) -> bool {
 /// Сверяет учёт с контроллером после `pump`: просроченные сняты, ждущие
 /// продвинуты на свободные места, адрес продвинутого — с наименьшим числом
 /// запросов в работе.
-fn sync(ctl: &mut Controller<u8>, model: &mut Vec<(Ticket, u8, Where)>, now: u64, wait: u64) {
+fn sync(ctl: &mut Controller<u8>, model: &mut Vec<Entry>, now: u64, cfg: &Config) {
     let limit = ctl.limit();
     let cfg_limit = ctl.gradient().config();
     assert!(
@@ -328,18 +357,19 @@ fn sync(ctl: &mut Controller<u8>, model: &mut Vec<(Ticket, u8, Where)>, now: u64
     );
     // Просроченные — вон.
     model.retain(|m| match m.2 {
-        Where::Queued(since) => now.saturating_sub(since) <= wait,
+        Where::Queued(since) if m.3 => now.saturating_sub(since) <= cfg.upload_wait_us,
+        Where::Queued(since) => now.saturating_sub(since) <= cfg.queue_wait_us,
         Where::Running => true,
     });
     ctl.pump(now);
     // Продвижение: пока есть место, из очереди уходит адрес с наименьшим
     // числом запросов в работе (при равенстве — давний).
     loop {
-        let running = model.iter().filter(|m| m.2 == Where::Running).count();
         let queued: Vec<usize> = (0..model.len())
             .filter(|&i| matches!(model[i].2, Where::Queued(_)))
+            .filter(|&i| room(model, limit, model[i].1, model[i].3))
             .collect();
-        if running >= limit as usize || queued.is_empty() {
+        if queued.is_empty() {
             break;
         }
         let load = |a: u8| {
@@ -390,7 +420,9 @@ fn sync(ctl: &mut Controller<u8>, model: &mut Vec<(Ticket, u8, Where)>, now: u64
     assert_eq!(ctl.inflight(), running.len(), "inflight");
     assert_eq!(ctl.queued(), queued.len(), "queued");
     assert!(
-        ctl.queued() == 0 || ctl.inflight() >= limit as usize,
+        !model
+            .iter()
+            .any(|m| matches!(m.2, Where::Queued(_)) && room(model, limit, m.1, m.3)),
         "idle capacity with a queue"
     );
 }

@@ -224,6 +224,10 @@ struct World {
     cache_wait_us_override: Option<u64>,
     #[cfg(test)]
     metrics: RefCell<Vec<Metric>>,
+    /// Допуски (`true` — тело ещё шло) и сколько тел пришло после них.
+    uploads: RefCell<(Vec<bool>, u32)>,
+    /// Что входная точка сказала об экземпляре: ответил ли он.
+    suspects: RefCell<Vec<bool>>,
     // Окружение.
     domains: bool,
     cache: bool,
@@ -933,6 +937,10 @@ impl Flight for SimFlight<'_> {
     fn set_outcome(&mut self, outcome: Outcome) {
         self.1 = outcome;
     }
+
+    fn received(&mut self) {
+        self.0.uploads.borrow_mut().1 += 1;
+    }
 }
 
 impl Drop for SimFlight<'_> {
@@ -1472,8 +1480,14 @@ impl<'w> Env for Sim<'w> {
         true
     }
 
-    async fn acquire(&self, _target: u16, _client: IpAddr) -> Result<SimFlight<'w>, Stop> {
+    async fn acquire(
+        &self,
+        _target: u16,
+        _client: IpAddr,
+        upload: bool,
+    ) -> Result<SimFlight<'w>, Stop> {
         let w = self.0;
+        w.uploads.borrow_mut().0.push(upload);
         #[cfg(test)]
         if let Some(secs) = w.acquire_fail_override {
             w.fault();
@@ -1653,6 +1667,7 @@ impl<'w> Env for Sim<'w> {
 
     fn suspect(&self, _port: u16, ok: bool) {
         let w = self.0;
+        w.suspects.borrow_mut().push(ok);
         // Экземпляр отмечен сбойным, а соединение ждало заголовок до
         // жёсткого срока: это `504` по сроку, а не сбой.
         let now = w.now.get();
@@ -1845,6 +1860,8 @@ fn world(data: &[u8]) -> World {
         cache_wait_us_override: None,
         #[cfg(test)]
         metrics: RefCell::new(Vec::new()),
+        uploads: RefCell::default(),
+        suspects: RefCell::default(),
         domains,
         cache,
         pressure,
@@ -2347,6 +2364,46 @@ fn admission_heap_and_slow_body_errors() {
         client_bytes(&model),
         error_response(408, "Request Timeout", None)
     );
+}
+
+/// Место у программы запрос с коротким телом занимает, когда тело уже здесь, а
+/// длинное — как загрузка, пока не придёт целиком.
+#[test]
+fn place_is_taken_when_there_is_work() {
+    let served = |head: String, chunks: Vec<(u64, Vec<u8>)>| {
+        let mut chunks = VecDeque::from(chunks);
+        chunks.push_front((0, head.clone().into_bytes()));
+        let (model, _) = driven(head.as_bytes(), peer_conn(false), |m| {
+            m.chunks = RefCell::new(chunks);
+            m.cfg.max_body = None;
+            m.test_response =
+                RefCell::new(Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()));
+        });
+        let seen = model.uploads.borrow().clone();
+        (seen, model.phases.borrow().clone())
+    };
+    let post = |extra: &str| format!("POST /up HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{extra}\r\n");
+    let length = |n: usize| post(&format!("Content-Length: {n}\r\n"));
+    let part = |at: u64, n: usize| (at, vec![b'a'; n]);
+
+    let ((asked, received), _) = served(post("Content-Length: 0\r\n"), vec![]);
+    assert_eq!((asked, received), (vec![false], 0));
+    let ((asked, _), _) = served(length(4), vec![part(1_000_000, 2), part(2_000_000, 2)]);
+    assert_eq!(asked, [false], "a short body is awaited before the place");
+    let n = crate::BODY_CHUNK;
+    let ((asked, received), phases) =
+        served(length(n * 2), vec![part(1_000_000, n), part(2_000_000, n)]);
+    assert_eq!((asked, received), (vec![true], 1), "{phases:?}");
+    let chunked = post("Transfer-Encoding: chunked\r\n");
+    let whole = vec![(0, b"2\r\nab\r\n0\r\n\r\n".to_vec())];
+    let ((asked, _), _) = served(chunked.clone(), whole);
+    assert!(asked.len() == 1);
+    let halves = vec![(1_000_000, b"2\r\nab\r\n".to_vec()), (2_000_000, b"0\r\n\r\n".to_vec())];
+    let ((asked, received), _) = served(chunked, halves);
+    assert_eq!((asked, received), (vec![true], 1));
+    let ((asked, received), _) =
+        served(post("Expect: 100-continue\r\nContent-Length: 3\r\n"), vec![part(1_000_000, 3)]);
+    assert_eq!((asked, received), (vec![true], 1));
 }
 
 #[test]
@@ -2992,7 +3049,12 @@ fn fragmented_proxy_headers_and_terminator_guards() {
 fn an_early_answer_reaches_the_client() {
     const REFUSAL: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\n\r\nbig";
     let rest = b"GET /inside HTTP/1.1\r\nHost: x\r\n\r\n";
-    let length = format!("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\nabc", 3 + 2 * rest.len());
+    // Начало тела ждут до программы: ответ посреди тела бывает у длинного.
+    let start = "a".repeat(crate::BODY_CHUNK);
+    let length = format!(
+        "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{start}",
+        start.len() + 2 * rest.len()
+    );
     let chunked = "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n";
     let sent = |head: &str, answer: &[u8], closes: bool| {
         let part = if head.contains("chunked") {
@@ -3008,6 +3070,7 @@ fn an_early_answer_reaches_the_client() {
         driven(b"", peer_conn(false), |m| {
             m.chunks = RefCell::new(chunks);
             m.early_answer = RefCell::new(Some((head.len(), answer.to_vec(), closes)));
+            m.cfg.max_body = None;
         })
     };
     for head in [length.as_str(), chunked] {
@@ -3028,6 +3091,9 @@ fn an_early_answer_reaches_the_client() {
             for answer in [&b""[..], b"HTTP/1.1 413 Con"] {
                 let (model, status) = sent(head, answer, closes);
                 assert_eq!(status, Some(if closes { 502 } else { 504 }));
+                // Закрыла посреди чужого тела — не сбой экземпляра, не читает — сбой.
+                let blamed = if closes { vec![] } else { vec![false] };
+                assert_eq!(*model.suspects.borrow(), blamed, "{head:.60}");
                 assert_eq!(metric_count(&model, Metric::UpstreamErrors), 1);
             }
         }

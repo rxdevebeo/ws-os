@@ -3901,6 +3901,34 @@ fn deploy_follows_ssh_to_its_new_port() {
     assert!(last.ends_with(" -- fixture release confirm"), "{last}");
 }
 
+/// The clock of --check starts when the migration ends: the application may
+/// stay silent longer than 120 s before that.
+#[cfg(unix)]
+#[test]
+#[ignore = "takes more than two minutes"]
+fn deploy_check_waits_for_the_before_jobs() {
+    let scratch = moving_server("hostname 192.0.2.1\nport 22\n", "2200");
+    let dir = &scratch.0;
+    fs::write(
+        dir.join("wsos.toml"),
+        "ssh_port = 2200\n[program.app]\ncommand = [\"/app/a\"]\nprofile = \"bun\"\n\n[job.migrate]\ncommand = [\"/app/a\"]\nprofile = \"bun\"\nbefore = \"app\"\n",
+    )
+    .unwrap();
+    let ssh = fs::read_to_string(dir.join("bin/ssh")).unwrap();
+    let state = r#"echo '{"schema":1,"running":"b","trial":true}'"#;
+    assert!(ssh.contains(state));
+    write_exec(
+        &dir.join("bin/ssh"),
+        &ssh.replace(state, r#"echo '{"schema":1,"running":"b","trial":true,"before_jobs":["migrate"]}'"#),
+    );
+    write_exec(
+        &dir.join("bin/curl"),
+        "#!/bin/sh\ncd \"$WSOS_TEST_DIR\"; [ -e begun ] || date +%s > begun\n[ $(($(date +%s) - $(cat begun))) -ge 130 ]\n",
+    );
+    let (code, out, err) = deploy_moving(dir, &["--check", "http://fixture.invalid/"], &[]);
+    assert_eq!((code, out.as_str()), (Some(0), "staged\nconfirmed\n"), "{err}");
+}
+
 #[cfg(unix)]
 #[test]
 fn deploy_tells_when_the_new_ssh_port_is_closed() {

@@ -290,9 +290,10 @@
       "next_boot": {"$ref": "#/$defs/slot"},
       "kernel": {"type": ["string", "null"]},
       "base": {"type": ["string", "null"]},
-      "slots": {"$ref": "#/$defs/slots"}
+      "slots": {"$ref": "#/$defs/slots"},
+      "before_jobs": {"type": "array", "items": {"type": "string"}}
     },
-    "required": ["schema", "enabled", "running", "trial", "next_boot", "kernel", "base", "slots"]
+    "required": ["schema", "enabled", "running", "trial", "next_boot", "kernel", "base", "slots", "before_jobs"]
   },
   "ps": {
     "type": "object",

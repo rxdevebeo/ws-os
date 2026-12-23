@@ -36,7 +36,9 @@ tools/wsos deploy HOST --manifest wsos.toml --app . --live --check https://examp
 
 New instances start next to the old ones, requests move over to them, and the
 old ones finish their work. If they did not start, or `--check` got no 2xx in
-120 s, the previous version stays. Without `--live` the same is done through a
+120 s, the previous version stays. The 120 s, like the 5 minutes before a release
+confirms itself, start when the `before` jobs end, so a long migration is not cut
+off; its own limit is `timeout_s` of the job. Without `--live` the same is done through a
 reboot; it is needed when the volume, the network or the TLS terminator changes.
 
 | What | Command |

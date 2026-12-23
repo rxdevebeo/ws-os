@@ -371,7 +371,8 @@ pub const GATEWAY_UPSTREAM_IDLE_MS: u64 = 4_000;
 
 /// Реактивный контур входной точки (крейт `control`, этап 4): предел
 /// одновременных запросов к программе — адаптивный от 4 до числа
-/// обработчиков; очередь сверх него — на 2 с; доля адреса под нагрузкой —
+/// обработчиков; очередь сверх него — на 2 с (загрузкам, которым не хватило
+/// половины предела или четверти с адреса, — на 30 с); доля адреса под нагрузкой —
 /// не меньше 2; автомат отключения — после 5 ошибок подряд, пауза от 1 до
 /// 30 с.
 ///
@@ -391,6 +392,7 @@ pub fn control() -> wsos_control::Config {
             },
             queue_len: n as usize,
             queue_wait_us: GATEWAY_RESPONSE_TIMEOUT_MS * 1000,
+            upload_wait_us: GATEWAY_RESPONSE_TIMEOUT_MS * 1000,
             min_share: u32::MAX,
             share_queue: false,
             breaker: wsos_control::BreakerConfig {
@@ -413,6 +415,7 @@ pub fn control() -> wsos_control::Config {
         },
         queue_len: gateway_conns(),
         queue_wait_us: 2_000_000,
+        upload_wait_us: 30_000_000,
         min_share: 2,
         share_queue: SHARE_QUEUE,
         breaker: wsos_control::BreakerConfig::DEFAULT,
