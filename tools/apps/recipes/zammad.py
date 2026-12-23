@@ -22,6 +22,10 @@ DATABASE = 'production:\n  adapter: postgresql\n  encoding: utf8\n  pool: 40\n  
 
 
 class Recipe(RbApp):
+    # Запрос, у которого при выходе Puma ошибка базы случилась в ensure, приказ
+    # завершиться теряет, и Ruby ждёт его вечно (на Linux тоже) — отсюда health.
+    # Без Redis программы Zammad выходят (abort_on_exception) и ждут перезапуска.
+    usual = r"zammad-.(-worker|-ws)?(\[\d+\])?:? (exited with code 1\b|is in a crash loop)|health /favicon.ico failed|boot not confirmed|trial release not confirmed automatically|write to /app/zammad/_boot\b.* refused"
     versions = ("7.3.0", "7.3.1")
     services = ("pg", "valkey", "elastic")
     variants = ("p",)
@@ -43,7 +47,7 @@ class Recipe(RbApp):
         t = self.target
         env = {"SECRET_KEY_BASE": self.pw * 2, "DATABASE_URL": f"postgres://{self.name}:{self.pw}@{t.host}:5432/{self.name}?pool=40", "REDIS_URL": f"redis://:{self.pw}@{t.host}:{t.port('valkey')}/{self.db}", "ES_URL": f"http://{t.host}:9201", "ES_INDEX": f"zammad{self.db}",
                "ADMIN_PASSWORD": "Aa1!" + self.pw[:30], "API_KEY": self.pw[:40], "WS_PORT": str(self.port + 2), "ZAMMAD_DISABLE_YJIT": "true", "ZAMMAD_DOCKER": "true", "MAX_THREADS": "10", "ZAMMAD_WEB_CONCURRENCY": "0"}
-        return {"ready": self.run("ready.rb", env=env, job=True), "": self.run(self.bin("puma"), "-C", "config/puma.rb", "-b", "tcp://127.0.0.1:{PORT}", env=env),
+        return {"ready": self.run("ready.rb", env=env, job=True), "": self.run(self.bin("puma"), "-C", "config/puma.rb", "-b", "tcp://127.0.0.1:{PORT}", env=env, health="/favicon.ico"),
                 "worker": self.run("script/background-worker.rb", "start", env=env),
                 "ws": self.run("script/websocket-server.rb", "-b", "127.0.0.1", "-p", str(self.port + 2), "start", env=env, port=self.port + 2, memory_mib=768)}
 

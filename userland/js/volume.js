@@ -10,6 +10,9 @@
 //   GET /check         PRAGMA integrity_check
 //   GET /bench?n=N     N транзакций по строке: мс на транзакцию
 //   GET /many?from=A&to=B  файлы many/A..B по 100 байт и fsync
+//   GET /tree?n=N      каталог tree из N файлов: зафиксировать, перенести в moved,
+//                      поменять в нём имена и снова зафиксировать; мс на перенос
+//   GET /moved?n=N     всё ли на месте после /tree: ok или что не так
 //   GET /fsync?n=N     N раз переписать страницу файла и fsync: мс, медиана и 99-й
 //                      процентиль
 //   GET /churn?mb=N     переписывать /data/churn без конца и без fsync, проход за
@@ -149,6 +152,42 @@ Bun.serve({
           const t = performance.now();
           for (let i = 0; i < n; i++) insert(base + i);
           return new Response(`${((performance.now() - t) / n).toFixed(2)}\n`);
+        }
+        case "/tree": {
+          const sync = () => {
+            const fd = fs.openSync(`${DIR}/tree.sync`, "w");
+            fs.fsyncSync(fd);
+            fs.closeSync(fd);
+          };
+          for (let i = 0; i < Number(q("n")); i++) {
+            const dir = `${DIR}/tree/d${i % 20}/in`;
+            if (i < 20) fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(`${dir}/f${i}`, `file ${i}`);
+          }
+          sync();
+          const start = performance.now();
+          fs.renameSync(`${DIR}/tree`, `${DIR}/moved`);
+          const ms = performance.now() - start;
+          // Имена, которые менялись до и после переноса, — в той же фиксации.
+          fs.unlinkSync(`${DIR}/moved/d0/in/f0`);
+          fs.renameSync(`${DIR}/moved/d1/in`, `${DIR}/moved/d1/out`);
+          fs.writeFileSync(`${DIR}/moved/new`, "new");
+          fs.mkdirSync(`${DIR}/tree`);
+          fs.writeFileSync(`${DIR}/tree/second`, "second");
+          sync();
+          return new Response(`${ms.toFixed(2)}\n`);
+        }
+        case "/moved": {
+          const n = Number(q("n"));
+          const names = fs.readdirSync(`${DIR}/moved`, { recursive: true });
+          // 20 каталогов, в каждом ещё один, файлы без одного удалённого и new.
+          if (names.length !== 40 + n) return new Response(`${names.length} names\n`);
+          for (let i = 1; i < n; i++) {
+            const file = `${DIR}/moved/d${i % 20}/${i % 20 === 1 ? "out" : "in"}/f${i}`;
+            if (fs.readFileSync(file, "utf8") !== `file ${i}`) return new Response(`content of ${file}\n`);
+          }
+          if (fs.readdirSync(`${DIR}/tree`).join() !== "second") return new Response("tree is not the new one\n");
+          return new Response("ok\n");
         }
         case "/many": {
           fs.mkdirSync(`${DIR}/many`, { recursive: true });

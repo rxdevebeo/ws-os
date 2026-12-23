@@ -861,14 +861,18 @@ fn swap(new: &Nodes, area: Option<&str>) -> Result<Nodes, i64> {
             Some(a) => p.strip_prefix(&prefix).is_some_and(|p| within(p, a)),
             None => p.starts_with(&prefix),
         };
-        need += t.iter().filter(|(p, _)| ours(p)).map(|(p, _)| cost(p)).sum::<u64>();
+        need += t
+            .inside(MOUNT)
+            .filter(|(p, _)| ours(p))
+            .map(|(p, _)| cost(&p))
+            .sum::<u64>();
         if !crate::memory::heap_allows(need) {
             return Err(-ENOMEM);
         }
         let old: Nodes = t
-            .iter()
+            .inside(MOUNT)
             .filter(|(p, _)| ours(p))
-            .map(|(p, n)| (String::from(p), n.mode, n.kind.clone()))
+            .map(|(p, n)| (p, n.mode, n.kind.clone()))
             .collect();
         // Как при загрузке тома: его имена — сверх запаса, оставленного программам.
         t.grow_node_limit(new.len().saturating_sub(old.len()));

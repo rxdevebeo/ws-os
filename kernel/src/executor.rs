@@ -18,7 +18,7 @@ use alloc::task::Wake;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use x86_64::instructions::interrupts;
 
@@ -124,7 +124,30 @@ const READY_KEEP: usize = 1024;
 /// `clone`): исполнитель забирает их в начале каждой итерации.
 static SPAWNED: IrqMutex<Vec<Spawned>> = IrqMutex::new("spawn queue", Vec::new());
 
-struct Spawned(Pin<Box<dyn Future<Output = ()>>>, Option<Arc<CpuBudget>>);
+/// Сколько раз CPU 0 оставался без дела: засыпал или ждал, опрашивая сеть.
+static WAITS: AtomicU64 = AtomicU64::new(0);
+
+struct Spawned {
+    future: Pin<Box<dyn Future<Output = ()>>>,
+    program: Option<Arc<CpuBudget>>,
+    /// [`WAITS`] при запуске; `None` — запустило другое ядро: оно могло успеть
+    /// между последней проверкой и `hlt`, и разбудит прерыванием.
+    waits: Option<u64>,
+}
+
+impl Spawned {
+    fn new(future: Pin<Box<dyn Future<Output = ()>>>, program: Option<Arc<CpuBudget>>) -> Self {
+        let waits = (!crate::smp::on_ap()).then(|| WAITS.load(Ordering::Relaxed));
+        Self { future, program, waits }
+    }
+}
+
+/// Есть что опросить: разбуженная задача или новая. Без проверки новых CPU 0
+/// засыпал, и обработчик принятого соединения начинал работу только с
+/// тиком таймера.
+fn has_tasks() -> bool {
+    !READY.lock().is_empty() || !SPAWNED.lock().is_empty()
+}
 
 // SAFETY: футуры ядра не Send, но с CPU 0 не уходят: [`spawn`] проверяет, что
 // вызвана на нём, а забирает, опрашивает и удаляет задачи только исполнитель,
@@ -145,12 +168,12 @@ pub fn spawn_for(program: Arc<CpuBudget>, future: impl Future<Output = ()> + 'st
 
 fn spawn_boxed(future: Pin<Box<dyn Future<Output = ()>>>, program: Option<Arc<CpuBudget>>) {
     assert!(!crate::smp::on_ap(), "executor::spawn is CPU 0 only");
-    SPAWNED.lock().push(Spawned(future, program));
+    SPAWNED.lock().push(Spawned::new(future, program));
 }
 
 /// Как [`spawn`], с любого ядра: такую задачу можно передать другому.
 pub fn spawn_from_any(future: impl Future<Output = ()> + Send + 'static) {
-    SPAWNED.lock().push(Spawned(Box::pin(future), None));
+    SPAWNED.lock().push(Spawned::new(Box::pin(future), None));
     crate::smp::notify_bsp();
 }
 
@@ -270,7 +293,10 @@ impl Executor {
 
             let spawned = core::mem::take(&mut *SPAWNED.lock());
             for task in spawned {
-                self.spawn_boxed(task.0, task.1);
+                if task.waits.is_some_and(|w| w != WAITS.load(Ordering::Relaxed)) {
+                    metrics::TASKS_OVERSLEPT.inc();
+                }
+                self.spawn_boxed(task.future, task.program);
             }
             core::mem::swap(&mut self.ready, &mut *READY.lock());
             // Одно чтение часов на опрос (`rdtsc` — заметная доля CPU 0 под
@@ -381,7 +407,7 @@ impl Executor {
             // Проверка и hlt без окна: прерывание между проверкой и hlt
             // останется ожидающим и разбудит hlt сразу (sti действует со
             // следующей инструкции).
-            if READY.lock().is_empty() && crate::smp::reclaim() {
+            if !has_tasks() && crate::smp::reclaim() {
                 // Все другие ядра заняты, а CPU 0 — нет: поток из их очереди.
             } else if net::busy(end) || net::tx_unblocked() {
                 // Сеть активна: вместо `hlt` (из него будит только тик
@@ -390,8 +416,9 @@ impl Executor {
                 // опроса считается простоем.
                 let ticks = metrics::TIMER_TICKS.get();
                 let until = end + BUSY_POLL_US;
+                let mut waiting = false;
                 loop {
-                    if !READY.lock().is_empty()
+                    if has_tasks()
                         || net::has_pending()
                         || net::has_input()
                         || net::tx_unblocked()
@@ -406,6 +433,10 @@ impl Executor {
                     {
                         break;
                     }
+                    if !waiting {
+                        waiting = true;
+                        WAITS.fetch_add(1, Ordering::Relaxed);
+                    }
                     for _ in 0..32 {
                         core::hint::spin_loop();
                     }
@@ -413,12 +444,13 @@ impl Executor {
                 halted_us += time::uptime_us() - end;
             } else {
                 interrupts::disable();
-                if READY.lock().is_empty()
+                if !has_tasks()
                     && !net::has_pending()
                     && !net::has_input()
                     && !crate::nvme::interrupt_pending()
                     && crate::smp::bsp_may_halt()
                 {
+                    WAITS.fetch_add(1, Ordering::Relaxed);
                     interrupts::enable_and_hlt();
                     crate::smp::bsp_awake();
                     halted_us += time::uptime_us() - end;

@@ -1023,10 +1023,11 @@ pub fn limit_area(area: &str, mib: u32, files: u32, alone: bool) -> Arc<DataOwne
 
 /// Засчитывает файлы областям: после загрузки тома или архива.
 pub fn adopt_areas(generation: u32) {
-    let top = alloc::format!("{}/{AREAS}/", crate::volume::MOUNT);
+    let areas = alloc::format!("{}/{AREAS}", crate::volume::MOUNT);
+    let top = alloc::format!("{areas}/");
     let _ = with(generation, |t| {
         let mut last: Option<Arc<DataOwner>> = None;
-        for (path, node) in t.iter() {
+        for (path, node) in t.inside(&areas) {
             let (Some(rest), Kind::Mem(m)) = (path.strip_prefix(&top), &node.kind) else {
                 continue;
             };

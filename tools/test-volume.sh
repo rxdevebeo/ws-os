@@ -7,6 +7,7 @@
 #     посреди потока вставок; после загрузки — PRAGMA integrity_check и все
 #     подтверждённые до сброса строки на месте;
 #   - замена файла через rename после fsync: после сброса — новый файл целиком;
+#   - перенос каталога из 2000 файлов (TREE; без KVM — 400): после сброса — всё под новым именем;
 #   - скорость: мс на транзакцию с fsync.
 #   DATA_BUS=scsi — диск за контроллером virtio-scsi (как у Hetzner Cloud),
 #   ahci — диск SATA на порту 2 (FIRMWARE=bios: загрузочный образ на
@@ -24,6 +25,9 @@ source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/volume.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data
 export DATA_BUS=${DATA_BUS:-blk}
 app=http://127.0.0.1:$((HOST_PORT + 2))
+# Без KVM отладочное ядро не успевает создать 2000 файлов за срок ответа.
+tree=${TREE:-2000}
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || tree=${TREE:-400}
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
 wait_log() {
     for ((i = 0; i < $2; i++)); do
@@ -47,6 +51,10 @@ for k in $(seq 1 50); do
 done
 out=$(get "/file?name=config.json&data=v1") || fail "файл v1: $out"
 out=$(get "/file?name=config.json&data=v2") || fail "файл v2: $out"
+moved=$(get "/tree?n=$tree" 240) || fail "/tree: $moved"
+out=$(get "/moved?n=$tree") || fail "/moved: $out"
+[[ $out == ok ]] || fail "перенос каталога: $out"
+echo "ok   каталог из $tree файлов перенесён за $moved мс"
 ms=$(get "/bench?n=50")
 echo "ok   том размечен, WAL, 50 транзакций подтверждены; транзакция с fsync — $ms мс"
 
@@ -81,6 +89,8 @@ n=$(get "/count?from=1000&to=$acked")
 read -r total _ < <(get /count)
 out=$(get "/read?name=config.json") || fail "config.json: $out"
 [[ $out == v2 ]] || fail "config.json после сброса: $out"
+out=$(get "/moved?n=$tree" 120) || fail "/moved после сброса: $out"
+[[ $out == ok ]] || fail "перенос каталога после сброса: $out"
 out=$(get /volume)
 grep -q "^config.json.tmp$" <<<"$out" && fail "остался временный файл: $out"
 echo "ok   после сброса: integrity_check ok, все подтверждённые строки на месте (1..50, 1000..$acked; всего $total), config.json — v2"
