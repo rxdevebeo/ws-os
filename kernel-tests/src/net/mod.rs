@@ -73,8 +73,18 @@ pub mod tcp {
 
     pub fn state_changed(_handle: smoltcp::iface::SocketHandle) {}
 
+    /// Порты, которые слушают программы.
+    pub fn set_pools(ports: &[u16]) {
+        *POOLS.lock().unwrap() = ports.to_vec();
+    }
+
+    pub fn pool_exists(port: u16) -> bool {
+        POOLS.lock().unwrap().contains(&port)
+    }
+
     pub fn reset() {
         COOKIE_PORTS.lock().unwrap().clear();
+        POOLS.lock().unwrap().clear();
     }
 }
 
@@ -85,6 +95,11 @@ pub fn dns_servers() -> Vec<IpAddr> {
 
 pub fn set_dns_servers(servers: &[IpAddr]) {
     *DNS.lock().unwrap() = servers.to_vec();
+}
+
+/// Серверы времени из аренды DHCP.
+pub fn dhcp_ntp() -> Vec<IpAddr> {
+    Vec::new()
 }
 
 /// Свой адрес машины (`net::set_address`); `None` — машина без IPv4.
@@ -135,6 +150,7 @@ static OWN: Mutex<Vec<IpAddr>> = Mutex::new(Vec::new());
 static TRUSTED: Mutex<Vec<IpAddr>> = Mutex::new(Vec::new());
 static TRUSTED_PROXY: Mutex<Vec<IpAddr>> = Mutex::new(Vec::new());
 static COOKIE_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+static POOLS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static IPV6: AtomicBool = AtomicBool::new(true);
 static DNS: Mutex<Vec<IpAddr>> = Mutex::new(Vec::new());
 static ADDRESS: Mutex<Option<IpAddr>> = Mutex::new(None);

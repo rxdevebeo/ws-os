@@ -6,7 +6,8 @@
 //! - Белые списки (`allow` у программы, `ssh_allow`, `http_allow` манифеста)
 //!   неизменны: их задаёт манифест, программа их не меняет.
 //! - Решения — с TTL, без вечных банов, их не больше [`MAX_BANS`]. Жёсткое —
-//!   кадры TCP с адреса отбрасываются; мягкое — адрес получает десятую долю
+//!   кадры с адреса отбрасываются, кроме ответов на соединения, которые
+//!   открыла эта машина; мягкое — адрес получает десятую долю
 //!   своей частоты запросов у входной точки (`limits::admit_addr`): за NAT и
 //!   CGNAT сидят невиновные (как в этапе 4).
 //! - Сигналы, от которых решения принимаются сами: отказы строгого разбора
@@ -200,9 +201,9 @@ fn drop_ipv4(ip: &[u8]) -> bool {
     };
     let dport = u16::from_be_bytes([dport[0], dport[1]]);
     if udp {
-        drop_udp(src, dport)
+        drop_udp(src, port_at(ip, ihl), dport)
     } else {
-        drop_tcp(src, dport) || {
+        drop_tcp(src, dport, ip.get(ihl + 13)) || {
             count_syn(src, dport, ip.get(ihl + 13));
             false
         }
@@ -245,7 +246,7 @@ fn drop_ipv6(ip: &[u8]) -> Option<Reason> {
     match next {
         6 | 17 => {
             // Порты — в первых четырёх байтах и TCP, и UDP.
-            let &[_, _, hi, lo, ..] = payload else {
+            let &[from_hi, from_lo, hi, lo, ..] = payload else {
                 return Some(Reason::Unknown);
             };
             if src.is_unspecified() {
@@ -253,9 +254,9 @@ fn drop_ipv6(ip: &[u8]) -> Option<Reason> {
             }
             let dport = u16::from_be_bytes([hi, lo]);
             let drop = if next == 17 {
-                drop_udp(src.into(), dport)
+                drop_udp(src.into(), u16::from_be_bytes([from_hi, from_lo]), dport)
             } else {
-                drop_tcp(src.into(), dport) || {
+                drop_tcp(src.into(), dport, payload.get(13)) || {
                     count_syn(src.into(), dport, payload.get(13));
                     false
                 }
@@ -290,8 +291,29 @@ fn count_syn(src: IpAddr, dport: u16, flags: Option<&u8>) {
     }
 }
 
+/// Порт в двух байтах с места `at`; нет — 0.
+fn port_at(ip: &[u8], at: usize) -> u16 {
+    ip.get(at..at + 2)
+        .map_or(0, |p| u16::from_be_bytes([p[0], p[1]]))
+}
+
+/// Может ли сегмент быть ответом на соединение, которое открыла эта машина:
+/// не первый SYN и на порт, который ядро выдаёт исходящим
+/// (`user::socket::ephemeral_port` — не порт манифеста и не слушающий).
+/// Решение по адресу — про клиента: сервер базы, который заодно опрашивает
+/// сайт и получил жёсткое решение, иначе пропадал бы для всех программ.
+fn answers_our_tcp(dport: u16, flags: Option<&u8>) -> bool {
+    const SYN: u8 = 2;
+    const RST: u8 = 4;
+    const ACK: u8 = 16;
+    dport >= crate::user::socket::EPHEMERAL_START
+        && flags.is_some_and(|f| f & (SYN | ACK) != SYN && f & (ACK | RST) != 0)
+        && !crate::apps::is_claimed(dport)
+        && !super::tcp::pool_exists(dport)
+}
+
 /// TCP извне на порт `dport`.
-fn drop_tcp(src: IpAddr, dport: u16) -> bool {
+fn drop_tcp(src: IpAddr, dport: u16, flags: Option<&u8>) -> bool {
     if super::own::is_own(src) {
         return false;
     }
@@ -308,6 +330,7 @@ fn drop_tcp(src: IpAddr, dport: u16) -> bool {
         && dport != crate::config::ssh_port()
         && !exempt(src)
         && active(&BANS.lock(), src, time::uptime_us()).is_some_and(|b| b.hard)
+        && !answers_our_tcp(dport, flags)
     {
         metrics::RX_BANNED.inc();
         return true;
@@ -327,9 +350,10 @@ fn drop_tcp(src: IpAddr, dport: u16) -> bool {
 /// UDP на постоянном порту, принимала бы датаграммы с любого адреса мимо
 /// `allow` и банов. Пропускаются только ответы клиентским сокетам — на
 /// эфемерные порты (DNS, исходящие запросы программ) — и ответы DHCP; с
-/// адреса под жёстким решением — ничего. Доверенный шлюз проверяется так же:
+/// адреса под жёстким решением — ничего, кроме ответов сервера DNS или
+/// времени этой машины. Доверенный шлюз проверяется так же:
 /// его датаграммы — тоже ответы (DNS QEMU).
-fn drop_udp(src: IpAddr, dport: u16) -> bool {
+fn drop_udp(src: IpAddr, sport: u16, dport: u16) -> bool {
     if super::own::is_own(src) {
         return false;
     }
@@ -342,6 +366,8 @@ fn drop_udp(src: IpAddr, dport: u16) -> bool {
     if HAS_BANS.load(Ordering::Acquire)
         && !exempt(src)
         && active(&BANS.lock(), src, time::uptime_us()).is_some_and(|b| b.hard)
+        && !(sport == 53 && super::dns_servers().contains(&src))
+        && !(sport == 123 && super::dhcp_ntp().contains(&src))
     {
         metrics::RX_BANNED.inc();
         return true;
@@ -1030,6 +1056,30 @@ mod tests {
         let icmp = ipv4_frame(1, CLIENT, OWN4, &[8, 0, 0, 0]);
         assert!(drop_inbound(&icmp));
         assert_eq!(crate::metrics::RX_BANNED.get(), 3);
+
+        // Ответы на соединения этой машины решение не трогает: SYN-ACK, данные
+        // и RST на порт исходящего. SYN туда же, порт слушающей программы и
+        // порт из манифеста — закрыты.
+        for flags in [0x12, 0x10, 0x18, 0x04, 0x14] {
+            assert!(!drop_inbound(&tcp_frame(CLIENT, OWN4, 3306, 50000, flags)));
+        }
+        let banned = crate::metrics::RX_BANNED.get();
+        assert!(drop_inbound(&tcp_frame(CLIENT, OWN4, 3306, 50000, 0x02)));
+        assert!(drop_inbound(&tcp_frame(CLIENT, OWN4, 3306, 50000, 0x00)));
+        assert!(drop_inbound(&tcp_frame(CLIENT, OWN4, 3306, 8080, 0x10)));
+        crate::net::tcp::set_pools(&[50000]);
+        assert!(drop_inbound(&tcp_frame(CLIENT, OWN4, 3306, 50000, 0x10)));
+        crate::net::tcp::set_pools(&[]);
+        crate::apps::set_claimed(&[50000]);
+        assert!(drop_inbound(&tcp_frame(CLIENT, OWN4, 3306, 50000, 0x10)));
+        crate::apps::set_claimed(&[]);
+        assert_eq!(crate::metrics::RX_BANNED.get(), banned + 5);
+        // Сервер DNS этой машины отвечает и под решением, но только с порта 53.
+        crate::net::set_dns_servers(&[CLIENT]);
+        assert!(!drop_inbound(&udp_frame(CLIENT, OWN4, 53, 50000)));
+        assert!(drop_inbound(&udp_frame(CLIENT, OWN4, 54, 50000)));
+        crate::net::set_dns_servers(&[]);
+
         // Доверенный шлюз не банится и проходит.
         assert!(!drop_inbound(&tcp_frame(TRUSTED, OWN4, 40000, 80, 0x02)));
 

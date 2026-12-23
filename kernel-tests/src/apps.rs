@@ -15,3 +15,14 @@ pub fn outbound_name(name: &str) -> bool {
 pub fn reset() {
     OUTBOUND_NAMES.lock().unwrap().clear();
 }
+
+static CLAIMED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// Порты из манифеста.
+pub fn set_claimed(ports: &[u16]) {
+    *CLAIMED.lock().unwrap() = ports.to_vec();
+}
+
+pub fn is_claimed(port: u16) -> bool {
+    CLAIMED.lock().unwrap().contains(&port)
+}
