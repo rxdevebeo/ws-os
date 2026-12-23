@@ -8,6 +8,7 @@ class Recipe(App):
     services = ("pg",)
     public = True
     health = "/health"
+    synced = "last"  # SQLite с журналом DELETE
 
     def build(self, b):
         b.unpack(f"https://github.com/gotify/server/releases/download/v{b.v}/gotify-linux-amd64.zip")
