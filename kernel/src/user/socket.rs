@@ -628,6 +628,13 @@ impl Socket {
         }
     }
 
+    /// Соединение с программой стало долгим ответом ([`pipe::End::settle`]).
+    pub fn settle_pipe(&self) {
+        if let State::Pipe { end } = &*self.state.lock() {
+            end.settle();
+        }
+    }
+
     /// Ушёл ли собеседник; нет — с подпиской на изменения.
     pub fn peer_gone(&self) -> bool {
         match (&*self.state.lock(), &self.link) {
@@ -1122,7 +1129,9 @@ impl Socket {
         }
         let heap = budget.charge_conn(CONN_HEAP).ok_or(-EAGAIN)?;
         if local && let Some(end) = pipe::accept(port, generation) {
-            let conn = Self::with_state(self.family, State::Pipe { end }, Some(heap));
+            // Запись о куче — у канала: у туннеля она меньше ([`pipe::End::settle`]).
+            end.keep(heap);
+            let conn = Self::with_state(self.family, State::Pipe { end }, None);
             *conn.meter.lock() = Meter::Response(net.clone());
             return Ok(conn);
         }

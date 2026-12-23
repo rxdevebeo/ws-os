@@ -359,8 +359,9 @@ pub trait Env {
     // Программа.
     /// Место туннеля WebSocket: `Err(код)` — 429 или 503.
     fn websocket(&self, client: IpAddr) -> Result<Self::Slot, u16>;
-    /// Место долгого ответа (SSE): общее с туннелями WebSocket.
-    fn stream(&self, client: IpAddr) -> Result<Self::Slot, u16> {
+    /// Место долгого ответа (SSE) по каналу `up`: общее с туннелями WebSocket.
+    /// Канал при этом сужается, и для следующих запросов он не годится.
+    fn stream(&self, _up: &Self::Up, client: IpAddr) -> Result<Self::Slot, u16> {
         self.websocket(client)
     }
     /// Через долгий ответ прошли байты; `false` — место вытеснено (ответ
@@ -1527,7 +1528,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             return Ok(());
         }
         if result.is_ok() {
-            if reusable && keep_upstream {
+            if reusable && keep_upstream && long.is_none() {
                 env.idle_put(instance.port(), upstream);
             } else {
                 drop(upstream);
@@ -1903,7 +1904,7 @@ async fn exchange<E: Env, R: Read, W: Write>(
     // билет контура отпускается (предел к программе и доля адреса его не
     // считают), кэш обходится, простой между порциями — как у туннеля.
     if response.status == 200 && is_event_stream(&response, &ubuf[..end]) {
-        let slot = env.stream(flow.client).map_err(|code| {
+        let slot = env.stream(up, flow.client).map_err(|code| {
             env.count(Metric::WebsocketRejected);
             if code == 429 {
                 Stop::Error(429, "Too Many Requests", Some(5))

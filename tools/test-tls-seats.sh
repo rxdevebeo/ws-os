@@ -8,10 +8,11 @@
 #   low      60 адресов без ключа на машине с 1 ГБ, программа с портом — с
 #            полной кучей
 #   heap     то же, что seats, при куче ядра 8 МиБ: она кончается раньше мест
-#   events   160 адресов: по потоку событий; у программы кучи хватает на все
+#   events   160 адресов: по потоку событий
 #   streams  8 адресов по 80 потоков событий HTTP/2
 #   one      один адрес с 80 потоками HTTP/2: кончается куча самой программы
 #   few      один адрес с 80 потоками HTTP/2 при куче 8 МиБ
+#   tunnels  без TLS: 150 адресов держат по потоку событий, а новому нужен WebSocket
 # Машины случаев работают одновременно (PARALLEL=0 — по очереди); порты стенда —
 # по два подряд с LAB_PORT.
 set -euo pipefail
@@ -32,8 +33,6 @@ small=out/test-tls-seats-small.toml
 sed 's/^kernel_heap_kib = .*/kernel_heap_kib = 8192/' manifests/tls-seats.toml >"$small"
 auto=out/test-tls-seats-auto.toml
 sed -e '/^kernel_heap_kib = /d' -e '/^env = \["MAX_CONNS=/d' manifests/tls-seats.toml >"$auto"
-large=out/test-tls-seats-large.toml
-sed 's/^port = 3000$/&\nkernel_heap_kib = 32768/' manifests/tls-seats.toml >"$large"
 
 # run СЛУЧАЙ ПОРТ — машина и проверки, вывод — в out/test-tls-seats-СЛУЧАЙ.out
 run() {
@@ -44,6 +43,7 @@ run() {
         heap) seats=60 ;;
         many) seats=200 ;;
         low) seats=60 kind=many memory=1G ;;
+        tunnels) seats=150 ;;
         one | few) addrs=1 kind=streams ;;
     esac
     env "${env[@]}" MEMORY=$memory IMG="$img" NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$((lab + 1)),remote.type=inet,remote.host=127.0.0.1,remote.port=$lab" \
@@ -62,13 +62,12 @@ run() {
     return $status
 }
 
-read -ra cases <<<"${CASES:-seats many low heap events streams one few}"
+read -ra cases <<<"${CASES:-seats many low heap events streams one few tunnels}"
 for case in "${cases[@]}"; do
     manifest=manifests/tls-seats.toml
     case $case in
         many | low) manifest=$auto ;;
         heap | few) manifest=$small ;;
-        events) manifest=$large ;;
     esac
     env "${env[@]}" SECRETS="$secrets" ROOTFS="$rootfs" MANIFEST=$manifest OUT=out/test-tls-seats-$case.img tools/build.sh >/dev/null ||
         { echo "FAIL tls-seats: сборка образа"; exit 1; }

@@ -46,6 +46,9 @@ pub struct HeapBudget {
     /// следующих, пул открывается целиком и после большой выборки. Не больше
     /// половины запаса всех программ (`net/txbuf.rs`): одна его не займёт.
     grown: Arc<RxAllowance>,
+    /// Каналы туннелей ([`Charge::mark_tunnel`]) и добавки к ним
+    /// ([`HeapBudget::charge_tunnel`]), байт.
+    tunnels: AtomicU64,
 }
 
 /// Куча, записанная на процессы без порта, байт.
@@ -72,6 +75,7 @@ impl HeapBudget {
             grown: Arc::new(RxAllowance::new(
                 limit.min(crate::memory::heap_limit() / 16) as usize,
             )),
+            tunnels: AtomicU64::new(0),
         })
     }
 
@@ -129,6 +133,31 @@ impl HeapBudget {
         self.charge_within(bytes, |limit| limit - spare(limit))
     }
 
+    /// Канал туннеля, по которому идёт много данных, растёт на `bytes`. Вместе
+    /// с самими туннелями — не больше трёх четвертей предела: четверть остаётся
+    /// обычным запросам.
+    pub fn charge_tunnel(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
+        self.tunnels
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(bytes).filter(|&n| n <= self.limit / 4 * 3)
+            })
+            .ok()?;
+        let Some(mut charge) = self.charge_conn(bytes) else {
+            self.tunnels.fetch_sub(bytes, Ordering::Relaxed);
+            return None;
+        };
+        charge.tunnel = true;
+        Some(charge)
+    }
+
+    /// Туннели держат больше половины предела: выросшему каналу, из которого
+    /// всё прочитали, пора вернуть добавку. Молчащие туннели иначе держали бы
+    /// её, пока живут, а новым (им — половина предела, `tunnels::room`)
+    /// пришлось бы занимать четверть обычных запросов.
+    pub fn tunnels_crowded(&self) -> bool {
+        self.tunnels.load(Ordering::Relaxed) > self.limit / 2
+    }
+
     fn charge_within(self: &Arc<Self>, bytes: u64, most: fn(u64) -> u64) -> Option<Charge> {
         if !crate::memory::heap_allows(bytes) {
             return None;
@@ -158,6 +187,7 @@ impl HeapBudget {
         Some(Charge {
             budget: self.clone(),
             bytes,
+            tunnel: false,
         })
     }
 
@@ -210,11 +240,40 @@ impl HeapBudget {
 pub struct Charge {
     budget: Arc<HeapBudget>,
     bytes: u64,
+    /// Канал туннеля или добавка к нему (`HeapBudget::tunnels`).
+    tunnel: bool,
 }
 
 impl Charge {
     pub fn budget(&self) -> &Arc<HeapBudget> {
         &self.budget
+    }
+
+    /// Запись становится каналом туннеля. Предела нет: число туннелей
+    /// ограничивает входная точка.
+    pub fn mark_tunnel(&mut self) {
+        if !core::mem::replace(&mut self.tunnel, true) {
+            self.budget.tunnels.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Забирает байты записи того же процесса и вида; сбросить пустую — вне
+    /// чужих блокировок.
+    pub fn absorb(&mut self, other: &mut Charge) {
+        debug_assert!(Arc::ptr_eq(&self.budget, &other.budget) && self.tunnel == other.tunnel);
+        self.bytes += core::mem::take(&mut other.bytes);
+    }
+
+    /// Оставляет в записи (не туннеля) `keep` байт; остальное — в ответе, вернуть его
+    /// (сбросить) можно вне чужих блокировок: сброс будит ждущих.
+    pub fn split_above(&mut self, keep: u64) -> Option<Charge> {
+        let rest = self.bytes.checked_sub(keep).filter(|&n| n > 0)?;
+        self.bytes = keep;
+        Some(Charge {
+            budget: self.budget.clone(),
+            bytes: rest,
+            tunnel: false,
+        })
     }
 }
 
@@ -226,6 +285,9 @@ pub static RELEASED: Waiters = Waiters::new();
 impl Drop for Charge {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.tunnel {
+            self.budget.tunnels.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
         if self.budget.background {
             BACKGROUND_USED.fetch_sub(self.bytes, Ordering::Relaxed);
         }
@@ -276,6 +338,39 @@ mod tests {
         drop(c4);
         assert_eq!(b.usage(), (0, 1000));
         assert_eq!(RELEASED.wakes(), 4);
+    }
+
+    #[test]
+    fn tunnels_give_heap_back_and_leave_a_quarter() {
+        let _guard = setup();
+        let b = HeapBudget::new(8000, false);
+        let mut c = b.charge_conn(96).unwrap();
+        assert!(c.split_above(96).is_none());
+        let rest = c.split_above(24).unwrap();
+        // До сброса остатка куча ещё занята.
+        assert_eq!(b.usage().0, 96);
+        drop(rest);
+        assert_eq!((b.usage().0, RELEASED.wakes()), (24, 1));
+        // Сам туннель тоже в счёте, и один раз.
+        c.mark_tunnel();
+        c.mark_tunnel();
+        let mut more = b.charge_tunnel(976).unwrap();
+        more.absorb(&mut b.charge_tunnel(1000).unwrap());
+        assert_eq!(b.usage().0, 2000);
+        assert!(!b.tunnels_crowded());
+        let last = b.charge_tunnel(4000).unwrap();
+        assert!(b.tunnels_crowded());
+        assert!(b.charge_tunnel(1).is_none());
+        assert_eq!(b.usage().0, 6000);
+        drop((more, last, c));
+        assert_eq!(b.usage().0, 0);
+        assert!(!b.tunnels_crowded());
+        assert!(b.charge_tunnel(6000).is_some());
+        // Не поместилась в предел процесса — доля добавок не тратится.
+        let all = b.charge_conn(6500).unwrap();
+        assert!(b.charge_tunnel(2000).is_none());
+        drop(all);
+        assert!(b.charge_tunnel(2000).is_some());
     }
 
     #[test]

@@ -684,8 +684,14 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             drop(request);
             match WebSocketSlot::take(key, port) {
                 Ok(slot) => {
-                    if a == 1 {
+                    if a & 1 != 0 {
                         metrics::GW_STREAMS_TOTAL.inc();
+                        let up = proc.files.lock().get(a >> 1);
+                        if let Some(files::FileKind::Socket(s)) = up.as_ref().map(|f| &f.kind)
+                            && s.client().is_none()
+                        {
+                            s.settle_pipe();
+                        }
                     }
                     slot.evicted(&Waker::from(Arc::new(Evicted(fd as u32))));
                     let old = client.state.lock().slot.replace(slot);
@@ -1168,6 +1174,7 @@ fn tunnel(proc: &Process, client: &Arc<Client>, socket: &Socket, up: u64) -> i64
     if !early.is_empty() && end.write(&early) != Ok(early.len()) {
         return -EIO;
     }
+    end.settle();
     let tcp = client.tcp;
     crate::executor::spawn_from_any(async move {
         let idle_us = config::GATEWAY_WEBSOCKET_IDLE_MS * 1000;

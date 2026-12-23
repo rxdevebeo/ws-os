@@ -14,12 +14,13 @@
 
 use core::net::IpAddr;
 
-/// Туннелей к экземпляру программы, у которого кучи ядра на `conns`
-/// соединений: всего и с одного адреса. Туннель держит соединение, пока живёт,
-/// и без предела туннели — хоть с одного адреса — забирали бы всю кучу:
-/// программа отвечала бы 503 на каждый запрос. Четверть остаётся коротким.
-pub fn room(conns: usize) -> (usize, usize) {
-    let all = (conns * 3 / 4).max(1);
+/// Туннелей по `tunnel` байт к экземпляру программы с кучей ядра `heap` байт:
+/// всего и с одного адреса. Туннель держит кучу, пока живёт, и без предела
+/// туннели — хоть с одного адреса — забирали бы её всю: программа отвечала бы
+/// 503 на каждый запрос. Туннелям — половина, до трёх четвертей вместе с
+/// добавками тем, по которым идёт много данных, четверть — коротким запросам.
+pub fn room(heap: u64, tunnel: u64) -> (usize, usize) {
+    let all = ((heap / 2 / tunnel) as usize).max(1);
     (all, all.div_ceil(2))
 }
 
@@ -80,13 +81,13 @@ mod tests {
 
     #[test]
     fn tunnels_leave_room_for_requests() {
-        // Куча 8 МиБ — 82 соединения.
-        assert_eq!(room(82), (61, 31));
-        assert_eq!(room(10), (7, 4));
-        assert_eq!(room(0), (1, 1));
-        for conns in 4..500 {
-            let (all, one) = room(conns);
-            assert!(all < conns && one <= all, "{conns}");
+        const TUNNEL: u64 = 24 << 10;
+        assert_eq!(room(8 << 20, TUNNEL), (170, 85));
+        assert_eq!(room(1 << 20, TUNNEL), (21, 11));
+        assert_eq!(room(0, TUNNEL), (1, 1));
+        for mib in 1..64 {
+            let (all, one) = room(mib << 20, TUNNEL);
+            assert!(all as u64 * TUNNEL <= mib << 19 && one <= all, "{mib}");
         }
     }
 

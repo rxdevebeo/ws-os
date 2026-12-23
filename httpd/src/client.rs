@@ -471,11 +471,13 @@ pub struct Env {
 }
 
 impl Env {
-    fn slot(&self, long: bool) -> Result<Slot, u16> {
+    /// `long` — канал долгого ответа, `None` — туннель.
+    fn slot(&self, long: Option<&Channel>) -> Result<Slot, u16> {
         self.client.evicted.set(false);
-        match self.client.call(Op::Slot, long.into(), &mut []) {
+        let a = long.map_or(0, |up| u64::from(up.fd()) << 1 | 1);
+        match self.client.call(Op::Slot, a, &mut []) {
             0 => {
-                self.client.long.set(long);
+                self.client.long.set(long.is_some());
                 Ok(Slot(self.client.clone()))
             }
             code => Err(u16::try_from(code).unwrap_or(503)),
@@ -703,11 +705,11 @@ impl wsos_gateway::Env for Env {
     }
 
     fn websocket(&self, _: IpAddr) -> Result<Slot, u16> {
-        self.slot(false)
+        self.slot(None)
     }
 
-    fn stream(&self, _: IpAddr) -> Result<Slot, u16> {
-        self.slot(true)
+    fn stream(&self, up: &Channel, _: IpAddr) -> Result<Slot, u16> {
+        self.slot(Some(up))
     }
 
     fn stream_alive(&self, _: &Slot) -> bool {

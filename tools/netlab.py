@@ -1899,13 +1899,17 @@ def tlsseats(lab):
                в 3 с — чаще, чем входная точка закрывает молчащие (5 с).
       events   по потоку событий с адреса: между запросами не ждёт никто.
       streams  потоками событий HTTP/2 с нескольких адресов: мест много,
-               кончаются соединения с входной точкой."""
+               кончаются соединения с входной точкой;
+      tunnels  без TLS, по потоку событий с адреса: туннели не должны занимать
+               кучу программы целиком."""
     case = os.environ.get("TLS_CASE", "seats")
     check, failures = checker(f"tlsseats {case} ({lab.mode})")
     if not wait_guest(lab, lab.client(250), lab.guest_ip, APP_PORT, "/"):
         print(f"FAIL tlsseats ({lab.mode}): программа не ответила")
         return 1
     count = int(os.environ.get("TLS_SEATS", "160"))
+    if case == "tunnels":
+        return program_tunnels(lab, check, failures, count)
     events = TlsH1(lab, lab.client(240))
     if not events.connect():
         check(False, "", "соединение TLS не установлено")
@@ -1992,6 +1996,38 @@ def tls_streams(lab, check, failures, events):
     print(f"     соединений {len(conns)}, потоков принято {codes.count(200)}, отказано {len(codes) - codes.count(200)}")
     check(codes.count(200) >= 10, "потоки HTTP/2 открыты", f"потоки не открылись: {codes[:8]}")
     return tls_newcomers(lab, check, failures, events, attack, lambda: None)
+
+
+def program_tunnels(lab, check, failures, count):
+    """`count` адресов держат по потоку событий прямо у входной точки; новому
+    адресу — страница, поток событий и WebSocket с эхом."""
+    held = []
+    for n in range(1, count + 1):
+        c = lab.conn(lab.client(n), dport=APP_PORT)
+        if c.connect():
+            c.begin("/sse?gap=3&n=1000")
+        held.append(c)
+    lab.pump(4.0)
+    alive = sum(b"data:" in bytes(c.data) and not c.reset for c in held)
+    check(alive == count, f"потоков событий с разных адресов: {alive}", f"открыто {alive} потоков из {count}")
+    for path, want in (("/", b" 200 "), ("/sse?gap=1&n=1000", b"data:")):
+        c = lab.conn(lab.client(count + 1), dport=APP_PORT)
+        c.connect()
+        c.begin(path)
+        lab.pump_until(lambda: want in bytes(c.data) or c.reset, 10)
+        check(want in bytes(c.data), f"новый клиент: {path.partition('?')[0]}", f"новый клиент, {path}: {bytes(c.data)[:80]}")
+        c.close()
+    ws = lab.conn(lab.client(count + 2), dport=APP_PORT)
+    ws.connect()
+    ws.send(b"GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    lab.pump_until(lambda: b"hello" in bytes(ws.data) or ws.reset, 10)
+    # Кадр текста с маской из нулей.
+    ws.send(b"\x81\x84\0\0\0\0ping")
+    lab.pump_until(lambda: b"ping" in bytes(ws.data) or ws.reset, 10)
+    check(b" 101 " in bytes(ws.data) and b"ping" in bytes(ws.data), "новый WebSocket: 101 и эхо",
+          f"новый WebSocket: {bytes(ws.data)[:80]}")
+    return 1 if failures else 0
 
 
 def tls_newcomers(lab, check, failures, events, attack, refill):

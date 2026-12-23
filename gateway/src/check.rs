@@ -1455,7 +1455,7 @@ impl<'w> Env for Sim<'w> {
         }
     }
 
-    fn stream(&self, client: IpAddr) -> Result<SimSlot<'w>, u16> {
+    fn stream(&self, _up: &SimUp, client: IpAddr) -> Result<SimSlot<'w>, u16> {
         #[cfg(test)]
         if let Some(code) = self.0.stream_fail_override {
             self.0.fault();

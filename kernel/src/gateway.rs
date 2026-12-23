@@ -480,8 +480,9 @@ impl WebSocketSlot {
         // пределы на адрес.
         let trusted = crate::net::tcp::is_trusted(ip);
         let ip = client_net(ip);
-        let (own, own_per_addr) = crate::net::pipe::conns_most(port)
-            .map_or((usize::MAX, usize::MAX), wsos_gateway::tunnels::room);
+        let (own, own_per_addr) = pipe::heap_limit(port).map_or((usize::MAX, usize::MAX), |heap| {
+            wsos_gateway::tunnels::room(heap, pipe::TUNNEL_HEAP)
+        });
         let mut t = TUNNELS.lock();
         let own_live = |x: &&Tunnel| !x.evicted && x.port == port;
         if !trusted && t.iter().filter(own_live).filter(|x| x.ip == ip).count() >= own_per_addr {
