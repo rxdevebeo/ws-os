@@ -32,6 +32,7 @@ mod console;
 mod dev;
 mod devkeys;
 mod devtest;
+mod init;
 mod json;
 mod native;
 mod openssh;
@@ -44,12 +45,28 @@ mod top;
 mod windows;
 
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 wsos — the WS-OS developer command
 
+  wsos init [DIR] [--scenario static|bun|node|php|python|go] [--domain NAME,...]
+            [--database none|sqlite|mariadb] [--outbound ADDRESS,...]
+            [--memory MIB] [--yes]
+      write wsos.toml for a new or an existing project in DIR (default .).
+      Asks what is not given as an option; --yes, or no terminal: takes the
+      defaults instead. Without code in DIR it adds a small app that answers.
+      Files that exist are never changed. Outside HTTPS services go through
+      the gateway: what may leave is in out.toml
+  wsos try [DIR] [--scenario S] [--base DIR] [--once] [--port-offset N]
+           [--listen ADDR] [--memory 2G] [--smp 2]
+      from nothing to an answer: start an empty WS-OS machine in QEMU, send the
+      project in DIR (default wsos-try, created like wsos init --yes) to it as
+      a signed release, wait for its answer. The machine stays up until Ctrl+C;
+      --once: stop it after the answer. tools/wsos try builds the kernel and
+      the base first
   wsos keys [--dir DIR]
       development keys in DIR (default .wsos): release signing, SSH console,
       host key, image secrets. Created on the first run and never changed
@@ -90,7 +107,9 @@ Development:
       missing. --net lab: the tools/netlab.py lab instead of the QEMU user
       network: a /32 address and an off-subnet gateway like Hetzner; each
       host connection reaches the guest from its own address
-      198.51.100.10-13 (bans, per-address limits); no outbound traffic
+      198.51.100.10-13 (bans, per-address limits); no outbound traffic.
+      HTTPS sites without a certificate in .wsos/secrets/tls get a self-signed
+      one (needs openssl); Let's Encrypt is not asked from here
   wsos dev report [--dir .wsos]
       summary of a wsos dev session: syscalls after start, profile and seal
       denials by syscall, outbound denials by address, restarts, budget peaks
@@ -296,6 +315,16 @@ fn run(args: &[String]) -> Result<(), Failure> {
     };
     match cmd.as_str() {
         "keys" => keys(&Args::parse(rest, &["dir"])?),
+        "init" => init_cmd(&Args::parse_with(
+            rest,
+            &["scenario", "domain", "database", "outbound", "memory"],
+            &["yes"],
+        )?),
+        "try" => try_cmd(&Args::parse_with(
+            rest,
+            &["scenario", "base", "port-offset", "listen", "memory", "smp"],
+            &["once"],
+        )?),
         "check" => check(Args::parse(rest, &[])?.one("manifest file")?),
         "schema" => schema_cmd(&Args::parse_with(rest, &[], &["json", "json-schema"])?),
         "sign" => sign(&Args::parse(rest, &["key", "namespace"])?),
@@ -725,12 +754,72 @@ fn rights(a: &Args) -> Result<(), Failure> {
     Ok(())
 }
 
+fn init_cmd(a: &Args) -> Result<(), Failure> {
+    let dir = match a.positional.as_slice() {
+        [] => ".",
+        [dir] => dir,
+        _ => return Err(usage("init: one directory")),
+    };
+    let options = init::Options {
+        dir: PathBuf::from(dir),
+        scenario: a.flag("scenario"),
+        domain: a.flag("domain"),
+        database: a.flag("database"),
+        outbound: a.flag("outbound"),
+        memory: a.flag("memory"),
+    };
+    let stdin = std::io::stdin();
+    let said = if !a.on("yes") && stdin.is_terminal() {
+        init::run(&options, Some((&mut stdin.lock(), &mut std::io::stdout())))
+    } else {
+        init::run(&options, None)
+    }?;
+    say_raw!("{said}");
+    Ok(())
+}
+
+fn try_cmd(a: &Args) -> Result<(), Failure> {
+    let started = std::time::Instant::now();
+    let dir = PathBuf::from(match a.positional.as_slice() {
+        [] => "wsos-try",
+        [dir] => dir,
+        _ => return Err(usage("try: one directory")),
+    });
+    if !dir.join("wsos.toml").exists() {
+        let scenario = Some(a.flag("scenario").unwrap_or("bun"));
+        init::run(&init::Options { dir: dir.clone(), scenario, ..Default::default() }, None)?;
+        eprintln!("wsos: example project in {}", dir.display());
+    } else if a.flag("scenario").is_some() {
+        return Err(usage(format!("--scenario: {} has a wsos.toml already", dir.display())));
+    }
+    let run = dir.join(devkeys::DEFAULT_DIR).join("try");
+    let mut opts = dev_options(a, Some(&dir), run.clone(), run.join("data.img"), 8000)?;
+    // Каждый раз — новая машина.
+    opts.fresh = true;
+    opts.watch = false;
+    opts.echo = false;
+    opts.platform = Some(dev::Platform { once: a.on("once") });
+    dev::prepare(opts)?.serve(|url| {
+        let (command, dir) = (init::command(), dir.display());
+        eprintln!(
+            "\n{url} answered {} s after the start.\n\
+             \nNext:\n  \
+             cd {dir}\n  \
+             {command} dev --manifest wsos.toml         edit files, see the change in seconds\n  \
+             {command} dev test --manifest wsos.toml --quick   resets, power loss, no network\n  \
+             {command} deploy HOST --manifest wsos.toml --app . --check URL   to a server with WS-OS\n",
+            started.elapsed().as_secs(),
+        );
+    })?;
+    Ok(())
+}
+
 fn dev_cmd(a: &Args) -> Result<(), Failure> {
     if !a.positional.is_empty() {
         return Err(usage("dev: unexpected arguments"));
     }
     let dir = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
-    let opts = dev_options(a, dir.join("run"), dir.join("data.img"), 8000)?;
+    let opts = dev_options(a, None, dir.join("run"), dir.join("data.img"), 8000)?;
     if let Err(e) = native::check(&opts.app, &opts.base) {
         eprintln!("wsos: warning: {e}");
     }
@@ -766,7 +855,7 @@ fn dev_test(a: &Args) -> Result<(), Failure> {
     } else {
         let dir = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
         let run = devtest::test_dir(&dir);
-        let mut dev = dev_options(a, run.clone(), run.join("data.img"), 9000)?;
+        let mut dev = dev_options(a, None, run.clone(), run.join("data.img"), 9000)?;
         // Сценарии — с чистого тома и без слежки за файлами.
         dev.fresh = true;
         dev.watch = false;
@@ -786,8 +875,10 @@ fn dev_test(a: &Args) -> Result<(), Failure> {
     }
 }
 
+/// `project` — каталог приложения `wsos try`: манифест, код и ключи в нём.
 fn dev_options(
     a: &Args,
+    project: Option<&Path>,
     run: PathBuf,
     data: PathBuf,
     offset: u32,
@@ -811,10 +902,19 @@ fn dev_options(
         })
     };
     Ok(dev::Options {
-        manifest: need("manifest", "WSOS_MANIFEST")?,
-        app: PathBuf::from(a.flag("app").unwrap_or(".")),
+        manifest: match project {
+            Some(dir) => dir.join("wsos.toml"),
+            None => need("manifest", "WSOS_MANIFEST")?,
+        },
+        app: match project {
+            Some(dir) => dir.to_path_buf(),
+            None => PathBuf::from(a.flag("app").unwrap_or(".")),
+        },
         base: need("base", "WSOS_BASE")?,
-        dir: PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR)),
+        dir: match project {
+            Some(dir) => dir.join(devkeys::DEFAULT_DIR),
+            None => PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR)),
+        },
         fresh: a.on("fresh"),
         port_offset: number("port-offset", "WSOS_PORT_OFFSET", offset)?,
         // Адрес уходит в `-netdev user,...,hostfwd=tcp:{listen}:...`: строка с
@@ -834,6 +934,7 @@ fn dev_options(
         data,
         echo: true,
         qmp: None,
+        platform: None,
         net_lab: match a.flag("net").unwrap_or("user") {
             "user" => false,
             "lab" => true,

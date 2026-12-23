@@ -1,0 +1,15 @@
+# Not sources: build results, keys, history.
+.git
+.claude
+.wsos
+**/.env
+**/target
+**/node_modules
+**/__pycache__
+*.img
+*.vdi
+*.log
+/out
+/output
+/dev-docs
+/CLAUDE.md

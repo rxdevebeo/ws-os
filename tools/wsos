@@ -12,12 +12,16 @@
 #                     [--base DIR] [--no-reboot | --live [--exclusive]] [--check URL]
 #   tools/wsos status|top|logs|rollback|confirm|backup|restore HOST ...
 #
-# Здесь остаётся одно: dev и deploy без --base собирают базу по умолчанию —
-# Bun или Node.js с библиотеками (tools/runtime-rootfs.sh) и терминатор TLS, если манифест его
-# запускает; это скрипты Linux. Та же сборка, что у tools/hetzner.sh deploy:
+#   tools/wsos init [DIR]                      мастер wsos.toml
+#   tools/wsos try [DIR]                       с нуля до ответа примера в QEMU
+#
+# Здесь остаётся одно: dev, try и deploy без --base собирают базу под манифест —
+# среду с библиотеками (tools/runtime-rootfs.sh; недостающее скачивается) и
+# терминатор TLS, клиент ACME и шлюз, если манифест их запускает; это скрипты
+# Linux. Та же сборка, что у tools/hetzner.sh deploy:
 # у образа и выпуска одна база. APP_DIR, BASE_DIR — то же, что --app и --base.
 #
-# Пути dev и deploy — от текущего каталога (проект приложения, его .wsos),
+# Пути init, try, check, dev и deploy — от текущего каталога (проект приложения, его .wsos),
 # остальных — от корня репозитория.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,7 +30,7 @@ source "$repo/tools/env.sh"
 export WSOS_TARGET_DIR
 [[ ${1:-} == cloud-smoke ]] && { shift; exec "$repo/tools/cloud-smoke.sh" "${@:-run}"; }
 
-if [[ ${1:-} == dev && ${2:-} != report ]]; then
+if [[ ${1:-} == try || ( ${1:-} == dev && ${2:-} != report ) ]]; then
     case " $* " in
         *" --list "*|*" --help "*|*" -h "*) ;;
         *)
@@ -34,7 +38,7 @@ if [[ ${1:-} == dev && ${2:-} != report ]]; then
             for bin in qemu-system-x86_64 ssh; do
                 command -v "$bin" >/dev/null || missing+=("$bin")
             done
-            if [[ ${2:-} == test ]]; then
+            if [[ $1 == try || ${2:-} == test ]]; then
                 command -v curl >/dev/null || missing+=(curl)
             fi
             if [[ -z ${WSOS_KERNEL:-} || " $* " == *" --wsos "* ]]; then
@@ -56,7 +60,7 @@ fi
 command -v cargo >/dev/null || { echo "wsos: cargo is missing; install Rust with rustup" >&2; exit 1; }
 (cd "$repo" && cargo build -q --release -p wsos-cli --target-dir "$WSOS_TARGET_DIR/host") >&2
 wsos=$WSOS_TARGET_DIR/host/release/wsos
-export WSOS_REPO=$repo
+export WSOS_REPO=$repo WSOS_COMMAND=$repo/tools/wsos
 
 case ${1:-} in
 dev)
@@ -67,11 +71,32 @@ dev)
     [[ ${2:-} == test && " $* " == *" --list "* ]] && exec "$wsos" "$@"
     ;;
 deploy) ;; # пути — от каталога проекта, как у dev
+init | check) exec "$wsos" "$@" ;;
+try)
+    [[ " $* " != *" --help "* && " $* " != *" -h "* ]] || exec "$wsos" help
+    # База — по манифесту проекта: сначала он.
+    project=wsos-try scenario=bun rest=()
+    for ((i = 2; i <= $#; i++)); do
+        case ${!i} in
+        --once) rest+=("${!i}") ;;
+        --scenario) i=$((i + 1)); scenario=${!i:-} ;;
+        --*) rest+=("${!i}"); i=$((i + 1)); (( i > $# )) || rest+=("${!i}") ;;
+        *) project=${!i} ;;
+        esac
+    done
+    if [[ -f $project/wsos.toml ]]; then
+        [[ " $* " != *" --scenario "* ]] || { echo "wsos: --scenario: $project has a wsos.toml already" >&2; exit 2; }
+    else
+        "$wsos" init "$project" --yes --scenario "$scenario" | sed '/^Next:/,$d' >&2
+    fi
+    set -- try "$project" "${rest[@]}"
+    ;;
 *) cd "$repo"; exec "$wsos" "$@" ;;
 esac
 
 args=("$@")
 manifest= app=${APP_DIR:-} base=${BASE_DIR:-}
+if [[ $1 == try ]]; then manifest=$project/wsos.toml app=; fi
 for ((i = 1; i < ${#args[@]}; i++)); do
     case ${args[i]} in
     --manifest) manifest=${args[i + 1]:-} ;;
@@ -83,14 +108,17 @@ extra=()
 if [[ -z $base ]]; then
     [[ -f $manifest ]] || { echo "wsos: --manifest: release manifest file is missing" >&2; exit 1; }
     tls_bin=
-    if grep -q '/bin/wsos-tls' "$manifest"; then
+    if grep -qE '"/bin/wsos-(tls|acme|out)"' "$manifest"; then
+        # Чистая машина: зависимостей терминатора в кэше cargo ещё нет.
+        (cd "$repo" && cargo fetch -q --offline --manifest-path userland/tls-rs/Cargo.toml \
+            --target x86_64-unknown-linux-gnu 2>/dev/null) || export TLS_RS_ONLINE=1
         tls_bin=$("$repo/tools/tls-rs.sh")
     fi
     # Со своим каталогом приложения готовые системы не собираются: он заменяет /app.
-    [[ -z $app && $1 != dev ]] || export PHP_APP=${PHP_APP:-}
-    rootfs=$(BUN= TLS_BIN=$tls_bin "$repo/tools/runtime-rootfs.sh" "$(realpath "$manifest")")
-    if [[ $1 == dev ]]; then
-        # Приложение dev берёт само (--app, по умолчанию .): нужна только база.
+    [[ -z $app && $1 == deploy ]] || export PHP_APP=${PHP_APP:-}
+    rootfs=$(WSOS_FETCH=1 BUN= TLS_BIN=$tls_bin "$repo/tools/runtime-rootfs.sh" "$(realpath "$manifest")")
+    if [[ $1 != deploy ]]; then
+        # Приложение dev и try берут сами (--app, по умолчанию .): нужна только база.
         { read -r base; read -r _; } < <("$repo/tools/rootfs-layers.sh" "$rootfs")
         exec "$wsos" "${args[@]}" --base "$base"
     fi

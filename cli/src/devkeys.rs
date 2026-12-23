@@ -102,7 +102,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
 
 /// Запись файла: закрытый — только владельцу (0600), создаётся сразу с этими
 /// правами, без окна, когда его могут прочесть другие.
-fn write(path: &Path, text: &str, secret: bool) -> Result<(), String> {
+pub(crate) fn write(path: &Path, text: &str, secret: bool) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     #[cfg(windows)]
     if secret {

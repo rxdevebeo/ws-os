@@ -7,7 +7,10 @@
 #                                       без вшитых ключей консоли, базы Bun под
 #                                       musl и glibc с терминатором TLS, tools/qemu.sh и tools/netlab.py,
 #                                       image.lock (версии и SHA-256)
-#   tools/docker-image.sh build [TAG]   stage и docker build (TAG — wsos-dev)
+#   tools/docker-image.sh build [TAG]   stage здесь и docker build с ним (TAG — wsos-dev):
+#                                       быстрее на машине разработчика WS-OS. Без Linux и
+#                                       Rust — тот же Dockerfile сам: docker build -t wsos-dev
+#                                       -f tools/docker/Dockerfile .
 #   tools/docker-image.sh check [DIR]   контекст без Docker: /opt/wsos из DIR
 #                                       в песочнице bwrap (корень хоста только
 #                                       на чтение, без репозитория), переменные
@@ -36,22 +39,24 @@ stage() {
     local opt=$ctx/opt/wsos
     rm -rf "$ctx"
     mkdir -p "$opt/bin" "$opt/kernel" "$opt/tools"
-    cp tools/docker/Dockerfile "$ctx/Dockerfile"
     cp tools/docker/entry.sh "$opt/bin/wsos-entry"
     chmod 755 "$opt/bin/wsos-entry"
 
+    echo "stage: wsos, wsos-image" >&2
     cargo build -q --release -p wsos-cli --target-dir "$WSOS_TARGET_DIR/host" >&2
     cp "$WSOS_TARGET_DIR/host/release/wsos" "$opt/bin/wsos"
     cargo build -q --release -p wsos-image --target-dir "$WSOS_TARGET_DIR" >&2
     cp "$WSOS_TARGET_DIR/release/wsos-image" "$opt/bin/wsos-image"
 
+    # Копия без .git (сборка внутри Docker) коммита не знает: unknown.
+    source tools/build-id.sh
     # Ядро как у wsos dev (release, шлюз QEMU доверенный, без тестовых
     # маршрутов), но без ключей SSH: их даст ramdisk.
     (
         unset WSOS_SSH_HOST_KEY WSOS_SSH_AUTHORIZED_KEYS
-        source tools/build-id.sh
         export WSOS_TRUST_GATEWAY=1 WSOS_TEST_ROUTES=0 WSOS_MANIFEST_NORESTART=0
         for profile in release dev; do
+            echo "stage: kernel, profile $profile: takes minutes" >&2
             cargo build -q -p wsos-kernel --target x86_64-unknown-none --profile $profile \
                 --target-dir "$WSOS_TARGET_DIR/docker" >&2
         done
@@ -62,6 +67,7 @@ stage() {
     "$objcopy" --strip-all "$WSOS_TARGET_DIR/docker/x86_64-unknown-none/release/wsos-kernel" "$opt/kernel/wsos-kernel"
     "$objcopy" --strip-all "$WSOS_TARGET_DIR/docker/x86_64-unknown-none/debug/wsos-kernel" "$opt/kernel/wsos-kernel-debug"
 
+    echo "stage: TLS terminator, Bun bases" >&2
     local tls_bin rootfs base libc dir
     [[ -x ${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun/bun-linux-x64/bun ]] || tools/fetch-bun-glibc.sh >&2
     tls_bin=$(tools/tls-rs.sh)
@@ -77,7 +83,7 @@ stage() {
     cp tools/qemu.sh tools/netlab.py "$opt/tools/"
     {
         echo "# wsos-dev: версии содержимого (tools/docker-image.sh stage)"
-        echo "wsos_commit $(git rev-parse HEAD)$(git diff --quiet HEAD -- kernel cli manifest || echo -dirty)"
+        echo "wsos_commit ${WSOS_COMMIT:-unknown}"
         for f in bin/wsos bin/wsos-image kernel/wsos-kernel kernel/wsos-kernel-debug; do
             echo "$f $(sha256sum "$opt/$f" | cut -d' ' -f1)"
         done
@@ -151,7 +157,11 @@ case ${1:-} in
 stage) stage "${2:-}" >/dev/null ;;
 build)
     ctx=$(stage)
-    docker build -t "${2:-wsos-dev}" "$ctx"
+    # Каталог — вместо этапа staged: в нём то же /staged.
+    root=$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/wsos/docker-staged.XXXXXX")
+    trap 'rm -rf -- "$root"' EXIT
+    cp -al "$ctx" "$root/staged"
+    docker build -t "${2:-wsos-dev}" -f tools/docker/Dockerfile --build-context staged="$root" .
     ;;
 check) check "${2:-}" ;;
 test) test_image "${2:-}" ;;

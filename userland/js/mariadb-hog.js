@@ -10,6 +10,7 @@
 //   GET /rest         больше тяжёлых запросов не начинать
 //   GET /status       {open, heavy, stopped: {ошибка: сколько}}
 //   GET /try?q=SQL    запросы одного сеанса: "ok" или ошибка базы
+//   GET /root         войти под root без пароля: "ok" или ошибка базы
 //   GET /release      закрыть всё
 import { SQL } from "bun";
 
@@ -90,6 +91,17 @@ Bun.serve({
           const c = new SQL(options);
           try {
             for (const q of url.searchParams.getAll("q")) await c.unsafe(q);
+            return new Response("ok\n");
+          } catch (e) {
+            return new Response(`${reason(e)}\n`);
+          } finally {
+            await close(c);
+          }
+        }
+        case "/root": {
+          const c = new SQL({ ...options, username: "root", password: "", database: "mysql" });
+          try {
+            await c.unsafe("SELECT 1");
             return new Response("ok\n");
           } catch (e) {
             return new Response(`${reason(e)}\n`);

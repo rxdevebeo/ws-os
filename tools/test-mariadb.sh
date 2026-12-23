@@ -54,6 +54,9 @@ if [[ ${STORE:-data} == db ]]; then
     grep -aq "db: .*mounted on /db" "$log" && (($(metric db_commits) > 0)) || fail "база не в /db"
 fi
 
+out=$(get "$hog/root")
+[[ $out == *"denied"* || $out == *"not allowed"* ]] || fail "hog вошла под root без пароля: $out"
+echo "ok   hog: под root без пароля не войти"
 denied "denied" "SELECT * FROM shop.account"
 denied "denied" "CREATE TABLE hog.t (id INT)"
 denied "denied" "DROP TABLE hog.rows_"

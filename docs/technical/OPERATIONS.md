@@ -79,6 +79,26 @@ From then on every release carries its kernel. To deploy one without a reboot,
 pass the kernel that runs now: `--live --kernel out/wsos-uefi.kernel`. Another
 kernel is refused before the upload.
 
+**A new project:** `tools/wsos init` writes `wsos.toml` and asks only for what has
+no safe default. `wsos dev` gives its HTTPS sites a self-signed certificate and
+never asks Let's Encrypt; the server asks when its domain points to it. A
+MariaDB project gets a random password in `.wsos/secrets`, for development only.
+On a server the programs wait until `secret set` gives them the secrets `db_init`
+of `mariadb` and `db_password` of `app`: do it right after the first deployment.
+
+**`wsos` on Windows or macOS itself, without the container:** take the kernel and
+the base from the container build,
+
+```sh
+docker build -f tools/docker/Dockerfile --target artifacts -o artifacts .
+```
+
+build the commands with `cargo build --release -p wsos-cli -p wsos-image`, and
+set `WSOS_REPO` to the checkout, `WSOS_KERNEL` to `artifacts/wsos-kernel`,
+`WSOS_BASE` to `artifacts/bun.base` and `WSOS_IMAGE_TOOL` to the built
+`wsos-image`. QEMU must be installed; on Windows `WSOS_QEMU` names it. `wsos
+deploy` takes the same base from `--base`.
+
 **What runs now, and does a release fit it:**
 
 | What | Command |

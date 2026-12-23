@@ -72,6 +72,14 @@ pub struct Options {
     /// QEMU: раскладка Hetzner (адрес /32, шлюз вне подсети), клиенты — со
     /// своими адресами 198.51.100.x, исходящих наружу нет.
     pub net_lab: bool,
+    /// `wsos try`: образ — пустая машина с базой, приложение приходит в неё
+    /// первым выпуском, как на сервер.
+    pub platform: Option<Platform>,
+}
+
+pub struct Platform {
+    /// Выйти после ответа приложения, а не держать машину.
+    pub once: bool,
 }
 
 /// Порт гостя и порт хоста.
@@ -90,15 +98,20 @@ fn parse_manifest(path: &Path) -> Result<(String, wsos_manifest::Manifest), Stri
 }
 
 /// Что пробросить: консоль SSH, внешние порты программ, порт TLS (и 80 при
-/// TLS — ACME и переадресация).
+/// TLS — ACME и переадресация). С доменами (секции `server`) порты программ
+/// снаружи закрыты: сайты отвечают на 80 и на порту TLS.
 fn forwards(m: &wsos_manifest::Manifest, offset: u32) -> Result<Vec<Forward>, String> {
     let mut want: BTreeMap<u16, String> = BTreeMap::new();
     want.insert(m.ssh_port, "SSH console".into());
+    let sites = !m.servers.is_empty();
+    if sites {
+        want.insert(80, "HTTP".into());
+    }
     for p in &m.programs {
         if p.tls {
             want.insert(m.tls_port, format!("TLS ({})", p.process.name));
             want.entry(80).or_insert_with(|| "HTTP".into());
-        } else if let Some(port) = p.port {
+        } else if let Some(port) = p.port.filter(|_| !sites) {
             want.insert(port, p.process.name.clone());
         }
     }
@@ -128,6 +141,92 @@ fn environment_notes(m: &wsos_manifest::Manifest, lab: bool) -> Vec<String> {
         );
     }
     out
+}
+
+/// Места сертификатов, которым в разработке нужен свой: каталог в секретах
+/// образа и имена. Сервер с ACME — тоже: с действующим сертификатом клиент
+/// никуда не обращается. Иначе каждый запуск просил бы Let's Encrypt выпустить
+/// сертификат на настоящее имя, проверка не проходила бы, а лимит неудач на
+/// имя закрыл бы выпуск и настоящему серверу. Свой каталог ACME
+/// (`acme_directory`) — выбор разработчика: он проверяет сам выпуск.
+fn certificate_places(m: &wsos_manifest::Manifest) -> Vec<(String, Vec<String>)> {
+    use wsos_manifest::server::Certificate;
+    if !m.programs.iter().any(|p| p.tls) {
+        return Vec::new();
+    }
+    if m.servers.is_empty() {
+        return vec![("tls".into(), Vec::new())];
+    }
+    m.servers
+        .iter()
+        .filter(|s| match s.certificate {
+            Certificate::Off => false,
+            Certificate::Acme => m.acme_directory.is_none(),
+            Certificate::File => true,
+        })
+        .map(|s| {
+            let names = s.names.iter().map(|n| n.to_string()).collect();
+            (format!("tls/{}", s.name), names)
+        })
+        .collect()
+}
+
+/// Самоподписанные сертификаты для мест, где разработчик не положил своих
+/// (`.wsos/secrets/tls`). Новые при каждом запуске: нигде, кроме машины
+/// разработки, их не примут.
+fn certificates(m: &wsos_manifest::Manifest, secrets: &Path) -> Result<(), String> {
+    for (place, names) in certificate_places(m) {
+        let dir = secrets.join(&place);
+        if dir.join("cert.pem").exists() || secrets.join("tls/cert.pem").exists() {
+            continue;
+        }
+        mkdir_private(&secrets.join("tls"))?;
+        mkdir_private(&dir)?;
+        let config = dir.join("openssl.cnf");
+        let mut alt = String::from("IP:127.0.0.1,DNS:localhost");
+        for n in &names {
+            alt.push_str(&format!(",DNS:{n}"));
+        }
+        let text = format!(
+            "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n\
+             [dn]\nCN = wsos dev\n[ext]\nsubjectAltName = {alt}\n"
+        );
+        fs::write(&config, text).map_err(|e| format!("{}: {e}", config.display()))?;
+        let out = Command::new("openssl")
+            .current_dir(&dir)
+            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"])
+            .args(["-nodes", "-days", "365", "-config", "openssl.cnf", "-keyout", "key.pem", "-out", "cert.pem"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| {
+                format!("openssl: {e}; install OpenSSL or put cert.pem and key.pem into .wsos/secrets/{place}/")
+            })?;
+        let _ = fs::remove_file(&config);
+        if !out.status.success() {
+            return Err(format!("openssl: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        note!("{place}: self-signed development certificate; the browser will warn about it");
+    }
+    Ok(())
+}
+
+/// Команды, которых нет ни в приложении, ни в базе: забытая сборка или
+/// база другой среды. На машине такая программа просто не запустится.
+fn absent_commands(m: &wsos_manifest::Manifest, archives: &[&[u8]]) -> Result<Vec<String>, String> {
+    let mut have = std::collections::HashSet::new();
+    for a in archives {
+        have.extend(bundle::names(a)?.into_iter().map(|n| n.strip_prefix(b"./").unwrap_or(n)));
+    }
+    Ok(m.processes()
+        .filter_map(|p| {
+            let file = p.command.first()?;
+            let name = file.strip_prefix('/')?;
+            (!have.contains(name.as_bytes())).then(|| {
+                let place = if name.starts_with("app/") { "the application directory" } else { "the base" };
+                format!("{}: {file} is not in {place}", p.name)
+            })
+        })
+        .collect())
 }
 
 /// Стенд сети `--net lab`: процесс `netlab.py serve` и его порты UDP.
@@ -459,7 +558,7 @@ pub struct Dev {
 }
 
 pub fn run(opts: Options) -> Result<(), String> {
-    prepare(opts)?.supervise()
+    prepare(opts)?.supervise(&|_| {})
 }
 
 /// Всё до запуска QEMU: манифест, ключи, ramdisk, образ, диски.
@@ -522,13 +621,23 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
     let _ = fs::remove_dir_all(&secrets);
     copy_tree(&keys.image_secrets(), &secrets)?;
     copy_tree(&opts.dir.join("secrets"), &secrets)?;
+    certificates(&m, &secrets)?;
 
     let mut spec = bundle::Spec::default();
     let layer = bundle::app_layer(&opts.app)?;
+    for what in absent_commands(&m, &[&layer, &base])? {
+        note!("warning: {what}: it will not start");
+    }
     let app_hash = tested::app_hash(&layer);
-    spec.add("rootfs", layer);
+    let image_text = match opts.platform {
+        Some(_) => format!("volume = true\nssh_port = {}\n", m.ssh_port),
+        None => {
+            spec.add("rootfs", layer);
+            manifest_text.clone()
+        }
+    };
     spec.add("secrets", bundle::cpio_secrets(&secrets, false)?);
-    spec.add("manifest", manifest_text.clone().into_bytes());
+    spec.add("manifest", image_text.clone().into_bytes());
     spec.set_base(base);
     spec.append_base = true;
     let ramdisk = run.join("ramdisk");
@@ -636,7 +745,7 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
         forwards,
         console,
         log: Arc::new(Mutex::new(log)),
-        running_manifest: manifest_text,
+        running_manifest: image_text,
         running_app: app_hash,
         manifest: m,
         console_timeout,
@@ -859,6 +968,28 @@ impl Dev {
         Ok(())
     }
 
+    fn release_text(&self) -> Result<String, String> {
+        parse_manifest(&self.opts.manifest).map(|(text, _)| text)
+    }
+
+    /// Приложение ответило успехом (`wsos try`).
+    fn wait_answer(&mut self, qemu: &mut Child) -> Result<String, String> {
+        let url = crate::devtest::check_url(self, None)?;
+        let started = Instant::now();
+        let mut code = 0;
+        while started.elapsed() < self.console_timeout {
+            if qemu.try_wait().map_err(|e| e.to_string())?.is_some() {
+                return Err(format!("the machine stopped: log {}", self.log_path().display()));
+            }
+            code = crate::devtest::http_status(&url);
+            if (200..400).contains(&code) {
+                return Ok(url);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        Err(format!("{url}: no answer (last status {code}); log {}", self.log_path().display()))
+    }
+
     fn banner(&self) {
         note!("machine is up. Ports:");
         for f in &self.forwards {
@@ -878,6 +1009,10 @@ impl Dev {
             self.keys.console_key().display(),
             self.run.join("known_hosts").display()
         );
+        match crate::devtest::check_url(self, None) {
+            Ok(url) => note!("open {url}"),
+            Err(_) => note!("no program or site answers from outside"),
+        }
         if self.opts.watch {
             note!(
                 "watching {} and {}: an edit redeploys; Ctrl+C quits",
@@ -887,7 +1022,12 @@ impl Dev {
         }
     }
 
-    fn supervise(&mut self) -> Result<(), String> {
+    /// `wsos try`: `answered` — когда приложение ответило, с его адресом.
+    pub fn serve(&mut self, answered: impl Fn(&str)) -> Result<(), String> {
+        self.supervise(&answered)
+    }
+
+    fn supervise(&mut self, answered: &dyn Fn(&str)) -> Result<(), String> {
         let mut quick_exits = 0;
         let mut first = true;
         let mut snap = snapshot(&self.opts.app, &self.opts.manifest);
@@ -899,9 +1039,31 @@ impl Dev {
                 let _ = qemu.wait();
             })?;
             if up {
+                if first && self.opts.platform.is_some() && self.running_manifest != self.release_text()? {
+                    note!("the empty machine is up; sending the release");
+                    if self.edit()? {
+                        let _ = qemu.wait();
+                        continue;
+                    }
+                    if self.running_manifest != self.release_text()? {
+                        let _ = qemu.kill();
+                        let _ = qemu.wait();
+                        return Err(format!("the release did not start: log {}", self.log_path().display()));
+                    }
+                }
                 if first {
                     self.banner();
                     first = false;
+                    if let Some(p) = &self.opts.platform {
+                        let once = p.once;
+                        let answer = self.wait_answer(&mut qemu).map(|url| answered(&url));
+                        if once || answer.is_err() {
+                            let _ = qemu.kill();
+                            let _ = qemu.wait();
+                            return answer;
+                        }
+                        note!("the machine stays up; Ctrl+C stops it");
+                    }
                 } else {
                     // После перезагрузки в новый выпуск — подтвердить его.
                     match self.console.output(&["release", "confirm"]) {
@@ -960,6 +1122,12 @@ impl Dev {
                 note!("ssh_port changed, not deploying: restart wsos dev");
                 return Ok(false);
             }
+            // Сертификат разработки кладёт в образ запуск: без него клиент
+            // ACME пошёл бы в настоящий Let's Encrypt.
+            Ok((_, m)) if self.wants_certificate(&m) => {
+                note!("a new HTTPS site, not deploying: restart wsos dev to give it a certificate");
+                return Ok(false);
+            }
             Ok((text, _)) => text,
             Err(e) => {
                 note!("manifest has an error, not deploying: {e}");
@@ -1012,6 +1180,12 @@ impl Dev {
                 Ok(false)
             }
         }
+    }
+
+    fn wants_certificate(&self, m: &wsos_manifest::Manifest) -> bool {
+        let had = certificate_places(&self.manifest);
+        m.programs.iter().any(|p| p.acme)
+            && certificate_places(m).iter().any(|(place, _)| !had.iter().any(|(h, _)| h == place))
     }
 
     fn reboot(&self) -> Result<bool, String> {
@@ -1128,6 +1302,7 @@ pub(crate) fn test_dev(root: &Path, manifest_text: &str) -> Dev {
             echo: false,
             qmp: None,
             net_lab: false,
+            platform: None,
         },
         repo: root.to_path_buf(),
         keys,
@@ -1262,6 +1437,107 @@ port = 3000
         let empty = wsos_manifest::Manifest::parse("").unwrap();
         assert_eq!(forwards(&empty, 65513).unwrap()[0].host, 65535);
         assert!(forwards(&empty, 65514).is_err());
+    }
+
+    const SITE: &str = "\
+volume = true
+
+[program.tls]
+command = [\"/bin/wsos-tls\"]
+profile = \"tls\"
+tls = true
+
+[program.acme]
+command = [\"/bin/wsos-acme\"]
+profile = \"bun\"
+port = 3900
+acme = true
+
+[server.site]
+server_name = [\"example.com\"]
+ssl_certificate = \"acme\"
+root = \"/app/public\"
+
+[server.plain]
+server_name = [\"plain.example.com\"]
+ssl_certificate = \"off\"
+root = \"/app/public\"
+";
+
+    /// С секциями `server` ядро держит снаружи 80, а не порты программ.
+    #[test]
+    fn forwards_of_sites() {
+        let ports = |text: &str| -> Vec<u16> {
+            let m = wsos_manifest::Manifest::parse(text).unwrap();
+            forwards(&m, 8000).unwrap().iter().map(|f| f.guest).collect()
+        };
+        let files = "[server.site]\ndefault_server = true\nroot = \"/app/public\"\n";
+        assert_eq!(ports(files), [22, 80]);
+        assert_eq!(ports(&format!("{APP_MANIFEST}\n{files}")), [22, 80]);
+        assert_eq!(ports(SITE), [22, 80, 443]);
+    }
+
+    #[test]
+    fn development_certificates_keep_acme_quiet() {
+        let m = wsos_manifest::Manifest::parse(SITE).unwrap();
+        let places = certificate_places(&m);
+        assert_eq!(places, [("tls/site".to_string(), vec!["example.com".to_string()])]);
+        let own = wsos_manifest::Manifest::parse(&format!(
+            "acme_directory = \"https://10.0.2.2/dir\"\n{SITE}"
+        ))
+        .unwrap();
+        assert!(certificate_places(&own).is_empty());
+
+        // Свой сертификат разработчика остаётся.
+        let s = Scratch::new("cert");
+        fs::create_dir_all(s.0.join("tls/site")).unwrap();
+        fs::write(s.0.join("tls/site/cert.pem"), "mine").unwrap();
+        certificates(&m, &s.0).unwrap();
+        assert_eq!(fs::read_to_string(s.0.join("tls/site/cert.pem")).unwrap(), "mine");
+        assert!(!s.0.join("tls/site/key.pem").exists());
+
+        if Command::new("openssl").arg("version").output().is_err() {
+            return;
+        }
+        fs::remove_file(s.0.join("tls/site/cert.pem")).unwrap();
+        certificates(&m, &s.0).unwrap();
+        let read = |n: &str| fs::read_to_string(s.0.join("tls/site").join(n)).unwrap();
+        assert!(read("cert.pem").contains("BEGIN CERTIFICATE"));
+        assert!(read("key.pem").contains("PRIVATE KEY"));
+        assert!(!s.0.join("tls/site/openssl.cnf").exists());
+    }
+
+    /// Новый сайт с ACME на ходу остался бы без сертификата разработки.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_new_acme_site_needs_a_restart() {
+        let s = Scratch::new("acme");
+        let dev = test_dev(&s.0, SITE);
+        assert!(!dev.wants_certificate(&dev.manifest));
+        let more = SITE.replace("ssl_certificate = \"off\"", "ssl_certificate = \"acme\"");
+        assert!(dev.wants_certificate(&wsos_manifest::Manifest::parse(&more).unwrap()));
+    }
+
+    #[test]
+    fn absent_commands_are_named() {
+        let s = Scratch::new("absent");
+        fs::create_dir_all(s.0.join("base/bin")).unwrap();
+        fs::create_dir_all(s.0.join("app")).unwrap();
+        fs::write(s.0.join("base/bin/app"), "x").unwrap();
+        let archives = (bundle::cpio(&s.0.join("base")).unwrap(), bundle::app_layer(&s.0.join("app")).unwrap());
+        let absent = |text: &str| {
+            let m = wsos_manifest::Manifest::parse(text).unwrap();
+            absent_commands(&m, &[&archives.0, &archives.1]).unwrap()
+        };
+        assert!(absent(APP_MANIFEST).is_empty());
+        assert_eq!(
+            absent(&APP_MANIFEST.replace("/bin/app", "/bin/node")),
+            ["app: /bin/node is not in the base"]
+        );
+        assert_eq!(
+            absent(&APP_MANIFEST.replace("/bin/app", "/app/server")),
+            ["app: /app/server is not in the application directory"]
+        );
     }
 
     #[test]

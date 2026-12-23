@@ -27,9 +27,9 @@ build_deploy_image() {
     # (вложенные poll без оптимизации), в release — около 75 КиБ.
     if [[ ${BUN:-} == 1 ]]; then
         local tls_bin=
-        # Терминатор: по сертификату из WSOS_TLS_CERT или по манифесту,
-        # который его запускает (сертификат — потом, ssh HOST tls set).
-        if [[ -n ${WSOS_TLS_CERT:-} || ( -n ${MANIFEST:-} && $(grep -c '/bin/wsos-tls' "$MANIFEST") != 0 ) ]]; then
+        # Терминатор, клиент ACME и шлюз — одна сборка: по сертификату из
+        # WSOS_TLS_CERT или по манифесту, который их запускает (сертификат — потом, ssh HOST tls set).
+        if [[ -n ${WSOS_TLS_CERT:-} || ( -n ${MANIFEST:-} && $(grep -cE '"/bin/wsos-(tls|acme|out)"' "$MANIFEST") != 0 ) ]]; then
             tls_bin=$(tools/tls-rs.sh)
         fi
         local rootfs

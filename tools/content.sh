@@ -52,7 +52,9 @@ fi
 
 tmp=$work/content.img
 truncate -s 64M "$tmp"
-echo 'start=2048, type=c' | sfdisk --quiet "$tmp"
+# Это файл, а не диск: без ключа sfdisk в конце сбрасывает кэш всех файловых
+# систем машины (sync) и виснет, если одна из них не отвечает.
+echo 'start=2048, type=c' | sfdisk --quiet --no-tell-kernel "$tmp"
 mkfs.fat -F 32 --offset 2048 -n WS-OS "$tmp" $((63 * 1024)) >/dev/null
 export MTOOLS_SKIP_CHECK=1
 # Время файлов — время изменения исходников (-m), в UTC: FAT не хранит часовой

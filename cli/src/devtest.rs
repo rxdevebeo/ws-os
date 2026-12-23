@@ -264,8 +264,9 @@ fn print_outcome(o: &Outcome) {
     }
 }
 
-/// URL проверки: полный — как есть; путь — на первом порту приложения.
-fn check_url(dev: &Dev, check: Option<&str>) -> Result<String, String> {
+/// URL проверки: полный — как есть; путь — на порту TLS, иначе на первом порту
+/// приложения или сайта.
+pub fn check_url(dev: &Dev, check: Option<&str>) -> Result<String, String> {
     if let Some(c) = check.filter(|c| c.contains("://")) {
         return Ok(c.to_string());
     }
@@ -279,14 +280,15 @@ fn check_url(dev: &Dev, check: Option<&str>) -> Result<String, String> {
     if let Some((_, host, _)) = tls {
         return Ok(format!("https://127.0.0.1:{host}{path}"));
     }
+    let console = dev.manifest().ssh_port;
     dev.ports()
-        .find(|(guest, _, _)| *guest != 22 && *guest != 80)
+        .find(|(guest, _, _)| *guest != console)
         .map(|(_, host, _)| format!("http://127.0.0.1:{host}{path}"))
         .ok_or_else(|| "the manifest has no app port: pass --check URL".into())
 }
 
 /// Код ответа HTTP, 0 — нет ответа.
-fn http_status(url: &str) -> u16 {
+pub fn http_status(url: &str) -> u16 {
     Command::new("curl")
         .args([
             "-sk",

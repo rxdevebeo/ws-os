@@ -262,7 +262,8 @@ failover IP) are declared per family.
 - The network and most system calls are served by CPU 0; programs run on all
   CPUs.
 - Physical network cards: Intel e1000, e1000e and igb only.
-- The kernel is built on Linux or WSL2 only.
+- The kernel is built on Linux or WSL2 only; elsewhere, inside
+  [a container](#without-linux).
 
 ## Quick start
 
@@ -275,50 +276,66 @@ sudo apt install qemu-system-x86 ovmf fdisk dosfstools mtools openssl openssh-cl
 Install Rust with [rustup](https://rustup.rs); the toolchain version is pinned in
 `rust-toolchain.toml` and is fetched by the first build.
 
-Build the system and start it in QEMU:
+Build the system, start an empty machine in QEMU, deploy an example to it and
+wait for its answer:
 
 ```bash
-tools/build.sh && tools/qemu.sh
+tools/wsos try
 ```
 
-The test server answers at `http://127.0.0.1:8080/`.
+The example stays in `wsos-try/` and answers at `http://127.0.0.1:11000/` until
+you press Ctrl+C. The first run downloads the runtime and builds the kernel.
 
 ### Run your own application
 
-Create `server.js`:
-
-```js
-Bun.serve({ port: 3000, fetch() { return new Response("ok"); } });
-```
-
-And `wsos.toml` next to it:
-
-```toml
-volume = true
-
-[program.app]
-command = ["/bin/bun", "/app/server.js"]
-profile = "bun"
-port = 3000
-```
-
-From that directory, with `WSOS` as the path to this repository:
+In the directory of your application, new or existing, with `WSOS` as the path
+to this repository:
 
 ```bash
-$WSOS/tools/wsos check "$PWD/wsos.toml"
+$WSOS/tools/wsos init
 ```
+
+It asks what the site runs on (static files, Bun, Node.js, PHP, Python or Go),
+its domain, database, outside services and memory, and writes `wsos.toml`. If
+there is no code yet, it adds a small application. The same without questions:
+
+```bash
+$WSOS/tools/wsos init --scenario php --database mariadb --domain example.com
+```
+
+Then start it:
 
 ```bash
 $WSOS/tools/wsos dev --manifest wsos.toml
 ```
 
-The application answers at `http://127.0.0.1:11000/`: guest ports are shifted by
-8000. Changed files are deployed to the running machine within seconds. Then test
-the application against resets, power loss and a broken network:
+The command prints the address: guest ports are shifted by 8000, so port 3000
+answers at `http://127.0.0.1:11000/`. Changed files are deployed to the running
+machine within seconds. Then test the application against resets, power loss and
+a broken network:
 
 ```bash
 $WSOS/tools/wsos dev test --manifest wsos.toml --quick
 ```
+
+### Without Linux
+
+On macOS or Windows, or without Rust, build the `wsos-dev` image. The kernel and
+the Bun base are built inside it:
+
+```bash
+docker build -t wsos-dev -f tools/docker/Dockerfile .
+```
+
+```bash
+docker run --rm -it -e HOME=/app -v "$PWD:/app" -p 3000:3000 wsos-dev try
+```
+
+The example answers at `http://127.0.0.1:3000/`. For your own project replace
+`try` with `init`, then with `dev --manifest wsos.toml`; an HTTPS site also needs
+`-p 443:443`, a static one `-p 80:80`. The image has Bun only: PHP, Node.js and
+Python need `tools/wsos` on Linux or WSL2. So far this path has been tested with
+Docker on Linux only.
 
 ### Deploy
 

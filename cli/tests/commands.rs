@@ -3946,3 +3946,38 @@ fn deploy_through_a_forwarded_ssh_port_asks_for_the_new_one() {
     let last = calls.lines().last().unwrap();
     assert!(last.starts_with("-p 2244 -o HostKeyAlias=[192.0.2.1]:2233 "), "{last}");
 }
+
+/// Мастер без терминала: проект, который принимает `wsos check`; второй запуск
+/// ничего не меняет.
+#[test]
+fn init_writes_a_project_once() {
+    let dir = Scratch::new();
+    let out = wsos(&dir.0, &["init", "shop", "--scenario", "node", "--database", "sqlite", "--domain", "example.com"]);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("created wsos.toml") && said.contains("cd shop"), "{said}");
+    assert!(said.contains("open https://127.0.0.1:8443/"), "{said}");
+    assert!(wsos(&dir.0, &["check", "shop/wsos.toml"]).status.success());
+    let before = fs::read(dir.0.join("shop/wsos.toml")).unwrap();
+    let again = wsos(&dir.0, &["init", "shop", "--yes"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(fs::read(dir.0.join("shop/wsos.toml")).unwrap(), before);
+
+    let bad = wsos(&dir.0, &["init", "other", "--memory", "1"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--memory: memory_mib: 16.."));
+    assert!(!dir.0.join("other").exists());
+}
+
+/// `try` готовит пример до запуска машины и не принимает сценарий для чужого
+/// проекта.
+#[test]
+fn try_makes_the_example_first() {
+    let dir = Scratch::new();
+    let out = wsos(&dir.0, &["try", "--base", "missing"]);
+    assert!(!out.status.success());
+    assert!(dir.0.join("wsos-try/server.js").exists());
+    let out = wsos(&dir.0, &["try", "--base", "missing", "--scenario", "go"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has a wsos.toml already"));
+}

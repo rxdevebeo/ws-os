@@ -12,7 +12,8 @@
 #   VENV     окружение с пакетами (tools/pylibs-trace.sh, requirements.lock),
 #            по умолчанию ~/.cache/wsos/pylibs/venv
 #   PY_PKGS  дистрибутивы (с зависимостями), по умолчанию — набор теста
-#            tools/test-python.sh
+#            tools/test-python.sh; пустая строка — без пакетов, VENV не нужно
+#   TLS_BIN  терминатор TLS — как у tools/bun-rootfs.sh
 #   PY_APP   каталог приложения для /app, по умолчанию userland/python; если
 #            в нём есть djapp/manage.py — собирается статика Django
 #   ROOTFS   каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-python (пересоздаётся)
@@ -24,15 +25,18 @@ built=${WSOS_TARGET_DIR:-$cache/target}
 PY=${PY:-/usr/bin/python3.12}
 VENV=${VENV:-$cache/pylibs/venv}
 rootfs=${ROOTFS:-$built/rootfs-python}
-PY_PKGS=${PY_PKGS:-fastapi uvicorn uvloop httptools python-multipart django whitenoise sqlalchemy orjson msgspec cryptography bcrypt argon2-cffi pyjwt}
+PY_PKGS=${PY_PKGS-fastapi uvicorn uvloop httptools python-multipart django whitenoise sqlalchemy orjson msgspec cryptography bcrypt argon2-cffi pyjwt}
 [[ -x $PY ]] || { echo "нет $PY" >&2; exit 3; }
-[[ -x $VENV/bin/python ]] || { echo "нет окружения $VENV (tools/pylibs-trace.sh)" >&2; exit 3; }
+[[ -n $PY_PKGS ]] || VENV=
+[[ -z $VENV || -x $VENV/bin/python ]] || { echo "нет окружения $VENV (tools/pylibs-trace.sh)" >&2; exit 3; }
 ver=$("$PY" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
-venv_ver=$("$VENV/bin/python" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
-[[ $ver == "$venv_ver" ]] || { echo "версии $PY ($ver) и $VENV ($venv_ver) разные" >&2; exit 3; }
+if [[ -n $VENV ]]; then
+    venv_ver=$("$VENV/bin/python" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
+    [[ $ver == "$venv_ver" ]] || { echo "версии $PY ($ver) и $VENV ($venv_ver) разные" >&2; exit 3; }
+    site=$("$VENV/bin/python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+fi
 stdlib=$("$PY" -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
 dynload=$("$PY" -I -c 'import sysconfig; print(sysconfig.get_path("platstdlib"))')/lib-dynload
-site=$("$VENV/bin/python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 
 rm -rf "$rootfs"
 mkdir -p "$rootfs/usr/bin" "$rootfs/usr/lib/python$ver" "$rootfs/usr/lib/python3/dist-packages" \
@@ -56,7 +60,7 @@ done
 
 # Пакеты: файлы дистрибутивов из RECORD с зависимостями (маркеры — по
 # этой системе, extras не берутся). Переводы (.po, .mo) не нужны.
-"$VENV/bin/python" -I - "$site" "$rootfs/usr/lib/python3/dist-packages" $PY_PKGS <<'PY'
+[[ -z $VENV ]] || "$VENV/bin/python" -I - "$site" "$rootfs/usr/lib/python3/dist-packages" $PY_PKGS <<'PY'
 import importlib.metadata as md, os, shutil, sys
 try:
     from packaging.requirements import Requirement
@@ -103,7 +107,7 @@ PY
 # Приложение (по умолчанию — приложения теста) и статика Django.
 cp -r "${PY_APP:-userland/python}/." "$rootfs/app/"
 find "$rootfs/app" -name __pycache__ -prune -exec rm -rf {} +
-if [[ -f $rootfs/app/djapp/manage.py ]]; then
+if [[ -n $VENV && -f $rootfs/app/djapp/manage.py ]]; then
     data_dir=$(mktemp -d)
     trap 'rm -rf -- "$data_dir"' EXIT
     (cd "$rootfs/app/djapp" && DATA_DIR=$data_dir PYTHONDONTWRITEBYTECODE=1 \
@@ -132,6 +136,12 @@ find "$rootfs/usr" \( -name '*.so' -o -name '*.so.*' -o -name "python$ver" \) -t
     done
 cp -L /lib64/ld-linux-x86-64.so.2 "$rootfs/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
 ln -sf /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$rootfs/lib64/ld-linux-x86-64.so.2"
+if [[ -n ${TLS_BIN:-} ]]; then
+    mkdir -p "$rootfs/bin"
+    for bin in wsos-tls wsos-acme wsos-out; do
+        cp "$(dirname "$TLS_BIN")/$bin" "$rootfs/bin/$bin"
+    done
+fi
 # База часовых поясов: без неё даже ZoneInfo("UTC") падает (Healthchecks).
 tools/zoneinfo.sh "$rootfs"
 printf 'Hello from the WS-OS Python rootfs!\n' >"$rootfs/etc/motd"
