@@ -21,12 +21,13 @@ class Recipe(NodeApp):
         env = {"N8N_USER_FOLDER": "/data", "N8N_LISTEN_ADDRESS": "127.0.0.1", "N8N_PORT": "{PORT}", "N8N_ENCRYPTION_KEY": self.pw, "N8N_SECURE_COOKIE": "false", "N8N_EDITOR_BASE_URL": self.site, "WEBHOOK_URL": self.site, "N8N_DIAGNOSTICS_ENABLED": "false",
                "N8N_VERSION_NOTIFICATIONS_ENABLED": "false", "N8N_TEMPLATES_ENABLED": "false", "N8N_PERSONALIZATION_ENABLED": "false", "N8N_HIRING_BANNER_ENABLED": "false", "N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS": "false", "N8N_COMMUNITY_PACKAGES_ENABLED": "false",
                "N8N_RUNNERS_BROKER_PORT": str(5700 + self.port % 100)}
+        extra = {"own": True, "fds": 4096, "kernel_heap_kib": 16384, "listen": [str(5700 + self.port % 100)]}  # порт исполнителей; при старте открывает разом тысячу файлов интерфейса
         if v == "l":
-            return {"": self.run(env | {"DB_TYPE": "sqlite", "DB_SQLITE_POOL_SIZE": "2"})}
+            return {"": self.run(env | {"DB_TYPE": "sqlite", "DB_SQLITE_POOL_SIZE": "2"}, **extra)}
         env |= {"DB_TYPE": "postgresdb", "DB_POSTGRESDB_HOST": t.host, "DB_POSTGRESDB_PORT": "5432", "DB_POSTGRESDB_DATABASE": "n8n", "DB_POSTGRESDB_USER": "n8n", "DB_POSTGRESDB_PASSWORD": self.pw,
                 "EXECUTIONS_MODE": "queue", "QUEUE_BULL_REDIS_HOST": t.host, "QUEUE_BULL_REDIS_PORT": "6379", "QUEUE_BULL_REDIS_PASSWORD": self.pw, "QUEUE_BULL_REDIS_DB": str(self.db)}
-        worker = self.run(env | {"N8N_RUNNERS_BROKER_PORT": str(5800 + self.port % 100)})
-        return {"": self.run(env), "worker": worker | {"command": [*worker["command"], "worker"], "data": None}}
+        worker = self.run(env | {"N8N_RUNNERS_BROKER_PORT": str(5800 + self.port % 100)}, listen=[str(5800 + self.port % 100)], own=True)
+        return {"": self.run(env, **extra), "worker": worker | {"command": [*worker["command"], "worker"], "data": None}}
 
     def setup(self, s):
         s.http.headers["browser-id"] = "stand"

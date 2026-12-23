@@ -22,7 +22,8 @@ class Recipe(NodeApp):
         env = {"MONGO_URL": f"{base}/rocket?authSource=admin&replicaSet=rs0", "MONGO_OPLOG_URL": f"{base}/local?authSource=admin&replicaSet=rs0", "ROOT_URL": self.site, "PORT": "{PORT}", "BIND_IP": "127.0.0.1", "DEPLOY_METHOD": "docker", "HOME": "/data",
                "ADMIN_USERNAME": "root1", "ADMIN_PASS": self.pw, "ADMIN_EMAIL": "root@example.com", "Accounts_AvatarStorePath": "/data/uploads", "OVERWRITE_SETTING_Show_Setup_Wizard": "completed", "OVERWRITE_SETTING_API_Enable_Rate_Limiter": "false",
                "OVERWRITE_SETTING_Accounts_TwoFactorAuthentication_Enabled": "false", "OVERWRITE_SETTING_Statistics_reporting": "false", "OVERWRITE_SETTING_Update_EnableChecker": "false"}
-        return {"": self.run(env)}
+        link = str(5900 + self.port % 100)
+        return {"": self.run(env | {"TCP_PORT": link}, listen=[link])}  # порт обмена между копиями; запечатывание ждёт и его
 
     def setup(self, s):
         a = s.http("POST", "/api/v1/login", {"user": "root1", "password": s.pw}, timeout=60).json["data"]

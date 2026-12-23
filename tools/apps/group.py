@@ -380,6 +380,8 @@ def manifest(group, apps, public, old=False):
                 keys["outbound"] = [target.rule(s) for s in app.services] + (["dns"] if public else [])
             if app.dns:
                 keys["outbound"] = list(dict.fromkeys([*keys.get("outbound", []), "dns"]))
+            if keys.pop("own", False):  # программа ходит на свои же порты listen
+                keys["outbound"] = [*keys.get("outbound", []), *(f"127.0.0.1:{x}" for x in keys["listen"])]
             if keys.get("data") is None:
                 keys.pop("data", None)
             body = "\n".join(f"{k} = {toml(x)}" for k, x in keys.items() if x is not None)
