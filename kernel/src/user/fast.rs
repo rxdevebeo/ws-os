@@ -42,7 +42,9 @@ use super::files::{FileKind, OpenFile};
 use super::signal::ThreadSig;
 use super::socket;
 use super::trap::UserContext;
+use super::uaddr::Pages;
 use super::{Process, vm};
+use crate::memory::PAGE_SIZE;
 use crate::memprof::{Op, Timer};
 use crate::metrics;
 use crate::sync::IrqMutex;
@@ -57,6 +59,7 @@ use wsos_gateway::ring3;
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_WRITEV: u64 = 20;
+const SYS_MREMAP: u64 = 25;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
 const SYS_EPOLL_WAIT: u64 = 232;
@@ -66,6 +69,7 @@ const SYS_FUTEX: u64 = 202;
 const SYS_CLOCK_GETTIME: u64 = 228;
 
 const EAGAIN: i64 = 11;
+const ENOMEM: i64 = 12;
 const ETIMEDOUT: i64 = 110;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
@@ -323,6 +327,7 @@ pub fn eligible(nr: u64) -> bool {
         SYS_READ
             | SYS_WRITE
             | SYS_WRITEV
+            | SYS_MREMAP
             | SYS_SENDTO
             | SYS_RECVFROM
             | SYS_EPOLL_WAIT
@@ -415,6 +420,7 @@ fn call(
         SYS_SENDTO => send(proc, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8),
         SYS_WRITE => send(proc, &mem, g.rdi, g.rsi, g.rdx, 0, 0),
         SYS_WRITEV => writev(proc, &mem, g.rdi, g.rsi, g.rdx),
+        SYS_MREMAP => mremap(proc, g.rdi, g.rsi, g.rdx, g.r10),
         SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
             let timeout = if (g.r10 as i32) < 0 {
                 None
@@ -470,6 +476,33 @@ fn call(
         }
         _ => None,
     }
+}
+
+/// Рост на месте, для которого места нет: `ENOMEM`, а где области нет —
+/// `EFAULT`. Так musl ищет конец стека главного потока (`pthread_getattr_np`):
+/// по вызову на страницу, 8192 на 32 МиБ. Всё, что меняет отображения, — на
+/// CPU 0 ([`super::syscall`]), как и занятое пространство: его владелец может
+/// ждать вывода этого ядра (`smp::evict`).
+fn mremap(proc: &Process, old: u64, old_len: u64, new_len: u64, flags: u64) -> Option<i64> {
+    if flags != 0 || !old.is_multiple_of(PAGE_SIZE) {
+        return None;
+    }
+    let cur = Pages::new(old, old_len)?;
+    let end = old
+        .checked_add(new_len)?
+        .checked_next_multiple_of(PAGE_SIZE)?;
+    if end <= cur.end() {
+        return None;
+    }
+    let space = proc.space.try_lock()?;
+    let Some(area) = space.vma_at(old) else {
+        return Some(-EFAULT);
+    };
+    if area.end < cur.end() {
+        return None;
+    }
+    let grow = Pages::between(cur.end(), end)?;
+    (!space.is_free(grow)).then_some(-ENOMEM)
 }
 
 /// Часы реального и монотонного времени; время процессора — на CPU 0

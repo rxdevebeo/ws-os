@@ -522,6 +522,28 @@ static void splices(void) {
     puts("ABI splice moves data through pipes");
 }
 
+// How musl finds the end of the main stack (pthread_getattr_np): one page at a
+// time, ENOMEM while the next page is taken, EFAULT below the area.
+static void remap_probe(void) {
+    size_t size = (size_t)sysconf(_SC_PAGESIZE);
+    enum { COUNT = 2048 };
+    char *area = mmap(NULL, (COUNT + 1) * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    require(area != MAP_FAILED && munmap(area, size) == 0, "mmap area to probe");
+    char *top = area + (COUNT + 1) * size;
+    size_t pages = 1;
+    while (mremap(top - (pages + 1) * size, size, 2 * size, 0) == MAP_FAILED && errno == ENOMEM)
+        ++pages;
+    require(errno == EFAULT && pages == COUNT, "mremap probe finds the end of the area");
+    // Free room below a kept page: the probe grows it.
+    require(munmap(top - 2 * size, size) == 0, "make room");
+    char *kept = top - 3 * size;
+    kept[0] = 'k';
+    require(mremap(kept, size, 2 * size, 0) == kept && kept[0] == 'k' && kept[size] == 0,
+            "mremap grows in place");
+    require(munmap(area + size, COUNT * size) == 0, "munmap probed");
+    puts("ABI mremap probe finds the end of an area");
+}
+
 static void remap_moves(void) {
     size_t size = (size_t)sysconf(_SC_PAGESIZE);
     // The rest of the mapping leaves no room to grow in place.
@@ -942,6 +964,7 @@ int main(int argc, char **argv) {
     waits_for_signals();
     resource_usage();
     shared_past_eof();
+    remap_probe();
     remap_moves();
     splices();
     int_arguments();
