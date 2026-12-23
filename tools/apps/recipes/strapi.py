@@ -28,6 +28,8 @@ class Recipe(NodeApp):
     entry = "stand.cjs"
     memory = 768
     health = "/_health"
+    synced = "last"
+    usual = r"\.strapi-updater\.json"  # отметка о проверке обновлений рядом с кодом
 
     def build(self, b):
         for path, text in FILES.items():

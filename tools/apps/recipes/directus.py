@@ -27,7 +27,7 @@ class Recipe(NodeApp):
             env |= {"DB_CLIENT": "pg", "DB_HOST": t.host, "DB_PORT": "5432", "DB_DATABASE": "directus", "DB_USER": "directus", "DB_PASSWORD": self.pw,
                     "CACHE_ENABLED": "true", "CACHE_AUTO_PURGE": "true", "CACHE_STORE": "redis", "REDIS": f"redis://:{self.pw}@{t.host}:6379/{self.db}"}
         web = self.run(env)
-        return {"": web | {"command": [*web["command"], "start"]}, "bootstrap": web | {"command": [*web["command"], "bootstrap"], "job": True}}
+        return {"": web | {"command": [*web["command"], "start"]}, "bootstrap": web | {"command": [*web["command"], "bootstrap"], "job": True, "kernel_heap_kib": 8192}}
 
     def setup(self, s):
         s.http.headers["Authorization"] = "Bearer " + s.http("POST", "/auth/login", {"email": "root@example.com", "password": s.pw}).json["data"]["access_token"]

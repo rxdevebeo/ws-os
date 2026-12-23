@@ -44,7 +44,7 @@ class Recipe(NodeApp):
         t = self.target
         env = {"DATABASE_URL": f"postgres://medusa:{self.pw}@{t.host}:5432/medusa", "REDIS_URL": f"redis://:{self.pw}@{t.host}:6379/{self.db}", "SITE_URL": self.site, "SECRET": self.pw, "PORT": "{PORT}", "HOST": "127.0.0.1", "MEDUSA_DISABLE_TELEMETRY": "true", "MEDUSA_FF_ANALYTICS": "false"}
         web = self.run(env)
-        call = lambda *a: web | {"command": [*web["command"], *a], "job": True}
+        call = lambda *a: web | {"command": [*web["command"], *a], "job": True, "kernel_heap_kib": 8192}  # у задания по умолчанию 2 МиБ: ENOBUFS
         return {"migrate": call("db:migrate"), "user": call("user", "-e", "root@example.com", "-p", self.pw), "": web | {"command": [*web["command"], "start"]}}
 
     def setup(self, s):

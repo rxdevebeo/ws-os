@@ -233,7 +233,10 @@ class App:
     variants = ("l", "p")
     public = False  # есть ли вариант T
     dns = False     # сервису нужны имена и без варианта T
-    synced = True   # подтверждает запись после fsync; False — может потерять последние секунды
+    # Подтверждает запись после fsync. False — сброс питания отнимает последние
+    # секунды, "last" — одну последнюю запись: SQLite с журналом DELETE не
+    # синхронизирует каталог после его удаления (это режим EXTRA).
+    synced = True
     usual = ""      # отказы в логе, которые сервису не мешают: образец
 
     # Сборка: файлы — в b.out, в выпуске это /app/ИМЯ.
@@ -664,11 +667,10 @@ def fault(states, act, settle=60, power=False):
                             break
             except Exception as e:
                 r["error"] = "проверка записей: " + short(e)
-        if lost and power and not s.app.synced:
-            # Программа не зовёт fsync: последние секунды до сброса питания том не обещает.
+        if lost and power and s.app.synced is not True:
             at = sorted([began, *s.times.values()])
             off = max(zip(at, at[1:]), key=lambda x: x[1] - x[0])[0]  # перед самым долгим молчанием
-            tail = [m for m in lost if off - 6 <= s.times[m] <= off]
+            tail = [m for m in lost if off - (6 if s.app.synced is False else 0) <= s.times[m] <= off]
             r["unsynced"], lost = len(tail), [m for m in lost if m not in tail]
         if lost:
             r["error"] = f"потеряно {len(lost)}{'+' * (len(lost) == 3)} из {len(s.confirmed)}: {lost}"
