@@ -186,6 +186,16 @@ wait_log "boot: WARNING: the previous boot ended with a kernel failure after [0-
     fail "отчёт прошлой загрузки не прочитан: $(grep -a 'boot\|crash' "$log" | tail -3)"
 [[ $(metric boot_kernel_failed) == 1 ]] || fail "boot_kernel_failed=$(metric boot_kernel_failed)"
 echo "ok   сбой ядра (сторож CPU 0): отчёт записан на диск тома, после загрузки — в логе и boot_kernel_failed=1"
+# Следующая загрузка: отчёт не погашен, но сбой был не в прошлой.
+kill $qemu
+wait $qemu 2>/dev/null || true
+cp "$log" "$log.boot3a"
+start_server volume
+wait_log "boot: WARNING: the report of a kernel failure at .* is still kept" 30 ||
+    fail "старый отчёт не назван старым: $(grep -a 'boot\|crash' "$log" | tail -3)"
+grep -aq "the previous boot ended with a kernel failure" "$log" && fail "старый отчёт выдан за сбой прошлой загрузки"
+[[ $(metric boot_kernel_failed) == 1 ]] || fail "непогашенный отчёт: boot_kernel_failed=$(metric boot_kernel_failed)"
+echo "ok   непогашенный отчёт: следующая загрузка называет время сбоя и не выдаёт его за новый"
 
 # Паника на другом ядре (сборка ap-panic-test, два ядра): диск обслуживает
 # CPU 0, отчёт он пишет по NMI от упавшего ядра. Свой чистый том: на прежнем

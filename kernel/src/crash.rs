@@ -71,6 +71,9 @@ const AP_WAIT_SAVING_US: u64 = 5 * AP_WAIT_US;
 
 /// Байт заголовка: ранний этап этой загрузки начат и не закончен.
 const OPEN: usize = 33;
+/// Байт заголовка: отчёт уже показан загрузкой, которая подключила том.
+/// Следующие не выдают старый сбой за сбой прошлой загрузки.
+const SHOWN: usize = 34;
 /// Байты заголовка: сбоев раннего этапа подряд до этой загрузки.
 const EARLY_COUNT: core::ops::Range<usize> = 48..52;
 
@@ -85,7 +88,18 @@ static REPORT_READ: AtomicBool = AtomicBool::new(false);
 struct Report {
     uptime_ms: u64,
     unix: u64,
+    /// Его уже показала одна из прошлых загрузок.
+    old: bool,
     text: String,
+}
+
+/// Когда был сбой: часы могли быть ещё не выставлены.
+fn when(unix: u64) -> String {
+    if unix == 0 {
+        String::from("unknown time")
+    } else {
+        alloc::format!("{} UTC", crate::clock::format(unix.saturating_mul(1_000_000)))
+    }
 }
 
 static PREVIOUS: IrqMutex<Option<Report>> = IrqMutex::new("crash report", None);
@@ -250,10 +264,11 @@ pub fn early_done() {
     if !dev.idle() || dev.read(START, &mut b).is_err() || &b[..8] != MAGIC {
         return;
     }
-    if b[OPEN] == 0 && b[EARLY_COUNT] == [0; 4] {
+    if b[OPEN] == 0 && b[EARLY_COUNT] == [0; 4] && b[SHOWN] == 1 {
         return;
     }
     b[OPEN] = 0;
+    b[SHOWN] = 1;
     b[EARLY_COUNT].copy_from_slice(&[0; 4]);
     if dev.write(START, &b).is_err() || dev.flush().is_err() {
         log!(
@@ -290,6 +305,7 @@ fn read_report(disk: &mut Device) {
         let uptime_ms = u64::from_le_bytes(b[16..24].try_into().unwrap_or_default());
         let unix = u64::from_le_bytes(b[24..32].try_into().unwrap_or_default());
         let sum = u64::from_le_bytes(b[40..48].try_into().unwrap_or_default());
+        let old = b[SHOWN] == 1;
         let mut text = alloc::vec::Vec::with_capacity(len);
         let mut block = Box::new([0u8; BLOCK]);
         let mut ok = true;
@@ -323,19 +339,28 @@ fn read_report(disk: &mut Device) {
                 Some(i) => String::from(lines[i]),
                 None => String::new(),
             };
-            log!(
-                "boot",
-                "WARNING: the previous boot ended with a kernel failure after {} s: {last} (ssh HOST boot crash; boot clear hides it)",
-                uptime_ms / 1000
-            );
-            crate::audit::record(
-                "boot",
-                &alloc::format!("previous boot failed after {} s: {last}", uptime_ms / 1000),
-            );
+            if old {
+                log!(
+                    "boot",
+                    "WARNING: the report of a kernel failure at {} is still kept, the previous boot did not add one (ssh HOST boot crash; boot clear hides it)",
+                    when(unix)
+                );
+            } else {
+                log!(
+                    "boot",
+                    "WARNING: the previous boot ended with a kernel failure after {} s: {last} (ssh HOST boot crash; boot clear hides it)",
+                    uptime_ms / 1000
+                );
+                crate::audit::record(
+                    "boot",
+                    &alloc::format!("previous boot failed after {} s: {last}", uptime_ms / 1000),
+                );
+            }
             crate::metrics::BOOT_KERNEL_FAILED.set(1);
             *PREVIOUS.lock() = Some(Report {
                 uptime_ms,
                 unix,
+                old,
                 text,
             });
         } else {
@@ -534,9 +559,10 @@ pub fn text(lines: usize) -> String {
     let mut t = String::new();
     let _ = writeln!(
         t,
-        "KERNEL FAILURE in the previous boot: after {} s, unix time {} (boot clear hides it)",
+        "KERNEL FAILURE in {} boot: after {} s, at {} (boot clear hides it)",
+        if r.old { "an earlier" } else { "the previous" },
         r.uptime_ms / 1000,
-        r.unix
+        when(r.unix)
     );
     let all: alloc::vec::Vec<&str> = r.text.lines().collect();
     let from = if lines == 0 {
