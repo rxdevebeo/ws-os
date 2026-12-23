@@ -55,7 +55,7 @@ fn note_peak(p: &Process) {
 
 /// Выход процесса программы: точный пик его кучи ядра.
 pub fn note_exit(p: &Process) {
-    if p.policy.program.is_none() {
+    if p.policy.data.is_none() {
         return;
     }
     let (_, peak) = p.heap.usage();
@@ -179,10 +179,10 @@ impl Process {
     }
 }
 
-/// Процессы программ манифеста; у процессов ядра (SSH, HTTP) — свои пределы.
+/// Процессы программ и заданий манифеста; у процессов ядра (SSH, HTTP) — свои пределы.
 fn programs(mut f: impl FnMut(&Process)) {
     each_process(|p| {
-        if p.policy.program.is_some() {
+        if p.policy.data.is_some() {
             f(p);
         }
     });

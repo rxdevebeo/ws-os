@@ -886,9 +886,10 @@ impl<'d, F: FileData> Tree<'d, F> {
 
     /// Имён в области `dir` (путь глазами ядра) и её предел.
     pub fn area_names(&self, dir: &str) -> Option<(usize, usize)> {
+        let key = self.raw_key(Cow::Borrowed(dir));
         self.areas
             .iter()
-            .find(|a| a.prefix.strip_suffix('/') == Some(dir))
+            .find(|a| a.prefix.strip_suffix('/') == Some(&*key))
             .map(|a| (a.used, a.limit))
     }
 

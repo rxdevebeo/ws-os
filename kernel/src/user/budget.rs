@@ -39,6 +39,8 @@ pub struct HeapBudget {
     background: bool,
     /// Отказов `connect` из-за кучи ([`HeapBudget::connect_refused`]).
     refused: AtomicU64,
+    /// Сколько просила последняя запись, которая не поместилась; 0 — нет.
+    lacked: AtomicU64,
     /// Большие буферы приёма исходящих соединений (`config::OUT_RX_GROW`): ещё
     /// столько же, сколько предел, и сверх него — выросшее соединение не отнимает места у
     /// следующих, пул открывается целиком и после большой выборки. Не больше
@@ -66,6 +68,7 @@ impl HeapBudget {
             limit,
             background,
             refused: AtomicU64::new(0),
+            lacked: AtomicU64::new(0),
             grown: Arc::new(RxAllowance::new(
                 limit.min(crate::memory::heap_size() / 16) as usize,
             )),
@@ -106,7 +109,19 @@ impl HeapBudget {
     /// Записывает `bytes` на процесс, если не превышен ни его предел, ни
     /// запас кучи ядра. `None` — отказ (вызов отвечает ENOBUFS/ENOMEM/EAGAIN).
     pub fn charge(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
-        self.charge_within(bytes, |limit| limit)
+        let charge = self.charge_within(bytes, |limit| limit);
+        if charge.is_none() {
+            self.lacked.store(bytes, Ordering::Relaxed);
+        }
+        charge
+    }
+
+    /// Чего не хватило последней отклонённой записи; второй раз — `None`.
+    pub fn take_refused(&self) -> Option<&'static str> {
+        match self.lacked.swap(0, Ordering::Relaxed) {
+            0 => None,
+            bytes => Some(self.shortage(bytes)),
+        }
     }
 
     /// То же для буферов соединения: запас [`CONN_SPARE`] остаётся потокам.

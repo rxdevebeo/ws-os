@@ -26,3 +26,10 @@ outbound = ["127.0.0.1:3000"]
 env = ["QUOTA_NAME=small"]
 data_mib = 4
 data_files = 20
+
+# Пределы действуют и на задания: их видно в логе так же, как у программ.
+[job.filler]
+command = ["/bin/bun", "/app/quota-job.js"]
+profile = "bun"
+before = "small"
+data_files = 20

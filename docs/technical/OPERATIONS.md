@@ -233,6 +233,7 @@ their own: `ssh HOST files export > files.tar` and `ssh HOST db export > db.tar`
 | A program hangs | `ssh HOST restart app` |
 | A program seems to be captured | `ssh HOST quarantine app`; then fix it, deploy and lift the quarantine |
 | Not enough memory | `ssh HOST budgets` and `ssh HOST pressure` |
+| A program reports `No space left on device`, `Too many open files` or cannot allocate memory | The program log names the limit: `app[7]: data_files is used up: 30000 of 30000 (ENOSPC)`. Raise that manifest key, or look for a leak. "Of this machine" in that line means the machine is too small, not the key |
 | A program cannot connect somewhere | `ssh HOST rules`; the refusal is also in the program log |
 | `status` shows `not-saved` | Repeat the command that was not saved: `ssh HOST quarantine app`, `ssh HOST release key revoke SHA256:…` |
 | `status` shows `vault-locked` | `ssh HOST vault recover < spare.txt` ([details](#the-vault-key-in-the-tpm)) |

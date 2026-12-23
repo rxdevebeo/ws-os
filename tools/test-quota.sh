@@ -5,6 +5,7 @@
 #     продолжает фиксировать транзакции;
 #   - hog создаёт имена до отказа — то же;
 #   - data_mib и data_files своей области: отказ на них;
+#   - какой предел сработал, сказано в логе — и у программ, и у задания;
 #   - перенос файла в /data мимо счёта — EXDEV;
 #   - диск ступенями медленнее (QMP): p99 транзакции рядом с массовой записью
 #     соседа — против одиночной на той же скорости, сосед продвигается;
@@ -49,8 +50,19 @@ ready() {
     fail "база не отвечает"
 }
 
+# Какой предел сработал — в логе, с ключом манифеста (user/exhausted.rs).
+named() { # процесс, образец
+    wait_log "$1\[[0-9]*\]: $2" 10 || fail "в логе нет «$1: $2»: $(grep -a 'is used up\|no room for' "$log" | tail -5)"
+}
+
 start_server quota
 ready
+
+wait_log "quota-filler: names stopped" 120 || fail "задание filler не остановлено пределом"
+[[ $(last "quota-filler: names") == *ENOSPC* ]] || fail "$(last "quota-filler: names")"
+named filler "data_files is used up: 2[0-9]* of 20 (ENOSPC)"
+wait_log "WARNING: filler\[[0-9]*\]: data_files at" 20 || fail "нет предупреждения о бюджете задания"
+echo "ok   задание filler: предел data_files назван в логе, бюджет задания наблюдается"
 
 phase hog fill
 wait_log "quota-hog: fill stopped" 240 || fail "заполнение не остановлено"
@@ -62,6 +74,7 @@ mib=$(grep -o '[0-9]* MiB' <<<"$line" | cut -d' ' -f1)
 out=$(get "/lat?s=5&gap=20") || fail "база при забитом соседом томе: $out"
 (($(metric vol_full) == 0)) || fail "фиксации не поместились: vol_full $(metric vol_full)"
 grep -aq "commit failed" "$log" && fail "$(last "commit failed")"
+named hog "data_mib is used up: [0-9]* of [0-9]* MiB (ENOSPC)"
 echo "ok   hog остановлен на $mib МиБ (ENOSPC), база пишет: $out"
 
 phase hog clean
@@ -70,6 +83,7 @@ phase hog names
 wait_log "quota-hog: names stopped" 240 || fail "создание имён не остановлено"
 line=$(last "quota-hog: names stopped")
 [[ $line =~ stopped\ at\ (20[0-9][0-9]):\ ENOSPC ]] || fail "предел имён: $line"
+named hog "data_files is used up: [0-9]* of [0-9]* (ENOSPC)"
 get "/lat?s=2&gap=20" >/dev/null || fail "база при исчерпанных соседом именах"
 echo "ok   ${line#quota-}"
 
@@ -79,11 +93,13 @@ wait_log "quota-small: rename into" 60 || fail "small не ответила"
 phase small fill
 wait_log "quota-small: fill stopped" 60 || fail "small: заполнение не остановлено"
 [[ $(last "quota-small: fill") == *"at 3 MiB: ENOSPC"* ]] || fail "$(last "quota-small: fill")"
+named small "data_mib is used up: 4 of 4 MiB (ENOSPC)"
 phase small clean
 wait_log "quota-small: cleaned" 60 || fail "small не убрала файл"
 phase small names
 wait_log "quota-small: names stopped" 60 || fail "small: имена не остановлены"
 [[ $(last "quota-small: names") == *"ENOSPC"* ]] || fail "$(last "quota-small: names")"
+named small "data_files is used up: 20 of 20 (ENOSPC)"
 echo "ok   data_mib = 4 и data_files = 20: $(last "quota-small: names" | cut -d' ' -f2-) — своей области, перенос в /data — EXDEV"
 
 # Задержка рядом с массовой записью. Порог — одиночная p99 и добавка: до

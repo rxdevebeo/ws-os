@@ -1138,6 +1138,49 @@ fn charge(used: &AtomicU64, bytes: u64, limit: u64) -> Result<u64, i64> {
         .map_err(|_| -ENOSPC)
 }
 
+/// «Занято из предела»: полный счёт округляется так же, как предел.
+pub fn mib_of(used: u64, limit: u64) -> String {
+    let mib = |bytes: u64| (bytes + (1 << 19)) >> 20;
+    alloc::format!("{} of {} MiB", mib(used), mib(limit))
+}
+
+/// Общие пределы машины, из-за которых отказывают всем: что кончилось и
+/// сколько занято.
+pub fn machine_full() -> Option<(&'static str, String)> {
+    let (used, limit) = (MEM_USED.load(Ordering::Relaxed), mem_limit());
+    if used + PAGE > limit {
+        return Some(("the memory for files of this machine", mib_of(used, limit)));
+    }
+    let (used, limit) = (TMP_USED.load(Ordering::Relaxed), tmp_limit());
+    if used + PAGE > limit {
+        return Some(("/tmp of this machine", mib_of(used, limit)));
+    }
+    if !crate::memory::heap_allows(PAGE) {
+        let used = crate::metrics::HEAP_USED.get();
+        let numbers = mib_of(used, crate::memory::heap_size());
+        return Some(("the kernel heap of this machine", numbers + ", the rest is reserved"));
+    }
+    let (nodes, most) = with(0, |t| (t.len(), t.max_nodes())).ok()?;
+    (nodes >= most)
+        .then(|| ("the number of files of this machine", alloc::format!("{nodes} of {most}")))
+}
+
+/// Полный счёт имён в `/tmp`, конфигах и копиях `writable` процесса:
+/// занято и предел.
+pub fn tmp_names(p: &crate::user::Process) -> Option<(usize, usize)> {
+    let area = &p.policy.data.as_ref()?.area;
+    let dirs = [
+        alloc::format!("/tmp/{AREAS}/{area}"),
+        alloc::format!("{COPIES}/{}", p.name),
+        alloc::format!("{CONFIGS}/{}", p.name),
+    ];
+    with(p.policy.generation, |t| {
+        let mut counts = dirs.iter().filter_map(|d| t.area_names(d));
+        counts.find(|(used, limit)| used >= limit)
+    })
+    .ok()?
+}
+
 fn reserve(bytes: u64, owner: Option<&Owner>) -> Result<(), i64> {
     match owner {
         Some(Owner::Tmp(o)) => {

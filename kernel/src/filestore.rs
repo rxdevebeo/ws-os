@@ -322,6 +322,21 @@ fn area_of(path: &str) -> &str {
     path.split_once('/').map_or(path, |(a, _)| a)
 }
 
+/// Какой предел области исчерпан: ключ манифеста, занято и предел.
+pub fn full(area: &str) -> Option<(&'static str, u64, u64)> {
+    with(|s| {
+        s.settle();
+        let u = s.areas.get(area)?;
+        if u.names >= u.max_names {
+            return Some(("files_count", u.names as u64, u.max_names as u64));
+        }
+        // Запись занимает место кусками по буферу.
+        (u.blocks.saturating_add((BUFFER / BLOCK) as u64) > u.max_blocks)
+            .then(|| ("files_mib", mib(u.blocks), mib(u.max_blocks)))
+    })
+    .ok()?
+}
+
 impl State {
     fn usage(&mut self, path: &str) -> Result<&mut Usage, i64> {
         self.areas.get_mut(area_of(path)).ok_or(EIO)

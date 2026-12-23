@@ -37,6 +37,8 @@ struct Program {
     counts: [u64; NAMES.len()],
     /// Адрес и был ли отказ на него до нынешней пробы выпуска.
     addrs: Vec<(SocketAddr, bool)>,
+    /// Отказы из-за пределов (`exhausted.rs`), по имени предела.
+    limits: Vec<(&'static str, u64)>,
     /// Счёт при начале пробы.
     before: [u64; NAMES.len()],
 }
@@ -44,23 +46,40 @@ struct Program {
 /// Имён столько, сколько программ и заданий в манифесте.
 static SEEN: IrqMutex<Vec<Program>> = IrqMutex::new("denials", Vec::new());
 
+fn of<'a>(all: &'a mut Vec<Program>, name: &str) -> &'a mut Program {
+    let i = all.iter().position(|p| p.name == name).unwrap_or_else(|| {
+        all.push(Program {
+            name: String::from(name),
+            counts: [0; NAMES.len()],
+            addrs: Vec::new(),
+            limits: Vec::new(),
+            before: [0; NAMES.len()],
+        });
+        all.len() - 1
+    });
+    &mut all[i]
+}
+
+/// Засчитывает программе `name` отказ из-за предела `what`; `true` — о нём
+/// пора сказать в логе. Счёт у каждого предела свой: повторы одного не
+/// скрывают другой.
+pub fn limit(name: &str, what: &'static str) -> bool {
+    let mut all = SEEN.lock();
+    let p = of(&mut all, name);
+    let i = p.limits.iter().position(|l| l.0 == what).unwrap_or_else(|| {
+        p.limits.push((what, 0));
+        p.limits.len() - 1
+    });
+    let n = p.limits[i].1;
+    p.limits[i].1 += 1;
+    n < FIRST || n.is_power_of_two()
+}
+
 /// Засчитывает отказ программе `name`; `true` — о нём пора сказать в логе.
 /// `to` — адрес исходящего.
 pub fn count(name: &str, kind: Kind, to: Option<SocketAddr>) -> bool {
     let mut all = SEEN.lock();
-    let i = match all.iter().position(|p| p.name == name) {
-        Some(i) => i,
-        None => {
-            all.push(Program {
-                name: String::from(name),
-                counts: [0; NAMES.len()],
-                addrs: Vec::new(),
-                before: [0; NAMES.len()],
-            });
-            all.len() - 1
-        }
-    };
-    let p = &mut all[i];
+    let p = of(&mut all, name);
     let n = p.counts[kind as usize];
     p.counts[kind as usize] += 1;
     let known = to.and_then(|to| p.addrs.iter().find(|(a, _)| *a == to));
@@ -100,6 +119,9 @@ pub fn report(out: &mut String) {
         let _ = write!(out, "refused {name}:");
         for (what, n) in NAMES.iter().zip(p.counts).filter(|(_, n)| *n > 0) {
             let _ = write!(out, " {what} {n}");
+        }
+        for (i, (what, n)) in p.limits.iter().enumerate() {
+            let _ = write!(out, "{} {what} {n}", if i == 0 { " limits:" } else { "," });
         }
         let _ = writeln!(out);
     }
@@ -199,6 +221,20 @@ mod tests {
         trial_begins();
         assert!(count("other", Kind::Dns, None));
         assert_eq!(trial_log().len(), 2);
+    }
+
+    #[test]
+    fn limits_count_separately_and_are_reported() {
+        let _guard = setup();
+        for n in 0..64u64 {
+            assert_eq!(limit("app", "data_files"), n < FIRST || n.is_power_of_two());
+        }
+        // Шум одного предела не скрывает первый отказ другого.
+        assert!(limit("app", "fds"));
+        count("app", Kind::Port, None);
+        let mut out = String::new();
+        report(&mut out);
+        assert_eq!(out, "refused app: port 1 limits: data_files 64, fds 1\n");
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub mod denials;
 pub use crash::report as crash_report;
 pub mod elf;
 pub mod fast;
+mod exhausted;
 pub mod files;
 pub(crate) mod fpu;
 mod futex;
@@ -951,6 +952,12 @@ impl Process {
 
     fn restart_requested(&self) -> bool {
         self.restart_requested.load(Ordering::Acquire)
+    }
+
+    /// Потоков сейчас и предел.
+    fn thread_limit(&self) -> (u32, u32) {
+        let most = MAX_THREADS.min(self.policy.budget.threads);
+        (self.threads(), most)
     }
 
     pub fn threads(&self) -> u32 {

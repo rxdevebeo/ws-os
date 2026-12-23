@@ -972,6 +972,24 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
     })?
 }
 
+/// Какой предел `/db` исчерпан: ключ манифеста или что кончилось у всех,
+/// занято и предел.
+pub fn full(area: &str) -> Option<(&'static str, u64, u64)> {
+    with(|s| {
+        let u = s.areas.get(area)?;
+        if u.pages >= u.max_pages {
+            return Some(("db_mib", mib(u.pages), mib(u.max_pages)));
+        }
+        let total: u64 = s.areas.values().map(|u| u.pages).sum();
+        if total >= s.capacity() {
+            return Some(("the disk of /db, MiB", mib(total), mib(s.capacity())));
+        }
+        (s.names.len() >= MAX_NAMES)
+            .then_some(("the number of files in /db", s.names.len() as u64, MAX_NAMES as u64))
+    })
+    .ok()?
+}
+
 /// Страниц у области и свободных: для `statfs`.
 pub fn space(area: &str) -> (u64, u64) {
     with(|s| {

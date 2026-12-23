@@ -1537,7 +1537,7 @@ fn ps_json() -> String {
                 j.key("heap_kib").num(p.heap.usage().0 / 1024);
                 j.key("budgets").arr(|j| {
                     // У процессов ядра (SSH, HTTP) пределы впритык нарочно.
-                    for u in p.usage().iter().filter(|_| p.policy.program.is_some()) {
+                    for u in p.usage().iter().filter(|_| p.policy.data.is_some()) {
                         j.obj(|j| {
                             j.key("budget").str(u.budget).key("used").num(u.used);
                             // 0 — предела нет.
@@ -1592,7 +1592,7 @@ fn ps_text(text: &mut String) {
             heap / 1024
         );
         // У процессов ядра (SSH, HTTP) пределы впритык нарочно.
-        for u in p.usage().iter().filter(|_| p.policy.program.is_some()) {
+        for u in p.usage().iter().filter(|_| p.policy.data.is_some()) {
             if let Some(pct) = u.percent() {
                 let _ = write!(text, " {} {pct}%", u.budget);
             }

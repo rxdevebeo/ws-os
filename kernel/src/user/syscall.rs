@@ -5,7 +5,7 @@ use super::files::EACCES;
 use super::uaddr::{Pages, UserAddr, round_up};
 use super::vm::{Prot, VmError};
 use super::changes::{self, Act};
-use super::{Thread, files, futex, itimer, poll, posix_timer, signal, socket, stored};
+use super::{Process, Thread, exhausted, files, futex, itimer, poll, posix_timer, signal, socket, stored};
 use crate::timer::sleep_until;
 use crate::{clock, time};
 use alloc::sync::Arc;
@@ -739,6 +739,9 @@ pub async fn dispatch(t: &mut Thread) {
         }
     };
     changes::after(t, act, ret);
+    if exhausted::matters(ret) {
+        exhausted::explain(&t.proc, nr, ret);
+    }
     #[cfg(feature = "vm-audit")]
     if matches!(
         nr,
@@ -1637,6 +1640,11 @@ fn clone3(t: &mut Thread, args: u64, size: u64) -> i64 {
     new_thread(t, flags, top, parent_tid, child_tid, tls)
 }
 
+/// Вызов заводит поток.
+pub fn is_clone(nr: u64) -> bool {
+    matches!(nr, SYS_CLONE | SYS_CLONE3)
+}
+
 fn new_thread(
     t: &mut Thread,
     flags: u64,
@@ -1664,7 +1672,8 @@ fn new_thread(
         return -ENOSYS;
     }
     // Поток — задача исполнителя, состояние FPU и сигналов в куче ядра.
-    if t.proc.state.lock().threads >= super::MAX_THREADS.min(t.proc.policy.budget.threads) {
+    let (threads, most) = t.proc.thread_limit();
+    if threads >= most {
         return -EAGAIN;
     }
     let Some(heap) = t.proc.heap.charge(super::THREAD_HEAP) else {
@@ -2139,7 +2148,7 @@ fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off
     let accounted = prot & 2 != 0
         && flags & MAP_NORESERVE == 0
         && (flags & MAP_TYPE == MAP_PRIVATE || flags & MAP_ANONYMOUS != 0);
-    if accounted && over_budget(&space, len) {
+    if accounted && over_budget(&t.proc, &space, len) {
         return -ENOMEM;
     }
     let low = flags & MAP_32BIT != 0;
@@ -2186,11 +2195,12 @@ fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off
 /// сравнивает так же — с объёмом всей памяти) или бюджет уже исчерпан.
 /// Резервы с MAP_NORESERVE и без права записи сюда не попадают; страница
 /// сверх бюджета при обращении — SIGKILL.
-fn over_budget(space: &super::vm::AddressSpace, len: u64) -> bool {
+fn over_budget(p: &Process, space: &super::vm::AddressSpace, len: u64) -> bool {
     let (used, limit) = space.pages();
     let over = limit != 0 && (len / PAGE > limit || used >= limit);
     if over {
         crate::metrics::USER_MEMORY_DENIED.inc();
+        exhausted::memory(p, used, limit, len);
     }
     over
 }
@@ -2246,7 +2256,7 @@ fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64) -> i
         .map(|(b, off)| (b.clone(), off + (end - vma.start)));
     let accounted = prot.write && !matches!(file, Some((super::vm::Backing::Shared(_), _)));
     // Как у `mmap`: заведомо лишнее — ENOMEM сразу, а не SIGKILL потом.
-    if accounted && over_budget(&space, new_len) {
+    if accounted && over_budget(&t.proc, &space, new_len) {
         return -ENOMEM;
     }
     let grow = old
@@ -2344,7 +2354,7 @@ fn brk(t: &mut Thread, new: u64) -> i64 {
         // Куча больше всего бюджета или бюджет исчерпан — отказ (malloc
         // вернёт NULL), как у mmap.
         let heap = new_end - round_up(st.brk_start).unwrap_or(new_end);
-        if !space.is_free(grow) || over_budget(&space, heap) || space.add_vma(grow, Prot::RW).is_err() {
+        if !space.is_free(grow) || over_budget(&t.proc, &space, heap) || space.add_vma(grow, Prot::RW).is_err() {
             return st.brk as i64;
         }
     } else if let Some(shrink) = Pages::between(new_end, old_end)

@@ -30,7 +30,7 @@ export WSOS_SSH_DIR=$keys
 grootfs=$WSOS_TARGET_DIR/rootfs-tables
 rm -rf "$grootfs"
 mkdir -p "$grootfs/bin" "$grootfs/lib/x86_64-linux-gnu" "$grootfs/lib64" "$grootfs/tmp"
-gcc -O2 -o "$grootfs/bin/tables" userland/c/tables.c
+gcc -O2 -pthread -o "$grootfs/bin/tables" userland/c/tables.c
 cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/libc.so.6 "$grootfs/lib/x86_64-linux-gnu/"
 ln -s /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$grootfs/lib64/ld-linux-x86-64.so.2"
 export ROOTFS=$grootfs MANIFEST=manifests/tables.toml MEMORY=1G TIMEOUT=300
@@ -57,6 +57,12 @@ fds=$(grep -ao 'tables fds: [0-9]*' "$log" | awk '{ print $3 }')
 ((fds > 4000 && fds < 4096)) || fail "дескрипторов $fds, ждали предел манифеста (4096)"
 vmas=$(grep -ao 'tables vmas: [0-9]*' "$log" | awk '{ print $3 }')
 ((vmas >= 1000)) || fail "областей памяти $vmas: $(grep -a 'tables vmas' "$log")"
+# Какой предел сработал, говорит лог (kernel/src/user/exhausted.rs).
+for what in "fds is used up: 4096 of 4096 (EMFILE)" "the number of files in /tmp is used up: 4[0-9]* of 4096 (ENOSPC)" \
+    "the number of memory areas is used up: 163[0-9]* of 16384 (ENOMEM)" "the number of file locks is used up: .* (ENOLCK)" \
+    "memory_mib is used up: .* 1048576 more asked for (ENOMEM)" "\(threads\|kernel_heap_kib\) is used up: .* (EAGAIN)"; do
+    grep -aq "tables\[[0-9]*\]: $what" "$log" || fail "в логе нет «$what»: $(grep -a 'is used up\|no room for' "$log" | tail -6)"
+done
 ((locks >= 1000)) || fail "блокировок $locks, ждали предел процесса (1024)"
 echo "ok   программа у пределов: $(grep -ao 'tables [a-z ]*: [0-9]*, [0-9]* ms' "$log" | sed 's/^tables //' | paste -sd ';' | sed 's/;/; /g')"
 

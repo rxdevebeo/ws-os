@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -27,6 +28,12 @@ static double now(void) {
 static void phase(const char *what, int count, double t0) {
     printf("tables %s: %d, %.0f ms\n", what, count, (now() - t0) * 1000);
     fflush(stdout);
+}
+
+static void *idle(void *arg) {
+    for (;;)
+        sleep(60); /* pause() нет в ядре */
+    return arg;
 }
 
 int main(void) {
@@ -124,6 +131,20 @@ int main(void) {
         fcntl(lfd, F_SETLK, &fl);
     }
     phase("lock operations", ROUNDS, t0);
+
+    /* Отказы, причину которых называет лог: память и потоки. */
+    if (mmap(NULL, (size_t)1 << 40, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED)
+        printf("tables memory: FAIL 1 TiB mapped\n");
+    if (base != MAP_FAILED)
+        munmap(base, pages * PAGE); /* стекам нужны области */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 65536);
+    int threads = 0;
+    pthread_t id;
+    while (threads < 5000 && pthread_create(&id, &attr, idle, NULL) == 0)
+        threads++;
+    printf("tables threads: %d\n", threads);
 
     /* Всё сразу при выходе: ядро снимает таблицы процесса. */
     printf("tables done\n");
