@@ -1418,7 +1418,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         // безопасный метод всегда, остальные — если программа не прочла из
         // запроса ни байта. До решения о повторе весь запрос остаётся в buf.
         let mut attempt = 0;
-        let safe = matches!(request.method, Method::Get | Method::Head | Method::Options);
+        let safe = request.method.is_safe();
         let replay = match request.body {
             Body::None => Some(head_end),
             Body::Length(n) => usize::try_from(n)

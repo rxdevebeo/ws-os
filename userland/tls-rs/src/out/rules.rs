@@ -79,15 +79,7 @@ pub struct Ask<'a> {
 }
 
 pub fn method_name(m: Method) -> &'static str {
-    match m {
-        Method::Get => "GET",
-        Method::Head => "HEAD",
-        Method::Post => "POST",
-        Method::Put => "PUT",
-        Method::Delete => "DELETE",
-        Method::Patch => "PATCH",
-        Method::Options => "OPTIONS",
-    }
+    m.name()
 }
 
 const METHODS: [Method; 6] = [

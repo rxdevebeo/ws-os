@@ -218,6 +218,9 @@ pub struct Request {
     forward: Vec<(usize, usize)>,
 }
 
+/// Методы, которые входная точка пропускает к программе. Кроме обычных —
+/// WebDAV, CalDAV и CardDAV (RFC 4918, 3253, 5323, 4791): файлы, календари и
+/// книги адресов. Остальные, с `CONNECT` и `TRACE`, — 501.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -227,20 +230,76 @@ pub enum Method {
     Delete,
     Patch,
     Options,
+    Propfind,
+    Proppatch,
+    Mkcol,
+    Copy,
+    Move,
+    Lock,
+    Unlock,
+    Report,
+    Search,
+    Mkcalendar,
 }
 
 impl Method {
+    pub const ALL: [Method; 17] = [
+        Method::Get,
+        Method::Head,
+        Method::Post,
+        Method::Put,
+        Method::Delete,
+        Method::Patch,
+        Method::Options,
+        Method::Propfind,
+        Method::Proppatch,
+        Method::Mkcol,
+        Method::Copy,
+        Method::Move,
+        Method::Lock,
+        Method::Unlock,
+        Method::Report,
+        Method::Search,
+        Method::Mkcalendar,
+    ];
+
     fn parse(s: &[u8]) -> Option<Self> {
-        Some(match s {
-            b"GET" => Method::Get,
-            b"HEAD" => Method::Head,
-            b"POST" => Method::Post,
-            b"PUT" => Method::Put,
-            b"DELETE" => Method::Delete,
-            b"PATCH" => Method::Patch,
-            b"OPTIONS" => Method::Options,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|m| m.name().as_bytes() == s)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Head => "HEAD",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+            Method::Patch => "PATCH",
+            Method::Options => "OPTIONS",
+            Method::Propfind => "PROPFIND",
+            Method::Proppatch => "PROPPATCH",
+            Method::Mkcol => "MKCOL",
+            Method::Copy => "COPY",
+            Method::Move => "MOVE",
+            Method::Lock => "LOCK",
+            Method::Unlock => "UNLOCK",
+            Method::Report => "REPORT",
+            Method::Search => "SEARCH",
+            Method::Mkcalendar => "MKCALENDAR",
+        }
+    }
+
+    /// Запрос ничего не меняет (RFC 9110, 9.2.1): его можно повторить.
+    pub fn is_safe(self) -> bool {
+        matches!(
+            self,
+            Method::Get
+                | Method::Head
+                | Method::Options
+                | Method::Propfind
+                | Method::Report
+                | Method::Search
+        )
     }
 }
 

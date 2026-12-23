@@ -246,6 +246,21 @@ fn requests() {
 }
 
 #[test]
+fn methods() {
+    let ask = |m: &str| req(&format!("{m} /f HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"));
+    for m in Method::ALL {
+        assert_eq!(ask(m.name()).unwrap().method, m);
+        // В списке запросов имя метода — из Debug.
+        assert_eq!(format!("{m:?}").to_ascii_uppercase(), m.name());
+    }
+    for m in ["CONNECT", "TRACE", "TRACK", "propfind", "PROPFIN", "PROPFINDS", "FOO"] {
+        assert_eq!(ask(m).unwrap_err(), Reject::NotImplemented, "{m}");
+    }
+    let safe: Vec<_> = Method::ALL.into_iter().filter(|m| m.is_safe()).map(Method::name).collect();
+    assert_eq!(safe, ["GET", "HEAD", "OPTIONS", "PROPFIND", "REPORT", "SEARCH"]);
+}
+
+#[test]
 fn upstream_head() {
     let head = b"GET /a HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, X-Drop\r\nX-Drop: 1\r\nX-Forwarded-For: 6.6.6.6\r\nX-Forwarded-Proto: https\r\nX-WSOS-Deadline: 9\r\nAccept: */*\r\n\r\n";
     let r = parse_request(head).unwrap();

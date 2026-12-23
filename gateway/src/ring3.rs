@@ -236,15 +236,7 @@ impl Default for Counts {
     }
 }
 
-const METHODS: [Method; 7] = [
-    Method::Get,
-    Method::Head,
-    Method::Post,
-    Method::Put,
-    Method::Delete,
-    Method::Patch,
-    Method::Options,
-];
+const METHODS: [Method; Method::ALL.len()] = Method::ALL;
 
 pub const PHASES: usize = 7;
 
