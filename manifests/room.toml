@@ -1,0 +1,16 @@
+# Манифест проверки общего места (tools/test-room.sh): пределы big больше всего
+# /tmp и всего /db, у small — умолчания.
+
+[program.big]
+command = ["/bin/bun", "/app/room.js"]
+profile = "bun"
+port = 3000
+db = true
+db_mib = 4000
+tmp_mib = 4000
+
+[program.small]
+command = ["/bin/bun", "/app/room.js"]
+profile = "bun"
+port = 3001
+db = true

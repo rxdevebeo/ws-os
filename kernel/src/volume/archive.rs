@@ -674,7 +674,7 @@ fn append(file: &MemFile, data: &[u8]) -> Result<(), String> {
 
 /// Памяти для файла тома не нашлось: какой именно.
 fn no_memory() -> String {
-    match fs::machine_full(None) {
+    match fs::machine_full(None, None) {
         Some((what, numbers)) => format!("out of memory for files: {what}, {numbers}"),
         None => format!("out of memory for files: the kernel heap holds {}", crate::memory::heap_state()),
     }

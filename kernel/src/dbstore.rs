@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use wsos_store::{
     BLOCK, Block, BlockBuf, Disk, Error, Kind, MAX_FILE, Need, Pending, Place, Probe, ROOT, Row, Store,
-    Sum,
+    Sum, room,
 };
 
 pub const MOUNT: &str = "/db";
@@ -712,7 +712,8 @@ impl State {
 }
 
 /// Заводит область программы; `mib` = 0 — место поровну между `sharing`
-/// областями.
+/// областями. Больше общего предел быть может, но место, обещанное соседям,
+/// область не займёт ([`State::capacity_for`]).
 pub fn open_area(area: &str, mib: u32, sharing: usize) -> Arc<str> {
     let _ = with(|s| {
         if !s.names.contains_key(area) {
@@ -992,8 +993,14 @@ pub fn full(area: &str) -> Option<(&'static str, u64, u64)> {
             return Some(("db_mib", mib(u.pages), mib(u.max_pages)));
         }
         let total: u64 = s.areas.values().map(|u| u.pages).sum();
-        if total >= s.capacity() {
-            return Some(("the disk of /db, MiB", mib(total), mib(s.capacity())));
+        let most = s.capacity_for(area, total, 1);
+        if total >= most {
+            let what = if total < s.capacity() {
+                "the disk of /db without the room kept for other programs, MiB"
+            } else {
+                "the disk of /db, MiB"
+            };
+            return Some((what, mib(total), mib(most)));
         }
         (s.names.len() >= MAX_NAMES)
             .then_some(("the number of files in /db", s.names.len() as u64, MAX_NAMES as u64))
@@ -1196,10 +1203,20 @@ impl State {
         }
         let total: u64 = self.areas.values().map(|u| u.pages).sum();
         let u = self.areas.get(&i.area).ok_or(EIO)?;
-        if u.pages + more > u.max_pages || total + more > self.capacity() {
+        if u.pages + more > u.max_pages || total + more > self.capacity_for(&i.area, total, more) {
             return Err(ENOSPC);
         }
         Ok(())
+    }
+
+    /// До скольких страниц всех файлов растёт область `area`, которой нужно ещё
+    /// `more` при занятых `total` ([`wsos_store::room`]).
+    fn capacity_for(&self, area: &str, total: u64, more: u64) -> u64 {
+        let others = || {
+            let others = self.areas.iter().filter(move |(name, _)| name.as_str() != area);
+            others.map(|(_, u)| (u.pages, u.max_pages))
+        };
+        room::limit(self.capacity(), total, more, others)
     }
 
     /// Новая длина файла в счёте области.

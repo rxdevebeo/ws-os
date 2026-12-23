@@ -73,6 +73,7 @@ resources     full   -        -          tools/test-release.sh
 quota         full   -        -          tools/test-quota.sh
 quota-flood   full   partial  -          tools/test-quota-flood.sh
 quota-fill    full   partial  -          tools/test-quota-flood.sh fill
+room          full   partial  -          tools/test-room.sh
 revert        full   partial  -          tools/test-revert.sh
 stop          full   partial  P14        tools/test-stop.sh
 deadline      full   partial  P5         tools/test-deadline.sh

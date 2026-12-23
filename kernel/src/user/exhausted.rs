@@ -133,7 +133,7 @@ fn space(p: &Process) {
     {
         full(key, format!("{used} of {limit}"));
     }
-    if let Some((what, numbers)) = fs::machine_full(p.policy.data.as_deref()) {
+    if let Some((what, numbers)) = fs::machine_full(p.policy.data.as_deref(), Some(&p.tmp)) {
         full(what, numbers);
     } else if let Some(numbers) = fs::names_heap(p) {
         full("the kernel heap of this machine", numbers);

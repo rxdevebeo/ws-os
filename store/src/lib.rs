@@ -27,6 +27,7 @@ mod commit;
 mod journal;
 pub mod head;
 pub mod pace;
+pub mod room;
 mod pages;
 mod rows;
 mod store;

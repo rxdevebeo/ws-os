@@ -1153,6 +1153,23 @@ pub fn tmp_limit() -> u64 {
     mem_limit() / 4
 }
 
+/// До скольких байт всех файлов в `/tmp` растёт процесс, которому нужно ещё
+/// `bytes`: место, обещанное остальным, — не ему ([`wsos_store::room`]).
+fn tmp_limit_for(owner: &TmpOwner, bytes: u64) -> u64 {
+    let used = TMP_USED.load(Ordering::Relaxed);
+    let all = tmp_limit();
+    // Места много — соседей не обходить и замок не брать.
+    if used + bytes <= all / 4 * 3 {
+        return all;
+    }
+    let owners = TMP_OWNERS.lock();
+    let others = || {
+        let others = owners.iter().filter(|o| o.name != owner.name);
+        others.map(|o| (o.used(), o.limit()))
+    };
+    wsos_store::room::limit(all, used, bytes, others)
+}
+
 /// Занимает `bytes` в счёте `used` с пределом `limit`; возвращает занятое.
 fn charge(used: &AtomicU64, bytes: u64, limit: u64) -> Result<u64, i64> {
     let add = |u: u64| u.checked_add(bytes).filter(|&n| n <= limit);
@@ -1168,16 +1185,18 @@ pub fn mib_of(used: u64, limit: u64) -> String {
 }
 
 /// Общие пределы машины, из-за которых отказывают всем: что кончилось и
-/// сколько занято. `area` — чья программа спрашивает.
-pub fn machine_full(area: Option<&DataOwner>) -> Option<(&'static str, String)> {
+/// сколько занято. `area` и `tmp` — чья программа спрашивает.
+pub fn machine_full(area: Option<&DataOwner>, tmp: Option<&TmpOwner>) -> Option<(&'static str, String)> {
     let (used, limit) = (MEM_USED.load(Ordering::Relaxed), mem_limit());
     if used + PAGE > area.map_or(limit, DataOwner::machine_limit) {
         let rest = if used + PAGE > limit { "" } else { ", the rest is left to other programs" };
         return Some(("the memory for files of this machine", mib_of(used, limit) + rest));
     }
     let (used, limit) = (TMP_USED.load(Ordering::Relaxed), tmp_limit());
-    if used + PAGE > limit {
-        return Some(("/tmp of this machine", mib_of(used, limit)));
+    let own = tmp.map_or(limit, |o| tmp_limit_for(o, PAGE));
+    if used + PAGE > own {
+        let rest = if used + PAGE > limit { "" } else { ", the rest is left to other programs" };
+        return Some(("/tmp of this machine", mib_of(used, limit) + rest));
     }
     if !crate::memory::heap_allows(PAGE) {
         let used = crate::metrics::HEAP_USED.get();
@@ -1220,7 +1239,7 @@ fn reserve(bytes: u64, owner: Option<&Owner>) -> Result<(), i64> {
     match owner {
         Some(Owner::Tmp(o)) => {
             charge(&o.used, bytes, o.limit())?;
-            if let Err(e) = charge(&TMP_USED, bytes, tmp_limit()) {
+            if let Err(e) = charge(&TMP_USED, bytes, tmp_limit_for(o, bytes)) {
                 o.used.fetch_sub(bytes, Ordering::Relaxed);
                 return Err(e);
             }

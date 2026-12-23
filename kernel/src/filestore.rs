@@ -331,13 +331,32 @@ pub fn full(area: &str) -> Option<(&'static str, u64, u64)> {
             return Some(("files_count", u.names as u64, u.max_names as u64));
         }
         // Запись занимает место кусками по буферу.
-        (u.blocks.saturating_add((BUFFER / BLOCK) as u64) > u.max_blocks)
-            .then(|| ("files_mib", mib(u.blocks), mib(u.max_blocks)))
+        let step = (BUFFER / BLOCK) as u64;
+        if u.blocks.saturating_add(step) > u.max_blocks {
+            return Some(("files_mib", mib(u.blocks), mib(u.max_blocks)));
+        }
+        let used = s.store.blocks() - s.store.free();
+        let most = s.blocks_for(area, step);
+        (used + step > most).then(|| {
+            let what = "the disk of /files without the room kept for other programs, MiB";
+            (what, mib(used), mib(most))
+        })
     })
     .ok()?
 }
 
 impl State {
+    /// До скольких занятых блоков растёт область `area`, которой нужно ещё
+    /// `more` ([`wsos_store::room`]).
+    fn blocks_for(&self, area: &str, more: u64) -> u64 {
+        let others = || {
+            let others = self.areas.iter().filter(move |(name, _)| name.as_str() != area);
+            others.map(|(_, u)| (u.blocks, u.max_blocks))
+        };
+        let all = self.store.blocks();
+        wsos_store::room::limit(all, all - self.store.free(), more, others)
+    }
+
     fn usage(&mut self, path: &str) -> Result<&mut Usage, i64> {
         self.areas.get_mut(area_of(path)).ok_or(EIO)
     }
@@ -1472,6 +1491,15 @@ impl Writer {
             let u = s.usage(&self.path)?;
             if u.blocks + more > u.max_blocks {
                 return Err(ENOSPC);
+            }
+            let kept = |s: &State| {
+                s.store.blocks() - s.store.free() + more > s.blocks_for(area_of(&self.path), more)
+            };
+            if kept(s) {
+                s.store.reap();
+                if kept(s) {
+                    return Err(ENOSPC);
+                }
             }
             if s.store.extend(&mut b.draft, more).is_err() {
                 // Место удалённых файлов могло ждать последнего читателя.
