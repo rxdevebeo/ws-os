@@ -1341,6 +1341,15 @@ pub fn data_owner(t: &Thread, fd: u64) -> Option<Arc<fs::DataOwner>> {
     }
 }
 
+/// Файл `/data` открыт с `O_DSYNC` или `O_SYNC`: запись возвращается, когда
+/// данные на диске. Без копии `Arc`: спрашивает каждая запись.
+pub fn synchronous(t: &Thread, fd: u64) -> bool {
+    const O_DSYNC: u32 = 0o10000;
+    matches!(t.proc.files.lock().fds.get(fd as usize), Some(Some(f))
+        if f.file.flags.load(Ordering::Relaxed) & O_DSYNC != 0
+            && matches!(&f.file.kind, FileKind::Mem(m) if m.data_owner().is_some()))
+}
+
 /// Файл в памяти: tmpfs, `/data`, memfd.
 pub fn in_memory(t: &Thread, fd: u64) -> bool {
     get(t, fd).is_some_and(|f| matches!(f.kind, FileKind::Mem(_)))

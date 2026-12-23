@@ -60,6 +60,8 @@ restart_always = true
 EOF
 (
     # Два ядра: запреты планировщика (mremap с переносом) без второго не работают.
+    # Номера процессов и потоков — у самого оборота: весь контракт идёт через него.
+    export WSOS_NEXT_PID=$(((1 << 30) - 4))
     export ROOTFS=$root MANIFEST=$work/manifest.toml SMP=${SMP:-2}
     start_server abi
     for ((i = 0; i < 45; ++i)); do
@@ -83,6 +85,10 @@ EOF
         diff -u "$work/elf-native.log" "$work/$program.log" ||
             fail "$program отличается от статического ELF на Linux"
     done
+    ids=$(tr -d '\r' <"$log" | sed -n 's/.*: [a-z-]*\[\([0-9]*\)\]: exited with code.*/\1/p')
+    awk '$1 >= 2 ^ 30 || $1 < 1 { bad = 1 } $1 > 2 ^ 29 { high = 1 } $1 >= 300 && $1 < 2 ^ 20 { low = 1 }
+        END { exit bad || !high || !low }' <<<"$ids" || fail "номера процессов у оборота: $ids"
+    echo 'ok   номера процессов и потоков проходят оборот'
     # Код 0: по умолчанию — конец, с restart_always — новый запуск.
     exits() { grep -c "$1\[[0-9]*\]: exited with code 0" "$log" || true; }
     for ((i = 0; i < 20 && $(exits exits-again) < 2; ++i)); do sleep 1; done
@@ -111,4 +117,29 @@ EOF
     [[ $(metric user_memory_denied) == 3 && $(program_pages) == 0 ]] ||
         fail "отказы в памяти: $(metric user_memory_denied) вместо 3, страниц программ после их конца: $(program_pages)"
     echo 'ok   memory budget: повторное выделение, ENOMEM у mmap и brk сверх 16 МиБ, SIGKILL при обращении, освобождение страниц'
+)
+
+# Питание пропадает сразу после записи с O_DSYNC: раньше плановой фиксации тома.
+cat >"$work/dsync.toml" <<'EOF'
+volume = true
+
+[program.dsync]
+command = ["/bin/abi-contract", "--dsync"]
+profile = "unrestricted"
+EOF
+(
+    truncate -s 128M "$work/data.img"
+    export ROOTFS=$root MANIFEST=$work/dsync.toml DATA_DISK=$work/data.img
+    for want in written kept; do
+        start_server "abi-dsync-$want"
+        for ((i = 0; i < 600; ++i)); do
+            ! grep -aq 'DSYNC' "$log" || break
+            kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился"
+            sleep .1
+        done
+        kill -9 "$qemu"
+        wait "$qemu" 2>/dev/null || true
+        grep -aq "DSYNC $want" "$log" || fail "O_DSYNC и обрыв питания, ждали $want: $(grep -a DSYNC "$log")"
+    done
+    echo 'ok   O_DSYNC: запись пережила обрыв питания'
 )

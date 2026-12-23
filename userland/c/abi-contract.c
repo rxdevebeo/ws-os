@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -264,6 +265,52 @@ static void socket_options(void) {
     OPT(pair[0], IPPROTO_TCP, TCP_NODELAY, EOPNOTSUPP);
     OPT(pair[0], SOL_SOCKET, SO_PASSCRED, 0);
 #undef OPT
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in any = {.sin_family = AF_INET};
+    require(server >= 0 && bind(server, (void *)&any, sizeof any) == 0 && listen(server, 1) == 0, "listen");
+    /* An option the kernel does not know is an error, not a zero. */
+#define GET(fd, level, name)                                                                        \
+    do {                                                                                           \
+        int got = -1;                                                                              \
+        socklen_t len = sizeof got;                                                                \
+        errno = 0;                                                                                 \
+        int r = getsockopt(fd, level, name, &got, &len);                                           \
+        if (r == 0)                                                                                \
+            printf("ABI getsockopt %s %s %s: %d, %u bytes\n", #fd, #level, #name, got, len);       \
+        else                                                                                       \
+            printf("ABI getsockopt %s %s %s: %s\n", #fd, #level, #name, strerror(errno));          \
+    } while (0)
+    GET(tcp, SOL_SOCKET, SO_ACCEPTCONN);
+    GET(server, SOL_SOCKET, SO_ACCEPTCONN);
+    GET(tcp, SOL_SOCKET, SO_PROTOCOL);
+    GET(udp, SOL_SOCKET, SO_PROTOCOL);
+    GET(pair[0], SOL_SOCKET, SO_PROTOCOL);
+    GET(tcp, SOL_SOCKET, SO_DOMAIN);
+    GET(six, SOL_SOCKET, SO_DOMAIN);
+    GET(pair[0], SOL_SOCKET, SO_DOMAIN);
+    GET(tcp, SOL_SOCKET, SO_TYPE);
+    GET(tcp, SOL_SOCKET, 9999);
+    GET(tcp, IPPROTO_IP, 9999);
+    GET(tcp, IPPROTO_TCP, 9999);
+    GET(tcp, 999, 1);
+    GET(udp, IPPROTO_TCP, TCP_NODELAY);
+    GET(tcp, IPPROTO_IPV6, IPV6_V6ONLY);
+    GET(six, 999, 1);
+    GET(pair[0], IPPROTO_TCP, TCP_NODELAY);
+#undef GET
+    struct ucred peer = {-1, 5, 5};
+    socklen_t size = sizeof peer;
+    require(getsockopt(pair[0], SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && size == sizeof peer &&
+                peer.pid == getpid() && peer.uid == getuid() && peer.gid == getgid(),
+            "credentials of a socket pair");
+    require(getsockopt(tcp, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && peer.pid == 0 &&
+                peer.uid == (uid_t)-1 && peer.gid == (gid_t)-1,
+            "no credentials over TCP");
+    unsigned char byte = 9;
+    size = 1;
+    require(getsockopt(tcp, SOL_SOCKET, SO_TYPE, &byte, &size) == 0 && size == 1 && byte == SOCK_STREAM,
+            "a short buffer gets what fits");
+    close(server);
     close(tcp);
     close(udp);
     close(six);
@@ -1106,7 +1153,65 @@ static void argument_strings(int argc, char **argv) {
     printf("ABI argument strings: %d\n", argc);
 }
 
+static void *signal_soon(void *thread) {
+    usleep(200000);
+    pthread_kill(*(pthread_t *)thread, SIGUSR2);
+    return NULL;
+}
+
+/* A sleep that a signal cut short says how much of it is left. */
+static void sleep_remainder(void) {
+    struct sigaction action = {.sa_handler = handler, .sa_flags = SA_RESTART};
+    pthread_t self = pthread_self(), other;
+    struct timespec want = {.tv_sec = 30}, left;
+    require(sigaction(SIGUSR2, &action, NULL) == 0, "SIGUSR2 handler");
+    for (int kind = 0; kind < 2; kind++) {
+        left = (struct timespec){-1, -1};
+        require(pthread_create(&other, NULL, signal_soon, &self) == 0, "thread");
+        long r = kind ? syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, &want, &left)
+                      : syscall(SYS_nanosleep, &want, &left);
+        require(r == -1 && errno == EINTR, "a signal cuts the sleep");
+        require(left.tv_sec >= 5 && left.tv_sec <= 29 && left.tv_nsec >= 0 && left.tv_nsec < 1000000000,
+                "the rest of the sleep is reported");
+        pthread_join(other, NULL);
+    }
+    left = (struct timespec){-1, -1};
+    want = (struct timespec){.tv_nsec = 1000000};
+    require(nanosleep(&want, &left) == 0 && left.tv_sec == -1, "a whole sleep leaves the rest alone");
+    puts("ABI interrupted sleep reports the rest");
+}
+
+/* Every write to a file opened with O_DSYNC is as if fdatasync followed. */
+static void synchronous_writes(const char *dir) {
+    char path[256], text[8] = {0};
+    snprintf(path, sizeof path, "%s/abi-dsync-%d", dir, (int)getpid());
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_DSYNC, 0600);
+    require(fd >= 0 && (fcntl(fd, F_GETFL) & O_DSYNC), "O_DSYNC is reported");
+    struct iovec parts[2] = {{"cd", 2}, {"ef", 2}};
+    require(write(fd, "ab", 2) == 2 && writev(fd, parts, 2) == 4 && pwrite(fd, "A", 1, 0) == 1, "O_DSYNC writes");
+    require(fcntl(fd, F_SETFL, 0) == 0 && (fcntl(fd, F_GETFL) & O_DSYNC), "F_SETFL leaves O_DSYNC");
+    require(pread(fd, text, sizeof text, 0) == 6 && strcmp(text, "Abcdef") == 0, "O_DSYNC contents");
+    require(close(fd) == 0 && unlink(path) == 0, "remove");
+    puts("ABI O_DSYNC writes");
+}
+
+/* One write with O_DSYNC, no fsync: the power is cut right after it, and the
+   next start looks for it. */
+static void synchronous_after_power_cut(void) {
+    char text[8] = {0};
+    int fd = open("/data/dsync", O_RDWR | O_CREAT | O_DSYNC, 0600);
+    require(fd >= 0, "open /data/dsync");
+    if (read(fd, text, sizeof text - 1) == 4 && strcmp(text, "kept") == 0) puts("DSYNC kept");
+    else if (write(fd, "kept", 4) == 4) puts("DSYNC written");
+    fflush(stdout);
+    pause();
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--dsync") == 0) {
+        synchronous_after_power_cut();
+        return 1;
+    }
     if (argc == 2 && strcmp(argv[1], "--memory-budget") == 0) {
         memory_budget();
         return 1;
@@ -1123,6 +1228,8 @@ int main(int argc, char **argv) {
     file_times();
     append_later();
     whole_writes();
+    sleep_remainder();
+    synchronous_writes("/tmp");
     {
         static const char self[] = "/bin/abi-contract";
         size_t n = strlen(argv[0]), k = sizeof self - 1;

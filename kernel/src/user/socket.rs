@@ -3319,6 +3319,10 @@ const SO_LINGER: u64 = 13;
 const SO_RCVTIMEO: u64 = 20;
 const SO_SNDTIMEO: u64 = 21;
 const SO_KEEPALIVE: u64 = 9;
+const SO_PEERCRED: u64 = 17;
+const SO_ACCEPTCONN: u64 = 30;
+const SO_PROTOCOL: u64 = 38;
+const SO_DOMAIN: u64 = 39;
 const TCP_KEEPIDLE: u64 = 4;
 const TCP_KEEPINTVL: u64 = 5;
 const TCP_KEEPCNT: u64 = 6;
@@ -3334,8 +3338,51 @@ const KEEP_IDLE_S: u32 = 60;
 const KEEP_INTVL_S: u32 = 10;
 const KEEP_CNT: u32 = 6;
 
+/// Есть ли у getsockopt ответ. Прочие параметры — отказ, как в Linux: ноль
+/// вместо ответа программа приняла бы за настоящее значение (MTU 0, сосед с
+/// uid 0).
+fn readable_option(s: &Socket, level: u64, opt: u64) -> Result<(), i64> {
+    let dgram = s.is_dgram();
+    if accepted_option(s.family, dgram, level, opt) {
+        return Ok(());
+    }
+    let known = match level {
+        SOL_SOCKET if matches!(opt, SO_PEERCRED | SO_ACCEPTCONN | SO_PROTOCOL | SO_DOMAIN) => {
+            return Ok(());
+        }
+        SOL_SOCKET => true,
+        _ if s.family == AF_UNIX => false,
+        // Чужой уровень у IPv4 — EOPNOTSUPP, у IPv6 — ENOPROTOOPT.
+        IPPROTO_IP => true,
+        IPPROTO_TCP if !dgram => true,
+        _ => s.family == AF_INET6,
+    };
+    Err(if known { -ENOPROTOOPT } else { -EOPNOTSUPP })
+}
+
+/// Значение параметра: сколько влезло и сколько записано, как в Linux.
+fn put_option(t: &Thread, addr: u64, lenp: u64, bytes: &[u8]) -> i64 {
+    let mut space = t.proc.space.lock();
+    let mut l = [0u8; 4];
+    if space.read(lenp, &mut l).is_err() {
+        return -EFAULT;
+    }
+    let cap = i32::from_le_bytes(l);
+    if cap < 0 {
+        return -EINVAL;
+    }
+    let n = (cap as usize).min(bytes.len());
+    if space.write(addr, &bytes[..n]).is_err()
+        || space.write(lenp, &(n as u32).to_le_bytes()).is_err()
+    {
+        return -EFAULT;
+    }
+    0
+}
+
 /// getsockopt: SO_TYPE, SO_ERROR (результат connect), размеры буферов,
-/// SO_RCVTIMEO и SO_SNDTIMEO (struct timeval); остальное — 0.
+/// SO_RCVTIMEO и SO_SNDTIMEO (struct timeval), SO_PEERCRED (struct ucred);
+/// у остальных принимаемых setsockopt — 0, у неизвестных — ошибка.
 pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp: u64) -> i64 {
     let f = match sock(t, fd) {
         Ok(f) => f,
@@ -3345,6 +3392,20 @@ pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp:
         return -EFAULT;
     }
     let s = as_socket(&f);
+    if let Err(e) = readable_option(s, level, opt) {
+        return e;
+    }
+    if (level, opt) == (SOL_SOCKET, SO_PEERCRED) {
+        // Локальные пары создаёт сама программа, и владелец у всех один
+        // (root); без соседа Linux отвечает pid 0 и uid -1.
+        let pair = s.family == AF_UNIX && matches!(*s.state.lock(), State::Pipe { .. });
+        let (pid, id) = if pair { (t.proc.pid, 0) } else { (0, u32::MAX) };
+        let mut cred = [0u8; 12];
+        cred[..4].copy_from_slice(&pid.to_le_bytes());
+        cred[4..8].copy_from_slice(&id.to_le_bytes());
+        cred[8..].copy_from_slice(&id.to_le_bytes());
+        return put_option(t, val, lenp, &cred);
+    }
     if level == SOL_SOCKET && (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) {
         let us = if opt == SO_RCVTIMEO {
             &s.rcv_timeout_us
@@ -3355,7 +3416,7 @@ pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp:
         let mut tv = [0u8; 16];
         tv[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
         tv[8..].copy_from_slice(&(us % 1_000_000).to_le_bytes());
-        return put_addr(t, val, lenp, &tv);
+        return put_option(t, val, lenp, &tv);
     }
     let v: u32 = match (level, opt) {
         (SOL_SOCKET, SO_TYPE) => {
@@ -3366,6 +3427,15 @@ pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp:
             }
         }
         (SOL_SOCKET, SO_ERROR) => (-s.take_error()) as u32,
+        (SOL_SOCKET, SO_ACCEPTCONN) => {
+            u32::from(matches!(*s.state.lock(), State::Listening { .. }))
+        }
+        (SOL_SOCKET, SO_DOMAIN) => u32::from(s.family),
+        (SOL_SOCKET, SO_PROTOCOL) => match s.family {
+            AF_INET | AF_INET6 if s.is_dgram() => IPPROTO_UDP as u32,
+            AF_INET | AF_INET6 => IPPROTO_TCP as u32,
+            _ => 0,
+        },
         (SOL_SOCKET, SO_SNDBUF) => TX_BUFFER as u32,
         (SOL_SOCKET, SO_RCVBUF) => OUT_RX_BUFFER as u32,
         (IPPROTO_TCP, TCP_NODELAY) => u32::from(s.nodelay.load(Ordering::Relaxed)),
@@ -3376,5 +3446,5 @@ pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp:
         (IPPROTO_TCP, TCP_KEEPCNT) => s.keep_cnt.load(Ordering::Relaxed),
         _ => 0,
     };
-    put_addr(t, val, lenp, &v.to_le_bytes())
+    put_option(t, val, lenp, &v.to_le_bytes())
 }

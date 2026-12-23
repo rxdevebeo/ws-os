@@ -61,14 +61,47 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll};
 use trap::{Exit, UserContext};
 use vm::{AddressSpace, Refused};
 use x86_64::registers::model_specific::FsBase;
 use wsos_manifest::commands::{Code, Refusal};
 
-static NEXT_PID: AtomicU32 = AtomicU32::new(1);
+/// Следующий номер. `WSOS_NEXT_PID` при сборке — начать с него (проверка
+/// оборота, `tools/test-abi.sh`).
+static NEXT_ID: AtomicU32 = AtomicU32::new(match option_env!("WSOS_NEXT_PID") {
+    Some(n) => crate::smp::parse_u64(n) as u32,
+    None => 1,
+});
+/// Номеров процессов и потоков: в слове futex владельцу отведено 30 бит, и
+/// `kill` не принимает отрицательных.
+const ID_MAX: u32 = 1 << 30;
+/// После оборота — с этого номера, как в Linux: первые — у долгих программ.
+const ID_AGAIN: u32 = 300;
+/// Номера уже шли по кругу: свободен ли следующий, надо проверять.
+static ID_WRAPPED: AtomicBool = AtomicBool::new(false);
+
+/// Номер нового процесса или потока, которого нет ни у одного живого.
+fn next_id() -> u32 {
+    loop {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        if !(1..ID_MAX).contains(&id) {
+            ID_WRAPPED.store(true, Ordering::Relaxed);
+            NEXT_ID.store(ID_AGAIN, Ordering::Relaxed);
+            continue;
+        }
+        if !ID_WRAPPED.load(Ordering::Relaxed) || !id_taken(id) {
+            return id;
+        }
+    }
+}
+
+fn id_taken(id: u32) -> bool {
+    let all: Vec<Arc<Process>> = PROCESSES.lock().iter().filter_map(|w| w.upgrade()).collect();
+    all.iter()
+        .any(|p| p.pid == id || p.threads.lock().iter().any(|t| t.tid == id))
+}
 
 /// Включает инструкцию `syscall` и состояние FPU/SSE для программ.
 ///
@@ -1550,7 +1583,7 @@ fn spawn_process(
     let mut space = AddressSpace::new(service)?;
     space.set_page_limit(policy.page_limit());
     let loaded = elf::load(&mut space, elf_bytes, exe, argv, envp, policy.generation)?;
-    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let pid = next_id();
     let limit = u64::from(policy.heap_kib()) * 1024;
     let heap = if service {
         budget::HeapBudget::for_service(limit)
@@ -1676,7 +1709,7 @@ pub fn prepare_thread(
     heap: budget::Charge,
 ) -> Option<Thread> {
     let fpu = fpu::FpuState::copy_of(u64::from(parent.tid), &parent.fpu)?;
-    let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let tid = next_id();
     // Новый поток наследует маску сигналов; альтернативный стек — нет.
     let sig = signal::ThreadSig::new(tid, parent.sig.mask());
     Some(Thread {
