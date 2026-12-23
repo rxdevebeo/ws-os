@@ -299,6 +299,13 @@ fn rejects_mistakes_with_line_numbers() {
             .programs[0]
             .restart
     );
+    let worker = |keys: &str| Manifest::parse(&format!("{base}{keys}")).map(|m| m.programs[0].restart_always);
+    assert_eq!(worker("").unwrap(), false);
+    assert_eq!(worker("restart_always = true\n").unwrap(), true);
+    assert_eq!(
+        err(&format!("{base}restart = false\nrestart_always = true\n")).1,
+        "restart_always = true contradicts restart = false"
+    );
     // Срок задания (FAILURES П2).
     let job = "[program.app]\ncommand=[\"/a\"]\nprofile=\"bun\"\n[job.m]\ncommand=[\"/m\"]\nprofile=\"bun\"\nbefore=\"app\"\n";
     assert_eq!(

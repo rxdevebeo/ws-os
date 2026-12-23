@@ -310,6 +310,7 @@ fn unseen_program(o: &Program, n: &Program, out: &mut Vec<String>) {
     let name = &n.process.name;
     let Program {
         restart,
+        restart_always,
         stop_timeout_s,
         health,
         ready,
@@ -330,6 +331,12 @@ fn unseen_program(o: &Program, n: &Program, out: &mut Vec<String>) {
         config_check_error,
     } = o;
     changed(&format!("restart {name}"), restart, &n.restart, out);
+    changed(
+        &format!("restart_always {name}"),
+        restart_always,
+        &n.restart_always,
+        out,
+    );
     changed(
         &format!("stop_timeout_s {name}"),
         stop_timeout_s,

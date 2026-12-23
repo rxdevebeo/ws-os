@@ -586,9 +586,13 @@ pub async fn supervise(
             Restart::Never => false,
         };
         if !kept(name) && !again {
+            let hint = match restart {
+                Restart::OnFailure => " (restart_always = true restarts it after code 0 too)",
+                _ => "",
+            };
             log!(
                 "user",
-                "{name}: stopped with code {code}; ssh HOST start {name} starts it"
+                "{name}: stopped with code {code}; ssh HOST start {name} starts it{hint}"
             );
             crate::audit::record("stopped", &alloc::format!("{name} code {code}"));
             wait_start(name, || over() || replaced()).await;

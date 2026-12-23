@@ -1685,7 +1685,7 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
         let tls = p.tls;
         let restart = if NO_RESTART {
             user::Restart::Never
-        } else if p.port.is_some() || p.tls {
+        } else if p.port.is_some() || p.tls || p.restart_always {
             user::Restart::Always
         } else if p.restart {
             user::Restart::OnFailure

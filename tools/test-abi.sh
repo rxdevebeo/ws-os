@@ -12,7 +12,7 @@ mkdir -p "$root/bin" "$root/etc" "$root/lib/x86_64-linux-gnu" "$root/lib64"
 : >"$root/etc/abi-empty-a"
 : >"$root/etc/abi-empty-b"
 gcc -Wall -Wextra -Werror -O2 -fPIE -pie userland/c/abi-contract.c -o "$root/bin/abi-contract" -ldl
-"$root/bin/abi-contract" >out/test-abi-linux.log
+"$root/bin/abi-contract" one "two words" >out/test-abi-linux.log
 elf_flags=(-Wall -Wextra -Werror -O2 -nostdlib -fno-stack-protector)
 gcc "${elf_flags[@]}" -static -no-pie userland/c/elf-contract.c -o "$root/bin/elf-exec"
 gcc "${elf_flags[@]}" -fPIE -static-pie userland/c/elf-contract.c -o "$root/bin/elf-pie"
@@ -29,7 +29,7 @@ cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/libc.so.6
 ln -s /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$root/lib64/ld-linux-x86-64.so.2"
 cat >"$work/manifest.toml" <<'EOF'
 [program.abi-contract]
-command = ["/bin/abi-contract"]
+command = ["/bin/abi-contract", "one", "two words"]
 profile = "unrestricted"
 restart = false
 
@@ -48,6 +48,15 @@ restart = false
 command = ["/bin/elf-pie"]
 profile = "unrestricted"
 restart = false
+
+[program.exits-once]
+command = ["/bin/elf-exec"]
+profile = "unrestricted"
+
+[program.exits-again]
+command = ["/bin/elf-exec"]
+profile = "unrestricted"
+restart_always = true
 EOF
 (
     # Два ядра: запреты планировщика (mremap с переносом) без второго не работают.
@@ -74,6 +83,14 @@ EOF
         diff -u "$work/elf-native.log" "$work/$program.log" ||
             fail "$program отличается от статического ELF на Linux"
     done
+    # Код 0: по умолчанию — конец, с restart_always — новый запуск.
+    exits() { grep -c "$1\[[0-9]*\]: exited with code 0" "$log" || true; }
+    for ((i = 0; i < 20 && $(exits exits-again) < 2; ++i)); do sleep 1; done
+    (($(exits exits-again) >= 2)) || fail "restart_always не поднял программу после кода 0"
+    [[ $(exits exits-once) == 1 ]] || fail "программа с кодом 0 запущена снова без restart_always"
+    grep -q 'exits-once: stopped with code 0; ssh HOST start exits-once starts it (restart_always' "$log" ||
+        fail "нет подсказки о restart_always"
+    echo 'ok   restart: код 0 — конец, с restart_always — новый запуск'
     echo 'ok   ELF: PT_LOAD, BSS и RELATIVE без интерпретатора'
     grep -q 'memory-budget\[[0-9]*\]: memory budget: reused 10 MiB in three rounds' "$log" ||
         fail "повторное выделение после munmap"

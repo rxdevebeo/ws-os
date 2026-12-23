@@ -117,6 +117,8 @@
 //!                                   # обычном месте, код не 0 — отказ
 //! config_check_error = "[ERROR]"    # и такой текст в её выводе — отказ
 //! restart = true                    # у программы с портом или tls — всегда
+//! restart_always = true             # и после кода 0: обработчики очередей,
+//!                                   # которые сами выходят (Laravel, Celery)
 //! stop_timeout_s = 10               # остановка: дождаться начатых запросов,
 //!                                   # SIGTERM, через столько секунд — SIGKILL
 //! after = ["db"]                    # старт после того, как все экземпляры db
@@ -1219,6 +1221,9 @@ pub struct Program {
     /// с портом или терминатор TLS перезапускается всегда, при любом коде
     /// (FAILURES П3, П4): `false` у них — ошибка манифеста.
     pub restart: bool,
+    /// Перезапуск и после кода 0: обработчик очереди, потеряв базу, выходит
+    /// сам и рассчитывает, что его поднимут.
+    pub restart_always: bool,
     /// Управляющий процесс (этап 8): может писать в `/sys/wsos`.
     pub control: Option<ControlMode>,
     /// Запечатывание после старта (как `pledge`/`unveil`): когда программа
@@ -1715,6 +1720,10 @@ impl Manifest {
                                 "a program with a port or tls is always restarted: restart = false is for programs without one",
                             ));
                     }
+                    let restart_always = keys.flag("restart_always")?;
+                    if restart_always && !restart {
+                        return Err(err(section.line, "restart_always = true contradicts restart = false"));
+                    }
                     let control = keys.choice("control")?.map(|(v, _)| match v {
                         "active" => ControlMode::Active,
                         _ => ControlMode::Shadow,
@@ -1836,6 +1845,7 @@ impl Manifest {
                         listen,
                         tls,
                         restart,
+                        restart_always,
                         control,
                         seal,
                         allow,

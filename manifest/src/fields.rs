@@ -341,6 +341,8 @@ fields! {
     "ready" text(UrlPath, "\"/path\" (up to 128 characters) at a program with a port") Unset, Advanced 0,
         "Readiness path: while the answer is not 2xx, the instance gets no requests", needs "port", like "/ready";
     "restart" bool() Bool(true), Advanced 0, "Restart after a failure. A program with a port or tls is always restarted";
+    "restart_always" bool() Bool(false), Advanced 0,
+        "Restart also after a normal exit (code 0): queue workers that end by themselves when the database restarts, after N tasks or on a new release";
     "stop_timeout_s" int(1, 300) Int(10), Advanced 0, "Time to finish before the program is killed on a stop, s";
     "replace" choice("overlap", "stop-first") Unset, Advanced 0,
         "On a live release: run the old and the new version together, or stop the old one first. Without the key: stop-first for programs with listen, otherwise overlap";
