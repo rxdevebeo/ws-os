@@ -17,6 +17,8 @@
 //! (потерянное пробуждение было бы таким). Страховочных таймеров в модели
 //! нет нарочно: с ними потеря пробуждения осталась бы незамеченной.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use rustc_hash::FxHashSet;
 use wsos_runq::{RunQueue, State, Withdrawn};
 
@@ -362,11 +364,25 @@ impl<const C: usize> World<C> {
     }
 }
 
+/// Отпечаток состояния. Само состояние — 344 байта, и десятки миллионов их
+/// не помещались в память машины CI (23 ГиБ на одну таблицу). Два разных
+/// состояния с одним отпечатком в 128 бит скрыли бы одно из них: при 10^8
+/// состояний вероятность этого — порядка 10^-23.
+fn fingerprint(w: &impl Hash) -> u128 {
+    let half = |salt: u64| {
+        let mut h = DefaultHasher::new();
+        h.write_u64(salt);
+        w.hash(&mut h);
+        h.finish()
+    };
+    u128::from(half(0)) << 64 | u128::from(half(1))
+}
+
 fn explore<const C: usize>(setup: Setup) -> usize {
     let start = World::<C>::new(setup);
-    // Состояния порождает сама модель, поэтому здесь нужна скорость, а не случайная соль.
+    // Отпечатки уже перемешаны, поэтому таблице нужна скорость, а не стойкий хешер.
     let mut seen = FxHashSet::default();
-    seen.insert(start.clone());
+    seen.insert(fingerprint(&start));
     let mut todo = vec![start];
     let mut next = Vec::new();
     while let Some(w) = todo.pop() {
@@ -379,7 +395,7 @@ fn explore<const C: usize>(setup: Setup) -> usize {
         next.retain(|n| *n != w);
         assert!(!next.is_empty() || w.finished(), "no way on: {w:#?}");
         for n in next.drain(..) {
-            if seen.insert(n.clone()) {
+            if seen.insert(fingerprint(&n)) {
                 todo.push(n);
             }
         }
