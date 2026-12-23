@@ -821,6 +821,44 @@ fn trailing_slash_means_directory() {
     assert!(!wants_dir("/a.") && !wants_dir("/a/..b") && !wants_dir(""));
 }
 
+/// `open` с `O_CREAT` по ссылке на имя, которого нет, создаёт цель ссылки.
+#[test]
+fn new_file_follows_a_dangling_link() {
+    use wsos_tmpfs::{EISDIR, ELOOP, ENOENT, Kind};
+    let (mut t, _) = wsos_tmpfs::Tree::<wsos_tmpfs::check::TestFile>::from_cpio(&[], 32, |_| true);
+    let link = |to: &str| Kind::Symlink(to.into());
+    for (path, kind) in [
+        ("/app", Kind::Dir),
+        ("/data", Kind::Dir),
+        ("/data/real", Kind::Dir),
+        ("/data/to-real", link("real")),
+        ("/app/config", link("/data/config")),
+        ("/app/near", link("new")),
+        ("/app/twice", link("config")),
+        ("/app/through", link("/data/to-real/x")),
+        ("/app/nowhere", link("/data/none/x")),
+        ("/app/slash", link("/data/x/")),
+        ("/app/a", link("b")),
+        ("/app/b", link("a")),
+    ] {
+        t.insert(path.into(), kind, 0o644).unwrap();
+    }
+    for (path, canon) in [
+        ("/app/plain", Ok("/app/plain")),
+        ("config", Ok("/data/config")),
+        ("near", Ok("/app/new")),
+        ("twice", Ok("/data/config")),
+        ("through", Ok("/data/real/x")),
+        ("nowhere", Err(-ENOENT)),
+        ("slash", Err(-EISDIR)),
+        ("a", Err(-ELOOP)),
+    ] {
+        assert_eq!(t.create_path("/app", path).as_deref().map_err(|e| *e), canon, "{path}");
+    }
+    // Каталог и ссылка на месте ссылки не создаются: путь — сама ссылка.
+    assert_eq!(t.new_path("/app", "config").as_deref(), Ok("/app/config"));
+}
+
 /// Время файла — из архива: по нему программы узнают новое содержимое.
 #[test]
 fn archive_times_reach_nodes() {

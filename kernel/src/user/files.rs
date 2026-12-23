@@ -971,7 +971,9 @@ pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64)
             crate::breach::report(&t.proc, crate::breach::Act::Secret, name);
         }
     }
-    let follow = flags & O_NOFOLLOW == 0 || fs::wants_dir(&path);
+    // С `O_CREAT | O_EXCL` ссылка — уже занятое имя, куда бы она ни вела.
+    let exclusive = flags & O_CREAT != 0 && flags & O_EXCL != 0;
+    let follow = flags & O_NOFOLLOW == 0 && !exclusive || fs::wants_dir(&path);
     // `O_CREAT` на готовый файл — ещё не запись: дальше его только читают.
     let modifies = writing || flags & (O_CREAT | O_TRUNC) != 0;
     if let Some(p) = tri!(stored::place(t, dirfd, &path, follow)) {
@@ -987,14 +989,19 @@ pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64)
     // открывает файл по пути со ссылкой, `php -S` — по `realpath`.
     let found = resolve(t, dirfd, &path, follow);
     let (canon, node) = match found {
-        Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return -fs::EEXIST,
+        Ok(_) if exclusive => return -fs::EEXIST,
         Ok(r) => r,
         Err(e) if e == -fs::ENOENT && flags & O_CREAT != 0 => {
             if flags & O_DIRECTORY != 0 {
                 return -EINVAL;
             }
             let umask = t.proc.umask.load(Ordering::Relaxed);
-            let created = new_path(t, dirfd, &path).and_then(|canon| {
+            if path.is_empty() {
+                return -fs::ENOENT;
+            }
+            let place = base_dir(t, dirfd, &path)
+                .and_then(|base| fs_with(t, |tree| tree.create_path(&base, &path))?);
+            let created = place.and_then(|canon| {
                 // До вставки: иначе после отказа в дереве остался бы пустой
                 // файл.
                 if write_denied(t, &canon) {

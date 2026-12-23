@@ -826,6 +826,24 @@ impl<'d, F: FileData> Tree<'d, F> {
         Ok(out)
     }
 
+    /// Путь для нового файла: как [`Tree::new_path`], но ссылка на имя, которого
+    /// ещё нет, ведёт к нему — `open` с `O_CREAT` создаёт цель, а не заменяет
+    /// ссылку (`config.php` выпуска → `/data/config.php`).
+    pub fn create_path(&self, cwd: &str, path: &str) -> Result<String, i64> {
+        let mut out = self.new_path(cwd, path)?;
+        for _ in 0..=MAX_LINKS {
+            let target = match self.node(&out).map(|n| &n.kind) {
+                Some(Kind::Symlink(target)) => target,
+                _ => return Ok(out),
+            };
+            if wants_dir(target) {
+                return Err(-EISDIR);
+            }
+            out = self.new_path(parent_of(&out), target)?;
+        }
+        Err(-ELOOP)
+    }
+
     /// Заводит счёт имён области `dir` (путь глазами ядра) или меняет её
     /// предел. `limit` получает число имён, которые были в области при
     /// заведении, — с диска: предел по умолчанию считается от них и от

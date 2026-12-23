@@ -830,6 +830,17 @@ static void file_times(void) {
                 x.stx_mtime.tv_nsec == 7,
             "statx reports mtime");
     require(unlink(link_name) == 0 && unlink(soft) == 0 && unlink(file) == 0, "remove names");
+
+    // A link to a name that is not there: O_CREAT makes the target, O_EXCL sees the link.
+    require(symlink("g", soft) == 0 && open(soft, O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == EEXIST &&
+                access(link_name, F_OK) == -1,
+            "O_EXCL does not follow a link");
+    require(open(soft, O_RDWR | O_CREAT | O_NOFOLLOW, 0600) == -1 && errno == ELOOP, "O_NOFOLLOW refuses a link");
+    int made = open(soft, O_RDWR | O_CREAT, 0600);
+    require(made >= 0 && write(made, "y", 1) == 1 && close(made) == 0 && stat(link_name, &st) == 0 && st.st_size == 1 &&
+                lstat(soft, &st) == 0 && S_ISLNK(st.st_mode),
+            "O_CREAT through a link makes its target");
+    require(unlink(link_name) == 0 && unlink(soft) == 0, "remove the link and its target");
     set[1].tv_sec = 5;
     require(futimens(fd, set) == 0 && fstat(fd, &st) == 0 && st.st_mtime == 5, "times of a file without a name");
     require(utimensat(AT_FDCWD, file, set, 0) == -1 && errno == ENOENT, "times of a missing file");
