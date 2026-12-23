@@ -11,7 +11,11 @@
 //! `manifest` — манифест, `base` — ссылка «SHA256-HEX ДЛИНА» на архив базы,
 //! `id` — SHA-256 остальных разделов (hex).
 //!
-//! Владелец и время файлов в архиве — 0: сборка воспроизводима.
+//! Владелец файлов в архиве — 0, время — как на диске: по нему программы
+//! узнают новое содержимое (`ETag` и `Last-Modified`, кэш страниц Next.js,
+//! OPcache, `.pyc`). У базы время 0: сервер узнаёт её по SHA-256. Для
+//! воспроизводимой сборки — `SOURCE_DATE_EPOCH`: время позже него
+//! заменяется им.
 
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -34,6 +38,16 @@ struct Cpio {
     follow: bool,
     /// Без закрытых секретов ([`cpio_secrets`]).
     sealed: bool,
+    /// Наибольшее время файла, с; 0 — без времени.
+    newest: u32,
+}
+
+/// `SOURCE_DATE_EPOCH`, если задано число.
+fn newest() -> u32 {
+    std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(u32::MAX)
 }
 
 impl Cpio {
@@ -43,10 +57,24 @@ impl Cpio {
             ino: 1,
             follow: false,
             sealed: false,
+            newest: 0,
         }
     }
 
+    /// Время изменения для архива, с.
+    fn time(&self, meta: &fs::Metadata) -> u32 {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
+            .min(self.newest)
+    }
+
     fn entry(&mut self, name: &[u8], mode: u32, data: &[u8]) {
+        self.entry_at(name, mode, 0, data);
+    }
+
+    fn entry_at(&mut self, name: &[u8], mode: u32, time: u32, data: &[u8]) {
         let namesize = name.len() + 1;
         let fields = [
             self.ino,
@@ -54,7 +82,7 @@ impl Cpio {
             0,
             0,
             1,
-            0,
+            time,
             data.len() as u32,
             0,
             0,
@@ -97,7 +125,9 @@ impl Cpio {
     /// подкаталоги по имени.
     fn tree(&mut self, dir: &Path, prefix: &[u8], skip: fn(&[u8]) -> bool) -> Result<(), String> {
         if !prefix.is_empty() {
-            self.entry(prefix, S_IFDIR | 0o755, &[]);
+            let meta = fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let time = self.time(&meta);
+            self.entry_at(prefix, S_IFDIR | 0o755, time, &[]);
         }
         let mut leaves = Vec::new();
         let mut dirs = Vec::new();
@@ -140,7 +170,8 @@ impl Cpio {
             if meta.file_type().is_symlink() {
                 let target =
                     fs::read_link(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                self.entry(&rel, S_IFLNK | 0o777, &name_bytes(target.as_os_str())?);
+                let time = self.time(&meta);
+                self.entry_at(&rel, S_IFLNK | 0o777, time, &name_bytes(target.as_os_str())?);
             } else if meta.is_file() {
                 let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let perm = if executable(&meta, &data) {
@@ -154,7 +185,8 @@ impl Cpio {
                 if data.starts_with(b"\x7fELF") {
                     self.align(rel.len());
                 }
-                self.entry(&rel, S_IFREG | perm, &data);
+                let time = self.time(&meta);
+                self.entry_at(&rel, S_IFREG | perm, time, &data);
             }
             // Прочие (FIFO, сокеты, устройства) bundle.py пропускает.
         }
@@ -208,9 +240,30 @@ fn executable(_meta: &fs::Metadata, data: &[u8]) -> bool {
     data.starts_with(b"\x7fELF") || data.starts_with(b"#!")
 }
 
-/// Архив cpio каталога `dir`: файлы — от корня архива.
+/// Архив cpio каталога `dir` без времени файлов (база): файлы — от корня
+/// архива.
 pub fn cpio(dir: &Path) -> Result<Vec<u8>, String> {
-    cpio_under(dir, b"")
+    archive(dir, b"", 0, |_| false)
+}
+
+/// Архив `dir` со временем файлов (`--rootfs`).
+pub fn cpio_dated(dir: &Path) -> Result<Vec<u8>, String> {
+    archive(dir, b"", newest(), |_| false)
+}
+
+fn archive(
+    dir: &Path,
+    prefix: &[u8],
+    newest: u32,
+    skip: fn(&[u8]) -> bool,
+) -> Result<Vec<u8>, String> {
+    if !dir.is_dir() {
+        return Err(format!("{}: not a directory", dir.display()));
+    }
+    let mut c = Cpio::new();
+    c.newest = newest;
+    c.tree(dir, prefix, skip)?;
+    Ok(c.finish())
 }
 
 /// Архив секретов: вместо ссылки — файл, на который она ведёт. Ядро ссылок в
@@ -229,17 +282,6 @@ pub fn cpio_secrets(dir: &Path, sealed: bool) -> Result<Vec<u8>, String> {
     Ok(c.finish())
 }
 
-/// Архив cpio каталога `dir` под каталогом `prefix` архива (слой
-/// приложения — `app`: тот же архив, что у копии в `layer/app`).
-pub fn cpio_under(dir: &Path, prefix: &[u8]) -> Result<Vec<u8>, String> {
-    if !dir.is_dir() {
-        return Err(format!("{}: not a directory", dir.display()));
-    }
-    let mut c = Cpio::new();
-    c.tree(dir, prefix, |_| false)?;
-    Ok(c.finish())
-}
-
 /// Что из корня каталога приложения не идёт в выпуск: `.wsos` — ключи
 /// разработки и секреты (`wsos deploy --app .` уложил бы их в выпуск),
 /// `.git` — история репозитория.
@@ -255,12 +297,7 @@ pub fn app_skipped(name: &[u8]) -> bool {
 
 /// Слой приложения: каталог `app` в `/app` выпуска, без [`app_skipped`].
 pub fn app_layer(app: &Path) -> Result<Vec<u8>, String> {
-    if !app.is_dir() {
-        return Err(format!("{}: not a directory", app.display()));
-    }
-    let mut c = Cpio::new();
-    c.tree(app, b"app", app_skipped)?;
-    Ok(c.finish())
+    archive(app, b"app", newest(), app_skipped)
 }
 
 /// Архив базы: каталог — укладывается, файл — готовый архив (`OUT.base`).
@@ -319,39 +356,20 @@ fn entries(data: &[u8]) -> Result<Vec<Entry<'_>>, &'static str> {
     }
 }
 
-/// Предупреждения о настройках PHP в файлах образа (`wsos_manifest::php`).
-/// Базы может не быть под рукой (в разделе — только ссылка): тогда её
-/// настройки неизвестны и проверять нечего.
-fn php_warnings(spec: &Spec) -> Vec<String> {
-    let section = |name| spec.sections.iter().find(|(n, _)| *n == name);
-    let manifest = section("manifest")
-        .and_then(|(_, d)| std::str::from_utf8(d).ok())
-        .and_then(|t| wsos_manifest::Manifest::parse(t).ok());
-    let Some(m) = manifest else {
-        return Vec::new();
-    };
-    if spec.base.is_none() && section("base").is_some() {
-        return Vec::new();
+/// SHA-256 архива без времени файлов: та же сборка в другом каталоге (или в
+/// другой раз) — то же приложение.
+pub fn undated_digest(archive: &[u8]) -> [u8; 32] {
+    const HEAD: usize = 110;
+    let mut h = Sha256::new();
+    let mut done = 0;
+    for (name, _) in entries(archive).unwrap_or_default() {
+        // Имя идёт сразу за заголовком; время — шестое поле.
+        let head = name.as_ptr() as usize - archive.as_ptr() as usize - HEAD;
+        h.update(&archive[done..head + 46]);
+        done = head + 54;
     }
-    let layers = [spec.base.as_ref(), section("rootfs").map(|(_, d)| d)];
-    let mut files = Vec::new();
-    for (name, data) in layers
-        .into_iter()
-        .flatten()
-        .filter_map(|l| entries(l).ok())
-        .flatten()
-    {
-        if let Ok(name) = std::str::from_utf8(name)
-            && wsos_manifest::php::is_config(name)
-        {
-            let text = String::from_utf8_lossy(data).into_owned();
-            files.push((name.to_string(), text));
-        }
-    }
-    wsos_manifest::php::idle_opcache(&m, &files)
-        .into_iter()
-        .map(|(name, settings)| wsos_manifest::php::warning(name, &settings))
-        .collect()
+    h.update(&archive[done..]);
+    h.finalize().into()
 }
 
 /// Раздел с SHA-256 файлов из `config` манифеста: сервер сверяет с ними
@@ -509,9 +527,6 @@ pub fn container(sections: &mut Vec<(&'static str, Vec<u8>)>) -> Result<Vec<u8>,
 /// Пишет контейнер в `out` (через `.tmp` и переименование), базу — в
 /// `out.base` или в конец `out`.
 pub fn write(out: &Path, mut spec: Spec) -> Result<Written, String> {
-    for w in php_warnings(&spec) {
-        eprintln!("wsos: {w}");
-    }
     if let Some(text) = config_section(&spec)? {
         spec.add(wsos_manifest::configs::SECTION, text.into_bytes());
     }
@@ -585,36 +600,6 @@ pub fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// Настройки PHP берутся из базы и слоя приложения поверх неё.
-    #[test]
-    fn php_settings_are_checked_across_layers() {
-        let archive = |files: &[(&str, &str)]| {
-            let mut c = Cpio::new();
-            for (name, text) in files {
-                c.entry(name.as_bytes(), S_IFREG | 0o644, text.as_bytes());
-            }
-            c.finish()
-        };
-        const M: &[u8] =
-            b"[program.web]\ncommand = [\"/bin/php\"]\nprofile = \"php\"\nport = 3000\n";
-        let ext = (
-            "etc/php84/conf.d/00_opcache.ini",
-            "zend_extension=opcache\n",
-        );
-        let off = "opcache.validate_timestamps=0\nopcache.file_update_protection=0\n";
-        let mut spec = Spec::default();
-        spec.add("manifest", M.to_vec());
-        spec.set_base(archive(&[ext]));
-        assert_eq!(php_warnings(&spec).len(), 1);
-        spec.add("rootfs", archive(&[("etc/php84/php.ini", off)]));
-        assert_eq!(php_warnings(&spec), Vec::<String>::new());
-        // Пересборка wsos dev: базы под рукой нет, только ссылка.
-        let mut spec = Spec::default();
-        spec.add("manifest", M.to_vec());
-        spec.add("base", base_ref(b""));
-        assert_eq!(php_warnings(&spec), Vec::<String>::new());
-    }
-
     #[test]
     fn container_layout() {
         let mut s = vec![("manifest", b"x = 1\n".to_vec())];
@@ -675,7 +660,7 @@ mod tree_tests {
         d
     }
 
-    /// Слой приложения без копии: `cpio_under(app, "app")` — тот же архив,
+    /// Слой приложения без копии: `archive(app, "app")` — тот же архив,
     /// что у каталога с одним `app/` (так его собирал tools/wsos deploy).
     #[test]
     fn app_layer_without_copy() {
@@ -688,9 +673,33 @@ mod tree_tests {
         fs::set_permissions(app.join("lib/run"), fs::Permissions::from_mode(0o700)).unwrap();
         symlink("lib", app.join("l")).unwrap();
         assert_eq!(
-            cpio(&d.join("layer")).unwrap(),
-            cpio_under(&app, b"app").unwrap()
+            cpio_dated(&d.join("layer")).unwrap(),
+            archive(&app, b"app", newest(), |_| false).unwrap()
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Время файлов — в слое приложения, но не в базе и не в хеше «то же
+    /// приложение».
+    #[test]
+    fn layers_keep_file_times() {
+        let d = scratch("times");
+        let file = d.join("a.js");
+        fs::write(&file, "x").unwrap();
+        let at = |s: u64| {
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+            for p in [&file, &d] {
+                fs::File::open(p).unwrap().set_modified(t).unwrap();
+            }
+            (app_layer(&d).unwrap(), cpio(&d).unwrap())
+        };
+        let ((one, base), (two, same)) = (at(0x6543_2100), at(0x6543_2101));
+        assert!(one.windows(8).any(|w| w == b"65432100"));
+        assert!(two.windows(8).any(|w| w == b"65432101"));
+        assert_eq!(base, same);
+        assert_eq!(undated_digest(&one), undated_digest(&two));
+        fs::write(&file, "y").unwrap();
+        assert_ne!(undated_digest(&at(0x6543_2100).0), undated_digest(&one));
         let _ = fs::remove_dir_all(&d);
     }
 

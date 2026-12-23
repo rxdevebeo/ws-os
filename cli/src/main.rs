@@ -73,7 +73,8 @@ wsos — the WS-OS developer command
       --base the base archive goes to OUT.base (--append-base: to the end of
       OUT, for a boot image). --sealed leaves the private secrets (vault,
       audit, tls, program, the SSH host key) out: a machine with a TPM keeps
-      its own on the volume
+      its own on the volume. Files of the application keep their times:
+      SOURCE_DATE_EPOCH caps them for a reproducible build
   wsos version
 
 Development:
@@ -612,7 +613,7 @@ fn bundle_cmd(a: &Args) -> Result<(), Failure> {
                 let data = fs::read(value).map_err(|e| format!("{value}: {e}"))?;
                 spec.add(if *name == "site" { "site" } else { "manifest" }, data);
             }
-            "rootfs" => spec.add("rootfs", bundle::cpio(Path::new(value))?),
+            "rootfs" => spec.add("rootfs", bundle::cpio_dated(Path::new(value))?),
             "secrets" => spec.add(
                 "secrets",
                 bundle::cpio_secrets(Path::new(value), a.on("sealed"))?,

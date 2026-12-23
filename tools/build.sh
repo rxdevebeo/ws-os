@@ -139,7 +139,7 @@ if [[ -z $manifest && -n ${WSOS_INIT:-} ]]; then
         ${WSOS_PROFILE:+--profile "$WSOS_PROFILE"} ${WSOS_GATEWAY:+--gateway "$WSOS_GATEWAY"} >"$manifest"
 fi
 if [[ -n $manifest ]]; then
-    cargo run -q -p wsos-manifest --example check --target-dir "$WSOS_TARGET_DIR/host" -- "$manifest" ${BASE:+"$BASE"} ${ROOTFS:+"$ROOTFS"} ||
+    cargo run -q -p wsos-manifest --example check --target-dir "$WSOS_TARGET_DIR/host" -- "$manifest" ||
         { echo "манифест $manifest с ошибкой" >&2; exit 1; }
 fi
 

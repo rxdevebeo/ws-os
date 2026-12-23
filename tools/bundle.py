@@ -28,7 +28,8 @@
 SSH): машина с TPM держит свои на томе, владелец передаёт их по SSH
 (tools/secrets-send.sh).
 
-Владелец и время файлов в архиве — 0: сборка воспроизводима.
+Владелец файлов в архиве — 0, время — как на диске (не позже SOURCE_DATE_EPOCH,
+если задано); у базы и секретов — 0: база узнаётся по SHA-256.
 """
 
 import hashlib
@@ -45,15 +46,18 @@ PRIVATE_DIRS = {"vault", "audit", "tls", "program"}
 PRIVATE_FILE = os.path.join("ssh", "host_ed25519")
 
 
-def cpio_newc(root, follow=False, sealed=False):
+def cpio_newc(root, follow=False, sealed=False, newest=0):
     out = bytearray()
     ino = 1
 
-    def entry(name, mode, data=b""):
+    def when(st):
+        return min(max(st.st_mtime_ns // 10**9, 0), newest)
+
+    def entry(name, mode, data=b"", time=0):
         nonlocal ino
         name_b = name.encode() + b"\0"
         hdr = "070701" + "".join(
-            f"{v:08x}" for v in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name_b), 0)
+            f"{v:08x}" for v in (ino, mode, 0, 0, 1, time, len(data), 0, 0, 0, 0, len(name_b), 0)
         )
         ino += 1
         out.extend(hdr.encode())
@@ -78,7 +82,7 @@ def cpio_newc(root, follow=False, sealed=False):
         if sealed and rel_dir == ".":
             dirnames[:] = [d for d in dirnames if d not in PRIVATE_DIRS]
         if rel_dir != ".":
-            entry(rel_dir, stat.S_IFDIR | 0o755)
+            entry(rel_dir, stat.S_IFDIR | 0o755, time=when(os.stat(dirpath)))
         for name in sorted(filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]):
             path = os.path.join(dirpath, name)
             rel = os.path.normpath(os.path.join(rel_dir, name))
@@ -91,14 +95,14 @@ def cpio_newc(root, follow=False, sealed=False):
                 sys.exit(f"bundle: {path}: ссылка ведёт не на файл ({os.readlink(path)})")
             st = os.stat(path) if follow else os.lstat(path)
             if stat.S_ISLNK(st.st_mode):
-                entry(rel, stat.S_IFLNK | 0o777, os.readlink(path).encode())
+                entry(rel, stat.S_IFLNK | 0o777, os.readlink(path).encode(), when(st))
             elif stat.S_ISREG(st.st_mode):
                 perm = 0o755 if st.st_mode & 0o111 else 0o644
                 with open(path, "rb") as f:
                     data = f.read()
                 if data.startswith(b"\x7fELF"):
                     align(len(rel.encode()) + 1)
-                entry(rel, stat.S_IFREG | perm, data)
+                entry(rel, stat.S_IFREG | perm, data, when(st))
     entry("TRAILER!!!", 0)
     return bytes(out)
 
@@ -110,6 +114,8 @@ def main():
     out_path, sections = args[0], []
     base, append_base = None, False
     sealed = "--sealed" in args
+    date = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    newest = min(int(date), 0xFFFFFFFF) if date.isdecimal() else 0xFFFFFFFF
     i = 1
     while i < len(args):
         if args[i] == "--site" and i + 1 < len(args):
@@ -131,7 +137,7 @@ def main():
             i += 1
         elif args[i] in ("--rootfs", "--secrets") and i + 1 < len(args):
             secret = args[i] == "--secrets"
-            sections.append((args[i][2:], cpio_newc(args[i + 1], follow=secret, sealed=secret and sealed)))
+            sections.append((args[i][2:], cpio_newc(args[i + 1], follow=secret, sealed=secret and sealed, newest=0 if secret else newest)))
             i += 2
         else:
             sys.exit(__doc__)

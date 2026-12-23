@@ -88,19 +88,25 @@ fn same_bytes_as_bundle_py() {
     ];
     for (i, args) in cases.iter().enumerate() {
         let (py, rs) = (s(&format!("py{i}.img")), s(&format!("rs{i}.img")));
+        // Один раз — воспроизводимая сборка.
+        let epoch = if i == 1 { "1000000000" } else { "" };
         let ok = Command::new("python3")
+            .env("SOURCE_DATE_EPOCH", epoch)
             .args(["-I", repo().join("tools/bundle.py").to_str().unwrap(), &py])
             .args(args)
             .status()
             .unwrap();
         assert!(ok.success());
         let ok = Command::new(env!("CARGO_BIN_EXE_wsos"))
+            .env("SOURCE_DATE_EPOCH", epoch)
             .arg("bundle")
             .arg(&rs)
             .args(args)
             .status()
             .unwrap();
         assert!(ok.success());
+        let dated = fs::read(&rs).unwrap().windows(8).any(|w| w == b"3b9aca00");
+        assert_eq!(dated, i == 1, "case {i}: SOURCE_DATE_EPOCH");
         assert!(
             fs::read(&py).unwrap() == fs::read(&rs).unwrap(),
             "case {i}: container differs"

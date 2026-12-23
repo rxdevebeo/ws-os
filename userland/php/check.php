@@ -57,6 +57,19 @@ check('opcache', function () {
     if (!opcache_is_script_cached(__FILE__)) {
         throw new Exception('включён, но файлы не кэширует');
     }
+    // И с настройками по умолчанию: время файла выпуска — настоящее.
+    if (filemtime(__FILE__) < 1000000000) {
+        throw new Exception('у файла выпуска нет времени');
+    }
+    ini_set('opcache.validate_timestamps', '1');
+    ini_set('opcache.file_update_protection', '2');
+    $other = __DIR__ . '/mariadb-seed.php';
+    if (is_file($other)) {
+        opcache_compile_file($other);
+        same(opcache_is_script_cached($other), true);
+    }
+    ini_set('opcache.validate_timestamps', '0');
+    ini_set('opcache.file_update_protection', '0');
     return true;
 });
 check('файлы', function () use ($dir) {

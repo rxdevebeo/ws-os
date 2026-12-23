@@ -4,7 +4,7 @@
 //! завершённый процесс.
 //!
 //! Сеанс отмечает в `<run>/tested` каждый выпуск, который включает: с какого
-//! байта `console.log` он работает, SHA-256 слоя приложения и файл с
+//! байта `console.log` он работает, SHA-256 слоя приложения (без времени файлов) и файл с
 //! манифестом. Отказы ищутся только в своих отрезках лога: исправленное по
 //! ходу сеанса выкатке не мешает.
 
@@ -19,7 +19,7 @@ use wsos_manifest::{Manifest, Program};
 const FILE: &str = "tested";
 
 pub fn app_hash(layer: &[u8]) -> String {
-    bundle::hex(&Sha256::digest(layer))
+    bundle::hex(&bundle::undated_digest(layer))
 }
 
 /// Каталоги сеансов `wsos dev` и `wsos dev test`.

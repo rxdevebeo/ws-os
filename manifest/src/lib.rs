@@ -233,7 +233,6 @@ pub mod links;
 pub mod live;
 pub mod needs;
 pub mod overlay;
-pub mod php;
 pub mod profile;
 pub mod release;
 pub mod rights;
