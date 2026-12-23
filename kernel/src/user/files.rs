@@ -456,8 +456,11 @@ impl FdTable {
         self.place(EPOLL_FD as usize, epoll);
     }
 
-    pub fn raise_limit(&mut self, limit: usize) {
-        self.limit = self.limit.max(limit);
+    /// Предел работающего процесса вырос; прежний и новый.
+    pub fn raise_limit(&mut self, limit: usize) -> (usize, usize) {
+        let was = self.limit;
+        self.limit = was.max(limit);
+        (was, self.limit)
     }
 
     fn place(&mut self, fd: usize, file: Arc<OpenFile>) {

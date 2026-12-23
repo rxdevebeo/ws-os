@@ -99,9 +99,11 @@ ssh-port      full   partial  -          tools/test-ssh-port.sh
 slow-uploads  full   partial  -          tools/test-slow-uploads.sh
 long-answers  full   partial  -          tools/test-long-answers.sh
 doors         full   partial  -          tools/test-doors.sh
+live-port     full   partial  -          tools/test-live-port.sh
 office        full   partial  -          tools/test-office.sh
 stall         full   partial  -          tools/test-stall.sh
 far           full   partial  -          tools/test-far.sh
+burst         full   partial  -          tools/test-burst.sh
 trial-jobs    full   partial  -          tools/test-trial-jobs.sh
 configs       full   partial  -          tools/test-configs.sh
 env           full   partial  -          tools/test-env.sh

@@ -77,10 +77,17 @@ const EMSGSIZE: i64 = 90;
 const ENOBUFS: i64 = 105;
 const ECONNRESET: i64 = 104;
 
-/// Соединений в очереди слушающего сокета (сокетов пула), не больше.
+/// Соединений в очереди слушающего сокета (сокетов пула), сколько есть у каждого.
+/// Больше — от кучи программы ([`local_backlog`], [`terminator_backlog`]).
 const MAX_BACKLOG: usize = 32;
-/// Сокетов TCP у слушающего порта экземпляра (входная точка — через `net::pipe`).
-const INSTANCE_TCP_POOL: usize = 4;
+/// Очередь порта для соседей по машине, не больше. Соединение сверх неё
+/// повторяется через секунду: пул приложения открывает разом все свои.
+const LOCAL_BACKLOG: usize = 128;
+/// Сокетов TCP у слушающего порта экземпляра: входная точка приходит через
+/// `net::pipe`, по TCP — только соседи по машине. Не больше 1/32 кучи.
+fn instance_backlog(heap: u64) -> usize {
+    ((heap / 32 / CONN_HEAP) as usize).clamp(4, MAX_BACKLOG)
+}
 /// Буфер приёма принятого соединения: запись TLS помещается, а загрузке он
 /// вырастет (`config::RX_GROW`).
 const RX_BUFFER: usize = 16 * 1024;
@@ -133,10 +140,10 @@ pub type Addr = (IpAddr, u16);
 /// Адрес, которого у сокета ещё нет: 0.0.0.0 у `AF_INET`, `::` у `AF_INET6`.
 const UNSPECIFIED: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
-/// Куча на соединение, которое примет слушающий сокет: у порта экземпляра это
-/// почти всегда канал от входной точки.
-fn accepted_heap(instance: bool) -> u64 {
-    if instance { pipe::START_HEAP } else { CONN_HEAP }
+/// Куча на соединение, которое примет слушающий сокет: канал от входной точки
+/// (`piped`) или TCP — у порта экземпляра по нему приходят соседи.
+fn accepted_heap(piped: bool) -> u64 {
+    if piped { pipe::START_HEAP } else { CONN_HEAP }
 }
 
 pub enum State {
@@ -886,15 +893,20 @@ impl Socket {
         let most = if tls {
             terminator_backlog(budget.limit())
         } else {
-            MAX_BACKLOG
+            local_backlog(budget.limit())
         };
-        let count = match mode {
-            crate::apps::ListenMode::Instance => INSTANCE_TCP_POOL,
+        let mut count = match mode {
+            crate::apps::ListenMode::Instance => instance_backlog(budget.limit()),
             _ => (backlog as usize).clamp(4, most),
         };
         // При отказе порт остаётся за сокетом (`Bound`): снять резерв раньше —
         // и другой процесс займёт порт между отказом и повтором `listen`.
-        let Some(heap) = budget.charge(count as u64 * CONN_HEAP) else {
+        let mut heap = budget.charge(count as u64 * CONN_HEAP);
+        if heap.is_none() && count > MAX_BACKLOG {
+            count = MAX_BACKLOG;
+            heap = budget.charge(count as u64 * CONN_HEAP);
+        }
+        let Some(heap) = heap else {
             return -ENOBUFS;
         };
         if let State::Bound { port, generation } = *state {
@@ -914,11 +926,9 @@ impl Socket {
         }
         // Пул на 127.0.0.1 у экземпляров разных поколений общий.
         if !tcp::pool_exists(port) {
-            let per_ip = if tls {
-                count * 3 / 4
-            } else {
-                config::APP_PER_IP_MAX_CONNECTIONS
-            };
+            // К остальным портам приходят только соседи по машине, все с одного
+            // адреса: доля на адрес отрезала бы часть очереди.
+            let per_ip = if tls { count * 3 / 4 } else { count };
             let stack = self.stack();
             let start = (TX_START, budget.grown_tx());
             tcp::init_program_pool(count, port, RX_BUFFER, TX_BUFFER, per_ip, listen, stack, start);
@@ -1145,25 +1155,30 @@ impl Socket {
     /// и делал на `ENOBUFS` — 2 млн вызовов в секунду). Соединения ждут в
     /// очереди; когда пул заполнен, новые получают отказ.
     pub fn accept(&self, budget: &Arc<HeapBudget>, net: &Arc<NetBudget>) -> Result<Socket, i64> {
-        let (port, generation, boxes, conn) = match *self.state.lock() {
+        let (port, generation, boxes) = match *self.state.lock() {
             State::Listening {
                 port,
                 generation,
-                instance,
                 boxes,
                 ..
-            } => (port, generation, boxes, accepted_heap(instance)),
+            } => (port, generation, boxes),
             State::Udp { .. } => return Err(-EOPNOTSUPP),
             _ => return Err(-EINVAL),
         };
         let local = pipe::has_queued(port, generation);
+        let conn = accepted_heap(local);
         let room = self.room(conn);
         if !(local || tcp::has_ready(port, room)) || !self.can_accept(conn) {
             self.proxy.0.bump();
             return Err(-EAGAIN);
         }
         let heap = budget.charge_conn(conn).ok_or(-EAGAIN)?;
-        if local && let Some(end) = pipe::accept(port, generation) {
+        if local {
+            // Канал мог забрать другой поток, а куча взята под канал.
+            let Some(end) = pipe::accept(port, generation) else {
+                self.proxy.0.bump();
+                return Err(-EAGAIN);
+            };
             // Запись о куче — у канала: у туннеля она меньше ([`pipe::End::settle`]).
             end.keep(heap);
             let conn = Self::with_state(self.family, State::Pipe { end }, None);
@@ -1977,14 +1992,10 @@ impl Socket {
             arm_delay();
         }
         let r = match *self.state.lock() {
-            State::Listening {
-                port,
-                generation,
-                instance,
-                ..
-            } => {
-                let conn = accepted_heap(instance);
-                if (pipe::has_queued(port, generation) || tcp::has_ready(port, self.room(conn)))
+            State::Listening { port, generation, .. } => {
+                let piped = pipe::has_queued(port, generation);
+                let conn = accepted_heap(piped);
+                if (piped || tcp::has_ready(port, self.room(conn)))
                     && self.can_accept(conn)
                 {
                     EPOLLIN
@@ -2149,16 +2160,11 @@ impl Socket {
     pub fn arm(&self) {
         let proxy = Waker::from(self.proxy.clone());
         match *self.state.lock() {
-            State::Listening {
-                port,
-                generation,
-                instance,
-                ..
-            } => {
-                let conn = accepted_heap(instance);
+            State::Listening { port, generation, .. } => {
                 tcp::register_acceptor(port, &proxy);
                 pipe::register_acceptor(port, generation, &proxy);
                 let piped = pipe::has_queued(port, generation);
+                let conn = accepted_heap(piped);
                 // Соединение ждёт кучи — или места, обещанного не ему.
                 if (piped || tcp::has_queued(port))
                     && !(self.can_accept(conn) && (piped || tcp::has_ready(port, self.room(conn))))
@@ -2276,6 +2282,12 @@ fn boxed_result(r: Result<usize, Refused>) -> Result<usize, i64> {
 /// слушающие сокеты ([`super::budget::RELEASED`]), место к тому времени
 /// свободно.
 type Held = (Option<netbudget::Conn>, Option<Charge>);
+
+/// Сокетов в очереди порта для соседей у программы с кучей ядра `heap` байт:
+/// портов у неё бывает много (очередь сообщений), и каждому — 1/16.
+fn local_backlog(heap: u64) -> usize {
+    ((heap / 16 / CONN_HEAP) as usize).clamp(MAX_BACKLOG, LOCAL_BACKLOG)
+}
 
 /// Сокетов в очереди порта у терминатора с кучей ядра `heap` байт.
 fn terminator_backlog(heap: u64) -> usize {

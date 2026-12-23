@@ -1594,9 +1594,17 @@ fn http_limits() -> (u64, u64, usize) {
 /// процесса HTTP растут. Меньше они не становятся: занятое уже занято.
 pub fn widen_http(proc: &Process) {
     let (pages, heap_kib, fds) = http_limits();
-    proc.space.lock().raise_page_limit(pages);
+    let pages = proc.space.lock().raise_page_limit(pages);
     proc.heap.raise_limit(heap_kib * 1024);
-    proc.files.lock().raise_limit(fds);
+    let (was, fds) = proc.files.lock().raise_limit(fds);
+    if fds > was {
+        log!(
+            "user",
+            "{HTTP_PROCESS}: limits raised: {} MiB, {} KiB of kernel heap, {fds} descriptors instead of {was}",
+            (pages * crate::memory::PAGE_SIZE) >> 20,
+            proc.heap.limit() >> 10
+        );
+    }
 }
 
 /// Процесс HTTP: ведёт соединения клиентов (`gateway::ring3`).
