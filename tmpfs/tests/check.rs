@@ -1049,3 +1049,42 @@ fn prune_works_in_bounded_steps() {
         assert!(t.iter().any(|(k, _)| k == "/data"));
     }
 }
+
+/// Область, где имён больше обычного, оставляет долю кучи соседям; сами они и
+/// ядро берут общий остаток.
+#[test]
+fn a_crowded_area_leaves_heap_to_others() {
+    use std::sync::Arc;
+    use wsos_tmpfs::{Kind, Tree, View};
+    type T<'d> = Tree<'d, wsos_tmpfs::check::TestFile>;
+    let base = cpio(&[("data", 0o40755, b"")]);
+    // Кучи — на любое обычное имя, но не на имя и долю соседей.
+    let (mut t, _) = T::from_layers(&[&base], 64, |bytes| bytes < 100_000);
+    t.set_spare(4, || 100_000);
+    t.set_shared("/data");
+    for d in ["/data/.apps", "/data/.apps/a", "/data/.apps/b"] {
+        t.insert(String::from(d), Kind::Dir, 0o40755).unwrap();
+    }
+    for a in ["a", "b"] {
+        t.set_area(&format!("/data/.apps/{a}"), 64, |_| 1000);
+    }
+    let view = |t: &mut T, a: &str| {
+        let mounts = vec![(String::from("/data"), format!("/data/.apps/{a}"))];
+        let v = View { mounts, ..View::default() };
+        t.view_bound(0, Some(Arc::new(v)));
+    };
+    let file = |t: &mut T, p: String| t.insert(p, Kind::File(b"x"), 0o100600).map(|_| ());
+    view(&mut t, "a");
+    let made = (0..20).take_while(|i| file(&mut t, format!("/data/f{i}")).is_ok());
+    assert_eq!(made.count(), 5);
+    view(&mut t, "b");
+    file(&mut t, String::from("/data/f0")).unwrap();
+    t.view(0);
+    file(&mut t, String::from("/data/.apps/a/kernel")).unwrap();
+    // Стало меньше — снова можно.
+    view(&mut t, "a");
+    for i in 0..2 {
+        t.remove(&format!("/data/f{i}"), false).unwrap();
+    }
+    file(&mut t, String::from("/data/again")).unwrap();
+}

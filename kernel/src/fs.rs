@@ -915,6 +915,12 @@ impl DataOwner {
 
 static DATA_OWNERS: IrqMutex<Vec<Arc<DataOwner>>> = IrqMutex::new("data owners", Vec::new());
 
+/// Куча, которую область с большим `data_files` оставляет соседям: их
+/// блокировкам, сокетам и новым файлам иначе не осталось бы ничего.
+fn names_spare() -> u64 {
+    crate::memory::heap_size() / 8
+}
+
 /// Новых имён области без своего `data_files`, когда областей несколько:
 /// это меньше общего предела [`MAX_CREATED_NODES`] — соседям имена остаются.
 const AREA_NAMES: usize = 2048;
@@ -1412,7 +1418,8 @@ pub async fn remove_generation(generation: u32) -> usize {
 
 /// Разбирает архивы cpio newc: база, затем слой приложения поверх неё.
 pub fn init(layers: &[&'static [u8]]) {
-    let (tree, stats) = Tree::from_layers(layers, MAX_CREATED_NODES, crate::memory::heap_allows);
+    let (mut tree, stats) = Tree::from_layers(layers, MAX_CREATED_NODES, crate::memory::heap_allows);
+    tree.set_spare(AREA_NAMES, names_spare);
     if let Some(pos) = stats.bad_header {
         log!("fs", "bad cpio header at {pos}");
     }

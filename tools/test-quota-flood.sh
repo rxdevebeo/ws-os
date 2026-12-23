@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Программа с огромным data_files плодит мелкие файлы, пока ядро не откажет
+# (manifests/quota.toml): предел имён её не остановит, кончается куча ядра.
+# Ядро живо, соседняя база всё это время фиксирует транзакции, после сброса
+# её строки на месте.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
+[[ -x $BUN ]] || { echo "skip quota-flood: нет $BUN"; exit 0; }
+source tools/env.sh
+rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+data=out/test-quota-flood-data.img
+rm -f "$data"
+truncate -s 4G "$data"
+source tools/qemu-server.sh
+manifest=out/test-quota-flood.toml
+sed '/^\[program.small\]/,/^data_files/ { s/^data_mib = .*/data_mib = 400/; s/^data_files = .*/data_files = 1000000/ }' manifests/quota.toml >"$manifest"
+grep -q "data_files = 1000000" "$manifest" || fail "предел small не поднят"
+export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=${MEMORY:-1G} PROFILE=${PROFILE:-release} CPU=max TIMEOUT=900 APP_PORT=3000 DATA_DISK=$data QEMU_REBOOT=1
+app=http://127.0.0.1:$((HOST_PORT + 2))
+get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
+wait_log() {
+    for ((i = 0; i < $2; i++)); do
+        grep -aq "$1" "$log" && return 0
+        sleep 1
+    done
+    return 1
+}
+say() { grep -a "commit of\|commit failed\|panicked\|used up\|flood" "$log" | grep -av metrics: | tail -"${1:-6}" | cut -c1-200; }
+phase() { get "/set?who=small&do=$1" >/dev/null || fail "фаза $1"; }
+ready() {
+    for ((i = 0; i < 180; i++)); do
+        get /rows 10 >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    fail "база не отвечает: $(tail -3 "$log")"
+}
+alive() { grep -aq "panicked at" "$log" && fail "ядро упало: $(grep -a "panicked at" "$log" | head -1)"; return 0; }
+start_server quota-flood
+ready
+phase flood
+for ((n = 0; n < 80; n++)); do
+    alive
+    out=$(get "/lat?s=5&gap=20" 90) || { alive; fail "база рядом с потоком файлов: $out; $(say)"; }
+    grep -aq "quota-small: flood stopped" "$log" && break
+done
+grep -aq "quota-small: flood stopped" "$log" || fail "поток файлов не остановлен: $(say)"
+stopped=$(grep -ao "flood stopped.*" "$log" | tail -1 | tr -d '\r')
+[[ $stopped == *ENOSPC* || $stopped == *ENOMEM* ]] || fail "$stopped"
+out=$(get "/lat?s=10&gap=20" 90) || { alive; fail "база после отказа соседу: $out; $(say)"; }
+alive
+grep -aq "commit failed" "$log" && fail "фиксации отказывали: $(say)"
+echo "ok   $stopped; база пишет: $out"
+rows=$(get /rows)
+qmp system_reset >/dev/null || fail "сброс"
+sleep 3
+ready
+after=$(get /rows)
+[[ ${after%% *} -ge ${rows%% *} ]] || fail "после сброса строк $after вместо $rows"
+alive
+echo "ok   после сброса строки базы на месте: $after"

@@ -155,6 +155,8 @@ pub struct Tree<'d, F> {
     max_nodes: usize,
     /// Можно ли занять ещё столько байт кучи (ключ и узел нового файла).
     heap: fn(u64) -> bool,
+    /// [`Tree::set_spare`].
+    spare: (usize, fn() -> u64),
     /// Часы для меток времени, наносекунды Unix ([`Tree::set_clock`]).
     clock: fn() -> i64,
     /// Общие поддеревья (пути): одни у всех поколений.
@@ -195,6 +197,9 @@ struct Area {
 
 /// Байт ключа в одной единице счёта имён.
 pub const NAME_UNIT: usize = 256;
+/// Сколько кучи берёт фиксация тома на новое имя с файлом в страницу
+/// (`names::programs` и `commit::room` ядра).
+const COMMIT_HEAP: u64 = 1600;
 
 /// Сколько единиц счёта занимает имя: путь и цель ссылки копируются в кучу
 /// ядра при каждой фиксации тома, и путь в 4 КиБ стоит ей как шестнадцать
@@ -497,6 +502,7 @@ impl<'d, F: FileData> Tree<'d, F> {
                 next_ino: ino + 1,
                 max_nodes,
                 heap,
+                spare: (usize::MAX, || 0),
                 clock: || 0,
                 shared: Vec::new(),
                 generation: 0,
@@ -897,6 +903,25 @@ impl<'d, F: FileData> Tree<'d, F> {
         self.areas.iter().position(|a| key.starts_with(&a.prefix))
     }
 
+    /// Сколько кучи оставить, создавая имя `key`. Область, где имён не больше
+    /// обычного, берёт общий остаток. Большая оставляет долю соседям и место
+    /// под фиксацию всего незаписанного: иначе она откажет, и не только ей.
+    fn spare_for(&self, key: &str) -> u64 {
+        let (usual, spare) = self.spare;
+        let area = self.binds.as_ref().and_then(|_| self.area_of(key));
+        if area.is_none_or(|i| self.areas[i].used <= usual) {
+            return 0;
+        }
+        let waiting = self.log.as_ref().map_or(0, |(_, c)| c.paths.len() as u64);
+        spare() + waiting * COMMIT_HEAP
+    }
+
+    /// `usual` — столько имён области не ограничены; `spare` — сколько байт
+    /// кучи оставляют соседям те, у кого больше.
+    pub fn set_spare(&mut self, usual: usize, spare: fn() -> u64) {
+        self.spare = (usual, spare);
+    }
+
     /// Помещаются ли в область ключа `key` ещё `more` единиц имён.
     fn area_allows(&self, key: &str, more: usize) -> bool {
         self.binds.is_none()
@@ -1013,7 +1038,8 @@ impl<'d, F: FileData> Tree<'d, F> {
             Kind::Symlink(t) => t.len(),
             _ => 0,
         };
-        if self.nodes.len() >= self.max_nodes || !(self.heap)((path.len() + target) as u64 + 256) {
+        let bytes = (path.len() + target) as u64 + 256 + self.spare_for(&path);
+        if self.nodes.len() >= self.max_nodes || !(self.heap)(bytes) {
             return Err(-ENOSPC);
         }
         // `/tmp` — не больше половины узлов, которые могут создать программы:

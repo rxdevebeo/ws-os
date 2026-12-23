@@ -67,7 +67,7 @@ jobs:
             scenarios: volume-full,volume-damaged,configs
             bun: true
           - area: quota
-            scenarios: quota
+            scenarios: quota,quota-flood
             bun: true
           # Выкатка и откат.
           - area: revert

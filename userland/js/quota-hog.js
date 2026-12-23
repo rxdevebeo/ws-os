@@ -2,6 +2,8 @@
 // что делать, и делает.
 //   fill   файл растёт, пока не откажут; затем удаляется
 //   names  пустые файлы с длинными именами, пока не откажут; затем удаляются
+//   flood  мелкие файлы, пока не откажут; остаются до drain
+//   drain  удаляет их
 //   move   перенос файла в /data со стороны
 //   bulk   перезапись файла в 32 МиБ по кругу, без fsync, по 8 записей разом
 //   map    то же через MAP_SHARED: запись в память, без write
@@ -48,6 +50,21 @@ const once = {
     });
     say(`names stopped at ${n}: ${why}`);
     for (let i = 0; i < n; i++) fs.unlinkSync(`/data/${String(i).padStart(200, "n")}`);
+  },
+  flood() {
+    fs.mkdirSync("/data/flood", { recursive: true });
+    let n = 0;
+    const why = code(() => {
+      for (; ; n++) {
+        if (n % 10000 === 0) say(`flood at ${n}`);
+        fs.writeFileSync(`/data/flood/${n}`, "x".repeat(100));
+      }
+    });
+    say(`flood stopped at ${n}: ${why}`);
+  },
+  drain() {
+    fs.rmSync("/data/flood", { recursive: true, force: true });
+    say("drained");
   },
   move() {
     say(`rename into /data: ${code(() => {
