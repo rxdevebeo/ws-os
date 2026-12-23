@@ -1053,6 +1053,31 @@ pub fn spawn_all() {
 /// (`secret set`), снимает своё замечание.
 pub fn start_problems() -> Vec<String> {
     let Some(m) = get() else { return Vec::new() };
+    let mut out = missing_files(m, live());
+    for p in m
+        .programs
+        .iter()
+        .map(|p| &p.process)
+        .chain(m.jobs.iter().map(|j| &j.process))
+    {
+        // Программа без секретов на томе не запущена, а ждёт их.
+        let waits =
+            crate::vaultkey::enforced() && m.programs.iter().any(|q| core::ptr::eq(&q.process, p));
+        for (var, name) in &p.secret_env {
+            if !waits && !crate::vault::has(p, name) {
+                out.push(alloc::format!(
+                    "{}: secret {name} has no value ({var} would be empty)",
+                    p.name
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Файлы, которые манифест называет, а в выпуске поколения `generation` их
+/// нет. Живая замена с ними не начинается: программа всё равно не встанет.
+pub fn missing_files(m: &Manifest, generation: u32) -> Vec<String> {
     let mut out = Vec::new();
     for p in m
         .programs
@@ -1062,7 +1087,7 @@ pub fn start_problems() -> Vec<String> {
     {
         if let Some(cmd) = p.command.first()
             && cmd.starts_with('/')
-            && !matches!(crate::fs::lookup(live(), "/", cmd, true), Ok((_, n)) if !matches!(n.kind, wsos_tmpfs::Kind::Dir))
+            && !matches!(crate::fs::lookup(generation, "/", cmd, true), Ok((_, n)) if !matches!(n.kind, wsos_tmpfs::Kind::Dir))
         {
             out.push(alloc::format!(
                 "{}: command {cmd} is not in the image",
@@ -1071,7 +1096,7 @@ pub fn start_problems() -> Vec<String> {
         }
         for (key, paths, directory) in [("code", &p.code, false), ("writable", &p.writable, true)] {
             for path in paths {
-                if !crate::fs::is_release_path(live(), path, directory) {
+                if !crate::fs::is_release_path(generation, path, directory) {
                     let what = if directory { "directory" } else { "path" };
                     out.push(alloc::format!(
                         "{}: {key}: {path} is not a {what} of the image (or goes through a link)",
@@ -1082,20 +1107,9 @@ pub fn start_problems() -> Vec<String> {
         }
         let configs = m.programs.iter().filter(|q| core::ptr::eq(&q.process, p));
         for path in configs.flat_map(|q| &q.config) {
-            if !crate::fs::is_release_path(live(), path, false) {
+            if !crate::fs::is_release_path(generation, path, false) {
                 out.push(alloc::format!(
                     "{}: config: {path} is not a file of the image (or goes through a link)",
-                    p.name
-                ));
-            }
-        }
-        // Программа без секретов на томе не запущена, а ждёт их.
-        let waits =
-            crate::vaultkey::enforced() && m.programs.iter().any(|q| core::ptr::eq(&q.process, p));
-        for (var, name) in &p.secret_env {
-            if !waits && !crate::vault::has(p, name) {
-                out.push(alloc::format!(
-                    "{}: secret {name} has no value ({var} would be empty)",
                     p.name
                 ));
             }

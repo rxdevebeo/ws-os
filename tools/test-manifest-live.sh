@@ -165,6 +165,7 @@ proxy_pass = "api"
 ssl_certificate = "off"
 EOF
 sed 's/GREETING=two"/GREETING=three", "BROKEN=1"/' "$work/b.toml" >"$work/broken.toml"
+python3 -c 'import re,sys; print(re.sub(r"(command = \[\")[^\"]+", r"\1/bin/no-such-program", sys.stdin.read(), count=1))' <"$work/b.toml" >"$work/absent.toml"
 sed 's/^listen = \["7000"\]/&\nenv = ["KV=2"]/' "$work/b.toml" >"$work/kv.toml"
 sed 's/^volume = true$/volume = true\ncache_mib = 3\nlog_mib = 5/' "$work/b.toml" >"$work/boot.toml"
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$work/app")
@@ -324,6 +325,11 @@ grep -q -- "--exclusive had no effect" <<<"$out" || fail "--exclusive без з�
 grep -q "the release is cancelled" <<<"$out" || fail "broken: $out"
 old_manifest "после неудачной подмены"
 echo "ok   программа нового манифеста не встала: прежний манифест в работе"
+
+out=$(deploy absent --live) && fail "выпуск без файла команды подменён: $out"
+grep -q "command /bin/no-such-program is not in the image: the release is cancelled" <<<"$out" || fail "absent: $out"
+old_manifest "после выпуска без файла команды"
+echo "ok   команды нет в выпуске: отказ до остановки прежнего"
 
 out=$(deploy boot --live) && fail "cache_mib и log_mib сменены на ходу: $out"
 grep -q "applies only with a reboot.*cache_mib changed; log_mib changed" <<<"$out" || fail "boot: $out"

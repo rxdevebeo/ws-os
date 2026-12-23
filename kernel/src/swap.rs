@@ -318,6 +318,16 @@ pub async fn apply_held(
     crate::memory::heap_ahead();
     // Правки конфигов с консоли: после записи выпуска их могли поменять.
     let target = next.as_ref().map_or(m, |n| n.manifest);
+    let missing = apps::missing_files(target, generation);
+    if !missing.is_empty() {
+        crate::fs::remove_generation(generation).await;
+        staged.free();
+        crate::release::staged_failed().await;
+        return Err(Code::ProgramFailed.with(alloc::format!(
+            "{}: the release is cancelled, the running one keeps serving",
+            missing.join("; ")
+        )));
+    }
     let accepted = match crate::configs::accept_live(target, generation, config) {
         Ok(v) => crate::configs::adopt(&v).await,
         Err(e) => Err(e),
