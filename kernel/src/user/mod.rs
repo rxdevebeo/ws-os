@@ -1507,7 +1507,7 @@ pub fn spawn_http() -> Result<Arc<Process>, elf::ElfError> {
     let mut policy = crate::apps::Policy::ssh();
     policy.name = HTTP_PROCESS.into();
     policy.profile = wsos_manifest::Profile::http(wsos_gateway::ring3::SYSCALL);
-    policy.budget.memory_mib = (pages * crate::memory::PAGE_SIZE >> 20) as u32;
+    policy.budget.memory_mib = ((pages * crate::memory::PAGE_SIZE) >> 20) as u32;
     policy.budget.kernel_heap_kib = heap_kib as u32;
     let proc = spawn_process(HTTP_PROCESS, HTTP_PROCESS, ELF, &[HTTP_PROCESS], &[], policy, &[])?;
     proc.files.lock().open_http(&proc, fds);
