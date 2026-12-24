@@ -54,7 +54,7 @@ stopped=$(grep -ao "$what stopped.*" "$log" | tail -1 | tr -d '\r')
 [[ $stopped == *ENOSPC* || $stopped == *ENOMEM* ]] || fail "$stopped"
 out=$(get "/lat?s=10&gap=20" 90) || { alive; fail "база после отказа соседу: $out; $(say)"; }
 alive
-grep -aq "commit failed" "$log" && fail "фиксации отказывали: $(say)"
+log_lacks "commit failed" || fail "фиксации отказывали: $(say)"
 echo "ok   $stopped; база пишет: $out"
 rows=$(get /rows)
 qmp system_reset >/dev/null || fail "сброс"

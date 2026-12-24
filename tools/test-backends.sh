@@ -10,6 +10,7 @@
 #   STEPS, IDLE    части сценария и длина простоя (75 с)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 source tools/env.sh
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 BUN=${BUN:-$cache/bun-musl/bun-linux-x64-musl/bun}
@@ -72,5 +73,5 @@ link() { echo "python3 -I tools/qmp.py 127.0.0.1:$qmp set_link '{\"name\": \"$1\
 python3 -I tools/backends/scenario.py --app "http://127.0.0.1:$app" --wave "http://127.0.0.1:$wave" --tight "http://127.0.0.1:$tight" \
     --backends "${backends[*]}" --cut "$(link nic1 false)" --mend "$(link nic1 true)" --hole "$(link n1 false)" --fill "$(link n1 true)" \
     --log "$console log 2000" --idle "${IDLE:-75}" ${STEPS:+--steps "$STEPS"} || fail "сценарий"
-! grep -aq "EXCEPTION\|panic" "$log" || fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
 echo "ok   backends"

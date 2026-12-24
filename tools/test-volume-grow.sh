@@ -93,7 +93,7 @@ if [[ $DATA_BUS != nvme ]]; then
     n=$(grep -ac "burst acked" "$log")
     for ((i = 0; i < 60; i++)); do (($(grep -ac "burst acked" "$log") > n + 1)) && break; sleep 1; done
     (($(grep -ac "burst acked" "$log") > n + 1)) || fail "вставки остановились после увеличения диска: $(grep -a 'app\[\|volume\|blk' "$log" | tail -3)"
-    grep -aq "commit failed" "$log" && fail "фиксация после увеличения диска: $(grep -a 'commit failed' "$log" | head -1)"
+    log_lacks "commit failed" || fail "фиксация после увеличения диска: $(grep -a 'commit failed' "$log" | head -1)"
     [[ $(metric vol_errors) == "$errors" ]] || fail "ошибки диска после увеличения: $errors → $(metric vol_errors)"
     [[ $(metric vol_blocks) == $((160 * mib)) ]] || fail "том вырос без команды"
     out=$(console volume grow) || fail "volume grow: $out"
@@ -111,7 +111,7 @@ if [[ $DATA_BUS != nvme ]]; then
     reset
     boot
     [[ $(metric vol_blocks) == $((320 * mib)) ]] || fail "vol_blocks после сброса: $(metric vol_blocks)"
-    grep -aq "the disk has grown" "$log" && fail "том рос ещё раз при загрузке"
+    log_lacks "the disk has grown" || fail "том рос ещё раз при загрузке"
     out=$(get /check 120) || fail "/check: $out"
     [[ $out == ok ]] || fail "integrity_check: $out"
     n=$(get "/count?from=1000&to=$acked")

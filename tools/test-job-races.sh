@@ -116,7 +116,7 @@ wait_count 'job quick: cannot start: .*stopping' 1 90 || fail "задание в
 wait_count 'programs stopped in' 1 90 || fail "остановка не закончилась"
 [[ $(count 'quick: ran') == "$ran" ]] || fail "задание запущено во время остановки"
 echo "ok   reboot: задание в подготовке не запущено"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cp "$log" "$work/../test-job-races-boot.log"
 rm -rf "$work"
 echo "ok   job-races"

@@ -66,8 +66,8 @@ for after in "1 0.4" "2 1.3" "1 2.9"; do
     get "/churn?mb=$mb" >/dev/null || fail "/churn"
     commits "$count"
     sleep "$pause"
-    grep -a "churn failed" "$log" && fail "запись не удалась"
-    grep -a "commit failed" "$log" && fail "фиксация не удалась"
+    log_lacks "churn failed" || fail "запись не удалась"
+    log_lacks "commit failed" || fail "фиксация не удалась"
     kill -9 $qemu
     wait $qemu 2>/dev/null || true
 done

@@ -20,5 +20,5 @@ for k in 1 2; do
     curl --silent --fail --max-time 10 --retry 5 --retry-all-errors --output /dev/null "$url/healthz" ||
         fail "сервер не отвечает после паузы $k"
 done
-grep -aq "executor stuck" "$log" && fail "сторож принял паузу за зависание"
+log_lacks "executor stuck" || fail "сторож принял паузу за зависание"
 echo "ok   две паузы машины по 50 с: сторож их не считает, сервер отвечает"

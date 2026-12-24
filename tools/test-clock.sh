@@ -17,6 +17,7 @@
 # такими часами провал ничего не говорит о ядре, и итог — skip.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip clock: нет $BUN"; exit 0; }
 source tools/env.sh
@@ -178,7 +179,7 @@ look
 ((off > 2000)) || fail "часы прыгнули назад: $off мс"
 settle 60 300
 ((back == 0)) || fail "время шло назад на $back мс"
-grep -aq 'clock stepped' "$log" && fail "шаг там, где хватает замедления"
+log_lacks 'clock stepped' || fail "шаг там, где хватает замедления"
 echo "ok   CMOS на 6 с впереди: сошлось до $off мс, назад не шло"
 stop
 

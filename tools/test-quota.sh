@@ -74,7 +74,7 @@ mib=$(grep -o '[0-9]* MiB' <<<"$line" | cut -d' ' -f1)
 ((mib > 300 && mib < 400)) || fail "предел по умолчанию: $line"
 out=$(get "/lat?s=5&gap=20") || fail "база при забитом соседом томе: $out"
 (($(metric vol_full) == 0)) || fail "фиксации не поместились: vol_full $(metric vol_full)"
-grep -aq "commit failed" "$log" && fail "$(last "commit failed")"
+log_lacks "commit failed" || fail "$(last "commit failed")"
 named hog "data_mib is used up: [0-9]* of [0-9]* MiB (ENOSPC)"
 echo "ok   hog остановлен на $mib МиБ (ENOSPC), база пишет: $out"
 
@@ -163,5 +163,5 @@ wait_log "quota-hog: mapsum" 60 || fail "файл после сброса не �
 echo "ok   read() в отображённый файл после fsync переживает сброс"
 echo "ok   сброс посреди записи соседа: строк $rows → $after, integrity_check ok"
 
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

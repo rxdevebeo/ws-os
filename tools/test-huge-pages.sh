@@ -33,6 +33,6 @@ TOML
     split=$(metric user_huge_splits)
     ((made >= 12)) || fail "блоков собрано $made, ожидалось 12"
     ((split >= 6)) || fail "блоков разобрано $split, ожидалось 6"
-    grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+    log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
     echo "ok   huge pages: собрано $made, разобрано $split; $(grep -ao 'rounds=[0-9,]*' "$log")"
 )

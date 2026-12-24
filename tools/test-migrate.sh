@@ -418,7 +418,7 @@ while ((full < 20)) && console volume snapshot "full-$full" </dev/null >/dev/nul
 leave reboot
 boot_only
 wait_log "programs held: no snapshot before the exclusive migration" 90 || fail "нет удержания без снимка: $(grep -a 'migrate:\|apps:' "$log" | tail -3)"
-grep -aq "migrating to schema 10" "$log" && fail "миграция началась без снимка"
+log_lacks "migrating to schema 10" || fail "миграция началась без снимка"
 grep -q "no snapshot before the exclusive migration" <<<"$(console boot </dev/null)" || fail "boot не называет причину: $(console boot </dev/null)"
 for ((i = 0; i < full; i++)); do console volume drop "full-$i" </dev/null >/dev/null || fail "volume drop full-$i"; done
 up || fail "v10 не поднялся, когда место освободилось: $(grep -a 'migrate:' "$log" | tail -3)"

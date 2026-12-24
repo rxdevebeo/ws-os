@@ -49,5 +49,5 @@ if [[ $many ]]; then
 fi
 burst 100 7000 "порт для соседей"
 burst 30 3001 "порт за входной точкой"
-! grep -aq "panicked at" "$log" || fail "ядро упало"
+log_lacks "panicked at" || fail "ядро упало"
 echo "ok   burst"

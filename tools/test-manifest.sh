@@ -59,7 +59,7 @@ first_job=$(grep -an "job migrate: exited" "$log" | head -1 | cut -d: -f1)
 first_app=$(grep -an "app.[01]\[[0-9]*\]: started" "$log" | head -1 | cut -d: -f1)
 ((first_job < first_app)) || fail "приложение запущено раньше задания migrate"
 wait_log "broken: job fail failed with code 3: not started" 60 || fail "программа broken запущена после неуспешного задания"
-grep -q "broken\[[0-9]*\]: started" "$log" && fail "broken запущена"
+log_lacks "broken\[[0-9]*\]: started" || fail "broken запущена"
 echo "ok   задания: migrate до приложения, неуспех fail (код 3) — broken не запущена"
 
 # Экземпляры: запросы расходятся по двум. В TCG Bun отвечает ~0,2 с на запрос,
@@ -88,7 +88,7 @@ grep -q "^error" <<<"$out" || fail "listen вне манифеста: $out"
 wait_log "listen on port 4000 is not in the manifest: EACCES" 10 || fail "нет строки об отказе в listen"
 # Bun при старте делает connect UDP на 127.0.0.1:65535 (так узнают свой
 # адрес, не посылая пакетов): это не отказ.
-grep -q "outbound 127.0.0.1:65535" "$log" && fail "connect UDP без отправки посчитан исходящим"
+log_lacks "outbound 127.0.0.1:65535" || fail "connect UDP без отправки посчитан исходящим"
 # Свой адрес машины — не по `*:8080` (аудит 2026-12-16, H9): соединение
 # осталось бы внутри машины, у соседей и служебных маршрутов.
 own=$(grep -ao 'dhcp: ip [0-9.]*' "$log" | head -1 | cut -d' ' -f3)
@@ -102,7 +102,7 @@ echo "ok   исходящее 10.0.2.2:9, свой адрес $own:8080 по *:8
 wait_log "hostile-profile\[[0-9]*\]: syscall 57 (fork) is outside profile bun: killed" 30 || fail "fork вне профиля: $(grep -a 'hostile-profile' "$log" | tail -2)"
 wait_log "memory budget of 16 MiB is used up" 30 || fail "бюджет памяти: $(grep -a 'hostile-memory' "$log" | tail -2)"
 wait_log "hostile-memory\[[0-9]*\]: killed by signal 9 (SIGKILL): out of memory" 30 || fail "hostile-memory не завершён: $(grep -a 'hostile-memory' "$log" | tail -2)"
-grep -q "hostile-memory\[[0-9]*\]: FAIL" "$log" && fail "hostile-memory: 64 МиБ записаны при бюджете 16"
+log_lacks "hostile-memory\[[0-9]*\]: FAIL" || fail "hostile-memory: 64 МиБ записаны при бюджете 16"
 wait_log "hostile-fds\[[0-9]*\]: exited with code 0" 30 || fail "бюджет дескрипторов: $(grep -a 'hostile-fds' "$log" | tail -3)"
 wait_log "hostile-exec\[[0-9]*\]: exited with code 0" 30 || fail "код не из выпуска: $(grep -a 'hostile-exec' "$log" | tail -3)"
 echo "ok   профиль cgo: файл выпуска отображён как код, /proc/self/maps — EACCES"
@@ -130,5 +130,5 @@ for m in user_syscall_denied user_outbound_denied user_memory_denied app_job_fai
     v=$(metric $m)
     ((v >= 1)) || fail "$m = $v"
 done
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   manifest: user_syscall_denied $(metric user_syscall_denied), user_outbound_denied $(metric user_outbound_denied), user_memory_denied $(metric user_memory_denied), app_job_failures $(metric app_job_failures)"

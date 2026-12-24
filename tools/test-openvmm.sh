@@ -184,7 +184,7 @@ volume_write() {
 volume_check() {
     local acked n
     acked=$(grep -ao "burst acked [0-9]*" "$1" | tail -1 | awk '{print $3}')
-    ! grep -aq "blank disk formatted" "$log" || fail "том размечен заново"
+    log_lacks "blank disk formatted" || fail "том размечен заново"
     [[ $(get "$app/check" 60) == ok ]] || fail "integrity_check"
     n=$(get "$app/count?from=1&to=50")
     ((n == 50)) || fail "строк 1..50: $n из 50"
@@ -214,7 +214,7 @@ azure() {
         log_has "clean stop done" || fail "остановка не закончилась"
         # Не выключилась — через секунду ядро пишет об этом.
         sleep 5
-        ! grep -aq "ACPI power off failed" "$log" || fail "машина не выключилась"
+        log_lacks "ACPI power off failed" || fail "машина не выключилась"
     else
         (($(grep -ac "boot: kernel_main" "$log") == 2)) || fail "машина не загрузилась снова"
         grep -q "<InstanceId>" "$work/health" || fail "нет отчёта после перезагрузки"

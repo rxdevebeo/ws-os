@@ -179,5 +179,5 @@ line2=$(console ps | grep '^cpu capped:') || fail "нет строки бюдж�
 used_after=$(awk '{ for (i = 1; i < NF; i++) if ($i == "used") print $(i + 1) }' <<<"$line2")
 ((used_after >= used_before)) || fail "перезапуск обнулил счёт capped: $used_before → $used_after мс"
 echo "ok   перезапуск capped счёт не обнуляет: $used_before → $used_after мс"
-! grep -aq "panic" "$log" || fail "паника ядра"
+log_lacks "panic" || fail "паника ядра"
 echo "ok   cpu-budget"

@@ -135,5 +135,5 @@ wait $slow_pid || true
 grep -q "work 8000 ms" "$work/slow.out" || fail "reboot оборвал начатый запрос: $(cat "$work/slow.out")"
 wait_log "apps: programs stopped in" 30 || fail "reboot без мягкой остановки: $(grep -a 'apps:\|user:' "$log" | tail -3)"
 echo "ok   reboot: начатый запрос дошёл, новым командам отказано, программы остановлены ($(grep -ao 'programs stopped in [0-9]* ms' "$log"))"
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   stop"

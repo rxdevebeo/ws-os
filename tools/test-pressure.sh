@@ -127,5 +127,5 @@ python3 tools/qmp.py "127.0.0.1:$((HOST_PORT + 4))" block_set_io_throttle \
 got=$(phase store '/insert?k={k}' 15)
 console pressure | sed -n '1,2p;/^store/p'
 want="disk" check "store на медленном диске" "$got" '<=15' '<=3' '>=50'
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   причины роста p99 различимы"

@@ -92,5 +92,5 @@ cat "$dir/new/cert.pem" "$dir/new/key.pem" | console tls set d7 >"$dir/out" 2>&1
 cp "$dir/new/cert.pem" "$dir/secrets/tls/d7/cert.pem"
 visit || fail "после tls set не всем именам свой сертификат"
 echo "ok   many-domains: сертификат одного домена заменён, остальные прежние"
-grep -q "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
 exit 0

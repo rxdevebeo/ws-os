@@ -179,6 +179,6 @@ print(f"     rx_grown {metric('rx_grown')}, rx_grow_denied {metric('rx_grow_deni
 check("большой буфер брали" if not off else "большой буфер не брали", bool(metric("rx_grown")) != off, metric("rx_grown"))
 sys.exit(failed)
 EOF
-grep -aq "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
-grep -aq "app: exited" "$log" && fail "программа упала"
+log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
+log_lacks "app: exited" || fail "программа упала"
 exit 0

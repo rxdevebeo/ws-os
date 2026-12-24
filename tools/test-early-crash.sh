@@ -71,7 +71,7 @@ stop
 echo "ok   обычная загрузка после них: 2 ранних сбоя подряд, причина из отчёта"
 
 normal 5
-grep -aq "in a row failed before the data volume" "$log" && fail "метка раннего этапа не снята"
+log_lacks "in a row failed before the data volume" || fail "метка раннего этапа не снята"
 [[ $(metric boot_early_failures) == 0 ]] || fail "boot_early_failures=$(metric boot_early_failures) после чистой загрузки"
 stop
 grep -aq "EXCEPTION" "$work"/boot*.log && fail "исключение в логе ядра"

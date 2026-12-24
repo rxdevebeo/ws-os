@@ -121,5 +121,5 @@ done
 log_has "mariadbd: Shutdown complete" || fail "SIGTERM не остановил MariaDB: $(grep -a mariadb "$log" | tail -5)"
 echo "ok   выключение: MariaDB закрылась по SIGTERM"
 if [[ ${STORE:-data} == db ]]; then
-    ! grep -a "db: .*\(ERROR\|failed\|damaged\)" "$log" || fail "жалобы хранилища /db"
+    log_lacks "db: .*\(ERROR\|failed\|damaged\)" || fail "жалобы хранилища /db"
 fi

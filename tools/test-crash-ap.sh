@@ -75,7 +75,7 @@ for kind in log pair; do
         vm=
         log_has "$said" || fail "$kind, сбой $round: паники не было"
         log_has "crash report saved on the data volume" || fail "$kind, сбой $round: отчёт не записан"
-        ! grep -aq "kernel heap .* inside interrupt vector 0x2" "$log" || fail "$kind, сбой $round: отчёт пользуется кучей ядра"
+        log_lacks "kernel heap .* inside interrupt vector 0x2" || fail "$kind, сбой $round: отчёт пользуется кучей ядра"
         start plain
         for ((i = 0; i < 60; i++)); do
             grep -aq "the previous boot ended with a kernel failure" "$log" && break

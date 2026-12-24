@@ -266,7 +266,7 @@ app '/file?name=new.json&data=v3' >/dev/null || fail "запись после в
 [[ $(app /check) == ok ]] || fail "integrity_check после возврата"
 out=$(console volume scrub </dev/null)
 grep -q "repaired 0 blocks" <<<"$out" || fail "проверка тома после возврата: $out"
-grep -a "belonged to nothing" "$log" && fail "после возврата на томе лишние блоки"
+log_lacks "belonged to nothing" || fail "после возврата на томе лишние блоки"
 echo "ok   том из 9000 файлов возвращается архивом и снимком"
 
 # --- «Потерян доступ по SSH»: образ с новым ключом на прежнем диске ------------

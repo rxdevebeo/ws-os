@@ -89,7 +89,7 @@ timeout $((60 * slow)) ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKey
 for ((i = 0; i < 60 * slow; i++)); do ! grep -aq "restart wasm: done\|WARNING: restart wasm" "$log" || break; sleep 1; done
 log_has "restart wasm: done" || fail "restart не закончился: $(said 'restart wasm' 4)"
 wait_http
-! grep -aq "outside profile\|killed after" "$log" || fail "restart: $(said wasm 6)"
+log_lacks "outside profile\|killed after" || fail "restart: $(said wasm 6)"
 echo "ok   wasm: restart с консоли, снова отвечает"
 kill -9 "$qemu"
 wait "$qemu" 2>/dev/null || true

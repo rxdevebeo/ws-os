@@ -51,7 +51,7 @@ console locks reset >/dev/null || fail "locks reset"
 loop0=$(metric loop_us_max)
 wait_log "tables\[.*\]: exited with code" 600 || fail "tables не завершилась: $(grep -a 'tables' "$log" | tail -3)"
 log_has "tables done" || fail "tables: $(grep -a 'tables' "$log" | tail -3)"
-grep -aq "tables locks: FAIL" "$log" && fail "блокировки не взяты: $(grep -a 'tables locks' "$log")"
+log_lacks "tables locks: FAIL" || fail "блокировки не взяты: $(grep -a 'tables locks' "$log")"
 locks=$(grep -ao 'tables locks: [0-9]*' "$log" | awk '{ print $3 }')
 fds=$(grep -ao 'tables fds: [0-9]*' "$log" | awk '{ print $3 }')
 ((fds > 4000 && fds < 4096)) || fail "дескрипторов $fds, ждали предел манифеста (4096)"
@@ -83,5 +83,5 @@ top=$(console locks | sed -n '2,4p' | awk '{ printf "%s %s us; ", $1, $NF }')
 ((hold < 200000)) || fail "лок держали $hold мкс (порог детектора 2 с): $top"
 ((loop < 1000000)) || fail "круг исполнителя $loop мкс, ждали меньше 1 с (сторож 45 с)"
 echo "ok   после загрузки: lock_hold_us_max $hold, lock_wait_us_max $wait мкс; loop_us_max $loop мкс (при загрузке $loop0); дольше всех: $top"
-grep -aq "EXCEPTION\|panicked\|^\[ *[0-9]*\] watchdog:" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked\|^\[ *[0-9]*\] watchdog:" || fail "ошибка в логе ядра"
 echo "ok   tables"

@@ -135,5 +135,5 @@ wait_log "listening: sealed" 120 4 || fail "после перезапуска н
 out=$(get /count) || fail "/count после перезапуска: $out"
 grep -q "3" <<<"$out" || fail "данные тома после перезапуска: $out"
 echo "ok   listen после старта — процесс завершён (sealed), надзор перезапустил его, снова запечатан, данные тома на месте"
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   seal: user_seal_denied $(metric user_seal_denied), user_syscall_denied $(metric user_syscall_denied)"

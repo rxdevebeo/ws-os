@@ -49,6 +49,6 @@ TOML
     [[ $(metric cache_capacity) == 0 ]] || fail "кэш диска остался"
     curl --silent --fail --max-time 5 --output "$work/after" "$url/" || fail "сайт не отвечает без кэша"
     cmp "$work/before" "$work/after" || fail "сайт без кэша отдаёт другое"
-    grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+    log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
     echo "ok   cache reclaim: кэши отдали $((freed >> 20)) МиБ до отказа программе, сайт читается с диска"
 )

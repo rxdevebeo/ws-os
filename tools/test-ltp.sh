@@ -56,7 +56,7 @@ for ((i = 0; i < 2 * ${#tests[@]} + 30; i++)); do
     console run ltp >/dev/null 2>&1 || true
     kill -0 "$qemu" 2>/dev/null || fail "ядро упало на тесте $(grep -ao 'LTP-BEGIN .*' "$log" | tail -1)"
 done
-grep -aq "panic:\|EXCEPTION" "$log" && fail "ошибка ядра"
+log_lacks "panic:\|EXCEPTION" || fail "ошибка ядра"
 log_has LTP-END || fail "прогон не закончен: $(grep -ao 'LTP-BEGIN .*' "$log" | tail -1)"
 python3 -I tools/ltp/compare.py "$linux" "$log" tools/ltp/expected.txt || fail "расхождения с Linux"
 echo "ok   LTP: расхождения с Linux — только известные"

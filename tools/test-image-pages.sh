@@ -48,6 +48,6 @@ done
     shared=$(metric user_image_pages)
     own=$(metric user_pages)
     ((shared >= 3 * 6144 && own < 3 * 1024)) || fail "страниц: общих $shared, своих $own"
-    grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+    log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
     echo "ok   image pages: общих страниц $shared, своих $own на три процесса; запись — в копию"
 )

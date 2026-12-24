@@ -67,8 +67,7 @@ source tools/log.sh
 log_settled() {
     local size=-1 now i
     for ((i = 0; i < 20; i++)); do
-        # На занятой машине ядро пишет о медленных кругах каждую секунду.
-        now=$(grep -avc 'net: slow poll\|executor: slow iteration\|metrics: ' "$log" || true)
+        now=$(log_lines)
         [[ $now != "$size" ]] || return 0
         size=$now
         sleep 1

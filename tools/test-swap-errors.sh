@@ -118,7 +118,7 @@ for ((i = 0; i < 120; i++)); do
     sleep 1
 done
 ((i < 120)) || fail "проба v2 не подтверждена: $(grep -a 'swap:\|boot:' "$log" | tail -4)"
-grep -aq "WARNING: back to generation\|trial release not confirmed" "$log" && fail "near откатила или задержала выпуск: $(grep -a 'swap:\|boot:' "$log" | tail -4)"
+log_lacks "WARNING: back to generation\|trial release not confirmed" || fail "near откатила или задержала выпуск: $(grep -a 'swap:\|boot:' "$log" | tail -4)"
 [[ $(get "$app_url/") == v2 ]] || fail "v2 не отвечает"
 echo "ok   near отдаёт 500 и раньше, и теперь — выпуск подтверждён"
 
@@ -130,7 +130,7 @@ echo "ok   app начала отдавать 500 — назад, причина 
 sleep 5
 deploy v4
 wait_lines 1 "trial release not confirmed automatically: near: 0 system calls outside the profile and [0-9]* outbound"
-grep -aq "not confirmed automatically:.*app:" "$log" && fail "app в нарушениях пробы"
+log_lacks "not confirmed automatically:.*app:" || fail "app в нарушениях пробы"
 console release confirm >/dev/null || fail "release confirm"
 [[ $(get "$app_url/") == v4 ]] || fail "v4 не отвечает"
 echo "ok   новый запрещённый адрес у near — проба ждёт release confirm"
@@ -166,5 +166,5 @@ wait_lines $((before + 1)) "WARNING: back to generation"
 wait_get "$app_url/" v6
 grep -a "WARNING: back to generation" "$log" | tail -1 | grep -q "app: " || fail "в причине нет app: $(grep -a 'WARNING: back' "$log" | tail -1)"
 echo "ok   стала падать app — назад"
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

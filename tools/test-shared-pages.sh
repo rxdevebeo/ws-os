@@ -34,7 +34,7 @@ TOML
             sleep 1
         done
         log_has "shared-pages: $1" || fail "нет «$1»: $(grep -a 'shared-pages' "$log" | tail -3)"
-        grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+        log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
         kill -9 "$qemu"
         wait "$qemu" 2>/dev/null || true
     }

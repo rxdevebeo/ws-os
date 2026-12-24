@@ -240,5 +240,5 @@ grep -q " bun " <<<"$ps" && grep -q " tls " <<<"$ps" || fail "ps: ожидали
 console syscalls >out/test-tls.syscalls || fail "ssh syscalls"
 echo "ok   консоль: ps — bun и tls, syscalls — в out/test-tls.syscalls"
 
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   tls: $stats"

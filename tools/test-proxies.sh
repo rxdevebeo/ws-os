@@ -151,5 +151,5 @@ slow = time.monotonic() - t0
 assert slow <= 8, f"недописанный заголовок жил {slow:.1f} с"
 print(f"ok   proxies: простой keep-alive — второй запрос через 30 с в то же соединение, закрыто через {idle:.0f} с; недописанный заголовок — через {slow:.0f} с")
 PY
-grep -q "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
 exit 0

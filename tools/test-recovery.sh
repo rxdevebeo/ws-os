@@ -92,7 +92,7 @@ grep -q "RECOVERY MODE" <<<"$out" || fail "boot: $out"
 sleep 5
 http_app && fail "в режиме восстановления приложение запущено"
 https && fail "в режиме восстановления терминатор запущен"
-grep -aq "user: app\[" "$log" && fail "в режиме восстановления процесс app создан"
+log_lacks "user: app\[" || fail "в режиме восстановления процесс app создан"
 echo "ok   четвёртая загрузка — режим восстановления: программы не запущены, консоль работает, boot_recovery 1"
 
 out=$(console boot clear </dev/null) || fail "boot clear: $out"
@@ -104,7 +104,7 @@ echo "ok   boot clear: программы запущены, HTTPS с серти�
 
 boot
 retry 60 https || fail "после boot clear следующая загрузка без HTTPS"
-grep -aq "boot: attempt [0-9]* of this image" "$log" && fail "после boot clear счётчик не сброшен: $(grep -a 'boot:' "$log")"
+log_lacks "boot: attempt [0-9]* of this image" || fail "после boot clear счётчик не сброшен: $(grep -a 'boot:' "$log")"
 boot
 wait_log "boot: attempt 2 of this image" 60 || fail "нет попытки 2 после boot clear"
 # Новый образ: другой раздел секретов — другой id контейнера.
@@ -112,7 +112,7 @@ echo new >"$secrets/marker"
 boot
 retry 60 https || fail "новый образ без HTTPS"
 sleep 2
-grep -aq "boot: attempt [0-9]* of this image" "$log" && fail "новый образ продолжил счёт: $(grep -a 'boot:' "$log")"
+log_lacks "boot: attempt [0-9]* of this image" || fail "новый образ продолжил счёт: $(grep -a 'boot:' "$log")"
 echo "ok   после boot clear счёт с 1; новый образ счёт начинает заново"
 
 grep -aq "audit: [0-9]* [0-9]* [0-9]* boot recovery mode: 3 boots in a row" "$log.boot4" || fail "нет записи режима восстановления в журнале"

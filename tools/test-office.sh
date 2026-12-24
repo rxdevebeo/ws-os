@@ -55,4 +55,4 @@ ok = peak >= 140 and set(codes) == {200}
 print("ok  " if ok else "FAIL", f"office: {clients} клиентов с одного адреса: сразу в работе {peak}, ответы {dict(codes)}")
 sys.exit(not ok)
 PY
-! grep -aq "panicked at" "$log" || fail "ядро упало"
+log_lacks "panicked at" || fail "ядро упало"

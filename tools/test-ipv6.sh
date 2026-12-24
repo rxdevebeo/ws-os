@@ -36,7 +36,7 @@ lab() {
     NETDEV=$lab_net IMG=$2 QMP_PORT=$((HOST_PORT + 4)) tools/qemu.sh </dev/null >"$log" 2>&1 &
     qemu=$!
     QMP_PORT=$((HOST_PORT + 4)) python3 -I tools/netlab.py "$1" ipv6 "$LAB_PORT" "$QEMU_PORT" || fail "проверка на стенде"
-    grep -aq "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
+    log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
     stop
 }
 # logged ШАБЛОН ЧТО — строка лога ядра

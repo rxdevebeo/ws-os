@@ -132,7 +132,7 @@ boot
 break_disk data
 wait_log "trial release not confirmed automatically: not saved: /data" 90 || fail "проба не ждёт тома: $(shown)"
 sleep 8
-grep -aq "confirmed: it is in effect" "$log" && fail "проба подтверждена при отказе тома"
+log_lacks "confirmed: it is in effect" || fail "проба подтверждена при отказе тома"
 out=$(console release </dev/null)
 grep -q "^running: slot A (trial boot" <<<"$out" || fail "проба не идёт: $out"
 fix_disk data

@@ -125,7 +125,7 @@ boot() { # boot СЕТИ QEMU…: публичная — всегда, част�
     for ((i = 0; i < 240; i++)); do
         curl --silent --fail --max-time 5 "http://127.0.0.1:$APP/" >/dev/null && return 0
         kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился: $(tail -5 "$log")"
-        grep -aq "EXCEPTION\|panic" "$log" && fail "ошибка ядра"
+        log_lacks "EXCEPTION\|panic" || fail "ошибка ядра"
         sleep 1
     done
     fail "сайт не отвечает"
@@ -171,7 +171,7 @@ r=$(ask "ask?host=fd00:7::1")
 [[ $r == "ok db from fd00:7::15 "* ]] || fail "база по IPv6: $r"
 r=$(ask "ask?host=10.7.0.1&port=$((DB + 1))")
 [[ $r == "error EACCES "* ]] || fail "порт не из правил: $r"
-grep -aq "slaac: ipv6 fd00:7" "$log" && fail "адрес из объявления в частной сети"
+log_lacks "slaac: ipv6 fd00:7" || fail "адрес из объявления в частной сети"
 echo "ok   private-net: база по IPv4 и IPv6 с частных адресов, другой порт — EACCES"
 
 console "$SSH_PUBLIC" net >/dev/null 2>&1 && fail "консоль доступна из публичной сети"
@@ -221,5 +221,5 @@ boot
 log_has "network private: no network card for it" || fail "нет строки об адаптере"
 refused "без адаптера"
 clean "без адаптера"
-grep -aq "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
 echo "ok   private-net: без адаптера — ENETUNREACH; в публичный сегмент не ушло ни одного кадра к частным адресам"

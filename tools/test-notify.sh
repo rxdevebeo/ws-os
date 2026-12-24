@@ -12,6 +12,7 @@
 #   5. три обрыва питания — режим восстановления: программ нет, оповещение есть.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip notify: нет $BUN"; exit 0; }
 python3 -c "import cryptography" 2>/dev/null || { echo "skip notify: нет python3-cryptography"; exit 0; }
@@ -137,7 +138,7 @@ for r in logs:
     assert r["subsystem"] != "metrics", r
 assert not any(token in r["msg"] for r in logs)
 PY
-grep -aq "$token" "$log" && fail "адрес вебхука в логе"
+log_lacks "$token" || fail "адрес вебхука в логе"
 wait_for 60 up || fail "программа не поднялась"
 (($(value notify_lost_bytes) == 0)) || fail "потеря на ровном месте"
 # Шлюз сообщает ядру об отправленном на следующем тике, а не вместе с вебхуком.

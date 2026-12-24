@@ -42,7 +42,7 @@ clean_log() {
     [[ $(metric user_syscall_denied) == 0 ]] || fail "user_syscall_denied = $(metric user_syscall_denied)"
     # Опрос сети Go ведут разные потоки: цикл событий ничей, и ядро не
     # должно считать сервер застрявшим (и перезапускать его через 5 минут).
-    ! grep -aq "event loop busy" "$log" || fail "ложная тревога: $(said 'event loop busy' 2)"
+    log_lacks "event loop busy" || fail "ложная тревога: $(said 'event loop busy' 2)"
 }
 wait_http() { # АДРЕС ПРОГРАММА
     for ((i = 0; i < 900; i++)); do

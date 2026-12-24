@@ -159,6 +159,6 @@ check("160 соединений keep-alive после 5 с простоя", firs
 sys.exit(failed)
 PY
 log_settled
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
-grep -aq "restarting the instance" "$log" && fail "экземпляр перезапущен"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
+log_lacks "restarting the instance" || fail "экземпляр перезапущен"
 echo "ok   doors"

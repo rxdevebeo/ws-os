@@ -308,7 +308,7 @@ grep -q "allow ssh  *10.0.2.0/24" <<<"$out" || fail "список SSH с кон�
 ticks=$(info ticks)
 sleep 75
 [[ $(info ticks) == "$ticks" ]] || fail "расписание снятого манифеста действует"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 [[ $(get /kv) == "$kv" ]] || fail "откат перезапустил неизменённую базу"
 echo "ok   откат под нагрузкой: прежние права, домены, списки и расписания"
 

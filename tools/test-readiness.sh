@@ -255,5 +255,5 @@ done
 until_ok 30 grep -aq "restart-hung-failed app" "$log" || fail "неудачного перезапуска нет в журнале"
 is 200 / || fail "сосед не отвечает"
 echo "ok   замена зависшего не стала готова: посчитана и в журнале, сосед отвечает"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

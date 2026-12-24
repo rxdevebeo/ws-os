@@ -50,7 +50,7 @@ tr -d '\r' <"$log" | grep -a "bun\[[0-9]*\]: 42$" >/dev/null || fail "bun -e: $(
 kill $qemu; wait $qemu 2>/dev/null || true
 
 run_bun script "/bin/bun /app/test.js"
-grep -q "bun\[[0-9]*\]: FAIL" "$log" && fail "bun test.js: $(grep -a 'bun\[[0-9]*\]: FAIL' "$log" | head -3)"
+log_lacks "bun\[[0-9]*\]: FAIL" || fail "bun test.js: $(grep -a 'bun\[[0-9]*\]: FAIL' "$log" | head -3)"
 log_has "bun\[[0-9]*\]: bun test done" || fail "bun test.js: $(grep -a 'bun\[' "$log" | tail -4)"
 checks=$(grep -c "bun\[[0-9]*\]: ok " "$log" || true)
 kill $qemu; wait $qemu 2>/dev/null || true

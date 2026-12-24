@@ -74,6 +74,6 @@ echo "ok   BIOS: TPM виден, загрузчик ничего не измер
 stop_tpm
 
 boot none uefi "$work/uefi.img"
-grep -aq "tpm: " "$log" && fail "без TPM: $(grep -a 'tpm: ' "$log")"
+log_lacks "tpm: " || fail "без TPM: $(grep -a 'tpm: ' "$log")"
 grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
 echo "ok   tpm"

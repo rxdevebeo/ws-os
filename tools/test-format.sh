@@ -97,7 +97,7 @@ store() { # ИМЯ: записать выпуск, перезагрузитьс�
 boot
 runs factory || fail "программа образа не запущена"
 out=$(console release confirm </dev/null) || true
-grep -aq "data format .* recorded" "$log" && fail "образ без data_format записал метку"
+log_lacks "data format .* recorded" || fail "образ без data_format записал метку"
 echo "ok   образ без data_format: метки нет"
 
 store fa

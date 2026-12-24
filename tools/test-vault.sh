@@ -86,7 +86,7 @@ wait_log "peek\[[0-9]*\]: peek false" 30 || fail "задание без объя
 echo "ok   задание без объявления секрета его не видит"
 
 wait_log "audit: [0-9]* [0-9]* [0-9]* secret set app api_token 5 bytes" 30 || fail "нет записи secret в журнале"
-grep -aq "console-pass-2\|image-pass-1\|tok-3" "$log" && fail "значение секрета в логе"
+log_lacks "console-pass-2\|image-pass-1\|tok-3" || fail "значение секрета в логе"
 grep -aq "console-pass-2\|tok-3" "$data" && fail "значение секрета на томе открытым текстом"
 echo "ok   значений нет ни в логе, ни в журнале, ни на томе (файл тома зашифрован)"
 

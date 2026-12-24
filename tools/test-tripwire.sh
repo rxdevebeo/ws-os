@@ -26,7 +26,7 @@ for _ in $(seq "${TIMEOUT:-300}"); do
 done
 sleep 5
 grep -a -o "tripwire: armed: .*" "$log" || fail "эталон не снят"
-grep -a "FAIL tripwire-test" "$log" && fail "порча не замечена"
+log_lacks "FAIL tripwire-test" || fail "порча не замечена"
 for kind in wp smep lstar idt rights code; do
     grep -a -o "tripwire-test: $kind noticed in [0-9]* ms" "$log" || fail "$kind: нет итога"
 done

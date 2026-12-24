@@ -133,5 +133,5 @@ out=$(hw touch approve "$n" "$code") && fail "подтверждение без 
 out=$(hw pin approve "$n" "$code") || fail "approve: $out"
 grep -a "audit: " "$log" | grep -aF "$fp" | grep -aq "proposal" || fail "в журнале нет подтверждения ключом устройства"
 echo "ok   предложение подтверждено ключом устройства"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   hardware-keys"

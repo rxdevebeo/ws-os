@@ -89,4 +89,4 @@ ok = hits[-1] >= 76
 print("ok  " if ok else "FAIL", f"far: {budget}, набор 40 МиБ: из кэша {hits} из 80")
 sys.exit(not ok)
 PY
-! grep -aq "panicked at" "$log" || fail "ядро упало"
+log_lacks "panicked at" || fail "ядро упало"

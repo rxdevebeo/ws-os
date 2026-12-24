@@ -109,7 +109,7 @@ for ((i = 0; i < 20; i++)); do
     sleep 1
 done
 log_has "base: open 3" || fail "база не видела соединений"
-grep -aq "base: open 4" "$log" && fail "у базы больше трёх соединений"
+log_lacks "base: open 4" || fail "у базы больше трёх соединений"
 log_has "hog: connect refused: outbound_conns_to is used up" || fail "нет строки об отказе outbound_conns_to"
 for _ in 1 2 3 4 5 6; do get "$hog/release" >/dev/null; done
 for ((i = 0; i < 30; i++)); do
@@ -134,5 +134,5 @@ echo "ok   соседка: p99 $alone мс одна, $loaded мс под пот�
 console ps | grep '^net hog'
 grep -aq "worker: still open $(grep -ao 'worker: open [0-9]*' "$log" | head -1 | awk '{ print $3 }')$" <(tr -d '\r' <"$log") ||
     fail "фоновая программа потеряла соединения: $(grep -a 'worker: still' "$log" | tail -1)"
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

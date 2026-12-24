@@ -174,5 +174,5 @@ audit=$(grep -a ' audit: ' "$log")
 grep -q "ssh-command session=[0-9]* SHA256:[^ ]* capture --for 8s tcp port 3000" <<<"$audit" && grep -q "capture-end [0-9]* frames" <<<"$audit" &&
     grep -q "ssh-denied session=[0-9]* SHA256:[^ ]* capture 1" <<<"$audit" || fail "нет записей в журнале"
 python3 -I tools/audit-verify.py "@$work/secrets/audit/key" "$log" >"$work/verify" || fail "журнал: $(cat "$work/verify")"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   capture: ключ выкатки и оболочка — отказ, записи в журнале"

@@ -58,7 +58,7 @@ attack z "" "authentication timeout"
 attack c "" "broke the protocol: console before login"
 [[ $(metric ssh_active) == 0 ]] || fail "ssh_active=$(metric ssh_active)"
 [[ $(metric ssh_logins) == 0 ]] || fail "ssh_logins=$(metric ssh_logins)"
-grep -aq "ssh-command" "$log" && fail "команда выполнена без входа"
+log_lacks "ssh-command" || fail "команда выполнена без входа"
 if grep -aq "EXCEPTION\|panic" "$log"; then fail "ошибка в логе ядра"; fi
 curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "HTTP не отвечает"
 echo "ok   ssh-hostile: консоль без входа, выдуманная подпись, вторая подпись ключом хоста, перебор ключей," \

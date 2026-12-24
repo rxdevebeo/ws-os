@@ -79,7 +79,7 @@ goes_on() {
 }
 alive() { # alive ПОСЛЕ_ЧЕГО
     curl --silent --fail --max-time 20 --output /dev/null "$url/healthz" || fail "$1: /healthz не отвечает: $(tail -4 "$log")"
-    grep -aq "EXCEPTION\|panicked\|panic:" "$log" && fail "$1: ошибка ядра: $(grep -a 'EXCEPTION\|panic' "$log" | head -3)"
+    log_lacks "EXCEPTION\|panicked\|panic:" || fail "$1: ошибка ядра: $(grep -a 'EXCEPTION\|panic' "$log" | head -3)"
     kill -0 $qemu 2>/dev/null || fail "$1: машина сброшена: $(tail -4 "$log")"
 }
 boot() {

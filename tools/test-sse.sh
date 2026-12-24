@@ -111,5 +111,5 @@ waited = time.monotonic() - t0
 assert b"event 1" in data, f"событие после 70 с тишины не дошло ({waited:.0f} с): {data[-120:]!r}"
 print(f"ok   sse: событие после 70 с тишины дошло (простой долгого ответа — 5 минут, а не 60 с)")
 PY
-grep -q "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
 exit 0

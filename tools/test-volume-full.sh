@@ -57,7 +57,7 @@ while ((SECONDS < end)); do
     sleep 0.2
 done
 full2=$(metric vol_full)
-grep -aq "watchdog: .*stuck" "$log" && fail "сторож исполнителя: $(grep -a 'watchdog' "$log" | tail -1)"
+log_lacks "watchdog: .*stuck" || fail "сторож исполнителя: $(grep -a 'watchdog' "$log" | tail -1)"
 ((full2 - full1 >= 3)) || fail "фиксации на полном томе не повторялись: vol_full $full1 → $full2"
 ((worst < ${WORST_MS:-1000})) || fail "/healthz при полном томе ждал $worst мс"
 slowest=$(grep -ao "commit failed: NoSpace ([0-9]* ms)" "$log" | grep -o "[0-9]* ms" | sort -n | tail -1)

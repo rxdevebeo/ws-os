@@ -17,7 +17,7 @@ check() {
     [[ -z ${SECRETS:-} ]] || log_has "net: address from secret net/ipv4" || fail "адрес не из секрета"
     log_has "net: manifest: ip 10.0.2.15/$prefix, gateway 10.0.2.2" || fail "адрес не из манифеста: $(grep -a 'net:' "$log" | tail -3)"
     log_has "net: manifest: dns \[10.0.2.3\]" || fail "DNS не из манифеста"
-    grep -aq "dhcp" "$log" && fail "ядро спрашивало DHCP: $(grep -a dhcp "$log" | head -2)"
+    log_lacks "dhcp" || fail "ядро спрашивало DHCP: $(grep -a dhcp "$log" | head -2)"
     curl --silent --fail --max-time 10 "$url/healthz" >/dev/null || fail "/healthz по статическому адресу"
     kill "$qemu" 2>/dev/null; wait "$qemu" 2>/dev/null || true
 }

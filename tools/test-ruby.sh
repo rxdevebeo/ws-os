@@ -151,7 +151,7 @@ second=$(site new "Второй выпуск")
 [[ $second == $((id + 1)) ]] || fail "номер новой статьи $second"
 clean_log
 # За 5 минут работы выпуск подтверждается сам: без KVM сценарий столько и идёт.
-console release confirm >/dev/null || grep -aq "release .* confirmed: it is in effect" "$log" || fail "release confirm"
+console release confirm >/dev/null || log_has "release .* confirmed: it is in effect" || fail "release confirm"
 echo "ok   новый выпуск: Puma остановлена мягко, миграция применена, прежняя статья на месте, новая создана"
 qmp quit >/dev/null || true
 wait "$qemu" 2>/dev/null || true

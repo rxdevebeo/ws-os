@@ -119,7 +119,7 @@ out=$(console volume trim) || fail "второй volume trim: $out"
 again=$(grep -o '[0-9]* MiB' <<<"$out" | cut -d' ' -f1)
 ((again < 60)) || fail "второй запуск отдал $again МиБ"
 [[ $(metric vol_errors) == 0 && $(metric vol_trim_errors) == 0 ]] || fail "ошибки диска: $(metric vol_errors), $(metric vol_trim_errors)"
-grep -aq "commit failed" "$log" && fail "фиксация при очистке: $(grep -a 'commit failed' "$log" | head -1)"
+log_lacks "commit failed" || fail "фиксация при очистке: $(grep -a 'commit failed' "$log" | head -1)"
 echo "ok   $DATA_BUS: удалены 80 МиБ: файл диска $full → $now МиБ под вставками SQLite; второй запуск отдал $again МиБ"
 n=$(acked)
 reset

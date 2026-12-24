@@ -117,5 +117,5 @@ for ((i = 0; i < 6; i++)); do
 done
 # Отказы уже проверены по кадрам GOAWAY: без строки — только предупреждение.
 [[ -n $stats ]] || stats="строки счётчиков с h2 errors в логе нет: $(grep -a -o "tls stats: .*" "$log" | tail -1 | tr -d '\r')"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   h2: gw_h2_streams $h2, gw_h2_conns $h2c; $stats"

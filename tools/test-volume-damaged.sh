@@ -12,6 +12,7 @@
 #   DATA_BUS — как в tools/test-volume.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip volume-damaged: нет $BUN"; exit 0; }
 source tools/env.sh
@@ -149,7 +150,7 @@ echo "ok   возврат к снимку: целое возвращено, ис
 stop
 
 boot again "$ready"
-grep -aq "answers EIO" "$log" && fail "файл всё ещё испорчен"
+log_lacks "answers EIO" || fail "файл всё ещё испорчен"
 [[ $(get "/read?name=bad.txt") == bad-v2 ]] || fail "bad.txt после записи заново"
 stop
 echo "ok   файл, записанный заново, снова цел"
@@ -168,7 +169,7 @@ for block in (0, 1, 16384, 16385):
 EOF
 boot lost "recovery mode" "$work/wsos.img" "$blank"
 marker "ERROR: .*blank, but not formatted"
-grep -aq "blank disk formatted" "$log" && fail "пустой диск размечен"
+log_lacks "blank disk formatted" || fail "пустой диск размечен"
 stop
 python3 -I - "$blank" <<'EOF' || fail "на пустой диск что-то записано"
 import sys

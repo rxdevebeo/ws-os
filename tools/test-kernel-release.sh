@@ -247,7 +247,7 @@ retry 60 gone || fail "после reboot QEMU не остановился"
 for boots in 1 2; do
     WSOS_READY_LOG="the release cannot be read again: rebooting" boot
     retry 60 gone || fail "ядро без своего выпуска не перезагрузилось: $(shown)"
-    grep -aq "apps: " "$log" && fail "с ядром выпуска запущены программы образа: $(shown)"
+    log_lacks "apps: " || fail "с ядром выпуска запущены программы образа: $(shown)"
 done
 boot
 wait_log "was not confirmed in 2 boots: back to" 60 || fail "нет отката: $(shown)"
@@ -266,7 +266,7 @@ grep -q ok "$work/answer" || fail "integrity_check: $(cat "$work/answer")"
 out=$(console release </dev/null)
 grep -q "^kernel: image" <<<"$out" || fail "release: $out"
 measured "$(tools/pcr.py --image-kernel)"
-grep -aq "chain: starting" "$log" && fail "запущено ядро выпуска"
+log_lacks "chain: starting" || fail "запущено ядро выпуска"
 grep -av "the previous boot ended with a kernel failure" "$log" | grep -q "panicked\|EXCEPTION" && fail "ошибка в логе ядра"
 echo "ok   --image-kernel: снова ядро образа, база на томе цела"
 

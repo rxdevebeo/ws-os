@@ -75,6 +75,6 @@ done
 grep -q " ok (crashes" <<<"$out" && fail "ps: код 0 сочтён падением: $out"
 [[ $(grep -c "^    stack: /bin/" <<<"$out") == 5 ]] || fail "ps: стеков не 5: $out"
 echo "ok   ps: последние падения со стеком"
-grep -aq "stack-secret" "$log" && fail "данные стека попали в лог"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "stack-secret" || fail "данные стека попали в лог"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   crash-report"

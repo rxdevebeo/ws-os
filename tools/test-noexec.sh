@@ -52,5 +52,5 @@ out=$(get "$free/load?dir=/data") && [[ $out != loaded ]] || fail "после no
 console noexec free | grep -q "already so" || fail "повторный noexec: нет ответа, что менять нечего"
 console rules | grep -q "^noexec  *strict free$" || fail "rules: $(console rules)"
 echo "ok   noexec free с консоли: $out"
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

@@ -300,4 +300,4 @@ entries=$(console cache | awk '/^entries/ {print $2}')
 [[ $entries == 0 ]] && ok "после purge all записей 0" || fail "после purge all записей $entries"
 metrics=$(curl --silent --max-time 5 "http://127.0.0.1:$port/" >/dev/null; console metrics)
 grep -q "^gw_cache_hits [1-9]" <<<"$metrics" && ok "метрики: $(grep -E '^gw_cache_(hits|misses|stored|upstream) |^gw_upstream ' <<<"$metrics" | tr '\n' ' ')" || fail "метрики кэша: нет gw_cache_hits"
-! grep -aq "panic" "$log" || fail "паника ядра"
+log_lacks "panic" || fail "паника ядра"

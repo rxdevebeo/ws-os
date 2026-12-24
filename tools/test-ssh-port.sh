@@ -124,5 +124,5 @@ console "$p2222" uptime >/dev/null 2>&1 && fail "ssh_allow не действуе
 until_ok $((240 * slow)) booted $((n + 1)) || fail "закрытый списком порт не отменил пробу"
 until_ok $((120 * slow)) console "$p22" uptime || fail "порт 22 не вернулся"
 echo "ok   ssh_allow действует на новом порту, закрытая им проба отменена"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

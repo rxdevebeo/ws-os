@@ -89,7 +89,7 @@ stop() {
     cat "$log" >>"$work/all.log"
 }
 clean() { # в логе нет жалоб хранилища
-    ! grep -a "db: .*\(ERROR\|failed\|damaged\)" "$log" || fail "жалобы хранилища"
+    log_lacks "db: .*\(ERROR\|failed\|damaged\)" || fail "жалобы хранилища"
     (($(metric db_errors) == 0 && $(metric db_commit_errors) == 0)) || fail "db_errors $(metric db_errors), db_commit_errors $(metric db_commit_errors)"
 }
 
@@ -252,7 +252,7 @@ part_cache() {
     done
     ((kept < held)) || fail "кэш не отдал память: $((held >> 20)) МиБ"
     (($(metric frames_reserve_refused) == 0)) || fail "память машины кончилась"
-    ! grep -a 'app\[[0-9]*\]: .*out of memory\|panicked' "$log" || fail "отказ в памяти при занятом кэше"
+    log_lacks 'app\[[0-9]*\]: .*out of memory\|panicked' || fail "отказ в памяти при занятом кэше"
     out=$(get "/eat?mib=0") && out=$(get "/big?op=check&mib=$size" 1200) || fail "чтение после: $out"
     [[ $out == "ok 0 "* ]] || fail "чтение после: $out"
     clean

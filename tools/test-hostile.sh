@@ -16,15 +16,15 @@ run() {
     for ((i = 0; i < ${WAIT:-60}; i++)); do
         # Строка о куче — последняя при выходе процесса: после неё лог полон.
         grep -q "$1\[[0-9]*\]: kernel heap" "$log" && break
-        grep -q "EXCEPTION\|panicked" "$log" && fail "ядро остановлено: $(grep -a -m1 'EXCEPTION\|panicked' "$log")"
+        log_lacks "EXCEPTION\|panicked" || fail "ядро остановлено: $(grep -a -m1 'EXCEPTION\|panicked' "$log")"
         sleep 1
     done
     log_has "$1\[[0-9]*\]: exited" || fail "$1 не завершилась: $(grep -a "$1\[" "$log" | tail -2)"
-    grep -q "$1\[[0-9]*\]: FAIL" "$log" && fail "$(grep -a "$1\[[0-9]*\]: FAIL" "$log")"
+    log_lacks "$1\[[0-9]*\]: FAIL" || fail "$(grep -a "$1\[[0-9]*\]: FAIL" "$log")"
     log_has "$2" || fail "нет строки «$2»: $(grep -a "$1\[" "$log" | tail -2)"
     sleep "${AFTER:-0}"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после $1"
-    grep -q "EXCEPTION\|panicked" "$log" && fail "ядро остановлено после $1"
+    log_lacks "EXCEPTION\|panicked" || fail "ядро остановлено после $1"
     echo "ok   $1: $(grep -a -o "$2.*" "$log" | head -1)"
     kill $qemu; wait $qemu 2>/dev/null || true
 }

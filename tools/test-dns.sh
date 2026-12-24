@@ -172,5 +172,5 @@ echo "ok   dns:* — любые имена"
 read -r ok no <<<"$(get "$app/flood?name=api.test&n=900")"
 ((ok >= 300 && ok <= 800 && no >= 100)) || fail "900 вопросов: отправлено $ok, отказано $no"
 echo "ok   900 вопросов подряд: отправлено $ok, отказано $no"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

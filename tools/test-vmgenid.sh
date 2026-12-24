@@ -94,7 +94,7 @@ for name in same1 same2; do
     clone "$name" "$first"
     marker 'random ' 60
     sleep 2
-    grep -aq 'restored from a snapshot' "$log" && fail "$name: ложная смена поколения"
+    log_lacks 'restored from a snapshot' || fail "$name: ложная смена поколения"
     [[ $(app /mark) == before ]] || fail "$name: программа не отвечает"
     stop
 done

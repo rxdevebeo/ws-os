@@ -105,5 +105,5 @@ alerts=$(grep -ac "breach: app\[[0-9]*\]: forbidden connection" "$log")
 [[ $alerts == 1 ]] || fail "оповещений о соединениях $alerts, ожидалось 1"
 log_has "breach: app\[[0-9]*\]: forbidden system call" || fail "нет оповещения о вызове"
 [[ $(metric breaches) -ge 9 ]] || fail "счётчик breaches $(metric breaches)"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   breach: оповещение о виде действий одно на 10 минут, событий $(metric breaches)"

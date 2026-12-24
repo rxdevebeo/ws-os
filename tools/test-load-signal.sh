@@ -24,9 +24,9 @@ wait_log "WARNING: busy: [0-9]*% of its CPU quota on average over 1 min (cpu_per
 echo "ok   $(grep -ao "busy: [0-9]*% of its CPU quota[^(]*" "$log" | head -1)"
 wait_log "WARNING: faller: 7 crashes in 24 hours" 300
 wait_log "WARNING: faller is in a crash loop" 5
-grep -aq "WARNING: calm: [0-9]*% of its CPU" "$log" && fail "сигнал о calm"
+log_lacks "WARNING: calm: [0-9]*% of its CPU" || fail "сигнал о calm"
 [[ $(grep -ac "busy: [0-9]*% of its CPU quota" "$log") == 1 ]] || fail "сигнал о busy повторяется"
 [[ $(grep -ac "crashes in 24 hours" "$log") == 1 ]] || fail "сигнал о падениях повторяется"
 echo "ok   7 падений за сутки — сигнал один"
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

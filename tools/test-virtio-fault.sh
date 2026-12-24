@@ -36,7 +36,7 @@ while ((SECONDS < deadline)); do
     kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился"
 done
 rm -f out/virtio-fault.bin
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 resets=$(metric virtio_net_resets) recovered=$(metric virtio_net_recovered) lengths=$(metric rx_bad_length)
 ((resets >= 6 && recovered >= resets - 1)) || fail "сбросов $resets, восстановлений $recovered"
 # Кольца живут в прежней памяти: непрерывные страницы не расходуются.

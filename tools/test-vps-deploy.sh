@@ -126,7 +126,7 @@ log_has "wsos-deploy: image written and verified" || fail "нет строки �
 if [[ ${STATIC:-} == 1 ]]; then
     log_has "net: address from secret net/ipv4" || fail "WS-OS не взяла адрес из секрета net/ipv4"
     log_has "net: manifest: ip 10.0.2.15/24, gateway 10.0.2.2" || fail "адрес из секрета не тот: $(grep -a 'net:' "$log" | tail -3)"
-    grep -aq "net: dhcp" "$log" && fail "WS-OS спрашивала DHCP"
+    log_lacks "net: dhcp" || fail "WS-OS спрашивала DHCP"
 fi
 curl --silent --fail --max-time 10 "http://127.0.0.1:$http_port/healthz" >/dev/null || fail "/healthz WS-OS"
 echo "ok   образ записан поверх работающего Debian и сверен, WS-OS загрузилась ($firmware${STATIC:+, адрес из net/ipv4}) и отвечает"

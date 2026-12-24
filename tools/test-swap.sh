@@ -234,7 +234,7 @@ done
 shared=$(get /shared)
 [[ $shared == "v1 v1"* && $shared == *v2 ]] || fail "том не общий или before не прошёл в новом поколении: $shared"
 wait_log "swap: generation 0 stopped in" 30 || fail "поколение 0 не остановлено: $(grep -a 'swap:' "$log")"
-grep -aq "swap: generation 0 freed" "$log" && fail "поколение 0 освобождено до подтверждения (нечем откатиться)"
+! grep -aq "swap: generation 0 freed" "$log" || fail "поколение 0 освобождено до подтверждения (нечем откатиться)"
 log_has "app.*generation 0 stopped with code" || fail "старые экземпляры не остановлены надзором"
 echo "ok   deploy --live под нагрузкой: ${res#RESULT }"
 [[ $(get /cached) == v2 ]] || fail "кэш входной точки отдал ответ прежней версии: $(get /cached || true)"
@@ -248,7 +248,7 @@ out=$(get /nice) || fail "setpriority на пробе: процесс не от�
 [[ $out == ENOSYS || $out == ERR_SYSTEM_ERROR ]] || fail "setpriority на пробе: $out"
 wait_log "syscall 141 (setpriority) is outside profile bun: ENOSYS (trial release: logged only" 10 ||
     fail "нет строки о вызове на пробе: $(grep -a 'setpriority' "$log" | tail -2)"
-grep -aq "setpriority) is outside profile bun: killed" "$log" && fail "на пробе процесс завершён"
+log_lacks "setpriority) is outside profile bun: killed" || fail "на пробе процесс завершён"
 [[ $(get /) == v2 ]] || fail "после вызова вне профиля v2 не отвечает"
 echo "ok   проба выпуска: вызов вне профиля — ENOSYS и строка в логе, процесс жив"
 
@@ -353,7 +353,7 @@ log_has "trial release unhealthy after 20 s: .*app.*crashed" || fail "нет п�
 for i in 1 2 3 4; do
     [[ $(get /) == slow ]] || fail "после автоотката ответ не slow: $(get / || true)"
 done
-grep -aq "rebooting into the release in effect" "$log" && fail "автооткат перезагрузил машину"
+log_lacks "rebooting into the release in effect" || fail "автооткат перезагрузил машину"
 out=$(console release </dev/null)
 grep -q "trial" <<<"$out" && fail "откаченный выпуск остался на пробе: $out"
 echo "ok   нездоровая проба (падает после старта): назад к прежнему поколению без перезагрузки"

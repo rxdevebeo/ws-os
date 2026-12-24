@@ -80,5 +80,5 @@ console ps >"$work/ps"
 grep -q "^refused noisy: outbound 2001 port 2000" "$work/ps" || fail "ps: $(grep refused "$work/ps")"
 grep -q "^refused quiet: outbound 1$" "$work/ps" || fail "ps: $(grep refused "$work/ps")"
 echo "ok   ps: счёт отказов у каждой программы свой"
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

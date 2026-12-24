@@ -35,7 +35,7 @@ if WSOS_DEV_CONSOLE_TIMEOUT=${BAD_LIMIT:-90} "$repo/tools/wsos" try --once --por
     fail "программа падает, а код 0"
 fi
 [[ $(cat wsos-try/server.js) == "process.exit(1);" ]] || fail "код проекта изменён"
-! grep -q "answered" "$log" || fail "ответ упавшей программы"
+log_lacks "answered" || fail "ответ упавшей программы"
 ! pgrep -f "hostfwd=tcp:127.0.0.1:$((22 + off))-" >/dev/null || fail "машина осталась работать после ошибки"
 cd "$repo"
 rm -rf "$work"

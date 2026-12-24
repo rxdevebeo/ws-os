@@ -73,7 +73,7 @@ wait_log "sysfuzz\[.*\]: exited with code\|sysfuzz done" $((seconds + 300)) || t
 kill -0 "$qemu" 2>/dev/null || fail "машина перезагрузилась (QEMU вышел), seed $seed$([[ -s $log.reset ]] && echo "; регистры: $log.reset"): $(last)"
 grep -aq "EXCEPTION\|panicked\|^\[ *[0-9]*\] watchdog:" "$log" &&
     fail "ошибка ядра, seed $seed: $(grep -a "EXCEPTION\|panicked\|watchdog:" "$log" | head -3); последнее от программы: $(last)"
-grep -aq "sysfuzz FINDING" "$log" && fail "находка, seed $seed: $(grep -a 'sysfuzz FINDING' "$log")"
+log_lacks "sysfuzz FINDING" || fail "находка, seed $seed: $(grep -a 'sysfuzz FINDING' "$log")"
 log_has "sysfuzz done" || fail "программа не дошла до конца, seed $seed: $(last)"
 wait_log "sysfuzz\[.*\]: exited with code 0" 30 || fail "код выхода, seed $seed: $(grep -a 'sysfuzz\[.*exited' "$log")"
 done_line=$(grep -ao "sysfuzz done .*" "$log" | tail -1)
@@ -87,5 +87,5 @@ top=$(console locks | sed -n '2,4p' | awk '{ printf "%s %s us; ", $1, $NF }')
 ((hold < 200000)) || fail "лок держали $hold мкс (порог детектора 2 с), seed $seed: $top"
 ((loop < 4500000)) || fail "круг исполнителя $loop мкс (сторож 45 с), seed $seed"
 echo "ok   после фаззера: /healthz, lock_hold_us_max $hold мкс, loop_us_max $loop мкс (при загрузке $loop0); дольше всех: $top"
-grep -aq "EXCEPTION\|panicked\|^\[ *[0-9]*\] watchdog:" "$log" && fail "ошибка в логе ядра, seed $seed"
+log_lacks "EXCEPTION\|panicked\|^\[ *[0-9]*\] watchdog:" || fail "ошибка в логе ядра, seed $seed"
 echo "ok   sysfuzz-glibc"

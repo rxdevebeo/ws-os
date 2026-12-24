@@ -232,7 +232,7 @@ if part release; then
     out=$(console release cancel) || fail "release cancel: $out"
     cut_at "the release header is written, old copies are not erased"
     boot
-    grep -aq "chain: starting kernel" "$log" && fail "отменённый выпуск запущен"
+    log_lacks "chain: starting kernel" || fail "отменённый выпуск запущен"
     opened
     copies 1
     echo "ok   проба с новым ядром открыла ключ; после отмены и обрыва её копия стёрта"
@@ -284,7 +284,7 @@ if part image; then
     out=$(send_release k1 2>&1) && fail "release set на запертой машине: $out"
     grep -q "vault recover first" <<<"$out" || fail "release set: $out"
     out=$(random_hex | run_ssh vault recover) && fail "чужой запасной ключ принят: $out"
-    grep -aq "token: " "$log" && fail "программа запущена без секрета"
+    log_lacks "token: " || fail "программа запущена без секрета"
     # Сделанное с консоли без ключа остаётся, когда он открылся.
     revoke_locked locked
     # Каждая команда действует, но говорит кодом выхода, что до тома не дошло.
@@ -398,7 +398,7 @@ if part none; then
     retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
     [[ $(state) == "image False unhealthy" ]] || fail "status: $(state)"
     out=$(console run once) && fail "задание запущено без TPM: $out"
-    grep -aq "token: " "$log" && fail "программа запущена без TPM"
+    log_lacks "token: " || fail "программа запущена без TPM"
     echo "ok   без TPM: секреты образа, status говорит; tpm = \"required\" — программ нет"
 fi
 cp "$log" "$work/boot$n.log"

@@ -16,7 +16,8 @@ for ((i = 0; i < 12; i++)); do
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "сервер не ответил на $i-й секунде"
     sleep 1
 done
-grep -aq "itco-test: executor hangs" "$log" && fail "зависание раньше проверки"
+# Без ожидания лога: следующее зависание уже скоро.
+! grep -aq "itco-test: executor hangs" "$log" || fail "зависание раньше проверки"
 echo "ok   iTCO взведён, исполнитель его кормит: сервер отвечает дольше двух истечений таймера"
 for ((i = 0; i < 90; i++)); do
     kill -0 "$qemu" 2>/dev/null || break
@@ -24,5 +25,5 @@ for ((i = 0; i < 90; i++)); do
 done
 kill -0 "$qemu" 2>/dev/null && fail "машина не сброшена за 90 с после зависания"
 log_has "itco-test: executor hangs" || fail "зависания не было"
-grep -aq "watchdog: CPU 0 executor stuck\|watchdog\].*rebooting" "$log" && fail "сбросил программный сторож, а не iTCO"
+log_lacks "watchdog: CPU 0 executor stuck\|watchdog\].*rebooting" || fail "сбросил программный сторож, а не iTCO"
 echo "ok   исполнитель завис с выключенными прерываниями на одном ядре: машину сбросил iTCO"

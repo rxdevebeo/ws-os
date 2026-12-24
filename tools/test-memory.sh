@@ -46,9 +46,9 @@ check() { # имя, манифест, метрика отказа
     done
     after=$(metric "$3")
     [[ $(curl --silent --max-time 20 "$app/count") == "$n $n" ]] || fail "$1: потеряны транзакции"
-    grep -qa " app\[[0-9]*\]: \(killed\|exited\)" "$log" && fail "$1: app упала"
+    log_lacks " app\[[0-9]*\]: \(killed\|exited\)" || fail "$1: app упала"
     [[ $(metric frames_reserve_refused) == 0 ]] || fail "$1: память машины кончилась ($(metric frames_reserve_refused))"
-    grep -q "EXCEPTION\|panicked" "$log" && fail "$1: ошибка в логе ядра"
+    log_lacks "EXCEPTION\|panicked" || fail "$1: ошибка в логе ядра"
     grep -a "no memory_mib\|memory limits of all\|hog: refused\|fair share of\|memory budget of" "$log" | head -6
     echo "ok   $1: app — $n транзакций, отказов hog $after"
 }

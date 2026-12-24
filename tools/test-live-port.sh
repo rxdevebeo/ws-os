@@ -112,5 +112,5 @@ sys.exit(failed)
 PY
 [[ $(metric gw_http_starts) == "$starts" ]] || fail "процесс HTTP перезапущен"
 log_settled
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   live-port"

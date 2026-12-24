@@ -68,7 +68,7 @@ for ((i = 0; i < 120; i++)); do
     sleep 1
 done
 log_has "gateway: port 80: .*servers shop, old, blog" || fail "входная точка не на порту 80"
-grep -q "gateway: port 3000" "$log" && fail "порт программы открыт снаружи"
+log_lacks "gateway: port 3000" || fail "порт программы открыт снаружи"
 
 python3 -I - 127.0.0.1 "$http_port" "$tls_port" "$certs/ca.pem" <<'PY' || fail "проверки доменов"
 import json, socket, ssl, sys, threading
@@ -238,5 +238,5 @@ out=$(cat "$certs/shop.pem" "$certs/blog.key" | console tls set shop) && fail "�
 grep -q "the private key does not belong to the certificate" <<<"$out" || fail "нет причины отказа: $out"
 [[ $(cn shop.test) == shop-cert ]] || fail "shop.test после отказа: $(cn shop.test)"
 echo "ok   tls set blog: новый сертификат по SNI, shop не тронут и соединение с ним живо; чужое имя и чужой ключ отклонены"
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   domains: сертификаты по серверам"

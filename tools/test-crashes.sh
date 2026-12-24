@@ -106,7 +106,7 @@ echo "ok   system_reset и quit (QMP) после подтверждения — 
 out=$(console reboot) || fail "reboot: $out"
 boot
 [[ $(crashes_now) == 2 ]] || fail "штатный reboot посчитан: boot_crashes_hour $(crashes_now)"
-grep -aq "boot: attempt" "$log" && fail "штатный reboot — новая попытка: $(grep -a 'boot:' "$log")"
+log_lacks "boot: attempt" || fail "штатный reboot — новая попытка: $(grep -a 'boot:' "$log")"
 confirm
 echo "ok   reboot с консоли не считается: за час по-прежнему 2"
 
@@ -117,7 +117,7 @@ wait_log "boot: clean stop done: powering off" 60 || fail "нет штатной
 retry 30 stopped || fail "QEMU не выключился после S5: $(grep -a 'boot:\|acpi:' "$log" | tail -2)"
 boot
 [[ $(crashes_now) == 2 ]] || fail "выключение кнопкой посчитано аварийным: boot_crashes_hour $(crashes_now)"
-grep -aq "boot: attempt" "$log" && fail "выключение кнопкой — новая попытка: $(grep -a 'boot:' "$log")"
+log_lacks "boot: attempt" || fail "выключение кнопкой — новая попытка: $(grep -a 'boot:' "$log")"
 confirm
 echo "ok   кнопка питания (system_powerdown): программы остановлены, том зафиксирован, S5; не аварийная"
 
@@ -127,7 +127,7 @@ wait_log "boot: programs start by themselves in 1 min" 5 || fail "нет пау�
 [[ $(metric boot_recovery) == 1 ]] || fail "boot_recovery $(metric boot_recovery)"
 out=$(console boot confirm) && fail "boot confirm в режиме восстановления: $out"
 sleep 5
-grep -aq "user: factory\[" "$log" && fail "в режиме восстановления программа запущена"
+log_lacks "user: factory\[" || fail "в режиме восстановления программа запущена"
 wait_log "boot: recovery pause over: starting programs" 90 || fail "программы не запустились сами: $(grep -a 'boot:' "$log" | tail -3)"
 runs factory || fail "после паузы программа не запущена"
 [[ $(metric boot_recovery) == 0 ]] || fail "после паузы boot_recovery $(metric boot_recovery)"
@@ -157,7 +157,7 @@ confirm
 crash system_reset
 wait_log "boot: WARNING: recovery mode: 3 crashed boots in the last hour" 30 || fail "v3: нет режима восстановления: $(grep -a 'boot:' "$log")"
 wait_log "boot: rolling back: previous release .* in slot A is tried" 10 || fail "v3: нет отката: $(grep -a 'boot:\|release' "$log")"
-grep -aq "user: v3\[" "$log" && fail "в режиме восстановления запущен v3"
+log_lacks "user: v3\[" || fail "в режиме восстановления запущен v3"
 # Ядро само перезагружает машину (с -no-reboot QEMU завершается).
 boot
 wait_log "release: slot A: release .*, trial boot 1 of 2" 30 || fail "после отката нет пробы слота A: $(grep -a 'release' "$log")"

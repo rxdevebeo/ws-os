@@ -36,7 +36,7 @@ E2
         sleep 1
     done
     say
-    grep -aq 'panicked at' "$log" && fail "ядро упало: $(grep -a -m1 'panicked at' "$log")"
+    log_lacks 'panicked at' || fail "ядро упало: $(grep -a -m1 'panicked at' "$log")"
     log_has 'file-calls\[[0-9]*\]: exited with code 0' || fail "программа не прошла"
     if ((SMP > 1)) && [[ -z ${ANY_CORE:-} ]]; then
         own=$(say | sed -n 's/^speed threads=1 stat:.* on own core \([0-9]*\)%.*/\1/p')

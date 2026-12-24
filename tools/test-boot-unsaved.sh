@@ -56,7 +56,7 @@ wait_log "boot: WARNING: recovery mode: attempt 1 is not saved on the volume (er
 out=$(console boot) || fail "boot: $out"
 grep -q "these counters are not saved on the data volume" <<<"$out" || fail "boot молчит о счётчике: $out"
 grep -q "RECOVERY MODE" <<<"$out" || fail "boot: $out"
-grep -aq "app\[[0-9]*\]:\|user: app\[" "$log" && fail "программа запущена без записи о загрузке: $(shown)"
+log_lacks "app\[[0-9]*\]:\|user: app\[" || fail "программа запущена без записи о загрузке: $(shown)"
 console boot clear >/dev/null || fail "boot clear"
 wait_log "port 3000" 30 || fail "после boot clear программа не запущена: $(shown)"
 echo "ok   начало загрузки не записано: программы ждут, причина видна, boot clear запускает их"
@@ -67,9 +67,9 @@ for i in 1 2 3; do
     grep -q "app" <<<"$out" || fail "status без памяти: $out"
 done
 console ps >/dev/null || fail "ps без памяти"
-grep -aq "cannot start the ssh process" "$log" && fail "процесс SSH не запускался: $(shown)"
+log_lacks "cannot start the ssh process" || fail "процесс SSH не запускался: $(shown)"
 echo "ok   памяти для программ нет: сеансы SSH открываются и отвечают"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cp "$log" out/test-boot-unsaved-boot.log
 rm -rf "$work"
 echo "ok   boot-unsaved"

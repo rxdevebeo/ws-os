@@ -177,5 +177,5 @@ hidden /tmp/mine.txt
 [[ $(fsop read /etc/motd) != *patched* && $(fsop list /etc) != *new* ]] || fail "правки /etc пережили перезапуск"
 echo "ok   после перезапуска: свой /data на месте, свой /tmp чист, чужого не видно"
 
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

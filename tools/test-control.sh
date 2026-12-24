@@ -111,6 +111,6 @@ out=$(curl --silent --max-time 10 "$app/sys-write") || true
 [[ $out == "error EACCES" ]] || fail "запись в /sys/wsos от приложения: $out"
 echo "ok   приложение без control в манифесте: запись в /sys/wsos/params — EACCES"
 
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
-grep -aq "control\[[0-9]*\]: control: /sys/wsos" "$log" && fail "запись в /sys/wsos не удалась: $(grep -a 'control: /sys' "$log" | head -2)"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
+log_lacks "control\[[0-9]*\]: control: /sys/wsos" || fail "запись в /sys/wsos не удалась: $(grep -a 'control: /sys' "$log" | head -2)"
 echo "ok   control: forecasts $(metric forecasts), forecast_qualified $(metric forecast_qualified)"

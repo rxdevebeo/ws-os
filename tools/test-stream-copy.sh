@@ -29,7 +29,7 @@ TOML
         sleep 1
     done
     log_has 'stream-copy: ok' || fail "данные: $(grep -a 'stream-copy' "$log" | tail -3)"
-    grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+    log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
     fast=$(metric ap_syscalls)
     ((SMP == 1 || fast > 1000)) || fail "вызовы шли не на других ядрах (ap_syscalls $fast)"
     echo "ok   stream copy: socketpair и TCP, по 96 МиБ без ошибок; вызовов на других ядрах — $fast"

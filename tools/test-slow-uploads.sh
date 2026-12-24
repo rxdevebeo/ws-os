@@ -110,7 +110,7 @@ threads = [threading.Thread(target=lambda: results.append(post(big))) for _ in r
 check("40 загрузок по 1 МиБ сразу", results == [200] * 40, collections.Counter(results))
 sys.exit(failed)
 PY
-grep -aq 'restarting the instance' "$log" && fail "медленные клиенты перезапустили программу"
+log_lacks 'restarting the instance' || fail "медленные клиенты перезапустили программу"
 echo "ok   slow-uploads: программа не перезапущена"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 exit 0

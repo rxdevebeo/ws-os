@@ -9,6 +9,7 @@
 # Свой DNS на порту 53 — в отдельном пространстве имён сети и монтирования.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 export HOST_PORT=${HOST_PORT:-19760} FIRMWARE=${FIRMWARE:-bios}
 work=$PWD/out/test-diag
 keys=$work/ssh
@@ -155,5 +156,5 @@ grep -qF 'X-Evil: a?[2Jb' <<<"$out" || fail "управляющие символ
 grep -q 'body' <<<"$out" && fail "probe показал тело: $out"
 [[ $(hits '^http 18131 /health?x=1 api.test:18131$') == 1 ]] || fail "запрос: $(cat "$work/hits")"
 echo "ok   probe: $(grep -m1 answer <<<"$out")"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

@@ -8,6 +8,7 @@
 #   DATA_BUS    blk (по умолчанию) или scsi
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-power.XXXXXX)
 mkdir -p "$work/config/ssh" "$work/root/bin"
@@ -256,7 +257,7 @@ disk
 ctl fail read 1000000 >/dev/null
 boot unreadable
 marker 'recovery mode: volume = true, but the data volume is not mounted'
-grep -aq 'blank disk formatted' "$log" && fail "нечитаемый том размечен заново"
+log_lacks 'blank disk formatted' || fail "нечитаемый том размечен заново"
 ctl cut "$RANDOM" >/dev/null
 stop
 disk

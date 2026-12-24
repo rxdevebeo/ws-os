@@ -131,5 +131,5 @@ opened=$(curl --silent --fail --max-time 60 "$hog/churn?s=20") || fail "/churn"
 sleep 5
 ((opened >= 100)) || fail "hog открыл только $opened соединений"
 unharmed "открыл и закрыл $opened соединений за 20 с" "$before"
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

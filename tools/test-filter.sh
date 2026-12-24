@@ -139,7 +139,7 @@ for kind in boot manifest ban unban ssh-login ssh-command; do
     log_has "audit: [0-9]* [0-9]* [0-9]* $kind " || fail "нет записи $kind в журнале"
 done
 # Решения по адресам — с хешем адреса (команды владельца пишутся как есть).
-grep -aq "audit: [0-9]* [0-9]* [0-9]* ban 198\.51\." "$log" && fail "адрес в журнале открытым текстом"
+log_lacks "audit: [0-9]* [0-9]* [0-9]* ban 198\.51\." || fail "адрес в журнале открытым текстом"
 python3 - "$log" "$log.tampered" <<'PY'
 import sys
 lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
@@ -151,5 +151,5 @@ python3 -I tools/audit-verify.py "$audit_key" "$log.tampered" >/dev/null && fail
 python3 -I tools/audit-verify.py "$(python3 -c 'print("00" * 32)')" "$log" >/dev/null && fail "чужой ключ принят"
 echo "ok   журнал: $(head -1 "$log.audit"); правка записи и чужой ключ — видны"
 
-grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   filter: rx_filtered $(metric rx_filtered), bans_active $(metric bans_active), ban_signals $(metric ban_signals)"

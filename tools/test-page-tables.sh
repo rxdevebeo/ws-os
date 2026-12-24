@@ -35,6 +35,6 @@ TOML
         fail "таблицы страниц не в бюджете: $(grep -a 'page-tables' "$log" | tail -3)"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после отказа"
     [[ $(metric user_memory_denied) =~ ^[1-9][0-9]*$ ]] || fail "отказ не в user_memory_denied"
-    grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+    log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
     echo 'ok   page tables: кадры таблиц — из бюджета memory_mib, память машины цела'
 )

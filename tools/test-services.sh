@@ -96,6 +96,6 @@ out=$(curl -sf --max-time 30 "$app/fill?mb=20")
 [[ ${out% *} == "$wrote" ]] || fail "после перезапуска квота не свободна: $out"
 echo "ok   /tmp: квота 8 МиБ — $wrote файлов по 1 МиБ и ENOSPC, после падения файлы удалены, квота свободна"
 # Замена экземпляра слушает сразу: прежний процесс ничто не держит.
-grep -aq "EADDRINUSE" "$log" && fail "замена не получила порт: $(grep -a -m1 -B2 EADDRINUSE "$log")"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EADDRINUSE" || fail "замена не получила порт: $(grep -a -m1 -B2 EADDRINUSE "$log")"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

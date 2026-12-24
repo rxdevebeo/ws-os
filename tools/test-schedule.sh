@@ -63,7 +63,7 @@ wait_count 'job slow: still busy at its next time' 1 120 || fail "slow: срок
 (($(value job_skipped) >= 1)) || fail "job_skipped $(value job_skipped)"
 echo "ok   slow: срок пропущен, запуски не наложились"
 
-grep -aq 'yearly ran' "$log" && fail "yearly запустился"
+log_lacks 'yearly ran' || fail "yearly запустился"
 console jobs | grep -q '^yearly .*next [0-9]*-02-29 00:00:00, not run since boot' || fail "jobs: $(console jobs)"
 echo "ok   yearly: ждёт 29 февраля"
 
@@ -72,5 +72,5 @@ wait_count 'slow ran' $((n + 1)) 120 || fail "slow не запустился с�
 console reboot >/dev/null 2>&1 || true
 wait_count 'slow got SIGTERM' 1 60 || fail "reboot: slow не получил SIGTERM"
 echo "ok   reboot: идущее задание остановлено SIGTERM"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

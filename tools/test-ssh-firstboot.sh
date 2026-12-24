@@ -53,7 +53,7 @@ trust_console() {
     [[ -n $host_fp && $(fp "$work/known") == "$host_fp" ]] || fail "ключ хоста не тот, что в консоли: $host_fp"
 }
 stop() {
-    grep -q "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+    log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
     kill $qemu
     wait $qemu 2>/dev/null || true
     cp "$log" "$work/boot$1.log"
@@ -65,7 +65,7 @@ echo unavailable >"$work/mode"
 MANIFEST=manifests/ssh-firstboot.toml DATA_DISK=$work/data.img start_server ssh-firstboot
 img=$PWD/out/test-ssh-firstboot.img
 wait_log "ssh: no login keys yet: metadata service: .*status 503" 60
-grep -aq "ssh: listening" "$log" && fail "SSH включён без ключей"
+log_lacks "ssh: listening" || fail "SSH включён без ключей"
 echo "ok   служба метаданных недоступна: SSH выключен, причина в логе"
 printf '["%s", "%s"]' "$(cat "$work/owner.pub")" "$(cat "$work/rsa.pub")" >"$work/hetzner"
 echo hetzner >"$work/mode"

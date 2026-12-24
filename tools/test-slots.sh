@@ -229,7 +229,7 @@ echo "ok   release set: выпуск $id в слоте A, подпись ядр�
 reboot
 wait_log "release: slot A: release $id, trial boot 1 of 2 ([0-9]* KiB), signature ok" 30 || fail "нет пробной загрузки: $(grep -a 'release' "$log")"
 runs v2 || fail "программа выпуска не запущена"
-grep -aq "user: factory\[" "$log" && fail "на выпуске запущена программа образа"
+log_lacks "user: factory\[" || fail "на выпуске запущена программа образа"
 [[ $(metric release_slot) == 1 ]] || fail "release_slot $(metric release_slot)"
 if [[ ${SLOTS_FRAGMENTED:-0} == 1 ]]; then
     log_has "frag-test: memory fragmented" || fail "нет дробления памяти frag-test"
@@ -274,7 +274,7 @@ out=$(console release confirm </dev/null) && fail "повторный confirm: $
 wait_log "audit: [0-9]* [0-9]* [0-9]* release confirmed $id sha256 [0-9a-f]* in slot A" 10 || fail "подтверждение не в журнале"
 boot
 wait_log "release: slot A: release $id ([0-9]* KiB), signature ok" 30 || fail "действующий выпуск не загружен: $(grep -a 'release' "$log")"
-grep -aq "trial boot" "$log" && fail "подтверждённый выпуск снова пробный"
+log_lacks "trial boot" || fail "подтверждённый выпуск снова пробный"
 runs v2 || fail "программа выпуска не запущена"
 echo "ok   release confirm: выпуск действующий, после перезагрузки — без пробы"
 

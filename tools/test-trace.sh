@@ -93,5 +93,5 @@ P
 console trace last 500 | grep -q ':3000/work ' && fail "в последних — старые запросы"
 console trace errors | grep -q ' 504 ' || fail "504 вытеснен обычными запросами"
 [[ $(console trace last 7 | wc -l) == 7 ]] || fail "trace last 7"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   504 и уход клиента — в trace errors, 2300 обычных запросов их не вытеснили"

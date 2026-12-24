@@ -66,7 +66,7 @@ answers() { # answers ВЕРСИЯ ПРОГРАММ СЕКУНД — все от
     local end=$((SECONDS + $3)) i got
     for ((i = 0; i < $2; i++)); do
         until got=$(curl -s --max-time 5 "http://127.0.0.1:$((first + i))/") && [[ $got == "p$i $1" ]]; do
-            ! grep -a "outside profile .*: killed" "$log" || fail "программе не хватает профиля"
+            log_lacks "outside profile .*: killed" || fail "программе не хватает профиля"
             ((SECONDS < end)) || fail "p$i: «$got» вместо «p$i $1»"
             sleep 1
         done
@@ -86,7 +86,7 @@ wait "$qemu" 2>/dev/null || true
 boot "$work/m.toml" $most
 answers v1 $most 300
 many=$(heap)
-grep -a "kernel_heap_kib of all instances" "$log" && fail "кучи программ не помещаются в кучу ядра"
+log_lacks "kernel_heap_kib of all instances" || fail "кучи программ не помещаются в кучу ядра"
 log_has "programs with a port share the kernel heap: [0-9]* KiB" || fail "нет строки о доле кучи"
 echo "     $(grep -ao 'programs with a port share the kernel heap: [0-9]* KiB' "$log" | head -1); куча ядра: одна программа — $one КиБ, $most — $many КиБ, на программу $(((many - one) / (most - 1))) КиБ"
 console status >/dev/null || fail "status"
@@ -103,5 +103,5 @@ answers v2 $most 120
 echo "     два поколения рядом: пик кучи $(($(metric heap_peak) / 1024)) КиБ"
 out=$(console release rollback) || fail "rollback: $out"
 answers v1 $most 120
-grep -aq "EXCEPTION\|panicked\|heap exhausted" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked\|heap exhausted" || fail "ошибка в логе ядра"
 echo "ok   release live и откат на ходу с $most программами"

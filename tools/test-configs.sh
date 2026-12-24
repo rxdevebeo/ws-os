@@ -110,7 +110,7 @@ answers "edited 1"
 console config get web /app/web.conf --release | cmp - "$work/v1/web.conf" || fail "config get --release"
 log_has 'web: config "edited 1", write: Permission denied' || fail "правка открыта программе на запись"
 log_settled
-grep -aq "setting-1 = 0" "$log" && fail "вывод проверки попал в журнал"
+log_lacks "setting-1 = 0" || fail "вывод проверки попал в журнал"
 grep -a "config set\|set web" "$log" | grep -q "edited 1" && fail "текст конфига в журнале"
 console status | grep -q "config web /app/web.conf: edited" || fail "status не говорит о правке"
 console state export | grep -q "^have config web /app/web.conf SHA256:" || fail "state export"

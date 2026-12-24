@@ -56,4 +56,4 @@ ok = set(codes) == {200} and max(times) < 20
 print("ok  " if ok else "FAIL", f"stall: предел {low}, долгих запросов {clients}: ответы {dict(codes)} за {took:.0f} с, самый долгий {max(times)} с, медиана {sorted(times)[len(times) // 2]} с")
 sys.exit(not ok)
 PY
-! grep -aq "panicked at" "$log" || fail "ядро упало"
+log_lacks "panicked at" || fail "ядро упало"

@@ -22,7 +22,7 @@ duration=${DURATION:-120}
 export FEATURES=user-init,vm-audit WSOS_USER_INIT=$bin/sysfuzz WSOS_USER_INIT_NAME=sysfuzz WSOS_RESTART=1
 start_server sysfuzz
 for ((i = 0; i < duration; i++)); do
-    grep -q "EXCEPTION\|panicked\|panic:" "$log" && fail "ядро остановлено: $(grep -a -m1 'EXCEPTION\|panicked\|panic:' "$log")"
+    log_lacks "EXCEPTION\|panicked\|panic:" || fail "ядро остановлено: $(grep -a -m1 'EXCEPTION\|panicked\|panic:' "$log")"
     kill -0 $qemu 2>/dev/null || fail "QEMU завершился"
     sleep 1
 done

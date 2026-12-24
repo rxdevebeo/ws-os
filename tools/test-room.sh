@@ -34,7 +34,7 @@ if [[ $what == names ]]; then
     names=$(get "$small/names?dir=/data&n=5000")
     [[ $names == "5000 ok" ]] || fail "имена /data без data_files: $names"
     echo "ok   small без data_files завела 5000 файлов в /data"
-    ! grep -aq "panicked at" "$log" || fail "ядро упало"
+    log_lacks "panicked at" || fail "ядро упало"
     exit 0
 fi
 bad=0
@@ -76,7 +76,7 @@ else
     bad=1
 fi
 grep -a "used up" "$log" | tr -d '\r' | cut -c1-200 | sed 's/^/     /' || true
-! grep -aq "panicked at" "$log" || fail "ядро упало"
+log_lacks "panicked at" || fail "ядро упало"
 ((!bad)) || exit 1
 log_has "left to other programs" && log_has "room kept for other programs" || fail "причина отказа не названа"
 echo "ok   причина отказа — в логе"

@@ -80,7 +80,7 @@ echo "ok   сброс машины во время вставок (подтве�
 # Вторая загрузка: тот же диск.
 boot
 log_has "volume: .*generation [0-9]*, " || fail "том не смонтирован: $(grep -a 'volume' "$log" | head -3)"
-grep -aq "blank disk formatted" "$log" && fail "том размечен заново"
+log_lacks "blank disk formatted" || fail "том размечен заново"
 out=$(get /check 120) || fail "/check: $out"
 [[ $out == ok ]] || fail "integrity_check: $out"
 n=$(get "/count?from=1&to=50")
@@ -228,7 +228,7 @@ cp "$log" "$log.boot3a"
 start_server volume
 wait_log "boot: WARNING: the report of a kernel failure at .* is still kept" 30 ||
     fail "старый отчёт не назван старым: $(grep -a 'boot\|crash' "$log" | tail -3)"
-grep -aq "the previous boot ended with a kernel failure" "$log" && fail "старый отчёт выдан за сбой прошлой загрузки"
+log_lacks "the previous boot ended with a kernel failure" || fail "старый отчёт выдан за сбой прошлой загрузки"
 [[ $(metric boot_kernel_failed) == 1 ]] || fail "непогашенный отчёт: boot_kernel_failed=$(metric boot_kernel_failed)"
 echo "ok   непогашенный отчёт: следующая загрузка называет время сбоя и не выдаёт его за новый"
 

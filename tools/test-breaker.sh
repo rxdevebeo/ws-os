@@ -48,5 +48,5 @@ assert seen.get(503, 0) > seen.get(502, 0), "автомат не открыва�
 assert late < 1500, "программа ждала конца паузы"
 PY
 log_has "port 3000: the program is up again" || fail "нет строки об автомате"
-grep -q "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
 echo "ok   breaker: поднявшаяся программа получает запросы сразу"

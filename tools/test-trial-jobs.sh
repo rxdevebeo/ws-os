@@ -103,5 +103,5 @@ until_ok $((300 * slow)) booted "$n" || fail "проба с падающим з�
 log_has 'trial release unhealthy after' || fail "нет причины отмены"
 until_ok $((200 * slow)) ready || fail "прежний выпуск не отвечает"
 echo "ok   падающее задание: проба отменена, работает прежний выпуск"
-grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true
