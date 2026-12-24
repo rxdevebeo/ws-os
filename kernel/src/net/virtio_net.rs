@@ -51,7 +51,7 @@ pub fn open_virtio(
             | Command::BUS_MASTER
             | Command::INTERRUPT_DISABLE,
     );
-    let transport = pci::open(&mut root, df).map_err(|err| {
+    let mut transport = pci::open(&mut root, df).map_err(|err| {
         log!("net", "virtio PCI transport unavailable: {err:?}");
         "virtio-net has neither a virtio 1.0 nor a legacy interface"
     })?;
@@ -64,8 +64,12 @@ pub fn open_virtio(
             (None, crate::memory::map_mmio(phys, trace::COMMON_CFG_SIZE), "1.0")
         }
     };
-    let msix = matches!(transport, VirtioPci::Modern(_)) && configure_msix(&mut root, df);
-    let mut transport = trace::Traced::new(transport, common_cfg, index, msix);
+    let msix = configure_msix(&mut root, df);
+    let vector_port = match &mut transport {
+        VirtioPci::Legacy(ports) if msix => Some(ports.msix_on()),
+        _ => None,
+    };
+    let mut transport = trace::Traced::new(transport, common_cfg, index, msix, vector_port);
     log!(
         "net",
         "transport virtio {version} PCI, device features {:#018x}",

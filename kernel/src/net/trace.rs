@@ -52,16 +52,19 @@ pub struct Traced<T> {
     device: usize,
     /// Очереди шлют прерывания записью 0 таблицы MSI-X.
     msix: bool,
+    /// Порт вектора выбранной очереди у старого интерфейса.
+    vector_port: Option<u16>,
     last_status: Cell<Option<DeviceStatus>>,
     repeats: Cell<u32>,
 }
 
 impl<T: Transport> Traced<T> {
-    pub fn new(inner: T, common_cfg: u64, device: usize, msix: bool) -> Self {
+    pub fn new(inner: T, common_cfg: u64, device: usize, msix: bool, vector_port: Option<u16>) -> Self {
         Self {
             inner,
             device,
             msix,
+            vector_port,
             common_cfg: common_cfg as *mut u8,
             last_status: Cell::new(None),
             repeats: Cell::new(0),
@@ -177,6 +180,16 @@ impl<T: Transport> Transport for Traced<T> {
         if self.common_cfg.is_null() {
             self.inner
                 .queue_set(queue, size, descriptors, driver_area, device_area);
+            if let Some(port) = self.vector_port {
+                // SAFETY: порт вектора очереди, которую выбрал `queue_set`.
+                let got = unsafe {
+                    crate::arch::outw(port, 0);
+                    crate::arch::inw(port)
+                };
+                if got != 0 {
+                    super::notify::no_interrupts(self.device);
+                }
+            }
             return;
         }
         self.write16(common_cfg::QUEUE_SELECT, queue);

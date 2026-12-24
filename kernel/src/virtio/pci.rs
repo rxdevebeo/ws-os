@@ -28,6 +28,9 @@ const STATUS: u16 = 18;
 const ISR: u16 = 19;
 /// Конфигурация устройства, пока MSI-X выключен (с ним — на 4 байта дальше).
 const CONFIG: u16 = 20;
+/// Запись таблицы MSI-X выбранной очереди; порт есть, пока MSI-X включён.
+const QUEUE_VECTOR: u16 = 22;
+const CONFIG_MSIX: u16 = 24;
 
 const PCI_CAP_ID_MSIX: u8 = 0x11;
 
@@ -50,6 +53,8 @@ pub fn open(
 pub struct Ports {
     kind: DeviceType,
     base: u16,
+    /// Начало конфигурации устройства: [`CONFIG`], с MSI-X — [`CONFIG_MSIX`].
+    config_at: u16,
     /// Длина конфигурации устройства.
     config: usize,
 }
@@ -68,8 +73,8 @@ impl Ports {
         if cam.read_word(df, 8) as u8 != 0 {
             return None;
         }
-        // Включённый MSI-X сдвигает конфигурацию, а прерывания не нужны:
-        // очереди опрашиваются.
+        // Включённый MSI-X сдвигает конфигурацию. Очереди опрашиваются, а кому
+        // прерывание нужно, включает его сам ([`Self::msix_on`]).
         let msix = root
             .capabilities(df)
             .take(48)
@@ -98,6 +103,7 @@ impl Ports {
         Some(Self {
             kind,
             base,
+            config_at: CONFIG,
             config: size as usize - usize::from(CONFIG),
         })
     }
@@ -105,6 +111,14 @@ impl Ports {
     /// Порт, запись в который уведомляет устройство об очереди.
     pub fn notify_port(&self) -> u16 {
         self.base + QUEUE_NOTIFY
+    }
+
+    /// MSI-X включён: конфигурация устройства теперь дальше. Возвращает порт
+    /// вектора очереди (после `queue_set` она остаётся выбранной).
+    pub fn msix_on(&mut self) -> u16 {
+        self.config_at = CONFIG_MSIX;
+        self.config = self.config.saturating_sub(usize::from(CONFIG_MSIX - CONFIG));
+        self.base + QUEUE_VECTOR
     }
 
     fn select(&mut self, queue: u16) {
@@ -119,7 +133,7 @@ impl Ports {
             return Err(Error::ConfigSpaceTooSmall);
         }
         // `new`: весь BAR — в пространстве портов.
-        Ok((self.base + CONFIG + offset as u16, align.min(4)))
+        Ok((self.base + self.config_at + offset as u16, align.min(4)))
     }
 }
 

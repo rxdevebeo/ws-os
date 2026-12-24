@@ -81,6 +81,23 @@ metric() {
     curl --silent --fail --max-time 5 "$url/metrics" | awk -v name="$1" '$1 == name { print $2 }'
 }
 
+# Спящее CPU 0 будит кадр, а не тик таймера: иначе под слабой нагрузкой ядро
+# крутилось бы вместо сна. $1 — чем будит (строка лога «… wakes an idle CPU»).
+check_wakes() {
+    local before woken=0 i
+    log_has "$1 wakes an idle CPU" || fail "карта без $1"
+    before=$(metric net_irqs)
+    # Не каждый раз: кадр мог застать CPU 0 за работой, а на занятом
+    # компьютере эмуляция работает почти всё время.
+    for ((i = 0; i < 100 && woken < 5; i++)); do
+        curl --silent --fail --max-time 5 --output /dev/null "$url/healthz" || fail "запрос $i после паузы"
+        sleep 0.05
+        ((i % 10 < 9)) || woken=$(($(metric net_irqs) - before))
+    done
+    ((woken >= 5)) || fail "карта разбудила CPU 0 $woken раз за $i запросов с паузами"
+    echo "ok   $test_name: прерываний карты за $i запросов: $woken"
+}
+
 # Страницы и потоки программ — без процесса HTTP входной точки: он живёт всегда.
 program_pages() { echo $(($(metric user_pages) - $(metric gw_http_pages))); }
 program_threads() {

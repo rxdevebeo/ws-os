@@ -279,3 +279,31 @@ pub fn assign_bars(df: DeviceFunction) -> usize {
     }
     placed
 }
+
+/// Настраивает MSI устройства: одно сообщение `vector` по `address`
+/// (`apic::msi_address`). `false`, если MSI у устройства нет.
+pub fn enable_msi(root: &PciRoot<PortCam>, df: DeviceFunction, address: u32, vector: u8) -> bool {
+    const CAPABILITY: u8 = 0x05;
+    const ENABLE: u32 = 1 << 16;
+    const ADDRESS_64: u32 = 1 << 23;
+    // Не больше 48 возможностей (столько помещается в конфигурацию): список
+    // с петлёй от устройства не повесит загрузку (проход 3, M3).
+    let Some(cap) = root.capabilities(df).take(48).find(|cap| cap.id == CAPABILITY) else {
+        return false;
+    };
+    let mut access = PortCam;
+    let offset = cap.offset;
+    // Первое двойное слово: ID, указатель на следующую возможность и Message Control.
+    let control = access.read_word(df, offset);
+    access.write_word(df, offset + 4, address);
+    let data_offset = if control & ADDRESS_64 != 0 {
+        access.write_word(df, offset + 8, 0);
+        offset + 12
+    } else {
+        offset + 8
+    };
+    access.write_word(df, data_offset, u32::from(vector));
+    // Одно сообщение (Multiple Message Enable = 0) и включение MSI.
+    access.write_word(df, offset, (control & !(0b111 << 20)) | ENABLE);
+    true
+}

@@ -19,23 +19,8 @@ for ((i = 0; i < 20; i++)); do
     curl --silent --fail --max-time 5 --output /dev/null "$url/healthz" || fail "запрос $i к /healthz"
 done
 
-# Спящее CPU 0 будит кадр, а не тик таймера: иначе под слабой нагрузкой ядро
-# крутилось бы вместо сна. Прерывание есть у virtio-net 1.0; у старого
-# интерфейса и других карт в QEMU его нет.
-if [[ -z ${NIC:-} && -z ${VIRTIO_LEGACY:-} ]]; then
-    log_has "MSI-X wakes an idle CPU" || fail "virtio-net без MSI-X"
-    before=$(metric net_irqs)
-    woken=0
-    # Не каждый раз: кадр мог застать CPU 0 за работой, а на занятом
-    # компьютере эмуляция работает почти всё время.
-    for ((i = 0; i < 100 && woken < 5; i++)); do
-        curl --silent --fail --max-time 5 --output /dev/null "$url/healthz" || fail "запрос $i после паузы"
-        sleep 0.05
-        ((i % 10 < 9)) || woken=$(($(metric net_irqs) - before))
-    done
-    ((woken >= 5)) || fail "карта разбудила CPU 0 $woken раз за $i запросов с паузами"
-    echo "ok   net: прерываний карты за $i запросов: $woken"
-fi
+# У 82540EM (`NIC=e1000`) прерывания нет.
+[[ -n ${NIC:-} ]] || check_wakes MSI-X
 
 # Keep-alive: HTTP/1.0 с `Connection: keep-alive` (ab -k) и HTTP/1.1 —
 # второй запрос идёт по тому же соединению (curl: num_connects 0).

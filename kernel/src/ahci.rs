@@ -21,7 +21,7 @@ use alloc::collections::VecDeque;
 use core::fmt;
 use core::future::poll_fn;
 use core::task::{Poll, Waker};
-use virtio_drivers::transport::pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot};
+use virtio_drivers::transport::pci::bus::{Command, PciRoot};
 use wsos_fat::{BLOCK_SIZE, BlockDevice};
 
 const CLASS_MASS_STORAGE: u8 = 0x01;
@@ -478,7 +478,7 @@ fn find_controller() -> Result<Option<Hba>, AhciError> {
         df,
         Command::MEMORY_SPACE | Command::BUS_MASTER | Command::INTERRUPT_DISABLE,
     );
-    let msi = enable_msi(&root, df);
+    let msi = crate::pci::enable_msi(&root, df, apic::msi_address(), apic::DISK_VECTOR);
     let hba = Mmio(memory::map_mmio(abar_phys, abar_size));
 
     let cap = hba.read(hba::CAP);
@@ -1218,33 +1218,4 @@ impl BlockDevice for AhciDisk {
     fn num_blocks(&self) -> u64 {
         self.blocks
     }
-}
-
-const PCI_CAP_MSI: u8 = 0x05;
-const MSI_ENABLE: u32 = 1 << 16;
-const MSI_64BIT: u32 = 1 << 23;
-
-/// Настраивает MSI контроллера на вектор `apic::DISK_VECTOR` этого CPU.
-/// `false`, если у устройства нет MSI.
-fn enable_msi(root: &PciRoot<crate::pci::PortCam>, df: DeviceFunction) -> bool {
-    // Не больше 48 возможностей (столько помещается в конфигурацию): список
-    // с петлёй от устройства не повесит загрузку (проход 3, M3).
-    let Some(cap) = root.capabilities(df).take(48).find(|cap| cap.id == PCI_CAP_MSI) else {
-        return false;
-    };
-    let mut access = crate::pci::PortCam;
-    let offset = cap.offset;
-    // Первое двойное слово: ID, указатель на следующую возможность и Message Control.
-    let control = access.read_word(df, offset);
-    access.write_word(df, offset + 4, apic::msi_address());
-    let data_offset = if control & MSI_64BIT != 0 {
-        access.write_word(df, offset + 8, 0);
-        offset + 12
-    } else {
-        offset + 8
-    };
-    access.write_word(df, data_offset, u32::from(apic::DISK_VECTOR));
-    // Одно сообщение (Multiple Message Enable = 0) и включение MSI.
-    access.write_word(df, offset, (control & !(0b111 << 20)) | MSI_ENABLE);
-    true
 }

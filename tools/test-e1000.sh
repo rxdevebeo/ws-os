@@ -4,7 +4,7 @@
 # Для каждой: ядро находит карту, читает MAC, поднимает канал, получает
 # адрес по DHCP и отвечает по HTTP; 300 запросов подряд проходят кольца
 # приёма и отправки (512 дескрипторов) по нескольку раз, а все ответы
-# одинаковые.
+# одинаковые. У e1000e и igb кадр ещё и будит спящее CPU 0.
 #   MODELS  модели через пробел, по умолчанию «e1000 e1000e igb»
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -27,6 +27,7 @@ for nic in ${MODELS:-e1000 e1000e igb}; do
         got=$(curl --silent --fail --max-time 10 "$url/" | sha256sum) || fail "запрос $i не прошёл"
         [[ $got == "$first" ]] || fail "ответ $i отличается от первого"
     done
+    [[ $nic == e1000 ]] || check_wakes MSI
     curl --silent --fail --max-time 10 "$url/healthz" >/dev/null || fail "/healthz"
     echo "ok   $nic (${model_name[$nic]}): DHCP, 300 одинаковых ответов"
     kill "$qemu" 2>/dev/null; wait "$qemu" 2>/dev/null || true

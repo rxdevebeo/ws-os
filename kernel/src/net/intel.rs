@@ -5,8 +5,8 @@
 //!
 //! Одна очередь приёма и одна отправки, дескрипторы по 16 байт: обычные
 //! (legacy), у igb — расширенные (эмуляция igb в QEMU обычных не знает);
-//! без прерываний: ядро опрашивает кольца, как у virtio-net. Без
-//! разгрузки: контрольные суммы считает стек. Кадр — в одном буфере 2 КиБ
+//! ядро опрашивает кольца, как у virtio-net, а прерывание (MSI) только будит
+//! спящее CPU 0 — у e1000e и igb; у e1000 его нет. Без разгрузки: контрольные суммы считает стек. Кадр — в одном буфере 2 КиБ
 //! (MTU 1500, длинные кадры карта не принимает).
 //!
 //! Регистры — по Intel 8254x/82574 Software Developer's Manual и 82576/I210
@@ -29,6 +29,8 @@ mod reg {
     pub const EERD: usize = 0x0014;
     pub const MDIC: usize = 0x0020;
     pub const ICR: usize = 0x00C0;
+    pub const ICS: usize = 0x00C8;
+    pub const IMS: usize = 0x00D0;
     pub const IMC: usize = 0x00D8;
     pub const RCTL: usize = 0x0100;
     pub const TCTL: usize = 0x0400;
@@ -49,6 +51,11 @@ mod reg {
     /// Регистр управления PHY (BMCR): автосогласование и его перезапуск.
     pub const PHY_BMCR: u32 = 0;
     pub const BMCR_RESTART_AUTONEG: u16 = (1 << 12) | (1 << 9) | (1 << 8) | (1 << 6);
+
+    /// Причины прерываний: кадр отправлен, мало дескрипторов приёма, кадр
+    /// принят.
+    pub const INT_TX: u32 = 1 << 0;
+    pub const INT_RX: u32 = (1 << 4) | (1 << 7);
 
     pub const RCTL_EN: u32 = 1 << 1;
     /// Принимать все групповые кадры: на них держится NDP (IPv6).
@@ -151,6 +158,8 @@ pub struct IntelNic {
     tx_clean: usize,
     /// Хвост отправки, ещё не сообщённый карте (звонок пачкой в `flush`).
     tx_pending: bool,
+    /// Прерывание карты доходит до CPU 0.
+    wakes: bool,
     /// Слот, снятый `rx_next`, ждёт `rx_finish`.
     rx_taken: Option<usize>,
 }
@@ -199,6 +208,7 @@ impl IntelNic {
             tx_tail: 0,
             tx_clean: 0,
             tx_pending: false,
+            wakes: false,
             rx_taken: None,
         };
         nic.reset()?;
@@ -208,7 +218,62 @@ impl IntelNic {
         nic.setup_rx();
         nic.setup_tx();
         nic.wait_link();
+        nic.wakes = nic.setup_interrupt(&root, df);
+        log!(
+            "net",
+            "receive: {}",
+            if nic.wakes { "polling, MSI wakes an idle CPU" } else { "polling, an idle CPU wakes on the timer tick" }
+        );
         Ok(nic)
+    }
+
+    /// Прерывание для сна CPU 0. `false` — MSI нет или пробное не пришло: с
+    /// неверным ответом кадр ждал бы конца сна. Прерывания процессора ещё
+    /// запрещены, поэтому пробное видно в APIC.
+    fn setup_interrupt(&self, root: &PciRoot<crate::pci::PortCam>, df: DeviceFunction) -> bool {
+        let vector = crate::apic::NET_VECTOR;
+        // У 8254x MSI нет или оно с ошибками (Linux его тоже не включает).
+        if self.family == Family::E1000 {
+            return false;
+        }
+        let Some(address) = crate::apic::msi_address_for(crate::apic::id()) else {
+            return false;
+        };
+        if !crate::pci::enable_msi(root, df, address, vector) {
+            return false;
+        }
+        self.arm(reg::INT_RX);
+        self.write(reg::ICS, reg::INT_RX);
+        let deadline = crate::time::uptime_us() + 10_000;
+        while !crate::apic::pending(vector) && crate::time::uptime_us() < deadline {
+            crate::time::spin_us(10);
+        }
+        self.write(reg::IMC, u32::MAX);
+        crate::apic::pending(vector)
+    }
+
+    /// Прежние причины снимаются чтением: их кадры уже видны в кольцах, а
+    /// пришедшие после него вызовут прерывание.
+    fn arm(&self, causes: u32) {
+        let _ = self.read(reg::ICR);
+        self.write(reg::IMS, causes);
+    }
+
+    pub fn wakes(&self) -> bool {
+        self.wakes
+    }
+
+    /// Прерывание о следующем принятом кадре, а с `tx` — и об отправленном.
+    pub fn arm_wakeup(&mut self, tx: bool) {
+        if self.wakes {
+            self.arm(if tx { reg::INT_RX | reg::INT_TX } else { reg::INT_RX });
+        }
+    }
+
+    pub fn disarm_wakeup(&mut self) {
+        if self.wakes {
+            self.write(reg::IMC, u32::MAX);
+        }
     }
 
     fn read(&self, offset: usize) -> u32 {
