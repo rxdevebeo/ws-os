@@ -146,6 +146,8 @@ enum State {
     Meta(u8),
     Data,
     Padding,
+    /// One of the two zero blocks of [`END`] has been read.
+    Ending,
     End,
 }
 
@@ -276,12 +278,20 @@ impl Reader {
     }
 
     fn header(&mut self, b: &[u8]) -> Result<Option<Event<'static>>, Error> {
-        if b.iter().all(|&x| x == 0) {
-            if self.path.is_some() || self.link.is_some() || self.size.is_some() {
-                return Err(Error("extended header without an entry"));
+        let zero = b.iter().all(|&x| x == 0);
+        if matches!(self.state, State::Ending) {
+            if !zero {
+                return Err(Error("one zero block instead of two"));
             }
             self.state = State::End;
             return Ok(Some(Event::End));
+        }
+        if zero {
+            if self.path.is_some() || self.link.is_some() || self.size.is_some() {
+                return Err(Error("extended header without an entry"));
+            }
+            self.state = State::Ending;
+            return Ok(None);
         }
         let sum: u64 = b
             .iter()

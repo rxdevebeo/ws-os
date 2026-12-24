@@ -70,9 +70,22 @@ fn round_trip_in_any_pieces() {
 #[test]
 fn truncated_archive_is_not_finished() {
     let data = write(&sample());
-    for cut in (0..data.len() - END.len()).step_by(97) {
+    let end = data.len() - END.len();
+    // One zero block, whole or not, is not an end: both are required.
+    let ends = [0, 1, END.len() / 2, END.len() / 2 + 1, END.len() - 1].map(|n| end + n);
+    for cut in (0..end).step_by(97).chain(ends) {
         assert_eq!(read(&data[..cut], 600).unwrap(), None, "{cut}");
     }
+    // What follows the end does not matter, as with GNU tar's 10 KiB records.
+    assert!(read(&[&data[..], b"rest"].concat(), 600).unwrap().is_some());
+}
+
+#[test]
+fn a_lone_zero_block_is_an_error() {
+    let data = write(&sample());
+    let (head, end) = data.split_at(data.len() - END.len());
+    let archive = [head, &end[..END.len() / 2], &data[..]].concat();
+    assert!(read(&archive, 512).is_err());
 }
 
 #[test]
