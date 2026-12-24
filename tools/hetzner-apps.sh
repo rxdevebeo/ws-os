@@ -45,7 +45,7 @@ pick() { # pick wsos|db|linux ПОЛЕ
 address() { pick "${1:-wsos}" "['public_net']['ipv4']['ip']"; }
 on() { # on КОМАНДА: сервер со службами
     ssh -F /dev/null -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/ssh/hosts" -o LogLevel=ERROR -o BatchMode=yes \
-        -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath="$HOME/.ssh/wsos-apps-%C" -o ControlPersist=60 -i "$SSH_KEY" "root@${db:=$(address db)}" "$@"
+        -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ControlMaster=auto -o ControlPath="$HOME/.ssh/wsos-apps-%C" -o ControlPersist=60 -i "$SSH_KEY" "root@${db:=$(address db)}" "$@"
 }
 action() { # action ПУТЬ JSON — запустить и дождаться
     local id status
