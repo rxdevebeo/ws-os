@@ -72,6 +72,8 @@ pub fn serve<H: Host>(mut runner: Runner<'_, Server>, host: H) -> Result<(), End
         host: RefCell::new(host),
         exit: Cell::new(None),
         failure: Cell::new(None),
+        signed: Cell::new(false),
+        logged_in: Cell::new(false),
     };
     let _guard = ActiveGuard;
     slot::install(&k);
@@ -148,9 +150,25 @@ struct Kernel<H: Host> {
     exit: Cell<Option<u32>>,
     /// Ошибка обмена с ядром изнутри подписи ключом хоста.
     failure: Cell<Option<Ended>>,
+    /// Ключ хоста уже подписал обмен этого соединения.
+    signed: Cell<bool>,
+    logged_in: Cell<bool>,
 }
 
 impl<H: Host> Kernel<H> {
+    /// Ключи шифра до входа согласуют один раз. Второй раз просит клиент, а
+    /// ядро сочло бы вторую подпись делом захваченного процесса: соединение
+    /// кончается здесь.
+    fn sign(&self, hash: &[u8; 32]) -> Result<Option<[u8; 64]>, Ended> {
+        if self.signed.replace(true) && !self.logged_in.get() {
+            return Err(Ended::Failed("second key exchange before login"));
+        }
+        Ok(match call(self, &Request::Sign(hash))? {
+            Some(Reply::Signature(s)) => Some(s),
+            _ => None,
+        })
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut H) -> R) -> R {
         let mut host = self.host.borrow_mut();
         f(&mut host)
@@ -226,9 +244,8 @@ mod slot {
         // SAFETY: `data` — адрес `Kernel<H>` на стеке `serve`.
         let k = unsafe { &*(data as *const Kernel<H>) };
         let hash: &[u8; 32] = hash.try_into().ok()?;
-        match super::call(k, &Request::Sign(hash)) {
-            Ok(Some(Reply::Signature(s))) => Some(s),
-            Ok(_) => None,
+        match k.sign(hash) {
+            Ok(signature) => signature,
             Err(e) => {
                 if k.failure.get().is_none() {
                     k.failure.set(Some(e));
@@ -510,7 +527,7 @@ fn step<H: Host>(
                 Some(key) => match a.ed25519_signature() {
                     Some((signature, stamp)) => {
                         let user = a.raw_username().map_err(|_| "user name")?.0;
-                        allowed(
+                        let ok = allowed(
                             k,
                             &Request::Login {
                                 key: &key,
@@ -518,7 +535,9 @@ fn step<H: Host>(
                                 stamp: stamp.as_ref(),
                                 user,
                             },
-                        )?
+                        )?;
+                        k.logged_in.set(ok);
+                        ok
                     }
                     None => allowed(k, &Request::Query(&key))?,
                 },
@@ -618,6 +637,45 @@ mod tests {
         assert_eq!(on.fd, DATA_FD as i32);
         assert_eq!(on.events, POLLIN | POLLOUT);
         assert_eq!(on.revents, 0);
+    }
+
+    /// Ядро, которое считает запросы и не отвечает.
+    struct Silent(usize);
+
+    impl Host for Silent {
+        fn read(&mut self, _: usize, _: &mut [u8]) -> isize {
+            0
+        }
+        fn write(&mut self, _: usize, buf: &[u8]) -> isize {
+            self.0 += 1;
+            buf.len() as isize
+        }
+        fn poll(&mut self, _: &mut [PollFd]) -> isize {
+            0
+        }
+        fn shutdown_write(&mut self, _: usize) {}
+    }
+
+    /// Второй обмен ключами до входа не доходит до ядра: оно приняло бы его за
+    /// дело захваченного процесса. После входа ключи меняют сколько нужно.
+    #[test]
+    fn the_host_key_signs_once_before_login() {
+        let k = Kernel {
+            host: RefCell::new(Silent(0)),
+            exit: Cell::new(None),
+            failure: Cell::new(None),
+            signed: Cell::new(false),
+            logged_in: Cell::new(false),
+        };
+        let second = Err(Ended::Failed("second key exchange before login"));
+        assert_ne!(k.sign(&[1; 32]), second);
+        let asked = k.host.borrow().0;
+        assert!(asked > 0);
+        assert_eq!(k.sign(&[2; 32]), second);
+        assert_eq!(k.host.borrow().0, asked);
+        k.logged_in.set(true);
+        assert_ne!(k.sign(&[3; 32]), second);
+        assert!(k.host.borrow().0 > asked);
     }
 
     #[test]
