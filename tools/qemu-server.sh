@@ -34,8 +34,9 @@ start_server() {
     rm -f "$log.reset"
     QMP_PORT=$((HOST_PORT + 4)) IMG=$img ${QEMU_WRAP:-} tools/qemu.sh -d cpu_reset -D "$log.reset" </dev/null >"$log" 2>&1 &
     qemu=$!
-    # stop_tpm (tools/swtpm.sh) — иначе swtpm упавшего теста работал бы дальше.
-    trap 'sleep 0.5; kill $qemu 2>/dev/null || true; ! declare -F stop_tpm >/dev/null || stop_tpm' EXIT
+    # Всё, что тест запустил в фоне (nbd-faults.py и другое), и stop_tpm
+    # (tools/swtpm.sh) — иначе после упавшего теста они держали бы порты.
+    trap 'sleep 0.5; kill $qemu $(jobs -p) 2>/dev/null || true; ! declare -F stop_tpm >/dev/null || stop_tpm' EXIT
 
     # Загрузчик UEFI: прошивка сменила карту памяти перед выходом из её служб,
     # и он повторяет выход (не вышло и второй раз — сброс, и ядра не будет).
