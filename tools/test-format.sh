@@ -128,6 +128,7 @@ out=$(cat "$work/fnoep.img.sig" "$work/fnoep.img" | console release set) && fail
 grep -q "below 2 recorded on the volume" <<<"$out" || fail "release set fnoep: $out"
 echo "ok   эпоха 2 после подтверждения: откат к выпуску без эпохи и release set такого — отказ"
 
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cat "$log".boot* "$log" >"$work/all.log"
 grep -aq "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"
 echo "ok   format: всё"

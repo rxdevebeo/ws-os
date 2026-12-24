@@ -8,6 +8,7 @@
 #     этой машине), собеседник отвечает — соединение живо.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 # Метрики стенд читает по HTTP: при PROFILE=release маршрута сам по себе нет.
 export WSOS_TEST_ROUTES=1
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -28,5 +29,5 @@ qemu=$!
 trap 'kill $qemu 2>/dev/null || true' EXIT
 status=0
 python3 -I tools/netlab.py keepalive hetzner "$LAB_PORT" "$QEMU_PORT" || { echo "     лог: $log"; status=1; }
-if grep -q "EXCEPTION\|panic" "$log"; then echo "FAIL keepalive: ошибка в логе ядра: $log"; status=1; fi
+if ! log_lacks "EXCEPTION\|panic"; then echo "FAIL keepalive: ошибка в логе ядра: $log"; status=1; fi
 exit $status

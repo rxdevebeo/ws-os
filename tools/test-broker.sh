@@ -390,5 +390,6 @@ echo "ok   суточная квота пережила обрыв питани�
 grep -aqF "$secret" "$work"/*.log && fail "ключ в логе"
 grep -aqF "$aws" "$work"/*.log && fail "ключ AWS в логе"
 grep -aq "token-[0-9]\|BEGIN PRIVATE" "$work"/*.log && fail "токен или ключ аккаунта в логе"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
 echo "ok   broker"

@@ -14,6 +14,7 @@
 #     PROXY, честные 10 адресов проходят, отказы — у потоков нарушителя.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 # Метрики стенд читает по HTTP: при PROFILE=release маршрута сам по себе нет.
 export WSOS_TEST_ROUTES=1
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -53,7 +54,7 @@ qemu=$!
 trap 'kill $qemu 2>/dev/null || true; rm -rf "$secrets"' EXIT
 status=0
 python3 -I tools/netlab.py fair hetzner "$LAB_PORT" "$QEMU_PORT" || { echo "     лог: $log"; status=1; }
-if grep -q "EXCEPTION\|panic" "$log"; then echo "FAIL fair: ошибка в логе ядра: $log"; status=1; fi
+if ! log_lacks "EXCEPTION\|panic"; then echo "FAIL fair: ошибка в логе ядра: $log"; status=1; fi
 # Для сведения; прогон короче 10 с — строки счётчиков ещё нет.
 { grep -a "metrics:" "$log" | tail -1 | grep -o "gw_[a-z_]*=[0-9]*\|conn_evicted=[0-9]*" | paste -sd' ' | sed 's/^/     /'; } || true
 exit $status

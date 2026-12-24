@@ -112,5 +112,6 @@ for f in "$log.boot1" "$log"; do
     python3 -I tools/audit-verify.py "$audit_key" "$f" >/dev/null || fail "цепочка журнала $f"
 done
 grep -aq "audit: [0-9]* [0-9]* [0-9]* env set app LOG_LEVEL=debug" "$log.boot1" || fail "нет записи env в журнале"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" "$log" "$log.boot1" && fail "ошибка в логе ядра"
 echo "ok   env: изменения — в защищённом журнале, цепочка цела"

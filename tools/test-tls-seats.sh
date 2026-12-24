@@ -19,6 +19,7 @@
 # по два подряд с LAB_PORT.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip tls-seats: нет $BUN"; exit 0; }
 tls_bin=$(tools/tls-rs.sh) || { echo "skip tls-seats: терминатор не собрался (зависимости не в кэше cargo?)"; exit 0; }
@@ -58,7 +59,7 @@ run() {
     grep -a -o "tls stats: .*" "$log" | tail -1 | tr -d '\r' | sed 's/^/     /' || true
     grep -a -o "TLS terminator: .*\|programs with a port share.*" "$log" | tr -d '\r' | sed 's/^/     /' || true
     if [[ $case == low ]] && grep -aq "programs with a port share" "$log"; then echo "FAIL tls-seats: куча программы урезана"; status=1; fi
-    if grep -q "EXCEPTION\|panic" "$log"; then echo "FAIL tls-seats: ошибка в логе ядра: $log"; status=1; fi
+    if ! log_lacks "EXCEPTION\|panic"; then echo "FAIL tls-seats: ошибка в логе ядра: $log"; status=1; fi
     kill $qemu 2>/dev/null || true
     wait $qemu 2>/dev/null || true
     rm -f "$img"

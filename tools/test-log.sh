@@ -18,6 +18,7 @@ case "$test_case" in
     *) echo "usage: $0 [all|core|flood|power|wrap]" >&2; exit 2 ;;
 esac
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-log.XXXXXX)
 keys=$(mktemp -d)
@@ -129,7 +130,8 @@ assert not any(r["subsystem"] == "x" or "\n" in r["msg"] for r in records)
 logfmt = open(f"{work}/logfmt", encoding="utf-8", newline="\n").read().splitlines()
 assert all(re.match(r"time=\S+Z level=(info|warning|error) subsystem=\S+ msg=", l) for l in logfmt)
 PY
-grep -aqE '^\[ *[0-9]+\] user: app\[[0-9]+\]: first boot on stderr' "$log" || fail "строка COM1"
+log_has '^\[ *[0-9]*\] user: app\[[0-9]*\]: first boot on stderr' || fail "строка COM1"
+log_lacks 'нет такой строки' # лог затих
 grep -aq $'\e\[2J' <(sed 1,20d "$log") && fail "управляющий символ в COM1"
 console log bad >/dev/null && fail "log bad принят"
 echo "ok   текст с UTC, NDJSON и logfmt; вывод программы — в своём поле"

@@ -4,6 +4,7 @@
 # не позже срока заголовков, честные клиенты обслужены во время атаки.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 # Метрики стенд читает по HTTP: при PROFILE=release маршрута сам по себе нет.
 export WSOS_TEST_ROUTES=1
 LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19090} + 60))}
@@ -20,5 +21,5 @@ qemu=$!
 trap 'kill $qemu 2>/dev/null || true' EXIT
 status=0
 python3 -I tools/netlab.py slowloris hetzner "$LAB_PORT" "$QEMU_PORT" || { echo "     лог: $log"; status=1; }
-if grep -q "EXCEPTION\|panic" "$log"; then echo "FAIL slowloris: ошибка в логе ядра: $log"; status=1; fi
+if ! log_lacks "EXCEPTION\|panic"; then echo "FAIL slowloris: ошибка в логе ядра: $log"; status=1; fi
 exit $status

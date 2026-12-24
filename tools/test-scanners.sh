@@ -5,6 +5,7 @@
 # в tools/test-domains.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip scanners: нет $BUN"; exit 0; }
 LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19080} + 60))}
@@ -23,5 +24,5 @@ qemu=$!
 trap 'kill $qemu 2>/dev/null || true' EXIT
 status=0
 python3 -I tools/netlab.py scanners hetzner "$LAB_PORT" "$QEMU_PORT" || { echo "     лог: $log"; status=1; }
-if grep -q "EXCEPTION\|panic" "$log"; then echo "FAIL scanners: ошибка в логе ядра: $log"; status=1; fi
+if ! log_lacks "EXCEPTION\|panic"; then echo "FAIL scanners: ошибка в логе ядра: $log"; status=1; fi
 exit $status

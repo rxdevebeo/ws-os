@@ -142,5 +142,5 @@ if [[ ${OUT_TX_GROW_OFF:-0} != 1 ]]; then
     ((${took:-0} >= 4 << 20)) || fail "первый вызов взял ${took:-ничего} из 8 МиБ"
     echo "ok   out-send: первый вызов взял $took из 8388608"
 fi
-! grep -aq "EXCEPTION\|panic" "$log" || fail "ошибка в логе ядра"
-! grep -aq "out-send\[[0-9]*\]: exited" "$log" || fail "программа упала"
+log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
+log_lacks "out-send\[[0-9]*\]: exited" || fail "программа упала"

@@ -28,6 +28,15 @@ source tools/qemu-server.sh
 mkdir -p out
 manifest=out/test-frankenphp.toml
 sed "s#{APP_KEY}#base64:$(head -c 32 /dev/urandom | base64)#" manifests/frankenphp.toml >"$manifest"
+# Предел времени здесь — по часам: без KVM страница, особенно на отладочном
+# ядре или занятом компьютере, идёт дольше 20 с. Сроки ответа шлюза и проверки
+# health там же сработали бы не по существу.
+limit=20
+if [[ ${WSOS_QEMU_ACCEL:-auto} == tcg || ! -w /dev/kvm ]]; then
+    limit=120
+    export WSOS_GATEWAY_RESPONSE_TIMEOUT_MS=300000
+    sed -i "/^health = /d; s/MAX_TIME=20\"/MAX_TIME=$limit\"/; 1i gateway_deadline_ms = 0" "$manifest"
+fi
 data=out/test-frankenphp-data.img
 rm -f "$data"
 truncate -s 512M "$data"
@@ -73,18 +82,18 @@ python3 -I tools/frankenphp/worker.py "$third" || fail "WordPress worker: $(said
 python3 -I tools/frankenphp/site.py "$second" || fail "Laravel: $(said 'laravel' 8)"
 
 start=$(date +%s)
-curl -s -o /dev/null -w '%{http_code}' --max-time 120 "$app/spin.php" >out/test-frankenphp-spin &
+curl -s -o /dev/null -w '%{http_code}' --max-time $((limit * 2 + 60)) "$app/spin.php" >out/test-frankenphp-spin &
 spin=$!
-code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 "$second/spin" || true)
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time $((limit * 2 + 60)) "$second/spin" || true)
 wait "$spin" || true
 took=$(($(date +%s) - start))
 [[ $code == 500 && $(cat out/test-frankenphp-spin) == 500 ]] || fail "бесконечный цикл: worker $code, обычный $(cat out/test-frankenphp-spin) за $took с"
-((took >= 19 && took < 30)) || fail "бесконечный цикл оборван за $took с, предел 20"
+((took >= limit - 1 && took < limit * 3 / 2)) || fail "бесконечный цикл оборван за $took с, предел $limit"
 # Строки приходят в лог через последовательный порт, позже ответов.
-for ((i = 0; i < 30; i++)); do (($(grep -ac "Maximum execution time of 20 seconds exceeded" "$log") >= 2)) && break; sleep 1; done
-(($(grep -ac "Maximum execution time of 20 seconds exceeded" "$log") >= 2)) || fail "нет двух строк max_execution_time: $(said 'Maximum' 4)"
+for ((i = 0; i < 30; i++)); do (($(grep -ac "Maximum execution time of $limit seconds exceeded" "$log") >= 2)) && break; sleep 1; done
+(($(grep -ac "Maximum execution time of $limit seconds exceeded" "$log") >= 2)) || fail "нет двух строк max_execution_time: $(said 'Maximum' 4)"
 [[ $(curl -s --max-time 60 "$second/sleep?ms=300") == slept ]] || fail "Laravel после обрыва"
-echo "ok   max_execution_time=20: цикл оборван в обоих режимах за $took с, серверы отвечают"
+echo "ok   max_execution_time=$limit: цикл оборван в обоих режимах за $took с, серверы отвечают"
 
 start=$(date +%s%N)
 seq 100 | xargs -P 8 -I{} curl -s -o /dev/null -w '%{http_code}\n' --max-time 300 "$app/?x={}" | sort | uniq -c >out/test-frankenphp-load

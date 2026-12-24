@@ -169,5 +169,6 @@ echo "ok   v3 (слот B): три аварийные — откат на v2 (с
 
 grep -aq "audit: [0-9]* [0-9]* [0-9]* boot recovery mode: 3 crashed boots in the last hour" "$log.boot$((n - 1))" || fail "нет записи режима восстановления в журнале"
 grep -aq "audit: [0-9]* [0-9]* [0-9]* release rollback: " "$log.boot$((n - 1))" || fail "нет записи отката в журнале"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -q "EXCEPTION\|panicked" "$log" "$log".boot* && fail "ошибка в логе ядра"
 echo "ok   crashes: режим восстановления и откат — в защищённом журнале"

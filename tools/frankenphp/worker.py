@@ -36,7 +36,7 @@ def get(path, web=plain, data=None, headers={}):
     # 307 на тот же адрес — поток загружается заново после смены настроек.
     for _ in range(10):
         try:
-            r = web.open(urllib.request.Request(base + path, data, headers), timeout=90)
+            r = web.open(urllib.request.Request(base + path, data, headers), timeout=180)
         except urllib.error.HTTPError as e:
             r = e
         body = r.read().decode(errors="replace")
@@ -76,7 +76,7 @@ def search(i):
 with concurrent.futures.ThreadPoolExecutor(6) as pool:
     need(all(pool.map(search, range(30))), "страница поиска с чужим запросом")
 
-admin.open(base + "/wp-login.php", timeout=90).read()
+admin.open(base + "/wp-login.php", timeout=180).read()
 login = f"log=admin&pwd={PASSWORD}&wp-submit=Log+In&testcookie=1&redirect_to={base}/".encode()
 r, body = get("/wp-login.php", admin, login)
 need("wp-admin-bar" in body and r.headers["X-Probe-Mode"] == "classic", "вход: нет панели администратора")

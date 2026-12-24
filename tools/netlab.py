@@ -973,21 +973,23 @@ def guard(lab):
     c = lab.conn(lab.client(160))
     codes = []
     retry_after = None
-    if c.connect():
-        for _ in range(60):
-            r = c.request("/healthz")
-            if not r:
-                break
-            codes.append(r[0])
-            if r[0] == 429:
-                retry_after = r[1].get("retry-after")
+    connected, started = c.connect(), time.monotonic()
+    # Пока идёт серия, запас пополняется: на медленной машине серия длиннее.
+    while connected and codes.count(429) < 10 and len(codes) < 400:
+        r = c.request("/healthz")
+        if not r:
+            break
+        codes.append(r[0])
+        if r[0] == 429:
+            retry_after = r[1].get("retry-after")
+    took = time.monotonic() - started
     c.close()
     ok_count, limited = codes.count(200), codes.count(429)
-    # Пропущено не меньше всплеска (40) и не больше всплеска плюс пополнение за
-    # время серии: в QEMU без KVM 60 запросов идут около секунды.
-    check(len(codes) == 60 and 40 <= ok_count <= 50 and limited >= 10 and retry_after == "1",
-          f"лимит запросов: из 60 подряд {ok_count} × 200, {limited} × 429, Retry-After {retry_after}",
-          f"лимит запросов: ответов {len(codes)}, 200 × {ok_count}, 429 × {limited},"
+    # Пропущено не меньше всплеска (40) и не больше всплеска плюс пополнение,
+    # 20 в секунду, за время серии.
+    check(40 <= ok_count <= 41 + 20 * took and limited == 10 and retry_after == "1",
+          f"лимит запросов: за {took:.1f} с {ok_count} × 200, {limited} × 429, Retry-After {retry_after}",
+          f"лимит запросов: за {took:.1f} с ответов {len(codes)}, 200 × {ok_count}, 429 × {limited},"
           f" Retry-After {retry_after}")
     lab.pump(2.0)
     c = lab.conn(lab.client(160))

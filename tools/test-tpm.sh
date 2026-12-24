@@ -75,5 +75,6 @@ stop_tpm
 
 boot none uefi "$work/uefi.img"
 log_lacks "tpm: " || fail "без TPM: $(grep -a 'tpm: ' "$log")"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
 echo "ok   tpm"

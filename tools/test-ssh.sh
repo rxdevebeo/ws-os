@@ -104,7 +104,7 @@ waited=$(( $(date +%s) - start ))
 sleep 2
 [[ $(metric ssh_active) == 0 ]] || fail "ssh_active=$(metric ssh_active) после сеансов"
 logins=$(metric ssh_logins)
-if grep -q "EXCEPTION\|panic" "$log"; then fail "ошибка в логе ядра"; fi
+if ! log_lacks "EXCEPTION\|panic"; then fail "ошибка в логе ядра"; fi
 echo "ok   ssh: ключ хоста, вход по ключу ($logins входов), отказ чужому ключу и паролю ($failures отказов)," \
     "команды, консоль с PTY, смена ключей ($rekeys), log -f, тайм-аут входа через $waited с"
 

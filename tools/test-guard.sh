@@ -9,6 +9,7 @@
 #   tools/test-guard.sh [lan|hetzner]   по умолчанию оба
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 # Метрики стенд читает по HTTP: при PROFILE=release маршрута сам по себе нет.
 export WSOS_TEST_ROUTES=1
 LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19040} + 60))}
@@ -39,7 +40,7 @@ for mode in ${1:-lan hetzner}; do
     else
         echo "FAIL guard ($mode): в логе нет «$expect»: $log"; status=1
     fi
-    if grep -q "EXCEPTION\|panic" "$log"; then echo "FAIL guard ($mode): ошибка в логе ядра: $log"; status=1; fi
+    if ! log_lacks "EXCEPTION\|panic"; then echo "FAIL guard ($mode): ошибка в логе ядра: $log"; status=1; fi
     kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true
     qemu=
 done

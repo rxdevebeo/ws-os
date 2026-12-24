@@ -468,6 +468,7 @@ echo "ok   подмена упала, данные не вернулись: v12 
 
 fi
 
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cat "$log".boot* "$log" >"$work/all.log"
 grep -q "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"
 echo "ok   migrate"

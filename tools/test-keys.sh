@@ -154,6 +154,7 @@ for log_file in "$log.boot1" "$log.boot2" "$log"; do
 done
 grep -aq "audit: [0-9]* [0-9]* [0-9]* keys key add $fp_second second@laptop" "$log.boot1" || fail "нет записи key add в журнале"
 grep -aq "audit: [0-9]* [0-9]* [0-9]* keys key del $fp_client (image)" "$log.boot1" || fail "нет записи key del в журнале"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -q "EXCEPTION\|panicked" "$log" "$log.boot1" "$log.boot2" && fail "ошибка в логе ядра"
 echo "ok   keys: изменения и входы — в защищённом журнале, цепочка цела"
 

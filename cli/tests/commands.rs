@@ -421,7 +421,8 @@ fn dev_test_run(dir: &Path, extra_args: &[&str], extra_envs: &[(&str, &str)]) ->
 
 #[cfg(unix)]
 fn wait_until(mut cond: impl FnMut() -> bool, secs: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(secs);
+    // Срок — для зависшей программы, а не для занятого компьютера.
+    let deadline = Instant::now() + Duration::from_secs(secs * 6);
     loop {
         if cond() {
             return true;

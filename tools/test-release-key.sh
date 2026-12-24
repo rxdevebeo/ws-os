@@ -242,6 +242,7 @@ store v2 release && fail "после перезагрузки выпуск от�
 grep -q "signed by a revoked key" <<<"$out" || fail "после перезагрузки: $out"
 echo "ok   отзыв пережил перезагрузку; откат в слот отозванного ключа — слот отброшен, работает выпуск запасного"
 
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cat "$log".boot* "$log" >"$work/all.log"
 grep -aq "audit: [0-9]* [0-9]* [0-9]* release working release key $work_fp revoked" "$work/all.log" || fail "отзыва нет в журнале"
 grep -q "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"

@@ -149,6 +149,7 @@ out=$(console release) || fail "release"
 grep -q "trial" <<<"$out" && fail "откаченный выпуск остался на пробе: $out"
 echo "ok   нездоровая проба (падает после старта): назад к прежнему поколению без перезагрузки"
 
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cat "$log".boot* "$log" >"$work/all.log"
 grep -aq "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"
 echo "ok   revert"

@@ -271,6 +271,7 @@ WSOS_EXPECT_ERROR=$why boot
 wait_log "release: ERROR: .*\($why\)" 5 || fail "выпуск production загружен: $(grep -a release "$log")"
 echo "ok   выпуск для другого сервера, уже лежащий на диске, не загружается"
 
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cat "$log".boot* "$log" >"$work/all.log"
 for e in "release rollback: " "keys key add role=deploy"; do
     grep -aq "audit: [0-9]* [0-9]* [0-9]* $e" "$work/all.log" || fail "нет записи журнала: $e"

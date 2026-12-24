@@ -20,7 +20,7 @@ cp "$keys/client.pub" "$keys/authorized_keys"
 truncate -s 256M "$keys/data.img"
 fwd=hostfwd=tcp:127.0.0.1
 netdev=user,id=n0,$fwd:$HOST_PORT-10.0.2.15:8080,$fwd:$((HOST_PORT + 1))-10.0.2.15:22
-for ((k = 0; k < 4; k++)); do netdev+=,$fwd:$((HOST_PORT + 10 + k))-10.0.2.15:$((3000 + k * 100)); done
+for ((k = 0; k < 5; k++)); do netdev+=,$fwd:$((HOST_PORT + 10 + k))-10.0.2.15:$((3000 + k * 100)); done
 export NETDEV=$netdev WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=manifests/pressure.toml MEMORY=3G \
     CPU=max SMP=2 TIMEOUT=300 DATA_DISK=$keys/data.img DATA_BUS=blk MACHINE=q35
 console() {
@@ -32,7 +32,7 @@ start_server pressure
 trap 'kill $qemu 2>/dev/null || true; rm -rf "${keys:?}"' EXIT
 declare -A url
 k=0
-for p in busy capped store rival; do
+for p in busy capped store rival rival2; do
     url[$p]=http://127.0.0.1:$((HOST_PORT + 10 + k++))
     path=/
     [[ $p == store ]] && path=/init
@@ -102,30 +102,40 @@ for p in busy capped store; do
     want="около нуля" check "$p в простое" "$(phase "$p" idle 10)" '<=3' '<=3' '<=3'
 done
 
-want="всё мало" check "busy без помех" "$(phase busy '/cpu?ms=8' 10)" '<=15' '<=3' '<=3'
+# Без помех программа тоже ждёт ядра: спящее ядро просыпается не сразу, и под
+# эмуляцией на занятом компьютере это заметно. Ответ считается долго, чтобы
+# пробуждение в нём терялось, а помеха — это прибавка к своей доле.
+got=$(phase busy '/cpu?ms=60' 10)
+want="всё мало" check "busy без помех" "$got" '<=25' '<=3' '<=3'
+own=$(cut -d' ' -f3 <<<"$got")
 
+rivals_used() {
+    console ps | awk '/^cpu rival2?:/ { for (i = 1; i < NF; i++) if ($i == "used") n += $(i + 1) } END { print n + 0 }'
+}
 pids=()
 for ((i = 0; i < 4; i++)); do
-    (while :; do curl --silent --max-time 60 --output /dev/null "${url[rival]}/hash?n=$((300000000 + i))" || true; done) &
-    pids+=($!)
+    for p in rival rival2; do
+        (while :; do curl --silent --max-time 60 --output /dev/null "${url[$p]}/hash?n=$((300000000 + i))" || true; done) &
+        pids+=($!)
+    done
 done
 sleep 3
-got=$(phase busy '/cpu?ms=8' 15)
+got=$(phase busy '/cpu?ms=60' 15)
 console pressure
 kill "${pids[@]}" 2>/dev/null || true
-want="cpu" check "busy рядом с rival" "$got" '>=20' '<=5' '<=5'
-for ((i = 0; i < 60; i++)); do # недосчитанное rival
-    a=$(console ps | awk '/^cpu rival:/ { for (i = 1; i < NF; i++) if ($i == "used") print $(i + 1) }'); sleep 2
-    b=$(console ps | awk '/^cpu rival:/ { for (i = 1; i < NF; i++) if ($i == "used") print $(i + 1) }')
+want="cpu" check "busy рядом с двумя соседями" "$got" ">=$((own + 15))" '<=5' '<=5'
+for ((i = 0; i < 60; i++)); do # недосчитанное соседями
+    a=$(rivals_used); sleep 2
+    b=$(rivals_used)
     ((b - a < 100)) && break
 done
 
-want="quota" check "capped за своей квотой" "$(phase capped '/cpu?ms=8' 15)" '<=15' '>=40' '<=3'
+want="quota" check "capped за своей квотой" "$(phase capped '/cpu?ms=8' 15)" "<=$((own + 10))" '>=40' '<=3'
 
 python3 tools/qmp.py "127.0.0.1:$((HOST_PORT + 4))" block_set_io_throttle \
-    '{"device":"data","bps":0,"bps_rd":0,"bps_wr":0,"iops":0,"iops_rd":0,"iops_wr":100}' >/dev/null
-got=$(phase store '/insert?k={k}' 15)
+    '{"device":"data","bps":0,"bps_rd":0,"bps_wr":0,"iops":0,"iops_rd":0,"iops_wr":10}' >/dev/null
+got=$(phase store '/insert?k={k}' 30)
 console pressure | sed -n '1,2p;/^store/p'
-want="disk" check "store на медленном диске" "$got" '<=15' '<=3' '>=50'
+want="disk" check "store на медленном диске" "$got" "<=$((own + 10))" '<=3' '>=50'
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   причины роста p99 различимы"

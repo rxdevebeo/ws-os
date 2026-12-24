@@ -213,5 +213,6 @@ agent=$(ssh-keygen -lf "$keys/agent.pub" | awk '{print $2}')
 client=$(ssh-keygen -lf "$keys/client.pub" | awk '{print $2}')
 grep -aq "proposal.* 1 $agent proposes: restart app" "$log.1" && grep -aq "proposal.* 1 $client approves: restart app" "$log.1" ||
     fail "журнал без предложения: $(grep -a proposal "$log.1" | head -5)"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" "$log.1" "$log" && fail "ошибка в логе ядра"
 echo "ok   перезагрузка снимает предложения, оба ключа — в журнале"

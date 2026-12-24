@@ -98,7 +98,7 @@ boot() { # boot [готовый образ]
     local start=$SECONDS
     start_server ruby "$@"
     wait_log "job prepare: exited with code" 60 || fail "db:prepare не завершилось: $(said 'prepare\[' 8)"
-    grep -aq "job prepare: exited with code 0" "$log" || fail "db:prepare: $(said 'prepare\[' 12)"
+    log_has "job prepare: exited with code 0" || fail "db:prepare: $(said 'prepare\[' 12)"
     wait_log "web\[[0-9]*\]: listening: sealed" 60 || fail "web не слушает: $(said 'web\[' 12)"
     curl -sf -o /dev/null --max-time $((20 * slow)) "$app/up" || fail "/up: $(said 'web\[' 12)"
     took=$((SECONDS - start))
@@ -118,7 +118,7 @@ echo "ok   check.rb: $checks проверок, YJIT работает"
 id=$(site new "Привет")
 echo "ok   Rails: CSRF, вложение 1 МиБ, JSON, очередь в потоках Puma, живая страница по WebSocket"
 echo "ok   Rails: $(site load 30)"
-grep -a "compile-cache" "$log" | grep -aq "refused" && fail "Bootsnap пишет в файлы выпуска: $(said compile-cache 1)"
+log_lacks "compile-cache.*refused" || fail "Bootsnap пишет в файлы выпуска: $(said compile-cache 1)"
 clean_log
 echo "ok   Puma под печатью, вызовов вне профиля нет, тихих ENOSYS $(metric user_syscall_quiet); память программ $(($(metric user_pages) / 256)) МиБ, до первого ответа $took с"
 
@@ -144,7 +144,7 @@ busy=$(grep -ac "Error.*SQLite3::BusyException" "$log" || true)
 ((busy == 0 || slow > 1)) || fail "во время выкладки $busy раз «database is locked»: $(said 'SQLite3::BusyException' 4)"
 ((busy == 0)) || echo "note во время выкладки $busy раз «database is locked» (без KVM)"
 boot out/test-ruby.img
-grep -aq "trial boot 1 of 2" "$log" || fail "новый выпуск не загружен: $(said 'release:' 4)"
+log_has "trial boot 1 of 2" || fail "новый выпуск не загружен: $(said 'release:' 4)"
 grep -q "release 2: added by release 2" <<<"$(curl -s --max-time $((20 * slow)) "$app/")" || fail "страница нового выпуска: $(said 'web\[' 8)"
 site show "$id" "Привет"
 second=$(site new "Второй выпуск")

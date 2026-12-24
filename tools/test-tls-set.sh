@@ -146,5 +146,6 @@ grep -q "^lock order inversions: 0$" <<<"$locks" || fail "инверсии по�
 awk 'NR > 1 && !/^lock order/ && $(NF-3) != 0 { bad = 1 } END { exit bad }' <<<"$locks" || fail "ожидание занятого лока на одном ядре: $locks"
 console locks order </dev/null >"$certs/locks-order.txt" || true
 echo "ok   блокировки: инверсий порядка нет, ожиданий нет; дольше всех держится $(sed -n 2p <<<"$locks" | awk '{ n = $1; for (i = 2; i <= NF - 5; i++) n = n " " $i; print n " (наибольшее удержание " $NF " мкс)" }')"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -q "EXCEPTION\|panicked" "$log" "$log.boot1" "$log.boot2" && fail "ошибка в логе ядра"
 echo "ok   tls: смены — в защищённом журнале, цепочка цела"

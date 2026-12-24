@@ -310,6 +310,7 @@ out=$(console release </dev/null)
 grep -q "slot A: empty" <<<"$out" && grep -q "running: image bundle" <<<"$out" || fail "release после порчи: $out"
 echo "ok   испорченный слот: подпись не сошлась при загрузке, слот отброшен, работает образ"
 
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cat "$log".boot* "$log" >"$work/all.log"
 for e in "release stored $id sha256 [0-9a-f]* in slot A" "release confirmed $id sha256 [0-9a-f]* in slot A" "boot reboot from the console"; do
     grep -aq "audit: [0-9]* [0-9]* [0-9]* $e" "$work/all.log" || fail "нет записи журнала: $e"

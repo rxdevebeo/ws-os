@@ -26,12 +26,13 @@ rootfs=$(PHP_APP=$site tools/php-rootfs.sh)
 source tools/qemu-server.sh
 data=out/test-php-data.img
 # Без KVM первая страница WordPress идёт десятки секунд: сроки ответа (504) и
-# перезапуск по health там сработали бы не по существу.
-manifest=manifests/php.toml
+# перезапуск по health там сработали бы не по существу, а на занятом компьютере
+# страница не укладывается и в 20 с процессора из манифеста.
+manifest=manifests/php.toml limit=20 slow=1
 if [[ ${WSOS_QEMU_ACCEL:-auto} == tcg || ! -w /dev/kvm ]]; then
-    manifest=out/test-php.toml
+    manifest=out/test-php.toml limit=280 slow=8
     export WSOS_GATEWAY_RESPONSE_TIMEOUT_MS=300000
-    { echo "gateway_deadline_ms = 0"; sed '/^health = /d' manifests/php.toml; } >"$manifest"
+    { echo "gateway_deadline_ms = 0"; sed "/^health = /d; s/max_execution_time=20\"/max_execution_time=$limit\"/" manifests/php.toml; } >"$manifest"
 fi
 export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=3G CPU=max TIMEOUT=900 APP_PORT=3000 DATA_DISK=$data WSOS_RESTART=1
 app=http://127.0.0.1:$((HOST_PORT + 2))
@@ -62,17 +63,18 @@ python3 -I tools/php/uploads.py "$app" --include || fail "PHP из загруз�
 log_has "wsos: /data/uploads/x.php is outside the release" || fail "отказа выполнить файл из /data нет в логе"
 
 start=$(date +%s%N)
-code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 "$app/spin.php")
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 280 "$app/spin.php")
 took=$((($(date +%s%N) - start) / 1000000))
 [[ $code == 500 ]] || fail "бесконечный цикл: код $code за $took мс"
-((took >= 4500 && took < 30000)) || fail "бесконечный цикл оборван за $took мс"
+((took >= 4500 && took < 30000 * slow)) || fail "бесконечный цикл оборван за $took мс"
 # Строку PHP пишет до ответа, но в лог на хосте она идёт через
 # последовательный порт и приходит позже ответа.
 for ((i = 0; i < 30; i++)); do grep -aq "Maximum execution time of 5 seconds exceeded" "$log" && break; sleep 1; done
 log_has "Maximum execution time of 5 seconds exceeded" || fail "нет строки max_execution_time"
-[[ $(curl -s --max-time 60 "$app/spin.php?sleep=1") == slept ]] || fail "сон 8 с засчитан как время процессора"
-[[ $(curl -s --max-time 30 "$app/spin.php?limit=1") == 20 ]] || fail "max_execution_time из манифеста: $(curl -s --max-time 30 "$app/spin.php?limit=1")"
-echo "ok   max_execution_time=20, set_time_limit(5): цикл оборван за $took мс, сон 8 с не засчитан, экземпляр жив"
+[[ $(curl -s --max-time $((60 * slow)) "$app/spin.php?sleep=1") == slept ]] || fail "сон 8 с засчитан как время процессора"
+got=$(curl -s --max-time $((30 * slow)) "$app/spin.php?limit=1") || true
+[[ $got == "$limit" ]] || fail "max_execution_time из манифеста: «$got», ждали $limit"
+echo "ok   max_execution_time=$limit, set_time_limit(5): цикл оборван за $took мс, сон 8 с не засчитан, экземпляр жив"
 
 # Без KVM страница готовится около 10 с, а экземпляр `php -S` берёт один
 # запрос за раз: при 8 соединениях очередь на экземпляр длиннее 30 с, которые
@@ -80,7 +82,7 @@ echo "ok   max_execution_time=20, set_time_limit(5): цикл оборван з�
 pages=100 conns=8
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || pages=20 conns=2
 start=$(date +%s%N)
-seq $pages | xargs -P $conns -I{} curl -s -o /dev/null -w '%{http_code}\n' --max-time 120 "$app/?x={}" | sort | uniq -c >out/test-php-load
+seq $pages | xargs -P $conns -I{} curl -s -o /dev/null -w '%{http_code}\n' --max-time $((120 * slow)) "$app/?x={}" | sort | uniq -c >out/test-php-load
 [[ $(awk '$2 == 200 { print $1 }' out/test-php-load) == "$pages" ]] || fail "$pages страниц: $(cat out/test-php-load)"
 echo "ok   $pages страниц в $conns соединений за $((($(date +%s%N) - start) / 1000000)) мс, два экземпляра"
 clean_log

@@ -131,7 +131,7 @@ code=$(sed -n 's/.*ssh HOST approve [0-9]* \([0-9a-f]*\)$/\1/p' <<<"$out")
 [[ -n $n && -n $code ]] || fail "propose: $out"
 out=$(hw touch approve "$n" "$code") && fail "подтверждение без PIN: $out"
 out=$(hw pin approve "$n" "$code") || fail "approve: $out"
-grep -a "audit: " "$log" | grep -aF "$fp" | grep -aq "proposal" || fail "в журнале нет подтверждения ключом устройства"
+log_has "audit: .*proposal.*$fp" || fail "в журнале нет подтверждения ключом устройства"
 echo "ok   предложение подтверждено ключом устройства"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   hardware-keys"

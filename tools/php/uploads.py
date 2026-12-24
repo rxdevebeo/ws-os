@@ -16,7 +16,7 @@ PATHS = ("/x.php", "/X.PHP", "/x.phtml", "/x.php/", "/x.php/y", "/evil/index.php
 
 def get(path):
     try:
-        with urllib.request.urlopen(base + path, timeout=60) as r:
+        with urllib.request.urlopen(base + path, timeout=180) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()

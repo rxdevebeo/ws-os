@@ -51,7 +51,7 @@ up "$shop"
 up "$hog"
 echo "ok   MariaDB на WS-OS отвечает обеим программам (/${STORE:-data})"
 if [[ ${STORE:-data} == db ]]; then
-    grep -aq "db: .*mounted on /db" "$log" && (($(metric db_commits) > 0)) || fail "база не в /db"
+    log_has "db: .*mounted on /db" && (($(metric db_commits) > 0)) || fail "база не в /db"
 fi
 
 out=$(get "$hog/root")

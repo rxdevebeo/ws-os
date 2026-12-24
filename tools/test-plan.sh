@@ -200,5 +200,6 @@ answers
 refused not-found client plan
 python3 -I tools/audit-verify.py "@$secrets/audit/key" "$log.1" >/dev/null || fail "журнал"
 grep -aq "proposal.* step 2: reboot" "$log.1" && grep -aq "proposal.* plan done" "$log.2" || fail "журнал без плана"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" "$log.1" "$log.2" "$log" && fail "ошибка в логе ядра"
 echo "ok   перезагрузка в конце плана: проверки после неё, итог в отчёте и журнале"

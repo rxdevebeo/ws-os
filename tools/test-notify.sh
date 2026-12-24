@@ -167,7 +167,8 @@ wait_for 120 shipped "$(python3 -I -c 'import json,sys; print(json.loads(sys.arg
     fail "после возврата приёмника лог не дошёл"
 (($(value notify_lost_bytes) == 0)) || fail "потеря при коротком простое"
 touch "$mock/down"
-for ((i = 0; i < 8; i++)); do # быстрее ядро подавит строки программы
+# Больше, чем помнит ядро (512 КиБ, RING_SIZE), по 36 КБ за раз.
+for ((i = 0; i < 18; i++)); do # быстрее ядро подавит строки программы
     app "/spam?from=$i&n=12" >/dev/null
     sleep 4.2
 done
@@ -199,5 +200,6 @@ console boot clear >/dev/null
 wait_for 60 up || fail "после boot clear программа не запущена"
 grep -a 'out: exited with code' "$work"/*.log && fail "шлюз падал"
 (($(grep -ac 'wsos-out: channels: ' "$log") == 1)) || fail "шлюз запущен дважды"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
 true

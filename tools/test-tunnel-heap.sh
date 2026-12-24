@@ -99,5 +99,5 @@ while b"hello" not in rest:
     rest += part
 print("ok   tunnel-heap: клиенты ушли — новый туннель открылся")
 PY
-grep -q "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
+log_lacks "EXCEPTION\|panic" || fail "ошибка в логе ядра"
 exit 0

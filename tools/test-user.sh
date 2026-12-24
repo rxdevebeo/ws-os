@@ -202,7 +202,7 @@ preempt=$(metric user_preemptions)
 # поэтому здесь — только что возвраты есть (таймер того ядра работает).
 if ((${SMP:-1} > 1)); then min_preempt=0; else min_preempt=100; fi
 ((preempt > min_preempt)) || fail "user_preemptions=$preempt (нужно больше $min_preempt)"
-if grep -q "EXCEPTION\|panic" "$log"; then fail "ошибка в логе ядра"; fi
+if ! log_lacks "EXCEPTION\|panic"; then fail "ошибка в логе ядра"; fi
 echo "ok   user: hello (write, getpid, TLS, exit 7), fault (процесс завершён, ядро живо)," \
     "vm ($vm_checks проверок, страниц по обращению $vm_faults, после выхода user_pages=0, свободных кадров $frames_free)," \
     "rofault (запись в страницу только для чтения — завершение)," \

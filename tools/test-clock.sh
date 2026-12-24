@@ -220,5 +220,6 @@ console time | grep -q 'follows the RTC' || fail "time без серверов: 
 (($(console metrics | awk '$1 == "time_sync_failures" { print $2 }') > 0)) || fail "метрика time_sync_failures"
 echo "ok   серверов нет: время по RTC, расхождение $off мс"
 
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
 true

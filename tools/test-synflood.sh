@@ -21,5 +21,5 @@ trap 'kill $qemu 2>/dev/null || true' EXIT
 status=0
 python3 -I tools/netlab.py synflood hetzner "$LAB_PORT" "$QEMU_PORT" || { echo "     лог: $log"; status=1; }
 log_has "SYN cookies on" || { echo "FAIL synflood: в логе нет «SYN cookies on»: $log"; status=1; }
-if grep -q "EXCEPTION\|panic" "$log"; then echo "FAIL synflood: ошибка в логе ядра: $log"; status=1; fi
+if ! log_lacks "EXCEPTION\|panic"; then echo "FAIL synflood: ошибка в логе ядра: $log"; status=1; fi
 exit $status

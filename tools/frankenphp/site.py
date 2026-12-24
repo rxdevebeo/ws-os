@@ -15,7 +15,7 @@ web = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookie
 
 def get(path, data=None):
     headers = {"Content-Type": "text/plain"} if data else {}
-    with web.open(urllib.request.Request(base + path, data, headers), timeout=120) as r:
+    with web.open(urllib.request.Request(base + path, data, headers), timeout=180) as r:
         return r.read().decode()
 
 

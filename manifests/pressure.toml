@@ -1,7 +1,7 @@
 # Манифест проверки потерянного времени (tools/test-pressure.sh): одна и та же
-# задержка ответа по трём разным причинам. У busy ядро отнимает rival, у capped
+# задержка ответа по трём разным причинам. У busy ядро отнимают rival и rival2, у capped
 # кончается своя квота, store ждёт медленный диск. Программа capped занимает
-# мало ядра, а rival работает только в своей части прогона.
+# мало ядра, а rival и rival2 работают только в своей части прогона.
 
 volume = true
 gateway_deadline_ms = 0
@@ -28,4 +28,12 @@ port = 3200
 command = ["/bin/bun", "/app/load.js"]
 profile = "bun"
 port = 3300
+instances = 4
+
+# Ядер два, и в круге очереди у программы один поток: с одним соседом у busy
+# было бы целое ядро. С двумя она ждёт около трети времени.
+[program.rival2]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3400
 instances = 4

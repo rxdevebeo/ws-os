@@ -117,5 +117,6 @@ echo "ok   после boot clear счёт с 1; новый образ счёт �
 
 grep -aq "audit: [0-9]* [0-9]* [0-9]* boot recovery mode: 3 boots in a row" "$log.boot4" || fail "нет записи режима восстановления в журнале"
 grep -aq "audit: [0-9]* [0-9]* [0-9]* boot clear" "$log.boot4" || fail "нет записи boot clear в журнале"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -q "EXCEPTION\|panicked" "$log" "$log".boot* && fail "ошибка в логе ядра"
 echo "ok   recovery: режим и boot clear — в защищённом журнале"

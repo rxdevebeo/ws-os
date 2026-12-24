@@ -235,5 +235,6 @@ log_settled
 [[ $(grep -ac "web /app/web.conf: the edit from the console is dropped" "$log") == 1 ]] || fail "сброс записан не один раз"
 [[ $(console config get db /app/db.conf) == "db 1" ]] || fail "rules_reset не отбросил правку"
 log_has "web /app/web.conf: the edit from the console is dropped" || fail "нет строки о сброшенной правке"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" "$log" "$log.boot1" "$log.boot2" && fail "ошибка в логе ядра"
 echo "ok   rules_reset отбрасывает правки"
