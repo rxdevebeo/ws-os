@@ -35,10 +35,14 @@
 #
 # Сценарии (wrk, D секунд, по умолчанию 20; перед замером — 3 с прогрева):
 #   short-c48, short-c64     GET / с keep-alive, 48 и 64 соединения
-#   short-c1, short-c4       то же с 1 и 4 соединениями (пилот процессов HTTP
+#   short-c1, short-c4, short-c16  то же с 1, 4 и 16 соединениями (пилот процессов HTTP
 #                            держит не больше четырёх)
-#   short-close-c4           новое соединение на запрос, 4 одновременно
+#   short-close-c1, short-close-c4  новое соединение на запрос: одно за другим
+#                            и 4 одновременно
 #   short-close-c48          GET / с Connection: close (новое соединение на запрос)
+#                            Скорость новых соединений зависит от генератора и
+#                            сети облака: между стендами — вдвое. Сравнивать
+#                            только внутри одного прогона, с Ubuntu в нём же.
 #   ИМЯ-prof                 тот же сценарий под другим именем: для PROFILE_SCENARIOS
 #                            (профиль занимает одно ядро и меняет пропускную)
 #   hash-c48                 GET /hash?n=5000000 — счёт JavaScript
@@ -262,6 +266,11 @@ cpu_idle() { # cpu_idle ЦЕЛЬ АДРЕС
     fi
 }
 
+syn_retrans() { # syn_retrans АДРЕСА: сумма счётчиков генераторов
+    local g
+    for g in $1; do on "$g" "nstat -asz TcpExtTCPSynRetrans" </dev/null; done | awk '/SynRetrans/ { s += $2 } END { print s + 0 }'
+}
+
 scenario() { # scenario ИМЯ ЦЕЛЬ АДРЕС КАТАЛОГ
     local name=$1 target=$2 ip=$3 dir=$4 port=3000 path=/ conns=48 extra=() tail=() many=0 h2=0
     case ${name%-prof} in
@@ -269,6 +278,8 @@ scenario() { # scenario ИМЯ ЦЕЛЬ АДРЕС КАТАЛОГ
     short-c64) conns=64 ;;
     short-c1) conns=1 ;;
     short-c4) conns=4 ;;
+    short-c16) conns=16 ;;
+    short-close-c1) conns=1 extra=(-H "Connection: close") ;;
     short-close-c4) conns=4 extra=(-H "Connection: close") ;;
     short-close-c48) extra=(-H "Connection: close") ;;
     hash-c48) path="/hash?n=5000000" ;;
@@ -312,7 +323,11 @@ scenario() { # scenario ИМЯ ЦЕЛЬ АДРЕС КАТАЛОГ
     [[ $target == wsos ]] && on "$ip" metrics </dev/null >"$dir/$name.$target.before" 2>/dev/null || true
     # LOCKS=1: блокировки ядра за сценарий.
     [[ $target == wsos && ${LOCKS:-0} == 1 ]] && on "$ip" locks reset </dev/null >/dev/null 2>&1 || true
-    local i=0 pids=()
+    # Повторы SYN на генераторах: потерянный SYN держит соединение секунду, и
+    # скорость новых соединений падает при простаивающем сервере. wrk считает
+    # задержку без времени соединения и этого не показывает.
+    local syn i=0 pids=()
+    syn=$(syn_retrans "$hosts")
     for g in $hosts; do
         local t
         t=$(on "$g" nproc)
@@ -357,7 +372,9 @@ scenario() { # scenario ИМЯ ЦЕЛЬ АДРЕС КАТАЛОГ
     [[ $target == wsos && ${LOCKS:-0} == 1 ]] && on "$ip" locks </dev/null >"$dir/$name.$target.locks" 2>/dev/null || true
     local rps
     rps=$(grep -h "Requests/sec" "$dir/$name.$target".*.txt | awk '{ s += $2 } END { printf "%.0f", s }')
-    echo "  $name $target: $rps запросов/с"
+    syn=$(($(syn_retrans "$hosts") - syn))
+    echo "$syn" >"$dir/$name.$target.syn-retrans"
+    echo "  $name $target: $rps запросов/с, повторов SYN $syn"
 }
 
 run() {

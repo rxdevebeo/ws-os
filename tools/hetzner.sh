@@ -122,14 +122,20 @@ rescue)
     fp=$(ssh-keygen -E md5 -lf "$SSH_KEY" | cut -d' ' -f2 | sed 's/^MD5://')
     key=$(hapi GET /ssh_keys | python3 -c "import json,sys; print(next(k['id'] for k in json.load(sys.stdin)['ssh_keys'] if k['fingerprint'] == sys.argv[1]))" "$fp") ||
         { echo "ключ $SSH_KEY ($fp) не зарегистрирован в Hetzner" >&2; exit 1; }
-    hapi POST "/servers/$id/actions/enable_rescue" "{\"type\":\"linux64\",\"ssh_keys\":[$key]}" >/dev/null
-    # Новая rescue-система — новый ключ хоста: прежний забыть, новый
-    # закрепится при первом входе ниже.
-    ssh-keygen -q -R "$host" -f "$rescue_known" >/dev/null 2>&1 || true
-    hapi POST "/servers/$id/actions/reset" >/dev/null
+    into_rescue() {
+        hapi POST "/servers/$id/actions/enable_rescue" "{\"type\":\"linux64\",\"ssh_keys\":[$key]}" >/dev/null || [[ ${1:-} == again ]]
+        # Новая rescue-система — новый ключ хоста: прежний забыть, новый
+        # закрепится при первом входе ниже.
+        ssh-keygen -q -R "$host" -f "$rescue_known" >/dev/null 2>&1 || true
+        hapi POST "/servers/$id/actions/reset" >/dev/null
+    }
+    into_rescue
     echo "сервер $id: rescue включён, перезагрузка..."
     sleep 20
-    for _ in $(seq 60); do
+    for try in $(seq 60); do
+        # Rescue-система бывает поднимается без SSH: порт 22 отвергает
+        # соединения, пока сервер не перезагрузить ещё раз.
+        [[ $try != 30 ]] || { echo "rescue-система молчит, перезагрузка ещё раз..."; into_rescue again; sleep 20; }
         ssh "${ssh_opts[@]}" -o ConnectTimeout=5 -o BatchMode=yes "root@$host" true 2>/dev/null && {
             pin_check "$host"
             echo "rescue-система готова, ключ хоста: $(ssh-keygen -l -F "$host" -f "$rescue_known" | awk '/ED25519/ { print $3 }')"
