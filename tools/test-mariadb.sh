@@ -24,7 +24,7 @@ if [[ ${STORE:-data} == db ]]; then
     rm -f "$FILES_DISK"
     truncate -s 4G "$FILES_DISK"
 fi
-export ROOTFS=$rootfs MANIFEST MEMORY=4G SMP=${SMP:-2} CPU=max TIMEOUT=300 APP_PORT=3000 TLS_PORT=3100 DATA_DISK=$data QEMU_REBOOT=1
+export ROOTFS=$rootfs MANIFEST MEMORY=4G SMP=${SMP:-2} CPU=max TIMEOUT=300 APP_PORT=3000 TLS_PORT=3100 DATA_DISK=$data QEMU_REBOOT=1 HOST_FLUSH=0
 shop=http://127.0.0.1:$((HOST_PORT + 2))
 hog=http://127.0.0.1:$((HOST_PORT + 3))
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$1"; }

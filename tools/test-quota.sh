@@ -22,21 +22,42 @@ rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 data=out/test-quota-data.img
 rm -f "$data"
 truncate -s 1G "$data"
+keys=out/test-quota-ssh
+rm -rf "$keys"
+mkdir -p "$keys"
+for k in host_ed25519 client; do ssh-keygen -q -t ed25519 -N "" -C "wsos-test-$k" -f "$keys/$k"; done
+cp "$keys/client.pub" "$keys/authorized_keys"
+export WSOS_SSH_DIR=$keys
 source tools/qemu-server.sh
-export ROOTFS=$rootfs MANIFEST=manifests/quota.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data QEMU_REBOOT=1
+# Замер задержки и тысячи имён: отладочное ядро в эмуляции тратит на имя больше
+# миллисекунды, и фиксация шла бы десятки секунд.
+export PROFILE=${PROFILE:-release}
+export ROOTFS=$rootfs MANIFEST=manifests/quota.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data QEMU_REBOOT=1 HOST_FLUSH=0
 app=http://127.0.0.1:$((HOST_PORT + 2))
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
 # Строк с образцом в логе и ожидание следующей. Только целые, до `\r`: порт
 # пишет по байтам, и число в конце строки может ещё идти.
-seen() { grep -ac "$1.*"$'\r' "$log" || true; }
+seen() { grep -ac "$1.*"$'\r' "${2:-$log}" || true; }
+# Порт медленный, и на занятой машине ядро пропускает в нём строки («dropped N
+# lines»); в его логе они есть. from — где нашлась последняя: порт или лог.
+from=
+kernel_log() {
+    grep -aq "log: dropped" "$log" || return 1
+    timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -i "$keys/client" wsos@127.0.0.1 log 5000 </dev/null 2>/dev/null | sed 's/\r*$/\r/' >"$log.kernel"
+}
 wait_log() { # образец секунд [сколько раз]
-    for ((i = 0; i < $2; i++)); do
+    local until=$((SECONDS + $2)) i
+    for ((i = 1; ; i++)); do
+        from=$log
         [[ $(seen "$1") -ge ${3:-1} ]] && return 0
+        from=$log.kernel
+        ((i % 5)) || { kernel_log && [[ $(seen "$1" "$from") -ge ${3:-1} ]] && return 0; }
+        ((SECONDS < until)) || return 1
         sleep 1
     done
-    return 1
 }
-last() { grep -ao "$1.*"$'\r' "$log" | tail -1 | tr -d '\r'; }
+last() { grep -ao "$1.*"$'\r' "$from" | tail -1 | tr -d '\r'; }
 phase() { get "/set?who=$1&do=$2" >/dev/null || fail "фаза $2 для $1"; }
 throttle() { # байт/с на запись
     qmp block_set_io_throttle "{\"device\": \"data\", \"bps\": 0, \"bps_rd\": 0, \"bps_wr\": $1, \"iops\": 0, \"iops_rd\": 0, \"iops_wr\": 0}" >/dev/null ||
@@ -57,6 +78,7 @@ named() { # процесс, образец
 }
 
 start_server quota
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 ready
 
 wait_log "quota-filler: names stopped" 120 || fail "задание filler не остановлено пределом"

@@ -37,7 +37,7 @@ env = ["QUOTA_NAME=hog", "QUOTA_DIR=/db"]
 TOML
 # Замер задержки: в отладочном ядре время уходит на суммы страниц, а не на диск.
 export PROFILE=${PROFILE:-release}
-export ROOTFS=$rootfs MANIFEST=$work/m.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 FILES_DISK=$work/db.img
+export ROOTFS=$rootfs MANIFEST=$work/m.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 FILES_DISK=$work/db.img HOST_FLUSH=0
 app=http://127.0.0.1:$((HOST_PORT + 2))
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
 seen() { grep -ac "$1.*"$'\r' "$log" || true; }

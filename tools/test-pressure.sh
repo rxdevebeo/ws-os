@@ -22,7 +22,7 @@ fwd=hostfwd=tcp:127.0.0.1
 netdev=user,id=n0,$fwd:$HOST_PORT-10.0.2.15:8080,$fwd:$((HOST_PORT + 1))-10.0.2.15:22
 for ((k = 0; k < 5; k++)); do netdev+=,$fwd:$((HOST_PORT + 10 + k))-10.0.2.15:$((3000 + k * 100)); done
 export NETDEV=$netdev WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=manifests/pressure.toml MEMORY=3G \
-    CPU=max SMP=2 TIMEOUT=300 DATA_DISK=$keys/data.img DATA_BUS=blk MACHINE=q35
+    CPU=max SMP=2 TIMEOUT=300 DATA_DISK=$keys/data.img DATA_BUS=blk MACHINE=q35 HOST_FLUSH=0
 console() {
     timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes \

@@ -33,6 +33,10 @@
 #         RELEASE_DISK — и адрес nbd://… (tools/nbd-faults.py: ошибки диска)
 #   FILES_DISK  диск хранилища /files (kernel/src/filestore.rs): virtio-blk,
 #         с FILES_BUS=scsi — за своим контроллером virtio-scsi
+#   HOST_FLUSH=0  сбросы тома и /files не доходят до диска компьютера (fsync):
+#         для замеров задержки. Скорость диска тогда задаёт только QMP
+#         (block_set_io_throttle), а не то, чем занят компьютер. Сброс машины
+#         данные переживают, потерю питания компьютера — нет
 #   QMP_PORT  порт QMP на 127.0.0.1 (управление QEMU снаружи: tools/qmp.py,
 #         функция qmp в tools/qemu-server.sh) — отказы вносятся в
 #         немодифицированное ядро
@@ -150,8 +154,10 @@ fi
 # NVME_IOQPAIRS — предел пар очередей I/O контроллера NVMe (1: роли делят
 # одну очередь, как на томе EBS у машин с двумя vCPU).
 data=()
+cache=writeback
+[[ ${HOST_FLUSH:-1} == 1 ]] || cache=unsafe
 if [[ -n ${DATA_DISK:-} ]]; then
-    data_drive=(-drive if=none,id=data,format=raw,cache=writeback,discard=unmap,file="$DATA_DISK")
+    data_drive=(-drive if=none,id=data,format=raw,cache=$cache,discard=unmap,file="$DATA_DISK")
     # DATA_DISCARD_ERROR=1 — диск отвечает ошибкой на команды очистки
     # (tools/test-volume-trim.sh).
     if [[ -n ${DATA_DISCARD_ERROR:-} ]]; then
@@ -216,7 +222,7 @@ fi
 # Диск хранилища /files (этап 17) — последним: том и выпуски берут свои
 # пустые диски раньше.
 if [[ -n ${FILES_DISK:-} ]]; then
-    data+=(-drive if=none,id=files,format=raw,cache=writeback,file="$FILES_DISK")
+    data+=(-drive if=none,id=files,format=raw,cache=$cache,file="$FILES_DISK")
     if [[ ${FILES_BUS:-blk} == scsi ]]; then
         data+=(-device "virtio-scsi-pci,id=scsi8$vio$vio_scsi" -device scsi-hd,drive=files,bus=scsi8.0,scsi-id=0,lun=0)
     else
