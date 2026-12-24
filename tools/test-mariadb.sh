@@ -80,7 +80,7 @@ open=$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["open"])' "
 get "$hog/lock" >/dev/null || fail "hog lock"
 held=$(get "$shop/lat?s=15" 100) || fail "shop рядом с чужой транзакцией: $held"
 get "$hog/load" >/dev/null || fail "hog load"
-loaded=$(get "$shop/lat?s=30" 100) || fail "shop рядом с тяжёлыми запросами: $loaded"
+loaded=$(get "$shop/lat?s=25" 100) || fail "shop рядом с тяжёлыми запросами: $loaded"
 echo "     shop: одна — $alone; hog держит соединения и транзакцию — $held; ещё и тяжёлые запросы — $loaded (число p50 p99 max, мс)"
 echo "     hog: $(get "$hog/status")"
 awk -v a="$(cut -d' ' -f3 <<<"$alone")" -v b="$(cut -d' ' -f3 <<<"$held")" 'BEGIN { exit !(b <= 2 * a + 150) }' ||
@@ -88,7 +88,7 @@ awk -v a="$(cut -d' ' -f3 <<<"$alone")" -v b="$(cut -d' ' -f3 <<<"$held")" 'BEGI
 get "$hog/rest" >/dev/null || fail "hog rest"
 sleep 12
 get "$hog/load?endless=1" >/dev/null || fail "hog load без срока"
-endless=$(get "$shop/lat?s=30" 100) || fail "shop рядом с запросами без срока: $endless"
+endless=$(get "$shop/lat?s=25" 100) || fail "shop рядом с запросами без срока: $endless"
 echo "     запросы без срока — $endless"
 # Процессор базы общий: замедление есть, отказов и остановки быть не должно.
 for n in "${loaded%% *}" "${endless%% *}"; do

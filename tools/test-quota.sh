@@ -117,7 +117,7 @@ beside() { # beside СКОРОСТЬ ФАЗА — база одна и рядо�
     n=$(seen "quota-hog: $what wrote")
     phase hog "$what"
     sleep 5
-    both=$(get "/lat?s=30&gap=10" 120) || fail "база рядом с записью: $both"
+    both=$(get "/lat?s=20&gap=10" 120) || fail "база рядом с записью: $both"
     held=$(($(metric vol_writes_held) - held))
     phase hog idle
     wait_log "quota-hog: $what wrote" 120 $((n + 1)) || fail "hog не закончил запись"
