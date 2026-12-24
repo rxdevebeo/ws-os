@@ -5,13 +5,20 @@ import net from "node:net";
 export function exchange(want, ms = 60_000, port = 3306) {
   return new Promise((resolve) => {
     let bytes = 0;
-    const s = net.connect({ host: "127.0.0.1", port }, () => s.write(Buffer.alloc(want)));
+    let open = false;
+    const s = net.connect({ host: "127.0.0.1", port }, () => {
+      open = true;
+      s.write(Buffer.alloc(want));
+    });
     const done = () => {
       clearTimeout(timer);
       s.destroy();
       resolve(bytes);
     };
-    const timer = setTimeout(done, ms);
+    const timer = setTimeout(() => {
+      console.log(`exchange with ${port} from ${s.localPort}: ${open ? `${bytes} of ${want} bytes` : "no connection"} in ${ms} ms`);
+      done();
+    }, ms);
     s.on("data", (d) => (bytes += d.length) >= want && done());
     s.on("error", done);
   });

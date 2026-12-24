@@ -28,7 +28,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -su
     -addext subjectAltName=DNS:wsos.test -keyout "$secrets/tls/key.pem" -out "$secrets/tls/cert.pem" 2>/dev/null
 export SECRETS=$secrets ROOTFS=$rootfs MANIFEST=manifests/loopback.toml MEMORY=3G CPU=max SMP=2 TIMEOUT=400 APP_PORT=3000 TLS_PORT=3100
 start_server loopback
-trap 'rm -rf "$secrets"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$secrets"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 front=$((HOST_PORT + 6))
 qmp human-monitor-command "{\"command-line\": \"hostfwd_add n0 tcp:127.0.0.1:$front-10.0.2.15:8443\"}" >/dev/null ||
     fail "hostfwd_add"
@@ -59,7 +59,12 @@ wait_log "base: ready" 60
 wait_log "calm: waiting for .*base" 5
 wait_log "calm: [1-9][0-9]* ok" 60
 
-read -r ok limited other ms < <(curl --silent --fail --max-time 120 "$hog/http?n=400") || fail "/http"
+# Частями: на занятой машине все 400 не укладываются в срок ответа (30 с).
+ok=0 limited=0 other=0 ms=0
+for i in 1 2 3 4; do
+    read -r a b c d < <(curl --silent --fail --max-time 120 "$hog/http?n=100") || fail "/http"
+    ok=$((ok + a)) limited=$((limited + b)) other=$((other + c)) ms=$((ms + d))
+done
 ((ok <= 40 + 20 * (ms / 1000 + 1) && limited >= 400 - ok - 8 && other == 0)) ||
     fail "hog через входную точку: $ok ответов, $limited отказов, $other прочих за $ms мс"
 sleep 6
@@ -92,7 +97,12 @@ who=$(curl --silent --fail --max-time 60 "$hog/who") || fail "/who"
 wait_log "calm: named calm ENOENT, calm ENOENT" 5
 echo "ok   база знает соседей по имени: IPv4 и IPv6, чужой порт — ENOENT"
 
-echo "     новое соединение и обмен с базой 200 раз: $(curl --silent --fail --max-time 120 "$hog/turn?n=200") мс"
+turn=0
+for i in 1 2 3 4; do
+    ms=$(curl --silent --fail --max-time 120 "$hog/turn?n=50") || fail "/turn"
+    turn=$((turn + ms))
+done
+echo "     новое соединение и обмен с базой 200 раз: $turn мс"
 unharmed() { # что делает hog, строка calm до того
     local now ok failed was_ok was_failed
     now=$(base_line)

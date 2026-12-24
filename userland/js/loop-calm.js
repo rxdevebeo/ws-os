@@ -15,7 +15,9 @@ setInterval(async () => {
 const base = { ok: 0, failed: 0, worst: 0 };
 setInterval(async () => {
   const start = performance.now();
-  const got = await Promise.all([exchange(100, 10_000), exchange(100, 10_000, 8443)]);
+  // 30 с: Bun принимает весь залп соседки подряд и лишь потом читает; на
+  // отладочном ядре в эмуляции это до 10 с.
+  const got = await Promise.all([exchange(100, 30_000), exchange(100, 30_000, 8443)]);
   base[got.every((n) => n === 100) ? "ok" : "failed"]++;
   base.worst = Math.max(base.worst, Math.round(performance.now() - start));
 }, 1000);
