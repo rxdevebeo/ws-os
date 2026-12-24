@@ -901,6 +901,8 @@ pub struct Socket<'a> {
     knocking: bool,
     /// Interval at which keep-alive packets will be sent.
     keep_alive: Option<Duration>,
+    /// WSOS: the interval was set since the last dispatch: count it from there.
+    keep_alive_set: bool,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
     /// Address passed to listen(). Listen address is set when listen() is called and
@@ -1077,6 +1079,7 @@ impl<'a> Socket<'a> {
             lost: None,
             knocking: false,
             keep_alive: None,
+            keep_alive_set: false,
             hop_limit: None,
             listen_endpoint: IpListenEndpoint::default(),
             tuple: None,
@@ -1345,8 +1348,12 @@ impl<'a> Socket<'a> {
         if self.keep_alive.is_some() {
             // If the connection is idle and we've just set the option, it would not take effect
             // until the next packet, unless we wind up the timer explicitly.
+            // WSOS: the wind-up only gets us a dispatch, which knows the time and starts the
+            // interval. A probe at once would go out for every option a program sets.
             self.timer.set_keep_alive();
+            self.keep_alive_set = true;
         } else {
+            self.keep_alive_set = false;
             self.timer.rewind_keep_alive(Instant::from_millis(0), None);
         }
     }
@@ -4106,6 +4113,9 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
     {
+        if core::mem::take(&mut self.keep_alive_set) {
+            self.timer.rewind_keep_alive(cx.now(), self.keep_alive);
+        }
         if self.tuple.is_none() {
             return Ok(());
         }
@@ -12203,6 +12213,7 @@ mod test {
         let mut s = socket_established();
         s.set_keep_alive(Some(Duration::from_millis(50)));
         s.set_timeout(Some(Duration::from_millis(100)));
+        recv_nothing!(s, time 50);
         recv!(s, time 100, Ok(TcpRepr {
             seq_number: LOCAL_SEQ,
             ack_number: Some(REMOTE_SEQ + 1),
@@ -12324,16 +12335,11 @@ mod test {
     #[test]
     fn test_sends_keep_alive() {
         let mut s = socket_established();
-        s.set_keep_alive(Some(Duration::from_millis(100)));
-
-        // drain the forced keep-alive packet
-        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
-        recv!(s, time 0, Ok(TcpRepr {
-            seq_number: LOCAL_SEQ,
-            ack_number: Some(REMOTE_SEQ + 1),
-            payload:    &[0],
-            ..RECV_TEMPL
-        }));
+        // WSOS: setting the options, one after another, sends nothing.
+        for _ in 0..4 {
+            s.set_keep_alive(Some(Duration::from_millis(100)));
+            recv_nothing!(s, time 0);
+        }
 
         assert_eq!(
             s.socket.poll_at(&mut s.cx),
