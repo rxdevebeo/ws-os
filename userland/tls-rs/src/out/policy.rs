@@ -3,6 +3,7 @@
 //! Неизвестный ключ — ошибка запуска: опечатка в пределе его не снимает.
 
 use super::aws;
+use super::customers;
 use super::hmac::{self, Clock, Form, Part};
 use super::rules::{self, Rule};
 use super::signer::Algorithm;
@@ -216,6 +217,8 @@ pub enum Kind {
         stream: bool,
         /// Предел тела запроса, байт; `None` — обычный.
         max_body: Option<usize>,
+        /// Сколько клиентов дают свои ключи и секрет, которым они зашифрованы.
+        customers: Option<(usize, String)>,
         /// Куда шлюз сам идёт за перенаправлением: хосты и `*.ДОМЕН`.
         follow: Vec<String>,
         /// Сколько программ пишет в канал: пределы у них поровну.
@@ -376,6 +379,9 @@ impl Policy {
             }
             // Адреса и ключи одной программы другой не видны.
             let writers = apps.iter().filter(|a| a.channels.contains(&i)).count();
+            if writers > 1 && matches!(&c.kind, Kind::Refuse { customers: Some(_), .. }) {
+                return Err(format!("channel {}: with customers it belongs to one app", c.name));
+            }
             if writers > 1 && matches!(&c.kind, Kind::Queue(q) if q.dynamic.is_some()) {
                 return Err(format!(
                     "channel {}: with to = \"dynamic\" it belongs to one app",
@@ -671,6 +677,8 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
                 "stream",
                 "body_mib",
                 "follow",
+                "customers",
+                "seal",
             ])?;
             let follow = k.list("follow")?;
             if let Some(f) = follow.iter().find(|f| !is_host_pattern(f)) {
@@ -679,7 +687,19 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
             let any = to
                 .strip_prefix("https://")
                 .filter(|t| t.starts_with("*.") && is_host_pattern(t));
+            let customers = match (k.count("customers", None)?, k.str("seal")?) {
+                (None, None) => None,
+                (Some(n @ 1..=10_000), Some(seal)) if is_secret(seal) && seal != customers::NAME => {
+                    Some((n as usize, seal.to_string()))
+                }
+                _ => {
+                    return Err(at(
+                        "customers is 1..10000 and needs seal, a name from secrets of the manifest",
+                    ));
+                }
+            };
             Kind::Refuse {
+                customers,
                 follow: follow.to_vec(),
                 to: match any {
                     Some(domain) => To::Any(domain.into()),
@@ -806,7 +826,12 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     // Подпись AWS ключа не выдаёт.
     let is_open = matches!(&kind, Kind::Refuse { to: To::Any(_), .. });
     let own = auth.is_some() || cert.is_some() || hmac.is_some();
-    if is_open && (own || headers.iter().any(|(_, v)| v.contains('{'))) {
+    let of_customers = matches!(&kind, Kind::Refuse { customers: Some(_), .. });
+    if of_customers && (cert.is_some() || aws.is_some() || hmac.is_some()) {
+        return Err(at("customers is not for cert, aws and hmac"));
+    }
+    // Хост клиента записан вместе с ключом: программа его не меняет.
+    if is_open && !of_customers && (own || headers.iter().any(|(_, v)| v.contains('{'))) {
         return Err(at("the key would go to any host of the domain: name the host"));
     }
     let dynamic = matches!(&kind, Kind::Queue(q) if q.dynamic.is_some());
@@ -1331,12 +1356,22 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
         rules,
         per_minute,
         per_day,
+        customers,
         ..
     } = &c.kind
     else {
         return Ok(());
     };
     let at = |why: &str| Err(format!("line {}: channel {}: {why}", s.line, s.name));
+    let uses = c.keys.iter().any(|k| k == customers::NAME)
+        || matches!(&c.auth, Some(Auth { key: Key::Secret(k), .. }) if k == customers::NAME);
+    match customers {
+        Some(_) if rules.is_empty() => return at("customers needs [allow.*] rules"),
+        Some(_) if !uses => {
+            return at("customers needs {customer} or secret = \"customer\" where the key goes");
+        }
+        _ => {}
+    }
     if rules.is_empty() {
         return if matches!(to, To::Any(_)) {
             at("https://*.DOMAIN needs [allow.*] rules")
@@ -1599,6 +1634,7 @@ mod tests {
             let found = doc.split("```toml\n").skip(1).find(|t| t.contains(mark));
             found.unwrap().split("```").next().unwrap().to_string()
         };
+        assert!(Policy::parse(&example("customers = 500")).is_ok());
         let p = Policy::parse(&example("grant = \"jwt\"")).unwrap();
         assert!(matches!(p.tokens[0].grant, Grant::Jwt { life_s: 900, .. }));
         let channel = "[app.a]\nlisten = 1\nchannels = [\"c\"]\n[channel.c]\nto = \"https://a.test\"\nhmac = \"bank\"\noverflow = \"refuse\"\nper_day = 1\n";

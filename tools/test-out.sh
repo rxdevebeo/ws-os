@@ -65,7 +65,7 @@ if [[ ${1:-} != inside ]]; then
     cat >"$rootfs/app/out.toml" <<EOF
 [app.app]
 listen = 7001
-channels = ["alerts", "mail", "hooks", "slow", "files", "domain"]
+channels = ["alerts", "mail", "hooks", "slow", "files", "domain", "own"]
 verify = ["webapp"]
 
 [app.other]
@@ -85,6 +85,17 @@ follow = ["*.example.test"]
 [allow.file]
 channel = "files"
 request = "GET /go/*/*"
+
+[channel.own]
+to = "https://10.0.2.2:$MOCK_PORT/own"
+secret = "customer"
+overflow = "refuse"
+customers = 2
+seal = "hook_key"
+
+[allow.own]
+channel = "own"
+request = "GET /stored"
 
 [channel.domain]
 to = "https://*.example.test"
@@ -308,6 +319,7 @@ over() { [[ $(add "$HOOK/$1") == *'daily limit of new addresses'*429 ]]; }
 over fourth || fail "четвёртый адрес сверх квоты"
 [[ $(ask "/hooks/targets/$(field id <<<"$got")" -X DELETE) == *200 ]] || fail "адрес не удалён"
 over fourth || fail "удаление вернуло квоту"
+[[ $(ask /own/keys "${json[@]}" -d '{"id":"c1","key":"key-of-customer"}') == *201 ]] || fail "ключ клиента не принят"
 [[ $(add 10.0.2.2/x) == *400 && $(add "$HOOK:8443/x") == *400 ]] || fail "адрес не по правилам принят"
 stop
 boot third first.img
@@ -328,6 +340,15 @@ wait_for 30 in_log "$MOVED: points to 10.0.2.2, not to the internet" || fail "ч
 sleep 6
 [[ $(seen '"/in2"') == 1 ]] || fail "запрос ушёл на частный адрес"
 echo "ok   имя, которое стало указывать на частный адрес, не открывается"
+
+# Ключ клиента пережил обрывы питания и другой выпуск.
+got=$(ask /own/c1/stored)
+[[ $got == *200 ]] || fail "запрос с ключом клиента: $got"
+came '"/own/stored".*Bearer key-of-customer' || fail "ключ клиента не ушёл"
+got=$(ask /own/keys/c1)
+[[ $got == '{"saved":true}'*200 && $(ask /own/c2/stored) == *404 ]] || fail "ключи клиентов: $got"
+grep -aqF key-of-customer "$work/data.img" && fail "ключ клиента открытым текстом на томе"
+echo "ok   ключ клиента: сохранён зашифрованным, уходит с запросом, программе не отдаётся"
 
 # Перенаправление: на имя из правил шлюз идёт сам и без ключа.
 got=$(ask "/files/go/$HOOK/stored")

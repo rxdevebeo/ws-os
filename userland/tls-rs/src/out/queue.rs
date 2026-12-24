@@ -538,7 +538,7 @@ impl Queue {
         let data = std::fs::read(self.file(job.seq)).map_err(|e| format!("{}: {e}", job.id))?;
         let m = decode(&data).ok_or_else(|| format!("{}: damaged file", job.id))?;
         let url = match (&q.to, &self.targets) {
-            (Some(to), _) => core.address(to, &["https://", "http://127.0.0.1:"])?,
+            (Some(to), _) => core.address(to, &["https://", "http://127.0.0.1:"], None)?,
             (None, Some(t)) => t.url(&job.target).ok_or("the address is removed")?,
             (None, None) => return Err("no address".into()),
         };
@@ -555,7 +555,7 @@ impl Queue {
             let signature = targets::signature(&key, &m.id, at, &m.body);
             headers.push(("webhook-signature".into(), signature));
         }
-        let own = core.headers(c)?;
+        let own = core.headers(c, None)?;
         headers.extend(own.headers.iter().cloned());
         let mut headers: Vec<(&str, &str)> = headers
             .iter()

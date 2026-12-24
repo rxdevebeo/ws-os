@@ -458,7 +458,7 @@ fn sealing(first: &str, name: &str) -> Res<LessSafeKey> {
     Ok(LessSafeKey::new(key))
 }
 
-fn seal(first: &str, name: &str, token: &str) -> Res<Vec<u8>> {
+pub fn seal(first: &str, name: &str, token: &str) -> Res<Vec<u8>> {
     let mut nonce = [0; NONCE_LEN];
     SystemRandom::new()
         .fill(&mut nonce)
@@ -470,7 +470,7 @@ fn seal(first: &str, name: &str, token: &str) -> Res<Vec<u8>> {
     Ok([&nonce[..], &data].concat())
 }
 
-fn open(first: &str, name: &str, mut sealed: Vec<u8>) -> Option<String> {
+pub fn open(first: &str, name: &str, mut sealed: Vec<u8>) -> Option<String> {
     let (nonce, data) = sealed.split_first_chunk_mut::<NONCE_LEN>()?;
     let text = sealing(first, name)
         .ok()?
@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(core.token(0).unwrap(), "t3");
         // Новый секрет действует сразу.
         std::fs::write(dir.join("secrets/k"), "new").unwrap();
-        let own = core.headers(c).unwrap();
+        let own = core.headers(c, None).unwrap();
         assert_eq!(
             own.headers,
             [("Authorization".to_string(), "Bearer t4".to_string())]
@@ -774,7 +774,7 @@ mod tests {
         let c = &core.policy.channels[0];
         // Второй раз — из памяти.
         for _ in 0..2 {
-            let own = core.headers(c).unwrap();
+            let own = core.headers(c, None).unwrap();
             assert!(own.keys.iter().any(|k| k == "s3cret"));
             assert!(own.keys.iter().any(|k| k == "ses/sion=="));
             let url = "https://b.test/x".to_string();
@@ -788,7 +788,7 @@ mod tests {
         }
         // Просроченный ключ не берётся.
         *lock(&core.tokens.0[0].held) = None;
-        let e = core.headers(c).err().unwrap();
+        let e = core.headers(c, None).err().unwrap();
         assert!(e.starts_with("aws main: ") && e.contains("expired"), "{e}");
         let sent = server.requests();
         assert!(sent[0].starts_with("PUT /latest/api/token HTTP/1.1\r\n"));

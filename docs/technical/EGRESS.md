@@ -660,6 +660,65 @@ request = "GET /*/*"
   secret from `values` of a rule goes to whichever host the application chose,
   so use it only with a domain that belongs to the provider alone.
 
+### Keys of your customers
+
+When every customer of the application brings their own key, such as a bot token
+or access to their shop, the keys are not secrets of the manifest. The
+application hands each key to the gateway once and then names only the customer:
+
+```toml
+[app.shop]
+listen = 7001
+channels = ["bots", "shops"]
+
+[channel.bots]
+to = "https://api.telegram.org/bot{customer}"
+overflow = "refuse"
+customers = 500                      # how many keys may be kept
+seal = "customers_key"               # the secret that encrypts them
+
+[allow.send]
+channel = "bots"
+request = "POST /sendMessage"
+body = "json"
+fields = ["chat_id", "text"]
+per_day = 20000
+
+[channel.shops]
+to = "https://*.myshopify.com"
+secret = "customer"
+header = "X-Shopify-Access-Token: {}"
+overflow = "refuse"
+customers = 500
+seal = "customers_key"
+
+[allow.products]
+channel = "shops"
+request = "GET /admin/api/*/products.json"
+```
+
+`customer` is the key of the customer, in `{customer}` or as `secret`.
+
+| Request | What it does |
+| --- | --- |
+| `POST /CHANNEL/keys` with `{"id":"c17","key":"…"}` | Keeps the key or replaces it: 201 or 200. With `to = "https://*.DOMAIN"` also `"host":"a.myshopify.com"` |
+| `/CHANNEL/c17/PATH` | A request with the key of this customer, by the rules |
+| `GET /CHANNEL/keys/c17` | Whether there is a key, and its host; 404 if there is none |
+| `DELETE /CHANNEL/keys/c17` | Removes the key |
+
+- The gateway never gives a key back. A captured application can use the keys
+  within the rules, remove or replace them and see the new ones that customers
+  enter, but it cannot take the stored ones away.
+- The host is kept together with the key: a key does not go to another host.
+- The identifier is up to 64 letters, digits, `-` and `_`. The limits of the
+  rules are common to all customers.
+- The list is on the volume, encrypted with a key made from `seal`. Make it with
+  `openssl rand -hex 32` and keep a copy: without it the list cannot be opened.
+  To change it, set the new secret while the gateway is running and send any
+  request to the channel. If it was changed while the gateway was off, the
+  channel answers 503 until the old one is back; the list is not overwritten.
+- Such a channel belongs to one application and has no `cert`, `aws` or `hmac`.
+
 ### WebSocket
 
 One rule opens the connection, others say what may be sent in it:

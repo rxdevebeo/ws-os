@@ -71,14 +71,14 @@ impl Sink {
         kind: &str,
         body: &[u8],
     ) -> Res<u16> {
-        let headers = core.headers(channel)?.headers;
+        let headers = core.headers(channel, None)?.headers;
         // Ключ не уходит открытым текстом.
         let schemes: &[&str] = match (&channel.kind, !channel.has_key()) {
             (_, false) => &["https://", "http://127.0.0.1:"],
             (Kind::Lines { .. }, true) => &["https://", "http://", "tcp://"],
             _ => &["https://", "http://"],
         };
-        let url = core.address(to, schemes)?;
+        let url = core.address(to, schemes, None)?;
         if let Some(authority) = url.strip_prefix("tcp://") {
             let (to, mut stream) = match self.stream.take().filter(|(to, _)| to == authority) {
                 Some(open) => open,

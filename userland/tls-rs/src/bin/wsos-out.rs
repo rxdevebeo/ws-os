@@ -74,6 +74,7 @@ fn run() -> Res<()> {
     let host = std::env::var("OUT_HOST").ok().filter(|h| !h.is_empty());
     let core = Core {
         tokens: Tokens::new(policy.tokens.len() + policy.roles.len()),
+        customers: Default::default(),
         metadata: "http://169.254.169.254".into(),
         policy,
         store: Store::open(format!("{state}/quotas")),

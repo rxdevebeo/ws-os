@@ -13,6 +13,7 @@ macro_rules! say {
 
 pub mod actual;
 pub mod aws;
+pub mod customers;
 pub mod hmac;
 pub mod klog;
 pub mod merge;
@@ -52,6 +53,7 @@ pub struct Core {
     pub policy: Policy,
     pub store: Store,
     pub tokens: Tokens,
+    pub customers: customers::Customers,
     /// Сервис метаданных облака: у него берётся роль машины.
     pub metadata: String,
     pub http: Http,
@@ -95,6 +97,14 @@ impl Core {
         Ok(text.to_string())
     }
 
+    /// Секрет или ключ клиента, если имя — `customer`.
+    pub fn key(&self, name: &str, customer: Option<&str>) -> Res<String> {
+        match customer {
+            Some(key) if name == customers::NAME => Ok(key.into()),
+            _ => self.secret(name),
+        }
+    }
+
     /// Клиент канала с `cert`; новый секрет действует сразу.
     pub fn identity(&self, c: &Channel) -> Res<Option<Arc<Http>>> {
         let Some(name) = &c.cert else {
@@ -117,9 +127,9 @@ impl Core {
     }
 
     /// Адрес канала. Из секрета — с той же проверкой, что в правилах.
-    pub fn address(&self, to: &To, schemes: &[&str]) -> Res<String> {
+    pub fn address(&self, to: &To, schemes: &[&str], customer: Option<&str>) -> Res<String> {
         match to {
-            To::Url(url) => self.fill(url, true),
+            To::Url(url) => self.fill(url, true, customer),
             To::Any(_) => Err("the host is named by the program".into()),
             To::Secret(name) => {
                 let url = self.secret(name)?;
@@ -137,12 +147,12 @@ impl Core {
 
     /// Ставит секреты на места `{ИМЯ}`. В адресе (`encode`) — процентной
     /// записью: ключ не добавит ни части пути, ни поля.
-    fn fill(&self, text: &str, encode: bool) -> Res<String> {
+    fn fill(&self, text: &str, encode: bool, customer: Option<&str>) -> Res<String> {
         let mut out = String::new();
         let mut rest = text;
         while let Some((before, tail)) = rest.split_once('{') {
             let (name, after) = tail.split_once('}').ok_or("{ without }")?;
-            let key = self.secret(name)?;
+            let key = self.key(name, customer)?;
             if encode && key.bytes().all(|b| b == b'.') {
                 return Err(format!("secret {name}: not a key"));
             }
@@ -156,15 +166,15 @@ impl Core {
 
     /// Заголовки канала — ключ и постоянные — и ключи, которых не должно быть
     /// в ответе. Токен берётся один раз: ищут тот, который ушёл.
-    pub fn headers(&self, c: &Channel) -> Res<Own> {
+    pub fn headers(&self, c: &Channel, customer: Option<&str>) -> Res<Own> {
         let mut headers = Vec::new();
         let mut keys = Vec::new();
         for name in &c.keys {
-            keys.push(self.secret(name)?);
+            keys.push(self.key(name, customer)?);
         }
         if let Some(a) = &c.auth {
             let key = match &a.key {
-                Key::Secret(name) => self.secret(name)?,
+                Key::Secret(name) => self.key(name, customer)?,
                 Key::Token(i) => self.token(*i)?,
             };
             headers.push((a.header.clone(), a.value.replace("{}", &key)));
@@ -185,7 +195,7 @@ impl Core {
             }
         };
         for (name, value) in &c.headers {
-            headers.push((name.clone(), self.fill(value, false)?));
+            headers.push((name.clone(), self.fill(value, false, customer)?));
         }
         let keys = keys.into_iter().flat_map(|k| [percent(&k), k]).collect();
         Ok(Own { headers, keys, aws })
@@ -293,6 +303,7 @@ pub fn test_core(dir: &std::path::Path, policy: &str) -> Core {
     let policy = Policy::parse(policy).unwrap();
     Core {
         tokens: Tokens::new(policy.tokens.len() + policy.roles.len()),
+        customers: Default::default(),
         metadata: "http://127.0.0.1:1".into(),
         policy,
         store: Store::open(dir.join("quotas").display().to_string()),
@@ -322,7 +333,7 @@ mod tests {
             std::fs::write(dir.join("secrets").join(name), text).unwrap();
         };
         let bot = To::Url("https://a.test/bot{bot}/x".into());
-        let address = |to: &To| core.address(to, &["https://"]);
+        let address = |to: &To| core.address(to, &["https://"], None);
         assert!(address(&bot).unwrap_err().starts_with("secret bot: "));
         for bad in ["", " \n", "a\nb", "a\tb"] {
             set("bot", bad);
@@ -339,7 +350,7 @@ mod tests {
             "https://a.test/bot1:a%2Fb%3Fc%23d%25/x"
         );
         // В заголовке ключ — как есть, а искать в ответе надо обе записи.
-        let own = core.headers(&core.policy.channels[0]).unwrap();
+        let own = core.headers(&core.policy.channels[0], None).unwrap();
         assert_eq!(
             own.headers,
             [("X-Key".to_string(), "1:a/b?c#d%".to_string())]

@@ -52,6 +52,7 @@ the release, so the application cannot change them.
 | Every request signed with HMAC or a private key (exchanges, banks, payment systems) | `hmac = "NAME"` and `[hmac.NAME]`, [see EGRESS.md](technical/EGRESS.md#signatures-hmac-and-private-keys) |
 | A token you sign with your own private key (App Store Connect) | `token = "NAME"` and `grant = "jwt"`, [see EGRESS.md](technical/EGRESS.md#tokens-the-gateway-makes-jwt) |
 | The key inside a JSON or form body | `values = ["token={NAME}"]` in `[allow.*]`; the application sends the text `{NAME}` |
+| Every customer of yours brings their own key | `customers = 500` and `{customer}`, [see EGRESS.md](technical/EGRESS.md#keys-of-your-customers) |
 | The whole address is a secret (an incoming webhook) | `to = "secret:NAME"`, without `[allow.*]` rules |
 
 `{NAME}` is a name from `secrets` of the gateway. The host name is always
@@ -581,8 +582,6 @@ the log with its reason.
 - **Incoming signatures made of the address and sorted fields** (Twilio) or
   with a public key. The gateway checks
   [an HMAC of the body](technical/EGRESS.md#incoming-signatures-verify).
-- **Keys of your users.** A channel has the keys you set as secrets. A service
-  where every customer brings their own bot token is not covered.
 
 ## What has been checked
 

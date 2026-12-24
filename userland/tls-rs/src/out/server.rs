@@ -95,6 +95,7 @@ impl Gate {
             out.push_str(&format!("quotas cannot be read: {e}\n"));
         }
         self.core.token_status(&mut out);
+        self.core.customers_status(&mut out);
         for m in &self.merges {
             m.status(&self.core, &mut out);
         }
@@ -281,6 +282,9 @@ fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answe
                 }
             }
         }
+        Kind::Refuse {
+            customers: Some(_), ..
+        } if rest == "/keys" || rest.starts_with("/keys/") => customer_keys(&gate.core, c, r, rest).map(Some),
         Kind::Refuse { .. } => forward(&gate.core, app, c, r, rest, stream).map(|()| None),
         Kind::Lines { .. } => Err(Denied::new(404, "this app has no such channel")),
     }
@@ -481,6 +485,36 @@ fn dynamic(
     }
 }
 
+/// `POST /КАНАЛ/keys` — ключ клиента, `GET` и `DELETE /КАНАЛ/keys/НОМЕР` —
+/// есть ли он и удаление. Самого ключа в ответах нет.
+fn customer_keys(
+    core: &Core,
+    c: &Channel,
+    r: &Incoming,
+    rest: &str,
+) -> Result<(u16, String), Denied> {
+    let id = rest.strip_prefix("/keys/");
+    match (r.method, id) {
+        (Method::Post, None) => {
+            let is_new = core.add_customer(c, &r.body)?;
+            Ok((if is_new { 201 } else { 200 }, "{\"saved\":true}\n".into()))
+        }
+        (Method::Get, Some(id)) => {
+            let host = core.customer(c, id)?.host;
+            let host = host.map_or(String::new(), |h| format!(",\"host\":{}", json(&h)));
+            Ok((200, format!("{{\"saved\":true{host}}}\n")))
+        }
+        (Method::Delete, Some(id)) => match core.remove_customer(c, id)? {
+            true => Ok((200, "{\"removed\":true}\n".into())),
+            false => Err(Denied::new(404, "no key of this customer")),
+        },
+        _ => Err(Denied::new(
+            405,
+            "POST /CHANNEL/keys, GET or DELETE /CHANNEL/keys/ID",
+        )),
+    }
+}
+
 /// Общий ключ подписи канала: из него — ключ каждого адреса.
 fn master_key(core: &Core, c: &Channel) -> Result<Vec<u8>, Denied> {
     let Kind::Queue(policy::Queue {
@@ -516,13 +550,25 @@ fn forward(
         stream: by_parts,
         writers,
         follow,
+        customers,
         ..
     } = &c.kind
     else {
         return Err(Denied::new(503, "no channel"));
     };
     // `/КАНАЛ/ХОСТ/ПУТЬ`: правила сравнивают путь после хоста.
+    // `/КАНАЛ/КЛИЕНТ/ПУТЬ`: ключ и хост — те, что записаны.
+    let (customer, rest) = match customers {
+        Some(_) => {
+            let (id, path) = split(rest);
+            let path = if path.is_empty() { "/" } else { path };
+            (Some(core.customer(c, id)?), path)
+        }
+        None => (None, rest),
+    };
+    let key = customer.as_ref().map(|c| c.key.as_str());
     let (host, rest) = match to {
+        To::Any(_) if let Some(own) = &customer => (own.host.as_deref(), rest),
         To::Any(domain) => {
             let (host, path) = split(rest);
             if !policy::host_matches(domain, host) {
@@ -590,7 +636,7 @@ fn forward(
         Denied::new(503, "the key of this channel is not set or gives no token")
     };
     // Ключ — до квоты: пока его нет, она не тратится, запрос не уйдёт.
-    let own = core.headers(c).map_err(no_key)?;
+    let own = core.headers(c, key).map_err(no_key)?;
     let http = core.identity(c).map_err(no_key)?;
     let http = http.as_deref().unwrap_or(&core.http);
     let day = unix() / DAY;
@@ -627,7 +673,7 @@ fn forward(
     let mut url = match host {
         Some(host) => format!("https://{host}"),
         None => core
-            .address(to, &["https://", "http://127.0.0.1:"])
+            .address(to, &["https://", "http://127.0.0.1:"], key)
             .map_err(no_key)?,
     };
     if rule.is_some() {
@@ -644,7 +690,7 @@ fn forward(
     };
     let filled = match rule {
         Some(rule) => rule
-            .fill(&r.body, |name| core.secret(name))
+            .fill(&r.body, |name| core.key(name, key))
             .map_err(no_key)?,
         None => None,
     };
@@ -684,7 +730,7 @@ fn forward(
         headers: asked.iter().map(|(n, v)| (*n, v.as_str())).collect(),
         method,
     };
-    if let Some((rule, key)) = socket {
+    if let Some((rule, asked_key)) = socket {
         let own_key = ws::new_key().map_err(no_key)?;
         headers.extend([
             ("Connection", "Upgrade"),
@@ -714,7 +760,7 @@ fn forward(
         }
         let mut head = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
-            ws::accept(&key)
+            ws::accept(&asked_key)
         );
         if let Some(v) = named("sec-websocket-protocol").filter(|v| !leaks(&hidden, v.as_bytes())) {
             head.push_str(&format!("Sec-WebSocket-Protocol: {v}\r\n"));
@@ -731,6 +777,7 @@ fn forward(
             rules,
             opened: rule,
             hidden: &hidden,
+            key,
         };
         let why = ws::run(stream, reply.into_duplex(), &mut judge);
         say!("{}: {shown}: {why}", c.name);
@@ -1058,6 +1105,8 @@ struct Messages<'a> {
     rules: &'a [rules::Rule],
     opened: &'a rules::Rule,
     hidden: &'a [String],
+    /// Ключ клиента, если канал с `customers`.
+    key: Option<&'a str>,
 }
 
 impl ws::Judge for Messages<'_> {
@@ -1065,7 +1114,7 @@ impl ws::Judge for Messages<'_> {
         let name = &self.c.name;
         let (rule, charge) = rules::admit_message(name, self.rules, self.opened, text, &data)?;
         let filled = rule
-            .fill(&data, |name| self.core.secret(name))
+            .fill(&data, |name| self.core.key(name, self.key))
             .map_err(|e| {
                 say!("ERROR: {name}: {e}");
                 Denied::new(503, "the key of this channel is not set")
@@ -1373,7 +1422,7 @@ per_target_day = 5
     }
 
     /// Что вернула бы программа `app` на этот запрос.
-    fn ask(gate: &Gate, app: usize, raw: &str) -> String {
+    pub fn ask(gate: &Gate, app: usize, raw: &str) -> String {
         let (mut client, server) = pair();
         client.write_all(raw.as_bytes()).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
