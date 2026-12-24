@@ -635,7 +635,7 @@ pub fn wakes() -> bool {
 /// Когда сети нужен опрос без событий, но не позже `until`: сроки TCP. Реже
 /// идут остальные (DHCP, SLAAC) — секунды, им хватит и `until`.
 pub fn next_before(until: u64) -> u64 {
-    if TOUCHED.load(Ordering::Relaxed) || mailbox::waiting() {
+    if touched() {
         return 0;
     }
     let due = NET.with(|net| net.as_ref().and_then(|n| n.sockets.next_egress()));
@@ -663,6 +663,11 @@ fn each_device(f: impl Fn(&NetDevice)) {
             net.links.iter().for_each(|l| f(&l.device));
         }
     });
+}
+
+/// Другое ядро ждёт опроса сети: оно читало или писало соединение.
+pub fn touched() -> bool {
+    TOUCHED.load(Ordering::Relaxed) || mailbox::waiting()
 }
 
 /// В петле остались кадры: сеть нужно опросить, не засыпая.
