@@ -132,6 +132,10 @@ struct History {
     patients: BTreeMap<String, Patient>,
     /// Выкатки: секунды, время, слова.
     releases: Vec<(i64, String, String)>,
+    /// Последним запущен прежний выпуск: откатывать его — значит вернуть сломанный.
+    returned: bool,
+    /// Выпуск последней загрузки: `None` — о ней ещё ничего не сказано.
+    booted: Option<String>,
     /// Запуски без остановки перед ними.
     unclean: Vec<String>,
 }
@@ -152,6 +156,17 @@ fn command(line: &str) -> Option<String> {
         Some((head, _)) => format!("{}=...", clean(head)),
         None => clean(line),
     })
+}
+
+/// Что загрузилось и на пробу ли: `slot A: release 1acf, trial boot 1 of 2 (9 KiB), signature ok`.
+fn booted(message: &str) -> Option<(String, bool)> {
+    if message.ends_with(": no release in effect: image bundle") {
+        return Some(("the release of the image".into(), false));
+    }
+    let rest = message.strip_prefix("slot ")?.split_once(": ")?.1;
+    let rest = rest.strip_prefix("release ")?.strip_suffix(", signature ok")?;
+    let id = rest.split([',', ' ']).next().filter(|id| !id.is_empty())?;
+    Some((format!("release {}", clean(id)), rest.contains(", trial boot ")))
 }
 
 impl History {
@@ -210,8 +225,20 @@ impl History {
             self.journal(message, s, at);
             return false;
         }
+        // Подписанный журнал включают в манифесте, эти строки есть всегда.
+        if subsystem == "release" && let Some((id, trial)) = booted(message) {
+            let known = self.booted.replace(id.clone());
+            if trial || known.is_some_and(|k| k != id) {
+                let what = format!("{id} started{}", if trial { " on trial" } else { "" });
+                self.releases.push((s, at.into(), what.clone()));
+                self.returned = !trial;
+                self.event(at, Kind::Change, what);
+            }
+            return false;
+        }
         if message.starts_with("manifest replaced without a reboot") {
             self.releases.push((s, at.into(), "a release without a reboot".into()));
+            self.returned = false;
             self.event(at, Kind::Change, clean(message));
             return false;
         }
@@ -311,6 +338,7 @@ impl History {
         };
         if ["release live", "release set", "release: live"].iter().any(|w| what.starts_with(w)) {
             self.releases.push((s, at.into(), what.clone()));
+            self.returned = false;
         }
         self.event(at, Kind::Change, what);
     }
@@ -345,7 +373,10 @@ fn crash(host: &str, name: &str, c: &Crash, h: &History) -> Finding {
     let release = h.releases.iter().rev().find(|(s, ..)| *s <= c.first);
     if let Some((s, at, what)) = release.filter(|(s, ..)| c.first - s <= AFTER_RELEASE_S) {
         f.details.push(format!("it began {} s after \"{what}\" ({at})", c.first - s));
-        f.next.push(format!("wsos rollback {host}"));
+        // Виноватый выпуск уже сменили: откат ушёл бы не от него.
+        if !h.returned && h.releases.last().is_some_and(|(last, ..)| last == s) {
+            f.next.push(format!("wsos rollback {host}"));
+        }
     }
     if memory.is_some() {
         f.next.push(format!("ssh {host} budgets"));
@@ -580,6 +611,31 @@ mod tests {
         ]);
         assert!(r.contains("it began 60 s after \"release: live: 1acf as generation 1\""), "{r}");
         assert!(!r.contains("Spectre"), "{r}");
+    }
+
+    #[test]
+    fn releases_are_seen_without_the_journal() {
+        let boot = |minute, msg: &str| rec(minute, 1, "info", "release", "kernel", msg);
+        let r = told(&[
+            boot(1, "slot A: release 1acf (9 KiB), signature ok"),
+            boot(3, "slot B: release 2bcd, trial boot 1 of 2 (9 KiB), signature ok"),
+            rec(4, 1, "warning", "user", "kernel", "app: exited with code 3, restarting in 1000 ms"),
+        ]);
+        assert!(r.contains("next: wsos rollback box"), "{r}");
+        let r = told(&[
+            boot(1, "slot A: release 1acf (9 KiB), signature ok"),
+            boot(3, "slot B: release 2bcd, trial boot 1 of 2 (9 KiB), signature ok"),
+            rec(4, 1, "warning", "user", "kernel", "app: exited with code 3, restarting in 1000 ms"),
+            boot(6, "slot A: release 1acf (9 KiB), signature ok"),
+            rec(7, 1, "warning", "user", "kernel", "app: exited with code 5, restarting in 1000 ms"),
+            boot(8, "slot A: release 1acf (9 KiB), signature ok"),
+        ]);
+        assert!(r.contains("it began 60 s after \"release 2bcd started on trial\" (12-24 10:03:00)"), "{r}");
+        // Сломанный выпуск уже сменили: откат вернул бы его.
+        assert!(!r.contains("wsos rollback"), "{r}");
+        // Возврат — перемена, а перезагрузка в тот же выпуск — нет.
+        assert!(r.contains("  12-24 10:06:00 > release 1acf started\n"), "{r}");
+        assert_eq!(r.matches("> release 1acf started").count(), 1, "{r}");
     }
 
     #[test]

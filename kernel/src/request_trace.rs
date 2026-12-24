@@ -541,7 +541,8 @@ impl Follow {
                         continue;
                     }
                     if first {
-                        since = Some(since.map_or(r.start_us, |s| s.min(r.start_us)));
+                        let from = digest::since(start > 0, r.start_us, r.total_us.into());
+                        since = Some(since.map_or(from, |s| s.min(from)));
                     }
                     counted += 1;
                     sum.add(

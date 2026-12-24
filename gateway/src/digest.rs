@@ -271,9 +271,26 @@ impl Digest {
     }
 }
 
+/// С какого времени память помнит все запросы, если `start_us` и `total_us` —
+/// её самый ранний запрос. Записи идут по окончанию: когда прежние вытеснены
+/// (`pushed_out`), долгий запрос начался раньше, чем помнятся остальные, и
+/// отрезок от его начала занизил бы частоту.
+pub fn since(pushed_out: bool, start_us: u64, total_us: u64) -> u64 {
+    if pushed_out { start_us.saturating_add(total_us) } else { start_us }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_request_does_not_stretch_the_time() {
+        // 2000 запросов по 1 мс за 0,4 с и один в 600 мс, законченный с ними.
+        let all = (0..2000u64).map(|i| (1_000_000 + i * 200, 1_000)).chain([(500_000, 600_000)]);
+        let first = |pushed_out| all.clone().map(|(start, total)| since(pushed_out, start, total)).min();
+        assert_eq!(first(true), Some(1_001_000));
+        assert_eq!(first(false), Some(500_000));
+    }
     use alloc::format;
 
     fn done(path: &str, status: u16, marks: [u32; MARKS], total_us: u32) -> Finished<'_> {

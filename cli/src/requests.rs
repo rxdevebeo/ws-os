@@ -287,7 +287,7 @@ impl View for Requests {
                 .add(Tone::Plain, " req/s  ")
                 .pair("errors", count_tone(all.errors), format!("{:.0}", all.errors))
                 .pair("4xx", Tone::Value, format!("{:.0}", all.refused))
-                .add(Tone::Dim, format!("{host}, last {}", duration(seconds))),
+                .add(Tone::Dim, format!("{host}, last {}", if seconds < 1.0 { "part of a second".into() } else { duration(seconds) })),
             Line::of(Tone::Label, " Latency:  ")
                 .pair("p50", Tone::Value, time(all.quantile(0.5)))
                 .pair("p95", Tone::Value, time(all.quantile(0.95)))
