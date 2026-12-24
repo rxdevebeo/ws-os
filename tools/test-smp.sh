@@ -38,7 +38,10 @@ run() {
     cpus=$(value cpus) one=$(value "one us") two=$(value "two us") par=$(value "parallel x100") late=$(value "late us")
     [[ $cpus == "$1" ]] || fail "программа видит $cpus CPU вместо $1"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после программы"
-    ap_runs=$(metric ap_runs) evictions=$(metric ap_evictions) ap_syscalls=$(metric ap_syscalls) own=$(($(value naps) + 6 * $(value events) + 7 * $(value queries)))
+    ap_runs=$(metric ap_runs) evictions=$(metric ap_evictions) ap_syscalls=$(metric ap_syscalls) own=$(($(value naps) + 6 * $(value events) + 8 * $(value queries)))
+    # Чтений соединения, ушедших на CPU 0: ядро пишет их при выходе программы.
+    recv_cpu0=$(grep -a 'smp\[[0-9]*\]: of them on CPU 0' "$log" | grep -o '\b45x[0-9]*' | cut -dx -f2 || true)
+    queries=$(value queries)
     kill $qemu; wait $qemu 2>/dev/null || true
 }
 
@@ -47,6 +50,7 @@ run 4
 # Половина ожиданий: отдельное опаздывает и из-за занятого компьютера.
 ((late < 4000)) || fail "ожидание в 1 мс опаздывает на $late мкс: CPU 0 проспал чужой таймер"
 ((ap_syscalls >= own * 9 / 10)) || fail "другие ядра выполнили $ap_syscalls вызовов, а коротких вызовов было $own: они идут через CPU 0"
+((${recv_cpu0:-0} < queries / 10)) || fail "через CPU 0 прошло $recv_cpu0 чтений соединения из $((2 * queries))"
 ((evictions > 0)) || fail "ap_evictions=0: читатель не выводился из программы при подмене страницы"
 # Степень параллельности, а не «двое против одного»: скорость эмуляции
 # (TCG) плавает между запусками и внутри одного, и сравнение времени двух

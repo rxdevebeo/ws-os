@@ -795,7 +795,7 @@ fn peek(
 ) -> Option<i64> {
     let mut data = [0u8; 256];
     let out = data.get_mut(..len as usize).filter(|d| !d.is_empty())?;
-    if addr != 0 || flags & !(MSG_PEEK | MSG_DONTWAIT) != 0 {
+    if addr != 0 || flags & !(MSG_PEEK | MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
         return None;
     }
     let f = file(proc, fd)?;
@@ -844,8 +844,9 @@ fn recv(
     if flags & MSG_PEEK != 0 {
         return peek(proc, mem, fd, buf, len, flags, addr);
     }
-    // Адрес отправителя и прочие флаги — на CPU 0.
-    if addr != 0 || flags & !MSG_DONTWAIT != 0 {
+    // Адрес отправителя и прочие флаги — на CPU 0. `MSG_NOSIGNAL` для чтения
+    // ничего не значит, но с ним читает каждый запрос Bun.
+    if addr != 0 || flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
         return None;
     }
     // Ждавший вызов читает тот же файл, даже если дескриптор уже закрыт.

@@ -38,8 +38,9 @@ const NAPS: u64 = 20_000;
 /// Обменов через eventfd, в каждом по шесть вызовов: запись, poll и чтение
 /// у двух потоков.
 const EVENTS: u64 = 5_000;
-/// Кругов по семь вызовов: случайные байты, адрес и вид сокета, запись в лог,
-/// взгляд на байт без чтения, флаги файла — спросить и поставить.
+/// Кругов по восемь вызовов: случайные байты, адрес и вид сокета, запись в лог,
+/// взгляд на байт без чтения, флаги файла — спросить и поставить, чтение
+/// пустого соединения так, как читает Bun.
 const QUERIES: u64 = 5_000;
 const SYS_SOCKETPAIR: usize = 53;
 const SYS_RECVFROM: usize = 45;
@@ -142,7 +143,7 @@ fn queries() {
         let mut random = [0u64; 2];
         let mut name = [0u16; 14];
         let (mut name_len, mut kind, mut kind_len) = (28u32, 0u32, 4u32);
-        let mut first = 0u8;
+        let (mut first, mut unread) = (0u8, 0u8);
         // SAFETY: буферы на стеке, их размеры переданы.
         let r = unsafe {
             [
@@ -177,9 +178,19 @@ fn queries() {
                 // F_GETFL: O_RDWR; F_SETFL.
                 syscall3(SYS_FCNTL, fd, 3, 0),
                 syscall3(SYS_FCNTL, fd, 4, 2),
+                // MSG_DONTWAIT | MSG_NOSIGNAL: данных нет.
+                syscall6(
+                    SYS_RECVFROM,
+                    pair[1] as usize,
+                    core::ptr::addr_of_mut!(unread) as usize,
+                    1,
+                    0x4040,
+                    0,
+                    0,
+                ),
             ]
         };
-        let ok = r == [16, 0, 0, 1, 1, 2, 0]
+        let ok = r == [16, 0, 0, 1, 1, 2, 0, -11]
             && random != last
             && name[0] == 1
             && (kind, kind_len) == (1, 4)
