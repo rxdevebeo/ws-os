@@ -3,7 +3,8 @@
 # (kernel/src/blk/cancel_test.rs). Диск virtio (blk и scsi) замолкает при
 # полной очереди: отмена пачки не должна останавливать таймер, а очередь
 # после сброса должна ожить. Порт AHCI освобождается, если читатель ушёл
-# после завершения команды. Около минуты на шину.
+# после завершения команды, а после сбоя линии SATA порт сбрасывает её и
+# читает дальше. Около минуты на шину.
 #   DISK_CANCEL_IMG  готовый образ вместо сборки
 #   DISK_CANCEL_BUS  шины через пробел (по умолчанию «blk scsi»)
 set -euo pipefail
@@ -51,7 +52,8 @@ for bus in ${DISK_CANCEL_BUS:-blk scsi}; do
     throttle 0
     wait_log "disk-cancel: done" 90
     stop
-    if grep -aq "FAIL disk-cancel" "$log" || ! grep -aq "disk-cancel: AHCI passed" "$log"; then
+    if grep -aq "FAIL disk-cancel" "$log" || ! grep -aq "disk-cancel: AHCI passed" "$log" ||
+        ! grep -aq "disk-cancel: AHCI link reset passed" "$log"; then
         grep -a "disk-cancel" "$log" >&2
         exit 1
     fi

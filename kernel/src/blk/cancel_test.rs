@@ -133,6 +133,31 @@ fn finished_command(disk: &AhciDisk) -> Check {
     Err("every command finished at once")
 }
 
+/// Сбой линии SATA: команда отвечает ошибкой, порт сбрасывает линию, и диск
+/// читается снова — теми же данными.
+fn broken_link(disk: &AhciDisk) -> Check {
+    let read = |buf: &mut [u8; BLOCK]| {
+        let mut read = pin!(disk.read_blocks(0, buf));
+        poll_for(read.as_mut(), 20_000_000)
+    };
+    let (mut before, mut after) = ([0; BLOCK], [0xff; BLOCK]);
+    if !matches!(read(&mut before), Some(Ok(()))) {
+        return Err("read before the failure");
+    }
+    disk.break_next();
+    match read(&mut after) {
+        Some(Err(_)) => {}
+        Some(Ok(())) => return Err("a broken command reported success"),
+        None => return Err("a broken command never finished"),
+    }
+    match read(&mut after) {
+        Some(Ok(())) if after == before => Ok(()),
+        Some(Ok(())) => Err("other data after the link reset"),
+        Some(Err(_)) => Err("read after the link reset"),
+        None => Err("the port stays busy after the link reset"),
+    }
+}
+
 fn report(what: &str, result: Check) {
     match result {
         Ok(()) => log!("test", "disk-cancel: {what} passed"),
@@ -153,8 +178,9 @@ pub fn run() {
     super::give_back(found);
     report(
         "AHCI",
-        ahci.map_or(Err("no disk"), |disk| finished_command(&disk)),
+        ahci.as_ref().map_or(Err("no disk"), finished_command),
     );
+    report("AHCI link reset", ahci.as_ref().map_or(Err("no disk"), broken_link));
     report("virtio", virtio.map_or(Err("no disk"), silent_disk));
     log!("test", "disk-cancel: done");
 }

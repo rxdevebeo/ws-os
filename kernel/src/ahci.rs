@@ -56,6 +56,7 @@ mod port {
     pub const TFD: usize = 0x20;
     pub const SIG: usize = 0x24;
     pub const SSTS: usize = 0x28;
+    pub const SCTL: usize = 0x2C;
     pub const SERR: usize = 0x30;
     pub const CI: usize = 0x38;
 
@@ -67,6 +68,13 @@ mod port {
     pub const CMD_CR: u32 = 1 << 15;
     /// Ошибка из регистра состояния устройства (Task File Error Status).
     pub const IS_TFES: u32 = 1 << 30;
+    /// Сбой линии SATA (IFS) и обращения контроллера к памяти (HBDS, HBFS).
+    /// Команды после них стоят, а в TFD ошибки нет.
+    pub const IS_BROKEN: u32 = 1 << 27 | 1 << 28 | 1 << 29;
+    pub const IS_FAILED: u32 = IS_TFES | IS_BROKEN;
+    /// SCTL.DET: 1 — сброс линии (COMRESET), 0 — установка связи.
+    pub const SCTL_DET: u32 = 0xF;
+    pub const SCTL_COMRESET: u32 = 1;
     /// Пришёл FIS Device-to-Host Register: команда без PIO завершена.
     pub const IS_DHRS: u32 = 1 << 0;
     pub const TFD_ERR: u32 = 1 << 0;
@@ -103,6 +111,14 @@ const PRDT_OFFSET: u64 = 0x80;
 
 const RESET_TIMEOUT_US: u64 = 1_000_000;
 const LINK_TIMEOUT_US: u64 = 1_000_000;
+/// Порт после ошибки обычно останавливается сразу: столько его ждут на месте.
+const STOP_SPIN_US: u64 = 1_000;
+/// Сколько держать сброс линии (по спецификации — не меньше 1 мс).
+const COMRESET_US: u64 = 2_000;
+/// Сколько ждать диск после сброса линии: он может раскручиваться.
+const REVIVE_TIMEOUT_US: u64 = 10_000_000;
+/// Как часто пробовать ещё раз, если диск не вернулся.
+const REVIVE_EVERY_US: u64 = 30_000_000;
 /// Сколько ждать, пока порт с объявленным в PI устройством покажет хоть
 /// какой-то DET. Пустой порт остаётся на 0 (так делает VMware: в PI у него
 /// все 30 портов, а у пустых SSTS = 0), и полный LINK_TIMEOUT_US на каждом
@@ -273,6 +289,19 @@ struct Hba {
     dma64: bool,
 }
 
+/// Восстановление порта, по шагу за вызов: ждать на месте нельзя, это CPU 0.
+#[derive(Clone, Copy)]
+enum Repair {
+    /// Список команд останавливается; `reset` — затем сбросить линию.
+    Stopping { deadline: u64, reset: bool },
+    /// Линия в сбросе до `until`.
+    Resetting { until: u64 },
+    /// Диск устанавливает связь и сообщает о готовности.
+    Linking { deadline: u64 },
+    /// Не вернулся; следующая попытка — в `next`.
+    Off { next: u64 },
+}
+
 struct Port {
     hba: Mmio,
     port_no: usize,
@@ -287,10 +316,13 @@ struct Port {
     /// Читатель ушёл (соединение оборвано), а его команда ещё выполняется:
     /// промежуточный буфер нельзя отдавать, пока она не завершится.
     abandoned: bool,
-    /// Порт не остановился при перезапуске (`PxCMD.CR` не снялся): команда
-    /// может ещё читать или писать общие буферы. До остановки — ни новых
-    /// команд, ни обращений к буферам ([`Port::usable`]).
-    wedged: bool,
+    /// Порт приводят в порядок после ошибки ([`Port::mend`]). Команда может
+    /// ещё читать или писать общие буферы: до конца — ни новых команд, ни
+    /// обращений к буферам ([`Port::usable`]).
+    repair: Option<Repair>,
+    /// Проверка восстановления: следующая команда — как со сбоем линии.
+    #[cfg(feature = "disk-cancel-test")]
+    break_next: bool,
     /// Результат завершённой команды для читателя.
     result: Option<Result<(), AhciError>>,
     /// Читатель, ждущий завершения команды.
@@ -662,7 +694,7 @@ fn attach(
     regs.write(port::SERR, u32::MAX);
     regs.write(port::CMD, regs.read(port::CMD) | port::CMD_ST);
     if msi {
-        regs.write(port::IE, port::IS_DHRS | port::IS_TFES);
+        regs.write(port::IE, port::IS_DHRS | port::IS_FAILED);
     }
 
     let mut port = Port {
@@ -675,7 +707,9 @@ fn attach(
         busy: false,
         running: false,
         abandoned: false,
-        wedged: false,
+        repair: None,
+        #[cfg(feature = "disk-cancel-test")]
+        break_next: false,
         result: None,
         completion: None,
         started_us: 0,
@@ -721,17 +755,93 @@ fn attach(
 }
 
 impl Port {
-    /// Можно ли трогать общие буферы и запускать команду. Порт, который не
-    /// остановился при перезапуске, проверяется заново: остановился —
-    /// запускается.
+    /// Можно ли трогать общие буферы и запускать команду.
     fn usable(&mut self) -> Result<(), AhciError> {
-        if self.wedged {
-            if self.regs.read(port::CMD) & port::CMD_CR != 0 {
-                return Err(AhciError::NotStopped);
-            }
-            self.restart();
+        self.mend();
+        match self.repair {
+            None => Ok(()),
+            Some(_) => Err(AhciError::NotStopped),
         }
-        Ok(())
+    }
+
+    /// Стоит ли ждать: порт восстанавливается или устройство занято.
+    fn pending(&mut self) -> bool {
+        self.mend();
+        match self.repair {
+            None => self.device_busy(),
+            Some(Repair::Off { .. }) => false,
+            Some(_) => true,
+        }
+    }
+
+    /// Шаг восстановления, если оно идёт.
+    fn mend(&mut self) {
+        let Some(step) = self.repair else { return };
+        let regs = self.regs;
+        let now = time::uptime_us();
+        let running = regs.read(port::CMD) & port::CMD_CR != 0;
+        self.repair = match step {
+            Repair::Stopping { reset, .. } if !running => {
+                if reset || self.device_busy() {
+                    self.reset_link(now)
+                } else {
+                    self.restart();
+                    return;
+                }
+            }
+            Repair::Stopping { deadline, .. } if now < deadline => return,
+            Repair::Stopping { .. } => self.reset_link(now),
+            Repair::Resetting { until } if now < until => return,
+            Repair::Resetting { .. } => {
+                regs.write(port::SCTL, regs.read(port::SCTL) & !port::SCTL_DET);
+                Some(Repair::Linking {
+                    deadline: now + REVIVE_TIMEOUT_US,
+                })
+            }
+            Repair::Linking { deadline } => {
+                let linked = regs.read(port::SSTS) & 0xF == port::DET_PRESENT;
+                if linked {
+                    // Пока записана смена связи, TFD и SIG не обновляются.
+                    regs.write(port::SERR, u32::MAX);
+                }
+                if linked
+                    && !running
+                    && !self.device_busy()
+                    && regs.read(port::SIG) == port::SIG_ATA
+                {
+                    self.restart();
+                    return;
+                }
+                if now < deadline {
+                    return;
+                }
+                log!(
+                    "ahci",
+                    "ERROR: port {}: the disk did not come back after a link reset (SSTS {:#x}, TFD {:#x}, CMD {:#x})",
+                    self.port_no,
+                    regs.read(port::SSTS),
+                    regs.read(port::TFD),
+                    regs.read(port::CMD)
+                );
+                Some(Repair::Off {
+                    next: now + REVIVE_EVERY_US,
+                })
+            }
+            Repair::Off { next } if now < next => return,
+            Repair::Off { .. } => self.reset_link(now),
+        };
+    }
+
+    /// Сброс линии: снимает и зависшее устройство, и порт, который не
+    /// останавливается.
+    fn reset_link(&mut self, now: u64) -> Option<Repair> {
+        let regs = self.regs;
+        log!("ahci", "port {}: resetting the link", self.port_no);
+        let sctl = regs.read(port::SCTL) & !port::SCTL_DET;
+        regs.write(port::SCTL, sctl | port::SCTL_COMRESET);
+        Some(Repair::Resetting {
+            until: now + COMRESET_US,
+        })
     }
 
     /// Запускает остановленный порт.
@@ -740,7 +850,7 @@ impl Port {
         regs.write(port::SERR, u32::MAX);
         self.clear_interrupt();
         regs.write(port::CMD, regs.read(port::CMD) | port::CMD_ST);
-        self.wedged = false;
+        self.repair = None;
         log!("ahci", "port {} restarted after error", self.port_no);
     }
 
@@ -827,7 +937,9 @@ impl Port {
     /// или ошибки порт перезапускается.
     fn check(&mut self) -> Option<Result<(), AhciError>> {
         let regs = self.regs;
-        let failed = regs.read(port::IS) & port::IS_TFES != 0;
+        let is = regs.read(port::IS);
+        let broken = is & port::IS_BROKEN != 0 || self.told_to_break();
+        let failed = broken || is & port::IS_TFES != 0;
         if !failed && regs.read(port::CI) & 1 != 0 {
             if time::uptime_us() - self.started_us <= COMMAND_TIMEOUT_US {
                 return None;
@@ -838,7 +950,7 @@ impl Port {
                 tfd: regs.read(port::TFD),
                 serr: regs.read(port::SERR),
             };
-            self.recover();
+            self.recover(true);
             return Some(Err(err));
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -848,7 +960,7 @@ impl Port {
                 tfd,
                 serr: regs.read(port::SERR),
             };
-            self.recover();
+            self.recover(broken);
             return Some(Err(err));
         }
         self.clear_interrupt();
@@ -862,6 +974,17 @@ impl Port {
             }));
         }
         Some(Ok(()))
+    }
+
+    /// Просила ли проверка счесть законченную команду сбоем линии.
+    #[cfg(feature = "disk-cancel-test")]
+    fn told_to_break(&mut self) -> bool {
+        self.regs.read(port::CI) & 1 == 0 && core::mem::take(&mut self.break_next)
+    }
+
+    #[cfg(not(feature = "disk-cancel-test"))]
+    fn told_to_break(&mut self) -> bool {
+        false
     }
 
     /// Сбрасывает флаги прерывания порта и HBA, чтобы следующее завершение
@@ -915,29 +1038,20 @@ impl Port {
     }
 
     /// Перезапускает порт после ошибки или зависшей команды: остановка ST
-    /// сбрасывает CI, затем очищаются ошибки и порт запускается снова. Не
-    /// остановился — не запускается: см. [`Port::wedged`].
-    fn recover(&mut self) {
+    /// сбрасывает CI, затем очищаются ошибки и порт запускается снова.
+    /// `reset` — перезапуска мало, нужен ещё сброс линии. Не хватило
+    /// [`STOP_SPIN_US`] — остальное сделает [`Port::mend`] перед следующей
+    /// командой.
+    fn recover(&mut self, reset: bool) {
         let regs = self.regs;
         regs.write(port::CMD, regs.read(port::CMD) & !port::CMD_ST);
-        let stopped = regs.wait(
-            port::CMD,
-            port::CMD_CR,
-            0,
-            RESET_TIMEOUT_US,
-            "command list stop",
-        );
-        if stopped.is_ok() {
-            self.restart();
-            return;
-        }
-        self.wedged = true;
+        let _ = regs.wait(port::CMD, port::CMD_CR, 0, STOP_SPIN_US, "command list stop");
+        self.repair = Some(Repair::Stopping {
+            deadline: time::uptime_us() + RESET_TIMEOUT_US,
+            reset,
+        });
+        self.mend();
         self.clear_interrupt();
-        log!(
-            "ahci",
-            "ERROR: port {} did not stop after an error: off until it does",
-            self.port_no
-        );
     }
 }
 
@@ -1001,7 +1115,7 @@ impl AhciDisk {
         let mut guard = self.acquire().await;
         // Занятое устройство ждём сном, не кручением на CPU 0 (до COMMAND_TIMEOUT_US).
         let deadline = time::uptime_us() + COMMAND_TIMEOUT_US;
-        while with_port(no, |port| port.device_busy()) && time::uptime_us() < deadline {
+        while with_port(no, Port::pending) && time::uptime_us() < deadline {
             crate::timer::sleep_ms(1).await;
         }
         with_port(no, |port| {
@@ -1149,7 +1263,7 @@ impl AhciDisk {
         let regs = p.regs;
         let t0 = time::uptime_us();
         let result = loop {
-            if regs.read(port::IS) & port::IS_TFES != 0 {
+            if regs.read(port::IS) & port::IS_FAILED != 0 {
                 break Err(AhciError::Device {
                     tfd: regs.read(port::TFD),
                     serr: regs.read(port::SERR),
@@ -1185,6 +1299,12 @@ impl AhciDisk {
     #[cfg(feature = "disk-cancel-test")]
     pub fn command_running(&self) -> bool {
         with_port(self.port_no, |port| port.running)
+    }
+
+    /// Следующая команда закончится как со сбоем линии SATA.
+    #[cfg(feature = "disk-cancel-test")]
+    pub fn break_next(&self) {
+        with_port(self.port_no, |port| port.break_next = true);
     }
 
     /// Порт свободен: ни команды, ни очереди. Без ожидания замка: отчёт о
