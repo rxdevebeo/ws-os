@@ -28,6 +28,9 @@ if ($script === null && is_file($root . $path)) {
 if ($script === null) { $script = $front; $info = $front === '/index.php' ? '' : $info; }
 if (!str_starts_with((string) realpath($root . $script), '/app/')) { http_response_code(404); return true; }
 if (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') { $_SERVER['HTTPS'] = 'on'; }
+// php -S сообщает порт экземпляра, а он у каждого свой: GLPI строит по нему имя
+// куки сеанса. Нужен тот, что видит посетитель.
+$_SERVER['SERVER_PORT'] = preg_match('/:(\d+)$/', $_SERVER['HTTP_HOST'] ?? '', $m) ? $m[1] : (isset($_SERVER['HTTPS']) ? '443' : '80');
 $_SERVER['PHP_CLI_ROUTER'] = true;
 $_SERVER['SCRIPT_NAME'] = $script;
 $_SERVER['PHP_SELF'] = $script . $info;
