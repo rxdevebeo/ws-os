@@ -293,6 +293,49 @@ request = "GET /v1/balance"
 An access key next to the signature is set as usual, with `secret` and `header`
 of the channel. Schemes with several rounds of hashing do not fit this template.
 
+## Incoming signatures: `verify`
+
+Some services sign what they send you with the same key that opens their whole
+API: the bot token, the secret of the application. The key stays in the
+gateway, and the program asks it whether the signature is right:
+
+```toml
+[app.shop]
+listen = 7001
+verify = ["webapp", "meta", "slack"]
+
+[verify.webapp]
+secret = "telegram_token"
+scheme = "telegram-mini-app"
+
+[verify.meta]
+secret = "meta_app_secret"
+header = "X-Hub-Signature-256: sha256={}"
+
+[verify.slack]
+secret = "slack_signing_secret"
+text = "v0:{time}:{body}"
+header = "X-Slack-Signature: v0={}"
+time_header = "X-Slack-Request-Timestamp"
+```
+
+The program sends `POST /verify/NAME` with the body and the headers exactly as
+they came. The answer is `200 {"valid":true}` or `403 {"valid":false,"error":…}`.
+The gateway does not tell the right signature, so a captured program cannot
+forge one.
+
+| Key | What it sets |
+| --- | --- |
+| `scheme` | `"telegram-mini-app"`: the body is `initData`. `"telegram-login"`: the body is the query string of the Login Widget. Without `scheme` the signature is in a header |
+| `header` | The header with `{}` in place of the signature |
+| `text` | What is signed: `{body}` (by default) and `{time}` with fixed text |
+| `time_header`, `time` | The header with the time that `text` covers, in seconds `"s"` (by default) or milliseconds `"ms"` |
+| `max_age` | Older data is refused: `"5m"` by default, `"1d"` for Telegram. Without a time the same request can be sent again: remember its number |
+| `key`, `hash`, `output` | As in [HMAC](#signatures-hmac) |
+
+The body is at most 256 KiB. If a service gives a separate secret only for
+signatures, the program may hold that secret itself.
+
 ## Alerts and logs: `merge`
 
 `POST /alerts` with text (up to 8 KiB) or a JSON object with a `text` field. The

@@ -75,6 +75,14 @@ pub enum Clock {
 }
 
 impl Clock {
+    /// Время из запроса; [`Clock::Iso`] сюда не доходит — его нет в правилах.
+    pub fn read(self, n: u64) -> Duration {
+        match self {
+            Clock::Millis => Duration::from_millis(n),
+            Clock::Seconds | Clock::Iso => Duration::from_secs(n),
+        }
+    }
+
     fn show(self, now: Duration) -> String {
         let s = now.as_secs();
         match self {
@@ -177,7 +185,7 @@ pub fn sign(
     Ok((url, headers))
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
     let digits: Vec<u32> = text
         .chars()
         .map(|c| c.to_digit(16))

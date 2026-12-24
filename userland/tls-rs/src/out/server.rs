@@ -11,6 +11,7 @@ use super::queue::{self, Queue};
 use super::quota::{Charge, DAY, Denied, Spend};
 use super::rules::{self, Ask, Rule, method_name};
 use super::targets;
+use super::verify;
 use super::ws;
 use super::{Core, json, unix};
 use crate::https::{self, Limits};
@@ -214,7 +215,40 @@ fn channel<'a>(gate: &'a Gate, app: &App, target: &str) -> Option<(usize, &'a Ch
         .find(|(_, c)| c.name == name)
 }
 
+/// `POST /verify/ИМЯ` с пришедшим телом и заголовками: верна ли подпись.
+/// Несовпадение — обычное дело: в лог не пишется, соединение живёт дальше.
+fn verified(core: &Core, app: &App, r: &Incoming, name: &str) -> Answer {
+    let v = app
+        .verify
+        .iter()
+        .map(|&i| &core.policy.verify[i])
+        .find(|v| v.name == name)
+        .ok_or_else(|| Denied::new(404, "this app has no such check"))?;
+    if r.method != Method::Post {
+        return Err(Denied::new(405, "only POST is accepted here"));
+    }
+    let wrong = core
+        .secret(&v.secret)
+        .and_then(|key| verify::check(v, &key, super::hmac::now(), &r.headers, &r.body))
+        .map_err(|e| {
+            say!("ERROR: verify {name}: {e}");
+            Denied::new(503, "the key of this check is not set")
+        })?;
+    Ok(Some(match wrong {
+        None => (200, "{\"valid\":true}\n".into()),
+        Some(why) => (
+            403,
+            format!("{{\"valid\":false,\"error\":{}}}\n", json(why)),
+        ),
+    }))
+}
+
 fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answer {
+    if let Some(name) = r.target.strip_prefix("/verify/")
+        && !gate.core.policy.verify.is_empty()
+    {
+        return verified(&gate.core, app, r, name);
+    }
     let (i, c) = channel(gate, app, &r.target)
         .ok_or_else(|| Denied::new(404, "this app has no such channel"))?;
     let rest = split(&r.target).1;
@@ -1325,6 +1359,38 @@ per_target_day = 5
             port,
             thread,
         }
+    }
+
+    /// Программа узнаёт, верна ли подпись, и ничего больше; чужая проверка
+    /// ей не дана.
+    #[test]
+    fn an_incoming_signature_is_checked_without_giving_the_key() {
+        let dir = scratch("verify");
+        let core = test_core(
+            &dir,
+            "[app.a]\nlisten = 7001\nverify = [\"shop\", \"none\"]\n[app.b]\nlisten = 7002\nverify = [\"none\"]\n[verify.shop]\nsecret = \"k\"\nheader = \"X-Shop: {}\"\noutput = \"base64\"\n[verify.none]\nsecret = \"no-such\"\nscheme = \"telegram-login\"\n",
+        );
+        std::fs::write(dir.join("secrets/k"), "app secret\n").unwrap();
+        let gate = Gate::new(core, dir.to_str().unwrap());
+        let ask = |app: usize, line: &str, tag: &str| {
+            ask(&gate, app, &format!("{line} HTTP/1.1\r\nHost: out\r\nX-Shop: {tag}\r\nContent-Length: 8\r\n\r\n{{\"id\":1}}"))
+        };
+        let good = "YqD1pswzpynWyJeRb1EN3WgAdomFDWuY9Wxg/X7ac6A=";
+        let out = ask(0, "POST /verify/shop", good);
+        assert!(out.starts_with("HTTP/1.1 200 ") && out.ends_with("{\"valid\":true}\n"), "{out}");
+        let out = ask(0, "POST /verify/shop", &good.replace(&good[..1], "A"));
+        assert!(out.starts_with("HTTP/1.1 403 ") && out.contains("\"valid\":false"), "{out}");
+        assert!(!out.contains(good) && !out.contains("app secret"), "{out}");
+        for (app, line, code) in [
+            (1, "POST /verify/shop", "404"),
+            (0, "POST /verify/shop/x", "404"),
+            (0, "PUT /verify/shop", "405"),
+            (0, "POST /verify/none", "503"),
+        ] {
+            let out = ask(app, line, good);
+            assert!(out.starts_with(&format!("HTTP/1.1 {code} ")), "{line}: {out}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

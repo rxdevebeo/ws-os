@@ -101,6 +101,24 @@ await fetch("http://127.0.0.1:7001/telegram/sendMessage", {
   long polling, keep `timeout` of `getUpdates` below `wait` of the channel.
 - **A bot that writes only to you.** Add `values = ["chat_id=123456"]` to
   `[allow.send]`: a captured application cannot write to anyone else.
+- **Mini Apps and the Login Widget.** Telegram signs the data of the user with
+  the bot token, which the application does not have. Add `verify = ["webapp"]`
+  to `[app.NAME]` and this section, then send `initData` as it came:
+
+  ```toml
+  [verify.webapp]
+  secret = "telegram_token"
+  scheme = "telegram-mini-app"         # or "telegram-login"
+  ```
+
+  ```js
+  const r = await fetch("http://127.0.0.1:7001/verify/webapp", {
+    method: "POST",
+    body: initData,
+  });
+  if (r.status !== 200) return new Response("bad signature", { status: 403 });
+  ```
+
 - **Downloading files.** Add a second channel with
   `to = "https://api.telegram.org/file/bot{telegram_token}"` and a rule
   `GET /*/*`. An answer is at most 4 MiB; `stream = true` removes this limit.
@@ -551,6 +569,9 @@ the log with its reason.
 - **Signatures with a private key** (RSA, ECDSA) for every request.
 - **An OAuth sign-in page.** The gateway works for one user whose refresh token
   you give it; it does not sign in the users of your application.
+- **Incoming signatures made of the address and sorted fields** (Twilio) or
+  with a public key. The gateway checks
+  [an HMAC of the body](technical/EGRESS.md#incoming-signatures-verify).
 - **Keys of your users.** A channel has the keys you set as secrets. A service
   where every customer brings their own bot token is not covered.
 
@@ -559,7 +580,7 @@ the log with its reason.
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
 `final`, `wait`, `stream`, forms with files, all three ways to get a token, the AWS
-and HMAC signatures, fixed headers, a client certificate and messages of a
+and HMAC signatures, incoming signatures, fixed headers, a client certificate and messages of a
 WebSocket. Not checked: the real services (Telegram, Discord,
 Google, Microsoft, AWS and roles of its machines, language model providers) and the
 libraries named above. For the AWS SDK only the format of its requests is

@@ -709,7 +709,7 @@ pub fn amount(text: &str) -> Option<Amount> {
 }
 
 /// Поля формы. Повтор имени — отказ, кроме списков `имя[]`.
-fn form(text: &[u8]) -> Option<Vec<(String, String)>> {
+pub fn form(text: &[u8]) -> Option<Vec<(String, String)>> {
     let text = std::str::from_utf8(text).ok()?;
     let mut out: Vec<(String, String)> = Vec::new();
     if text.is_empty() {

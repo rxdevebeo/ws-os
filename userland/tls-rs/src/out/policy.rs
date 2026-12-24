@@ -5,8 +5,10 @@
 use super::aws;
 use super::hmac::{self, Clock, Form, Part};
 use super::rules::{self, Rule};
+use super::verify::{Scheme, Verify};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 use wsos_manifest::toml::{self, Entry, Section, Value};
 
 #[derive(Debug)]
@@ -16,6 +18,7 @@ pub struct Policy {
     pub roles: Vec<String>,
     pub apps: Vec<App>,
     pub channels: Vec<Channel>,
+    pub verify: Vec<Verify>,
 }
 
 /// Программа и её порт. Кто пришёл, решает ядро: соединиться с портом может
@@ -26,6 +29,8 @@ pub struct App {
     pub listen: u16,
     /// Номера каналов.
     pub channels: Vec<usize>,
+    /// Номера `[verify.*]`, которые ей даны.
+    pub verify: Vec<usize>,
     /// Сколько больших тел программы сейчас в памяти.
     pub large: Arc<AtomicUsize>,
 }
@@ -285,11 +290,11 @@ impl Policy {
         for s in &sections {
             match s.kind.as_str() {
                 "" if s.entries.is_empty() => {}
-                "app" | "allow" | "token" | "aws" | "hmac" => {}
+                "app" | "allow" | "token" | "aws" | "hmac" | "verify" => {}
                 "channel" => channels.push(parse_channel(s, &tokens, &signers)?),
                 _ => {
                     return Err(format!(
-                        "line {}: sections are [app.NAME], [channel.NAME], [allow.NAME], [token.NAME], [aws.NAME] and [hmac.NAME]",
+                        "line {}: sections are [app.NAME], [channel.NAME], [allow.NAME], [token.NAME], [aws.NAME], [hmac.NAME] and [verify.NAME]",
                         s.line
                     ));
                 }
@@ -318,9 +323,18 @@ impl Policy {
         {
             check_refuse(c, s)?;
         }
+        let verify = sections
+            .iter()
+            .filter(|s| s.kind == "verify")
+            .map(parse_verify)
+            .collect::<Result<Vec<_>, _>>()?;
+        // `POST /verify/ИМЯ` и канал с таким именем — один адрес.
+        if !verify.is_empty() && channels.iter().any(|c| c.name == "verify") {
+            return Err("channel verify: the name is taken by [verify.*]".into());
+        }
         let mut apps: Vec<App> = Vec::new();
         for s in sections.iter().filter(|s| s.kind == "app") {
-            let app = parse_app(s, &channels)?;
+            let app = parse_app(s, &channels, &verify)?;
             if apps.iter().any(|a| a.listen == app.listen) {
                 return Err(format!(
                     "line {}: port {} is taken by another app",
@@ -371,7 +385,12 @@ impl Policy {
                 Kind::Merge { .. } | Kind::Lines { .. } => {}
             }
         }
-        if channels.is_empty() {
+        for (i, v) in verify.iter().enumerate() {
+            if !apps.iter().any(|a| a.verify.contains(&i)) {
+                return Err(format!("verify {}: no app names it", v.name));
+            }
+        }
+        if channels.is_empty() && verify.is_empty() {
             return Err("no [channel.NAME]".into());
         }
         for (i, t) in tokens.iter().enumerate() {
@@ -398,6 +417,7 @@ impl Policy {
             tokens,
             apps,
             channels,
+            verify,
         })
     }
 
@@ -963,23 +983,10 @@ fn parse_hmac(s: &Section) -> Result<Hmac, String> {
     Ok(Hmac {
         name: s.name.clone(),
         secret: secret.into(),
-        key: match k.str("key")? {
-            None | Some("text") => Form::Text,
-            Some("hex") => Form::Hex,
-            Some("base64") => Form::Base64,
-            Some(_) => return Err(at("key is text, hex or base64")),
-        },
-        hash: match k.str("hash")? {
-            None | Some("sha256") => Hash::Sha256,
-            Some("sha512") => Hash::Sha512,
-            Some(_) => return Err(at("hash is sha256 or sha512")),
-        },
+        key: key_form(&k).ok_or_else(|| at("key is text, hex or base64"))?,
+        hash: hash(&k).ok_or_else(|| at("hash is sha256 or sha512"))?,
         text,
-        output: match k.str("output")? {
-            None | Some("hex") => Form::Hex,
-            Some("base64") => Form::Base64,
-            Some(_) => return Err(at("output is hex or base64")),
-        },
+        output: output_form(&k).ok_or_else(|| at("output is hex or base64"))?,
         time: match k.str("time")? {
             None | Some("s") => Clock::Seconds,
             Some("ms") => Clock::Millis,
@@ -1244,8 +1251,114 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
     }
 }
 
-fn parse_app(s: &Section, channels: &[Channel]) -> Result<App, String> {
-    let k = Keys::new(s, &["listen", "channels"])?;
+fn parse_verify(s: &Section) -> Result<Verify, String> {
+    let at = |why: &str| format!("line {}: verify {}: {why}", s.line, s.name);
+    const ANY: [&str; 3] = ["secret", "scheme", "max_age"];
+    let named = |scheme| Keys::new(s, &ANY).map(|_| scheme);
+    let any = Keys { section: s };
+    let secret = any.need("secret")?;
+    if !is_secret(secret) {
+        return Err(at("secret is a name from secrets of the manifest"));
+    }
+    let (scheme, age) = match any.str("scheme")? {
+        Some("telegram-mini-app") => (named(Scheme::TelegramMiniApp)?, 86400),
+        Some("telegram-login") => (named(Scheme::TelegramLogin)?, 86400),
+        Some(_) => return Err(at("scheme is telegram-mini-app or telegram-login")),
+        None => (parse_signed_header(s, &at)?, 300),
+    };
+    if matches!(&scheme, Scheme::Header { time: None, .. }) && any.str("max_age")?.is_some() {
+        return Err(at("max_age needs time_header"));
+    }
+    Ok(Verify {
+        name: s.name.clone(),
+        secret: secret.into(),
+        scheme,
+        max_age: Duration::from_secs(any.duration("max_age", age)?.max(1)),
+    })
+}
+
+/// `[verify.*]` без `scheme`: подпись в заголовке запроса.
+fn parse_signed_header(s: &Section, at: &dyn Fn(&str) -> String) -> Result<Scheme, String> {
+    let k = Keys::new(
+        s,
+        &[
+            "secret",
+            "max_age",
+            "key",
+            "hash",
+            "text",
+            "output",
+            "header",
+            "time",
+            "time_header",
+        ],
+    )?;
+    let text = hmac::parse(k.str("text")?.unwrap_or("{body}"), |_| false)
+        .filter(|parts| {
+            let known = |p: &Part| matches!(p, Part::Text(_) | Part::Time | Part::Body);
+            parts.contains(&Part::Body) && parts.iter().all(known)
+        })
+        .ok_or_else(|| at("text has {body} and may have {time}"))?;
+    let (name, value) = k
+        .need("header")?
+        .split_once(':')
+        .map(|(n, v)| (n.trim(), v.trim()))
+        .filter(|(n, v)| is_header_name(n) && !v.chars().any(char::is_control))
+        .ok_or_else(|| at("header is NAME: VALUE with {} for the signature"))?;
+    let (before, after) = value
+        .split_once("{}")
+        .filter(|(_, after)| !after.contains("{}"))
+        .ok_or_else(|| at("header is NAME: VALUE with {} for the signature"))?;
+    let clock = match k.str("time")? {
+        None | Some("s") => Clock::Seconds,
+        Some("ms") => Clock::Millis,
+        Some(_) => return Err(at("time is s or ms")),
+    };
+    let time = match (k.str("time_header")?, text.contains(&Part::Time)) {
+        (None, false) => None,
+        (Some(n), true) if is_header_name(n) => Some((n.to_string(), clock)),
+        // Неподписанное время подставит кто угодно.
+        _ => return Err(at("time_header names the header with {time} of text")),
+    };
+    Ok(Scheme::Header {
+        key: key_form(&k).ok_or_else(|| at("key is text, hex or base64"))?,
+        hash: hash(&k).ok_or_else(|| at("hash is sha256 or sha512"))?,
+        output: output_form(&k).ok_or_else(|| at("output is hex or base64"))?,
+        text,
+        name: name.into(),
+        before: before.into(),
+        after: after.into(),
+        time,
+    })
+}
+
+fn key_form(k: &Keys) -> Option<Form> {
+    match k.str("key").ok()? {
+        None | Some("text") => Some(Form::Text),
+        Some("hex") => Some(Form::Hex),
+        Some("base64") => Some(Form::Base64),
+        Some(_) => None,
+    }
+}
+
+fn hash(k: &Keys) -> Option<Hash> {
+    match k.str("hash").ok()? {
+        None | Some("sha256") => Some(Hash::Sha256),
+        Some("sha512") => Some(Hash::Sha512),
+        Some(_) => None,
+    }
+}
+
+fn output_form(k: &Keys) -> Option<Form> {
+    match k.str("output").ok()? {
+        None | Some("hex") => Some(Form::Hex),
+        Some("base64") => Some(Form::Base64),
+        Some(_) => None,
+    }
+}
+
+fn parse_app(s: &Section, channels: &[Channel], verify: &[Verify]) -> Result<App, String> {
+    let k = Keys::new(s, &["listen", "channels", "verify"])?;
     let at = |why: &str| format!("line {}: app {}: {why}", s.line, s.name);
     let listen = k
         .int("listen")?
@@ -1268,13 +1381,24 @@ fn parse_app(s: &Section, channels: &[Channel]) -> Result<App, String> {
         }
         own.push(i);
     }
-    if own.is_empty() {
+    let checks = k
+        .list("verify")?
+        .iter()
+        .map(|name| {
+            verify
+                .iter()
+                .position(|v| v.name == *name)
+                .ok_or_else(|| at(&format!("no [verify.{name}]")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if own.is_empty() && checks.is_empty() {
         return Err(at("no channels"));
     }
     Ok(App {
         name: s.name.clone(),
         listen,
         channels: own,
+        verify: checks,
         large: Arc::default(),
     })
 }
@@ -1303,6 +1427,19 @@ mod tests {
         let d = q.dynamic.as_ref().unwrap();
         assert_eq!((d.new_per_day, d.total, d.hold_s), (10, 500, 600));
         assert!(!d.approve);
+    }
+
+    #[test]
+    fn the_documented_checks_are_valid() {
+        let doc = include_str!("../../../../docs/technical/EGRESS.md").replace("\r\n", "\n");
+        let text = doc
+            .split("```toml\n")
+            .find(|t| t.contains("[verify."))
+            .and_then(|t| t.split("```").next())
+            .unwrap();
+        let p = Policy::parse(text).unwrap();
+        assert_eq!((p.verify.len(), p.apps[0].verify.len()), (3, 3));
+        assert!(!p.needs_volume());
     }
 
     /// Правила из руководства docs/EXTERNAL-APIS.md обязаны разбираться.

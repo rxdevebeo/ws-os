@@ -66,10 +66,15 @@ if [[ ${1:-} != inside ]]; then
 [app.app]
 listen = 7001
 channels = ["alerts", "mail", "hooks", "slow"]
+verify = ["webapp"]
 
 [app.other]
 listen = 7002
 channels = ["slow"]
+
+[verify.webapp]
+secret = "mail_key"
+scheme = "telegram-mini-app"
 
 [channel.slow]
 to = "https://$SLOW/slow"
@@ -326,6 +331,26 @@ peak=$(sed -nE 's/.*"peak": ([0-9]+).*/\1/p' "$work/slow" | sort -n | tail -1)
 asked=$(grep -cx "$SLOW" "$work/names.asked")
 ((asked <= 3)) || fail "вопросов DNS об одном имени: $asked"
 echo "ok   два приложения по 32 запроса сразу, вопросов DNS: $asked"
+
+# 7. Подпись входящего: ключ остаётся у шлюза.
+signed() { # signed НОМЕР — initData пользователя НОМЕР, подписан ли он — решает шлюз
+    python3 -I - "$(<"$work/config/program/out/mail_key")" "$1" <<'PY'
+import hashlib, hmac, sys, time, urllib.parse
+fields = {"auth_date": str(int(time.time())), "user": '{"id":42}'}
+text = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+key = hmac.new(b"WebAppData", sys.argv[1].encode(), hashlib.sha256).digest()
+tag = hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
+fields["user"] = f'{{"id":{sys.argv[2]}}}'
+print(urllib.parse.urlencode({**fields, "hash": tag}), end="")
+PY
+}
+got=$(ask /verify/webapp -d "$(signed 42)")
+[[ $got == '{"valid":true}'*200 ]] || fail "верная подпись: $got"
+got=$(ask /verify/webapp -d "$(signed 43)")
+[[ $got == '{"valid":false,'*403 ]] || fail "подмена: $got"
+got=$(curl -s --max-time 60 -w '%{http_code}' -d x "$other/?to=http://127.0.0.1:7002/verify/webapp")
+[[ $got == *404 ]] || fail "чужая проверка: $got"
+echo "ok   подпись входящего: верная принята, подмена отвергнута, другой программе проверка не дана"
 
 grep -aqF -f "$work/config/program/out/mail_key" "$work"/*.log && fail "ключ в логе"
 grep -a 'out: exited with code' "$work"/*.log && fail "шлюз падал"
