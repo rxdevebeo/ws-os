@@ -28,7 +28,8 @@ const WITH_PRIORITY: u8 = 0x20;
 
 /// Кадр больше сервер не пришлёт и не получит.
 const MAX_FRAME: usize = 16 << 10;
-/// Столько ответа сервер шлёт, не дожидаясь, пока его прочтут.
+/// Столько ответа сервер шлёт, не дожидаясь, пока его прочтут; пока столько не
+/// прочитано, нового окна он не получает.
 const WINDOW: u32 = 1 << 20;
 const MAX_WINDOW: i64 = (1 << 31) - 1;
 /// Заголовков ответа.
@@ -183,8 +184,27 @@ impl Http2 {
         self.stream.write_all(&out)
     }
 
+    /// Говорит серверу, сколько прочитано, — если прочёл и клиент: сервер,
+    /// который отвечает, не принимая запроса, иначе занял бы всю память.
+    fn credit(&mut self) -> Result<()> {
+        if self.taken < WINDOW / 4 || self.ready.len() - self.given >= WINDOW as usize {
+            return Ok(());
+        }
+        let more = std::mem::take(&mut self.taken).to_be_bytes();
+        let mut out = Vec::new();
+        frame(WINDOW_UPDATE, 0, 0, &more, &mut out);
+        if !self.ended {
+            frame(WINDOW_UPDATE, 0, self.id, &more, &mut out);
+        }
+        self.stream.write_all(&out)?;
+        self.stream.flush()
+    }
+
     /// Читает и разбирает один кадр. `quiet` — серверу уже ничего не писать.
     fn turn(&mut self, quiet: bool) -> Result<()> {
+        if !quiet {
+            self.credit()?;
+        }
         loop {
             if let Some(head) = self.input.first_chunk::<9>() {
                 let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
@@ -251,13 +271,8 @@ impl Http2 {
                 if flags & END_STREAM != 0 {
                     self.end()?;
                 }
-                if self.taken >= WINDOW / 4 {
-                    let more = self.taken.to_be_bytes();
-                    frame(WINDOW_UPDATE, 0, 0, &more, &mut reply);
-                    if !self.ended {
-                        frame(WINDOW_UPDATE, 0, self.id, &more, &mut reply);
-                    }
-                    self.taken = 0;
+                if !quiet {
+                    self.credit()?;
                 }
             }
             HEADERS => {
@@ -733,6 +748,18 @@ mod tests {
         );
         let r = r.unwrap();
         assert_eq!((r.status, &r.body[..]), (413, &b"big"[..]));
+    }
+
+    /// Сервер отвечает, а окна запросу не даёт: копится не больше двух окон.
+    #[test]
+    fn an_answer_nobody_reads_is_bounded() {
+        let ok = fields(&[(":status", "200")]);
+        let part = vec![b'x'; MAX_FRAME];
+        let mut frames: Vec<Sent<'_>> =
+            vec![(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]), (HEADERS, END_HEADERS, 1, &ok)];
+        frames.resize(2 + 2 * WINDOW as usize / MAX_FRAME + 1, (DATA, 0, 1, &part));
+        let e = ask(&frames, 1 << 20).unwrap_err();
+        assert!(e.contains("flow control"), "{e}");
     }
 
     #[test]

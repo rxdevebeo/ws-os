@@ -782,6 +782,9 @@ its page.
   within the rules, remove or replace them and see the new ones that customers
   enter, but it cannot take the stored ones away.
 - The host is kept together with the key: a key does not go to another host.
+  With `to = "https://*.DOMAIN"` the application names that host, so the only
+  secret such a channel may use is `{customer}`: a shared one in `secret`,
+  `headers` or `values` is an error.
 - The identifier is up to 64 letters, digits, `-` and `_`. The limits of the
   rules are common to all customers.
 - The list is on the volume, encrypted with a key made from `seal`. Make it with

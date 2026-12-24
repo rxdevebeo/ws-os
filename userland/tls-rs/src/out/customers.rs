@@ -9,7 +9,7 @@ use super::token::{Issued, Refusal};
 use super::{Core, rules, token};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Имя, под которым ключ клиента стоит в правилах.
@@ -56,7 +56,7 @@ type List = BTreeMap<String, Customer>;
 /// Хранилища каналов: список и секрет, которым он зашифрован.
 #[derive(Default)]
 pub struct Customers {
-    lists: Mutex<BTreeMap<String, (String, List)>>,
+    lists: Mutex<BTreeMap<String, (String, Arc<List>)>>,
     access: Mutex<BTreeMap<(String, String), Access>>,
     lanes: [Mutex<()>; LANES],
 }
@@ -116,7 +116,7 @@ impl Core {
                 save(list)?;
                 list.clone()
             }
-            None => match std::fs::read(&path) {
+            None => Arc::new(match std::fs::read(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => List::new(),
                 Err(e) => return Err(fail("the customer list cannot be read", e.to_string())),
                 Ok(data) => token::open(&secret, &label, data)
@@ -127,7 +127,7 @@ impl Core {
                             format!("{path} is damaged or secret {seal} was changed while the gateway was off"),
                         )
                     })?,
-            },
+            }),
         };
         let (out, new) = match change(&list) {
             Ok(done) => done,
@@ -139,7 +139,7 @@ impl Core {
         let list = match new {
             Some(new) => {
                 save(&new)?;
-                new
+                Arc::new(new)
             }
             None => list,
         };
@@ -605,6 +605,17 @@ mod tests {
         assert!(Policy::parse(&rules("https://a.test/{customer}", "")).is_ok());
         fails(&rules("https://a.test", ""), "where the key goes");
         fails(&good.replace("seal = \"s\"\n", ""), "needs seal");
+        // Хост `*.` называет приложение: общий секрет туда не идёт.
+        let open = |more: &str| rules("https://*.a.test", more);
+        assert!(Policy::parse(&open("secret = \"customer\"")).is_ok());
+        fails(&open("secret = \"customer\"\nheaders = [\"X-Partner: {shared}\"]"), "a shared secret would go");
+        let filled = |key: &str| {
+            open("secret = \"customer\"").replace("\"GET /x\"", "\"POST /x\"")
+                + &format!("body = \"json\"\nfields = [\"token\"]\nvalues = [\"token={{{key}}}\"]\nper_day = 5\n")
+        };
+        Policy::parse(&filled("customer")).unwrap();
+        fails(&filled("shared"), "a shared secret in values");
+        fails(&open("secret = \"shared\"\nheaders = [\"X-Key: {customer}\"]"), "a shared secret would go");
         fails(&good.replace("customers = 2", "customers = 20000"), "1..10000");
         fails(&rules("http://a.test", "secret = \"customer\""), "to is https://");
         fails(&good.replace("secret = \"customer\"", "secret = \"customer\"\ncert = \"x\""), "not for cert");

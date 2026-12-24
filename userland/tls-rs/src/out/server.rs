@@ -17,7 +17,7 @@ use super::{Core, json, unix};
 use crate::https::{self, Limits};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use wsos_http1::{Body, Chunked, Method};
@@ -828,8 +828,11 @@ fn forward(
         }
         return Ok(());
     }
+    let app_name = app.name.as_str();
+    let alone = core.policy.apps.len() == 1;
     let mut answer = http
-        .request_within(method, &url, &headers, body, limits)
+        .begin(method, &url, &headers, body, limits)
+        .and_then(|reply| whole(reply, app_name, alone, limits.deadline))
         .map_err(no_answer)?;
     say!("{}: {shown}: {}", c.name, answer.status);
     if answer.status == 401 {
@@ -842,7 +845,8 @@ fn forward(
         };
         answer = core
             .http
-            .request_within(method, &url, &hops.headers, None, hops.limits(limits))
+            .begin(method, &url, &hops.headers, None, hops.limits(limits))
+            .and_then(|reply| whole(reply, app_name, alone, limits.deadline))
             .map_err(|e| hops.failed(e))?;
         told = no_reader();
     }
@@ -864,6 +868,88 @@ fn forward(
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(&answer.body));
     Ok(())
+}
+
+/// Ответ, который держат в памяти целиком, — не больше.
+const MAX_WHOLE: usize = 4 << 20;
+/// Ответ длиннее занимает место [`Big`]: 32 соединения по [`MAX_WHOLE`] не
+/// поместились бы в память шлюза.
+const SMALL_WHOLE: usize = 256 << 10;
+/// Мест на весь шлюз и на одну программу, если их несколько.
+const MAX_BIG: usize = 6;
+const MAX_BIG_APP: usize = 3;
+
+/// Кто сейчас держит большие ответы.
+static BIG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static BIG_FREED: Condvar = Condvar::new();
+
+/// Место большого ответа.
+struct Big(String);
+
+impl Big {
+    /// Ждёт место не дольше `wait`: запрос уже исполнен, и отказ стоил бы
+    /// программе ответа.
+    fn take(app: &str, alone: bool, wait: Duration) -> Option<Big> {
+        let most = if alone { MAX_BIG } else { MAX_BIG_APP };
+        let all = BIG.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut all, _) = BIG_FREED
+            .wait_timeout_while(all, wait, |all| {
+                all.len() >= MAX_BIG || all.iter().filter(|a| *a == app).count() >= most
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if all.len() >= MAX_BIG || all.iter().filter(|a| *a == app).count() >= most {
+            return None;
+        }
+        all.push(app.into());
+        Some(Big(app.into()))
+    }
+}
+
+impl Drop for Big {
+    fn drop(&mut self) {
+        let mut all = BIG.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = all.iter().position(|a| *a == self.0) {
+            all.swap_remove(i);
+        }
+        BIG_FREED.notify_all();
+    }
+}
+
+/// Ответ целиком вместе с занятым местом.
+struct Whole {
+    answer: https::Resp,
+    _big: Option<Big>,
+}
+
+impl std::ops::Deref for Whole {
+    type Target = https::Resp;
+    fn deref(&self) -> &https::Resp {
+        &self.answer
+    }
+}
+
+fn whole(mut reply: https::Reply, app: &str, alone: bool, wait: Duration) -> Result<Whole, https::Failed> {
+    let mut big = None;
+    let mut body = Vec::new();
+    while let Some(part) = reply.next().map_err(https::Failed::Sent)? {
+        let len = body.len() + part.len();
+        if len > MAX_WHOLE {
+            return Err(https::Failed::Sent("response too large".into()));
+        }
+        if len > SMALL_WHOLE && big.is_none() {
+            let place = Big::take(app, alone, wait)
+                .ok_or_else(|| https::Failed::Sent("too many large responses at once".into()))?;
+            big = Some(place);
+            // Одним куском: рост удвоением держал бы две копии.
+            body.reserve_exact(MAX_WHOLE - body.len());
+        }
+        body.extend_from_slice(&part);
+    }
+    reply.head.body = body;
+    Ok(Whole {
+        answer: reply.head,
+        _big: big,
+    })
 }
 
 /// Перенаправлений подряд.

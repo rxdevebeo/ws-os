@@ -849,6 +849,15 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
         return Err(at("the key would go to any host of the domain: name the host"));
     }
     let dynamic = matches!(&kind, Kind::Queue(q) if q.dynamic.is_some());
+    // С `customers` хост называет тоже программа, когда сохраняет ключ клиента:
+    // уйти туда может только сам этот ключ.
+    let auth_secret = auth.iter().filter_map(|a| match &a.key {
+        Key::Secret(name) => Some(name),
+        Key::Token(_) => None,
+    });
+    if is_open && of_customers && keys.iter().chain(auth_secret).any(|k| k != customers::NAME) {
+        return Err(at("a shared secret would go to any host of the domain: only {customer} may"));
+    }
     if has_key && dynamic {
         return Err(at("secret would go to every address: use sign"));
     }
@@ -1450,6 +1459,14 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
     match to {
         // Путь запроса программы приписывается к этому.
         To::Url(url) if !url.split('?').next().unwrap_or("").ends_with('/') => Ok(()),
+        // Правило кладёт секрет в тело, а хост вместе с ключом клиента называет
+        // программа.
+        To::Any(_)
+            if customers.is_some()
+                && rules.iter().flat_map(|r| r.keys()).any(|k| k != customers::NAME) =>
+        {
+            at("a shared secret in values would go to any host of the domain")
+        }
         To::Any(_) => Ok(()),
         To::Url(_) => at("with [allow.*] rules to does not end with /"),
         // Правила пишут под известный хост: он должен быть в подписанном файле.
