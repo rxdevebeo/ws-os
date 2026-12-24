@@ -349,7 +349,10 @@ impl Http {
         limits: Limits,
     ) -> Result<Reply, Failed> {
         let (host, stream) = self.send(method, url, headers, body, limits)?;
-        Reply::read(host, stream, method == "HEAD").map_err(Failed::sent)
+        let upgrade = headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("upgrade"));
+        Reply::read(host, stream, method == "HEAD", upgrade).map_err(Failed::sent)
     }
 
     /// Соединяется и отправляет запрос; имя хоста — для ошибок.
@@ -364,7 +367,11 @@ impl Http {
         let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
             (_, Some(rest)) => (false, rest),
-            _ => return Err(Failed::Unsent("the address is not http:// or https://".into())),
+            _ => {
+                return Err(Failed::Unsent(
+                    "the address is not http:// or https://".into(),
+                ));
+            }
         };
         let (authority, path) = rest
             .find('/')
@@ -415,7 +422,8 @@ impl Http {
                 .map_err(|e| format!("TLS: {e}"))?;
             // Рукопожатие — до запроса: пока оно не прошло, запрос не ушёл.
             while conn.is_handshaking() {
-                conn.complete_io(&mut tcp).map_err(|e| format!("{host}: {e}"))?;
+                conn.complete_io(&mut tcp)
+                    .map_err(|e| format!("{host}: {e}"))?;
             }
             Box::new(rustls::StreamOwned::new(conn, tcp))
         } else {
@@ -441,7 +449,9 @@ impl Http {
                 b.len()
             ));
         } else if matches!(method, "POST" | "PUT" | "PATCH")
-            && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            && !headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-length"))
         {
             // Без длины часть серверов отвечает 411 (RFC 9110, 8.6).
             req.push_str("Content-Length: 0\r\n");
@@ -455,11 +465,17 @@ impl Http {
             out.extend_from_slice(content);
         }
         let rest = if small { &[][..] } else { content };
-        let sent = s.write_all(&out).and_then(|()| s.write_all(rest)).and_then(|()| s.flush());
+        let sent = s
+            .write_all(&out)
+            .and_then(|()| s.write_all(rest))
+            .and_then(|()| s.flush());
         match sent {
             Ok(()) => Ok((host.to_string(), s)),
             Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
-                let stream = Refused { stream: s, error: Some(e) };
+                let stream = Refused {
+                    stream: s,
+                    error: Some(e),
+                };
                 Ok((host.to_string(), Box::new(stream)))
             }
             Err(e) => Err(Failed::Sent(format!("{host}: {e}"))),
@@ -475,6 +491,7 @@ fn read_whole(host: &str, s: &mut dyn Stream, method: &str) -> Res<Resp> {
     // он может быть закончен, иначе на мелких чтениях — квадратично
     // (аудит 2026-12-17, проход 3, M4). Заголовки ищутся в новых байтах.
     let mut chunked: Option<bool> = None;
+    let mut interim = 0;
     // Закрыто как положено: у ответа без длины это и есть его конец.
     let mut closed = false;
     loop {
@@ -489,13 +506,11 @@ fn read_whole(host: &str, s: &mut dyn Stream, method: &str) -> Res<Resp> {
                     return Err(format!("{host}: response too large"));
                 }
                 if chunked.is_none() {
-                    let from = data.len().saturating_sub(n + 3);
-                    match find(&data[from..], b"\r\n\r\n") {
-                        Some(at) => chunked = Some(is_chunked(&data[..from + at])),
-                        None if data.len() > MAX_HEAD => {
-                            return Err(format!("{host}: response headers too large"));
-                        }
-                        None => continue,
+                    let seen = data.len() - n;
+                    match final_head(&mut data, seen, &mut interim, false) {
+                        Ok(Some(end)) => chunked = Some(is_chunked(&data[..end - 4])),
+                        Ok(None) => continue,
+                        Err(e) => return Err(format!("{host}: {e}")),
                     }
                 }
                 if chunked == Some(true) && method != "HEAD" && !data.ends_with(b"\r\n\r\n") {
@@ -549,8 +564,15 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn read(host: String, mut stream: Box<dyn Stream>, head_only: bool) -> Res<Reply> {
+    /// `upgrade` — запрос просил сменить протокол: ответ 101 допустим.
+    fn read(
+        host: String,
+        mut stream: Box<dyn Stream>,
+        head_only: bool,
+        upgrade: bool,
+    ) -> Res<Reply> {
         let mut data = Vec::new();
+        let mut interim = 0;
         let mut chunk = [0u8; 16 * 1024];
         let end = loop {
             let n = stream
@@ -559,13 +581,11 @@ impl Reply {
             if n == 0 {
                 return Err(format!("{host}: incomplete response headers"));
             }
-            let from = data.len().saturating_sub(3);
+            let seen = data.len();
             data.extend_from_slice(&chunk[..n]);
-            if let Some(at) = find(&data[from..], b"\r\n\r\n") {
-                break from + at + 4;
-            }
-            if data.len() > MAX_HEAD {
-                return Err(format!("{host}: response headers too large"));
+            let end = final_head(&mut data, seen, &mut interim, upgrade);
+            if let Some(end) = end.map_err(|e| format!("{host}: {e}"))? {
+                break end;
             }
         };
         let head = complete(&data[..end], true).ok_or("bad response headers")??;
@@ -707,6 +727,44 @@ impl Duplex {
 
 /// Предел заголовков ответа.
 const MAX_HEAD: usize = 64 << 10;
+
+/// Конец заголовков окончательного ответа или `None` — читать дальше. До `seen`
+/// конца заголовков в `data` нет. Промежуточные ответы (1xx, RFC 9110, 15.2)
+/// вырезаются: принятый за окончательный, 103 отдал бы вызывающему чужой код и
+/// настоящий ответ вместо тела. Их размер вместе с заголовками ограничен
+/// `MAX_HEAD`. Ответ 101 — окончательный, но только на просьбу о нём.
+fn final_head(
+    data: &mut Vec<u8>,
+    seen: usize,
+    interim: &mut usize,
+    upgrade: bool,
+) -> Res<Option<usize>> {
+    let mut from = seen.saturating_sub(3);
+    loop {
+        let end = find(&data[from..], b"\r\n\r\n").map(|at| from + at + 4);
+        if *interim + end.unwrap_or(data.len()) > MAX_HEAD {
+            return Err("response headers too large".into());
+        }
+        let Some(end) = end else {
+            return Ok(None);
+        };
+        match status_of(&data[..end]) {
+            Some(101) if !upgrade => return Err("unexpected switch of protocols".into()),
+            Some(100 | 102..=199) => {
+                *interim += end;
+                data.drain(..end);
+                from = 0;
+            }
+            _ => return Ok(Some(end)),
+        }
+    }
+}
+
+fn status_of(head: &[u8]) -> Option<u16> {
+    let line = head.split(|&b| b == b'\r').next()?;
+    let line = std::str::from_utf8(line).ok()?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
 
 /// Заголовки `head` (без пустой строки) объявляют ответ блоками.
 fn is_chunked(head: &[u8]) -> bool {
@@ -869,7 +927,8 @@ impl Names {
         }
         let asked = ask();
         let life = asked.as_ref().map_or(NAME_LIFE.0, |(_, ttl)| *ttl);
-        let until = Instant::now() + Duration::from_secs(life.clamp(NAME_LIFE.0, NAME_LIFE.1).into());
+        let until =
+            Instant::now() + Duration::from_secs(life.clamp(NAME_LIFE.0, NAME_LIFE.1).into());
         let answer = asked.map(|(ip, _)| ip);
         *known = Some((answer.clone(), until));
         answer
@@ -1487,7 +1546,9 @@ mod tests {
             b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbig";
         let (cert_pem, key_pem) = self_signed_127();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let certs = CertificateDer::pem_slice_iter(cert_pem).collect::<Result<Vec<_>, _>>().unwrap();
+        let certs = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         let config = Arc::new(
             rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -1536,15 +1597,18 @@ mod tests {
             let body = Some(("text/plain", &body[..]));
             let case = format!("tls {tls}, by parts {by_parts}");
             let got = if by_parts {
-                http.begin("POST", &url, &[], body, Limits::default()).map_err(String::from).map(|mut reply| {
-                    let mut all = Vec::new();
-                    while let Some(part) = reply.next().unwrap() {
-                        all.extend_from_slice(&part);
-                    }
-                    (reply.head.status, all)
-                })
+                http.begin("POST", &url, &[], body, Limits::default())
+                    .map_err(String::from)
+                    .map(|mut reply| {
+                        let mut all = Vec::new();
+                        while let Some(part) = reply.next().unwrap() {
+                            all.extend_from_slice(&part);
+                        }
+                        (reply.head.status, all)
+                    })
             } else {
-                http.request("POST", &url, &[], body).map(|r| (r.status, r.body))
+                http.request("POST", &url, &[], body)
+                    .map(|r| (r.status, r.body))
             };
             if answer.is_empty() {
                 let error = got.unwrap_err();
@@ -1558,25 +1622,39 @@ mod tests {
 
     #[test]
     fn a_post_without_a_body_says_so() {
-        for (method, wants) in [("POST", true), ("PUT", true), ("PATCH", true), ("GET", false), ("DELETE", false)] {
+        for (method, wants) in [
+            ("POST", true),
+            ("PUT", true),
+            ("PATCH", true),
+            ("GET", false),
+            ("DELETE", false),
+        ] {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
                     let mut byte = [0];
                     stream.read_exact(&mut byte).unwrap();
                     head.push(byte[0]);
                 }
-                stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .unwrap();
                 String::from_utf8(head).unwrap()
             });
             let http = Http::new("fixture", rustls::RootCertStore::empty()).unwrap();
             assert_eq!(http.request(method, &url, &[], None).unwrap().status, 204);
             let head = server.join().unwrap();
-            assert_eq!(head.contains("\r\nContent-Length: 0\r\n"), wants, "{method}: {head}");
+            assert_eq!(
+                head.contains("\r\nContent-Length: 0\r\n"),
+                wants,
+                "{method}: {head}"
+            );
         }
     }
 
@@ -1617,6 +1695,69 @@ mod tests {
             assert_eq!(response.header("x-result"), Some("saved"));
             assert_eq!(response.body, b"ok");
         });
+    }
+
+    #[test]
+    fn interim_responses_are_not_the_answer() {
+        const HINTS: &str = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        const GO_ON: &str = "HTTP/1.1 100 Continue\r\n\r\n";
+        let finals = [
+            "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            "HTTP/1.1 201 Created\r\n\r\nok",
+        ];
+        let read = |wire: &str| {
+            let (at, server) = once(wire.into(), false);
+            let whole = http().request("GET", &format!("http://{at}/"), &[], None);
+            server.join().unwrap();
+            let (at, server) = once(wire.into(), false);
+            let limits = Limits::default();
+            let parts = http().begin("GET", &format!("http://{at}/"), &[], None, limits);
+            let parts = parts.map_err(String::from).and_then(|mut reply| {
+                let mut body = Vec::new();
+                while let Some(part) = reply.next()? {
+                    body.extend_from_slice(&part);
+                }
+                Ok((reply.head.status, body))
+            });
+            server.join().unwrap();
+            (whole.map(|r| (r.status, r.body)), parts)
+        };
+        for answer in finals {
+            let good = Ok((201, b"ok".to_vec()));
+            let (whole, parts) = read(&format!("{GO_ON}{HINTS}{answer}"));
+            assert_eq!((&whole, &parts), (&good, &good), "{answer}");
+        }
+        // Без окончательного ответа, с непрошеным 101 и без конца — отказ.
+        for (wire, why) in [
+            (HINTS.to_string(), "incomplete"),
+            (
+                "HTTP/1.1 101 Switching Protocols\r\n\r\n".into(),
+                "protocols",
+            ),
+            (
+                HINTS.repeat(MAX_HEAD / HINTS.len() + 1) + finals[0],
+                "too large",
+            ),
+        ] {
+            let (whole, parts) = read(&wire);
+            assert!(whole.unwrap_err().contains(why), "{why}");
+            assert!(parts.unwrap_err().contains(why), "{why}");
+        }
+    }
+
+    /// Конец заголовков находится, где бы ни порвался поток.
+    #[test]
+    fn interim_responses_may_come_byte_by_byte() {
+        let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+        let (mut data, mut interim) = (Vec::new(), 0);
+        for (i, &b) in wire.iter().enumerate() {
+            let seen = data.len();
+            data.push(b);
+            let end = final_head(&mut data, seen, &mut interim, false).unwrap();
+            assert_eq!(end.is_some(), i + 1 == wire.len());
+        }
+        assert_eq!(data, b"HTTP/1.1 200 OK\r\n\r\n");
     }
 
     #[test]
@@ -1721,10 +1862,18 @@ mod tests {
         assert_eq!(count(), 1);
         assert_eq!(names.get("a.TEST", || ask(Err("asked".into()))), Ok(ip));
         // Срок — не больше того, на который пускает ядро.
-        let until = names.0.lock().unwrap()["a.test"].lock().unwrap().as_ref().unwrap().1;
+        let until = names.0.lock().unwrap()["a.test"]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .1;
         assert!(until <= Instant::now() + Duration::from_secs(60));
         names.forget("A.test");
-        assert_eq!(names.get("a.test", || ask(Err("no".into()))), Err("no".into()));
+        assert_eq!(
+            names.get("a.test", || ask(Err("no".into()))),
+            Err("no".into())
+        );
         assert_eq!(names.get("a.test", || ask(Ok((ip, 0)))), Err("no".into()));
         assert_eq!(count(), 2);
         std::thread::sleep(Duration::from_millis(1100));
