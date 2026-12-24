@@ -1013,28 +1013,43 @@ fn new_file(t: &Thread, canon: &str) -> Result<Arc<fs::MemFile>, i64> {
     Ok(m)
 }
 
+/// Байт файла выпуска, которые копируются в память за один захват.
+const COPY_PART: usize = 256 << 10;
+
 /// Файл в памяти для узла: файл архива копируется в память (первая запись).
-fn mem_of(t: &Thread, path: &str, node: &Node) -> Result<Arc<fs::MemFile>, i64> {
+async fn mem_of(t: &Thread, path: &str, node: &Node) -> Result<Arc<fs::MemFile>, i64> {
     match &node.kind {
         Kind::Mem(m) if m.damaged() => Err(-EIO),
         Kind::Mem(m) => Ok(m.clone()),
         Kind::File(data) => {
             let m = if in_own_copy(t, path) {
-                let m = fs::MemFile::new_tmp(t.proc.tmp.clone())?;
-                let end = m.write_at(Some(0), data)?;
-                if end < data.len() as u64 {
+                fs::MemFile::new_tmp(t.proc.tmp.clone())?
+            } else {
+                fs::MemFile::new(&[])?
+            };
+            // Порциями: файл выпуска бывает в сотни МиБ, а запись держит замок.
+            let mut end = 0;
+            for part in data.chunks(COPY_PART) {
+                end = m.write_at(Some(end), part)?;
+                if end % COPY_PART as u64 != 0 && end < data.len() as u64 {
                     return Err(-fs::ENOSPC);
                 }
-                m
-            } else {
-                fs::MemFile::new(data)?
-            };
+                super::yield_now().await;
+            }
             // Открытие на запись ещё не запись: метки — прежние.
             m.set_times(node.times);
             let mut copy = node.clone();
             copy.kind = Kind::Mem(m.clone());
-            fs_with(t, |tree| tree.replace(path, copy))?;
-            Ok(m)
+            fs_with(t, |tree| match tree.get(path).map(|n| &n.kind) {
+                // Пока копировали, файл скопировал и другой поток: пишут оба в
+                // один.
+                Some(Kind::Mem(m)) => Ok(m.clone()),
+                Some(Kind::File(now)) if core::ptr::eq(*now, *data) => {
+                    tree.replace(path, copy);
+                    Ok(m)
+                }
+                _ => Err(-fs::ENOENT),
+            })?
         }
         Kind::Dir => Err(-fs::EISDIR),
         Kind::Symlink(_) => Err(-fs::ELOOP),
@@ -1209,7 +1224,7 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
             let m = match &node.kind {
                 // Испорченный на диске файл можно начать заново.
                 Kind::Mem(m) if flags & O_TRUNC != 0 && writing => m.clone(),
-                _ => tri!(mem_of(t, &canon, &node)),
+                _ => tri!(mem_of(t, &canon, &node).await),
             };
             if flags & O_TRUNC != 0
                 && writing
@@ -3060,7 +3075,7 @@ pub fn symlinkat(t: &mut Thread, target_addr: u64, dirfd: i64, path_addr: u64) -
 /// копируется в память, чтобы запись через любое имя была видна всем).
 /// Право записи проверяется у обоих имён: второе имя файла выпуска в `/tmp`
 /// открывалось бы на запись в обход него.
-pub fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new_addr: u64) -> i64 {
+pub async fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new_addr: u64) -> i64 {
     let old = tri!(path_arg(t, old_addr));
     let new = tri!(path_arg(t, new_addr));
     let from = tri!(stored::place(t, olddir, &old, false));
@@ -3086,7 +3101,7 @@ pub fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new_addr:
     }
     let kind = match node.kind {
         Kind::Symlink(_) => node.kind.clone(),
-        _ => Kind::Mem(tri!(mem_of(t, &from, &node))),
+        _ => Kind::Mem(tri!(mem_of(t, &from, &node).await)),
     };
     match fs_with(t, |tree| tree.insert(to, kind, node.mode)) {
         Ok(Ok(_)) => 0,
@@ -3172,7 +3187,7 @@ pub async fn truncate(t: &mut Thread, path_addr: u64, len: u64) -> i64 {
     if write_denied(t, &canon) {
         return -EACCES;
     }
-    let m = tri!(mem_of(t, &canon, &node));
+    let m = tri!(mem_of(t, &canon, &node).await);
     match m.truncate(len).await {
         Ok(()) => 0,
         Err(e) => e,

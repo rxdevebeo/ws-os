@@ -13,6 +13,7 @@
 //! там его проверяет фаззер); здесь — файлы в памяти (`MemFile`, кадры
 //! физической памяти) и общее дерево под локом.
 
+pub mod buried;
 mod dirty;
 
 use crate::sync::{AsyncLock, IrqMutex, SharedMutex};
@@ -114,6 +115,11 @@ struct Pages {
     owner: Option<Owner>,
     /// Снимок, который копирует фиксация тома ([`MemFile::freeze`]).
     frozen: Option<Box<Frozen>>,
+    /// Кадров у файла, вместе с листьями.
+    held: u64,
+    /// Усечение ещё не убрало страницы за концом файла до этой (0 — убрало):
+    /// в них прежние данные, и вырасти поверх них файл не должен.
+    tail: u64,
 }
 
 /// Содержимое файла на момент снимка. Страницы копирует фиксация, а программы
@@ -197,6 +203,10 @@ const PAGE: u64 = crate::memory::PAGE_SIZE;
 const LEAF_ENTRIES: u64 = PAGE / 8;
 /// Страниц за один вызов [`MemFile::count_data`]: он держит замок файла.
 const COUNT_STEP: u64 = 1024;
+/// Страниц, которые усечение и удаление проходят, не уступая: лист.
+const PIECE: u64 = LEAF_ENTRIES;
+/// Файл с таким числом листьев и меньше освобождается сразу.
+const SMALL_LEAVES: usize = 1;
 
 fn page_ptr(frame: u64) -> *mut u8 {
     crate::memory::phys_to_virt(frame) as *mut u8
@@ -209,6 +219,7 @@ fn leaf_slot(leaf: u64, i: u64) -> *mut u64 {
 
 /// Новый обнулённый кадр, учтённый в объёме tmpfs.
 fn zeroed_frame(owner: Option<&Owner>) -> Result<u64, i64> {
+    buried::help();
     reserve(PAGE, owner)?;
     let Some(frame) = crate::memory::alloc_frame_user() else {
         release(PAGE, owner);
@@ -217,6 +228,16 @@ fn zeroed_frame(owner: Option<&Owner>) -> Result<u64, i64> {
     // SAFETY: кадр только что выделен, доступен через отображение памяти.
     unsafe { core::ptr::write_bytes(page_ptr(frame), 0, PAGE as usize) };
     Ok(frame)
+}
+
+/// Кадров в листе, вместе с ним самим.
+fn leaf_frames(leaf: u64) -> u64 {
+    if leaf == 0 {
+        return 0;
+    }
+    // SAFETY: лист принадлежит вызывающему, индекс внутри листа.
+    let used = (0..LEAF_ENTRIES).filter(|&i| unsafe { leaf_slot(leaf, i).read() } != 0);
+    1 + used.count() as u64
 }
 
 impl Pages {
@@ -292,6 +313,7 @@ impl Pages {
         }
         if self.leaves[dir] == 0 {
             self.leaves[dir] = zeroed_frame(self.owner.as_ref())?;
+            self.held += 1;
         }
         Ok(leaf_slot(self.leaves[dir], index % LEAF_ENTRIES))
     }
@@ -310,49 +332,123 @@ impl Pages {
         let mut frame = unsafe { slot.read() };
         if frame == 0 {
             frame = zeroed_frame(self.owner.as_ref())?;
+            self.held += 1;
             // SAFETY: как выше.
             unsafe { slot.write(frame) };
         }
         Ok(frame)
     }
 
-    /// Освобождает кадры страниц с номера `from` и ставшие пустыми листья.
-    fn free_from(&mut self, from: u64) {
-        let first = (from / LEAF_ENTRIES) as usize;
-        for dir in first..self.leaves.len() {
-            let leaf = self.leaves[dir];
-            if leaf == 0 {
-                continue;
-            }
-            let start = if dir == first { from % LEAF_ENTRIES } else { 0 };
-            for i in start..LEAF_ENTRIES {
-                let slot = leaf_slot(leaf, i);
-                // SAFETY: лист принадлежит файлу, индекс внутри листа.
-                let frame = unsafe { slot.read() };
-                if frame != 0 {
-                    let index = dir as u64 * LEAF_ENTRIES + i;
-                    let frozen = self.frozen.as_mut().filter(|f| f.wants(index));
-                    if !frozen.is_some_and(|f| f.save(index, frame)) {
-                        crate::memory::free_frame(frame);
-                    }
-                    release(PAGE, self.owner.as_ref());
-                    // SAFETY: как выше.
-                    unsafe { slot.write(0) };
+    /// Освобождает кадры листа `dir` с места `start`; с нулевого — и сам лист.
+    fn free_leaf(&mut self, dir: usize, start: u64) {
+        let leaf = self.leaves[dir];
+        if leaf == 0 {
+            return;
+        }
+        let mut freed = 0;
+        for i in start..LEAF_ENTRIES {
+            let slot = leaf_slot(leaf, i);
+            // SAFETY: лист принадлежит файлу, индекс внутри листа.
+            let frame = unsafe { slot.read() };
+            if frame != 0 {
+                let index = dir as u64 * LEAF_ENTRIES + i;
+                let frozen = self.frozen.as_mut().filter(|f| f.wants(index));
+                if !frozen.is_some_and(|f| f.save(index, frame)) {
+                    crate::memory::free_frame(frame);
                 }
-            }
-            if start == 0 {
-                crate::memory::free_frame(leaf);
-                release(PAGE, self.owner.as_ref());
-                self.leaves[dir] = 0;
+                freed += 1;
+                // SAFETY: как выше.
+                unsafe { slot.write(0) };
             }
         }
-        self.leaves.truncate(from.div_ceil(LEAF_ENTRIES) as usize);
+        if start == 0 {
+            crate::memory::free_frame(leaf);
+            freed += 1;
+            self.leaves[dir] = 0;
+        }
+        self.held -= freed;
+        release(freed * PAGE, self.owner.as_ref());
+    }
+
+    /// Убирает порцию того, что усечение оставило за концом файла: кадры
+    /// отображённого файла (`mapped`) обнуляет, прочие освобождает. `false` —
+    /// больше ничего нет.
+    fn trim(&mut self, mapped: bool) -> bool {
+        let from = self.len.div_ceil(PAGE);
+        self.tail = self.tail.min(self.leaves.len() as u64 * LEAF_ENTRIES);
+        while self.tail > from {
+            let dir = (self.tail - 1) / LEAF_ENTRIES;
+            let start = from.max(dir * LEAF_ENTRIES);
+            let end = core::mem::replace(&mut self.tail, start);
+            if self.leaves[dir as usize] != 0 {
+                match mapped {
+                    true => self.zero(start * PAGE, end * PAGE),
+                    false => self.free_leaf(dir as usize, start % LEAF_ENTRIES),
+                }
+                return true;
+            }
+        }
+        self.tail = 0;
+        if !mapped {
+            // Кадры и дальше прежнего конца: их оставило отображение, снятое
+            // при снимке.
+            if self.past_end() && self.leaves.last().is_some_and(|&l| l != 0) {
+                self.tail = self.leaves.len() as u64 * LEAF_ENTRIES;
+                return true;
+            }
+            self.leaves.truncate(from.div_ceil(LEAF_ENTRIES) as usize);
+            self.leaves.shrink_to_fit();
+        }
+        false
+    }
+
+    /// Есть ли листья целиком за концом файла.
+    fn past_end(&self) -> bool {
+        self.leaves.len() as u64 * LEAF_ENTRIES >= self.len.div_ceil(PAGE) + LEAF_ENTRIES
+    }
+
+    /// Освобождает всё за концом неотображённого файла сразу: большое —
+    /// через [`buried`]. Пока снимок ждёт страниц, оставляет их до
+    /// [`MemFile::thaw`].
+    fn drop_tail(&mut self) {
+        if self.frozen.is_some() {
+            return;
+        }
+        let from = self.len.div_ceil(PAGE);
+        let whole = from.div_ceil(LEAF_ENTRIES) as usize;
+        if from % LEAF_ENTRIES != 0 && whole <= self.leaves.len() {
+            self.free_leaf(whole - 1, from % LEAF_ENTRIES);
+        }
+        self.tail = 0;
+        if self.leaves.len() > whole + SMALL_LEAVES {
+            let gone = match whole {
+                0 => core::mem::take(&mut self.leaves),
+                _ => self.leaves.split_off(whole),
+            };
+            let frames = match whole {
+                0 => self.held,
+                _ => gone.iter().map(|&leaf| leaf_frames(leaf)).sum(),
+            };
+            match buried::put(gone) {
+                Ok(()) => {
+                    self.held -= frames;
+                    release(frames * PAGE, self.owner.as_ref());
+                }
+                Err(mut gone) => self.leaves.append(&mut gone),
+            }
+        }
+        for dir in whole..self.leaves.len() {
+            self.free_leaf(dir, 0);
+        }
+        self.leaves.truncate(whole);
         self.leaves.shrink_to_fit();
     }
 
     /// Обнуляет остаток последней страницы за концом файла: туда пишут через
     /// отображение, а вырасти файл должен нулями.
     fn clear_tail(&mut self) {
+        // Усечение не довели до конца: его поток завершили посреди работы.
+        while self.tail != 0 && self.trim(true) {}
         self.zero(self.len, self.len.next_multiple_of(PAGE));
     }
 
@@ -387,6 +483,8 @@ impl MemFile {
                     mapped: false,
                     owner: None,
                     frozen: None,
+                    held: 0,
+                    tail: 0,
                 },
             ),
             maps: AtomicU64::new(0),
@@ -582,15 +680,30 @@ impl MemFile {
     /// иначе обнулилось бы.
     pub async fn truncate(&self, len: u64) -> Result<(), i64> {
         let _turn = self.turn.lock().await;
-        let Some(end) = self.cut(len)? else {
+        if !self.cut(len)? {
             return Ok(());
-        };
-        // Длина уже новая: снятую страницу обращение не вернёт (`SIGBUS`).
-        // Без блокировки страниц: снятие ждёт потоки на других ядрах.
-        crate::user::revoke_pages(self, len.div_ceil(PAGE)).await;
-        // Записанное между обнулением и снятием.
-        self.pages.lock().zero(len, end);
+        }
+        if self.mapped() {
+            // Длина уже новая: снятую страницу обращение не вернёт (`SIGBUS`).
+            // Без блокировки страниц: снятие ждёт потоки на других ядрах.
+            crate::user::revoke_pages(self, len.div_ceil(PAGE)).await;
+        }
+        // Порциями: замок файла запрещает прерывания, а страниц — миллионы.
+        while self.trim() {
+            crate::user::yield_now().await;
+        }
         Ok(())
+    }
+
+    fn mapped(&self) -> bool {
+        self.maps.load(Ordering::Acquire) != 0
+    }
+
+    fn trim(&self) -> bool {
+        let mut pages = self.pages.lock();
+        // Под замком: `map_removed` последнего отображения ждёт его.
+        let mapped = self.mapped();
+        pages.trim(mapped)
     }
 
     /// Файл не короче `len`.
@@ -601,9 +714,9 @@ impl MemFile {
         Ok(())
     }
 
-    /// Меняет длину. Ответ — прежний конец (по странице), если файл стал
-    /// короче, а страницы за новым концом ещё отображены.
-    fn cut(&self, len: u64) -> Result<Option<u64>, i64> {
+    /// Меняет длину. `true` — файл стал короче, и страницы за новым концом
+    /// ещё предстоит убрать ([`Pages::trim`]).
+    fn cut(&self, len: u64) -> Result<bool, i64> {
         // Тот же предел, что у записи (`frame_mut`): иначе файл в десятки
         // ГиБ из одних дыр — карта страниц при фиксации тома больше кучи.
         if len > mem_limit() {
@@ -620,12 +733,8 @@ impl MemFile {
             // по страницам ниже идут под замком без `await` и не должны от
             // этого зависеть (аудит 2026-12-14, п. 2.1).
             let old = pages.len.min(mem_limit().next_multiple_of(PAGE));
-            if self.maps.load(Ordering::Acquire) == 0 {
-                pages.free_from(len.div_ceil(PAGE));
-                pages.zero(len, len.next_multiple_of(PAGE));
-            } else {
-                pages.zero(len, old.next_multiple_of(PAGE));
-            }
+            pages.zero(len, len.next_multiple_of(PAGE));
+            pages.tail = pages.tail.max(old.div_ceil(PAGE));
             // Обнулённые и снятые страницы — изменённые: иначе фиксация тома
             // оставит им прежние блоки, и после роста файла (и перезагрузки)
             // вернутся старые данные.
@@ -633,14 +742,12 @@ impl MemFile {
                 pages.dirty.set_range(len / PAGE, old.div_ceil(PAGE));
             }
         }
-        let old = core::mem::replace(&mut pages.len, len);
+        pages.len = len;
         if len == 0 {
             self.damaged.store(false, Ordering::Release);
         }
         self.list();
-        drop(pages);
-        let mapped = shrunk && self.maps.load(Ordering::Acquire) != 0;
-        Ok(mapped.then(|| old.min(mem_limit()).next_multiple_of(PAGE)))
+        Ok(shrunk)
     }
 
     /// Копирует страницу `index` (с нулями за концом файла) в `dst`
@@ -679,7 +786,14 @@ impl MemFile {
     /// Снимок больше не нужен. `committed` — он на диске; иначе его изменения
     /// войдут в следующий.
     pub fn thaw(&self, committed: bool) {
-        let frozen = self.pages.lock().frozen.take();
+        let frozen = {
+            let mut pages = self.pages.lock();
+            let frozen = pages.frozen.take();
+            if !self.mapped() && pages.tail == 0 && pages.past_end() {
+                pages.drop_tail();
+            }
+            frozen
+        };
         if let Some(mut f) = frozen
             && !committed
         {
@@ -791,15 +905,7 @@ impl MemFile {
         if pages.owner.is_some() {
             return;
         }
-        let mut frames = 0;
-        for &leaf in pages.leaves.iter().filter(|&&l| l != 0) {
-            frames += 1;
-            for i in 0..LEAF_ENTRIES {
-                // SAFETY: лист принадлежит файлу, индекс внутри листа.
-                frames += u64::from(unsafe { leaf_slot(leaf, i).read() } != 0);
-            }
-        }
-        owner.used.fetch_add(frames * PAGE, Ordering::Relaxed);
+        owner.used.fetch_add(pages.held * PAGE, Ordering::Relaxed);
         pages.owner = Some(Owner::Data(owner.clone()));
     }
 
@@ -852,15 +958,17 @@ impl MemFile {
     pub fn map_removed(&self) {
         let mut pages = self.pages.lock();
         if self.maps.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let from = pages.len.div_ceil(PAGE);
-            pages.free_from(from);
+            pages.drop_tail();
         }
     }
 }
 
 impl Drop for MemFile {
     fn drop(&mut self) {
-        self.pages.lock().free_from(0);
+        let mut pages = self.pages.lock();
+        // Снимок держит ссылку на файл: здесь его уже нет.
+        (pages.len, pages.frozen) = (0, None);
+        pages.drop_tail();
     }
 }
 

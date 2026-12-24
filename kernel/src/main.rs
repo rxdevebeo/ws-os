@@ -401,6 +401,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     memory::check_wx();
     let mut executor = executor::Executor::new();
     server::spawn(&mut executor, site);
+    executor::spawn(fs::buried::collector());
     watchdog::spawn_test();
     tripwire::spawn_test();
     rng::spawn_reseed();
