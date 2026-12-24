@@ -198,6 +198,8 @@ pub fn spawn_from_any(future: impl Future<Output = ()> + Send + 'static) {
 /// Выполняет `f` отдельной задачей и ждёт результата. Если ждущего
 /// отменят (обрыв сеанса SSH во время команды консоли), операция всё равно
 /// дойдёт до конца: откат и запись на том не останутся на полпути.
+/// Так же — прямой запрос к диску из задачи, которую могут отменить:
+/// брошенный, он ждёт ответа на месте, вместе со всем ядром.
 pub async fn detached<T: 'static>(f: impl Future<Output = T> + 'static) -> T {
     let cell: Arc<IrqMutex<(Option<T>, Option<core::task::Waker>)>> =
         Arc::new(IrqMutex::new("detached result", (None, None)));

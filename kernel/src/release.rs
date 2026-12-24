@@ -49,6 +49,7 @@
 //! Ядро так не обновляется: загрузчик берёт одно ядро с диска образа.
 
 use crate::blk::{self, Found};
+use crate::executor::detached;
 use crate::sync::IrqMutex;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -2472,36 +2473,19 @@ impl Writer {
     /// Прежний выпуск слота (к нему ведёт откат) пропадает только здесь.
     async fn open(&mut self) -> Result<(), String> {
         self.held = false;
-        let turn = CHANGE.lock().await;
-        let old = {
-            let mut g = STATE.lock();
-            let st = g.as_mut().ok_or("releases are off")?;
-            // Пока слот пишется, он не пробуется и не действует.
-            let old = st.header.clone();
-            if st.header.trial == Some(self.slot) {
-                st.header.cancel();
-            }
-            st.header.slots[usize::from(self.slot)] = rel::Slot::default();
-            st.header.seq += 1;
-            old
-        };
-        save_header(&turn, old).await?;
-        drop(turn);
+        detached(erase_slot(self.slot)).await?;
         self.drop_old_base().await?;
-        write_block(&mut self.dev, self.data_start - 1, &self.signature).await?;
+        let mut frame = blk::Frame::new().ok_or("release disk: no memory for the block")?;
+        frame.bytes().copy_from_slice(&self.signature[..]);
+        write_slot(&self.dev, alloc::vec![(self.data_start - 1, frame)]).await?;
         self.write_full().await
     }
 
     /// Готовые блоки — на диск; начатый остаётся первым.
     async fn write_full(&mut self) -> Result<(), String> {
-        for batch in self.items[..self.full].chunks_mut(WRITE_BATCH) {
-            blk::run_on(&mut self.dev, blk::Op::Write, batch)
-                .await
-                .map_err(|_| "release disk: write error")?;
-        }
-        if self.full < self.items.len() {
-            self.items.swap(0, self.full);
-        }
+        let started = self.items.split_off(self.full);
+        let ready = core::mem::replace(&mut self.items, started);
+        self.items.extend(write_slot(&self.dev, ready).await?);
         self.items.truncate(WRITE_BATCH);
         self.full = 0;
         Ok(())
@@ -2512,7 +2496,7 @@ impl Writer {
         if let (Some(app_len), Some(old)) = (self.app_len, base_mark(self.slot))
             && !rel::fits(self.data_blocks, app_len, old.len)
         {
-            set_base_mark(self.slot, None).await?;
+            detached(set_base_mark(self.slot, None)).await?;
         }
         Ok(())
     }
@@ -2670,10 +2654,50 @@ impl Writer {
             self.fill = 0;
         }
         self.write_full().await?;
-        blk::flush_on(&mut self.dev)
+        let mut dev = self.dev.clone();
+        detached(async move { blk::flush_on(&mut dev).await })
             .await
             .map_err(|_| String::from("release disk: write error"))
     }
+}
+
+/// Слот перед записью: пуст, не пробуется и не действует.
+async fn erase_slot(slot: u8) -> Result<(), &'static str> {
+    let turn = CHANGE.lock().await;
+    let old = {
+        let mut g = STATE.lock();
+        let st = g.as_mut().ok_or("releases are off")?;
+        let old = st.header.clone();
+        if st.header.trial == Some(slot) {
+            st.header.cancel();
+        }
+        st.header.slots[usize::from(slot)] = rel::Slot::default();
+        st.header.seq += 1;
+        old
+    };
+    save_header(&turn, old).await
+}
+
+/// Блоки в слот пачками; возвращает их буферы. Пишет своя задача: сеанс
+/// `release set` может оборваться, а брошенный запрос ждал бы диск на месте
+/// вместе со всем ядром (`Drop` пачки в драйвере).
+async fn write_slot(
+    dev: &blk::Device,
+    mut items: alloc::vec::Vec<(u64, blk::Frame)>,
+) -> Result<alloc::vec::Vec<(u64, blk::Frame)>, &'static str> {
+    /// Запись оборванного сеанса ложится раньше записи следующего.
+    static TURN: crate::sync::AsyncLock = crate::sync::AsyncLock::new("release slot");
+    let mut dev = dev.clone();
+    detached(async move {
+        let _turn = TURN.lock().await;
+        for batch in items.chunks_mut(WRITE_BATCH) {
+            blk::run_on(&mut dev, blk::Op::Write, batch)
+                .await
+                .map_err(|_| "release disk: write error")?;
+        }
+        Ok(items)
+    })
+    .await
 }
 
 /// `release set`: подпись, затем контейнер (и база, если есть) — в
@@ -3020,7 +3044,7 @@ pub async fn set_held(
                 r.short()
             )));
         }
-        set_base_mark(slot, Some(r)).await?;
+        detached(set_base_mark(slot, Some(r))).await?;
     }
     let id = w
         .section("id")
@@ -3028,18 +3052,25 @@ pub async fn set_held(
         .map_or_else(|| String::from("-"), |t| String::from(t.trim()));
     // В заголовке — длина в памяти: контейнер и база подряд.
     let len = app_len + base_ref.map_or(0, |r| r.len);
-    let turn = CHANGE.lock().await;
-    let mut g = STATE.lock();
-    let st = g.as_mut().ok_or_else(|| Code::NoRelease.with("releases are off"))?;
     let sha256: [u8; 32] = core::mem::take(&mut w.container).finalize().into();
-    let old = st.header.clone();
-    st.header.stored(slot, len, &id, sha256);
-    st.header.slots[usize::from(slot)].floors = Some(floors);
-    drop(g);
-    save_header(&turn, old).await?;
-    drop(turn);
-    learn(sha256, sig.0.key, kernel, floors);
-    arm_expiry(slot);
+    let (signer, full_id) = (sig.0.key, id.clone());
+    // Своей задачей: записанному выпуску нужен и срок (`arm_expiry`).
+    detached(async move {
+        let turn = CHANGE.lock().await;
+        let mut g = STATE.lock();
+        let st = g
+            .as_mut()
+            .ok_or_else(|| Code::NoRelease.with("releases are off"))?;
+        let old = st.header.clone();
+        st.header.stored(slot, len, &full_id, sha256);
+        st.header.slots[usize::from(slot)].floors = Some(floors);
+        drop(g);
+        save_header(&turn, old).await?;
+        learn(sha256, signer, kernel, floors);
+        arm_expiry(slot);
+        Ok::<_, Refusal>(())
+    })
+    .await?;
     let config_note = &configs.note;
     crate::audit::record(
         "release",

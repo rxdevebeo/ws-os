@@ -6,6 +6,9 @@
 //! отправляется как `\r\n` и ввод отображается эхом; без PTY (`ssh -T`)
 //! строки редактирует сам клиент.
 
+// Операция из нескольких шагов — своей задачей: сеанс оборвётся (сеть,
+// Ctrl-C) — ждать результата перестают, а она дойдёт до конца.
+use crate::executor::detached as to_end;
 use crate::net::{self, tcp};
 use crate::timer::sleep_ms;
 use crate::{config, metrics, serial, time};
@@ -1003,14 +1006,14 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         }
         Id::Boot => text = crate::boot::text(),
         Id::BootCrash => text = crate::crash::text(0),
-        Id::BootConfirm => text = crate::boot::confirm_console().await?,
+        Id::BootConfirm => text = to_end(crate::boot::confirm_console()).await?,
         Id::BootClear => {
             let no_volume = match args[..] {
                 [] => false,
                 ["--no-volume"] => true,
                 _ => return Err(misuse()),
             };
-            text = crate::boot::clear(no_volume).await?;
+            text = to_end(crate::boot::clear(no_volume)).await?;
         }
         // Заданное сейчас сменилось бы прежним, когда введут запасной ключ.
         Id::AuditRekey
@@ -1045,7 +1048,10 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             }
         }
         Id::ReleaseKey => text = crate::release::keys_text(),
-        Id::ReleaseKeyRevoke => text = crate::release::revoke(first).await?,
+        Id::ReleaseKeyRevoke => {
+            let first = first.map(String::from);
+            text = to_end(async move { crate::release::revoke(first.as_deref()).await }).await?;
+        }
         Id::ReleaseSet
         | Id::ReleaseLive
         | Id::ReleaseConfirm
@@ -1150,14 +1156,19 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
                 }
             }
             let file = stdin(out, command, wsos_manifest::configs::MAX_FILE).await?;
-            text = crate::configs::set(prog, path, file, from, restart).await?;
+            let (prog, path) = (String::from(prog), String::from(path));
+            text = to_end(async move {
+                crate::configs::set(&prog, &path, file, from, restart).await
+            })
+            .await?;
         }
         Id::ConfigReset => {
-            text = match args[..] {
-                [prog, path] => crate::configs::reset(prog, path, true).await?,
-                [prog, path, "--no-restart"] => crate::configs::reset(prog, path, false).await?,
+            let (prog, path, restart) = match args[..] {
+                [prog, path] => (String::from(prog), String::from(path), true),
+                [prog, path, "--no-restart"] => (String::from(prog), String::from(path), false),
                 _ => return Err(misuse()),
             };
+            text = to_end(async move { crate::configs::reset(&prog, &path, restart).await }).await?;
         }
         Id::StateExport => text = crate::state::export()?,
         Id::StateDiff => {
@@ -1166,21 +1177,26 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         }
         Id::StateApply => {
             let file = stdin(out, command, wsos_manifest::state::MAX_BYTES).await?;
-            text = crate::state::apply(&file, out.peer).await?;
+            let peer = out.peer;
+            text = to_end(async move { crate::state::apply(&file, peer).await }).await?;
         }
         Id::Quarantine => {
             text = match args[..] {
                 [] => crate::quarantine::text(),
-                [name] => crate::quarantine::enter(name).await?,
+                [name] => {
+                    let name = String::from(name);
+                    to_end(async move { crate::quarantine::enter(&name).await }).await?
+                }
                 _ => return Err(misuse()),
             };
         }
         Id::QuarantineLift => {
-            text = match args[..] {
-                [name] => crate::quarantine::lift(name, false).await?,
-                [name, "--same-release"] => crate::quarantine::lift(name, true).await?,
+            let (name, same) = match args[..] {
+                [name] => (String::from(name), false),
+                [name, "--same-release"] => (String::from(name), true),
                 _ => return Err(misuse()),
             };
+            text = to_end(async move { crate::quarantine::lift(&name, same).await }).await?;
         }
         Id::Start => {
             let name = first.ok_or_else(misuse)?;
@@ -1367,29 +1383,32 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
     match call.command.id {
         Id::ReleaseLive => {
             let quiet = call.json;
-            let _turn = crate::release::begin()?;
+            let turn = crate::release::begin()?;
             if hold {
-                crate::release::hold().await?;
+                to_end(crate::release::hold()).await?;
             }
-            with_job_output(out, quiet, crate::swap::apply_held(exclusive, config)).await
+            with_job_output(out, quiet, go_live(turn, exclusive, config)).await
         }
-        Id::ReleaseRollbackData => crate::migrate::rollback_data(args.first().copied()).await,
+        Id::ReleaseRollbackData => {
+            let confirm = args.first().map(|s| String::from(*s));
+            to_end(async move { crate::migrate::rollback_data(confirm.as_deref()).await }).await
+        }
         Id::ReleaseRollback => {
             if let Some(why) = crate::migrate::refuse_code_only() {
                 return Err(Code::NeedsData.with(why));
             }
             if revert() {
-                return crate::swap::revert("release rollback from the console").await;
+                return to_end(crate::swap::revert("release rollback from the console")).await;
             }
-            crate::release::rollback().await
+            to_end(crate::release::rollback()).await
         }
         Id::ReleaseCancel if revert() => {
-            crate::swap::revert("release cancel from the console").await
+            to_end(crate::swap::revert("release cancel from the console")).await
         }
         Id::ReleaseCancel if crate::migrate::for_trial().is_some_and(|r| r.exclusive) => {
-            crate::migrate::cancel_exclusive().await
+            to_end(crate::migrate::cancel_exclusive()).await
         }
-        Id::ReleaseCancel => crate::release::cancel().await,
+        Id::ReleaseCancel => to_end(crate::release::cancel()).await,
         Id::ReleaseConfirm => confirm(out).await,
         _ => {
             if !out.exec {
@@ -1407,21 +1426,35 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
             };
             // Запись, `--hold` и подмена под одной блокировкой: другой сеанс
             // не подменит выпуск между ними.
-            let _turn = crate::release::begin()?;
+            let turn = crate::release::begin()?;
             let mut stored = crate::release::set_held(&mut input, image_kernel, config, full).await?;
             if hold {
-                crate::release::hold().await?;
+                to_end(crate::release::hold()).await?;
                 stored.push_str("the trial is held: only release confirm or release cancel ends it\n");
             }
             if !live {
                 return Ok(stored);
             }
-            match with_job_output(out, call.json, crate::swap::apply_held(exclusive, config)).await {
+            match with_job_output(out, call.json, go_live(turn, exclusive, config)).await {
                 Ok(live) => Ok(alloc::format!("{stored}{live}")),
                 Err(e) => Err(e.code.with(alloc::format!("{stored}{e}"))),
             }
         }
     }
+}
+
+/// `release live` под блокировкой `turn` ([`crate::release::begin`]); занята
+/// она до конца подмены, даже если сеанса уже нет.
+async fn go_live(
+    turn: crate::sync::AsyncGuard<'static>,
+    exclusive: bool,
+    config: Option<wsos_manifest::configs::Choice>,
+) -> Result<String, Refusal> {
+    to_end(async move {
+        let _turn = turn;
+        crate::swap::apply_held(exclusive, config).await
+    })
+    .await
 }
 
 /// Пока идёт подмена `work`, показывает строки заданий `before`, как они
@@ -1512,7 +1545,7 @@ async fn confirm(out: &Out<'_, '_>) -> Result<String, Refusal> {
             )));
         }
     }
-    let done = crate::boot::confirm_now().await;
+    let done = to_end(crate::boot::confirm_now()).await;
     let mut text = done.release.ok_or_else(no_trial)?;
     text.push('\n');
     if let Err(e) = done.saved {
@@ -1781,7 +1814,7 @@ async fn files(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> {
         whole(out, call)?;
     }
     match args[..] {
-        ["grow"] => Ok(filestore::grow().await?),
+        ["grow"] => Ok(to_end(filestore::grow()).await?),
         ["list"] => streamed(archive::list(out).await),
         ["import"] => {
             let mut input = Stdin {
@@ -1818,7 +1851,7 @@ async fn db(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> {
         whole(out, call)?;
     }
     match args[..] {
-        ["grow"] => Ok(dbstore::grow().await?),
+        ["grow"] => Ok(to_end(dbstore::grow()).await?),
         ["export"] => streamed(archive::export(None, out).await),
         ["export", area] => streamed(archive::export(Some(area), out).await),
         ["import", ref rest @ ..] => {

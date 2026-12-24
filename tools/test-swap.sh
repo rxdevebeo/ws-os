@@ -14,7 +14,9 @@
 #   - кэш ответов входной точки: после подмены ответы прежней версии не
 #     отдаются (обзор ядра 8 декабря 2026, находка 7);
 #   - release set из другого сеанса, пока идёт release live, — отказ, и
-#     подмена включает свой выпуск (находка 4);
+#     подмена включает свой выпуск (находка 4), даже если её SSH оборвался;
+#   - диск выпусков замолчал, и SSH с release set оборвался: программы
+#     отвечают;
 #   - прежнее поколение держится в памяти до подтверждения: release rollback
 #     во время пробы — назад к нему без перезагрузки, под нагрузкой без
 #     ошибок;
@@ -284,15 +286,42 @@ log_has "audit: .* release reverted: generation 3 in service" || fail "нет з
 echo "ok   release rollback во время пробы: v3 снова в работе без перезагрузки: ${res#RESULT }"
 
 # Второй сеанс пишет выпуск, пока идёт подмена (before — 8 с): отказ.
-deploy slow --live >"$work/slow.out" 2>&1 &
+# Клиент подмены исчезает на середине: она доходит до конца без него.
+export -f deploy app
+setsid bash -c 'deploy slow --live' >"$work/slow.out" 2>&1 &
 slow_pid=$!
 wait_log "swap: release .* as generation 5" 120 || fail "подмена slow не началась"
 out=$(deploy v9 --live) && fail "release set во время release live принят: $out"
 grep -q "another release set or release live is in progress" <<<"$out" || fail "второй сеанс: $out"
-wait $slow_pid || fail "slow: $(cat "$work/slow.out")"
-[[ $(get /) == slow ]] || fail "после подмены не slow: $(get / || true)"
+kill -9 -- "-$slow_pid"
+wait $slow_pid 2>/dev/null || true
+grep -aq "swap: generation 5 in service" "$log" && fail "подмена кончилась раньше обрыва: нечего проверять"
+wait_log "swap: generation 5 in service" 60 || fail "подмена не дошла до конца после обрыва SSH: $(grep -a 'swap:' "$log" | tail -5)"
+wait_log "swap: generation 3 stopped" 60 || fail "прежнее поколение не остановлено после обрыва SSH"
+for i in 1 2 3 4; do
+    [[ $(get /) == slow ]] || fail "после подмены не slow: $(get / || true)"
+done
 out=$(console release confirm </dev/null) || fail "release confirm slow: $out"
-echo "ok   release set из другого сеанса во время release live — отказ, включён свой выпуск"
+echo "ok   release set из другого сеанса во время release live — отказ; SSH оборван посреди подмены — она дошла до конца"
+
+# Диск выпусков замолкает, и клиент release set исчезает: программы отвечают.
+throttle() {
+    python3 tools/qmp.py "127.0.0.1:$((HOST_PORT + 4))" block_set_io_throttle \
+        "{\"device\":\"releases\",\"bps\":$1,\"bps_rd\":0,\"bps_wr\":0,\"iops\":0,\"iops_rd\":0,\"iops_wr\":0}" >/dev/null
+}
+throttle 1
+setsid bash -c 'deploy v9 --no-reboot' >"$work/cut.out" 2>&1 &
+cut_pid=$!
+sleep $((5 * slow))
+kill -0 $cut_pid 2>/dev/null || fail "release set кончился при молчащем диске: $(cat "$work/cut.out")"
+kill -9 -- "-$cut_pid"
+wait $cut_pid 2>/dev/null || true
+for ((i = 0; i < 20; i++)); do
+    curl --silent --fail --max-time 3 "$app_url/" >/dev/null || fail "диск выпусков молчит, SSH оборван: программа не ответила за 3 с"
+    sleep 0.5
+done
+throttle 0
+echo "ok   диск выпусков молчит, SSH оборван посреди release set: программы отвечают"
 
 # Порт — число в коде: второму экземпляру он не достаётся.
 out=$(deploy fixed --live) && fail "выпуск, где второй экземпляр не слушает, подменён: $out"
