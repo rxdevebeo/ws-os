@@ -318,6 +318,26 @@ not need it.
 | Allow such an address at once; deny its host | `ssh HOST out approve hooks t0123456789abcdef`; `ssh HOST out deny hooks t0123456789abcdef` |
 | Check whether a connection goes through | `ssh HOST connect app api.example.com:443` |
 
+**Packets in Wireshark.** `capture` sends the frames of the network card as they
+come, so Wireshark shows them live. On Linux and macOS:
+
+```bash
+ssh HOST capture 100000 --for 10m tcp port 443 | wireshark -k -i -
+```
+
+On Windows, from any shell:
+
+```powershell
+cmd /c 'ssh HOST capture 100000 --for 10m tcp port 443 | "C:\Program Files\Wireshark\Wireshark.exe" -k -i -'
+```
+
+`cmd` is there on purpose: Windows PowerShell 5.1 turns the output of programs
+into text, which spoils a capture or an archive, in a pipe and with `>` alike.
+PowerShell 7.4 and later do not. To save a file instead, end the command with
+`> f.pcap`. The capture needs a key with the right `capture`; your own SSH
+session is not in it. Without a filter the frames hold the data of visitors that
+is not encrypted, so do not pass the file on.
+
 Confirm SSH access rules from a **new** session: that shows access is not lost.
 Without confirmation the previous rules return after 10 minutes or a reboot.
 

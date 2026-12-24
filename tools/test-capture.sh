@@ -95,6 +95,18 @@ sums=$(dump "$work/a.pcap" -vv "src port 3000")
 grep -q "cksum 0x[0-9a-f]* (correct)" <<<"$sums" && ! grep -q incorrect <<<"$sums" || fail "суммы: $sums"
 echo "ok   --for, фильтр, обе стороны, суммы верны: $(frames "$work/a.pcap") кадров"
 
+# Поток читается, пока захват идёт: так его показывает Wireshark (-k -i -).
+(console "capture --for 20s tcp port 3000" </dev/null | tcpdump -Z root -nn -l -r - >"$work/live.txt" 2>"$work/tcpdump.err") &
+live=$!
+for ((i = 0; i < 100; i++)); do
+    say "live" || fail "/out"
+    grep -q '\.3000' "$work/live.txt" && break
+    sleep .1
+done
+kill -0 "$live" 2>/dev/null && ((i < 100)) || fail "кадров нет, пока захват идёт: $(cat "$work/tcpdump.err")"
+wait "$live" || fail "захват в tcpdump: $(cat "$work/tcpdump.err")"
+echo "ok   кадры видны, пока захват идёт"
+
 begin "$work/b.pcap" 4 --for 60s --snap 60 tcp dst port 3000
 say "snap-needle" && say "snap-needle" || fail "/out"
 wait "$cap" || fail "capture N: код $?"
