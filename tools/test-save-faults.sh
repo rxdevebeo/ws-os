@@ -93,34 +93,34 @@ boot() {
     wait_log "saved [0-9]* db=0 dbfs=0 data=0 datafs=0 bad=9;" 90 || fail "программа не пишет: $(shown)"
 }
 gone() { ! kill -0 "$qemu" 2>/dev/null; }
-# Строки программы за время отказа: круг, начатый до него, не в счёт.
-rounds() {
-    grep -ac "saved [0-9]* db=.* bad=[0-9]*;" "$log" || true
-}
-during() { # СЕКУНД: строки, напечатанные за это время
-    local from
-    sleep 3
-    from=$(rounds)
-    sleep "$1"
-    grep -a "saved [0-9]* db=.* bad=[0-9]*;" "$log" | tail -n "+$((from + 2))"
+# Круги программы, начиная с первого, где отказ виден: круг, начатый до него,
+# не в счёт, а COM1 загруженной машины отстаёт на секунды.
+rounds() { grep -a "saved [0-9]* db=.* bad=[0-9]*;" "$log" || true; }
+faulty() { rounds | sed -n "/$1/,\$p"; }
+enough() { (($(faulty "$1" | wc -l) >= 8)); }
+during() { # ОБРАЗЕЦ отказа
+    retry 90 enough "$1" || true
+    faulty "$1"
 }
 
 boot
 grep -aq "db: virtio-blk 00:03.0: .*mounted on /db" "$log" || fail "/db не на своём диске: $(shown)"
 break_disk db
-lines=$(during 10)
+bad_db=" db=[1-9][0-9]* dbfs=[1-9][0-9]* data=0 datafs=0 "
+lines=$(during "$bad_db")
 fix_disk db
 [[ $(wc -l <<<"$lines") -ge 5 ]] || fail "мало кругов при отказе /db: $lines"
-grep -v " db=[1-9][0-9]* dbfs=[1-9][0-9]* data=0 datafs=0 " <<<"$lines" && fail "отказ /db скрыт или достался /data"
+grep -v "$bad_db" <<<"$lines" && fail "отказ /db скрыт или достался /data"
 echo "ok   /db не пишет: fsync и syncfs на /db — ошибка, на /data — успех ($(wc -l <<<"$lines") кругов)"
 
 break_disk data
-lines=$(during 10)
+bad_data=" db=0 dbfs=0 data=[1-9][0-9]* datafs=[1-9][0-9]* "
+lines=$(during "$bad_data")
 out=$(console boot confirm </dev/null) && fail "boot confirm при отказе тома: $out"
 grep -q "boot NOT confirmed: the volume did not save it" <<<"$out" || fail "boot confirm: $out"
 fix_disk data
 [[ $(wc -l <<<"$lines") -ge 5 ]] || fail "мало кругов при отказе /data: $lines"
-grep -v " db=0 dbfs=0 data=[1-9][0-9]* datafs=[1-9][0-9]* " <<<"$lines" && fail "отказ /data скрыт или достался /db"
+grep -v "$bad_data" <<<"$lines" && fail "отказ /data скрыт или достался /db"
 out=$(console boot confirm </dev/null) || fail "boot confirm на исправном томе: $out"
 echo "ok   /data не пишет: ошибка только на /data; boot confirm — отказ, затем удача"
 
