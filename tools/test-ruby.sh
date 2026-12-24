@@ -34,6 +34,19 @@ done
 truncate -s 1G "$work/data.img"
 truncate -s 1G "$work/releases.img"
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs")
+slow=1
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=${WSOS_TEST_SLOW:-8}
+hold=
+if ((slow > 1)); then
+    # Миграция и загрузка Rails идут дольше 5 минут, отведённых пробе выпуска.
+    hold=--hold
+    # Без KVM одна транзакция Solid Queue идёт до 20 с, а ждут её 5 с (timeout).
+    cp -al "$layer" "$work/layer" 2>/dev/null || { rm -rf "$work/layer"; cp -a "$layer" "$work/layer"; }
+    layer=$work/layer
+    sed 's/timeout: 5000/timeout: 120000/' "$layer/app/config/database.yml" >"$work/database.yml"
+    mv "$work/database.yml" "$layer/app/config/database.yml"
+    grep -q "timeout: 120000" "$layer/app/config/database.yml"
+fi
 
 # Второй выпуск: столбец в базе и другая страница. Файлы слоя — жёсткие
 # ссылки на rootfs, поэтому меняются только свои копии.
@@ -48,13 +61,12 @@ end
 R
 echo '<p id="release">release 2: <%= @posts.map(&:note).uniq.join %></p>' >>"$next/app/views/posts/index.html.erb"
 
-slow=1
-[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=8
 # Без KVM первая страница Rails идёт десятки секунд: срок ответа (504) и
-# перезапуск по health там сработали бы не по существу.
+# перезапуск по health там сработали бы не по существу. Остановка Puma с
+# очередью задач — до 10 с.
 manifest=$work/ruby.toml
 if ((slow > 1)); then
-    { echo "gateway_deadline_ms = 0"; sed '/^health = /d' manifests/ruby.toml; } >"$manifest"
+    { echo "gateway_deadline_ms = 0"; sed '/^health = /d; s/^\[program\.web\]$/&\nstop_timeout_s = 60/' manifests/ruby.toml; } >"$manifest"
 else
     cp manifests/ruby.toml "$manifest"
 fi
@@ -119,7 +131,7 @@ clean_log
 echo "ok   сброс машины: статья и вложение на месте"
 
 out=$(WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_INSECURE=1 WSOS_RELEASE_KEY=$work/release \
-    tools/wsos deploy wsos@127.0.0.1 --untested --manifest "$MANIFEST" --base "$base" --app "$next" --no-reboot 2>&1) || fail "deploy: $out"
+    tools/wsos deploy wsos@127.0.0.1 --untested --manifest "$MANIFEST" --base "$base" --app "$next" --no-reboot $hold 2>&1) || fail "deploy: $out"
 console reboot >/dev/null || true
 for ((i = 0; i < 60 * slow; i++)); do kill -0 "$qemu" 2>/dev/null || break; sleep 1; done
 # Puma доделывает начатое и повторяет себе SIGTERM: код 143, а не 137 (SIGKILL).
@@ -138,7 +150,8 @@ site show "$id" "Привет"
 second=$(site new "Второй выпуск")
 [[ $second == $((id + 1)) ]] || fail "номер новой статьи $second"
 clean_log
-console release confirm >/dev/null || fail "release confirm"
+# За 5 минут работы выпуск подтверждается сам: без KVM сценарий столько и идёт.
+console release confirm >/dev/null || grep -aq "release .* confirmed: it is in effect" "$log" || fail "release confirm"
 echo "ok   новый выпуск: Puma остановлена мягко, миграция применена, прежняя статья на месте, новая создана"
 qmp quit >/dev/null || true
 wait "$qemu" 2>/dev/null || true
