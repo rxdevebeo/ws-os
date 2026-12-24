@@ -478,6 +478,8 @@ pub fn stopped() -> alloc::vec::Vec<String> {
 /// Ждёт `start` с консоли: остановка — не вечное состояние, но и не
 /// перезапуск без спроса.
 async fn wait_start(name: &str, over: impl Fn() -> bool) {
+    // Второй `start` подряд достался бы этой остановке, и она не состоялась бы.
+    START_REQUESTS.lock().retain(|n| n != name);
     STOPPED.lock().push(String::from(name));
     while !over() {
         {
