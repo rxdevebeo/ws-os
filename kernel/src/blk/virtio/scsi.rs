@@ -87,6 +87,16 @@ pub(super) fn unit_attention(resp: &[u8]) -> bool {
     resp.len() >= 12 && resp[10] == 2 && resp[11] == 0 && key.is_some_and(|key| key & 0x0F == 6)
 }
 
+/// Диск команду не взял и просит прислать её позже: BUSY и TASK SET FULL,
+/// а от самого контроллера — VIRTIO_SCSI_S_BUSY.
+pub(super) fn busy(resp: &[u8]) -> bool {
+    const BUSY: u8 = 0x08;
+    const TASK_SET_FULL: u8 = 0x28;
+    const VIRTIO_BUSY: u8 = 5;
+    resp.len() >= 12
+        && (resp[11] == VIRTIO_BUSY || resp[11] == 0 && matches!(resp[10], BUSY | TASK_SET_FULL))
+}
+
 /// Ответ словами для лога: коды virtio и SCSI, остаток, ключ и код причины.
 pub(super) fn describe(resp: &[u8]) -> String {
     let at = |i: usize| resp.get(i).copied().unwrap_or(0xFF);

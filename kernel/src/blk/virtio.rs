@@ -194,6 +194,9 @@ pub struct Queue {
     indirect: bool,
     /// Запросы в полёте (их буферы нужны, чтобы забрать ответ).
     pending: Vec<Inflight>,
+    /// Отложенные диском: время, мкс от старта, и запрос, который тогда
+    /// отправить снова.
+    later: Vec<(u64, Inflight)>,
     /// Готовые ответы, ещё не забранные владельцем.
     done: Vec<Done>,
     /// Номер следующего запроса.
@@ -254,6 +257,7 @@ impl Queue {
             index,
             indirect,
             pending: Vec::new(),
+            later: Vec::new(),
             done: Vec::new(),
             next_id: 0,
             dead: false,
@@ -393,6 +397,7 @@ impl Queue {
             data,
             since,
             retries: 0,
+            busy: 0,
             frame,
         };
         // SAFETY: буферы живут до ответа — обязательство вызывающего.
@@ -431,6 +436,7 @@ impl Queue {
         if self.dead {
             return;
         }
+        self.resend(scsi);
         while let Some(token) = self.queue.peek_used() {
             let Some(i) = self.pending.iter().position(|f| f.token == token) else {
                 // Ответ на запрос, которого мы не ставили: кольцу больше нельзя
@@ -464,6 +470,13 @@ impl Queue {
                 }
                 continue;
             }
+            if scsi && r.is_ok() && inf.busy < BUSY_RETRIES && scsi::busy(&inf.resp) {
+                let at = crate::time::uptime_us() + (1000 << inf.busy);
+                inf.busy += 1;
+                scsi::clear(&mut inf.resp);
+                self.later.push((at, inf));
+                continue;
+            }
             self.done.push(inf.done(r.is_ok()));
         }
         let waited = self.oldest_us();
@@ -474,6 +487,23 @@ impl Queue {
             self.slow = false;
         }
         self.expire(waited, PATIENCE_US);
+    }
+
+    /// Отправляет снова отложенное, чьё время пришло.
+    fn resend(&mut self, scsi: bool) {
+        let now = crate::time::uptime_us();
+        while let Some(i) = self.later.iter().position(|(at, _)| now >= *at) {
+            let (_, mut inf) = self.later.swap_remove(i);
+            inf.since = now;
+            // SAFETY: владелец буферов ждёт ответа: он ещё не в `done`.
+            if unsafe { self.enqueue(scsi, &mut inf) }.is_ok() {
+                self.pending.push(inf);
+                self.kick(Op::Read);
+            } else {
+                // Кольцо полно: место освободят ответы на чужие запросы.
+                self.later.push((now + 1000, inf));
+            }
+        }
     }
 
     /// Сколько ждёт самый старый запрос в полёте.
@@ -512,7 +542,8 @@ impl Queue {
             );
         }
         self.dead = true;
-        for mut inf in self.pending.drain(..) {
+        let later = self.later.drain(..).map(|(_, inf)| inf);
+        for mut inf in self.pending.drain(..).chain(later) {
             self.done.push(inf.done(false));
         }
     }
@@ -540,6 +571,7 @@ impl Queue {
         // SAFETY: прежние значения не читаются и не освобождаются.
         unsafe {
             core::ptr::write(&mut self.pending, Vec::new());
+            core::ptr::write(&mut self.later, Vec::new());
             core::ptr::write(&mut self.done, Vec::new());
         }
         self.queue.leak_indirect_lists();
@@ -642,6 +674,8 @@ struct Inflight {
     since: u64,
     /// Сколько раз повторён после UNIT ATTENTION (SCSI).
     retries: u8,
+    /// Сколько раз отложен занятым диском (SCSI).
+    busy: u8,
     /// Кадр с данными, если запрос им владеет: ожидание ответа можно бросить,
     /// кадр освободится после него ([`VirtioDevice::raw`]).
     frame: Option<Frame>,
@@ -650,6 +684,10 @@ struct Inflight {
 /// Повторов команды SCSI после UNIT ATTENTION, не больше: событий о диске
 /// может накопиться несколько, каждое — на свою команду.
 const UNIT_ATTENTION_RETRIES: u8 = 4;
+
+/// Повторов команды, которую занятый диск SCSI отложил, не больше; паузы — от
+/// 1 мс, вдвое дольше каждый раз.
+const BUSY_RETRIES: u8 = 10;
 
 /// Отказов диска SCSI в логе, не больше: дальше их считает `vol_errors`.
 const REFUSALS_LOGGED: u32 = 8;

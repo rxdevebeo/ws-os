@@ -275,7 +275,8 @@ impl Queue {
         regs.write(doorbell, u32::from(self.tail));
     }
 
-    /// Следующее завершение: номер очереди, номер команды и состояние.
+    /// Следующее завершение: номер очереди, номер команды и состояние вместе
+    /// с признаками CRD, M и DNR.
     /// Место контроллеру возвращает [`Self::acknowledge`].
     fn next(&mut self) -> Option<(u16, u16, u16)> {
         // SAFETY: индекс всегда меньше depth, CQE состоит из четырёх dword.
@@ -295,7 +296,7 @@ impl Queue {
         Some((
             (sq >> 16) as u16,
             status as u16,
-            (status >> 17) as u16 & 0x7ff,
+            (status >> 17) as u16,
         ))
     }
 
@@ -408,14 +409,26 @@ struct Slot {
     deadline: u64,
     /// Предупреждение о долгом ожидании уже было.
     slow: bool,
+    /// Команда без номера и её срок: на случай повтора.
+    sqe: Sqe,
+    timeout: u64,
+    retries: u8,
     #[cfg(feature = "nvme-timeout-test")]
     test_timeout: bool,
 }
+
+/// Повторов команды, которую контроллер не выполнил, но и не запретил
+/// повторять, не больше; паузы — от 1 мс, вдвое дольше каждый раз.
+const RETRIES: u8 = 6;
+/// Do Not Retry в состоянии завершения.
+const DO_NOT_RETRY: u16 = 1 << 14;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotState {
     Free,
     Busy,
+    /// Команда не выполнена, повтор в это время, мкс от старта.
+    Later(u64),
     /// Контроллер ответил; `true` — успех. Освобождает владелец.
     Done(bool),
 }
@@ -429,6 +442,9 @@ impl Slot {
         submitted: 0,
         deadline: 0,
         slow: false,
+        sqe: [0; 16],
+        timeout: 0,
+        retries: 0,
         #[cfg(feature = "nvme-timeout-test")]
         test_timeout: false,
     };
@@ -474,7 +490,12 @@ impl IoQueue {
     }
 
     /// Кладёт команду гнезда в очередь; отправляет её [`Queue::ring`].
-    fn push(&mut self, index: usize, mut sqe: Sqe, blocks: usize, timeout: u64) {
+    fn push(&mut self, index: usize, sqe: Sqe, blocks: usize, timeout: u64) {
+        self.send(index, sqe, blocks as u8, timeout, 0);
+    }
+
+    fn send(&mut self, index: usize, mut sqe: Sqe, blocks: u8, timeout: u64, retries: u8) {
+        let plain = sqe;
         // Номер гнезда и счётчик: ответ на прежнюю команду гнезда не сойдёт
         // за ответ на новую. 0xffff у номера команды особый, его не будет.
         self.seq = (self.seq + 1) % (u16::MAX / SLOTS as u16);
@@ -485,10 +506,13 @@ impl IoQueue {
             state: SlotState::Busy,
             cid,
             opcode: sqe[0] as u8,
-            blocks: blocks as u8,
+            blocks,
             submitted: now,
             deadline: now + timeout,
             slow: false,
+            sqe: plain,
+            timeout,
+            retries,
             #[cfg(feature = "nvme-timeout-test")]
             test_timeout: false,
         };
@@ -511,7 +535,12 @@ impl IoQueue {
             if slot.test_timeout {
                 continue;
             }
-            if status != 0 {
+            let failed = status & 0x7ff != 0;
+            if failed && status & DO_NOT_RETRY == 0 && slot.retries < RETRIES {
+                slot.state = SlotState::Later(now + (1000 << slot.retries));
+                continue;
+            }
+            if failed {
                 log!(
                     "nvme",
                     "queue {} opcode {:#04x} failed: status {status:#05x}",
@@ -519,11 +548,18 @@ impl IoQueue {
                     slot.opcode
                 );
             }
-            slot.state = SlotState::Done(status == 0);
+            slot.state = SlotState::Done(!failed);
             self.latency = now.saturating_sub(slot.submitted);
         }
         if seen {
             self.queue.acknowledge(regs);
+        }
+        for index in 0..SLOTS {
+            let slot = self.slots[index];
+            if matches!(slot.state, SlotState::Later(at) if now >= at) {
+                self.send(index, slot.sqe, slot.blocks, slot.timeout, slot.retries + 1);
+                self.queue.ring(regs);
+            }
         }
         for slot in &mut self.slots {
             if slot.state == SlotState::Busy && !slot.slow && now > slot.submitted + SLOW_US {
@@ -1859,7 +1895,7 @@ impl<'a> Batch<'a> {
             return self.slots == 0 || ctrl.quiet();
         }
         let io = ctrl.io(self.disk.queue).unwrap();
-        if Self::indices(self.slots).any(|i| io.slots[i].state != SlotState::Busy) {
+        if Self::indices(self.slots).any(|i| matches!(io.slots[i].state, SlotState::Done(_))) {
             return true;
         }
         if !room || self.slots.count_ones() >= BATCH_SLOTS {
