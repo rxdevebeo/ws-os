@@ -300,9 +300,14 @@ to this repository:
 $WSOS/tools/wsos init
 ```
 
-It asks what the site runs on (static files, Bun, Node.js, PHP, Python or Go),
-its domain, database, outside services and memory, and writes `wsos.toml`. If
-there is no code yet, it adds a small application. The same without questions:
+It asks what the site runs on (static files, Bun, Node.js, PHP, Python, Go or
+Ruby), its domain, database, outside services and memory, and writes `wsos.toml`. If
+there is no code yet, it adds a small application.
+
+Laravel, Symfony, WordPress, Django, FastAPI, Rails, Next.js and NestJS projects
+are recognised by their files: migrations, the queue, writable directories, HTTPS
+behind the gateway and the secrets are set up, and the build steps are printed.
+Files of the project are not changed. The same without questions:
 
 ```bash
 $WSOS/tools/wsos init --scenario php --database mariadb --domain example.com

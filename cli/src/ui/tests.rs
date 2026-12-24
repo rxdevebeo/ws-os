@@ -64,7 +64,7 @@ fn a_project_from_the_wizard_to_an_edit() {
     let p = json(get(&ui, "/api/project"));
     assert_eq!(p.get("revision"), &Value::Null);
     let Value::Arr(scenarios) = p.get("scenarios") else { panic!() };
-    assert_eq!(scenarios.len(), 6);
+    assert_eq!(scenarios.len(), 7);
     let e = post(&ui, "/api/init", "{\"scenario\":\"static\",\"memory\":\"64\"}").unwrap_err();
     assert!(e.1.contains("--memory"), "{}", e.1);
     post(&ui, "/api/init", "{\"scenario\":\"bun\",\"domain\":\"\",\"database\":\"sqlite\"}").unwrap();
@@ -121,6 +121,11 @@ fn only_listed_commands_run() {
         words("{\"what\":\"deploy\",\"host\":\"a@b\",\"live\":true,\"check\":\"https://b/\",\"key\":\"C:\\\\k y\"}"),
         "deploy a@b --manifest wsos.toml --app . --live --check https://b/ --key C:\\k y --same-rights"
     );
+    // Сборка Next.js — другой каталог выпуска.
+    let next = |body: &str| with_app(of(body).unwrap(), ".next/standalone").args.join(" ");
+    assert_eq!(next("{\"what\":\"dev\"}"), "dev --manifest wsos.toml --app .next/standalone");
+    assert!(next("{\"what\":\"deploy\",\"host\":\"b\"}").contains("--app .next/standalone --same-rights"));
+    assert_eq!(next("{\"what\":\"status\",\"host\":\"b\"}"), "status b");
     // Без согласия новые права не подписываются.
     assert!(!words("{\"what\":\"deploy\",\"host\":\"b\",\"accept_rights\":true}").contains("--same-rights"));
     for bad in [

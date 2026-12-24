@@ -192,6 +192,18 @@ fn plan(v: &Value) -> Result<Plan, String> {
     })
 }
 
+/// Команда с каталогом выпуска: у `deploy` он назван, у `dev` — текущий.
+fn with_app(mut p: Plan, app: &str) -> Plan {
+    if app != "." {
+        match p.args.iter().position(|a| a == "--app") {
+            Some(i) => p.args[i + 1] = app.into(),
+            None if p.args[0] == "dev" => p.args.extend(["--app".into(), app.into()]),
+            None => {}
+        }
+    }
+    p
+}
+
 /// Слово команды для терминала.
 fn shell(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-:@=,+\\".contains(c);
@@ -394,7 +406,7 @@ impl Ui {
             }
             ("POST", "/api/command") => {
                 let mut j = Json::object();
-                j.key("command").str(&self.command(&plan(&v).map_err(fail)?));
+                j.key("command").str(&self.command(&self.plan(&v).map_err(fail)?));
                 Ok(j.end())
             }
             ("POST", "/api/run") => self.start(&v).map_err(fail),
@@ -458,6 +470,10 @@ impl Ui {
         Ok(j.end())
     }
 
+    fn plan(&self, v: &Value) -> Result<Plan, String> {
+        plan(v).map(|p| with_app(p, init::app_dir(&self.dir)))
+    }
+
     /// Команда, как её набрать в терминале.
     fn command(&self, p: &Plan) -> String {
         let words: Vec<String> = p.args.iter().map(|w| shell(w)).collect();
@@ -465,7 +481,7 @@ impl Ui {
     }
 
     fn start(&self, v: &Value) -> Result<String, String> {
-        let p = plan(v)?;
+        let p = self.plan(v)?;
         let mut s = self.state();
         if let Some(t) = s.tasks[p.slot].as_ref().filter(|t| t.running()) {
             return Err(format!("{} is still running", t.what));

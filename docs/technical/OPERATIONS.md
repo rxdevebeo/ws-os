@@ -172,6 +172,8 @@ never asks Let's Encrypt; the server asks when its domain points to it. A
 MariaDB project gets a random password in `.wsos/secrets`, for development only.
 On a server the programs wait until `secret set` gives them the secrets `db_init`
 of `mariadb` and `db_password` of `app`: do it right after the first deployment.
+For a recognised framework it prints a `secret set` command for every secret; a
+secret of several programs (`app` and `queue`) must have the same value in each.
 
 **Directories of a program:** it starts in `/`, or in `workdir`: a directory of
 its release (`workdir = "/app"`), `/data` or `/tmp`. `HOME` is `/run/home`: private

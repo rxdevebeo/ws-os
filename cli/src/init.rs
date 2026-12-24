@@ -6,10 +6,14 @@
 //! манифеста ядра ([`Manifest::parse`]), подсказки — из таблицы полей
 //! ([`wsos_manifest::fields`]): своих правил у мастера нет.
 //!
+//! Узнанный каркас (Laravel, Django, Next.js и другие) получает настройки под
+//! свои файлы: `init/frameworks.rs`.
+//!
 //! Без терминала вопросов нет: ответы — ключи команды, остальное — значения
 //! по умолчанию. Существующие файлы не меняются.
 
 use crate::{devkeys, openssh};
+use frameworks::Framework;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, Write};
@@ -26,6 +30,7 @@ pub enum Scenario {
     Php,
     Python,
     Go,
+    Ruby,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +50,7 @@ const SCENARIOS: &[Choice<Scenario>] = &[
     ("php", "PHP", Scenario::Php),
     ("python", "Python", Scenario::Python),
     ("go", "Go", Scenario::Go),
+    ("ruby", "Ruby", Scenario::Ruby),
 ];
 
 const NONE: Choice<Database> = ("none", "no database", Database::None);
@@ -54,13 +60,14 @@ const MARIADB: Choice<Database> = ("mariadb", "MariaDB on the same machine", Dat
 /// Файлы, по которым узнаётся начало чужого приложения.
 const BUN_ENTRY: &[&str] = &["server.js", "server.ts", "index.js", "index.ts", "src/index.js", "src/index.ts"];
 const NODE_ENTRY: &[&str] = &["server.js", "server.mjs", "index.js", "index.mjs", "src/index.js", "src/index.mjs"];
+const RUBY_ENTRY: &[&str] = &["server.rb", "app.rb", "main.rb"];
 const PYTHON_ENTRY: &[&str] = &["server.py", "app.py", "main.py"];
 
 impl Scenario {
     /// Базы, с которыми среда собирается в один образ; первая — по умолчанию.
     fn databases(self) -> &'static [Choice<Database>] {
         match self {
-            Scenario::Static => &[NONE],
+            Scenario::Static | Scenario::Ruby => &[NONE],
             Scenario::Bun => &[NONE, SQLITE, MARIADB],
             Scenario::Php => &[MARIADB, SQLITE, NONE],
             Scenario::Node | Scenario::Python | Scenario::Go => &[NONE, SQLITE],
@@ -80,12 +87,16 @@ impl Scenario {
     fn guess(dir: &Path) -> Option<Self> {
         let has = |name: &str| dir.join(name).is_file();
         let any = |names: &[&str]| names.iter().any(|n| has(n));
-        if has("go.mod") {
+        if let Some(f) = Framework::find(dir) {
+            Some(f.scenario())
+        } else if has("go.mod") {
             Some(Scenario::Go)
         } else if has("composer.json") || has("index.php") || has("public/index.php") {
             Some(Scenario::Php)
         } else if has("requirements.txt") || has("pyproject.toml") || any(PYTHON_ENTRY) {
             Some(Scenario::Python)
+        } else if has("Gemfile") || any(RUBY_ENTRY) {
+            Some(Scenario::Ruby)
         } else if has("package-lock.json") {
             Some(Scenario::Node)
         } else if has("package.json") || any(BUN_ENTRY) {
@@ -119,6 +130,10 @@ struct Answers {
     entry: String,
     /// Кода ещё нет: мастер кладёт своё приложение.
     starter: bool,
+    /// Узнанный каркас того же сценария.
+    framework: Option<Framework>,
+    /// Пакеты Ruby — по `Gemfile` проекта.
+    gems: bool,
 }
 
 /// Ответы из ключей команды.
@@ -206,6 +221,7 @@ fn entry(dir: &Path, scenario: Scenario) -> (String, bool) {
         Scenario::Bun => (find(BUN_ENTRY), "server.js"),
         Scenario::Node => (find(NODE_ENTRY), "server.mjs"),
         Scenario::Python => (find(PYTHON_ENTRY), "server.py"),
+        Scenario::Ruby => (find(RUBY_ENTRY), "server.rb"),
         Scenario::Php => {
             let found = find(&["public/index.php", "index.php"]);
             (found.map(|f| f.trim_end_matches("index.php").trim_end_matches('/').to_string()), "public")
@@ -265,17 +281,22 @@ impl Answers {
     }
 
     fn program(&self, t: &mut String) {
+        if self.framework.is_some() {
+            return self.framework_sections(&self.network(), t);
+        }
         let file = if self.entry.is_empty() { "/app".to_string() } else { format!("/app/{}", self.entry) };
         let (command, profile) = match self.scenario {
             Scenario::Static => return,
             Scenario::Bun => (vec!["/bin/bun".to_string(), file], "bun"),
             Scenario::Node => (vec!["/bin/node".into(), file], "node"),
             Scenario::Php => {
-                let words = ["/bin/php", "-d", "max_execution_time=20", "-S", "127.0.0.1:{PORT}", "-t", &file];
-                (words.map(String::from).to_vec(), "php")
+                let words = ["/bin/php", "-d", "max_execution_time=20", "-q", "-S", "127.0.0.1:{PORT}", "-t", &file];
+                let router = self.root_router().map(|(name, _)| format!("/app/{name}"));
+                (words.into_iter().map(String::from).chain(router).collect(), "php")
             }
             Scenario::Python => (vec!["/usr/bin/python3".into(), file], "python"),
             Scenario::Go => (vec![file], "go"),
+            Scenario::Ruby => (vec!["/usr/bin/ruby".into(), file], "ruby"),
         };
         t.push_str("\n[program.app]\n");
         if self.scenario == Scenario::Go {
@@ -300,11 +321,24 @@ impl Answers {
                 "# Packages: python3 -m pip install --target vendor -r requirements.txt\n\
                  env = [\"PYTHONPATH=/app/vendor\", \"PYTHONUNBUFFERED=1\"]\n",
             ),
+            Scenario::Ruby if self.gems => t.push_str(
+                "# Gems for the image: bundle install in Alpine 3.24 with BUNDLE_PATH=vendor/bundle\n\
+                 env = [\"BUNDLE_GEMFILE=/app/Gemfile\", \"BUNDLE_PATH=/app/vendor/bundle\", \"RUBYOPT=-rbundler/setup\"]\n",
+            ),
             _ => {}
         }
+        if self.database == Database::MariaDb {
+            t.push_str("secrets = [\"db_password\"]         # the file /run/secrets/db_password\n");
+        }
+        t.push_str(&self.network());
+    }
+
+    /// Куда программа ходит и чего ждёт: `after`, `outbound`.
+    fn network(&self) -> String {
+        let mut t = String::new();
         let mut to = Vec::new();
         if self.database == Database::MariaDb {
-            t.push_str("after = [\"mariadb\"]\nsecrets = [\"db_password\"]         # the file /run/secrets/db_password\n");
+            t.push_str("after = [\"mariadb\"]\n");
             to.push("127.0.0.1:3306".to_string());
         }
         if !self.https().is_empty() {
@@ -321,6 +355,14 @@ impl Answers {
         if !to.is_empty() {
             let _ = writeln!(t, "outbound = {}", list(&to));
         }
+        t
+    }
+
+    /// Сайт PHP — весь каталог проекта: рядом с `index.php` лежат `wsos.toml` и
+    /// `composer.lock`, без маршрутизатора `php -S` отдал бы и их.
+    fn root_router(&self) -> Option<(&'static str, String)> {
+        let root = self.scenario == Scenario::Php && self.framework.is_none() && self.entry.is_empty();
+        root.then(|| ("wsos-router.php", include_str!("init/wsos-root-router.php").to_string()))
     }
 
     fn mariadb(&self, t: &mut String) {
@@ -453,6 +495,7 @@ impl Answers {
             (Scenario::Php, Database::None) => vec![("public/index.php", include_str!("init/plain.php"))],
             (Scenario::Python, _) if sqlite => vec![("server.py", include_str!("init/sqlite.py"))],
             (Scenario::Python, _) => vec![("server.py", include_str!("init/plain.py"))],
+            (Scenario::Ruby, _) => vec![("server.rb", include_str!("init/ruby.rb"))],
             (Scenario::Go, _) => vec![
                 ("go.mod", "module app\n\ngo 1.21\n"),
                 ("main.go", if sqlite { include_str!("init/volume.go") } else { include_str!("init/plain.go") }),
@@ -510,16 +553,23 @@ fn answers(o: &Options, mut asker: Option<Asker>) -> Result<Answers, String> {
         (None, Some(a)) => a.pick("What does the site run on?", SCENARIOS, default)?,
         (None, None) => guess,
     };
+    let framework = Framework::find(&o.dir).filter(|f| f.scenario() == scenario);
     let (entry, starter) = entry(&o.dir, scenario);
+    let of = framework.as_ref().map_or(scenario.databases(), Framework::databases);
     let mut a = Answers {
         scenario,
         domains: Vec::new(),
-        database: scenario.databases()[0].2,
+        database: of[0].2,
         outside: Vec::new(),
-        memory: scenario.memory(),
+        memory: framework.as_ref().map_or(scenario.memory(), Framework::memory),
         entry,
-        starter,
+        starter: starter && framework.is_none(),
+        gems: o.dir.join("Gemfile").is_file(),
+        framework,
     };
+    if let (Some(q), Some(f)) = (&mut asker, &a.framework) {
+        q.say(&format!("\nFound {}: its settings are filled in.", f.name()))?;
+    }
     a.check()?;
 
     let domain = |a: &Answers, w: &str| {
@@ -535,7 +585,6 @@ fn answers(o: &Options, mut asker: Option<Asker>) -> Result<Answers, String> {
         (None, None) => a,
     };
 
-    let of = scenario.databases();
     let database = match (o.database, &mut asker) {
         (Some(w), _) => choose(of, w).map_err(|e| flag("database", e))?,
         (None, Some(q)) if of.len() > 1 => q.pick("\nDatabase", of, of[0].0)?,
@@ -598,41 +647,71 @@ fn create(path: &Path, text: &str) -> Result<bool, String> {
     }
 }
 
-/// Пользователь и база для разработки: случайный пароль в `.wsos/secrets`.
-/// Вход `root` без пароля остаётся только в самом засеве: по сети
+/// Секреты для разработки в `.wsos/secrets`: случайные, у каждого проекта
+/// свои. У базы вход `root` без пароля остаётся только в самом засеве: по сети
 /// его нет, иначе захваченная программа вошла бы в базу владельцем.
-fn database_secrets(dir: &Path) -> Result<bool, String> {
+fn dev_secrets(dir: &Path, a: &Answers, wanted: &[(&str, &str)]) -> Result<bool, String> {
     let keys = dir.join(devkeys::DEFAULT_DIR);
     let programs = keys.join("secrets/program");
-    let (init, password) = (programs.join("mariadb/db_init"), programs.join("app/db_password"));
-    if init.exists() || password.exists() {
+    let path = |program: &str, name: &str| programs.join(program).join(name);
+    let init = path("mariadb", "db_init");
+    let mariadb = a.database == Database::MariaDb;
+    let kept = init.exists();
+    let missing: Vec<_> = wanted
+        .iter()
+        // Пароль уже созданной базы здесь не узнать.
+        .filter(|(p, n)| !path(p, n).exists() && !(kept && matches!(*n, "db_password" | "database_url")))
+        .collect();
+    if missing.is_empty() && (kept || !mariadb) {
         return Ok(false);
     }
     devkeys::ensure(&keys)?;
-    for d in [&programs, &programs.join("mariadb"), &programs.join("app"), &programs.join("db-read")] {
-        devkeys::private_dir(d)?;
+    devkeys::private_dir(&programs)?;
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let password = hex(&openssh::random::<16>()?);
+    if mariadb && !kept {
+        let reader = hex(&openssh::random::<16>()?);
+        devkeys::private_dir(&programs.join("mariadb"))?;
+        devkeys::private_dir(&programs.join("db-read"))?;
+        let sql = include_str!("init/db_init.sql").replace("READER", &reader).replace("PASSWORD", &password);
+        devkeys::write(&init, &sql, true)?;
+        devkeys::write(&path("db-read", "db_read"), &include_str!("init/db_read.cnf").replace("READER", &reader), true)?;
     }
-    let word = || openssh::random::<16>().map(|w| w.iter().map(|b| format!("{b:02x}")).collect::<String>());
-    let (word, reader) = (word()?, word()?);
-    let sql = include_str!("init/db_init.sql").replace("READER", &reader).replace("PASSWORD", &word);
-    devkeys::write(&init, &sql, true)?;
-    devkeys::write(&programs.join("db-read/db_read"), &include_str!("init/db_read.cnf").replace("READER", &reader), true)?;
-    devkeys::write(&password, &format!("{word}\n"), true)?;
+    for (program, name) in missing {
+        // Одно имя — одно значение у всех программ проекта.
+        let same = wanted.iter().filter(|(_, n)| n == name).find_map(|(p, n)| fs::read_to_string(path(p, n)).ok());
+        let value = match (same, *name) {
+            (Some(v), _) => v.trim_end().to_string(),
+            (None, "db_password") => password.clone(),
+            (None, "database_url") if mariadb => format!("mysql://app:{password}@127.0.0.1:3306/app?serverVersion=12.3.4-MariaDB&charset=utf8mb4"),
+            (None, "database_url") => a.framework.as_ref().map(Framework::database_url).unwrap_or_default().to_string(),
+            (None, "rails_master_key") => {
+                fs::read_to_string(dir.join("config/master.key")).map_err(|e| format!("config/master.key: {e}"))?.trim().to_string()
+            }
+            (None, "app_key") => format!("base64:{}", wsos_manifest::keys::base64_encode(&openssh::random::<32>()?, true)),
+            (None, _) => hex(&openssh::random::<32>()?),
+        };
+        devkeys::private_dir(&programs.join(program))?;
+        devkeys::write(&path(program, name), &format!("{value}\n"), true)?;
+    }
     Ok(true)
 }
 
 /// Выбор мастера данными: по нему форма `wsos ui` задаёт те же вопросы.
 pub fn choices(dir: &Path, j: &mut Json) {
+    let framework = Framework::find(dir);
     let guess = Scenario::guess(dir).unwrap_or(Scenario::Bun);
     j.key("scenarios").arr(|j| {
         for (name, about, scenario) in SCENARIOS {
+            let framework = framework.as_ref().filter(|f| f.scenario() == *scenario);
+            let about = framework.map_or(about.to_string(), |f| format!("{about}: {}", f.name()));
             j.obj(|j| {
-                j.key("name").str(name).key("text").str(about);
+                j.key("name").str(name).key("text").str(&about);
                 j.key("guess").bool(*scenario == guess);
                 j.key("program").bool(*scenario != Scenario::Static);
-                j.key("memory").num(scenario.memory());
+                j.key("memory").num(framework.map_or(scenario.memory(), Framework::memory));
                 j.key("databases").arr(|j| {
-                    for (name, about, _) in scenario.databases() {
+                    for (name, about, _) in framework.map_or(scenario.databases(), Framework::databases) {
                         j.obj(|j| {
                             j.key("name").str(name).key("text").str(about);
                         });
@@ -641,6 +720,17 @@ pub fn choices(dir: &Path, j: &mut Json) {
             });
         }
     });
+}
+
+/// Каталог выпуска проекта `dir`: у Next.js это его сборка, так сказано в
+/// манифесте мастера.
+pub fn app_dir(dir: &Path) -> &'static str {
+    let text = fs::read_to_string(dir.join("wsos.toml")).unwrap_or_default();
+    if text.contains(&format!("# The release is the build of Next.js, not the project: give --app {}", frameworks::NEXT_BUILD)) {
+        frameworks::NEXT_BUILD
+    } else {
+        "."
+    }
 }
 
 /// Имя команды в подсказках: `tools/wsos` называет себя.
@@ -659,24 +749,34 @@ pub fn run(o: &Options, terminal: Option<(&mut dyn BufRead, &mut dyn Write)>) ->
     if a.starter {
         files.extend(a.starter());
     }
+    files.extend(a.framework.iter().flat_map(Framework::files));
+    files.extend(a.root_router());
     if !a.https().is_empty() {
         files.push(("out.toml", a.gateway()));
     }
     let mut said = String::from("\n");
+    if let Some(f) = &a.framework {
+        let _ = writeln!(said, "found   {}", f.name());
+    }
     for (name, text) in &files {
         let state = if create(&o.dir.join(name), text)? { "created" } else { "kept   " };
         let _ = writeln!(said, "{state} {name}");
     }
-    if a.database == Database::MariaDb {
-        let state = if database_secrets(&o.dir)? { "created" } else { "kept   " };
-        let _ = writeln!(said, "{state} .wsos/secrets (database password for development, not in Git)");
+    let runs = a.runs();
+    let mut secrets: Vec<(&str, &str)> = runs.iter().flat_map(|r| r.secrets.iter().map(|s| (r.name(), s.name))).collect();
+    if runs.is_empty() && a.database == Database::MariaDb {
+        secrets.push(("app", "db_password"));
+    }
+    if !secrets.is_empty() {
+        let state = if dev_secrets(&o.dir, &a, &secrets)? { "created" } else { "kept   " };
+        let _ = writeln!(said, "{state} .wsos/secrets (passwords and keys for development, not in Git)");
     }
     // Последним: прерванный мастер можно запустить снова.
     if !create(&manifest, &a.manifest())? {
         return Err(format!("{}: already exists, not changed", manifest.display()));
     }
     said.push_str("created wsos.toml\n");
-    if !a.starter && a.scenario != Scenario::Static {
+    if !a.starter && a.framework.is_none() && a.scenario != Scenario::Static {
         let _ = writeln!(said, "\nThe app must listen on 127.0.0.1:3000 (the variable PORT).");
     }
     said.push_str("\nNext:\n");
@@ -686,6 +786,9 @@ pub fn run(o: &Options, terminal: Option<(&mut dyn BufRead, &mut dyn Write)>) ->
     if a.scenario == Scenario::Go {
         said.push_str("  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o server .\n");
     }
+    for step in a.framework.iter().flat_map(|f| f.build(!a.https().is_empty())) {
+        let _ = writeln!(said, "  {step}");
+    }
     let (scheme, port) = match (a.domains.is_empty(), a.scenario) {
         (false, _) => ("https", 443),
         (true, Scenario::Static) => ("http", 80),
@@ -694,20 +797,32 @@ pub fn run(o: &Options, terminal: Option<(&mut dyn BufRead, &mut dyn Write)>) ->
     // Сдвиг `wsos dev`; образ wsos-dev отключает его.
     let shift = std::env::var("WSOS_PORT_OFFSET").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(8000);
     let at = format!("{scheme}://127.0.0.1:{}/", port + shift);
-    let _ = writeln!(said, "  {} dev --manifest wsos.toml\n  then open {at}", command());
-    if a.database == Database::MariaDb {
+    let app = a.framework.as_ref().map_or(".", Framework::app);
+    let app = if app == "." { String::new() } else { format!(" --app {app}") };
+    let _ = writeln!(said, "  {} dev --manifest wsos.toml{app}\n  then open {at}", command());
+    if matches!(a.framework, Some(Framework::WordPress { .. })) {
+        said.push_str("  and install the site at once: until then anyone who opens it can\n");
+    }
+    if !secrets.is_empty() {
         said.push_str(
-            "\nOn a server the programs wait for their secrets. After the first deployment set a\n\
-             password of its own: db_init is SQL like .wsos/secrets/program/mariadb/db_init,\n\
-             db_password the same password, db_read the file .wsos/secrets/program/db-read/db_read\n\
-             with the password of app_read.\n  \
-             ssh HOST secret set mariadb db_init < FILE\n  \
-             ssh HOST secret set app db_password < FILE\n  \
-             ssh HOST secret set db-read db_read < FILE\n",
+            "\nOn a server the programs wait for their secrets. After the first deployment set\n\
+             values of its own, like the files in .wsos/secrets/program; one name has one value\n\
+             in every program",
         );
+        said.push_str(if a.database == Database::MariaDb {
+            ".\ndb_init is SQL with the passwords of the users app and app_read:\n  ssh HOST secret set mariadb db_init < FILE\n  ssh HOST secret set db-read db_read < FILE\n"
+        } else {
+            ":\n"
+        });
+        for (program, name) in &secrets {
+            let _ = writeln!(said, "  ssh HOST secret set {program} {name} < FILE");
+        }
     }
     Ok(said)
 }
+
+#[path = "init/frameworks.rs"]
+mod frameworks;
 
 #[cfg(test)]
 #[path = "init/tests.rs"]

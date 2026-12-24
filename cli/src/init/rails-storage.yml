@@ -1,0 +1,4 @@
+# Written by wsos init: config/storage.yml with files on the volume.
+<%= services = ActiveSupport::ConfigurationFile.parse(Rails.root.join("config/storage.yml"))
+    services.each_value { |s| s["root"] = "/data/storage" if s["service"] == "Disk" }
+    services.to_yaml.delete_prefix("---\n") %>

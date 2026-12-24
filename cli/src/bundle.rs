@@ -50,7 +50,7 @@ struct Cpio {
     newest: u32,
     /// Время записей — сюда, а в архиве 0 ([`BASE_TIMES`]).
     apart: Option<Vec<u8>>,
-    /// Файлы `.env*`, которые в архив не пошли.
+    /// Файлы с секретами ([`secret_file`]), которые в архив не пошли.
     left: Vec<String>,
 }
 
@@ -166,7 +166,7 @@ impl Cpio {
         for item in dir.items().map_err(err)? {
             let name = name_bytes(&item.name)?;
             if skip(&name) {
-                if name.starts_with(b".env") {
+                if secret_file(&name) {
                     let rel = join(prefix, &name);
                     self.left.push(String::from_utf8_lossy(&rel).into_owned());
                 }
@@ -333,7 +333,12 @@ pub const APP_SKIP: [&[u8]; 2] = [b".wsos", b".git"];
 /// все, кому его отдали (аудит 2026-12-16, M15). `packages/api/.env` и
 /// `.git` подмодуля — так же, как в корне.
 pub fn app_skipped(name: &[u8]) -> bool {
-    APP_SKIP.contains(&name) || name == b".env" || name.starts_with(b".env.")
+    APP_SKIP.contains(&name) || secret_file(name)
+}
+
+/// Файл с секретами; `master.key` открывает зашифрованные настройки Rails.
+fn secret_file(name: &[u8]) -> bool {
+    name == b".env" || name.starts_with(b".env.") || name == b"master.key"
 }
 
 /// Слой приложения: каталог `app` в `/app` выпуска, без [`app_skipped`].
@@ -920,7 +925,8 @@ mod tree_tests {
         let d = scratch("left");
         fs::create_dir_all(d.join("api")).unwrap();
         fs::write(d.join("api/.env"), "SECRET=1").unwrap();
-        assert_eq!(archive(&d, b"app", 0, app_skipped).unwrap().1, ["app/api/.env"]);
+        fs::write(d.join("api/master.key"), "1").unwrap();
+        assert_eq!(archive(&d, b"app", 0, app_skipped).unwrap().1, ["app/api/.env", "app/api/master.key"]);
         assert_eq!(archive(&d, b"", 0, |_| false).unwrap().1, [""; 0]);
         let _ = fs::remove_dir_all(&d);
     }

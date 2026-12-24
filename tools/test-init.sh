@@ -6,6 +6,10 @@
 #   tls — с доменом: HTTPS с сертификатом разработки, http переадресует, клиент
 #         ACME в Let's Encrypt не обращается;
 #   out — с внешним сервисом: поднимается шлюз, неразрешённый путь отвергнут.
+# Или КАРКАС:БАЗА — готовый проект (laravel, wordpress, rails; версии
+# закреплены в tools/frankenphp/laravel.sh, tools/php/wordpress.sh,
+# tools/ruby/app.sh), который мастер узнаёт сам: / отвечает 200 или уводит на
+# установку, задания и очередь работают.
 # Для каждого: ответ и /healthz, с базой — счётчик растёт, wsos dev report без
 # отказов профиля и outbound.
 #
@@ -22,7 +26,31 @@ cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 mkdir -p out
 cases=("$@")
 ((${#cases[@]})) || cases=(static:none static:none:tls bun:none bun:sqlite:tls:out bun:mariadb node:none:tls node:sqlite
-    php:mariadb php:sqlite python:none python:sqlite:tls go:none go:sqlite)
+    php:mariadb php:sqlite python:none python:sqlite:tls go:none go:sqlite ruby:none
+    laravel:sqlite wordpress:mariadb:tls rails:sqlite)
+
+# project КАРКАС — его файлы в текущий каталог, как у разработчика; код 1 — не каркас.
+project() {
+    local from
+    case $1 in
+    laravel)
+        "$repo/tools/frankenphp/laravel.sh" "$PWD" >/dev/null
+        cd "$PWD" # скрипт создал каталог заново
+        mkdir -p app/Jobs # по нему мастер ставит обработчик очереди
+        ;;
+    wordpress)
+        "$repo/tools/php/wordpress.sh" "$PWD" >/dev/null
+        cd "$PWD" # скрипт создал каталог заново
+        # Обычная установка: без SQLite и файлов проверочного сайта.
+        rm -rf .wsos router.php wp-config.php wp-content/db.php wp-content/plugins/sqlite-database-integration
+        ;;
+    rails)
+        from=$("$repo/tools/ruby/app.sh")
+        tar -C "$from/app" -cf - --exclude=./storage . | tar -xf -
+        ;;
+    *) return 1 ;;
+    esac
+}
 
 dev=
 stop() {
@@ -50,12 +78,18 @@ for case in "${cases[@]}"; do
         echo "skip init $case: нет команды go"
         continue
     fi
-    flags=(--yes --scenario "$scenario" --database "$database")
+    flags=(--yes --database "$database")
     [[ :$more: != *:tls:* ]] || flags+=(--domain "example.com,www.example.com")
     [[ :$more: != *:out:* ]] || flags+=(--outbound api.example.com)
     cd "$work"
+    framework=
+    case $scenario in
+    laravel|wordpress|rails) framework=1; project "$scenario" >>"$log" 2>&1 || fail "проект" ;;
+    *) flags+=(--scenario "$scenario") ;;
+    esac
     "$repo/tools/wsos" init "${flags[@]}" >"$log" 2>&1 || fail "init"
     "$repo/tools/wsos" check wsos.toml >>"$log" 2>&1 || fail "check"
+    [[ -z $framework ]] || grep -qi "^found   $scenario" "$log" || fail "каркас не узнан"
     [[ $scenario != go ]] || CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$go" build -o server . >>"$log" 2>&1 || fail "go build"
     # Свой каталог базы: параллельный запуск пересобрал бы общий.
     export ROOTFS=$WSOS_TARGET_DIR/rootfs-init-$name
@@ -68,20 +102,29 @@ for case in "${cases[@]}"; do
     else
         url=http://127.0.0.1:$((3000 + off))
     fi
-    get() { curl -skf --max-time "${2:-10}" "$url$1"; }
+    get() { curl -skf --max-time "${2:-10}" "${@:3}" "$url$1"; }
     start=$SECONDS got=
     while ((SECONDS - start < ${BOOT_LIMIT:-900})); do
         kill -0 "$dev" 2>/dev/null || fail "wsos dev завершился"
-        got=$(get / 5 2>/dev/null || true)
+        got=$(get / 20 2>/dev/null || true)
+        # Каркас отвечает своей страницей; -f оставляет код ошибки пустым ответом.
+        [[ -z $framework ]] || ! get / 20 -o /dev/null 2>/dev/null || got="It works"
         [[ $got != *"It works"* ]] || break
         sleep 1
     done
     [[ $got == *"It works"* ]] || fail "нет ответа за $((SECONDS - start)) с"
     took=$((SECONDS - start))
-    if [[ $scenario != static ]]; then
+    if [[ -n $framework ]]; then
+        case $scenario in
+        wordpress) [[ $(get /wp-admin/install.php 60) == *WordPress* ]] || fail "страница установки" ;;
+        *) get /up 30 >/dev/null || fail "/up" ;;
+        esac
+        # Обработчик очереди жив и не перезапускается.
+        [[ $scenario == wordpress ]] || ! grep -aq "queue.*exited with code" "$log" || fail "очередь завершилась"
+    elif [[ $scenario != static ]]; then
         [[ $(get /healthz) == ok ]] || fail "/healthz: $(get /healthz)"
     fi
-    if [[ $database != none ]]; then
+    if [[ $database != none && -z $framework ]]; then
         one=$(get / | grep -oE '[0-9]+')
         two=$(get / | grep -oE '[0-9]+')
         ((two == one + 1)) || fail "счётчик: $one, затем $two"

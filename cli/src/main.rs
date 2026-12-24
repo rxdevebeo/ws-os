@@ -69,7 +69,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 wsos — the WS-OS developer command
 
-  wsos init [DIR] [--scenario static|bun|node|php|python|go] [--domain NAME,...]
+  wsos init [DIR] [--scenario static|bun|node|php|python|go|ruby] [--domain NAME,...]
             [--database none|sqlite|mariadb] [--outbound ADDRESS,...]
             [--memory MIB] [--yes]
       write wsos.toml for a new or an existing project in DIR (default .).
