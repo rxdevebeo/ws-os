@@ -4,7 +4,7 @@
 # tools/hetzner-apps.sh up; повторять после правки рецептов (--recipes — только
 # рецепты).
 #
-#   tools/apps/sync.sh [--recipes | --base СРЕДА]    среда: bun (она и без ключа), php, node, python
+#   tools/apps/sync.sh [--recipes | --base СРЕДА]    среда: bun (она и без ключа), php, node, python, ruby
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source tools/env.sh
@@ -25,8 +25,10 @@ else
 printf '#!/bin/sh\nrm -f /srv/apps/reset.done; touch /srv/apps/reset.ask\nfor i in $(seq 60); do [ -e /srv/apps/reset.done ] && exit 0; sleep 1; done\nexit 1\n' | on "cat >/srv/apps/reset && chmod 755 /srv/apps/reset"
 fi
 # Что запускает манифест, то runtime-rootfs.sh и кладёт в базу.
-declare -A runs=([bun]="" [php]="/bin/php /bin/mariadbd" [node]="/bin/node" [python]="")
+declare -A runs=([bun]="" [php]="/bin/php /bin/mariadbd" [node]="/bin/node" [python]="" [ruby]="/usr/bin/ruby")
 cat manifests/apps-stand.toml >"$work/base-$kind.toml"
+# Ruby с Bun в одном образе не собирается: Bun добавится на сервере.
+[[ $kind != ruby ]] || sed -i '/bun/d' "$work/base-$kind.toml"
 for p in ${runs[$kind]}; do echo "# \"$p\"" >>"$work/base-$kind.toml"; done
 { read -r layer; read -r app; } < <(tools/rootfs-layers.sh "$(PHP_APP='' BUN='' tools/runtime-rootfs.sh "$work/base-$kind.toml" | tail -1)")
 if [[ $kind == php ]]; then
@@ -47,6 +49,10 @@ if [[ $kind == php ]]; then
         apk add -q php84-pecl-redis php84-gmp php84-pecl-apcu php84-calendar php84-pgsql php84-bz2 php84-soap php84-pecl-imap php84-ldap php84-ftp php84-gettext php84-sysvsem php84-shmop php84-pecl-amqp
         for f in /etc/php84/conf.d/*.ini; do [ -e /b\$f ] || { cp \$f /b\$f; so=\$(sed -n s/^.*extension=//p \$f); cp /usr/lib/php84/modules/\${so%.so}.so /b/usr/lib/php84/modules/; echo \$so; }; done
         for so in /b/usr/lib/php84/modules/*.so; do ldd \$so 2>/dev/null | sed -n \"s/.*=> \(.*\) (.*/\1/p\"; done | sort -u | while read l; do n=\${l##*/}; [ -e /b/usr/lib/\$n ] || [ -e /b/lib/\$n ] || cp -L \$l /b/usr/lib/; done"'
+fi
+if [[ $kind == ruby ]]; then
+    # Проба стенда — на Bun.
+    on "cp -a --update=none /srv/apps/base/bun/. /srv/apps/base/ruby/ && chroot /srv/apps/base/ruby /bin/bun --version"
 fi
 if [[ $kind == python ]]; then
     # Питон и его библиотеки — из официального образа: пакеты рецептов ставятся им же.
