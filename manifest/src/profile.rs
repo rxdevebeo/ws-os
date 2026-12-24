@@ -1748,9 +1748,9 @@ pub const NATIVE_QUIET: &[&str] = &[
 /// отвечают `ENOSYS`: TLS первого потока и новые порты.
 pub const NATIVE_STARTUP_ONLY: &[&str] = &["arch_prctl", "set_tid_address", "listen"];
 
-/// Вызовы профиля `frankenphp` — FrankenPHP 1.14.2: Caddy и PHP с потоками в
-/// одном статическом файле musl. Трасса `tools/frankenphp-trace.sh`
-/// (WordPress, Laravel с Octane) — 20 декабря 2026; плюс
+/// Вызовы профиля `frankenphp` — FrankenPHP 1.14: Caddy и PHP с потоками в
+/// одном файле под glibc. Трасса `tools/frankenphp-trace.sh`
+/// (WordPress, Laravel с Octane) — 24 декабря 2026; плюс
 /// вызовы профилей `go` и `php` вне неё. `timer_create` с сигналом потоку —
 /// предел времени запроса: без него PHP с потоками не стартует. Исполняемая
 /// память — для JIT регулярных выражений.
@@ -1765,6 +1765,7 @@ pub const FRANKENPHP: &[&str] = &[
     "chdir",
     "chmod",
     "clone",
+    "clone3",
     "close",
     "connect",
     "copy_file_range",

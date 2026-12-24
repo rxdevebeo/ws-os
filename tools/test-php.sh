@@ -57,7 +57,9 @@ checks=$(tr -d '\r' <"$log" | grep -a "check.php: " | tail -1 | sed 's/.*check.p
 echo "ok   check.php: $checks"
 healthy
 python3 -I tools/php/site.py "$app" || fail "WordPress: $(said 'web' 8)"
-python3 -I tools/php/uploads.py "$app" || fail "PHP из загрузок: $(said 'web' 8)"
+python3 -I tools/php/uploads.py "$app" --include || fail "PHP из загрузок: $(said 'web' 8)"
+
+log_has "wsos: /data/uploads/x.php is outside the release" || fail "отказа выполнить файл из /data нет в логе"
 
 start=$(date +%s%N)
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 "$app/spin.php")

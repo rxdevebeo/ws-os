@@ -72,6 +72,31 @@ check('opcache', function () {
     ini_set('opcache.file_update_protection', '0');
     return true;
 });
+// Записанный файл — не код: ни сам, ни по ссылке, ни через обёртку потока.
+check('код только из выпуска', function () use ($dir) {
+    if (!extension_loaded('wsos_code')) {
+        throw new Exception('нет расширения wsos_code');
+    }
+    file_put_contents("$dir/planted.php", '<?php return "ran";');
+    @symlink("$dir/planted.php", "$dir/planted.jpg");
+    foreach (["$dir/planted.php", "$dir/planted.jpg", "/app/..$dir/planted.php", "file://$dir/planted.php",
+              "php://filter/resource=$dir/planted.php"] as $f) {
+        if (@include $f) {
+            throw new Exception("выполнен $f");
+        }
+    }
+    try {
+        require "$dir/planted.php";
+        throw new Exception('require не отказал');
+    } catch (Error $e) {
+        same(str_contains($e->getMessage(), 'outside the release'), true);
+    }
+    same(ini_set('wsos.code_dirs', '/'), false);
+    same(eval('return 7;'), 7);
+    unlink("$dir/planted.php");
+    unlink("$dir/planted.jpg");
+    return 'пять путей и require отказаны';
+});
 check('файлы', function () use ($dir) {
     $f = "$dir/a.txt";
     same(file_put_contents($f, str_repeat('строка ', 100000), LOCK_EX), 1300000);
@@ -224,6 +249,14 @@ check('процессы запрещены', function () {
         if (function_exists($f)) { // с -d disable_functions= отказывает ядро
             same(@$f($f === 'proc_open' ? ['/bin/true'] : '/bin/true', ...($f === 'popen' ? ['r'] : ($f === 'proc_open' ? [[], $p] : []))) ?: null, null);
         }
+    }
+    if (extension_loaded('ffi')) {
+        try {
+            FFI::cdef('int getpid(void);');
+        } catch (FFI\Exception) {
+            return 'FFI выключен';
+        }
+        throw new Exception('FFI: код PHP вызывает функции libc напрямую');
     }
 });
 echo "check.php: $n проверок, ошибок $bad; PHP ", PHP_VERSION, ', ', php_sapi_name(), "\n";

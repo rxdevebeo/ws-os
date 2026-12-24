@@ -24,7 +24,7 @@ build() {
     node) need dl-node/root/usr/bin/node fetch-node.sh && tools/node-rootfs.sh ;;
     php) need dl-php/root/usr/bin/php84 fetch-php.sh && tools/php-rootfs.sh ;;
     frankenphp)
-        need dl-php/root/usr/bin/php84 fetch-php.sh && need dl-frankenphp/frankenphp fetch-frankenphp.sh &&
+        need dl-php/root/usr/bin/php84 fetch-php.sh && need dl-frankenphp/frankenphp-gnu fetch-frankenphp.sh &&
             tools/frankenphp-rootfs.sh ;;
     mariadb) tools/mariadb-rootfs.sh ;;
     python) PY_PKGS='' tools/py-rootfs.sh ;;

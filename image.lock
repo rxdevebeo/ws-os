@@ -63,6 +63,7 @@ alpine-v3.24-community php84-xmlreader 8.4.29-r0 be6f0fef2f52bfd1596e9d6f29385fc
 alpine-v3.24-community php84-xmlwriter 8.4.29-r0 3d90cb1a4c3465d90a16743106148c7d111a55feebc5e1fdcf04cf98138a3adf
 alpine-v3.24-community php84-xsl 8.4.29-r0 bd45ca63ccee8c1310918bcd9629380157a8a31b4f94228c8be96ebb34ae6cb2
 alpine-v3.24-community php84-zip 8.4.29-r0 a575c51ce4653001fbe4fa2ba195bcf9f4d103ce3b21537d8a6d3542cbaf9688
+alpine-v3.24-community php84-dev 8.4.29-r0 e1f76c4c70974c55c3797e08766f2bc3fa771db593ed5e6992d84d66d9d72701
 alpine-v3.24 aom-libs 3.14.1-r0 075ea8eafeb9cca01aa158e54e3fea962834dc73bbddacceb522bceb5bdbfd35
 alpine-v3.24 argon2-libs 20190702-r5 de20354a44a97c2a625edf37a95e9611fcc0b4b4215161ee91ef1cd3d4ae1da2
 alpine-v3.24 brotli-libs 1.2.1-r0 62a7e37e43bbfc1f8525a00ad2125fd5897135dc93b849733884cb78ffd8e26c
@@ -111,6 +112,7 @@ alpine-v3.24 sqlite-libs 3.54.1-r1 62a785ac27234323eff314f85dde8ab5f90b5a85874d7
 alpine-v3.24 xz-libs 5.8.5-r0 5cd1ac132a17db86562fa5858331739d54e07186981595dd7e878e25f9f7af2c
 alpine-v3.24 zlib 1.4-r0 7b05bc778b8b25cd880835b40114182bd4d1581717504d0129c810c0a14291cb
 alpine-v3.24 zstd-libs 1.6.0-r1 69243fd7b0633f20fee47ccf566ecfe2802a7a9d18700f10abc54aa8060774ab
+alpine-v3.24 musl-dev 1.2.6-r3 310b51cff12e1d5ce5f135c558a82e2550427da5465bbd16c9ff9b05e63ee3d9
 app /app/apps-stand.js c7bc455c4180fe5914c5fdfddb0d3fb2cd3e9b186dba19cf4a8fa353abd6c2ec
 app /app/backends.js d0c11e37e3c612f0a9e84df59eb071b31846fca70fa2e31c13b9161690974ae3
 app /app/breach.js c27a2f8cc3ee80a7c787d9598fc0255cf794732726fe415906fe8d401b9f29ba
@@ -165,11 +167,11 @@ app /app/vault.js 38f85c4e06be1183d63c9c09d6318a9d8f8b412b93b1570f7c5b89d6e77f73
 app /app/vmgenid.js 05f5e089d6dfe287096115fa80d792aef53dec3ffbe1d09590f39c28b3d01265
 app /app/volume.js 526329fd3c7fe66a6abafe33a7cac7cbef775675e32b6f2fee3e899020955a98
 pins tools/fetch-bun-glibc.sh 4080c5833e2ae0746f3259b44e35022d49f1b3d2524e74b4711013d27c7b1dbc archives 1
-pins tools/fetch-frankenphp.sh 6d0f68546a165acc31138673c6b3df513935cd966eafa01e7575fb30c1ae30c8 archives 1
+pins tools/fetch-frankenphp.sh abc2e9a2d080deb7a14ecc9d935e907948feaf589172965772bdf9c8e35ca2dd archives 4
 pins tools/fetch-musl.sh f478ba8517d8f13aa91205be502089b29b9dce4be8e4359ca8446aae26bacbeb archives 4
 pins tools/fetch-native.sh de2e8752e5cfe4ccacf5ce21d6aa9922028dcc57c82d05725efab3a7e18977c4 archives 6
 pins tools/fetch-node.sh 1e22027633cd4aca87becc39e07ee3b45131fb5357b44aa2a84cfb9669a43157 archives 14
-pins tools/fetch-php.sh fd0ae8c2057f12849d85dcb2cd2810a06583dfb919902b9da7431b34abb53de1 archives 82
+pins tools/fetch-php.sh ff39fbee3ccb730037f08f98c80ead5a106aa219c146eabc46dc251f40077505 archives 84
 pins tools/go-rootfs.sh 52580fb2cbb798e54cb97292f14656190f407e70c4b579850f57e1fd90b26bff archives 3
 pins tools/mariadb-rootfs.sh a3bb39b109582b5a8c162305cc415012099d20fd19c7e03f062756306f55905f archives 1
 pins tools/php/bookstack.sh eea5519a33754c2ba45570df625bed827b31f3000a9159981ff6413bdb2fd764 archives 2

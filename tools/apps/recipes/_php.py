@@ -81,6 +81,9 @@ class PhpApp(App):
     writable = False          # установщик пишет рядом с собой: копия кода только у задания
     instances = 2
     php = ()                  # ключи -d
+    # Откуда PHP выполняет код. Собранный кэш многих приложений — в /data и /tmp;
+    # рецепту без него хватит "/app".
+    code = "/app:/usr/share/php84:/data:/tmp"
     names = 20000             # data_files: 2048 имён по умолчанию мало уже для MODX и OpenCart
 
     def finish(self, b, setup):
@@ -102,7 +105,7 @@ class PhpApp(App):
                 "SITE_URL": self.site, "ADMIN_PASSWORD": "Stand-" + self.pw[:20]}
 
     def programs(self, v):
-        flags = sum((["-d", x] for x in self.php), [])
+        flags = sum((["-d", x] for x in (f"wsos.code_dirs={self.code}", *self.php)), [])
         common = {"env": self.env(v), "file_locks": True, "data_files": self.names}
         if v == "l" and "mariadb" in self.services:
             common |= {"outbound": ["127.0.0.1:3306"], "after": ["mariadb"]}

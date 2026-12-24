@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 built=${WSOS_TARGET_DIR:-$cache/target}
-[[ -x $cache/dl-frankenphp/frankenphp && -d $cache/dl-php/root ]] ||
+[[ -x $cache/dl-frankenphp/frankenphp-gnu && -d $cache/dl-php/root ]] ||
     { echo "skip frankenphp: нет FrankenPHP (tools/fetch-frankenphp.sh, tools/fetch-php.sh)"; exit 0; }
 wordpress=$(tools/frankenphp/wordpress.sh "$built/frankenphp-site/wordpress")
 laravel=$(tools/frankenphp/laravel.sh "$built/frankenphp-site/laravel")
@@ -67,7 +67,7 @@ failed=$(tr -d '\r' <"$log" | grep -a "check\[[0-9]*\]: FAIL " || true)
 echo "ok   check.php: $(said 'check.php: ' 1 | sed 's/.*check.php: //') (нет FTS5)"
 python3 -I tools/php/site.py "$app" || fail "WordPress: $(said 'web' 8)"
 python3 -I tools/php/site.py "$third" || fail "WordPress worker: $(said 'pages' 8)"
-for at in "$app" "$third"; do python3 -I tools/php/uploads.py "$at" || fail "PHP из загрузок: $(said 'web' 4) $(said 'pages' 4)"; done
+for at in "$app" "$third"; do python3 -I tools/php/uploads.py "$at" --include || fail "PHP из загрузок: $(said 'web' 4) $(said 'pages' 4)"; done
 [[ $(curl -s --max-time 60 "$third/healthz") == ok ]] || fail "WordPress worker: /healthz попал в WordPress"
 python3 -I tools/frankenphp/worker.py "$third" || fail "WordPress worker: $(said 'pages' 8)"
 python3 -I tools/frankenphp/site.py "$second" || fail "Laravel: $(said 'laravel' 8)"

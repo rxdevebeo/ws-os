@@ -98,13 +98,18 @@ PHP_LIBRARIES=(
     "zlib 1.4-r0 7b05bc778b8b25cd880835b40114182bd4d1581717504d0129c810c0a14291cb"
     "zstd-libs 1.6.0-r1 69243fd7b0633f20fee47ccf566ecfe2802a7a9d18700f10abc54aa8060774ab"
 )
+# Заголовки для своего расширения (tools/php-ext.sh); в образ не попадают.
+PHP_HEADERS=("php84-dev 8.4.29-r0 e1f76c4c70974c55c3797e08766f2bc3fa771db593ed5e6992d84d66d9d72701")
+MUSL_HEADERS=("musl-dev 1.2.6-r3 310b51cff12e1d5ce5f135c558a82e2550427da5465bbd16c9ff9b05e63ee3d9")
 [[ ${1:-} == --print-pins ]] && {
-    for p in "${PHP_PACKAGES[@]}"; do echo "alpine-$ALPINE-community $p"; done
-    for p in "${PHP_LIBRARIES[@]}"; do echo "alpine-$ALPINE $p"; done
+    for p in "${PHP_PACKAGES[@]}" "${PHP_HEADERS[@]}"; do echo "alpine-$ALPINE-community $p"; done
+    for p in "${PHP_LIBRARIES[@]}" "${MUSL_HEADERS[@]}"; do echo "alpine-$ALPINE $p"; done
     exit 0
 }
 dl=$cache/dl-php
 rm -rf "$dl"
 alpine_fetch "$dl" community "${PHP_PACKAGES[@]}"
 alpine_fetch "$dl" main "${PHP_LIBRARIES[@]}"
+alpine_fetch "$dl/dev" community "${PHP_HEADERS[@]}"
+alpine_fetch "$dl/dev" main "${MUSL_HEADERS[@]}"
 echo "php: $dl/root/usr/bin/php84"

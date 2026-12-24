@@ -59,7 +59,7 @@ require dirname(__DIR__) . '/artisan';
 
     def programs(self, v):
         p = super().programs(v)
-        return p | {"worker": dict(command=["/bin/php", "-d", "max_execution_time=0", "/app/laravel/artisan", "queue:work", "--sleep=1", "--tries=0"], env=self.env(v), file_locks=True, memory_mib=256)}
+        return p | {"worker": dict(command=["/bin/php", "-d", f"wsos.code_dirs={self.code}", "-d", "max_execution_time=0", "/app/laravel/artisan", "queue:work", "--sleep=1", "--tries=0"], env=self.env(v), file_locks=True, memory_mib=256)}
 
     def main(self, s):
         self.write(s, "hello")

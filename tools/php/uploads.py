@@ -1,7 +1,7 @@
 """PHP из загрузок WordPress не выполняется (tools/test-php.sh,
 test-frankenphp.sh). Файлы кладёт tools/php/plant.php из корня сайта.
 
-  uploads.py АДРЕС
+  uploads.py АДРЕС [--include]
 """
 
 import sys
@@ -33,4 +33,10 @@ for p in PATHS:
 status, body = get(UP + "/evil/plain.txt")
 if (status, body) != (200, b"plain"):
     sys.exit(f"FAIL загрузки: обычный файл не отдаётся: {status} {body[:200]!r}")
+# И через include самого приложения: там его останавливает расширение wsos_code.
+if "--include" in sys.argv:
+    status, body = get("/plant.php?run=1")
+    if (status, body) != (200, b"included"):
+        sys.exit(f"FAIL загрузки: include выполнил файл из /data: {status} {body[:200]!r}")
+    print("ok   WordPress: include файла из загрузок не выполняется")
 print(f"ok   WordPress: PHP из загрузок не выполняется, {len(PATHS)} адресов; обычный файл отдаётся")

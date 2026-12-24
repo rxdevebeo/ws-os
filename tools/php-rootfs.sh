@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Собирает rootfs с PHP: /bin/php, расширения, библиотеки Alpine
 # (musl), корневые сертификаты, часовые пояса; userland/php/php.ini — в
-# /etc/php84, check.php — в /app. Основа — tools/bun-rootfs.sh без самого Bun.
+# /etc/php84, расширение wsos_code (код только из выпуска), check.php — в /app. Основа — tools/bun-rootfs.sh без самого Bun.
 # Печатает путь к каталогу; код 3, если PHP нет (tools/fetch-php.sh).
 #   ROOTFS    каталог, по умолчанию $WSOS_TARGET_DIR/rootfs-php (пересоздаётся)
 #   WITH_BUN=1     оставить и Bun со скриптами userland/js
@@ -25,6 +25,9 @@ cp -a "$php/etc/ssl/certs" "$php/etc/ssl/cert.pem" "$php/etc/ssl/openssl.cnf" "$
 cp -a "$php/etc/php84" "$rootfs/etc/"
 cp userland/php/php.ini "$rootfs/etc/php84/php.ini"
 cp "$php/usr/bin/php84" "$rootfs/bin/php"
+tools/php-ext.sh "$rootfs/usr/lib/php84/modules/wsos_code.so"
+# Последним: проверка стоит перед обработчиком phar и видит запрошенный путь.
+echo "extension=wsos_code" >"$rootfs/etc/php84/conf.d/zz_wsos_code.ini"
 cp userland/php/check.php userland/php/mariadb-seed.php "$rootfs/app/"
 for app in ${PHP_APP:-}; do cp -a "$app" "$rootfs/app/$(basename "$app")"; done
 tools/base-id.sh "$rootfs"

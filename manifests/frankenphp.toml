@@ -47,6 +47,8 @@ timeout_s = 600
 memory_mib = 512
 env = ["APP_ENV=production", "APP_KEY={APP_KEY}", "LARAVEL_STORAGE_PATH=/data/storage", "DB_CONNECTION=sqlite", "DB_DATABASE=/data/app.sqlite", "LOG_CHANNEL=stderr"]
 
+# Собранные шаблоны — код: в /tmp они не переживают перезагрузку, а на томе
+# пережил бы её и подложенный файл.
 [program.laravel]
 command = ["/bin/frankenphp", "run", "--config", "/etc/frankenphp/Caddyfile"]
 profile = "frankenphp"
@@ -55,4 +57,4 @@ port = 3001
 health = "/healthz"
 memory_mib = 768
 seal = true
-env = ["OPENSSL_CONF=/etc/ssl/openssl.cnf", "SITE=/app/laravel/public", "RULES=/etc/frankenphp/laravel.caddy", "MAX_TIME=20", "APP_ENV=production", "APP_DEBUG=false", "APP_KEY={APP_KEY}", "LARAVEL_STORAGE_PATH=/data/storage", "DB_CONNECTION=sqlite", "DB_DATABASE=/data/app.sqlite", "LOG_CHANNEL=stderr"]
+env = ["OPENSSL_CONF=/etc/ssl/openssl.cnf", "SITE=/app/laravel/public", "RULES=/etc/frankenphp/laravel.caddy", "CODE=/app:/tmp/views", "VIEW_COMPILED_PATH=/tmp/views", "MAX_TIME=20", "APP_ENV=production", "APP_DEBUG=false", "APP_KEY={APP_KEY}", "LARAVEL_STORAGE_PATH=/data/storage", "DB_CONNECTION=sqlite", "DB_DATABASE=/data/app.sqlite", "LOG_CHANNEL=stderr"]

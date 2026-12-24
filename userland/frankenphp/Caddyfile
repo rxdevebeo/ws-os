@@ -3,6 +3,8 @@
 #   PORT      порт экземпляра (ставит ядро)    THREADS  потоков PHP
 #   SITE      каталог сайта                    RULES    файл правил сайта
 #   MAX_TIME  предел времени запроса, секунд по часам (30)
+#   CODE      каталоги и файлы, код которых PHP выполняет (/app); остальные,
+#             /data и /tmp, — нет (userland/php/wsos_code.c)
 {
 	admin off
 	auto_https off
@@ -15,6 +17,7 @@
 	frankenphp {
 		num_threads {$THREADS:4}
 		php_ini max_execution_time {$MAX_TIME:30}
+		php_ini wsos.code_dirs {$CODE:/app:/etc/frankenphp/wordpress-worker.php}
 		import {$RULES}.worker*
 	}
 	servers {

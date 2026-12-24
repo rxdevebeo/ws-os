@@ -13,7 +13,7 @@ set -euo pipefail
 rootfs=${1:?ROOTFS}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 
-declare -A revision=([bun]=1 [node]=1 [php]=1 [frankenphp]=1 [python]=1 [ruby]=1 [mariadb]=1)
+declare -A revision=([bun]=1 [node]=1 [php]=2 [frankenphp]=2 [python]=1 [ruby]=1 [mariadb]=1)
 
 # Программа запускается загрузчиком и библиотеками самой базы: glibc этой
 # системы программ под musl не запустит.
@@ -25,7 +25,11 @@ output() {
         [[ -e $rootfs/$loader ]] && readelf -lW "$rootfs/$file" | grep -q "interpreter: .*/${loader##*/}\]" || continue
         lib=$rootfs/lib:$rootfs/usr/lib
         [[ $loader != lib64/* ]] || lib=$rootfs/lib/x86_64-linux-gnu:$rootfs/usr/lib/x86_64-linux-gnu
-        "$rootfs/$loader" --library-path "$lib" "$rootfs/$file" "$@"
+        # Абсолютная ссылка образа на хосте ведёт к загрузчику самого хоста: с
+        # чужой glibc он падает.
+        loader=$rootfs/$loader
+        [[ $(readlink "$loader") != /* ]] || loader=$rootfs$(readlink "$loader")
+        "$loader" --library-path "$lib" "$rootfs/$file" "$@"
         return
     done
     "$rootfs/$file" "$@"

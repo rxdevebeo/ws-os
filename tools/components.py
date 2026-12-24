@@ -8,6 +8,7 @@
 Состав — по самим файлам, а не по тому, что сценарий собирался положить:
   - пакеты Alpine: SHA-256 файлов скачанных .apk (~/.cache/wsos) и SHA-1 из
     списка установленного в chroot Ruby;
+  - пакеты Debian под FrankenPHP: SHA-256 файлов скачанных .deb;
   - пакеты Ubuntu и Debian: тот же файл в этой системе, владелец — dpkg;
   - программы на Go: список модулей внутри файла;
   - Bun, MariaDB: версия из /etc/wsos-base;
@@ -45,6 +46,8 @@ OURS = {
     "bin/wsos-out": "userland/tls-rs/Cargo.lock",
     "bin/native": "userland/native/Cargo.lock",
 }
+# Расширение PHP из userland/php: свой код на C, чужого в нём нет.
+OWN = "/modules/wsos_code.so"
 
 
 def sha256(data):
@@ -94,6 +97,33 @@ def alpine():
             json.dump(seen, f)
         os.replace(tmp, store)
     return out
+
+
+def debian():
+    """Сумма файла -> компонент, по пакетам tools/fetch-frankenphp.sh."""
+    script = open(os.path.join(ROOT, "tools/fetch-frankenphp.sh"), encoding="utf-8").read()
+    eco = "Debian:" + re.search(r"^DEBIAN_RELEASE=(\d+)$", script, re.M).group(1)
+    out = {}
+    # Только закреплённые: в кэше остаются и прежние версии.
+    for name in re.findall(r"([^/\s]+\.deb) [0-9a-f]{64}", script):
+        path = os.path.join(CACHE, "dl-frankenphp", name)
+        if not os.path.exists(path):
+            continue
+        fields = subprocess.run(["dpkg-deb", "-f", path, "Package", "Source", "Version"], check=True, capture_output=True, text=True).stdout
+        what = deb_source(fields)
+        tar = subprocess.run(["dpkg-deb", "--fsys-tarfile", path], check=True, capture_output=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+            for m in t:
+                if m.isreg() and m.size >= SMALL and (data := t.extractfile(m).read()).startswith(b"\x7fELF"):
+                    out[sha256(data)] = (eco, *what)
+    return out
+
+
+def deb_source(fields):
+    """Исходный пакет и его версия: «Source: имя (версия)», если отличаются."""
+    f = dict(l.split(": ", 1) for l in fields.splitlines())
+    name, _, version = f.get("Source", f["Package"]).partition(" ")
+    return name, version.strip("()") or f["Version"]
 
 
 def apk_installed(text, eco):
@@ -211,7 +241,7 @@ def dist_info(root):
 
 def scan(root):
     found, unknown = set(), []
-    packages, installed, eco = alpine(), chroot(), system()
+    packages, installed, eco = {**alpine(), **debian()}, chroot(), system()
     runtimes = {}
     for line in open(os.path.join(root, "etc/wsos-base"), encoding="utf-8"):
         words = line.split()
@@ -235,6 +265,8 @@ def scan(root):
                 found.add(hit)
                 continue
             if not data.startswith(b"\x7fELF"):
+                continue
+            if rel.endswith(OWN):
                 continue
             if rel in OURS:
                 found.update(cargo(OURS[rel]))
@@ -271,6 +303,8 @@ def text(found, unknown):
 def self_test():
     got = apk_installed("P:libssl3\nV:3.5.0-r0\no:openssl\nF:lib\nR:libssl.so.3\nZ:Q1AAA=\nF:etc\nR:openssl.cnf\nZ:Q1CCC=\n\nP:zlib\nV:1.3-r0\nZ:Q1BBB=\n", "Alpine:v3.24")
     assert got == {"AAA=": ("Alpine:v3.24", "openssl", "3.5.0-r0"), "BBB=": ("Alpine:v3.24", "zlib", "1.3-r0")}, got
+    assert deb_source("Package: libc6\nSource: glibc\nVersion: 2.41-12") == ("glibc", "2.41-12")
+    assert deb_source("Package: libgcc-s1\nSource: gcc-14 (14.2.0-19)\nVersion: 1:2") == ("gcc-14", "14.2.0-19")
     mods = b"0" * 16 + b"path\tx\nmod\tx\t(devel)\ndep\tb.org/y\tv1.2.3\th1:=\ndep\tc.org/z\tv1.0.0\n=>\td.org/z\tv1.1.0\th1:=\n" + b"0" * 16
     head = b"\xff Go buildinf:\x08\x02".ljust(32, b"\0")
     data = b"\x7fELF..." + head + b"\x08go1.24.1" + bytes([len(mods) & 127 | 128, len(mods) >> 7]) + mods

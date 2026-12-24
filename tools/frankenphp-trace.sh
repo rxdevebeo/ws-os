@@ -47,7 +47,8 @@ stop
 
 laravel=(SITE=/app/laravel/public RULES=/etc/frankenphp/laravel.caddy APP_ENV=production APP_DEBUG=false
     "APP_KEY=base64:$(head -c 32 /dev/urandom | base64)" LARAVEL_STORAGE_PATH=/data/laravel/storage
-    DB_CONNECTION=sqlite DB_DATABASE=/data/laravel/app.sqlite LOG_CHANNEL=stderr)
+    CODE=/app:/tmp/views VIEW_COMPILED_PATH=/tmp/views DB_CONNECTION=sqlite DB_DATABASE=/data/laravel/app.sqlite
+    LOG_CHANNEL=stderr)
 mkdir -p "$rootfs"/data/laravel/storage/{app,logs,framework/{cache/data,sessions,views}}
 : >"$rootfs/data/laravel/app.sqlite"
 (traced migrate "${laravel[@]}" -- php-cli /app/laravel/artisan migrate --force)
