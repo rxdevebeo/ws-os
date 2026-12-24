@@ -166,7 +166,7 @@ code and the next command are in the last line of the text. The exit code of
 | Exit | Kind | Codes |
 | --- | --- | --- |
 | 0 | Done | |
-| 1 | It failed | `failed`, `program-failed` (a job or a program), `bad-release` (the release is invalid), `bad-input` (stdin data) |
+| 1 | It failed | `failed`, `program-failed` (a job or a program), `bad-release` (the release is invalid), `bad-input` (stdin data), `not-saved` (the change is in effect, but the data volume did not take it: it lasts until reboot; repeat the command when the disk works) |
 | 2 | Wrong command | `usage`, `unknown-command`, `no-json` |
 | 3 | No rights | `denied`, `key-revoked` (the key was revoked or expired, the session is closed) |
 | 4 | Something else first | `needs-reboot` (cannot be applied live), `needs-data-rollback` (only together with data), `unhealthy`, `recovery`, `trial-running`, `no-trial`, `no-release`, `release-too-old`, `not-found`, `already`, `stale` (the server changed after the proposal) |

@@ -16,7 +16,11 @@
 //!   поколения) — часы идут от [`wsos_clock::MIN_UNIX_US`], и первому серверу
 //!   верят без второго: сравнить не с чем. После первой сверки он только
 //!   показывает паузу машины: его показание уходит от часов на секунду и
-//!   больше — серверы спрашиваются сразу, а не по расписанию.
+//!   больше — серверы спрашиваются сразу, а не по расписанию. Без RTC паузу
+//!   видно только по серверам, и длинную подтверждают двое.
+//!
+//! О шаге часов узнают те, кто решал по прежнему времени (`stepped`): выбор
+//! сертификата, выпуск ACME, процесс `wsos:http`.
 //!
 //! RTC пишется ([`write_rtc`]), когда часы сверены с сервером и сошлись, а RTC
 //! ушёл от них дальше [`RTC_WRITE_US`], и при штатной остановке
@@ -32,7 +36,9 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::net::{IpAddr, SocketAddr};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use wsos_clock::{Adjust, Claim, Discipline, PAUSE_US, Reply, Sample, Trust};
+use wsos_clock::{
+    Adjust, Claim, Discipline, PAUSE_US, RTC_ROUGH_US, Reply, RtcAhead, Sample, Trust, rtc_middle,
+};
 
 // --- Прямая времени ------------------------------------------------------------
 
@@ -148,8 +154,9 @@ struct Sync {
     last: Option<(u64, SocketAddr, i64, i64)>,
     /// Время подтвердили RTC или второй сервер (`wsos_clock::trust`).
     confirmed: bool,
-    /// Сколько RTC впереди настоящего времени, мкс.
-    rtc_ahead: Option<i64>,
+    /// Сколько RTC обычно впереди настоящего времени: известно с первой же
+    /// сверки, сначала грубо.
+    rtc_ahead: Option<RtcAhead>,
     servers: Vec<SocketAddr>,
     source: &'static str,
 }
@@ -206,9 +213,33 @@ async fn keep() {
                 let text = alloc::format!("clock stepped by {} ms", by / 1000);
                 log!("time", "{text}, was {}", format(before * 1_000_000));
                 crate::audit::record("time", &text);
+                stepped();
             }
         }
+        crate::gateway::ring3::follow_clock();
     }
+}
+
+/// Часы переведены шагом: решения, принятые по прежнему времени, — заново.
+fn stepped() {
+    crate::tls::clock_stepped();
+    crate::acme::clock_stepped();
+}
+
+/// Время Unix (с), которому можно верить: раньше него часы заведомо не
+/// выставлены — 19 декабря 2026.
+pub const KNOWN_PAST: u64 = 1_797_638_400;
+
+/// Выставлены ли часы вообще: без RTC и до первой сверки они начинаются с
+/// 2025 года.
+pub fn plausible() -> bool {
+    now_unix_us() / 1_000_000 >= KNOWN_PAST
+}
+
+/// Время подтверждено: сверено с серверами не со слов одного из них.
+pub fn confirmed() -> bool {
+    let state = STATE.lock();
+    state.last.is_some() && state.confirmed
 }
 
 /// Раз в минуту ловит смену секунды RTC: в этот момент настоящее время равно
@@ -242,17 +273,20 @@ async fn watch_rtc() {
         }
         let ahead = unix - state.discipline.unix(at);
         match state.rtc_ahead {
-            Some(usual) if (ahead - usual).abs() > PAUSE_US => {
+            Some(usual) if usual.moved(ahead, 0) => {
                 log!(
                     "time",
                     "RTC moved {} ms against the clock: the machine was paused?",
-                    (ahead - usual) / 1000
+                    (ahead - usual.us) / 1000
                 );
                 ASK_NOW.store(true, Ordering::Release);
             }
             // Обычный сдвиг (не пауза машины: тогда отстали часы, а не RTC).
             _ => {
-                state.rtc_ahead = Some(ahead);
+                state.rtc_ahead = Some(RtcAhead {
+                    us: ahead,
+                    exact: true,
+                });
                 if ahead.abs() > RTC_WRITE_US && synced(&state) {
                     drop(state);
                     write_rtc("drifted").await;
@@ -262,14 +296,26 @@ async fn watch_rtc() {
     }
 }
 
+/// Обычный сдвиг RTC по его показанию прямо сейчас: грубо, зато без минуты
+/// ожидания [`watch_rtc`], в которую пауза машины осталась бы незамеченной.
+fn rough_ahead(state: &Sync) -> Option<RtcAhead> {
+    let rtc = rtc::read_unix()?;
+    Some(RtcAhead {
+        us: rtc_middle(rtc) - state.discipline.unix(uptime()),
+        exact: false,
+    })
+}
+
 /// Часы сверены недавно, не со слов одного сервера и от сверки не ушли: их
-/// время можно писать в RTC.
+/// время можно писать в RTC. В машине, продолженной из снимка, отстали часы,
+/// а не RTC.
 fn synced(state: &Sync) -> bool {
     let Some((at, ..)) = state.last else {
         return false;
     };
     let up = uptime();
     state.confirmed
+        && !crate::vmgenid::changed()
         && state.discipline.ready()
         && time::uptime_us().saturating_sub(at) <= RTC_WRITE_SYNC_S * 1_000_000
         && (now_unix_us() as i64 - state.discipline.unix(up)).abs() <= RTC_WRITE_CLOCK_US
@@ -289,7 +335,7 @@ async fn write_rtc(why: &str) {
     }
     let mut state = STATE.lock();
     let wall = now_unix_us() as i64;
-    let was = rtc::read_unix().unwrap_or(first) * 1_000_000 + 500_000 - wall;
+    let was = rtc_middle(rtc::read_unix().unwrap_or(first)) - wall;
     let unix = (wall + 500_000).div_euclid(1_000_000);
     RTC_WRITES.fetch_add(1, Ordering::AcqRel);
     if !rtc::write_unix(unix) {
@@ -297,7 +343,10 @@ async fn write_rtc(why: &str) {
         log!("time", "WARNING: RTC not set: {} is outside 2000-2099", format(wall as u64));
         return;
     }
-    state.rtc_ahead = None;
+    state.rtc_ahead = Some(RtcAhead {
+        us: 0,
+        exact: false,
+    });
     drop(state);
     metrics::TIME_RTC_WRITES.inc();
     log!(
@@ -311,22 +360,32 @@ async fn write_rtc(why: &str) {
 
 /// Штатная остановка: часы сверены и RTC от них ушёл — переписать его,
 /// иначе следующая загрузка начнётся с его времени. Сдвиг — выученный
-/// [`watch_rtc`] (точный, порог — полсекунды); без него — по показанию
+/// [`watch_rtc`] (точный, порог — полсекунды); пока он грубый — по показанию
 /// RTC сейчас: оно ошибается до секунды, порог — [`RTC_WRITE_US`] (иначе
 /// RTC, только что записанный, переписывался бы снова).
+///
+/// RTC, ушедший от обычного сдвига, не трогаем: машина стояла после последней
+/// проверки, отстали часы, и запись испортила бы единственное верное время.
 pub async fn save_rtc() {
     let stale = {
         let state = STATE.lock();
         if !synced(&state) {
             return;
         }
+        let Some(rtc) = rtc::read_unix() else { return };
+        let rough = rtc_middle(rtc) - now_unix_us() as i64;
         match state.rtc_ahead {
-            Some(ahead) => ahead.abs() > 500_000 + RTC_ERROR_US,
-            None => {
-                let Some(rtc) = rtc::read_unix() else { return };
-                let rough = rtc * 1_000_000 + 500_000 - now_unix_us() as i64;
-                rough.abs() > RTC_WRITE_US
+            Some(usual) if usual.moved(rough, RTC_ROUGH_US) => {
+                drop(state);
+                log!(
+                    "time",
+                    "RTC moved {} ms against the clock: the machine was paused, RTC is left as it is",
+                    (rough - usual.us) / 1000
+                );
+                return;
             }
+            Some(RtcAhead { us, exact: true }) => us.abs() > RTC_ROUGH_US + RTC_ERROR_US,
+            _ => rough.abs() > RTC_WRITE_US,
         }
     };
     if stale {
@@ -341,8 +400,8 @@ fn by_rtc(state: &Sync) -> Option<Sample> {
     let at = uptime();
     Some(Sample {
         at,
-        offset: rtc * 1_000_000 + 500_000 - ahead - at,
-        error: 500_000,
+        offset: rtc_middle(rtc) - ahead.us - at,
+        error: RTC_ROUGH_US + ahead.error(),
     })
 }
 
@@ -398,7 +457,9 @@ async fn ask_servers() {
 ///   согласны два сервера (RTC мог и врать, но тогда серверов двое);
 /// - без RTC первой верят и со слов одного, но такое время исправят двое;
 /// - после подтверждённой — замер дальше [`PANIC_US`] от RTC с его обычным сдвигом
-///   не принимается вовсе: подделка не уводит часы шаг за шагом;
+///   не принимается вовсе: подделка не уводит часы шаг за шагом. Без RTC его
+///   подтверждают два сервера: иначе часы машины, стоявшей дольше, остались
+///   бы неверными навсегда;
 /// - обычный сдвиг RTC подделкой не переучивается: только когда сервер
 ///   согласен с часами, а RTC — нет (его перевели).
 fn accept(server: SocketAddr, sample: &Sample, quorum: bool) {
@@ -434,6 +495,11 @@ fn accept(server: SocketAddr, sample: &Sample, quorum: bool) {
                     "WARNING: {server} says the clock is off by {} s, no second server agrees: ignored",
                     -ahead / 1_000_000
                 ),
+                (_, None) => log!(
+                    "time",
+                    "WARNING: {server} says the clock is off by {} s, there is no RTC and no second server agrees: ignored",
+                    -ahead / 1_000_000
+                ),
                 _ => log!(
                     "time",
                     "WARNING: {server} says the clock is off by {} s, RTC does not agree: ignored",
@@ -451,7 +517,6 @@ fn accept(server: SocketAddr, sample: &Sample, quorum: bool) {
             }
             // Замеры RTC — с другой погрешностью и другим сдвигом.
             state.discipline = Discipline::new();
-            state.rtc_ahead = None;
             state.confirmed = confirmed;
             true
         }
@@ -474,8 +539,9 @@ fn accept(server: SocketAddr, sample: &Sample, quorum: bool) {
     }
     // Сервер согласен с часами, RTC — нет: перевели RTC, его сдвиг —
     // заново. Скачок часов сдвиг не трогает: пауза машины RTC не сбивает.
-    if ahead.abs() <= PAUSE_US && rtc_off.is_some_and(|d| d.abs() > 10 * PAUSE_US) {
-        state.rtc_ahead = None;
+    let retuned = ahead.abs() <= PAUSE_US && rtc_off.is_some_and(|d| d.abs() > 10 * PAUSE_US);
+    if first || retuned || state.rtc_ahead.is_none() {
+        state.rtc_ahead = rough_ahead(&state);
     }
 }
 

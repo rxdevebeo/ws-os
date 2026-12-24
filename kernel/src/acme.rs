@@ -132,6 +132,9 @@ pub fn status_text() -> String {
         let state = match (due, st.wait_until(&server, now)) {
             // Сертификат на томе есть, но пока закрыт: новый не нужен.
             _ if crate::vaultkey::locked() => "wait",
+            // Часы ещё не выставлены: любой сертификат выглядел бы ещё не
+            // действующим, и клиент зря потратил бы выпуск из предела УЦ.
+            (true, _) if !crate::clock::plausible() => "wait",
             (true, Some(_)) if !forced => "wait",
             (true, _) => "due",
             (false, _) => "ok",
@@ -248,6 +251,17 @@ pub fn network_changed() {
     if let Some(p) = crate::user::find_process(name) {
         crate::user::post_signal(&p, SIGHUP);
         log!("acme", "address changed: {name} retries now");
+    }
+}
+
+/// Часы переведены: отказы до этого (сертификат «ещё не действует», TLS до УЦ
+/// не проверяется) — из-за них. Счёт отказов — заново, клиент повторяет сразу.
+pub fn clock_stepped() {
+    STATE.lock().refused.clear();
+    let Some(name) = client() else { return };
+    if let Some(p) = crate::user::find_process(name) {
+        crate::user::post_signal(&p, SIGHUP);
+        log!("acme", "clock set: {name} retries now");
     }
 }
 

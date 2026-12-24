@@ -510,10 +510,12 @@ static void clock_sequence(void) {
             }
             int e = clock_nanosleep(id, absolute ? TIMER_ABSTIME : 0, &ts, NULL);
             clock_gettime(CLOCK_MONOTONIC, &now);
-            // Часы реального времени подводят на ходу: запас.
+            // Часы реального времени подводят на ходу: запас. Сколько занял отказ,
+            // не важно: на занятой машине он бывает дольше самого сна.
             int slept = nanoseconds(now) - from >= (v < 3 ? nanoseconds(values[v]) * 9 / 10 : 0);
             errno = e;
-            line("nanosleep %d %s v%d = %s %s", id, absolute ? "abs" : "rel", v, e ? err(-1) : "0", slept ? "slept" : "early");
+            line("nanosleep %d %s v%d = %s %s", id, absolute ? "abs" : "rel", v, e ? err(-1) : "0",
+                 e ? "refused" : slept ? "slept" : "early");
             break;
         }
         case 4: {

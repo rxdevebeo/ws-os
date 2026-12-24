@@ -20,7 +20,8 @@ pub fn set(tsc_base: u64, us_per_tick: u64, unix_ms: u64) {
 /// Микросекунд от старта машины, как `time::uptime_us` ядра.
 pub fn now_us() -> u64 {
     let (base, rate, _) = *CLOCK.get();
-    let ticks = sys::tsc().wrapping_sub(base);
+    // Счётчик после снимка или миграции может уйти назад: ноль, а не 2^64.
+    let ticks = sys::tsc().saturating_sub(base);
     ((u128::from(ticks) * u128::from(rate)) >> 32) as u64
 }
 

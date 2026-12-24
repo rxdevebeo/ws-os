@@ -118,8 +118,8 @@ revoked() { # revoked КОГДА [КЛЮЧ]
 }
 # Отзыв на запертой машине: на том его не записать.
 revoke_locked() {
-    out=$(console key del "$(ssh-keygen -lf "$keys/$1.pub" | cut -d' ' -f2)") || fail "key del $1: $out"
-    grep -q "not saved on the volume" <<<"$out" || fail "key del $1: $out"
+    out=$(console key del "$(ssh-keygen -lf "$keys/$1.pub" | cut -d' ' -f2)") && fail "key del $1 обещает сохранённое: $out"
+    grep -q "not saved on the volume" <<<"$out" && grep -q "not-saved" <<<"$out" || fail "key del $1: $out"
     revoked "после key del на запертой машине" "$1"
 }
 retry() { # retry СЕКУНД КОМАНДА…
@@ -266,11 +266,13 @@ if part release; then
 fi
 
 if part image; then
+    # Машина стоит, пока образ собирается: здоровая проба подтвердилась бы сама,
+    # и копию прежнего ядра стёрли бы.
+    off
     # Другой образ — собранный как положено: закрытых секретов в нём нет.
     SEAL=1 image two
     grep -aq "$(cat "$secrets/audit/key")\|from-the-image\|vault/key\|host_ed25519" "$work/two.ramdisk" && fail "секреты в образе с SEAL=1"
     grep -aq "from-the-image" "$work/one.ramdisk" || fail "проверка секретов в образе не видит их и без SEAL=1"
-    off
     image=$work/two.img
     WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
     wait_log "vault: ERROR: the vault key does not open: no copy of the key for this boot" 5 || fail "другой образ открыл ключ: $(shown)"
@@ -285,10 +287,11 @@ if part image; then
     grep -aq "token: " "$log" && fail "программа запущена без секрета"
     # Сделанное с консоли без ключа остаётся, когда он открылся.
     revoke_locked locked
-    out=$(console signal bad-request soft_at 37) || fail "signal: $out"
-    out=$(console env set app LOCKED=yes) || fail "env set: $out"
-    out=$(console quarantine once) || fail "quarantine: $out"
-    grep -q "NOT saved on the volume" <<<"$out" || fail "quarantine на запертой машине: $out"
+    # Каждая команда действует, но говорит кодом выхода, что до тома не дошло.
+    for command in "signal bad-request soft_at 37" "env set app LOCKED=yes" "quarantine once"; do
+        out=$(console "$command") && fail "$command на запертой машине обещает сохранённое: $out"
+        grep -q "code: not-saved" <<<"$out" || fail "$command на запертой машине: $out"
+    done
     out=$(run_ssh vault recover <<<"${spare^^}") || fail "vault recover: $out"
     wait_log "token: 11 bytes" 30 || fail "программа не дождалась ключа: $(shown)"
     [[ $(state) == "sealed True ok" ]] || fail "status после ключа: $(state); $(shown)"

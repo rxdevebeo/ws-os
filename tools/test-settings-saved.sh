@@ -89,6 +89,13 @@ import json, sys
 print(" ".join(p["text"] for p in json.load(sys.stdin)["problems"] if p["code"] == "not-saved"))'
 }
 run() { out=$(console "$@" </dev/null) || fail "$*: $out"; } # run КОМАНДА…: ответ в $out
+# Изменение действует, но том его не принял: код выхода 1 и причина not-saved.
+lost() {
+    local code=0
+    out=$(console "$@" </dev/null) || code=$?
+    [[ $code == 1 ]] || fail "$*: код $code вместо 1: $out"
+    says "not-saved"
+}
 refused() { out=$(console "$@" </dev/null) && fail "$* принята: $out"; true; }
 says() { grep -qi -- "$1" <<<"$out" || fail "нет «$1»: $out"; }
 
@@ -97,10 +104,10 @@ boot
 
 # Карантин.
 break_disk
-run quarantine app
+lost quarantine app
 says "NOT saved on the volume"
 [[ $(unsaved) == *quarantine* ]] || fail "status молчит о карантине: $(unsaved)"
-run quarantine app
+lost quarantine app
 says "already in quarantine; .*NOT saved"
 fix_disk
 run quarantine app
@@ -112,9 +119,9 @@ echo "ok   карантин: ошибка записи видна в ответ�
 
 # Правило, порог и ключ входа: повтору менять нечего.
 break_disk
-run allow http add 10.0.2.0/24
+lost allow http add 10.0.2.0/24
 says "not saved on the volume"
-run key del "$(fp gone)"
+lost key del "$(fp gone)"
 says "not saved on the volume"
 [[ $(unsaved) == *rules*keys* ]] || fail "status: $(unsaved)"
 fix_disk
@@ -127,7 +134,7 @@ echo "ok   повтор allow дописывает и правило, и отз�
 # Файл состояния.
 console state export </dev/null | sed 's/^end$/noexec app\nend/' >"$work/want.state"
 break_disk
-out=$(console state apply <"$work/want.state") || fail "state apply: $out"
+out=$(console state apply <"$work/want.state") && fail "state apply без тома — успех: $out"
 says "not saved on the volume"
 fix_disk
 out=$(console state apply <"$work/want.state") || fail "повтор state apply: $out"
@@ -139,7 +146,7 @@ echo "ok   повтор state apply дописывает файл состоян
 
 # Отзыв ключа выпуска: заголовок записан, том — нет.
 break_disk
-run release key revoke "$(fp release)"
+lost release key revoke "$(fp release)"
 says "only the release disk holds it"
 [[ $(unsaved) == *"revoked release keys"* ]] || fail "status молчит об отзыве: $(unsaved)"
 refused release key revoke

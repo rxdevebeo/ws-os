@@ -11,11 +11,14 @@
 //! - [`Discipline`] — прямая «сдвиг от uptime» по последним замерам и
 //!   частота, с которой часы должны идти сейчас. Назад часы не прыгают:
 //!   забежавшие вперёд идут медленнее, пока не сравняются.
+//! - [`RtcAhead`] — обычный сдвиг RTC: по нему видно, что машина стояла.
+//! - [`stall`] — остановка машины глазами счётчиков самого ядра.
 
 #![no_std]
 
 #[cfg(kani)]
 mod proofs;
+pub mod stall;
 
 extern crate alloc;
 #[cfg(test)]
@@ -162,6 +165,11 @@ pub enum Trust {
 /// подтверждает RTC, а первый — RTC или второй сервер. Без RTC и второго
 /// сервера первый замер всё же принимается: машина без времени не проверит ни
 /// одного сертификата, — но не навсегда.
+///
+/// Без RTC далёкий замер после подтверждённой сверки принимается с согласия
+/// двух серверов: машину без RTC могли остановить и на час, и на неделю, и
+/// иначе её часы отстали бы навсегда. Шаги ближе [`PANIC_US`] там и так
+/// принимаются со слов серверов.
 pub fn trust(c: &Claim) -> Trust {
     let far = |off: i64| off.abs() > PANIC_US;
     match c.synced {
@@ -179,11 +187,55 @@ pub fn trust(c: &Claim) -> Trust {
             let jump = far(c.clock_off) || c.rtc_off.is_some_and(far);
             match c.rtc_off {
                 Some(off) if off.abs() < 10 * PAUSE_US => Trust::Follow { confirmed: true },
+                None if jump && c.quorum => Trust::Start { confirmed: true },
                 _ if jump => Trust::Ignore,
                 _ => Trust::Follow { confirmed: true },
             }
         }
     }
+}
+
+/// Показание RTC — целые секунды: прочитанное в случайный момент, с поправкой
+/// на середину секунды, ошибается до этого, мкс.
+pub const RTC_ROUGH_US: i64 = US / 2;
+
+/// Настоящее время по показанию RTC, прочитанному в случайный момент, мкс.
+pub fn rtc_middle(seconds: i64) -> i64 {
+    seconds * US + RTC_ROUGH_US
+}
+
+/// Насколько RTC обычно впереди настоящего времени.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtcAhead {
+    pub us: i64,
+    /// Измерен по смене секунды RTC. Иначе — по случайному показанию, с
+    /// ошибкой до [`RTC_ROUGH_US`]: так сдвиг известен сразу после сверки, и
+    /// пауза в первую минуту после неё тоже видна.
+    pub exact: bool,
+}
+
+impl RtcAhead {
+    /// Погрешность сдвига, мкс.
+    pub fn error(self) -> i64 {
+        if self.exact { 0 } else { RTC_ROUGH_US }
+    }
+
+    /// Машина стояла (или RTC перевели): RTC, измеренный с погрешностью
+    /// `error`, ушёл от обычного сдвига дальше [`PAUSE_US`].
+    pub fn moved(self, now_ahead: i64, error: i64) -> bool {
+        (now_ahead - self.us).abs() > PAUSE_US + self.error() + error
+    }
+}
+
+/// Метки времени (с), которые ещё в окне `window` до `now`. Метка из будущего
+/// — часы с тех пор перевели назад (или их нет, и каждая загрузка начинает с
+/// одного времени): она считается сделанной сейчас, а не забывается.
+pub fn recent(marks: &[u64], now: u64, window: u64) -> Vec<u64> {
+    marks
+        .iter()
+        .map(|&t| t.min(now))
+        .filter(|&t| now - t < window)
+        .collect()
 }
 
 /// Часы отстают больше чем на столько — шаг вперёд: машину останавливали

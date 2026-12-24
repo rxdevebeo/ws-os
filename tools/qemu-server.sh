@@ -33,6 +33,9 @@ start_server() {
     # процессора — так видно, где ядро упало, если оно не успело ничего сказать.
     rm -f "$log.reset"
     [[ -n ${NETDEV:-} ]] || (source tools/env.sh && free_port "$HOST_PORT" $((HOST_PORT + 1))) || fail "порты заняты"
+    # Лог прошлой загрузки очищается до запуска: фоновый процесс сделает это
+    # позже, и цикл ниже нашёл бы в прежнем логе строку о готовности.
+    : >"$log"
     QMP_PORT=$((HOST_PORT + 4)) IMG=$img ${QEMU_WRAP:-} tools/qemu.sh -d cpu_reset -D "$log.reset" </dev/null >"$log" 2>&1 &
     qemu=$!
     # Всё, что тест запустил в фоне (nbd-faults.py и другое), и stop_tpm
@@ -64,7 +67,8 @@ source tools/log.sh
 log_settled() {
     local size=-1 now i
     for ((i = 0; i < 20; i++)); do
-        now=$(stat -c %s "$log")
+        # На занятой машине ядро пишет о медленных кругах каждую секунду.
+        now=$(grep -avc 'net: slow poll\|executor: slow iteration\|metrics: ' "$log" || true)
         [[ $now != "$size" ]] || return 0
         size=$now
         sleep 1

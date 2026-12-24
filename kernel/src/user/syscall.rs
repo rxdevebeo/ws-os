@@ -683,12 +683,12 @@ pub async fn dispatch(t: &mut Thread) {
         }
         SYS_NANOSLEEP => match read_timespec(t, a0) {
             Ok(us) => {
-                sleep_until(time::uptime_us().saturating_add(us)).await;
+                sleep_for(t, us, a1).await;
                 0
             }
             Err(e) => e,
         },
-        SYS_CLOCK_NANOSLEEP => clock_nanosleep(t, a0, a1, a2).await,
+        SYS_CLOCK_NANOSLEEP => clock_nanosleep(t, a0, a1, a2, a3).await,
         SYS_CLOCK_GETTIME => match clock_us(t, a0) {
             Some(us) => write_timespec(t, a1, us),
             None => -EINVAL,
@@ -770,6 +770,13 @@ pub async fn dispatch(t: &mut Thread) {
             -ENOSYS
         }
     };
+    let ret = match nr {
+        SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_PWRITEV | SYS_PWRITEV2 | SYS_SENDFILE => {
+            durable(t, a0, ret).await
+        }
+        SYS_COPY_FILE_RANGE | SYS_SPLICE => durable(t, a2, ret).await,
+        _ => ret,
+    };
     changes::after(t, act, ret);
     if exhausted::matters(ret) {
         exhausted::explain(&t.proc, nr, ret);
@@ -801,6 +808,20 @@ async fn sync(t: &Thread) -> Result<(), i64> {
     match t.proc.policy.data.clone() {
         Some(owner) => crate::volume::sync_for(&owner).await,
         None => crate::volume::sync().await,
+    }
+}
+
+/// Итог записи `ret` в файл `fd`: у открытого с `O_DSYNC` — после фиксации
+/// тома, как если бы за записью шёл `fdatasync` (файлы `/db` делают это сами).
+async fn durable(t: &mut Thread, fd: u64, ret: i64) -> i64 {
+    if ret <= 0 || !files::synchronous(t, fd) {
+        return ret;
+    }
+    // Сигнал не превращает сделанную запись в EINTR: повтор записал бы дважды.
+    t.written = ret as u64;
+    match sync(t).await {
+        Ok(()) => ret,
+        Err(e) => e,
     }
 }
 
@@ -2169,7 +2190,7 @@ impl Deadline {
     }
 }
 
-async fn clock_nanosleep(t: &mut Thread, clock: u64, flags: u64, req: u64) -> i64 {
+async fn clock_nanosleep(t: &mut Thread, clock: u64, flags: u64, req: u64, rem: u64) -> i64 {
     // Сон по часам процессора (как в Linux для потока — EINVAL): ожидание
     // до заданного времени работы не поддерживается.
     if clock == CLOCK_THREAD_CPUTIME_ID || clock == CLOCK_PROCESS_CPUTIME_ID {
@@ -2193,14 +2214,35 @@ async fn clock_nanosleep(t: &mut Thread, clock: u64, flags: u64, req: u64) -> i6
         Deadline::Wall(us).wait().await;
         return 0;
     }
-    let wait = if absolute {
-        us.saturating_sub(now)
+    if absolute {
+        sleep_until(time::uptime_us().saturating_add(us.saturating_sub(now))).await;
     } else {
-        us
-    };
-    sleep_until(time::uptime_us().saturating_add(wait)).await;
-    let _ = EINTR;
+        sleep_for(t, us, rem).await;
+    }
     0
+}
+
+/// Сон на `us`. Прерванный сигналом (`EINTR`) пишет остаток в `rem`, если он
+/// не 0: программы досыпают его в цикле, и без записи спали бы сначала.
+async fn sleep_for(t: &Thread, us: u64, rem: u64) {
+    /// Сигнал бросает ожидание вызова: остаток пишется при этом.
+    struct Rest<'a> {
+        t: &'a Thread,
+        until: u64,
+        rem: u64,
+    }
+    impl Drop for Rest<'_> {
+        fn drop(&mut self) {
+            if self.rem != 0 {
+                let left = self.until.saturating_sub(time::uptime_us());
+                write_timespec(self.t, self.rem, left);
+            }
+        }
+    }
+    let until = time::uptime_us().saturating_add(us);
+    let mut rest = Rest { t, until, rem };
+    sleep_until(until).await;
+    rest.rem = 0;
 }
 
 const MAP_SHARED: u64 = 0x01;

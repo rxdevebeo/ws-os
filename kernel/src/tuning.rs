@@ -123,7 +123,13 @@ pub fn set_defaults(g: &wsos_manifest::GatewayLimits) {
             s.default = u64::from(value).clamp(s.min, s.max);
         }
     }
-    let v: &'static [ParamSpec] = alloc::boxed::Box::leak(v.into_boxed_slice());
+    // Те же числа, что в прошлом выпуске, — тот же список: он живёт вечно.
+    let live = specs();
+    let v = if v == live {
+        live
+    } else {
+        alloc::boxed::Box::leak(v.into_boxed_slice())
+    };
     *LIVE.lock() = Some(v);
     for (i, s) in v.iter().enumerate() {
         VALUES[i].store(s.default, Ordering::Relaxed);

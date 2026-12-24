@@ -408,6 +408,9 @@ pub enum Event {
     /// У соединения или канала изменилось то, чего ждали [`Op::Read`],
     /// [`Op::Gone`] (`read`) или [`Op::Write`] (`write`).
     Ready { fd: u32, read: bool, write: bool },
+    /// Часы ядра ушли от отданного начала отсчёта: взять его из [`Settings`]
+    /// заново, прочие настройки прежние.
+    Clock,
 }
 
 impl Event {
@@ -460,6 +463,9 @@ impl Event {
                 p.u32(fd);
                 p.u8(u8::from(read) | u8::from(write) << 1);
             }
+            Event::Clock => {
+                p.u8(8);
+            }
         }
         out.bytes(&b);
     }
@@ -497,6 +503,9 @@ impl Event {
                     read: bits & 1 != 0,
                     write: bits & 2 != 0,
                 }
+            }
+            8 => {
+                Event::Clock
             }
             _ => return None,
         })
@@ -1021,6 +1030,7 @@ mod tests {
                 read: true,
                 write: false,
             },
+            Event::Clock,
         ] {
             let mut p = Put::new(&mut buf);
             event.put(&mut p);

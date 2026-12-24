@@ -694,6 +694,8 @@ codes! {
     BadRelease "bad-release" 1 None;
     /// Данные stdin не пришли или не читаются.
     BadInput "bad-input" 1 None;
+    /// Изменение действует, но том его не принял: до перезагрузки.
+    NotSaved "not-saved" 1 Some("status");
     Usage "usage" 2 Some("help");
     UnknownCommand "unknown-command" 2 Some("commands");
     /// У команды нет ответа в JSON.

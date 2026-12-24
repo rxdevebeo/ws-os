@@ -222,12 +222,88 @@ fn time_from_a_single_server_is_not_final() {
     assert_eq!(claim(Some(false), true, -far, Some(-far)), start(true));
     assert_eq!(claim(Some(false), false, US, None), follow(false));
     assert_eq!(claim(Some(false), true, US, None), follow(true));
-    // Подтверждённое: далёкий замер — только с согласия RTC.
+    // Подтверждённое: далёкий замер — только с согласия RTC, а где RTC нет —
+    // двух серверов: иначе после долгой паузы часы отстали бы навсегда.
+    assert_eq!(claim(Some(true), false, far, None), Trust::Ignore);
+    assert_eq!(claim(Some(true), true, far, None), start(true));
+    assert_eq!(claim(Some(true), false, US, None), follow(true));
     for quorum in [false, true] {
-        assert_eq!(claim(Some(true), quorum, far, None), Trust::Ignore);
         assert_eq!(claim(Some(true), quorum, far, Some(far)), Trust::Ignore);
         assert_eq!(claim(Some(true), quorum, US, Some(far)), Trust::Ignore);
         assert_eq!(claim(Some(true), quorum, far, Some(5 * US)), follow(true));
         assert_eq!(claim(Some(true), quorum, US, Some(20 * US)), follow(true));
     }
+}
+
+/// Пауза видна и по грубому сдвигу RTC, известному сразу после сверки, а
+/// округление его секунд паузой не считается.
+#[test]
+fn a_pause_is_seen_against_the_rtc() {
+    use wsos_clock::{PAUSE_US, RTC_ROUGH_US, RtcAhead, rtc_middle};
+    assert_eq!(rtc_middle(10), 10 * US + US / 2);
+    for exact in [false, true] {
+        let usual = RtcAhead { us: 300_000, exact };
+        let slack = PAUSE_US + if exact { 0 } else { RTC_ROUGH_US };
+        for sign in [-1, 1] {
+            assert!(!usual.moved(300_000 + sign * slack, 0));
+            assert!(usual.moved(300_000 + sign * (slack + 1), 0));
+            assert!(!usual.moved(300_000 + sign * (slack + RTC_ROUGH_US), RTC_ROUGH_US));
+        }
+    }
+}
+
+/// Отметки аварийных загрузок: окно — час, а отметка из будущего не
+/// забывается и не живёт вечно.
+#[test]
+fn marks_from_the_future_count_as_now() {
+    use wsos_clock::recent;
+    assert_eq!(recent(&[100, 3_000, 5_000], 4_000, 3_600), [3_000, 4_000]);
+    assert_eq!(recent(&[400, 401], 4_000, 3_600), [401]);
+    assert_eq!(recent(&[], 4_000, 3_600), []);
+    assert_eq!(recent(&[u64::MAX], 5, 3_600), [5]);
+}
+
+/// Сторож: остановка машины — не зависание, но зависание находится и на ядре,
+/// чей таймер приходит редко.
+#[test]
+fn watchdog_tells_a_pause_from_a_hang() {
+    use wsos_clock::stall::{Beat, beat};
+    const L: u64 = 45_000_000;
+    let s = 1_000_000;
+    assert_eq!(beat(100 * s, 60 * s, 99 * s, false, L), Beat::Alive);
+    assert_eq!(beat(105 * s, 60 * s, 104 * s, false, L), Beat::Stuck(L));
+    // Минуту стояла вся машина: молчал и таймер.
+    assert_eq!(beat(160 * s, 99 * s, 100 * s, false, L), Beat::Resumed);
+    // Первая проверка на этом ядре: сравнить не с чем.
+    assert_eq!(beat(160 * s, 99 * s, 0, false, L), Beat::Stuck(61 * s));
+    // Зависание, а таймер — раз в 30 с: простили один раз, затем поймали.
+    let (mut mark, mut tick, mut forgiven, mut found) = (100 * s, 100 * s, false, None);
+    for now in (130 * s..400 * s).step_by(30 * s as usize) {
+        match beat(now, mark, tick, forgiven, L) {
+            Beat::Resumed => (mark, forgiven) = (now, true),
+            Beat::Stuck(_) => {
+                found = Some(now);
+                break;
+            }
+            _ => {}
+        }
+        tick = now;
+    }
+    assert!(found.is_some_and(|at| at <= 250 * s), "{found:?}");
+    // Счётчик тактов ушёл назад.
+    assert_eq!(beat(10 * s, 60 * s, 59 * s, false, L), Beat::Backwards);
+    assert_eq!(beat(10 * s, 11 * s, 9 * s, false, L), Beat::Alive);
+}
+
+#[test]
+fn a_pause_is_not_waiting_for_a_lock() {
+    use wsos_clock::stall::Patience;
+    let mut p = Patience::new(1_000, 100);
+    assert_eq!(p.waited(1_010), 10);
+    // Машина стояла: в счёт — только предел скачка.
+    assert_eq!(p.waited(9_000_000), 110);
+    assert_eq!(p.waited(9_000_005), 115);
+    // Назад — не ожидание, и дальше счёт идёт.
+    assert_eq!(p.waited(50), 115);
+    assert_eq!(p.waited(60), 125);
 }

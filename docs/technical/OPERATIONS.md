@@ -232,7 +232,8 @@ Confirm SSH access rules from a **new** session: that shows access is not lost.
 Without confirmation the previous rules return after 10 minutes or a reboot.
 
 A change that the data volume did not take is in effect, but only until the
-reboot. The answer says `not saved`, and `status` shows the problem `not-saved`.
+reboot. The answer says `not saved`, the command fails with the code `not-saved`
+(exit code 1), and `status` shows the problem `not-saved`.
 When the disk works again, repeat the command: it saves what is left, even if
 there is nothing else to change.
 
