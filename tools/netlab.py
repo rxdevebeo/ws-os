@@ -1948,12 +1948,17 @@ def tlsseats(lab):
     if case == "streams":
         return tls_streams(lab, check, failures, events)
     # Чужие адреса: сначала открываются, потом запросы по кругу.
-    held, due = {}, {}
+    held, due, left = {}, {}, []
+
+    def answer(c):
+        """Код последнего ответа."""
+        return bytes(c.read()[9:12]).decode("latin-1") or "нет"
 
     def attack():
         """Запросы, которым пора; закрытое соединение открывается заново."""
         for n in range(1, count + 1):
             if n in held and held[n].gone():
+                left.append(answer(held[n]))
                 held.pop(n).tcp.close()
             if n in held and time.monotonic() >= due[n]:
                 held[n].begin("/sse?gap=3&n=1000" if case == "events" else "/")
@@ -1995,7 +2000,9 @@ def tlsseats(lab):
         before = set(held)
         result = tls_newcomers(lab, check, failures, events, attack, lambda: None)
         kept = sum(n in held and not held[n].gone() for n in before)
-        check(kept == len(before), f"никто не вытеснен: {kept}", f"осталось {kept} из {len(before)}")
+        why = collections.Counter(left + [answer(c) for c in held.values() if c.gone()])
+        check(kept == len(before), f"никто не вытеснен: {kept}",
+              f"осталось {kept} из {len(before)}, последний ответ ушедшим: {dict(why)}")
         return result or len(failures)
     return tls_newcomers(lab, check, failures, events, attack,
                          lambda: take([m for m in range(1, count + 1) if m not in held]))

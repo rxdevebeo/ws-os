@@ -133,14 +133,15 @@ for path, headers, what in [
 c0 = calls()
 results = []
 def slowpass():
-    results.append(get("/work?ms=500"))
-get("/work?ms=500")  # первый раз объединяется с ведущим, дальше — мимо кэша
+    results.append(get("/work?ms=2000"))
+get("/work?ms=2000")  # первый раз объединяется с ведущим, дальше — мимо кэша
 start = time.monotonic()
 ts = [threading.Thread(target=slowpass) for _ in range(6)]
 [t.start() for t in ts]
 [t.join() for t in ts]
 took = time.monotonic() - start
-check(took < 0.95, f"6 одновременных запросов к некэшируемому адресу — параллельно, {took:.2f} с")
+# Ждали бы ведущего — вышло бы не меньше 4 с.
+check(took < 3.5, f"6 одновременных запросов к некэшируемому адресу — параллельно, {took:.2f} с")
 st, _, _ = get("/echo", method="POST", body=b"x")
 check(st == 200, "POST идёт мимо кэша")
 
