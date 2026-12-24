@@ -29,7 +29,8 @@
 //! `kpti`, `verw` через запятую — включить и там, где процессор не просит
 //! (тесты: эмулятор изображает неуязвимый процессор); `ibrs` — писать IBRS на
 //! входе, `ibrs-keep` — и не снимать на выходе, `no-ibrs` — не писать,
-//! `retpoline` — заглушки на любом процессоре.
+//! `no-stibp`, `no-ibpb` — без этой меры (замеры), `retpoline` — заглушки на
+//! любом процессоре.
 
 use super::trap::PerCpu;
 use crate::gdt::{self, CpuTables};
@@ -182,6 +183,14 @@ pub fn init() {
     if option("no-ibrs") && p.ibrs == Ibrs::OnEntry {
         p.ibrs = Ibrs::None;
         p.gaps.push("built with WSOS_SPECULATION=no-ibrs");
+    }
+    if option("no-stibp") {
+        p.stibp = false;
+        p.gaps.push("built with WSOS_SPECULATION=no-stibp");
+    }
+    if option("no-ibpb") {
+        p.ibpb = false;
+        p.gaps.push("built with WSOS_SPECULATION=no-ibpb");
     }
     if option("retpoline") {
         if !RETPOLINE {
