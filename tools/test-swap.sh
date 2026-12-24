@@ -83,7 +83,8 @@ Bun.serve({
   },
 });
 console.log("listening: " + VERSION);
-if (VERSION === "crash") setTimeout(() => process.exit(1), 3000);
+// Позже, чем успеет подняться второй экземпляр, но в пределах пробы (20 с).
+if (VERSION === "crash") setTimeout(() => process.exit(1), 10_000);
 EOF
     cat >"$d/migrate.js" <<EOF
 import { appendFileSync } from "fs";
@@ -353,18 +354,49 @@ out=$(deploy slow --live) || fail "выпуск в слот отменённой
 out=$(console release confirm </dev/null) || fail "release confirm после отменённой пробы: $out"
 echo "ok   выпуск в слот отменённой, но работающей пробы включается на ходу"
 
-# Подтверждение, пока идёт откат: действующим остаётся прежний выпуск.
-out=$(deploy v2 --live) || fail "v2 перед откатом: $out"
-reverts=$(grep -ac "WARNING: back to generation" "$log" || true)
-console release rollback </dev/null >"$work/rollback.out" 2>&1 &
-rollback_pid=$!
-for ((i = 0; i < 600; i++)); do
-    (($(grep -ac "WARNING: back to generation" "$log" || true) > reverts)) && break
-    sleep 0.1
+# Подтверждение, пока идёт откат: действующим остаётся прежний выпуск. Оба
+# сеанса SSH открыты заранее: вход на загруженной машине длиннее отката, а лог
+# отстаёт.
+session() { # ИМЯ: сеанс, команды — в $work/ИМЯ.in, ответы — в $work/ИМЯ.out
+    rm -f "$work/$1.in"
+    mkfifo "$work/$1.in"
+    console <"$work/$1.in" >"$work/$1.out" 2>&1 &
+}
+answered() { # ИМЯ ОБРАЗЕЦ
+    for ((i = 0; i < 600; i++)); do
+        grep -aEq "$2" "$work/$1.out" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+caught=
+for try in 1 2 3; do
+    out=$(deploy v2 --live) || fail "v2 перед откатом: $out"
+    session back
+    exec 7>"$work/back.in"
+    session confirm
+    exec 8>"$work/confirm.in"
+    for name in back confirm; do
+        answered $name "Type help for commands" || fail "сеанс $name не открылся: $(cat "$work/$name.out")"
+    done
+    echo "release rollback" >&7
+    sleep 0.5
+    echo "release confirm" >&8
+    answered confirm "not confirmed: the previous|no trial release is running" ||
+        fail "release confirm во время отката: $(tail -5 "$work/confirm.out")"
+    # Откат ответил: второе приглашение после первого.
+    for ((i = 0; i < 600; i++)); do
+        (($(grep -ao "wsos>" "$work/back.out" | wc -l) >= 2)) && break
+        sleep 0.2
+    done
+    echo exit >&7
+    echo exit >&8
+    exec 7>&- 8>&-
+    grep -aq "not confirmed: the previous release is being started again" "$work/confirm.out" && caught=1
+    [[ $(get /) == slow ]] || fail "после отката $try не slow: $(get / || true); $(tail -5 "$work/back.out")"
+    [[ -n $caught ]] && break
 done
-out=$(console release confirm </dev/null) || true
-grep -q "not confirmed: the previous release is being started again" <<<"$out" || fail "release confirm во время отката: $out"
-wait $rollback_pid || fail "release rollback: $(cat "$work/rollback.out")"
+[[ -n $caught ]] || fail "release confirm трижды опоздал к откату: $(tail -5 "$work/confirm.out")"
 [[ $(get /) == slow ]] || fail "после отката не slow: $(get / || true)"
 out=$(console release confirm </dev/null) && fail "откаченный выпуск подтверждён: $out"
 out=$(console reboot </dev/null) || true
