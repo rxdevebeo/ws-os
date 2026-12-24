@@ -12,7 +12,7 @@
 //! испортить. `/files` загружается без перезагрузки, поэтому карантин нужен и
 //! для неё одной.
 
-use crate::dev::{self, Dev};
+use crate::dev;
 use crate::devtest::{self, Machine};
 use crate::json::Value;
 use std::collections::BTreeMap;
@@ -21,7 +21,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wsos_manifest::Manifest;
-use wsos_manifest::server::{Certificate, Name};
 
 macro_rules! note {
     ($($arg:tt)*) => { eprintln!("wsos drill: {}", format!($($arg)*)) };
@@ -378,28 +377,6 @@ fn fits(m: &Manifest, data: Option<&Copy>, db: Option<&Copy>, files: Option<&Cop
     Ok(notes)
 }
 
-/// Куда спрашивать и адрес имени сайта. Сайт отвечает на своё имя, а не на
-/// 127.0.0.1.
-fn target(dev: &Dev, check: Option<&str>) -> Result<(String, Option<String>), String> {
-    let site = dev.manifest().servers.iter().find_map(|s| {
-        let name = s.names.iter().find_map(|n| match n {
-            Name::Exact(name) => Some(name),
-            Name::Wildcard(_) => None,
-        })?;
-        Some((name, s.certificate != Certificate::Off))
-    });
-    let (Some((name, tls)), false) = (site, check.is_some_and(|c| c.contains("://"))) else {
-        return Ok((devtest::check_url(dev, check)?, None));
-    };
-    let (scheme, guest) = if tls { ("https", dev.manifest().tls_port) } else { ("http", 80) };
-    let port = dev.host_port(guest).ok_or_else(|| format!("{name}: port {guest} is not forwarded"))?;
-    let path = check.unwrap_or("/").trim_start_matches('/');
-    Ok((
-        format!("{scheme}://{name}:{port}/{path}"),
-        Some(format!("{name}:{port}:127.0.0.1")),
-    ))
-}
-
 /// Размер дисков: новые данные рядом с прежними.
 fn disk_size(copies: &[&Copy]) -> u64 {
     let largest = copies.iter().map(|c| c.size).max().unwrap_or(0);
@@ -560,7 +537,7 @@ pub fn run(mut opts: Options) -> Result<(), String> {
     let dev = dev::prepare(opts.dev)?;
     let (disks, run, log) = (dev.data_disks(), dev.run.clone(), dev.log_path());
     let asked = opts.check.is_some() || opts.verify.is_some();
-    let result = target(&dev, opts.check.as_deref()).and_then(|(url, resolve)| {
+    let result = devtest::target(&dev, opts.check.as_deref()).and_then(|(url, resolve)| {
         let machine = Machine::for_drill(dev, url.clone(), resolve, opts.verify)?;
         let mut drill = Drill { machine, data, db, files };
         let result = drill.run();
@@ -746,21 +723,5 @@ mod tests {
         assert_eq!(disk_size(&[&c]), dev::DISK);
         c.size = 5 * GIB + 1;
         assert_eq!(disk_size(&[&c]), 12 * GIB);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sites_are_asked_by_name() {
-        let d = std::env::temp_dir().join(format!("wsos-cli-drill-site-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let site = "[server.site]\nserver_name = [\"example.com\"]\nssl_certificate = \"off\"\nroot = \"/app/public\"\n";
-        let dev = dev::test_dev(&d.join("site"), site);
-        let (url, resolve) = target(&dev, Some("/health")).unwrap();
-        assert_eq!(url, "http://example.com:8080/health");
-        assert_eq!(resolve.as_deref(), Some("example.com:8080:127.0.0.1"));
-        assert_eq!(target(&dev, Some("http://x/y")).unwrap(), ("http://x/y".into(), None));
-        let app = dev::test_dev(&d.join("app"), APP);
-        assert_eq!(target(&app, None).unwrap(), ("http://127.0.0.1:11000/".into(), None));
-        fs::remove_dir_all(&d).unwrap();
     }
 }

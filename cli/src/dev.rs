@@ -1029,14 +1029,14 @@ impl Dev {
 
     /// Приложение ответило успехом (`wsos try`).
     fn wait_answer(&mut self, qemu: &mut Child) -> Result<String, String> {
-        let url = crate::devtest::check_url(self, None)?;
+        let (url, resolve) = crate::devtest::target(self, None)?;
         let started = Instant::now();
         let mut code = 0;
         while started.elapsed() < self.console_timeout {
             if qemu.try_wait().map_err(|e| e.to_string())?.is_some() {
                 return Err(format!("the machine stopped: log {}", self.log_path().display()));
             }
-            code = crate::devtest::http_status(&url);
+            code = crate::devtest::status_at(&url, resolve.as_deref());
             if (200..400).contains(&code) {
                 return Ok(url);
             }
@@ -1064,8 +1064,10 @@ impl Dev {
             self.keys.console_key().display(),
             self.run.join("known_hosts").display()
         );
-        match crate::devtest::check_url(self, None) {
-            Ok(url) => note!("open {url}"),
+        match crate::devtest::target(self, None) {
+            Ok((url, None)) => note!("open {url}"),
+            // Имя сайта ведёт на рабочий сервер, а не сюда.
+            Ok((url, Some(resolve))) => note!("ask the site by its name: curl -k --resolve {resolve} {url}"),
             Err(_) => note!("no program or site answers from outside"),
         }
         if self.opts.watch {

@@ -25,6 +25,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use wsos_manifest::server::{Certificate, Name};
 
 macro_rules! note {
     ($($arg:tt)*) => { eprintln!("wsos dev test: {}", format!($($arg)*)) };
@@ -187,14 +188,14 @@ pub fn run(opts: Options) -> Result<u8, String> {
     }
     let started = Instant::now();
     let dev = dev::prepare(opts.dev)?;
-    let url = check_url(&dev, opts.check.as_deref())?;
+    let (url, resolve) = target(&dev, opts.check.as_deref())?;
     let mut m = Machine {
         qmp: dev.opts.qmp.expect("qmp"),
         boot_deadline: app_timeout()?,
         dev,
         qemu: None,
         url,
-        resolve: None,
+        resolve,
         success: false,
         verify: opts.verify,
     };
@@ -268,9 +269,31 @@ fn print_outcome(o: &Outcome) {
     }
 }
 
-/// URL проверки: полный — как есть; путь — на порту TLS, иначе на первом порту
+/// Куда спрашивать и адрес имени сайта ([`status_at`]). Сайт отвечает на своё
+/// имя, а терминатор TLS чужое, 127.0.0.1, отвергает.
+pub fn target(dev: &Dev, check: Option<&str>) -> Result<(String, Option<String>), String> {
+    let site = dev.manifest().servers.iter().find_map(|s| {
+        let name = s.names.iter().find_map(|n| match n {
+            Name::Exact(name) => Some(name),
+            Name::Wildcard(_) => None,
+        })?;
+        Some((name, s.certificate != Certificate::Off))
+    });
+    let (Some((name, tls)), false) = (site, check.is_some_and(|c| c.contains("://"))) else {
+        return Ok((check_url(dev, check)?, None));
+    };
+    let (scheme, guest) = if tls { ("https", dev.manifest().tls_port) } else { ("http", 80) };
+    let port = dev.host_port(guest).ok_or_else(|| format!("{name}: port {guest} is not forwarded"))?;
+    let path = check.unwrap_or("/").trim_start_matches('/');
+    Ok((
+        format!("{scheme}://{name}:{port}/{path}"),
+        Some(format!("{name}:{port}:127.0.0.1")),
+    ))
+}
+
+/// URL проверки без имени сайта: полный — как есть; путь — на порту TLS, иначе на первом порту
 /// приложения или сайта.
-pub fn check_url(dev: &Dev, check: Option<&str>) -> Result<String, String> {
+fn check_url(dev: &Dev, check: Option<&str>) -> Result<String, String> {
     if let Some(c) = check.filter(|c| c.contains("://")) {
         return Ok(c.to_string());
     }
@@ -291,13 +314,9 @@ pub fn check_url(dev: &Dev, check: Option<&str>) -> Result<String, String> {
         .ok_or_else(|| "the manifest has no app port: pass --check URL".into())
 }
 
-/// Код ответа HTTP, 0 — нет ответа.
-pub fn http_status(url: &str) -> u16 {
-    status_at(url, None)
-}
-
-/// То же; `resolve` — адрес имени из `url`, как у `curl --resolve`.
-fn status_at(url: &str, resolve: Option<&str>) -> u16 {
+/// Код ответа HTTP, 0 — нет ответа; `resolve` — адрес имени из `url`, как у
+/// `curl --resolve`.
+pub fn status_at(url: &str, resolve: Option<&str>) -> u16 {
     Command::new("curl")
         .args(resolve.iter().flat_map(|r| ["--resolve", *r]))
         .args([
@@ -1120,6 +1139,40 @@ profile = \"bun\"
             check_url(&no_app, Some("http://example/")).unwrap(),
             "http://example/"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sites_are_asked_by_name() {
+        let s = Scratch::new("site");
+        let site = "[server.site]\nserver_name = [\"example.com\"]\nssl_certificate = \"off\"\nroot = \"/app/public\"\n";
+        let dev = crate::dev::test_dev(&s.0.join("site"), site);
+        let (url, resolve) = target(&dev, Some("/health")).unwrap();
+        assert_eq!(url, "http://example.com:8080/health");
+        assert_eq!(resolve.as_deref(), Some("example.com:8080:127.0.0.1"));
+        assert_eq!(target(&dev, Some("http://x/y")).unwrap(), ("http://x/y".into(), None));
+        // Терминатор TLS с сертификатом сайта другого имени не принимает.
+        let secure = "\
+[program.app]
+command = [\"/bin/app\"]
+profile = \"bun\"
+port = 3000
+
+[program.tls]
+command = [\"/bin/wsos-tls\"]
+profile = \"tls\"
+tls = true
+
+[server.site]
+server_name = [\"example.com\"]
+proxy_pass = \"app\"
+";
+        let dev = crate::dev::test_dev(&s.0.join("secure"), secure);
+        let (url, resolve) = target(&dev, None).unwrap();
+        assert_eq!(url, "https://example.com:8443/");
+        assert_eq!(resolve.as_deref(), Some("example.com:8443:127.0.0.1"));
+        let app = crate::dev::test_dev(&s.0.join("app"), APP_MANIFEST);
+        assert_eq!(target(&app, None).unwrap(), ("http://127.0.0.1:11000/".into(), None));
     }
 
     #[cfg(unix)]

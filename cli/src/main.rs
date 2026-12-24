@@ -147,7 +147,8 @@ Development:
       The machine is the one wsos dev runs, with its own empty volume
       (.wsos/test). After every fault: the app answers (--check, default /
       on the first port) without 5xx, the volume is mounted, the cause is in
-      the log and metrics, --verify (WSOS_URL, WSOS_SSH_PORT) succeeds; at
+      the log and metrics, --verify (WSOS_URL, WSOS_RESOLVE for curl --resolve,
+      WSOS_SSH_PORT) succeeds; at
       the end, the dev report summary. Exit code 1: a failure or profile/
       outbound denials
   wsos drill [COPY.tar|DIR] [--db COPY.tar|DIR] [--files COPY.tar]
