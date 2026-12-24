@@ -1663,6 +1663,11 @@ impl<'d, F: FileData> Tree<'d, F> {
         // лежат в `/tmp` и в том же пределе.
         let user_path = path;
         let raw = self.bound(&user_path).into_owned();
+        // Том хранит этот путь, а он длиннее того, что видит программа: на
+        // каталог её области. Слишком длинный останавливал фиксацию у всех.
+        if raw.len() > PATH_MAX {
+            return Err(-ENAMETOOLONG);
+        }
         let in_tmp = raw.starts_with("/tmp/");
         let (dir, name) = self.place(&raw).ok_or(-ENOENT)?;
         if self.at(dir, &name).is_some() {
@@ -1761,13 +1766,15 @@ impl<'d, F: FileData> Tree<'d, F> {
         // Перенесённые пути — не длиннее PATH_MAX: до изменения дерева. Иначе
         // путь длиннее предела, которого не создать иначе, навсегда ломал
         // фиксацию тома (аудит 2026-12-16, H8).
-        if to.len() > PATH_MAX {
+        // Длиннее из двух: глазами программы и в дереве, как его видит том.
+        let to_len = to.len().max(rt.len());
+        if to_len > PATH_MAX {
             return Err(-ENAMETOOLONG);
         }
         if is_dir && !(self.heap)(to.len() as u64 + 256) {
             return Err(-ENOMEM);
         }
-        let (moves, deep) = self.recount(&node, (&rf, &rt), to.len())?;
+        let (moves, deep) = self.recount(&node, (&rf, &rt), to_len)?;
         let place = |t: &Self, raw: &str| {
             let (dir, name) = t.place(raw)?;
             Some((dir, name.into_owned()))
@@ -1812,7 +1819,8 @@ impl<'d, F: FileData> Tree<'d, F> {
 
     /// Проверка переноса узла `node` по путям в дереве: на сколько изменится
     /// счёт каждой области и, если имена пришлось обойти, точная
-    /// [`Dir::deep`]. `to_len` — длина нового пути глазами программы.
+    /// [`Dir::deep`]. `to_len` — длина нового пути: глазами программы или
+    /// в дереве, какая больше.
     fn recount(
         &self,
         node: &Node<'d, F>,

@@ -324,6 +324,38 @@ fn rename_keeps_paths_within_path_max() {
     );
 }
 
+/// Том хранит путь области, а он длиннее видимого программе: предел — у обоих.
+#[test]
+fn paths_in_an_area_fit_the_volume() {
+    use wsos_tmpfs::{ENAMETOOLONG, Kind, PATH_MAX, Tree};
+    let (mut t, _) = Tree::<wsos_tmpfs::check::TestFile>::from_layers(&[], 256, |_| true);
+    let real = "/data/.apps/some-program";
+    for d in ["/data", "/data/.apps", real] {
+        let _ = t.insert(d.into(), Kind::Dir, 0o40755);
+    }
+    t.view_bound(0, Some(std::sync::Arc::new(wsos_tmpfs::View {
+        mounts: vec![("/data".into(), real.into())],
+        ..Default::default()
+    })));
+    let mut dir = String::from("/data");
+    while dir.len() + 201 < PATH_MAX - 100 {
+        dir = format!("{dir}/{}", "x".repeat(200));
+        t.insert(dir.clone(), Kind::Dir, 0o40755).unwrap();
+    }
+    let shift = real.len() - "/data".len();
+    let name = |len: usize| format!("{dir}/{}", "y".repeat(len - dir.len() - 1));
+    let (longest, over) = (name(PATH_MAX - shift), name(PATH_MAX - shift + 1));
+    assert_eq!(t.insert(over.clone(), Kind::Dir, 0o40755).err(), Some(-ENAMETOOLONG));
+    t.insert("/data/short".into(), Kind::Dir, 0o40755).unwrap();
+    assert_eq!(t.rename("/data/short", &over, false), Err(-ENAMETOOLONG));
+    t.rename("/data/short", &longest, false).unwrap();
+    // Каталог с содержимым: длинными стали бы имена внутри.
+    t.insert("/data/box".into(), Kind::Dir, 0o40755).unwrap();
+    t.insert("/data/box/in".into(), Kind::Dir, 0o40755).unwrap();
+    let to = name(PATH_MAX - shift - 2);
+    assert_eq!(t.rename("/data/box", &to, false), Err(-ENAMETOOLONG));
+}
+
 /// Аудит 2026-12-16, H10: `/tmp` не забирает все узлы — `/data` остаётся место.
 #[test]
 fn tmp_takes_at_most_half_the_nodes() {
