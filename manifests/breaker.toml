@@ -1,0 +1,9 @@
+# Автомат отключения и перезапуск программы (tools/test-breaker.sh). Хост QEMU —
+# балансировщик: ошибки должны прийти не от одного клиента.
+
+trusted_proxies = ["10.0.2.2/32"]
+
+[program.app]
+command = ["/bin/bun", "/app/slow-start.js"]
+profile = "bun"
+port = 3000

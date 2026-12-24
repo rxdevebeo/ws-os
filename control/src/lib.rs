@@ -682,6 +682,12 @@ impl<A: Copy + Eq> Controller<A> {
         Some((least, line[i].ticket, upload, i))
     }
 
+    /// Экземпляр апстрима поднялся заново и готов: открытый автомат
+    /// закрывается, не дожидаясь паузы. Поздние ответы прежнего его не меняют.
+    pub fn recovered(&mut self) -> bool {
+        self.breaker.recovered()
+    }
+
     /// Запрос завершён (или снят из очереди). Кого разбудить — в
     /// [`Controller::take_woken`].
     pub fn finish(&mut self, ticket: Ticket, now: u64, outcome: Outcome) {
