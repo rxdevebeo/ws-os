@@ -364,6 +364,11 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         Some(slot)
     }
 
+    /// Есть ли ядро, которому можно отдать поток.
+    pub fn has_core(&self) -> bool {
+        self.cores.iter().any(|c| c.usable)
+    }
+
     /// Номер программы потока.
     pub fn program(&self, slot: usize) -> u8 {
         self.slots[slot].program

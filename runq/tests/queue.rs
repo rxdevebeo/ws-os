@@ -277,3 +277,15 @@ fn a_streak_ends_while_others_wait() {
     streak.idle(now + 10_000);
     assert!(streak.prefer(now + 10_000).is_some());
 }
+
+#[test]
+fn a_queue_without_cores_says_so() {
+    let mut q = queue::<1>();
+    assert!(q.has_core());
+    q.set_usable(0, false);
+    assert!(!q.has_core());
+    // Места есть, отдать поток некому: отказ не повод отбирать чужое место.
+    assert!(q.post(1, 1, None).is_none());
+    q.set_usable(0, true);
+    assert!(q.has_core() && q.post(1, 1, None).is_some());
+}

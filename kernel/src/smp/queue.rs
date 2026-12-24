@@ -549,6 +549,11 @@ pub(super) fn post(
     let (slot, cpu) = with(|q| {
         q.set_asleep(asleep);
         let Some((slot, cpu)) = q.post(pml4, program, hint) else {
+            // Единственное ядро снимает профиль: места ни при чём, а их
+            // перебор на каждом заходе попал бы в этот же профиль.
+            if !q.has_core() {
+                return None;
+            }
             // Доля программы кончилась: место отдаёт её поток, который ждёт
             // дольше всех, а этот заход — на CPU 0.
             let since = |s: usize| PLACES[s].queued_at.load(Ordering::Relaxed);
