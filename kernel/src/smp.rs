@@ -47,6 +47,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use wsos_clock::stall::Patience;
 use x86_64::registers::control::{Cr0, Cr3, Cr3Flags, Cr4};
 use x86_64::registers::model_specific::{FsBase, Msr};
 
@@ -1261,13 +1262,15 @@ fn kick_wait(cpu: &Cpu) {
 fn kick_until(cpu: &Cpu, left: impl Fn() -> bool) {
     cpu.kick.store(true, Ordering::SeqCst);
     apic::send_ipi(cpu.apic_id.load(Ordering::Relaxed), apic::KICK_VECTOR);
-    let t0 = time::uptime_us();
+    // Машину могли остановить посреди ожидания (снимок, миграция): ядро за это
+    // время из программы выйти не могло, и скачок часов в срок не идёт.
+    let mut patience = Patience::new(time::uptime_us(), crate::sync::PAUSE_MS * 1000);
     let mut warned = false;
     while !left() {
         for _ in 0..16 {
             core::hint::spin_loop();
         }
-        let waited = time::uptime_us() - t0;
+        let waited = patience.waited(time::uptime_us());
         if waited > EVICT_WARN_US && !warned {
             warned = true;
             let (rip, rflags) = if queue::ENABLED {

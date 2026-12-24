@@ -40,7 +40,7 @@ pub const DEADLOCK_MS: u64 = 2_000;
 pub const DEADLOCK_REMOTE_MS: u64 = 10_000;
 /// Скачок TSC между соседними проверками лока: столько это ядро не
 /// исполнялось само, и держатель тоже мог стоять. В срок идёт только это, мс.
-const PAUSE_MS: u64 = 500;
+pub const PAUSE_MS: u64 = 500;
 /// До калибровки TSC — порог в итерациях.
 const SPIN_LIMIT: u64 = 100_000_000;
 
@@ -745,11 +745,14 @@ impl<T> SharedMutex<T> {
     #[cold]
     fn wait_readers(&self) {
         let t0 = crate::time::rdtsc();
+        // Остановка машины — не ожидание: как в `IrqMutex::wait`.
+        let mut patience =
+            Patience::new(t0, crate::time::tsc_hz().saturating_mul(PAUSE_MS) / 1000);
         let limit = crate::time::tsc_hz().saturating_mul(DEADLOCK_REMOTE_MS) / 1000;
         let mut spins = 0u64;
         while self.readers.load(Ordering::Acquire) != 0 {
             spins += 1;
-            let waited = crate::time::rdtsc().wrapping_sub(t0);
+            let waited = patience.waited(crate::time::rdtsc());
             assert!(
                 if limit == 0 { spins < SPIN_LIMIT } else { waited <= limit },
                 "lock {}: readers do not leave",
