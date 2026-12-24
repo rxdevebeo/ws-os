@@ -3269,6 +3269,11 @@ impl<'a> Socket<'a> {
             self.remote_win_edge
                 .map_or(edge, |offered| offered.max(edge))
                 .min(window_start + self.rx_buffer.window())
+                // WSOS: a FIN takes a number of its own past the edge it was
+                // offered: with the data before it at the edge, the edge is
+                // one less than the next number. That is an empty window, not
+                // a negative one: the slices below would panic.
+                .max(window_start)
         } else {
             window_start
         };
@@ -13685,6 +13690,54 @@ mod test {
         let all = TcpRepr { payload: &data, ..first };
         send(&mut s, Instant::from_millis(0), &all);
         assert_eq!(s.rx_buffer.len(), 64);
+    }
+
+    /// A FIN right after data that filled the window moves the next number one
+    /// past the edge. A segment across that edge is outside the empty window.
+    #[test]
+    fn test_segment_over_the_edge_after_fin() {
+        for state in [
+            State::SynReceived,
+            State::Established,
+            State::FinWait1,
+            State::FinWait2,
+        ] {
+            let mut s = match state {
+                State::SynReceived => socket_syn_received(),
+                State::Established => socket_established(),
+                State::FinWait1 => socket_fin_wait_1(),
+                _ => socket_fin_wait_2(),
+            };
+            // Our SYN|ACK with the window is out.
+            s.remote_last_ack = Some(REMOTE_SEQ + 1);
+            s.remote_last_win = s.scaled_window();
+            let ours = match state {
+                State::FinWait2 => LOCAL_SEQ + 1 + 1,
+                _ => LOCAL_SEQ + 1,
+            };
+            let data = [b'x'; 80];
+            let fin = TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(ours),
+                payload: &data[..64],
+                ..SEND_TEMPL
+            };
+            send(&mut s, Instant::from_millis(0), &fin);
+            assert!(s.rx_fin_received, "{state:?}");
+            for (start, len) in [(0, 80), (10, 70), (63, 2), (63, 3), (64, 1), (64, 2), (65, 1)] {
+                for control in [TcpControl::None, TcpControl::Psh, TcpControl::Fin] {
+                    let across = TcpRepr {
+                        control,
+                        seq_number: REMOTE_SEQ + 1 + start,
+                        payload: &data[..len],
+                        ..fin
+                    };
+                    send(&mut s, Instant::from_millis(0), &across);
+                    assert_eq!(s.rx_buffer.len(), 64, "{state:?} {start} {len}");
+                }
+            }
+        }
     }
 
     /// The peer closed the window over data in flight: after the timeout the
