@@ -47,6 +47,36 @@ pub enum RxChecksum {
     Partial { start: usize, offset: usize },
 }
 
+/// Кадры у карты, а завершений нет столько времени — отправка зависла.
+#[cfg(any(feature = "drv-virtio-net", feature = "drv-e1000"))]
+const TX_TIMEOUT_US: u64 = 5_000_000;
+
+/// Сторож отправки: карта, которая перестала отдавать отправленные кадры,
+/// иначе молчала бы до перезагрузки. Остановка машины (пауза, миграция) в
+/// счёт не идёт.
+#[cfg(any(feature = "drv-virtio-net", feature = "drv-e1000"))]
+pub struct TxWatch {
+    waiting: wsos_clock::stall::Patience,
+}
+
+#[cfg(any(feature = "drv-virtio-net", feature = "drv-e1000"))]
+impl TxWatch {
+    /// Счёт с этого момента: завершение пришло или у карты нет кадров.
+    pub fn new() -> Self {
+        Self {
+            waiting: wsos_clock::stall::Patience::new(
+                crate::time::uptime_us(),
+                TX_TIMEOUT_US / 5,
+            ),
+        }
+    }
+
+    /// Пора ли сбрасывать карту. Вызывать каждый опрос, пока у неё есть кадры.
+    pub fn expired(&mut self) -> bool {
+        self.waiting.waited(crate::time::uptime_us()) >= TX_TIMEOUT_US
+    }
+}
+
 /// Карта, поддерживаемая ядром. Одна на сеть, в `State` адаптера, поэтому
 /// разница размеров вариантов не важна.
 #[allow(clippy::large_enum_variant)]

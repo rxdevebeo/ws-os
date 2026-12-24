@@ -5,6 +5,9 @@
 # адрес по DHCP и отвечает по HTTP; 300 запросов подряд проходят кольца
 # приёма и отправки (512 дескрипторов) по нескольку раз, а все ответы
 # одинаковые. У e1000e и igb кадр ещё и будит спящее CPU 0.
+# Дальше ядро со сборкой WSOS_INTEL_FAULT_TEST=1 каждые 15 с выключает карте
+# отправку: через 5 с без отправленных кадров её сбрасывает драйвер, и
+# ответы идут снова.
 #   MODELS  модели через пробел, по умолчанию «e1000 e1000e igb»
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,5 +33,23 @@ for nic in ${MODELS:-e1000 e1000e igb}; do
     [[ $nic == e1000 ]] || check_wakes MSI
     curl --silent --fail --max-time 10 "$url/healthz" >/dev/null || fail "/healthz"
     echo "ok   $nic (${model_name[$nic]}): DHCP, 300 одинаковых ответов"
+    kill "$qemu" 2>/dev/null; wait "$qemu" 2>/dev/null || true
+done
+
+img=out/test-e1000-stop.img
+WSOS_INTEL_FAULT_TEST=1 WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 OUT=$img tools/build.sh >/dev/null
+for nic in ${MODELS:-e1000 e1000e igb}; do
+    NIC=$nic start_server "e1000-stop-$nic" "$img"
+    first=$(curl --silent --fail --max-time 30 "$url/" | sha256sum) || fail "GET / не ответил"
+    until=$((SECONDS + 90))
+    while (($(grep -ac "Intel NIC: up again after" "$log") < 2)); do
+        ((SECONDS < until)) || fail "$nic: карта не восстановилась: $(grep -a 'net:' "$log" | tail -5)"
+        curl --silent --max-time 3 --output /dev/null "$url/" || true
+    done
+    log_has "Intel NIC: no frame sent for 5 s, resetting the card" || fail "$nic: нет причины сброса"
+    got=$(curl --silent --fail --retry 5 --retry-all-errors --max-time 20 "$url/" | sha256sum) || fail "$nic: не отвечает после сброса"
+    [[ $got == "$first" ]] || fail "$nic: другой ответ после сброса"
+    log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
+    echo "ok   $nic: зависшая отправка — сброс карты, дальше работает"
     kill "$qemu" 2>/dev/null; wait "$qemu" 2>/dev/null || true
 done

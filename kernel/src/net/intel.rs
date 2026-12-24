@@ -17,8 +17,9 @@
 //! Контроллеры I217/I218/I219 (e1000e на PCH) требуют своей инициализации
 //! PHY и сюда не входят.
 
-use super::nic::TxOffload;
-use crate::memory;
+use super::nic::{TxOffload, TxWatch};
+use crate::{memory, time};
+use alloc::collections::VecDeque;
 use virtio_drivers::transport::pci::bus::{Command, DeviceFunction, PciRoot};
 
 use super::intel_ids::{Family, family};
@@ -150,6 +151,8 @@ pub struct IntelNic {
     tx_regs: &'static QueueRegs,
     /// Слот кольца → индекс буфера адаптера.
     rx_index: [usize; RING],
+    /// Физический адрес того же буфера: карта затирает его в дескрипторе.
+    rx_phys: [u64; RING],
     tx_index: [usize; RING],
     /// Следующий слот для выкладки и для забора.
     rx_tail: usize,
@@ -162,7 +165,46 @@ pub struct IntelNic {
     wakes: bool,
     /// Слот, снятый `rx_next`, ждёт `rx_finish`.
     rx_taken: Option<usize>,
+    /// Карта отдавала кадры с прошлого опроса.
+    tx_moved: bool,
+    tx_watch: TxWatch,
+    /// Буферы отправки, забранные у сброшенной карты.
+    tx_orphans: VecDeque<usize>,
+    down: Option<Down>,
+    next_test_stop_us: u64,
 }
+
+/// Карта в сбросе: он идёт по шагу за опрос, ждать на месте — держать CPU 0
+/// десятки миллисекунд.
+struct Down {
+    since_us: u64,
+    step: Step,
+    /// Не раньше этого момента.
+    next_us: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Reset,
+    /// Сброс снимется сам; дольше срока — карта не отвечает.
+    Wait { deadline: u64 },
+    /// Карта перечитала EEPROM.
+    Start,
+}
+
+/// Сколько карта доделывает обмен с памятью до сброса, выполняет сброс и
+/// перечитывает EEPROM (до 10 мс у 8254x).
+const QUIET_US: u64 = 10_000;
+const RESET_HOLD_US: u64 = 1_000;
+const RESET_TIMEOUT_US: u64 = 100_000;
+const EEPROM_US: u64 = 10_000;
+/// Пауза перед новой попыткой, если карта не вышла из сброса.
+const RETRY_US: u64 = 5_000_000;
+
+/// Сборка с `WSOS_INTEL_FAULT_TEST=1` (`tools/test-e1000.sh`): через столько
+/// микросекунд после старта и дальше карта перестаёт отправлять.
+const STOP_TEST_US: u64 = 15_000_000;
+const STOP_TEST: bool = option_env!("WSOS_INTEL_FAULT_TEST").is_some();
 
 impl IntelNic {
     pub fn open(df: DeviceFunction, device: u16) -> Result<IntelNic, &'static str> {
@@ -202,6 +244,7 @@ impl IntelNic {
             rx_regs,
             tx_regs,
             rx_index: [0; RING],
+            rx_phys: [0; RING],
             tx_index: [0; RING],
             rx_tail: 0,
             rx_next: 0,
@@ -210,6 +253,11 @@ impl IntelNic {
             tx_pending: false,
             wakes: false,
             rx_taken: None,
+            tx_moved: false,
+            tx_watch: TxWatch::new(),
+            tx_orphans: VecDeque::with_capacity(RING),
+            down: None,
+            next_test_stop_us: time::uptime_us() + STOP_TEST_US,
         };
         nic.reset()?;
         nic.mac = nic
@@ -259,19 +307,20 @@ impl IntelNic {
         self.write(reg::IMS, causes);
     }
 
+    /// Карта в сбросе не разбудит: её поднимает опрос по времени.
     pub fn wakes(&self) -> bool {
-        self.wakes
+        self.wakes && self.down.is_none()
     }
 
     /// Прерывание о следующем принятом кадре, а с `tx` — и об отправленном.
     pub fn arm_wakeup(&mut self, tx: bool) {
-        if self.wakes {
+        if self.wakes() {
             self.arm(if tx { reg::INT_RX | reg::INT_TX } else { reg::INT_RX });
         }
     }
 
     pub fn disarm_wakeup(&mut self) {
-        if self.wakes {
+        if self.wakes() {
             self.write(reg::IMC, u32::MAX);
         }
     }
@@ -287,21 +336,31 @@ impl IntelNic {
     }
 
     fn reset(&mut self) -> Result<(), &'static str> {
-        self.write(reg::IMC, u32::MAX);
-        self.write(reg::RCTL, 0);
-        self.write(reg::TCTL, reg::TCTL_PSP);
-        crate::time::spin_us(10_000);
+        self.quiet();
+        crate::time::spin_us(QUIET_US);
         self.write(reg::CTRL, self.read(reg::CTRL) | reg::CTRL_RST);
-        crate::time::spin_us(1_000);
-        let deadline = crate::time::uptime_us() + 100_000;
+        crate::time::spin_us(RESET_HOLD_US);
+        let deadline = crate::time::uptime_us() + RESET_TIMEOUT_US;
         while self.read(reg::CTRL) & reg::CTRL_RST != 0 {
             if crate::time::uptime_us() > deadline {
                 return Err("Intel NIC: reset did not complete");
             }
             crate::time::spin_us(100);
         }
-        // После сброса карта перечитывает EEPROM (до 10 мс у 8254x).
-        crate::time::spin_us(10_000);
+        crate::time::spin_us(EEPROM_US);
+        self.after_reset();
+        Ok(())
+    }
+
+    /// Прерывания, приём и отправка выключены.
+    fn quiet(&self) {
+        self.write(reg::IMC, u32::MAX);
+        self.write(reg::RCTL, 0);
+        self.write(reg::TCTL, reg::TCTL_PSP);
+    }
+
+    /// Карта вышла из сброса: поднять канал.
+    fn after_reset(&self) {
         self.write(reg::IMC, u32::MAX);
         let _ = self.read(reg::ICR);
         let mut ctrl = self.read(reg::CTRL) | reg::CTRL_SLU;
@@ -314,7 +373,77 @@ impl IntelNic {
         if !self.phy_write(reg::PHY_BMCR, reg::BMCR_RESTART_AUTONEG) {
             log!("net", "WARNING: Intel NIC: PHY write through MDIC failed");
         }
-        Ok(())
+    }
+
+    /// Сбрасывает карту: дальше шаги делает [`Self::recover`].
+    fn fault(&mut self, what: &str) {
+        log!("net", "Intel NIC: {what}, resetting the card");
+        self.quiet();
+        let now = time::uptime_us();
+        self.down = Some(Down {
+            since_us: now,
+            step: Step::Reset,
+            next_us: now + QUIET_US,
+        });
+    }
+
+    /// Шаг сброса, если его время пришло.
+    fn recover(&mut self) {
+        let Some(down) = &self.down else { return };
+        let (now, since_us) = (time::uptime_us(), down.since_us);
+        if now < down.next_us {
+            return;
+        }
+        let (step, pause) = match down.step {
+            Step::Reset => {
+                self.write(reg::CTRL, self.read(reg::CTRL) | reg::CTRL_RST);
+                let deadline = now + RESET_TIMEOUT_US;
+                (Step::Wait { deadline }, RESET_HOLD_US)
+            }
+            Step::Wait { .. } if self.read(reg::CTRL) & reg::CTRL_RST == 0 => {
+                (Step::Start, EEPROM_US)
+            }
+            Step::Wait { deadline } if now < deadline => return,
+            Step::Wait { .. } => {
+                log!("net", "ERROR: Intel NIC: reset did not complete");
+                (Step::Reset, RETRY_US)
+            }
+            Step::Start => {
+                self.after_reset();
+                self.write_mac(self.mac);
+                self.reclaim();
+                self.down = None;
+                self.tx_watch = TxWatch::new();
+                log!("net", "Intel NIC: up again after {} ms", (now - since_us) / 1000);
+                return;
+            }
+        };
+        self.down = Some(Down {
+            since_us,
+            step,
+            next_us: now + pause,
+        });
+    }
+
+    /// Кольца заново: сброшенная карта памяти больше не трогает. Буферы
+    /// приёма — снова ей, буферы отправки — адаптеру.
+    fn reclaim(&mut self) {
+        while self.tx_clean != self.tx_tail {
+            self.tx_orphans.push_back(self.tx_index[self.tx_clean]);
+            self.tx_clean = (self.tx_clean + 1) % RING;
+        }
+        (self.tx_clean, self.tx_tail, self.tx_pending) = (0, 0, false);
+        let posted = (self.rx_tail + RING - self.rx_next) % RING;
+        self.rx_index.rotate_left(self.rx_next);
+        self.rx_phys.rotate_left(self.rx_next);
+        (self.rx_next, self.rx_tail) = (0, posted);
+        self.setup_rx();
+        self.setup_tx();
+        for slot in 0..posted {
+            self.describe_rx(slot);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        self.write(self.rx_regs.tail, self.rx_tail as u32);
     }
 
     /// Запись регистра PHY через MDIC.
@@ -346,18 +475,22 @@ impl IntelNic {
                 let w = self.eeprom(word)?;
                 mac[word * 2..word * 2 + 2].copy_from_slice(&w.to_le_bytes());
             }
-            // Адрес — в фильтр приёма 0.
-            self.write(
-                reg::RAL0,
-                u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]),
-            );
-            self.write(
-                reg::RAH0,
-                u32::from(u16::from_le_bytes([mac[4], mac[5]])) | reg::RAH_AV,
-            );
+            self.write_mac(mac);
             mac
         };
         (mac != [0; 6] && mac[0] & 1 == 0).then_some(mac)
+    }
+
+    /// Адрес — в фильтр приёма 0.
+    fn write_mac(&self, mac: [u8; 6]) {
+        self.write(
+            reg::RAL0,
+            u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]),
+        );
+        self.write(
+            reg::RAH0,
+            u32::from(u16::from_le_bytes([mac[4], mac[5]])) | reg::RAH_AV,
+        );
     }
 
     /// Слово EEPROM через EERD.
@@ -434,13 +567,14 @@ impl IntelNic {
         self.write(reg::TCTL, tctl);
     }
 
-    /// Сбросов у этой карты нет.
+    /// С каких пор карта не работает.
     pub fn down_since(&self) -> Option<u64> {
-        None
+        self.down.as_ref().map(|d| d.since_us)
     }
 
+    /// Есть ли линк. Карта в сбросе — не обрыв сети: она вернётся сама.
     pub fn link_up(&self) -> bool {
-        self.read(reg::STATUS) & reg::STATUS_LU != 0
+        self.down.is_some() || self.read(reg::STATUS) & reg::STATUS_LU != 0
     }
 
     fn wait_link(&self) {
@@ -491,18 +625,28 @@ impl IntelNic {
         assert!(buf.len() >= RX_BUF, "RX buffer is smaller than 2 KiB");
         let phys = memory::virt_to_phys(buf.as_ptr() as u64).expect("RX buffer is not mapped");
         let slot = self.rx_tail;
-        let d = Self::desc(self.rx_ring, slot);
-        // SAFETY: дескриптор в нашей странице кольца; карта его ещё не видит
-        // (хвост сдвигается ниже).
-        unsafe {
-            (d as *mut u64).write_volatile(phys);
-            (d.add(8) as *mut u64).write_volatile(0);
-        }
         self.rx_index[slot] = index;
+        self.rx_phys[slot] = phys;
         self.rx_tail = (slot + 1) % RING;
+        // Карте в сбросе буфер отдаст `reclaim`.
+        if self.down.is_some() {
+            return;
+        }
+        self.describe_rx(slot);
         // Дескриптор записан до сдвига хвоста.
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         self.write(self.rx_regs.tail, self.rx_tail as u32);
+    }
+
+    /// Дескриптор буфера, который уже записан за слотом `slot`.
+    fn describe_rx(&self, slot: usize) {
+        let d = Self::desc(self.rx_ring, slot);
+        // SAFETY: дескриптор в нашей странице кольца; карта его ещё не видит:
+        // хвост сдвигается после.
+        unsafe {
+            (d as *mut u64).write_volatile(self.rx_phys[slot]);
+            (d.add(8) as *mut u64).write_volatile(0);
+        }
     }
 
     /// Байт статуса приёма: у обычного дескриптора — байт 12, у расширенного
@@ -521,7 +665,7 @@ impl IntelNic {
     }
 
     pub fn rx_ready(&self) -> bool {
-        self.rx_next != self.rx_tail && self.rx_status() & RX_DD != 0
+        self.down.is_none() && self.rx_next != self.rx_tail && self.rx_status() & RX_DD != 0
     }
 
     pub fn rx_next(&mut self) -> Option<usize> {
@@ -573,7 +717,7 @@ impl IntelNic {
     }
 
     pub fn can_send(&self) -> bool {
-        self.tx_free() > 0
+        self.down.is_none() && self.tx_free() > 0
     }
 
     /// # Safety
@@ -626,13 +770,17 @@ impl IntelNic {
     }
 
     pub fn tx_done_ready(&mut self) -> bool {
-        self.tx_done()
+        !self.tx_orphans.is_empty() || self.down.is_none() && self.tx_done()
     }
 
     pub fn tx_next(&mut self) -> Option<usize> {
-        if !self.tx_done() {
+        if let Some(index) = self.tx_orphans.pop_front() {
+            return Some(index);
+        }
+        if self.down.is_some() || !self.tx_done() {
             return None;
         }
+        self.tx_moved = true;
         let slot = self.tx_clean;
         self.tx_clean = (slot + 1) % RING;
         Some(self.tx_index[slot])
@@ -644,12 +792,30 @@ impl IntelNic {
         true
     }
 
-    /// Звонок пачкой: новый хвост отправки.
+    /// Конец опроса: звонок пачкой — новый хвост отправки — и сторож
+    /// отправки.
     pub fn flush(&mut self) {
+        if self.down.is_some() {
+            self.recover();
+            return;
+        }
+        if STOP_TEST && time::uptime_us() >= self.next_test_stop_us {
+            self.next_test_stop_us = time::uptime_us() + STOP_TEST_US;
+            self.write(reg::TCTL, reg::TCTL_PSP);
+        }
         if self.tx_pending {
             self.tx_pending = false;
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
             self.write(self.tx_regs.tail, self.tx_tail as u32);
+        }
+        if self.tx_clean == self.tx_tail || core::mem::take(&mut self.tx_moved) {
+            self.tx_watch = TxWatch::new();
+        } else if self.tx_watch.expired() {
+            // Без канала кадры и должны ждать.
+            if self.link_up() && !self.tx_done() {
+                self.fault("no frame sent for 5 s");
+            }
+            self.tx_watch = TxWatch::new();
         }
     }
 }

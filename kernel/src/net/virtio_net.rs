@@ -2,7 +2,7 @@
 //! (`nic.rs`) и её инициализация. Без фичи модуля нет, а вариант
 //! `Nic::Virtio` и поиск устройства — под `cfg`.
 
-use super::nic::{Nic, RxChecksum, TxOffload};
+use super::nic::{Nic, RxChecksum, TxOffload, TxWatch};
 use super::{QUEUE_SIZE, device, notify, trace};
 use crate::virtio::KernelHal;
 use crate::virtio::pci::{self, VirtioPci};
@@ -197,6 +197,8 @@ enum TestFault {
     RxLong,
     RxShort,
     TxToken,
+    /// Завершения отправки перестают приходить.
+    TxSilence,
 }
 
 /// Остановленная карта: сброшена и ждёт повторной инициализации.
@@ -221,6 +223,11 @@ pub struct VirtioNic {
     rx_by_token: [Option<usize>; QUEUE_SIZE],
     /// Токен очереди отправки → индекс буфера и длина переданных данных.
     tx_by_token: [Option<(usize, usize)>; QUEUE_SIZE],
+    /// Сколько их у карты.
+    tx_busy: usize,
+    /// Карта отдавала кадры с прошлого опроса.
+    tx_moved: bool,
+    tx_watch: TxWatch,
     /// Токен, снятый `rx_next`/`tx_next`, ждёт `*_finish`.
     rx_taken: Option<u16>,
     tx_taken: Option<(u16, usize)>,
@@ -250,6 +257,9 @@ impl VirtioNic {
             headroom,
             rx_by_token: [None; QUEUE_SIZE],
             tx_by_token: [None; QUEUE_SIZE],
+            tx_busy: 0,
+            tx_moved: false,
+            tx_watch: TxWatch::new(),
             rx_taken: None,
             tx_taken: None,
             rx_bufs: [None; QUEUE_SIZE],
@@ -298,6 +308,7 @@ impl VirtioNic {
                     self.tx_orphans.push_back(index);
                 }
             }
+            self.tx_busy = 0;
             self.rx_by_token = [None; QUEUE_SIZE];
             // SAFETY: сброс подтверждён.
             match unsafe { self.raw.reinit() } {
@@ -359,7 +370,8 @@ impl VirtioNic {
             TestFault::RxToken => TestFault::RxLong,
             TestFault::RxLong => TestFault::RxShort,
             TestFault::RxShort => TestFault::TxToken,
-            TestFault::TxToken => TestFault::RxToken,
+            TestFault::TxToken => TestFault::TxSilence,
+            TestFault::TxSilence => TestFault::RxToken,
         };
         true
     }
@@ -537,6 +549,7 @@ impl VirtioNic {
         match unsafe { self.raw.transmit_begin(buf) } {
             Ok(token) => {
                 self.tx_by_token[usize::from(token)] = Some((index, buf.len()));
+                self.tx_busy += 1;
                 true
             }
             Err(_) => false,
@@ -564,7 +577,8 @@ impl VirtioNic {
     }
 
     pub fn tx_done_ready(&mut self) -> bool {
-        !self.tx_orphans.is_empty() || self.down.is_none() && self.raw.poll_transmit().is_some()
+        !self.tx_orphans.is_empty()
+            || self.down.is_none() && !self.silent() && self.raw.poll_transmit().is_some()
     }
 
     pub fn tx_next(&mut self) -> Option<usize> {
@@ -572,6 +586,9 @@ impl VirtioNic {
             return Some(index);
         }
         if self.down.is_some() {
+            return None;
+        }
+        if self.silent() {
             return None;
         }
         let mut token = self.raw.poll_transmit()?;
@@ -583,6 +600,8 @@ impl VirtioNic {
             self.fault("completion of an unknown transmit buffer");
             return None;
         };
+        self.tx_busy -= 1;
+        self.tx_moved = true;
         self.tx_taken = Some((token, len));
         Some(index)
     }
@@ -597,6 +616,7 @@ impl VirtioNic {
             // Буфер ещё может читать устройство: его вернёт `tx_orphans`
             // после подтверждённого сброса.
             self.tx_by_token[usize::from(token)] = Some((index, len));
+            self.tx_busy += 1;
             self.fault("transmit completion changed while it was read");
             return false;
         }
@@ -608,6 +628,28 @@ impl VirtioNic {
         self.down.as_ref().map(|d| d.since_us)
     }
 
-    /// virtio-net звонит на каждый кадр сам (`notify` в `tx_post`).
-    pub fn flush(&mut self) {}
+    /// virtio-net звонит на каждый кадр сам (`notify` в `tx_post`): конец
+    /// опроса — только проверка, что отправка не зависла.
+    pub fn flush(&mut self) {
+        if self.down.is_some() {
+            return;
+        }
+        if self.tx_busy == 0 || core::mem::take(&mut self.tx_moved) {
+            self.tx_watch = TxWatch::new();
+        } else if self.tx_watch.expired() {
+            // Без канала кадры и должны ждать.
+            let silent = self.test_fault(TestFault::TxSilence);
+            if self.link_up() && (silent || self.raw.poll_transmit().is_none()) {
+                self.fault("no frame sent for 5 s");
+            }
+            self.tx_watch = TxWatch::new();
+        }
+    }
+
+    /// Изображает ли проверка карту, которая не отдаёт отправленное.
+    fn silent(&self) -> bool {
+        FAULT_TEST
+            && self.test_fault == TestFault::TxSilence
+            && time::uptime_us() >= self.next_test_fault_us
+    }
 }

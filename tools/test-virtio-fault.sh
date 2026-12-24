@@ -2,8 +2,9 @@
 # Испорченные завершения virtio-net (kernel/src/net/virtio_net.rs) в QEMU:
 # ядро со сборкой WSOS_VIRTIO_FAULT_TEST=1 через 20 с после старта карты
 # по кругу портит одно завершение — чужой номер буфера приёма, длина больше
-# буфера, длина короче заголовка, чужой номер буфера отправки. Раньше каждое
-# из них роняло ядро. Чужой номер — сброс устройства и повторная
+# буфера, длина короче заголовка, чужой номер буфера отправки (раньше каждое
+# из них роняло ядро), — и перестаёт отдавать отправленные кадры. Чужой номер
+# и молчание дольше 5 с — сброс устройства и повторная
 # инициализация, плохая длина — отброшенный кадр; ответы остаются верными.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -38,12 +39,12 @@ done
 rm -f out/virtio-fault.bin
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 resets=$(metric virtio_net_resets) recovered=$(metric virtio_net_recovered) lengths=$(metric rx_bad_length)
-((resets >= 6 && recovered >= resets - 1)) || fail "сбросов $resets, восстановлений $recovered"
+((resets >= 9 && recovered >= resets - 1)) || fail "сбросов $resets, восстановлений $recovered"
 # Кольца живут в прежней памяти: непрерывные страницы не расходуются.
 [[ $(metric virtio_dma_pages) == "$dma" ]] || fail "сбросы берут новые страницы DMA: $dma → $(metric virtio_dma_pages)"
 ((lengths >= 4)) || fail "rx_bad_length $lengths"
-for what in "unknown receive buffer" "unknown transmit buffer"; do
-    log_has "virtio-net: completion of an $what" || fail "не было случая: $what"
+for what in "completion of an unknown receive buffer" "completion of an unknown transmit buffer" "no frame sent for 5 s"; do
+    log_has "virtio-net: $what" || fail "не было случая: $what"
 done
 ((n > 0)) || fail "ни одного целого ответа"
 # Буферы не теряются: после серии сбросов сеть работает как прежде.
