@@ -37,12 +37,15 @@ printf '[network.private]\nipv4_address = "10.7.0.15/32"\n' >"$work/secrets/net/
 ROOTFS=$(BUN=$BUN ROOTFS=$WSOS_TARGET_DIR/rootfs-private-net tools/bun-rootfs.sh)
 export ROOTFS
 img=$work/wsos.img
-MANIFEST=manifests/private-net.toml SECRETS=$work/secrets WSOS_SSH_DIR=$work/ssh WSOS_TEST_ROUTES=1 \
+DB=$((HOST_PORT + 50))
+free_port "$DB"
+manifest_ports manifests/private-net.toml 25432 "$DB" >"$work/private-net.toml"
+MANIFEST=$work/private-net.toml SECRETS=$work/secrets WSOS_SSH_DIR=$work/ssh WSOS_TEST_ROUTES=1 \
     WSOS_TRUST_GATEWAY=1 OUT=$img tools/build.sh >"$work/build.log" 2>&1 || { tail -20 "$work/build.log"; fail "сборка"; }
 
-# База (порт 25432) и публичный сегмент: каждый кадр приходит сюда. SIGUSR1 —
+# База (порт $DB) и публичный сегмент: каждый кадр приходит сюда. SIGUSR1 —
 # подделанные SYN и один настоящий.
-python3 -I - "$LAB" "$LAB_GUEST" "$work/seen" <<'PY' &
+python3 -I - "$LAB" "$LAB_GUEST" "$work/seen" "$DB" <<'PY' &
 import ipaddress, signal, socket, struct, sys, threading
 lab, guest, seen = int(sys.argv[1]), int(sys.argv[2]), open(sys.argv[3], "w", buffering=1)
 V4, V6 = ipaddress.ip_network("10.7.0.0/16"), ipaddress.ip_network("fd00:7::/64")
@@ -51,7 +54,7 @@ wire = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 wire.bind(("127.0.0.1", lab))
 
 def serve(family, addr):
-    s = socket.create_server((addr, 25432), family=family)
+    s = socket.create_server((addr, int(sys.argv[4])), family=family)
     def one(c):
         try:
             c.sendall(b"db\n")
@@ -132,7 +135,10 @@ halt() {
     wait "$qemu" 2>/dev/null || true
     qemu=
 }
-ask() { curl --silent --max-time 40 "http://127.0.0.1:$APP/$1"; }
+ask() { # ask ПУТЬ: у адреса без порта — порт базы
+    [[ $1 != *host=* || $1 == *port=* ]] || set -- "$1&port=$DB"
+    curl --silent --max-time 40 "http://127.0.0.1:$APP/$1"
+}
 metric() { curl --silent --fail --max-time 5 "http://127.0.0.1:$HOST_PORT/metrics" | awk -v name="$1" '$1 == name { print $2 }'; }
 qmp() { tools/qmp.py "127.0.0.1:$QMP" "$@" >/dev/null; }
 console() { # console ПОРТ КОМАНДА…
@@ -163,7 +169,7 @@ r=$(ask "ask?host=10.7.0.1")
 [[ $r == "ok db from 10.7.0.15 "* ]] || fail "база по IPv4: $r"
 r=$(ask "ask?host=fd00:7::1")
 [[ $r == "ok db from fd00:7::15 "* ]] || fail "база по IPv6: $r"
-r=$(ask "ask?host=10.7.0.1&port=25433")
+r=$(ask "ask?host=10.7.0.1&port=$((DB + 1))")
 [[ $r == "error EACCES "* ]] || fail "порт не из правил: $r"
 grep -aq "slaac: ipv6 fd00:7" "$log" && fail "адрес из объявления в частной сети"
 echo "ok   private-net: база по IPv4 и IPv6 с частных адресов, другой порт — EACCES"
