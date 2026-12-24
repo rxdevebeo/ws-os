@@ -1765,6 +1765,12 @@ pub fn connect_local(port: u16, local_port: u16, rx: usize, tx: usize) -> Option
     connect_to(to, local_port, rx, tx)
 }
 
+/// Первый повтор SYN к своей машине, дальше срок удваивается до секунды: петля
+/// ничего не теряет, SYN пропадает только из-за полной очереди, а место в ней
+/// появляется, как только программа примет соединение. Обычный первый повтор —
+/// через секунду.
+pub const LOCAL_SYN_RETRY: smoltcp::time::Duration = smoltcp::time::Duration::from_millis(10);
+
 /// Исходящее соединение ядра с `to` (сеть проверяет вызывающий:
 /// `net::source_for`). Освобождается, как и [`connect_local`].
 pub fn connect_to(
@@ -1780,6 +1786,9 @@ pub fn connect_to(
     let remote = smoltcp::wire::IpEndpoint::from(to);
     net::with(|n| {
         socket.connect(n.context(to.ip())?, remote, local_port).ok()?;
+        if is_local(to.ip()) {
+            socket.set_syn_retry(LOCAL_SYN_RETRY);
+        }
         Some(n.sockets.add(socket))
     })
 }

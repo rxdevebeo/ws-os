@@ -251,6 +251,9 @@ const fn parse_ms(s: &str) -> u32 {
 // RFC 6298 (2.5) A maximum value MAY be placed on RTO provided it is at least 60
 // seconds
 const RTTE_MAX_RTO: u32 = 60_000;
+/// WSOS: how far the retry of a SYN on a lossless path backs off, in ms, see
+/// [`Socket::set_syn_retry`].
+const SYN_RETRY_MAX: Duration = Duration::from_secs(1);
 
 /// WSOS: с такого времени пути (мс) буферы растут до широких
 /// ([`Socket::set_tx_wide`], [`Socket::set_rx_wide`]): ближе 256 КиБ за круг хватает на гигабиты, а
@@ -885,6 +888,8 @@ pub struct Socket<'a> {
     /// WSOS: the peer reset the connection while its stream was open, and
     /// nobody has asked yet, see [`take_reset`](Socket::take_reset).
     was_reset: bool,
+    /// WSOS: when to repeat the SYN, see [`set_syn_retry`](Socket::set_syn_retry).
+    syn_retry: Option<Duration>,
     /// WSOS: the peer of a connection given up in silence, see
     /// [`knock`](Socket::knock).
     lost: Option<Tuple>,
@@ -1062,6 +1067,7 @@ impl<'a> Socket<'a> {
             timeout: None,
             expired: false,
             was_reset: false,
+            syn_retry: None,
             lost: None,
             knocking: false,
             keep_alive: None,
@@ -1559,6 +1565,7 @@ impl<'a> Socket<'a> {
         self.rx_fin_received = false;
         self.expired = false;
         self.was_reset = false;
+        self.syn_retry = None;
         self.lost = None;
         self.knocking = false;
         // WSOS: what the previous peer was sent says nothing about the next.
@@ -1831,6 +1838,14 @@ impl<'a> Socket<'a> {
     /// WSOS: same, for the readiness: does not take the answer.
     pub fn expired(&self) -> bool {
         self.expired
+    }
+
+    /// WSOS: repeat the SYN after `delay` and not a second, for a path that
+    /// loses nothing: a SYN there is dropped only by a full accept queue, and
+    /// the queue has room again in milliseconds. The delay doubles up to
+    /// `SYN_RETRY_MAX`. Call after [`connect`](Self::connect).
+    pub fn set_syn_retry(&mut self, delay: Duration) {
+        self.syn_retry = Some(delay);
     }
 
     /// WSOS: whether the peer reset the connection before it ended its
@@ -2615,7 +2630,10 @@ impl<'a> Socket<'a> {
     /// duplicate ACKs, and without the probe only the RTO (200 ms or more)
     /// noticed it: EC2 drops such runs above the instance PPS allowance.
     fn arm_retransmit(&mut self, now: Instant) {
-        let rto = self.rtte.retransmission_timeout();
+        let mut rto = self.rtte.retransmission_timeout();
+        if let (State::SynSent, Some(delay)) = (self.state, self.syn_retry) {
+            rto = delay;
+        }
         self.probe_armed = false;
         if !self.probe_used && self.flight_size() > self.remote_mss {
             if let Some(pto) = self.rtte.probe_timeout().filter(|&pto| pto < rto) {
@@ -4137,15 +4155,23 @@ impl<'a> Socket<'a> {
                 self.lower_mss(cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN, options_len);
 
                 // Inform the congestion controller that we're retransmitting and should enter the slow start state
+                // WSOS: not after a quick SYN retry: the peer had no room for
+                // the connection, which says nothing about the path.
                 let in_flight = self.flight_size();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_rto(cx.now(), in_flight);
+                let quick = self.syn_retry.as_mut().filter(|_| self.state == State::SynSent);
+                if let Some(delay) = quick {
+                    *delay = (*delay * 2).min(SYN_RETRY_MAX);
+                    self.resend_lost();
+                } else {
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_rto(cx.now(), in_flight);
 
-                self.resend_lost();
+                    self.resend_lost();
 
-                // Inform RTTE, so that it can can handle RTO backoff
-                self.rtte.on_rto();
+                    // Inform RTTE, so that it can can handle RTO backoff
+                    self.rtte.on_rto();
+                }
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");
@@ -11925,6 +11951,32 @@ mod test {
             ..RECV_TEMPL
         }));
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_quick_syn_retry() {
+        let syn = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: LOCAL_SEQ,
+            ack_number: None,
+            max_seg_size: Some(BASE_MSS),
+            window_scale: Some(0),
+            sack_permitted: true,
+            ..RECV_TEMPL
+        };
+        let mut s = socket_syn_sent();
+        s.set_syn_retry(Duration::from_millis(300));
+        let window = s.congestion_controller.inner().window();
+        // 300 ms, 600 ms, then the most: a second.
+        for time in [0, 300, 900, 1900, 2900] {
+            if time > 0 {
+                recv_nothing!(s, time time - 1);
+            }
+            recv!(s, time time, Ok(syn));
+        }
+        // The retries say nothing about the path.
+        assert_eq!(s.congestion_controller.inner().window(), window);
+        assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(RTTE_INITIAL_RTO as _));
     }
 
     #[test]

@@ -1018,6 +1018,9 @@ impl Socket {
         }
         let handle = crate::net::with(|n| {
             socket.connect(n.context(dest)?, peer, port).ok()?;
+            if !remote {
+                socket.set_syn_retry(tcp::LOCAL_SYN_RETRY);
+            }
             Some(n.sockets.add(socket))
         });
         let Some(handle) = handle else {
