@@ -1,0 +1,17 @@
+# Манифест проверки общего места в /files (tools/hetzner-room.sh): предел big
+# больше всего диска, у small — умолчание.
+
+volume = true
+
+[program.big]
+command = ["/bin/bun", "/app/room.js"]
+profile = "bun"
+port = 3000
+files = true
+files_mib = 40000
+
+[program.small]
+command = ["/bin/bun", "/app/room.js"]
+profile = "bun"
+port = 3001
+files = true

@@ -1,5 +1,6 @@
 // Программы проверки общего места (tools/test-room.sh, manifests/room.toml).
-//   GET /fill?dir=D       файл растёт, пока не откажут; ответ — "МиБ причина"
+//   GET /fill?dir=D       файл растёт, пока не откажут или до 1000 МиБ; ответ —
+//                         "МиБ причина" (&file=ИМЯ — другой файл)
 //   GET /drop?dir=D       удаляет файл, оставленный /fill (&file=put — /put)
 //   GET /names?dir=D&n=N  до N пустых файлов, пока не откажут; ответ — "сколько причина"
 //   GET /rename?dir=D     перенос файла на новое имя, когда имён больше нет
@@ -38,7 +39,7 @@ Bun.serve({
     const url = new URL(req.url);
     const dir = url.searchParams.get("dir");
     if (url.pathname === "/fill") {
-      const [bytes, why] = write(`${dir}/fill`, 1000);
+      const [bytes, why] = write(`${dir}/${url.searchParams.get("file") ?? "fill"}`, 1000);
       return new Response(`${bytes >> 20} ${why}\n`);
     }
     if (url.pathname === "/put") {
