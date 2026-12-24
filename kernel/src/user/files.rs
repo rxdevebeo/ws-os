@@ -141,7 +141,7 @@ pub enum FileKind {
     /// Файл базы в `/db` (`dbfile.rs`).
     Db(crate::dbstore::Handle),
     /// События ядра процессу HTTP (`gateway::ring3`).
-    Http,
+    Http(usize),
 }
 
 /// Последнее имя, отданное `getdents64`, и место после него. Следующая порция
@@ -447,7 +447,7 @@ impl FdTable {
         use wsos_gateway::ring3::{EPOLL_FD, HOST_FD};
         self.limit = limit;
         self.heap = None;
-        let host = special(FileKind::Http, "wsos:events", S_IFCHR | 0o600);
+        let host = special(FileKind::Http(proc.http_slot()), "wsos:events", S_IFCHR | 0o600);
         let epoll = special(
             FileKind::Epoll(Epoll::new()),
             "anon_inode:[eventpoll]",
@@ -1354,7 +1354,7 @@ pub fn read_into(f: &OpenFile, out: &mut [u8], at: Option<u64>) -> Result<usize,
         }
         FileKind::Dir(_) | FileKind::StoreDir(_) => Err(-fs::EISDIR),
         // Файл `/db` читает `dbfile.rs`.
-        FileKind::Epoll(_) | FileKind::Db(_) | FileKind::Http => Err(-EINVAL),
+        FileKind::Epoll(_) | FileKind::Db(_) | FileKind::Http(_) => Err(-EINVAL),
         // Прочесть недописанное нельзя: часть его уже на диске.
         FileKind::Draft(_) => Err(-EPERM),
         FileKind::Stored(r) => {

@@ -1526,7 +1526,7 @@ fn start_checked(m: &'static Manifest) {
         }
         _ => spawn(),
     }
-    crate::executor::spawn(crate::gateway::ring3::supervise());
+    crate::gateway::ring3::supervise();
     crate::executor::spawn(watch_loops());
 }
 

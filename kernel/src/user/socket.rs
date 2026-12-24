@@ -548,8 +548,8 @@ impl Socket {
     }
 
     /// Сокет процесса HTTP: о готовности ему сообщает [`ring3::Link`].
-    pub fn linked(mut self) -> Self {
-        self.link = Some(ring3::Link::new(self.handle()));
+    pub fn linked(mut self, slot: usize) -> Self {
+        self.link = Some(ring3::Link::new(slot, self.handle()));
         self
     }
 

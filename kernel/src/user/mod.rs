@@ -1120,6 +1120,8 @@ impl Process {
 }
 
 pub struct Process {
+    /// [`Self::http_slot`].
+    http_slot: core::sync::atomic::AtomicU8,
     /// Сужение печати с консоли (`sealing.rs`): снятые исключения
     /// `seal_keep` (биты номеров) и «завершать, а не `ENOSYS`».
     pub seal_dropped: [core::sync::atomic::AtomicU64; 8],
@@ -1419,6 +1421,11 @@ impl Process {
 
     /// Процесс HTTP входной точки: только ему доступны вызовы
     /// `gateway::ring3`.
+    /// Место процесса HTTP (`gateway::ring3::Slot`).
+    pub fn http_slot(&self) -> usize {
+        self.http_slot.load(core::sync::atomic::Ordering::Relaxed).into()
+    }
+
     pub fn is_http(&self) -> bool {
         self.policy.is_http()
     }
@@ -1624,13 +1631,13 @@ pub const HTTP_PROCESS: &str = "wsos:http";
 /// постоянной части 4 МиБ — таблицы `limit_req` (`httpd/src/domains.rs`), при
 /// росте — в полтора раза больше.
 pub fn http_memory_mib() -> u64 {
-    20 + crate::gateway::conns() as u64 * 80 / 1024
+    20 + crate::gateway::ring3::conns_each() as u64 * 80 / 1024
 }
 
-/// Пределы процесса HTTP — по соединениям всех портов входной точки: страниц,
+/// Пределы процесса HTTP — по его доле соединений всех портов входной точки: страниц,
 /// кучи ядра (КиБ) и дескрипторов.
 fn http_limits() -> (u64, u64, usize) {
-    let conns = crate::gateway::conns();
+    let conns = crate::gateway::ring3::conns_each();
     // Кэш ответов — сверх того, с запасом на отдаваемые вытесненные записи и
     // раздробленность.
     let cache = crate::respcache::budget() >> 20;
@@ -1658,7 +1665,7 @@ pub fn widen_http(proc: &Process) {
 }
 
 /// Процесс HTTP: ведёт соединения клиентов (`gateway::ring3`).
-pub fn spawn_http() -> Result<Arc<Process>, elf::ElfError> {
+pub fn spawn_http(slot: usize) -> Result<Arc<Process>, elf::ElfError> {
     static ELF: &[u8] = include_bytes!(env!("WSOS_HTTPD"));
     let (pages, heap_kib, fds) = http_limits();
     let mut policy = crate::apps::Policy::ssh();
@@ -1667,6 +1674,8 @@ pub fn spawn_http() -> Result<Arc<Process>, elf::ElfError> {
     policy.budget.memory_mib = ((pages * crate::memory::PAGE_SIZE) >> 20) as u32;
     policy.budget.kernel_heap_kib = heap_kib as u32;
     let proc = spawn_process(HTTP_PROCESS, HTTP_PROCESS, ELF, &[HTTP_PROCESS], &[], policy, &[])?;
+    // Место — до первого вызова: главный поток ждёт дескрипторов.
+    proc.http_slot.store(slot as u8, core::sync::atomic::Ordering::Relaxed);
     proc.files.lock().open_http(&proc, fds);
     Ok(proc)
 }
@@ -1735,6 +1744,7 @@ fn spawn_process(
         ready: core::sync::atomic::AtomicBool::new(false),
         after_ready: [const { core::sync::atomic::AtomicU64::new(0) }; 8],
         instance_port: core::sync::atomic::AtomicU16::new(0),
+        http_slot: core::sync::atomic::AtomicU8::new(0),
         changes: changes::Changes::default(),
         sealed: core::sync::atomic::AtomicBool::new(false),
         _db_shared: dbfile::Sweep,

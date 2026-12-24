@@ -18,7 +18,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Weak;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use alloc::task::Wake;
 use core::task::{Context, Waker};
 use core::ops::Range;
@@ -45,25 +45,151 @@ enum Item {
     Event(Event),
 }
 
-static ITEMS: IrqMutex<VecDeque<Item>> = IrqMutex::new("http process events", VecDeque::new());
-/// Готовность дескриптора событий ([`files::FileKind::Http`]).
-pub static WAITERS: Waiters = Waiters::new();
-
-pub fn has_items() -> bool {
-    !ITEMS.lock().is_empty() || !RAISED.lock().is_empty()
+/// Место одного процесса HTTP: его очереди и буфер. Соединение клиента
+/// достаётся одному месту до закрытия.
+pub struct Slot {
+    items: IrqMutex<VecDeque<Item>>,
+    /// Соединения и каналы, у которых что-то изменилось.
+    raised: IrqMutex<VecDeque<Arc<Raise>>>,
+    /// Готовность дескриптора событий ([`files::FileKind::Http`]).
+    pub waiters: Waiters,
+    buffer: IrqMutex<alloc::vec::Vec<u8>>,
+    /// Процесс, запущенный последним.
+    process: IrqMutex<Weak<Process>>,
+    /// Процесс работает: от запуска до выхода. Меняет только CPU 0.
+    alive: AtomicBool,
+    /// Открытых соединений клиентов.
+    open: AtomicU32,
+    /// Начало отсчёта процесса (время Unix нулевой микросекунды, мс), отданное
+    /// ему последним; 0 — ещё не спрашивал.
+    unix_base_ms: AtomicU64,
 }
 
-/// Соединения и каналы, у которых что-то изменилось.
-static RAISED: IrqMutex<VecDeque<Arc<Raise>>> = IrqMutex::new("http process ready", VecDeque::new());
+/// Процессов HTTP. `WSOS_HTTP_PROCS=N` при сборке — `N`.
+const PROCS: usize = match option_env!("WSOS_HTTP_PROCS") {
+    Some(n) => crate::smp::parse_u64(n) as usize,
+    None => 1,
+};
+const _: () = assert!(PROCS >= 1 && PROCS <= 8, "WSOS_HTTP_PROCS: 1..8");
+
+static SLOTS: [Slot; PROCS] = [const {
+    Slot {
+        items: IrqMutex::new("http process events", VecDeque::new()),
+        raised: IrqMutex::new("http process ready", VecDeque::new()),
+        waiters: Waiters::new(),
+        buffer: IrqMutex::new("http process buffer", alloc::vec::Vec::new()),
+        process: IrqMutex::new("gateway http", Weak::new()),
+        alive: AtomicBool::new(false),
+        open: AtomicU32::new(0),
+        unix_base_ms: AtomicU64::new(0),
+    }
+}; PROCS];
+
+/// Соединений, которые достаются одному процессу: доля от всех с запасом на
+/// четверть. По ней и его пределы (`user::http_limits`).
+pub fn conns_each() -> usize {
+    let all = super::conns();
+    all.min((all * 5).div_ceil(PROCS * 4))
+}
+
+/// Место новому соединению: живой процесс, у которого есть место, с наименьшим
+/// числом открытых. Нет такого — соединение ждёт в очереди запуска процесса.
+fn pick() -> usize {
+    let each = conns_each() as u32;
+    let key = |s: &Slot| {
+        let open = s.open.load(Ordering::Relaxed);
+        let ready = s.alive.load(Ordering::Relaxed) && open < each;
+        (!ready, open)
+    };
+    (0..PROCS).min_by_key(|&i| key(&SLOTS[i])).unwrap_or(0)
+}
+
+pub fn slot(i: usize) -> &'static Slot {
+    &SLOTS[i]
+}
+
+impl Slot {
+    pub fn has_items(&self) -> bool {
+        !self.items.lock().is_empty() || !self.raised.lock().is_empty()
+    }
+
+    fn post(&self, item: Item) {
+        self.items.lock().push_back(item);
+        self.waiters.wake_all();
+    }
+}
+
+/// Соединения, которых процесс места `from` не взял до своей смерти, — живым.
+/// Сколько перешло. Только CPU 0, как и [`pick`].
+fn hand_over(from: usize) -> usize {
+    let slot = &SLOTS[from];
+    // События умершего процесса никому ничего не говорят: его дескрипторов нет.
+    slot.items.lock().retain(|i| matches!(i, Item::Client(..)));
+    let mut moved = 0;
+    loop {
+        let to = pick();
+        if to == from || !SLOTS[to].alive.load(Ordering::Relaxed) {
+            return moved;
+        }
+        let Some(item) = slot.items.lock().pop_front() else {
+            return moved;
+        };
+        if let Item::Client(file, client) = &item {
+            if let files::FileKind::Socket(s) = &file.kind
+                && let Some(link) = s.link()
+            {
+                link.raise.move_to(to);
+            }
+            client.slot.store(to, Ordering::Relaxed);
+            slot.open.fetch_sub(1, Ordering::Relaxed);
+            SLOTS[to].open.fetch_add(1, Ordering::Relaxed);
+        }
+        SLOTS[to].post(item);
+        moved += 1;
+    }
+}
+
+fn post_all(event: impl Fn() -> Event) {
+    for s in &SLOTS {
+        s.post(Item::Event(event()));
+    }
+}
 
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 
 /// Что изменилось у дескриптора с прошлого [`Event::Ready`].
 struct Raise {
+    /// Меняется под замком `raised` прежнего места ([`Raise::move_to`]).
+    slot: AtomicUsize,
     /// 0 — сокет закрыт.
     fd: AtomicU32,
     bits: AtomicU32,
+}
+
+impl Raise {
+    /// В очередь своего места.
+    fn push(self: &Arc<Self>) {
+        loop {
+            let at = self.slot.load(Ordering::Acquire);
+            let mut raised = SLOTS[at].raised.lock();
+            // Соединение перешло, пока ждали замок: очередь уже не его.
+            if self.slot.load(Ordering::Acquire) == at {
+                raised.push_back(self.clone());
+                drop(raised);
+                return SLOTS[at].waiters.wake_all();
+            }
+        }
+    }
+
+    /// Другому месту. Процесс соединения ещё не взял, и о готовности ему
+    /// говорит само [`Event::Client`]: прежние отметки снимаются.
+    fn move_to(self: &Arc<Self>, to: usize) {
+        let mut raised = SLOTS[self.slot.load(Ordering::Acquire)].raised.lock();
+        raised.retain(|r| !Arc::ptr_eq(r, self));
+        self.bits.store(0, Ordering::Release);
+        self.slot.store(to, Ordering::Release);
+    }
 }
 
 /// Половина [`Raise`]: новые данные или место.
@@ -76,8 +202,7 @@ impl<const BIT: u32> Wake for Side<BIT> {
 
     fn wake_by_ref(self: &Arc<Self>) {
         if self.0.bits.fetch_or(BIT, Ordering::AcqRel) == 0 {
-            RAISED.lock().push_back(self.0.clone());
-            WAITERS.wake_all();
+            self.0.push();
         }
     }
 }
@@ -94,8 +219,9 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn new(tcp: Option<SocketHandle>) -> Self {
+    pub fn new(slot: usize, tcp: Option<SocketHandle>) -> Self {
         let raise = Arc::new(Raise {
+            slot: AtomicUsize::new(slot),
             fd: AtomicU32::new(0),
             bits: AtomicU32::new(0),
         });
@@ -117,9 +243,9 @@ impl Drop for Link {
 }
 
 /// Соединение или канал, чья готовность изменилась.
-fn next_raised() -> Option<Event> {
+fn next_raised(slot: &Slot) -> Option<Event> {
     loop {
-        let raise = RAISED.lock().pop_front()?;
+        let raise = slot.raised.lock().pop_front()?;
         let bits = raise.bits.swap(0, Ordering::AcqRel);
         let fd = raise.fd.load(Ordering::Acquire);
         if fd != 0 {
@@ -147,13 +273,11 @@ pub fn transfer(
     more: bool,
     copy: &mut dyn FnMut(&mut [u8]) -> bool,
 ) -> Option<i64> {
-    static BUFFER: IrqMutex<alloc::vec::Vec<u8>> =
-        IrqMutex::new("http process buffer", alloc::vec::Vec::new());
     let file = proc.files.lock().get(fd);
     let Some(files::FileKind::Socket(socket)) = file.as_ref().map(|f| &f.kind) else {
         return Some(-EBADF);
     };
-    let mut buffer = BUFFER.lock();
+    let mut buffer = SLOTS[proc.http_slot()].buffer.lock();
     if buffer.is_empty() {
         *buffer = crate::memory::try_zeroed(ring3::MAX_IO)?;
     }
@@ -173,13 +297,10 @@ pub fn transfer(
     Some(ret)
 }
 
-fn post(item: Item) {
-    ITEMS.lock().push_back(item);
-    WAITERS.wake_all();
-}
-
 /// Соединение клиента, отданное процессу.
 pub struct Client {
+    /// Чей это клиент ([`Slot`]). После [`Event::Client`] не меняется.
+    slot: AtomicUsize,
     /// Порт входной точки.
     port: u16,
     /// Не клиент, а сама машина: обновляет ответ в кэше.
@@ -293,17 +414,18 @@ async fn raised(on: &AtomicBool, waker: &IrqMutex<Option<Waker>>) {
 }
 
 /// Место долгого ответа отдано другому: процесс закроет ответ.
-struct Evicted(u32);
+struct Evicted(usize, u32);
 
 impl Wake for Evicted {
     fn wake(self: Arc<Self>) {
-        post(Item::Event(Event::Evicted { fd: self.0 }));
+        SLOTS[self.0].post(Item::Event(Event::Evicted { fd: self.1 }));
     }
 }
 
 impl Client {
-    fn new(info: &wsos_gateway::Conn, tcp: Option<SocketHandle>, local: bool) -> Self {
+    fn new(slot: usize, info: &wsos_gateway::Conn, tcp: Option<SocketHandle>, local: bool) -> Self {
         Client {
+            slot: AtomicUsize::new(slot),
             port: info.port,
             local,
             tcp,
@@ -316,6 +438,10 @@ impl Client {
             idle_us: AtomicU64::new(time::uptime_us()),
             state: IrqMutex::new("http client", State::default()),
         }
+    }
+
+    fn home(&self) -> &'static Slot {
+        &SLOTS[self.slot.load(Ordering::Relaxed)]
     }
 
     /// Адрес, по которому считать лимиты клиента `client`: у программы этой
@@ -352,18 +478,36 @@ pub async fn serve_pipe(end: pipe::End, info: &wsos_gateway::Conn) {
     serve(Socket::from_pipe(end), None, info, None).await;
 }
 
+/// Открытое соединение на счету своего места.
+struct Open(Arc<Client>);
+
+impl Open {
+    fn new(client: Arc<Client>) -> Self {
+        client.home().open.fetch_add(1, Ordering::Relaxed);
+        Self(client)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.home().open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn serve(
     socket: Socket,
     tcp: Option<SocketHandle>,
     info: &wsos_gateway::Conn,
     program: Option<IpAddr>,
 ) {
-    let socket = socket.linked();
-    let client = Arc::new(Client::new(info, tcp, false));
+    let slot = pick();
+    let socket = socket.linked(slot);
+    let client = Arc::new(Client::new(slot, info, tcp, false));
+    let _open = Open::new(client.clone());
     client.state.lock().program = program;
     socket.lease(Lease(client.clone()));
     let file = files::nonblocking_socket(socket);
-    post(Item::Client(file, client.clone()));
+    SLOTS[slot].post(Item::Client(file, client.clone()));
     let closed = raised(&client.closed, &client.closer);
     match tcp {
         Some(handle) => {
@@ -400,34 +544,46 @@ async fn watch(client: &Client, handle: SocketHandle) {
     }
 }
 
-/// Процесс HTTP, запущенный последним.
-static PROCESS: IrqMutex<Weak<Process>> = IrqMutex::new("gateway http", Weak::new());
+fn processes() -> impl Iterator<Item = Arc<Process>> {
+    SLOTS.iter().filter_map(|s| s.process.lock().upgrade())
+}
 
 /// Занятые процессом страницы.
 pub fn pages() -> u64 {
-    let proc = PROCESS.lock().upgrade();
-    proc.map_or(0, |p| p.space.lock().mapped_pages())
+    processes().map(|p| p.space.lock().mapped_pages()).sum()
 }
 
-/// Держит процесс запущенным: вместо упавшего — новый.
-pub async fn supervise() {
+/// Держит процессы запущенными: у каждого места свой надзор.
+pub fn supervise() {
+    for i in 0..PROCS {
+        crate::executor::spawn(supervise_one(i));
+    }
+}
+
+/// Держит процесс места `i` запущенным: вместо упавшего — новый.
+async fn supervise_one(i: usize) {
+    let slot = &SLOTS[i];
     let mut pause_ms = 0;
     loop {
-        // События прежнего процесса новому ничего не говорят: его дескрипторов
-        // уже нет. Соединения, которых он не взял, ждут нового.
-        ITEMS.lock().retain(|i| matches!(i, Item::Client(..)));
         crate::respcache::forget();
         let started = time::uptime_us();
-        match crate::user::spawn_http() {
+        match crate::user::spawn_http(i) {
             Ok(proc) => {
                 metrics::GW_HTTP_STARTS.inc();
-                *PROCESS.lock() = Arc::downgrade(&proc);
+                *slot.process.lock() = Arc::downgrade(&proc);
+                slot.alive.store(true, Ordering::Relaxed);
+                // Пока живых не было, соединения ждали в очередях всех мест.
+                for other in (0..PROCS).filter(|&o| !SLOTS[o].alive.load(Ordering::Relaxed)) {
+                    hand_over(other);
+                }
                 // Порт мог открыться, пока процесс запускался.
                 crate::user::widen_http(&proc);
                 let code = proc.finished().await;
+                slot.alive.store(false, Ordering::Relaxed);
+                let moved = hand_over(i);
                 log!(
                     "gateway",
-                    "HTTP process exited with code {code}, restarting"
+                    "HTTP process exited with code {code}, restarting; waiting connections given to others: {moved}"
                 );
             }
             Err(_) => log!("gateway", "HTTP process does not start"),
@@ -442,26 +598,22 @@ pub async fn supervise() {
 
 /// Мест у входной точки или кэша ответов прибавилось: пределы — и работающему процессу.
 pub fn widen() {
-    let proc = PROCESS.lock().upgrade();
-    if let Some(proc) = proc {
+    for proc in processes() {
         crate::user::widen_http(&proc);
-        settings_changed();
     }
+    settings_changed();
 }
 
 /// Свободные каналы закрыть: экземпляра `port` или (0) выпуска `generation`.
 pub fn drain_idle(port: u16, generation: u32) {
-    post(Item::Event(Event::Drain { port, generation }));
+    post_all(|| Event::Drain { port, generation });
 }
 
 /// Манифест или настройки сменились.
 pub fn settings_changed() {
-    post(Item::Event(Event::Settings));
+    post_all(|| Event::Settings);
 }
 
-/// Начало отсчёта процесса (время Unix нулевой микросекунды, мс), отданное ему
-/// последним; 0 — ещё не спрашивал.
-static UNIX_BASE_MS: AtomicU64 = AtomicU64::new(0);
 /// Расхождение, с которого процесс получает его заново, мс.
 const UNIX_SLACK_MS: u64 = 50;
 
@@ -473,21 +625,23 @@ fn unix_base_ms() -> u64 {
 /// часы ядра подстраиваются и бывают переведены: ушли — начало отдаётся
 /// заново. Зовётся раз в секунду.
 pub fn follow_clock() {
-    let sent = UNIX_BASE_MS.load(Ordering::Relaxed);
     let now = unix_base_ms();
-    if sent != 0 && now.abs_diff(sent) >= UNIX_SLACK_MS {
-        // Сразу, а не когда процесс спросит: занятому событие нужно одно.
-        UNIX_BASE_MS.store(now, Ordering::Relaxed);
-        post(Item::Event(Event::Clock));
+    for slot in &SLOTS {
+        let sent = slot.unix_base_ms.load(Ordering::Relaxed);
+        if sent != 0 && now.abs_diff(sent) >= UNIX_SLACK_MS {
+            // Сразу, а не когда процесс спросит: занятому событие нужно одно.
+            slot.unix_base_ms.store(now, Ordering::Relaxed);
+            slot.post(Item::Event(Event::Clock));
+        }
     }
 }
 
 /// В очереди есть команды сброса кэша.
 pub fn purge() {
-    post(Item::Event(Event::Purge));
+    post_all(|| Event::Purge);
 }
 
-fn settings() -> ring3::Settings {
+fn settings(slot: &Slot) -> ring3::Settings {
     static SALT: AtomicU64 = AtomicU64::new(0);
     if SALT.load(Ordering::Relaxed) == 0 {
         SALT.store(crate::limits::salt(), Ordering::Relaxed);
@@ -496,7 +650,7 @@ fn settings() -> ring3::Settings {
     let keepalive = crate::apps::get().and_then(|m| m.gateway.keepalive_s);
     let tracing = crate::apps::get().is_some_and(|m| m.trace_sample.is_some());
     let unix_ms = unix_base_ms();
-    UNIX_BASE_MS.store(unix_ms, Ordering::Relaxed);
+    slot.unix_base_ms.store(unix_ms, Ordering::Relaxed);
     ring3::Settings {
         tsc_base,
         us_per_tick,
@@ -520,7 +674,7 @@ fn settings() -> ring3::Settings {
         upstream_idle_ms: config::GATEWAY_UPSTREAM_IDLE_MS,
         send_stall_ms: config::SEND_STALL_MS,
         memory: crate::user::http_memory_mib() << 20,
-        conns: super::conns() as u64,
+        conns: conns_each() as u64,
         salt: SALT.load(Ordering::Relaxed),
         manifest_len: crate::apps::current().map_or(0, |p| p.text.len() as u64),
         cache_memory: crate::respcache::budget(),
@@ -544,7 +698,7 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
     };
     match op {
         Op::Settings => {
-            let s = settings();
+            let s = settings(&SLOTS[proc.http_slot()]);
             return (0, put(buf, &|p| s.put(p)));
         }
         Op::Events => return events(proc, buf),
@@ -653,6 +807,13 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
         }
         Op::Gone => socket.peer_gone().into(),
         Op::Begin => {
+            // Тестовая сборка: запрос, от которого процесс умирает.
+            if config::TEST_ROUTES
+                && Begin::get(&buf[..buf.len().min(a as usize)])
+                    .is_some_and(|b| b.target == b"/test/kill-http")
+            {
+                proc.kill();
+            }
             let Some(begun) = buf.get(..a as usize).and_then(Begin::get).map(|b| begin(&client, &b)) else {
                 return (-EINVAL, 0);
             };
@@ -742,7 +903,7 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
                             s.settle_pipe();
                         }
                     }
-                    slot.evicted(&Waker::from(Arc::new(Evicted(fd as u32))));
+                    slot.evicted(&Waker::from(Arc::new(Evicted(proc.http_slot(), fd as u32))));
                     let old = client.state.lock().slot.replace(slot);
                     drop(old);
                     0
@@ -770,12 +931,13 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
 
 /// Накопившиеся события: соединения получают дескрипторы.
 fn events(proc: &Process, buf: &mut [u8]) -> (i64, usize) {
+    let slot = &SLOTS[proc.http_slot()];
     let room = buf.len() / Event::SIZE;
     let mut p = Put::new(buf);
     let mut n = 0;
     while n < room {
-        let item = ITEMS.lock().pop_front();
-        let Some(item) = item.or_else(|| next_raised().map(Item::Event)) else {
+        let item = slot.items.lock().pop_front();
+        let Some(item) = item.or_else(|| next_raised(slot).map(Item::Event)) else {
             break;
         };
         let event = match item {
@@ -864,7 +1026,7 @@ fn begin(client: &Client, begin: &Begin<'_>) -> Begun {
         pressure: super::pressure(client.port),
         notice: crate::quarantine::any(),
         trusted: tcp::is_trusted(key),
-        events: !ITEMS.lock().is_empty(),
+        events: !client.home().items.lock().is_empty(),
         epoch: pipe::epoch(),
         id,
         key,
@@ -950,7 +1112,7 @@ fn open(client: &Arc<Client>, target: u16, upload: bool) -> Option<Admitted> {
         };
         if left.is_none() {
             let fd = client.fd.load(Ordering::Relaxed);
-            post(Item::Event(Event::Admitted { fd, result }));
+            client.home().post(Item::Event(Event::Admitted { fd, result }));
         }
     });
     None
@@ -974,7 +1136,7 @@ fn connect_to(proc: &Process, client: &Client) -> i64 {
         Err(Stop::Close) => return -502,
     };
     let tight = !pipe::has_room(port, end.generation);
-    match install(proc, files::nonblocking_socket(Socket::from_pipe(end).linked())) {
+    match install(proc, files::nonblocking_socket(Socket::from_pipe(end).linked(proc.http_slot()))) {
         Ok(fd) => i64::from(fd) | i64::from(tight) << 32,
         Err(_) => -503,
     }
@@ -1014,7 +1176,7 @@ fn local(proc: &Process, port: u16) -> i64 {
         from_terminator: false,
         from_proxy: false,
     };
-    let client = Arc::new(Client::new(&info, None, true));
+    let client = Arc::new(Client::new(proc.http_slot(), &info, None, true));
     let socket = Socket::detached();
     socket.lease(Lease(client.clone()));
     match install(proc, files::nonblocking_socket(socket)) {
@@ -1175,7 +1337,7 @@ fn load(client: &Arc<Client>, file: &Arc<files::OpenFile>, start: u64, end: u64)
         let old = client.state.lock().portion.replace(portion);
         drop(old);
         let fd = client.fd.load(Ordering::Relaxed);
-        post(Item::Event(Event::Loaded { fd }));
+        client.home().post(Item::Event(Event::Loaded { fd }));
     });
 }
 

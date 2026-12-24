@@ -220,8 +220,8 @@ static STARTED: IrqMutex<Vec<(u16, Arc<Handlers>)>> = IrqMutex::new("gateway por
 static CONNS: AtomicUsize = AtomicUsize::new(0);
 
 /// Соединений клиентов на всех портах входной точки, сколько их бывает сразу.
-/// Процесс HTTP у портов один, и пределы ему — отсюда, а не из
-/// [`config::gateway_conns`] одного порта.
+/// Процессы HTTP ведут все порты вместе, и пределы им — отсюда
+/// ([`ring3::conns_each`]), а не из [`config::gateway_conns`] одного порта.
 pub fn conns() -> usize {
     CONNS.load(Ordering::Relaxed)
 }

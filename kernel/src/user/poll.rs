@@ -388,8 +388,8 @@ pub fn readiness(file: &OpenFile, pass: &mut Pass) -> u32 {
             r
         }
         FileKind::Socket(s) => s.readiness(),
-        FileKind::Http if crate::gateway::ring3::has_items() => EPOLLIN,
-        FileKind::Http => 0,
+        FileKind::Http(i) if crate::gateway::ring3::slot(*i).has_items() => EPOLLIN,
+        FileKind::Http(_) => 0,
         FileKind::Stdin => EPOLLIN | EPOLLHUP,
         FileKind::Log(_) => EPOLLOUT,
         _ => EPOLLIN | EPOLLOUT,
@@ -402,7 +402,7 @@ pub fn generation(file: &OpenFile) -> u64 {
         FileKind::EventFd(e) => e.waiters.generation(),
         FileKind::Socket(s) => s.generation(),
         FileKind::Epoll(ep) => ep.waiters.generation(),
-        FileKind::Http => crate::gateway::ring3::WAITERS.generation(),
+        FileKind::Http(i) => crate::gateway::ring3::slot(*i).waiters.generation(),
         _ => 0,
     }
 }
@@ -507,7 +507,7 @@ impl Interest {
 pub fn register(file: &OpenFile, waker: &Waker, pass: &mut Pass) {
     match &file.kind {
         FileKind::EventFd(e) => e.waiters.register(waker),
-        FileKind::Http => crate::gateway::ring3::WAITERS.register(waker),
+        FileKind::Http(i) => crate::gateway::ring3::slot(*i).waiters.register(waker),
         FileKind::Socket(s) => {
             s.register(waker);
         }
