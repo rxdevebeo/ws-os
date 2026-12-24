@@ -191,15 +191,11 @@ impl Wait {
         self.futex.take().is_some_and(super::futex::Parked::finish)
     }
 
-    /// Вызов продолжит CPU 0: `Ok` — он всё же закончен здесь, `Err` — его
-    /// файл и срок для CPU 0 ([`Self::carried`]).
-    fn cancel(mut self) -> Result<i64, Self> {
+    /// Вызов продолжит CPU 0 с тем же файлом и сроком ([`Self::carried`]).
+    /// `true` — поток на futex уже разбудили: вызов закончен здесь.
+    fn cancel(&mut self) -> bool {
         self.timer = None;
-        if self.futex.take().is_some_and(super::futex::Parked::finish) {
-            self.done();
-            return Ok(0);
-        }
-        Err(self)
+        self.futex.take().is_some_and(super::futex::Parked::finish)
     }
 
     /// Что CPU 0 нужно от вызова, который уже начат: файл, с которым он
@@ -470,14 +466,16 @@ pub unsafe fn syscall(
         (None, Some(w)) if w.sleep => Outcome::Wait,
         // Вызов ушёл на CPU 0, уже начав ждать: продолжение остаётся в
         // [`Wait`], его заберёт поток.
-        (None, Some(w)) => match w.state.take().map(Wait::cancel) {
-            Some(Ok(ret)) => Outcome::Done(ret),
-            Some(Err(wait)) => {
-                *w.state = Some(wait);
+        (None, Some(w)) => {
+            if w.state.as_mut().is_some_and(Wait::cancel) {
+                if let Some(wait) = w.state.take() {
+                    wait.done();
+                }
+                Outcome::Done(0)
+            } else {
                 Outcome::Cpu0
             }
-            None => Outcome::Cpu0,
-        },
+        }
         (Some(_), Some(_)) => unreachable!("finished call keeps waiting"),
     }
 }
