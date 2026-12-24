@@ -17,6 +17,21 @@ pub fn visible(c: char) -> bool {
     c == ' ' || c.is_ascii_graphic() || c.is_alphanumeric()
 }
 
+/// Текст файла для решения человека: целиком, а знак, которого не видно или
+/// который переставил бы соседние, — его номером.
+pub fn exact(text: &str) -> alloc::string::String {
+    use core::fmt::Write as _;
+    let mut out = alloc::string::String::with_capacity(text.len());
+    for c in text.chars() {
+        if visible(c) || matches!(c, '\n' | '\t') {
+            out.push(c);
+        } else {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+        }
+    }
+    out
+}
+
 /// Чужой текст для показа: не длиннее `max` знаков, непоказуемое — `?`.
 pub fn shown(text: &str, max: usize) -> alloc::string::String {
     text.trim()

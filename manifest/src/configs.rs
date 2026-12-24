@@ -120,6 +120,61 @@ pub fn check_text(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Строки, которые ушли (`-`) и пришли (`+`), с номером места. `cells` —
+/// предел таблицы сравнения (по 4 байта): место, которому её не хватило, уходит
+/// и приходит целиком.
+pub fn diff(old: &str, new: &str, cells: usize) -> String {
+    let lines = |t| str::split_terminator(t, '\n').collect::<Vec<&str>>();
+    let (a, b) = (lines(old), lines(new));
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (x, y) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    // Длина общей подпоследовательности хвостов.
+    let w = y.len() + 1;
+    let big = (x.len() + 1).saturating_mul(w) > cells;
+    let mut common = alloc::vec![0u32; if big { 0 } else { (x.len() + 1) * w }];
+    if !big {
+        for i in (0..x.len()).rev() {
+            for j in (0..y.len()).rev() {
+                common[i * w + j] = if x[i] == y[j] {
+                    common[(i + 1) * w + j + 1] + 1
+                } else {
+                    common[(i + 1) * w + j].max(common[i * w + j + 1])
+                };
+            }
+        }
+    }
+    let (mut i, mut j, mut out, mut inside) = (0, 0, String::new(), false);
+    while i < x.len() || j < y.len() {
+        if !big && i < x.len() && j < y.len() && x[i] == y[j] {
+            (i, j, inside) = (i + 1, j + 1, false);
+            continue;
+        }
+        if !inside {
+            out.push_str(&alloc::format!("@ line {}\n", head + i + 1));
+            inside = true;
+        }
+        let del = j == y.len()
+            || i < x.len() && (big || common[(i + 1) * w + j] >= common[i * w + j + 1]);
+        if del {
+            out.push_str(&alloc::format!("-{}\n", x[i]));
+            i += 1;
+        } else {
+            out.push_str(&alloc::format!("+{}\n", y[j]));
+            j += 1;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("only the end of the file or line ends differ\n");
+    }
+    out
+}
+
 /// Убирает запись о файле `base`; `false` — её не было.
 pub fn remove(entries: &mut Vec<Edit>, program: &str, path: &str, base: &Sha) -> bool {
     let before = entries.len();

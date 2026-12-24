@@ -2,7 +2,8 @@
 
 use wsos_approval::plan::Plan;
 use wsos_approval::proposals::{
-    DECIDED, Queue, State, TERM_US, Task, WAITING, WAITING_PER_KEY, consequences, proposable, split,
+    DECIDED, Queue, State, TERM_US, Task, WAITING, WAITING_PER_KEY, consequences, proposable,
+    proposable_with, split, takes_text,
 };
 use wsos_manifest::commands::{COMMANDS, Code, Effect, Id, Level};
 use wsos_manifest::json::Json;
@@ -130,10 +131,13 @@ fn only_what_a_person_may_delegate() {
     ] {
         assert_eq!(proposable(no).unwrap_err().code, code, "{no}");
     }
-    // По всей таблице: предложить можно только уровень «готовит» без stdin.
+    // По всей таблице: предложить можно только уровень «готовит», а с данными на
+    // stdin — одну `config set`, и не шагом плана.
     for c in COMMANDS {
         let expected = c.level == Level::Approve && !c.args.contains('<');
         assert_eq!(proposable(c.words).is_ok(), expected, "{}", c.words);
+        let with_text = proposable_with(c.words).is_ok_and(|call| takes_text(&call));
+        assert_eq!(with_text, c.words == "config set", "{}", c.words);
     }
 }
 
@@ -191,7 +195,7 @@ fn plan_waits_in_the_same_queue() {
 fn shown(q: &mut Queue, n: u32, facts: &[String], now: u64) -> String {
     let p = q.list(now).iter().find(|p| p.n == n).unwrap().clone();
     let mut j = Json::answer();
-    p.json(&mut j, "agent key", true, facts, now);
+    p.json(&mut j, "agent key", true, facts, None, now);
     j.end()
 }
 
@@ -208,7 +212,7 @@ fn the_answer_names_every_state() {
         "{\"schema\":1,\"n\":1,\"state\":\"waiting\",\"code\":\"c0de\",\"kind\":\"command\",\
          \"command\":\"restart web\",\"by\":\"agent key\",\"own\":true,\"why\":\"it \\\"hangs\\\"\",\
          \"consequences\":[\"can be undone by another command\",\"restarts programs\"],\
-         \"revision\":7,\"expires_in_s\":5,\"result\":\"\"}\n"
+         \"diff\":null,\"revision\":7,\"expires_in_s\":5,\"result\":\"\"}\n"
     );
     // Решённое больше не истекает.
     q.approve(first, "c0de", &OWNER, 7, 1).unwrap();
@@ -332,5 +336,32 @@ fn the_person_sees_what_a_command_does() {
     assert_eq!(
         (e.code, e.text.as_str()),
         (Code::Usage, "the command is too long")
+    );
+}
+
+#[test]
+fn text_of_a_file_waits_and_goes_with_the_decision() {
+    let mut q = Queue::new();
+    let set = |text: &str| Task::WithText("config set web /app/a.conf".into(), text.into());
+    let add = |q: &mut Queue, text| {
+        q.add(AGENT, set(text), "", 7, "c0de".into(), 1)
+            .map(|p| p.n)
+    };
+    let first = add(&mut q, "one\n").unwrap();
+    // Тот же файл с другим текстом — другое предложение.
+    let second = add(&mut q, "two\n").unwrap();
+    assert_eq!(add(&mut q, "two\n").unwrap_err().code, Code::Already);
+    let p = q.approve(first, "c0de", &OWNER, 7, 2).unwrap();
+    assert_eq!(p.text.as_deref(), Some("one\n"));
+    q.finish(first, Ok("done"));
+    q.reject(second, 3).unwrap();
+    assert!(q.list(4).iter().all(|p| p.text.is_none()));
+}
+
+#[test]
+fn a_file_is_shown_whole() {
+    assert_eq!(
+        wsos_approval::exact("a\tb\n\u{202e}x\r\u{1b}[2K я\n"),
+        "a\tb\n\\u{202e}x\\u{d}\\u{1b}[2K я\n"
     );
 }

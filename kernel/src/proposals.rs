@@ -11,11 +11,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use wsos_approval::plan::{self, Check, Mark, Plan, Report};
-use wsos_approval::proposals::{Proposal, Queue, State, Task, consequences, proposable, split};
+use wsos_approval::proposals::{
+    Proposal, Queue, State, Task, consequences, proposable, proposable_with, split, takes_text,
+};
 use wsos_manifest::commands::{Code, Id, Refusal, parse};
 use wsos_manifest::json::Json;
 
 static QUEUE: IrqMutex<Queue> = IrqMutex::new("proposals", Queue::new());
+
+/// Таблица сравнения конфигов — не больше 512 КиБ кучи.
+const DIFF_CELLS: usize = 1 << 17;
 
 fn now() -> u64 {
     crate::time::uptime_us()
@@ -27,28 +32,42 @@ fn audit(n: u32, key: &[u8; 32], what: &str) {
     crate::audit::record("proposal", &alloc::format!("{n} {who} {what}"));
 }
 
-/// `propose КОМАНДА [--why ПОЯСНЕНИЕ]`.
-pub fn propose(key: [u8; 32], text: &str) -> Result<String, Refusal> {
+/// Нужны ли команде `propose` данные со stdin.
+pub fn wants_text(what: &str) -> bool {
+    proposable_with(split(what).0).is_ok_and(|c| takes_text(&c))
+}
+
+/// `propose КОМАНДА [--why ПОЯСНЕНИЕ]`; `data` — данные команды.
+pub fn propose(key: [u8; 32], text: &str, data: Option<String>) -> Result<String, Refusal> {
     let (line, why) = split(text);
     // В оболочке без `now` это только подсказка.
     let line = if line == "reboot" { "reboot now" } else { line };
-    proposable(line)?;
+    let call = proposable_with(line)?;
+    let task = match data {
+        None => Task::Command(proposable(line).map(|_| line.into())?),
+        Some(text) => {
+            crate::configs::acceptable(&call.args(), &text)?;
+            Task::WithText(line.into(), text.into())
+        }
+    };
     let mut code = [0u8; 4];
     crate::rng::fill(&mut code).map_err(|_| "no random numbers for the code")?;
     let code = alloc::format!("{:08x}", u32::from_be_bytes(code));
     let revision = crate::status::current_revision();
     let p = QUEUE
         .lock()
-        .add(key, Task::Command(line.into()), why, revision, code, now())?
+        .add(key, task, why, revision, code, now())?
         .clone();
-    audit(p.n, &key, &alloc::format!("proposes: {}", p.line));
+    let sha = p.text.as_deref().map(crate::configs::sha);
+    let sha = sha.map_or(String::new(), |s| alloc::format!(" SHA256:{s}"));
+    audit(p.n, &key, &alloc::format!("proposes: {}{sha}", p.line));
     log!(
         "console",
         "proposal {} waits for a decision: {}",
         p.n,
         p.line
     );
-    let mut t = show(&p, &key);
+    let mut t = show(&p, &key, None);
     let _ = writeln!(
         t,
         "not executed: a person approves it with another key: ssh HOST approve {} {}",
@@ -62,9 +81,27 @@ fn visible(p: &Proposal, key: Option<&[u8; 32]>, may: &impl Fn(&str) -> bool) ->
     key.is_none_or(|k| p.by == *k) || p.lines().into_iter().all(may)
 }
 
-fn seen(key: Option<&[u8; 32]>, may: impl Fn(&str) -> bool) -> Vec<Proposal> {
+/// Что изменит новый текст файла: строками прежнего и нового. Прежний — только
+/// тому, кто вправе его прочитать; автору предложения такого права никто не давал.
+fn diff(p: &Proposal, may: &impl Fn(&str) -> bool) -> Option<String> {
+    let text = p.text.as_deref()?;
+    let call = parse(&p.line).ok()?;
+    let args = call.args();
+    let [prog, path, ..] = args[..] else {
+        return None;
+    };
+    if !may(&alloc::format!("config get {prog} {path}")) {
+        return None;
+    }
+    let old = crate::configs::get(prog, path, false).ok()?;
+    Some(wsos_approval::exact(&wsos_manifest::configs::diff(
+        &old, text, DIFF_CELLS,
+    )))
+}
+
+fn seen(key: Option<&[u8; 32]>, may: &impl Fn(&str) -> bool) -> Vec<Proposal> {
     let all = QUEUE.lock().list(now()).to_vec();
-    all.into_iter().filter(|p| visible(p, key, &may)).collect()
+    all.into_iter().filter(|p| visible(p, key, may)).collect()
 }
 
 /// `proposals --json`; `may` — может ли этот ключ выполнить команду.
@@ -73,23 +110,23 @@ pub fn json(key: Option<[u8; 32]>, may: impl Fn(&str) -> bool) -> String {
     j.key("boot_id").str(&crate::status::boot_id());
     j.key("revision").num(crate::status::current_revision());
     j.key("proposals").arr(|j| {
-        for p in seen(key.as_ref(), may) {
-            let facts = facts(&p);
+        for p in seen(key.as_ref(), &may) {
+            let (facts, diff) = (facts(&p), diff(&p, &may));
             let by = crate::keys::fingerprint(&p.by);
-            j.obj(|j| p.json(j, &by, key == Some(p.by), &facts, now()));
+            j.obj(|j| p.json(j, &by, key == Some(p.by), &facts, diff.as_deref(), now()));
         }
     });
     j.end()
 }
 
 pub fn text(key: Option<[u8; 32]>, may: impl Fn(&str) -> bool) -> String {
-    let list = seen(key.as_ref(), may);
+    let list = seen(key.as_ref(), &may);
     if list.is_empty() {
         return String::from("no proposals since boot\n");
     }
     let mut t = String::new();
     for p in &list {
-        t.push_str(&show(p, key.as_ref().unwrap_or(&[0; 32])));
+        t.push_str(&show(p, key.as_ref().unwrap_or(&[0; 32]), diff(p, &may)));
         if p.state == State::Waiting && key != Some(p.by) {
             let _ = writeln!(t, "  approve:  approve {} {}", p.n, p.code);
         }
@@ -98,7 +135,7 @@ pub fn text(key: Option<[u8; 32]>, may: impl Fn(&str) -> bool) -> String {
     t
 }
 
-fn show(p: &Proposal, key: &[u8; 32]) -> String {
+fn show(p: &Proposal, key: &[u8; 32], diff: Option<String>) -> String {
     let mut t = alloc::format!("proposal {}: {}", p.n, p.state.name());
     if p.state == State::Waiting {
         let left = p.expires_us.saturating_sub(now()) / 60_000_000;
@@ -113,6 +150,20 @@ fn show(p: &Proposal, key: &[u8; 32]) -> String {
     if p.state == State::Waiting {
         for fact in facts(p) {
             let _ = writeln!(t, "  - {fact}");
+        }
+        if let Some(text) = p.text.as_deref() {
+            let _ = writeln!(
+                t,
+                "  new file: {} bytes, SHA256 {}",
+                text.len(),
+                crate::configs::sha(text)
+            );
+        }
+        if p.text.is_some() && diff.is_none() {
+            let _ = writeln!(t, "  its changes are shown to a key that may read the file");
+        }
+        for line in diff.iter().flat_map(|d| d.lines()) {
+            let _ = writeln!(t, "    {line}");
         }
     }
     if let Some((plan, report)) = &p.plan {
@@ -160,6 +211,7 @@ fn command_facts(line: &str) -> Vec<String> {
         | Id::Noexec
         | Id::Outbound
         | Id::EnvSet
+        | Id::ConfigSet
         | Id::ConfigReset
         | Id::EnvDel => {
             if let Some(name) = args.first() {
@@ -291,7 +343,7 @@ pub fn propose_plan(key: [u8; 32], text: &str) -> Result<String, Refusal> {
         p.n,
         p.line
     );
-    let mut t = show(&p, &key);
+    let mut t = show(&p, &key, None);
     let _ = writeln!(
         t,
         "not executed: a person approves it with another key: ssh HOST approve {} {}",
@@ -351,18 +403,18 @@ pub fn plan_text(
     json: bool,
     may: impl Fn(&str) -> bool,
 ) -> Result<String, Refusal> {
-    let list = seen(key.as_ref(), may);
+    let list = seen(key.as_ref(), &may);
     let p = list
         .iter()
         .rev()
         .find(|p| p.plan.is_some() && n.is_none_or(|n| p.n == n))
         .ok_or_else(|| Code::NotFound.with("there is no such plan"))?;
     if !json {
-        return Ok(show(p, key.as_ref().unwrap_or(&[0; 32])));
+        return Ok(show(p, key.as_ref().unwrap_or(&[0; 32]), None));
     }
     let mut j = Json::answer();
     let by = crate::keys::fingerprint(&p.by);
-    p.json(&mut j, &by, key == Some(p.by), &facts(p), now());
+    p.json(&mut j, &by, key == Some(p.by), &facts(p), None, now());
     if let Some((plan, report)) = &p.plan {
         j.key("goal").str(&plan.goal);
         j.key("release").opt(plan.release.as_deref());
@@ -652,6 +704,7 @@ fn read_kept(text: &str) -> Option<(Proposal, [u8; 32])> {
         n,
         code,
         line: alloc::format!("plan of {} steps", plan.steps.len()),
+        text: None,
         why: String::new(),
         by,
         expires_us: 0,

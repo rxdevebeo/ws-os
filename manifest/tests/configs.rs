@@ -292,3 +292,24 @@ fn check_output_is_bounded_and_searched_whole() {
     assert!(!quiet.found());
     assert!(quiet.text().contains("not asked for"));
 }
+
+#[test]
+fn differences() {
+    assert_eq!(diff("a\nb\nc\n", "a\nx\nc\n", 1000), "@ line 2\n-b\n+x\n");
+    assert_eq!(
+        diff("a\nb\nc\nd\n", "b\nc\ne\nd\n", 1000),
+        "@ line 1\n-a\n@ line 4\n+e\n"
+    );
+    assert_eq!(diff("", "a\n", 1000), "@ line 1\n+a\n");
+    assert_eq!(
+        diff("a\n", "a", 1000),
+        "only the end of the file or line ends differ\n"
+    );
+    // Таблицы не хватило: место целиком, но ни одна строка не потеряна.
+    assert_eq!(
+        diff("a\nb\nc\nd\n", "b\nc\ne\nd\n", 4),
+        "@ line 1\n-a\n-b\n-c\n+b\n+c\n+e\n"
+    );
+    // Конец строки Windows — тоже отличие.
+    assert_eq!(diff("a\nb\n", "a\r\nb\n", 1000), "@ line 1\n-a\n+a\r\n");
+}

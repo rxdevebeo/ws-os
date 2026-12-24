@@ -201,11 +201,12 @@
             "own": {"type": "boolean"},
             "why": {"$ref": "#/$defs/text"},
             "consequences": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+            "diff": {"type": ["string", "null"]},
             "revision": {"type": "integer", "minimum": 1},
             "expires_in_s": {"type": "integer", "minimum": 0},
             "result": {"$ref": "#/$defs/text"}
           },
-          "required": ["n", "state", "code", "kind", "command", "by", "own", "why", "consequences", "revision", "expires_in_s", "result"]
+          "required": ["n", "state", "code", "kind", "command", "by", "own", "why", "consequences", "diff", "revision", "expires_in_s", "result"]
         }
       }
     },
@@ -224,6 +225,7 @@
       "own": {"type": "boolean"},
       "why": {"$ref": "#/$defs/text"},
       "consequences": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+      "diff": {"type": ["string", "null"]},
       "revision": {"type": "integer", "minimum": 1},
       "expires_in_s": {"type": "integer", "minimum": 0},
       "result": {"$ref": "#/$defs/text"},
@@ -254,7 +256,7 @@
         }
       }
     },
-    "required": ["schema", "n", "state", "code", "kind", "command", "by", "own", "why", "consequences", "revision", "expires_in_s", "result", "goal", "release", "steps", "checks"]
+    "required": ["schema", "n", "state", "code", "kind", "command", "by", "own", "why", "consequences", "diff", "revision", "expires_in_s", "result", "goal", "release", "steps", "checks"]
   },
   "commands": {
     "type": "object",

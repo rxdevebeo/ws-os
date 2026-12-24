@@ -13,6 +13,7 @@ use crate::net::{self, tcp};
 use crate::timer::sleep_ms;
 use crate::{config, metrics, serial, time};
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::fmt::Write as _;
 use core::net::IpAddr;
 use embassy_futures::select::{Either, select};
@@ -248,6 +249,8 @@ struct Out<'a, 'g> {
     session: u64,
     /// Одна команда (`ssh host команда`): stdin канала — её данные.
     exec: bool,
+    /// Данные подтверждённого предложения: команда берёт их вместо stdin.
+    given: Option<Arc<str>>,
 }
 
 impl Out<'_, '_> {
@@ -301,6 +304,7 @@ pub async fn exec(
         key,
         session,
         exec: true,
+        given: None,
     };
     run(&mut out, command.trim()).await.unwrap_or(1)
 }
@@ -320,6 +324,7 @@ pub async fn shell(
         key,
         session,
         exec: false,
+        given: None,
     };
     let _ = shell_loop(&mut out).await;
     0
@@ -680,6 +685,7 @@ async fn approve_plan(
         key: out.key,
         session: out.session,
         exec: true,
+        given: None,
     };
     crate::executor::spawn(crate::proposals::run_plan(p, key, async move |line: &str| {
         // Права — при каждом шаге: ключ могли отозвать посреди плана.
@@ -822,7 +828,13 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         }
         Id::Propose => {
             let (_, what) = command.split_once(char::is_whitespace).ok_or_else(misuse)?;
-            text = crate::proposals::propose(session_key(out)?, what)?;
+            let key = session_key(out)?;
+            let data = if crate::proposals::wants_text(what) {
+                Some(stdin(out, command, wsos_manifest::configs::MAX_FILE).await?)
+            } else {
+                None
+            };
+            text = crate::proposals::propose(key, what, data)?;
         }
         Id::Proposals => {
             let may = |line: &str| may_run(out, line);
@@ -857,7 +869,9 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
                     return Err(e.into());
                 }
                 record(out, "ssh-command", &p.line);
+                out.given = p.text;
                 let done = alloc::boxed::Box::pin(execute(out, &inner)).await;
+                out.given = None;
                 match &done {
                     Ok(text) => crate::proposals::finish(n, Ok(text)),
                     Err(Stop::Refused(e)) => crate::proposals::finish(n, Err(e)),
@@ -1331,6 +1345,9 @@ async fn decide_out(approve: bool, channel: &str, what: &str) -> Result<String, 
 
 /// Данные команды из stdin; в оболочке их взять неоткуда.
 async fn stdin(out: &mut Out<'_, '_>, command: &str, max: usize) -> Result<String, Refusal> {
+    if let Some(text) = out.given.take() {
+        return Ok(String::from(&*text));
+    }
     exec_only(out, command)?;
     read_stdin(out, max)
         .await

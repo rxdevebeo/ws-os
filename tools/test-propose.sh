@@ -6,6 +6,8 @@
 #   - отказ: свой ключ, ключ без права на команду, неверный код, повтор,
 #     изменившееся состояние, переполнение, неподходящая команда;
 #   - подтверждение администратором выполняет команду, агент видит итог;
+#   - новый текст конфига: человек видит разницу до решения, автор без права на
+#     файл — нет; проверку config_check не прошёл — файл прежний;
 #   - перезагрузка снимает предложения; обе стороны — в журнале.
 # Истёкший срок — в тестах крейта (manifest/tests/proposals.rs).
 set -euo pipefail
@@ -39,16 +41,23 @@ command = ["/bin/bun", "/app/app.js"]
 profile = "bun"
 port = 3000
 config = ["/app/app.conf"]
+config_check = ["/bin/bun", "/app/check.js"]
 EOF
 echo one >"$work/app/app.conf"
+cat >"$work/app/check.js" <<'EOF'
+const text = await Bun.file("/app/app.conf").text();
+if (text.includes("broken")) { console.error("app.conf: broken"); process.exit(1); }
+EOF
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$work/app")
 export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=600 APP_PORT=3000 \
     DATA_DISK=$work/data.img
+# Данные команды — файл $data.
+data=/dev/null
 as() {
     local key=$1
     shift
     timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$keys/$key" wsos@127.0.0.1 "$@" </dev/null
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$keys/$key" wsos@127.0.0.1 "$@" <"$data"
 }
 field() { python3 -I -c 'import json, sys; v = json.load(sys.stdin); print(eval(sys.argv[1]))' "$1" <<<"$out"; }
 list() {
@@ -130,9 +139,8 @@ as client rules | grep -q noexec && fail "устаревшее предложе�
 # Правка файла настроек без перезапуска — тоже другое состояние.
 propose restart app
 before=$pid
-echo two | timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$keys/client" wsos@127.0.0.1 \
-    config set app /app/app.conf --no-restart >/dev/null || fail "config set"
+echo two >"$work/new.conf"
+data=$work/new.conf as client config set app /app/app.conf --no-restart >/dev/null || fail "config set"
 refused stale client approve "$n" "$code"
 answers
 [[ $pid == "$before" ]] || fail "предложение выполнено после правки файла настроек"
@@ -141,7 +149,41 @@ as agent reject "$n" >/dev/null || fail "reject"
 refused already client approve "$n" "$code"
 echo "ok   изменившееся состояние и отозванное предложение — отказ"
 
-# 5. Переполнение.
+# 5. Новый текст конфига: на сервере сейчас «two».
+printf 'two\nthree \u202e\n' >"$work/new.conf"
+data=$work/new.conf propose config set app /app/app.conf --why "add three"
+grep -q "its changes are shown to a key that may read the file" <<<"$out" && ! grep -q "+three" <<<"$out" || fail "предложение конфига: $out"
+[[ $(as client config get app /app/app.conf) == two ]] || fail "конфиг изменён без подтверждения"
+out=$(as client proposals)
+grep -qF '    +three \u{202e}' <<<"$out" && ! grep -q '^    [-+]two' <<<"$out" || fail "разница: $out"
+grep -q "SHA256 $(sha256sum "$work/new.conf" | cut -d' ' -f1)" <<<"$out" || fail "сумма нового файла: $out"
+list client
+[[ $(field 'v["proposals"][-1]["diff"] == "@ line 2\n+three \\u{202e}\n"') == True ]] || fail "diff: $out"
+list agent
+[[ $(field 'v["proposals"][-1]["diff"]') == None ]] || fail "автор видит чужой файл: $out"
+before=$pid
+out=$(as client approve "$n" "$code") || fail "approve config set: $out"
+as client config get app /app/app.conf | cmp - "$work/new.conf" || fail "конфиг не тот, что предложен"
+for _ in {1..30}; do
+    answers
+    [[ $pid != "$before" ]] && break
+    sleep 1
+done
+[[ $pid != "$before" ]] || fail "программа не перезапущена: $out"
+echo broken >"$work/bad.conf"
+data=$work/bad.conf propose config set app /app/app.conf
+out=$(as client approve "$n" "$code") && fail "принят негодный конфиг: $out"
+as client config get app /app/app.conf | cmp - "$work/new.conf" || fail "негодный конфиг поставлен"
+list agent
+[[ $(field 'v["proposals"][-1]["state"]') == failed ]] || fail "итог негодного конфига: $out"
+data=$work/bad.conf refused denied agent config set app /app/app.conf
+data=$work/bad.conf propose config set app /app/app.conf --no-restart
+data=/dev/null refused already client approve "$((n - 1))" "$code"
+as agent reject "$n" >/dev/null || fail "reject"
+out=$(data=$work/bad.conf as agent propose config set app /app/none.conf) && fail "принят необъявленный файл: $out"
+echo "ok   новый конфиг: человек видит разницу до решения, ставится ровно предложенный, негодный — нет"
+
+# 6. Переполнение.
 for i in 1 2 3 4; do propose ban "198.51.100.$i"; done
 refused busy agent propose ban 198.51.100.5
 echo "ok   у ключа не больше четырёх ожидающих предложений"
@@ -155,7 +197,7 @@ python3 -I tools/console-schema.py error <<<"$out" || fail "предел час�
 refused no-release client release cancel
 echo "ok   предел частоты: отказ со сроком, у администратора предела нет"
 
-# 6. Перезагрузка по предложению; остальные не переживают её.
+# 7. Перезагрузка по предложению; остальные не переживают её.
 as agent reject "$n" >/dev/null || fail "reject"
 propose reboot
 out=$(as client approve "$n" "$code") || fail "approve reboot: $out"

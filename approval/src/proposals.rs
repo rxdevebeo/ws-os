@@ -10,14 +10,18 @@
 //! План задачи ([`crate::plan`]) стоит в той же очереди; его код — начало
 //! SHA-256 текста.
 //!
+//! Из команд с данными на stdin предлагают только `config set`: её текст стоит
+//! в предложении целиком, и до решения человек видит, что изменится.
+//!
 //! Подтвердить можно один раз и только другим ключом; права этого ключа на
 //! команду проверяет консоль.
 
 use crate::plan::{Plan, Report};
 use crate::{shown, visible};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use wsos_manifest::commands::{Call, Code, Level, Refusal, parse};
+use wsos_manifest::commands::{Call, Code, Id, Level, Refusal, parse};
 use wsos_manifest::json::Json;
 
 /// Предложение ждёт не дольше, мкс.
@@ -64,6 +68,8 @@ pub struct Proposal {
     pub code: String,
     /// Команда, как её выполнит консоль; у плана — сколько в нём шагов.
     pub line: String,
+    /// Данные команды: новый текст файла у `config set`. Решённому не нужен.
+    pub text: Option<Arc<str>>,
     /// План и его отчёт.
     pub plan: Option<(Plan, Report)>,
     /// Слова предложившего: сервер им не верит и только показывает.
@@ -80,6 +86,8 @@ pub struct Proposal {
 #[derive(Debug, Clone)]
 pub enum Task {
     Command(String),
+    /// Команда и её данные.
+    WithText(String, Arc<str>),
     Plan(Plan),
 }
 
@@ -98,8 +106,24 @@ pub fn split(text: &str) -> (&str, &str) {
     }
 }
 
-/// Можно ли предложить такую строку.
+/// Предлагают ли команду вместе с её данными.
+pub fn takes_text(call: &Call) -> bool {
+    call.command.id == Id::ConfigSet
+}
+
+/// Можно ли предложить такую строку без данных: шаг плана и простая команда.
 pub fn proposable(line: &str) -> Result<Call, Refusal> {
+    let call = proposable_with(line)?;
+    if takes_text(&call) {
+        return Err(Code::Denied.with(
+            "config set is proposed on its own, not as a step: propose config set … < FILE",
+        ));
+    }
+    Ok(call)
+}
+
+/// [`proposable`] или команда, данные которой придут следом ([`takes_text`]).
+pub fn proposable_with(line: &str) -> Result<Call, Refusal> {
     if line.len() > LINE {
         return Err(Code::Usage.with("the command is too long"));
     }
@@ -127,7 +151,7 @@ pub fn proposable(line: &str) -> Result<Call, Refusal> {
             )));
         }
     }
-    if c.args.contains('<') {
+    if c.args.contains('<') && !takes_text(&call) {
         return Err(Code::Denied.with(alloc::format!(
             "{} reads data from stdin and cannot be proposed: a person runs it",
             c.words
@@ -151,6 +175,9 @@ impl Queue {
         for p in &mut self.list {
             if p.state == State::Waiting && now >= p.expires_us {
                 p.state = State::Expired;
+            }
+            if p.state != State::Waiting {
+                p.text = None;
             }
         }
         let old = |p: &Proposal| match p.state {
@@ -178,18 +205,21 @@ impl Queue {
         now: u64,
     ) -> Result<&Proposal, Refusal> {
         self.settle(now);
-        let (line, plan) = match task {
-            Task::Command(line) => (line, None),
+        let (line, text, plan) = match task {
+            Task::Command(line) => (line, None, None),
+            Task::WithText(line, text) => (line, Some(text), None),
             Task::Plan(plan) => {
                 let report = Report::new(&plan);
                 (
                     alloc::format!("plan of {} steps", plan.steps.len()),
+                    None,
                     Some((plan, report)),
                 )
             }
         };
         let same = |p: &Proposal| {
             p.line == line
+                && p.text == text
                 && p.revision == revision
                 && p.plan.as_ref().map(|x| &x.0) == plan.as_ref().map(|x| &x.0)
         };
@@ -216,6 +246,7 @@ impl Queue {
             n: self.last,
             code,
             line,
+            text,
             plan,
             why: shown(why, WHY).replace('\n', " "),
             by,
@@ -340,8 +371,16 @@ impl Proposal {
         }
     }
 
-    /// Поля предложения; `by` и `facts` — от ядра.
-    pub fn json(&self, j: &mut Json, by: &str, own: bool, facts: &[String], now: u64) {
+    /// Поля предложения; `by`, `facts` и `diff` — от ядра.
+    pub fn json(
+        &self,
+        j: &mut Json,
+        by: &str,
+        own: bool,
+        facts: &[String],
+        diff: Option<&str>,
+        now: u64,
+    ) {
         j.key("n").num(self.n);
         j.key("state").str(self.state.name());
         j.key("code").str(&self.code);
@@ -354,6 +393,7 @@ impl Proposal {
         j.key("by").str(by).key("own").bool(own);
         j.key("why").str(&self.why);
         j.key("consequences").strs(facts);
+        j.key("diff").opt(diff);
         j.key("revision").num(self.revision);
         let left = match self.state {
             State::Waiting => self.expires_us.saturating_sub(now) / 1_000_000,

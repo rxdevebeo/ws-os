@@ -51,6 +51,21 @@ fn hash(data: &[u8]) -> Sha {
     sha2::Sha256::digest(data).into()
 }
 
+/// SHA-256 текста — словами.
+pub fn sha(text: &str) -> String {
+    configs::hex(&hash(text.as_bytes()))
+}
+
+/// Можно ли поставить такой текст: файл объявлен, текст годится. Остальное —
+/// при самой `config set`.
+pub fn acceptable(args: &[&str], text: &str) -> Result<(), Refusal> {
+    let [program, path, ..] = args else {
+        return Err(Code::Usage.with("config set PROGRAM PATH"));
+    };
+    target(program, path)?;
+    configs::check_text(text).map_err(|e| Code::BadInput.with(e))
+}
+
 /// Файл выпуска поколения.
 fn release_file(generation: u32, path: &str) -> Option<&'static [u8]> {
     if !crate::fs::is_release_path(generation, path, crate::fs::Place::File) {

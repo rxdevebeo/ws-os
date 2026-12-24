@@ -257,6 +257,13 @@ ssh HOST reject 3
 - One command of level `approve` (`commands`) without stdin data can be
   proposed. Keys, secrets, writing a release, `approve` and `propose` itself
   cannot.
+- The exception is `config set`: the new text of a config file is proposed as a
+  whole, `ssh HOST propose config set db /app/my.cnf --why "…" < my.cnf`.
+  `proposals` shows the lines that go (`-`) and come (`+`) against the file in
+  use, to a key that may read the file; characters that do not show are written
+  as `\u{…}`. `config_check` runs after confirmation, as with a direct
+  `config set`: a file that fails it changes nothing. It cannot be a step of a
+  plan.
 - At most 16 proposals wait, at most 4 from one key. A proposer sees their own,
   others see those they could confirm.
 - The journal has `proposal` records with the key: who proposed, who decided and

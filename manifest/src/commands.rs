@@ -271,7 +271,7 @@ commands! {
     Exit "exit" "" Base Read Nothing Agent Text;
     Quit "quit" "" Base Read Nothing Agent Text;
 
-    Propose "propose" "COMMAND [--why TEXT]" Propose Undo Nothing Agent Outcome;
+    Propose "propose" "COMMAND [--why TEXT] [< FILE]" Propose Undo Nothing Agent Outcome;
     Plan "plan" "[N]" Base Read Nothing Agent Own;
     PlanCheck "plan check" "< FILE" Propose Read Nothing Agent Outcome;
     PlanPropose "plan propose" "< FILE" Propose Undo Nothing Agent Outcome;
