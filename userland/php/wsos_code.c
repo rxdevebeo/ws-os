@@ -31,7 +31,7 @@ ZEND_DECLARE_MODULE_GLOBALS(wsos_code)
 #endif
 
 PHP_INI_BEGIN()
-    STD_PHP_INI_ENTRY("wsos.code_dirs", "/app:/usr/share/php84", PHP_INI_SYSTEM, OnUpdateString, dirs, zend_wsos_code_globals, wsos_code_globals)
+    STD_PHP_INI_ENTRY("wsos.code_dirs", "/app:/usr/share/php84:/share/mariadb/seed.php", PHP_INI_SYSTEM, OnUpdateString, dirs, zend_wsos_code_globals, wsos_code_globals)
     STD_PHP_INI_ENTRY("wsos.code_schemes", "", PHP_INI_SYSTEM, OnUpdateString, schemes, zend_wsos_code_globals, wsos_code_globals)
 PHP_INI_END()
 
