@@ -65,6 +65,46 @@ impl Pace {
     }
 }
 
+/// Доля времени ядра, которую вывод в порт может занимать постоянно, %.
+const SHARE_PERCENT: i64 = 2;
+/// Запас на всплеск, мкс работы порта: начало программы и итоги проверок —
+/// сотни строк подряд.
+const SAVED_US: i64 = 2_000_000;
+
+/// Сколько времени ядра забирает порт. Цена байта у машин разная: от долей
+/// микросекунды до ста, — поэтому считается время, а не строки.
+#[derive(Clone, Copy, Debug)]
+pub struct Share {
+    /// Запас, сотые доли микросекунды; меньше нуля — долг: последняя строка
+    /// стоила больше остатка.
+    left: i64,
+    at_us: u64,
+}
+
+impl Share {
+    #[expect(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self {
+            left: SAVED_US * 100,
+            at_us: 0,
+        }
+    }
+
+    /// Есть ли время на необязательный вывод.
+    pub fn left(&mut self, now: u64) -> bool {
+        let past = i64::try_from(now.saturating_sub(self.at_us)).unwrap_or(i64::MAX);
+        self.at_us = now;
+        self.left = self.left.saturating_add(past.saturating_mul(SHARE_PERCENT)).min(SAVED_US * 100);
+        self.left > 0
+    }
+
+    /// Вывод занял `us` микросекунд.
+    pub fn spent(&mut self, us: u64) {
+        let us = i64::try_from(us).unwrap_or(i64::MAX);
+        self.left = self.left.saturating_sub(us.saturating_mul(100));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +154,35 @@ mod tests {
         pace.sent(TX_FIFO);
         assert_eq!(pace.room(3_000_100, || false), 0);
         assert_eq!(pace.room(3_000_400, || false), 0);
+    }
+
+    /// Строки по 100 байт, `per_s` в секунду, байт стоит `byte_us`: сколько строк
+    /// вышло за `seconds` и сколько времени это заняло.
+    fn lines(byte_us: u64, per_s: u64, seconds: u64) -> (u64, u64) {
+        let (mut share, mut out, mut spent) = (Share::new(), 0, 0);
+        for i in 0..per_s * seconds {
+            if share.left(i * 1_000_000 / per_s) {
+                share.spent(100 * byte_us);
+                out += 1;
+                spent += 100 * byte_us;
+            }
+        }
+        (out, spent)
+    }
+
+    #[test]
+    fn a_dear_port_takes_a_small_share_of_the_core() {
+        // Hetzner: байт — выход в гипервизор, около 27 мкс.
+        let (out, spent) = lines(27, 100, 60);
+        // Запас, две сотых минуты и последняя строка.
+        assert!(spent <= 2_000_000 + 1_200_000 + 2700, "{spent}");
+        assert!(out > 500, "{out}");
+    }
+
+    #[test]
+    fn a_cheap_port_and_a_quiet_program_lose_nothing() {
+        assert_eq!(lines(1, 100, 60).0, 6000);
+        assert_eq!(lines(27, 5, 600).0, 3000);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_logrec::follow::{Follower, Next};
 use wsos_logrec::ring::Ring;
-use wsos_logrec::uart::{Pace, TX_FIFO};
+use wsos_logrec::uart::{Pace, Share, TX_FIFO};
 use wsos_logrec::{Fields, Format, Level, MAX_RECORD, Meta, Notice, Record, encode, set_unix};
 
 const COM1: u16 = 0x3F8;
@@ -41,6 +41,8 @@ pub const RING_SIZE: usize = 512 * 1024;
 /// Строк программ в COM1: в секунду и запас; длинная — за несколько
 /// (`user::OUT_LINE_UNIT`). Байт в порт — выход из виртуальной машины, и поток
 /// строк отнимал бы время у запросов. В кольце, в файле и в консоли они есть.
+/// Второй предел — время, которое порт и экран забирают у ядра ([`Share`]): у
+/// Hetzner сто строк в секунду стоили бы четверть CPU 0.
 const COM1_OUT_PER_S: u64 = 100;
 const COM1_OUT_BURST: u64 = 800;
 /// Пропущенных подряд за один захват лока.
@@ -156,6 +158,8 @@ struct Line {
     text: [u8; LINE_SIZE],
     len: usize,
     at: usize,
+    /// Строка программы, а не ядра.
+    output: bool,
 }
 
 impl Write for Line {
@@ -199,6 +203,9 @@ struct Output {
     /// Запас в миллионных строки и время пополнения.
     left: u64,
     at_us: u64,
+    /// Время, которое строки программ забирают у CPU 0. Строки ядра не в счёт:
+    /// счётчики раз в 10 с съели бы его целиком.
+    share: Share,
     /// Не выведено.
     held: Notice,
 }
@@ -213,7 +220,8 @@ impl Output {
         let refill = past.saturating_mul(COM1_OUT_PER_S);
         self.left = self.left.saturating_add(refill).min(COM1_OUT_BURST * 1_000_000);
         let price = 1_000_000 * crate::user::line_price(record.message.len());
-        let Some(left) = self.left.checked_sub(price) else {
+        let time = self.share.left(crate::time::uptime_us());
+        let Some(left) = self.left.checked_sub(price).filter(|_| time) else {
             self.held.add();
             return false;
         };
@@ -231,12 +239,14 @@ static LOG: IrqMutex<Log> = IrqMutex::new(
         out: Output {
             left: COM1_OUT_BURST * 1_000_000,
             at_us: 0,
+            share: Share::new(),
             held: Notice::new(),
         },
         line: Line {
             text: [0; LINE_SIZE],
             len: 0,
             at: 0,
+            output: false,
         },
     },
 );
@@ -294,11 +304,12 @@ impl Log {
                 continue;
             }
             self.line.clear();
+            self.line.output = record.output_of().is_some();
             if let Some(held) = self.out.held.due(record.uptime_us) {
                 let at = record.uptime_us / 1000;
                 let _ = writeln!(
                     self.line,
-                    "[{at:>8}] log: {held} program lines are not on this port: more than {COM1_OUT_PER_S} a second"
+                    "[{at:>8}] log: {held} program lines are not on this port: too many for it"
                 );
             }
             self.line.add(&record);
@@ -594,6 +605,8 @@ fn drain_with(budget_us: u64, wait: bool) -> bool {
         return true;
     }
     let mut now = crate::time::uptime_us();
+    // Время строк программ.
+    let mut spent = 0;
     let deadline = now + budget_us;
     let mut pace = *PACE.lock();
     // Байт в эмулируемый UART в VirtualBox стоит до ~100 мкс, поэтому время
@@ -610,7 +623,10 @@ fn drain_with(budget_us: u64, wait: bool) -> bool {
         if room == 0 {
             break true;
         }
-        let n = LOG.lock().pop(&mut chunk[..room.min(DRAIN_CHUNK)]);
+        let (n, output) = {
+            let mut log = LOG.lock();
+            (log.pop(&mut chunk[..room.min(DRAIN_CHUNK)]), log.line.output)
+        };
         if n == 0 {
             // Прочитано всё или пропущена пачка строк программ.
             now = crate::time::uptime_us();
@@ -626,13 +642,19 @@ fn drain_with(budget_us: u64, wait: bool) -> bool {
         }
         // И на экран: COM1 у облачного сервера может быть не виден.
         crate::fbcon::write(&chunk[..n]);
-        now = crate::time::uptime_us();
+        let before = core::mem::replace(&mut now, crate::time::uptime_us());
+        if output {
+            spent += now - before;
+        }
         if now >= deadline {
             break LOG.lock().pending();
         }
     };
     if wait {
         pace.forget();
+    } else if spent > 0 {
+        // Не больше срока: ядро могли отнять посреди вывода.
+        LOG.lock().out.share.spent(spent.min(budget_us));
     }
     *PACE.lock() = pace;
     DRAINING.store(false, Ordering::Release);
