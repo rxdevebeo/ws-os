@@ -41,7 +41,7 @@ host_ip() { hapi GET "/servers?label_selector=$label&name=$1" | field "d['server
 on() {
     local h=$1
     shift
-    ssh -F /dev/null -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
+    ssh -F /dev/null -o ServerAliveInterval=15 -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 "root@$h" "$@"
 }
 ubuntu() { # ubuntu ИМЯ ТИП... — сервер Ubuntu с нашим ключом

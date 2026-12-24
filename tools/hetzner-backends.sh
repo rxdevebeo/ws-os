@@ -40,7 +40,7 @@ pick() { # pick wsos|db ПОЛЕ: поле сервера стенда
 }
 address() { pick "${1:-wsos}" "['public_net']['ipv4']['ip']"; }
 on() { # on АДРЕС КОМАНДА: сервер с Ubuntu
-    ssh -F /dev/null -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/ssh/hosts" -o LogLevel=ERROR -o BatchMode=yes \
+    ssh -F /dev/null -o ServerAliveInterval=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/ssh/hosts" -o LogLevel=ERROR -o BatchMode=yes \
         -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath="$HOME/.ssh/wsos-be-%C" -o ControlPersist=60 -i "$SSH_KEY" "root@$1" "$2"
 }
 ready() { # Ubuntu отвечает и видит частную сеть

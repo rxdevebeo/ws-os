@@ -17,7 +17,7 @@ export PROFILE=${PROFILE:-release}
 stand=fsync app_js=volume.js app_manifest=manifests/volume.toml app_probe=/volume
 source tools/hetzner-stand.sh
 rescue_ssh() {
-    ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    ssh -F /dev/null -o ServerAliveInterval=15 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
         -o IdentitiesOnly=yes -i "$SSH_KEY" "root@$ip" "$@"
 }
 measure() { # measure ПОДПИСЬ

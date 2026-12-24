@@ -74,7 +74,7 @@ PY
     say "база слушает $base:25432"
 }
 db() { # db АДРЕС КОМАНДА
-    ssh -F /dev/null -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/ssh/db_hosts" -o LogLevel=ERROR \
+    ssh -F /dev/null -o ServerAliveInterval=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/ssh/db_hosts" -o LogLevel=ERROR \
         -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -i "$SSH_KEY" "root@$1" "$2"
 }
 

@@ -59,7 +59,7 @@ create_server() { # create_server ИМЯ → id
 
 export WSOS_SSH_DIR=$work/ssh WSOS_SECRETS_DIR=$work/secrets
 export WSOS_SSH_KEY=$work/ssh/client WSOS_KNOWN_HOSTS=$work/ssh/known_hosts
-gen() { ssh -F /dev/null -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/gen_known_hosts" -o LogLevel=ERROR -o BatchMode=yes -i "$SSH_KEY" "root@$gen_ip" "$@"; }
+gen() { ssh -F /dev/null -o ServerAliveInterval=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$work/gen_known_hosts" -o LogLevel=ERROR -o BatchMode=yes -i "$SSH_KEY" "root@$gen_ip" "$@"; }
 console() { timeout 120 ssh -F /dev/null -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$WSOS_KNOWN_HOSTS" -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$WSOS_SSH_KEY" "wsos@$ip" "$@"; }
 version() { curl --silent --max-time 2 "http://$ip:3000/" || true; }
 wait_version() { # wait_version ВЕРСИЯ СЕКУНД

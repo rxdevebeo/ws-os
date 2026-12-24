@@ -145,7 +145,7 @@ run() {
 
     # Что осталось на диске, видно только снаружи.
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
-    out=$(ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    out=$(ssh -F /dev/null -o ServerAliveInterval=15 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
         -o IdentitiesOnly=yes -i "$SSH_KEY" "root@$ip" python3 -I - <<'P'
 import os
 disk = os.path.realpath(next("/dev/disk/by-id/" + n for n in os.listdir("/dev/disk/by-id") if n.startswith("scsi-0HC_Volume_")))

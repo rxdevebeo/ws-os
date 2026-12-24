@@ -79,7 +79,7 @@ host=${2:-}
 # ~/.config/wsos/ssh (WSOS_SSH_DIR), и проверка строгая.
 rescue_known=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rescue_known_hosts
 mkdir -p "$(dirname "$rescue_known")"
-ssh_opts=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$rescue_known" -o HashKnownHosts=no
+ssh_opts=(-o ServerAliveInterval=15 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$rescue_known" -o HashKnownHosts=no
     -o HostKeyAlgorithms=ssh-ed25519 -o LogLevel=ERROR)
 # Сверить закреплённый ключ хоста с RESCUE_FINGERPRINT (если задан).
 pin_check() {
