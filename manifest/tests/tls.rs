@@ -1,4 +1,4 @@
-use wsos_manifest::tls::{CLOCK_SKEW_S, bundle, cert_info, date, days_from_civil, pem_blocks};
+use wsos_manifest::tls::{ACME_MAX_LIFE_S, CLOCK_SKEW_S, CertInfo, bundle, cert_info, date, days_from_civil, pem_blocks};
 
 const CERT: &str = include_str!("fixtures/tls-cert.pem");
 const KEY: &str = include_str!("fixtures/tls-key.pem");
@@ -224,4 +224,18 @@ fn ticket_keys() {
     for bad in ["zz", &"g".repeat(2 * KEY), &"a".repeat(2 * KEY - 1), "\n"] {
         assert!(parse(bad).is_empty(), "{bad:?}");
     }
+}
+
+/// От клиента ACME не принимается то, чего УЦ по ACME не выдаёт.
+#[test]
+fn acme_certificates_come_from_a_ca() {
+    let own = cert_info(&pem_blocks(CERT).unwrap()[0].der).unwrap();
+    assert!(own.not_from_acme().unwrap().contains("self-signed"));
+    let mut issued = CertInfo {
+        self_issued: false,
+        ..own
+    };
+    assert_eq!(issued.not_from_acme(), None);
+    issued.not_after = issued.not_before + ACME_MAX_LIFE_S + 1;
+    assert!(issued.not_from_acme().unwrap().contains("400 days"));
 }

@@ -79,7 +79,13 @@ pub struct CertInfo {
     pub not_after: i64,
     /// Имена DNS из `subjectAltName`, иначе CN.
     pub names: Vec<String>,
+    /// Выдан сам себе: издатель — тот же, что владелец.
+    pub self_issued: bool,
 }
+
+/// Срок сертификата от УЦ, больше которого не бывает: у публичных — 398 дней,
+/// у своих с ACME — обычно меньше.
+pub const ACME_MAX_LIFE_S: i64 = 400 * 86_400;
 
 /// Допуск расхождения часов, с: сертификат, выпущенный «только что» по
 /// часам удостоверяющего центра, принимается, даже если часы машины
@@ -91,6 +97,21 @@ impl CertInfo {
     /// `not_before ≤ now < not_after`, с допуском [`CLOCK_SKEW_S`] на начало.
     pub fn valid_at(&self, now: i64) -> bool {
         self.not_before <= now.saturating_add(CLOCK_SKEW_S) && now < self.not_after
+    }
+
+    /// Чем сертификат не похож на выпущенный УЦ по ACME; `None` — похож.
+    ///
+    /// Подпись ядро не проверяет: захваченный клиент ACME может назвать любого
+    /// издателя. Но сертификат на десять лет от него закрыл бы сайт надолго —
+    /// продлевать его никто бы не стал.
+    pub fn not_from_acme(&self) -> Option<&'static str> {
+        if self.self_issued {
+            Some("the certificate is self-signed, not from a CA")
+        } else if self.not_after.saturating_sub(self.not_before) > ACME_MAX_LIFE_S {
+            Some("the certificate is valid for more than 400 days: a CA does not issue such over ACME")
+        } else {
+            None
+        }
     }
 }
 
@@ -318,7 +339,7 @@ pub fn cert_info(der: &[u8]) -> Option<CertInfo> {
     }
     let (_serial, _, r) = tlv(rest)?;
     let (_sig_alg, _, r) = tlv(r)?;
-    let (_issuer, _, r) = tlv(r)?;
+    let (_, issuer, r) = tlv(r)?;
     let (0x30, validity, r) = tlv(r)? else {
         return None;
     };
@@ -347,6 +368,7 @@ pub fn cert_info(der: &[u8]) -> Option<CertInfo> {
         not_before,
         not_after,
         names,
+        self_issued: issuer == subject,
     })
 }
 

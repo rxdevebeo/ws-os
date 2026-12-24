@@ -954,6 +954,11 @@ async fn install(server: &str, text: &str, origin: Origin) -> Result<String, Str
     let name = terminator().ok_or("no TLS terminator in the manifest")?;
     let _kept = crate::user::keep_running(name);
     let b = tls::bundle(text, now())?;
+    if origin == Origin::Acme
+        && let Some(why) = b.info.not_from_acme()
+    {
+        return Err(String::from(why));
+    }
     let (names, file, label) = {
         let st = STATE.lock();
         let s = st
