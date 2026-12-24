@@ -193,6 +193,7 @@ impl Targets {
         self.check().map_err(|d| d.why)?;
         self.with(|list| {
             if what.contains('.') {
+                let what = &what.to_ascii_lowercase();
                 if !list.denied.contains(what) {
                     return Err(format!("{what} is not denied"));
                 }
@@ -219,7 +220,8 @@ impl Targets {
         self.check().map_err(|d| d.why)?;
         self.with(|list| {
             let host = if what.contains('.') {
-                what.to_string()
+                // Адреса хранятся строчными: иначе запрет ничего бы не запретил.
+                what.to_ascii_lowercase()
             } else {
                 host_of(list.targets.get(what).ok_or("no such address")?)
             };
@@ -501,6 +503,9 @@ mod tests {
         assert_eq!(no.status, 403);
         assert!(t.approve("b.example.com").is_err() && t.approve(&a).is_err());
         t.approve("a.example.com").unwrap();
+        t.deny("A.Example.com").unwrap();
+        assert!(t.add(&core, d, "https://a.example.com/3").is_err());
+        t.approve("A.example.com").unwrap();
         t.add(&core, d, "https://a.example.com/3").unwrap();
 
         std::fs::write(&path, "wsos-out targets\ntarget x\n").unwrap();

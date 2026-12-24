@@ -59,6 +59,9 @@ pub struct Customers {
     lists: Mutex<BTreeMap<String, (String, Arc<List>)>>,
     access: Mutex<BTreeMap<(String, String), Access>>,
     lanes: [Mutex<()>; LANES],
+    /// Refresh token, который не записался: чей, вместо какого и новый.
+    /// Прежний сервер уже отменил.
+    unsaved: Mutex<BTreeMap<(String, String), (String, String)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -148,10 +151,16 @@ impl Core {
     }
 
     pub fn customer(&self, c: &Channel, id: &str) -> Result<Customer, Denied> {
-        self.customers(c, |list| match list.get(id) {
+        let mut found = self.customers(c, |list| match list.get(id) {
             Some(found) => Ok((found.clone(), None)),
             None => Err(Denied::new(404, "no key of this customer")),
-        })
+        })?;
+        if let Some((old, new)) = lock(&self.customers.unsaved).get(&(c.name.clone(), id.to_string()))
+            && *old == found.key
+        {
+            found.key = new.clone();
+        }
+        Ok(found)
     }
 
     /// Правило, по которому клиенты канала входят сами.
@@ -193,14 +202,23 @@ impl Core {
                 let mut kept = own.key.clone();
                 if let Some(new) = got.refresh.as_ref().filter(|new| **new != own.key) {
                     kept = new.clone();
-                    self.customers(c, |list| {
+                    let mut stored = String::new();
+                    let saved = self.customers(c, |list| {
                         let mut list = list.clone();
                         // Клиента могли удалить, пока шёл запрос.
                         if let Some(own) = list.get_mut(id) {
-                            own.key = new.clone();
+                            stored = std::mem::replace(&mut own.key, new.clone());
                         }
                         Ok(((), Some(list)))
-                    })?;
+                    });
+                    // Не записалось — владельцу уже сказано; токен хотя бы в
+                    // памяти, а записать попробует следующее обновление.
+                    let mut unsaved = lock(&self.customers.unsaved);
+                    match saved {
+                        Ok(()) => unsaved.remove(&name),
+                        Err(_) => unsaved.insert(name.clone(), (stored, new.clone())),
+                    };
+                    drop(unsaved);
                 }
                 self.keep_access(name, &got, kept);
                 Ok(got.access)
@@ -591,6 +609,46 @@ mod tests {
         for (request, access) in api.requests().iter().zip(["acc-1", "acc-2", "acc-2", "acc-3"]) {
             assert!(request.contains(&format!("Authorization: Bearer {access}\r\n")), "{request}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Новый refresh token не записался: прежний отменён, работает новый.
+    #[test]
+    fn an_unsaved_refresh_token_stays_in_memory() {
+        let dir = scratch("customers-unsaved");
+        let json = |body: &str| format!("HTTP/1.1 200 -\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let pair = |n: u32| {
+            json(&format!("{{\"access_token\":\"acc-{n}\",\"refresh_token\":\"ref-{n}\",\"expires_in\":3600}}"))
+        };
+        let tokens = upstream((1..=4).map(pair).collect());
+        let api = upstream((1..=3).map(|n| json(&n.to_string())).collect());
+        let policy = format!(
+            "[token.t]\ngrant = \"authorization_code\"\nurl = \"{}/token\"\nclient_id = \"app\"\nsecret = \"k\"\n{}",
+            tokens.url,
+            rules(&api.url, "token = \"t\"")
+        );
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        for name in ["k", "s"] {
+            std::fs::write(dir.join("secrets").join(name), "secret").unwrap();
+        }
+        let gate = Gate::new(test_core(&dir, &policy), &dir.display().to_string());
+        let body = "{\"id\":\"u1\",\"code\":\"c\",\"redirect_uri\":\"https://me.test/back\",\"code_verifier\":\"v1\"}";
+        assert!(call(&gate, "POST /c/keys", body).starts_with("HTTP/1.1 201 "));
+        let blocked = dir.join("customers-c.new");
+        std::fs::create_dir(&blocked).unwrap();
+        for n in 1..=3 {
+            if n == 3 {
+                std::fs::remove_dir(&blocked).unwrap();
+            }
+            super::lock(&gate.core.customers.access).clear();
+            assert!(call(&gate, "GET /c/u1/x", "").ends_with(&format!("\r\n{n}")));
+        }
+        let sent = tokens.bodies();
+        for (body, want) in sent[1..].iter().zip(["ref-1", "ref-2", "ref-3"]) {
+            assert!(body.ends_with(&format!("refresh_token={want}")), "{body}");
+        }
+        // Место появилось — записан последний.
+        assert!(super::lock(&gate.core.customers.unsaved).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

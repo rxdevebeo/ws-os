@@ -244,17 +244,22 @@ impl Core {
 
     /// Действующий refresh token: последний, который выдал сервер, либо
     /// исходный из секрета. Запись от прежнего секрета не расшифруется.
-    fn refresh_token(&self, rule: &Token, slot: &Slot, secret: &str) -> String {
+    ///
+    /// Запись есть, но не читается — ошибка: с исходным токеном сервер счёл бы
+    /// его украденным и отозвал все.
+    fn refresh_token(&self, rule: &Token, slot: &Slot, secret: &str) -> Result<String, String> {
         let first = secret.split('\n').next().unwrap_or("");
         if let Some((made_of, token)) = &*lock(&slot.unsaved)
             && made_of == secret
         {
-            return token.clone();
+            return Ok(token.clone());
         }
-        std::fs::read(self.refresh_path(rule))
-            .ok()
-            .and_then(|sealed| open(first, &rule.name, sealed))
-            .unwrap_or_else(|| first.to_string())
+        let kept = match std::fs::read(self.refresh_path(rule)) {
+            Ok(sealed) => open(first, &rule.name, sealed),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("the saved refresh token cannot be read: {e}")),
+        };
+        Ok(kept.unwrap_or_else(|| first.to_string()))
     }
 
     /// Сервер сменил refresh token: прежний скоро или уже не годится.
@@ -282,7 +287,7 @@ impl Core {
             return Ok((jwt(rule, secret, unix())?, life_s - EARLY));
         }
         let refresh = match rule.grant {
-            Grant::Refresh { .. } => self.refresh_token(rule, slot, secret),
+            Grant::Refresh { .. } => self.refresh_token(rule, slot, secret)?,
             _ => String::new(),
         };
         let (headers, body) = request(rule, secret, &refresh, unix())?;
@@ -912,6 +917,11 @@ mod tests {
         let core = start();
         std::fs::write(dir.join("secrets/k"), "r1\n").unwrap();
         std::fs::write(dir.join("secrets/cs"), "app-key\n").unwrap();
+        // Не читается — запрос не уходит.
+        std::fs::create_dir(dir.join("token-t")).unwrap();
+        assert!(core.token(0).unwrap_err().contains("cannot be read"));
+        std::fs::remove_dir(dir.join("token-t")).unwrap();
+        let core = start();
         assert_eq!(core.token(0).unwrap(), "a1");
         let kept = std::fs::read(dir.join("token-t")).unwrap();
         assert!(find(&kept, b"r2").is_none());
