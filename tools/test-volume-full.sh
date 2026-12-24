@@ -74,6 +74,8 @@ log_lacks "watchdog: .*stuck" || fail "сторож исполнителя: $(gr
 slowest=$(grep -ao "commit failed: NoSpace ([0-9]* ms)" "$log" | grep -o "[0-9]* ms" | sort -n | tail -1)
 echo "ok   том полон ($((full2 - full1)) неудачных фиксаций за 30 с, самая долгая — $slowest): /healthz ядра — до $worst мс"
 
+# Сначала — свой адрес: список, который не пускает эту же сессию, ядро не примет.
+out=$(console allow ssh add 10.0.2.0/24) || fail "allow ssh add: $out"
 out=$(console allow ssh add 198.51.100.0/24) || fail "allow ssh add: $out"
 out=$(console rules confirm) || fail "правила при полном томе не сохранены: $out"
 grep -q "saved on the data volume" <<<"$out" || fail "правила при полном томе не сохранены: $out"
