@@ -158,6 +158,9 @@ now=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | sed -n 's/.*start \([0-
 console keys </dev/null | grep -q "after-snapshot" || fail "служебные записи не прежние: $(console keys </dev/null)"
 echo "ok   возврат к снимку не записался: файлы и служебные записи прежние"
 
+# Предыдущая остановка считается сбоем: отметку о ней том не записал.
+crashes() { console boot </dev/null | sed -n 's/^crashed boots in the last hour: \([0-9]*\) .*/\1/p'; }
+before=$(crashes)
 break_disk db
 sleep 1
 out=$(console reboot </dev/null) || fail "reboot: $out"
@@ -167,7 +170,7 @@ grep -aq "the last writes are lost, not saved: /db" "$log" || fail "остано
 fix_disk db
 boot
 out=$(console boot </dev/null)
-grep -q "^crashed boots in the last hour: 0" <<<"$out" || fail "намеренная остановка посчитана сбоем: $out"
+[[ -n $before && $(crashes) == "$before" ]] || fail "намеренная остановка посчитана сбоем (было $before): $out"
 echo "ok   остановка с неисправным /db: предупреждение в ответе и запись в журнале"
 
 off
