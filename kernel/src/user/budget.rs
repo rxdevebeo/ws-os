@@ -171,6 +171,12 @@ impl HeapBudget {
         Some(charge)
     }
 
+    /// Останется ли с ещё одним туннелем на `bytes` четверть предела обычным
+    /// запросам: выросшие туннели занимают место новых.
+    pub fn fits_tunnel(&self, bytes: u64) -> bool {
+        self.tunnels.load(Ordering::Relaxed).saturating_add(bytes) <= self.limit() / 4 * 3
+    }
+
     /// Канал с программой (`net::pipe`) растёт на `bytes`: туннель — в доле
     /// туннелей, запрос — пока занято не больше трёх четвертей предела.
     /// Остальное — новым соединениям: узкий канал медленнее, а без места
@@ -413,6 +419,7 @@ mod tests {
         let last = b.charge_tunnel(4000).unwrap();
         assert!(b.tunnels_crowded());
         assert!(b.charge_tunnel(1).is_none());
+        assert!(b.fits_tunnel(0) && !b.fits_tunnel(1));
         assert_eq!(b.usage().0, 6000);
         drop((more, last, c));
         assert_eq!(b.usage().0, 0);

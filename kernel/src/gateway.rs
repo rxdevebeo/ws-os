@@ -543,15 +543,16 @@ impl WebSocketSlot {
         // пределы на адрес.
         let trusted = crate::net::tcp::is_trusted(ip);
         let ip = client_net(ip);
-        let (own, own_per_addr) = pipe::heap_limit(port).map_or((usize::MAX, usize::MAX), |heap| {
-            wsos_gateway::tunnels::room(heap, pipe::START_HEAP)
-        });
+        let (heap, fits) = pipe::tunnel_heap(port).unwrap_or((u64::MAX, true));
+        let (own, own_per_addr) = wsos_gateway::tunnels::room(heap, pipe::START_HEAP);
         let mut t = TUNNELS.lock();
         let own_live = |x: &&Tunnel| !x.evicted && x.port == port;
         if !trusted && t.iter().filter(own_live).filter(|x| x.ip == ip).count() >= own_per_addr {
             return Err(429);
         }
-        let own_full = t.iter().filter(own_live).count() >= own;
+        // Туннели с непрочитанными данными держат больше, чем заложено в число
+        // мест: новый — вместо одного из них.
+        let own_full = !fits || t.iter().filter(own_live).count() >= own;
         let live = |x: &&Tunnel| !x.evicted && x.door == door;
         if !trusted && t.iter().filter(live).filter(|x| x.ip == ip).count() >= per_addr {
             return Err(429);

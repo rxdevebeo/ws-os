@@ -904,11 +904,12 @@ pub fn has_room(port: u16, generation: u32) -> bool {
         .fits_conn((x.queue.len() as u64 + 1) * START_HEAP + reserve)
 }
 
-/// Предел кучи ядра у экземпляра на `port`; `None` — его никто не слушает.
-pub fn heap_limit(port: u16) -> Option<u64> {
+/// Предел кучи ядра у экземпляра на `port` и поместится ли в долю туннелей ещё
+/// один; `None` — порт никто не слушает.
+pub fn tunnel_heap(port: u16) -> Option<(u64, bool)> {
     let l = LISTENERS.lock();
     let x = l.iter().filter(|x| x.port == port).max_by_key(|x| x.generation)?;
-    Some(x.budget.limit())
+    Some((x.budget.limit(), x.budget.fits_tunnel(START_HEAP)))
 }
 
 /// Порт закрыт: соединения в очереди сбрасываются.

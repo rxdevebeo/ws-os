@@ -1381,23 +1381,6 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             ..up
         };
 
-        // WebSocket: место занимается до программы и держится до конца туннеля.
-        let ws = if request.websocket {
-            match env.websocket(client) {
-                Ok(slot) => Some(slot),
-                Err(code) => {
-                    env.count(Metric::WebsocketRejected);
-                    return Err(if code == 429 {
-                        Stop::Error(429, "Too Many Requests", Some(5))
-                    } else {
-                        Stop::Error(503, "Service Unavailable", Some(5))
-                    });
-                }
-            }
-        } else {
-            None
-        };
-
         // Кэш ответов (этап 9): попадание — без программы и без контура.
         let mut cache = None;
         let mut fallback = None;
@@ -1491,6 +1474,24 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         if let Some(trace) = active.as_ref() {
             trace.instance(instance.port());
         }
+        // WebSocket: место занимается до соединения с программой и держится до
+        // конца туннеля. Раньше экземпляра его не взять: мест столько, сколько
+        // позволяет его куча.
+        let ws = if request.websocket {
+            match env.websocket(client) {
+                Ok(slot) => Some(slot),
+                Err(code) => {
+                    env.count(Metric::WebsocketRejected);
+                    return Err(if code == 429 {
+                        Stop::Error(429, "Too Many Requests", Some(5))
+                    } else {
+                        Stop::Error(503, "Service Unavailable", Some(5))
+                    });
+                }
+            }
+        } else {
+            None
+        };
         let mut rtt = None;
         let mut tunnel = false;
         let mut keep_upstream = false;
