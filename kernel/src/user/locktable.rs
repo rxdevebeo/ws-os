@@ -200,8 +200,11 @@ impl Table {
     }
 
     /// Снимает все блокировки, которые выберет `gone`.
-    pub fn release(&mut self, gone: impl Fn(&Span) -> bool) {
+    /// `false` — таких не было, и очередь ждущих можно не смотреть.
+    pub fn release(&mut self, gone: impl Fn(&Span) -> bool) -> bool {
+        let before = self.locks.len();
         self.locks.retain(|l| !gone(&l.span));
+        self.locks.len() != before
     }
 
     /// Кого будить: ждущие, которым больше никто не мешает. Будить — после

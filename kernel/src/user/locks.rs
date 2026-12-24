@@ -60,6 +60,21 @@ fn with<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     r
 }
 
+/// Снимает блокировки, которые выберет `gone`. Очередь пересматривается, только
+/// если что-то снято: `close_range` зовёт это на каждый дескриптор.
+fn release(gone: impl Fn(&Span) -> bool) {
+    let wakers = {
+        let mut table = TABLE.lock();
+        if !table.release(gone) {
+            return;
+        }
+        table.ready()
+    };
+    for w in wakers {
+        w.wake();
+    }
+}
+
 /// Ключ файла для блокировок; `None` — файл, который не блокируется
 /// (сокет, канал событий...): Linux принимает, здесь `EBADF` не нужен —
 /// вызов просто успешен.
@@ -93,18 +108,18 @@ fn key(proc: &Process, f: &OpenFile) -> Option<(usize, u64)> {
 pub fn closed(proc: &Process, f: &OpenFile) {
     let pid = proc.pid;
     if let Some(file) = key(proc, f) {
-        with(|t| t.release(|s| s.file == file && s.owner == Owner::Process(pid)));
+        release(|s| s.file == file && s.owner == Owner::Process(pid));
     }
 }
 
 /// Последний дескриптор открытого файла закрыт: его OFD- и `flock`-блокировки.
 pub fn released(d: u64) {
-    with(|t| t.release(|s| s.owner == Owner::Desc(d) || s.owner == Owner::Flock(d)));
+    release(|s| s.owner == Owner::Desc(d) || s.owner == Owner::Flock(d));
 }
 
 /// Процесс завершился: его POSIX-блокировки.
 pub fn exited(pid: u32) {
-    with(|t| t.release(|s| s.owner == Owner::Process(pid)));
+    release(|s| s.owner == Owner::Process(pid));
 }
 
 /// struct flock (x86-64): l_type i16, l_whence i16, l_start i64, l_len i64, l_pid i32.

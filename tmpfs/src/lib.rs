@@ -69,6 +69,12 @@ pub const PATH_MAX: usize = 4096;
 pub const NAME_MAX: usize = 255;
 /// Раскрытий символьных ссылок за один поиск (как в Linux).
 pub const MAX_LINKS: u32 = 40;
+/// Ссылок подряд, которые ведут к ещё не созданному файлу, не больше: каждая —
+/// отдельный поиск.
+const MAX_DANGLING: u32 = 8;
+/// Байт пути за один поиск вместе с пройденным заново после ссылок, не больше:
+/// поиск идёт под замком дерева, а ссылки и их длину выбирает программа.
+const MAX_WALK: usize = 4 * PATH_MAX;
 
 /// Содержимое файла в памяти: крейту нужна только длина.
 #[allow(clippy::len_without_is_empty)]
@@ -588,6 +594,7 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
         let mut links = 0;
         // Сколько байт `full` уже пройдено: в пройденном ссылок нет.
         let mut done = 0;
+        let mut walked = 0;
         while done < full.len() && full != "/" {
             if !matches!(node.kind, Kind::Dir) {
                 return Err(-ENOTDIR);
@@ -601,7 +608,8 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
                 Kind::Symlink(target) if !last || follow => {
                     dir |= last && wants_dir(target);
                     links += 1;
-                    if links > MAX_LINKS {
+                    walked += end;
+                    if links > MAX_LINKS || walked > MAX_WALK {
                         return Err(-ELOOP);
                     }
                     let mut to = normalize(parent_of(&full[..end]), target);
@@ -633,7 +641,11 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
     /// `None` — путь остаётся в дереве. `follow` — как у [`Tree::lookup`].
     pub fn enters(&self, path: &str, mount: &str, follow: bool) -> Option<String> {
         let mut rest = normalize("/", path);
+        let mut walked = 0;
         for _ in 0..=MAX_LINKS {
+            if walked > MAX_WALK {
+                return None;
+            }
             if under(&rest, mount) {
                 return Some(rest);
             }
@@ -656,6 +668,7 @@ impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
                 }
                 done = end;
             };
+            walked += end;
             let next = normalize(parent_of(&rest[..end]), target);
             rest = normalize("/", &alloc::format!("{next}{}", &rest[end..]));
             if rest.len() > PATH_MAX {
@@ -1410,7 +1423,7 @@ impl<'d, F: FileData> Tree<'d, F> {
     /// ссылку (`config.php` выпуска → `/data/config.php`).
     pub fn create_path(&self, cwd: &str, path: &str) -> Result<String, i64> {
         let mut out = self.new_path(cwd, path)?;
-        for _ in 0..=MAX_LINKS {
+        for _ in 0..=MAX_DANGLING {
             let target = match self.node(&out).map(|n| &n.kind) {
                 Some(Kind::Symlink(target)) => target,
                 _ => return Ok(out),

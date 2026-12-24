@@ -1313,3 +1313,35 @@ fn replacing_a_directory_keeps_what_is_inside() {
     t.replace("/d/f", dir);
     assert!(matches!(t.lookup("/", "/d/f", true).unwrap().1.kind, Kind::File(b"x")));
 }
+
+/// Сорок коротких ссылок подряд проходят, как в Linux, а несколько ссылок с
+/// путями почти в `PATH_MAX` — нет: поиск идёт под замком дерева.
+#[test]
+fn long_links_run_out_of_steps() {
+    use wsos_tmpfs::{ELOOP, Kind, MAX_LINKS, Tree};
+    let (mut t, _) = Tree::<wsos_tmpfs::check::TestFile>::from_layers(&[], 256, |_| true);
+    t.insert("/end".into(), Kind::Dir, 0o40755).unwrap();
+    let chain = |t: &mut Tree<wsos_tmpfs::check::TestFile>, dir: &str, links: u32| {
+        for i in 0..links {
+            let to = match i + 1 == links {
+                true => "/end".into(),
+                false => format!("{dir}/{}", i + 1),
+            };
+            t.insert(format!("{dir}/{i}"), Kind::Symlink(to), 0o120777).unwrap();
+        }
+    };
+    t.insert("/s".into(), Kind::Dir, 0o40755).unwrap();
+    chain(&mut t, "/s", MAX_LINKS);
+    assert_eq!(t.lookup("/", "/s/0", true).unwrap().0, "/end");
+
+    let mut deep = String::new();
+    for _ in 0..15 {
+        deep += "/";
+        deep += &"d".repeat(250);
+        t.insert(deep.clone(), Kind::Dir, 0o40755).unwrap();
+    }
+    chain(&mut t, &deep, 10);
+    let find = |i: u32| t.lookup("/", &format!("{deep}/{i}"), true).map(|(p, _)| p);
+    assert_eq!(find(7).unwrap(), "/end");
+    assert_eq!(find(0), Err(-ELOOP));
+}

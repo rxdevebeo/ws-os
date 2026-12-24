@@ -1289,17 +1289,34 @@ impl Stream {
 impl Process {
     /// Выводит байты программы в лог построчно; `stream` — `stdout` или
     /// `stderr`, строки у них отдельные.
+    ///
+    /// Замок состояния — на порцию, а не на всю запись: её размер выбирает
+    /// программа. Запас строк кончился — остальные до конца записи только
+    /// считаются.
     fn output(&self, stream: Stream, bytes: &[u8]) {
+        const PART: usize = 4096;
+        let mut dry = false;
+        for part in bytes.chunks(PART) {
+            self.output_part(stream, part, &mut dry);
+        }
+    }
+
+    fn output_part(&self, stream: Stream, bytes: &[u8], dry: &mut bool) {
         let mut st = self.state.lock();
         for &b in bytes {
             let line = &mut st.out_line[stream as usize];
-            if b == b'\n' {
+            if b == b'\n' && *dry {
+                line.clear();
+                st.out_cut[stream as usize] = 0;
+                st.out_suppressed.add();
+                metrics::USER_LOG_SUPPRESSED.inc();
+            } else if b == b'\n' {
                 let mut line = core::mem::take(line);
                 let cut = core::mem::take(&mut st.out_cut[stream as usize]);
                 if cut > 0 {
                     line.extend_from_slice(alloc::format!("... ({cut} more bytes)").as_bytes());
                 }
-                self.output_line(&mut st, stream, &line);
+                *dry = !self.output_line(&mut st, stream, &line);
             } else if line.len() < OUT_LINE {
                 line.push(b);
             } else {
@@ -1335,13 +1352,14 @@ impl Process {
         }
     }
 
-    fn output_line(&self, st: &mut ProcState, stream: Stream, line: &[u8]) {
+    /// `false` — запас строк программы кончился.
+    fn output_line(&self, st: &mut ProcState, stream: Stream, line: &[u8]) -> bool {
         if let Some(report) = &self.policy.capture {
             report.lock().line(stream == Stream::Err, line);
-            return;
+            return true;
         }
         if !Self::take_lines(st, line_price(line.len()), true) {
-            return;
+            return false;
         }
         if let Some(suppressed) = st.out_suppressed.due(crate::time::uptime_us()) {
             log!(
@@ -1362,6 +1380,7 @@ impl Process {
                 (STREAM, stream.name().into()),
             ],
         );
+        true
     }
 
     /// Ждёт, пока завершится последний поток; код выхода процесса.
@@ -1981,6 +2000,8 @@ async fn run_thread(mut t: Thread) {
         let tid = u64::from(t.tid);
         let mut remote = None;
         let mut carried = None;
+        // Вызов другого ядра, который продолжал CPU 0, мкс его времени.
+        let mut resumed_us = 0;
         if !core::mem::take(&mut local) && prefer_ap && crate::smp::available() {
             let root = proc.space.lock().root();
             t.fpu.release(tid);
@@ -1999,7 +2020,10 @@ async fn run_thread(mut t: Thread) {
                         // SAFETY: процесс и сигналы держит эта задача; потоки
                         // процесса меняют таблицу страниц только на CPU 0, то
                         // есть не во время вызова.
-                        match unsafe { fast::syscall(&t.ctx, owner, root, Some(&mut w)) } {
+                        let s = crate::time::uptime_us();
+                        let done = unsafe { fast::syscall(&t.ctx, owner, root, Some(&mut w)) };
+                        resumed_us += crate::time::uptime_us() - s;
+                        match done {
                             fast::Outcome::Wait => core::task::Poll::Pending,
                             o => core::task::Poll::Ready(o.done()),
                         }
@@ -2067,6 +2091,9 @@ async fn run_thread(mut t: Thread) {
             }
         };
         charge_cpu(&mut t, user_us, (!on_ap).then_some(cpu::Source::User));
+        if resumed_us != 0 {
+            charge_cpu(&mut t, resumed_us, Some(cpu::Source::Syscall));
+        }
         burst_us += user_us;
         if on_ap {
             idle_trips = if fast_calls == 0 && user_us < AP_IDLE_TRIP_US {
