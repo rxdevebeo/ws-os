@@ -529,7 +529,7 @@ pub fn refuse_cancel(rights: wsos_manifest::keys::Rights) -> Option<String> {
 pub async fn cancel_exclusive() -> Result<String, Refusal> {
     crate::apps::stop_all().await;
     let mut text = restore("release cancel").await?;
-    text.push_str(&crate::release::cancel()?);
+    text.push_str(&crate::release::cancel().await?);
     text.push_str("programs are stopped until the reboot: ssh HOST reboot\n");
     Ok(text)
 }

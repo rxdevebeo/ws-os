@@ -1370,7 +1370,7 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
         Id::ReleaseCancel if crate::migrate::for_trial().is_some_and(|r| r.exclusive) => {
             crate::migrate::cancel_exclusive().await
         }
-        Id::ReleaseCancel => crate::release::cancel(),
+        Id::ReleaseCancel => crate::release::cancel().await,
         Id::ReleaseConfirm => confirm(out).await,
         _ => {
             if !out.exec {

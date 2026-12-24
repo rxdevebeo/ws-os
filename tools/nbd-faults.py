@@ -5,7 +5,8 @@
 
 QEMU подключает его вместо файла: RELEASE_DISK=nbd://127.0.0.1:ПОРТ. Пока в
 файле УПРАВЛЕНИЕ есть слово read, write или flush, такие команды получают EIO.
-«read СМЕЩЕНИЕ» — только чтение с этого байта диска и дальше. Нет файла или
+«read СМЕЩЕНИЕ» — только чтение с этого байта диска и дальше. «slow СЕКУНД» —
+запись первого блока диска (заголовок выпусков) ждёт столько. Нет файла или
 он пуст — диск исправен. Соединений может быть несколько (миграция).
 """
 import os
@@ -13,6 +14,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 
 IHAVEOPT, OPT_REPLY = 0x49484156454F5054, 0x3E889045565A9
 OPT_EXPORT, OPT_ABORT, OPT_INFO, OPT_GO = 1, 2, 6, 7
@@ -32,6 +34,18 @@ def broken(control, kind, offset):
         return False
     after = words[words.index(kind) + 1:][:1]
     return not (after and after[0].isdigit() and offset < int(after[0]))
+
+
+def pause(control, kind, offset):
+    """Сколько секунд ждёт эта команда."""
+    if kind != "write" or offset != 0:
+        return 0
+    try:
+        with open(control, encoding="ascii") as f:
+            words = f.read().split()
+    except FileNotFoundError:
+        return 0
+    return int(words[words.index("slow") + 1]) if "slow" in words else 0
 
 
 def exactly(sock, n):
@@ -80,6 +94,9 @@ def serve(sock, fd, control):
                 return
             kind = {READ: "read", WRITE: "write", FLUSH: "flush"}.get(command)
             error, answer = 0, b""
+            if wait := pause(control, kind, offset):
+                print(f"nbd-faults: write 0 waits {wait} s", flush=True)
+                time.sleep(wait)
             if kind is None:
                 error = 22
             elif broken(control, kind, offset):

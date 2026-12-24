@@ -214,7 +214,22 @@ rm "$work/faults"
 saved() { local s; s=$(console status) && ! grep -q 'cancelled trial release' <<<"$s"; }
 until_ok 90 saved || fail "отмена не дописана: $(console status)"
 echo "ok   диск выпусков не принял отмену: предупреждение, потом записано само"
-out=$(deploy v2) || fail "v2: $out"
+# Заголовок диска выпусков пишется по 4 с: сервер в это время отвечает.
+echo "slow 4" >"$work/faults"
+waits=$(grep -c 'write 0 waits' "$work/nbd.log" || true)
+deploy v2 >"$work/v2.txt" &
+v2=$!
+while kill -0 "$v2" 2>/dev/null; do
+    curl -s -o /dev/null --max-time 10 -w '%{time_total}\n' "$app_url/live" >>"$work/slow.txt" || true
+    sleep .1
+done
+wait "$v2" || fail "v2: $(cat "$work/v2.txt")"
+rm "$work/faults"
+waits=$(($(grep -c 'write 0 waits' "$work/nbd.log") - waits))
+((waits >= 3)) || fail "заголовок писался $waits раз: задержка не проверена"
+worst=$(sort -n "$work/slow.txt" | tail -n1)
+awk -v w="$worst" 'BEGIN { exit !(w < 3) }' || fail "пока диск выпусков пишет заголовок, сервер стоит: ответ через $worst с"
+echo "ok   медленный диск выпусков: $waits записей заголовка по 4 с, худший ответ $worst с"
 [[ $(get /) == v2* ]] || fail "после подмены: $(get / || true)"
 echo "ok   исправный выпуск подменён"
 

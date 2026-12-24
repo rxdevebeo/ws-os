@@ -760,7 +760,7 @@ pub async fn confirm_later() {
                         &alloc::format!("trial unhealthy, cancelled: {why}"),
                     );
                     crate::migrate::undo_trial("the trial release is cancelled").await;
-                    let _ = crate::release::cancel();
+                    let _ = crate::release::cancel().await;
                     crate::notify::drain().await;
                     reboot_clean().await;
                 }
@@ -869,7 +869,7 @@ pub async fn confirm_later() {
                 &alloc::format!("trial unhealthy, cancelled: {why}"),
             );
             crate::migrate::undo_trial("the trial release is cancelled").await;
-            let _ = crate::release::cancel();
+            let _ = crate::release::cancel().await;
             crate::notify::drain().await;
             reboot_clean().await;
         }

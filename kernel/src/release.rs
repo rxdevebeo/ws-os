@@ -270,7 +270,7 @@ async fn slot_kernel(slot: u8) -> Result<Option<[u8; 32]>, &'static str> {
     let facts = match known {
         Some(f) => f,
         None => {
-            let (sig, app_len) = slot_head(&mut dev, start, &trust, len)?;
+            let (sig, app_len) = slot_head(&mut dev, start, &trust, len).await?;
             let pages = app_len.div_ceil(BLOCK as u64);
             let base = crate::memory::map_scattered(pages).ok_or("no memory for the release")?;
             let read = read_container(&mut dev, &sig, start, base, pages, app_len).await;
@@ -299,20 +299,17 @@ async fn slot_kernel(slot: u8) -> Result<Option<[u8; 32]>, &'static str> {
 }
 
 /// Подпись слота и длина его контейнера.
-fn slot_head(
+async fn slot_head(
     dev: &mut blk::Device,
     start: u64,
     trust: &Trust,
     len: u64,
 ) -> Result<((SshSig, KeyKind), u64), &'static str> {
-    let mut b = Box::new([0u8; BLOCK]);
-    dev.read(start, &mut b)
-        .map_err(|_| "release disk: read error")?;
+    let b = read_block(dev, start).await?;
     let end = b.iter().position(|&x| x == 0).unwrap_or(BLOCK);
     let text = core::str::from_utf8(&b[..end]).map_err(|_| "signature is not text")?;
     let sig = signature(text, trust)?;
-    dev.read(start + 1, &mut b)
-        .map_err(|_| "release disk: read error")?;
+    let b = read_block(dev, start + 1).await?;
     let app_len = bnd::bundle_len(&b[..]).ok_or("not a WS-OS bundle")?;
     if app_len > len {
         return Err("bundle cut short");
@@ -561,14 +558,27 @@ fn classify(disk: &mut Found) -> Kind {
     }
 }
 
+/// Очередь изменений заголовка: изменить, записать, при ошибке вернуть
+/// прежнее — по одному. Берётся раньше `STATE` и после [`OP`] и [`VERDICT`].
+static CHANGE: crate::sync::AsyncLock = crate::sync::AsyncLock::new("release header");
+
+type Change = crate::sync::AsyncGuard<'static>;
+
 /// Записывает заголовок после изменения; `old` — каким он был. Не записался —
 /// и в памяти прежний: ошибка значит «ничего не изменилось», и команду можно
 /// повторить. Номер записи не возвращается: часть могла дойти до диска.
-fn save_header(st: &mut State, old: Header) -> Result<(), &'static str> {
-    let seq = st.header.seq;
-    write_header(st).inspect_err(|_| st.header = Header { seq, ..old })
+async fn save_header(turn: &Change, old: Header) -> Result<(), &'static str> {
+    let r = write_header_async(turn).await;
+    if r.is_err()
+        && let Some(st) = STATE.lock().as_mut()
+    {
+        let seq = st.header.seq;
+        st.header = Header { seq, ..old };
+    }
+    r
 }
 
+/// Только при загрузке: ждёт диск на месте.
 fn write_header(st: &mut State) -> Result<(), &'static str> {
     let mut b = Box::new([0u8; BLOCK]);
     b[..512].copy_from_slice(&st.header.encode());
@@ -596,70 +606,58 @@ fn write_header(st: &mut State) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Идёт асинхронная запись заголовка (одна за раз).
-static HEADER_WRITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-struct HeaderTurn;
-
-impl Drop for HeaderTurn {
-    fn drop(&mut self) {
-        HEADER_WRITING.store(false, core::sync::atomic::Ordering::Release);
-    }
-}
-
 /// Запись заголовка без лока `STATE` и без остановки исполнителя (FAILURES
 /// О7): синхронная запись под `IrqMutex` держала сеть, входную точку и SSH
-/// на время ответа диска. Заголовок кодируется под локом, пишется после;
-/// если за это время его изменили (синхронный путь консоли), пишется снова —
-/// на диске остаётся последний.
-async fn write_header_async() -> Result<(), &'static str> {
-    use core::sync::atomic::Ordering;
-    while HEADER_WRITING.swap(true, Ordering::AcqRel) {
-        crate::user::yield_now().await;
+/// на время ответа диска. Заголовок кодируется под локом, пишется после.
+async fn write_header_async(_turn: &Change) -> Result<(), &'static str> {
+    let (bytes, mut dev) = {
+        let g = STATE.lock();
+        let st = g.as_ref().ok_or("releases are off")?;
+        (st.header.encode(), st.disk.disk.clone())
+    };
+    let mut block = Box::new([0u8; BLOCK]);
+    block[..512].copy_from_slice(&bytes);
+    write_block(&mut dev, 0, &block).await?;
+    // Копия (О8) — после сброса основного, ошибка не роняет запись.
+    if let Some(m) = mirror_block(dev.blocks())
+        && write_block(&mut dev, m, &block).await.is_err()
+    {
+        log!("release", "WARNING: copy of the release header not written");
     }
-    let _turn = HeaderTurn;
-    let mut written: Option<[u8; 512]> = None;
-    for _ in 0..4 {
-        let (bytes, mut dev) = {
-            let mut g = STATE.lock();
-            let st = g.as_mut().ok_or("releases are off")?;
-            let bytes = st.header.encode();
-            if written == Some(bytes) {
-                st.unwritten = false;
-            }
-            (bytes, st.disk.disk.clone())
-        };
-        if written == Some(bytes) {
-            return Ok(());
-        }
-        let mut frame = blk::Frame::new().ok_or("release disk: no memory for the header")?;
-        {
-            use wsos_store::BlockBuf;
-            let b = frame.bytes();
-            b.fill(0);
-            b[..512].copy_from_slice(&bytes);
-        }
-        let mut items = [(0u64, frame)];
-        blk::run_on(&mut dev, blk::Op::Write, &mut items)
-            .await
-            .map_err(|_| "release disk: write error")?;
-        blk::flush_on(&mut dev)
-            .await
-            .map_err(|_| "release disk: write error")?;
-        // Копия (О8) — после сброса основного, ошибка не роняет запись.
-        if let Some(m) = mirror_block(dev.blocks()) {
-            items[0].0 = m;
-            let ok = blk::run_on(&mut dev, blk::Op::Write, &mut items)
-                .await
-                .is_ok()
-                && blk::flush_on(&mut dev).await.is_ok();
-            if !ok {
-                log!("release", "WARNING: copy of the release header not written");
-            }
-        }
-        written = Some(bytes);
+    if let Some(st) = STATE.lock().as_mut() {
+        st.unwritten = false;
     }
     Ok(())
+}
+
+/// Блок на диск выпусков со сбросом кэша, не занимая исполнителя.
+async fn write_block(
+    dev: &mut blk::Device,
+    at: u64,
+    block: &[u8; BLOCK],
+) -> Result<(), &'static str> {
+    use wsos_store::BlockBuf;
+    let mut frame = blk::Frame::new().ok_or("release disk: no memory for the block")?;
+    frame.bytes().copy_from_slice(block);
+    blk::run_on(dev, blk::Op::Write, &mut [(at, frame)])
+        .await
+        .map_err(|_| "release disk: write error")?;
+    blk::flush_on(dev)
+        .await
+        .map_err(|_| "release disk: write error")
+}
+
+/// Блок с диска выпусков, не занимая исполнителя.
+async fn read_block(dev: &mut blk::Device, at: u64) -> Result<Box<[u8; BLOCK]>, &'static str> {
+    use wsos_store::BlockBuf;
+    let frame = blk::Frame::new().ok_or("release disk: no memory for the block")?;
+    let mut items = [(at, frame)];
+    blk::run_on(dev, blk::Op::Read, &mut items)
+        .await
+        .map_err(|_| "release disk: read error")?;
+    let mut block = Box::new([0u8; BLOCK]);
+    block.copy_from_slice(items[0].1.bytes());
+    Ok(block)
 }
 
 fn slot_start(st: &State, slot: u8) -> u64 {
@@ -1340,7 +1338,7 @@ pub async fn stage() -> Result<Staged, Refusal> {
             want,
         )
     };
-    let (sig, app_len) = slot_head(&mut dev, start, &key, len)?;
+    let (sig, app_len) = slot_head(&mut dev, start, &key, len).await?;
     // Только контейнер: база — работающая (сверяется ниже по ссылке).
     let pages = app_len.div_ceil(BLOCK as u64);
     let base = crate::memory::map_scattered(pages).ok_or("no memory for the release")?;
@@ -1584,6 +1582,7 @@ pub async fn reverting() -> Option<crate::sync::AsyncGuard<'static>> {
 /// Откат подмены на ходу (`swap::revert`): проба отменена (со следующей
 /// загрузки — действующий выпуск), работает снова прежний выпуск `prev`.
 pub async fn revert_running(prev: Running) {
+    let turn = CHANGE.lock().await;
     let mut g = STATE.lock();
     let Some(st) = g.as_mut() else { return };
     let cancelled = st.header.cancel();
@@ -1591,7 +1590,7 @@ pub async fn revert_running(prev: Running) {
     let slot = st.running.map_or(0, |(s, _)| u64::from(s) + 1);
     drop(g);
     if cancelled {
-        cancelled_header().await;
+        cancelled_header(&turn).await;
     }
     crate::metrics::RELEASE_SLOT.set(slot);
 }
@@ -1599,16 +1598,17 @@ pub async fn revert_running(prev: Running) {
 /// Подмена не удалась: записанный выпуск не пробуется и со следующей
 /// загрузки.
 pub async fn staged_failed() {
+    let turn = CHANGE.lock().await;
     let cancelled = STATE.lock().as_mut().is_some_and(|st| st.header.cancel());
     if cancelled {
-        cancelled_header().await;
+        cancelled_header(&turn).await;
     }
 }
 
 /// Заголовок после отмены пробы. Не записался — со следующей загрузки проба
 /// ещё возможна, и копия ключа хранилища ей остаётся.
-async fn cancelled_header() {
-    match write_header_async().await {
+async fn cancelled_header(turn: &Change) {
+    match write_header_async(turn).await {
         Ok(()) => crate::vaultkey::changed(),
         Err(e) => {
             log!("release", "WARNING: {e}");
@@ -1646,7 +1646,8 @@ fn write_later() {
     crate::executor::spawn(async {
         while cancel_unwritten() {
             crate::timer::sleep_ms(REWRITE_MS).await;
-            if cancel_unwritten() && write_header_async().await.is_ok() {
+            let turn = CHANGE.lock().await;
+            if cancel_unwritten() && write_header_async(&turn).await.is_ok() {
                 log!("release", "the cancelled trial is saved on the release disk");
                 crate::vaultkey::changed();
             }
@@ -1697,16 +1698,19 @@ pub fn matches(id: &str, running: bool) -> bool {
 /// ([`trial_held`]). Признак — в заголовке диска: действует и после
 /// перезагрузки в пробу.
 pub async fn hold() -> Result<(), Refusal> {
-    {
+    let turn = CHANGE.lock().await;
+    let old = {
         let mut g = STATE.lock();
         let st = g.as_mut().ok_or_else(|| Code::NoRelease.with("releases are off"))?;
         if st.header.trial.is_none() {
             return Err(Code::NoTrial.with("no stored release to hold"));
         }
+        let old = st.header.clone();
         st.header.trial_hold = true;
         st.header.seq += 1;
-    }
-    write_header_async().await?;
+        old
+    };
+    save_header(&turn, old).await?;
     crate::audit::record("release", "trial is held: only the owner cancels it");
     Ok(())
 }
@@ -1738,6 +1742,7 @@ pub async fn confirm() -> Option<String> {
             "release not confirmed: the previous release is being started again",
         ));
     };
+    let turn = CHANGE.lock().await;
     let mut g = STATE.lock();
     let st = g.as_mut()?;
     let (slot, true) = st.running? else {
@@ -1757,23 +1762,14 @@ pub async fn confirm() -> Option<String> {
     if !st.header.confirm(slot) {
         return None;
     }
-    let confirmed = st.header.clone();
     let id = String::from(rel::short(&st.header.slots[usize::from(slot)].id));
     let sha = st
         .running_sha256
         .map_or_else(|| String::from("-"), |h| rel::sha_short(&h));
     drop(g);
-    if let Err(e) = write_header_async().await {
-        // На диске — по-прежнему проба: так же и в памяти, `release confirm`
-        // можно повторить. Номер записи не возвращается.
-        if let Some(st) = STATE.lock().as_mut()
-            && st.header == confirmed
-        {
-            st.header = rel::Header {
-                seq: confirmed.seq,
-                ..before
-            };
-        }
+    // Не записалось — на диске и в памяти по-прежнему проба: `release confirm`
+    // можно повторить.
+    if let Err(e) = save_header(&turn, before).await {
         return Some(alloc::format!(
             "release in slot {} not confirmed: {e}",
             slot_name(slot)
@@ -2007,7 +2003,8 @@ fn arm_expiry(slot: u8) {
         if ARMED_EPOCH.load(Ordering::Acquire) != epoch {
             return;
         }
-        let cancelled = {
+        let turn = CHANGE.lock().await;
+        {
             let mut g = STATE.lock();
             let Some(st) = g.as_mut() else { return };
             if st.header.trial != Some(slot)
@@ -2016,15 +2013,10 @@ fn arm_expiry(slot: u8) {
             {
                 return;
             }
-            let written = write_header(st).is_ok();
-            st.unwritten |= !written;
-            written
-        };
-        if cancelled {
-            crate::vaultkey::changed();
-        } else {
-            write_later();
         }
+        cancelled_header(&turn).await;
+        drop(turn);
+        let cancelled = !cancel_unwritten();
         let msg = alloc::format!(
             "trial release in slot {} was stored {} h ago and never tried: cancelled{}",
             slot_name(slot),
@@ -2041,12 +2033,16 @@ fn arm_expiry(slot: u8) {
 }
 
 /// Ключ, которым подписан слот (`None` — пуст или подпись не читается).
-fn slot_key(st: &mut State, slot: u8) -> Option<[u8; 32]> {
-    if st.header.slots[usize::from(slot)].len == 0 {
-        return None;
-    }
-    let mut b = Box::new([0u8; BLOCK]);
-    st.disk.disk.read(slot_start(st, slot), &mut b).ok()?;
+async fn slot_key(slot: u8) -> Option<[u8; 32]> {
+    let (mut dev, at) = {
+        let g = STATE.lock();
+        let st = g.as_ref()?;
+        if st.header.slots[usize::from(slot)].len == 0 {
+            return None;
+        }
+        (st.disk.disk.clone(), slot_start(st, slot))
+    };
+    let b = read_block(&mut dev, at).await.ok()?;
     let end = b.iter().position(|&x| x == 0).unwrap_or(BLOCK);
     SshSig::parse(core::str::from_utf8(&b[..end]).ok()?)
         .ok()
@@ -2105,7 +2101,9 @@ pub fn revoked_refusal() -> Option<String> {
 /// `release key revoke [ОТПЕЧАТОК]`: отозвать рабочий ключ или ключ только для
 /// кода. Без отпечатка — что изменится и как подтвердить; с отпечатком — отзыв.
 pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
-    let _turn = begin()?;
+    let _op = begin()?;
+    let turn = CHANGE.lock().await;
+    let keys = [slot_key(0).await, slot_key(1).await];
     let mut g = STATE.lock();
     let st = g.as_mut().ok_or_else(|| Code::NoRelease.with("releases are off"))?;
     let code = st.keys.code.map(|c| c.0).filter(|k| st.keys.only_code(k));
@@ -2170,7 +2168,7 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
     let fp = crate::keys::fingerprint(&work);
     let mut signed = alloc::vec::Vec::new();
     for s in 0..2u8 {
-        if slot_key(st, s) == Some(work) {
+        if keys[usize::from(s)] == Some(work) {
             signed.push(s);
         }
     }
@@ -2209,7 +2207,10 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
     if cancelled {
         st.header.cancel();
     }
-    save_header(st, old)?;
+    drop(g);
+    save_header(&turn, old).await?;
+    let mut g = STATE.lock();
+    let st = g.as_mut().ok_or_else(|| Code::NoRelease.with("releases are off"))?;
     if cancelled && let Some((slot, true)) = st.running {
         st.running = Some((slot, false));
     }
@@ -2255,20 +2256,27 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
     Ok(text)
 }
 
+/// Идущая проба отменена: слот можно переписать, подтверждать нечего.
+fn trial_over() {
+    if let Some(st) = STATE.lock().as_mut()
+        && let Some((slot, true)) = st.running
+    {
+        st.running = Some((slot, false));
+    }
+}
+
 /// `release cancel`: не пробовать записанный выпуск.
-pub fn cancel() -> Result<String, Refusal> {
+pub async fn cancel() -> Result<String, Refusal> {
+    let turn = CHANGE.lock().await;
     let mut g = STATE.lock();
     let st = g.as_mut().ok_or_else(|| Code::NoRelease.with("releases are off"))?;
     let old = st.header.clone();
     if !st.header.cancel() && !st.unwritten {
         return Err(Code::NoTrial.with("no trial release"));
     }
-    save_header(st, old)?;
-    // Идущая проба отменена: слот можно переписать, подтверждать нечего.
-    if let Some((slot, true)) = st.running {
-        st.running = Some((slot, false));
-    }
     drop(g);
+    save_header(&turn, old).await?;
+    trial_over();
     crate::vaultkey::changed();
     crate::audit::record("release", "trial cancelled");
     Ok(String::from(
@@ -2300,6 +2308,7 @@ pub async fn rollback() -> Result<String, Refusal> {
         })?;
         _sealed = Some(crate::vaultkey::prepare(kernel).await?);
     }
+    let turn = CHANGE.lock().await;
     if target() != before {
         return Err(Code::Busy.with("the release disk changed meanwhile: try again"));
     }
@@ -2327,11 +2336,9 @@ pub async fn rollback() -> Result<String, Refusal> {
         .header
         .rollback()
         .map_err(|e| Code::NoRelease.with(e))?;
-    save_header(st, old)?;
-    if let Some((slot, true)) = st.running {
-        st.running = Some((slot, false));
-    }
     drop(g);
+    save_header(&turn, old).await?;
+    trial_over();
     crate::vaultkey::changed();
     crate::audit::record("release", &alloc::format!("rollback: {msg}"));
     Ok(alloc::format!("{msg}\nreboot to apply: ssh HOST reboot\n"))
@@ -2392,16 +2399,20 @@ fn base_mark(slot: u8) -> Option<BaseRef> {
     STATE.lock().as_ref()?.header.bases[usize::from(slot)]
 }
 
-fn set_base_mark(slot: u8, base: Option<BaseRef>) -> Result<(), String> {
-    let mut g = STATE.lock();
-    let st = g.as_mut().ok_or("releases are off")?;
-    if st.header.bases[usize::from(slot)] == base {
-        return Ok(());
-    }
-    let old = st.header.clone();
-    st.header.bases[usize::from(slot)] = base;
-    st.header.seq += 1;
-    save_header(st, old).map_err(String::from)
+async fn set_base_mark(slot: u8, base: Option<BaseRef>) -> Result<(), String> {
+    let turn = CHANGE.lock().await;
+    let old = {
+        let mut g = STATE.lock();
+        let st = g.as_mut().ok_or("releases are off")?;
+        if st.header.bases[usize::from(slot)] == base {
+            return Ok(());
+        }
+        let old = st.header.clone();
+        st.header.bases[usize::from(slot)] = base;
+        st.header.seq += 1;
+        old
+    };
+    save_header(&turn, old).await.map_err(String::from)
 }
 
 /// Приём выпуска занимает CPU 0 не дольше этого подряд (мкс). Хеши порции в
@@ -2421,12 +2432,12 @@ impl Writer {
                 && Some(self.len) == self.app_len
                 && let Some(r) = self.base_ref()?
             {
-                self.start_base(r)?;
+                self.start_base(r).await?;
             }
             let take = (BLOCK - self.fill).min(data.len());
             let part = &data[..take];
             self.items[self.full].1.bytes()[self.fill..self.fill + take].copy_from_slice(part);
-            self.hash(part)?;
+            self.hash(part).await?;
             data = &data[take..];
             self.fill += take;
             self.len += take as u64;
@@ -2460,7 +2471,8 @@ impl Writer {
     /// Прежний выпуск слота (к нему ведёт откат) пропадает только здесь.
     async fn open(&mut self) -> Result<(), String> {
         self.held = false;
-        {
+        let turn = CHANGE.lock().await;
+        let old = {
             let mut g = STATE.lock();
             let st = g.as_mut().ok_or("releases are off")?;
             // Пока слот пишется, он не пробуется и не действует.
@@ -2470,12 +2482,12 @@ impl Writer {
             }
             st.header.slots[usize::from(self.slot)] = rel::Slot::default();
             st.header.seq += 1;
-            save_header(st, old)?;
-        }
-        self.drop_old_base()?;
-        self.dev
-            .write(self.data_start - 1, &self.signature)
-            .map_err(|_| "release disk: write error")?;
+            old
+        };
+        save_header(&turn, old).await?;
+        drop(turn);
+        self.drop_old_base().await?;
+        write_block(&mut self.dev, self.data_start - 1, &self.signature).await?;
         self.write_full().await
     }
 
@@ -2495,11 +2507,11 @@ impl Writer {
     }
 
     /// Контейнер заденет базу в конце слота — она больше не верна.
-    fn drop_old_base(&self) -> Result<(), String> {
+    async fn drop_old_base(&self) -> Result<(), String> {
         if let (Some(app_len), Some(old)) = (self.app_len, base_mark(self.slot))
             && !rel::fits(self.data_blocks, app_len, old.len)
         {
-            set_base_mark(self.slot, None)?;
+            set_base_mark(self.slot, None).await?;
         }
         Ok(())
     }
@@ -2528,13 +2540,13 @@ impl Writer {
     }
 
     /// Хеши и разделы по куску `part`, который начинается с `self.len`.
-    fn hash(&mut self, part: &[u8]) -> Result<(), String> {
+    async fn hash(&mut self, part: &[u8]) -> Result<(), String> {
         let at = self.len;
         if self.first.len() < BLOCK {
             self.first
                 .extend_from_slice(&part[..part.len().min(BLOCK - self.first.len())]);
             if self.first.len() == BLOCK {
-                self.header()?;
+                self.header().await?;
             }
         }
         // Пока длина контейнера неизвестна, байты — в первом блоке, а он
@@ -2570,7 +2582,7 @@ impl Writer {
     }
 
     /// Дальше пишется база: в конец слота. Прежняя база там больше не верна.
-    fn start_base(&mut self, r: BaseRef) -> Result<(), String> {
+    async fn start_base(&mut self, r: BaseRef) -> Result<(), String> {
         let app_len = self.app_len.unwrap_or(self.len);
         if !rel::fits(self.data_blocks, app_len, r.len) {
             return Err(alloc::format!(
@@ -2581,7 +2593,7 @@ impl Writer {
         if self.len != app_len {
             return Err(String::from("base out of place: the release is not stored"));
         }
-        set_base_mark(self.slot, None)?;
+        set_base_mark(self.slot, None).await?;
         self.block_no = self.data_start + rel::base_at(self.data_blocks, r.len).unwrap_or(0);
         self.at_base = true;
         // Дальше — ровно база: она кончается последним блоком слота.
@@ -2590,13 +2602,13 @@ impl Writer {
     }
 
     /// Первый блок прочитан: длина контейнера и разделы для чтения по ходу.
-    fn header(&mut self) -> Result<(), String> {
+    async fn header(&mut self) -> Result<(), String> {
         let secs = bnd::sections(&self.first)
             .ok_or("not a WS-OS bundle (tools/bundle.py): the release is not stored")?;
         let app_len = bnd::bundle_len(&self.first).ok_or("bad bundle header")?;
         self.app_len = Some(app_len);
         if !self.held {
-            self.drop_old_base()?;
+            self.drop_old_base().await?;
         }
         for s in secs {
             self.has_kernel |= s.name == "kernel";
@@ -2657,8 +2669,8 @@ impl Writer {
             self.fill = 0;
         }
         self.write_full().await?;
-        self.dev
-            .flush()
+        blk::flush_on(&mut self.dev)
+            .await
             .map_err(|_| String::from("release disk: write error"))
     }
 }
@@ -2827,7 +2839,7 @@ pub async fn set_held(
         got.extend_from_slice(&buf[..n]);
     }
     if w.first.len() < BLOCK {
-        w.header()?;
+        w.header().await?;
     }
     let base_ref = w.base_ref()?;
     let digest = core::mem::replace(&mut w.sig, Hasher::new(sig.0.hash)).finish();
@@ -3007,7 +3019,7 @@ pub async fn set_held(
                 r.short()
             )));
         }
-        set_base_mark(slot, Some(r))?;
+        set_base_mark(slot, Some(r)).await?;
     }
     let id = w
         .section("id")
@@ -3015,14 +3027,16 @@ pub async fn set_held(
         .map_or_else(|| String::from("-"), |t| String::from(t.trim()));
     // В заголовке — длина в памяти: контейнер и база подряд.
     let len = app_len + base_ref.map_or(0, |r| r.len);
+    let turn = CHANGE.lock().await;
     let mut g = STATE.lock();
     let st = g.as_mut().ok_or_else(|| Code::NoRelease.with("releases are off"))?;
     let sha256: [u8; 32] = core::mem::take(&mut w.container).finalize().into();
     let old = st.header.clone();
     st.header.stored(slot, len, &id, sha256);
     st.header.slots[usize::from(slot)].floors = Some(floors);
-    save_header(st, old)?;
     drop(g);
+    save_header(&turn, old).await?;
+    drop(turn);
     learn(sha256, sig.0.key, kernel, floors);
     arm_expiry(slot);
     let config_note = &configs.note;
