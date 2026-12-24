@@ -3169,3 +3169,23 @@ fn start_timeout() {
     assert!(of(&format!("{base}start_timeout_s = 0\n")).is_err());
     assert!(of(&format!("{base}start_timeout_s = 601\n")).is_err());
 }
+
+/// Рабочий каталог — свой код, `/data` или `/tmp`: не чужое и не системное.
+#[test]
+fn workdir_is_an_own_directory() {
+    let of = |key: &str| {
+        Manifest::parse(&format!(
+            "[program.a]\ncommand = [\"/bin/a\"]\nprofile = \"go\"\nport = 3000\n{key}\n[program.b]\ncommand = [\"/bin/b\"]\nprofile = \"go\"\nport = 3001\ncode = [\"/app/b\"]\n"
+        ))
+    };
+    let dir = |key: &str| of(key).unwrap().programs[0].process.workdir.clone();
+    assert_eq!(dir(""), None);
+    for good in ["/app", "/app/a", "/data", "/tmp"] {
+        assert_eq!(dir(&format!("workdir = {good:?}")).as_deref(), Some(good));
+    }
+    for bad in ["", "app", "/app/../data", "/app/", "/data/x", "/tmp/x", "/run/secrets", "/proc", "/app//a"] {
+        assert!(of(&format!("workdir = {bad:?}")).is_err(), "{bad}");
+    }
+    let hidden = of("workdir = \"/app/b\"").unwrap_err();
+    assert!(hidden.msg.contains("another program"), "{}", hidden.msg);
+}

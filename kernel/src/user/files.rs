@@ -396,13 +396,14 @@ fn special(kind: FileKind, path: &str, mode: u32) -> Arc<OpenFile> {
 
 impl FdTable {
     /// Таблица с пределом `limit` дескрипторов (из манифеста, не больше `MAX_FDS`).
-    pub fn new(limit: usize, heap: Arc<super::budget::HeapBudget>) -> Self {
+    /// `cwd` — существующий каталог, путь канонический.
+    pub fn new(limit: usize, heap: Arc<super::budget::HeapBudget>, cwd: String) -> Self {
         let mut t = Self {
             fds: Vec::new(),
             epolls: Vec::new(),
             heap: Some(heap),
             charges: Vec::new(),
-            cwd: String::from("/"),
+            cwd,
             limit: limit.clamp(3, MAX_FDS),
         };
         t.install(special(FileKind::Stdin, "/dev/stdin", S_IFCHR | 0o600), false);

@@ -481,6 +481,8 @@ pub struct Policy {
     pub data_read_only: bool,
     /// Читает сведения о всей машине в `/sys/wsos` (`machine_stats`).
     pub machine_stats: bool,
+    /// Каталог, в котором процесс начинает: существует, путь канонический.
+    pub cwd: String,
     /// Вывод процесса — сюда, а не в лог (проверка конфига).
     pub capture: Option<Arc<IrqMutex<wsos_manifest::configs::Report>>>,
 }
@@ -516,6 +518,7 @@ impl Policy {
             db: None,
             data_read_only: false,
             machine_stats: true,
+            cwd: String::from("/"),
             capture: None,
         }
     }
@@ -558,6 +561,7 @@ impl Policy {
             db: None,
             data_read_only: false,
             machine_stats: false,
+            cwd: String::from("/"),
             capture: None,
         }
     }
@@ -783,7 +787,7 @@ fn env<'a>(
 ) -> (Vec<String>, Vec<crate::vault::EnvAccess<'a>>) {
     let mut env = alloc::vec![
         String::from("PATH=/bin:/usr/bin"),
-        String::from("HOME=/"),
+        alloc::format!("HOME={}", crate::fs::HOME),
         String::from("TERM=dumb")
     ];
     // Без него Bun и фреймворки Node отвечают на необработанное исключение
@@ -941,6 +945,13 @@ async fn start_as(
             "no room for the /data and /tmp areas or no directory for writable",
         )
     })?;
+    let cwd = match &p.workdir {
+        None => String::from("/"),
+        Some(dir) => match crate::fs::with_view(generation, Some(&binds), |t| t.lookup("/", dir, true)) {
+            Ok(Ok((path, node))) if matches!(node.kind, crate::fs::Kind::Dir) => path,
+            _ => return Err(user::elf::ElfError::Unsupported("workdir: no such directory")),
+        },
+    };
     let alone = m.areas().len() < 2;
     let (mib, files) = (p.budget.data_mib, p.budget.data_files);
     let data = crate::fs::limit_area(&p.area, mib, files, alone);
@@ -971,6 +982,7 @@ async fn start_as(
         // У проверки конфига /data своя и пустая.
         data_read_only: p.data_read_only && trial.is_none(),
         machine_stats: p.machine_stats,
+        cwd,
         capture: trial.map(|t| t.report),
     };
     if let Some(mode) = control {
@@ -1149,6 +1161,10 @@ pub fn missing_files(m: &Manifest, generation: u32) -> Vec<String> {
         };
         for path in &p.code {
             check("code", path, Place::Any);
+        }
+        // `/data` и `/tmp` — не из выпуска.
+        for path in p.workdir.iter().filter(|w| *w != "/data" && *w != "/tmp") {
+            check("workdir", path, Place::Directory);
         }
         for path in &p.writable {
             check("writable", path, Place::Directory);

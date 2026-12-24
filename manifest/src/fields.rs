@@ -287,6 +287,8 @@ fields! {
         "Program of the release and its arguments. There is no shell", like "/bin/bun", "/app/server.js";
     "profile" text(Profile, "the name of a profile") Required, Basic 0,
         "Set of system calls the program may use, by runtime. \"unrestricted\" turns the protection off", like "bun";
+    "workdir" text(Path, "a directory of the release (\"/app/shop\"), \"/data\" or \"/tmp\"") Unset, Basic 0,
+        "Directory the program starts in: relative paths are counted from it. Without the key: /", like "/app";
     "file_locks" bool() Bool(false), Advanced 0, "Allow file locks (flock): databases and some frameworks need them";
     "outbound" list(Outbound, 0, 64, "\"dns\", \"a.b.c.d[/n]:port\", \"[2001:db8::/n]:port\", port \"*\", \"*:port\" or \"name.example:port\", in a [network.NAME] with \"@NAME\"") Unset, Basic 0,
         "Where the program may connect. Without the key: nowhere", like "dns", "api.example.com:443", "127.0.0.1:6379";

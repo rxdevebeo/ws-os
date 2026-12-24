@@ -82,6 +82,7 @@
 //!                                   # непустом списке без сетей IPv6 клиентов
 //!                                   # IPv6 нет
 //! env = ["NODE_ENV=production"]
+//! workdir = "/app"                   # откуда считаются относительные пути; без ключа — /
 //! timezone = "Europe/Moscow"        # пояс процесса: переменная TZ, файл
 //!                                   # /usr/share/zoneinfo/Europe/Moscow в rootfs
 //!                                   # (ядро проверяет при старте); без ключа — UTC
@@ -1333,6 +1334,8 @@ pub struct Process {
     /// Чужой код: `code` других процессов, которого нет в своём (заполняет
     /// [`Manifest::parse`]). Правило видимости — [`wsos_tmpfs::hides`].
     pub foreign_code: Vec<String>,
+    /// Каталог, в котором процесс начинает (`workdir`); без ключа — `/`.
+    pub workdir: Option<String>,
     /// Каталоги выпуска, в которые процесс пишет (`writable`): своя копия на
     /// каждый запуск, остальное вне `/data` и `/tmp` — только чтение.
     pub writable: Vec<String>,
@@ -1616,6 +1619,12 @@ impl Manifest {
                 return Err(Error {
                     line: 0,
                     msg: "command: a file in the code of another program (add it to code here too)",
+                });
+            }
+            if p.workdir.iter().any(hidden) {
+                return Err(Error {
+                    line: 0,
+                    msg: "workdir: a directory in the code of another program",
                 });
             }
             if p.writable.iter().any(hidden) {
@@ -2517,6 +2526,13 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         Some((list, l)) => release_paths(list).ok_or(keys.bad("code", l))?,
         None => Vec::new(),
     };
+    let workdir = match keys.string("workdir")? {
+        Some((dir, _)) if dir == "/data" || dir == "/tmp" => Some(dir),
+        Some((dir, l)) => {
+            release_paths(alloc::vec![dir]).ok_or(keys.bad("workdir", l))?.pop()
+        }
+        None => None,
+    };
     let writable = match keys.list("writable")? {
         Some((list, l)) => release_paths(list)
             .filter(|w| {
@@ -2545,6 +2561,7 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         area: String::new(),
         code,
         foreign_code: Vec::new(),
+        workdir,
         writable,
         files,
         db,
@@ -2568,7 +2585,7 @@ fn under(path: &str, top: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Пути выпуска (`code`, `writable`): канонические, без повторов и не там,
+/// Пути выпуска (`code`, `workdir`, `writable`): канонические, без повторов и не там,
 /// где файлы и так свои или не из выпуска.
 fn release_paths(list: Vec<String>) -> Option<Vec<String>> {
     let ok = |p: &String| {

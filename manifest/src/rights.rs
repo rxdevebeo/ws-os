@@ -392,6 +392,7 @@ fn unseen_process(o: &Process, n: &Process, out: &mut Vec<String>) {
         secret_env: _,
         budget: _,
         code: _,
+        workdir: _,
         writable: _,
         files: _,
         db: _,

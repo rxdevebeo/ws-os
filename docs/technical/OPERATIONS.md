@@ -173,6 +173,10 @@ MariaDB project gets a random password in `.wsos/secrets`, for development only.
 On a server the programs wait until `secret set` gives them the secrets `db_init`
 of `mariadb` and `db_password` of `app`: do it right after the first deployment.
 
+**Directories of a program:** it starts in `/`, or in `workdir`: a directory of
+its release (`workdir = "/app"`), `/data` or `/tmp`. `HOME` is `/run/home`: private
+to each process, writable, empty at every start. What must survive goes to `/data`.
+
 **In a browser:** `tools/wsos ui [DIR]` serves a page on 127.0.0.1 of the
 developer's computer; there is no web panel on the server. The link works once,
 and a new link closes the page opened before. The page can start only `dev`,

@@ -6,6 +6,7 @@
 #   - отказы: переменные ядра (PORT), переменная из секрета, чужой процесс;
 #   - env — источник и значения; после перезагрузки — значения с тома;
 #     env del — снова значение манифеста;
+#   - workdir — рабочий каталог, HOME пишется и пуст после перезапуска;
 #   - каждое изменение — запись env в защищённом журнале.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -87,6 +88,24 @@ out=$(console env del app LOG_LEVEL) && fail "повторный env del при�
 out=$(console restart app) || fail "restart: $out"
 wait_value LOG_LEVEL info || fail "после env del LOG_LEVEL не из манифеста: $(get LOG_LEVEL || true)"
 echo "ok   env del: снова значение манифеста"
+
+dirs() { curl --silent --fail --max-time 10 "$app/dirs"; }
+fresh() { # после (пере)запуска: первый ответ — каталог пуст
+    local got= i
+    for ((i = 0; i < 30 * slow; i++)); do
+        got=$(dirs 2>/dev/null) || got=
+        [[ -z $got ]] || break
+        sleep 1
+    done
+    [[ $got == "/app true /run/home/.cache/app false" ]] || fail "каталоги после $1: «$got»"
+}
+fresh "запуска"
+again=$(dirs) || true
+[[ $again == "/app true /run/home/.cache/app true" ]] || fail "файл в HOME не остался: «$again»"
+console restart app >/dev/null || fail "restart"
+for ((i = 0; i < 30 * slow; i++)); do log_has "app\[[0-9]*\]: exited with code 143" && break; sleep 1; done
+fresh "перезапуска"
+echo "ok   workdir — рабочий каталог; HOME пишется, после перезапуска пуст"
 
 tz=$(curl --silent --fail --max-time 10 "$app/tz") || fail "/tz"
 [[ $tz == "Europe/Moscow -180 15" ]] || fail "пояс из timezone: $tz (ждали Europe/Moscow -180 15)"

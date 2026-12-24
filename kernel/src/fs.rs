@@ -1424,6 +1424,12 @@ pub const AREAS: &str = ".apps";
 /// Свои копии каталогов выпуска (`writable` манифеста) в `/tmp`: процесс
 /// `app.0` видит `/tmp/.rw/app.0/0` как первый каталог своего списка.
 const COPIES: &str = "/tmp/.rw";
+/// Домашний каталог процесса (`HOME`): сюда библиотеки пишут кэши и настройки.
+/// Он лежит рядом с копиями `writable` — свой у каждого экземпляра и пустой при
+/// каждом запуске. В `/tmp` или `/data` его увидели бы другие экземпляры или
+/// следующий запуск, а в настройках там бывает код (`.bunfig.toml`, пакеты
+/// пользователя Python): взломанная программа закреплялась бы.
+pub const HOME: &str = "/run/home";
 /// Конфиги с консоли (`configs.rs`) процесса и всё своё у проверки конфига:
 /// `/tmp/.cfg/app.0/0` — первый файл.
 const CONFIGS: &str = "/tmp/.cfg";
@@ -1487,6 +1493,7 @@ pub async fn areas(
         texts.push(MemFile::new(text.as_bytes())?);
     }
     let copies = alloc::format!("{COPIES}/{instance}");
+    let home = alloc::format!("{copies}/home");
     let mut mounts = Vec::new();
     clear_own(generation, instance).await;
     with(generation, |t| -> Result<(), i64> {
@@ -1521,14 +1528,14 @@ pub async fn areas(
         // Свой счёт имён: иначе одна программа занимала бы `/tmp` пустыми
         // каталогами у всех (аудит 21 декабря 2026, Ф-2).
         t.set_area(&tmp, 0, |_| wsos_tmpfs::TMP_NODES_MAX);
-        if !p.writable.is_empty() {
-            t.remove_dir(&copies);
-            dir(t, COPIES, 0o700)?;
-            dir(t, &copies, 0o700)?;
-            // Сверх скопированного — столько же, сколько в `/tmp`.
-            t.set_area(&copies, 0, |_| wsos_tmpfs::TMP_NODES_MAX);
-        }
-        Ok(())
+        t.remove_dir(&copies);
+        dir(t, COPIES, 0o700)?;
+        dir(t, &copies, 0o700)?;
+        // Сверх скопированного — столько же, сколько в `/tmp`.
+        t.set_area(&copies, 0, |_| wsos_tmpfs::TMP_NODES_MAX);
+        // Родитель нужен тем, кто проверяет путь по частям (`realpath`).
+        dir(t, wsos_tmpfs::parent_of(HOME), 0o755)?;
+        dir(t, &home, 0o700)
     })??;
     for (i, from) in p.writable.iter().enumerate() {
         let to = alloc::format!("{copies}/{i}");
@@ -1547,6 +1554,7 @@ pub async fn areas(
     }
     mounts.push((String::from(crate::volume::MOUNT), data));
     mounts.push((String::from("/tmp"), tmp));
+    mounts.push((String::from(HOME), home));
     Ok(Arc::new(wsos_tmpfs::View {
         mounts,
         fixed: configs.iter().map(|(path, _)| path.clone()).collect(),

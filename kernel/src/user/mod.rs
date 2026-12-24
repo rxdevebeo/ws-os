@@ -1693,7 +1693,7 @@ fn spawn_process(
         budget::HeapBudget::new(limit, !policy.serves())
     };
     let fds = policy.budget.fds as usize;
-    let files = files::FdTable::new(fds, heap.clone());
+    let files = files::FdTable::new(fds, heap.clone(), policy.cwd.clone());
     let main_heap = heap
         .charge(THREAD_HEAP)
         .ok_or(elf::ElfError::Vm(vm::VmError::NoMemory))?;
