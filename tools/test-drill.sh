@@ -6,7 +6,9 @@
 #   - исправная копия: приложение отвечает её данными, наружу хода нет,
 #     данных на этом компьютере не остаётся;
 #   - копия, в которой вместо базы другой файл: код 1, причина названа;
+#   - пока на месте не все копии, программа не работает;
 #   - сервер после этого тот же.
+# DRILL_FILES=1 — у приложения есть и /files, её копия тоже участвует.
 # Порты хоста — со сдвигом PORT_OFFSET (по умолчанию 22000) и до +900.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,6 +17,8 @@ source tools/env.sh
 repo=$PWD
 off=${PORT_OFFSET:-22000}
 work=$repo/out/test-drill
+files=${DRILL_FILES:-}
+export WANT="corner shop: 2${files:+, logo}"
 log=$work/server.log
 rm -rf "$work"
 mkdir -p "$work/proj" "$work/peer"
@@ -34,6 +38,8 @@ fail() {
 cat >"$work/proj/server.js" <<EOF
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const files = existsSync("/files");
+if (files && existsSync("/data/name") !== existsSync("/files/logo")) writeFileSync("/data/half", "");
 Bun.serve({
   port: 3000,
   async fetch(req) {
@@ -44,13 +50,16 @@ Bun.serve({
       db.run("insert into orders values ('tea'), ('salt')");
       db.close();
       writeFileSync("/data/name", "corner shop");
+      if (files) writeFileSync("/files/logo", "logo");
       return new Response("filled");
     }
     if (path === "/orders") {
       const db = new Database("/db/shop.db", { create: false, readwrite: true });
       const n = db.query("select count(*) as n from orders").get().n;
       db.close();
-      return new Response(readFileSync("/data/name", "utf8") + ": " + n);
+      if (existsSync("/data/half")) return new Response("started on a half of the data", { status: 500 });
+      const logo = files ? ", " + readFileSync("/files/logo", "utf8") : "";
+      return new Response(readFileSync("/data/name", "utf8") + ": " + n + logo);
     }
     if (path === "/out") {
       return fetch("http://10.0.2.2:$peer/", { signal: AbortSignal.timeout(5000) })
@@ -68,13 +77,14 @@ command = ["/bin/bun", "/app/server.js"]
 profile = "bun"
 file_locks = true
 port = 3000
-db = true
+db = true${files:+
+files = true}
 outbound = ["10.0.2.2:$peer"]
 EOF
 cat >"$work/verify.sh" <<'EOF'
 #!/bin/sh
 got=$(curl -s --max-time 20 "$WSOS_URL")
-[ "$got" = "corner shop: 2" ] || { echo "orders: $got" >&2; exit 1; }
+[ "$got" = "$WANT" ] || { echo "orders: $got" >&2; exit 1; }
 got=$(curl -s --max-time 20 "${WSOS_URL%/orders}/out")
 [ "$got" = "no way" ] || { echo "out: $got" >&2; exit 1; }
 EOF
@@ -93,13 +103,21 @@ for ((i = 0; ; i++)); do
     sleep 1
 done
 [[ $(get /fill) == filled ]] || fail "данные не записаны"
-[[ $(get /orders) == "corner shop: 2" ]] || fail "сервер отвечает не то: $(get /orders)"
+[[ $(get /orders) == "$WANT" ]] || fail "сервер отвечает не то: $(get /orders)"
 [[ $(get /out) == reached ]] || fail "сервер не достаёт до соседа: проверять изоляцию нечем"
 export WSOS_SSH_KEY=$PWD/.wsos/keys/console_ed25519 WSOS_SSH_PORT=$((22 + off)) WSOS_SSH_INSECURE=1
 "$repo/tools/wsos" backup wsos@127.0.0.1 "$work/data.tar" >"$work/backup.log" 2>&1 ||
     fail "backup: $(cat "$work/backup.log")"
-ssh -F none -p "$WSOS_SSH_PORT" -i "$WSOS_SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR \
-    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null wsos@127.0.0.1 db export >"$work/db.tar"
+console() {
+    ssh -F none -p "$WSOS_SSH_PORT" -i "$WSOS_SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null wsos@127.0.0.1 "$@"
+}
+console db export >"$work/db.tar"
+with=()
+if [[ $files ]]; then
+    console files export >"$work/files.tar"
+    with=(--files "$work/files.tar")
+fi
 tar -tf "$work/data.tar" >"$work/data.list"
 tar -tf "$work/db.tar" >"$work/db.list"
 grep -q '^\.wsos/' "$work/data.list" || fail "в копии нет служебных файлов: пропускать нечего"
@@ -124,7 +142,7 @@ drill() { # drill ИМЯ СДВИГ АРГУМЕНТЫ... — только в ф
     shift 2
     # exec: сигнал уборки должен дойти до самой команды.
     exec "$repo/tools/wsos" drill "$work/data.tar" --manifest wsos.toml --app . --base "$base" --dir "$work/$name" \
-        --port-offset "$shift" --check /orders "$@" >"$work/$name.log" 2>&1
+        --port-offset "$shift" --check /orders "${with[@]}" "$@" >"$work/$name.log" 2>&1
 }
 start=$SECONDS
 drill good $((off + 100)) --db "$work/db.tar" --verify "$work/verify.sh" &
@@ -145,6 +163,6 @@ grep -q "the copy does NOT work: .*/orders answers 500" "$work/bad.log" ||
 [[ ! -e $work/bad/drill/db.img ]] || fail "данные непригодной копии остались"
 echo "ok   копия без базы: код 1, причина названа"
 
-[[ $(get /orders) == "corner shop: 2" ]] || fail "сервер изменился"
+[[ $(get /orders) == "$WANT" ]] || fail "сервер изменился"
 echo "ok   сервер не тронут"
-echo "ok   drill"
+echo "ok   drill${files:+ с /files}"

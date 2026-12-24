@@ -7,9 +7,10 @@
 //! бы от сервера), а хода наружу у машины нет: приложение с настоящими данными
 //! не должно разослать письма или списать деньги.
 //!
-//! Копий две (`/data` и `/db`), а каждая загрузка — с перезагрузкой, поэтому
-//! на это время программы стоят в карантине: иначе они запустились бы на
-//! половине данных и могли бы их испортить.
+//! Копий до трёх (`/data`, `/db` и `/files`). Пока на месте не все, программы
+//! стоят в карантине: иначе они работали бы на половине данных и могли бы их
+//! испортить. `/files` загружается без перезагрузки, поэтому карантин нужен и
+//! для неё одной.
 
 use crate::dev::{self, Dev};
 use crate::devtest::{self, Machine};
@@ -32,6 +33,8 @@ pub struct Options {
     pub data: Option<PathBuf>,
     /// Копия `/db`: то же.
     pub db: Option<PathBuf>,
+    /// Копия `/files`: архив `files export`.
+    pub files: Option<PathBuf>,
     pub check: Option<String>,
     pub verify: Option<String>,
 }
@@ -44,6 +47,17 @@ const GIB: u64 = 1 << 30;
 enum Store {
     Data,
     Db,
+    Files,
+}
+
+impl Store {
+    fn place(self) -> &'static str {
+        match self {
+            Store::Data => "/data",
+            Store::Db => "/db",
+            Store::Files => "/files",
+        }
+    }
 }
 
 /// Что в копии.
@@ -73,7 +87,7 @@ fn is_system(path: &str) -> bool {
 fn area(path: &str, store: Store) -> Option<&str> {
     match store {
         Store::Data => path.strip_prefix(".apps/")?.split('/').next(),
-        Store::Db => path.split('/').next(),
+        Store::Db | Store::Files => path.split('/').next(),
     }
     .filter(|a| !a.is_empty())
 }
@@ -154,6 +168,12 @@ fn clean(text: &str) -> String {
 
 impl Copy {
     fn open(path: &Path, store: Store) -> Result<Copy, String> {
+        if store == Store::Files && path.is_dir() {
+            return Err(at(
+                path,
+                "--files takes an archive: tools/files-backup.py tar DIR > files.tar makes it of a directory of copies",
+            ));
+        }
         let path = newest(path)?;
         let file = fs::File::open(&path).map_err(|e| at(&path, e))?;
         let size = file.metadata().map_err(|e| at(&path, e))?.len();
@@ -181,7 +201,7 @@ impl Copy {
                 self.contents.system
             ));
         }
-        let place = if store == Store::Db { "/db" } else { "/data" };
+        let place = store.place();
         format!("{place} from {}: {}", self.path.display(), parts.join("; "))
     }
 
@@ -277,12 +297,17 @@ impl<R: Read> Read for Programs<R> {
     }
 }
 
-/// Области `/db` программ: их копия обязана содержать.
-fn db_areas(m: &Manifest) -> Vec<&str> {
+/// Области программ в `/db` или `/files`: место в них появляется с запуском
+/// программы. Копия `/db` обязана содержать каждую.
+fn program_areas(m: &Manifest, store: Store) -> Vec<&str> {
     let mut out: Vec<&str> = m
         .programs
         .iter()
-        .filter(|p| p.process.db)
+        .filter(|p| match store {
+            Store::Data => false,
+            Store::Db => p.process.db,
+            Store::Files => p.process.files,
+        })
         .map(|p| p.process.area.as_str())
         .collect();
     out.sort_unstable();
@@ -291,8 +316,8 @@ fn db_areas(m: &Manifest) -> Vec<&str> {
 }
 
 /// Копии против манифеста — до сборки образа. Возвращает предупреждения.
-fn fits(m: &Manifest, data: Option<&Copy>, db: Option<&Copy>) -> Result<Vec<String>, String> {
-    let areas = db_areas(m);
+fn fits(m: &Manifest, data: Option<&Copy>, db: Option<&Copy>, files: Option<&Copy>) -> Result<Vec<String>, String> {
+    let areas = program_areas(m, Store::Db);
     match (m.volume, data) {
         (true, None) => {
             return Err("the manifest keeps data in /data (volume = true): name its copy, COPY.tar or a directory of copies".into());
@@ -326,8 +351,29 @@ fn fits(m: &Manifest, data: Option<&Copy>, db: Option<&Copy>) -> Result<Vec<Stri
             notes.push(format!("{name} has no files in the copy of /data: it starts empty"));
         }
     }
-    if !m.files_areas().is_empty() {
-        notes.push("/files is empty on this machine: its copy is not part of the drill".into());
+    let areas = m.files_areas();
+    match files {
+        // Не отказ: копия `/files` бывает много больше остальных.
+        None if !areas.is_empty() => notes.push(
+            "/files is empty on this machine: name its copy with --files (ssh HOST files export > files.tar)".into(),
+        ),
+        None => {}
+        Some(_) if areas.is_empty() => return Err("--files: no program in the manifest has files = true".into()),
+        Some(copy) => {
+            let full = |a: &&String| copy.has_files(a);
+            if let Some(other) = copy.contents.areas.keys().filter(full).find(|a| !areas.contains(&a.as_str())) {
+                return Err(at(
+                    &copy.path,
+                    format!("files of {}, but no such program with files = true is in the manifest", clean(other)),
+                ));
+            }
+            if !areas.iter().any(|a| copy.has_files(a)) {
+                return Err(at(&copy.path, "no files of programs in the copy"));
+            }
+            for name in areas.iter().filter(|a| !copy.has_files(a)) {
+                notes.push(format!("{name} has no files in the copy of /files: it starts empty"));
+            }
+        }
     }
     Ok(notes)
 }
@@ -370,8 +416,8 @@ fn held(m: &Manifest) -> Vec<&str> {
     programs.chain(jobs).collect()
 }
 
-/// Есть ли в ответе `db` все области: до запуска своей программы области нет,
-/// и загрузка в неё была бы отказом.
+/// Есть ли в ответе `db` или `files` все области: до запуска своей программы
+/// области нет, и загрузка в неё была бы отказом.
 fn areas_open(status: &str, areas: &[&str]) -> bool {
     areas.iter().all(|a| status.lines().any(|l| l.trim_start().starts_with(&format!("{a}: "))))
 }
@@ -380,6 +426,7 @@ struct Drill {
     machine: Machine,
     data: Option<Copy>,
     db: Option<Copy>,
+    files: Option<Copy>,
 }
 
 impl Drill {
@@ -387,21 +434,22 @@ impl Drill {
         self.machine.dev.console.output(args)
     }
 
-    /// Загрузить копию и дождаться машины после перезагрузки.
+    /// Загрузить копию и дождаться машины, если загрузка её перезагружает.
     fn load(&mut self, store: Store) -> Result<(), String> {
         let copy = match store {
             Store::Data => &self.data,
             Store::Db => &self.db,
+            Store::Files => &self.files,
         };
         let Some(copy) = copy else { return Ok(()) };
         let start = Instant::now();
         let file = fs::File::open(&copy.path).map_err(|e| at(&copy.path, e))?;
         let console = &self.machine.dev.console;
-        let (what, answer) = match store {
-            Store::Data => {
-                ("/data", console.feed(&["volume", "import", "--replace"], &mut Programs::new(file)))
-            }
-            Store::Db => ("/db", console.feed(&["db", "import", "--replace"], &mut { file })),
+        let what = store.place();
+        let answer = match store {
+            Store::Data => console.feed(&["volume", "import", "--replace"], &mut Programs::new(file)),
+            Store::Db => console.feed(&["db", "import", "--replace"], &mut { file }),
+            Store::Files => console.feed(&["files", "import"], &mut { file }),
         };
         answer.map_err(|e| {
             let hint = if e.contains("out of memory") || e.contains("out of kernel memory") {
@@ -411,7 +459,9 @@ impl Drill {
             };
             format!("{what} does not load: {}{hint}", clean(&e))
         })?;
-        self.restarted()?;
+        if store != Store::Files {
+            self.restarted()?;
+        }
         note!("{what} is loaded, {} s", start.elapsed().as_secs());
         Ok(())
     }
@@ -421,26 +471,29 @@ impl Drill {
         self.machine.boot()
     }
 
-    fn wait_areas(&self) -> Result<(), String> {
-        let areas = db_areas(self.machine.dev.manifest());
+    fn wait_areas(&self, store: Store) -> Result<(), String> {
+        let areas = program_areas(self.machine.dev.manifest(), store);
+        let place = store.place();
         let start = Instant::now();
-        while !areas_open(&self.console(&["db"])?, &areas) {
+        while !areas_open(&self.console(&[&place[1..]])?, &areas) {
             if start.elapsed() >= self.machine.boot_deadline {
-                return Err(format!("{} did not start: there is no place in /db for the copy", areas.join(", ")));
+                return Err(format!("{} did not start: there is no place in {place} for the copy", areas.join(", ")));
             }
             std::thread::sleep(Duration::from_secs(1));
         }
         Ok(())
     }
 
-    /// Обе копии на место и последняя загрузка. Возвращает место в логе, с
+    /// Все копии на место и последняя загрузка. Возвращает место в логе, с
     /// которого она начинается.
     fn restore(&mut self) -> Result<u64, String> {
         self.machine.boot()?;
         if self.db.is_some() {
-            self.wait_areas()?;
+            self.wait_areas(Store::Db)?;
         }
-        if self.data.is_none() || self.db.is_none() {
+        if self.files.is_some() {
+            self.wait_areas(Store::Files)?;
+        } else if self.data.is_none() || self.db.is_none() {
             let mark = self.machine.mark();
             self.load(Store::Db)?;
             self.load(Store::Data)?;
@@ -451,6 +504,7 @@ impl Drill {
         for name in &names {
             self.console(&["quarantine", name])?;
         }
+        self.load(Store::Files)?;
         self.load(Store::Db)?;
         self.load(Store::Data)?;
         for name in &names {
@@ -493,10 +547,11 @@ pub fn run(mut opts: Options) -> Result<(), String> {
     let open = |path: Option<PathBuf>, store| path.map(|p| Copy::open(&p, store)).transpose();
     let data = open(opts.data.take(), Store::Data)?;
     let db = open(opts.db.take(), Store::Db)?;
-    for n in fits(&manifest, data.as_ref(), db.as_ref())? {
+    let files = open(opts.files.take(), Store::Files)?;
+    for n in fits(&manifest, data.as_ref(), db.as_ref(), files.as_ref())? {
         note!("{n}");
     }
-    let copies: Vec<&Copy> = data.iter().chain(&db).collect();
+    let copies: Vec<&Copy> = data.iter().chain(&db).chain(&files).collect();
     opts.dev.disk = disk_size(&copies);
     if opts.dev.isolated {
         note!("the machine has no way out to the network: the application cannot send anything (--online)");
@@ -507,7 +562,7 @@ pub fn run(mut opts: Options) -> Result<(), String> {
     let asked = opts.check.is_some() || opts.verify.is_some();
     let result = target(&dev, opts.check.as_deref()).and_then(|(url, resolve)| {
         let machine = Machine::for_drill(dev, url.clone(), resolve, opts.verify)?;
-        let mut drill = Drill { machine, data, db };
+        let mut drill = Drill { machine, data, db, files };
         let result = drill.run();
         drill.machine.stop();
         Ok((url, result?))
@@ -622,21 +677,38 @@ mod tests {
         let err = |r: Result<Vec<String>, String>| r.unwrap_err();
         let volume = manifest(&format!("volume = true\n{APP}"));
         let full = copy(&[(".apps/app/a", Some(b"one"))], Store::Data);
-        assert_eq!(fits(&volume, Some(&full), None), Ok(vec![]));
-        assert!(err(fits(&volume, None, None)).contains("name its copy"));
-        assert!(err(fits(&manifest(APP), Some(&full), None)).contains("no volume = true"));
+        assert_eq!(fits(&volume, Some(&full), None, None), Ok(vec![]));
+        assert!(err(fits(&volume, None, None, None)).contains("name its copy"));
+        assert!(err(fits(&manifest(APP), Some(&full), None, None)).contains("no volume = true"));
         let empty = copy(&[(".apps/app", None)], Store::Data);
-        assert!(err(fits(&volume, Some(&empty), None)).contains("no files of programs"));
+        assert!(err(fits(&volume, Some(&empty), None, None)).contains("no files of programs"));
         let other = copy(&[(".apps/old/a", Some(b"one"))], Store::Data);
-        assert!(fits(&volume, Some(&other), None).unwrap()[0].contains("app has no files"));
+        assert!(fits(&volume, Some(&other), None, None).unwrap()[0].contains("app has no files"));
 
         let both = manifest(&format!("volume = true\n{APP}db = true\n"));
-        assert!(err(fits(&both, Some(&full), None)).contains("--db"));
+        assert!(err(fits(&both, Some(&full), None, None)).contains("--db"));
         let db = copy(&[("app/x.db", Some(b"data"))], Store::Db);
-        assert_eq!(fits(&both, Some(&full), Some(&db)), Ok(vec![]));
-        assert!(err(fits(&volume, Some(&full), Some(&db))).contains("db = true"));
+        assert_eq!(fits(&both, Some(&full), Some(&db), None), Ok(vec![]));
+        assert!(err(fits(&volume, Some(&full), Some(&db), None)).contains("db = true"));
         let missing = copy(&[("side/x.db", Some(b"data"))], Store::Db);
-        assert!(err(fits(&both, Some(&full), Some(&missing))).contains("no files of app"));
+        assert!(err(fits(&both, Some(&full), Some(&missing), None)).contains("no files of app"));
+    }
+
+    #[test]
+    fn files_are_optional_but_not_foreign() {
+        let err = |r: Result<Vec<String>, String>| r.unwrap_err();
+        let m = manifest(&format!("{APP}files = true\n"));
+        assert!(fits(&m, None, None, None).unwrap()[0].contains("--files"));
+        let good = copy(&[("app", None), ("app/up/a", Some(b"one"))], Store::Files);
+        assert!(good.describe(Store::Files).starts_with("/files from copy.tar: app 1 files"));
+        assert_eq!(fits(&m, None, None, Some(&good)), Ok(vec![]));
+        assert!(err(fits(&manifest(APP), None, None, Some(&good))).contains("files = true"));
+        let empty = copy(&[("app", None)], Store::Files);
+        assert!(err(fits(&m, None, None, Some(&empty))).contains("no files of programs"));
+        let foreign = copy(&[("app/a", Some(b"1")), ("old/a", Some(b"1"))], Store::Files);
+        assert!(err(fits(&m, None, None, Some(&foreign))).contains("files of old"));
+        let dir = Copy::open(&std::env::temp_dir(), Store::Files).err().unwrap();
+        assert!(dir.contains("files-backup.py tar"), "{dir}");
     }
 
     #[test]

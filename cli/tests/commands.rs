@@ -288,6 +288,13 @@ case "$mode:$cmd" in
   scenarios:db)
     printf '/db: 4096 MiB\n  app: 1 names, 0 of 4096 MiB\n'
     exit 0 ;;
+  scenarios:files)
+    printf '/files: 4096 MiB, 4096 MiB free, generation 2\n  app: 0 names, 0 MiB, 0 being written (limits: 9 names, 9 MiB)\n'
+    exit 0 ;;
+  scenarios:"files import")
+    cp "$state/ssh-stdin" "$state/imported-files"
+    echo "import: 1 files, 1 KiB, 0 were in place"
+    exit 0 ;;
   scenarios:"volume import --replace"|scenarios:"db import --replace")
     cp "$state/ssh-stdin" "$state/imported-${cmd%% *}"
     if [ -n "${WSOS_FAKE_IMPORT_FAIL:-}" ]; then echo "$WSOS_FAKE_IMPORT_FAIL"; exit 1; fi
@@ -519,7 +526,7 @@ fn help_version_and_invalid_command_lines() {
         (&["rollback", "--no-reboot"][..], "missing HOST"),
         (&["confirm", "first", "second"][..], "unexpected arguments"),
         (&["backup", "--data-only"][..], "backup HOST FILE.tar"),
-        (&["drill"][..], "drill: COPY.tar, a directory of copies or --db"),
+        (&["drill"][..], "drill: COPY.tar, a directory of copies, --db or --files"),
         (&["drill", "a.tar", "b.tar"][..], "drill: one copy of /data"),
         (&["restore", "--system"][..], "restore HOST FILE.tar"),
         (&[][..], "wsos — the WS-OS developer command"),
@@ -1758,6 +1765,39 @@ fn drill_holds_programs_between_two_copies() {
         ]
     );
     assert!(!dir.join("state/drill/db.img").exists());
+}
+
+/// `/files` загружается без перезагрузки: программы стоят и ради неё одной.
+#[cfg(unix)]
+#[test]
+fn drill_holds_programs_while_files_load() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    setup_fake_machine(dir, &format!("{TEST_MANIFEST}files = true\n"));
+    tar_of(dir, "data", &[(".apps/app/a", "x")]);
+    tar_of(dir, "files", &[("app/logo", "logo")]);
+    let out = drill_run(dir, &["data.tar", "--files", "files.tar"], &[]);
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(fs::read(dir.join("imported-files")).unwrap(), fs::read(dir.join("files.tar")).unwrap());
+    let calls = fs::read_to_string(dir.join("ssh-calls")).unwrap();
+    let steps: Vec<&str> = calls
+        .lines()
+        .filter_map(|l| l.split_once("wsos@127.0.0.1 "))
+        .map(|(_, c)| c)
+        .filter(|c| !["uptime", "files", "metrics --json"].contains(c))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "quarantine app",
+            "files import",
+            "volume import --replace",
+            "quarantine lift app --same-release",
+            "reboot",
+        ]
+    );
+    assert!(!dir.join("state/drill/files.img").exists());
 }
 
 #[cfg(unix)]

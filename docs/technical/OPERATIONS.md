@@ -384,9 +384,9 @@ tools/wsos drill copies/ --manifest wsos.toml --app . --check /orders
 ```
 
 starts a new machine with the application and the newest copy in `copies/`
-(or `data.tar`; `--db db.tar` adds the copy of `/db`) and fails if the page does
-not answer with 2xx. Choose a page that reads the data, or test it with a
-command: `--verify ./check.sh`.
+(or `data.tar`; `--db db.tar` adds the copy of `/db`, `--files files.tar` that of
+`/files`) and fails if the page does not answer with 2xx. Choose a page that
+reads the data, or test it with a command: `--verify ./check.sh`.
 
 - The server is not contacted. Its keys and rules in the copy are left out, and
   the secrets of programs come from `.wsos/secrets`.
@@ -395,7 +395,9 @@ command: `--verify ./check.sh`.
   customers. `--online` lets it.
 - The data is erased from the computer at the end. The log of the machine stays
   in `.wsos/drill`: it holds what the programs printed.
-- `/files` is not part of the drill: it is empty on that machine.
+- Without `--files` the drill says so and `/files` is empty on that machine.
+  `tools/files-backup.py tar DIR > files.tar` makes the archive from a history of
+  copies.
 
 ### Query the database
 
