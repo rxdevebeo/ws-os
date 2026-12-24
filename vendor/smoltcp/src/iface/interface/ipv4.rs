@@ -160,24 +160,27 @@ impl InterfaceInner {
                 && matches!(self.caps.medium, Medium::Ethernet)
             {
                 let udp_packet = check!(UdpPacket::new_checked(ip_payload));
-                if let Some(dhcp_socket) = sockets
-                    .items_mut()
-                    .find_map(|i| Dhcpv4Socket::downcast_mut(&mut i.socket))
-                {
+                let taken = sockets.non_tcp_find(|i| {
+                    let dhcp_socket = Dhcpv4Socket::downcast_mut(&mut i.socket)?;
                     // First check for source and dest ports, then do `UdpRepr::parse` if they match.
                     // This way we avoid validating the UDP checksum twice for all non-DHCP UDP packets (one here, one in `process_udp`)
-                    if udp_packet.src_port() == dhcp_socket.server_port
-                        && udp_packet.dst_port() == dhcp_socket.client_port
+                    if udp_packet.src_port() != dhcp_socket.server_port
+                        || udp_packet.dst_port() != dhcp_socket.client_port
                     {
-                        let udp_repr = check!(UdpRepr::parse(
-                            &udp_packet,
-                            &ipv4_repr.src_addr.into(),
-                            &ipv4_repr.dst_addr.into(),
-                            &self.caps.checksum
-                        ));
-                        dhcp_socket.process(self, &ipv4_repr, &udp_repr, udp_packet.payload());
                         return None;
                     }
+                    if let Ok(udp_repr) = UdpRepr::parse(
+                        &udp_packet,
+                        &ipv4_repr.src_addr.into(),
+                        &ipv4_repr.dst_addr.into(),
+                        &self.caps.checksum,
+                    ) {
+                        dhcp_socket.process(self, &ipv4_repr, &udp_repr, udp_packet.payload());
+                    }
+                    Some(())
+                });
+                if taken.is_some() {
+                    return None;
                 }
             }
         }

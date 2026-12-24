@@ -497,6 +497,10 @@ name = "stray"
 path = "tests/stray.rs"
 
 [[test]]
+name = "stray_udp"
+path = "tests/stray_udp.rs"
+
+[[test]]
 name = "far_client"
 path = "tests/far_client.rs"
 

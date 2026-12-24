@@ -153,7 +153,11 @@ impl Cache {
     }
 
     pub(crate) fn lookup(&self, protocol_addr: &IpAddress, timestamp: Instant) -> Answer {
-        assert!(protocol_addr.is_unicast());
+        // WSOS: the address may be a gateway that came from the network: no
+        // one answers for such an address, and that is not worth a panic.
+        if !protocol_addr.is_unicast() {
+            return Answer::RateLimited;
+        }
 
         if let Some(&Neighbor {
             expires_at,
@@ -201,6 +205,27 @@ mod test {
     const HADDR_B: HardwareAddress = HardwareAddress::Ethernet(EthernetAddress([0, 0, 0, 0, 0, 2]));
     const HADDR_C: HardwareAddress = HardwareAddress::Ethernet(EthernetAddress([0, 0, 0, 0, 0, 3]));
     const HADDR_D: HardwareAddress = HardwareAddress::Ethernet(EthernetAddress([0, 0, 0, 0, 0, 4]));
+
+    /// A gateway from the network may be any address.
+    #[test]
+    fn test_lookup_not_unicast() {
+        let cache = Cache::new();
+        #[cfg(feature = "proto-ipv4")]
+        for addr in [
+            crate::wire::Ipv4Address::UNSPECIFIED,
+            crate::wire::Ipv4Address::BROADCAST,
+            crate::wire::Ipv4Address::new(224, 0, 0, 1),
+        ] {
+            assert!(!cache.lookup(&addr.into(), Instant::from_millis(0)).found());
+        }
+        #[cfg(feature = "proto-ipv6")]
+        for addr in [
+            crate::wire::Ipv6Address::UNSPECIFIED,
+            crate::wire::Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1),
+        ] {
+            assert!(!cache.lookup(&addr.into(), Instant::from_millis(0)).found());
+        }
+    }
 
     #[test]
     fn test_fill() {

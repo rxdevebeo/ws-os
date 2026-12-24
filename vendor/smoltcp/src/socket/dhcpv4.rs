@@ -493,7 +493,8 @@ impl<'a> Socket<'a> {
         let config = Config {
             server,
             address: Ipv4Cidr::new(dhcp_repr.your_ip, prefix_len),
-            router: dhcp_repr.router,
+            // WSOS: as with the DNS servers: `0.0.0.0` means there is none.
+            router: dhcp_repr.router.filter(|r| r.x_is_unicast()),
             dns_servers,
             packet: None,
         };
@@ -1265,6 +1266,31 @@ mod test {
         // check it still works
         send!(s, time 60_000, (IP_RECV, UDP_RECV, dhcp_offer()));
         recv!(s, time 60_000, [(IP_BROADCAST, UDP_SEND, DHCP_REQUEST)]);
+    }
+
+    /// A router that is not an address of a machine is no router.
+    #[test]
+    #[cfg(feature = "medium-ethernet")]
+    fn test_router_not_unicast() {
+        for router in [
+            Ipv4Address::UNSPECIFIED,
+            Ipv4Address::BROADCAST,
+            Ipv4Address::new(224, 0, 0, 1),
+        ] {
+            let mut s = socket(Medium::Ethernet);
+            recv!(s, time 0, [(IP_BROADCAST, UDP_SEND, DHCP_DISCOVER)]);
+            send!(s, time 0, (IP_RECV, UDP_RECV, dhcp_offer()));
+            recv!(s, time 0, [(IP_BROADCAST, UDP_SEND, DHCP_REQUEST)]);
+            let ack = DhcpRepr {
+                router: Some(router),
+                ..dhcp_ack()
+            };
+            send!(s, time 0, (IP_RECV, UDP_RECV, ack));
+            match s.poll() {
+                Some(Event::Configured(config)) => assert_eq!(config.router, None),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[rstest]

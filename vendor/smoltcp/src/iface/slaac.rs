@@ -387,6 +387,33 @@ mod test {
     }
     use mock::*;
 
+    /// Only a prefix that an address can be made of is taken.
+    #[test]
+    fn test_prefix_not_unicast() {
+        let now = Instant::from_millis(0);
+        for (prefix, prefix_len) in [
+            (Ipv6Address::new(0xff0e, 0, 0, 0, 0, 0, 0, 0), 64),
+            (Ipv6Address::UNSPECIFIED, 64),
+            (Ipv6Address::LOCALHOST, 64),
+            (Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 64),
+            (PREFIX.prefix, 48),
+            (PREFIX.prefix, 0),
+            (PREFIX.prefix, 255),
+        ] {
+            let mut slaac = Slaac::new();
+            let bad = NdiscPrefixInformation {
+                prefix,
+                prefix_len,
+                ..PREFIX
+            };
+            slaac.process_advertisement(&SOURCE, VALID, Some(bad), now);
+            assert!(slaac.prefix().is_empty(), "{prefix}/{prefix_len}");
+        }
+        let mut slaac = Slaac::new();
+        slaac.process_advertisement(&SOURCE, VALID, Some(PREFIX), now);
+        assert_eq!(slaac.prefix().len(), 1);
+    }
+
     #[test]
     fn test_route() {
         assert!(ROUTE.same_route(&Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0), &SOURCE));

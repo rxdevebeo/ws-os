@@ -405,8 +405,15 @@ pub struct PrefixInformation {
 impl PrefixInformation {
     /// Validates the prefix information option against check a, b, c in
     /// <https://www.rfc-editor.org/rfc/rfc4862#section-5.5.3>
+    ///
+    /// WSOS: and that an address of the interface can be made of it: a
+    /// multicast prefix gave an address that `check_ip_addrs` panics on.
     pub fn is_valid_prefix_info(&self) -> bool {
         self.flags.contains(PrefixInfoFlags::ADDRCONF)
+            && self.prefix_len == 64
+            && self.prefix.x_is_unicast()
+            && !self.prefix.is_loopback()
+            && self.prefix.to_ipv4_mapped().is_none()
             && !self.prefix.is_link_local()
             && self.preferred_lifetime <= self.valid_lifetime
     }

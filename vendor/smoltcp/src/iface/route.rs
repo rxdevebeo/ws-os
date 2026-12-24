@@ -178,7 +178,10 @@ impl Routes {
     }
 
     pub(crate) fn lookup(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {
-        assert!(addr.is_unicast());
+        // WSOS: no route instead of a panic.
+        if !addr.is_unicast() {
+            return None;
+        }
 
         self.storage
             .iter()
@@ -194,6 +197,8 @@ impl Routes {
             // pick the most specific one (highest prefix_len)
             .max_by_key(|route| route.cidr.prefix_len())
             .map(|route| route.via_router)
+            // WSOS: a router that no frame can be sent to.
+            .filter(|router| router.is_unicast())
     }
 }
 

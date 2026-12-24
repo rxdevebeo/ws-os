@@ -402,6 +402,24 @@ impl<'a> SocketSet<'a> {
         self.sockets.get_mut(handle.0)?.inner.as_mut()
     }
 
+    /// WSOS: the sockets that are not TCP: a datagram on a stray port must not
+    /// cost a walk over every connection.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn non_tcp_find<R>(
+        &mut self,
+        mut f: impl FnMut(&mut Item<'a>) -> Option<R>,
+    ) -> Option<R> {
+        (0..self.non_tcp_count()).find_map(|i| f(self.non_tcp_item_mut(i)?))
+    }
+
+    #[cfg(not(feature = "alloc"))]
+    pub(crate) fn non_tcp_find<R>(
+        &mut self,
+        f: impl FnMut(&mut Item<'a>) -> Option<R>,
+    ) -> Option<R> {
+        self.items_mut().find_map(f)
+    }
+
     /// WSOS: the socket at `handle`, if there is one.
     pub(crate) fn item_mut(&mut self, handle: SocketHandle) -> Option<&mut Item<'a>> {
         self.sockets.get_mut(handle.0)?.inner.as_mut()

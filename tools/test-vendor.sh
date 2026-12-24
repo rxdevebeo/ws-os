@@ -43,8 +43,8 @@ for c in $crates; do
     # Время ответа далёкому клиенту на модели канала и цена постороннего
     # сегмента при тысячах сокетов.
     if [[ $c == smoltcp ]] && ! cargo test -q --release --manifest-path "$work/src/$c/Cargo.toml" \
-        --target-dir "$work/target" --test far_client --test stray "${features[@]}"; then
-        echo "FAIL: vendor/$c far_client, stray"
+        --target-dir "$work/target" --test far_client --test stray --test stray_udp "${features[@]}"; then
+        echo "FAIL: vendor/$c far_client, stray, stray_udp"
         fail=1
     fi
     if [[ $c == smoltcp && ${RUN_NETSIM:-0} != 0 ]]; then
