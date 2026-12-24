@@ -226,6 +226,10 @@ config_check_error = "[ERROR]"
   refuses the file; the running program is not touched. `config_check` is
   optional, but without it a mistake that does not stop the program from starting
   goes unnoticed.
+- **PHP and Caddy.** For `php.ini` use `["/bin/php", "-c", "/app/php.ini", "-v"]`
+  with `config_check_error = "syntax error"`: PHP skips a broken file and still
+  ends with code 0. For a `Caddyfile` in FrankenPHP use
+  `["/bin/frankenphp", "validate", "--config", "/app/Caddyfile"]`.
 - **Then a restart**, one instance at a time. If the program does not come up,
   the previous file returns. `--no-restart` leaves the restart to you.
 - **Limits.** UTF-8 text up to 64 KiB, 16 files per program. The program itself
