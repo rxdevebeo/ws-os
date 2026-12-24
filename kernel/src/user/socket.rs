@@ -1300,8 +1300,11 @@ impl Socket {
                 let n = data.len().min(out.len());
                 out[..n].copy_from_slice(&data[..n]);
                 let from = IpAddr::from(meta.endpoint.addr);
-                if !peek {
-                    crate::net::names::observe(local_port, from, meta.endpoint.port, data);
+                // Номер запроса DNS на проводе — ядра, программе — её собственный.
+                let own =
+                    crate::net::names::received(local_port, from, meta.endpoint.port, data, peek);
+                if let Some((id, own)) = out[..n].first_chunk_mut::<2>().zip(own) {
+                    *id = own.to_be_bytes();
                 }
                 Ok((n, Some((from, meta.endpoint.port))))
             });
@@ -1635,21 +1638,26 @@ impl Socket {
             };
             // О готовности к записи сокет сообщает по последнему адресу.
             *self.meter.lock() = meter.clone();
-            let mut local_port = 0;
+            let local_port = with_udp(h, |s| s.endpoint().port);
+            let program = owner.as_ref().map_or((0, ""), |p| (p.pid, p.name.as_str()));
+            let id = crate::net::names::sending(program, local_port, dest, port, data);
             let sent = self.metered(meter, data.len(), true, |_| {
                 with_udp(h, |s| {
-                    local_port = s.endpoint().port;
-                    match s.send_slice(data, to) {
-                        Ok(()) => Ok(data.len()),
-                        Err(udp::SendError::BufferFull) => Err(-EAGAIN),
-                        Err(_) => Err(-ENETUNREACH),
+                    let place = s.send(data.len(), to).map_err(|e| match e {
+                        udp::SendError::BufferFull => -EAGAIN,
+                        _ => -ENETUNREACH,
+                    })?;
+                    place.copy_from_slice(data);
+                    if let Some((at, id)) = place.first_chunk_mut::<2>().zip(id) {
+                        *at = id.to_be_bytes();
                     }
+                    Ok(data.len())
                 })
             });
-            if sent.is_ok() {
-                // Ответ придёт не раньше следующего опроса сети.
-                let pid = owner.map_or(0, |p| p.pid);
-                crate::net::names::asked(pid, local_port, dest, port, data);
+            if sent.is_err()
+                && let Some(id) = id
+            {
+                crate::net::names::forget(local_port, id);
             }
             return sent;
         }
