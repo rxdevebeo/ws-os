@@ -81,7 +81,7 @@ const server = Bun.serve({
     }
     if (u.pathname === "/ready") return new Response("no such page", { status: 404 });
     if (u.pathname === "/mute") mute = true;
-    if (u.pathname === "/deaf") server.stop();
+    if (u.pathname === "/deaf") { server.stop(); setInterval(() => {}, 1000); } // процесс остаётся
     return new Response(VERSION + " " + process.pid);
   },
 });
