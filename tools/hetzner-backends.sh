@@ -136,7 +136,7 @@ deploy() {
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
     fw=$(firmware "$ip") || die "прошивка не определена"
     echo "$ip" | NODE_MODULES=$cache/npm-backends/node_modules RESCUE_TOFU=1 BUN=1 APP=$app_js MANIFEST=$app_manifest \
-        tools/hetzner.sh deploy "$ip" /dev/sda "$fw" >"$work/deploy.log" 2>&1 || die "запись: $(tail -5 "$work/deploy.log")"
+        tools/hetzner.sh deploy "$ip" server "$fw" >"$work/deploy.log" 2>&1 || die "запись: $(tail -5 "$work/deploy.log")"
     alive
 }
 delay() { # delay МС: к кругу до базы

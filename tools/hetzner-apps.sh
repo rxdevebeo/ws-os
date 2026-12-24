@@ -161,7 +161,7 @@ image() {
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
     fw=$(firmware "$ip") || die "прошивка не определена"
     say "сборка и запись образа ($fw), лог — $work/deploy.log"
-    echo "$ip" | RESCUE_TOFU=1 BUN=1 APP=$app_js MANIFEST=$app_manifest tools/hetzner.sh deploy "$ip" /dev/sda "$fw" >"$work/deploy.log" 2>&1 ||
+    echo "$ip" | RESCUE_TOFU=1 BUN=1 APP=$app_js MANIFEST=$app_manifest tools/hetzner.sh deploy "$ip" server "$fw" >"$work/deploy.log" 2>&1 ||
         die "запись: $(tail -5 "$work/deploy.log")"
     alive
 }

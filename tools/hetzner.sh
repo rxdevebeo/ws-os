@@ -3,7 +3,10 @@
 #
 #   tools/hetzner.sh probe  HOST              в rescue: прошивка, диски, сеть, PCI
 #   tools/hetzner.sh deploy HOST DISK [bios|uefi]
-#                                             собрать образ с ramdisk и записать на DISK
+#                                             собрать образ с ramdisk и записать на DISK:
+#                                             server — свой диск сервера, какое бы имя он
+#                                             ни получил, или /dev/sdX; на Hetzner Volume
+#                                             образ не пишется
 #   tools/hetzner.sh check  HOST              после загрузки WS-OS: /.wsos/healthz (или :8080/healthz), счётчики по SSH
 #                                             (и приложение Bun на :3000, если оно отвечает)
 #   tools/hetzner.sh rescue HOST              через API Hetzner Cloud (HETZNER_API_TOKEN в
@@ -50,7 +53,7 @@
 #   1. В Hetzner Console у сервера: Rescue → Enable rescue & power cycle
 #      (с вашим SSH-ключом). Сервер загрузится в rescue-систему.
 #   2. tools/hetzner.sh probe HOST — посмотреть прошивку (BIOS или UEFI) и диск.
-#   3. tools/hetzner.sh deploy HOST /dev/sda bios — записать образ (всё на диске
+#   3. tools/hetzner.sh deploy HOST server bios — записать образ (всё на диске
 #      будет стёрто) и перезагрузить. Rescue отключается сам после перезагрузки.
 #   4. tools/hetzner.sh check HOST. Лог ядра — в веб-консоли сервера (экран).
 #
@@ -167,8 +170,8 @@ deploy)
         exit 2
     }
     # Только имя целого диска: значение попадает в команду на rescue-системе.
-    [[ $disk =~ ^/dev/(sd[a-z]|vd[a-z]|xvd[a-z]|nvme[0-9]+n[0-9]+)$ ]] ||
-        { echo "укажите целый диск: /dev/sdX, /dev/vdX, /dev/xvdX или /dev/nvmeXnY (см. probe)" >&2; exit 2; }
+    [[ $disk == server || $disk =~ ^/dev/(sd[a-z]|vd[a-z]|xvd[a-z]|nvme[0-9]+n[0-9]+)$ ]] ||
+        { echo "укажите диск: server (свой диск сервера) или целый /dev/sdX, /dev/vdX, /dev/xvdX или /dev/nvmeXnY (см. probe)" >&2; exit 2; }
     [[ $firmware == bios || $firmware == uefi ]] || { echo "прошивка: bios или uefi" >&2; exit 2; }
     source tools/deploy-image.sh
     build_deploy_image "$firmware" "out/wsos-hetzner-$firmware.img"
@@ -186,10 +189,23 @@ deploy)
     ssh "${ssh_opts[@]}" "root@$host" "set -e
         trap 'rm -f /tmp/wsos.img' EXIT
         echo '$sum  /tmp/wsos.img' | sha256sum -c --quiet
-        test -b '$disk'
-        dd if=/tmp/wsos.img of='$disk' bs=4M conv=fsync status=none
+        # Подключённый том бывает и /dev/sda: имена зависят от порядка загрузки.
+        volume() { lsblk -dno VENDOR \"\$1\" | grep -qw HC; }
+        disk='$disk'
+        if [ \"\$disk\" = server ]; then
+            disk=
+            for d in \$(lsblk -dnpo NAME,TYPE | awk '\$2 == \"disk\" { print \$1 }'); do
+                ! volume \"\$d\" || continue
+                [ -z \"\$disk\" ] || { echo \"у сервера не один свой диск: \$disk и \$d, назовите нужный\" >&2; exit 1; }
+                disk=\$d
+            done
+        fi
+        test -b \"\$disk\"
+        ! volume \"\$disk\" || { echo \"\$disk — подключённый том Hetzner: образ на него не пишется\" >&2; exit 1; }
+        echo \"диск: \$disk\"
+        dd if=/tmp/wsos.img of=\"\$disk\" bs=4M conv=fsync status=none
         sync
-        cmp -n \$(stat -c %s /tmp/wsos.img) /tmp/wsos.img '$disk'
+        cmp -n \$(stat -c %s /tmp/wsos.img) /tmp/wsos.img \"\$disk\"
         rm -f /tmp/wsos.img
         echo 'образ записан и сверен с диском'
         # setsid: перезагрузка не должна завершиться вместе с сеансом SSH.

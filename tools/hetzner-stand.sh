@@ -97,7 +97,7 @@ write_image() {
     # У CCX и CPX42 прошивка UEFI, у CX23 — BIOS.
     local fw=bios
     ! grep -q '^== прошивка: UEFI' <<<"$out" || fw=uefi
-    echo "$ip" | RESCUE_TOFU=1 BUN=1 APP=$app_js MANIFEST=$app_manifest tools/hetzner.sh deploy "$ip" /dev/sda "$fw" | sed 's/^/    /'
+    echo "$ip" | RESCUE_TOFU=1 BUN=1 APP=$app_js MANIFEST=$app_manifest tools/hetzner.sh deploy "$ip" server "$fw" | sed 's/^/    /'
     alive
 }
 alive() {

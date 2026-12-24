@@ -32,7 +32,7 @@ run() {
         # Места суперблоков обоих форматов: том размечается заново.
         rescue_ssh 'dd if=/dev/zero of="$(readlink -f /dev/disk/by-id/scsi-0HC_Volume_*)" bs=1M count=80 conv=fsync status=none'
         # Свой каталог сборки: в общем cargo принял бы библиотеки соседа за свежие.
-        (cd "$tree" && echo "$ip" | WSOS_TARGET_DIR=$tree/out/target RESCUE_TOFU=1 BUN=1 APP=$app_js MANIFEST=$app_manifest tools/hetzner.sh deploy "$ip" /dev/sda bios) | tail -2 | sed 's/^/    /'
+        (cd "$tree" && echo "$ip" | WSOS_TARGET_DIR=$tree/out/target RESCUE_TOFU=1 BUN=1 APP=$app_js MANIFEST=$app_manifest tools/hetzner.sh deploy "$ip" server bios) | tail -2 | sed 's/^/    /'
         sleep 5
         alive
         say "== $tree"

@@ -237,7 +237,7 @@ setup_wsos() {
             ssh-keygen -q -t ed25519 -N '' -f "$WSOS_SSH_DIR/host_ed25519")
     fi
     ssh-keygen -y -f "$SSH_KEY" >"$WSOS_SSH_DIR/authorized_keys"
-    echo "$ip" | env "${tls[@]}" RESCUE_TOFU=1 SSH_KEY=$SSH_KEY BUN=1 APP=load.js MANIFEST=$manifest tools/hetzner.sh deploy "$ip" /dev/sda "$fw"
+    echo "$ip" | env "${tls[@]}" RESCUE_TOFU=1 SSH_KEY=$SSH_KEY BUN=1 APP=load.js MANIFEST=$manifest tools/hetzner.sh deploy "$ip" server "$fw"
     for _ in $(seq 60); do
         curl -sf --max-time 3 "http://$ip:3000/" >/dev/null && { ! grep -q '^port = 4000' "$manifest" || curl -sf --max-time 3 "http://$ip:4000/health" >/dev/null; } && break
         sleep 5

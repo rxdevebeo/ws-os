@@ -122,7 +122,7 @@ EOF
     gen "apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y wrk >/dev/null" || die "wrk не установлен"
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
     # Стенд на минуты, ключи одноразовые: ключ rescue — без сверки.
-    echo "$ip" | RESCUE_TOFU=1 BUN=1 APP=volume.js MANIFEST=$work/image.toml tools/hetzner.sh deploy "$ip" /dev/sda bios | sed 's/^/    /'
+    echo "$ip" | RESCUE_TOFU=1 BUN=1 APP=volume.js MANIFEST=$work/image.toml tools/hetzner.sh deploy "$ip" server bios | sed 's/^/    /'
     for _ in $(seq 300); do curl --silent --fail --max-time 2 "http://$ip:3000/volume" >/dev/null && break; sleep 1; done
     console release </dev/null
     # Первый выпуск меняет и сайт образа: он идёт через перезагрузку.

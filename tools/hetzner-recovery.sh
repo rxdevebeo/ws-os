@@ -135,7 +135,7 @@ deploy() {
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
     say "rescue готова"
     # Стенд на минуты, ключи и данные одноразовые: ключ rescue — без сверки.
-    echo "$ip" | RESCUE_TOFU=1 BUN=1 APP=volume.js MANIFEST=$manifest tools/hetzner.sh deploy "$ip" /dev/sda bios | sed 's/^/    /'
+    echo "$ip" | RESCUE_TOFU=1 BUN=1 APP=volume.js MANIFEST=$manifest tools/hetzner.sh deploy "$ip" server bios | sed 's/^/    /'
     say "образ записан"
     alive
     say "приложение отвечает"

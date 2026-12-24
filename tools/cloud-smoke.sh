@@ -199,7 +199,7 @@ up() {
     # в прогон не попадают.
     # Свой каталог сборки: build-скрипты, собранные в копии, помнят её путь,
     # а копия удаляется — в общем каталоге они сломали бы сборку из репозитория.
-    echo "$ip" | (cd "$src" && WSOS_TARGET_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target-cloud-smoke BUN=1 APP=volume.js MANIFEST=manifests/volume.toml tools/hetzner.sh deploy "$ip" /dev/sda bios) \
+    echo "$ip" | (cd "$src" && WSOS_TARGET_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target-cloud-smoke BUN=1 APP=volume.js MANIFEST=manifests/volume.toml tools/hetzner.sh deploy "$ip" server bios) \
         >>"$work/deploy.log" 2>&1 || die "запись образа (лог — $work/deploy.log)"
     say "образ записан"
 }
