@@ -71,6 +71,9 @@ pub fn explain(error: Error) -> String {
         Error::NoMemory => String::from("out of memory"),
         Error::Io => String::from("disk error"),
         Error::Busy => String::from("the volume is busy, try again"),
+        Error::Shared => String::from(
+            "both the present files and another snapshot continue from this one: drop the other first (volume restore left it as before-...)",
+        ),
         Error::NotFound => String::from("no such snapshot"),
         Error::Exists => String::from("the snapshot exists"),
         Error::NotEmpty | Error::Kind => String::from("inconsistent names"),
@@ -949,14 +952,18 @@ async fn check(over: bool) -> Result<(), String> {
 
 /// Новое содержимое — на место прежнего, затем перезагрузка. Отдельной
 /// задачей: сеанс, оборванный посреди подмены, её не прерывает.
-async fn replace(staged: Staged, turn: Turn, what: &'static str) -> Result<String, String> {
+async fn replace(
+    work: impl Future<Output = Result<String, String>> + 'static,
+    turn: Turn,
+    what: &'static str,
+) -> Result<String, String> {
     let result = Arc::new(IrqMutex::new("volume replace", None));
     let reply = result.clone();
     crate::executor::spawn(async move {
         let _turn = turn;
         log!("volume", "{what}: stopping programs");
         crate::apps::stop_all().await;
-        let done = replace_stopped(staged, what, true, true).await;
+        let done = work.await;
         match &done {
             Ok(text) => {
                 log!("volume", "{}", text.trim_end());
@@ -1090,7 +1097,8 @@ pub async fn import(
         let names: Vec<&str> = staged.system.iter().map(|(n, _)| n.as_str()).collect();
         crate::audit::record("volume-import-system", &names.join(" "));
     }
-    let mut text = replace(staged, turn, "import").await?;
+    let work = replace_stopped(staged, "import", true, true);
+    let mut text = replace(work, turn, "import").await?;
     if !foreign.is_empty() {
         let _ = writeln!(
             text,
@@ -1203,6 +1211,49 @@ pub(crate) async fn restore_stopped(
     Ok(text)
 }
 
+/// Вернуться ли к снимку без чтения файлов ([`Request::Rewind`]). Прежний
+/// путь остаётся, когда:
+/// - идёт проба выпуска: она вернула бы ядро, которое такой том, может быть,
+///   не открывает;
+/// - снимок сделан для миграции: она удалит его сама, а снимок, от которого
+///   идут два состояния, не удаляется;
+/// - служебный файл ядра не прочёлся с диска: записать его заново нечем;
+/// - на томе пусто, и оставлять под именем `before-…` нечего.
+fn may_rewind(name: &str) -> bool {
+    has_files()
+        && crate::release::running_in_effect()
+        && !name.starts_with(crate::migrate::PREFIX)
+        && !super::KERNEL_FILES.lock().iter().any(|(_, m)| m.damaged())
+}
+
+async fn rewind_stopped(source: Source) -> Result<String, String> {
+    let Source {
+        contents, _reading, ..
+    } = source;
+    let mut files = BTreeSet::new();
+    let own = contents.names().iter();
+    let own = own.filter(|n| n.kind == Entry::File && !n.path.starts_with(KERNEL_DIR));
+    files.extend(own.map(|n| n.id));
+    let bytes: u64 = files.iter().map(|&id| contents.len(id)).sum();
+    let count = files.len();
+    // Куча нужна фиксации.
+    drop((files, contents));
+    sync()
+        .await
+        .map_err(|e| format!("the volume cannot be committed (error {e})"))?;
+    let before = format!("before-{}", stamp());
+    ask(Request::Rewind {
+        name: _reading.0.clone(),
+        before: before.clone(),
+    })
+    .await
+    .map_err(explain)?;
+    Ok(format!(
+        "restore: {count} files, {} KiB, 0 system files\nthe old files are in snapshot {before}\nuntil it is dropped, kernels with contract volume 1 cannot open this volume\n",
+        bytes / 1024
+    ))
+}
+
 /// Возвращает файлы программ (или одну область) к снимку; файлы ядра остаются
 /// нынешними.
 pub async fn restore(name: &str, area: Option<&str>) -> Result<String, String> {
@@ -1214,8 +1265,12 @@ pub async fn restore(name: &str, area: Option<&str>) -> Result<String, String> {
     } else {
         "restore"
     };
+    if area.is_none() && may_rewind(name) {
+        let source = Source::open(name).await?;
+        return replace(rewind_stopped(source), turn, what).await;
+    }
     let staged = from_snapshot(name, area).await?;
-    replace(staged, turn, what).await
+    replace(replace_stopped(staged, what, true, true), turn, what).await
 }
 
 /// Загружает из архива только область программы `area`: остальные области и
@@ -1228,5 +1283,6 @@ pub async fn import_area(
     let area = area_path(area)?;
     check(true).await?;
     let staged = receive(input, false, Some(area)).await?;
-    replace(staged, turn, "import of one area").await
+    let what = "import of one area";
+    replace(replace_stopped(staged, what, true, true), turn, what).await
 }

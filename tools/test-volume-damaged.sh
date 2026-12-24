@@ -137,10 +137,11 @@ list=$(console client volume ls .apps/app base </dev/null) || fail "снимок
 grep -q "good.txt" <<<"$list" || fail "volume ls снимка: $list"
 echo "ok   испорченный файл отвечает EIO, остальной том работает, выгрузка полная без него"
 out=$(console client volume restore base </dev/null) || fail "volume restore: $out"
-marker "WARNING: .*bad.txt is damaged on the disk, in the snapshot too"
 stop
 
 boot restored "$ready"
+marker "ERROR: file .*bad.txt: .*answers EIO"
+console second version </dev/null >/dev/null || fail "служебные файлы ядра вернулись вместе с файлами программ"
 [[ $(get "/read?name=good.txt") == good-v1 ]] || fail "good.txt не вернулся к снимку: $(get "/read?name=good.txt")"
 [[ $(get "/read?name=bad.txt") == *EIO* ]] || fail "bad.txt после возврата к снимку: $(get "/read?name=bad.txt")"
 echo "ok   возврат к снимку: целое возвращено, испорченное — как было"
@@ -159,7 +160,7 @@ import sys
 disk = open(sys.argv[1], "r+b")
 for block in (0, 1, 16384, 16385):
     disk.seek(block * 4096)
-    assert disk.read(8) == b"WSOSST01", block
+    assert disk.read(8) in (b"WSOSST01", b"WSOSST02"), block
     disk.seek(block * 4096 + 100)
     byte = disk.read(1)
     disk.seek(-1, 1)

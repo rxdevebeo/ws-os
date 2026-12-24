@@ -62,6 +62,8 @@ static SWAP: AtomicU8 = AtomicU8::new(0);
 const SWAP_WHOLE: u8 = 3;
 /// Прежних в памяти нет: попытка одна.
 const SWAP_TRIED_ONCE: u8 = 1;
+/// До перезагрузки записываются только служебные файлы ядра: файлы программ в
+/// памяти — не те, что на диске.
 const SWAP_ABANDONED: u8 = 2;
 
 /// Идёт фиксация — или подмена файлов: фиксация видит её всю или не видит.
@@ -155,6 +157,24 @@ pub(super) async fn commit(st: &mut State) -> Result<bool, Error> {
         _ => {}
     }
     r
+}
+
+/// Хранилище вернули к снимку ([`Store::rewind`]): фиксирует это вместе с
+/// нынешними служебными файлами ядра. Файлы программ в памяти — прежние, и
+/// на диск они больше не попадут. Не вышло — на диске прежнее состояние, и до
+/// перезагрузки оно не меняется.
+pub(super) async fn rewound(st: &mut State) -> Result<(), Error> {
+    let _turn = TURN.lock().await;
+    SWAP.store(SWAP_ABANDONED, Ordering::Release);
+    // Номера файлов теперь — снимка: прежние ничего не значат.
+    let mut slices = Slices::new();
+    while let Some((_, file)) = st.files.pop_first() {
+        file.set_id(0);
+        slices.step().await;
+    }
+    let r = commit_as(st, true).await;
+    st.torn |= r.is_err();
+    r.map(|_| ())
 }
 
 pub(super) fn abandoned() -> bool {

@@ -252,8 +252,13 @@ there is nothing else to change.
 | Run an application job | `ssh HOST run migrate` |
 
 Returning to a snapshot or a copy replaces the current data and reboots the
-machine. A snapshot is on the same disk and does not help if the disk is lost:
-keep copies with history on another machine. `/files` and `/db` have copies of
+machine. `volume restore` keeps the replaced files in a snapshot `before-...`.
+While both that snapshot and the one you returned to exist, the second cannot be
+dropped, and a kernel older than contract `volume 2` (see `version`) does not
+open the volume: drop `before-...` before going back to such a kernel.
+
+A snapshot is on the same disk and does not help if the disk is lost: keep
+copies with history on another machine. `/files` and `/db` have copies of
 their own: `ssh HOST files export > files.tar` and `ssh HOST db export > db.tar`.
 
 ## Something broke

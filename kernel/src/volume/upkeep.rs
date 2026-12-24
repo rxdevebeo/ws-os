@@ -36,7 +36,12 @@ pub(super) enum Job {
 pub(super) fn queued(request: &Request) -> bool {
     matches!(
         request,
-        Request::Scrub | Request::Replace | Request::Join | Request::Snapshot(_) | Request::Drop(_)
+        Request::Scrub
+            | Request::Replace
+            | Request::Join
+            | Request::Snapshot(_)
+            | Request::Rewind { .. }
+            | Request::Drop(_)
     )
 }
 
@@ -75,6 +80,10 @@ pub(super) async fn serve(st: &mut State, request: Request) -> Result<Result<Rep
         Request::Trim { start } => Reply::Trimmed(trim(st, start).await?),
         Request::Snapshot(name) => {
             snapshot(st, &name).await?;
+            Reply::Done
+        }
+        Request::Rewind { name, before } => {
+            rewind(st, &name, &before).await?;
             Reply::Done
         }
         Request::Drop(name) => {
@@ -157,6 +166,20 @@ async fn snapshot(st: &mut State, name: &str) -> Result<(), Error> {
         super::post(Request::Drop(String::from(name)), None);
     }
     r
+}
+
+/// Возврат к снимку без чтения файлов: блоки снимка уже на диске, пишутся
+/// суперблок и служебные файлы ядра — нынешние, одной фиксацией.
+async fn rewind(st: &mut State, name: &str, before: &str) -> Result<(), Error> {
+    let created = crate::clock::now_unix_us() / 1_000_000;
+    rest(st).await?;
+    let view = look(st, name).await?;
+    if cfg!(feature = "restore-pause-test") {
+        log!("volume", "test: the files are about to be replaced");
+        crate::timer::sleep_ms(6_000).await;
+    }
+    st.store.rewind(view, before, created as i64)?;
+    commit::rewound(st).await
 }
 
 async fn drop_step(st: &mut State) -> Result<Option<Reply>, Error> {
@@ -403,7 +426,8 @@ pub(super) fn times(r: &Row) -> Times {
     }
 }
 
-async fn open(st: &mut State, name: &str) -> Result<Contents, Error> {
+/// Каталог снимка, прочитанный с диска.
+async fn look(st: &mut State, name: &str) -> Result<View, Error> {
     let mut view = st.store.view(name)?;
     loop {
         let list = st.store.view_next(&mut view, STEP)?;
@@ -418,6 +442,11 @@ async fn open(st: &mut State, name: &str) -> Result<Contents, Error> {
             }
         }
     }
+    Ok(view)
+}
+
+async fn open(st: &mut State, name: &str) -> Result<Contents, Error> {
+    let view = look(st, name).await?;
     let mut names = Vec::new();
     let mut dirs = alloc::vec![(String::new(), wsos_store::ROOT)];
     while let Some((path, dir)) = dirs.pop() {

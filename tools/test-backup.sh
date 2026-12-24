@@ -198,6 +198,12 @@ boot b3 "$work/b.img"
 [[ $(app '/count?from=1&to=80') == 0 ]] || fail "restore: остались строки загрузки"
 used=$(console volume snapshots </dev/null | grep -c '^before-')
 ((used == 2)) || fail "снимков before-: $used, ждали 2"
+# От снимка идут нынешние файлы и те, что были до возврата.
+out=$(console volume drop "$before" </dev/null) && fail "удалён снимок, от которого идут два состояния"
+grep -q "drop the other first" <<<"$out" || fail "volume drop: $out"
+left=$(console volume snapshots </dev/null | grep -o '^before-[0-9-]*' | grep -vxF "$before")
+console volume ls .apps/app "$left" </dev/null | grep -Eq ' app\.db$' || fail "в снимке $left нет прежних файлов"
+console volume drop "$left" </dev/null >/dev/null || fail "volume drop $left"
 console volume drop "$before" </dev/null >/dev/null || fail "volume drop"
 console volume drop "$before" </dev/null >/dev/null && fail "снимок удалён дважды"
 echo "ok   возврат к снимку $before, нынешние файлы — в новом снимке"
@@ -257,6 +263,9 @@ boot c4 "$work/c.img"
 [[ $(many 0) == 100 && $(app '/read?name=many/d89/f8999') == last ]] || fail "файлы снимка из 9000"
 app '/file?name=new.json&data=v3' >/dev/null || fail "запись после возврата"
 [[ $(app /check) == ok ]] || fail "integrity_check после возврата"
+out=$(console volume scrub </dev/null)
+grep -q "repaired 0 blocks" <<<"$out" || fail "проверка тома после возврата: $out"
+grep -a "belonged to nothing" "$log" && fail "после возврата на томе лишние блоки"
 echo "ok   том из 9000 файлов возвращается архивом и снимком"
 
 # --- «Потерян доступ по SSH»: образ с новым ключом на прежнем диске ------------
