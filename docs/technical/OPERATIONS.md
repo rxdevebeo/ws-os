@@ -319,6 +319,7 @@ there is nothing else to change.
 | A snapshot before a risky change | `ssh HOST volume snapshot before-fix` |
 | Return to the snapshot | `ssh HOST volume restore before-fix` |
 | Look at the files | `ssh HOST volume ls .apps/app` (the `/data` directory of the program `app`) |
+| Look into a file or an SQLite table | `tools/wsos data HOST app /data/app.db --table users --row 7`; without `--table` it lists the tables, without a file the directory. It reads a snapshot, not the live database, and changes nothing |
 | Fetch a file | `ssh HOST volume get .apps/app/app.db > app.db` |
 | How much space there is | `ssh HOST volume status` |
 | Take the space after growing the disk | `ssh HOST volume grow` |

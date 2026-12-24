@@ -31,6 +31,7 @@ mod bundle;
 mod components;
 mod configs;
 mod console;
+mod data;
 mod dev;
 mod devkeys;
 mod devtest;
@@ -48,6 +49,7 @@ mod safefs;
 mod requests;
 mod schema;
 mod screen;
+mod sqlite;
 mod tested;
 mod top;
 mod ui;
@@ -256,6 +258,12 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       in the manifest) without a release: opens it in VISUAL or EDITOR, shows
       the difference, sends it; the server checks it (config_check), restarts
       the program and returns the previous file if it does not come up
+  wsos data HOST [PROGRAM [PATH]] [--table NAME [--rows N | --row ROWID]]
+            [--snapshot NAME]
+      what is in /data of a program: a directory, a file, the tables of an
+      SQLite database, their rows (20) or one row whole. Only looks: reads a
+      snapshot made for the command, or the one named. Needs the group data;
+      every read is in the audit journal
   wsos backup HOST FILE.tar [--data-only] [--snapshot NAME]
       volume export; without --data-only it includes the kernel's own files
       (secrets, login keys, certificates: keep it like keys)
@@ -555,6 +563,28 @@ fn run(args: &[String]) -> Result<(), Failure> {
         "rollback" => {
             let a = Args::parse_with(rest, &[], &["no-reboot"])?;
             Ok(console::rollback(a.one("HOST")?, !a.on("no-reboot"))?)
+        }
+        "data" => {
+            let a = Args::parse(rest, &["table", "rows", "row", "snapshot"])?;
+            let Some((host, words)) = a.positional.split_first() else {
+                return Err(usage("missing HOST"));
+            };
+            let number = |name| match a.flag(name).map(str::parse::<i64>) {
+                None => Ok(None),
+                Some(Ok(n)) => Ok(Some(n)),
+                Some(Err(_)) => Err(usage(format!("--{name}: expected a number"))),
+            };
+            let rows = number("rows")?.unwrap_or(20);
+            let options = data::Options {
+                table: a.flag("table"),
+                row: number("row")?,
+                rows: usize::try_from(rows).map_err(|_| usage("--rows: expected a number"))?,
+                snapshot: a.flag("snapshot"),
+            };
+            if options.table.is_none() && (a.flag("rows").is_some() || options.row.is_some()) {
+                return Err(usage("--rows and --row need --table NAME"));
+            }
+            Ok(data::data(host, words, &options)?)
         }
         "config" => match Args::parse(rest, &[])?.positional.as_slice() {
             ["edit", host, program, path] => Ok(configs::edit(host, program, path)?),

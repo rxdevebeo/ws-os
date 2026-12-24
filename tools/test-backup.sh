@@ -3,6 +3,7 @@
 # в QEMU:
 #   - снимок не меняется, пока SQLite пишет дальше; выгрузка под нагрузкой —
 #     согласованный архив: integrity_check чист, подтверждённое до неё на месте;
+#   - wsos data: файл и строка таблицы SQLite из снимка;
 #   - новая машина с пустым диском: загрузка выгрузки, те же данные;
 #   - оборванный архив и непустой том без --replace данных не трогают;
 #   - возврат к снимку, который сделала загрузка;
@@ -115,6 +116,16 @@ app "/file?name=config.json&data=v2" >/dev/null
 console volume ls .apps/app </dev/null | grep -Eq '^0[0-7]{3} +[0-9]+ app\.db$' || fail "volume ls"
 console volume ls / base </dev/null >/dev/null && fail "volume ls вне тома"
 console volume snapshots </dev/null | grep -q '^base ' || fail "volume snapshots"
+# Просмотр: файл и строка таблицы одной командой.
+wsos() {
+    WSOS_SSH_KEY="$keys/$key" WSOS_SSH_PORT=$((port + 1)) WSOS_SSH_INSECURE=1 \
+        timeout 120 tools/wsos "$@" </dev/null
+}
+[[ $(wsos data wsos@127.0.0.1 app /data/config.json) == v2 ]] || fail "wsos data: файл"
+out=$(wsos data wsos@127.0.0.1 app app.db) && grep -Eq '^t +80 rows +k' <<<"$out" || fail "wsos data: таблицы: $out"
+out=$(wsos data wsos@127.0.0.1 app app.db --table t --row 77) && grep -qx 'k: 77' <<<"$out" || fail "wsos data: строка: $out"
+out=$(wsos data wsos@127.0.0.1 app app.db --snapshot base) && grep -Eq '^t +50 rows' <<<"$out" || fail "wsos data из снимка: $out"
+console volume snapshots </dev/null | grep -q '^view-' && fail "wsos data не убрала свой снимок"
 console volume snapshot base </dev/null >/dev/null && fail "второй снимок с тем же именем"
 console volume snapshot tmp-x </dev/null >/dev/null && fail "имя временного снимка"
 
