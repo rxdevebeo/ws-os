@@ -1520,6 +1520,12 @@ pub const GO: &[&str] = &[
     "getrusage",
     // `os.Pipe` и перекачка TCP → TCP через `splice` (обратный прокси).
     "pipe2",
+    // Датаграммы пачками: `golang.org/x/net` (`ReadBatch`, `WriteBatch`), на
+    // нём quic-go — без `recvmmsg` он закрывает сокет (Pocket ID с PostgreSQL).
+    "recvmmsg",
+    "sendmmsg",
+    // Есть ли страница отображённого файла в памяти: VictoriaMetrics.
+    "mincore",
 ];
 
 /// Вызовы, на которые профиль `go` отвечает `ENOSYS` без записи в лог и без

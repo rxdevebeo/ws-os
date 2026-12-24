@@ -56,7 +56,26 @@ static void verify(const char *path) {
     close(fd);
 }
 
+// mincore: страница, к которой обращались, — в памяти; за концом отображения —
+// ENOMEM; негодный адрес ответа — EFAULT, а не падение.
+static void in_memory(void) {
+    enum { N = 300 };
+    unsigned char seen[N];
+    char *map = mmap(NULL, N * SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(map != MAP_FAILED, "mmap for mincore");
+    map[0] = map[(N - 1) * SIZE] = 1;
+    require(mincore(map, N * SIZE, seen) == 0, "mincore");
+    require((seen[0] & 1) && (seen[N - 1] & 1), "mincore: touched pages");
+    require(!(seen[N / 2] & 1), "mincore: untouched page");
+    require(mincore(map + 1, SIZE, seen) == -1 && errno == EINVAL, "mincore: address");
+    require(mincore(map, SIZE, (unsigned char *)8) == -1 && errno == EFAULT, "mincore: answer");
+    require(munmap(map + (N - 1) * SIZE, SIZE) == 0, "munmap tail");
+    require(mincore(map, N * SIZE, seen) == -1 && errno == ENOMEM, "mincore: hole");
+    munmap(map, (N - 1) * SIZE);
+}
+
 int main(void) {
+    in_memory();
     if (access("/data/done", F_OK) == 0) {
         verify("/data/msync");
         verify("/data/munmap");

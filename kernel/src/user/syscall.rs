@@ -142,6 +142,7 @@ const SYS_MPROTECT: u64 = 10;
 const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
 const SYS_MSYNC: u64 = 26;
+const SYS_MINCORE: u64 = 27;
 const SYS_MADVISE: u64 = 28;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_NANOSLEEP: u64 = 35;
@@ -636,6 +637,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_MUNMAP => munmap(t, a0, a1),
         SYS_BRK => brk(t, a0),
         SYS_MADVISE => madvise(t, a0, a1, a2),
+        SYS_MINCORE => mincore(t, a0, a1, a2),
         SYS_MSYNC => match msync(t, a0, a1) {
             // MS_ASYNC: фиксация запрошена, ждать её не нужно.
             Ok(true) if a2 & 1 != 0 => {
@@ -2619,6 +2621,44 @@ fn msync(t: &mut Thread, addr: u64, len: u64) -> Result<bool, i64> {
         Some(p) if t.proc.space.lock().is_covered(p) => Ok(true),
         _ => Err(-ENOMEM),
     }
+}
+
+/// mincore: байт на страницу, 1 — обращение к ней не ждёт диска. Ответ — по
+/// таблице самого процесса: о чужих обращениях к файлу по нему не узнать.
+/// `VictoriaMetrics` так выбирает между отображением и `pread`, а на отказе
+/// завершается. Диапазон ограничен: вызов держит блокировку пространства.
+fn mincore(t: &mut Thread, addr: u64, len: u64, out: u64) -> i64 {
+    const AT_ONCE: u64 = 16 << 20;
+    if !addr.is_multiple_of(PAGE) {
+        return -EINVAL;
+    }
+    if len == 0 {
+        return 0;
+    }
+    let Some(pages) = Pages::new(addr, len) else {
+        return -ENOMEM;
+    };
+    if len > AT_ONCE {
+        return -EAGAIN;
+    }
+    let mut space = t.proc.space.lock();
+    if !space.is_covered(pages) {
+        return -ENOMEM;
+    }
+    let count = len.div_ceil(PAGE);
+    let mut part = [0u8; 256];
+    let mut done = 0;
+    while done < count {
+        let n = (count - done).min(part.len() as u64);
+        for (i, b) in (done..).zip(&mut part[..n as usize]) {
+            *b = u8::from(space.is_mapped(addr + i * PAGE));
+        }
+        if space.write(out + done, &part[..n as usize]).is_err() {
+            return -EFAULT;
+        }
+        done += n;
+    }
+    0
 }
 
 /// MADV_DONTNEED обнуляет страницы (следующее обращение получит нулевую),
