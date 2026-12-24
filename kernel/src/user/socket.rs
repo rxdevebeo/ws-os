@@ -2652,7 +2652,10 @@ fn outbound(proc: &super::Process, ip: IpAddr, port: u16) -> Result<(), i64> {
         return Err(-EACCES);
     }
     crate::metrics::USER_OUTBOUND_DENIED.inc();
-    crate::breach::report(proc, crate::breach::Act::Outbound, &alloc::format!("{}", SocketAddr::new(ip, port)));
+    // Имя без права `dns` спрашивают и честные библиотеки: отказ, но не улика.
+    if port != 53 || !net::dns_servers().contains(&ip) {
+        crate::breach::report(proc, crate::breach::Act::Outbound, &alloc::format!("{}", SocketAddr::new(ip, port)));
+    }
     // В лог — первые отказы, новые адреса и дальше всё реже: программа может
     // повторять.
     let to = SocketAddr::new(ip, port);

@@ -1,7 +1,7 @@
 //! Привязка запрещённого действия к запросу (`breach.rs`).
 
 use core::net::IpAddr;
-use wsos_gateway::breach::{Cases, HABIT, REPEATS, Verdict, WINDOW_US};
+use wsos_gateway::breach::{Cases, HABIT, REPEATS, Verdict, WINDOW_US, is_code};
 
 fn ip(n: u8) -> IpAddr {
     IpAddr::from([203, 0, 113, n])
@@ -117,4 +117,52 @@ fn what_everyone_triggers_is_a_habit_of_the_program() {
         c.event("app", "metadata", &[(9, ip(9))], 1),
         Verdict::Client(ip(9))
     );
+}
+
+/// Код — программы, библиотеки и исходники; настройки и кэш — нет.
+#[test]
+fn code_of_a_release() {
+    for code in ["/app/index.php", "/app/a.b/x.JS", "/app/lib/z.so.1.2", "/app/x.node", "/bin/bun", "/lib/x", "/app"] {
+        assert!(is_code(code), "{code}");
+    }
+    for other in ["/app/.htaccess", "/app/client/root.html", "/app/__pycache__/x.cpython-312.pyc", "/app/php", "/app/x.php/y"] {
+        assert!(!is_code(other), "{other}");
+    }
+}
+
+/// Привычка программы — одни и те же места — клиента не трогает, сколько бы
+/// раз он её ни вызвал; поиск места, куда можно записать, — улика.
+#[test]
+fn soft_evidence_needs_new_places() {
+    let ip = |n: u8| core::net::IpAddr::from([203, 0, 113, n]);
+    let mut c = Cases::new();
+    let mut soft = |path: &str, who: &[(u64, u8)], at: u64| {
+        let who: Vec<_> = who.iter().map(|&(seq, n)| (seq, ip(n))).collect();
+        c.soft("app", "write", path, &who, at)
+    };
+    // Много мест одним запросом (установка Matomo) — одна улика.
+    for n in 0..20 {
+        assert_eq!(soft(&format!("/app/{n}/.htaccess"), &[(1, 1)], 0), Some(Verdict::Unknown));
+    }
+    for seq in 2..50 {
+        assert_eq!(soft("/app/3/.htaccess", &[(seq, 1)], seq), None);
+    }
+    // Новые места новыми запросами: на третьем — виновный.
+    assert_eq!(soft("/app/a", &[(60, 2)], 60), Some(Verdict::Unknown));
+    assert_eq!(soft("/app/b", &[(61, 2)], 61), Some(Verdict::Unknown));
+    assert_eq!(soft("/app/c", &[(62, 2)], 62), Some(Verdict::Client(ip(2))));
+    // Без запросов и среди чужих — решения нет.
+    assert_eq!(soft("/app/d", &[], 63), Some(Verdict::Unknown));
+    for n in 0..9 {
+        assert_eq!(soft(&format!("/app/e{n}"), &[(70 + n, 3), (90 + n, 4)], 70 + n), Some(Verdict::Unknown));
+    }
+}
+
+/// Слабая улика не прячет настоящую в том же запросе.
+#[test]
+fn soft_evidence_does_not_hide_proof() {
+    let ip = core::net::IpAddr::from([203, 0, 113, 1]);
+    let mut c = Cases::new();
+    c.soft("app", "write", "/app/.x", &[(1, ip)], 0);
+    assert_eq!(c.event("app", "secret", &[(1, ip)], 1), Verdict::Client(ip));
 }

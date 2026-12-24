@@ -1195,7 +1195,8 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
         }
         Err(e) => return e,
     };
-    if modifies && write_denied(t, &canon) {
+    let probe = flags & O_ACCMODE == 2 && flags & (O_CREAT | O_TRUNC | O_APPEND as u64) == 0;
+    if modifies && write_refused(t, &canon, probe) {
         return -EACCES;
     }
     let kind = match &node.kind {
@@ -2815,6 +2816,12 @@ fn path_arg(t: &Thread, addr: u64) -> Result<String, i64> {
 /// с первой инструкции, запечатан он или нет; остальное — `EACCES`, счётчик
 /// и строка в логе.
 fn write_denied(t: &Thread, path: &str) -> bool {
+    write_refused(t, path, false)
+}
+
+/// [`write_denied`]; `probe` — открытие `r+` готового файла: так берут замок
+/// (Symfony), получив отказ — открывают на чтение. Не признак взлома.
+fn write_refused(t: &Thread, path: &str, probe: bool) -> bool {
     if !read_only(&t.proc, path) {
         return false;
     }
@@ -2824,7 +2831,9 @@ fn write_denied(t: &Thread, path: &str) -> bool {
     }
     let why = if t.proc.is_sealed() {
         crate::metrics::USER_SEAL_DENIED.inc();
-        crate::breach::report(&t.proc, crate::breach::Act::Write, path);
+        if !probe {
+            crate::breach::write(&t.proc, path);
+        }
         "sealed"
     } else {
         crate::metrics::USER_CODE_DENIED.inc();

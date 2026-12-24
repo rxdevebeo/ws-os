@@ -186,7 +186,8 @@ Each procedure is recorded in the signed journal.
   connection outside `outbound`, a write to release files, a request for another
   program's secret — is recorded together with the requests the instance was
   serving at that moment (`breaches`), raises an alert and can block the address
-  that sent the request.
+  that sent the request. A refused write to a file that is not code counts only
+  when one client keeps causing it in new places: honest programs do it too.
 - **Signed journal.** Boots, manifests, SSH logins and commands, restarts,
   refusals and address decisions form a hash chain whose key moves forward every
   64 records or 10 minutes. Records that have left the machine cannot be

@@ -6,6 +6,7 @@
 //   GET /run                чужой код: вызов вне профиля (setpriority)
 //   GET /read?path=P        обход путей на чтение
 //   GET /write?path=P       и на запись
+//   GET /lock?path=P        открыть r+, как ради замка
 import fs from "node:fs";
 import os from "node:os";
 
@@ -40,6 +41,8 @@ Bun.serve({
         return new Response(`${attempt(() => fs.readFileSync(arg("path")))}\n`);
       case "/write":
         return new Response(`${attempt(() => fs.writeFileSync(arg("path"), "x"))}\n`);
+      case "/lock":
+        return new Response(`${attempt(() => fs.closeSync(fs.openSync(arg("path"), "r+")))}\n`);
     }
     const known = url.pathname === "/" || url.pathname === "/actuator/health";
     return known ? new Response("ready\n") : new Response("no such page\n", { status: 404 });

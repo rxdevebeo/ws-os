@@ -11,6 +11,12 @@
 //! программы (забытая строка `outbound`, кэш рядом с кодом) или её захват, а
 //! не атака посетителей: они за неё не отвечают. Захваченная программа так
 //! отрежет не больше `HABIT - 1` адресов на вид действия.
+//!
+//! Запись в файлы выпуска бывает и у честных программ: `.htaccess` у Matomo,
+//! кэш рядом с кодом. Улика сразу — только запись кода ([`is_code`]),
+//! остальное ([`Cases::soft`]) — когда один клиент раз за разом вызывает запись
+//! в новые места: программа повторяет одни и те же, а тот, кто ищет, куда
+//! можно записать, — нет.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -26,6 +32,21 @@ pub const WINDOW_US: u64 = 3600 * 1_000_000;
 const PROGRAMS: usize = 64;
 /// Разных действий программы, чьи виновные помнятся.
 const KINDS: usize = 32;
+
+/// Мест записи программы, которые помнятся.
+const PATHS: usize = 64;
+const CODE: &[&str] = &[
+    "php", "phtml", "phar", "inc", "js", "mjs", "cjs", "ts", "py", "rb", "so", "node", "sh", "pl", "cgi", "wasm", "jar",
+];
+
+/// Файл, который выполнят: программа, библиотека или исходник. Вне `/app` в
+/// выпуске только такие.
+pub fn is_code(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/app/") else { return true };
+    let name = rest.rsplit('/').next().unwrap_or(rest);
+    name.contains(".so.")
+        || name.rsplit_once('.').is_some_and(|(_, ext)| CODE.iter().any(|c| ext.eq_ignore_ascii_case(c)))
+}
 
 /// Запрос в работе: его номер и адрес клиента.
 pub type Suspect = (u64, IpAddr);
@@ -51,6 +72,17 @@ struct Case {
     last: Vec<u64>,
     /// Виновные по действиям.
     accused: Vec<(String, Vec<IpAddr>)>,
+    soft: Soft,
+}
+
+/// Слабые улики: места записи, запросы последней и сколько их подряд по вине
+/// одного клиента.
+#[derive(Default)]
+struct Soft {
+    paths: Vec<String>,
+    last: Vec<u64>,
+    who: Option<IpAddr>,
+    hits: u32,
 }
 
 impl Case {
@@ -100,22 +132,7 @@ impl Cases {
         if fresh.is_empty() {
             return Verdict::Unknown;
         }
-        let i = i.unwrap_or_else(|| {
-            if self.0.len() >= PROGRAMS {
-                self.0.remove(0);
-            }
-            self.0.push(Case {
-                program: program.into(),
-                at: now,
-                hits: 0,
-                common: Vec::new(),
-                last: Vec::new(),
-                accused: Vec::new(),
-            });
-            self.0.len() - 1
-        });
-        let case = &mut self.0[i];
-        case.at = now;
+        let case = self.case(program, now);
         case.last = suspects.iter().map(|s| s.0).collect();
         let first = suspects[0].1;
         if suspects.iter().all(|&(_, ip)| ip == first) {
@@ -134,5 +151,58 @@ impl Cases {
             }
             _ => Verdict::Unknown,
         }
+    }
+
+    /// Дело программы; нет — новое.
+    fn case(&mut self, program: &str, now: u64) -> &mut Case {
+        let i = self.0.iter().position(|c| c.program == program).unwrap_or_else(|| {
+            if self.0.len() >= PROGRAMS {
+                self.0.remove(0);
+            }
+            self.0.push(Case {
+                program: program.into(),
+                at: now,
+                hits: 0,
+                common: Vec::new(),
+                last: Vec::new(),
+                accused: Vec::new(),
+                soft: Soft::default(),
+            });
+            self.0.len() - 1
+        });
+        self.0[i].at = now;
+        &mut self.0[i]
+    }
+
+    /// Слабая улика: запись `what` в `path`. `None` — туда программа уже
+    /// писала. Виноват один клиент [`REPEATS`] новых мест подряд, каждое —
+    /// новым запросом.
+    pub fn soft(&mut self, program: &str, what: &str, path: &str, suspects: &[Suspect], now: u64) -> Option<Verdict> {
+        self.0.retain(|c| now.saturating_sub(c.at) < WINDOW_US);
+        let case = self.case(program, now);
+        let s = &mut case.soft;
+        if s.paths.iter().any(|p| p == path) {
+            return None;
+        }
+        if s.paths.len() >= PATHS {
+            s.paths.remove(0);
+        }
+        s.paths.push(path.into());
+        let Some(&(_, ip)) = suspects.first() else { return Some(Verdict::Unknown) };
+        if suspects.iter().all(|(seq, _)| s.last.contains(seq)) {
+            return Some(Verdict::Unknown);
+        }
+        s.last = suspects.iter().map(|s| s.0).collect();
+        if suspects.iter().any(|s| s.1 != ip) {
+            (s.who, s.hits) = (None, 0);
+            return Some(Verdict::Unknown);
+        }
+        s.hits = if s.who == Some(ip) { s.hits + 1 } else { 1 };
+        s.who = Some(ip);
+        if s.hits < REPEATS {
+            return Some(Verdict::Unknown);
+        }
+        s.hits = 0;
+        Some(case.accuse(what, ip))
     }
 }

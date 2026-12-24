@@ -87,6 +87,18 @@ out=$(as 203.0.113.5 "/write?path=/app/breach.js")
 banned 203.0.113.5 || fail "запись в файлы выпуска: $(console breaches)"
 echo "ok   breach: чужой секрет и запись в файлы выпуска — решение с первого раза, опечатка в имени секрета — нет"
 
+# Привычки честных программ: файл рядом с кодом, замок на своём файле (r+).
+for n in 1 2 3 4; do
+    [[ $(as 203.0.113.6 "/write?path=/app/.htaccess") == EACCES ]] || fail ".htaccess записан"
+    [[ $(as 203.0.113.6 "/lock?path=/app/breach.js") == EACCES ]] || fail "файл выпуска открыт на запись"
+done
+[[ $(code 203.0.113.6 /) == 200 ]] || fail "привычка программы принята за атаку: $(console breaches)"
+[[ $(console breaches | grep -c "not code: /app/.htaccess") == 1 ]] || fail "запись о .htaccess: $(console breaches)"
+! console breaches | grep "203.0.113.6" | grep -v "/app/.htaccess" || fail "открытие r+ — признак взлома"
+for n in 1 2 3; do as 203.0.113.7 "/write?path=/app/probe$n" >/dev/null; done
+banned 203.0.113.7 || fail "поиск места для записи: $(console breaches)"
+echo "ok   breach: .htaccess и замок r+ — не взлом, поиск места для записи — взлом"
+
 as 198.51.100.20 "/later?url=http://169.254.1.1/" >/dev/null
 for ((i = 0; i < 20; i++)); do
     console breaches | grep -q "forbidden connection: 169.254.1.1:80; no requests in work" && break

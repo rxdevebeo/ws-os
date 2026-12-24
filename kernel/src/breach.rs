@@ -34,8 +34,10 @@ pub enum Act {
     Sealed,
     /// Соединение не из `outbound`.
     Outbound,
-    /// Запись в файлы выпуска после печати.
+    /// Запись в файлы выпуска после печати: код.
     Write,
+    /// То же, но не код: бывает и у честных программ, улика слабая.
+    Touch,
     /// Чужой секрет.
     Secret,
 }
@@ -47,6 +49,7 @@ impl Act {
             Act::Sealed => "sealed system call",
             Act::Outbound => "forbidden connection",
             Act::Write => "write to release files",
+            Act::Touch => "write to release files, not code",
             Act::Secret => "secret of another program",
         }
     }
@@ -104,6 +107,12 @@ static STATE: IrqMutex<State> = IrqMutex::new(
     },
 );
 
+/// Отклонена запись в файл выпуска `path`.
+pub fn write(proc: &Process, path: &str) {
+    let act = if wsos_gateway::breach::is_code(path) { Act::Write } else { Act::Touch };
+    report(proc, act, path);
+}
+
 /// Процесс `proc` сделал запрещённое: `what` — вызов, адрес или путь.
 pub fn report(proc: &Process, act: Act, what: &str) {
     let program = &proc.policy.name;
@@ -111,7 +120,6 @@ pub fn report(proc: &Process, act: Act, what: &str) {
     if program.is_empty() || proc.policy.is_unrestricted() || proc.policy.is_ssh() || proc.policy.is_check() {
         return;
     }
-    crate::metrics::BREACHES.inc();
     let now = crate::time::uptime_us();
     let port = proc.instance_port.load(Ordering::Relaxed);
     let mut requests = request_trace::working(port);
@@ -120,10 +128,12 @@ pub fn report(proc: &Process, act: Act, what: &str) {
             && old.iter().zip(&requests).all(|(a, b)| a.seq == b.seq)
     };
     let mut st = STATE.lock();
-    if let Some(e) = st.events.iter_mut().rev().find(|e| {
+    let soft = act == Act::Touch;
+    if !soft && let Some(e) = st.events.iter_mut().rev().find(|e| {
         e.pid == proc.pid && e.act == act && now.saturating_sub(e.at) < SAME_US && same(&e.requests)
     }) {
         e.repeats += 1;
+        crate::metrics::BREACHES.inc();
         return;
     }
     let suspects: Vec<_> = requests
@@ -131,7 +141,11 @@ pub fn report(proc: &Process, act: Act, what: &str) {
         .map(|r| (r.seq, wsos_web::admission::client_net(r.client)))
         .collect();
     let trial = crate::release::trial_running();
-    let verdict = if act.is_proof() {
+    let verdict = if soft {
+        // Туда программа уже писала: её привычка, а не событие.
+        let Some(v) = st.cases.soft(program, act.name(), what, &suspects, now) else { return };
+        v
+    } else if act.is_proof() {
         // Вид действия, а не адрес или путь: их захваченная программа меняет
         // на каждой попытке и так банила бы кого угодно (аудит 21 декабря
         // 2026, П-1).
@@ -139,6 +153,7 @@ pub fn report(proc: &Process, act: Act, what: &str) {
     } else {
         Verdict::Unknown
     };
+    crate::metrics::BREACHES.inc();
     let total = requests.len();
     requests.truncate(SHOWN);
     let event = Event {
@@ -156,11 +171,14 @@ pub fn report(proc: &Process, act: Act, what: &str) {
         verdict,
         repeats: 0,
     };
+    // Слабая улика видна в `breaches`, а тревога — когда нашёлся виновный.
+    let loud = !soft || matches!(verdict, Verdict::Client(_));
     let alert = match st
         .alerts
         .iter_mut()
         .find(|a| a.program == *program && a.act == act)
     {
+        _ if !loud => None,
         Some(a) if now.saturating_sub(a.at) < ALERT_US => {
             a.since += 1;
             None
