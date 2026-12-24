@@ -68,6 +68,10 @@ impl Clone for AhciDisk {
 
 pub fn poll() {}
 
+pub fn waiting() -> bool {
+    false
+}
+
 pub fn disks() -> alloc::vec::Vec<(alloc::string::String, AhciDisk)> {
     alloc::vec::Vec::new()
 }
