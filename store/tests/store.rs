@@ -627,6 +627,45 @@ fn links_and_refusals() {
 }
 
 /// Цена фиксации одной страницы не зависит от числа имён и размера файла.
+/// Место удалённых имён занимают новые — и сразу, и после монтирования: сколько
+/// занято на страницах имён, хранилище помнит отдельно от них.
+#[test]
+fn room_of_removed_names_is_used_again() {
+    let mut d = Mem::new(4 * MIN_BLOCKS);
+    let mut s = Store::format(&mut d, guard(GUARDS[0]).unwrap()).unwrap();
+    let name = |i: u32, len: usize| format!("{i:0len$}");
+    for i in 0..2000 {
+        s.create(ROOT, &name(i, 200), Kind::File, 0o600).unwrap();
+    }
+    s.commit(&mut d, true).unwrap();
+    let full = s.capacity().1;
+    for round in 0..6 {
+        // Короткие и длинные вперемежку: дыры не впору.
+        let (old, new) = [(200, 90), (90, 200)][round % 2];
+        for i in (0..2000).filter(|i| i % 3 == 0) {
+            s.remove(ROOT, &name(i, old)).unwrap();
+        }
+        if round % 3 == 1 {
+            s.commit(&mut d, false).unwrap();
+            s = mount(&mut d);
+        }
+        for i in (0..2000).filter(|i| i % 3 == 0) {
+            s.create(ROOT, &name(i, new), Kind::File, 0o600).unwrap();
+        }
+        s.commit(&mut d, true).unwrap();
+        s.verify(&mut d).unwrap();
+        assert_eq!(s.list(ROOT).unwrap().count(), 2000);
+    }
+    while s.reclaimable() {
+        s.commit(&mut d, true).unwrap();
+    }
+    s = mount(&mut d);
+    s.verify(&mut d).unwrap();
+    assert_eq!(s.list(ROOT).unwrap().count(), 2000);
+    let now = s.capacity().1;
+    assert!(now < full + full / 4, "names spread: {full} -> {now}");
+}
+
 #[test]
 fn a_one_page_commit_is_small() {
     for id in GUARDS {

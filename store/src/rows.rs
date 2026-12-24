@@ -139,10 +139,15 @@ pub(crate) fn fill(page: &Block) -> usize {
         .map_or(0, |e| e.at + NAME + e.name.len())
 }
 
+/// Сколько байт страницы займёт имя.
+pub(crate) fn size(name: &str) -> usize {
+    NAME + name.len()
+}
+
 /// `false` — не помещается.
 pub(crate) fn add(page: &mut Block, parent: u32, id: u32, name: &str) -> bool {
     let at = fill(page);
-    let end = at + NAME + name.len();
+    let end = at + size(name);
     if end > BLOCK {
         return false;
     }

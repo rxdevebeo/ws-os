@@ -215,6 +215,8 @@ pub struct Store {
     free_row: u32,
     /// Страница имён, куда добавляли последний раз.
     name_page: u32,
+    /// Занято байт на страницах имён, у первых из них ([`Store::add_name`]).
+    name_fill: Vec<u16>,
     pub(crate) live: BTreeMap<u32, Live>,
     pub(crate) overlaid: usize,
     pub(crate) leaves: usize,
@@ -312,6 +314,7 @@ impl Store {
             index: BTreeMap::new(),
             free_row: 0,
             name_page: 0,
+            name_fill: Vec::new(),
             live: BTreeMap::new(),
             overlaid: 0,
             leaves: 0,
@@ -1195,6 +1198,7 @@ impl Store {
         [self.table, self.names] = v.into_tables();
         self.index = index;
         (self.free_row, self.name_page) = (0, 0);
+        self.name_fill.clear();
         Ok(())
     }
 
@@ -1518,17 +1522,29 @@ impl Store {
     fn add_name(&mut self, dir: u32, name: &str, id: u32) -> Result<(), Error> {
         let n = self.names.pages.len() as u32;
         let start = self.name_page.min(n);
+        // Место ищется по числам, а не по самим страницам: полных бывают
+        // тысячи, и каждое имя, которому не хватило текущей, читало бы их все.
+        for page in &self.names.pages[self.name_fill.len()..] {
+            push(&mut self.name_fill, rows::fill(page) as u16)?;
+        }
+        let size = rows::size(name);
         let found = (start..n)
             .chain(0..start)
-            .find(|&i| rows::add(&mut self.names.pages[i as usize], dir, id, name));
+            .find(|&i| usize::from(self.name_fill[i as usize]) + size <= BLOCK);
         let i = match found {
             Some(i) => i,
             None => {
-                let i = self.names.grow()?;
-                rows::add(&mut self.names.pages[i as usize], dir, id, name);
-                i
+                push(&mut self.name_fill, 0)?;
+                self.names
+                    .grow()
+                    .inspect_err(|_| _ = self.name_fill.pop())?
             }
         };
+        let page = &mut self.names.pages[i as usize];
+        if !rows::add(page, dir, id, name) {
+            return Err(Error::Corrupt("fill of a name page"));
+        }
+        self.name_fill[i as usize] += size as u16;
         self.name_page = i;
         self.names.dirty.insert(i);
         self.altered = true;
@@ -1541,6 +1557,9 @@ impl Store {
     fn cut_name(&mut self, dir: u32, name: &str) {
         if let Some((_, i)) = self.index.get_mut(&dir).and_then(|d| d.remove(name)) {
             rows::cut(&mut self.names.pages[i as usize], dir, name);
+            if let Some(fill) = self.name_fill.get_mut(i as usize) {
+                *fill -= rows::size(name) as u16;
+            }
             self.names.dirty.insert(i);
             self.altered = true;
         }
