@@ -358,6 +358,11 @@ pub fn listening(port: u16) -> bool {
     tcp::pool_exists(port) || UDP_BOUND.lock().contains(&port)
 }
 
+/// На порту пока нет слушающего TCP: есть только UDP (или ничего).
+pub fn without_tcp(port: u16) -> bool {
+    !tcp::pool_exists(port)
+}
+
 fn port_in_use(port: u16) -> bool {
     tcp::pool_exists(port)
         || bound(port, |_| true)

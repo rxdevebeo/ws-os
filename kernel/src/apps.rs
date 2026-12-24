@@ -1831,7 +1831,13 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                 ports.push(main);
                 let watched = proc.clone();
                 let seal = p.seal;
+                // Порт пока только с UDP: DNS-сервер следом открывает на том
+                // же номере TCP (AdGuard Home — через миллисекунды), и
+                // запечатанного до этого `listen` завершил бы. Будет ли TCP,
+                // манифест не говорит: столько проверок его ждут.
+                const TCP_CHECKS: u32 = 40;
                 crate::executor::spawn(async move {
+                    let mut udp_only = 0;
                     while watched.finished_code().is_none() {
                         // Порт экземпляра слушает сам этот процесс: пул TCP на
                         // 127.0.0.1 у поколений общий, а порт прежнего запуска
@@ -1846,8 +1852,12 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                             }
                         };
                         if ports.iter().all(|&port| listening(port)) {
-                            watched.mark_ready(seal);
-                            break;
+                            let udp = ports.iter().any(|&port| user::socket::without_tcp(port));
+                            if !udp || udp_only == TCP_CHECKS {
+                                watched.mark_ready(seal);
+                                break;
+                            }
+                            udp_only += 1;
                         }
                         crate::timer::sleep_ms(50).await;
                     }
