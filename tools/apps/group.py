@@ -56,6 +56,10 @@ GROUPS = {
     "php4": "espocrm dolibarr suitecrm mautic",
     "php3": "nextcloud matomo laravel symfony freescout kanboard freshrss firefly wallabag",
     "php2": "mediawiki moodle prestashop opencart modx statamic craft osticket limesurvey",
+    "php6": "snipeit glpi",
+    "js6": "docmost infisical",
+    "py4": "homeassistant",
+    "obs": "prometheus victoriametrics loki tempo jaeger openbao pocketid beszel syncthing adguard",
     "php1": "wordpress woocommerce joomla drupal phpbb flarum bookstack grav dokuwiki",
 }
 
@@ -196,11 +200,18 @@ class Http:
         request = urllib.request.Request(url, data=body, headers=h, method=method)
         if method == "GET":
             self.last = request
-        try:
-            with self.open(request, timeout=timeout) as r:
-                a = Answer(r.status, r.read(), r.headers, r.url)
-        except urllib.error.HTTPError as e:
-            a = Answer(e.code, e.read(), e.headers, e.url or url)
+        for attempt in range(4):
+            try:
+                with self.open(request, timeout=timeout) as r:
+                    a = Answer(r.status, r.read(), r.headers, r.url)
+            except urllib.error.HTTPError as e:
+                a = Answer(e.code, e.read(), e.headers, e.url or url)
+            # Весь прогон идёт с одного адреса, а входная точка считает запросы
+            # с адреса: её 429 — не ответ сервиса.
+            if a.status != 429 or attempt == 3 or 429 in (ok or ()):
+                break
+            wait = a.headers.get("Retry-After", "1")
+            time.sleep(min(int(wait) if wait.isdigit() else 1, 10))
         if ok and a.status not in ok:
             moved = "" if a.url == url else f" (после {a.url})"
             raise Failed(f"{method} {path}{moved}: {a.status} {a.plain[:300]}")
@@ -359,6 +370,9 @@ def manifest(group, apps, public, old=False):
     pw = password()
     ca = subprocess.run(["base64", "-w0", "/srv/stand/tls/ca.pem"], capture_output=True, text=True).stdout
     text = [probe[probe.index("volume = true"):].replace("{PASSWORD}", pw).replace("{CA}", ca)]
+    if os.environ.get("APPS_BENCH"):
+        # Нагрузка идёт с одного адреса: учёт запросов остаётся, отказов нет.
+        text.insert(0, "gateway_rate_per_ip = 1000000\ngateway_burst_per_ip = 2000000\ngateway_conns_per_ip = 64\n")
     if local_mariadb(apps):
         text.append(MARIADB)
     always = b"restart_always" in (WORK / "wsos").read_bytes() if (WORK / "wsos").exists() else True
@@ -381,6 +395,8 @@ def manifest(group, apps, public, old=False):
                         base["replace"] = "stop-first"
                 elif always:  # обработчики очередей выходят с кодом 0, потеряв базу
                     base["restart_always"] = True
+                if suffix and not {"listen", "port", "after"} & keys.keys():
+                    base["after"] = [f"{name}-{v}"]  # таблицы готовит задание, а его ждёт только главная
             else:
                 base["before"] = f"{name}-{v}"
             if suffix:
@@ -406,7 +422,7 @@ def manifest(group, apps, public, old=False):
 
 def base_dir(group):
     """Общая база группы; у Go — только сертификаты и часовые пояса."""
-    kind = {"go": "bun", "php1": "php", "php2": "php", "php3": "php", "php4": "php", "php5": "php", "js3": "node", "js4": "node", "js": "node", "js2": "node", "js5": "node", "py": "python", "py2": "python", "py3": "python", "ruby2": "ruby", "native": "python"}.get(group, group)
+    kind = {"go": "bun", "obs": "bun", "php1": "php", "php2": "php", "php3": "php", "php4": "php", "php5": "php", "php6": "php", "js3": "node", "js4": "node", "js": "node", "js2": "node", "js5": "node", "js6": "node", "py": "python", "py2": "python", "py3": "python", "py4": "python", "ruby2": "ruby", "native": "python"}.get(group, group)
     return WORK / "base" / kind
 
 
@@ -722,16 +738,24 @@ def profiles():
 def jailed(group, root):
     """bwrap с базой группы: каталоги те же, что у программы WS-OS."""
     base = base_dir(group)
+    # Эти два файла WS-OS строит сама, если их нет в базе.
+    own = {"passwd": "root:x:0:0:root:/:/bin/false\n", "group": "root:x:0:\n"}
+    for name, text in own.items():
+        (root / name).write_text(text)
     return ["bwrap", "--die-with-parent", *sum((["--ro-bind", x, f"/{x.name}"] for x in base.iterdir() if x.name != "data"), []), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/etc",
             *sum((["--ro-bind", x, f"/etc/{x.name}"] for x in (base / "etc").iterdir() if x.name != "resolv.conf"), []), "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
-            "--bind", root / "data", "/data"]
+            *sum((["--ro-bind", root / x, f"/etc/{x}"] for x in own if not (base / "etc" / x).exists()), []), "--bind", root / "data", "/data"]
 
 
-NGINX = """server {{
+NGINX = """upstream app {{
+    server 127.0.0.1:{own};
+    keepalive 128;
+}}
+server {{
     listen {sut}:{port} backlog=4096;
     client_max_body_size 64m;
     location / {{
-        proxy_pass http://127.0.0.1:{own};
+        proxy_pass http://app;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
@@ -757,7 +781,7 @@ def host(group, args):
     for suffix, keys in sorted(app.programs(v).items(), key=lambda i: (not i[1].get("job"), i[0] == "")):
         env = {"PORT": str(own), "HOME": "/data", "PATH": "/bin", "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"} | {k: str(x).replace("{PORT}", str(own)) for k, x in keys.get("env", {}).items()}
         bind = ["--bind", own_copy(code, root / "code")] if keys.get("writable") else ["--ro-bind", code]
-        command = [*jailed(group, root), *bind, f"/app/{name}", "--clearenv", *sum((["--setenv", k, x] for k, x in env.items()), []), *[c.replace("{PORT}", str(own)) for c in keys["command"]]]
+        command = [*jailed(group, root), *bind, f"/app/{name}", "--remount-ro", "/", "--clearenv", *sum((["--setenv", k, x] for k, x in env.items()), []), *[c.replace("{PORT}", str(own)) for c in keys["command"]]]
         child = subprocess.Popen(command, stdout=(root / f"{suffix or 'main'}.log").open("w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         if not keys.get("job"):
             run.append(child)
@@ -789,7 +813,7 @@ def bench(group, args):
         for seconds in 5, args.seconds:  # первый прогон — прогрев
             out = subprocess.run(["wrk", "-t", str(min(c, 4)), "-c", str(c), "-d", str(seconds), "--timeout", "30s", "--latency", *flags, q.full_url], capture_output=True, text=True, check=True).stdout
         unit = {"us": 0.001, "ms": 1, "s": 1000, "m": 60000}
-        ms = {p: float(x) * unit[u] for p, x, u in re.findall(r"^ +(50|99)% +([\d.]+)(us|ms|s|m)$", out, re.M)}
+        ms = {p: float(x) * unit[u] for p, x, u in re.findall(r"^ +(50|99)% +([\d.]+)(us|ms|s|m) *$", out, re.M)}
         bad = re.search(r"Non-2xx or 3xx responses: (\d+)", out)
         errors = re.search(r"Socket errors: (.*)", out)
         row = {"at": time.strftime("%F %T"), "label": args.label, "app": s.id, "c": c, "rps": float(re.search(r"Requests/sec: +([\d.]+)", out)[1]), "p50": ms["50"], "p99": ms["99"],
@@ -825,7 +849,7 @@ def trace(group, args):
                 env = {k: str(x).replace("{PORT}", str(port)) for k, x in keys.get("env", {}).items()}
                 env = {"PORT": str(port), "HOME": "/data", "PATH": "/bin", "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"} | env
                 command = ["setpriv", "--pdeathsig", "KILL", "strace", "-f", "-qq", "-o", root / f"{suffix or 'main'}.st", "-e", "signal=none", *jail,
-                           *(["--bind", own_copy(code, root / "code"), f"/app/{name}"] if keys.get("writable") else ["--ro-bind", code, f"/app/{name}"]), "--clearenv",
+                           *(["--bind", own_copy(code, root / "code"), f"/app/{name}"] if keys.get("writable") else ["--ro-bind", code, f"/app/{name}"]), "--remount-ro", "/", "--clearenv",
                            *sum((["--setenv", k, x] for k, x in env.items()), []), *[c.replace("{PORT}", str(port)) for c in keys["command"]]]
                 log = (root / f"{suffix or 'main'}.log").open("w")
                 child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -1005,7 +1029,7 @@ def main():
     elif args.command == "deploy":
         sys.exit(deploy(args.group, args))
     elif args.command == "rollback":
-        out = console("release", "rollback").strip()
+        out = console("release", "rollback", timeout=200).strip()  # прежние программы встают до минуты
         print(out)
         # Подменённый на ходу выпуск ядро возвращает само.
         if "without a reboot" not in out:
