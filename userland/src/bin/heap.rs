@@ -34,7 +34,9 @@ extern "C" fn writer(_: usize) -> ! {
     }
     // SAFETY: конец потока; его стек живёт всё время программы.
     unsafe { syscall3(SYS_EXIT, 0, 0, 0) };
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 #[unsafe(no_mangle)]
