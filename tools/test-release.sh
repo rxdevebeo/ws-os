@@ -53,6 +53,12 @@ heap_floor() {
 }
 
 curl --silent --fail --max-time 5 --output /dev/null "$url/healthz" || fail "/healthz"
+# Прогрев: первая полная загрузка пула один раз растит очереди и таблицы ядра
+# (около 3 КиБ), дальше куча возвращается к тому же числу. Рост — от прогретой.
+clients idle $((slots + backlog + 4)) 12 &
+idle=$!
+clients partial 7
+wait $idle
 # Исходный снимок — когда активно только соединение самого снимка: предыдущее
 # соединение (/healthz) ещё до 2 с ждёт FIN клиента (CLOSE_LINGER_MS).
 for ((i = 0; i < 10; i++)); do
