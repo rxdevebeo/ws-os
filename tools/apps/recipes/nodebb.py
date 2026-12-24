@@ -7,6 +7,7 @@ class Recipe(NodeApp):
     services = ("pg",)
     variants = ("p",)
     memory = 768
+    usual = r"webinstall\.log refused|exited with code 1\b"  # без базы NodeBB выходит и ждёт перезапуска
 
     def build(self, b):
         from group import password, stand
@@ -28,8 +29,8 @@ class Recipe(NodeApp):
         prepare = self.run(env | self.settings(self.site, t.host, "nodebb", self.pw))
         # Пул — 20 соединений с базой: у задания по умолчанию памяти ядра хватает на 18.
         prepare["command"] += ["--setup", "--skip-build"]
-        # При старте кладёт рядом со сборкой шрифты и список языков.
-        return {"": self.run(env, writable=["/app/nodebb/build"]), "setup": prepare | dict(job=True, kernel_heap_kib=8192)}
+        # При старте кладёт рядом со сборкой шрифты и список языков, заново собирает эмодзи.
+        return {"": self.run(env, writable=["/app/nodebb/build", "/app/nodebb/node_modules/nodebb-plugin-emoji/build"]), "setup": prepare | dict(job=True, kernel_heap_kib=8192)}
 
     def setup(self, s):
         s.http.headers["x-csrf-token"] = s.http("GET", "/api/config").json["csrf_token"]
@@ -46,4 +47,10 @@ class Recipe(NodeApp):
         s.http("POST", "/api/v3/topics", {"cid": 2, "title": mark, "content": "long enough content"}, timeout=15)
 
     def has(self, s, mark):
-        return s.http("GET", f"/api/category/2?page=1", ok=None).text.count(f'"{mark}"') > 0 or mark in s.http("GET", "/api/recent").text
+        page = last = 1
+        while page <= last:
+            a = s.http("GET", f"/api/category/2?page={page}")
+            if f'"{mark}"' in a.text:
+                return True
+            page, last = page + 1, a.json["pagination"]["pageCount"]
+        return False
