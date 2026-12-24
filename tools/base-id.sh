@@ -13,7 +13,7 @@ set -euo pipefail
 rootfs=${1:?ROOTFS}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 
-declare -A revision=([bun]=1 [node]=1 [php]=3 [frankenphp]=3 [python]=2 [ruby]=2 [mariadb]=1)
+declare -A revision=([bun]=1 [node]=1 [php]=4 [frankenphp]=4 [python]=2 [ruby]=2 [mariadb]=2)
 
 # Программа запускается загрузчиком и библиотеками самой базы: glibc этой
 # системы программ под musl не запустит.

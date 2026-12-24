@@ -179,6 +179,14 @@ secret of several programs (`app` and `queue`) must have the same value in each.
 its release (`workdir = "/app"`), `/data` or `/tmp`. `HOME` is `/run/home`: private
 to each process, writable, empty at every start. What must survive goes to `/data`.
 
+**After a power loss:** a database keeps what it confirmed. MariaDB of `wsos init`
+writes each transaction to the disk before the answer
+(`innodb_flush_log_at_trx_commit = 1`); SQLite does it with `synchronous = FULL`,
+its default, but some frameworks set `NORMAL`, which may lose the last writes.
+Ordinary files written without `fsync` may lose the last 5 seconds. Sessions of PHP
+are in `/data/php-sessions`, common to the instances of a program; for another place
+set `-d session.save_path=` in `command`.
+
 **In a browser:** `tools/wsos ui [DIR]` serves a page on 127.0.0.1 of the
 developer's computer; there is no web panel on the server. The link works once,
 and a new link closes the page opened before. The page can start only `dev`,

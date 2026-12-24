@@ -22,6 +22,7 @@ if (isset($_GET['sleep'])) { sleep(8); exit('slept'); }
 while (true) { $x = ($x ?? 0) + 1; }
 P
 cp tools/php/plant.php "$site/"
+echo '<?php session_start(); $_SESSION["n"] = ($_SESSION["n"] ?? 0) + 1; echo $_SESSION["n"], " ", session_save_path();' >"$site/visits.php"
 rootfs=$(PHP_APP=$site tools/php-rootfs.sh)
 source tools/qemu-server.sh
 data=out/test-php-data.img
@@ -84,6 +85,16 @@ got=$(curl -s --max-time $((30 * slow)) "$app/spin.php?limit=1") || true
 [[ $got == "$limit" ]] || fail "max_execution_time из манифеста: «$got», ждали $limit"
 echo "ok   max_execution_time=$limit, set_time_limit(5): цикл оборван за $took мс, сон 8 с не засчитан, экземпляр жив"
 
+# Сеансы — на томе и общие у экземпляров; после сброса машины — ниже.
+visit() { curl -s --max-time $((30 * slow)) -b "$jar" -c "$jar" "$app/visits.php"; }
+jar=out/test-php-cookies
+rm -f "$jar"
+for n in 1 2 3 4; do
+    got=$(visit) || true
+    [[ $got == "$n /data/php-sessions" ]] || fail "сеанс PHP: «$got», ждали $n"
+done
+echo "ok   сеанс PHP общий у двух экземпляров, лежит в /data"
+
 # Без KVM страница готовится около 10 с, а экземпляр `php -S` берёт один
 # запрос за раз: при 8 соединениях очередь на экземпляр длиннее 30 с, которые
 # ждёт входная точка. Поэтому там — по соединению на экземпляр.
@@ -100,6 +111,8 @@ start_server php out/test-php.img
 checked
 healthy
 python3 -I tools/php/site.py "$app" again || fail "после сброса: $(said 'web' 8)"
+got=$(visit) || true
+[[ $got == "5 /data/php-sessions" ]] || fail "сеанс PHP после сброса: «$got»"
 clean_log
 for ((i = 0; i < 120; i++)); do grep -aq "job wp-cron: exited with code" "$log" && break; sleep 1; done
 log_has "job wp-cron: exited with code 0" || fail "WP-Cron: $(said 'wp-cron' 4)"

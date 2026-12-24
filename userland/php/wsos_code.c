@@ -16,6 +16,7 @@
  * кэше: запрещённый туда не попадает, разрешённый проверяется один раз. */
 #include "php.h"
 #include "ext/standard/info.h"
+#include <sys/stat.h>
 
 static zend_op_array *(*next_compile)(zend_file_handle *file, int type);
 
@@ -145,9 +146,21 @@ static PHP_GINIT_FUNCTION(wsos_code)
     memset(wsos_code_globals, 0, sizeof *wsos_code_globals);
 }
 
+/* Каталог сеансов на томе: PHP сам его не создаёт, а сеансы в /tmp не
+ * переживают перезапуск и у каждого экземпляра свои. Файлы и вложенные каталоги
+ * («N;/путь»), другое место и чужой обработчик — забота программы. */
+static void session_dir(void)
+{
+    char *path = NULL;
+    if (cfg_get_string("session.save_path", &path) == SUCCESS && path && strncmp(path, "/data/", 6) == 0) {
+        mkdir(path, 0700); /* есть или нельзя — скажет сам session_start */
+    }
+}
+
 static PHP_MINIT_FUNCTION(wsos_code)
 {
     REGISTER_INI_ENTRIES();
+    session_dir();
     next_compile = zend_compile_file;
     zend_compile_file = code_compile;
     return SUCCESS;

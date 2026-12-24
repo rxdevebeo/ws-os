@@ -32,7 +32,10 @@ function same(mixed $a, mixed $b): void
 
 // Первой: после любого вывода сессию уже не открыть.
 check('сессии', function () use ($dir) {
-    ini_set('session.save_path', $dir);
+    // На WS-OS — каталог по умолчанию, на хосте его нет.
+    if (!is_dir(ini_get('session.save_path'))) {
+        ini_set('session.save_path', $dir);
+    }
     ini_set('session.use_cookies', '0');
     session_cache_limiter('');
     session_id('abc123');

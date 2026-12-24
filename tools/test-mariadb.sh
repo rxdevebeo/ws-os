@@ -102,8 +102,7 @@ echo "ok   соединения и транзакция hog соседке не 
 get "$shop/lat?s=3" >/dev/null || fail "shop после hog"
 read -r sum rows <<<"$(get "$shop/sum")"
 [[ $sum == 100000.00 ]] || fail "сумма остатков $sum"
-# innodb_flush_log_at_trx_commit = 2: журнал — раз в секунду, том — раз в 5 с.
-sleep 8
+# Сразу после ответа: innodb_flush_log_at_trx_commit = 1, подтверждённое — на диске.
 qmp system_reset >/dev/null || fail "qmp system_reset"
 sleep 5
 up "$shop"
