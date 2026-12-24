@@ -94,7 +94,7 @@ checked() { # checked ДО — база цела, строки 1000..ДО на �
     n=$(get "/count?from=1000&to=$1")
     ((n == $1 - 999)) || fail "строк 1000..$1: $n"
 }
-acked() { grep -ao "burst acked [0-9]*" "$log" | tail -1 | awk '{print $3}'; }
+acked() { log_last "burst acked [0-9]*" | awk '{print $3}'; }
 
 boot
 if [[ $DATA_BUS == ahci ]]; then

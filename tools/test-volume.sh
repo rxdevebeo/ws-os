@@ -70,7 +70,7 @@ for _ in $(seq 1 40); do
     ms=$(awk -v t="$t" 'BEGIN { printf "%d", t * 1000 }')
     ((ms > worst)) && worst=$ms
 done
-acked=$(grep -ao "burst acked [0-9]*" "$log" | tail -1 | awk '{print $3}')
+acked=$(log_last "burst acked [0-9]*" | awk '{print $3}')
 metrics=$(curl --silent --max-time 5 "$url/metrics" | grep -E '^vol_(commits|writes|flushes|errors|commit_us_max|used_blocks) ' | tr '\n' ' ')
 kill -9 $qemu
 cp "$log" "$log.boot1"

@@ -107,7 +107,7 @@ if [[ $DATA_BUS != nvme ]]; then
     # Ещё рост и сброс сразу после ответа.
     resize 320
     out=$(console volume grow) || fail "второй volume grow: $out"
-    acked=$(grep -ao "burst acked [0-9]*" "$log" | tail -1 | awk '{print $3}')
+    acked=$(log_last "burst acked [0-9]*" | awk '{print $3}')
     reset
     boot
     [[ $(metric vol_blocks) == $((320 * mib)) ]] || fail "vol_blocks после сброса: $(metric vol_blocks)"

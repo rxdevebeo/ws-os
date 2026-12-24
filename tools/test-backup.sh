@@ -119,7 +119,7 @@ console volume snapshot tmp-x </dev/null >/dev/null && fail "имя времен
 
 app "/burst?from=1000" >/dev/null
 marker 'burst acked 1050'
-acked=$(grep -ao 'burst acked [0-9]*' "$log" | tail -1 | awk '{print $3}')
+acked=$(log_last "burst acked [0-9]*" | awk '{print $3}')
 console volume export </dev/null >"$work/data.tar" || fail "volume export под нагрузкой"
 got=$(rows "$work/data.tar" 1 80) || fail "выгрузка не читается"
 read -r check n <<<"$got"
