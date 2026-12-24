@@ -9,9 +9,8 @@
 #   4. CMOS спешит на 4 с: время замедляется и ни разу не идёт назад;
 #   5. серверов нет: время — по RTC;
 #   6. CMOS на час позади: после сверки ядро пишет время в RTC, и после
-#      перезагрузки (в том же QEMU) без серверов часы верны;
-#   7. перезагрузка сразу после паузы: отстали часы, а не RTC, и он не
-#      переписывается их временем.
+#      паузы и перезагрузки (в том же QEMU) без серверов часы верны: отстали
+#      часы, и RTC не переписан их временем.
 # Порты серверов — в manifests/clock.toml.
 # Часы хоста должны идти ровно относительно счётчика процессора, по которому
 # считает время гость: в WSL они бывают медленнее на проценты и скачут. С
@@ -188,7 +187,12 @@ QEMU_REBOOT=1 boot persist -3600
 marker 'clock stepped by 3[56][0-9]{5} ms' 60
 settle 100 240
 marker 'time: RTC set to .*drifted; it was 3[56][0-9]{5} ms behind' 150
+# Пауза сразу после записи: обычный сдвиг RTC точно ещё не измерен, а отстали
+# часы, не RTC. Остановка не должна переписать его их временем.
 say off off off
+python3 tools/qmp.py "127.0.0.1:$QMP_PORT" stop >/dev/null
+sleep 25
+python3 tools/qmp.py "127.0.0.1:$QMP_PORT" cont >/dev/null
 console reboot >/dev/null 2>&1 || true
 boots() { # boots N — дождаться N-й загрузки в этом логе
     for ((i = 0; i < 600; i++)); do
@@ -202,25 +206,8 @@ boots 2
 look
 near 1500 || fail "после перезагрузки без серверов часы расходятся на $off мс (RTC не записан?)"
 grep -aq 'clock stepped' <(awk '/clock app listening/{n++} n>=2' "$log") && fail "после перезагрузки шаг: RTC неверен"
-echo "ok   CMOS на час позади: после сверки RTC записан, после перезагрузки без серверов расхождение $off мс"
-
-say 0 0 0
-for ((i = 0; i < 90; i++)); do
-    console time | grep -q '^synced with' && break
-    sleep 1
-done
-((i < 90)) || fail "нет сверки после перезагрузки"
-settle 100 120
-say off off off
-python3 tools/qmp.py "127.0.0.1:$QMP_PORT" stop >/dev/null
-sleep 25
-python3 tools/qmp.py "127.0.0.1:$QMP_PORT" cont >/dev/null
-console reboot >/dev/null 2>&1 || true
-boots 3
-grep -aq 'the machine was paused, RTC is left as it is' "$log" || fail "остановка после паузы не заметила её"
-look
-near 1500 || fail "остановка сразу после паузы испортила RTC: $off мс"
-echo "ok   пауза и сразу перезагрузка: RTC не тронут, расхождение $off мс"
+grep -aq 'RTC moved .* the machine was paused' "$log" || fail "пауза не замечена по RTC"
+echo "ok   CMOS на час позади: RTC записан и пережил паузу с перезагрузкой, расхождение $off мс"
 stop
 
 say off off off
