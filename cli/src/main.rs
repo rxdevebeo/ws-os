@@ -38,6 +38,7 @@ mod devtest;
 mod doctor;
 mod drill;
 mod edit;
+mod fleet;
 mod init;
 mod json;
 mod native;
@@ -250,10 +251,19 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       of the application, as the release lists them, against the OSV database
       (osv.dev). This computer asks (needs curl), the server does not; only
       names and versions of packages are sent, --private: not those that begin
-      with PREFIX. --hosts: a server per line, as in tools/fleet.py. --release:
+      with PREFIX. --hosts: a server per line, as in wsos fleet. --release:
       a release file (.wsos/deploy/release.img after a deployment). --accept:
       lines \"ID PACKAGE YYYY-MM-DD REASON\", ignored until that day.
       Exit code 0: none, 1: found (--fixable: found and a fix is out), 2: not everything could be checked
+  wsos fleet HOSTS status|diff|apply
+  wsos fleet HOSTS run COMMAND
+      many servers at once. HOSTS is a file, a line per server:
+      ADDRESS[:PORT] [STATE_FILE] (# starts a comment; the path is from the
+      directory of HOSTS). status: health, release, differences from the state
+      file; diff: what apply would change; apply: only if every server accepts
+      its file, then one by one, stops at the first error; run: a console
+      command on each. The key needs the groups status and config.
+      Exit code 0: all answered and nothing differs, 1: differences, 2: error
   wsos config edit HOST PROGRAM PATH   edit a config file of a program (config = [...]
       in the manifest) without a release: opens it in VISUAL or EDITOR, shows
       the difference, sends it; the server checks it (config_check), restarts
@@ -586,6 +596,20 @@ fn run(args: &[String]) -> Result<(), Failure> {
             }
             Ok(data::data(host, words, &options)?)
         }
+        "fleet" => {
+            // Команда консоли — со своими `--ключами`: их разбирает сервер.
+            let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let [hosts, action, command @ ..] = &words[..] else {
+                return Err(usage("fleet HOSTS status|diff|apply|run COMMAND"));
+            };
+            let command = command.strip_prefix(&["--"]).unwrap_or(command);
+            match fleet::fleet(hosts, action, command) {
+                Ok(fleet::Outcome::Same) => Ok(()),
+                Ok(fleet::Outcome::Differs) => Err(Failure::Quiet),
+                Ok(fleet::Outcome::Failed) => Err(Failure::Unchecked("not every server did it".into())),
+                Err(e) => Err(Failure::Unchecked(e)),
+            }
+        }
         "config" => match Args::parse(rest, &[])?.positional.as_slice() {
             ["edit", host, program, path] => Ok(configs::edit(host, program, path)?),
             _ => Err(usage("config edit HOST PROGRAM PATH")),
@@ -858,7 +882,7 @@ fn audit_cmd(a: &Args) -> Result<(), Failure> {
         None => String::new(),
     };
     let mut hosts = a.positional.clone();
-    // Тот же файл, что у tools/fleet.py: адрес — первое слово строки.
+    // Тот же файл, что у wsos fleet: адрес — первое слово строки.
     hosts.extend(
         listed
             .lines()

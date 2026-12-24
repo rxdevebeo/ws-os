@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Желаемое состояние файлом (kernel/src/state.rs, wsos_manifest::state) и
-# tools/fleet.py в QEMU (manifests/env.toml):
+# wsos fleet в QEMU (manifests/env.toml):
 #   - ключ can=config: state export, diff и apply, но не env set, key add и
 #     не rules confirm;
 #   - state apply: правила, порог и окружение — одной записью в журнале;
@@ -10,7 +10,7 @@
 #   - чего в файле нет, то убрано; выгрузка — снова тот же файл;
 #   - доступ к SSH из файла ждёт rules confirm, себе дверь не закрыть;
 #   - ключ и секрет, которых нет в файле, видны в diff;
-#   - tools/fleet.py: status, diff и apply по списку серверов.
+#   - wsos fleet: status, diff и apply по списку серверов.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -114,18 +114,18 @@ echo "ok   доступ к SSH из файла ждёт rules confirm; закр�
 
 printf '127.0.0.1:%s want\n' "$((HOST_PORT + 1))" >"$work/hosts"
 export WSOS_SSH_KEY=$keys/ci WSOS_KNOWN_HOSTS=$work/known_hosts
-rc=0; out=$(tools/fleet.py "$work/hosts" status) || rc=$?
-[[ $rc == 1 ]] && grep -q "отличий 1" <<<"$out" || fail "fleet status: $rc $out"
-rc=0; out=$(tools/fleet.py "$work/hosts" diff) || rc=$?
+rc=0; out=$(tools/wsos fleet "$work/hosts" status) || rc=$?
+[[ $rc == 1 ]] && grep -q "differs: 1 settings" <<<"$out" || fail "fleet status: $rc $out"
+rc=0; out=$(tools/wsos fleet "$work/hosts" diff) || rc=$?
 [[ $rc == 1 ]] && grep -q -- "- allow ssh add 10.0.2.0/24" <<<"$out" || fail "fleet diff: $rc $out"
 sed -i "s|^noexec app|&\nallow ssh add 10.0.2.0/24|; s|LOG_LEVEL=debug|LOG_LEVEL=warn|" "$work/want"
 sed -i '/^have secret/d' "$work/want"
-out=$(tools/fleet.py "$work/hosts" apply) || fail "fleet apply: $out"
-rc=0; out=$(tools/fleet.py "$work/hosts" status) || rc=$?
+out=$(tools/wsos fleet "$work/hosts" apply) || fail "fleet apply: $out"
+rc=0; out=$(tools/wsos fleet "$work/hosts" status) || rc=$?
 want_rc=0
 grep -q "^have secret" "$work/first" && want_rc=1
 [[ $rc == "$want_rc" ]] || fail "fleet status после apply: $rc $out"
-echo "ok   fleet.py: отличия видны, apply их убирает"
+echo "ok   wsos fleet: отличия видны, apply их убирает"
 
 log_settled
 kill $qemu

@@ -104,6 +104,27 @@ impl Console {
         }
     }
 
+    /// Для запуска без человека у терминала: неизвестный ключ хоста — отказ, а
+    /// не вопрос, оборванная связь заметна за минуту. Порт — из окружения,
+    /// если не назван.
+    pub fn unattended(host: &str, port: Option<u16>) -> Console {
+        let mut console = Console::new(host);
+        // Из повторов параметра ssh берёт первый.
+        let mut opts = Vec::new();
+        if let Some(port) = port {
+            opts.extend(["-p".to_string(), port.to_string()]);
+        }
+        for o in ["ServerAliveInterval=15", "ServerAliveCountMax=4"] {
+            opts.extend(["-o".into(), o.into()]);
+        }
+        if env("WSOS_SSH_INSECURE").is_none() {
+            opts.extend(["-o".into(), "StrictHostKeyChecking=yes".into()]);
+        }
+        opts.append(&mut console.opts);
+        console.opts = opts;
+        console
+    }
+
     /// Та же машина после выпуска, который меняет порт SSH с `old` на `new`.
     /// `None` — порт прежний. Соединение шло не на `old` (проброс, туннель) —
     /// куда проброшен новый, знает только человек: `WSOS_SSH_PORT_NEW`.

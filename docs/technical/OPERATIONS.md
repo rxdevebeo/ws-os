@@ -294,6 +294,7 @@ not need it.
 | Export the changes made from the console (of edited config files, only the hash) | `ssh HOST state export > web.state` |
 | How the server differs from the file | `ssh HOST state diff < web.state` |
 | Bring the server to the file | `ssh HOST state apply < web.state` |
+| The same for many servers | `tools/wsos fleet HOSTS status`, `diff`, `apply`; `HOSTS` is a file with a line `ADDRESS[:PORT] [STATE_FILE]` per server. Nothing is applied until every server accepts its file |
 | Deny a program an outbound connection | `ssh HOST outbound app del api.example.com:443` |
 | Return this rule (a new one needs a release) | `ssh HOST outbound app add api.example.com:443` |
 | What the outbound HTTP gateway sent, what waits, which addresses the application added | `ssh HOST out` |
