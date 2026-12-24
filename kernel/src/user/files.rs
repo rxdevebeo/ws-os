@@ -3,7 +3,8 @@
 //! Файлы — из дерева в памяти (`fs.rs`: архив rootfs и всё, что записали
 //! программы; файл в памяти открывается как `FileKind::Mem`) и синтетические:
 //! `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random`, `/proc/self/maps`,
-//! `/proc/self/statm`, `/proc/self/stat`, `/proc/self/cgroup`, `/proc/self/exe` (ссылка),
+//! `/proc/self/statm`, `/proc/self/stat`, `/proc/self/cgroup`, `/proc/self/exe` и
+//! `/proc/self/fd/N` (ссылки),
 //! `/proc/sys/vm/overcommit_memory`, `/sys/kernel/mm/transparent_hugepage/enabled`,
 //! `/proc/cpuinfo`, `/proc/meminfo`; `/etc/resolv.conf` (DNS-серверы из DHCP),
 //! `/etc/hosts`, `/etc/passwd` и `/etc/group`, если их нет в rootfs. Их содержимое строится при открытии.
@@ -2350,6 +2351,23 @@ fn access_path(t: &mut Thread, dirfd: i64, path: &str, mode: u64, follow: bool) 
     }
 }
 
+/// Ссылка `/proc/self/fd/N`: путь открытого файла. По ней Bun отвечает на
+/// `realpathSync`. `None` — путь не такой.
+fn fd_link(t: &Thread, path: &str) -> Option<Result<String, i64>> {
+    let fd = path.strip_prefix("/proc/self/fd/").or_else(|| path.strip_prefix("/dev/fd/"))?;
+    let file = fd.parse::<u32>().ok().and_then(|n| get(t, n.into()));
+    let Some(f) = file else { return Some(Err(-fs::ENOENT)) };
+    let gone = matches!(f.kind, FileKind::Mem(_) | FileKind::Dir(_)) && current_node(t, &f).is_none();
+    Some(Ok(match f.kind {
+        // Имя файла уже ведёт не к нему — как в Linux.
+        _ if gone => alloc::format!("{} (deleted)", f.path),
+        FileKind::Socket(_) => alloc::format!("socket:[{}]", f.ino),
+        FileKind::EventFd(_) => String::from("anon_inode:[eventfd]"),
+        FileKind::Epoll(_) => String::from("anon_inode:[eventpoll]"),
+        _ => f.path.clone(),
+    }))
+}
+
 pub fn readlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, buf: u64, size: u64) -> i64 {
     if size as i32 <= 0 {
         return -EINVAL;
@@ -2364,6 +2382,8 @@ pub fn readlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, buf: u64, size: u6
     };
     let target = if full == "/proc/self/exe" {
         exe_path(t)
+    } else if let Some(f) = fd_link(t, &full) {
+        tri!(f)
     } else if let Some(p) = tri!(stored::place(t, dirfd, &path, false)) {
         return stored::readlink(&p);
     } else {

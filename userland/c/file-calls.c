@@ -97,6 +97,32 @@ static void same(const struct call *c, const char *what, int fd) {
     ++compared;
 }
 
+// /proc/self/fd/N is a link to the open file: realpath of Bun asks for it.
+static void descriptor_link(const char *name, int flags, const char *after) {
+    char link[64], want[512], got[512];
+    int fd = open(name, flags);
+    CHECK(fd >= 0);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    snprintf(want, sizeof want, "%s/%s%s", base, name, after);
+    if (*after)
+        CHECK(unlink(name) == 0);
+    ssize_t n = readlink(link, got, sizeof got);
+    CHECK(n == (ssize_t)strlen(want) && memcmp(got, want, (size_t)n) == 0);
+    CHECK(readlink(link, got, 3) == 3 && memcmp(got, want, 3) == 0);
+    CHECK(close(fd) == 0);
+    CHECK(readlink(link, got, sizeof got) == -1 && errno == ENOENT);
+}
+
+static void descriptor_links(void) {
+    descriptor_link("sub", O_RDONLY | O_DIRECTORY, "");
+    descriptor_link("sub/inner", O_PATH, "");
+    descriptor_link("file", O_RDWR, "");
+    make("gone", 10);
+    descriptor_link("gone", O_RDONLY, " (deleted)");
+    char got[8];
+    CHECK(readlink("/proc/self/fd/x", got, sizeof got) == -1 && errno == ENOENT);
+}
+
 static void answers(int dir) {
     static char deep[5000], name300[320];
     memset(name300, 'n', 300);
@@ -577,6 +603,7 @@ int main(int argc, char **argv) {
         // Twice: the first call of each number may still go to CPU 0.
         answers(dir);
         answers(dir);
+        descriptor_links();
         portions();
         shared_position();
         locks_end_with_file();
