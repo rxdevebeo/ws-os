@@ -143,13 +143,16 @@ done
 kill -0 "$qemu" 2>/dev/null && fail "сторож не сбросил машину"
 log_has "crash report saved on the data volume" || fail "отчёт о сбое не записан: $(tail -3 "$log")"
 truncate -s 450M "$data"
+# Вторая загрузка отчёт уже видела: за новый сбой его не выдаёт.
+report="boot: WARNING: the previous boot ended with a kernel failure after [0-9]* s"
 for round in 1 2; do
     start_server volume-grow out/test-volume-grow-app.img
     trap cleanup EXIT
-    wait_log "boot: WARNING: the previous boot ended with a kernel failure after [0-9]* s" 30 ||
+    wait_log "$report" 30 ||
         fail "отчёт не прочитан (загрузка $round): $(grep -a 'boot\|crash\|volume:' "$log" | tail -4)"
     wait_metric vol_blocks == $((450 * mib)) 30 || fail "vol_blocks $(metric vol_blocks)"
     reset
+    report="boot: WARNING: the report of a kernel failure at .* is still kept"
 done
 echo "ok   $DATA_BUS: непрочитанный отчёт о сбое пережил рост диска"
 grep -av "the previous boot ended with a kernel failure" "$work/all.log" | grep -aq "EXCEPTION\|panicked" && fail "ошибка в логе ядра"
