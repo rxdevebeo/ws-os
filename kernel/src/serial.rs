@@ -462,6 +462,12 @@ fn lock_fatal() -> Option<IrqGuard<'static, Log>> {
     None
 }
 
+/// Выполняет `f`, пока ни одно другое ядро не пишет в лог.
+pub fn between_records(f: impl FnOnce()) {
+    let _log = lock_fatal();
+    f();
+}
+
 /// Кто-то держит лок лога: снимок истории сейчас не удастся.
 pub fn busy() -> bool {
     LOG.is_locked()

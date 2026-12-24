@@ -4,6 +4,8 @@
 # отчёт о сбое (serial::log_raw, crash::save_from_ap), а после загрузки —
 # в строку о причине. Раньше первая строка шла только в UART, а NMI посреди
 # записи в лог оставлял отчёт пустым.
+# Затем взаимная блокировка с CPU 0 (ap-panic-pair-test): паникуют оба ядра
+# почти разом, и второе сбрасывало машину раньше, чем первое писало отчёт.
 #   ROUNDS=3 — сколько раз повторить сбой.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -58,28 +60,33 @@ start() { # start ОБРАЗ
         NETDEV=user,id=n0 timeout 120 tools/qemu.sh </dev/null >"$log" 2>&1 &
     vm=$!
 }
-build broken ap-panic-log-test
+build broken-log ap-panic-log-test
+build broken-pair ap-panic-pair-test
 build plain ''
-for ((round = 1; round <= ${ROUNDS:-3}; round++)); do
-    rm -f "$work/data.img"
-    truncate -s 160M "$work/data.img"
-    start broken
-    # Сброс машины завершает QEMU (-no-reboot).
-    wait "$vm" || fail "сбой $round: машина не сброшена"
-    vm=
-    log_has "ap-panic-test: deliberate kernel panic on CPU [1-9]" || fail "сбой $round: паники не было"
-    log_has "crash report saved on the data volume" || fail "сбой $round: отчёт не записан"
-    ! grep -aq "kernel heap .* inside interrupt vector 0x2" "$log" || fail "сбой $round: отчёт пользуется кучей ядра"
-    start plain
-    for ((i = 0; i < 60; i++)); do
-        grep -aq "the previous boot ended with a kernel failure" "$log" && break
-        kill -0 "$vm" 2>/dev/null || break
-        sleep 1
+for kind in log pair; do
+    said="ap-panic-test: deliberate kernel panic on CPU [1-9]"
+    [[ $kind == log ]] || said="lock test pair [a-z]* is held too long"
+    for ((round = 1; round <= ${ROUNDS:-3}; round++)); do
+        rm -f "$work/data.img"
+        truncate -s 160M "$work/data.img"
+        start "broken-$kind"
+        # Сброс машины завершает QEMU (-no-reboot).
+        wait "$vm" || fail "$kind, сбой $round: машина не сброшена"
+        vm=
+        log_has "$said" || fail "$kind, сбой $round: паники не было"
+        log_has "crash report saved on the data volume" || fail "$kind, сбой $round: отчёт не записан"
+        ! grep -aq "kernel heap .* inside interrupt vector 0x2" "$log" || fail "$kind, сбой $round: отчёт пользуется кучей ядра"
+        start plain
+        for ((i = 0; i < 60; i++)); do
+            grep -aq "the previous boot ended with a kernel failure" "$log" && break
+            kill -0 "$vm" 2>/dev/null || break
+            sleep 1
+        done
+        line=$(grep -a "the previous boot ended with a kernel failure" "$log") || fail "$kind, сбой $round: отчёта после загрузки нет"
+        grep -q "panicked at.*$said" <<<"$line" || fail "$kind, сбой $round: причина не названа: $line"
+        kill "$vm" 2>/dev/null || true
+        wait "$vm" 2>/dev/null || true
+        vm=
     done
-    line=$(grep -a "the previous boot ended with a kernel failure" "$log") || fail "сбой $round: отчёта после загрузки нет"
-    [[ $line == *"panicked at"*"ap-panic-test: deliberate kernel panic on CPU"* ]] || fail "сбой $round: причина не названа: $line"
-    kill "$vm" 2>/dev/null || true
-    wait "$vm" 2>/dev/null || true
-    vm=
+    echo "ok   crash-ap, $kind: причина сбоя в отчёте, $((round - 1)) раз из $((round - 1))"
 done
-echo "ok   crash-ap: паника другого ядра при занятом логе — причина в отчёте, $((round - 1)) раз из $((round - 1))"

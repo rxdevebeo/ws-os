@@ -432,10 +432,14 @@ fn self_test() {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicU32, Ordering};
     // Паника внутри обработчика паники (например, при выводе): сразу сброс.
-    static PANICKING: AtomicBool = AtomicBool::new(false);
-    if PANICKING.swap(true, Ordering::Relaxed) {
+    // Метка — у каждого ядра своя: два ядра, взаимно ждавшие замков, паникуют
+    // почти разом, и сброс вторым не дал бы первому записать отчёт.
+    static PANICKING: AtomicU32 = AtomicU32::new(0);
+    const _: () = assert!(smp::MAX_CPUS <= u32::BITS as usize);
+    let me = 1 << smp::cpu_now();
+    if PANICKING.fetch_or(me, Ordering::Relaxed) & me != 0 {
         serial::write_unlocked(b"\npanic while panicking, resetting\n");
         arch::reset()
     }
@@ -463,15 +467,18 @@ pub fn die(code: qemu::ExitCode) -> ! {
 /// другое не ждёт локов, которые мог держать прерванный код.
 fn stop(code: Option<qemu::ExitCode>) -> ! {
     x86_64::instructions::interrupts::disable();
+    let delay = crash::reboot_delay_us();
+    wait_if_second(delay);
     // Программы на других ядрах не должны работать на состоянии, которое
     // сбой оставил на середине. Без списка ядер: он — в куче, а её замок мог
     // держать прерванный код. Сбой на другом ядре отчёт пишет через CPU 0,
     // поэтому там остальные останавливаются после отчёта.
     let first = smp::cpu_now() == 0;
     if first {
-        smp::halt_others();
+        // Ядро, остановленное посреди записи в лог, не отпустило бы его замок,
+        // и отчёт вышел бы пустым.
+        serial::between_records(smp::halt_others);
     }
-    let delay = crash::reboot_delay_us();
     // Адреса сбоя без базы не разобрать (tools/kernel-trace.py).
     log_raw!("panic", "kernel base {:#x}", memory::kernel_base());
     if crash::early() {
@@ -494,6 +501,25 @@ fn stop(code: Option<qemu::ExitCode>) -> ! {
     }
     time::spin_us(delay);
     arch::reset()
+}
+
+/// Сбой уже разбирает другое ядро: отчёт и сброс — его, это только ждёт.
+/// CPU 0 и отсюда пишет отчёт упавшего ядра: NMI доходит и при запрещённых
+/// прерываниях. Если сброса нет дольше, чем нужно на отчёт и паузу `delay`,
+/// машину сбрасывает это ядро.
+fn wait_if_second(delay: u64) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    const REPORT_US: u64 = 30_000_000;
+    /// Номер упавшего ядра + 1.
+    static FAILED: AtomicU32 = AtomicU32::new(0);
+    let me = u32::from(smp::cpu_now()) + 1;
+    match FAILED.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
+        Err(other) if other != me => {
+            time::spin_us(REPORT_US + delay);
+            arch::reset()
+        }
+        _ => {}
+    }
 }
 
 /// Пауза перед перезагрузкой, если сеть не поднялась при загрузке.

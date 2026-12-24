@@ -1395,7 +1395,29 @@ pub fn spawn_panic_test() {
             }
             crate::serial::busy_test(&AP_PANIC_LOG_HELD);
         }
+        if cfg!(feature = "ap-panic-pair-test") {
+            while !AP_PANIC_HIT.load(Ordering::Acquire) {
+                crate::timer::sleep_ms(1).await;
+            }
+            lock_pair(&PAIR.1, &PAIR.0);
+        }
     });
+}
+
+/// Замки проверки `ap-panic-pair-test`: CPU 0 берёт их в обратном порядке.
+static PAIR: (crate::sync::IrqMutex<()>, crate::sync::IrqMutex<()>) = (
+    crate::sync::IrqMutex::new("test pair first", ()),
+    crate::sync::IrqMutex::new("test pair second", ()),
+);
+
+/// Берёт `own`, ждёт, пока другое ядро возьмёт `other`, и встаёт на нём.
+fn lock_pair(own: &crate::sync::IrqMutex<()>, other: &crate::sync::IrqMutex<()>) {
+    let _own = own.lock();
+    AP_PANIC_HIT.store(true, Ordering::Release);
+    while !other.is_locked() {
+        core::hint::spin_loop();
+    }
+    drop(other.lock());
 }
 
 /// Сборка `ap-panic-test`, взведена: паника на этом (другом) ядре. Зовут
@@ -1410,6 +1432,9 @@ fn ap_panic_test() {
             {
                 core::hint::spin_loop();
             }
+        }
+        if cfg!(feature = "ap-panic-pair-test") {
+            lock_pair(&PAIR.0, &PAIR.1);
         }
         panic!(
             "ap-panic-test: deliberate kernel panic on CPU {}",

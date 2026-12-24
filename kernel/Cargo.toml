@@ -105,6 +105,9 @@ watchdog-test = []
 ap-panic-test = []
 # То же, пока CPU 0 держит лок лога (tools/test-crash-ap.sh).
 ap-panic-log-test = ["ap-panic-test"]
+# Вместо паники — взаимная блокировка с CPU 0: паникуют оба ядра почти разом
+# (там же).
+ap-panic-pair-test = ["ap-panic-test"]
 watchdog-test-irqoff = []
 # Исполнитель зависает с выключенными прерываниями на одном ядре: машину
 # сбрасывает iTCO (tools/test-itco.sh).
