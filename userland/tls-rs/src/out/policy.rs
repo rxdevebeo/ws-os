@@ -65,6 +65,8 @@ pub enum Grant {
     Client { id: String, basic: bool },
     /// Сервисный аккаунт: запрос подписан ключом RSA (RFC 7523).
     Account { subject: Option<String> },
+    /// `authorization_code`: у каждого клиента канала свой токен.
+    Code { id: String, basic: bool },
     /// Шлюз подписывает токен сам (JWT), сервера токенов нет.
     Jwt {
         algorithm: Algorithm,
@@ -830,6 +832,12 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     if of_customers && (cert.is_some() || aws.is_some() || hmac.is_some()) {
         return Err(at("customers is not for cert, aws and hmac"));
     }
+    let of_code = matches!(&auth, Some(Auth { key: Key::Token(i), .. })
+        if matches!(tokens[*i].grant, Grant::Code { .. }));
+    let has_token = matches!(&auth, Some(Auth { key: Key::Token(_), .. }));
+    if of_code != (of_customers && has_token) {
+        return Err(at("customers and a token with grant = \"authorization_code\" go together"));
+    }
     // Хост клиента записан вместе с ключом: программа его не меняет.
     if is_open && !of_customers && (own || headers.iter().any(|(_, v)| v.contains('{'))) {
         return Err(at("the key would go to any host of the domain: name the host"));
@@ -1180,6 +1188,20 @@ fn parse_token(s: &Section) -> Result<Token, String> {
                 },
             }
         }
+        "authorization_code" => {
+            let k = Keys::new(
+                s,
+                &["grant", "url", "secret", "params", "client_id", "client_auth"],
+            )?;
+            Grant::Code {
+                id: k.need("client_id")?.into(),
+                basic: match k.str("client_auth")? {
+                    None | Some("body") => false,
+                    Some("basic") => true,
+                    Some(_) => return Err(at("client_auth is body or basic")),
+                },
+            }
+        }
         "service_account" => Grant::Account {
             subject: keys(&["subject"])?.str("subject")?.map(str::to_string),
         },
@@ -1227,7 +1249,7 @@ fn parse_token(s: &Section) -> Result<Token, String> {
         }
         _ => {
             return Err(at(
-                "grant is client_credentials, service_account, refresh_token or jwt",
+                "grant is client_credentials, service_account, refresh_token, authorization_code or jwt",
             ));
         }
     };
@@ -1242,7 +1264,10 @@ fn parse_token(s: &Section) -> Result<Token, String> {
         return Err(at("secret is a name from secrets of the manifest"));
     }
     let params = any.pairs("params")?;
-    const STANDARD: [&str; 8] = [
+    const STANDARD: [&str; 11] = [
+        "code",
+        "redirect_uri",
+        "code_verifier",
         "refresh_token",
         "grant_type",
         "client_id",
@@ -1252,8 +1277,8 @@ fn parse_token(s: &Section) -> Result<Token, String> {
         "client_assertion",
         "client_assertion_type",
     ];
-    const CLAIMS: [&str; 8] = ["iss", "sub", "aud", "iat", "exp", "nbf", "jti", "scope"];
-    let own = if is_jwt { CLAIMS } else { STANDARD };
+    const CLAIMS: &[&str] = &["iss", "sub", "aud", "iat", "exp", "nbf", "jti", "scope"];
+    let own = if is_jwt { CLAIMS } else { &STANDARD };
     for (i, (name, _)) in params.iter().enumerate() {
         if own.contains(name) || params[..i].iter().any(|(n, _)| n == name) {
             return Err(at(&format!(
@@ -1364,7 +1389,12 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
     };
     let at = |why: &str| Err(format!("line {}: channel {}: {why}", s.line, s.name));
     let uses = c.keys.iter().any(|k| k == customers::NAME)
-        || matches!(&c.auth, Some(Auth { key: Key::Secret(k), .. }) if k == customers::NAME);
+        || match &c.auth {
+            Some(Auth { key: Key::Secret(k), .. }) => k == customers::NAME,
+            // Токен клиента: пару проверил `parse_channel`.
+            Some(Auth { key: Key::Token(_), .. }) => true,
+            None => false,
+        };
     match customers {
         Some(_) if rules.is_empty() => return at("customers needs [allow.*] rules"),
         Some(_) if !uses => {
@@ -1635,6 +1665,7 @@ mod tests {
             found.unwrap().split("```").next().unwrap().to_string()
         };
         assert!(Policy::parse(&example("customers = 500")).is_ok());
+        assert!(Policy::parse(&example("grant = \"authorization_code\"")).is_ok());
         let p = Policy::parse(&example("grant = \"jwt\"")).unwrap();
         assert!(matches!(p.tokens[0].grant, Grant::Jwt { life_s: 900, .. }));
         let channel = "[app.a]\nlisten = 1\nchannels = [\"c\"]\n[channel.c]\nto = \"https://a.test\"\nhmac = \"bank\"\noverflow = \"refuse\"\nper_day = 1\n";

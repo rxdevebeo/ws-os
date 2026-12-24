@@ -175,6 +175,8 @@ impl Core {
         if let Some(a) = &c.auth {
             let key = match &a.key {
                 Key::Secret(name) => self.key(name, customer)?,
+                // Токен клиента уже выбран.
+                Key::Token(_) if let Some(key) = customer => key.to_string(),
                 Key::Token(i) => self.token(*i)?,
             };
             headers.push((a.header.clone(), a.value.replace("{}", &key)));

@@ -3,12 +3,14 @@
 //! Обратно ключ не отдаётся: взломанная программа украдёт лишь те, что придут
 //! при ней. Хост клиента записан вместе с ключом, и на другой ключ не уйдёт.
 
-use super::policy::{self, Channel, Kind, To};
+use super::policy::{self, Channel, Key, Kind, To, Token};
 use super::quota::Denied;
+use super::token::{Issued, Refusal};
 use super::{Core, rules, token};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Имя, под которым ключ клиента стоит в правилах.
 pub const NAME: &str = "customer";
@@ -22,13 +24,46 @@ pub struct Customer {
     /// Свой хост клиента, если канал ведёт на `*.ДОМЕН`.
     pub host: Option<String>,
     pub key: String,
+    pub kind: Kept,
 }
+
+/// Чем служит сохранённый ключ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// Уходит с запросом как есть.
+    Key,
+    /// Refresh token: доступ получают по нему.
+    Refresh,
+}
+
+/// Токен доступа клиента: только в памяти.
+#[derive(Clone)]
+struct Access {
+    text: String,
+    /// Из какого refresh token: новый вход действует сразу.
+    of: String,
+    since: Instant,
+    until: Instant,
+}
+
+/// Токен моложе не бросают по 401, как и у общих токенов.
+const YOUNG: Duration = Duration::from_secs(60);
+/// Очередей за токенами: клиенты одной ждут друг друга.
+const LANES: usize = 16;
 
 type List = BTreeMap<String, Customer>;
 
 /// Хранилища каналов: список и секрет, которым он зашифрован.
 #[derive(Default)]
-pub struct Customers(Mutex<BTreeMap<String, (String, List)>>);
+pub struct Customers {
+    lists: Mutex<BTreeMap<String, (String, List)>>,
+    access: Mutex<BTreeMap<(String, String), Access>>,
+    lanes: [Mutex<()>; LANES],
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Номер клиента выбирает приложение.
 fn is_id(id: &str) -> bool {
@@ -73,7 +108,7 @@ impl Core {
                 .and_then(|data| super::quota::save(&path, &data).map_err(|e| e.to_string()))
                 .map_err(|e| fail("the customer list cannot be saved", e))
         };
-        let mut all = self.customers.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = lock(&self.customers.lists);
         let list = match all.get(&c.name) {
             Some((of, list)) if *of == secret => list.clone(),
             // Секрет сменили на ходу: список переходит под новый.
@@ -119,8 +154,92 @@ impl Core {
         })
     }
 
-    /// `POST /КАНАЛ/keys`: новый ключ или замена. `true` — клиент новый.
-    pub fn add_customer(&self, c: &Channel, body: &[u8]) -> Result<bool, Denied> {
+    /// Правило, по которому клиенты канала входят сами.
+    fn sign_in(&self, c: &Channel) -> Option<&Token> {
+        match c.auth.as_ref()?.key {
+            Key::Token(i) => self.policy.tokens.get(i),
+            Key::Secret(_) => None,
+        }
+    }
+
+    /// Ключ для запроса: сохранённый либо токен доступа по refresh token.
+    pub fn customer_key(&self, c: &Channel, id: &str, own: &Customer) -> Result<String, Denied> {
+        let (Kept::Refresh, Some(rule)) = (own.kind, self.sign_in(c)) else {
+            return Ok(own.key.clone());
+        };
+        let name = (c.name.clone(), id.to_string());
+        let valid = |of: &str| {
+            lock(&self.customers.access)
+                .get(&name)
+                .filter(|a| a.of == of && Instant::now() < a.until)
+                .map(|a| a.text.clone())
+        };
+        if let Some(text) = valid(&own.key) {
+            return Ok(text);
+        }
+        let lane = id.bytes().fold(0usize, |n, b| n.wrapping_mul(31) + usize::from(b)) % LANES;
+        let _turn = lock(&self.customers.lanes[lane]);
+        // Пока ждали, токен обновил другой запрос, и refresh token мог смениться.
+        let own = self.customer(c, id)?;
+        if own.kind != Kept::Refresh {
+            return Ok(own.key);
+        }
+        if let Some(text) = valid(&own.key) {
+            return Ok(text);
+        }
+        let fields = [("grant_type", "refresh_token"), ("refresh_token", own.key.as_str())];
+        match self.issue(rule, &fields) {
+            Ok(got) => {
+                let mut kept = own.key.clone();
+                if let Some(new) = got.refresh.as_ref().filter(|new| **new != own.key) {
+                    kept = new.clone();
+                    self.customers(c, |list| {
+                        let mut list = list.clone();
+                        // Клиента могли удалить, пока шёл запрос.
+                        if let Some(own) = list.get_mut(id) {
+                            own.key = new.clone();
+                        }
+                        Ok(((), Some(list)))
+                    })?;
+                }
+                self.keep_access(name, &got, kept);
+                Ok(got.access)
+            }
+            Err(Refusal::Refused(e)) => {
+                say!("{}: customer {id}: {e}: must sign in again", c.name);
+                self.remove_customer(c, id)?;
+                Err(Denied::new(401, "the customer must sign in again"))
+            }
+            Err(Refusal::Failed(e)) => {
+                say!("{}: customer {id}: {e}", c.name);
+                Err(Denied::new(502, "no token from the provider").retry(5))
+            }
+        }
+    }
+
+    fn keep_access(&self, name: (String, String), got: &Issued, of: String) {
+        let now = Instant::now();
+        let access = Access {
+            text: got.access.clone(),
+            of,
+            since: now,
+            until: now + Duration::from_secs(got.life - (got.life / 8).min(60)),
+        };
+        lock(&self.customers.access).insert(name, access);
+    }
+
+    /// Поставщик ответил 401: следующий запрос клиента возьмёт новый токен.
+    pub fn customer_unauthorized(&self, c: &Channel, id: &str) {
+        let mut all = lock(&self.customers.access);
+        let name = (c.name.clone(), id.to_string());
+        if all.get(&name).is_some_and(|a| a.since.elapsed() >= YOUNG) {
+            all.remove(&name);
+        }
+    }
+
+    /// `POST /КАНАЛ/keys`: новый ключ или замена. `true` — клиент новый; второе —
+    /// `id_token`, если клиент вошёл через поставщика.
+    pub fn add_customer(&self, c: &Channel, body: &[u8]) -> Result<(bool, Option<String>), Denied> {
         let Kind::Refuse {
             to,
             customers: Some((max, _)),
@@ -133,14 +252,14 @@ impl Core {
             To::Any(domain) => Some(domain),
             _ => None,
         };
+        let rule = self.sign_in(c);
         let bad = || {
-            Denied::new(
-                400,
-                match domain {
-                    Some(d) => format!("a JSON object with \"id\", \"key\" and \"host\" in {d} is expected"),
-                    None => "a JSON object with \"id\" and \"key\" is expected".into(),
-                },
-            )
+            let key = match rule {
+                Some(_) => "\"code\" and \"redirect_uri\"",
+                None => "\"key\"",
+            };
+            let host = domain.map_or(String::new(), |d| format!(", \"host\" in {d}"));
+            Denied::new(400, format!("a JSON object with \"id\", {key}{host} is expected"))
         };
         let fields = rules::json(body).ok_or_else(bad)?;
         let mut left = fields.len();
@@ -149,9 +268,17 @@ impl Core {
             left -= usize::from(found.is_some());
             found
         };
-        let (id, key, host) = (take("id"), take("key"), take("host"));
+        let (id, host) = (take("id"), take("host"));
         let id = id.filter(|id| is_id(id)).ok_or_else(bad)?;
+        let key = take(if rule.is_some() { "code" } else { "key" });
         let key = key.filter(|k| is_key(k)).ok_or_else(bad)?;
+        let (redirect, verifier) = match rule {
+            Some(_) => (take("redirect_uri"), take("code_verifier")),
+            None => (None, None),
+        };
+        if rule.is_some() && redirect.is_none() {
+            return Err(bad());
+        }
         let is_host_right = match (&host, domain) {
             (None, None) => true,
             (Some(h), Some(d)) => policy::host_matches(d, h),
@@ -161,19 +288,55 @@ impl Core {
             return Err(bad());
         }
         let host = host.map(|h| h.to_ascii_lowercase());
-        self.customers(c, |list| {
+        let room = |list: &List| {
             let is_new = !list.contains_key(&id);
             if is_new && list.len() >= *max {
                 return Err(Denied::new(429, "too many customers: remove unused ones"));
             }
+            Ok(is_new)
+        };
+        let mut own = Customer { host, key, kind: Kept::Key };
+        let mut id_token = None;
+        let mut got = None;
+        if let Some(rule) = rule {
+            // Код годится один раз: место проверяется до обмена.
+            self.customers(c, |list| Ok((room(list)?, None)))?;
+            let mut fields = vec![
+                ("grant_type", "authorization_code"),
+                ("code", own.key.as_str()),
+                ("redirect_uri", redirect.as_deref().unwrap_or("")),
+            ];
+            fields.extend(verifier.as_deref().map(|v| ("code_verifier", v)));
+            let new = self.issue(rule, &fields).map_err(|e| match e {
+                Refusal::Refused(e) => Denied::new(400, format!("the provider refused the code: {e}")),
+                Refusal::Failed(e) => {
+                    say!("{}: sign-in: {e}", c.name);
+                    Denied::new(502, "no token from the provider")
+                }
+            })?;
+            id_token = new.id_token.clone();
+            (own.key, own.kind) = match &new.refresh {
+                Some(refresh) => (refresh.clone(), Kept::Refresh),
+                None => (new.access.clone(), Kept::Key),
+            };
+            got = Some(new);
+        }
+        let kept = own.key.clone();
+        let is_new = self.customers(c, |list| {
+            let is_new = room(list)?;
             let mut new = list.clone();
-            new.insert(id, Customer { host, key });
+            new.insert(id.clone(), own);
             Ok((is_new, Some(new)))
-        })
+        })?;
+        if let Some(got) = got.filter(|got| got.refresh.is_some()) {
+            self.keep_access((c.name.clone(), id), &got, kept);
+        }
+        Ok((is_new, id_token))
     }
 
     /// `false` — такого нет.
     pub fn remove_customer(&self, c: &Channel, id: &str) -> Result<bool, Denied> {
+        lock(&self.customers.access).remove(&(c.name.clone(), id.to_string()));
         self.customers(c, |list| {
             let mut new = list.clone();
             let is_there = new.remove(id).is_some();
@@ -203,7 +366,11 @@ fn text(list: &List) -> String {
     let mut out = format!("{FIRST}\n");
     for (id, c) in list {
         let host = c.host.as_deref().unwrap_or("-");
-        let _ = writeln!(out, "{id} {host} {}", c.key);
+        let kind = match c.kind {
+            Kept::Key => "key",
+            Kept::Refresh => "refresh",
+        };
+        let _ = writeln!(out, "{id} {host} {kind} {}", c.key);
     }
     out
 }
@@ -214,10 +381,16 @@ fn parse(text: &str) -> Option<List> {
     lines
         .map(|line| {
             let mut words = line.split(' ');
-            let (id, host, key) = (words.next()?, words.next()?, words.next()?);
+            let (id, host) = (words.next()?, words.next()?);
+            let kind = match words.next()? {
+                "key" => Kept::Key,
+                "refresh" => Kept::Refresh,
+                _ => return None,
+            };
+            let key = words.next()?;
             let host = (host != "-").then(|| host.to_string());
             let key = key.to_string();
-            (is_id(id) && words.next().is_none()).then(|| (id.to_string(), Customer { host, key }))
+            (is_id(id) && words.next().is_none()).then(|| (id.to_string(), Customer { host, key, kind }))
         })
         .collect()
 }
@@ -351,6 +524,76 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Код меняет шлюз; программа видит только `id_token`.
+    #[test]
+    fn customers_sign_in_through_the_gateway() {
+        let dir = scratch("customers-code");
+        let json = |status: u16, body: &str| {
+            format!("HTTP/1.1 {status} -\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        };
+        let tokens = upstream(vec![
+            json(400, "{\"error\":\"invalid_grant\"}"),
+            json(200, "{\"access_token\":\"acc-1\",\"refresh_token\":\"ref-1\",\"expires_in\":3600,\"id_token\":\"who.is.it\"}"),
+            // После перезапуска: новый доступ и новый refresh token.
+            json(200, "{\"access_token\":\"acc-2\",\"refresh_token\":\"ref-2\",\"expires_in\":3600}"),
+            json(500, ""),
+            json(400, "{\"error\":\"invalid_grant\"}"),
+            // Без refresh token: доступ постоянный.
+            json(200, "{\"access_token\":\"acc-3\"}"),
+        ]);
+        let api = upstream(vec![json(200, "1"), json(200, "2"), json(200, "3"), json(200, "4")]);
+        let policy = format!(
+            "[token.t]\ngrant = \"authorization_code\"\nurl = \"{}/token\"\nclient_id = \"app\"\nsecret = \"k\"\n{}",
+            tokens.url,
+            rules(&api.url, "token = \"t\"")
+        );
+        for (name, text) in [("k", "client secret"), ("s", "sealing secret")] {
+            std::fs::create_dir_all(dir.join("secrets")).unwrap();
+            std::fs::write(dir.join("secrets").join(name), text).unwrap();
+        }
+        let open = || Gate::new(test_core(&dir, &policy), &dir.display().to_string());
+        let gate = open();
+        let sign = |gate: &Gate, code: &str| {
+            let body = format!("{{\"id\":\"u1\",\"code\":\"{code}\",\"redirect_uri\":\"https://me.test/back\",\"code_verifier\":\"v1\"}}");
+            call(gate, "POST /c/keys", &body)
+        };
+        let out = sign(&gate, "bad");
+        assert!(out.starts_with("HTTP/1.1 400 ") && out.contains("invalid_grant"), "{out}");
+        assert!(call(&gate, "POST /c/keys", "{\"id\":\"u1\",\"key\":\"k\"}").contains("redirect_uri"));
+        let out = sign(&gate, "code-1");
+        assert!(out.ends_with("{\"saved\":true,\"id_token\":\"who.is.it\"}\n"), "{out}");
+        // Запрещённый путь токена не трогает, разрешённый берёт его из памяти.
+        assert!(call(&gate, "GET /c/u1/y", "").starts_with("HTTP/1.1 403 "));
+        assert!(call(&gate, "GET /c/u1/x", "").ends_with("\r\n1"));
+
+        let gate = open();
+        assert!(call(&gate, "GET /c/u1/x", "").ends_with("\r\n2"));
+        assert!(call(&gate, "GET /c/u1/x", "").ends_with("\r\n3"));
+        let gate = open();
+        let out = call(&gate, "GET /c/u1/x", "");
+        assert!(out.starts_with("HTTP/1.1 502 "), "{out}");
+        // Доступ отозван у поставщика.
+        let out = call(&gate, "GET /c/u1/x", "");
+        assert!(out.starts_with("HTTP/1.1 401 ") && out.contains("must sign in again"), "{out}");
+        assert!(call(&gate, "GET /c/u1/x", "").starts_with("HTTP/1.1 404 "));
+        assert!(sign(&gate, "code-2").starts_with("HTTP/1.1 201 "));
+        let gate = open();
+        assert!(call(&gate, "GET /c/u1/x", "").ends_with("\r\n4"));
+
+        let sent = tokens.bodies();
+        let app = "client_id=app&client_secret=client%20secret&";
+        let code = |c: &str| format!("{app}grant_type=authorization_code&code={c}&redirect_uri=https%3A%2F%2Fme.test%2Fback&code_verifier=v1");
+        let refresh = |r: &str| format!("{app}grant_type=refresh_token&refresh_token={r}");
+        assert_eq!(
+            sent,
+            [code("bad"), code("code-1"), refresh("ref-1"), refresh("ref-2"), refresh("ref-2"), code("code-2")]
+        );
+        for (request, access) in api.requests().iter().zip(["acc-1", "acc-2", "acc-2", "acc-3"]) {
+            assert!(request.contains(&format!("Authorization: Bearer {access}\r\n")), "{request}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn mistakes_in_the_rules_are_told() {
         let fails = |text: &str, want: &str| {
@@ -369,5 +612,10 @@ mod tests {
         fails(channel, "needs [allow.*] rules");
         let two = good.replace("[channel.c]", "[app.b]\nlisten = 7002\nchannels = [\"c\"]\n[channel.c]");
         fails(&two, "it belongs to one app");
+        let code = "[token.t]\ngrant = \"authorization_code\"\nurl = \"https://a.test/t\"\nclient_id = \"app\"\nsecret = \"k\"\n";
+        let signs = format!("{code}{}", rules("https://a.test", "token = \"t\""));
+        assert!(Policy::parse(&signs).is_ok());
+        fails(&signs.replace("customers = 2\nseal = \"s\"\n", ""), "go together");
+        fails(&signs.replace("authorization_code", "client_credentials"), "go together");
     }
 }

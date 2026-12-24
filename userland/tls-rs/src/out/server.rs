@@ -496,8 +496,12 @@ fn customer_keys(
     let id = rest.strip_prefix("/keys/");
     match (r.method, id) {
         (Method::Post, None) => {
-            let is_new = core.add_customer(c, &r.body)?;
-            Ok((if is_new { 201 } else { 200 }, "{\"saved\":true}\n".into()))
+            let (is_new, id_token) = core.add_customer(c, &r.body)?;
+            let id_token = id_token.map_or(String::new(), |t| format!(",\"id_token\":{}", json(&t)));
+            Ok((
+                if is_new { 201 } else { 200 },
+                format!("{{\"saved\":true{id_token}}}\n"),
+            ))
         }
         (Method::Get, Some(id)) => {
             let host = core.customer(c, id)?.host;
@@ -562,13 +566,12 @@ fn forward(
         Some(_) => {
             let (id, path) = split(rest);
             let path = if path.is_empty() { "/" } else { path };
-            (Some(core.customer(c, id)?), path)
+            (Some((id, core.customer(c, id)?)), path)
         }
         None => (None, rest),
     };
-    let key = customer.as_ref().map(|c| c.key.as_str());
     let (host, rest) = match to {
-        To::Any(_) if let Some(own) = &customer => (own.host.as_deref(), rest),
+        To::Any(_) if let Some((_, own)) = &customer => (own.host.as_deref(), rest),
         To::Any(domain) => {
             let (host, path) = split(rest);
             if !policy::host_matches(domain, host) {
@@ -631,11 +634,21 @@ fn forward(
         }
         _ => None,
     };
+    let unauthorized = || match &customer {
+        Some((id, _)) => core.customer_unauthorized(c, id),
+        None => core.unauthorized(c),
+    };
     let no_key = |e| {
         say!("ERROR: {}: {e}", c.name);
         Denied::new(503, "the key of this channel is not set or gives no token")
     };
-    // Ключ — до квоты: пока его нет, она не тратится, запрос не уйдёт.
+    // Ключ — до квоты: пока его нет, она не тратится, запрос не уйдёт. Токен
+    // клиента обновляется только ради запроса, который разрешён правилами.
+    let key = match &customer {
+        Some((id, own)) => Some(core.customer_key(c, id, own)?),
+        None => None,
+    };
+    let key = key.as_deref();
     let own = core.headers(c, key).map_err(no_key)?;
     let http = core.identity(c).map_err(no_key)?;
     let http = http.as_deref().unwrap_or(&core.http);
@@ -747,7 +760,7 @@ fn forward(
             .map_err(no_answer)?;
         say!("{}: {shown}: {}", c.name, reply.head.status);
         if reply.head.status == 401 {
-            core.unauthorized(c);
+            unauthorized();
         }
         if reply.head.status != 101 {
             return relay(core, c, reply, &hidden, false, stream, |_| ()).map(|_| ());
@@ -793,7 +806,7 @@ fn forward(
             .map_err(no_answer)?;
         say!("{}: {shown}: {}", c.name, reply.head.status);
         if reply.head.status == 401 {
-            core.unauthorized(c);
+            unauthorized();
         }
         let mut told = reader(&reply.head);
         for _ in 0..MAX_HOPS {
@@ -820,7 +833,7 @@ fn forward(
         .map_err(no_answer)?;
     say!("{}: {shown}: {}", c.name, answer.status);
     if answer.status == 401 {
-        core.unauthorized(c);
+        unauthorized();
     }
     let mut told = reader(&answer);
     for _ in 0..MAX_HOPS {

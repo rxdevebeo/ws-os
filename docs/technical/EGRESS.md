@@ -175,7 +175,7 @@ request = "GET /files"
 
 | Key | What it sets |
 | --- | --- |
-| `grant` | `jwt`, [see below](#tokens-the-gateway-makes-jwt); `client_credentials`; `service_account` for a request signed with an RSA key (RFC 7523, RS256); `refresh_token` for access on behalf of a user |
+| `grant` | `authorization_code`, [for customers who sign in](#keys-of-your-customers); `jwt`, [see below](#tokens-the-gateway-makes-jwt); `client_credentials`; `service_account` for a request signed with an RSA key (RFC 7523, RS256); `refresh_token` for access on behalf of a user |
 | `url` | Where tokens are issued: `https://…`. The `token_uri` of a key file is not used: the rules decide where the key goes. The name must be in `outbound` of the gateway |
 | `secret` | The client secret; the JSON key file with `client_email`, `private_key` and `private_key_id`; or the refresh token |
 | `scope` | Permissions, separated by spaces. Ask for the narrowest ones |
@@ -705,6 +705,46 @@ request = "GET /admin/api/*/products.json"
 | `/CHANNEL/c17/PATH` | A request with the key of this customer, by the rules |
 | `GET /CHANNEL/keys/c17` | Whether there is a key, and its host; 404 if there is none |
 | `DELETE /CHANNEL/keys/c17` | Removes the key |
+
+Customers who sign in at the provider (OAuth 2.0) give no key: the provider
+sends them back to the application with a code. Then the channel names a token,
+and the gateway exchanges the code itself:
+
+```toml
+[app.shop]
+listen = 7001
+channels = ["calendar"]
+
+[token.google]
+grant = "authorization_code"
+url = "https://oauth2.googleapis.com/token"
+client_id = "1234.apps.googleusercontent.com"
+secret = "google_secret"             # the client secret
+
+[channel.calendar]
+to = "https://www.googleapis.com/calendar/v3"
+token = "google"
+overflow = "refuse"
+customers = 500
+seal = "customers_key"
+
+[allow.events]
+channel = "calendar"
+request = "GET /calendars/primary/events"
+```
+
+The application sends the customer to the page of the provider, checks `state`
+when they return, and calls `POST /calendar/keys` with
+`{"id":"c17","code":"…","redirect_uri":"…"}` and `"code_verifier"` if it used
+PKCE. The answer has `id_token` when the provider gave one: it says who signed
+in and opens nothing. 400 means that the provider refused the code.
+
+The refresh token is kept on the volume, the access token only in memory, and
+the gateway renews it on a request. When the provider no longer accepts the
+refresh token, the request gets 401, the entry is removed, and the customer has
+to sign in again. If the provider gives no refresh token, the access token is
+kept instead. Google gives one only with `access_type=offline` in the address of
+its page.
 
 - The gateway never gives a key back. A captured application can use the keys
   within the rules, remove or replace them and see the new ones that customers

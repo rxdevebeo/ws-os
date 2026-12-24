@@ -52,6 +52,7 @@ the release, so the application cannot change them.
 | Every request signed with HMAC or a private key (exchanges, banks, payment systems) | `hmac = "NAME"` and `[hmac.NAME]`, [see EGRESS.md](technical/EGRESS.md#signatures-hmac-and-private-keys) |
 | A token you sign with your own private key (App Store Connect) | `token = "NAME"` and `grant = "jwt"`, [see EGRESS.md](technical/EGRESS.md#tokens-the-gateway-makes-jwt) |
 | The key inside a JSON or form body | `values = ["token={NAME}"]` in `[allow.*]`; the application sends the text `{NAME}` |
+| Your customers sign in at the service (OAuth 2.0) | `grant = "authorization_code"` and `customers`, [see EGRESS.md](technical/EGRESS.md#keys-of-your-customers) |
 | Every customer of yours brings their own key | `customers = 500` and `{customer}`, [see EGRESS.md](technical/EGRESS.md#keys-of-your-customers) |
 | The whole address is a secret (an incoming webhook) | `to = "secret:NAME"`, without `[allow.*]` rules |
 
@@ -577,8 +578,6 @@ the log with its reason.
   file, send the link.
 - **Links to any address on the internet.** Redirects and links work for
   [the hosts you name](technical/EGRESS.md#files-on-other-hosts).
-- **An OAuth sign-in page.** The gateway works for one user whose refresh token
-  you give it; it does not sign in the users of your application.
 - **Incoming signatures made of the address and sorted fields** (Twilio) or
   with a public key. The gateway checks
   [an HMAC of the body](technical/EGRESS.md#incoming-signatures-verify).

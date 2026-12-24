@@ -394,6 +394,12 @@ impl Core {
     /// Строки для команды `out`.
     pub fn token_status(&self, out: &mut String) {
         for (i, slot) in self.tokens.0.iter().enumerate() {
+            // Токены клиентов считает `customers_status`.
+            if let Source::Token(t) = self.source(i)
+                && matches!(t.grant, Grant::Code { .. })
+            {
+                continue;
+            }
             let name = self.source(i).name();
             let now = Instant::now();
             let left = lock(&slot.held)
@@ -524,7 +530,9 @@ fn request(rule: &Token, secret: &str, refresh: &str, now: u64) -> Res<Request> 
                 form.push(("scope", scope.clone()));
             }
         }
-        Grant::Jwt { .. } => return Err("this token is made here".into()),
+        Grant::Jwt { .. } | Grant::Code { .. } => {
+            return Err("this token is not requested this way".into());
+        }
         Grant::Account { subject } => {
             let grant = "urn:ietf:params:oauth:grant-type:jwt-bearer";
             form.push(("grant_type", grant.into()));
@@ -540,6 +548,79 @@ fn request(rule: &Token, secret: &str, refresh: &str, now: u64) -> Res<Request> 
         .map(|(n, v)| format!("{}={}", encoded(n), encoded(v)))
         .collect();
     Ok((headers, form.join("&")))
+}
+
+/// Что выдал сервер токенов клиенту приложения.
+pub struct Issued {
+    pub access: String,
+    pub refresh: Option<String>,
+    /// Кто вошёл (OpenID Connect): это сведения, а не ключ.
+    pub id_token: Option<String>,
+    pub life: u64,
+}
+
+pub enum Refusal {
+    /// Сервер отказал: код или refresh token не годится.
+    Refused(String),
+    Failed(String),
+}
+
+impl Core {
+    /// Запрос токена для клиента приложения (`authorization_code`,
+    /// `refresh_token`): поля — свои у каждого, имя и ключ приложения — из правил.
+    pub fn issue(&self, rule: &Token, fields: &[(&str, &str)]) -> Result<Issued, Refusal> {
+        let Grant::Code { id, basic } = &rule.grant else {
+            return Err(Refusal::Failed("not a token of customers".into()));
+        };
+        let secret = self.secret(&rule.secret).map_err(Refusal::Failed)?;
+        let mut headers = vec![("Accept", "application/json".to_string())];
+        let mut form: Vec<(&str, String)> = Vec::new();
+        client(id, &secret, *basic, &mut headers, &mut form);
+        form.extend(fields.iter().map(|(n, v)| (*n, v.to_string())));
+        form.extend(rule.params.iter().map(|(n, v)| (n.as_str(), v.clone())));
+        let form: Vec<String> = form
+            .iter()
+            .map(|(n, v)| format!("{}={}", encoded(n), encoded(v)))
+            .collect();
+        let form = form.join("&");
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let body = Some(("application/x-www-form-urlencoded", form.as_bytes()));
+        let r = self
+            .http
+            .request_within("POST", &rule.url, &headers, body, LIMITS)
+            .map_err(|e| Refusal::Failed(e.into()))?;
+        let answer = rules::json(&r.body).unwrap_or_default();
+        let field = |name: &str| {
+            answer
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+                .filter(|t| {
+                    (1..=16 << 10).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic())
+                })
+        };
+        // Ошибку GitHub отдаёт с кодом 200.
+        let error = field("error").filter(|e| e.len() <= 64 && !fields.iter().any(|(_, v)| e == v));
+        if (400..500).contains(&r.status) && r.status != 408 && r.status != 429
+            || r.status == 200 && error.is_some()
+        {
+            return Err(Refusal::Refused(error.unwrap_or(format!("HTTP {}", r.status))));
+        }
+        if r.status != 200 {
+            return Err(Refusal::Failed(format!("HTTP {}", r.status)));
+        }
+        Ok(Issued {
+            access: field("access_token")
+                .ok_or_else(|| Refusal::Failed("no access_token in the answer".into()))?,
+            refresh: field("refresh_token"),
+            id_token: field("id_token"),
+            // Без срока и без refresh token доступ постоянный.
+            life: match field("expires_in").and_then(|v| v.parse::<u64>().ok()) {
+                Some(n) => n.clamp(10, 366 * 86400),
+                None => 366 * 86400,
+            },
+        })
+    }
 }
 
 /// Время выдачи в JWT — раньше на столько: часы получателя могут отставать.
