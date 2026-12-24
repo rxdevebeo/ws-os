@@ -1519,14 +1519,20 @@ impl Store {
         }
     }
 
-    fn add_name(&mut self, dir: u32, name: &str, id: u32) -> Result<(), Error> {
-        let n = self.names.pages.len() as u32;
-        let start = self.name_page.min(n);
-        // Место ищется по числам, а не по самим страницам: полных бывают
-        // тысячи, и каждое имя, которому не хватило текущей, читало бы их все.
+    /// Досчитывает занятое на страницах имён. Место ищется по этим числам, а
+    /// не по самим страницам: полных бывают тысячи, и каждое имя, которому не
+    /// хватило текущей, читало бы их все.
+    fn count_fill(&mut self) -> Result<(), Error> {
         for page in &self.names.pages[self.name_fill.len()..] {
             push(&mut self.name_fill, rows::fill(page) as u16)?;
         }
+        Ok(())
+    }
+
+    fn add_name(&mut self, dir: u32, name: &str, id: u32) -> Result<(), Error> {
+        let n = self.names.pages.len() as u32;
+        let start = self.name_page.min(n);
+        self.count_fill()?;
         let size = rows::size(name);
         let found = (start..n)
             .chain(0..start)
@@ -1719,7 +1725,9 @@ impl Store {
                 return Err(Error::Kind);
             }
             self.check_remove(t)?;
-            // Место под новую запись освобождает прежняя: дальше не отказать.
+            // Куча под числа — до первого изменения, а место под новую запись
+            // освобождает прежняя: дальше не отказать.
+            self.count_fill()?;
             self.unref(t)?;
             self.cut_name(to, new);
         }

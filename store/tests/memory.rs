@@ -17,6 +17,9 @@ const NEVER: u64 = u64::MAX;
 thread_local! {
     /// Сколько больших выделений ещё пройдёт, прежде чем одно откажет.
     static PASS: Cell<u64> = const { Cell::new(NEVER) };
+    /// Отказывать спискам чисел `u16` (занятое на страницах имён), какими бы
+    /// короткими они ни были.
+    static COUNTS: Cell<bool> = const { Cell::new(false) };
 }
 
 fn refused(size: usize) -> bool {
@@ -33,7 +36,7 @@ fn refused(size: usize) -> bool {
 // SAFETY: отказ — нулевой указатель, остальное делает системная куча.
 unsafe impl GlobalAlloc for Faulty {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if refused(l.size()) {
+        if refused(l.size()) || l.align() == 2 && COUNTS.with(Cell::get) {
             return std::ptr::null_mut();
         }
         unsafe { System.alloc(l) }
@@ -174,5 +177,33 @@ fn every_large_allocation_may_fail() {
         until_done(|| s.commit(&mut d, true));
     }
     s.unpin();
+    s.verify(&mut d).unwrap();
+}
+
+/// Отказ в куче посреди замены файла переименованием не оставляет цель без
+/// файла (аудит 24 декабря 2026, ST-5).
+#[test]
+fn a_refused_rename_keeps_the_target() {
+    let mut d = Sparse::default();
+    let mut s = Store::format(&mut d, Box::new(Sum)).unwrap();
+    for i in 0..500 {
+        s.create(ROOT, &format!("{i}-{}", "n".repeat(60)), Kind::File, 0)
+            .unwrap();
+    }
+    let new = s.create(ROOT, "new", Kind::File, 0).unwrap();
+    let old = s.create(ROOT, "old", Kind::File, 0).unwrap();
+    s.commit(&mut d, true).unwrap();
+    // После монтирования занятое на страницах имён ещё не посчитано.
+    let mut s = Store::mount(&mut d, sum).unwrap().unwrap();
+    COUNTS.with(|c| c.set(true));
+    let refused = s.rename(ROOT, "new", ROOT, "old");
+    COUNTS.with(|c| c.set(false));
+    assert_eq!(refused, Err(Error::NoMemory));
+    assert_eq!(s.lookup(ROOT, "new"), Ok(new));
+    assert_eq!(s.lookup(ROOT, "old"), Ok(old));
+    s.rename(ROOT, "new", ROOT, "old").unwrap();
+    assert_eq!(s.lookup(ROOT, "old"), Ok(new));
+    assert_eq!(s.lookup(ROOT, "new"), Err(Error::NotFound));
+    s.commit(&mut d, true).unwrap();
     s.verify(&mut d).unwrap();
 }
