@@ -26,6 +26,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
+use wsos_clock::stall::Patience;
 use x86_64::instructions::interrupts;
 
 /// Сколько ждать лок, прежде чем считать это взаимной блокировкой, мс. Порог
@@ -37,6 +38,9 @@ pub const DEADLOCK_MS: u64 = 2_000;
 /// держателя через NMI и ожидание до этого срока, мс; свой же лок на своём
 /// ядре — паника сразу.
 pub const DEADLOCK_REMOTE_MS: u64 = 10_000;
+/// Скачок TSC между соседними проверками лока: столько это ядро не
+/// исполнялось само, и держатель тоже мог стоять. В срок идёт только это, мс.
+const PAUSE_MS: u64 = 500;
 /// До калибровки TSC — порог в итерациях.
 const SPIN_LIMIT: u64 = 100_000_000;
 
@@ -455,6 +459,10 @@ impl<T> IrqMutex<T> {
     fn wait(&self, class: usize) {
         // Отсчёт — с первой неудачи: без ожидания `rdtsc` не нужен.
         let t0 = crate::time::rdtsc();
+        // Машину могли остановить (снимок, миграция) посреди ожидания: это не
+        // взаимная блокировка, скачок счётчика в срок не идёт.
+        let mut patience =
+            Patience::new(t0, crate::time::tsc_hz().saturating_mul(PAUSE_MS) / 1000);
         CLASSES[class].contended.fetch_add(1, Ordering::Relaxed);
         crate::metrics::LOCK_CONTENDED.add(1);
         let mut limit = crate::time::tsc_hz().saturating_mul(DEADLOCK_MS) / 1000;
@@ -467,7 +475,7 @@ impl<T> IrqMutex<T> {
             .is_err()
         {
             spins += 1;
-            let waited = crate::time::rdtsc().wrapping_sub(t0);
+            let waited = patience.waited(crate::time::rdtsc());
             if (limit != 0 && waited > limit) || (limit == 0 && spins == SPIN_LIMIT) {
                 let holder = self.holder.load(Ordering::Relaxed);
                 if !extended && limit != 0 && holder != crate::smp::cpu_now() {

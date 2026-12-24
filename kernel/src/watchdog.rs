@@ -12,10 +12,14 @@
 //!
 //! Предел больше самого долгого законного ожидания на CPU 0 — синхронного
 //! запроса к диску со сроком 30 с (`blk.rs`). До запуска исполнителя
-//! (загрузка, монтирование тома) сторож не взведён. На одном ядре зависание
+//! (загрузка, монтирование тома) сторож не взведён. Остановка всей машины
+//! (пауза, снимок, миграция) — не зависание: в ней молчал и таймер
+//! (`wsos_clock::stall`). На одном ядре зависание
 //! с выключенными прерываниями сторож не видит.
 
+use crate::smp::MAX_CPUS;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use wsos_clock::stall::{self, Beat};
 
 /// Наибольшая длина круга исполнителя, мкс (в сборке проверки — 5 с).
 pub const LIMIT_US: u64 = if cfg!(any(
@@ -30,6 +34,10 @@ pub const LIMIT_US: u64 = if cfg!(any(
 /// Начало последнего круга исполнителя, мкс с загрузки; 0 — не взведён.
 static BEAT_US: AtomicU64 = AtomicU64::new(0);
 static FIRED: AtomicBool = AtomicBool::new(false);
+/// Отметка, которую после остановки машины поставил сторож, а не исполнитель.
+static FORGIVEN_US: AtomicU64 = AtomicU64::new(0);
+/// Прошлая проверка на каждом ядре, мкс с загрузки.
+static TICK_US: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Начало круга исполнителя; заодно перезаряжает аппаратный сторож
 /// (`itco.rs`).
@@ -51,16 +59,46 @@ pub fn check() {
     if beat == 0 {
         return;
     }
-    let stuck = crate::time::uptime_us().saturating_sub(beat);
-    if stuck < LIMIT_US || FIRED.swap(true, Ordering::AcqRel) {
+    let now = crate::time::uptime_us();
+    let cpu = crate::user::trap::cpu_index() as usize;
+    let tick = TICK_US
+        .get(cpu)
+        .map_or(0, |tick| tick.swap(now, Ordering::Relaxed));
+    let forgiven = beat == FORGIVEN_US.load(Ordering::Relaxed);
+    let verdict = stall::beat(now, beat, tick, forgiven, LIMIT_US);
+    match verdict {
+        Beat::Alive => return,
+        Beat::Resumed => {
+            // Исполнитель успел отметиться сам — прощать нечего.
+            FORGIVEN_US.store(now, Ordering::Relaxed);
+            if BEAT_US
+                .compare_exchange(beat, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                crate::metrics::WATCHDOG_RESUMED.inc();
+            }
+            return;
+        }
+        Beat::Stuck(_) | Beat::Backwards => {}
+    }
+    if FIRED.swap(true, Ordering::AcqRel) {
         return;
     }
     crate::metrics::WATCHDOG_FIRED.inc();
-    if crate::user::trap::cpu_index() == 0 {
+    if verdict == Beat::Backwards {
+        // Ни один срок ядра больше не наступит, пока счётчик не догонит.
+        log_raw!(
+            "watchdog",
+            "TSC went back by {} s (snapshot or migration): rebooting",
+            (beat - now) / 1_000_000
+        );
+        crate::reboot()
+    }
+    if cpu == 0 {
         log_raw!(
             "watchdog",
             "CPU 0 executor stuck for {} s: rebooting",
-            stuck / 1_000_000
+            now.saturating_sub(beat) / 1_000_000
         );
         crate::reboot()
     }

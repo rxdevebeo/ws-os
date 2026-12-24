@@ -223,6 +223,8 @@ pub static BOOT_UNHEALTHY: Counter = Counter::new();
 pub static BOOT_TRIAL_HELD: Counter = Counter::new();
 /// Сторож исполнителя сработал (`watchdog.rs`; виден только до сброса).
 pub static WATCHDOG_FIRED: Counter = Counter::new();
+/// Остановок всей машины, которые сторож не принял за зависание.
+pub static WATCHDOG_RESUMED: Counter = Counter::new();
 /// Сколько раз образ ядра сверен с эталоном целиком (`tripwire.rs`) и самая
 /// долгая проверка одного куска, мкс.
 pub static TRIPWIRE_ROUNDS: Counter = Counter::new();
@@ -785,6 +787,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("boot_unhealthy", &BOOT_UNHEALTHY),
     ("boot_trial_held", &BOOT_TRIAL_HELD),
     ("watchdog_fired", &WATCHDOG_FIRED),
+    ("watchdog_resumed", &WATCHDOG_RESUMED),
     ("tripwire_rounds", &TRIPWIRE_ROUNDS),
     ("tripwire_us_max", &TRIPWIRE_US_MAX),
     ("release_slot", &RELEASE_SLOT),
