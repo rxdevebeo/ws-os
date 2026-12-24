@@ -81,15 +81,19 @@ struct State {
 static STATE: IrqMutex<Option<State>> = IrqMutex::new("audit", None);
 
 pub(crate) fn hmac(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    k[..32].copy_from_slice(key);
+    // Ключ прежней эпохи не остаётся на стеке: по нему подделали бы её записи.
+    let mut pad = wsos_vault::Zeroizing::new([0x36u8; 64]);
+    for (p, k) in pad.iter_mut().zip(key) {
+        *p ^= k;
+    }
     let mut inner = Sha256::new();
-    inner.update(k.map(|b| b ^ 0x36));
+    inner.update(&pad[..]);
     for p in parts {
         inner.update(p);
     }
     let mut outer = Sha256::new();
-    outer.update(k.map(|b| b ^ 0x5c));
+    pad.iter_mut().for_each(|p| *p ^= 0x36 ^ 0x5c);
+    outer.update(&pad[..]);
     outer.update(inner.finalize());
     outer.finalize().into()
 }
@@ -132,15 +136,15 @@ pub fn key_id(key: &[u8; 32]) -> String {
 }
 
 /// Ключ шифрования файла ключа на томе: от ключа хранилища.
-fn file_key() -> Option<[u8; 32]> {
+fn file_key() -> Option<wsos_vault::Zeroizing<[u8; 32]>> {
     // Копии ключей на стеке и в куче затираются (проход 3, L2).
     let master = crate::vaultkey::master()?;
-    Some(hmac(&master, &[b"wsos-audit-key-file"]))
+    Some(wsos_vault::Zeroizing::new(hmac(&master, &[b"wsos-audit-key-file"])))
 }
 
 /// Ключ эпохи на томе.
 struct Saved {
-    key: [u8; 32],
+    key: wsos_vault::Zeroizing<[u8; 32]>,
     epoch: u64,
     salt: [u8; 32],
     id: String,
@@ -193,7 +197,7 @@ fn volume_key() -> Option<Saved> {
             .map(str::trim)
     };
     Some(Saved {
-        key: unhex(field("key")?.as_bytes())?,
+        key: wsos_vault::Zeroizing::new(unhex(field("key")?.as_bytes())?),
         epoch: field("epoch")?.parse().ok()?,
         salt: unhex(field("salt")?.as_bytes())?,
         id: String::from(field("id")?),
@@ -208,7 +212,6 @@ async fn save_key() -> Result<(), &'static str> {
     let mut nonce = [0u8; 12];
     let fk = file_key()
         .filter(|_| crate::rng::fill(&mut nonce).is_ok())
-        .map(wsos_vault::Zeroizing::new)
         .ok_or("not saved: no vault/key in secrets to encrypt it on the volume: after reboot the key of secrets is in effect again")?;
     let render = || {
         let mut file = String::with_capacity(512);
@@ -236,14 +239,18 @@ pub fn enable() {
     let (key, epoch, salt, id, from) = match volume_key() {
         // Эпоха — следующая: записанной уже подписывала прошлая загрузка.
         Some(s) => (
-            evolve(&s.key),
+            wsos_vault::Zeroizing::new(evolve(&s.key)),
             s.epoch + 1,
             s.salt,
             s.id,
             "the volume (audit rekey)",
         ),
         None => match crate::secrets::get("audit/key").and_then(unhex) {
-            Some(k) => (k, 0, hmac(&k, &[b"wsos-audit-salt"]), key_id(&k), "secrets"),
+            Some(k) => {
+                let k = wsos_vault::Zeroizing::new(k);
+                let (salt, id) = (hmac(&k, &[b"wsos-audit-salt"]), key_id(&k));
+                (k, 0, salt, id, "secrets")
+            }
             None => {
                 log!(
                     "audit",
@@ -255,7 +262,7 @@ pub fn enable() {
     };
     log!("audit", "key {id} from {from}");
     begin(State {
-        key,
+        key: *key,
         id,
         on_volume: from != "secrets",
         salt,
@@ -281,7 +288,9 @@ fn begin(mut initial: State) {
     {
         let mut guard = STATE.lock();
         record_locked(&mut initial, "boot", &boot);
-        *guard = Some(initial);
+        // Перемещение оставило бы ключ на стеке, где его никто не затрёт.
+        let key = wsos_vault::Zeroizing::new(core::mem::take(&mut initial.key));
+        guard.insert(initial).key = *key;
     }
     crate::executor::spawn(heartbeat());
 }
@@ -481,9 +490,8 @@ fn record_locked(s: &mut State, kind: &str, text: &str) {
     if s.epoch_entries >= EPOCH_ENTRIES
         || now.saturating_sub(s.epoch_start_us) >= EPOCH_S * 1_000_000
     {
-        let next = evolve(&s.key);
-        wsos_vault::Zeroize::zeroize(&mut s.key);
-        s.key = next;
+        let next = wsos_vault::Zeroizing::new(evolve(&s.key));
+        s.key = *next;
         s.epoch += 1;
         s.epoch_entries = 0;
         s.epoch_start_us = now;
