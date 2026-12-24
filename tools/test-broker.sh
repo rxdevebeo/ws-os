@@ -23,7 +23,9 @@ mkdir -p out
 work=$(mktemp -d out/test-broker.XXXXXX)
 keys=$(mktemp -d)
 export HOST_PORT=${HOST_PORT:-18480} FIRMWARE=${FIRMWARE:-bios}
-MOCK_PORT=18491 # как в manifests/out-pay.toml
+MOCK_PORT=$((HOST_PORT + 50))
+free_port "$MOCK_PORT"
+manifest_ports manifests/out-pay.toml 18491 "$MOCK_PORT" >"$work/out-pay.toml"
 mock=$work/mock
 vm=
 mock_pid=
@@ -208,7 +210,7 @@ values = ["op=1|5"]
 per_minute = 100
 EOF
 WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" WSOS_RESTART=1 \
-    MANIFEST=manifests/out-pay.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
+    MANIFEST=$work/out-pay.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
     { tail -30 "$work/build.log" >&2; exit 1; }
 truncate -s 256M "$work/data.img"
 

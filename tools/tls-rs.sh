@@ -8,7 +8,7 @@
 #   (bun-rootfs.sh → /bin).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-target=${WSOS_TLS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target-tls}
+target=${WSOS_TLS_TARGET_DIR:-${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/tls}
 offline=--offline
 [[ ${TLS_RS_ONLINE:-0} == 1 ]] && offline=
 RUSTFLAGS="-C target-feature=+crt-static" cargo build -q $offline --release \

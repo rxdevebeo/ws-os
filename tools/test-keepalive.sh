@@ -12,8 +12,8 @@ cd "$(dirname "$0")/.."
 export WSOS_TEST_ROUTES=1
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip keepalive: нет $BUN"; exit 0; }
-LAB_PORT=${LAB_PORT:-19120}
-QEMU_PORT=${QEMU_PORT:-19121}
+LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19060} + 60))}
+QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}
 export NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 log=out/test-keepalive.log

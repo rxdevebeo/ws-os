@@ -7,8 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip scanners: нет $BUN"; exit 0; }
-LAB_PORT=${LAB_PORT:-19140}
-QEMU_PORT=${QEMU_PORT:-19141}
+LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19080} + 60))}
+QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}
 export NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 log=out/test-scanners.log

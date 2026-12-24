@@ -15,7 +15,7 @@ STRACE=${STRACE:-strace}
 command -v "$STRACE" >/dev/null || { echo "нет strace (STRACE=путь)" >&2; exit 3; }
 OUT=${OUT:-out/native-trace}
 PROFILE=${PROFILE:-NATIVE}
-target=${CARGO_TARGET_DIR:-$cache/target-native}
+target=${WSOS_TARGET_DIR:-$cache/target}/native
 (cd userland/native && CARGO_TARGET_DIR=$target CC_x86_64_unknown_linux_musl=$dl/bin/musl-gcc \
     cargo build --quiet --locked --release --target x86_64-unknown-linux-musl)
 demo=$target/x86_64-unknown-linux-musl/release/wsos-native-demo

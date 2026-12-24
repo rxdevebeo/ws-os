@@ -29,15 +29,18 @@ audit_key=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 echo "$audit_key" >"$secrets/audit/key"
 truncate -s 160M "$data"
 
-# «Сервер БД» на хосте (для гостя — 10.0.2.2:18130).
-db_port=18130
+source tools/qemu-server.sh
+# «Сервер БД» на хосте (для гостя — 10.0.2.2).
+db_port=$((HOST_PORT + 50))
+free_port "$db_port"
+manifest=$(mktemp)
+manifest_ports manifests/rules.toml 18130 "$db_port" >"$manifest"
 python3 -I -m http.server "$db_port" --bind 127.0.0.1 >/dev/null 2>&1 &
 db=$!
 
-source tools/qemu-server.sh
-export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=manifests/rules.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data
+export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=$manifest MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data
 cleanup() {
-    rm -rf "$keys" "$secrets"
+    rm -rf "$keys" "$secrets" "$manifest"
     kill "$db" ${qemu:-} 2>/dev/null || true
     wait ${qemu:-} 2>/dev/null || true
 }
@@ -69,7 +72,7 @@ out=$(console outbound app del 10.0.2.2:$db_port) || fail "outbound del: $out"
 grep -q "saved on the data volume" <<<"$out" || fail "изменение не сохранено на томе: $out"
 out=$(fetch_db) || fail "/fetch"
 [[ $out == "error EACCES"* ]] || fail "правило убрано, а программа соединяется: $out"
-out=$(console outbound app add 10.0.2.2:18131) && fail "консоль открыла программе новый адрес: $out"
+out=$(console outbound app add "10.0.2.2:$((db_port + 1))") && fail "консоль открыла программе новый адрес: $out"
 grep -q "a new rule comes with a release" <<<"$out" || fail "нет отказа нового правила: $out"
 out=$(console outbound app add 10.0.2.2:$db_port) || fail "outbound add (возврат правила манифеста): $out"
 out=$(fetch_db) || fail "/fetch"
@@ -137,7 +140,7 @@ console outbound app del 10.0.2.2:$db_port >/dev/null || fail "outbound del пе
 kill $qemu
 wait $qemu 2>/dev/null || true
 reset_manifest=out/test-rules-reset.toml
-{ echo 'rules_reset = "after-incident-1"'; cat manifests/rules.toml; } >"$reset_manifest"
+{ echo 'rules_reset = "after-incident-1"'; cat "$manifest"; } >"$reset_manifest"
 export MANIFEST=$reset_manifest
 boot
 wait_log "rules: 0 changes over the manifest from the volume, 1 skipped" 5 || fail "изменения не сброшены: $(grep -a 'rules' "$log" | head -3)"

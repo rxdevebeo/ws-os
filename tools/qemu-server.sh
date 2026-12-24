@@ -4,7 +4,7 @@
 # system_reset, quit, stop/cont, set_link.
 #   QEMU_WRAP  команда, которая запускает QEMU (tools/vcpu-stop.py run СОКЕТ)
 #   HOST_PORT  порт на хосте (по умолчанию 18080, чтобы не мешать ручному запуску);
-#              QMP — HOST_PORT+4
+#              QMP — HOST_PORT+4, заглушки тестов — с HOST_PORT+50
 
 export HOST_PORT=${HOST_PORT:-18080}
 # Тесты ждут завершения программы: перезапуск после падения выключен,
@@ -32,6 +32,7 @@ start_server() {
     # cpu_reset: при сбросе (тройная ошибка, -no-reboot) QEMU пишет регистры
     # процессора — так видно, где ядро упало, если оно не успело ничего сказать.
     rm -f "$log.reset"
+    [[ -n ${NETDEV:-} ]] || (source tools/env.sh && free_port "$HOST_PORT" $((HOST_PORT + 1))) || fail "порты заняты"
     QMP_PORT=$((HOST_PORT + 4)) IMG=$img ${QEMU_WRAP:-} tools/qemu.sh -d cpu_reset -D "$log.reset" </dev/null >"$log" 2>&1 &
     qemu=$!
     # stop_tpm (tools/swtpm.sh) — иначе swtpm упавшего теста работал бы дальше.

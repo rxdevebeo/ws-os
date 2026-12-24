@@ -79,7 +79,7 @@ get "/fixtures/searchable?_search=dog" "dog"
 get /-/versions.json '"sqlite"'
 get /-/static/app.css "body"
 size=$(curl -sS -o /dev/null --max-time 120 -w '%{size_download}' "$app/fixtures.db")
-[[ $size == $(stat -c %s "$cache/realapp/app-datasette/fixtures.db") ]] || fail "выгрузка базы: $size байт"
+[[ $size == $(stat -c %s "${WSOS_TARGET_DIR:-$cache/target}/realapp/app-datasette/fixtures.db") ]] || fail "выгрузка базы: $size байт"
 ms=$((($(date +%s%N) - start) / 1000000))
 log_has "datasette\[[0-9]*\]: listening: sealed" || fail "Datasette не запечатан"
 no_denials

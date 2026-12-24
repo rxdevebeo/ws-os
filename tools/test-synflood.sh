@@ -5,8 +5,8 @@
 # номером соединения не открывает.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-LAB_PORT=${LAB_PORT:-19130}
-QEMU_PORT=${QEMU_PORT:-19131}
+LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19070} + 60))}
+QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}
 export NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
 log=out/test-synflood.log
 img=out/test-synflood.img

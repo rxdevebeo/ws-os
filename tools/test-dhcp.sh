@@ -7,8 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Отвечает встроенный сервер на 8080: в рабочей сборке его нет.
 export WSOS_BUILTIN_HTTP=1
-LAB_PORT=${LAB_PORT:-19140}
-QEMU_PORT=${QEMU_PORT:-19141}
+LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19080} + 60))}
+QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}
 export NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
 log=out/test-dhcp.log
 img=out/test-dhcp.img

@@ -20,17 +20,21 @@ python3 -c "import cryptography" 2>/dev/null || { echo "skip acme: нет python
 tls_bin=$(tools/tls-rs.sh) || { echo "skip acme: терминатор на Rust не собрался"; exit 0; }
 rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-tls tools/bun-rootfs.sh)
 export HOST_PORT=${HOST_PORT:-18380}
+source tools/env.sh
 source tools/qemu-server.sh
 [[ -x $rootfs/bin/wsos-acme ]] || fail "нет /bin/wsos-acme в rootfs"
 ok() { echo "ok   $*"; }
 
-MOCK_PORT=18290 # как acme_directory в manifests/acme.toml
+MOCK_PORT=$((HOST_PORT + 50))
+free_port "$MOCK_PORT"
 http_port=$((HOST_PORT + 2))
 tls_port=$((HOST_PORT + 3))
 secrets=out/test-acme-secrets
 keys=out/test-acme-ssh
 mock=out/test-acme-mock
 data=out/test-acme-data.img
+manifest=out/test-acme.toml
+manifest_ports manifests/acme.toml 18290 "$MOCK_PORT" >"$manifest"
 rm -rf "$secrets" "$keys" "$mock" "$data"
 mkdir -p "$secrets/program/acme" "$keys"
 truncate -s 256M "$data"
@@ -74,7 +78,7 @@ served() {
     openssl x509 -noout -fingerprint -sha256 <<<"$peer" | cut -d= -f2
 }
 
-export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=manifests/acme.toml MEMORY=2G CPU=max TIMEOUT=300 \
+export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=$manifest MEMORY=2G CPU=max TIMEOUT=300 \
     APP_PORT=80 TLS_PORT=443 DATA_DISK=$data
 start_server acme
 trap cleanup EXIT

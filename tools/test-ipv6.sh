@@ -18,8 +18,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
 source tools/qemu-server.sh
-LAB_PORT=${LAB_PORT:-19110}
-QEMU_PORT=${QEMU_PORT:-19111}
+LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19050} + 60))}
+QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}
 lab_net="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
 parts=" ${*:-net dhcp6 user app} "
 peer=
