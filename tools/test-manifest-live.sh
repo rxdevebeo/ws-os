@@ -14,13 +14,15 @@
 #     запуску не мешает;
 #   - база (listen, replace = "stop-first"): не изменилась — подмена её не
 #     трогает; изменилась — прежняя останавливается до новой, запросы ждут;
+#     терминатор TLS из прежнего выпуска остаётся, и его конца не ждут;
 #   - то, что читается только при загрузке, — отказ с причинами;
 #   - после подтверждения и перезагрузки — тот же новый манифест.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip manifest-live: нет $BUN"; exit 0; }
-rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+tls_bin=$(tools/tls-rs.sh) || { echo "skip manifest-live: терминатор на Rust не собрался"; exit 0; }
+rootfs=$(BUN=$BUN TLS_BIN=$tls_bin tools/bun-rootfs.sh)
 # Лимиты на адрес — и для шлюза NAT, с чьего адреса приходит curl.
 export WSOS_TRUST_GATEWAY=0
 export HOST_PORT=${HOST_PORT:-18380}
@@ -31,7 +33,9 @@ work=out/test-manifest-live
 keys=$work/ssh
 secrets=$work/secrets
 rm -rf "$work"
-mkdir -p "$keys" "$secrets/release" "$secrets/audit" "$secrets/program/web" "$work/app"
+mkdir -p "$keys" "$secrets/release" "$secrets/audit" "$secrets/tls" "$secrets/program/web" "$work/app"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=a.test \
+    -addext subjectAltName=DNS:a.test -keyout "$secrets/tls/key.pem" -out "$secrets/tls/cert.pem" 2>/dev/null
 ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
 ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
 cp "$keys/client.pub" "$keys/authorized_keys"
@@ -93,6 +97,11 @@ audit = true
 gateway_rate_per_ip = 1000000
 gateway_burst_per_ip = 2000000
 gateway_conns_per_ip = 64
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
 '
 # «База»: отвечает номером запуска.
 kv='
@@ -165,7 +174,7 @@ proxy_pass = "api"
 ssl_certificate = "off"
 EOF
 sed 's/GREETING=two"/GREETING=three", "BROKEN=1"/' "$work/b.toml" >"$work/broken.toml"
-python3 -c 'import re,sys; print(re.sub(r"(command = \[\")[^\"]+", r"\1/bin/no-such-program", sys.stdin.read(), count=1))' <"$work/b.toml" >"$work/absent.toml"
+python3 -c 'import re,sys; print(re.sub(r"(command = \[\")/bin/bun", r"\1/bin/no-such-program", sys.stdin.read(), count=1))' <"$work/b.toml" >"$work/absent.toml"
 sed 's/^listen = \["7000"\]/&\nenv = ["KV=2"]/' "$work/b.toml" >"$work/kv.toml"
 sed 's/^volume = true$/volume = true\ncache_mib = 3\nlog_mib = 5/' "$work/b.toml" >"$work/boot.toml"
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$work/app")
@@ -314,6 +323,10 @@ echo "ok   откат под нагрузкой: прежние права, до
 
 out=$(under_load bash -c 'deploy kv --live')
 grep -q "is live after replacing kv in place (requests held" <<<"$out" || fail "deploy kv: $out"
+log_has "user: tls\[" || fail "терминатор TLS не запущен"
+stopped=$(sed -n 's/.*previous stopped in \([0-9]*\) ms.*/\1/p' <<<"$out")
+# Дольше 10 с — ждали процесса, который подмена и не останавливает.
+((stopped < 10000)) || fail "остановка прежнего выпуска: $stopped мс"
 only_200 "$out" || fail "замена базы: не все ответы 200: $(grep '^RESULT' <<<"$out")"
 new_manifest "после замены базы"
 kv2=$(get /kv) || fail "новая база не отвечает"
@@ -323,7 +336,7 @@ grep -q "back to the previous release without a reboot (requests held" <<<"$out"
 only_200 "$out" || fail "откат базы: не все ответы 200: $(grep '^RESULT' <<<"$out")"
 old_manifest "после отката базы"
 [[ $(get /kv) =~ ^[0-9]+$ && $(get /kv) != "$kv2" ]] || fail "откат базы: $(get /kv)"
-echo "ok   база: без изменений не тронута, изменённая заменена на месте под нагрузкой, откат тоже"
+echo "ok   база: без изменений не тронута, изменённая заменена на месте под нагрузкой (остановка $stopped мс), откат тоже"
 
 out=$(deploy broken --live --exclusive) && fail "выпуск с падающей программой подменён: $out"
 grep -q -- "--exclusive had no effect" <<<"$out" || fail "--exclusive без заданий before промолчал: $out"

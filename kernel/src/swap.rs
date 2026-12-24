@@ -616,10 +616,16 @@ fn hold(ports: &[u16], on: bool) {
     }
 }
 
-/// Ждёт, пока процессов поколения не останется (после `SIGKILL`).
+/// Ждёт, пока процессов поколения не останется (после `SIGKILL`). Терминатор
+/// TLS не в счёт: подмена его не останавливает ([`programs`]), и поколение, в
+/// котором он запущен, живёт до его перезапуска — ожидание длилось бы весь
+/// срок, а запросы всё это время стоят.
 async fn gone(generation: u32) {
     let until = crate::time::uptime_us() + 10_000_000;
-    while user::generation_alive(generation, &[]) && crate::time::uptime_us() < until {
+    let stays: Vec<String> = apps::of(generation)
+        .map(|m| m.programs.iter().filter(|p| p.tls).map(|p| p.process.name.clone()).collect())
+        .unwrap_or_default();
+    while user::generation_alive(generation, &stays) && crate::time::uptime_us() < until {
         crate::timer::sleep_ms(POLL_MS).await;
     }
 }
