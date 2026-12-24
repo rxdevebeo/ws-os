@@ -57,6 +57,7 @@ GROUPS = {
     "php3": "nextcloud matomo laravel symfony freescout kanboard freshrss firefly wallabag",
     "php2": "mediawiki moodle prestashop opencart modx statamic craft osticket limesurvey",
     "php6": "snipeit glpi",
+    "php7": "bitrix",
     "js6": "docmost infisical",
     "py4": "homeassistant",
     "obs": "prometheus victoriametrics loki tempo jaeger openbao pocketid beszel syncthing adguard",
@@ -260,6 +261,10 @@ class App:
     usual = ""      # отказы в логе, которые сервису не мешают: образец
 
     # Сборка: файлы — в b.out, в выпуске это /app/ИМЯ.
+    # Скорость мерить без кук: сеанс у сервиса под блокировкой, и запросы одного
+    # посетителя стоят в очереди друг за другом.
+    guest = False
+
     def build(self, b): ...
 
     # {суффикс: ключи манифеста}; "" — сама программа, она получает порт
@@ -426,7 +431,7 @@ def manifest(group, apps, public, old=False):
 
 def base_dir(group):
     """Общая база группы; у Go — только сертификаты и часовые пояса."""
-    kind = {"go": "bun", "obs": "bun", "php1": "php", "php2": "php", "php3": "php", "php4": "php", "php5": "php", "php6": "php", "js3": "node", "js4": "node", "js": "node", "js2": "node", "js5": "node", "js6": "node", "py": "python", "py2": "python", "py3": "python", "py4": "python", "ruby2": "ruby", "native": "python"}.get(group, group)
+    kind = {"go": "bun", "obs": "bun", "php1": "php", "php2": "php", "php3": "php", "php4": "php", "php5": "php", "php6": "php", "php7": "php", "js3": "node", "js4": "node", "js": "node", "js2": "node", "js5": "node", "js6": "node", "py": "python", "py2": "python", "py3": "python", "py4": "python", "ruby2": "ruby", "native": "python"}.get(group, group)
     return WORK / "base" / kind
 
 
@@ -787,6 +792,8 @@ def host(group, args):
     subprocess.run(["systemctl", "reload-or-restart", "nginx"], check=True)
     run = []
     for suffix, keys in sorted(app.programs(v).items(), key=lambda i: (not i[1].get("job"), i[0] == "")):
+        if keys.get("schedule"):  # на скорость страниц не влияет
+            continue
         # /tmp в памяти и общий у экземпляров, как у WS-OS: там сессии PHP.
         tmp = pathlib.Path("/dev/shm") / f"{name}-{v}{suffix}"
         shutil.rmtree(tmp, ignore_errors=True)
@@ -821,6 +828,8 @@ def bench(group, args):
         sys.exit("запись не найдена")
     q = s.http.last
     headers = {**dict(q.header_items()), "Host": f"{SUT}:{port}"}
+    if app.guest:
+        headers.pop("Cookie", None)
     a = s.http("GET", q.full_url, headers=dict(q.headers))
     flags = sum((["-H", f"{k}: {x}"] for k, x in headers.items()), [])
     for c in 1, 16, 64:
