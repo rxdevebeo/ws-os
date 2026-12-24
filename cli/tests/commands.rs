@@ -906,7 +906,7 @@ esac
     assert_eq!(ok(&["status", "--json", "fixture"]), "{\"schema\":1}\n");
     // Один кадр — по двум строкам потока: 1,0 с работы за секунду.
     let frame = ok(&["top", "fixture", "--once", "--interval", "1"]);
-    assert!(frame.contains("programs 100% of 200%"), "{frame}");
+    assert!(frame.contains("100.0%/200%]"), "{frame}");
     assert!(!frame.contains('\u{1b}'), "{frame:?}");
     for (interval, why) in [("7", "not for this key"), ("8", "Permission denied")] {
         let out = invoke(&["top", "fixture", "--interval", interval]);

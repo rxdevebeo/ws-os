@@ -18,7 +18,7 @@
 //! (таблица дескрипторов, сокет, канал, epoll, очередь исполнителя, куча),
 //! а пробуждение задачи CPU 0 будит его прерыванием (`smp::notify_bsp`).
 //!
-//! Ожидание `epoll`, `FUTEX_WAIT` и данных у блокирующего соединения ядра не
+//! Ожидание `epoll`, `poll`, `FUTEX_WAIT`, `nanosleep` и данных у блокирующего соединения ядра не
 //! занимает, если включены очереди потоков (`smp::queue`): вызов
 //! регистрирует пробуждение, оставляет [`Wait`] и отвечает
 //! [`Outcome::Wait`], а после пробуждения выполняется снова и продолжает с
@@ -44,6 +44,7 @@
 mod files;
 
 use super::files::{FileKind, OpenFile};
+use super::poll::EventFd;
 use super::signal::ThreadSig;
 use super::socket;
 use super::trap::UserContext;
@@ -68,12 +69,16 @@ const SYS_CLOSE: u64 = 3;
 const SYS_STAT: u64 = 4;
 const SYS_FSTAT: u64 = 5;
 const SYS_LSTAT: u64 = 6;
+const SYS_POLL: u64 = 7;
 const SYS_LSEEK: u64 = 8;
 const SYS_IOCTL: u64 = 16;
 const SYS_PREAD64: u64 = 17;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
+const SYS_SCHED_YIELD: u64 = 24;
 const SYS_MREMAP: u64 = 25;
+const SYS_NANOSLEEP: u64 = 35;
+const SYS_GETPID: u64 = 39;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
 const SYS_EPOLL_WAIT: u64 = 232;
@@ -87,9 +92,11 @@ const SYS_OPENAT: u64 = 257;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_READLINKAT: u64 = 267;
 const SYS_FACCESSAT: u64 = 269;
+const SYS_PPOLL: u64 = 271;
 const SYS_STATX: u64 = 332;
 const SYS_FACCESSAT2: u64 = 439;
 const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_CLOCK_NANOSLEEP: u64 = 230;
 
 const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
@@ -105,12 +112,15 @@ pub enum Outcome {
     Cpu0,
     /// Ждать нечего: пробуждение зарегистрировано, продолжение — в [`Wait`].
     Wait,
+    /// Выполнен (`sched_yield`): ядро — следующему потоку, если он есть.
+    Yield,
 }
 
 impl Outcome {
     pub fn done(self) -> Option<i64> {
         match self {
             Outcome::Done(ret) => Some(ret),
+            Outcome::Yield => Some(0),
             Outcome::Cpu0 | Outcome::Wait => None,
         }
     }
@@ -124,6 +134,8 @@ pub struct Wait {
     deadline: Option<u64>,
     timer: Option<crate::timer::Sleep>,
     futex: Option<super::futex::Parked>,
+    /// Массив `struct pollfd`, каким он был в начале `poll`.
+    polled: [u8; POLL_FDS * 8],
     /// Когда поток ушёл ждать впервые и в последний раз, мкс от старта.
     since: u64,
     parked_at: u64,
@@ -136,6 +148,7 @@ impl Wait {
             deadline,
             timer: None,
             futex: None,
+            polled: [0; POLL_FDS * 8],
             since: 0,
             parked_at: 0,
         }
@@ -391,8 +404,14 @@ pub fn eligible(nr: u64) -> bool {
             | SYS_EPOLL_WAIT
             | SYS_EPOLL_PWAIT
             | SYS_EPOLL_PWAIT2
+            | SYS_POLL
+            | SYS_PPOLL
             | SYS_FUTEX
+            | SYS_SCHED_YIELD
             | SYS_CLOCK_GETTIME
+            | SYS_NANOSLEEP
+            | SYS_CLOCK_NANOSLEEP
+            | SYS_GETPID
             | SYS_OPEN
             | SYS_CLOSE
             | SYS_STAT
@@ -441,7 +460,11 @@ pub unsafe fn syscall(
             metrics::USER_SYSCALLS.inc();
             metrics::AP_SYSCALLS.inc();
             proc.syscalls.count(nr);
-            Outcome::Done(ret)
+            if nr == SYS_SCHED_YIELD {
+                Outcome::Yield
+            } else {
+                Outcome::Done(ret)
+            }
         }
         (None, None) => Outcome::Cpu0,
         (None, Some(w)) if w.sleep => Outcome::Wait,
@@ -524,8 +547,17 @@ fn call(
         SYS_RECVFROM => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8, w),
         SYS_READ => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, 0, 0, w),
         SYS_CLOCK_GETTIME => clock_gettime(&mem, g.rdi, g.rsi),
+        SYS_NANOSLEEP => nanosleep(proc, sig, &mem, g.rdi, false, w),
+        // Сон по часам, которые переводят, и по часам процессора — на CPU 0.
+        SYS_CLOCK_NANOSLEEP
+            if matches!(g.rdi, CLOCK_MONOTONIC | CLOCK_BOOTTIME)
+                || g.rdi == CLOCK_REALTIME && g.rsi & TIMER_ABSTIME == 0 =>
+        {
+            nanosleep(proc, sig, &mem, g.rdx, g.rsi & TIMER_ABSTIME != 0, w)
+        }
+        SYS_GETPID => Some(i64::from(proc.pid)),
         SYS_SENDTO => send(proc, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8),
-        SYS_WRITE => send(proc, &mem, g.rdi, g.rsi, g.rdx, 0, 0),
+        SYS_WRITE => write(proc, &mem, g.rdi, g.rsi, g.rdx),
         SYS_WRITEV => writev(proc, &mem, g.rdi, g.rsi, g.rdx),
         SYS_MREMAP => mremap(proc, g.rdi, g.rsi, g.rdx, g.r10),
         SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
@@ -547,6 +579,19 @@ fn call(
             same_mask(&mem, sig, g.r8)?;
             epoll(proc, sig, &mem, g.rdi, g.rsi, g.rdx, timeout, g.r8, w)
         }
+        SYS_POLL => {
+            let timeout = ((g.rdx as i32) >= 0).then_some(u64::from(g.rdx as u32) * 1_000);
+            poll(proc, sig, &mem, g.rdi, g.rsi, timeout, w)
+        }
+        SYS_PPOLL => {
+            let timeout = match g.rdx {
+                0 => None,
+                ts => Some(read_timespec(&mem, ts)?),
+            };
+            same_mask(&mem, sig, g.r10)?;
+            poll(proc, sig, &mem, g.rdi, g.rsi, timeout, w)
+        }
+        SYS_SCHED_YIELD => Some(0),
         SYS_FUTEX => futex(
             proc,
             sig,
@@ -663,12 +708,38 @@ fn file(proc: &Process, fd: u64) -> Option<Arc<OpenFile>> {
     proc.files.lock().get(fd)
 }
 
-/// Чтение обычного файла; внешний `None` — под `fd` не он.
+/// Чтение обычного файла и eventfd; внешний `None` — под `fd` не они.
 fn read_plain(proc: &Process, mem: &Mem, fd: u64, buf: u64, len: u64) -> Option<Option<i64>> {
     let f = file(proc, fd)?;
-    let r = f.is_plain().then(|| files::read(mem, &f, buf, len, None));
+    let r = if let FileKind::EventFd(e) = &f.kind {
+        Some(read_event(mem, e, f.nonblocking(), buf, len))
+    } else {
+        f.is_plain().then(|| files::read(mem, &f, buf, len, None))
+    };
     release(f);
     r
+}
+
+/// Чтение eventfd. Пустой блокирующий ждёт на CPU 0.
+fn read_event(mem: &Mem, e: &EventFd, nonblocking: bool, buf: u64, len: u64) -> Option<i64> {
+    // Место — до чтения: взятое значение обратно не вернуть.
+    if len < 8 || !mem.writable(buf, 8) {
+        return None;
+    }
+    match e.take() {
+        Some(v) => mem.write(buf, &v.to_le_bytes()).then_some(8),
+        None => nonblocking.then_some(-EAGAIN),
+    }
+}
+
+/// Запись в eventfd. Переполнение и неверное значение — на CPU 0.
+fn write_event(mem: &Mem, e: &EventFd, buf: u64, len: u64) -> Option<i64> {
+    let mut b = [0u8; 8];
+    if len < 8 || !mem.read(buf, &mut b) {
+        return None;
+    }
+    let v = u64::from_le_bytes(b);
+    (v != u64::MAX && e.add(v)).then_some(8)
 }
 
 /// Соединение с входной точкой (`net::pipe`) или установленное TCP —
@@ -779,7 +850,18 @@ fn buffer(len: usize) -> Option<Vec<u8>> {
     data
 }
 
-/// sendto/write в соединение с входной точкой.
+/// write в соединение или eventfd.
+fn write(proc: &Process, mem: &Mem, fd: u64, buf: u64, len: u64) -> Option<i64> {
+    let f = file(proc, fd)?;
+    let r = match &f.kind {
+        FileKind::EventFd(e) => write_event(mem, e, buf, len),
+        _ => send_file(mem, &f, buf, len, 0),
+    };
+    release(f);
+    r
+}
+
+/// sendto в соединение.
 fn send(
     proc: &Process,
     mem: &Mem,
@@ -793,17 +875,19 @@ fn send(
         return None;
     }
     let f = file(proc, fd)?;
-    let r = (|| {
-        let (s, tcp) = stream_socket(&f)?;
-        // Не больше места в канале или буфере отправки: лишнее всё равно
-        // не запишется.
-        let r = s.send_with(s.write_size(len), |part, at| {
-            mem.read(buf.wrapping_add(at as u64), part)
-        });
-        sent(r, tcp, flags, &f)
-    })();
+    let r = send_file(mem, &f, buf, len, flags);
     release(f);
     r
+}
+
+fn send_file(mem: &Mem, f: &OpenFile, buf: u64, len: u64, flags: u64) -> Option<i64> {
+    let (s, tcp) = stream_socket(f)?;
+    // Не больше места в канале или буфере отправки: лишнее всё равно не
+    // запишется.
+    let r = s.send_with(s.write_size(len), |part, at| {
+        mem.read(buf.wrapping_add(at as u64), part)
+    });
+    sent(r, tcp, flags, f)
 }
 
 /// Итог записи: EAGAIN блокирующего сокета — ждать на CPU 0; страницы
@@ -1010,6 +1094,159 @@ fn epoll(
     }
     wait.done();
     r
+}
+
+/// poll с большим набором — на CPU 0. Клиент базы (libpq, mysqlnd) ждёт
+/// ответа на каждый запрос с одним.
+const POLL_FDS: usize = 4;
+const POLLNVAL: u16 = 0x20;
+
+/// Просмотр набора `poll`: без `waker` — revents и число готовых, с ним —
+/// подписка. Дескриптор ищется каждый раз, как на CPU 0. Второе — на обход
+/// вложенных epoll не хватило кучи.
+fn look(proc: &Process, set: &mut [u8], waker: Option<&Waker>) -> (i64, bool) {
+    let always = (super::poll::EPOLLERR | super::poll::EPOLLHUP) as u16;
+    let mut pass = super::poll::Pass::default();
+    let mut ready = 0;
+    for e in set.as_chunks_mut::<8>().0 {
+        let fd = i32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+        let events = u16::from_le_bytes([e[4], e[5]]);
+        let f = u64::try_from(fd).ok().and_then(|fd| file(proc, fd));
+        if let Some(waker) = waker {
+            if let Some(f) = f {
+                super::poll::register(&f, waker, &mut pass);
+                release(f);
+            }
+            continue;
+        }
+        let revents = match f {
+            Some(f) => {
+                let r = super::poll::readiness(&f, &mut pass) as u16 & (events | always);
+                release(f);
+                r
+            }
+            None if fd < 0 => 0,
+            None => POLLNVAL,
+        };
+        e[6..].copy_from_slice(&revents.to_le_bytes());
+        ready += i64::from(revents != 0);
+    }
+    (ready, pass.short())
+}
+
+/// poll: `struct pollfd { fd i32, events i16, revents i16 }`. Биты POLL*
+/// совпадают с младшими битами EPOLL*. Набор — копия, снятая в начале:
+/// программа может менять свой, пока поток ждёт.
+fn poll(
+    proc: &Process,
+    sig: &ThreadSig,
+    mem: &Mem,
+    fds: u64,
+    nfds: u64,
+    timeout: Option<u64>,
+    mut w: Option<&mut Waiting>,
+) -> Option<i64> {
+    let count = nfds as usize;
+    if nfds == 0 || nfds > POLL_FDS as u64 || !mem.writable(fds, count * 8) {
+        // Ждавший вызов продолжит CPU 0: страницу массива отобрали.
+        if let Some(w) = w
+            && let Some(wait) = w.state.take()
+        {
+            return w.hand_over(wait);
+        }
+        return None;
+    }
+    let mut wait = match w.as_mut().and_then(|w| w.state.take()) {
+        Some(wait) => wait,
+        None => {
+            let deadline = timeout.map(|us| crate::time::uptime_us().saturating_add(us));
+            let mut wait = Wait::new(None, deadline);
+            if !mem.read(fds, &mut wait.polled[..count * 8]) {
+                return None;
+            }
+            wait
+        }
+    };
+    let mut registered = false;
+    loop {
+        let set = &mut wait.polled[..count * 8];
+        let (ready, short) = look(proc, set, None);
+        if ready > 0 || (!short && (timeout == Some(0) || wait.expired())) {
+            // Только revents: fd и events программа могла поменять.
+            for (i, e) in wait.polled[..count * 8].as_chunks::<8>().0.iter().enumerate() {
+                mem.write(fds + i as u64 * 8 + 6, &e[6..]);
+            }
+            wait.done();
+            return Some(ready);
+        }
+        let w = w.as_mut()?;
+        if short || interrupted(proc, sig) {
+            return w.hand_over(wait);
+        }
+        if registered {
+            w.sleep(wait);
+            return None;
+        }
+        // Сначала подписка, потом проверка: изменение между ними разбудит.
+        if look(proc, &mut wait.polled[..count * 8], Some(&w.waker)).1 {
+            return w.hand_over(wait);
+        }
+        watch_signals(proc, sig, &w.waker);
+        wait.arm(&w.waker);
+        registered = true;
+    }
+}
+
+const CLOCK_REALTIME: u64 = 0;
+const CLOCK_MONOTONIC: u64 = 1;
+const CLOCK_BOOTTIME: u64 = 7;
+const TIMER_ABSTIME: u64 = 1;
+
+/// Сон не дольше этого поток ждёт на месте, мкс: снять его с ядра и вернуть
+/// дороже. Время идёт в счёт программы, как и любой вызов здесь.
+const NAP_US: u64 = 5;
+/// Более долгий сон кончается не раньше срока, но может на столько позже, мкс
+/// (`timerslack_ns` обычного потока Linux). Go под нагрузкой спит по 20 мкс
+/// без перерыва, и без допуска каждый такой сон будил бы CPU 0.
+const SLEEP_SLACK_US: u64 = 50;
+
+/// Сон до срока. Прерванный сигналом продолжает CPU 0 с тем же сроком: он же
+/// отвечает `EINTR` и пишет остаток.
+fn nanosleep(
+    proc: &Process,
+    sig: &ThreadSig,
+    mem: &Mem,
+    req: u64,
+    absolute: bool,
+    w: Option<&mut Waiting>,
+) -> Option<i64> {
+    let w = w?;
+    let mut wait = match w.state.take() {
+        Some(wait) => wait,
+        None => {
+            let now = crate::time::uptime_us();
+            let us = read_timespec(mem, req)?;
+            let until = if absolute { us } else { now.saturating_add(us) };
+            if until <= now.saturating_add(NAP_US) {
+                while crate::time::uptime_us() < until {
+                    core::hint::spin_loop();
+                }
+                return Some(0);
+            }
+            Wait::new(None, Some(until.saturating_add(SLEEP_SLACK_US)))
+        }
+    };
+    watch_signals(proc, sig, &w.waker);
+    wait.arm(&w.waker);
+    if wait.expired() {
+        wait.done();
+        return Some(0);
+    }
+    if interrupted(proc, sig) {
+        return w.hand_over(wait);
+    }
+    w.sleep(wait);
+    None
 }
 
 const FUTEX_WAIT: u32 = 0;

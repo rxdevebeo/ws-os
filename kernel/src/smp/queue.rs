@@ -440,6 +440,13 @@ fn slice(
                         ctx.gprs.rax = ret as u64;
                         state.fast += 1;
                     }
+                    Outcome::Yield => {
+                        ctx.gprs.rax = 0;
+                        state.fast += 1;
+                        if QUEUED.load(Ordering::Relaxed) != 0 {
+                            break End::Requeue;
+                        }
+                    }
                     Outcome::Cpu0 => break End::Finish(Ran::Syscall),
                     Outcome::Wait => break End::Park,
                 }

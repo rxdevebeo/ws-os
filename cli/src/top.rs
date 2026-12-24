@@ -7,6 +7,8 @@
 //! Экран не переключается на запасной и клавиш не читает: Ctrl-C оставляет
 //! последний кадр в терминале, и восстанавливать после него нечего. Вывод не
 //! в терминал — те же кадры подряд, без знаков управления.
+//!
+//! Вид — как у htop: шкалы слева, сводка справа, таблица под цветной шапкой.
 
 use crate::console::{Console, Refusal};
 use crate::json::Value;
@@ -33,15 +35,122 @@ pub struct Options {
     pub once: bool,
 }
 
+/// Уже этого сводка встаёт под шкалы, а не справа от них.
+const TWO_COLUMNS: usize = 72;
+/// Ширина кадра не для терминала.
+const PLAIN_WIDTH: usize = 100;
+/// Делений в шкале ближайшего предела.
+const GAUGE: usize = 10;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tone {
     Plain,
-    Head,
+    /// Подпись шкалы или показателя.
+    Label,
+    /// Значение, на которое смотрят.
+    Value,
+    /// Второстепенное: нули, прочерки, пояснения.
+    Dim,
+    Good,
     Warn,
     Bad,
+    /// Шапка таблицы и её столбец, по которому идёт порядок.
+    Head,
+    Sorted,
+    /// Полоса клавиш внизу.
+    Key,
+    /// Полоса на всю ширину: числа устарели.
+    Alarm,
 }
 
-type Line = (Tone, String);
+impl Tone {
+    fn code(self) -> &'static str {
+        match self {
+            Tone::Plain => "",
+            Tone::Label => "\x1b[36m",
+            Tone::Value => "\x1b[1m",
+            Tone::Dim => "\x1b[90m",
+            Tone::Good => "\x1b[32m",
+            Tone::Warn => "\x1b[33m",
+            Tone::Bad => "\x1b[1;31m",
+            Tone::Head => "\x1b[30;42m",
+            Tone::Sorted | Tone::Key => "\x1b[30;46m",
+            Tone::Alarm => "\x1b[1;37;41m",
+        }
+    }
+
+    /// Цвет доли предела.
+    fn of(pct: f64) -> Tone {
+        match pct {
+            p if p >= BAD_PCT => Tone::Bad,
+            p if p >= WARN_PCT => Tone::Warn,
+            _ => Tone::Good,
+        }
+    }
+}
+
+/// Строка экрана из кусков разного цвета.
+#[derive(Default)]
+struct Line(Vec<(Tone, String)>);
+
+impl Line {
+    fn of(tone: Tone, text: impl Into<String>) -> Line {
+        Line::default().add(tone, text)
+    }
+
+    fn add(mut self, tone: Tone, text: impl Into<String>) -> Line {
+        self.0.push((tone, text.into()));
+        self
+    }
+
+    /// Показатель: слово и число за ним.
+    fn pair(self, word: &str, tone: Tone, value: impl Into<String>) -> Line {
+        self.add(Tone::Plain, format!("{word} ")).add(tone, value).add(Tone::Plain, "  ")
+    }
+
+    fn width(&self) -> usize {
+        self.0.iter().map(|(_, t)| t.chars().count()).sum()
+    }
+
+    fn plain(&self) -> String {
+        self.0.iter().map(|(_, t)| t.as_str()).collect()
+    }
+
+    /// Не длиннее `width`: перенос длинной строки сдвинул бы весь кадр.
+    fn cut(mut self, width: usize) -> Line {
+        let mut room = width;
+        for (_, text) in &mut self.0 {
+            *text = text.chars().take(room).collect();
+            room -= text.chars().count();
+        }
+        self
+    }
+
+    /// Ровно `width`; хвост — цветом `tone`.
+    fn fill(self, width: usize, tone: Tone) -> Line {
+        let line = self.cut(width);
+        let rest = width - line.width();
+        line.add(tone, " ".repeat(rest))
+    }
+
+    /// Шкала шириной `width` со скобками; значение — у правого края, поверх.
+    fn bar(self, width: usize, pct: f64, value: &str) -> Line {
+        let inner = width.saturating_sub(2);
+        let part = (pct / 100.0).clamp(0.0, 1.0);
+        let mut filled = (part * inner as f64).round() as usize;
+        if part > 0.0 {
+            // Малая, но не нулевая доля видна.
+            filled = filled.max(1).min(inner);
+        }
+        let mut cells: Vec<char> = (0..inner).map(|i| if i < filled { '|' } else { ' ' }).collect();
+        let value: Vec<char> = value.chars().take(inner).collect();
+        cells[inner - value.len()..].copy_from_slice(&value);
+        self.add(Tone::Value, "[")
+            .add(Tone::of(pct), cells[..filled].iter().collect::<String>())
+            .add(Tone::Dim, cells[filled..].iter().collect::<String>())
+            .add(Tone::Value, "]")
+    }
+}
 
 /// Счёт процессора одной программы с загрузки.
 struct Cpu {
@@ -190,14 +299,57 @@ impl Row {
         }
     }
 
-    fn tone(&self) -> Tone {
-        let pct = self.near.as_ref().map_or(0.0, |(p, _)| *p);
+    fn state_tone(&self) -> Tone {
         match self.state.as_str() {
             "job-failed" | "quarantine" | "not-ready" | "partial" => Tone::Bad,
-            _ if pct >= BAD_PCT => Tone::Bad,
-            _ if pct >= WARN_PCT => Tone::Warn,
-            _ => Tone::Plain,
+            "running" => Tone::Good,
+            _ => Tone::Dim,
         }
+    }
+
+    /// Цвет имени: худшее из состояния и близости к пределу.
+    fn tone(&self) -> Tone {
+        let near = self.near.as_ref().map_or(Tone::Good, |(p, _)| Tone::of(*p));
+        match (self.state_tone(), near) {
+            (Tone::Bad, _) | (_, Tone::Bad) => Tone::Bad,
+            (_, Tone::Warn) => Tone::Warn,
+            _ => Tone::Value,
+        }
+    }
+
+    /// Строка таблицы: имя шириной `name`, вся — не шире `width`.
+    fn line(&self, name: usize, width: usize) -> Line {
+        let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+        // Нули и прочерки не отвлекают от чисел.
+        let busy = |v: Option<f64>| if v.is_some_and(|v| v >= 0.05) { Tone::Plain } else { Tone::Dim };
+        let short_name: String = self.name.chars().take(name).collect();
+        let limit = if self.cpu_limit > 0.0 { format!("{:.0}", self.cpu_limit) } else { "-".into() };
+        let line = Line::default()
+            .add(self.tone(), format!("{short_name:<name$} "))
+            .add(self.state_tone(), format!("{:<10} ", dash(&self.state)))
+            .add(Tone::Plain, format!("{:>5} ", dash(&self.run)))
+            .add(busy(self.cpu), format!("{:>6} ", or_dash(self.cpu, |v| format!("{v:.1}"))))
+            .add(Tone::Dim, format!("{limit:>6} "))
+            .add(
+                if self.held.is_some_and(|h| h >= 0.05) { Tone::Warn } else { Tone::Dim },
+                format!("{:>9} ", or_dash(self.held, short)),
+            )
+            .add(busy(Some(self.memory_mib)), format!("{:>8.0} ", self.memory_mib))
+            .add(busy(Some(self.threads)), format!("{:>7.0}  ", self.threads));
+        let Some((pct, budget)) = &self.near else {
+            return line.add(Tone::Dim, "-");
+        };
+        // Шкала — только если после неё помещаются и слова.
+        let line = if line.width() + GAUGE + 2 + " 100% kernel heap".len() <= width {
+            line.bar(GAUGE + 2, *pct, "").add(Tone::Plain, " ")
+        } else {
+            line
+        };
+        let tone = match Tone::of(*pct) {
+            Tone::Good => Tone::Plain,
+            other => other,
+        };
+        line.add(tone, format!("{pct:>3.0}% {budget}"))
     }
 }
 
@@ -280,6 +432,11 @@ fn ms(us: f64) -> String {
     format!("{} ms", short(us / 1000.0))
 }
 
+/// Память коротко, как в htop: `512M`, `1.95G`.
+fn size(mib: f64) -> String {
+    if mib < 1024.0 { format!("{mib:.0}M") } else { format!("{:.2}G", mib / 1024.0) }
+}
+
 fn duration(seconds: f64) -> String {
     let s = seconds as u64;
     let (d, h, m) = (s / 86_400, s / 3600 % 24, s / 60 % 60);
@@ -289,111 +446,158 @@ fn duration(seconds: f64) -> String {
     }
 }
 
-/// Кадр целиком. `note` — о связи; строк — не больше `height`.
-fn frame(host: &str, span: &Span, note: Option<&str>, height: usize) -> Vec<Line> {
+/// Шкалы и сводка о машине: рядом, а в узком окне — друг под другом.
+fn header(host: &str, span: &Span, rows: &[Row], width: usize) -> Vec<Line> {
     let now = span.now;
     let status = now.raw.get("status");
-    let health = text(status.get("health"));
-    let release = status.get("release");
-    let mut top: Vec<Line> = vec![(
-        if health == "ok" { Tone::Head } else { Tone::Bad },
-        format!(
-            "{host}  up {}  health {health}  {}{}",
-            duration(now.uptime_us / 1e6),
-            release
-                .get("running")
-                .str()
-                .map_or("release of the image".into(), |s| format!("release {s}")),
-            if release.get("trial").is_true() { " (trial)" } else { "" },
-        ),
-    )];
-    if let Some(note) = note {
-        top.push((Tone::Bad, note.to_string()));
-    }
+    let column = if width >= TWO_COLUMNS { width / 2 - 1 } else { width };
+    let meter = |label: &str, pct: f64, value: &str| {
+        let label = format!("{label:>5}");
+        let bar = column.saturating_sub(label.len()).max(12);
+        Line::of(Tone::Label, label).bar(bar, pct, value)
+    };
 
     let programs: Option<f64> = span
         .us()
         .map(|_| now.cpu.keys().filter_map(|n| span.cpu(n, |c| c.used_us)).sum::<f64>() * 100.0);
+    let all = now.cpus * 100.0;
     let observed = span.grown("bsp_observed_us");
     let kernel_cpu = if observed > 0.0 {
         span.grown("bsp_busy_us") * 100.0 / observed
     } else {
         100.0 - now.metric("cpu_idle_pct")
-    };
+    }
+    .clamp(0.0, 100.0);
     let (total, free) = now.memory_kib;
     let used = (total - free).max(0.0);
-    let memory_pct = if total > 0.0 { used * 100.0 / total } else { 0.0 };
-    top.push((
-        if memory_pct >= BAD_PCT { Tone::Bad } else { Tone::Plain },
-        format!(
-            "cpu      programs {} of {:.0}%   CPU 0 (network, kernel) busy {:.0}%   memory {:.0} of {:.0} MiB ({memory_pct:.0}%)",
-            or_dash(programs, |p| format!("{}%", short(p))),
-            now.cpus * 100.0,
-            kernel_cpu.clamp(0.0, 100.0),
-            used / 1024.0,
-            total / 1024.0,
+    let share = |part: f64, whole: f64| if whole > 0.0 { part * 100.0 / whole } else { 0.0 };
+    let meters = [
+        meter(
+            "Apps",
+            share(programs.unwrap_or(0.0), all),
+            &format!("{}/{all:.0}%", or_dash(programs, |p| format!("{p:.1}%"))),
         ),
-    ));
+        meter("CPU0", kernel_cpu, &format!("{kernel_cpu:.1}%")),
+        meter(
+            "Mem",
+            share(used, total),
+            &format!("{}/{}", size(used / 1024.0), size(total / 1024.0)),
+        ),
+    ];
 
+    let health = text(status.get("health"));
+    let release = status.get("release");
+    let programs = items(now.raw.get("ps").get("programs"));
+    let running = programs.iter().filter(|p| num(p.get("running")) > 0.0).count();
+    let threads: f64 = rows.iter().map(|r| r.threads).sum();
+    let facts = [
+        Line::of(Tone::Label, "Host: ").add(Tone::Value, host).add(
+            Tone::Plain,
+            format!(
+                "  {}{}",
+                release
+                    .get("running")
+                    .str()
+                    .map_or("release of the image".into(), |_| format!("release {}", text(release.get("running")))),
+                if release.get("trial").is_true() { " (trial)" } else { "" },
+            ),
+        ),
+        Line::of(Tone::Label, "Health: ")
+            .add(if health == "ok" { Tone::Good } else { Tone::Bad }, health)
+            .add(Tone::Label, "  Uptime: ")
+            .add(Tone::Value, duration(now.uptime_us / 1e6)),
+        Line::of(Tone::Label, "Programs: ")
+            .add(Tone::Value, programs.len().to_string())
+            .add(Tone::Plain, ", ")
+            .add(Tone::Good, running.to_string())
+            .add(Tone::Plain, " running; ")
+            .add(Tone::Value, format!("{threads:.0}"))
+            .add(Tone::Plain, " threads"),
+    ];
+    if column == width {
+        return meters.into_iter().chain(facts).collect();
+    }
+    meters
+        .into_iter()
+        .zip(facts)
+        .map(|(mut left, right)| {
+            left = left.add(Tone::Plain, "  ");
+            left.0.extend(right.0);
+            left
+        })
+        .collect()
+}
+
+/// Запросы, задержки и счётчики безопасности: по строке.
+fn counters(span: &Span, width: usize) -> [Line; 3] {
+    let now = span.now;
     let errors = span.rate("gw_responses_5xx");
     let cached = span.grown("gw_cache_hits");
     let asked = cached + span.grown("gw_cache_misses");
-    top.push((
-        if errors.is_some_and(|e| e > 0.0) { Tone::Warn } else { Tone::Plain },
-        format!(
-            "http     {} req/s to programs   5xx {}/s   in work {:.0}   queued {:.0}   connections {:.0}{}",
-            or_dash(span.rate("gw_requests"), short),
-            or_dash(errors, short),
-            now.metric("gw_inflight"),
-            now.metric("gw_queued"),
-            now.metric("gw_active"),
-            if asked > 0.0 {
-                format!("   cache {:.0}%", cached * 100.0 / asked)
-            } else {
-                String::new()
-            },
-        ),
-    ));
+    let count = |name: &str| format!("{:.0}", now.metric(name));
+    let mut http = Line::of(Tone::Label, " HTTP: ")
+        .add(Tone::Value, or_dash(span.rate("gw_requests"), short))
+        .add(Tone::Plain, " req/s  ")
+        .pair(
+            "5xx",
+            if errors.is_some_and(|e| e > 0.0) { Tone::Bad } else { Tone::Value },
+            format!("{}/s", or_dash(errors, short)),
+        )
+        .pair("in work", Tone::Value, count("gw_inflight"))
+        .pair("queued", Tone::Value, count("gw_queued"))
+        .pair("connections", Tone::Value, count("gw_active"));
+    if asked > 0.0 {
+        http = http.pair("cache", Tone::Value, format!("{:.0}%", cached * 100.0 / asked));
+    }
+
     let quiet = now.metric("gw_window_requests") == 0.0;
     let time = |name: &str| if quiet { "-".into() } else { ms(now.metric(name)) };
-    top.push((
-        Tone::Plain,
-        format!(
-            "latency  p50 {}   p95 {}   p99 {}   (last closed 10 s window)",
-            time("gw_window_p50_us"),
-            time("gw_window_p95_us"),
-            time("gw_window_p99_us"),
-        ),
-    ));
+    let latency = Line::of(Tone::Label, " Latency: ")
+        .pair("p50", Tone::Value, time("gw_window_p50_us"))
+        .pair("p95", Tone::Value, time("gw_window_p95_us"))
+        .pair("p99", Tone::Value, time("gw_window_p99_us"))
+        .add(Tone::Dim, "last closed 10 s window");
 
-    let counters = [
+    let mut safety = [
         ("breaches", "breaches"),
         ("denied calls", "user_syscall_denied"),
-        ("denied outbound", "user_outbound_denied"),
+        ("denied net", "user_outbound_denied"),
         ("quarantined", "programs_quarantined"),
         ("restarts", "user_restarts"),
-    ];
-    let fresh = counters.iter().any(|(_, name)| span.grown(name) > 0.0);
-    let list: Vec<String> = counters
-        .iter()
-        .map(|(word, name)| {
-            let new = span.grown(name);
-            let new = if new > 0.0 { format!(" (+{new:.0})") } else { String::new() };
-            format!("{word} {:.0}{new}", now.metric(name))
-        })
-        .collect();
-    top.push((
-        if fresh { Tone::Bad } else { Tone::Plain },
-        format!("safety   {}   (since boot)", list.join("   ")),
-    ));
+    ]
+    .iter()
+    .fold(Line::of(Tone::Label, " Safety: "), |line, (word, name)| {
+        let new = span.grown(name);
+        if new > 0.0 {
+            line.pair(word, Tone::Bad, format!("{} (+{new:.0})", count(name)))
+        } else {
+            line.pair(word, Tone::Value, count(name))
+        }
+    });
+    // Пояснение — только целиком: числа важнее.
+    let since = "since boot";
+    if safety.width() + since.len() <= width {
+        safety = safety.add(Tone::Dim, since);
+    }
+    [http, latency, safety]
+}
+
+/// Кадр целиком. `note` — о связи; строк — не больше `height`.
+fn frame(host: &str, span: &Span, note: Option<&str>, width: usize, height: usize) -> Vec<Line> {
+    let rows = rows(span);
+    let mut top = header(host, span, &rows, width);
+    top.extend(counters(span, width));
+    if let Some(note) = note {
+        top.push(Line::of(Tone::Alarm, format!(" {note}")).fill(width, Tone::Alarm));
+    }
 
     let mut bottom: Vec<Line> = Vec::new();
-    for p in items(status.get("problems")) {
+    for p in items(span.now.raw.get("status").get("problems")) {
         let program = match p.get("program").str() {
             Some(_) => format!("{}: ", text(p.get("program"))),
             None => String::new(),
         };
-        bottom.push((
+        bottom.push(Line::of(
             Tone::Bad,
             format!(
                 "! {program}{} ({}), next: {}",
@@ -408,76 +612,71 @@ fn frame(host: &str, span: &Span, note: Option<&str>, height: usize) -> Vec<Line
     if bottom.len() > most {
         let more = bottom.len() - most + 1;
         bottom.truncate(most - 1);
-        bottom.push((Tone::Bad, format!("! {more} more: ssh {host} status")));
+        bottom.push(Line::of(Tone::Bad, format!("! {more} more: ssh {host} status")));
     }
     if !bottom.is_empty() {
-        bottom.insert(0, (Tone::Plain, String::new()));
+        bottom.insert(0, Line::default());
     }
 
-    let rows = rows(span);
-    let width = rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0).clamp(7, 24);
-    top.push((Tone::Plain, String::new()));
-    top.push((
-        Tone::Head,
-        format!(
-            "{:<width$} {:<10} {:>5} {:>6} {:>6} {:>9} {:>8} {:>7}  CLOSEST LIMIT",
-            "PROGRAM", "STATE", "RUN", "CPU%", "LIMIT", "WAIT ms/s", "MEM MiB", "THREADS"
-        ),
-    ));
+    let name = rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0).clamp(7, 24);
+    top.push(Line::default());
+    top.push(
+        Line::of(Tone::Head, format!("{:<name$} {:<10} {:>5} ", "PROGRAM", "STATE", "RUN"))
+            .add(Tone::Sorted, format!("{:>6} ", "CPU%"))
+            .add(
+                Tone::Head,
+                format!(
+                    "{:>6} {:>9} {:>8} {:>7}  NEAR LIMIT",
+                    "LIMIT", "WAIT ms/s", "MEM MiB", "THREADS"
+                ),
+            )
+            .fill(width, Tone::Head),
+    );
     let room = height.saturating_sub(top.len() + bottom.len()).max(1);
     let shown = if rows.len() > room { room - 1 } else { rows.len() };
-    for r in &rows[..shown] {
-        let name: String = r.name.chars().take(width).collect();
-        let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
-        top.push((
-            r.tone(),
-            format!(
-                "{name:<width$} {:<10} {:>5} {:>6} {:>6} {:>9} {:>8.0} {:>7.0}  {}",
-                dash(&r.state),
-                dash(&r.run),
-                or_dash(r.cpu, short),
-                if r.cpu_limit > 0.0 { format!("{:.0}", r.cpu_limit) } else { "-".into() },
-                or_dash(r.held, short),
-                r.memory_mib,
-                r.threads,
-                r.near
-                    .as_ref()
-                    .map_or("-".into(), |(pct, budget)| format!("{budget} {pct:.0}%")),
-            ),
-        ));
-    }
+    top.extend(rows[..shown].iter().map(|r| r.line(name, width)));
     if shown < rows.len() {
-        top.push((Tone::Plain, format!("{} more", rows.len() - shown)));
+        top.push(Line::of(Tone::Dim, format!("{} more", rows.len() - shown)));
     }
     top.append(&mut bottom);
     top
 }
 
-/// Кадр — строкой: для терминала — с места прежнего и с цветом.
-fn paint(lines: &[Line], screen: Option<(usize, bool)>) -> String {
+/// Кадр для терминала: таблица, у нижнего края — полоса клавиш. Последняя
+/// строка окна — курсору, последний столбец пуст.
+fn screen(host: &str, span: &Span, note: Option<&str>, width: usize, height: usize) -> Vec<Line> {
+    let width = width.saturating_sub(1);
+    let room = height.saturating_sub(2);
+    let mut lines = frame(host, span, note, width, room);
+    lines.truncate(room);
+    lines.resize_with(room, Line::default);
+    lines.push(
+        Line::of(Tone::Plain, "Ctrl-C")
+            .add(Tone::Key, "Quit  Apps: 100% is one processor  CPU0: network and kernel")
+            .fill(width, Tone::Key),
+    );
+    lines.into_iter().map(|l| l.cut(width)).collect()
+}
+
+/// Кадр — строкой: для терминала — с места прежнего и, если `colour`, с цветом.
+fn paint(lines: &[Line], terminal: bool, colour: bool) -> String {
     let mut out = String::new();
-    let Some((width, colour)) = screen else {
-        for (_, line) in lines {
-            out.push_str(line.trim_end());
+    if !terminal {
+        for line in lines {
+            out.push_str(line.plain().trim_end());
             out.push('\n');
         }
         return out;
-    };
+    }
     out.push_str("\x1b[H");
-    for (tone, line) in lines {
-        // Перенос длинной строки сдвинул бы весь кадр.
-        let line: String = line.chars().take(width.saturating_sub(1)).collect();
-        let code = match tone {
-            _ if !colour => "",
-            Tone::Plain => "",
-            Tone::Head => "\x1b[1m",
-            Tone::Warn => "\x1b[33m",
-            Tone::Bad => "\x1b[31m",
-        };
-        out.push_str(code);
-        out.push_str(&line);
-        if !code.is_empty() {
-            out.push_str("\x1b[0m");
+    for line in lines {
+        for (tone, text) in line.0.iter().filter(|(_, t)| !t.is_empty()) {
+            let code = if colour { tone.code() } else { "" };
+            out.push_str(code);
+            out.push_str(text);
+            if !code.is_empty() {
+                out.push_str("\x1b[0m");
+            }
         }
         out.push_str("\x1b[K\r\n");
     }
@@ -620,15 +819,12 @@ fn show(
     let Some(now) = now else { return Ok(()) };
     let span = Span::new(before, now);
     if !live {
-        let text = paint(&frame(host, &span, note, usize::MAX), None);
+        let text = paint(&frame(host, &span, note, PLAIN_WIDTH, usize::MAX), false, false);
         return print_all(stdout, &format!("{text}\n"));
     }
-    // Размер — каждый раз: окно меняют на ходу. Последняя строка — курсору.
+    // Размер — каждый раз: окно меняют на ходу.
     let (width, height) = terminal::size().unwrap_or((80, 24));
-    let mut lines = frame(host, &span, note, height.saturating_sub(2));
-    lines.truncate(height.saturating_sub(2));
-    lines.push((Tone::Plain, "Ctrl-C to quit. CPU% 100 is one processor".into()));
-    print_all(stdout, &paint(&lines, Some((width, colour))))
+    print_all(stdout, &paint(&screen(host, &span, note, width, height), true, colour))
 }
 
 #[cfg(unix)]
@@ -683,7 +879,7 @@ mod tests {
     }
 
     fn plain(before: Option<&Sample>, now: &Sample, height: usize) -> String {
-        paint(&frame("box", &Span::new(before, now), None, height), None)
+        paint(&frame("box", &Span::new(before, now), None, 100, height), false, false)
     }
 
     #[test]
@@ -698,13 +894,15 @@ mod tests {
         assert_eq!(rows[0].near, Some((90.0, "memory".to_string())));
         assert_eq!(rows[0].tone(), Tone::Warn);
         let text = plain(Some(&a), &b, usize::MAX);
-        assert!(text.contains("programs 120% of 200%"), "{text}");
+        assert!(text.contains("120.0%/200%]"), "{text}");
         assert!(text.contains("100 req/s"), "{text}");
         assert!(text.contains("breaches 210 (+200)"), "{text}");
         assert!(text.contains("p95 8.4 ms"), "{text}");
-        assert!(text.contains("memory 512 of 1024 MiB (50%)"), "{text}");
+        assert!(text.contains("512M/1.00G]"), "{text}");
         assert!(text.contains("release A (trial)"), "{text}");
+        assert!(text.contains("Programs: 2, 1 running; 7 threads"), "{text}");
         assert!(text.contains("idle    stopped      0/1"), "{text}");
+        assert!(text.contains("[||||||||| ]  90% memory"), "{text}");
     }
 
     #[test]
@@ -720,8 +918,8 @@ mod tests {
         let (a, b) = (sample("x", 9_000_000, 900_000, 90), sample("y", 10_000_000, 1_000_000, 100));
         for before in [None, Some(&a)] {
             let text = plain(before, &b, usize::MAX);
-            assert!(text.contains("programs - of 200%"), "{text}");
-            assert!(text.contains("http     - req/s"), "{text}");
+            assert!(text.contains(" -/200%]"), "{text}");
+            assert!(text.contains("HTTP: - req/s"), "{text}");
             assert!(!text.contains("(+"), "{text}");
         }
     }
@@ -729,23 +927,51 @@ mod tests {
     #[test]
     fn server_text_does_not_control_the_terminal() {
         let now = sample("x", 1, 0, 0);
-        let lines = frame("box", &Span::new(None, &now), None, 50);
-        assert!(lines.iter().all(|(_, l)| !l.contains('\x1b')));
-        assert!(lines.iter().any(|(_, l)| l.contains("! app: it  [2Jcrashed (crashed), next: log")));
+        let lines = frame("box", &Span::new(None, &now), None, 100, 50);
+        assert!(lines.iter().all(|l| !l.plain().contains('\x1b')));
+        let problem = "! app: it  [2Jcrashed (crashed), next: log";
+        assert!(lines.iter().any(|l| l.plain().contains(problem)));
     }
 
     #[test]
     fn a_frame_fits_the_screen() {
         let now = sample("x", 1, 0, 0);
         for height in 10..14 {
-            let lines = frame("box", &Span::new(None, &now), Some("note"), height);
+            let lines = frame("box", &Span::new(None, &now), Some("note"), 100, height);
             assert!(lines.len() <= height.max(12), "{height}: {}", lines.len());
         }
-        let text = plain(None, &now, 11);
+        let text = plain(None, &now, 12);
         assert!(text.contains("2 more"), "{text}");
-        let screen = paint(&[(Tone::Bad, "x".repeat(200))], Some((40, true)));
-        assert!(screen.contains(&format!("\x1b[31m{}\x1b[0m\x1b[K", "x".repeat(39))), "{screen:?}");
-        assert!(!paint(&[(Tone::Bad, "x".into())], Some((40, false))).contains("[31m"));
+    }
+
+    #[test]
+    fn the_screen_fills_the_window_and_never_wraps() {
+        let (a, b) = (sample("x", 1_000_000, 0, 0), sample("x", 2_000_000, 1_750_000, 9));
+        for (width, height) in [(1, 1), (20, 5), (71, 24), (72, 24), (80, 24), (200, 50)] {
+            let lines = screen("box", &Span::new(Some(&a), &b), Some("note"), width, height);
+            assert_eq!(lines.len(), height.saturating_sub(2) + 1, "{width}x{height}");
+            assert!(lines.iter().all(|l| l.width() < width), "{width}x{height}");
+        }
+        let lines = screen("box", &Span::new(Some(&a), &b), None, 80, 24);
+        assert!(lines.last().unwrap().plain().starts_with("Ctrl-CQuit"));
+        // Обычное окно вмещает строку счётчиков и шапку таблицы целиком.
+        let calm = screen("box", &Span::new(None, &b), None, 80, 24);
+        assert!(calm.iter().any(|l| l.plain().trim_end().ends_with("restarts 0")));
+        assert!(calm.iter().any(|l| l.plain().trim_end().ends_with("NEAR LIMIT")));
+        assert!(paint(&lines, true, true).contains("\x1b[30;46m"));
+        let mono = paint(&lines, true, false);
+        // Без цвета — только место, стирание строки и остатка.
+        assert!(mono.split('\x1b').skip(1).all(|s| ["[H", "[K", "[J"].iter().any(|c| s.starts_with(c))));
+    }
+
+    #[test]
+    fn bars_show_the_share() {
+        let bar = |pct, value| Line::default().bar(12, pct, value).plain();
+        assert_eq!(bar(0.0, "0%"), "[        0%]");
+        assert_eq!(bar(0.1, ""), "[|         ]");
+        assert_eq!(bar(50.0, "50%"), "[|||||  50%]");
+        assert_eq!(bar(300.0, "300%"), "[||||||300%]");
+        assert_eq!([size(512.0), size(2000.0)], ["512M", "1.95G"]);
     }
 
     #[test]
