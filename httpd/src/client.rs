@@ -18,6 +18,7 @@ use embassy_futures::select::{Either, select};
 use wsos_gateway::ring3::{
     Admitted, Begin, Begun, Event, Get, MAX_BUF, MAX_TARGET, Op, Put, Report, Settings, UPLOAD,
 };
+use wsos_gateway::source;
 use wsos_gateway::{
     Capture as _, Config, Conn as Info, Deadline, Env as _, Fill as _, Flight, Instance, Metric,
     Outcome, Phase, Read, Stop, Trace, Upstream as _, Wait, Write, accel,
@@ -952,6 +953,8 @@ async fn exchange(
     let Body::Length(mut left) = response.body else {
         return Ok(rtt_us);
     };
+    let page = source::suspect(&response, &buf[..end]);
+    let mut shown = page && source::shown(&response, &buf[end..]) == Some(true);
     let body = &buf[end..];
     capture.push(body);
     left = left.saturating_sub(body.len() as u64);
@@ -962,6 +965,15 @@ async fn exchange(
         let n = n.ok_or(())??;
         capture.push(&chunk[..n]);
         left -= n as u64;
+        if page && buf.len() - end < 5 {
+            buf.extend_from_slice(&chunk[..n.min(5)]);
+            shown = source::shown(&response, &buf[end..]) == Some(true);
+        }
+    }
+    // Исходник вместо страницы в кэш не попадает: оттуда ушёл бы клиентам.
+    if shown {
+        count(Metric::SourceWithheld);
+        return Ok(rtt_us);
     }
     guard.store(capture);
     Ok(rtt_us)

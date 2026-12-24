@@ -467,6 +467,7 @@ fn counter(metric: Metric) -> &'static metrics::Counter {
         Metric::WebsocketTotal => &metrics::GW_WEBSOCKET_TOTAL,
         Metric::AbandonedQueued => &metrics::GW_ABANDONED_QUEUED,
         Metric::AbandonedUpstream => &metrics::GW_ABANDONED_UPSTREAM,
+        Metric::SourceWithheld => &metrics::GW_SOURCE_WITHHELD,
         Metric::AbandonedResponse => &metrics::GW_ABANDONED_RESPONSE,
         Metric::Yielded => &metrics::GW_YIELDED,
         Metric::Upstream => &metrics::GW_UPSTREAM,

@@ -105,6 +105,8 @@ pub fn find(files: &Files, path: &[u8], accepted: [bool; 2]) -> Lookup {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
             match node.kind {
                 _ if !inside => (Entry::Missing, &[]),
+                // Ссылка с безобидным именем на исходник.
+                Kind::File(_) if files.withheld(&path) => (Entry::Missing, &[]),
                 Kind::File(data) => (Entry::File, data),
                 Kind::Dir => (Entry::Dir, &[]),
                 _ => (Entry::Missing, &[]),

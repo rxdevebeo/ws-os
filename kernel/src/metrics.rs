@@ -168,6 +168,8 @@ pub static GW_FILES: Counter = Counter::new();
 /// а отдать некому (работа программы выброшена).
 pub static GW_ABANDONED_QUEUED: Counter = Counter::new();
 pub static GW_ABANDONED_UPSTREAM: Counter = Counter::new();
+/// Программа ответила своим исходником (`<?php`): клиент получил 500.
+pub static GW_SOURCE_WITHHELD: Counter = Counter::new();
 pub static GW_ABANDONED_RESPONSE: Counter = Counter::new();
 /// Программа не начала ответ к жёсткому сроку (`gateway_deadline_ms` с
 /// запасом): клиенту `504`, соединение с программой оборвано.
@@ -754,6 +756,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("gw_files", &GW_FILES),
     ("gw_abandoned_queued", &GW_ABANDONED_QUEUED),
     ("gw_abandoned_upstream", &GW_ABANDONED_UPSTREAM),
+    ("gw_source_withheld", &GW_SOURCE_WITHHELD),
     ("gw_abandoned_response", &GW_ABANDONED_RESPONSE),
     ("gw_deadline_exceeded", &GW_DEADLINE_EXCEEDED),
     ("gw_websockets", &GW_WEBSOCKETS),

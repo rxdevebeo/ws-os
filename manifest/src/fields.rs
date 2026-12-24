@@ -400,6 +400,8 @@ fields! {
         "Files that answer for a directory. Without the key: index.html", needs "root | alias", like "index.html";
     "try_files" text(Text, "\"$uri\", \"$uri.html\", \"$uri/\", then \"=404\", \"/file\" or \"@program\"") Unset, Advanced 0,
         "What to try for a request, in order. Without the key: \"$uri $uri/ =404\"", needs "root | alias", like "$uri $uri/ @app";
+    "serve_files" list(Text, 1, 15, "endings from .php .phtml .phar .inc .py .rb .env .sql .sqlite .sqlite3 .log .pem .key .p12 .pfx") Unset, Expert 0,
+        "Serve files with these endings too. Without the key they are never sent: source code, settings, databases, keys", needs "root | alias", like ".sql";
     "return" text(Text, "\"CODE\" (2xx, 4xx, 5xx) or \"301|302|303|307|308 URL\" with $scheme, $host, $request_uri") Unset, Advanced 0,
         "Answer with a code or a redirect", like "301 https://example.com$request_uri";
     "expires" text(Duration, "\"epoch\", \"max\" or 1s..365d (\"10m\", \"1h\", \"30d\")") Unset, Advanced 0,

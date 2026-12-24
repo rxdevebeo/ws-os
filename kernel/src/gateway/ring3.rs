@@ -983,7 +983,25 @@ fn count(counts: &Counts) {
     for (metric, &n) in ring3::METRICS.iter().zip(&counts.0) {
         if n != 0 {
             counter(*metric).add(n.into());
+            if *metric == Metric::SourceWithheld {
+                source_withheld();
+            }
         }
+    }
+}
+
+/// Запись о программе, которая отдаёт свой код; не чаще раза в минуту: запросы
+/// шлёт кто угодно.
+fn source_withheld() {
+    const PERIOD_US: u64 = 60_000_000;
+    static NEXT_US: AtomicU64 = AtomicU64::new(0);
+    let now = crate::time::uptime_us();
+    if now >= NEXT_US.load(Ordering::Relaxed) {
+        NEXT_US.store(now + PERIOD_US, Ordering::Relaxed);
+        log!(
+            "gateway",
+            "WARNING: a program answered with its source code (<?php), the client got 500: is PHP running?"
+        );
     }
 }
 

@@ -23,6 +23,7 @@ pub mod files;
 pub mod neighbours;
 pub mod ring3;
 pub mod scan;
+pub mod source;
 pub mod tunnels;
 
 use alloc::string::{String, ToString as _};
@@ -244,6 +245,8 @@ pub enum Metric {
     WebsocketTotal,
     AbandonedQueued,
     AbandonedUpstream,
+    /// Ответ программы — её исходник ([`source`]): клиент получил 500.
+    SourceWithheld,
     AbandonedResponse,
     Yielded,
     Upstream,
@@ -2064,6 +2067,35 @@ async fn exchange<E: Env, R: Read, W: Write>(
             });
         }
         cache = None;
+    }
+    // Начало страницы ждём до заголовка клиенту: исходник вместо неё — 500.
+    if flow.long.is_none() && source::suspect(&response, &ubuf[..end]) {
+        let limit = deadline(env, site.timeout_ms);
+        let shown = loop {
+            if let Some(shown) = source::shown(&response, &ubuf[end..]) {
+                break shown;
+            }
+            let len = ubuf.len();
+            ubuf.resize(len + 2048, 0);
+            let read = until(env, limit, up.read(&mut ubuf[len..]));
+            let got = match select(read, env.peer_gone()).await {
+                Either::First(r) => r,
+                Either::Second(()) => {
+                    env.count(Metric::AbandonedUpstream);
+                    return Err(Stop::Close);
+                }
+            };
+            let n = got.and_then(Result::ok).unwrap_or(0);
+            ubuf.truncate(len + n);
+            // Больше не будет: что пришло, перешлёт или оборвёт код ниже.
+            if n == 0 {
+                break false;
+            }
+        };
+        if shown {
+            env.count(Metric::SourceWithheld);
+            return Err(Stop::Error(500, "Internal Server Error", None));
+        }
     }
     let long = flow.long.as_ref();
     // Адрес держит больше своей доли обработчиков, а другие ждут: после

@@ -2605,6 +2605,48 @@ fn sse_stream_paths_and_broken_bodies() {
     assert!(out.iter().filter(|&&b| b == b'b').count() < 5000);
 }
 
+/// Исходник вместо страницы: 500 без единого его байта, программа здорова.
+#[test]
+fn source_code_is_not_a_page() {
+    let request = b"GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let answer = |fields: &str, body: &str| {
+        let wire = alloc::format!("HTTP/1.1 200 OK\r\n{fields}\r\n{body}");
+        driven(request, peer_conn(false), |m| {
+            m.test_response = RefCell::new(Some(wire.into_bytes()));
+            m.test_response_close = true;
+        })
+    };
+    let code = "<?php $password = 1;";
+    for (fields, body) in [
+        ("Content-Type: text/html\r\nContent-Length: 20\r\n", code),
+        ("Content-Type: text/html\r\n", code),
+        (
+            "Transfer-Encoding: chunked\r\n",
+            "3\r\n<?p\r\n5\r\nhp $a\r\n0\r\n\r\n",
+        ),
+    ] {
+        let (model, status) = answer(fields, body);
+        assert_eq!(status, Some(500), "{fields}");
+        let out = client_bytes(&model);
+        assert_eq!(out, error_response(500, "Internal Server Error", None));
+        assert_eq!(metric_count(&model, Metric::SourceWithheld), 1);
+        assert_eq!(model.conns.borrow().len(), 1);
+    }
+    for (fields, body) in [
+        ("Content-Type: text/plain\r\nContent-Length: 20\r\n", code),
+        ("Content-Type: text/html\r\nContent-Length: 2\r\n", "<?"),
+        ("Content-Type: text/html\r\n", "<"),
+        ("Content-Type: text/html\r\n", ""),
+    ] {
+        let (model, status) = answer(fields, body);
+        assert_eq!(status, None, "{fields}");
+        let out = client_bytes(&model);
+        assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(out.ends_with(alloc::format!("\r\n\r\n{body}").as_bytes()));
+        assert_eq!(metric_count(&model, Metric::SourceWithheld), 0);
+    }
+}
+
 #[test]
 fn cache_hit_conditional_fill_and_retry() {
     let get = b"GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";

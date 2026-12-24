@@ -6,6 +6,8 @@
 //! - каталог — только внутри `/app`, но не сам `/app`: там лежит код;
 //! - имя, которое начинается с точки (`.env`, `.git/`), не отдаётся, кроме
 //!   `.well-known`;
+//! - исходники и настройки ([`SOURCES`]) не отдаются, пока окончание не
+//!   названо в `serve_files`: запрос к ним — как к имени с точки;
 //! - последний параметр `try_files` — `=КОД`, `/файл` под `root` или
 //!   `@программа` (у nginx — именованный `location`);
 //! - без `expires` ответ идёт с `Cache-Control: no-cache`: браузер
@@ -54,6 +56,8 @@ pub struct Files {
     pub index: Vec<String>,
     pub tries: Vec<Try>,
     pub last: Last,
+    /// Окончания из [`SOURCES`], которые всё же отдаются (`serve_files`).
+    pub serve: Vec<&'static str>,
 }
 
 /// Что лежит по пути в файловой системе выпуска.
@@ -78,6 +82,35 @@ pub enum Found {
     Status(u16),
 }
 
+/// Окончания исходников, настроек, баз и ключей. `.js` и `.map` — обычные файлы
+/// сайта.
+pub const SOURCES: &[&str] = &[
+    ".php", ".phtml", ".phar", ".inc", ".py", ".rb", ".env", ".sql", ".sqlite", ".sqlite3",
+    ".log", ".pem", ".key", ".p12", ".pfx",
+];
+/// Окончания копий: `db.php.bak` и `dump.sql.gz` — те же исходники.
+const COPIES: &[&str] = &[
+    "~", ".bak", ".old", ".orig", ".save", ".swp", ".gz", ".br", ".zst",
+];
+
+/// `name` без окончания `end`; регистр букв не важен.
+fn without<'a>(name: &'a str, end: &str) -> Option<&'a str> {
+    let at = name.len().checked_sub(end.len())?;
+    let tail = name.get(at..)?;
+    tail.eq_ignore_ascii_case(end).then(|| &name[..at])
+}
+
+/// Окончание исходника у файла `path`, само или под окончаниями копий.
+pub fn source(path: &str) -> Option<&'static str> {
+    let mut name = path.rsplit('/').next().unwrap_or(path);
+    loop {
+        if let Some(end) = SOURCES.iter().find(|end| without(name, end).is_some()) {
+            return Some(end);
+        }
+        name = COPIES.iter().find_map(|end| without(name, end))?;
+    }
+}
+
 /// Имя с точки в пути запроса, кроме `/.well-known/` (RFC 8615).
 fn hidden(path: &str) -> bool {
     path.split('/')
@@ -85,12 +118,17 @@ fn hidden(path: &str) -> bool {
 }
 
 impl Files {
+    /// Файл `path` — исходник, который не отдаётся.
+    pub fn withheld(&self, path: &str) -> bool {
+        source(path).is_some_and(|end| !self.serve.contains(&end))
+    }
+
     /// Файл для пути запроса (`server::normalize_path`: раскрыт, без `..`).
     pub fn resolve(&self, path: &[u8], mut entry: impl FnMut(&str) -> Entry) -> Found {
         let rel = path
             .get(self.strip.saturating_sub(1)..)
             .and_then(|p| core::str::from_utf8(p).ok())
-            .filter(|p| p.starts_with('/') && !hidden(p));
+            .filter(|p| p.starts_with('/') && !hidden(p) && !self.withheld(p));
         let Some(rel) = rel else {
             return match &self.last {
                 Last::Program(i) => Found::Program(*i),
@@ -266,6 +304,7 @@ pub(crate) fn files(
     let alias = keys.string("alias")?;
     let index = keys.list("index")?;
     let tries = keys.string("try_files")?;
+    let serve = keys.list("serve_files")?;
     let (dir, line, strip) = match (root, alias) {
         (Some(_), Some((_, l))) => return Err(err(l, "root and alias exclude each other")),
         (Some((v, l)), None) => (v, l, 0),
@@ -282,6 +321,9 @@ pub(crate) fn files(
             if let Some((_, l)) = tries {
                 return Err(err(l, "try_files needs root or alias in the same section"));
             }
+            if let Some((_, l)) = serve {
+                return Err(err(l, "serve_files needs root or alias in the same section"));
+            }
             return Ok(None);
         }
     };
@@ -295,11 +337,27 @@ pub(crate) fn files(
         line,
         "root, alias: a directory inside /app (\"/app/public\"), not /app itself, up to 256",
     ))?;
+    let serve = match serve {
+        None => Vec::new(),
+        Some((list, l)) => {
+            let known = |end: &String| SOURCES.iter().copied().find(|s| s == end);
+            let ends: Option<Vec<_>> = list.iter().map(known).collect();
+            ends.ok_or(keys.bad("serve_files", l))?
+        }
+    };
+    // Исходник, названный в манифесте, никогда бы не ответил.
+    let withheld = |name: &str| source(name).is_some_and(|end| !serve.contains(&end));
     let index = match index {
         None => alloc::vec!["index.html".to_string()],
         Some((list, l)) => {
             if !list.iter().all(|n| index_name(n)) {
                 return Err(keys.bad("index", l));
+            }
+            if list.iter().any(|n| withheld(n)) {
+                return Err(err(
+                    l,
+                    "index: source files (.php, .py, ...) are not served: pass them to the program with try_files = \"$uri $uri/ @program\"",
+                ));
             }
             list
         }
@@ -318,6 +376,16 @@ pub(crate) fn files(
                     "try_files: the last \"/file\" needs root, not alias",
                 ));
             }
+            let named = match &last {
+                Last::File(f) => withheld(f),
+                _ => false,
+            };
+            if named || tries.iter().any(|t| matches!(t, Try::Uri(end) if withheld(end))) {
+                return Err(err(
+                    l,
+                    "try_files: source files (.php, .py, ...) are not served: pass them to the program with \"@program\"",
+                ));
+            }
             (tries, last, name.map(|n| (n, l)))
         }
     };
@@ -328,6 +396,7 @@ pub(crate) fn files(
             index,
             tries,
             last,
+            serve,
         },
         program,
     )))

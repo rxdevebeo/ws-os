@@ -112,6 +112,57 @@ fn resolves() {
     assert_eq!(get(&m, "/_next/static/"), Found::Status(404));
 }
 
+/// Исходники и настройки не отдаются ни сами, ни копией: запрос достаётся
+/// программе или 404.
+#[test]
+fn sources_are_not_sent() {
+    let m = Manifest::parse(APP).unwrap();
+    let all = |_: &str| Entry::File;
+    let secret = [
+        "/index.php",
+        "/x/INDEX.PhP",
+        "/db.php.bak",
+        "/db.php~",
+        "/dump.sql.gz",
+        "/a.phtml",
+        "/prod.env",
+        "/app.log",
+        "/tls.key",
+        "/base.sqlite3",
+    ];
+    for t in secret {
+        assert_eq!(files(&m, b"/").resolve(t.as_bytes(), all), Found::Status(404), "{t}");
+        let mixed = format!("/mixed{t}");
+        let found = files(&m, b"/mixed/").resolve(mixed.as_bytes(), all);
+        assert_eq!(found, Found::Program(0), "{t}");
+        let spa = format!("/spa{t}");
+        let found = files(&m, b"/spa/").resolve(spa.as_bytes(), all);
+        assert_eq!(found, Found::Status(404), "{t}");
+    }
+    for t in [
+        "/a.js", "/a.js.map", "/python", "/php", "/php/a.txt", "/x.php.html", "/keys", "/о.txt", "/a.gz",
+    ] {
+        assert_eq!(files(&m, b"/").resolve(t.as_bytes(), all), file(&format!("/app/public{t}")));
+    }
+
+    let root = "root = \"/app/public/\"";
+    let with = |more: &str| Manifest::parse(&APP.replacen(root, &format!("{root}\n{more}"), 1));
+    let m = with("serve_files = [\".sql\"]").unwrap();
+    let get = |t: &str| files(&m, b"/").resolve(t.as_bytes(), all);
+    assert_eq!(get("/dump.sql.gz"), file("/app/public/dump.sql.gz"));
+    assert_eq!(get("/dump.sqlite"), Found::Status(404));
+    let bad = |more: &str| with(more).expect_err(more).msg;
+    assert!(bad("serve_files = [\".html\"]").contains("endings"));
+    assert!(bad("index = [\"index.php\"]").contains("not served"));
+    assert!(bad("try_files = \"$uri $uri.php =404\"").contains("not served"));
+    assert!(bad("try_files = \"$uri /index.php\"").contains("not served"));
+    assert!(with("serve_files = [\".php\"]\nindex = [\"index.php\"]").is_ok());
+    // Подсказка ключа называет все окончания.
+    let expect = bad("serve_files = [\"x\"]");
+    let named: Vec<&str> = expect.split(' ').filter(|w| w.starts_with('.')).collect();
+    assert_eq!(named, wsos_manifest::files::SOURCES);
+}
+
 #[test]
 fn hidden_and_outside() {
     let m = Manifest::parse(APP).unwrap();

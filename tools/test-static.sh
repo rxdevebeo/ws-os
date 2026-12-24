@@ -4,7 +4,9 @@
 #   - root, index, alias, обычные имена (пробел, кириллица), типы;
 #     каталог без / — 301; каталог без index — 404;
 #   - наружу не выходит: код рядом с каталогом, имена с точки, .., ссылка
-#     за пределы каталога, файл, созданный программой на ходу;
+#     за пределы каталога, файл, созданный программой на ходу; исходники и
+#     настройки (.php, .sql), их копии и ссылки на них; страница программы,
+#     которая начинается с <?php, — 500;
 #   - ETag и 304, Range (206, 416, If-Range), HEAD, 405;
 #   - готовые .br и .gz по Accept-Encoding, Vary;
 #   - expires, add_header, security_headers, deny;
@@ -47,7 +49,8 @@ let made = "ok";
 try { writeFileSync("/app/public/made.txt", "made at run time"); } catch (e) { made = String(e?.code); }
 Bun.serve({
   port: Number(process.env.PORT ?? 3000),
-  fetch: (req) => new Response("app $1 " + req.method + " " + new URL(req.url).pathname + " " + made),
+  fetch: (req) => req.url.endsWith("/api/broken") ? new Response("<?php \$secret", { headers: { "Content-Type": "text/html" } })
+    : req.url.endsWith("/api/raw") ? new Response("<?php text") : new Response("app $1 " + req.method + " " + new URL(req.url).pathname + " " + made),
 });
 JS
     echo "<h1>index $1</h1>" >"$p/index.html"
@@ -58,6 +61,9 @@ JS
     echo "secret" >"$p/.env"
     echo "secret" >"$p/.git/config"
     echo "secret" >"$p/private/x.txt"
+    echo "<?php secret" >"$p/index.php"
+    echo "secret" >"$p/dump.sql.bak"
+    ln -s index.php "$p/page.txt"
     echo "contact" >"$p/.well-known/security.txt"
     echo "chunk" >"$d/.next/static/chunk.js"
     seq 1 2000 >"$p/assets/app-4f3a9c1b.js"
@@ -145,7 +151,7 @@ check("ссылка внутри каталога", ask("/link.html")[2] == b"do
 check("alias", ask("/_next/static/chunk.js")[2] == b"chunk\n")
 check("expires = 30d", ask("/_next/static/chunk.js")[1]["cache-control"] == "public, max-age=2592000")
 check("/.well-known/", ask("/.well-known/security.txt")[2] == b"contact\n")
-for p in ["/.env", "/%2eenv", "/.git/config", "/server.js", "/leak.js", "/made.txt", "/nope", "/assets/nope.js"]:
+for p in ["/index.php", "/%69ndex.pHp", "/dump.sql.bak", "/page.txt", "/.env", "/%2eenv", "/.git/config", "/server.js", "/leak.js", "/made.txt", "/nope", "/assets/nope.js"]:
     st, h, b = ask(p)
     check(f"{p} → 404", st == 404 and b"secret" not in b and "immutable" not in h.get("cache-control", ""))
 for p in ["/../server.js", "/%2e%2e/server.js", "/docs/..%2f..%2fserver.js", "/a%00b"]:
@@ -182,6 +188,10 @@ check("spa: файл с expires", ask("/about.html", "spa.test")[1]["cache-contr
 check("spa: /.env → 404", ask("/.env", "spa.test")[0] == 404)
 check("mixed: $uri.html", ask("/about", "mixed.test")[2] == b"about\n")
 check("mixed: нет файла → программа", ask("/nope", "mixed.test")[2].startswith(b"app v1 GET /nope"))
+st, h, b = ask("/api/broken")
+check("программа отдала исходник страницей → 500", st == 500 and b"secret" not in b)
+check("исходник как текст — отдаётся", ask("/api/raw")[2] == b"<?php text")
+check("mixed: исходник → программа", ask("/index.php", "mixed.test")[2].startswith(b"app v1 GET /index.php"))
 check("mixed: POST на файл → программе", ask("/about.html", "mixed.test", "POST", "Content-Length: 1\r\n", b"a")[2].startswith(b"app v1 POST /about.html"))
 
 # Запросы подряд в одном соединении: ответы не сбиваются после 304, 206 и HEAD.
