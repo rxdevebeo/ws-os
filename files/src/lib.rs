@@ -76,6 +76,8 @@ pub const ROLE: u8 = 3;
 const MAX_ID: u64 = u64::MAX / 2;
 /// Цепочка журнала меньше этого (в блоках) заново не пишется.
 const MIN_CHAIN: u64 = 256;
+/// Блоков запаса сверх каталога: на записи до и после его переписывания.
+const MARGIN: u64 = 32;
 
 /// Участок диска: `len` блоков с блока `start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,7 +593,22 @@ impl Store {
 
     /// Место под журнал: каталог целиком дважды (старый и новый) и запас.
     fn reserve(&self) -> u64 {
-        (2 * self.live.div_ceil(BLOCK as u64) + 64).min(self.blocks / 4)
+        (2 * self.catalogue() + 2 * MARGIN).min(self.blocks / 4)
+    }
+
+    /// Блоков под каталог целиком: с заголовками записей и неполными блоками.
+    fn catalogue(&self) -> u64 {
+        let blocks = self.live.div_ceil(BLOCK as u64);
+        blocks + blocks / 8 + 2
+    }
+
+    /// На полном диске новое имя забирало бы запас, которым фиксируются
+    /// удаления.
+    fn check_space(&self) -> Result<(), Refused> {
+        match self.free() {
+            0 => Err(Refused::Full),
+            _ => Ok(()),
+        }
     }
 
     pub fn get(&self, path: &str) -> Option<&Node> {
@@ -752,11 +769,13 @@ impl Store {
 
     /// Можно ли создать `path`.
     pub fn may_create(&self, path: &str) -> Result<(), Refused> {
-        check_new(&self.names, path)
+        check_new(&self.names, path)?;
+        self.check_space()
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), Refused> {
         check_new(&self.names, path)?;
+        self.check_space()?;
         room(&mut self.ops)?;
         insert(&mut self.names, &mut self.live, path.into(), Node::Dir);
         self.note(Op::Dir(path.into()));
@@ -921,14 +940,24 @@ impl Store {
         }
         let chain: u64 = self.chain.iter().map(Link::blocks).sum();
         let limit = (2 * self.live.div_ceil(BLOCK as u64)).max(MIN_CHAIN);
-        let whole = self.rewrite || chain > limit;
+        // Журнал тратит запас ([`Store::reserve`]): каталог переписывается, пока
+        // место под него ещё есть, иначе на полном диске не записать и
+        // удаление.
+        let catalogue = self.catalogue();
+        let low = self.space.free() < catalogue + MARGIN && chain > catalogue + MARGIN / 2;
+        let mut whole = self.rewrite || chain > limit || low;
         // Записи — каждая в непрерывное место. Нет такого куска — записи
         // мельче: место, которое держит откат, дробит свободное.
         let mut max = record::MAX_RECORD;
+        let mut tried = false;
         let (writes, links, prev, whole) = loop {
             match self.place(whole, max)? {
                 Some(placed) => break placed,
                 None if max > BLOCK => max /= 2,
+                // Так не поместилось — может поместиться иначе.
+                None if !tried && !self.rewrite => {
+                    (tried, whole, max) = (true, !whole, record::MAX_RECORD);
+                }
                 None => return Err(Error::NoSpace),
             }
         };

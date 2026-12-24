@@ -361,6 +361,41 @@ fn full_disk_refuses_and_still_deletes() {
     assert_eq!(mount(&mut d).count(), 0);
 }
 
+/// Фиксации на полном диске не съедают запас, которым записывается удаление.
+#[test]
+fn full_disk_survives_any_number_of_commits() {
+    let mut d = Mem::new(MIN_BLOCKS + 2048);
+    let mut s = Store::format(&mut d).unwrap();
+    s.mkdir("a").unwrap();
+    store_file(&mut s, &mut d, "last", &pattern(1, 100)).unwrap();
+    s.commit(&mut d).unwrap();
+    let mut n = 0;
+    while s.free() > 0 {
+        let size = (s.free() * BLOCK as u64 / 2).max(1) as usize;
+        if store_file(&mut s, &mut d, &format!("f{n}"), &pattern(n, size.min(CHUNK))).is_err() {
+            break;
+        }
+        n += 1;
+        s.commit(&mut d).unwrap();
+    }
+    for i in 0..3000 {
+        let (from, to) = if i % 2 == 0 { ("a", "b") } else { ("b", "a") };
+        s.rename(from, to, false).unwrap();
+        s.commit(&mut d).unwrap_or_else(|e| panic!("commit {i}: {e:?}"));
+        // Место у переписанного журнала не для новых имён.
+        if s.mkdir(&format!("d{i}")).is_ok() {
+            s.commit(&mut d).unwrap_or_else(|e| panic!("mkdir {i}: {e:?}"));
+        }
+    }
+    for i in 0..n {
+        s.remove(&format!("f{i}"), false).unwrap();
+        s.commit(&mut d).unwrap();
+    }
+    assert!(mount(&mut d).get("last").is_some());
+    store_file(&mut s, &mut d, "again", &pattern(2, CHUNK)).unwrap();
+    s.commit(&mut d).unwrap();
+}
+
 #[test]
 fn journal_is_rewritten_and_does_not_grow() {
     let mut d = Mem::new(MIN_BLOCKS + 2048);
