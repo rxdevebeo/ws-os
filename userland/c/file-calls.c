@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -531,6 +532,24 @@ static void measure(int threads) {
     }
 }
 
+// Closing the last descriptor drops the locks of the open file. PHP keeps its
+// session file locked this way: a lock left behind stops the next request.
+static void locks_end_with_file(void) {
+    for (int i = 0; i < 4; ++i) {
+        struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        int fd = open("file", O_RDWR);
+        CHECK(fd >= 0);
+        CHECK((i & 1 ? fcntl(fd, F_OFD_SETLK, &l) : flock(fd, LOCK_EX | LOCK_NB)) == 0);
+        int other = open("file", O_RDWR);
+        CHECK(other >= 0);
+        CHECK((i & 1 ? fcntl(other, F_OFD_SETLK, &l) : flock(other, LOCK_EX | LOCK_NB)) == -1);
+        CHECK(errno == EAGAIN);
+        CHECK(close(fd) == 0);
+        CHECK((i & 1 ? fcntl(other, F_OFD_SETLK, &l) : flock(other, LOCK_EX | LOCK_NB)) == 0);
+        CHECK(close(other) == 0);
+    }
+}
+
 int main(int argc, char **argv) {
     top = argc > 1 ? argv[1] : "/tmp";
     int seconds = argc > 2 ? atoi(argv[2]) : 5;
@@ -557,6 +576,7 @@ int main(int argc, char **argv) {
         answers(dir);
         portions();
         shared_position();
+        locks_end_with_file();
         close(dir);
         printf("answers ok: %d compared\n", compared);
         fflush(stdout);

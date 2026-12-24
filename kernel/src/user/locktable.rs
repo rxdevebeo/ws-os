@@ -22,10 +22,10 @@ const MAX_CHAIN: usize = 16;
 pub enum Owner {
     /// POSIX: процесс.
     Process(u32),
-    /// OFD: открытый файл (адрес `OpenFile`).
-    Desc(usize),
+    /// OFD: открытый файл (`OpenFile::id`).
+    Desc(u64),
     /// `flock`: открытый файл.
-    Flock(usize),
+    Flock(u64),
 }
 
 impl Owner {

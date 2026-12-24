@@ -98,8 +98,7 @@ pub fn closed(proc: &Process, f: &OpenFile) {
 }
 
 /// Последний дескриптор открытого файла закрыт: его OFD- и `flock`-блокировки.
-pub fn released(desc: *const OpenFile) {
-    let d = desc as usize;
+pub fn released(d: u64) {
     with(|t| t.release(|s| s.owner == Owner::Desc(d) || s.owner == Owner::Flock(d)));
 }
 
@@ -248,7 +247,7 @@ pub async fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
         Err(e) => return Some(e),
     };
     let owner = if ofd {
-        Owner::Desc(Arc::as_ptr(&f) as usize)
+        Owner::Desc(f.id)
     } else {
         Owner::Process(t.proc.pid)
     };
@@ -347,7 +346,7 @@ pub async fn flock(t: &mut Thread, fd: u64, op: u64) -> i64 {
     }
     let span = Span {
         file,
-        owner: Owner::Flock(Arc::as_ptr(&f) as usize),
+        owner: Owner::Flock(f.id),
         start: 0,
         end: u64::MAX,
         by: program(&t.proc),

@@ -19,7 +19,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const EBADF: i64 = 9;
 pub const EFAULT: i64 = 14;
@@ -181,6 +181,10 @@ pub enum SysFile {
 }
 
 pub struct OpenFile {
+    /// Номер открытия, не повторяется: владелец `flock` и OFD-блокировок.
+    /// Адрес не годится — перед закрытием файл вынимают из `Arc`
+    /// (`fast::release`), и блокировка осталась бы навсегда.
+    pub id: u64,
     pub kind: FileKind,
     /// Позиция: общая для дескрипторов, полученных dup (как в Linux).
     pub pos: IrqMutex<u64>,
@@ -199,9 +203,14 @@ pub struct OpenFile {
     fds: AtomicU32,
 }
 
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Drop for OpenFile {
     fn drop(&mut self) {
-        super::locks::released(self);
+        super::locks::released(self.id);
         if let FileKind::Draft(w) = &self.kind {
             stored::released(w);
         }
@@ -372,6 +381,7 @@ const FREE_FDS: usize = 1024;
 
 fn special(kind: FileKind, path: &str, mode: u32) -> Arc<OpenFile> {
     Arc::new(OpenFile {
+        id: next_id(),
         fds: AtomicU32::new(0),
         kind,
         pos: IrqMutex::new("file pos", 0),
@@ -1213,6 +1223,7 @@ pub fn install_file(
     cloexec: bool,
 ) -> i64 {
     let file = Arc::new(OpenFile {
+        id: next_id(),
         fds: AtomicU32::new(0),
         kind,
         pos: IrqMutex::new("file pos", 0),
@@ -1869,6 +1880,7 @@ pub fn install_object(t: &Thread, kind: FileKind, flags: u32) -> i64 {
         _ => ("anon_inode", 0o600),
     };
     let file = Arc::new(OpenFile {
+        id: next_id(),
         fds: AtomicU32::new(0),
         kind,
         pos: IrqMutex::new("file pos", 0),
