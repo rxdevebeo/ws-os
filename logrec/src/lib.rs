@@ -143,8 +143,11 @@ impl Writer<'_> {
     }
 }
 
+/// Байт сообщения, которые запись сохранит при любом имени подсистемы.
+pub const MAX_MESSAGE: usize = MAX_RECORD - FIELDS_ROOM - HEAD - 1 - 32 - 2;
+
 /// Начало `s` не длиннее `max` байт, по границе символа.
-fn cut(s: &str, max: usize) -> &str {
+pub fn cut(s: &str, max: usize) -> &str {
     let mut n = s.len().min(max);
     while !s.is_char_boundary(n) {
         n -= 1;

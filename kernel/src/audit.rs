@@ -485,6 +485,11 @@ pub fn vault_access(proc: &crate::user::Process, op: &str, result: &str, secret:
     );
 }
 
+/// Байт текста в записи, не больше: журнал обрезает строку с конца, а там
+/// тег, без которого цепочка выглядит подделанной.
+const TEXT_MOST: usize = 6 * 1024;
+const _: () = assert!(TEXT_MOST + 512 <= wsos_logrec::MAX_MESSAGE);
+
 fn record_locked(s: &mut State, kind: &str, text: &str) {
     let now = crate::time::uptime_us();
     if s.epoch_entries >= EPOCH_ENTRIES
@@ -502,6 +507,9 @@ fn record_locked(s: &mut State, kind: &str, text: &str) {
         .collect();
     let text = if text.is_empty() {
         String::from("-")
+    } else if text.len() > TEXT_MOST {
+        let start = wsos_logrec::cut(&text, TEXT_MOST);
+        alloc::format!("{start}... (cut, {} bytes)", text.len())
     } else {
         text
     };

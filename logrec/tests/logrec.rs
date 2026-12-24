@@ -362,3 +362,15 @@ fn a_noisy_owner_evicts_itself() {
     }
     assert!(few.iter().all(Option::is_some));
 }
+
+/// Сообщение до [`MAX_MESSAGE`] байт доходит целиком: у записи журнала
+/// действий в конце тег.
+#[test]
+fn a_message_within_the_limit_keeps_its_end() {
+    let subsystem = "s".repeat(64);
+    let text = format!("{}tag", "x".repeat(wsos_logrec::MAX_MESSAGE - 3));
+    let data = record(None, &subsystem, &text, &[]);
+    let (r, _) = Record::parse(&data).unwrap();
+    assert!(r.message.ends_with("tag"));
+    assert_eq!(wsos_logrec::cut("яя", 3), "я");
+}
