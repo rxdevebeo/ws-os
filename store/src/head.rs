@@ -55,6 +55,7 @@ impl Head {
             mirror: [0; 16],
             alone: 0,
             snapshots: Vec::new(),
+            parent: 0,
         }
         .encode()
     }

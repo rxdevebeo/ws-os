@@ -126,7 +126,7 @@ pub fn run(data: &[u8]) {
     let _ = s.verify(&mut d);
 }
 
-/// Чтение снимка, сравнение, проверка и удаление.
+/// Чтение снимка, сравнение, проверка, возврат к нему и удаление.
 fn snapshots(s: &mut Store, d: &mut Mem, n: usize) {
     let read = |d: &mut Mem, b: u64| {
         let mut buf = Box::new([0; BLOCK]);
@@ -160,6 +160,18 @@ fn snapshots(s: &mut Store, d: &mut Mem, n: usize) {
             }
         }
         let _ = s.scrub_end(&w);
+    }
+    if n % 8 == 0
+        && let Ok(v) = s.open_view(d, "one")
+    {
+        for _ in 0..3 {
+            if !s.at_checkpoint() {
+                let _ = s.commit(d, true);
+            }
+        }
+        let _ = s.rewind(v, "left", 0);
+        let _ = s.commit(d, false);
+        let _ = s.verify(d);
     }
     if n % 2 == 1 || n % 3 == 0 {
         let name = ["one", "two"][n / 4 % 2];

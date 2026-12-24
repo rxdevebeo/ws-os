@@ -69,6 +69,8 @@ pub enum Error {
     Invalid(&'static str),
     /// План фиксации ещё не применён, или закреплять нельзя.
     Busy,
+    /// От снимка идут два состояния: сперва удалить одно из них.
+    Shared,
     NotFound,
     Exists,
     NotEmpty,

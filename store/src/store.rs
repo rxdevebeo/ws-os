@@ -252,6 +252,9 @@ pub struct Store {
     pub(crate) grown: bool,
     /// По возрастанию поколения.
     pub(crate) snapshots: Vec<Snapshot>,
+    /// Поколение снимка, от которого идёт состояние: общие блоки у состояния
+    /// есть с ним и его предками. 0 — такого нет.
+    pub(crate) parent: u64,
     /// Меняется вместе с набором снимков.
     pub(crate) epoch: u64,
     pub(crate) doomed: Option<Doomed>,
@@ -334,6 +337,7 @@ impl Store {
             altered: false,
             grown: false,
             snapshots: Vec::new(),
+            parent: 0,
             epoch: 0,
             doomed: None,
             thaw: None,
@@ -544,6 +548,7 @@ impl Store {
         st.mirror = s.half();
         st.role = s.role;
         st.snapshots.clone_from(&s.snapshots);
+        st.parent = s.parent;
         st.stale.clear();
         let mut b = [0u8; BLOCK];
         let mut records = Vec::new();
@@ -1155,20 +1160,59 @@ impl Store {
             created,
             generation: self.generation,
             blocks: self.used.count,
+            parent: self.parent,
             inner,
         };
         push(&mut self.snapshots, s)?;
+        self.parent = self.generation;
         self.epoch += 1;
         self.altered = true;
         Ok(())
     }
 
-    /// Поколение последнего снимка, который остаётся: блоки не новее его
-    /// место не возвращают.
+    /// Делает состоянием открытый снимок `v`, а нынешнее оставляет снимком
+    /// `before`. Блоки снимка уже на диске: пишется только суперблок. Условия —
+    /// как у [`Store::snapshot`]; закреплённого состояния быть не должно.
+    /// Номера файлов — снимка: что вызывающий помнил о прежних, забыть.
+    ///
+    /// Пока снимок `before` не удалён, диск не откроет ядро, которое этого не
+    /// умеет: для него он чужой ([`Store::branched`]).
+    pub fn rewind(&mut self, mut v: View, before: &str, created: i64) -> Result<(), Error> {
+        if !self.kept(&v) {
+            return Err(Error::NotFound);
+        }
+        let index = v.take_index().ok_or(Error::Invalid("snapshot is not open"))?;
+        if self.pin.is_some() {
+            return Err(Error::Busy);
+        }
+        self.snapshot(before, created)?;
+        self.parent = v.snapshot().generation;
+        [self.table, self.names] = v.into_tables();
+        self.index = index;
+        (self.free_row, self.name_page) = (0, 0);
+        Ok(())
+    }
+
+    /// Снимки не идут цепочкой: состояние возвращали ([`Store::rewind`]), и
+    /// снимок с оставленным ещё есть.
+    pub fn branched(&self) -> bool {
+        !self.describe(self.generation, self.head).is_chain()
+    }
+
+    /// Поколение ближайшего снимка, от которого идёт состояние и который
+    /// остаётся: блоки не новее его место не возвращают.
     pub(crate) fn floor(&self) -> u64 {
         let gone = self.doomed.as_ref().map_or(0, |d| d.generation);
-        let mut all = self.snapshots.iter().rev().map(|s| s.generation);
-        all.find(|&g| g != gone).unwrap_or(0)
+        if self.parent == gone {
+            self.parent_of(gone)
+        } else {
+            self.parent
+        }
+    }
+
+    fn parent_of(&self, g: u64) -> u64 {
+        let s = self.snapshots.iter().find(|s| s.generation == g);
+        s.map_or(0, |s| s.parent)
     }
 
     pub fn mirror(&self) -> Option<Mirror> {
@@ -1249,6 +1293,7 @@ impl Store {
         let mut s = self.describe(floor, self.head);
         s.unfinished = true;
         s.snapshots.clear();
+        s.parent = 0;
         Ok(s.encode())
     }
 
@@ -1275,6 +1320,7 @@ impl Store {
             mirror: self.mirror.map_or([0; 16], |m| m.id),
             alone: self.mirror.map_or(0, |m| m.alone),
             snapshots: self.snapshots.clone(),
+            parent: self.parent,
         }
     }
 

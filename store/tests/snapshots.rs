@@ -26,6 +26,15 @@ fn read(d: &mut Mem, p: &Place) -> Option<Box<Block>> {
     d.read(p.block(), &mut b).is_ok().then_some(b)
 }
 
+/// Возвращает состояние к снимку `name`; оставленное — снимок `before`.
+fn rewind(s: &mut Store, d: &mut Mem, name: &str, before: &str) {
+    while !s.at_checkpoint() {
+        s.commit(d, true).unwrap();
+    }
+    let v = s.open_view(d, name).unwrap();
+    s.rewind(v, before, 7).unwrap();
+}
+
 /// Снимок цел: каталог, страницы и то, что сказано о нём самом.
 fn same(s: &mut Store, d: &mut Mem, snaps: &BTreeMap<String, Content>) {
     let names: Vec<String> = s.snapshots().iter().map(|x| x.name.clone()).collect();
@@ -37,11 +46,21 @@ fn same(s: &mut Store, d: &mut Mem, snaps: &BTreeMap<String, Content>) {
     }
 }
 
+/// Удаляет снимок; `false` — от него идут два состояния, и он остался.
+fn removes(s: &mut Store, d: &mut Mem, name: &str) -> bool {
+    match s.drop_snapshot(d, name) {
+        Ok(()) => true,
+        Err(Error::Shared) => false,
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
 /// Удаляет всё и проверяет, что место вернулось.
 fn empties(s: &mut Store, d: &mut Mem) {
-    while let Some(x) = s.snapshots().first() {
-        let name = x.name.clone();
-        s.drop_snapshot(d, &name).unwrap();
+    while !s.snapshots().is_empty() {
+        let names: Vec<String> = s.snapshots().iter().map(|x| x.name.clone()).collect();
+        let n = names.iter().filter(|n| removes(s, d, n)).count();
+        assert!(n > 0, "nothing can be removed");
     }
     for dir in ["a", "b", ""] {
         let Ok(id) = s.resolve(dir) else { continue };
@@ -107,6 +126,115 @@ fn snapshots_match_the_state_they_were_taken_from() {
     }
 }
 
+/// Возвраты к любым снимкам: состояния расходятся веткой, и удаление снимка
+/// отдаёт только то, чего нет ни у одного другого.
+#[test]
+fn returning_to_a_snapshot() {
+    for id in GUARDS {
+        let (mut branched, mut kept) = (0, 0);
+        for seed in 0..24 {
+            let mut d = Mem::new(MIN_BLOCKS);
+            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let (mut r, mut want) = (Rng(3000 + seed), Content::new());
+            let mut snaps: BTreeMap<String, Content> = BTreeMap::new();
+            let wide = [4, 300, 40_000][seed as usize % 3];
+            for i in 0..300 {
+                step(&mut s, &mut d, &mut want, &mut r, wide);
+                if r.below(6) == 0 {
+                    s.commit(&mut d, r.below(5) == 0).unwrap();
+                }
+                if r.below(20) == 0 && snaps.len() < 7 {
+                    let name = format!("s{i}");
+                    take(&mut s, &mut d, &name);
+                    snaps.insert(name, want.clone());
+                }
+                if r.below(15) == 0 && !snaps.is_empty() && snaps.len() < 8 {
+                    let n = r.below(snaps.len() as u64) as usize;
+                    let name = snaps.keys().nth(n).unwrap().clone();
+                    let before = format!("b{i}");
+                    rewind(&mut s, &mut d, &name, &before);
+                    let left = std::mem::replace(&mut want, snaps[&name].clone());
+                    snaps.insert(before, left);
+                    // Менять можно сразу, ещё до фиксации.
+                    if r.below(2) == 0 {
+                        step(&mut s, &mut d, &mut want, &mut r, wide);
+                    }
+                    s.commit(&mut d, r.below(2) == 0).unwrap();
+                    s.verify(&mut d).unwrap();
+                    check(&mut s, &mut d, &want);
+                    same(&mut s, &mut d, &snaps);
+                }
+                if r.below(18) == 0 && !snaps.is_empty() {
+                    let n = r.below(snaps.len() as u64) as usize;
+                    let name = snaps.keys().nth(n).unwrap().clone();
+                    if removes(&mut s, &mut d, &name) {
+                        snaps.remove(&name);
+                    } else {
+                        kept += 1;
+                        s.commit(&mut d, false).unwrap();
+                    }
+                    s.verify(&mut d).unwrap();
+                    same(&mut s, &mut d, &snaps);
+                }
+                branched += usize::from(s.branched());
+                if i % 50 == 49 {
+                    // Каждый блок встречается один раз, и лишних нет.
+                    while !s.at_checkpoint() {
+                        s.commit(&mut d, true).unwrap();
+                    }
+                    let mut w = s.scrub().unwrap();
+                    let mut met = std::collections::BTreeSet::new();
+                    walk(&mut s, &mut d, &mut w, 40, |_, _, p| {
+                        assert!(met.insert(p.block()), "met twice");
+                    });
+                    assert_eq!(s.scrub_end(&w), Ok(Some(0)));
+                    s = mount(&mut d);
+                    s.verify(&mut d).unwrap();
+                    check(&mut s, &mut d, &want);
+                    same(&mut s, &mut d, &snaps);
+                }
+            }
+            empties(&mut s, &mut d);
+        }
+        assert!(branched > 500 && kept > 5, "{branched} {kept}");
+    }
+}
+
+/// Диск с веткой снимков прежнее ядро не открывает, а с цепочкой — открывает.
+#[test]
+fn a_branch_changes_the_mark_until_it_is_gone() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+    let mark = |s: &Store| s.superblock().0[..8].to_vec();
+    for (name, len) in [("a", 1), ("b", 2)] {
+        s.create(ROOT, &"f".repeat(len), Kind::File, 0).unwrap();
+        take(&mut s, &mut d, name);
+    }
+    assert_eq!(mark(&s), b"WSOSST01");
+    while !s.at_checkpoint() {
+        s.commit(&mut d, true).unwrap();
+    }
+    let v = s.view("a").unwrap();
+    assert!(matches!(s.rewind(v, "c", 7), Err(Error::Invalid(_))));
+    let v = s.open_view(&mut d, "a").unwrap();
+    assert_eq!(s.rewind(v, "b", 7), Err(Error::Exists));
+    assert!(s.resolve("ff").is_ok() && !s.branched());
+    rewind(&mut s, &mut d, "a", "c");
+    s.commit(&mut d, false).unwrap();
+    assert!(s.branched() && s.resolve("ff").is_err());
+    assert_eq!(mark(&s), b"WSOSST02");
+    let mut s = mount(&mut d);
+    assert!(s.branched() && s.resolve("f").is_ok());
+    // От `a` идут `b` и нынешнее состояние, от `b` — `c`.
+    assert_eq!(s.drop_begin("a"), Err(Error::Shared));
+    s.drop_snapshot(&mut d, "b").unwrap();
+    assert_eq!(s.drop_begin("a"), Err(Error::Shared));
+    assert!(s.branched());
+    s.drop_snapshot(&mut d, "c").unwrap();
+    assert_eq!(mark(&s), b"WSOSST01");
+    s.verify(&mut d).unwrap();
+}
+
 /// Удаление по шагу, между шагами — правки, фиксации и удаление файлов.
 #[test]
 fn a_snapshot_goes_while_the_store_changes() {
@@ -123,10 +251,19 @@ fn a_snapshot_goes_while_the_store_changes() {
                 let name = format!("s{i}");
                 take(&mut s, &mut d, &name);
                 snaps.insert(name, want.clone());
+                // У половины прогонов снимок продолжают несколько состояний.
+                if seed % 2 == 1 {
+                    let to = format!("s{}", r.below(i + 1));
+                    let before = format!("b{i}");
+                    rewind(&mut s, &mut d, &to, &before);
+                    let left = std::mem::replace(&mut want, snaps[&to].clone());
+                    snaps.insert(before, left);
+                    s.commit(&mut d, false).unwrap();
+                }
             }
-            let name = format!("s{}", r.below(3));
-            s.drop_begin(&name).unwrap();
-            assert_eq!(s.drop_begin("s0"), Err(Error::Busy));
+            let mut names = snaps.keys().filter(|n| s.drop_begin(n) != Err(Error::Shared));
+            let name = names.next().expect("nothing can be removed").clone();
+            assert_eq!(s.drop_begin(&name), Err(Error::Busy));
             assert_eq!(s.pin(), Err(Error::Busy));
             loop {
                 match s.drop_next(1 + r.below(40) as usize).unwrap() {
@@ -196,10 +333,22 @@ fn a_crash_keeps_or_drops_a_snapshot_whole() {
                     snaps.insert(name, want.clone());
                     s.commit(&mut d, false).unwrap();
                     states.push((s.generation(), want.clone(), snaps.clone()));
+                } else if round % 4 == 1 && !snaps.is_empty() {
+                    while !s.at_checkpoint() {
+                        s.commit(&mut d, true).unwrap();
+                        states.push((s.generation(), want.clone(), snaps.clone()));
+                    }
+                    let n = r.below(snaps.len() as u64) as usize;
+                    let name = snaps.keys().nth(n).unwrap().clone();
+                    rewind(&mut s, &mut d, &name, &format!("b{round}"));
+                    let left = std::mem::replace(&mut want, snaps[&name].clone());
+                    snaps.insert(format!("b{round}"), left);
+                    s.commit(&mut d, false).unwrap();
+                    states.push((s.generation(), want.clone(), snaps.clone()));
                 } else if round % 7 == 5 && !snaps.is_empty() {
-                    let name = snaps.keys().next().unwrap().clone();
                     let before = snaps.clone();
-                    s.drop_snapshot(&mut d, &name).unwrap();
+                    let mut names = snaps.keys().filter(|n| removes(&mut s, &mut d, n));
+                    let name = names.next().expect("nothing can be removed").clone();
                     snaps.remove(&name);
                     let from = states.last().unwrap().0;
                     for g in from + 1..s.generation() {

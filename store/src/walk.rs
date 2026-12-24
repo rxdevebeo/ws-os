@@ -120,6 +120,14 @@ impl View {
         &self.snapshot
     }
 
+    pub(crate) fn take_index(&mut self) -> Option<Index> {
+        self.index.take()
+    }
+
+    pub(crate) fn into_tables(self) -> [Table; 2] {
+        self.tables
+    }
+
     pub fn row(&self, id: u32) -> Result<Row, Error> {
         self.tables[0].row(id)
     }
@@ -390,11 +398,14 @@ impl Walk {
 pub(crate) struct Doomed {
     /// Поколение удаляемого снимка; 0 — место, найденное проверкой.
     pub generation: u64,
-    /// Поколение снимка перед ним.
+    /// Поколение снимка, от которого шёл он.
     floor: u64,
     own: Option<Box<View>>,
-    /// Следующий снимок; `None` — рабочее состояние.
+    /// Снимок, который идёт от него.
     next: Option<Box<View>>,
+    /// От него идёт рабочее состояние. Нет и этого — сверять не с кем: всё,
+    /// чего не было раньше, только его.
+    live: bool,
     cursor: Cursor,
     pub bits: Bitmap,
     pub ready: bool,
@@ -494,6 +505,9 @@ impl Store {
     /// Дальше — [`Store::drop_next`], пока не [`Progress::Done`], и
     /// контрольные точки, пока [`Store::dropping`]: до последней снимок цел и
     /// переживёт сбой. Удаляется по одному.
+    ///
+    /// Снимок, от которого идут два состояния ([`Store::rewind`]), удалить
+    /// нельзя, [`Error::Shared`]: их общие блоки узнаются по его поколению.
     pub fn drop_begin(&mut self, name: &str) -> Result<(), Error> {
         self.idle()?;
         let i = self.find(name)?;
@@ -501,17 +515,28 @@ impl Store {
             return Err(Error::Busy);
         }
         let view = |s: &Snapshot| Box::new(View::new(s));
-        let before = i.checked_sub(1).and_then(|i| self.snapshots.get(i));
+        let own = &self.snapshots[i];
+        let live = self.parent == own.generation;
+        if self.heirs(own).count() + usize::from(live) > 1 {
+            return Err(Error::Shared);
+        }
+        let next = self.heirs(own).next();
         self.doomed = Some(Doomed {
-            generation: self.snapshots[i].generation,
-            floor: before.map_or(0, |s| s.generation),
-            own: Some(view(&self.snapshots[i])),
-            next: self.snapshots.get(i + 1).map(view),
+            generation: own.generation,
+            floor: own.parent,
+            own: Some(view(own)),
+            next: next.map(view),
+            live,
             cursor: Cursor::new(self.blocks),
             bits: Bitmap::new(self.blocks)?,
             ready: false,
         });
         Ok(())
+    }
+
+    /// Снимки, которые идут от этого.
+    pub fn heirs<'a>(&'a self, of: &'a Snapshot) -> impl Iterator<Item = &'a Snapshot> {
+        self.snapshots.iter().filter(|s| s.parent == of.generation)
     }
 
     /// Бросает начатое удаление: снимок остаётся.
@@ -546,11 +571,12 @@ impl Store {
             }
         }
         let live = [&self.table, &self.names];
-        let next = d.next.as_ref().map_or(live, |v| v.tables.each_ref());
+        let next = d.next.as_ref().map(|v| v.tables.each_ref());
+        let next = next.or(d.live.then_some(live));
         let r = match &d.own {
             Some(v) => {
                 let (own, c) = (v.tables.each_ref(), &mut d.cursor);
-                step(&mut self.nodes, own, Some(next), d.floor, c, max)?
+                step(&mut self.nodes, own, next, d.floor, c, max)?
             }
             None => Progress::Done,
         };
@@ -730,8 +756,9 @@ impl Store {
             }
             Scope::All { stage, overlay } => (stage, overlay),
         };
-        let before = stage.checked_sub(1).and_then(|i| self.snapshots.get(i));
-        let floor = w.floor.max(before.map_or(0, |s| s.generation));
+        // Не новее снимка, от которого состояние идёт, — уже пройдено с ним.
+        let from = self.snapshots.get(*stage).map_or(self.parent, |s| s.parent);
+        let floor = w.floor.max(from);
         if let Some(s) = self.snapshots.get(*stage) {
             let mut done = s.generation <= floor;
             if !done {
@@ -876,6 +903,7 @@ impl Store {
                 floor: 0,
                 own: None,
                 next: None,
+                live: false,
                 cursor: Cursor::new(0),
                 bits,
                 ready: true,

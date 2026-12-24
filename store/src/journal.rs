@@ -125,6 +125,10 @@ pub(crate) fn decode(b: &Block, wide: bool) -> Result<Record, Error> {
 }
 
 const MAGIC: &[u8; 8] = b"WSOSST01";
+/// Состояние вернули к старому снимку ([`crate::Store::rewind`]), и снимки
+/// больше не идут цепочкой. Ядро, которое об этом не знает, считало бы место
+/// неверно: такой том для него чужой.
+const BRANCHED: &[u8; 8] = b"WSOSST02";
 
 /// Суперблоки: пара в начале и пара на 64 МиБ. Слот — место в паре.
 pub(crate) const SUPERS: [[u64; 2]; 2] = [[0, 16384], [1, 16385]];
@@ -138,6 +142,8 @@ pub struct Snapshot {
     pub generation: u64,
     /// Блоков, занятых хранилищем при создании.
     pub blocks: u64,
+    /// Поколение снимка, от которого пошло это состояние; 0 — такого нет.
+    pub(crate) parent: u64,
     pub(crate) inner: [Inner; 2],
 }
 
@@ -166,6 +172,7 @@ impl Snapshot {
             created: u64_at(b, 40) as i64,
             generation: u64_at(b, 48),
             blocks: u64_at(b, 56),
+            parent: 0,
             inner: [0, 1].map(|i| Inner::get(&b[64 + i * INNER..])),
         })
     }
@@ -197,6 +204,8 @@ pub(crate) struct Super {
     /// Половина осталась одна после этого поколения; 0 — нет.
     pub alone: u64,
     pub snapshots: Vec<Snapshot>,
+    /// Поколение снимка, от которого идёт состояние; 0 — такого нет.
+    pub parent: u64,
 }
 
 pub(crate) enum Found {
@@ -207,10 +216,42 @@ pub(crate) enum Found {
     Zero,
 }
 
+/// Место снимка поколения `g` в списке, с единицы; 0 — такого нет.
+fn place(all: &[Snapshot], g: u64) -> u8 {
+    let i = all.iter().position(|s| s.generation == g);
+    i.map_or(0, |i| i as u8 + 1)
+}
+
 impl Super {
+    /// Каждый снимок — продолжение предыдущего, а состояние — последнего.
+    pub fn is_chain(&self) -> bool {
+        let mut before = 0;
+        let all = self.snapshots.iter().map(|s| (s.parent, s.generation));
+        all.chain([(self.parent, 0)]).all(|(parent, g)| {
+            let ok = parent == before;
+            before = g;
+            ok
+        })
+    }
+
+    /// Убирает снимок поколения `gone`: его продолжения идут теперь от того,
+    /// от которого шёл он.
+    pub fn forget(&mut self, gone: u64) {
+        let parent = self.snapshots.iter().find(|s| s.generation == gone);
+        let Some(parent) = parent.map(|s| s.parent) else {
+            return;
+        };
+        self.snapshots.retain(|s| s.generation != gone);
+        let all = self.snapshots.iter_mut().map(|s| &mut s.parent);
+        for p in all.chain([&mut self.parent]).filter(|p| **p == gone) {
+            *p = parent;
+        }
+    }
+
     pub fn encode(&self) -> Box<Block> {
         let mut b = Box::new([0u8; BLOCK]);
-        b[..8].copy_from_slice(MAGIC);
+        let chain = self.is_chain();
+        b[..8].copy_from_slice(if chain { MAGIC } else { BRANCHED });
         b[8] = self.guard;
         b[9] = self.unfinished.into();
         b[10] = self.snapshots.len() as u8;
@@ -221,17 +262,23 @@ impl Super {
         b[80..96].copy_from_slice(&self.mirror);
         b[96..104].copy_from_slice(&self.alone.to_le_bytes());
         let places = b[SNAPSHOTS..].as_chunks_mut::<SNAPSHOT>().0;
-        self.snapshots
-            .iter()
-            .zip(places)
-            .for_each(|(s, b)| s.put(b));
+        self.snapshots.iter().zip(places).for_each(|(s, b)| {
+            s.put(b);
+            if !chain {
+                b[1] = place(&self.snapshots, s.parent);
+            }
+        });
+        if !chain {
+            b[12] = place(&self.snapshots, self.parent);
+        }
         let h = hash(0, &b[..BLOCK - 8]);
         b[BLOCK - 8..].copy_from_slice(&h.to_le_bytes());
         b
     }
 
     pub fn decode(b: &Block) -> Found {
-        if &b[..8] != MAGIC {
+        let chain = &b[..8] == MAGIC;
+        if !chain && &b[..8] != BRANCHED {
             return if b.iter().all(|&x| x == 0) {
                 Found::Zero
             } else {
@@ -243,9 +290,25 @@ impl Super {
         }
         let snapshots = b[SNAPSHOTS..].as_chunks::<SNAPSHOT>().0.iter();
         let snapshots = snapshots.take(b[10].into()).map(|b| Snapshot::get(b));
-        let Some(snapshots) = snapshots.collect::<Option<Vec<_>>>() else {
+        let Some(mut snapshots) = snapshots.collect::<Option<Vec<_>>>() else {
             return Found::Damaged;
         };
+        let mut parent = 0;
+        for i in 0..=snapshots.len() {
+            let from = match (chain, i == snapshots.len()) {
+                (true, _) => i,
+                (_, true) => b[12].into(),
+                _ => b[SNAPSHOTS + i * SNAPSHOT + 1].into(),
+            };
+            if from > i {
+                return Found::Damaged;
+            }
+            let g = from.checked_sub(1).map_or(0, |i| snapshots[i].generation);
+            match snapshots.get_mut(i) {
+                Some(s) => s.parent = g,
+                None => parent = g,
+            }
+        }
         let mut mirror = [0; 16];
         mirror.copy_from_slice(&b[80..96]);
         Found::Super(Super {
@@ -255,6 +318,7 @@ impl Super {
             mirror,
             alone: u64_at(b, 96),
             snapshots,
+            parent,
             generation: u64_at(b, 16),
             blocks: u64_at(b, 24),
             head: Ptr::get(&b[32..], true),

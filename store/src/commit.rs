@@ -37,6 +37,7 @@ impl<B> Plan<B> {
         let alone = store.generation();
         let mut s = store.describe(self.next.generation, self.next.head);
         s.snapshots.clone_from(&self.next.snapshots);
+        s.parent = self.next.parent;
         s.alone = alone;
         self.next.mirror = Some(Mirror { alone, ..m });
         self.superblock = s.encode();
@@ -54,6 +55,7 @@ pub struct Pending {
     inner: [Vec<(u32, Ptr)>; 2],
     chain: Vec<Ptr>,
     snapshots: Vec<Snapshot>,
+    parent: u64,
     mirror: Option<Mirror>,
     /// Блоки плана, кроме карт групп.
     taken: Vec<u64>,
@@ -324,7 +326,7 @@ impl Store {
         if let Some(x) = &self.doomed
             && folded.as_ref().is_some_and(|f| f.sweep)
         {
-            state.snapshots.retain(|s| s.generation != x.generation);
+            state.forget(x.generation);
         }
         let superblock = state.encode();
         let next = Pending {
@@ -335,6 +337,7 @@ impl Store {
             inner,
             chain: links,
             snapshots: state.snapshots,
+            parent: state.parent,
             mirror: self.mirror,
             taken: Vec::new(),
             released: Vec::new(),
@@ -594,7 +597,8 @@ impl Store {
             t.overlay.extend(new);
             t.dirty.clear();
         }
-        (self.snapshots, self.mirror) = (next.snapshots, next.mirror);
+        (self.snapshots, self.parent) = (next.snapshots, next.parent);
+        self.mirror = next.mirror;
         if let Some(f) = next.folded {
             if let Some(mut x) = self.doomed.take_if(|_| f.sweep) {
                 x.bits.merge(&self.used, |b, used| b & used);
