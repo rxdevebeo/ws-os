@@ -907,8 +907,11 @@ impl State {
             self.map.remove(&k);
         }
         if let Some(i) = self.inodes.get_mut(&ino) {
-            let gone = i.dirty.split_off(&first).len() + i.queue.split_off(&first).len();
-            self.dirty = self.dirty.saturating_sub(gone as u64);
+            let gone = (i.dirty.split_off(&first).len() + i.queue.split_off(&first).len()) as u64;
+            self.dirty = self.dirty.saturating_sub(gone);
+            if let Some(u) = self.areas.get_mut(&i.area) {
+                u.fresh = u.fresh.saturating_sub(gone);
+            }
         }
     }
 }
@@ -2166,6 +2169,11 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
     let any = state(|s| s.enqueue(all, files))?;
     let pin = all && archive::wanted();
     if !any && !pin && owed.is_empty() && !on_store(|s| s.dirty()).await? {
+        if all {
+            // Писать нечего — и ждать этого нечего: запись в [`admit`] иначе
+            // крутилась бы на неверном счёте вечно.
+            state(|s| s.areas.values_mut().for_each(|u| u.fresh = 0))?;
+        }
         return Ok(Done::Nothing);
     }
     let half = LEAVES.load(Ordering::Relaxed) / 2;
@@ -2176,8 +2184,7 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
             let (parts, more) = s.snapshot(all, files, half);
             let shares = s.shares(&parts);
             for (area, u) in &mut s.areas {
-                // Страницы, отрезанные до фиксации, вычесть некому: полная
-                // начинает счёт заново.
+                // Полная фиксация начинает счёт заново.
                 u.fresh = match shares.get(area) {
                     _ if all && !more => 0,
                     taken => u.fresh.saturating_sub(taken.copied().unwrap_or(0)),

@@ -143,6 +143,11 @@ part_rules() {
     out=$(get /rules) || fail "/rules: $out"
     [[ $out == ok ]] || fail "правила: $out"
     echo "ok   правила: место записи, усечение, замена открытого файла, каталоги, коды ошибок"
+    # Рядом есть сосед (other): отрезанное до фиксации прежде копилось в счёте
+    # несохранённого, и следующая запись ждала вечно.
+    out=$(get "/trimmed?mib=100" 300) || fail "/trimmed: запись после усечения не кончилась: $out"
+    [[ $out == ok ]] || fail "/trimmed: $out"
+    echo "ok   запись после усечения и fsync не ждёт отрезанного"
     for seed in 1 2 3; do
         out=$(get "/model?seed=$seed&n=${STEPS:-2500}") || fail "/model: $out"
         [[ $out == ok ]] || fail "случайные вызовы: $out"

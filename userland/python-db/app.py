@@ -223,6 +223,19 @@ def model(q):
     return "ok" if not failed else "\n".join(failed)
 
 
+def trimmed(q):
+    """Запись, отрезанная до фиксации, не остаётся на счету программы."""
+    path = f"{ROOT}/trimmed"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+    for _ in range(int(q["mib"])):
+        os.pwrite(fd, b"t" * (1 << 20), 0)
+        os.ftruncate(fd, 0)
+        os.fsync(fd)
+    os.close(fd)
+    os.unlink(path)
+    return "ok"
+
+
 def page(n, version):
     """Страница, по которой видно её место и версию."""
     head = b"%016d%016d" % (n, version)
@@ -460,7 +473,7 @@ def shared(q):
     return "ok"
 
 
-ROUTES = {"/eat": eat, "/shared": shared, "/rules": rules, "/model": model, "/big": big, "/torn": torn, "/sqlite": lite,
+ROUTES = {"/eat": eat, "/shared": shared, "/rules": rules, "/model": model, "/trimmed": trimmed, "/big": big, "/torn": torn, "/sqlite": lite,
           "/rollback": rollback, "/fill": fill, "/unlinked": unlinked, "/ls": ls, "/ready": lambda _: "ok"}
 
 
