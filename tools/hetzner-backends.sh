@@ -209,8 +209,8 @@ case $cmd in
 up) up_all ;;
 down) down_all ;;
 linux | rebuild | deploy | bench | scenario | services | table) "$cmd" "$@" ;;
-log) console log 2000 ;;
-console) console "$@" ;;
+log) ip=${ip:-$(address)}; console log 2000 ;;
+console) ip=${ip:-$(address)}; console "$@" ;;
 # Сервер с базами пропал из частной сети и вернулся.
 link) on "$db_ip" "dev=\$(ip -o link | awk '/enp7s0|ens10/ { sub(\":\", \"\", \$2); print \$2; exit }'); ip link set \$dev $1; [ $1 = down ] || networkctl reconfigure \$dev" ;;
 # Кадры теряются молча, в обе стороны.
