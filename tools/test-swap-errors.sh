@@ -3,6 +3,8 @@
 # QEMU с пробой 20 с (FEATURES=short-trial): app и near за входной точкой.
 #   - near отдаёт 500 и ходит на запрещённый адрес и до, и после подмены —
 #     выпуск v2, который чинит app, подтверждается сам;
+#   - один клиент на пробе v2 долбит путь, на котором app всегда отвечает 500:
+#     сама программа исправна, и выпуск он не откатывает;
 #   - v3: app начинает отдавать 500 — назад к v2, в причине имя app;
 #   - v4: near ходит на новый запрещённый адрес — проба ждёт
 #     release confirm, в причине имя near;
@@ -35,7 +37,7 @@ app() { # app ВЕРСИЯ → каталог
     local d=$work/app-$1
     mkdir -p "$d"
     cat >"$d/app.js" <<EOF
-Bun.serve({ port: Number(process.env.PORT), fetch: () => new Response("$1", { status: "$1" === "v3" ? 500 : 200 }) });
+Bun.serve({ port: Number(process.env.PORT), fetch: (r) => new Response("$1", { status: "$1" === "v3" || r.url.endsWith("/bad") ? 500 : 200 }) });
 if ("$1" === "v7") setTimeout(() => process.exit(1), 10000);
 EOF
     cat >"$d/near.js" <<EOF
@@ -113,6 +115,10 @@ load=$!
 sleep 20
 
 deploy v2
+for ((k = 0; k < 150; k++)); do
+    curl --silent --max-time 10 --output /dev/null "$app_url/bad" || true
+done
+wait_lines 1 "WARNING: app: .*only a few clients got them and GET / works"
 for ((i = 0; i < 120; i++)); do
     console release | grep -q trial || break
     sleep 1

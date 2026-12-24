@@ -249,6 +249,16 @@ async fn probe(port: u16, generation: u32, path: &str) -> Answer {
     }
 }
 
+/// Чем плох ответ экземпляра на `GET path` ядра: 5xx или молчание. `None` —
+/// ответ есть, и ошибается не программа.
+pub async fn failing(port: u16, generation: u32, path: &str) -> Option<String> {
+    match probe(port, generation, path).await {
+        Answer::Status(s) if s >= 500 => Some(format!("HTTP {s}")),
+        Answer::Silent(why) => Some(why),
+        Answer::Status(_) | Answer::Busy => None,
+    }
+}
+
 /// Отвечает ли экземпляр хоть чем-то на `GET path` ядра.
 pub async fn answers(port: u16, generation: u32, path: &str) -> bool {
     match probe(port, generation, path).await {

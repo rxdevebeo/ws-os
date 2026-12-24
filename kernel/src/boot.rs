@@ -741,7 +741,7 @@ async fn confirm(epoch: u64) {
         }
         // Во время `release set` и `release live` судить нечего: проба вот-вот
         // станет чужой, а у нового выпуска свой срок.
-        if let Some(why) = crate::swap::errors_bad()
+        if let Some(why) = crate::swap::errors_checked().await
             && crate::release::trial_running()
             && crate::release::begin().is_ok()
         {

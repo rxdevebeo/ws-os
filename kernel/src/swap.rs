@@ -66,6 +66,7 @@ use crate::sync::IrqMutex;
 use crate::user;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::net::IpAddr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use wsos_manifest::commands::{Code, Refusal};
 
@@ -100,6 +101,34 @@ const ERROR_MIN_RESPONSES: u64 = 20;
 /// «До подмены» — последние столько минут, в мкс, до двух таких сроков.
 const BEFORE_US: u64 = 300_000_000;
 
+/// Ошибки достались меньшему числу клиентов — их мог вызвать один клиент
+/// запросами, на которых ошибается и исправный выпуск. Тогда о программе судит
+/// опрос ядра ([`proven`]), а не доля.
+const ERROR_MIN_CLIENTS: u32 = 5;
+/// Опросов подряд, и все неудачные, чтобы признать программу неисправной.
+const PROBES: u32 = 3;
+const PROBE_PAUSE_MS: u64 = 1_000;
+
+/// Разные клиенты (адрес IPv4 или сеть /64 IPv6) — отметками в битовой карте:
+/// их может быть сколько угодно, а место и работа на ответ постоянны.
+/// Совпавшие отметки число только уменьшают.
+#[derive(Clone, Copy, Default)]
+struct Clients([u64; 16]);
+
+impl Clients {
+    fn add(&mut self, client: IpAddr) {
+        let h = match client {
+            IpAddr::V4(a) => wsos_store::hash(4, &a.octets()),
+            IpAddr::V6(a) => wsos_store::hash(6, &a.octets()[..8]),
+        };
+        self.0[(h >> 6) as usize % self.0.len()] |= 1 << (h & 63);
+    }
+
+    fn count(&self) -> u32 {
+        self.0.iter().map(|w| w.count_ones()).sum()
+    }
+}
+
 /// Ответы программы: все и ошибки (её 5xx, 502/504 входной точки).
 #[derive(Clone, Copy, Default)]
 struct Count {
@@ -123,6 +152,13 @@ struct Answers {
     total: Count,
     marks: [Count; 2],
     marked_us: u64,
+    /// Клиенты с последнего [`answers_now`]: все и получившие ошибку.
+    clients: Clients,
+    failed: Clients,
+    /// Опрос этого срока показал, что программа неисправна.
+    broken: bool,
+    /// О всплеске, который выпуск не откатил, уже сказано.
+    warned: bool,
 }
 
 struct Before {
@@ -136,7 +172,7 @@ struct Before {
 static ANSWERS: IrqMutex<Vec<Answers>> = IrqMutex::new("program answers", Vec::new());
 
 /// Ответ программы с внешним портом `port` ([`wsos_gateway::Env::answered`]).
-pub fn answered(port: u16, error: bool) {
+pub fn answered(port: u16, client: IpAddr, error: bool) {
     let now = crate::time::uptime_us();
     let mut all = ANSWERS.lock();
     let i = match all.iter().position(|a| a.port == port) {
@@ -147,6 +183,10 @@ pub fn answered(port: u16, error: bool) {
                 total: Count::default(),
                 marks: [Count::default(); 2],
                 marked_us: now,
+                clients: Clients::default(),
+                failed: Clients::default(),
+                broken: false,
+                warned: false,
             });
             all.len() - 1
         }
@@ -158,32 +198,96 @@ pub fn answered(port: u16, error: bool) {
     }
     a.total.all += 1;
     a.total.errors += u64::from(error);
+    a.clients.add(client);
+    if error {
+        a.failed.add(client);
+    }
 }
 
+/// Отсчёт для [`worse_than`]: клиенты и опросы — тоже с этого места.
 fn answers_now() -> Vec<Before> {
-    let all = ANSWERS.lock();
-    all.iter()
-        .map(|a| Before {
-            port: a.port,
-            at: a.total,
-            recent: a.total.since(a.marks[0]),
+    let mut all = ANSWERS.lock();
+    all.iter_mut()
+        .map(|a| {
+            (a.clients, a.failed) = Default::default();
+            (a.broken, a.warned) = (false, false);
+            Before {
+                port: a.port,
+                at: a.total,
+                recent: a.total.since(a.marks[0]),
+            }
         })
         .collect()
 }
 
-/// Программа подменённого выпуска, у которой доля ошибок выше порога: текст
-/// причины. `None` — подмены на пробе нет или ошибок мало. Программа,
-/// которая ошибалась так же и до подмены, выпуск не откатывает: он может
-/// быть тем, что лечит другую (блок Ж).
+/// Программа, у которой ошибок стало больше.
+struct Worse {
+    port: u16,
+    why: String,
+    /// Причина ясна и без опроса: ошибки у многих клиентов, или опрос уже был.
+    sure: bool,
+}
+
+/// Подтверждает [`worse_than`]: ошибки у немногих клиентов — опросом
+/// программы. Сама она отвечает — выпуск исправен, а владельцу — строка.
+async fn proven(found: Worse) -> Option<String> {
+    let Worse { port, why, sure } = found;
+    if sure {
+        return Some(why);
+    }
+    let path = apps::health_path(port);
+    let generation = apps::live();
+    let mut last = String::new();
+    for i in 0..PROBES {
+        if i != 0 {
+            crate::timer::sleep_ms(PROBE_PAUSE_MS).await;
+        }
+        match crate::readiness::failing(port, generation, path).await {
+            Some(what) => last = what,
+            None => {
+                let first = ANSWERS.lock().iter_mut().find(|a| a.port == port).is_some_and(|a| {
+                    a.broken = false;
+                    !core::mem::replace(&mut a.warned, true)
+                });
+                if first {
+                    log!(
+                        "swap",
+                        "WARNING: {why}; only a few clients got them and GET {path} works: the release is not reverted, see the log"
+                    );
+                }
+                return None;
+            }
+        }
+    }
+    if let Some(a) = ANSWERS.lock().iter_mut().find(|a| a.port == port) {
+        a.broken = true;
+    }
+    Some(alloc::format!("{why}; GET {path}: {last}"))
+}
+
+/// Программа подменённого выпуска, у которой доля ошибок выше порога и это
+/// вина выпуска, а не одного клиента: текст причины. `None` — подмены на
+/// пробе нет или ошибок мало. Программа, которая ошибалась так же и до
+/// подмены, выпуск не откатывает: он может быть тем, что лечит другую
+/// (блок Ж).
 pub fn errors_bad() -> Option<String> {
+    since_switch().filter(|w| w.sure).map(|w| w.why)
+}
+
+/// То же, а ошибки у немногих клиентов проверяет опросом ([`proven`]).
+pub async fn errors_checked() -> Option<String> {
+    proven(since_switch()?).await
+}
+
+fn since_switch() -> Option<Worse> {
     let previous = PREVIOUS.lock();
     worse_than(&previous.as_ref()?.answers, "the switch")
 }
 
 /// Программа, у которой с отсчёта `before` (`what`) ошибок стало больше.
-fn worse_than(before: &[Before], what: &str) -> Option<String> {
+fn worse_than(before: &[Before], what: &str) -> Option<Worse> {
     let all = ANSWERS.lock();
-    all.iter().find_map(|a| {
+    let mut found = all.iter().filter_map(|a| {
         let b = before.iter().find(|b| b.port == a.port);
         let n = a.total.since(b.map_or(Count::default(), |b| b.at));
         let old = b.map_or(Count::default(), |b| b.recent);
@@ -196,11 +300,25 @@ fn worse_than(before: &[Before], what: &str) -> Option<String> {
         }
         let m = apps::get()?;
         let name = m.programs.iter().find(|p| p.port == Some(a.port))?;
-        Some(alloc::format!(
-            "{}: {} of {} responses since {what} are errors (5xx, 502/504), more than {ERROR_PCT}% and than before it ({} of {})",
-            name.process.name, n.errors, n.all, old.errors, old.all
-        ))
-    })
+        let (failed, clients) = (a.failed.count(), a.clients.count());
+        let wide = failed >= ERROR_MIN_CLIENTS
+            && u64::from(failed) * 100 > u64::from(clients) * ERROR_PCT;
+        Some(Worse {
+            port: a.port,
+            why: alloc::format!(
+                "{}: {} of {} responses since {what} are errors (5xx, 502/504), more than {ERROR_PCT}% and than before it ({} of {})",
+                name.process.name, n.errors, n.all, old.errors, old.all
+            ),
+            sure: wide || a.broken,
+        })
+    });
+    // Ясный случай — вперёд: сомнительный у одной программы не должен
+    // заслонять поломку другой.
+    let first = found.next()?;
+    if first.sure {
+        return Some(first);
+    }
+    Some(found.find(|w| w.sure).unwrap_or(first))
 }
 
 static PREVIOUS: IrqMutex<Option<Previous>> = IrqMutex::new("previous generation", None);
@@ -244,7 +362,12 @@ async fn guard(ports: &[u16], held: &core::cell::Cell<Option<u64>>) {
     let before = answers_now();
     loop {
         crate::timer::sleep_ms(GUARD_POLL_MS).await;
-        if let Some(why) = worse_than(&before, "the migration started") {
+        let found = worse_than(&before, "the migration started");
+        let why = match found {
+            Some(found) => proven(found).await,
+            None => None,
+        };
+        if let Some(why) = why {
             log!(
                 "swap",
                 "WARNING: {why}: the migration breaks the running release, requests wait for the new one"

@@ -1191,7 +1191,9 @@ fn finish(client: &Client, report: &Report) -> i64 {
         return 0;
     };
     if let Some(error) = report.answered.filter(|_| request.target != 0) {
-        crate::swap::answered(request.target, error);
+        // За балансировщиком — клиент, которого назвал он, а не сам он.
+        let from = request.trace.client().unwrap_or(client.peer);
+        crate::swap::answered(request.target, from, error);
     }
     let mut tight = false;
     if let Some((mut flight, instance)) = request.admitted.take() {
