@@ -35,6 +35,7 @@ mod dev;
 mod devkeys;
 mod devtest;
 mod doctor;
+mod drill;
 mod edit;
 mod init;
 mod json;
@@ -139,6 +140,20 @@ Development:
       the log and metrics, --verify (WSOS_URL, WSOS_SSH_PORT) succeeds; at
       the end, the dev report summary. Exit code 1: a failure or profile/
       outbound denials
+  wsos drill [COPY.tar|DIR] [--db COPY.tar|DIR] --manifest M.toml --base DIR
+             [--app DIR] [--check URL|/path] [--verify COMMAND] [--online]
+             [--port-offset 9500] [--memory 2G] [--smp 2] [--dir .wsos]
+      a rehearsal of recovery: a new machine in QEMU gets the application and a
+      copy of its data, and the application must answer --check (default / on
+      the first port) with 2xx. COPY: /data, made by wsos backup or
+      tools/backups.py (DIR: the newest copy there); --db: /db, made by
+      ssh HOST db export. Use the release that made the copy: the same manifest
+      and code. The server is not contacted. Its keys and rules in the copy are
+      left out; secrets come from .wsos/secrets. The machine cannot connect
+      anywhere, so the application cannot mail your customers; --online: it can.
+      --verify gets WSOS_URL, WSOS_RESOLVE (for curl --resolve) and
+      WSOS_SSH_PORT. The data is erased from this computer afterwards, the log
+      of the machine stays in .wsos/drill. Exit code 1: the copy does not work
   wsos dev test --wsos [--quick] [--only WORD,...] [--list] [--strict]
       WS-OS's own failure scenarios from tools/scenarios.txt (blocks data,
       cause, partial; finding IDs like R4) one by one; logs in
@@ -437,6 +452,23 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 "net",
             ],
             &["fresh", "no-watch"],
+        )?),
+        "drill" => drill_cmd(&Args::parse_with(
+            rest,
+            &[
+                "db",
+                "manifest",
+                "app",
+                "base",
+                "dir",
+                "port-offset",
+                "listen",
+                "memory",
+                "smp",
+                "check",
+                "verify",
+            ],
+            &["online"],
         )?),
         "status" => {
             let a = Args::parse_with(rest, &[], &["json"])?;
@@ -962,6 +994,32 @@ fn dev_test(a: &Args) -> Result<(), Failure> {
     }
 }
 
+fn drill_cmd(a: &Args) -> Result<(), Failure> {
+    let data = match a.positional.as_slice() {
+        [] => None,
+        [one] => Some(PathBuf::from(one)),
+        _ => return Err(usage("drill: one copy of /data")),
+    };
+    let db = a.flag("db").map(PathBuf::from);
+    if data.is_none() && db.is_none() {
+        return Err(usage("drill: COPY.tar, a directory of copies or --db"));
+    }
+    let run = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR)).join("drill");
+    let mut dev = dev_options(a, None, run.clone(), run.join("data.img"), 9500)?;
+    dev.fresh = true;
+    dev.watch = false;
+    dev.echo = false;
+    dev.isolated = !a.on("online");
+    dev.qmp = Some(qmp::free_port()?);
+    Ok(drill::run(drill::Options {
+        dev,
+        data,
+        db,
+        check: a.flag("check").map(String::from),
+        verify: a.flag("verify").map(String::from),
+    })?)
+}
+
 /// `project` — каталог приложения `wsos try`: манифест, код и ключи в нём.
 fn dev_options(
     a: &Args,
@@ -1019,6 +1077,8 @@ fn dev_options(
         watch: !a.on("no-watch"),
         run,
         data,
+        disk: dev::DISK,
+        isolated: false,
         echo: true,
         qmp: None,
         platform: None,

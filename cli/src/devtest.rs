@@ -188,16 +188,14 @@ pub fn run(opts: Options) -> Result<u8, String> {
     let started = Instant::now();
     let dev = dev::prepare(opts.dev)?;
     let url = check_url(&dev, opts.check.as_deref())?;
-    let kvm = dev::kvm();
-    let app_timeout = dev::timeout("WSOS_DEV_APP_TIMEOUT", if kvm { 240 } else { 900 })?;
     let mut m = Machine {
         qmp: dev.opts.qmp.expect("qmp"),
-        // Загрузка с приложением: на KVM — секунды, на TCG — минуты; плюс
-        // пауза режима восстановления (1 минута).
-        boot_deadline: app_timeout,
+        boot_deadline: app_timeout()?,
         dev,
         qemu: None,
         url,
+        resolve: None,
+        success: false,
         verify: opts.verify,
     };
     note!("machine: log {}, app {}", m.dev.log_path().display(), m.url);
@@ -247,6 +245,12 @@ pub fn run(opts: Options) -> Result<u8, String> {
     Ok(if bad > 0 || code != 0 { 1 } else { 0 })
 }
 
+/// Загрузка с приложением: на KVM — секунды, на TCG — минуты; плюс пауза
+/// режима восстановления (1 минута).
+fn app_timeout() -> Result<Duration, String> {
+    dev::timeout("WSOS_DEV_APP_TIMEOUT", if dev::kvm() { 240 } else { 900 })
+}
+
 fn print_outcome(o: &Outcome) {
     match (&o.result, o.red) {
         (Ok(notes), false) => {
@@ -289,7 +293,13 @@ pub fn check_url(dev: &Dev, check: Option<&str>) -> Result<String, String> {
 
 /// Код ответа HTTP, 0 — нет ответа.
 pub fn http_status(url: &str) -> u16 {
+    status_at(url, None)
+}
+
+/// То же; `resolve` — адрес имени из `url`, как у `curl --resolve`.
+fn status_at(url: &str, resolve: Option<&str>) -> u16 {
     Command::new("curl")
+        .args(resolve.iter().flat_map(|r| ["--resolve", *r]))
         .args([
             "-sk",
             "-o",
@@ -313,19 +323,53 @@ fn metric(m: &BTreeMap<String, String>, key: &str) -> u64 {
     m.get(key).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
-struct Machine {
-    dev: Dev,
+/// Дольше приложение не отвечает «не тем» кодом, если ждут только успеха.
+const WRONG_ANSWER: Duration = Duration::from_secs(60);
+
+pub struct Machine {
+    pub dev: Dev,
     qemu: Option<Child>,
     qmp: u16,
     url: String,
+    /// Адрес имени сайта из `url` (`curl --resolve`).
+    resolve: Option<String>,
+    /// Годится только 2xx (`wsos drill`), а не всё, кроме 5xx.
+    success: bool,
     verify: Option<String>,
-    boot_deadline: Duration,
+    pub boot_deadline: Duration,
 }
 
 impl Machine {
+    /// Машина `wsos drill`: ещё не запущена, от приложения ждут 2xx.
+    pub fn for_drill(
+        dev: Dev,
+        url: String,
+        resolve: Option<String>,
+        verify: Option<String>,
+    ) -> Result<Machine, String> {
+        Ok(Machine {
+            qmp: dev.opts.qmp.ok_or("no QMP port")?,
+            boot_deadline: app_timeout()?,
+            dev,
+            qemu: None,
+            url,
+            resolve,
+            success: true,
+            verify,
+        })
+    }
+
+    fn good(&self, code: u16) -> bool {
+        if self.success { (200..300).contains(&code) } else { (1..500).contains(&code) }
+    }
+
+    fn status(&self) -> u16 {
+        status_at(&self.url, self.resolve.as_deref())
+    }
+
     /// Запустить QEMU и дождаться консоли. QEMU, вышедший до консоли
     /// (перезагрузка гостя при -no-reboot), запускается снова — до трёх раз.
-    fn boot(&mut self) -> Result<(), String> {
+    pub fn boot(&mut self) -> Result<(), String> {
         for _ in 0..3 {
             let mut q = self.dev.start_qemu()?;
             let up = self.dev.wait_console(&mut q);
@@ -346,7 +390,7 @@ impl Machine {
     }
 
     /// Дождаться выхода QEMU (перезагрузка, выключение).
-    fn wait_exit(&mut self, secs: u64) -> Result<(), String> {
+    pub fn wait_exit(&mut self, secs: u64) -> Result<(), String> {
         let Some(q) = self.qemu.as_mut() else {
             return Ok(());
         };
@@ -370,7 +414,7 @@ impl Machine {
             .is_some_and(|q| matches!(q.try_wait(), Ok(None)))
     }
 
-    fn stop(&mut self) {
+    pub fn stop(&mut self) {
         if self.running() {
             let _ = qmp::command(self.qmp, "quit", None);
             let _ = self.wait_exit(10);
@@ -387,11 +431,11 @@ impl Machine {
     }
 
     /// Длина лога сейчас: строки сценария — после неё.
-    fn mark(&self) -> u64 {
+    pub fn mark(&self) -> u64 {
         fs::metadata(self.dev.log_path()).map_or(0, |m| m.len())
     }
 
-    fn log_since(&self, mark: u64) -> String {
+    pub fn log_since(&self, mark: u64) -> String {
         let mut out = Vec::new();
         if let Ok(mut f) = fs::File::open(self.dev.log_path())
             && f.seek(SeekFrom::Start(mark)).is_ok()
@@ -401,13 +445,20 @@ impl Machine {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// Приложение ответило не 5xx. Время ожидания.
+    /// Приложение ответило годным кодом ([`Machine::good`]). Время ожидания.
     fn wait_app(&mut self) -> Result<Duration, String> {
         let start = Instant::now();
+        let mut wrong: Option<Instant> = None;
         loop {
-            let code = http_status(&self.url);
-            if (1..500).contains(&code) {
+            let code = self.status();
+            if self.good(code) {
                 return Ok(start.elapsed());
+            }
+            // 502–504 — от входной точки: программа ещё запускается.
+            if matches!(code, 0 | 502..=504) {
+                wrong = None;
+            } else if self.success && wrong.get_or_insert_with(Instant::now).elapsed() >= WRONG_ANSWER {
+                return Err(format!("{} answers {code}, and only 2xx is a success", self.url));
             }
             if !self.running() {
                 return Err("QEMU exited while waiting for the app".into());
@@ -430,7 +481,7 @@ impl Machine {
     /// Общее ожидание после сбоя: приложение отвечает, десять запросов без
     /// 5xx, том подключён (после загрузки) и без ошибок, проверка данных
     /// приложения. `extra` — заметки сценария.
-    fn settled(
+    pub fn settled(
         &mut self,
         mark: u64,
         booted: bool,
@@ -439,12 +490,7 @@ impl Machine {
         let waited = self.wait_app()?;
         let mut notes = vec![format!("answered after {} s", waited.as_secs())];
         notes.extend_from_slice(extra);
-        let codes: Vec<u16> = (0..10).map(|_| http_status(&self.url)).collect();
-        let bad: Vec<u16> = codes
-            .iter()
-            .copied()
-            .filter(|c| *c >= 500 || *c == 0)
-            .collect();
+        let bad: Vec<u16> = (0..10).map(|_| self.status()).filter(|c| !self.good(*c)).collect();
         if !bad.is_empty() {
             return Err(format!("after recovery: responses {bad:?} out of 10"));
         }
@@ -465,6 +511,7 @@ impl Machine {
         if let Some(cmd) = &self.verify {
             let status = shell(cmd)
                 .env("WSOS_URL", &self.url)
+                .env("WSOS_RESOLVE", self.resolve.as_deref().unwrap_or_default())
                 .env(
                     "WSOS_SSH_PORT",
                     self.dev.host_port(self.dev.manifest().ssh_port).unwrap_or(0).to_string(),
@@ -807,7 +854,10 @@ fn read_scenario_skip(reader: impl std::io::BufRead) -> std::io::Result<Option<S
 }
 
 fn tail(path: &Path, n: usize) -> String {
-    let text = fs::read_to_string(path).unwrap_or_default();
+    last_lines(&fs::read_to_string(path).unwrap_or_default(), n)
+}
+
+pub fn last_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..]
         .iter()
@@ -1082,6 +1132,8 @@ profile = \"bun\"
         let mut m = Machine {
             dev,
             qemu: None,
+            resolve: None,
+            success: false,
             qmp: 0,
             url: "http://127.0.0.1:1/".into(),
             verify: None,

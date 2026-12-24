@@ -187,10 +187,19 @@ fi
 # после диска тома (ядро берёт под выпуски последний пустой диск). С
 # DATA_BUS=scsi — следующий LUN того же контроллера, как тома Hetzner Cloud
 # (общая очередь virtio у тома и выпусков).
+# STORE_DISKS — диски хранилищ /files и /db при DATA_BUS=scsi, по одному в
+# строке: LUN между томом и выпусками.
+lun=1
+while [[ ${DATA_BUS:-blk} == scsi ]] && IFS= read -r store; do
+    [[ -n $store ]] || continue
+    data+=(-drive "if=none,id=store$lun,format=raw,cache=writeback,file=$store"
+        -device "scsi-hd,drive=store$lun,bus=scsi9.0,scsi-id=0,lun=$lun")
+    lun=$((lun + 1))
+done <<<"${STORE_DISKS:-}"
 if [[ -n ${RELEASE_DISK:-} ]]; then
     data+=(-drive if=none,id=releases,format=raw,cache=writeback,file="$RELEASE_DISK")
     if [[ ${DATA_BUS:-blk} == scsi && -n ${DATA_DISK:-} ]]; then
-        data+=(-device scsi-hd,drive=releases,bus=scsi9.0,scsi-id=0,lun=1)
+        data+=(-device scsi-hd,drive=releases,bus=scsi9.0,scsi-id=0,lun=$lun)
     elif [[ ${DATA_BUS:-blk} == nvme ]]; then
         [[ $MACHINE == q35 ]] || { echo "DATA_BUS=nvme: нужен q35" >&2; exit 2; }
         lba=${NVME_LBA:-512}

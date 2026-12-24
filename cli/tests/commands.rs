@@ -278,6 +278,14 @@ probe() {
 case "$mode:$cmd" in
   scenarios:uptime|watch:uptime)
     probe ;;
+  scenarios:db)
+    printf '/db: 4096 MiB\n  app: 1 names, 0 of 4096 MiB\n'
+    exit 0 ;;
+  scenarios:"volume import --replace"|scenarios:"db import --replace")
+    cp "$state/ssh-stdin" "$state/imported-${cmd%% *}"
+    if [ -n "${WSOS_FAKE_IMPORT_FAIL:-}" ]; then echo "$WSOS_FAKE_IMPORT_FAIL"; exit 1; fi
+    : > "$state/reboot"
+    exit 0 ;;
   scenarios:reboot)
     : > "$state/reboot"
     if [ -n "${WSOS_FAKE_FAIL_AFTER_REBOOT:-}" ]; then : > "$state/failboots"; fi
@@ -501,6 +509,8 @@ fn help_version_and_invalid_command_lines() {
         (&["rollback", "--no-reboot"][..], "missing HOST"),
         (&["confirm", "first", "second"][..], "unexpected arguments"),
         (&["backup", "--data-only"][..], "backup HOST FILE.tar"),
+        (&["drill"][..], "drill: COPY.tar, a directory of copies or --db"),
+        (&["drill", "a.tar", "b.tar"][..], "drill: one copy of /data"),
         (&["restore", "--system"][..], "restore HOST FILE.tar"),
         (&[][..], "wsos — the WS-OS developer command"),
         (
@@ -1640,6 +1650,118 @@ fn dev_test_machine_quick_scenarios_pass_with_fake_qmp() {
             actions.lines().any(|line| line == action),
             "{actions}"
         );
+    }
+}
+
+/// Архив с файлами `имя → содержимое` без записей каталогов.
+#[cfg(unix)]
+fn tar_of(dir: &Path, name: &str, files: &[(&str, &str)]) {
+    let root = dir.join(format!("{name}.d"));
+    let mut tar = Command::new("tar");
+    tar.current_dir(dir).arg("-cf").arg(format!("{name}.tar")).arg("-C").arg(&root);
+    for (path, text) in files {
+        let at = root.join(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, text).unwrap();
+        tar.arg(path);
+    }
+    assert!(tar.status().unwrap().success());
+}
+
+#[cfg(unix)]
+fn drill_run(dir: &Path, extra_args: &[&str], extra_envs: &[(&str, &str)]) -> Output {
+    let mut args = vec!["drill"];
+    args.extend_from_slice(extra_args);
+    args.extend(["--manifest", "wsos.toml", "--base", "base", "--app", "app", "--dir", "state"]);
+    wsos_env_owned(dir, &args, &fake_machine_envs(dir, extra_envs))
+}
+
+#[cfg(unix)]
+#[test]
+fn drill_restores_a_copy_and_leaves_no_data() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    setup_fake_machine(dir, TEST_MANIFEST);
+    tar_of(dir, "copy", &[(".wsos/ssh_keys", "server key"), (".apps/app/a.db", "rows")]);
+    let verify = dir.join("verify.sh");
+    let out = drill_run(dir, &["copy.tar", "--check", "/orders", "--verify", verify.to_str().unwrap()], &[]);
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("the copy works: http://127.0.0.1:12500/orders"), "{stdout}");
+    assert!(stdout.contains("--verify ok"), "{stdout}");
+    assert!(stderr.contains("app 1 files, 1 KiB; 1 system files"), "{stderr}");
+    let sent = Command::new("tar").arg("-tf").arg(dir.join("imported-volume")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&sent.stdout), ".apps/app/a.db\n");
+    // Ни данных, ни секретов на этом компьютере не осталось, лог — остался.
+    for name in ["data.img", "releases.img", "wsos.img", "ramdisk"] {
+        assert!(!dir.join("state/drill").join(name).exists(), "{name}");
+    }
+    assert!(dir.join("state/drill/console.log").is_file());
+}
+
+/// Две копии: программы стоят, пока на месте не обе, потом чистая загрузка.
+#[cfg(unix)]
+#[test]
+fn drill_holds_programs_between_two_copies() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    setup_fake_machine(dir, &format!("{TEST_MANIFEST}db = true\n"));
+    tar_of(dir, "data", &[(".apps/app/a", "x")]);
+    tar_of(dir, "db", &[("app/a.db", "rows")]);
+    tar_of(dir, "other", &[("side/a.db", "rows")]);
+    let out = drill_run(dir, &["data.tar"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr.contains("app keeps files in /db: name its copy with --db"), "{stderr}");
+    let out = drill_run(dir, &["data.tar", "--db", "other.tar"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr.contains("other.tar: no files of app"), "{stderr}");
+    assert!(!dir.join("ssh-calls").exists(), "refused before the machine starts");
+
+    let out = drill_run(dir, &["data.tar", "--db", "db.tar"], &[]);
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("only this page was asked"), "{stdout}");
+    let calls = fs::read_to_string(dir.join("ssh-calls")).unwrap();
+    let steps: Vec<&str> = calls
+        .lines()
+        .filter_map(|l| l.split_once("wsos@127.0.0.1 "))
+        .map(|(_, c)| c)
+        .filter(|c| !["uptime", "db", "metrics --json"].contains(c))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "quarantine app",
+            "db import --replace",
+            "volume import --replace",
+            "quarantine lift app --same-release",
+            "reboot",
+        ]
+    );
+    assert!(!dir.join("state/drill/db.img").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn drill_fails_when_the_application_does_not_work() {
+    for (envs, expected) in [
+        (&[("WSOS_FAKE_HTTP_STATUS", "502"), ("WSOS_DEV_APP_TIMEOUT", "1")][..], "last status 502"),
+        (&[("WSOS_FAKE_IMPORT_FAIL", "out of memory for files")][..], "--memory gives the machine more"),
+        (&[("WSOS_FAKE_VERIFY_FAIL", "1")][..], "--verify: exit status: 1"),
+    ] {
+        let scratch = Scratch::new();
+        let dir = &scratch.0;
+        setup_fake_machine(dir, TEST_MANIFEST);
+        tar_of(dir, "copy", &[(".apps/app/a.db", "rows")]);
+        let verify = dir.join("verify.sh");
+        let out = drill_run(dir, &["copy.tar", "--verify", verify.to_str().unwrap()], envs);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("the copy does NOT work: "), "{stderr}");
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+        assert!(!dir.join("state/drill/data.img").exists());
     }
 }
 

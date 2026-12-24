@@ -277,6 +277,7 @@ there is nothing else to change.
 | What | Command |
 | --- | --- |
 | Copy `/data` to your computer | `tools/wsos backup HOST data.tar --data-only` |
+| Check that the application starts from a copy | `tools/wsos drill data.tar --manifest wsos.toml --app .` |
 | Return the data of one program | `tools/wsos restore HOST data.tar --area app --replace` |
 | A snapshot before a risky change | `ssh HOST volume snapshot before-fix` |
 | Return to the snapshot | `ssh HOST volume restore before-fix` |
@@ -295,6 +296,27 @@ open the volume: drop `before-...` before going back to such a kernel.
 A snapshot is on the same disk and does not help if the disk is lost: keep
 copies with history on another machine. `/files` and `/db` have copies of
 their own: `ssh HOST files export > files.tar` and `ssh HOST db export > db.tar`.
+
+**Rehearse the recovery.** A copy that was never restored is a hope. On a
+computer with QEMU:
+
+```sh
+tools/wsos drill copies/ --manifest wsos.toml --app . --check /orders
+```
+
+starts a new machine with the application and the newest copy in `copies/`
+(or `data.tar`; `--db db.tar` adds the copy of `/db`) and fails if the page does
+not answer with 2xx. Choose a page that reads the data, or test it with a
+command: `--verify ./check.sh`.
+
+- The server is not contacted. Its keys and rules in the copy are left out, and
+  the secrets of programs come from `.wsos/secrets`.
+- Use the manifest and the code of the release that made the copy.
+- The machine cannot connect anywhere, so the application does not mail your
+  customers. `--online` lets it.
+- The data is erased from the computer at the end. The log of the machine stays
+  in `.wsos/drill`: it holds what the programs printed.
+- `/files` is not part of the drill: it is empty on that machine.
 
 ## Something broke
 

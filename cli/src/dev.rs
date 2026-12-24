@@ -63,8 +63,11 @@ pub struct Options {
     pub watch: bool,
     /// Рабочий каталог сеанса (`.wsos/run`; у `wsos dev test` — `.wsos/test`).
     pub run: PathBuf,
-    /// Том (`.wsos/data.img`; у `wsos dev test` — свой, всегда с нуля).
+    /// Том (`.wsos/data.img`; у `wsos dev test` — свой, всегда с нуля). Рядом с
+    /// ним — диски `/files` и `/db`, если они есть у программ.
     pub data: PathBuf,
+    /// Размер каждого из этих дисков, байт ([`DISK`]).
+    pub disk: u64,
     /// Лог машины — и в терминал (у `wsos dev test` — только в файл).
     pub echo: bool,
     /// Порт QMP на 127.0.0.1 (сценарии машины), иначе монитора нет.
@@ -73,6 +76,9 @@ pub struct Options {
     /// QEMU: раскладка Hetzner (адрес /32, шлюз вне подсети), клиенты — со
     /// своими адресами 198.51.100.x, исходящих наружу нет.
     pub net_lab: bool,
+    /// Наружу машине хода нет, а проброшенные порты работают (`wsos drill`:
+    /// у приложения настоящие данные, и писем по ним оно послать не должно).
+    pub isolated: bool,
     /// `wsos try`: образ — пустая машина с базой, приложение приходит в неё
     /// первым выпуском, как на сервер.
     pub platform: Option<Platform>,
@@ -351,6 +357,20 @@ fn disk(path: &Path, len: u64, fresh: bool) -> Result<(), String> {
 }
 
 const GIB: u64 = 1 << 30;
+/// Размер тома и дисков `/files` и `/db` (файлы разреженные).
+pub const DISK: u64 = 4 * GIB;
+
+/// Диски хранилищ `/files` и `/db`, которые нужны программам: рядом с томом.
+fn stores(m: &wsos_manifest::Manifest, data: &Path) -> Vec<PathBuf> {
+    [
+        ("files.img", !m.files_areas().is_empty()),
+        ("db.img", !m.db_areas().is_empty()),
+    ]
+    .iter()
+    .filter(|(_, needed)| *needed)
+    .map(|(name, _)| data.with_file_name(name))
+    .collect()
+}
 
 /// Консоль машины `wsos dev`: ключ консоли и `known_hosts` проекта.
 /// Имя хоста консоли в known_hosts: порт 22 OpenSSH записывает без скобок
@@ -672,7 +692,11 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
         build_image(&repo, &img, &ramdisk, &keys)?;
     }
 
-    disk(&opts.data, 4 * GIB, opts.fresh)?;
+    disk(&opts.data, opts.disk, opts.fresh)?;
+    // Без своих дисков /db и /files заняли бы диск выпусков.
+    for path in stores(&m, &opts.data) {
+        disk(&path, opts.disk, opts.fresh)?;
+    }
     // Выпуски прошлых запусков не нужны: образ — уже текущий код.
     disk(&run.join("releases.img"), 2 * GIB, true)?;
 
@@ -764,6 +788,9 @@ impl Dev {
             );
         }
         let mut s = String::from("user,id=n0");
+        if self.opts.isolated {
+            s.push_str(",restrict=on");
+        }
         for f in &self.forwards {
             s.push_str(&format!(
                 ",hostfwd=tcp:{}:{}-10.0.2.15:{}",
@@ -796,8 +823,20 @@ impl Dev {
         self.run.join("console.log")
     }
 
+    /// Диски машины с данными: том, `/files` и `/db`.
+    pub fn data_disks(&self) -> Vec<PathBuf> {
+        let mut disks = vec![self.opts.data.clone()];
+        disks.extend(stores(&self.manifest, &self.opts.data));
+        disks
+    }
+
     #[cfg(not(windows))]
     fn qemu_command(&self) -> Result<Command, String> {
+        let mut stores = std::ffi::OsString::new();
+        for path in self.data_disks().iter().skip(1) {
+            stores.push(absolute(path)?);
+            stores.push("\n");
+        }
         let mut cmd = Command::new(self.repo.join("tools/qemu.sh"));
         die_with_parent(&mut cmd);
         match self.opts.qmp {
@@ -811,6 +850,7 @@ impl Dev {
             .env("DISK", "")
             .env("DATA_DISK", absolute(&self.opts.data)?)
             .env("DATA_BUS", "scsi")
+            .env("STORE_DISKS", stores)
             .env("RELEASE_DISK", self.run.join("releases.img"))
             .env("MEMORY", &self.opts.memory)
             .env("SMP", self.opts.smp.to_string())
@@ -822,18 +862,22 @@ impl Dev {
 
     #[cfg(windows)]
     fn qemu_command(&self) -> Result<Command, String> {
-        let data = absolute(&self.opts.data)?;
-        let data = if let Ok(path) = data.strip_prefix(&self.run) {
-            path.to_path_buf()
-        } else if let Some(path) = self
-            .run
-            .parent()
-            .and_then(|parent| data.strip_prefix(parent).ok())
-        {
-            Path::new("..").join(path)
-        } else {
-            data
+        let relative = |path: &Path| -> Result<String, String> {
+            let path = absolute(path)?;
+            let path = if let Ok(path) = path.strip_prefix(&self.run) {
+                path.to_path_buf()
+            } else if let Some(path) = self
+                .run
+                .parent()
+                .and_then(|parent| path.strip_prefix(parent).ok())
+            {
+                Path::new("..").join(path)
+            } else {
+                path
+            };
+            Ok(path.to_string_lossy().replace(',', ",,"))
         };
+        let data = relative(&self.opts.data)?;
         let mut cmd = Command::new(&self.qemu);
         // Windows builds of QEMU can open relative names in a Unicode cwd
         // even when they cannot open the same Unicode path via -drive.
@@ -878,17 +922,27 @@ impl Dev {
         .arg("-drive")
         .arg(format!(
             "if=none,id=data,format=raw,cache=writeback,file={}",
-            data.to_string_lossy().replace(',', ",,")
+            data
         ))
-        .args(["-device", "scsi-hd,drive=data,bus=scsi9.0,scsi-id=0,lun=0"])
-        .args([
+        .args(["-device", "scsi-hd,drive=data,bus=scsi9.0,scsi-id=0,lun=0"]);
+        // Диск выпусков — последним: ядро берёт под них последний пустой.
+        let mut lun = 1;
+        for path in stores(&self.manifest, &self.opts.data) {
+            cmd.arg("-drive")
+                .arg(format!(
+                    "if=none,id=store{lun},format=raw,cache=writeback,file={}",
+                    relative(&path)?
+                ))
+                .arg("-device")
+                .arg(format!("scsi-hd,drive=store{lun},bus=scsi9.0,scsi-id=0,lun={lun}"));
+            lun += 1;
+        }
+        cmd.args([
             "-drive",
             "if=none,id=releases,format=raw,cache=writeback,file=releases.img",
         ])
-        .args([
-            "-device",
-            "scsi-hd,drive=releases,bus=scsi9.0,scsi-id=0,lun=1",
-        ])
+        .arg("-device")
+        .arg(format!("scsi-hd,drive=releases,bus=scsi9.0,scsi-id=0,lun={lun}"))
         .arg("-netdev")
         .arg(self.netdev())
         .args([
@@ -1297,9 +1351,11 @@ pub(crate) fn test_dev(root: &Path, manifest_text: &str) -> Dev {
             watch: false,
             run: run.clone(),
             data: root.join(".wsos/data.img"),
+            disk: DISK,
             echo: false,
             qmp: None,
             net_lab: false,
+            isolated: false,
             platform: None,
         },
         repo: root.to_path_buf(),
