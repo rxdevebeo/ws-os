@@ -47,8 +47,18 @@ PRIVATE_DIRS = {"vault", "audit", "tls", "program"}
 PRIVATE_FILE = os.path.join("ssh", "host_ed25519")
 
 
+def fresh(path, mode):
+    """Новый файл на месте path: ссылка на его месте удаляется, а не открывается."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb")
+
+
 def cpio_newc(root, follow=False, sealed=False, newest=0, apart=None):
     """apart — список, куда идёт время записей; в архиве оно тогда 0."""
+    root = os.path.realpath(root)  # корень назвал владелец: он может быть ссылкой
     out = bytearray()
     ino = 1
 
@@ -81,14 +91,16 @@ def cpio_newc(root, follow=False, sealed=False, newest=0, apart=None):
             pad = -(len(out) + 112 + head) % ALIGN
             entry(".", stat.S_IFDIR | 0o755, b"\0" * pad)
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    # Всё открывается относительно открытого каталога: подмена пути на ходу не
+    # приведёт в архив файл извне.
+    for dirpath, dirnames, filenames, dirfd in os.fwalk(root):
         dirnames.sort()
         rel_dir = os.path.relpath(dirpath, root)
         if sealed and rel_dir == ".":
             dirnames[:] = [d for d in dirnames if d not in PRIVATE_DIRS]
         if rel_dir != ".":
-            entry(rel_dir, stat.S_IFDIR | 0o755, time=when(os.stat(dirpath)))
-        for name in sorted(filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]):
+            entry(rel_dir, stat.S_IFDIR | 0o755, time=when(os.stat(dirfd)))
+        for name in sorted(filenames + [d for d in dirnames if stat.S_ISLNK(os.lstat(d, dir_fd=dirfd).st_mode)]):
             path = os.path.join(dirpath, name)
             rel = os.path.normpath(os.path.join(rel_dir, name))
             if sealed and rel == PRIVATE_FILE:
@@ -98,13 +110,17 @@ def cpio_newc(root, follow=False, sealed=False, newest=0, apart=None):
             # кладёт в live/ именно ссылки).
             if follow and os.path.islink(path) and not os.path.isfile(path):
                 sys.exit(f"bundle: {path}: ссылка ведёт не на файл ({os.readlink(path)})")
-            st = os.stat(path) if follow else os.lstat(path)
+            st = os.stat(name, dir_fd=dirfd, follow_symlinks=follow)
             if stat.S_ISLNK(st.st_mode):
-                entry(rel, stat.S_IFLNK | 0o777, os.readlink(path).encode(), when(st))
+                entry(rel, stat.S_IFLNK | 0o777, os.readlink(name, dir_fd=dirfd).encode(), when(st))
             elif stat.S_ISREG(st.st_mode):
-                perm = 0o755 if st.st_mode & 0o111 else 0o644
-                with open(path, "rb") as f:
+                flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
+                with os.fdopen(os.open(name, flags, dir_fd=dirfd), "rb") as f:
+                    st = os.fstat(f.fileno())
+                    if not stat.S_ISREG(st.st_mode):
+                        sys.exit(f"bundle: {path}: уже не файл")
                     data = f.read()
+                perm = 0o755 if st.st_mode & 0o111 else 0o644
                 if data.startswith(b"\x7fELF"):
                     align(len(rel.encode()) + 1)
                 entry(rel, stat.S_IFREG | perm, data, when(st))
@@ -164,10 +180,7 @@ def main():
     assert len(header) <= ALIGN
     # Секреты в контейнере — файл только для владельца (аудит 2026-12-17, P2-H7).
     mode = 0o600 if any(name == "secrets" for name, _ in sections) else 0o666
-    fd = os.open(out_path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    if mode == 0o600:
-        os.fchmod(fd, mode)
-    with os.fdopen(fd, "wb") as f:
+    with fresh(out_path + ".tmp", mode) as f:
         f.write(header.ljust(ALIGN, b"\0"))
         for off, data in layout:
             f.seek(off)
@@ -177,7 +190,7 @@ def main():
             f.seek(offset)
             f.write(base)
     if base is not None and not append_base:
-        with open(out_path + ".base.tmp", "wb") as f:
+        with fresh(out_path + ".base.tmp", 0o666) as f:
             f.write(base)
         os.replace(out_path + ".base.tmp", out_path + ".base")
     os.replace(out_path + ".tmp", out_path)

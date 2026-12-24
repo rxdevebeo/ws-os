@@ -17,8 +17,10 @@
 //! воспроизводимой сборки — `SOURCE_DATE_EPOCH`: время позже него
 //! заменяется им.
 
+use crate::safefs::{self, Dir, Kind};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use wsos_manifest::bundle::BASE_TIMES;
 
@@ -26,6 +28,10 @@ pub const ALIGN: usize = 4096;
 const MAGIC: &[u8; 8] = b"WSOSBNDL";
 /// Ядро без отладочных данных — около 4 МиБ, с ними — десятки.
 const MAX_KERNEL: usize = 16 << 20;
+
+/// Глубже каталоги не вкладывают, а каждый уровень — открытый каталог и кадр
+/// стека.
+const MAX_DEPTH: usize = 200;
 
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
@@ -69,12 +75,8 @@ impl Cpio {
     }
 
     /// Время изменения для архива, с.
-    fn time(&self, meta: &fs::Metadata) -> u32 {
-        meta.modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
-            .min(self.newest)
+    fn time(&self, seconds: i64) -> u32 {
+        u32::try_from(seconds).unwrap_or(u32::MAX).min(self.newest)
     }
 
     fn entry(&mut self, name: &[u8], mode: u32, data: &[u8]) {
@@ -135,26 +137,33 @@ impl Cpio {
     /// `os.walk` у bundle.py: каталог, его файлы и ссылки по имени, затем
     /// подкаталоги по имени.
     fn tree(&mut self, dir: &Path, prefix: &[u8], skip: fn(&[u8]) -> bool) -> Result<(), String> {
+        let root = Dir::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        self.walk(&root, dir, prefix, skip, 0)
+    }
+
+    /// Каталог `dir` (`shown` — путь для ошибок) открыт, и всё в нём
+    /// открывается относительно него: подмена пути на ходу не приведёт в
+    /// выпуск файл извне (аудит 2026-12-24, С-7).
+    fn walk(
+        &mut self,
+        dir: &Dir,
+        shown: &Path,
+        prefix: &[u8],
+        skip: fn(&[u8]) -> bool,
+        depth: usize,
+    ) -> Result<(), String> {
+        let err = |e| format!("{}: {e}", shown.display());
+        if depth > MAX_DEPTH {
+            return Err(format!("{}: directories nested deeper than {MAX_DEPTH}", shown.display()));
+        }
         if !prefix.is_empty() {
-            let meta = fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let time = self.time(&meta);
+            let time = self.time(dir.time().map_err(err)?);
             self.entry_at(prefix, S_IFDIR | 0o755, time, &[]);
         }
         let mut leaves = Vec::new();
         let mut dirs = Vec::new();
-        let read = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for item in read {
-            let item = item.map_err(|e| format!("{}: {e}", dir.display()))?;
-            let path = item.path();
-            let mut meta =
-                fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if self.follow && meta.file_type().is_symlink() {
-                meta = fs::metadata(&path)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .ok_or_else(|| format!("{}: link does not lead to a file", path.display()))?;
-            }
-            let name = name_bytes(&item.file_name())?;
+        for item in dir.items().map_err(err)? {
+            let name = name_bytes(&item.name)?;
             if skip(&name) {
                 if name.starts_with(b".env") {
                     let rel = join(prefix, &name);
@@ -164,31 +173,42 @@ impl Cpio {
             }
             if self.sealed {
                 let mut rel = String::from_utf8_lossy(&join(prefix, &name)).into_owned();
-                if meta.is_dir() {
+                if item.kind == Kind::Dir {
                     rel.push('/');
                 }
                 if wsos_manifest::bundle::private_secret(&rel) {
                     continue;
                 }
             }
-            if meta.is_dir() {
-                dirs.push((name, path));
+            if item.kind == Kind::Dir {
+                dirs.push((name, item));
             } else {
-                leaves.push((name, path, meta));
+                leaves.push((name, item));
             }
         }
         // Имена — байты UTF-8: их порядок тот же, что у строк Python.
         leaves.sort_by(|a, b| a.0.cmp(&b.0));
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, path, meta) in leaves {
+        for (name, item) in leaves {
             let rel = join(prefix, &name);
-            if meta.file_type().is_symlink() {
-                let target =
-                    fs::read_link(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let time = self.time(&meta);
-                self.entry_at(&rel, S_IFLNK | 0o777, time, &name_bytes(target.as_os_str())?);
-            } else if meta.is_file() {
-                let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let path = shown.join(&item.name);
+            let err = |e| format!("{}: {e}", path.display());
+            let link = item.kind == Kind::Link;
+            if link && !self.follow {
+                let target = dir.link(&item.name).map_err(err)?;
+                let time = self.time(item.time);
+                self.entry_at(&rel, S_IFLNK | 0o777, time, &name_bytes(&target)?);
+            } else if link || item.kind == Kind::File {
+                let mut file = dir.file(&item.name, link).map_err(|e| {
+                    if link {
+                        format!("{}: link does not lead to a file", path.display())
+                    } else {
+                        err(e)
+                    }
+                })?;
+                let meta = file.metadata().map_err(err)?;
+                let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+                file.read_to_end(&mut data).map_err(err)?;
                 let perm = if executable(&meta, &data) {
                     0o755
                 } else {
@@ -200,13 +220,15 @@ impl Cpio {
                 if data.starts_with(b"\x7fELF") {
                     self.align(rel.len());
                 }
-                let time = self.time(&meta);
+                let time = self.time(safefs::seconds(&meta));
                 self.entry_at(&rel, S_IFREG | perm, time, &data);
             }
             // Прочие (FIFO, сокеты, устройства) bundle.py пропускает.
         }
-        for (name, path) in dirs {
-            self.tree(&path, &join(prefix, &name), skip)?;
+        for (name, item) in dirs {
+            let path = shown.join(&item.name);
+            let sub = dir.dir(&item.name).map_err(|e| format!("{}: {e}", path.display()))?;
+            self.walk(&sub, &path, &join(prefix, &name), skip, depth + 1)?;
         }
         Ok(())
     }
@@ -607,8 +629,7 @@ pub fn write(out: &Path, mut spec: Spec) -> Result<Written, String> {
     // Секреты в контейнере — файл только для владельца (аудит 2026-12-17,
     // P2-H7); база секретов не несёт.
     let private = spec.sections.iter().any(|(n, _)| *n == "secrets");
-    let mut img = container(&mut spec.sections)?;
-    let tmp = suffixed(out, ".tmp");
+    let img = container(&mut spec.sections)?;
     let base_path = suffixed(out, ".base");
     let mut written_base = None;
     let mut note = String::new();
@@ -622,16 +643,18 @@ pub fn write(out: &Path, mut spec: Spec) -> Result<Written, String> {
         note = format!("; base {short} {} KiB {where_}", base.len() / 1024);
         written_base = Some(short);
     }
-    if let (Some(base), true) = (&spec.base, spec.append_base) {
-        img.extend_from_slice(base);
+    let place = |out: &Path, parts: &[&[u8]], private| {
+        safefs::place(out, parts, private).map_err(|e| format!("{}: {e}", out.display()))
+    };
+    match &spec.base {
+        Some(base) if spec.append_base => place(out, &[&img, base], private)?,
+        base => {
+            if let Some(base) = base {
+                place(&base_path, &[base], false)?;
+            }
+            place(out, &[&img], private)?;
+        }
     }
-    write_file(&tmp, &img, private).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    if let (Some(base), false) = (&spec.base, spec.append_base) {
-        let btmp = suffixed(out, ".base.tmp");
-        fs::write(&btmp, base).map_err(|e| format!("{}: {e}", btmp.display()))?;
-        fs::rename(&btmp, &base_path).map_err(|e| format!("{}: {e}", base_path.display()))?;
-    }
-    fs::rename(&tmp, out).map_err(|e| format!("{}: {e}", out.display()))?;
     let parts: Vec<String> = spec
         .sections
         .iter()
@@ -642,26 +665,6 @@ pub fn write(out: &Path, mut spec: Spec) -> Result<Written, String> {
         base_path: (spec.base.is_some() && !spec.append_base).then_some(base_path),
         base_short: written_base,
     })
-}
-
-/// Файл с содержимым `data`; `private` — права 0600 (и у прежнего файла).
-fn write_file(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
-    #[cfg(unix)]
-    if private {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        return f.write_all(data);
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    fs::write(path, data)
 }
 
 pub fn suffixed(path: &Path, suffix: &str) -> PathBuf {
@@ -753,6 +756,18 @@ mod tree_tests {
             cpio_dated(&d.join("layer")).unwrap(),
             archive(&app, b"app", newest(), |_| false).unwrap().0
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Чужой каталог любой глубины — ошибка, а не переполнение стека.
+    #[test]
+    fn a_deep_tree_is_refused() {
+        let d = scratch("deep");
+        let name = |n: usize| ["d"; 300][..n].join("/");
+        fs::create_dir_all(d.join(name(MAX_DEPTH))).unwrap();
+        assert!(cpio(&d).is_ok());
+        fs::create_dir_all(d.join(name(MAX_DEPTH + 1))).unwrap();
+        assert!(cpio(&d).unwrap_err().contains("nested deeper"));
         let _ = fs::remove_dir_all(&d);
     }
 

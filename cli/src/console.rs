@@ -525,7 +525,8 @@ pub fn sign_file(key_path: &Path, file: &Path) -> Result<(), String> {
         Ok(key) => {
             let data = fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
             let sig = key.sign(wsos_manifest::release::NAMESPACE, data)?;
-            fs::write(&sig_path, sig).map_err(|e| format!("{}: {e}", sig_path.display()))
+            crate::safefs::place(&sig_path, &[sig.as_bytes()], false)
+                .map_err(|e| format!("{}: {e}", sig_path.display()))
         }
         Err(e) => Err(format!("{}: {e}", key_path.display())),
     }
@@ -946,22 +947,8 @@ pub fn backup(
         args.push("--system");
     }
     let part = bundle::suffixed(file, ".part");
-    let _ = fs::remove_file(&part);
     // В архиве секреты: читать может только владелец.
-    #[cfg(windows)]
-    let out = crate::windows::private_file(&part, crate::windows::PrivateFile::New);
-    #[cfg(not(windows))]
-    let out = {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&part)
-    };
-    let out = out.map_err(|e| format!("{}: {e}", part.display()))?;
+    let out = crate::safefs::fresh(&part, true).map_err(|e| format!("{}: {e}", part.display()))?;
     if !Console::new(host).to_file(&args, out)? {
         // Отказ до начала выдачи — текстом; оборванный архив — причина в логе.
         let mut head = Vec::new();

@@ -33,6 +33,7 @@ use crate::bundle;
 use crate::console::{self, Chain, Console};
 use crate::devkeys::{self, DevKeys};
 use crate::openssh;
+use crate::safefs;
 use crate::tested;
 use std::collections::BTreeMap;
 use std::fs;
@@ -191,7 +192,7 @@ fn certificates(m: &wsos_manifest::Manifest, secrets: &Path) -> Result<(), Strin
             "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n\
              [dn]\nCN = wsos dev\n[ext]\nsubjectAltName = {alt}\n"
         );
-        fs::write(&config, text).map_err(|e| format!("{}: {e}", config.display()))?;
+        safefs::place(&config, &[text.as_bytes()], false).map_err(|e| format!("{}: {e}", config.display()))?;
         let out = Command::new("openssl")
             .current_dir(&dir)
             .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"])
@@ -681,22 +682,19 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
         .expect("SSH")
         .host;
     let known = run.join("known_hosts");
-    fs::write(
-        &known,
-        format!(
-            "{} {}\n",
-            known_host(ssh_port),
-            openssh::public_line(&keys.host.public(), "wsos-dev")
-        ),
-    )
-    .map_err(|e| format!("{}: {e}", known.display()))?;
+    let line = format!(
+        "{} {}\n",
+        known_host(ssh_port),
+        openssh::public_line(&keys.host.public(), "wsos-dev")
+    );
+    safefs::place(&known, &[line.as_bytes()], false).map_err(|e| format!("{}: {e}", known.display()))?;
     // Порт консоли — для `wsos dev report` из другого терминала.
     let port_file = run.join("ssh_port");
-    fs::write(&port_file, format!("{ssh_port}\n"))
+    safefs::place(&port_file, &[format!("{ssh_port}\n").as_bytes()], false)
         .map_err(|e| format!("{}: {e}", port_file.display()))?;
     let console = dev_console_at(&opts.dir, &run, ssh_port)?;
     let log_path = run.join("console.log");
-    let log = fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+    let log = safefs::fresh(&log_path, false).map_err(|e| format!("{}: {e}", log_path.display()))?;
     tested::start(&run);
     tested::mark(&run, &app_hash, &manifest_text)?;
     if !kvm() {

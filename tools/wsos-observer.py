@@ -62,7 +62,9 @@ def encode(record):
 
 def write_status(path, record):
     pending = path.with_suffix(".tmp")
-    pending.write_bytes(encode(record))
+    pending.unlink(missing_ok=True)
+    with pending.open("xb") as f:
+        f.write(encode(record))
     pending.replace(path)
 
 

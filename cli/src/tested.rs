@@ -42,7 +42,7 @@ pub fn mark(run: &Path, app: &str, manifest: &str) -> Result<(), String> {
         &bundle::hex(&Sha256::digest(manifest.as_bytes()))[..16]
     );
     let write = || -> std::io::Result<()> {
-        fs::write(run.join(&name), manifest)?;
+        crate::safefs::place(&run.join(&name), &[manifest.as_bytes()], false)?;
         let mut f = fs::OpenOptions::new()
             .create(true)
             .append(true)

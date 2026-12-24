@@ -284,12 +284,14 @@ fn replace(path: &Path, text: &str) -> Result<(), String> {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let next = path.with_file_name(".wsos.toml.new");
-    fs::write(&next, text).map_err(err)?;
-    let moved = match fs::metadata(&path) {
-        Ok(m) => fs::set_permissions(&next, m.permissions()),
-        Err(_) => Ok(()),
-    }
-    .and_then(|()| fs::rename(&next, &path));
+    let mut file = crate::safefs::fresh(&next, false).map_err(err)?;
+    let moved = std::io::Write::write_all(&mut file, text.as_bytes())
+        .and_then(|()| match fs::metadata(&path) {
+            Ok(m) => file.set_permissions(m.permissions()),
+            Err(_) => Ok(()),
+        });
+    drop(file);
+    let moved = moved.and_then(|()| fs::rename(&next, &path));
     moved.map_err(|e| {
         let _ = fs::remove_file(&next);
         err(e)

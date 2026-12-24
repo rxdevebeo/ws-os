@@ -57,17 +57,29 @@ fn build_uefi(
         boot.set_ramdisk(ramdisk);
     }
     if let Some(keys) = keys {
-        let work = out.with_extension("efi");
+        let work = out.with_extension("sign");
         boot.set_signer(Box::new(move |loader| sign(&loader, &keys, &work)));
     }
     boot.create_disk_image(out)
 }
 
-/// Подписывает загрузчик ключом `db` владельца; `work` — временный файл рядом
-/// с образом.
+/// Подписывает загрузчик ключом `db` владельца; `work` — временный каталог
+/// рядом с образом, только для владельца: подставленная там ссылка не уведёт
+/// запись в свою цель, а подписывается то, что записано здесь.
 fn sign(loader: &[u8], keys: &Path, work: &Path) -> anyhow::Result<Vec<u8>> {
-    std::fs::write(work, loader).with_context(|| format!("{}", work.display()))?;
-    let signed = work.with_extension("signed.efi");
+    match std::fs::symlink_metadata(work) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(work)?,
+        Ok(_) => std::fs::remove_file(work)?,
+        Err(_) => {}
+    }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.create(work)
+        .with_context(|| format!("{}", work.display()))?;
+    let (plain, signed) = (work.join("loader.efi"), work.join("signed.efi"));
+    std::fs::write(&plain, loader)?;
     let status = Command::new("sbsign")
         .arg("--key")
         .arg(keys.join("db.key"))
@@ -75,15 +87,14 @@ fn sign(loader: &[u8], keys: &Path, work: &Path) -> anyhow::Result<Vec<u8>> {
         .arg(keys.join("db.crt"))
         .arg("--output")
         .arg(&signed)
-        .arg(work)
+        .arg(&plain)
         .status()
         .context("sbsign (пакет sbsigntool)")?;
     if !status.success() {
         bail!("sbsign не подписал загрузчик ключом из {}", keys.display());
     }
     let bytes = std::fs::read(&signed)?;
-    std::fs::remove_file(&signed)?;
-    std::fs::remove_file(work)?;
+    std::fs::remove_dir_all(work)?;
     Ok(bytes)
 }
 

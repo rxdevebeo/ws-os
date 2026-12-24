@@ -39,6 +39,7 @@ mod native;
 mod openssh;
 mod qmp;
 mod report;
+mod safefs;
 mod schema;
 mod tested;
 mod top;
@@ -621,7 +622,7 @@ fn sign(a: &Args) -> Result<(), Failure> {
         .map_err(|e| format!("{}: {e}", key_path.display()))?;
     let sig = key.sign(namespace(a), open(file)?)?;
     let out = format!("{file}.sig");
-    fs::write(&out, sig).map_err(|e| format!("{out}: {e}"))?;
+    safefs::place(Path::new(&out), &[sig.as_bytes()], false).map_err(|e| format!("{out}: {e}"))?;
     say!(
         "{out}: signed with key {}",
         openssh::fingerprint(&key.public())
@@ -733,10 +734,16 @@ fn deploy(a: &Args) -> Result<(), Failure> {
         tested: (!a.on("untested"))
             .then(|| PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR))),
         // В каталоге сеанса: он в выпуск не идёт, даже когда приложение — `.`.
-        work: a.flag("work").map_or_else(
-            || PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR)).join("deploy"),
-            PathBuf::from,
-        ),
+        work: match a.flag("work") {
+            Some(dir) => PathBuf::from(dir),
+            None => {
+                let dir = Path::new(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
+                let work = dir.join("deploy");
+                devkeys::private_dir(dir)?;
+                devkeys::private_dir(&work)?;
+                work
+            }
+        },
     };
     if !a.on("skip-native-check") {
         native::check(d.app, d.base)
