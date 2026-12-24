@@ -1833,11 +1833,14 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                 let seal = p.seal;
                 crate::executor::spawn(async move {
                     while watched.finished_code().is_none() {
-                        // Порт экземпляра — своего поколения: пул TCP на
-                        // 127.0.0.1 у поколений общий.
+                        // Порт экземпляра слушает сам этот процесс: пул TCP на
+                        // 127.0.0.1 у поколений общий, а порт прежнего запуска
+                        // мог ещё не закрыться — запечатанный до своего старта
+                        // процесс падает на первом же вызове.
                         let listening = |port: u16| {
                             if !tls && port == main {
-                                crate::net::pipe::listening_in(port, generation)
+                                watched.instance_port.load(Ordering::Relaxed) == port
+                                    && crate::net::pipe::listening_in(port, generation)
                             } else {
                                 user::socket::listening(port)
                             }

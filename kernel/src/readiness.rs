@@ -250,8 +250,8 @@ async fn probe(port: u16, generation: u32, path: &str) -> Answer {
 }
 
 /// Опрос одного запуска экземпляра, пока процесс жив. Процесс — слабой
-/// ссылкой: сильная держала бы его дескрипторы (и слушающий сокет: порт был
-/// бы занят для замены) до следующего опроса.
+/// ссылкой, и в паузе, и пока идёт опрос: сильная держала бы память уже
+/// завершившегося до конца ожидания ответа.
 pub async fn watch(
     proc: Weak<Process>,
     port: u16,
@@ -265,21 +265,19 @@ pub async fn watch(
     let mut pause = START_MS;
     // С каких пор опрос не удаётся, мкс.
     let mut busy_since = None;
+    let alive = || proc.upgrade().filter(|p| p.finished_code().is_none());
     loop {
         crate::timer::sleep_ms(pause).await;
         pause = if !passed { START_MS } else { RETRY_MS };
-        let Some(proc) = proc.upgrade() else { return };
-        if proc.finished_code().is_some() {
+        let Some(listening) = alive().map(|p| p.is_ready()) else {
             return;
-        }
-        if !proc.is_ready() {
+        };
+        if !listening {
             continue;
         }
         let answer = probe(port, generation, path).await;
         // Пока шёл опрос, процесс мог завершиться: отметки — уже замены.
-        if proc.finished_code().is_some() {
-            return;
-        }
+        let Some(proc) = alive() else { return };
         let key = kind.key();
         let answer = match answer {
             Answer::Busy => {

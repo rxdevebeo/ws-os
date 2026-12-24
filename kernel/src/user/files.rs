@@ -400,6 +400,19 @@ impl FdTable {
         t
     }
 
+    /// Все дескрипторы завершившегося процесса: закроет их вызывающий, уже без
+    /// замка таблицы.
+    pub fn take(&mut self) -> Self {
+        Self {
+            fds: core::mem::take(&mut self.fds),
+            epolls: core::mem::take(&mut self.epolls),
+            heap: self.heap.clone(),
+            charges: core::mem::take(&mut self.charges),
+            cwd: String::new(),
+            limit: self.limit,
+        }
+    }
+
     /// Сколько дескрипторов открыто.
     pub fn open_count(&self) -> usize {
         self.fds.iter().flatten().count()

@@ -2311,6 +2311,10 @@ async fn run_thread(mut t: Thread) {
         if proc.policy.control.is_some() {
             crate::tuning::control_exited();
         }
+        // Дескрипторы закрываются с последним потоком, как в Linux: ссылка на
+        // процесс у задачи ядра не держит порт занятым для замены.
+        let files = proc.files.lock().take();
+        drop(files);
         proc.state.lock().finished = Some(code);
         proc.exit_waiters.wake_all();
     }

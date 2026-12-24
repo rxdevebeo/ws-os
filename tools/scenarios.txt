@@ -64,6 +64,7 @@ swap-memory   full   partial  -          tools/test-swap-memory.sh
 schedule      full   partial  -          tools/test-schedule.sh
 static        full   partial  -          tools/test-static.sh
 seal          quick  partial  P7         tools/test-seal.sh
+restart-port  quick  partial  P7         tools/test-restart-port.sh
 breach        full   cause    -          tools/test-breach.sh
 isolation     quick  -        -          tools/test-isolation.sh
 hostile       full   -        -          tools/test-hostile.sh
