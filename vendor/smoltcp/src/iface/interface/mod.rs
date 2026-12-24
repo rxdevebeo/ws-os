@@ -1298,11 +1298,13 @@ impl InterfaceInner {
             return Ok((self.hardware_addr, tx_token));
         }
 
-        let dst_addr = self
+        let hop = self
             .route(dst_addr, self.now)
             .ok_or(DispatchError::NoRoute)?;
+        let router = hop != *dst_addr;
+        let dst_addr = hop;
 
-        match self.neighbor_cache.lookup(&dst_addr, self.now) {
+        match self.neighbor_cache.lookup_via(&dst_addr, router, self.now) {
             NeighborAnswer::Found(hardware_addr) => return Ok((hardware_addr, tx_token)),
             NeighborAnswer::RateLimited => return Err(DispatchError::NeighborPending),
             _ => (), // XXX

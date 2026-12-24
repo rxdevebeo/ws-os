@@ -3,7 +3,7 @@
 
 use heapless::LinearMap;
 
-use crate::config::IFACE_NEIGHBOR_CACHE_COUNT;
+use crate::config::{IFACE_MAX_ROUTE_COUNT, IFACE_NEIGHBOR_CACHE_COUNT};
 use crate::time::{Duration, Instant};
 use crate::wire::{HardwareAddress, IpAddress};
 
@@ -48,10 +48,11 @@ pub struct Cache {
     /// WSOS: addresses asked for and until when not to ask again. It was one
     /// moment for the whole cache: a request for one address held up the
     /// connections to every other for a second.
-    silent: LinearMap<IpAddress, Instant, SILENT_COUNT>,
+    silent: LinearMap<IpAddress, Instant, { SILENT_COUNT + IFACE_NEIGHBOR_CACHE_COUNT + IFACE_MAX_ROUTE_COUNT }>,
 }
 
-/// WSOS: addresses with a request on the way, at most; further ones wait.
+/// WSOS: addresses with a request on the way, at most; further ones wait,
+/// except routers and those in the cache.
 const SILENT_COUNT: usize = 16;
 
 impl Cache {
@@ -153,6 +154,17 @@ impl Cache {
     }
 
     pub(crate) fn lookup(&self, protocol_addr: &IpAddress, timestamp: Instant) -> Answer {
+        self.lookup_via(protocol_addr, false, timestamp)
+    }
+
+    /// WSOS: the same; `router` is set when the packet goes through the address
+    /// and not to it.
+    pub(crate) fn lookup_via(
+        &self,
+        protocol_addr: &IpAddress,
+        router: bool,
+        timestamp: Instant,
+    ) -> Answer {
         // WSOS: the address may be a gateway that came from the network: no
         // one answers for such an address, and that is not worth a panic.
         if !protocol_addr.is_unicast() {
@@ -169,8 +181,13 @@ impl Cache {
         }
 
         let waiting = |until: &Instant| timestamp < *until;
+        // A router and an address that has answered before do not queue behind
+        // the ones that never did: a program that sends to dead addresses would
+        // cut the machine off its network.
+        let known = router || self.storage.contains_key(protocol_addr);
         if self.silent.get(protocol_addr).is_some_and(waiting)
-            || self.silent.values().filter(|until| waiting(until)).count() == SILENT_COUNT
+            || !known
+                && self.silent.values().filter(|until| waiting(until)).count() >= SILENT_COUNT
         {
             Answer::RateLimited
         } else {
@@ -181,7 +198,7 @@ impl Cache {
     /// A request for `protocol_addr` went out.
     pub(crate) fn limit_rate(&mut self, protocol_addr: IpAddress, timestamp: Instant) {
         self.silent.retain(|_, until| timestamp < *until);
-        // Full: `lookup` lets nothing through until a request is a second old.
+        // Room for every address `lookup` lets through: unknown and known ones.
         let _ = self.silent.insert(protocol_addr, timestamp + Self::SILENT_TIME);
     }
 
@@ -356,6 +373,28 @@ mod test {
             cache.lookup(&MOCK_IP_ADDR_1.into(), Instant::from_millis(2000)),
             Answer::NotFound
         );
+    }
+
+    /// WSOS: sixteen dead addresses do not stop the gateway's renewal.
+    #[test]
+    fn test_known_address_does_not_wait_for_dead_ones() {
+        let mut cache = Cache::new();
+        let gateway = MOCK_IP_ADDR_1.into();
+        cache.fill(gateway, HADDR_A, Instant::from_millis(0));
+        let late = Instant::from_millis(0) + Cache::ENTRY_LIFETIME;
+        for i in 0..SILENT_COUNT as u8 {
+            let dead = IpAddress::v4(10, 0, 0, 100 + i);
+            assert_eq!(cache.lookup(&dead, late), Answer::NotFound);
+            cache.limit_rate(dead, late);
+        }
+        let more = IpAddress::v4(10, 0, 0, 200);
+        assert_eq!(cache.lookup(&more, late), Answer::RateLimited);
+        assert_eq!(cache.lookup_via(&more, true, late), Answer::NotFound);
+        assert_eq!(cache.lookup(&gateway, late), Answer::NotFound);
+        cache.limit_rate(gateway, late);
+        assert_eq!(cache.lookup(&gateway, late), Answer::RateLimited);
+        cache.fill(gateway, HADDR_A, late);
+        assert_eq!(cache.lookup(&gateway, late), Answer::Found(HADDR_A));
     }
 
     #[test]
