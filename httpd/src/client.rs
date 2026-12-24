@@ -55,10 +55,14 @@ fn manifest(len: u64) -> Option<Manifest> {
     Manifest::parse(core::str::from_utf8(&text).ok()?).ok()
 }
 
-pub fn load_settings() {
+fn settings() -> Settings {
     let mut buf = [0; Settings::SIZE];
     sys::call(Op::Settings, 0, 0, &mut buf);
-    let s = Settings::get(&buf).unwrap_or_default();
+    Settings::get(&buf).unwrap_or_default()
+}
+
+pub fn load_settings() {
+    let s = settings();
     let Some(manifest) = manifest(s.manifest_len) else {
         return;
     };
@@ -161,6 +165,10 @@ fn handle(event: Event) {
         Event::Ready { fd, read, write } => crate::io::raise(fd, read, write),
         Event::Settings => load_settings(),
         Event::Purge => cache::purge(),
+        Event::Clock => {
+            let s = settings();
+            clock::set(s.tsc_base, s.us_per_tick, s.unix_ms);
+        }
     }
 }
 

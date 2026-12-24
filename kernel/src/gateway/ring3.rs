@@ -459,6 +459,29 @@ pub fn settings_changed() {
     post(Item::Event(Event::Settings));
 }
 
+/// Начало отсчёта процесса (время Unix нулевой микросекунды, мс), отданное ему
+/// последним; 0 — ещё не спрашивал.
+static UNIX_BASE_MS: AtomicU64 = AtomicU64::new(0);
+/// Расхождение, с которого процесс получает его заново, мс.
+const UNIX_SLACK_MS: u64 = 50;
+
+fn unix_base_ms() -> u64 {
+    crate::clock::now_unix_us().saturating_sub(time::uptime_us()) / 1000
+}
+
+/// Процесс считает время Unix от отданного начала по номинальному ходу TSC, а
+/// часы ядра подстраиваются и бывают переведены: ушли — начало отдаётся
+/// заново. Зовётся раз в секунду.
+pub fn follow_clock() {
+    let sent = UNIX_BASE_MS.load(Ordering::Relaxed);
+    let now = unix_base_ms();
+    if sent != 0 && now.abs_diff(sent) >= UNIX_SLACK_MS {
+        // Сразу, а не когда процесс спросит: занятому событие нужно одно.
+        UNIX_BASE_MS.store(now, Ordering::Relaxed);
+        post(Item::Event(Event::Clock));
+    }
+}
+
 /// В очереди есть команды сброса кэша.
 pub fn purge() {
     post(Item::Event(Event::Purge));
@@ -472,10 +495,12 @@ fn settings() -> ring3::Settings {
     let (tsc_base, us_per_tick) = time::vdso_params();
     let keepalive = crate::apps::get().and_then(|m| m.gateway.keepalive_s);
     let tracing = crate::apps::get().is_some_and(|m| m.trace_sample.is_some());
+    let unix_ms = unix_base_ms();
+    UNIX_BASE_MS.store(unix_ms, Ordering::Relaxed);
     ring3::Settings {
         tsc_base,
         us_per_tick,
-        unix_ms: crate::clock::now_unix_us().saturating_sub(time::uptime_us()) / 1000,
+        unix_ms,
         header_timeout_ms: config::HEADER_TIMEOUT_MS,
         header_pressure_ms: config::HEADER_PRESSURE_MS,
         keepalive_ms: keepalive.map_or(config::KEEPALIVE_IDLE_MS, |s| u64::from(s) * 1000),

@@ -75,7 +75,9 @@ pub fn uptime_us() -> u64 {
     if hz == 0 {
         return 0;
     }
-    let ticks = rdtsc().wrapping_sub(BOOT_TSC.load(Ordering::Relaxed));
+    // Счётчик, ушедший назад (снимок, миграция), — ноль, а не 2^64: сторож
+    // видит отметку из будущего и перезагружает машину.
+    let ticks = rdtsc().saturating_sub(BOOT_TSC.load(Ordering::Relaxed));
     ticks_to_us_fast(ticks)
 }
 

@@ -271,11 +271,7 @@ pub fn begin() -> Begin {
         } else {
             saved.attempts
         };
-        st.crashes = saved
-            .crashes
-            .into_iter()
-            .filter(|&t| t <= now && now - t < HOUR_S)
-            .collect();
+        st.crashes = wsos_clock::recent(&saved.crashes, now, HOUR_S);
         // Прошлая загрузка оборвалась без `reboot`: паника, исключение в
         // ядре, сторож, сброс гипервизором, питание.
         if has_clean && !saved.clean {
@@ -288,6 +284,9 @@ pub fn begin() -> Begin {
     *STATE.lock() = st;
     crate::metrics::BOOT_ATTEMPTS.set(u64::from(attempts));
     crate::metrics::BOOT_CRASHES_HOUR.set(crashes as u64);
+    if crashes > 0 {
+        crate::executor::spawn(forget_crashes());
+    }
     let recovery = attempts > MAX_ATTEMPTS || crashes >= MAX_CRASHES_HOUR;
     if !recovery {
         crate::executor::spawn(async move {
@@ -382,6 +381,19 @@ pub fn begin() -> Begin {
     }
     recover_later(attempts, crashes);
     Begin::Recovery
+}
+
+/// Час работы — и прежние аварийные загрузки больше не «за последний час».
+/// По одним часам этого не решить: без RTC каждая загрузка начинается с одного
+/// и того же времени, и редкие сбои за годы складывались бы в режим
+/// восстановления.
+async fn forget_crashes() {
+    crate::timer::sleep_ms(HOUR_S * 1000).await;
+    STATE.lock().crashes.clear();
+    crate::metrics::BOOT_CRASHES_HOUR.set(0);
+    if let Err(e) = save().await {
+        log!("boot", "crashed boots of the past hour not cleared (error {e})");
+    }
 }
 
 /// Режим восстановления без отката: программы запустятся позже.

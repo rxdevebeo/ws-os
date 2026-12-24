@@ -58,8 +58,6 @@ enum Warned {
     Expired,
 }
 
-/// Раньше этой даты (19 декабря 2026) часы заведомо неверны.
-const KNOWN_PAST: u64 = 1_797_638_400;
 /// Как часто сверять сроки ключей, мс.
 const WATCH_MS: u64 = 60_000;
 /// Не чаще — строка лога об отказе известному ключу, мкс.
@@ -193,7 +191,15 @@ pub fn record_boot() {
 /// Время для сроков ключей, с от 1970-01-01; `None` — часам верить нельзя.
 fn now(written: u64) -> Option<u64> {
     let now = crate::clock::now_unix_us() / 1_000_000;
-    (now >= written.max(KNOWN_PAST)).then_some(now)
+    (now >= written.max(crate::clock::KNOWN_PAST)).then_some(now)
+}
+
+/// Время для правки ключей. Отметка `written` из будущего (ключ меняли, когда
+/// часы спешили) отвергала бы все ключи со сроком навсегда: правка с
+/// подтверждёнными часами ставит верную. Сами по себе часы её не сдвигают:
+/// перевод назад вернул бы ключи, чей срок вышел.
+fn now_for_change(written: u64) -> Option<u64> {
+    now(written).or_else(|| crate::clock::confirmed().then(|| now(0)).flatten())
 }
 
 /// Принимается ли ключ с адреса `peer` сейчас и его права: при входе и раз в
@@ -493,7 +499,7 @@ pub async fn command(line: &str, session: Option<[u8; 32]>) -> Result<String, Re
     let (keys, changes, change, written) = {
         let st = STATE.lock();
         let st = st.as_ref().ok_or("SSH is off: no keys")?;
-        let now = now(st.written);
+        let now = now_for_change(st.written);
         let change = match op {
             "add" => Change {
                 add: true,

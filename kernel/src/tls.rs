@@ -322,6 +322,12 @@ fn load(slot: &mut Slot, m: &wsos_manifest::Manifest) {
             }
         }
     }
+    choose(slot);
+}
+
+/// Выбор действующего пакета места: от времени зависит, поэтому после
+/// перевода часов — заново ([`clock_stepped`]).
+fn choose(slot: &mut Slot) {
     let issued = |p: &Option<Arc<Pem>>| {
         p.as_ref()
             .and_then(|p| p.info.as_ref())
@@ -364,6 +370,37 @@ fn load(slot: &mut Slot, m: &wsos_manifest::Manifest) {
             );
         }
     }
+}
+
+/// Часы переведены шагом: при загрузке с неверным временем действующим мог
+/// быть выбран не тот пакет. Терминатор перечитывает набор, если выбор
+/// сменился.
+pub fn clock_stepped() {
+    if STATE.lock().is_empty() {
+        return;
+    }
+    crate::executor::spawn(async {
+        // Смена сертификата с консоли идёт — сначала её итог.
+        let _turn = OP.lock().await;
+        let mut changed = Vec::new();
+        for slot in STATE.lock().iter_mut() {
+            let was = slot.use_volume;
+            choose(slot);
+            if slot.use_volume != was {
+                changed.push(summary_line(slot));
+            }
+        }
+        update_metric();
+        if changed.is_empty() {
+            return;
+        }
+        for line in changed {
+            log!("tls", "clock set, {line}");
+        }
+        if let Some(p) = terminator().and_then(crate::user::find_process) {
+            crate::user::post_signal(&p, SIGHUP);
+        }
+    });
 }
 
 /// Есть ли хоть один сертификат: без него терминатор ждёт `tls set`.
