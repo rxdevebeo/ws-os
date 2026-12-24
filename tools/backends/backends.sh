@@ -147,6 +147,8 @@ EOF
         CREATE TABLE stand.writes (id VARCHAR(64) PRIMARY KEY); CREATE TABLE stand.big (id INT PRIMARY KEY, body VARCHAR(1024) CHARACTER SET latin1 NOT NULL);
         INSERT INTO stand.big SELECT seq, REPEAT(CHAR(97 + seq % 26), 1000) FROM stand.seq_1_to_100000"
     start_one pg && up 15432
+    # Порт открыт раньше, чем база принимает подключения.
+    for _ in $(seq 300); do "$pgbin/pg_isready" -qh "$DATA" -p 15432 && break; sleep 0.1; done
     PGPASSWORD=stand psql -qh "$DATA" -p 15432 -U stand postgres -c "CREATE DATABASE stand"
     PGPASSWORD=stand psql -qh "$DATA" -p 15432 -U stand stand -c "CREATE TABLE writes (id text PRIMARY KEY)" \
         -c "CREATE TABLE big (id int PRIMARY KEY, body text NOT NULL)" -c "ALTER TABLE big ALTER body SET STORAGE PLAIN" \
