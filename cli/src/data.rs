@@ -66,6 +66,73 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Что лежит по пути в `/data`.
+enum Found {
+    /// Не файл: ответ `volume ls`.
+    List(String),
+    /// Файл и, если он база, его журналы.
+    File([Vec<u8>; 3]),
+}
+
+fn find(console: &Console, program: &str, path: &str, given: Option<&str>) -> Result<Found, String> {
+    let program = console_word("PROGRAM", program)?;
+    let path = inside(path);
+    let mut full = format!(".apps/{program}");
+    if !path.is_empty() {
+        let _ = write!(full, "/{}", console_word("PATH", path)?);
+    }
+    let mut ls = vec!["volume", "ls", &full];
+    ls.extend(given);
+    let list = console.output(&ls)?;
+    // У файла `volume ls` отвечает одной строкой с его именем.
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let size = match list.lines().map(entry).collect::<Vec<_>>()[..] {
+        [Some((size, n))] if n == name && !path.is_empty() => size.parse::<u64>().ok(),
+        _ => None,
+    };
+    let Some(size) = size else {
+        return Ok(Found::List(list));
+    };
+    if size > MAX {
+        return Err(format!(
+            "{path}: {} MiB is too much to look at: take a copy, ssh HOST volume get {full} > FILE",
+            size >> 20
+        ));
+    }
+    let snapshot = Snapshot::take(console, given)?;
+    let file = snapshot.get(&full)?;
+    if !file.starts_with(sqlite::MAGIC) {
+        return Ok(Found::File([file, Vec::new(), Vec::new()]));
+    }
+    // Соседние файлы: `-wal` дописан к базе, `-journal` её откатывает.
+    let dir = full.rsplit_once('/').map_or("", |x| x.0);
+    let list = console.output(&["volume", "ls", dir, &snapshot.name])?;
+    let near = |tail: &str| {
+        let file = format!("{name}{tail}");
+        let found = list.lines().filter_map(entry).any(|e| e.1 == file && e.0 != "0");
+        let file = found.then(|| snapshot.get(&format!("{full}{tail}"))).transpose();
+        file.map(Option::unwrap_or_default)
+    };
+    let (wal, journal) = (near("-wal")?, near("-journal")?);
+    Ok(Found::File([file, wal, journal]))
+}
+
+/// Путь — как его видит программа: `/data/app.db` или `app.db`.
+fn inside(path: &str) -> &str {
+    path.strip_prefix("/data").unwrap_or(path).trim_matches('/')
+}
+
+/// База SQLite программы из снимка одним файлом: журнал уже применён.
+pub fn database(console: &Console, program: &str, path: &str, snapshot: Option<&str>) -> Result<Vec<u8>, String> {
+    match find(console, program, path, snapshot)? {
+        Found::File(parts) if parts[0].starts_with(sqlite::MAGIC) => {
+            let [file, wal, journal] = parts.each_ref().map(|b| Bytes::Memory(b));
+            Db::open(file, wal, journal)?.flat(MAX)
+        }
+        _ => Err(format!("{path}: not an SQLite database (see wsos data HOST {program})")),
+    }
+}
+
 pub fn data(host: &str, words: &[&str], o: &Options) -> Result<(), String> {
     let console = Console::new(host);
     let (program, path) = match *words {
@@ -82,50 +149,20 @@ pub fn data(host: &str, words: &[&str], o: &Options) -> Result<(), String> {
         [program, path] => (program, path),
         _ => return Err("expected HOST [PROGRAM [PATH]]".into()),
     };
-    let program = console_word("PROGRAM", program)?;
-    // Путь — как его видит программа: `/data/app.db` или `app.db`.
-    let path = path.strip_prefix("/data").unwrap_or(path).trim_matches('/');
-    let mut full = format!(".apps/{program}");
-    if !path.is_empty() {
-        let _ = write!(full, "/{}", console_word("PATH", path)?);
-    }
-    let mut ls = vec!["volume", "ls", &full];
-    ls.extend(o.snapshot);
-    let list = console.output(&ls)?;
-    // У файла `volume ls` отвечает одной строкой с его именем.
-    let name = path.rsplit('/').next().unwrap_or_default();
-    let size = match list.lines().map(entry).collect::<Vec<_>>()[..] {
-        [Some((size, n))] if n == name && !path.is_empty() => size.parse::<u64>().ok(),
-        _ => None,
+    let parts = match find(&console, program, path, o.snapshot)? {
+        Found::List(list) => {
+            println!("{list}");
+            return Ok(());
+        }
+        Found::File(parts) => parts,
     };
-    let Some(size) = size else {
-        println!("{list}");
-        return Ok(());
-    };
-    if size > MAX {
-        return Err(format!(
-            "{path}: {} MiB is too much to look at: take a copy, ssh HOST volume get {full} > FILE",
-            size >> 20
-        ));
-    }
-    let snapshot = Snapshot::take(&console, o.snapshot)?;
-    let file = snapshot.get(&full)?;
-    if file.starts_with(sqlite::MAGIC) {
-        // Соседние файлы: `-wal` дописан к базе, `-journal` её откатывает.
-        let dir = full.rsplit_once('/').map_or("", |x| x.0);
-        let list = console.output(&["volume", "ls", dir, &snapshot.name])?;
-        let near = |tail: &str| {
-            let file = format!("{name}{tail}");
-            let found = list.lines().filter_map(entry).any(|e| e.1 == file && e.0 != "0");
-            let file = found.then(|| snapshot.get(&format!("{full}{tail}"))).transpose();
-            file.map(Option::unwrap_or_default)
-        };
-        let (wal, journal) = (near("-wal")?, near("-journal")?);
-        let [file, wal, journal] = [&file, &wal, &journal].map(|b| Bytes::Memory(b));
+    let path = inside(path);
+    if parts[0].starts_with(sqlite::MAGIC) {
+        let [file, wal, journal] = parts.each_ref().map(|b| Bytes::Memory(b));
         print!("{}", show(&Db::open(file, wal, journal)?, o)?);
         return Ok(());
     }
-    drop(snapshot);
+    let [file, ..] = parts;
     if o.table.is_some() {
         return Err(format!("{path}: not an SQLite database"));
     }
@@ -135,7 +172,7 @@ pub fn data(host: &str, words: &[&str], o: &Options) -> Result<(), String> {
     } else {
         match std::str::from_utf8(&file) {
             Ok(text) if !text.contains('\0') => out.write_all(seen(text, true).as_bytes()),
-            _ => return Err(format!("{path}: {size} bytes, not text: wsos data … > FILE")),
+            _ => return Err(format!("{path}: {} bytes, not text: wsos data … > FILE", file.len())),
         }
     };
     written.map_err(|e| e.to_string())

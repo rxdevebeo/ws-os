@@ -278,6 +278,28 @@ impl<'a> Db<'a> {
         Ok(())
     }
 
+    /// База одним файлом: журнал уже применён, и настоящей SQLite он не нужен.
+    /// Больше `most` байтов не собирать: число страниц назвал сам файл.
+    pub fn flat(&self, most: u64) -> Res<Vec<u8>> {
+        let size = u64::from(self.pages) * self.page as u64;
+        if size > most {
+            return Err(format!("the database is {} MiB, more than {}", size >> 20, most >> 20));
+        }
+        let mut out = Vec::with_capacity(size as usize);
+        for n in 1..=self.pages {
+            // Свободную страницу за концом файла SQLite в журнал не пишет.
+            let past = u64::from(n) * self.page as u64 > self.file.len();
+            if past && !self.fresh.contains_key(&n) {
+                out.resize(out.len() + self.page, 0);
+            } else {
+                out.extend(self.get(n)?);
+            }
+        }
+        // Версии записи и чтения: 2 требует `-wal`, а его больше нет.
+        out.get_mut(18..20).ok_or_else(broken)?.fill(1);
+        Ok(out)
+    }
+
     fn get(&self, n: u32) -> Res<Vec<u8>> {
         if n == 0 || n > self.pages {
             return Err(broken());

@@ -313,6 +313,11 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       database stays on the server, and the database itself refuses to write for
       a user that may only read. Needs the group sql (--write: data); the audit
       journal gets the SHA-256 of the query, not its text
+  wsos sql HOST PROGRAM --db PATH [QUERY] [--snapshot NAME]
+      the same for an SQLite database in /data of a program: copies it out of a
+      snapshot into the memory of this computer and asks the copy (needs Python).
+      Only reads, up to 1 GiB. Needs the group data; the reading of the file is in
+      the audit journal
   wsos backup HOST FILE.tar [--data-only] [--snapshot NAME]
       volume export; without --data-only it includes the kernel's own files
       (secrets, login keys, certificates: keep it like keys)
@@ -641,14 +646,22 @@ fn run(args: &[String]) -> Result<(), Failure> {
             Ok(data::data(host, words, &options)?)
         }
         "sql" => {
-            let a = Args::parse_with(rest, &[], &["write"])?;
+            let a = Args::parse_with(rest, &["db", "snapshot"], &["write"])?;
             let (host, job, query) = match a.positional.as_slice() {
                 [host] => (host, None, None),
                 [host, job] => (host, Some(*job), None),
                 [host, job, query] => (host, Some(*job), Some(*query)),
                 _ => return Err(usage("sql HOST [JOB [QUERY]] [--write]: put the query in quotes")),
             };
-            Ok(sql::sql(host, job, query, a.on("write"))?)
+            match (a.flag("db"), job) {
+                (Some(_), _) if a.on("write") => {
+                    Err(usage("--db reads a copy of the database: --write does nothing to the server"))
+                }
+                (Some(path), Some(program)) => Ok(sql::sqlite(host, program, path, query, a.flag("snapshot"))?),
+                (Some(_), None) => Err(usage("sql HOST PROGRAM --db PATH [QUERY]")),
+                (None, _) if a.flag("snapshot").is_some() => Err(usage("--snapshot needs --db PATH")),
+                (None, _) => Ok(sql::sql(host, job, query, a.on("write"))?),
+            }
         }
         "backups" => backups_cmd(rest),
         "watchdog" => watchdog_cmd(rest),

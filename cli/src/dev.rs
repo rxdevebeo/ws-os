@@ -517,7 +517,7 @@ pub fn timeout(var: &str, default: u64) -> Result<Duration, String> {
     }
 }
 
-fn python() -> Result<Command, String> {
+pub fn python() -> Result<Command, String> {
     let candidates: &[(&str, &[&str])] = if cfg!(windows) {
         &[("py", &["-3"]), ("python3", &[]), ("python", &[])]
     } else {
@@ -541,7 +541,7 @@ fn python() -> Result<Command, String> {
             #[cfg(windows)]
             return String::from_utf8(probe.stdout)
                 .map(Command::new)
-                .map_err(|e| format!("--net lab: Python executable path is not UTF-8: {e}"));
+                .map_err(|e| format!("Python executable path is not UTF-8: {e}"));
             #[cfg(not(windows))]
             {
                 let mut command = Command::new(bin);
@@ -550,7 +550,7 @@ fn python() -> Result<Command, String> {
             }
         }
     }
-    Err("--net lab: Python 3 is required on PATH".into())
+    Err("Python 3 is required on PATH".into())
 }
 
 pub struct Dev {
@@ -618,7 +618,8 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
         let job = crate::windows::Job::new().map_err(|e| format!("create development job: {e}"))?;
         (qemu, job)
     };
-    let mut python = opts.net_lab.then(python).transpose()?;
+    let lab_python = || python().map_err(|e| format!("--net lab: {e}"));
+    let mut python = opts.net_lab.then(lab_python).transpose()?;
     // Файл — готовый слой (`wsos update`): следить в нём не за чем.
     if !(opts.app.is_dir() || opts.app.is_file() && !opts.watch) {
         return Err(format!("--app: no directory {}", opts.app.display()));

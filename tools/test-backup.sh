@@ -4,6 +4,7 @@
 #   - снимок не меняется, пока SQLite пишет дальше; выгрузка под нагрузкой —
 #     согласованный архив: integrity_check чист, подтверждённое до неё на месте;
 #   - wsos data: файл и строка таблицы SQLite из снимка;
+#   - wsos sql --db: запрос к копии базы из снимка, запись — отказ;
 #   - новая машина с пустым диском: загрузка выгрузки, те же данные;
 #   - оборванный архив и непустой том без --replace данных не трогают;
 #   - возврат к снимку, который сделала загрузка;
@@ -125,7 +126,15 @@ wsos() {
 out=$(wsos data wsos@127.0.0.1 app app.db) && grep -Eq '^t +80 rows +k' <<<"$out" || fail "wsos data: таблицы: $out"
 out=$(wsos data wsos@127.0.0.1 app app.db --table t --row 77) && grep -qx 'k: 77' <<<"$out" || fail "wsos data: строка: $out"
 out=$(wsos data wsos@127.0.0.1 app app.db --snapshot base) && grep -Eq '^t +50 rows' <<<"$out" || fail "wsos data из снимка: $out"
-console volume snapshots </dev/null | grep -q '^view-' && fail "wsos data не убрала свой снимок"
+# Запрос: база с её журналом из снимка, выполняет Python на этой машине.
+out=$(wsos sql wsos@127.0.0.1 app --db /data/app.db "SELECT count(*) n, max(k) FROM t") && [[ $out == $'n\tmax(k)\n80\t80' ]] || fail "wsos sql --db: $out"
+out=$(wsos sql wsos@127.0.0.1 app --db app.db "SELECT count(*) n FROM t" --snapshot base) && [[ $out == $'n\n50' ]] || fail "wsos sql --db из снимка: $out"
+out=$(wsos sql wsos@127.0.0.1 app --db app.db "DELETE FROM t" 2>&1) && fail "wsos sql --db: запись прошла"
+grep -q "may only read" <<<"$out" || fail "wsos sql --db: запись: $out"
+out=$(wsos sql wsos@127.0.0.1 app --db config.json "SELECT 1" 2>&1) && fail "wsos sql --db: не база"
+grep -q "not an SQLite database" <<<"$out" || fail "wsos sql --db: не база: $out"
+[[ $(wsos data wsos@127.0.0.1 app app.db --table t --row 80) == *'k: 80'* ]] || fail "wsos sql --db изменил базу"
+console volume snapshots </dev/null | grep -q '^view-' && fail "wsos data или sql не убрала свой снимок"
 console volume snapshot base </dev/null >/dev/null && fail "второй снимок с тем же именем"
 console volume snapshot tmp-x </dev/null >/dev/null && fail "имя временного снимка"
 
@@ -163,6 +172,8 @@ key=deploy
 for command in 'volume export' 'volume get .apps/app/app.db' 'volume ls' 'volume snapshots' 'volume drop base'; do
     console "$command" </dev/null >/dev/null && fail "role=deploy: $command разрешена"
 done
+out=$(wsos sql wsos@127.0.0.1 app --db app.db "SELECT 1" 2>&1) && fail "wsos sql --db: ключ выкатки прочёл базу"
+grep -q "code: denied" <<<"$out" || fail "wsos sql --db: ключ выкатки: $out"
 key=client
 console volume export --system </dev/null >"$work/system.tar" || fail "volume export --system"
 tar -tf "$work/system.tar" | grep -qx '.wsos/keys' || fail "нет .wsos/keys в выгрузке --system"

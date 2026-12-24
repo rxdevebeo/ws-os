@@ -361,6 +361,7 @@ there is nothing else to change.
 | Look at the files | `ssh HOST volume ls .apps/app` (the `/data` directory of the program `app`) |
 | Look into a file or an SQLite table | `tools/wsos data HOST app /data/app.db --table users --row 7`; without `--table` it lists the tables, without a file the directory. It reads a snapshot, not the live database, and changes nothing |
 | One query to MariaDB | `tools/wsos sql HOST db-read "SELECT id, total FROM orders LIMIT 5"` ([below](#query-the-database)) |
+| One query to SQLite | `tools/wsos sql HOST app --db /data/app.db "SELECT count(*) FROM users"` ([below](#query-an-sqlite-database)) |
 | Fetch a file | `ssh HOST volume get .apps/app/app.db > app.db` |
 | How much space there is | `ssh HOST volume status` |
 | Take the space after growing the disk | `ssh HOST volume grow` |
@@ -460,7 +461,29 @@ A project created by an older `wsos init` has no user `app_read`: add the two
 statements above to the secret `db_init`, and build the base again, because the
 older one has no `/bin/mariadb`.
 
-For SQLite use [`tools/wsos data`](#data).
+### Query an SQLite database
+
+```sh
+tools/wsos sql HOST app --db /data/app.db "SELECT name, created FROM users ORDER BY id DESC LIMIT 5"
+```
+
+There is no client for it on the machine and nothing to add to the manifest.
+`wsos` copies the database with its `-wal` or `-journal` out of a snapshot and
+runs the query in the copy, with the SQLite of Python 3 on your computer.
+
+- **Only reading.** The live database is not touched, so there is no `--write`:
+  `INSERT`, `ATTACH` and the like are refused. Change data with a job of the
+  application.
+- **The whole file comes to your computer**, up to 1 GiB, whatever the query is.
+  It stays in memory; Python older than 3.11 puts it into a temporary file that
+  is removed before the query starts.
+- **Rights.** The key needs the group `data`, which can also change data: `sql`
+  is not enough. The audit journal gets the reading of the file, not the query.
+- **Several queries to the same moment:** `ssh HOST volume snapshot look`, then
+  `--snapshot look`, then `ssh HOST volume drop look`.
+- **Limits.** The query runs up to 30 seconds and prints up to 8 MiB.
+- A database that needs an extension or a collation of the application may answer
+  with an error; `tools/wsos data` still shows its tables.
 
 ## Something broke
 
