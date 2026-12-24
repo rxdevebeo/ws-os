@@ -77,7 +77,7 @@ fn run() -> Res<()> {
         metadata: "http://169.254.169.254".into(),
         policy,
         store: Store::open(format!("{state}/quotas")),
-        http: Http::new("wsos-out", roots)?,
+        http: Http::new("wsos-out", roots)?.reusing(),
         identities: Mutex::default(),
         owner: Owner::new(owner),
         state: state.clone(),

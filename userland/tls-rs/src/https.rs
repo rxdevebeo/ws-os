@@ -1,6 +1,7 @@
 //! Клиент HTTPS для программ рядом с терминатором (`wsos-acme`,
-//! `wsos-out`): один запрос на соединение, имя — запросом A к серверам из
-//! `/etc/resolv.conf`.
+//! `wsos-out`): имя — запросом A к серверам из
+//! `/etc/resolv.conf`. На запрос — своё соединение, а у клиента
+//! [`Http::reusing`] оно остаётся следующему запросу к тому же серверу.
 
 use ring::rand::SystemRandom;
 use rustls::pki_types::pem::PemObject;
@@ -68,6 +69,71 @@ pub struct Http {
     agent: &'static str,
     roots: Arc<rustls::RootCertStore>,
     config: Arc<rustls::ClientConfig>,
+    idle: Option<Arc<Idle>>,
+}
+
+/// Соединение ждёт следующего запроса столько. Сервер вправе закрыть его в
+/// любой миг, и запрос, ушедший в этот миг, пропадёт: серверы держат соединения
+/// от 5 с, поэтому своё закрываем раньше.
+const IDLE_TIME: Duration = Duration::from_secs(4);
+/// Свободных соединений у клиента.
+const MAX_IDLE: usize = 8;
+
+/// Кому (`https://имя:порт`), до какого срока и само соединение.
+type Free = (String, Instant, Box<dyn Stream>);
+
+/// Свободные соединения.
+#[derive(Default)]
+struct Idle(Mutex<Vec<Free>>);
+
+impl Idle {
+    fn put(&self, to: String, time: Duration, stream: Box<dyn Stream>) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        all.retain(|(_, until, _)| *until > now);
+        if all.len() == MAX_IDLE {
+            all.remove(0);
+        }
+        all.push((to, now + time, stream));
+    }
+
+    /// Соединение, которое сервер ещё не закрыл и в которое не прислал лишнего.
+    fn take(&self, to: &str, limits: Limits) -> Option<Box<dyn Stream>> {
+        loop {
+            let mut stream = {
+                let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = Instant::now();
+                all.retain(|(_, until, _)| *until > now);
+                let at = all.iter().rposition(|(t, ..)| t == to)?;
+                all.remove(at).2
+            };
+            if stream.renew(limits) && stream.tcp().set_nonblocking(true).is_ok() {
+                let quiet = matches!(stream.read(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock);
+                if stream.tcp().set_nonblocking(false).is_ok() && quiet {
+                    return Some(stream);
+                }
+            }
+        }
+    }
+}
+
+/// Сколько можно держать соединение после ответа: сервер бывает против или
+/// называет свой срок (`Keep-Alive: timeout=5`).
+fn idle_time(head: &Resp) -> Option<Duration> {
+    let closes = head
+        .headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("connection"))
+        .any(|(_, v)| v.split(',').any(|v| v.trim().eq_ignore_ascii_case("close")));
+    let said = head.header("keep-alive").and_then(|v| {
+        let mut parts = v.split(',').filter_map(|p| p.trim().split_once('='));
+        let (_, v) = parts.find(|(n, _)| n.trim().eq_ignore_ascii_case("timeout"))?;
+        v.trim().parse().ok()
+    });
+    let time = said.map_or(IDLE_TIME, |s: u64| {
+        IDLE_TIME.min(Duration::from_secs(s.saturating_sub(1)))
+    });
+    (!closes && !time.is_zero()).then_some(time)
 }
 
 /// Весь запрос — не дольше: сервер, который шлёт по байту, укладывался бы в
@@ -152,8 +218,12 @@ impl Write for Timed {
 }
 
 /// Соединение с сервером: с TLS или без.
-trait Stream: Read + Write {
+trait Stream: Read + Write + Send {
     fn tcp(&self) -> &TcpStream;
+
+    /// Начинает сроки заново для следующего запроса; `false` — соединение для
+    /// него не годится.
+    fn renew(&mut self, limits: Limits) -> bool;
 
     /// Чтение, которое сперва не дописывает неотправленное: запись в это
     /// соединение уже не проходит.
@@ -195,6 +265,10 @@ impl Stream for Refused {
         self.stream.tcp()
     }
 
+    fn renew(&mut self, _: Limits) -> bool {
+        false
+    }
+
     fn read_only(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.read(buf)
     }
@@ -205,6 +279,12 @@ impl Stream for Timed {
         &self.tcp
     }
 
+    fn renew(&mut self, limits: Limits) -> bool {
+        self.until = Instant::now() + limits.deadline;
+        self.silence = limits.silence;
+        true
+    }
+
     fn read_only(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.read(buf)
     }
@@ -213,6 +293,10 @@ impl Stream for Timed {
 impl Stream for rustls::StreamOwned<rustls::ClientConnection, Timed> {
     fn tcp(&self) -> &TcpStream {
         &self.sock.tcp
+    }
+
+    fn renew(&mut self, limits: Limits) -> bool {
+        self.sock.renew(limits)
     }
 
     fn read_only(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -273,11 +357,26 @@ impl Http {
         Http::build(agent, Arc::new(roots), None)
     }
 
+    /// Клиент, который оставляет соединение следующему запросу: без нового
+    /// рукопожатия TCP и TLS ответ приходит на два круга раньше.
+    #[allow(dead_code)] // `wsos-acme` просит редко.
+    pub fn reusing(self) -> Http {
+        Http {
+            idle: Some(Arc::default()),
+            ..self
+        }
+    }
+
     /// Такой же клиент, который показывает серверу сертификат: `pem` — цепочка
     /// и закрытый ключ.
     #[allow(dead_code)] // `wsos-acme` сертификат не показывает.
     pub fn with_identity(&self, pem: &[u8]) -> Res<Http> {
-        Http::build(self.agent, self.roots.clone(), Some(pem))
+        let http = Http::build(self.agent, self.roots.clone(), Some(pem))?;
+        // Соединения с сертификатом — отдельно от остальных.
+        Ok(match self.idle {
+            Some(_) => http.reusing(),
+            None => http,
+        })
     }
 
     fn build(
@@ -310,10 +409,11 @@ impl Http {
             agent,
             roots,
             config: Arc::new(config),
+            idle: None,
         })
     }
 
-    /// Запрос HTTP/1.1 с `Connection: close`; `body` — тип и содержимое.
+    /// Запрос HTTP/1.1; `body` — тип и содержимое.
     /// Адрес в ошибках — только имя хоста: путь вебхука бывает секретом.
     pub fn request(
         &self,
@@ -334,8 +434,18 @@ impl Http {
         body: Option<(&str, &[u8])>,
         limits: Limits,
     ) -> Result<Resp, Failed> {
-        let (host, mut s) = self.send(method, url, headers, body, limits)?;
-        read_whole(&host, &mut *s, method).map_err(Failed::sent)
+        if self.idle.is_none() {
+            let (host, mut s) = self.send(method, url, headers, body, limits, None)?;
+            return read_whole(&host, &mut *s, method).map_err(Failed::sent);
+        }
+        let mut reply = self.begin(method, url, headers, body, limits)?;
+        while let Some(part) = reply.next().map_err(Failed::sent)? {
+            if reply.head.body.len() + part.len() > MAX_WHOLE {
+                return Err(Failed::Sent(format!("{}: response too large", reply.host)));
+            }
+            reply.head.body.extend_from_slice(&part);
+        }
+        Ok(reply.head)
     }
 
     /// Как [`Http::request_within`], но возвращается с заголовками ответа:
@@ -348,14 +458,36 @@ impl Http {
         body: Option<(&str, &[u8])>,
         limits: Limits,
     ) -> Result<Reply, Failed> {
-        let (host, stream) = self.send(method, url, headers, body, limits)?;
-        let upgrade = headers
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case("upgrade"));
-        Reply::read(host, stream, method == "HEAD", upgrade).map_err(Failed::sent)
+        let has = |name| headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+        let ask = |limits, old| {
+            let (host, stream) = self.send(method, url, headers, body, limits, old)?;
+            Reply::read(host, stream, method == "HEAD", has("upgrade")).map_err(Failed::sent)
+        };
+        // Адрес выбрал пользователь приложения: имя проверяется каждый раз.
+        let idle = self.idle.as_ref().filter(|_| !limits.public_only && !has("connection"));
+        let Some(idle) = idle else {
+            return ask(limits, None);
+        };
+        let to = &url[..url.len() - path_of(url).len()];
+        let started = Instant::now();
+        let mut reply = match idle.take(to, limits) {
+            None => ask(limits, None)?,
+            old => match ask(limits, old) {
+                // Сервер закрыл соединение навстречу запросу. Чтение повторить
+                // можно, остальное — решает тот, кто просил.
+                Err(Failed::Sent(_)) if matches!(method, "GET" | "HEAD") => {
+                    let deadline = limits.deadline.saturating_sub(started.elapsed());
+                    ask(Limits { deadline, ..limits }, None)?
+                }
+                other => other?,
+            },
+        };
+        reply.keep = idle_time(&reply.head).map(|time| (idle.clone(), to.into(), time));
+        reply.finish(false);
+        Ok(reply)
     }
 
-    /// Соединяется и отправляет запрос; имя хоста — для ошибок.
+    /// Отправляет запрос в соединение `old` или в новое; имя хоста — для ошибок.
     fn send(
         &self,
         method: &str,
@@ -363,6 +495,7 @@ impl Http {
         headers: &[(&str, &str)],
         body: Option<(&str, &[u8])>,
         limits: Limits,
+        old: Option<Box<dyn Stream>>,
     ) -> Result<(String, Box<dyn Stream>), Failed> {
         let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
@@ -395,44 +528,15 @@ impl Http {
         {
             return Err(Failed::Unsent("bad request line or header".into()));
         }
-        let port = if tls { 443 } else { 80 };
-        let (host, tcp) = if limits.public_only {
-            let host = authority.split(':').next().unwrap_or("");
-            if host.parse::<Ipv4Addr>().is_ok() {
-                return Err(format!("{host}: a name is expected, not an address").into());
-            }
-            let (host, tcp) = connect_with(authority, port, |h| public(h, resolve(h)?))?;
-            // Имя указывает на саму машину: её входная точка доверяла бы нам.
-            match (tcp.local_addr(), tcp.peer_addr()) {
-                (Ok(own), Ok(peer)) if own.ip() != peer.ip() => (host, tcp),
-                _ => return Err(format!("{host}: points to this machine").into()),
-            }
-        } else {
-            connect(authority, port)?
-        };
-        let mut tcp = Timed {
-            tcp,
-            until: Instant::now() + limits.deadline,
-            silence: limits.silence,
-        };
-        let mut s: Box<dyn Stream> = if tls {
-            let name =
-                ServerName::try_from(host.to_string()).map_err(|_| format!("{host}: bad name"))?;
-            let mut conn = rustls::ClientConnection::new(self.config.clone(), name)
-                .map_err(|e| format!("TLS: {e}"))?;
-            // Рукопожатие — до запроса: пока оно не прошло, запрос не ушёл.
-            while conn.is_handshaking() {
-                conn.complete_io(&mut tcp)
-                    .map_err(|e| format!("{host}: {e}"))?;
-            }
-            Box::new(rustls::StreamOwned::new(conn, tcp))
-        } else {
-            Box::new(tcp)
+        let host = authority.split(':').next().unwrap_or("");
+        let mut s = match old {
+            Some(s) => s,
+            None => self.dial(tls, authority, limits)?,
         };
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
         // Свои заголовки вызывающего заменяют обычные.
         for (name, value) in [
-            ("Connection", "close"),
+            ("Connection", if self.idle.is_some() { "keep-alive" } else { "close" }),
             ("User-Agent", self.agent),
             ("Accept", "*/*"),
         ] {
@@ -481,9 +585,55 @@ impl Http {
             Err(e) => Err(Failed::Sent(format!("{host}: {e}"))),
         }
     }
+
+    fn dial(&self, tls: bool, authority: &str, limits: Limits) -> Res<Box<dyn Stream>> {
+        let port = if tls { 443 } else { 80 };
+        let (host, tcp) = if limits.public_only {
+            let host = authority.split(':').next().unwrap_or("");
+            if host.parse::<Ipv4Addr>().is_ok() {
+                return Err(format!("{host}: a name is expected, not an address"));
+            }
+            let (host, tcp) = connect_with(authority, port, |h| public(h, resolve(h)?))?;
+            // Имя указывает на саму машину: её входная точка доверяла бы нам.
+            match (tcp.local_addr(), tcp.peer_addr()) {
+                (Ok(own), Ok(peer)) if own.ip() != peer.ip() => (host, tcp),
+                _ => return Err(format!("{host}: points to this machine")),
+            }
+        } else {
+            connect(authority, port)?
+        };
+        let mut tcp = Timed {
+            tcp,
+            until: Instant::now() + limits.deadline,
+            silence: limits.silence,
+        };
+        Ok(if tls {
+            let name =
+                ServerName::try_from(host.to_string()).map_err(|_| format!("{host}: bad name"))?;
+            let mut conn = rustls::ClientConnection::new(self.config.clone(), name)
+                .map_err(|e| format!("TLS: {e}"))?;
+            // Рукопожатие — до запроса: пока оно не прошло, запрос не ушёл.
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp)
+                    .map_err(|e| format!("{host}: {e}"))?;
+            }
+            Box::new(rustls::StreamOwned::new(conn, tcp))
+        } else {
+            Box::new(tcp)
+        })
+    }
 }
 
-/// Ответ целиком, до 4 МиБ.
+/// Путь адреса вместе с `/`; пусто, если его нет.
+fn path_of(url: &str) -> &str {
+    let from = url.find("://").map_or(0, |i| i + 3);
+    url[from..].find('/').map_or("", |i| &url[from + i..])
+}
+
+/// Байт тела в ответе, который отдаётся целиком.
+const MAX_WHOLE: usize = 4 << 20;
+
+/// Ответ целиком, до [`MAX_WHOLE`].
 fn read_whole(host: &str, s: &mut dyn Stream, method: &str) -> Res<Resp> {
     let mut data = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
@@ -502,7 +652,7 @@ fn read_whole(host: &str, s: &mut dyn Stream, method: &str) -> Res<Resp> {
             }
             Ok(n) => {
                 data.extend_from_slice(&chunk[..n]);
-                if data.len() > 4 << 20 {
+                if data.len() > MAX_WHOLE {
                     return Err(format!("{host}: response too large"));
                 }
                 if chunked.is_none() {
@@ -556,7 +706,10 @@ pub struct Reply {
     /// Длина тела, если сервер её назвал.
     pub length: Option<u64>,
     host: String,
-    stream: Box<dyn Stream>,
+    /// `None` — ответ кончился, и соединение ушло в свободные.
+    stream: Option<Box<dyn Stream>>,
+    /// Куда вернуть соединение, под каким именем и на сколько.
+    keep: Option<(Arc<Idle>, String, Duration)>,
     framing: Framing,
     /// Пришло вместе с заголовками.
     early: Vec<u8>,
@@ -613,7 +766,8 @@ impl Reply {
             head,
             length,
             host,
-            stream,
+            stream: Some(stream),
+            keep: None,
             framing,
         })
     }
@@ -622,8 +776,19 @@ impl Reply {
     #[allow(dead_code)] // Нужно только `wsos-out`.
     pub fn into_duplex(self) -> Duplex {
         Duplex {
-            stream: self.stream,
+            stream: self.stream.expect("a reply that has not ended"),
             early: self.early,
+        }
+    }
+
+    /// Тело кончилось — соединение отдаётся следующему запросу; `extra` — после
+    /// тела пришло что-то ещё, и такое соединение не годится.
+    fn finish(&mut self, extra: bool) {
+        if !self.done || extra || !self.early.is_empty() || matches!(self.framing, Framing::Close) {
+            return;
+        }
+        if let (Some((idle, to, time)), Some(s)) = (self.keep.take(), self.stream.take()) {
+            idle.put(to, time, s);
         }
     }
 
@@ -634,7 +799,8 @@ impl Reply {
             let mut data = std::mem::take(&mut self.early);
             if data.is_empty() {
                 data.resize(16 * 1024, 0);
-                let n = match self.stream.read(&mut data) {
+                let stream = self.stream.as_mut().expect("a reply that has not ended");
+                let n = match stream.read(&mut data) {
                     Ok(0) if matches!(self.framing, Framing::Close) => {
                         self.done = true;
                         break;
@@ -645,23 +811,28 @@ impl Reply {
                 };
                 data.truncate(n);
             }
+            let mut extra = false;
             let part = match &mut self.framing {
                 Framing::Close => data,
                 Framing::Length(left) => {
-                    data.truncate(usize::try_from(*left).unwrap_or(usize::MAX));
+                    let left_now = usize::try_from(*left).unwrap_or(usize::MAX);
+                    extra = data.len() > left_now;
+                    data.truncate(left_now);
                     *left -= data.len() as u64;
                     self.done = *left == 0;
                     data
                 }
                 Framing::Chunked(c) => {
                     let mut part = Vec::new();
-                    self.done = c
+                    let end = c
                         .feed_with(&data, |d| part.extend_from_slice(d))
-                        .map_err(|_| format!("{}: bad chunk", self.host))?
-                        .is_some();
+                        .map_err(|_| format!("{}: bad chunk", self.host))?;
+                    self.done = end.is_some();
+                    extra = end.is_some_and(|end| end < data.len());
                     part
                 }
             };
+            self.finish(extra);
             // Разметка блока без данных — ещё не часть тела.
             if !part.is_empty() {
                 return Ok(Some(part));
@@ -1083,6 +1254,147 @@ mod tests {
     }
 
     /// Сервер без TLS рукопожатия не пройдёт: запроса он не получил.
+    /// Сервер: на каждое соединение — сколько ответов дать, прежде чем закрыть;
+    /// возвращает запросы по соединениям.
+    fn serving(
+        answer: &'static str,
+        connections: Vec<usize>,
+    ) -> (String, std::thread::JoinHandle<Vec<Vec<String>>>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            for answers in connections {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (mut seen, mut data) = (Vec::new(), Vec::new());
+                // Запрос после последнего ответа читается, но остаётся без него.
+                while seen.len() <= answers {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                    if find(&data, b"\r\n\r\n").is_some() {
+                        let text = String::from_utf8(std::mem::take(&mut data)).unwrap();
+                        seen.push(text.lines().next().unwrap().to_string());
+                        if seen.len() <= answers {
+                            stream.write_all(answer.as_bytes()).unwrap();
+                        }
+                    }
+                }
+                all.push(seen);
+            }
+            all
+        });
+        (url, thread)
+    }
+
+    fn ask(http: &Http, method: &str, url: &str) -> Res<Vec<u8>> {
+        http.request(method, url, &[], None).map(|r| r.body)
+    }
+
+    const LENGTH: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const CHUNKS: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+
+    #[test]
+    fn a_connection_serves_the_next_request() {
+        for answer in [LENGTH, CHUNKS] {
+            let (url, server) = serving(answer, vec![3]);
+            let http = http().reusing();
+            for path in ["/a", "/b", "/c"] {
+                assert_eq!(ask(&http, "POST", &format!("{url}{path}")).unwrap(), b"ok");
+            }
+            drop(http);
+            let seen = server.join().unwrap();
+            assert_eq!(seen, [["POST /a HTTP/1.1", "POST /b HTTP/1.1", "POST /c HTTP/1.1"]]);
+        }
+        // Обычный клиент и адрес, который выбрал не владелец, — без остатка.
+        let (url, server) = serving(LENGTH, vec![1, 1]);
+        let http = http();
+        ask(&http, "GET", &url).unwrap();
+        ask(&http, "GET", &url).unwrap();
+        drop(http);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_connection_is_not_kept_against_its_rules() {
+        for answer in [
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nConnection: x, Close\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=1, max=9\r\nContent-Length: 2\r\n\r\nok",
+            // Лишнее после тела стало бы ответом на чужой запрос.
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nHTTP/1.1",
+        ] {
+            let (url, server) = serving(answer, vec![1, 1]);
+            let http = http().reusing();
+            assert_eq!(ask(&http, "POST", &url).unwrap(), b"ok", "{answer}");
+            assert_eq!(ask(&http, "POST", &url).unwrap(), b"ok", "{answer}");
+            drop(http);
+            assert_eq!(server.join().unwrap().len(), 2, "{answer}");
+        }
+        // Недочитанный ответ.
+        let (url, server) = serving(LENGTH, vec![1, 1]);
+        let http = http().reusing();
+        drop(http.begin("GET", &url, &[], None, Limits::default()).unwrap());
+        ask(&http, "GET", &url).unwrap();
+        drop(http);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_connection_closed_by_the_server_costs_no_post() {
+        // Закрыто до запроса: видно заранее, POST идёт в новое соединение.
+        let (url, server) = serving(LENGTH, vec![0, 1]);
+        let http = http().reusing();
+        let stream = TcpStream::connect(url.strip_prefix("http://").unwrap()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let old = Timed {
+            tcp: stream,
+            until: Instant::now(),
+            silence: Duration::ZERO,
+        };
+        while old.tcp.peek(&mut [0]).unwrap() != 0 {}
+        http.idle.as_ref().unwrap().put(url.clone(), IDLE_TIME, Box::new(old));
+        assert_eq!(ask(&http, "POST", &url).unwrap(), b"ok");
+        drop(http);
+        assert_eq!(server.join().unwrap(), [vec![], vec!["POST / HTTP/1.1"]]);
+        // Закрыто навстречу запросу: чтение повторяется, POST — нет.
+        let (url, server) = serving(LENGTH, vec![1, 1]);
+        let http = self::http().reusing();
+        ask(&http, "GET", &url).unwrap();
+        assert_eq!(ask(&http, "GET", &url).unwrap(), b"ok");
+        drop(http);
+        assert_eq!(server.join().unwrap(), [vec!["GET / HTTP/1.1"; 2], vec!["GET / HTTP/1.1"]]);
+        let (url, server) = serving(LENGTH, vec![1]);
+        let http = self::http().reusing();
+        ask(&http, "POST", &url).unwrap();
+        ask(&http, "POST", &url).unwrap_err();
+        assert_eq!(server.join().unwrap(), [vec!["POST / HTTP/1.1"; 2]]);
+    }
+
+    #[test]
+    fn idle_connections_are_few_and_short_lived() {
+        let idle = Idle::default();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = || {
+            let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (until, silence) = (Instant::now(), Duration::ZERO);
+            Box::new(Timed { tcp, until, silence })
+        };
+        for i in 0..MAX_IDLE + 3 {
+            idle.put(format!("http://{i}"), IDLE_TIME, stream());
+        }
+        assert_eq!(idle.0.lock().unwrap().len(), MAX_IDLE);
+        assert!(idle.take("http://0", Limits::default()).is_none());
+        assert!(idle.take("http://5", Limits::default()).is_some());
+        assert!(idle.take("http://5", Limits::default()).is_none());
+        idle.put("http://x".into(), Duration::ZERO, stream());
+        assert!(idle.take("http://x", Limits::default()).is_none());
+    }
+
     #[test]
     fn a_failed_handshake_is_not_a_sent_request() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

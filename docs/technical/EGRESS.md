@@ -482,6 +482,13 @@ broken connection gives nothing back: the gateway does not know what became of
 the operation. The daily count is written to the volume before the
 request leaves; a clock set back does not return what was spent.
 
+After an answer the connection to the provider stays open for the next request
+of the same address for up to 4 seconds, which saves the TCP and TLS handshakes.
+A connection that the provider has closed is noticed before a request is sent.
+If it closes at the very moment of sending, `GET` and `HEAD` are repeated on a new
+connection; anything else gets 502, because the provider may have acted on it.
+Addresses chosen by users of the application always get a new connection.
+
 | Answer | When |
 | --- | --- |
 | The provider's code and body | The operation was passed on, with the headers of the provider, see below |
