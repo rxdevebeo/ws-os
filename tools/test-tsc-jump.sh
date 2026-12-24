@@ -28,7 +28,7 @@ for smp in 1 2; do
     qemu=
     log_has "tsc-jump-test: running after 60 s, resumed 1, fired 0" || fail "ядро не пережило скачок вперёд: $(tail -3 "$log")"
     log_has "TSC went back by .* rebooting" || fail "нет причины перезагрузки: $(tail -3 "$log")"
-    grep -aq "running after -65 s\|panicked" "$log" && fail "скачок назад не замечен или паника"
+    log_lacks "running after -65 s\|panicked" || fail "скачок назад не замечен или паника"
     ((status == 0)) || fail "QEMU завершился с кодом $status, а не сбросом машины"
     echo "ok   ядер $smp: скачок вперёд на 60 с прощён, назад на 65 с — перезагрузка с причиной"
 done

@@ -1,6 +1,8 @@
 # Манифест проверки смены поколения ВМ (tools/test-vmgenid.sh).
 
 volume = true
+# Там никто не отвечает: после возврата к снимку время знают только часы CMOS.
+ntp = ["10.0.2.2:9"]
 
 [program.app]
 command = ["/bin/bun", "/app/vmgenid.js"]

@@ -71,7 +71,7 @@ const RECHECK_MS: u64 = 30_000;
 const RECHECK_MS: u64 = 5_000;
 /// Паузы перед запуском программ из режима восстановления, мс.
 const RECOVERY_PAUSES_MS: [u64; 3] = [60_000, 5 * 60_000, 30 * 60_000];
-const HOUR_S: u64 = 3600;
+const HOUR_S: u64 = if cfg!(feature = "no-rtc-test") { 120 } else { 3600 };
 
 #[derive(Clone, Default)]
 struct Saved {

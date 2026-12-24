@@ -1,6 +1,7 @@
 // Программа проверки VMGENID (tools/test-vmgenid.sh): всё время печатает
 // случайные числа ядра. Клоны одного снимка не должны напечатать одинаковых.
 //   GET /mark?v=X  записать X в /data/mark с fsync; GET /mark — прочитать
+//   GET /say?v=X   напечатать X
 import fs from "node:fs";
 
 const fd = fs.openSync("/dev/urandom", "r");
@@ -18,7 +19,12 @@ process.on("SIGTERM", () => {
 Bun.serve({
   port: Number(process.env.PORT ?? 3000),
   fetch(req) {
-    const v = new URL(req.url).searchParams.get("v");
+    const url = new URL(req.url);
+    const v = url.searchParams.get("v");
+    if (url.pathname === "/say") {
+      fs.writeSync(1, `say ${v}\n`);
+      return new Response(v);
+    }
     if (v !== null) {
       const f = fs.openSync("/data/mark", "w");
       fs.writeSync(f, v);

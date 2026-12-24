@@ -51,6 +51,8 @@ log-wrap      full   cause    O4         tools/test-log.sh wrap
 log-flood     full   cause    O4         tools/test-log.sh flood
 notify        full   cause    O4         tools/test-notify.sh
 clock         full   cause    O1         tools/test-clock.sh
+no-rtc        full   cause    O1         tools/test-no-rtc.sh
+clock-step    full   cause    O1         tools/test-clock-step.sh
 tables        full   cause    K1         tools/test-tables.sh
 frame-reserve full   cause    -          tools/test-frame-reserve.sh
 

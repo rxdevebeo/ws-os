@@ -107,7 +107,7 @@ static BOOT_UNIX_US: AtomicU64 = AtomicU64::new(0);
 /// Время на момент загрузки — из CMOS. Без него — заведомо прошлое: отставшие
 /// часы первая сверка переводит шагом вперёд.
 pub fn init() {
-    let unix_us = match rtc::init(crate::acpi::no_cmos_clock()) {
+    let unix_us = match rtc::init(cfg!(feature = "no-rtc-test") || crate::acpi::no_cmos_clock()) {
         Some(unix) => unix.saturating_mul(1_000_000),
         None => wsos_clock::MIN_UNIX_US,
     };
