@@ -1,7 +1,7 @@
 # Фиксация состава образа WS-OS (tools/lock.sh). Изменение — отдельный коммит:
 # новые версии и суммы, трасса вызовов, тесты; проверка — tools/audit.sh.
 toolchain nightly-2026-11-20
-cargo-lock ccb847603a7065e67780ad163f24913c8bc7f7e263ec4878928f6e00ccda5d7f packages 179
+cargo-lock fbcafab09aa8d2c5fbe0f4beb191b40e96790523a208e515f322ea0b14814aad packages 179
 cargo-lock-tls-rs a9fc98940b62036a07526208acf000ba121414db76c67ff822c233239d7bf903 packages 36
 vendor bootloader 0.11.17 eae1fbe97d4b3be883cbccbe1694b5e11004da3fd64fb69d1f10c769dc4df3d7
 vendor picoserve 0.21.0 c3e87be9a8b65365c01785d3044c5326babb1e032ed4894f6f8529faea4558f7
