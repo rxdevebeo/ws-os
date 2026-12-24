@@ -26,7 +26,7 @@ EOF
         kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился"
         sleep 1
     done
-    grep -q 'frame-reserve\[[0-9]*\]: exited with code 0' "$log" ||
+    log_has 'frame-reserve\[[0-9]*\]: exited with code 0' ||
         fail "проверка резерва в приложении не прошла"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null ||
         fail "/healthz после отказа в кадрах"

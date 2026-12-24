@@ -233,7 +233,7 @@ shared=$(get /shared)
 [[ $shared == "v1 v1"* && $shared == *v2 ]] || fail "том не общий или before не прошёл в новом поколении: $shared"
 wait_log "swap: generation 0 stopped in" 30 || fail "поколение 0 не остановлено: $(grep -a 'swap:' "$log")"
 grep -aq "swap: generation 0 freed" "$log" && fail "поколение 0 освобождено до подтверждения (нечем откатиться)"
-grep -aq "app.*generation 0 stopped with code" "$log" || fail "старые экземпляры не остановлены надзором"
+log_has "app.*generation 0 stopped with code" || fail "старые экземпляры не остановлены надзором"
 echo "ok   deploy --live под нагрузкой: ${res#RESULT }"
 [[ $(get /cached) == v2 ]] || fail "кэш входной точки отдал ответ прежней версии: $(get /cached || true)"
 echo "ok   кэш входной точки после подмены — ответы новой версии"
@@ -280,7 +280,7 @@ done
 out=$(console release </dev/null)
 grep -q "trial" <<<"$out" && fail "откаченный выпуск остался на пробе: $out"
 wait_log "swap: generation 4 freed" 30 || fail "поколение 4 не освобождено после отката: $(grep -a 'swap:' "$log")"
-grep -aq "audit: .* release reverted: generation 3 in service" "$log" || fail "нет записи отката в журнале"
+log_has "audit: .* release reverted: generation 3 in service" || fail "нет записи отката в журнале"
 echo "ok   release rollback во время пробы: v3 снова в работе без перезагрузки: ${res#RESULT }"
 
 # Второй сеанс пишет выпуск, пока идёт подмена (before — 8 с): отказ.
@@ -297,7 +297,7 @@ echo "ok   release set из другого сеанса во время release 
 # Порт — число в коде: второму экземпляру он не достаётся.
 out=$(deploy fixed --live) && fail "выпуск, где второй экземпляр не слушает, подменён: $out"
 grep -q "new instances did not start listening" <<<"$out" || fail "fixed: $out"
-grep -aq "port 3000 belongs to another instance: listen on the port from PORT" "$log" || fail "нет подсказки о PORT: $(grep -a 'app.1' "$log" | tail -3)"
+log_has "port 3000 belongs to another instance: listen on the port from PORT" || fail "нет подсказки о PORT: $(grep -a 'app.1' "$log" | tail -3)"
 [[ $(get /) == slow ]] || fail "после неудачи не slow: $(get / || true)"
 echo "ok   порт числом в коде при двух экземплярах: выпуск отменён, в логе — причина"
 

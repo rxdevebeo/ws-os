@@ -129,7 +129,7 @@ wait $qemu 2>/dev/null || true
 cp "$log" "$log.boot2"
 boot
 [[ $(get "secret?name=db_password") == image-pass-4 ]] || fail "новое значение образа не победило: $(get "secret?name=db_password")"
-grep -aq "vault: app/db_password: the image changed this value" "$log" || fail "нет строки о значении образа"
+log_has "vault: app/db_password: the image changed this value" || fail "нет строки о значении образа"
 echo "ok   secret del — значение образа; новый образ с новым значением побеждает значение с консоли"
 
 for log_file in "$log.boot1" "$log.boot2" "$log"; do

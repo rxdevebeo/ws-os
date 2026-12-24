@@ -232,7 +232,7 @@ runs v2 || fail "программа выпуска не запущена"
 grep -aq "user: factory\[" "$log" && fail "на выпуске запущена программа образа"
 [[ $(metric release_slot) == 1 ]] || fail "release_slot $(metric release_slot)"
 if [[ ${SLOTS_FRAGMENTED:-0} == 1 ]]; then
-    grep -aq "frag-test: memory fragmented" "$log" || fail "нет дробления памяти frag-test"
+    log_has "frag-test: memory fragmented" || fail "нет дробления памяти frag-test"
     echo "ok   память раздроблена (непрерывно 6 МиБ): выпуск $(($(stat -c %s "$work/v2.img") >> 20)) МиБ загружен из разрозненных кадров"
 fi
 out=$(console release </dev/null)

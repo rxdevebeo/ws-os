@@ -59,7 +59,7 @@ EOF
 dhcp=$!
 start_server net-csum out/test-net-csum.img
 trap 'kill $dhcp $qemu 2>/dev/null || true' EXIT
-grep -aq "net: dhcp: ip 10.0.2.15/24" "$log" || fail "нет адреса от DHCP: $(grep -a 'net:' "$log")"
+log_has "net: dhcp: ip 10.0.2.15/24" || fail "нет адреса от DHCP: $(grep -a 'net:' "$log")"
 if [[ $offload != 0 ]]; then
     grep -a "transmit offload\|receive checksums" "$log" || fail "нет строк о разгрузке"
 fi

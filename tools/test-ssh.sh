@@ -20,8 +20,8 @@ export WSOS_SSH_DIR=$keys
 source tools/qemu-server.sh
 ssh_port=$((HOST_PORT + 1))
 start_server ssh
-grep -q "ssh: listening on port 22" "$log" || fail "SSH не запущен: $(grep -a 'ssh:\|rng:' "$log" | tail -2)"
-grep -q "rng: seeded from" "$log" || fail "нет источника случайных чисел"
+log_has "ssh: listening on port 22" || fail "SSH не запущен: $(grep -a 'ssh:\|rng:' "$log" | tail -2)"
+log_has "rng: seeded from" || fail "нет источника случайных чисел"
 
 echo "[127.0.0.1]:$ssh_port $(cut -d' ' -f1,2 "$keys/host_ed25519.pub")" >"$keys/known_hosts"
 # Строгая проверка ключа хоста: он должен совпасть со встроенным при сборке.

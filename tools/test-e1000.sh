@@ -19,9 +19,9 @@ WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 OUT=$img tools/build.sh >/dev/null
 
 for nic in ${MODELS:-e1000 e1000e igb}; do
     NIC=$nic start_server "e1000-$nic" "$img"
-    grep -aq "net: Intel ${model_name[$nic]}" "$log" || fail "карта не найдена: $(grep -a 'net:' "$log" | head -3)"
-    grep -aq "Intel NIC: link up" "$log" || fail "нет канала"
-    grep -aq "net: dhcp" "$log" || fail "нет адреса по DHCP: $(grep -a 'net:' "$log" | tail -3)"
+    log_has "net: Intel ${model_name[$nic]}" || fail "карта не найдена: $(grep -a 'net:' "$log" | head -3)"
+    log_has "Intel NIC: link up" || fail "нет канала"
+    log_has "net: dhcp" || fail "нет адреса по DHCP: $(grep -a 'net:' "$log" | tail -3)"
     first=$(curl --silent --fail --max-time 10 "$url/" | sha256sum) || fail "GET / не ответил"
     for ((i = 0; i < 300; i++)); do
         got=$(curl --silent --fail --max-time 10 "$url/" | sha256sum) || fail "запрос $i не прошёл"

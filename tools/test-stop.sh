@@ -117,7 +117,7 @@ for n in 2 1; do
     grep -Eq "short \{200: [0-9]+\} slow \{200: 4\}" <<<"$out" || fail "instances=$n: не все ответы 200: $out"
     new=$(grep -ac "user: app[.0-9]*\[[0-9]*\]: listening:" "$log")
     ((new >= old + n)) || fail "instances=$n: экземпляры не перезапущены ($old -> $new)"
-    grep -aq "restart app.*: exited on SIGTERM" "$log" || fail "instances=$n: нет выхода по SIGTERM: $(grep -a 'restart app' "$log")"
+    log_has "restart app.*: exited on SIGTERM" || fail "instances=$n: нет выхода по SIGTERM: $(grep -a 'restart app' "$log")"
     echo "ok   restart при instances=$n под нагрузкой: $out"
 done
 

@@ -234,6 +234,6 @@ answers "release 1" 120
 log_settled
 [[ $(grep -ac "web /app/web.conf: the edit from the console is dropped" "$log") == 1 ]] || fail "сброс записан не один раз"
 [[ $(console config get db /app/db.conf) == "db 1" ]] || fail "rules_reset не отбросил правку"
-grep -aq "web /app/web.conf: the edit from the console is dropped" "$log" || fail "нет строки о сброшенной правке"
+log_has "web /app/web.conf: the edit from the console is dropped" || fail "нет строки о сброшенной правке"
 grep -aq "EXCEPTION\|panicked" "$log" "$log.boot1" "$log.boot2" && fail "ошибка в логе ядра"
 echo "ok   rules_reset отбрасывает правки"

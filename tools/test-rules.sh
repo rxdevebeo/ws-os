@@ -141,7 +141,7 @@ reset_manifest=out/test-rules-reset.toml
 export MANIFEST=$reset_manifest
 boot
 wait_log "rules: 0 changes over the manifest from the volume, 1 skipped" 5 || fail "изменения не сброшены: $(grep -a 'rules' "$log" | head -3)"
-grep -aq "rules_reset of the manifest is new" "$log" || fail "нет причины сброса в логе"
+log_has "rules_reset of the manifest is new" || fail "нет причины сброса в логе"
 out=$(fetch_db) || fail "/fetch"
 [[ $out == "status 200" ]] || fail "после сброса меткой изменение с тома осталось: $out"
 echo "ok   новый образ с новой меткой rules_reset отбросил изменения с тома"

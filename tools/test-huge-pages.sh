@@ -28,7 +28,7 @@ TOML
         kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился: $(tail -3 "$log")"
         sleep 1
     done
-    grep -aq 'huge-pages: ok' "$log" || fail "блоки: $(grep -a 'huge-pages\|exited\|panic' "$log" | tail -3)"
+    log_has 'huge-pages: ok' || fail "блоки: $(grep -a 'huge-pages\|exited\|panic' "$log" | tail -3)"
     made=$(metric user_huge_collapses)
     split=$(metric user_huge_splits)
     ((made >= 12)) || fail "блоков собрано $made, ожидалось 12"

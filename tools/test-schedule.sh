@@ -55,7 +55,7 @@ grep -q 'code 0' <<<"$last" || fail "jobs: $last"
 echo "ok   tick: каждую минуту ($last)"
 
 wait_count 'job flaky: failed with code 3 (2 attempts)' 1 60 || fail "flaky: нет предупреждения"
-grep -aq 'job flaky: failed with code 3, retry 1 of 1 in 10 s' "$log" || fail "flaky: нет повтора"
+log_has 'job flaky: failed with code 3, retry 1 of 1 in 10 s' || fail "flaky: нет повтора"
 (($(value job_failures) >= 2)) || fail "job_failures $(value job_failures)"
 echo "ok   flaky: повтор через 10 с, предупреждение, job_failures $(value job_failures)"
 

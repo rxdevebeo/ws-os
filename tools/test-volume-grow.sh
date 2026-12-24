@@ -141,7 +141,7 @@ for ((i = 0; i < 120; i++)); do
     sleep 1
 done
 kill -0 "$qemu" 2>/dev/null && fail "сторож не сбросил машину"
-grep -aq "crash report saved on the data volume" "$log" || fail "отчёт о сбое не записан: $(tail -3 "$log")"
+log_has "crash report saved on the data volume" || fail "отчёт о сбое не записан: $(tail -3 "$log")"
 truncate -s 450M "$data"
 for round in 1 2; do
     start_server volume-grow out/test-volume-grow-app.img

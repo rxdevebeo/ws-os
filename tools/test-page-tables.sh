@@ -31,7 +31,7 @@ TOML
         sleep 1
     done
     grep -ao 'page-tables: .*' "$log" || true
-    grep -q 'page-tables\[[0-9]*\]: exited with code 0' "$log" ||
+    log_has 'page-tables\[[0-9]*\]: exited with code 0' ||
         fail "таблицы страниц не в бюджете: $(grep -a 'page-tables' "$log" | tail -3)"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после отказа"
     [[ $(metric user_memory_denied) =~ ^[1-9][0-9]*$ ]] || fail "отказ не в user_memory_denied"

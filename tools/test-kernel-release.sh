@@ -213,7 +213,7 @@ with open(sys.argv[1], "r+b") as f:
 EOF
 boot
 serves /check || fail "с ядром образа вместо ядра выпуска программа не отвечает: $(shown)"
-grep -aq "3 boots in a row failed early: the kernel of the release is not started this time" "$log" ||
+log_has "3 boots in a row failed early: the kernel of the release is not started this time" ||
     fail "ядро выпуска запущено и после трёх сбоев: $(shown)"
 out=$(console release </dev/null)
 grep -q "^running: slot A$" <<<"$out" && grep -q "^kernel: image" <<<"$out" || fail "release: $out"

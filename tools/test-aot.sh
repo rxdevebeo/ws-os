@@ -116,8 +116,8 @@ stopped() {
     wait "$req" || true
     slow_out=$(cat "$keys/$name.slow")
     [[ $slow_out == slept ]] || fail "$name: начатый запрос оборван: $slow_out"
-    grep -aq "restart $name: done" "$log" || fail "$name: restart не закончился: $(said "restart $name" 4)"
-    grep -aq "restart $name.*exited on SIGTERM" "$log" || fail "$name: не вышел по SIGTERM: $(said "restart $name" 4)"
+    log_has "restart $name: done" || fail "$name: restart не закончился: $(said "restart $name" 4)"
+    log_has "restart $name.*exited on SIGTERM" || fail "$name: не вышел по SIGTERM: $(said "restart $name" 4)"
     (($(grep -ac "$name: остановлен" "$log" || true) > before)) || fail "$name: обработчик SIGTERM не отработал: $(said "$name" 6)"
     get -o /dev/null "$app/healthz" || fail "$name: после restart не отвечает"
     echo "ok   $name: restart — начатый запрос дошёл, остановка по SIGTERM своим обработчиком, снова отвечает"

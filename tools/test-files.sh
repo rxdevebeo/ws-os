@@ -67,8 +67,8 @@ reset() {
 }
 
 boot
-grep -aq "files: .*blank disk formatted" "$log" || fail "диск не размечен: $(grep -a 'files:\|volume:' "$log")"
-grep -aq "volume: .*/data" "$log" || fail "том не смонтирован"
+log_has "files: .*blank disk formatted" || fail "диск не размечен: $(grep -a 'files:\|volume:' "$log")"
+log_has "volume: .*/data" || fail "том не смонтирован"
 out=$(get /rules 180) || fail "/rules: $out"
 [[ $out == ok ]] || fail "правила: $out"
 echo "ok   $FILES_BUS: имя при закрытии, неизменяемость, замена, каталоги, коды ошибок"

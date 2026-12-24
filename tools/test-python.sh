@@ -48,11 +48,11 @@ if [[ -z ${ONLY:-} || $ONLY == api ]]; then
 MANIFEST=manifests/python.toml start_server python
 wait_log "job check: exited with code" 600 || fail "задание check не завершилось: $(tr -d '\r' <"$log" | grep -a 'check\[' | tail -4)"
 tr -d '\r' <"$log" | grep -a "check\[[0-9]*\]: FAIL" && fail "check.py: проверки не прошли"
-grep -aq "job check: exited with code 0" "$log" || fail "check.py: $(tr -d '\r' <"$log" | grep -a 'check\[' | tail -4)"
+log_has "job check: exited with code 0" || fail "check.py: $(tr -d '\r' <"$log" | grep -a 'check\[' | tail -4)"
 checks=$(tr -d '\r' <"$log" | grep -ac "check\[[0-9]*\]: ok ")
 ((checks >= 13)) || fail "check.py: $checks проверок из 13"
 # Байт-код рядом с файлами выпуска ядро приняло бы за взлом.
-grep -aq "ok pause: dont_write_bytecode=True" "$log" || fail "Python пишет __pycache__: $(tr -d '\r' <"$log" | grep -a 'ok pause')"
+log_has "ok pause: dont_write_bytecode=True" || fail "Python пишет __pycache__: $(tr -d '\r' <"$log" | grep -a 'ok pause')"
 env_line=$(tr -d '\r' <"$log" | grep -ao '"version": "[^"]*"' | head -1)
 procs=$(tr -d '\r' <"$log" | grep -ao "check\[[0-9]*\]: ok no-processes: .*" | head -1)
 echo "ok   python check.py: $checks проверок ($env_line); ${procs#*: ok }"
@@ -108,7 +108,7 @@ truncate -s 256M "$data"
 export DATA_DISK=$data MANIFEST=manifests/python-django.toml
 start_server python-django
 wait_log "job migrate: exited with code" 600 || fail "миграция не завершилась: $(tr -d '\r' <"$log" | grep -a 'migrate\[' | tail -4)"
-grep -aq "job migrate: exited with code 0" "$log" || fail "миграция: $(tr -d '\r' <"$log" | grep -a 'migrate\[' | tail -6)"
+log_has "job migrate: exited with code 0" || fail "миграция: $(tr -d '\r' <"$log" | grep -a 'migrate\[' | tail -6)"
 tr -d '\r' <"$log" | grep -aq "migrate\[[0-9]*\]: .*Applying notes.0001_initial... OK" || fail "миграция notes не применена"
 wait_http / 600 || fail "Django не отвечает: $(tr -d '\r' <"$log" | grep -a 'web\[\|Error' | tail -6)"
 body=$(curl -sS --max-time 30 "$app/") || fail "GET /"
@@ -126,7 +126,7 @@ kill -9 $qemu; wait $qemu 2>/dev/null || true
 cp "$log" "$log.boot1"
 start_server python-django out/test-python-django.img
 wait_log "job migrate: exited with code" 600 || fail "миграция после сброса не завершилась"
-grep -aq "job migrate: exited with code 0" "$log" || fail "миграция после сброса: $(tr -d '\r' <"$log" | grep -a 'migrate\[' | tail -6)"
+log_has "job migrate: exited with code 0" || fail "миграция после сброса: $(tr -d '\r' <"$log" | grep -a 'migrate\[' | tail -6)"
 tr -d '\r' <"$log" | grep -aq "migrate\[[0-9]*\]: .*No migrations to apply" || fail "после сброса миграции применились заново"
 wait_http / 600 || fail "Django после сброса не отвечает"
 body=$(curl -sS --max-time 30 "$app/notes") || fail "GET /notes"

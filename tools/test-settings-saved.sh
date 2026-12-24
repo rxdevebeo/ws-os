@@ -156,7 +156,7 @@ echo "ok   повтор отзыва пишет его копию на том"
 
 export RELEASE_DISK=$work/blank.img
 boot
-grep -aq "app is in quarantine: not started" "$log" || fail "карантин не пережил перезагрузку"
+log_has "app is in quarantine: not started" || fail "карантин не пережил перезагрузку"
 run release key
 says "working: $(fp release) (revoked)"
 run rules

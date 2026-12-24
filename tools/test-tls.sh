@@ -55,9 +55,9 @@ for ((i = 0; i < 120; i++)); do
     "${https[@]}" "$base/" >/dev/null 2>&1 && break
     sleep 1
 done
-grep -q "tls\[[0-9]*\]: tls listening on 443" "$log" || fail "терминатор не запустился"
-grep -q "listening on port 443 (.*TLS terminator, public)" "$log" || fail "порт 443 не открыт снаружи"
-grep -q "secrets: 3 files" "$log" || fail "нет раздела секретов: $(grep -a 'secrets' "$log" | head -2)"
+log_has "tls\[[0-9]*\]: tls listening on 443" || fail "терминатор не запустился"
+log_has "listening on port 443 (.*TLS terminator, public)" || fail "порт 443 не открыт снаружи"
+log_has "secrets: 3 files" || fail "нет раздела секретов: $(grep -a 'secrets' "$log" | head -2)"
 
 headers=$("${https[@]}" "$base/headers") || fail "HTTPS: /headers"
 xff=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("x-forwarded-for", ""))' <<<"$headers")

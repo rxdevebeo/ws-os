@@ -43,7 +43,7 @@ resets=$(metric virtio_net_resets) recovered=$(metric virtio_net_recovered) leng
 [[ $(metric virtio_dma_pages) == "$dma" ]] || fail "сбросы берут новые страницы DMA: $dma → $(metric virtio_dma_pages)"
 ((lengths >= 4)) || fail "rx_bad_length $lengths"
 for what in "unknown receive buffer" "unknown transmit buffer"; do
-    grep -aq "virtio-net: completion of an $what" "$log" || fail "не было случая: $what"
+    log_has "virtio-net: completion of an $what" || fail "не было случая: $what"
 done
 ((n > 0)) || fail "ни одного целого ответа"
 # Буферы не теряются: после серии сбросов сеть работает как прежде.

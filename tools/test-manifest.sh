@@ -51,10 +51,10 @@ wait_log() {
 
 wait_log "app.1\[[0-9]*\]: load app listening" 180 && wait_log "app.0\[[0-9]*\]: load app listening" 30 ||
     fail "экземпляры не запустились: $(grep -a 'app\|apps:' "$log" | tail -4)"
-grep -q "manifest: 5 programs, 3 jobs" "$log" || fail "манифест не прочитан: $(grep -a 'apps:' "$log" | head -2)"
+log_has "manifest: 5 programs, 3 jobs" || fail "манифест не прочитан: $(grep -a 'apps:' "$log" | head -2)"
 
 # Задания до программ.
-grep -q "job migrate: exited with code 0" "$log" || fail "задание migrate"
+log_has "job migrate: exited with code 0" || fail "задание migrate"
 first_job=$(grep -an "job migrate: exited" "$log" | head -1 | cut -d: -f1)
 first_app=$(grep -an "app.[01]\[[0-9]*\]: started" "$log" | head -1 | cut -d: -f1)
 ((first_job < first_app)) || fail "приложение запущено раньше задания migrate"
@@ -70,7 +70,7 @@ instances=$(grep -o '"instance":"[0-9]*"' <<<"$seen" | sort -u | paste -sd' ')
 echo "ok   экземпляры: 24 одновременных запроса получили оба ($instances)"
 
 # Лимиты входной точки из манифеста и срок ответа программе.
-grep -q "gateway limits from the manifest: .*conns_per_ip: Some(40)" "$log" || fail "лимиты входной точки из манифеста не применены"
+log_has "gateway limits from the manifest: .*conns_per_ip: Some(40)" || fail "лимиты входной точки из манифеста не применены"
 headers=$(curl --silent --fail --max-time 10 "$app/headers") || fail "/headers"
 deadline=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("x-wsos-deadline", ""))' <<<"$headers")
 python3 -c 'import sys,time; d=int(sys.argv[1]); now=time.time()*1000; sys.exit(0 if 20000 < d-now < 40000 else 1)' "$deadline" ||

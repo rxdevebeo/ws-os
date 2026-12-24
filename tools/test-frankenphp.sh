@@ -91,7 +91,7 @@ seq 100 | xargs -P 8 -I{} curl -s -o /dev/null -w '%{http_code}\n' --max-time 30
 [[ $(awk '$2 == 200 { print $1 }' out/test-frankenphp-load) == 100 ]] || fail "100 страниц: $(cat out/test-frankenphp-load)"
 echo "ok   WordPress: 100 страниц в 8 соединений за $((($(date +%s%N) - start) / 1000000)) мс, 4 потока"
 for name in web laravel pages; do
-    grep -aq "$name\[[0-9]*\]: listening: sealed" "$log" || fail "$name не запечатан: $(said "$name" 4)"
+    log_has "$name\[[0-9]*\]: listening: sealed" || fail "$name не запечатан: $(said "$name" 4)"
 done
 clean_log
 echo "ok   серверы под печатью, вызовов вне профиля нет, тихих ENOSYS $(metric user_syscall_quiet); память программ $(($(metric user_pages) / 256)) МиБ"

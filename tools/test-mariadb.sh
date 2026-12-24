@@ -118,7 +118,7 @@ for ((i = 0; i < 90; i++)); do
     grep -aq "mariadbd: Shutdown complete" "$log" && break
     sleep 1
 done
-grep -aq "mariadbd: Shutdown complete" "$log" || fail "SIGTERM не остановил MariaDB: $(grep -a mariadb "$log" | tail -5)"
+log_has "mariadbd: Shutdown complete" || fail "SIGTERM не остановил MariaDB: $(grep -a mariadb "$log" | tail -5)"
 echo "ok   выключение: MariaDB закрылась по SIGTERM"
 if [[ ${STORE:-data} == db ]]; then
     ! grep -a "db: .*\(ERROR\|failed\|damaged\)" "$log" || fail "жалобы хранилища /db"

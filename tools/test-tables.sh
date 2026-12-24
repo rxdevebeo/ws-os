@@ -50,7 +50,7 @@ wait_log "tables waiting" 300 || fail "tables не запустилась: $(gre
 console locks reset >/dev/null || fail "locks reset"
 loop0=$(metric loop_us_max)
 wait_log "tables\[.*\]: exited with code" 600 || fail "tables не завершилась: $(grep -a 'tables' "$log" | tail -3)"
-grep -aq "tables done" "$log" || fail "tables: $(grep -a 'tables' "$log" | tail -3)"
+log_has "tables done" || fail "tables: $(grep -a 'tables' "$log" | tail -3)"
 grep -aq "tables locks: FAIL" "$log" && fail "блокировки не взяты: $(grep -a 'tables locks' "$log")"
 locks=$(grep -ao 'tables locks: [0-9]*' "$log" | awk '{ print $3 }')
 fds=$(grep -ao 'tables fds: [0-9]*' "$log" | awk '{ print $3 }')
@@ -61,7 +61,7 @@ vmas=$(grep -ao 'tables vmas: [0-9]*' "$log" | awk '{ print $3 }')
 for what in "fds is used up: 4096 of 4096 (EMFILE)" "the number of files in /tmp is used up: 4[0-9]* of 4096 (ENOSPC)" \
     "the number of memory areas is used up: 163[0-9]* of 16384 (ENOMEM)" "the number of file locks is used up: .* (ENOLCK)" \
     "memory_mib is used up: .* 1048576 more asked for (ENOMEM)" "\(threads\|kernel_heap_kib\) is used up: .* (EAGAIN)"; do
-    grep -aq "tables\[[0-9]*\]: $what" "$log" || fail "в логе нет «$what»: $(grep -a 'is used up\|no room for' "$log" | tail -6)"
+    log_has "tables\[[0-9]*\]: $what" || fail "в логе нет «$what»: $(grep -a 'is used up\|no room for' "$log" | tail -6)"
 done
 ((locks >= 1000)) || fail "блокировок $locks, ждали предел процесса (1024)"
 echo "ok   программа у пределов: $(grep -ao 'tables [a-z ]*: [0-9]*, [0-9]* ms' "$log" | sed 's/^tables //' | paste -sd ';' | sed 's/;/; /g')"

@@ -43,7 +43,7 @@ for ((i = 0; i < 180; i++)); do
     grep -aq "control\[[0-9]*\]: control: forecasting" "$log" && curl --silent --fail --max-time 2 "$app/" >/dev/null && break
     sleep 1
 done
-grep -aq "control\[[0-9]*\]: control: forecasting" "$log" || fail "управляющий процесс не запустился: $(grep -a 'control' "$log" | tail -3)"
+log_has "control\[[0-9]*\]: control: forecasting" || fail "управляющий процесс не запустился: $(grep -a 'control' "$log" | tail -3)"
 
 if [[ ${1:-} == measure ]]; then
     minutes=${2:-25}

@@ -67,7 +67,7 @@ took=$((($(date +%s%N) - start) / 1000000))
 # Строку PHP пишет до ответа, но в лог на хосте она идёт через
 # последовательный порт и приходит позже ответа.
 for ((i = 0; i < 30; i++)); do grep -aq "Maximum execution time of 5 seconds exceeded" "$log" && break; sleep 1; done
-grep -aq "Maximum execution time of 5 seconds exceeded" "$log" || fail "нет строки max_execution_time"
+log_has "Maximum execution time of 5 seconds exceeded" || fail "нет строки max_execution_time"
 [[ $(curl -s --max-time 60 "$app/spin.php?sleep=1") == slept ]] || fail "сон 8 с засчитан как время процессора"
 [[ $(curl -s --max-time 30 "$app/spin.php?limit=1") == 20 ]] || fail "max_execution_time из манифеста: $(curl -s --max-time 30 "$app/spin.php?limit=1")"
 echo "ok   max_execution_time=20, set_time_limit(5): цикл оборван за $took мс, сон 8 с не засчитан, экземпляр жив"
@@ -90,7 +90,7 @@ healthy
 python3 -I tools/php/site.py "$app" again || fail "после сброса: $(said 'web' 8)"
 clean_log
 for ((i = 0; i < 120; i++)); do grep -aq "job wp-cron: exited with code" "$log" && break; sleep 1; done
-grep -aq "job wp-cron: exited with code 0" "$log" || fail "WP-Cron: $(said 'wp-cron' 4)"
+log_has "job wp-cron: exited with code 0" || fail "WP-Cron: $(said 'wp-cron' 4)"
 echo "ok   WP-Cron заданием"
 echo "ok   сброс машины: сайт на месте, вызовов вне профиля нет; $(curl -s "$url/metrics" | grep -E '^user_syscall_quiet' || true)"
 qmp quit || true

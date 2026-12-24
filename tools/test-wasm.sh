@@ -87,7 +87,7 @@ timeout $((60 * slow)) ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKey
     -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "restart wasm" </dev/null |
     grep -q restarting || fail "restart не принят"
 for ((i = 0; i < 60 * slow; i++)); do ! grep -aq "restart wasm: done\|WARNING: restart wasm" "$log" || break; sleep 1; done
-grep -aq "restart wasm: done" "$log" || fail "restart не закончился: $(said 'restart wasm' 4)"
+log_has "restart wasm: done" || fail "restart не закончился: $(said 'restart wasm' 4)"
 wait_http
 ! grep -aq "outside profile\|killed after" "$log" || fail "restart: $(said wasm 6)"
 echo "ok   wasm: restart с консоли, снова отвечает"

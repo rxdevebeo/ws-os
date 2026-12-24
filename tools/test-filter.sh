@@ -136,7 +136,7 @@ wait_log "audit: journal on" 5 || fail "журнал не включён: $(grep
 wait_log "audit: [0-9]* [0-9]* [0-9]* unban " 30 || fail "нет записи unban в журнале"
 python3 -I tools/audit-verify.py "$audit_key" "$log" >"$log.audit" || fail "цепочка журнала: $(cat "$log.audit")"
 for kind in boot manifest ban unban ssh-login ssh-command; do
-    grep -aq "audit: [0-9]* [0-9]* [0-9]* $kind " "$log" || fail "нет записи $kind в журнале"
+    log_has "audit: [0-9]* [0-9]* [0-9]* $kind " || fail "нет записи $kind в журнале"
 done
 # Решения по адресам — с хешем адреса (команды владельца пишутся как есть).
 grep -aq "audit: [0-9]* [0-9]* [0-9]* ban 198\.51\." "$log" && fail "адрес в журнале открытым текстом"

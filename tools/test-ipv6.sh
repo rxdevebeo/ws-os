@@ -40,7 +40,7 @@ lab() {
 }
 # logged ШАБЛОН ЧТО — строка лога ядра
 logged() {
-    grep -aq "$1" "$log" || fail "в логе нет «$1»: $(grep -a 'net:' "$log" | tail -8)"
+    log_has "$1" || fail "в логе нет «$1»: $(grep -a 'net:' "$log" | tail -8)"
     echo "ok   ipv6: $2"
 }
 

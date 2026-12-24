@@ -83,7 +83,7 @@ wait_log "acme: shop: certificate installed" 240 ||
     fail "сертификат не выпущен: $(grep -a 'acme' "$log" | tail -6 | tr '\n' ' '); УЦ: $(tr '\n' ' ' <"$mock/events")"
 [[ $(count badnonce) -ge 1 ]] || fail "badNonce не случился"
 [[ $(count "validated shop.test") == 1 && $(count "validated www.shop.test") == 1 ]] || fail "HTTP-01: $(tr '\n' ' ' <"$mock/events")"
-grep -aq "new account key in /data/acme/account.pk8" "$log" || fail "ключ учётной записи не на томе"
+log_has "new account key in /data/acme/account.pk8" || fail "ключ учётной записи не на томе"
 ok "выпуск: badNonce повторён, HTTP-01 для shop.test и www.shop.test через порт 80, ключ учётной записи на томе"
 
 fp1=""

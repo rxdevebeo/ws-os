@@ -72,12 +72,12 @@ EOF
         kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился"
         sleep 1
     done
-    grep -q 'abi-contract\[[0-9]*\]: exited with code 0' "$log" || fail "контракт ABI не прошёл"
+    log_has 'abi-contract\[[0-9]*\]: exited with code 0' || fail "контракт ABI не прошёл"
     tr -d '\r' <"$log" | sed -n 's/.*abi-contract\[[0-9]*\]: \(ABI .*\)$/\1/p' >out/test-abi-wsos.log
     diff -u out/test-abi-linux.log out/test-abi-wsos.log || fail "результаты Linux и WS-OS различаются"
     echo 'ok   abi: результаты Linux и WS-OS совпали'
     for program in elf-exec elf-pie; do
-        grep -q "$program\[[0-9]*\]: exited with code 0" "$log" ||
+        log_has "$program\[[0-9]*\]: exited with code 0" ||
             fail "$program не прошёл проверку загрузки"
         tr -d '\r' <"$log" | sed -n "s/.*$program\[[0-9]*\]: \(ELF .*\)$/\1/p" >"$work/$program.log"
         diff -u "$work/elf-native.log" "$work/$program.log" ||
@@ -88,19 +88,19 @@ EOF
     for ((i = 0; i < 20 && $(exits exits-again) < 2; ++i)); do sleep 1; done
     (($(exits exits-again) >= 2)) || fail "restart_always не поднял программу после кода 0"
     [[ $(exits exits-once) == 1 ]] || fail "программа с кодом 0 запущена снова без restart_always"
-    grep -q 'exits-once: stopped with code 0; ssh HOST start exits-once starts it (restart_always' "$log" ||
+    log_has 'exits-once: stopped with code 0; ssh HOST start exits-once starts it (restart_always' ||
         fail "нет подсказки о restart_always"
     echo 'ok   restart: код 0 — конец, с restart_always — новый запуск'
     echo 'ok   ELF: PT_LOAD, BSS и RELATIVE без интерпретатора'
-    grep -q 'memory-budget\[[0-9]*\]: memory budget: reused 10 MiB in three rounds' "$log" ||
+    log_has 'memory-budget\[[0-9]*\]: memory budget: reused 10 MiB in three rounds' ||
         fail "повторное выделение после munmap"
-    grep -q 'memory-budget\[[0-9]*\]: memory budget: MADV_FREE gives pages back' "$log" ||
+    log_has 'memory-budget\[[0-9]*\]: memory budget: MADV_FREE gives pages back' ||
         fail "MADV_FREE не вернул память"
-    grep -q 'memory-budget\[[0-9]*\]: memory budget: mmap and brk over the budget are ENOMEM' "$log" ||
+    log_has 'memory-budget\[[0-9]*\]: memory budget: mmap and brk over the budget are ENOMEM' ||
         fail "mmap и brk сверх бюджета — не ENOMEM"
-    grep -q 'user: memory budget of 16 MiB is used up' "$log" ||
+    log_has 'user: memory budget of 16 MiB is used up' ||
         fail "лимит памяти процесса не сработал"
-    grep -q 'memory-budget\[[0-9]*\]: killed by signal 9 (SIGKILL): out of memory, 1[56] MiB used of 16 MiB; exception 14: page fault at ' "$log" ||
+    log_has 'memory-budget\[[0-9]*\]: killed by signal 9 (SIGKILL): out of memory, 1[56] MiB used of 16 MiB; exception 14: page fault at ' ||
         fail "процесс не завершился по SIGKILL при обращении к странице сверх лимита"
     [[ $(metric user_oom_kills) == 1 ]] || fail "user_oom_kills = $(metric user_oom_kills)"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null ||

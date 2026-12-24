@@ -15,8 +15,8 @@ check() {
     local name=$1 manifest=$2 prefix=$3
     MANIFEST=$manifest start_server "$name"
     [[ -z ${SECRETS:-} ]] || grep -aq "net: address from secret net/ipv4" "$log" || fail "адрес не из секрета"
-    grep -aq "net: manifest: ip 10.0.2.15/$prefix, gateway 10.0.2.2" "$log" || fail "адрес не из манифеста: $(grep -a 'net:' "$log" | tail -3)"
-    grep -aq "net: manifest: dns \[10.0.2.3\]" "$log" || fail "DNS не из манифеста"
+    log_has "net: manifest: ip 10.0.2.15/$prefix, gateway 10.0.2.2" || fail "адрес не из манифеста: $(grep -a 'net:' "$log" | tail -3)"
+    log_has "net: manifest: dns \[10.0.2.3\]" || fail "DNS не из манифеста"
     grep -aq "dhcp" "$log" && fail "ядро спрашивало DHCP: $(grep -a dhcp "$log" | head -2)"
     curl --silent --fail --max-time 10 "$url/healthz" >/dev/null || fail "/healthz по статическому адресу"
     kill "$qemu" 2>/dev/null; wait "$qemu" 2>/dev/null || true

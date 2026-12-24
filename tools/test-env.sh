@@ -97,7 +97,7 @@ for ((i = 0; i < 30 * slow; i++)); do
     grep -aq "TZ: no such zone" "$log" && break
     sleep 1
 done
-grep -aq "TZ: no such zone in /usr/share/zoneinfo" "$log" || fail "программа с поясом не из rootfs: нет отказа в логе"
+log_has "TZ: no such zone in /usr/share/zoneinfo" || fail "программа с поясом не из rootfs: нет отказа в логе"
 curl --silent --fail --max-time 5 "$app/tz" >/dev/null 2>&1 && fail "программа с неизвестным поясом отвечает"
 out=$(console env del app TZ) || fail "env del TZ: $out"
 console restart app >/dev/null 2>&1 || true

@@ -51,7 +51,7 @@ if [[ ${ONLY:-app} == app ]]; then
     start_server node
     wait_log "check\[[0-9]*\]: exited with code" 600 || fail "check не завершился: $(said 'check\[')"
     tr -d '\r' <"$log" | grep -a "check\[[0-9]*\]: FAIL" && fail "check.mjs"
-    grep -aq "check\[[0-9]*\]: exited with code 0" "$log" || fail "check.mjs: $(said 'check\[')"
+    log_has "check\[[0-9]*\]: exited with code 0" || fail "check.mjs: $(said 'check\[')"
     checks=$(tr -d '\r' <"$log" | grep -ac "check\[[0-9]*\]: ok ")
     ((checks >= 19)) || fail "check.mjs: $checks проверок"
     echo "ok   check.mjs: $checks проверок; $(said 'ok version:' 1 | sed 's/.*ok version: //'); $(said 'ok no-processes:' 1 | sed 's/.*ok //')"
