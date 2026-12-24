@@ -39,6 +39,9 @@ if [[ ! -e $out/tools.ok ]]; then
     tar -xzf "$out/$MINIROOT" -C "$root" --no-same-owner
     cp -L /etc/resolv.conf "$root/etc/resolv.conf"
     # Подписи пакетов сверяет apk ключами из закреплённого minirootfs.
+    # Сначала — обновить пакеты самого образа: apk add их не трогает, и openssl
+    # с zlib остались бы такими, какими были в день его выпуска.
+    inside sh -c 'apk add --upgrade --no-chown --no-progress $(apk info -q)'
     inside apk add --no-chown --no-progress "ruby=$RUBY" "ruby-dev=$RUBY" ruby-bundler jemalloc build-base yaml-dev tzdata linux-headers
     touch "$out/tools.ok"
 fi
