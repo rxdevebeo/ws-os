@@ -5,19 +5,21 @@
 # номером соединения не открывает.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-LAB_PORT=${LAB_PORT:-19130}
-QEMU_PORT=${QEMU_PORT:-19131}
+source tools/log.sh
+LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19070} + 60))}
+QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}
 export NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
 log=out/test-synflood.log
 img=out/test-synflood.img
 env=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0 WSOS_TEST_ROUTES=1)
 [[ -e out/content.img ]] || tools/content.sh >/dev/null
 env "${env[@]}" OUT=$img tools/build.sh >/dev/null || { echo "FAIL synflood: сборка образа"; exit 1; }
+: >"$log" # не принять прошлый лог за нынешний
 env "${env[@]}" IMG=$img tools/qemu.sh </dev/null >"$log" 2>&1 &
 qemu=$!
 trap 'kill $qemu 2>/dev/null || true' EXIT
 status=0
 python3 -I tools/netlab.py synflood hetzner "$LAB_PORT" "$QEMU_PORT" || { echo "     лог: $log"; status=1; }
-grep -q "SYN cookies on" "$log" || { echo "FAIL synflood: в логе нет «SYN cookies on»: $log"; status=1; }
+log_has "SYN cookies on" || { echo "FAIL synflood: в логе нет «SYN cookies on»: $log"; status=1; }
 if grep -q "EXCEPTION\|panic" "$log"; then echo "FAIL synflood: ошибка в логе ядра: $log"; status=1; fi
 exit $status

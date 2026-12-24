@@ -9,13 +9,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Метрики стенд читает по HTTP: при PROFILE=release маршрута сам по себе нет.
 export WSOS_TEST_ROUTES=1
-LAB_PORT=${LAB_PORT:-19110}
-QEMU_PORT=${QEMU_PORT:-19111}
+LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19050} + 60))}
+QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}
 export NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
 log=out/test-loss.log
 img=out/test-loss.img
 env=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0)
 env "${env[@]}" OUT=$img tools/build.sh >/dev/null || { echo "FAIL loss: сборка образа"; exit 1; }
+: >"$log" # не принять прошлый лог за нынешний
 env "${env[@]}" IMG=$img tools/qemu.sh </dev/null >"$log" 2>&1 &
 qemu=$!
 trap 'kill $qemu 2>/dev/null || true' EXIT

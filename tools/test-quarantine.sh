@@ -182,14 +182,14 @@ grep -q quarantine "$work/out" || fail "restart: $(cat "$work/out")"
 console start app >"$work/out" && fail "start: $(cat "$work/out")"
 console quarantine nosuch >"$work/out" && fail "quarantine nosuch: $(cat "$work/out")"
 for ((i = 0; i < 90; i++)); do grep -aq "job tick: in quarantine: skipped" "$log" && break; sleep 1; done
-grep -aq "job tick: in quarantine: skipped" "$log" || fail "задание по расписанию не пропущено"
+log_has "job tick: in quarantine: skipped" || fail "задание по расписанию не пропущено"
 held v1
 echo "ok   quarantine: WebSocket и исходящее закрыты, страница обслуживания, сосед отвечает, расписание пропущено"
 
 boot
 wait_get "$near_url/" "near v1"
 held v1
-grep -aq "app is in quarantine: not started" "$log" || fail "нет строки о карантине при загрузке"
+log_has "app is in quarantine: not started" || fail "нет строки о карантине при загрузке"
 console quarantine lift app >"$work/out" && fail "lift на том же выпуске: $(cat "$work/out")"
 grep -q "same release" "$work/out" || fail "lift: $(cat "$work/out")"
 echo "ok   перезагрузка карантин не сняла, сосед запустился, lift на том же выпуске — отказ"

@@ -11,6 +11,7 @@
 # tools/test-net-csum.sh: в пользовательской сети QEMU разгрузки нет.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 work=$PWD/out/test-capture
 keys=$work/ssh
 log=$work/serial.log
@@ -57,7 +58,7 @@ for ((i = 0; i < 600; i++)); do
     sleep .2
 done
 ((i < 600)) || fail "программа не запустилась"
-grep -aq "transmit offload: checksums true" "$log" || fail "устройство не считает суммы: $(grep -a offload "$log")"
+log_has "transmit offload: checksums true" || fail "устройство не считает суммы: $(grep -a offload "$log")"
 key=client
 console() {
     timeout 90 ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \

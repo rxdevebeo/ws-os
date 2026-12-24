@@ -13,7 +13,7 @@ built=${WSOS_TARGET_DIR:-$cache/target}
 cc=$cache/dl-native/bin/musl-gcc
 rootfs=${ROOTFS:-$built/rootfs-native}
 [[ -x $cc ]] || { echo "нет musl-gcc (tools/fetch-native.sh)" >&2; exit 3; }
-target=$cache/target-native
+target=$built/native
 (cd userland/native && CC_x86_64_unknown_linux_musl=$cc \
     cargo build --quiet --locked --release --target x86_64-unknown-linux-musl --target-dir "$target") >&2
 rm -rf "$rootfs"

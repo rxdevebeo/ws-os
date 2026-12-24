@@ -18,6 +18,7 @@ for tool in swtpm mcopy; do
 done
 source tools/env.sh
 source tools/swtpm.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-tpm.XXXXXX)
 qemu=
@@ -41,7 +42,7 @@ boot() { # boot ИМЯ ПРОШИВКА ОБРАЗ — до конца перв�
     qemu=$!
     wait $qemu || true
     qemu=
-    grep -aq "stage 1 complete" "$log" || fail "$1: не загрузился, лог: $log"
+    log_has "stage 1 complete" || fail "$1: не загрузился, лог: $log"
 }
 # Строка «PCR N значение …» из лога ядра
 pcr() { grep -aoE "tpm: PCR $1 [0-9a-f]{64}" "$log" | awk '{ print $4 }'; }
@@ -68,7 +69,7 @@ boot changed uefi "$work/changed.img"
 echo "ok   изменённый ramdisk: другой PCR 9"
 
 boot bios bios "$work/bios.img"
-grep -aq "PCR 9 0* kernel and ramdisk of the image: not measured" "$log" || fail "BIOS: $(grep -a 'tpm: ' "$log")"
+log_has "PCR 9 0* kernel and ramdisk of the image: not measured" || fail "BIOS: $(grep -a 'tpm: ' "$log")"
 echo "ok   BIOS: TPM виден, загрузчик ничего не измерил"
 stop_tpm
 

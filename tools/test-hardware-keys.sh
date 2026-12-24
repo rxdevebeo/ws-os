@@ -120,7 +120,7 @@ as client key add "pin=required $(cat "$fido/key.pub")" </dev/null >/dev/null ||
 out=$(hw touch uptime) && fail "pin=required, а вход без PIN прошёл: $out"
 out=$(hw forged-pin uptime) && fail "приписанный флаг PIN принят: $out"
 out=$(hw pin uptime) || fail "вход с PIN: $out"
-grep -aq "signed without the PIN" "$log" || fail "в логе нет причины отказа"
+log_has "signed without the PIN" || fail "в логе нет причины отказа"
 echo "ok   pin=required: без PIN вход закрыт"
 
 # 3. Подтверждение предложения ключом устройства.

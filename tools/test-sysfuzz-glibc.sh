@@ -74,7 +74,7 @@ kill -0 "$qemu" 2>/dev/null || fail "машина перезагрузилась
 grep -aq "EXCEPTION\|panicked\|^\[ *[0-9]*\] watchdog:" "$log" &&
     fail "ошибка ядра, seed $seed: $(grep -a "EXCEPTION\|panicked\|watchdog:" "$log" | head -3); последнее от программы: $(last)"
 grep -aq "sysfuzz FINDING" "$log" && fail "находка, seed $seed: $(grep -a 'sysfuzz FINDING' "$log")"
-grep -aq "sysfuzz done" "$log" || fail "программа не дошла до конца, seed $seed: $(last)"
+log_has "sysfuzz done" || fail "программа не дошла до конца, seed $seed: $(last)"
 wait_log "sysfuzz\[.*\]: exited with code 0" 30 || fail "код выхода, seed $seed: $(grep -a 'sysfuzz\[.*exited' "$log")"
 done_line=$(grep -ao "sysfuzz done .*" "$log" | tail -1)
 echo "ok   $done_line"

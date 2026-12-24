@@ -11,7 +11,7 @@ source tools/env.sh
 source tools/qemu-server.sh
 export TIMEOUT=${TIMEOUT:-180} SMP=1
 FEATURES=itco-test start_server itco
-grep -aq "itco: ICH9 TCO watchdog at I/O" "$log" || fail "сторож не найден: $(grep -a itco "$log" | head -3)"
+log_has "itco: ICH9 TCO watchdog at I/O" || fail "сторож не найден: $(grep -a itco "$log" | head -3)"
 for ((i = 0; i < 12; i++)); do
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "сервер не ответил на $i-й секунде"
     sleep 1
@@ -23,6 +23,6 @@ for ((i = 0; i < 90; i++)); do
     sleep 1
 done
 kill -0 "$qemu" 2>/dev/null && fail "машина не сброшена за 90 с после зависания"
-grep -aq "itco-test: executor hangs" "$log" || fail "зависания не было"
+log_has "itco-test: executor hangs" || fail "зависания не было"
 grep -aq "watchdog: CPU 0 executor stuck\|watchdog\].*rebooting" "$log" && fail "сбросил программный сторож, а не iTCO"
 echo "ok   исполнитель завис с выключенными прерываниями на одном ядре: машину сбросил iTCO"

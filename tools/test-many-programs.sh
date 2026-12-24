@@ -87,7 +87,7 @@ boot "$work/m.toml" $most
 answers v1 $most 300
 many=$(heap)
 grep -a "kernel_heap_kib of all instances" "$log" && fail "кучи программ не помещаются в кучу ядра"
-grep -aq "programs with a port share the kernel heap: [0-9]* KiB" "$log" || fail "нет строки о доле кучи"
+log_has "programs with a port share the kernel heap: [0-9]* KiB" || fail "нет строки о доле кучи"
 echo "     $(grep -ao 'programs with a port share the kernel heap: [0-9]* KiB' "$log" | head -1); куча ядра: одна программа — $one КиБ, $most — $many КиБ, на программу $(((many - one) / (most - 1))) КиБ"
 console status >/dev/null || fail "status"
 (($(console ps | grep -c "p[0-9]") >= most)) || fail "ps: $(console ps)"

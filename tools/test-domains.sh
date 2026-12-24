@@ -67,7 +67,7 @@ for ((i = 0; i < 120; i++)); do
     curl --silent --fail --max-time 5 -H "Host: blog.test" "http://127.0.0.1:$http_port/whoami" >/dev/null 2>&1 && break
     sleep 1
 done
-grep -q "gateway: port 80: .*servers shop, old, blog" "$log" || fail "входная точка не на порту 80"
+log_has "gateway: port 80: .*servers shop, old, blog" || fail "входная точка не на порту 80"
 grep -q "gateway: port 3000" "$log" && fail "порт программы открыт снаружи"
 
 python3 -I - 127.0.0.1 "$http_port" "$tls_port" "$certs/ca.pem" <<'PY' || fail "проверки доменов"

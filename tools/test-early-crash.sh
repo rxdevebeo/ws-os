@@ -46,8 +46,8 @@ early_panic() { # N ПАУЗА: загрузка с паникой на ранн
     QMP_PORT=$((HOST_PORT + 4)) IMG=$img tools/qemu.sh </dev/null >"$log" 2>&1 &
     qemu=$!
     wait_log "crash report saved on the data volume" 120 || fail "загрузка $1: отчёт не записан: $(tail -3 "$log")"
-    grep -aq "early-panic-test: deliberate kernel panic" "$log" || fail "загрузка $1: нет паники"
-    grep -aq "before the data volume was mounted .*rebooting in $2 s" "$log" || fail "загрузка $1: пауза не $2 с: $(grep -a 'rebooting' "$log")"
+    log_has "early-panic-test: deliberate kernel panic" || fail "загрузка $1: нет паники"
+    log_has "before the data volume was mounted .*rebooting in $2 s" || fail "загрузка $1: пауза не $2 с: $(grep -a 'rebooting' "$log")"
     stop
 }
 
@@ -63,8 +63,8 @@ grep -aq "WARNING: 1 boot(s) in a row failed before the data volume was mounted"
 echo "ok   ранние паники: отчёт записан, пауза 30 с, затем 60 с"
 
 normal 4
-grep -aq "WARNING: 2 boot(s) in a row failed before the data volume was mounted" "$log" || fail "ранние сбои не посчитаны: $(grep -a 'boot:' "$log" | tail -3)"
-grep -aq "the previous boot ended with a kernel failure .*early-panic-test" "$log" || fail "нет причины в отчёте: $(grep -a 'boot:' "$log" | tail -3)"
+log_has "WARNING: 2 boot(s) in a row failed before the data volume was mounted" || fail "ранние сбои не посчитаны: $(grep -a 'boot:' "$log" | tail -3)"
+log_has "the previous boot ended with a kernel failure .*early-panic-test" || fail "нет причины в отчёте: $(grep -a 'boot:' "$log" | tail -3)"
 [[ $(metric boot_early_failures) == 2 ]] || fail "boot_early_failures=$(metric boot_early_failures)"
 [[ $(metric boot_kernel_failed) == 1 ]] || fail "boot_kernel_failed=$(metric boot_kernel_failed)"
 stop

@@ -7,6 +7,7 @@ class Recipe(App):
     versions = ("1.60.1", "1.60.2")
     variants = ("l",)
     health = "/health"
+    alone = True  # LMDB занята вторым процессом
 
     def build(self, b):
         name = b.fetch(f"https://github.com/meilisearch/meilisearch/releases/download/v{b.v}/meilisearch-linux-amd64")
@@ -14,7 +15,7 @@ class Recipe(App):
 
     def programs(self, v):
         env = {"MEILI_DB_PATH": "/data/ms", "MEILI_DUMP_DIR": "/data/dumps", "MEILI_SNAPSHOT_DIR": "/data/snapshots", "MEILI_HTTP_ADDR": "127.0.0.1:{PORT}", "MEILI_MASTER_KEY": self.pw, "MEILI_ENV": "production",
-               "MEILI_NO_ANALYTICS": "true", "MEILI_MAX_INDEXING_MEMORY": "128Mb", "MEILI_MAX_INDEXING_THREADS": "2", "MEILI_EXPERIMENTAL_DUMPLESS_UPGRADE": "true"}
+               "MEILI_NO_ANALYTICS": "true", "MEILI_MAX_INDEXING_MEMORY": "128Mb", "MEILI_MAX_INDEXING_THREADS": "2", "MEILI_UPGRADE_DB": "true"}
         return {"": dict(profile="cgo", command=["/app/meilisearch/meilisearch"], env=env, file_locks=True, memory_mib=768)}
 
     def setup(self, s):

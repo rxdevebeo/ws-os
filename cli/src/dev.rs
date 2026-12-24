@@ -539,7 +539,8 @@ pub struct Dev {
     keys: DevKeys,
     pub run: PathBuf,
     /// Ссылка на базу (раздел `base`): база в образе, выпуски ссылаются на неё.
-    base_ref: Vec<u8>,
+    /// Разделы выпуска о базе образа.
+    base: Vec<(&'static str, Vec<u8>)>,
     forwards: Vec<Forward>,
     pub console: Console,
     log: Arc<Mutex<fs::File>>,
@@ -614,7 +615,7 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
 
     note!("base {}: archiving...", opts.base.display());
     let base = bundle::base_archive(&opts.base)?;
-    let base_ref = bundle::base_ref(&base);
+    let base_sections = base.sections();
 
     // Секреты образа: ключи разработки и секреты программ проекта.
     let secrets = run.join("secrets");
@@ -625,7 +626,7 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
 
     let mut spec = bundle::Spec::default();
     let layer = bundle::app_layer(&opts.app)?;
-    for what in absent_commands(&m, &[&layer, &base])? {
+    for what in absent_commands(&m, &[&layer, &base.archive])? {
         note!("warning: {what}: it will not start");
     }
     let app_hash = tested::app_hash(&layer);
@@ -741,7 +742,7 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
         repo,
         keys,
         run,
-        base_ref,
+        base: base_sections,
         forwards,
         console,
         log: Arc::new(Mutex::new(log)),
@@ -1207,7 +1208,7 @@ impl Dev {
         let app = tested::app_hash(&layer);
         spec.add("rootfs", layer);
         spec.add("manifest", manifest.as_bytes().to_vec());
-        spec.add("base", self.base_ref.clone());
+        spec.sections.extend(self.base.iter().cloned());
         let img = self.run.join("release.img");
         bundle::write(&img, spec)?;
         console::sign_file(&self.keys.release_key(), &img)?;
@@ -1281,8 +1282,7 @@ pub(crate) fn test_dev(root: &Path, manifest_text: &str) -> Dev {
     let run = dir.join("run");
     fs::create_dir_all(&run).unwrap();
     let log = fs::File::create(run.join("console.log")).unwrap();
-    let base_cpio = bundle::cpio(&base).unwrap();
-    let base_ref = bundle::base_ref(&base_cpio);
+    let base_sections = bundle::base_archive(&base).unwrap().sections();
     let forwards = forwards(&manifest, 8000).unwrap();
     let console = dev_console_at(&dir, &run, 8022).unwrap();
     Dev {
@@ -1307,7 +1307,7 @@ pub(crate) fn test_dev(root: &Path, manifest_text: &str) -> Dev {
         repo: root.to_path_buf(),
         keys,
         run,
-        base_ref,
+        base: base_sections,
         forwards,
         console,
         log: Arc::new(Mutex::new(log)),

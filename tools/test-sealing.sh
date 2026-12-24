@@ -180,11 +180,11 @@ if part first; then
     wait_log "vault: test: a new key" 5
     retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
     echo "ok   питание пропало до первой записи: следующая загрузка — снова первая"
-    grep -aq "WARNING: secrets of the image are not used.*audit/key.*vault/key" "$log" || fail "о секретах образа не сказано: $(shown)"
+    log_has "WARNING: secrets of the image are not used.*audit/key.*vault/key" || fail "о секретах образа не сказано: $(shown)"
     host=$(host_of)
     [[ $host != "$image_host" ]] || fail "ключ хоста — из образа"
     wait_log "apps: app: waiting for secrets token" 30 || fail "программа не ждёт секрета: $(shown)"
-    grep -aq "audit = true, but there is no key" "$log" || fail "журнал включён ключом образа"
+    log_has "audit = true, but there is no key" || fail "журнал включён ключом образа"
     [[ $(state) == "sealed False unhealthy" ]] || fail "status: $(state)"
     out=$(console ps)
     grep -q "app .*waiting for secrets token" <<<"$out" || fail "ps: $out"
@@ -208,7 +208,7 @@ if part first; then
     opened
     [[ $(host_of) == "$host" ]] || fail "ключ хоста сменился после перезагрузки"
     wait_log "token: 11 bytes" 30 || fail "секрет после перезагрузки: $(shown)"
-    grep -aq "audit: journal on" "$log" || fail "журнал после перезагрузки: $(shown)"
+    log_has "audit: journal on" || fail "журнал после перезагрузки: $(shown)"
     [[ $(state) == "sealed True ok" ]] || fail "status: $(state)"
     echo "ok   перезагрузка: TPM открыл ключ, секрет, журнал и ключ хоста на месте"
 fi
@@ -292,7 +292,7 @@ if part image; then
     out=$(run_ssh vault recover <<<"${spare^^}") || fail "vault recover: $out"
     wait_log "token: 11 bytes" 30 || fail "программа не дождалась ключа: $(shown)"
     [[ $(state) == "sealed True ok" ]] || fail "status после ключа: $(state); $(shown)"
-    grep -aq "audit: journal on" "$log" || fail "журнал после ключа: $(shown)"
+    log_has "audit: journal on" || fail "журнал после ключа: $(shown)"
     copies 3
     kept() { # kept КОГДА
         revoked "$1"
@@ -356,7 +356,7 @@ if part image; then
     out=$(deliver "$(host_of)") || fail "secrets-send: $out"
     grep -q "запасной ключ не забран" <<<"$out" || fail "secrets-send: $out"
     wait_log "token: 6 bytes" 30 || fail "программа после vault reset: $(shown)"
-    grep -aq "audit: journal on" "$log" || fail "журнал после secrets-send: $(shown)"
+    log_has "audit: journal on" || fail "журнал после secrets-send: $(shown)"
     reboot
     opened
     wait_log "token: 6 bytes" 30 || fail "секрет после vault reset: $(shown)"

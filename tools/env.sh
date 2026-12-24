@@ -11,6 +11,29 @@
 WSOS_TARGET_DIR=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}
 unset CARGO_TARGET_DIR
 
+# free_port ПОРТ... — порт хоста занят: сказать это, а не ждать ответа чужой
+# программы. Порты теста считаются от HOST_PORT: у параллельных прогонов он свой.
+free_port() {
+    local port
+    for port in "$@"; do
+        ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null ||
+            { echo "FAIL: порт $port на 127.0.0.1 занят: задайте другой HOST_PORT" >&2; return 1; }
+    done
+}
+
+# manifest_ports МАНИФЕСТ БЫЛО СТАЛО... — манифест с портами этого прогона.
+manifest_ports() {
+    local text
+    text=$(<"$1") || return
+    shift
+    while (($# > 1)); do
+        [[ $text == *":$1"* ]] || { echo "FAIL: в манифесте нет порта $1" >&2; return 1; }
+        text=${text//":$1"/":$2"}
+        shift 2
+    done
+    printf '%s\n' "$text"
+}
+
 # Сборка ramdisk-контейнера и выпуска командой wsos (крейт cli/, `wsos
 # bundle`): побайтно то же, что tools/bundle.py. Бинарь собирается при первом
 # вызове в процессе скрипта.

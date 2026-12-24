@@ -23,7 +23,7 @@ source tools/qemu-server.sh
 ssh_port=$((HOST_PORT + 1))
 # Строка SSH — через десятки мс после HTTP: ждать её саму.
 WSOS_READY_LOG="ssh: listening on port 22" start_server ssh-hostile
-grep -q "ssh: listening on port 22" "$log" || fail "SSH не запущен"
+log_has "ssh: listening on port 22" || fail "SSH не запущен"
 
 # attack БАЙТ ОТВЕТЫ СТРОКА_ЛОГА: что процесс успел сообщить и что записало ядро.
 attack() {

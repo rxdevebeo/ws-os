@@ -167,7 +167,7 @@ out=$(timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecki
 grep -q "saved on the data volume (encrypted)" <<<"$out" || fail "audit rekey: $out"
 id=$(sed -n 's/^journal key \([0-9a-f]*\)$/\1/p' <<<"$out")
 wait_log "audit: [0-9]* [0-9]* 0 audit-key key $id " 30 || fail "нет записи новым ключом"
-grep -aq "audit: [0-9]* [0-9]* [0-9]* audit-rekey next key $id " "$log" || fail "нет записи audit-rekey"
+log_has "audit: [0-9]* [0-9]* [0-9]* audit-rekey next key $id " || fail "нет записи audit-rekey"
 python3 -I tools/audit-verify.py "$audit_key,$new_key" "$log" >"$log.audit" || fail "цепочка со сменой ключа: $(cat "$log.audit")"
 grep -q "смен ключа 1" "$log.audit" || fail "проверка не увидела смену ключа: $(cat "$log.audit")"
 python3 -I tools/audit-verify.py "$audit_key" "$log" >/dev/null && fail "после смены ключа цепочка сошлась со старым"

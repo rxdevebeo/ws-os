@@ -136,7 +136,7 @@ fresh() {
     rm -f "$disk"
     truncate -s "${1:-$mib}M" "$disk"
     boot
-    grep -aq "db: .*blank disk formatted" "$log" || fail "диск не размечен: $(grep -a 'db:' "$log")"
+    log_has "db: .*blank disk formatted" || fail "диск не размечен: $(grep -a 'db:' "$log")"
 }
 
 part_rules() {
@@ -185,10 +185,10 @@ EOF
         sleep 1
     done
     for p in app other; do
-        grep -aq "$p\[[0-9]*\]: release file lock: ok EAGAIN" "$log" ||
+        log_has "$p\[[0-9]*\]: release file lock: ok EAGAIN" ||
             fail "flock файла выпуска: $(grep -a 'release file lock' "$log")"
     done
-    grep -aq "reader: only reads" "$log" || fail "reader: $out; $(grep -a 'reader: ' "$log" | tail -3)"
+    log_has "reader: only reads" || fail "reader: $out; $(grep -a 'reader: ' "$log" | tail -3)"
     out=$(get "/shared?op=check") || fail "/shared check: $out"
     echo "ok   data_read_only: чужое /db читается, запись и блокировки — EACCES"
 }
@@ -207,7 +207,7 @@ part_sqlite() {
     stop
     truncate -s $((mib + 256))M "$disk"
     boot
-    grep -aq "db: .*grown from $mib to $((mib + 256)) MiB" "$log" || fail "диск вырос, хранилище нет: $(grep -a 'db:' "$log")"
+    log_has "db: .*grown from $mib to $((mib + 256)) MiB" || fail "диск вырос, хранилище нет: $(grep -a 'db:' "$log")"
     [[ $(get "/sqlite?op=sum") == "ok 0 "* ]] || fail "после роста"
     clean
     echo "ok   выросший диск занят целиком"

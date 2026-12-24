@@ -45,6 +45,7 @@ run() {
         tunnels) seats=150 ;;
         one | few) addrs=1 kind=streams ;;
     esac
+    : >"$log" # не принять прошлый лог за нынешний
     env "${env[@]}" MEMORY=$memory IMG="$img" NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$((lab + 1)),remote.type=inet,remote.host=127.0.0.1,remote.port=$lab" \
         tools/qemu.sh </dev/null >"$log" 2>&1 &
     qemu=$!

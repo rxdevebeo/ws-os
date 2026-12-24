@@ -49,7 +49,7 @@ for ((n = 0; n < 80; n++)); do
     out=$(get "/lat?s=5&gap=20" 90) || { alive; fail "база рядом с потоком файлов: $out; $(say)"; }
     grep -aq "quota-small: $what stopped" "$log" && break
 done
-grep -aq "quota-small: $what stopped" "$log" || fail "$what не остановлен: $(say)"
+log_has "quota-small: $what stopped" || fail "$what не остановлен: $(say)"
 stopped=$(grep -ao "$what stopped.*" "$log" | tail -1 | tr -d '\r')
 [[ $stopped == *ENOSPC* || $stopped == *ENOMEM* ]] || fail "$stopped"
 out=$(get "/lat?s=10&gap=20" 90) || { alive; fail "база после отказа соседу: $out; $(say)"; }

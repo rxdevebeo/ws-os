@@ -44,7 +44,7 @@ boot() {
 
 # Первая загрузка: пустой диск размечается.
 boot
-grep -aq "volume: .*blank disk formatted" "$log" || fail "диск не размечен: $(grep -a 'volume\|blk' "$log" | head -5)"
+log_has "volume: .*blank disk formatted" || fail "диск не размечен: $(grep -a 'volume\|blk' "$log" | head -5)"
 out=$(get /init) || fail "/init: $out"
 grep -q '"wal"' <<<"$out" || fail "режим WAL не включён: $out"
 for k in $(seq 1 50); do
@@ -79,7 +79,7 @@ echo "ok   сброс машины во время вставок (подтве�
 
 # Вторая загрузка: тот же диск.
 boot
-grep -aq "volume: .*generation [0-9]*, " "$log" || fail "том не смонтирован: $(grep -a 'volume' "$log" | head -3)"
+log_has "volume: .*generation [0-9]*, " || fail "том не смонтирован: $(grep -a 'volume' "$log" | head -3)"
 grep -aq "blank disk formatted" "$log" && fail "том размечен заново"
 out=$(get /check 120) || fail "/check: $out"
 [[ $out == ok ]] || fail "integrity_check: $out"
@@ -188,7 +188,7 @@ for ((i = 0; i < 90; i++)); do
     sleep 1
 done
 kill -0 $qemu 2>/dev/null && fail "сторож не сбросил машину за 90 с"
-grep -aq "crash report saved on the data volume" "$log" || fail "отчёт о сбое не записан: $(tail -3 "$log")"
+log_has "crash report saved on the data volume" || fail "отчёт о сбое не записан: $(tail -3 "$log")"
 cp "$log" "$log.wd"
 # Три неподтверждённые загрузки подряд (две убиты, третья — сторож): эта —
 # в режиме восстановления, программа не стартует; нужны лог и метрики ядра.
@@ -228,8 +228,8 @@ for ((i = 0; i < 90; i++)); do
     sleep 1
 done
 kill -0 $qemu 2>/dev/null && fail "паника на другом ядре не сбросила машину за 90 с"
-grep -aq "ap-panic-test: deliberate kernel panic on CPU [1-9]" "$log" || fail "нет паники на другом ядре: $(tail -3 "$log")"
-grep -aq "crash report saved on the data volume" "$log" || fail "отчёт о панике на другом ядре не записан: $(tail -3 "$log")"
+log_has "ap-panic-test: deliberate kernel panic on CPU [1-9]" || fail "нет паники на другом ядре: $(tail -3 "$log")"
+log_has "crash report saved on the data volume" || fail "отчёт о панике на другом ядре не записан: $(tail -3 "$log")"
 cp "$log" "$log.ap"
 start_server volume
 wait_log "boot: WARNING: the previous boot ended with a kernel failure .*ap-panic-test" 30 ||

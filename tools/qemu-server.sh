@@ -4,7 +4,7 @@
 # system_reset, quit, stop/cont, set_link.
 #   QEMU_WRAP  команда, которая запускает QEMU (tools/vcpu-stop.py run СОКЕТ)
 #   HOST_PORT  порт на хосте (по умолчанию 18080, чтобы не мешать ручному запуску);
-#              QMP — HOST_PORT+4
+#              QMP — HOST_PORT+4, заглушки тестов — с HOST_PORT+50
 
 export HOST_PORT=${HOST_PORT:-18080}
 # Тесты ждут завершения программы: перезапуск после падения выключен,
@@ -32,6 +32,7 @@ start_server() {
     # cpu_reset: при сбросе (тройная ошибка, -no-reboot) QEMU пишет регистры
     # процессора — так видно, где ядро упало, если оно не успело ничего сказать.
     rm -f "$log.reset"
+    [[ -n ${NETDEV:-} ]] || (source tools/env.sh && free_port "$HOST_PORT" $((HOST_PORT + 1))) || fail "порты заняты"
     QMP_PORT=$((HOST_PORT + 4)) IMG=$img ${QEMU_WRAP:-} tools/qemu.sh -d cpu_reset -D "$log.reset" </dev/null >"$log" 2>&1 &
     qemu=$!
     # Всё, что тест запустил в фоне (nbd-faults.py и другое), и stop_tpm
@@ -55,6 +56,8 @@ start_server() {
     fail "сервер не запустился за $TIMEOUT с"
 }
 
+source tools/log.sh
+
 # Ядро выводит лог в порт, не задерживая работу, и последние записи приходят
 # позже ответа на команду. Ждёт, пока лог не перестанет расти: перед остановкой
 # QEMU, если тест потом ищет в логе запись о только что сделанном.
@@ -67,17 +70,6 @@ log_settled() {
         sleep 1
     done
     fail "лог растёт без остановки"
-}
-
-# log_has ОБРАЗЕЦ [СЕКУНД] — ждёт строку о том, что уже произошло: она приходит
-# позже ответа программы или команды.
-log_has() {
-    local i
-    for ((i = 0; i < ${2:-20}; i++)); do
-        grep -aq -- "$1" "$log" && return 0
-        sleep 1
-    done
-    return 1
 }
 
 # metric <имя> — значение счётчика из /metrics

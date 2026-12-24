@@ -10,6 +10,7 @@
 # Порты хоста — со сдвигом PORT_OFFSET (по умолчанию 22000).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 repo=$PWD
 off=${PORT_OFFSET:-22000}
 work=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/test-dev-lab
@@ -61,7 +62,7 @@ until [[ $(curl -sf --max-time 5 "$url/" 2>/dev/null) == ok ]]; do
     ((SECONDS < deadline)) || fail "приложение не ответило"
     sleep 2
 done
-grep -q "203.0.113.10" "$log" || fail "гость не получил адрес стенда 203.0.113.10"
+log_has "203.0.113.10" || fail "гость не получил адрес стенда 203.0.113.10"
 echo "ok   --net lab: гость на 203.0.113.10/32 (DHCP стенда), приложение отвечает через ретранслятор"
 
 seen=$(for _ in 1 2 3 4 5 6 7 8; do curl -sf --max-time 10 "$url/ip"; echo; done | sort -u)

@@ -21,7 +21,9 @@ mkdir -p out
 work=$(mktemp -d out/test-notify.XXXXXX)
 keys=$(mktemp -d)
 export HOST_PORT=${HOST_PORT:-18380} FIRMWARE=${FIRMWARE:-bios}
-MOCK_PORT=18391 # как в manifests/out-alerts.toml
+MOCK_PORT=$((HOST_PORT + 50))
+free_port "$MOCK_PORT" $((MOCK_PORT + 1))
+manifest_ports manifests/out-alerts.toml 18391 "$MOCK_PORT" 18392 $((MOCK_PORT + 1)) >"$work/out-alerts.toml"
 mock=$work/mock
 vm=
 mock_pid=
@@ -83,7 +85,7 @@ overflow = "merge"
 format = "logfmt"
 EOF
 WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" WSOS_RESTART=1 \
-    MANIFEST=manifests/out-alerts.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
+    MANIFEST=$work/out-alerts.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
     { tail -30 "$work/build.log" >&2; exit 1; }
 truncate -s 256M "$work/data.img"
 

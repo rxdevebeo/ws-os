@@ -29,7 +29,8 @@ SSH): машина с TPM держит свои на томе, владелец 
 (tools/secrets-send.sh).
 
 Владелец файлов в архиве — 0, время — как на диске (не позже SOURCE_DATE_EPOCH,
-если задано); у базы и секретов — 0: база узнаётся по SHA-256.
+если задано), у секретов — 0. У базы оно в разделе "base-times", а в архиве 0:
+база узнаётся по SHA-256.
 """
 
 import hashlib
@@ -46,7 +47,8 @@ PRIVATE_DIRS = {"vault", "audit", "tls", "program"}
 PRIVATE_FILE = os.path.join("ssh", "host_ed25519")
 
 
-def cpio_newc(root, follow=False, sealed=False, newest=0):
+def cpio_newc(root, follow=False, sealed=False, newest=0, apart=None):
+    """apart — список, куда идёт время записей; в архиве оно тогда 0."""
     out = bytearray()
     ino = 1
 
@@ -55,6 +57,9 @@ def cpio_newc(root, follow=False, sealed=False, newest=0):
 
     def entry(name, mode, data=b"", time=0):
         nonlocal ino
+        if apart is not None and name != "TRAILER!!!":
+            apart.append(time)
+            time = 0
         name_b = name.encode() + b"\0"
         hdr = "070701" + "".join(
             f"{v:08x}" for v in (ino, mode, 0, 0, 1, time, len(data), 0, 0, 0, 0, len(name_b), 0)
@@ -127,8 +132,11 @@ def main():
                 sections.append(("manifest", f.read()))
             i += 2
         elif args[i] == "--base" and i + 1 < len(args):
-            base = cpio_newc(args[i + 1])
+            times = []
+            base = cpio_newc(args[i + 1], newest=newest, apart=times)
             sections.append(("base", f"{hashlib.sha256(base).hexdigest()} {len(base)}".encode()))
+            if any(times):
+                sections.append(("base-times", struct.pack(f"<{len(times)}I", *times)))
             i += 2
         elif args[i] == "--append-base":
             append_base = True

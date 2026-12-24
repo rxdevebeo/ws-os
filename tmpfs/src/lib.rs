@@ -484,9 +484,13 @@ pub fn normalize(cwd: &str, path: &str) -> String {
 /// Разбор — [`Growth::read`], перенос в дерево — [`Tree::graft`].
 pub struct Growth<'d, F> {
     layers: Vec<&'d [u8]>,
-    /// Очередной архив и место в нём.
+    /// Время записей первого архива, если оно лежит отдельно: по 4 байта на
+    /// запись, секунды.
+    times: &'d [[u8; 4]],
+    /// Очередной архив, место в нём и сколько записей прочитано.
     layer: usize,
     pos: usize,
+    entry: usize,
     nodes: BTreeMap<String, Node<'d, F>>,
     ino: u64,
     /// Прибавка к номерам узлов в дереве; есть — перенос начат.
@@ -496,10 +500,18 @@ pub struct Growth<'d, F> {
 
 impl<'d, F: FileData> Growth<'d, F> {
     pub fn new(layers: &[&'d [u8]]) -> Self {
+        Self::dated(layers, &[])
+    }
+
+    /// То же; время файлов первого архива — в `times` (раздел `base-times`
+    /// выпуска), а не в нём самом. Записи, которой там нет, остаётся своё.
+    pub fn dated(layers: &[&'d [u8]], times: &'d [u8]) -> Self {
         let mut g = Growth {
             layers: layers.to_vec(),
+            times: times.as_chunks().0,
             layer: 0,
             pos: 0,
+            entry: 0,
             nodes: BTreeMap::new(),
             ino: 0,
             base: None,
@@ -531,24 +543,26 @@ impl<'d, F: FileData> Growth<'d, F> {
             }
             return false;
         };
-        let (nodes, ino, stats) = (&mut self.nodes, &mut self.ino, &mut self.stats);
-        if !Self::add_layer(nodes, ino, stats, cpio, &mut self.pos, count) {
+        if !self.add_layer(cpio, count) {
             self.layer += 1;
             self.pos = 0;
+            self.times = &[];
         }
         true
     }
 
-    /// Архив cpio newc поверх узлов `nodes`: не больше `count` записей с места
+    /// Архив cpio newc поверх прежних узлов: не больше `count` записей с места
     /// `pos`. `true` — архив не кончился.
-    fn add_layer(
-        nodes: &mut BTreeMap<String, Node<'d, F>>,
-        ino: &mut u64,
-        stats: &mut CpioStats,
-        cpio: &'d [u8],
-        pos: &mut usize,
-        count: usize,
-    ) -> bool {
+    fn add_layer(&mut self, cpio: &'d [u8], count: usize) -> bool {
+        let Growth {
+            nodes,
+            ino,
+            stats,
+            pos,
+            entry,
+            times: dates,
+            ..
+        } = self;
         let hex = |b: &[u8]| -> Option<u32> {
             u32::from_str_radix(core::str::from_utf8(b).ok()?, 16).ok()
         };
@@ -564,7 +578,9 @@ impl<'d, F: FileData> Growth<'d, F> {
             }
             let field = |i: usize| hex(&h[6 + i * 8..14 + i * 8]).unwrap_or(0);
             let (mode, filesize, namesize) = (field(1), field(6) as usize, field(11) as usize);
-            let times = Times::at(i64::from(field(5)) * 1_000_000_000);
+            let date = dates.get(*entry).map(|b| u32::from_le_bytes(*b));
+            let times = Times::at(i64::from(date.unwrap_or(field(5))) * 1_000_000_000);
+            *entry += 1;
             let name_start = at + 110;
             let Some(name) = name_start
                 .checked_add(namesize.saturating_sub(1))
@@ -671,7 +687,15 @@ impl<'d, F: FileData> Tree<'d, F> {
         created: usize,
         heap: fn(u64) -> bool,
     ) -> (Self, CpioStats) {
-        let mut g = Growth::new(layers);
+        Self::from_growth(Growth::new(layers), created, heap)
+    }
+
+    /// То же из [`Growth`].
+    pub fn from_growth(
+        mut g: Growth<'d, F>,
+        created: usize,
+        heap: fn(u64) -> bool,
+    ) -> (Self, CpioStats) {
         while g.read(usize::MAX) {}
         let Growth {
             nodes, ino, stats, ..

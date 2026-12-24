@@ -42,8 +42,8 @@ TOML
         kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился"
         sleep 1
     done
-    grep -aq 'eat\[[0-9]*\]: .*out of memory' "$log" || fail "программа не дошла до отказа: $(grep -a 'eat' "$log" | tail -2)"
-    grep -aq 'the caches gave back' "$log" || fail "кэши ничего не отдали"
+    log_has 'eat\[[0-9]*\]: .*out of memory' || fail "программа не дошла до отказа: $(grep -a 'eat' "$log" | tail -2)"
+    log_has 'the caches gave back' || fail "кэши ничего не отдали"
     freed=$(metric cache_reclaimed_bytes)
     ((freed >= 32 << 20)) || fail "отдано $freed байт, а кэш диска — 32 МиБ"
     [[ $(metric cache_capacity) == 0 ]] || fail "кэш диска остался"

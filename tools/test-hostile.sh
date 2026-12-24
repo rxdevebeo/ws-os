@@ -19,9 +19,9 @@ run() {
         grep -q "EXCEPTION\|panicked" "$log" && fail "ядро остановлено: $(grep -a -m1 'EXCEPTION\|panicked' "$log")"
         sleep 1
     done
-    grep -q "$1\[[0-9]*\]: exited" "$log" || fail "$1 не завершилась: $(grep -a "$1\[" "$log" | tail -2)"
+    log_has "$1\[[0-9]*\]: exited" || fail "$1 не завершилась: $(grep -a "$1\[" "$log" | tail -2)"
     grep -q "$1\[[0-9]*\]: FAIL" "$log" && fail "$(grep -a "$1\[[0-9]*\]: FAIL" "$log")"
-    grep -q "$2" "$log" || fail "нет строки «$2»: $(grep -a "$1\[" "$log" | tail -2)"
+    log_has "$2" || fail "нет строки «$2»: $(grep -a "$1\[" "$log" | tail -2)"
     sleep "${AFTER:-0}"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после $1"
     grep -q "EXCEPTION\|panicked" "$log" && fail "ядро остановлено после $1"
@@ -87,7 +87,7 @@ done
 # последних — до 0,5 с после выхода: ядро должно их пережить.
 for smp in 1 2; do
     SMP=$smp AFTER=1 WAIT=180 run hostile-timers "hostile-timers\[[0-9]*\]: exited with code 0"
-    grep -aq "hostile-timers\[[0-9]*\]: timers done" "$log" || fail "hostile-timers не дошла до конца"
+    log_has "hostile-timers\[[0-9]*\]: timers done" || fail "hostile-timers не дошла до конца"
 done
 
 # Падение приложения (код 3): ядро перезапускает его с задержкой 1 с, 2 с, 4 с.
@@ -98,7 +98,7 @@ for ((i = 0; i < 60; i++)); do
     sleep 1
 done
 for d in 1000 2000 4000; do
-    grep -q "hostile-crash: exited with code 3, restarting in $d ms" "$log" || fail "нет перезапуска с задержкой $d мс"
+    log_has "hostile-crash: exited with code 3, restarting in $d ms" || fail "нет перезапуска с задержкой $d мс"
 done
 curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после перезапусков"
 echo "ok   hostile-crash: перезапусков $(metric user_restarts), задержки 1, 2, 4 с"
@@ -117,6 +117,7 @@ run hostile-flags "hostile-flags\[[0-9]*\]: exited with code 0"
 # остановилось бы навсегда.
 test_name=panic log=out/test-panic.log
 FEATURES=panic-test OUT=out/test-panic.img tools/build.sh >/dev/null || fail "сборка образа не удалась"
+: >"$log" # не принять прошлый лог за нынешний
 IMG=out/test-panic.img tools/qemu.sh </dev/null >"$log" 2>&1 &
 qemu=$!
 for ((i = 0; i < 90; i++)); do
@@ -125,10 +126,10 @@ for ((i = 0; i < 90; i++)); do
 done
 kill -0 $qemu 2>/dev/null && fail "QEMU не перезагрузился за 90 с"
 status=0; wait $qemu || status=$?
-grep -q "panic-test: deliberate kernel panic" "$log" || fail "нет сообщения о панике"
-grep -q "rebooting in" "$log" || fail "нет сообщения о перезагрузке"
+log_has "panic-test: deliberate kernel panic" || fail "нет сообщения о панике"
+log_has "rebooting in" || fail "нет сообщения о перезагрузке"
 ((status == 0)) || fail "QEMU завершился с кодом $status, а не сбросом машины"
-grep -q "before the data volume was mounted .*rebooting in 30 s" "$log" || fail "паника до тома — не пауза 30 с: $(grep "rebooting" "$log")"
+log_has "before the data volume was mounted .*rebooting in 30 s" || fail "паника до тома — не пауза 30 с: $(grep "rebooting" "$log")"
 echo "ok   panic: сообщение, пауза 30 с (до тома), сброс машины"
 
 # Сторож CPU 0 (FAILURES Я1): задача исполнителя крутится без уступки —
@@ -138,6 +139,7 @@ for mode in watchdog-test watchdog-test-irqoff; do
     test_name=$mode log=out/test-$mode.log smp=1 expect="CPU 0 executor stuck for"
     [[ $mode == watchdog-test-irqoff ]] && smp=2 expect="seen from another CPU"
     FEATURES=$mode OUT=out/test-$mode.img tools/build.sh >/dev/null || fail "сборка образа не удалась"
+    : >"$log" # не принять прошлый лог за нынешний
     SMP=$smp IMG=out/test-$mode.img tools/qemu.sh </dev/null >"$log" 2>&1 &
     qemu=$!
     for ((i = 0; i < 90; i++)); do
@@ -146,8 +148,8 @@ for mode in watchdog-test watchdog-test-irqoff; do
     done
     kill -0 $qemu 2>/dev/null && fail "QEMU не сброшен сторожем за 90 с"
     status=0; wait $qemu || status=$?
-    grep -q "watchdog-test: executor task spins forever" "$log" || fail "задача-зависание не запущена"
-    grep -aq "$expect" "$log" || fail "нет сообщения сторожа «$expect»: $(tail -3 "$log")"
+    log_has "watchdog-test: executor task spins forever" || fail "задача-зависание не запущена"
+    log_has "$expect" || fail "нет сообщения сторожа «$expect»: $(tail -3 "$log")"
     ((status == 0)) || fail "QEMU завершился с кодом $status, а не сбросом машины"
     echo "ok   $mode: $(grep -a -o "$expect.*" "$log" | head -1)"
 done

@@ -79,9 +79,9 @@ get "/fixtures/searchable?_search=dog" "dog"
 get /-/versions.json '"sqlite"'
 get /-/static/app.css "body"
 size=$(curl -sS -o /dev/null --max-time 120 -w '%{size_download}' "$app/fixtures.db")
-[[ $size == $(stat -c %s "$cache/realapp/app-datasette/fixtures.db") ]] || fail "выгрузка базы: $size байт"
+[[ $size == $(stat -c %s "${WSOS_TARGET_DIR:-$cache/target}/realapp/app-datasette/fixtures.db") ]] || fail "выгрузка базы: $size байт"
 ms=$((($(date +%s%N) - start) / 1000000))
-grep -aq "datasette\[[0-9]*\]: listening: sealed" "$log" || fail "Datasette не запечатан"
+log_has "datasette\[[0-9]*\]: listening: sealed" || fail "Datasette не запечатан"
 no_denials
 echo "ok   Datasette 0.65.7: 10 страниц и API (таблицы, SQL, фасеты, поиск, статика, выгрузка базы) за $ms мс в TCG; запечатан, вне профиля 0, тихих ENOSYS $(metric user_syscall_quiet)"
 kill $qemu; wait $qemu 2>/dev/null || true
@@ -95,7 +95,7 @@ export DATA_DISK=$data
 key="X-Api-Key: wsos-test-api-key-0123456789abcd"
 ROOTFS=$built/rootfs-healthchecks MANIFEST=manifests/python-healthchecks.toml start_server python-hc
 wait_log "seed\[[0-9]*\]: seed:" 900 || fail "миграция или заполнение: $(tr -d '\r' <"$log" | grep -a 'migrate\[\|seed\[\|apps: job' | tail -6)"
-grep -aq "job migrate: exited with code 0" "$log" || fail "миграция"
+log_has "job migrate: exited with code 0" || fail "миграция"
 wait_log "alerts\[[0-9]*\]: sendalerts is now running" 600 || fail "sendalerts не запустился: $(tr -d '\r' <"$log" | grep -a 'alerts\[' | tail -5)"
 wait_log "reports\[[0-9]*\]: sendreports is now running" 600 || fail "sendreports не запустился"
 wait_http /accounts/login/ 300 || fail "веб не отвечает"
@@ -182,7 +182,7 @@ rm -f "$png"
 uuid=$(curl -sS --fail-with-body --max-time 60 "$app/uuid") || fail "GET /uuid"
 python3 -c 'import json,sys,uuid; uuid.UUID(json.loads(sys.argv[1])["uuid"])' "$uuid" || fail "uuid: $uuid"
 ms=$((($(date +%s%N) - start) / 1000000))
-grep -aq "httpbin\[[0-9]*\]: listening: sealed" "$log" || fail "httpbin не запечатан"
+log_has "httpbin\[[0-9]*\]: listening: sealed" || fail "httpbin не запечатан"
 no_denials
 echo "ok   httpbin 0.10.4: Flask на werkzeug (потоки): 22 проверки (эхо аргументов, JSON и формы, 418, gzip/deflate/brotli, заголовки, Basic-аутентификация, редирект, cookies, поток, байты, PNG, UUID, base64) за $ms мс в TCG; запечатан, вне профиля 0, тихих ENOSYS $(metric user_syscall_quiet)"
 kill $qemu; wait $qemu 2>/dev/null || true
@@ -235,7 +235,7 @@ mkdir "$w/pip"
     wsos-demo -d "$w/pip" || fail "pip download с индекса WS-OS"
 [[ -f $w/pip/$whl ]] || fail "pip не скачал $whl: $(ls "$w/pip")"
 ms=$((($(date +%s%N) - start) / 1000000))
-grep -aq "web\[[0-9]*\]: listening: sealed" "$log" || fail "pypiserver не запечатан"
+log_has "web\[[0-9]*\]: listening: sealed" || fail "pypiserver не запечатан"
 no_denials
 # pypiserver пишет выгруженный файл без fsync, а том фиксируется сам раз в
 # 5 с (COMMIT_PERIOD_MS): ждём фиксацию, иначе kill -9 теряет

@@ -920,6 +920,7 @@ pub fn choose(
                     id: r.id,
                     base: r.base,
                     base_error: r.base_error,
+                    base_times: r.base_times,
                     kernel: r.kernel,
                     kernel_ref: r.kernel_ref,
                     needs: r.needs,
@@ -1287,7 +1288,7 @@ fn fill(
 pub struct Staged {
     pub slot: u8,
     /// Архивы файлов программ: база (если есть), затем слой приложения.
-    pub layers: alloc::vec::Vec<&'static [u8]>,
+    pub layers: crate::bundle::Layers,
     /// Короткий отпечаток (для лога).
     pub id: String,
     /// Подпись издателя из заголовка диска: сверка перед переключением
@@ -1452,7 +1453,7 @@ async fn stage_in(
     app_len: u64,
 ) -> Result<
     (
-        alloc::vec::Vec<&'static [u8]>,
+        crate::bundle::Layers,
         [u8; 32],
         Option<crate::apps::Parsed>,
     ),
@@ -1474,18 +1475,18 @@ async fn stage_in(
         ));
     }
     let running = *RUNNING_BASE.lock();
-    let mut layers = alloc::vec::Vec::new();
+    let mut r = r;
     match (bnd::base_in(container, u64::MAX)?, running) {
         (None, _) => {}
-        (Some((_, want)), Some((bytes, have))) if want == have => layers.push(bytes),
+        (Some((_, want)), Some(have)) if want == have.1 => r.base = Some(have),
         (Some(_), _) => {
             return Err(Code::NeedsReboot.with(
                 "the base layer differs from the running one: apply with a reboot (ssh HOST reboot)",
             ));
         }
     }
-    layers.push(r.rootfs.ok_or("no rootfs in the release")?);
-    Ok((layers, sha256, manifest))
+    r.rootfs.ok_or("no rootfs in the release")?;
+    Ok((r.layers(), sha256, manifest))
 }
 
 /// Выпуск из слота работает с подмены на ходу (`swap.rs`): как пробная

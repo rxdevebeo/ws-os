@@ -45,8 +45,8 @@ for u in "$strict" "$free"; do
 done
 echo "ok   JIT работает у обеих"
 sleep 1
-grep -aq "strict\[[0-9]*\]: .*/data/lib1.so cannot run as code (noexec): EACCES" "$log" || fail "нет строки отказа в логе"
-grep -aq "files written to /data and /tmp can run as code: free" "$log" || fail "нет предупреждения о free"
+log_has "strict\[[0-9]*\]: .*/data/lib1.so cannot run as code (noexec): EACCES" || fail "нет строки отказа в логе"
+log_has "files written to /data and /tmp can run as code: free" || fail "нет предупреждения о free"
 console noexec free >/dev/null || fail "noexec free с консоли"
 out=$(get "$free/load?dir=/data") && [[ $out != loaded ]] || fail "после noexec free: $out"
 console noexec free | grep -q "already so" || fail "повторный noexec: нет ответа, что менять нечего"

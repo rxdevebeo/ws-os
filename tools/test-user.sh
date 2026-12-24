@@ -42,7 +42,7 @@ wait_log() {
 start_user hello
 wait_log "hello\[.*\]: exited with code -*[0-9]" 60 || fail "hello не завершилась: $(grep -a 'user' "$log" | tail -3)"
 for line in "hello from user mode" "argc=1 argv0=hello pid=" "tls ok" "exited with code 7"; do
-    grep -q "hello\[[0-9]*\]: .*$line" "$log" || fail "hello: нет строки «$line»"
+    log_has "hello\[[0-9]*\]: .*$line" || fail "hello: нет строки «$line»"
 done
 curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после hello"
 kill $qemu; wait $qemu 2>/dev/null || true
@@ -50,7 +50,7 @@ kill $qemu; wait $qemu 2>/dev/null || true
 start_user fault
 wait_log "fault\[.*\]: exited with code -*[0-9]" 60 || fail "fault не завершилась"
 # Отчёт о падении как в Linux: адрес, ip, sp, код ошибки и файл со смещением.
-grep -q "fault\[[0-9]*\]: killed: exception 14: segfault at 0x0 ip 0x[0-9a-f]* sp 0x[0-9a-f]* error 0x4 in [^ ]*fault+0x[0-9a-f]*," "$log" ||
+log_has "fault\[[0-9]*\]: killed: exception 14: segfault at 0x0 ip 0x[0-9a-f]* sp 0x[0-9a-f]* error 0x4 in [^ ]*fault+0x[0-9a-f]*," ||
     fail "fault: нет отчёта о page fault по адресу 0: $(grep -a 'fault\[' "$log" | tail -2)"
 curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после fault"
 [[ $(metric user_faults) == 1 ]] || fail "user_faults=$(metric user_faults)"
@@ -59,7 +59,7 @@ kill $qemu; wait $qemu 2>/dev/null || true
 start_user vm
 wait_log "vm\[.*\]: exited with code -*[0-9]" 120 || fail "vm не завершилась: $(grep -a 'vm\[' "$log" | tail -3)"
 grep -q "vm\[[0-9]*\]: FAIL" "$log" && fail "vm: $(grep -a 'vm\[[0-9]*\]: FAIL' "$log")"
-grep -q "vm\[[0-9]*\]: exited with code 0" "$log" || fail "vm: $(grep -a 'vm\[' "$log" | tail -2)"
+log_has "vm\[[0-9]*\]: exited with code 0" || fail "vm: $(grep -a 'vm\[' "$log" | tail -2)"
 vm_checks=$(grep -c "vm\[[0-9]*\]: ok " "$log")
 [[ $(program_pages) == 0 ]] || fail "после выхода vm user_pages=$(program_pages)"
 vm_faults=$(metric user_page_faults)
@@ -70,7 +70,7 @@ kill $qemu; wait $qemu 2>/dev/null || true
 start_user threads
 wait_log "threads\[.*\]: exited with code -*[0-9]" 240 || fail "threads не завершилась: $(grep -a 'threads\[' "$log" | tail -3)"
 grep -q "threads\[[0-9]*\]: FAIL" "$log" && fail "threads: $(grep -a 'threads\[[0-9]*\]: FAIL' "$log")"
-grep -q "threads\[[0-9]*\]: exited with code 0" "$log" || fail "threads: $(grep -a 'threads\[' "$log" | tail -2)"
+log_has "threads\[[0-9]*\]: exited with code 0" || fail "threads: $(grep -a 'threads\[' "$log" | tail -2)"
 thread_checks=$(grep -c "threads\[[0-9]*\]: ok " "$log")
 [[ $(program_threads) == 0 && $(program_pages) == 0 ]] ||
     fail "после threads user_threads=$(program_threads) user_pages=$(program_pages)"
@@ -80,7 +80,7 @@ kill $qemu; wait $qemu 2>/dev/null || true
 # То же с XSAVE и AVX (-cpu max): путь, который нужен Bun.
 CPU=max start_user threads
 wait_log "threads\[.*\]: exited with code -*[0-9]" 240 || fail "threads (-cpu max) не завершилась"
-grep -q "threads\[[0-9]*\]: exited with code 0" "$log" ||
+log_has "threads\[[0-9]*\]: exited with code 0" ||
     fail "threads (-cpu max): $(grep -a 'threads\[[0-9]*\]: FAIL' "$log" | head -2)"
 fpu_max=$(grep -a -o "FPU state: XSAVE, XCR0 0x[0-9a-f]*" "$log" | head -1)
 [[ -n $fpu_max ]] || fail "-cpu max: нет XSAVE ($(grep -a 'FPU state' "$log"))"
@@ -89,7 +89,7 @@ unset CPU
 
 start_user rofault
 wait_log "rofault\[.*\]: exited with code -*[0-9]" 60 || fail "rofault не завершилась"
-grep -q "rofault\[[0-9]*\]: killed: exception 14: segfault at .* error 0x7 " "$log" ||
+log_has "rofault\[[0-9]*\]: killed: exception 14: segfault at .* error 0x7 " ||
     fail "rofault: $(grep -a 'rofault\[' "$log" | tail -2)"
 kill $qemu; wait $qemu 2>/dev/null || true
 
@@ -108,8 +108,8 @@ printf 'A\n' >"$rootfs/etc/sub/a.txt"
     start_server user-files
     wait_log "files\[.*\]: exited with code -*[0-9]" 120 || fail "files не завершилась: $(grep -a 'files\[\|fs:\|bundle' "$log" | tail -3)"
     grep -q "files\[[0-9]*\]: FAIL" "$log" && fail "files: $(grep -a 'files\[[0-9]*\]: FAIL' "$log")"
-    grep -q "files\[[0-9]*\]: exited with code 0" "$log" || fail "files: $(grep -a 'files\[' "$log" | tail -2)"
-    grep -q "files\[[0-9]*\]: writev works" "$log" || fail "files: нет вывода writev"
+    log_has "files\[[0-9]*\]: exited with code 0" || fail "files: $(grep -a 'files\[' "$log" | tail -2)"
+    log_has "files\[[0-9]*\]: writev works" || fail "files: нет вывода writev"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после files"
     grep -c "files\[[0-9]*\]: ok " "$log" >out/test-user-files.count
     kill $qemu; wait $qemu 2>/dev/null || true
@@ -148,9 +148,9 @@ printf 'Hello from the WS-OS rootfs!\n' >"$grootfs/etc/motd"
     start_server user-signals
     wait_log "signals\[.*\]: exited with code -*[0-9]" 120 || fail "signals не завершилась: $(grep -a 'signals\[' "$log" | tail -3)"
     grep -q "signals\[[0-9]*\]: FAIL" "$log" && fail "signals: $(grep -a 'signals\[[0-9]*\]: FAIL' "$log" | head -3)"
-    grep -q "signals done (0 failures)" "$log" || fail "signals: $(grep -a 'signals\[' "$log" | tail -3)"
-    grep -q "signals\[[0-9]*\]: killed by signal 15" "$log" || fail "signals: SIGTERM не завершил процесс"
-    grep -q "signals\[[0-9]*\]: exited with code 143" "$log" || fail "signals: $(grep -a 'signals\[.*exited' "$log")"
+    log_has "signals done (0 failures)" || fail "signals: $(grep -a 'signals\[' "$log" | tail -3)"
+    log_has "signals\[[0-9]*\]: killed by signal 15" || fail "signals: SIGTERM не завершил процесс"
+    log_has "signals\[[0-9]*\]: exited with code 143" || fail "signals: $(grep -a 'signals\[.*exited' "$log")"
     grep -q "unsupported syscall" "$log" && fail "signals: $(grep -a 'unsupported syscall' "$log" | head -3)"
     grep -c "signals\[[0-9]*\]: ok " "$log" >out/test-user-signals.count
     kill $qemu; wait $qemu 2>/dev/null || true
@@ -164,7 +164,7 @@ signal_checks=$(cat out/test-user-signals.count)
     start_server user-pairs
     wait_log "pairs\[.*\]: exited with code -*[0-9]" 120 || fail "pairs не завершилась: $(grep -a 'pairs\[' "$log" | tail -3)"
     grep -q "pairs\[[0-9]*\]: FAIL" "$log" && fail "pairs: $(grep -a 'pairs\[[0-9]*\]: FAIL' "$log" | head -5)"
-    grep -q "pairs done (0 failures)" "$log" || fail "pairs: $(grep -a 'pairs\[' "$log" | tail -3)"
+    log_has "pairs done (0 failures)" || fail "pairs: $(grep -a 'pairs\[' "$log" | tail -3)"
     grep -q "unsupported syscall" "$log" && fail "pairs: $(grep -a 'unsupported syscall' "$log" | head -3)"
     grep -c "pairs\[[0-9]*\]: ok " "$log" >out/test-user-pairs.count
     kill $qemu; wait $qemu 2>/dev/null || true

@@ -18,7 +18,8 @@
 #                     проверка пароля, pip — зависимость проекта (для
 #                     `update`); waitress в образ не кладётся: ему нужен
 #                     pselect6, которого нет в профиле python
-# Всё — в ~/.cache/wsos/realapp; rootfs — $WSOS_TARGET_DIR/rootfs-datasette и
+# Скачанное — в ~/.cache/wsos/realapp, приложения — в $WSOS_TARGET_DIR/realapp;
+# rootfs — $WSOS_TARGET_DIR/rootfs-datasette и
 # rootfs-healthchecks (и rootfs-httpbin, rootfs-pypiserver). Печатает пути
 # к rootfs.
 #   APPS  какие собрать: "datasette healthchecks httpbin pypiserver"
@@ -62,7 +63,7 @@ case $app in
 datasette)
     fetch datasette https://github.com/simonw/datasette.git 0.65.7 f631173233e81f74fd8cce9136765fb24bf7fa4b
     venv datasette --no-binary=datasette "$work/src/datasette"
-    dst=$work/app-datasette
+    dst=$built/realapp/app-datasette
     rm -rf "$dst"
     mkdir -p "$dst" "$work/stub"
     # tests/fixtures.py берёт у pytest только декоратор fixture.
@@ -74,7 +75,7 @@ datasette)
 healthchecks)
     fetch healthchecks https://github.com/healthchecks/healthchecks.git v5.1 484ecda4c6e0ff5779ee417811d58ccfb72c9803
     venv healthchecks -r "$work/src/healthchecks/requirements.txt" uvicorn
-    dst=$work/app-healthchecks
+    dst=$built/realapp/app-healthchecks
     rm -rf "$dst"
     mkdir -p "$dst"
     (cd "$work/src/healthchecks" && tar --exclude=.git --exclude=.github --exclude=stuff --exclude=docker -cf - .) |
@@ -94,7 +95,7 @@ httpbin)
         MarkupSafe==3.0.4 itsdangerous==2.2.0 click==8.5.1 blinker==1.9.0 \
         brotlicffi==1.2.1.0 cffi==2.1.1 pycparser==3.12 decorator==5.3.2 \
         six==1.17.0 greenlet==3.5.6
-    dst=$work/app-httpbin
+    dst=$built/realapp/app-httpbin
     rm -rf "$dst"
     mkdir -p "$dst"
     VENV=$work/venv-httpbin \
@@ -107,7 +108,7 @@ pypiserver)
     # требует pypiserver 2.4.3).
     venv pypiserver pypiserver==2.4.3 "passlib==1.7.4" \
         defusedxml==0.7.1 packaging==26.4 pip==26.3
-    dst=$work/app-pypiserver
+    dst=$built/realapp/app-pypiserver
     rm -rf "$dst"
     mkdir -p "$dst"
     cp userland/python-apps/pypiserver/*.py "$dst/"

@@ -1498,9 +1498,9 @@ pub async fn end_trial(generation: u32, instance: &str) {
 /// захват. 85 тысяч файлов сразу останавливали машину на полсекунды.
 pub async fn add_generation(
     generation: u32,
-    layers: &[&'static [u8]],
+    layers: &crate::bundle::Layers,
 ) -> Result<wsos_tmpfs::CpioStats, i64> {
-    let mut g = wsos_tmpfs::Growth::new(layers);
+    let mut g = wsos_tmpfs::Growth::dated(&layers.archives, layers.base_times);
     while g.read(GRAFT) {
         crate::user::yield_now().await;
     }
@@ -1521,8 +1521,9 @@ pub async fn remove_generation(generation: u32) -> usize {
 }
 
 /// Разбирает архивы cpio newc: база, затем слой приложения поверх неё.
-pub fn init(layers: &[&'static [u8]]) {
-    let (mut tree, stats) = Tree::from_layers(layers, MAX_CREATED_NODES, crate::memory::heap_allows);
+pub fn init(layers: &crate::bundle::Layers) {
+    let g = wsos_tmpfs::Growth::dated(&layers.archives, layers.base_times);
+    let (mut tree, stats) = Tree::from_growth(g, MAX_CREATED_NODES, crate::memory::heap_allows);
     tree.set_spare(AREA_NAMES, names_spare);
     if let Some(pos) = stats.bad_header {
         log!("fs", "bad cpio header at {pos}");

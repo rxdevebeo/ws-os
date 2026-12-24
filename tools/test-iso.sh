@@ -27,6 +27,7 @@ boot_iso() {
     local name=$1; shift
     test_name=$name
     log=out/test-$name.log
+    : >"$log" # не принять прошлый лог за нынешний
     qemu-system-x86_64 -machine q35 -m 512M -display none -no-reboot "$@" \
         -drive if=none,id=cd,media=cdrom,readonly=on,file=out/test-iso.iso -device ide-cd,drive=cd,bus=ide.0,bootindex=0 \
         -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$HOST_PORT-10.0.2.15:8080" -device virtio-net-pci,netdev=n0 \
@@ -37,8 +38,8 @@ boot_iso() {
         kill -0 $qemu 2>/dev/null || fail "QEMU завершился"
         sleep 1
     done
-    grep -aq "http: listening" "$log" || fail "сервер не запустился за $TIMEOUT с"
-    grep -aq "site: ramdisk" "$log" || fail "ramdisk не загружен: $(grep -a 'amdisk\|site:' "$log" | head -3)"
+    log_has "http: listening" || fail "сервер не запустился за $TIMEOUT с"
+    log_has "site: ramdisk" || fail "ramdisk не загружен: $(grep -a 'amdisk\|site:' "$log" | head -3)"
     curl --silent --fail --max-time 10 "$url/" | grep -qi "<html" || fail "страница сайта из ramdisk"
     kill $qemu; wait $qemu 2>/dev/null || true
 }

@@ -51,7 +51,7 @@ clean_log() {
 
 start_server go
 wait_http /nats/varz $((120 * slow)) || fail "Caddy или NATS не отвечают: $(tr -d '\r' <"$log" | grep -a 'web\[\|nats\[\|pub\[' | tail -8)"
-grep -aq "job restore: exited with code 0" "$log" || fail "задание restore: $(tr -d '\r' <"$log" | grep -a 'restore' | tail -4)"
+log_has "job restore: exited with code 0" || fail "задание restore: $(tr -d '\r' <"$log" | grep -a 'restore' | tail -4)"
 varz=$(curl -sS --max-time 10 "$app/nats/varz")
 procs=$(json "d['gomaxprocs'], d['cores'], d['version'], d['go']" <<<"$varz")
 read -r gomaxprocs cores version go <<<"$procs"
@@ -88,7 +88,7 @@ cp "$log" "$log.boot1"
 
 start_server go out/test-go.img
 wait_http /nats/varz $((120 * slow)) || fail "после сброса не отвечает"
-grep -aq "job restore: exited with code 0" "$log" || fail "restore после сброса: $(tr -d '\r' <"$log" | grep -a 'restore' | tail -6)"
+log_has "job restore: exited with code 0" || fail "restore после сброса: $(tr -d '\r' <"$log" | grep -a 'restore' | tail -6)"
 msgs=$(curl -sS --max-time 10 "$app/nats/jsz" | json "d['messages'], d['streams']")
 [[ $msgs == "500 1" ]] || fail "JetStream после сброса: $msgs"
 body=$(curl -sS --max-time 120 -X POST "$app/api/pub?n=10") || fail "публикация после сброса"

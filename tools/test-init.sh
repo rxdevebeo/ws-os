@@ -16,6 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
 source tools/env.sh
+source tools/log.sh
 off=${PORT_OFFSET:-22000}
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 mkdir -p out
@@ -93,10 +94,10 @@ for case in "${cases[@]}"; do
     fi
     if [[ :$more: == *:out:* ]]; then
         for ((i = 0; i < 60; i++)); do grep -aq "wsos-out: app: port 7001" "$log" && break; sleep 1; done
-        grep -aq "wsos-out: app: port 7001" "$log" || fail "шлюз не запустился"
+        log_has "wsos-out: app: port 7001" || fail "шлюз не запустился"
     fi
     for ((i = 0; i < 60; i++)); do grep -aq "machine is up" "$log" && break; sleep 1; done
-    grep -aq "wsos dev: open $url/" "$log" || fail "wsos dev не назвал адрес $url/"
+    log_has "wsos dev: open $url/" || fail "wsos dev не назвал адрес $url/"
     report=$("$repo/tools/wsos" dev report 2>&1) || fail "dev report: $report"
     ! tr -d '\r' <"$log" | grep -a "outside profile\|EXCEPTION\|panic" || fail "отказ в логе"
     stop

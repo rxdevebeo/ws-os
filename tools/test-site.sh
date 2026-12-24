@@ -14,7 +14,7 @@ esac
 MAX_HEALTHZ_MS=${MAX_HEALTHZ_MS:-500}
 source tools/qemu-server.sh
 start_server "site-$mode"
-grep -q "site: content from $source_name" "$log" || fail "ядро не открыло сайт с $source_name"
+log_has "site: content from $source_name" || fail "ядро не открыло сайт с $source_name"
 tmp=$(mktemp -d)
 trap 'kill $qemu 2>/dev/null || true; rm -rf "$tmp"' EXIT
 

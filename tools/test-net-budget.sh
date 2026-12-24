@@ -65,7 +65,7 @@ for ((i = 0; i < 60; i++)); do
 done
 read -r ok no <<<"$(grep -ao 'worker: open [0-9]* refused [0-9]*' "$log" | head -1 | awk '{ print $3, $5 }')"
 ((ok >= 8 && ok <= 21 && ok + no == 40)) || fail "куча фоновой программы: открыто $ok, отказано $no"
-grep -aq "worker: connect refused: kernel_heap_kib is used up" "$log" || fail "нет причины отказа в логе"
+log_has "worker: connect refused: kernel_heap_kib is used up" || fail "нет причины отказа в логе"
 echo "ok   kernel_heap_kib: фоновая программа держит $ok соединений из 40, причина отказа — в логе"
 
 read -r ok no <<<"$(get "$hog/hold?n=20")"
@@ -108,9 +108,9 @@ for ((i = 0; i < 20; i++)); do
     grep -aq "base: open 3" "$log" && grep -aq "hog: connect refused: outbound_conns_to is used up" "$log" && break
     sleep 1
 done
-grep -aq "base: open 3" "$log" || fail "база не видела соединений"
+log_has "base: open 3" || fail "база не видела соединений"
 grep -aq "base: open 4" "$log" && fail "у базы больше трёх соединений"
-grep -aq "hog: connect refused: outbound_conns_to is used up" "$log" || fail "нет строки об отказе outbound_conns_to"
+log_has "hog: connect refused: outbound_conns_to is used up" || fail "нет строки об отказе outbound_conns_to"
 for _ in 1 2 3 4 5 6; do get "$hog/release" >/dev/null; done
 for ((i = 0; i < 30; i++)); do
     console ps | grep -q "^net hog:.*127.0.0.1:3306 0 of 3" && break

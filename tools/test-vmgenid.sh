@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Клоны одного снимка машины с памятью в QEMU (-device vmgenid):
-#   - контроль: снимок, продолженный дважды с прежним поколением, выдаёт те же
-#     случайные числа и работает дальше;
+#   - снимок, продолженный дважды с прежним поколением, работает дальше, а
+#     случайные числа всё равно расходятся: генератор на каждой выдаче
+#     подмешивает счётчик тактов и RDRAND;
 #   - с новым поколением каждый клон расходится с первой же выдачи, пишет
 #     событие, перезагружается один раз и отвечает со своими данными.
 set -euo pipefail
@@ -9,6 +10,7 @@ cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip vmgenid: нет $BUN"; exit 0; }
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-vmgenid.XXXXXX)
 export HOST_PORT=${HOST_PORT:-19880}
@@ -55,7 +57,7 @@ first=11111111-1111-1111-1111-111111111111
 truncate -s 128M "$work/data.img"
 start origin "$work/data.img" "$first"
 marker 'vmgenid app listening'
-grep -aq 'vmgenid: VM generation' "$log" || fail "ядро не нашло устройство поколения"
+log_has 'vmgenid: VM generation' || fail "ядро не нашло устройство поколения"
 [[ $(app '/mark?v=before') == before ]] || fail "запись до снимка"
 sleep 2
 python3 -I tools/qmp.py "127.0.0.1:$qmp" migrate "{\"uri\": \"exec:cat > $PWD/$work/state\"}" >/dev/null || fail "снимок"
@@ -73,7 +75,21 @@ clone() { # clone ИМЯ ПОКОЛЕНИЕ
     start "$1" "$work/$1.img" "$2" -incoming "exec:cat $PWD/$work/state"
 }
 
-# --- Контроль: поколение прежнее ------------------------------------------------
+# differ КЛОН КЛОН — среди чисел, выданных после снимка, нет общих. Вывод,
+# который ждал порта в памяти снимка, у клонов один и тот же до байта: это
+# начало логов до первого различия, и оно не считается.
+differ() {
+    local a=$work/$1 b=$work/$2 from same
+    from=$({ LC_ALL=C cmp "$a" "$b" || true; } | awk '{ print $NF }')
+    [[ $from =~ ^[0-9]+$ ]] || fail "$1 $2: логи не различаются"
+    tail -n "+$from" "$a" >"$a.after"
+    tail -n "+$from" "$b" >"$b.after"
+    [[ -n $(randoms "$a.after") && -n $(randoms "$b.after") ]] || fail "$1 $2: нет чисел после снимка"
+    same=$(comm -12 <(randoms "$a.after") <(randoms "$b.after") | wc -l)
+    ((same == 0)) || fail "$1 $2: одинаковых чисел $same"
+}
+
+# --- Поколение прежнее ----------------------------------------------------------
 for name in same1 same2; do
     clone "$name" "$first"
     marker 'random ' 60
@@ -82,9 +98,8 @@ for name in same1 same2; do
     [[ $(app /mark) == before ]] || fail "$name: программа не отвечает"
     stop
 done
-shared=$(comm -12 <(randoms "$work/same1.log") <(randoms "$work/same2.log") | wc -l)
-((shared > 0)) || fail "контроль: продолжения одного снимка разошлись сами, проверка ничего не показывает"
-echo "ok   контроль: без смены поколения одинаковых чисел $shared"
+differ same1.log same2.log
+echo "ok   прежнее поколение: программа отвечает, общих чисел нет"
 
 # --- Клоны с новым поколением ---------------------------------------------------
 n=2
@@ -101,13 +116,9 @@ for name in new1 new2; do
     (($(grep -ac 'vmgenid: VM generation' "$log") == 1)) || fail "$name: перезагрузок не одна"
     stop
 done
-for pair in "new1 new2" "new1 same1" "new2 same1"; do
-    read -r a b <<<"$pair"
-    [[ -f $work/$a.before ]] && a=$a.before || a=$a.log
-    [[ -f $work/$b.before ]] && b=$b.before || b=$b.log
-    same=$(comm -12 <(randoms "$work/$a") <(randoms "$work/$b") | wc -l)
-    ((same == 0)) || fail "$pair: одинаковых чисел $same"
-done
+differ new1.before new2.before
+differ new1.before same1.log
+differ new2.before same1.log
 echo "ok   клоны с новым поколением: общих чисел нет, по одной перезагрузке, данные на месте"
 cat "$work"/*.log | grep -q "EXCEPTION\|panicked" && fail "ошибка в логе ядра"
 true

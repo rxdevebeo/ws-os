@@ -42,7 +42,7 @@ run_bun version "/bin/bun --version"
 # Строки лога COM1 кончаются на \r\n.
 version=$(tr -d '\r' <"$log" | grep -a -o "bun\[[0-9]*\]: [0-9][0-9.]*$" | head -1 | cut -d' ' -f2) || true
 [[ -n $version ]] || fail "bun --version: $(grep -a 'bun\[' "$log" | tail -2)"
-grep -q "bun\[[0-9]*\]: exited with code 0" "$log" || fail "bun --version: код выхода"
+log_has "bun\[[0-9]*\]: exited with code 0" || fail "bun --version: код выхода"
 kill $qemu; wait $qemu 2>/dev/null || true
 
 run_bun eval "/bin/bun -e console.log(6*7)"
@@ -51,7 +51,7 @@ kill $qemu; wait $qemu 2>/dev/null || true
 
 run_bun script "/bin/bun /app/test.js"
 grep -q "bun\[[0-9]*\]: FAIL" "$log" && fail "bun test.js: $(grep -a 'bun\[[0-9]*\]: FAIL' "$log" | head -3)"
-grep -q "bun\[[0-9]*\]: bun test done" "$log" || fail "bun test.js: $(grep -a 'bun\[' "$log" | tail -4)"
+log_has "bun\[[0-9]*\]: bun test done" || fail "bun test.js: $(grep -a 'bun\[' "$log" | tail -4)"
 checks=$(grep -c "bun\[[0-9]*\]: ok " "$log" || true)
 kill $qemu; wait $qemu 2>/dev/null || true
 fi
@@ -69,7 +69,7 @@ online=offline
 curl -s -o /dev/null --max-time 5 http://example.com/ && online=online
 run_bun net "/bin/bun /app/net.js $netport $online"
 kill $httpd 2>/dev/null || true; rm -rf "$www"
-grep -q "bun\[[0-9]*\]: net test done" "$log" || fail "bun net.js: $(tr -d '\r' <"$log" | grep -a 'bun\[[0-9]*\]: FAIL\|net test' | head -4)"
+log_has "bun\[[0-9]*\]: net test done" || fail "bun net.js: $(tr -d '\r' <"$log" | grep -a 'bun\[[0-9]*\]: FAIL\|net test' | head -4)"
 net_checks=$(grep -c "bun\[[0-9]*\]: ok " "$log" || true)
 echo "ok   bun net: $net_checks проверок ($online): fetch с хоста, 1 МиБ, 4 параллельно, ECONNREFUSED, DNS, петля 127.0.0.1$( [[ $online == online ]] && echo ", fetch по имени")"
 kill $qemu; wait $qemu 2>/dev/null || true
@@ -80,7 +80,7 @@ fi
 # copy_file_range, MAP_SHARED, файл больше кучи ядра.
 if [[ -z ${ONLY:-} || $ONLY == files ]]; then
 run_bun files "/bin/bun /app/files.js"
-grep -q "bun\[[0-9]*\]: files test done" "$log" || fail "bun files.js: $(tr -d '\r' <"$log" | grep -a 'bun\[[0-9]*\]: FAIL\|files test\|unsupported' | head -4)"
+log_has "bun\[[0-9]*\]: files test done" || fail "bun files.js: $(tr -d '\r' <"$log" | grep -a 'bun\[[0-9]*\]: FAIL\|files test\|unsupported' | head -4)"
 # Ответы Bun.file идут через sendfile (40): он среди самых частых вызовов.
 tr -d '\r' <"$log" | grep -a "most frequent syscalls" | grep " 40x" >/dev/null || fail "bun files.js: sendfile (40) не вызывался"
 files_checks=$(grep -c "bun\[[0-9]*\]: ok " "$log" || true)
@@ -94,7 +94,7 @@ fi
 if [[ -z ${ONLY:-} || $ONLY == gc ]]; then
 APP_PORT=3000 WSOS_INIT="/bin/bun /app/gc-stress.js" start_server bun-gc
 wait_log "gc serve listening\|bun\[[0-9]*\]: exited" 600
-grep -q "gc serve listening" "$log" || fail "gc-stress: $(tr -d '\r' <"$log" | grep -a 'bun\[\|EXCEPTION' | tail -6)"
+log_has "gc serve listening" || fail "gc-stress: $(tr -d '\r' <"$log" | grep -a 'bun\[\|EXCEPTION' | tail -6)"
 app=http://127.0.0.1:$((HOST_PORT + 2))
 gc_errors=0
 for ((round = 0; round < 25; round++)); do
@@ -104,8 +104,8 @@ done
 gc_errors=$(grep -c ERR "$log.curl" 2>/dev/null || true); rm -f "$log.curl"
 curl -sS --max-time 60 "$app/stop" >/dev/null || fail "gc-stress: /stop не ответил (сервер завис?)"
 wait_log "bun\[[0-9]*\]: exited" 120 || fail "gc-stress не завершился"
-grep -q "gc phase 3 ok" "$log" || fail "gc-stress: $(grep -a 'bun\[' "$log" | tail -4)"
-grep -q "gc phase 2b ok" "$log" || fail "gc-stress: Workers: $(tr -d '\r' <"$log" | grep -a 'bun\[' | tail -4)"
+log_has "gc phase 3 ok" || fail "gc-stress: $(grep -a 'bun\[' "$log" | tail -4)"
+log_has "gc phase 2b ok" || fail "gc-stress: Workers: $(tr -d '\r' <"$log" | grep -a 'bun\[' | tail -4)"
 gc_summary="$(tr -d '\r' <"$log" | grep -a -o "gc phase 2b ok: .*"); $(tr -d '\r' <"$log" | grep -a -o "gc phase 3 ok: .*")"
 ((gc_errors == 0)) || fail "gc-stress: $gc_errors ошибок запросов"
 echo "ok   bun gc: $(tr -d '\r' <"$log" | grep -a -o 'gc phase 1 ok: .*'); $gc_summary"
@@ -153,7 +153,7 @@ cargo build -q -p wsos-userland --target x86_64-unknown-none --release --target-
 FEATURES=user-init WSOS_USER_INIT=$WSOS_TARGET_DIR/x86_64-unknown-none/release/spin WSOS_USER_INIT_NAME=spin \
     APP_PORT=3000 WSOS_INIT="/bin/bun /app/serve.js" start_server bun-two
 wait_log "serve listening" 300 || fail "Bun.serve рядом со spin не запустился: $(grep -a 'bun\[\|user' "$log" | tail -4)"
-grep -q "spin\[[0-9]*\]: spin start" "$log" || fail "spin не запустилась"
+log_has "spin\[[0-9]*\]: spin start" || fail "spin не запустилась"
 ticks_before=$(grep -a -c "spin\[[0-9]*\]: spin tick" "$log" || true)
 start=$(date +%s%N)
 for ((i = 0; i < 20; i++)); do

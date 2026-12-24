@@ -123,7 +123,7 @@ echo "ok   tls set по одной: вторая во время первой о
 wait_log "audit: [0-9]* [0-9]* [0-9]* tls common: set refused" 30 || fail "нет записи об отказе в журнале"
 reboot 1
 wait_https renewed || fail "после перезагрузки не действует сертификат с тома: $(grep -a 'tls:' "$log" | head -3)"
-grep -aq "tls: common: certificate from console: wsos.test until" "$log" || fail "нет строки о сертификате с тома"
+log_has "tls: common: certificate from console: wsos.test until" || fail "нет строки о сертификате с тома"
 echo "ok   после перезагрузки — сертификат с тома"
 
 out=$(console tls reset </dev/null) || fail "tls reset: $out"

@@ -18,8 +18,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
 source tools/qemu-server.sh
-LAB_PORT=${LAB_PORT:-19110}
-QEMU_PORT=${QEMU_PORT:-19111}
+LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19050} + 60))}
+QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}
 lab_net="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
 parts=" ${*:-net dhcp6 user app} "
 peer=
@@ -32,6 +32,7 @@ stop() {
 # lab КОМАНДА ОБРАЗ — прогон стенда с готовым образом
 lab() {
     test_name=ipv6-$1 log=out/test-ipv6-$1.log
+    : >"$log" # не принять прошлый лог за нынешний
     NETDEV=$lab_net IMG=$2 QMP_PORT=$((HOST_PORT + 4)) tools/qemu.sh </dev/null >"$log" 2>&1 &
     qemu=$!
     QMP_PORT=$((HOST_PORT + 4)) python3 -I tools/netlab.py "$1" ipv6 "$LAB_PORT" "$QEMU_PORT" || fail "проверка на стенде"
@@ -40,7 +41,7 @@ lab() {
 }
 # logged ШАБЛОН ЧТО — строка лога ядра
 logged() {
-    grep -aq "$1" "$log" || fail "в логе нет «$1»: $(grep -a 'net:' "$log" | tail -8)"
+    log_has "$1" || fail "в логе нет «$1»: $(grep -a 'net:' "$log" | tail -8)"
     echo "ok   ipv6: $2"
 }
 

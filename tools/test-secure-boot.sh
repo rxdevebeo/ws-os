@@ -47,6 +47,7 @@ d=bytearray(open(sys.argv[1],"rb").read()); d[len(d)//2]^=1; open(sys.argv[1],"w
 # вместо неё запустилось ядро или вышло время
 boot() {
     local log=out/test-secure-boot-$1.log code=1
+    : >"$log" # не принять прошлый лог за нынешний
     MEMORY=1G FIRMWARE=uefi MACHINE=q35,smm=on OVMF=$OVMF_DIR/OVMF_CODE_4M.secboot.fd OVMF_VARS=$3 IMG=$2 \
         tools/qemu.sh -global driver=cfi.pflash01,property=secure,value=on </dev/null >"$log" 2>&1 &
     qemu=$!

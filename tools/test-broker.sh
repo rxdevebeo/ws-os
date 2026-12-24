@@ -19,11 +19,14 @@ BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip broker: нет $BUN"; exit 0; }
 tls_bin=$(tools/tls-rs.sh) || { echo "skip broker: шлюз не собрался"; exit 0; }
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-broker.XXXXXX)
 keys=$(mktemp -d)
 export HOST_PORT=${HOST_PORT:-18480} FIRMWARE=${FIRMWARE:-bios}
-MOCK_PORT=18491 # как в manifests/out-pay.toml
+MOCK_PORT=$((HOST_PORT + 50))
+free_port "$MOCK_PORT"
+manifest_ports manifests/out-pay.toml 18491 "$MOCK_PORT" >"$work/out-pay.toml"
 mock=$work/mock
 vm=
 mock_pid=
@@ -208,7 +211,7 @@ values = ["op=1|5"]
 per_minute = 100
 EOF
 WSOS_SSH_DIR="$keys" OUT="$work/wsos.img" ROOTFS="$rootfs" WSOS_RESTART=1 \
-    MANIFEST=manifests/out-pay.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
+    MANIFEST=$work/out-pay.toml SECRETS="$work/config" tools/build.sh >"$work/build.log" 2>&1 ||
     { tail -30 "$work/build.log" >&2; exit 1; }
 truncate -s 256M "$work/data.img"
 
@@ -270,7 +273,7 @@ denied 400 $pay/v1/refunds -d 'amount=1&amount=5000&currency=eur'
 denied 403 $pay/v1/payouts -d 'amount=1&currency=eur'
 denied 403 $pay/v1/balance%3Fall=1
 (($(seen) == before)) || fail "отказанное дошло до поставщика"
-grep -aq 'wsos-out: app: refused: POST /pay/v1/payouts' "$log" || fail "отказа нет в логе"
+log_has 'wsos-out: app: refused: POST /pay/v1/payouts' || fail "отказа нет в логе"
 echo "ok   сумма сверх предела, чужой путь, лишнее и повторное поле — отказ до отправки"
 
 for case in "$other $pay/v1/balance" "$other https://10.0.2.2:$MOCK_PORT/v1/balance" "$app https://10.0.2.2:$MOCK_PORT/v1/balance"; do

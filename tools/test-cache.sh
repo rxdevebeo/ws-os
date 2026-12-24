@@ -48,7 +48,7 @@ for ((i = 0; i < 180; i++)); do
     curl --silent --fail --max-time 2 "http://127.0.0.1:$port/" >/dev/null && break
     sleep 1
 done
-grep -aq "response cache: 1 MiB (256 frames), objects up to 256 KiB" "$log" || fail "кэш не включён: $(grep -a 'response cache' "$log" | tail -1)"
+log_has "response cache: 1 MiB (256 frames), objects up to 256 KiB" || fail "кэш не включён: $(grep -a 'response cache' "$log" | tail -1)"
 ok "кэш включён: 1 МиБ, ответ до 256 КиБ"
 
 for ((i = 0; i < 120; i++)); do

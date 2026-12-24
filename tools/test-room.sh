@@ -55,5 +55,5 @@ fi
 grep -a "used up" "$log" | tr -d '\r' | cut -c1-200 | sed 's/^/     /' || true
 ! grep -aq "panicked at" "$log" || fail "ядро упало"
 ((!bad)) || exit 1
-grep -aq "left to other programs" "$log" && grep -aq "room kept for other programs" "$log" || fail "причина отказа не названа"
+log_has "left to other programs" && log_has "room kept for other programs" || fail "причина отказа не названа"
 echo "ok   причина отказа — в логе"

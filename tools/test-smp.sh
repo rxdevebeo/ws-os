@@ -26,7 +26,7 @@ run() {
         sleep 1
     done
     grep -q "smp\[[0-9]*\]: FAIL" "$log" && fail "$(grep -a 'smp\[[0-9]*\]: FAIL' "$log")"
-    grep -q "smp\[[0-9]*\]: exited with code 0" "$log" || fail "программа не завершилась: $(grep -a 'smp\[' "$log" | tail -3)"
+    log_has "smp\[[0-9]*\]: exited with code 0" || fail "программа не завершилась: $(grep -a 'smp\[' "$log" | tail -3)"
     grep -q "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"
     value() { grep -a -o "smp\[[0-9]*\]: $1 [0-9]*" "$log" | awk '{ print $NF }'; }
     cpus=$(value cpus) one=$(value "one us") two=$(value "two us") par=$(value "parallel x100")

@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-machine-check.XXXXXX)
 vm=
@@ -21,6 +22,7 @@ fail() {
 port=${QMP_PORT:-$((20000 + RANDOM % 20000))}
 OUT=$work/plain.img tools/build.sh >"$work/build.log" 2>&1 || { tail -20 "$work/build.log"; exit 1; }
 for cpu in 1 0; do
+    : >"$log" # не принять прошлый лог за нынешний
     SMP=2 QMP_PORT=$port IMG=$work/plain.img timeout "${TIMEOUT:-240}" tools/qemu.sh </dev/null >"$log" 2>&1 &
     vm=$!
     for ((i = 0; i < 120; i++)); do
@@ -39,6 +41,6 @@ for cpu in 1 0; do
     ! kill -0 "$vm" 2>/dev/null || fail "CPU $cpu: машина не сброшена"
     wait "$vm" || true
     vm=
-    grep -aq "EXCEPTION machine check at rip=" "$log" || fail "CPU $cpu: нет причины в логе"
+    log_has "EXCEPTION machine check at rip=" || fail "CPU $cpu: нет причины в логе"
     echo "ok   machine-check: CPU $cpu — причина в логе, машина сброшена"
 done
