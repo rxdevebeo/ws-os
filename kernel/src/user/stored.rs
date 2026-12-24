@@ -157,9 +157,9 @@ fn code(r: Result<(), i64>) -> i64 {
     r.err().unwrap_or(0)
 }
 
-pub fn open(t: &Thread, Place { db, path }: Place, flags: u64, cloexec: bool) -> i64 {
+pub async fn open(t: &Thread, Place { db, path }: Place, flags: u64, cloexec: bool) -> i64 {
     if db {
-        return dbfile::open(t, path, flags, cloexec);
+        return dbfile::open(t, path, flags, cloexec).await;
     }
     let writing = flags & 3 != 0;
     let name = outside(&path);
@@ -297,9 +297,9 @@ pub fn chmod(p: &Place) -> i64 {
 }
 
 /// `truncate` по имени: закрытый файл `/files` не меняется.
-pub fn truncate_path(p: &Place, len: u64) -> i64 {
+pub async fn truncate_path(p: &Place, len: u64) -> i64 {
     if p.db {
-        return dbfile::truncate_path(&p.path, len);
+        return dbfile::truncate_path(&p.path, len).await;
     }
     stat(p).err().unwrap_or(-EPERM)
 }

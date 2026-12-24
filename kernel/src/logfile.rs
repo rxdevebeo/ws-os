@@ -160,7 +160,7 @@ async fn open(slots: u64) -> Result<(), i64> {
     let file = file().ok_or(-2)?;
     // `log_mib` уменьшили: куски за новым концом не нужны.
     if file.len() > slots * SIZE as u64 {
-        file.truncate(slots * SIZE as u64)?;
+        file.truncate(slots * SIZE as u64).await?;
     }
     let boot = crate::clock::now_unix_us().saturating_sub(time::uptime_us());
     let mut writer = Writer {

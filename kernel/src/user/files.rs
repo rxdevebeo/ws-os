@@ -1039,7 +1039,7 @@ fn mem_of(t: &Thread, path: &str, node: &Node) -> Result<Arc<fs::MemFile>, i64> 
     }
 }
 
-pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64) -> i64 {
+pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64) -> i64 {
     let path = match read_path(t, path_addr) {
         Ok(p) => p,
         Err(e) => return e,
@@ -1151,7 +1151,7 @@ pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64)
             data_refused(t, &full);
             return -EACCES;
         }
-        return stored::open(t, p, flags, cloexec);
+        return stored::open(t, p, flags, cloexec).await;
     }
     // Запись судится по настоящему месту файла: ссылка из выпуска в `/data`
     // (`wp-content/uploads` → `/data/uploads`) пишет в `/data`. FrankenPHP
@@ -1210,7 +1210,7 @@ pub fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode: u64)
             };
             if flags & O_TRUNC != 0
                 && writing
-                && let Err(e) = m.truncate(0)
+                && let Err(e) = m.truncate(0).await
             {
                 return e;
             }
@@ -3064,14 +3064,14 @@ pub fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new_addr:
     }
 }
 
-pub fn ftruncate(t: &mut Thread, fd: u64, len: u64) -> i64 {
+pub async fn ftruncate(t: &mut Thread, fd: u64, len: u64) -> i64 {
     let f = tri!(file(t, fd));
     if (len as i64) < 0 {
         return -EINVAL;
     }
     match &f.kind {
         FileKind::Mem(m) if f.flags.load(Ordering::Relaxed) & O_ACCMODE as u32 != 0 => {
-            match m.truncate(len) {
+            match m.truncate(len).await {
                 Ok(()) => 0,
                 Err(e) => e,
             }
@@ -3124,8 +3124,8 @@ pub fn fallocate(t: &mut Thread, fd: u64, mode: u64, off: u64, len: u64) -> i64 
     let FileKind::Mem(m) = &f.kind else {
         return -ENODEV;
     };
-    if mode == 0 && end > m.len() {
-        tri!(m.truncate(end));
+    if mode == 0 {
+        tri!(m.extend(end));
     }
     0
 }
@@ -3136,15 +3136,14 @@ pub async fn truncate(t: &mut Thread, path_addr: u64, len: u64) -> i64 {
         return -EINVAL;
     }
     if let Some(p) = tri!(place_to_change(t, AT_FDCWD, &path, true)) {
-        return stored::truncate_path(&p, len);
+        return stored::truncate_path(&p, len).await;
     }
     let (canon, node) = tri!(resolve(t, AT_FDCWD, &path, true));
     if write_denied(t, &canon) {
         return -EACCES;
     }
     let m = tri!(mem_of(t, &canon, &node));
-    let _turn = m.turn.lock().await;
-    match m.truncate(len) {
+    match m.truncate(len).await {
         Ok(()) => 0,
         Err(e) => e,
     }

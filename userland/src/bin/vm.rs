@@ -8,6 +8,12 @@ use wsos_userland::*;
 
 const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * MIB;
+const SYS_OPEN: usize = 2;
+const SYS_FTRUNCATE: usize = 77;
+const O_RDWR: usize = 2;
+const O_CREAT: usize = 0o100;
+const MAP_SHARED: usize = 1;
+const EFAULT: isize = -14;
 
 /// Вызовы над десятками таблиц страниц ядро выполняет порциями: сделано должно
 /// быть всё, до последней страницы, а соседнее — остаться целым.
@@ -66,6 +72,33 @@ unsafe fn in_pieces() {
         );
         syscall3(SYS_MUNMAP, a - 4096, SPAN + 8192, 0);
 
+        // Переезд: за областью занято, расти ей некуда.
+        let old = mmap(0, SPAN + 4096, rw, anon | MAP_NORESERVE) as usize;
+        mmap(old + SPAN, 4096, PROT_READ, anon | MAP_FIXED);
+        for (i, at) in places().enumerate() {
+            ((old + at) as *mut u64).write_volatile(100 + i as u64);
+        }
+        let new = syscall6(SYS_MREMAP, old, SPAN, SPAN + 4 * MIB, 1, 0, 0) as usize;
+        check(new as isize > 0 && new != old, b"mremap moves 160 MiB");
+        check(
+            places()
+                .enumerate()
+                .all(|(i, at)| ((new + at) as *const u64).read_volatile() == 100 + i as u64),
+            b"the moved pages keep their data",
+        );
+        check(
+            ((new + SPAN) as *const u64).read_volatile() == 0,
+            b"the grown part is zeroed",
+        );
+        check(
+            syscall6(SYS_MREMAP, old, 4096, 8192, 1, 0, 0) == EFAULT,
+            b"the old place is free",
+        );
+        syscall3(SYS_MUNMAP, old + SPAN, 4096, 0);
+        syscall3(SYS_MUNMAP, new, SPAN + 4 * MIB, 0);
+
+        shared_in_pieces();
+
         let heap = (syscall3(SYS_BRK, 0, 0, 0) as usize).next_multiple_of(4096);
         let grown = syscall3(SYS_BRK, heap + SPAN, 0, 0) as usize == heap + SPAN;
         check(grown, b"brk grows by 160 MiB");
@@ -81,6 +114,50 @@ unsafe fn in_pieces() {
             places().all(|at| ((heap + at) as *const u64).read_volatile() == 0),
             b"the heap grows again with zeroes",
         );
+    }
+}
+
+/// Файл отображён сотню раз, у каждого отображения своя таблица: усечение
+/// снимает страницу отовсюду.
+///
+/// # Safety
+/// Других потоков у программы нет.
+unsafe fn shared_in_pieces() {
+    const MAPS: usize = 100;
+    let rw = PROT_READ | PROT_WRITE;
+    // SAFETY: системные вызовы с проверкой результатов; память — только своя.
+    unsafe {
+        let name = c"/tmp/shared".as_ptr() as usize;
+        let fd = syscall3(SYS_OPEN, name, O_RDWR | O_CREAT, 0o600);
+        check(fd >= 0, b"open /tmp/shared");
+        let fd = fd as usize;
+        let resize = |len: usize| syscall3(SYS_FTRUNCATE, fd, len, 0) == 0;
+        check(resize(4096), b"ftruncate to a page");
+        let base = mmap(
+            0,
+            MAPS * 2 * MIB,
+            PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+        ) as usize;
+        let word = |i: usize| (base + i * 2 * MIB) as *mut u64;
+        for i in 0..MAPS {
+            let at = word(i) as usize;
+            let map = syscall6(SYS_MMAP, at, 4096, rw, MAP_SHARED | MAP_FIXED, fd, 0);
+            check(map as usize == at, b"mmap the file once more");
+            check(word(i).read_volatile() == i as u64, b"one page for all");
+            word(i).write_volatile(i as u64 + 1);
+        }
+        check(resize(0) && resize(4096), b"ftruncate to 0 and back");
+        check(
+            (0..MAPS).all(|i| word(i).read_volatile() == 0),
+            b"the cut page is gone from every mapping",
+        );
+        word(0).write_volatile(9);
+        check(
+            (0..MAPS).all(|i| word(i).read_volatile() == 9),
+            b"the new page is one for all",
+        );
+        syscall3(SYS_MUNMAP, base, MAPS * 2 * MIB, 0);
     }
 }
 

@@ -1061,7 +1061,7 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
         if unread {
             m.set_unread(r.len);
         } else {
-            m.truncate(r.len).map_err(|_| NO_MEMORY)?;
+            m.extend(r.len).map_err(|_| NO_MEMORY)?;
         }
         if let Some(why) = broken {
             log!(

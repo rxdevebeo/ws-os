@@ -577,7 +577,33 @@ impl MemFile {
         Ok(end)
     }
 
-    pub fn truncate(&self, len: u64) -> Result<(), i64> {
+    /// Новая длина файла. Снятие страниц с отображений уступает процессор,
+    /// поэтому весь вызов — под очередью записей: дописанное посреди него
+    /// иначе обнулилось бы.
+    pub async fn truncate(&self, len: u64) -> Result<(), i64> {
+        let _turn = self.turn.lock().await;
+        let Some(end) = self.cut(len)? else {
+            return Ok(());
+        };
+        // Длина уже новая: снятую страницу обращение не вернёт (`SIGBUS`).
+        // Без блокировки страниц: снятие ждёт потоки на других ядрах.
+        crate::user::revoke_pages(self, len.div_ceil(PAGE)).await;
+        // Записанное между обнулением и снятием.
+        self.pages.lock().zero(len, end);
+        Ok(())
+    }
+
+    /// Файл не короче `len`.
+    pub fn extend(&self, len: u64) -> Result<(), i64> {
+        if len > self.len() {
+            self.cut(len)?;
+        }
+        Ok(())
+    }
+
+    /// Меняет длину. Ответ — прежний конец (по странице), если файл стал
+    /// короче, а страницы за новым концом ещё отображены.
+    fn cut(&self, len: u64) -> Result<Option<u64>, i64> {
         // Тот же предел, что у записи (`frame_mut`): иначе файл в десятки
         // ГиБ из одних дыр — карта страниц при фиксации тома больше кучи.
         if len > mem_limit() {
@@ -613,15 +639,8 @@ impl MemFile {
         }
         self.list();
         drop(pages);
-        // Длина уже новая: снятую страницу обращение не вернёт (`SIGBUS`).
-        // Без блокировки страниц: снятие ждёт потоки на других ядрах.
-        if shrunk && self.maps.load(Ordering::Acquire) != 0 {
-            crate::user::revoke_pages(self, len.div_ceil(PAGE));
-            // Записанное между обнулением и снятием.
-            let end = old.min(mem_limit()).next_multiple_of(PAGE);
-            self.pages.lock().zero(len, end);
-        }
-        Ok(())
+        let mapped = shrunk && self.maps.load(Ordering::Acquire) != 0;
+        Ok(mapped.then(|| old.min(mem_limit()).next_multiple_of(PAGE)))
     }
 
     /// Копирует страницу `index` (с нулями за концом файла) в `dst`

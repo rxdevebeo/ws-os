@@ -86,7 +86,7 @@ fn outside(path: &str) -> String {
     alloc::format!("{MOUNT}{rest}")
 }
 
-fn open_shm(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
+async fn open_shm(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
     let found = shm(&path);
     let file = match found {
         Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return -EEXIST,
@@ -113,7 +113,7 @@ fn open_shm(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
         }
     };
     if flags & O_TRUNC != 0
-        && let Err(e) = file.truncate(0)
+        && let Err(e) = file.truncate(0).await
     {
         return e;
     }
@@ -122,9 +122,9 @@ fn open_shm(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
     files::install_file(&t.proc, FileKind::Mem(file), name, FILE_MODE, ino, flags, cloexec)
 }
 
-pub fn open(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
+pub async fn open(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
     if path.ends_with(SHM_SUFFIX) {
-        return open_shm(t, path, flags, cloexec);
+        return open_shm(t, path, flags, cloexec).await;
     }
     let writing = flags & 3 != 0;
     let name = outside(&path);
@@ -185,9 +185,9 @@ pub fn rename(from: &str, to: &str, replace: bool) -> i64 {
     dbstore::rename(from, to, replace).err().unwrap_or(0)
 }
 
-pub fn truncate_path(path: &str, len: u64) -> i64 {
+pub async fn truncate_path(path: &str, len: u64) -> i64 {
     if let Some(m) = shm(path) {
-        return m.truncate(len).err().unwrap_or(0);
+        return m.truncate(len).await.err().unwrap_or(0);
     }
     dbstore::open(path, false, false)
         .and_then(|h| h.truncate(len))

@@ -700,15 +700,17 @@ pub async fn harvest_shared() {
 }
 
 /// Файл `file` стал короче: его страницы с номера `from` — из отображений
-/// MAP_SHARED всех процессов.
-pub fn revoke_pages(file: &crate::fs::MemFile, from: u64) {
-    let all: alloc::vec::Vec<Arc<Process>> = PROCESSES
-        .lock()
-        .iter()
-        .filter_map(|w| w.upgrade())
-        .collect();
-    for p in all {
-        p.space.lock().revoke(file, from);
+/// MAP_SHARED всех процессов. Порциями, уступая между ними процессор: сколько
+/// раз файл отображён, решает программа.
+pub async fn revoke_pages(file: &crate::fs::MemFile, from: u64) {
+    for p in alive() {
+        let mut at = Some(0);
+        while let Some(next) = at {
+            at = p.space.lock().revoke(file, from, next);
+            if at.is_some() {
+                yield_now().await;
+            }
+        }
     }
 }
 
@@ -849,6 +851,16 @@ pub fn find_process(name: &str) -> Option<Arc<Process>> {
         .find(|p| p.policy.generation == live)
         .or(all.first())
         .cloned()
+}
+
+/// Все живые процессы, во всех поколениях.
+pub fn alive() -> alloc::vec::Vec<Arc<Process>> {
+    PROCESSES
+        .lock()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|p| p.state.lock().finished.is_none())
+        .collect()
 }
 
 /// Живой процесс `name` поколения выпуска `generation`.

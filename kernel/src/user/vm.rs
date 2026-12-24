@@ -162,6 +162,13 @@ fn present_phys(pml4: u64, va: u64, write: bool) -> Option<u64> {
     Some(table + (va & (PAGE_SIZE - 1)))
 }
 
+/// Перенос отображения порциями ([`AddressSpace::begin_move`]).
+pub struct Move {
+    pub old: Pages,
+    pub new: Pages,
+    what: (Prot, Option<(Backing, u64)>),
+}
+
 /// Источник страниц отображения файла.
 #[derive(Clone)]
 pub enum Backing {
@@ -388,6 +395,8 @@ fn page_down(a: u64) -> u64 {
 
 /// Таблиц страниц (по 2 МиБ памяти программы) за один обход.
 const PIECE: usize = 16;
+/// Памяти под одной таблицей страниц.
+const TABLE_SPAN: u64 = 2 << 20;
 
 /// Таблицы пространства через отображение физической памяти. Вся логика —
 /// в `wsos_vmarea::tables`, здесь только обращение к одной записи.
@@ -740,26 +749,44 @@ impl AddressSpace {
         whole.then(|| (first.prot, from(p.start()).map(|(b, off)| (b.clone(), off))))
     }
 
-    /// Снимает страницы файла `file` с номера `from` во всех его отображениях
-    /// MAP_SHARED: файл стал короче. Без кучи: отказать усечению нельзя.
-    pub fn revoke(&mut self, file: &MemFile, from: u64) {
+    /// Снимает страницы файла `file` с номера `from` в его отображениях
+    /// MAP_SHARED не ниже адреса `at`: файл стал короче. Ответ — с какого
+    /// адреса продолжать: отображений и таблиц под ними программа заводит
+    /// сколько хочет, и за раз проходится не больше [`PIECE`] таблиц. Без
+    /// кучи: отказать усечению нельзя.
+    pub fn revoke(&mut self, file: &MemFile, from: u64, at: u64) -> Option<u64> {
         let mut evicted = None;
+        let mut left = PIECE;
+        let mut next = None;
         let from = from * PAGE_SIZE;
-        for a in self.vmas.within(0, USER_END) {
+        for a in self.vmas.within(at, USER_END) {
             let Some((Backing::Shared(m), off)) = &a.file else {
                 continue;
             };
-            let start = a.start + from.saturating_sub(*off);
-            if !core::ptr::eq(Arc::as_ptr(&m.0), file) || start >= a.end {
+            let start = (a.start + from.saturating_sub(*off)).max(at);
+            let end = a.end;
+            if !core::ptr::eq(Arc::as_ptr(&m.0), file) || start >= end {
                 continue;
+            }
+            if left == 0 {
+                next = Some(start);
+                break;
             }
             // Потоки процесса на других ядрах помнят записи в TLB.
             if evicted.is_none() {
                 evicted = Some(crate::smp::evict(self.root()));
             }
-            self.walk(start, a.end, |_, _| 0);
+            let reached = self.tables().reach(&Physical, start, end, left);
+            self.walk(start, reached, |_, _| 0);
+            if reached < end {
+                next = Some(reached);
+                break;
+            }
+            // Таблиц под участком не больше, чем в нём по 2 МиБ.
+            left = left.saturating_sub((end - start).div_ceil(TABLE_SPAN) as usize);
         }
         drop(evicted);
+        next
     }
 
     /// Доступны ли программе на запись `len` байт с `va`: страницы
@@ -804,6 +831,59 @@ impl AddressSpace {
         drop(evicted);
         drop(held);
         moved.map(|()| new.start())
+    }
+
+    /// Начало переноса порциями ([`Self::move_piece`]): место длиной `len`
+    /// под отображение `old` занято, страницы ещё на прежнем.
+    pub fn begin_move(&mut self, old: Pages, len: u64) -> Result<Move, VmError> {
+        let what = self.mapping(old).ok_or(VmError::Fault)?;
+        let new = self.find_free(len).ok_or(VmError::NoSpace)?;
+        self.vmas
+            .insert(new, what.0, what.1.clone(), &mut heap_allows)
+            .map_err(area_err)?;
+        Ok(Move { old, new, what })
+    }
+
+    /// Переносит свои страницы порции `p` прежнего места на новое, а с `back`
+    /// — обратно. Кадр всё время записан в одном месте: между порциями другие
+    /// потоки программы работают и могут снять любое из двух отображений.
+    /// Сняли или заменили — `Fault`, и страницы остаются где были.
+    pub fn move_piece(&mut self, m: &Move, p: Pages, back: bool) -> Result<(), VmError> {
+        let shift = p.start() - m.old.start();
+        let there = Pages::new(m.new.start() + shift, p.len()).ok_or(VmError::Fault)?;
+        if !self.is_part(p, m, shift) || !self.is_part(there, m, shift) {
+            return Err(VmError::Fault);
+        }
+        let (from, to) = if back { (there, p) } else { (p, there) };
+        let evicted = crate::smp::evict(self.root());
+        self.harvest_held(from.start(), from.end(), Some(&evicted));
+        // Туда могли обратиться раньше времени: там только пустые страницы.
+        self.drop_pages(to, &evicted);
+        let moved = self.copy_entries(from, to.start());
+        let stale = if moved.is_ok() { from } else { to };
+        let mut shared = 0;
+        self.walk(stale.start(), stale.end(), |_, entry| {
+            shared += u64::from(flags_of(entry).contains(IMAGE_PAGE));
+            0
+        });
+        self.image_dropped(shared);
+        // Опустевшие таблицы прежнего места остаются до его снятия: возврат
+        // обходится без новых и отказать не может.
+        drop(evicted);
+        moved
+    }
+
+    /// `p` — всё ещё часть переносимого отображения со сдвигом `shift`.
+    fn is_part(&self, p: Pages, m: &Move, shift: u64) -> bool {
+        let Some((prot, file)) = self.mapping(p) else {
+            return false;
+        };
+        prot == m.what.0
+            && match (&file, &m.what.1) {
+                (None, None) => true,
+                (Some((a, at)), Some((b, from))) => a.same(b) && *at == from + shift,
+                _ => false,
+            }
     }
 
     /// Повторяет записи таблицы для своих страниц `old` с адреса `to`.

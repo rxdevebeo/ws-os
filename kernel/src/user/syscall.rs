@@ -359,10 +359,10 @@ pub async fn dispatch(t: &mut Thread) {
             let at = (a3 as i64 != -1).then_some(a3);
             files::readv_writev(t, a0, a1, a2, nr == SYS_PWRITEV2, at)
         }
-        SYS_OPEN => files::openat(t, AT_FDCWD, a0, a1, a2),
-        SYS_OPENAT => files::openat(t, int(a0), a1, a2, a3),
+        SYS_OPEN => files::openat(t, AT_FDCWD, a0, a1, a2).await,
+        SYS_OPENAT => files::openat(t, int(a0), a1, a2, a3).await,
         // creat = open(O_CREAT | O_WRONLY | O_TRUNC)
-        SYS_CREAT => files::openat(t, AT_FDCWD, a0, 0o1101, a1),
+        SYS_CREAT => files::openat(t, AT_FDCWD, a0, 0o1101, a1).await,
         SYS_PWRITE64 => write(t, a0, a1, a2, Some(a3)).await,
         SYS_SENDFILE if let Some(f) = stored::draft(t, a0) => {
             stored::copy(t, a1, a2, &f, 0, a3).await
@@ -445,7 +445,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_LINK => files::linkat(t, AT_FDCWD, a0, AT_FDCWD, a1),
         SYS_LINKAT => files::linkat(t, int(a0), a1, int(a2), a3),
         SYS_TRUNCATE => files::truncate(t, a0, a1).await,
-        SYS_FTRUNCATE => files::ftruncate(t, a0, a1),
+        SYS_FTRUNCATE => files::ftruncate(t, a0, a1).await,
         SYS_CHMOD => files::fchmodat(t, AT_FDCWD, a0, a1, 0),
         SYS_FCHMODAT => files::fchmodat(t, int(a0), a1, a2, 0),
         SYS_FCHMODAT2 => files::fchmodat(t, int(a0), a1, a2, a3 & 0xffff_ffff),
@@ -2536,14 +2536,68 @@ async fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64
         .filter(|g| g.end() <= super::vm::MMAP_TOP && space.is_free(*g));
     let result = match grow {
         Some(grow) => space.add_vma_file(grow, prot, file).map(|()| old),
-        None if flags & MREMAP_MAYMOVE != 0 => space.move_to_free(cur, new_len),
-        None => return -ENOMEM,
+        None if flags & MREMAP_MAYMOVE == 0 => return -ENOMEM,
+        None if space.piece(cur).1.is_none() => space.move_to_free(cur, new_len),
+        None => {
+            let begun = space.begin_move(cur, new_len);
+            drop(space);
+            match begun {
+                Ok(m) => move_in_pieces(t, &m).await,
+                Err(e) => Err(e),
+            }
+        }
     };
     match result {
         Ok(start) => start as i64,
         Err(e) => vm_err(e),
     }
 }
+
+/// Переносит страницы порциями и снимает прежнее отображение; ответ — новое
+/// начало. При нехватке памяти всё возвращается на прежнее место.
+async fn move_in_pieces(t: &Thread, m: &super::vm::Move) -> Result<u64, VmError> {
+    let (new, whole) = (m.new.start(), m.old);
+    let mut rest = whole;
+    let failed = loop {
+        {
+            let mut space = t.proc.space.lock();
+            let (now, left) = space.piece(rest);
+            match (space.move_piece(m, now, false), left) {
+                (Err(e), _) => break Some((e, now.start())),
+                (Ok(()), Some(left)) => rest = left,
+                (Ok(()), None) => break None,
+            }
+        }
+        super::yield_now().await;
+    };
+    let Some((e, reached)) = failed else {
+        // Отказ возможен только на разрезе большей области: прежнее место
+        // тогда остаётся отображённым и пустым.
+        let _ = unmap(t, whole).await;
+        return Ok(new);
+    };
+    // Другой поток снял или заменил одно из отображений: возвращать некуда.
+    if !matches!(e, VmError::NoMemory) {
+        return Err(e);
+    }
+    let mut done = Pages::between(whole.start(), reached);
+    while let Some(p) = done {
+        {
+            let mut space = t.proc.space.lock();
+            // Таблицы — того места, откуда страницы возвращаются.
+            let end = (p.start() + MOVE_BACK).min(p.end());
+            let Some(now) = p.sub(p.start(), end) else { break };
+            space.move_piece(m, now, true)?;
+            done = Pages::between(end, p.end());
+        }
+        super::yield_now().await;
+    }
+    unmap(t, m.new).await?;
+    Err(e)
+}
+
+/// Сколько памяти возвращается на прежнее место за раз.
+const MOVE_BACK: u64 = 32 << 20;
 
 const MEMBARRIER_CMD_QUERY: u64 = 0;
 const MEMBARRIER_CMD_GLOBAL: u64 = 1;
