@@ -305,7 +305,7 @@ not need it.
 | A key for CI for 90 days | `ssh HOST "key add role=deploy expires=90d ssh-ed25519 AAAA… ci"` |
 | Remove a key | `ssh HOST key del SHA256:…` |
 | Allow SSH from your own network only | `ssh HOST allow ssh add 203.0.113.0/24` |
-| Keep this rule | `ssh HOST rules confirm` |
+| Keep this rule (from a new connection, within 10 minutes) | `ssh HOST rules confirm` |
 | Ban an address for an hour | `ssh HOST ban 198.51.100.7 3600 hard` |
 | Lift the ban | `ssh HOST unban 198.51.100.7` |
 | Export the changes made from the console (of edited config files, only the hash) | `ssh HOST state export > web.state` |

@@ -1002,7 +1002,7 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         Id::Rules if call.json => text = crate::rules::json(),
         Id::Rules => text = crate::rules::text(),
         Id::RulesConfirm | Id::RulesReset | Id::Allow | Id::Outbound | Id::Noexec => {
-            text = crate::rules::command(command, out.peer).await?;
+            text = crate::rules::command(command, out.peer, out.session).await?;
         }
         Id::Profile => {
             let n = match first {

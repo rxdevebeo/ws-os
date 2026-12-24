@@ -281,6 +281,11 @@ struct State {
 
 static SESSIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Номер последнего открытого сеанса.
+pub fn sessions() -> u64 {
+    SESSIONS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 impl State {
     fn start(&self, pty: bool, command: Option<&str>) {
         self.pty.set(pty);

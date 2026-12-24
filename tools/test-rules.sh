@@ -50,6 +50,11 @@ console() {
     timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
 }
+# Один сеанс на несколько команд (их текст — на входе).
+shell() {
+    timeout 120 ssh -tt -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -i "$keys/client" wsos@127.0.0.1 2>/dev/null | tr -d '\r'
+}
 wait_log() {
     for ((i = 0; i < $2; i++)); do
         grep -aq "$1" "$log" && return 0
@@ -102,6 +107,10 @@ grep -q "run rules confirm within 600 s" <<<"$out" || fail "нет требов�
 grep -q "saved on the data volume" <<<"$out" && fail "неподтверждённое изменение SSH сохранено: $out"
 out=$(console rules) || fail "rules: $out"
 grep -q "SSH access change not confirmed" <<<"$out" || fail "rules без ожидания подтверждения: $out"
+# Сеанс, открытый до изменения, ничего не доказывает: он уже внутри.
+out=$(printf 'allow ssh add 192.0.2.0/24\r\nrules confirm\r\nexit\r\n' | shell) || true
+grep -q "this session was open before the change" <<<"$out" || fail "изменение подтвердил тот же сеанс: $out"
+out=$(console allow ssh del 192.0.2.0/24) || fail "allow ssh del 192: $out"
 out=$(console rules confirm) || fail "rules confirm: $out"
 grep -q "saved on the data volume" <<<"$out" || fail "rules confirm не сохранил: $out"
 out=$(console rules confirm) && fail "второе подтверждение принято: $out"

@@ -45,6 +45,9 @@ struct Pending {
     /// Номер (откат по сроку — только своего).
     id: u64,
     until_us: u64,
+    /// Последний сеанс SSH, открытый до изменения: подтвердить может только
+    /// следующий — он вошёл уже через новое правило.
+    session: u64,
 }
 
 static PENDING_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -419,13 +422,19 @@ pub fn json() -> String {
 
 /// Команда консоли `rules confirm`: изменение доступа к SSH остаётся и
 /// пишется на том.
-async fn confirm() -> Result<String, String> {
+async fn confirm(session: u64) -> Result<String, String> {
     {
         let mut st = STATE.lock();
         let st = st.as_mut().ok_or("no manifest: no rules")?;
-        if st.pending.take().is_none() {
+        let Some(p) = &st.pending else {
             return Err(String::from("no SSH access change awaits confirmation"));
+        };
+        if session <= p.session {
+            return Err(String::from(
+                "refused: this session was open before the change and proves nothing: run rules confirm from a new connection",
+            ));
         }
+        st.pending = None;
     }
     crate::audit::record("rules", "SSH access change confirmed");
     log!("rules", "SSH access change confirmed");
@@ -502,10 +511,11 @@ async fn revert_later(id: u64) {
 }
 
 /// Команда консоли `allow …`, `outbound …`, `noexec …` или `rules reset`; `peer` —
-/// адрес сеанса SSH. Возвращает текст ответа или ошибку.
-pub async fn command(line: &str, peer: Option<IpAddr>) -> Result<String, String> {
+/// адрес сеанса SSH, `session` — его номер. Возвращает текст ответа или
+/// ошибку.
+pub async fn command(line: &str, peer: Option<IpAddr>, session: u64) -> Result<String, String> {
     if line.trim() == "rules confirm" {
-        return confirm().await;
+        return confirm(session).await;
     }
     let (lists, changes, summary) = {
         let st = STATE.lock();
@@ -597,18 +607,22 @@ fn install(
             same_manifest(st, m)?;
         }
         let mut started = None;
-        match &st.pending {
-            None if lists.ssh != st.lists.ssh => {
+        let changed = lists.ssh != st.lists.ssh;
+        match &mut st.pending {
+            None if changed => {
                 let id = PENDING_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
                 st.pending = Some(Pending {
                     lists: st.lists.clone(),
                     changes: st.changes.clone(),
                     id,
                     until_us: crate::time::uptime_us() + CONFIRM_MS * 1000,
+                    session: crate::ssh::sessions(),
                 });
                 started = Some(id);
             }
             Some(p) if p.lists.ssh == lists.ssh => st.pending = None,
+            // Проверено было прежнее правило, а не это.
+            Some(p) if changed => p.session = crate::ssh::sessions(),
             _ => {}
         }
         st.lists = lists.clone();
