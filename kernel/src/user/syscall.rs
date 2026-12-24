@@ -125,6 +125,7 @@ const SYS_LINKAT: u64 = 265;
 const SYS_SYMLINKAT: u64 = 266;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_UTIMENSAT: u64 = 280;
+const SYS_FADVISE64: u64 = 221;
 const SYS_FALLOCATE: u64 = 285;
 const SYS_SYNCFS: u64 = 306;
 const SYS_FCHMODAT2: u64 = 452;
@@ -461,6 +462,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_UTIMES => files::utimens(t, AT_FDCWD, a0, a1, 0, files::TimeFormat::Timeval),
         SYS_UTIME => files::utimens(t, AT_FDCWD, a0, a1, 0, files::TimeFormat::Seconds),
         SYS_FALLOCATE => files::fallocate(t, a0, a1, a2, a3),
+        SYS_FADVISE64 => files::fadvise(t, a0, a2, a3),
         SYS_EVENTFD => files::install_object(
             t,
             files::FileKind::EventFd(poll::EventFd::new(a0, false)),

@@ -564,7 +564,7 @@ static void file_sequence(void) {
     for (step = 0; step < STEPS; step++) {
         int k = below(3), i = below(6), j = below(6);
         long at = below(3) ? below(9000) : 0, n = 1 + below(below(2) ? 100 : 6000);
-        switch (below(16)) {
+        switch (below(17)) {
         case 0: case 1: case 2: {
             static const int flags[] = {O_RDWR | O_CREAT, O_RDWR, O_RDONLY, O_WRONLY | O_CREAT | O_APPEND, O_RDWR | O_CREAT | O_EXCL,
                                         O_RDWR | O_CREAT | O_TRUNC, O_RDONLY | O_DIRECTORY, O_WRONLY | O_TRUNC};
@@ -613,6 +613,12 @@ static void file_sequence(void) {
             const char *text = err(r);
             line("stat %s/f%d = %s %s size %ld", names[i], k, text, S_ISDIR(s.st_mode) ? "dir" : S_ISREG(s.st_mode) ? "file" : "none",
                  S_ISREG(s.st_mode) ? (long)s.st_size : 0);
+            break;
+        }
+        case 15: {
+            int advice = below(8);
+            long size = below(4) ? n : -1;
+            line("fadvise f%d %ld %d = %s", k, size, advice, err(syscall(SYS_fadvise64, f[k], at, size, advice)));
             break;
         }
         case 14: line("link %s %s = %s", names[i], names[j], err(link(path(names[i]), path(names[j])))); break;
