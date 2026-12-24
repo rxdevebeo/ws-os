@@ -160,6 +160,13 @@ if [[ $test_case == flood ]]; then
     console log 100000 >"$work/flood"
     grep -q 'abcdefg.*\.\.\. (1904 more bytes)$' "$work/flood" || fail "обрезанная строка не помечена"
     grep -q 'lines suppressed: more than 50 a second' "$work/flood" || fail "о потере строк не сказано"
+    # Сообщение о подавленных — не чаще раза в секунду: под потоком оно само
+    # становилось потоком (две строки из трёх) и вытесняло остальное.
+    notices=$(grep 'lines suppressed: more than 50 a second' "$work/flood" | cut -c1-19 | uniq -c | sort -rn | awk 'NR == 1 { print $1 }')
+    ((notices <= 2)) || fail "сообщений о подавленных строках за секунду: $notices"
+    # Этого может и не быть: отставший порт пропускает строки ещё до предела.
+    held=$({ grep -a 'program lines are not on this port' "$log" || true; } | tr -d '[]' | awk '{ print int($1 / 1000) }' | uniq -c | sort -rn | awk 'NR == 1 { print $1 }')
+    ((${held:-0} <= 2)) || fail "сообщений о строках не для COM1 за секунду: $held"
     grep -q 'did not reach the volume' "$work/flood" && fail "часть лога не дошла до тома"
     grep -q ' user: app\[[0-9]*\]: started' "$work/flood" || fail "поток вытеснил строки ядра"
     com1=$(grep -ac 'flood [0-9]* GET' "$log")

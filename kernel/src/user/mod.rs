@@ -1200,7 +1200,7 @@ pub struct ProcState {
     /// Свой запас строк вывода (FAILURES П11); подавленные с последней
     /// выведенной.
     pub out_lines: Lines,
-    pub out_suppressed: u64,
+    pub out_suppressed: wsos_logrec::Notice,
 }
 
 /// Строк вывода программы в лог: в секунду и запас (FAILURES П11) — одна
@@ -1295,7 +1295,7 @@ impl Process {
         let taken = st.out_lines.take(lines, OUT_LINES_PER_S, OUT_LINES_BURST)
             || spare && SPARE_LINES.lock().take(lines, OUT_SPARE, OUT_SPARE);
         if !taken {
-            st.out_suppressed += 1;
+            st.out_suppressed.add();
             metrics::USER_LOG_SUPPRESSED.inc();
         }
         taken
@@ -1324,15 +1324,13 @@ impl Process {
         if !Self::take_lines(st, line_price(line.len()), true) {
             return;
         }
-        if st.out_suppressed > 0 {
+        if let Some(suppressed) = st.out_suppressed.due(crate::time::uptime_us()) {
             log!(
                 "user",
-                "{}[{}]: ({} lines suppressed: more than {OUT_LINES_PER_S} a second and the {OUT_SPARE} that all programs share; a line counts once per {OUT_LINE_UNIT} bytes)",
+                "{}[{}]: ({suppressed} lines suppressed: more than {OUT_LINES_PER_S} a second and the {OUT_SPARE} that all programs share; a line counts once per {OUT_LINE_UNIT} bytes)",
                 self.name,
-                self.pid,
-                st.out_suppressed
+                self.pid
             );
-            st.out_suppressed = 0;
         }
         use wsos_logrec::{Level, PID, PROGRAM, STREAM};
         serial::record(
@@ -1704,7 +1702,7 @@ fn spawn_process(
                     left: OUT_LINES_BURST * LINE,
                     at_us: crate::time::uptime_us(),
                 },
-                out_suppressed: 0,
+                out_suppressed: wsos_logrec::Notice::new(),
             },
         ),
     });

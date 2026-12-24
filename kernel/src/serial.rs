@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_logrec::follow::{Follower, Next};
 use wsos_logrec::ring::Ring;
 use wsos_logrec::uart::{Pace, TX_FIFO};
-use wsos_logrec::{Fields, Format, Level, MAX_RECORD, Meta, Record, encode, set_unix};
+use wsos_logrec::{Fields, Format, Level, MAX_RECORD, Meta, Notice, Record, encode, set_unix};
 
 const COM1: u16 = 0x3F8;
 /// Сколько раз ждать освобождения передатчика, прежде чем отбросить байты.
@@ -199,8 +199,8 @@ struct Output {
     /// Запас в миллионных строки и время пополнения.
     left: u64,
     at_us: u64,
-    /// Не выведено с последнего сообщения об этом.
-    held: u64,
+    /// Не выведено.
+    held: Notice,
 }
 
 impl Output {
@@ -214,7 +214,7 @@ impl Output {
         self.left = self.left.saturating_add(refill).min(COM1_OUT_BURST * 1_000_000);
         let price = 1_000_000 * crate::user::line_price(record.message.len());
         let Some(left) = self.left.checked_sub(price) else {
-            self.held += 1;
+            self.held.add();
             return false;
         };
         self.left = left;
@@ -231,7 +231,7 @@ static LOG: IrqMutex<Log> = IrqMutex::new(
         out: Output {
             left: COM1_OUT_BURST * 1_000_000,
             at_us: 0,
-            held: 0,
+            held: Notice::new(),
         },
         line: Line {
             text: [0; LINE_SIZE],
@@ -294,8 +294,7 @@ impl Log {
                 continue;
             }
             self.line.clear();
-            let held = core::mem::take(&mut self.out.held);
-            if held > 0 {
+            if let Some(held) = self.out.held.due(record.uptime_us) {
                 let at = record.uptime_us / 1000;
                 let _ = writeln!(
                     self.line,

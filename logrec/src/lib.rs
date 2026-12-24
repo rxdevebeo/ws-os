@@ -11,9 +11,12 @@
 #![no_std]
 
 pub mod follow;
+mod notice;
 pub mod ring;
 pub mod uart;
 pub mod segment;
+
+pub use notice::Notice;
 
 use core::fmt::{self, Write};
 
