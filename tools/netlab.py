@@ -1703,8 +1703,11 @@ def synflood(lab):
     # терялся, когда сброс попадал на полный обход пула, у одного соединения
     # из тысячи (23 декабря 2026).
     stuck = served = refused = 0
+    ports = random.sample(range(1024, 65535), 24 * 12)
     for n in range(24):
-        burst = [Burst(lab, lab.client(210 + n % 8), random.randrange(1024, 65535), 65535) for _ in range(12)]
+        # Порты не повторяются: ответы второго соединения с того же порта
+        # уходили бы мимо первого, и оно выглядело бы зависшим.
+        burst = [Burst(lab, lab.client(210 + n % 8), ports.pop(), 65535) for _ in range(12)]
         flood(300)
         for c in burst:
             lab.conns[(c.src, c.port)] = c
@@ -1719,7 +1722,7 @@ def synflood(lab):
         lost = [c for c in burst if not c.reset and not c.data]
         stuck += len(lost)
         for c in lost:
-            print(f"  завис: SYN-ACK {c.rcv_nxt is not None}, данные подтверждены {c.acked}")
+            print(f"  завис {c.src}:{c.port}: SYN-ACK {c.rcv_nxt is not None}, данные подтверждены {c.acked}")
             t0 = c.frames[0][0]
             print("    " + " ".join(f"{t - t0:.2f}{way}{flags:#x}/{size}" for t, way, flags, size in c.frames))
         for c in burst:
