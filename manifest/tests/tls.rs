@@ -125,7 +125,7 @@ fn certificate_names_cover_server_names() {
 
 #[test]
 fn certificate_set_round_trip_and_pick() {
-    use wsos_manifest::tls::set::{Entry, parse, pick, render};
+    use wsos_manifest::tls::set::{Entry, names, parse, pick, render};
     let b = bundle(&format!("{CERT}{KEY}"), NOW).unwrap();
     let entry = |server: &str, default: bool, names: &[&str]| Entry {
         server: server.into(),
@@ -141,13 +141,13 @@ fn certificate_set_round_trip_and_pick() {
     ];
     let text = render(&entries);
     assert_eq!(parse(&text).unwrap(), entries);
-    assert_eq!(pick(&entries, Some("shop.test")), Some(1));
-    assert_eq!(pick(&entries, Some("SHOP.test.")), Some(1));
-    assert_eq!(pick(&entries, Some("x.shop.test")), Some(1));
-    assert_eq!(pick(&entries, Some("x.a.shop.test")), Some(2));
-    assert_eq!(pick(&entries, Some("other.test")), Some(0));
-    assert_eq!(pick(&entries, None), Some(0));
-    assert_eq!(pick(&entries[1..], Some("other.test")), None);
+    assert_eq!(pick(&names(&entries), Some("shop.test")), Some(1));
+    assert_eq!(pick(&names(&entries), Some("SHOP.test.")), Some(1));
+    assert_eq!(pick(&names(&entries), Some("x.shop.test")), Some(1));
+    assert_eq!(pick(&names(&entries), Some("x.a.shop.test")), Some(2));
+    assert_eq!(pick(&names(&entries), Some("other.test")), Some(0));
+    assert_eq!(pick(&names(&entries), None), Some(0));
+    assert_eq!(pick(&names(&entries[1..]), Some("other.test")), None);
     for bad in ["junk\n", "server a\nname x\n", "server a\nend\n"] {
         assert!(parse(bad).is_err(), "{bad}");
     }

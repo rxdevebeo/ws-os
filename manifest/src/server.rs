@@ -44,8 +44,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// Секций `server` и `location` (всех вместе) в манифесте.
-pub const MAX_SERVERS: usize = 32;
-pub const MAX_LOCATIONS: usize = 64;
+pub const MAX_SERVERS: usize = 256;
+pub const MAX_LOCATIONS: usize = 512;
 /// Заголовков `add_header` у одного блока.
 pub const MAX_HEADERS: usize = crate::fields::most("server", "add_header");
 /// Длина пути `location`.
@@ -359,30 +359,68 @@ pub fn normalize_host(host: &str) -> Option<String> {
     ok.then(|| host.to_ascii_lowercase())
 }
 
-/// Сервер для имени: точное, самый длинный `*.суффикс`, `default_server`.
-pub fn select<'a>(servers: &'a [Server], host: Option<&str>) -> Option<&'a Server> {
-    if let Some(host) = host.and_then(normalize_host) {
-        let exact = servers.iter().find(|s| {
-            s.names
-                .iter()
-                .any(|n| matches!(n, Name::Exact(e) if *e == host))
-        });
-        if exact.is_some() {
-            return exact;
+/// Имена `server_name` для поиска: точное, самый длинный `*.суффикс`,
+/// `default_server`. Поиск двоичный: перебор всех имён на каждый запрос рос
+/// бы с числом доменов.
+#[derive(Debug, Default)]
+pub struct Names {
+    exact: Vec<(String, usize)>,
+    /// Суффиксы без `*.`.
+    wild: Vec<(String, usize)>,
+    default: Option<usize>,
+}
+
+impl Names {
+    /// `names` — имя (`example.com` или `*.example.com`, строчными) и номер
+    /// его сервера; одно имя у двух — первому.
+    pub fn new(names: impl Iterator<Item = (String, usize)>, default: Option<usize>) -> Names {
+        let (mut exact, mut wild) = (Vec::new(), Vec::new());
+        for (name, i) in names {
+            match name.strip_prefix("*.") {
+                Some(suffix) => wild.push((suffix.to_string(), i)),
+                None => exact.push((name, i)),
+            }
         }
-        let wild = servers
-            .iter()
-            .flat_map(|s| s.names.iter().map(move |n| (s, n)))
-            .filter_map(|(s, n)| match n {
-                Name::Wildcard(suffix) if n.matches(&host) => Some((suffix.len(), s)),
-                _ => None,
-            })
-            .max_by_key(|&(len, _)| len);
-        if let Some((_, s)) = wild {
-            return Some(s);
+        for list in [&mut exact, &mut wild] {
+            list.sort();
+            list.dedup_by(|b, a| a.0 == b.0);
+        }
+        Names {
+            exact,
+            wild,
+            default,
         }
     }
-    servers.iter().find(|s| s.default)
+
+    pub fn of(servers: &[Server]) -> Names {
+        let names = servers
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.names.iter().map(move |n| (n.to_string(), i)));
+        Names::new(names, servers.iter().position(|s| s.default))
+    }
+
+    /// Номер сервера для имени строчными, без порта и точки в конце.
+    pub fn find(&self, host: Option<&str>) -> Option<usize> {
+        fn get(list: &[(String, usize)], name: &str) -> Option<usize> {
+            let at = list.binary_search_by(|(n, _)| n.as_str().cmp(name)).ok()?;
+            Some(list[at].1)
+        }
+        let named = host.and_then(|host| {
+            get(&self.exact, host).or_else(|| {
+                // Суффиксы от длинного к короткому; сам суффикс не подходит.
+                host.match_indices('.')
+                    .filter(|&(at, _)| at > 0)
+                    .find_map(|(at, _)| get(&self.wild, &host[at + 1..]))
+            })
+        });
+        named.or(self.default)
+    }
+
+    /// То же для `Host` запроса.
+    pub fn select(&self, host: Option<&str>) -> Option<usize> {
+        self.find(host.and_then(normalize_host).as_deref())
+    }
 }
 
 /// Путь запроса для выбора `location`, как у nginx: без `?запроса`,

@@ -191,7 +191,10 @@ fn routes_like_nginx() {
 #[test]
 fn selects_server_by_host() {
     let m = Manifest::parse(SITES).unwrap();
-    let name = |host: Option<&str>| server::select(&m.servers, host).map(|s| s.name.as_str());
+    let name = |host: Option<&str>| {
+        let at = server::Names::of(&m.servers).select(host);
+        at.map(|i| m.servers[i].name.as_str())
+    };
     assert_eq!(name(Some("example.com")), Some("shop"));
     assert_eq!(name(Some("WWW.Example.COM.:443")), Some("shop"));
     assert_eq!(name(Some("a.example.org")), Some("old"));
@@ -207,10 +210,64 @@ fn selects_server_by_host() {
 
     let no_default = SITES.replace("default_server = true\n", "");
     let m = Manifest::parse(&no_default).unwrap();
-    assert!(server::select(&m.servers, Some("unknown.net")).is_none());
+    let name = |host| {
+        let at = server::Names::of(&m.servers).select(Some(host));
+        at.map(|i| m.servers[i].name.as_str())
+    };
+    assert_eq!(name("unknown.net"), None);
     // Маска не совпадает с самим суффиксом.
-    assert!(server::select(&m.servers, Some("blog.example.com")).is_some_and(|s| s.name == "blog"));
-    assert!(server::select(&m.servers, Some("example.org")).is_some_and(|s| s.name == "old"));
+    assert_eq!(name("blog.example.com"), Some("blog"));
+    assert_eq!(name("example.org"), Some("old"));
+}
+
+#[test]
+fn holds_256_servers() {
+    let many = |n: usize| {
+        let one = |i| {
+            format!("[server.s{i}]\nserver_name = [\"s{i}.test\"]\nssl_certificate = \"off\"\nreturn = \"204\"\n")
+        };
+        Manifest::parse(&(0..n).map(one).collect::<String>())
+    };
+    let m = many(256).unwrap();
+    let names = server::Names::of(&m.servers);
+    assert_eq!(names.select(Some("S255.test:80")), Some(255));
+    assert_eq!(many(257).unwrap_err().msg, "more than 256 servers");
+}
+
+/// Таблица имён отвечает то же, что перебор по правилам nginx.
+#[test]
+fn name_table_agrees_with_a_scan() {
+    let labels = ["a", "b", "ab", "x-1"];
+    let mut hosts = Vec::new();
+    for x in labels {
+        for y in labels {
+            hosts.push(format!("{x}.{y}"));
+            hosts.extend(labels.map(|z| format!("{x}.{y}.{z}")));
+            hosts.extend(labels.map(|z| format!("a.{z}.{x}.{y}")));
+        }
+    }
+    let mut seed = 7u32;
+    for round in 0..200 {
+        let mut names = Vec::new();
+        for (i, h) in hosts.iter().enumerate() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match seed >> 29 {
+                0 => names.push((h.clone(), i)),
+                1 => names.push((format!("*.{h}"), i)),
+                _ => {}
+            }
+        }
+        let default = (round % 2 == 0).then_some(999);
+        let table = server::Names::new(names.iter().cloned(), default);
+        for h in &hosts {
+            let fit = names
+                .iter()
+                .filter(|(n, _)| server::Name::parse(n).unwrap().matches(h));
+            let want = fit.max_by_key(|(n, _)| (!n.starts_with('*'), n.len()));
+            assert_eq!(table.find(Some(h)), want.map(|w| w.1).or(default), "{h}");
+        }
+        assert_eq!(table.find(None), default);
+    }
 }
 
 #[test]

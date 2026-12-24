@@ -73,7 +73,7 @@ fi
 export ROOTFS=$layer BASE=$base SECRETS=$work/secrets MANIFEST=$manifest WSOS_SSH_DIR=$keys \
     MEMORY=${MEMORY:-4G} SMP=${SMP:-2} CPU=max TIMEOUT=$((150 * slow)) APP_PORT=3000 \
     DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img WSOS_RESTART=1
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 app=http://127.0.0.1:$((HOST_PORT + 2))
 said() { tr -d '\r' <"$log" | grep -a "$1" | tail -"${2:-6}"; }
 console() {

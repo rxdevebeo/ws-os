@@ -269,6 +269,24 @@ fn breaker_opens_and_probes() {
 }
 
 #[test]
+fn a_restarted_upstream_closes_the_breaker() {
+    let (mut c, old) = opened_with_old_request();
+    assert!(c.recovered());
+    // Сразу все, а не один пробный.
+    let (Admit::Go(a), Admit::Go(b)) = (c.admit(1, 10), c.admit(2, 10)) else {
+        panic!("refused after the restart")
+    };
+    // Ошибка запроса к прежнему экземпляру ни о чём не говорит.
+    c.finish(old, 20, Outcome::Failed);
+    assert_eq!(c.breaker(), BreakerState::Closed { failures: 0 });
+    c.finish(a, 20, Outcome::Failed);
+    assert_eq!(c.breaker(), BreakerState::Closed { failures: 1 });
+    c.finish(b, 20, Outcome::Ok { rtt_us: 10 });
+    // Закрытый не трогает: ошибки другого экземпляра продолжают счёт.
+    assert!(!c.recovered());
+}
+
+#[test]
 fn breaker_ignores_errors_from_one_address() {
     // С9: один адрес своими ошибками не закрывает апстрим для остальных.
     let mut c: Controller<u8> = Controller::new(cfg(4));

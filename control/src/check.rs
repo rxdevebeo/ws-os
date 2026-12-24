@@ -84,7 +84,7 @@ pub fn run(data: &[u8]) {
             .map(|m| m.0)
             .collect();
         let mut finished: Option<Ticket> = None;
-        match op % 6 {
+        match op % 7 {
             // Новый запрос.
             0 | 1 => {
                 let addr = arg % 4;
@@ -287,6 +287,18 @@ pub fn run(data: &[u8]) {
                 ctl.received(model[i].0, now);
                 if model[i].2 == Where::Running {
                     model[i].3 = false;
+                }
+            }
+            // Апстрим поднялся заново.
+            5 => {
+                let open = !matches!(ctl.breaker(), BreakerState::Closed { .. });
+                assert_eq!(ctl.recovered(), open);
+                assert!(matches!(ctl.breaker(), BreakerState::Closed { .. }));
+                if open {
+                    let running = model.iter().filter(|m| m.2 == Where::Running).map(|m| m.0);
+                    stale = running.collect();
+                    consecutive_failures = 0;
+                    fail_addrs.clear();
                 }
             }
             // Опрос билета.

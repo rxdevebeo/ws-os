@@ -11,6 +11,7 @@ use crate::assets::{self, File, Lookup};
 use crate::client::State;
 use crate::clock;
 use crate::counts::count;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -32,6 +33,8 @@ const REQ_TABLE: usize = 1024;
 /// Мест во всех таблицах, по 64 байта: 4 МиБ (память процесса —
 /// `http_memory_mib` ядра).
 const REQ_TABLES: usize = 65536;
+/// Наименьшая таблица: у манифеста с сотнями блоков места делятся поровну.
+const REQ_LEAST: usize = 64;
 
 /// Заголовки `security_headers = true`. `Strict-Transport-Security`
 /// — только по HTTPS (RFC 6797, 7.2) и без `includeSubDomains`: про
@@ -44,7 +47,7 @@ pub type Decision = wsos_gateway::Decision<ConnGuard, File>;
 
 /// Номер блока для таблиц лимитов: сервер и `location` (0 — сам сервер).
 fn block(server: usize, location: Option<usize>) -> u32 {
-    (server as u32) << 8 | location.map_or(0, |l| l as u32 + 1)
+    (server as u32) << 16 | location.map_or(0, |l| l as u32 + 1)
 }
 
 /// Решение для запроса.
@@ -69,9 +72,11 @@ pub async fn decide(
     let host_header = request
         .header(head, b"host")
         .and_then(|h| core::str::from_utf8(h).ok());
-    let Some(srv) = server::select(&m.servers, host_header) else {
+    let names = &state.setup.names;
+    let Some(s) = names.select(host_header) else {
         return unknown();
     };
+    let srv = &m.servers[s];
     // Соединение TLS открыто для одного сервера (его сертификат проверял
     // клиент): запрос к другому по `Host` — 421, как у HTTP/2 при чужом
     // имени (RFC 9110, 15.5.20). Без SNI (клиент шёл по адресу) — по `Host`.
@@ -79,8 +84,7 @@ pub async fn decide(
     // клиент получил бы его страницы с чужим сертификатом.
     let misdirected = match scheme {
         Scheme::Tls(_) if srv.certificate == Certificate::Off => true,
-        Scheme::Tls(Some(sni)) => server::select(&m.servers, Some(sni))
-            .is_none_or(|by_sni| !core::ptr::eq(by_sni, srv)),
+        Scheme::Tls(Some(sni)) => names.select(Some(sni)) != Some(s),
         _ => false,
     };
     if misdirected {
@@ -90,11 +94,6 @@ pub async fn decide(
             false,
         );
     }
-    let s = m
-        .servers
-        .iter()
-        .position(|x| core::ptr::eq(x, srv))
-        .unwrap_or(0);
     // Имя для редиректов: `Host` клиента — только одно из имён сервера; у
     // `default_server` с именами чужое имя заменяется его первым точным, и
     // `Host: evil.com` не попадает в `Location` (аудит 2026-12-16, M9).
@@ -303,7 +302,7 @@ pub async fn decide(
         headers: header_lines(route.add_header),
         defaults: security.to_vec(),
         neighbours: {
-            let (below, beside) = server::neighbours(&m.servers, s, program);
+            let (below, beside) = state.setup.neighbours(s, program);
             wsos_gateway::neighbours::Neighbours { below, beside }
         },
         hold: conn,
@@ -444,7 +443,21 @@ fn reason(code: u16) -> &'static str {
 }
 
 /// Таблицы `limit_req` по блокам (создаются при первом запросе блока).
-static REQ: Local<Vec<(u32, RateTable)>> = Local::new(Vec::new());
+static REQ: Local<BTreeMap<u32, RateTable>> = Local::new(BTreeMap::new());
+
+/// Адресов в таблице одного блока сначала: все вместе — не больше половины
+/// [`REQ_TABLES`], вторая остаётся на рост.
+fn req_table(m: &wsos_manifest::Manifest) -> usize {
+    let limited = m
+        .servers
+        .iter()
+        .flat_map(|s| s.locations.iter().map(|l| &l.directives).chain([&s.directives]))
+        .filter(|d| d.limit_req.is_some())
+        .count();
+    // Таблица округляет размер вверх до степени двойки.
+    let each = REQ_TABLES / 2 / limited.max(1);
+    (1 << each.max(REQ_LEAST).ilog2()).min(REQ_TABLE)
+}
 
 /// Манифест сменился: номера блоков — другие блоки.
 pub fn forget_limits() {
@@ -465,20 +478,19 @@ async fn limit_req(state: &State, block: u32, client: IpAddr, limit: LimitReq) -
     };
     let take = || {
         let mut tables = REQ.get();
-        let i = match tables.iter().position(|(b, _)| *b == block) {
-            Some(i) => i,
-            None => {
-                tables.push((block, RateTable::new(REQ_TABLE, state.setup.settings.salt)));
-                tables.len() - 1
-            }
-        };
-        let all: usize = tables.iter().map(|(_, table)| table.capacity()).sum();
-        let table = &mut tables[i].1;
+        let table = tables.entry(block).or_insert_with(|| {
+            RateTable::new(req_table(&state.setup.manifest), state.setup.settings.salt)
+        });
         let (now, rate) = (clock::now_us() / 60, u64::from(limit.per_minute));
         let (mut slot, mut taken) = table.take(key, now, rate, capacity);
-        if slot == Slot::Overflow && all + table.capacity() <= REQ_TABLES {
-            table.grow();
-            (slot, taken) = table.take(key, now, rate, capacity);
+        if slot == Slot::Overflow {
+            let all: usize = tables.values().map(RateTable::capacity).sum();
+            if let Some(table) = tables.get_mut(&block)
+                && all + table.capacity() <= REQ_TABLES
+            {
+                table.grow();
+                (slot, taken) = table.take(key, now, rate, capacity);
+            }
         }
         if slot == Slot::Overflow {
             count(Metric::LimitOverflow);

@@ -140,7 +140,7 @@ both() {
 is() { [[ $(code "$2") == "$1" ]]; }
 
 start_server readiness
-trap 'rm -rf "$keys"; kill ${qemu:-} $nbd 2>/dev/null; wait ${qemu:-} 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill ${qemu:-} $nbd 2>/dev/null || true; wait ${qemu:-} 2>/dev/null || true' EXIT
 until_ok 300 both || fail "нет двух экземпляров: $(pids)"
 first=$(pids)
 restarts=$(value user_restarts)

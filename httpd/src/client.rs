@@ -7,6 +7,7 @@ use crate::domains::{self, ConnGuard, Decision};
 use crate::io::Conn;
 use crate::upstream::{self, Channel};
 use crate::{HEAP, clock, sys};
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -26,6 +27,7 @@ use wsos_gateway::{
 use wsos_http1::{Body, Method, Request, TraceContext, Upstream};
 use wsos_httpd::local::Local;
 use wsos_manifest::Manifest;
+use wsos_manifest::server::{Names, neighbours};
 
 const EINPROGRESS: i64 = 115;
 
@@ -35,7 +37,22 @@ const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 pub struct Setup {
     pub settings: Settings,
     pub manifest: Manifest,
+    /// Имена серверов манифеста.
+    pub names: Names,
+    /// Соседи сервера по домену ([`neighbours`]), уже посчитанные: у сотен
+    /// доменов перебор на каждый запрос заметен.
+    beside: RefCell<BTreeMap<(usize, usize), (bool, bool)>>,
     config: Config,
+}
+
+impl Setup {
+    /// [`neighbours`] для сервера `s` и программы `program`.
+    pub fn neighbours(&self, s: usize, program: usize) -> (bool, bool) {
+        let mut known = self.beside.borrow_mut();
+        *known
+            .entry((s, program))
+            .or_insert_with(|| neighbours(&self.manifest.servers, s, program))
+    }
 }
 
 static SETUP: Local<Option<Rc<Setup>>> = Local::new(None);
@@ -86,6 +103,8 @@ pub fn load_settings() {
     domains::forget_limits();
     *SETUP.get() = Some(Rc::new(Setup {
         settings: s,
+        names: Names::of(&manifest.servers),
+        beside: RefCell::default(),
         manifest,
         config,
     }));

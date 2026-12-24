@@ -2043,7 +2043,7 @@ impl Manifest {
                 }
                 "server" => {
                     if m.servers.len() >= server::MAX_SERVERS {
-                        return Err(err(section.line, "more than 32 servers"));
+                        return Err(err(section.line, "more than 256 servers"));
                     }
                     let (s, cert, proxy) = server::server(&section.name, &mut keys, section.line)?;
                     if let Some((name, line)) = proxy {
@@ -2054,7 +2054,7 @@ impl Manifest {
                 }
                 "location" => {
                     if pend.locations.len() >= server::MAX_LOCATIONS {
-                        return Err(err(section.line, "more than 64 locations"));
+                        return Err(err(section.line, "more than 512 locations"));
                     }
                     pend.locations
                         .push(server::location(&section.name, &mut keys, section.line)?);

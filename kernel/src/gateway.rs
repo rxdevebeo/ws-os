@@ -865,6 +865,34 @@ fn suspect_fail(port: u16) {
     }
 }
 
+/// Экземпляр на порту `port` поднялся заново или снова готов: прежние ошибки к
+/// нему не относятся. Без этого исправная программа отвечала бы отказом до
+/// конца паузы автомата, до 30 с.
+pub fn recovered(port: u16, generation: u32) {
+    // Выпуск ещё не в работе — отвечает прежний: о нём это не говорит.
+    if pipe::pick_generation(port, crate::apps::live()) != Some(generation) {
+        return;
+    }
+    suspect_ok(port);
+    let known: Vec<u16> = CONTROL.lock().iter().map(|(p, _)| *p).collect();
+    if let Some(program) = known.into_iter().find(|&p| crate::apps::instance_ports(p).contains(&port)) {
+        close_breaker(program);
+    }
+}
+
+/// Программы в работе — из другого выпуска.
+pub fn replaced() {
+    SUSPECT.lock().clear();
+    let known: Vec<u16> = CONTROL.lock().iter().map(|(p, _)| *p).collect();
+    known.into_iter().for_each(close_breaker);
+}
+
+fn close_breaker(port: u16) {
+    if control(port, Controller::recovered) {
+        log!("gateway", "port {port}: the program is up again, requests are let in");
+    }
+}
+
 /// Порты экземпляров, чей цикл событий занят дольше `LOOP_STALL_MS`
 /// (аудит F8; следит `apps::watch_loops`).
 static STALLED: IrqMutex<Vec<u16>> = IrqMutex::new("gateway stalled", Vec::new());

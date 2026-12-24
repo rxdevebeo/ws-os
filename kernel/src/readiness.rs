@@ -353,6 +353,9 @@ pub async fn watch(
                 update(port, generation, kind, |c| {
                     (c.passed, c.ready) = (true, true);
                 });
+                if settled(port, generation) {
+                    crate::gateway::recovered(port, generation);
+                }
                 pause = interval;
             }
         } else {

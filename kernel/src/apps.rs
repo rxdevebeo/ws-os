@@ -130,6 +130,7 @@ fn adopt(next: Parsed) {
     crate::signals::adopt(m);
     crate::tuning::set_defaults(&m.gateway);
     crate::gateway::ring3::settings_changed();
+    crate::gateway::replaced();
     for port in m.public_ports() {
         crate::gateway::ensure(port);
         crate::gateway::set_per_ip(port);
@@ -1888,6 +1889,10 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                             let udp = ports.iter().any(|&port| user::socket::without_tcp(port));
                             if !udp || udp_only == TCP_CHECKS {
                                 watched.mark_ready(seal);
+                                // С проверками — когда пройдут они (`readiness`).
+                                if !tls && crate::readiness::settled(main, generation) {
+                                    crate::gateway::recovered(main, generation);
+                                }
                                 break;
                             }
                             udp_only += 1;

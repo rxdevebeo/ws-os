@@ -86,6 +86,8 @@ bad-answers   full   partial  P5         tools/test-bad-answers.sh
 cpu-budget    full   partial  P12        tools/test-cpu-budget.sh
 keepalive     full   partial  T1         tools/test-keepalive.sh
 proxies       full   partial  T2,T3      tools/test-proxies.sh
+breaker       full   partial  -          tools/test-breaker.sh
+many-domains  full   partial  -          tools/test-many-domains.sh
 sse           full   partial  N1         tools/test-sse.sh
 tunnel-heap   full   partial  -          tools/test-tunnel-heap.sh
 settings-saved full  data     -          tools/test-settings-saved.sh
