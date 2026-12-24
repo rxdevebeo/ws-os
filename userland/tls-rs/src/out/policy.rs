@@ -5,7 +5,7 @@
 use super::aws;
 use super::customers;
 use super::hmac::{self, Clock, Form, Part};
-use super::rules::{self, Rule};
+use super::rules::{self, BodyKind, Rule};
 use super::signer::Algorithm;
 use super::verify::{Scheme, Verify};
 use std::sync::Arc;
@@ -163,6 +163,8 @@ pub struct Channel {
     pub auth: Option<Auth>,
     /// Секрет с сертификатом клиента и его ключом.
     pub cert: Option<String>,
+    /// Получатель понимает только HTTP/2.
+    pub http2: bool,
     pub aws: Option<Aws>,
     pub hmac: Option<Hmac>,
     /// Заголовки, которые пишет подпись.
@@ -626,8 +628,8 @@ const OWN_HEADERS: [&str; 17] = [
     "webhook-signature",
 ];
 
-const COMMON: [&str; 10] = [
-    "cert", "aws", "hmac", "to", "overflow", "secret", "token", "header", "headers", "forward",
+const COMMON: [&str; 11] = [
+    "http2", "cert", "aws", "hmac", "to", "overflow", "secret", "token", "header", "headers", "forward",
 ];
 
 fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Channel, String> {
@@ -741,6 +743,10 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
         }
         Some(name) => Some(name.to_string()),
     };
+    let http2 = any.bool("http2")?;
+    if http2 && matches!(kind, Kind::Merge { .. } | Kind::Lines { .. }) {
+        return Err(at("http2 is for overflow = \"queue\" or \"refuse\""));
+    }
     let hmac = match any.str("hmac")? {
         None => None,
         Some(_) if matches!(kind, Kind::Merge { .. } | Kind::Lines { .. }) => {
@@ -867,6 +873,7 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
         name: s.name.clone(),
         auth,
         cert,
+        http2,
         aws,
         hmac,
         signature,
@@ -1420,6 +1427,9 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
             r.name
         ));
     }
+    if c.http2 && rules.iter().any(|r| r.body == BodyKind::WebSocket) {
+        return at("a WebSocket needs HTTP/1.1: leave http2 out");
+    }
     // Заголовок правила уходит один раз и таким, как в правиле.
     let set = |n: &str| {
         c.auth
@@ -1666,6 +1676,10 @@ mod tests {
         };
         assert!(Policy::parse(&example("customers = 500")).is_ok());
         assert!(Policy::parse(&example("grant = \"authorization_code\"")).is_ok());
+        let push = example("http2 = true");
+        assert!(Policy::parse(&push).unwrap().channels[0].http2);
+        let e = Policy::parse(&push.replace("body = \"json\"\nfields = [\"aps.*\"]", "body = \"websocket\"").replace("POST ", "GET ")).unwrap_err();
+        assert!(e.contains("needs HTTP/1.1"), "{e}");
         let p = Policy::parse(&example("grant = \"jwt\"")).unwrap();
         assert!(matches!(p.tokens[0].grant, Grant::Jwt { life_s: 900, .. }));
         let channel = "[app.a]\nlisten = 1\nchannels = [\"c\"]\n[channel.c]\nto = \"https://a.test\"\nhmac = \"bank\"\noverflow = \"refuse\"\nper_day = 1\n";

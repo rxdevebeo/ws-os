@@ -57,7 +57,7 @@ pub struct Core {
     /// Сервис метаданных облака: у него берётся роль машины.
     pub metadata: String,
     pub http: Http,
-    /// Клиенты каналов с `cert`: секрет и из чего собран.
+    /// Клиенты каналов с `cert` и `http2`: секрет и из чего собран.
     pub identities: Mutex<HashMap<String, (String, Arc<Http>)>>,
     pub owner: Owner,
     /// Каталог состояния на томе.
@@ -105,24 +105,35 @@ impl Core {
         }
     }
 
-    /// Клиент канала с `cert`; новый секрет действует сразу.
+    /// Клиент канала с `cert` или `http2`; новый секрет действует сразу.
     pub fn identity(&self, c: &Channel) -> Res<Option<Arc<Http>>> {
-        let Some(name) = &c.cert else {
-            return Ok(None);
+        let (name, pem) = match &c.cert {
+            Some(name) => (name.as_str(), self.raw_secret(name)?),
+            None if c.http2 => ("", String::new()),
+            None => return Ok(None),
         };
-        let pem = self.raw_secret(name)?;
+        let key = format!("{name} {}", c.http2);
         let mut all = self.identities.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((of, http)) = all.get(name)
+        if let Some((of, http)) = all.get(&key)
             && *of == pem
         {
             return Ok(Some(http.clone()));
         }
-        let http = self
-            .http
-            .with_identity(pem.as_bytes())
-            .map_err(|e| format!("secret {name}: {e}"))?;
+        let own = match &c.cert {
+            Some(_) => Some(
+                self.http
+                    .with_identity(pem.as_bytes())
+                    .map_err(|e| format!("secret {name}: {e}"))?,
+            ),
+            None => None,
+        };
+        let http = match (own, c.http2) {
+            (own, true) => own.as_ref().unwrap_or(&self.http).over_http2(),
+            (Some(own), false) => own,
+            (None, false) => return Ok(None),
+        };
         let http = Arc::new(http);
-        all.insert(name.clone(), (pem, http.clone()));
+        all.insert(key, (pem, http.clone()));
         Ok(Some(http))
     }
 
@@ -385,6 +396,8 @@ mod tests {
         let core = test_core(&dir, RULES);
         let channel = &core.policy.channels[0];
         assert!(core.identity(&core.policy.channels[1]).unwrap().is_none());
+        let http2 = test_core(&dir, &RULES.replace("[channel.s]\n", "[channel.s]\nhttp2 = true\n"));
+        assert!(http2.identity(&http2.policy.channels[1]).unwrap().is_some());
         let refused = || core.identity(channel).err().unwrap();
         assert!(refused().starts_with("secret own: "));
         std::fs::write(dir.join("secrets/own"), "not a certificate").unwrap();

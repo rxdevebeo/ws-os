@@ -3,6 +3,8 @@
 //! `/etc/resolv.conf`. На запрос — своё соединение, а у клиента
 //! [`Http::reusing`] оно остаётся следующему запросу к тому же серверу.
 
+mod http2;
+
 use ring::rand::SystemRandom;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -70,6 +72,8 @@ pub struct Http {
     roots: Arc<rustls::RootCertStore>,
     config: Arc<rustls::ClientConfig>,
     idle: Option<Arc<Idle>>,
+    /// Только HTTP/2.
+    http2: bool,
 }
 
 /// Соединение ждёт следующего запроса столько. Сервер вправе закрыть его в
@@ -367,6 +371,20 @@ impl Http {
         }
     }
 
+    /// Такой же клиент для серверов, которым нужен HTTP/2.
+    #[allow(dead_code)] // `wsos-acme` хватает HTTP/1.1.
+    pub fn over_http2(&self) -> Http {
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        Http {
+            agent: self.agent,
+            roots: self.roots.clone(),
+            config: Arc::new(config),
+            idle: self.idle.as_ref().map(|_| Arc::default()),
+            http2: true,
+        }
+    }
+
     /// Такой же клиент, который показывает серверу сертификат: `pem` — цепочка
     /// и закрытый ключ.
     #[allow(dead_code)] // `wsos-acme` сертификат не показывает.
@@ -410,6 +428,7 @@ impl Http {
             roots,
             config: Arc::new(config),
             idle: None,
+            http2: false,
         })
     }
 
@@ -607,7 +626,7 @@ impl Http {
             until: Instant::now() + limits.deadline,
             silence: limits.silence,
         };
-        Ok(if tls {
+        let stream: Box<dyn Stream> = if tls {
             let name =
                 ServerName::try_from(host.to_string()).map_err(|_| format!("{host}: bad name"))?;
             let mut conn = rustls::ClientConnection::new(self.config.clone(), name)
@@ -617,9 +636,18 @@ impl Http {
                 conn.complete_io(&mut tcp)
                     .map_err(|e| format!("{host}: {e}"))?;
             }
+            if self.http2 && conn.alpn_protocol() != Some(b"h2") {
+                return Err(format!("{host}: the server has no HTTP/2"));
+            }
             Box::new(rustls::StreamOwned::new(conn, tcp))
         } else {
             Box::new(tcp)
+        };
+        Ok(if self.http2 {
+            let stream = http2::Http2::new(stream).map_err(|e| format!("{host}: {e}"))?;
+            Box::new(stream)
+        } else {
+            stream
         })
     }
 }

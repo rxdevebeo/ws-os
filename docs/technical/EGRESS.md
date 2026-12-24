@@ -136,6 +136,7 @@ Common channel keys:
 | `token` | Instead of `secret`: a token the gateway gets itself, see [Tokens](#tokens-oauth-20) |
 | `aws` | Instead of `secret`: every request is signed for AWS, see [Signatures](#signatures-aws) |
 | `cert` | A client certificate (mTLS): the name of a secret with the certificate chain and its private key in PEM, the key without a password. Works together with the other keys; a new secret works at once |
+| `http2` | `true`: the gateway talks to the recipient over HTTP/2, for services that accept nothing else (`queue`, `refuse`). The application still uses HTTP/1.1. Not for WebSocket |
 | `hmac` | Every request is signed with HMAC or a private key, see [Signatures](#signatures-hmac-and-private-keys) |
 | `headers` | Fixed headers: `["User-Agent: my-app/1", "X-Api-Key: {NAME}"]`, where `{NAME}` stands for a secret |
 | `forward` | Program headers passed to the recipient (`queue`, `refuse`) |
@@ -236,6 +237,37 @@ request = "GET /apps"
 | `key_id`, `issuer`, `subject`, `audience`, `scope` | `kid`, `iss`, `sub`, `aud` and `scope` of the token |
 | `life` | From `"1m"` to `"1d"`, `"10m"` by default. The time of issue is set 30 seconds back for clocks that are behind |
 | `params` | Other claims, as strings: `["bid=com.example.app"]` |
+
+Push notifications of Apple (APNs) take the same kind of token and only HTTP/2:
+
+```toml
+[app.shop]
+listen = 7001
+channels = ["push"]
+
+[token.apple]
+grant = "jwt"
+algorithm = "ES256"
+secret = "push_key"                  # the .p8 file
+key_id = "ABC123DEFG"
+issuer = "DEF123GHIJ"                # the team ID
+life = "50m"
+
+[channel.push]
+to = "https://api.push.apple.com"
+token = "apple"
+http2 = true
+headers = ["apns-topic: com.example.app"]
+forward = ["apns-push-type", "apns-priority", "apns-expiration"]
+overflow = "refuse"
+
+[allow.push]
+channel = "push"
+request = "POST /3/device/*"
+body = "json"
+fields = ["aps.*"]
+per_day = 50000
+```
 
 A token is used again until shortly before its end. Services that want the
 address of each request inside the token are not covered.

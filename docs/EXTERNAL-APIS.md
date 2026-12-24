@@ -573,7 +573,9 @@ the log with its reason.
 
 ## What does not work yet
 
-- **Long-lived connections other than WebSocket**, and HTTP/2 (gRPC).
+- **Long-lived connections other than WebSocket**, and gRPC. Services that take
+  only HTTP/2, such as Apple push, [work](technical/EGRESS.md#rules) with
+  `http2 = true`.
 - **Uploads over 64 MiB**, also in parts. Where the service accepts a link to a
   file, send the link.
 - **Links to any address on the internet.** Redirects and links work for
@@ -588,8 +590,8 @@ The rules on this page are parsed by the unit tests of `wsos-out`. The tests als
 check, against a local server, keys in the path, the query string and headers,
 `final`, `wait`, `stream`, forms with files, all three ways to get a token,
 tokens and signatures with a private key, the AWS and HMAC signatures, incoming
-signatures, redirects, fixed headers, a client certificate and messages of a
-WebSocket. Not checked: the real services (Telegram, Discord,
+signatures, redirects, fixed headers, a client certificate, HTTP/2 and messages
+of a WebSocket. Not checked: the real services (Telegram, Discord,
 Google, Microsoft, AWS and roles of its machines, language model providers) and the
 libraries named above. For the AWS SDK only the format of its requests is
 checked, not the SDK itself.
