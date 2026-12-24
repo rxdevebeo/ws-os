@@ -1430,6 +1430,8 @@ const EPOLL_CTL_MOD: u64 = 3;
 
 /// struct epoll_event упакована: events u32, data u64 (12 байт).
 fn epoll_ctl(t: &mut Thread, epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
+    // `int`: старшие биты регистра не значат ничего, а подписку ищут по числу.
+    let fd = u64::from(fd as u32);
     let Some(ep_file) = files::get(t, epfd) else {
         return -files::EBADF;
     };
