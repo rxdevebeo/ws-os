@@ -15,6 +15,7 @@ cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip backup: нет $BUN"; exit 0; }
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-backup.XXXXXX)
 keys=$(mktemp -d)
