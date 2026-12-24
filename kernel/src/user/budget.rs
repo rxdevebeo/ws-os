@@ -577,6 +577,80 @@ mod tests {
         drop(c4);
     }
 
+    /// Вход на машину остаётся, когда программы заняли всё, что им можно.
+    #[test]
+    fn ssh_does_not_depend_on_the_programs() {
+        let _guard = setup();
+        crate::memory::set_heap(10_000, 2_000, true);
+        let hog = HeapBudget::new(u64::MAX, true);
+        let _all = hog.charge(background_limit()).unwrap();
+        assert!(hog.charge(1).is_none());
+        let ssh = HeapBudget::for_service(u64::MAX);
+        // Больше, чем дали бы программе: в ход идёт часть запаса ядра.
+        assert!(HeapBudget::new(u64::MAX, false).charge(8_500).is_none());
+        let login = ssh.charge(8_500).unwrap();
+        assert_eq!(BACKGROUND_USED.load(Ordering::Relaxed), background_limit());
+        drop(login);
+        // Но не весь запас и не сверх своего предела.
+        assert!(ssh.charge(9_001).is_none());
+        assert!(HeapBudget::for_service(100).charge(101).is_none());
+    }
+
+    #[test]
+    fn background_programs_see_room_in_the_common_share() {
+        let _guard = setup();
+        crate::memory::set_heap(16_000, 0, true);
+        let (one, other) = (HeapBudget::new(u64::MAX, true), HeapBudget::new(4_000, true));
+        assert_eq!(other.conns_left(100), 35);
+        let _held = one.charge(6_000).unwrap();
+        assert_eq!(other.conns_left(100), 10);
+        assert_eq!(HeapBudget::new(4_000, false).conns_left(100), 35);
+    }
+
+    #[test]
+    fn a_refusal_is_told_once() {
+        let _guard = setup();
+        let b = HeapBudget::new(1000, false);
+        assert_eq!(b.take_refused(), None);
+        let held = b.charge(900).unwrap();
+        assert!(b.charge(200).is_none());
+        assert_eq!(b.take_refused(), Some("kernel_heap_kib"));
+        assert_eq!(b.take_refused(), None);
+        drop(held);
+    }
+
+    #[test]
+    fn a_limit_only_grows_and_not_above_the_most() {
+        let _guard = setup();
+        let b = HeapBudget::new(1000, false);
+        b.raise_limit(500);
+        assert_eq!(b.limit(), 1000);
+        b.raise_limit(2000);
+        assert!(b.charge(2000).is_some());
+        b.raise_limit(u64::MAX);
+        assert_eq!(b.limit(), PROC_HEAP_MOST);
+    }
+
+    /// Отказ своего предела посреди записи (другой поток успел раньше)
+    /// возвращает и долю фоновых: иначе она таяла бы до перезагрузки.
+    #[test]
+    fn racing_charges_do_not_leak_the_common_share() {
+        let _guard = setup();
+        let b = HeapBudget::new(100, true);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..20_000 {
+                        let held = b.charge(60);
+                        assert!(b.usage().0 <= 100);
+                        drop(held);
+                    }
+                });
+            }
+        });
+        assert_eq!((b.usage().0, BACKGROUND_USED.load(Ordering::Relaxed)), (0, 0));
+    }
+
     #[test]
     fn zero_charge_and_budget_accessor() {
         let _guard = setup();

@@ -120,6 +120,55 @@ class Observer(unittest.TestCase):
         check = subprocess.run(CLI + ["check", str(self.state / "status.json")], capture_output=True, timeout=5)
         self.assertEqual(check.returncode, 1)
 
+    def observe(self, *args):
+        cmd = CLI + [
+            "run", str(self.input), "--vm", "test", "--health-url", self.url, "--state", str(self.state),
+            "--archive", str(self.archive), "--key-file", str(self.key), "--duration", "1.5",
+            "--probe-interval", "0.1", "--segment-seconds", "0.5", *args,
+        ]
+        return subprocess.run(cmd, capture_output=True, timeout=30)
+
+    def test_archives_for_a_recipient_are_never_left_in_the_clear(self):
+        cert, private = self.root / "cert.pem", self.root / "private.pem"
+        made = subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=archive", "-days", "2",
+             "-keyout", str(private), "-out", str(cert)], capture_output=True)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.input.write_bytes(row(0, "boot")[0] + b"[      11] user: a private line\n")
+        result = self.observe("--recipient-cert", str(cert))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sealed = sorted(self.archive.iterdir())
+        self.assertTrue(sealed)
+        self.assertEqual({p.suffix for p in sealed}, {".cms"})
+        self.assertFalse(any(b"a private line" in p.read_bytes() for p in sealed))
+        logs = b""
+        for path in sealed:
+            opened = self.root / "opened.zip"
+            result = subprocess.run(
+                ["openssl", "cms", "-decrypt", "-binary", "-inform", "DER", "-in", str(path), "-inkey", str(private),
+                 "-out", str(opened)], capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run(CLI + ["verify-archive", str(opened)], capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with zipfile.ZipFile(opened) as package:
+                logs += package.read("serial.log")
+        self.assertIn(b"a private line", logs)
+
+    def test_a_failed_encryption_is_an_alert_and_leaves_no_plain_archive(self):
+        self.input.write_bytes(row(0, "boot")[0])
+        cert = self.root / "cert.pem"
+        cert.write_text("not a certificate")
+        self.observe("--recipient-cert", str(cert))
+        self.assertTrue({"collector_failed", "archive_failed"} & {e["kind"] for e in self.events("alerts")})
+        self.assertEqual(list(self.archive.glob("segment-*")), [])
+
+    def test_lines_the_guest_dropped_are_an_alert(self):
+        self.input.write_bytes(row(0, "boot")[0] + b"[      12] log: dropped 17 lines (buffer full)\n")
+        result = self.observe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [alert] = [e for e in self.events("alerts") if e["kind"] == "guest_log_dropped"]
+        self.assertEqual((alert["lines"], alert["lines_since_last_alert"]), (17, 17))
+
     def test_repacked_archive_with_modified_log_fails_verification(self):
         # Прежний наблюдатель сжимал архивы: такие тоже читаются.
         def pack(name, log, **options):

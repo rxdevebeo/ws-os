@@ -268,3 +268,41 @@ fn inflate(data: &[u8], limit: usize) -> Option<Vec<u8>> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT: &[u8] = b"counter 1\ncounter 2\ncounter 3\n";
+    /// `zlib`, `Z_FIXED`.
+    const FIXED: &[u8] = &[
+        0x4b, 0xce, 0x2f, 0xcd, 0x2b, 0x49, 0x2d, 0x52, 0x30, 0xe4, 0x4a, 0x86, 0xb2, 0x8c, 0xe0, 0x2c, 0x63, 0x2e, 0x00,
+    ];
+
+    /// Архив прежнего наблюдателя: каждый вид блока, предел и порча. Архив
+    /// приходит извне, и порча — отказ, а не паника и не память без предела.
+    #[test]
+    fn blocks_are_read_up_to_the_declared_size() {
+        let stored = |last: u8, data: &[u8]| {
+            let len = data.len() as u16;
+            [&[last][..], &len.to_le_bytes(), &(!len).to_le_bytes(), data].concat()
+        };
+        let two = [stored(0, b"counter 0\n"), stored(1, TEXT)].concat();
+        let both = [&b"counter 0\n"[..], TEXT].concat();
+        for (packed, data) in [(FIXED.to_vec(), TEXT), (stored(1, TEXT), TEXT), (two, &both)] {
+            assert_eq!(inflate(&packed, data.len()).as_deref(), Some(data));
+            assert_eq!(inflate(&packed, data.len() - 1), None);
+            for cut in 0..packed.len() {
+                assert_eq!(inflate(&packed[..cut], 1 << 20), None, "{cut}");
+            }
+            for bit in 0..packed.len() * 8 {
+                let mut bad = packed.clone();
+                bad[bit / 8] ^= 1 << (bit % 8);
+                assert!(inflate(&bad, 1 << 16).is_none_or(|d| d.len() <= 1 << 16));
+            }
+        }
+        // Неизвестный вид блока и повтор того, чего ещё не было.
+        assert_eq!(inflate(&[7], 100), None);
+        assert_eq!(inflate(&[0x03, 0x02, 0], 100), None);
+    }
+}

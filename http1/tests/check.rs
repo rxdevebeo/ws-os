@@ -423,9 +423,35 @@ fn chunked() {
         b"0\r\nContent-Length: 5\r\n\r\n",
         b"0\r\ntransfer-encoding: chunked\r\n\r\n",
         b"0\r\nHost: evil\r\n\r\n",
+        // Перевод строки без CR и CR без LF: сервер за входной точкой, который
+        // их терпит, увидел бы конец тела в другом месте.
+        b"4;x\nWiki\r\n",
+        b"4\rXWiki\r\n",
+        b"4 \r\nWiki\r\n",
+        b"4\r\nWiki\rX",
+        b"0\r\nX: a\nHost: evil\r\n\r\n",
+        b"0\r\nX: a\rHost: evil\r\n\r\n",
+        b"0\r\n\rX",
+        b"4;x=\x00\r\nWiki\r\n",
+        b"4;x=\x7f\r\nWiki\r\n",
+        b"\r\n",
     ] {
         assert!(Chunked::new().feed(bad).is_err(), "accepted: {bad:?}");
     }
+    // Разметка без конца не читается вечно.
+    let long = |start: &str, n: usize| format!("{start}{}", "a".repeat(n)).into_bytes();
+    for (start, fits) in [("1;", 4096), ("0\r\nX:", 4094)] {
+        assert_eq!(Chunked::new().feed(&long(start, fits)), Ok(None), "{start:?}");
+        assert!(Chunked::new().feed(&long(start, fits + 1)).is_err(), "{start:?}");
+    }
+    let lines = |n: usize| format!("0\r\n{}\r\n", "X: 12345\r\n".repeat(n)).into_bytes();
+    assert!(Chunked::new().feed(&lines(1024)).unwrap().is_some());
+    assert!(Chunked::new().feed(&lines(1025)).is_err());
+    // После конца — уже не тело.
+    let mut c = Chunked::new();
+    assert_eq!(c.feed(b"0\r\n\r\n"), Ok(Some(5)));
+    assert!(c.done());
+    assert_eq!(c.feed(b"GET / HTTP/1.1\r\n"), Ok(Some(0)));
     let ok = b"0\r\nX-Checksum: abc\tdef\r\nContent-Length-Extra: 1\r\n\r\n";
     assert_eq!(Chunked::new().feed(ok), Ok(Some(ok.len())));
     assert_eq!(Chunked::request().feed(ok), Ok(Some(ok.len())));

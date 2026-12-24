@@ -230,8 +230,10 @@ fn hooks() {
         free: drop,
         alloc_rx: |n, _| Some(vec![0; n]),
         free_rx: |_, _| (),
-        alloc_large: |n| Some(vec![0; n]),
-        free_large: drop,
+        alloc_large: |n, _| Some(vec![0; n]),
+        free_large: |_, _| (),
+        alloc_full: |n| Some(vec![0; n]),
+        free_full: drop,
     });
 }
 
@@ -240,6 +242,7 @@ impl World {
         hooks();
         let now = Instant::from_millis(1000);
         let mut server = Node::new(1, now);
+        let started = std::sync::Arc::new(tcp::RxAllowance::new(8192));
         let pool = (0..POOL)
             .map(|i| {
                 // Как у входной точки: малый приём растёт, отправка — по
@@ -252,6 +255,10 @@ impl World {
                 // Масштаб окна 64, как в ядре: граница окна округляется.
                 if i % 2 == 0 {
                     s.set_rx_wide(1 << 21);
+                } else {
+                    // Короткое начало, как у соединений программ: обычный буфер
+                    // достаётся одному из двух сокетов, второй шлёт с начальным.
+                    s.set_tx_start(2048, started.clone());
                 }
                 s.listen(PORT).unwrap();
                 (server.sockets.add(s), Served::default())

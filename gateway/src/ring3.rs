@@ -1140,6 +1140,28 @@ mod tests {
         assert_eq!(Purging::get(&buf[..n]), Some(purging));
     }
 
+    /// По этим числам ядро выбирает экземпляр и показывает кэш.
+    #[test]
+    fn outcome_and_cache_state_survive_the_trip() {
+        for outcome in [Outcome::Ignore, Outcome::Failed, Outcome::Ok { rtt_us: 7 }] {
+            assert_eq!(Outcome::from(Verdict::from(outcome)), outcome);
+        }
+        let state = CacheState {
+            entries: 1,
+            pages: 2,
+            in_use: 3,
+            share: 4,
+            purged: 5,
+            evicted: 6,
+        };
+        let mut buf = [0; 64];
+        let mut p = Put::new(&mut buf);
+        state.put(&mut p);
+        let n = p.len();
+        assert_eq!(CacheState::get(&mut Get(&buf[..n])), Some(state));
+        assert_eq!(CacheState::get(&mut Get(&buf[..n - 1])), None);
+    }
+
     /// Процесс мог быть захвачен: любые байты — отказ, а не паника ядра.
     #[test]
     fn any_bytes_are_survived() {

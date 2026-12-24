@@ -4,6 +4,7 @@
 Запуск — cli/tests/backups.rs; программа — в переменной WSOS.
 """
 
+import fcntl
 import io
 import json
 import os
@@ -159,6 +160,54 @@ class Backups(unittest.TestCase):
             ["new.db", "source.tar", "ssh", "store"],
         )
         self.assertNotIn("\x1b", self.run_tool("list", self.store, "--area", "").stdout)
+
+    def test_old_copies_go_and_bad_ones_do_not_pile_up(self):
+        self.archive({".apps/app/note": b"one"})
+        steps = ("--last", "2", "--days", "1", "--weeks", "1", "--months", "1")
+        for name in ("20200101T000000Z", "20200101T010000Z", "20200101T020000Z"):
+            self.assertEqual(self.pull("--last", "9").returncode, 0)
+            self.age(next(n for n in self.names() if not n.startswith("2020")), name)
+        (self.store / "20200102T000000Z.tar").write_bytes(b"unfinished")
+        (self.store / "notes.tar").write_bytes(b"not ours")
+        (self.store / ".pull-20200103T000000Z").write_bytes(b"left by a crash")
+        r = self.pull(*steps)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("removed by age: 20200101T000000Z", r.stdout)
+        left = self.names()
+        self.assertNotIn("20200101T000000Z", left)
+        self.assertFalse((self.store / "20200101T000000Z.json").exists())
+        self.assertIn("20200101T020000Z", left)
+        # Непроверенная копия и чужой файл сроком не удаляются.
+        self.assertTrue({"20200102T000000Z", "notes"} <= set(left), left)
+        self.assertEqual(list(self.store.glob(".pull-*")), [])
+
+    def test_one_run_per_directory(self):
+        self.archive({".apps/app/note": b"one"})
+        self.assertEqual(self.pull().returncode, 0)
+        names = self.names()
+        with open(self.store / ".lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            for run in (self.pull, lambda: self.run_tool("verify", self.store)):
+                r = run()
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("another run", r.stderr)
+        self.assertEqual(self.names(), names)
+
+    def test_a_name_twice_or_a_full_disk_is_not_a_good_copy(self):
+        self.archive({".apps/app/note": b"one"})
+        r = self.pull("--reserve-gib", "1000000000")
+        self.assertEqual((r.returncode, self.names()), (1, []))
+        self.assertIn("almost full", r.stderr)
+        self.assertEqual(list(self.store.glob(".pull-*")), [])
+        # Второй файл под тем же именем при возврате заменил бы проверенный.
+        with tarfile.open(self.source, "a") as tar:
+            entry = tarfile.TarInfo(".apps/app/note")
+            entry.size = 3
+            tar.addfile(entry, io.BytesIO(b"two"))
+        r = self.pull()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("in the archive twice", r.stderr)
+        self.assertEqual(self.run_tool("check", self.store).returncode, 1)
 
     def test_changed_file_is_noticed(self):
         self.archive({".apps/app/note": b"one"})

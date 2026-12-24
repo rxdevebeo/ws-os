@@ -986,6 +986,41 @@ fn a_fork_is_not_resolved_silently() {
     assert!(matches!(Store::choose(&x, &y), Err(Error::Corrupt(_))));
 }
 
+/// Не пара, чужая половина и две записи без отметки: копировать одну поверх
+/// другой нельзя, решает человек.
+#[test]
+fn strangers_are_not_a_mirror() {
+    let half = |id: Option<[u8; 16]>, files: &[&str]| {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(0).unwrap()).unwrap();
+        if let Some(id) = id {
+            s.set_mirror(id).unwrap();
+            s.commit(&mut d, false).unwrap();
+            s.set_alone(false).unwrap();
+        }
+        for name in files {
+            s.create(ROOT, name, Kind::File, 0).unwrap();
+        }
+        s.commit(&mut d, false).unwrap();
+        (d, s)
+    };
+    let (_, single) = half(None, &[]);
+    let (_, ours) = half(Some(ID), &[]);
+    let (_, foreign) = half(Some([8; 16]), &[]);
+    for (a, b) in [(&single, &ours), (&ours, &single), (&ours, &foreign)] {
+        assert!(matches!(Store::choose(a, b), Err(Error::Invalid(_))));
+    }
+    // Одна фиксация вперёд — отстала вторая; одинаковый номер у разного — спор.
+    let (mut d, mut newer) = half(Some(ID), &[]);
+    newer.create(ROOT, "x", Kind::File, 0).unwrap();
+    newer.commit(&mut d, false).unwrap();
+    assert_eq!(Store::choose(&newer, &ours), Ok((0, Some(ours.generation()))));
+    assert_eq!(Store::choose(&ours, &newer), Ok((1, Some(ours.generation()))));
+    let (_, other) = half(Some(ID), &["y"]);
+    assert_eq!(other.generation(), ours.generation());
+    assert!(matches!(Store::choose(&ours, &other), Err(Error::Corrupt(_))));
+}
+
 /// Пара снова вместе, но последнее состояние той, что была одна, испорчено:
 /// прежнее помнит отметку, а новее всё равно вторая.
 #[test]

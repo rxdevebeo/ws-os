@@ -72,6 +72,49 @@ fn bundle_checks() {
     assert!(bundle(&format!("{garbage}{KEY}"), NOW).is_err());
 }
 
+/// Ключ в прежних видах (`openssl ec`, `openssl rsa -traditional`) сверяется с
+/// сертификатом так же, как PKCS#8: чужой не должен дойти до HTTPS.
+#[test]
+fn traditional_keys_are_checked_too() {
+    use wsos_manifest::keys::base64_encode;
+    // Ключ внутри PKCS#8: последняя OCTET STRING, в которой лежит SEQUENCE.
+    let inner = |pem: &str, label: &str| {
+        let der = pem_blocks(pem).unwrap().remove(0).der;
+        let whole = |at: usize| match der[at + 1] {
+            n @ ..=0x7f => at + 2 + usize::from(n) == der.len(),
+            0x81 => at + 3 + usize::from(der[at + 2]) == der.len(),
+            0x82 => at + 4 + usize::from(u16::from_be_bytes([der[at + 2], der[at + 3]])) == der.len(),
+            _ => false,
+        };
+        let at = (1..der.len() - 4).find(|&at| der[at] == 0x30 && whole(at)).unwrap();
+        let body = base64_encode(&der[at..], true);
+        format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+    };
+    let (ec, cn) = (inner(KEY, "EC PRIVATE KEY"), inner(CN_KEY, "EC PRIVATE KEY"));
+    let rsa = inner(RSA_KEY, "RSA PRIVATE KEY");
+    for (cert, key) in [(CERT, &ec), (CN_CERT, &cn), (RSA_CERT, &rsa)] {
+        assert!(bundle(&format!("{cert}{key}"), i64::MIN).unwrap().key_checked);
+    }
+    for (cert, key) in [(CERT, &cn), (CERT, &rsa), (RSA_CERT, &ec)] {
+        let refused = bundle(&format!("{cert}{key}"), i64::MIN).unwrap_err();
+        assert!(refused.contains("does not belong"), "{refused}");
+    }
+}
+
+#[test]
+fn unusable_bundles_are_refused() {
+    let locked = KEY.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
+    let refused = bundle(&format!("{CERT}{locked}"), NOW).unwrap_err();
+    assert!(refused.contains("encrypted"), "{refused}");
+    let huge = format!("{CERT}{KEY}{}", "\n".repeat(64 * 1024));
+    assert!(bundle(&huge, NOW).unwrap_err().contains("64 KiB"));
+    // Ключ не попадает в лог вместе с пакетом.
+    let b = bundle(&format!("{CERT}{KEY}"), NOW).unwrap();
+    let shown = format!("{b:?}");
+    let secret = KEY.lines().nth(1).unwrap();
+    assert!(b.key_pem.contains(secret) && !shown.contains(secret), "{shown}");
+}
+
 #[test]
 fn der_fuzz_does_not_panic() {
     let der = pem_blocks(CERT).unwrap().remove(0).der;

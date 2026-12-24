@@ -694,3 +694,40 @@ fn soft_purge() {
     assert!(matches!(c.lookup(&hot, 31 * S), Lookup::Miss(_)));
     c.check().unwrap();
 }
+
+/// Адреса с некэшируемым ответом придумывает клиент: пометки не растут без
+/// предела, и сначала уходят истёкшие.
+#[test]
+fn pass_marks_are_bounded() {
+    let mut c = cache(16);
+    let mark = |c: &mut Cache<u32>, path: String, now| {
+        let Lookup::Miss(f) = c.lookup(&key(&path), now) else {
+            panic!("{path} is marked already")
+        };
+        c.pass(&f, now);
+        c.finish(f);
+    };
+    let marked = |c: &mut Cache<u32>, tag: &str, now| {
+        let mut n = 0;
+        for i in 0..64 {
+            match c.lookup(&key(&format!("/{tag}{i}")), now) {
+                Lookup::Pass => n += 1,
+                Lookup::Miss(f) => c.finish(f),
+                other => panic!("{other:?}"),
+            }
+        }
+        n
+    };
+    for i in 0..64 {
+        mark(&mut c, format!("/a{i}"), 0);
+    }
+    assert_eq!(marked(&mut c, "a", S), 64);
+    // Все в силе: новая вытесняет одну.
+    mark(&mut c, "/b0".into(), S);
+    assert_eq!((marked(&mut c, "a", S), marked(&mut c, "b", S)), (63, 1));
+    // Истёкшие уходят, действующая остаётся.
+    for i in 1..64 {
+        mark(&mut c, format!("/b{i}"), 10 * S + S / 2);
+    }
+    assert_eq!(marked(&mut c, "b", 10 * S + S / 2), 64);
+}

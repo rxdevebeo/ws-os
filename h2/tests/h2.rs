@@ -635,6 +635,24 @@ fn protocol_errors() {
         (frame(3, 0, 1, &[0, 0, 0, 8]), code::PROTOCOL_ERROR), // RST на неоткрытом
         (frame(9, 0x4, 1, &[0x82]), code::PROTOCOL_ERROR),     // CONTINUATION без HEADERS
         (frame(1, 0x4, 1, &[0x80]), code::COMPRESSION_ERROR),  // HPACK индекс 0
+        // Кадры соединения на потоке, кадры потока — на соединении.
+        (frame(0, 1, 0, b"x"), code::PROTOCOL_ERROR),
+        (frame(1, 0x4, 0, &[0x82]), code::PROTOCOL_ERROR),
+        (frame(2, 0, 0, &[0; 5]), code::PROTOCOL_ERROR),
+        (frame(3, 0, 0, &[0; 4]), code::PROTOCOL_ERROR),
+        (frame(4, 0, 1, &[]), code::PROTOCOL_ERROR),
+        (frame(6, 0, 1, &[0; 8]), code::PROTOCOL_ERROR),
+        (frame(7, 0, 1, &[0; 8]), code::PROTOCOL_ERROR),
+        // Длина не та, что у кадра этого вида.
+        (frame(1, 0x24, 1, &[0; 4]), code::FRAME_SIZE_ERROR), // HEADERS с приоритетом
+        (frame(3, 0, 1, &[0; 3]), code::FRAME_SIZE_ERROR),
+        (frame(4, 0, 0, &[0; 5]), code::FRAME_SIZE_ERROR),
+        (frame(4, 1, 0, &[0; 6]), code::FRAME_SIZE_ERROR), // ACK с настройками
+        (frame(7, 0, 0, &[0; 7]), code::FRAME_SIZE_ERROR),
+        (frame(8, 0, 0, &[0; 3]), code::FRAME_SIZE_ERROR),
+        (frame(4, 0, 0, &[0, 8, 0, 0, 0, 2]), code::PROTOCOL_ERROR), // ENABLE_CONNECT_PROTOCOL = 2
+        (frame(4, 0, 0, &[0, 5, 1, 0, 0, 0]), code::PROTOCOL_ERROR), // кадр > 2^24-1
+        (frame(8, 0, 1, &[0, 0, 0x40, 0]), code::PROTOCOL_ERROR),    // окно неоткрытого потока
         (
             [&[0, 0x40, 1][..], &[0, 0, 0, 0, 1], &[0; 16385]].concat(),
             code::FRAME_SIZE_ERROR,
@@ -1379,4 +1397,59 @@ fn closed_streams_return_the_connection_window() {
         }
         assert!(window > (1 << 20) - 65_536, "{by_client}: {window}");
     }
+}
+
+/// Ошибка потока его и закрывает: соседние и соединение работают дальше.
+#[test]
+fn stream_errors_leave_the_connection() {
+    let mut post = get("/p");
+    post[0].1 = "POST";
+    post.push(("content-length", "5"));
+    let open = || {
+        let mut c = started();
+        c.recv(&headers(1, &post, false)).unwrap();
+        c.recv(&headers(3, &get("/"), true)).unwrap();
+        c.recv(&frame(0, 0, 1, b"abc")).unwrap();
+        c.out().clear();
+        c
+    };
+    for (bad, want) in [
+        (frame(2, 0, 1, &[0; 4]), code::FRAME_SIZE_ERROR),
+        (frame(8, 0, 1, &[0; 4]), code::PROTOCOL_ERROR),
+        // Тело короче и длиннее обещанного, с трейлерами и без: программа не
+        // должна принять остаток за следующий запрос.
+        (headers(1, &[("x-sum", "1")], true), code::PROTOCOL_ERROR),
+        (frame(0, 1, 1, b"d"), code::PROTOCOL_ERROR),
+        (frame(0, 0, 1, b"defg"), code::PROTOCOL_ERROR),
+    ] {
+        let mut c = open();
+        c.recv(&bad).unwrap();
+        let out = frames(&mut c);
+        assert_eq!((rst(&out, 1), rst(&out, 3), goaway(&out)), (Some(want), None, None), "{bad:02x?}");
+        assert_eq!(c.closed(), [(1, true)]);
+        assert!(!c.up_pending(3).is_empty() && c.error().is_none() && c.active() == 1);
+    }
+    let mut c = open();
+    c.recv(&frame(0, 0, 1, b"de")).unwrap();
+    c.recv(&headers(1, &[("x-sum", "1")], true)).unwrap();
+    c.up_written(1, c.up_pending(1).len());
+    assert!(c.request_complete(1));
+}
+
+/// Клиент попрощался: начатое доводится, новое не открывается, и блоки
+/// заголовков после прощания разбираются не бесконечно.
+#[test]
+fn nothing_new_after_the_client_says_goodbye() {
+    let mut c = started();
+    c.recv(&headers(1, &get("/"), true)).unwrap();
+    assert_eq!(c.opened(), [1]);
+    c.recv(&frame(7, 0, 0, &[0; 8])).unwrap();
+    c.recv(&headers(3, &get("/late"), true)).unwrap();
+    assert!(c.opened().is_empty() && c.active() == 1);
+    c.response(1, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    c.flush();
+    assert!(frames(&mut c).iter().any(|f| f.0 == 1 && f.2 == 1));
+    let mut late = (5u32..).step_by(2).take(5000);
+    assert!(late.any(|id| c.recv(&headers(id, &get("/late"), true)).is_err()));
+    assert_eq!(goaway(&frames(&mut c)), Some(code::ENHANCE_YOUR_CALM));
 }

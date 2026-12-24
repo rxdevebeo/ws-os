@@ -7,10 +7,11 @@ source tools/env.sh
 out=${1:-out/coverage}
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$WSOS_TARGET_DIR/coverage"
-cargo llvm-cov --locked --workspace \
+# The CLI and reload tests stop real child processes. LLVM must keep their counters on disk.
+WSOS_CONTINUOUS_COVERAGE=1 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cllvm-args=-runtime-counter-relocation" \
+    cargo llvm-cov --locked --workspace \
     --exclude wsos-kernel --exclude wsos-userland --exclude wsos-image \
     --json --summary-only --output-path "$out/host.json"
-# The reload test stops a real child process. LLVM must keep its counters on disk.
 WSOS_TLS_CONTINUOUS_COVERAGE=1 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cllvm-args=-runtime-counter-relocation" \
     CARGO_TARGET_DIR="$WSOS_TARGET_DIR/tls-coverage" cargo llvm-cov --locked \
     --manifest-path userland/tls-rs/Cargo.toml \

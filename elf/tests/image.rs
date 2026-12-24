@@ -126,3 +126,30 @@ fn damaged_files_do_not_panic() {
         }
     }
 }
+
+/// Выпуск принимает только ядро WS-OS: по этой отметке его отличают от любого
+/// другого файла ELF и узнают эпоху безопасности.
+#[test]
+fn chain_marker_names_a_kernel() {
+    use wsos_elf::image::{CHAIN_MAGIC, CHAIN_SECTION, chain_marker};
+    let kernel = |len: u64, epoch: u64| {
+        let mut f = good();
+        put(&mut f, 0x3060, &len.to_le_bytes());
+        put(&mut f, 0x3100, format!("\0{CHAIN_SECTION}\0").as_bytes());
+        put(&mut f, 0x2300, &CHAIN_MAGIC);
+        put(&mut f, 0x2308, &3u64.to_le_bytes());
+        put(&mut f, 0x2320, &epoch.to_le_bytes());
+        f
+    };
+    assert_eq!(chain_marker(&kernel(40, 7)), Ok((3, 7)));
+    assert_eq!(chain_marker(&kernel(32, 7)), Ok((3, 0)), "a kernel before epochs");
+    assert!(chain_marker(&kernel(40, 1 << 32)).is_err());
+    assert!(chain_marker(&good()).is_err(), "no marker");
+    assert!(chain_marker(b"#!/bin/sh").is_err());
+    let mut f = kernel(40, 7);
+    put(&mut f, 0x2300, b"X");
+    assert!(chain_marker(&f).is_err(), "another marker");
+    let mut f = kernel(40, 7);
+    put(&mut f, 0x3050, &u64::MAX.to_le_bytes());
+    assert!(chain_marker(&f).is_err(), "outside the image");
+}

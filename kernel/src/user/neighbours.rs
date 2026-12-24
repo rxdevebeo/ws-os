@@ -531,6 +531,31 @@ mod tests {
         assert!(!s.entries.contains_key(&(1004, 500)));
     }
 
+    /// Один порт клиента у двух серверов: занят, пока не закрыли оба.
+    #[test]
+    fn a_client_port_is_held_until_the_last_server_closes() {
+        let _guard = setup();
+        internal(1006, 4, &["a"]);
+        internal(1007, 4, &["a"]);
+        let seats = [1006, 1007].map(|port| connect(port, 600, "a").unwrap().unwrap());
+        assert!(may_land(1006, 600) && may_land(1007, 600));
+        let mut text = String::new();
+        report(&mut text);
+        assert_eq!(text, "port 1006: a 0 (+1 waiting)\nport 1007: a 0 (+1 waiting)\n");
+        let (one, two) = (accept(1006, 600).unwrap(), accept(1007, 600).unwrap());
+        text.clear();
+        report(&mut text);
+        assert_eq!(text, "port 1006: a 1\nport 1007: a 1\n");
+        drop(seats);
+        drop(one);
+        assert!(is_held(600) && connect(1006, 600, "a").is_err());
+        drop(two);
+        assert!(!is_held(600));
+        text.clear();
+        report(&mut text);
+        assert!(text.is_empty(), "{text}");
+    }
+
     #[test]
     fn many_programs_do_not_take_the_pool_from_each_other() {
         let _guard = setup();

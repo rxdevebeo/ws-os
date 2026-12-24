@@ -2557,6 +2557,10 @@ fn release_files_of_programs() {
     ] {
         assert!(Manifest::parse(&format!("{shop}{bad}")).is_err(), "{bad}");
     }
+    // Правка конфига с консоли не меняет код соседа.
+    let config = "config = [\"/app/shop/a.cnf\"]\nconfig_check = [\"/bin/bun\", \"/app/x.js\"]\n";
+    let bad = Manifest::parse(&format!("{shop}{}", program("x", "/app/x.js", config))).unwrap_err();
+    assert_eq!(bad.msg, "config: a file in the code of another program");
     // Тот же каталог у двух программ — общий для них.
     let both = program("x", "/app/shop/main.js", "code = [\"/app/shop\"]\n");
     let m2 = Manifest::parse(&format!("{shop}{both}")).unwrap();

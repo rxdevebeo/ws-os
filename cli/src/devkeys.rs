@@ -290,6 +290,33 @@ mod tests {
         d
     }
 
+    /// Чужой проект с подложенной ссылкой: ни ключ, ни права по ней не уходят.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_gets_neither_a_key_nor_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = std::env::temp_dir().join(format!("wsos-devkeys-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("victim")).unwrap();
+        fs::set_permissions(d.join("victim"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("victim", d.join("keys")).unwrap();
+        assert!(private_dir(&d.join("keys")).unwrap_err().contains("not a symbolic link"));
+        let mode = |name: &str| fs::metadata(d.join(name)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("victim"), 0o755);
+
+        fs::write(d.join("file"), "mine").unwrap();
+        symlink("file", d.join("key")).unwrap();
+        for secret in [false, true] {
+            assert!(write(&d.join("key"), "new", secret).unwrap_err().contains("a symbolic link"));
+        }
+        assert_eq!(fs::read(d.join("file")).unwrap(), b"mine");
+        // Ключ на месте открытого файла закрывается от других.
+        fs::set_permissions(d.join("file"), fs::Permissions::from_mode(0o644)).unwrap();
+        write(&d.join("file"), "key", true).unwrap();
+        assert_eq!(mode("file"), 0o600);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn creates_once_and_keeps_keys() {
         let dir = temp("once");

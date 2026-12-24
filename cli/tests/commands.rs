@@ -34,6 +34,13 @@ fn wsos_command(dir: &Path) -> Command {
         .env_remove("WSOS_DEV_CONSOLE_TIMEOUT")
         .env_remove("WSOS_DEV_APP_TIMEOUT")
         .env_remove("WSOS_BOOT_TIMEOUT");
+    // Программу, снятую сигналом, замер покрытия видит, если счётчики на диске.
+    if std::env::var_os("WSOS_CONTINUOUS_COVERAGE").is_some()
+        && let Some(mut file) = std::env::var_os("LLVM_PROFILE_FILE")
+    {
+        file.push("%c");
+        command.env("LLVM_PROFILE_FILE", file);
+    }
     command
 }
 
@@ -3823,8 +3830,11 @@ echo "$n" > starts
         let clean = wsos_command(self.dir());
         let mut command = Command::new("python3");
         command.current_dir(self.dir());
-        for (name, _) in clean.get_envs() {
-            command.env_remove(name);
+        for (name, value) in clean.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
         }
         self.envs(&mut command, "editor --wait");
         let out = command
@@ -4083,6 +4093,169 @@ esac
     for left in ["app.cpio", "wsos.toml", "release.img"] {
         assert!(!dir.join(".wsos/update").join(left).exists(), "{left}");
     }
+}
+
+/// `wsos try`: an empty machine starts, the project comes to it as a release,
+/// and success is said only when the application answers.
+#[cfg(unix)]
+#[test]
+fn try_says_success_only_when_the_application_answers() {
+    for (status, code) in [("200", 0), ("503", 1)] {
+        let scratch = Scratch::new();
+        let dir = &scratch.0;
+        setup_fake_machine(dir, TEST_MANIFEST);
+        fs::create_dir(dir.join("project")).unwrap();
+        fs::write(dir.join("project/wsos.toml"), TEST_MANIFEST).unwrap();
+        fs::write(dir.join("project/app.js"), "1").unwrap();
+        let envs = fake_machine_envs(dir, &[("WSOS_FAKE_MODE", "watch"), ("WSOS_FAKE_HTTP_STATUS", status)]);
+        let out = wsos_env_owned(dir, &["try", "project", "--once", "--base", "base"], &envs);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        assert!(err.contains("the empty machine is up; sending the release"), "{err}");
+        assert_eq!(err.contains(" answered "), code == 0, "{err}");
+        assert_eq!(err.contains("no answer (last status 503)"), code == 1, "{err}");
+        let calls = fs::read_to_string(dir.join("ssh-calls")).unwrap();
+        assert!(calls.contains("release set"), "{calls}");
+        // The machine does not outlive the command.
+        let pid = fs::read_to_string(dir.join("ready")).unwrap();
+        let alive = Command::new("kill").args(["-0", pid.trim()]).stderr(std::process::Stdio::null()).status().unwrap();
+        assert!(!alive.success(), "{pid}");
+    }
+}
+
+/// The smallest file that the kernel of an image would start as a kernel:
+/// a page with the marker and a page of code.
+fn small_kernel(epoch: u64) -> Vec<u8> {
+    let mut f = vec![0u8; 0x3000];
+    let mut put = |at: usize, bytes: &[u8]| f[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"\x7fELF\x02\x01\x01");
+    for (at, v) in [(16, 3u16), (18, 62), (54, 56), (56, 2), (58, 64), (60, 3), (62, 2)] {
+        put(at, &v.to_le_bytes());
+    }
+    for (at, v) in [(24, 0x1000u64), (32, 64), (40, 0x2000)] {
+        put(at, &v.to_le_bytes());
+    }
+    for (at, flags, address, len) in [(64, 4u32, 0u64, 0x200u64), (120, 5, 0x1000, 0x100)] {
+        put(at, &1u32.to_le_bytes());
+        put(at + 4, &flags.to_le_bytes());
+        for (i, v) in [address, address, address, len, len].into_iter().enumerate() {
+            put(at + 8 + i * 8, &v.to_le_bytes());
+        }
+    }
+    put(0x100, b"WSOSCHN\0");
+    put(0x108, &1u64.to_le_bytes());
+    put(0x120, &epoch.to_le_bytes());
+    put(0x2040, &1u32.to_le_bytes());
+    put(0x2050, &0x100u64.to_le_bytes());
+    put(0x2060, &40u64.to_le_bytes());
+    put(0x2098, &0x2100u64.to_le_bytes());
+    put(0x2100, b"\0.wsos-chain\0");
+    f
+}
+
+/// A release carries only a kernel that can start from it, and says which
+/// security epoch it brings.
+#[test]
+fn a_release_takes_only_a_wsos_kernel() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    fs::write(dir.join("wsos.toml"), TEST_MANIFEST).unwrap();
+    fs::write(dir.join("kernel.bin"), small_kernel(7)).unwrap();
+    let bundle = |kernel: &str, more: &[&str]| wsos(dir, &[&["bundle", "out.img", "--kernel", kernel], more].concat());
+    let manifest = ["--manifest", "wsos.toml"];
+    let out = bundle("kernel.bin", &manifest);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let release = fs::read(dir.join("out.img")).unwrap();
+    let has = |text: &[u8]| release.windows(text.len()).any(|w| w == text);
+    assert!(has(b"kernel.ref") && has(b"\nepoch 7\n"));
+    fs::remove_file(dir.join("out.img")).unwrap();
+
+    let mut foreign = small_kernel(7);
+    foreign[0x100] = b'X';
+    fs::write(dir.join("foreign"), foreign).unwrap();
+    fs::write(dir.join("script"), "#!/bin/sh\n").unwrap();
+    fs::File::create(dir.join("debug")).unwrap().set_len((16 << 20) + 1).unwrap();
+    for (kernel, more, why) in [
+        ("foreign", &manifest[..], "is not a WS-OS kernel"),
+        ("script", &manifest, "is not a WS-OS kernel"),
+        ("debug", &manifest, "debug data is still in it"),
+        ("missing", &manifest, "missing"),
+        ("kernel.bin", &[], "--kernel needs --manifest"),
+    ] {
+        let out = bundle(kernel, more);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why), "{kernel}: {err}");
+        assert!(!dir.join("out.img").exists(), "{kernel}");
+    }
+}
+
+/// The new base is tried in a machine first. When the application does not work
+/// on it, nothing is sent to the server.
+#[cfg(unix)]
+#[test]
+fn update_tries_the_new_base_before_the_server() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    setup_fake_machine(dir, TEST_MANIFEST);
+    fs::create_dir(dir.join("base2")).unwrap();
+    fs::write(dir.join("base2/base.txt"), "new").unwrap();
+    for name in ["base", "base2"] {
+        fs::write(dir.join(name).with_extension("components"), "components 1\nbase Alpine:v3.24 openssl 3.5.0-r0\n").unwrap();
+    }
+    fs::rename(dir.join("bin/ssh"), dir.join("bin/machine-ssh")).unwrap();
+    write_exec(
+        &dir.join("bin/ssh"),
+        r#"#!/bin/sh
+case "$*" in
+  *" fixture "*) ;;
+  *) exec "$WSOS_TEST_DIR/bin/machine-ssh" "$@" ;;
+esac
+cd "$WSOS_TEST_DIR" || exit 9
+printf '%s\n' "$*" >> server-calls
+case "$*" in
+  *" release manifest") cat wsos.toml ;;
+  *" release components") cat base.components ;;
+  *" release --json") cat server-state ;;
+  *) cat > /dev/null; echo ok ;;
+esac
+"#,
+    );
+    success(dir, &["keys", "--dir", "dev"]);
+    fs::write(dir.join("server-state"), "{}").unwrap();
+    let envs = fake_machine_envs(dir, &[]);
+    let key = "dev/keys/release_ed25519";
+    let deploy = [
+        "deploy", "--untested", "fixture", "--manifest", "wsos.toml", "--app", "app", "--base", "base", "--live",
+        "--key", key,
+    ];
+    let out = wsos_env_owned(dir, &deploy, &envs);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let sum = |file: &str| {
+        let out = Command::new("sha256sum").arg(dir.join(file)).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (release, base) = (sum(".wsos/deploy/release.img"), sum(".wsos/deploy/release.img.base"));
+    fs::write(
+        dir.join("server-state"),
+        format!(
+            r#"{{"schema":1,"running":"A","trial":false,"base":"{}","slots":[{{"slot":"A","sha256":"{}"}}]}}"#,
+            &base[..12],
+            &release[..16]
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("server-calls"), "").unwrap();
+    let update = |envs: &[(String, String)]| {
+        let args = ["update", "fixture", "--base", "base2", "--key", key, "--check", "http://fixture.invalid/"];
+        let out = wsos_env_owned(dir, &args, envs);
+        let calls = fs::read_to_string(dir.join("server-calls")).unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap(), calls.contains("release set"))
+    };
+    fs::write(dir.join("failboots"), "").unwrap();
+    let (code, err, sent) = update(&envs);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("does not work on the new base; fixture is not touched"), "{err}");
+    assert!(!sent);
 }
 
 /// A server whose running release has SSH on port 22, and a release that moves

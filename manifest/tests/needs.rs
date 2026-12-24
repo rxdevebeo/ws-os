@@ -71,3 +71,19 @@ fn list_is_not_ahead_of_the_version() {
         assert!(f.since <= Version::ours().minor, "{:?}.{}", f.sections, f.key);
     }
 }
+
+/// Выпуск без раздела `needs` судят по манифесту.
+#[test]
+fn a_release_without_the_section_is_judged_by_its_manifest() {
+    let ours = Version::ours();
+    let next = format!("{}.{}", ours.major, ours.minor + 1);
+    let refusal = |wsos: &str| {
+        let m = wsos_manifest::Manifest::parse(&format!("{wsos}[program.a]\nprofile = \"bun\"\ncommand = [\"/a\"]\n")).unwrap();
+        needs::refusal(None, Some(&m))
+    };
+    assert_eq!(refusal(""), None);
+    assert_eq!(refusal(&format!("wsos = \"{}.{}\"\n", ours.major, ours.minor)), None);
+    let why = refusal(&format!("wsos = \"{next}\"\n")).unwrap();
+    assert!(why.contains(&next) && why.contains("deploy a newer kernel first"), "{why}");
+    assert_eq!(needs::refusal(None, None), None);
+}

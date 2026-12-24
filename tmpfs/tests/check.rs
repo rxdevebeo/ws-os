@@ -1205,3 +1205,111 @@ fn a_directory_is_listed_in_parts() {
     t.restore_changes(taken);
     assert_eq!(t.changes(), 12);
 }
+
+/// Ссылки выпуска в хранилище, которого в дереве нет (`/files`): по ним ядро
+/// решает, чьи это файлы.
+#[test]
+fn links_lead_into_a_mount_outside_the_tree() {
+    use wsos_tmpfs::{Kind, PATH_MAX, Tree};
+    let (mut t, _) = Tree::<wsos_tmpfs::check::TestFile>::from_layers(&[], 64, |_| true);
+    let long = format!("/files/{}", "x".repeat(PATH_MAX - 20));
+    for dir in ["/app", "/app/public", "/filesystem"] {
+        t.insert(dir.into(), Kind::Dir, 0o40755).unwrap();
+    }
+    t.insert("/app/file".into(), Kind::File(b"x"), 0o100644).unwrap();
+    for (path, to) in [
+        ("/app/public/uploads", "/files/uploads"),
+        ("/app/near", "public/uploads"),
+        ("/app/climb", "../../../files/a/../b"),
+        ("/app/root", "/"),
+        ("/app/out", "/filesystem"),
+        ("/app/a", "b"),
+        ("/app/b", "a"),
+        ("/app/long", long.as_str()),
+    ] {
+        t.insert(path.into(), Kind::Symlink(to.into()), 0o120777).unwrap();
+    }
+    for (path, to) in [
+        ("/files", Some("/files")),
+        ("/app/../files/x", Some("/files/x")),
+        ("/app/public/uploads", Some("/files/uploads")),
+        ("/app/public/uploads/1.png", Some("/files/uploads/1.png")),
+        ("/app/near/1.png", Some("/files/uploads/1.png")),
+        ("/app/climb/c", Some("/files/b/c")),
+        ("/app/root/files/x", Some("/files/x")),
+        // Имя лишь начинается так же, нет такого, не каталог, круг ссылок.
+        ("/app/out", None),
+        ("/filesystem", None),
+        ("/app/none/x", None),
+        ("/app/file/x", None),
+        ("/app/a", None),
+        ("/", None),
+        // Выйти из хранилища через `..` нельзя: это уже путь дерева.
+        ("/files/../app/file", None),
+    ] {
+        assert_eq!(t.enters(path, "/files", true).as_deref(), to, "{path}");
+    }
+    let deep = format!("/app/long/{}", "y".repeat(30));
+    assert_eq!(t.enters(&deep, "/files", true), None);
+    // Сама ссылка (`unlink`, `lstat`) — узел дерева, путь сквозь неё — нет.
+    assert_eq!(t.enters("/app/public/uploads", "/files", false), None);
+    let inside = t.enters("/app/public/uploads/1.png", "/files", false);
+    assert_eq!(inside.as_deref(), Some("/files/uploads/1.png"));
+}
+
+/// Куда программа пишет: только в свои подмены, кроме самих конфигов с консоли.
+#[test]
+fn only_mounts_are_writable() {
+    let pair = |user: &str| (String::from(user), format!("/data/.apps/a{user}"));
+    let v = wsos_tmpfs::View {
+        mounts: vec![pair("/data"), pair("/etc/app.toml")],
+        fixed: vec!["/etc/app.toml".into()],
+        ..Default::default()
+    };
+    assert!(v.mounted("/data") && v.mounted("/data/x/y"));
+    for path in ["/", "/database", "/etc", "/etc/app.toml", "/app"] {
+        assert!(!v.mounted(path), "{path}");
+    }
+}
+
+/// Перенос каталога, внутри которого лежат области программ (ядро): счёт
+/// каждой следует за её файлами и возвращается вместе с ними.
+#[test]
+fn moving_areas_moves_their_count() {
+    use wsos_tmpfs::{Kind, Tree};
+    let (mut t, _) = Tree::<wsos_tmpfs::check::TestFile>::from_layers(&[], 64, |_| true);
+    for d in ["/data", "/data/.apps", "/data/.apps/a", "/data/.apps/b", "/data/.apps/a/d"] {
+        t.insert(d.into(), Kind::Dir, 0o40755).unwrap();
+    }
+    t.set_area("/data/.apps/a", 64, |n| n + 8);
+    t.set_area("/data/.apps/b", 64, |n| n + 8);
+    for f in ["/data/.apps/a/1", "/data/.apps/a/d/2", "/data/.apps/b/1"] {
+        t.insert(f.into(), Kind::File(b"x"), 0o100600).unwrap();
+    }
+    let used = |t: &Tree<'_, _>| ["a", "b"].map(|a| t.area_names(&format!("/data/.apps/{a}")).unwrap().0);
+    let before = used(&t);
+    assert_eq!(before, [3, 1]);
+    t.rename("/data/.apps", "/data/old", false).unwrap();
+    assert_eq!(used(&t), [0, 0]);
+    assert!(t.lookup("/", "/data/old/a/d/2", true).is_ok());
+    t.rename("/data/old", "/data/.apps", false).unwrap();
+    assert_eq!(used(&t), before);
+}
+
+/// chmod каталога не теряет его содержимое, а файл не становится каталогом.
+#[test]
+fn replacing_a_directory_keeps_what_is_inside() {
+    use wsos_tmpfs::{Kind, Tree};
+    let (mut t, _) = Tree::<wsos_tmpfs::check::TestFile>::from_layers(&[], 64, |_| true);
+    t.insert("/d".into(), Kind::Dir, 0o40755).unwrap();
+    t.insert("/d/f".into(), Kind::File(b"x"), 0o100644).unwrap();
+    let mut dir = t.lookup("/", "/d", true).unwrap().1;
+    let file = t.lookup("/", "/d/f", true).unwrap().1;
+    dir.mode = 0o40700;
+    t.replace("/d", dir.clone());
+    assert_eq!(t.lookup("/", "/d", true).unwrap().1.mode, 0o40700);
+    t.replace("/d", file);
+    assert!(matches!(t.lookup("/", "/d", true).unwrap().1.kind, Kind::Dir));
+    t.replace("/d/f", dir);
+    assert!(matches!(t.lookup("/", "/d/f", true).unwrap().1.kind, Kind::File(b"x")));
+}
