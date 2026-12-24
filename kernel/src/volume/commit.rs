@@ -518,6 +518,7 @@ async fn write(st: &mut State, mut writes: Writes, checkpoint: bool) -> Result<(
         st.disks.committed(st.store.generation());
         GENERATION.store(st.store.generation(), Ordering::Release);
         crate::metrics::VOL_USED_BLOCKS.set(st.store.capacity().1);
+        crate::metrics::VOL_CACHE_BYTES.set((st.store.cached_nodes() * BLOCK) as u64);
         // Половина выпала на суперблоке: отметка о ней — до ответа.
         if !st.disks.lone() || st.store.mirror().is_none_or(|m| m.alone != 0) {
             return Ok(());

@@ -2100,19 +2100,40 @@ const ARMED_EXPIRY_US: u64 = 6 * 3600 * 1_000_000;
 /// Номер последней записи выпуска и её время, мкс с загрузки.
 static ARMED_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static ARMED_AT_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Слот последней записи.
+static ARMED_SLOT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Срок уже ждёт задача: одна на все записи, иначе частые выкатки копили бы
+/// ждущих на [`ARMED_EXPIRY_US`] вперёд.
+static ARMED_WATCHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Отменить пробу слота `slot` через [`ARMED_EXPIRY_US`], если её так и не
 /// начали (перезагрузкой или подменой на ходу) и не записали новый выпуск.
 fn arm_expiry(slot: u8) {
     use core::sync::atomic::Ordering;
-    let epoch = ARMED_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    ARMED_EPOCH.fetch_add(1, Ordering::AcqRel);
     ARMED_AT_US.store(crate::time::uptime_us(), Ordering::Release);
+    ARMED_SLOT.store(slot, Ordering::Release);
+    if ARMED_WATCHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     crate::executor::spawn(async move {
-        crate::timer::sleep_ms(ARMED_EXPIRY_US / 1000).await;
+        loop {
+            let end = ARMED_AT_US.load(Ordering::Acquire) + ARMED_EXPIRY_US;
+            let left = end.saturating_sub(crate::time::uptime_us());
+            if left == 0 {
+                break;
+            }
+            crate::timer::sleep_ms(left.div_ceil(1000)).await;
+        }
+        // Новая запись с этого места — с новой задачей.
+        ARMED_WATCHED.store(false, Ordering::Release);
+        let slot = ARMED_SLOT.load(Ordering::Acquire);
+        let epoch = ARMED_EPOCH.load(Ordering::Acquire);
+        let turn = CHANGE.lock().await;
+        // Пока ждали очереди, могли записать новый выпуск: у него свой срок.
         if ARMED_EPOCH.load(Ordering::Acquire) != epoch {
             return;
         }
-        let turn = CHANGE.lock().await;
         {
             let mut g = STATE.lock();
             let Some(st) = g.as_mut() else { return };

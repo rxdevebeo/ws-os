@@ -2228,6 +2228,9 @@ impl Drop for Socket {
                 if instance {
                     pipe::unlisten(port, generation);
                 }
+                let proxy = Waker::from(self.proxy.clone());
+                tcp::forget_acceptor(port, &proxy);
+                super::budget::RELEASED.forget(&proxy);
                 // Пул — когда порт не слушает больше ни одно поколение.
                 if !instance || !pipe::listening(port) {
                     tcp::remove_pool(port, self.heap.lock().take(), CONN_HEAP);

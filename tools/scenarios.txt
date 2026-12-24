@@ -63,6 +63,7 @@ readiness     full   partial  P5         tools/test-readiness.sh
 manifest-live full   partial  -          tools/test-manifest-live.sh
 swap-errors   full   partial  -          tools/test-swap-errors.sh
 swap-memory   full   partial  -          tools/test-swap-memory.sh
+swap-leaks    full   partial  -          tools/test-swap-leaks.sh
 schedule      full   partial  -          tools/test-schedule.sh
 static        full   partial  -          tools/test-static.sh
 seal          quick  partial  P7         tools/test-seal.sh

@@ -1033,6 +1033,20 @@ pub fn register_acceptor(port: u16, waker: &core::task::Waker) {
     });
 }
 
+/// Слушающий сокет закрыт, а порт слушает кто-то ещё. Сам список пустеет
+/// только с новым соединением TCP, а к экземплярам они приходят каналом: без
+/// этого каждый закрытый сокет оставался бы в куче ядра вместе со своими
+/// ждущими.
+pub fn forget_acceptor(port: u16, waker: &core::task::Waker) {
+    let gone = POOLS.with(|pools| {
+        let pool = find(pools, port, false)?;
+        let i = pool.acceptors.iter().position(|w| w.will_wake(waker))?;
+        Some(pool.acceptors.swap_remove(i))
+    });
+    // Последняя ссылка освобождается вне замка.
+    drop(gone);
+}
+
 /// Забирает из очереди порта соединение насовсем: сокет уходит из пула (его
 /// владелец сам удалит его из набора сокетов), а пул получает новый. Ответ —
 /// сокет и порт клиента. Какое соединение и что такое `room` — [`has_ready`].

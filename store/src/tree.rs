@@ -63,6 +63,11 @@ impl Nodes {
         }
     }
 
+    /// Узлов в памяти.
+    pub fn held(&self) -> usize {
+        self.map.len()
+    }
+
     pub fn fan(&self) -> u64 {
         (BLOCK / Ptr::size(self.wide)) as u64
     }

@@ -634,6 +634,8 @@ pub static VOL_WRITES_HELD: Counter = Counter::new();
 /// Время Unix последней полной выгрузки с консоли; 0 — с загрузки не было.
 pub static VOL_EXPORT_TIME: Counter = Counter::new();
 pub static VOL_USED_BLOCKS: Counter = Counter::new();
+/// Узлы деревьев тома в памяти ядра, на последнюю фиксацию.
+pub static VOL_CACHE_BYTES: Counter = Counter::new();
 pub static VOL_BLOCKS: Counter = Counter::new();
 /// Ответы входной точки файлами из `/files` (`X-Accel-Redirect`).
 pub static GW_STORED: Counter = Counter::new();
@@ -1030,6 +1032,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("user_shared_writes", &USER_SHARED_WRITES),
     ("vol_export_time_seconds", &VOL_EXPORT_TIME),
     ("vol_used_blocks", &VOL_USED_BLOCKS),
+    ("vol_cache_bytes", &VOL_CACHE_BYTES),
     ("vol_blocks", &VOL_BLOCKS),
     ("gw_stored", &GW_STORED),
     ("files_count", &FILES_COUNT),

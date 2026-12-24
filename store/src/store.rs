@@ -852,6 +852,11 @@ impl Store {
         self.nodes.limit = nodes.max(16);
     }
 
+    /// Сколько узлов сейчас в памяти.
+    pub fn cached_nodes(&self) -> usize {
+        self.nodes.held()
+    }
+
     pub fn leaves(&self) -> usize {
         self.leaves
     }
