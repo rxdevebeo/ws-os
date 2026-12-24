@@ -391,6 +391,9 @@ pub fn health() -> Vec<Problem> {
     if let Some(why) = crate::apps::format_refused() {
         bad.push(Problem::new("data-format", why));
     }
+    if let Some(why) = crate::migrate::held() {
+        bad.push(Problem::new("migration", why));
+    }
     bad.extend(crate::vaultkey::problem());
     for name in crate::apps::blocked() {
         bad.push(Problem::of("job-failed", &name, "its before job fails"));
@@ -887,7 +890,6 @@ pub async fn confirm_now() -> Option<String> {
     // поколение подмены больше не нужно.
     if released.is_some() && !crate::release::trial_running() {
         crate::swap::confirmed();
-        crate::migrate::forget("the release is confirmed").await;
     }
     if let Some(t) = &released {
         log!("release", "{t}");
@@ -895,16 +897,26 @@ pub async fn confirm_now() -> Option<String> {
     if !crate::volume::mounted() {
         return released;
     }
-    if let Some(m) = crate::apps::get() {
-        // Проба не стала действующей (заголовок не записался): эпоха не
-        // поднимается, иначе прежний выпуск после отката не запустился бы.
-        crate::apps::record_format(m, !crate::release::trial_running()).await;
+    // Работает не действующий выпуск (заголовок не записался или проба
+    // отменена и ждёт перезагрузки): границы не поднимаются, иначе
+    // действующий после перезагрузки не запустился бы.
+    let settled = crate::release::running_in_effect();
+    if settled {
+        crate::migrate::confirmed().await;
+        if let Some(m) = crate::apps::get() {
+            crate::apps::record_format(m, true).await;
+        }
+    } else {
+        log!(
+            "boot",
+            "the running release is not the one in effect: its versions and SSH port are not recorded"
+        );
     }
     {
         let mut st = STATE.lock();
         st.attempts = 0;
         // Проба не стала действующей: её порт ещё не прежний.
-        if !crate::release::trial_running() {
+        if settled {
             st.ssh_port = crate::config::ssh_port();
         }
     }

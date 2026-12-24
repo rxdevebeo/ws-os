@@ -20,35 +20,19 @@
 //!   кроме `data_format`: он возвращается к значению до миграции — данные
 //!   снова в прежнем формате, и прежний выпуск на них запускается.
 
+use crate::sync::IrqMutex;
 use crate::volume::{self, Reply, Request};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use wsos_manifest::{Manifest, When};
 use wsos_manifest::commands::{Code, Refusal};
+use wsos_manifest::migration::{Fate, Record};
 
 /// Служебный файл тома (`.wsos/migrate`).
 const RECORD: &str = "migrate";
 /// Начало имени снимка миграции.
 pub const PREFIX: &str = "migrate-";
-
-/// Снимок миграции: что и когда закреплено.
-#[derive(Clone, Debug)]
-pub struct Record {
-    pub snapshot: String,
-    pub exclusive: bool,
-    /// `data_format` на томе до миграции (`None` — не был записан).
-    pub format: Option<u32>,
-    /// Выпуск, чья миграция (`sha_short`).
-    pub release: String,
-    /// Время снимка, с Unix.
-    pub created: u64,
-    /// Поколение тома при снимке.
-    pub generation: u64,
-    /// Задания миграции с правом на `/db` или `/files`, через запятую: их
-    /// записи там снимок не вернёт.
-    pub outside: String,
-}
 
 /// Задания `before`, которые пишут мимо снимка: в `/db` и `/files`.
 fn outside(m: &Manifest) -> String {
@@ -62,72 +46,13 @@ fn outside(m: &Manifest) -> String {
     names.join(", ")
 }
 
-impl Record {
-    fn render(&self) -> Vec<u8> {
-        let mut t = format!(
-            "snapshot {}\nmode {}\nrelease {}\ncreated {}\ngeneration {}\n",
-            self.snapshot,
-            if self.exclusive {
-                "exclusive"
-            } else {
-                "compatible"
-            },
-            self.release,
-            self.created,
-            self.generation
-        );
-        if let Some(f) = self.format {
-            t.push_str(&format!("format {f}\n"));
-        }
-        if !self.outside.is_empty() {
-            t.push_str(&format!("outside {}\n", self.outside));
-        }
-        t.into_bytes()
-    }
-
-    fn parse(text: &[u8]) -> Option<Self> {
-        let text = core::str::from_utf8(text).ok()?;
-        let mut r = Record {
-            snapshot: String::new(),
-            exclusive: false,
-            format: None,
-            release: String::new(),
-            created: 0,
-            generation: 0,
-            outside: String::new(),
-        };
-        for line in text.lines() {
-            let (key, value) = line.split_once(' ')?;
-            match key {
-                "snapshot" => r.snapshot = String::from(value),
-                "mode" => r.exclusive = value == "exclusive",
-                "release" => r.release = String::from(value),
-                "created" => r.created = value.parse().ok()?,
-                "generation" => r.generation = value.parse().ok()?,
-                "format" => r.format = Some(value.parse().ok()?),
-                "outside" => r.outside = String::from(value),
-                _ => {}
-            }
-        }
-        (!r.snapshot.is_empty()).then_some(r)
-    }
-
-    /// Что теряет возврат к снимку.
-    pub fn loss(&self) -> String {
-        let commits = volume::generation().saturating_sub(self.generation);
-        format!(
-            "writes to /data after {} UTC ({commits} volume commits) are lost",
-            hms(self.created)
-        )
-    }
-
-    fn mode(&self) -> &'static str {
-        if self.exclusive {
-            "exclusive"
-        } else {
-            "compatible"
-        }
-    }
+/// Что теряет возврат к снимку.
+pub fn loss_of(r: &Record) -> String {
+    let commits = volume::generation().saturating_sub(r.generation);
+    format!(
+        "writes to /data after {} UTC ({commits} volume commits) are lost",
+        hms(r.created)
+    )
 }
 
 fn hms(unix: u64) -> String {
@@ -141,9 +66,14 @@ fn hms(unix: u64) -> String {
     )
 }
 
+/// Запись на томе — и та, чей снимок осталось удалить.
+fn stored() -> Option<Record> {
+    Record::parse(&volume::kernel_file(RECORD)?)
+}
+
 /// Снимок миграции на томе, если есть.
 pub fn record() -> Option<Record> {
-    Record::parse(&volume::kernel_file(RECORD)?)
+    stored().filter(|r| !r.done)
 }
 
 /// Снимок миграции выпуска с этим SHA-256.
@@ -159,20 +89,154 @@ pub fn for_trial() -> Option<Record> {
     for_release(&crate::release::running().1?)
 }
 
-/// Снимок монопольной миграции выпуска, который больше не работает: его
-/// проба брошена без отмены — не подтверждена за отведённые загрузки, и
-/// загрузчик выпусков вернулся к прежнему слоту ещё до тома (аудит
-/// 2026-12-17, тот же класс, что P2-M1). Прежний код на новой схеме не
-/// работает: данные — к снимку до запуска программ.
-pub fn abandoned() -> Option<Record> {
-    if !volume::mounted() {
-        return None;
+fn fate(r: &Record) -> Fate {
+    let trial = match crate::release::running() {
+        (Some((_, true)), Some(sha)) => Some(wsos_manifest::release::sha_short(&sha)),
+        _ => None,
+    };
+    r.fate(trial.as_deref(), crate::release::in_effect().as_deref())
+}
+
+/// Почему программы не запускаются: данные не в том состоянии, какого ждёт
+/// код, или миграция осталась бы без снимка.
+static HELD: IrqMutex<Option<String>> = IrqMutex::new("migration hold", None);
+
+/// Причина, по которой программы ждут (`boot::health`, `swap`).
+pub fn held() -> Option<String> {
+    HELD.lock().clone()
+}
+
+/// Программы не запускать: `why` — в журнал, когда причина новая.
+pub fn hold(why: String) {
+    let mut held = HELD.lock();
+    if held.as_ref() == Some(&why) {
+        return;
     }
-    let r = record().filter(|r| r.exclusive)?;
-    let running = crate::release::running()
-        .1
-        .map(|sha| wsos_manifest::release::sha_short(&sha));
-    (running.as_deref() != Some(r.release.as_str())).then_some(r)
+    *held = Some(why.clone());
+    drop(held);
+    log!("migrate", "ERROR: {why}: no programs started");
+    crate::audit::record("migrate", &format!("programs held: {why}"));
+}
+
+fn release_hold() {
+    if HELD.lock().take().is_some() {
+        log!("migrate", "the programs may start");
+    }
+}
+
+/// Паузы между повторами, мс: первая и наибольшая.
+const RETRY_MIN_MS: u64 = 10_000;
+const RETRY_MAX_MS: u64 = 600_000;
+/// Как часто смотреть, не удалил ли владелец снимок, мс.
+const OWNER_POLL_MS: u64 = 5_000;
+
+/// Осталось ли от прежних проб то, что решают до запуска программ.
+pub fn unsettled() -> bool {
+    volume::mounted() && stored().is_some()
+}
+
+/// Решает судьбу прежней пробы до запуска программ. Возвращается, когда
+/// данные годны работающему выпуску. Данные брошенной монопольной миграции
+/// сначала возвращаются к снимку: прежний код на новой схеме не работает
+/// (аудит 2026-12-17, P2-M1). Не вернулись — программы ждут, а возврат
+/// повторяется; удалить снимок (`volume drop`) — решение владельца оставить
+/// данные как есть.
+pub async fn settle_before_start() {
+    let mut pause = RETRY_MIN_MS;
+    while let Some(r) = stored() {
+        if r.done {
+            drop_done(&r, "it is not needed any more").await;
+            break;
+        }
+        let fate = fate(&r);
+        match fate {
+            Fate::Trial => break,
+            Fate::Confirmed => {
+                forget("its release is confirmed").await;
+                break;
+            }
+            _ if !r.exclusive => {
+                over().await;
+                break;
+            }
+            _ => {}
+        }
+        if gone(&r).await {
+            log!(
+                "migrate",
+                "WARNING: snapshot {} is gone: /data stays as it is",
+                r.snapshot
+            );
+            crate::audit::record(
+                "migrate",
+                &format!("snapshot {} is gone: /data stays as it is", r.snapshot),
+            );
+            if let Err(e) = save(None).await {
+                log!("migrate", "WARNING: {e}");
+            }
+            break;
+        }
+        let what = if fate == Fate::Abandoned {
+            let why = format!(
+                "release {} with the exclusive migration does not run any more (its trial was not confirmed)",
+                r.release
+            );
+            match restore(&why).await {
+                Ok(_) => break,
+                Err(e) => format!("{why}, and /data is not back to its snapshot ({e})"),
+            }
+        } else {
+            format!(
+                "cannot tell whether release {} with the exclusive migration was confirmed",
+                r.release
+            )
+        };
+        hold(format!(
+            "{what}; volume drop {0} keeps /data as it is and starts the programs; to return /data: volume restore {0}, then volume drop {0}",
+            r.snapshot
+        ));
+        let until = crate::time::uptime_us() + pause * 1000;
+        while crate::time::uptime_us() < until && !gone(&r).await {
+            crate::timer::sleep_ms(OWNER_POLL_MS).await;
+        }
+        pause = (pause * 2).min(RETRY_MAX_MS);
+    }
+    release_hold();
+}
+
+/// Снимка записи на томе точно нет.
+async fn gone(r: &Record) -> bool {
+    snapshots()
+        .await
+        .is_ok_and(|list| !list.iter().any(|s| s.name == r.snapshot))
+}
+
+/// Снимок перед заданиями пробной загрузки. Без него монопольная миграция
+/// не начинается: вернуть данные прежнему коду было бы нечем. `false` —
+/// пробу отменили, программы не запускать.
+pub async fn prepare_trial(m: &Manifest, sha256: &[u8; 32]) -> bool {
+    let exclusive = exclusive_in(m);
+    let mut pause = RETRY_MIN_MS;
+    loop {
+        match prepare(m, sha256, exclusive).await {
+            Ok(()) => break,
+            Err(e) if !exclusive => {
+                log!("apps", "WARNING: no snapshot before the migration: {e}");
+                break;
+            }
+            Err(e) => hold(format!("no snapshot before the exclusive migration ({e})")),
+        }
+        let until = crate::time::uptime_us() + pause * 1000;
+        while crate::time::uptime_us() < until {
+            crate::timer::sleep_ms(500).await;
+            if !crate::release::trial_running() || crate::boot::leaving() {
+                return false;
+            }
+        }
+        pause = (pause * 2).min(RETRY_MAX_MS);
+    }
+    release_hold();
+    true
 }
 
 /// У программ манифеста есть задания `before` (миграции).
@@ -218,7 +282,8 @@ pub async fn prepare(m: &Manifest, sha256: &[u8; 32], exclusive: bool) -> Result
     let release = wsos_manifest::release::sha_short(sha256);
     let name = format!("{PREFIX}{release}");
     let list = snapshots().await?;
-    if let Some(mut r) = record().filter(|r| r.snapshot == name)
+    let previous = crate::release::in_effect();
+    if let Some(mut r) = stored().filter(|r| r.continues(&name, previous.as_deref()))
         && list.iter().any(|s| s.name == name)
     {
         // Тот же выпуск снова (сброс посреди пробы): снимок — состояние до
@@ -249,9 +314,11 @@ pub async fn prepare(m: &Manifest, sha256: &[u8; 32], exclusive: bool) -> Result
         exclusive,
         format: crate::apps::recorded(crate::apps::FORMAT_FILE),
         release,
+        previous,
         created: crate::clock::now_unix_us() / 1_000_000,
         generation: volume::generation(),
         outside,
+        ..Record::default()
     };
     save(Some(&r)).await?;
     log!(
@@ -288,14 +355,29 @@ pub async fn nothing_changed(m: &Manifest, generation: u32) -> bool {
     record().is_none()
 }
 
-/// Выпуск подтверждён (или данные уже возвращены): снимок миграции больше
-/// не нужен.
+/// Выпуск подтверждён: снимок миграции больше не нужен. Решение — на том
+/// раньше удаления: удалить не вышло — следующая загрузка доделает, а не
+/// вернёт данные к ненужному снимку.
 pub async fn forget(why: &str) {
-    let Some(r) = record() else { return };
-    let present = snapshots()
-        .await
-        .is_ok_and(|list| list.iter().any(|s| s.name == r.snapshot));
-    if present && let Err(e) = volume::archive::drop_snapshot(&r.snapshot).await {
+    let Some(mut r) = record() else { return };
+    #[cfg(feature = "migrate-fault-test")]
+    if faulty("fault-forget").await {
+        log!("migrate", "WARNING: test: snapshot {} not dropped", r.snapshot);
+        return;
+    }
+    r.done = true;
+    if let Err(e) = save(Some(&r)).await {
+        log!("migrate", "WARNING: {e}");
+        return;
+    }
+    drop_done(&r, why).await;
+}
+
+/// Удаляет ненужный снимок, затем запись о нём.
+async fn drop_done(r: &Record, why: &str) {
+    if !gone(r).await
+        && let Err(e) = volume::archive::drop_snapshot(&r.snapshot).await
+    {
         log!(
             "migrate",
             "WARNING: snapshot {} not dropped: {e}",
@@ -310,6 +392,35 @@ pub async fn forget(why: &str) {
     log!("migrate", "snapshot {} dropped: {why}", r.snapshot);
 }
 
+/// Загрузка подтверждена: снимок подтверждённого выпуска удаляется, в том
+/// числе оставшийся с прошлого раза.
+pub async fn confirmed() {
+    if record().is_some_and(|r| fate(&r) == Fate::Confirmed) {
+        forget("the release is confirmed").await;
+    }
+}
+
+/// Проба с совместимой миграцией кончилась, дальше пишет прежний выпуск. Без
+/// отметки повторная выкатка того же выпуска взяла бы этот снимок за
+/// состояние до неё, и её откат стёр бы записи между ними.
+pub async fn over() {
+    let Some(mut r) = record().filter(|r| !r.over && !r.exclusive) else {
+        return;
+    };
+    r.over = true;
+    if let Err(e) = save(Some(&r)).await {
+        log!("migrate", "WARNING: {e}");
+    }
+}
+
+/// Тест отказа: действует, пока на томе есть снимок с этим именем.
+#[cfg(feature = "migrate-fault-test")]
+async fn faulty(name: &str) -> bool {
+    snapshots()
+        .await
+        .is_ok_and(|list| list.iter().any(|s| s.name == name))
+}
+
 /// Файлы программ и `data_format` — к снимку миграции. Программы, пишущие
 /// в `/data`, вызывающий уже остановил.
 pub async fn restore(why: &str) -> Result<String, String> {
@@ -318,15 +429,28 @@ pub async fn restore(why: &str) -> Result<String, String> {
         "migrate",
         "WARNING: returning /data to snapshot {} ({why}): {}",
         r.snapshot,
-        r.loss()
+        loss_of(&r)
     );
+    #[cfg(feature = "migrate-fault-test")]
+    if faulty("fault-restore").await {
+        return Err(String::from("test"));
+    }
     // `data_format` — той же фиксацией: сбой питания между двумя оставил бы
-    // прежние данные с новым номером, и прежний выпуск на них не запустился бы.
+    // прежние данные с новым номером, и прежний выпуск на них не запустился
+    // бы. И отметка, что снимок не нужен: иначе следующая загрузка вернула бы
+    // данные к нему ещё раз и стёрла бы записи прежнего выпуска.
     let format = r.format.unwrap_or(0);
-    let system = alloc::vec![(
-        String::from(crate::apps::FORMAT_FILE),
-        format!("{format}\n").into_bytes()
-    )];
+    let done = Record {
+        done: true,
+        ..r.clone()
+    };
+    let system = alloc::vec![
+        (
+            String::from(crate::apps::FORMAT_FILE),
+            format!("{format}\n").into_bytes()
+        ),
+        (String::from(RECORD), done.render()),
+    ];
     let mut text = volume::archive::restore_stopped(&r.snapshot, system).await?;
     crate::audit::record(
         "migrate",
@@ -347,7 +471,7 @@ pub async fn restore(why: &str) -> Result<String, String> {
         r.snapshot,
         hms(r.created)
     ));
-    forget("the data is back to it").await;
+    drop_done(&done, "the data is back to it").await;
     Ok(text)
 }
 
@@ -380,7 +504,7 @@ pub fn refuse_code_only() -> Option<String> {
     let r = for_trial().filter(|r| r.exclusive)?;
     Some(format!(
         "the trial release migrated /data in exclusive mode: the previous code does not run on the new schema; release rollback --data returns code and data ({})",
-        r.loss()
+        loss_of(&r)
     ))
 }
 
@@ -396,7 +520,7 @@ pub fn refuse_cancel(rights: wsos_manifest::keys::Rights) -> Option<String> {
     let r = for_trial().filter(|r| r.exclusive)?;
     Some(format!(
         "the trial release migrated /data in exclusive mode: release cancel returns the data too, and this key has no right to it ({})",
-        r.loss()
+        loss_of(&r)
     ))
 }
 
@@ -421,7 +545,7 @@ pub async fn rollback_data(confirm: Option<&str>) -> Result<String, Refusal> {
             r.snapshot,
             r.release,
             r.snapshot,
-            r.loss()
+            loss_of(&r)
         )));
     }
     match confirm {
@@ -429,7 +553,7 @@ pub async fn rollback_data(confirm: Option<&str>) -> Result<String, Refusal> {
             "release rollback --data returns the code to the release in effect and /data to snapshot {} of {} UTC: {}\nconfirm: release rollback --data {}\n",
             r.snapshot,
             hms(r.created),
-            r.loss(),
+            loss_of(&r),
             r.snapshot
         )),
         Some(name) if name != r.snapshot => Err(Code::NotFound.with(format!(

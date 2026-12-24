@@ -44,7 +44,7 @@ impl Problem {
     /// С какой команды начать разбор.
     fn next(&self) -> &'static str {
         match self.code {
-            "recovery" | "data-format" | "manifest" => "boot",
+            "recovery" | "data-format" | "manifest" | "migration" => "boot",
             "error-rate" => "trace errors",
             "trial-held" => "release",
             "volume-full" => "volume snapshots",

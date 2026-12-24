@@ -1336,17 +1336,11 @@ pub fn start_programs() {
         return;
     }
     start_notifier(m);
-    // Брошенная проба с монопольной миграцией: данные — к снимку до проверки
-    // формата и до программ (`migrate::abandoned`).
-    if let Some(r) = crate::migrate::abandoned() {
+    // Прежняя проба с миграцией: данные — к снимку до проверки формата и до
+    // программ.
+    if crate::migrate::unsettled() {
         crate::executor::spawn(async move {
-            let why = alloc::format!(
-                "release {} with the exclusive migration does not run any more (its trial was not confirmed)",
-                r.release
-            );
-            if let Err(e) = crate::migrate::restore(&why).await {
-                log!("migrate", "WARNING: data not returned to the snapshot: {e}");
-            }
+            crate::migrate::settle_before_start().await;
             start_checked(m);
         });
         return;
@@ -1396,6 +1390,8 @@ fn start_checked(m: &'static Manifest) {
                 crate::executor::spawn(program(m, i, 0, true));
             }
         }
+        // Задания по расписанию тоже пишут в /data: не раньше снимка.
+        crate::schedule::spawn(m);
     };
     // Пробный выпуск с миграцией: сначала снимок тома (О9,
     // `migrate.rs`), затем программы и их задания `before`.
@@ -1404,19 +1400,15 @@ fn start_checked(m: &'static Manifest) {
             if crate::migrate::has_jobs(m) && crate::volume::mounted() =>
         {
             crate::executor::spawn(async move {
-                if let Err(e) =
-                    crate::migrate::prepare(m, &sha256, crate::migrate::exclusive_in(m)).await
-                {
-                    log!("apps", "WARNING: no snapshot before the migration: {e}");
+                if crate::migrate::prepare_trial(m, &sha256).await {
+                    spawn();
                 }
-                spawn();
             });
         }
         _ => spawn(),
     }
     crate::executor::spawn(crate::gateway::ring3::supervise());
     crate::executor::spawn(watch_loops());
-    crate::schedule::spawn(m);
 }
 
 /// Как часто проверять циклы событий экземпляров, мс.

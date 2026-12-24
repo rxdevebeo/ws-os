@@ -1532,6 +1532,38 @@ pub fn running() -> Running {
         .map_or((None, None), |st| (st.running, st.running_sha256))
 }
 
+/// Действующий выпуск по заголовку диска: первые знаки SHA-256 или
+/// [`wsos_manifest::migration::IMAGE`]. `None` — диска выпусков нет.
+pub fn in_effect() -> Option<String> {
+    let g = STATE.lock();
+    let h = &g.as_ref()?.header;
+    Some(h.active.map_or_else(
+        || String::from(wsos_manifest::migration::IMAGE),
+        |a| {
+            h.slots[usize::from(a)]
+                .sha256
+                .map_or_else(|| String::from("-"), |sha| rel::sha_short(&sha))
+        },
+    ))
+}
+
+/// Работает действующий выпуск: не проба, в том числе уже отменённая, но ещё
+/// не сменённая перезагрузкой, и не образ вместо непрочитанного слота. Только
+/// он поднимает границы версий на томе: иначе действующий под них не пройдёт.
+pub fn running_in_effect() -> bool {
+    let g = STATE.lock();
+    let Some(st) = g.as_ref() else { return true };
+    match (st.running, st.header.active) {
+        (None, None) => true,
+        (Some((slot, false)), Some(active)) => {
+            let disk = st.header.slots[usize::from(active)].sha256;
+            slot == active
+                && (disk.is_none() || st.running_sha256.is_none() || disk == st.running_sha256)
+        }
+        _ => false,
+    }
+}
+
 /// Подтверждение и откат подмены: что-то одно. Откат запускает прежнее
 /// поколение секунды, и подтверждение за это время сделало бы действующим
 /// выпуск, от которого возвращаются.
