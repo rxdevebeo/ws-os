@@ -600,6 +600,10 @@ impl<'a> Acme<'a> {
     fn post_ok(&mut self, url: &str, payload: Option<&str>, what: &str) -> Res<Resp> {
         let r = self.post(url, payload)?;
         if !(200..300).contains(&r.status) {
+            // Учётной записи у УЦ больше нет: следующая попытка создаст новую.
+            if r.problem().contains("accountDoesNotExist") {
+                self.acct.kid = None;
+            }
             return Err(format!("{what}: HTTP {}: {}", r.status, r.problem()));
         }
         Ok(r)
@@ -2150,7 +2154,7 @@ mod tests {
                     assert!(payload.is_empty());
                     Reply::new(
                         403,
-                        r#"{"type":"urn:ietf:params:acme:error:unauthorized","detail":"bad key"}"#,
+                        r#"{"type":"urn:ietf:params:acme:error:accountDoesNotExist","detail":"bad key"}"#,
                     )
                 }
             })
@@ -2190,8 +2194,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             err,
-            "certificate: HTTP 403: urn:ietf:params:acme:error:unauthorized bad key"
+            "certificate: HTTP 403: urn:ietf:params:acme:error:accountDoesNotExist bad key"
         );
+        assert!(acme.acct.kid.is_none(), "the next attempt makes an account");
         let seen = server.join().unwrap();
         assert_eq!(seen.len(), 3);
         assert!(seen.iter().all(|r| {
