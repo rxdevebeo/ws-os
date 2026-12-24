@@ -386,6 +386,10 @@ def manifest(group, apps, public, old=False):
         for suffix, keys in app.programs(v).items():
             keys = dict(keys)
             kind = "job" if keys.pop("job", False) else "program"
+            if os.environ.get("APPS_BENCH") and suffix == "" and "memory_mib" in keys:
+                # Предел памяти программа видит как память машины: Node берёт под
+                # него кучу. На Linux предела нет, поэтому здесь он мешать не должен.
+                keys["memory_mib"] = max(keys["memory_mib"], 4096)
             base = {"profile": app.profile, "noexec": True, "code": [f"/app/{name}"]}
             if kind == "program":
                 base["seal"] = suffix == ""
@@ -748,7 +752,7 @@ def jailed(group, root):
 
 
 NGINX = """upstream app {{
-    server 127.0.0.1:{own};
+    {servers}
     keepalive 128;
 }}
 server {{
@@ -774,19 +778,29 @@ def host(group, args):
     root, own, code = WORK / "host" / f"{name}-{v}", port + 20000, WORK / "files" / name / version
     shutil.rmtree(root, ignore_errors=True)
     (root / "data").mkdir(parents=True)
-    # Внешний порт — у nginx, поэтому программе достаётся свой.
-    pathlib.Path("/etc/nginx/conf.d/app.conf").write_text(NGINX.format(sut=SUT, port=port, own=own))
+    # Внешний порт — у nginx, поэтому программе достаётся свой; экземпляров
+    # столько же, сколько у WS-OS, иначе скорость не сравнить.
+    count = app.programs(v)[""].get("instances", 1)
+    # Без max_fails=0 запрос до старта программы выключил бы все экземпляры на 10 с.
+    servers = " ".join(f"server 127.0.0.1:{own + i} max_fails=0;" for i in range(count))
+    pathlib.Path("/etc/nginx/conf.d/app.conf").write_text(NGINX.format(sut=SUT, port=port, servers=servers))
     subprocess.run(["systemctl", "reload-or-restart", "nginx"], check=True)
     run = []
     for suffix, keys in sorted(app.programs(v).items(), key=lambda i: (not i[1].get("job"), i[0] == "")):
-        env = {"PORT": str(own), "HOME": "/data", "PATH": "/bin", "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"} | {k: str(x).replace("{PORT}", str(own)) for k, x in keys.get("env", {}).items()}
-        bind = ["--bind", own_copy(code, root / "code")] if keys.get("writable") else ["--ro-bind", code]
-        command = [*jailed(group, root), *bind, f"/app/{name}", "--remount-ro", "/", "--clearenv", *sum((["--setenv", k, x] for k, x in env.items()), []), *[c.replace("{PORT}", str(own)) for c in keys["command"]]]
-        child = subprocess.Popen(command, stdout=(root / f"{suffix or 'main'}.log").open("w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        if not keys.get("job"):
-            run.append(child)
-        elif child.wait(2400):
-            sys.exit(f"задание {suffix}: код {child.returncode}: {tail(root / f'{suffix}.log')}")
+        # /tmp в памяти и общий у экземпляров, как у WS-OS: там сессии PHP.
+        tmp = pathlib.Path("/dev/shm") / f"{name}-{v}{suffix}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir()
+        for i in range(keys.get("instances", 1)):
+            at = str(own + i)
+            env = {"PORT": at, "HOME": "/data", "PATH": "/bin", "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"} | {k: str(x).replace("{PORT}", at) for k, x in keys.get("env", {}).items()}
+            bind = ["--bind", own_copy(code, root / f"code{i}")] if keys.get("writable") else ["--ro-bind", code]
+            command = [*jailed(group, root), "--bind", tmp, "/tmp", *bind, f"/app/{name}", "--remount-ro", "/", "--clearenv", *sum((["--setenv", k, x] for k, x in env.items()), []), *[c.replace("{PORT}", at) for c in keys["command"]]]
+            child = subprocess.Popen(command, stdout=(root / f"{suffix or 'main'}{i or ''}.log").open("w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            if not keys.get("job"):
+                run.append(child)
+            elif child.wait(2400):
+                sys.exit(f"задание {suffix}: код {child.returncode}: {tail(root / f'{suffix}.log')}")
     print("запущен", flush=True)
     for c in run:
         c.wait()
