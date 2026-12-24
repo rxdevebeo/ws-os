@@ -309,6 +309,13 @@ pub const OUT_TX_WIDE: usize = match option_env!("WSOS_OUT_TX_WIDE_KIB") {
     Some(s) => crate::smp::parse_u64(s) as usize * 1024,
     None => 4096 * 1024,
 };
+/// Такой буфер — и соседней машине, когда одна запись вдвое больше
+/// [`OUT_TX_GROW`]: программа платит за каждую неполную (Bun сдвигает весь
+/// остаток запроса). `WSOS_OUT_TX_BULK=0` при сборке — только дальней (A/B).
+pub const OUT_TX_BULK: bool = match option_env!("WSOS_OUT_TX_BULK") {
+    Some(s) => crate::smp::parse_u64(s) != 0,
+    None => true,
+};
 /// Пишущего будит место не меньше этого (и не больше четверти буфера), а не
 /// каждое подтверждение: иначе в сокет идут крохи, а хост обрабатывает каждый
 /// кадр отдельно. `WSOS_TX_LOW_KIB=0` при сборке — каждое (A/B на стенде).

@@ -5,6 +5,8 @@
 # большой буфер (kernel/src/net/txbuf.rs, `config::OUT_TX_GROW`).
 #   - короткая отправка большого буфера не берёт;
 #   - 32 МиБ доходят целыми и быстрее 6 МБ/с;
+#   - 8 МиБ одной записью соседней машине: целы, первый вызов берёт не меньше
+#     4 МиБ (`config::OUT_TX_BULK`);
 #   - то же при потере 1% пакетов в обратную сторону — целыми;
 #   - 40 отправок сразу доходят целыми, даже если больших буферов на всех не
 #     хватило; потом буферы возвращены.
@@ -87,12 +89,12 @@ def netem(opts):
 door = socket.create_server(("10.0.2.2", 7000), backlog=64)
 door.settimeout(60)
 
-def take(s, size):
+def take(s, size, once=0):
     """Просит size байт; скорость или None, если дошло не то."""
     s.settimeout(120)
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     started = time.time()
-    s.sendall(struct.pack("<I", size // 4))
+    s.sendall(struct.pack("<I", size // 4 | once << 31))
     got = bytearray()
     while part := s.recv(1 << 20):
         got += part
@@ -112,6 +114,12 @@ speed = one(32 << 20)
 print(f"     20 мс: {speed or 0:.1f} МБ/с, tx_grown {metric('tx_grown')}, tx_widened {metric('tx_widened')}")
 check("32 МиБ, 20 мс: целы" + ("" if off else ", быстрее 6 МБ/с"), speed and (off or speed > 6), speed)
 check("большой буфер " + ("не брали" if off else "брали"), (metric("tx_grown") > before) != off)
+netem("delay 0ms limit 100000")
+wide = metric("tx_widened")
+speed = take(door.accept()[0], 8 << 20, once=1)
+print(f"     рядом, одной записью: {speed or 0:.1f} МБ/с, tx_widened {metric('tx_widened') - wide}")
+check("8 МиБ одной записью рядом: целы", speed, speed)
+check("широкий буфер " + ("не брали" if off else "брали"), (metric("tx_widened") > wide) != off)
 netem("delay 20ms loss 1% limit 100000")
 speed = one(8 << 20)
 print(f"     20 мс, потери 1%: {speed or 0:.1f} МБ/с")
@@ -129,5 +137,10 @@ print(f"     после них: {speed or 0:.1f} МБ/с")
 check("после них большой буфер снова есть", speed and (off or speed > 6), speed)
 sys.exit(failed)
 EOF
+if [[ ${OUT_TX_GROW_OFF:-0} != 1 ]]; then
+    took=$(grep -ao 'one write: [0-9]*' "$log" | tail -n 1 | grep -o '[0-9]*$') || true
+    ((${took:-0} >= 4 << 20)) || fail "первый вызов взял ${took:-ничего} из 8 МиБ"
+    echo "ok   out-send: первый вызов взял $took из 8388608"
+fi
 ! grep -aq "EXCEPTION\|panic" "$log" || fail "ошибка в логе ядра"
 ! grep -aq "out-send\[[0-9]*\]: exited" "$log" || fail "программа упала"

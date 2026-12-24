@@ -1015,6 +1015,7 @@ impl Socket {
                 socket.set_tx_large_allowance(budget.grown_out());
                 socket.set_tx_grow(config::OUT_TX_GROW);
                 socket.set_tx_wide(config::OUT_TX_WIDE);
+                socket.set_tx_bulk(config::OUT_TX_BULK);
                 socket.set_tx_low(config::TX_LOW);
             }
         } else {
@@ -1835,7 +1836,8 @@ impl Socket {
     /// по HTTPS). Датаграмма — целиком. Не меньше байта: полный буфер
     /// отвечает EAGAIN.
     pub fn write_size(&self, len: u64) -> usize {
-        let len = (len as usize).min(1 << 20);
+        let wanted = len as usize;
+        let len = wanted.min(1 << 20);
         if len <= NO_ASK {
             return len;
         }
@@ -1843,7 +1845,14 @@ impl Socket {
             State::Connected { handle } => {
                 // С запасом на рост: обрезанная по старому буферу запись не
                 // показала бы, что ответ в него не поместился.
-                self.with_tcp(handle, |s| s.send_room())
+                self.with_tcp(handle, |s| {
+                    // Полную длину знает только этот вызов: сама запись идёт
+                    // кусками, и по ним широкий буфер не попросить.
+                    if s.may_send() && wanted >= 2 * config::OUT_TX_GROW {
+                        s.reserve_tx(wanted);
+                    }
+                    s.send_room()
+                })
             }
             State::Pipe { ref end } => end.room_for(len),
             _ => return len,

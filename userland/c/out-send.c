@@ -2,7 +2,9 @@
 //   out-send ADDRESS PORT THREADS
 // Every thread connects, reads how many 32-bit words to send, sends the words
 // 0, 1, 2... in order by 16 KiB (they fill the send buffer to the byte), waits
-// for the end of the stream and connects again.
+// for the end of the stream and connects again. With the top bit set in the
+// number the words go out in one write, as a large query does, and the program
+// prints how much of it the first call took.
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -26,6 +28,20 @@ static int whole(int fd, void *data, size_t len, int out) {
     return 1;
 }
 
+static int at_once(int fd, uint32_t words) {
+    size_t len = words * sizeof(uint32_t);
+    uint32_t *all = malloc(len);
+    if (!all)
+        return 0;
+    for (uint32_t i = 0; i < words; ++i)
+        all[i] = i;
+    ssize_t n = send(fd, all, len, MSG_NOSIGNAL);
+    printf("one write: %zd of %zu\n", n, len);
+    int ok = n > 0 && whole(fd, (char *)all + n, len - (size_t)n, 1);
+    free(all);
+    return ok;
+}
+
 static void *serve(void *arg) {
     enum { WORDS = 4 * 1024 };
     uint32_t *block = malloc(WORDS * sizeof *block), words, at;
@@ -37,7 +53,15 @@ static void *serve(void *arg) {
             usleep(200000);
             continue;
         }
-        for (at = 0; at < words;) {
+        if (words >> 31) {
+            words &= 0x7fffffff;
+            if (!at_once(fd, words))
+                perror("send at once");
+            at = words;
+        } else {
+            at = 0;
+        }
+        while (at < words) {
             uint32_t n = words - at < WORDS ? words - at : WORDS;
             for (uint32_t i = 0; i < n; ++i)
                 block[i] = at + i;

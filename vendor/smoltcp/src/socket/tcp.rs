@@ -864,6 +864,8 @@ pub struct Socket<'a> {
     /// WSOS: прошлый ответ занял больше `tx_grow` — следующий буфер сразу
     /// широкий.
     tx_was_wide: bool,
+    /// WSOS: широкий буфер — и под одну большую запись ([`Socket::set_tx_bulk`]).
+    tx_bulk: bool,
     /// WSOS: в широком буфере отказано — до этого времени не просить.
     tx_wide_after: Instant,
     /// WSOS: [`set_tx_low`](Self::set_tx_low) и когда пишущего будили.
@@ -1058,6 +1060,7 @@ impl<'a> Socket<'a> {
             tx_grow: 0,
             tx_wide: 0,
             tx_was_wide: false,
+            tx_bulk: false,
             tx_wide_after: Instant::ZERO,
             tx_low: 0,
             tx_woken: Instant::ZERO,
@@ -2197,6 +2200,25 @@ impl<'a> Socket<'a> {
         self.tx_wide = capacity;
     }
 
+    /// WSOS: запись вдвое больше [`set_tx_grow`](Self::set_tx_grow) берёт широкий
+    /// буфер сразу, на любом расстоянии. Соседней машине хватило бы и прежнего, но
+    /// программа платит за каждую неполную запись: Bun сдвигает в памяти весь
+    /// остаток запроса, и 8 МБ по 512 КиБ уходили втрое дольше, чем нужно сети.
+    #[cfg(feature = "alloc")]
+    pub fn set_tx_bulk(&mut self, bulk: bool) {
+        self.tx_bulk = bulk;
+    }
+
+    /// WSOS: под запись `size` байт нужен широкий буфер.
+    #[cfg(feature = "alloc")]
+    fn bulk_write(&self, size: usize) -> bool {
+        self.tx_bulk
+            && self.tx_lazy > 0
+            && self.tx_grow > self.tx_lazy
+            && self.tx_wide > self.tx_grow
+            && size / 2 >= self.tx_grow
+    }
+
     /// WSOS: большие буферы отправки этого сокета тратят предел `allowance`,
     /// общий у сокетов одного владельца; сверх него остаётся прежний буфер.
     #[cfg(feature = "alloc")]
@@ -2232,7 +2254,14 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "async")]
     fn wake_writer(&mut self, now: Instant) {
         let capacity = self.tx_buffer.capacity();
-        let low = self.tx_low.min(capacity / 4);
+        // Рядом широкий буфер взят ради крупных записей: место копится до
+        // четверти. Далеко — как обычно: очередь должна покрывать путь.
+        let near = !self.rtte.have_measurement || self.rtte.min_rtt < WIDE_RTT_MS;
+        let low = if self.tx_bulk && near && capacity > self.tx_grow {
+            capacity / 4
+        } else {
+            self.tx_low.min(capacity / 4)
+        };
         if self.tx_buffer.is_empty()
             || capacity - self.tx_buffer.len() >= low
             || now >= self.tx_woken + TX_LOW_MS
@@ -2360,7 +2389,12 @@ impl<'a> Socket<'a> {
             let tight = size > room || (len > 0 && size == room) || (size == 0 && !absent && room <= capacity / 2);
             let grows = self.tx_lazy > 0 && self.tx_grow > capacity.max(self.tx_lazy);
             let Some(hooks) = TX_HOOKS.0.get() else { return };
-            let large = if grows && (tight || (absent && self.tx_large)) {
+            let bulk = self.bulk_write(size) && capacity < self.tx_wide;
+            let widened = if bulk { self.take_large(hooks, self.tx_wide) } else { None };
+            let large = if widened.is_some() {
+                self.tx_large = true;
+                widened
+            } else if grows && (tight || (absent && self.tx_large)) {
                 self.tx_large = true;
                 let wide = if absent && self.tx_was_wide && self.wants_wide() {
                     self.take_large(hooks, self.tx_wide)
@@ -2429,6 +2463,9 @@ impl<'a> Socket<'a> {
 
     /// WSOS: the most a write can take now: the room in the transmit buffer,
     /// grown if it may grow ([`set_tx_grow`](Self::set_tx_grow)).
+    ///
+    /// The wide buffer of a large write ([`set_tx_bulk`](Self::set_tx_bulk)) is
+    /// not promised here: it may be refused.
     pub fn send_room(&self) -> usize {
         let grown = if self.tx_lazy > 0 { self.tx_grow } else { 0 };
         self.send_capacity().max(grown) - self.tx_buffer.len()
@@ -7616,6 +7653,39 @@ mod test {
         ack(&mut s, 5, 1, 256);
         assert_eq!(s.send_slice(&[b'd'; 100]).unwrap(), 100);
         assert_eq!(s.tx_buffer.capacity(), 256);
+    }
+
+    // WSOS: a write twice as large as the grown buffer takes the wide one at
+    // once, on a near path too; a refusal leaves the grown one.
+    #[test]
+    fn test_tx_bulk() {
+        set_test_hooks();
+        let socket = |bulk: bool, wide: usize| {
+            let mut s = socket_established();
+            s.set_tx_lazy(64);
+            s.set_tx_grow(256);
+            s.set_tx_wide(wide);
+            s.set_tx_bulk(bulk);
+            s
+        };
+        let mut s = socket(true, 1024);
+        assert_eq!(s.reserve_tx(511), 256);
+        assert_eq!(s.reserve_tx(512), 1024);
+        assert_eq!(s.send_slice(&[b'a'; 2000]).unwrap(), 1024);
+        // The data already queued keeps its order.
+        let mut s = socket(true, 1024);
+        assert_eq!(s.send_slice(&[b'a'; 200]).unwrap(), 200);
+        assert_eq!(s.send_slice(&[b'b'; 600]).unwrap(), 600);
+        assert_eq!(s.tx_buffer.capacity(), 1024);
+        assert_eq!(s.tx_buffer.get_allocated(0, 200), &[b'a'; 200]);
+        assert_eq!(s.tx_buffer.get_allocated(200, 600), &[b'b'; 600]);
+        // Not asked for, or refused.
+        assert_eq!(socket(false, 1024).reserve_tx(4096), 256);
+        assert_eq!(socket(true, 1 << 21).reserve_tx(4096), 256);
+        // The owner's limit holds.
+        let mut s = socket(true, 1024);
+        s.set_tx_large_allowance(alloc::sync::Arc::new(RxAllowance::new(1000)));
+        assert_eq!(s.reserve_tx(4096), 256);
     }
 
     #[test]

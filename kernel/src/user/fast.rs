@@ -996,13 +996,32 @@ fn send(
     r
 }
 
+/// Столько байт записи копируется под одной блокировкой соединения.
+const WRITE_PIECE: usize = 512 * 1024;
+
 fn send_file(mem: &Mem, f: &OpenFile, buf: u64, len: u64, flags: u64) -> Option<i64> {
     let (s, tcp) = stream_socket(f)?;
     // Не больше места в канале или буфере отправки: лишнее всё равно не
-    // запишется.
-    let r = s.send_with(s.write_size(len), |part, at| {
-        mem.read(buf.wrapping_add(at as u64), part)
-    });
+    // запишется. Большая запись — кусками: блокировка соединения между ними
+    // свободна, а программа получает один ответ на всё, что вошло.
+    let mut done = 0u64;
+    let r = loop {
+        let size = s.write_size(len - done).min(if tcp { WRITE_PIECE } else { usize::MAX });
+        let r = s.send_with(size, |part, at| {
+            mem.read(buf.wrapping_add(done + at as u64), part)
+        });
+        match r {
+            Ok(n) => {
+                done += n as u64;
+                if n < size || n == 0 || done >= len || !tcp {
+                    break Ok(done as usize);
+                }
+            }
+            // Уже вошедшее важнее: ошибку покажет следующая запись.
+            Err(_) if done > 0 => break Ok(done as usize),
+            Err(e) => break Err(e),
+        }
+    };
     sent(r, tcp, flags, f)
 }
 
