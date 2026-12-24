@@ -127,7 +127,7 @@ mod tests {
         assert_eq!(shown(&chunked, b"0\r\n\r\n"), Some(false));
         assert_eq!(shown(&chunked, b"zz\r\n"), Some(false));
         // Размер блока с расширением длиннее просмотра: ждать нечего.
-        let far = [b'1'].into_iter().chain([b';'; 300]).collect::<alloc::vec::Vec<_>>();
+        let far = core::iter::once(b'1').chain([b';'; 300]).collect::<alloc::vec::Vec<_>>();
         assert_eq!(shown(&chunked, &far), Some(false));
     }
 }
