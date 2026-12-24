@@ -79,6 +79,8 @@ wait "$a" || true
 wait "$b" || true
 [[ $(grep -l "exit code 0" "$work"/[ab].txt | wc -l) == 1 ]] || fail "выполнился не один: $(cat "$work"/[ab].txt)"
 [[ $(grep -l "already running" "$work"/[ab].txt | wc -l) == 1 ]] || fail "второму не отказано: $(cat "$work"/[ab].txt)"
+# Ответ приходит раньше, чем строка доходит до COM1.
+wait_count 'job quick: exited with code 0' 1 90 || fail "в логе нет конца quick"
 [[ $(count 'quick: ran') == 1 ]] || fail "quick выполнен $(count 'quick: ran') раз"
 echo "ok   два запуска сразу: выполнен один, второму отказано"
 
@@ -105,13 +107,14 @@ debt=$(console ps | grep -a '^cpu debt:' || true)
 ((took <= 14)) || fail "debt с долгом завершался $took с: $debt"
 echo "ok   задание с долгом завершено по сроку за $took с вместе с подготовкой ($debt)"
 
+wait_count 'job debt: exited with code' 1 90 || fail "в логе нет конца debt"
 console run quick >/dev/null 2>&1 &
 sleep 2
 ran=$(count 'quick: ran')
 console reboot >/dev/null 2>&1 || true
-wait_count 'job quick: cannot start: .*stopping' 1 30 || fail "задание в подготовке не отменено: $(grep -a 'job quick\|stopped' "$log" | tail -5)"
+wait_count 'job quick: cannot start: .*stopping' 1 90 || fail "задание в подготовке не отменено: $(grep -a 'job quick\|stopped' "$log" | tail -5)"
+wait_count 'programs stopped in' 1 90 || fail "остановка не закончилась"
 [[ $(count 'quick: ran') == "$ran" ]] || fail "задание запущено во время остановки"
-wait_count 'programs stopped in' 1 30 || fail "остановка не закончилась"
 echo "ok   reboot: задание в подготовке не запущено"
 grep -aq "EXCEPTION\|panicked" "$log" && fail "ошибка в логе ядра"
 cp "$log" "$work/../test-job-races-boot.log"
