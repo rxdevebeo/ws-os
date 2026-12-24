@@ -89,8 +89,12 @@ await attempt("mmap shared", async () => {
   const fd = openSync("/tmp/map.bin", "r+");
   writeSync(fd, new Uint8Array([0x11, 0x22]), 0, 2, 4096);
   check(m[4096] === 0x11 && m[4097] === 0x22, "write to the file is visible through Bun.mmap");
+  // Вторую страницу до нового роста файла не читать: за концом файла — SIGBUS,
+  // как в Linux.
   ftruncateSync(fd, 100);
-  check(m[50] === file[50] && m[5000] === 0, "truncate under a mapping: the tail reads zeros");
+  check(m[50] === file[50] && m[100] === 0 && m[4095] === 0, "truncate under a mapping: the tail of the page reads zeros");
+  ftruncateSync(fd, 10_000);
+  check(m[5000] === 0 && m[9999] === 0, "a file grown again under a mapping reads zeros, not the old data");
   closeSync(fd);
 });
 
