@@ -338,6 +338,7 @@ part_power() {
         power=$!
         sleep 1
         FILES_DISK=nbd:127.0.0.1:$nbd boot
+        acked=$(tail -1 "$work/acked")
         moves &
         flow=$!
         other_load &
@@ -345,6 +346,14 @@ part_power() {
         tearing &
         tears=$!
         sleep $((10 + cut * 3))
+        # Сбой — после хотя бы одного подтверждения: на загруженной машине
+        # пачка переводов идёт десятки секунд.
+        for ((i = 0; i < 180; i++)); do
+            (($(tail -1 "$work/acked") > acked)) && break
+            kill -0 "$flow" 2>/dev/null || fail "переводы остановились до сбоя $cut"
+            sleep 1
+        done
+        ((i < 180)) || fail "ни одного подтверждённого перевода за 180 с до сбоя $cut"
         lost=$(tools/nbd-power.py ctl $((nbd + 1)) cut-at $((20 + cut * 7)) "$cut")
         wait "$power" 2>/dev/null || true
         power=
