@@ -118,6 +118,25 @@ fn gradient_grows_while_latency_is_flat_and_shrinks_when_it_rises() {
     assert_eq!(d.limit(), LimitConfig::DEFAULT.min);
 }
 
+#[test]
+fn a_short_queue_of_cheap_requests_is_not_an_overload() {
+    // Предел после `rtt` на свободной машине и потом `busy` на занятой.
+    let after = |rtt: u64, busy: u64| {
+        let mut g = Gradient::new(LimitConfig { max: 128, initial: 64, ..LimitConfig::DEFAULT });
+        let mut t = 0;
+        for i in 0..2_000 {
+            t += 1_000;
+            g.on_sample(if i < 100 { rtt } else { busy }, g.limit(), t);
+        }
+        g.limit()
+    };
+    // 64 соединения с запросом на 0,13 мс: ждут 4 мс, предел остаётся.
+    assert!(after(130, 4_000) >= 64, "{}", after(130, 4_000));
+    // Та же программа, но ждут уже 40 мс, и страница, ставшая втрое медленнее.
+    assert!(after(130, 40_000) <= 8, "{}", after(130, 40_000));
+    assert!(after(50_000, 150_000) <= 16, "{}", after(50_000, 150_000));
+}
+
 fn cfg(limit: u32) -> Config {
     Config {
         limit: LimitConfig {

@@ -27,6 +27,8 @@ pub struct LimitConfig {
     /// Допуск роста задержки, %: при 150 задержка в 1,5 раза выше долгой
     /// ещё не уменьшает предел.
     pub tolerance_pct: u64,
+    /// Ещё столько задержки сверх допуска предел не уменьшает, мкс.
+    pub slack_us: u64,
     /// Доля нового значения при сглаживании, %.
     pub smoothing_pct: u64,
     /// Множитель при потере (ошибка, тайм-аут), %.
@@ -51,6 +53,12 @@ impl LimitConfig {
         max: 256,
         initial: 32,
         tolerance_pct: 150,
+        // Запрос на 0,1 мс при 64 соединениях ждёт в программе 3 мс: в 30 раз
+        // дольше обычного, но это очередь к занятому процессору, а не
+        // перегрузка. Предел падал до наименьшего, и каждый запрос проходил
+        // ещё и очередь контура: 14,7 тысячи запросов в секунду вместо 20,7
+        // (Haswell, 2 vCPU). Для страницы на 50 мс 5 мс ничего не меняют.
+        slack_us: 5_000,
         smoothing_pct: 20,
         backoff_pct: 90,
         long_tau_us: 60_000_000,
@@ -193,8 +201,8 @@ impl Gradient {
         if u64::from(inflight) * 2 < u64::from(self.limit()) {
             return;
         }
-        let mut gradient_milli =
-            (self.cfg.tolerance_pct * self.long_us * 10 / self.short_us).clamp(500, 1000);
+        let allowed = self.cfg.tolerance_pct * self.long_us / 100 + self.cfg.slack_us;
+        let mut gradient_milli = (allowed * 1000 / self.short_us).clamp(500, 1000);
         // Процессор простаивает: задержку растит не перегрузка, а ожидание.
         if self.cpu_idle >= self.cfg.idle_pct {
             gradient_milli = 1000;
