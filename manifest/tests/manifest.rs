@@ -3095,6 +3095,18 @@ fn console_env_refuses_config_and_proxy_names() {
         "MARIADB_HOME",
         "DOTNET_STARTUP_HOOKS",
         "CORECLR_PROFILER_PATH",
+        "COMPlus_ReadyToRun",
+        "COR_PROFILER",
+        "ERL_AFLAGS",
+        "ELIXIR_ERL_OPTIONS",
+        "LUA_INIT",
+        "MAGICK_CODER_MODULE_PATH",
+        "GUNICORN_CMD_ARGS",
+        "SSLKEYLOGFILE",
+        "RES_OPTIONS",
+        "GIO_EXTRA_MODULES",
+        "GIT_SSH_COMMAND",
+        "PGSERVICEFILE",
         "ASPNETCORE_HOSTINGSTARTUPASSEMBLIES",
     ] {
         assert!(loads_code(name), "{name}");
@@ -3107,6 +3119,9 @@ fn console_env_refuses_config_and_proxy_names() {
         "APP_PROXY_NAME",
         "MYSQL_HOST",
         "ASPNETCORE_ENVIRONMENT",
+        "CORS_ORIGIN",
+        "PGHOST",
+        "WEB_CONCURRENCY",
     ] {
         assert!(!loads_code(name), "{name}");
     }

@@ -135,7 +135,7 @@ pub fn check(m: &Manifest, program: &str, name: &str) -> Result<(), &'static str
 /// `volume import`) внутри любой программы и читал бы её секреты (аудит
 /// 2026-12-16, H12). В манифесте подписанного выпуска — можно.
 pub fn loads_code(name: &str) -> bool {
-    const PREFIXES: [&str; 16] = [
+    const PREFIXES: [&str; 22] = [
         "LD_",
         "PYTHON",
         "PERL",
@@ -154,8 +154,17 @@ pub fn loads_code(name: &str) -> bool {
         // .NET: сборки, которые среда загружает до программы, и профилировщик.
         "DOTNET_",
         "CORECLR_",
+        "COMPLUS_",
+        "COR_",
+        // Erlang и Elixir: параметры и пути загрузки кода.
+        "ERL_",
+        "ELIXIR_ERL_",
+        // `LUA_INIT` — сам код, `LUA_PATH` и `LUA_CPATH` — откуда его брать.
+        "LUA_",
+        // Модули и настройки ImageMagick: кодеки — подгружаемые библиотеки.
+        "MAGICK_",
     ];
-    const NAMES: [&str; 28] = [
+    const NAMES: [&str; 39] = [
         "PATH",
         "GCONV_PATH",
         "LOCPATH",
@@ -188,6 +197,22 @@ pub fn loads_code(name: &str) -> bool {
         "MARIADB_HOME",
         "ASPNETCORE_HOSTINGSTARTUPASSEMBLIES",
         "HOME",
+        // Параметры командной строки gunicorn: `--config` исполняет файл.
+        "GUNICORN_CMD_ARGS",
+        // Туда OpenSSL-клиенты пишут ключи сеансов TLS.
+        "SSLKEYLOGFILE",
+        // Имена узлов: другой домен поиска — другой узел.
+        "RES_OPTIONS",
+        "LOCALDOMAIN",
+        // Подгружаемые модули GLib, GStreamer и Qt.
+        "GIO_EXTRA_MODULES",
+        "GIO_MODULE_DIR",
+        "GST_PLUGIN_PATH",
+        "QT_PLUGIN_PATH",
+        // Чужая команда вместо `ssh` и настройки клиента PostgreSQL.
+        "GIT_SSH_COMMAND",
+        "PGSERVICEFILE",
+        "PGSYSCONFDIR",
     ];
     let upper = name.to_ascii_uppercase();
     PREFIXES.iter().any(|p| upper.starts_with(p)) || NAMES.contains(&upper.as_str())
