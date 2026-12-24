@@ -10,7 +10,7 @@
 set -uo pipefail
 dir=${1:?каталог с образами}
 accel=tcg
-[[ -w /dev/kvm ]] && accel=kvm
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] && accel=kvm
 echo "== ускорение: $accel ($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //'))"
 port=18480
 failed=0

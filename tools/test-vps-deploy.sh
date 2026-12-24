@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Проверка tools/vps-deploy.sh в QEMU (KVM, если /dev/kvm доступен на запись,
-# иначе TCG — в несколько раз дольше): облачный Debian 13 загружается
+# иначе или с WSOS_QEMU_ACCEL=tcg — TCG, в несколько раз дольше): облачный Debian 13 загружается
 # как VPS (virtio-net, virtio-blk, DHCP, вход по ключу пользователем debian
 # с sudo), vps-deploy.sh пишет WS-OS на его же загрузочный диск поверх
 # работающей системы, машина перезагружается в WS-OS и отвечает на /healthz.
@@ -23,7 +23,7 @@ firmware=${FIRMWARE:-bios}
 base=${HOST_PORT:-18480}
 ssh_port=$base http_port=$((base + 1)) seed_port=$((base + 2))
 accel=(-accel tcg -cpu max) slow=4
-[[ -w /dev/kvm ]] && accel=(-accel kvm -cpu host) slow=1
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] && accel=(-accel kvm -cpu host) slow=1
 
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 name=debian-13-genericcloud-amd64.qcow2
