@@ -82,7 +82,7 @@ halted() {
 }
 key=client
 console() {
-    timeout 120 ssh -F /dev/null -p "$((port + 1))" -o StrictHostKeyChecking=no \
+    timeout "${limit:-120}" ssh -F /dev/null -p "$((port + 1))" -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes \
         -o IdentitiesOnly=yes -i "$keys/$key" wsos@127.0.0.1 "$@"
 }
@@ -269,6 +269,7 @@ EOF
 stop
 truncate -s 1G "$work/c.img" # на фиксацию оценка просит до 32 КиБ на файл
 boot c1 "$work/c.img"
+limit=600 # эмулятор на занятом компьютере загружает столько файлов больше трёх минут
 many() { console volume ls ".apps/app/many/d$1" </dev/null | grep -Ec ' f[0-9]+$' || true; }
 out=$(console volume import --replace <"$work/many.tar") || fail "архив из 9000 файлов: $out"
 halted
@@ -289,6 +290,7 @@ app '/file?name=new.json&data=v3' >/dev/null || fail "запись после в
 out=$(console volume scrub </dev/null)
 grep -q "repaired 0 blocks" <<<"$out" || fail "проверка тома после возврата: $out"
 log_lacks "belonged to nothing" || fail "после возврата на томе лишние блоки"
+limit=
 echo "ok   том из 9000 файлов возвращается архивом и снимком"
 
 # --- «Потерян доступ по SSH»: образ с новым ключом на прежнем диске ------------
