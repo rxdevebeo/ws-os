@@ -14,7 +14,7 @@
   --steps ИМЕНА                часть сценария (через запятую)
   --idle СЕКУНД                простой с сердцебиениями
 """
-import argparse, json, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, json, re, shlex, subprocess, sys, time, urllib.parse, urllib.request
 
 SQL = ["bun", "bun-mysql", "pg", "mysql2"]
 MQ = ["amqp", "kafka"]
@@ -41,7 +41,9 @@ def get(path, base=None, timeout=60):
 
 
 def sh(command, *words):
-    r = subprocess.run(" ".join([command, *words]), shell=True, capture_output=True, text=True, timeout=240)
+    # Без оболочки: слова приходят и от служб стенда (номер лидера Kafka).
+    args = shlex.split(command) + [w for word in words for w in word.split()]
+    r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
     if r.returncode:
         raise Failed(f"{command} {' '.join(words)}: {r.stdout[-300:]}{r.stderr[-300:]}")
     return r.stdout.strip()
@@ -117,13 +119,23 @@ def restart():
     recovered("базы и брокер перезапущены")
 
 
+def leader_id():
+    """Номер лидера или пусто: слово уходит в команды стенда."""
+    answer = sh(a.backends, "leader stand")
+    if not re.fullmatch(r"[123]|none|", answer):
+        raise Failed(f"номер лидера: {answer[:80]!r}")
+    return answer.replace("none", "")
+
+
 def leader():
-    old = sh(a.backends, "leader stand")
+    old = leader_id()
+    if not old:
+        raise Failed("у темы нет лидера")
     sh(a.backends, f"kill kafka{old}")
     killed = time.time()
     try:
         # Поток считается после перевыбора: принятое до сбоя программа ещё разбирает.
-        while (new := sh(a.backends, "leader stand")) in (old, "none", ""):
+        while (new := leader_id()) in (old, ""):
             if time.time() - killed > a.recover:
                 raise Failed("лидер прежний")
             time.sleep(0.5)

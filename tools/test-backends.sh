@@ -68,9 +68,9 @@ done
 # теряет строки (`dropped N lines`).
 console="timeout 60 ssh -F /dev/null -p $((HOST_PORT + 1)) -i $work/ssh/client -o IdentitiesOnly=yes -o BatchMode=yes \
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=20 wsos@127.0.0.1"
-link() { echo "tools/qmp.py 127.0.0.1:$qmp set_link '{\"name\": \"$1\", \"up\": $2}'"; }
+link() { echo "python3 -I tools/qmp.py 127.0.0.1:$qmp set_link '{\"name\": \"$1\", \"up\": $2}'"; }
 python3 -I tools/backends/scenario.py --app "http://127.0.0.1:$app" --wave "http://127.0.0.1:$wave" --tight "http://127.0.0.1:$tight" \
     --backends "${backends[*]}" --cut "$(link nic1 false)" --mend "$(link nic1 true)" --hole "$(link n1 false)" --fill "$(link n1 true)" \
-    --log "$console log 2000 </dev/null" --idle "${IDLE:-75}" ${STEPS:+--steps "$STEPS"} || fail "сценарий"
+    --log "$console log 2000" --idle "${IDLE:-75}" ${STEPS:+--steps "$STEPS"} || fail "сценарий"
 ! grep -aq "EXCEPTION\|panic" "$log" || fail "ошибка в логе ядра"
 echo "ok   backends"

@@ -95,7 +95,24 @@ fi
 # Секреты владельца и ключ хоста — пустые каталоги: в тестовый образ не
 # попадает ничего из ~/.config/wsos.
 # Готовность и /healthz — на 8080: в рабочем образе этого сервера нет.
-YES=127.0.0.1 WSOS_BUILTIN_HTTP=1 SSH_PORT=$ssh_port SSH_USER=debian SSH_KEY=$keydir/key VPS_KNOWN_HOSTS=$work/known_hosts \
+fingerprint=$(ssh "${ssh_test[@]}" debian@127.0.0.1 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub' | cut -d' ' -f2)
+[[ $fingerprint == SHA256:* ]] || fail "отпечаток ключа хоста: $fingerprint"
+# Без отпечатка и с чужим — отказ до первого входа: в журнале сервера ничего.
+refused() { # refused ЧТО ТЕКСТ ОТПЕЧАТОК
+    local out before after
+    before=$(ssh "${ssh_test[@]}" debian@127.0.0.1 'sudo journalctl -b | grep -c "sshd.*Accepted"')
+    out=$(HOST_FINGERPRINT=$3 YES=127.0.0.1 SSH_PORT=$ssh_port SSH_USER=debian SSH_KEY=$keydir/key VPS_KNOWN_HOSTS=$work/known_hosts \
+        tools/vps-deploy.sh deploy 127.0.0.1 2>&1) && fail "$1: запись началась"
+    [[ $out == *"$2"* ]] || fail "$1: $out"
+    after=$(ssh "${ssh_test[@]}" debian@127.0.0.1 'sudo journalctl -b | grep -c "sshd.*Accepted"')
+    ((10#${after//[!0-9]/} == 10#${before//[!0-9]/} + 1)) || fail "$1: vps-deploy вошёл на сервер"
+    [[ ! -s $work/known_hosts ]] || fail "$1: ключ хоста закреплён"
+}
+refused "без отпечатка" "укажите HOST_FINGERPRINT" ""
+refused "чужой отпечаток" "отказ" "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+echo "ok   без отпечатка ключа хоста и с чужим — отказ до входа"
+
+HOST_FINGERPRINT=$fingerprint YES=127.0.0.1 WSOS_BUILTIN_HTTP=1 SSH_PORT=$ssh_port SSH_USER=debian SSH_KEY=$keydir/key VPS_KNOWN_HOSTS=$work/known_hosts \
     WSOS_SSH_DIR=$work/ssh WSOS_SECRETS_DIR=$work/secrets \
     tools/vps-deploy.sh deploy 127.0.0.1 "" "$firmware" | sed 's/^/     /'
 

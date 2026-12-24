@@ -40,6 +40,7 @@ label=wsos%3Drecovery
 STORE=${STORE:-data}
 [[ $STORE == data || $STORE == db ]] || { echo "STORE: data или db" >&2; exit 2; }
 work=$PWD/out/hetzner-recovery
+source tools/env.sh
 mkdir -p "$work"
 
 hapi() {
@@ -186,7 +187,7 @@ power() {
         check=$(app /check)
         [[ $check == ok ]] || die "сбой $cut ($how): integrity_check: $check"
         while read -r from to; do
-            got=$(app "/count?from=$from&to=$to")
+            got=$(number "$(app "/count?from=$from&to=$to")") || die "/count"
             ((got == to - from + 1)) || die "сбой $cut ($how): подтверждены $from..$to, на месте $got"
             n=$((n + got))
         done <"$work/acked.$cut"
@@ -231,12 +232,13 @@ with tempfile.TemporaryDirectory() as d, tarfile.open(sys.argv[1]) as tar:
     sys.exit(good != "ok" or rows < int(sys.argv[2].split()[0]))
 PY
     echo "ok   выгрузка на ходу: $((size / 1024)) КиБ за $t0 мс"
-    rows=$(app /count)
+    rows=$(number "$(app /count | cut -d' ' -f1)") || die "/count"
     console db import --replace <"$work/db.tar" || die "db import"
     sleep 5
     alive
     [[ $(app /check) == ok ]] || die "integrity_check после загрузки"
-    (($(app /count | cut -d' ' -f1) < ${rows% *})) || die "загрузка не вернула прежние данные"
+    size=$(number "$(app /count | cut -d' ' -f1)") || die "/count"
+    ((size < rows)) || die "загрузка не вернула прежние данные"
     echo "ok   загрузка: база из копии на месте"
 }
 

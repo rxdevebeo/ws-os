@@ -9,6 +9,7 @@
 #   disks=N         дисков Hetzner Volume (по умолчанию 1: том данных)
 # Переменные — как у tools/hetzner-recovery.sh (HETZNER_API_TOKEN, SSH_KEY,
 # LOCATION, TYPES).
+source tools/env.sh
 [[ -n ${HETZNER_API_TOKEN:-} || ! -f .env ]] || HETZNER_API_TOKEN=$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?HETZNER_API_TOKEN=["'\'']\?\([A-Za-z0-9]*\)["'\'']\?[[:space:]]*$/\2/p' .env | tail -n 1)
 [[ -n ${HETZNER_API_TOKEN:-} ]] || { echo "нет HETZNER_API_TOKEN" >&2; exit 1; }
 export HETZNER_API_TOKEN
@@ -35,7 +36,7 @@ console() {
         -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 -i "$work/ssh/client" "wsos@$ip" "$@" </dev/null
 }
 app() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "http://$ip:3000$1"; }
-metric() { console metrics | awk -v n="$1" '$1 == n { print $2 }'; }
+metric() { console metrics | metric_of "$1"; }
 
 up() {
     # Стенды, забытые прежними прогонами: платные.

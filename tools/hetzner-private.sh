@@ -108,9 +108,10 @@ run() {
     echo "ok   hetzner-private"
 }
 unreachable() {
-    local r
+    local r ms
     r=$(app "/code?host=$base")
-    [[ $r == "ENETUNREACH "* && ${r#* } -lt 2000 ]] || die "$1: соединение с базой: $r"
+    ms=$(number "${r#* }") || die "$1: ответ программы"
+    [[ $r == "ENETUNREACH "* && $ms -lt 2000 ]] || die "$1: соединение с базой: $r"
     app / 5 >/dev/null || die "$1: сайт не отвечает"
     say "$1: соединение с базой — $r мс, сайт отвечает"
 }

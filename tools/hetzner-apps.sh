@@ -132,10 +132,13 @@ alive() { # свой предел: общий ждёт до 20 минут
     say "приложение отвечает"
 }
 render() { # render МАНИФЕСТ КУДА: пароль и корневой сертификат стенда
-    local pw ca
+    local pw ca text
     pw=$(on "sed -n s/^PASSWORD=//p /srv/stand/.env") ca=$(on "base64 -w0 /srv/stand/tls/ca.pem")
-    [[ -n $pw && -n $ca ]] || die "нет пароля или сертификата стенда"
-    (umask 077; sed "s|{PASSWORD}|$pw|g; s|{CA}|$ca|g" "$1" >"$2")
+    # Ответ сервера — в манифест: ни кавычек, ни переводов строки.
+    [[ $pw =~ ^[A-Za-z0-9_-]+$ && $ca =~ ^[A-Za-z0-9+/]+=*$ ]] || die "нет пароля или сертификата стенда"
+    text=$(<"$1")
+    text=${text//"{PASSWORD}"/"$pw"}
+    (umask 077; printf '%s\n' "${text//"{CA}"/"$ca"}" >"$2")
 }
 deploy() {
     local m=${1:-manifests/apps-stand.toml}

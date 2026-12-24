@@ -58,6 +58,7 @@ label=wsos%3Dsmoke
 work=$PWD/out/cloud-smoke/$(date -u +%Y%m%d-%H%M)
 server= volume= ip= guard= src=
 
+source tools/env.sh
 hapi() {
     curl --silent --show-error --fail-with-body -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$HETZNER_API_TOKEN") \
         -H "Content-Type: application/json" ${3:+--data "$3"} "https://api.hetzner.cloud/v1$2"
@@ -156,10 +157,10 @@ alive() { # alive — до ответа приложения; секунды —
     done
     die "приложение не отвечает 400 с"
 }
-metric() { console metrics | awk -v k="$1" '$1 == k { print $2 }'; }
+metric() { console metrics | metric_of "$1"; }
 rows() { # rows — строки 1..40 на месте и база цела
     local got check
-    got=$(app "/count?from=1&to=40")
+    got=$(number "$(app "/count?from=1&to=40")") || die "$1: /count"
     ((got == 40)) || die "$1: строк 1..40 на месте $got"
     check=$(app /check)
     [[ $check == ok ]] || die "$1: integrity_check: $check"

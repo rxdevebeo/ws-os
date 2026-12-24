@@ -156,7 +156,7 @@ refused() { # refused ЧТО: оба семейства — ENETUNREACH сраз
     local host r
     for host in 10.7.0.1 fd00:7::1 10.7.9.9; do
         r=$(ask "code?host=$host")
-        [[ $r == "ENETUNREACH "* && ${r##* } -lt 2000 ]] || fail "$1: соединение с $host: $r"
+        [[ $r =~ ^ENETUNREACH\ (.*\ )?[0-9]{1,3}$|^ENETUNREACH\ (.*\ )?1[0-9]{3}$ ]] || fail "$1: соединение с $host: $r"
     done
     ask "" | grep -q private-net || fail "$1: сайт не отвечает"
 }

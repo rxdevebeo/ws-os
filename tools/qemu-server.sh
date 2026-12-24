@@ -78,7 +78,7 @@ log_settled() {
 
 # metric <имя> — значение счётчика из /metrics
 metric() {
-    curl --silent --fail --max-time 5 "$url/metrics" | awk -v name="$1" '$1 == name { print $2 }'
+    curl --silent --fail --max-time 5 "$url/metrics" | awk -v name="$1" '$1 == name && $2 ~ /^-?[0-9]+$/ { print $2 }'
 }
 
 # Спящее CPU 0 будит кадр, а не тик таймера: иначе под слабой нагрузкой ядро

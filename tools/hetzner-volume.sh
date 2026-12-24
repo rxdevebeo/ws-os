@@ -64,7 +64,7 @@ checked() { # checked ОТ ДО
     local out n
     out=$(app /check 120) || die "/check: $out"
     [[ $out == ok ]] || die "integrity_check: $out"
-    n=$(app "/count?from=$1&to=$2")
+    n=$(number "$(app "/count?from=$1&to=$2")") || die "/count"
     ((n == $2 - $1 + 1)) || die "строк $1..$2: $n"
 }
 clean() {
@@ -157,6 +157,7 @@ with open(disk, "rb", buffering=0) as f:
 print(left)
 P
     )
+    out=$(number "$out") || die "ответ rescue-системы"
     say "занято томом $t МиБ, участков диска по 1 МиБ с данными: $out"
     ((out < t + MB / 2)) || die "диск не освободил место"
     echo "ok   hetzner-volume"

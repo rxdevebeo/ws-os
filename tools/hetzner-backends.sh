@@ -178,7 +178,7 @@ scenario() {
     ip=$(address) db_ip=$(address db)
     local hole
     # Команды сценария — этот же файл: стенд и ключи уже известны.
-    hole="db_ip=$db_ip ip=$ip tools/hetzner-backends.sh"
+    hole="env db_ip=$db_ip ip=$ip bash tools/hetzner-backends.sh"
     python3 -I tools/backends/scenario.py --app "http://$ip:3000" --wave "http://$ip:3010" --tight "http://$ip:3020" \
         --backends "$hole services" --cut "$hole link down" --mend "$hole link up" --hole "$hole drop on" --fill "$hole drop off" \
         --log "$hole log" --idle "${IDLE:-75}" ${STEPS:+--steps "$STEPS"}

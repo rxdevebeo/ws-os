@@ -29,8 +29,11 @@
 #   SSH_USER=root     пользователь; не root — команды через sudo без пароля
 #                     (у облачных образов это пользователь по умолчанию)
 #   SSH_KEY=путь      ключ SSH; SSH_PORT — порт (по умолчанию 22)
-#   HOST_FINGERPRINT=SHA256:…  сверить ключ хоста при первом входе (иначе TOFU:
-#                     ключ закрепляется в VPS_KNOWN_HOSTS, по умолчанию
+#   HOST_FINGERPRINT=SHA256:…  отпечаток ключа хоста (на сервере:
+#                     ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub, из
+#                     консоли провайдера). deploy без него отказывается: в
+#                     образе — секреты. HOST_TOFU=1 — принять ключ без сверки.
+#                     Ключ закрепляется в VPS_KNOWN_HOSTS (по умолчанию
 #                     ~/.cache/wsos/vps_known_hosts)
 #   YES=HOST          подтверждение без вопроса (для скриптов и тестов)
 #   остальные — как у tools/hetzner.sh deploy (BUN, APP, MANIFEST, WSOS_TLS_*,
@@ -51,7 +54,7 @@ ssh_port=${SSH_PORT:-22}
 [[ $ssh_port =~ ^[0-9]+$ ]] || { echo "SSH_PORT: число" >&2; exit 2; }
 known=${VPS_KNOWN_HOSTS:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/vps_known_hosts}
 mkdir -p "$(dirname "$known")"
-ssh_opts=(-p "$ssh_port" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known" -o HashKnownHosts=no
+ssh_opts=(-p "$ssh_port" -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o HashKnownHosts=no
     -o HostKeyAlgorithms=ssh-ed25519 -o LogLevel=ERROR -o ConnectTimeout=10)
 [[ -n ${SSH_KEY:-} ]] && ssh_opts+=(-i "$SSH_KEY" -o IdentitiesOnly=yes)
 known_name=$host
@@ -61,18 +64,31 @@ sudo=
 
 remote() { ssh "${ssh_opts[@]}" "$user@$host" "$@"; }
 
-# Первый вход: закрепить ключ хоста и сверить его с HOST_FINGERPRINT до того,
-# как туда уйдёт образ с секретами.
+# Ключ хоста закрепляется и сверяется с HOST_FINGERPRINT до первого входа;
+# дальше ssh проверяет его строго.
 pin() {
-    remote true || { echo "$host не отвечает по SSH (или сменил ключ хоста — см. выше)" >&2; exit 1; }
-    [[ -n ${HOST_FINGERPRINT:-} ]] || return 0
-    local got
-    got=$(ssh-keygen -l -F "$known_name" -f "$known" 2>/dev/null | awk '/ED25519/ { print $3 }' | head -n 1)
-    [[ $got == "$HOST_FINGERPRINT" ]] || {
-        echo "ключ хоста $known_name: $got, ожидался $HOST_FINGERPRINT — отказ" >&2
-        ssh-keygen -q -R "$known_name" -f "$known" >/dev/null 2>&1 || true
-        exit 1
+    local got scan
+    [[ -z ${HOST_FINGERPRINT:-} || $HOST_FINGERPRINT == SHA256:* ]] || { echo "HOST_FINGERPRINT: SHA256:…" >&2; exit 2; }
+    [[ $cmd != deploy || -n ${HOST_FINGERPRINT:-} || ${HOST_TOFU:-} == 1 ]] || {
+        echo "укажите HOST_FINGERPRINT=SHA256:… (в консоли сервера: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub): в образе секреты; HOST_TOFU=1 — принять ключ без сверки" >&2
+        exit 2
     }
+    if ! ssh-keygen -F "$known_name" -f "$known" >/dev/null 2>&1; then
+        scan=$(ssh-keyscan -T 20 -p "$ssh_port" -t ed25519 "$host" 2>/dev/null) || true
+        [[ -n $scan ]] || { echo "$host не отвечает по SSH" >&2; exit 1; }
+        got=$(ssh-keygen -lf - <<<"$scan" 2>/dev/null | awk '{ print $2; exit }')
+        [[ -z ${HOST_FINGERPRINT:-} || $got == "$HOST_FINGERPRINT" ]] ||
+            { echo "ключ хоста $known_name: $got, ожидался $HOST_FINGERPRINT — отказ" >&2; exit 1; }
+        [[ -n ${HOST_FINGERPRINT:-} ]] || echo "ключ хоста $known_name принят без сверки: $got" >&2
+        printf '%s\n' "$scan" >>"$known"
+    elif [[ -n ${HOST_FINGERPRINT:-} ]]; then
+        got=$(ssh-keygen -l -F "$known_name" -f "$known" 2>/dev/null | awk '/ED25519/ { print $3; exit }')
+        [[ $got == "$HOST_FINGERPRINT" ]] || {
+            echo "ключ хоста $known_name: закреплён $got, ожидался $HOST_FINGERPRINT — отказ (забыть прежний: ssh-keygen -R '$known_name' -f '$known')" >&2
+            exit 1
+        }
+    fi
+    remote true || { echo "$host не отвечает по SSH (или сменил ключ хоста — см. выше)" >&2; exit 1; }
 }
 
 # Проба: строки «ключ=значение» для deploy и понятный человеку отчёт.
