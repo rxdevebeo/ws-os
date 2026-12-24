@@ -335,7 +335,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     // Выпуск со своего диска (подписанный) вместо контейнера образа.
     release::set_image_site(ramdisk.site);
-    let ramdisk = release::choose(ramdisk, nvme_releases, nvme_release_mirror);
+    let ramdisk = release::choose(
+        ramdisk,
+        nvme_releases,
+        nvme_release_mirror,
+        (&nvme_data, &nvme_mirror),
+    );
     // Ядро выпуска без его программ: программы образа с ним не проверяли.
     if chain::chosen().is_some() && release::running_slot().is_none() {
         log!(

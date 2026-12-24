@@ -1457,7 +1457,8 @@ fn start_checked(m: &'static Manifest) {
     }
     let refusal = os_epoch_refusal(crate::about::EPOCH)
         .or_else(|| format_refusal(m))
-        .or_else(|| crate::release::revoked_refusal().map(|why| ("release-revoked", why)));
+        .or_else(|| crate::release::revoked_refusal().map(|why| ("release-revoked", why)))
+        .or_else(|| crate::release::policy::refusal().map(|why| ("release", why)));
     if let Some((kind, why)) = refusal {
         log!("apps", "ERROR: {why}: no programs started");
         crate::audit::record(kind, &why);

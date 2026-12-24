@@ -220,7 +220,8 @@ Each procedure is recorded in the signed journal.
 - **Signed releases.** Ed25519 keys, optionally on a FIDO2 device that asks for a
   touch per release. A code-only key for CI or an AI agent can change program
   files but not rights, migrations or the kernel. A release can be bound to named
-  servers (`release_target`).
+  servers (`release_target`). The same rules apply when a release is stored and when
+  it is booted, so a rewritten release disk does not get around them.
 - **The console has no shell.** Login is by key only. Each key has rights, an
   expiry, allowed addresses and hourly rate limits. A key can only propose an
   action it has no right to perform; another key confirms it. A stolen console

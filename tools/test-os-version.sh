@@ -5,7 +5,8 @@
 #   - ядро выпуска с другим соглашением `chain` — отказ;
 #   - эпоха безопасности: после подтверждённой загрузки ядра с эпохой 2 ядро с
 #     эпохой 1 не записать, на него не откатиться, и к ядру образа — тоже;
-#   - образ с эпохой 1 на том же томе программ не запускает.
+#   - образ с эпохой 1 на том же томе программ не запускает, а ядро выпуска с
+#     эпохой 1 (возвращён старый диск выпусков) управления не получает.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
@@ -111,6 +112,8 @@ echo "ok   версия новее, незнакомый ключ и чужое 
 store old || fail "ядро той же эпохи: $out"
 reboot
 out=$(console release confirm) || fail "release confirm: $out"
+log_settled
+cp "$work/releases.img" "$work/releases-old.img"
 store fixed || fail "ядро с эпохой 2: $out"
 reboot
 wait_log "chain: starting kernel" 5 || fail "ядро выпуска не запущено"
@@ -131,3 +134,12 @@ RELEASE_DISK='' WSOS_EXPECT_ERROR="$below" boot "$image"
 wait_log "$below.*no programs started" 30 || fail "ядро образа запустило программы: $(grep -a 'apps:' "$log" | tail -4)"
 grep -q "$below" <<<"$(console status)" || fail "status молчит: $(console status)"
 echo "ok   образ с эпохой 1 на том же томе программ не запускает и говорит почему"
+
+# Прежний диск выпусков, где подтверждён слот с ядром эпохи 1.
+kill "$qemu"
+wait "$qemu" 2>/dev/null || true
+below="security epoch 1 of \(its\|the\) kernel is below 2"
+RELEASE_DISK=$work/releases-old.img WSOS_EXPECT_ERROR="$below" boot "$image"
+wait_log "release: ERROR: $below" 30 || fail "ядро выпуска эпохи 1 не отвергнуто: $(grep -a 'release:' "$log" | tail -4)"
+grep -aq "chain: starting kernel" "$log" && fail "ядро выпуска эпохи 1 получило управление"
+echo "ok   ядро выпуска с эпохой 1 на томе с эпохой 2 не запускается"

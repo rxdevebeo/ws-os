@@ -8,6 +8,9 @@
 #     загружается; отзыв переживает перезагрузку;
 #   - ключ только для кода (release/code.pub): те же права — принят и
 #     работает, другой манифест — отказ с перечнем, отзыв — отдельно;
+#   - то же при загрузке: на диск выпусков записал другой образ, у которого
+#     ключ кода — рабочий; слот не загружен, работает образ;
+#   - unrestricted в выпуске при образе без него — слот не загружен;
 #   - откат в слот, подписанный отозванным ключом: слот отброшен при
 #     загрузке, работает выпуск запасного.
 set -euo pipefail
@@ -144,6 +147,47 @@ wait_log "release: slot B: release .*trial boot 1 of 2 .*signature ok" 30 || fai
 runs v2 || fail "программа выпуска, подписанного ключом кода, не запущена"
 out=$(console release confirm </dev/null) || fail "release confirm после ключа кода: $out"
 echo "ok   ключ только для кода: тот же манифест — принят и работает, другая программа, бюджет и эпоха — отказ"
+
+# Диск выпусков переписан мимо release set этого сервера. Копии дисков: дальше
+# тест идёт с прежних.
+log_settled
+kill $qemu
+wait $qemu 2>/dev/null || true
+cp "$releases" "$work/releases2.img"
+cp "$work/data.img" "$work/data2.img"
+cp -r "$secrets" "$keys/loose"
+rm "$keys/loose/release/"*.pub
+cp "$keys/code.pub" "$keys/loose/release/ed25519.pub"
+export RELEASE_DISK=$work/releases2.img DATA_DISK=$work/data2.img SECRETS=$keys/loose
+boot
+store wider code || fail "образ с ключом кода вместо рабочего: $out"
+reboot
+wait_log "release: slot A: release .*trial boot 1 of 2" 30 || fail "wider не пробуется: $(grep -a 'release' "$log")"
+out=$(console release confirm </dev/null) || fail "release confirm wider: $out"
+export SECRETS=$secrets
+why="release set of this server did not accept it"
+WSOS_EXPECT_ERROR=$why boot
+wait_log "release: ERROR: .*$why" 5 && wait_log "slot A: slot kept, image bundle for this boot" 5 ||
+    fail "выпуск ключа кода, записанный другим образом, загружен: $(grep -a 'release' "$log")"
+runs factory || fail "вместо чужого выпуска не работает образ"
+grep -aq "user: v2\[" "$log" && fail "запущена программа чужого выпуска"
+echo "ok   выпуск ключа кода, записанный на диск мимо release set, не загружается: работает образ"
+
+# Образ без unrestricted: выпуск с ним подписан рабочим ключом, но не годится.
+store v2 release || fail "release set v2: $out"
+sed 's/^profile = .*/profile = "bun"/' "$work/factory.toml" >"$work/strict.toml"
+export MANIFEST=$work/strict.toml
+why="profile unrestricted is for test images only"
+WSOS_EXPECT_ERROR=$why boot
+wait_log "release: ERROR: .*$why" 5 || fail "unrestricted в выпуске загружен: $(grep -a 'release' "$log")"
+grep -aq "user: v2\[" "$log" && fail "запущена программа unrestricted"
+echo "ok   выпуск с unrestricted при образе без него не загружается"
+
+export MANIFEST=$work/factory.toml RELEASE_DISK=$releases DATA_DISK=$work/data.img
+boot
+wait_log "release: slot B: release .*signature ok" 30 || fail "принятый выпуск ключа кода не загружен: $(grep -a 'release' "$log")"
+runs v2 || fail "программа принятого выпуска ключа кода не запущена"
+echo "ok   принятый выпуск ключа кода загружается и после подтверждения"
 
 out=$(console release key revoke </dev/null) || fail "release key revoke без отпечатка: $out"
 grep -q "or the code-only key: release key revoke $code_fp" <<<"$out" || fail "предпросмотр молчит о ключе кода: $out"

@@ -598,6 +598,9 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
             .into_iter()
             .filter_map(|n| Some((n, volume::kernel_file(n)?)))
             .collect();
+        // Без записи о принятом выпуск ключа кода не загрузился бы.
+        let accepted = crate::release::policy::ACCEPTED_FILE;
+        kept.extend(volume::kernel_unchecked(accepted).map(|data| (accepted, data)));
         // Ключи входа — действующие: отзывы с тома ([`unverified`]) и сделанное
         // с консоли, пока машина заперта. Отозванный ключ образа не должен
         // заработать снова.

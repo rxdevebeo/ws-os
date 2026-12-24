@@ -33,8 +33,8 @@
 //!   ключ — новым образом; отзыв переживает и его, если ключ тот же.
 //! - Третий, необязательный, — `release/code.pub`: им подписывают только код.
 //!   [`set`] принимает такой выпуск, лишь когда его манифест и ядро те же, что
-//!   у работающего. При загрузке сравнивать уже не с чем: слоты пишет только
-//!   `set`.
+//!   у работающего. При загрузке он годится, если `set` его принимал
+//!   (`release/policy.rs`).
 //!
 //! - Слой базы (этап 15, `wsos_manifest::bundle`): выпуск со ссылкой
 //!   `base` несёт архив базы за контейнером. Подпись — по контейнеру, база —
@@ -61,6 +61,8 @@ use wsos_manifest::bundle::{self as bnd, BaseRef};
 use wsos_manifest::release::{self as rel, Choice, Hash, Header, SshSig, slot_name};
 use wsos_store::{BLOCK, BlockBuf as _, Disk as _, Probe, Store};
 use wsos_manifest::commands::{Code, Refusal};
+
+pub mod policy;
 
 // Подпись пишется в один блок слота. Граница считается в `split_signature`.
 const _: () = assert!(rel::MAX_SIGNATURE <= BLOCK);
@@ -90,8 +92,8 @@ struct State {
 /// томе данных держит отзыв и тогда (аудит 2026-12-14, п. 3.2).
 pub const REVOKED_FILE: &str = "release-revoked";
 
-/// Текст `.wsos/release-revoked`: ключ в hex на строку.
-fn revoked_text(keys: &[[u8; 32]]) -> Vec<u8> {
+/// Текст служебного файла из ключей или хешей: по одному в hex на строку.
+fn hashes_text(keys: &[[u8; 32]]) -> Vec<u8> {
     let mut text = String::new();
     for k in keys {
         for b in k {
@@ -107,19 +109,19 @@ fn revoked_text(keys: &[[u8; 32]]) -> Vec<u8> {
 /// выпусков (аудит 16.12, H11).
 pub fn merged_revoked(archive: &[u8]) -> Vec<u8> {
     let mut all = volume_revoked();
-    for k in parse_revoked(archive) {
+    for k in parse_hashes(archive) {
         if !all.contains(&k) {
             all.push(k);
         }
     }
-    revoked_text(&all)
+    hashes_text(&all)
 }
 
 fn volume_revoked() -> Vec<[u8; 32]> {
-    crate::volume::kernel_file(REVOKED_FILE).map_or_else(Vec::new, |t| parse_revoked(&t))
+    crate::volume::kernel_file(REVOKED_FILE).map_or_else(Vec::new, |t| parse_hashes(&t))
 }
 
-fn parse_revoked(text: &[u8]) -> Vec<[u8; 32]> {
+fn parse_hashes(text: &[u8]) -> Vec<[u8; 32]> {
     let hex = |s: &str| -> Option<[u8; 32]> {
         let mut k = [0u8; 32];
         if s.len() != 64 {
@@ -149,18 +151,44 @@ struct Facts {
     /// Ядро, с которым выпуск загрузится; `None` — ядро образа.
     kernel: Option<[u8; 32]>,
     floors: rel::Floors,
+    fit: Fit,
+}
+
+/// Годится ли выпуск этому серверу (`policy.rs`).
+#[derive(Clone, Copy)]
+struct Fit {
+    /// Не назначен другому и без `unrestricted`, чужого образу.
+    ours: bool,
+    /// Те же манифест и ядро, что у образа.
+    as_image: bool,
+}
+
+impl Fit {
+    fn of(m: Option<&wsos_manifest::Manifest>, own_kernel: bool) -> Fit {
+        Fit {
+            ours: m.is_some_and(|m| policy::foreign(m).is_none()),
+            as_image: m.is_some_and(|m| policy::as_image(m, own_kernel)),
+        }
+    }
 }
 
 static FACTS: IrqMutex<alloc::vec::Vec<Facts>> =
     IrqMutex::new("release facts", alloc::vec::Vec::new());
 
-fn learn(sha256: [u8; 32], key: [u8; 32], kernel: Option<[u8; 32]>, floors: rel::Floors) -> Facts {
+fn learn(
+    sha256: [u8; 32],
+    key: [u8; 32],
+    kernel: Option<[u8; 32]>,
+    floors: rel::Floors,
+    fit: Fit,
+) -> Facts {
     const MAX: usize = 8;
     let new = Facts {
         sha256,
         key,
         kernel,
         floors,
+        fit,
     };
     let mut all = FACTS.lock();
     all.retain(|f| f.sha256 != sha256);
@@ -178,7 +206,9 @@ fn learn_from(r: &crate::bundle::Ramdisk, sha256: [u8; 32], key: [u8; 32]) -> Fa
         .and_then(|t| core::str::from_utf8(t).ok())
         .and_then(|t| wsos_manifest::Manifest::parse(t).ok());
     let kernel = kernel_change(r.kernel_ref).unwrap_or(None);
-    learn(sha256, key, kernel, floors_of(manifest.as_ref(), kernel.map(|_| epoch_of(r.needs))))
+    let floors = floors_of(manifest.as_ref(), kernel.map(|_| epoch_of(r.needs)));
+    let fit = Fit::of(manifest.as_ref(), r.kernel_ref.is_some());
+    learn(sha256, key, kernel, floors, fit)
 }
 
 fn floors_of(m: Option<&wsos_manifest::Manifest>, os_epoch: Option<u32>) -> rel::Floors {
@@ -288,6 +318,11 @@ async fn slot_kernel(slot: u8) -> Result<Option<[u8; 32]>, &'static str> {
     };
     if trust.revoked.contains(&facts.key) || trust.keys.kind(&facts.key).is_none() {
         return Err("signed by a revoked key");
+    }
+    // Ядру чужого выпуска ключ хранилища не открывают.
+    let code = trust.keys.only_code(&facts.key);
+    if !facts.fit.ours || (code && !facts.fit.as_image && !policy::accepted(&facts.sha256)) {
+        return Err(policy::REFUSED);
     }
     let f = facts.floors;
     if crate::apps::floor_refusal(f.data_format, f.release_epoch)
@@ -736,7 +771,10 @@ pub fn choose(
     image: crate::bundle::Ramdisk,
     nvme: crate::nvme::Selection,
     secondary: crate::nvme::Selection,
+    volume: (&crate::nvme::Selection, &crate::nvme::Selection),
 ) -> crate::bundle::Ramdisk {
+    policy::set_image(image.manifest);
+    let mut volume = policy::Volume::new(volume.0, volume.1);
     let Some(keys) = trusted_keys() else {
         return image;
     };
@@ -841,7 +879,7 @@ pub fn choose(
         // Ошибка ввода-вывода или нехватка памяти — не повод стирать слот
         // (FAILURES О6): повтор, а если не вышло — образ только на эту
         // загрузку, слот остаётся. Стирается он за подпись и формат.
-        let mut loaded = load(&mut st, slot);
+        let mut loaded = load(&mut st, slot, &mut volume);
         for _ in 0..2 {
             match &loaded {
                 Err(e) if transient(e) => {
@@ -850,7 +888,7 @@ pub fn choose(
                         "WARNING: slot {}: {e}: retrying",
                         slot_name(slot)
                     );
-                    loaded = load(&mut st, slot);
+                    loaded = load(&mut st, slot, &mut volume);
                 }
                 _ => break,
             }
@@ -885,6 +923,17 @@ pub fn choose(
                 log!(
                     "release",
                     "WARNING: slot {}: {e} after 3 attempts: slot kept, image bundle for this boot",
+                    slot_name(slot)
+                );
+                break;
+            }
+            // Действующий слот остаётся: причина может быть и в томе (возвращён
+            // старый диск), и в образе. Пробный — забыт, как не прошедший
+            // подпись: работает прежний выпуск.
+            Err(policy::REFUSED) if !trial => {
+                log!(
+                    "release",
+                    "WARNING: slot {}: slot kept, image bundle for this boot",
                     slot_name(slot)
                 );
                 break;
@@ -1142,9 +1191,13 @@ fn verify((sig, kind): &(SshSig, KeyKind), digest: &[u8]) -> Result<(), &'static
 }
 
 /// Слот в память (непрерывные кадры) с проверкой подписи.
-fn load(st: &mut State, slot: u8) -> Result<(crate::bundle::Ramdisk, [u8; 32]), &'static str> {
-    let first = load_slot(st, slot);
-    if first.is_ok() {
+fn load(
+    st: &mut State,
+    slot: u8,
+    volume: &mut policy::Volume,
+) -> Result<(crate::bundle::Ramdisk, [u8; 32]), &'static str> {
+    let first = load_slot(st, slot, volume);
+    if first.is_ok() || matches!(first, Err(policy::REFUSED)) {
         return first;
     }
     let peer = match &st.disk.disk {
@@ -1153,7 +1206,7 @@ fn load(st: &mut State, slot: u8) -> Result<(crate::bundle::Ramdisk, [u8; 32]), 
     };
     let Some(peer) = peer else { return first };
     let original = core::mem::replace(&mut st.disk.disk, blk::Device::Nvme(peer));
-    let second = load_slot(st, slot);
+    let second = load_slot(st, slot, volume);
     st.disk.disk = original;
     if second.is_ok() {
         log!(
@@ -1169,7 +1222,11 @@ fn load(st: &mut State, slot: u8) -> Result<(crate::bundle::Ramdisk, [u8; 32]), 
     }
 }
 
-fn load_slot(st: &mut State, slot: u8) -> Result<(crate::bundle::Ramdisk, [u8; 32]), &'static str> {
+fn load_slot(
+    st: &mut State,
+    slot: u8,
+    volume: &mut policy::Volume,
+) -> Result<(crate::bundle::Ramdisk, [u8; 32]), &'static str> {
     let len = st.header.slots[usize::from(slot)].len;
     if len == 0 || len.div_ceil(BLOCK as u64) + 1 > st.slot_blocks {
         return Err("bad length");
@@ -1196,6 +1253,14 @@ fn load_slot(st: &mut State, slot: u8) -> Result<(crate::bundle::Ramdisk, [u8; 3
         if want.is_some_and(|w| w != sha256) {
             return Err("container SHA-256 does not match the disk header");
         }
+        let candidate = policy::Candidate {
+            manifest: r.manifest,
+            needs: r.needs,
+            own_kernel: r.kernel.is_some() || r.kernel_ref.is_some(),
+            sha256,
+            only_code: trust.keys.only_code(&sig.0.key),
+        };
+        policy::at_boot(&candidate, volume)?;
         Ok((r, sha256))
     });
     if r.is_err() {
@@ -1344,7 +1409,8 @@ pub async fn stage() -> Result<Staged, Refusal> {
     // Только контейнер: база — работающая (сверяется ниже по ссылке).
     let pages = app_len.div_ceil(BLOCK as u64);
     let base = crate::memory::map_scattered(pages).ok_or("no memory for the release")?;
-    let r = stage_in(&mut dev, &sig, start, base, pages, app_len).await;
+    let only_code = key.keys.only_code(&sig.0.key);
+    let r = stage_in(&mut dev, &sig, only_code, start, base, pages, app_len).await;
     match r {
         Ok((layers, sha256, manifest)) if want.is_none_or(|w| w == sha256) => Ok(Staged {
             slot,
@@ -1448,6 +1514,7 @@ async fn read_container(
 async fn stage_in(
     dev: &mut blk::Device,
     sig: &(SshSig, KeyKind),
+    only_code: bool,
     start: u64,
     base: u64,
     pages: u64,
@@ -1462,6 +1529,17 @@ async fn stage_in(
 > {
     let (container, sha256) = read_container(dev, sig, start, base, pages, app_len).await?;
     let r = crate::bundle::sections(base, app_len);
+    let candidate = policy::Candidate {
+        manifest: r.manifest,
+        needs: r.needs,
+        own_kernel: r.kernel_ref.is_some(),
+        sha256,
+        only_code,
+    };
+    if let Some(why) = candidate.refusal_now() {
+        crate::audit::record("release", &alloc::format!("refused: {why}"));
+        return Err(Code::BadRelease.with(why));
+    }
     if kernel_change(r.kernel_ref)? != crate::chain::chosen().map(|c| c.kernel) {
         return Err(Code::NeedsReboot.with(
             "the kernel differs from the running one: apply with a reboot (ssh HOST reboot)",
@@ -2129,7 +2207,7 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
         }
         let all = st.revoked();
         drop(g);
-        crate::volume::write_kernel_file(REVOKED_FILE, || revoked_text(&all))
+        crate::volume::write_kernel_file(REVOKED_FILE, || hashes_text(&all))
             .await
             .map_err(|e| {
                 Code::Failed.with(alloc::format!(
@@ -2224,7 +2302,7 @@ pub async fn revoke(confirm: Option<&str>) -> Result<String, Refusal> {
         all.push(work);
     }
     drop(g);
-    let saved = crate::volume::write_kernel_file(REVOKED_FILE, || revoked_text(&all)).await;
+    let saved = crate::volume::write_kernel_file(REVOKED_FILE, || hashes_text(&all)).await;
     if header_full && saved.is_err() {
         return Err(Code::Failed.with(
             "the revocation list on the release disk is full and the volume is not writable: nothing revoked",
@@ -2898,11 +2976,8 @@ pub async fn set_held(
             "no readable manifest in the release: the release is not stored",
         ));
     }
-    // Выпуск для другого сервера: имя — из секретов образа, выпуск его не меняет.
-    let own = crate::secrets::get("release/target");
-    let own = own.and_then(|t| core::str::from_utf8(t).ok());
-    let target = manifest.as_ref().map_or(&[][..], |m| &m.release_target);
-    if let Some(why) = wsos_manifest::target_refusal(own, target) {
+    // Те же правила — при каждой загрузке слота.
+    if let Some(why) = manifest.as_ref().and_then(policy::foreign) {
         crate::audit::record("release", &alloc::format!("refused: {why}"));
         return Err(Code::BadRelease.with(alloc::format!("{why}: the release is not stored")));
     }
@@ -2930,6 +3005,7 @@ pub async fn set_held(
             "the release has no kernel, and the running kernel came with a release: add it (wsos deploy --kernel FILE) or go back to the kernel of the image (release set --image-kernel): the release is not stored",
         ));
     }
+    let fit = Fit::of(manifest.as_ref(), kernel.is_some());
     // Ключ только для кода: права и ядро меняет человек полным ключом.
     let only_code = key.keys.only_code(&sig.0.key);
     if only_code {
@@ -2953,17 +3029,11 @@ pub async fn set_held(
             )));
         }
     }
-    // Программа без фильтра вызовов — для стендов: её приносит образ, а не
-    // выпуск (аудит 2026-12-21, П-7).
-    if !crate::apps::get().is_some_and(|m| m.programs.iter().any(|p| p.process.profile.is_unrestricted()))
-        && let Some(p) = manifest
-            .as_ref()
-            .and_then(|m| m.programs.iter().find(|p| p.process.profile.is_unrestricted()))
-    {
-        return Err(Code::BadRelease.with(alloc::format!(
-            "{}: profile unrestricted is for test images only: the release is not stored",
-            p.process.name
-        )));
+    // Загрузка узнает принятое по записи на томе.
+    if only_code && !fit.as_image && !crate::volume::mounted() {
+        return Err(Code::BadRelease.with(
+            "signed by the code-only key (release/code.pub), but the manifest or the kernel is not the one of the image, and without a data volume this server cannot remember that it accepted the release\na person signs it with the working key: the release is not stored",
+        ));
     }
     // Правки конфигов с консоли, которых новый выпуск не знает.
     let mut configs = match &manifest {
@@ -3054,6 +3124,13 @@ pub async fn set_held(
     let len = app_len + base_ref.map_or(0, |r| r.len);
     let sha256: [u8; 32] = core::mem::take(&mut w.container).finalize().into();
     let (signer, full_id) = (sig.0.key, id.clone());
+    if only_code && !fit.as_image {
+        detached(policy::accept(sha256)).await.map_err(|e| {
+            Code::Failed.with(alloc::format!(
+                "the volume did not take the record that the release is accepted (error {e}): the release is not stored"
+            ))
+        })?;
+    }
     // Своей задачей: записанному выпуску нужен и срок (`arm_expiry`).
     detached(async move {
         let turn = CHANGE.lock().await;
@@ -3066,7 +3143,7 @@ pub async fn set_held(
         st.header.slots[usize::from(slot)].floors = Some(floors);
         drop(g);
         save_header(&turn, old).await?;
-        learn(sha256, signer, kernel, floors);
+        learn(sha256, signer, kernel, floors, fit);
         arm_expiry(slot);
         Ok::<_, Refusal>(())
     })

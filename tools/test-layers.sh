@@ -212,6 +212,25 @@ wait_log "release: slot A: release $id, trial boot 1 of 2" 60 || fail "отка�
 runs v2 || fail "после отката не работает v2"
 echo "ok   release rollback: проба отменена; после подтверждения v3 — снова v2 из слота A"
 
+# То же назначение проверяет загрузка: диск выпусков записал другой образ.
+cp -r "$secrets" "$work/other"
+echo "prod-1 production" >"$work/other/release/target"
+sed 's/^release_target = .*/release_target = ["production"]/' "$work/v3.toml" >"$work/foreign.toml"
+wsos_bundle "$work/foreign.img" --rootfs "$work/v2app" --base "$work/base" --manifest "$work/foreign.toml" >/dev/null || fail "wsos bundle"
+sign "$work/foreign.img"
+sed -i 's/^release_target = .*/release_target = ["production", "testing"]/' "$work/factory.toml"
+# Выпуски на диске — для testing: и образу другого сервера они не годятся.
+why="this server is prod-1, production\|this one is prod-1, production"
+SECRETS=$work/other WSOS_EXPECT_ERROR=$why boot
+wait_log "release: ERROR: .*\($why\)" 5 || fail "чужой выпуск загружен: $(grep -a release "$log")"
+runs factory || fail "вместо чужого выпуска не работает образ"
+out=$(cat "$work/foreign.img.sig" "$work/foreign.img" "$work/foreign.img.base" | console release set) || fail "выпуск production: $out"
+log_settled
+why="this server is test-1, testing\|this one is test-1, testing"
+WSOS_EXPECT_ERROR=$why boot
+wait_log "release: ERROR: .*\($why\)" 5 || fail "выпуск production загружен: $(grep -a release "$log")"
+echo "ok   выпуск для другого сервера, уже лежащий на диске, не загружается"
+
 cat "$log".boot* "$log" >"$work/all.log"
 for e in "release rollback: " "keys key add role=deploy"; do
     grep -aq "audit: [0-9]* [0-9]* [0-9]* $e" "$work/all.log" || fail "нет записи журнала: $e"

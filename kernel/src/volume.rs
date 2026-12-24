@@ -132,6 +132,13 @@ pub fn place_kernel_file(name: &str, data: &[u8]) -> Result<(), i64> {
     Ok(())
 }
 
+/// То же без проверки подписи: только для запертой машины.
+pub fn kernel_unchecked(name: &str) -> Option<Vec<u8>> {
+    let mut out = kernel_raw(name)??;
+    cut_seal(&mut out);
+    Some(out)
+}
+
 /// Файлы без подписи: журнал дописывается на месте, и ядро из него ничего не
 /// берёт; копии ключа хранилища — то, без чего подпись не проверить.
 fn unsigned(name: &str) -> bool {
@@ -230,17 +237,20 @@ fn seal_key() -> Option<wsos_vault::Zeroizing<[u8; 32]>> {
     )))
 }
 
+/// Снимает подпись с `data`, не проверяя.
+fn cut_seal(data: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let at = data.len().checked_sub(SEAL_LEN)?;
+    if !data[at..].starts_with(SEAL) {
+        return None;
+    }
+    let tag = data.split_off(at + SEAL.len());
+    data.truncate(at);
+    Some(tag)
+}
+
 /// Снимает подпись с `data` и проверяет её.
 fn unseal(name: &str, data: &mut Vec<u8>) -> Seal {
-    let at = data
-        .len()
-        .checked_sub(SEAL_LEN)
-        .filter(|&at| data[at..].starts_with(SEAL));
-    let tag = at.map(|at| {
-        let tag = data.split_off(at + SEAL.len());
-        data.truncate(at);
-        tag
-    });
+    let tag = cut_seal(data);
     let Some(key) = seal_key() else {
         return Seal::NoKey;
     };
@@ -648,6 +658,98 @@ fn errno(e: Error) -> i64 {
         Error::NoMemory => -12, // ENOMEM
         _ => -5,                // EIO
     }
+}
+
+/// Что видно на томе до монтирования ([`early`]).
+pub enum Early {
+    /// Диска с томом нет.
+    Absent,
+    /// Диск есть, но это ядро его не прочитало.
+    Unread,
+    /// Служебные файлы в порядке имён запроса, без проверки подписи; `None` —
+    /// файла нет.
+    Files(Vec<Option<Vec<u8>>>),
+}
+
+/// Читает служебные файлы `names` с тома до его монтирования, ничего на диск
+/// не записывая: ими ядро образа решает, запускать ли ядро выпуска.
+pub fn early(nvme: &crate::nvme::Selection, mirror: &crate::nvme::Selection, names: &[&str]) -> Early {
+    let mut own: Vec<blk::Device> = Vec::new();
+    let mut unread = false;
+    for selection in [nvme, mirror].into_iter().flatten() {
+        match selection {
+            Ok((disk, _)) => own.push(blk::Device::Nvme(disk.clone())),
+            Err(_) => unread = true,
+        }
+    }
+    // Том — на NVMe или среди общих дисков, как в [`select_single`].
+    let mut shared = if nvme.is_none() { blk::disks() } else { Vec::new() };
+    let mut best: Option<(u64, Vec<Option<Vec<u8>>>)> = None;
+    let disks = own.iter_mut().chain(shared.iter_mut().map(|f| &mut f.disk));
+    for disk in disks {
+        match Store::probe(disk) {
+            Ok(probe) if disks::ours(&probe) => {}
+            Ok(Probe::Damaged) => {
+                unread = true;
+                continue;
+            }
+            Ok(_) | Err(Error::Invalid(_)) => continue,
+            Err(_) => {
+                unread = true;
+                continue;
+            }
+        }
+        let files = Store::mount(disk, guard).and_then(|store| {
+            let mut store = store.ok_or(Error::Corrupt("no store"))?;
+            let files: Result<Vec<_>, Error> =
+                names.iter().map(|name| early_file(&mut store, disk, name)).collect();
+            Ok((store.generation(), files?))
+        });
+        match files {
+            // У зеркала верна половина, где фиксаций больше.
+            Ok(files) if best.as_ref().is_none_or(|b| b.0 < files.0) => best = Some(files),
+            Ok(_) => {}
+            Err(e) => {
+                log!("volume", "WARNING: the volume is not readable before the mount: {e:?}");
+                unread = true;
+            }
+        }
+    }
+    if nvme.is_none() {
+        blk::give_back(shared);
+    }
+    match best {
+        Some((_, files)) => Early::Files(files),
+        None if unread => Early::Unread,
+        None => Early::Absent,
+    }
+}
+
+/// Служебные файлы, которые нужны до монтирования, коротки.
+const MAX_EARLY: u64 = 4 * BLOCK as u64;
+
+fn early_file(
+    store: &mut Store,
+    disk: &mut blk::Device,
+    name: &str,
+) -> Result<Option<Vec<u8>>, Error> {
+    let id = match store.resolve(&alloc::format!("{KERNEL_DIR}{name}")) {
+        Ok(id) => id,
+        Err(Error::NotFound) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = store.row(id)?.len;
+    if len > MAX_EARLY {
+        return Err(Error::Corrupt("a file of the kernel is too long"));
+    }
+    let mut out = alloc::vec![0; len as usize];
+    for (page, part) in out.chunks_mut(BLOCK).enumerate() {
+        let mut data = storage::empty_block();
+        store.read_page(disk, id, page as u32, &mut data)?;
+        part.copy_from_slice(&data[..part.len()]);
+    }
+    cut_seal(&mut out);
+    Ok(Some(out))
 }
 
 /// Монтирует том (манифест с `volume = true`).
