@@ -854,7 +854,7 @@ const fn net6(a: u128, prefix: u8) -> Cidr {
 }
 
 /// Области [`scope`].
-const SCOPES: [Cidr; 11] = [
+const SCOPES: [Cidr; 14] = [
     net4([127, 0, 0, 0], 8),
     net4([169, 254, 0, 0], 16),
     net4([0, 0, 0, 0], 8),
@@ -864,6 +864,12 @@ const SCOPES: [Cidr; 11] = [
     // и AWS по IPv6 (`fd00:ec2::254`, аудит 2026-12-16, H9).
     net4([100, 100, 100, 200], 32),
     net6(0xfd00_0ec2 << 96 | 0x254, 128),
+    // Azure: настройки машины, её сертификаты и DNS (к DNS ведёт своё правило).
+    net4([168, 63, 129, 16], 32),
+    // Метаданные по IPv6: Google Cloud (`fd20:ce::254`) и Oracle Cloud
+    // (`fd00:c1::a9fe:a9fe`).
+    net6(0xfd20_00ce << 96 | 0x254, 128),
+    net6(0xfd00_00c1 << 96 | 0xa9fe_a9fe, 128),
     net6(1, 128),
     net6(0, 128),
     net6(0xfe80 << 112, 10),

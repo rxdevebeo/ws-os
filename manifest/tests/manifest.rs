@@ -180,7 +180,13 @@ fn outbound_scoped_addresses() {
     assert!(wsos_manifest::scope(ip("8.8.8.8")).is_none());
     assert!(wsos_manifest::scope(ip("10.0.0.1")).is_none());
     // Метаданные облака вне link-local (аудит 2026-12-16, H9).
-    for meta in ["fd00:ec2::254", "100.100.100.200"] {
+    for meta in [
+        "fd00:ec2::254",
+        "100.100.100.200",
+        "168.63.129.16",
+        "fd20:ce::254",
+        "fd00:c1::a9fe:a9fe",
+    ] {
         assert!(wsos_manifest::scope(ip(meta)).is_some(), "{meta}");
         assert!(!allows("*:80", meta, 80), "*:80 -> {meta}");
     }
