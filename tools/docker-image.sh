@@ -78,6 +78,7 @@ stage() {
         { read -r base; read -r _; } < <(tools/rootfs-layers.sh "$rootfs")
         mkdir -p "$dir"
         cp -a "$base/." "$dir/"
+        cp "$base.components" "$dir.components"
     done
 
     cp tools/qemu.sh tools/netlab.py "$opt/tools/"

@@ -18,6 +18,9 @@ layer=$rootfs.app
 rm -rf "$base" "$layer"
 cp -al "$rootfs" "$base"
 rm -rf "$base/app"
+# Состав базы (tools/components.py) — рядом с каталогом, не внутри.
+rm -f "$base.components"
+[[ ! -f $rootfs.components ]] || cp "$rootfs.components" "$base.components"
 mkdir -p "$layer"
 # APP_DIR может быть на другой ФС (рабочая копия): тогда копия, а не ссылки.
 cp -al "$app" "$layer/app" 2>/dev/null || { rm -rf "$layer/app"; cp -a "$app" "$layer/app"; }

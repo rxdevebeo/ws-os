@@ -11,6 +11,9 @@
 #     с правильной — записан;
 #   - база лежит в конце слота: выпуск с той же базой в тот же слот пишется
 #     без неё, загрузка читает её оттуда;
+#   - состав: `release components` образа и выпуска, wsos audit против подставной
+#     базы (tools/osv-mock.py) находит старое в базе и в приложении, после
+#     выпуска с новой базой — нет, а без ответа базы — код 2, не «чисто»;
 #   - release rollback: отмена непробованного выпуска; после подтверждения
 #     нового — проба прежнего из другого слота.
 set -euo pipefail
@@ -45,6 +48,10 @@ echo factory >"$work/app/etc/marker"
 cp "$hello" "$work/base2/bin/hello"
 head -c 100000 /dev/urandom >"$work/base2/bin/blob"
 echo v2 >"$work/v2app/version"
+printf 'components 1\nbase Alpine:v3.24 openssl 3.5.0-r0\nbase ? bin/hello -\n' >"$work/base.components"
+printf 'components 1\nbase Alpine:v3.24 openssl 3.5.9-r0\n' >"$work/base2.components"
+mkdir -p "$work/v2app/node_modules/old-thing"
+echo '{"name":"old-thing","version":"1.0.0"}' >"$work/v2app/node_modules/old-thing/package.json"
 for name in factory v2 v3; do
     cat >"$work/$name.toml" <<EOF
 volume = true
@@ -60,7 +67,17 @@ done
 
 export ROOTFS=$work/app BASE=$work/base SECRETS=$secrets MANIFEST=$work/factory.toml MEMORY=1G TIMEOUT=300 \
     DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
-trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
+osv_port=$((HOST_PORT + 50))
+python3 -I tools/osv-mock.py "$osv_port" "$work/osv.log" &
+osv=$!
+trap 'kill $osv $qemu 2>/dev/null || true; wait $osv $qemu 2>/dev/null || true' EXIT
+audit() { # audit КОД [КЛЮЧИ] — вывод в $out
+    local want=$1 code=0
+    shift
+    out=$(WSOS_OSV_URL=${OSV_URL:-http://127.0.0.1:$osv_port} WSOS_SSH_KEY=$keys/ci WSOS_SSH_PORT=$((HOST_PORT + 1)) \
+        WSOS_SSH_INSECURE=1 tools/wsos audit "$@" 2>&1) || code=$?
+    [[ $code == "$want" ]] || fail "wsos audit $*: код $code вместо $want: $out"
+}
 ssh_base=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
     -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes)
 console() { timeout 120 ssh "${ssh_base[@]}" -i "$keys/client" wsos@127.0.0.1 "$@"; }
@@ -102,6 +119,8 @@ runs factory || fail "программа образа (/bin/hello из базы)
 out=$(console release </dev/null)
 grep -q "^base [0-9a-f]\{12\} [0-9]* KiB in memory" <<<"$out" || fail "release: $out"
 echo "ok   образ: база проверена по SHA-256, программа из базы запущена"
+out=$(console release components </dev/null) || fail "release components: $out"
+[[ $out == "$(cat "$work/base.components")" ]] || fail "состав образа: $out"
 
 out=$(console key add "role=deploy expires=never $(cat "$keys/ci.pub")" </dev/null) || fail "key add role=deploy: $out"
 grep -q "^key add role=deploy SHA256:" <<<"$out" || fail "key add: $out"
@@ -142,6 +161,24 @@ boot
 wait_log "release: slot A: release $id, trial boot 1 of 2" 60 || fail "выпуск не загрузился: $(grep -a 'release\|bundle' "$log")"
 wait_log "bundle: base [0-9a-f]*: [0-9]* KiB, SHA-256 ok" 10 || fail "база выпуска не проверена"
 runs v2 || fail "программа выпуска не запущена"
+audit 1 wsos@127.0.0.1
+grep -q "2 components checked, 2 vulnerabilities (2 with a fix), 0 accepted" <<<"$out" || fail "audit: $out"
+grep -q "openssl 3.5.0-r0 (base): CVE-2099-1, fixed in 3.5.9-r0" <<<"$out" || fail "audit, база: $out"
+grep -q "old-thing 1.0.0 (app): CVE-2099-2 HIGH, fixed in 1.0.1" <<<"$out" || fail "audit, приложение: $out"
+grep -q "NOT checked, origin unknown: bin/hello" <<<"$out" || fail "audit, неизвестное: $out"
+grep -q $'\x1b' <<<"$out" && fail "audit пропустил управляющий знак в терминал"
+grep -q "127.0.0.1\|v2app" "$work/osv.log" && fail "в базу ушло лишнее: $(cat "$work/osv.log")"
+components=$out
+audit 1 --release .wsos/deploy/release.img
+[[ ${out#*:} == "${components#*:}" ]] || fail "файл выпуска и сервер разошлись: $out"
+printf 'CVE-2099-1 openssl 2099-01-01 test\nGHSA-test-old old-thing 2099-01-01 test\n' >"$work/accept.txt"
+audit 0 wsos@127.0.0.1 --accept "$work/accept.txt"
+sed -i 's/^\(GHSA.*\)2099-01-01/\12026-01-01/' "$work/accept.txt"
+audit 1 wsos@127.0.0.1 --accept "$work/accept.txt"
+grep -q "old-thing.*the acceptance has expired" <<<"$out" || fail "просроченная запись: $out"
+OSV_URL=http://127.0.0.1:1 audit 2 wsos@127.0.0.1
+grep -q "vulnerabilities" <<<"$out" && fail "без базы — отчёт: $out"
+echo "ok   состав: wsos audit находит старое в базе и в приложении; срок принятой записи; без ответа базы — код 2"
 # Программа выпуска (hello) выходит с кодом 7 — для ядра это падение: минуту
 # (boot::QUIET_MS) выпуск нездоров, и ключ выкатки его не подтверждает (L1
 # аудита 16 декабря); потом — подтверждает.
@@ -202,6 +239,9 @@ echo "ok   та же база в конце слота: записан толь�
 reboot
 wait_log "release: slot B: release $v3, trial boot 1 of 2" 60 || fail "v3 не загрузился: $(grep -a release "$log")"
 runs v3 || fail "программа v3 не запущена"
+audit 0 wsos@127.0.0.1
+grep -q "1 components checked, 0 vulnerabilities" <<<"$out" || fail "audit после обновления: $out"
+echo "ok   после выпуска с новой базой wsos audit уязвимостей не находит"
 out=$(console release confirm </dev/null) || fail "confirm v3: $out"
 # Откат подтверждённого: проба прежнего из слота A.
 out=$(WSOS_SSH_KEY=$keys/ci WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_INSECURE=1 tools/wsos rollback wsos@127.0.0.1 --no-reboot 2>&1) ||

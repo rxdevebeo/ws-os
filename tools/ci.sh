@@ -50,6 +50,7 @@ python_tests() {
         python3 "tools/$test.py"
     done
     python3 -I tools/audit.py --self-test
+    python3 -I tools/components.py --self-test
 }
 
 # Состав образа записан: ни один файл блокировки сборка не изменит, а

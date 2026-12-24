@@ -26,7 +26,9 @@ macro_rules! say_raw {
     }};
 }
 
+mod audit;
 mod bundle;
+mod components;
 mod configs;
 mod console;
 mod dev;
@@ -198,6 +200,16 @@ Deployment and operations (HOST: address or user@address of the SSH console):
   wsos logs HOST [N|-f]                kernel and program log (default -f)
   wsos rollback HOST [--no-reboot]     previous release (or cancel the trial)
   wsos confirm HOST                    confirm a trial release
+  wsos audit HOST... [--hosts FILE] [--release FILE] [--accept FILE]
+             [--fixable] [--private PREFIX]...
+      known vulnerabilities in what the servers run: the packages of the base and
+      of the application, as the release lists them, against the OSV database
+      (osv.dev). This computer asks (needs curl), the server does not; only
+      names and versions of packages are sent, --private: not those that begin
+      with PREFIX. --hosts: a server per line, as in tools/fleet.py. --release:
+      a release file (.wsos/deploy/release.img after a deployment). --accept:
+      lines \"ID PACKAGE YYYY-MM-DD REASON\", ignored until that day.
+      Exit code 0: none, 1: found (--fixable: found and a fix is out), 2: not everything could be checked
   wsos config edit HOST PROGRAM PATH   edit a config file of a program (config = [...]
       in the manifest) without a release: opens it in VISUAL or EDITOR, shows
       the difference, sends it; the server checks it (config_check), restarts
@@ -235,6 +247,10 @@ fn main() -> ExitCode {
             eprintln!("wsos: {msg}");
             ExitCode::FAILURE
         }
+        Err(Failure::Unchecked(msg)) => {
+            eprintln!("wsos: {msg}");
+            ExitCode::from(2)
+        }
         Err(Failure::Quiet) => ExitCode::FAILURE,
     }
 }
@@ -242,6 +258,8 @@ fn main() -> ExitCode {
 enum Failure {
     Usage(String),
     Error(String),
+    /// Проверить не удалось: код 2, чтобы cron отличал его от находок.
+    Unchecked(String),
     /// Код 1 без сообщения: всё уже сказано (`dev report` с отказами).
     Quiet,
 }
@@ -458,6 +476,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
             ["edit", host, program, path] => Ok(configs::edit(host, program, path)?),
             _ => Err(usage("config edit HOST PROGRAM PATH")),
         },
+        "audit" => audit_cmd(&Args::parse_with(rest, &["release", "hosts", "accept", "private"], &["fixable"])?),
         "confirm" => Ok(console::confirm(Args::parse(rest, &[])?.one("HOST")?)?),
         "backup" => {
             let a = Args::parse_with(rest, &["snapshot"], &["data-only"])?;
@@ -700,6 +719,36 @@ fn bundle_cmd(a: &Args) -> Result<(), Failure> {
     let w = bundle::write(Path::new(out), spec)?;
     say!("{}", w.summary);
     Ok(())
+}
+
+fn audit_cmd(a: &Args) -> Result<(), Failure> {
+    let listed = match a.flag("hosts") {
+        Some(path) => fs::read_to_string(path).map_err(|e| Failure::Unchecked(format!("{path}: {e}")))?,
+        None => String::new(),
+    };
+    let mut hosts = a.positional.clone();
+    // Тот же файл, что у tools/fleet.py: адрес — первое слово строки.
+    hosts.extend(
+        listed
+            .lines()
+            .filter_map(|l| l.split('#').next().unwrap_or_default().split_whitespace().next()),
+    );
+    let release = a.flag("release").map(Path::new);
+    if hosts.is_empty() && release.is_none() {
+        return Err(usage("audit: HOST, --hosts FILE or --release FILE"));
+    }
+    let o = audit::Options {
+        hosts,
+        release,
+        accept: a.flag("accept").map(Path::new),
+        private: a.flags.iter().filter(|(n, _)| *n == "private").map(|(_, v)| *v).collect(),
+        fixable: a.on("fixable"),
+    };
+    match audit::audit(&o) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure::Quiet),
+        Err(e) => Err(Failure::Unchecked(e)),
+    }
 }
 
 fn deploy(a: &Args) -> Result<(), Failure> {

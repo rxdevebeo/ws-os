@@ -4,6 +4,9 @@
 # соглашения profiles (manifest/src/base.rs). Зовут его сценарии *-rootfs.sh
 # последним шагом; файл каждый раз пишется заново.
 #
+# Затем tools/components.py пишет рядом с деревом ROOTFS.components — точный
+# состав базы для `wsos audit`.
+#
 # Ревизия растёт, когда при той же версии среды меняется состав её базы:
 # библиотеки, настройки, файлы рядом с ней.
 set -euo pipefail
@@ -48,3 +51,4 @@ profiles=$(sed -n 's/^pub const PROFILES: u32 = \([0-9]*\);$/\1/p' "$repo/manife
     echo "profiles $profiles"
 } >"$rootfs/etc/wsos-base.new"
 mv -f "$rootfs/etc/wsos-base.new" "$rootfs/etc/wsos-base"
+python3 -I "$repo/tools/components.py" "$rootfs"

@@ -75,6 +75,13 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 static STAGED: IrqMutex<Vec<(u32, crate::release::Staged)>> =
     IrqMutex::new("staged releases", Vec::new());
 
+/// Состав живого поколения, если оно подменено на ходу; `None` — работает
+/// загруженное.
+pub fn components() -> Option<Option<alloc::sync::Arc<[u8]>>> {
+    let live = apps::live();
+    STAGED.lock().iter().find(|(g, _)| *g == live).map(|(_, s)| s.components.clone())
+}
+
 /// Прежнее поколение на время пробы подменённого выпуска: к нему
 /// возвращается [`revert`].
 struct Previous {

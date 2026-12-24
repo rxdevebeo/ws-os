@@ -274,6 +274,9 @@ echo "ok   изменение доступа к SSH ждёт подтвержд�
 
 export work keys base HOST_PORT
 export -f deploy
+# Состав выпуска меняется вместе с ним и без перезагрузки.
+mkdir -p "$work/app/node_modules/live-check"
+echo '{"name":"live-check","version":"2.0.0"}' >"$work/app/node_modules/live-check/package.json"
 out=$(under_load bash -c 'deploy b --live')
 grep -q "release [0-9a-f]* is live" <<<"$out" || fail "deploy b: $out"
 only_200 "$out" || fail "под нагрузкой не все ответы 200: $(grep '^RESULT' <<<"$out")"
@@ -285,6 +288,8 @@ wait_log "swap: kv: not changed, keeps running" 30 || fail "нет строки 
 log_has "audit: .*live with another manifest: .*program api" || fail "в журнале нет расширения прав"
 out=$(console release manifest </dev/null)
 grep -q "GREETING=two" <<<"$out" || fail "release manifest: $out"
+out=$(console release components </dev/null)
+grep -qx "app npm live-check 2.0.0" <<<"$out" && grep -q "^base npm bun " <<<"$out" || fail "release components: $out"
 echo "ok   новый манифест под нагрузкой: $(grep '^RESULT' <<<"$(under_load true)")"
 
 for ((i = 0; i < 90 * slow; i++)); do

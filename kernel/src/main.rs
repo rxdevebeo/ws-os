@@ -359,6 +359,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Её база в памяти: выпуск с той же базой может её не нести.
     release::set_running_base(ramdisk.base);
     release::set_running_parts(ramdisk.manifest, ramdisk.site);
+    release::set_running_components(ramdisk.components);
     apps::init(ramdisk.manifest);
     boot::set_image(ramdisk.id, ramdisk.manifest);
     // Адрес машины из секрета `net/ipv4` важнее ключей манифеста: секрет

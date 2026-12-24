@@ -183,6 +183,7 @@ commands:
   boot confirm this boot is good now (otherwise when healthy after 5 min)
   release      signed releases: slots, which is running, trial boots
   release manifest  the manifest in effect, as is
+  release components  packages and versions in the release in effect (for wsos audit)
   release set  new release from stdin: cat r.img.sig r.img [r.base] | ssh HOST release set
                (the base layer may be left out when the running one has the same;
                --live: then apply it without a reboot, as release live;
@@ -582,7 +583,7 @@ async fn run(out: &mut Out<'_, '_>, command: &str) -> Result<u32, ()> {
     let mut exact = json;
     let done = match admitted {
         Ok(call) => {
-            exact |= matches!(call.command.id, Id::StateExport | Id::ReleaseManifest | Id::ConfigGet);
+            exact |= matches!(call.command.id, Id::StateExport | Id::ReleaseManifest | Id::ReleaseComponents | Id::ConfigGet);
             // Предложение ничего не меняет, остальное — чужой шаг для плана.
             if call.command.effect != commands::Effect::Read
                 && !matches!(call.command.id, Id::Propose | Id::PlanPropose | Id::Reject)
@@ -1213,6 +1214,7 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             );
         }
         Id::ReleaseManifest => text = crate::release::manifest_text()?,
+        Id::ReleaseComponents => text = crate::release::components_text()?,
         Id::Signals => text = crate::signals::text(),
         Id::Signal => text = crate::signals::command(command).await?,
         Id::Out => {

@@ -23,9 +23,43 @@ file: a command that does not exist cannot get in here.
 | Counters | `ssh HOST metrics` |
 | Why the machine rebooted | `ssh HOST boot` |
 | Who changed what | `ssh HOST journal` |
+| Known vulnerabilities in what runs | `tools/wsos audit HOST` |
 
 To watch from outside, poll `/.wsos/healthz`. To receive warnings by webhook,
 use the program `wsos-out` ([EGRESS.md](EGRESS.md)).
+
+**Known vulnerabilities.** A release carries the list of packages it was built
+from: runtimes and libraries of the base, packages of the application.
+`tools/wsos audit HOST` reads that list from the server
+(`ssh HOST release components`) and asks the [OSV](https://osv.dev) database about it. Your computer
+asks, the server does not: it needs no way out for this, and it never updates
+itself. Run it daily from cron or CI; a key with `role=deploy` is enough:
+
+```sh
+tools/wsos audit --hosts servers.txt --accept accepted.txt --fixable
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Nothing found |
+| 1 | Vulnerabilities found; with `--fixable`, only if a fixed version is out |
+| 2 | Not everything could be checked: no answer from a server or from the database |
+
+- `servers.txt` has a server per line. `accepted.txt` has the findings you looked
+  into, each with a last day and a reason:
+  `CVE-2026-1234 openssl 2027-03-01 no QUIC here`. After that day the finding is
+  reported again.
+- Only names and versions of packages leave your computer. `--private @company/`
+  keeps names with that beginning back.
+- `NOT checked, origin unknown` lists programs and libraries whose origin the
+  build could not tell, and WordPress plugins and themes, which OSV does not
+  cover: follow their news yourself.
+- The kernel is not on the list: `ssh HOST version` names its version.
+- The list is only as honest as the server. If you suspect a break-in, check the
+  file you deployed: `tools/wsos audit --release .wsos/deploy/release.img`.
+
+The fix is a normal release: update the package in the application, or this
+repository for the base, and deploy.
 
 ## Deploy and roll back
 
@@ -107,7 +141,7 @@ docker build -f tools/docker/Dockerfile --target artifacts -o artifacts .
 
 build the commands with `cargo build --release -p wsos-cli -p wsos-image`, and
 set `WSOS_REPO` to the checkout, `WSOS_KERNEL` to `artifacts/wsos-kernel`,
-`WSOS_BASE` to `artifacts/bun.base` and `WSOS_IMAGE_TOOL` to the built
+`WSOS_BASE` to `artifacts/bun.base` (keep `bun.base.components` beside it) and `WSOS_IMAGE_TOOL` to the built
 `wsos-image`. QEMU must be installed; on Windows `WSOS_QEMU` names it. `wsos
 deploy` takes the same base from `--base`.
 

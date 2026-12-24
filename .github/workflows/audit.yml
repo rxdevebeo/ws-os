@@ -1,0 +1,43 @@
+# Известные уязвимости раз в сутки: крейты и закреплённые пакеты
+# (tools/audit.py) и состав каждой базы программ (tools/audit-bases.sh). Код не
+# менялся, а запись о нём появилась — обычный CI этого не видит. Красный прогон
+# — есть исправление, которого у нас нет, или проверка не состоялась.
+name: vulnerabilities
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pins:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: python3 -I tools/audit.py
+
+  bases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        base: [bun, node, php, frankenphp, mariadb, python, ruby]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Пакеты системы свежие: glibc и Python попадают в базу отсюда.
+      - name: Current system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl binutils gcc libc6-dev python3 python3.12 tzdata libaio1t64 liburing2 libnuma1 libncurses6
+      - name: User namespaces for the Ruby chroot
+        if: matrix.base == 'ruby'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: tools/audit-bases.sh "$BASE_NAME"
+        env:
+          BASE_NAME: ${{ matrix.base }}

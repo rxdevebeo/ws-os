@@ -225,6 +225,7 @@ pub mod base;
 pub mod bundle;
 pub mod capture;
 pub mod commands;
+pub mod components;
 pub mod configs;
 pub mod contracts;
 pub mod dns;

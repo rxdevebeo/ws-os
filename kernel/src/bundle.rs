@@ -32,6 +32,8 @@ pub struct Ramdisk {
     pub kernel_ref: Option<&'static [u8]>,
     /// Что выпуску нужно от системы (`wsos_manifest::needs`).
     pub needs: Option<&'static [u8]>,
+    /// Состав выпуска (`wsos_manifest::components`).
+    pub components: Option<&'static [u8]>,
     /// Отпечаток содержимого контейнера (SHA-256 разделов, hex; `boot.rs`).
     pub id: Option<&'static [u8]>,
     /// Слой базы (архив cpio за контейнером), проверенный по ссылке.
@@ -48,6 +50,8 @@ pub struct Layers {
     pub archives: alloc::vec::Vec<&'static [u8]>,
     /// Время файлов базы; без базы — пусто.
     pub base_times: &'static [u8],
+    /// Состав выпуска, если сборка его записала.
+    pub components: Option<&'static [u8]>,
 }
 
 impl Ramdisk {
@@ -60,6 +64,7 @@ impl Ramdisk {
             kernel: None,
             kernel_ref: None,
             needs: None,
+            components: None,
             id: None,
             base: None,
             base_error: None,
@@ -72,6 +77,7 @@ impl Ramdisk {
         Layers {
             archives: base.into_iter().chain(self.rootfs).collect(),
             base_times: base.map_or(&[], |_| self.base_times),
+            components: self.components,
         }
     }
 }
@@ -145,6 +151,9 @@ pub fn sections(addr: u64, len: u64) -> Ramdisk {
             "kernel.ref" => out.kernel_ref = Some(&bytes[off as usize..(off + size) as usize]),
             wsos_manifest::needs::SECTION => {
                 out.needs = Some(&bytes[off as usize..(off + size) as usize]);
+            }
+            wsos_manifest::components::SECTION => {
+                out.components = Some(&bytes[off as usize..(off + size) as usize]);
             }
             BASE_TIMES => out.base_times = &bytes[off as usize..(off + size) as usize],
             "base" | wsos_manifest::configs::SECTION => {}

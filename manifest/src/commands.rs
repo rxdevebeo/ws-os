@@ -290,6 +290,7 @@ commands! {
 
     Release "release" "" Release Read Nothing Agent Own;
     ReleaseManifest "release manifest" "" Release Read Nothing Human Text;
+    ReleaseComponents "release components" "" Release Read Nothing Agent Text;
     ReleaseSet "release set" "[--live [--exclusive]] [--hold] [--image-kernel] [--config release | keep] < RELEASE" Release Undo Programs Approve Outcome;
     ReleaseLive "release live" "[--exclusive] [--hold] [--config release | keep]" Release Undo Programs Approve Outcome;
     ReleaseConfirm "release confirm" "" Release Final Nothing Approve Outcome;

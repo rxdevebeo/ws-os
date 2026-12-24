@@ -23,6 +23,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use wsos_manifest::bundle::BASE_TIMES;
+use wsos_manifest::components;
 
 pub const ALIGN: usize = 4096;
 const MAGIC: &[u8; 8] = b"WSOSBNDL";
@@ -379,14 +380,28 @@ pub fn base_archive(base: &Path) -> Result<Base, String> {
         c.tree(base, b"", |_| false)?;
         let times = c.apart.take().unwrap_or_default();
         let archive = c.finish();
-        return Ok(Base { archive, times });
+        return Ok(Base { archive, times, components: listed(base)? });
     }
     let data = fs::read(base).map_err(|e| format!("--base {}: {e}", base.display()))?;
     names(&data).map_err(|e| format!("--base {}: {e}", base.display()))?;
     Ok(Base {
         archive: data,
         times: Vec::new(),
+        components: listed(base)?,
     })
+}
+
+/// Состав базы — файл `БАЗА.components` рядом с каталогом или архивом
+/// (`tools/components.py`).
+fn listed(base: &Path) -> Result<Option<String>, String> {
+    // `база/` и `база` — один каталог.
+    let path = suffixed(&base.components().collect::<PathBuf>(), ".components");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    components::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(text))
 }
 
 /// Слой базы.
@@ -395,6 +410,8 @@ pub struct Base {
     pub archive: Vec<u8>,
     /// Раздел [`BASE_TIMES`]; пусто или нули — времени нет.
     pub times: Vec<u8>,
+    /// Состав базы; `None` — сборка его не записала.
+    pub components: Option<String>,
 }
 
 impl Base {
@@ -403,6 +420,9 @@ impl Base {
         let mut out = vec![("base", base_ref(&self.archive))];
         if self.times.iter().any(|&b| b != 0) {
             out.push((BASE_TIMES, self.times.clone()));
+        }
+        if let Some(text) = &self.components {
+            out.push((components::SECTION, text.clone().into_bytes()));
         }
         out
     }
@@ -414,10 +434,10 @@ pub fn names(data: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
 }
 
 /// Запись архива: имя и данные.
-type Entry<'a> = (&'a [u8], &'a [u8]);
+pub type Entry<'a> = (&'a [u8], &'a [u8]);
 
 /// Записи архива; оборванный или чужой файл — ошибка.
-fn entries(data: &[u8]) -> Result<Vec<Entry<'_>>, &'static str> {
+pub fn entries(data: &[u8]) -> Result<Vec<Entry<'_>>, &'static str> {
     const HEAD: usize = 110;
     const CUT: &str = "the base archive is cut off or damaged";
     if !data.starts_with(b"070701") {
@@ -556,6 +576,26 @@ impl Spec {
         Ok(())
     }
 
+    /// Состав приложения — к составу базы. После [`set_base`](Self::set_base).
+    pub fn add_components(&mut self, app: &[String]) {
+        let at = self.sections.iter().position(|(n, _)| *n == components::SECTION);
+        let mut text = match at {
+            Some(i) => String::from_utf8_lossy(&self.sections.remove(i).1).into_owned(),
+            None => format!("{}\nbase ? base-without-a-list -\n", components::HEADER),
+        };
+        let base = text.len();
+        for line in app {
+            text.push_str(line);
+            text.push('\n');
+        }
+        if text.len() as u64 > components::MAX_SECTION {
+            // Молча обрезанный список сошёл бы за полный.
+            text.truncate(base);
+            text.push_str("app ? list-of-packages-is-too-long -\n");
+        }
+        self.add(components::SECTION, text.into_bytes());
+    }
+
     /// Слой базы: архив, ссылка на него и время его файлов.
     pub fn set_base(&mut self, base: Base) {
         self.sections.extend(base.sections());
@@ -651,6 +691,16 @@ pub fn write(out: &Path, mut spec: Spec) -> Result<Written, String> {
         base => {
             if let Some(base) = base {
                 place(&base_path, &[base], false)?;
+                // Готовый архив — тоже база для `--base`: её состав идёт с ней.
+                let list = suffixed(&base_path, ".components");
+                let of_base = spec.sections.iter().find(|(n, _)| *n == components::SECTION).map(|(_, d)| {
+                    let text = String::from_utf8_lossy(d);
+                    text.split_inclusive('\n').filter(|l| !l.starts_with("app ")).collect::<String>()
+                });
+                match of_base {
+                    Some(text) => place(&list, &[text.as_bytes()], false)?,
+                    None => drop(fs::remove_file(&list)),
+                }
             }
             place(out, &[&img], private)?;
         }
@@ -709,6 +759,7 @@ mod tests {
         spec.set_base(Base {
             archive: cpio(&[("app/a.conf", "old"), ("etc/b.conf", "b")]),
             times: Vec::new(),
+            components: None,
         });
         let text = config_section(&spec).unwrap().unwrap();
         let files = wsos_manifest::configs::parse_section(text.as_bytes()).unwrap();
@@ -738,6 +789,40 @@ mod tree_tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn components_of_the_base_and_the_app_make_one_section() {
+        let d = scratch("parts");
+        let base = d.join("base");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("x"), "1").unwrap();
+        let section = |spec: &Spec| {
+            let all: Vec<_> = spec.sections.iter().filter(|(n, _)| *n == components::SECTION).collect();
+            assert_eq!(all.len(), 1);
+            String::from_utf8(all[0].1.clone()).unwrap()
+        };
+        let mut spec = Spec::default();
+        spec.set_base(base_archive(&base).unwrap());
+        spec.add_components(&["app npm a 1".into()]);
+        assert_eq!(section(&spec), "components 1\nbase ? base-without-a-list -\napp npm a 1\n");
+        fs::write(d.join("base.components"), "components 1\nbase npm bun 1.0.0\n").unwrap();
+        // `база/` — тот же каталог.
+        let slash = PathBuf::from(format!("{}/", base.display()));
+        let mut spec = Spec::default();
+        spec.set_base(base_archive(&slash).unwrap());
+        spec.add_components(&["app npm a 1".into()]);
+        assert_eq!(section(&spec), "components 1\nbase npm bun 1.0.0\napp npm a 1\n");
+        spec.add_components(&vec!["app npm abcdefghij 1".to_string(); 20_000]);
+        assert!(section(&spec).ends_with("app npm a 1\napp ? list-of-packages-is-too-long -\n"));
+        // Архив базы несёт свой состав дальше, без приложения.
+        spec.add_components(&[]);
+        write(&d.join("r"), spec).unwrap();
+        let again = base_archive(&d.join("r.base")).unwrap();
+        assert_eq!(again.components.as_deref(), Some("components 1\nbase npm bun 1.0.0\n"));
+        fs::write(d.join("base.components"), "broken").unwrap();
+        assert!(base_archive(&base).is_err());
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// Слой приложения без копии: `archive(app, "app")` — тот же архив,

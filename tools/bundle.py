@@ -24,6 +24,9 @@
 Раздела "configs" (SHA-256 файлов из ключа config манифеста) этот скрипт не
 пишет: такой выпуск собирать командой wsos.
 
+Рядом с каталогом базы (без неё — с --rootfs) может лежать КАТАЛОГ.components
+(tools/components.py): он идёт в раздел "components" — состав для `wsos audit`.
+
 --sealed — без закрытых секретов (vault/, audit/, tls/, program/ и ключ хоста
 SSH): машина с TPM держит свои на томе, владелец передаёт их по SSH
 (tools/secrets-send.sh).
@@ -137,6 +140,13 @@ def main():
     sealed = "--sealed" in args
     date = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
     newest = min(int(date), 0xFFFFFFFF) if date.isdecimal() else 0xFFFFFFFF
+
+    def components(folder):
+        path = folder.rstrip("/") + ".components"
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                sections.append(("components", f.read()))
+
     i = 1
     while i < len(args):
         if args[i] == "--site" and i + 1 < len(args):
@@ -153,6 +163,7 @@ def main():
             sections.append(("base", f"{hashlib.sha256(base).hexdigest()} {len(base)}".encode()))
             if any(times):
                 sections.append(("base-times", struct.pack(f"<{len(times)}I", *times)))
+            components(args[i + 1])
             i += 2
         elif args[i] == "--append-base":
             append_base = True
@@ -162,6 +173,8 @@ def main():
         elif args[i] in ("--rootfs", "--secrets") and i + 1 < len(args):
             secret = args[i] == "--secrets"
             sections.append((args[i][2:], cpio_newc(args[i + 1], follow=secret, sealed=secret and sealed, newest=0 if secret else newest)))
+            if not secret and "--base" not in args:
+                components(args[i + 1])
             i += 2
         else:
             sys.exit(__doc__)

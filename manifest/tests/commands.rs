@@ -107,6 +107,7 @@ fn roles_over_the_whole_table() {
             "log",
             "release",
             "release manifest",
+            "release components",
             "release set",
             "release live",
             "release confirm",

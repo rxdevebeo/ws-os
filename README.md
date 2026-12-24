@@ -195,6 +195,9 @@ Each procedure is recorded in the signed journal.
   registers, IDT and GDT with a reference, and the kernel code and read-only data
   are re-hashed every few seconds. A mismatch ends in a crash report and a
   reboot.
+- **Known vulnerabilities.** A release lists the packages it was built from;
+  `wsos audit` checks the list of a running server against the OSV database from
+  the owner's computer or CI. The server itself neither asks nor updates.
 - **Scanners.** Knocks on closed ports, trap paths and foreign `Host` names are
   counted daily (`scanners`).
 

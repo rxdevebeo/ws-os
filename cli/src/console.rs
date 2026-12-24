@@ -653,6 +653,7 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         return Err(format!("--base: no directory or archive {}", d.base.display()));
     }
     let layer = bundle::app_layer(d.app)?;
+    let components = crate::components::app(&layer)?;
     if let Some(dir) = &d.tested {
         let app = crate::tested::app_hash(&layer);
         crate::tested::check(&crate::tested::sessions(dir), &app, &new).map_err(|e| {
@@ -705,6 +706,7 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
     }
     spec.add("manifest", text.clone().into_bytes());
     spec.set_base(bundle::base_archive(d.base)?);
+    spec.add_components(&components);
     spec.add_needs(&text)?;
     let w = bundle::write(&img, spec)?;
     eprintln!("{}", w.summary);

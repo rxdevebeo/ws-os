@@ -398,6 +398,31 @@ pub fn set_running_parts(manifest: Option<&'static [u8]>, site: Option<(u64, u64
     *RUNNING_PARTS.lock() = (manifest, site_bytes(site));
 }
 
+/// Состав того, что загружено (`main`); у подменённого на ходу — свой
+/// ([`Staged::components`]).
+static COMPONENTS: IrqMutex<Option<&'static [u8]>> = IrqMutex::new("release components", None);
+
+pub fn set_running_components(text: Option<&'static [u8]>) {
+    *COMPONENTS.lock() = text;
+}
+
+/// `release components`: состав работающего выпуска, как его записала сборка.
+pub fn components_text() -> Result<String, Refusal> {
+    let staged = crate::swap::components();
+    let boot = *COMPONENTS.lock();
+    let text = match &staged {
+        Some(own) => own.as_deref(),
+        None => boot,
+    };
+    let text = text.ok_or_else(|| {
+        Code::NotFound.with("the release does not list its components: build and deploy it with a newer wsos")
+    })?;
+    if text.len() as u64 > wsos_manifest::components::MAX_SECTION {
+        return Err(Code::NotFound.with("the list of components is too long"));
+    }
+    Ok(String::from_utf8_lossy(text).into_owned())
+}
+
 /// Сменился манифест в работе (подмена на ходу).
 pub fn set_running_manifest(text: &'static [u8]) {
     RUNNING_PARTS.lock().0 = Some(text);
@@ -974,6 +999,7 @@ pub fn choose(
                     kernel: r.kernel,
                     kernel_ref: r.kernel_ref,
                     needs: r.needs,
+                    components: r.components,
                 };
                 st.running = Some((slot, trial));
                 st.running_sha256 = Some(sha256);
@@ -1365,6 +1391,8 @@ pub struct Staged {
     pub sha256: [u8; 32],
     /// Манифест выпуска, если он не тот, что в работе.
     pub manifest: Option<crate::apps::Parsed>,
+    /// Состав выпуска: копия, чтобы ответ консоли не держал его кадры.
+    pub components: Option<alloc::sync::Arc<[u8]>>,
     base: u64,
     pages: u64,
 }
@@ -1414,6 +1442,7 @@ pub async fn stage() -> Result<Staged, Refusal> {
     match r {
         Ok((layers, sha256, manifest)) if want.is_none_or(|w| w == sha256) => Ok(Staged {
             slot,
+            components: layers.components.map(alloc::sync::Arc::from),
             layers,
             manifest,
             id: String::from(rel::short(&full_id)),
@@ -2682,6 +2711,11 @@ impl Writer {
                 "kernel.ref" => "kernel.ref",
                 wsos_manifest::needs::SECTION => wsos_manifest::needs::SECTION,
                 wsos_manifest::configs::SECTION => wsos_manifest::configs::SECTION,
+                wsos_manifest::components::SECTION
+                    if s.len > wsos_manifest::components::MAX_SECTION =>
+                {
+                    return Err(String::from("section components is too long"));
+                }
                 _ => continue,
             };
             // Манифест — для проверки формата данных (О9), прав и

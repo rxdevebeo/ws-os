@@ -49,10 +49,10 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     && { [ -x /root/.cache/wsos/bun-musl/bun-linux-x64-musl/bun ] || tools/fetch-musl.sh; } \
     && tools/docker-image.sh stage /staged \
     && /staged/opt/wsos/bin/wsos bundle /tmp/bun --base /staged/opt/wsos/base \
-    && mv /tmp/bun.base /staged/bun.base
+    && mv /tmp/bun.base /tmp/bun.base.components /staged/
 
 FROM scratch AS artifacts
-COPY --from=staged /staged/opt/wsos/kernel/wsos-kernel /staged/opt/wsos/image.lock /staged/bun.base /
+COPY --from=staged /staged/opt/wsos/kernel/wsos-kernel /staged/opt/wsos/image.lock /staged/bun.base /staged/bun.base.components /
 
 FROM system
 RUN export DEBIAN_FRONTEND=noninteractive \
