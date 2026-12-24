@@ -25,7 +25,9 @@ profile = "unrestricted"
 restart = false
 E2
 (
-    export ROOTFS=$root MANIFEST=$work/manifest.toml SMP=${SMP:-4} TIMEOUT=${TIMEOUT:-400}
+    # Память — с запасом: /tmp программы — её малая доля, а запись в несколько
+    # мегабайт должна поместиться.
+    export ROOTFS=$root MANIFEST=$work/manifest.toml SMP=${SMP:-4} TIMEOUT=${TIMEOUT:-400} MEMORY=${MEMORY:-1G}
     start_server file-calls
     say() { tr -d '\r' <"$log" | sed -n 's/.*file-calls\[[0-9]*\]: //p'; }
     for ((i = 0; i < 300; ++i)); do

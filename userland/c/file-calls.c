@@ -250,6 +250,80 @@ static void portions(void) {
     close(fd);
 }
 
+// ---- One position in two threads --------------------------------------------
+// A long write goes in pieces, but nobody sees or moves the position between
+// them: neither lseek nor read, wherever they are served.
+
+// Together they fit in the half of /tmp a program gets with 1 GiB of memory.
+enum { LONG = 5 << 19, WRITES = 2, HOLE = 24 << 20, ROUNDS = 20 };
+static int one_fd, one_reads, one_round;
+static atomic_int written;
+
+static void *long_writer(void *arg) {
+    char *data = arg;
+    for (int i = 0; i < WRITES; ++i) {
+        ssize_t n = write(one_fd, data, LONG);
+        if (n != LONG) {
+            printf("FAIL a write of %d bytes returned %zd (errno %d), round %d, write %d\n",
+                   LONG, n, errno, one_round, i);
+            fflush(stdout);
+            _exit(1);
+        }
+    }
+    atomic_store(&written, 1);
+    return NULL;
+}
+
+static void shared_position(void) {
+    char *data = malloc(LONG), byte;
+    CHECK(data);
+    memset(data, 'w', LONG);
+    for (int round = 0; round < ROUNDS; ++round) {
+        int reading = round % 2;
+        one_round = round;
+        CHECK((one_fd = open("position", O_CREAT | O_TRUNC | O_RDWR, 0600)) >= 0);
+        CHECK(ftruncate(one_fd, HOLE) == 0);
+        atomic_store(&written, 0);
+        pthread_t t;
+        CHECK(pthread_create(&t, NULL, long_writer, data) == 0);
+        one_reads = 0;
+        while (!atomic_load(&written))
+            if (!reading) {
+                off_t at = lseek(one_fd, 0, SEEK_CUR);
+                if (at % LONG != 0) {
+                    printf("FAIL position %ld in the middle of a write, round %d\n", (long)at, round);
+                    fflush(stdout);
+                    usleep(200000);
+                    _exit(1);
+                }
+            } else if (one_reads < 1 << 20) {
+                byte = 1;
+                CHECK(read(one_fd, &byte, 1) == 1 && byte == 0);
+                ++one_reads;
+            }
+        CHECK(pthread_join(t, NULL) == 0);
+        off_t end = lseek(one_fd, 0, SEEK_CUR);
+        CHECK(end == (off_t)LONG * WRITES + one_reads);
+        // The bytes of one write lie together.
+        long together = 0;
+        for (off_t at = 0; at < end;) {
+            ssize_t n = pread(one_fd, data, LONG, at);
+            CHECK(n > 0);
+            for (ssize_t i = 0; i < n && at < end; ++i, ++at)
+                if (data[i] == 'w') {
+                    ++together;
+                } else {
+                    CHECK(together % LONG == 0);
+                    together = 0;
+                }
+        }
+        CHECK(together % LONG == 0);
+        memset(data, 'w', LONG);
+        CHECK(close(one_fd) == 0 && unlink("position") == 0);
+    }
+    free(data);
+}
+
 // ---- Next to a neighbour that changes names --------------------------------
 
 static atomic_int stop;
@@ -482,6 +556,7 @@ int main(int argc, char **argv) {
         answers(dir);
         answers(dir);
         portions();
+        shared_position();
         close(dir);
         printf("answers ok: %d compared\n", compared);
         fflush(stdout);
