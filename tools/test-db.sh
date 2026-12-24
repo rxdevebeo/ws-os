@@ -298,13 +298,13 @@ part_copy() {
     before=$(last "$(get "/sqlite?op=sum")")
     (for ((k = 0; k < 400; k++)); do get "/sqlite?op=move&n=10&threads=2" 60 >/dev/null || exit 1; [[ ! -e $work/copied ]] || exit 0; done) &
     flow=$!
-    python3 -I tools/backups.py pull wsos@127.0.0.1 "$copies" --store db --port $((HOST_PORT + 1)) \
-        --key "$keys/client" --known-hosts "$keys/known" || fail "выгрузка на ходу не годна"
+    WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_KEY=$keys/client WSOS_KNOWN_HOSTS=$keys/known \
+        tools/wsos backups pull wsos@127.0.0.1 "$copies" --store db || fail "выгрузка на ходу не годна"
     touch "$work/copied"
     wait "$flow" || fail "переводы во время выгрузки"
     copy=$(ls "$copies"/*.tar)
     after=$(last "$(get "/sqlite?op=sum")")
-    out=$(python3 -I tools/backups.py list "$copies" --area app)
+    out=$(tools/wsos backups list "$copies" --area app)
     rows=$(grep -o 'shop.sqlite .*log=[0-9]*' <<<"$out" | grep -o '[0-9]*$')
     ((rows >= before && rows < after)) || fail "в копии $rows переводов, до выгрузки $before, после $after: $out"
     (($(metric db_export_time_seconds) > 0)) || fail "db_export_time_seconds"

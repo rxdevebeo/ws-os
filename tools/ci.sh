@@ -46,7 +46,7 @@ step() (
 
 python_tests() {
     local test
-    for test in test-audit-monitor test-backups test-hetzner-sweep test-request-evidence test-vhd test-web-compare test-wsos-observer; do
+    for test in test-audit-monitor test-hetzner-sweep test-request-evidence test-vhd test-web-compare test-wsos-observer; do
         python3 "tools/$test.py"
     done
     python3 -I tools/audit.py --self-test

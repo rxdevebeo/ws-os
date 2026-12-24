@@ -6,7 +6,7 @@
 //! Сервер записывает каждое чтение в журнал аудита вместе с ключом.
 
 use crate::console::{Console, console_word};
-use crate::sqlite::{self, Cell, Db};
+use crate::sqlite::{self, Bytes, Cell, Db};
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
 
@@ -108,36 +108,24 @@ pub fn data(host: &str, words: &[&str], o: &Options) -> Result<(), String> {
             size >> 20
         ));
     }
-    let mut tries = 0;
-    let (file, wal) = loop {
-        let snapshot = Snapshot::take(&console, o.snapshot)?;
-        let file = snapshot.get(&full)?;
-        if !file.starts_with(sqlite::MAGIC) {
-            break (file, Vec::new());
-        }
+    let snapshot = Snapshot::take(&console, o.snapshot)?;
+    let file = snapshot.get(&full)?;
+    if file.starts_with(sqlite::MAGIC) {
         // Соседние файлы: `-wal` дописан к базе, `-journal` её откатывает.
         let dir = full.rsplit_once('/').map_or("", |x| x.0);
         let list = console.output(&["volume", "ls", dir, &snapshot.name])?;
         let near = |tail: &str| {
             let file = format!("{name}{tail}");
             let found = list.lines().filter_map(entry).any(|e| e.1 == file && e.0 != "0");
-            found.then(|| snapshot.get(&format!("{full}{tail}"))).transpose()
+            let file = found.then(|| snapshot.get(&format!("{full}{tail}"))).transpose();
+            file.map(Option::unwrap_or_default)
         };
-        if near("-journal")?.is_some_and(|j| sqlite::hot_journal(&j)) {
-            tries += 1;
-            if tries == 5 || o.snapshot.is_some() {
-                return Err(format!(
-                    "{path}: the program was in the middle of a write: repeat, or read a copy with sqlite3"
-                ));
-            }
-            continue;
-        }
-        break (file, near("-wal")?.unwrap_or_default());
-    };
-    if file.starts_with(sqlite::MAGIC) {
-        print!("{}", show(&Db::open(&file, &wal)?, o)?);
+        let (wal, journal) = (near("-wal")?, near("-journal")?);
+        let [file, wal, journal] = [&file, &wal, &journal].map(|b| Bytes::Memory(b));
+        print!("{}", show(&Db::open(file, wal, journal)?, o)?);
         return Ok(());
     }
+    drop(snapshot);
     if o.table.is_some() {
         return Err(format!("{path}: not an SQLite database"));
     }
@@ -229,6 +217,7 @@ fn show(db: &Db, o: &Options) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn listing_lines() {
@@ -260,11 +249,24 @@ mod tests {
             return;
         }
         let options = |table, row| Options { table, row, rows: 2, snapshot: None };
-        for name in ["plain", "wal", "utf16", "wide"] {
+        for name in ["plain", "wal", "utf16", "wide", "vacuum", "journal"] {
             let file = std::fs::read(dir.join(format!("{name}.db"))).unwrap();
             let wal = std::fs::read(dir.join(format!("{name}.db-wal"))).unwrap_or_default();
             assert_eq!(name == "wal", !wal.is_empty(), "{name}");
-            let db = Db::open(&file, &wal).unwrap();
+            let journal = std::fs::read(dir.join(format!("{name}.db-journal"))).unwrap_or_default();
+            let journal = Bytes::Memory(&journal);
+            let db = Db::open(Bytes::Memory(&file), Bytes::Memory(&wal), journal).unwrap();
+            let hour = || Instant::now() + Duration::from_secs(3600);
+            let rows = db.check(hour()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let count = |t: &str| rows.get(t).copied();
+            assert_eq!([count("users"), count("nokey"), count("keyed")], [Some(5000), Some(2), Some(2067)]);
+            assert!(count("sqlite_sequence") == Some(1) && count("seen").is_none(), "{name}: {rows:?}");
+            assert!(db.check(Instant::now()).unwrap_err().contains("too long"));
+            if name == "journal" {
+                // Без журнала в базе — половина записи.
+                let half = Db::open(Bytes::Memory(&file), Bytes::NONE, Bytes::NONE);
+                assert!(half.and_then(|db| db.check(hour())).is_err());
+            }
             let tables = show(&db, &options(None, None)).unwrap();
             assert!(tables.contains("5000 rows  id, name, note, x, late"), "{name}: {tables}");
             let some = show(&db, &options(Some("USERS"), None)).unwrap();
@@ -280,7 +282,7 @@ mod tests {
             assert!(show(&db, &options(Some("nokey"), None)).unwrap_err().contains("WITHOUT ROWID"));
             // Оборванный журнал — прежняя транзакция, не мусор.
             if name == "wal" {
-                let db = Db::open(&file, &wal[..wal.len() - 100]).unwrap();
+                let db = Db::open(Bytes::Memory(&file), Bytes::Memory(&wal[..wal.len() - 100]), Bytes::NONE).unwrap();
                 assert!(!show(&db, &options(Some("last"), None)).unwrap().contains("committed last"));
             }
             for i in 0..3000usize {
@@ -288,7 +290,10 @@ mod tests {
                 let at = i.wrapping_mul(2_654_435_761) % if i % 2 == 0 { bad.len() } else { 4096 };
                 bad[at] ^= 1 << (i % 8) | 0x81;
                 // Без журнала: в нём суммы, и порча базы под ним не видна.
-                if let Ok(db) = Db::open(&bad, &[]) {
+                if let Ok(db) = Db::open(Bytes::Memory(&bad), Bytes::NONE, Bytes::NONE) {
+                    if i % 40 == 0 {
+                        let _ = db.check(hour());
+                    }
                     let _ = show(&db, &options(Some("big"), None));
                     let _ = show(&db, &options(Some("users"), Some(77)));
                 }

@@ -189,7 +189,7 @@ impl Console {
         (&self.host, &self.opts, self.cwd.as_deref())
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new("ssh");
         if let Some(cwd) = &self.cwd {
             c.current_dir(cwd);

@@ -27,6 +27,7 @@ macro_rules! say_raw {
 }
 
 mod audit;
+mod backups;
 mod bundle;
 mod components;
 mod configs;
@@ -153,7 +154,7 @@ Development:
       a rehearsal of recovery: a new machine in QEMU gets the application and a
       copy of its data, and the application must answer --check (default / on
       the first port) with 2xx. COPY: /data, made by wsos backup or
-      tools/backups.py (DIR: the newest copy there); --db: /db, made by
+      wsos backups (DIR: the newest copy there); --db: /db, made by
       ssh HOST db export. Use the release that made the copy: the same manifest
       and code. The server is not contacted. Its keys and rules in the copy are
       left out; secrets come from .wsos/secrets. The machine cannot connect
@@ -255,6 +256,17 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       a release file (.wsos/deploy/release.img after a deployment). --accept:
       lines \"ID PACKAGE YYYY-MM-DD REASON\", ignored until that day.
       Exit code 0: none, 1: found (--fixable: found and a fix is out), 2: not everything could be checked
+  wsos backups pull HOST DIR [--store data|db] [--last N] [--days N] [--weeks N]
+                             [--months N] [--max-gib N] [--reserve-gib N]
+      take a copy of /data (or /db) to this machine, check it and its SQLite
+      databases, remove the copies that are past the steps (7 last, 14 days,
+      8 weeks, 12 months). For cron, with a key of role=backup; exit code 1 if
+      the copy is not good. pull and verify: --db-seconds N, the time for the
+      check of a database (600)
+  wsos backups check DIR [--max-age-hours N]   exit code 1 without a fresh good copy
+  wsos backups verify DIR [COPY]               check again: checksums, databases
+  wsos backups list DIR [--area PROGRAM]       copies; files and rows of tables
+  wsos backups diff DIR OLD NEW [--area PROGRAM]   what changed between two copies
   wsos fleet HOSTS status|diff|apply
   wsos fleet HOSTS run COMMAND
       many servers at once. HOSTS is a file, a line per server:
@@ -596,6 +608,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
             }
             Ok(data::data(host, words, &options)?)
         }
+        "backups" => backups_cmd(rest),
         "fleet" => {
             // Команда консоли — со своими `--ключами`: их разбирает сервер.
             let words: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -874,6 +887,60 @@ fn bundle_cmd(a: &Args) -> Result<(), Failure> {
     let w = bundle::write(Path::new(out), spec)?;
     say!("{}", w.summary);
     Ok(())
+}
+
+fn backups_cmd(rest: &[String]) -> Result<(), Failure> {
+    const STEPS: [&str; 4] = ["last", "days", "weeks", "months"];
+    let Some((action, rest)) = rest.split_first() else {
+        return Err(usage("backups pull|check|verify|list|diff"));
+    };
+    let known: &[&str] = match action.as_str() {
+        "pull" => &["store", STEPS[0], STEPS[1], STEPS[2], STEPS[3], "max-gib", "reserve-gib", "db-seconds"],
+        "check" => &["max-age-hours"],
+        "verify" => &["db-seconds"],
+        "list" | "diff" => &["area"],
+        _ => return Err(usage("backups pull|check|verify|list|diff")),
+    };
+    let a = Args::parse(rest, known)?;
+    let number = |name: &str, default: f64| match a.flag(name).map(str::parse::<f64>) {
+        None => Ok(default),
+        Some(Ok(n)) if n.is_finite() && n >= 0.0 => Ok(n),
+        Some(_) => Err(usage(format!("--{name}: expected a number"))),
+    };
+    let seconds = number("db-seconds", 600.0)? as u64;
+    let good = |ok| if ok { Ok(()) } else { Err(Failure::Quiet) };
+    match (action.as_str(), &a.positional[..]) {
+        ("pull", [host, dir]) => {
+            let step = |name: &str, default| match a.flag(name).map(str::parse::<usize>) {
+                None => Ok(default),
+                Some(Ok(n)) if n > 0 => Ok(n),
+                Some(_) => Err(usage(format!("--{name}: expected a number from 1"))),
+            };
+            let o = backups::Pull {
+                host,
+                db: match a.flag("store") {
+                    None | Some("data") => false,
+                    Some("db") => true,
+                    Some(_) => return Err(usage("--store: data or db")),
+                },
+                steps: backups::Steps {
+                    last: step(STEPS[0], 7)?,
+                    days: step(STEPS[1], 14)?,
+                    weeks: step(STEPS[2], 8)?,
+                    months: step(STEPS[3], 12)?,
+                },
+                max_gib: number("max-gib", 64.0)?,
+                reserve_gib: number("reserve-gib", 1.0)?,
+            };
+            good(backups::pull(&o, Path::new(dir), seconds)?)
+        }
+        ("check", [dir]) => Ok(backups::check(Path::new(dir), number("max-age-hours", 26.0)?)?),
+        ("verify", [dir]) => good(backups::verify(Path::new(dir), None, seconds)?),
+        ("verify", [dir, copy]) => good(backups::verify(Path::new(dir), Some(copy), seconds)?),
+        ("list", [dir]) => Ok(backups::list(Path::new(dir), a.flag("area"))?),
+        ("diff", [dir, old, new]) => Ok(backups::diff(Path::new(dir), old, new, a.flag("area"))?),
+        _ => Err(usage("backups pull HOST DIR | check DIR | verify DIR [COPY] | list DIR | diff DIR OLD NEW")),
+    }
 }
 
 fn audit_cmd(a: &Args) -> Result<(), Failure> {

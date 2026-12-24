@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Копии с историей вне машины (tools/backups.py) в QEMU:
+# Копии с историей вне машины (wsos backups) в QEMU:
 #   - приёмник забирает копии ключом role=backup; ключ ничего не меняет на
 #     машине и не читает служебные файлы;
 #   - данные одной программы испорчены несколько копий назад: по истории
@@ -70,8 +70,8 @@ side() { get "$((port + 3))" "$1"; }
 store=$work/copies
 pull() {
     sleep 1.1 # имя копии — с точностью до секунды
-    python3 -I tools/backups.py pull wsos@127.0.0.1 "$store" --port "$((port + 1))" \
-        --key "$keys/backup" --known-hosts "$keys/known_hosts" --ssh 'ssh -F /dev/null' >>"$work/pull.log" 2>&1
+    WSOS_SSH_PORT=$((port + 1)) WSOS_SSH_KEY=$keys/backup WSOS_KNOWN_HOSTS=$keys/known_hosts \
+        tools/wsos backups pull wsos@127.0.0.1 "$store" >>"$work/pull.log" 2>&1
 }
 last() { basename "$(ls "$store"/*.tar | tail -1)" .tar; }
 
@@ -105,12 +105,12 @@ for k in 12 13; do
 done
 side "/insert?k=14" >/dev/null
 console metrics </dev/null | grep -Eq '^(wsos_)?vol_export_time_seconds [1-9][0-9]{9}' || fail "нет времени выгрузки в метриках"
-python3 -I tools/backups.py check "$store" >/dev/null || fail "check: свежая копия не видна"
-python3 -I tools/backups.py verify "$store" >/dev/null || fail "verify"
-python3 -I tools/backups.py list "$store" --area app >"$work/list.txt"
+tools/wsos backups check "$store" >/dev/null || fail "check: свежая копия не видна"
+tools/wsos backups verify "$store" >/dev/null || fail "verify"
+tools/wsos backups list "$store" --area app >"$work/list.txt"
 rows=$(grep -o 't=[0-9]*' "$work/list.txt" | tr '\n' ' ')
 [[ $rows == 't=10 t=11 t=6 t=7 ' ]] || fail "история строк app: $rows"
-python3 -I tools/backups.py diff "$store" "$good" "$(last)" --area app | grep -q 't: 11 → 7' || fail "diff"
+tools/wsos backups diff "$store" "$good" "$(last)" --area app | grep -q 't: 11 → 7' || fail "diff"
 echo "ok   по истории копий видно, где пропали строки: $rows"
 
 # --- Возврат одной области -------------------------------------------------------

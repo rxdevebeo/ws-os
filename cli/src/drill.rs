@@ -1,7 +1,7 @@
 //! `wsos drill` — учебное восстановление: копия данных поднимается с тем же
 //! приложением на новой машине в QEMU, и приложение должно ответить.
 //!
-//! Сверка сумм и баз (`tools/backups.py verify`) говорит, что копия цела, но
+//! Сверка сумм и баз (`wsos backups verify`) говорит, что копия цела, но
 //! не то, что сервис из неё запустится. Рабочий сервер здесь не участвует: у
 //! команды нет его адреса. Ключи и правила из копии не берутся (они остались
 //! бы от сервера), а хода наружу у машины нет: приложение с настоящими данными
@@ -28,7 +28,7 @@ macro_rules! note {
 
 pub struct Options {
     pub dev: dev::Options,
-    /// Копия `/data`: архив или каталог `tools/backups.py`.
+    /// Копия `/data`: архив или каталог `wsos backups`.
     pub data: Option<PathBuf>,
     /// Копия `/db`: то же.
     pub db: Option<PathBuf>,
@@ -78,8 +78,8 @@ fn area(path: &str, store: Store) -> Option<&str> {
     .filter(|a| !a.is_empty())
 }
 
-/// Имя копии `tools/backups.py`: `20261224T010203Z`.
-fn is_stamp(name: &str) -> bool {
+/// Имя копии `wsos backups`: `20261224T010203Z`.
+pub fn is_stamp(name: &str) -> bool {
     name.len() == 16
         && name.bytes().enumerate().all(|(i, b)| match i {
             8 => b == b'T',
@@ -100,13 +100,13 @@ fn newest(path: &Path) -> Result<PathBuf, String> {
         .filter(|p| p.extension().is_some_and(|x| x == "tar"))
         .filter(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(is_stamp))
         .max()
-        .ok_or_else(|| at(path, "no copies of tools/backups.py here (YYYYMMDDTHHMMSSZ.tar)"))?;
+        .ok_or_else(|| at(path, "no copies of wsos backups here (YYYYMMDDTHHMMSSZ.tar)"))?;
     let about = fs::read_to_string(last.with_extension("json")).unwrap_or_default();
     let about = Value::parse(&about).unwrap_or(Value::Null);
     if !about.get("ok").is_true() {
         return Err(at(
             &last,
-            "the newest copy did not pass the check of tools/backups.py (its verify command says why); \
+            "the newest copy did not pass the check of wsos backups (wsos backups verify says why); \
              to try an older one, name its file",
         ));
     }

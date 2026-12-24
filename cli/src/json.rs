@@ -1,6 +1,7 @@
 //! Чтение ответов консоли (`--json`). Пишет их ядро (`manifest/src/json.rs`),
-//! поэтому разбор — только того, что оно умеет: без дробной точности и пар
-//! суррогатов, но с отказом на любой иной вход.
+//! поэтому разбор — только того, что оно умеет: без дробной точности, но с
+//! отказом на любой иной вход. Описания копий прежде писал Python: он
+//! разбивает знаки старше U+FFFF на две части `\uXXXX`.
 
 use std::collections::BTreeMap;
 
@@ -191,9 +192,20 @@ impl Parser<'_> {
                     Some('r') => out.push('\r'),
                     Some(c @ ('"' | '\\' | '/')) => out.push(c),
                     Some('u') => {
-                        let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
-                        let c = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
-                        out.push(c.ok_or_else(|| self.bad("\\uXXXX"))?);
+                        let mut unit = || {
+                            let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                            u16::from_str_radix(&hex, 16).ok()
+                        };
+                        let mut units = vec![unit().ok_or_else(|| self.bad("\\uXXXX"))?];
+                        if (0xd800..0xdc00).contains(&units[0]) {
+                            let mark = (chars.next(), chars.next());
+                            if !matches!(mark, (Some((_, '\\')), Some((_, 'u')))) {
+                                return Err(self.bad("the second half of a character"));
+                            }
+                            let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                            units.extend(u16::from_str_radix(&hex, 16));
+                        }
+                        out.push_str(&String::from_utf16(&units).map_err(|_| self.bad("\\uXXXX"))?);
                     }
                     _ => return Err(self.bad("an escape")),
                 },
@@ -207,6 +219,15 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_in_two_parts() {
+        let v = Value::parse(r#""a\ud83d\ude00\u044f""#);
+        assert_eq!(v, Ok(Value::Str("a😀я".into())));
+        for bad in [r#""\ud83d""#, r#""\ud83dx""#, r#""\ude00""#, r#""\ud83d\u0041""#, r#""\u12""#] {
+            assert!(Value::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn reads_what_the_kernel_writes() {

@@ -315,6 +315,8 @@ there is nothing else to change.
 | What | Command |
 | --- | --- |
 | Copy `/data` to your computer | `tools/wsos backup HOST data.tar --data-only` |
+| Keep a history of copies on another machine | `tools/wsos backups pull HOST DIR` from cron, with a console key of `role=backup`; `--store db` for `/db`. Every copy is checked with its SQLite databases, old ones are removed by steps. `backups check DIR` fails without a fresh good copy |
+| See in which copy the rows were lost | `tools/wsos backups list DIR --area PROGRAM`, `tools/wsos backups diff DIR OLD NEW` |
 | Check that the application starts from a copy | `tools/wsos drill data.tar --manifest wsos.toml --app .` |
 | Return the data of one program | `tools/wsos restore HOST data.tar --area app --replace` |
 | A snapshot before a risky change | `ssh HOST volume snapshot before-fix` |
