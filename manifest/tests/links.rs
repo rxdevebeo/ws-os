@@ -42,6 +42,37 @@ fn addresses_belong_to_one_network() {
     assert!(manifest("", "").unwrap().links.is_empty());
 }
 
+/// Широкая частная сеть не забирает метаданные облака и link-local.
+#[test]
+fn service_addresses_stay_in_the_main_network() {
+    let wide = r#"
+[network.private]
+ipv4_address = "10.0.0.2/24"
+ipv4_gateway = "10.0.0.1"
+ipv6_address = "fd00::2/16"
+routes = ["100.64.0.0/10", "168.0.0.0/8", "169.0.0.0/8"]
+"#;
+    let m = manifest("", wide).unwrap();
+    for service in [
+        "100.100.100.200",
+        "168.63.129.16",
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "fd00:c1::a9fe:a9fe",
+    ] {
+        assert_eq!(of(&m.links, ip(service)), None, "{service}");
+        assert!(!m.links[0].contains(ip(service)), "{service}");
+    }
+    assert_eq!(of(&m.links, ip("100.100.100.201")), Some(0));
+    // Правило о таком адресе — без имени сети.
+    assert!(manifest(r#""100.100.100.200:80""#, wide).is_ok());
+    assert!(manifest(r#""100.100.100.200:80@private""#, wide).is_err());
+    assert!(manifest(r#""100.100.100.0/24:80@private""#, wide).is_ok());
+    // Себе такой адрес не взять.
+    let own = "[network.private]\nipv4_address = \"100.100.100.200/24\"\n";
+    assert!(manifest("", own).is_err());
+}
+
 #[test]
 fn rules_name_their_network() {
     let r = Rule::parse("10.0.0.5:5432@private").unwrap();

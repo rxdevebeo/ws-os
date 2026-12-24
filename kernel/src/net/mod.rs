@@ -894,7 +894,7 @@ pub fn init(
     txbuf::init();
     let mut iface = Interface::new(main_config, &mut device, now());
     if links::count() > 0 {
-        iface.set_scope(smoltcp::iface::Scope::Except, &links::scope(None));
+        iface.set_scope(smoltcp::iface::Scope::Except, &links::scope(None), &links::holes());
     }
     log!("net", "mac {}", EthernetAddress(mac));
 

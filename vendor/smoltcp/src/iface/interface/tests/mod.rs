@@ -462,7 +462,8 @@ fn scope_divides_destinations() {
     main.routes_mut()
         .add_default_ipv4_route(Ipv4Address::new(127, 0, 0, 9))
         .unwrap();
-    main.set_scope(Scope::Except, &private);
+    let hole = [IpCidr::new(IpAddress::v4(10, 0, 7, 7), 32)];
+    main.set_scope(Scope::Except, &private, &hole);
     let (mut link, _, mut link_device) = setup(Medium::Ip);
     link.update_ip_addrs(|addrs| {
         addrs.clear();
@@ -470,7 +471,7 @@ fn scope_divides_destinations() {
             .push(IpCidr::new(IpAddress::v4(10, 0, 0, 2), 16))
             .unwrap();
     });
-    link.set_scope(Scope::Only, &private);
+    link.set_scope(Scope::Only, &private, &hole);
 
     let inside = IpEndpoint::new(IpAddress::v4(10, 0, 0, 5), 5432);
     let outside = IpEndpoint::new(IpAddress::v4(192, 0, 2, 5), 443);
@@ -521,4 +522,8 @@ fn scope_divides_destinations() {
     // A response is not routed there either.
     assert!(main.inner.route(&inside.addr, Instant::ZERO).is_none());
     assert!(link.inner.route(&outside.addr, Instant::ZERO).is_none());
+    // A hole in the network belongs to the main interface.
+    let hole = IpAddress::v4(10, 0, 7, 7);
+    assert!(main.inner.route(&hole, Instant::ZERO).is_some());
+    assert!(link.inner.route(&hole, Instant::ZERO).is_none());
 }

@@ -5,7 +5,10 @@
 //! Адрес принадлежит ровно одной сети ([`of`]): адреса подсетей, шлюзов и
 //! `routes` — частной, остальные — основной. От состояния адаптера это не
 //! зависит: без адаптера или линка частные адреса недоступны, а не видны
-//! через публичный шлюз.
+//! через публичный шлюз. Служебные адреса ([`crate::scope`]: метаданные облака,
+//! link-local) — всегда основной сети, даже внутри широкой частной
+//! (`100.64.0.0/10`, `fd00::/8`): иначе на запрос ядра за ключами и
+//! настройками машины ответил бы сосед по частной сети.
 
 use crate::{Cidr, Error, Keys, Network, Rule, host4, host6, ipv4, network, parse_ipv6, prefix, toml};
 use alloc::string::String;
@@ -64,7 +67,14 @@ impl Link {
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        self.prefixes().iter().any(|n| n.contains(ip))
+        crate::scope(ip).is_none() && self.prefixes().iter().any(|n| n.contains(ip))
+    }
+
+    /// Целиком ли `net` в этой сети.
+    fn holds(&self, net: Cidr) -> bool {
+        let service = crate::scope(net.addr).is_some_and(|area| area.prefix <= net.prefix);
+        let mut all = self.prefixes().into_iter();
+        !service && all.any(|p| p.prefix <= net.prefix && p.contains(net.addr))
     }
 
     /// Ключи сети из секрета поверх ключей манифеста.
@@ -182,7 +192,10 @@ fn check(links: &[Link]) -> Result<(), &'static str> {
             return Err("network: routes need ipv4_gateway or ipv6_gateway of the same family");
         }
         let prefixes = l.prefixes();
-        if prefixes.iter().any(|n| crate::scope(n.addr).is_some()) {
+        let own4 = l.address.map(|(a, _)| IpAddr::from(a));
+        let own6 = l.address6.map(|(a, _)| IpAddr::V6(a));
+        let mut addrs = prefixes.iter().map(|n| n.addr).chain(own4).chain(own6);
+        if addrs.any(|a| crate::scope(a).is_some()) {
             return Err("network: loopback, link-local and multicast addresses belong to no private network");
         }
         if links[i + 1..]
@@ -233,12 +246,7 @@ pub(crate) fn check_manifest<'a>(
                 let link = links.iter().find(|l| l.name == name).ok_or(whole(
                     "outbound: no [network.*] with the name after \"@\"",
                 ))?;
-                let inside = |n: Cidr| {
-                    link.prefixes()
-                        .iter()
-                        .any(|p| p.prefix <= n.prefix && p.contains(n.addr))
-                };
-                if net.is_some_and(|n| !inside(n)) {
+                if net.is_some_and(|n| !link.holds(n)) {
                     return Err(whole(
                         "outbound: the address is not in the network after \"@\" (its subnet, gateway or routes)",
                     ));
@@ -246,13 +254,7 @@ pub(crate) fn check_manifest<'a>(
             }
             // Сеть шире частной без `@` значит «остальные адреса».
             None => {
-                let inside = |n: Cidr| {
-                    links
-                        .iter()
-                        .flat_map(Link::prefixes)
-                        .any(|p| p.prefix <= n.prefix && p.contains(n.addr))
-                };
-                if net.is_some_and(inside) {
+                if net.is_some_and(|n| links.iter().any(|l| l.holds(n))) {
                     return Err(whole(
                         "outbound: the address is in a [network.*]: add its name, \"10.0.0.5:5432@private\"",
                     ));

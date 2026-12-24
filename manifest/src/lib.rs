@@ -854,7 +854,7 @@ const fn net6(a: u128, prefix: u8) -> Cidr {
 }
 
 /// Области [`scope`].
-const SCOPES: [Cidr; 14] = [
+pub const SCOPES: [Cidr; 14] = [
     net4([127, 0, 0, 0], 8),
     net4([169, 254, 0, 0], 16),
     net4([0, 0, 0, 0], 8),

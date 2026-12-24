@@ -154,7 +154,7 @@ pub struct InterfaceInner {
     slaac_updated: Instant,
     routes: Routes,
     /// WSOS: destinations of this interface, see [`Interface::set_scope`].
-    scope: Option<(Scope, Vec<IpCidr, SCOPE_MAX_NETS>)>,
+    scope: Option<Division>,
     /// WSOS: ICMP errors left to send now, and when they were counted.
     icmp_errors: (u32, Instant),
     #[cfg(feature = "multicast")]
@@ -177,6 +177,13 @@ const ICMP_ERRORS: u32 = 50;
 
 /// WSOS: networks in a scope, at most.
 pub const SCOPE_MAX_NETS: usize = 32;
+
+/// WSOS: see [`Interface::set_scope`].
+struct Division {
+    scope: Scope,
+    nets: Vec<IpCidr, SCOPE_MAX_NETS>,
+    holes: Vec<IpCidr, SCOPE_MAX_NETS>,
+}
 
 /// WSOS: how [`Interface::set_scope`] reads its networks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,13 +416,18 @@ impl Interface {
     /// [`SocketSet`]. With [`Scope::Only`] this interface carries nothing but
     /// `nets`, with [`Scope::Except`] everything but them: sockets talking to
     /// other destinations are left to the other interfaces, and no packet is
-    /// routed there whatever the route table says (`NoRoute`).
+    /// routed there whatever the route table says (`NoRoute`). Addresses in
+    /// `holes` do not count as addresses of `nets`.
     ///
     /// # Panics
     /// Panics with more than [`SCOPE_MAX_NETS`] networks.
-    pub fn set_scope(&mut self, scope: Scope, nets: &[IpCidr]) {
-        let nets = Vec::from_slice(nets).expect("too many networks in the scope");
-        self.inner.scope = Some((scope, nets));
+    pub fn set_scope(&mut self, scope: Scope, nets: &[IpCidr], holes: &[IpCidr]) {
+        let list = |l| Vec::from_slice(l).expect("too many networks in the scope");
+        self.inner.scope = Some(Division {
+            scope,
+            nets: list(nets),
+            holes: list(holes),
+        });
     }
 
     /// Get an address from the interface that could be used as source address.
@@ -797,7 +809,10 @@ impl Interface {
             // the set: it stays queued for that one.
             if self.inner.scope.is_some()
                 && !item.socket.next_remote().map_or(
-                    matches!(self.inner.scope, Some((Scope::Except, _))),
+                    matches!(
+                        self.inner.scope,
+                        Some(Division { scope: Scope::Except, .. })
+                    ),
                     |addr| self.inner.carries(&addr),
                 )
             {
@@ -993,8 +1008,9 @@ impl InterfaceInner {
     fn carries(&self, addr: &IpAddress) -> bool {
         match &self.scope {
             None => true,
-            Some((scope, nets)) => {
-                nets.iter().any(|n| n.contains_addr(addr)) == (*scope == Scope::Only)
+            Some(d) => {
+                let holds = |l: &[IpCidr]| l.iter().any(|n| n.contains_addr(addr));
+                (holds(&d.nets) && !holds(&d.holes)) == (d.scope == Scope::Only)
             }
         }
     }

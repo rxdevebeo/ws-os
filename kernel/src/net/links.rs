@@ -93,6 +93,7 @@ pub fn of(ip: IpAddr) -> Option<usize> {
     known
         .iter()
         .position(|k| k.prefixes.iter().any(|n| n.contains(ip)))
+        .filter(|_| wsos_manifest::scope(ip).is_none())
 }
 
 /// Имя частной сети адреса `ip`.
@@ -109,6 +110,16 @@ pub fn allows(
     resolves: &dyn Fn(&str, IpAddr) -> bool,
 ) -> bool {
     rule.allows_on(name_of(ip), ip, port, dns, resolves)
+}
+
+/// Служебные адреса внутри частных сетей: они — основной.
+pub(super) fn holes() -> Vec<IpCidr> {
+    let nets = || known().iter().flat_map(|k| &k.prefixes);
+    wsos_manifest::SCOPES
+        .iter()
+        .filter(|area| nets().any(|n| n.overlaps(area)))
+        .map(|n| IpCidr::new(n.addr.into(), n.prefix))
+        .collect()
 }
 
 /// Адреса всех частных сетей (`None`) или одной — для `Interface::set_scope`.
@@ -188,7 +199,7 @@ pub(super) fn attach(
     let link = &known()[index].link;
     config.slaac = false;
     let mut iface = Interface::new(config, &mut device, super::now());
-    iface.set_scope(smoltcp::iface::Scope::Only, &scope(Some(index)));
+    iface.set_scope(smoltcp::iface::Scope::Only, &scope(Some(index)), &holes());
     iface.update_ip_addrs(|addrs| {
         let v4 = link
             .address
