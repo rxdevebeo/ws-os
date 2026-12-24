@@ -1115,6 +1115,9 @@ pub struct Process {
     pub exe: String,
     pub space: IrqMutex<AddressSpace>,
     pub state: IrqMutex<ProcState>,
+    /// Куча программы (`brk`). Свой замок, а не [`ProcState`]: под ним с
+    /// других ядер уходят потоки процесса, а они в ядре ждут `state`.
+    pub brk: IrqMutex<Brk>,
     pub files: IrqMutex<files::FdTable>,
     /// Потоки, ждущие в системном вызове: выход процесса прерывает ожидание.
     exit_waiters: poll::Waiters,
@@ -1182,10 +1185,13 @@ impl Drop for Process {
     }
 }
 
+/// Начало и текущий конец кучи программы (`brk`).
+pub struct Brk {
+    pub start: u64,
+    pub end: u64,
+}
+
 pub struct ProcState {
-    /// Начало и текущий конец кучи (`brk`).
-    pub brk_start: u64,
-    pub brk: u64,
     /// Код выхода, когда процесс завершается (`exit_group`, исключение,
     /// выход последнего потока). Потоки, увидев его, заканчиваются.
     pub exit_code: Option<i32>,
@@ -1690,11 +1696,16 @@ fn spawn_process(
         _db_shared: dbfile::Sweep,
         actions: signal::Actions::new(),
         threads: IrqMutex::new("process threads", alloc::vec::Vec::new()),
+        brk: IrqMutex::new(
+            "process brk",
+            Brk {
+                start: loaded.brk,
+                end: loaded.brk,
+            },
+        ),
         state: IrqMutex::new(
             "process state",
             ProcState {
-                brk_start: loaded.brk,
-                brk: loaded.brk,
                 exit_code: None,
                 threads: 1,
                 last_code: 0,

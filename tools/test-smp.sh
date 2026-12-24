@@ -11,6 +11,9 @@
 #     спящее CPU 0 вовремя; короткие сны, poll, eventfd, getrandom,
 #     вопросы о сокете, взгляд MSG_PEEK, флаги fcntl и запись в лог не идут через CPU 0;
 #   - SMP=1: всё то же на одном ядре (cpus 1, ap_runs 0);
+#   - SMP=4: куча (brk) сжимается, пока другие потоки пишут в stdout
+#     (userland/src/bin/heap.rs); порядок замков, вместе с ожиданием чужого
+#     ядра, нигде не обратный;
 #   - SMP=34: ядро берёт 32 и предупреждает о лишних.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -54,6 +57,18 @@ echo "ok   smp 4: $(grep -a -o 'smp: [0-9]* CPUs.*' "$log" | head -1); TLB: 300 
 run 1
 ((ap_runs == 0)) || fail "ap_runs=$ap_runs на одном ядре"
 echo "ok   smp 1: те же проверки на одном ядре (один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)))"
+
+WSOS_USER_INIT=$bin/heap WSOS_USER_INIT_NAME=heap SMP=4 start_server smp-heap
+for ((i = 0; i < 120; i++)); do
+    grep -q "heap\[[0-9]*\]: exited\|KERNEL PANIC" "$log" && break
+    sleep 1
+done
+log_has "heap\[[0-9]*\]: exited with code 0" || fail "куча и запись в stdout: $(grep -a 'heap\[\|lock \|PANIC' "$log" | tail -5)"
+evictions=$(metric ap_evictions) inversions=$(metric lock_order_inversions)
+((evictions > 100)) || fail "ap_evictions=$evictions: куча сжималась, когда других потоков не было"
+((inversions == 0)) || fail "порядок замков обратный: $inversions ($(grep -a 'inversion' "$log" | head -3))"
+kill $qemu; wait $qemu 2>/dev/null || true
+echo "ok   smp 4: куча сжимается, пока другие потоки пишут в stdout (выводов из программы $evictions)"
 
 # Процессоров больше, чем умеет ядро: о лишних сказано в логе.
 export SMP=34

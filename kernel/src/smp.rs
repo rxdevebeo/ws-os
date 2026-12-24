@@ -1593,6 +1593,7 @@ fn this_ap() -> Option<&'static Cpu> {
 /// Сторож держат, пока отображения меняются: с очередями ядра берут потоки
 /// сами, и до его сброса потоки этого процесса им не выдаются.
 pub fn evict(pml4: u64) -> Evicted {
+    crate::sync::note_eviction();
     let held = Timer::start(Op::Hold);
     let wait = Timer::start(Op::Evict);
     if queue::ENABLED {
@@ -1623,6 +1624,7 @@ impl Drop for Evicted {
 /// возврат в ядро — сериализующие операции: после возврата все записи этих
 /// потоков видны, как после барьера на каждом из них.
 pub fn barrier(pml4: u64) {
+    crate::sync::note_eviction();
     if queue::ENABLED {
         return queue::barrier(pml4);
     }

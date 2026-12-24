@@ -2588,32 +2588,32 @@ fn mprotect(t: &mut Thread, addr: u64, len: u64, prot: u64) -> i64 {
 /// `brk(0)` — текущий конец кучи; иначе сдвинуть конец. При ошибке Linux
 /// возвращает прежний конец, а не errno.
 fn brk(t: &mut Thread, new: u64) -> i64 {
-    let mut st = t.proc.state.lock();
+    let mut heap = t.proc.brk.lock();
     let mut space = t.proc.space.lock();
-    if new == 0 || new < st.brk_start {
-        return st.brk as i64;
+    if new == 0 || new < heap.start {
+        return heap.end as i64;
     }
     // Конец кучи за нижней половиной: отказ (раньше округление заворачивалось
     // к нулю и снимало отображение с нижней памяти процесса).
-    let (Some(old_end), Some(new_end)) = (round_up(st.brk), round_up(new)) else {
-        return st.brk as i64;
+    let (Some(old_end), Some(new_end)) = (round_up(heap.end), round_up(new)) else {
+        return heap.end as i64;
     };
     if new_end > super::vm::USER_END {
-        return st.brk as i64;
+        return heap.end as i64;
     }
     if let Some(grow) = Pages::between(old_end, new_end) {
         // Куча больше всего бюджета или бюджет исчерпан — отказ (malloc
         // вернёт NULL), как у mmap.
-        let heap = new_end - round_up(st.brk_start).unwrap_or(new_end);
-        if !space.is_free(grow) || over_budget(&t.proc, &space, heap) || space.add_vma(grow, Prot::RW).is_err() {
-            return st.brk as i64;
+        let size = new_end - round_up(heap.start).unwrap_or(new_end);
+        if !space.is_free(grow) || over_budget(&t.proc, &space, size) || space.add_vma(grow, Prot::RW).is_err() {
+            return heap.end as i64;
         }
     } else if let Some(shrink) = Pages::between(new_end, old_end)
         && space.unmap(shrink).is_err()
     {
-        return st.brk as i64;
+        return heap.end as i64;
     }
-    st.brk = new;
+    heap.end = new;
     new as i64
 }
 

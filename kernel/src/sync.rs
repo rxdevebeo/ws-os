@@ -89,7 +89,7 @@ pub struct IrqMutex<T> {
 // ---- Замер блокировок -------------------------------------------------
 
 /// Классов (имён) не больше: остальные считаются в последнем, `(other)`.
-const MAX_CLASSES: usize = 256;
+const MAX_CLASSES: usize = 512;
 const NO_CLASS: u16 = u16::MAX;
 /// Глубина вложенных захватов, которую видит проверка порядка.
 const MAX_HELD: usize = 16;
@@ -238,37 +238,67 @@ fn note_acquire(c: usize) {
     push_held(&HELD, &DEPTH, c);
 }
 
+/// Ребро порядка `a → c`: `c` ждали, пока держался `a`.
+fn note_edge(a: usize, c: usize) {
+    if a == c || a >= MAX_CLASSES {
+        return;
+    }
+    let (w, m) = edge(a, c);
+    if ORDER[w].load(Ordering::Relaxed) & m != 0 {
+        return;
+    }
+    // Новое ребро — редкость: атомарно, его пишут и другие ядра.
+    if ORDER[w].fetch_or(m, Ordering::Relaxed) & m != 0 {
+        return;
+    }
+    // Новое ребро a → c: было ли обратное?
+    let (rw, rm) = edge(c, a);
+    if ORDER[rw].load(Ordering::Relaxed) & rm != 0 {
+        INVERSION_COUNT.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::LOCK_ORDER_INVERSIONS.add(1);
+        let pair = ((a as u32) << 16) | c as u32;
+        for slot in &INVERSIONS {
+            if slot
+                .compare_exchange(u32::MAX, pair, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+}
+
+/// Класс ожидания, пока поток уйдёт с другого ядра. Это тоже замок: ядро
+/// программы «держит» его всё время в системном вызове и отпускает, только
+/// закончив, а CPU 0 ждёт. Замок, который CPU 0 держит при этом ожидании, а
+/// другое ядро берёт с ожиданием, — взаимная блокировка: её видно по графу
+/// порядка, даже если ни разу не случилось.
+fn eviction() -> usize {
+    static CLASS: AtomicU16 = AtomicU16::new(NO_CLASS);
+    class_of(&CLASS, "eviction from a CPU")
+}
+
+/// CPU 0 сейчас будет ждать, пока потоки уйдут с других ядер.
+pub fn note_eviction() {
+    if !LOCK_STATS || crate::smp::on_ap() {
+        return;
+    }
+    let irq = interrupts::are_enabled();
+    interrupts::disable();
+    let c = eviction();
+    for h in HELD.iter().take(DEPTH.load(Ordering::Relaxed).min(MAX_HELD)) {
+        note_edge(usize::from(h.load(Ordering::Relaxed)), c);
+    }
+    if irq {
+        interrupts::enable();
+    }
+}
+
 /// Рёбра от удерживаемых `held` к `c`, затем `c` — на стек.
 fn push_held(held: &[AtomicU16; MAX_HELD], depth: &AtomicUsize, c: usize) {
     let d = depth.load(Ordering::Relaxed);
     for h in held.iter().take(d.min(MAX_HELD)) {
-        let a = usize::from(h.load(Ordering::Relaxed));
-        if a == c || a >= MAX_CLASSES {
-            continue;
-        }
-        let (w, m) = edge(a, c);
-        if ORDER[w].load(Ordering::Relaxed) & m != 0 {
-            continue;
-        }
-        // Новое ребро — редкость: атомарно, его пишут и другие ядра.
-        if ORDER[w].fetch_or(m, Ordering::Relaxed) & m != 0 {
-            continue;
-        }
-        // Новое ребро a → c: было ли обратное?
-        let (rw, rm) = edge(c, a);
-        if ORDER[rw].load(Ordering::Relaxed) & rm != 0 {
-            INVERSION_COUNT.fetch_add(1, Ordering::Relaxed);
-            crate::metrics::LOCK_ORDER_INVERSIONS.add(1);
-            let pair = ((a as u32) << 16) | c as u32;
-            for slot in &INVERSIONS {
-                if slot
-                    .compare_exchange(u32::MAX, pair, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    break;
-                }
-            }
-        }
+        note_edge(usize::from(h.load(Ordering::Relaxed)), c);
     }
     if d < MAX_HELD {
         held[d].store(c as u16, Ordering::Relaxed);
@@ -443,6 +473,9 @@ impl<T> IrqMutex<T> {
         let interrupts_were_enabled = interrupts::are_enabled();
         interrupts::disable();
         let class = class_of(&self.class, self.name);
+        if LOCK_STATS && crate::smp::on_ap() {
+            note_edge(eviction(), class);
+        }
         if self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
