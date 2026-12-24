@@ -377,8 +377,10 @@ answered() { # ИМЯ ОБРАЗЕЦ
     done
     return 1
 }
+# Откат на выпускном ядре короче полусекунды, на загруженной машине — длиннее:
+# задержка с каждой попыткой меньше.
 caught=
-for try in 1 2 3; do
+for pause in 0.5 0.3 0.2; do
     out=$(deploy v2 --live) || fail "v2 перед откатом: $out"
     session back
     exec 7>"$work/back.in"
@@ -388,7 +390,7 @@ for try in 1 2 3; do
         answered $name "Type help for commands" || fail "сеанс $name не открылся: $(cat "$work/$name.out")"
     done
     echo "release rollback" >&7
-    sleep 0.5
+    sleep "$pause"
     echo "release confirm" >&8
     answered confirm "not confirmed: the previous|no trial release is running" ||
         fail "release confirm во время отката: $(tail -5 "$work/confirm.out")"
@@ -401,7 +403,7 @@ for try in 1 2 3; do
     echo exit >&8
     exec 7>&- 8>&-
     grep -aq "not confirmed: the previous release is being started again" "$work/confirm.out" && caught=1
-    [[ $(get /) == slow ]] || fail "после отката $try не slow: $(get / || true); $(tail -5 "$work/back.out")"
+    [[ $(get /) == slow ]] || fail "после отката через $pause с не slow: $(get / || true); $(tail -5 "$work/back.out")"
     [[ -n $caught ]] && break
 done
 [[ -n $caught ]] || fail "release confirm трижды опоздал к откату: $(tail -5 "$work/confirm.out")"

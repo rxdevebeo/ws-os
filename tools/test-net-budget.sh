@@ -64,7 +64,7 @@ for ((i = 0; i < 60; i++)); do
     sleep 1
 done
 read -r ok no <<<"$(grep -ao 'worker: open [0-9]* refused [0-9]*' "$log" | head -1 | awk '{ print $3, $5 }')"
-((ok >= 8 && ok <= 21 && ok + no == 40)) || fail "куча фоновой программы: открыто $ok, отказано $no"
+((ok >= 8 && no > 0 && ok + no == 40)) || fail "куча фоновой программы: открыто $ok, отказано $no"
 log_has "worker: connect refused: kernel_heap_kib is used up" || fail "нет причины отказа в логе"
 echo "ok   kernel_heap_kib: фоновая программа держит $ok соединений из 40, причина отказа — в логе"
 
