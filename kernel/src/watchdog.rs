@@ -14,6 +14,10 @@
 //! запроса к диску со сроком 30 с (`blk.rs`). До запуска исполнителя
 //! (загрузка, монтирование тома) сторож не взведён. На одном ядре зависание
 //! с выключенными прерываниями сторож не видит.
+//!
+//! Машину могут приостановить снаружи (снимок, перенос, перегруженный хост):
+//! тогда молчат таймеры всех ядер сразу. Такой провал — не зависание, один раз
+//! за круг он не считается.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -31,6 +35,14 @@ pub const LIMIT_US: u64 = if cfg!(any(
 static BEAT_US: AtomicU64 = AtomicU64::new(0);
 static FIRED: AtomicBool = AtomicBool::new(false);
 
+/// Все ядра молчали дольше — машина стояла целиком, мкс.
+const PAUSE_US: u64 = 5_000_000;
+/// Последняя проверка на любом ядре, с точностью [`SEEN_STEP_US`].
+static SEEN_US: AtomicU64 = AtomicU64::new(0);
+const SEEN_STEP_US: u64 = 100_000;
+/// Начало круга, которому пауза уже прощена.
+static FORGIVEN_US: AtomicU64 = AtomicU64::new(0);
+
 /// Начало круга исполнителя; заодно перезаряжает аппаратный сторож
 /// (`itco.rs`).
 pub fn beat(now_us: u64) {
@@ -47,11 +59,29 @@ pub fn disarm() {
 
 /// Проверка из прерывания таймера (любое ядро).
 pub fn check() {
-    let beat = BEAT_US.load(Ordering::Relaxed);
+    let now = crate::time::uptime_us();
+    // Раньше `BEAT_US`: новая отметка здесь значит, что круг уже сдвинут.
+    let silent = now.saturating_sub(SEEN_US.load(Ordering::Acquire));
+    let beat = BEAT_US.load(Ordering::Acquire);
     if beat == 0 {
+        SEEN_US.store(now, Ordering::Release);
         return;
     }
-    let stuck = crate::time::uptime_us().saturating_sub(beat);
+    if silent > PAUSE_US && FORGIVEN_US.load(Ordering::Acquire) != beat {
+        // Исполнитель мог начать новый круг сам — тогда сдвигать нечего.
+        if BEAT_US
+            .compare_exchange(beat, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            FORGIVEN_US.store(now, Ordering::Release);
+        }
+        SEEN_US.store(now, Ordering::Release);
+        return;
+    }
+    if silent > SEEN_STEP_US {
+        SEEN_US.store(now, Ordering::Release);
+    }
+    let stuck = now.saturating_sub(beat);
     if stuck < LIMIT_US || FIRED.swap(true, Ordering::AcqRel) {
         return;
     }
