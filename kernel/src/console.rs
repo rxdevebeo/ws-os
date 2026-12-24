@@ -569,7 +569,7 @@ async fn run(out: &mut Out<'_, '_>, command: &str) -> Result<u32, ()> {
                 // Смотреть, чего ждёт остановка, можно.
                 Ok(call)
                     if crate::boot::leaving()
-                        && !matches!(call.command.id, Id::Log | Id::Watch | Id::Ps | Id::Metrics) =>
+                        && !matches!(call.command.id, Id::Log | Id::Watch | Id::TraceWatch | Id::Ps | Id::Metrics) =>
                 {
                     Err(Code::Busy.with("the machine is restarting or shutting down: wait until it is back"))
                 }
@@ -590,7 +590,7 @@ async fn run(out: &mut Out<'_, '_>, command: &str) -> Result<u32, ()> {
             {
                 crate::status::acted();
             }
-            let stream = matches!(call.command.id, Id::Log | Id::Watch);
+            let stream = matches!(call.command.id, Id::Log | Id::Watch | Id::TraceWatch);
             let outcome = call.json && call.command.answer == commands::Answer::Outcome;
             match execute(out, &call).await {
                 Ok(text) if outcome => Ok(commands::done_json(&text)),
@@ -916,7 +916,7 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             text = files(out, call).await?;
         }
         Id::LogWarnings => text = serial::warnings(),
-        Id::Watch => {
+        Id::Watch | Id::TraceWatch => {
             let seconds = match args[..] {
                 [] => WATCH_S,
                 [n] => n.parse().map_err(|_| misuse())?,
@@ -925,7 +925,12 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             if !call.json || !(1..=WATCH_MAX_S).contains(&seconds) {
                 return Err(misuse());
             }
-            watch(out, seconds * 1000).await.map_err(|()| Stop::Gone)?;
+            let period_ms = seconds * 1000;
+            match call.command.id {
+                Id::Watch => watch(out, period_ms).await,
+                _ => trace_watch(out, period_ms).await,
+            }
+            .map_err(|()| Stop::Gone)?;
         }
         Id::Log => {
             let log_args = LogArgs::parse(command).ok_or_else(misuse)?;
@@ -1575,7 +1580,7 @@ fn metrics_json(text: &str) -> String {
     j.end()
 }
 
-/// Период `watch`, с: по умолчанию и наибольший.
+/// Период `watch` и `trace watch`, с: по умолчанию и наибольший.
 const WATCH_S: u64 = 2;
 const WATCH_MAX_S: u64 = 60;
 
@@ -1600,21 +1605,42 @@ async fn watch(out: &mut Out<'_, '_>, period_ms: u64) -> Result<(), ()> {
             metrics.trim_end()
         );
         out.text(&line).await?;
-        let next = time::uptime_us() + period_ms * 1000;
-        loop {
-            let left = next.saturating_sub(time::uptime_us()) / 1000;
-            if left == 0 {
-                break;
+        if !pause(out, period_ms).await? {
+            return Ok(());
+        }
+    }
+}
+
+/// `trace watch`: свод запросов по путям раз в `period_ms`; конец — как у
+/// [`watch`].
+async fn trace_watch(out: &mut Out<'_, '_>, period_ms: u64) -> Result<(), ()> {
+    let mut follow = crate::request_trace::Follow::new();
+    loop {
+        let line = follow.line().await;
+        out.text(&line).await?;
+        if !pause(out, period_ms).await? {
+            return Ok(());
+        }
+    }
+}
+
+/// Пауза потока; `false` — ввод кончился или нажали Ctrl-C.
+async fn pause(out: &mut Out<'_, '_>, period_ms: u64) -> Result<bool, ()> {
+    let next = time::uptime_us() + period_ms * 1000;
+    loop {
+        let left = next.saturating_sub(time::uptime_us()) / 1000;
+        if left == 0 {
+            return Ok(true);
+        }
+        let mut input = [0u8; 16];
+        match select(out.read(&mut input), sleep_ms(left)).await {
+            Either::First(Ok(0)) => return Ok(false),
+            Either::First(Err(())) => return Err(()),
+            Either::First(Ok(n)) if input[..n].contains(&0x03) => {
+                out.text("^C\n").await?;
+                return Ok(false);
             }
-            let mut input = [0u8; 16];
-            match select(out.read(&mut input), sleep_ms(left)).await {
-                Either::First(Ok(0)) => return Ok(()),
-                Either::First(Err(())) => return Err(()),
-                Either::First(Ok(n)) if input[..n].contains(&0x03) => {
-                    return out.text("^C\n").await;
-                }
-                Either::First(Ok(_)) | Either::Second(()) => {}
-            }
+            Either::First(Ok(_)) | Either::Second(()) => {}
         }
     }
 }

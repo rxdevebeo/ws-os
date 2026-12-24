@@ -4,7 +4,10 @@
 #   - обычный запрос, попадание в кэш, медленная программа, очередь, срок
 #     ответа и уход клиента — каждый со своей фазой и в своём кольце;
 #   - поток обычных запросов сбоев не вытесняет;
-#   - параметров запроса в строках нет, без trace_sample нет и X-Request-ID.
+#   - параметров запроса в строках нет, без trace_sample нет и X-Request-ID;
+#   - `trace watch` и экран `wsos requests` под нагрузкой: медленный путь — с
+#     фазой, на которую ушло время, номера в путях закрыты, адресов и
+#     параметров нет, вытесненные из памяти запросы сочтены, медленные — целы.
 # Порядок отметок — gateway/src/check.rs (phases_are_marked_in_order).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -95,3 +98,95 @@ console trace errors | grep -q ' 504 ' || fail "504 вытеснен обычн�
 [[ $(console trace last 7 | wc -l) == 7 ]] || fail "trace last 7"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   504 и уход клиента — в trace errors, 2300 обычных запросов их не вытеснили"
+
+# Свод по путям. stream ФАЙЛ ПЕРИОД СЕКУНД — поток, пока открыт ввод.
+stream() {
+    sleep "$3" | timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes \
+        -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "trace watch $2 --json" >"$1"
+}
+# load ПОТОКОВ ЗАПРОСОВ ПУТЬ — столько запросов в каждом потоке
+load() {
+    python3 -I - "$((HOST_PORT + 2))" "$@" <<'P'
+import http.client, sys, threading
+port, threads, n, path = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+def run():
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    for _ in range(n):
+        c.request("GET", path)
+        r = c.getresponse()
+        r.read()
+        if r.will_close:
+            c.close()
+all = [threading.Thread(target=run) for _ in range(threads)]
+for t in all: t.start()
+for t in all: t.join()
+P
+}
+# lines ФАЙЛ ВЫРАЖЕНИЕ — о строках потока после первой (она — об истории);
+# по пути p: g(p, поле) — сумма, phase(p) — самая долгая фаза
+lines() {
+    python3 -I - "$1" "$2" <<'P'
+import collections, json, sys
+v = [json.loads(l) for l in open(sys.argv[1])]
+first, v = v[0], v[1:]
+paths = [p for t in v for p in t["paths"]]
+def g(path, field): return sum(p[field] for p in paths if p["path"] == path)
+def phase(path):
+    c = collections.Counter()
+    for p in paths:
+        if p["path"] == path: c.update(p["phases_us"])
+    return c.most_common(1)[0][0] if c else None
+print(eval(sys.argv[2]))
+P
+}
+seen=$(mktemp -d)
+trap 'kill $qemu 2>/dev/null || true; rm -rf "${keys:?}" "${seen:?}"' EXIT
+
+stream "$seen/app" 1 9 &
+watching=$!
+sleep 2
+load 2 4 '/work?ms=500' &
+loads=($!)
+load 1 60 '/asset/7' &
+loads+=($!)
+load 1 3 '/reset/a@b.example?token=SECRET' &
+loads+=($!)
+wait "$watching" || fail "trace watch: $(cut -c1-300 "$seen/app")"
+while IFS= read -r line; do
+    python3 -I tools/console-schema.py trace-watch <<<"$line" || fail "trace watch не по схеме: $line"
+done <"$seen/app"
+[[ $(lines "$seen/app" 'g("/work", "requests"), phase("/work"), g("/work", "total_us") >= 4000000') == "(8, 'app', True)" ]] ||
+    fail "медленная программа в своде: $(cat "$seen/app")"
+[[ $(lines "$seen/app" 'g("/asset/*", "requests"), g("/reset/*", "requests") + g("(not found)", "requests")') == "(60, 3)" ]] ||
+    fail "пути в своде: $(cat "$seen/app")"
+grep -q 'SECRET\|b\.example\|10\.0\.2\.' "$seen/app" && fail "в своде — данные посетителей: $(cat "$seen/app")"
+[[ $(lines "$seen/app" 'g("/work", "max_us") >= 500000 and all(sum(n for _, n in p["latency_us"]) == p["requests"] for p in paths)') == True ]] ||
+    fail "длительности в своде: $(cat "$seen/app")"
+wait "${loads[@]}" || fail "запросы под сводом"
+echo "ok   trace watch: медленная программа — фаза app, номера в путях закрыты, данных посетителей нет"
+
+stream "$seen/queue" 1 12 &
+watching=$!
+sleep 2
+load 12 2 '/work?ms=400' &
+wait "$watching" || fail "trace watch: $(cut -c1-300 "$seen/queue")"
+[[ $(lines "$seen/queue" 'g("/work", "requests"), phase("/work")') == "(24, 'queue')" ]] || fail "очередь в своде: $(cat "$seen/queue")"
+echo "ok   trace watch: двенадцать запросов при пределе 4 — фаза queue"
+
+stream "$seen/lost" 30 40 &
+watching=$!
+sleep 2
+load 1 1 '/work?ms=500'
+load 4 800 '/cached?ttl=60&k=t'
+wait "$watching" || fail "trace watch: $(cut -c1-300 "$seen/lost")"
+[[ $(lines "$seen/lost" 'v[0]["requests"] >= 3201 and v[0]["counted"] in range(2048, 2200) and g("/work", "requests") == 1') == True ]] ||
+    fail "вытесненные запросы: $(cat "$seen/lost")"
+echo "ok   trace watch: из 3200 запросов за строку сочтены последние, медленный не потерян"
+
+shown=$(WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_INSECURE=1 \
+    tools/wsos requests wsos@127.0.0.1 --once </dev/null) || fail "wsos requests: $shown"
+grep -q "GOES TO *PATH" <<<"$shown" && grep -q "GET /cached" <<<"$shown" || fail "wsos requests: $shown"
+echo "$shown"
+log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
+echo "ok   wsos requests"

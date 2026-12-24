@@ -366,6 +366,49 @@
     },
     "required": ["schema", "status", "ps", "metrics"]
   },
+  "trace-watch": {
+    "type": "object",
+    "properties": {
+      "schema": {"const": 1},
+      "uptime_us": {"$ref": "#/$defs/count"},
+      "span_us": {"$ref": "#/$defs/count"},
+      "requests": {"$ref": "#/$defs/count"},
+      "counted": {"$ref": "#/$defs/count"},
+      "paths": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "method": {"$ref": "#/$defs/text"},
+            "port": {"$ref": "#/$defs/count"},
+            "path": {"$ref": "#/$defs/text"},
+            "requests": {"$ref": "#/$defs/count"},
+            "errors": {"$ref": "#/$defs/count"},
+            "refused": {"$ref": "#/$defs/count"},
+            "hits": {"$ref": "#/$defs/count"},
+            "total_us": {"$ref": "#/$defs/count"},
+            "max_us": {"$ref": "#/$defs/count"},
+            "phases_us": {
+              "type": "object",
+              "properties": {
+                "route": {"$ref": "#/$defs/count"},
+                "cache": {"$ref": "#/$defs/count"},
+                "queue": {"$ref": "#/$defs/count"},
+                "connect": {"$ref": "#/$defs/count"},
+                "send": {"$ref": "#/$defs/count"},
+                "app": {"$ref": "#/$defs/count"},
+                "reply": {"$ref": "#/$defs/count"}
+              },
+              "required": ["route", "cache", "queue", "connect", "send", "app", "reply"]
+            },
+            "latency_us": {"type": "array", "items": {"type": "array", "items": {"$ref": "#/$defs/count"}}}
+          },
+          "required": ["method", "port", "path", "requests", "errors", "refused", "hits", "total_us", "max_us", "phases_us", "latency_us"]
+        }
+      }
+    },
+    "required": ["schema", "uptime_us", "span_us", "requests", "counted", "paths"]
+  },
   "rules": {
     "type": "object",
     "properties": {

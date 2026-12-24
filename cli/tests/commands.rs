@@ -500,6 +500,8 @@ fn help_version_and_invalid_command_lines() {
         ),
         (&["status"][..], "missing HOST"),
         (&["top"][..], "missing HOST"),
+        (&["requests"][..], "missing HOST"),
+        (&["requests", "HOST", "--sort", "path"][..], "--sort: expected p95"),
         (&["doctor", "HOST", "--since", "soon"][..], "--since: expected"),
         (
             &["top", "HOST", "--interval", "0"][..],
@@ -877,6 +879,8 @@ case "$*" in
   'boot') echo 'health: ok' ;;
   'log --since 1h --json') echo '{"time":"2026-12-24T10:00:00.000000Z","level":"warning","subsystem":"user","msg":"app: exited with code 3, restarting in 1000 ms","source":"kernel","uptime_ms":5}' ;;
   'log --since 2h --json') echo '{"schema":1,"ok":false,"error":{"code":"denied","text":"not for this key"}}'; exit 3 ;;
+  'trace watch 1 --json') echo '{"schema":1,"uptime_us":9000000,"span_us":2000000,"requests":4,"counted":4,"paths":[{"method":"GET","port":80,"path":"/report/*","requests":4,"errors":1,"refused":0,"hits":0,"total_us":3200000,"max_us":800000,"phases_us":{"queue":2400000,"app":800000},"latency_us":[[800500,4]]}]}' ;;
+  'trace watch 2 --json') echo '{"schema":1,"ok":false,"error":{"code":"no-json","text":"trace: text only"}}'; exit 2 ;;
   'watch 7 --json') echo '{"schema":1,"ok":false,"error":{"code":"denied","text":"not for this key"}}'; exit 3 ;;
   'watch 8 --json') echo 'Permission denied (publickey).' >&2; exit 255 ;;
   'status --json') echo '{"schema":1}' ;;
@@ -923,6 +927,11 @@ esac
     let frame = ok(&["top", "fixture", "--once", "--interval", "1"]);
     assert!(frame.contains("100.0%/200%]"), "{frame}");
     assert!(!frame.contains('\u{1b}'), "{frame:?}");
+    let frame = ok(&["requests", "fixture", "--once", "--interval", "1"]);
+    assert!(frame.contains("queue 75%, app 25%") && frame.contains("GET /report/*"), "{frame}");
+    let old = invoke(&["requests", "fixture", "--once"]);
+    assert_eq!(old.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&old.stderr).contains("no `trace watch` command yet"));
     for (interval, why) in [("7", "not for this key"), ("8", "Permission denied")] {
         let out = invoke(&["top", "fixture", "--interval", interval]);
         assert_eq!(out.status.code(), Some(1));

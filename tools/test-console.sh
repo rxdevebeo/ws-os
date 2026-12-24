@@ -126,6 +126,9 @@ python3 -I -c '
 import json, sys
 t = [json.loads(l)["ps"]["uptime_us"] for l in sys.stdin]
 sys.exit(not all(0.5e6 < b - a < 10e6 for a, b in zip(t, t[1:])))' <"$work/watch" || fail "watch: период не 1 с"
+# Свод запросов по путям: без ввода — одна строка.
+json trace-watch trace watch
+[[ $(wc -l <<<"$out") == 1 && $(field '[p["path"] for p in v["paths"] if "?" in p["path"]]') == "[]" ]] || fail "trace watch: $out"
 json ok locks reset
 out=$(console env set --json app "GREETING=two  spaces" </dev/null) || fail "env set: $out"
 python3 -I tools/console-schema.py ok <<<"$out" || fail "env set: $out"
@@ -148,6 +151,7 @@ refused usage 2 help secret set app
 refused usage 2 help keys all
 refused usage 2 help watch 0
 refused usage 2 help watch 61
+refused usage 2 help trace watch 0
 # Без `--json` команда верна: сверяется только ответ JSON.
 rc=0
 out=$(console version --json </dev/null) || rc=$?
@@ -177,7 +181,7 @@ echo "ok   отказы: код причины, следующая команд�
 console key add "role=deploy expires=never $(cat "$keys/ci.pub")" </dev/null >/dev/null || fail "key add"
 json commands commands
 field '"\n".join(c["command"] for c in v["commands"])' >"$work/all"
-field '"\n".join(c["command"] for c in v["commands"] if c["effect"] == "read" and c["command"] not in ("log", "watch", "plan", "capture", "profile", "exit", "quit") and not any(w[0].isupper() for w in c["args"].split() if w.isalpha()))' >"$work/read"
+field '"\n".join(c["command"] for c in v["commands"] if c["effect"] == "read" and c["command"] not in ("log", "watch", "trace watch", "plan", "capture", "profile", "exit", "quit") and not any(w[0].isupper() for w in c["args"].split() if w.isalpha()))' >"$work/read"
 key=ci
 json commands commands
 [[ $(field 'v["role"]') == deploy ]] || fail "commands: $out"

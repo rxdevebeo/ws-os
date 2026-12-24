@@ -312,6 +312,7 @@ commands! {
     BootCrash "boot crash" "" Diag Read Nothing Agent Text;
     LogWarnings "log warnings" "" Diag Read Nothing Agent Text;
     Trace "trace" "last | slow | errors [N]" Diag Read Nothing Agent Text;
+    TraceWatch "trace watch" "[SECONDS] --json" Diag Read Nothing Agent Own;
     Breaches "breaches" "" Diag Read Nothing Agent Text;
     Scanners "scanners" "" Diag Read Nothing Agent Text;
     Net "net" "" Diag Read Nothing Agent Text;

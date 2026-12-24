@@ -25,7 +25,7 @@ key may do.
 | Releases | `release`, `release manifest`, `release components` (packages and versions in the running release), `release set`, `release live [--exclusive]` (both take `--config release` or `--config keep`), `release confirm`, `release cancel`, `release rollback [--data [SNAPSHOT]]`, `release key [revoke [FINGERPRINT]]` |
 | Boot | `boot`, `boot crash`, `boot confirm`, `boot clear`, `reboot` (in the interactive shell, `reboot now`: a word typed by accident does not take the machine down) |
 | Changes by request | `propose COMMAND`, `proposals`, `approve`, `reject`, `plan`, `plan check`, `plan propose` |
-| Diagnostics | `locks`, `locks order`, `locks reset`, `profile [seconds]` (samples of CPU 0 at 1 kHz, up to 16 s; names come from `tools/profile.py`), `signal` |
+| Diagnostics | `trace [last, slow or errors] [N]` (single requests with the time of each phase), `trace watch [SECONDS] --json` (sums by path as a stream; the screen for a person is `wsos requests HOST`), `locks`, `locks order`, `locks reset`, `profile [seconds]` (samples of CPU 0 at 1 kHz, up to 16 s; names come from `tools/profile.py`), `signal` |
 
 ## How it is protected
 
@@ -74,6 +74,7 @@ word. The schema is [console.schema.json](console.schema.json), the test is
 | `release --json` | Slots, the running release and trial, `before_jobs` — the `before` jobs running now |
 | `ps --json`, `metrics --json`, `rules --json`, `keys --json` | The same as the text |
 | `watch [SECONDS] --json` | `status`, `ps` and `metrics` together, one line every 1 to 60 s (2) until the input ends; with `< /dev/null` one line |
+| `trace watch [SECONDS] --json` | Requests finished since the previous line, summed by path; the same stream rules as `watch` ([below](#requests-in-trace-watch---json)) |
 | `proposals --json` | Proposals: command, effects, confirmation code, outcome |
 | `plan --json` | Task plan: steps, checks, where it stopped |
 | `state diff --json` | Differences from a state file |
@@ -104,6 +105,31 @@ field is removed or changes its meaning, the number changes.
 
 To follow these numbers use `watch`, not a loop of commands: it is one login and
 one record in the signed journal however long it runs.
+
+### Requests in `trace watch --json`
+
+The first line covers all requests the server still remembers (the last 2048),
+each next line the time since the previous one: `span_us`.
+
+- `paths[]` has at most 64 paths, those that took the most time and the slowest
+  ones, and one line `(other)` for the rest. `errors` counts 5xx and cut off
+  answers, `refused` 4xx, `hits` answers from the cache.
+- `phases_us` is where the time went: `route`, `cache`, `queue` (waits for a free
+  place), `connect`, `send`, `app` (the program works), `reply` (the answer goes
+  to the visitor; for a WebSocket or an event stream, as long as it is open).
+- `latency_us` is a list of `[LONGEST, REQUESTS]`: so many requests took at most
+  so many microseconds. The steps are exact to a quarter.
+- `counted` is less than `requests` when more than 2048 requests finished in one
+  period. Slow requests (from 250 ms) and errors are remembered apart, 512 of
+  each, and get in first.
+
+A path comes from a visitor, so the server closes it before sending: a part that
+does not look like a word (it has digits, `@`, `%`, or is long) becomes `*`, a
+path that the program answered with 404 is `(not found)`, one refused before the
+program is `(refused)`. Query parameters and visitor addresses are never there.
+A name of letters only, as in `/user/ivan`, looks like a word and stays: do not
+hand this output to outsiders if your site has such paths. `trace last`, `slow`
+and `errors` show whole paths and addresses to the same keys.
 
 ### The `status --json` summary
 

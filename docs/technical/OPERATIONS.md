@@ -19,7 +19,8 @@ file: a command that does not exist cannot get in here.
 | Program errors in the last hour | `ssh HOST log --program app --since 1h --grep error` |
 | Kernel warnings | `ssh HOST log warnings` |
 | Programs, their memory and restarts | `ssh HOST ps` |
-| Slow requests by phase | `ssh HOST trace slow 20` |
+| Which paths are slow or fail, and why | `tools/wsos requests HOST` |
+| Single slow requests by phase | `ssh HOST trace slow 20` |
 | Counters | `ssh HOST metrics` |
 | Why the machine rebooted | `ssh HOST boot` |
 | Who changed what | `ssh HOST journal` |

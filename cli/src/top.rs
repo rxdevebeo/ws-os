@@ -4,30 +4,12 @@
 //! `ps` и `metrics` раз в период), а считает доли и рисует этот компьютер.
 //! Хватает ключа с группой `status`; только просмотр.
 //!
-//! Экран не переключается на запасной и клавиш не читает: Ctrl-C оставляет
-//! последний кадр в терминале, и восстанавливать после него нечего. Вывод не
-//! в терминал — те же кадры подряд, без знаков управления.
-//!
 //! Вид — как у htop: шкалы слева, сводка справа, таблица под цветной шапкой.
 
-use crate::console::{Console, Refusal};
+use crate::console::Refusal;
 use crate::json::Value;
+use crate::screen::{Line, Tone, View, duration, items, ms, num, or_dash, short, size, text};
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, BufReader, IsTerminal as _, Read as _, Write as _};
-use std::process::{Child, ChildStdout};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::Duration;
-
-/// Доли предела, с которых строка выделяется.
-const WARN_PCT: f64 = 80.0;
-const BAD_PCT: f64 = 95.0;
-/// Сколько ждать строку сверх периода: связь оборвалась молча.
-const SILENCE: Duration = Duration::from_secs(15);
-/// Пауза перед новым соединением: растёт вдвое, пока сервер не ответит.
-const RETRY: Duration = Duration::from_secs(2);
-const RETRY_MAX: Duration = Duration::from_secs(30);
-/// Наибольшая строка ответа: сервер не займёт память этого компьютера.
-const MAX_LINE: u64 = 8 << 20;
 
 pub struct Options {
     pub seconds: u32,
@@ -37,120 +19,8 @@ pub struct Options {
 
 /// Уже этого сводка встаёт под шкалы, а не справа от них.
 const TWO_COLUMNS: usize = 72;
-/// Ширина кадра не для терминала.
-const PLAIN_WIDTH: usize = 100;
 /// Делений в шкале ближайшего предела.
 const GAUGE: usize = 10;
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Tone {
-    Plain,
-    /// Подпись шкалы или показателя.
-    Label,
-    /// Значение, на которое смотрят.
-    Value,
-    /// Второстепенное: нули, прочерки, пояснения.
-    Dim,
-    Good,
-    Warn,
-    Bad,
-    /// Шапка таблицы и её столбец, по которому идёт порядок.
-    Head,
-    Sorted,
-    /// Полоса клавиш внизу.
-    Key,
-    /// Полоса на всю ширину: числа устарели.
-    Alarm,
-}
-
-impl Tone {
-    fn code(self) -> &'static str {
-        match self {
-            Tone::Plain => "",
-            Tone::Label => "\x1b[36m",
-            Tone::Value => "\x1b[1m",
-            Tone::Dim => "\x1b[90m",
-            Tone::Good => "\x1b[32m",
-            Tone::Warn => "\x1b[33m",
-            Tone::Bad => "\x1b[1;31m",
-            Tone::Head => "\x1b[30;42m",
-            Tone::Sorted | Tone::Key => "\x1b[30;46m",
-            Tone::Alarm => "\x1b[1;37;41m",
-        }
-    }
-
-    /// Цвет доли предела.
-    fn of(pct: f64) -> Tone {
-        match pct {
-            p if p >= BAD_PCT => Tone::Bad,
-            p if p >= WARN_PCT => Tone::Warn,
-            _ => Tone::Good,
-        }
-    }
-}
-
-/// Строка экрана из кусков разного цвета.
-#[derive(Default)]
-struct Line(Vec<(Tone, String)>);
-
-impl Line {
-    fn of(tone: Tone, text: impl Into<String>) -> Line {
-        Line::default().add(tone, text)
-    }
-
-    fn add(mut self, tone: Tone, text: impl Into<String>) -> Line {
-        self.0.push((tone, text.into()));
-        self
-    }
-
-    /// Показатель: слово и число за ним.
-    fn pair(self, word: &str, tone: Tone, value: impl Into<String>) -> Line {
-        self.add(Tone::Plain, format!("{word} ")).add(tone, value).add(Tone::Plain, "  ")
-    }
-
-    fn width(&self) -> usize {
-        self.0.iter().map(|(_, t)| t.chars().count()).sum()
-    }
-
-    fn plain(&self) -> String {
-        self.0.iter().map(|(_, t)| t.as_str()).collect()
-    }
-
-    /// Не длиннее `width`: перенос длинной строки сдвинул бы весь кадр.
-    fn cut(mut self, width: usize) -> Line {
-        let mut room = width;
-        for (_, text) in &mut self.0 {
-            *text = text.chars().take(room).collect();
-            room -= text.chars().count();
-        }
-        self
-    }
-
-    /// Ровно `width`; хвост — цветом `tone`.
-    fn fill(self, width: usize, tone: Tone) -> Line {
-        let line = self.cut(width);
-        let rest = width - line.width();
-        line.add(tone, " ".repeat(rest))
-    }
-
-    /// Шкала шириной `width` со скобками; значение — у правого края, поверх.
-    fn bar(self, width: usize, pct: f64, value: &str) -> Line {
-        let inner = width.saturating_sub(2);
-        let part = (pct / 100.0).clamp(0.0, 1.0);
-        let mut filled = (part * inner as f64).round() as usize;
-        if part > 0.0 {
-            // Малая, но не нулевая доля видна.
-            filled = filled.max(1).min(inner);
-        }
-        let mut cells: Vec<char> = (0..inner).map(|i| if i < filled { '|' } else { ' ' }).collect();
-        let value: Vec<char> = value.chars().take(inner).collect();
-        cells[inner - value.len()..].copy_from_slice(&value);
-        self.add(Tone::Value, "[")
-            .add(Tone::of(pct), cells[..filled].iter().collect::<String>())
-            .add(Tone::Dim, cells[filled..].iter().collect::<String>())
-            .add(Tone::Value, "]")
-    }
-}
 
 /// Счёт процессора одной программы с загрузки.
 struct Cpu {
@@ -169,29 +39,6 @@ struct Sample {
     cpu: BTreeMap<String, Cpu>,
     metrics: BTreeMap<String, f64>,
     raw: Value,
-}
-
-pub fn num(v: &Value) -> f64 {
-    match v {
-        Value::Num(n) => n.parse().unwrap_or(0.0),
-        _ => 0.0,
-    }
-}
-
-pub fn items(v: &Value) -> &[Value] {
-    match v {
-        Value::Arr(a) => a,
-        _ => &[],
-    }
-}
-
-/// Строка ответа для терминала: взломанный сервер не пошлёт в него команд.
-fn text(v: &Value) -> String {
-    v.str()
-        .unwrap_or("")
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
 }
 
 impl Sample {
@@ -415,37 +262,6 @@ fn rows(span: &Span) -> Vec<Row> {
     rows
 }
 
-fn or_dash(v: Option<f64>, f: impl Fn(f64) -> String) -> String {
-    v.map_or_else(|| "-".into(), f)
-}
-
-/// Число до трёх значащих цифр: `0.4`, `12`, `1840`.
-fn short(v: f64) -> String {
-    if v > 0.0 && v < 9.95 {
-        format!("{v:.1}")
-    } else {
-        format!("{v:.0}")
-    }
-}
-
-fn ms(us: f64) -> String {
-    format!("{} ms", short(us / 1000.0))
-}
-
-/// Память коротко, как в htop: `512M`, `1.95G`.
-fn size(mib: f64) -> String {
-    if mib < 1024.0 { format!("{mib:.0}M") } else { format!("{:.2}G", mib / 1024.0) }
-}
-
-pub fn duration(seconds: f64) -> String {
-    let s = seconds as u64;
-    let (d, h, m) = (s / 86_400, s / 3600 % 24, s / 60 % 60);
-    match d {
-        0 => format!("{h}:{m:02}:{:02}", s % 60),
-        _ => format!("{d}d {h}:{m:02}"),
-    }
-}
-
 /// Шкалы и сводка о машине: рядом, а в узком окне — друг под другом.
 fn header(host: &str, span: &Span, rows: &[Row], width: usize) -> Vec<Line> {
     let now = span.now;
@@ -642,113 +458,6 @@ fn frame(host: &str, span: &Span, note: Option<&str>, width: usize, height: usiz
     top
 }
 
-/// Кадр для терминала: таблица, у нижнего края — полоса клавиш. Последняя
-/// строка окна — курсору, последний столбец пуст.
-fn screen(host: &str, span: &Span, note: Option<&str>, width: usize, height: usize) -> Vec<Line> {
-    let width = width.saturating_sub(1);
-    let room = height.saturating_sub(2);
-    let mut lines = frame(host, span, note, width, room);
-    lines.truncate(room);
-    lines.resize_with(room, Line::default);
-    lines.push(
-        Line::of(Tone::Plain, "Ctrl-C")
-            .add(Tone::Key, "Quit  Apps: 100% is one processor  CPU0: network and kernel")
-            .fill(width, Tone::Key),
-    );
-    lines.into_iter().map(|l| l.cut(width)).collect()
-}
-
-/// Кадр — строкой: для терминала — с места прежнего и, если `colour`, с цветом.
-fn paint(lines: &[Line], terminal: bool, colour: bool) -> String {
-    let mut out = String::new();
-    if !terminal {
-        for line in lines {
-            out.push_str(line.plain().trim_end());
-            out.push('\n');
-        }
-        return out;
-    }
-    out.push_str("\x1b[H");
-    for line in lines {
-        for (tone, text) in line.0.iter().filter(|(_, t)| !t.is_empty()) {
-            let code = if colour { tone.code() } else { "" };
-            out.push_str(code);
-            out.push_str(text);
-            if !code.is_empty() {
-                out.push_str("\x1b[0m");
-            }
-        }
-        out.push_str("\x1b[K\r\n");
-    }
-    // Остаток прежнего, более длинного кадра.
-    out.push_str("\x1b[J");
-    out
-}
-
-/// Поток строк `watch` из `ssh`: процесс кончается вместе с ним.
-struct Stream {
-    child: Child,
-    lines: Receiver<String>,
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn read_lines(stdout: ChildStdout) -> Receiver<String> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut stdout = BufReader::new(stdout);
-        loop {
-            let mut line = Vec::new();
-            match (&mut stdout).take(MAX_LINE).read_until(b'\n', &mut line) {
-                Ok(n) if n > 0 && line.ends_with(b"\n") => {}
-                // Конец, обрыв посреди строки или строка без конца.
-                _ => return,
-            }
-            let line = String::from_utf8_lossy(&line).trim().to_string();
-            if !line.is_empty() && tx.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    rx
-}
-
-impl Stream {
-    fn open(console: &Console, seconds: u32) -> Result<Stream, String> {
-        let mut child = console.stream(&["watch", &seconds.to_string(), "--json"])?;
-        let lines = read_lines(child.stdout.take().expect("stdout piped"));
-        Ok(Stream { child, lines })
-    }
-
-    /// Следующая строка; `Err` — поток кончился, со словами `ssh`.
-    fn next(&mut self, seconds: u32) -> Result<String, String> {
-        let wait = Duration::from_secs(seconds.into()) + SILENCE;
-        match self.lines.recv_timeout(wait) {
-            Ok(line) => Ok(line),
-            Err(RecvTimeoutError::Timeout) => Err("the server is silent".into()),
-            Err(RecvTimeoutError::Disconnected) => {
-                // Вывод закрыт — кончился и `ssh`; живому не дать висеть.
-                let _ = self.child.kill();
-                let mut said = String::new();
-                if let Some(e) = self.child.stderr.take() {
-                    let _ = e.take(4096).read_to_string(&mut said);
-                }
-                let said: String = said
-                    .trim()
-                    .chars()
-                    .map(|c| if c.is_control() { ' ' } else { c })
-                    .collect();
-                Err(if said.is_empty() { "the connection is closed".into() } else { said })
-            }
-        }
-    }
-}
-
 /// Отказ сервера словами для человека.
 fn explain(e: &Refusal) -> String {
     if e.is("unknown-command") {
@@ -757,103 +466,45 @@ fn explain(e: &Refusal) -> String {
     e.to_string()
 }
 
+#[derive(Default)]
+struct Top {
+    before: Option<Sample>,
+    now: Option<Sample>,
+}
+
+impl View for Top {
+    const COMMAND: &'static [&'static str] = &["watch"];
+    const KEYS: &'static str = "Apps: 100% is one processor  CPU0: network and kernel";
+
+    fn add(&mut self, line: &str, _first: bool) -> Result<(), String> {
+        let sample = Sample::parse(line).map_err(|e| explain(&e))?;
+        self.before = self.now.replace(sample);
+        Ok(())
+    }
+
+    /// Первая строка — без долей: одному кадру нужна вторая.
+    fn ready(&self) -> bool {
+        self.before.is_some()
+    }
+
+    fn frame(&self, host: &str, note: Option<&str>, width: usize, height: usize) -> Vec<Line> {
+        let Some(now) = &self.now else { return Vec::new() };
+        frame(host, &Span::new(self.before.as_ref(), now), note, width, height)
+    }
+}
+
 pub fn top(host: &str, o: &Options) -> Result<(), String> {
-    let console = Console::new(host);
-    let mut stdout = std::io::stdout();
-    let live = !o.once && stdout.is_terminal() && terminal::prepare();
-    let colour = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
-    if live {
-        print_all(&mut stdout, "\x1b[2J")?;
-    }
-    let mut last: Option<Sample> = None;
-    let mut before: Option<Sample> = None;
-    let mut pause = RETRY;
-    loop {
-        let mut stream = Stream::open(&console, o.seconds)?;
-        let lost = loop {
-            let line = match stream.next(o.seconds) {
-                Ok(line) => line,
-                Err(why) => break why,
-            };
-            let sample = Sample::parse(&line).map_err(|e| explain(&e))?;
-            pause = RETRY;
-            before = last.replace(sample);
-            // Первая строка — без долей: одному кадру нужна вторая.
-            if o.once && before.is_none() {
-                continue;
-            }
-            show(&mut stdout, host, before.as_ref(), last.as_ref(), None, live, colour)?;
-            if o.once {
-                return Ok(());
-            }
-        };
-        drop(stream);
-        // Не соединились ни разу или вывод читает программа — ошибка. Ключ не
-        // принят — тоже: за повторные входы сервер закрыл бы этот адрес.
-        if last.is_none() || !live || lost.contains("Permission denied") {
-            return Err(lost);
-        }
-        let note = format!("no connection: {lost}; trying again. The numbers are old.");
-        show(&mut stdout, host, before.as_ref(), last.as_ref(), Some(&note), live, colour)?;
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(RETRY_MAX);
-    }
+    crate::screen::run(host, &mut Top::default(), o.seconds, o.once)
 }
-
-fn print_all(stdout: &mut std::io::Stdout, text: &str) -> Result<(), String> {
-    stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush())
-        .map_err(|e| format!("output: {e}"))
-}
-
-fn show(
-    stdout: &mut std::io::Stdout,
-    host: &str,
-    before: Option<&Sample>,
-    now: Option<&Sample>,
-    note: Option<&str>,
-    live: bool,
-    colour: bool,
-) -> Result<(), String> {
-    let Some(now) = now else { return Ok(()) };
-    let span = Span::new(before, now);
-    if !live {
-        let text = paint(&frame(host, &span, note, PLAIN_WIDTH, usize::MAX), false, false);
-        return print_all(stdout, &format!("{text}\n"));
-    }
-    // Размер — каждый раз: окно меняют на ходу.
-    let (width, height) = terminal::size().unwrap_or((80, 24));
-    print_all(stdout, &paint(&screen(host, &span, note, width, height), true, colour))
-}
-
-#[cfg(unix)]
-mod terminal {
-    /// Терминалы Unix понимают знаки управления сами.
-    pub fn prepare() -> bool {
-        true
-    }
-
-    /// Столбцов и строк.
-    pub fn size() -> Option<(usize, usize)> {
-        let mut w = libc::winsize {
-            ws_row: 0,
-            ws_col: 0,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: TIOCGWINSZ пишет `winsize` по указателю на живую переменную.
-        let done = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut w) };
-        (done == 0 && w.ws_col > 0 && w.ws_row > 0).then(|| (w.ws_col.into(), w.ws_row.into()))
-    }
-}
-
-#[cfg(windows)]
-use crate::windows::terminal;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::paint;
+
+    fn screen(host: &str, span: &Span, note: Option<&str>, width: usize, height: usize) -> Vec<Line> {
+        crate::screen::screen(Top::KEYS, width, height, |w, h| frame(host, span, note, w, h))
+    }
 
     /// Строка потока: программа `app` заняла `used` мкс к `uptime` мкс.
     fn line(boot: &str, uptime: u64, used: u64, requests: u64) -> String {

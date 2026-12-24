@@ -19,6 +19,7 @@ pub mod breach;
 #[cfg(feature = "check")]
 pub mod check;
 pub mod conditional;
+pub mod digest;
 pub mod files;
 pub mod neighbours;
 pub mod ring3;

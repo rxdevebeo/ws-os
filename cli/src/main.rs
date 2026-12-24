@@ -44,7 +44,9 @@ mod openssh;
 mod qmp;
 mod report;
 mod safefs;
+mod requests;
 mod schema;
+mod screen;
 mod tested;
 mod top;
 mod ui;
@@ -222,6 +224,12 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       and its closest limit, requests, errors, latency, forbidden actions,
       problems. Only looks; a key with the group status is enough. --once: one
       frame and exit; not into a terminal: frames one after another
+  wsos requests HOST [--sort p95|time|errors|rate] [--interval 2] [--once]
+      live screen of requests in the last minute: slow paths, errors and the
+      phase that takes the time (app: the program works, queue: waits for a
+      free place). Only looks; needs the group diag. The server sends sums by
+      path, never single requests or addresses; numbers and keys in a path
+      are shown as *. --once: all the server remembers, one frame
   wsos doctor HOST [--since 1h]        what happened and why: likely causes with the next
       command, then releases, changes, crashes, limits and restarts in order.
       Only looks; needs the groups status and log (without log: only the
@@ -497,6 +505,18 @@ fn run(args: &[String]) -> Result<(), Failure> {
             };
             let once = a.on("once");
             Ok(top::top(a.one("HOST")?, &top::Options { seconds, once })?)
+        }
+        "requests" => {
+            let a = Args::parse_with(rest, &["interval", "sort"], &["once"])?;
+            let seconds = match a.flag("interval").map(str::parse) {
+                None => 2,
+                Some(Ok(n @ 1..=60)) => n,
+                Some(_) => return Err(usage("--interval: expected 1 to 60 seconds")),
+            };
+            let sort = requests::Sort::parse(a.flag("sort").unwrap_or("p95"))
+                .ok_or_else(|| usage(format!("--sort: expected {}", requests::Sort::NAMES)))?;
+            let once = a.on("once");
+            Ok(requests::requests(a.one("HOST")?, &requests::Options { seconds, once, sort })?)
         }
         "doctor" => {
             let a = Args::parse(rest, &["since"])?;

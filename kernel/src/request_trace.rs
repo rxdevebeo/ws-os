@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::net::IpAddr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use wsos_gateway::digest;
 use wsos_http1::{Method, TraceContext};
 
 const SLOW_US: u64 = 250_000;
@@ -49,8 +50,7 @@ pub fn init() {
     }
 }
 
-/// Отметок фаз ([`wsos_gateway::Phase`]).
-const PHASES: usize = 7;
+const PHASES: usize = digest::MARKS;
 const PHASE_NAMES: [&str; PHASES] = ["route", "cache", "cache", "queue", "connect", "send", "app"];
 /// Начало пути запроса, которое хранится (без параметров: в них бывают
 /// секреты).
@@ -66,6 +66,8 @@ const SHOWN_MAX: usize = 500;
 #[derive(Clone, Copy)]
 struct Record {
     seq: u64,
+    /// Который по счёту в кольце последних.
+    nth: u64,
     start_us: u64,
     total_us: u32,
     marks: [u32; PHASES],
@@ -86,6 +88,8 @@ struct Record {
 struct Ring {
     records: Vec<Record>,
     next: usize,
+    /// Записано с загрузки.
+    pushed: u64,
 }
 
 static RECENT: IrqMutex<[Ring; 3]> = IrqMutex::new(
@@ -94,6 +98,7 @@ static RECENT: IrqMutex<[Ring; 3]> = IrqMutex::new(
         Ring {
             records: Vec::new(),
             next: 0,
+            pushed: 0,
         }
     }; 3],
 );
@@ -101,6 +106,7 @@ static RECENT: IrqMutex<[Ring; 3]> = IrqMutex::new(
 impl Ring {
     /// Память выделена в [`init`]; не хватило — кольцо пустое.
     fn push(&mut self, record: Record) {
+        self.pushed += 1;
         if self.records.len() < self.records.capacity() {
             self.records.push(record);
         } else if let Some(old) = self.records.get_mut(self.next) {
@@ -116,6 +122,17 @@ impl Ring {
         (len - n..len)
             .map(|i| self.records[(self.next + i) % len])
             .collect()
+    }
+
+    /// Номер самой старой записи, которая ещё в кольце.
+    fn oldest(&self) -> u64 {
+        self.pushed - self.records.len() as u64
+    }
+
+    /// Запись по номеру: не старше [`Self::oldest`] и меньше `pushed`.
+    fn nth(&self, n: u64) -> Option<&Record> {
+        let i = usize::try_from(n.checked_sub(self.oldest())?).ok()?;
+        (i < self.records.len()).then(|| &self.records[(self.next + i) % self.records.len()])
     }
 }
 
@@ -305,8 +322,9 @@ impl RequestTrace {
     pub fn finish(self, status: Option<u16>, completed: bool) {
         let now = crate::time::uptime_us();
         let elapsed = now.saturating_sub(self.start);
-        let record = Record {
+        let mut record = Record {
             seq: self.seq,
+            nth: 0,
             start_us: self.start,
             total_us: u32::try_from(elapsed).unwrap_or(u32::MAX),
             marks: self.marks.each_ref().map(|m| m.load(Ordering::Relaxed)),
@@ -324,6 +342,7 @@ impl RequestTrace {
         };
         {
             let mut rings = RECENT.lock();
+            record.nth = rings[0].pushed;
             rings[0].push(record);
             // Отказы по вине клиента (4xx, в том числе 429) — только среди
             // последних: сканер вытеснил бы сбои программ.
@@ -375,7 +394,7 @@ impl RequestTrace {
 
 impl Record {
     fn failed(&self) -> bool {
-        self.status >= 500 || (!self.completed && !(400..500).contains(&self.status))
+        digest::failed(self.status, self.completed)
     }
 
     /// Строка: время, код, длительность, запрос, затем фазы от 0,1 мс.
@@ -415,7 +434,8 @@ impl Record {
         let mut from = 0;
         let last = self.marks.iter().any(|&m| m != 0);
         let ends = PHASE_NAMES.iter().zip(self.marks);
-        for (name, end) in ends.chain(last.then_some((&"reply", self.total_us))) {
+        let rest = &digest::PHASES[digest::last_phase(&self.marks, self.failed())];
+        for (name, end) in ends.chain(last.then_some((rest, self.total_us))) {
             if end == 0 {
                 continue;
             }
@@ -452,4 +472,132 @@ pub fn text(which: &str, n: Option<&str>) -> Option<String> {
         record.line(&mut out);
     }
     Some(out)
+}
+
+/// Записей, прочитанных под замком за раз: кольцо целиком держало бы
+/// прерывания выключенными.
+const BATCH: usize = 32;
+
+/// `trace watch`: что уже отдано в этом потоке.
+pub struct Follow {
+    /// Номер следующей записи каждого кольца.
+    at: [u64; 3],
+    since_us: Option<u64>,
+    names: digest::Names,
+}
+
+impl Follow {
+    pub fn new() -> Self {
+        Follow {
+            at: [0; 3],
+            since_us: None,
+            names: digest::Names::default(),
+        }
+    }
+
+    /// Строка потока: свод запросов, законченных с прошлой строки; первая —
+    /// обо всех, что ещё в памяти. Запросы, вытесненные из кольца последних,
+    /// в свод не попадают, кроме медленных и сбоев: те лежат отдельно.
+    pub async fn line(&mut self) -> String {
+        let now = crate::time::uptime_us();
+        let mut since = self.since_us;
+        let first = since.is_none();
+        let mut sum = digest::Digest::default();
+        let mut counted = 0u64;
+        // Номера, которых в кольце последних уже не застали.
+        let mut missed: Vec<(u64, u64)> = Vec::new();
+        let (start, end) = {
+            let rings = RECENT.lock();
+            let start = if first { rings[0].oldest() } else { self.at[0] };
+            (start, rings[0].pushed)
+        };
+        self.at[0] = start;
+        for ring in 0..RINGS.len() {
+            loop {
+                let mut batch = [None::<Record>; BATCH];
+                {
+                    let rings = RECENT.lock();
+                    let from = &rings[ring];
+                    let oldest = from.oldest();
+                    if self.at[ring] < oldest {
+                        if ring == 0 {
+                            missed.push((self.at[0], oldest.min(end)));
+                        }
+                        self.at[ring] = oldest;
+                    }
+                    for slot in &mut batch {
+                        // Законченные после `end` — следующей строке.
+                        let Some(r) = from.nth(self.at[ring]).filter(|r| r.nth < end) else {
+                            break;
+                        };
+                        *slot = Some(*r);
+                        self.at[ring] += 1;
+                    }
+                }
+                let mut read = 0;
+                for r in batch.iter().flatten() {
+                    read += 1;
+                    if ring != 0 && !missed.iter().any(|&(a, b)| (a..b).contains(&r.nth)) {
+                        continue;
+                    }
+                    if first {
+                        since = Some(since.map_or(r.start_us, |s| s.min(r.start_us)));
+                    }
+                    counted += 1;
+                    sum.add(
+                        &mut self.names,
+                        &digest::Finished {
+                            method: r.method,
+                            port: r.port,
+                            status: r.status,
+                            completed: r.completed,
+                            total_us: r.total_us,
+                            marks: r.marks,
+                            path: &r.path[..usize::from(r.path_len)],
+                            cut: r.path_cut,
+                        },
+                    );
+                }
+                if read < BATCH {
+                    break;
+                }
+                crate::user::yield_now().await;
+            }
+        }
+        self.since_us = Some(now);
+        // Вытеснение могло увести дальше: пропавшее после `end` — в следующей.
+        self.at[0] = end;
+        let mut j = wsos_manifest::json::Json::answer();
+        j.key("uptime_us").num(now);
+        j.key("span_us").num(now.saturating_sub(since.unwrap_or(0)));
+        j.key("requests").num(end.saturating_sub(start));
+        j.key("counted").num(counted);
+        j.key("paths").arr(|j| {
+            for ((method, port, path), g) in sum.top() {
+                j.obj(|j| {
+                    j.key("method").str(&method).key("port").num(port);
+                    j.key("path").str(&path);
+                    j.key("requests").num(g.requests);
+                    j.key("errors").num(g.errors);
+                    j.key("refused").num(g.refused);
+                    j.key("hits").num(g.hits);
+                    j.key("total_us").num(g.total_us);
+                    j.key("max_us").num(g.max_us);
+                    j.key("phases_us").obj(|j| {
+                        for (name, us) in digest::PHASES.iter().zip(g.phases_us) {
+                            j.key(name).num(us);
+                        }
+                    });
+                    j.key("latency_us").arr(|j| {
+                        for (top, n) in g.latency() {
+                            j.arr(|j| {
+                                j.num(top).num(n);
+                            });
+                        }
+                    });
+                });
+            }
+        });
+        j.end()
+    }
 }

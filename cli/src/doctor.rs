@@ -11,7 +11,7 @@
 
 use crate::console::Console;
 use crate::json::Value;
-use crate::top::{duration, items, num};
+use crate::screen::{duration, items, num};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use wsos_manifest::commands::{self, Effect};
