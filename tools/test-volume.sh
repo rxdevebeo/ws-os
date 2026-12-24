@@ -7,7 +7,7 @@
 #     посреди потока вставок; после загрузки — PRAGMA integrity_check и все
 #     подтверждённые до сброса строки на месте;
 #   - замена файла через rename после fsync: после сброса — новый файл целиком;
-#   - перенос каталога из 2000 файлов (TREE; без KVM — 400): после сброса — всё под новым именем;
+#   - перенос каталога из 2000 файлов (TREE; без KVM — 100): после сброса — всё под новым именем;
 #   - скорость: мс на транзакцию с fsync.
 #   DATA_BUS=scsi — диск за контроллером virtio-scsi (как у Hetzner Cloud),
 #   ahci — диск SATA на порту 2 (FIRMWARE=bios: загрузочный образ на
@@ -25,9 +25,10 @@ source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/volume.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data
 export DATA_BUS=${DATA_BUS:-blk}
 app=http://127.0.0.1:$((HOST_PORT + 2))
-# Без KVM отладочное ядро не успевает создать 2000 файлов за срок ответа.
+# Без KVM отладочное ядро не успевает создать 2000 файлов, а прочитать — и 400,
+# за срок ответа входной точки (30 с).
 tree=${TREE:-2000}
-[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || tree=${TREE:-400}
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || tree=${TREE:-100}
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
 wait_log() {
     for ((i = 0; i < $2; i++)); do

@@ -501,6 +501,13 @@ class Conn:
             self.rcv_nxt = (seq + 1) & 0xFFFFFFFF
             return
         if self.rcv_nxt is None:
+            # Ответ на SYN — ACK чужого номера: сервер помнит прежнее соединение
+            # с этого порта. Как любой стек (RFC 9293, 3.10.7.3) — RST с этим
+            # номером; следующий SYN откроет новое.
+            if flags & ACK and ack != self.seq:
+                keep, self.seq = self.seq, ack
+                self.send_tcp(RST)
+                self.seq = keep
             return
         if payload and seq == self.rcv_nxt:
             self.data += payload
@@ -1703,8 +1710,11 @@ def synflood(lab):
     # терялся, когда сброс попадал на полный обход пула, у одного соединения
     # из тысячи (23 декабря 2026).
     stuck = served = refused = 0
+    ports = random.sample(range(1024, 65535), 24 * 12)
     for n in range(24):
-        burst = [Burst(lab, lab.client(210 + n % 8), random.randrange(1024, 65535), 65535) for _ in range(12)]
+        # Порты не повторяются: ответы второго соединения с того же порта
+        # уходили бы мимо первого, и оно выглядело бы зависшим.
+        burst = [Burst(lab, lab.client(210 + n % 8), ports.pop(), 65535) for _ in range(12)]
         flood(300)
         for c in burst:
             lab.conns[(c.src, c.port)] = c
@@ -1719,7 +1729,7 @@ def synflood(lab):
         lost = [c for c in burst if not c.reset and not c.data]
         stuck += len(lost)
         for c in lost:
-            print(f"  завис: SYN-ACK {c.rcv_nxt is not None}, данные подтверждены {c.acked}")
+            print(f"  завис {c.src}:{c.port}: SYN-ACK {c.rcv_nxt is not None}, данные подтверждены {c.acked}")
             t0 = c.frames[0][0]
             print("    " + " ".join(f"{t - t0:.2f}{way}{flags:#x}/{size}" for t, way, flags, size in c.frames))
         for c in burst:
@@ -1728,7 +1738,27 @@ def synflood(lab):
           f"288 соединений пачками по 12 с адреса: ответ {served}, отказ {refused}, зависших нет",
           f"зависло {stuck} из 288 (ответ {served}, отказ {refused})")
 
+    # Клиент забыл соединение (сон, перезапуск, NAT) и открывает новое с того же
+    # порта: на SYN сервер отвечает ACK прежнего соединения, клиент — RST, и
+    # повторный SYN проходит. Молчание держало бы его до закрытия старого.
     lab.pump(5.0)
+    again = 0
+    for _ in range(3):
+        old = lab.conn(lab.client(231))
+        if not old.connect(3.0):
+            continue
+        new = Conn(lab, old.src, old.port, 65535)
+        lab.conns[(new.src, new.port)] = new
+        for _ in range(4):
+            if new.connect(1.0) or new.reset:
+                break
+            new.seq = (new.seq - 1) & 0xFFFFFFFF
+        r = new.request("/healthz") if new.rcv_nxt is not None and not new.reset else None
+        again += bool(r and r[0] == 200)
+        new.close()
+    check(again == 3, "новое соединение с порта прежнего: 3 из 3 открылись",
+          f"новое соединение с порта прежнего: открылось {again} из 3")
+
     burst_ok = metrics(lab).get("syn_cookies_ok", 0)
     by_cookie = burst_ok - base.get("syn_cookies_ok", 0)
     check(by_cookie > 0, f"за прогон принято по cookie {by_cookie}", "по cookie не принято ни одно соединение")

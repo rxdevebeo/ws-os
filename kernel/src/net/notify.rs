@@ -36,6 +36,18 @@ pub fn set_address(device: usize, queue: u16, virt: u64) {
     ADDR[device][usize::from(queue)].store(virt, Ordering::Release);
 }
 
+/// Карты, чья очередь не приняла вектор MSI-X.
+static NO_INTERRUPTS: [AtomicBool; DEVICES] = [const { AtomicBool::new(false) }; DEVICES];
+
+pub fn no_interrupts(device: usize) {
+    NO_INTERRUPTS[device].store(true, Ordering::Relaxed);
+}
+
+/// Обе очереди карты `device` приняли вектор MSI-X.
+pub fn interrupts(device: usize) -> bool {
+    !NO_INTERRUPTS[device].load(Ordering::Relaxed)
+}
+
 /// Уведомление от драйвера. `false` — адрес не настроен, уведомлять транспортом.
 pub fn notify(device: usize, queue: u16) -> bool {
     let q = usize::from(queue);

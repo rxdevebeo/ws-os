@@ -39,6 +39,40 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+/// Сколько свободному ядру ждать задания активно, прежде чем уснуть.
+///
+/// Активное ожидание выгодно, только если задание приходит за это время: иначе
+/// ядро крутилось весь срок и всё равно уснуло. Поэтому после перерыва длиннее
+/// наибольшего срока ожидание короткое, а пока перерывы короче — растёт.
+#[derive(Clone, Copy, Debug)]
+pub struct Spin {
+    now_us: u64,
+    max_us: u64,
+}
+
+impl Spin {
+    /// Ожидание после длинного перерыва, мкс.
+    pub const MIN_US: u64 = 50;
+    const GROWTH: u64 = 4;
+
+    pub const fn new(max_us: u64) -> Self {
+        Self { now_us: max_us, max_us }
+    }
+
+    pub fn us(&self) -> u64 {
+        self.now_us
+    }
+
+    /// Задание пришло через `gap_us` после предыдущего.
+    pub fn arrived(&mut self, gap_us: u64) {
+        self.now_us = if gap_us <= self.max_us {
+            (self.now_us * Self::GROWTH).max(Self::MIN_US).min(self.max_us)
+        } else {
+            Self::MIN_US.min(self.max_us)
+        };
+    }
+}
+
 extern crate alloc;
 
 pub mod pressure;

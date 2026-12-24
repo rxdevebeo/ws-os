@@ -3083,6 +3083,19 @@ impl<'a> Socket<'a> {
                 net_debug!("expecting a SYN|ACK");
                 return None;
             }
+            // WSOS: a SYN on a connection we still hold: the peer has forgotten it
+            // and took the same port again. RFC 9293 (3.10.7.4) and RFC 5961
+            // (4.2): a challenge ACK, which the peer answers with a RST, and its
+            // next SYN opens a new connection. Without an answer it would repeat
+            // the SYN for as long as our side of the old connection lives.
+            (State::SynReceived, _, None) => {
+                net_debug!("expecting an ACK");
+                return None;
+            }
+            (_, TcpControl::Syn, None) => {
+                net_debug!("SYN on a connection in use: challenge ACK");
+                return self.challenge_ack_reply(cx, ip_repr, repr);
+            }
             // Every packet after the initial SYN must be an acknowledgement.
             (_, _, None) => {
                 net_debug!("expecting an ACK");
@@ -7965,6 +7978,59 @@ mod test {
             }
         );
         assert_eq!(s.state, State::Established);
+    }
+
+    // WSOS: the peer lost the connection and opens a new one from the same port.
+    #[test]
+    fn test_syn_on_connection_in_use_challenge_ack() {
+        for (mut s, remote_next) in [
+            (socket_established(), REMOTE_SEQ + 1),
+            (socket_fin_wait_2(), REMOTE_SEQ + 1),
+            (socket_close_wait(), REMOTE_SEQ + 1 + 1),
+            (socket_time_wait(true), REMOTE_SEQ + 1 + 1),
+        ] {
+            let state = s.state;
+            // The number may fall into the window or not.
+            for (at, seq) in [(0, REMOTE_SEQ + 100_000), (1100, remote_next + 1)] {
+                let syn = TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: seq,
+                    ack_number: None,
+                    ..SEND_TEMPL
+                };
+                let reply = send(&mut s, Instant::from_millis(at), &syn).expect("no answer to the SYN");
+                assert_eq!(reply.control, TcpControl::None);
+                assert_eq!(reply.ack_number, Some(remote_next));
+                assert_eq!(s.state, state);
+                // At most one a second.
+                assert_eq!(send(&mut s, Instant::from_millis(at + 100), &syn), None);
+            }
+            // The peer knows no such connection: a RST with the number it was told.
+            let rst = TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: remote_next,
+                ack_number: None,
+                ..SEND_TEMPL
+            };
+            assert_eq!(send(&mut s, Instant::from_millis(1300), &rst), None);
+            assert_eq!(s.state, State::Closed);
+        }
+    }
+
+    // WSOS: a repeated SYN of a handshake in progress gets the SYN-ACK of the timer.
+    #[test]
+    fn test_syn_received_repeated_syn_is_silent() {
+        let mut s = socket_syn_received();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::SynReceived);
     }
 
     #[test]

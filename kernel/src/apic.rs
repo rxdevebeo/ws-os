@@ -28,11 +28,13 @@ pub const KICK_VECTOR: u8 = 0x22;
 pub const NVME_VECTOR: u8 = 0x23;
 /// RX и TX gVNIC на BSP.
 pub const GVE_VECTOR: u8 = 0x24;
+/// Кадр у спящего CPU 0 (`net::arm_wakeup`).
+pub const NET_VECTOR: u8 = 0x25;
 /// Векторы, на которые переназначен PIC (все его линии замаскированы).
 const PIC_BASE: u8 = 0xE0;
 
 /// Частота таймера: верхняя граница задержки пробуждения задач, которые ждут
-/// время или устройство без своего прерывания (приём virtio-net).
+/// время или устройство без своего прерывания (карты без `Nic::wakes`).
 pub const TICK_HZ: u64 = 1000;
 
 const IA32_APIC_BASE: u32 = 0x1B;

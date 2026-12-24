@@ -6,6 +6,8 @@ class Recipe(NodeApp):
     versions = ("6.84.2", "6.85.0")
     services = ("mysql",)
     entry = "index.js"
+    # Берёт свою же иконку по внешнему адресу; без базы выходит и ждёт перезапуска.
+    usual = r"connect EACCES 10\.78\.1\.10:|exited with code \d|crash loop|not confirmed"
     where = "/current"
 
     def build(self, b):

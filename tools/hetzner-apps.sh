@@ -17,6 +17,8 @@
 #   tools/hetzner-apps.sh serve         сбрасывать питание по просьбе group.py
 #   tools/hetzner-apps.sh size ТИП      сменить тип машины WS-OS, диск прежний
 #                                       (cpx62 — тяжёлые группы, cpx42 — обычные)
+#   tools/hetzner-apps.sh linux         машина сравнения: Ubuntu и nginx на сервере того
+#                                       же типа, для group.py host и bench
 #   tools/hetzner-apps.sh down          снять защиту и удалить всё
 #
 #   DB_TYPES, TYPES  типы серверов по порядку: "cpx52 cpx42 ccx23", "cpx42 ccx23";
@@ -35,8 +37,10 @@ source tools/hetzner-stand.sh
 app_manifest=$work/image.toml
 guest=10.78.1.10 base=10.78.1.20
 
-pick() { # pick wsos|db ПОЛЕ
-    hapi GET "/servers?label_selector=$label" | field "next(s for s in d['servers'] if (s['name'] == 'wsos-apps-db') == ('$1' == 'db'))$2"
+pick() { # pick wsos|db|linux ПОЛЕ
+    local name=wsos-apps
+    [[ $1 == wsos ]] || name+=-$1
+    hapi GET "/servers?label_selector=$label" | field "next(s for s in d['servers'] if s['name'] == '$name')$2"
 }
 address() { pick "${1:-wsos}" "['public_net']['ipv4']['ip']"; }
 on() { # on КОМАНДА: сервер со службами
@@ -99,7 +103,7 @@ up_all() {
     echo "* $(cut -d' ' -f1,2 "$work/ssh/host_ed25519.pub")" >"$work/ssh/known_hosts"
     [[ -f $work/release ]] || ssh-keygen -q -t ed25519 -N '' -C release -f "$work/release"
     cp "$work/release.pub" "$work/secrets/release/ed25519.pub"
-    key=$(hapi GET "/ssh_keys?fingerprint=$(ssh-keygen -E md5 -lf "$SSH_KEY" | cut -d' ' -f2 | sed 's/^MD5://')" | field "d['ssh_keys'][0]['id']")
+    key=$(key_id)
     net=$(hapi POST /networks '{"name":"wsos-apps","ip_range":"10.78.0.0/16","labels":{"wsos":"apps"},"subnets":[{"type":"cloud","network_zone":"eu-central","ip_range":"10.78.1.0/24"}]}' | field "d['network']['id']")
     create wsos-apps-db "$DB_TYPES" "$base" & local a=$!
     create wsos-apps "$TYPES" "$guest" & local b=$!
@@ -187,6 +191,30 @@ size() {
     alive
     return $rc
 }
+key_id() { hapi GET "/ssh_keys?fingerprint=$(ssh-keygen -E md5 -lf "$SSH_KEY" | cut -d' ' -f2 | sed 's/^MD5://')" | field "d['ssh_keys'][0]['id']"; }
+linux() { # файлы выпусков сервер служб раздаёт сам, по частной сети
+    local pub db
+    net=$(ids networks) key=$(key_id)
+    [[ -n $net ]] || die "стенда нет"
+    create wsos-apps-linux "$(pick wsos "['server_type']['name']")" 10.78.1.11
+    action "/servers/$(pick linux "['id']")/actions/change_protection" '{"delete":true,"rebuild":true}'
+    pub=$(on "[ -f /root/.ssh/linux ] || ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/linux; cat /root/.ssh/linux.pub")
+    db=$(address linux)
+    for _ in $(seq 60); do
+        on "ip -4 addr | grep -q 10.78.1.11" 2>/dev/null && break
+        sleep 2
+    done
+    # Снаружи открыт только SSH.
+    on "echo '$pub' >>/root/.ssh/authorized_keys
+        export DEBIAN_FRONTEND=noninteractive; apt-get -qq update && apt-get -qq install -y nginx bubblewrap rsync nftables >/dev/null
+        rm -f /etc/nginx/sites-enabled/default
+        printf 'table inet stand { chain input { type filter hook input priority 0; policy drop; ct state established,related accept; iifname lo accept; meta l4proto { icmp, ipv6-icmp } accept; udp sport 67 udp dport 68 accept; ip saddr 10.78.0.0/16 accept; tcp dport 22 accept; } }\n' >/etc/nftables.conf
+        systemctl enable -q --now nftables; mkdir -p /srv/apps /srv/stand"
+    db=$(address db)
+    on "sync='rsync -aH -e \"ssh -i /root/.ssh/linux -o StrictHostKeyChecking=accept-new\"'
+        eval \"\$sync /srv/repo root@10.78.1.11:/srv/\" && eval \"\$sync /srv/stand/.env /srv/stand/tls root@10.78.1.11:/srv/stand/\" && eval \"\$sync /srv/apps/base root@10.78.1.11:/srv/apps/\""
+    say "машина сравнения готова: $(address linux)"
+}
 down_all() {
     local id
     protect false
@@ -216,9 +244,9 @@ shift || true
 case $cmd in
 up) up_all ;;
 down) down_all ;;
-image | check | push | size | services | deploy | serve) "$cmd" "$@" ;;
+image | check | push | size | services | deploy | serve | linux) "$cmd" "$@" ;;
 stand) on "/srv/stand/stand.sh $(printf '%q ' "$@")" ;;
 console) ip=$(address); console "$@" ;;
 reset) action "/servers/$(pick wsos "['id']")/actions/reset" '{}'; ip=$(address); sleep 3; alive ;;
-*) sed -n '2,31p' "$0"; exit 2 ;;
+*) sed -n '2,/^set /s/^#//p' "$0"; exit 2 ;;
 esac

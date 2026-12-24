@@ -8,6 +8,7 @@ use crate::virtio::KernelHal;
 use crate::virtio::pci::{self, VirtioPci};
 use crate::{metrics, time};
 use alloc::collections::VecDeque;
+use core::sync::atomic::{Ordering, fence};
 use virtio_drivers::Error;
 use virtio_drivers::device::net::VirtIONetRaw;
 use virtio_drivers::transport::Transport;
@@ -63,7 +64,8 @@ pub fn open_virtio(
             (None, crate::memory::map_mmio(phys, trace::COMMON_CFG_SIZE), "1.0")
         }
     };
-    let mut transport = trace::Traced::new(transport, common_cfg, index);
+    let msix = matches!(transport, VirtioPci::Modern(_)) && configure_msix(&mut root, df);
+    let mut transport = trace::Traced::new(transport, common_cfg, index, msix);
     log!(
         "net",
         "transport virtio {version} PCI, device features {:#018x}",
@@ -75,8 +77,15 @@ pub fn open_virtio(
         log!("net", "virtio-net init failed: {err:?}");
         "virtio-net init failed"
     })?;
-    // Ядро опрашивает устройство, прерывания не нужны.
+    // Ядро опрашивает устройство; прерывание нужно только его сну
+    // ([`VirtioNic::arm_wakeup`]).
     virtio.disable_interrupts();
+    let wakes = msix && notify::interrupts(index);
+    log!(
+        "net",
+        "receive: {}",
+        if wakes { "polling, MSI-X wakes an idle CPU" } else { "polling, an idle CPU wakes on the timer tick" }
+    );
     match port {
         Some(port) => {
             for queue in 0..NET_QUEUES {
@@ -104,7 +113,31 @@ pub fn open_virtio(
             virtio.receive_merged()
         );
     }
-    Ok(Nic::Virtio(VirtioNic::new(virtio, device::TSO)))
+    Ok(Nic::Virtio(VirtioNic::new(virtio, device::TSO, wakes)))
+}
+
+/// Запись 0 таблицы MSI-X — на CPU 0. `false` — таблицы нет, она негодная или
+/// номер CPU 0 не помещается в адрес MSI: тогда из сна будит тик таймера.
+fn configure_msix(root: &mut PciRoot<crate::pci::PortCam>, df: DeviceFunction) -> bool {
+    /// `WSOS_NET_IRQ=0` при сборке — без прерываний (замеры).
+    const ENABLED: bool = match option_env!("WSOS_NET_IRQ") {
+        Some(s) => crate::smp::parse_u64(s) != 0,
+        None => true,
+    };
+    if !ENABLED {
+        return false;
+    }
+    let Some(address) = crate::apic::msi_address_for(crate::apic::id()) else {
+        return false;
+    };
+    let bar0 = root
+        .bar_info(df, 0)
+        .ok()
+        .flatten()
+        .and_then(|bar| bar.memory_address_size())
+        .unwrap_or((0, 0));
+    let vector = crate::apic::NET_VECTOR;
+    crate::pci_msix::Msix::configure(root, df, bar0, 0, &[(0, address)], vector).is_some()
 }
 
 /// Тип vendor capability virtio с общей конфигурацией (VIRTIO_PCI_CAP_COMMON_CFG).
@@ -209,6 +242,8 @@ pub struct VirtioNic {
     raw: VirtioNetRaw,
     mac: [u8; 6],
     offload: (bool, bool),
+    /// Кадр может разбудить CPU 0 прерыванием.
+    wakes: bool,
     headroom: usize,
     /// Токен очереди приёма → индекс буфера.
     rx_by_token: [Option<usize>; QUEUE_SIZE],
@@ -228,7 +263,7 @@ pub struct VirtioNic {
 }
 
 impl VirtioNic {
-    pub fn new(raw: VirtioNetRaw, tso: bool) -> Self {
+    pub fn new(raw: VirtioNetRaw, tso: bool, wakes: bool) -> Self {
         let mac = raw.mac_address();
         let offload = if tso { raw.offload() } else { (false, false) };
         let mut probe = [0u8; VNET_HDR];
@@ -239,6 +274,7 @@ impl VirtioNic {
             raw,
             mac,
             offload,
+            wakes,
             headroom,
             rx_by_token: [None; QUEUE_SIZE],
             tx_by_token: [None; QUEUE_SIZE],
@@ -532,6 +568,26 @@ impl VirtioNic {
                 true
             }
             Err(_) => false,
+        }
+    }
+
+    /// Карта в сбросе не разбудит: её поднимает опрос по времени.
+    pub fn wakes(&self) -> bool {
+        self.wakes && self.down.is_none()
+    }
+
+    /// Прерывание о следующем принятом кадре, а с `tx` — и об отправленном.
+    pub fn arm_wakeup(&mut self, tx: bool) {
+        if self.wakes() {
+            self.raw.set_interrupts(true, tx);
+            // Просьба видна устройству раньше, чем проверка очередей здесь.
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    pub fn disarm_wakeup(&mut self) {
+        if self.wakes() {
+            self.raw.set_interrupts(false, false);
         }
     }
 

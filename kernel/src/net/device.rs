@@ -305,6 +305,21 @@ impl NetDevice {
         !s.looped.is_empty() || s.nic.rx_ready()
     }
 
+    /// [`Nic::wakes`].
+    pub fn wakes(&self) -> bool {
+        self.state.borrow().nic.wakes()
+    }
+
+    /// [`Nic::arm_wakeup`].
+    pub fn arm_wakeup(&self, tx: bool) {
+        self.state.borrow_mut().nic.arm_wakeup(tx);
+    }
+
+    /// [`Nic::disarm_wakeup`].
+    pub fn disarm_wakeup(&self) {
+        self.state.borrow_mut().nic.disarm_wakeup();
+    }
+
     /// Устройство вернуло отправленные кадры: дескрипторы можно забрать.
     pub fn has_tx_done(&self) -> bool {
         self.state

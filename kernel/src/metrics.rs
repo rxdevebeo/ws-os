@@ -582,6 +582,8 @@ pub static ENA_LINKLOCAL_EXCEEDED: Counter = Counter::new();
 pub static ENA_RX_DROPS: Counter = Counter::new();
 pub static ENA_TX_DROPS: Counter = Counter::new();
 pub static ENA_RX_OVERRUNS: Counter = Counter::new();
+/// Прерывания сетевой карты, разбудившие CPU 0 (`net::arm_wakeup`).
+pub static NET_IRQS: Counter = Counter::new();
 /// Новые задачи, которые ждали, пока CPU 0 был без дела: должно быть 0
 /// (`executor::has_tasks`).
 pub static TASKS_OVERSLEPT: Counter = Counter::new();
@@ -982,6 +984,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("ena_rx_drops", &ENA_RX_DROPS),
     ("ena_tx_drops", &ENA_TX_DROPS),
     ("ena_rx_overruns", &ENA_RX_OVERRUNS),
+    ("net_irqs", &NET_IRQS),
     ("tasks_overslept", &TASKS_OVERSLEPT),
     #[cfg(feature = "drv-gve")]
     ("gve_irqs", &GVE_IRQS),

@@ -31,6 +31,7 @@ fn enabled() -> bool {
 mod common_cfg {
     pub const QUEUE_SELECT: usize = 0x16;
     pub const QUEUE_SIZE: usize = 0x18;
+    pub const QUEUE_MSIX_VECTOR: usize = 0x1A;
     pub const QUEUE_ENABLE: usize = 0x1C;
     pub const QUEUE_NOTIFY_OFF: usize = 0x1E;
     pub const QUEUE_DESC: usize = 0x20;
@@ -49,15 +50,18 @@ pub struct Traced<T> {
     common_cfg: *mut u8,
     /// Номер карты в `notify`.
     device: usize,
+    /// Очереди шлют прерывания записью 0 таблицы MSI-X.
+    msix: bool,
     last_status: Cell<Option<DeviceStatus>>,
     repeats: Cell<u32>,
 }
 
 impl<T: Transport> Traced<T> {
-    pub fn new(inner: T, common_cfg: u64, device: usize) -> Self {
+    pub fn new(inner: T, common_cfg: u64, device: usize, msix: bool) -> Self {
         Self {
             inner,
             device,
+            msix,
             common_cfg: common_cfg as *mut u8,
             last_status: Cell::new(None),
             repeats: Cell::new(0),
@@ -182,6 +186,17 @@ impl<T: Transport> Transport for Traced<T> {
         self.write64(common_cfg::QUEUE_DRIVER, driver_area);
         self.write64(common_cfg::QUEUE_DEVICE, device_area);
         trace!(self, "queue {queue}: addresses written");
+        if self.msix {
+            self.write16(common_cfg::QUEUE_MSIX_VECTOR, 0);
+            // Устройство, которому не хватило ресурсов, возвращает NO_VECTOR.
+            // SAFETY: см. write16.
+            let got = unsafe {
+                (self.common_cfg.add(common_cfg::QUEUE_MSIX_VECTOR) as *const u16).read_volatile()
+            };
+            if got != 0 {
+                super::notify::no_interrupts(self.device);
+            }
+        }
         self.write16(common_cfg::QUEUE_ENABLE, 1);
         trace!(self, "queue {queue}: enabled");
     }

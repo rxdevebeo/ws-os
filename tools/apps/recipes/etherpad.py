@@ -40,6 +40,8 @@ class Recipe(NodeApp):
     versions = ("3.3.29", "3.3.30")
     services = ("pg",)
     entry = "node/server.ts"
+    # Версия pnpm — для журнала; при остановке сам ждёт 5 с и выходит с кодом 1, на Linux тоже.
+    usual = r"spawn pnpm EACCES|exited with code 1"
     where = "/src"
     flags = ("--require", "/app/etherpad/src/node_modules/tsx/dist/cjs/index.cjs")
     # Список плагинов пишется рядом с кодом при каждом запуске.

@@ -24,6 +24,7 @@ macro_rules! apic_vectors {
             kick => KICK_VECTOR,
             nvme => NVME_VECTOR,
             gve => GVE_VECTOR,
+            net => NET_VECTOR,
             spurious => SPURIOUS_VECTOR,
         }
     };
@@ -513,6 +514,11 @@ mod irq {
         {
             crate::gve::interrupt();
         }
+    }
+
+    /// Только будит CPU 0: кадры заберёт опрос.
+    pub(super) fn net(_context: IrqContext) {
+        metrics::NET_IRQS.inc();
     }
 
     pub(super) fn spurious(_context: IrqContext) {}

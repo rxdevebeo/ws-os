@@ -270,6 +270,40 @@ impl Nic {
         }
     }
 
+    /// Кадр может разбудить CPU 0 прерыванием ([`Self::arm_wakeup`]). Без
+    /// этого под нагрузкой он вместо сна опрашивает очередь.
+    pub fn wakes(&self) -> bool {
+        match self {
+            #[cfg(feature = "drv-virtio-net")]
+            Nic::Virtio(n) => n.wakes(),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
+    /// CPU 0 засыпает: прерывание о принятом кадре (с `tx` — и об
+    /// отправленном). Пришедшее раньше видно в очередях.
+    pub fn arm_wakeup(&mut self, tx: bool) {
+        match self {
+            #[cfg(feature = "drv-virtio-net")]
+            Nic::Virtio(n) => n.arm_wakeup(tx),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = tx;
+            }
+        }
+    }
+
+    /// CPU 0 проснулся: дальше опрос.
+    pub fn disarm_wakeup(&mut self) {
+        match self {
+            #[cfg(feature = "drv-virtio-net")]
+            Nic::Virtio(n) => n.disarm_wakeup(),
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+    }
+
     /// Место в очереди отправки есть.
     pub fn can_send(&self) -> bool {
         each!(self, n => n.can_send())

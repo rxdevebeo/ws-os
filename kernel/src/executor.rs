@@ -5,7 +5,7 @@
 //! очередь соединений (`tcp::maintain`). Каждая итерация обслуживает сеть и
 //! источники событий, затем опрашивает разбуженные задачи. Если разбуженных
 //! нет, CPU останавливается инструкцией `hlt` до прерывания: таймера APIC
-//! (1 кГц) или MSI диска. Лог выводится из буфера частями, см. `serial`. Прерывания в коде ядра разрешены; общие данные
+//! (1 кГц), MSI диска или сетевой карты. Лог выводится из буфера частями, см. `serial`. Прерывания в коде ядра разрешены; общие данные
 //! защищены `IrqMutex`.
 
 use crate::sync::IrqMutex;
@@ -22,9 +22,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use x86_64::instructions::interrupts;
 
-/// Задачи, которые надо опросить.
-/// Активное ожидание CPU 0 за раз (см. `net::busy`), мкс.
+/// Активное ожидание CPU 0 за раз с картой, которая не будит из `hlt`
+/// (см. `net::busy`), мкс.
 const BUSY_POLL_US: u64 = 1_000;
+/// То же перед `hlt`, из которого карта разбудит: под нагрузкой следующий кадр
+/// приходит раньше, и сон с прерыванием обошлись бы дороже.
+/// `WSOS_NET_SPIN_US=N` при сборке — другое значение (замеры).
+const SPIN_US: u64 = match option_env!("WSOS_NET_SPIN_US") {
+    Some(s) => crate::smp::parse_u64(s),
+    None => 50,
+};
+
+/// Задачи, которые надо опросить.
 static READY: IrqMutex<VecDeque<TaskId>> = IrqMutex::new("ready queue", VecDeque::new());
 
 /// Место задачи в таблице и номер её рождения: место занимают снова, а запись
@@ -404,59 +413,25 @@ impl Executor {
                 );
             }
 
-            // Проверка и hlt без окна: прерывание между проверкой и hlt
-            // останется ожидающим и разбудит hlt сразу (sti действует со
-            // следующей инструкции).
             if !has_tasks() && crate::smp::reclaim() {
                 // Все другие ядра заняты, а CPU 0 — нет: поток из их очереди.
-            } else if net::busy(end) || net::tx_unblocked() {
-                // Сеть активна: вместо `hlt` (из него будит только тик
-                // таймера, прерывания virtio-net выключены) — опрос очереди
-                // приёма до первого события, не дольше `BUSY_POLL_US`. Время
-                // опроса считается простоем.
-                let ticks = metrics::TIMER_TICKS.get();
-                let until = end + BUSY_POLL_US;
-                let mut waiting = false;
-                loop {
-                    if has_tasks()
-                        || net::has_pending()
-                        || net::has_input()
-                        || net::tx_unblocked()
-                        || crate::nvme::interrupt_pending()
-                        || crate::smp::has_done_work()
-                        // Записанное другим ядром: без этого ответ процесса
-                        // HTTP ждал чужого кадра или тика таймера.
-                        || crate::smp::remote_wake()
-                        || crate::smp::overloaded()
-                        || metrics::TIMER_TICKS.get() != ticks
-                        || time::uptime_us() >= until
-                    {
-                        break;
-                    }
-                    if !waiting {
-                        waiting = true;
-                        WAITS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    for _ in 0..32 {
-                        core::hint::spin_loop();
-                    }
+            } else {
+                // Карта с прерыванием разбудит и из `hlt`: перед ним — короткий
+                // опрос очереди, если кадр был только что. Остальные ждали бы
+                // тика таймера: с ними опрос вместо сна, пока сеть активна.
+                // И то и другое считается простоем.
+                let wakes = net::wakes();
+                let (busy, spin_us) = if wakes {
+                    (net::just_received(end), SPIN_US)
+                } else {
+                    (net::busy(end), BUSY_POLL_US)
+                };
+                let busy = busy || net::tx_unblocked();
+                let event = busy && spin(end + spin_us);
+                if !event && (wakes || !busy) {
+                    halt();
                 }
                 halted_us += time::uptime_us() - end;
-            } else {
-                interrupts::disable();
-                if !has_tasks()
-                    && !net::has_pending()
-                    && !net::has_input()
-                    && !crate::nvme::interrupt_pending()
-                    && crate::smp::bsp_may_halt()
-                {
-                    WAITS.fetch_add(1, Ordering::Relaxed);
-                    interrupts::enable_and_hlt();
-                    crate::smp::bsp_awake();
-                    halted_us += time::uptime_us() - end;
-                } else {
-                    interrupts::enable();
-                }
             }
 
             let now = time::uptime_us();
@@ -470,6 +445,60 @@ impl Executor {
             }
         }
     }
+}
+
+/// Ждёт работы, не засыпая, до `until`. `true` — она есть или прошёл тик.
+fn spin(until: u64) -> bool {
+    let ticks = metrics::TIMER_TICKS.get();
+    let mut waiting = false;
+    loop {
+        if has_tasks()
+            || net::has_pending()
+            || net::has_input()
+            || net::tx_unblocked()
+            || crate::nvme::interrupt_pending()
+            || crate::smp::has_done_work()
+            // Записанное другим ядром: без этого ответ процесса
+            // HTTP ждал чужого кадра или тика таймера.
+            || crate::smp::remote_wake()
+            || crate::smp::overloaded()
+            || metrics::TIMER_TICKS.get() != ticks
+        {
+            return true;
+        }
+        if time::uptime_us() >= until {
+            return false;
+        }
+        if !waiting {
+            waiting = true;
+            WAITS.fetch_add(1, Ordering::Relaxed);
+        }
+        for _ in 0..32 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Останавливает CPU 0 до прерывания, если работы нет.
+fn halt() {
+    // Проверка и hlt без окна: прерывание между ними останется ожидающим и
+    // разбудит hlt сразу (sti действует со следующей инструкции).
+    interrupts::disable();
+    net::arm_wakeup();
+    if !has_tasks()
+        && !net::has_pending()
+        && !net::has_input()
+        && !net::tx_unblocked()
+        && !crate::nvme::interrupt_pending()
+        && crate::smp::bsp_may_halt()
+    {
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        interrupts::enable_and_hlt();
+        crate::smp::bsp_awake();
+    } else {
+        interrupts::enable();
+    }
+    net::disarm_wakeup();
 }
 
 /// Выполняет футуру до конца при старте ядра, до запуска исполнителя.

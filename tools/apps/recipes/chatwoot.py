@@ -43,7 +43,7 @@ class Recipe(RbApp):
         t, key = self.target, (self.pw * 2)[:64]
         env = {"SECRET_KEY_BASE": key, "FRONTEND_URL": self.site, "POSTGRES_HOST": t.host, "POSTGRES_PORT": "5432", "POSTGRES_DATABASE": self.name, "POSTGRES_USERNAME": self.name, "POSTGRES_PASSWORD": self.pw,
                "REDIS_URL": f"redis://{t.host}:{t.port('valkey')}/{self.db}", "REDIS_PASSWORD": self.pw, "ADMIN_PASSWORD": "Aa1!" + self.pw[:30], "API_KEY": self.pw[:24], "ENABLE_RACK_ATTACK": "false", "RAILS_MAX_THREADS": "8", "SIDEKIQ_CONCURRENCY": "5",
-               "DISABLE_TELEMETRY": "true", "ACTIVE_STORAGE_SERVICE": "local", "RAILS_LOG_LEVEL": "warn", "INSTALLATION_ENV": "docker", "EXECJS_RUNTIME": "Disabled"}
+               "DISABLE_TELEMETRY": "true", "DISABLE_SIDEKIQ_ALIVE": "true", "ACTIVE_STORAGE_SERVICE": "local", "RAILS_LOG_LEVEL": "warn", "INSTALLATION_ENV": "docker", "EXECJS_RUNTIME": "Disabled"}
         return {"ready": self.run("ready.rb", env=env, job=True), "": self.run(self.bin("puma"), "-C", "config/puma.rb", "-b", "tcp://127.0.0.1:{PORT}", env=env | {"PORT": "{PORT}", "PIDFILE": "/tmp/puma.pid"}),
                 "sidekiq": self.run(self.bin("sidekiq"), "-C", "config/sidekiq.yml", env=env)}
 
