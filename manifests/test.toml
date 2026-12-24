@@ -36,6 +36,11 @@ profile = "bun"
 fds = 16
 restart = false
 
+[program.hostile-exec]
+command = ["/bin/hostile-exec"]
+profile = "cgo"
+restart = false
+
 [job.migrate]
 command = ["/bin/bun", "/app/job.js", "migrate", "0"]
 profile = "bun"

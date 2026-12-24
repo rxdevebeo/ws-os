@@ -31,6 +31,7 @@
 //!                  случайные вызовы, выход потока и процесса со взведёнными;
 //!   hostile-crash — сразу завершается с кодом 3: ядро перезапускает
 //!                  приложение с задержкой (сборка с WSOS_RESTART=1).
+//!   hostile-exec — отображает как код файл выпуска и текст /proc.
 //! Во всех случаях ядро должно завершить только программу.
 //!
 //! QEMU без KVM (TCG) воспроизводит исходный отказ не для всех сценариев: TF
@@ -123,6 +124,7 @@ extern "C" fn main(stack: *const usize) -> ! {
         b"hostile-profile" => outside_profile(),
         b"hostile-memory" => memory_budget(),
         b"hostile-fds" => fd_budget(),
+        b"hostile-exec" => exec_mapping(),
         b"hostile-offset" => offset_overflow(),
         b"hostile-flags" => user_flags(),
         b"hostile-sigret" => bad_sigreturn_rsp(),
@@ -1176,6 +1178,22 @@ fn nested_task() {
     // SAFETY: без аргументов.
     let r = unsafe { syscall3(SYS_GETPID, 0, 0, 0) };
     check(r == pid, b"getpid after NT");
+    // Тот же флаг при исключении (первая запись в ленивую страницу) и при
+    // прерываниях таймера: возврат — через `iretq`.
+    let page = mmap(0, 4096, 3, 0x22);
+    check(page > 0, b"mmap for NT");
+    // SAFETY: страница своя; NT снимается в том же блоке.
+    unsafe {
+        asm!(
+            "pushfq", "or qword ptr [rsp], 0x4000", "popfq",
+            "mov byte ptr [{page}], 1",
+            "2:", "dec {n}", "jnz 2b",
+            "pushfq", "and qword ptr [rsp], ~0x4000", "popfq",
+            page = in(reg) page,
+            n = inout(reg) 200_000_000u64 => _,
+        );
+    }
+    check(true, b"page fault and timer with NT set: kernel survives");
 }
 
 fn trap_flag() -> ! {
@@ -1234,6 +1252,25 @@ fn fd_budget() -> ! {
         opened == 13,
         b"fds budget 16: 13 dup after stdin, stdout, stderr",
     );
+    exit(0)
+}
+
+/// Профиль `cgo` исполняет только файлы выпуска. Текст /proc ядро составляет
+/// при открытии, часть его пишет программа: кодом он не бывает.
+fn exec_mapping() -> ! {
+    const PRIVATE: usize = 2;
+    let map = |path: &core::ffi::CStr, prot: usize| {
+        // SAFETY: путь кончается нулём; отображение — по новому адресу.
+        unsafe {
+            let fd = syscall3(SYS_OPEN, path.as_ptr() as usize, O_RDONLY, 0);
+            check(fd >= 0, b"open for mmap");
+            syscall6(SYS_MMAP, 0, 4096, prot, PRIVATE, fd as usize, 0)
+        }
+    };
+    check(map(c"/bin/hostile-exec", 5) > 0, b"release file mapped as code");
+    check(map(c"/proc/self/maps", 1) > 0, b"/proc/self/maps mapped for reading");
+    check(map(c"/proc/self/maps", 5) == -EACCES, b"/proc/self/maps as code: EACCES");
+    check(map(c"/proc/self/maps", 4) == -EACCES, b"/proc/self/maps, exec only: EACCES");
     exit(0)
 }
 

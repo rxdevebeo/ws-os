@@ -21,7 +21,7 @@ base=$(BUN=$BUN tools/bun-rootfs.sh)
 rootfs=$(dirname "$base")/test-manifest-rootfs
 rm -rf "$rootfs"
 cp -al "$base" "$rootfs"
-for s in profile memory fds; do
+for s in profile memory fds exec; do
     cp "$WSOS_TARGET_DIR/x86_64-unknown-none/release/hostile" "$rootfs/bin/hostile-$s"
 done
 keys=out/test-manifest-ssh
@@ -51,7 +51,7 @@ wait_log() {
 
 wait_log "app.1\[[0-9]*\]: load app listening" 180 && wait_log "app.0\[[0-9]*\]: load app listening" 30 ||
     fail "экземпляры не запустились: $(grep -a 'app\|apps:' "$log" | tail -4)"
-log_has "manifest: 5 programs, 3 jobs" || fail "манифест не прочитан: $(grep -a 'apps:' "$log" | head -2)"
+log_has "manifest: 6 programs, 3 jobs" || fail "манифест не прочитан: $(grep -a 'apps:' "$log" | head -2)"
 
 # Задания до программ.
 log_has "job migrate: exited with code 0" || fail "задание migrate"
@@ -104,6 +104,8 @@ wait_log "memory budget of 16 MiB is used up" 30 || fail "бюджет памя�
 wait_log "hostile-memory\[[0-9]*\]: killed by signal 9 (SIGKILL): out of memory" 30 || fail "hostile-memory не завершён: $(grep -a 'hostile-memory' "$log" | tail -2)"
 grep -q "hostile-memory\[[0-9]*\]: FAIL" "$log" && fail "hostile-memory: 64 МиБ записаны при бюджете 16"
 wait_log "hostile-fds\[[0-9]*\]: exited with code 0" 30 || fail "бюджет дескрипторов: $(grep -a 'hostile-fds' "$log" | tail -3)"
+wait_log "hostile-exec\[[0-9]*\]: exited with code 0" 30 || fail "код не из выпуска: $(grep -a 'hostile-exec' "$log" | tail -3)"
+echo "ok   профиль cgo: файл выпуска отображён как код, /proc/self/maps — EACCES"
 echo "ok   fork вне профиля bun — процесс завершён; 16 МиБ памяти — завершение (SIGKILL) на 64 МиБ; 16 дескрипторов — EMFILE"
 
 # Задание консоли.

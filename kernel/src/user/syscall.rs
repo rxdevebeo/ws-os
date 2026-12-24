@@ -2384,7 +2384,12 @@ fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off
         match files::mmap_source(t, fd as u64, shared, prot & 2 != 0) {
             Ok((data, secret)) => {
                 image = files::path_of(t, fd as u64);
-                let written = !matches!(data, super::vm::Backing::Data(..));
+                // Код выпуска — только сам его файл: текст /proc и секреты
+                // ядро составило при открытии, и часть его пишет программа.
+                let written = !matches!(
+                    data,
+                    super::vm::Backing::Data(files::Data::Static(_) | files::Data::Asset(_), _)
+                );
                 // Отображение, доступное и на запись, кодом не бывает.
                 if exec_denied(t, prot) && (written || prot & 2 != 0) {
                     return -EACCES;
