@@ -4528,6 +4528,12 @@ impl<'a> Socket<'a> {
                         core::num::NonZeroU16::try_from(u16::try_from(effective_mss).unwrap())
                             .unwrap()
                             .into();
+                    // WSOS: the card sets PSH on the last segment only, and the
+                    // peer's card then hands the frame over instead of joining
+                    // it with the next one. Linux does the same: its window
+                    // opens with every frame it takes, and with ours joined it
+                    // stayed at half of the buffer.
+                    repr.control = TcpControl::Psh;
                 }
 
                 // If we've sent everything we had in the buffer, follow it with the PSH or FIN
@@ -11090,23 +11096,21 @@ mod test {
             "the payload is not large enough to require segmentation!"
         );
 
-        recv!(
-            s,
-            [
-                TcpRepr {
-                    seq_number: LOCAL_SEQ + 1,
+        for frame in 0..2 {
+            recv!(
+                s,
+                time 0,
+                Ok(TcpRepr {
+                    control: TcpControl::Psh,
+                    seq_number: LOCAL_SEQ + frame * payload.len() + 1,
                     ack_number: Some(REMOTE_SEQ + 1),
                     payload: payload.as_slice(),
                     ..RECV_TEMPL
-                },
-                TcpRepr {
-                    seq_number: LOCAL_SEQ + payload.len() + 1,
-                    ack_number: Some(REMOTE_SEQ + 1),
-                    payload: payload.as_slice(),
-                    ..RECV_TEMPL
-                }
-            ]
-        );
+                }),
+                exact
+            );
+        }
+        recv_nothing!(s);
     }
 
     #[test]
