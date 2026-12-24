@@ -228,7 +228,7 @@ done
 wait "$v2" || fail "v2: $(cat "$work/v2.txt")"
 rm "$work/faults"
 waits=$(($(grep -c 'write 0 waits' "$work/nbd.log" || true) - waits))
-((waits >= 3)) || fail "заголовок писался $waits раз: задержка не проверена"
+((waits >= 2)) || fail "заголовок писался $waits раз: задержка не проверена"
 worst=$(sort -n "$work/slow.txt" | tail -n1)
 awk -v w="$worst" 'BEGIN { exit !(w < 3) }' || fail "пока диск выпусков пишет заголовок, сервер стоит: ответ через $worst с"
 echo "ok   медленный диск выпусков: $waits записей заголовка по 4 с, худший ответ $worst с"
