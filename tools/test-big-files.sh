@@ -2,7 +2,9 @@
 # Большие файлы в памяти (userland/c/big-files.c, kernel/src/fs.rs — Pages::trim,
 # fs::buried): усечение, удаление и замена файла в сотни МиБ идут порциями.
 # Соседний поток той же программы не ждёт дольше WORST_MS; содержимое после
-# усечения и роста — нули; место удалённого возвращается сразу.
+# усечения и роста — нули; место удалённого возвращается: за проход пишется
+# вдвое больше предела. Предел — на два файла: пока том записывается на диск,
+# удалённый файл ещё числится за программой.
 #   ANY_WAIT=1 — не проверять ожидание (сравнение ядер)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,11 +24,11 @@ volume = true
 [program.big-files]
 command = ["/bin/big-files", "/data", "${MIB:-256}", "2"]
 profile = "unrestricted"
-data_mib = 300
+data_mib = 600
 restart = false
 TOML
 (
-    export ROOTFS=$root MANIFEST=$work/manifest.toml MEMORY=2G SMP=${SMP:-1} TIMEOUT=${TIMEOUT:-900}
+    export ROOTFS=$root MANIFEST=$work/manifest.toml MEMORY=3G SMP=${SMP:-1} TIMEOUT=${TIMEOUT:-900}
     export PROFILE=${PROFILE:-release} DISK= RELEASE_DISK= DATA_DISK=$work/data.img
     start_server big-files
     say() { tr -d '\r' <"$log" | sed -n 's/.*big-files\[[0-9]*\]: \(.* waited \|FAIL \|done\)/\1/p'; }
