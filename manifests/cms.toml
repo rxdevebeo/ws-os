@@ -6,6 +6,18 @@
 
 volume = true
 
+# Файлы сайтов отдаёт входная точка, минуя PHP: исходников среди них нет, даже
+# если интерпретатор сбоит. Остальное и загрузки из /data — программам.
+[server.drupal]
+server_name = ["drupal.test"]     # на сервере — свои домены
+root = "/app/drupal/.wsos/static"
+try_files = "$uri @drupal"
+
+[server.bookstack]
+server_name = ["bookstack.test"]
+root = "/app/bookstack/public"
+try_files = "$uri @bookstack"
+
 [job.mariadb-seed]
 data = "mariadb"
 command = ["/bin/php", "/app/mariadb-seed.php"]
@@ -38,7 +50,7 @@ mode = "exclusive"
 outbound = ["127.0.0.1:3306"]
 secrets = ["db_password", "admin_password"]
 secret_env = ["DRUPAL_DB_PASSWORD=db_password", "DRUPAL_ADMIN_PASSWORD=admin_password"]
-env = ["DRUPAL_DB_HOST=127.0.0.1", "DRUPAL_HOSTS=127.0.0.1", "DRUPAL_SITE_NAME=Сайт на WS-OS"]
+env = ["DRUPAL_DB_HOST=127.0.0.1", "DRUPAL_HOSTS=drupal.test", "DRUPAL_SITE_NAME=Сайт на WS-OS"]
 
 [program.drupal]
 command = ["/bin/php", "-d", "max_execution_time=30", "-d", "wsos.code_dirs=/app:/usr/share/php84:/tmp/drupal-php:/data/drupal/settings.php:/data/drupal/settings.local.php", "-S", "127.0.0.1:{PORT}", "-t", "/app/drupal", "/app/drupal/router.php"]
@@ -68,7 +80,7 @@ schedule = "*/2 * * * *"          # на сервере — раз в час
 outbound = ["127.0.0.1:3306"]
 secrets = ["db_password"]
 secret_env = ["DRUPAL_DB_PASSWORD=db_password"]
-env = ["DRUPAL_HOSTS=127.0.0.1"]
+env = ["DRUPAL_HOSTS=drupal.test"]
 
 [job.bookstack-setup]
 data = "bookstack"
@@ -83,7 +95,7 @@ mode = "exclusive"
 outbound = ["127.0.0.1:3306"]
 secrets = ["db_password", "admin_password"]
 secret_env = ["DB_PASSWORD=db_password", "BOOKSTACK_ADMIN_PASSWORD=admin_password"]
-env = ["APP_URL=http://127.0.0.1:3100", "BOOKSTACK_ADMIN_MAIL=admin@example.com"]
+env = ["APP_URL=http://bookstack.test", "BOOKSTACK_ADMIN_MAIL=admin@example.com"]
 
 [program.bookstack]
 command = ["/bin/php", "-d", "max_execution_time=30", "-d", "wsos.code_dirs=/app:/usr/share/php84:/tmp/bookstack-views", "-S", "127.0.0.1:{PORT}", "-t", "/app/bookstack/public", "/app/bookstack/router.php"]
@@ -100,4 +112,4 @@ after = ["mariadb"]
 outbound = ["127.0.0.1:3306"]
 secrets = ["db_password"]
 secret_env = ["DB_PASSWORD=db_password"]
-env = ["APP_URL=http://127.0.0.1:3100"]
+env = ["APP_URL=http://bookstack.test"]

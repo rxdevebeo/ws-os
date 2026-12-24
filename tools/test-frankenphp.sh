@@ -37,13 +37,15 @@ if [[ ${WSOS_QEMU_ACCEL:-auto} == tcg || ! -w /dev/kvm ]]; then
     export WSOS_GATEWAY_RESPONSE_TIMEOUT_MS=300000
     sed -i "/^health = /d; s/MAX_TIME=20\"/MAX_TIME=$limit\"/; 1i gateway_deadline_ms = 0" "$manifest"
 fi
+own_names "$manifest" web pages laravel
 data=out/test-frankenphp-data.img
 rm -f "$data"
 truncate -s 512M "$data"
-export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=${MEMORY:-4G} SMP=${SMP:-2} CPU=max TIMEOUT=1200 APP_PORT=3000 DATA_DISK=$data WSOS_RESTART=1
-app=http://127.0.0.1:$((HOST_PORT + 2))
-second=http://127.0.0.1:$((HOST_PORT + 5))
-third=http://127.0.0.1:$((HOST_PORT + 6))
+export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=${MEMORY:-4G} SMP=${SMP:-2} CPU=max TIMEOUT=1200 APP_PORT=80 DATA_DISK=$data WSOS_RESTART=1
+names_here
+app=http://web.test:$((HOST_PORT + 2))
+second=http://laravel.test:$((HOST_PORT + 2))
+third=http://pages.test:$((HOST_PORT + 2))
 said() { tr -d '\r' <"$log" | grep -a "$1" | tail -"${2:-6}"; }
 clean_log() {
     ! tr -d '\r' <"$log" | grep -a "outside profile\|not in the profile\|unsupported syscall\|EXCEPTION\|panic\|killed by\|Fatal error" |
@@ -63,8 +65,6 @@ wait_http() { # АДРЕС ПРОГРАММА
 }
 boot() {
     start_server frankenphp "$@"
-    qmp human-monitor-command "{\"command-line\": \"hostfwd_add n0 tcp:127.0.0.1:$((HOST_PORT + 5))-10.0.2.15:3001\"}" >/dev/null
-    qmp human-monitor-command "{\"command-line\": \"hostfwd_add n0 tcp:127.0.0.1:$((HOST_PORT + 6))-10.0.2.15:3002\"}" >/dev/null
     wait_http "$app/healthz" web
     wait_http "$second/up" laravel
     wait_http "$third/healthz" pages
@@ -80,6 +80,14 @@ for at in "$app" "$third"; do python3 -I tools/php/uploads.py "$at" --include ||
 [[ $(curl -s --max-time 60 "$third/healthz") == ok ]] || fail "WordPress worker: /healthz попал в WordPress"
 python3 -I tools/frankenphp/worker.py "$third" || fail "WordPress worker: $(said 'pages' 8)"
 python3 -I tools/frankenphp/site.py "$second" || fail "Laravel: $(said 'laravel' 8)"
+
+for file in "$app/wp-includes/css/buttons.css" "$third/license.txt" "$second/robots.txt"; do
+    curl -sf -o /dev/null --max-time 60 "$file" || fail "$file не отдаётся"
+done
+not_from_program web /wp-includes/css/buttons.css /license.txt
+not_from_program pages /wp-includes/css/buttons.css /license.txt
+not_from_program laravel /robots.txt
+echo "ok   файлы сайтов отдаёт входная точка, FrankenPHP — нет"
 
 start=$(date +%s)
 curl -s -o /dev/null -w '%{http_code}' --max-time $((limit * 2 + 60)) "$app/spin.php" >out/test-frankenphp-spin &

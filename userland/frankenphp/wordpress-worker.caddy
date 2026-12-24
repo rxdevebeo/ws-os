@@ -19,7 +19,11 @@ route {
 		rewrite * /wordpress-worker.php
 		php
 	}
-	handle {
-		php_server
+	route {
+		# Файлы сайта отдаёт входная точка (root в манифесте).
+		php_server {
+			file_server off
+		}
+		respond 404
 	}
 }

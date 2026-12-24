@@ -5,4 +5,5 @@ require __DIR__ . '/.wsos/env.php';
 $root = __DIR__ . '/public';
 $scripts = [];
 $deny = '#^/web\.config$#';
+$uploads = '/data/bookstack/public/';
 return require __DIR__ . '/.wsos/front.php';

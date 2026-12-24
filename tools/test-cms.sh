@@ -11,12 +11,20 @@ cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 [[ -x $cache/dl-php/root/usr/bin/php84 ]] || { echo "skip cms: нет PHP (tools/fetch-php.sh)"; exit 0; }
 source tools/qemu-server.sh
-drupal=http://127.0.0.1:$((HOST_PORT + 2))
-bookstack=http://127.0.0.1:$((HOST_PORT + 3))
+names_here
+drupal=http://drupal.test:$((HOST_PORT + 2))
+bookstack=http://bookstack.test:$((HOST_PORT + 2))
 mkdir -p out
 manifest=out/cms.toml
-sed "s|APP_URL=http://127.0.0.1:3100|APP_URL=$bookstack|" manifests/cms.toml >"$manifest"
+sed "s|APP_URL=http://bookstack.test|APP_URL=$bookstack|" manifests/cms.toml >"$manifest"
 [[ ${DRUPAL_STORE:-mariadb} != sqlite ]] || sed -i 's|"DRUPAL_DB_HOST=127.0.0.1", ||' "$manifest"
+if [[ ${WSOS_QEMU_ACCEL:-auto} == tcg || ! -w /dev/kvm ]]; then
+    export WSOS_GATEWAY_RESPONSE_TIMEOUT_MS=300000
+    # Первая страница Drupal под эмуляцией длиннее 30 с: столько по умолчанию
+    # ждёт входная точка, а проверка здоровья — ещё меньше.
+    sed -i "/^health = /d; s/max_execution_time=30\"/max_execution_time=300\"/; 1i gateway_deadline_ms = 0" "$manifest"
+fi
+own_names "$manifest" drupal bookstack
 unset PHP_APP # рецепты tools/php: их выбирает tools/runtime-rootfs.sh
 rootfs=$(tools/runtime-rootfs.sh "$manifest")
 secrets=out/test-cms-secrets
@@ -38,7 +46,7 @@ for p in bookstack-setup bookstack; do put "$p" db_password <<<"bookstack-test";
 for p in drupal-setup bookstack-setup; do put "$p" admin_password <<<"Test-only-password-1"; done
 truncate -s 2G "$data"
 export ROOTFS=$rootfs MANIFEST=$manifest SECRETS=$secrets MEMORY=${MEMORY:-5G} SMP=${SMP:-2} CPU=max TIMEOUT=900 \
-    APP_PORT=3000 TLS_PORT=3100 DATA_DISK=$data WSOS_RESTART=1
+    APP_PORT=80 DATA_DISK=$data WSOS_RESTART=1
 said() { tr -d '\r' <"$log" | grep -av 'metrics:\|Accepted\|Closing\|syscalls\|kernel heap' | grep -a "$1" | tail -"${2:-6}"; }
 wait_log() { # wait_log ОБРАЗЕЦ СЕКУНД
     for ((i = 0; i < $2; i++)); do
@@ -75,6 +83,16 @@ said "drupal: \|bookstack: " 8
 clean_log
 python3 -I tools/php/drupal.py "$drupal" || fail "Drupal: $(said 'drupal' 10)"
 python3 -I tools/php/bookstack.py "$bookstack" || fail "BookStack: $(said 'bookstack' 10)"
+for file in "$drupal/core/misc/drupal.js" "$drupal/robots.txt" "$bookstack/robots.txt" "$bookstack/dist/app.js"; do
+    curl -sf -o /dev/null --max-time 60 "$file" || fail "$file не отдаётся"
+done
+not_from_program drupal /core/misc/drupal.js /robots.txt
+# robots.txt BookStack пишет сам: это маршрут, а не файл.
+not_from_program bookstack /dist/app.js
+for file in core/modules/node/node.module core/core.services.yml core/themes/olivero/olivero.theme core/package.json; do
+    [[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$drupal/$file") == 404 ]] || fail "$file: исходник Drupal отдан"
+done
+echo "ok   файлы сайтов отдаёт входная точка, php -S — нет; исходники Drupal закрыты"
 wait_log "drupal: cron done" 200 || fail "cron: $(said cron)"
 echo "ok   cron Drupal заданием"
 for app in "drupal $drupal/" "bookstack $bookstack/login"; do

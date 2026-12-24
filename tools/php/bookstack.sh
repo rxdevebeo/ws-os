@@ -22,9 +22,9 @@ COMPOSER_HOME=$dl/home COMPOSER_CACHE_DIR=$dl/packages php_host "$dl/composer-$C
 # Список пакетов Laravel: каталог bootstrap/cache в образе не пишется.
 APP_KEY=base64:$(head -c 32 /dev/zero | base64) php_host "$out/artisan" package:discover >"$dl/discover.log" 2>&1 ||
     { tail -20 "$dl/discover.log" >&2; exit 1; }
-rm -rf "$out"/{tests,dev,.github,.forgejo,node_modules} "$out"/storage "$out"/public/uploads
+rm -rf "$out"/{tests,dev,.github,.forgejo,node_modules} "$out"/storage "$out"/public/{uploads,web.config}
 ln -s /data/bookstack/storage "$out/storage"
 ln -s /data/bookstack/public "$out/public/uploads"
 cp userland/php/bookstack/router.php "$out/"
-cp userland/php/{front,install}.php userland/php/bookstack/{env,setup,artisan}.php "$out/.wsos/"
+cp userland/php/{front,send,install}.php userland/php/bookstack/{env,setup,artisan}.php "$out/.wsos/"
 echo "$out"

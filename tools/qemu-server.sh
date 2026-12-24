@@ -18,6 +18,34 @@ fail() {
     exit 1
 }
 
+# Сайт выбирается по имени Host: curl ведёт любое имя на эту машину, порт тот же.
+names_here() {
+    mkdir -p "$PWD/out/curl"
+    echo 'connect-to = "::127.0.0.1:"' >"$PWD/out/curl/.curlrc"
+    export CURL_HOME=$PWD/out/curl
+}
+
+# own_names МАНИФЕСТ ПРОГРАММА… — ещё одно имя, own-ПРОГРАММА.test, которое ведёт
+# к программе мимо файлов: снаружи её порт при описанных сайтах закрыт.
+own_names() {
+    local manifest=$1 program
+    shift
+    for program; do
+        printf '\n[server.own-%s]\nserver_name = ["own-%s.test"]\nproxy_pass = "%s"\n' "$program" "$program" "$program" >>"$manifest"
+    done
+}
+
+# not_from_program ПРОГРАММА ПУТЬ… — файлы сайта отдаёт входная точка, а сама
+# программа — нет (имена — own_names, порт 80 — на HOST_PORT+2).
+not_from_program() {
+    local program=$1 path code
+    shift
+    for path; do
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 "http://own-$program.test:$((HOST_PORT + 2))$path")
+        [[ $code == 404 ]] || fail "$path: программа $program отдала файл сама: $code"
+    done
+}
+
 # start_server <имя теста> [готовый образ]
 start_server() {
     test_name=$1

@@ -1,3 +1,11 @@
 # WordPress обычным режимом: каждый запрос начинается с чистого состояния.
 import /etc/frankenphp/wordpress.caddy.closed
-php_server
+route {
+	# route идёт раньше respond из Caddyfile.
+	respond /healthz ok
+	# Файлы сайта отдаёт входная точка (root в манифесте).
+	php_server {
+		file_server off
+	}
+	respond 404
+}

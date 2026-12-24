@@ -15,6 +15,23 @@ env = ["OPENSSL_CONF=/etc/ssl/openssl.cnf", "CHECK_DIR=/tmp", "CHECK_PORT=3101"]
 listen = ["3101"]
 outbound = ["127.0.0.1:3101", "127.0.0.1:3151"]
 
+# Файлы сайтов отдаёт входная точка, минуя PHP: исходников среди них нет, даже
+# если интерпретатор сбоит. Остальное и загрузки из /data — программам.
+[server.web]
+server_name = ["web.test"]        # на сервере — свои домены
+root = "/app/wordpress"
+try_files = "$uri @web"
+
+[server.pages]
+server_name = ["pages.test"]
+root = "/app/wordpress"
+try_files = "$uri @pages"
+
+[server.laravel]
+server_name = ["laravel.test"]
+root = "/app/laravel/public"
+try_files = "$uri @laravel"
+
 [program.web]
 command = ["/bin/frankenphp", "run", "--config", "/etc/frankenphp/Caddyfile"]
 profile = "frankenphp"

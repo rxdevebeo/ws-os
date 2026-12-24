@@ -7,6 +7,7 @@
 import http.cookiejar
 import json
 import re
+import socket
 import struct
 import sys
 import urllib.error
@@ -14,6 +15,9 @@ import urllib.parse
 import urllib.request
 import zlib
 
+# Имена *.test — эта машина: сайт выбирается по Host.
+lookup = socket.getaddrinfo
+socket.getaddrinfo = lambda host, *a, **k: lookup("127.0.0.1" if str(host).endswith(".test") else host, *a, **k)
 base = sys.argv[1]
 again = sys.argv[2:] == ["again"]
 PASSWORD = "Test-only-password-1"
@@ -41,7 +45,7 @@ def get(path, data=None, files=None, code=200, client=None, accept="*/*"):
     elif data is not None:
         data = urllib.parse.urlencode(data).encode()
     try:
-        r = (client or web).open(urllib.request.Request(path if path.startswith("http") else base + path, data, headers), timeout=120)
+        r = (client or web).open(urllib.request.Request(path if path.startswith("http") else base + path, data, headers), timeout=300)
     except urllib.error.HTTPError as e:
         r = e
     body = r.read()
@@ -76,7 +80,8 @@ def login(mail, password):
 
 
 for p in ("/.htaccess", "/web.config", "/../.wsos/env.php", "/uploads/x.php", "//web.config"):
-    get(p, code=404)
+    # Путь с «..» входная точка не берёт вовсе.
+    get(p, code=400 if ".." in p else 404)
 if b"logout" in login("admin@admin.com", "password"):
     sys.exit("FAIL стандартный администратор admin@admin.com действует")
 b = login("admin@example.com", PASSWORD)

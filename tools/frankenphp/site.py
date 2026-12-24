@@ -5,9 +5,13 @@
 
 import http.cookiejar
 import json
+import socket
 import sys
 import urllib.request
 
+# Имена *.test — эта машина: сайт выбирается по Host.
+lookup = socket.getaddrinfo
+socket.getaddrinfo = lambda host, *a, **k: lookup("127.0.0.1" if str(host).endswith(".test") else host, *a, **k)
 base = sys.argv[1]
 before = int(sys.argv[2]) if sys.argv[2:] else 0
 web = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))

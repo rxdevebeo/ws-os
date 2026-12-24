@@ -4,10 +4,14 @@ test-frankenphp.sh). Файлы кладёт tools/php/plant.php из корня
   uploads.py АДРЕС [--include]
 """
 
+import socket
 import sys
 import urllib.error
 import urllib.request
 
+# Имена *.test — эта машина: сайт выбирается по Host.
+lookup = socket.getaddrinfo
+socket.getaddrinfo = lambda host, *a, **k: lookup("127.0.0.1" if str(host).endswith(".test") else host, *a, **k)
 base = sys.argv[1]
 UP = "/wp-content/uploads"
 PATHS = ("/x.php", "/X.PHP", "/x.phtml", "/x.php/", "/x.php/y", "/evil/index.php", "/evil/", "/evil", "/evil/?a=1", "/evil%2F",
@@ -27,8 +31,8 @@ if (status, body) != (200, b"planted"):
     sys.exit(f"FAIL загрузки: не подготовлены: {status} {body[:200]!r}")
 for p in PATHS:
     status, body = get(UP + p)
-    # Ни выполнить, ни показать исходник.
-    if b"UPLOAD-" in body or status != 404:
+    # Ни выполнить, ни показать исходник; путь с «..» входная точка не берёт вовсе.
+    if b"UPLOAD-" in body or status not in ((400, 404) if ".." in p else (404,)):
         sys.exit(f"FAIL загрузки: {UP + p}: {status} {body[:200]!r}")
 status, body = get(UP + "/evil/plain.txt")
 if (status, body) != (200, b"plain"):

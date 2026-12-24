@@ -5,6 +5,7 @@
 
 import http.cookiejar
 import re
+import socket
 import struct
 import sys
 import urllib.error
@@ -12,6 +13,9 @@ import urllib.parse
 import urllib.request
 import zlib
 
+# Имена *.test — эта машина: сайт выбирается по Host.
+lookup = socket.getaddrinfo
+socket.getaddrinfo = lambda host, *a, **k: lookup("127.0.0.1" if str(host).endswith(".test") else host, *a, **k)
 base = sys.argv[1]
 again = sys.argv[2:] == ["again"]
 PASSWORD = "Test-only-password-1"
@@ -30,7 +34,7 @@ def get(path, data=None, files=None, code=200):
     elif data is not None:
         data = urllib.parse.urlencode(data).encode()
     try:
-        r = web.open(urllib.request.Request(base + path, data, headers), timeout=90)
+        r = web.open(urllib.request.Request(base + path, data, headers), timeout=300)
     except urllib.error.HTTPError as e:
         r = e
     body = r.read()
@@ -70,7 +74,8 @@ has(b, "Сайт на WS-OS", "главная")
 for p in ("/sites/default/settings.php", "/sites/default/salt", "/sites/default/site.sqlite", "/composer.lock",
           "/vendor/autoload.php", "/.wsos/setup.php", "/core/lib/Drupal.php", "/core/core.services.yml", "/README.md/../.htaccess",
           "/sites//default/salt", "//sites/default/salt", "/sites/%2Fdefault/salt", "/core//lib/Drupal.php"):
-    get(p, code=404)
+    # Путь с «..» входная точка не берёт вовсе.
+    get(p, code=400 if ".." in p else 404)
 get("/admin", code=403)
 _, b = get("/core/install.php")
 has(b, "already installed", "повторная установка")

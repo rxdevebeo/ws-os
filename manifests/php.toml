@@ -25,6 +25,13 @@ health = "/healthz"
 memory_mib = 320
 seal = true
 
+# Файлы сайта отдаёт входная точка, минуя PHP: исходников среди них нет, даже
+# если интерпретатор сбоит. Остальное и загрузки из /data — программе.
+[server.wordpress]
+server_name = ["wordpress.test"]  # на сервере — свой домен
+root = "/app/wordpress"
+try_files = "$uri @web"
+
 [job.wp-cron]
 data = "web"
 command = ["/bin/php", "/app/wordpress/wp-cron.php"]

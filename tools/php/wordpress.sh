@@ -26,6 +26,8 @@ python3 -I -m zipfile -e "$cache/sqlite-$SQLITE.zip" "$out/wp-content/plugins/"
 sed -e "s#{SQLITE_IMPLEMENTATION_FOLDER_PATH}#/app/wordpress/$plugin#g" \
     -e "s#{SQLITE_PLUGIN}#sqlite-database-integration/load.php#g" "$out/$plugin/db.copy" >"$out/wp-content/db.php"
 cp userland/php/wordpress/{wp-config,router}.php "$out/"
+mkdir "$out/.wsos"
+cp userland/php/send.php "$out/.wsos/"
 rm -rf "$out/wp-content/uploads"
 ln -s /data/uploads "$out/wp-content/uploads"
 echo "$out"

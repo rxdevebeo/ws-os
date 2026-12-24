@@ -3,13 +3,16 @@
 # файла бывает и перевод строки.
 @closed path_regexp (?is)(/\.|^/wp-config\.php|^/wp-content/uploads/.*\.(php|phtml|phar)|\.(sqlite|sql|log)$)
 @slashes expression `{http.request.uri.path}.contains("//")`
-# Загрузки отдаёт только file_server, до PHP они не доходят: php_server сам
+# Загрузки отдаёт file_server, и других файлов он не видит: корень — /data. До PHP
+# они не доходят: php_server сам
 # дописывает к каталогу index.php, и адрес без .php выполнил бы чужой файл.
 @uploads path /wp-content/uploads /wp-content/uploads/*
 route {
 	respond @closed 404
 	respond @slashes 404
 	handle @uploads {
+		root * /data/uploads
+		uri strip_prefix /wp-content/uploads
 		file_server
 	}
 }

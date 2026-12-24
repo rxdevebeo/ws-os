@@ -7,6 +7,7 @@
 import http.cookiejar
 import json
 import re
+import socket
 import struct
 import sys
 import time
@@ -15,6 +16,9 @@ import urllib.parse
 import urllib.request
 import zlib
 
+# Имена *.test — эта машина: сайт выбирается по Host.
+lookup = socket.getaddrinfo
+socket.getaddrinfo = lambda host, *a, **k: lookup("127.0.0.1" if str(host).endswith(".test") else host, *a, **k)
 base = sys.argv[1]
 again = sys.argv[2:] == ["again"]
 PASSWORD = "Test-only-password-1"

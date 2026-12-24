@@ -1,6 +1,6 @@
 <?php
-// Маршрутизатор `php -S` для WordPress: файлы отдаёт сервер PHP, остальное —
-// index.php (постоянные ссылки). Служебные файлы закрыты, PHP выполняется
+// Маршрутизатор `php -S` для WordPress: файлы сайта отдаёт входная точка,
+// загрузки — send.php, остальное — index.php (постоянные ссылки). Служебные файлы закрыты, PHP выполняется
 // только из выпуска: загрузки лежат на томе, и их .php не запустится.
 $path = rawurldecode(strtok($_SERVER['REQUEST_URI'], '?') ?: '/');
 if ($path === '/healthz') {
@@ -38,7 +38,8 @@ if ($path !== '/index.php' && is_file($file)) {
         require $file;
         return true;
     }
-    return false;
+    require __DIR__ . '/.wsos/send.php';
+    return wsos_send($file, '/data/uploads/');
 }
 $_SERVER['SCRIPT_NAME'] = $_SERVER['PHP_SELF'] = '/index.php';
 $_SERVER['SCRIPT_FILENAME'] = __DIR__ . '/index.php';

@@ -1,5 +1,12 @@
-# Laravel с Octane: приложение остаётся в памяти потоков-работников.
-php_server {
-	index frankenphp-worker.php
-	try_files {path} frankenphp-worker.php
+# Laravel с Octane: приложение остаётся в памяти потоков-работников. Файлы из
+# public отдаёт входная точка (root в манифесте).
+route {
+	# route идёт раньше respond из Caddyfile.
+	respond /healthz ok
+	php_server {
+		index frankenphp-worker.php
+		try_files {path} frankenphp-worker.php
+		file_server off
+	}
+	respond 404
 }

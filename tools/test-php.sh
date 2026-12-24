@@ -28,14 +28,18 @@ data=out/test-php-data.img
 # Без KVM первая страница WordPress идёт десятки секунд: сроки ответа (504) и
 # перезапуск по health там сработали бы не по существу, а на занятом компьютере
 # страница не укладывается и в 20 с процессора из манифеста.
-manifest=manifests/php.toml limit=20 slow=1
+limit=20 slow=1 manifest=out/test-php.toml
+mkdir -p out
+cp manifests/php.toml "$manifest"
 if [[ ${WSOS_QEMU_ACCEL:-auto} == tcg || ! -w /dev/kvm ]]; then
-    manifest=out/test-php.toml limit=280 slow=8
+    limit=280 slow=8
     export WSOS_GATEWAY_RESPONSE_TIMEOUT_MS=300000
     { echo "gateway_deadline_ms = 0"; sed "/^health = /d; s/max_execution_time=20\"/max_execution_time=$limit\"/" manifests/php.toml; } >"$manifest"
 fi
-export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=3G CPU=max TIMEOUT=900 APP_PORT=3000 DATA_DISK=$data WSOS_RESTART=1
-app=http://127.0.0.1:$((HOST_PORT + 2))
+own_names "$manifest" web
+export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=3G CPU=max TIMEOUT=900 APP_PORT=80 DATA_DISK=$data WSOS_RESTART=1
+names_here
+app=http://wordpress.test:$((HOST_PORT + 2))
 said() { tr -d '\r' <"$log" | grep -a "$1" | tail -"${2:-4}"; }
 clean_log() {
     tr -d '\r' <"$log" | grep -a "outside profile\|not in the profile\|unknown syscall\|EXCEPTION\|panic\|Fatal error" | grep -v "metrics:\|Maximum execution time" | head -5 >out/test-php-denied || true
@@ -58,6 +62,10 @@ checks=$(tr -d '\r' <"$log" | grep -a "check.php: " | tail -1 | sed 's/.*check.p
 echo "ok   check.php: $checks"
 healthy
 python3 -I tools/php/site.py "$app" || fail "WordPress: $(said 'web' 8)"
+static=(/wp-includes/css/buttons.css /wp-admin/images/wordpress-logo.svg /license.txt)
+for path in "${static[@]}"; do curl -sf -o /dev/null --max-time 60 "$app$path" || fail "$path не отдаётся"; done
+not_from_program web "${static[@]}"
+echo "ok   WordPress: файлы сайта отдаёт входная точка, php -S — нет"
 python3 -I tools/php/uploads.py "$app" --include || fail "PHP из загрузок: $(said 'web' 8)"
 
 log_has "wsos: /data/uploads/x.php is outside the release" || fail "отказа выполнить файл из /data нет в логе"
