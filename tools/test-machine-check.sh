@@ -21,6 +21,7 @@ fail() {
 port=${QMP_PORT:-$((20000 + RANDOM % 20000))}
 OUT=$work/plain.img tools/build.sh >"$work/build.log" 2>&1 || { tail -20 "$work/build.log"; exit 1; }
 for cpu in 1 0; do
+    : >"$log" # не принять прошлый лог за нынешний
     SMP=2 QMP_PORT=$port IMG=$work/plain.img timeout "${TIMEOUT:-240}" tools/qemu.sh </dev/null >"$log" 2>&1 &
     vm=$!
     for ((i = 0; i < 120; i++)); do

@@ -14,6 +14,7 @@ fail() {
     exit 1
 }
 WSOS_TRIPWIRE_TEST=1 OUT=$img tools/build.sh >/dev/null
+: >"$log" # не принять прошлый лог за нынешний
 IMG=$img CPU=max SMP=${SMP:-2} timeout "${TIMEOUT:-300}" tools/qemu.sh </dev/null >"$log" 2>&1 &
 qemu=$!
 trap 'kill $qemu 2>/dev/null || true' EXIT

@@ -47,6 +47,7 @@ env=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0 
 tools/content.sh >/dev/null
 env "${env[@]}" "${tls[@]}" ROOTFS="$rootfs" WSOS_INIT="/bin/bun /app/load.js" OUT=$img tools/build.sh >/dev/null ||
     { echo "FAIL fair: сборка образа"; exit 1; }
+: >"$log" # не принять прошлый лог за нынешний
 env "${env[@]}" IMG=$img tools/qemu.sh </dev/null >"$log" 2>&1 &
 qemu=$!
 trap 'kill $qemu 2>/dev/null || true; rm -rf "$secrets"' EXIT

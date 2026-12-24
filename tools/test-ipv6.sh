@@ -32,6 +32,7 @@ stop() {
 # lab КОМАНДА ОБРАЗ — прогон стенда с готовым образом
 lab() {
     test_name=ipv6-$1 log=out/test-ipv6-$1.log
+    : >"$log" # не принять прошлый лог за нынешний
     NETDEV=$lab_net IMG=$2 QMP_PORT=$((HOST_PORT + 4)) tools/qemu.sh </dev/null >"$log" 2>&1 &
     qemu=$!
     QMP_PORT=$((HOST_PORT + 4)) python3 -I tools/netlab.py "$1" ipv6 "$LAB_PORT" "$QEMU_PORT" || fail "проверка на стенде"

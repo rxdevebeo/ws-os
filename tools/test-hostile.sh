@@ -117,6 +117,7 @@ run hostile-flags "hostile-flags\[[0-9]*\]: exited with code 0"
 # остановилось бы навсегда.
 test_name=panic log=out/test-panic.log
 FEATURES=panic-test OUT=out/test-panic.img tools/build.sh >/dev/null || fail "сборка образа не удалась"
+: >"$log" # не принять прошлый лог за нынешний
 IMG=out/test-panic.img tools/qemu.sh </dev/null >"$log" 2>&1 &
 qemu=$!
 for ((i = 0; i < 90; i++)); do
@@ -138,6 +139,7 @@ for mode in watchdog-test watchdog-test-irqoff; do
     test_name=$mode log=out/test-$mode.log smp=1 expect="CPU 0 executor stuck for"
     [[ $mode == watchdog-test-irqoff ]] && smp=2 expect="seen from another CPU"
     FEATURES=$mode OUT=out/test-$mode.img tools/build.sh >/dev/null || fail "сборка образа не удалась"
+    : >"$log" # не принять прошлый лог за нынешний
     SMP=$smp IMG=out/test-$mode.img tools/qemu.sh </dev/null >"$log" 2>&1 &
     qemu=$!
     for ((i = 0; i < 90; i++)); do

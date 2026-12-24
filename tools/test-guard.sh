@@ -25,6 +25,7 @@ for mode in ${1:-lan hetzner}; do
         hetzner) env=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0) ;;
     esac
     env "${env[@]}" OUT=$img tools/build.sh >/dev/null || { echo "FAIL guard ($mode): сборка образа"; exit 1; }
+    : >"$log" # не принять прошлый лог за нынешний
     env "${env[@]}" IMG=$img tools/qemu.sh </dev/null >"$log" 2>&1 &
     qemu=$!
     # Стенд стартует вместе с гостем: он же раздаёт DHCP при загрузке.

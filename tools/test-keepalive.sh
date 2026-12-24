@@ -22,6 +22,7 @@ env=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0 
 tools/content.sh >/dev/null
 env "${env[@]}" ROOTFS="$rootfs" MANIFEST=manifests/keepalive.toml OUT=$img tools/build.sh >/dev/null ||
     { echo "FAIL keepalive: сборка образа"; exit 1; }
+: >"$log" # не принять прошлый лог за нынешний
 env "${env[@]}" IMG=$img tools/qemu.sh </dev/null >"$log" 2>&1 &
 qemu=$!
 trap 'kill $qemu 2>/dev/null || true' EXIT
