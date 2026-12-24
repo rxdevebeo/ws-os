@@ -117,6 +117,8 @@ pub fn check() {
 /// без уступки — с включёнными прерываниями (сброс с CPU 0) или с
 /// выключенными (сброс с другого ядра).
 pub fn spawn_test() {
+    #[cfg(feature = "tsc-jump-test")]
+    crate::executor::spawn(jump_test());
     if !cfg!(any(
         feature = "watchdog-test",
         feature = "watchdog-test-irqoff"
@@ -139,4 +141,26 @@ pub fn spawn_test() {
             core::hint::spin_loop();
         }
     });
+}
+
+/// Счётчик тактов прыгает вперёд дальше срока сторожа, потом назад. После
+/// прыжка задача держит ядро: первым его видит таймер, а не исполнитель.
+#[cfg(feature = "tsc-jump-test")]
+async fn jump_test() {
+    const FORWARD_S: i64 = 60;
+    const BACK_S: i64 = -65;
+    crate::timer::sleep_ms(5_000).await;
+    for seconds in [FORWARD_S, BACK_S] {
+        log!("test", "tsc-jump-test: {seconds} s");
+        crate::serial::flush();
+        crate::time::jump(seconds);
+        crate::time::spin_us(500_000);
+        crate::timer::sleep_ms(5_000).await;
+        log!(
+            "test",
+            "tsc-jump-test: running after {seconds} s, resumed {}, fired {}",
+            crate::metrics::WATCHDOG_RESUMED.get(),
+            crate::metrics::WATCHDOG_FIRED.get()
+        );
+    }
 }

@@ -100,6 +100,9 @@ early-panic-test = []
 # Задача исполнителя крутится без уступки (с выключенными прерываниями —
 # watchdog-test-irqoff): сторож CPU 0 сбрасывает машину (tools/test-hostile.sh).
 watchdog-test = []
+# Счётчик тактов прыгает вперёд на минуту, затем назад, как после паузы или
+# переноса машины (tools/test-tsc-jump.sh).
+tsc-jump-test = []
 # Паника на другом ядре после запуска программы: отчёт о сбое пишет CPU 0 по
 # NMI (tools/test-volume.sh).
 ap-panic-test = []

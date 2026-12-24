@@ -70,6 +70,7 @@ restart-port  quick  partial  P7         tools/test-restart-port.sh
 breach        full   cause    -          tools/test-breach.sh
 isolation     quick  -        -          tools/test-isolation.sh
 hostile       full   -        -          tools/test-hostile.sh
+tsc-jump      full   -        -          tools/test-tsc-jump.sh
 ssh-hostile   full   -        -          tools/test-ssh-hostile.sh
 proxy-forge   full   -        -          tools/test-proxy-forge.sh
 resources     full   -        -          tools/test-release.sh

@@ -78,7 +78,20 @@ pub fn uptime_us() -> u64 {
     // Счётчик, ушедший назад (снимок, миграция), — ноль, а не 2^64: сторож
     // видит отметку из будущего и перезагружает машину.
     let ticks = rdtsc().saturating_sub(BOOT_TSC.load(Ordering::Relaxed));
+    #[cfg(feature = "tsc-jump-test")]
+    let ticks = ticks.saturating_add_signed(JUMPED.load(Ordering::Relaxed));
     ticks_to_us_fast(ticks)
+}
+
+/// На сколько тактов сдвинут счётчик ([`jump`]).
+#[cfg(feature = "tsc-jump-test")]
+static JUMPED: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+
+/// Счётчик прыгает на `seconds` сразу у всех ядер.
+#[cfg(feature = "tsc-jump-test")]
+pub fn jump(seconds: i64) {
+    let hz = TSC_HZ.load(Ordering::Relaxed) as i64;
+    JUMPED.fetch_add(seconds * hz, Ordering::Relaxed);
 }
 
 /// Активное ожидание `us` микросекунд по TSC, без обращений к устройствам.
