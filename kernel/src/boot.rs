@@ -44,6 +44,7 @@ use crate::sync::IrqMutex;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crate::status::Problem;
 use wsos_manifest::commands::{Code, Refusal};
@@ -713,8 +714,14 @@ fn trial_violations() -> Option<String> {
 /// Подтверждение через [`HEALTHY_MS`] здоровья — загрузки или выпуска,
 /// подменённого на ходу. Новый вызов заменяет прежний: срок отсчитывается
 /// заново.
-pub async fn confirm_later() {
-    let epoch = CONFIRM_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+///
+/// Прежний срок отменяет уже сам вызов, а не первый шаг задачи: до него
+/// прежняя задача успела бы осудить новый выпуск.
+pub fn confirm_later() -> impl Future<Output = ()> {
+    confirm(CONFIRM_EPOCH.fetch_add(1, Ordering::AcqRel) + 1)
+}
+
+async fn confirm(epoch: u64) {
     let current = || CONFIRM_EPOCH.load(Ordering::Acquire) == epoch;
     // Проба подменённого выпуска: доля ошибок смотрится всё время пробы —
     // при всплеске 5xx назад к прежнему поколению сразу, не через 5 минут.
@@ -732,8 +739,11 @@ pub async fn confirm_later() {
         if !crate::apps::running_jobs().is_empty() {
             until = last.min(crate::time::uptime_us() + HEALTHY_MS * 1000);
         }
+        // Во время `release set` и `release live` судить нечего: проба вот-вот
+        // станет чужой, а у нового выпуска свой срок.
         if let Some(why) = crate::swap::errors_bad()
             && crate::release::trial_running()
+            && crate::release::begin().is_ok()
         {
             // Только удержание, дальше — как с нарушениями пробы (ниже).
             let exclusive = crate::migrate::for_trial().is_some_and(|r| r.exclusive);
@@ -756,8 +766,10 @@ pub async fn confirm_later() {
                 }
                 continue;
             }
-            match crate::swap::revert(&why).await {
+            match crate::swap::revert_if(&why, current).await {
                 Ok(_) => return,
+                // Пока ждали очереди, выпуск сменили: у нового свой срок.
+                Err(_) if !current() => return,
                 // Пока ждали очереди, пробу подтвердили или отменили.
                 Err(_) if !crate::release::trial_running() => continue,
                 Err(e) => {
@@ -852,21 +864,26 @@ pub async fn confirm_later() {
             crate::timer::sleep_ms(RECHECK_MS).await;
             continue;
         }
+        if crate::release::trial_running() && crate::release::begin().is_err() {
+            crate::timer::sleep_ms(ERRORS_POLL_MS).await;
+            continue;
+        }
         crate::metrics::BOOT_UNHEALTHY.set(1);
         let why = crate::status::join(&bad);
         if crate::release::trial_running() && crate::swap::can_revert() {
             // Подменённый на ходу выпуск: назад к прежнему поколению без
             // перезагрузки; не вышло — как у пробной загрузки, ниже.
-            match crate::swap::revert(&alloc::format!(
+            let why = alloc::format!(
                 "trial release unhealthy after {} s: {why}",
                 HEALTHY_MS / 1000
-            ))
-            .await
+            );
+            match crate::swap::revert_if(&why, current).await
             {
                 Ok(_) => {
                     crate::metrics::BOOT_UNHEALTHY.set(0);
                     return;
                 }
+                Err(_) if !current() => return,
                 Err(e) => log!("boot", "WARNING: no revert without a reboot: {e}"),
             }
         }

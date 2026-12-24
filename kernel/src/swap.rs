@@ -812,8 +812,14 @@ pub fn confirmed() {
 /// (`boot::confirm_later`) или `release rollback`. Ошибка — вернуться не
 /// вышло (прежнее не поднялось), подменённое работает; решает вызывающий.
 pub async fn revert(why: &str) -> Result<String, Refusal> {
+    revert_if(why, || true).await
+}
+
+/// [`revert`] того выпуска, о котором решали: `same` спрашивают, когда
+/// дождались очереди, — за это время могли включить другой.
+pub async fn revert_if(why: &str, same: impl Fn() -> bool) -> Result<String, Refusal> {
     let data = crate::migrate::for_trial().is_some_and(|r| r.exclusive);
-    revert_with(why, data).await
+    revert_held(why, data, same).await
 }
 
 /// [`revert`]; `data` — и данные к снимку миграции (монопольная миграция или
@@ -821,12 +827,19 @@ pub async fn revert(why: &str) -> Result<String, Refusal> {
 /// останавливается (запросы ждут во входной точке), затем том к снимку,
 /// затем прежнее поколение.
 pub async fn revert_with(why: &str, data: bool) -> Result<String, Refusal> {
+    revert_held(why, data, || true).await
+}
+
+async fn revert_held(why: &str, data: bool, same: impl Fn() -> bool) -> Result<String, Refusal> {
     if data && crate::migrate::for_trial().is_none() {
         return Err(Code::NoTrial.with("no migration snapshot of the trial release"));
     }
     let Some(_verdict) = crate::release::reverting().await else {
         return Err(Code::NoTrial.with("the release is no longer on trial"));
     };
+    if !same() {
+        return Err(Code::NoTrial.with("another release is on trial now"));
+    }
     let Some(prev) = PREVIOUS.lock().take() else {
         return Err(Code::NoRelease.with("no previous generation in memory"));
     };
