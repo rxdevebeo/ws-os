@@ -78,6 +78,7 @@ ssh-hostile   full   -        -          tools/test-ssh-hostile.sh
 proxy-forge   full   -        -          tools/test-proxy-forge.sh
 resources     full   -        -          tools/test-release.sh
 quota         full   -        -          tools/test-quota.sh
+db-neighbour  full   partial  -          tools/test-db-neighbour.sh
 quota-flood   full   partial  -          tools/test-quota-flood.sh
 quota-fill    full   partial  -          tools/test-quota-flood.sh fill
 room          full   partial  -          tools/test-room.sh

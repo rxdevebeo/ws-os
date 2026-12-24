@@ -666,6 +666,8 @@ pub static DB_WRITES: Counter = Counter::new();
 pub static DB_NODE_READS: Counter = Counter::new();
 /// Фиксаций, их общее время, контрольных точек и неудач.
 pub static DB_COMMITS: Counter = Counter::new();
+/// Записей в `/db`, которые ждали порции: рядом сосед.
+pub static DB_WRITES_HELD: Counter = Counter::new();
 pub static DB_COMMIT_US: Counter = Counter::new();
 pub static DB_CHECKPOINTS: Counter = Counter::new();
 pub static DB_COMMIT_ERRORS: Counter = Counter::new();
@@ -1052,6 +1054,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("db_writes", &DB_WRITES),
     ("db_node_reads", &DB_NODE_READS),
     ("db_commits", &DB_COMMITS),
+    ("db_writes_held", &DB_WRITES_HELD),
     ("db_commit_us", &DB_COMMIT_US),
     ("db_checkpoints", &DB_CHECKPOINTS),
     ("db_commit_errors", &DB_COMMIT_ERRORS),

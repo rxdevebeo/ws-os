@@ -8,6 +8,10 @@
 //! делает копию. `fsync` фиксирует изменения своего файла и все имена; раз в
 //! [`PERIOD_MS`] — всё.
 //!
+//! Фиксация идёт одна, и `fsync` ждёт той, что уже начата. Поэтому массовая
+//! запись программы, у которой есть соседи, идёт порциями и оплачивает время
+//! диска ожиданием ([`admit`], крейт `wsos-store`, `pace`) — как в `/data`.
+//!
 //! Меняет хранилище одна задача фиксации, а чтение спрашивает у него только
 //! место страницы. Диск с занятым хранилищем не ждут: недостающие узлы
 //! деревьев читаются заранее ([`fetch`]).
@@ -28,7 +32,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use wsos_store::{
     BLOCK, Block, BlockBuf, Disk, Error, Kind, MAX_FILE, Need, Pending, Place, Probe, ROOT, Row, Store,
-    Sum, room,
+    Sum, pace, room,
 };
 
 pub const MOUNT: &str = "/db";
@@ -207,7 +211,16 @@ struct Usage {
     pages: u64,
     names: usize,
     max_pages: u64,
+    /// Изменённых страниц, которых ещё не взяла фиксация.
+    fresh: u64,
+    /// Когда программа области в последний раз просила фиксацию, мкс (0 — нет).
+    synced_us: u64,
+    /// До какого времени оплачено занятое время диска ([`pace::paid_until`]).
+    paid_us: u64,
 }
+
+/// Сосед, просивший фиксацию не раньше этого срока, ждёт её и сейчас.
+const SYNC_ACTIVE_US: u64 = 5_000_000;
 
 struct State {
     dev: Device,
@@ -218,6 +231,8 @@ struct State {
     /// Удалённые и закрытые файлы: их место освобождает фиксация.
     reap: VecDeque<u64>,
     areas: BTreeMap<String, Usage>,
+    /// Порция несохранённого по скорости диска.
+    pace: pace::Pace,
     map: BTreeMap<(u64, u32), Slot>,
     /// Готовые страницы по кругу (алгоритм «часы»).
     ring: VecDeque<(u64, u32)>,
@@ -602,6 +617,7 @@ pub fn init() {
         changes: VecDeque::new(),
         reap: VecDeque::new(),
         areas: BTreeMap::new(),
+        pace: pace::Pace::new(),
         map: BTreeMap::new(),
         ring: VecDeque::new(),
         limit,
@@ -1212,8 +1228,111 @@ impl Handle {
         let _ = with(|s| s.inode(self.ino).map(|i| (i.mtime, i.resized) = (ns, true)));
     }
 
+    /// `fsync` программы.
     pub async fn sync(&self) -> Result<(), i64> {
-        commit(Scope::File(self.ino)).await
+        let area = with(|s| s.inode(self.ino).map(|i| i.area.clone()))??;
+        sync_for(&area, Scope::File(self.ino)).await
+    }
+
+    /// Номер файла: `Scope::File` своего.
+    pub fn scope(&self) -> Scope {
+        Scope::File(self.ino)
+    }
+}
+
+/// Фиксация по просьбе программы области `area`. Массовая запись не обходит
+/// оплату своим `fsync`; короткие транзакции время диска не тратят и не ждут.
+pub async fn sync_for(area: &str, scope: Scope) -> Result<(), i64> {
+    let wait = with(|s| {
+        let now = crate::time::uptime_us();
+        let waiting = s.neighbours(area, now).1;
+        let u = s.areas.get_mut(area)?;
+        u.synced_us = now.max(1);
+        (waiting && u.fresh * PAGE > pace::SMALL).then(|| u.paid_us.saturating_sub(now))
+    })?;
+    pay_off(wait.unwrap_or(0)).await;
+    commit(scope).await
+}
+
+async fn pay_off(us: u64) {
+    if us != 0 {
+        crate::timer::sleep_ms(us.div_ceil(1000)).await;
+    }
+}
+
+/// Перед записью в файл `ino`. Несохранённого у области набралось на порцию —
+/// сначала оно уходит на диск, а пока соседи ждут фиксаций, порция ещё и
+/// оплачивается временем. После ожидания — проверка снова: порцию мог занять
+/// другой поток. Единственной области ограничений нет.
+async fn admit(ino: u64) -> Result<(), i64> {
+    let mut held = false;
+    while let Some(wait) = with(|s| s.over_step(ino))? {
+        if !core::mem::replace(&mut held, true) {
+            metrics::DB_WRITES_HELD.inc();
+        }
+        pay_off(wait).await;
+        // Ошибку диска узнает `fsync` самой программы.
+        if commit(Scope::All).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl State {
+    /// Есть ли у хранилища другие области, и просили ли они недавно фиксацию.
+    fn neighbours(&self, area: &str, now: u64) -> (bool, bool) {
+        // Предел есть только у областей программ этого выпуска.
+        let mut others = self
+            .areas
+            .iter()
+            .filter(|(a, u)| a.as_str() != area && u.max_pages > 0)
+            .peekable();
+        let any = others.peek().is_some();
+        let recent = |u: &Usage| u.synced_us != 0 && now.saturating_sub(u.synced_us) < SYNC_ACTIVE_US;
+        (any, others.any(|(_, u)| recent(u)))
+    }
+
+    /// Накопила ли область файла порцию; `Some(сколько ждать оплаты, мкс)`.
+    fn over_step(&self, ino: u64) -> Option<u64> {
+        let area = &self.inodes.get(&ino)?.area;
+        let u = self.areas.get(area)?;
+        // Меньшей порции не бывает: короткой записи соседи не важны.
+        if u.fresh * PAGE < pace::STEP_MIN {
+            return None;
+        }
+        let now = crate::time::uptime_us();
+        let (any, waiting) = self.neighbours(area, now);
+        if !any || u.fresh * PAGE < self.pace.step(waiting) {
+            return None;
+        }
+        Some(if waiting { u.paid_us.saturating_sub(now) } else { 0 })
+    }
+
+    /// Чьих страниц сколько в снимке фиксации.
+    fn shares(&self, parts: &[Part]) -> BTreeMap<String, u64> {
+        let mut shares = BTreeMap::new();
+        for part in parts.iter().filter(|p| !p.pages.is_empty()) {
+            if let Some(i) = self.inodes.get(&part.ino) {
+                *shares.entry(i.area.clone()).or_default() += part.pages.len() as u64;
+            }
+        }
+        shares
+    }
+
+    /// Фиксация с данными `shares` заняла `us`: порция — по скорости диска,
+    /// время — на счёт тех, чьих данных в ней много.
+    fn account(&mut self, shares: &BTreeMap<String, u64>, us: u64) {
+        let total: u64 = shares.values().sum();
+        self.pace.committed(total * PAGE, us);
+        let now = crate::time::uptime_us();
+        for (area, n) in shares {
+            if n * PAGE > pace::SMALL
+                && let Some(u) = self.areas.get_mut(area)
+            {
+                u.paid_us = pace::paid_until(u.paid_us, now, us * n / total);
+            }
+        }
     }
 }
 
@@ -1610,6 +1729,7 @@ impl Handle {
             let pos = at.checked_add(done as u64).ok_or(EFBIG)?;
             let room = GROUP * PAGE - pos % (GROUP * PAGE);
             let n = (room as usize).min(data.len() - done);
+            admit(self.ino).await?;
             match self.put(pos, &data[done..done + n]).await {
                 Ok(()) => done += n,
                 Err(e) if done == 0 => return Err(e),
@@ -1747,6 +1867,9 @@ impl State {
             i.dirty.extend(new);
         }
         self.dirty += more;
+        if let Some(u) = self.areas.get_mut(&i.area) {
+            u.fresh += more;
+        }
         if end > i.len {
             self.count(ino, end)?;
         }
@@ -2047,9 +2170,20 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
     }
     let half = LEAVES.load(Ordering::Relaxed) / 2;
     loop {
-        let (changes, (mut parts, more)) = state(|s| {
+        let start = crate::time::uptime_us();
+        let (changes, (mut parts, more), shares) = state(|s| {
             let changes = core::mem::take(&mut s.changes);
-            (changes, s.snapshot(all, files, half))
+            let (parts, more) = s.snapshot(all, files, half);
+            let shares = s.shares(&parts);
+            for (area, u) in &mut s.areas {
+                // Страницы, отрезанные до фиксации, вычесть некому: полная
+                // начинает счёт заново.
+                u.fresh = match shares.get(area) {
+                    _ if all && !more => 0,
+                    taken => u.fresh.saturating_sub(taken.copied().unwrap_or(0)),
+                };
+            }
+            (changes, (parts, more), shares)
         })?;
         let r = apply(changes, &mut parts, owed).await;
         if r.is_err() {
@@ -2058,6 +2192,9 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
         r?;
         let reaping = reap().await?;
         write_plan(half, pin && !more, owed).await?;
+        if !shares.is_empty() {
+            state(|s| s.account(&shares, crate::time::uptime_us() - start))?;
+        }
         match (more, reaping) {
             (true, _) => {}
             (false, true) => return Ok(Done::Reaping),

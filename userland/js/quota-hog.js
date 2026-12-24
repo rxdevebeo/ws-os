@@ -10,12 +10,14 @@
 //   mapread  read() прямо в отображённый файл, fsync и сумма содержимого
 //   mapsum   сумма содержимого того же файла
 //   sync   мелкая запись и fsync без паузы
+// QUOTA_DIR — где файл bulk и sync: /db — tools/test-db-neighbour.sh.
 import fs from "node:fs";
 import { promisify } from "node:util";
 
 const write = promisify(fs.write);
 
 const who = process.env.QUOTA_NAME;
+const dir = process.env.QUOTA_DIR ?? "/data";
 const say = (text) => console.log(`quota-${who}: ${text}`);
 const code = (f) => {
   try {
@@ -105,7 +107,7 @@ for (;;) {
   }
   const until = performance.now() + 300;
   if (now === "bulk") {
-    if (fd < 0) fd = fs.openSync("/data/bulk", "w");
+    if (fd < 0) fd = fs.openSync(`${dir}/bulk`, "w");
     // Асинхронные записи идут в пуле потоков: порция одна на программу, а не
     // на поток.
     while (performance.now() < until) {
@@ -120,7 +122,7 @@ for (;;) {
     }
     while (performance.now() < until) mapped.set(chunk, (bulk++ % 32) << 20);
   } else if (now === "sync") {
-    if (fd < 0) fd = fs.openSync("/data/bulk", "w");
+    if (fd < 0) fd = fs.openSync(`${dir}/bulk`, "w");
     while (performance.now() < until) {
       fs.writeSync(fd, `${syncs++}`.padEnd(64), 0);
       fs.fsyncSync(fd);

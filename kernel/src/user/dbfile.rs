@@ -385,13 +385,14 @@ pub async fn call(
 async fn sync(t: &mut Thread, fd: u64) -> Option<i64> {
     let f = files::get(t, fd)?;
     let scope = match &f.kind {
-        FileKind::Db(h) => Scope::File(h.ino),
+        FileKind::Db(h) => h.scope(),
         FileKind::StoreDir(d) if d.db => Scope::Names,
         _ => return None,
     };
     t.sig.shield(true);
     let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
-    Some(dbstore::commit(scope).await.err().unwrap_or(0))
+    let area = t.proc.policy.db.clone()?;
+    Some(dbstore::sync_for(&area, scope).await.err().unwrap_or(0))
 }
 
 /// `syncfs`: всё хранилище, если `fd` из него.
@@ -403,7 +404,8 @@ pub async fn sync_store(t: &Thread, fd: u64) -> Option<i64> {
     }
     t.sig.shield(true);
     let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
-    Some(dbstore::commit(Scope::All).await.err().unwrap_or(0))
+    let area = t.proc.policy.db.clone()?;
+    Some(dbstore::sync_for(&area, Scope::All).await.err().unwrap_or(0))
 }
 
 /// `sync`: всё хранилище; об ошибке этот вызов не сообщает.

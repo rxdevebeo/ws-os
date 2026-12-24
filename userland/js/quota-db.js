@@ -1,5 +1,6 @@
 // База проверки квот /data (tools/test-quota.sh, manifests/quota.toml):
 // SQLite в режиме WAL с synchronous=FULL — каждая транзакция ждёт fsync.
+// QUOTA_DIR — где лежит база: /db — tools/test-db-neighbour.sh.
 //   GET /lat?s=N&gap=MS  N секунд коротких транзакций с паузой между ними;
 //                        ответ — "число p50 p99 max" (мс)
 //   GET /rows            число строк и наибольшая подтверждённая
@@ -8,7 +9,10 @@
 //   GET /set?who=P&do=X  назначить
 import { Database } from "bun:sqlite";
 
-const db = new Database("/data/app.db", { create: true });
+const dir = process.env.QUOTA_DIR ?? "/data";
+const db = new Database(`${dir}/app.db`, { create: true });
+// Без общей памяти (-shm): в /db отображения для записи нет.
+if (dir === "/db") db.exec("PRAGMA locking_mode = EXCLUSIVE");
 db.exec("PRAGMA journal_mode = WAL");
 db.exec("PRAGMA synchronous = FULL");
 db.exec("CREATE TABLE IF NOT EXISTS t (k INTEGER PRIMARY KEY, v TEXT NOT NULL)");
