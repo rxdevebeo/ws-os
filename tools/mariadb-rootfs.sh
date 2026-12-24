@@ -33,13 +33,15 @@ if [[ ! -x $dl/x/$name/bin/mariadbd ]]; then
     tar -xzf "$dl/$name.tar.gz" -C "$dl/x"
 fi
 base=$dl/x/$name
-missing=$(ldd "$base/bin/mariadbd" | grep "not found" || true)
+missing=$(ldd "$base/bin/mariadbd" "$base/bin/mariadb" | grep "not found" || true)
 [[ -z $missing ]] || { echo "нет библиотек: $missing" >&2; exit 3; }
 
 if [[ ${WITH_PHP:-0} == 1 ]]; then rootfs=$(tools/php-rootfs.sh); else rootfs=$(tools/bun-rootfs.sh); fi
 strip -o "$rootfs/bin/mariadbd" "$base/bin/mariadbd"
+# Клиент — для заданий с ключом sql (консоль: sql, wsos sql).
+strip -o "$rootfs/bin/mariadb" "$base/bin/mariadb"
 mkdir -p "$rootfs/lib/x86_64-linux-gnu" "$rootfs/lib64" "$rootfs/share"
-ldd "$base/bin/mariadbd" | awk '$3 ~ /^\// { print $3 }' | while read -r lib; do
+ldd "$base/bin/mariadbd" "$base/bin/mariadb" | awk '$3 ~ /^\// { print $3 }' | while read -r lib; do
     cp -L "$lib" "$rootfs/lib/x86_64-linux-gnu/"
 done
 cp -L /lib64/ld-linux-x86-64.so.2 "$rootfs/lib64/"

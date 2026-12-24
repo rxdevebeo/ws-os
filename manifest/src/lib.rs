@@ -195,6 +195,14 @@
 //! profile = "bun"
 //! console = true                    # по команде консоли SSH: run createsuperuser
 //!
+//! [job.db-read]                     # запрос к базе: ssh HOST sql db-read < q.sql
+//! command = ["/bin/mariadb", "--defaults-file=/run/secrets/db_read", "--batch"]
+//! profile = "mariadb"
+//! outbound = ["127.0.0.1:3306"]
+//! secrets = ["db_read"]
+//! console = true
+//! sql = "read"                      # stdin — запрос, вывод — в сеанс, не в лог
+//!
 //! [job.cleanup]
 //! command = ["/bin/bun", "/app/cleanup.js"]
 //! profile = "bun"
@@ -1445,6 +1453,25 @@ pub enum When {
     Schedule,
 }
 
+/// Что обещает о своём пользователе базы задание с ключом `sql`. Держит
+/// обещание база: текста запроса ядро не разбирает.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sql {
+    /// Только чтение: команда `sql`, группа прав `sql`.
+    Read,
+    /// И запись: команда `sql write`, группа прав `data`.
+    Write,
+}
+
+impl Sql {
+    pub fn name(self) -> &'static str {
+        match self {
+            Sql::Read => "read",
+            Sql::Write => "write",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub process: Process,
@@ -1462,6 +1489,9 @@ pub struct Job {
     pub schedule: Option<schedule::Schedule>,
     /// Повторов запуска по расписанию после неуспеха.
     pub retries: u32,
+    /// Клиент базы для команды `sql`: запрос — на stdin, вывод — в сеанс.
+    /// Команда `run` его не запускает.
+    pub sql: Option<Sql>,
 }
 
 /// Наибольшее число повторов задания по расписанию.
@@ -2058,6 +2088,15 @@ impl Manifest {
                         return Err(err(line, "retries is for jobs with schedule"));
                     }
                     let retries = keys.number("retries")?;
+                    let sql = match keys.choice("sql")? {
+                        None => None,
+                        // По расписанию и до программы запроса дать некому.
+                        Some((_, line)) if !console || schedule.is_some() => {
+                            return Err(err(line, "sql: needs console = true and no schedule"));
+                        }
+                        Some(("read", _)) => Some(Sql::Read),
+                        Some(_) => Some(Sql::Write),
+                    };
                     let when = match (before, console) {
                         (Some((target, line)), false) => {
                             befores.push((m.jobs.len(), target, line));
@@ -2079,6 +2118,7 @@ impl Manifest {
                         exclusive,
                         schedule,
                         retries,
+                        sql,
                     });
                 }
                 "signal" => {

@@ -200,6 +200,11 @@ fn database_password_is_made_once() {
     assert_eq!(password.trim().len(), 32);
     assert!(init.contains(&format!("'{}'", password.trim())) && !init.contains("PASSWORD"), "{init}");
     assert!(!s.read("wsos.toml").contains(password.trim()));
+    // У читателя свой пароль, тот же, что в засеве.
+    let reader = s.read(".wsos/secrets/program/db-read/db_read");
+    let word = reader.lines().find_map(|l| l.strip_prefix("password=")).unwrap();
+    assert!(word.len() == 32 && word != password.trim(), "{reader}");
+    assert!(init.contains(&format!("'{word}'")) && !init.contains("READER"), "{init}");
     fs::remove_file(s.0.join("wsos.toml")).unwrap();
     run(&o, None).unwrap();
     assert_eq!(s.read(".wsos/secrets/program/app/db_password"), password);

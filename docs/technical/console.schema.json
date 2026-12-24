@@ -24,7 +24,8 @@
         "data",
         "propose",
         "config",
-        "app-config"
+        "app-config",
+        "sql"
       ]
     },
     "moment": {"type": ["string", "null"]},

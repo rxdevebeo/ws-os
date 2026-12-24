@@ -2164,6 +2164,158 @@ async fn do_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
     }
 }
 
+/// Наибольший запрос команды `sql` и ответ на него.
+pub const SQL_MAX_QUERY: usize = 64 * 1024;
+pub const SQL_MAX_ANSWER: u64 = 8 << 20;
+/// Ответ внутри документа JSON: он собирается в куче ядра целиком.
+pub const SQL_MAX_JSON: u64 = 64 << 10;
+/// Сколько текста ошибки клиента базы показывать.
+const SQL_MAX_ERROR: usize = 4 * 1024;
+
+/// Чем кончился запрос ([`run_sql`]).
+pub enum SqlEnd {
+    /// Код возврата клиента и его stderr.
+    Done(i32, String),
+    Busy,
+    Quarantined,
+    NotStarted(String),
+    TooLong,
+    TimedOut,
+    /// Сеанс закрыт: читать ответ некому.
+    Gone,
+}
+
+impl SqlEnd {
+    /// Для журнала.
+    pub fn word(&self) -> String {
+        String::from(match self {
+            SqlEnd::Done(code, _) => return alloc::format!("code={code}"),
+            SqlEnd::Busy => "busy",
+            SqlEnd::Quarantined => "quarantine",
+            SqlEnd::NotStarted(_) => "not-started",
+            SqlEnd::TooLong => "too-long",
+            SqlEnd::TimedOut => "timeout",
+            SqlEnd::Gone => "gone",
+        })
+    }
+}
+
+/// Процесс, который не переживёт свой запрос: сеанс закрыт — [`run_sql`]
+/// брошен посреди ожидания.
+struct Reap(Arc<Process>);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        self.0.kill();
+    }
+}
+
+/// Выполняет запрос заданием с ключом `sql`: `query` — его stdin, stdout — в
+/// `out`, не больше `most` байт, stderr — в ответе. Клиент разбирает ответ базы у себя в ring 3, а
+/// ядро видит только байты. Второе — сколько байт ушло в `out`.
+///
+/// Время держит ядро: срок запроса внутри базы клиент снимает сам.
+pub async fn run_sql(
+    job: &'static wsos_manifest::Job,
+    query: &str,
+    most: u64,
+    out: &mut impl crate::volume::archive::Sink,
+) -> (SqlEnd, u64) {
+    use crate::net::pipe;
+    use embassy_futures::join::join;
+    use embassy_futures::select::{Either, select};
+    let generation = live();
+    let p = &job.process;
+    let not = |why: String| (SqlEnd::NotStarted(why), 0);
+    let Some(m) = of(generation) else {
+        return not("no manifest".into());
+    };
+    if held(m, p) {
+        return (SqlEnd::Quarantined, 0);
+    }
+    let Some(_active) = Active::take(&p.name, generation) else {
+        return (SqlEnd::Busy, 0);
+    };
+    // Процесс брошенного запроса ещё завершается.
+    if user::find_process(&p.name).is_some() {
+        return (SqlEnd::Busy, 0);
+    }
+    if let Some(why) = crate::vaultkey::refusal() {
+        return not(why);
+    }
+    if let Some(name) = crate::vault::awaited(p).first() {
+        return not(alloc::format!("no value of its secret: ssh HOST secret set {} {name} < FILE", p.name));
+    }
+    if let Some(name) = p.after.iter().find(|a| !ready(m, a)) {
+        return not(alloc::format!("{name} is not ready (see ps)"));
+    }
+    let (input, stdin) = pipe::pair(SQL_MAX_QUERY, None);
+    let (output, stdout) = pipe::pair(32 * 1024, None);
+    let (errors, stderr) = pipe::pair(SQL_MAX_ERROR, None);
+    // Канал вмещает весь запрос: ждать здесь нечего.
+    if input.write_async(query.as_bytes()).await.is_err() {
+        return not("no room for the query".into());
+    }
+    input.shutdown_write();
+    let proc = match start(m, p, &p.name, None, &[], generation).await {
+        Ok(proc) => Reap(proc),
+        Err(e) => return not(alloc::format!("{e}")),
+    };
+    // Поток уже в очереди исполнителя, но до первого ожидания здесь туда не
+    // попадёт, как у [`user::spawn_ssh`].
+    {
+        let mut files = proc.0.files.lock();
+        for (fd, end) in [(0, stdin), (1, stdout), (2, stderr)] {
+            files.preopen(fd, user::socket::Socket::from_pipe(end), false);
+        }
+    }
+    let mut sent = 0u64;
+    let mut said = Vec::new();
+    let end = {
+        let answer = async {
+            let mut buf = alloc::vec![0u8; 8 * 1024];
+            loop {
+                let n = match output.read_async(&mut buf).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => n,
+                };
+                if sent + n as u64 > most {
+                    proc.0.kill();
+                    return Some(SqlEnd::TooLong);
+                }
+                if out.send(&buf[..n]).await.is_err() {
+                    proc.0.kill();
+                    return Some(SqlEnd::Gone);
+                }
+                sent += n as u64;
+            }
+        };
+        let complaints = async {
+            let mut buf = [0u8; 512];
+            while let Ok(n @ 1..) = errors.read_async(&mut buf).await {
+                let room = SQL_MAX_ERROR - said.len();
+                said.extend_from_slice(&buf[..n.min(room)]);
+            }
+        };
+        let work = async {
+            let (cut, ()) = join(answer, complaints).await;
+            (cut, proc.0.finished().await)
+        };
+        select(work, crate::timer::sleep_ms(u64::from(job.timeout_s) * 1000)).await
+    };
+    let end = match end {
+        Either::First((Some(cut), _)) => cut,
+        Either::First((None, code)) => SqlEnd::Done(code, String::from_utf8_lossy(&said).into_owned()),
+        Either::Second(()) => {
+            proc.0.kill();
+            proc.0.finished().await;
+            SqlEnd::TimedOut
+        }
+    };
+    log!("apps", "job {}: query from the console: {}", p.name, end.word());
+    (end, sent)
+}
+
 /// Задания `before`, которые сейчас идут.
 static RUNNING: IrqMutex<Vec<&'static str>> = IrqMutex::new("running before jobs", Vec::new());
 

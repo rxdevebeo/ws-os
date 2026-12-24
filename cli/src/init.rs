@@ -347,7 +347,19 @@ impl Answers {
              file_locks = true\n\
              listen = [\"3306\"]                 # for programs of this machine only\n\
              memory_mib = 768\n\
-             threads = 128\n"
+             threads = 128\n\
+             \n\
+             # One query from your computer: wsos sql HOST db-read \"SELECT 1\". Its user may only read.\n\
+             [job.db-read]\n\
+             command = [\"/bin/mariadb\", \"--defaults-file=/run/secrets/db_read\", \"--batch\", \"--sandbox\", \"--skip-local-infile\", \"--skip-ssl\", \"--default-character-set=utf8mb4\"]\n\
+             profile = \"mariadb\"\n\
+             noexec = true\n\
+             outbound = [\"127.0.0.1:3306\"]\n\
+             secrets = [\"db_read\"]\n\
+             console = true\n\
+             sql = \"read\"\n\
+             timeout_s = 30\n\
+             memory_mib = 64\n"
         );
     }
 
@@ -597,11 +609,14 @@ fn database_secrets(dir: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     devkeys::ensure(&keys)?;
-    for d in [&programs, &programs.join("mariadb"), &programs.join("app")] {
+    for d in [&programs, &programs.join("mariadb"), &programs.join("app"), &programs.join("db-read")] {
         devkeys::private_dir(d)?;
     }
-    let word: String = openssh::random::<16>()?.iter().map(|b| format!("{b:02x}")).collect();
-    devkeys::write(&init, &include_str!("init/db_init.sql").replace("PASSWORD", &word), true)?;
+    let word = || openssh::random::<16>().map(|w| w.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let (word, reader) = (word()?, word()?);
+    let sql = include_str!("init/db_init.sql").replace("READER", &reader).replace("PASSWORD", &word);
+    devkeys::write(&init, &sql, true)?;
+    devkeys::write(&programs.join("db-read/db_read"), &include_str!("init/db_read.cnf").replace("READER", &reader), true)?;
     devkeys::write(&password, &format!("{word}\n"), true)?;
     Ok(true)
 }
@@ -684,9 +699,11 @@ pub fn run(o: &Options, terminal: Option<(&mut dyn BufRead, &mut dyn Write)>) ->
         said.push_str(
             "\nOn a server the programs wait for their secrets. After the first deployment set a\n\
              password of its own: db_init is SQL like .wsos/secrets/program/mariadb/db_init,\n\
-             db_password the same password.\n  \
+             db_password the same password, db_read the file .wsos/secrets/program/db-read/db_read\n\
+             with the password of app_read.\n  \
              ssh HOST secret set mariadb db_init < FILE\n  \
-             ssh HOST secret set app db_password < FILE\n",
+             ssh HOST secret set app db_password < FILE\n  \
+             ssh HOST secret set db-read db_read < FILE\n",
         );
     }
     Ok(said)

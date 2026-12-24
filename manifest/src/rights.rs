@@ -291,6 +291,7 @@ fn unseen_job(o: &Job, n: &Job, out: &mut Vec<String>) {
         timeout_s,
         exclusive,
         retries,
+        sql,
         process: _,
         schedule: _,
     } = o;
@@ -304,6 +305,12 @@ fn unseen_job(o: &Job, n: &Job, out: &mut Vec<String>) {
     changed(&format!("timeout_s {name}"), timeout_s, &n.timeout_s, out);
     changed(&format!("exclusive {name}"), exclusive, &n.exclusive, out);
     changed(&format!("retries {name}"), retries, &n.retries, out);
+    if *sql != n.sql {
+        let say = |s: Option<crate::Sql>| s.map_or("off", crate::Sql::name);
+        // `run` заданию с `sql` закрыт, и обратно: права ключей другие.
+        let sign = if n.sql.is_some() { "+" } else { "-" };
+        out.push(format!("{sign} sql {name}: {} -> {}", say(*sql), say(n.sql)));
+    }
 }
 
 fn unseen_program(o: &Program, n: &Program, out: &mut Vec<String>) {

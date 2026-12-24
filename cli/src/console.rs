@@ -249,6 +249,25 @@ impl Console {
         Err(if text.is_empty() { format!("{}: {}", args.join(" "), out.status) } else { text })
     }
 
+    /// То же с коротким вводом `input`.
+    pub fn bytes_from(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(spawn_error)?;
+        // Отказ ядро шлёт, не дочитав ввод: причина — в его ответе, а не здесь.
+        let sent = child.stdin.take().expect("stdin piped").write_all(input);
+        let out = child.wait_with_output().map_err(|e| format!("ssh: {e}"))?;
+        if out.status.success() {
+            sent.map_err(|e| format!("upload interrupted: {e}"))?;
+            return Ok(out.stdout);
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        Err(if text.is_empty() { format!("{}: {}", args.join(" "), out.status) } else { text })
+    }
+
     /// Вывод команды. `Err` — вывод при неуспехе (в нём причина от ядра).
     pub fn output(&self, args: &[&str]) -> Result<String, String> {
         self.feed(args, &mut std::io::empty())

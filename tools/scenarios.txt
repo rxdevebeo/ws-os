@@ -134,6 +134,7 @@ h2            full   -        -          tools/test-h2.sh
 ssh           full   -        N1         tools/test-ssh.sh
 console       full   -        -          tools/test-console.sh
 propose       full   -        -          tools/test-propose.sh
+sql           full   -        -          tools/test-sql.sh
 plan          full   -        -          tools/test-plan.sh
 hardware-keys full   -        -          tools/test-hardware-keys.sh
 ssh-firstboot full   -        -          tools/test-ssh-firstboot.sh

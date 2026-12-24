@@ -113,6 +113,9 @@ commands:
   purge ARG    invalidate cached responses: /path, /prefix*, or all;
                purge soft ARG keeps serving the old ones until they are refreshed
   run JOB      run a job, wait for it; its output goes to the log
+  sql JOB      a query from stdin to the database, by the job with sql = \"read\":
+               ssh HOST sql db-read < q.sql ; the answer comes here, not to the log
+  sql write JOB  the same by a job with sql = \"write\"
   bans         address decisions (TTL) and port allow lists
   rules        allow lists and outbound rules in effect, changes over the manifest
   allow T add|del NET   allow list of T (ssh, http or a program): a.b.c.d[/n]
@@ -137,7 +140,7 @@ commands:
                role=backup  volume and db export, files list and export: for the keeper of copies
                role=agent   state, release cancel and rollback without data: for an AI agent, for a day
                can=G,G      groups of commands (see commands): status, log!, release, reboot, restart,
-                            diag, rules!, secrets!, env!, app-config!, capture!, backup!, data!
+                            diag, rules!, secrets!, env!, app-config!, capture!, backup!, data!, sql!
                             (! opens data or lets its owner take control of programs)
                expires=30d  or a date or never; a restricted key needs one
                from=NET,NET login only from these networks (within the allow list of ssh)
@@ -926,6 +929,7 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         Id::Db => text = crate::dbstore::status(),
         Id::Files => text = crate::filestore::status(),
         Id::DbGrow | Id::DbExport | Id::DbImport => text = db(out, call).await?,
+        Id::Sql | Id::SqlWrite => text = sql(out, call).await?,
         Id::FilesGrow | Id::FilesList | Id::FilesExport | Id::FilesImport => {
             text = files(out, call).await?;
         }
@@ -1270,9 +1274,14 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             for job in crate::apps::console_jobs() {
                 let _ = writeln!(
                     text,
-                    "{:<16} {}",
+                    "{:<16} {}{}",
                     job.process.name,
-                    job.process.command.join(" ")
+                    job.process.command.join(" "),
+                    match job.sql {
+                        Some(wsos_manifest::Sql::Read) => " (sql)",
+                        Some(wsos_manifest::Sql::Write) => " (sql write)",
+                        None => "",
+                    }
                 );
             }
             for job in crate::apps::get().iter().flat_map(|m| &m.jobs) {
@@ -1286,6 +1295,12 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             let job = crate::apps::console_job(name).ok_or_else(|| {
                 Code::NotFound.with(alloc::format!("no console job {name} (see jobs)"))
             })?;
+            // Иначе права `restart` хватило бы на задание с паролем базы.
+            if job.sql.is_some() {
+                return Err(Code::Usage
+                    .with(alloc::format!("{name} takes a query: ssh HOST sql {name} < QUERY"))
+                    .into());
+            }
             if !call.json {
                 out.text(&alloc::format!(
                     "running {name}; output in the log (log -f)\n"
@@ -1341,6 +1356,76 @@ async fn decide_out(approve: bool, channel: &str, what: &str) -> Result<String, 
     }
     crate::out::forget(n);
     Err(Code::Busy.with("the gateway does not answer: see out and ps"))
+}
+
+/// Вывод, который войдёт в документ JSON.
+struct Kept(alloc::vec::Vec<u8>);
+
+impl crate::volume::archive::Sink for Kept {
+    async fn send(&mut self, data: &[u8]) -> Result<(), ()> {
+        self.0.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+/// Запрос к базе заданием манифеста (`sql`, `sql write`). Ответ идёт в сеанс,
+/// минуя лог: в нём данные, а лог читает другая группа. В журнале — сумма
+/// запроса, а не текст: в тексте бывают пароли.
+async fn sql(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
+    use crate::apps::{SQL_MAX_ANSWER, SQL_MAX_JSON, SqlEnd};
+    use sha2::{Digest, Sha256};
+    use wsos_manifest::Sql;
+    let args = call.args();
+    let [name] = args[..] else {
+        return Err(call.command.misuse().into());
+    };
+    let mode = if call.command.id == Id::SqlWrite { Sql::Write } else { Sql::Read };
+    let job = crate::apps::console_job(name)
+        .filter(|j| j.sql == Some(mode))
+        .ok_or_else(|| {
+            Code::NotFound.with(alloc::format!(
+                "no job {name} with sql = \"{}\" in the manifest (see jobs)",
+                mode.name()
+            ))
+        })?;
+    let query = stdin(out, &call.line, crate::apps::SQL_MAX_QUERY).await?;
+    if query.trim().is_empty() {
+        return Err(Code::BadInput.with("the query on stdin is empty").into());
+    }
+    let sum = Sha256::digest(query.as_bytes());
+    let mut hex = String::new();
+    for b in sum {
+        let _ = write!(hex, "{b:02x}");
+    }
+    record(out, "ssh-sql", &alloc::format!("{name} sha256={hex} bytes={}", query.len()));
+    let mut kept = Kept(alloc::vec::Vec::new());
+    let most = if call.json { SQL_MAX_JSON } else { SQL_MAX_ANSWER };
+    let (end, sent) = if call.json {
+        crate::apps::run_sql(job, &query, most, &mut kept).await
+    } else {
+        crate::apps::run_sql(job, &query, most, out).await
+    };
+    record(out, "ssh-sql-end", &alloc::format!("{name} {} answer_bytes={sent}", end.word()));
+    Err(match end {
+        SqlEnd::Done(0, _) => return Ok(String::from_utf8_lossy(&kept.0).into_owned()),
+        SqlEnd::Gone => return Err(Stop::Gone),
+        SqlEnd::Busy => Code::Busy.with(alloc::format!("{name}: another query is running")),
+        SqlEnd::Quarantined => Code::Already.with(alloc::format!("{name}: in quarantine, not started")),
+        SqlEnd::NotStarted(why) => Code::Failed.with(alloc::format!("{name}: not started: {why}")),
+        SqlEnd::Done(code, said) if said.trim().is_empty() => {
+            Code::Failed.with(alloc::format!("{name}: exit code {code}"))
+        }
+        SqlEnd::Done(_, said) => Code::Failed.with(said),
+        SqlEnd::TooLong => Code::Failed.with(alloc::format!(
+            "the answer is cut: more than {} KiB (add LIMIT)",
+            most >> 10
+        )),
+        SqlEnd::TimedOut => Code::Failed.with(alloc::format!(
+            "stopped after {} s (timeout_s); the database may still be busy with the query",
+            job.timeout_s
+        )),
+    }
+    .into())
 }
 
 /// Данные команды из stdin; в оболочке их взять неоткуда.

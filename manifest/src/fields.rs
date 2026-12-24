@@ -367,6 +367,8 @@ fields! {
     "before" text(Program, "no such program") Unset, Basic 0, "Run before this program starts: migrations, setup", like "other";
     "schedule" text(Cron, "five cron fields") Unset, Basic 0, "Run on a schedule: five cron fields, UTC", like "0 3 * * *";
     "console" bool() Bool(false), Basic 0, "Run by the console command: run NAME";
+    "sql" choice("read", "write") Unset, Advanced 0,
+        "The job is a database client for the console command sql: it gets the query on stdin and its output goes to that session, not to the log. read or write says what its database user may do: the database enforces it", needs "console";
     "mode" choice("compatible", "exclusive") Unset, Advanced 0,
         "exclusive: the old version is stopped during the job and the volume returns to its snapshot on failure. Without the key: compatible", needs "before";
     "timeout_s" int(1, 86400) Int(600), Advanced 0, "Time for the job, s; after it the job is killed and counts as failed";

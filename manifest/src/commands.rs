@@ -50,6 +50,8 @@ pub enum Group {
     Config,
     /// Конфиги программ: файлы выпуска, открытые для правки.
     AppConfig,
+    /// Запросы к базе заданиями с `sql = "read"`.
+    Sql,
 }
 
 impl Group {
@@ -72,12 +74,13 @@ impl Group {
             Group::Propose => "propose",
             Group::Config => "config",
             Group::AppConfig => "app-config",
+            Group::Sql => "sql",
         }
     }
 }
 
 impl Group {
-    pub const ALL: [Group; 17] = [
+    pub const ALL: [Group; 18] = [
         Group::Base,
         Group::Status,
         Group::Log,
@@ -95,6 +98,7 @@ impl Group {
         Group::Propose,
         Group::Config,
         Group::AppConfig,
+        Group::Sql,
     ];
 
     /// Группа `can=ИМЯ`. `base` есть у каждого ключа, а `keys` — только у
@@ -112,6 +116,7 @@ impl Group {
             Group::Log => "reads requests of visitors and output of programs",
             Group::Capture => "reads network traffic",
             Group::Backup => "reads all data",
+            Group::Sql => "reads databases",
             Group::Data => "reads, replaces and deletes all data",
             Group::Secrets => "can take control of programs and certificates",
             Group::Env => "can take control of programs",
@@ -392,6 +397,8 @@ commands! {
 
     VolumeLs "volume ls" "[PATH] [SNAPSHOT]" Data Read Nothing Human Text;
     VolumeGet "volume get" "PATH [SNAPSHOT]" Data Read Nothing Human Text;
+    Sql "sql" "JOB < QUERY" Sql Read Nothing Human Text;
+    SqlWrite "sql write" "JOB < QUERY" Data Final Nothing Human Outcome;
     VolumeSnapshot "volume snapshot" "[NAME]" Data Undo Nothing Approve Outcome;
     VolumeDrop "volume drop" "SNAPSHOT" Data Final Nothing Approve Outcome;
     VolumeRestore "volume restore" "SNAPSHOT [--area NAME]" Data Final Machine Approve Outcome;

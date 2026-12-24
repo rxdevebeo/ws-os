@@ -51,6 +51,7 @@ mod safefs;
 mod requests;
 mod schema;
 mod screen;
+mod sql;
 mod sqlite;
 mod tested;
 mod top;
@@ -303,6 +304,13 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       SQLite database, their rows (20) or one row whole. Only looks: reads a
       snapshot made for the command, or the one named. Needs the group data;
       every read is in the audit journal
+  wsos sql HOST [JOB [QUERY]] [--write]
+      one query to a database on the server, through a job of the manifest with
+      sql = \"read\" (--write: sql = \"write\"); without QUERY it comes from stdin,
+      without JOB: the jobs there are. Rows come tab-separated. The password of the
+      database stays on the server, and the database itself refuses to write for
+      a user that may only read. Needs the group sql (--write: data); the audit
+      journal gets the SHA-256 of the query, not its text
   wsos backup HOST FILE.tar [--data-only] [--snapshot NAME]
       volume export; without --data-only it includes the kernel's own files
       (secrets, login keys, certificates: keep it like keys)
@@ -628,6 +636,16 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 return Err(usage("--rows and --row need --table NAME"));
             }
             Ok(data::data(host, words, &options)?)
+        }
+        "sql" => {
+            let a = Args::parse_with(rest, &[], &["write"])?;
+            let (host, job, query) = match a.positional.as_slice() {
+                [host] => (host, None, None),
+                [host, job] => (host, Some(*job), None),
+                [host, job, query] => (host, Some(*job), Some(*query)),
+                _ => return Err(usage("sql HOST [JOB [QUERY]] [--write]: put the query in quotes")),
+            };
+            Ok(sql::sql(host, job, query, a.on("write"))?)
         }
         "backups" => backups_cmd(rest),
         "watchdog" => watchdog_cmd(rest),

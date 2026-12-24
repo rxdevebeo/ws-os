@@ -371,7 +371,7 @@ fn parse_can(list: &str) -> Result<Groups, &'static str> {
     let mut can = Groups::NONE;
     for name in list.split(',') {
         can = can.with(Group::grantable(name).ok_or(
-            "key: can=GROUP,... — status, log, release, reboot, restart, diag, rules, secrets, env, capture, backup, data, propose, config, app-config (keys are for an admin key only)",
+            "key: can=GROUP,... — status, log, release, reboot, restart, diag, rules, secrets, env, capture, backup, data, propose, config, app-config, sql (keys are for an admin key only)",
         )?);
     }
     Ok(can)

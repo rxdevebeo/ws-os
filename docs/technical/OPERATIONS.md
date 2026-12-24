@@ -360,6 +360,7 @@ there is nothing else to change.
 | Return to the snapshot | `ssh HOST volume restore before-fix` |
 | Look at the files | `ssh HOST volume ls .apps/app` (the `/data` directory of the program `app`) |
 | Look into a file or an SQLite table | `tools/wsos data HOST app /data/app.db --table users --row 7`; without `--table` it lists the tables, without a file the directory. It reads a snapshot, not the live database, and changes nothing |
+| One query to MariaDB | `tools/wsos sql HOST db-read "SELECT id, total FROM orders LIMIT 5"` ([below](#query-the-database)) |
 | Fetch a file | `ssh HOST volume get .apps/app/app.db > app.db` |
 | How much space there is | `ssh HOST volume status` |
 | Take the space after growing the disk | `ssh HOST volume grow` |
@@ -395,6 +396,69 @@ command: `--verify ./check.sh`.
 - The data is erased from the computer at the end. The log of the machine stays
   in `.wsos/drill`: it holds what the programs printed.
 - `/files` is not part of the drill: it is empty on that machine.
+
+### Query the database
+
+There is no database shell and no forwarded port on the machine. A query is run
+by a job of the release: the client of the database, with a database user of its
+own. `tools/wsos init` with MariaDB writes the job `db-read`; in another manifest
+add it yourself:
+
+```toml
+[job.db-read]
+command = ["/bin/mariadb", "--defaults-file=/run/secrets/db_read", "--batch", "--sandbox", "--skip-local-infile", "--skip-ssl", "--default-character-set=utf8mb4"]
+profile = "mariadb"
+noexec = true
+outbound = ["127.0.0.1:3306"]
+secrets = ["db_read"]
+console = true
+sql = "read"
+timeout_s = 30
+```
+
+The secret `db_read` is a file of client options, set with
+`ssh HOST secret set db-read db_read < FILE`:
+
+```ini
+[client]
+host=127.0.0.1
+port=3306
+user=app_read
+password=...
+database=app
+```
+
+| What | Command |
+| --- | --- |
+| A query | `tools/wsos sql HOST db-read "SELECT COUNT(*) FROM orders"` |
+| A query from a file | `tools/wsos sql HOST db-read < query.sql` |
+| Without `wsos` | `ssh HOST sql db-read < query.sql` |
+| Which jobs there are | `tools/wsos sql HOST` |
+| Change data, by a job with `sql = "write"` | `tools/wsos sql HOST db-write --write < fix.sql` |
+
+- **The database keeps the promise.** `sql = "read"` only names what the user of
+  the job may do; nobody parses the query. Create that user with nothing but
+  `GRANT SELECT`: `CREATE USER 'app_read'@'127.0.0.1' IDENTIFIED BY '...' WITH
+  MAX_USER_CONNECTIONS 2; GRANT SELECT, SHOW VIEW ON app.* TO 'app_read'@'127.0.0.1';`
+- **A reader can still hold rows** with `SELECT ... FOR UPDATE` until its session
+  ends. The kernel ends it after `timeout_s`, or when you close the connection.
+  The database may go on with a heavy query for a while after that.
+- **Rights.** `sql` needs the group `sql`, `sql write` the group `data`. Of the
+  roles only an administrator has them: give a person or an agent
+  `can=sql`. `run` does not start such a job.
+- **Limits.** A query up to 64 KiB, an answer up to 8 MiB (64 KiB with `--json`,
+  which only `sql write` has), one query of a job at a time.
+- **Where the rows go.** To your session, not to the log. The audit journal gets
+  the key, the job, the SHA-256 and length of the query and the size of the
+  answer, not the text.
+- `ssh HOST sql` prints rows as they are; `tools/wsos sql` escapes control
+  characters that visitors may have put into the data.
+
+A project created by an older `wsos init` has no user `app_read`: add the two
+statements above to the secret `db_init`, and build the base again, because the
+older one has no `/bin/mariadb`.
+
+For SQLite use [`tools/wsos data`](#data).
 
 ## Something broke
 

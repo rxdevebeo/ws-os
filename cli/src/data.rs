@@ -142,7 +142,7 @@ pub fn data(host: &str, words: &[&str], o: &Options) -> Result<(), String> {
 }
 
 /// Текст программы — на экран: без управляющих знаков, которые понял бы терминал.
-fn seen(text: &str, lines: bool) -> String {
+pub fn seen(text: &str, lines: bool) -> String {
     let mut out = String::new();
     for c in text.chars() {
         let turns = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
