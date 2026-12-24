@@ -2584,7 +2584,7 @@ fn sse_stream_paths_and_broken_bodies() {
     // Поток до закрытия: каждая порция выталкивается клиенту, а вытесненное
     // место закрывает соединение на следующей порции.
     let mut until_close = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
-    until_close.extend(core::iter::repeat_n(b'b', 5000));
+    until_close.extend(core::iter::repeat_n(b'z', 5000));
     let (model, status) = driven(request, peer_conn(false), |m| {
         m.test_response = RefCell::new(Some(until_close.clone()));
         m.test_response_close = true;
@@ -2592,7 +2592,7 @@ fn sse_stream_paths_and_broken_bodies() {
     assert_eq!(status, None);
     let out = client_bytes(&model);
     assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert_eq!(out.iter().filter(|&&b| b == b'b').count(), 5000);
+    assert_eq!(out.iter().filter(|&&b| b == b'z').count(), 5000);
 
     let (model, status) = driven(request, peer_conn(false), |m| {
         m.test_response = RefCell::new(Some(until_close));
@@ -2602,7 +2602,7 @@ fn sse_stream_paths_and_broken_bodies() {
     assert_eq!(status, None);
     let out = client_bytes(&model);
     assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert!(out.iter().filter(|&&b| b == b'b').count() < 5000);
+    assert!(out.iter().filter(|&&b| b == b'z').count() < 5000);
 }
 
 /// Исходник вместо страницы: 500 без единого его байта, программа здорова.
@@ -2639,6 +2639,12 @@ fn source_code_is_not_a_page() {
         ("Content-Type: text/html\r\n", ""),
     ] {
         let (model, status) = answer(fields, body);
+        // Без длины — с разметкой входной точки.
+        let body = match body {
+            "" => "0\r\n\r\n",
+            "<" => "1\r\n<\r\n0\r\n\r\n",
+            body => body,
+        };
         assert_eq!(status, None, "{fields}");
         let out = client_bytes(&model);
         assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -2765,7 +2771,23 @@ fn program_bodies_progress_until_close_and_timeouts() {
         m.test_response_close = true;
     });
     assert_eq!(status, None);
-    assert!(client_bytes(&model).ends_with(b"hello"));
+    assert!(client_bytes(&model).ends_with(b"\r\n\r\n5\r\nhello\r\n0\r\n\r\n"));
+
+    // Соединение клиента остаётся открытым: длину ответа он знает.
+    let (model, _) = driven(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", peer_conn(false), |m| {
+        m.test_response = RefCell::new(Some(until_close.to_vec()));
+        m.test_response_close = true;
+    });
+    let out = client_bytes(&model);
+    assert!(out.windows(28).any(|w| w == b"\r\nTransfer-Encoding: chunked"));
+    assert!(out.windows(22).any(|w| w == b"Connection: keep-alive"));
+
+    // Клиент HTTP/1.0 разметки не понимает: тело до закрытия.
+    let (model, _) = driven(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n", peer_conn(false), |m| {
+        m.test_response = RefCell::new(Some(until_close.to_vec()));
+        m.test_response_close = true;
+    });
+    assert!(client_bytes(&model).ends_with(b"\r\n\r\nhello"));
 
     let http10 = b"GET / HTTP/1.0\r\nHost: x\r\n\r\n";
     let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
@@ -3582,6 +3604,10 @@ fn verify(w: &World, status: Option<u16>) {
             !(http10 && resp.body == Body::Chunked),
             "chunked response to the HTTP/1.0 request {k}"
         );
+        assert!(
+            http10 || app.is_none() || resp.body != Body::UntilClose,
+            "response to the HTTP/1.1 request {k} has no end marker"
+        );
         let rest = &out[pos..];
         let (body, complete) = match resp.body {
             Body::None => (&rest[..0], true),
@@ -3632,7 +3658,19 @@ fn verify(w: &World, status: Option<u16>) {
                         .flatten()
                         .map(|_| data)
                 };
-                let same = sent.body == body || (http10 && unchunked().is_some_and(|d| d == body));
+                // Тело до закрытия клиенту HTTP/1.1 размечает входная точка.
+                let rechunked = || {
+                    let mut data = Vec::new();
+                    Chunked::new()
+                        .feed_with(body, |d| data.extend_from_slice(d))
+                        .is_ok_and(|end| end == Some(body.len()))
+                        && data == sent.body
+                };
+                let same = if sent.until_close && resp.body == Body::Chunked {
+                    rechunked()
+                } else {
+                    sent.body == body || (http10 && unchunked().is_some_and(|d| d == body))
+                };
                 assert!(
                     same,
                     "body of the response to {:?} changed: {} bytes, the program sent {}",
@@ -3708,7 +3746,7 @@ fn verify(w: &World, status: Option<u16>) {
                 .iter()
                 .rev()
                 .find(|a| a.target == r.target)
-                .is_some_and(|a| a.until_close || a.chunked && r.http10);
+                .is_some_and(|a| r.http10 && (a.until_close || a.chunked));
             assert!(
                 !r.keep_alive || r.websocket || until_close,
                 "connection closed after request {k} without a reason"

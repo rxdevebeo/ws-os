@@ -798,6 +798,23 @@ impl Site {
     }
 }
 
+/// Место под длину порции chunked перед ней: восемь цифр и конец строки.
+const CHUNK_HEAD: usize = 10;
+
+/// Размечает порцию из `n` байт, лежащую в `buf` после [`CHUNK_HEAD`].
+fn frame_chunk(buf: &mut [u8], n: usize) -> &[u8] {
+    let end = CHUNK_HEAD + n;
+    buf[end..end + 2].copy_from_slice(b"\r\n");
+    buf[CHUNK_HEAD - 2..CHUNK_HEAD].copy_from_slice(b"\r\n");
+    let (mut at, mut left) = (CHUNK_HEAD - 2, n);
+    while left > 0 && at > 0 {
+        at -= 1;
+        buf[at] = b"0123456789abcdef"[left % 16];
+        left /= 16;
+    }
+    &buf[at..end + 2]
+}
+
 async fn write_all<W: Write>(w: &mut W, mut data: &[u8]) -> Result<(), Stop> {
     while !data.is_empty() {
         let n = w.write(data).await.map_err(|_| Stop::Close)?;
@@ -2110,9 +2127,12 @@ async fn exchange<E: Env, R: Read, W: Write>(
     // Клиент HTTP/1.0 не понимает chunked: тело — без разметки, до
     // закрытия соединения.
     let unchunk = request.minor == 0 && response.body == Body::Chunked;
+    // Программа закончит тело закрытием (`php -S`). Клиенту HTTP/1.1 — с
+    // разметкой: его соединение остаётся, а обрыв виден.
+    let rechunk = request.minor != 0 && response.body == Body::UntilClose;
     let keep = request.keep_alive
         && whole_request
-        && response.body != Body::UntilClose
+        && (response.body != Body::UntilClose || rechunk)
         && !unchunk
         && !yielding;
     *flow.keep_upstream = added.keep_alive
@@ -2128,6 +2148,9 @@ async fn exchange<E: Env, R: Read, W: Write>(
         response.write_client_unchunked(&ubuf[..end], &mut out);
     } else {
         response.write_client(&ubuf[..end], keep, &mut out);
+    }
+    if rechunk {
+        inject(&mut out, 0, b"Transfer-Encoding: chunked\r\n");
     }
     site.tag(&mut out);
     tag_response(trace, &mut out);
@@ -2239,21 +2262,35 @@ async fn exchange<E: Env, R: Read, W: Write>(
             }
         }
         Body::UntilClose => {
-            write_all(wr, &ubuf).await?;
-            let mut chunk = ubuf;
-            chunk.resize(BODY_CHUNK, 0);
+            // Порция лежит между местом под её длину и под конец строки:
+            // уходит одной записью.
+            let mut n = ubuf.len();
+            let mut chunk = alloc::vec![0; CHUNK_HEAD + n.max(BODY_CHUNK) + 2];
+            chunk[CHUNK_HEAD..CHUNK_HEAD + n].copy_from_slice(&ubuf);
+            drop(ubuf);
             loop {
-                let n = read_body(env, up, &mut chunk, progress(), long).await?;
+                if n > 0 {
+                    let part = if rechunk {
+                        frame_chunk(&mut chunk, n)
+                    } else {
+                        &chunk[CHUNK_HEAD..CHUNK_HEAD + n]
+                    };
+                    write_all(wr, part).await?;
+                    if long.is_some() {
+                        wr.flush().await.map_err(|_| Stop::Close)?;
+                    }
+                }
+                let room = &mut chunk[CHUNK_HEAD..CHUNK_HEAD + BODY_CHUNK];
+                n = read_body(env, up, room, progress(), long).await?;
                 if n == 0 {
                     break;
                 }
                 if !alive() {
                     return Err(Stop::Close);
                 }
-                write_all(wr, &chunk[..n]).await?;
-                if long.is_some() {
-                    wr.flush().await.map_err(|_| Stop::Close)?;
-                }
+            }
+            if rechunk {
+                write_all(wr, b"0\r\n\r\n").await?;
             }
         }
     }
