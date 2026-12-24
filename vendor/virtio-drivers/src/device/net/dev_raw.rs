@@ -192,6 +192,13 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         self.recv_queue.set_dev_notify(true);
     }
 
+    /// WSOS: interrupts about received frames and, separately, about transmitted ones. The queue
+    /// may already hold used buffers: check it after a `SeqCst` fence before sleeping.
+    pub fn set_interrupts(&mut self, receive: bool, transmit: bool) {
+        self.recv_queue.set_dev_notify(receive);
+        self.send_queue.set_dev_notify(transmit);
+    }
+
     /// Get MAC address.
     pub fn mac_address(&self) -> EthernetAddress {
         self.mac

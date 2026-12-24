@@ -607,16 +607,52 @@ static LAST_RX_US: AtomicU64 = AtomicU64::new(0);
 const BUSY_POLL_WINDOW_US: u64 = 5_000;
 
 /// Сеть активна (кадр был недавно): исполнителю не засыпать в `hlt`, а
-/// опрашивать очередь приёма. Прерывания virtio-net выключены, и из `hlt`
-/// CPU 0 будит только тик таймера (1 мс): каждый кадр после простоя ждал
-/// до миллисекунды — медиана ответа 1,5 мс при половине простоя (этап 11а).
+/// сначала опрашивать очередь приёма. Карта с прерыванием ([`wakes`]) разбудит
+/// и из `hlt`, опрос перед ним короткий; с остальными CPU 0 будит только тик
+/// таймера (1 мс), и без опроса каждый кадр после простоя ждал до миллисекунды —
+/// медиана ответа 1,5 мс при половине простоя (этап 11а).
 pub fn busy(now: u64) -> bool {
     now.saturating_sub(LAST_RX_US.load(Ordering::Relaxed)) < BUSY_POLL_WINDOW_US
+}
+
+/// Кадр был только что: следующий, скорее всего, рядом, и короткий опрос до
+/// `hlt` дешевле сна с прерыванием. После тика таймера опрашивать незачем.
+pub fn just_received(now: u64) -> bool {
+    const RECENT_US: u64 = 200;
+    now.saturating_sub(LAST_RX_US.load(Ordering::Relaxed)) < RECENT_US
 }
 
 /// Пришёл кадр (устройство или петля) — без обработки.
 pub fn has_input() -> bool {
     NET.with(|net| net.as_ref().is_some_and(|n| n.any_device(NetDevice::has_input)))
+}
+
+/// Кадр любой карты разбудит CPU 0 из `hlt` ([`arm_wakeup`]).
+pub fn wakes() -> bool {
+    NET.with(|net| net.as_ref().is_some_and(|n| !n.any_device(|d| !d.wakes())))
+}
+
+/// CPU 0 засыпает: карты сообщат о кадре прерыванием. После этого — проверить
+/// [`has_input`] и [`tx_unblocked`]: пришедшее раньше прерывания не даст.
+/// Прерывания запрещены.
+pub fn arm_wakeup() {
+    // Место в кольце отправки ждут, только если его не хватило.
+    let tx = TX_WAKE && RING_BLOCKED.load(Ordering::Relaxed);
+    each_device(|d| d.arm_wakeup(tx));
+}
+
+/// CPU 0 проснулся: дальше карты опрашиваются.
+pub fn disarm_wakeup() {
+    each_device(NetDevice::disarm_wakeup);
+}
+
+fn each_device(f: impl Fn(&NetDevice)) {
+    NET.with(|net| {
+        if let Some(net) = net {
+            f(&net.device);
+            net.links.iter().for_each(|l| f(&l.device));
+        }
+    });
 }
 
 /// В петле остались кадры: сеть нужно опросить, не засыпая.

@@ -21,7 +21,7 @@
 
 use super::{
     AP_SLICE_MAX_US, CPUS, Cpu, HALT_TIMEOUT_MS, Job as Thread, MAX_APS, Ran, SPIN_US,
-    flush_bsp_ipi, notify_remote, parse_u64, sampler_cpu,
+    call_idle_bsp, flush_bsp_ipi, notify_remote, parse_u64, sampler_cpu,
 };
 use crate::sync::IrqMutex;
 use crate::user::fast::{self, Outcome, Wait, Waiting};
@@ -32,7 +32,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use wsos_runq::{Load, RunQueue, State, Withdrawn, Yielded};
+use wsos_runq::{Load, RunQueue, Spin, State, Withdrawn, Yielded};
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::registers::model_specific::FsBase;
 
@@ -59,8 +59,9 @@ static BUSY: AtomicU64 = AtomicU64::new(0);
 
 fn load() -> Load {
     Load {
-        queued: QUEUED.load(Ordering::Acquire),
-        busy: BUSY.load(Ordering::Acquire),
+        // SeqCst — в паре с отметкой сна CPU 0 (`bsp_may_halt`).
+        queued: QUEUED.load(Ordering::SeqCst),
+        busy: BUSY.load(Ordering::SeqCst),
     }
 }
 /// Места, вернувшиеся на CPU 0 и ещё не разбуженные ([`poll`]).
@@ -133,11 +134,15 @@ fn with<T>(f: impl FnOnce(&mut RunQueue<MAX_APS, JOBS>) -> T) -> T {
     let mut q = QUEUE.lock();
     let r = f(&mut q);
     let load = q.load();
+    let was_overloaded = overloaded();
     // Строку кэша, которую читают все ядра, без нужды не трогаем.
     for (mask, now) in [(&QUEUED, load.queued), (&BUSY, load.busy)] {
         if mask.load(Ordering::Relaxed) != now {
             mask.store(now, Ordering::SeqCst);
         }
+    }
+    if !was_overloaded && super::on_ap() && overloaded() {
+        call_idle_bsp();
     }
     r
 }
@@ -211,9 +216,12 @@ enum End {
 
 pub(super) fn ap_loop(cpu: &'static Cpu, index: usize) -> ! {
     let mut ticking = false;
+    let mut spin = Spin::new(SPIN_US);
     with(|q| q.set_usable(index, true));
     loop {
-        let slot = next(cpu, index, &mut ticking);
+        let free = time::uptime_us();
+        let slot = next(cpu, index, &mut ticking, spin.us());
+        spin.arrived(time::uptime_us() - free);
         run(cpu, slot, &mut ticking);
         super::check_canary(cpu);
     }
@@ -223,10 +231,12 @@ fn sampling(cpu: &Cpu) -> bool {
     crate::profile::active() && core::ptr::eq(cpu, sampler_cpu())
 }
 
-/// Ждёт поток: сначала активно ([`SPIN_US`]), потом в `hlt`.
-fn next(cpu: &'static Cpu, index: usize, ticking: &mut bool) -> usize {
+/// Ждёт поток: сначала активно, `spin_us` ([`Spin`]), потом в `hlt`.
+fn next(cpu: &'static Cpu, index: usize, ticking: &mut bool, spin_us: u64) -> usize {
     let mut since = time::uptime_us();
-    // Ядро проснулось по таймеру-страховке.
+    // Ядро проснулось по таймеру-страховке: работы нет, и ждать её активно
+    // снова незачем — иначе простой стоил бы `spin_us` каждые
+    // [`HALT_TIMEOUT_MS`].
     let mut by_timer = false;
     loop {
         if sampling(cpu) {
@@ -251,7 +261,7 @@ fn next(cpu: &'static Cpu, index: usize, ticking: &mut bool) -> usize {
             }
             return slot;
         }
-        if time::uptime_us() - since < SPIN_US {
+        if !by_timer && time::uptime_us() - since < spin_us {
             core::hint::spin_loop();
             continue;
         }
@@ -295,6 +305,8 @@ fn run(cpu: &'static Cpu, slot: usize, ticking: &mut bool) {
     metrics::AP_QUEUE_US.add(waited);
     cpu.phase.store(1, Ordering::Relaxed);
     cpu.entries.store(0, Ordering::Relaxed);
+    // Взяв поток, ядро могло занять последнее свободное место ([`with`]).
+    flush_bsp_ipi(cpu);
     loop {
         // SAFETY: место наше до `park`, `requeue` или `finish`; ссылка
         // живёт только в этом вызове.

@@ -95,15 +95,18 @@ pub const AP_SLICE_MAX_US: u64 = match option_env!("WSOS_AP_SLICE_MAX_US") {
 static AP_WANTED_AT: AtomicU64 = AtomicU64::new(0);
 /// Сон простаивающего ядра в `hlt` — не дольше (страховка от пропавшего IPI), мс.
 const HALT_TIMEOUT_MS: u64 = 10;
-/// Сколько ядро ждёт следующего задания активно, прежде чем уснуть в `hlt`, мкс.
+/// Сколько ядро ждёт следующего задания активно, прежде чем уснуть в `hlt`, мкс,
+/// — не больше; при редких потоках меньше (`wsos_runq::Spin`).
 /// Спящее ядро будит IPI — в виртуальной машине это выход в гипервизор на
-/// CPU 0 и задержка до входа потока. На Hetzner 1000 вместо 50 дали процессу
-/// HTTP +73% на одном соединении и +12–19% на новых, HTTPS +6–15%; дороже
-/// только простой: ядро крутится миллисекунду после последнего потока.
+/// CPU 0 и задержка до входа потока, поэтому совсем без ожидания нельзя: на
+/// Hetzner 1000 вместо 50 дали +73% запросов на одном соединении. Но 1000
+/// стоили и простоя: при 1000 запросов в секунду ядро крутилось почти всё
+/// время. На своём железе с KVM 100, 200 и 1000 дали одну пропускную
+/// способность, а занято ядро было на 34, 41 и 96%.
 /// `WSOS_AP_SPIN_US=N` при сборке — `N` (замеры).
 const SPIN_US: u64 = match option_env!("WSOS_AP_SPIN_US") {
     Some(s) => parse_u64(s),
-    None => 1000,
+    None => 100,
 };
 /// Ожидание ядра, выводимого из программы: дольше `EVICT_WARN_US` — его
 /// состояние в лог и NMI ему (обработчик пишет rip), дольше `EVICT_LIMIT_US`
@@ -441,6 +444,14 @@ fn flush_bsp_ipi(cpu: &Cpu) {
 /// Другое ядро разбудило CPU 0 после начала круга.
 pub fn remote_wake() -> bool {
     REMOTE_WAKE.load(Ordering::Acquire)
+}
+
+/// Потоки ждут занятых ядер, а CPU 0 спит: пусть заберёт один ([`reclaim`]).
+/// Зовёт ядро, после которого так стало; прерывание — как у [`notify_bsp`].
+fn call_idle_bsp() {
+    if BSP_MODE.load(Ordering::SeqCst) == BSP_HALTED {
+        notify_bsp();
+    }
 }
 
 /// Исполнитель CPU 0 начинает круг: пробуждения с других ядер до этого
@@ -1640,7 +1651,7 @@ fn has_done() -> bool {
 /// Прерывания запрещены.
 pub fn bsp_may_halt() -> bool {
     BSP_MODE.store(BSP_HALTED, Ordering::SeqCst);
-    if has_done() || REMOTE_WAKE.swap(false, Ordering::SeqCst) {
+    if has_done() || overloaded() || REMOTE_WAKE.swap(false, Ordering::SeqCst) {
         BSP_MODE.store(BSP_KERNEL, Ordering::SeqCst);
         return false;
     }
