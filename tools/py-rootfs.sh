@@ -134,6 +134,11 @@ find "$rootfs/usr" \( -name '*.so' -o -name '*.so.*' -o -name "python$ver" \) -t
         case $lib in "$rootfs"/* | */dist-packages/* | */site-packages/*) continue ;; esac
         [[ -e $rootfs/lib/x86_64-linux-gnu/$(basename "$lib") ]] || cp -L "$lib" "$rootfs/lib/x86_64-linux-gnu/"
     done
+# Колёса приложения (pydantic-core, grpcio, lxml) несут не всё: эти библиотеки
+# по правилам manylinux даёт система, даже пустые заглушки glibc.
+for lib in libgcc_s.so.1 libstdc++.so.6 libm.so.6 libdl.so.2 librt.so.1 libpthread.so.0 libutil.so.1 libresolv.so.2 libz.so.1; do
+    [[ -e $rootfs/lib/x86_64-linux-gnu/$lib ]] || cp -L "/lib/x86_64-linux-gnu/$lib" "$rootfs/lib/x86_64-linux-gnu/"
+done
 cp -L /lib64/ld-linux-x86-64.so.2 "$rootfs/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
 ln -sf /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$rootfs/lib64/ld-linux-x86-64.so.2"
 if [[ -n ${TLS_BIN:-} ]]; then
