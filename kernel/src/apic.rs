@@ -234,6 +234,18 @@ pub fn timer_start() {
     );
 }
 
+/// Следующий тик CPU 0 — через `us` мкс, а не через период. Счётчик
+/// перезаряжается тем же числом, поэтому потом нужен [`tick_again`].
+pub fn tick_after(us: u64) {
+    let count = TIMER_COUNT.load(Ordering::Relaxed).saturating_mul(us) / (1_000_000 / TICK_HZ);
+    write(reg::TIMER_INITIAL, count.clamp(1, u64::from(u32::MAX)) as u32);
+}
+
+/// Снова тик `TICK_HZ` после [`tick_after`].
+pub fn tick_again() {
+    write(reg::TIMER_INITIAL, TIMER_COUNT.load(Ordering::Relaxed) as u32);
+}
+
 /// Однократное прерывание таймера через `ms` миллисекунд: страховка сна в
 /// `hlt` на других ядрах (пропавшее пробуждение стоит задержки, а не потока).
 pub fn timer_once(ms: u64) {
@@ -243,6 +255,11 @@ pub fn timer_once(ms: u64) {
         .saturating_mul(ms)
         .min(u64::from(u32::MAX));
     write(reg::TIMER_INITIAL, count as u32);
+}
+
+/// Прерывание `vector` (0x20–0x3f) пришло и ждёт, пока их разрешат.
+pub fn pending(vector: u8) -> bool {
+    read(reg::IRR1) & 1 << (vector - 0x20) != 0
 }
 
 /// Для диагностики зависшего ядра: биты ISR и IRR векторов 0x20–0x3f и TPR.

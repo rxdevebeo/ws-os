@@ -632,6 +632,16 @@ pub fn wakes() -> bool {
     NET.with(|net| net.as_ref().is_some_and(|n| !n.any_device(|d| !d.wakes())))
 }
 
+/// Когда сети нужен опрос без событий, но не позже `until`: сроки TCP. Реже
+/// идут остальные (DHCP, SLAAC) — секунды, им хватит и `until`.
+pub fn next_before(until: u64) -> u64 {
+    if TOUCHED.load(Ordering::Relaxed) || mailbox::waiting() {
+        return 0;
+    }
+    let due = NET.with(|net| net.as_ref().and_then(|n| n.sockets.next_egress()));
+    due.map_or(until, |at| (at.total_micros().max(0) as u64).min(until))
+}
+
 /// CPU 0 засыпает: карты сообщат о кадре прерыванием. После этого — проверить
 /// [`has_input`] и [`tx_unblocked`]: пришедшее раньше прерывания не даст.
 /// Прерывания запрещены.

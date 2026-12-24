@@ -1,8 +1,8 @@
 //! Таймеры для задач ядра и picoserve на основе монотонного времени TSC.
 //!
 //! Ожидающий `sleep_ms` регистрирует свой waker со сроком; исполнитель на
-//! каждой итерации будит истёкшие (`fire_expired`). Точность — тик таймера
-//! APIC (1 мс), который будит CPU из `hlt`.
+//! каждой итерации будит истёкшие (`fire_expired`). Точность — 1–2 мс: к
+//! ближайшему сроку CPU будит таймер APIC.
 
 use crate::net::tcp::KernelRuntime;
 use crate::sync::IrqMutex;
@@ -10,6 +10,7 @@ use crate::time;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use picoserve::time::Duration;
 use wsos_runq::wheel::{Id, Wheel};
@@ -30,6 +31,24 @@ pub fn fire_expired() {
     for waker in expired {
         waker.wake();
     }
+}
+
+/// До какого момента спит CPU 0, мкс; 0 — не спит дольше тика. Меняется под
+/// блокировкой [`TIMERS`].
+static ASLEEP_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// CPU 0 засыпает: когда будить ждущих, но не позже `until`. Таймер, который
+/// поставят раньше этого срока с другого ядра, разбудит его сам.
+pub fn sleep_before(until: u64) -> u64 {
+    let timers = TIMERS.lock();
+    let until = timers.next_before(until);
+    ASLEEP_UNTIL.store(until, Ordering::Relaxed);
+    until
+}
+
+/// CPU 0 проснулся или засыпает только до тика.
+pub fn awake() {
+    ASLEEP_UNTIL.store(0, Ordering::Relaxed);
 }
 
 /// Ожидание до срока. Пока ждёт, зарегистрировано в `TIMERS`; при удалении
@@ -59,7 +78,11 @@ impl Future for Sleep {
             return Poll::Pending;
         }
         let id = timers.insert(self.deadline_us, cx.waker().clone());
+        let early = self.deadline_us < ASLEEP_UNTIL.load(Ordering::Relaxed);
         drop(timers);
+        if early {
+            crate::smp::notify_bsp();
+        }
         self.id = Some(id);
         Poll::Pending
     }

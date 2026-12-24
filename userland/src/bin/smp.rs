@@ -9,6 +9,8 @@
 //!   одиночку — в вывод (проверяет скрипт), регистры XMM после всех переходов
 //!   между ядрами — свои;
 //! - futex между ядрами: два потока по очереди передают ход;
+//! - срок ожидания, поставленный на другом ядре, будит вовремя, хотя CPU 0
+//!   уже спит (опоздание — в вывод, проверяет скрипт);
 //! - membarrier, пока другой поток крутится на другом ядре.
 #![no_std]
 #![no_main]
@@ -30,6 +32,7 @@ const GENS: u64 = 300;
 /// Работа одного потока (итераций).
 const WORK: u64 = 40_000_000;
 const PINGS: u32 = 2_000;
+const WAITS: usize = 200;
 
 static mut STACKS: [[u8; STACK]; 4] = [[0; STACK]; 4];
 static mut TLS: [[u64; 4]; 4] = [[0; 4]; 4];
@@ -320,6 +323,28 @@ extern "C" fn _start() -> ! {
     }
     join(0);
     print_num(b"pings ", u64::from(PINGS));
+
+    // Ожидания по 1 мс, которые никто не будит: на сколько они дольше.
+    let ts = [0i64, 1_000_000];
+    let mut late = [0u64; WAITS];
+    for slot in &mut late {
+        let start = tsc();
+        // SAFETY: атомарное слово и struct timespec на стеке.
+        unsafe {
+            syscall6(
+                SYS_FUTEX,
+                TURN.as_ptr() as usize,
+                FUTEX_WAIT | FUTEX_PRIVATE,
+                TURN.load(Ordering::Relaxed) as usize,
+                ts.as_ptr() as usize,
+                0,
+                0,
+            )
+        };
+        *slot = ((tsc() - start) / per_us).saturating_sub(1_000);
+    }
+    late.sort_unstable();
+    print_num(b"late us ", late[WAITS / 2]);
 
     // membarrier, пока другой поток в программе (на другом ядре, если есть).
     spawn(0, spinner, 0);

@@ -60,6 +60,9 @@ fn same_as_a_tree() {
             // Проснувшийся к `next` опоздает не больше чем на два деления.
             let first = tree.values().map(|(d, _)| *d).min();
             let next = wheel.next();
+            for ahead in [0, 1_500, 10_000, 5_000_000] {
+                assert_eq!(wheel.next_before(now + ahead), next.unwrap_or(u64::MAX).min(now + ahead));
+            }
             assert_eq!(next.is_some(), first.is_some());
             if let (Some(next), Some(first)) = (next, first) {
                 assert!(next <= first.max(now) + 2048, "seed {seed}, step {n}");

@@ -523,6 +523,16 @@ impl<'a> SocketSet<'a> {
         order
     }
 
+    /// WSOS: when a TCP socket has something to send, at the latest: a stale
+    /// entry of the queue gives an earlier time. `None`: only after an event.
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub fn next_egress(&self) -> Option<crate::time::Instant> {
+        if !self.egress_due.is_empty() {
+            return Some(crate::time::Instant::from_micros_const(0));
+        }
+        self.egress_timed.peek().map(|&core::cmp::Reverse((t, _))| t)
+    }
+
     /// Iterate every socket in this set.
     pub(crate) fn items(&self) -> impl Iterator<Item = &Item<'a>> + '_ {
         self.sockets.iter().filter_map(|x| x.inner.as_ref())
@@ -554,13 +564,16 @@ mod test {
         let c = set.add(tcp_socket());
         let now = Instant::from_millis(0);
         // New sockets are due once.
+        assert_eq!(set.next_egress(), Some(now));
         assert_eq!(set.egress_order(now), vec![a, b, c]);
         assert!(set.egress_order(now).is_empty());
+        assert_eq!(set.next_egress(), None);
         // Idle (`Ingress`) and with a timer.
         let idle = Instant::from_micros_const(i64::MAX);
         set.schedule_egress(a, Some(idle));
         set.schedule_egress(b, Some(Instant::from_millis(10)));
         set.schedule_egress(c, Some(idle));
+        assert_eq!(set.next_egress(), Some(Instant::from_millis(10)));
         assert!(set.egress_order(Instant::from_millis(5)).is_empty());
         assert_eq!(set.egress_order(Instant::from_millis(10)), vec![b]);
         // Touched by the application: due again, a stale timer is skipped.

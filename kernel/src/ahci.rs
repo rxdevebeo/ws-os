@@ -331,6 +331,11 @@ pub fn poll() {
     });
 }
 
+/// Команда выполняется: ответ заметит только [`poll`].
+pub fn waiting() -> bool {
+    PORTS.with(|ports| ports.iter().flatten().any(|port| port.running))
+}
+
 /// Место в очереди к порту; удаляется из очереди, если задача ушла.
 struct Ticket {
     port_no: usize,

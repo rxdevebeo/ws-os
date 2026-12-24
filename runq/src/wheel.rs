@@ -155,6 +155,18 @@ impl<T> Wheel<T> {
         Some((tick + 1) << SHIFT)
     }
 
+    /// Как [`Self::next`], но не дальше `until`: просматривает только деления
+    /// до него, поэтому годится перед каждым сном процессора.
+    pub fn next_before(&self, until: u64) -> u64 {
+        if self.len == 0 {
+            return until;
+        }
+        let last = (until >> SHIFT).min(self.seen + SLOTS as u64);
+        let busy = |tick: &u64| self.heads[(tick % SLOTS as u64) as usize] != NONE;
+        let tick = (self.seen..=last).find(busy);
+        tick.map_or(until, |t| ((t + 1) << SHIFT).min(until))
+    }
+
     /// Снимает записи со сроком не позже `now` и отдаёт их `out`.
     pub fn expire(&mut self, now: u64, mut out: impl FnMut(T)) {
         // Часы другого ядра могли отстать: назад колесо не идёт.

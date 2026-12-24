@@ -33,6 +33,15 @@ const SPIN_US: u64 = match option_env!("WSOS_NET_SPIN_US") {
     None => 50,
 };
 
+/// Дольше CPU 0 без прерываний не спит, мкс: что бы ни ждало опроса без срока,
+/// оно опоздает не больше чем на столько.
+const NAP_US: u64 = match option_env!("WSOS_NAP_US") {
+    Some(s) => crate::smp::parse_u64(s),
+    None => 10_000,
+};
+/// Сон короче — обычный тик: перестановка таймера стоит двух выходов в гипервизор.
+const NAP_MIN_US: u64 = 2_000;
+
 /// Задачи, которые надо опросить.
 static READY: IrqMutex<VecDeque<TaskId>> = IrqMutex::new("ready queue", VecDeque::new());
 
@@ -429,7 +438,7 @@ impl Executor {
                 let busy = busy || net::tx_unblocked();
                 let event = busy && spin(end + spin_us);
                 if !event && (wakes || !busy) {
-                    halt();
+                    halt(wakes);
                 }
                 halted_us += time::uptime_us() - end;
             }
@@ -479,8 +488,25 @@ fn spin(until: u64) -> bool {
     }
 }
 
-/// Останавливает CPU 0 до прерывания, если работы нет.
-fn halt() {
+/// Сколько CPU 0 может спать без тика 1 мс; `None` — тик нужен: кто-то ждёт
+/// опроса, а не прерывания. Прерывания запрещены.
+fn nap() -> Option<u64> {
+    if crate::serial::pending() || crate::blk::waiting() || ahci::waiting() {
+        return None;
+    }
+    let now = time::uptime_us();
+    let until = timer::sleep_before(net::next_before(now + NAP_US));
+    let us = until.saturating_sub(now);
+    if us < NAP_MIN_US {
+        timer::awake();
+        return None;
+    }
+    Some(us)
+}
+
+/// Останавливает CPU 0 до прерывания, если работы нет. `wakes` — карта разбудит
+/// сама: без этого кадр ждал бы тика, и он остаётся.
+fn halt(wakes: bool) {
     // Проверка и hlt без окна: прерывание между ними останется ожидающим и
     // разбудит hlt сразу (sti действует со следующей инструкции).
     interrupts::disable();
@@ -493,7 +519,15 @@ fn halt() {
         && crate::smp::bsp_may_halt()
     {
         WAITS.fetch_add(1, Ordering::Relaxed);
+        let nap = if wakes { nap() } else { None };
+        if let Some(us) = nap {
+            crate::apic::tick_after(us);
+        }
         interrupts::enable_and_hlt();
+        if nap.is_some() {
+            timer::awake();
+            crate::apic::tick_again();
+        }
         crate::smp::bsp_awake();
     } else {
         interrupts::enable();

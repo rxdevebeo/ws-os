@@ -504,6 +504,11 @@ static PACE: IrqMutex<Pace> = IrqMutex::new("uart pace", Pace::new());
 
 /// Выводит буфер, пока он не опустеет, передатчик принимает байты и не вышел
 /// `budget_us`. Занятого передатчика не ждёт: остаток — в следующий раз.
+/// В буфере есть невыведенное.
+pub fn pending() -> bool {
+    LOG.lock().pending()
+}
+
 pub fn drain(budget_us: u64) {
     drain_with(budget_us, false);
 }

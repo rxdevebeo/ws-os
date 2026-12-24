@@ -496,6 +496,11 @@ pub fn poll() {
     }
 }
 
+/// Задача ждёт диска: ответ заметит только [`poll`].
+pub fn waiting() -> bool {
+    WAITER.lock().is_some()
+}
+
 /// Запросы пачки в очереди; `Drop` дожидается их опросом (буферы живы).
 struct Batch {
     inflight: Vec<u64>,
