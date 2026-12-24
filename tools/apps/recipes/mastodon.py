@@ -51,7 +51,7 @@ class Recipe(RbApp):
                     "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY": key[:32], "ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY": key[:32], "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT": key[:32],
                     "STREAMING_API_BASE_URL": f"ws://{self.site.split('//')[1].split(':')[0]}:{self.port + 2}", "SMTP_DELIVERY_METHOD": "test", "MASTODON_SIDEKIQ_READY_FILENAME": "sidekiq_ready"}
         stream = dict(command=["/app/mastodon/_node", "/app/mastodon/streaming/index.js"], profile="node", memory_mib=256, file_locks=True, port=self.port + 2, health="/api/v1/streaming/health",
-                      env=db | {"NODE_ENV": "production", "BIND": "127.0.0.1", "PORT": str(self.port + 2), "LD_LIBRARY_PATH": "/app/mastodon/_lib", "TMPDIR": "/tmp"})
+                      env=db | {"NODE_ENV": "production", "BIND": "127.0.0.1", "LD_LIBRARY_PATH": "/app/mastodon/_lib", "TMPDIR": "/tmp"})
         return {"ready": self.run("ready.rb", env=env, job=True), "": self.run(self.bin("puma"), "-C", "config/puma.rb", env=env | {"PORT": "{PORT}"}),
                 "sidekiq": self.run(self.bin("sidekiq"), "-c", "5", env=env), "stream": stream}
 
@@ -76,4 +76,9 @@ class Recipe(RbApp):
         s.http("POST", "/api/v2/filters", {"title": mark, "context": ["home"]}, timeout=15)
 
     def has(self, s, mark):
-        return any(x["title"] == mark for x in s.http("GET", "/api/v2/filters").json)
+        # Запросов — не больше 300 за 5 минут: список один на проверку всех записей.
+        at, titles = getattr(s, "filters", (0, set()))
+        if time.time() - at > 10 or mark not in titles:
+            titles = {x["title"] for x in s.http("GET", "/api/v2/filters").json}
+            s.filters = time.time(), titles
+        return mark in titles
