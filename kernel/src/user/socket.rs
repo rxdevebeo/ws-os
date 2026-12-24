@@ -1076,7 +1076,8 @@ impl Socket {
 
     /// Результат исходящего соединения: `None` — ещё устанавливается,
     /// `Some(0)` — установлено, `Some(-ECONNREFUSED)` — отказ или сброс,
-    /// `Some(-ETIMEDOUT)` — собеседник не ответил за срок keep-alive.
+    /// `Some(-ETIMEDOUT)` — собеседник не ответил за срок keep-alive,
+    /// `Some(-ECONNRESET)` — установилось и сразу сброшено.
     /// Сообщается один раз (дальше — `Some(0)`).
     pub fn connect_result(&self) -> Option<i64> {
         if !self.connecting.load(Ordering::Relaxed) {
@@ -1085,7 +1086,7 @@ impl Socket {
         let handle = self.handle()?;
         let r = tcp::with_socket(handle, |s| match s.state() {
             TcpState::SynSent | TcpState::SynReceived => None,
-            TcpState::Closed => Some(timeout_of(s).unwrap_or(-ECONNREFUSED)),
+            TcpState::Closed => Some(failure_of(s).unwrap_or(-ECONNREFUSED)),
             _ => Some(0),
         })?;
         self.connecting.store(false, Ordering::Relaxed);
@@ -1109,7 +1110,7 @@ impl Socket {
             r => return r.unwrap_or(0),
         }
         self.tcp_handle()
-            .and_then(|h| tcp::with_socket(h, timeout_of))
+            .and_then(|h| tcp::with_socket(h, failure_of))
             .unwrap_or(0)
     }
 
@@ -1121,9 +1122,9 @@ impl Socket {
         }
     }
 
-    /// Ящик соединения закрыт: по сроку — `ETIMEDOUT`, иначе `other`.
+    /// Ящик соединения закрыт: по сроку или сбросом — ошибка, иначе `other`.
     fn boxed_end(&self, other: Result<usize, i64>) -> Result<usize, i64> {
-        match self.tcp_handle().and_then(|h| tcp::with_socket(h, timeout_of)) {
+        match self.tcp_handle().and_then(|h| tcp::with_socket(h, failure_of)) {
             Some(e) => Err(e),
             None => other,
         }
@@ -1299,7 +1300,8 @@ impl Socket {
             if peek {
                 return match mail.peek(out) {
                     Some(0) => Err(-EAGAIN),
-                    n => Ok((n.unwrap_or(0), None)),
+                    Some(n) => Ok((n, None)),
+                    None => self.boxed_end(Ok(0)).map(|n| (n, None)),
                 };
             }
             let max = out.len();
@@ -1327,9 +1329,9 @@ impl Socket {
                 last = !peek && !s.may_recv();
                 r.map(|n| (n, None)).map_err(|_| -ENOTCONN)
             } else if !s.may_recv() {
-                // Конец потока: другая сторона закрыла свою или сброс. Срок —
+                // Другая сторона закрыла свою — конец потока. Срок и сброс —
                 // ошибка: иначе оборванный ответ сошёл бы за целый.
-                timeout_of(s).map_or(Ok((0, None)), Err)
+                failure_of(s).map_or(Ok((0, None)), Err)
             } else {
                 Err(-EAGAIN)
             }
@@ -1416,7 +1418,7 @@ impl Socket {
                 last = !s.may_recv();
                 r.ok_or(-EFAULT)
             } else if !s.may_recv() {
-                timeout_of(s).map_or(Ok(0), Err)
+                failure_of(s).map_or(Ok(0), Err)
             } else {
                 Err(-EAGAIN)
             }
@@ -1450,7 +1452,7 @@ impl Socket {
                 if matches!(s.state(), TcpState::SynSent | TcpState::SynReceived) {
                     Err(-EAGAIN)
                 } else if !s.may_send() {
-                    Err(timeout_of(s).unwrap_or(-EPIPE))
+                    Err(failure_of(s).unwrap_or(-EPIPE))
                 } else if n == 0 {
                     Ok(0)
                 } else if s.can_send() {
@@ -1674,7 +1676,7 @@ impl Socket {
             if matches!(s.state(), TcpState::SynSent | TcpState::SynReceived) {
                 Err(-EAGAIN)
             } else if !s.may_send() {
-                Err(timeout_of(s).unwrap_or(-EPIPE))
+                Err(failure_of(s).unwrap_or(-EPIPE))
             } else if data.is_empty() {
                 Ok(0)
             } else if s.can_send() {
@@ -1750,7 +1752,7 @@ impl Socket {
                 return Err(-EAGAIN);
             }
             if !s.may_send() {
-                return Err(timeout_of(s).unwrap_or(-EPIPE));
+                return Err(failure_of(s).unwrap_or(-EPIPE));
             }
             if max == 0 {
                 return Ok(0);
@@ -2113,9 +2115,10 @@ impl Socket {
             }
         }
         if state == TcpState::Closed {
-            r |= EPOLLHUP | EPOLLIN;
-            if connecting || s.expired() {
-                r |= EPOLLERR; // соединение не установилось или умерло по сроку
+            // RDHUP и тогда, когда принятое до сброса ещё не прочитано.
+            r |= EPOLLHUP | EPOLLIN | EPOLLRDHUP;
+            if connecting || s.expired() || s.was_reset() {
+                r |= EPOLLERR; // соединение не установилось или оборвалось
             }
         }
         r
@@ -2238,9 +2241,13 @@ impl Drop for Socket {
     }
 }
 
-/// Соединение умерло по сроку keep-alive: `ETIMEDOUT`, как в Linux, один раз.
-fn timeout_of(s: &mut stcp::Socket<'_>) -> Option<i64> {
-    s.take_expired().then_some(-ETIMEDOUT)
+/// Чем кончилось оборванное соединение, один раз, как в Linux: срок
+/// keep-alive — `ETIMEDOUT`, сброс до конца потока — `ECONNRESET`.
+fn failure_of(s: &mut stcp::Socket<'_>) -> Option<i64> {
+    if s.take_expired() {
+        return Some(-ETIMEDOUT);
+    }
+    s.take_reset().then_some(-ECONNRESET)
 }
 
 /// Результат записи в соединение входной точки в кодах Linux.

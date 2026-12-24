@@ -882,6 +882,9 @@ pub struct Socket<'a> {
     /// WSOS: the connection ended by `timeout`, and nobody has asked yet, see
     /// [`take_expired`](Socket::take_expired).
     expired: bool,
+    /// WSOS: the peer reset the connection while its stream was open, and
+    /// nobody has asked yet, see [`take_reset`](Socket::take_reset).
+    was_reset: bool,
     /// WSOS: the peer of a connection given up in silence, see
     /// [`knock`](Socket::knock).
     lost: Option<Tuple>,
@@ -1058,6 +1061,7 @@ impl<'a> Socket<'a> {
             rx_fin_received: false,
             timeout: None,
             expired: false,
+            was_reset: false,
             lost: None,
             knocking: false,
             keep_alive: None,
@@ -1554,6 +1558,7 @@ impl<'a> Socket<'a> {
         self.rx_buffer.clear();
         self.rx_fin_received = false;
         self.expired = false;
+        self.was_reset = false;
         self.lost = None;
         self.knocking = false;
         // WSOS: what the previous peer was sent says nothing about the next.
@@ -1826,6 +1831,17 @@ impl<'a> Socket<'a> {
     /// WSOS: same, for the readiness: does not take the answer.
     pub fn expired(&self) -> bool {
         self.expired
+    }
+
+    /// WSOS: whether the peer reset the connection before it ended its
+    /// stream: what was received may be cut off. Says so once.
+    pub fn take_reset(&mut self) -> bool {
+        mem::take(&mut self.was_reset)
+    }
+
+    /// WSOS: same, for the readiness: does not take the answer.
+    pub fn was_reset(&self) -> bool {
+        self.was_reset
     }
 
     /// WSOS: sends one keep-alive probe to the peer of a lost connection. A
@@ -3368,6 +3384,12 @@ impl<'a> Socket<'a> {
             // RSTs in any other state close the socket.
             (_, TcpControl::Rst) => {
                 tcp_trace!("received RST");
+                // WSOS: after a FIN the stream is whole, before the handshake
+                // there is none.
+                self.was_reset = matches!(
+                    self.state,
+                    State::Established | State::FinWait1 | State::FinWait2
+                );
                 self.set_state(State::Closed);
                 self.tuple = None;
                 return None;
@@ -11903,6 +11925,39 @@ mod test {
             ..RECV_TEMPL
         }));
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_reset_is_told_once() {
+        let rst = TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        };
+        let mut s = socket_established();
+        assert!(!s.was_reset());
+        send!(s, rst);
+        assert_eq!(s.state, State::Closed);
+        assert!(s.was_reset() && s.take_reset() && !s.take_reset());
+
+        // The peer has ended its stream: nothing is cut off.
+        let mut s = socket_close_wait();
+        send!(s, TcpRepr { seq_number: REMOTE_SEQ + 1 + 1, ..rst });
+        assert_eq!(s.state, State::Closed);
+        assert!(!s.was_reset());
+
+        // A refused connection is not a reset one.
+        let mut s = socket_syn_sent();
+        send!(s, TcpRepr { seq_number: REMOTE_SEQ, ..rst });
+        assert_eq!(s.state, State::Closed);
+        assert!(!s.was_reset());
+
+        // Neither is the next connection of the same socket.
+        let mut s = socket_established();
+        send!(s, rst);
+        s.reset();
+        assert!(!s.was_reset());
     }
 
     #[test]
