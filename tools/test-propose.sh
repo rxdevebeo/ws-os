@@ -38,7 +38,9 @@ audit = true
 command = ["/bin/bun", "/app/app.js"]
 profile = "bun"
 port = 3000
+config = ["/app/app.conf"]
 EOF
+echo one >"$work/app/app.conf"
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$work/app")
 export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=600 APP_PORT=3000 \
     DATA_DISK=$work/data.img
@@ -125,6 +127,15 @@ propose noexec app
 as client env set app A=1 >/dev/null || fail "env set"
 refused stale client approve "$n" "$code"
 as client rules | grep -q noexec && fail "устаревшее предложение выполнено"
+# Правка файла настроек без перезапуска — тоже другое состояние.
+propose restart app
+before=$pid
+echo two | timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$keys/client" wsos@127.0.0.1 \
+    config set app /app/app.conf --no-restart >/dev/null || fail "config set"
+refused stale client approve "$n" "$code"
+answers
+[[ $pid == "$before" ]] || fail "предложение выполнено после правки файла настроек"
 propose noexec app
 as agent reject "$n" >/dev/null || fail "reject"
 refused already client approve "$n" "$code"

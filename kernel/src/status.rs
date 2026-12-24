@@ -121,6 +121,8 @@ pub fn recorded(kind: &str) {
             | "audit-key"
             | "vault-key"
             | "env"
+            | "config"
+            | "state"
             | "secret"
             | "tls"
             | "quarantine"
