@@ -61,7 +61,9 @@ pub mod cache;
 /// Части хранилищ, которые не зависят от диска и страниц.
 #[path = "../../kernel/src/dbstore/changes.rs"]
 pub mod db_changes;
+#[allow(clippy::new_without_default)]
 #[path = "../../kernel/src/dbstore/owed.rs"]
 pub mod db_owed;
+#[allow(clippy::result_unit_err)] // API ядра: ошибка без подробностей.
 #[path = "../../kernel/src/fs/dirty.rs"]
 pub mod fs_dirty;

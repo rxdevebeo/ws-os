@@ -205,7 +205,6 @@ fn check_failure<H: Host>(k: &Kernel<H>) -> Result<(), Ended> {
 mod slot {
     use super::{Host, Kernel};
     use core::cell::UnsafeCell;
-    use wsos_sshmon::{Reply, Request};
 
     #[derive(Clone, Copy)]
     struct SignSlot {
