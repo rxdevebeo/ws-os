@@ -1,5 +1,5 @@
 //! Порядок выдачи и размещение потоков.
-use wsos_runq::{RunQueue, State, Withdrawn, Yielded};
+use wsos_runq::{RunQueue, State, Streak, Withdrawn, Yielded};
 
 fn queue<const C: usize>() -> RunQueue<C, 8> {
     let mut q = RunQueue::new();
@@ -14,11 +14,11 @@ fn places_on_the_previous_then_idle_then_shortest() {
     let mut q = queue::<2>();
     let (a, cpu) = q.post(1, 0, Some(1)).unwrap();
     assert_eq!(cpu, 1);
-    assert_eq!(q.next(1), Some(a));
+    assert_eq!(q.next(1, None), Some(a));
     // Прежнее ядро занято, другое свободно.
     let (b, cpu) = q.post(1, 0, Some(1)).unwrap();
     assert_eq!(cpu, 0);
-    assert_eq!(q.next(0), Some(b));
+    assert_eq!(q.next(0, None), Some(b));
     // Заняты оба: прежнее, затем с короткой очередью.
     assert_eq!(q.post(1, 0, Some(1)).unwrap().1, 1);
     assert_eq!(q.post(1, 0, Some(1)).unwrap().1, 0);
@@ -33,11 +33,11 @@ fn requeued_thread_goes_last() {
     let mut q = queue::<1>();
     let (a, _) = q.post(1, 0, None).unwrap();
     let (b, _) = q.post(1, 0, None).unwrap();
-    assert_eq!(q.next(0), Some(a));
+    assert_eq!(q.next(0, None), Some(a));
     assert_eq!(q.requeue(a), Yielded::Queued);
-    assert_eq!(q.next(0), Some(b));
+    assert_eq!(q.next(0, None), Some(b));
     q.finish(b);
-    assert_eq!(q.next(0), Some(a));
+    assert_eq!(q.next(0, None), Some(a));
 }
 
 #[test]
@@ -50,9 +50,9 @@ fn idle_core_takes_from_another_queue() {
     assert!(!q.overloaded());
     // Ядро 0 свободно и разбужено: его потоки — ему.
     assert!(!q.has_work(1) && !q.load().worth(1) && q.load().worth(0));
-    assert_eq!(q.next(0), Some(b));
+    assert_eq!(q.next(0, None), Some(b));
     assert!(q.has_work(1) && q.load().worth(1));
-    assert_eq!(q.next(1), Some(a));
+    assert_eq!(q.next(1, None), Some(a));
     // Ждавший поток возвращается туда, где шёл.
     assert!(q.park(a));
     assert_eq!(q.wake(a), Some(1));
@@ -64,9 +64,9 @@ fn switched_off_core_gives_its_queue_away() {
     let ids = [0; 4].map(|_| q.post(1, 0, None).unwrap().0);
     q.set_usable(0, false);
     q.check().unwrap();
-    assert_eq!(q.next(0), None);
+    assert_eq!(q.next(0, None), None);
     let mut got = [0; 4].map(|_| {
-        let i = q.next(1).unwrap();
+        let i = q.next(1, None).unwrap();
         q.finish(i);
         i
     });
@@ -78,10 +78,10 @@ fn switched_off_core_gives_its_queue_away() {
 fn cpu0_helps_only_when_every_core_is_busy() {
     let mut q = queue::<1>();
     let (a, _) = q.post(1, 0, None).unwrap();
-    assert_eq!(q.reclaim(), None, "the core is idle");
-    q.next(0);
+    assert_eq!(q.reclaim(None), None, "the core is idle");
+    q.next(0, None);
     let (b, _) = q.post(1, 0, None).unwrap();
-    assert_eq!(q.reclaim(), Some(b));
+    assert_eq!(q.reclaim(None), Some(b));
     assert_eq!(q.state(b), State::Done);
     assert_eq!(q.state(a), State::Running);
 }
@@ -90,7 +90,7 @@ fn cpu0_helps_only_when_every_core_is_busy() {
 fn early_wakeup_prevents_waiting_once() {
     let mut q = queue::<1>();
     let (a, _) = q.post(1, 0, None).unwrap();
-    q.next(0);
+    q.next(0, None);
     assert_eq!(q.wake(a), None);
     assert!(!q.park(a));
     assert!(q.park(a));
@@ -104,12 +104,12 @@ fn held_process_is_skipped() {
     let (a, _) = q.post(7, 0, None).unwrap();
     let (b, _) = q.post(8, 0, None).unwrap();
     assert_eq!(q.hold(7), 0);
-    assert_eq!(q.next(0), Some(b));
+    assert_eq!(q.next(0, None), Some(b));
     q.finish(b);
     assert!(!q.has_work(0));
-    assert_eq!(q.reclaim(), None);
+    assert_eq!(q.reclaim(None), None);
     assert!(q.release());
-    assert_eq!(q.next(0), Some(a));
+    assert_eq!(q.next(0, None), Some(a));
     assert_eq!(q.hold(7), 1);
 }
 
@@ -120,12 +120,12 @@ fn withdraw_from_every_state() {
     assert_eq!(q.withdraw(a), Withdrawn::Returned);
     q.take(a);
     let (a, _) = q.post(1, 0, None).unwrap();
-    q.next(0);
+    q.next(0, None);
     assert!(q.park(a));
     assert_eq!(q.withdraw(a), Withdrawn::Returned);
     q.take(a);
     let (a, _) = q.post(1, 0, None).unwrap();
-    q.next(0);
+    q.next(0, None);
     assert_eq!(q.withdraw(a), Withdrawn::Running(0));
     assert!(!q.park(a), "recalled thread does not wait");
     assert_eq!(q.requeue(a), Yielded::Done);
@@ -141,7 +141,7 @@ fn awake_core_is_preferred_to_a_sleeping_one() {
     // Прежнее ядро спит, соседнее бодрствует.
     let (a, cpu) = q.post(1, 0, Some(0)).unwrap();
     assert_eq!(cpu, 1);
-    assert_eq!(q.next(1), Some(a));
+    assert_eq!(q.next(1, None), Some(a));
     // Бодрствующих свободных нет: лучше разбудить, чем ждать занятое.
     assert_eq!(q.post(1, 0, Some(1)).unwrap().1, 0);
 }
@@ -150,7 +150,7 @@ fn awake_core_is_preferred_to_a_sleeping_one() {
 fn order(q: &mut RunQueue<1, 64>, program: &[u8; 64], n: usize) -> Vec<u8> {
     (0..n)
         .map(|_| {
-            let s = q.next(0).unwrap();
+            let s = q.next(0, None).unwrap();
             q.requeue(s);
             q.check().unwrap();
             program[s]
@@ -179,7 +179,7 @@ fn programs_take_turns_however_many_threads_they_have() {
     }
     // Проснувшийся поток идёт сразу за тем, что на ядре.
     let s = (0..20).find_map(|_| {
-        let s = q.next(0).unwrap();
+        let s = q.next(0, None).unwrap();
         if program[s] == 2 {
             return Some(s);
         }
@@ -188,7 +188,7 @@ fn programs_take_turns_however_many_threads_they_have() {
     });
     let s = s.unwrap();
     assert!(q.park(s));
-    while program[q.next(0).unwrap()] != 1 {
+    while program[q.next(0, None).unwrap()] != 1 {
         let r = (0..64).find(|&i| q.state(i) == State::Running).unwrap();
         q.requeue(r);
     }
@@ -206,7 +206,7 @@ fn a_program_out_of_places_gives_its_longest_waiter() {
     assert!(q.post(1, 1, None).is_none());
     assert_eq!(q.evict(1, |_| 0), None, "никто не ждёт");
     for _ in 0..3 {
-        let s = q.next(0).unwrap();
+        let s = q.next(0, None).unwrap();
         assert!(q.park(s));
     }
     // Мест другой программе — половина остатка.
@@ -218,4 +218,62 @@ fn a_program_out_of_places_gives_its_longest_waiter() {
     assert_eq!(q.state(ids[1]), State::Done);
     q.take(ids[1]);
     q.check().unwrap();
+}
+
+#[test]
+fn the_same_program_is_taken_out_of_turn() {
+    let mut q = queue::<2>();
+    q.set_usable(1, false);
+    let [a, b, c, d] = [1, 2, 1, 2].map(|p| q.post(u64::from(p), p, None).unwrap().0);
+    // Порядок очереди чередует программы, предпочтение — нет.
+    assert_eq!(q.next(0, None), Some(a));
+    assert_eq!(q.reclaim(Some(2)), Some(b));
+    q.finish(a);
+    assert_eq!(q.next(0, Some(2)), Some(d));
+    // Потоков программы нет — первый в очереди.
+    q.finish(d);
+    assert_eq!(q.next(0, Some(3)), Some(c));
+    q.check().unwrap();
+}
+
+#[test]
+fn a_held_process_is_not_taken_out_of_turn() {
+    let mut q = queue::<1>();
+    let (a, _) = q.post(1, 1, None).unwrap();
+    let (b, _) = q.post(2, 2, None).unwrap();
+    q.hold(2);
+    assert_eq!(q.next(0, Some(2)), Some(a));
+    q.finish(a);
+    assert_eq!(q.next(0, Some(2)), None);
+    q.release();
+    assert_eq!(q.next(0, Some(2)), Some(b));
+}
+
+/// У соседа, которого предпочтение обходит, есть предел ожидания.
+#[test]
+fn a_streak_ends_while_others_wait() {
+    let mut q = queue::<1>();
+    let mut streak = Streak::new(500);
+    assert_eq!(streak.prefer(0), None);
+    for p in [1, 1, 2] {
+        q.post(u64::from(p), p, None).unwrap();
+    }
+    // Каждый заход — 100 мкс, потоки снова встают в очередь.
+    let mut now = 1_000;
+    let mut got = Vec::new();
+    for _ in 0..20 {
+        let s = q.next(0, streak.prefer(now)).unwrap();
+        streak.took(q.program(s), now);
+        got.push(q.program(s));
+        now += 100;
+        q.requeue(s);
+    }
+    let first = got.iter().position(|&p| p == 2).unwrap();
+    assert!((5..=6).contains(&first), "{got:?}");
+    assert!(got.iter().filter(|&&p| p == 2).count() >= 7, "{got:?}");
+    let switches = got.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!(switches <= 4, "{got:?}");
+    // Простой: никто не ждал, срок заново.
+    streak.idle(now + 10_000);
+    assert!(streak.prefer(now + 10_000).is_some());
 }

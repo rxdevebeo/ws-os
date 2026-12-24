@@ -32,7 +32,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use wsos_runq::{Load, RunQueue, Spin, State, Withdrawn, Yielded};
+use wsos_runq::{Load, RunQueue, Spin, State, Streak, Withdrawn, Yielded};
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::registers::model_specific::FsBase;
 
@@ -217,10 +217,11 @@ enum End {
 pub(super) fn ap_loop(cpu: &'static Cpu, index: usize) -> ! {
     let mut ticking = false;
     let mut spin = Spin::new(SPIN_US);
+    let mut streak = Streak::new(STREAK_US);
     with(|q| q.set_usable(index, true));
     loop {
         let free = time::uptime_us();
-        let slot = next(cpu, index, &mut ticking, spin.us());
+        let slot = next(cpu, index, &mut ticking, spin.us(), &mut streak);
         spin.arrived(time::uptime_us() - free);
         run(cpu, slot, &mut ticking);
         super::check_canary(cpu);
@@ -231,8 +232,21 @@ fn sampling(cpu: &Cpu) -> bool {
     crate::profile::active() && core::ptr::eq(cpu, sampler_cpu())
 }
 
+/// Сколько ядро берёт подряд потоки одной программы ([`Streak`]).
+/// `WSOS_STREAK_US=N` при сборке — `N`, 0 — строго по очереди (замеры).
+const STREAK_US: u64 = match option_env!("WSOS_STREAK_US") {
+    Some(s) => super::parse_u64(s),
+    None => 500,
+};
+
 /// Ждёт поток: сначала активно, `spin_us` ([`Spin`]), потом в `hlt`.
-fn next(cpu: &'static Cpu, index: usize, ticking: &mut bool, spin_us: u64) -> usize {
+fn next(
+    cpu: &'static Cpu,
+    index: usize,
+    ticking: &mut bool,
+    spin_us: u64,
+    streak: &mut Streak,
+) -> usize {
     let mut since = time::uptime_us();
     // Ядро проснулось по таймеру-страховке: работы нет, и ждать её активно
     // снова незачем — иначе простой стоил бы `spin_us` каждые
@@ -249,8 +263,10 @@ fn next(cpu: &'static Cpu, index: usize, ticking: &mut bool, spin_us: u64) -> us
         }
         if load().worth(index)
             && let Some(slot) = with(|q| {
-                let slot = q.next(index)?;
-                ready(slot, false, time::uptime_us());
+                let now = time::uptime_us();
+                let slot = q.next(index, streak.prefer(now))?;
+                streak.took(q.program(slot), now);
+                ready(slot, false, now);
                 Some(slot)
             })
         {
@@ -261,6 +277,7 @@ fn next(cpu: &'static Cpu, index: usize, ticking: &mut bool, spin_us: u64) -> us
             }
             return slot;
         }
+        streak.idle(time::uptime_us());
         if !by_timer && time::uptime_us() - since < spin_us {
             core::hint::spin_loop();
             continue;
@@ -703,8 +720,14 @@ pub(super) fn reclaim() -> bool {
     if !overloaded() {
         return false;
     }
+    /// Программа потоков, взятых CPU 0. Пишется под [`QUEUE`].
+    static STREAK: IrqMutex<Streak> =
+        IrqMutex::new("cpu 0 streak", Streak::new(STREAK_US));
     let got = with(|q| {
-        let slot = q.reclaim()?;
+        let mut streak = STREAK.lock();
+        let now = time::uptime_us();
+        let slot = q.reclaim(streak.prefer(now))?;
+        streak.took(q.program(slot), now);
         // SAFETY: поток снят с очереди, место — у CPU 0.
         unsafe { (*PLACES[slot].state.get()).ran = Ran::Reclaimed };
         returned(slot);

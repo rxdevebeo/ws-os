@@ -65,7 +65,7 @@ fuzz_target!(|data: &[u8]| {
             }
             1 => {
                 if q.running_in(None) & (1 << cpu) == 0 {
-                    if let Some(s) = q.next(cpu) {
+                    if let Some(s) = q.next(cpu, Some(r.u8() % 4)) {
                         assert!(s < SLOTS);
                         assert_eq!(q.state(s), State::Running);
                     }
@@ -121,7 +121,7 @@ fuzz_target!(|data: &[u8]| {
             8 => q.set_usable(cpu, r.u8() & 1 == 0),
             9 => q.set_asleep(r.u64()),
             10 => {
-                if let Some(s) = q.reclaim() {
+                if let Some(s) = q.reclaim(Some(r.u8() % 4)) {
                     assert_eq!(q.state(s), State::Done);
                 }
             }

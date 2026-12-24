@@ -156,12 +156,16 @@ impl<const C: usize> World<C> {
         };
         for c in 0..C {
             match self.core[c] {
-                Core::Idle => go(&|w| {
-                    w.core[c] = match w.q.next(c) {
-                        Some(s) => Core::Check(s),
-                        None => Core::Sleepy,
-                    };
-                }),
+                Core::Idle => {
+                    for prefer in [None, Some(1)] {
+                        go(&|w| {
+                            w.core[c] = match w.q.next(c, prefer) {
+                                Some(s) => Core::Check(s),
+                                None => Core::Sleepy,
+                            };
+                        });
+                    }
+                }
                 Core::Sleepy => go(&|w| {
                     w.core[c] = if w.q.has_work(c) {
                         Core::Idle
@@ -285,10 +289,12 @@ impl<const C: usize> World<C> {
             });
         }
         if self.reclaims > 0 && self.q.queued() > 0 {
-            go(&|w| {
-                w.reclaims -= 1;
-                w.q.reclaim();
-            });
+            for prefer in [None, Some(1)] {
+                go(&|w| {
+                    w.reclaims -= 1;
+                    w.q.reclaim(prefer);
+                });
+            }
         }
         if self.reclaims > 0 {
             go(&|w| {

@@ -505,7 +505,9 @@ pub static TCP_MTU_RAISED: Counter = Counter::new();
 pub static PROGRAMS_CRASH_LOOPING: Counter = Counter::new();
 /// Строки вывода программ, не попавшие в лог сверх 50 в секунду (П11).
 pub static USER_LOG_SUPPRESSED: Counter = Counter::new();
-/// Смены программы на ядре процессора со сбросом предсказателя переходов.
+/// Смены программы на ядре процессора.
+pub static CPU_PROGRAM_SWITCHES: Counter = Counter::new();
+/// Из них со сбросом предсказателя переходов.
 pub static CPU_IBPB: Counter = Counter::new();
 /// Экземпляры, перезапущенные как зависшие (снова 502–504 после карантина, П5).
 pub static GW_INSTANCE_RESTARTED: Counter = Counter::new();
@@ -953,6 +955,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("tcp_mtu_raised", &TCP_MTU_RAISED),
     ("programs_crash_looping", &PROGRAMS_CRASH_LOOPING),
     ("user_log_suppressed", &USER_LOG_SUPPRESSED),
+    ("cpu_program_switches", &CPU_PROGRAM_SWITCHES),
     ("cpu_ibpb", &CPU_IBPB),
     ("gw_instance_restarted", &GW_INSTANCE_RESTARTED),
     ("gw_instance_restart_failed", &GW_INSTANCE_RESTART_FAILED),

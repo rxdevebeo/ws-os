@@ -218,7 +218,11 @@ pub fn run(program: u64) {
     let percpu = super::trap::percpu();
     // SAFETY: поле — только этого ядра; заданий в прерываниях нет.
     let last = unsafe { core::mem::replace(&mut (*percpu).program, program) };
-    if last == program || !IBPB.load(Ordering::Relaxed) {
+    if last == program {
+        return;
+    }
+    metrics::CPU_PROGRAM_SWITCHES.inc();
+    if !IBPB.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: команда объявлена в CPUID; стек возвратов заполняется парами

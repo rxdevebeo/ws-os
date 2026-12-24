@@ -32,6 +32,11 @@
 //! ([`RunQueue::post`]): одна берёт половину, следующая — половину остатка.
 //! Взамен программа отдаёт место своего ждущего потока ([`RunQueue::evict`]).
 //!
+//! **Смена программы.** Между программами ядро ОС сбрасывает предсказатель
+//! переходов процессора, и новая программа разгоняет его заново: 10–20 мкс.
+//! Поэтому ядро, выбирая поток, сначала ищет поток той программы, что шла на
+//! нём последней ([`Streak`]), и только недолго: дальше — порядок очереди.
+//!
 //! **Память процесса.** Пока CPU 0 снимает или ограничивает отображения
 //! ([`RunQueue::hold`]), потоки этого процесса ядрам не выдаются; тех, кто уже
 //! выполняется, CPU 0 выводит сам и ждёт.
@@ -70,6 +75,41 @@ impl Spin {
         } else {
             Self::MIN_US.min(self.max_us)
         };
+    }
+}
+
+/// Сколько ядру брать подряд потоки одной программы, пока ждут другие.
+///
+/// Срок ограничивает и цену смен (сброс — 10–20 мкс, то есть единицы процентов
+/// времени), и то, насколько сосед ждёт дольше прежнего.
+#[derive(Clone, Copy, Debug)]
+pub struct Streak {
+    max_us: u64,
+    program: Option<u8>,
+    since_us: u64,
+}
+
+impl Streak {
+    pub const fn new(max_us: u64) -> Self {
+        Self { max_us, program: None, since_us: 0 }
+    }
+
+    /// Чей поток взять, если он есть.
+    pub fn prefer(&self, now_us: u64) -> Option<u8> {
+        self.program.filter(|_| now_us.saturating_sub(self.since_us) < self.max_us)
+    }
+
+    /// Ядро взяло поток программы `program`.
+    pub fn took(&mut self, program: u8, now_us: u64) {
+        if self.program != Some(program) {
+            self.program = Some(program);
+            self.since_us = now_us;
+        }
+    }
+
+    /// Очередь была пуста: никто не ждал, срок — заново.
+    pub fn idle(&mut self, now_us: u64) {
+        self.since_us = now_us;
     }
 }
 
@@ -267,7 +307,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
 
     /// Есть ли ядру `cpu` что взять.
     pub fn has_work(&self, cpu: usize) -> bool {
-        self.cores[cpu].usable && self.find(cpu).is_some()
+        self.cores[cpu].usable && self.find(cpu, None).is_some()
     }
 
     /// Отдаёт поток процесса `space` программы `program` ядрам; `hint` — где
@@ -324,14 +364,20 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         Some(slot)
     }
 
+    /// Номер программы потока.
+    pub fn program(&self, slot: usize) -> u8 {
+        self.slots[slot].program
+    }
+
     /// Следующий поток для ядра `cpu`: из своей очереди, а если она пуста —
-    /// из самой длинной у занятых ядер.
-    pub fn next(&mut self, cpu: usize) -> Option<usize> {
+    /// из самой длинной у занятых ядер. Поток программы `prefer`
+    /// ([`Streak::prefer`]) — вне очереди.
+    pub fn next(&mut self, cpu: usize, prefer: Option<u8>) -> Option<usize> {
         debug_assert_eq!(self.cores[cpu].running, NONE);
         if !self.cores[cpu].usable {
             return None;
         }
-        let (from, prev, i) = self.find(cpu)?;
+        let (from, prev, i) = self.find(cpu, prefer)?;
         self.unlink(from, prev, i);
         let s = &mut self.slots[usize::from(i)];
         s.state = State::Running;
@@ -431,14 +477,15 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
     }
 
     /// CPU 0 нечего делать: поток из самой длинной очереди — ему (`Done`).
-    /// Пока есть свободное ядро, поток достанется ему: `None`.
-    pub fn reclaim(&mut self) -> Option<usize> {
+    /// Пока есть свободное ядро, поток достанется ему: `None`. `prefer` — как
+    /// у [`Self::next`].
+    pub fn reclaim(&mut self, prefer: Option<u8>) -> Option<usize> {
         if !self.overloaded() {
             return None;
         }
         let (from, prev, i) = (0..C)
-            .filter_map(|c| self.first(c))
-            .max_by_key(|&(c, _, _)| self.cores[c].len)?;
+            .filter_map(|c| self.first(c, prefer))
+            .max_by_key(|&(c, _, i)| (self.is_of(i, prefer), self.cores[c].len))?;
         self.unlink(from, prev, i);
         self.slots[usize::from(i)].state = State::Done;
         Some(usize::from(i))
@@ -528,30 +575,40 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         self.queued += 1;
     }
 
-    /// Первый доступный поток очереди ядра `cpu`: (ядро, предыдущий, поток).
-    fn first(&self, cpu: usize) -> Option<(usize, u16, u16)> {
-        let (mut prev, mut i) = (NONE, self.cores[cpu].head);
+    fn is_of(&self, i: u16, program: Option<u8>) -> bool {
+        program == Some(self.slots[usize::from(i)].program)
+    }
+
+    /// Доступный поток очереди ядра `cpu`: (ядро, предыдущий, поток) — первый
+    /// из потоков программы `prefer`, а если их нет, первый в очереди.
+    fn first(&self, cpu: usize, prefer: Option<u8>) -> Option<(usize, u16, u16)> {
+        // Программы `prefer` в очереди не было — искать её незачем.
+        let prefer = prefer.filter(|&p| self.cores[cpu].programs & bit(p) != 0);
+        let (mut prev, mut i, mut head) = (NONE, self.cores[cpu].head, None);
         while i != NONE {
             let s = &self.slots[usize::from(i)];
             if self.held == 0 || s.space != self.held {
-                return Some((cpu, prev, i));
+                if prefer.is_none() || self.is_of(i, prefer) {
+                    return Some((cpu, prev, i));
+                }
+                head = head.or(Some((cpu, prev, i)));
             }
             prev = i;
             i = s.next;
         }
-        None
+        head
     }
 
-    fn find(&self, cpu: usize) -> Option<(usize, u16, u16)> {
+    fn find(&self, cpu: usize, prefer: Option<u8>) -> Option<(usize, u16, u16)> {
         if self.queued == 0 {
             return None;
         }
-        self.first(cpu).or_else(|| {
+        self.first(cpu, prefer).or_else(|| {
             (0..C)
                 .filter(|&c| c != cpu)
                 .filter(|&c| !self.cores[c].usable || self.cores[c].running != NONE)
-                .filter_map(|c| self.first(c))
-                .max_by_key(|&(c, _, _)| self.cores[c].len)
+                .filter_map(|c| self.first(c, prefer))
+                .max_by_key(|&(c, _, i)| (self.is_of(i, prefer), self.cores[c].len))
         })
     }
 
