@@ -35,7 +35,7 @@ export WSOS_SSH_DIR=$keys
 source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/test.toml MEMORY=3G CPU=max TIMEOUT=300 APP_PORT=3000
 start_server manifest
-trap 'rm -rf "$rootfs" "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$rootfs" "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 app=http://127.0.0.1:$((HOST_PORT + 2))
 console() {
     timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \

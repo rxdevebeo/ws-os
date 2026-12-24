@@ -41,7 +41,7 @@ echo "$audit_key" >"$secrets/audit/key"
 truncate -s 160M "$data"
 
 export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=manifests/tls.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 TLS_PORT=443 DATA_DISK=$data
-trap 'rm -rf "$secrets" "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$secrets" "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 tls_port=$((HOST_PORT + 3))
 console() {
     timeout 200 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \

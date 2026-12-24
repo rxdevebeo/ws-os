@@ -51,7 +51,7 @@ manifest fnoep 2
 
 export ROOTFS=$work/app SECRETS=$secrets MANIFEST=$work/factory.toml MEMORY=1G TIMEOUT=300 \
     DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
-trap 'kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 ssh_base=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
     -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes)
 console() { timeout 120 ssh "${ssh_base[@]}" -i "$keys/client" wsos@127.0.0.1 "$@"; }

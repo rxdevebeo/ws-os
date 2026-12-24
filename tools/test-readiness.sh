@@ -108,7 +108,7 @@ for _ in {1..50}; do grep -q "nbd-faults: ready" "$work/nbd.log" && break; sleep
 grep -q "nbd-faults: ready" "$work/nbd.log" || { echo "FAIL readiness: nbd-faults: $(tail -n1 "$work/nbd.log")"; exit 1; }
 export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=600 APP_PORT=3000 \
     DATA_DISK=$work/data.img RELEASE_DISK=nbd://127.0.0.1:$((HOST_PORT + 20))
-trap 'rm -rf "$keys"; kill ${qemu:-} $nbd 2>/dev/null; wait ${qemu:-} 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill ${qemu:-} $nbd 2>/dev/null || true; wait ${qemu:-} 2>/dev/null || true' EXIT
 app_url=http://127.0.0.1:$((HOST_PORT + 2))
 console() {
     timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \

@@ -35,7 +35,7 @@ cp -L /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/libc.so.6
 ln -s /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$grootfs/lib64/ld-linux-x86-64.so.2"
 export ROOTFS=$grootfs MANIFEST=manifests/tables.toml MEMORY=1G TIMEOUT=300
 start_server tables
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "$keys/client")
 console() { timeout 120 ssh "${ssh_opts[@]}" wsos@127.0.0.1 "$@" </dev/null; }
 wait_log() {

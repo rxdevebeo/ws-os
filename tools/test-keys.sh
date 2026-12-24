@@ -38,7 +38,7 @@ fp_second=$(ssh-keygen -lf "$keys/second.pub" | awk '{print $2}')
 
 source tools/qemu-server.sh
 export SECRETS=$secrets MANIFEST=manifests/keys.toml TIMEOUT=120 DATA_DISK=$data
-trap 'rm -rf "$keys" "$secrets"; kill ${follower:-} 2>/dev/null || true; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys" "$secrets"; kill ${follower:-} 2>/dev/null || true; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 follower=
 # as КЛЮЧ команда… — команда консоли со входом ключом КЛЮЧ.
 as() {

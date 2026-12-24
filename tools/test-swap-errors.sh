@@ -72,7 +72,7 @@ export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G
     APP_PORT=3000 TLS_PORT=3010 DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img FEATURES=short-trial
 start_server swap-errors
 load=
-trap 'rm -rf "$keys"; kill $load $qemu 2>/dev/null; wait $load $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $load $qemu 2>/dev/null || true; wait $load $qemu 2>/dev/null || true' EXIT
 app_url=http://127.0.0.1:$((HOST_PORT + 2))
 near_url=http://127.0.0.1:$((HOST_PORT + 3))
 console() {

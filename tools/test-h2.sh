@@ -35,7 +35,7 @@ ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
 ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
 cp "$keys/client.pub" "$keys/authorized_keys"
 export WSOS_SSH_DIR=$keys
-trap 'rm -rf "$secrets" "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$secrets" "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 
 export ROOTFS=$rootfs SECRETS=$secrets MEMORY=2G CPU=max TIMEOUT=$((300 * slow)) APP_PORT=3000 TLS_PORT=443
 WSOS_INIT="/bin/bun /app/load.js" WSOS_TLS_INIT=/bin/wsos-tls start_server h2

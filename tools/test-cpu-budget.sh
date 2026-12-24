@@ -25,7 +25,7 @@ source tools/qemu-server.sh
 # Второй внешний порт (free, 3100) — через проброс TLS_PORT tools/qemu.sh.
 export ROOTFS=$rootfs MANIFEST=manifests/cpu-budget.toml MEMORY=3G CPU=max SMP=${SMP:-2} TIMEOUT=600 APP_PORT=3000 TLS_PORT=3100
 start_server cpu-budget
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 capped=http://127.0.0.1:$((HOST_PORT + 2))
 free=http://127.0.0.1:$((HOST_PORT + 3))
 console() {

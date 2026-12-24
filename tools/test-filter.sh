@@ -34,7 +34,7 @@ source tools/qemu-server.sh
 # UDP: 5300 — постоянный порт программы, 49500 — эфемерный диапазон.
 export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=manifests/filter.toml MEMORY=3G CPU=max TIMEOUT=300 APP_PORT=3000 TLS_PORT=3100 UDP_PORTS="5300 49500"
 start_server filter
-trap 'rm -rf "$keys" "$secrets"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys" "$secrets"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 app=http://127.0.0.1:$((HOST_PORT + 2))
 closed=http://127.0.0.1:$((HOST_PORT + 3))
 console() {

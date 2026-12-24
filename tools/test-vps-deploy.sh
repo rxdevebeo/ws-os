@@ -72,7 +72,7 @@ qemu-system-x86_64 "${accel[@]}" -m 2048 -smp 2 "${firmware_args[@]}" \
     -smbios "type=1,serial=ds=nocloud;s=http://10.0.2.2:$seed_port/" \
     -display none -serial file:"$log" &
 qemu=$!
-trap 'kill $qemu $seed 2>/dev/null; wait $qemu $seed 2>/dev/null || true; rm -rf "$keydir"' EXIT
+trap 'kill $qemu $seed 2>/dev/null || true; wait $qemu $seed 2>/dev/null || true; rm -rf "$keydir"' EXIT
 
 ssh_test=(-p "$ssh_port" -i "$keydir/key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
     -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 -o BatchMode=yes)

@@ -38,7 +38,7 @@ export ROOTFS=$rootfs MANIFEST=manifests/cache.toml MEMORY=2G CPU=max TIMEOUT=24
 # Порт соседней программы other — на хосте HOST_PORT+3.
 export TLS_PORT=3100
 start_server cache
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 port=$((HOST_PORT + 2))
 console() {
     timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \

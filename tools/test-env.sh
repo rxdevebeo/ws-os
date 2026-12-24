@@ -31,7 +31,7 @@ slow=1
 
 source tools/qemu-server.sh
 export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=manifests/env.toml MEMORY=2G CPU=max TIMEOUT=$((300 * slow)) APP_PORT=3000 DATA_DISK=$data
-trap 'rm -rf "$keys" "$secrets"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys" "$secrets"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 app=http://127.0.0.1:$((HOST_PORT + 2))
 console() {
     timeout $((60 * slow)) ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \

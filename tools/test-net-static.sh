@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 source tools/env.sh
 source tools/qemu-server.sh
 export TIMEOUT=120
-trap 'kill ${qemu:-} 2>/dev/null; wait ${qemu:-} 2>/dev/null || true' EXIT
+trap 'kill ${qemu:-} 2>/dev/null || true; wait ${qemu:-} 2>/dev/null || true' EXIT
 
 check() {
     local name=$1 manifest=$2 prefix=$3

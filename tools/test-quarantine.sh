@@ -130,7 +130,7 @@ boot() {
         cp "$log" "$log.boot1"
     fi
     start_server quarantine
-    trap 'rm -rf "$keys"; kill $sink 2>/dev/null; stop' EXIT
+    trap 'rm -rf "$keys"; kill $sink 2>/dev/null || true; stop' EXIT
 }
 held() { # программа в карантине, сосед отвечает версией $1
     local page

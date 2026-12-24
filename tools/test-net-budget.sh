@@ -23,7 +23,7 @@ mkdir -p out
 work=$(mktemp -d out/test-net-budget.XXXXXX)
 python3 -I tools/net-sink.py "$work/sink" &
 sink=$!
-trap 'kill $sink; rm -rf -- "$work"' EXIT
+trap 'kill $sink || true; rm -rf -- "$work"' EXIT
 for ((i = 0; i < 50; i++)); do [[ -s $work/sink ]] && break; sleep 0.1; done
 read -r tcp udp _ <"$work/sink"
 sed -e "s/:SINK_TCP\"/:$tcp\"/; s/:SINK_UDP\"/:$udp\"/; s/SINK_TCP=SINK_TCP/SINK_TCP=$tcp/; s/SINK_UDP=SINK_UDP/SINK_UDP=$udp/; s/10.0.2.2:SINK_TCP/10.0.2.2:$tcp/" \
@@ -34,7 +34,7 @@ cp "$work/client.pub" "$work/authorized_keys"
 export WSOS_SSH_DIR=$work
 export ROOTFS=$rootfs MANIFEST=$work/manifest.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=300 APP_PORT=3000 TLS_PORT=3100
 start_server net-budget
-trap 'kill $sink $qemu 2>/dev/null; wait $qemu 2>/dev/null || true; rm -rf -- "$work"' EXIT
+trap 'kill $sink $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true; rm -rf -- "$work"' EXIT
 app=http://127.0.0.1:$((HOST_PORT + 2))
 hog=http://127.0.0.1:$((HOST_PORT + 3))
 console() {

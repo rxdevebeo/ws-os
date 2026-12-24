@@ -19,7 +19,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -su
     -addext subjectAltName=DNS:wsos.test -keyout "$secrets/tls/key.pem" -out "$secrets/tls/cert.pem" 2>/dev/null
 export ROOTFS=$rootfs SECRETS=$secrets MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 TLS_PORT=443
 WSOS_INIT="/bin/bun /app/load.js" WSOS_TLS_INIT="/bin/bun /app/tls-forge.js" start_server proxy-forge
-trap 'rm -rf "$secrets"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$secrets"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 tls_port=$((HOST_PORT + 3))
 get() {
     curl --silent --fail --max-time 20 --cacert "$secrets/tls/cert.pem" \

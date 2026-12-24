@@ -25,7 +25,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -su
     -addext subjectAltName=DNS:long.test,DNS:plain.test,DNS:busy.test -keyout "$secrets/tls/key.pem" -out "$secrets/tls/cert.pem" 2>/dev/null
 export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=manifests/long-answers.toml MEMORY=2G CPU=max TIMEOUT=600 APP_PORT=80 TLS_PORT=443
 start_server long-answers
-trap 'rm -rf "$secrets"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$secrets"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 http=$((HOST_PORT + 2)) https=$((HOST_PORT + 3))
 ask() { # ask СХЕМА ИМЯ ПУТЬ [ключи curl]
     local port=$http

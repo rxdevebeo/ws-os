@@ -40,13 +40,13 @@ ssh-keygen -q -t ed25519 -N "" -C wsos-test-embedded -f "$keys/host_ed25519"
 ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
 cp "$keys/client.pub" "$keys/authorized_keys"
 export WSOS_SSH_DIR=$keys
-trap 'rm -rf "$secrets" "$keys" out/host out/host.pub; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$secrets" "$keys" out/host out/host.pub; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 
 export ROOTFS=$rootfs SECRETS=$secrets MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 TLS_PORT=443
 # Канал терминатора меняют с другого ядра.
 export SMP=${SMP:-4} WSOS_ARM_DELAY_US=${WSOS_ARM_DELAY_US:-20}
 WSOS_INIT="/bin/bun /app/load.js" WSOS_TLS_INIT=/bin/wsos-tls start_server tls
-trap 'rm -rf "$secrets" "$keys" out/host out/host.pub; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$secrets" "$keys" out/host out/host.pub; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 tls_port=$((HOST_PORT + 3))
 https=(curl --silent --show-error --fail --max-time 20 --cacert "$secrets/tls/cert.pem"
     --resolve "wsos.test:$tls_port:127.0.0.1")

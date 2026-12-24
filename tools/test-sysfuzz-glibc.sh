@@ -50,7 +50,7 @@ echo "     seed $seed, $seconds с"
 # меняющего память (kernel/src/user/vm_audit.rs).
 export FEATURES=vm-audit
 start_server sysfuzz-glibc
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "$keys/client")
 console() { timeout 120 ssh "${ssh_opts[@]}" wsos@127.0.0.1 "$@" </dev/null; }
 

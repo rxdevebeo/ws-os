@@ -25,7 +25,7 @@ ssh-keygen -q -t ed25519 -N "" -C wsos-test-client -f "$keys/client"
 cp "$keys/client.pub" "$keys/authorized_keys"
 export WSOS_SSH_DIR=$keys
 export ROOTFS=$rootfs MEMORY=2G CPU=max SMP=2 TIMEOUT=300 APP_PORT=3000
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 app=http://127.0.0.1:$((HOST_PORT + 2))
 console() {
     timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \

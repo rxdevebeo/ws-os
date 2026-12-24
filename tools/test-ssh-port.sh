@@ -48,7 +48,7 @@ manifest "$work/closed.toml" "ssh_port = 2222" 'ssh_allow = ["198.51.100.0/24"]'
 export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/old.toml MEMORY=2G CPU=max TIMEOUT=$((2400 * slow)) \
     APP_PORT=3000 TLS_PORT=2222 DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img \
     FEATURES=short-trial QEMU_REBOOT=1 WSOS_TRUST_GATEWAY=0
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 p22=$((HOST_PORT + 1)) p2222=$((HOST_PORT + 3)) app_url=http://127.0.0.1:$((HOST_PORT + 2))
 console() { # console ПОРТ КОМАНДА...
     timeout 60 ssh -F /dev/null -p "$1" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \

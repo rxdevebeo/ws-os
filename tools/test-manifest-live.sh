@@ -172,7 +172,7 @@ sed 's/^volume = true$/volume = true\ncache_mib = 3\nlog_mib = 5/' "$work/b.toml
 
 export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/a.toml MEMORY=3G CPU=max SMP=2 TIMEOUT=600 APP_PORT=80 \
     DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 app_url=http://127.0.0.1:$((HOST_PORT + 2))
 ssh_opts=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
     -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client")

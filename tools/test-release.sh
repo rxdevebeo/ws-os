@@ -21,7 +21,7 @@ host_port=${url#http://}
 host=${host_port%%:*}
 port=${host_port##*:}
 tmp=$(mktemp -d)
-trap '[[ -n $qemu ]] && kill $qemu 2>/dev/null; jobs -p | xargs -r kill 2>/dev/null || true; rm -rf "$tmp"' EXIT
+trap '[[ -n $qemu ]] && kill $qemu 2>/dev/null || true; jobs -p | xargs -r kill 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 # Лимиты из kernel/src/config.rs.
 config_value() { awk -v name="$1:" '$3 == name { gsub(";", ""); print $NF }' kernel/src/config.rs; }

@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 source tools/env.sh
 source tools/qemu-server.sh
 export TIMEOUT=${TIMEOUT:-180}
-trap 'kill ${qemu:-} 2>/dev/null; wait ${qemu:-} 2>/dev/null || true' EXIT
+trap 'kill ${qemu:-} 2>/dev/null || true; wait ${qemu:-} 2>/dev/null || true' EXIT
 
 declare -A model_name=([e1000]=82540EM [e1000e]=82574L [igb]=82576)
 img=out/test-e1000.img

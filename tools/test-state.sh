@@ -33,7 +33,7 @@ slow=1
 
 source tools/qemu-server.sh
 export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=manifests/env.toml MEMORY=2G CPU=max TIMEOUT=$((300 * slow)) APP_PORT=3000 DATA_DISK=$work/data.img
-trap 'kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true; rm -rf "$keys" "$secrets"' EXIT
+trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true; rm -rf "$keys" "$secrets"' EXIT
 app=http://127.0.0.1:$((HOST_PORT + 2))
 echo "[127.0.0.1]:$((HOST_PORT + 1)) $(cut -d' ' -f1,2 "$keys/host_ed25519.pub")" >"$work/known_hosts"
 as() { # as КЛЮЧ команда… — данные из stdin

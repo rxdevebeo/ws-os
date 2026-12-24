@@ -12,7 +12,7 @@ export WSOS_RESTART=1
 source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/load-signal.toml MEMORY=3G CPU=max SMP=2 TIMEOUT=500 FEATURES=short-trial
 start_server load-signal
-trap 'kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 wait_log() {
     for ((i = 0; i < $2; i++)); do
         grep -aq "$1" "$log" && return 0

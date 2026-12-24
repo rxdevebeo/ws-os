@@ -49,7 +49,7 @@ manifest "$work/broken.toml" 15 3
 export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/plain.toml MEMORY=2G CPU=max TIMEOUT=$((2400 * slow)) \
     APP_PORT=3000 DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img \
     FEATURES=short-trial QEMU_REBOOT=1
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 p22=$((HOST_PORT + 1)) app_url=http://127.0.0.1:$((HOST_PORT + 2))
 console() { # console ПОРТ КОМАНДА...
     timeout 60 ssh -F /dev/null -p "$1" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \

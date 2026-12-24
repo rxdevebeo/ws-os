@@ -20,7 +20,7 @@ cp "$WSOS_TARGET_DIR/x86_64-unknown-none/release/hello" "$work/app/bin/hello"
 truncate -s 160M "$work/data.img"
 printf 'volume = true\n\n[program.hello]\ncommand = ["/bin/hello"]\nprofile = "unrestricted"\nrestart = false\n' >"$work/manifest.toml"
 export ROOTFS=$work/app MANIFEST=$work/manifest.toml MEMORY=1G TIMEOUT=300 DATA_DISK=$work/data.img
-trap 'kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 
 wait_log() {
     for ((i = 0; i < $2; i++)); do

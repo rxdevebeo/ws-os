@@ -288,7 +288,7 @@ run() {
         kill -TERM "$me" 2>/dev/null
     ) &
     guard=$!
-    trap 'pkill -P $guard 2>/dev/null; kill $guard 2>/dev/null; down; git worktree remove --force "$src" 2>/dev/null' EXIT
+    trap 'pkill -P $guard 2>/dev/null || true; kill $guard 2>/dev/null || true; down; git worktree remove --force "$src" 2>/dev/null || true' EXIT
     trap 'exit 130' INT TERM
     local t0=$SECONDS
     up "$t"

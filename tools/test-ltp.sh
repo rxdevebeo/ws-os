@@ -44,7 +44,7 @@ export WSOS_SSH_DIR=$work
 truncate -s 256M "$work/data.img"
 export ROOTFS=$root MANIFEST=$work/manifest.toml MEMORY=1G CPU=max TIMEOUT=120 DATA_DISK=$work/data.img
 start_server ltp
-trap 'kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true; rm -rf -- "$work"' EXIT
+trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true; rm -rf -- "$work"' EXIT
 console() {
     timeout 90 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$work/client" wsos@127.0.0.1 "$@" </dev/null

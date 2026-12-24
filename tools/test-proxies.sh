@@ -30,7 +30,7 @@ export WSOS_SSH_DIR=$keys
 source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/proxies.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 WSOS_TRUST_GATEWAY=0
 start_server proxies
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 app_port=$((HOST_PORT + 2))
 console() {
     timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \

@@ -21,7 +21,7 @@ truncate -s 160M "$work/data.img"
 export WSOS_SSH_DIR=$keys ROOTFS=$rootfs MANIFEST=manifests/noexec.toml MEMORY=3G CPU=max TIMEOUT=400 \
     APP_PORT=3000 TLS_PORT=3100 DATA_DISK=$work/data.img
 start_server noexec
-trap 'rm -rf "$keys"; kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
+trap 'rm -rf "$keys"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
 strict=http://127.0.0.1:$((HOST_PORT + 2))
 free=http://127.0.0.1:$((HOST_PORT + 3))
 console() {
