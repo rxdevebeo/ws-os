@@ -360,6 +360,18 @@ fn proxy_claims_dropped_from_requests_only() {
     assert!(r.fields(resp).any(|(n, _)| n == b"X-Accel-Buffering"));
 }
 
+/// После 204 с `chunked` соединение с программой не переиспользуется: её «0»
+/// стал бы началом следующего ответа.
+#[test]
+fn a_chunked_204_ends_the_connection() {
+    let close = |status: &str, method| {
+        let head = format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n");
+        parse_response(head.as_bytes(), method).unwrap().upstream_close
+    };
+    assert!(close("204 No Content", Method::Get));
+    assert!(!close("200 OK", Method::Get) && !close("200 OK", Method::Head));
+}
+
 #[test]
 fn responses() {
     let ok = |s: &str, m| parse_response(s.as_bytes(), m).unwrap().body;

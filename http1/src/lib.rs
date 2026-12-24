@@ -1042,7 +1042,11 @@ fn response(
                     .any(|&(a, b)| head[a..b].eq_ignore_ascii_case(name))
         })
         .collect();
-    let upstream_close = f.close || (status_line.starts_with(b"HTTP/1.0 ") && !f.keep_alive);
+    // У 204 тела нет, а `chunked` обещает его: кто-то пришлёт «0», и он стал бы
+    // началом следующего ответа в этом соединении.
+    let upstream_close = f.close
+        || (status_line.starts_with(b"HTTP/1.0 ") && !f.keep_alive)
+        || (status == 204 && f.chunked);
     Ok(Response {
         status,
         body,
