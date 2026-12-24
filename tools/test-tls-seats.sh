@@ -5,6 +5,8 @@
 #   seats    160 адресов: keep-alive с редкими запросами, заняты все места
 #   many     200 адресов без ключа kernel_heap_kib: мест хватает всем, никто не
 #            вытеснен
+#   crowd    то же с 1000 адресов: таблица терминатора в тысячу мест, машина с 8 ГБ;
+#            только по имени (CASES=crowd)
 #   low      60 адресов без ключа на машине с 1 ГБ, программа с портом — с
 #            полной кучей
 #   heap     то же, что seats, при куче ядра 8 МиБ: она кончается раньше мест
@@ -41,6 +43,7 @@ run() {
     local log=out/test-tls-seats-$case.log img=out/test-tls-seats-$case.img
     case $case in
         many) seats=200 ;;
+        crowd) seats=1000 kind=many memory=8G ;;
         low) seats=60 kind=many memory=1G ;;
         tunnels) seats=150 ;;
         one | few) addrs=1 kind=streams ;;
@@ -66,7 +69,7 @@ read -ra cases <<<"${CASES:-seats many low heap events streams one few tunnels}"
 for case in "${cases[@]}"; do
     manifest=manifests/tls-seats.toml
     case $case in
-        many | low) manifest=$auto ;;
+        many | crowd | low) manifest=$auto ;;
         heap | few) manifest=$small ;;
     esac
     env "${env[@]}" SECRETS="$secrets" ROOTFS="$rootfs" MANIFEST=$manifest OUT=out/test-tls-seats-$case.img tools/build.sh >/dev/null ||

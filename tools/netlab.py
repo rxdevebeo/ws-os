@@ -174,7 +174,8 @@ class Lab:
         self.sock.sendto(dst + LAB_MAC + struct.pack("!H", ethertype) + payload, self.qemu)
 
     def client(self, n):
-        return f"{self.client_prefix}{n}"
+        """Адрес клиента `n`; дальше 255 — из сети для замеров 198.18.0.0/15."""
+        return f"{self.client_prefix}{n}" if n < 256 else f"198.18.{n >> 8}.{n & 255}"
 
     def send_ip(self, src, proto, payload, dst=None):
         dst = dst or self.guest_ip
@@ -1947,8 +1948,15 @@ def tlsseats(lab):
     events.begin("/sse?gap=3&n=1000")
     if case == "streams":
         return tls_streams(lab, check, failures, events)
-    # Чужие адреса: сначала открываются, потом запросы по кругу.
+    # Чужие адреса: сначала открываются, потом запросы по кругу. Номера 201–250 —
+    # новых клиентов.
     held, due, left = {}, {}, []
+    # Тысяча адресов — реже: 100 запросов в секунду под эмуляцией — перегрузка,
+    # и отказывает уже входная точка. Молчащих терминатор закрывает через 75 с.
+    pause = max(10, count // 20)
+
+    def crowd(n):
+        return lab.client(n if n <= 200 else n + 100)
 
     def answer(c):
         """Код последнего ответа."""
@@ -1962,12 +1970,12 @@ def tlsseats(lab):
                 held.pop(n).tcp.close()
             if n in held and time.monotonic() >= due[n]:
                 held[n].begin("/sse?gap=3&n=1000" if case == "events" else "/")
-                due[n] = time.monotonic() + {"events": 3600, "heap": 3}.get(case, 10)
+                due[n] = time.monotonic() + {"events": 3600, "heap": 3}.get(case, pause)
         lab.pump(0.05)
 
     def take(numbers):
         """Открывает соединения с адресов `numbers` одновременно."""
-        fresh = {n: TlsH1(lab, lab.client(n)) for n in numbers}
+        fresh = {n: TlsH1(lab, crowd(n)) for n in numbers}
         for c in fresh.values():
             c.tcp.syn()
         end = time.monotonic() + 10
