@@ -10,7 +10,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// не нехватка: в счёт не идёт.
 pub const MIN_SPAN_US: u64 = 50;
 
-/// Младшие биты слова — число ждущих, остальные — начало ожидания, мкс.
+/// Младшие биты слова — число ждущих, остальные — начало ожидания, мкс, а
+/// когда не ждёт никто — конец прошлого.
 const COUNT_BITS: u32 = 16;
 const COUNT: u64 = (1 << COUNT_BITS) - 1;
 
@@ -28,14 +29,16 @@ impl Gauge {
         }
     }
 
-    /// Ещё один поток начал ждать.
+    /// Ещё один поток начал ждать. `now` прочитано до отметки, и другие могли
+    /// за это время подождать и закончить: новое ожидание начинается не раньше
+    /// конца прошлого, иначе то же время посчиталось бы дважды.
     pub fn enter(&self, now: u64) {
         let _ = self
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
                 debug_assert!(s & COUNT != COUNT);
                 Some(if s & COUNT == 0 {
-                    now << COUNT_BITS | 1
+                    now.max(s >> COUNT_BITS) << COUNT_BITS | 1
                 } else {
                     s + 1
                 })
@@ -48,7 +51,7 @@ impl Gauge {
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |s| match s & COUNT {
                 0 => None,
-                1 => Some(0),
+                1 => Some(now.max(s >> COUNT_BITS) << COUNT_BITS),
                 _ => Some(s - 1),
             });
         if let Ok(s) = before
