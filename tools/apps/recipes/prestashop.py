@@ -54,7 +54,7 @@ register_shutdown_function(function () use ($e, $mark, $version) {
     file_put_contents($mark, $version);
     exit(0); // переименовать каталог панели установщик не смог: он неизменяем
 });
-$host = parse_url($e('SITE_URL'), PHP_URL_HOST) . ':' . parse_url($e('SITE_URL'), PHP_URL_PORT);
+$host = parse_url($e('SITE_URL'), PHP_URL_HOST);
 $argv = $_SERVER['argv'] = ['index_cli.php', "--domain=$host", "--db_server={$e('DB_HOST')}:{$e('DB_PORT')}", "--db_name={$e('DB_NAME')}", "--db_user={$e('DB_USER')}", "--db_password={$e('DB_PASSWORD')}", '--db_create=0', '--db_clear=0', '--name=Stand', '--email=r@example.com', "--password={$e('ADMIN_PASSWORD')}", '--language=en', '--country=us', '--ssl=0', '--rewrite=0', '--fixtures=0', '--send_email=0'];
 $_SERVER['argc'] = $argc = count($argv);
 chdir($root . '/install');

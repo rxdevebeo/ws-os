@@ -8,7 +8,7 @@ class Recipe(PhpApp):
     stored = ("/data/config.php",)
     links = {"config.php": "/data/config.php", "cache": "/data/cache", "store": "/data/store", "files": "/data/files", "images/avatars/upload": "/data/avatars"}
     dirs = ("/data/cache", "/data/store", "/data/files", "/data/avatars")
-    deny = "#^/(config|common)\\.php|^/(cache|files|store|includes|phpbb|vendor|config)/#"
+    deny = "#^/(config|common)\\.php|^/(cache|files|store|includes|phpbb|vendor|config)/|^/(styles|adm/style|ext)/.*\\.html$#"
     writable = True
 
     def build(self, b):

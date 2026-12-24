@@ -20,14 +20,15 @@
 
 Рецепт сервиса — recipes/ИМЯ.py, класс Recipe(App). Вариант l — данные на
 машине WS-OS, p — внешние база и очередь; обе программы запускают один код.
-Программы получают внешние порты с 3001 с шагом 5.
+Программы получают внешние порты с 3001 с шагом 5. У групп PHP наружу смотрит порт 80:
+каждый вариант — сайт ИМЯ-ВАРИАНТ.apps.test, файлы сайта отдаёт входная точка.
 
 Шаги run: main — установка и основной сценарий; restart — перезапуск каждой
 программы; services — перезапуск баз; cut — обрыв до баз на 30 с; long — на
 5 минут; reset — сброс питания; denied — отказы защиты в логе. Во время сбоев
 в каждый сервис идёт запись; подтверждённая запись не должна пропасть.
 """
-import contextlib, copy
+import contextlib, copy, socket
 import argparse, concurrent.futures as cf, fcntl, hashlib, http.cookiejar, importlib.util, inspect, json, os, pathlib, re, shutil
 import subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 
@@ -35,6 +36,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 WORK = pathlib.Path(os.environ.get("APPS_WORK", "/srv/apps"))
 REPO = HERE.parent.parent
 SUT, DB, NAME = os.environ.get("APPS_SUT", "10.78.1.10"), "10.78.1.20", "db.apps.test"
+DOMAIN = "apps.test"
 PORTS = {"pg": 5432, "mariadb": 3306, "mysql": 3307, "valkey": 6379, "rabbit": 5672, "mongo": 27017,
          "opensearch": 9200, "elastic": 9201, "smtp": 1025}
 TLS_PORTS = {"valkey": 6380, "rabbit": 5671}
@@ -63,6 +65,14 @@ GROUPS = {
     "obs": "prometheus victoriametrics loki tempo jaeger openbao pocketid beszel syncthing adguard",
     "php1": "wordpress woocommerce joomla drupal phpbb flarum bookstack grav dokuwiki",
 }
+
+
+def lookup(host, *rest, at=socket.getaddrinfo, **more):
+    """Имена сайтов — на машину WS-OS: сервер стенда своего DNS не спрашивает."""
+    return at(SUT if isinstance(host, str) and host.endswith("." + DOMAIN) and host != NAME else host, *rest, **more)
+
+
+socket.getaddrinfo = lookup
 
 
 def password():
@@ -251,6 +261,7 @@ class App:
     versions = ("", "")
     services = ()
     variants = ("l", "p")
+    static = ""     # каталог файлов сайта в сборке: их отдаёт входная точка по имени ИМЯ-ВАРИАНТ.apps.test
     public = False  # есть ли вариант T; без него сервис и на шаге public идёт частной сетью
     alone = False   # базу варианта l открывает только один процесс: при живой замене прежний останавливается первым
     dns = False     # сервису нужны имена и без варианта T
@@ -266,6 +277,10 @@ class App:
     guest = False
 
     def build(self, b): ...
+
+    # {путь: каталог внутри static} — файлы, у которых адрес не совпадает с именем.
+    def locations(self, code):
+        return {}
 
     # {суффикс: ключи манифеста}; "" — сама программа, она получает порт
     # {PORT}. Ключ job = True — задание. env — словарь.
@@ -331,6 +346,21 @@ def layout(group):
     return out
 
 
+def site(app, v, port):
+    """Адрес сервиса. С секцией server порты программ наружу не выходят, поэтому
+    у группы с файлами сайта имена есть у всех."""
+    return f"http://{app.name}-{v}.{DOMAIN}" if app.static else f"http://{SUT}:{port}"
+
+
+def server(app, v, code):
+    """Секция server сервиса и его location."""
+    here, name = f"/app/{app.name}/{app.static}", f"{app.name}-{v}"
+    text = f'[server.{name}]\nserver_name = ["{name}.{DOMAIN}"]\nroot = "{here}"\ntry_files = "$uri @{name}"\n'
+    for n, (path, to) in enumerate(app.locations(code).items()):
+        text += f'\n[location.{name}-{n}]\nserver = "{name}"\npath = "{path}"\nalias = "{here}/{to}"\ntry_files = "$uri @{name}"\n'
+    return text
+
+
 # База вариантов l: одна на группу. Пользователи — из init.sql выпуска.
 MARIADB = """
 [job.mariadb-seed]
@@ -380,14 +410,21 @@ def manifest(group, apps, public, old=False):
         text.insert(0, "gateway_rate_per_ip = 1000000\ngateway_burst_per_ip = 2000000\ngateway_conns_per_ip = 64\n")
     if local_mariadb(apps):
         text.append(MARIADB)
+    plain = {n for n in apps if not load(n).static}
+    if plain and len(plain) < len(apps):
+        sys.exit(f"без static в группе с именами сайтов: {' '.join(sorted(plain))}")
+    if not plain:
+        text.append(f'[server.probe]\nserver_name = ["probe.{DOMAIN}"]\ndefault_server = true\nproxy_pass = "probe"\n')
     always = b"restart_always" in (WORK / "wsos").read_bytes() if (WORK / "wsos").exists() else True
     for (name, v), (app, port, db) in layout(group).items():
         if name not in apps:
             continue
         wide = public and app.public
         app.target = target = Target(wide)
-        app.pw, app.db, app.port, app.site = pw, db, port, f"http://{SUT}:{port}"
+        app.pw, app.db, app.port, app.site = pw, db, port, site(app, v, port)
         app.version = app.versions[0 if old else 1]
+        if app.static:
+            text.append(server(app, v, WORK / "files" / name / app.version))
         for suffix, keys in app.programs(v).items():
             keys = dict(keys)
             kind = "job" if keys.pop("job", False) else "program"
@@ -533,9 +570,9 @@ TRACED = 32
 
 
 CYCLE = {
-    "old": ["deploy --old", "run --steps main,restart,services,cut,reset,denied"],
+    "old": ["deploy --old", "run --old --steps main,restart,services,cut,reset,denied"],
     "live": ["deploy --live", "run --steps main,denied"],
-    "back": ["rollback", "run --steps main"],
+    "back": ["rollback", "run --old --steps main"],
     "new": ["deploy --live", "run --steps main,long,denied"],
     "public": ["deploy --public --live", "run --public --steps main,services,denied"],
 }
@@ -616,7 +653,7 @@ class State:
     def __init__(self, app, v, port, db):
         self.app, self.v, self.db, self.pw = app, v, db, password()
         self.admin = "Stand-" + self.pw[:20]
-        self.url = f"http://{SUT}:{port}"
+        self.url = site(app, v, port)
         self.http = Http(self.url)
         self.id = f"{app.name}-{v}"
         self.file = WORK / "state" / f"{self.id}.json"
@@ -763,7 +800,8 @@ NGINX = """upstream app {{
 server {{
     listen {sut}:{port} backlog=4096;
     client_max_body_size 64m;
-    location / {{
+    {files}
+    location {place} {{
         proxy_pass http://app;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
@@ -778,7 +816,7 @@ server {{
 def host(group, args):
     """Сервис на Linux: файлы, база и окружение выпуска, снаружи nginx."""
     (name, v), (app, port, db) = next(i for i in layout(group).items() if i[0] == (args.only, args.variant))
-    app.target, app.pw, app.db, app.port, app.site = Target(False), password(), db, port, f"http://{SUT}:{port}"
+    app.target, app.pw, app.db, app.port, app.site = Target(False), password(), db, port, site(app, v, port)
     version = app.version = app.versions[1]
     root, own, code = WORK / "host" / f"{name}-{v}", port + 20000, WORK / "files" / name / version
     shutil.rmtree(root, ignore_errors=True)
@@ -788,7 +826,11 @@ def host(group, args):
     count = app.programs(v)[""].get("instances", 1)
     # Без max_fails=0 запрос до старта программы выключил бы все экземпляры на 10 с.
     servers = " ".join(f"server 127.0.0.1:{own + i} max_fails=0;" for i in range(count))
-    pathlib.Path("/etc/nginx/conf.d/app.conf").write_text(NGINX.format(sut=SUT, port=port, servers=servers))
+    # Файлы сайта — как у WS-OS: из того же каталога, минуя PHP.
+    files = f"root {code}/{app.static}; location / {{ try_files $uri @app; }}" if app.static else ""
+    for path, to in app.locations(code).items() if app.static else ():
+        files += f" location {path} {{ alias {code}/{app.static}/{to}; }}"
+    pathlib.Path("/etc/nginx/conf.d/app.conf").write_text(NGINX.format(sut=SUT, port=80 if app.static else port, servers=servers, files=files, place="@app" if app.static else "/"))
     subprocess.run(["systemctl", "reload-or-restart", "nginx"], check=True)
     run = []
     for suffix, keys in sorted(app.programs(v).items(), key=lambda i: (not i[1].get("job"), i[0] == "")):
@@ -817,7 +859,7 @@ def host(group, args):
 def bench(group, args):
     """Нагрузка wrk на запрос, которым рецепт ищет свою запись: 1, 16 и 64 соединения."""
     (name, v), (app, port, db) = next(i for i in layout(group).items() if i[0] == (args.only, args.variant))
-    app.target, app.pw, app.db, app.port, app.site = Target(False), password(), db, port, f"http://{SUT}:{port}"
+    app.target, app.pw, app.db, app.port, app.site = Target(False), password(), db, port, site(app, v, port)
     s = State(app, v, port, db)
     s.memo = {}
     ready(s, 900)
@@ -827,14 +869,16 @@ def bench(group, args):
     if not app.has(s, "bench1"):
         sys.exit("запись не найдена")
     q = s.http.last
-    headers = {**dict(q.header_items()), "Host": f"{SUT}:{port}"}
+    headers = {**dict(q.header_items()), "Host": urllib.parse.urlsplit(app.site).netloc}
+    # wrk ищет имя в DNS, а его там нет: адрес — машины, имя — в заголовке.
+    url = q.full_url.replace(app.site, f"http://{SUT}" if app.static else app.site, 1)
     if app.guest:
         headers.pop("Cookie", None)
     a = s.http("GET", q.full_url, headers=dict(q.headers))
     flags = sum((["-H", f"{k}: {x}"] for k, x in headers.items()), [])
     for c in 1, 16, 64:
         for seconds in 5, args.seconds:  # первый прогон — прогрев
-            out = subprocess.run(["wrk", "-t", str(min(c, 4)), "-c", str(c), "-d", str(seconds), "--timeout", "30s", "--latency", *flags, q.full_url], capture_output=True, text=True, check=True).stdout
+            out = subprocess.run(["wrk", "-t", str(min(c, 4)), "-c", str(c), "-d", str(seconds), "--timeout", "30s", "--latency", *flags, url], capture_output=True, text=True, check=True).stdout
         unit = {"us": 0.001, "ms": 1, "s": 1000, "m": 60000}
         ms = {p: float(x) * unit[u] for p, x, u in re.findall(r"^ +(50|99)% +([\d.]+)(us|ms|s|m) *$", out, re.M)}
         bad = re.search(r"Non-2xx or 3xx responses: (\d+)", out)
@@ -945,13 +989,33 @@ def programs_path(line):
     return m[1] if m else "?"
 
 
+def files(s, code):
+    """Файл сайта приходит целиком и от входной точки, а закрытое — не приходит."""
+    tree = code / s.app.static
+    for end in "css", "js":
+        found = next((p for p in sorted(tree.rglob(f"*.{end}")) if p.stat().st_size and re.fullmatch(r"[\w./-]+", str(p.relative_to(tree)))), None)
+        if found:
+            break
+    else:
+        found = next(p for p in sorted(tree.rglob("*")) if p.is_file() and p.stat().st_size)
+    guest = Http(s.url)
+    path = "/" + urllib.parse.quote(str(found.relative_to(tree)))
+    a = guest("GET", path)
+    if a.body != found.read_bytes() or "X-Powered-By" in a.headers:
+        raise Failed(f"{path}: не файл сайта, а {a.plain[:100]}")
+    for path in "/_stand/router.php", "/_stand/setup.php", "/composer.json", "/.env":
+        a = guest("GET", path, ok=None)
+        if a.status == 200 and ("<?php" in a.text or '"require"' in a.text or "DB_" in a.text):
+            raise Failed(f"{path}: виден исходник")
+
+
 def run(group, args):
     names = chosen(group, args)
     states = []
     for (name, v), (app, port, db) in layout(group).items():
         if name in names and (args.variant or v) == v and (app.public or not args.public):
             app = copy.copy(app)  # у варианта свои адреса и порт
-            app.target, app.pw, app.db, app.port, app.site = Target(args.public), password(), db, port, f"http://{SUT}:{port}"
+            app.target, app.pw, app.db, app.port, app.site = Target(args.public), password(), db, port, site(app, v, port)
             states.append(State(app, v, port, db))
     steps = args.steps.split(",")
     results = {s.id: {} for s in states}
@@ -972,6 +1036,8 @@ def run(group, args):
         s.save()
         s.app.main(s)
         s.app.write(s, "first" + os.urandom(3).hex())
+        if s.app.static:
+            files(s, WORK / "files" / s.app.name / s.app.versions[0 if args.old else 1])
 
     if "main" in steps:
         # Первая установка: задания всех сервисов идут разом и делят процессор и

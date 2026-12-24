@@ -20,7 +20,7 @@ class Recipe(PhpApp):
 $e = fn($n) => getenv($n);
 $root = dirname(__DIR__);
 chdir($root);
-$extra = ['trusted_domains' => ['10.78.1.10', '10.78.1.11', '127.0.0.1'], 'trusted_proxies' => ['127.0.0.1'], 'overwrite.cli.url' => $e('SITE_URL'), 'updatechecker' => false, 'appstoreenabled' => false, 'log_type' => 'errorlog', 'check_for_working_htaccess' => false, 'connectivity_check_domains' => [], 'has_internet_connection' => false];
+$extra = ['trusted_domains' => ['*.apps.test', '127.0.0.1'], 'trusted_proxies' => ['127.0.0.1'], 'overwrite.cli.url' => $e('SITE_URL'), 'updatechecker' => false, 'appstoreenabled' => false, 'log_type' => 'errorlog', 'check_for_working_htaccess' => false, 'connectivity_check_domains' => [], 'has_internet_connection' => false];
 if ($e('REDIS_HOST')) {
     $tls = $e('DB_CA') ? ['ssl_context' => ['cafile' => $e('DB_CA'), 'verify_peer' => true]] : [];
     $extra += ['memcache.local' => '\OC\Memcache\APCu', 'memcache.distributed' => '\OC\Memcache\Redis', 'memcache.locking' => '\OC\Memcache\Redis',

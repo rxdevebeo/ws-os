@@ -21,7 +21,12 @@ class Recipe(PhpApp):
     links = {"var": "/data/var", "pub/media": "/data/media", "app/etc/env.php": "/data/env.php"}
     dirs = ("/data/var", "/data/media")
     php = ("memory_limit=1G",)
-    rules = "$path = preg_replace('#^/static/version\\d+/#', '/static/', $path); if (str_starts_with($path, '/static/') && is_file($root . $path)) { $t = ['css' => 'text/css', 'js' => 'text/javascript', 'svg' => 'image/svg+xml', 'html' => 'text/html', 'json' => 'application/json'][pathinfo($path, PATHINFO_EXTENSION)] ?? 'application/octet-stream'; header('Content-Type: ' . $t); readfile($root . $path); return true; }"
+    # Входная точка отдаёт версию этого выпуска; страница прежнего просит прежнюю.
+    rules = "if (preg_match('#^/static/version\\d+(/.*)$#', $path, $m)) { header('Location: /static' . str_replace('%2F', '/', rawurlencode($m[1])), true, 302); return true; }"
+
+    def locations(self, code):
+        version = code / "pub/static/deployed_version.txt"
+        return {f"/static/version{version.read_text().strip()}/": "static/"} if version.exists() else {}
     memory = 1024
     writable = True
     names = 40000

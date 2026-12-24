@@ -19,7 +19,7 @@ class Recipe(PhpApp):
     def env(self, v):
         e = super().env(v)
         return e | {"DRUPAL_DB_HOST": e["DB_HOST"], "DRUPAL_DB_NAME": self.name, "DRUPAL_DB_USER": self.name, "DRUPAL_DB_PASSWORD": self.pw,
-                    "DRUPAL_ADMIN_PASSWORD": e["ADMIN_PASSWORD"], "DRUPAL_HOSTS": "10.78.1.10,127.0.0.1"}
+                    "DRUPAL_ADMIN_PASSWORD": e["ADMIN_PASSWORD"], "DRUPAL_HOSTS": self.site.split("/")[2].split(":")[0] + ",127.0.0.1"}
 
     def form(self, s, path, form_id, **values):
         a = s.http("GET", path)

@@ -11,6 +11,8 @@ class Recipe(PhpApp):
     deny = "#^/(config|tmp|core|lang|vendor|console)(/|$)#"
     php = ("memory_limit=384M",)
     memory = 512
+    # Установка пишет настройки Apache и значок в каталог кода, не спрашивая прав.
+    usual = r"sealed: write to /app/matomo/(\w+/\.htaccess|favicon\.ico|robots\.txt) refused"
 
     def build(self, b):
         b.unpack(f"https://builds.matomo.org/matomo-{b.v}.tar.gz")

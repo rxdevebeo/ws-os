@@ -13,6 +13,7 @@ class Recipe(PhpApp):
     rules = "if (str_starts_with($path, '/api/v1/')) { $_SERVER['REDIRECT_URL'] = $path; $path = '/api/v1/index.php'; }"
     php = ("memory_limit=256M",)
     names = 20000
+    kinds = ("tpl",)          # шаблоны интерфейса разбирает браузер
 
     def build(self, b):
         b.unpack(f"https://github.com/espocrm/espocrm/releases/download/{b.v}/EspoCRM-{b.v}.zip", to="x")

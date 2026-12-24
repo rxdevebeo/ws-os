@@ -27,7 +27,7 @@ $over(__DIR__ . '/packages', '/data/core-packages'); $over(__DIR__ . '/config', 
 $new && touch($conf);
 file_put_contents('/data/config.core.php', "<?php\ndefine('MODX_CORE_PATH', '$root/core/');\ndefine('MODX_CONFIG_KEY', 'config');\n");
 wsos_copy(__DIR__ . '/setup', $root . '/setup');
-$host = parse_url($e('SITE_URL'), PHP_URL_HOST) . ':' . parse_url($e('SITE_URL'), PHP_URL_PORT);
+$host = parse_url($e('SITE_URL'), PHP_URL_HOST);
 $x = ['database_type' => 'mysql', 'database_server' => $e('DB_HOST') . ';port=' . $e('DB_PORT'), 'database' => $e('DB_NAME'), 'database_user' => $e('DB_USER'), 'database_password' => $e('DB_PASSWORD'), 'database_connection_charset' => 'utf8mb4', 'database_charset' => 'utf8mb4', 'database_collation' => 'utf8mb4_general_ci', 'table_prefix' => 'modx_',
     'https_port' => '443', 'http_host' => $host, 'cache_disabled' => '0', 'inplace' => '1', 'unpacked' => '0', 'language' => 'en', 'cmsadmin' => 'root1', 'cmspassword' => $e('ADMIN_PASSWORD'), 'cmsadminemail' => 'r@example.com', 'core_path' => "$root/core/", 'context_mgr_path' => "$root/manager/", 'context_mgr_url' => '/manager/',
     'context_connectors_path' => "$root/connectors/", 'context_connectors_url' => '/connectors/', 'context_web_path' => "$root/", 'context_web_url' => '/', 'remove_setup_directory' => '0'];
