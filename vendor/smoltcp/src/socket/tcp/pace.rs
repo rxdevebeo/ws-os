@@ -80,7 +80,8 @@ impl Pace {
             self.rate = 0;
             return;
         }
-        let least = window as u64 * 5 / 4 / u64::from(srtt);
+        // Without congestion control the window is unlimited.
+        let least = (window as u64).saturating_mul(5) / 4 / u64::from(srtt);
         self.rate = (best * GAIN.0 / GAIN.1).max(least).max(1);
         let segments = (BURST_SEGMENTS * mss) as u64 * 1000 / self.rate;
         self.burst = Duration::from_micros(BURST_US.max(segments));
