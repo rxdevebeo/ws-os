@@ -14,6 +14,36 @@ use wsos_http1::Chunked;
 
 pub type Res<T> = Result<T, String>;
 
+/// Почему запрос остался без ответа.
+#[derive(Debug, PartialEq)]
+pub enum Failed {
+    /// Соединения не было: сервер запроса не получал.
+    Unsent(String),
+    /// Запрос мог дойти.
+    Sent(String),
+}
+
+impl Failed {
+    fn sent(e: String) -> Failed {
+        Failed::Sent(e)
+    }
+}
+
+/// До отправки все отказы — строки.
+impl From<String> for Failed {
+    fn from(e: String) -> Failed {
+        Failed::Unsent(e)
+    }
+}
+
+impl From<Failed> for String {
+    fn from(e: Failed) -> String {
+        match e {
+            Failed::Unsent(e) | Failed::Sent(e) => e,
+        }
+    }
+}
+
 pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -292,7 +322,7 @@ impl Http {
         headers: &[(&str, &str)],
         body: Option<(&str, &[u8])>,
     ) -> Res<Resp> {
-        self.request_within(method, url, headers, body, Limits::default())
+        Ok(self.request_within(method, url, headers, body, Limits::default())?)
     }
 
     /// [`Http::request`] в пределах `limits`.
@@ -303,9 +333,9 @@ impl Http {
         headers: &[(&str, &str)],
         body: Option<(&str, &[u8])>,
         limits: Limits,
-    ) -> Res<Resp> {
+    ) -> Result<Resp, Failed> {
         let (host, mut s) = self.send(method, url, headers, body, limits)?;
-        read_whole(&host, &mut *s, method)
+        read_whole(&host, &mut *s, method).map_err(Failed::sent)
     }
 
     /// Как [`Http::request_within`], но возвращается с заголовками ответа:
@@ -317,9 +347,9 @@ impl Http {
         headers: &[(&str, &str)],
         body: Option<(&str, &[u8])>,
         limits: Limits,
-    ) -> Res<Reply> {
+    ) -> Result<Reply, Failed> {
         let (host, stream) = self.send(method, url, headers, body, limits)?;
-        Reply::read(host, stream, method == "HEAD")
+        Reply::read(host, stream, method == "HEAD").map_err(Failed::sent)
     }
 
     /// Соединяется и отправляет запрос; имя хоста — для ошибок.
@@ -330,11 +360,11 @@ impl Http {
         headers: &[(&str, &str)],
         body: Option<(&str, &[u8])>,
         limits: Limits,
-    ) -> Res<(String, Box<dyn Stream>)> {
+    ) -> Result<(String, Box<dyn Stream>), Failed> {
         let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
             (_, Some(rest)) => (false, rest),
-            _ => return Err("the address is not http:// or https://".into()),
+            _ => return Err(Failed::Unsent("the address is not http:// or https://".into())),
         };
         let (authority, path) = rest
             .find('/')
@@ -356,24 +386,24 @@ impl Http {
                 .any(|(n, v)| n.is_empty() || bad(n, false) || n.contains(':') || bad(v, true))
             || body.is_some_and(|(kind, _)| bad(kind, true))
         {
-            return Err("bad request line or header".into());
+            return Err(Failed::Unsent("bad request line or header".into()));
         }
         let port = if tls { 443 } else { 80 };
         let (host, tcp) = if limits.public_only {
             let host = authority.split(':').next().unwrap_or("");
             if host.parse::<Ipv4Addr>().is_ok() {
-                return Err(format!("{host}: a name is expected, not an address"));
+                return Err(format!("{host}: a name is expected, not an address").into());
             }
             let (host, tcp) = connect_with(authority, port, |h| public(h, resolve(h)?))?;
             // Имя указывает на саму машину: её входная точка доверяла бы нам.
             match (tcp.local_addr(), tcp.peer_addr()) {
                 (Ok(own), Ok(peer)) if own.ip() != peer.ip() => (host, tcp),
-                _ => return Err(format!("{host}: points to this machine")),
+                _ => return Err(format!("{host}: points to this machine").into()),
             }
         } else {
             connect(authority, port)?
         };
-        let tcp = Timed {
+        let mut tcp = Timed {
             tcp,
             until: Instant::now() + limits.deadline,
             silence: limits.silence,
@@ -381,8 +411,12 @@ impl Http {
         let mut s: Box<dyn Stream> = if tls {
             let name =
                 ServerName::try_from(host.to_string()).map_err(|_| format!("{host}: bad name"))?;
-            let conn = rustls::ClientConnection::new(self.config.clone(), name)
+            let mut conn = rustls::ClientConnection::new(self.config.clone(), name)
                 .map_err(|e| format!("TLS: {e}"))?;
+            // Рукопожатие — до запроса: пока оно не прошло, запрос не ушёл.
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).map_err(|e| format!("{host}: {e}"))?;
+            }
             Box::new(rustls::StreamOwned::new(conn, tcp))
         } else {
             Box::new(tcp)
@@ -428,7 +462,7 @@ impl Http {
                 let stream = Refused { stream: s, error: Some(e) };
                 Ok((host.to_string(), Box::new(stream)))
             }
-            Err(e) => Err(format!("{host}: {e}")),
+            Err(e) => Err(Failed::Sent(format!("{host}: {e}"))),
         }
     }
 }
@@ -989,6 +1023,24 @@ mod tests {
         (authority, handle)
     }
 
+    /// Сервер без TLS рукопожатия не пройдёт: запроса он не получил.
+    #[test]
+    fn a_failed_handshake_is_not_a_sent_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hello = [0; 5];
+            s.read_exact(&mut hello).unwrap();
+            s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
+        });
+        let http = Http::new("test", rustls::RootCertStore::empty()).unwrap();
+        let url = format!("https://127.0.0.1:{port}/");
+        let e = http.request_within("GET", &url, &[], None, Limits::default());
+        assert!(matches!(e, Err(Failed::Unsent(_))), "{:?}", e.err());
+        server.join().unwrap();
+    }
+
     #[test]
     fn only_addresses_of_the_internet_are_public() {
         for ip in [
@@ -1026,6 +1078,7 @@ mod tests {
         };
         let error = http()
             .request_within("GET", "https://127.0.0.1/", &[], None, limits)
+            .map_err(String::from)
             .unwrap_err();
         assert!(error.contains("a name is expected"), "{error}");
     }
@@ -1483,7 +1536,7 @@ mod tests {
             let body = Some(("text/plain", &body[..]));
             let case = format!("tls {tls}, by parts {by_parts}");
             let got = if by_parts {
-                http.begin("POST", &url, &[], body, Limits::default()).map(|mut reply| {
+                http.begin("POST", &url, &[], body, Limits::default()).map_err(String::from).map(|mut reply| {
                     let mut all = Vec::new();
                     while let Some(part) = reply.next().unwrap() {
                         all.extend_from_slice(&part);

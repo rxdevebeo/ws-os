@@ -475,9 +475,11 @@ whatever the rules let one application read at the provider, the others can read
 too: give such applications channels with different provider keys. Limits too
 small to split are a startup error.
 
-An operation is counted before it is sent and is not given back, even if the
-provider answered with an error or the connection broke: the gateway does not
-know what became of it. The daily count is written to the volume before the
+An operation is counted before it is sent. The daily count is given back only
+when there was no connection to the provider: its name was not found, it did not
+accept the connection or the TLS handshake failed. An error in the answer or a
+broken connection gives nothing back: the gateway does not know what became of
+the operation. The daily count is written to the volume before the
 request leaves; a clock set back does not return what was spent.
 
 | Answer | When |

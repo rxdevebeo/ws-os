@@ -545,7 +545,6 @@ fn forward(
     let http = core.identity(c).map_err(no_key)?;
     let http = http.as_deref().unwrap_or(&core.http);
     let day = unix() / DAY;
-    core.store.take(&charge)?;
     // Успешный ответ целиком: расход — тот, который он назвал.
     let settle = |told: actual::Reader| {
         if let Some(rule) = rule {
@@ -607,8 +606,17 @@ fn forward(
         silence: Duration::from_secs(*wait_s),
         ..Limits::default()
     };
-    // Ушёл ли запрос, неизвестно: повтор — с ключом идемпотентности.
-    let no_answer = |e| {
+    // Всё, что может отказать до отправки, позади.
+    core.store.take(&charge)?;
+    // Запрос не ушёл — трата за сутки возвращается, а место в минуте нет: оно
+    // сдерживает и попытки. Ушёл ли он, неизвестно — не возвращается, и повтор
+    // — с ключом идемпотентности.
+    let no_answer = |e: https::Failed| {
+        if let https::Failed::Unsent(_) = e {
+            let back: Vec<(&Spend, u64)> = charge.day.iter().map(|s| (s, 0)).collect();
+            core.store.correct(&back, day);
+        }
+        let e = String::from(e);
         say!("{}: {shown}: {e}", c.name);
         Denied::new(502, "no answer from the provider")
     };
@@ -638,7 +646,7 @@ fn forward(
         if named("sec-websocket-accept") != Some(&ws::accept(&own_key))
             || named("sec-websocket-extensions").is_some()
         {
-            return Err(no_answer("a bad WebSocket handshake".into()));
+            return Err(no_answer(https::Failed::Sent("a bad WebSocket handshake".into())));
         }
         let mut head = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
@@ -2480,16 +2488,43 @@ fields = ["q"]
             none.contains("503") && none.contains("is not set"),
             "{none}"
         );
-        let server = upstream(vec![
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
-        ]);
+        let ok = || "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string();
+        let server = upstream(vec![ok(), ok()]);
         let url = format!("{}/v1/refunds", server.url);
         std::fs::write(dir.join("secrets/refund_url"), &url).unwrap();
-        assert!(ask(&gate, 0, &refund).ends_with("\r\n\r\nok"));
-        // Место тратится и на неудачу: 2 из 2.
+        // Пока адреса не было, место не тратилось: уходят оба из двух.
+        for _ in 0..2 {
+            assert!(ask(&gate, 0, &refund).ends_with("\r\n\r\nok"));
+        }
         assert!(ask(&gate, 0, &refund).starts_with("HTTP/1.1 429 -"));
         assert!(ask(&gate, 0, &post("/refund/x", JSON, "{}")).starts_with("HTTP/1.1 404 -"));
         assert!(server.requests()[0].starts_with("POST /v1/refunds HTTP/1.1\r\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Место за сутки тратит только запрос, который мог уйти.
+    #[test]
+    fn the_daily_count_is_given_back_when_nothing_was_sent() {
+        let dir = scratch("unsent");
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let create = post("/pay/v1/things", FORM, "name=widget");
+        let gate = make_gate(&dir, port);
+        for _ in 0..3 {
+            let no = ask(&gate, 0, &create);
+            assert!(no.starts_with("HTTP/1.1 502 -\r\n"), "{no}");
+        }
+        let saved = std::fs::read_to_string(dir.join("quotas")).unwrap();
+        assert!(saved.contains("pay/create 0\n"), "{saved}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Принял запрос и оборвал связь: что с ним стало, неизвестно.
+        let dir = scratch("cut");
+        let server = upstream(vec![String::new()]);
+        let gate = make_gate(&dir, server.port);
+        assert!(ask(&gate, 0, &create).starts_with("HTTP/1.1 502 -\r\n"));
+        assert!(ask(&gate, 0, &create).starts_with("HTTP/1.1 429 -\r\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -287,7 +287,8 @@ impl Core {
         let body = Some((kind, body.as_bytes()));
         let r = self
             .http
-            .request_within("POST", &rule.url, &headers, body, LIMITS)?;
+            .request_within("POST", &rule.url, &headers, body, LIMITS)
+            .map_err(String::from)?;
         let fields = rules::json(&r.body).unwrap_or_default();
         let field = |name: &str| fields.iter().find(|(n, _)| n == name).map(|(_, v)| v);
         let is_token = |t: &&String| {
@@ -335,7 +336,8 @@ impl Core {
             let url = format!("{}/latest/{path}", self.metadata);
             let r = self
                 .http
-                .request_within(method, &url, &[header], None, LIMITS)?;
+                .request_within(method, &url, &[header], None, LIMITS)
+                .map_err(String::from)?;
             if r.status != 200 {
                 return Err(Failed {
                     why: format!("metadata service: {path}: HTTP {}", r.status),
