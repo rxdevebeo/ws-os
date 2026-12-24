@@ -2895,6 +2895,21 @@ pub fn ftruncate(t: &mut Thread, fd: u64, len: u64) -> i64 {
     }
 }
 
+/// fadvise64: подсказка о порядке чтения и о кэше. Своих страниц у читателя
+/// файла нет, следовать ей нечему, но отказ программа принимает за сбой диска
+/// (`VictoriaMetrics` на нём завершается). Ошибки — как у Linux.
+pub fn fadvise(t: &mut Thread, fd: u64, len: u64, advice: u64) -> i64 {
+    const NOREUSE: u64 = 5;
+    let f = tri!(file(t, fd));
+    if matches!(&f.kind, FileKind::Socket(s) if s.fifo() != Fifo::None) {
+        return -ESPIPE;
+    }
+    if (len as i64) < 0 || advice & 0xffff_ffff > NOREUSE {
+        return -EINVAL;
+    }
+    0
+}
+
 /// fallocate: место выделяется при записи, поэтому остаётся только размер.
 /// Вырезать и сдвигать куски файла нельзя: программа решила бы, что данных
 /// уже нет.

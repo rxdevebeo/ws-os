@@ -684,10 +684,10 @@ pub const BUN: &[&str] = &[
 /// завершения процесса: закрепление памяти (`sodium-native`,
 /// `sodium_malloc`). Подкачки у WS-OS нет, страницы и так не уходят на диск;
 /// без вызова libsodium работает дальше.
-/// `fadvise64` — подсказка перед копированием файла в `/db`. `mseal` здесь и у
+/// `mseal` здесь и у
 /// остальных профилей: распределитель памяти (mimalloc 3) закрывает им от
 /// изменений свои таблицы, а без вызова работает дальше.
-pub const BUN_QUIET: &[&str] = &["mlock", "munlock", "fadvise64", "mseal"];
+pub const BUN_QUIET: &[&str] = &["mlock", "munlock", "mseal"];
 
 /// Вызовы профиля `bun`, которые после запечатывания ([`Profile::sealed`],
 /// `seal = true` в манифесте) завершают процесс: нужны только до того, как
@@ -1734,7 +1734,6 @@ pub const NATIVE_QUIET: &[&str] = &[
     "inotify_init1",
     "mlock",
     "munlock",
-    "fadvise64",
     "get_mempolicy",
     "openat2",
 ];
@@ -2335,6 +2334,9 @@ pub const SSH: &[&str] = &[
 /// Команды `fcntl` с блокировками и вызов `flock`: только с `file_locks`.
 pub const FCNTL_LOCKS: &[u64] = &[5, 6, 7, 36, 37, 38];
 const FLOCK: u64 = 73;
+/// Подсказка о чтении файла: ничего не открывает, а отказ на ней программа
+/// принимает за сбой диска. Есть в каждом профиле программ.
+const FADVISE64: u64 = 221;
 const FCNTL: u64 = 72;
 
 /// Профиль процесса: битовая карта разрешённых номеров.
@@ -2396,6 +2398,9 @@ impl Profile {
                     _ => ("bun", BUN, BUN_QUIET),
                 };
                 let (mut allowed, mut quiet) = (bits(list), bits(quiet));
+                if name != "tls" {
+                    allowed[(FADVISE64 / 64) as usize] |= 1 << (FADVISE64 % 64);
+                }
                 if name == "cgo" {
                     for more in [bits(GO), bits(NATIVE)] {
                         allowed.iter_mut().zip(more).for_each(|(a, b)| *a |= b);

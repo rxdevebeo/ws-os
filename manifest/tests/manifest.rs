@@ -3056,3 +3056,18 @@ fn console_env_refuses_config_and_proxy_names() {
         assert!(!loads_code(name), "{name}");
     }
 }
+
+/// Подсказка о чтении файла есть в каждом профиле программ: на отказ
+/// VictoriaMetrics завершается.
+#[test]
+fn file_hint_is_allowed_everywhere() {
+    use wsos_manifest::profile::{number, Profile, Verdict};
+    let nr = u64::from(number("fadvise64").unwrap());
+    for name in [
+        "bun", "python", "node", "php", "go", "cgo", "native", "frankenphp", "ruby", "mariadb",
+    ] {
+        let p = Profile::named(name, false).unwrap();
+        assert_eq!(p.check(nr, [3, 0]), Verdict::Allow, "{name}");
+        assert!(!p.is_quiet(nr), "{name}");
+    }
+}
