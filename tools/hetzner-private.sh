@@ -24,13 +24,7 @@ pick() { # pick wsos|db ПОЛЕ: поле сервера стенда
     hapi GET "/servers?label_selector=$label" | field "next(s for s in d['servers'] if (s['name'] == 'wsos-private-db') == ('$1' == 'db'))$2"
 }
 address() { pick wsos "['public_net']['ipv4']['ip']"; }
-attach() { # attach СЕРВЕР АДРЕС
-    for _ in $(seq 60); do
-        hapi POST "/servers/$1/actions/attach_to_network" "{\"network\":$(ids networks),\"ip\":\"$2\"}" >/dev/null 2>&1 && return 0
-        sleep 2
-    done
-    die "сервер $1 не подключён к сети"
-}
+attach() { attach_net "$1" "$(ids networks)" "$2"; } # attach СЕРВЕР АДРЕС
 prepare_server() { # сеть, база и секрет с адресом частной сети
     local server=$1 key mac db_ip
     hapi POST /networks '{"name":"wsos-private","ip_range":"10.77.0.0/16","labels":{"wsos":"private"},"subnets":[{"type":"cloud","network_zone":"eu-central","ip_range":"10.77.1.0/24"}]}' >/dev/null || die "сеть"

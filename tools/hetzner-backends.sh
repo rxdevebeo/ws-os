@@ -60,11 +60,8 @@ create() { # create ИМЯ ТИПЫ АДРЕС
     for t in $2; do
         if out=$(hapi POST /servers "{\"name\":\"$1\",\"server_type\":\"$t\",\"location\":\"$LOCATION\",\"image\":\"ubuntu-24.04\",\"ssh_keys\":[$key],\"labels\":{\"wsos\":\"$stand\"}}" 2>&1); then
             say "$1: $t, $LOCATION"
-            for _ in $(seq 90); do
-                hapi POST "/servers/$(field "d['server']['id']" <<<"$out")/actions/attach_to_network" "{\"network\":$net,\"ip\":\"$3\"}" >/dev/null 2>&1 && return 0
-                sleep 2
-            done
-            die "$1 не подключён к сети"
+            attach_net "$(field "d['server']['id']" <<<"$out")" "$net" "$3"
+            return
         fi
         echo "$t — $(sed -n 's/.*"message": *"\([^"]*\)".*/\1/p' <<<"$out" | head -1)" >&2
     done

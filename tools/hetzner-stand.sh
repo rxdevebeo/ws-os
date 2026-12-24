@@ -120,3 +120,21 @@ down() {
     echo "ВНИМАНИЕ: остались ресурсы: $left — проверьте Hetzner Console" >&2
     return 1
 }
+# attach_net СЕРВЕР СЕТЬ АДРЕС: запрос принимают сразу, а подключение бывает
+# неудачным позже (сеть ещё не видна), поэтому ждать надо итога действия.
+attach_net() {
+    local out id state
+    for _ in $(seq 60); do
+        if out=$(hapi POST "/servers/$1/actions/attach_to_network" "{\"network\":$2,\"ip\":\"$3\"}" 2>/dev/null); then
+            id=$(field "d['action']['id']" <<<"$out") state=running
+            for _ in $(seq 60); do
+                state=$(hapi GET "/actions/$id" 2>/dev/null | field "d['action']['status']" 2>/dev/null) || state=running
+                [[ $state == running ]] || break
+                sleep 1
+            done
+            [[ $state != success ]] || return 0
+        fi
+        sleep 2
+    done
+    die "сервер $1 не подключён к сети"
+}
