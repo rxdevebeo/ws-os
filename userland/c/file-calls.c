@@ -101,6 +101,9 @@ static void answers(int dir) {
     static char deep[5000], name300[320];
     memset(name300, 'n', 300);
     memset(deep, '/', 4500);
+    // On Linux the link count of /proc is the number of processes: any of them
+    // that starts between two calls changes the answer.
+    const char *proc = access("/proc/1/ns", F_OK) == 0 ? "/proc/sys" : "/proc";
     const char *paths[] = {
         "", ".", "..", "/", "/tmp", "/tmp/", "file", "file/", "file/x", "file/.",
         "sub", "sub/", "sub/.", "sub/..", "sub/../file", "sub/inner", "./sub//inner",
@@ -108,7 +111,7 @@ static void answers(int dir) {
         "todir/", "todir/inner", "dangling", "dangling/", "loop", "loop/x",
         "empty", "/bin", "/lib64/ld-linux-x86-64.so.2", "/etc/passwd", "/etc/hosts",
         "/etc", "/proc/self/exe", "/dev/null", "/dev/zero", "/run", "/run/x",
-        "/sys/wsos/nothing", "/proc", name300, deep, "../../../../tmp",
+        "/sys/wsos/nothing", proc, name300, deep, "../../../../tmp",
     };
     int fds[] = {AT_FDCWD, dir, -1, 0, 9999};
     for (size_t p = 0; p < sizeof paths / sizeof *paths; ++p) {
