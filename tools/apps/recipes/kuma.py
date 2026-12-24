@@ -17,19 +17,23 @@ class Recipe(NodeApp):
         env = {"DATA_DIR": "/data/kuma/", "UPTIME_KUMA_HOST": "127.0.0.1", "UPTIME_KUMA_PORT": "{PORT}", "UPTIME_KUMA_WS_ORIGIN_CHECK": "bypass"}
         env |= {"UPTIME_KUMA_DB_TYPE": "sqlite"} if v == "l" else {"UPTIME_KUMA_DB_TYPE": "mariadb", "UPTIME_KUMA_DB_HOSTNAME": self.target.host, "UPTIME_KUMA_DB_PORT": "3306",
                                                                    "UPTIME_KUMA_DB_NAME": "kuma", "UPTIME_KUMA_DB_USERNAME": "kuma", "UPTIME_KUMA_DB_PASSWORD": self.pw}
-        return {"": self.run(env)}
+        return {"": self.run(env, seal_keep=["listen"])}  # после выбора базы открывает порт заново
 
     def client(self, s):
-        c = SocketIO(s.http)
-        a = c.emit("login", {"username": "root", "password": s.pw + "Aa1", "token": ""})[0]
+        c = SocketIO(s.http, "info")
+        a = c.emit("loginByToken", s.memo["token"])[0]
         assert a["ok"], str(a)
         return c
 
     def setup(self, s):
-        c = SocketIO(s.http)
+        c = SocketIO(s.http, "info")
         if c.emit("needSetup")[0]:
             a = c.emit("setup", "root", s.pw + "Aa1")[0]
             assert a["ok"], str(a)
+        # Дальше — по токену: паролем Kuma пускает 20 раз в минуту.
+        a = c.emit("login", {"username": "root", "password": s.pw + "Aa1", "token": ""})[0]
+        assert a["ok"], str(a)
+        s.memo["token"] = a["token"]
         c.close()
 
     def main(self, s):
@@ -47,9 +51,9 @@ class Recipe(NodeApp):
 
     def has(self, s, mark):
         import json
-        c = SocketIO(s.http)
+        c = SocketIO(s.http, "info")
         c.n = 90
-        c.send('4291' + json.dumps(["login", {"username": "root", "password": s.pw + "Aa1", "token": ""}]))
+        c.send('4291' + json.dumps(["loginByToken", s.memo["token"]]))
         p = c.wait(lambda p: p.startswith('42["monitorList"'))
         c.close()
         return any(m["name"] == mark for m in json.loads(p[2:])[1].values())

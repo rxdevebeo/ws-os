@@ -1,5 +1,5 @@
 """Готовые сервисы на Node: запуск из своего каталога и клиент Socket.IO."""
-import json, os
+import json, os, time
 from group import App, Failed
 
 # Рабочий каталог у программ — «/»: сервис переходит в свой сам. Других
@@ -64,18 +64,20 @@ class NodeApp(App):
 class SocketIO:
     """Socket.IO поверх обычных запросов (transport=polling), только emit с ответом."""
 
-    def __init__(self, http, path="/socket.io/"):
+    def __init__(self, http, hello, path="/socket.io/"):
+        """`hello` — первое событие сервера: обработчики он может подключить позже соединения, и ранний вызов пропадёт."""
         self.http, self.url, self.n = http, f"{path}?EIO=4&transport=polling", 0
         first = http("GET", self.url).text
         self.url += "&sid=" + json.loads(first[1:])["sid"]
         self.send("40")
-        self.wait(lambda p: p.startswith("40"))
+        self.wait(lambda p: p.startswith(f'42["{hello}"'))
 
     def send(self, packet):
         self.http("POST", self.url, raw=packet.encode(), headers={"Content-Type": "text/plain;charset=UTF-8"})
 
     def wait(self, good):
-        for _ in range(50):
+        end = time.time() + 60  # «пинги» сервера ожидание не продлевают
+        while time.time() < end:
             for p in self.http("GET", self.url, timeout=30).text.split("\x1e"):
                 if p == "2":
                     self.send("3")

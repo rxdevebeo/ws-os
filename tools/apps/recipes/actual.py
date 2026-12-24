@@ -1,4 +1,5 @@
 """Actual Budget: сервер синхронизации, файл бюджета."""
+import time
 from _node import NodeApp
 
 
@@ -19,9 +20,10 @@ class Recipe(NodeApp):
         s.http.headers["X-Actual-Token"] = s.http("POST", "/account/login", {"loginMethod": "password", "password": s.pw}).json["data"]["token"]
 
     def main(self, s):
-        self.write(s, "hello")
-        assert self.has(s, "hello")
-        assert s.http("GET", "/sync/download-user-file", headers={"X-Actual-File-Id": "hello"}).body == b"budget-hello"
+        mark = f"hello{time.time_ns()}"  # тот же файл второй раз сервер не примет
+        self.write(s, mark)
+        assert self.has(s, mark)
+        assert s.http("GET", "/sync/download-user-file", headers={"X-Actual-File-Id": mark}).body == f"budget-{mark}".encode()
         s.http("GET", "/").find("(<html|<!DOCTYPE html)")
 
     def write(self, s, mark):
