@@ -169,8 +169,9 @@ def ledger():
 
 
 def tight():
-    r = get("/hold?n=60", a.tight, 90)
-    if not 25 <= r["open"] < 60:
+    # Соединение начинает с 48 КиБ: в 4 МиБ помещается не больше 80.
+    r = get("/hold?n=100", a.tight, 90)
+    if not 40 <= r["open"] <= 80:
         raise Failed(f"соединений при kernel_heap_kib = 4096: {r}")
     log_has("connect refused: kernel_heap_kib is used up")
     get("/", a.tight)
@@ -184,7 +185,7 @@ def tight():
         if time.time() > until:
             raise Failed(f"после освобождения: {again}")
         time.sleep(1)
-    say(f"ok   kernel_heap_kib исчерпан: открыто {r['open']} из 60, остальным {r['failed']}, за {r['ms']} мс; после освобождения — снова")
+    say(f"ok   kernel_heap_kib исчерпан: открыто {r['open']} из 100, остальным {r['failed']}, за {r['ms']} мс; после освобождения — снова")
 
 
 def wave():
