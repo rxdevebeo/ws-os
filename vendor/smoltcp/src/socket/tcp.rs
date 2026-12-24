@@ -344,7 +344,7 @@ impl RttEstimator {
         Some(Duration::from_millis(self.srtt.saturating_mul(2).max(PTO_MIN_MS) as _))
     }
 
-    #[cfg(feature = "socket-tcp-cubic")]
+    #[cfg(any(feature = "socket-tcp-cubic", feature = "segmentation-offload"))]
     fn smoothed_rtt(&self) -> u32 {
         if self.have_measurement { self.srtt } else { 0 }
     }
@@ -4109,6 +4109,24 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// WSOS: how much goes to the device in one frame: what the connection
+    /// sends in a millisecond, at least two segments, as `tcp_tso_autosize`
+    /// of Linux does. A peer judges by the first large frame how much memory
+    /// the data takes and keeps the window it offers by that: after a burst of
+    /// ten segments Linux offered half the window it offers another Linux.
+    /// Next door there is no limit: a frame costs the same whatever its size.
+    #[cfg(feature = "segmentation-offload")]
+    fn frame_for_rate(&self, mss: usize) -> usize {
+        let rtt = self.rtte.smoothed_rtt() as usize;
+        if rtt < 2 || mss == 0 {
+            return usize::MAX;
+        }
+        let rate = self.congestion_controller.inner().window().saturating_mul(2) / rtt;
+        let near = 65536 >> (2 * rtt).min(31);
+        let bytes = rate.saturating_add(near).max(2 * mss);
+        bytes - bytes % mss
+    }
+
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
@@ -4418,6 +4436,7 @@ impl<'a> Socket<'a> {
                             room
                         }
                     })
+                    .map(|limit| limit.min(self.frame_for_rate(effective_mss)))
                     .unwrap_or(effective_mss)
                 };
 
@@ -10978,6 +10997,25 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+    /// WSOS: the first frames of a far connection are small, the window grows
+    /// them; next door the size is the device's.
+    #[cfg(all(feature = "segmentation-offload", feature = "socket-tcp-cubic"))]
+    #[test]
+    fn test_frame_follows_the_rate() {
+        let mut s = socket_established();
+        s.set_congestion_control(CongestionControl::Cubic);
+        assert_eq!(s.frame_for_rate(1410), usize::MAX, "no measurement yet");
+        s.rtte.sample(1);
+        assert_eq!(s.frame_for_rate(1410), usize::MAX);
+        s.rtte = RttEstimator::default();
+        s.rtte.sample(20);
+        assert_eq!(s.frame_for_rate(1410), 2 * 1410);
+        s.rtte = RttEstimator::default();
+        s.rtte.sample(2);
+        let window = s.congestion_controller.inner().window();
+        assert_eq!(s.frame_for_rate(100), (window + 4096) / 100 * 100);
     }
 
     #[cfg(feature = "segmentation-offload")]
