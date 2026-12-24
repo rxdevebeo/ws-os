@@ -26,6 +26,8 @@ ln -s /data "$rootfs/app/storage"
 cp -L "$root/lib/ld-musl-x86_64.so.1" "$rootfs/lib/"
 ln -s ld-musl-x86_64.so.1 "$rootfs/lib/libc.musl-x86_64.so.1"
 cp -L "$root/usr/lib/libjemalloc.so.2" "$rootfs/usr/lib/"
+# Расширениям пакетов приложения на C++ их даёт система: база собирается без него.
+cp -L "$root"/usr/lib/{libgcc_s.so.1,libstdc++.so.6} "$rootfs/usr/lib/"
 # Библиотеки, которые называют программа и расширения, и их собственные.
 while :; do
     missing=$(find "$rootfs" -type f \( -name '*.so' -o -name '*.so.*' -o -path '*/usr/bin/ruby' \) -exec readelf -d {} + 2>/dev/null |
