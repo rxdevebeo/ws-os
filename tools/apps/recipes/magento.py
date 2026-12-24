@@ -41,8 +41,8 @@ exit((new Magento\Framework\Console\Cli('Magento CLI'))->run());
         pw, base = password(), base_dir("php4")
         for step in ("install", "setup:di:compile", "setup:static-content:deploy -f en_US"):
             jail = " ".join(f"--ro-bind {x} /{x.name}" for x in base.iterdir() if x.name != "data")
-            b.sh(f'bwrap {jail} --dev /dev --proc /proc --tmpfs /tmp --bind "$OUT" /app/magento --ro-bind "$PWD/i.php" /i.php --clearenv --setenv STEP "{step}" --setenv HOME /tmp --setenv PATH /bin --setenv SITE_URL http://localhost --setenv DB_HOST 127.0.0.1 --setenv SEARCH_HOST 127.0.0.1 '
-                 f'--setenv DB_NAME magentobuild --setenv DB_USER magentobuild --setenv DB_PASSWORD {pw} --setenv ADMIN_PASSWORD Build-1234567 /bin/php -d memory_limit=3G -d max_execution_time=0 /i.php {step.split()[0]} >i.log 2>&1 || {{ grep -v "\\[--" i.log | tail -c 700; exit 1; }}')
+            b.sh(f'bwrap {jail} --dev /dev --proc /proc --tmpfs /tmp --bind "$OUT" /app/magento --ro-bind "$PWD/i.php" /app/i.php --clearenv --setenv STEP "{step}" --setenv HOME /tmp --setenv PATH /bin --setenv SITE_URL http://localhost --setenv DB_HOST 127.0.0.1 --setenv SEARCH_HOST 127.0.0.1 '
+                 f'--setenv DB_NAME magentobuild --setenv DB_USER magentobuild --setenv DB_PASSWORD {pw} --setenv ADMIN_PASSWORD Build-1234567 /bin/php -d wsos.code_dirs={self.code} -d memory_limit=3G -d max_execution_time=0 /app/i.php {step.split()[0]} >i.log 2>&1 || {{ grep -v "\\[--" i.log | tail -c 700; exit 1; }}')
         b.sh("rm -rf $OUT/var $OUT/app/etc/env.php; cp -a $OUT/pub/media $OUT/_media")
         self.finish(b, r'''
 $root = dirname(__DIR__);
