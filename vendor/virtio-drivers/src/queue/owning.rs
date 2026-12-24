@@ -1,7 +1,6 @@
 use super::VirtQueue;
 use crate::{Error, Hal, Result, transport::Transport};
 use alloc::boxed::Box;
-use core::convert::TryInto;
 use core::ptr::{NonNull, null_mut};
 use zerocopy::FromZeros;
 
@@ -76,22 +75,27 @@ impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> OwningQueue<H, SIZE, B
         Ok(())
     }
 
-    fn pop(&mut self) -> Result<Option<(&[u8], u16)>> {
+    /// WSOS: the token and the length come from the device: `None` instead of a buffer if it says it
+    /// wrote more than the buffer holds.
+    fn pop(&mut self) -> Result<Option<(Option<&[u8]>, u16)>> {
         let Some(token) = self.queue.peek_used() else {
             return Ok(None);
         };
 
         // SAFETY: The device has told us it has finished using the buffer, and there are no other
         // references to it.
-        let buffer = unsafe { self.buffers[usize::from(token)].as_mut() };
+        let buffer = unsafe {
+            self.buffers
+                .get_mut(usize::from(token))
+                .ok_or(Error::WrongToken)?
+                .as_mut()
+        };
         // SAFETY: We maintain a consistent mapping of tokens to buffers, so we pass the same buffer
         // to `pop_used` as we previously passed to `add` for the token. Once we add the buffer back
         // to the RX queue then we don't access it again until next time it is popped.
-        let len = unsafe { self.queue.pop_used(token, &[], &mut [buffer])? }
-            .try_into()
-            .unwrap();
+        let len = unsafe { self.queue.pop_used(token, &[], &mut [buffer])? } as usize;
 
-        Ok(Some((&buffer[0..len], token)))
+        Ok(Some((buffer.get(..len), token)))
     }
 
     /// Checks whether there are any buffers which the device has marked as used so the driver
@@ -113,7 +117,10 @@ impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> OwningQueue<H, SIZE, B
             return Ok(None);
         };
 
-        let result = handler(buffer);
+        let result = match buffer {
+            Some(buffer) => handler(buffer),
+            None => Err(Error::IoError),
+        };
 
         // SAFETY: The buffer was just popped from the queue so it's not in it, and there won't be
         // any other references until next time it's popped.
@@ -149,6 +156,54 @@ impl<H: Hal, const SIZE: usize, const BUFFER_SIZE: usize> Drop
             // SAFETY: We obtained the buffer pointer from `Box::into_raw`, and it won't be used
             // anywhere else after the queue is destroyed.
             unsafe { drop(Box::from_raw(buffer.as_ptr())) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        hal::fake::FakeHal,
+        transport::mmio::{MODERN_VERSION, MmioTransport, VirtIOHeader},
+    };
+    use core::sync::atomic::Ordering;
+    use safe_mmio::UniqueMmioPointer;
+
+    /// WSOS: the length and the token of a completion come from the device.
+    #[test]
+    fn bad_completions_are_errors() {
+        let mut header = VirtIOHeader::make_fake_header(MODERN_VERSION, 1, 0, 0, 4);
+        let mut transport = MmioTransport::new_from_unique(
+            UniqueMmioPointer::from(&mut header),
+            UniqueMmioPointer::from([].as_mut_slice()),
+        )
+        .unwrap();
+        let queue = VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, false).unwrap();
+        let mut queue = OwningQueue::<FakeHal, 4, 8>::new(queue).unwrap();
+        let complete = |queue: &OwningQueue<FakeHal, 4, 8>, n: u16, id: u32, len: u32| {
+            // SAFETY: the used ring belongs to the queue and nothing else touches it.
+            unsafe {
+                let used = queue.queue.used.as_ptr();
+                (*used).ring[usize::from(n)].id = id;
+                (*used).ring[usize::from(n)].len = len;
+                (*used).idx.store(n + 1, Ordering::Release);
+            }
+        };
+        let mut poll = |queue: &mut OwningQueue<FakeHal, 4, 8>| {
+            queue.poll(&mut transport, |data| Ok(Some(data.len())))
+        };
+        complete(&queue, 0, 1, 8);
+        assert_eq!(poll(&mut queue), Ok(Some(8)));
+        // Longer than the buffer: refused, and the buffer is back in the queue.
+        for (n, len) in [(1, 9), (2, u32::MAX)] {
+            complete(&queue, n, 1, len);
+            assert_eq!(poll(&mut queue), Err(Error::IoError));
+            assert_eq!(queue.queue.available_desc(), 0);
+        }
+        for id in [4, 0x1_0001] {
+            complete(&queue, 3, id, 8);
+            assert_eq!(poll(&mut queue), Err(Error::WrongToken));
         }
     }
 }

@@ -69,7 +69,8 @@ impl<H: Hal, T: Transport> VirtIOInput<H, T> {
     /// Pop the pending event.
     pub fn pop_pending_event(&mut self) -> Option<InputEvent> {
         if let Some(token) = self.event_queue.peek_used() {
-            let event = &mut self.event_buf[token as usize];
+            // WSOS: the token comes from the device.
+            let event = self.event_buf.get_mut(token as usize)?;
             // SAFETY: We are passing the same buffer as we passed to `VirtQueue::add` and it is still valid.
             unsafe {
                 self.event_queue

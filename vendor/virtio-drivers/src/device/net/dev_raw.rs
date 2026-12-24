@@ -387,11 +387,16 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         token: u16,
         rx_buf: &mut [u8],
     ) -> Result<(usize, usize)> {
+        let room = rx_buf.len();
         // SAFETY: The caller promises that `rx_buf` is the same one passed to the corresponding
         // call to `receive_begin`.
         let len = unsafe { self.recv_queue.pop_used(token, &[], &mut [rx_buf])? } as usize;
         let hdr_size = self.header_len();
-        let packet_len = len.checked_sub(hdr_size).ok_or(Error::IoError)?;
+        // WSOS: the length comes from the device: not beyond the buffer either.
+        let packet_len = len
+            .checked_sub(hdr_size)
+            .filter(|_| len <= room)
+            .ok_or(Error::IoError)?;
         Ok((hdr_size, packet_len))
     }
 

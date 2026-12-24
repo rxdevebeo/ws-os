@@ -78,8 +78,11 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONet<H, T, QUEUE_SIZE> 
     /// NIC queue.
     pub fn receive(&mut self) -> Result<RxBuffer> {
         if let Some(token) = self.inner.poll_receive() {
-            let mut rx_buf = self.rx_buffers[token as usize]
-                .take()
+            // WSOS: the token comes from the device.
+            let mut rx_buf = self
+                .rx_buffers
+                .get_mut(token as usize)
+                .and_then(Option::take)
                 .ok_or(Error::WrongToken)?;
             if token != rx_buf.idx {
                 return Err(Error::WrongToken);
@@ -87,10 +90,23 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONet<H, T, QUEUE_SIZE> 
 
             // SAFETY: `token` == `rx_buf.idx`, so we are passing the same
             // buffer as we passed to `VirtQueue::add` and it is still valid.
-            let (_hdr_len, pkt_len) =
-                unsafe { self.inner.receive_complete(token, rx_buf.as_bytes_mut())? };
-            rx_buf.set_packet_len(pkt_len);
-            Ok(rx_buf)
+            let done = unsafe { self.inner.receive_complete(token, rx_buf.as_bytes_mut()) };
+            match done {
+                Ok((_hdr_len, pkt_len)) => {
+                    rx_buf.set_packet_len(pkt_len);
+                    Ok(rx_buf)
+                }
+                // WSOS: a bad length: the buffer has left the queue and goes back to it.
+                Err(Error::IoError) => {
+                    self.recycle_rx_buffer(rx_buf)?;
+                    Err(Error::IoError)
+                }
+                // WSOS: not popped: the device still owns the buffer, so it must not be freed.
+                Err(e) => {
+                    self.rx_buffers[token as usize] = Some(rx_buf);
+                    Err(e)
+                }
+            }
         } else {
             Err(Error::NotReady)
         }

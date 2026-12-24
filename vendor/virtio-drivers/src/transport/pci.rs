@@ -220,6 +220,20 @@ impl PciTransport {
     }
 }
 
+impl PciTransport {
+    /// WSOS: index of the notification register of `queue` in `notify_region`, or `None` if the
+    /// device puts it outside of that region.
+    fn notify_index(&mut self, queue: u16) -> Option<usize> {
+        field!(self.common_cfg, queue_select).write(queue);
+        // TODO: Consider caching this somewhere (per queue).
+        let queue_notify_off = field_shared!(self.common_cfg, queue_notify_off).read();
+
+        let offset_bytes = usize::from(queue_notify_off) * self.notify_off_multiplier as usize;
+        let index = offset_bytes / size_of::<u16>();
+        (index < self.notify_region.len()).then_some(index)
+    }
+}
+
 impl Transport for PciTransport {
     fn device_type(&self) -> DeviceType {
         self.device_type
@@ -241,19 +255,23 @@ impl Transport for PciTransport {
         field!(self.common_cfg, driver_feature).write((driver_features >> 32) as u32);
     }
 
+    /// WSOS: a queue the driver cannot notify is not available: size 0.
     fn max_queue_size(&mut self, queue: u16) -> u32 {
-        field!(self.common_cfg, queue_select).write(queue);
+        if self.notify_index(queue).is_none() {
+            return 0;
+        }
         field_shared!(self.common_cfg, queue_size).read().into()
     }
 
     fn notify(&mut self, queue: u16) {
-        field!(self.common_cfg, queue_select).write(queue);
-        // TODO: Consider caching this somewhere (per queue).
-        let queue_notify_off = field_shared!(self.common_cfg, queue_notify_off).read();
-
-        let offset_bytes = usize::from(queue_notify_off) * self.notify_off_multiplier as usize;
-        let index = offset_bytes / size_of::<u16>();
-        self.notify_region.get(index).unwrap().write(queue);
+        // WSOS: the offset comes from the device and may have changed since `max_queue_size`. The
+        // original panicked; a device that is not notified does not answer, and its driver resets
+        // it.
+        if let Some(index) = self.notify_index(queue)
+            && let Some(mut register) = self.notify_region.get(index)
+        {
+            register.write(queue);
+        }
     }
 
     fn get_status(&self) -> DeviceStatus {
@@ -515,6 +533,50 @@ impl From<PciError> for VirtioPciError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WSOS: a notification register outside of its region makes the queue unavailable, and
+    /// notifying it later is not a panic.
+    #[test]
+    fn notify_register_outside_region() {
+        let common = Box::leak(Box::new([0u64; 8]));
+        let notify = Box::leak(Box::new([0u16; 4]));
+        let isr = Box::leak(Box::new(0u8));
+        let (common_at, notify_at) = (common.as_mut_ptr().cast::<u8>(), notify.as_mut_ptr());
+        // SAFETY: leaked memory of a sufficient size and alignment, all of it plain integers.
+        let mut transport = unsafe {
+            PciTransport {
+                device_type: DeviceType::Block,
+                device_function: DeviceFunction {
+                    bus: 0,
+                    device: 0,
+                    function: 0,
+                },
+                common_cfg: UniqueMmioPointer::new(NonNull::new(common_at.cast()).unwrap()),
+                notify_region: UniqueMmioPointer::new(
+                    NonNull::new(core::ptr::slice_from_raw_parts_mut(notify_at.cast(), 4)).unwrap(),
+                ),
+                notify_off_multiplier: 2,
+                isr_status: UniqueMmioPointer::new(NonNull::new(&raw mut *isr).unwrap().cast()),
+                config_space: None,
+            }
+        };
+        let (queue_size, notify_off) = (24, 30);
+        // SAFETY: both fields are inside of the common configuration.
+        let set = |at: usize, value: u16| unsafe {
+            common_at.add(at).cast::<u16>().write_volatile(value);
+        };
+        set(queue_size, 16);
+        set(notify_off, 3);
+        assert_eq!(transport.max_queue_size(7), 16);
+        transport.notify(7);
+        // SAFETY: the leaked memory is still there.
+        assert_eq!(unsafe { notify_at.add(3).read_volatile() }, 7);
+        for off in [4, u16::MAX] {
+            set(notify_off, off);
+            assert_eq!(transport.max_queue_size(7), 0);
+            transport.notify(7);
+        }
+    }
 
     #[test]
     fn transitional_device_ids() {

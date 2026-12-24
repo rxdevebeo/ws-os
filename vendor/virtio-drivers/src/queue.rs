@@ -661,7 +661,10 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         }
 
         // WSOS: compared in full width, see `peek_used`.
-        if index != u32::from(token) {
+        // WSOS: nor may the caller's token, often an echo of `peek_used`, name a descriptor that is
+        // not in use.
+        let head = self.desc_shadow.get(usize::from(token));
+        if index != u32::from(token) || head.is_none_or(|desc| desc.len == 0) {
             // The device used a different descriptor chain to the one we were expecting.
             return Err(Error::WrongToken);
         }
@@ -1199,6 +1202,20 @@ mod tests {
         unsafe { (*queue.used.as_ptr()).ring[0].id = u32::from(token) };
         assert_eq!(queue.peek_used(), Some(token));
         unsafe { queue.pop_used(token, &[&[42]], &mut []) }.unwrap();
+        // Completed again, never submitted, or outside of the queue.
+        for id in [token, 3, 4, u16::MAX] {
+            // SAFETY: as above.
+            unsafe {
+                let used = queue.used.as_ptr();
+                (*used).ring[1].id = u32::from(id);
+                (*used).idx.store(2, Ordering::Release);
+            }
+            assert_eq!(queue.peek_used(), Some(id));
+            assert_eq!(
+                unsafe { queue.pop_used(id, &[&[42]], &mut []) }.unwrap_err(),
+                Error::WrongToken
+            );
+        }
     }
 
     /// WSOS: the legacy PCI interface: the device alone sets the ring size, and it may be larger
