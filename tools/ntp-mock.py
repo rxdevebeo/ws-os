@@ -21,13 +21,16 @@ NTP_UNIX = 2_208_988_800
 
 
 def reference(path):
+    # Готовым файлом: соседний сервер, запущенный в тот же миг, прочёл бы пустой.
+    draft = f"{path}.{os.getpid()}"
+    with open(draft, "w", encoding="ascii") as f:
+        f.write(repr(time.time() - time.clock_gettime(time.CLOCK_MONOTONIC_RAW)))
     try:
-        with open(path, "x", encoding="ascii") as f:
-            f.write(repr(time.time() - time.clock_gettime(time.CLOCK_MONOTONIC_RAW)))
-            f.flush()
-            os.fsync(f.fileno())
+        os.link(draft, path)
     except FileExistsError:
         pass
+    finally:
+        os.unlink(draft)
     with open(path, encoding="ascii") as f:
         base = float(f.read())
     return lambda: base + time.clock_gettime(time.CLOCK_MONOTONIC_RAW)

@@ -6,12 +6,16 @@
 #     www.shop.test, проверка HTTP-01 идёт через порт 80 ядра мимо
 #     ssl_redirect, ядро ставит пакет (терминатор запускается с ним), HTTPS
 #     отвечает сертификатом УЦ с ключом P-384 для обоих имён;
+#   - часы переведены посреди выпуска: клиент разбужен, но второго такого же
+#     сертификата не заказывает;
 #   - чужой токен — 404 клиента, не редирект; у сервера без ACME путь
 #     проверки идёт его программе;
 #   - tls renew shop — новый сертификат с ключом P-384 для обоих имён;
 #     tls renew blog — отказ (у blog нет ACME);
 #   - после перезагрузки сертификат — с тома, нового выпуска нет, ключ
-#     учётной записи сохранён в /data/acme.
+#     учётной записи сохранён в /data/acme;
+#   - часы на 3 дня позади (сертификат УЦ «ещё не действует»), выпуск
+#     срывается; часы сверены — клиент повторяет сразу, а не через свою паузу.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -34,12 +38,25 @@ keys=out/test-acme-ssh
 mock=out/test-acme-mock
 data=out/test-acme-data.img
 manifest=out/test-acme.toml
-manifest_ports manifests/acme.toml 18290 "$MOCK_PORT" >"$manifest"
+ntp=$((HOST_PORT + 60))
+{
+    echo "ntp = [\"10.0.2.2:$ntp\", \"10.0.2.2:$((ntp + 1))\"]"
+    manifest_ports manifests/acme.toml 18290 "$MOCK_PORT"
+} >"$manifest"
 rm -rf "$secrets" "$keys" "$mock" "$data"
 mkdir -p "$secrets/program/acme" "$keys"
 truncate -s 256M "$data"
 python3 tools/acme-mock.py "$MOCK_PORT" "$mock" "$http_port" >"$mock.log" 2>&1 &
 mock_pid=$!
+clocks=()
+say() { for i in 0 1; do echo "$1" >"$mock-ntp$i.new"; mv "$mock-ntp$i.new" "$mock-ntp$i"; done; } # СДВИГ|off
+say 0
+rm -f "$mock-reference"
+for i in 0 1; do
+    python3 -I tools/ntp-mock.py $((ntp + i)) "$mock-ntp$i" "$mock-reference" >"$mock-ntp$i.log" 2>&1 &
+    clocks+=($!)
+done
+trap 'kill $mock_pid "${clocks[@]}" 2>/dev/null || true' EXIT
 for ((i = 0; i < 50; i++)); do
     grep -qs ready "$mock/events" && break
     sleep 0.2
@@ -52,7 +69,7 @@ cp "$keys/client.pub" "$keys/authorized_keys"
 export WSOS_SSH_DIR=$keys
 cleanup() {
     rm -rf "$secrets" "$keys"
-    kill $mock_pid 2>/dev/null || true
+    kill $mock_pid "${clocks[@]}" 2>/dev/null || true
     kill $qemu 2>/dev/null || true
     wait $qemu 2>/dev/null || true
 }
@@ -80,11 +97,13 @@ served() {
 
 export ROOTFS=$rootfs SECRETS=$secrets MANIFEST=$manifest MEMORY=2G CPU=max TIMEOUT=300 \
     APP_PORT=80 TLS_PORT=443 DATA_DISK=$data
-start_server acme
+RTC=$(date -u -d '-3 seconds' +%Y-%m-%dT%H:%M:%S) start_server acme
 trap cleanup EXIT
 
 wait_log "acme: shop: certificate installed" 240 ||
     fail "сертификат не выпущен: $(grep -a 'acme' "$log" | tail -6 | tr '\n' ' '); УЦ: $(tr '\n' ' ' <"$mock/events")"
+log_has "acme: clock set: acme retries now" || fail "часы не переведены при первом выпуске"
+sleep 5 # второй выпуск начался бы сразу после первого
 [[ $(count badnonce) -ge 1 ]] || fail "badNonce не случился"
 [[ $(count "validated shop.test") == 1 && $(count "validated www.shop.test") == 1 ]] || fail "HTTP-01: $(tr '\n' ' ' <"$mock/events")"
 log_has "new account key in /data/acme/account.pk8" || fail "ключ учётной записи не на томе"
@@ -153,3 +172,29 @@ wait_log "wsos-acme: HTTP-01 on" 60 || fail "клиент ACME не запуст
 sleep 3
 [[ $(count "issued shop.test") == 2 ]] || fail "после перезагрузки выпуск заново: $(tr '\n' ' ' <"$mock/events")"
 ok "после перезагрузки сертификат с тома, без нового выпуска"
+
+# --- Часы позади ----------------------------------------------------------------
+console reboot now </dev/null >/dev/null 2>&1 || true
+for ((i = 0; i < 120; i++)); do
+    kill -0 $qemu 2>/dev/null || break
+    sleep 1
+done
+kill -9 $qemu 2>/dev/null || true
+wait $qemu 2>/dev/null || true
+cp "$log" "$log.boot2"
+rm -f "$data"
+truncate -s 256M "$data"
+say off
+issued=$(count "issued shop.test")
+RTC=$(date -u -d '-3 days' +%Y-%m-%dT%H:%M:%S) start_server acme
+trap cleanup EXIT
+wait_log "acme.*shop.*next try in" 120 || fail "часы позади, а отказа нет: $(grep -a acme "$log" | tail -5 | tr '\n' ' ')"
+sleep 3
+[[ $(count "issued shop.test") == "$issued" ]] || fail "часы позади, а сертификат выпущен"
+say 0
+# Подстройка по RTC через минуту — тоже шаг, но меньше секунды.
+wait_log "clock stepped by 259[0-9]\{6\} ms" 300 || fail "часы не сверены: $(grep -a 'time: ' "$log" | tail -5 | tr '\n' ' ')"
+wait_log "acme: clock set: acme retries now" 10 || fail "после сверки часов клиент не извещён"
+wait_log "acme: shop: certificate installed" 180 ||
+    fail "после сверки часов нет выпуска: $(grep -a acme "$log" | tail -5 | tr '\n' ' ')"
+ok "часы на 3 дня позади: выпуск сорван, после сверки повторён сразу"
