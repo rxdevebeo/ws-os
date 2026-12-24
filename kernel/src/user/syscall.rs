@@ -575,7 +575,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_GETPEERNAME => socket::name(t, a0, a1, a2, true),
         SYS_SETSOCKOPT => socket::setsockopt(t, a0, a1, a2, a3, a4),
         SYS_GETSOCKOPT => socket::getsockopt(t, a0, a1, a2, a3, a4),
-        SYS_MMAP => mmap(t, a0, a1, a2, a3, int(a4), a5),
+        SYS_MMAP => mmap(t, a0, a1, a2, a3, int(a4), a5).await,
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
         // Ruby спрашивает перед `system`: с ошибкой здесь он бросает
         // исключение, а без процессов возвращает nil, как без программы.
@@ -631,12 +631,12 @@ pub async fn dispatch(t: &mut Thread) {
                 0
             }
         },
-        SYS_MPROTECT => mprotect(t, a0, a1, a2),
-        SYS_MREMAP => mremap(t, a0, a1, a2, a3),
+        SYS_MPROTECT => mprotect(t, a0, a1, a2).await,
+        SYS_MREMAP => mremap(t, a0, a1, a2, a3).await,
         SYS_MEMBARRIER => membarrier(t, a0),
-        SYS_MUNMAP => munmap(t, a0, a1),
-        SYS_BRK => brk(t, a0),
-        SYS_MADVISE => madvise(t, a0, a1, a2),
+        SYS_MUNMAP => munmap(t, a0, a1).await,
+        SYS_BRK => brk(t, a0).await,
+        SYS_MADVISE => madvise(t, a0, a1, a2).await,
         SYS_MINCORE => mincore(t, a0, a1, a2),
         SYS_MSYNC => match msync(t, a0, a1) {
             // MS_ASYNC: фиксация запрошена, ждать её не нужно.
@@ -2336,7 +2336,7 @@ fn noexec_denied(t: &Thread, prot: u64, path: Option<&str>) -> bool {
 /// Анонимная память и отображения файлов. MAP_SHARED файла в памяти
 /// отображает его кадры (запись видна в файле); у файлов архива и
 /// анонимной памяти одного процесса MAP_SHARED — как MAP_PRIVATE.
-fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -> i64 {
+async fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -> i64 {
     if flags & MAP_ANONYMOUS == 0 && files::get(t, fd as u64).is_none() {
         return -files::EBADF;
     }
@@ -2436,7 +2436,24 @@ fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off
             None => return -ENOMEM,
         },
     };
-    let result = space.add_vma_file(pages, Prot::from_linux(prot), file);
+    // На месте прежних отображений — порциями, каждая сразу на своё место:
+    // пустого места, которое занял бы другой поток, между ними нет.
+    let over = fixed && !space.is_free(pages);
+    let mut rest = pages;
+    let result = loop {
+        let (now, left) = if over { space.piece(rest) } else { (rest, None) };
+        let source = file
+            .as_ref()
+            .map(|(b, off)| (b.clone(), off + (now.start() - pages.start())));
+        let done = space.add_vma_file(now, Prot::from_linux(prot), source);
+        match left {
+            Some(left) if done.is_ok() => rest = left,
+            _ => break done,
+        }
+        drop(space);
+        super::yield_now().await;
+        space = t.proc.space.lock();
+    };
     if result.is_ok()
         && let Some(path) = &image
     {
@@ -2475,7 +2492,7 @@ const MREMAP_MAYMOVE: u64 = 1;
 /// рядом занято, — перенос на свободное место (`realloc` в glibc и musl).
 /// MREMAP_FIXED и MREMAP_DONTUNMAP — EINVAL. musl (pthread_getattr_np) так же измеряет стек
 /// главного потока: идёт вниз по странице, пока ответ ENOMEM, до EFAULT.
-fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64) -> i64 {
+async fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64) -> i64 {
     if !old.is_multiple_of(PAGE) || new_len == 0 || flags & !MREMAP_MAYMOVE != 0 {
         return -EINVAL;
     }
@@ -2491,8 +2508,9 @@ fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64) -> i
     }
     // Уменьшение снимает хвост, что бы в нём ни было.
     if new_len <= cur.len() {
+        drop(space);
         if let Some(tail) = cur.sub(old + new_len, cur.end())
-            && let Err(e) = space.unmap(tail)
+            && let Err(e) = unmap(t, tail).await
         {
             return vm_err(e);
         }
@@ -2549,17 +2567,34 @@ fn membarrier(t: &mut Thread, cmd: u64) -> i64 {
     }
 }
 
-fn munmap(t: &mut Thread, addr: u64, len: u64) -> i64 {
+async fn munmap(t: &mut Thread, addr: u64, len: u64) -> i64 {
     let Some(pages) = Pages::new(addr, len) else {
         return -EINVAL;
     };
-    match t.proc.space.lock().unmap(pages) {
+    match unmap(t, pages).await {
         Ok(()) => 0,
         Err(e) => vm_err(e),
     }
 }
 
-fn mprotect(t: &mut Thread, addr: u64, len: u64, prot: u64) -> i64 {
+/// Снимает отображения порциями ([`AddressSpace::piece`]).
+async fn unmap(t: &Thread, pages: Pages) -> Result<(), VmError> {
+    let mut rest = pages;
+    loop {
+        {
+            let mut space = t.proc.space.lock();
+            let (now, left) = space.piece(rest);
+            space.unmap(now)?;
+            match left {
+                Some(left) => rest = left,
+                None => return Ok(()),
+            }
+        }
+        super::yield_now().await;
+    }
+}
+
+async fn mprotect(t: &mut Thread, addr: u64, len: u64, prot: u64) -> i64 {
     if !addr.is_multiple_of(PAGE) {
         return -EINVAL;
     }
@@ -2572,50 +2607,94 @@ fn mprotect(t: &mut Thread, addr: u64, len: u64, prot: u64) -> i64 {
     let Some(pages) = Pages::new(addr, len) else {
         return -ENOMEM;
     };
-    if prot & 4 != 0
-        && t.proc.space.lock().maps_written_file(pages)
-        && noexec_denied(t, prot, None)
-    {
+    let written = |space: &super::vm::AddressSpace, p| {
+        prot & 4 != 0 && space.maps_written_file(p) && noexec_denied(t, prot, None)
+    };
+    if written(&t.proc.space.lock(), pages) {
         return -EACCES;
     }
-    match t.proc.space.lock().protect(pages, Prot::from_linux(prot)) {
-        Ok(()) => 0,
-        Err(VmError::Access) => -EACCES,
-        Err(_) => -ENOMEM,
+    let mut rest = pages;
+    loop {
+        {
+            let mut space = t.proc.space.lock();
+            let (now, left) = space.piece(rest);
+            // Между порциями другой поток мог отобразить здесь файл.
+            if written(&space, now) {
+                return -EACCES;
+            }
+            match space.protect(now, Prot::from_linux(prot)) {
+                Ok(()) => {}
+                Err(VmError::Access) => return -EACCES,
+                Err(_) => return -ENOMEM,
+            }
+            match left {
+                Some(left) => rest = left,
+                None => return 0,
+            }
+        }
+        super::yield_now().await;
     }
 }
 
 /// `brk(0)` — текущий конец кучи; иначе сдвинуть конец. При ошибке Linux
 /// возвращает прежний конец, а не errno.
-fn brk(t: &mut Thread, new: u64) -> i64 {
+async fn brk(t: &mut Thread, new: u64) -> i64 {
+    loop {
+        let more = match move_brk(t, new) {
+            Ok(end) => return end as i64,
+            Err(more) => more,
+        };
+        debug_assert!(more.start() >= new);
+        super::yield_now().await;
+    }
+}
+
+/// Шаг [`brk`]: новый конец кучи или, если она сжалась не до конца за один
+/// обход, то, что ещё снять. Сжимается с конца: куча всё время цела.
+fn move_brk(t: &Thread, new: u64) -> Result<u64, Pages> {
     let mut heap = t.proc.brk.lock();
     let mut space = t.proc.space.lock();
     if new == 0 || new < heap.start {
-        return heap.end as i64;
+        return Ok(heap.end);
     }
     // Конец кучи за нижней половиной: отказ (раньше округление заворачивалось
     // к нулю и снимало отображение с нижней памяти процесса).
     let (Some(old_end), Some(new_end)) = (round_up(heap.end), round_up(new)) else {
-        return heap.end as i64;
+        return Ok(heap.end);
     };
     if new_end > super::vm::USER_END {
-        return heap.end as i64;
+        return Ok(heap.end);
     }
     if let Some(grow) = Pages::between(old_end, new_end) {
         // Куча больше всего бюджета или бюджет исчерпан — отказ (malloc
         // вернёт NULL), как у mmap.
         let size = new_end - round_up(heap.start).unwrap_or(new_end);
-        if !space.is_free(grow) || over_budget(&t.proc, &space, size) || space.add_vma(grow, Prot::RW).is_err() {
-            return heap.end as i64;
+        if !space.is_free(grow)
+            || over_budget(&t.proc, &space, size)
+            || space.add_vma(grow, Prot::RW).is_err()
+        {
+            return Ok(heap.end);
         }
-    } else if let Some(shrink) = Pages::between(new_end, old_end)
-        && space.unmap(shrink).is_err()
-    {
-        return heap.end as i64;
+    } else if let Some(shrink) = Pages::between(new_end, old_end) {
+        // Последняя порция: столько, чтобы обойти её за раз.
+        let tail = shrink.end().saturating_sub(HEAP_STEP).max(shrink.start());
+        let Some(tail) = Pages::between(tail, shrink.end()) else {
+            return Ok(heap.end);
+        };
+        if space.unmap(tail).is_err() {
+            return Ok(heap.end);
+        }
+        if let Some(more) = Pages::between(shrink.start(), tail.start()) {
+            heap.end = tail.start();
+            return Err(more);
+        }
     }
     heap.end = new;
-    new as i64
+    Ok(new)
 }
+
+/// На сколько `brk` сжимает кучу за раз.
+const HEAP_STEP: u64 = 32 << 20;
 
 /// msync: фиксирует том /data (если он есть). Программы (WTF в Bun) зовут его
 /// и чтобы узнать, отображён ли диапазон: 0 — да, ENOMEM — нет. `Ok(true)` —
@@ -2674,7 +2753,7 @@ fn mincore(t: &mut Thread, addr: u64, len: u64, out: u64) -> i64 {
 /// MADV_DONTNEED обнуляет страницы (следующее обращение получит нулевую),
 /// MADV_FREE — так же, но только анонимные; остальные советы ни на что не
 /// влияют.
-fn madvise(t: &mut Thread, addr: u64, len: u64, advice: u64) -> i64 {
+async fn madvise(t: &mut Thread, addr: u64, len: u64, advice: u64) -> i64 {
     if !addr.is_multiple_of(PAGE) {
         return -EINVAL;
     }
@@ -2685,14 +2764,24 @@ fn madvise(t: &mut Thread, addr: u64, len: u64, advice: u64) -> i64 {
         return -EINVAL;
     };
     if matches!(advice, MADV_DONTNEED | MADV_FREE) {
-        let mut space = t.proc.space.lock();
-        if advice == MADV_DONTNEED {
-            space.free_pages(pages);
-        } else if space.free_anonymous(pages).is_err() {
-            return -EINVAL;
+        let mut rest = Some(pages);
+        while let Some(p) = rest {
+            {
+                let mut space = t.proc.space.lock();
+                let (now, left) = space.piece(p);
+                if advice == MADV_DONTNEED {
+                    space.free_pages(now);
+                } else if space.free_anonymous(now).is_err() {
+                    return -EINVAL;
+                }
+                rest = left;
+            }
+            if rest.is_some() {
+                super::yield_now().await;
+            }
         }
         // Как в Linux: пропуск в диапазоне — отказ, но совет уже выполнен.
-        if !space.is_covered(pages) {
+        if !t.proc.space.lock().is_covered(pages) {
             return -ENOMEM;
         }
     }

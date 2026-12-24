@@ -189,7 +189,7 @@ pub(super) fn may_erase() -> bool {
 
 async fn commit_or_reclaim(st: &mut State) -> Result<bool, Error> {
     // Записи через MAP_SHARED — в карты изменённых страниц (Х6).
-    crate::user::harvest_shared();
+    crate::user::harvest_shared().await;
     st.shares = fs::take_fresh();
     let error = match commit_as(st, false).await {
         Err(e) => e,

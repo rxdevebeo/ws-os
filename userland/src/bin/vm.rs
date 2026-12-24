@@ -9,6 +9,81 @@ use wsos_userland::*;
 const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * MIB;
 
+/// Вызовы над десятками таблиц страниц ядро выполняет порциями: сделано должно
+/// быть всё, до последней страницы, а соседнее — остаться целым.
+///
+/// # Safety
+/// Других потоков у программы нет.
+unsafe fn in_pieces() {
+    const SPAN: usize = 160 * MIB;
+    // По странице у начала и конца каждых 2 МиБ: все таблицы заняты.
+    let places = || (0..SPAN).step_by(2 * MIB).flat_map(|at| [at, at + 2 * MIB - 4096]);
+    let rw = PROT_READ | PROT_WRITE;
+    let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+    // SAFETY: системные вызовы с проверкой результатов; память — только своя.
+    unsafe {
+        let base = mmap(0, SPAN + 8192, rw, anon | MAP_NORESERVE);
+        check(base > 0, b"mmap 160 MiB");
+        let edge = base as *mut u64;
+        let last = (base as usize + SPAN + 4096) as *mut u64;
+        let a = base as usize + 4096;
+        edge.write_volatile(11);
+        last.write_volatile(22);
+        let fill = |v: u64| places().for_each(|at| ((a + at) as *mut u64).write_volatile(v));
+        let all = |v: u64| places().all(|at| ((a + at) as *const u64).read_volatile() == v);
+
+        fill(1);
+        check(
+            syscall3(SYS_MPROTECT, a, SPAN, PROT_READ) == 0 && all(1),
+            b"mprotect 160 MiB keeps data",
+        );
+        check(syscall3(SYS_MPROTECT, a, SPAN, rw) == 0, b"mprotect it back");
+        fill(2);
+        check(
+            syscall3(SYS_MADVISE, a, SPAN, MADV_DONTNEED) == 0 && all(0),
+            b"MADV_DONTNEED empties 160 MiB",
+        );
+        fill(3);
+        check(
+            mmap(a, SPAN, rw, anon | MAP_FIXED | MAP_NORESERVE) as usize == a && all(0),
+            b"MAP_FIXED over 160 MiB gives new pages",
+        );
+        fill(4);
+        check(
+            syscall6(SYS_MREMAP, a, SPAN, 4096, 0, 0, 0) as usize == a
+                && (a as *const u64).read_volatile() == 4,
+            b"mremap shrinks 160 MiB",
+        );
+        check(
+            mmap(a, SPAN, rw, anon | MAP_FIXED | MAP_NORESERVE) as usize == a && all(0),
+            b"the cut part was free",
+        );
+        fill(5);
+        check(syscall3(SYS_MUNMAP, a, SPAN, 0) == 0, b"munmap 160 MiB");
+        check(
+            edge.read_volatile() == 11 && last.read_volatile() == 22,
+            b"the neighbours are intact",
+        );
+        syscall3(SYS_MUNMAP, a - 4096, SPAN + 8192, 0);
+
+        let heap = (syscall3(SYS_BRK, 0, 0, 0) as usize).next_multiple_of(4096);
+        let grown = syscall3(SYS_BRK, heap + SPAN, 0, 0) as usize == heap + SPAN;
+        check(grown, b"brk grows by 160 MiB");
+        for at in places() {
+            ((heap + at) as *mut u64).write_volatile(6);
+        }
+        check(
+            syscall3(SYS_BRK, heap, 0, 0) as usize == heap,
+            b"brk shrinks by 160 MiB",
+        );
+        syscall3(SYS_BRK, heap + SPAN, 0, 0);
+        check(
+            places().all(|at| ((heap + at) as *const u64).read_volatile() == 0),
+            b"the heap grows again with zeroes",
+        );
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     // SAFETY: системные вызовы с проверкой результатов; память программы.
@@ -151,6 +226,7 @@ extern "C" fn _start() -> ! {
             syscall3(SYS_MUNMAP, r, 8 * GIB, 0) == 0,
             b"munmap the reserve",
         );
+        in_pieces();
     }
     write(1, b"vm done\n");
     exit(0)

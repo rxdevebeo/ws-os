@@ -386,6 +386,9 @@ fn page_down(a: u64) -> u64 {
     a & !(PAGE_SIZE - 1)
 }
 
+/// Таблиц страниц (по 2 МиБ памяти программы) за один обход.
+const PIECE: usize = 16;
+
 /// Таблицы пространства через отображение физической памяти. Вся логика —
 /// в `wsos_vmarea::tables`, здесь только обращение к одной записи.
 struct Physical;
@@ -418,6 +421,56 @@ impl Memory for Physical {
             metrics::USER_HUGE_SPLITS.inc();
         }
         memory::park(block, table);
+    }
+}
+
+/// [`Physical`] для обхода, который меняет много записей: отдельная страница
+/// уходит из TLB своей инструкцией, а после [`Bulk::SINGLY`] таких — весь TLB
+/// разом в конце. До него программа не выполняется: пространство заблокировано,
+/// её потоки выведены с других ядер.
+#[derive(Default)]
+struct Bulk {
+    edits: u32,
+}
+
+impl Bulk {
+    /// Инструкция стоит как обход десятков записей, полный сброс — как
+    /// десяток инструкций и промахи после него.
+    const SINGLY: u32 = 33;
+
+    fn finish(self, root: PhysFrame) {
+        if self.edits > Self::SINGLY {
+            let (current, flags) = Cr3::read();
+            if current == root {
+                // SAFETY: та же таблица; запись сбрасывает TLB.
+                unsafe { Cr3::write(current, flags) };
+            }
+        }
+    }
+}
+
+impl Memory for Bulk {
+    fn read(&self, table: u64, index: usize) -> u64 {
+        Physical.read(table, index)
+    }
+
+    fn write(&mut self, table: u64, index: usize, entry: u64) {
+        Physical.write(table, index, entry);
+    }
+
+    fn changed(&mut self, va: u64) {
+        self.edits += 1;
+        if self.edits <= Self::SINGLY {
+            flush(va);
+        }
+    }
+
+    fn parked(&self, block: u64) -> u64 {
+        Physical.parked(block)
+    }
+
+    fn park(&mut self, block: u64, table: u64) {
+        Physical.park(block, table);
     }
 }
 
@@ -704,7 +757,7 @@ impl AddressSpace {
             if evicted.is_none() {
                 evicted = Some(crate::smp::evict(self.root()));
             }
-            self.tables().walk(&mut Physical, start, a.end, |_, _| 0);
+            self.walk(start, a.end, |_, _| 0);
         }
         drop(evicted);
     }
@@ -821,9 +874,32 @@ impl AddressSpace {
     }
 
     /// Обход отображённых страниц ([`Tables::walk`]): ответ `f` — новая запись.
-    /// TLB этого ядра сбрасывается после каждой правки.
-    fn walk(&mut self, start: u64, end: u64, f: impl FnMut(u64, u64) -> u64) {
-        self.tables().walk(&mut Physical, start, end, f);
+    /// TLB этого ядра прежних записей к возврату уже не помнит.
+    fn walk(&self, start: u64, end: u64, f: impl FnMut(u64, u64) -> u64) {
+        let mut m = Bulk::default();
+        self.tables().walk(&mut m, start, end, f);
+        m.finish(self.pml4);
+    }
+
+    /// Начало `p`, которое можно обойти за раз, и остаток. Обход идёт с
+    /// закрытыми прерываниями, а размер диапазона выбирает программа: вызов
+    /// берёт порцию, отпускает пространство и уступает процессор.
+    pub fn piece(&self, p: Pages) -> (Pages, Option<Pages>) {
+        let to = self.tables().reach(&Physical, p.start(), p.end(), PIECE);
+        match (Pages::between(p.start(), to), Pages::between(to, p.end())) {
+            (Some(now), rest) => (now, rest),
+            (None, _) => (p, None),
+        }
+    }
+
+    /// Следующее не раньше `at` место, куда программа могла писать мимо ядра
+    /// (отображение файла MAP_SHARED), — порция для [`Self::harvest`].
+    pub fn next_shared(&self, at: u64) -> Option<Pages> {
+        let a = self
+            .vmas
+            .within(at, USER_END)
+            .find(|a| matches!(&a.file, Some((b, _)) if b.may_write()))?;
+        Some(self.piece(Pages::between(a.start.max(at), a.end)?).0)
     }
 
     /// Отображает страницу: `entry` — кадр и флаги. `extra` — сколько кадров
@@ -1338,7 +1414,7 @@ impl AddressSpace {
             }
             let mut batch = [0u64; BATCH];
             let mut n = 0;
-            self.tables().walk(&mut Physical, s, e, |va, entry| {
+            self.walk(s, e, |va, entry| {
                 let flags = flags_of(entry);
                 let open = PageTableFlags::DIRTY | PageTableFlags::WRITABLE;
                 if !flags.contains(FILE_PAGE) || !flags.intersects(open) {
@@ -1359,11 +1435,6 @@ impl AddressSpace {
             }
         }
         drop(evicted);
-    }
-
-    /// [`Self::harvest`] по всему пространству.
-    pub fn harvest_all(&mut self) {
-        self.harvest(0, USER_END);
     }
 
     /// Собирает в блок ближайшие с адреса `at` 2 МиБ, занятые почти целиком

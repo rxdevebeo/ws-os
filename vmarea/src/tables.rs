@@ -181,6 +181,25 @@ impl Tables {
         });
     }
 
+    /// Адрес, до которого в `[start, end)` не больше `most` таблиц страниц:
+    /// обход до него стоит не дороже `most * ENTRIES` записей. Пустое место
+    /// не считается, поэтому ответ — `end`, если таблиц не больше.
+    pub fn reach(&self, m: &impl Memory, start: u64, end: u64, most: usize) -> u64 {
+        let mut va = start;
+        let mut left = most.max(1);
+        while va < end.min(USER_END) {
+            match self.descend(m, va, 1) {
+                Ok(_) if left == 0 => return va,
+                Ok(_) => {
+                    left -= 1;
+                    va = after(va, 2);
+                }
+                Err(level) => va = after(va, level),
+            }
+        }
+        end
+    }
+
     /// Блок вокруг `va` — снова отдельные страницы. Вызывающий меняет запись
     /// `va` и сбрасывает её ([`Memory::changed`]): это снимает из TLB и блок.
     fn split(&self, m: &mut impl Memory, va: u64) {

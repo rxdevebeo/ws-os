@@ -45,6 +45,8 @@ pub const PERIOD_US: u64 = 100_000;
 /// Запас для ядра ОС и системных программ, % одного ядра: по умолчанию
 /// программа получает все ядра без него.
 pub const RESERVE_PERCENT: u32 = 20;
+/// Долг, который прощает [`lend`], мкс.
+const FORGIVEN_US: i64 = 2 * TURN_US as i64;
 /// Сколько программа получает за раз сверх квоты по умолчанию, пока CPU 0
 /// простаивает, мкс: дольше ядро своей очереди не ждёт и так ([`TURN_US`]).
 /// `WSOS_CPU_LEND=0` при сборке — ничего (замеры).
@@ -431,15 +433,21 @@ impl Drop for Waiting<'_> {
 }
 
 /// CPU 0 остался без дела: программам, исчерпавшим квоту по умолчанию, —
-/// [`LEND_US`]. Долг при этом прощается: время, которое никому больше не
-/// понадобилось, соседей не ущемило. Из исполнителя, перед сном.
+/// [`LEND_US`]. Небольшой долг при этом прощается: время, которое никому
+/// больше не понадобилось, соседей не ущемило. Долг больше [`FORGIVEN_US`] —
+/// нет: он от вызова, который держал ядро дольше круга, и как раз тогда
+/// остальные и ждали. Из исполнителя, перед сном.
 pub fn lend() {
     if LEND_US == 0 || WAITING.load(Ordering::Relaxed) == 0 {
         return;
     }
     let budgets = BUDGETS.lock();
     for b in budgets.iter() {
-        if b.soft.load(Ordering::Relaxed) && b.waiting.load(Ordering::Relaxed) != 0 && b.exhausted() {
+        if b.soft.load(Ordering::Relaxed)
+            && b.waiting.load(Ordering::Relaxed) != 0
+            && b.exhausted()
+            && b.left_us.load(Ordering::Relaxed) >= -FORGIVEN_US
+        {
             b.left_us.store(LEND_US, Ordering::Relaxed);
             crate::metrics::USER_CPU_LENT_US.add(LEND_US as u64);
             b.refill.wake_all();

@@ -675,14 +675,25 @@ const RFLAGS_USER: u64 = 0x202;
 /// Живые процессы (для консоли: `ps`, `syscalls`).
 /// Изменения через отображения MAP_SHARED всех процессов — в карты
 /// изменённых страниц файлов (перед фиксацией тома, FAILURES Х6).
-pub fn harvest_shared() {
+pub async fn harvest_shared() {
     let all: alloc::vec::Vec<Arc<Process>> = PROCESSES
         .lock()
         .iter()
         .filter_map(|w| w.upgrade())
         .collect();
     for p in all {
-        p.space.lock().harvest_all();
+        let mut at = 0;
+        loop {
+            {
+                let mut space = p.space.lock();
+                let Some(piece) = space.next_shared(at) else {
+                    break;
+                };
+                space.harvest(piece.start(), piece.end());
+                at = piece.end();
+            }
+            yield_now().await;
+        }
     }
 }
 
@@ -2385,6 +2396,17 @@ async fn run_thread(mut t: Thread) {
         // Управляющий процесс завершился: параметры — к статическим (этап 8).
         if proc.policy.control.is_some() {
             crate::tuning::control_exited();
+        }
+        // Память — порциями: разом её отдал бы `Drop`, не уступая процессор.
+        let mut rest = uaddr::Pages::new(0, vm::USER_END);
+        while let Some(p) = rest {
+            {
+                let mut space = proc.space.lock();
+                let (now, left) = space.piece(p);
+                space.free_pages(now);
+                rest = left;
+            }
+            yield_now().await;
         }
         // Дескрипторы закрываются с последним потоком, как в Linux: ссылка на
         // процесс у задачи ядра не держит порт занятым для замены.

@@ -64,6 +64,44 @@ fn edge_values() {
     }
 }
 
+/// Порция останавливается на таблицах, а не на пустом месте.
+#[test]
+fn a_piece_counts_only_tables() {
+    use wsos_vmarea::tables::{BLOCK, ENTRIES, Memory, PRESENT, Tables};
+    struct Frames(Vec<[u64; ENTRIES]>);
+    impl Memory for Frames {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            self.0[(table >> 12) as usize][index]
+        }
+        fn write(&mut self, table: u64, index: usize, entry: u64) {
+            self.0[(table >> 12) as usize][index] = entry;
+        }
+        fn changed(&mut self, _: u64) {}
+        fn parked(&self, _: u64) -> u64 {
+            0
+        }
+        fn park(&mut self, _: u64, _: u64) {}
+    }
+    let mut m = Frames(vec![[0; ENTRIES]; 32]);
+    let t = Tables::new(0x1000);
+    let mut next = 0x1000;
+    // Четыре тронутых места: два рядом, одно через гигабайты, одно через терабайты.
+    let places = [0, BLOCK, 5 << 30, 40 << 40];
+    for va in places {
+        t.map(&mut m, va, 0x5000_0000 | PRESENT, || {
+            next += 0x1000;
+            Some(next)
+        })
+        .unwrap();
+    }
+    let end = 100 << 40;
+    assert_eq!(t.reach(&m, 0, end, 4), end);
+    assert_eq!(t.reach(&m, 0, end, 2), 5 << 30);
+    assert_eq!(t.reach(&m, BLOCK, end, 2), 40 << 40);
+    assert_eq!(t.reach(&m, 41 << 40, end, 1), end);
+    assert_eq!(t.reach(&m, 0, 4096, 1), 4096);
+}
+
 /// Тысячи областей: куски делятся, пустеют и сливаются, а поиск дыры
 /// отвечает то же, что полный перебор.
 #[test]

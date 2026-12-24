@@ -182,6 +182,20 @@ pub fn run(data: &[u8]) {
                 }
                 // Сброс — для каждой правки и после неё.
                 assert_eq!(core::mem::take(&mut m.flushed), changed);
+                // Порции [`Tables::reach`] проходят диапазон целиком, и в каждой
+                // не больше таблиц, чем просили.
+                let (most, mut at) = (usize::from(n & 3) + 1, va);
+                while at < end {
+                    let next = tables.reach(&m, at, end, most);
+                    assert!(next > at && next <= end, "reach {at:#x}..{end:#x}");
+                    let mut inside: Vec<u64> = model
+                        .range(at..next)
+                        .map(|(&a, _)| a / BLOCK)
+                        .collect();
+                    inside.dedup();
+                    assert!(inside.len() <= most);
+                    at = next;
+                }
             }
             4 => {
                 let end = end.min(va.saturating_add(64 * PAGE_SIZE));
