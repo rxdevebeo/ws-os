@@ -1,4 +1,5 @@
 """OpenCart: производители через панель управления."""
+import time
 from _php import PhpApp
 
 
@@ -37,7 +38,7 @@ require $root . '/install/cli_install.php';
 
     def main(self, s):
         s.http("GET", "/").find("(<html)")
-        self.write(s, "hello")
+        self.write(s, f"hello{time.time_ns()}")  # метка не повторяется
 
     def write(self, s, mark):
         a = s.http("POST", f"/admin/index.php?route=catalog/manufacturer.save&user_token={s.token}", form={"name": mark, "manufacturer_store[]": "0", "sort_order": "0", "manufacturer_id": "0", "image": "", "manufacturer_seo_url[0][1]": mark}, timeout=15).json

@@ -1,4 +1,5 @@
 """Craft CMS: токены GraphQL через панель управления."""
+import time
 from _php import PhpApp
 
 
@@ -46,7 +47,7 @@ exit($app->run());
             s.memo["schema"] = s.http("GET", "/admin/graphql/schemas").find(r'"id":"?(\d+)"?[^{}]*?"(?:title|name)":"stand"')
 
     def main(self, s):
-        self.write(s, "hello")
+        self.write(s, f"hello{time.time_ns()}")  # метка не повторяется
 
     def write(self, s, mark):
         s.http("POST", "/admin/actions/graphql/save-token", form={"name": mark, "accessToken": mark, "enabled": "1", "schema": s.memo["schema"], "CRAFT_CSRF_TOKEN": s.token}, headers={"Accept": "application/json"}, ok=(200, 405), timeout=20)
