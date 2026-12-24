@@ -2760,6 +2760,16 @@ async fn became_ready(program: &str, pname: &str, port: u16, ready_s: u32) -> bo
     }
 }
 
+/// Путь, которым ядро спрашивает экземпляр на порту `port`: `health` его
+/// программы, а без него — корень.
+pub fn health_path(port: u16) -> &'static str {
+    let owner = get().and_then(|m| {
+        let mut all = m.programs.iter();
+        all.find(|p| instances_of(p).into_iter().any(|(_, q)| q == Some(port)))
+    });
+    owner.and_then(|p| p.health.as_deref()).unwrap_or("/")
+}
+
 /// Зависший экземпляр на порту `port` (FAILURES П5: снова ошибки 502–504
 /// после 30 с вне выбора входной точки; аудит F8: цикл событий стоит
 /// [`crate::config::LOOP_HUNG_MS`]) — мягкий перезапуск. `false` — такого

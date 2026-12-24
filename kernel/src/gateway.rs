@@ -780,20 +780,27 @@ fn nobody_ready(port: u16) -> bool {
     listening
 }
 
-/// Экземпляры с серией ошибок (П5, этап 18): порт, ошибок подряд, до какого
-/// времени (мкс) выведен из выбора.
-static SUSPECT: IrqMutex<Vec<(u16, u32, u64)>> = IrqMutex::new("gateway suspects", Vec::new());
-/// Ошибок 502–504 подряд, после которых экземпляр выводится из выбора.
+/// Экземпляр с серией ошибок (П5, этап 18).
+struct Suspect {
+    port: u16,
+    /// Ошибок подряд.
+    fails: u32,
+    /// До какого времени, мкс, выведен из выбора; 0 — не выводился.
+    until: u64,
+    /// Ядро сейчас само спрашивает экземпляр ([`examine`]).
+    asked: bool,
+}
+
+static SUSPECT: IrqMutex<Vec<Suspect>> = IrqMutex::new("gateway suspects", Vec::new());
+/// Ошибок 502–504 подряд, после которых ядро проверяет экземпляр само и, если
+/// тот молчит, выводит его из выбора.
 const SUSPECT_FAILS: u32 = 3;
 /// На сколько он выводится; потом получает запрос на пробу, и первая же
-/// ошибка выводит его снова.
+/// ошибка ведёт к новой проверке.
 const SUSPECT_PAUSE_MS: u64 = 30_000;
 
 fn suspect(port: u16, now: u64) -> bool {
-    SUSPECT
-        .lock()
-        .iter()
-        .any(|e| e.0 == port && e.1 >= SUSPECT_FAILS && now < e.2)
+    SUSPECT.lock().iter().any(|e| e.port == port && now < e.until)
 }
 
 /// Когда экземпляр последний раз ответил на запрос: порт, поколение, мкс.
@@ -828,40 +835,69 @@ pub fn answered_within(port: u16, generation: u32, ms: u64) -> bool {
 
 fn suspect_ok(port: u16) {
     let mut s = SUSPECT.lock();
-    if let Some(i) = s.iter().position(|e| e.0 == port) {
+    if let Some(i) = s.iter().position(|e| e.port == port) {
         s.swap_remove(i);
     }
 }
 
+/// Сами ошибки ещё ничего не решают: запрос, на котором программа рвёт
+/// соединение, клиент может слать сколько угодно, и исправный экземпляр
+/// уходил бы в карантин и на перезапуск. Решает ответ на запрос ядра.
 fn suspect_fail(port: u16) {
-    let until = time::uptime_us() + SUSPECT_PAUSE_MS * 1000;
+    let now = time::uptime_us();
     let mut s = SUSPECT.lock();
-    let e = match s.iter().position(|e| e.0 == port) {
-        Some(i) => &mut s[i],
-        None => {
-            s.push((port, 0, 0));
-            s.last_mut().expect("just pushed")
-        }
+    let i = s.iter().position(|e| e.port == port).unwrap_or_else(|| {
+        s.push(Suspect {
+            port,
+            fails: 0,
+            until: 0,
+            asked: false,
+        });
+        s.len() - 1
+    });
+    let e = &mut s[i];
+    e.fails += 1;
+    let due = e.fails >= SUSPECT_FAILS * 2 || e.fails >= SUSPECT_FAILS && now >= e.until;
+    if !due || core::mem::replace(&mut e.asked, true) {
+        return;
+    }
+    drop(s);
+    // Процесс входной точки сообщает об отказах с любого ядра, а задачи
+    // программ запускает только CPU 0.
+    crate::executor::spawn_from_any(examine(port));
+}
+
+/// Спрашивает экземпляр с серией ошибок: ответил — серия забыта, молчит —
+/// выводится из выбора, а молчит и после этого — завис: перезапуск.
+async fn examine(port: u16) {
+    let alive = match pipe::pick_generation(port, crate::apps::live()) {
+        Some(generation) => crate::readiness::answers(port, generation, crate::apps::health_path(port)).await,
+        None => false,
     };
-    e.1 += 1;
-    // Снова ошибки после паузы вне выбора — экземпляр завис: перезапуск.
-    let hung = e.1 >= SUSPECT_FAILS * 2;
+    if alive {
+        suspect_ok(port);
+        return;
+    }
+    let now = time::uptime_us();
+    let mut s = SUSPECT.lock();
+    // Записи нет — экземпляр за это время ответил клиенту или поднялся заново.
+    let Some(e) = s.iter_mut().find(|e| e.port == port) else {
+        return;
+    };
+    e.asked = false;
+    let hung = e.until != 0 && e.fails >= SUSPECT_FAILS * 2;
     if hung {
-        e.1 = 0;
-        e.2 = 0;
-    } else if e.1 >= SUSPECT_FAILS {
-        if e.1 == SUSPECT_FAILS || e.2 <= time::uptime_us() {
+        e.fails = 0;
+        e.until = 0;
+    } else {
+        if now >= e.until {
             metrics::GW_INSTANCE_QUARANTINED.inc();
         }
-        e.2 = until;
+        e.until = now + SUSPECT_PAUSE_MS * 1000;
     }
     drop(s);
     if hung {
-        // Процесс входной точки сообщает об отказах с любого ядра, а задачи
-        // программ запускает только CPU 0.
-        crate::executor::spawn_from_any(async move {
-            crate::apps::restart_hung(port, None, "gateway errors (502-504) again after quarantine");
-        });
+        crate::apps::restart_hung(port, None, "gateway errors (502-504) again after quarantine");
     }
 }
 

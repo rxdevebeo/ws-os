@@ -249,6 +249,15 @@ async fn probe(port: u16, generation: u32, path: &str) -> Answer {
     }
 }
 
+/// Отвечает ли экземпляр хоть чем-то на `GET path` ядра.
+pub async fn answers(port: u16, generation: u32, path: &str) -> bool {
+    match probe(port, generation, path).await {
+        Answer::Status(_) => true,
+        Answer::Busy => answering(port, generation, ANSWER_MS),
+        Answer::Silent(_) => false,
+    }
+}
+
 /// Опрос одного запуска экземпляра, пока процесс жив. Процесс — слабой
 /// ссылкой, и в паузе, и пока идёт опрос: сильная держала бы память уже
 /// завершившегося до конца ожидания ответа.

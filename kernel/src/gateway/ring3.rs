@@ -725,7 +725,8 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             None => -EINVAL,
         },
         Op::Slot => {
-            let key = client.limit_key(client.checked(client.peer));
+            let named = Get(buf).addr().unwrap_or(client.peer);
+            let key = client.limit_key(client.checked(named));
             let request = client.state.lock();
             let admitted = request.request.as_ref().and_then(|r| r.admitted.as_ref());
             let port = admitted.map_or(0, |(_, instance)| instance.port);

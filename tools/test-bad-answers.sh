@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Программа принимает запрос и рвёт соединение без ответа, раз за разом
 # (входная точка — 502). QEMU, четыре процессора:
-#   - после серии отказов входная точка мягко перезапускает экземпляр, и он
+#   - запрос, на котором рвётся только он сам, программу не выводит из работы;
+#   - программа рвёт все: после серии отказов входная точка мягко перезапускает экземпляр, и он
 #     снова отвечает;
 #   - ядро при этом цело: процесс входной точки сообщает об отказах с любого
 #     процессора, а перезапуск начинает CPU 0 (раньше — паника ядра, и
@@ -20,10 +21,17 @@ rm -rf "$work"
 mkdir -p "$work/app"
 cat >"$work/app/app.js" <<'EOF'
 import net from "node:net";
+// После /bad программа рвёт все соединения, а на /drop — только это.
+let broken = false;
 const answer = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nCache-Control: no-store\r\n\r\nfine";
 net.createServer((s) => {
   s.on("error", () => {});
-  s.on("data", (d) => (d.toString().startsWith("GET /bad") ? s.destroy() : s.write(answer)));
+  s.on("data", (d) => {
+    const path = d.toString();
+    if (path.startsWith("GET /bad")) broken = true;
+    if (broken || path.startsWith("GET /drop")) s.destroy();
+    else s.write(answer);
+  });
 }).listen(Number(process.env.PORT), "127.0.0.1", () => console.log("listening"));
 EOF
 cat >"$work/m.toml" <<'EOF'
@@ -57,6 +65,18 @@ alive() {
 }
 until_ok 180 "$app/" || fail "программа не отвечает: $(code "$app/")"
 until_ok 60 "$near/" || fail "сосед не отвечает"
+
+# Запрос, на котором падает только он сам, программу из работы не выводит.
+for ((n = 0; n < 12; n++)); do
+    c=$(code "$app/drop")
+    [[ $c == 50[234] ]] || fail "/drop ответил $c"
+done
+sleep 1
+for name in gw_instance_quarantined gw_instance_restarted; do
+    [[ $(metric $name) == 0 ]] || fail "$name $(metric $name) из-за запросов одного клиента"
+done
+[[ $(code "$app/") == 200 ]] || fail "программа не отвечает после /drop"
+echo "ok   12 оборванных запросов подряд: экземпляр не в карантине и не перезапущен"
 
 restarts() { grep -ac "app: gateway errors (502-504) again after quarantine: restarting" "$log" || true; }
 for round in 1 2 3; do
