@@ -11,7 +11,7 @@
 #     спящее CPU 0 вовремя; короткие сны, poll, eventfd, getrandom,
 #     вопросы о сокете и запись в лог не идут через CPU 0;
 #   - SMP=1: всё то же на одном ядре (cpus 1, ap_runs 0);
-#   - SMP=18: ядро берёт 16 и предупреждает о лишних.
+#   - SMP=34: ядро берёт 32 и предупреждает о лишних.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
@@ -56,7 +56,7 @@ run 1
 echo "ok   smp 1: те же проверки на одном ядре (один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)))"
 
 # Процессоров больше, чем умеет ядро: о лишних сказано в логе.
-export SMP=18
-start_server smp-18
-log_has "WARNING: 2 CPUs of 18 are not used" || fail "о лишних процессорах не сказано: $(grep -a 'smp: ' "$log" | head -3)"
-echo "ok   smp 18: $(grep -a -o 'smp: WARNING.*' "$log" | tr -d '\r')"
+export SMP=34
+start_server smp-34
+log_has "WARNING: 2 CPUs of 34 are not used" || fail "о лишних процессорах не сказано: $(grep -a 'smp: ' "$log" | head -3)"
+echo "ok   smp 34: $(grep -a -o 'smp: WARNING.*' "$log" | tr -d '\r')"

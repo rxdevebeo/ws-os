@@ -513,7 +513,7 @@ pub const MIN_SERVED_HEAP_KIB: u32 = 1024;
 /// Наибольший `kernel_heap_kib`.
 pub const MAX_KERNEL_HEAP_KIB: u32 = fields::range("program", "kernel_heap_kib").2;
 
-/// Наибольший `cpu_percent`: 16 ядер.
+/// Наибольший `cpu_percent`: 32 ядра.
 pub const MAX_CPU_PERCENT: u32 = fields::range("program", "cpu_percent").2;
 
 impl Manifest {

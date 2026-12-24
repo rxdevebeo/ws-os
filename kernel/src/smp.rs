@@ -50,7 +50,12 @@ use core::task::{Context, Poll, Waker};
 use x86_64::registers::control::{Cr0, Cr3, Cr3Flags, Cr4};
 use x86_64::registers::model_specific::{FsBase, Msr};
 
-pub const MAX_CPUS: usize = 16;
+/// Процессоров не больше; лишние не запускаются. `WSOS_MAX_CPUS=N` при
+/// сборке — `N` (замеры).
+pub const MAX_CPUS: usize = match option_env!("WSOS_MAX_CPUS") {
+    Some(s) => parse_u64(s) as usize,
+    None => 32,
+};
 const MAX_APS: usize = MAX_CPUS - 1;
 
 /// Поток уходит на другое ядро, если с последнего вызова пробыл в программе
