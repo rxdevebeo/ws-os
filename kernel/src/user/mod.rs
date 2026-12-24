@@ -1828,10 +1828,6 @@ pub(crate) fn yield_now() -> impl Future<Output = ()> {
 /// (системные вызовы подряд, страницы по обращению), вытеснения не дают:
 /// запись файла на 40 МиБ по 1 МиБ за вызов держала исполнитель 470 мс.
 const THREAD_SLICE_US: u64 = 2_000;
-/// Сколько CPU 0 держит у себя поток, забранный из очереди занятых ядер, мкс.
-/// Один заход до первого вызова (около 10 мкс) не окупал перехода между
-/// ядрами: под нагрузкой Vikunja их было 21 тысяча в секунду.
-const RECLAIMED_US: u64 = 200;
 /// Заход на другом ядре «пустой»: ни одного вызова там и меньше стольких мкс
 /// в программе.
 const AP_IDLE_TRIP_US: u64 = 20;
@@ -1896,10 +1892,8 @@ async fn run_thread(mut t: Thread) {
     let mut idle_trips = 0u32;
     // Ядро, где поток был в прошлый раз.
     let mut ap_hint = None;
-    // Поток забран из очереди занятых ядер: следующий заход — здесь, и до
-    // этого времени остальные тоже, пока у CPU 0 нет своей работы.
-    let mut reclaimed = false;
-    let mut local_until = 0;
+    // Поток забран из очереди занятых ядер: следующий заход — здесь.
+    let mut local = false;
     loop {
         if proc.exiting() {
             break;
@@ -1962,9 +1956,7 @@ async fn run_thread(mut t: Thread) {
         let tid = u64::from(t.tid);
         let mut remote = None;
         let mut carried = None;
-        let local = core::mem::take(&mut reclaimed)
-            || now < local_until && !crate::executor::wanted();
-        if !local && prefer_ap && crate::smp::available() {
+        if !core::mem::take(&mut local) && prefer_ap && crate::smp::available() {
             let root = proc.space.lock().root();
             t.fpu.release(tid);
             let owner = fast::Owner::new(&proc, &t.sig);
@@ -2190,10 +2182,7 @@ async fn run_thread(mut t: Thread) {
                     break;
                 }
             }
-            Ran::Reclaimed => {
-                reclaimed = true;
-                local_until = now + RECLAIMED_US;
-            }
+            Ran::Reclaimed => local = true,
             Ran::Preempted => {
                 metrics::USER_PREEMPTIONS.inc();
                 // С другого ядра задача и так ждала: CPU 0 был свободен.

@@ -172,11 +172,6 @@ fn has_tasks() -> bool {
 // он тоже на CPU 0.
 unsafe impl Send for Spawned {}
 
-/// CPU 0 ждёт своя работа: задача, поток, вернувшийся с другого ядра, или сеть.
-pub fn wanted() -> bool {
-    has_tasks() || crate::smp::has_done_work() || net::touched() || net::has_input()
-}
-
 /// Запускает задачу из кода, у которого нет доступа к исполнителю. Только на
 /// CPU 0 (см. `Send` у [`Spawned`]); другие ядра отдают ему работу сами, как
 /// `user::fast::drain`.
