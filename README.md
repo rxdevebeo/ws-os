@@ -259,8 +259,8 @@ failover IP) are declared per family.
 - No `fork` or `execve`: several processes are instances and jobs in the
   manifest.
 - No HTTP/3.
-- The network and most system calls are served by CPU 0; programs run on all
-  CPUs.
+- CPU 0 serves the network, changes to files and many other system calls;
+  programs, and their file reads, run on all CPUs.
 - Physical network cards: Intel e1000, e1000e and igb only.
 - The kernel is built on Linux or WSL2 only; elsewhere, inside
   [a container](#without-linux).

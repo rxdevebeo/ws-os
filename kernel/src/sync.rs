@@ -677,6 +677,126 @@ impl<T> Drop for IrqGuard<'_, T> {
     }
 }
 
+/// [`IrqMutex`], который ядра программ берут и на чтение, несколько сразу.
+/// Пишущий (CPU 0) ждёт, пока выйдут читатели, а новых при нём уже нет, так
+/// что их поток его не задержит.
+pub struct SharedMutex<T> {
+    inner: IrqMutex<T>,
+    readers: AtomicU32,
+}
+
+// SAFETY: `&mut T` — только у владельца `inner`, когда читателей нет; `&T` у
+// нескольких ядер сразу требует `Sync`.
+unsafe impl<T: Send + Sync> Sync for SharedMutex<T> {}
+
+impl<T> SharedMutex<T> {
+    pub const fn new(name: &'static str, value: T) -> Self {
+        Self {
+            inner: IrqMutex::new(name, value),
+            readers: AtomicU32::new(0),
+        }
+    }
+
+    #[track_caller]
+    pub fn lock(&self) -> IrqGuard<'_, T> {
+        let g = self.inner.lock();
+        // Захват виден читателям раньше, чем здесь читается их число
+        // (обратная пара — в `read_within`).
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.readers.load(Ordering::Acquire) != 0 {
+            self.wait_readers();
+        }
+        g
+    }
+
+    #[cold]
+    fn wait_readers(&self) {
+        let t0 = crate::time::rdtsc();
+        let limit = crate::time::tsc_hz().saturating_mul(DEADLOCK_REMOTE_MS) / 1000;
+        let mut spins = 0u64;
+        while self.readers.load(Ordering::Acquire) != 0 {
+            spins += 1;
+            let waited = crate::time::rdtsc().wrapping_sub(t0);
+            assert!(
+                if limit == 0 { spins < SPIN_LIMIT } else { waited <= limit },
+                "lock {}: readers do not leave",
+                self.inner.name
+            );
+            core::hint::spin_loop();
+        }
+        let class = class_of(&self.inner.class, self.inner.name);
+        CLASSES[class]
+            .wait_max
+            .fetch_max(crate::time::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
+    }
+
+    /// На чтение, не дольше `us` мкс ожидания: `None` — пишут. Только на ядрах
+    /// программ: CPU 0, прервав своего же пишущего, ждал бы себя.
+    pub fn read_within(&self, us: u64) -> Option<ReadGuard<'_, T>> {
+        let interrupts_were_enabled = interrupts::are_enabled();
+        let mut until = None;
+        loop {
+            interrupts::disable();
+            self.readers.fetch_add(1, Ordering::SeqCst);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if !self.inner.is_locked() {
+                break;
+            }
+            self.readers.fetch_sub(1, Ordering::Release);
+            if interrupts_were_enabled {
+                interrupts::enable();
+            }
+            while self.inner.is_locked() {
+                let now = crate::time::uptime_us();
+                if now >= *until.get_or_insert(now + us) {
+                    return None;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        // Порядок захвата (Я5) — как у `IrqMutex` на этом ядре.
+        let cpu = usize::from(crate::smp::cpu_now()).min(crate::smp::MAX_CPUS - 1);
+        let class = LOCK_STATS.then(|| class_of(&self.inner.class, self.inner.name));
+        if let Some(class) = class {
+            push_held(&AP_HELD[cpu], &AP_DEPTH[cpu], class);
+        }
+        Some(ReadGuard {
+            lock: self,
+            cpu,
+            class,
+            interrupts_were_enabled,
+        })
+    }
+}
+
+pub struct ReadGuard<'a, T> {
+    lock: &'a SharedMutex<T>,
+    cpu: usize,
+    class: Option<usize>,
+    interrupts_were_enabled: bool,
+}
+
+impl<T> Deref for ReadGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: пока `readers` не ноль, пишущий значения не трогает.
+        unsafe { &*self.lock.inner.value.get() }
+    }
+}
+
+impl<T> Drop for ReadGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(class) = self.class {
+            pop_held(&AP_HELD[self.cpu], &AP_DEPTH[self.cpu], class);
+        }
+        self.lock.readers.fetch_sub(1, Ordering::Release);
+        if self.interrupts_were_enabled {
+            interrupts::enable();
+        }
+    }
+}
+
 /// Асинхронный замок: ожидающий отдаёт исполнитель другим задачам, а не
 /// крутится. Для операций, которые ждут диск или процесс между шагами
 /// (запись служебного файла и фиксация тома, смена сертификата TLS).

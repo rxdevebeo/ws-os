@@ -80,6 +80,6 @@ pub fn after(t: &Thread, act: Option<Act>, ret: i64) {
 }
 
 /// За процессом следят, и он ещё ничего не изменил.
-pub fn watched(t: &Thread) -> bool {
-    t.proc.policy.program.is_none() && !t.proc.changes.any()
+pub fn watched(proc: &super::Process) -> bool {
+    proc.policy.program.is_none() && !proc.changes.any()
 }

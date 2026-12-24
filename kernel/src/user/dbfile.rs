@@ -119,7 +119,7 @@ fn open_shm(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
     }
     let ino = shm_ino(&path);
     let name = outside(&path);
-    files::install_file(t, FileKind::Mem(file), name, FILE_MODE, ino, flags, cloexec)
+    files::install_file(&t.proc, FileKind::Mem(file), name, FILE_MODE, ino, flags, cloexec)
 }
 
 pub fn open(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
@@ -134,7 +134,7 @@ pub fn open(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
         Ok(Found::Dir(_)) if writing || create => return -EISDIR,
         Ok(Found::Dir(ino)) => {
             let kind = FileKind::StoreDir(stored::Dir::new(path, true));
-            return files::install_file(t, kind, name, DIR_MODE, ino, flags, cloexec);
+            return files::install_file(&t.proc, kind, name, DIR_MODE, ino, flags, cloexec);
         }
         Ok(Found::File(_)) if flags & O_DIRECTORY != 0 => return -ENOTDIR,
         Ok(Found::File(_)) => {}
@@ -144,7 +144,7 @@ pub fn open(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
     match dbstore::open(&path, create, writing && flags & O_TRUNC != 0) {
         Ok(h) => {
             let ino = h.ino | INO;
-            files::install_file(t, FileKind::Db(h), name, FILE_MODE, ino, flags, cloexec)
+            files::install_file(&t.proc, FileKind::Db(h), name, FILE_MODE, ino, flags, cloexec)
         }
         Err(e) => e,
     }

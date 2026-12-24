@@ -374,6 +374,23 @@ fn ns(generation: u32) -> String {
     alloc::format!("\u{1}{generation:08x}")
 }
 
+/// [`ns`] без кучи: имя корня нужно каждому поиску.
+struct Top([u8; 9]);
+
+impl Top {
+    fn of(generation: u32) -> Self {
+        let mut b = [1; 9];
+        for (i, b) in b[1..].iter_mut().enumerate() {
+            *b = b"0123456789abcdef"[(generation >> (28 - 4 * i) & 15) as usize];
+        }
+        Self(b)
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
 /// `path` — `top` или внутри него.
 fn under(path: &str, top: &str) -> bool {
     path == top || (path.starts_with(top) && path.as_bytes().get(top.len()) == Some(&b'/'))
@@ -445,6 +462,216 @@ impl<'t, 'd, F: FileData> Walk<'t, 'd, F> {
     }
 }
 
+/// Дерево глазами программы: поколение и подмены. Только чтение, поэтому
+/// смотреть могут несколько ядер сразу; [`Tree::view_bound`] задаёт взгляд
+/// самому дереву и требует его целиком.
+pub struct Look<'t, 'd, F> {
+    tree: &'t Tree<'d, F>,
+    generation: u32,
+    binds: Option<&'t View>,
+}
+
+impl<'t, 'd, F: FileData> Look<'t, 'd, F> {
+    /// Каталог и имя узла по пути в дереве (без подмен) глазами текущего
+    /// поколения; самого узла может и не быть.
+    pub(crate) fn place<'p>(&self, raw: &'p str) -> Option<(u64, Cow<'p, str>)> {
+        if let Some(top) = self.tree.shared.iter().find(|s| under(raw, s)) {
+            if raw == top {
+                return Some((TOPS, Cow::Borrowed(raw)));
+            }
+            let dir = self.tree.dir_from(TOPS, top, &parent_of(raw)[top.len()..])?;
+            return Some((dir, Cow::Borrowed(name_of(raw))));
+        }
+        let top = Top::of(self.generation);
+        if raw == "/" {
+            return Some((TOPS, Cow::Owned(top.as_str().to_string())));
+        }
+        let dir = self.tree.dir_from(TOPS, top.as_str(), parent_of(raw))?;
+        Some((dir, Cow::Borrowed(name_of(raw))))
+    }
+
+    /// Узел по пути в дереве (без подмен).
+    fn raw(&self, raw: &str) -> Option<&'t Node<'d, F>> {
+        if raw == "/" {
+            return self.tree.at(TOPS, Top::of(self.generation).as_str());
+        }
+        let (dir, name) = self.place(raw)?;
+        self.tree.at(dir, &name)
+    }
+
+    /// Путь в дереве для пути программы `path` (подмена, если есть).
+    fn bound<'p>(&self, path: &'p str) -> Cow<'p, str> {
+        if let Some(binds) = self.binds {
+            for (user, inner) in &binds.mounts {
+                if under(path, user) {
+                    let mut p = inner.clone();
+                    p.push_str(&path[user.len()..]);
+                    return Cow::Owned(p);
+                }
+            }
+        }
+        Cow::Borrowed(path)
+    }
+
+    /// Узел по пути программы; чужой код — как будто его нет.
+    fn node(&self, path: &str) -> Option<&'t Node<'d, F>> {
+        if self.hides(path) {
+            return None;
+        }
+        self.raw(&self.bound(path))
+    }
+
+    /// Узел по пути программы `path`, когда его каталог уже найден: `dir`.
+    /// Подмена и общее поддерево начинаются не там, где их путь.
+    fn step(&self, dir: u64, path: &str) -> Option<&'t Node<'d, F>> {
+        if self.hides(path) {
+            return None;
+        }
+        let mounted = |b: &View| b.mounts.iter().any(|(user, _)| user == path);
+        if !self.binds.is_some_and(mounted)
+            && let Some(n) = self.tree.at(dir, name_of(path))
+        {
+            return Some(n);
+        }
+        self.raw(&self.bound(path))
+    }
+
+    fn hides(&self, path: &str) -> bool {
+        self.binds.is_some_and(|v| v.hides(path))
+    }
+
+    /// [`Tree::lookup`] без копии узла: последнюю ссылку на файл, который
+    /// тем временем удалили, отпустил бы тот, кто держит копию.
+    pub fn find(
+        &self,
+        cwd: &str,
+        path: &str,
+        follow: bool,
+    ) -> Result<(String, &'t Node<'d, F>), i64> {
+        if path.len() > PATH_MAX {
+            return Err(-ENAMETOOLONG);
+        }
+        self.find_full(normalize(cwd, path), wants_dir(path), follow)
+    }
+
+    /// [`Look::find`] по готовому полному пути; `dir` — путь требовал каталога
+    /// ([`wants_dir`]).
+    pub fn find_full(
+        &self,
+        mut full: String,
+        mut dir: bool,
+        follow: bool,
+    ) -> Result<(String, &'t Node<'d, F>), i64> {
+        let mut node = self.node("/").ok_or(-ENOENT)?;
+        let mut links = 0;
+        // Сколько байт `full` уже пройдено: в пройденном ссылок нет.
+        let mut done = 0;
+        while done < full.len() && full != "/" {
+            if !matches!(node.kind, Kind::Dir) {
+                return Err(-ENOTDIR);
+            }
+            let end = full[done + 1..]
+                .find('/')
+                .map_or(full.len(), |i| done + 1 + i);
+            let last = end == full.len();
+            let next = self.step(node.ino, &full[..end]).ok_or(-ENOENT)?;
+            match &next.kind {
+                Kind::Symlink(target) if !last || follow => {
+                    dir |= last && wants_dir(target);
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return Err(-ELOOP);
+                    }
+                    let mut to = normalize(parent_of(&full[..end]), target);
+                    if to.len() + full.len() - end > PATH_MAX {
+                        return Err(-ENAMETOOLONG);
+                    }
+                    if to == "/" && !last {
+                        to.clear();
+                    }
+                    to.push_str(&full[end..]);
+                    full = to;
+                    done = 0;
+                    node = self.node("/").ok_or(-ENOENT)?;
+                }
+                _ => {
+                    node = next;
+                    done = end;
+                }
+            }
+        }
+        if dir && !matches!(node.kind, Kind::Dir) {
+            return Err(-ENOTDIR);
+        }
+        Ok((full, node))
+    }
+
+    /// Путь в поддереве `mount`, узлов которого в дереве нет (`/files`), если
+    /// к нему ведут ссылки пути `path`: каталог выпуска может указывать туда.
+    /// `None` — путь остаётся в дереве. `follow` — как у [`Tree::lookup`].
+    pub fn enters(&self, path: &str, mount: &str, follow: bool) -> Option<String> {
+        let mut rest = normalize("/", path);
+        for _ in 0..=MAX_LINKS {
+            if under(&rest, mount) {
+                return Some(rest);
+            }
+            // Первая ссылка пути; без неё путь из дерева не выйдет.
+            let mut node = self.node("/")?;
+            let mut done = 0;
+            let (end, target) = loop {
+                if rest == "/" || done >= rest.len() || !matches!(node.kind, Kind::Dir) {
+                    return None;
+                }
+                let end = rest[done + 1..]
+                    .find('/')
+                    .map_or(rest.len(), |i| done + 1 + i);
+                if end == rest.len() && !follow {
+                    return None;
+                }
+                node = self.step(node.ino, &rest[..end])?;
+                if let Kind::Symlink(target) = &node.kind {
+                    break (end, target);
+                }
+                done = end;
+            };
+            let next = normalize(parent_of(&rest[..end]), target);
+            rest = normalize("/", &alloc::format!("{next}{}", &rest[end..]));
+            if rest.len() > PATH_MAX {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Имена и узлы каталога `dir` в порядке [`Tree::list`], без копий; `after`
+    /// — только те, что идут после этого имени (есть оно или уже нет). `None`
+    /// — порядок здесь другой: в каталоге лежат общие поддеревья.
+    pub fn entries(
+        &self,
+        dir: &str,
+        after: Option<&str>,
+    ) -> Option<impl Iterator<Item = (&'t str, &'t Node<'d, F>)> + use<'t, 'd, F>> {
+        let raw = self.bound(dir);
+        if self.tree.shared.iter().any(|s| parent_of(s) == raw) {
+            return None;
+        }
+        let top = if dir == "/" { "" } else { dir };
+        let foreign = self.binds.filter(|v| !v.foreign.is_empty());
+        let nodes = self.raw(&raw).filter(|n| matches!(n.kind, Kind::Dir));
+        let tree = self.tree;
+        let all = nodes.map(|n| {
+            tree.after(n.ino, after)
+                .take_while(move |(k, _)| k.dir == n.ino)
+                .map(|(k, n)| (&*k.name, n))
+        });
+        let all = all.into_iter().flatten();
+        let top = top.to_string();
+        Some(all.filter(move |(name, _)| {
+            foreign.is_none_or(|v| !v.hides(&alloc::format!("{top}/{name}")))
+        }))
+    }
+}
+
 impl<'t, 'd, F: FileData> Iterator for Walk<'t, 'd, F> {
     type Item = (String, &'t Node<'d, F>);
 
@@ -462,20 +689,21 @@ pub fn wants_dir(path: &str) -> bool {
 
 /// Абсолютный путь без `.`, `..` и лишних `/` (символьные ссылки не раскрываются).
 pub fn normalize(cwd: &str, path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    let full = if path.starts_with('/') { path } else { cwd };
-    let rest = if path.starts_with('/') { "" } else { path };
-    for comp in full.split('/').chain(rest.split('/')) {
+    let full = if path.starts_with('/') { "" } else { cwd };
+    let mut out = String::with_capacity(full.len() + path.len() + 2);
+    for comp in full.split('/').chain(path.split('/')) {
         match comp {
             "" | "." => {}
-            ".." => {
-                parts.pop();
+            ".." => out.truncate(out.rfind('/').unwrap_or(0)),
+            c => {
+                out.push('/');
+                out.push_str(c);
             }
-            c => parts.push(c),
         }
     }
-    let mut out = String::from("/");
-    out.push_str(&parts.join("/"));
+    if out.is_empty() {
+        out.push('/');
+    }
     out
 }
 
@@ -765,27 +993,34 @@ impl<'d, F: FileData> Tree<'d, F> {
             .try_fold(top, |dir, c| id(self.at(dir, c)?))
     }
 
-    /// Каталог и имя узла по пути в дереве (без подмен) глазами текущего
-    /// поколения; самого узла может и не быть.
-    fn place<'p>(&self, raw: &'p str) -> Option<(u64, Cow<'p, str>)> {
-        if let Some(top) = self.shared.iter().find(|s| under(raw, s)) {
-            if raw == top {
-                return Some((TOPS, Cow::Borrowed(raw)));
-            }
-            let dir = self.dir_from(TOPS, top, &parent_of(raw)[top.len()..])?;
-            return Some((dir, Cow::Borrowed(name_of(raw))));
-        }
-        if raw == "/" {
-            return Some((TOPS, Cow::Owned(ns(self.generation))));
-        }
-        let dir = self.dir_from(TOPS, &ns(self.generation), parent_of(raw))?;
-        Some((dir, Cow::Borrowed(name_of(raw))))
+    /// Дерево нынешними глазами ([`Tree::view_bound`]).
+    fn look(&self) -> Look<'_, 'd, F> {
+        self.seen_by(self.generation, self.binds.as_deref())
     }
 
-    /// Узел по пути в дереве (без подмен).
+    /// Дерево глазами поколения `generation` с подменами `binds`.
+    pub fn seen_by<'t>(&'t self, generation: u32, binds: Option<&'t View>) -> Look<'t, 'd, F> {
+        Look {
+            tree: self,
+            generation,
+            binds,
+        }
+    }
+
+    fn place<'p>(&self, raw: &'p str) -> Option<(u64, Cow<'p, str>)> {
+        self.look().place(raw)
+    }
+
     fn raw(&self, raw: &str) -> Option<&Node<'d, F>> {
-        let (dir, name) = self.place(raw)?;
-        self.at(dir, &name)
+        self.look().raw(raw)
+    }
+
+    fn bound<'p>(&self, path: &'p str) -> Cow<'p, str> {
+        self.look().bound(path)
+    }
+
+    fn node(&self, path: &str) -> Option<&Node<'d, F>> {
+        self.look().node(path)
     }
 
     /// Дети каталога по порядку имён.
@@ -954,47 +1189,6 @@ impl<'d, F: FileData> Tree<'d, F> {
                 .is_some_and(|b| b.mounts.iter().any(|(user, _)| user == path))
     }
 
-    /// Путь в дереве для пути программы `path` (подмена, если есть).
-    fn bound<'p>(&self, path: &'p str) -> Cow<'p, str> {
-        if let Some(binds) = &self.binds {
-            for (user, inner) in &binds.mounts {
-                if under(path, user) {
-                    let mut p = inner.clone();
-                    p.push_str(&path[user.len()..]);
-                    return Cow::Owned(p);
-                }
-            }
-        }
-        Cow::Borrowed(path)
-    }
-
-    /// Узел по пути программы; чужой код — как будто его нет.
-    fn node(&self, path: &str) -> Option<&Node<'d, F>> {
-        if self.hides(path) {
-            return None;
-        }
-        self.raw(&self.bound(path))
-    }
-
-    /// Узел по пути программы `path`, когда его каталог уже найден: `dir`.
-    /// Подмена и общее поддерево начинаются не там, где их путь.
-    fn step(&self, dir: u64, path: &str) -> Option<&Node<'d, F>> {
-        if self.hides(path) {
-            return None;
-        }
-        let mounted = |b: &Binds| b.mounts.iter().any(|(user, _)| user == path);
-        if !self.binds.as_ref().is_some_and(mounted)
-            && let Some(n) = self.at(dir, name_of(path))
-        {
-            return Some(n);
-        }
-        self.raw(&self.bound(path))
-    }
-
-    fn hides(&self, path: &str) -> bool {
-        self.binds.as_ref().is_some_and(|v| v.hides(path))
-    }
-
     /// Путь узла с префиксом поколения по пути в дереве (без подмен).
     fn raw_key<'p>(&self, path: Cow<'p, str>) -> Cow<'p, str> {
         if self.generation == 0 || self.is_shared(&path) {
@@ -1140,91 +1334,13 @@ impl<'d, F: FileData> Tree<'d, F> {
         path: &str,
         follow: bool,
     ) -> Result<(String, Node<'d, F>), i64> {
-        if path.len() > PATH_MAX {
-            return Err(-ENAMETOOLONG);
-        }
-        let mut full = normalize(cwd, path);
-        let mut dir = wants_dir(path);
-        let mut node = self.node("/").ok_or(-ENOENT)?;
-        let mut links = 0;
-        // Сколько байт `full` уже пройдено: в пройденном ссылок нет.
-        let mut done = 0;
-        while done < full.len() && full != "/" {
-            if !matches!(node.kind, Kind::Dir) {
-                return Err(-ENOTDIR);
-            }
-            let end = full[done + 1..]
-                .find('/')
-                .map_or(full.len(), |i| done + 1 + i);
-            let last = end == full.len();
-            let next = self.step(node.ino, &full[..end]).ok_or(-ENOENT)?;
-            match &next.kind {
-                Kind::Symlink(target) if !last || follow => {
-                    dir |= last && wants_dir(target);
-                    links += 1;
-                    if links > MAX_LINKS {
-                        return Err(-ELOOP);
-                    }
-                    let mut to = normalize(parent_of(&full[..end]), target);
-                    if to.len() + full.len() - end > PATH_MAX {
-                        return Err(-ENAMETOOLONG);
-                    }
-                    if to == "/" && !last {
-                        to.clear();
-                    }
-                    to.push_str(&full[end..]);
-                    full = to;
-                    done = 0;
-                    node = self.node("/").ok_or(-ENOENT)?;
-                }
-                _ => {
-                    node = next;
-                    done = end;
-                }
-            }
-        }
-        let (current, node) = (full, node.clone());
-        if dir && !matches!(node.kind, Kind::Dir) {
-            return Err(-ENOTDIR);
-        }
-        Ok((current, node))
+        let found = self.look().find(cwd, path, follow);
+        found.map(|(p, n)| (p, n.clone()))
     }
 
-    /// Путь в поддереве `mount`, узлов которого в дереве нет (`/files`), если
-    /// к нему ведут ссылки пути `path`: каталог выпуска может указывать туда.
-    /// `None` — путь остаётся в дереве. `follow` — как у [`Tree::lookup`].
+    /// [`Look::enters`] нынешними глазами.
     pub fn enters(&self, path: &str, mount: &str, follow: bool) -> Option<String> {
-        let mut rest = normalize("/", path);
-        for _ in 0..=MAX_LINKS {
-            if under(&rest, mount) {
-                return Some(rest);
-            }
-            // Первая ссылка пути; без неё путь из дерева не выйдет.
-            let mut node = self.node("/")?;
-            let mut done = 0;
-            let (end, target) = loop {
-                if rest == "/" || done >= rest.len() || !matches!(node.kind, Kind::Dir) {
-                    return None;
-                }
-                let end = rest[done + 1..]
-                    .find('/')
-                    .map_or(rest.len(), |i| done + 1 + i);
-                if end == rest.len() && !follow {
-                    return None;
-                }
-                node = self.step(node.ino, &rest[..end])?;
-                if let Kind::Symlink(target) = &node.kind {
-                    break (end, target);
-                }
-                done = end;
-            };
-            let next = normalize(parent_of(&rest[..end]), target);
-            rest = normalize("/", &alloc::format!("{next}{}", &rest[end..]));
-            if rest.len() > PATH_MAX {
-                return None;
-            }
-        }
-        None
+        self.look().enters(path, mount, follow)
     }
 
     /// Путь для нового узла `path` (относительно `cwd`): родитель должен быть

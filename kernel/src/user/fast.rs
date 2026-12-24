@@ -6,7 +6,9 @@
 //! на вызов, а с переходами дешевле было держать весь Bun на CPU 0, вместе с
 //! сетью и входной точкой. Здесь эти вызовы выполняются на месте, без CPU 0:
 //! чтение и запись соединений с входной точкой (`net::pipe`) и установленных
-//! соединений TCP, опрос готовности epoll.
+//! соединений TCP, опрос готовности epoll, а ещё вызовы к файлам
+//! ([`files`]): программа, которая перебирает свои каталоги, иначе делила бы
+//! CPU 0 со всеми остальными.
 //!
 //! TCP — под блокировкой сети, как и опрос его готовности в epoll: чтение
 //! освобождает окно, запись кладёт данные в буфер отправки, а кадры шлёт
@@ -36,7 +38,10 @@
 //! прочитанные записи таблицы живы до конца вызова.
 //!
 //! Последнюю ссылку на открытый файл здесь не отпускают: закрытие сокета
-//! трогает сеть и лог, это работа CPU 0 ([`drain`]).
+//! трогает сеть и лог, это работа CPU 0 ([`drain`]). Обычный файл дерева
+//! закрывается на месте ([`OpenFile::is_light`]).
+
+mod files;
 
 use super::files::{FileKind, OpenFile};
 use super::signal::ThreadSig;
@@ -58,14 +63,32 @@ use wsos_gateway::ring3;
 
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_OPEN: u64 = 2;
+const SYS_CLOSE: u64 = 3;
+const SYS_STAT: u64 = 4;
+const SYS_FSTAT: u64 = 5;
+const SYS_LSTAT: u64 = 6;
+const SYS_LSEEK: u64 = 8;
+const SYS_IOCTL: u64 = 16;
+const SYS_PREAD64: u64 = 17;
 const SYS_WRITEV: u64 = 20;
+const SYS_ACCESS: u64 = 21;
 const SYS_MREMAP: u64 = 25;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_EPOLL_PWAIT2: u64 = 441;
+const SYS_GETCWD: u64 = 79;
+const SYS_READLINK: u64 = 89;
 const SYS_FUTEX: u64 = 202;
+const SYS_GETDENTS64: u64 = 217;
+const SYS_OPENAT: u64 = 257;
+const SYS_NEWFSTATAT: u64 = 262;
+const SYS_READLINKAT: u64 = 267;
+const SYS_FACCESSAT: u64 = 269;
+const SYS_STATX: u64 = 332;
+const SYS_FACCESSAT2: u64 = 439;
 const SYS_CLOCK_GETTIME: u64 = 228;
 
 const EAGAIN: i64 = 11;
@@ -370,6 +393,24 @@ pub fn eligible(nr: u64) -> bool {
             | SYS_EPOLL_PWAIT2
             | SYS_FUTEX
             | SYS_CLOCK_GETTIME
+            | SYS_OPEN
+            | SYS_CLOSE
+            | SYS_STAT
+            | SYS_FSTAT
+            | SYS_LSTAT
+            | SYS_LSEEK
+            | SYS_IOCTL
+            | SYS_PREAD64
+            | SYS_ACCESS
+            | SYS_GETCWD
+            | SYS_READLINK
+            | SYS_GETDENTS64
+            | SYS_OPENAT
+            | SYS_NEWFSTATAT
+            | SYS_READLINKAT
+            | SYS_FACCESSAT
+            | SYS_STATX
+            | SYS_FACCESSAT2
             | ring3::SYSCALL
     )
 }
@@ -453,7 +494,33 @@ fn call(
         return None;
     }
     let mem = Mem(pml4);
+    // `int dirfd`: старшие 32 бита регистра не значат ничего.
+    let dirfd = i64::from(g.rdi as i32);
     match nr {
+        // Ждавший вызов — чтение сокета.
+        SYS_READ
+            if w.as_ref().is_none_or(|w| w.state.is_none())
+                && let Some(r) = read_plain(proc, &mem, g.rdi, g.rsi, g.rdx) =>
+        {
+            r
+        }
+        SYS_OPEN => files::open(proc, &mem, files::CWD, g.rdi, g.rsi),
+        SYS_OPENAT => files::open(proc, &mem, dirfd, g.rsi, g.rdx),
+        SYS_CLOSE => files::close(proc, g.rdi),
+        SYS_STAT => files::stat(proc, &mem, files::CWD, g.rdi, g.rsi, 0),
+        SYS_LSTAT => files::stat(proc, &mem, files::CWD, g.rdi, g.rsi, 0x100),
+        SYS_NEWFSTATAT => files::stat(proc, &mem, dirfd, g.rsi, g.rdx, g.r10),
+        SYS_STATX => files::statx(proc, &mem, dirfd, g.rsi, g.rdx, g.r10, g.r8),
+        SYS_FSTAT => files::fstat(proc, &mem, g.rdi, g.rsi),
+        SYS_LSEEK => files::seek(proc, g.rdi, g.rsi, g.rdx),
+        SYS_IOCTL => files::ioctl(proc, g.rdi, g.rsi),
+        SYS_PREAD64 => files::pread(proc, &mem, g.rdi, g.rsi, g.rdx, g.r10),
+        SYS_ACCESS => files::access(proc, &mem, files::CWD, g.rdi, g.rsi),
+        SYS_FACCESSAT | SYS_FACCESSAT2 => files::access(proc, &mem, dirfd, g.rsi, g.rdx),
+        SYS_READLINK => files::readlink(proc, &mem, files::CWD, g.rdi, g.rsi, g.rdx),
+        SYS_READLINKAT => files::readlink(proc, &mem, dirfd, g.rsi, g.rdx, g.r10),
+        SYS_GETDENTS64 => files::getdents(proc, &mem, g.rdi, g.rsi, g.rdx),
+        SYS_GETCWD => files::getcwd(proc, &mem, g.rdi, g.rsi),
         SYS_RECVFROM => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8, w),
         SYS_READ => recv(proc, sig, &mem, g.rdi, g.rsi, g.rdx, 0, 0, w),
         SYS_CLOCK_GETTIME => clock_gettime(&mem, g.rdi, g.rsi),
@@ -594,6 +661,14 @@ impl Mem {
 /// Файл `fd` процесса.
 fn file(proc: &Process, fd: u64) -> Option<Arc<OpenFile>> {
     proc.files.lock().get(fd)
+}
+
+/// Чтение обычного файла; внешний `None` — под `fd` не он.
+fn read_plain(proc: &Process, mem: &Mem, fd: u64, buf: u64, len: u64) -> Option<Option<i64>> {
+    let f = file(proc, fd)?;
+    let r = f.is_plain().then(|| files::read(mem, &f, buf, len, None));
+    release(f);
+    r
 }
 
 /// Соединение с входной точкой (`net::pipe`) или установленное TCP —
@@ -1093,9 +1168,9 @@ static DEFERRED: IrqMutex<Vec<OpenFile>> = IrqMutex::new("ap deferred files", Ve
 static HAS_DEFERRED: AtomicBool = AtomicBool::new(false);
 
 /// Отпускает ссылку на файл: если она последняя (дескриптор закрыли, пока
-/// шёл вызов), сам файл закроет CPU 0.
+/// шёл вызов), сам файл закроет CPU 0 — кроме обычного файла дерева.
 fn release(f: Arc<OpenFile>) {
-    if let Some(file) = Arc::into_inner(f) {
+    if let Some(file) = Arc::into_inner(f).filter(|f| !f.is_light()) {
         DEFERRED.lock().push(file);
         HAS_DEFERRED.store(true, Ordering::Release);
         crate::smp::notify_bsp();

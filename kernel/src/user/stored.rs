@@ -117,6 +117,17 @@ fn find(t: &Thread, dirfd: i64, path: &str, follow: bool) -> Result<Option<Place
     Ok(None)
 }
 
+/// Ведёт ли полный путь `full` в `/files` или `/db` — то же, что [`find`], для
+/// ядра программы: дерево у него уже под замком.
+pub fn leads(policy: &crate::apps::Policy, tree: &fs::Look, full: &str, follow: bool) -> bool {
+    [
+        (policy.files.is_some(), MOUNT),
+        (policy.db.is_some(), dbstore::MOUNT),
+    ]
+    .iter()
+    .any(|&(has, mount)| has && tree.enters(full, mount, follow).is_some())
+}
+
 /// Путь программы `/files…` или `/db…` → место в хранилище.
 fn inside(proc: &Process, full: &str) -> Option<Place> {
     let policy = &proc.policy;
@@ -197,7 +208,7 @@ pub fn open(t: &Thread, Place { db, path }: Place, flags: u64, cloexec: bool) ->
         FileKind::StoreDir(_) => DIR_MODE,
         _ => FILE_MODE,
     };
-    files::install_file(t, kind, name, mode, ino, flags, cloexec)
+    files::install_file(&t.proc, kind, name, mode, ino, flags, cloexec)
 }
 
 /// `(st_mode, ino, size, метки)` пути.

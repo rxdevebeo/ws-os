@@ -13,7 +13,7 @@
 //! (`locktable.rs`): их будит снятие мешающей блокировки, прерывают сигнал и
 //! выход процесса. Процессы, ждущие друг друга в `F_SETLKW`, — `EDEADLK`.
 
-use super::Thread;
+use super::{Process, Thread};
 use super::files::{EACCES, EAGAIN, EBADF, EFAULT, EINVAL, FileKind, OpenFile};
 use super::locktable::{Lock, Owner, Span, Table};
 use crate::sync::IrqMutex;
@@ -39,9 +39,9 @@ const LOCK_UN: u64 = 8;
 
 /// Программа потока для счёта доли: экземпляры — отдельные процессы с одним
 /// именем. Без манифеста имени нет — доля у каждого процесса своя.
-fn program(t: &Thread) -> u64 {
-    match t.proc.policy.name.as_bytes() {
-        [] => u64::from(t.proc.pid),
+fn program(proc: &Process) -> u64 {
+    match proc.policy.name.as_bytes() {
+        [] => u64::from(proc.pid),
         name => wsos_store::hash(1, name),
     }
 }
@@ -72,7 +72,7 @@ fn with<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 /// Файлы образа и ядра программы не меняют, а видят их многие: блокировка на
 /// них — только между процессами одной программы. Иначе сосед, взяв `flock`
 /// на чужой код или библиотеку, остановил бы тех, кто так ждёт очереди.
-fn key(t: &Thread, f: &OpenFile) -> Option<(usize, u64)> {
+fn key(proc: &Process, f: &OpenFile) -> Option<(usize, u64)> {
     use super::files::Data;
     let shared = matches!(f.kind, FileKind::Mem(_) | FileKind::Db(_));
     let file = match &f.kind {
@@ -86,13 +86,13 @@ fn key(t: &Thread, f: &OpenFile) -> Option<(usize, u64)> {
         FileKind::Db(_) => Some(f.ino as usize),
         _ => None,
     };
-    Some((file?, if shared { 0 } else { program(t) }))
+    Some((file?, if shared { 0 } else { program(proc) }))
 }
 
 /// Снимает все POSIX-блокировки процесса на файле (закрытие дескриптора).
-pub fn closed(t: &Thread, f: &OpenFile) {
-    let pid = t.proc.pid;
-    if let Some(file) = key(t, f) {
+pub fn closed(proc: &Process, f: &OpenFile) {
+    let pid = proc.pid;
+    if let Some(file) = key(proc, f) {
         with(|t| t.release(|s| s.file == file && s.owner == Owner::Process(pid)));
     }
 }
@@ -263,7 +263,7 @@ pub async fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
     if write == Some(true) && acc == 0 || write == Some(false) && acc == 1 {
         return Some(-EBADF);
     }
-    let Some(file) = key(t, &f) else {
+    let Some(file) = key(&t.proc, &f) else {
         return Some(if get {
             write_flock(t, arg, F_UNLCK, start, end, 0)
         } else {
@@ -278,7 +278,7 @@ pub async fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
         owner,
         start,
         end,
-        by: program(t),
+        by: program(&t.proc),
     };
     if get {
         if write.is_none() {
@@ -317,7 +317,17 @@ pub async fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
             }
         });
     }
-    Some(take(span, write, blocking).await)
+    let r = take(span, write, blocking).await;
+    // Дескриптор тем временем закрыл другой поток (на своём ядре — в любой
+    // миг): снять блокировку было уже некому.
+    if !ofd && write.is_some() && r == 0 {
+        let now = t.proc.files.lock().get(fd);
+        if !now.is_some_and(|now| Arc::ptr_eq(&now, &f)) {
+            closed(&t.proc, &f);
+            return Some(-EBADF);
+        }
+    }
+    Some(r)
 }
 
 /// `flock(fd, op)`.
@@ -325,7 +335,7 @@ pub async fn flock(t: &mut Thread, fd: u64, op: u64) -> i64 {
     let Some(f) = t.proc.files.lock().get(fd) else {
         return -EBADF;
     };
-    let Some(file) = key(t, &f) else { return 0 };
+    let Some(file) = key(&t.proc, &f) else { return 0 };
     let write = match op & !LOCK_NB {
         LOCK_SH => Some(false),
         LOCK_EX => Some(true),
@@ -340,7 +350,7 @@ pub async fn flock(t: &mut Thread, fd: u64, op: u64) -> i64 {
         owner: Owner::Flock(Arc::as_ptr(&f) as usize),
         start: 0,
         end: u64::MAX,
-        by: program(t),
+        by: program(&t.proc),
     };
     take(span, write, op & LOCK_NB == 0).await
 }

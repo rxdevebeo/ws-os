@@ -1,0 +1,495 @@
+// File calls answered on the core of the program: same answers as on CPU 0,
+// no damage from a neighbour that renames and deletes, and their speed.
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(x)                                                              \
+    do {                                                                      \
+        if (!(x)) {                                                           \
+            printf("FAIL %s:%d: %s (errno %d)\n", __func__, __LINE__, #x, errno); \
+            fflush(stdout);                                                   \
+            _exit(1);                                                         \
+        }                                                                     \
+    } while (0)
+
+enum { OUT = 32768, FILES = 200, PAYLOAD = 9000 };
+static const char *top;
+static char base[256];
+
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static void make(const char *name, size_t len) {
+    char path[512], data[PAYLOAD];
+    for (size_t i = 0; i < sizeof data; ++i)
+        data[i] = (char)('a' + i % 23);
+    snprintf(path, sizeof path, "%s/%s", base, name);
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0640);
+    CHECK(fd >= 0);
+    CHECK(write(fd, data, len) == (ssize_t)len);
+    CHECK(close(fd) == 0);
+}
+
+// ---- Same answers on both paths -------------------------------------------
+// The answer goes to a page the kernel has to provide first: CPU 0 does that,
+// so the call runs there. The next one, to the same page, stays on the core.
+
+struct call {
+    long nr, a, b, c, d, e;
+    int out;      // which argument is the buffer, -1 for none
+};
+
+static long run(const struct call *c, unsigned char *buf, int *err) {
+    long v[5] = {c->a, c->b, c->c, c->d, c->e};
+    if (c->out >= 0)
+        v[c->out] = (long)buf;
+    errno = 0;
+    long r = syscall(c->nr, v[0], v[1], v[2], v[3], v[4]);
+    *err = r < 0 ? errno : 0;
+    return r;
+}
+
+static int compared;
+
+static void same(const struct call *c, const char *what, int fd) {
+    static unsigned char *cold, *warm;
+    if (!cold) {
+        cold = mmap(NULL, 2 * OUT, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(cold != MAP_FAILED);
+        warm = cold + OUT;
+    }
+    CHECK(madvise(cold, OUT, MADV_DONTNEED) == 0);
+    memset(warm, 0, OUT);
+    int e1, e2;
+    off_t at = fd >= 0 ? lseek(fd, 0, SEEK_CUR) : 0;
+    long r1 = run(c, cold, &e1);
+    off_t p1 = fd >= 0 ? lseek(fd, 0, SEEK_CUR) : 0;
+    if (fd >= 0)
+        CHECK(lseek(fd, at, SEEK_SET) == at);
+    long r2 = run(c, warm, &e2);
+    off_t p2 = fd >= 0 ? lseek(fd, 0, SEEK_CUR) : 0;
+    if (r1 != r2 || e1 != e2 || p1 != p2 || memcmp(cold, warm, OUT) != 0) {
+        printf("FAIL answers differ: call %ld %s: %ld/%d at %ld and %ld/%d at %ld\n",
+               c->nr, what, r1, e1, (long)p1, r2, e2, (long)p2);
+        fflush(stdout);
+        _exit(1);
+    }
+    ++compared;
+}
+
+static void answers(int dir) {
+    static char deep[5000], name300[320];
+    memset(name300, 'n', 300);
+    memset(deep, '/', 4500);
+    const char *paths[] = {
+        "", ".", "..", "/", "/tmp", "/tmp/", "file", "file/", "file/x", "file/.",
+        "sub", "sub/", "sub/.", "sub/..", "sub/../file", "sub/inner", "./sub//inner",
+        "missing", "missing/", "missing/x", "link", "link/", "tolink", "todir",
+        "todir/", "todir/inner", "dangling", "dangling/", "loop", "loop/x",
+        "empty", "/bin", "/lib64/ld-linux-x86-64.so.2", "/etc/passwd", "/etc/hosts",
+        "/etc", "/proc/self/exe", "/dev/null", "/dev/zero", "/run", "/run/x",
+        "/sys/wsos/nothing", "/proc", name300, deep, "../../../../tmp",
+    };
+    int fds[] = {AT_FDCWD, dir, -1, 0, 9999};
+    for (size_t p = 0; p < sizeof paths / sizeof *paths; ++p) {
+        const char *path = paths[p];
+        long a = (long)path;
+        for (int follow = 0; follow < 2; ++follow) {
+            struct call c = {follow ? SYS_stat : SYS_lstat, a, 0, 0, 0, 0, 1};
+            same(&c, path, -1);
+        }
+        for (size_t f = 0; f < sizeof fds / sizeof *fds; ++f)
+            for (int flags = 0; flags < 4; ++flags) {
+                long at = (flags & 1 ? AT_SYMLINK_NOFOLLOW : 0) |
+                          (flags & 2 ? AT_EMPTY_PATH : 0);
+                struct call c = {SYS_newfstatat, fds[f], a, 0, at, 0, 2};
+                same(&c, path, -1);
+                struct call x = {SYS_statx, fds[f], a, at, STATX_BASIC_STATS, 0, 4};
+                same(&x, path, -1);
+            }
+        for (int size = -1; size < 9; size += 4) {
+            struct call c = {SYS_readlink, a, 0, size, 0, 0, 1};
+            same(&c, path, -1);
+            struct call d = {SYS_readlinkat, dir, a, 0, size, 0, 2};
+            same(&d, path, -1);
+        }
+        // No buffer: the second answer is compared with stat instead.
+        struct stat st;
+        int there = stat(path, &st) == 0;
+        for (int i = 0; i < 2; ++i) {
+            CHECK((access(path, F_OK) == 0) == there);
+            if (there && !S_ISDIR(st.st_mode) && !(st.st_mode & 0111))
+                CHECK(access(path, X_OK) == -1 && errno == EACCES);
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            CHECK((fd >= 0) == there);
+            if (fd < 0)
+                continue;
+            CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+            struct stat now;
+            CHECK(fstat(fd, &now) == 0 && now.st_mode == st.st_mode);
+            CHECK(close(fd) == 0 && close(fd) == -1 && errno == EBADF);
+            fd = open(path, O_RDONLY | O_DIRECTORY);
+            CHECK((fd >= 0) == S_ISDIR(st.st_mode));
+            if (fd >= 0)
+                close(fd);
+            else
+                CHECK(errno == ENOTDIR);
+        }
+    }
+    for (int i = 0; i < 2; ++i)
+        CHECK(open("link", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+
+    const char *files[] = {"file", "empty", "/lib64/ld-linux-x86-64.so.2", "sub", "."};
+    long sizes[] = {0, 1, 100, 4096, 9000, OUT};
+    long from[] = {0, 1, 4095, 8999, 9000, 100000, -1, INT64_MAX};
+    for (size_t f = 0; f < sizeof files / sizeof *files; ++f) {
+        int fd = open(files[f], O_RDONLY);
+        CHECK(fd >= 0);
+        struct call st = {SYS_fstat, fd, 0, 0, 0, 0, 1};
+        same(&st, files[f], -1);
+        for (size_t p = 0; p < sizeof from / sizeof *from; ++p)
+            for (size_t s = 0; s < sizeof sizes / sizeof *sizes; ++s) {
+                struct call pr = {SYS_pread64, fd, 0, sizes[s], from[p], 0, 1};
+                same(&pr, files[f], fd);
+                lseek(fd, from[p] < 0 ? 0 : from[p], SEEK_SET);
+                struct call rd = {SYS_read, fd, 0, sizes[s], 0, 0, 1};
+                same(&rd, files[f], fd);
+            }
+        CHECK(lseek(fd, -1, SEEK_SET) == -1 && errno == EINVAL);
+        CHECK(lseek(fd, 0, 77) == -1 && errno == EINVAL);
+        struct termios tio;
+        CHECK(ioctl(fd, TCGETS, &tio) == -1 && errno == ENOTTY);
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        for (int i = 0; i < 20; ++i) {
+            struct call ls = {SYS_getdents64, fd, 0, i % 2 ? 300 : 90, 0, 0, 1};
+            same(&ls, files[f], fd);
+        }
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        struct call tiny = {SYS_getdents64, fd, 0, 8, 0, 0, 1};
+        same(&tiny, files[f], fd);
+        close(fd);
+    }
+    for (int size = 0; size < 64; size += 9) {
+        struct call c = {SYS_getcwd, 0, size, 0, 0, 0, 0};
+        same(&c, "cwd", -1);
+    }
+    int wr = open("file", O_WRONLY);
+    char byte;
+    for (int i = 0; i < 2; ++i)
+        CHECK(read(wr, &byte, 1) == -1 && errno == EBADF);
+    close(wr);
+    // An open file outlives its name, and so does what it reports.
+    make("gone", 5000);
+    int fd = open("gone", O_RDONLY);
+    CHECK(fd >= 0 && unlink("gone") == 0);
+    struct call st = {SYS_fstat, fd, 0, 0, 0, 0, 1};
+    same(&st, "deleted", -1);
+    struct call rd = {SYS_read, fd, 0, 8000, 0, 0, 1};
+    same(&rd, "deleted", fd);
+    CHECK(close(fd) == 0);
+}
+
+// A directory that changes between two portions of its list: every name that
+// stays is reported once.
+static void portions(void) {
+    enum { N = 60 };
+    char name[64], buf[200];
+    int seen[N] = {0};
+    CHECK(mkdir("scan", 0755) == 0);
+    for (int i = 0; i < N; ++i) {
+        snprintf(name, sizeof name, "scan/n%02d", i);
+        make(name, 1);
+    }
+    int fd = open("scan", O_RDONLY | O_DIRECTORY), extra = 0;
+    CHECK(fd >= 0);
+    for (long n; (n = syscall(SYS_getdents64, fd, buf, sizeof buf)) != 0;) {
+        CHECK(n > 0);
+        for (long at = 0; at < n;) {
+            // struct linux_dirent64: d_reclen at 16, d_name at 19.
+            unsigned short len;
+            memcpy(&len, buf + at + 16, sizeof len);
+            const char *found = buf + at + 19;
+            at += len;
+            int i;
+            if (sscanf(found, "n%02d", &i) != 1)
+                continue;
+            CHECK(++seen[i] == 1);
+            // Names before this place go away and appear.
+            if (i % 3 == 0) {
+                snprintf(name, sizeof name, "scan/n%02d", i);
+                CHECK(unlink(name) == 0);
+            }
+            if (i % 10 == 0)
+                for (int k = 0; k < 7; ++k) {
+                    snprintf(name, sizeof name, "scan/a%03d", extra++);
+                    make(name, 1);
+                }
+        }
+    }
+    for (int i = 0; i < N; ++i)
+        CHECK(seen[i] == 1);
+    close(fd);
+}
+
+// ---- Next to a neighbour that changes names --------------------------------
+
+static atomic_int stop;
+static atomic_long reads, lists;
+
+static void *changer(void *arg) {
+    (void)arg;
+    for (int i = 0; !atomic_load(&stop); ++i) {
+        CHECK(rename("busy/moving", "busy/moved") == 0);
+        CHECK(rename("busy/moved", "busy/moving") == 0);
+        int fd = open("busy/new", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        CHECK(fd >= 0 && write(fd, "0123456789", 10) == 10 && close(fd) == 0);
+        CHECK(rename("busy/new", "busy/stable") == 0);
+        CHECK(unlink("busy/moving/victim") == 0);
+        CHECK(link("file", "busy/moving/victim") == 0);
+    }
+    return NULL;
+}
+
+static void *reader(void *arg) {
+    unsigned seed = (unsigned)(uintptr_t)arg;
+    static const char *names[] = {"busy/stable", "busy/moving/victim",
+                                  "busy/moved/victim", "busy/moving/kept",
+                                  "busy/moved/kept"};
+    char data[PAYLOAD + 1];
+    while (!atomic_load(&stop)) {
+        const char *name = names[rand_r(&seed) % 5];
+        struct stat st;
+        if (stat(name, &st) == 0)
+            CHECK(st.st_size == 10 || st.st_size == 100 || st.st_size == PAYLOAD);
+        else
+            CHECK(errno == ENOENT && name != names[0]);
+        int fd = open(name, O_RDONLY);
+        if (fd < 0) {
+            CHECK(errno == ENOENT && name != names[0]);
+        } else {
+            CHECK(fstat(fd, &st) == 0);
+            ssize_t n = read(fd, data, sizeof data);
+            CHECK(n == st.st_size);
+            for (ssize_t i = 0; i < n && n != 10; ++i)
+                CHECK(data[i] == (char)('a' + i % 23));
+            CHECK(n != 10 || memcmp(data, "0123456789", 10) == 0);
+            CHECK(close(fd) == 0);
+            atomic_fetch_add(&reads, 1);
+        }
+        DIR *d = opendir("busy");
+        CHECK(d);
+        int stable = 0;
+        for (struct dirent *e; (e = readdir(d));)
+            stable += strcmp(e->d_name, "stable") == 0;
+        CHECK(stable == 1);
+        CHECK(closedir(d) == 0);
+        atomic_fetch_add(&lists, 1);
+    }
+    return NULL;
+}
+
+// A lock taken while another thread closes the descriptor must not stay.
+static void *locker(void *arg) {
+    (void)arg;
+    while (!atomic_load(&stop)) {
+        int fd = open("locked", O_RDWR);
+        CHECK(fd >= 0);
+        struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        int r = fcntl(fd, F_SETLK, &l);
+        CHECK(r == 0 || errno == EBADF);
+        CHECK(close(fd) == 0);
+    }
+    return NULL;
+}
+
+// One directory descriptor in two threads: here the list goes to pages that
+// are not there yet, so CPU 0 answers, and in `mover` to a page that is.
+static int common;
+static void *filler(void *arg) {
+    (void)arg;
+    enum { SIZE = 1 << 20 };
+    while (!atomic_load(&stop)) {
+        char *map = mmap(NULL, SIZE, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(map != MAP_FAILED);
+        for (int i = 0; i < SIZE && !atomic_load(&stop); i += 4096) {
+            long n = syscall(SYS_getdents64, common, map + i, 100);
+            CHECK(n >= 0);
+            if (n == 0)
+                CHECK(lseek(common, 0, SEEK_SET) == 0);
+        }
+        CHECK(munmap(map, SIZE) == 0);
+    }
+    return NULL;
+}
+
+static void *mover(void *arg) {
+    (void)arg;
+    char buf[100];
+    while (!atomic_load(&stop)) {
+        CHECK(lseek(common, 0, SEEK_CUR) >= 0);
+        CHECK(syscall(SYS_getdents64, common, buf, sizeof buf) >= 0);
+    }
+    return NULL;
+}
+
+static void races(int seconds) {
+    CHECK(mkdir("busy", 0755) == 0 && mkdir("busy/moving", 0755) == 0);
+    make("busy/stable", 100);
+    make("busy/moving/kept", 100);
+    make("locked", 1);
+    CHECK(link("file", "busy/moving/victim") == 0);
+    CHECK((common = open("many", O_RDONLY | O_DIRECTORY)) >= 0);
+    pthread_t t[7];
+    CHECK(pthread_create(&t[0], NULL, changer, NULL) == 0);
+    for (uintptr_t i = 1; i < 4; ++i)
+        CHECK(pthread_create(&t[i], NULL, reader, (void *)i) == 0);
+    CHECK(pthread_create(&t[4], NULL, locker, NULL) == 0);
+    CHECK(pthread_create(&t[5], NULL, filler, NULL) == 0);
+    CHECK(pthread_create(&t[6], NULL, mover, NULL) == 0);
+    sleep((unsigned)seconds);
+    atomic_store(&stop, 1);
+    for (int i = 0; i < 7; ++i)
+        CHECK(pthread_join(t[i], NULL) == 0);
+    close(common);
+    int fd = open("file", O_RDONLY);
+    CHECK(fd >= 0 && fd < 10); // no descriptor was lost
+    close(fd);
+    printf("races ok: %ld reads, %ld lists\n", atomic_load(&reads), atomic_load(&lists));
+}
+
+// ---- Speed ------------------------------------------------------------------
+
+enum kind { STAT, MISS, ACCESS, OPEN, READ, LIST, KINDS };
+static const char *kinds[KINDS] = {"stat", "stat-missing", "access",
+                                   "open-fstat-close", "pread-4k", "list-200"};
+static pthread_barrier_t line;
+static int kind, millis;
+static atomic_long done;
+
+static void *speed(void *arg) {
+    int me = (int)(uintptr_t)arg;
+    char path[64], buf[OUT];
+    struct stat st;
+    memset(buf, 1, sizeof buf);
+    int fd = open("file", O_RDONLY), dir = open("many", O_RDONLY);
+    CHECK(fd >= 0 && dir >= 0);
+    pthread_barrier_wait(&line);
+    uint64_t end = now_ns() + (uint64_t)millis * 1000000u;
+    long n = 0;
+    for (; n % 16 || now_ns() < end; ++n) {
+        snprintf(path, sizeof path, "many/f%d", (int)((n * 7 + me * 31) % FILES));
+        switch (kind) {
+        case STAT: CHECK(stat(path, &st) == 0); break;
+        case MISS: path[0] = 'x'; CHECK(stat(path, &st) == -1); break;
+        case ACCESS: CHECK(access(path, R_OK) == 0); break;
+        case OPEN: {
+            int f = open(path, O_RDONLY);
+            CHECK(f >= 0 && fstat(f, &st) == 0 && close(f) == 0);
+            break;
+        }
+        case READ: CHECK(pread(fd, buf, 4096, 0) == 4096); break;
+        case LIST:
+            CHECK(lseek(dir, 0, SEEK_SET) == 0);
+            while (syscall(SYS_getdents64, dir, buf, sizeof buf) > 0) {}
+            break;
+        }
+    }
+    atomic_fetch_add(&done, n);
+    close(fd);
+    close(dir);
+    return NULL;
+}
+
+static double metric(const char *name) {
+    static char text[1 << 18];
+    int fd = open("/sys/wsos/metrics", O_RDONLY);
+    if (fd < 0)
+        return 0;
+    size_t len = 0;
+    for (ssize_t n; (n = read(fd, text + len, sizeof text - 1 - len)) > 0;)
+        len += (size_t)n;
+    text[len] = 0;
+    close(fd);
+    char *at = strstr(text, name);
+    while (at && at[strlen(name)] != ' ')
+        at = strstr(at + 1, name);
+    return at ? strtod(at + strlen(name), NULL) : 0;
+}
+
+static void measure(int threads) {
+    for (kind = 0; kind < KINDS; ++kind) {
+        pthread_t t[8];
+        pthread_barrier_init(&line, NULL, (unsigned)threads);
+        atomic_store(&done, 0);
+        double all = metric("user_syscalls"), ap = metric("ap_syscalls");
+        for (int i = 0; i < threads; ++i)
+            CHECK(pthread_create(&t[i], NULL, speed, (void *)(uintptr_t)i) == 0);
+        for (int i = 0; i < threads; ++i)
+            CHECK(pthread_join(t[i], NULL) == 0);
+        all = metric("user_syscalls") - all;
+        ap = metric("ap_syscalls") - ap;
+        long n = atomic_load(&done);
+        printf("speed threads=%d %s: %ld ns each, %ld per second, on own core %d%%\n",
+               threads, kinds[kind], (long)millis * 1000000 * threads / n,
+               n * 1000 / millis, all > 0 ? (int)(ap * 100 / all) : -1);
+        fflush(stdout);
+        pthread_barrier_destroy(&line);
+    }
+}
+
+int main(int argc, char **argv) {
+    top = argc > 1 ? argv[1] : "/tmp";
+    int seconds = argc > 2 ? atoi(argv[2]) : 5;
+    millis = argc > 3 ? atoi(argv[3]) : 500;
+    snprintf(base, sizeof base, "%s/file-calls", top);
+    CHECK(mkdir(base, 0755) == 0 && chdir(base) == 0);
+    CHECK(mkdir("sub", 0755) == 0 && mkdir("many", 0755) == 0);
+    make("file", PAYLOAD);
+    make("empty", 0);
+    make("sub/inner", 10);
+    CHECK(symlink("file", "link") == 0 && symlink("link", "tolink") == 0);
+    CHECK(symlink("sub", "todir") == 0 && symlink("nowhere", "dangling") == 0);
+    CHECK(symlink("loop", "loop") == 0);
+    for (int i = 0; i < FILES; ++i) {
+        char name[32];
+        snprintf(name, sizeof name, "many/f%d", i);
+        make(name, 100);
+    }
+    if (seconds) { // 0: speed only
+        int dir = open("sub", O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 0);
+        // Twice: the first call of each number may still go to CPU 0.
+        answers(dir);
+        answers(dir);
+        portions();
+        close(dir);
+        printf("answers ok: %d compared\n", compared);
+        fflush(stdout);
+        races(seconds);
+    }
+    measure(1);
+    measure(2);
+    measure(3);
+    puts("file calls: done");
+    return 0;
+}

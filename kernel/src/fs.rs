@@ -13,7 +13,7 @@
 //! там его проверяет фаззер); здесь — файлы в памяти (`MemFile`, кадры
 //! физической памяти) и общее дерево под локом.
 
-use crate::sync::{AsyncLock, IrqMutex};
+use crate::sync::{AsyncLock, IrqMutex, SharedMutex};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -29,6 +29,7 @@ pub use wsos_tmpfs::{
 pub type Kind = wsos_tmpfs::Kind<'static, MemFile>;
 pub type Node = wsos_tmpfs::Node<'static, MemFile>;
 pub type Tree = wsos_tmpfs::Tree<'static, MemFile>;
+pub type Look<'t> = wsos_tmpfs::Look<'t, 'static, MemFile>;
 
 impl wsos_tmpfs::FileData for MemFile {
     fn len(&self) -> u64 {
@@ -478,27 +479,43 @@ impl MemFile {
     }
 
     pub fn read_at(&self, pos: u64, out: &mut [u8]) -> usize {
+        let len = out.len();
+        self.read_with(pos, len, |part, at| {
+            out[at..at + part.len()].copy_from_slice(part);
+            true
+        })
+        .unwrap_or(0)
+    }
+
+    /// Отдаёт `f` до `len` байт с позиции `pos` кусками внутри страниц:
+    /// `(кусок, его место)`; `None` — `f` отказалась (`false`).
+    pub fn read_with(
+        &self,
+        pos: u64,
+        len: usize,
+        mut f: impl FnMut(&[u8], usize) -> bool,
+    ) -> Option<usize> {
+        static HOLE: [u8; PAGE as usize] = [0; PAGE as usize];
         let pages = self.pages.lock();
-        let n = pages.len.saturating_sub(pos).min(out.len() as u64) as usize;
+        let n = pages.len.saturating_sub(pos).min(len as u64) as usize;
         let mut done = 0;
         while done < n {
             let at = pos + done as u64;
             let off = (at % PAGE) as usize;
             let k = (PAGE as usize - off).min(n - done);
-            match pages.get(at / PAGE) {
-                // SAFETY: кадр принадлежит файлу, диапазон внутри страницы.
-                frame if frame != 0 => unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        page_ptr(frame).add(off),
-                        out[done..].as_mut_ptr(),
-                        k,
-                    )
-                },
-                _ => out[done..done + k].fill(0),
+            let part = match pages.get(at / PAGE) {
+                0 => &HOLE[off..off + k],
+                // SAFETY: кадр принадлежит файлу, пока держится замок
+                // страниц; диапазон внутри страницы. Программа, отобразившая
+                // файл, может менять его и сейчас: байты только копируются.
+                frame => unsafe { core::slice::from_raw_parts(page_ptr(frame).add(off), k) },
+            };
+            if !f(part, done) {
+                return None;
             }
             done += k;
         }
-        n
+        Some(n)
     }
 
     /// Пишет `bytes` с позиции `pos` (`None` — в конец); дыра читается
@@ -1305,7 +1322,7 @@ fn reserve(bytes: u64, owner: Option<&Owner>) -> Result<(), i64> {
 /// путь в куче ядра, поэтому число ограничено (сверх — `ENOSPC`).
 pub const MAX_CREATED_NODES: usize = 8192;
 
-static TREE: IrqMutex<Option<Tree>> = IrqMutex::new("rootfs", None);
+static TREE: SharedMutex<Option<Tree>> = SharedMutex::new("rootfs", None);
 
 /// Доступ к дереву глазами поколения `generation` (этап 15: у поколения
 /// выпуска свои файлы программ, том `/data` общий; поколение процесса — в
@@ -1342,6 +1359,20 @@ pub fn with_view<R>(
             r
         })
         .ok_or(-ENOENT)
+}
+
+/// Дерево глазами процесса — на ядре программы (`user::fast`), вместе с
+/// другими ядрами. `None` — его меняет CPU 0, и ждать дольше, чем стоит переход
+/// туда, незачем.
+pub fn peek<R>(
+    generation: u32,
+    binds: Option<&wsos_tmpfs::Binds>,
+    f: impl FnOnce(&Look) -> R,
+) -> Option<R> {
+    const WAIT_US: u64 = 20;
+    let tree = TREE.read_within(WAIT_US)?;
+    let t = tree.as_ref()?;
+    Some(f(&t.seen_by(generation, binds.map(|b| &**b))))
 }
 
 /// Каталог областей программ в `/data` и `/tmp`: программа `ИМЯ` видит

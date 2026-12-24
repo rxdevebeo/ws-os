@@ -282,7 +282,7 @@ pub async fn dispatch(t: &mut Thread) {
         _ => {}
     }
     let act = match nr {
-        _ if !changes::watched(t) => None,
+        _ if !changes::watched(&t.proc) => None,
         SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_PWRITEV | SYS_PWRITEV2 | SYS_SENDFILE
         | SYS_FTRUNCATE | SYS_FALLOCATE => Some(Act::Write(a0)),
         SYS_COPY_FILE_RANGE | SYS_SPLICE => Some(Act::Write(a2)),
@@ -1444,7 +1444,7 @@ fn epoll_ctl(t: &mut Thread, epfd: u64, op: u64, fd: u64, event: u64) -> i64 {
         target.kind,
         files::FileKind::Mem(_)
             | files::FileKind::Data(_)
-            | files::FileKind::Dir
+            | files::FileKind::Dir(_)
             | files::FileKind::Null
             | files::FileKind::Zero
             | files::FileKind::Sys(_)
