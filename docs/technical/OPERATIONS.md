@@ -26,6 +26,20 @@ file: a command that does not exist cannot get in here.
 | Who changed what | `ssh HOST journal` |
 | Known vulnerabilities in what runs | `tools/wsos audit HOST` |
 
+**Charts and alerts in Prometheus and Grafana.** Counters are never served to
+the internet, so Prometheus takes them through a bridge on its own computer:
+
+```sh
+tools/wsos prometheus wsos@SERVER1 wsos@SERVER2
+```
+
+The bridge keeps one SSH session per server and answers only at `127.0.0.1`; on
+start it prints what to add to `prometheus.yml`. A key with `can=status` is
+enough. Two servers behind one address differ by port: `ssh://wsos@SERVER:2222`.
+A server that does not answer has `up == 0` in Prometheus, never old numbers. The
+key must already be known to `ssh` (`ssh wsos@SERVER1 uptime` works without
+questions). Run it as a service of that computer: it reconnects by itself.
+
 To watch from outside, poll `/.wsos/healthz`. To receive warnings by webhook,
 use the program `wsos-out` ([EGRESS.md](EGRESS.md)).
 

@@ -247,7 +247,7 @@ pub fn paint(lines: &[Line], terminal: bool, colour: bool) -> String {
 }
 
 /// Поток строк `watch` из `ssh`: процесс кончается вместе с ним.
-struct Stream {
+pub struct Stream {
     child: Child,
     lines: Receiver<String>,
 }
@@ -280,7 +280,7 @@ fn read_lines(stdout: ChildStdout) -> Receiver<String> {
 }
 
 impl Stream {
-    fn open(console: &Console, command: &[&str], seconds: u32) -> Result<Stream, String> {
+    pub fn open(console: &Console, command: &[&str], seconds: u32) -> Result<Stream, String> {
         let mut child = {
             let seconds = seconds.to_string();
             console.stream(&[command, &[&seconds, "--json"]].concat())?
@@ -290,7 +290,7 @@ impl Stream {
     }
 
     /// Следующая строка; `Err` — поток кончился, со словами `ssh`.
-    fn next(&mut self, seconds: u32) -> Result<String, String> {
+    pub fn next(&mut self, seconds: u32) -> Result<String, String> {
         let wait = Duration::from_secs(seconds.into()) + SILENCE;
         match self.lines.recv_timeout(wait) {
             Ok(line) => Ok(line),

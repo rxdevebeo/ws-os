@@ -249,7 +249,7 @@ Each procedure is recorded in the signed journal.
 | VirtualBox, VMware Workstation | Works |
 | Hetzner Cloud | Works: virtio |
 | AWS Nitro | Works: ENA, NVMe |
-| Google Cloud | Works: gVNIC or virtio, NVMe or virtio-scsi |
+| Google Cloud | Works: virtio or gVNIC, NVMe or virtio-scsi. gVNIC only on machine types whose card offers the DQO format (tested on C3); on others, such as N2, set `nic-type=VIRTIO_NET` |
 | Azure, Hyper-V | Drivers tested in OpenVMM only, not on Azure itself |
 
 **Network addresses.** IPv4 comes from DHCP or from a static address in the

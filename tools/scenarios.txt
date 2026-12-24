@@ -137,6 +137,7 @@ propose       full   -        -          tools/test-propose.sh
 plan          full   -        -          tools/test-plan.sh
 hardware-keys full   -        -          tools/test-hardware-keys.sh
 ssh-firstboot full   -        -          tools/test-ssh-firstboot.sh
+prometheus    full   cause    -          tools/test-prometheus.sh
 slowloris     full   -        N6         tools/test-slowloris.sh
 synflood      full   -        N5         tools/test-synflood.sh
 tls-seats     full   -        -          tools/test-tls-seats.sh

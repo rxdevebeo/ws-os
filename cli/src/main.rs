@@ -41,6 +41,7 @@ mod init;
 mod json;
 mod native;
 mod openssh;
+mod prometheus;
 mod qmp;
 mod report;
 mod safefs;
@@ -230,6 +231,10 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       free place). Only looks; needs the group diag. The server sends sums by
       path, never single requests or addresses; numbers and keys in a path
       are shown as *. --once: all the server remembers, one frame
+  wsos prometheus HOST... [--port 9469] [--interval 10]
+      counters of the servers for Prometheus at 127.0.0.1: one SSH session per
+      server, no open port there; a key with the group status is enough. Runs
+      until stopped and prints what to add to prometheus.yml
   wsos doctor HOST [--since 1h]        what happened and why: likely causes with the next
       command, then releases, changes, crashes, limits and restarts in order.
       Only looks; needs the groups status and log (without log: only the
@@ -517,6 +522,19 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 .ok_or_else(|| usage(format!("--sort: expected {}", requests::Sort::NAMES)))?;
             let once = a.on("once");
             Ok(requests::requests(a.one("HOST")?, &requests::Options { seconds, once, sort })?)
+        }
+        "prometheus" => {
+            let a = Args::parse(rest, &["port", "interval"])?;
+            let seconds = match a.flag("interval").map(str::parse) {
+                None => 10,
+                Some(Ok(n @ 1..=60)) => n,
+                Some(_) => return Err(usage("--interval: expected 1 to 60 seconds")),
+            };
+            let port = a.flag("port").map(|p| p.parse().map_err(|_| usage(format!("--port: expected a port, got {p}"))));
+            if a.positional.is_empty() {
+                return Err(usage("missing HOST"));
+            }
+            Ok(prometheus::run(&a.positional, &prometheus::Options { port: port.transpose()?, seconds })?)
         }
         "doctor" => {
             let a = Args::parse(rest, &["since"])?;
