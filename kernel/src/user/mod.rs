@@ -1912,6 +1912,14 @@ fn charge_cpu(t: &mut Thread, us: u64, budget: Option<cpu::Source>) {
     }
 }
 
+/// Отказ в вызове — тоже время ядра по просьбе программы: иначе цикл
+/// запрещённых вызовов шёл бы мимо её счёта. Возвращает время сейчас.
+fn charge_refusal(t: &mut Thread, since: u64) -> u64 {
+    let now = crate::time::uptime_us();
+    charge_cpu(t, now.saturating_sub(since), Some(cpu::Source::Syscall));
+    now
+}
+
 /// Выполняет поток до его выхода или завершения процесса.
 async fn run_thread(mut t: Thread) {
     let proc = t.proc.clone();
@@ -2155,6 +2163,7 @@ async fn run_thread(mut t: Thread) {
                 if !dropped && verdict == wsos_manifest::profile::Verdict::Quiet {
                     metrics::USER_SYSCALL_QUIET.inc();
                     t.ctx.gprs.rax = syscall::refusal(nr) as u64;
+                    now = charge_refusal(&mut t, now);
                     continue;
                 }
                 if dropped || verdict == wsos_manifest::profile::Verdict::Deny {
@@ -2170,6 +2179,7 @@ async fn run_thread(mut t: Thread) {
                         break;
                     }
                     t.ctx.gprs.rax = syscall::refusal(nr) as u64;
+                    now = charge_refusal(&mut t, now);
                     continue;
                 }
                 let sig = t.sig.clone();
