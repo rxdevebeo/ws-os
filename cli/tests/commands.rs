@@ -3945,6 +3945,136 @@ fn config_edit_without_changes_or_terminal_and_its_errors() {
     assert!(!server.read("calls").contains("config set"));
 }
 
+/// `wsos update` takes the application from the release file, not from the
+/// project directory, and only if the server runs exactly that file.
+#[cfg(unix)]
+#[test]
+fn update_changes_only_the_base() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    for name in ["bin", "app", "base", "base2"] {
+        fs::create_dir(dir.join(name)).unwrap();
+    }
+    fs::write(dir.join("app/a"), "deployed code").unwrap();
+    fs::write(dir.join("base/b"), "b").unwrap();
+    fs::write(dir.join("base2/b"), "b2").unwrap();
+    let list = |v: &str| format!("components 1\nbase Alpine:v3.24 openssl {v}\n");
+    fs::write(dir.join("base.components"), list("3.5.0-r0")).unwrap();
+    fs::write(dir.join("base2.components"), list("3.5.9-r0")).unwrap();
+    fs::write(dir.join("wsos.toml"), "").unwrap();
+    write_exec(
+        &dir.join("bin/ssh"),
+        r#"#!/bin/sh
+cd "$WSOS_TEST_DIR" || exit 9
+printf '%s\n' "$*" >> calls
+case "$*" in
+  *" release manifest") cat wsos.toml ;;
+  *" release components") cat base.components ;;
+  *" release --json") cat state ;;
+  *" release set"*) cat > upload; echo staged ;;
+  *" reboot") [ ! -f state2 ] || cp state2 state ;;
+  *" release confirm") echo confirmed ;;
+  *) echo ok ;;
+esac
+"#,
+    );
+    write_exec(&dir.join("bin/curl"), "#!/bin/sh\nexit 0\n");
+    success(dir, &["keys", "--dir", "dev"]);
+    let path = format!("{}:/usr/bin:/bin", dir.join("bin").display());
+    let envs = [("PATH", path.as_str()), ("WSOS_TEST_DIR", dir.to_str().unwrap())];
+    let run = |args: &[&str]| {
+        let out = wsos_env(dir, args, &envs);
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let sum = |file: &str| {
+        let out = Command::new("sha256sum").arg(dir.join(file)).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let state = |file: &str, sha: &str, base: &str| {
+        let text = format!(
+            r#"{{"schema":1,"running":"A","trial":false,"base":"{}","slots":[{{"slot":"A","sha256":"{}"}}]}}"#,
+            &base[..12],
+            &sha[..16]
+        );
+        fs::write(dir.join(file), text).unwrap();
+    };
+    fs::write(dir.join("state"), "{}").unwrap();
+    let key = "dev/keys/release_ed25519";
+    let (code, _, err) = run(&[
+        "deploy", "--untested", "fixture", "--manifest", "wsos.toml", "--app", "app", "--base",
+        "base", "--live", "--key", key,
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    let release = ".wsos/deploy/release.img";
+    let old = fs::read(dir.join(release)).unwrap();
+    let first = sum(release);
+    state("state", &first, &sum(".wsos/deploy/release.img.base"));
+    success(dir, &["bundle", "new.img", "--manifest", "wsos.toml", "--base", "base2"]);
+    let base2 = sum("new.img.base");
+    // Work that is not finished yet.
+    fs::write(dir.join("app/a"), "unfinished code").unwrap();
+    fs::write(dir.join("calls"), "").unwrap();
+
+    let update = |base: &str, extra: &[&str]| {
+        let args = ["update", "fixture", "--base", base, "--untested", "--key", key];
+        run(&[&args, extra].concat())
+    };
+    let check = ["--check", "http://fixture.invalid/"];
+
+    let (code, out, err) = update("base2", &["--plan"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("~ openssl 3.5.0-r0 -> 3.5.9-r0"), "{out}");
+    let (code, _, err) = update("base2", &[]);
+    assert_eq!(code, Some(2), "{err}");
+    let (code, out, err) = update("base", &check);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("nothing to update"), "{out}");
+    // A base cannot change on the fly: refused before the upload.
+    let (code, _, err) = run(&[
+        "deploy", "--untested", "fixture", "--manifest", "wsos.toml", "--app", "app", "--base",
+        "base2", "--live", "--key", key, "--work", "other",
+    ]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("--live: the base is"), "{err}");
+    // An older package.
+    fs::write(dir.join("base2.components"), list("3.4.9-r0")).unwrap();
+    let (code, _, err) = update("base2", &check);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("older in openssl"), "{err}");
+    fs::write(dir.join("base2.components"), list("3.5.9-r0")).unwrap();
+    // The server runs something else.
+    state("state", &base2, &first);
+    let (code, _, err) = update("base2", &check);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("name the file of the running release"), "{err}");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert!(!calls.contains("release set"), "{calls}");
+
+    // Deployed, but the server still names another base.
+    state("state", &first, &first);
+    let (code, _, err) = update("base2", &check);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("runs the base"), "{err}");
+    assert_eq!(fs::read(dir.join(release)).unwrap(), old);
+
+    state("state2", &base2, &base2);
+    let (code, out, err) = update("base2", &check);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("fixture is updated"), "{out}");
+    let new = fs::read(dir.join(release)).unwrap();
+    let has = |what: &[u8]| new.windows(what.len()).any(|w| w == what);
+    assert!(has(b"deployed code") && !has(b"unfinished code"));
+    assert!(has(&base2.as_bytes()[..64]) && has(b"3.5.9-r0") && !has(b"3.5.0-r0"));
+    assert_eq!(sum(".wsos/deploy/release.img.base")[..64], base2[..64]);
+    for left in ["app.cpio", "wsos.toml", "release.img"] {
+        assert!(!dir.join(".wsos/update").join(left).exists(), "{left}");
+    }
+}
+
 /// A server whose running release has SSH on port 22, and a release that moves
 /// it to 2200. `target` is the answer of `ssh -G`; after a reboot the server
 /// answers only on the port `after` (`old`: without a port of its own in the

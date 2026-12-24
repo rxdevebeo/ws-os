@@ -8,6 +8,7 @@
 #   tools/wsos dev test --wsos [--quick]       сценарии отказов самой WS-OS
 #   tools/wsos drill COPY.tar --manifest M.toml [--db COPY.tar] [--check URL]
 #                                             поднимается ли приложение из копии
+#   tools/wsos update HOST --check URL        тот же выпуск на новой базе
 #   tools/wsos cloud-smoke [price|down]       прогон на сервере Hetzner с
 #                                             пределом расходов (tools/cloud-smoke.sh)
 #   tools/wsos deploy HOST --manifest M.toml [--app DIR] [--site FAT.img]
@@ -18,7 +19,7 @@
 #   tools/wsos try [DIR]                       с нуля до ответа примера в QEMU
 #   tools/wsos ui [DIR]                        то же в браузере на этом компьютере
 #
-# Здесь остаётся одно: dev, drill, try и deploy без --base собирают базу под манифест —
+# Здесь остаётся одно: dev, drill, try, update и deploy без --base собирают базу под манифест —
 # среду с библиотеками (tools/runtime-rootfs.sh; недостающее скачивается) и
 # терминатор TLS, клиент ACME и шлюз, если манифест их запускает; это скрипты
 # Linux. Та же сборка, что у tools/hetzner.sh deploy:
@@ -33,7 +34,8 @@ source "$repo/tools/env.sh"
 export WSOS_TARGET_DIR
 [[ ${1:-} == cloud-smoke ]] && { shift; exec "$repo/tools/cloud-smoke.sh" "${@:-run}"; }
 
-if [[ ${1:-} == try || ${1:-} == drill || ( ${1:-} == dev && ${2:-} != report ) ]]; then
+if [[ ${1:-} == try || ${1:-} == drill ||
+    ( ${1:-} == update && " $* " != *" --plan "* && " $* " != *" --untested "* ) || ( ${1:-} == dev && ${2:-} != report ) ]]; then
     case " $* " in
         *" --list "*|*" --help "*|*" -h "*) ;;
         *)
@@ -41,7 +43,7 @@ if [[ ${1:-} == try || ${1:-} == drill || ( ${1:-} == dev && ${2:-} != report ) 
             for bin in qemu-system-x86_64 ssh; do
                 command -v "$bin" >/dev/null || missing+=("$bin")
             done
-            if [[ $1 == try || $1 == drill || ${2:-} == test ]]; then
+            if [[ $1 == try || $1 == drill || $1 == update || ${2:-} == test ]]; then
                 command -v curl >/dev/null || missing+=(curl)
             fi
             if [[ -z ${WSOS_KERNEL:-} || " $* " == *" --wsos "* ]]; then
@@ -75,7 +77,7 @@ dev)
     [[ ${2:-} == test && " $* " == *" --wsos "* ]] && { cd "$repo"; exec "$wsos" "$@"; }
     [[ ${2:-} == test && " $* " == *" --list "* ]] && exec "$wsos" "$@"
     ;;
-drill) [[ " $* " != *" --help "* && " $* " != *" -h "* ]] || exec "$wsos" help ;;
+drill|update) [[ " $* " != *" --help "* && " $* " != *" -h "* ]] || exec "$wsos" help ;;
 deploy) ;; # пути — от каталога проекта, как у dev
 try)
     [[ " $* " != *" --help "* && " $* " != *" -h "* ]] || exec "$wsos" help
@@ -109,6 +111,17 @@ for ((i = 1; i < ${#args[@]}; i++)); do
     --base) base=${args[i + 1]:-} ;;
     esac
 done
+if [[ $1 == update ]]; then
+    app= # приложение — из файла выпуска
+    if [[ -z $base ]]; then
+        # База собирается по манифесту выпуска, а не проекта.
+        from=()
+        for ((i = 1; i < ${#args[@]}; i++)); do
+            case ${args[i]} in --release|--dir) from+=("${args[i]}" "${args[i + 1]:-}") ;; esac
+        done
+        manifest=$("$wsos" update --unpack "${from[@]}")
+    fi
+fi
 extra=()
 if [[ -z $base ]]; then
     [[ -f $manifest ]] || { echo "wsos: --manifest: release manifest file is missing" >&2; exit 1; }
@@ -123,7 +136,7 @@ if [[ -z $base ]]; then
     [[ -z $app && $1 == deploy ]] || export PHP_APP=${PHP_APP:-}
     rootfs=$(WSOS_FETCH=1 BUN= TLS_BIN=$tls_bin "$repo/tools/runtime-rootfs.sh" "$(realpath "$manifest")")
     if [[ $1 != deploy ]]; then
-        # Приложение dev, drill и try берут сами (--app, по умолчанию .): нужна только база.
+        # Приложение dev, drill, try и update берут сами: нужна только база.
         { read -r base; read -r _; } < <("$repo/tools/rootfs-layers.sh" "$rootfs")
         exec "$wsos" "${args[@]}" --base "$base"
     fi

@@ -619,7 +619,8 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
         (qemu, job)
     };
     let mut python = opts.net_lab.then(python).transpose()?;
-    if !opts.app.is_dir() {
+    // Файл — готовый слой (`wsos update`): следить в нём не за чем.
+    if !(opts.app.is_dir() || opts.app.is_file() && !opts.watch) {
         return Err(format!("--app: no directory {}", opts.app.display()));
     }
     if !opts.base.exists() {

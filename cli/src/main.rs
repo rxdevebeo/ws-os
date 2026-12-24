@@ -48,6 +48,7 @@ mod schema;
 mod tested;
 mod top;
 mod ui;
+mod update;
 #[cfg(windows)]
 mod windows;
 
@@ -200,6 +201,19 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       --base here and in dev is a directory or a ready archive (OUT.base of wsos bundle): the
       archive is the same on Linux, macOS and Windows.
       Key: --key, else WSOS_RELEASE_KEY, else ~/.config/wsos/release/ed25519
+  wsos update HOST --base DIR --check URL [--plan] [--release FILE]
+              [--verify COMMAND] [--untested] [--allow-older] [--key KEY]
+              [--config release|keep] [--dir .wsos] [--memory 2G] [--smp 2]
+      the same release on a new base: the runtimes and libraries change, the
+      application, the manifest and the kernel of the release do not. They are
+      taken from the release file (.wsos/deploy/release.img, or --release), and
+      only if the server runs exactly that file; the project directory is not
+      read. Shows which packages change (--plan: only that), runs wsos dev test
+      --quick (--untested: does not), deploys through a reboot (a base cannot
+      change without it) and waits for a 2xx from --check; without it the
+      previous release returns. A base with an older package is
+      refused (--allow-older). tools/wsos update builds the base when --base is
+      missing. Packages of the application are updated with wsos deploy
   wsos rights HOST|OLD.toml --manifest M.toml
       only the changes of rights: + wider, - narrower, ~ other
   wsos status HOST [--json]            slots, what runs, programs; --json: summary for
@@ -508,6 +522,23 @@ fn run(args: &[String]) -> Result<(), Failure> {
             ["edit", host, program, path] => Ok(configs::edit(host, program, path)?),
             _ => Err(usage("config edit HOST PROGRAM PATH")),
         },
+        "update" => update_cmd(&Args::parse_with(
+            rest,
+            &[
+                "base",
+                "check",
+                "release",
+                "verify",
+                "key",
+                "config",
+                "dir",
+                "memory",
+                "smp",
+                "listen",
+                "port-offset",
+            ],
+            &["plan", "untested", "allow-older", "unpack"],
+        )?),
         "audit" => audit_cmd(&Args::parse_with(rest, &["release", "hosts", "accept", "private"], &["fixable"])?),
         "confirm" => Ok(console::confirm(Args::parse(rest, &[])?.one("HOST")?)?),
         "backup" => {
@@ -846,6 +877,83 @@ fn deploy(a: &Args) -> Result<(), Failure> {
     Ok(console::deploy(host, &d)?)
 }
 
+fn update_cmd(a: &Args) -> Result<(), Failure> {
+    let dir = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
+    let release = a.flag("release").map_or_else(|| update::last_release(&dir), PathBuf::from);
+    if a.on("unpack") {
+        // Для tools/wsos: база собирается по манифесту выпуска.
+        let parts = update::unpack(&release, &update::work_dir(&dir)?)?;
+        println!("{}", parts.manifest.display());
+        return Ok(());
+    }
+    let host = a.one("HOST")?;
+    let base = a.flag("base").ok_or_else(|| usage("update: --base is required"))?;
+    let check = a.flag("check").filter(|c| c.starts_with("http://") || c.starts_with("https://"));
+    if check.is_none() && !a.on("plan") {
+        return Err(usage("update: --check URL is required: without an answer the old release returns"));
+    }
+    if !matches!(a.flag("config"), None | Some("release" | "keep")) {
+        return Err(usage("update: --config release or --config keep"));
+    }
+    let work = update::work_dir(&dir)?;
+    let result = update_on(a, host, &dir, &release, &work, Path::new(base), check);
+    update::clear(&work);
+    result
+}
+
+fn update_on(
+    a: &Args,
+    host: &str,
+    dir: &Path,
+    release: &Path,
+    work: &Path,
+    base: &Path,
+    check: Option<&str>,
+) -> Result<(), Failure> {
+    let parts = update::unpack(release, work)?;
+    let Some(plan) = update::plan(host, &parts, release, base, a.on("allow-older"))? else {
+        return Ok(());
+    };
+    if a.on("plan") {
+        return Ok(());
+    }
+    let key = console::deploy_key(a.flag("key"))?;
+    if !a.on("untested") {
+        // Те же ключи командной строки, а приложение и манифест — из выпуска.
+        let (manifest, app) = (parts.manifest.to_string_lossy(), parts.app.to_string_lossy());
+        let mut flags = a.flags.clone();
+        flags.extend([("manifest", &*manifest), ("app", &*app)]);
+        let page = check.and_then(update::page);
+        let a = Args { positional: Vec::new(), flags, switches: Vec::new() };
+        if test_machine(&a, true, Vec::new(), page.map(String::from))? != 0 {
+            return Err(format!("the release does not work on the new base; {host} is not touched").into());
+        }
+    }
+    console::deploy(
+        host,
+        &console::Deploy {
+            manifest: &parts.manifest,
+            app: &parts.app,
+            base,
+            site: parts.site.as_deref(),
+            kernel: parts.kernel.as_deref(),
+            image_kernel: false,
+            check,
+            key,
+            reboot: true,
+            // Базу на ходу сервер не меняет.
+            live: false,
+            exclusive: false,
+            hold: false,
+            config: a.flag("config"),
+            same_rights: true,
+            tested: (!a.on("untested")).then(|| dir.to_path_buf()),
+            work: work.to_path_buf(),
+        },
+    )?;
+    Ok(update::finish(host, &plan, work, dir)?)
+}
+
 /// `rights`: что новый манифест меняет в правах программ.
 fn rights(a: &Args) -> Result<(), Failure> {
     let path = a
@@ -972,21 +1080,7 @@ fn dev_test(a: &Args) -> Result<(), Failure> {
         // Список не требует манифеста.
         devtest::list(a.on("quick"), &only)?
     } else {
-        let dir = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
-        let run = devtest::test_dir(&dir);
-        let mut dev = dev_options(a, None, run.clone(), run.join("data.img"), 9000)?;
-        // Сценарии — с чистого тома и без слежки за файлами.
-        dev.fresh = true;
-        dev.watch = false;
-        dev.echo = false;
-        dev.qmp = Some(qmp::free_port()?);
-        devtest::run(devtest::Options {
-            dev,
-            quick: a.on("quick"),
-            only,
-            check: a.flag("check").map(String::from),
-            verify: a.flag("verify").map(String::from),
-        })?
+        test_machine(a, a.on("quick"), only, a.flag("check").map(String::from))?
     };
     match code {
         0 => Ok(()),
@@ -1016,6 +1110,25 @@ fn drill_cmd(a: &Args) -> Result<(), Failure> {
         data,
         db,
         check: a.flag("check").map(String::from),
+        verify: a.flag("verify").map(String::from),
+    })?)
+}
+
+/// Сценарии машины с приложением; код возврата `dev test`.
+fn test_machine(a: &Args, quick: bool, only: Vec<String>, check: Option<String>) -> Result<u8, Failure> {
+    let dir = PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR));
+    let run = devtest::test_dir(&dir);
+    let mut dev = dev_options(a, None, run.clone(), run.join("data.img"), 9000)?;
+    // Сценарии — с чистого тома и без слежки за файлами.
+    dev.fresh = true;
+    dev.watch = false;
+    dev.echo = false;
+    dev.qmp = Some(qmp::free_port()?);
+    Ok(devtest::run(devtest::Options {
+        dev,
+        quick,
+        only,
+        check,
         verify: a.flag("verify").map(String::from),
     })?)
 }

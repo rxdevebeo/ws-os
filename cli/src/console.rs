@@ -719,6 +719,15 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
         .map_err(|e| format!("console {host} does not answer: {e}"))?;
     // Базу в памяти сервера не узнать — она заливается.
     let state = console.ask(&["release"]).unwrap_or(Value::Null);
+    // Базу на ходу не сменить: отказ до заливки. Иначе выпуск остался бы в
+    // слоте и сам попробовался при следующей загрузке.
+    if let (true, Some(base)) = (d.live, state.get("base").str())
+        && base != ours
+    {
+        return Err(format!(
+            "--live: the base is {ours}, {host} runs the base {base}: deploy it without --live (needs a reboot)"
+        ));
+    }
     let mut files = vec![bundle::suffixed(&img, ".sig"), img.clone()];
     if state.get("base").str() == Some(&ours) {
         note!(

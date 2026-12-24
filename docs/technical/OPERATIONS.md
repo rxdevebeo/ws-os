@@ -58,8 +58,26 @@ tools/wsos audit --hosts servers.txt --accept accepted.txt --fixable
 - The list is only as honest as the server. If you suspect a break-in, check the
   file you deployed: `tools/wsos audit --release .wsos/deploy/release.img`.
 
-The fix is a normal release: update the package in the application, or this
-repository for the base, and deploy.
+**Fix them.** A package of the application (`app` in the report): update it in the
+project and deploy. A package of the base (`base`): get a new version of this
+repository and put the running release on a new base:
+
+```sh
+tools/wsos update HOST --check https://example.com/
+```
+
+- The application, the manifest and the kernel stay as they are. They come from
+  the release file `.wsos/deploy/release.img` that the last deployment left, so
+  unfinished work in the project directory does not get to the server. If the
+  server runs another release, the command stops; `--release FILE` names its file.
+- It shows which packages change, runs `wsos dev test --quick` with the new base,
+  deploys and waits for a 2xx from `--check`. If the test or the page fails, the
+  server keeps or gets back the previous release.
+- `--plan` only shows the packages.
+- The machine reboots: a base cannot change without that.
+- A base with an older version of a package is refused; `--allow-older` permits it.
+- Repeat `wsos audit` afterwards. "Nothing to update" means that this repository
+  still builds the same base.
 
 ## Deploy and roll back
 
@@ -74,7 +92,7 @@ old ones finish their work. If they did not start, or `--check` got no 2xx in
 120 s, the previous version stays. The 120 s, like the 5 minutes before a release
 confirms itself, start when the `before` jobs end, so a long migration is not cut
 off; its own limit is `timeout_s` of the job. Without `--live` the same is done through a
-reboot; it is needed when the volume, the network or the TLS terminator changes.
+reboot; it is needed when the base, the volume, the network or the TLS terminator changes.
 
 | What | Command |
 | --- | --- |

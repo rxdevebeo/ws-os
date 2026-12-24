@@ -340,6 +340,12 @@ pub fn app_skipped(name: &[u8]) -> bool {
 /// О пропущенных `.env*` говорит: программа, которой нужен сам файл, на
 /// машине ищет его и не находит.
 pub fn app_layer(app: &Path) -> Result<Vec<u8>, String> {
+    // Готовый слой из файла выпуска (`wsos update`).
+    if app.is_file() {
+        let data = fs::read(app).map_err(|e| format!("--app {}: {e}", app.display()))?;
+        entries(&data).map_err(|_| format!("--app {}: not a directory", app.display()))?;
+        return Ok(data);
+    }
     let (layer, left) = archive(app, b"app", newest(), app_skipped)?;
     if let Some(note) = left_out(&left) {
         eprintln!("wsos: {note}");

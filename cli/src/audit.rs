@@ -365,7 +365,7 @@ fn fixed((eco, name, version): &Package, v: &Value) -> Option<String> {
 
 /// Числа версии по порядку: для выбора подсказки, не для решения, уязвима ли
 /// она, — это говорит база.
-fn numbers(version: &str) -> Vec<u64> {
+pub fn numbers(version: &str) -> Vec<u64> {
     version
         .split(|c: char| !c.is_ascii_digit())
         .filter(|p| !p.is_empty())
