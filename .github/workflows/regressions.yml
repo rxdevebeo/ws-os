@@ -76,6 +76,7 @@ jobs:
           - area: live-manifest
             scenarios: manifest-live
             bun: true
+            tls: true
           - area: migrate
             scenarios: migrate
             bun: true

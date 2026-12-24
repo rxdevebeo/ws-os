@@ -43,7 +43,7 @@ commits() {
     local from now
     from=$(metric vol_commits)
     for ((i = 0; i < 600; i++)); do
-        now=$(metric vol_commits)
+        now=$(metric vol_commits) || true
         [[ -n $now ]] && ((now >= from + $1)) && return 0
         sleep 0.2
     done

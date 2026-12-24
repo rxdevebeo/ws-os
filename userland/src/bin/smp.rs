@@ -282,29 +282,46 @@ extern "C" fn reader(_: usize) -> ! {
     }
 }
 
+/// `n` шагов счёта, который компилятор не свернёт.
+fn count(n: u64, pattern: u64) -> u64 {
+    let mut x = 0u64;
+    for i in 0..n {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(i ^ pattern);
+    }
+    x
+}
+
 extern "C" fn worker(index: usize) -> ! {
     // Старт — когда пришли все: запуск потока (`clone`, первый переход на
     // другое ядро) в замер не входит. Ожидание активное: пробуждение из futex
     // в эмуляции QEMU идёт миллисекунды и сдвигало бы старт. На одном ядре
     // ждущего вытесняет таймер.
     let n = W_COUNT.load(Ordering::Acquire);
-    W_ARRIVED.fetch_add(1, Ordering::AcqRel);
-    while W_ARRIVED.load(Ordering::Acquire) < n {
-        core::hint::spin_loop();
-    }
-    W_START[index].store(tsc(), Ordering::Relaxed);
+    let gather = |all: u32| {
+        W_ARRIVED.fetch_add(1, Ordering::AcqRel);
+        while W_ARRIVED.load(Ordering::Acquire) < all {
+            core::hint::spin_loop();
+        }
+    };
+    gather(n);
+    // Новый поток начинает на CPU 0, и другому ядру его отдают, только когда
+    // он посчитал несколько миллисекунд, а CPU 0 закончил свои дела. Тот, кто
+    // пришёл последним, ещё там: он переходит за время этого разогрева.
     let pattern = 0x0101_0101_0101_0101u64 * (index as u64 + 3);
+    core::hint::black_box(count(WORK / 4, pattern));
+    gather(2 * n);
+    W_START[index].store(tsc(), Ordering::Relaxed);
+    let before = clock_us(CLOCK_THREAD_CPUTIME_ID);
     // SAFETY: только xmm0.
     unsafe { asm!("movq xmm0, {}", in(reg) pattern, out("xmm0") _) };
-    let mut x = 0u64;
-    for i in 0..WORK {
-        x = x
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(i ^ pattern);
-    }
-    core::hint::black_box(x);
+    core::hint::black_box(count(WORK, pattern));
     W_END[index].store(tsc(), Ordering::Relaxed);
-    W_CPU[index].store(clock_us(CLOCK_THREAD_CPUTIME_ID), Ordering::Relaxed);
+    W_CPU[index].store(
+        clock_us(CLOCK_THREAD_CPUTIME_ID) - before,
+        Ordering::Relaxed,
+    );
     let back: u64;
     // SAFETY: читаем xmm0, записанный выше.
     unsafe { asm!("movq {}, xmm0", out(reg) back) };

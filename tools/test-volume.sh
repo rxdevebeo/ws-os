@@ -167,7 +167,7 @@ fi
 wait_used() { # wait_used СРАВНЕНИЕ БЛОКИ СЕКУНДЫ
     for ((i = 0; i < $3; i++)); do
         local used
-        used=$(metric vol_used_blocks)
+        used=$(metric vol_used_blocks) || true
         # Пустой ответ (метрики не успели за занятым диском) — ещё не готово.
         [[ -n $used ]] && (( used $1 $2 )) && return 0
         sleep 1
@@ -180,8 +180,9 @@ used0=$(metric vol_used_blocks)
 # зафиксированные блоки, не код ответа.
 code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 180 "$app/fill?name=big1&mb=120" || true)
 [[ $code == 200 || $code == 504 ]] || fail "запись big1: HTTP $code"
-# Меньше 120: блоки прежних состояний, бывшие в $used0, к этому времени свободны.
-wait_used '>=' $((used0 + 118 * 256)) 180 || fail "big1 не зафиксирован: vol_used_blocks $(metric vol_used_blocks), было $used0"
+# Меньше 120: блоки прежних состояний, бывшие в $used0, к этому времени свободны;
+# том держит их до 1024 (TIDY в volume/commit.rs) и остывающие последней фиксации.
+wait_used '>=' $((used0 + 112 * 256)) 180 || fail "big1 не зафиксирован: vol_used_blocks $(metric vol_used_blocks), было $used0"
 full0=$(metric vol_full)
 # В медленной эмуляции запись идёт дольше предела шлюза (60 с): он отвечает
 # 504, а программа пишет дальше.

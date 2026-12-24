@@ -101,6 +101,7 @@ for n in 1 2 3; do as 198.51.100.3$n "/fetch?url=http://192.0.2.9/" >/dev/null; 
 console breaches | grep -q "192.0.2.9:80.*many clients cause it" || fail "нет вывода о привычке: $(console breaches)"
 echo "ok   breach: одно действие у трёх адресов — программа, а не клиент"
 
+log_has "breach: app\[[0-9]*\]: forbidden connection" || fail "нет оповещения о соединении"
 alerts=$(grep -ac "breach: app\[[0-9]*\]: forbidden connection" "$log")
 [[ $alerts == 1 ]] || fail "оповещений о соединениях $alerts, ожидалось 1"
 log_has "breach: app\[[0-9]*\]: forbidden system call" || fail "нет оповещения о вызове"

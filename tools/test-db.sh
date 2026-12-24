@@ -251,7 +251,7 @@ part_cache() {
     out=$(get "/eat?mib=${EAT_MIB:-1400}" 1200) || fail "память программе: $out"
     [[ $out == ok* ]] || fail "память программе: $out"
     for ((i = 0; i < 30; i++)); do
-        kept=$(metric db_cache_bytes)
+        kept=$(metric db_cache_bytes) || kept=$held
         ((kept < held)) && break
         sleep 1
     done

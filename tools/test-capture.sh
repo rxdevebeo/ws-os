@@ -182,9 +182,10 @@ out=$(printf 'capture 1\nexit\n' | console)
 grep -q "usage: ssh HOST capture" <<<"$out" || fail "оболочка: $out"
 out=$(console "capture tcp or udp" </dev/null) && fail "or принят"
 grep -q "usage:" <<<"$out" || fail "or: $out"
-audit=$(grep -a ' audit: ' "$log")
-grep -q "ssh-command session=[0-9]* SHA256:[^ ]* capture --for 8s tcp port 3000" <<<"$audit" && grep -q "capture-end [0-9]* frames" <<<"$audit" &&
-    grep -q "ssh-denied session=[0-9]* SHA256:[^ ]* capture 1" <<<"$audit" || fail "нет записей в журнале"
+for line in "ssh-command session=[0-9]* SHA256:[^ ]* capture --for 8s tcp port 3000" "capture-end [0-9]* frames" \
+    "ssh-denied session=[0-9]* SHA256:[^ ]* capture 1"; do
+    log_has " audit: .*$line" || fail "в журнале нет «$line»: $(grep -a ' audit: ' "$log" | tail -5)"
+done
 python3 -I tools/audit-verify.py "@$work/secrets/audit/key" "$log" >"$work/verify" || fail "журнал: $(cat "$work/verify")"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   capture: ключ выкатки и оболочка — отказ, записи в журнале"

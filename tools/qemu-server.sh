@@ -103,9 +103,21 @@ log_settled() {
     fail "лог растёт без остановки"
 }
 
-# metric <имя> — значение счётчика из /metrics
+# metric <имя> — значение счётчика из /metrics. На занятом компьютере ядро в
+# эмуляции отвечает и позже 5 с, поэтому попыток три. Не ответило — ошибка, и
+# со словами: `x=$(metric …)` под set -e обрывает тест молча, а пустой ответ
+# сошёл бы в сравнении за ноль. Цикл, который ждёт, пишет `|| true` сам.
 metric() {
-    curl --silent --fail --max-time 5 "$url/metrics" | awk -v name="$1" '$1 == name && $2 ~ /^-?[0-9]+$/ { print $2 }'
+    local text i
+    for i in 1 2 3; do
+        if text=$(curl --silent --fail --max-time 5 "$url/metrics"); then
+            awk -v name="$1" '$1 == name && $2 ~ /^-?[0-9]+$/ { print $2 }' <<<"$text"
+            return
+        fi
+        sleep 1
+    done
+    echo "FAIL ${test_name:-}: /metrics не отвечает, счётчик $1" >&2
+    return 1
 }
 
 # Спящее CPU 0 будит кадр, а не тик таймера: иначе под слабой нагрузкой ядро
