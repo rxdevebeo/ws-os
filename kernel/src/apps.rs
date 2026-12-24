@@ -525,6 +525,7 @@ impl Policy {
                 memory_mib: 4,
                 kernel_heap_kib: 256,
                 kernel_heap_shared: false,
+                kernel_heap_grows: false,
                 threads: 1,
                 fds: 5,
                 cpu_percent: 0,
@@ -1153,6 +1154,10 @@ pub fn missing_files(m: &Manifest, generation: u32) -> Vec<String> {
 
 fn heap_kib(budget: &Budget) -> u32 {
     let own = budget.kernel_heap_kib;
+    if budget.kernel_heap_grows {
+        let heap = HEAP_FOR_PROGRAMS_KIB.load(Ordering::Relaxed);
+        return budget.grown_heap_kib(LISTEN_EXTRA_KIB.load(Ordering::Relaxed), heap);
+    }
     if !budget.kernel_heap_shared {
         return own;
     }
@@ -1172,6 +1177,10 @@ fn heap_kib(budget: &Budget) -> u32 {
 static DEFAULT_MEMORY_MIB: AtomicU32 = AtomicU32::new(0);
 /// Куча ядра программы с портом без `kernel_heap_kib`, КиБ.
 static DEFAULT_HEAP_KIB: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Добавка к умолчанию программ только с `listen`, КиБ, и куча, от которой
+/// считается её предел. До расчёта — без добавки.
+static LISTEN_EXTRA_KIB: AtomicU32 = AtomicU32::new(0);
+static HEAP_FOR_PROGRAMS_KIB: AtomicU64 = AtomicU64::new(0);
 /// То же терминатора TLS: его умолчание — [`wsos_manifest::TLS_HEAP_KIB`].
 static DEFAULT_TLS_HEAP_KIB: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Больше ядро терминатору само не даёт, КиБ: около 1 300 клиентов.
@@ -1290,9 +1299,21 @@ pub fn check_memory(m: &Manifest) {
             names.join(", ")
         );
     }
+    let together = plan.most_mib();
+    if together > plan.claims_mib()
+        && let Some(fair) = sure.fair_mib(1)
+    {
+        log!(
+            "apps",
+            "scheduled jobs that run at the same time bring memory limits to {together} MiB of {} MiB: when memory runs out, a process keeps {fair} MiB of its limit",
+            sure.pool_mib
+        );
+    }
     // Предупреждать — только о пределах из манифеста: умолчания владелец не
     // задавал, а рост кучи их сумму превышает всегда.
-    if let (Some(_), Some(fair)) = (plan.fair_mib(1), sure.fair_mib(1)) {
+    if plan.claims_mib() > plan.pool_mib
+        && let Some(fair) = sure.fair_mib(1)
+    {
         log!(
             "apps",
             "WARNING: memory limits of all processes are {} MiB, memory for them {} MiB: when memory runs out, a process keeps {fair} MiB of its limit",
@@ -1307,6 +1328,16 @@ pub fn check_memory(m: &Manifest) {
     let heap_kib = heap_kib + (kept >> 10);
     DEFAULT_HEAP_KIB.store(shared, Ordering::Relaxed);
     DEFAULT_TLS_HEAP_KIB.store(front, Ordering::Relaxed);
+    let extra = m.listen_extra_kib(heap_kib, shared, front);
+    HEAP_FOR_PROGRAMS_KIB.store(heap_kib, Ordering::Relaxed);
+    LISTEN_EXTRA_KIB.store(extra, Ordering::Relaxed);
+    for p in m.programs.iter().filter(|p| p.process.budget.kernel_heap_grows) {
+        let b = &p.process.budget;
+        let heap = b.grown_heap_kib(extra, heap_kib);
+        if heap != b.kernel_heap_kib {
+            log!("apps", "{}: {heap} KiB of kernel heap without kernel_heap_kib", p.process.name);
+        }
+    }
     if shared != Budget::DEFAULT.kernel_heap_kib
         && m.programs.iter().any(|p| p.process.budget.kernel_heap_shared && !p.tls)
     {
@@ -1323,6 +1354,8 @@ pub fn check_memory(m: &Manifest) {
             let heap = match b.kernel_heap_shared {
                 true if p.tls => front,
                 true => shared,
+                // С добавкой: она не больше оставшегося, и предупреждения не даёт.
+                false if b.kernel_heap_grows => b.grown_heap_kib(extra, heap_kib),
                 false => b.kernel_heap_kib,
             };
             u64::from(heap) * u64::from(p.instances)

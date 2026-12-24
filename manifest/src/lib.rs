@@ -376,6 +376,10 @@ pub struct MemoryPlan {
     pub pool_mib: u64,
     /// Пределы процессов по возрастанию, МиБ: задания — один процесс.
     limits: Vec<u64>,
+    /// Пределы остальных заданий по расписанию, МиБ: сроки совпадают, и
+    /// тогда они идут вместе. Умолчания от этого не меньше, а гарантированная
+    /// доля ([`MemoryPlan::fair_mib`]) их учитывает.
+    coinciding: Vec<u64>,
 }
 
 /// Наименьший предел процесса без `memory_mib`, МиБ: меньше не хватит на
@@ -388,6 +392,11 @@ impl MemoryPlan {
         self.limits.iter().sum()
     }
 
+    /// То же, если совпали сроки всех заданий по расписанию, МиБ.
+    pub fn most_mib(&self) -> u64 {
+        self.claims_mib() + self.coinciding.iter().sum::<u64>()
+    }
+
     /// Сколько процесс получает наверняка, МиБ (не больше своего предела):
     /// наибольший уровень, при котором `min(предел, уровень)` всех процессов
     /// помещаются в память. Малый предел входит целиком, недостачу делят
@@ -396,12 +405,15 @@ impl MemoryPlan {
     /// делить не с кем.
     pub fn fair_mib(&self, generations: u64) -> Option<u64> {
         let pool = self.pool_mib / generations.max(1);
-        let n = self.limits.len() as u64;
-        if self.claims_mib() <= pool || n * generations <= 1 {
+        let mut limits = self.limits.clone();
+        limits.extend(&self.coinciding);
+        limits.sort_unstable();
+        let n = limits.len() as u64;
+        if self.most_mib() <= pool || n * generations <= 1 {
             return None;
         }
         let (mut left, mut sharing) = (pool, n);
-        for &limit in &self.limits {
+        for limit in limits {
             if limit > left / sharing {
                 break;
             }
@@ -425,6 +437,9 @@ pub struct Budget {
     /// Ключа не было, а программа отвечает входной точке: на малой машине её
     /// предел меньше ([`Manifest::heap_shares`]).
     pub kernel_heap_shared: bool,
+    /// Ключа не было, а программа слушает только соседей (`listen`): к её
+    /// умолчанию ядро добавляет от оставшегося ([`Manifest::listen_extra_kib`]).
+    pub kernel_heap_grows: bool,
     pub threads: u32,
     pub fds: u32,
     /// Процессор на программу (или задание), % одного ядра: один счёт на
@@ -503,8 +518,8 @@ pub const MAX_CPU_PERCENT: u32 = fields::range("program", "cpu_percent").2;
 impl Manifest {
     /// Пределы памяти процессов при `pool_mib` МиБ, свободных для них: что
     /// не отдано ключами `memory_mib`, делят поровну процессы без ключа,
-    /// считая экземпляры. Задания идут по очереди, поэтому в расчёте они
-    /// вместе — один процесс, самый большой.
+    /// считая экземпляры. Задания идут недолго и редко вместе, поэтому в
+    /// расчёте умолчания они — один процесс, самый большой.
     pub fn memory_plan(&self, pool_mib: u64) -> MemoryPlan {
         let mut keys: Vec<u32> = Vec::new();
         for p in &self.programs {
@@ -524,15 +539,23 @@ impl Manifest {
         let default_mib = u32::try_from(share)
             .unwrap_or(u32::MAX)
             .max(MIN_DEFAULT_MEMORY_MIB);
-        let mut limits: Vec<u64> = keys
-            .iter()
-            .map(|&mib| u64::from(if mib == 0 { default_mib } else { mib }))
-            .collect();
+        let limit = |mib: u32| u64::from(if mib == 0 { default_mib } else { mib });
+        let mut limits: Vec<u64> = keys.iter().map(|&mib| limit(mib)).collect();
         limits.sort_unstable();
+        // Одно, до размера общего места заданий, уже посчитано.
+        let counted = keys.last().map_or(0, |&mib| limit(mib));
+        let scheduled = self.jobs.iter().filter(|j| j.schedule.is_some());
+        let mut coinciding: Vec<u64> =
+            scheduled.map(|j| limit(j.process.budget.memory_mib)).collect();
+        coinciding.sort_unstable();
+        if let Some(i) = coinciding.iter().rposition(|&mib| mib <= counted) {
+            coinciding.remove(i);
+        }
         MemoryPlan {
             default_mib,
             pool_mib,
             limits,
+            coinciding,
         }
     }
 }
@@ -602,12 +625,43 @@ impl Manifest {
     }
 }
 
+impl Manifest {
+    /// Сколько ядро добавляет к умолчанию каждого экземпляра, который слушает
+    /// только соседей, КиБ: поровну от того, что в куче `heap_kib` осталось
+    /// после долей `share` и `front` ([`Manifest::heap_shares`]). Программы с
+    /// портом ничего не теряют.
+    pub fn listen_extra_kib(&self, heap_kib: u64, share: u32, front: u32) -> u32 {
+        let (mut taken, mut growing) = (self.jobs_heap_kib(), 0);
+        for p in &self.programs {
+            let (n, b) = (u64::from(p.instances), &p.process.budget);
+            let heap = match b.kernel_heap_shared {
+                true if p.tls => front,
+                true => share,
+                false => b.kernel_heap_kib,
+            };
+            taken += n * u64::from(heap);
+            growing += if b.kernel_heap_grows { n } else { 0 };
+        }
+        let left = heap_kib.saturating_sub(taken) / growing.max(1);
+        u32::try_from(left).unwrap_or(u32::MAX)
+    }
+}
+
 impl Budget {
+    /// Куча экземпляра, который слушает только соседей, с добавкой `extra`:
+    /// до 1/16 кучи программ `heap_kib`, как у программы с портом.
+    pub fn grown_heap_kib(&self, extra: u32, heap_kib: u64) -> u32 {
+        let most = u32::try_from(heap_kib / 16).unwrap_or(u32::MAX).min(MAX_KERNEL_HEAP_KIB);
+        let own = self.kernel_heap_kib;
+        own.saturating_add(extra).min(most.max(own))
+    }
+
     /// Умолчания кучи ядра и дескрипторов, если ключей не было.
     /// `ports` — сколько портов программа слушает для соседей.
     fn settle_heap(&mut self, background: bool, served: bool, tls: bool, ports: usize) {
         if self.kernel_heap_kib == 0 {
             self.kernel_heap_shared = served;
+            self.kernel_heap_grows = ports > 0;
             self.kernel_heap_kib = if background {
                 BACKGROUND_HEAP_KIB
             } else if tls {
@@ -626,6 +680,7 @@ impl Budget {
         memory_mib: 0,
         kernel_heap_kib: 8192,
         kernel_heap_shared: false,
+        kernel_heap_grows: false,
         threads: fields::default("program", "threads"),
         fds: fields::default("program", "fds"),
         cpu_percent: 0,

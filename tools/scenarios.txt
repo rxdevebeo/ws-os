@@ -107,6 +107,7 @@ office        full   partial  -          tools/test-office.sh
 stall         full   partial  -          tools/test-stall.sh
 far           full   partial  -          tools/test-far.sh
 burst         full   partial  -          tools/test-burst.sh
+burst-many    full   partial  -          tools/test-burst.sh many
 trial-jobs    full   partial  -          tools/test-trial-jobs.sh
 configs       full   partial  -          tools/test-configs.sh
 env           full   partial  -          tools/test-env.sh

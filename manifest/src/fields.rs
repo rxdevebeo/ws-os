@@ -305,7 +305,7 @@ fields! {
     "threads" int(1, 256) Int(256), Advanced 0, "Threads of one process";
     "fds" int(16, 4096) Int(1024), Advanced 0, "Open files and connections of one process. Without the key: 1024, for the TLS terminator 4096";
     "kernel_heap_kib" int(256, 1_048_576) Unset, Expert 0,
-        "Kernel memory for the process (socket buffers and the like), KiB. Without the key: for a program with a port 1/16 of the kernel heap of the machine and at least 8192 if there is room, for background programs and jobs 2048, for a job with `before` 8192, for the TLS terminator a share of the machine";
+        "Kernel memory for the process (socket buffers and the like), KiB. Without the key: for a program with a port 1/16 of the kernel heap of the machine and at least 8192 if there is room, for one with only `listen` at least 8192 and up to the same 1/16, for background programs and jobs 2048, for a job with `before` 8192, for the TLS terminator a share of the machine";
     "outbound_kib_s" int(16, 16_777_216) Unset, Advanced 0, "Outgoing traffic to other servers, KiB/s; above it the program waits. Without the key: no limit";
     "outbound_conns" int(1, 16_777_216) Unset, Advanced 0, "Simultaneous outgoing connections. Without the key: no limit";
     "outbound_conns_min" int(1, 16_777_216) Unset, Advanced 0, "New outgoing connections per minute. Without the key: no limit";

@@ -2700,6 +2700,12 @@ fn memory_plan_shares_the_rest() {
     // Ключи больше памяти: db со своими 100 МиБ не страдает.
     let plan = parse(["memory_mib = 700", "memory_mib = 100"], "").memory_plan(500);
     assert_eq!(plan.fair_mib(1), Some(200));
+    // Задания по расписанию могут совпасть: умолчание прежнее, а доля, которую
+    // процесс получит наверняка, их считает.
+    let night = jobs.replace("console = true", "schedule = \"0 3 * * *\"");
+    let plan = parse(["", "memory_mib = 100"], &night).memory_plan(1000);
+    assert_eq!((plan.default_mib, plan.claims_mib(), plan.most_mib()), (300, 1000, 1300));
+    assert_eq!(plan.fair_mib(1), Some(225));
     // Памяти почти нет — всё равно наименьший предел.
     assert_eq!(m.memory_plan(0).default_mib, 64);
     // Одному процессу делить не с кем.
@@ -2791,6 +2797,33 @@ fn programs_with_a_port_share_the_heap_of_a_small_machine() {
         })
         .collect();
     assert_eq!(Manifest::parse(&jobs).unwrap_err().msg, "more than 32 jobs");
+}
+
+/// Программе только с `listen` — от того, что осталось в куче: у программ с
+/// портом не убывает, а вместе они кучу не превышают.
+#[test]
+fn a_program_for_neighbours_gets_what_is_left_of_the_heap() {
+    let mib = 1024;
+    let parse = |key: &str| {
+        Manifest::parse(&format!(
+            "[program.app]\nprofile = \"go\"\ncommand = [\"/a\"]\nport = 3000\n\
+             [program.mq]\nprofile = \"go\"\ncommand = [\"/m\"]\nlisten = [\"5672\"]\n{key}"
+        ))
+        .unwrap()
+    };
+    let m = parse("");
+    let mq = m.programs[1].process.budget;
+    assert!(mq.kernel_heap_grows && !m.programs[0].process.budget.kernel_heap_grows);
+    let of = |heap: u64| {
+        let (share, front) = m.heap_shares(heap);
+        (share, mq.grown_heap_kib(m.listen_extra_kib(heap, share, front), heap))
+    };
+    // Малая куча — прежнее умолчание, большая — до 1/16.
+    assert_eq!(of(12 * mib), (6 * 1024, 8192));
+    assert_eq!(of(120 * mib), (8192, 8192));
+    assert_eq!(of(1600 * mib), (100 * 1024, 100 * 1024));
+    // Свой ключ — предел, как он задан.
+    assert!(!parse("kernel_heap_kib = 4096").programs[1].process.budget.kernel_heap_grows);
 }
 
 #[test]
