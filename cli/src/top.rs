@@ -171,14 +171,14 @@ struct Sample {
     raw: Value,
 }
 
-fn num(v: &Value) -> f64 {
+pub fn num(v: &Value) -> f64 {
     match v {
         Value::Num(n) => n.parse().unwrap_or(0.0),
         _ => 0.0,
     }
 }
 
-fn items(v: &Value) -> &[Value] {
+pub fn items(v: &Value) -> &[Value] {
     match v {
         Value::Arr(a) => a,
         _ => &[],
@@ -437,7 +437,7 @@ fn size(mib: f64) -> String {
     if mib < 1024.0 { format!("{mib:.0}M") } else { format!("{:.2}G", mib / 1024.0) }
 }
 
-fn duration(seconds: f64) -> String {
+pub fn duration(seconds: f64) -> String {
     let s = seconds as u64;
     let (d, h, m) = (s / 86_400, s / 3600 % 24, s / 60 % 60);
     match d {

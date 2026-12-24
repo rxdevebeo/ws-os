@@ -492,6 +492,7 @@ fn help_version_and_invalid_command_lines() {
         ),
         (&["status"][..], "missing HOST"),
         (&["top"][..], "missing HOST"),
+        (&["doctor", "HOST", "--since", "soon"][..], "--since: expected"),
         (
             &["top", "HOST", "--interval", "0"][..],
             "--interval: expected 1 to 60 seconds",
@@ -862,6 +863,10 @@ case "$*" in
   'metrics --json') echo '{"schema":1,"metrics":{"vol_used_blocks":50,"vol_blocks":1000}}' ;;
   uptime) ;;
   'watch 1 --json') for t in 1 2; do printf '{"schema":1,"status":{"boot_id":"b","health":"ok"},"ps":{"uptime_us":%s000000,"cpus":2,"cpu":[{"name":"app","used_us":%s000000,"throttled_us":0,"limit_percent":0}]},"metrics":{"metrics":{}}}\n' $t $t; done ;;
+  'ps --json') echo '{"schema":1,"uptime_us":60000000}' ;;
+  'boot') echo 'health: ok' ;;
+  'log --since 1h --json') echo '{"time":"2026-12-24T10:00:00.000000Z","level":"warning","subsystem":"user","msg":"app: exited with code 3, restarting in 1000 ms","source":"kernel","uptime_ms":5}' ;;
+  'log --since 2h --json') echo '{"schema":1,"ok":false,"error":{"code":"denied","text":"not for this key"}}'; exit 3 ;;
   'watch 7 --json') echo '{"schema":1,"ok":false,"error":{"code":"denied","text":"not for this key"}}'; exit 3 ;;
   'watch 8 --json') echo 'Permission denied (publickey).' >&2; exit 255 ;;
   'status --json') echo '{"schema":1}' ;;
@@ -914,6 +919,11 @@ esac
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(error.contains(why), "{error}");
     }
+    let told = ok(&["doctor", "fixture"]);
+    assert!(told.contains("app exited by itself with code 3"), "{told}");
+    // Нет права на лог — отчёт неполный, но он есть.
+    let told = ok(&["doctor", "fixture", "--since", "2h"]);
+    assert!(told.contains("Not checked: log (causes and history): not for this key"), "{told}");
     assert_eq!(ok(&["logs", "fixture", "20"]), "log 20\n");
     assert_eq!(
         ok(&["rollback", "fixture", "--no-reboot"]),

@@ -32,6 +32,7 @@ mod console;
 mod dev;
 mod devkeys;
 mod devtest;
+mod doctor;
 mod edit;
 mod init;
 mod json;
@@ -190,6 +191,10 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       and its closest limit, requests, errors, latency, forbidden actions,
       problems. Only looks; a key with the group status is enough. --once: one
       frame and exit; not into a terminal: frames one after another
+  wsos doctor HOST [--since 1h]        what happened and why: likely causes with the next
+      command, then releases, changes, crashes, limits and restarts in order.
+      Only looks; needs the groups status and log (without log: only the
+      present state). Words of a program are marked as its own
   wsos logs HOST [N|-f]                kernel and program log (default -f)
   wsos rollback HOST [--no-reboot]     previous release (or cancel the trial)
   wsos confirm HOST                    confirm a trial release
@@ -428,6 +433,14 @@ fn run(args: &[String]) -> Result<(), Failure> {
             };
             let once = a.on("once");
             Ok(top::top(a.one("HOST")?, &top::Options { seconds, once })?)
+        }
+        "doctor" => {
+            let a = Args::parse(rest, &["since"])?;
+            let since = a.flag("since").unwrap_or("1h");
+            if wsos_manifest::keys::duration_s(since).is_none_or(|s| s == 0) {
+                return Err(usage("--since: expected a time such as 30m, 6h or 2d"));
+            }
+            Ok(doctor::doctor(a.one("HOST")?, since)?)
         }
         "logs" => {
             let a = Args::parse(rest, &[])?;

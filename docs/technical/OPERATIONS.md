@@ -13,6 +13,7 @@ file: a command that does not exist cannot get in here.
 | --- | --- |
 | Is everything all right | `tools/wsos status HOST` |
 | The same for a script | `tools/wsos status HOST --json` |
+| What happened and why: likely causes, then releases, crashes and restarts in order | `tools/wsos doctor HOST` (`--since 6h`, one hour by default) |
 | What loads the machine right now, what is close to its limit | `tools/wsos top HOST` |
 | Live logs | `tools/wsos logs HOST` |
 | Program errors in the last hour | `ssh HOST log --program app --since 1h --grep error` |
@@ -265,6 +266,7 @@ their own: `ssh HOST files export > files.tar` and `ssh HOST db export > db.tar`
 
 | What you see | What to do |
 | --- | --- |
+| Something is wrong and it is not clear what | `tools/wsos doctor HOST` names the likely cause and the next command |
 | Errors after a deploy | `tools/wsos rollback HOST` |
 | A program crashes in a loop | `ssh HOST log --program app 100`; the reason is in the `killed:` line; then roll back or fix |
 | A program hangs | `ssh HOST restart app` |
