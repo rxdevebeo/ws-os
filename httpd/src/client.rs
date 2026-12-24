@@ -253,7 +253,7 @@ pub struct State {
     /// Начало запроса, мкс.
     start: Cell<u64>,
     /// Итог, который уйдёт ядру в конце запроса.
-    report: RefCell<Report>,
+    pub report: RefCell<Report>,
     /// Окно проверки скорости клиента: сколько ждали места, мкс, и сколько
     /// байт отдали.
     blocked: Cell<(u64, u64)>,
@@ -641,7 +641,11 @@ impl wsos_gateway::Env for Env {
         scheme: wsos_gateway::Scheme<'_>,
         client: IpAddr,
     ) -> Decision {
-        domains::decide(&self.client, request, head, scheme, client).await
+        let decision = domains::decide(&self.client, request, head, scheme, client).await;
+        if let Decision::Proxy(p) = &decision {
+            self.client.report.borrow_mut().target = p.port;
+        }
+        decision
     }
 
     fn notice(&self, target: u16, request: &Request) -> Option<(Vec<u8>, bool)> {

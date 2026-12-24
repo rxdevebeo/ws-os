@@ -290,6 +290,18 @@ pub struct Route<'a> {
 }
 
 impl Server {
+    /// Метка сервера в записи о запросе: по имени секции, а не по номеру —
+    /// запрос может пережить смену манифеста. 0 не бывает.
+    pub fn tag(&self) -> u32 {
+        let fnv = |h: u32, b: u8| (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        self.name.bytes().fold(0x811c_9dc5, fnv).max(1)
+    }
+
+    /// Имя для показа: первое из `server_name`, без них — имя секции.
+    pub fn label(&self) -> String {
+        self.names.first().map_or_else(|| self.name.clone(), Name::to_string)
+    }
+
     /// `location` для пути запроса ([`normalize_path`]): точное, затем самый
     /// длинный префикс.
     pub fn location(&self, path: &[u8]) -> Option<usize> {

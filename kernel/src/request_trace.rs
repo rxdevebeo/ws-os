@@ -74,6 +74,9 @@ struct Record {
     client: Option<IpAddr>,
     status: u16,
     port: u16,
+    /// Метка сервера манифеста и порт программы (`Report`), 0 — нет.
+    server: u32,
+    target: u16,
     method: Method,
     h2: bool,
     background: bool,
@@ -319,7 +322,9 @@ impl RequestTrace {
         self.marks[phase as usize].store(at, Ordering::Relaxed);
     }
 
-    pub fn finish(self, status: Option<u16>, completed: bool) {
+    /// `server` и `target` — из `Report`: что из них есть в манифесте, решает
+    /// тот, кто показывает.
+    pub fn finish(self, status: Option<u16>, completed: bool, server: u32, target: u16) {
         let now = crate::time::uptime_us();
         let elapsed = now.saturating_sub(self.start);
         let mut record = Record {
@@ -331,6 +336,8 @@ impl RequestTrace {
             client: self.client,
             status: status.unwrap_or(0),
             port: self.port,
+            server,
+            target,
             method: self.method,
             h2: self.via_h2,
             background: self.background,
@@ -478,6 +485,32 @@ pub fn text(which: &str, n: Option<&str>) -> Option<String> {
 /// прерывания выключенными.
 const BATCH: usize = 32;
 
+/// Имена из манифестов, которые ядро ещё помнит; нынешний — первым. Домен —
+/// из манифеста, а не из запроса: `Host` пишет клиент.
+struct Known {
+    servers: Vec<(u32, String)>,
+    programs: Vec<(u16, &'static str)>,
+}
+
+impl Known {
+    fn now() -> Known {
+        let all = crate::apps::manifests();
+        let programs = all.iter().flat_map(|m| &m.programs);
+        Known {
+            servers: all.iter().flat_map(|m| &m.servers).map(|s| (s.tag(), s.label())).collect(),
+            programs: programs.filter_map(|p| Some((p.port?, p.process.name.as_str()))).collect(),
+        }
+    }
+
+    fn domain(&self, tag: u32) -> &str {
+        self.servers.iter().find(|s| s.0 == tag).map_or("", |s| &s.1)
+    }
+
+    fn program(&self, port: u16) -> &str {
+        self.programs.iter().find(|p| p.0 == port).map_or("", |p| p.1)
+    }
+}
+
 /// `trace watch`: что уже отдано в этом потоке.
 pub struct Follow {
     /// Номер следующей записи каждого кольца.
@@ -503,6 +536,7 @@ impl Follow {
         let mut since = self.since_us;
         let first = since.is_none();
         let mut sum = digest::Digest::default();
+        let known = Known::now();
         let mut counted = 0u64;
         // Номера, которых в кольце последних уже не застали.
         let mut missed: Vec<(u64, u64)> = Vec::new();
@@ -550,6 +584,8 @@ impl Follow {
                         &digest::Finished {
                             method: r.method,
                             port: r.port,
+                            domain: known.domain(r.server),
+                            program: known.program(r.target),
                             status: r.status,
                             completed: r.completed,
                             total_us: r.total_us,
@@ -574,10 +610,11 @@ impl Follow {
         j.key("requests").num(end.saturating_sub(start));
         j.key("counted").num(counted);
         j.key("paths").arr(|j| {
-            for ((method, port, path), g) in sum.top() {
+            for (key, g) in sum.top() {
                 j.obj(|j| {
-                    j.key("method").str(&method).key("port").num(port);
-                    j.key("path").str(&path);
+                    j.key("method").str(&key.method).key("port").num(key.port);
+                    j.key("domain").str(&key.domain).key("program").str(&key.program);
+                    j.key("path").str(&key.path);
                     j.key("requests").num(g.requests);
                     j.key("errors").num(g.errors);
                     j.key("refused").num(g.refused);

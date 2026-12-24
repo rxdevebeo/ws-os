@@ -106,6 +106,15 @@ pub fn known_names() -> Vec<&'static str> {
     all.iter().flat_map(of).collect()
 }
 
+/// Нынешний манифест, затем остальных поколений.
+pub fn manifests() -> Vec<&'static Manifest> {
+    let live = get();
+    let all = MANIFESTS.lock();
+    let others = all.iter().map(|(_, p)| p.manifest);
+    let others = others.filter(|m| !live.is_some_and(|l| core::ptr::eq(l, *m)));
+    live.into_iter().chain(others).collect()
+}
+
 /// Поколение освобождено.
 pub fn forget_manifest(generation: u32) {
     MANIFESTS.lock().retain(|(g, _)| *g != generation);

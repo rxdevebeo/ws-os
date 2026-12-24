@@ -115,6 +115,11 @@ each next line the time since the previous one: `span_us`.
 - `paths[]` has at most 64 paths, those that took the most time and the slowest
   ones, and one line `(other)` for the rest. `errors` counts 5xx and cut off
   answers, `refused` 4xx, `hits` answers from the cache.
+- `domain` is the first `server_name` of the server that took the request (the
+  name of its section if it has none), `program` the program. Both come from the
+  manifest, never from the visitor. `domain` is empty without `server` sections
+  or for an unknown host, `program` when the gateway answered itself: a file, a
+  redirect, a refusal.
 - `phases_us` is where the time went: `route`, `cache`, `queue` (waits for a free
   place), `connect`, `send`, `app` (the program works), `reply` (the answer goes
   to the visitor; for a WebSocket or an event stream, as long as it is open).

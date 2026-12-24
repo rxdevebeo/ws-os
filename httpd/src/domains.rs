@@ -77,6 +77,7 @@ pub async fn decide(
         return unknown();
     };
     let srv = &m.servers[s];
+    state.report.borrow_mut().server = srv.tag();
     // Соединение TLS открыто для одного сервера (его сертификат проверял
     // клиент): запрос к другому по `Host` — 421, как у HTTP/2 при чужом
     // имени (RFC 9110, 15.5.20). Без SNI (клиент шёл по адресу) — по `Host`.

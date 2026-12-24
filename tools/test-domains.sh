@@ -183,6 +183,19 @@ for name in gw_domain_unknown scan_host gw_domain_forbidden gw_domain_limited; d
 done
 echo "ok   domains: неизвестных $(metric gw_domain_unknown), запрещённых $(metric gw_domain_forbidden), ограниченных $(metric gw_domain_limited)"
 
+# Свод запросов: домен и программа — из манифеста, а не из Host.
+seen=$(sleep 3 | console trace watch 1 --json | head -1) || fail "trace watch: $seen"
+python3 -I tools/console-schema.py trace-watch <<<"$seen" || fail "trace watch не по схеме: $seen"
+python3 -I - "$seen" <<'PY' || fail "домены в своде: $seen"
+import json, sys
+paths = json.loads(sys.argv[1])["paths"]
+seen = {(p["domain"], p["program"], p["path"]) for p in paths}
+for want in [("shop.test", "shop", "/whoami"), ("blog.test", "blog", "/whoami"), ("old.test", "", "/x/y"), ("", "", "(refused)")]:
+    assert want in seen, want
+assert {p["domain"] for p in paths} <= {"shop.test", "blog.test", "old.test", "blog.shop.test", ""}, seen
+PY
+echo "ok   trace watch: запросы — с доменом и программой"
+
 # Сертификаты по серверам: выбор по SNI и смена одного без обрыва других.
 cn() { # cn ИМЯ — CN сертификата, который терминатор отдаёт для SNI ИМЯ
     openssl s_client -connect "127.0.0.1:$tls_port" -servername "$1" </dev/null 2>/dev/null |

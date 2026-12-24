@@ -1212,7 +1212,9 @@ fn finish(client: &Client, report: &Report) -> i64 {
     }
     request.trace.marks(&report.phases);
     let (status, completed) = report.status.unwrap_or((None, false));
-    request.trace.finish(status, completed);
+    // Без доменов программа — та, на чей порт пришёл клиент.
+    let target = if crate::domains::enabled() { report.target } else { client.port };
+    request.trace.finish(status, completed, report.server, target);
     tight.into()
 }
 

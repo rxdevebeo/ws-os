@@ -384,6 +384,8 @@
           "properties": {
             "method": {"$ref": "#/$defs/text"},
             "port": {"$ref": "#/$defs/count"},
+            "domain": {"$ref": "#/$defs/text"},
+            "program": {"$ref": "#/$defs/text"},
             "path": {"$ref": "#/$defs/text"},
             "requests": {"$ref": "#/$defs/count"},
             "errors": {"$ref": "#/$defs/count"},
@@ -406,7 +408,7 @@
             },
             "latency_us": {"type": "array", "items": {"type": "array", "items": {"$ref": "#/$defs/count"}}}
           },
-          "required": ["method", "port", "path", "requests", "errors", "refused", "hits", "total_us", "max_us", "phases_us", "latency_us"]
+          "required": ["method", "port", "domain", "program", "path", "requests", "errors", "refused", "hits", "total_us", "max_us", "phases_us", "latency_us"]
         }
       }
     },

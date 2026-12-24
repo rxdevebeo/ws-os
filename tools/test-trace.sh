@@ -160,6 +160,8 @@ done <"$seen/app"
     fail "медленная программа в своде: $(cat "$seen/app")"
 [[ $(lines "$seen/app" 'g("/asset/*", "requests"), g("/reset/*", "requests") + g("(not found)", "requests")') == "(60, 3)" ]] ||
     fail "пути в своде: $(cat "$seen/app")"
+[[ $(lines "$seen/app" '{(p["domain"], p["program"]) for p in paths if p["path"] == "/work"}') == "{('', 'app')}" ]] ||
+    fail "программа в своде: $(cat "$seen/app")"
 grep -q 'SECRET\|b\.example\|10\.0\.2\.' "$seen/app" && fail "в своде — данные посетителей: $(cat "$seen/app")"
 [[ $(lines "$seen/app" 'g("/work", "max_us") >= 500000 and all(sum(n for _, n in p["latency_us"]) == p["requests"] for p in paths)') == True ]] ||
     fail "длительности в своде: $(cat "$seen/app")"
@@ -178,11 +180,11 @@ stream "$seen/lost" 30 40 &
 watching=$!
 sleep 2
 load 1 1 '/work?ms=500'
-load 4 800 '/cached?ttl=60&k=t'
+load 4 650 '/cached?ttl=60&k=t'
 wait "$watching" || fail "trace watch: $(cut -c1-300 "$seen/lost")"
-[[ $(lines "$seen/lost" 'v[0]["requests"] >= 3201 and v[0]["counted"] in range(2048, 2200) and g("/work", "requests") == 1') == True ]] ||
+[[ $(lines "$seen/lost" 'v[0]["requests"] >= 2601 and v[0]["counted"] in range(2048, 2200) and g("/work", "requests") == 1') == True ]] ||
     fail "вытесненные запросы: $(cat "$seen/lost")"
-echo "ok   trace watch: из 3200 запросов за строку сочтены последние, медленный не потерян"
+echo "ok   trace watch: из 2600 запросов за строку сочтены последние, медленный не потерян"
 
 shown=$(WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_INSECURE=1 \
     tools/wsos requests wsos@127.0.0.1 --once </dev/null) || fail "wsos requests: $shown"

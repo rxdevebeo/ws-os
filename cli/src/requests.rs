@@ -9,7 +9,7 @@
 use crate::console::Refusal;
 use crate::json::Value;
 use crate::screen::{Line, Tone, View, duration, items, ms, num, short, text};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// За сколько секунд складываются строки потока.
 const WINDOW_S: f64 = 60.0;
@@ -18,6 +18,8 @@ const SLOW_US: f64 = 250_000.0;
 const VERY_SLOW_US: f64 = 1_000_000.0;
 /// Уже этого часть столбцов не показывается: нужнее путь.
 const WIDE: usize = 100;
+/// Столбец программы не шире.
+const PROGRAM: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Sort {
@@ -47,8 +49,15 @@ pub struct Options {
     pub sort: Sort,
 }
 
-/// Метод, порт, путь.
-type Key = (String, u16, String);
+/// Строка свода. Прежнее ядро домена и программы не называет: они пусты.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug)]
+struct Key {
+    method: String,
+    port: u16,
+    domain: String,
+    program: String,
+    path: String,
+}
 
 /// Запросы одного пути.
 #[derive(Default, Clone)]
@@ -161,7 +170,13 @@ impl Tick {
                 .items()
                 .iter()
                 .map(|p| {
-                    let key = (text(p.get("method")), num(p.get("port")) as u16, text(p.get("path")));
+                    let key = Key {
+                        method: text(p.get("method")),
+                        port: num(p.get("port")) as u16,
+                        domain: text(p.get("domain")),
+                        program: text(p.get("program")),
+                        path: text(p.get("path")),
+                    };
                     (key, Group::parse(p))
                 })
                 .collect(),
@@ -315,6 +330,13 @@ impl View for Requests {
         }
 
         let wide = width >= WIDE;
+        // Одинаковое во всех строках места не занимает.
+        let several = |name: fn(&Key) -> &str| {
+            let names: BTreeSet<&str> = rows.iter().map(|(k, _)| name(k)).filter(|n| !n.is_empty()).collect();
+            (names.len() > 1).then(|| names.iter().map(|n| n.chars().count()).max().unwrap_or(0))
+        };
+        let programs = several(|k| &k.program).filter(|_| wide).map(|size| size.clamp(7, PROGRAM));
+        let domains = several(|k| &k.domain).is_some();
         let head = |name: &str, sort: Option<Sort>, size: usize| {
             let tone = if sort == Some(self.sort) { Tone::Sorted } else { Tone::Head };
             (tone, format!("{name:>size$} "))
@@ -329,14 +351,17 @@ impl View for Requests {
             title.push(head("MAX", None, 8));
         }
         title.push(head("TIME", Some(Sort::Time), 4));
-        title.push((Tone::Head, format!(" {:<21} PATH", "GOES TO")));
+        title.push((Tone::Head, format!(" {:<21} ", "GOES TO")));
+        if let Some(size) = programs {
+            title.push((Tone::Head, format!("{:<size$} ", "PROGRAM")));
+        }
+        title.push((Tone::Head, "PATH".into()));
         out.push(Line(title).fill(width, Tone::Head));
 
-        let ports: std::collections::BTreeSet<u16> =
-            rows.iter().map(|((_, port, _), _)| *port).filter(|p| *p != 0).collect();
+        let ports: BTreeSet<u16> = rows.iter().map(|(k, _)| k.port).filter(|p| *p != 0).collect();
         let room = height.saturating_sub(out.len()).max(1);
         let shown = if rows.len() > room { room - 1 } else { rows.len() };
-        for ((method, port, path), g) in &rows[..shown] {
+        for (key, g) in &rows[..shown] {
             let p95 = g.quantile(0.95);
             let mut line = Line::default()
                 .add(Tone::Plain, format!("{:>7} ", rate(g.requests)))
@@ -353,17 +378,23 @@ impl View for Requests {
             if wide {
                 line = line.add(tone(g.max_us), format!("{:>8} ", ms(g.max_us)));
             }
-            let port = match port {
+            let place = match key.port {
+                _ if domains && !key.domain.is_empty() => key.domain.clone(),
                 0 => String::new(),
-                _ if ports.len() < 2 => String::new(),
-                port => format!(":{port}"),
+                port if domains || ports.len() > 1 => format!(":{port}"),
+                _ => String::new(),
             };
-            let method = if method == "-" { String::new() } else { format!("{method} ") };
-            out.push(
-                line.add(Tone::Plain, format!("{:>4} ", percent(g.total_us, all.total_us)))
-                    .add(tone(p95), format!(" {:<21} ", cause(g)))
-                    .add(Tone::Plain, format!("{method}{port}{path}")),
-            );
+            let method = if key.method == "-" { String::new() } else { format!("{} ", key.method) };
+            // `(not found)` — не путь: от домена его отделяет пробел.
+            let gap = if key.path.starts_with('(') && !place.is_empty() { " " } else { "" };
+            line = line
+                .add(Tone::Plain, format!("{:>4} ", percent(g.total_us, all.total_us)))
+                .add(tone(p95), format!(" {:<21} ", cause(g)));
+            if let Some(size) = programs {
+                let name: String = key.program.chars().take(size).collect();
+                line = line.add(Tone::Plain, format!("{name:<size$} "));
+            }
+            out.push(line.add(Tone::Plain, format!("{method}{place}{gap}{}", key.path)));
         }
         if shown < rows.len() {
             out.push(Line::of(Tone::Dim, format!("{} more", rows.len() - shown)));
@@ -438,6 +469,34 @@ mod tests {
         // Новый сеанс повторяет то, что сервер помнит.
         view.add(&line(5200, 9, 1, 1, &[path("/again", 1, 0, 100, 1)]), true).unwrap();
         assert_eq!(view.ticks.len(), 1);
+    }
+
+    #[test]
+    fn domains_and_programs_are_named_when_there_are_several() {
+        let of = |domain: &str, program: &str, name: &str| {
+            let names = format!(r#""domain":"{domain}","program":"{program}","path""#);
+            path(name, 5, 0, 100, 1).replace(r#""path""#, &names)
+        };
+        let mut view = Requests::new(Sort::P95);
+        let one = [of("a.example", "shop", "/"), of("a.example", "shop", "/x")];
+        view.add(&line(100, 2, 10, 10, &one), true).unwrap();
+        let shown = plain(&view, 120);
+        assert!(!shown.contains("a.example") && !shown.contains("PROGRAM"), "{shown}");
+
+        let many = [
+            of("a.example", "shop", "/"),
+            of("*.b.example", "blog", "/"),
+            of("a.example", "", "(refused)"),
+            of("", "", "(not found)"),
+        ];
+        view.add(&line(100, 2, 20, 20, &many), true).unwrap();
+        let shown = plain(&view, 120);
+        for row in ["shop    GET a.example/", "blog    GET *.b.example/", "GET a.example (refused)", "GET :80 (not found)"] {
+            assert!(shown.contains(row), "{row}: {shown}");
+        }
+        // В узком окне программы нет, а домен нужен: без него пути одинаковы.
+        let shown = plain(&view, 80);
+        assert!(!shown.contains("PROGRAM") && shown.contains("GET a.example/"), "{shown}");
     }
 
     #[test]

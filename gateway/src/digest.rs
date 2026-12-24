@@ -41,6 +41,10 @@ pub const OTHER: &str = "(other)";
 pub struct Finished<'a> {
     pub method: Method,
     pub port: u16,
+    /// Имя сервера из манифеста; пусто — доменов нет или `Host` чужой.
+    pub domain: &'a str,
+    /// Программа; пусто — ответила сама входная точка.
+    pub program: &'a str,
     /// 0 — ответа не было.
     pub status: u16,
     pub completed: bool,
@@ -225,8 +229,16 @@ impl Group {
     }
 }
 
-/// Метод; `-` — разные ([`OTHER`], [`NOT_FOUND`], [`REFUSED`]).
-pub type Key = (String, u16, String);
+/// Строка свода.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Key {
+    /// `-` — разные ([`OTHER`], [`NOT_FOUND`], [`REFUSED`]).
+    pub method: String,
+    pub port: u16,
+    pub domain: String,
+    pub program: String,
+    pub path: String,
+}
 
 /// Свод за один промежуток.
 #[derive(Default)]
@@ -242,13 +254,19 @@ impl Digest {
             400..500 if !reached => Some(REFUSED),
             _ => None,
         };
-        let key = match hidden {
-            Some(name) => ("-".into(), r.port, name.into()),
+        let (method, path) = match hidden {
+            Some(name) => ("-".into(), name.into()),
             None => (
                 alloc::format!("{:?}", r.method).to_ascii_uppercase(),
-                r.port,
                 names.pattern(r.path, r.cut),
             ),
+        };
+        let key = Key {
+            method,
+            port: r.port,
+            domain: r.domain.into(),
+            program: r.program.into(),
+            path,
         };
         self.0.entry(key).or_default().add(r);
     }
@@ -265,7 +283,14 @@ impl Digest {
             for (_, g) in all.drain(TOP * 2..) {
                 rest.merge(g);
             }
-            all.push((("-".into(), 0, OTHER.into()), rest));
+            let key = Key {
+                method: "-".into(),
+                port: 0,
+                domain: String::new(),
+                program: String::new(),
+                path: OTHER.into(),
+            };
+            all.push((key, rest));
         }
         all
     }
@@ -297,6 +322,8 @@ mod tests {
         Finished {
             method: Method::Get,
             port: 80,
+            domain: "",
+            program: "app",
             status,
             completed: true,
             total_us,
@@ -386,12 +413,24 @@ mod tests {
         d.add(&mut names, &done("/secret-one", 404, [1, 0, 0, 2, 3, 4, 5], 6));
         d.add(&mut names, &done("/secret-two", 429, [1, 0, 0, 0, 0, 0, 0], 6));
         d.add(&mut names, &done("/login", 401, [1, 0, 0, 2, 3, 4, 5], 6));
-        let paths: Vec<String> = d.top().into_iter().map(|((_, _, p), _)| p).collect();
+        let paths: Vec<String> = d.top().into_iter().map(|(key, _)| key.path).collect();
         assert_eq!(paths.len(), 3);
         for p in [NOT_FOUND, REFUSED, "/login"] {
             assert!(paths.iter().any(|x| x == p), "{p}: {paths:?}");
         }
         assert_eq!(names.count, 1);
+    }
+
+    #[test]
+    fn domains_and_programs_are_told_apart() {
+        let (mut names, mut d) = (Names::default(), Digest::default());
+        for (domain, program) in [("a.example", "app"), ("b.example", "app"), ("b.example", "api"), ("a.example", "app")] {
+            d.add(&mut names, &Finished { domain, program, ..done("/", 200, [0; MARKS], 5) });
+        }
+        let mut seen: Vec<_> = d.top().into_iter().map(|(k, g)| (k.domain, k.program, g.requests)).collect();
+        seen.sort();
+        let want = [("a.example", "app", 2), ("b.example", "api", 1), ("b.example", "app", 1)];
+        assert_eq!(seen, want.map(|(d, p, n)| (d.into(), p.into(), n)));
     }
 
     #[test]
@@ -408,8 +447,8 @@ mod tests {
         d.add(&mut names, &done("/report", 200, [0; MARKS], 90_000));
         let top = d.top();
         assert_eq!(top.len(), TOP * 2 + 1);
-        assert!(top.iter().any(|((_, _, p), _)| p == "/report"));
-        assert_eq!(top.last().unwrap().0.2, OTHER);
+        assert!(top.iter().any(|(key, _)| key.path == "/report"));
+        assert_eq!(top.last().unwrap().0.path, OTHER);
         assert_eq!(top.iter().map(|(_, g)| g.requests).sum::<u32>(), 20_001);
         assert_eq!(top.iter().flat_map(|(_, g)| g.latency()).map(|(_, n)| n).sum::<u32>(), 20_001);
     }

@@ -685,6 +685,10 @@ pub struct Report {
     pub status: Option<(Option<u16>, bool)>,
     /// Фазы: мкс от начала запроса, 0 — не было.
     pub phases: [u32; PHASES],
+    /// Метка сервера манифеста (`Server::tag`), 0 — не выбран.
+    pub server: u32,
+    /// Порт программы, которой достался запрос, 0 — ответила входная точка.
+    pub target: u16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -718,7 +722,7 @@ impl From<Verdict> for Outcome {
 }
 
 impl Report {
-    pub const SIZE: usize = METRICS.len() + 9 + 9 + 1 + 4 + 4 * PHASES;
+    pub const SIZE: usize = METRICS.len() + 9 + 9 + 1 + 4 + 4 * PHASES + 4 + 2;
 
     pub fn mark(&mut self, phase: Phase, at: u32) {
         self.phases[phase as usize] = at.max(1);
@@ -742,6 +746,8 @@ impl Report {
         p.bytes(&status.unwrap_or(0).to_le_bytes());
         p.u8(self.suspect.map_or(0, |ok| 1 + u8::from(ok)));
         self.phases.iter().for_each(|&at| p.u32(at));
+        p.u32(self.server);
+        p.bytes(&self.target.to_le_bytes());
     }
 
     pub fn get(b: &[u8]) -> Option<Self> {
@@ -778,6 +784,8 @@ impl Report {
                 seen & 2 != 0,
             )),
             phases,
+            server: g.u32()?,
+            target: u16::from_le_bytes(g.bytes(2)?.try_into().ok()?),
         })
     }
 }
@@ -1076,6 +1084,8 @@ mod tests {
             suspect: Some(false),
             answered: Some(true),
             status: Some((Some(502), false)),
+            server: 0x0102_0304,
+            target: 3000,
             ..Report::default()
         };
         METRICS.iter().for_each(|m| report.counts.count(*m));
