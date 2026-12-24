@@ -119,6 +119,7 @@ impl Core {
     pub fn address(&self, to: &To, schemes: &[&str]) -> Res<String> {
         match to {
             To::Url(url) => self.fill(url, true),
+            To::Any(_) => Err("the host is named by the program".into()),
             To::Secret(name) => {
                 let url = self.secret(name)?;
                 if policy::is_url(&url, schemes) {

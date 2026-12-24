@@ -185,7 +185,7 @@ listen = 7001
 channels = ["events"]
 
 [channel.events]
-to = "https://gateway.discord.gg"    # https, not wss
+to = "https://*.discord.gg"          # https, not wss
 overflow = "refuse"
 
 [allow.open]
@@ -203,6 +203,14 @@ fields = ["op", "d.token", "d.intents", "d.properties.*"]
 values = ["op=2", "d.token={discord_token}"]
 per_day = 900
 
+[allow.resume]
+channel = "events"
+request = "SEND /"
+body = "json"
+fields = ["op", "d.token", "d.session_id", "d.seq"]
+values = ["op=6", "d.token={discord_token}"]
+per_day = 900
+
 [allow.heartbeat]
 channel = "events"
 request = "SEND /"
@@ -212,11 +220,10 @@ values = ["op=1"]
 per_minute = 10
 ```
 
-- Connect to `ws://127.0.0.1:7001/events/?v=10&encoding=json` and write the text
-  `{discord_token}` where the token should be.
-- After a disconnect, connect to the same address and send `identify` again. The
-  address from `resume_gateway_url` is another host, and the application cannot
-  go there.
+- Connect to `ws://127.0.0.1:7001/events/gateway.discord.gg/?v=10&encoding=json`
+  and write the text `{discord_token}` where the token should be.
+- After a disconnect, take the host from `resume_gateway_url`, connect to
+  `ws://127.0.0.1:7001/events/HOST/?v=10&encoding=json` and send `resume`.
 - A library that takes the address of the gateway from Discord itself will not
   work without changing that address.
 - Leave `compress` out: a packed message cannot be checked for the key.
@@ -566,6 +573,8 @@ the log with its reason.
 - **Long-lived connections other than WebSocket**, and HTTP/2 (gRPC).
 - **Uploads over 64 MiB**, also in parts. Where the service accepts a link to a
   file, send the link.
+- **Links to any address on the internet.** Redirects and links work for
+  [the hosts you name](technical/EGRESS.md#files-on-other-hosts).
 - **Signatures with a private key** (RSA, ECDSA) for every request.
 - **An OAuth sign-in page.** The gateway works for one user whose refresh token
   you give it; it does not sign in the users of your application.

@@ -8,7 +8,7 @@ HTTPS с ключом и сертификатом OUTDIR/server.pem. Кажды�
 из формы. /v1/echo возвращает заголовки запроса, как отладочный адрес.
 /v1/stream шлёт событие, через 3 секунды — второе. /token выдаёт токен по
 запросу, подписанному ключом OUTDIR/account.pub. /bucket/… — хранилище с
-подписью AWS SigV4, ключ — в OUTDIR/aws_key. /live — WebSocket: каждое
+подписью AWS SigV4, ключ — в OUTDIR/aws_key. /go/ХОСТ/ПУТЬ перенаправляет на https://ХОСТ/ПУТЬ. /live — WebSocket: каждое
 сообщение — тоже строка в OUTDIR/requests, ответ — его op; на op 5 — 300 КБ, на
 op 9 — присланное целиком. `client` — имя из сертификата клиента. Пока есть файл OUTDIR/down —
 503, и запрос пишется в OUTDIR/refused.
@@ -152,6 +152,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply = {"peak": peak}
         if self.path == "/v1/echo":
             reply = seen["headers"]
+        elif self.path.startswith("/go/"):
+            code, reply = 302, {}
         elif self.path == "/token":
             code, reply = token(body)
         elif self.path.startswith("/bucket/"):
@@ -161,6 +163,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(reply)))
         self.send_header("ETag", '"v1"')
+        if code == 302:
+            self.send_header("Location", "https://" + self.path.removeprefix("/go/"))
         self.end_headers()
         self.wfile.write(reply)
 

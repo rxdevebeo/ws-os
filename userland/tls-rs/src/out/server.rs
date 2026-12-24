@@ -515,10 +515,25 @@ fn forward(
         wait_s,
         stream: by_parts,
         writers,
+        follow,
         ..
     } = &c.kind
     else {
         return Err(Denied::new(503, "no channel"));
+    };
+    // `/КАНАЛ/ХОСТ/ПУТЬ`: правила сравнивают путь после хоста.
+    let (host, rest) = match to {
+        To::Any(domain) => {
+            let (host, path) = split(rest);
+            if !policy::host_matches(domain, host) {
+                return Err(Denied::new(
+                    403,
+                    format!("the path is /CHANNEL/HOST/PATH, the host is {domain}"),
+                ));
+            }
+            (Some(host), if path.is_empty() { "/" } else { path })
+        }
+        _ => (None, rest),
     };
     let (rule, charge, kind) = if rules.is_empty() {
         only_post(r, rest)?;
@@ -609,9 +624,12 @@ fn forward(
         let own = rule.headers.iter();
         headers.extend(own.map(|(name, value)| (name.as_str(), value.as_str())));
     }
-    let mut url = core
-        .address(to, &["https://", "http://127.0.0.1:"])
-        .map_err(no_key)?;
+    let mut url = match host {
+        Some(host) => format!("https://{host}"),
+        None => core
+            .address(to, &["https://", "http://127.0.0.1:"])
+            .map_err(no_key)?,
+    };
     if rule.is_some() {
         url = join(&url, rest);
     }
@@ -638,6 +656,8 @@ fn forward(
     headers.extend(signature.iter().map(|(n, v)| (n.as_str(), v.as_str())));
     let limits = Limits {
         silence: Duration::from_secs(*wait_s),
+        // Хост назвала программа: частную сеть она так не достанет.
+        public_only: host.is_some(),
         ..Limits::default()
     };
     // Всё, что может отказать до отправки, позади.
@@ -653,6 +673,16 @@ fn forward(
         let e = String::from(e);
         say!("{}: {shown}: {e}", c.name);
         Denied::new(502, "no answer from the provider")
+    };
+    let hops = Hops {
+        core,
+        c,
+        follow,
+        hidden: &hidden,
+        shown: &shown,
+        // Ключи, постоянные заголовки и подпись другому хосту не идут.
+        headers: asked.iter().map(|(n, v)| (*n, v.as_str())).collect(),
+        method,
     };
     if let Some((rule, key)) = socket {
         let own_key = ws::new_key().map_err(no_key)?;
@@ -711,7 +741,7 @@ fn forward(
             deadline: STREAM_TIME,
             ..limits
         };
-        let reply = http
+        let mut reply = http
             .begin(method, &url, &headers, body, limits)
             .map_err(no_answer)?;
         say!("{}: {shown}: {}", c.name, reply.head.status);
@@ -719,6 +749,17 @@ fn forward(
             core.unauthorized(c);
         }
         let mut told = reader(&reply.head);
+        for _ in 0..MAX_HOPS {
+            let Some(url) = hops.next(&reply.head)? else {
+                break;
+            };
+            reply = core
+                .http
+                .begin(method, &url, &hops.headers, None, hops.limits(limits))
+                .map_err(|e| hops.failed(e))?;
+            // Расход называет поставщик, а не хранилище файлов.
+            told = no_reader();
+        }
         let head = r.method == Method::Head;
         if relay(core, c, reply, &hidden, head, stream, |part| {
             told.feed(part)
@@ -727,7 +768,7 @@ fn forward(
         }
         return Ok(());
     }
-    let answer = http
+    let mut answer = http
         .request_within(method, &url, &headers, body, limits)
         .map_err(no_answer)?;
     say!("{}: {shown}: {}", c.name, answer.status);
@@ -735,6 +776,16 @@ fn forward(
         core.unauthorized(c);
     }
     let mut told = reader(&answer);
+    for _ in 0..MAX_HOPS {
+        let Some(url) = hops.next(&answer)? else {
+            break;
+        };
+        answer = core
+            .http
+            .request_within(method, &url, &hops.headers, None, hops.limits(limits))
+            .map_err(|e| hops.failed(e))?;
+        told = no_reader();
+    }
     told.feed(&answer.body);
     settle(told);
     // Отладочный адрес поставщика, который возвращает заголовки, выдал бы
@@ -753,6 +804,72 @@ fn forward(
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(&answer.body));
     Ok(())
+}
+
+/// Перенаправлений подряд.
+const MAX_HOPS: usize = 3;
+
+/// Перенаправления `GET` и `HEAD` на хосты из `follow`: файл часто лежит не у
+/// самого поставщика, а программе туда хода нет.
+struct Hops<'a> {
+    core: &'a Core,
+    c: &'a Channel,
+    follow: &'a [String],
+    hidden: &'a [String],
+    shown: &'a str,
+    /// Заголовки программы из `forward`, например `Range`.
+    headers: Vec<(&'a str, &'a str)>,
+    method: &'a str,
+}
+
+impl Hops<'_> {
+    /// Куда идти дальше; `None` — этот ответ и есть последний.
+    fn next(&self, answer: &https::Resp) -> Result<Option<String>, Denied> {
+        if !matches!(answer.status, 301 | 302 | 303 | 307 | 308)
+            || !matches!(self.method, "GET" | "HEAD")
+        {
+            return Ok(None);
+        }
+        let Some((url, host)) = answer.header("location").and_then(|to| {
+            let url = to.split('#').next()?;
+            let host = url.strip_prefix("https://")?.split(['/', '?']).next()?;
+            Some((url, host))
+        }) else {
+            return Ok(None);
+        };
+        if !self.follow.iter().any(|f| policy::host_matches(f, host)) {
+            return Ok(None);
+        }
+        if leaks(self.hidden, url.as_bytes()) {
+            return Err(withheld(self.core, self.c));
+        }
+        say!("{}: {}: {}: on to {host}", self.c.name, self.shown, answer.status);
+        Ok(Some(match url.split_once('?') {
+            // Без `/` строка запроса попала бы в имя хоста.
+            Some((base, query)) if base.len() == "https://".len() + host.len() => {
+                format!("{base}/?{query}")
+            }
+            _ => url.into(),
+        }))
+    }
+
+    /// Адрес назвал чужой ответ: частную сеть он не откроет.
+    fn limits(&self, limits: Limits) -> Limits {
+        Limits {
+            public_only: true,
+            ..limits
+        }
+    }
+
+    fn failed(&self, e: https::Failed) -> Denied {
+        say!("{}: {}: {}", self.c.name, self.shown, String::from(e));
+        Denied::new(502, "no answer from the host of the redirect")
+    }
+}
+
+/// Расхода в этом ответе не ищут.
+fn no_reader() -> actual::Reader<'static> {
+    actual::Reader::new(std::iter::empty(), "")
 }
 
 /// Есть ли в тексте ключ канала.
@@ -2093,6 +2210,86 @@ fields = ["q"]
             "{}",
             sent[0]
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Перенаправление: на названный хост шлюз идёт сам и с ключом в адресе не
+    /// идёт никуда. Имя `cdn.test` не находится — дальше первого шага тут
+    /// видно только решение, весь путь проходит tools/test-out.sh.
+    #[test]
+    fn redirects_go_only_to_the_named_hosts() {
+        for stream in [false, true] {
+            let dir = scratch("follow");
+            let to = |status: &str, url: &str| {
+                format!("HTTP/1.1 {status} -\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n")
+            };
+            let server = upstream(vec![
+                to("302", "https://a.cdn.test/f"),
+                to("302", "https://a.cdn.test/f?key=s3cret"),
+                to("302", "https://cdn.test/f"),
+                to("302", "http://a.cdn.test/f"),
+                to("302", "https://a.cdn.test:8443/f"),
+                to("302", "https://a.cdn.test@evil.test/f"),
+                to("302", "https://a.cdn.test.evil.test/f"),
+                to("302", "/f"),
+                to("200", "https://a.cdn.test/f"),
+                to("307", "https://a.cdn.test/f"),
+            ]);
+            let core = test_core(
+                &dir,
+                &format!(
+                    "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\nto = \"{}\"\nsecret = \"k\"\noverflow = \"refuse\"\nstream = {stream}\nfollow = [\"*.cdn.test\"]\n[allow.get]\nchannel = \"c\"\nrequest = \"GET /x\"\n[allow.post]\nchannel = \"c\"\nrequest = \"POST /x\"\nper_day = 5\n",
+                    server.url
+                ),
+            );
+            std::fs::write(dir.join("secrets/k"), "s3cret").unwrap();
+            let gate = Arc::new(Gate::new(core, &dir.display().to_string()));
+            let get = |method: &str| {
+                ask(&gate, 0, &format!("{method} /c/x HTTP/1.1\r\nHost: out\r\nContent-Length: 0\r\n\r\n"))
+            };
+            let answer = get("GET");
+            assert!(answer.contains("no answer from the host of the redirect"), "{answer}");
+            let answer = get("GET");
+            assert!(answer.contains("the answer contains the key"), "{answer}");
+            for _ in 0..6 {
+                let answer = get("GET");
+                assert!(answer.starts_with("HTTP/1.1 302 "), "{answer}");
+                assert!(answer.contains("X-Redirect-Location: "), "{answer}");
+            }
+            assert!(get("GET").starts_with("HTTP/1.1 200 "));
+            assert!(get("POST").starts_with("HTTP/1.1 307 "));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// `to = "https://*.ДОМЕН"`: хост — первая часть пути, правила — для
+    /// остального.
+    #[test]
+    fn a_channel_of_a_domain_takes_the_host_from_the_path() {
+        let dir = scratch("domain");
+        let core = test_core(
+            &dir,
+            "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[channel.c]\nto = \"https://*.cdn.test\"\noverflow = \"refuse\"\n[allow.get]\nchannel = \"c\"\nrequest = \"GET /x\"\n",
+        );
+        let gate = Gate::new(core, &dir.display().to_string());
+        for (path, want) in [
+            ("/c/a.cdn.test/x", "no answer from the provider"),
+            ("/c/A.b.CDN.test/x", "no answer from the provider"),
+            ("/c/a.cdn.test/y", "\"error\""),
+            ("/c/a.cdn.test", "\"error\""),
+            ("/c/cdn.test/x", "the host is *.cdn.test"),
+            ("/c/evil.test/x", "the host is *.cdn.test"),
+            ("/c/a.cdn.test:22/x", "the host is *.cdn.test"),
+            ("/c/a@b.cdn.test/x", "the host is *.cdn.test"),
+            ("/c/.cdn.test/x", "the host is *.cdn.test"),
+            ("/c/x", "the host is *.cdn.test"),
+            ("/c", "the host is *.cdn.test"),
+        ] {
+            let out = ask(&gate, 0, &format!("GET {path} HTTP/1.1\r\nHost: out\r\n\r\n"));
+            assert!(out.contains(want), "{path}: {out}");
+            let is_sent = want.starts_with("no answer");
+            assert_eq!(out.contains(" 502 "), is_sent, "{path}: {out}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

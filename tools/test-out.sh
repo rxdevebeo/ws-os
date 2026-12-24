@@ -65,7 +65,7 @@ if [[ ${1:-} != inside ]]; then
     cat >"$rootfs/app/out.toml" <<EOF
 [app.app]
 listen = 7001
-channels = ["alerts", "mail", "hooks", "slow"]
+channels = ["alerts", "mail", "hooks", "slow", "files", "domain"]
 verify = ["webapp"]
 
 [app.other]
@@ -75,6 +75,24 @@ channels = ["slow"]
 [verify.webapp]
 secret = "mail_key"
 scheme = "telegram-mini-app"
+
+[channel.files]
+to = "https://10.0.2.2:$MOCK_PORT"
+secret = "mail_key"
+overflow = "refuse"
+follow = ["*.example.test"]
+
+[allow.file]
+channel = "files"
+request = "GET /go/*/*"
+
+[channel.domain]
+to = "https://*.example.test"
+overflow = "refuse"
+
+[allow.any]
+channel = "domain"
+request = "GET /stored/*"
 
 [channel.slow]
 to = "https://$SLOW/slow"
@@ -310,6 +328,26 @@ wait_for 30 in_log "$MOVED: points to 10.0.2.2, not to the internet" || fail "ч
 sleep 6
 [[ $(seen '"/in2"') == 1 ]] || fail "запрос ушёл на частный адрес"
 echo "ok   имя, которое стало указывать на частный адрес, не открывается"
+
+# Перенаправление: на имя из правил шлюз идёт сам и без ключа.
+got=$(ask "/files/go/$HOOK/stored")
+[[ $got == '{"id": "re_1"}'*200 ]] || fail "перенаправление: $got"
+python3 -I - "$mock/requests" "$(<"$work/config/program/out/mail_key")" <<'PY' || fail "ключ при перенаправлении"
+import json, sys
+sent = [r for r in map(json.loads, open(sys.argv[1])) if r["path"] == "/stored" or r["path"].startswith("/go/")]
+assert [r["path"] for r in sent] == ["/go/hook.example.test/stored", "/stored"], sent
+assert sys.argv[2] in json.dumps(sent[0]) and sys.argv[2] not in json.dumps(sent[1]), sent
+PY
+got=$(ask "/files/go/evil.test/stored")
+[[ $got == *302 ]] || fail "перенаправление не по правилам: $got"
+got=$(ask "/domain/$HOOK/stored/a")
+[[ $got == *200 ]] && came '"/stored/a"' || fail "хост из пути: $got"
+[[ $(ask /domain/evil.test/stored/a) == *403 ]] || fail "чужой хост принят"
+# Имя ведёт в частную сеть — не открывается ни тем, ни другим путём.
+[[ $(ask "/files/go/$MOVED/private") == *502 && $(ask "/domain/$MOVED/stored/private") == *502 ]] ||
+    fail "частный адрес открылся"
+came 'private", "headers": {"Host": "moved' && fail "запрос ушёл на частный адрес"
+echo "ok   перенаправление и хост из пути: только имена из правил, без ключа и не в частную сеть"
 
 # 5. Запрет.
 console out deny hooks "$id" | grep -q "$HOOK is denied" || fail "адрес не запрещён"

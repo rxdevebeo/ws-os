@@ -41,6 +41,8 @@ pub enum To {
     Url(String),
     /// Адрес — секрет: читается при каждой отправке.
     Secret(String),
+    /// `https://*.ДОМЕН`: хост называет программа, первой частью пути.
+    Any(String),
 }
 
 /// Как шлюз получает токен OAuth 2.0.
@@ -195,6 +197,8 @@ pub enum Kind {
         stream: bool,
         /// Предел тела запроса, байт; `None` — обычный.
         max_body: Option<usize>,
+        /// Куда шлюз сам идёт за перенаправлением: хосты и `*.ДОМЕН`.
+        follow: Vec<String>,
         /// Сколько программ пишет в канал: пределы у них поровну.
         writers: usize,
     },
@@ -641,9 +645,27 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
         ("merge", Some(_)) => return Err(at("from is kernel, output or log")),
         ("queue", None) => Kind::Queue(parse_queue(s, to)?),
         ("refuse", None) => {
-            let k = keys(&["per_minute", "per_day", "wait", "stream", "body_mib"])?;
+            let k = keys(&[
+                "per_minute",
+                "per_day",
+                "wait",
+                "stream",
+                "body_mib",
+                "follow",
+            ])?;
+            let follow = k.list("follow")?;
+            if let Some(f) = follow.iter().find(|f| !is_host_pattern(f)) {
+                return Err(at(&format!("follow: {f} is not a host name or *.DOMAIN")));
+            }
+            let any = to
+                .strip_prefix("https://")
+                .filter(|t| t.starts_with("*.") && is_host_pattern(t));
             Kind::Refuse {
-                to: address(to, &["https://", LOCAL]).ok_or_else(|| at(TO_KEYS))?,
+                follow: follow.to_vec(),
+                to: match any {
+                    Some(domain) => To::Any(domain.into()),
+                    None => address(to, &["https://", LOCAL]).ok_or_else(|| at(TO_KEYS))?,
+                },
                 rules: Vec::new(),
                 per_minute: k.count("per_minute", None)?,
                 // Нет предела — проверит `check_refuse`.
@@ -754,6 +776,13 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     {
         return Err(at("secret is sent only over https://"));
     }
+    // Хост называет программа: своим сервером в этом домене она взяла бы ключ.
+    // Подпись AWS ключа не выдаёт.
+    let is_open = matches!(&kind, Kind::Refuse { to: To::Any(_), .. });
+    let own = auth.is_some() || cert.is_some() || hmac.is_some();
+    if is_open && (own || headers.iter().any(|(_, v)| v.contains('{'))) {
+        return Err(at("the key would go to any host of the domain: name the host"));
+    }
     let dynamic = matches!(&kind, Kind::Queue(q) if q.dynamic.is_some());
     if has_key && dynamic {
         return Err(at("secret would go to every address: use sign"));
@@ -863,6 +892,34 @@ pub fn is_url(url: &str, schemes: &[&str]) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
         && url.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
+}
+
+/// Имя хоста или `*.ДОМЕН`, где домен — не меньше двух частей.
+fn is_host_pattern(text: &str) -> bool {
+    let name = text.strip_prefix("*.").unwrap_or(text);
+    is_host(name) && name.contains('.')
+}
+
+fn is_host(name: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with('-')
+            && !p.ends_with('-')
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    // Последняя часть из цифр — это адрес, а не имя.
+    let last = name.rsplit('.').next().unwrap_or("");
+    name.len() <= 253 && name.split('.').all(part) && !last.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Подходит ли хост под имя или `*.ДОМЕН`; сам домен под `*.` не подходит.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    let (host, pattern) = (host.to_ascii_lowercase(), pattern.to_ascii_lowercase());
+    is_host(&host)
+        && match pattern.strip_prefix('*') {
+            Some(tail) => host.ends_with(tail),
+            None => host == pattern,
+        }
 }
 
 fn is_secret(name: &str) -> bool {
@@ -1208,7 +1265,9 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
     };
     let at = |why: &str| Err(format!("line {}: channel {}: {why}", s.line, s.name));
     if rules.is_empty() {
-        return if *per_day == 0 {
+        return if matches!(to, To::Any(_)) {
+            at("https://*.DOMAIN needs [allow.*] rules")
+        } else if *per_day == 0 {
             at("per_day or [allow.*] rules are required")
         } else {
             Ok(())
@@ -1243,6 +1302,7 @@ fn check_refuse(c: &Channel, s: &Section) -> Result<(), String> {
     match to {
         // Путь запроса программы приписывается к этому.
         To::Url(url) if !url.split('?').next().unwrap_or("").ends_with('/') => Ok(()),
+        To::Any(_) => Ok(()),
         To::Url(_) => at("with [allow.*] rules to does not end with /"),
         // Правила пишут под известный хост: он должен быть в подписанном файле.
         To::Secret(_) => {
@@ -1427,6 +1487,36 @@ mod tests {
         let d = q.dynamic.as_ref().unwrap();
         assert_eq!((d.new_per_day, d.total, d.hold_s), (10, 500, 600));
         assert!(!d.approve);
+    }
+
+    #[test]
+    fn a_channel_of_a_domain_has_no_key() {
+        let parse = |to: &str, more: &str, allow: bool| {
+            let rule = "[allow.x]\nchannel = \"c\"\nrequest = \"GET /x\"\n";
+            Policy::parse(&format!(
+                "[app.a]\nlisten = 1\nchannels = [\"c\"]\n[channel.c]\nto = \"{to}\"\noverflow = \"refuse\"\n{more}\n{}",
+                if allow { rule } else { "" }
+            ))
+        };
+        let any = "https://*.cdn.test";
+        assert!(parse(any, "follow = [\"*.a.test\", \"b.test\"]", true).is_ok());
+        for (to, more, allow, want) in [
+            (any, "", false, "needs [allow.*] rules"),
+            (any, "secret = \"k\"", true, "name the host"),
+            (any, "headers = [\"X-Key: {k}\"]", true, "name the host"),
+            (any, "cert = \"k\"", true, "name the host"),
+            ("https://*.test", "", true, "to is https://"),
+            ("https://*.cdn.test/x", "", true, "to is https://"),
+            ("https://a.*.test", "", true, "to is https://"),
+            ("http://*.cdn.test", "", true, "to is https://"),
+            ("https://a.test", "follow = [\"*\"]", true, "follow: *"),
+            ("https://a.test", "follow = [\"*.com\"]", true, "follow: *.com"),
+            ("https://a.test", "follow = [\"10.0.0.1\"]", true, "follow: 10"),
+            ("https://a.test", "follow = [\"b.test:8443\"]", true, "follow: b"),
+        ] {
+            let e = parse(to, more, allow).unwrap_err();
+            assert!(e.contains(want), "{to} {more}: {e}");
+        }
     }
 
     #[test]

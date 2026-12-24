@@ -543,13 +543,61 @@ Addresses chosen by users of the application always get a new connection.
 
 Of the provider's headers, the application does not get `Set-Cookie` (it can
 stand in for a key), `Alt-Svc`, those about the connection, and any header with
-the key in it; the owner is warned about the last ones. Redirects are not
-followed. Their address comes as `X-Redirect-Location` instead of `Location`: a
-library would follow it by itself, and the kernel would take the forbidden
-connection for a sign of a break-in.
+the key in it; the owner is warned about the last ones. Redirects are
+followed only to [the hosts you name](#files-on-other-hosts). Any other address
+comes as `X-Redirect-Location` instead of `Location`: a library would follow it
+by itself, and the kernel would take the forbidden connection for a sign of a
+break-in.
 
 The log has the operation, the code and the reason for a refusal, without field
 values or the query string.
+
+### Files on other hosts
+
+A service often answers with a redirect to its storage or with a link to it.
+
+```toml
+[app.shop]
+listen = 7001
+channels = ["api", "storage"]
+
+[channel.api]
+to = "https://api.example.com"
+secret = "pay_key"
+overflow = "refuse"
+follow = ["files.example.com", "*.cdn.example.net"]
+
+[allow.file]
+channel = "api"
+request = "GET /files/*"
+
+[channel.storage]
+to = "https://*.cdn.example.net"
+overflow = "refuse"
+stream = true
+
+[allow.link]
+channel = "storage"
+request = "GET /*/*"
+```
+
+- **`follow`.** On a redirect of `GET` and `HEAD` to one of these hosts the
+  gateway goes there itself, up to three times in a row, and the application
+  gets the last answer. Only the headers from `forward` go along: neither the
+  key nor the headers of the channel. A redirect whose address contains the key
+  gets 502.
+- **`to = "https://*.DOMAIN"`.** The application names the host as the first
+  part of the path: `https://eu3.cdn.example.net/a/b` is
+  `http://127.0.0.1:7001/storage/eu3.cdn.example.net/a/b`. The rules see the
+  path after the host. Such a channel has no `secret`, `token`, `cert` or
+  `hmac`; `aws` is allowed, because its signature does not give the key away.
+- Only `https://` without a port, and only a name that points to the internet:
+  the gateway does not open private addresses this way.
+- `*.DOMAIN` is any name inside the domain but not the domain itself. If anyone
+  can get a name there, as in the storage of a cloud, a captured application
+  can send data to its own bucket. Name the full host where you know it. A
+  secret from `values` of a rule goes to whichever host the application chose,
+  so use it only with a domain that belongs to the provider alone.
 
 ### WebSocket
 
