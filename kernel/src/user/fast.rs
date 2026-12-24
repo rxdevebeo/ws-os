@@ -88,6 +88,10 @@ const SYS_GETCWD: u64 = 79;
 const SYS_READLINK: u64 = 89;
 const SYS_FUTEX: u64 = 202;
 const SYS_GETDENTS64: u64 = 217;
+const SYS_GETSOCKNAME: u64 = 51;
+const SYS_GETPEERNAME: u64 = 52;
+const SYS_GETSOCKOPT: u64 = 55;
+const SYS_GETRANDOM: u64 = 318;
 const SYS_OPENAT: u64 = 257;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_READLINKAT: u64 = 267;
@@ -397,6 +401,10 @@ pub fn eligible(nr: u64) -> bool {
             | SYS_MREMAP
             | SYS_SENDTO
             | SYS_RECVFROM
+            | SYS_GETSOCKNAME
+            | SYS_GETPEERNAME
+            | SYS_GETSOCKOPT
+            | SYS_GETRANDOM
             | SYS_EPOLL_WAIT
             | SYS_EPOLL_PWAIT
             | SYS_EPOLL_PWAIT2
@@ -557,6 +565,10 @@ fn call(
         SYS_SENDTO => send(proc, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8),
         SYS_WRITE => write(proc, &mem, g.rdi, g.rsi, g.rdx),
         SYS_WRITEV => writev(proc, &mem, g.rdi, g.rsi, g.rdx),
+        SYS_GETSOCKNAME => socket_name(proc, &mem, g.rdi, g.rsi, g.rdx, false),
+        SYS_GETPEERNAME => socket_name(proc, &mem, g.rdi, g.rsi, g.rdx, true),
+        SYS_GETSOCKOPT => getsockopt(proc, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8),
+        SYS_GETRANDOM => getrandom(&mem, g.rdi, g.rsi, g.rdx),
         SYS_MREMAP => mremap(proc, g.rdi, g.rsi, g.rdx, g.r10),
         SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
             let timeout = if (g.r10 as i32) < 0 {
@@ -848,11 +860,117 @@ fn buffer(len: usize) -> Option<Vec<u8>> {
     data
 }
 
-/// write в соединение или eventfd.
+/// Больше за один вызов в лог отсюда не пишется.
+const MAX_LOG: usize = 4096;
+
+/// Запись частей в лог (stdout и stderr программы) одним куском.
+fn write_log(
+    proc: &Process,
+    mem: &Mem,
+    f: &OpenFile,
+    stream: super::Stream,
+    parts: impl Iterator<Item = (u64, u64)> + Clone,
+) -> Option<i64> {
+    let total = parts
+        .clone()
+        .fold(0u64, |sum, (_, len)| sum.saturating_add(len));
+    if total > MAX_LOG as u64 || f.check_access(true, false).is_err() {
+        return None;
+    }
+    let mut text = buffer(total as usize)?;
+    let mut at = 0;
+    for (base, len) in parts {
+        let end = at + len as usize;
+        if !mem.read(base, &mut text[at..end]) {
+            return None;
+        }
+        at = end;
+    }
+    proc.output(stream, &text);
+    Some(total as i64)
+}
+
+/// Соединение внутри машины: о нём всё известно без сети.
+fn pipe_of(f: &OpenFile) -> Option<&socket::Socket> {
+    match &f.kind {
+        FileKind::Socket(s) if s.is_pipe() => Some(s),
+        _ => None,
+    }
+}
+
+/// `value` по адресу `addr`, в `lenp` — `len` (было — место программы).
+fn put_sized(mem: &Mem, addr: u64, lenp: u64, value: &[u8], full: bool) -> Option<i64> {
+    let mut cap = [0u8; 4];
+    if addr == 0 || !mem.read(lenp, &mut cap) || !mem.writable(lenp, 4) {
+        return None;
+    }
+    let cap = usize::try_from(i32::from_le_bytes(cap)).ok()?;
+    let n = cap.min(value.len());
+    let len = if full { value.len() } else { n };
+    (mem.write(addr, &value[..n]) && mem.write(lenp, &(len as u32).to_le_bytes())).then_some(0)
+}
+
+/// getsockname и getpeername; в `lenp` — полный размер адреса.
+fn socket_name(
+    proc: &Process,
+    mem: &Mem,
+    fd: u64,
+    addr: u64,
+    lenp: u64,
+    peer: bool,
+) -> Option<i64> {
+    let f = file(proc, fd)?;
+    let r = pipe_of(&f).and_then(|s| {
+        let (port, ip) = if peer { s.peer()? } else { s.local() };
+        put_sized(mem, addr, lenp, &socket::encode_addr(s.family, port, ip), true)
+    });
+    release(f);
+    r
+}
+
+/// getsockopt; в `lenp` — сколько записано.
+fn getsockopt(
+    proc: &Process,
+    mem: &Mem,
+    fd: u64,
+    level: u64,
+    opt: u64,
+    val: u64,
+    lenp: u64,
+) -> Option<i64> {
+    if val == 0 || lenp == 0 {
+        return None;
+    }
+    let f = file(proc, fd)?;
+    let r = pipe_of(&f).and_then(|s| match socket::option_value(s, proc.pid, level, opt) {
+        Ok((value, len)) => put_sized(mem, val, lenp, &value[..len], false),
+        Err(e) => Some(e),
+    });
+    release(f);
+    r
+}
+
+/// Ключи и номера; длиннее — на CPU 0.
+const MAX_RANDOM: usize = 256;
+
+fn getrandom(mem: &Mem, buf: u64, len: u64, flags: u64) -> Option<i64> {
+    if len > MAX_RANDOM as u64 || flags as u32 & !7 != 0 || flags & 6 == 6 {
+        return None;
+    }
+    let mut data = [0u8; MAX_RANDOM];
+    let data = &mut data[..len as usize];
+    if !mem.writable(buf, data.len()) || crate::rng::fill(data).is_err() {
+        return None;
+    }
+    mem.write(buf, data).then_some(len as i64)
+}
+
+/// write в соединение, eventfd или лог.
 fn write(proc: &Process, mem: &Mem, fd: u64, buf: u64, len: u64) -> Option<i64> {
     let f = file(proc, fd)?;
     let r = match &f.kind {
         FileKind::EventFd(e) => write_event(mem, e, buf, len),
+        FileKind::Log(stream) => write_log(proc, mem, &f, *stream, core::iter::once((buf, len))),
         _ => send_file(mem, &f, buf, len, 0),
     };
     release(f);
@@ -902,7 +1020,7 @@ fn sent(r: Result<usize, i64>, tcp: bool, flags: u64, f: &OpenFile) -> Option<i6
     }
 }
 
-/// writev в соединение: части — одной записью (терминатор TLS отдаёт
+/// writev в соединение или лог: части — одной записью (терминатор TLS отдаёт
 /// записи rustls так).
 fn writev(proc: &Process, mem: &Mem, fd: u64, iov: u64, count: u64) -> Option<i64> {
     if count > 1024 {
@@ -910,7 +1028,10 @@ fn writev(proc: &Process, mem: &Mem, fd: u64, iov: u64, count: u64) -> Option<i6
     }
     let f = file(proc, fd)?;
     let r = (|| {
-        let (s, tcp) = stream_socket(&f)?;
+        let to = match &f.kind {
+            FileKind::Log(stream) => Err(*stream),
+            _ => Ok(stream_socket(&f)?),
+        };
         // Список частей — один снимок: программа может менять его на ходу.
         // Длиннее, чем шлёт rustls, — редкость.
         let mut few = [0u8; 64 * 16];
@@ -932,6 +1053,10 @@ fn writev(proc: &Process, mem: &Mem, fd: u64, iov: u64, count: u64) -> Option<i6
                     u64::from_le_bytes(c[8..].try_into().unwrap()),
                 )
             })
+        };
+        let (s, tcp) = match to {
+            Ok(to) => to,
+            Err(stream) => return write_log(proc, mem, &f, stream, parts()),
         };
         let total = parts().fold(0u64, |sum, (_, len)| sum.saturating_add(len));
         if total == 0 {

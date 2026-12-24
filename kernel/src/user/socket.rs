@@ -3469,20 +3469,30 @@ pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp:
     if val == 0 || lenp == 0 {
         return -EFAULT;
     }
-    let s = as_socket(&f);
-    if let Err(e) = readable_option(s, level, opt) {
-        return e;
+    match option_value(as_socket(&f), t.proc.pid, level, opt) {
+        Ok((value, len)) => put_option(t, val, lenp, &value[..len]),
+        Err(e) => e,
     }
+}
+
+/// Значение параметра для [`getsockopt`] и его длина; `pid` — спрашивающего.
+pub fn option_value(
+    s: &Socket,
+    pid: u32,
+    level: u64,
+    opt: u64,
+) -> Result<([u8; 16], usize), i64> {
+    readable_option(s, level, opt)?;
+    let mut value = [0u8; 16];
     if (level, opt) == (SOL_SOCKET, SO_PEERCRED) {
         // Локальные пары создаёт сама программа, и владелец у всех один
         // (root); без соседа Linux отвечает pid 0 и uid -1.
         let pair = s.family == AF_UNIX && matches!(*s.state.lock(), State::Pipe { .. });
-        let (pid, id) = if pair { (t.proc.pid, 0) } else { (0, u32::MAX) };
-        let mut cred = [0u8; 12];
-        cred[..4].copy_from_slice(&pid.to_le_bytes());
-        cred[4..8].copy_from_slice(&id.to_le_bytes());
-        cred[8..].copy_from_slice(&id.to_le_bytes());
-        return put_option(t, val, lenp, &cred);
+        let (pid, id) = if pair { (pid, 0) } else { (0, u32::MAX) };
+        value[..4].copy_from_slice(&pid.to_le_bytes());
+        value[4..8].copy_from_slice(&id.to_le_bytes());
+        value[8..12].copy_from_slice(&id.to_le_bytes());
+        return Ok((value, 12));
     }
     if level == SOL_SOCKET && (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) {
         let us = if opt == SO_RCVTIMEO {
@@ -3491,10 +3501,9 @@ pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp:
             &s.snd_timeout_us
         }
         .load(Ordering::Relaxed);
-        let mut tv = [0u8; 16];
-        tv[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
-        tv[8..].copy_from_slice(&(us % 1_000_000).to_le_bytes());
-        return put_option(t, val, lenp, &tv);
+        value[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
+        value[8..].copy_from_slice(&(us % 1_000_000).to_le_bytes());
+        return Ok((value, 16));
     }
     let v: u32 = match (level, opt) {
         (SOL_SOCKET, SO_TYPE) => {
@@ -3524,5 +3533,6 @@ pub fn getsockopt(t: &mut Thread, fd: u64, level: u64, opt: u64, val: u64, lenp:
         (IPPROTO_TCP, TCP_KEEPCNT) => s.keep_cnt.load(Ordering::Relaxed),
         _ => 0,
     };
-    put_option(t, val, lenp, &v.to_le_bytes())
+    value[..4].copy_from_slice(&v.to_le_bytes());
+    Ok((value, 4))
 }

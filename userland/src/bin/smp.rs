@@ -38,6 +38,12 @@ const NAPS: u64 = 20_000;
 /// Обменов через eventfd, в каждом по шесть вызовов: запись, poll и чтение
 /// у двух потоков.
 const EVENTS: u64 = 5_000;
+/// Кругов по четыре вызова: случайные байты, адрес и вид сокета, запись в лог.
+const QUERIES: u64 = 5_000;
+const SYS_SOCKETPAIR: usize = 53;
+const SYS_GETSOCKNAME: usize = 51;
+const SYS_GETSOCKOPT: usize = 55;
+const SYS_GETRANDOM: usize = 318;
 const SYS_WRITE: usize = 1;
 const SYS_POLL: usize = 7;
 const SYS_SCHED_YIELD: usize = 24;
@@ -116,6 +122,50 @@ fn event_error(ok: bool) {
     if !ok {
         EVENT_ERRORS.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+fn queries() {
+    let mut pair = [0u32; 2];
+    // SAFETY: AF_UNIX, SOCK_STREAM, место под два номера.
+    let made = unsafe { syscall6(SYS_SOCKETPAIR, 1, 1, 0, pair.as_mut_ptr() as usize, 0, 0) };
+    check(made == 0, b"socketpair");
+    let fd = pair[0] as usize;
+    let (mut errors, mut last) = (0u64, [0u64; 2]);
+    for _ in 0..QUERIES {
+        let mut random = [0u64; 2];
+        let mut name = [0u16; 14];
+        let (mut name_len, mut kind, mut kind_len) = (28u32, 0u32, 4u32);
+        // SAFETY: буферы на стеке, их размеры переданы.
+        let r = unsafe {
+            [
+                syscall3(SYS_GETRANDOM, random.as_mut_ptr() as usize, 16, 0),
+                syscall3(
+                    SYS_GETSOCKNAME,
+                    fd,
+                    name.as_mut_ptr() as usize,
+                    core::ptr::addr_of_mut!(name_len) as usize,
+                ),
+                // SOL_SOCKET, SO_TYPE.
+                syscall6(
+                    SYS_GETSOCKOPT,
+                    fd,
+                    1,
+                    3,
+                    core::ptr::addr_of_mut!(kind) as usize,
+                    core::ptr::addr_of_mut!(kind_len) as usize,
+                    0,
+                ),
+                syscall3(SYS_WRITE, 1, b".".as_ptr() as usize, 1),
+            ]
+        };
+        let ok = r == [16, 0, 0, 1] && random != last && name[0] == 1 && (kind, kind_len) == (1, 4);
+        errors += u64::from(!ok);
+        last = random;
+    }
+    // SAFETY: байт на стеке.
+    unsafe { syscall3(SYS_WRITE, 1, b"\n".as_ptr() as usize, 1) };
+    check(errors == 0, b"random bytes, socket queries and log writes");
+    print_num(b"queries ", QUERIES);
 }
 
 /// Ждёт eventfd `i` через `poll`, забирает его значение.
@@ -456,6 +506,7 @@ extern "C" fn _start() -> ! {
         check(poll_in(900, -1) == (1, POLLNVAL), b"poll reports a closed descriptor");
         check(poll_in(u32::MAX, 1) == (0, 0), b"poll skips a negative descriptor");
     }
+    queries();
     // SAFETY: без аргументов.
     let yielded = (0..1_000).all(|_| unsafe { syscall3(SYS_SCHED_YIELD, 0, 0, 0) } == 0);
     check(yielded, b"sched_yield");

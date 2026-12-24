@@ -8,8 +8,8 @@
 #     от общего старта до последнего конца — не меньше 1,4 (по очереди было
 #     бы 1); XMM каждого потока цел после переходов между ядрами; futex между
 #     ядрами; срок ожидания в 1 мс, поставленный на другом ядре, будит
-#     спящее CPU 0 вовремя; короткие сны, poll и eventfd не идут
-#     через CPU 0;
+#     спящее CPU 0 вовремя; короткие сны, poll, eventfd, getrandom,
+#     вопросы о сокете и запись в лог не идут через CPU 0;
 #   - SMP=1: всё то же на одном ядре (cpus 1, ap_runs 0);
 #   - SMP=18: ядро берёт 16 и предупреждает о лишних.
 set -euo pipefail
@@ -35,7 +35,7 @@ run() {
     cpus=$(value cpus) one=$(value "one us") two=$(value "two us") par=$(value "parallel x100") late=$(value "late us")
     [[ $cpus == "$1" ]] || fail "программа видит $cpus CPU вместо $1"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после программы"
-    ap_runs=$(metric ap_runs) evictions=$(metric ap_evictions) ap_syscalls=$(metric ap_syscalls) own=$(($(value naps) + 6 * $(value events)))
+    ap_runs=$(metric ap_runs) evictions=$(metric ap_evictions) ap_syscalls=$(metric ap_syscalls) own=$(($(value naps) + 6 * $(value events) + 4 * $(value queries)))
     kill $qemu; wait $qemu 2>/dev/null || true
 }
 
@@ -43,13 +43,13 @@ run 4
 ((ap_runs > 0)) || fail "ap_runs=0: потоки не уходили на другие ядра"
 # Половина ожиданий: отдельное опаздывает и из-за занятого компьютера.
 ((late < 4000)) || fail "ожидание в 1 мс опаздывает на $late мкс: CPU 0 проспал чужой таймер"
-((ap_syscalls >= own * 9 / 10)) || fail "другие ядра выполнили $ap_syscalls вызовов, а снов, poll и eventfd было $own: они идут через CPU 0"
+((ap_syscalls >= own * 9 / 10)) || fail "другие ядра выполнили $ap_syscalls вызовов, а коротких вызовов было $own: они идут через CPU 0"
 ((evictions > 0)) || fail "ap_evictions=0: читатель не выводился из программы при подмене страницы"
 # Степень параллельности, а не «двое против одного»: скорость эмуляции
 # (TCG) плавает между запусками и внутри одного, и сравнение времени двух
 # прогонов падало и без вины ядра.
 ((par >= 140)) || fail "два потока: параллельность $((par / 100)).$((par % 100 / 10)) (двое ${two} мкс, один ${one} мкс)"
-echo "ok   smp 4: $(grep -a -o 'smp: [0-9]* CPUs.*' "$log" | head -1); TLB: 300 подмен без устаревших записей (выводов из программы $evictions); счётчик: один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)); заходов на других ядрах $ap_runs; futex между ядрами; срок 1 мс опаздывает на $late мкс; снов, poll и eventfd $own, вызовов на других ядрах $ap_syscalls"
+echo "ok   smp 4: $(grep -a -o 'smp: [0-9]* CPUs.*' "$log" | head -1); TLB: 300 подмен без устаревших записей (выводов из программы $evictions); счётчик: один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)); заходов на других ядрах $ap_runs; futex между ядрами; срок 1 мс опаздывает на $late мкс; коротких вызовов $own, вызовов на других ядрах $ap_syscalls"
 
 run 1
 ((ap_runs == 0)) || fail "ap_runs=$ap_runs на одном ядре"
