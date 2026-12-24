@@ -17,6 +17,8 @@
 #
 #   DELAYS  добавленная задержка сети, мс ("0 20"); REPEAT — повторов (5);
 #   MB      мегабайт в замере (100)
+#   WHAT    что мерить ("pg bun mysql2 bun-mysql amqp kafka"); отправка —
+#           "push-pg push-bun push-mysql2 push-bun-mysql push-amqp push-kafka"
 #
 # Ресурсы помечены wsos=backends. Платно: около 0,15 € в час; `down` обязателен.
 # Остальные переменные — как у tools/hetzner-recovery.sh.
@@ -42,8 +44,13 @@ on() { # on АДРЕС КОМАНДА: сервер с Ubuntu
         -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath="$HOME/.ssh/wsos-be-%C" -o ControlPersist=60 -i "$SSH_KEY" "root@$1" "$2"
 }
 ready() { # Ubuntu отвечает и видит частную сеть
-    for _ in $(seq 60); do
+    local n
+    # Частную карту, подключённую после загрузки, образ иногда не поднимает сам.
+    local nic='dev=$(ip -o link | awk -F": " "/state DOWN/ {print \$2; exit}"); [ -z "$dev" ] ||
+        { printf "[Match]\nName=$dev\n[Network]\nDHCP=ipv4\n" >/etc/systemd/network/60-private.network; networkctl reload; ip link set "$dev" up; }'
+    for n in $(seq 60); do
         on "$1" "ip -4 addr | grep -q $2" 2>/dev/null && return 0
+        ((n % 10)) || on "$1" "$nic" 2>/dev/null || true
         sleep 3
     done
     die "сервер $1 не готов"
@@ -142,10 +149,20 @@ bench() { # bench ИМЯ: по строке JSON на замер
     local ms i what out
     ip=$(address) db_ip=$(address db)
     for what in amqp kafka; do [[ -n ${filled:-} ]] || app "/flow?kind=$what&fill=1&mb=1" >/dev/null || die "очередь $what"; done
+    # После сбоя или перезапуска лидеры всех частей Kafka бывают у одного брокера:
+    # поток идёт одним соединением вместо трёх, и замеры не сравнить.
+    services balance || die "лидеры Kafka"
     for ms in ${DELAYS:-0 20}; do
         for ((i = 0; i < ${REPEAT:-5}; i++)); do
             for what in ${WHAT:-pg bun mysql2 bun-mysql amqp kafka}; do
                 case $what in
+                # Отправка: пачками в очередь или большими запросами в базу.
+                push-amqp | push-kafka)
+                    delay "$ms"
+                    out=$(app "/flow?kind=${what#push-}&fill=1&mb=${MB:-100}" 180) || die "$what: $out" ;;
+                push-*)
+                    delay "$ms"
+                    out=$(app "/push?driver=${what#push-}&mb=${MB:-100}" 180) || die "$what: $out" ;;
                 amqp | kafka)
                     delay 0
                     [[ $what == kafka && -n ${kafka_full:-} ]] || app "/flow?kind=$what&fill=1&mb=${MB:-100}" 120 >/dev/null || die "очередь $what"
@@ -215,5 +232,5 @@ all)
     deploy
     scenario
     ;;
-*) sed -n '2,28p' "$0"; exit 2 ;;
+*) sed -n '2,30p' "$0"; exit 2 ;;
 esac

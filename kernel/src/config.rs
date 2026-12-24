@@ -295,6 +295,20 @@ pub const TX_WIDE: usize = match option_env!("WSOS_TX_WIDE_KIB") {
     Some(s) => crate::smp::parse_u64(s) as usize * 1024,
     None => 1280 * 1024,
 };
+/// До скольких байт растёт буфер отправки соединения программы с другой машиной
+/// (`user/socket.rs`): большой `INSERT`, поток сообщений в очередь. С постоянными
+/// 64 КиБ при 20 мс уходило 3 МБ/с. `WSOS_OUT_TX_GROW_KIB=0` при сборке — не
+/// растёт (A/B на стенде).
+pub const OUT_TX_GROW: usize = match option_env!("WSOS_OUT_TX_GROW_KIB") {
+    Some(s) => crate::smp::parse_u64(s) as usize * 1024,
+    None => TX_GROW,
+};
+/// И до скольких — у дальней машины, когда отправку держит сам буфер; столько же,
+/// сколько у приёма ([`OUT_RX_WIDE`]).
+pub const OUT_TX_WIDE: usize = match option_env!("WSOS_OUT_TX_WIDE_KIB") {
+    Some(s) => crate::smp::parse_u64(s) as usize * 1024,
+    None => 4096 * 1024,
+};
 /// Пишущего будит место не меньше этого (и не больше четверти буфера), а не
 /// каждое подтверждение: иначе в сокет идут крохи, а хост обрабатывает каждый
 /// кадр отдельно. `WSOS_TX_LOW_KIB=0` при сборке — каждое (A/B на стенде).

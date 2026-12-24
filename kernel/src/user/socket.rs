@@ -1010,6 +1010,13 @@ impl Socket {
                 socket.set_rx_grow(config::OUT_RX_GROW);
                 socket.set_rx_wide(config::OUT_RX_WIDE);
             }
+            // И в другую сторону: за время пути уходит не больше буфера.
+            if config::OUT_TX_GROW > TX_BUFFER {
+                socket.set_tx_large_allowance(budget.grown_out());
+                socket.set_tx_grow(config::OUT_TX_GROW);
+                socket.set_tx_wide(config::OUT_TX_WIDE);
+                socket.set_tx_low(config::TX_LOW);
+            }
         } else {
             socket.set_ack_delay(None);
         }

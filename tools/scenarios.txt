@@ -100,6 +100,7 @@ reimage       full   data     -          tools/test-reimage.sh
 kernel-rel    full   partial  -          tools/test-kernel-release.sh
 ssh-port      full   partial  -          tools/test-ssh-port.sh
 slow-uploads  full   partial  -          tools/test-slow-uploads.sh
+out-send      full   partial  -          tools/test-out-send.sh
 long-answers  full   partial  -          tools/test-long-answers.sh
 doors         full   partial  -          tools/test-doors.sh
 live-port     full   partial  -          tools/test-live-port.sh

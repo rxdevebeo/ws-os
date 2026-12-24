@@ -232,6 +232,21 @@ async function pull(name, mb) {
     await pool.end();
   }
 }
+// То же в другую сторону: запросы по 8 МБ, на каждый сервер отвечает числом —
+// его диск в счёт не входит.
+async function push(name, mb) {
+  const pool = drivers[name](1);
+  const query = `SELECT length('${"x".repeat(8e6)}') AS n`;
+  try {
+    await pool.query("SELECT 1 AS one");
+    let bytes = 0;
+    const from = performance.now();
+    while (bytes < mb * 1e6) bytes += Number((await pool.pull(query))[0].n);
+    return { bytes, ms: Math.round(performance.now() - from) };
+  } finally {
+    await pool.end();
+  }
+}
 const FLOW = Buffer.alloc(4096, 120);
 // Мелкие сообщения RabbitMQ читает с диска по одному и упирается в свой
 // процессор (10 МБ/с): сеть видна только на крупных.
@@ -245,11 +260,12 @@ async function amqpFlow(mb, fill) {
     await ch.assertQueue(queue, { durable: true });
     if (fill) {
       await ch.purgeQueue(queue);
+      const from = performance.now();
       for (let i = 0; i < want; i++) {
         if (!ch.sendToQueue(queue, BIG)) await new Promise((r) => ch.once("drain", r));
       }
       await ch.waitForConfirms();
-      return { filled: want };
+      return { bytes: want * BIG.length, ms: Math.round(performance.now() - from) };
     }
     await ch.prefetch(2000);
     let got = 0;
@@ -276,10 +292,12 @@ async function kafkaFlow(mb, fill) {
   if (fill) {
     const producer = kafka.producer({ allowAutoTopicCreation: false });
     await producer.connect();
+    const from = performance.now();
     for (let i = 0; i < want; i += 200)
       await producer.send({ topic, acks: -1, messages: Array.from({ length: Math.min(200, want - i) }, () => ({ value: FLOW })) });
+    const ms = Math.round(performance.now() - from);
     await producer.disconnect();
-    return { filled: want };
+    return { bytes: want * FLOW.length, ms };
   }
   const consumer = kafka.consumer({ groupId: `f-${Date.now()}`, maxBytes: 10 << 20, maxBytesPerPartition: 5 << 20 });
   await consumer.connect();
@@ -343,6 +361,8 @@ async function route(url) {
     }
     case "/pull":
       return pull(q("driver"), Number(q("mb", "100")));
+    case "/push":
+      return push(q("driver"), Number(q("mb", "100")));
     case "/flow":
       return (q("kind") === "amqp" ? amqpFlow : kafkaFlow)(Number(q("mb", "100")), q("fill") === "1");
     case "/hold":

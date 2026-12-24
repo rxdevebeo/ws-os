@@ -54,6 +54,9 @@ pub struct HeapBudget {
     /// То же для буферов отправки, выросших из начального (`net/txbuf.rs`):
     /// соединение записано с начальным, большее берут только отвечающие.
     grown_tx: Arc<RxAllowance>,
+    /// И для больших буферов отправки исходящих соединений
+    /// (`config::OUT_TX_GROW`).
+    grown_out: Arc<RxAllowance>,
 }
 
 /// Куча, записанная на процессы без порта, байт.
@@ -81,6 +84,7 @@ impl HeapBudget {
             lacked: AtomicU64::new(0),
             grown: Arc::new(RxAllowance::new(most)),
             grown_tx: Arc::new(RxAllowance::new(most)),
+            grown_out: Arc::new(RxAllowance::new(most)),
             tunnels: AtomicU64::new(0),
         })
     }
@@ -103,6 +107,11 @@ impl HeapBudget {
     /// Предел выросших буферов отправки на все соединения процесса.
     pub fn grown_tx(&self) -> Arc<RxAllowance> {
         self.grown_tx.clone()
+    }
+
+    /// Предел больших буферов отправки исходящих соединений процесса.
+    pub fn grown_out(&self) -> Arc<RxAllowance> {
+        self.grown_out.clone()
     }
 
     /// `connect` не получил буферов: программа видит `ENOBUFS`, неотличимый

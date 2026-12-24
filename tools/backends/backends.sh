@@ -9,6 +9,7 @@
 #   backends.sh kill   [ИМЯ…]   SIGKILL — как сбой
 #   backends.sh topic ИМЯ [ЧАСТЕЙ]  тема с тремя копиями, min.insync.replicas=2
 #   backends.sh leader ТЕМА     номер брокера — лидера части 0
+#   backends.sh balance         лидеры частей — снова на разных брокерах
 #
 #   DATA    каталог данных
 #   LISTEN  адрес, который слушают (127.0.0.1)
@@ -170,5 +171,9 @@ leader)
     "$java" -cp "$kafka/libs/*" org.apache.kafka.tools.TopicCommand --bootstrap-server 127.0.0.1:18072,127.0.0.1:18073,127.0.0.1:18074 \
         --describe --topic "$1" | awk '/Partition: 0/ { for (i = 1; i < NF; i++) if ($i == "Leader:") print $(i + 1) }'
     ;;
-*) sed -n '2,25p' "$self"; exit 2 ;;
+balance)
+    "$java" -cp "$kafka/libs/*" org.apache.kafka.tools.LeaderElectionCommand --bootstrap-server 127.0.0.1:18072,127.0.0.1:18073,127.0.0.1:18074 \
+        --election-type preferred --all-topic-partitions >/dev/null
+    ;;
+*) sed -n '2,26p' "$self"; exit 2 ;;
 esac
