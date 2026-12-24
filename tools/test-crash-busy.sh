@@ -9,6 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-crash-busy.XXXXXX)
 vm=
@@ -83,10 +84,10 @@ for bus in ${BUSES:-blk scsi nvme}; do
         # Сброс машины завершает QEMU (-no-reboot).
         wait "$vm" || fail "$bus, $kind: машина не сброшена"
         vm=
-        grep -aq "writer: writing" "$log" || fail "$bus, $kind: программа не писала"
-        grep -aq "$kind: deliberate" "$log" || fail "$bus, $kind: сбоя не было"
-        grep -aq "crash report: disk queue busy, resetting the disk" "$log" || fail "$bus, $kind: очередь была свободна"
-        grep -aq "crash report saved on the data volume" "$log" || fail "$bus, $kind: отчёт не записан"
+        log_has "writer: writing" || fail "$bus, $kind: программа не писала"
+        log_has "$kind: deliberate" || fail "$bus, $kind: сбоя не было"
+        log_has "crash report: disk queue busy, resetting the disk" || fail "$bus, $kind: очередь была свободна"
+        log_has "crash report saved on the data volume" || fail "$bus, $kind: отчёт не записан"
         ! grep -aq "kernel heap .* inside interrupt vector 0x2" "$log" || fail "$bus, $kind: отчёт пользуется кучей ядра"
         start plain "$bus"
         for ((i = 0; i < 120; i++)); do
@@ -97,8 +98,8 @@ for bus in ${BUSES:-blk scsi nvme}; do
         kill "$vm" 2>/dev/null || true
         wait "$vm" 2>/dev/null || true
         vm=
-        grep -aq "the previous boot ended with a kernel failure .*$kind" "$log" || fail "$bus, $kind: в отчёте нет причины"
-        grep -aq "writer: confirmed file is in place" "$log" || fail "$bus, $kind: подтверждённый файл потерян"
+        log_has "the previous boot ended with a kernel failure .*$kind" || fail "$bus, $kind: в отчёте нет причины"
+        log_has "writer: confirmed file is in place" || fail "$bus, $kind: подтверждённый файл потерян"
         echo "ok   $bus, $kind: отчёт о сбое посреди записи сохранён, том цел"
     done
 done

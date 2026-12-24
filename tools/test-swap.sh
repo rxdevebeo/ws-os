@@ -320,7 +320,7 @@ boot
 wait_log "boot: boot confirmed" 60 || fail "short-trial: загрузка не подтверждена"
 out=$(deploy crash --live) || fail "crash: $out"
 wait_log "swap: generation 0 in service again" 90 || fail "нездоровая проба не откачена: $(grep -a 'swap:\|boot:' "$log" | tail -6)"
-grep -aEq "trial release unhealthy after 20 s: .*app.*crashed" "$log" || fail "нет причины отката: $(grep -a 'swap:' "$log" | tail -3)"
+log_has "trial release unhealthy after 20 s: .*app.*crashed" || fail "нет причины отката: $(grep -a 'swap:' "$log" | tail -3)"
 for i in 1 2 3 4; do
     [[ $(get /) == slow ]] || fail "после автоотката ответ не slow: $(get / || true)"
 done

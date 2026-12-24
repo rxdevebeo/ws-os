@@ -14,6 +14,7 @@
 # Свой DNS на порту 53 — в отдельном пространстве имён сети и монтирования.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 export HOST_PORT=${HOST_PORT:-19780} FIRMWARE=${FIRMWARE:-bios}
 work=$PWD/out/test-dns
 log=$work/serial.log
@@ -159,13 +160,13 @@ tcp EACCES "001a${head}${api}0100"                                   # част�
 tcp EACCES "001a${head}${api}0100010022${head}06736563726574${api}010001" # второй — чужой
 tcp EACCES 736563726574                                              # не DNS
 [[ $(metric user_dns_denied) -ge 11 ]] || fail "user_dns_denied $(metric user_dns_denied)"
-grep -aq "DNS question about secret.evil.test: not a name in its outbound: refused" "$log" || fail "нет строки об отказе"
+log_has "DNS question about secret.evil.test: not a name in its outbound: refused" || fail "нет строки об отказе"
 # Время (pool.ntp.org) спрашивает само ядро.
 sleep 1
 grep -qv '^\(api\|big\).test \(1\|28\|65\)\( tcp\)\?$\|^other.test \|^pool.ntp.org ' "$work/hits" && fail "до сервера дошло: $(grep -v '^api.test\|^big.test\|^other.test\|^pool.ntp.org' "$work/hits" | head -3)"
 echo "ok   чужое имя, TXT, хвост — «нет» сразу, не DNS — отказ и по UDP, и по TCP, до сервера не доходят"
 
-grep -aq "any: other.test 10.0.2.9" "$log" || fail "dns:*: $(grep -a 'any: ' "$log" | tail -1)"
+log_has "any: other.test 10.0.2.9" || fail "dns:*: $(grep -a 'any: ' "$log" | tail -1)"
 echo "ok   dns:* — любые имена"
 
 read -r ok no <<<"$(get "$app/flood?name=api.test&n=900")"

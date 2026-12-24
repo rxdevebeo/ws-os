@@ -17,6 +17,7 @@
 #               SSH гостя, HTTP WS-OS (8080), HTTP-сервер cloud-init
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 
 firmware=${FIRMWARE:-bios}
 base=${HOST_PORT:-18480}
@@ -104,10 +105,10 @@ for ((i = 0; i < 120 * slow; i++)); do
     sleep 1
 done
 ((i < 120 * slow)) || fail "WS-OS не загрузилась за $((2 * slow)) мин после записи"
-grep -aq "wsos-deploy: image written and verified" "$log" || fail "нет строки о сверке записанного образа"
+log_has "wsos-deploy: image written and verified" || fail "нет строки о сверке записанного образа"
 if [[ ${STATIC:-} == 1 ]]; then
-    grep -aq "net: address from secret net/ipv4" "$log" || fail "WS-OS не взяла адрес из секрета net/ipv4"
-    grep -aq "net: manifest: ip 10.0.2.15/24, gateway 10.0.2.2" "$log" || fail "адрес из секрета не тот: $(grep -a 'net:' "$log" | tail -3)"
+    log_has "net: address from secret net/ipv4" || fail "WS-OS не взяла адрес из секрета net/ipv4"
+    log_has "net: manifest: ip 10.0.2.15/24, gateway 10.0.2.2" || fail "адрес из секрета не тот: $(grep -a 'net:' "$log" | tail -3)"
     grep -aq "net: dhcp" "$log" && fail "WS-OS спрашивала DHCP"
 fi
 curl --silent --fail --max-time 10 "http://127.0.0.1:$http_port/healthz" >/dev/null || fail "/healthz WS-OS"

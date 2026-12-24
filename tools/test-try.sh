@@ -6,6 +6,7 @@
 # Порты хоста — со сдвигом PORT_OFFSET (по умолчанию 24000).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 repo=$PWD
 off=${PORT_OFFSET:-24000}
 work=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/test-try
@@ -21,8 +22,8 @@ fail() {
 }
 start=$SECONDS
 "$repo/tools/wsos" try --once --port-offset "$off" >"$log" 2>&1 || fail "код $?"
-grep -q "http://127.0.0.1:$((3000 + off))/ answered" "$log" || fail "нет ответа"
-grep -q "wsos dev --manifest wsos.toml" "$log" || fail "не сказано, что дальше"
+log_has "http://127.0.0.1:$((3000 + off))/ answered" || fail "нет ответа"
+log_has "wsos dev --manifest wsos.toml" || fail "не сказано, что дальше"
 console=wsos-try/.wsos/try/console.log
 grep -aq "manifest: 0 programs, 0 jobs" "$console" || fail "образ не пустой"
 [[ -f wsos-try/server.js && -f wsos-try/wsos.toml ]] || fail "примера нет"

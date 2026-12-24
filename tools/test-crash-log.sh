@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-crash-log.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
@@ -14,5 +15,5 @@ FEATURES=qemu-exit,log-fault-test OUT=$work/fault.img tools/build.sh >"$work/bui
     { tail -20 "$work/build.log"; exit 1; }
 IMG=$work/fault.img timeout "${TIMEOUT:-180}" tools/qemu.sh </dev/null >"$log" 2>&1 || code=$?
 [[ $code == 33 ]] || { echo "FAIL crash-log: код QEMU $code (124 — ядро зависло), лог: $log"; exit 1; }
-grep -aq "EXCEPTION page fault" "$log" || { echo "FAIL crash-log: нет причины, лог: $log"; exit 1; }
+log_has "EXCEPTION page fault" || { echo "FAIL crash-log: нет причины, лог: $log"; exit 1; }
 echo "ok   crash-log: сбой под локом лога не мешает сбросу"

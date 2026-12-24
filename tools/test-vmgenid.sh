@@ -9,6 +9,7 @@ cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip vmgenid: нет $BUN"; exit 0; }
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-vmgenid.XXXXXX)
 export HOST_PORT=${HOST_PORT:-19880}
@@ -55,7 +56,7 @@ first=11111111-1111-1111-1111-111111111111
 truncate -s 128M "$work/data.img"
 start origin "$work/data.img" "$first"
 marker 'vmgenid app listening'
-grep -aq 'vmgenid: VM generation' "$log" || fail "ядро не нашло устройство поколения"
+log_has 'vmgenid: VM generation' || fail "ядро не нашло устройство поколения"
 [[ $(app '/mark?v=before') == before ]] || fail "запись до снимка"
 sleep 2
 python3 -I tools/qmp.py "127.0.0.1:$qmp" migrate "{\"uri\": \"exec:cat > $PWD/$work/state\"}" >/dev/null || fail "снимок"

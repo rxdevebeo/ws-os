@@ -14,6 +14,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
+source tools/log.sh
 export HOST_PORT=${HOST_PORT:-19860} FIRMWARE=${FIRMWARE:-bios}
 APP=$((HOST_PORT + 2)) QMP=$((HOST_PORT + 4)) SSH_PRIVATE=$((HOST_PORT + 5))
 LAB=$((HOST_PORT + 6)) LAB_GUEST=$((HOST_PORT + 7)) SSH_PUBLIC=$((HOST_PORT + 1))
@@ -157,7 +158,7 @@ refused() { # refused ЧТО: оба семейства — ENETUNREACH сраз
 private=(-netdev "user,id=n1,net=10.7.0.0/24,host=10.7.0.1,dhcpstart=10.7.0.50,ipv6-prefix=fd00:7::,ipv6-prefixlen=64,ipv6-host=fd00:7::1,hostfwd=tcp:127.0.0.1:$SSH_PRIVATE-10.7.0.15:22"
     -device virtio-net-pci,netdev=n1,id=nic1,mac=52:54:00:07:00:02)
 boot "${private[@]}"
-grep -aq "net: network private: mac 52-54-00-07-00-02, link up" "$log" || fail "адаптер: $(grep -a 'net: ' "$log" | tail -12)"
+log_has "net: network private: mac 52-54-00-07-00-02, link up" || fail "адаптер: $(grep -a 'net: ' "$log" | tail -12)"
 r=$(ask "ask?host=10.7.0.1")
 [[ $r == "ok db from 10.7.0.15 "* ]] || fail "база по IPv4: $r"
 r=$(ask "ask?host=fd00:7::1")
@@ -211,7 +212,7 @@ echo "ok   private-net: линк вернулся — база снова дос
 halt
 
 boot
-grep -aq "network private: no network card for it" "$log" || fail "нет строки об адаптере"
+log_has "network private: no network card for it" || fail "нет строки об адаптере"
 refused "без адаптера"
 clean "без адаптера"
 grep -aq "EXCEPTION\|panic" "$log" && fail "ошибка в логе ядра"

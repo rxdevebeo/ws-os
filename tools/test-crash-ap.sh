@@ -8,6 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-crash-ap.XXXXXX)
 vm=
@@ -66,8 +67,8 @@ for ((round = 1; round <= ${ROUNDS:-3}; round++)); do
     # Сброс машины завершает QEMU (-no-reboot).
     wait "$vm" || fail "сбой $round: машина не сброшена"
     vm=
-    grep -aq "ap-panic-test: deliberate kernel panic on CPU [1-9]" "$log" || fail "сбой $round: паники не было"
-    grep -aq "crash report saved on the data volume" "$log" || fail "сбой $round: отчёт не записан"
+    log_has "ap-panic-test: deliberate kernel panic on CPU [1-9]" || fail "сбой $round: паники не было"
+    log_has "crash report saved on the data volume" || fail "сбой $round: отчёт не записан"
     ! grep -aq "kernel heap .* inside interrupt vector 0x2" "$log" || fail "сбой $round: отчёт пользуется кучей ядра"
     start plain
     for ((i = 0; i < 60; i++)); do

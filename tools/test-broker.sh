@@ -19,6 +19,7 @@ BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip broker: нет $BUN"; exit 0; }
 tls_bin=$(tools/tls-rs.sh) || { echo "skip broker: шлюз не собрался"; exit 0; }
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-broker.XXXXXX)
 keys=$(mktemp -d)
@@ -272,7 +273,7 @@ denied 400 $pay/v1/refunds -d 'amount=1&amount=5000&currency=eur'
 denied 403 $pay/v1/payouts -d 'amount=1&currency=eur'
 denied 403 $pay/v1/balance%3Fall=1
 (($(seen) == before)) || fail "отказанное дошло до поставщика"
-grep -aq 'wsos-out: app: refused: POST /pay/v1/payouts' "$log" || fail "отказа нет в логе"
+log_has 'wsos-out: app: refused: POST /pay/v1/payouts' || fail "отказа нет в логе"
 echo "ok   сумма сверх предела, чужой путь, лишнее и повторное поле — отказ до отправки"
 
 for case in "$other $pay/v1/balance" "$other https://10.0.2.2:$MOCK_PORT/v1/balance" "$app https://10.0.2.2:$MOCK_PORT/v1/balance"; do

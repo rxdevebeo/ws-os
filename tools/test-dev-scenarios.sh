@@ -9,6 +9,7 @@
 # Порты хоста — со сдвигом PORT_OFFSET (по умолчанию 21000).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 repo=$PWD
 off=${PORT_OFFSET:-21000}
 work=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/test-dev-scenarios
@@ -74,14 +75,14 @@ if ! "$repo/tools/wsos" dev test --manifest wsos.toml --port-offset "$off" $set_
     tail -30 "$log"
     fail "набор ${set_opt:-полный}: код не 0"
 fi
-grep -q "^ok    reset .*log: " "$log" || fail "сброс: причина не показана"
-grep -q "^ok    kill .*--verify ok" "$log" || fail "kill -9: нет проверки данных"
-grep -q "^ok    reboot .*no new crashes" "$log" || fail "reboot"
-grep -q "^ok    link " "$log" || fail "обрыв сети"
+log_has "^ok    reset .*log: " || fail "сброс: причина не показана"
+log_has "^ok    kill .*--verify ok" || fail "kill -9: нет проверки данных"
+log_has "^ok    reboot .*no new crashes" || fail "reboot"
+log_has "^ok    link " || fail "обрыв сети"
 if [[ -z $set_opt ]]; then
-    grep -q "^ok    crash-loop .*recovery mode" "$log" || fail "цикл аварий"
+    log_has "^ok    crash-loop .*recovery mode" || fail "цикл аварий"
 fi
-grep -q "total: profile denials 0, outbound 0" "$log" || fail "сводка сеанса не чистая"
+log_has "total: profile denials 0, outbound 0" || fail "сводка сеанса не чистая"
 echo "ok   dev test ${set_opt:-полный}: все сценарии машины прошли за $(((SECONDS - start) / 60)) мин, запись на томе цела"
 
 # Отказ профиля в сеансе — код 1, даже если машина пережила сбои.

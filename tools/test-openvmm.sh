@@ -31,6 +31,7 @@
 #               каждой следующей машине — на 10 больше
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 
 TIMEOUT=${TIMEOUT:-60}
 [[ -x ${OPENVMM:-} ]] || { echo "skip openvmm: OPENVMM не задан"; exit 0; }
@@ -168,7 +169,7 @@ network() {
 
 volume_write() {
     local out k
-    grep -aq "volume: .*blank disk formatted" "$log" || fail "диск не размечен"
+    log_has "volume: .*blank disk formatted" || fail "диск не размечен"
     out=$(get "$app/init") || fail "/init: $out"
     for k in $(seq 1 50); do get "$app/insert?k=$k" >/dev/null || fail "вставка $k"; done
     echo "     50 транзакций, с fsync $(get "$app/bench?n=50" 60) мс каждая"
@@ -208,9 +209,9 @@ azure() {
         (($(grep -ac "azure: reported ready" "$log") >= 2)) && break
         sleep 1
     done
-    grep -aq "hyperv: the host asks to stop: stopping programs and $2" "$log" || fail "нет остановки по команде хоста"
+    log_has "hyperv: the host asks to stop: stopping programs and $2" || fail "нет остановки по команде хоста"
     if [[ $2 == "powering off" ]]; then
-        grep -aq "clean stop done" "$log" || fail "остановка не закончилась"
+        log_has "clean stop done" || fail "остановка не закончилась"
         # Не выключилась — через секунду ядро пишет об этом.
         sleep 5
         ! grep -aq "ACPI power off failed" "$log" || fail "машина не выключилась"
@@ -247,7 +248,7 @@ start() {
         sleep 1
     done
     for pattern in "UEFI bootloader started" "hypervisor Microsoft Hv" "${expect[@]}" "stage 1 complete" "$ready"; do
-        grep -aq "$pattern" "$log" || fail "нет «$pattern»"
+        log_has "$pattern" || fail "нет «$pattern»"
     done
 }
 healthy() {

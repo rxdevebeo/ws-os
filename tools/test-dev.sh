@@ -16,6 +16,7 @@
 # Порты хоста — со сдвигом PORT_OFFSET (по умолчанию 20000).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 repo=$PWD
 off=${PORT_OFFSET:-20000}
 work=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/test-dev
@@ -84,7 +85,7 @@ for ((i = 0; i < 30; i++)); do
     grep -q "machine is up" "$log" && break
     sleep 1
 done
-grep -q "machine is up" "$log" || fail "нет сообщения о запуске"
+log_has "machine is up" || fail "нет сообщения о запуске"
 [[ $(curl -sf "$url/keys") == clean ]] || fail ".wsos попал в /app"
 [[ -f .wsos/keys/release_ed25519 && -f .wsos/data.img ]] || fail "нет ключей или тома в .wsos"
 [[ $(curl -sf -X POST "$url/note") == kept ]] || fail "запись на том"
@@ -121,12 +122,12 @@ wait_for "v2 hello" 60
 (($(qemu_starts) == before)) || fail "правка кода перезагрузила машину"
 # Строка — после release confirm, а приложение отвечает уже до него.
 for _ in $(seq 30); do grep -q "redeployed live" "$log" && break; sleep 1; done
-grep -q "redeployed live" "$log" || fail "нет выкатки на ходу: $(grep 'wsos dev' "$log" | tail -5)"
+log_has "redeployed live" || fail "нет выкатки на ходу: $(grep 'wsos dev' "$log" | tail -5)"
 echo "ok   правка кода: выкачено на ходу за $((SECONDS - start)) с, без перезагрузки"
 
 printf 'garbage = [\n' >>wsos.toml
 sleep 3
-grep -q "manifest has an error, not deploying" "$log" || fail "ошибка манифеста не показана"
+log_has "manifest has an error, not deploying" || fail "ошибка манифеста не показана"
 [[ $(curl -sf "$url/") == "v2 hello" ]] || fail "после ошибки манифеста не v2"
 echo "ok   ошибка манифеста: показана с номером строки, работает прежний выпуск"
 

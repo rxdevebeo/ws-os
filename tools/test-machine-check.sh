@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-machine-check.XXXXXX)
 vm=
@@ -40,6 +41,6 @@ for cpu in 1 0; do
     ! kill -0 "$vm" 2>/dev/null || fail "CPU $cpu: машина не сброшена"
     wait "$vm" || true
     vm=
-    grep -aq "EXCEPTION machine check at rip=" "$log" || fail "CPU $cpu: нет причины в логе"
+    log_has "EXCEPTION machine check at rip=" || fail "CPU $cpu: нет причины в логе"
     echo "ok   machine-check: CPU $cpu — причина в логе, машина сброшена"
 done
