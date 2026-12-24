@@ -19,27 +19,39 @@ file_put_contents('/data/conf.php', "<?php\n\$dolibarr_main_url_root={$x('SITE_U
     . "\$dolibarr_main_data_root='/data/documents';\n\$dolibarr_main_db_host={$x('DB_HOST')};\n\$dolibarr_main_db_port='3306';\n\$dolibarr_main_db_name={$x('DB_NAME')};\n\$dolibarr_main_db_prefix='llx_';\n\$dolibarr_main_db_user={$x('DB_USER')};\n\$dolibarr_main_db_pass={$x('DB_PASSWORD')};\n"
     . "\$dolibarr_main_db_type='mysqli';\n\$dolibarr_main_db_character_set='utf8mb4';\n\$dolibarr_main_db_collation='utf8mb4_unicode_ci';\n\$dolibarr_main_authentication='dolibarr';\n\$dolibarr_main_prod='1';\n\$dolibarr_main_force_https='0';\n\$dolibarr_main_restrict_os_commands='';\n\$dolibarr_nocsrfcheck='0';\n\$dolibarr_main_instance_unique_id=" . var_export(md5(getenv('DB_PASSWORD')), true) . ";\n");
 ''')
-        # Шаги установщика Dolibarr — отдельные сценарии: таблицы, затем управляющий.
+        # Шаги установщика Dolibarr — отдельные сценарии: таблицы, управляющий, а у
+        # новой версии — обновление базы. В /data/done — версия, до которой он дошёл.
         (b.out / "_stand/step.php").write_text(r'''<?php
-if (is_file('/data/done')) { exit(0); }
-chdir('/app/dolibarr/htdocs/install');
+$to = getenv('VERSION');
 $n = $argv[1];
-$argv = $_SERVER['argv'] = $n === '2' ? ['step2.php', 'set'] : ['step5.php', '', '', 'en_US', 'set', 'root1', getenv('ADMIN_PASSWORD'), getenv('ADMIN_PASSWORD'), '444'];
+$from = is_file('/data/done') ? trim(file_get_contents('/data/done')) : '';
+$steps = $from === '' ? [
+    'tables' => ['step2.php', 'set'],
+    'admin' => ['step5.php', '', '', 'en_US', 'set', 'root1', getenv('ADMIN_PASSWORD'), getenv('ADMIN_PASSWORD'), '444'],
+] : [
+    'schema' => ['upgrade.php', $from, $to],
+    'data' => ['upgrade2.php', $from, $to],
+    'finish' => ['step5.php', $from, $to, 'en_US', 'upgrade'],
+];
+if ($from === $to || !isset($steps[$n])) { exit(0); }
+if ($from !== '') { touch('/data/documents/upgrade.unlock'); }
+chdir('/app/dolibarr/htdocs/install');
+$argv = $_SERVER['argv'] = $steps[$n];
 $_SERVER['argc'] = $argc = count($argv);
-$_SERVER['PHP_SELF'] = $_SERVER['SCRIPT_NAME'] = "/install/step$n.php";
-register_shutdown_function(function () use ($n) {
+$_SERVER['PHP_SELF'] = $_SERVER['SCRIPT_NAME'] = "/install/$argv[0]";
+register_shutdown_function(function () use ($n, $to) {
     $s = trim(preg_replace('/\s+/', ' ', strip_tags(ob_get_clean())));
-    echo "step$n: ", substr($s, -600), "\n";
-    $n === '5' && touch('/data/done');
+    echo "$n: ", substr($s, -600), "\n";
+    if ($n === 'admin' || $n === 'finish') { file_put_contents('/data/done', $to); @unlink('/data/documents/upgrade.unlock'); }
 });
 ob_start();
-require "step$n.php";
+require $argv[0];
 ''')
 
     def programs(self, v):
         p = super().programs(v)
-        step = lambda n: p["setup"] | {"command": [*p["setup"]["command"][:-1], f"/app/{self.name}/_stand/step.php", n]}
-        return {"setup": p["setup"], "tables": step("2"), "admin": step("5"), "": p[""]}
+        step = lambda n: p["setup"] | {"command": [*p["setup"]["command"][:-1], f"/app/{self.name}/_stand/step.php", n], "env": p["setup"]["env"] | {"VERSION": self.version}}
+        return {"setup": p["setup"], **{n: step(n) for n in ("tables", "admin", "schema", "data", "finish")}, "": p[""]}
 
     def setup(self, s):
         s.http.jar.clear()
