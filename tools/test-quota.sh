@@ -26,8 +26,9 @@ source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/quota.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data QEMU_REBOOT=1
 app=http://127.0.0.1:$((HOST_PORT + 2))
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
-# Строк с образцом в логе и ожидание следующей.
-seen() { grep -ac "$1" "$log" || true; }
+# Строк с образцом в логе и ожидание следующей. Только целые, до `\r`: порт
+# пишет по байтам, и число в конце строки может ещё идти.
+seen() { grep -ac "$1.*"$'\r' "$log" || true; }
 wait_log() { # образец секунд [сколько раз]
     for ((i = 0; i < $2; i++)); do
         [[ $(seen "$1") -ge ${3:-1} ]] && return 0
@@ -35,7 +36,7 @@ wait_log() { # образец секунд [сколько раз]
     done
     return 1
 }
-last() { grep -ao "$1.*" "$log" | tail -1 | tr -d '\r'; }
+last() { grep -ao "$1.*"$'\r' "$log" | tail -1 | tr -d '\r'; }
 phase() { get "/set?who=$1&do=$2" >/dev/null || fail "фаза $2 для $1"; }
 throttle() { # байт/с на запись
     qmp block_set_io_throttle "{\"device\": \"data\", \"bps\": 0, \"bps_rd\": 0, \"bps_wr\": $1, \"iops\": 0, \"iops_rd\": 0, \"iops_wr\": 0}" >/dev/null ||
