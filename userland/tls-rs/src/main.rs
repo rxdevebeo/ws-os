@@ -64,7 +64,17 @@ const MAX_QUEUED: usize = 1 << 20;
 /// чтение): после каждой записи остаток сдвигается, и с 1 МиБ загрузка файла
 /// уходила в копирование. Дальше ждёт сокет: его окно притормозит клиента.
 const MAX_REQUEST_QUEUED: usize = 64 * 1024;
+/// Одна запись TLS. Столько же читается за раз у HTTP/2.
 const CHUNK: usize = 16 * 1024;
+/// Общий буфер чтения. Записи идут входной точке пачкой: каждая порция стоит
+/// двух системных вызовов и переключения на её процесс.
+const BATCH: usize = 64 * 1024;
+
+/// Сколько читать, когда в очереди уже `queued` из `most`: вместе — не больше
+/// предела и одной записи.
+fn portion(queued: usize, most: usize) -> usize {
+    most.saturating_sub(queued).clamp(CHUNK, BATCH)
+}
 /// Сессий TLS в памяти терминатора — у клиентов без билетов.
 const SESSIONS: usize = 4096;
 /// Токены соединений потоков HTTP/2 с входной точкой (их владелец — в
@@ -373,12 +383,12 @@ fn progress(
     poll: &Poll,
     owners: &mut Owners,
     conn_id: usize,
+    buf: &mut [u8],
 ) -> bool {
     if c.h2.is_some() {
-        return progress_h2(c, cfg, stats, poll, owners, conn_id);
+        return progress_h2(c, cfg, stats, poll, owners, conn_id, buf);
     }
     let up_token = Token(conn_id * 2 + 1);
-    let mut buf = [0u8; CHUNK];
     loop {
         let mut moved = false;
         // Клиент → rustls → открытый текст.
@@ -387,7 +397,7 @@ fn progress(
             && c.to_up.len() < MAX_REQUEST_QUEUED
             && c.ready.client_read
         {
-            if !read_client(c, &mut buf) {
+            if !read_client(c, &mut buf[..portion(c.to_up.len(), MAX_REQUEST_QUEUED)]) {
                 let _ = c.tls.write_tls(&mut c.client);
                 return false;
             }
@@ -440,7 +450,7 @@ fn progress(
                     ups: HashMap::new(),
                     idle: Vec::new(),
                 }));
-                return progress_h2(c, cfg, stats, poll, owners, conn_id);
+                return progress_h2(c, cfg, stats, poll, owners, conn_id, buf);
             }
             match TcpStream::connect(cfg.upstream) {
                 Ok(mut up) => {
@@ -471,7 +481,7 @@ fn progress(
         }
         if !c.handshaking {
             while c.to_up.len() < MAX_REQUEST_QUEUED {
-                match c.tls.reader().read(&mut buf) {
+                match c.tls.reader().read(buf) {
                     Ok(0) => {
                         c.client_eof = true;
                         break;
@@ -532,14 +542,15 @@ fn progress(
                 }
                 // Программа → rustls (буфер rustls ограничен — остаток ждёт).
                 while !c.up_eof && c.to_client.len() < MAX_REPLY_QUEUED && c.ready.up_read {
-                    match up.read(&mut buf) {
+                    let part = &mut buf[..portion(c.to_client.len(), MAX_REPLY_QUEUED)];
+                    match up.read(part) {
                         Ok(0) => c.up_eof = true,
                         Ok(n) => {
-                            c.to_client.extend_from_slice(&buf[..n]);
-                            c.turn.answered(&buf[..n], Instant::now());
+                            c.to_client.extend_from_slice(&part[..n]);
+                            c.turn.answered(&part[..n], Instant::now());
                             moved = true;
                             // Короткое чтение — всё прочитано (см. `ShortRead`).
-                            if n < buf.len() && !c.up_broken {
+                            if n < part.len() && !c.up_broken {
                                 c.ready.up_read = false;
                             }
                         }
@@ -673,8 +684,8 @@ fn progress_h2(
     poll: &Poll,
     owners: &mut Owners,
     conn_id: usize,
+    buf: &mut [u8],
 ) -> bool {
-    let mut buf = [0u8; CHUNK];
     let header = proxy_header(c, cfg);
     let h = c.h2.as_mut().expect("h2");
     loop {
@@ -717,7 +728,7 @@ fn progress_h2(
             }
         }
         while reads_client && h.conn.wants_read() {
-            match c.tls.reader().read(&mut buf) {
+            match c.tls.reader().read(buf) {
                 Ok(0) => {
                     c.client_eof = true;
                     break;
@@ -1222,6 +1233,7 @@ fn main() {
     let mut events = Events::with_capacity(256);
     let mut last_line = String::new();
     let mut last_report = Instant::now();
+    let mut buf = vec![0u8; BATCH];
     let mut last_sweep = Instant::now();
     loop {
         if RELOAD.swap(false, Ordering::Relaxed) {
@@ -1435,7 +1447,7 @@ fn main() {
                 }
                 false
             } else {
-                progress(c, &cfg, &mut stats, &poll, &mut owners, id)
+                progress(c, &cfg, &mut stats, &poll, &mut owners, id, &mut buf)
             };
             if !alive {
                 let mut c = conns.remove(&id).expect("connection");
