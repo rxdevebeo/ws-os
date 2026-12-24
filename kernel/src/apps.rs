@@ -2820,27 +2820,39 @@ pub fn restart_hung(port: u16, pid: Option<u32>, why: &str) -> bool {
     true
 }
 
+/// Порт процесса и сколько секунд дать ему на остановку — по манифесту его
+/// поколения; `None` — это не программа и не идущее задание расписания или
+/// консоли (их запись в `/data` оборвал бы сброс машины).
+fn stops(proc: &user::Process) -> Option<(Option<u16>, u32)> {
+    let m = of(proc.policy.generation)?;
+    let program = m.programs.iter().find_map(|p| {
+        let mut all = instances_of(p).into_iter();
+        let (_, port) = all.find(|(name, _)| *name == proc.name)?;
+        Some((port, p.stop_timeout_s))
+    });
+    program.or_else(|| {
+        m.jobs
+            .iter()
+            .any(|j| !matches!(j.when, When::Before(_)) && j.process.name == proc.name)
+            .then_some((None, wsos_manifest::STOP_TIMEOUT_S))
+    })
+}
+
 /// Штатная остановка (перезагрузка с консоли, `boot::reboot_clean`): все
 /// программы мягко, разом; ждать — до самого долгого `stop_timeout_s`.
 /// Надзор их больше не перезапускает.
 pub async fn stop_all() {
     user::begin_shutdown();
-    let Some(m) = get() else { return };
+    if get().is_none() {
+        return;
+    }
     let mut procs: Vec<(Arc<user::Process>, Option<u16>, u64)> = Vec::new();
     let start = crate::time::uptime_us();
-    for p in &m.programs {
-        for (pname, port) in instances_of(p) {
-            if let Some(proc) = user::find_process(&pname) {
-                procs.push((proc, port, start + u64::from(p.stop_timeout_s) * 1_000_000));
-            }
-        }
-    }
-    // Идущие задания расписания и консоли — тоже: иначе их запись в `/data`
-    // оборвёт сброс машины.
-    for job in m.jobs.iter().filter(|j| !matches!(j.when, When::Before(_))) {
-        if let Some(proc) = user::find_process(&job.process.name) {
-            let limit = u64::from(wsos_manifest::STOP_TIMEOUT_S) * 1_000_000;
-            procs.push((proc, None, start + limit));
+    // Все поколения, а не только то, что в работе: посреди подмены выпуска
+    // прежнее ещё дорабатывает запросы, а новое уже могло писать на том.
+    for proc in user::alive() {
+        if let Some((port, timeout_s)) = stops(&proc) {
+            procs.push((proc, port, start + u64::from(timeout_s) * 1_000_000));
         }
     }
     if procs.is_empty() {
