@@ -136,7 +136,7 @@ Common channel keys:
 | `token` | Instead of `secret`: a token the gateway gets itself, see [Tokens](#tokens-oauth-20) |
 | `aws` | Instead of `secret`: every request is signed for AWS, see [Signatures](#signatures-aws) |
 | `cert` | A client certificate (mTLS): the name of a secret with the certificate chain and its private key in PEM, the key without a password. Works together with the other keys; a new secret works at once |
-| `hmac` | Every request is signed with HMAC, see [Signatures: HMAC](#signatures-hmac) |
+| `hmac` | Every request is signed with HMAC or a private key, see [Signatures](#signatures-hmac-and-private-keys) |
 | `headers` | Fixed headers: `["User-Agent: my-app/1", "X-Api-Key: {NAME}"]`, where `{NAME}` stands for a secret |
 | `forward` | Program headers passed to the recipient (`queue`, `refuse`) |
 
@@ -175,7 +175,7 @@ request = "GET /files"
 
 | Key | What it sets |
 | --- | --- |
-| `grant` | `client_credentials`; `service_account` for a request signed with an RSA key (RFC 7523, RS256); `refresh_token` for access on behalf of a user |
+| `grant` | `jwt`, [see below](#tokens-the-gateway-makes-jwt); `client_credentials`; `service_account` for a request signed with an RSA key (RFC 7523, RS256); `refresh_token` for access on behalf of a user |
 | `url` | Where tokens are issued: `https://…`. The `token_uri` of a key file is not used: the rules decide where the key goes. The name must be in `outbound` of the gateway |
 | `secret` | The client secret; the JSON key file with `client_email`, `private_key` and `private_key_id`; or the refresh token |
 | `scope` | Permissions, separated by spaces. Ask for the narrowest ones |
@@ -199,6 +199,46 @@ request = "GET /files"
   volume is useless without it. A new secret cancels what was kept. Restoring an
   old copy of the volume may bring back a token that no longer works; then set
   the secret again.
+
+### Tokens the gateway makes: `jwt`
+
+Some services give no token server: you sign a short token (JWT) with your
+private key yourself. The gateway does it, and the key does not leave it:
+
+```toml
+[app.shop]
+listen = 7001
+channels = ["store"]
+
+[token.store]
+grant = "jwt"
+algorithm = "ES256"
+secret = "store_key"                 # the key file, PEM
+key_id = "2X9R4HXF34"
+issuer = "57246542-96fe-1a63-e053-0824d011072a"
+audience = "appstoreconnect-v1"
+life = "15m"
+
+[channel.store]
+to = "https://api.appstoreconnect.apple.com/v1"
+token = "store"
+overflow = "refuse"
+
+[allow.apps]
+channel = "store"
+request = "GET /apps"
+```
+
+| Key | What it sets |
+| --- | --- |
+| `algorithm` | `RS256`, `PS256`, `ES256` or `EdDSA` |
+| `secret` | The private key: PEM that begins with `BEGIN PRIVATE KEY` (PKCS#8). Convert other files with `openssl pkcs8 -topk8 -nocrypt -in KEY -out KEY.pem` |
+| `key_id`, `issuer`, `subject`, `audience`, `scope` | `kid`, `iss`, `sub`, `aud` and `scope` of the token |
+| `life` | From `"1m"` to `"1d"`, `"10m"` by default. The time of issue is set 30 seconds back for clocks that are behind |
+| `params` | Other claims, as strings: `["bid=com.example.app"]` |
+
+A token is used again until shortly before its end. Services that want the
+address of each request inside the token are not covered.
 
 ## Signatures: AWS
 
@@ -252,7 +292,7 @@ per_day = 1000
   `headers` and `type`. Do not put `X-Amz-Target` in `forward`, otherwise the
   application chooses the operation.
 
-## Signatures: HMAC
+## Signatures: HMAC and private keys
 
 Exchanges, payment systems and others sign a text made of the time, the method,
 the path and the body. Each has its own order, so the rules describe it:
@@ -289,6 +329,27 @@ request = "GET /v1/balance"
 | `headers` | Headers with the time and other parts |
 | `time_field` | The field of the query string for the time; it is signed with the rest |
 | `header` or `query` | Where the signature goes: a header with `{}`, or the last field of the query string |
+
+A service may ask for a private key instead of a shared one. Then `algorithm`
+stands in place of `key` and `hash`, and the secret is a key in PEM
+(`BEGIN PRIVATE KEY`, PKCS#8):
+
+```toml
+[hmac.bank]
+secret = "bank_key"
+algorithm = "rsa-sha256"
+text = "{method}{path}{body}"
+header = "X-Signature: {}"
+output = "base64"
+```
+
+| `algorithm` | Signature |
+| --- | --- |
+| `rsa-sha256` | RSA, PKCS #1 v1.5 |
+| `rsa-pss-sha256` | RSA-PSS with a salt of 32 bytes |
+| `ecdsa-p256-sha256` | ECDSA P-256 in DER, as `openssl` writes it |
+| `ecdsa-p256-sha256-raw` | The same, 64 bytes: `r` and `s` |
+| `ed25519` | Ed25519 |
 
 An access key next to the signature is set as usual, with `secret` and `header`
 of the channel. Schemes with several rounds of hashing do not fit this template.
@@ -331,7 +392,7 @@ forge one.
 | `text` | What is signed: `{body}` (by default) and `{time}` with fixed text |
 | `time_header`, `time` | The header with the time that `text` covers, in seconds `"s"` (by default) or milliseconds `"ms"` |
 | `max_age` | Older data is refused: `"5m"` by default, `"1d"` for Telegram. Without a time the same request can be sent again: remember its number |
-| `key`, `hash`, `output` | As in [HMAC](#signatures-hmac) |
+| `key`, `hash`, `output` | As in [HMAC](#signatures-hmac-and-private-keys) |
 
 The body is at most 256 KiB. If a service gives a separate secret only for
 signatures, the program may hold that secret itself.

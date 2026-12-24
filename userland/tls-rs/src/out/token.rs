@@ -5,6 +5,7 @@
 
 use super::aws::{Creds, encoded};
 use super::policy::{Channel, Grant, Key, Token};
+use super::signer::{self, Algorithm};
 use super::{Core, json, rules, unix};
 use crate::https::{Limits, Res, find};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
@@ -277,6 +278,9 @@ impl Core {
 
     /// Токен и срок его жизни в секундах.
     fn ask(&self, rule: &Token, slot: &Slot, secret: &str) -> Result<(String, u64), Failed> {
+        if let Grant::Jwt { life_s, .. } = rule.grant {
+            return Ok((jwt(rule, secret, unix())?, life_s - EARLY));
+        }
         let refresh = match rule.grant {
             Grant::Refresh { .. } => self.refresh_token(rule, slot, secret),
             _ => String::new(),
@@ -520,6 +524,7 @@ fn request(rule: &Token, secret: &str, refresh: &str, now: u64) -> Res<Request> 
                 form.push(("scope", scope.clone()));
             }
         }
+        Grant::Jwt { .. } => return Err("this token is made here".into()),
         Grant::Account { subject } => {
             let grant = "urn:ietf:params:oauth:grant-type:jwt-bearer";
             form.push(("grant_type", grant.into()));
@@ -535,6 +540,53 @@ fn request(rule: &Token, secret: &str, refresh: &str, now: u64) -> Res<Request> 
         .map(|(n, v)| format!("{}={}", encoded(n), encoded(v)))
         .collect();
     Ok((headers, form.join("&")))
+}
+
+/// Время выдачи в JWT — раньше на столько: часы получателя могут отставать.
+const EARLY: u64 = 30;
+
+/// Токен, который шлюз подписывает сам (RFC 7519).
+fn jwt(rule: &Token, pem: &str, now: u64) -> Res<String> {
+    let Grant::Jwt {
+        algorithm,
+        key_id,
+        issuer,
+        subject,
+        audience,
+        life_s,
+    } = &rule.grant
+    else {
+        return Err("not a JWT".into());
+    };
+    let name = match algorithm {
+        Algorithm::Rsa => "RS256",
+        Algorithm::RsaPss => "PS256",
+        Algorithm::Ecdsa | Algorithm::EcdsaRaw => "ES256",
+        Algorithm::Ed25519 => "EdDSA",
+    };
+    let mut head = format!("{{\"alg\":\"{name}\",\"typ\":\"JWT\"");
+    if let Some(id) = key_id {
+        let _ = write!(head, ",\"kid\":{}", json(id));
+    }
+    head.push('}');
+    let from = now.saturating_sub(EARLY);
+    let mut claims = format!("{{\"iat\":{from},\"exp\":{}", from + life_s);
+    let own = [
+        ("iss", issuer),
+        ("sub", subject),
+        ("aud", audience),
+        ("scope", &rule.scope),
+    ];
+    let own = own.iter().filter_map(|(n, v)| Some((*n, v.as_ref()?)));
+    for (n, v) in own.chain(rule.params.iter().map(|(n, v)| (n.as_str(), v))) {
+        let _ = write!(claims, ",{}:{}", json(n), json(v));
+    }
+    claims.push('}');
+    let mut text = format!("{}.{}", url64(head.as_bytes()), url64(claims.as_bytes()));
+    let tag = signer::sign(*algorithm, &rule.secret, pem, text.as_bytes())?;
+    text.push('.');
+    text.push_str(&url64(&tag));
+    Ok(text)
 }
 
 /// Подписанный запрос сервисного аккаунта (RFC 7523, RS256). Секрет — файл
@@ -863,6 +915,45 @@ mod tests {
             "grant_type=client_credentials&scope=a%20b&audience=https%3A%2F%2Fx.test%2F"
         );
         assert!(request(&p.tokens[0], "two\nlines", "", 0).is_err());
+    }
+
+    /// Токен делается без сети и держится до срока; подпись ES256 сверена в
+    /// `signer`, здесь — что подписано.
+    #[test]
+    fn a_jwt_is_made_here() {
+        let dir = scratch("token-jwt");
+        let ec = ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"];
+        let pem = signer::tests::new_key(&dir, &ec);
+        let rules = "[app.a]\nlisten = 7001\nchannels = [\"c\"]\n[token.t]\ngrant = \"jwt\"\nalgorithm = \"ES256\"\nsecret = \"k\"\nkey_id = \"K1\"\nissuer = \"team\"\naudience = \"store-v1\"\nlife = \"20m\"\nparams = [\"bid=com.example\"]\n[channel.c]\nto = \"https://a.test/x\"\ntoken = \"t\"\noverflow = \"refuse\"\nper_day = 1\n";
+        let core = test_core(&dir, rules);
+        std::fs::write(dir.join("secrets/k"), &pem).unwrap();
+        let token = core.token(0).unwrap();
+        assert_eq!(token, core.token(0).unwrap());
+        let parts: Vec<&str> = token.split('.').collect();
+        let read = |t: &str| {
+            let t = t.replace('-', "+").replace('_', "/");
+            let pad = "=".repeat((4 - t.len() % 4) % 4);
+            base64_decode(&format!("{t}{pad}")).unwrap()
+        };
+        assert_eq!(read(parts[0]), br#"{"alg":"ES256","typ":"JWT","kid":"K1"}"#);
+        assert_eq!((parts.len(), read(parts[2]).len()), (3, 64));
+        let made = jwt(&core.policy.tokens[0], &pem, 1030).unwrap();
+        assert_eq!(
+            read(made.split('.').nth(1).unwrap()),
+            br#"{"iat":1000,"exp":2200,"iss":"team","aud":"store-v1","bid":"com.example"}"#
+        );
+        std::fs::write(dir.join("secrets/k"), "not a key").unwrap();
+        assert!(core.token(0).unwrap_err().contains("PKCS#8"));
+
+        let fails = |from: &str, to: &str| {
+            assert!(rules.contains(from));
+            super::super::policy::Policy::parse(&rules.replace(from, to)).unwrap_err()
+        };
+        assert!(fails("ES256", "HS256").contains("algorithm is RS256"));
+        assert!(fails("20m", "2d").contains("life is 1m..1d"));
+        assert!(fails("bid=", "exp=").contains("exp is set by the gateway"));
+        assert!(fails("key_id", "url").contains("unknown key url"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Подпись сверяет openssl.

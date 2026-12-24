@@ -5,6 +5,7 @@
 use super::aws;
 use super::hmac::{self, Clock, Form, Part};
 use super::rules::{self, Rule};
+use super::signer::Algorithm;
 use super::verify::{Scheme, Verify};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -63,6 +64,15 @@ pub enum Grant {
     Client { id: String, basic: bool },
     /// Сервисный аккаунт: запрос подписан ключом RSA (RFC 7523).
     Account { subject: Option<String> },
+    /// Шлюз подписывает токен сам (JWT), сервера токенов нет.
+    Jwt {
+        algorithm: Algorithm,
+        key_id: Option<String>,
+        issuer: Option<String>,
+        subject: Option<String>,
+        audience: Option<String>,
+        life_s: u64,
+    },
     /// Доступ от имени пользователя: `secret` — refresh token, `client` —
     /// секрет приложения, если он есть.
     Refresh {
@@ -96,9 +106,7 @@ pub enum AwsKey {
 pub struct Hmac {
     pub name: String,
     pub secret: String,
-    /// Запись ключа в секрете.
-    pub key: Form,
-    pub hash: Hash,
+    pub how: How,
     pub text: Vec<Part>,
     /// Запись подписи.
     pub output: Form,
@@ -107,6 +115,14 @@ pub struct Hmac {
     pub time_field: Option<String>,
     pub headers: Vec<(String, Vec<Part>)>,
     pub place: Place,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum How {
+    /// Запись ключа в секрете и хеш.
+    Hmac(Form, Hash),
+    /// Закрытый ключ: PEM в секрете.
+    Key(Algorithm),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -160,7 +176,10 @@ pub struct Channel {
 impl Channel {
     /// Уходит ли с запросом ключ: открытым текстом его не шлют.
     pub fn has_key(&self) -> bool {
-        self.auth.is_some() || self.aws.is_some() || !self.keys.is_empty()
+        self.auth.is_some()
+            || self.aws.is_some()
+            || self.hmac.is_some()
+            || !self.keys.is_empty()
     }
 }
 
@@ -758,7 +777,10 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     }
     if let Some(h) = &hmac {
         let parts = h.headers.iter().flat_map(|(_, v)| v).chain(&h.text);
-        keys.push(h.secret.clone());
+        // Закрытый ключ с запросом не уходит, искать его в ответе незачем.
+        if matches!(h.how, How::Hmac(..)) {
+            keys.push(h.secret.clone());
+        }
         keys.extend(parts.filter_map(|p| match p {
             Part::Secret(name) => Some(name.clone()),
             _ => None,
@@ -767,7 +789,11 @@ fn parse_channel(s: &Section, tokens: &[Token], signers: &Signers) -> Result<Cha
     for text in headers.iter().map(|(_, v)| v.as_str()).chain([to]) {
         keys.extend(secrets_in(text).unwrap_or_default());
     }
-    let has_key = auth.is_some() || aws.is_some() || cert.is_some() || !keys.is_empty();
+    let has_key = auth.is_some()
+        || aws.is_some()
+        || cert.is_some()
+        || hmac.is_some()
+        || !keys.is_empty();
     // Секрет не уходит открытым текстом.
     if has_key
         && ["http://", "tcp://"]
@@ -977,6 +1003,7 @@ fn parse_hmac(s: &Section) -> Result<Hmac, String> {
         s,
         &[
             "secret",
+            "algorithm",
             "key",
             "hash",
             "text",
@@ -1040,8 +1067,25 @@ fn parse_hmac(s: &Section) -> Result<Hmac, String> {
     Ok(Hmac {
         name: s.name.clone(),
         secret: secret.into(),
-        key: key_form(&k).ok_or_else(|| at("key is text, hex or base64"))?,
-        hash: hash(&k).ok_or_else(|| at("hash is sha256 or sha512"))?,
+        how: match k.str("algorithm")? {
+            None => How::Hmac(
+                key_form(&k).ok_or_else(|| at("key is text, hex or base64"))?,
+                hash(&k).ok_or_else(|| at("hash is sha256 or sha512"))?,
+            ),
+            Some(_) if k.str("key")?.is_some() || k.str("hash")?.is_some() => {
+                return Err(at("key and hash are for HMAC, algorithm is for a private key"));
+            }
+            Some("rsa-sha256") => How::Key(Algorithm::Rsa),
+            Some("rsa-pss-sha256") => How::Key(Algorithm::RsaPss),
+            Some("ecdsa-p256-sha256") => How::Key(Algorithm::Ecdsa),
+            Some("ecdsa-p256-sha256-raw") => How::Key(Algorithm::EcdsaRaw),
+            Some("ed25519") => How::Key(Algorithm::Ed25519),
+            Some(_) => {
+                return Err(at(
+                    "algorithm is rsa-sha256, rsa-pss-sha256, ecdsa-p256-sha256, ecdsa-p256-sha256-raw or ed25519",
+                ));
+            }
+        },
         text,
         output: output_form(&k).ok_or_else(|| at("output is hex or base64"))?,
         time: match k.str("time")? {
@@ -1131,14 +1175,41 @@ fn parse_token(s: &Section) -> Result<Token, String> {
                 client: client.map(str::to_string),
             }
         }
+        "jwt" => {
+            // Адреса нет: ключ никуда не уходит.
+            const OWN: [&str; 10] = [
+                "grant", "secret", "scope", "params", "algorithm", "key_id", "issuer", "subject",
+                "audience", "life",
+            ];
+            let k = Keys::new(s, &OWN)?;
+            let text = |key: &str| k.str(key).map(|v| v.map(str::to_string));
+            Grant::Jwt {
+                algorithm: match k.need("algorithm")? {
+                    "RS256" => Algorithm::Rsa,
+                    "PS256" => Algorithm::RsaPss,
+                    "ES256" => Algorithm::EcdsaRaw,
+                    "EdDSA" => Algorithm::Ed25519,
+                    _ => return Err(at("algorithm is RS256, PS256, ES256 or EdDSA")),
+                },
+                key_id: text("key_id")?,
+                issuer: text("issuer")?,
+                subject: text("subject")?,
+                audience: text("audience")?,
+                life_s: Some(k.duration("life", 600)?)
+                    .filter(|s| (60..=86400).contains(s))
+                    .ok_or_else(|| at("life is 1m..1d"))?,
+            }
+        }
         _ => {
             return Err(at(
-                "grant is client_credentials, service_account or refresh_token",
+                "grant is client_credentials, service_account, refresh_token or jwt",
             ));
         }
     };
-    let url = any.need("url")?;
-    if !is_url(url, &["https://", LOCAL]) || url.contains(['{', '}']) {
+    let is_jwt = matches!(grant, Grant::Jwt { .. });
+    let url = if is_jwt { "" } else { any.need("url")? };
+    let is_plain = is_url(url, &["https://", LOCAL]) && !url.contains(['{', '}']);
+    if !is_jwt && !is_plain {
         return Err(at("url is https://NAME[:PORT]/PATH, without secrets"));
     }
     let secret = any.need("secret")?;
@@ -1156,8 +1227,10 @@ fn parse_token(s: &Section) -> Result<Token, String> {
         "client_assertion",
         "client_assertion_type",
     ];
+    const CLAIMS: [&str; 8] = ["iss", "sub", "aud", "iat", "exp", "nbf", "jti", "scope"];
+    let own = if is_jwt { CLAIMS } else { STANDARD };
     for (i, (name, _)) in params.iter().enumerate() {
-        if STANDARD.contains(name) || params[..i].iter().any(|(n, _)| n == name) {
+        if own.contains(name) || params[..i].iter().any(|(n, _)| n == name) {
             return Err(at(&format!(
                 "params: {name} is set by the gateway or twice"
             )));
@@ -1517,6 +1590,27 @@ mod tests {
             let e = parse(to, more, allow).unwrap_err();
             assert!(e.contains(want), "{to} {more}: {e}");
         }
+    }
+
+    #[test]
+    fn the_documented_private_keys_are_valid() {
+        let doc = include_str!("../../../../docs/technical/EGRESS.md").replace("\r\n", "\n");
+        let example = |mark: &str| {
+            let found = doc.split("```toml\n").skip(1).find(|t| t.contains(mark));
+            found.unwrap().split("```").next().unwrap().to_string()
+        };
+        let p = Policy::parse(&example("grant = \"jwt\"")).unwrap();
+        assert!(matches!(p.tokens[0].grant, Grant::Jwt { life_s: 900, .. }));
+        let channel = "[app.a]\nlisten = 1\nchannels = [\"c\"]\n[channel.c]\nto = \"https://a.test\"\nhmac = \"bank\"\noverflow = \"refuse\"\nper_day = 1\n";
+        let text = format!("{channel}{}", example("algorithm = \"rsa-sha256\""));
+        let p = Policy::parse(&text).unwrap();
+        assert!(matches!(p.channels[0].hmac, Some(Hmac { how: How::Key(Algorithm::Rsa), .. })));
+        // Закрытый ключ в ответе не ищут: он не уходит.
+        assert!(p.channels[0].keys.is_empty() && p.channels[0].has_key());
+        let e = Policy::parse(&text.replace("algorithm", "hash = \"sha256\"\nalgorithm"));
+        assert!(e.unwrap_err().contains("key and hash are for HMAC"));
+        let e = Policy::parse(&text.replace("rsa-sha256", "md5"));
+        assert!(e.unwrap_err().contains("algorithm is rsa-sha256"));
     }
 
     #[test]

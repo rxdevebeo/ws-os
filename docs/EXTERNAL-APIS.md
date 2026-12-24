@@ -49,7 +49,8 @@ the release, so the application cannot change them.
 | A short-lived token (OAuth 2.0) | `token = "NAME"` and `[token.NAME]`, [see below](#example-a-service-with-oauth-20) |
 | Every request signed for AWS (S3, SES, SNS) | `aws = "NAME"` and `[aws.NAME]`, [see below](#example-files-in-s3) |
 | A client certificate (banks, some payment systems) | `cert = "NAME"`, the secret holds the certificate and its key in PEM: `cat cert.pem key.pem \| ssh HOST secret set out NAME` |
-| Every request signed with HMAC (exchanges, payment systems) | `hmac = "NAME"` and `[hmac.NAME]`, [see EGRESS.md](technical/EGRESS.md#signatures-hmac) |
+| Every request signed with HMAC or a private key (exchanges, banks, payment systems) | `hmac = "NAME"` and `[hmac.NAME]`, [see EGRESS.md](technical/EGRESS.md#signatures-hmac-and-private-keys) |
+| A token you sign with your own private key (App Store Connect) | `token = "NAME"` and `grant = "jwt"`, [see EGRESS.md](technical/EGRESS.md#tokens-the-gateway-makes-jwt) |
 | The key inside a JSON or form body | `values = ["token={NAME}"]` in `[allow.*]`; the application sends the text `{NAME}` |
 | The whole address is a secret (an incoming webhook) | `to = "secret:NAME"`, without `[allow.*]` rules |
 
@@ -575,7 +576,6 @@ the log with its reason.
   file, send the link.
 - **Links to any address on the internet.** Redirects and links work for
   [the hosts you name](technical/EGRESS.md#files-on-other-hosts).
-- **Signatures with a private key** (RSA, ECDSA) for every request.
 - **An OAuth sign-in page.** The gateway works for one user whose refresh token
   you give it; it does not sign in the users of your application.
 - **Incoming signatures made of the address and sorted fields** (Twilio) or
@@ -588,8 +588,9 @@ the log with its reason.
 
 The rules on this page are parsed by the unit tests of `wsos-out`. The tests also
 check, against a local server, keys in the path, the query string and headers,
-`final`, `wait`, `stream`, forms with files, all three ways to get a token, the AWS
-and HMAC signatures, incoming signatures, fixed headers, a client certificate and messages of a
+`final`, `wait`, `stream`, forms with files, all three ways to get a token,
+tokens and signatures with a private key, the AWS and HMAC signatures, incoming
+signatures, redirects, fixed headers, a client certificate and messages of a
 WebSocket. Not checked: the real services (Telegram, Discord,
 Google, Microsoft, AWS and roles of its machines, language model providers) and the
 libraries named above. For the AWS SDK only the format of its requests is

@@ -1,9 +1,10 @@
-//! Подпись запроса ключом HMAC (`[hmac.ИМЯ]` в правилах): биржи, платёжные
+//! Подпись запроса ключом HMAC или закрытым (`[hmac.ИМЯ]` в правилах): биржи, платёжные
 //! системы и другие API, где подписан текст из времени, метода, пути и тела.
 //! У каждого он свой, поэтому задан образцом. Ключ с запросом не уходит.
 
 use super::aws::{encoded, hex};
-use super::policy::{Hash, Hmac, Place};
+use super::policy::{Hash, Hmac, How, Place};
+use super::signer;
 use crate::https::Res;
 use ring::hmac;
 use std::time::{Duration, SystemTime};
@@ -150,25 +151,28 @@ pub fn sign(
         Ok(out)
     };
     let key = secret(&h.secret)?;
-    let key = match h.key {
-        Form::Text => Some(key.into_bytes()),
-        Form::Base64 => base64_decode(&key),
-        Form::Hex => unhex(&key),
-    }
-    .ok_or_else(|| {
-        format!(
-            "secret {}: the key is not in the form named in key",
-            h.secret
-        )
-    })?;
-    let hash = match h.hash {
-        Hash::Sha256 => hmac::HMAC_SHA256,
-        Hash::Sha512 => hmac::HMAC_SHA512,
+    let text = render(&h.text)?;
+    let tag = match h.how {
+        How::Key(algorithm) => signer::sign(algorithm, &h.secret, &key, &text)?,
+        How::Hmac(form, hash) => {
+            let key = match form {
+                Form::Text => Some(key.into_bytes()),
+                Form::Base64 => base64_decode(&key),
+                Form::Hex => unhex(&key),
+            }
+            .ok_or_else(|| {
+                format!("secret {}: the key is not in the form named in key", h.secret)
+            })?;
+            let hash = match hash {
+                Hash::Sha256 => hmac::HMAC_SHA256,
+                Hash::Sha512 => hmac::HMAC_SHA512,
+            };
+            hmac::sign(&hmac::Key::new(hash, &key), &text).as_ref().to_vec()
+        }
     };
-    let tag = hmac::sign(&hmac::Key::new(hash, &key), &render(&h.text)?);
     let tag = match h.output {
-        Form::Base64 => base64_encode(tag.as_ref(), true),
-        _ => hex(tag.as_ref()),
+        Form::Base64 => base64_encode(&tag, true),
+        _ => hex(&tag),
     };
     let mut headers = Vec::new();
     for (name, value) in &h.headers {
@@ -209,6 +213,25 @@ mod tests {
     }
 
     /// Пример из документации Binance: подпись в строке запроса.
+    /// Закрытый ключ: подписан тот же текст, что и у HMAC.
+    #[test]
+    fn a_private_key_signs_the_request() {
+        let h = hmac_of("algorithm = \"ed25519\"\ntext = \"{time}{method}{path}{body}\"\nheader = \"X-Sign: {}\"\noutput = \"base64\"");
+        // Ключ и подпись посчитаны Python (cryptography).
+        let pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n-----END PRIVATE KEY-----\n";
+        let (url, headers) = sign(
+            &h,
+            |_| Ok(pem.into()),
+            Duration::from_secs(1000),
+            "POST",
+            "https://a.test/x?y=1".into(),
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(url, "https://a.test/x?y=1");
+        assert_eq!(headers, [("X-Sign".to_string(), "Dmh0HEPwHgXOuH2Aw8AWjjx6j96Q7tzuXO8ugDsKMZ8E9qiE7gcRbpEaLO4qQgdV+S2dvZ1l7MOvJge4Dp6NAA==".to_string())]);
+    }
+
     #[test]
     fn a_query_is_signed_with_its_time() {
         let h = hmac_of(

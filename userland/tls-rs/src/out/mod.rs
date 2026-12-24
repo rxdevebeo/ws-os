@@ -22,6 +22,7 @@ pub mod queue;
 pub mod quota;
 pub mod rules;
 pub mod server;
+pub mod signer;
 pub mod sink;
 pub mod targets;
 pub mod token;
@@ -31,7 +32,7 @@ pub mod ws;
 use crate::https::{Http, Res};
 use aws::Creds;
 use owner::Owner;
-use policy::{AwsKey, Channel, Key, Policy, To};
+use policy::{AwsKey, How, Channel, Key, Policy, To};
 use quota::Store;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -205,7 +206,12 @@ impl Core {
             (Some((a, key)), _) => aws::sign(a, key, unix(), method, &url, headers, body),
             (None, Some(h)) => {
                 let body = body.map_or(&[][..], |(_, b)| b);
-                hmac::sign(h, |name| self.secret(name), hmac::now(), method, url, body)
+                let secret = |name: &str| match h.how {
+                    // PEM — это несколько строк.
+                    How::Key(_) if name == h.secret => self.raw_secret(name),
+                    _ => self.secret(name),
+                };
+                hmac::sign(h, secret, hmac::now(), method, url, body)
             }
             (None, None) => Ok((url, Vec::new())),
         }
