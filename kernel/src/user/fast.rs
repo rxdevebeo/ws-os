@@ -97,6 +97,7 @@ const SYS_NEWFSTATAT: u64 = 262;
 const SYS_READLINKAT: u64 = 267;
 const SYS_FACCESSAT: u64 = 269;
 const SYS_PPOLL: u64 = 271;
+const SYS_FCNTL: u64 = 72;
 const SYS_STATX: u64 = 332;
 const SYS_FACCESSAT2: u64 = 439;
 const SYS_CLOCK_GETTIME: u64 = 228;
@@ -416,6 +417,7 @@ pub fn eligible(nr: u64) -> bool {
             | SYS_NANOSLEEP
             | SYS_CLOCK_NANOSLEEP
             | SYS_GETPID
+            | SYS_FCNTL
             | SYS_OPEN
             | SYS_CLOSE
             | SYS_STAT
@@ -562,6 +564,7 @@ fn call(
             nanosleep(proc, sig, &mem, g.rdx, g.rsi & TIMER_ABSTIME != 0, w)
         }
         SYS_GETPID => Some(i64::from(proc.pid)),
+        SYS_FCNTL => fcntl(proc, g.rdi, g.rsi, g.rdx),
         SYS_SENDTO => send(proc, &mem, g.rdi, g.rsi, g.rdx, g.r10, g.r8),
         SYS_WRITE => write(proc, &mem, g.rdi, g.rsi, g.rdx),
         SYS_WRITEV => writev(proc, &mem, g.rdi, g.rsi, g.rdx),
@@ -772,10 +775,58 @@ fn touched(tcp: bool) {
     }
 }
 
+const MSG_PEEK: u64 = 2;
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_NOSIGNAL: u64 = 0x4000;
 /// За один вызов копируется не больше, как и на CPU 0.
 const MAX_COPY: usize = 1 << 20;
+
+/// Взгляд на первые байты соединения без чтения и без ожидания. Так PHP перед
+/// каждым запросом к базе и Redis проверяет, живо ли соединение, — по одному
+/// байту. Длинный взгляд и ожидание — на CPU 0.
+fn peek(
+    proc: &Process,
+    mem: &Mem,
+    fd: u64,
+    buf: u64,
+    len: u64,
+    flags: u64,
+    addr: u64,
+) -> Option<i64> {
+    let mut data = [0u8; 256];
+    let out = data.get_mut(..len as usize).filter(|d| !d.is_empty())?;
+    if addr != 0 || flags & !(MSG_PEEK | MSG_DONTWAIT) != 0 {
+        return None;
+    }
+    let f = file(proc, fd)?;
+    let r = stream_socket(&f)
+        .filter(|_| flags & MSG_DONTWAIT != 0 || f.nonblocking())
+        .and_then(|(s, _)| match s.recv_from(out, true) {
+            Ok((n, _)) => mem.write(buf, &out[..n]).then_some(n as i64),
+            Err(e) => Some(e),
+        });
+    release(f);
+    r
+}
+
+/// Флаги дескриптора и открытого файла. Блокировки, `F_DUPFD` и смена флагов
+/// не у сокета (`O_APPEND`) — на CPU 0.
+fn fcntl(proc: &Process, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
+    match cmd {
+        super::files::F_GETFD => proc.files.lock().cloexec(fd).map(i64::from),
+        super::files::F_GETFL | super::files::F_SETFL => {
+            let f = file(proc, fd)?;
+            let r = if cmd == super::files::F_GETFL {
+                Some(super::files::status_flags(&f))
+            } else {
+                matches!(f.kind, FileKind::Socket(_)).then(|| super::files::set_status_flags(&f, arg))
+            };
+            release(f);
+            r
+        }
+        _ => None,
+    }
+}
 
 /// recvfrom/read из соединения с входной точкой.
 #[allow(clippy::too_many_arguments)]
@@ -790,6 +841,9 @@ fn recv(
     addr: u64,
     mut w: Option<&mut Waiting>,
 ) -> Option<i64> {
+    if flags & MSG_PEEK != 0 {
+        return peek(proc, mem, fd, buf, len, flags, addr);
+    }
     // Адрес отправителя и прочие флаги — на CPU 0.
     if addr != 0 || flags & !MSG_DONTWAIT != 0 {
         return None;

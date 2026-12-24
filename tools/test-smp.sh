@@ -9,7 +9,7 @@
 #     бы 1); XMM каждого потока цел после переходов между ядрами; futex между
 #     ядрами; срок ожидания в 1 мс, поставленный на другом ядре, будит
 #     спящее CPU 0 вовремя; короткие сны, poll, eventfd, getrandom,
-#     вопросы о сокете и запись в лог не идут через CPU 0;
+#     вопросы о сокете, взгляд MSG_PEEK, флаги fcntl и запись в лог не идут через CPU 0;
 #   - SMP=1: всё то же на одном ядре (cpus 1, ap_runs 0);
 #   - SMP=34: ядро берёт 32 и предупреждает о лишних.
 set -euo pipefail
@@ -35,7 +35,7 @@ run() {
     cpus=$(value cpus) one=$(value "one us") two=$(value "two us") par=$(value "parallel x100") late=$(value "late us")
     [[ $cpus == "$1" ]] || fail "программа видит $cpus CPU вместо $1"
     curl --silent --fail --max-time 5 "$url/healthz" >/dev/null || fail "/healthz после программы"
-    ap_runs=$(metric ap_runs) evictions=$(metric ap_evictions) ap_syscalls=$(metric ap_syscalls) own=$(($(value naps) + 6 * $(value events) + 4 * $(value queries)))
+    ap_runs=$(metric ap_runs) evictions=$(metric ap_evictions) ap_syscalls=$(metric ap_syscalls) own=$(($(value naps) + 6 * $(value events) + 7 * $(value queries)))
     kill $qemu; wait $qemu 2>/dev/null || true
 }
 

@@ -1128,6 +1128,8 @@ pub struct Process {
     pub epoll_nesting: poll::Nesting,
     /// Вызовы процесса по номерам (лог при выходе).
     syscalls: syscall::Counts,
+    /// Из них выполненные CPU 0: поток ради них уходит со своего ядра.
+    syscalls_bsp: syscall::Counts,
     /// Что процессу можно (манифест, `apps.rs`).
     pub policy: crate::apps::Policy,
     /// Ядро завершило процесс, чтобы запустить снова (`restart` с консоли,
@@ -1672,6 +1674,7 @@ fn spawn_process(
         files: IrqMutex::new("process files", files),
         exit_waiters: poll::Waiters::new(),
         syscalls: syscall::Counts::new(),
+        syscalls_bsp: syscall::Counts::new(),
         restart_requested: core::sync::atomic::AtomicBool::new(false),
         exiting: core::sync::atomic::AtomicBool::new(false),
         cpu_us: core::sync::atomic::AtomicU64::new(0),
@@ -2062,6 +2065,7 @@ async fn run_thread(mut t: Thread) {
             Ran::Syscall => {
                 metrics::USER_SYSCALLS.inc();
                 t.proc.syscalls.count(t.ctx.gprs.rax);
+                t.proc.syscalls_bsp.count(t.ctx.gprs.rax);
                 // Ожидание внутри вызова (epoll_wait, poll, read, futex…)
                 // прерывается выходом процесса или сигналом: вызов отвечает
                 // EINTR или перезапускается (см. signal::deliver).
@@ -2341,7 +2345,14 @@ async fn run_thread(mut t: Thread) {
                 "{}[{}]: most frequent syscalls: {}",
                 proc.name,
                 proc.pid,
-                proc.syscalls.top(12)
+                proc.syscalls.summary(12)
+            );
+            log!(
+                "user",
+                "{}[{}]: of them on CPU 0: {}",
+                proc.name,
+                proc.pid,
+                proc.syscalls_bsp.top(12)
             );
             // Полный набор вызовов — материал для профиля в манифесте (этап 7).
             log!(

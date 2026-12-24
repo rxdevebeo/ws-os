@@ -38,9 +38,12 @@ const NAPS: u64 = 20_000;
 /// Обменов через eventfd, в каждом по шесть вызовов: запись, poll и чтение
 /// у двух потоков.
 const EVENTS: u64 = 5_000;
-/// Кругов по четыре вызова: случайные байты, адрес и вид сокета, запись в лог.
+/// Кругов по семь вызовов: случайные байты, адрес и вид сокета, запись в лог,
+/// взгляд на байт без чтения, флаги файла — спросить и поставить.
 const QUERIES: u64 = 5_000;
 const SYS_SOCKETPAIR: usize = 53;
+const SYS_RECVFROM: usize = 45;
+const SYS_FCNTL: usize = 72;
 const SYS_GETSOCKNAME: usize = 51;
 const SYS_GETSOCKOPT: usize = 55;
 const SYS_GETRANDOM: usize = 318;
@@ -130,11 +133,16 @@ fn queries() {
     let made = unsafe { syscall6(SYS_SOCKETPAIR, 1, 1, 0, pair.as_mut_ptr() as usize, 0, 0) };
     check(made == 0, b"socketpair");
     let fd = pair[0] as usize;
+    // Байт, на который ниже смотрят, не читая: так PHP проверяет соединение.
+    // SAFETY: байт в статической памяти.
+    let sent = unsafe { syscall3(SYS_WRITE, pair[1] as usize, b"p".as_ptr() as usize, 1) };
+    check(sent == 1, b"socketpair write");
     let (mut errors, mut last) = (0u64, [0u64; 2]);
     for _ in 0..QUERIES {
         let mut random = [0u64; 2];
         let mut name = [0u16; 14];
         let (mut name_len, mut kind, mut kind_len) = (28u32, 0u32, 4u32);
+        let mut first = 0u8;
         // SAFETY: буферы на стеке, их размеры переданы.
         let r = unsafe {
             [
@@ -156,9 +164,26 @@ fn queries() {
                     0,
                 ),
                 syscall3(SYS_WRITE, 1, b".".as_ptr() as usize, 1),
+                // MSG_PEEK | MSG_DONTWAIT.
+                syscall6(
+                    SYS_RECVFROM,
+                    fd,
+                    core::ptr::addr_of_mut!(first) as usize,
+                    1,
+                    0x42,
+                    0,
+                    0,
+                ),
+                // F_GETFL: O_RDWR; F_SETFL.
+                syscall3(SYS_FCNTL, fd, 3, 0),
+                syscall3(SYS_FCNTL, fd, 4, 2),
             ]
         };
-        let ok = r == [16, 0, 0, 1] && random != last && name[0] == 1 && (kind, kind_len) == (1, 4);
+        let ok = r == [16, 0, 0, 1, 1, 2, 0]
+            && random != last
+            && name[0] == 1
+            && (kind, kind_len) == (1, 4)
+            && first == b'p';
         errors += u64::from(!ok);
         last = random;
     }

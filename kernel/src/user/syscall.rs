@@ -229,15 +229,20 @@ impl Counts {
         out
     }
 
+    /// Самые частые вызовы и отдельно сигнальные: их мало, но важно видеть.
+    pub fn summary(&self, n: usize) -> alloc::string::String {
+        let [tgkill, tkill, suspend, ret] =
+            [234, 200, 130, 15].map(|n: usize| self.0[n].load(core::sync::atomic::Ordering::Relaxed));
+        alloc::format!(
+            "{} (tgkill {tgkill}, tkill {tkill}, rt_sigsuspend {suspend}, rt_sigreturn {ret})",
+            self.top(n)
+        )
+    }
+
     /// Самые частые вызовы: «номер×число» через пробел.
     pub fn top(&self, n: usize) -> alloc::string::String {
         use core::fmt::Write as _;
         use core::sync::atomic::Ordering::Relaxed;
-        // Сигнальные вызовы — отдельно: их мало, но важно видеть, были ли они.
-        let signals: Vec<u64> = [234usize, 200, 130, 15]
-            .iter()
-            .map(|&n| self.0[n].load(Relaxed))
-            .collect();
         let mut all: Vec<(usize, u64)> = self
             .0
             .iter()
@@ -248,13 +253,8 @@ impl Counts {
         all.sort_by_key(|e| core::cmp::Reverse(e.1));
         let mut out = alloc::string::String::new();
         for (nr, c) in all.into_iter().take(n) {
-            let _ = write!(out, "{nr}x{c} ");
+            let _ = write!(out, "{}{nr}x{c}", if out.is_empty() { "" } else { " " });
         }
-        let _ = write!(
-            out,
-            "(tgkill {}, tkill {}, rt_sigsuspend {}, rt_sigreturn {})",
-            signals[0], signals[1], signals[2], signals[3]
-        );
         out
     }
 }

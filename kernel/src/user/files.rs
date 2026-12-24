@@ -484,6 +484,11 @@ impl FdTable {
             .map(|f| f.file.clone())
     }
 
+    /// Флаг `FD_CLOEXEC` дескриптора.
+    pub fn cloexec(&self, fd: u64) -> Option<bool> {
+        Some(self.fds.get(fd as u32 as usize)?.as_ref()?.cloexec)
+    }
+
     /// Путь открытого каталога дерева `fd`.
     pub fn dir_path(&self, fd: u64) -> Option<String> {
         let f = &self.fds.get(fd as u32 as usize)?.as_ref()?.file;
@@ -2629,10 +2634,10 @@ pub fn dup(t: &mut Thread, fd: u64, min: Option<u64>, target: Option<u64>, cloex
 }
 
 const F_DUPFD: u64 = 0;
-const F_GETFD: u64 = 1;
+pub(super) const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
-const F_GETFL: u64 = 3;
-const F_SETFL: u64 = 4;
+pub(super) const F_GETFL: u64 = 3;
+pub(super) const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 
 /// Режим доступа (`O_ACCMODE`) объектов, которые открыл не `open`: в их
@@ -2652,14 +2657,26 @@ fn access_mode(kind: &FileKind) -> u32 {
     }
 }
 
+/// Ответ `F_GETFL`.
+pub(super) fn status_flags(f: &OpenFile) -> i64 {
+    i64::from(f.flags.load(Ordering::Relaxed) | access_mode(&f.kind))
+}
+
+/// `F_SETFL`: другие флаги файла в это время могут менять и другое ядро
+/// (`user::fast`), и CPU 0.
+pub(super) fn set_status_flags(f: &OpenFile, arg: u64) -> i64 {
+    const CHANGED: u32 = O_NONBLOCK | O_APPEND;
+    let new = arg as u32 & CHANGED;
+    f.flags
+        .update(Ordering::Relaxed, Ordering::Relaxed, |v| v & !CHANGED | new);
+    0
+}
+
 pub fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> i64 {
     match cmd {
         F_DUPFD => dup(t, fd, Some(arg), None, false),
         F_DUPFD_CLOEXEC => dup(t, fd, Some(arg), None, true),
-        F_GETFD => match t.proc.files.lock().fds.get(fd as usize) {
-            Some(Some(f)) => i64::from(f.cloexec),
-            _ => -EBADF,
-        },
+        F_GETFD => t.proc.files.lock().cloexec(fd).map_or(-EBADF, i64::from),
         F_SETFD => match t.proc.files.lock().fds.get_mut(fd as usize) {
             Some(Some(f)) => {
                 f.cloexec = arg & 1 != 0;
@@ -2668,7 +2685,7 @@ pub fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> i64 {
             _ => -EBADF,
         },
         F_GETFL => match file(t, fd) {
-            Ok(f) => i64::from(f.flags.load(Ordering::Relaxed) | access_mode(&f.kind)),
+            Ok(f) => status_flags(&f),
             Err(e) => e,
         },
         // Меняются O_NONBLOCK и O_APPEND, остальные флаги Linux здесь молча
@@ -2676,18 +2693,14 @@ pub fn fcntl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> i64 {
         // данные: программа пишет «в конец», а запись идёт поверх начала.
         F_SETFL => match file(t, fd) {
             Ok(f) => {
-                const CHANGED: u32 = O_NONBLOCK | O_APPEND;
-                let new = arg as u32 & CHANGED;
                 // Дописать закрытый файл хранилища нельзя, как и в open.
-                if new & O_APPEND != 0
+                if arg as u32 & O_APPEND != 0
                     && let FileKind::Draft(w) = &f.kind
                     && w.replaces()
                 {
                     return -EPERM;
                 }
-                let v = f.flags.load(Ordering::Relaxed);
-                f.flags.store((v & !CHANGED) | new, Ordering::Relaxed);
-                0
+                set_status_flags(&f, arg)
             }
             Err(e) => e,
         },
