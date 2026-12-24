@@ -1305,7 +1305,7 @@ static PACE: IrqMutex<Pace> = IrqMutex::new("volume pace", Pace::new());
 /// порции, не меньше страницы; `None` — не делится.
 pub fn write_step(owner: &fs::DataOwner) -> Option<u64> {
     (mounted() && owner.neighbours().1).then(|| {
-        let step = PACE.lock().step(true);
+        let step = PACE.lock().step(true, crate::time::uptime_us());
         step.saturating_sub(owner.fresh()).max(BLOCK as u64)
     })
 }
@@ -1313,7 +1313,7 @@ pub fn write_step(owner: &fs::DataOwner) -> Option<u64> {
 /// Накопила ли область порцию; `Some(ждут ли фиксации соседи)` — накопила.
 fn over_step(owner: &fs::DataOwner) -> Option<bool> {
     let (any, waiting) = owner.neighbours();
-    (any && owner.fresh() >= PACE.lock().step(waiting)).then_some(waiting)
+    (any && owner.fresh() >= PACE.lock().step(waiting, crate::time::uptime_us())).then_some(waiting)
 }
 
 /// Придётся ли записи в файл области ждать ([`admit`]).
@@ -1372,7 +1372,7 @@ async fn settle_up(owner: &fs::DataOwner, waiting: bool) {
 /// время — на счёт тех, чьих данных в ней много.
 fn account(shares: &[(Arc<fs::DataOwner>, u64)], us: u64) {
     let total: u64 = shares.iter().map(|(_, n)| n).sum();
-    PACE.lock().committed(total * BLOCK as u64, us);
+    PACE.lock().committed(total * BLOCK as u64, us, crate::time::uptime_us());
     for (owner, n) in shares {
         if n * BLOCK as u64 > pace::SMALL {
             owner.pay(us * n / total);

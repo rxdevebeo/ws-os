@@ -1361,7 +1361,7 @@ impl State {
         }
         let now = crate::time::uptime_us();
         let (any, waiting) = self.neighbours(area, now);
-        if !any || u.fresh * PAGE < self.pace.step(waiting) {
+        if !any || u.fresh * PAGE < self.pace.step(waiting, now) {
             return None;
         }
         Some(if waiting { u.paid_us.saturating_sub(now) } else { 0 })
@@ -1382,8 +1382,8 @@ impl State {
     /// время — на счёт тех, чьих данных в ней много.
     fn account(&mut self, shares: &BTreeMap<String, u64>, us: u64) {
         let total: u64 = shares.values().sum();
-        self.pace.committed(total * PAGE, us);
         let now = crate::time::uptime_us();
+        self.pace.committed(total * PAGE, us, now);
         for (area, n) in shares {
             if n * PAGE > pace::SMALL
                 && let Some(u) = self.areas.get_mut(area)

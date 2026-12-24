@@ -13,9 +13,12 @@ pub const TARGET_US: u64 = 10_000;
 pub const STEP_MIN: u64 = 128 << 10;
 pub const STEP_START: u64 = 1 << 20;
 pub const STEP_MAX: u64 = 16 << 20;
-/// Пока соседи тома не ждут, порция больше во столько раз: первый `fsync`
-/// соседа застанет не больше этого.
+/// Пока соседи тома не ждут, порция больше, самое большее во столько раз:
+/// первый `fsync` соседа застанет не больше этого. Множитель растёт вдвое с
+/// каждой фиксацией, которая подтвердила скорость диска ([`Pace::committed`]).
 pub const IDLE_FACTOR: u64 = 16;
+/// Скорость, измеренная раньше, ничего не говорит о следующей записи, мкс.
+const STALE_US: u64 = 1_000_000;
 /// Фиксация не больше этого — короткая транзакция: по таким видно цену
 /// пустой фиксации, и время диска за них не берётся.
 pub const SMALL: u64 = 64 << 10;
@@ -29,9 +32,14 @@ const BURST_US: u64 = 300_000;
 const WAIT_MAX_US: u64 = 1_000_000;
 
 pub struct Pace {
+    /// Сколько диск пишет за [`TARGET_US`], байт.
     step: u64,
     /// Длительность короткой фиксации, мкс.
     base_us: u64,
+    /// Множитель порции, пока соседи не ждут.
+    idle: u64,
+    /// Когда кончилась последняя массовая фиксация, мкс.
+    last_us: u64,
 }
 
 impl Pace {
@@ -39,15 +47,20 @@ impl Pace {
         Self {
             step: STEP_START,
             base_us: 1_000,
+            idle: 1,
+            last_us: 0,
         }
     }
 
-    /// Фиксация с `bytes` данных программ заняла `us`.
-    pub fn committed(&mut self, bytes: u64, us: u64) {
+    /// Фиксация с `bytes` данных программ заняла `us` и кончилась в `now`.
+    pub fn committed(&mut self, bytes: u64, us: u64, now: u64) {
         if bytes <= SMALL {
             self.base_us = (self.base_us * 7 + us) / 8;
             return;
         }
+        let idle = self.idle_at(now.saturating_sub(us));
+        self.last_us = now;
+        self.idle = idle;
         // По фиксациям много меньше порции скорость не видна.
         if bytes < self.step / 2 {
             return;
@@ -59,18 +72,27 @@ impl Pace {
         // сразу: соседи уже ждут.
         let fits = u128::from(bytes) * u128::from(TARGET_US) / u128::from(extra);
         let fits = u64::try_from(fits).unwrap_or(u64::MAX);
+        // Диск вдвое медленнее, чем думали: разгон — сначала.
+        if fits < self.step / 2 {
+            self.idle = 1;
+        } else if bytes >= self.step * idle / 2 {
+            self.idle = (idle * 2).min(IDLE_FACTOR);
+        }
         self.step = fits
             .clamp(self.step / 4, self.step * 5 / 4)
-            .clamp(STEP_MIN, STEP_MAX);
+            .clamp(STEP_MIN / IDLE_FACTOR, STEP_MAX);
     }
 
     /// Порция несохранённого, байт; `contended` — соседи ждут `fsync`.
-    pub fn step(&self, contended: bool) -> u64 {
-        if contended {
-            self.step
-        } else {
-            self.step * IDLE_FACTOR
-        }
+    pub fn step(&self, contended: bool, now: u64) -> u64 {
+        // Наименьшая порция — предел итога, а не оценки скорости: умноженная,
+        // она держала бы медленный диск дольше обещанного.
+        let times = if contended { 1 } else { self.idle_at(now) };
+        (self.step * times).max(STEP_MIN)
+    }
+
+    fn idle_at(&self, now: u64) -> u64 {
+        if now.saturating_sub(self.last_us) < STALE_US { self.idle } else { 1 }
     }
 }
 
