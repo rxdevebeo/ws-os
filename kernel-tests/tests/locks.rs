@@ -143,7 +143,7 @@ fn any_of_the_holders_closes_the_ring() {
 /// У открытых файлов владельца нет: их ожидания `EDEADLK` не дают.
 #[test]
 fn open_files_never_get_edeadlk() {
-    for owner in [Owner::Desc as fn(usize) -> Owner, Owner::Flock] {
+    for owner in [Owner::Desc as fn(u64) -> Owner, Owner::Flock] {
         let mut t = Table::new();
         let (_, w) = bell();
         let own = |d, file| span(owner(d), file, 0, u64::MAX);
