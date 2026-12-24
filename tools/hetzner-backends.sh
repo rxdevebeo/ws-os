@@ -195,7 +195,7 @@ scenario() {
     hole="env db_ip=$db_ip ip=$ip bash tools/hetzner-backends.sh"
     python3 -I tools/backends/scenario.py --app "http://$ip:3000" --wave "http://$ip:3010" --tight "http://$ip:3020" \
         --backends "$hole services" --cut "$hole link down" --mend "$hole link up" --hole "$hole drop on" --fill "$hole drop off" \
-        --log "$hole log" --idle "${IDLE:-75}" ${STEPS:+--steps "$STEPS"}
+        --log "$hole log" --console "$hole console" --idle "${IDLE:-75}" ${STEPS:+--steps "$STEPS"}
 }
 down_all() {
     down
@@ -210,6 +210,7 @@ up) up_all ;;
 down) down_all ;;
 linux | rebuild | deploy | bench | scenario | services | table) "$cmd" "$@" ;;
 log) console log 2000 ;;
+console) console "$@" ;;
 # Сервер с базами пропал из частной сети и вернулся.
 link) on "$db_ip" "dev=\$(ip -o link | awk '/enp7s0|ens10/ { sub(\":\", \"\", \$2); print \$2; exit }'); ip link set \$dev $1; [ $1 = down ] || networkctl reconfigure \$dev" ;;
 # Кадры теряются молча, в обе стороны.

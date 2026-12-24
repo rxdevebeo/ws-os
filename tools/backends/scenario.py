@@ -14,7 +14,7 @@
   --steps ИМЕНА                часть сценария (через запятую)
   --idle СЕКУНД                простой с сердцебиениями
 """
-import argparse, json, re, shlex, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, json, re, shlex, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 SQL = ["bun", "bun-mysql", "pg", "mysql2"]
 MQ = ["amqp", "kafka"]
@@ -22,6 +22,7 @@ p = argparse.ArgumentParser()
 for name in "app wave tight backends cut mend hole fill log".split():
     p.add_argument("--" + name, default="")
 p.add_argument("--steps", default="start,cut,hole,crash,restart,leader,ledger,tight,wave,idle")
+p.add_argument("--console", default="", help="команда консоли сервера")
 p.add_argument("--idle", type=float, default=75)
 p.add_argument("--recover", type=float, default=60, help="срок возобновления, с")
 a = p.parse_args()
@@ -36,8 +37,15 @@ def say(text):
 
 
 def get(path, base=None, timeout=60):
-    with urllib.request.urlopen((base or a.app) + path, timeout=timeout) as r:
-        return json.load(r)
+    try:
+        with urllib.request.urlopen((base or a.app) + path, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        # Чей это ответ и на какой фазе, видно по трассе входной точки.
+        why = [f"{path}: {e.code} {e.read()[:300]!r}"]
+        for command in ["trace errors", "trace last 12", "log 40"] if a.console else []:
+            why.append(sh(a.console, command))
+        raise Failed("\n".join(why)) from None
 
 
 def sh(command, *words):
