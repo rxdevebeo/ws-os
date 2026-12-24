@@ -150,6 +150,31 @@ fn parse(text: &str, owner: Option<u16>) -> Result<Vec<Command>, &'static str> {
     Ok(out)
 }
 
+/// Команд сброса от одной программы в секунду: выполняет их поток, который
+/// обслуживает всех.
+const PER_SECOND: usize = 2 * QUEUE_PER_OWNER;
+
+/// Сколько команд прислала программа с портом в эту секунду.
+static SENT: IrqMutex<Vec<(u16, u64, usize)>> = IrqMutex::new("purges sent", Vec::new());
+
+/// Укладывается ли программа `owner` в [`PER_SECOND`] ещё с `n` командами.
+fn within_rate(owner: u16, n: usize) -> bool {
+    let second = time::uptime_us() / 1_000_000;
+    let mut sent = SENT.lock();
+    let at = sent.iter().position(|s| s.0 == owner).unwrap_or_else(|| {
+        // Портов — сколько программ в манифесте.
+        sent.push((owner, second, 0));
+        sent.len() - 1
+    });
+    let entry = &mut sent[at];
+    if entry.1 != second {
+        (entry.1, entry.2) = (second, 0);
+    }
+    let fits = entry.2 + n <= PER_SECOND;
+    entry.2 += if fits { n } else { 0 };
+    fits
+}
+
 /// Инвалидация (`/sys/wsos/cache`, консоль). `owner` — только ответы программы
 /// с этим портом, во всех поколениях; `None` — все. Процесс HTTP выполнит
 /// команду раньше, чем возьмётся за следующий запрос.
@@ -162,6 +187,9 @@ fn enqueue(text: &str, owner: Option<u16>, wait: bool) -> Result<Option<Waiting>
     let parsed = parse(text, owner)?;
     if budget() == 0 || parsed.is_empty() {
         return Ok(None);
+    }
+    if owner.is_some_and(|port| !within_rate(port, parsed.len())) {
+        return Err("too many purges in a second");
     }
     let waiting = {
         let mut queue = COMMANDS.lock();
@@ -266,7 +294,7 @@ pub fn purged(ticket: u32, n: u64) {
     let reached = |own: u32| ticket.wrapping_sub(own) as i32 >= 0;
     for w in WAITED.lock().iter_mut().filter(|w| reached(w.first) && !w.done) {
         if !reached(w.last) || ticket == w.last {
-            w.purged += n as usize;
+            w.purged = w.purged.saturating_add(n as usize);
         }
         w.done = reached(w.last);
     }

@@ -584,11 +584,37 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
     }
 }
 
-/// Команды сброса, накопившиеся в ядре.
+/// Команд сброса подряд. Каждая обходит кэш, а программа шлёт новые, пока
+/// выполняются прежние: без предела поток занимался бы только ими.
+const PURGES: usize = 16;
+
+/// Выполняет команды сброса, накопившиеся в ядре: первые сразу, остальные —
+/// порциями между другими задачами.
 pub fn purge() {
+    static GOING: Local<bool> = Local::new(false);
+    if *GOING.get() || !purge_some() {
+        return;
+    }
+    *GOING.get() = true;
+    wsos_httpd::task::spawn(async {
+        loop {
+            wsos_httpd::task::yield_now().await;
+            if !purge_some() {
+                break;
+            }
+        }
+        *GOING.get() = false;
+    });
+}
+
+/// Очередная порция; `false` — команд больше нет.
+fn purge_some() -> bool {
     let mut buf = [0; MAX_BUF];
-    while sys::call(Op::Purge, 0, 0, &mut buf) == 1 {
-        let Some(p) = Purging::get(&buf) else { return };
+    for _ in 0..PURGES {
+        if sys::call(Op::Purge, 0, 0, &mut buf) != 1 {
+            return false;
+        }
+        let Some(p) = Purging::get(&buf) else { return false };
         let what = match p.path {
             _ if p.all => Purge::All,
             path if p.prefix => Purge::Prefix(path),
@@ -610,6 +636,7 @@ pub fn purge() {
         publish();
         sys::call(Op::Purged, p.ticket, n.unwrap_or(0) as u64, &mut []);
     }
+    true
 }
 
 /// Удаляет записи, у которых истекло и окно устаревшего ответа.

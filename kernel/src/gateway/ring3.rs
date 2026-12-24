@@ -42,6 +42,8 @@ const ECONNABORTED: i64 = 103;
 /// Что ждёт процесс.
 enum Item {
     Client(Arc<files::OpenFile>, Arc<Client>),
+    /// Порция файла для клиента прочитана ([`Client::loaded`]).
+    Loaded(Weak<Client>),
     Event(Event),
 }
 
@@ -316,6 +318,8 @@ pub struct Client {
     closer: IrqMutex<Option<Waker>>,
     /// С какого момента у соединения нет запроса, мкс (0 — он есть).
     idle_us: AtomicU64,
+    /// [`Item::Loaded`] уже в очереди.
+    loaded: AtomicBool,
     state: IrqMutex<State>,
 }
 
@@ -335,7 +339,12 @@ struct State {
     slot: Option<WebSocketSlot>,
     /// Порция файла хранилища, которую сейчас забирает клиент.
     portion: Option<Portion>,
+    /// Какую порцию читает задача ([`load`]): она у клиента одна.
+    loading: Option<Wanted>,
 }
+
+/// Файл и байты, которые нужны клиенту.
+type Wanted = (Arc<files::OpenFile>, Range<u64>);
 
 /// Подключён ли ещё клиент терминатора, сверяется не чаще: сверка берёт
 /// блокировку сети, а спрашивает о нём каждый запрос.
@@ -436,6 +445,7 @@ impl Client {
             closed: AtomicBool::new(false),
             closer: IrqMutex::new("http client closer", None),
             idle_us: AtomicU64::new(time::uptime_us()),
+            loaded: AtomicBool::new(false),
             state: IrqMutex::new("http client", State::default()),
         }
     }
@@ -638,7 +648,15 @@ pub fn follow_clock() {
 
 /// В очереди есть команды сброса кэша.
 pub fn purge() {
-    post_all(|| Event::Purge);
+    for s in &SLOTS {
+        // Одно событие на все команды: процесс забирает их сам.
+        let mut items = s.items.lock();
+        if !items.iter().any(|i| matches!(i, Item::Event(Event::Purge))) {
+            items.push_back(Item::Event(Event::Purge));
+        }
+        drop(items);
+        s.waiters.wake_all();
+    }
 }
 
 fn settings(slot: &Slot) -> ring3::Settings {
@@ -942,6 +960,15 @@ fn events(proc: &Process, buf: &mut [u8]) -> (i64, usize) {
         };
         let event = match item {
             Item::Event(e) => e,
+            Item::Loaded(client) => {
+                let Some(client) = client.upgrade() else {
+                    continue;
+                };
+                client.loaded.store(false, Ordering::Release);
+                Event::Loaded {
+                    fd: client.fd.load(Ordering::Relaxed),
+                }
+            }
             Item::Client(file, client) => {
                 // Мест нет — соединение закрывается вместе с сокетом.
                 let Ok(fd) = install(proc, file) else {
@@ -1320,24 +1347,44 @@ fn send(proc: &Process, client: &Arc<Client>, socket: &Socket, fd: u64, buf: &[u
 }
 
 /// Читает с диска порцию файла, которая нужна клиенту; готова — событие.
+/// Пока задача читает, новая просьба только заменяет прежнюю: процесс HTTP
+/// может быть взломан и повторять вызов без конца.
 fn load(client: &Arc<Client>, file: &Arc<files::OpenFile>, start: u64, end: u64) {
-    let (client, file) = (client.clone(), file.clone());
     // По границам порций: каждая читается один раз.
     let range = start..end.min((start / STEP + 1) * STEP);
+    let old = client.state.lock().loading.replace((file.clone(), range));
+    if old.is_some() {
+        return;
+    }
+    let client = client.clone();
     crate::executor::spawn_from_any(async move {
-        let files::FileKind::Stored(reader) = &file.kind else {
-            return;
-        };
-        let held = reader.hold(range.start, range.end - range.start).await.ok();
-        let portion = Portion {
-            file: file.clone(),
-            range,
-            held,
-        };
-        let old = client.state.lock().portion.replace(portion);
-        drop(old);
-        let fd = client.fd.load(Ordering::Relaxed);
-        client.home().post(Item::Event(Event::Loaded { fd }));
+        loop {
+            let wanted = client.state.lock().loading.clone();
+            let Some((file, range)) = wanted else {
+                return;
+            };
+            let files::FileKind::Stored(reader) = &file.kind else {
+                client.state.lock().loading = None;
+                return;
+            };
+            let held = reader.hold(range.start, range.end - range.start).await.ok();
+            let (old, wanted) = {
+                let mut state = client.state.lock();
+                let same = |w: &Wanted| Arc::ptr_eq(&w.0, &file) && w.1 == range;
+                let done = state.loading.as_ref().is_some_and(same);
+                let portion = Portion { file: file.clone(), range, held };
+                let wanted = if done { state.loading.take() } else { None };
+                (state.portion.replace(portion), wanted)
+            };
+            drop(old);
+            if wanted.is_some() {
+                break;
+            }
+            crate::user::yield_now().await;
+        }
+        if !client.loaded.swap(true, Ordering::AcqRel) {
+            client.home().post(Item::Loaded(Arc::downgrade(&client)));
+        }
     });
 }
 
