@@ -260,7 +260,7 @@ fn kernel_reserve(blocks: u64) -> u64 {
 /// Фиксация; `kernel_only` — только служебные файлы ядра и удалённое, данные
 /// программ остаются несохранёнными.
 async fn commit_as(st: &mut State, kernel_only: bool) -> Result<bool, Error> {
-    let mut capture = names::gather(st, kernel_only)?;
+    let mut capture = names::gather(st, kernel_only).await?;
     let r = commit_capture(st, &mut capture, kernel_only).await;
     capture.let_go().await;
     r

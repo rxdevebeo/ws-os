@@ -264,6 +264,28 @@ pub struct Changes {
     pub all: bool,
 }
 
+impl Changes {
+    /// Сколько имён смотреть; [`Changes::all`] — не сосчитать.
+    pub fn count(&self) -> u64 {
+        match self.all {
+            true => u64::MAX,
+            false => self.paths.len() as u64 + self.moved,
+        }
+    }
+
+    /// Добавляет изменения `other`.
+    pub fn merge(&mut self, mut other: Changes) {
+        // Меньшее — к большему.
+        if self.paths.len() < other.paths.len() {
+            core::mem::swap(self, &mut other);
+        }
+        self.all |= other.all;
+        self.paths.extend(other.paths);
+        self.trees.extend(other.trees);
+        self.moved += other.moved;
+    }
+}
+
 /// Счёт имён области программы (`/data/.apps/ИМЯ`, `/tmp/.apps/ИМЯ`).
 struct Area {
     /// Префикс ключей узлов, с `/` на конце.
@@ -1160,6 +1182,16 @@ impl<'d, F: FileData> Tree<'d, F> {
         self.walk_raw(path).into_iter().flatten()
     }
 
+    /// [`Look::entries`] глазами ядра: каталог `dir` по частям, с имени после
+    /// `after`.
+    pub fn entries(
+        &self,
+        dir: &str,
+        after: Option<&str>,
+    ) -> Option<impl Iterator<Item = (&str, &Node<'d, F>)>> {
+        self.look().entries(dir, after)
+    }
+
     /// Поддерево `path` — общее у всех поколений (том). Задаётся до
     /// [`Tree::add_generation`]: узлы под ним в архивах поколений
     /// пропускаются. Одно общее поддерево внутри другого не бывает.
@@ -1484,6 +1516,11 @@ impl<'d, F: FileData> Tree<'d, F> {
         self.log = Some((String::from(path), Changes::default()));
     }
 
+    /// Сколько имён отдаст [`Tree::take_changes`] ([`Changes::count`]).
+    pub fn changes(&self) -> u64 {
+        self.log.as_ref().map_or(0, |(_, c)| c.count())
+    }
+
     /// Имена, изменённые с прошлого вызова.
     pub fn take_changes(&mut self) -> Changes {
         let log = self.log.as_mut();
@@ -1493,10 +1530,7 @@ impl<'d, F: FileData> Tree<'d, F> {
     /// Возвращает взятое [`Tree::take_changes`]: записать не удалось.
     pub fn restore_changes(&mut self, old: Changes) {
         if let Some((_, c)) = &mut self.log {
-            c.all |= old.all;
-            c.paths.extend(old.paths);
-            c.trees.extend(old.trees);
-            c.moved += old.moved;
+            c.merge(old);
         }
     }
 

@@ -5,6 +5,11 @@
 //! писали (`fs::take_changed`): фиксация смотрит только на них, и её время не
 //! зависит от числа файлов тома. Сверка ([`apply`]) приводит хранилище к
 //! дереву и повторяема: после ошибки посередине следующая доделает начатое.
+//!
+//! Имена смотрятся порциями ([`PART`]): под замком дерева запрещены прерывания
+//! и ждут все программы. Что изменилось за время обхода, дерево помнит снова,
+//! и следующий круг смотрит только это. Последний круг ([`FEW`]) идёт без
+//! уступок вместе со снимком файлов: имена и содержимое — одного мгновения.
 
 use super::slices::{self, Slices};
 use super::{KERNEL_DIR, KERNEL_FILES, MOUNT, State};
@@ -15,6 +20,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
 use wsos_store::{BLOCK, Error, Kind, ROOT, Store, valid_path};
 use wsos_tmpfs::{Changes, Kind as TreeKind};
 
@@ -98,106 +105,235 @@ fn reserved(path: &str) -> bool {
 
 /// Все имена хранилища, каталог — раньше своего содержимого.
 pub(super) fn walk(s: &Store) -> Result<Vec<(String, u32)>, Error> {
-    walk_dir(s, String::new(), ROOT)
-}
-
-/// Все имена хранилища под каталогом `top` (его путь и номер).
-fn walk_dir(s: &Store, top: String, id: u32) -> Result<Vec<(String, u32)>, Error> {
-    let mut out: Vec<(String, u32)> = Vec::new();
-    let mut dirs: Vec<(String, u32)> = alloc::vec![(top, id)];
-    while let Some((path, dir)) = dirs.pop() {
-        for (name, id) in s.list(dir)? {
-            if !crate::memory::heap_allows(2 * (path.len() + name.len()) as u64 + 128) {
-                return Err(Error::NoMemory);
-            }
-            let path = if path.is_empty() {
-                String::from(name)
-            } else {
-                alloc::format!("{path}/{name}")
-            };
-            if s.row(id)?.kind == Kind::Dir {
-                dirs.push((path.clone(), id));
-            }
-            out.push((path, id));
-        }
+    let mut out = Vec::new();
+    let mut dirs = alloc::vec![(String::new(), ROOT)];
+    while let Some(dir) = dirs.pop() {
+        walk_dir(s, dir, &mut dirs, |path, id| out.push((path, id)))?;
     }
     Ok(out)
 }
 
-/// Имена программ, которые могли измениться, и что под ними теперь.
-fn programs(st: &State, names: &Changes) -> Result<Vec<Entry>, Error> {
-    let mut stored = BTreeSet::new();
-    if names.all {
-        let all = walk(&st.store)?.into_iter().map(|(path, _)| path);
-        stored.extend(all.filter(|p| !reserved(p)));
-    }
-    let prefix = alloc::format!("{MOUNT}/");
-    // Перенесённый каталог дерево помнит одним путём: прежние имена в нём знает
-    // хранилище, новые — дерево.
-    let trees = || names.trees.iter().filter(|_| !names.all);
-    for top in trees().filter_map(|p| p.strip_prefix(&prefix)) {
-        if let Ok(id) = st.store.resolve(top)
-            && st.store.row(id)?.kind == Kind::Dir
-        {
-            let inside = walk_dir(&st.store, String::from(top), id)?;
-            stored.extend(inside.into_iter().map(|(path, _)| path));
-        }
-    }
-    fs::with(crate::apps::live(), |t| {
-        let mut found: Vec<String> = Vec::new();
-        let tops = trees().map(String::as_str);
-        for top in tops.chain(names.all.then_some(MOUNT)) {
-            for (path, _) in t.inside(top) {
-                if !crate::memory::heap_allows(2 * path.len() as u64 + 128) {
-                    super::commit::no_heap(found.len() as u64, "names", path.len() as u64);
-                    return Err(Error::NoMemory);
-                }
-                found.push(path);
-            }
-        }
-        let mut paths: BTreeSet<&str> = stored.iter().map(String::as_str).collect();
-        let logged = names.paths.iter().filter(|_| !names.all);
-        paths.extend(found.iter().chain(logged).filter_map(|p| p.strip_prefix(&prefix)));
-        // Программа, создавшая тысячи длинных имён, не роняет ядро нехваткой
-        // кучи (аудит 2026-12-14, п. 2.2): имя здесь, в указателе хранилища и
-        // в журнале.
-        let cost = |p: &&str| match st.store.resolve(p) {
-            // Имя уже в хранилище: копия здесь и запись о нём.
-            Ok(_) => p.len() as u64 + 256,
-            Err(_) => p.len() as u64 * 3 + 512,
-        };
-        let bytes: u64 = paths.iter().map(cost).sum();
-        if !crate::memory::heap_allows_many(bytes) {
-            super::commit::no_heap(paths.len() as u64, "names", bytes);
+/// Имена каталога хранилища (его путь и номер) — в `out`, каталоги в нём — ещё
+/// и в `dirs`.
+fn walk_dir(
+    s: &Store,
+    (path, dir): (String, u32),
+    dirs: &mut Vec<(String, u32)>,
+    mut out: impl FnMut(String, u32),
+) -> Result<(), Error> {
+    for (name, id) in s.list(dir)? {
+        if !crate::memory::heap_allows(2 * (path.len() + name.len()) as u64 + 128) {
             return Err(Error::NoMemory);
         }
-        let mut out = Vec::new();
-        out.try_reserve_exact(paths.len())
-            .map_err(|_| Error::NoMemory)?;
-        for path in paths.into_iter().filter(|p| !reserved(p)) {
-            let node = t.get(&alloc::format!("{prefix}{path}"));
-            let want = node.and_then(|n| {
-                let (what, times) = match &n.kind {
-                    TreeKind::Dir => (What::Dir, n.times),
-                    TreeKind::Symlink(to) => (What::Link(to.clone()), n.times),
-                    TreeKind::Mem(m) => (What::File(m.clone()), m.times()),
-                    // Файлов архива под `/data` нет.
-                    TreeKind::File(_) => return None,
-                };
-                Some(Want {
-                    what,
-                    mode: n.mode,
-                    times,
-                })
-            });
-            if want.is_some() && !valid_path(path) {
-                return Err(Error::Invalid("file name"));
-            }
-            out.push((String::from(path), want));
+        let path = if path.is_empty() {
+            String::from(name)
+        } else {
+            alloc::format!("{path}/{name}")
+        };
+        if s.row(id)?.kind == Kind::Dir {
+            dirs.push((path.clone(), id));
         }
-        Ok(out)
-    })
-    .map_err(|_| Error::Invalid("no root tree"))?
+        out(path, id);
+    }
+    Ok(())
+}
+
+/// Имён за один захват дерева.
+const PART: usize = 128;
+/// Столько имён последний круг смотрит без уступок.
+const FEW: u64 = 256;
+/// Кругов с уступками: программа, которая создаёт имена без остановки, не
+/// отложит фиксацию навсегда.
+const ROUNDS: u32 = 8;
+
+/// Уступает исполнителю, если работа идёт порциями (`Some`).
+async fn pace(slices: &mut Option<Slices>) {
+    if let Some(s) = slices {
+        s.step().await;
+    }
+}
+
+/// Имена программ, которые могли измениться, и что под ними теперь.
+#[derive(Default)]
+struct Found {
+    names: BTreeMap<String, Option<Want>>,
+    /// Куча, которая ещё понадобится фиксации на эти имена.
+    bill: u64,
+}
+
+impl Found {
+    /// Под путём `path` тома — узел `node`.
+    fn put(&mut self, st: &State, path: String, node: Option<&fs::Node>) -> Result<(), Error> {
+        if reserved(&path) {
+            return Ok(());
+        }
+        let want = node.and_then(|n| {
+            let (what, times) = match &n.kind {
+                TreeKind::Dir => (What::Dir, n.times),
+                TreeKind::Symlink(to) => (What::Link(to.clone()), n.times),
+                TreeKind::Mem(m) => (What::File(m.clone()), m.times()),
+                // Файлов архива под `/data` нет.
+                TreeKind::File(_) => return None,
+            };
+            Some(Want {
+                what,
+                mode: n.mode,
+                times,
+            })
+        });
+        if want.is_some() && !valid_path(&path) {
+            return Err(Error::Invalid("file name"));
+        }
+        // Имя — и здесь, и в указателе хранилища, и в журнале. Программа,
+        // создавшая тысячи длинных имён, не роняет ядро нехваткой кучи (аудит
+        // 2026-12-14, п. 2.2).
+        let more = match st.store.resolve(&path) {
+            // Имя уже в хранилище: только запись о нём.
+            Ok(_) => 128,
+            Err(_) => 2 * path.len() as u64 + 384,
+        };
+        if self.names.insert(path, want).is_none() {
+            self.bill += more;
+        }
+        Ok(())
+    }
+
+    /// Хватит ли кучи на найденное и ещё `count` имён, вместе длиной `bytes`.
+    fn fits(&self, count: usize, bytes: usize) -> Result<(), Error> {
+        let need = self.bill + (count * 512 + bytes * 3) as u64;
+        if crate::memory::heap_allows_many(need) {
+            return Ok(());
+        }
+        super::commit::no_heap((self.names.len() + count) as u64, "names", need);
+        Err(Error::NoMemory)
+    }
+
+    /// Смотрит в дереве на пути тома `paths`.
+    async fn look(
+        &mut self,
+        st: &State,
+        paths: &[String],
+        slices: &mut Option<Slices>,
+    ) -> Result<(), Error> {
+        for part in paths.chunks(PART) {
+            self.fits(part.len(), part.iter().map(String::len).sum())?;
+            tree(|t| {
+                part.iter().try_for_each(|path| {
+                    let node = t.get(&alloc::format!("{MOUNT}/{path}"));
+                    self.put(st, path.clone(), node)
+                })
+            })?;
+            pace(slices).await;
+        }
+        Ok(())
+    }
+
+    /// Смотрит на всё, что в дереве под каталогом тома `top` («» — сам том).
+    async fn look_inside(
+        &mut self,
+        st: &State,
+        top: String,
+        slices: &mut Option<Slices>,
+    ) -> Result<(), Error> {
+        let mut dirs = alloc::vec![top];
+        while let Some(dir) = dirs.pop() {
+            let full = match dir.as_str() {
+                "" => String::from(MOUNT),
+                dir => alloc::format!("{MOUNT}/{dir}"),
+            };
+            let mut after: Option<String> = None;
+            loop {
+                self.fits(PART, PART * dir.len())?;
+                // Каталога уже может и не быть: это увидит следующий круг.
+                let last = tree(|t| {
+                    let list = t.entries(&full, after.as_deref());
+                    let list = list.ok_or(Error::Invalid("order of names"))?;
+                    let mut last = None;
+                    for (i, (name, node)) in list.take(PART).enumerate() {
+                        let path = match dir.as_str() {
+                            "" => String::from(name),
+                            dir => alloc::format!("{dir}/{name}"),
+                        };
+                        if matches!(node.kind, TreeKind::Dir) {
+                            dirs.push(path.clone());
+                        }
+                        self.put(st, path, Some(node))?;
+                        last = (i + 1 == PART).then(|| String::from(name));
+                    }
+                    Ok(last)
+                })?;
+                pace(slices).await;
+                after = last;
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Смотрит на всё, что могло измениться: `names`.
+    async fn learn(
+        &mut self,
+        st: &State,
+        names: &Changes,
+        slices: &mut Option<Slices>,
+    ) -> Result<(), Error> {
+        let inner = |path: &String| {
+            let path = path.strip_prefix(MOUNT)?;
+            let ours = path.is_empty() || path.starts_with('/');
+            ours.then(|| String::from(path.trim_start_matches('/')))
+        };
+        // Перенесённый каталог дерево помнит одним путём: прежние имена в нём
+        // знают хранилище и прошлые круги, новые — дерево.
+        let tops: Vec<String> = match names.all {
+            true => alloc::vec![String::new()],
+            false => names.trees.iter().filter_map(inner).collect(),
+        };
+        for top in &tops {
+            let old = stored(st, top, slices).await?;
+            self.look(st, &old, slices).await?;
+            let under = match top.as_str() {
+                "" => String::new(),
+                top => alloc::format!("{top}/"),
+            };
+            let seen = self.names.range(under.clone()..).map(|(path, _)| path);
+            let seen: Vec<String> = seen.take_while(|p| p.starts_with(&under)).cloned().collect();
+            self.look(st, &seen, slices).await?;
+        }
+        if !names.all {
+            let logged = names.paths.iter().filter_map(inner);
+            let logged: Vec<String> = logged.filter(|p| !p.is_empty()).collect();
+            self.look(st, &logged, slices).await?;
+        }
+        for top in tops {
+            self.look_inside(st, top, slices).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Дерево глазами ядра.
+fn tree<R>(f: impl FnOnce(&mut fs::Tree) -> Result<R, Error>) -> Result<R, Error> {
+    fs::with(crate::apps::live(), f).map_err(|_| Error::Invalid("no root tree"))?
+}
+
+/// Все имена хранилища под каталогом `top` («» — под корнем).
+async fn stored(st: &State, top: &str, slices: &mut Option<Slices>) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    let id = match top {
+        "" => ROOT,
+        top => match st.store.resolve(top) {
+            Ok(id) if st.store.row(id)?.kind == Kind::Dir => id,
+            _ => return Ok(out),
+        },
+    };
+    let mut dirs = alloc::vec![(String::from(top), id)];
+    while let Some(dir) = dirs.pop() {
+        walk_dir(&st.store, dir, &mut dirs, |path, _| out.push(path))?;
+        pace(slices).await;
+    }
+    Ok(out)
 }
 
 /// Служебные файлы ядра, которые не такие, как в хранилище.
@@ -259,20 +395,63 @@ fn deleted(st: &State, entries: Vec<Entry>) -> Vec<Entry> {
     entries.into_iter().filter(gone).collect()
 }
 
+/// Всё, что изменили программы, кроме последнего круга. Взятое у дерева — в
+/// `names`, найденное — в `found`.
+async fn rounds(st: &State, names: &mut Changes, found: &mut Found) -> Result<(), Error> {
+    let mut slices = Some(Slices::new());
+    // Полная сверка — одна: что изменится за её время, дерево помнит.
+    let mut whole = st.lost;
+    for _ in 0..ROUNDS {
+        let now = tree(|t| Ok((whole || t.changes() > FEW).then(|| t.take_changes())))?;
+        let Some(mut now) = now else { break };
+        now.all |= core::mem::take(&mut whole);
+        let r = found.learn(st, &now, &mut slices).await;
+        names.merge(now);
+        r?;
+    }
+    Ok(())
+}
+
+/// Результат работы, которая не уступает: ей не дали [`Slices`].
+fn at_once(work: impl Future<Output = Result<(), Error>>) -> Result<(), Error> {
+    let mut cx = Context::from_waker(Waker::noop());
+    match core::pin::pin!(work).poll(&mut cx) {
+        Poll::Ready(r) => r,
+        Poll::Pending => Err(Error::Busy),
+    }
+}
+
+/// Последний круг: то, что осталось, без уступок.
+fn rest(st: &State, names: &mut Changes, found: &mut Found) -> Result<(), Error> {
+    let now = tree(|t| Ok(t.take_changes()))?;
+    let r = at_once(found.learn(st, &now, &mut None));
+    names.merge(now);
+    r?;
+    found.fits(0, 0)
+}
+
 /// Снимок изменений: имена и содержимое файлов. `kernel_only` — только
 /// служебные файлы ядра и удалённое программами.
-pub(super) fn gather(st: &mut State, kernel_only: bool) -> Result<Capture, Error> {
-    let mut names = fs::with(crate::apps::live(), |t| t.take_changes())
-        .map_err(|_| Error::Invalid("no root tree"))?;
-    names.all |= st.lost;
+pub(super) async fn gather(st: &mut State, kernel_only: bool) -> Result<Capture, Error> {
+    let mut names = Changes::default();
+    let mut found = Found::default();
+    let mut programs = rounds(st, &mut names, &mut found).await;
+    // Отсюда до конца — ни одной уступки.
+    if programs.is_ok() {
+        programs = rest(st, &mut names, &mut found);
+    }
+    let mut names_found = found.names;
     let mut entries = kernel(st);
     if let Ok(entries) = &mut entries {
-        match programs(st, &names) {
-            Ok(_) if kernel_only && !super::commit::may_erase() => {}
-            Ok(list) if kernel_only => entries.extend(deleted(st, list)),
-            Ok(list) => entries.extend(list),
+        match programs {
+            Ok(()) if !kernel_only => {}
+            Ok(()) if super::commit::may_erase() => {
+                let list = core::mem::take(&mut names_found).into_iter().collect();
+                entries.extend(deleted(st, list));
+            }
             // Служебным файлам имена программ не помеха.
-            Err(_) if kernel_only => {}
+            _ if kernel_only => names_found.clear(),
+            Ok(()) => {}
             Err(e) => {
                 put_back(names);
                 return Err(e);
@@ -292,19 +471,22 @@ pub(super) fn gather(st: &mut State, kernel_only: bool) -> Result<Capture, Error
     }
     capture.entries = entries?;
     // Дальше программы меняют файлы свободно: снимок берётся сразу весь.
+    // Файл, который в томе уже есть, под новым именем писать не нужно; если его
+    // изменили, он в списке изменённых ниже.
     let mut seen: BTreeSet<usize> = BTreeSet::new();
-    for (_, want) in &capture.entries {
+    let wanted = capture.entries.iter().map(|(_, want)| want);
+    for want in wanted.chain(names_found.values()) {
         if let Some(Want {
             what: What::File(m),
             ..
         }) = want
+            && !st.holds(Some(m.id()), m)
             && seen.insert(Arc::as_ptr(m) as usize)
         {
-            let fresh = !st.holds(Some(m.id()), m);
             capture.files.push(Captured {
                 file: m.clone(),
-                seen: m.freeze(fresh),
-                fresh,
+                seen: m.freeze(true),
+                fresh: true,
             });
         }
     }
@@ -329,6 +511,15 @@ pub(super) fn gather(st: &mut State, kernel_only: bool) -> Result<Capture, Error
             // узнала бы.
             m.relist();
         }
+    }
+    // Снимок взят: остальное — снова порциями.
+    let entries = &mut capture.entries;
+    let more = entries.try_reserve_exact(names_found.len());
+    more.map_err(|_| Error::NoMemory)?;
+    let mut slices = Slices::new();
+    for entry in names_found {
+        entries.push(entry);
+        slices.step().await;
     }
     Ok(capture)
 }

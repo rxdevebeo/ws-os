@@ -23,6 +23,7 @@ volume        full   data     S2,S3      tools/test-volume.sh
 volume-grow   full   data     -          tools/test-volume-grow.sh
 volume-trim   full   data     -          tools/test-volume-trim.sh
 volume-snap   full   data     -          tools/test-volume-snapshot.sh
+volume-names  full   data     -          tools/test-volume-names.sh
 volume-full   full   data     -          tools/test-volume-full.sh
 volume-damaged full  data     -          tools/test-volume-damaged.sh
 migrate       full   data     O9         tools/test-migrate.sh

@@ -1170,3 +1170,38 @@ fn a_directory_moves_as_one_record() {
     assert!(t.get("/data/old").is_none() && t.get("/data/old/7/42").is_none());
     t.assert_sums();
 }
+
+/// Каталог по частям отдаёт каждое имя один раз, даже если между частями имя,
+/// на котором остановились, исчезло; взятые в два приёма изменения складываются.
+#[test]
+fn a_directory_is_listed_in_parts() {
+    use wsos_tmpfs::{Kind, Tree};
+    type T<'d> = Tree<'d, wsos_tmpfs::check::TestFile>;
+    let base = cpio(&[("data", 0o40755, b"")]);
+    let (mut t, _) = T::from_layers(&[&base], 6000, |_| true);
+    t.set_shared("/data");
+    t.watch("/data");
+    for i in 0..10 {
+        t.insert(format!("/data/{i}"), Kind::File(b"x"), 0o100600)
+            .unwrap();
+    }
+    let part = |t: &T, after: Option<&str>| -> Vec<String> {
+        let list = t.entries("/data", after).unwrap().take(4);
+        list.map(|(name, _)| String::from(name)).collect()
+    };
+    assert_eq!(part(&t, None), ["0", "1", "2", "3"]);
+    let mut taken = t.take_changes();
+    assert_eq!((taken.count(), t.changes()), (11, 0));
+    t.remove("/data/3", false).unwrap();
+    assert_eq!(part(&t, Some("3")), ["4", "5", "6", "7"]);
+    assert_eq!(part(&t, Some("7")), ["8", "9"]);
+    assert_eq!(t.entries("/data/нет", None).unwrap().count(), 0);
+    // Каталог и имя, которого больше нет.
+    assert_eq!(t.changes(), 2);
+    t.rename("/data/4", "/data/new", false).unwrap();
+    taken.merge(t.take_changes());
+    assert_eq!(taken.count(), 12);
+    assert!(taken.paths.contains("/data/new"));
+    t.restore_changes(taken);
+    assert_eq!(t.changes(), 12);
+}
