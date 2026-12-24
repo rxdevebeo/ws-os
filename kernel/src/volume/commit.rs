@@ -211,6 +211,7 @@ async fn commit_or_reclaim(st: &mut State) -> Result<bool, Error> {
     // остального.
     if may_erase() {
         commit_as(st, true).await?;
+        st.kernel_saved = true;
     }
     // Удалённое программами освобождает место за две контрольные точки.
     if error == Error::NoSpace && reclaim(st).await? {

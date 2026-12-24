@@ -2,7 +2,8 @@
 # Том заполнен программой (manifests/volume.toml, userland/js/volume.js):
 # фиксация данных не помещается, каждые 5 с повторяется. Неудачная попытка не
 # должна занимать исполнитель ядра: сервер ядра отвечает быстро всё время,
-# пока том полон.
+# пока том полон. Служебные файлы ядра записываются и тогда: изменение доступа
+# к SSH сохранено и действует после сброса.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -12,9 +13,19 @@ rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 data=out/test-volume-full-data.img
 rm -f "$data"
 truncate -s 256M "$data"
+keys=out/test-volume-full-ssh
+rm -rf "$keys"
+mkdir -p "$keys"
+for k in host_ed25519 client; do ssh-keygen -q -t ed25519 -N "" -C "wsos-test-$k" -f "$keys/$k"; done
+cp "$keys/client.pub" "$keys/authorized_keys"
+export WSOS_SSH_DIR=$keys
 source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/volume.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data
 app=http://127.0.0.1:$((HOST_PORT + 2))
+console() {
+    timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -i "$keys/client" wsos@127.0.0.1 "$@" </dev/null
+}
 get() { curl --silent --show-error --fail-with-body --max-time "${2:-60}" "$app$1"; }
 wait_log() {
     for ((i = 0; i < $2; i++)); do
@@ -62,3 +73,14 @@ log_lacks "watchdog: .*stuck" || fail "сторож исполнителя: $(gr
 ((worst < ${WORST_MS:-1000})) || fail "/healthz при полном томе ждал $worst мс"
 slowest=$(grep -ao "commit failed: NoSpace ([0-9]* ms)" "$log" | grep -o "[0-9]* ms" | sort -n | tail -1)
 echo "ok   том полон ($((full2 - full1)) неудачных фиксаций за 30 с, самая долгая — $slowest): /healthz ядра — до $worst мс"
+
+out=$(console allow ssh add 198.51.100.0/24) || fail "allow ssh add: $out"
+out=$(console rules confirm) || fail "правила при полном томе не сохранены: $out"
+grep -q "saved on the data volume" <<<"$out" || fail "правила при полном томе не сохранены: $out"
+[[ $(metric vol_full) -gt $full2 ]] || fail "том уже не полон: проверка ничего не значит"
+kill -9 "$qemu"
+wait "$qemu" 2>/dev/null || true
+start_server "volume-full"
+out=$(console rules) || fail "rules после сброса: $out"
+grep -q "^allow ssh .*198.51.100.0/24" <<<"$out" || fail "изменение, сохранённое при полном томе, потеряно: $out"
+echo "ok   том полон: изменение доступа к SSH записано и пережило сброс"

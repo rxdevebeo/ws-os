@@ -65,6 +65,8 @@ struct State {
     shares: Vec<(Arc<fs::DataOwner>, u64)>,
     /// В хранилище — часть изменений программ: без остальных не фиксировать.
     torn: bool,
+    /// Неудачная фиксация всё же записала служебные файлы ядра.
+    kernel_saved: bool,
     /// Служебные файлы перенесены в хранилище не до конца: в нём есть ссылки
     /// на незаписанные блоки. Следующая фиксация перенесёт их заново.
     half: bool,
@@ -379,7 +381,7 @@ pub async fn restart_kernel_files(
         new.extend(log.cloned());
         core::mem::replace(&mut *files, new)
     };
-    let r = sync().await;
+    let r = sync_kernel().await;
     if r.is_err() {
         *KERNEL_FILES.lock() = old;
     } else {
@@ -423,7 +425,7 @@ async fn put_kernel_files(mut data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
             )
             .collect()
     };
-    let r = sync().await;
+    let r = sync_kernel().await;
     if r.is_ok() {
         REFUSED
             .lock()
@@ -469,6 +471,9 @@ struct Ctl {
     finished: u64,
     /// Номер последней удачной.
     ok: u64,
+    /// Номер последней, которая записала служебные файлы ядра: они удаются и
+    /// без данных программ.
+    kernel_ok: u64,
     /// Код ошибки последней неудачной.
     error: i64,
     /// Ждущие `sync`.
@@ -496,6 +501,7 @@ static CTL: IrqMutex<Ctl> = IrqMutex::new(
         started: 0,
         finished: 0,
         ok: 0,
+        kernel_ok: 0,
         error: 0,
         waiters: Vec::new(),
         committer: None,
@@ -786,6 +792,7 @@ pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
         files: BTreeMap::new(),
         shares: Vec::new(),
         torn: false,
+        kernel_saved: false,
         half: false,
         lost: false,
         leaves,
@@ -1280,6 +1287,16 @@ impl Areas {
 /// Фиксирует изменения тома; `Ok` — они на диске. Без тома — `Ok`.
 /// Ждёт первой фиксации, начатой после вызова.
 pub async fn sync() -> Result<(), i64> {
+    synced(|c| c.ok).await
+}
+
+/// То же для служебных файлов ядра: данные программ, которые том не принял,
+/// отзыву ключа или новым правилам не помеха.
+async fn sync_kernel() -> Result<(), i64> {
+    synced(|c| c.kernel_ok).await
+}
+
+async fn synced(ok: fn(&Ctl) -> u64) -> Result<(), i64> {
     if !MOUNTED.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -1288,7 +1305,7 @@ pub async fn sync() -> Result<(), i64> {
         let mut c = CTL.lock();
         if c.finished >= need {
             // Удачная фиксация с номером не меньше нужного покрывает вызов.
-            return Poll::Ready(if c.ok >= need { Ok(()) } else { Err(c.error) });
+            return Poll::Ready(if ok(&c) >= need { Ok(()) } else { Err(c.error) });
         }
         if !c.waiters.iter().any(|w| w.will_wake(cx.waker())) {
             c.waiters.push(cx.waker().clone());
@@ -1529,6 +1546,7 @@ async fn committer(mut st: State) {
             crate::metrics::VOL_WRITES.get(),
             crate::metrics::VOL_FLUSHES.get(),
         );
+        st.kernel_saved = false;
         let result = commit::commit(&mut st).await;
         share_us = ((crate::time::uptime_us() - started) / 2).min(SHARE_MOST_US);
         commit::settle(&mut st).await;
@@ -1575,6 +1593,9 @@ async fn committer(mut st: State) {
         let waiters = {
             let mut c = CTL.lock();
             c.finished = seq;
+            if result.is_ok() || core::mem::take(&mut st.kernel_saved) {
+                c.kernel_ok = seq;
+            }
             match result {
                 Ok(_) => c.ok = seq,
                 Err(e) => c.error = errno(e),
