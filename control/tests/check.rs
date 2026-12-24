@@ -44,6 +44,20 @@ fn isqrt_values() {
     }
 }
 
+/// Время ответа называет процесс HTTP: никакое не роняет ядро.
+#[test]
+fn any_reported_latency_is_safe() {
+    let huge = 1_844_674_407_370_955_162;
+    for samples in [&[huge, 1][..], &[u64::MAX, u64::MAX], &[1, 1, u64::MAX - 8, 0], &[0, u64::MAX, 1]] {
+        let mut g = Gradient::new(LimitConfig::DEFAULT);
+        for (i, &rtt) in samples.iter().cycle().take(200).enumerate() {
+            let busy = g.limit();
+            g.on_sample(rtt, busy, i as u64 * 1_000_000);
+            assert!(g.limit() > 0);
+        }
+    }
+}
+
 #[test]
 fn gradient_grows_while_latency_is_flat_and_shrinks_when_it_rises() {
     // 200 запросов/с: отсчёт каждые 5 мс.

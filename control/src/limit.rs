@@ -176,7 +176,7 @@ impl Gradient {
     /// Отсчёт задержки `rtt_us` при `inflight` запросах в работе (вместе с
     /// этим) в момент `now_us`.
     pub fn on_sample(&mut self, rtt_us: u64, inflight: u32, now_us: u64) {
-        let rtt = rtt_us.max(1);
+        let rtt = rtt_us.clamp(1, RTT_MOST_US);
         if self.long_us == 0 {
             self.long_us = rtt;
             self.short_us = rtt;
@@ -213,6 +213,10 @@ impl Gradient {
         self.set((self.milli * (100 - s) + new_milli * s) / 100);
     }
 }
+
+/// Больше отсчёт не бывает. Его называет процесс HTTP, а он может быть взломан:
+/// со средним около 2^64 `ema` переполнялась до нуля, и ядро на него делило.
+const RTT_MOST_US: u64 = 3_600_000_000;
 
 /// Скользящее среднее с окном `window` отсчётов.
 fn ema(avg: u64, sample: u64, window: u64) -> u64 {
