@@ -20,6 +20,7 @@
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use wsos_manifest::bundle::BASE_TIMES;
 
 pub const ALIGN: usize = 4096;
 const MAGIC: &[u8; 8] = b"WSOSBNDL";
@@ -40,6 +41,8 @@ struct Cpio {
     sealed: bool,
     /// Наибольшее время файла, с; 0 — без времени.
     newest: u32,
+    /// Время записей — сюда, а в архиве 0 ([`BASE_TIMES`]).
+    apart: Option<Vec<u8>>,
     /// Файлы `.env*`, которые в архив не пошли.
     left: Vec<String>,
 }
@@ -60,6 +63,7 @@ impl Cpio {
             follow: false,
             sealed: false,
             newest: 0,
+            apart: None,
             left: Vec::new(),
         }
     }
@@ -77,7 +81,11 @@ impl Cpio {
         self.entry_at(name, mode, 0, data);
     }
 
-    fn entry_at(&mut self, name: &[u8], mode: u32, time: u32, data: &[u8]) {
+    fn entry_at(&mut self, name: &[u8], mode: u32, mut time: u32, data: &[u8]) {
+        if let Some(apart) = &mut self.apart {
+            apart.extend_from_slice(&time.to_le_bytes());
+            time = 0;
+        }
         let namesize = name.len() + 1;
         let fields = [
             self.ino,
@@ -204,6 +212,7 @@ impl Cpio {
     }
 
     fn finish(mut self) -> Vec<u8> {
+        self.apart = None;
         self.entry(b"TRAILER!!!", 0, &[]);
         self.out
     }
@@ -247,8 +256,8 @@ fn executable(_meta: &fs::Metadata, data: &[u8]) -> bool {
     data.starts_with(b"\x7fELF") || data.starts_with(b"#!")
 }
 
-/// Архив cpio каталога `dir` без времени файлов (база): файлы — от корня
-/// архива.
+/// Архив cpio каталога `dir` без времени файлов: файлы — от корня архива.
+#[cfg(test)]
 pub fn cpio(dir: &Path) -> Result<Vec<u8>, String> {
     Ok(archive(dir, b"", 0, |_| false)?.0)
 }
@@ -339,13 +348,42 @@ fn left_out(left: &[String]) -> Option<String> {
 /// Архив базы: каталог — укладывается, файл — готовый архив (`OUT.base`).
 /// Готовый на любой системе тот же до байта, поэтому сервер его узнаёт; у
 /// каталога вне Unix нет ни ссылок, ни бита исполнения.
-pub fn base_archive(base: &Path) -> Result<Vec<u8>, String> {
+/// Время файлов — только у каталога.
+pub fn base_archive(base: &Path) -> Result<Base, String> {
     if base.is_dir() {
-        return cpio(base);
+        let mut c = Cpio::new();
+        c.newest = newest();
+        c.apart = Some(Vec::new());
+        c.tree(base, b"", |_| false)?;
+        let times = c.apart.take().unwrap_or_default();
+        let archive = c.finish();
+        return Ok(Base { archive, times });
     }
     let data = fs::read(base).map_err(|e| format!("--base {}: {e}", base.display()))?;
     names(&data).map_err(|e| format!("--base {}: {e}", base.display()))?;
-    Ok(data)
+    Ok(Base {
+        archive: data,
+        times: Vec::new(),
+    })
+}
+
+/// Слой базы.
+pub struct Base {
+    /// Архив cpio без времени файлов: по его SHA-256 сервер узнаёт базу.
+    pub archive: Vec<u8>,
+    /// Раздел [`BASE_TIMES`]; пусто или нули — времени нет.
+    pub times: Vec<u8>,
+}
+
+impl Base {
+    /// Разделы выпуска с этой базой.
+    pub fn sections(&self) -> Vec<(&'static str, Vec<u8>)> {
+        let mut out = vec![("base", base_ref(&self.archive))];
+        if self.times.iter().any(|&b| b != 0) {
+            out.push((BASE_TIMES, self.times.clone()));
+        }
+        out
+    }
 }
 
 /// Имена записей архива; оборванный или чужой файл — ошибка.
@@ -496,10 +534,10 @@ impl Spec {
         Ok(())
     }
 
-    /// Слой базы: архив и ссылка на него в разделе `base`.
-    pub fn set_base(&mut self, archive: Vec<u8>) {
-        self.add("base", base_ref(&archive));
-        self.base = Some(archive);
+    /// Слой базы: архив, ссылка на него и время его файлов.
+    pub fn set_base(&mut self, base: Base) {
+        self.sections.extend(base.sections());
+        self.base = Some(base.archive);
     }
 }
 
@@ -665,7 +703,10 @@ mod tests {
         spec.add("rootfs", cpio(&[("app/a.conf", "new")]));
         spec.add("manifest", manifest.to_vec());
         assert!(config_section(&spec).is_err());
-        spec.set_base(cpio(&[("app/a.conf", "old"), ("etc/b.conf", "b")]));
+        spec.set_base(Base {
+            archive: cpio(&[("app/a.conf", "old"), ("etc/b.conf", "b")]),
+            times: Vec::new(),
+        });
         let text = config_section(&spec).unwrap().unwrap();
         let files = wsos_manifest::configs::parse_section(text.as_bytes()).unwrap();
         let sha = |d: &str| -> [u8; 32] { Sha256::digest(d.as_bytes()).into() };
@@ -727,12 +768,18 @@ mod tree_tests {
             for p in [&file, &d] {
                 fs::File::open(p).unwrap().set_modified(t).unwrap();
             }
-            (app_layer(&d).unwrap(), cpio(&d).unwrap())
+            (app_layer(&d).unwrap(), base_archive(&d).unwrap())
         };
         let ((one, base), (two, same)) = (at(0x6543_2100), at(0x6543_2101));
         assert!(one.windows(8).any(|w| w == b"65432100"));
         assert!(two.windows(8).any(|w| w == b"65432101"));
-        assert_eq!(base, same);
+        assert_eq!(base.archive, same.archive);
+        assert_eq!(base.archive, cpio(&d).unwrap());
+        // Одна запись — один файл.
+        assert_eq!(base.times, 0x6543_2100u32.to_le_bytes());
+        assert_eq!(same.times, 0x6543_2101u32.to_le_bytes());
+        assert_eq!(base.sections()[0], same.sections()[0]);
+        assert_eq!(same.sections()[1], (BASE_TIMES, same.times.clone()));
         assert_eq!(undated_digest(&one), undated_digest(&two));
         fs::write(&file, "y").unwrap();
         assert_ne!(undated_digest(&at(0x6543_2100).0), undated_digest(&one));

@@ -57,7 +57,7 @@ app() { # app ВЕРСИЯ → каталог
     local d=$work/app-$1
     mkdir -p "$d"
     cat >"$d/live.js" <<EOF
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "fs";
 const VERSION = "$1";
 if (!existsSync("/data/first")) writeFileSync("/data/first", VERSION);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -78,6 +78,7 @@ Bun.serve({
       }
     }
     if (u.pathname === "/cached") return new Response(VERSION, { headers: { "Cache-Control": "public, s-maxage=600" } });
+    if (u.pathname === "/base-time") return new Response(String(statSync("/etc/base-file").mtimeMs / 1000));
     if (u.pathname === "/shared") return new Response(readFileSync("/data/first", "utf8") + " " + readFileSync("/data/migrations", "utf8").trim());
     return new Response(VERSION);
   },
@@ -121,6 +122,9 @@ manifest "$work/m.toml"
 manifest "$work/other.toml"
 sed -i 's/^cache_mib = 1$/cache_mib = 2/' "$work/other.toml"
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$(app v1)")
+mkdir -p "$base/etc"
+echo base >"$base/etc/base-file"
+touch -d @1600000001 "$base/etc/base-file"
 
 # Образ — с сайтом, выпуски — без него, как после tools/hetzner.sh deploy:
 # выпуск без своего сайта берёт сайт образа, и подмена на ходу это знает.
@@ -208,8 +212,11 @@ boot
 [[ $(get /) == v1 ]] || fail "v1 не отвечает: $(get / || true)"
 [[ $(get /shared) == "v1 v1" ]] || fail "v1: /shared: $(get /shared || true)"
 [[ $(get /cached) == v1 && $(get /cached) == v1 ]] || fail "v1: /cached"
-echo "ok   образ: v1 за входной точкой, задание before прошло"
+[[ $(get /base-time) == 1600000001 ]] || fail "время файла базы: $(get /base-time || true)"
+echo "ok   образ: v1 за входной точкой, задание before прошло, время файла базы — как при сборке"
 
+# Та же база, собранная позже: сервер узнаёт её, а время берёт новое.
+touch -d @1600000002 "$base/etc/base-file"
 export work keys base HOST_PORT
 export -f deploy app
 out=$(under_load bash -c 'deploy v2 --live')
@@ -221,6 +228,7 @@ grep -q "'v2'" <<<"$res" || fail "новая версия не отвечала 
 for i in 1 2 3 4 5 6; do
     [[ $(get /) == v2 ]] || fail "после подмены ответ не v2: $(get / || true)"
 done
+[[ $(get /base-time) == 1600000002 ]] || fail "время файла базы после подмены: $(get /base-time || true)"
 shared=$(get /shared)
 [[ $shared == "v1 v1"* && $shared == *v2 ]] || fail "том не общий или before не прошёл в новом поколении: $shared"
 wait_log "swap: generation 0 stopped in" 30 || fail "поколение 0 не остановлено: $(grep -a 'swap:' "$log")"

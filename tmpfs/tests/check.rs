@@ -153,6 +153,38 @@ fn layers_app_over_base() {
     );
 }
 
+/// Время файлов базы лежит отдельно от её архива и слоя приложения не касается.
+#[test]
+fn times_of_the_base_come_apart() {
+    use wsos_tmpfs::{Growth, Tree};
+    type T<'d> = Tree<'d, wsos_tmpfs::check::TestFile>;
+    let base = cpio(&[
+        ("bin", 0o40755, b""),
+        (".", 0o40755, b"pad"),
+        ("bin/ruby", 0o100755, b"runtime"),
+        ("lib/a.rb", 0o100644, b"a"),
+    ]);
+    let app = cpio(&[("app/main.rb", 0o100644, b"main")]);
+    let times: Vec<u8> = [10u32, 0, 30].iter().flat_map(|t| t.to_le_bytes()).collect();
+    // Лишний хвост короче записи — не время.
+    let times = [&times[..], &[1, 2]].concat();
+    for portion in [1, 2, usize::MAX] {
+        let mut g = Growth::dated(&[&base, &app], &times);
+        while g.read(portion) {}
+        let (mut t, _) = T::from_growth(g, 16, |_| true);
+        let mut g = Growth::dated(&[&base, &app], &times);
+        while g.read(portion) {}
+        while t.graft(1, &mut g, portion).unwrap() {}
+        for generation in [0, 1] {
+            t.view(generation);
+            let of = |p: &str| t.lookup("/", p, true).unwrap().1.times.mtime / 1_000_000_000;
+            // У последнего файла времени в разделе нет.
+            let all = ["/bin", "/bin/ruby", "/lib/a.rb", "/app/main.rb"].map(of);
+            assert_eq!(all, [10, 30, 0, 0], "{portion}, {generation}");
+        }
+    }
+}
+
 /// Поколения (этап 15): свои файлы программ, общий `/data`.
 #[test]
 fn generations_share_data_only() {

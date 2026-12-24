@@ -105,8 +105,12 @@ fn same_bytes_as_bundle_py() {
             .status()
             .unwrap();
         assert!(ok.success());
-        let dated = fs::read(&rs).unwrap().windows(8).any(|w| w == b"3b9aca00");
-        assert_eq!(dated, i == 1, "case {i}: SOURCE_DATE_EPOCH");
+        let image = fs::read(&rs).unwrap();
+        let has = |time: &[u8]| image.windows(time.len()).any(|w| w == time);
+        assert_eq!(has(b"3b9aca00"), i == 1, "case {i}: SOURCE_DATE_EPOCH");
+        // Время файлов базы — отдельным разделом.
+        assert_eq!(has(b"base-times"), i < 2, "case {i}");
+        assert!(i != 1 || has(&1_000_000_000u32.to_le_bytes().repeat(5)), "base times");
         assert!(
             fs::read(&py).unwrap() == fs::read(&rs).unwrap(),
             "case {i}: container differs"
@@ -132,8 +136,8 @@ fn same_bytes_as_bundle_py() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// `--base ФАЙЛ.base` — тот же выпуск, что из каталога; оборванный или чужой
-/// файл — отказ.
+/// `--base ФАЙЛ.base` — тот же выпуск, что из каталога, но без времени файлов
+/// базы; оборванный или чужой файл — отказ.
 #[test]
 fn ready_base_archive_gives_the_same_release() {
     let d = std::env::temp_dir().join(format!("wsos-cli-base-{}", std::process::id()));
@@ -142,6 +146,7 @@ fn ready_base_archive_gives_the_same_release() {
     tree(&d.join("root"));
     let bundle = |out: &str, base: &str| {
         Command::new(env!("CARGO_BIN_EXE_wsos"))
+            .env("SOURCE_DATE_EPOCH", "0")
             .arg("bundle")
             .arg(d.join(out))
             .arg("--base")

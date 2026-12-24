@@ -15,7 +15,7 @@
 //! для образа и для выпуска; подпись выпуска покрывает ссылку.
 
 use sha2::Digest as _;
-use wsos_manifest::bundle::BaseRef;
+use wsos_manifest::bundle::{BASE_TIMES, BaseRef};
 
 pub struct Ramdisk {
     /// Образ сайта: (виртуальный адрес, длина) — как ждёт `site::init`.
@@ -38,6 +38,16 @@ pub struct Ramdisk {
     pub base: Option<(&'static [u8], BaseRef)>,
     /// Ссылка на базу есть, а базы нет или она не та.
     pub base_error: Option<&'static str>,
+    /// Время файлов базы ([`BASE_TIMES`]).
+    pub base_times: &'static [u8],
+}
+
+/// Слои дерева файлов программ.
+pub struct Layers {
+    /// Архивы cpio: база, если есть, затем приложение.
+    pub archives: alloc::vec::Vec<&'static [u8]>,
+    /// Время файлов базы; без базы — пусто.
+    pub base_times: &'static [u8],
 }
 
 impl Ramdisk {
@@ -53,16 +63,16 @@ impl Ramdisk {
             id: None,
             base: None,
             base_error: None,
+            base_times: &[],
         }
     }
 
-    /// Слои дерева файлов: база, затем приложение.
-    pub fn layers(&self) -> alloc::vec::Vec<&'static [u8]> {
-        self.base
-            .map(|(b, _)| b)
-            .into_iter()
-            .chain(self.rootfs)
-            .collect()
+    pub fn layers(&self) -> Layers {
+        let base = self.base.map(|(b, _)| b);
+        Layers {
+            archives: base.into_iter().chain(self.rootfs).collect(),
+            base_times: base.map_or(&[], |_| self.base_times),
+        }
     }
 }
 
@@ -136,6 +146,7 @@ pub fn sections(addr: u64, len: u64) -> Ramdisk {
             wsos_manifest::needs::SECTION => {
                 out.needs = Some(&bytes[off as usize..(off + size) as usize]);
             }
+            BASE_TIMES => out.base_times = &bytes[off as usize..(off + size) as usize],
             "base" | wsos_manifest::configs::SECTION => {}
             other => log!("bundle", "unknown section {other}"),
         }
