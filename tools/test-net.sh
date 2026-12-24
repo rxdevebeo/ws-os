@@ -23,7 +23,7 @@ done
 # крутилось бы вместо сна. Прерывание есть у virtio-net 1.0; у старого
 # интерфейса и других карт в QEMU его нет.
 if [[ -z ${NIC:-} && -z ${VIRTIO_LEGACY:-} ]]; then
-    grep -aq "MSI-X wakes an idle CPU" "$log" || fail "virtio-net без MSI-X"
+    log_has "MSI-X wakes an idle CPU" || fail "virtio-net без MSI-X"
     before=$(metric net_irqs)
     woken=0
     # Не каждый раз: кадр мог застать CPU 0 за работой, а на занятом
