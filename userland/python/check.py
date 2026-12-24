@@ -162,6 +162,22 @@ def _():
     return f"dont_write_bytecode={sys.dont_write_bytecode}"
 
 
+@check("interfaces")
+def _():
+    # getifaddrs из glibc: Home Assistant на отказе не открывает порт.
+    import ctypes
+    import socket
+    libc, first = ctypes.CDLL(None, use_errno=True), ctypes.c_void_p()
+    assert libc.getifaddrs(ctypes.byref(first)) == 0, os.strerror(ctypes.get_errno())
+    libc.freeifaddrs(first)
+    names = [name for _, name in socket.if_nameindex()]
+    assert "lo" in names, names
+    # Список из одной петли не должен отменять IPv4 у getaddrinfo.
+    got = socket.getaddrinfo("127.0.0.1", 80, socket.AF_INET, socket.SOCK_STREAM, 0, socket.AI_ADDRCONFIG)
+    assert got[0][4] == ("127.0.0.1", 80), got
+    return " ".join(names)
+
+
 @check("cpu-number")
 def _():
     # На Linux — vDSO, у WS-OS — вызов getcpu: его зовут uvloop и gRPC.

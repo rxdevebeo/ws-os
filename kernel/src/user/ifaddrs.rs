@@ -1,4 +1,4 @@
-//! Список сетевых интерфейсов для `getifaddrs` (musl спрашивает его у
+//! Список сетевых интерфейсов для `getifaddrs` (libc спрашивает его у
 //! `AF_NETLINK`): ответы ровно на два вопроса — интерфейсы и их адреса, и
 //! только петля. Адреса машины программе за входной точкой не нужны, а без
 //! ответа `os.networkInterfaces()` бросает исключение: fastify падал на
@@ -16,11 +16,11 @@ const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
 
-/// Профили, которым отвечают; остальные рантаймы обходятся отказом
-/// `EAFNOSUPPORT` (Go проверен именно с ним). Puma без ответа не знает, есть
-/// ли у машины IPv6.
+/// Профили, которым отвечают: `getifaddrs` есть в любой libc, а на отказе Home
+/// Assistant и Node не открывают порт. Go спрашивает сам, без libc, и проверен
+/// с отказом `EAFNOSUPPORT`. Puma без ответа не знает, есть ли у машины IPv6.
 pub fn offered(profile: &str) -> bool {
-    matches!(profile, "node" | "bun" | "ruby")
+    matches!(profile, "node" | "bun" | "ruby" | "python" | "php" | "native")
 }
 
 /// Сообщение: заголовок и тело, выровненное до 4 байт.
@@ -43,12 +43,18 @@ fn attribute(out: &mut Vec<u8>, ty: u16, data: &[u8]) {
 }
 
 /// Ответ на запрос `nlmsghdr`; `None` — такой вопрос не поддержан.
-pub fn reply(request: &[u8]) -> Option<Vec<u8>> {
+///
+/// Адреса — только после интерфейсов (`links`), как спрашивает `getifaddrs`.
+/// Одни адреса спрашивает `getaddrinfo` из glibc: увидев одну петлю, он с
+/// `AI_ADDRCONFIG` решил бы, что IPv4 у машины нет, и не нашёл бы ни одного
+/// имени, а после отказа считает, что есть всё.
+pub fn reply(request: &[u8], links: &mut bool) -> Option<Vec<u8>> {
     let head = request.get(..HEADER)?;
     let seq = [head[8], head[9], head[10], head[11]];
     let mut body = Vec::new();
     let ty = match u16::from_le_bytes([head[4], head[5]]) {
         RTM_GETLINK => {
+            *links = true;
             // ifinfomsg: ARPHRD_LOOPBACK, номер 1, UP | LOOPBACK | RUNNING.
             body.extend_from_slice(&[0, 0]);
             body.extend_from_slice(&772u16.to_le_bytes());
@@ -59,7 +65,7 @@ pub fn reply(request: &[u8]) -> Option<Vec<u8>> {
             attribute(&mut body, 1, &[0; 6]); // IFLA_ADDRESS
             RTM_NEWLINK
         }
-        RTM_GETADDR => {
+        RTM_GETADDR if *links => {
             // ifaddrmsg: AF_INET, /8, постоянный, область узла, номер 1.
             body.extend_from_slice(&[2, 8, 0x80, 254]);
             body.extend_from_slice(&1u32.to_le_bytes());

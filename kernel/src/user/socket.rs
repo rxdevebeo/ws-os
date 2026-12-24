@@ -60,6 +60,7 @@ pub const AF_INET6: u16 = 10;
 
 pub const EAGAIN: i64 = 11;
 pub const EPIPE: i64 = 32;
+const EPERM: i64 = 1;
 pub const EINVAL: i64 = 22;
 pub const EADDRINUSE: i64 = 98;
 const EADDRNOTAVAIL: i64 = 99;
@@ -171,9 +172,10 @@ pub enum State {
         peer: Option<Addr>,
     },
     /// Вопросы `getifaddrs` ([`super::ifaddrs`]): ответ, который ещё не
-    /// прочитан.
+    /// прочитан. `links` — программа уже спросила интерфейсы.
     Interfaces {
         reply: Vec<u8>,
+        links: bool,
     },
     /// Локальный сокет с именем (`socket(AF_UNIX)`): слушать его некому,
     /// поэтому `connect` отвечает отказом, как Linux без нужного демона.
@@ -773,6 +775,10 @@ impl Socket {
     }
 
     /// Локальный сокет с именем ([`State::Local`]).
+    fn is_interfaces(&self) -> bool {
+        matches!(*self.state.lock(), State::Interfaces { .. })
+    }
+
     fn is_local(&self) -> bool {
         matches!(*self.state.lock(), State::Local)
     }
@@ -1231,7 +1237,7 @@ impl Socket {
     }
 
     fn recv_from_inner(&self, out: &mut [u8], peek: bool) -> Result<(usize, Option<Addr>), i64> {
-        if let State::Interfaces { ref mut reply } = *self.state.lock() {
+        if let State::Interfaces { ref mut reply, .. } = *self.state.lock() {
             if reply.is_empty() {
                 return Err(-EAGAIN);
             }
@@ -1560,8 +1566,8 @@ impl Socket {
     }
 
     fn send_to_inner(&self, data: &[u8], to: Option<Addr>) -> Result<usize, i64> {
-        if let State::Interfaces { ref mut reply } = *self.state.lock() {
-            *reply = super::ifaddrs::reply(data).ok_or(-EOPNOTSUPP)?;
+        if let State::Interfaces { ref mut reply, ref mut links } = *self.state.lock() {
+            *reply = super::ifaddrs::reply(data, links).ok_or(-EOPNOTSUPP)?;
             return Ok(data.len());
         }
         let udp = match *self.state.lock() {
@@ -1834,7 +1840,7 @@ impl Socket {
                 self.skip_foreign(s, peer);
                 s.peek().map_or(0, |(d, _)| d.len())
             }),
-            State::Interfaces { ref reply } => reply.len(),
+            State::Interfaces { ref reply, .. } => reply.len(),
             _ => 0,
         }
     }
@@ -2416,6 +2422,8 @@ const SOCK_DGRAM: u64 = 2;
 const SOCK_RAW: u64 = 3;
 const SOCK_SEQPACKET: u64 = 5;
 const AF_NETLINK: u16 = 16;
+/// Размер `sockaddr_nl`.
+const SOCKADDR_NL: usize = 12;
 const SOCK_NONBLOCK: u64 = 0o4000;
 const SOCK_CLOEXEC: u64 = 0o2000000;
 pub const MSG_PEEK: u64 = 2;
@@ -2451,7 +2459,7 @@ pub fn socket(t: &mut Thread, domain: u64, ty: u64, protocol: u64) -> i64 {
         && matches!(ty & 0xf, SOCK_RAW | SOCK_DGRAM)
         && super::ifaddrs::offered(t.proc.policy.profile.name)
     {
-        let state = State::Interfaces { reply: Vec::new() };
+        let state = State::Interfaces { reply: Vec::new(), links: false };
         let s = Socket::with_state(family, state, None);
         return files::install_object(t, FileKind::Socket(s), fd_flags(ty));
     }
@@ -2654,11 +2662,38 @@ fn read_addr(t: &Thread, addr: u64, len: u64) -> Result<(u16, IpAddr), i64> {
     parse_addr(&b)
 }
 
+/// `sockaddr_nl` ядра: номер сокета 0. Он же в ответах и у самой программы:
+/// glibc сверяет и отправителя, и номер, а чужой ответ молча ждёт заново.
+fn interfaces_addr() -> [u8; SOCKADDR_NL] {
+    let mut b = [0u8; SOCKADDR_NL];
+    b[..2].copy_from_slice(&AF_NETLINK.to_le_bytes());
+    b
+}
+
+/// bind сокета `getifaddrs`: glibc зовёт его с нулевым `sockaddr_nl`
+/// { семейство, 2 байта, номер, группы }. Подписок на события нет.
+fn bind_interfaces(t: &Thread, addr: u64, len: u64) -> i64 {
+    let mut b = [0u8; SOCKADDR_NL];
+    if len < SOCKADDR_NL as u64 {
+        return -EINVAL;
+    }
+    if t.proc.space.lock().read(addr, &mut b).is_err() {
+        return -EFAULT;
+    }
+    if b[..2] != AF_NETLINK.to_le_bytes() {
+        return -EINVAL;
+    }
+    if b[8..] == [0; 4] { 0 } else { -EPERM }
+}
+
 pub fn bind(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
     let f = match sock(t, fd) {
         Ok(f) => f,
         Err(e) => return e,
     };
+    if as_socket(&f).is_interfaces() {
+        return bind_interfaces(t, addr, len);
+    }
     if as_socket(&f).is_local() {
         return -EAFNOSUPPORT;
     }
@@ -2851,6 +2886,12 @@ pub fn name(t: &mut Thread, fd: u64, addr: u64, lenp: u64, peer: bool) -> i64 {
         Err(e) => return e,
     };
     let s = as_socket(&f);
+    if !peer && s.is_interfaces() {
+        if addr == 0 || lenp == 0 {
+            return -EFAULT;
+        }
+        return put_addr(t, addr, lenp, &interfaces_addr());
+    }
     let (port, ip) = if peer {
         match s.peer() {
             Some(p) => p,
@@ -2888,11 +2929,13 @@ pub fn recvfrom(
             if t.proc.space.lock().write(buf, &data[..n]).is_err() {
                 return -EFAULT;
             }
-            if let Some((ip, port)) = from {
-                let r = put_addr(t, addr, lenp, &encode_addr(s.family, port, ip));
-                if r < 0 {
-                    return r;
-                }
+            let r = match from {
+                Some((ip, port)) => put_addr(t, addr, lenp, &encode_addr(s.family, port, ip)),
+                None if s.is_interfaces() => put_addr(t, addr, lenp, &interfaces_addr()),
+                None => 0,
+            };
+            if r < 0 {
+                return r;
             }
             n as i64
         }
@@ -3054,6 +3097,9 @@ fn msg_within(
                 msg + 8,
                 &encode_addr(s.family, port, ip),
             ),
+            None if name != 0 && s.is_interfaces() => {
+                write_addr(&mut space, name, namelen as u32, msg + 8, &interfaces_addr())
+            }
             _ => match space.write(msg + 8, &0u32.to_le_bytes()) {
                 Ok(()) => 0,
                 Err(_) => -EFAULT,
