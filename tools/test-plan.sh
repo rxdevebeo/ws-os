@@ -26,6 +26,8 @@ python3 -c 'import secrets; print(secrets.token_hex(32))' >"$secrets/audit/key"
 truncate -s 160M "$work/data.img"
 cat >"$work/app/app.js" <<'EOF'
 if (process.env.BROKEN) process.exit(3);
+// Прежний экземпляр останавливается не сразу: всё это время он выглядит работающим.
+process.on("SIGTERM", () => setTimeout(() => process.exit(0), 3000));
 Bun.serve({ port: Number(process.env.PORT), fetch: () => new Response(`${process.pid} ${process.env.GREETING}`) });
 EOF
 cat >"$work/m.toml" <<'EOF'
@@ -141,8 +143,8 @@ out=$(timeout 200 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyCheck
     -o IdentitiesOnly=yes -o IdentityAgent=none -i "$keys/client" wsos@127.0.0.1 approve "$n" "$code" </dev/null) && fail "сломанная программа: $out"
 marks
 [[ $marks == "failed done,done,skipped "* || $marks == "failed done,failed,skipped "* ]] || fail "сломанная программа: $marks: $out"
-as client env del app BROKEN </dev/null >/dev/null || fail "env del"
-as client restart app </dev/null >/dev/null || as client start app </dev/null >/dev/null || fail "restart"
+[[ $(field 'v["result"]') == *"after step 2: the restart failed"* ]] || fail "сломанная программа: $out"
+as client env </dev/null | grep -q BROKEN && fail "после неудачного перезапуска осталась новая настройка"
 answers
 echo "ok   программа не поднялась после шага — план остановлен"
 

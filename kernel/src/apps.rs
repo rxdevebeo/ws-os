@@ -2464,6 +2464,11 @@ pub fn restarting(name: &str) -> bool {
     RESTARTING.lock().iter().any(|x| x == name)
 }
 
+/// Идёт ли перезапуск какой-нибудь программы командой `restart`.
+pub fn restarting_any() -> bool {
+    !RESTARTING.lock().is_empty()
+}
+
 /// Запускает остановленные экземпляры программы: сколько их.
 pub fn start_stopped(name: &str) -> usize {
     let program = get().and_then(|m| m.programs.iter().find(|p| p.process.name == name));

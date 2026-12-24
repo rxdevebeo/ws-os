@@ -447,6 +447,7 @@ pub async fn run_plan(
             return end_plan(p.n, &key, Err(e));
         }
         with_report(p.n, |r| r.steps[i].0 = Mark::Running);
+        let failed = crate::metrics::RESTART_FAILED.get();
         if reboot && !plan.checks.is_empty() && !keep(&p, &key).await {
             let e = "the plan is not saved on the volume: no reboot";
             return end_plan(p.n, &key, Err(e.into()));
@@ -474,7 +475,18 @@ pub async fn run_plan(
             }
             return;
         }
-        if let Err(e) = settle(&before).await {
+        // Перезапуск идёт своей задачей: пока она не остановила прежний
+        // экземпляр, программа выглядит работающей. Свой срок у него есть.
+        while crate::apps::restarting_any() {
+            crate::timer::sleep_ms(POLL_MS).await;
+        }
+        // Неудачный возвращает прежние значения, и новых проблем нет.
+        let settled = if crate::metrics::RESTART_FAILED.get() == failed {
+            settle(&before).await
+        } else {
+            Err("the restart failed, see log".into())
+        };
+        if let Err(e) = settled {
             let e = Code::Unhealthy.with(alloc::format!("after step {}: {e}", i + 1));
             return end_plan(p.n, &key, Err(e));
         }
