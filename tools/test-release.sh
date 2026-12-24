@@ -157,8 +157,10 @@ heap_after=$(heap_floor)
 # служебного порта.
 spare=$(( $(value after tx_buffers_spare) - spare_before ))
 heap_delta=$((heap_after - heap_before - spare * $(buffer_kib TCP_TX_BUFFER) * 1024))
-# Небольшая разница — длина строк самого ответа /metrics и шаг пилы.
-((heap_delta >= -4096 && heap_delta <= 4096)) ||
+# Небольшая разница — длина строк самого ответа /metrics, шаг пилы и таблицы,
+# которые дорастают один раз: за пять повторов этой нагрузки куча прибавила
+# 7 КиБ и остановилась. Утечка в 17 байт на соединение уже заметна.
+((heap_delta >= -8192 && heap_delta <= 8192)) ||
     fail "heap_used: было $heap_before, стало $heap_after (в запасе буферов отправки +$spare)"
 echo "ok   release: conn_active, res_open, buf_bytes вернулись к исходным, тайм-аутов $timeouts, conn_slow +$slow," \
     "conn_queue_peak=$queue_peak, buf_bytes_peak=$peak из $((slots * per_conn)), heap_used $heap_before → $heap_after," \
