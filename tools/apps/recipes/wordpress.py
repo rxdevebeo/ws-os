@@ -32,10 +32,10 @@ class Recipe(PhpApp):
     plugins = ()
 
     def build(self, b):
-        self.code(b)
+        self.unpack(b)
         self.finish(b, self.install())
 
-    def code(self, b):
+    def unpack(self, b):
         b.unpack(f"https://wordpress.org/wordpress-{b.v}.tar.gz", strip=1)
         (b.out / "wp-config.php").write_text(CONFIG)
 

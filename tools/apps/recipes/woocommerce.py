@@ -13,7 +13,7 @@ class Recipe(wordpress.Recipe):
 
     def build(self, b):
         woo, b.v = b.v, "7.2"
-        self.code(b)
+        self.unpack(b)
         b.unpack(f"https://downloads.wordpress.org/plugin/woocommerce.{woo}.zip", to="$OUT/wp-content/plugins")
         b.v = woo
         self.finish(b, self.install())
