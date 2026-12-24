@@ -55,6 +55,7 @@ mod sqlite;
 mod tested;
 mod top;
 mod ui;
+mod watchdog;
 mod update;
 #[cfg(windows)]
 mod windows;
@@ -267,6 +268,19 @@ Deployment and operations (HOST: address or user@address of the SSH console):
   wsos backups verify DIR [COPY]               check again: checksums, databases
   wsos backups list DIR [--area PROGRAM]       copies; files and rows of tables
   wsos backups diff DIR OLD NEW [--area PROGRAM]   what changed between two copies
+  wsos watchdog run SERIAL_LOG --vm NAME --health-url URL --state DIR --archive DIR
+                               --key-file AUDIT_KEY... [--canary SECRET]
+                               [--recipient-cert CERT.pem] [--openssl PROGRAM]
+      watch a server from the machine that has its serial port in a file:
+      check the signed audit stream, ask URL for ok, write alerts and status
+      to --state and the log to --archive in segments with checksums, encrypted
+      with --recipient-cert. --canary: a secret nobody should read. Times in
+      seconds: --heartbeat-timeout 130, --collector-timeout 40, --restart-delay 5,
+      --probe-interval 5, --probe-timeout 2, --segment-seconds 30, --duration;
+      --segment-bytes 4194304, --keep-segments 120
+  wsos watchdog check STATUS.json [--max-age SECONDS]   exit code 1: it does not
+      run, does not read the log, or the server does not answer
+  wsos watchdog verify-archive SEGMENT.zip              checksums of a segment
   wsos fleet HOSTS status|diff|apply
   wsos fleet HOSTS run COMMAND
       many servers at once. HOSTS is a file, a line per server:
@@ -609,6 +623,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
             Ok(data::data(host, words, &options)?)
         }
         "backups" => backups_cmd(rest),
+        "watchdog" => watchdog_cmd(rest),
         "fleet" => {
             // Команда консоли — со своими `--ключами`: их разбирает сервер.
             let words: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -940,6 +955,62 @@ fn backups_cmd(rest: &[String]) -> Result<(), Failure> {
         ("list", [dir]) => Ok(backups::list(Path::new(dir), a.flag("area"))?),
         ("diff", [dir, old, new]) => Ok(backups::diff(Path::new(dir), old, new, a.flag("area"))?),
         _ => Err(usage("backups pull HOST DIR | check DIR | verify DIR [COPY] | list DIR | diff DIR OLD NEW")),
+    }
+}
+
+fn watchdog_cmd(rest: &[String]) -> Result<(), Failure> {
+    let Some((action, rest)) = rest.split_first() else {
+        return Err(usage("watchdog run|check|verify-archive"));
+    };
+    let known: &[&str] = match action.as_str() {
+        "run" => &[
+            "vm", "health-url", "state", "archive", "key-file", "recipient-cert", "openssl", "canary",
+            "heartbeat-timeout", "collector-timeout", "restart-delay", "probe-interval", "probe-timeout",
+            "segment-seconds", "segment-bytes", "keep-segments", "duration",
+        ],
+        "check" => &["max-age"],
+        "verify-archive" => &[],
+        _ => return Err(usage("watchdog run|check|verify-archive")),
+    };
+    let a = Args::parse(rest, known)?;
+    let number = |name: &str, default: f64| match a.flag(name).map(str::parse::<f64>) {
+        None => Ok(default),
+        Some(Ok(n)) if n > 0.0 && n < 1e12 => Ok(n),
+        Some(_) => Err(usage(format!("--{name}: expected a positive number"))),
+    };
+    let time = |name: &str, default: f64| number(name, default).map(std::time::Duration::from_secs_f64);
+    let need = |name: &str| a.flag(name).ok_or_else(|| usage(format!("watchdog run: --{name} is required")));
+    if action == "check" {
+        return Ok(watchdog::check(Path::new(a.one("STATUS.json")?), number("max-age", 15.0)?)?);
+    }
+    if action == "verify-archive" {
+        return watchdog::verify(Path::new(a.one("SEGMENT.zip")?)).map_err(Failure::Unchecked);
+    }
+    need("key-file")?;
+    let o = watchdog::Options {
+        log: Path::new(a.one("SERIAL_LOG")?),
+        vm: need("vm")?,
+        health: need("health-url")?,
+        state: Path::new(need("state")?),
+        archive: Path::new(need("archive")?),
+        keys: a.flags.iter().filter(|(n, _)| *n == "key-file").map(|(_, v)| Path::new(*v)).collect(),
+        recipient: a.flag("recipient-cert").map(Path::new),
+        openssl: a.flag("openssl").unwrap_or("openssl"),
+        canary: a.flag("canary"),
+        heartbeat: time("heartbeat-timeout", 130.0)?,
+        collector: time("collector-timeout", 40.0)?,
+        restart: time("restart-delay", 5.0)?,
+        probe_every: time("probe-interval", 5.0)?,
+        probe_limit: time("probe-timeout", 2.0)?,
+        segment_time: time("segment-seconds", 30.0)?,
+        segment_bytes: number("segment-bytes", 4_194_304.0)? as u64,
+        keep: number("keep-segments", 120.0)?.max(1.0) as usize,
+        duration: a.flag("duration").map(|_| time("duration", 1.0)).transpose()?,
+    };
+    match watchdog::run(&o) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure::Quiet),
+        Err(e) => Err(Failure::Unchecked(e)),
     }
 }
 

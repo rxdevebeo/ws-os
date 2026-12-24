@@ -94,6 +94,23 @@ tools/wsos update HOST --check https://example.com/
 - Repeat `wsos audit` afterwards. "Nothing to update" means that this repository
   still builds the same base.
 
+**Watching from outside.** A server that was taken over can stay silent or lie,
+so another machine checks it: the one that has its serial port in a file, for
+example the virtualization host.
+
+```sh
+tools/wsos watchdog run serial.log --vm web --health-url https://SITE/healthz \
+  --key-file secrets/audit/key --state watch/state --archive watch/archive
+```
+
+It believes only the signed audit stream, expects `ok` from the address, writes
+alerts to `watch/state/alerts.ndjson` and keeps the log in archives with
+checksums. `--canary SECRET` raises an alert when a program reads a secret that
+nobody should need; `--recipient-cert CERT.pem` encrypts the archives, so the
+watching machine cannot read them later. To notice that the watchdog itself died,
+run `tools/wsos watchdog check watch/state/status.json` from cron: exit code 1
+means trouble. `tools/wsos watchdog verify-archive SEGMENT.zip` checks an archive.
+
 ## Deploy and roll back
 
 **Deploy a version without a reboot:**

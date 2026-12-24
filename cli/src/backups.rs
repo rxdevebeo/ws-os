@@ -442,7 +442,7 @@ fn private() -> fs::OpenOptions {
     options
 }
 
-fn private_dir(root: &Path) -> Result<(), String> {
+pub fn private_dir(root: &Path) -> Result<(), String> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

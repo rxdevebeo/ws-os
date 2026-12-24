@@ -1296,6 +1296,7 @@ name = "wsos-cli"
 version = "0.1.0"
 dependencies = [
  "getrandom",
+ "hmac",
  "libc",
  "sha2",
  "windows-sys",

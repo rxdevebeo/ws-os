@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the observer on a local HTTP probe and synthetic signed guest log."""
+"""`wsos watchdog` на местном ответчике и подписанном логе; запуск — cli/tests/watchdog.rs."""
 
 import hashlib
 import hmac
@@ -7,18 +7,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import runpy
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
 import zipfile
 
 
-CLI = [sys.executable, "-I", str(Path(__file__).with_name("wsos-observer.py"))]
+CLI = [os.environ["WSOS"], "watchdog"]
 KEY = bytes(range(32))
 
 
@@ -91,7 +88,7 @@ class Observer(unittest.TestCase):
                 check = subprocess.run(CLI + ["check", str(self.state / "status.json")], capture_output=True, timeout=5)
                 self.assertEqual(check.returncode, 0, check.stderr)
                 duplicate = subprocess.run(cmd, capture_output=True, timeout=5)
-                self.assertIn(b"observer already owns", duplicate.stderr)
+                self.assertIn(b"another watchdog", duplicate.stderr)
                 self.stop_http.healthy = False
                 self.assert_alert("health_failed")
                 self.assert_alert("audit_heartbeat_timeout")
@@ -124,6 +121,30 @@ class Observer(unittest.TestCase):
         self.assertEqual(check.returncode, 1)
 
     def test_repacked_archive_with_modified_log_fails_verification(self):
+        # Прежний наблюдатель сжимал архивы: такие тоже читаются.
+        def pack(name, log, **options):
+            target = self.root / name
+            digest = hashlib.sha256(good).hexdigest()
+            meta = {"schema": 1, "capture_id": "test", "artifacts": {
+                name: {"bytes": len(good), "sha256": digest} for name in ("serial.log", "events.ndjson")}}
+            with zipfile.ZipFile(target, "x", **options) as package:
+                package.writestr("manifest.json", json.dumps(meta))
+                package.writestr("serial.log", log)
+                package.writestr("events.ndjson", good)
+            return subprocess.run(CLI + ["verify-archive", str(target)], capture_output=True, timeout=20)
+
+        good = b"".join(b"%d line %s\n" % (n, hashlib.sha256(b"%d" % n).hexdigest().encode()) for n in range(3000)) + bytes(40000)
+        for name, options in {
+            "stored.zip": {},
+            "packed.zip": {"compression": zipfile.ZIP_DEFLATED},
+            "fixed.zip": {"compression": zipfile.ZIP_DEFLATED, "compresslevel": 1},
+        }.items():
+            result = pack(name, good, **options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = pack("changed.zip", good[:-1] + b"b", compression=zipfile.ZIP_DEFLATED)
+        self.assertIn(b"does not match", result.stderr)
+        result = pack("bomb.zip", bytes(64 * 1024 * 1024), compression=zipfile.ZIP_DEFLATED)
+        self.assertIn(b"longer than", result.stderr)
         target = self.root / "tampered.zip"
         meta = {"schema": 1, "capture_id": "test",
                 "artifacts": {name: {"bytes": 1, "sha256": hashlib.sha256(b"a").hexdigest()}
@@ -134,50 +155,7 @@ class Observer(unittest.TestCase):
             package.writestr("events.ndjson", b"a")
         result = subprocess.run(CLI + ["verify-archive", str(target)], capture_output=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"artifact mismatch", result.stderr)
-
-    def test_encryption_child_has_no_console_on_windows(self):
-        package = runpy.run_path(CLI[-1])["package"]
-        stage = self.root / "stage"
-        stage.mkdir()
-        (stage / "serial.log").write_bytes(b"COM1")
-        manifest = {"artifacts": {"serial.log": {}}}
-
-        def encrypt(args, **_options):
-            Path(args[args.index("-out") + 1]).write_bytes(b"encrypted fixture")
-
-        with patch("subprocess.run", side_effect=encrypt) as command:
-            package(stage, self.root / "segment", manifest, self.root / "recipient.pem")
-        expected = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        self.assertEqual(command.call_args.kwargs["creationflags"], expected)
-
-
-class Signals(unittest.TestCase):
-    def test_urgent_alerts_are_not_displaced_by_a_flood(self):
-        observer = runpy.run_path(CLI[-1])
-        signals, progress = observer["Signals"](maxsize=4), {"signal_dropped": 0}
-        for _ in range(10):
-            observer["signal"](signals, progress, {"kind": "guest_log_dropped"})
-        observer["signal"](signals, progress, {"kind": "canary_access"})
-        self.assertEqual(progress["signal_dropped"], 6)
-        self.assertEqual(signals.get_nowait()["kind"], "canary_access")
-
-    def test_oversized_artifact_is_not_inflated(self):
-        observer = runpy.run_path(CLI[-1])
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "bomb.zip"
-            manifest = {"schema": 1, "artifacts": {"serial.log": {"bytes": 10, "sha256": "0" * 64}}}
-            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as out:
-                out.writestr("manifest.json", json.dumps(manifest))
-                out.writestr("serial.log", bytes(64 * 1024 * 1024))
-            with self.assertRaisesRegex(ValueError, "artifact mismatch"):
-                observer["verify_archive"](path, ("serial.log",))
-            manifest["artifacts"]["serial.log"]["bytes"] = -1
-            with zipfile.ZipFile(path, "w") as out:
-                out.writestr("manifest.json", json.dumps(manifest))
-                out.writestr("serial.log", b"")
-            with self.assertRaisesRegex(ValueError, "out of range"):
-                observer["verify_archive"](path, ("serial.log",))
+        self.assertIn(b"does not match", result.stderr)
 
 
 if __name__ == "__main__":

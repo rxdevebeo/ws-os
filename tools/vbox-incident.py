@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 import zipfile
 
 
-OBS = runpy.run_path(str(Path(__file__).with_name("wsos-observer.py")))
+OBS = runpy.run_path(str(Path(__file__).with_name("evidence.py")))
 utc, encode = OBS["utc"], OBS["encode"]
 
 
