@@ -34,8 +34,10 @@
 //!
 //! **Смена программы.** Между программами ядро ОС сбрасывает предсказатель
 //! переходов процессора, и новая программа разгоняет его заново: 10–20 мкс.
-//! Поэтому ядро, выбирая поток, сначала ищет поток той программы, что шла на
-//! нём последней ([`Streak`]), и только недолго: дальше — порядок очереди.
+//! Поэтому из одинаково занятых ядер поток получает то, где последней шла его
+//! программа, пусть оно и спит: разбудить дешевле. А ядро, выбирая поток,
+//! сначала ищет поток той программы, что шла на нём последней ([`Streak`]), и
+//! только недолго: дальше — порядок очереди.
 //!
 //! **Память процесса.** Пока CPU 0 снимает или ограничивает отображения
 //! ([`RunQueue::hold`]), потоки этого процесса ядрам не выдаются; тех, кто уже
@@ -156,6 +158,8 @@ struct Core {
     /// Принимает потоки (запущено и не занято профилем).
     usable: bool,
     running: u16,
+    /// Чей поток ядро взяло последним.
+    last: Option<u8>,
     head: u16,
     tail: u16,
     len: u16,
@@ -245,6 +249,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
             cores: [Core {
                 usable: false,
                 running: NONE,
+                last: None,
                 head: NONE,
                 tail: NONE,
                 len: 0,
@@ -274,7 +279,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         }
         let mut i = self.cores[cpu].head;
         while i != NONE
-            && let Some(to) = self.place(None)
+            && let Some(to) = self.place(self.slots[usize::from(i)].program, None)
         {
             let next = self.slots[usize::from(i)].next;
             self.unlink(cpu, NONE, i);
@@ -324,7 +329,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         if i == NONE || !self.has_share(program) {
             return None;
         }
-        let cpu = self.place(hint)?;
+        let cpu = self.place(program, hint)?;
         let s = &mut self.slots[usize::from(i)];
         self.free = s.next;
         self.vacant -= 1;
@@ -387,6 +392,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         let s = &mut self.slots[usize::from(i)];
         s.state = State::Running;
         s.cpu = cpu as u16;
+        self.cores[cpu].last = Some(s.program);
         self.cores[cpu].running = i;
         Some(usize::from(i))
     }
@@ -409,9 +415,9 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         let s = &mut self.slots[slot];
         match s.state {
             State::Waiting => {
-                let home = usize::from(s.cpu);
+                let (home, program) = (usize::from(s.cpu), s.program);
                 // Все ядра выключены: в очередь прежнего, её разберёт CPU 0.
-                let cpu = self.place(Some(home)).unwrap_or(home);
+                let cpu = self.place(program, Some(home)).unwrap_or(home);
                 let s = &mut self.slots[slot];
                 s.state = State::Queued;
                 s.cpu = cpu as u16;
@@ -521,17 +527,20 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         })
     }
 
-    /// Ядро для готового потока: свободное, из них — бодрствующее, из них —
-    /// прежнее; свободных нет — с самой короткой очередью (при равенстве —
-    /// прежнее).
-    fn place(&self, hint: Option<usize>) -> Option<usize> {
+    /// Ядро для готового потока: свободное, а если таких нет — с самой короткой
+    /// очередью. Из равных — где последней шла эта же программа, затем
+    /// бодрствующее, затем прежнее.
+    fn place(&self, program: u8, hint: Option<usize>) -> Option<usize> {
         let load = |c: usize| {
             let core = &self.cores[c];
             usize::from(core.len) + usize::from(core.running != NONE)
         };
         (0..C)
             .filter(|&c| self.cores[c].usable)
-            .min_by_key(|&c| (load(c), self.asleep >> c & 1, hint != Some(c)))
+            .min_by_key(|&c| {
+                let other = self.cores[c].last != Some(program);
+                (load(c), other, self.asleep >> c & 1, hint != Some(c))
+            })
     }
 
     /// Ставит поток в очередь — в конец первого круга, где его программы ещё

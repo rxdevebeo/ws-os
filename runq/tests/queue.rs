@@ -147,6 +147,47 @@ fn awake_core_is_preferred_to_a_sleeping_one() {
 }
 
 /// Программы по порядку выдачи ядру 0; поток после захода встаёт в очередь.
+/// Входная точка и приложение по очереди будят друг друга: каждому — своё
+/// ядро, иначе ядро меняет программу на каждом запросе.
+#[test]
+fn free_cores_keep_their_programs() {
+    let mut q = queue::<2>();
+    let run = |q: &mut RunQueue<2, 8>, cpu| q.next(cpu, None).unwrap();
+    let (gate, at) = q.post(1, 1, Some(0)).unwrap();
+    assert_eq!(at, 0);
+    assert_eq!(run(&mut q, 0), gate);
+    let (app, at) = q.post(2, 2, Some(1)).unwrap();
+    assert_eq!(at, 1);
+    assert_eq!(run(&mut q, 1), app);
+    assert!(q.park(app));
+    // Второй поток приложения, который раньше шёл на ядре входной точки.
+    assert!(q.park(gate));
+    let (other, at) = q.post(2, 2, Some(0)).unwrap();
+    assert_eq!(at, 1);
+    assert_eq!(run(&mut q, 1), other);
+    // Своё ядро занято: свободное чужое лучше очереди.
+    assert_eq!(q.wake(app), Some(0));
+    assert_eq!(run(&mut q, 0), app);
+    q.finish(app);
+    q.finish(other);
+    // На обоих шло приложение: входной точке — прежнее место.
+    assert_eq!(q.wake(gate), Some(0));
+    q.check().unwrap();
+}
+
+/// Разбудить ядро дешевле, чем сменить на нём программу.
+#[test]
+fn a_sleeping_core_with_the_same_program_is_preferred() {
+    let mut q = queue::<2>();
+    let (a, _) = q.post(1, 1, Some(1)).unwrap();
+    assert_eq!(q.next(1, None), Some(a));
+    assert!(q.park(a));
+    q.set_asleep(0b10);
+    assert_eq!(q.wake(a), Some(1));
+    assert_eq!(q.post(2, 2, Some(1)).unwrap().1, 0);
+    q.check().unwrap();
+}
+
 fn order(q: &mut RunQueue<1, 64>, program: &[u8; 64], n: usize) -> Vec<u8> {
     (0..n)
         .map(|_| {
