@@ -78,6 +78,15 @@ pub enum Item<'a> {
 }
 
 impl Op {
+    /// Кучи на запись.
+    pub(crate) fn cost(&self) -> u64 {
+        let names = match self {
+            Op::File(p, _) | Op::Dir(p) | Op::Remove(p) => p.len(),
+            Op::Rename(a, b) => a.len() + b.len(),
+        };
+        (size_of::<Self>() + names) as u64
+    }
+
     pub fn item(&self) -> Item<'_> {
         match self {
             Op::Dir(p) => Item::Dir(p),

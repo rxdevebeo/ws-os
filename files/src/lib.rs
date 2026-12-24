@@ -248,6 +248,8 @@ pub struct Store {
     space: Space,
     /// Изменения после последнего плана.
     ops: Vec<Op>,
+    /// Байт в именах `ops`.
+    queued: u64,
     /// Записи журнала зафиксированного состояния, от старых к новым.
     chain: Vec<Link>,
     limbo: Vec<Limbo>,
@@ -454,6 +456,7 @@ impl Store {
             next_id: 1,
             space,
             ops: Vec::new(),
+            queued: 0,
             chain: Vec::new(),
             limbo: Vec::new(),
             writing: false,
@@ -743,7 +746,7 @@ impl Store {
             path.into(),
             Node::File(file.clone()),
         );
-        self.ops.push(Op::File(path.into(), file.clone()));
+        self.note(Op::File(path.into(), file.clone()));
         Ok(file)
     }
 
@@ -756,7 +759,7 @@ impl Store {
         check_new(&self.names, path)?;
         room(&mut self.ops)?;
         insert(&mut self.names, &mut self.live, path.into(), Node::Dir);
-        self.ops.push(Op::Dir(path.into()));
+        self.note(Op::Dir(path.into()));
         Ok(())
     }
 
@@ -779,8 +782,26 @@ impl Store {
             };
             self.limbo.push(Limbo { file, generation });
         }
-        self.ops.push(Op::Remove(path.into()));
+        self.note(Op::Remove(path.into()));
         Ok(())
+    }
+
+    fn note(&mut self, op: Op) {
+        self.queued += op.cost();
+        self.ops.push(op);
+    }
+
+    /// Кучи под изменения, которых ещё не взял план: программа выбирает её
+    /// сама, повторяя вызов, и предел ставит тот, кто зовёт.
+    pub fn queued(&self) -> u64 {
+        self.queued
+    }
+
+    /// Имён, которые перенесёт переименование `from`, и байт в них.
+    pub fn moves(&self, from: &str) -> (u64, u64) {
+        inside(&self.names, from).fold((1, from.len() as u64), |(n, bytes), (p, _)| {
+            (n + 1, bytes + p.len() as u64)
+        })
     }
 
     /// Переносит файл или каталог. С `replace` занятое имя заменяется, как в
@@ -810,7 +831,7 @@ impl Store {
                 rename(&mut self.names, &mut self.live, moved, from, to);
             }
         }
-        self.ops.push(Op::Rename(from.into(), to.into()));
+        self.note(Op::Rename(from.into(), to.into()));
         Ok(())
     }
 
@@ -916,6 +937,7 @@ impl Store {
         self.planned = self.next_id;
         // Не запишется — следующий план возьмёт каталог целиком.
         self.ops = Vec::new();
+        self.queued = 0;
         Ok(Some(Plan {
             writes,
             superblock: self.superblock(generation, prev).into(),

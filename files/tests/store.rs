@@ -237,6 +237,27 @@ fn names_follow_the_rules() {
     assert_eq!(contents(&mount(&mut d), &mut d), contents(&s, &mut d));
 }
 
+/// Очередь имён считается, пока её не взял план: по ней ядро отказывает
+/// программе, которая только переименовывает.
+#[test]
+fn queued_names_are_counted_until_planned() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d).unwrap();
+    s.mkdir("app").unwrap();
+    s.mkdir("app/dir").unwrap();
+    s.mkdir("app/dir/one").unwrap();
+    assert_eq!(s.moves("app/dir"), (2, 7 + 11));
+    let before = s.queued();
+    assert!(before >= 3 + 7 + 11);
+    for _ in 0..1000 {
+        s.rename("app/dir", "app/other", false).unwrap();
+        s.rename("app/other", "app/dir", false).unwrap();
+    }
+    assert!(s.queued() >= before + 2000 * 16);
+    s.prepare().unwrap().unwrap();
+    assert_eq!(s.queued(), 0);
+}
+
 #[test]
 fn replaced_name_keeps_the_rules() {
     let mut d = Mem::new(MIN_BLOCKS + 1024);

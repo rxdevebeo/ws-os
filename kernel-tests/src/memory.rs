@@ -84,3 +84,7 @@ pub fn free_frames(_start: u64, count: u64) {
 pub fn phys_to_virt(phys: u64) -> u64 {
     phys
 }
+
+pub fn heap_allows_many(bytes: u64) -> bool {
+    heap_allows(bytes)
+}

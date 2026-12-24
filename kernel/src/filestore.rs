@@ -58,6 +58,12 @@ const SETTLE_OLD_MS: u64 = 50;
 const PERIOD_MS: u64 = 1000;
 /// Куча на имя в каталоге: для отказа до предела [`wsos_files::MAX_NAMES`].
 const NAME_HEAP: u64 = 512;
+/// Кучи на перенос имени, кроме него самого: место в списке и в узле дерева.
+const NAME_NODE: u64 = 64;
+/// Больше неписанных изменений имён не держится: до фиксации — отказ.
+const QUEUE_MOST: u64 = 32 << 20;
+/// Больше одно изменение в очередь не добавит: два полных имени.
+const NAMES_MOST: u64 = 2 * 4096 + NAME_HEAP;
 
 const EPERM: i64 = -1;
 const EIO: i64 = -5;
@@ -364,7 +370,18 @@ impl State {
     /// Можно ли добавить области ещё имя.
     fn name_fits(&mut self, path: &str) -> Result<(), i64> {
         let u = self.usage(path)?;
-        if u.names >= u.max_names || !crate::memory::heap_allows(NAME_HEAP) {
+        if u.names >= u.max_names {
+            return Err(ENOSPC);
+        }
+        self.queue_fits(NAME_HEAP + 2 * path.len() as u64)
+    }
+
+    /// Есть ли куча на изменение имён в `bytes` байт и место в очереди до
+    /// фиксации. Спрашивается до изменения: нехватка кучи под строку —
+    /// паника ядра.
+    fn queue_fits(&self, bytes: u64) -> Result<(), i64> {
+        let most = QUEUE_MOST.min(crate::memory::heap_limit() / 16);
+        if self.store.queued() + bytes.min(NAMES_MOST) > most || !crate::memory::heap_allows_many(bytes) {
             return Err(ENOSPC);
         }
         Ok(())
@@ -564,10 +581,16 @@ async fn write_plan(plan: &mut wsos_files::Plan) -> Result<(), Error> {
     flush().await
 }
 
+/// Неудачных сбросов кэша диска. Записанное до такого сброса диск вправе
+/// потерять, даже подтвердив следующий, а повторить запись нечем: буферы
+/// отданы. Файлу с данными из-под него остаётся ошибка ([`Writer::safe`]).
+static LOST: AtomicU64 = AtomicU64::new(0);
+
 async fn flush() -> Result<(), Error> {
     let mut dev = with(|s| s.dev.clone()).map_err(|_| Error::Io)?;
     let r = blk::flush_on(&mut dev).await;
     if r.is_err() {
+        LOST.fetch_add(1, Ordering::Relaxed);
         metrics::FILES_ERRORS.inc();
     }
     r
@@ -687,6 +710,10 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
 pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
     with(|s| {
         let gone = s.store.get(to).is_some() && from != to;
+        // Имена каталога сразу есть и старые, и новые.
+        let (count, bytes) = s.store.moves(from);
+        let grown = count * to.len().saturating_sub(from.len()) as u64;
+        s.queue_fits(2 * bytes + grown + count * NAME_NODE + 2 * to.len() as u64 + NAME_HEAP)?;
         let file = s.doomed(to)?;
         s.store.rename(from, to, replace).map_err(refusal)?;
         if gone {
@@ -1226,6 +1253,8 @@ struct Body {
     waiters: Vec<Waker>,
     /// Порция не записалась.
     failed: Option<i64>,
+    /// [`LOST`] перед первой порцией.
+    since: Option<u64>,
     buf: Vec<Frame>,
     sums: Vec<u64>,
     mtime: Option<i64>,
@@ -1324,6 +1353,7 @@ impl Writer {
                     behind: 0,
                     waiters: Vec::new(),
                     failed: None,
+                    since: None,
                     buf: Vec::new(),
                     sums: Vec::new(),
                     mtime: None,
@@ -1551,6 +1581,7 @@ impl Writer {
             }
             b.flushed += pages as u64;
             b.behind += 1;
+            b.since.get_or_insert(LOST.load(Ordering::Relaxed));
             let frames = core::mem::take(&mut b.buf);
             places.into_iter().zip(frames).collect()
         };
@@ -1585,8 +1616,7 @@ impl Writer {
         };
         if let Some(r) = ended {
             if unsaved {
-                commit().await?;
-                self.body.lock().unsaved = false;
+                self.save().await?;
             }
             return r;
         }
@@ -1605,9 +1635,26 @@ impl Writer {
             b.sums = Vec::new();
         }
         let file = r?;
-        commit().await?;
-        self.body.lock().unsaved = false;
+        self.save().await?;
         Ok(file)
+    }
+
+    /// Фиксирует дописанный файл.
+    async fn save(&self) -> Result<(), i64> {
+        let saved = commit().await;
+        self.safe()?;
+        saved?;
+        self.body.lock().unsaved = false;
+        Ok(())
+    }
+
+    /// Ошибка — диск мог потерять данные файла: успехом не ответит уже ни один
+    /// `fsync`, программе остаётся записать файл заново.
+    fn safe(&self) -> Result<(), i64> {
+        match self.body.lock().since {
+            Some(n) if n != LOST.load(Ordering::Relaxed) => Err(EIO),
+            _ => Ok(()),
+        }
     }
 
     async fn complete(self: &Arc<Self>) -> Result<Arc<File>, i64> {
@@ -1643,6 +1690,8 @@ impl Writer {
         }
         io(Op::Write, &mut items).await.map_err(errno)?;
         self.drained(0).await?;
+        // Имени такой файл не получит, прежний останется на месте.
+        self.safe()?;
         let mut b = self.body.lock();
         let mtime = b.mtime.unwrap_or_else(crate::fs::now_ns);
         with(|s| {

@@ -300,7 +300,7 @@ impl State {
     fn make_new(&mut self) {
         if !self.names.contains_key(NEW) {
             self.names.insert(NEW.into(), Node::Dir);
-            self.changes.push_back(Change::Mkdir(NEW.into()));
+            self.changes.push(Change::Mkdir(NEW.into()));
         }
         let most = self.capacity();
         self.areas.entry(NEW.into()).or_default().max_pages = most;
@@ -310,7 +310,7 @@ impl State {
     pub(super) fn drop_new(&mut self) {
         if self.names.contains_key(NEW) && self.purge(NEW).is_ok() {
             self.names.remove(NEW);
-            self.changes.push_back(Change::Rmdir(NEW.into()));
+            self.changes.push(Change::Rmdir(NEW.into()));
             self.areas.remove(NEW);
         }
     }
@@ -318,7 +318,7 @@ impl State {
     /// Область программы — из загруженного; прежние файлы удаляются.
     fn adopt(&mut self, area: &str) -> Result<(), i64> {
         self.purge(area)?;
-        self.changes.push_back(Change::Rmdir(area.into()));
+        self.changes.push(Change::Rmdir(area.into()));
         let from = format!("{NEW}/{area}");
         let (mut names, mut size) = (0, 0);
         for (path, node) in self.inside(&from) {
@@ -333,7 +333,7 @@ impl State {
                 .insert(format!("{area}{}", &path[from.len()..]), node);
         }
         self.names.remove(&from);
-        self.changes.push_back(Change::Rename(from, area.into()));
+        self.changes.push(Change::Rename(from, area.into()));
         // Сверх загруженного — удалённые файлы, которые программа ещё держит
         // открытыми.
         let u = self.usage(area)?;

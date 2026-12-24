@@ -58,3 +58,10 @@ pub mod testing {
 
 #[path = "../../kernel/src/cache.rs"]
 pub mod cache;
+/// Части хранилищ, которые не зависят от диска и страниц.
+#[path = "../../kernel/src/dbstore/changes.rs"]
+pub mod db_changes;
+#[path = "../../kernel/src/dbstore/owed.rs"]
+pub mod db_owed;
+#[path = "../../kernel/src/fs/dirty.rs"]
+pub mod fs_dirty;
