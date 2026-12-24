@@ -5,7 +5,8 @@
 #   - сломанная выкатка: падения связаны с ней, предложен откат, слова
 #     программы помечены;
 #   - сброс машины: запуск без остановки назван;
-#   - ключ без права на лог: отчёт неполный, но он есть.
+#   - ключ без права на лог: отчёт неполный, но он есть;
+#   - архив для разбора (--save): без секретов и вывода программ.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -117,6 +118,21 @@ told "next: wsos rollback $host"
 told "| cannot find the database"
 told "> release: live: "
 echo "ok   сломанная выкатка: падения связаны с ней, предложен откат"
+
+console env set app DB_PASSWORD=hunter-two >/dev/null || true
+sleep 3
+rm -f "$work/case.tar"
+out=$(wsos client doctor "$host" --save "$work/case.tar") || fail "doctor --save: $out"
+told "Saved to $work/case.tar"
+case=$(tar -xOf "$work/case.tar") || fail "архив не читается"
+for name in report.txt log.jsonl status.json ps.json boot.txt budgets.txt; do
+    tar -tf "$work/case.tar" | grep -qx "wsos-doctor/$name" || fail "в архиве нет $name"
+done
+grep -qF 'DB_PASSWORD=...' <<<"$case" || fail "в архиве нет команды env set"
+grep -qF hunter-two <<<"$case" && fail "секрет в архиве"
+grep -qF "cannot find the database" <<<"$case" && fail "вывод программы в архиве без --programs"
+wsos client doctor "$host" --save "$work/case.tar" >/dev/null && fail "прежний архив затёрт"
+echo "ok   архив для разбора: без секретов и вывода программ"
 
 # Лог на томе — раз в несколько секунд.
 sleep 15

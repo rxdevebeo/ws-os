@@ -240,10 +240,13 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       counters of the servers for Prometheus at 127.0.0.1: one SSH session per
       server, no open port there; a key with the group status is enough. Runs
       until stopped and prints what to add to prometheus.yml
-  wsos doctor HOST [--since 1h]        what happened and why: likely causes with the next
+  wsos doctor HOST [--since 1h] [--save FILE.tar [--programs]]  what happened and why: likely causes with the next
       command, then releases, changes, crashes, limits and restarts in order.
       Only looks; needs the groups status and log (without log: only the
-      present state). Words of a program are marked as its own
+      present state). Words of a program are marked as its own.
+      --save FILE.tar: the report, the log and the state in one file to send to
+      somebody; without secrets, and without the output of programs unless
+      --programs is given
   wsos logs HOST [N|-f]                kernel and program log (default -f)
   wsos rollback HOST [--no-reboot]     previous release (or cancel the trial)
   wsos confirm HOST                    confirm a trial release
@@ -581,12 +584,16 @@ fn run(args: &[String]) -> Result<(), Failure> {
             Ok(prometheus::run(&a.positional, &prometheus::Options { port: port.transpose()?, seconds })?)
         }
         "doctor" => {
-            let a = Args::parse(rest, &["since"])?;
+            let a = Args::parse_with(rest, &["since", "save"], &["programs"])?;
             let since = a.flag("since").unwrap_or("1h");
             if wsos_manifest::keys::duration_s(since).is_none_or(|s| s == 0) {
                 return Err(usage("--since: expected a time such as 30m, 6h or 2d"));
             }
-            Ok(doctor::doctor(a.one("HOST")?, since)?)
+            let save = a.flag("save").map(|file| doctor::Save { file: Path::new(file), programs: a.on("programs") });
+            if save.is_none() && a.on("programs") {
+                return Err(usage("--programs goes with --save FILE"));
+            }
+            Ok(doctor::doctor(a.one("HOST")?, since, save.as_ref())?)
         }
         "logs" => {
             let a = Args::parse(rest, &[])?;

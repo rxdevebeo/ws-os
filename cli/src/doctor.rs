@@ -14,6 +14,8 @@ use crate::json::Value;
 use crate::screen::{duration, items, num};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::Path;
 use wsos_manifest::commands::{self, Effect};
 
 /// Строк ленты в отчёте.
@@ -521,7 +523,179 @@ fn report(host: &str, since: &str, a: &Answers) -> String {
     o
 }
 
-pub fn doctor(host: &str, since: &str) -> Result<(), String> {
+/// Архив для разбора: куда и вместе ли с выводом программ.
+pub struct Save<'a> {
+    pub file: &'a Path,
+    pub programs: bool,
+}
+
+/// Что ещё спросить для архива: слов программ и запросов посетителей здесь нет.
+const MORE: &[&str] = &[
+    "metrics", "budgets", "pressure", "breaches", "net", "params", "volume status", "files", "db", "history",
+];
+
+/// После этих слов и `=` или `:` стоит секрет.
+const SECRET_WORDS: &[&str] = &[
+    "password", "passwd", "secret", "token", "api_key", "apikey", "api-key", "access_key", "private_key",
+    "authorization", "cookie",
+];
+
+/// Строка без того, что похоже на секрет: значение после `password=`, ключ
+/// после `Bearer`, пароль в адресе. Остальное ядро секретом не считает.
+fn masked(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    // Разбор по словам: слово кончается пробелом, кавычкой или знаком адреса.
+    let ends = |c: char| c.is_whitespace() || "\"'\\,;&<>()[]{}".contains(c);
+    while !rest.is_empty() {
+        let at = rest.find(|c: char| !ends(c)).unwrap_or(rest.len());
+        let (gap, tail) = rest.split_at(at);
+        out.push_str(gap);
+        let (word, tail) = tail.split_at(tail.find(ends).unwrap_or(tail.len()));
+        rest = tail;
+        let low = word.to_ascii_lowercase();
+        if let Some((scheme, after)) = word.split_once("://")
+            && let Some((_, host)) = after.split('/').next().unwrap_or("").rsplit_once('@')
+        {
+            let path = after.find('/').map_or("", |i| &after[i..]);
+            let _ = write!(out, "{scheme}://...@{host}{}", masked(path));
+            continue;
+        }
+        if matches!(low.as_str(), "bearer" | "basic") && rest.starts_with(' ') {
+            out.push_str(word);
+            let value = rest[1..].find(ends).map_or(rest.len(), |i| i + 1);
+            if value > 1 {
+                out.push_str(" ...");
+            }
+            rest = &rest[value.max(1)..];
+            continue;
+        }
+        let sign = word.find(['=', ':']).unwrap_or(word.len());
+        let named = SECRET_WORDS.iter().any(|s| low[..sign].contains(s));
+        out.push_str(&word[..sign]);
+        let value = &word[sign..];
+        if !named {
+            out.push_str(value);
+            continue;
+        }
+        if value.len() > 1 {
+            // `password=значение`.
+            let _ = write!(out, "{}...", &value[..1]);
+        } else {
+            // `password: значение`, `"password":"значение"` — но не список и не
+            // число в ответе ядра.
+            out.push_str(value);
+            let quote = rest.trim_start_matches(['"', '\\', '\'']);
+            let after = match (value, quote.strip_prefix([':', '='])) {
+                ("", None) => continue,
+                ("", Some(t)) => t,
+                _ => rest,
+            };
+            let inner = after.trim_start_matches([' ', '"', '\\', '\'']);
+            if value.is_empty() && inner.len() == after.len() || inner.starts_with(['[', '{']) {
+                continue;
+            }
+            let end = inner.find(ends).unwrap_or(inner.len());
+            // Схема перед ключом: `Authorization: Bearer КЛЮЧ` — ниже.
+            if end == 0 || matches!(inner[..end].to_ascii_lowercase().as_str(), "bearer" | "basic") {
+                continue;
+            }
+            out.push_str(&rest[..rest.len() - inner.len()]);
+            out.push_str("...");
+            rest = &inner[end..];
+        }
+    }
+    out
+}
+
+/// Лог для архива: значения команд и секреты закрыты, строки программ — по
+/// просьбе.
+fn cut_log(log: &str, programs: bool) -> String {
+    let mut out = String::new();
+    for line in log.lines() {
+        let Ok(v) = Value::parse(line) else { continue };
+        if v.get("source").str() == Some("program") && !programs {
+            continue;
+        }
+        let mut line = masked(line);
+        // `… session=1 SHA256:… env set app KEY=значение`.
+        if v.get("subsystem").str() == Some("audit")
+            && let Some(from) = line.find("session=").map(|i| i + "session=".len())
+            && let Some(sign) = line[from..].find('=').map(|i| from + i + 1)
+        {
+            let mut escaped = false;
+            let end = line[sign..].find(|c| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            });
+            line.replace_range(sign..end.map_or(line.len(), |i| sign + i), "...");
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn archive(files: &[(String, String)], now: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (path, text) in files {
+        let entry = wsos_tar::Entry {
+            path: format!("wsos-doctor/{path}"),
+            mode: 0o600,
+            mtime: now,
+            kind: wsos_tar::Kind::File(text.len() as u64),
+        };
+        wsos_tar::header(&mut out, &entry);
+        out.extend_from_slice(text.as_bytes());
+        out.resize(out.len() + wsos_tar::padding(text.len() as u64), 0);
+    }
+    out.extend_from_slice(&wsos_tar::END);
+    out
+}
+
+/// Собирает архив: отчёт в нём — по тому же урезанному логу.
+fn save(console: &Console, host: &str, since: &str, mut a: Answers, raw: [String; 2], to: &Save) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", to.file.display());
+    // Место — до опроса сервера; что файла не было, проверил [`doctor`].
+    let mut file = crate::safefs::fresh(to.file, true).map_err(fail)?;
+    a.log = cut_log(&a.log, to.programs);
+    let mut files = Vec::new();
+    for &name in MORE {
+        let words: Vec<&str> = name.split(' ').collect();
+        match console.output(&words) {
+            Ok(t) => files.push((format!("{}.txt", name.replace(' ', "-")), t)),
+            Err(e) => a.missing.push(format!("{name}: {}", clean(&e))),
+        }
+    }
+    let [status, ps] = raw;
+    files.extend([("status.json".into(), status), ("ps.json".into(), ps), ("boot.txt".into(), a.boot.clone())]);
+    files.push(("report.txt".into(), report(host, since, &a)));
+    for (_, text) in &mut files {
+        *text = text.lines().map(|l| masked(l) + "\n").collect();
+    }
+    files.push(("log.jsonl".into(), a.log));
+    files.sort();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let data = archive(&files, now);
+    file.write_all(&data).and_then(|()| file.sync_all()).map_err(fail)?;
+    println!(
+        "\nSaved to {} ({} KiB). Values of commands and what looks like a password or a key are cut out{}. Addresses and names of programs are inside: look through it before you send it.",
+        to.file.display(),
+        data.len() / 1024,
+        if to.programs { "; the output of the programs is inside" } else { ", the output of the programs is left out" },
+    );
+    Ok(())
+}
+
+pub fn doctor(host: &str, since: &str, to: Option<&Save>) -> Result<(), String> {
+    if let Some(to) = to
+        && to.file.exists()
+    {
+        return Err(format!("{}: already exists", to.file.display()));
+    }
     let console = Console::new(host);
     // Без сводки говорить не о чем: нет связи или ключ не тот.
     let status = console
@@ -547,7 +721,9 @@ pub fn doctor(host: &str, since: &str) -> Result<(), String> {
         }
     }
     print!("{}", report(host, since, &a));
-    Ok(())
+    let Some(to) = to else { return Ok(()) };
+    let raw = ["status", "ps"].map(|name| console.output(&[name, "--json"]).unwrap_or_default());
+    save(&console, host, since, a, raw, to)
 }
 
 #[cfg(test)]
@@ -573,6 +749,46 @@ mod tests {
             "1h",
             &Answers { status: Value::parse(status).unwrap(), log: log.join("\n"), ..Answers::default() },
         )
+    }
+
+    #[test]
+    fn secrets_do_not_get_into_the_archive() {
+        for (line, want) in [
+            ("db password=hunter2 ok", "db password=... ok"),
+            ("DB_PASSWORD: hunter2, next", "DB_PASSWORD: ..., next"),
+            (r#"{"api_key":"k1","n":1}"#, r#"{"api_key":"...","n":1}"#),
+            (r#"{\"token\":\"k1\"}"#, r#"{\"token\":\"...\"}"#),
+            ("Authorization: Bearer abc.def x", "Authorization: Bearer ... x"),
+            ("GET /a?token=abc&b=1", "GET /a?token=...&b=1"),
+            ("postgres://u:p@db:5432/x?a=1", "postgres://...@db:5432/x?a=1"),
+            // Имена и числа ядра остаются.
+            (r#"{"secrets":["db"],"tokens":5}"#, r#"{"secrets":["db"],"tokens":5}"#),
+            ("release 5422e9c7: https://a.test/x", "release 5422e9c7: https://a.test/x"),
+            ("the secret of app was read", "the secret of app was read"),
+            ("пароль: password=я ok", "пароль: password=... ok"),
+        ] {
+            assert_eq!(masked(line), want, "{line}");
+        }
+        let log = [
+            rec(1, 1, "info", "audit", "kernel", "3 1 0 ssh-command session=1 SHA256:x env set app KEY=a b \\\"c\\\" d"),
+            said(2, "customer data"),
+            rec(3, 1, "info", "user", "kernel", "app.1[7]: exited with code 3"),
+        ]
+        .join("\n");
+        let cut = cut_log(&log, false);
+        assert!(cut.contains("env set app KEY=...\"") && cut.contains("code 3") && !cut.contains("customer"), "{cut}");
+        assert!(cut.lines().all(|l| Value::parse(l).is_ok()), "{cut}");
+        assert!(cut_log(&log, true).contains("customer data"));
+
+        let data = archive(&[("a.txt".into(), "one\n".into()), ("b.txt".into(), String::new())], 7);
+        let (mut reader, mut input) = (wsos_tar::Reader::new(), &data[..]);
+        let mut names = Vec::new();
+        while !reader.finished() {
+            if let wsos_tar::Event::Entry(e) = reader.next(&mut input).unwrap() {
+                names.push(e.path);
+            }
+        }
+        assert_eq!(names, ["wsos-doctor/a.txt", "wsos-doctor/b.txt"]);
     }
 
     fn oom(minute: u32) -> [String; 3] {

@@ -400,7 +400,7 @@ command: `--verify ./check.sh`.
 
 | What you see | What to do |
 | --- | --- |
-| Something is wrong and it is not clear what | `tools/wsos doctor HOST` names the likely cause and the next command |
+| Something is wrong and it is not clear what | `tools/wsos doctor HOST` names the likely cause and the next command; `--save FILE.tar` puts the report, the log and the state into a file for somebody who helps, without secrets and without the output of programs |
 | Errors after a deploy | `tools/wsos rollback HOST` |
 | A program crashes in a loop | `ssh HOST log --program app 100`; the reason is in the `killed:` line; then roll back or fix |
 | A program hangs | `ssh HOST restart app` |
