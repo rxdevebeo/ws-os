@@ -74,6 +74,7 @@ pub fn run(data: &[u8]) {
     assert!(m.servers.len() <= crate::server::MAX_SERVERS);
     assert!(m.servers.iter().filter(|s| s.default).count() <= 1);
     let tls = m.programs.iter().any(|p| p.tls);
+    let names = crate::server::Names::of(&m.servers);
     for s in &m.servers {
         assert!(s.directives.action.is_some());
         assert!(tls || s.certificate == crate::server::Certificate::Off);
@@ -111,7 +112,7 @@ pub fn run(data: &[u8]) {
         }
         for n in &s.names {
             let host = alloc::format!("{n}").replace('*', "x");
-            assert!(crate::server::select(&m.servers, Some(&host)).is_some());
+            assert!(names.select(Some(&host)).is_some());
         }
     }
 }

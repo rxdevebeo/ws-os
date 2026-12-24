@@ -652,6 +652,7 @@ pub fn covers(cert: &str, name: &str) -> bool {
 /// маска `*.суффикс` (любой глубины, как `server_name` у nginx), затем
 /// запись `default`.
 pub mod set {
+    use crate::server::Names;
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
@@ -760,30 +761,19 @@ pub mod set {
         Ok(out)
     }
 
+    /// Имена записей для выбора по SNI ([`pick`]).
+    pub fn names(entries: &[Entry]) -> Names {
+        let names = entries
+            .iter()
+            .enumerate()
+            .flat_map(|(i, e)| e.names.iter().map(move |n| (n.clone(), i)));
+        Names::new(names, entries.iter().position(|e| e.default))
+    }
+
     /// Запись для имени из SNI (`None` — клиент его не прислал).
-    pub fn pick(entries: &[Entry], sni: Option<&str>) -> Option<usize> {
-        if let Some(sni) = sni {
-            let host = sni.trim_end_matches('.').to_ascii_lowercase();
-            if let Some(i) = entries.iter().position(|e| e.names.contains(&host)) {
-                return Some(i);
-            }
-            let wild = entries
-                .iter()
-                .enumerate()
-                .flat_map(|(i, e)| e.names.iter().map(move |n| (i, n)))
-                .filter_map(|(i, n)| {
-                    let suffix = n.strip_prefix("*.")?;
-                    let ok = host.len() > suffix.len() + 1
-                        && host.ends_with(suffix)
-                        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.';
-                    ok.then_some((suffix.len(), i))
-                })
-                .max_by_key(|&(len, _)| len);
-            if let Some((_, i)) = wild {
-                return Some(i);
-            }
-        }
-        entries.iter().position(|e| e.default)
+    pub fn pick(names: &Names, sni: Option<&str>) -> Option<usize> {
+        let host = sni.map(|s| s.trim_end_matches('.').to_ascii_lowercase());
+        names.find(host.as_deref())
     }
 }
 

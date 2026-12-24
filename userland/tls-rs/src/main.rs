@@ -973,16 +973,16 @@ fn progress_h2(
     }
 }
 
-/// Сертификаты по SNI: записи набора и ключи к ним.
+/// Сертификаты по SNI: имена записей набора и ключи к ним.
 #[derive(Debug)]
 struct Resolver {
-    entries: Vec<Entry>,
+    names: wsos_manifest::server::Names,
     keys: Vec<Arc<CertifiedKey>>,
 }
 
 impl ResolvesServerCert for Resolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        certset::pick(&self.entries, hello.server_name()).map(|i| self.keys[i].clone())
+        certset::pick(&self.names, hello.server_name()).map(|i| self.keys[i].clone())
     }
 }
 
@@ -1090,7 +1090,7 @@ fn build_server(
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(Resolver {
-            entries: kept,
+            names: certset::names(&kept),
             keys,
         }));
     // `h2` — первым: клиент, который умеет оба, выберет его.

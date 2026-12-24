@@ -25,7 +25,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +48,11 @@ const BACKOFF_FIRST: Duration = Duration::from_secs(15 * 60);
 /// потерянного ответа — долго (EC2 2026-12-11: ClientHello без ответа 30 с).
 const BACKOFF_NET_FIRST: Duration = Duration::from_secs(60);
 const BACKOFF_MAX: Duration = Duration::from_secs(24 * 3600);
+/// Заказов за [`ORDERS_WINDOW`] не больше: Let's Encrypt принимает от учётной
+/// записи 300 за 3 часа, и сотни серверов с неудачами исчерпали бы их, а с
+/// ними и выпуск исправных. Запас — владельцу и перезапуску.
+const ORDERS_MOST: usize = 250;
+const ORDERS_WINDOW: Duration = Duration::from_secs(3 * 3600);
 const IDLE: Duration = Duration::from_secs(3600);
 #[cfg(not(test))]
 const POLL_WAIT: Duration = Duration::from_millis(500);
@@ -144,6 +149,8 @@ struct Daemon {
     account: Option<Account>,
     /// Сервер → (неудач подряд, не раньше).
     backoff: HashMap<String, (u32, Instant)>,
+    /// Время последних заказов, не старше [`ORDERS_WINDOW`].
+    orders: VecDeque<Instant>,
     /// SIGHUP: сбросить паузы на следующем проходе.
     wake: bool,
 }
@@ -169,6 +176,7 @@ impl Daemon {
             rng: SystemRandom::new(),
             account: None,
             backoff: HashMap::new(),
+            orders: VecDeque::new(),
             wake: false,
         }
     }
@@ -193,7 +201,9 @@ impl Daemon {
         match std::fs::read_to_string(&self.status) {
             Err(e) => say!("{}: {e}", self.status),
             Ok(text) => {
-                let job = Job::parse(&text);
+                let mut job = Job::parse(&text);
+                // Неудачные — последними: при нехватке заказов ждут они.
+                job.due.sort_by_key(|(s, _)| self.backoff.get(s).map_or(0, |b| b.0));
                 for (server, names) in job.due {
                     if self
                         .backoff
@@ -202,9 +212,17 @@ impl Daemon {
                     {
                         continue;
                     }
+                    if self.next_order(Instant::now()).is_some() {
+                        say!("{server}: waiting: {ORDERS_MOST} orders in 3 hours");
+                        break;
+                    }
                     say!("{server}: issuing for {}", names.join(" "));
                     set_net_failed(false);
                     let r = self.issue(&job.directory, &names);
+                    // Без связи заказа не было.
+                    if !net_failed() {
+                        self.orders.push_back(Instant::now());
+                    }
                     match r {
                         Ok((chain, key)) => {
                             let bundle = format!("server {server}\n{chain}{key}");
@@ -233,10 +251,21 @@ impl Daemon {
         }
     }
 
+    /// Когда можно сделать следующий заказ; `None` — сейчас.
+    fn next_order(&mut self, now: Instant) -> Option<Instant> {
+        while self.orders.front().is_some_and(|&t| now >= t + ORDERS_WINDOW) {
+            self.orders.pop_front();
+        }
+        let first = *self.orders.front()?;
+        (self.orders.len() >= ORDERS_MOST).then(|| first + ORDERS_WINDOW)
+    }
+
     fn wait_until(&self, now: Instant) -> Instant {
+        let order = self.orders.front().filter(|_| self.orders.len() >= ORDERS_MOST);
         self.backoff
             .values()
             .map(|&(_, t)| t)
+            .chain(order.map(|&t| t + ORDERS_WINDOW))
             .filter(|&t| t > now)
             .fold(now + IDLE, Instant::min)
     }
@@ -2301,6 +2330,21 @@ mod tests {
             "{left:?}"
         );
         assert!(!daemon.backoff.contains_key("b.test"));
+
+        // Заказы за три часа кончились: ни одной попытки до их срока.
+        let made = Instant::now();
+        daemon.orders = std::iter::repeat_n(made, ORDERS_MOST).collect();
+        daemon.backoff.clear();
+        daemon.tick();
+        assert!(daemon.backoff.is_empty());
+        assert_eq!(daemon.wait_until(made), made + IDLE);
+        let late = made + ORDERS_WINDOW - Duration::from_secs(1);
+        assert_eq!(daemon.wait_until(late), made + ORDERS_WINDOW);
+        assert_eq!(daemon.next_order(late), Some(made + ORDERS_WINDOW));
+        assert_eq!(daemon.next_order(made + ORDERS_WINDOW), None);
+        assert!(daemon.orders.is_empty());
+        daemon.tick();
+        let entry = daemon.backoff.get("a.test").unwrap();
         let now = Instant::now();
         assert_eq!(daemon.wait_until(now), entry.1);
         let first_until = entry.1;
