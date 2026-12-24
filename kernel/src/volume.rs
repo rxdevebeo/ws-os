@@ -1020,8 +1020,13 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
                 _ => Err(Error::NoMemory),
             }
         };
+        // Разреженный файл с машины побольше: один он не должен оставить без
+        // тома все программы.
+        let unread = r.kind == Kind::File && r.len > fs::mem_limit();
         let read = if long {
             Err(Error::Corrupt("link length"))
+        } else if unread {
+            Err(Error::Corrupt("longer than files may be with the memory of this machine"))
         } else if let Some(pages) = ahead.remove(id) {
             pages.iter().try_for_each(|(page, data)| put(u64::from(*page), data))
         } else {
@@ -1053,7 +1058,11 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
             links.insert(*id, if broken.is_some() { String::from("(damaged)") } else { text });
             continue;
         }
-        m.truncate(r.len).map_err(|_| NO_MEMORY)?;
+        if unread {
+            m.set_unread(r.len);
+        } else {
+            m.truncate(r.len).map_err(|_| NO_MEMORY)?;
+        }
         if let Some(why) = broken {
             log!(
                 "volume",

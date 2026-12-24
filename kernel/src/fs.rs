@@ -13,6 +13,8 @@
 //! там его проверяет фаззер); здесь — файлы в памяти (`MemFile`, кадры
 //! физической памяти) и общее дерево под локом.
 
+mod dirty;
+
 use crate::sync::{AsyncLock, IrqMutex, SharedMutex};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -20,6 +22,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use dirty::Dirty;
 pub use wsos_tmpfs::{
     EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, S_IFCHR, S_IFDIR,
     S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Times, normalize, wants_dir,
@@ -101,9 +104,9 @@ pub fn now_ns() -> i64 {
 struct Pages {
     len: u64,
     leaves: Vec<u64>,
-    /// Изменённые страницы (бит на страницу) с последней фиксации тома
-    /// (этап 10, `volume.rs`); у файлов вне тома просто копятся.
-    dirty: Vec<u64>,
+    /// Изменённые страницы с последней фиксации тома (этап 10, `volume.rs`).
+    /// У файлов `/tmp` не ведутся: на том они не попадут.
+    dirty: Dirty,
     /// Карту изменений не удалось вырастить (нет памяти): фиксация пишет
     /// файл целиком.
     mapped: bool,
@@ -119,7 +122,7 @@ struct Pages {
 /// снимок они могут попасть, порядок для них задаёт `msync`.
 struct Frozen {
     len: u64,
-    dirty: Vec<u64>,
+    dirty: Dirty,
     /// Нужен весь файл.
     whole: bool,
     /// Страницы до этой фиксация уже взяла.
@@ -136,11 +139,7 @@ impl Frozen {
     }
 
     fn is_dirty(&self, index: u64) -> bool {
-        self.whole
-            || self
-                .dirty
-                .get((index / 64) as usize)
-                .is_some_and(|w| w >> (index % 64) & 1 == 1)
+        self.whole || self.dirty.get(index)
     }
 
     /// Ждёт ли снимок прежнего содержимого страницы.
@@ -246,26 +245,24 @@ impl Pages {
         }
     }
 
+    /// Ведётся ли карта изменений: файл `/tmp` фиксация не берёт.
+    fn tracked(&self) -> bool {
+        !matches!(self.owner, Some(Owner::Tmp(_)))
+    }
+
     fn mark(&mut self, index: u64) {
-        let word = (index / 64) as usize;
-        if word >= self.dirty.len() {
-            // Карта растёт по записи программы: только вне запаса ядра
-            // (аудит 2026-12-16, H7: разреженные файлы `/tmp` пробивали его).
-            if !crate::memory::heap_allows(((word + 1) * 8) as u64)
-                || self.dirty.try_reserve(word + 1 - self.dirty.len()).is_err()
-            {
-                // Без памяти под карту — весь файл считается изменённым.
-                self.mapped = true;
-                return;
-            }
-            self.dirty.resize(word + 1, 0);
+        if !self.tracked() {
+            return;
         }
-        let bit = 1 << (index % 64);
-        if self.dirty[word] & bit == 0 {
-            self.dirty[word] |= bit;
-            if let Some(Owner::Data(o)) = &self.owner {
-                o.fresh.fetch_add(1, Ordering::Relaxed);
+        match self.dirty.set(index) {
+            Ok(true) => {
+                if let Some(Owner::Data(o)) = &self.owner {
+                    o.fresh.fetch_add(1, Ordering::Relaxed);
+                }
             }
+            Ok(false) => {}
+            // Без памяти под карту — весь файл считается изменённым.
+            Err(()) => self.mapped = true,
         }
     }
 
@@ -278,8 +275,8 @@ impl Pages {
         }
     }
 
-    /// Кадр страницы `index`; дыра заполняется новым обнулённым кадром.
-    fn frame_mut(&mut self, index: u64) -> Result<u64, i64> {
+    /// Место кадра страницы `index` в листе; листа ещё нет — появится.
+    fn slot(&mut self, index: u64) -> Result<*mut u64, i64> {
         if index >= mem_limit() / PAGE {
             return Err(-EFBIG);
         }
@@ -296,10 +293,19 @@ impl Pages {
         if self.leaves[dir] == 0 {
             self.leaves[dir] = zeroed_frame(self.owner.as_ref())?;
         }
-        let slot = leaf_slot(self.leaves[dir], index % LEAF_ENTRIES);
-        // Кадр берут на запись (write, отображение MAP_SHARED).
+        Ok(leaf_slot(self.leaves[dir], index % LEAF_ENTRIES))
+    }
+
+    /// Кадр страницы `index` на запись: страница считается изменённой.
+    fn frame_mut(&mut self, index: u64) -> Result<u64, i64> {
+        let slot = self.slot(index)?;
         self.preserve(index);
         self.mark(index);
+        self.filled(slot)
+    }
+
+    /// Кадр из места листа; дыра заполняется новым обнулённым кадром.
+    fn filled(&mut self, slot: *mut u64) -> Result<u64, i64> {
         // SAFETY: лист принадлежит файлу, индекс внутри листа.
         let mut frame = unsafe { slot.read() };
         if frame == 0 {
@@ -377,7 +383,7 @@ impl MemFile {
                 Pages {
                     len: 0,
                     leaves: Vec::new(),
-                    dirty: Vec::new(),
+                    dirty: Dirty::new(),
                     mapped: false,
                     owner: None,
                     frozen: None,
@@ -408,6 +414,14 @@ impl MemFile {
     /// заново (`O_TRUNC`); имя, удаление и переименование работают.
     pub fn set_damaged(&self) {
         self.damaged.store(true, Ordering::Release);
+    }
+
+    /// Содержимое осталось на диске: файл длиннее, чем эта машина держит в
+    /// памяти. Ведёт себя как испорченный, а длина — настоящая: с другой
+    /// фиксация обрезала бы его и на диске.
+    pub fn set_unread(&self, len: u64) {
+        self.pages.lock().len = len;
+        self.set_damaged();
     }
 
     pub fn damaged(&self) -> bool {
@@ -589,8 +603,8 @@ impl MemFile {
             // Обнулённые и снятые страницы — изменённые: иначе фиксация тома
             // оставит им прежние блоки, и после роста файла (и перезагрузки)
             // вернутся старые данные.
-            for i in len / PAGE..old.div_ceil(PAGE) {
-                pages.mark(i);
+            if pages.tracked() {
+                pages.dirty.set_range(len / PAGE, old.div_ceil(PAGE));
             }
         }
         let old = core::mem::replace(&mut pages.len, len);
@@ -626,7 +640,7 @@ impl MemFile {
         let mut pages = self.pages.lock();
         let dirty = core::mem::take(&mut pages.dirty);
         let whole = core::mem::take(&mut pages.mapped) | whole;
-        let changed = whole || dirty.iter().any(|&w| w != 0);
+        let changed = whole || !dirty.is_empty();
         let len = pages.len;
         pages.frozen = Some(Box::new(Frozen {
             len,
@@ -650,7 +664,7 @@ impl MemFile {
         if let Some(mut f) = frozen
             && !committed
         {
-            self.restore_dirty(&core::mem::take(&mut f.dirty), f.whole);
+            self.restore_dirty(core::mem::take(&mut f.dirty), f.whole);
         }
     }
 
@@ -661,14 +675,8 @@ impl MemFile {
         if frozen.whole {
             return (from < frozen.pages()).then_some(from);
         }
-        let mut word = (from / 64) as usize;
-        let mut bits = frozen.dirty.get(word)? & u64::MAX << (from % 64);
-        while bits == 0 {
-            word += 1;
-            bits = *frozen.dirty.get(word)?;
-        }
         // Изменённое за концом файла — усечено: его уберёт сама длина.
-        Some(word as u64 * 64 + u64::from(bits.trailing_zeros())).filter(|&i| i < frozen.pages())
+        frozen.dirty.next(from).filter(|&i| i < frozen.pages())
     }
 
     /// Страница снимка (с нулями за концом файла); `Ok(false)` — нули. Брать
@@ -701,8 +709,7 @@ impl MemFile {
             if f.whole {
                 return f.pages();
             }
-            let dirty: u64 = f.dirty.iter().map(|w| u64::from(w.count_ones())).sum();
-            dirty.min(f.pages())
+            f.dirty.count(f.pages())
         })
     }
 
@@ -742,11 +749,11 @@ impl MemFile {
         if index * PAGE >= pages.len {
             return None;
         }
-        // Запись через отображение видна по биту Dirty таблицы страниц
-        // (`AddressSpace::harvest`, FAILURES Х6), а не «весь файл».
-        let frame = pages.frame_mut(index).ok();
-        self.list();
-        frame
+        // Здесь страницу только отображают, без права записи: изменённой её
+        // сделает запись (`mark_pages`). Иначе чтение чужого файла заставляло
+        // бы записывать его на диск заново.
+        let slot = pages.slot(index).ok()?;
+        pages.filled(slot).ok()
     }
 
     /// Пустой файл под `/tmp` — учитывать в пределе `/tmp` и в счёте
@@ -808,19 +815,10 @@ impl MemFile {
     }
 
     /// Вернуть изменения снимка (фиксация не удалась).
-    fn restore_dirty(&self, bits: &[u64], mapped: bool) {
+    fn restore_dirty(&self, dirty: Dirty, mapped: bool) {
         let mut pages = self.pages.lock();
-        let have = pages.dirty.len();
-        if have < bits.len() && pages.dirty.try_reserve(bits.len() - have).is_ok() {
-            pages.dirty.resize(bits.len(), 0);
-        }
-        for (i, b) in bits.iter().enumerate() {
-            match pages.dirty.get_mut(i) {
-                Some(d) => *d |= b,
-                None => pages.mapped = true,
-            }
-        }
-        pages.mapped |= mapped;
+        let lost = pages.dirty.merge(dirty).is_err();
+        pages.mapped |= mapped | lost;
         self.list();
     }
 
