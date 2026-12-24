@@ -31,6 +31,11 @@ pub enum Kind {
 const NAMES: [&str; 6] = ["outbound", "dns", "port", "write", "call", "exec"];
 const FIRST: u64 = 8;
 const ADDRS: usize = 64;
+/// Программа, которой до пробы отказали на стольких адресах, перебирает их:
+/// новые — та же беда, а не нарушение нового выпуска. Иначе захваченная
+/// программа держала бы пробу, на которой её чинят, и перезагрузка вернула бы
+/// прежний выпуск.
+const SCAN: usize = 8;
 
 struct Program {
     name: String,
@@ -41,6 +46,8 @@ struct Program {
     limits: Vec<(&'static str, u64)>,
     /// Счёт при начале пробы.
     before: [u64; NAMES.len()],
+    /// До начала пробы адресов было [`SCAN`] или больше.
+    scanned: bool,
 }
 
 /// Имён столько, сколько программ и заданий в манифесте.
@@ -54,6 +61,7 @@ fn of<'a>(all: &'a mut Vec<Program>, name: &str) -> &'a mut Program {
             addrs: Vec::new(),
             limits: Vec::new(),
             before: [0; NAMES.len()],
+            scanned: false,
         });
         all.len() - 1
     });
@@ -87,7 +95,7 @@ pub fn count(name: &str, kind: Kind, to: Option<SocketAddr>) -> bool {
     // которой отказывали и раньше, не держит выпуск без подтверждения.
     let old = match (to, known) {
         (Some(_), Some((_, before))) => *before,
-        (Some(_), None) => false,
+        (Some(_), None) => p.scanned,
         (None, _) => p.before[kind as usize] > 0,
     };
     let new = to.is_some() && known.is_none() && p.addrs.len() < ADDRS;
@@ -105,6 +113,7 @@ pub fn count(name: &str, kind: Kind, to: Option<SocketAddr>) -> bool {
 pub fn trial_begins() {
     for p in SEEN.lock().iter_mut() {
         p.before = p.counts;
+        p.scanned = p.addrs.len() >= SCAN;
         for (_, before) in &mut p.addrs {
             *before = true;
         }
@@ -206,6 +215,24 @@ mod tests {
         // Не-Outbound/Dns в пробный счёт не попадает.
         assert!(count("web", Kind::Port, Some(addr(12))));
         assert_eq!(trial_log().len(), 3);
+    }
+
+    /// Программа перебирала адреса и до пробы: новые её не держат.
+    #[test]
+    fn a_program_that_scanned_before_the_trial_does_not_hold_it() {
+        let _guard = setup();
+        for i in 0..SCAN as u8 {
+            count("web", Kind::Outbound, Some(addr(i)));
+        }
+        count("near", Kind::Outbound, Some(addr(0)));
+        trial_begins();
+        let before = trial_log().len();
+        for i in 100..200 {
+            count("web", Kind::Outbound, Some(addr(i)));
+        }
+        assert_eq!(trial_log().len(), before);
+        count("near", Kind::Outbound, Some(addr(100)));
+        assert_eq!(trial_log().len(), before + 1);
     }
 
     #[test]
