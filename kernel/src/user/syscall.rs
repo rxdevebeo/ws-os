@@ -1254,7 +1254,9 @@ const POLLNVAL: u16 = 0x20;
 /// `poll` это ERR и HUP, у `select` таких нет. Число готовых; 0 — вышел срок.
 async fn wait_fds(t: &mut Thread, raw: &mut [u8], always: u16, timeout_us: Option<u64>) -> i64 {
     let mut change = poll::Change::default();
-    let deadline = timeout_us.map(|us| time::uptime_us().saturating_add(us));
+    let started = t.deadline;
+    let deadline =
+        timeout_us.map(|us| started.unwrap_or_else(|| time::uptime_us().saturating_add(us)));
     loop {
         let mut opened = Vec::new();
         let mut ready = 0;
@@ -2241,7 +2243,10 @@ async fn sleep_for(t: &Thread, us: u64, rem: u64) {
             }
         }
     }
-    let until = time::uptime_us().saturating_add(us);
+    // Сон мог начаться на другом ядре ([`super::fast`]).
+    let until = t
+        .deadline
+        .unwrap_or_else(|| time::uptime_us().saturating_add(us));
     let mut rest = Rest { t, until, rem };
     sleep_until(until).await;
     rest.rem = 0;

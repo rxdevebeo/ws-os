@@ -109,6 +109,31 @@ impl EventFd {
             waiters: Waiters::new(),
         }
     }
+
+    /// Чтение: значение счётчика (у семафора — единица); пустой — `None`.
+    pub fn take(&self) -> Option<u64> {
+        let mut c = self.counter.lock();
+        if *c == 0 {
+            return None;
+        }
+        let v = if self.semaphore { 1 } else { *c };
+        *c -= v;
+        drop(c);
+        self.waiters.wake_all();
+        Some(v)
+    }
+
+    /// Запись `v`; `false` — счётчик переполнился бы, надо ждать чтения.
+    pub fn add(&self, v: u64) -> bool {
+        let mut c = self.counter.lock();
+        if *c > u64::MAX - 1 - v {
+            return false;
+        }
+        *c += v;
+        drop(c);
+        self.waiters.wake_all();
+        true
+    }
 }
 
 /// Сверять молчащие подписки с настоящей готовностью (сборка для проверки).

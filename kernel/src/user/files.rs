@@ -1374,15 +1374,8 @@ pub fn read_into(f: &OpenFile, out: &mut [u8], at: Option<u64>) -> Result<usize,
             if out.len() < 8 {
                 return Err(-EINVAL);
             }
-            let mut c = e.counter.lock();
-            if *c == 0 {
-                return Err(-EAGAIN);
-            }
-            let v = if e.semaphore { 1 } else { *c };
-            *c -= v;
-            drop(c);
+            let v = e.take().ok_or(-EAGAIN)?;
             out[..8].copy_from_slice(&v.to_le_bytes());
-            e.waiters.wake_all();
             Ok(8)
         }
         FileKind::Data(d) => {
@@ -1606,14 +1599,7 @@ fn write_bytes(t: &Thread, f: &OpenFile, data: &[u8], at: Option<u64>) -> i64 {
             if v == u64::MAX {
                 return -EINVAL;
             }
-            let mut c = e.counter.lock();
-            if *c > u64::MAX - 1 - v {
-                return -EAGAIN;
-            }
-            *c += v;
-            drop(c);
-            e.waiters.wake_all();
-            8
+            if e.add(v) { 8 } else { -EAGAIN }
         }
         FileKind::Epoll(_) => -EINVAL,
         _ => -EBADF,

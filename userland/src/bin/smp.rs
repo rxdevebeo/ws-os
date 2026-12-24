@@ -33,6 +33,20 @@ const GENS: u64 = 300;
 const WORK: u64 = 40_000_000;
 const PINGS: u32 = 2_000;
 const WAITS: usize = 200;
+/// Больше, чем вызовов у обмена futex выше: их сценарий сравнивает со всеми.
+const NAPS: u64 = 20_000;
+/// Обменов через eventfd, в каждом по шесть вызовов: запись, poll и чтение
+/// у двух потоков.
+const EVENTS: u64 = 5_000;
+const SYS_WRITE: usize = 1;
+const SYS_POLL: usize = 7;
+const SYS_SCHED_YIELD: usize = 24;
+const SYS_EVENTFD2: usize = 290;
+const POLLIN: u64 = 1;
+const POLLNVAL: u64 = 0x20;
+static EVENT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// Неверные ответы обмена: строка на каждый вызов заняла бы весь лог.
+static EVENT_ERRORS: AtomicU32 = AtomicU32::new(0);
 
 static mut STACKS: [[u8; STACK]; 4] = [[0; STACK]; 4];
 static mut TLS: [[u64; 4]; 4] = [[0; 4]; 4];
@@ -81,6 +95,60 @@ fn spawn(i: usize, f: extern "C" fn(usize) -> !, arg: usize) {
         spawn_thread(stack_top, tls, CTID[i].as_ptr(), f, arg)
     };
     check(tid > 0, b"clone a thread");
+}
+
+/// `poll` одного дескриптора на чтение: ответ вызова и revents.
+fn poll_in(fd: u32, timeout_ms: i32) -> (isize, u64) {
+    let mut p = u64::from(fd) | POLLIN << 32;
+    // SAFETY: struct pollfd на стеке.
+    let r = unsafe {
+        syscall3(
+            SYS_POLL,
+            core::ptr::addr_of_mut!(p) as usize,
+            1,
+            timeout_ms as u32 as usize,
+        )
+    };
+    (r as isize, p >> 48)
+}
+
+fn event_error(ok: bool) {
+    if !ok {
+        EVENT_ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Ждёт eventfd `i` через `poll`, забирает его значение.
+fn event_take(i: usize) {
+    let fd = EVENT[i].load(Ordering::Relaxed);
+    event_error(poll_in(fd, -1) == (1, POLLIN));
+    let mut v = 0u64;
+    // SAFETY: восемь байт на стеке.
+    let n = unsafe {
+        syscall3(
+            SYS_READ,
+            fd as usize,
+            core::ptr::addr_of_mut!(v) as usize,
+            8,
+        )
+    };
+    event_error(n == 8 && v == 1);
+}
+
+fn event_put(i: usize) {
+    let one = 1u64;
+    let fd = EVENT[i].load(Ordering::Relaxed) as usize;
+    // SAFETY: восемь байт на стеке.
+    let n = unsafe { syscall3(SYS_WRITE, fd, core::ptr::addr_of!(one) as usize, 8) };
+    event_error(n == 8);
+}
+
+extern "C" fn echo(_: usize) -> ! {
+    for _ in 0..EVENTS {
+        event_take(0);
+        event_put(1);
+    }
+    thread_exit()
 }
 
 fn thread_exit() -> ! {
@@ -345,6 +413,52 @@ extern "C" fn _start() -> ! {
     }
     late.sort_unstable();
     print_num(b"late us ", late[WAITS / 2]);
+
+    // Короткие сны: не раньше срока. Сколько их прошло мимо CPU 0, смотрит
+    // сценарий по счётчику ядра.
+    let mut early = 0u64;
+    for i in 0..NAPS {
+        let us = if i % 10 == 0 { 100 } else { 3 };
+        let ts = [0i64, us * 1_000];
+        let start = tsc();
+        // SAFETY: struct timespec на стеке.
+        let r = unsafe { syscall3(SYS_NANOSLEEP, ts.as_ptr() as usize, 0, 0) };
+        // Микросекунда — точность часов ядра.
+        early += u64::from(r != 0 || (tsc() - start) / per_us + 1 < us as u64);
+    }
+    check(early == 0, b"short sleeps last as long as asked");
+    print_num(b"naps ", NAPS);
+
+    // eventfd и poll между потоками, срок poll, негодные дескрипторы.
+    for e in &EVENT {
+        // SAFETY: аргументы — числа.
+        let fd = unsafe { syscall3(SYS_EVENTFD2, 0, 0, 0) };
+        check(fd >= 0, b"eventfd2");
+        e.store(fd as u32, Ordering::Relaxed);
+    }
+    spawn(0, echo, 0);
+    for _ in 0..EVENTS {
+        event_put(0);
+        event_take(1);
+    }
+    join(0);
+    check(
+        EVENT_ERRORS.load(Ordering::Relaxed) == 0,
+        b"every event passes through poll and eventfd",
+    );
+    print_num(b"events ", EVENTS);
+    let empty = EVENT[0].load(Ordering::Relaxed);
+    for _ in 0..3 {
+        let start = tsc();
+        check(poll_in(empty, 20) == (0, 0), b"poll of a silent eventfd times out");
+        check((tsc() - start) / per_us >= 19_000, b"poll waits for its timeout");
+        check(poll_in(empty, 0) == (0, 0), b"poll without waiting");
+        check(poll_in(900, -1) == (1, POLLNVAL), b"poll reports a closed descriptor");
+        check(poll_in(u32::MAX, 1) == (0, 0), b"poll skips a negative descriptor");
+    }
+    // SAFETY: без аргументов.
+    let yielded = (0..1_000).all(|_| unsafe { syscall3(SYS_SCHED_YIELD, 0, 0, 0) } == 0);
+    check(yielded, b"sched_yield");
 
     // membarrier, пока другой поток в программе (на другом ядре, если есть).
     spawn(0, spinner, 0);
