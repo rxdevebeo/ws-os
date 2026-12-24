@@ -37,7 +37,7 @@ EOF
 export WSOS_TRUST_GATEWAY=0 WSOS_TEST_ROUTES=0
 unset WSOS_SSH_HOST_KEY WSOS_SSH_AUTHORIZED_KEYS
 python3 -I tools/bundle.py "$run/ramdisk" --rootfs "$run/root" --secrets "$run/secrets" --manifest "$run/manifest.toml"
-cargo build -q -p wsos-kernel --target x86_64-unknown-none --target-dir "$WSOS_TARGET_DIR"
+cargo --config kernel/mitigations.toml build -q -p wsos-kernel --target x86_64-unknown-none --target-dir "$WSOS_TARGET_DIR"
 cargo run -q -p wsos-image --release --target-dir "$WSOS_TARGET_DIR" -- \
     "$WSOS_TARGET_DIR/x86_64-unknown-none/debug/wsos-kernel" "$run/boot.img" "$run/ramdisk"
 printf '%s\n' "$run"

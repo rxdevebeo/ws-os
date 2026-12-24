@@ -152,7 +152,7 @@ if [[ -n ${ROOTFS:-} || -n ${SECRETS:-} || -n $manifest ]]; then
 fi
 
 source tools/build-id.sh
-cargo build -p wsos-kernel --target x86_64-unknown-none --profile "$PROFILE" \
+cargo --config kernel/mitigations.toml build -p wsos-kernel --target x86_64-unknown-none --profile "$PROFILE" \
     --target-dir "$WSOS_TARGET_DIR" \
     "${platform_flags[@]}" ${FEATURES:+--features "$FEATURES"}
 # Ядро без отладочных данных (их 80 МБ) — в образ и для выпуска (wsos deploy

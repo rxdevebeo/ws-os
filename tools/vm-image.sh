@@ -32,7 +32,7 @@ export WSOS_TRUST_GATEWAY=${WSOS_TRUST_GATEWAY:-1}
 export WSOS_TEST_ROUTES=${WSOS_TEST_ROUTES:-1}
 
 source tools/build-id.sh
-cargo build -q -p wsos-kernel --target x86_64-unknown-none --profile "$profile" --target-dir "$WSOS_TARGET_DIR"
+cargo --config kernel/mitigations.toml build -q -p wsos-kernel --target x86_64-unknown-none --profile "$profile" --target-dir "$WSOS_TARGET_DIR"
 
 image=target/release/wsos-image
 if [[ ! -f $image && ! -f $image.exe ]]; then

@@ -8,6 +8,7 @@ use std::process::Command;
 const TARGET: &str = "x86_64-unknown-none";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(wsos_retpoline)");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     for path in [
         "sshd",

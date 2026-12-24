@@ -22,6 +22,7 @@ pub enum Vendor {
 pub struct Cpu {
     pub vendor: Vendor,
     pub family: u32,
+    pub model: u32,
     /// CPUID.7.0: EBX и EDX.
     pub leaf7_ebx: u32,
     pub leaf7_edx: u32,
@@ -36,6 +37,8 @@ pub struct Cpu {
     pub ext21_ecx: u32,
     /// Два потока на физическом ядре.
     pub smt: bool,
+    /// Ядро собрано с заглушками retpoline (`kernel/mitigations.toml`).
+    pub retpoline: bool,
 }
 
 /// Как процессор отделяет предсказания переходов ядра от программ.
@@ -50,6 +53,26 @@ pub enum Ibrs {
     Enhanced,
     /// `EFER.AIBRSE` (AMD Zen 4 и новее).
     Automatic,
+    /// Регистра не нужно: косвенные переходы ядра идут через заглушку,
+    /// адрес которой берётся со стека возвратов, а не у предсказателя
+    /// (Intel до Skylake). IBRS там замедляет всё ядро: на Haswell с ним
+    /// 19,7 тысячи запросов в секунду, с заглушками — 23,3.
+    Retpoline,
+}
+
+/// Процессор, на котором заглушек достаточно: пустой стек возвратов он не
+/// дополняет предсказателем переходов. Это Intel от Sandy Bridge до Broadwell;
+/// список, а не «всё старше»: у неизвестной модели остаётся IBRS. RSBA — так
+/// гипервизор говорит, что гость может переехать на процессор новее. Без SMEP
+/// программа могла бы оставить на стеке возвратов адрес своего кода.
+fn retpoline_is_enough(c: &Cpu) -> bool {
+    const MODELS: [u32; 12] =
+        [0x2a, 0x2d, 0x3a, 0x3e, 0x3c, 0x3f, 0x45, 0x46, 0x3d, 0x47, 0x4f, 0x56];
+    c.vendor == Vendor::Intel
+        && c.family == 6
+        && MODELS.contains(&c.model)
+        && bit(c.leaf7_ebx, 7)
+        && !cap(c.arch, 2)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +108,8 @@ pub fn plan(c: &Cpu) -> Plan {
         Ibrs::Enhanced
     } else if !intel && bit(c.ext21_eax, 8) {
         Ibrs::Automatic
+    } else if c.retpoline && retpoline_is_enough(c) {
+        Ibrs::Retpoline
     } else if intel && bit(c.leaf7_edx, 26) || !intel && bit(c.ext8_ebx, 14) {
         Ibrs::OnEntry
     } else {

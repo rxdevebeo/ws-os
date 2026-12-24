@@ -1,0 +1,10 @@
+# Настройки cargo только для ядра (`cargo --config kernel/mitigations.toml`):
+# косвенные переходы — через заглушку `__x86_indirect_thunk_r11`, которую ядро при
+# загрузке настраивает под процессор (kernel/src/user/speculation.rs).
+# Готовые `core` и `alloc` собраны без заглушек, поэтому собираются заново.
+[target.x86_64-unknown-none]
+rustflags = ["-Zretpoline-external-thunk=yes", "--cfg", "wsos_retpoline"]
+
+[unstable]
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]

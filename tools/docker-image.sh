@@ -57,7 +57,7 @@ stage() {
         export WSOS_TRUST_GATEWAY=1 WSOS_TEST_ROUTES=0 WSOS_MANIFEST_NORESTART=0
         for profile in release dev; do
             echo "stage: kernel, profile $profile: takes minutes" >&2
-            cargo build -q -p wsos-kernel --target x86_64-unknown-none --profile $profile \
+            cargo --config kernel/mitigations.toml build -q -p wsos-kernel --target x86_64-unknown-none --profile $profile \
                 --target-dir "$WSOS_TARGET_DIR/docker" >&2
         done
     )

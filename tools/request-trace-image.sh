@@ -23,7 +23,7 @@ fi
 
 export WSOS_TRUST_GATEWAY=1 WSOS_TEST_ROUTES=1
 unset WSOS_SSH_HOST_KEY WSOS_SSH_AUTHORIZED_KEYS
-cargo build -q -p wsos-kernel --target x86_64-unknown-none --release --target-dir "$WSOS_TARGET_DIR"
+cargo --config kernel/mitigations.toml build -q -p wsos-kernel --target x86_64-unknown-none --release --target-dir "$WSOS_TARGET_DIR"
 for mode in off on; do
     manifest="$run/$mode.toml"
     if [[ $mode = on ]]; then

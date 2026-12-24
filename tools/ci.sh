@@ -112,7 +112,7 @@ step "kernel and userland clippy" cargo clippy -q -p wsos-kernel -p wsos-userlan
     --target x86_64-unknown-none --target-dir "$WSOS_TARGET_DIR" -- -D warnings
 
 for profile in dev release; do
-    step "kernel build ($profile)" cargo build -q -p wsos-kernel --target x86_64-unknown-none \
+    step "kernel build ($profile)" cargo --config kernel/mitigations.toml build -q -p wsos-kernel --target x86_64-unknown-none \
         --profile "$profile" --target-dir "$WSOS_TARGET_DIR"
 done
 

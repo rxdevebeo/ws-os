@@ -7,6 +7,9 @@
 //!   на ядро: переходы ядра не предсказываются по истории программ;
 //! - там, где IBRS «на всё время» нет (Zen 3, Skylake), его пишет каждый вход
 //!   в ядро (`trap.rs`), а возврат в программу снимает;
+//! - Intel до Skylake вместо IBRS — retpoline: косвенный переход ядра идёт
+//!   через заглушку [`__x86_indirect_thunk_r11`], и предсказатель не участвует. Где
+//!   работает другая мера, [`init`] ставит в заглушку обычный переход;
 //! - IBPB и заполнение стека возвратов — когда ядро процессора переходит к
 //!   другой программе ([`run`]): экземпляры и потоки одной программы друг от
 //!   друга не отделяются;
@@ -25,7 +28,8 @@
 //! `WSOS_SPECULATION` при сборке меняет решение: `off` — без мер (замеры),
 //! `kpti`, `verw` через запятую — включить и там, где процессор не просит
 //! (тесты: эмулятор изображает неуязвимый процессор); `ibrs` — писать IBRS на
-//! входе, `ibrs-keep` — и не снимать на выходе, `no-ibrs` — не писать.
+//! входе, `ibrs-keep` — и не снимать на выходе, `no-ibrs` — не писать,
+//! `retpoline` — заглушки на любом процессоре.
 
 use super::trap::PerCpu;
 use crate::gdt::{self, CpuTables};
@@ -55,6 +59,58 @@ fn option(name: &str) -> bool {
     option_env!("WSOS_SPECULATION").is_some_and(|list| list.split(',').any(|w| w == name))
 }
 
+/// Ядро собрано с `kernel/mitigations.toml`: косвенные переходы — через заглушку.
+const RETPOLINE: bool = cfg!(wsos_retpoline);
+
+// Заглушка для `call` и `jmp` по адресу в r11: имя задаёт LLVM. `ret` берёт
+// предсказание со стека возвратов, то есть из ловушки `2:`, а настоящий адрес —
+// со стека. Пока [`init`] не решил иначе, стоит защитный вариант.
+#[cfg(wsos_retpoline)]
+core::arch::global_asm!(
+    r#"
+.pushsection .text.wsos_retpoline, "ax", @progbits
+.balign 64
+.global __x86_indirect_thunk_r11
+__x86_indirect_thunk_r11:
+    call 3f
+2:
+    pause
+    lfence
+    jmp 2b
+.balign 16
+3:
+    mov qword ptr [rsp], r11
+    ret
+    int3
+.balign 64
+.popsection
+"#
+);
+
+/// Ставит в заглушку `jmp r11`: переходы ядра защищает другая мера. До запуска
+/// остальных ядер, прерывания выключены.
+#[cfg(wsos_retpoline)]
+fn plain_jumps() {
+    use x86_64::registers::control::{Cr0, Cr0Flags};
+    unsafe extern "C" {
+        #[link_name = "__x86_indirect_thunk_r11"]
+        static THUNK: [u8; 4];
+    }
+    // jmp r11; int3
+    const JUMP: u32 = u32::from_le_bytes([0x41, 0xff, 0xe3, 0xcc]);
+    let cr0 = Cr0::read();
+    // SAFETY: заглушка выровнена на 64 байта и длиннее четырёх; код ядра
+    // отображён только для чтения, поэтому на время одной записи снимается
+    // защита записи. Другие ядра ещё не запущены, прерывания выключены, а
+    // CPUID заставляет процессор перечитать код.
+    unsafe {
+        Cr0::write(cr0 & !Cr0Flags::WRITE_PROTECT);
+        core::ptr::write_volatile((&raw const THUNK).cast::<u32>().cast_mut(), JUMP);
+        Cr0::write(cr0);
+    }
+    core::arch::x86_64::__cpuid(0);
+}
+
 fn read() -> Cpu {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     let zero = || core::arch::x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 };
@@ -75,6 +131,7 @@ fn read() -> Cpu {
         0xf => 0xf + (id >> 20 & 0xff),
         f => f,
     };
+    let model = (id >> 4 & 0xf) | (id >> 16 & 0xf) << 4;
     let seven = leaf(7, 0);
     let arch = if seven.edx & 1 << 29 != 0 {
         // SAFETY: регистр объявлен в CPUID.
@@ -89,6 +146,7 @@ fn read() -> Cpu {
     Cpu {
         vendor,
         family,
+        model,
         leaf7_ebx: seven.ebx,
         leaf7_edx: seven.edx,
         leaf7_2_edx: if seven.eax >= 2 { leaf(7, 2).edx } else { 0 },
@@ -97,6 +155,7 @@ fn read() -> Cpu {
         ext21_eax: ext21.eax,
         ext21_ecx: ext21.ecx,
         smt: threads.ecx >> 8 & 0xff == 1 && threads.ebx & 0xffff > 1,
+        retpoline: RETPOLINE,
     }
 }
 
@@ -123,6 +182,18 @@ pub fn init() {
     if option("no-ibrs") && p.ibrs == Ibrs::OnEntry {
         p.ibrs = Ibrs::None;
         p.gaps.push("built with WSOS_SPECULATION=no-ibrs");
+    }
+    if option("retpoline") {
+        if !RETPOLINE {
+            panic!("WSOS_SPECULATION=retpoline needs a kernel built with kernel/mitigations.toml");
+        }
+        p.ibrs = Ibrs::Retpoline;
+    }
+    // Без меры (`None`) остаётся защитная заглушка: она закрывает не всё, но
+    // лучше, чем ничего. Замеры `off` и `no-ibrs` хотят ядро без защиты.
+    #[cfg(wsos_retpoline)]
+    if !matches!(p.ibrs, Ibrs::Retpoline | Ibrs::None) || option("off") || option("no-ibrs") {
+        plain_jumps();
     }
     IBRS_ENTRY.store(p.ibrs == Ibrs::OnEntry, Ordering::Relaxed);
     // SPEC_CTRL: IBRS — бит 0, STIBP — 1, BHI_DIS_S — 10.
@@ -177,6 +248,7 @@ fn describe(p: &Plan) -> alloc::string::String {
         Ibrs::OnEntry => Some("IBRS on kernel entry"),
         Ibrs::Enhanced => Some("enhanced IBRS"),
         Ibrs::Automatic => Some("automatic IBRS"),
+        Ibrs::Retpoline => Some("retpolines"),
     };
     let on = [
         ibrs,
