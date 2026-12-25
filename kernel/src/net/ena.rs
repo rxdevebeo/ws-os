@@ -153,9 +153,21 @@ async fn pause() {
     .await
 }
 
+/// Ждёт на месте: при открытии карты исполнителя ещё нет.
+fn wait<T>(mut work: Pin<Box<dyn Future<Output = T> + Send + '_>>) -> T {
+    loop {
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(done) = work.as_mut().poll(&mut cx) {
+            return done;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Кольцо в памяти хоста: непрерывные кадры, отданные устройству.
-/// Не освобождается: после передачи устройству — только при сбросе. Копия —
-/// те же кадры: она у [`BringUp`], пока у карты нет [`Live`].
+/// Освобождается, только если карта не открылась и больше в него не пишет
+/// ([`Rings::free`]). Копия — те же кадры: она у [`BringUp`], пока у карты нет
+/// [`Live`].
 #[derive(Clone, Copy)]
 struct HostRing {
     phys: u64,
@@ -177,6 +189,10 @@ impl HostRing {
         // SAFETY: кадры только что выделены и отображены.
         unsafe { (virt as *mut u8).write_bytes(0, pages * PAGE) };
         Ok(Self { phys, virt, len })
+    }
+
+    fn free(self) {
+        memory::free_frames(self.phys, self.len.div_ceil(PAGE) as u64);
     }
 
     fn clear(&mut self) {
@@ -305,17 +321,47 @@ impl Rings {
     fn new() -> Result<Self> {
         let admin = usize::from(ADMIN_DEPTH) * admin::ENTRY;
         let io = usize::from(IO_DEPTH);
+        let sizes = [
+            admin,
+            admin,
+            admin,
+            PAGE,
+            io * TX_DESC,
+            io * TX_CDESC,
+            io * RX_DESC,
+            io * RX_CDESC,
+        ];
+        let mut rings = alloc::vec::Vec::with_capacity(sizes.len());
+        for len in sizes {
+            match HostRing::new(len) {
+                Ok(ring) => rings.push(ring),
+                Err(e) => {
+                    rings.into_iter().for_each(HostRing::free);
+                    return Err(e);
+                }
+            }
+        }
         Ok(Self {
-            aq: HostRing::new(admin)?,
-            acq: HostRing::new(admin)?,
-            aenq: HostRing::new(admin)?,
-            info: HostRing::new(PAGE)?,
-            tx_sq: HostRing::new(io * TX_DESC)?,
-            tx_cq: HostRing::new(io * TX_CDESC)?,
-            rx_sq: HostRing::new(io * RX_DESC)?,
-            rx_cq: HostRing::new(io * RX_CDESC)?,
+            aq: rings[0],
+            acq: rings[1],
+            aenq: rings[2],
+            info: rings[3],
+            tx_sq: rings[4],
+            tx_cq: rings[5],
+            rx_sq: rings[6],
+            rx_cq: rings[7],
             llq_bar: None,
         })
+    }
+
+    /// Возвращает кадры колец. Вызывать, только когда карта в них не пишет.
+    fn free(self) {
+        [
+            self.aq, self.acq, self.aenq, self.info, self.tx_sq, self.tx_cq, self.rx_sq,
+            self.rx_cq,
+        ]
+        .into_iter()
+        .for_each(HostRing::free);
     }
 
     /// Обнуляет кольца хоста: после сброса фазы начинаются сначала.
@@ -987,14 +1033,7 @@ impl EnaNic {
             next_housekeeping: now,
             next_stats: now,
         };
-        let mut rising = nic.rise(true);
-        let (up, live) = loop {
-            let mut cx = Context::from_waker(Waker::noop());
-            if let Poll::Ready(done) = rising.as_mut().poll(&mut cx) {
-                break done;
-            }
-            core::hint::spin_loop();
-        };
+        let (up, live) = wait(nic.rise(true));
         match live {
             Ok(live) => nic.live = Some(live),
             Err(e) => {
@@ -1003,6 +1042,15 @@ impl EnaNic {
                 nic.regs.write(regs::DEV_CTL, regs::reset(ResetReason::InitError));
                 let (_, command) = root.get_status_command(df);
                 root.set_command(df, command & !Command::BUS_MASTER);
+                // Кольца возвращаются, если карта их адресов не получала или
+                // подтвердила сброс. Иначе остаются за ней: запись в чужую
+                // уже память хуже потери 72 КБ.
+                let timeout = caps.reset_timeout_us.unwrap_or(1_000_000);
+                if !up.reset_done || wait(Box::pin(regs.wait_reset(true, timeout))).is_ok() {
+                    nic.rings.free();
+                } else {
+                    log!("net", "ena: the reset is not confirmed, the rings stay allocated");
+                }
                 return Err(e);
             }
         }

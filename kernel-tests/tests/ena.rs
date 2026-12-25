@@ -39,7 +39,7 @@ type Edit = fn(&mut EnaCard);
 type Opened = (Rc<RefCell<EnaCard>>, Result<Nic, &'static str>);
 
 const SECOND: u64 = 1_000_000;
-/// Кадров под все кольца карты: драйвер выделяет их один раз и не возвращает.
+/// Кадров под все кольца карты: у открытой драйвер их не возвращает.
 const RINGS: u64 = 18;
 
 fn open(card: EnaCard) -> Opened {
@@ -65,8 +65,8 @@ fn refused((card, nic): Opened, what: &str) {
     assert!(!kernel::bus_master(), "{what}: DMA is still on");
     time::advance(1);
     assert!(card.borrow().is_reset(), "{what}: the card still runs");
-    // Кольца остаются за картой, но не больше одного набора.
-    assert!(kernel::live_frames() <= RINGS, "{what}");
+    // Кольца возвращаются: карта их адресов не получила или сбросилась.
+    assert_eq!(kernel::live_frames(), 0, "{what}: the rings are lost");
     kernel::check_memory();
 }
 
@@ -207,8 +207,8 @@ fn a_machine_out_of_memory_refuses_the_card() {
         kernel::allow_allocations(count);
         let (_, nic) = open(card);
         assert_eq!(nic.err(), Some("no DMA memory for ENA ring"));
-        // Карта об этой памяти не узнала.
-        assert!(kernel::live_frames() <= RINGS);
+        // Карта об этой памяти не узнала: она возвращается.
+        assert_eq!(kernel::live_frames(), 0);
     }
 }
 
