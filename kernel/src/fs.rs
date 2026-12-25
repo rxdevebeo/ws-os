@@ -416,7 +416,7 @@ impl Pages {
         }
         let from = self.len.div_ceil(PAGE);
         let whole = from.div_ceil(LEAF_ENTRIES) as usize;
-        if from % LEAF_ENTRIES != 0 && whole <= self.leaves.len() {
+        if !from.is_multiple_of(LEAF_ENTRIES) && whole <= self.leaves.len() {
             self.free_leaf(whole - 1, from % LEAF_ENTRIES);
         }
         self.tail = 0;
