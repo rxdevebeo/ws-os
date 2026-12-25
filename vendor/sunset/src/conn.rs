@@ -30,6 +30,10 @@ pub(crate) struct Conn<CS: CliServ> {
 
     sess_id: Option<SessId>,
 
+    // WS-OS: the peer's first NEWKEYS has arrived. `sess_id` is known earlier,
+    // and strict KEX forbids other packets until NEWKEYS.
+    first_kex_done: bool,
+
     cliserv: CS,
 
     /// Algorithm preferences for KEX
@@ -223,6 +227,7 @@ impl<CS: CliServ> Conn<CS> {
 
         Conn {
             sess_id: None,
+            first_kex_done: false,
             kex: Kex::new(),
             remote_version: ident::RemoteVersion::new(CS::is_client()),
             state: ConnState::SendIdent,
@@ -409,7 +414,7 @@ impl<CS: CliServ> Conn<CS> {
     }
 
     fn is_first_kex(&self) -> bool {
-        self.sess_id.is_none()
+        !self.first_kex_done
     }
 
     /// True if KexInit has not been sent.
@@ -446,6 +451,7 @@ impl<CS: CliServ> Conn<CS> {
             }
             Packet::NewKeys(_) => {
                 self.kex.handle_newkeys(&mut self.sess_id, s)?;
+                self.first_kex_done = true;
                 disp.event = DispatchEvent::KexDone;
             }
             Packet::ExtInfo(p) => {

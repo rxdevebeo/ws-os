@@ -61,7 +61,7 @@ fn tsc_entropy() -> [u8; 32] {
     // Check if the CPU supports `RDTSC`.
     let cpu_id = CpuId::new();
     if let Some(feature_info) = cpu_id.get_feature_info()
-        && !feature_info.has_tsc()
+        && feature_info.has_tsc()
     {
         for i in 0..4 {
             let value = unsafe {

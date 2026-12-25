@@ -25,7 +25,9 @@ use ssh_chapoly::SSHChaPoly;
 use sshnames::*;
 
 // TODO: check that Ctr32 is sufficient. Should be OK with SSH rekeying.
-type Aes256Ctr32BE = ctr::Ctr32BE<aes::Aes256>;
+// WS-OS: RFC 4344 counts over the whole block; a 32-bit counter breaks the
+// stream when its low half wraps.
+type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 type HmacSha256 = hmac::Hmac<sha2::Sha256>;
 
 const SSH_MIN_PADLEN: usize = 4;
@@ -569,7 +571,7 @@ impl Cipher {
 #[derive(ZeroizeOnDrop)]
 pub(crate) enum EncKey {
     ChaPoly(SSHChaPoly),
-    Aes256Ctr(Aes256Ctr32BE),
+    Aes256Ctr(Aes256Ctr),
     // AesGcm(Todo?)
     NoCipher,
 }
@@ -601,7 +603,7 @@ impl EncKey {
                 Ok(EncKey::ChaPoly(SSHChaPoly::new_from_slice(key).trap()?))
             }
             Cipher::Aes256Ctr => Ok(EncKey::Aes256Ctr(
-                Aes256Ctr32BE::new_from_slices(key, iv).trap()?,
+                Aes256Ctr::new_from_slices(key, iv).trap()?,
             )),
         }
     }
@@ -624,7 +626,7 @@ impl EncKey {
 #[derive(ZeroizeOnDrop)]
 pub(crate) enum DecKey {
     ChaPoly(SSHChaPoly),
-    Aes256Ctr(Aes256Ctr32BE),
+    Aes256Ctr(Aes256Ctr),
     // AesGcm256
     // AesCtr256
     NoCipher,
@@ -653,7 +655,7 @@ impl DecKey {
                 Ok(DecKey::ChaPoly(SSHChaPoly::new_from_slice(key).trap()?))
             }
             Cipher::Aes256Ctr => Ok(DecKey::Aes256Ctr(
-                Aes256Ctr32BE::new_from_slices(key, iv).trap()?,
+                Aes256Ctr::new_from_slices(key, iv).trap()?,
             )),
         }
     }
