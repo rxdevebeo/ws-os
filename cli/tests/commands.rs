@@ -148,17 +148,15 @@ if rec_at and boot >= rec_at and not metric_only:
     if not os.environ.get("WSOS_FAKE_NO_PAUSE_OVER"):
         print("boot: recovery pause over: starting programs", flush=True)
 
-qmp = os.environ.get("QMP_PORT", "").strip()
+qmp = os.environ.get("QMP_ADDRESS", "").strip()
 server = None
 if qmp:
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    for _ in range(100):
-        try:
-            server.bind(("127.0.0.1", int(qmp)))
-            break
-        except OSError:
-            time.sleep(0.02)
+    # Как QEMU: сокет прежнего запуска заменяется.
+    place = qmp.removeprefix("unix:")
+    if os.path.exists(place):
+        os.unlink(place)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(place)
     server.listen(8)
     server.setblocking(False)
 
@@ -1156,7 +1154,7 @@ fn dev_with_fake_qemu_prepares_state_and_supervises() {
   printf 'SMP=%s\n' "$SMP"
   printf 'CPU=%s\n' "$CPU"
   printf 'NETDEV=%s\n' "$NETDEV"
-  printf 'QMP=%s\n' "${QMP_PORT-unset}"
+  printf 'QMP=%s\n' "${QMP_ADDRESS-unset}"
   printf 'NIC_SET=%s\n' "${NIC+yes}"
   printf 'PWD=%s\n' "$PWD"
 } >> "$WSOS_TEST_DIR/qemu-calls"
@@ -1575,7 +1573,7 @@ fn dev_test_machine_reports_boot_restarts_with_fake_qemu() {
     dev_scratch(dir, manifest);
     write_exec(
         &dir.join("repo/tools/qemu.sh"),
-        "#!/bin/sh\nprintf '%s\\n' \"$QMP_PORT\" >> \"$WSOS_TEST_DIR/qemu-qmp\"\nexit 0\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$QMP_ADDRESS\" >> \"$WSOS_TEST_DIR/qemu-qmp\"\nexit 0\n",
     );
     write_exec(
         &dir.join("bin/ssh"),
@@ -1628,10 +1626,10 @@ fn dev_test_machine_reports_boot_restarts_with_fake_qemu() {
         "{stdout}"
     );
     let qmp = fs::read_to_string(dir.join("qemu-qmp")).unwrap();
-    let qmp: Vec<u16> = qmp.lines().map(|l| l.parse().unwrap()).collect();
-    assert_eq!(qmp.len(), 3);
-    assert!(qmp[0] > 0);
+    let qmp: Vec<&str> = qmp.lines().collect();
+    let place = qmp[0].strip_prefix("unix:").expect("a socket, not a port");
     assert_eq!(qmp, [qmp[0]; 3]);
+    assert!(!Path::new(place).parent().unwrap().exists(), "{place} is left");
     assert_eq!(
         fs::metadata(dir.join("state/test/data.img")).unwrap().len(),
         4 * 1024 * 1024 * 1024

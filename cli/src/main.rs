@@ -1390,7 +1390,7 @@ fn drill_cmd(a: &Args) -> Result<(), Failure> {
     dev.watch = false;
     dev.echo = false;
     dev.isolated = !a.on("online");
-    dev.qmp = Some(qmp::free_port()?);
+    dev.qmp = Some(std::sync::Arc::new(qmp::Monitor::new()?));
     Ok(drill::run(drill::Options {
         dev,
         data,
@@ -1410,7 +1410,7 @@ fn test_machine(a: &Args, quick: bool, only: Vec<String>, check: Option<String>)
     dev.fresh = true;
     dev.watch = false;
     dev.echo = false;
-    dev.qmp = Some(qmp::free_port()?);
+    dev.qmp = Some(std::sync::Arc::new(qmp::Monitor::new()?));
     Ok(devtest::run(devtest::Options {
         dev,
         quick,

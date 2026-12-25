@@ -18,12 +18,13 @@
 //! Наборы: `--quick` — для каждого изменения (минуты), без него — полный.
 
 use crate::dev::{self, Dev};
-use crate::qmp;
+use crate::qmp::{self, Monitor};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wsos_manifest::server::{Certificate, Name};
 
@@ -190,7 +191,7 @@ pub fn run(opts: Options) -> Result<u8, String> {
     let dev = dev::prepare(opts.dev)?;
     let (url, resolve) = target(&dev, opts.check.as_deref())?;
     let mut m = Machine {
-        qmp: dev.opts.qmp.expect("qmp"),
+        qmp: dev.opts.qmp.clone().expect("qmp"),
         boot_deadline: app_timeout()?,
         dev,
         qemu: None,
@@ -350,7 +351,7 @@ const WRONG_ANSWER: Duration = Duration::from_secs(60);
 pub struct Machine {
     pub dev: Dev,
     qemu: Option<Child>,
-    qmp: u16,
+    qmp: Arc<Monitor>,
     url: String,
     /// Адрес имени сайта из `url` (`curl --resolve`).
     resolve: Option<String>,
@@ -369,7 +370,7 @@ impl Machine {
         verify: Option<String>,
     ) -> Result<Machine, String> {
         Ok(Machine {
-            qmp: dev.opts.qmp.ok_or("no QMP port")?,
+            qmp: dev.opts.qmp.clone().ok_or("no QMP address")?,
             boot_deadline: app_timeout()?,
             dev,
             qemu: None,
@@ -437,7 +438,7 @@ impl Machine {
 
     pub fn stop(&mut self) {
         if self.running() {
-            let _ = qmp::command(self.qmp, "quit", None);
+            let _ = qmp::command(&self.qmp, "quit", None);
             let _ = self.wait_exit(10);
         }
         if let Some(mut q) = self.qemu.take() {
@@ -554,7 +555,7 @@ impl Machine {
         match fault {
             Fault::Reset | Fault::Kill => {
                 if fault == Fault::Reset {
-                    qmp::command(self.qmp, "system_reset", None)?;
+                    qmp::command(&self.qmp, "system_reset", None)?;
                     self.wait_exit(60)?;
                 } else if let Some(mut q) = self.qemu.take() {
                     // qemu.sh делает exec: это сам QEMU.
@@ -590,7 +591,7 @@ impl Machine {
                     let _ = self.dev.console.output(&["reboot"]);
                     "reboot from the console"
                 } else {
-                    qmp::command(self.qmp, "system_powerdown", None)?;
+                    qmp::command(&self.qmp, "system_powerdown", None)?;
                     "clean stop done"
                 };
                 self.wait_exit(180)?;
@@ -620,9 +621,9 @@ impl Machine {
                 } else {
                     (("stop", None), ("cont", None), 30)
                 };
-                qmp::command(self.qmp, off.0, off.1)?;
+                qmp::command(&self.qmp, off.0, off.1)?;
                 std::thread::sleep(Duration::from_secs(hold));
-                qmp::command(self.qmp, on.0, on.1)?;
+                qmp::command(&self.qmp, on.0, on.1)?;
                 let r = self.settled(mark, false, &[])?;
                 if self.log_since(mark).contains("boot: kernel_main") || !self.running() {
                     return Err("the machine rebooted".into());
@@ -632,7 +633,7 @@ impl Machine {
             Fault::CrashLoop => {
                 let mut resets = 0;
                 loop {
-                    qmp::command(self.qmp, "system_reset", None)?;
+                    qmp::command(&self.qmp, "system_reset", None)?;
                     self.wait_exit(60)?;
                     resets += 1;
                     self.boot()?;
@@ -1214,7 +1215,7 @@ proxy_pass = \"app\"
             qemu: None,
             resolve: None,
             success: false,
-            qmp: 0,
+            qmp: Arc::new(Monitor::new().unwrap()),
             url: "http://127.0.0.1:1/".into(),
             verify: None,
             boot_deadline: Duration::from_secs(1),

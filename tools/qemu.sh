@@ -39,7 +39,8 @@
 #         данные переживают, потерю питания компьютера — нет
 #   QMP_PORT  порт QMP на 127.0.0.1 (управление QEMU снаружи: tools/qmp.py,
 #         функция qmp в tools/qemu-server.sh) — отказы вносятся в
-#         немодифицированное ядро
+#         немодифицированное ядро. QMP_ADDRESS — то же полным адресом QEMU
+#         (unix:ПУТЬ): так монитор открывает wsos dev test
 #   UDP_PORTS  порты UDP гостя, проброшенные с хоста (см. ниже)
 #   NIC   модель сетевой карты QEMU вместо virtio-net-pci: e1000, e1000e, igb
 #         (драйвер drv-e1000)
@@ -230,7 +231,8 @@ if [[ -n ${FILES_DISK:-} ]]; then
     fi
 fi
 qmp=()
-[[ -n ${QMP_PORT:-} ]] && qmp=(-qmp "tcp:127.0.0.1:$QMP_PORT,server=on,wait=off")
+[[ -n ${QMP_PORT:-} ]] && QMP_ADDRESS=tcp:127.0.0.1:$QMP_PORT
+[[ -n ${QMP_ADDRESS:-} ]] && qmp=(-qmp "$QMP_ADDRESS,server=on,wait=off")
 # WSL2 can request TCG explicitly even when a /dev/kvm device is visible.
 accel=${WSOS_QEMU_ACCEL:-auto}
 if [[ $accel == auto ]]; then

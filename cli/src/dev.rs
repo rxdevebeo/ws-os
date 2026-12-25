@@ -33,6 +33,7 @@ use crate::bundle;
 use crate::console::{self, Chain, Console};
 use crate::devkeys::{self, DevKeys};
 use crate::openssh;
+use crate::qmp::Monitor;
 use crate::safefs;
 use crate::tested;
 use std::collections::BTreeMap;
@@ -70,8 +71,8 @@ pub struct Options {
     pub disk: u64,
     /// Лог машины — и в терминал (у `wsos dev test` — только в файл).
     pub echo: bool,
-    /// Порт QMP на 127.0.0.1 (сценарии машины), иначе монитора нет.
-    pub qmp: Option<u16>,
+    /// Монитор QEMU (сценарии машины), если он нужен.
+    pub qmp: Option<Arc<Monitor>>,
     /// Сеть — стенд `tools/netlab.py serve` (`--net lab`) вместо user-сети
     /// QEMU: раскладка Hetzner (адрес /32, шлюз вне подсети), клиенты — со
     /// своими адресами 198.51.100.x, исходящих наружу нет.
@@ -843,9 +844,10 @@ impl Dev {
         }
         let mut cmd = Command::new(self.repo.join("tools/qemu.sh"));
         die_with_parent(&mut cmd);
-        match self.opts.qmp {
-            Some(port) => cmd.env("QMP_PORT", port.to_string()),
-            None => cmd.env_remove("QMP_PORT"),
+        cmd.env_remove("QMP_PORT");
+        match &self.opts.qmp {
+            Some(monitor) => cmd.env("QMP_ADDRESS", monitor.address()),
+            None => cmd.env_remove("QMP_ADDRESS"),
         };
         cmd.current_dir(&self.repo)
             .env("IMG", self.run.join("wsos.img"))
@@ -959,9 +961,9 @@ impl Dev {
             "-serial",
             "stdio",
         ]);
-        if let Some(port) = self.opts.qmp {
+        if let Some(monitor) = &self.opts.qmp {
             cmd.arg("-qmp")
-                .arg(format!("tcp:127.0.0.1:{port},server=on,wait=off"));
+                .arg(format!("{},server=on,wait=off", monitor.address()));
         }
         Ok(cmd)
     }
