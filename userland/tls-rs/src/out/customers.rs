@@ -50,6 +50,9 @@ struct Access {
 const YOUNG: Duration = Duration::from_secs(60);
 /// Очередей за токенами: клиенты одной ждут друг друга.
 const LANES: usize = 16;
+/// Отказов поставщика в минуту на канал: дальше коды входа не передаются.
+/// Настоящий вход отказывает редко, а подобрать код без отказов нельзя.
+const REFUSED_CODES: u32 = 30;
 
 type List = BTreeMap<String, Customer>;
 
@@ -59,9 +62,25 @@ pub struct Customers {
     lists: Mutex<BTreeMap<String, (String, Arc<List>)>>,
     access: Mutex<BTreeMap<(String, String), Access>>,
     lanes: [Mutex<()>; LANES],
+    /// Отвергнутые поставщиком коды по каналам: с какого времени и сколько.
+    refused: Mutex<BTreeMap<String, (Instant, u32)>>,
     /// Refresh token, который не записался: чей, вместо какого и новый.
     /// Прежний сервер уже отменил.
     unsaved: Mutex<BTreeMap<(String, String), (String, String)>>,
+}
+
+impl Customers {
+    /// Исчерпаны ли отказы канала в эту минуту; `refused` — случился ещё один.
+    fn guessing(&self, channel: &str, refused: bool) -> bool {
+        let mut all = lock(&self.refused);
+        // Каналов — сколько в правилах.
+        let entry = all.entry(channel.into()).or_insert((Instant::now(), 0));
+        if entry.0.elapsed() >= Duration::from_secs(60) {
+            *entry = (Instant::now(), 0);
+        }
+        entry.1 += u32::from(refused);
+        entry.1 >= REFUSED_CODES
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -319,6 +338,9 @@ impl Core {
         if let Some(rule) = rule {
             // Код годится один раз: место проверяется до обмена.
             self.customers(c, |list| Ok((room(list)?, None)))?;
+            if self.customers.guessing(&c.name, false) {
+                return Err(Denied::new(429, "too many refused codes: try again in a minute"));
+            }
             let mut fields = vec![
                 ("grant_type", "authorization_code"),
                 ("code", own.key.as_str()),
@@ -326,7 +348,10 @@ impl Core {
             ];
             fields.extend(verifier.as_deref().map(|v| ("code_verifier", v)));
             let new = self.issue(rule, &fields).map_err(|e| match e {
-                Refusal::Refused(e) => Denied::new(400, format!("the provider refused the code: {e}")),
+                Refusal::Refused(e) => {
+                    self.customers.guessing(&c.name, true);
+                    Denied::new(400, format!("the provider refused the code: {e}"))
+                }
                 Refusal::Failed(e) => {
                     say!("{}: sign-in: {e}", c.name);
                     Denied::new(502, "no token from the provider")
@@ -543,6 +568,15 @@ mod tests {
     }
 
     /// Код меняет шлюз; программа видит только `id_token`.
+    #[test]
+    fn refused_codes_are_counted_by_channel() {
+        use super::{Customers, REFUSED_CODES};
+        let c = Customers::default();
+        assert!((1..REFUSED_CODES).all(|_| !c.guessing("a", true)));
+        assert!(!c.guessing("a", false) && c.guessing("a", true) && c.guessing("a", false));
+        assert!(!c.guessing("b", false));
+    }
+
     #[test]
     fn customers_sign_in_through_the_gateway() {
         let dir = scratch("customers-code");

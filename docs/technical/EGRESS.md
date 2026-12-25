@@ -769,7 +769,8 @@ The application sends the customer to the page of the provider, checks `state`
 when they return, and calls `POST /calendar/keys` with
 `{"id":"c17","code":"…","redirect_uri":"…"}` and `"code_verifier"` if it used
 PKCE. The answer has `id_token` when the provider gave one: it says who signed
-in and opens nothing. 400 means that the provider refused the code.
+in and opens nothing. 400 means that the provider refused the code. After 30
+refused codes in a minute the channel answers 429 until the minute ends.
 
 The refresh token is kept on the volume, the access token only in memory, and
 the gateway renews it on a request. When the provider no longer accepts the

@@ -205,7 +205,14 @@ pub fn report(proc: &Process, act: Act, what: &str) {
         line
     });
     if st.events.len() >= KEPT {
-        st.events.pop_front();
+        // Место уступает программа, у которой записей больше всех: одна в цикле
+        // не вытесняет улик против другой.
+        let of = |e: &Event| st.events.iter().filter(|x| x.program == e.program).count();
+        // Из равных — самая старая: `max_by_key` взял бы последнюю.
+        let at = (0..st.events.len()).rev().max_by_key(|&i| of(&st.events[i]));
+        if let Some(at) = at {
+            st.events.remove(at);
+        }
     }
     st.events.push_back(event);
     drop(st);

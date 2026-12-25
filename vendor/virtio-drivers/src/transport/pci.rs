@@ -395,11 +395,20 @@ unsafe impl Send for PciTransport {}
 // fine to happen concurrently on different CPU cores.
 unsafe impl Sync for PciTransport {}
 
+/// WS-OS: reads of the status while waiting for a reset, a microsecond each at least
+/// (an uncached read over the bus).
+const RESET_READS: u32 = 1_000_000;
+
 impl Drop for PciTransport {
     fn drop(&mut self) {
         // Reset the device when the transport is dropped.
         self.set_status(DeviceStatus::empty());
-        while self.get_status() != DeviceStatus::empty() {}
+        // WS-OS: bounded, a broken device must not stop the kernel.
+        for _ in 0..RESET_READS {
+            if self.get_status() == DeviceStatus::empty() {
+                break;
+            }
+        }
     }
 }
 
