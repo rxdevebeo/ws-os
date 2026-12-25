@@ -814,7 +814,12 @@ impl wsos_gateway::Env for Env {
         )
     }
 
-    fn idle_put(&self, port: u16, up: Channel) {
+    fn idle_put(&self, port: u16, up: Channel, had_body: bool) {
+        // Программа ответила, не забрав тело: его остаток она прочла бы как
+        // начало следующего, чужого запроса.
+        if had_body && !up.all_taken() {
+            return;
+        }
         let s = &self.client.setup.settings;
         upstream::put(
             port,
@@ -940,10 +945,19 @@ async fn exchange(
     traced: bool,
     late: &mut bool,
 ) -> Result<u64, ()> {
-    let mut rest = request;
-    while !rest.is_empty() {
-        let n = up.write(rest).await?;
-        rest = &rest[n..];
+    // Программа, которая не читает, не держит место контура без срока.
+    let written = clock::sleep_until(clock::now_us() + wait.header_ms * 1000);
+    let send = async {
+        let mut rest = request;
+        while !rest.is_empty() {
+            let n = up.write(rest).await?;
+            rest = &rest[n..];
+        }
+        Ok(())
+    };
+    match select(send, written).await {
+        Either::First(sent) => sent?,
+        Either::Second(()) => return Err(()),
     }
     let sent_at = clock::now_us();
     let config = env.config();

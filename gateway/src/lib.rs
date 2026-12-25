@@ -466,7 +466,9 @@ pub trait Env {
     }
     fn instance(&self, target: u16) -> impl Future<Output = Self::Instance>;
     fn idle_take(&self, port: u16) -> Option<Self::Up>;
-    fn idle_put(&self, port: u16, up: Self::Up);
+    /// Канал — в свободные. `had_body` — у запроса было тело: прочла ли его
+    /// программа целиком, проверяет среда.
+    fn idle_put(&self, port: u16, up: Self::Up, had_body: bool);
     fn connect(&self, port: u16) -> impl Future<Output = Result<Self::Up, Stop>>;
     /// Only complete requests may use an idle channel. An IPC broker can
     /// submit the first bytes in the same round trip as opening the channel.
@@ -1641,7 +1643,8 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         }
         if result.is_ok() {
             if reusable && keep_upstream && long.is_none() {
-                env.idle_put(instance.port(), upstream);
+                let had_body = !matches!(request.body, Body::None | Body::Length(0));
+                env.idle_put(instance.port(), upstream, had_body);
             } else {
                 drop(upstream);
             }

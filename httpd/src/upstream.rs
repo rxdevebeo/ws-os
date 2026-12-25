@@ -31,6 +31,12 @@ impl Channel {
     pub fn fd(&self) -> u32 {
         self.conn.fd()
     }
+
+    /// Программа забрала из канала всё записанное.
+    pub fn all_taken(&self) -> bool {
+        let taken = sys::call(Op::Taken, 0, self.fd().into(), &mut []);
+        taken.max(0) as u64 >= self.written.get()
+    }
 }
 
 impl Upstream for Channel {

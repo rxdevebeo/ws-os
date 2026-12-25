@@ -104,14 +104,15 @@ cpu-budget    full   partial  P12        tools/test-cpu-budget.sh
 keepalive     full   partial  T1         tools/test-keepalive.sh
 proxies       full   partial  T2,T3      tools/test-proxies.sh
 breaker       full   partial  -          tools/test-breaker.sh
+outage        full   partial  -          tools/test-outage.sh
 many-domains  full   partial  -          tools/test-many-domains.sh
 sse           full   partial  N1         tools/test-sse.sh
 tunnel-heap   full   partial  -          tools/test-tunnel-heap.sh
 settings-saved full  data     -          tools/test-settings-saved.sh
 save-faults   full   data     -          tools/test-save-faults.sh
 job-races     full   partial  -          tools/test-job-races.sh
-boot-unsaved  full   data     -          tools/test-boot-unsaved.sh
 job-changes   full   data     -          tools/test-job-changes.sh
+boot-unsaved  full   data     -          tools/test-boot-unsaved.sh
 pause         full   partial  -          tools/test-pause.sh
 release-key   full   partial  O7         tools/test-release-key.sh
 reimage       full   data     -          tools/test-reimage.sh

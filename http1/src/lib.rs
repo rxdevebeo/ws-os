@@ -1035,7 +1035,9 @@ fn response(
         .filter(|&(s, e)| {
             let name = &head[s..s + head[s..e].iter().position(|&b| b == b':').unwrap_or(0)];
             !is_hop_by_hop(name)
-                && !(no_length && name.eq_ignore_ascii_case(b"content-length"))
+                && !(no_length
+                    && (name.eq_ignore_ascii_case(b"content-length")
+                        || name.eq_ignore_ascii_case(b"transfer-encoding")))
                 && !f
                     .connection_names
                     .iter()

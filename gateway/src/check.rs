@@ -1604,7 +1604,7 @@ impl<'w> Env for Sim<'w> {
         Some(up)
     }
 
-    fn idle_put(&self, port: u16, up: SimUp) {
+    fn idle_put(&self, port: u16, up: SimUp, _: bool) {
         {
             let s = up.st.borrow();
             // Лишние байты, которые автомат уже прочёл, — сбитый счёт ответов;

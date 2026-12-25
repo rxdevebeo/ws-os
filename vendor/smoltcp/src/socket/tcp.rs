@@ -2696,6 +2696,12 @@ impl<'a> Socket<'a> {
         self.local_seq_no.0
     }
 
+    /// WSOS: when the last segment of the peer came, µs. A peer that does not
+    /// read still answers window probes; one behind a broken path is silent.
+    pub fn last_heard(&self) -> i64 {
+        self.remote_last_ts.map_or(0, |t| t.total_micros())
+    }
+
     /// Number of octets transmitted but not yet ACKed.
     fn flight_size(&self) -> usize {
         self.remote_last_seq - self.local_seq_no

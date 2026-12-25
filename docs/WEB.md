@@ -246,6 +246,7 @@ a reboot and each machine has its own.
 | Connections from one address | 48 to 512, by memory | `limit_conn`, `gateway_conns_per_ip` |
 | Request headers | 16 KiB, 100 fields, 5 s, then 431 | fixed |
 | Idle connection of a client | 75 s | `gateway_keepalive_s` |
+| Client that does not read the answer | 10 s; 30 s if its network is lost and there is room for others | fixed |
 | Silent WebSocket | 5 minutes | fixed; send a ping |
 | Certificates and names | 64 names in a server | fixed |
 

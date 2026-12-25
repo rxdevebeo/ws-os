@@ -120,6 +120,8 @@ pub static CONN_REJECTED_SHARE: Counter = Counter::new();
 pub static GW_REQUESTS: Counter = Counter::new();
 /// Запуски процесса HTTP (`gateway::ring3`): больше одного — он падал.
 pub static GW_HTTP_STARTS: Counter = Counter::new();
+/// Процесс HTTP не брал ждущих событий и был убит.
+pub static GW_HTTP_HUNG: Counter = Counter::new();
 /// Его страницы: в `user_pages` они тоже входят.
 pub static GW_HTTP_PAGES: Counter = Counter::new();
 pub static GW_TRACE_SUPPRESSED: Counter = Counter::new();
@@ -516,12 +518,12 @@ pub static CPU_KPTI_FLUSHES: Counter = Counter::new();
 pub static GW_INSTANCE_RESTARTED: Counter = Counter::new();
 /// Из них не стали готовы за срок (`apps::restart_hung`).
 pub static GW_INSTANCE_RESTART_FAILED: Counter = Counter::new();
-/// `restart` с консоли остановлен: новый экземпляр не стал готов (В8).
-pub static RESTART_FAILED: Counter = Counter::new();
 /// Из них замена стала готова.
 pub static GW_INSTANCE_RESTART_READY: Counter = Counter::new();
 /// Из них программа за это время попала в карантин.
 pub static GW_INSTANCE_RESTART_QUARANTINED: Counter = Counter::new();
+/// `restart` с консоли остановлен: новый экземпляр не стал готов (В8).
+pub static RESTART_FAILED: Counter = Counter::new();
 /// Экземпляры с занятым циклом событий (не в `epoll_wait` дольше
 /// `LOOP_STALL_MS`, аудит F8): сейчас вне выбора и сколько раз выводились.
 pub static GW_INSTANCE_STALLED: Counter = Counter::new();
@@ -748,6 +750,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("conn_rejected_share", &CONN_REJECTED_SHARE),
     ("gw_requests", &GW_REQUESTS),
     ("gw_http_starts", &GW_HTTP_STARTS),
+    ("gw_http_hung", &GW_HTTP_HUNG),
     ("gw_http_pages", &GW_HTTP_PAGES),
     ("gw_trace_suppressed", &GW_TRACE_SUPPRESSED),
     ("gw_rejected", &GW_REJECTED),
@@ -967,11 +970,11 @@ const ALL: &[(&str, &Counter)] = &[
     ("cpu_kpti_flushes", &CPU_KPTI_FLUSHES),
     ("gw_instance_restarted", &GW_INSTANCE_RESTARTED),
     ("gw_instance_restart_failed", &GW_INSTANCE_RESTART_FAILED),
+    ("gw_instance_restart_ready", &GW_INSTANCE_RESTART_READY),
+    ("gw_instance_restart_quarantined", &GW_INSTANCE_RESTART_QUARANTINED),
     ("restart_failed", &RESTART_FAILED),
     ("gw_instance_stalled", &GW_INSTANCE_STALLED),
     ("gw_instance_stalls", &GW_INSTANCE_STALLS),
-    ("gw_instance_restart_ready", &GW_INSTANCE_RESTART_READY),
-    ("gw_instance_restart_quarantined", &GW_INSTANCE_RESTART_QUARANTINED),
     ("gw_rejected_not_ready", &GW_REJECTED_NOT_READY),
     ("loop_mid_service", &LOOP_MID_SERVICE),
     ("loop_frames", &LOOP_FRAMES),

@@ -65,6 +65,8 @@ pub struct Slot {
     /// Начало отсчёта процесса (время Unix нулевой микросекунды, мс), отданное
     /// ему последним; 0 — ещё не спрашивал.
     unix_base_ms: AtomicU64,
+    /// Сколько раз процесс забирал события.
+    asked: AtomicU32,
 }
 
 /// Процессов HTTP. `WSOS_HTTP_PROCS=N` при сборке — `N`.
@@ -84,6 +86,7 @@ static SLOTS: [Slot; PROCS] = [const {
         alive: AtomicBool::new(false),
         open: AtomicU32::new(0),
         unix_base_ms: AtomicU64::new(0),
+        asked: AtomicU32::new(0),
     }
 }; PROCS];
 
@@ -540,10 +543,15 @@ async fn watch(client: &Client, handle: SocketHandle) {
         let quiet_ms = crate::tuning::get(crate::tuning::P::EvictIdleMs);
         crate::timer::sleep_ms(quiet_ms.clamp(100, 1_000)).await;
         let now = time::uptime_us();
-        let (left, first) = tcp::with_socket(handle, |s| (s.send_queue(), s.first_unacked()));
+        let (left, first, heard) =
+            tcp::with_socket(handle, |s| (s.send_queue(), s.first_unacked(), s.last_heard()));
+        // `since` — время проверки, а сам запрос мог прийти чуть позже неё.
+        // Клиент, который не читает, отвечает на пробы окна и дальше.
+        let is_lost = heard <= (since + 2_000_000) as i64 && !super::pressure(client.port);
+        let stall_ms = if is_lost { config::SILENT_STALL_MS } else { config::SEND_STALL_MS };
         if left == 0 || first != taken {
             (taken, since) = (first, now);
-        } else if now - since > config::SEND_STALL_MS * 1000 {
+        } else if now - since > stall_ms * 1000 {
             metrics::CONN_SLOW.inc();
             return tcp::with_socket(handle, |s| s.abort());
         }
@@ -570,7 +578,22 @@ pub fn supervise() {
     }
 }
 
-/// Держит процесс места `i` запущенным: вместо упавшего — новый.
+/// Столько секунд подряд процесс не берёт ждущих событий — он завис.
+const HUNG_S: u32 = 30;
+
+/// Ждёт, пока процесс места перестанет брать события. Счёт — своими
+/// секундами, а не часами: пауза всей машины зависанием не выглядит.
+async fn hung(slot: &Slot) {
+    let (mut asked, mut still) = (slot.asked.load(Ordering::Relaxed), 0);
+    while still < HUNG_S {
+        crate::timer::sleep_ms(1_000).await;
+        let now = slot.asked.load(Ordering::Relaxed);
+        still = if now == asked && slot.has_items() { still + 1 } else { 0 };
+        asked = now;
+    }
+}
+
+/// Держит процесс места `i` запущенным: вместо упавшего или зависшего — новый.
 async fn supervise_one(i: usize) {
     let slot = &SLOTS[i];
     let mut pause_ms = 0;
@@ -588,6 +611,12 @@ async fn supervise_one(i: usize) {
                 }
                 // Порт мог открыться, пока процесс запускался.
                 crate::user::widen_http(&proc);
+                let finished = select(proc.finished(), hung(slot)).await;
+                if matches!(finished, Either::Second(())) {
+                    metrics::GW_HTTP_HUNG.inc();
+                    log!("gateway", "ERROR: HTTP process takes no events for {HUNG_S} s: killing it");
+                    proc.kill();
+                }
                 let code = proc.finished().await;
                 slot.alive.store(false, Ordering::Relaxed);
                 let moved = hand_over(i);
@@ -690,7 +719,8 @@ fn settings(slot: &Slot) -> ring3::Settings {
         tracing: tracing.into(),
         upstream_idle: config::GATEWAY_UPSTREAM_IDLE as u64,
         upstream_idle_ms: config::GATEWAY_UPSTREAM_IDLE_MS,
-        send_stall_ms: config::SEND_STALL_MS,
+        // Клиента, который на связи, но не читает, раньше отключает `watch`.
+        send_stall_ms: config::SILENT_STALL_MS,
         memory: crate::user::http_memory_mib() << 20,
         conns: conns_each() as u64,
         salt: SALT.load(Ordering::Relaxed),
@@ -947,6 +977,7 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
 /// Накопившиеся события: соединения получают дескрипторы.
 fn events(proc: &Process, buf: &mut [u8]) -> (i64, usize) {
     let slot = &SLOTS[proc.http_slot()];
+    slot.asked.fetch_add(1, Ordering::Relaxed);
     let room = buf.len() / Event::SIZE;
     let mut p = Put::new(buf);
     let mut n = 0;
