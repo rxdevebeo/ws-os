@@ -11,8 +11,8 @@
 # называет `frankenphp version`: расширение другой ветки PHP не загрузит. Файл
 # последнего выпуска авторы пересобирают: закреплять предпоследний.
 set -euo pipefail
-VERSION=1.14.1 SHA=1b381aae706f6c39c0c3f10d195c7a35a93c423e0c8890be35460789672b5c30
-PHP=8.6.0 PHP_SHA=5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087
+VERSION=1.14.2 SHA=cf4569143134a90e23a0c5603ec6d5b3971edbb818c5d3921137890bb21751d9
+PHP=8.6.1 PHP_SHA=0f10e14e6ba8727db99623ec63f71db63f7057bb64553b6da5b6332673cb95dd
 # Архив Debian при обновлении удаляет прежние версии, снимок — нет.
 # Выпуск Debian читает и tools/components.py: по нему аудит ищет уязвимости.
 DEBIAN_RELEASE=13
