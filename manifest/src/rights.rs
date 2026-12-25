@@ -170,19 +170,13 @@ fn budget_diff(name: &str, ob: crate::Budget, nb: crate::Budget, out: &mut Vec<S
         ("kernel_heap_kib", ob.kernel_heap_kib, nb.kernel_heap_kib),
         ("threads", ob.threads, nb.threads),
         ("fds", ob.fds, nb.fds),
-        ("tmp_mib", ob.tmp_mib, nb.tmp_mib),
-        ("data_mib", ob.data_mib, nb.data_mib),
-        ("data_files", ob.data_files, nb.data_files),
-        ("files_mib", ob.files_mib, nb.files_mib),
-        ("files_count", ob.files_count, nb.files_count),
-        ("db_mib", ob.db_mib, nb.db_mib),
     ] {
         if a != b {
             let sign = if b > a { '+' } else { '-' };
             out.push(format!("{sign} {what} {name}: {a} -> {b}"));
         }
     }
-    // 0 — без предела (у памяти — доля свободной): больше любого числа.
+    // 0 — без предела (у памяти и места — доля общего): больше любого числа.
     for (what, a, b) in [
         ("memory_mib", ob.memory_mib, nb.memory_mib),
         ("outbound_kib_s", ob.outbound_kib_s, nb.outbound_kib_s),
@@ -193,12 +187,20 @@ fn budget_diff(name: &str, ob: crate::Budget, nb: crate::Budget, out: &mut Vec<S
             ob.outbound_conns_min,
             nb.outbound_conns_min,
         ),
+        ("tmp_mib", ob.tmp_mib, nb.tmp_mib),
+        ("data_mib", ob.data_mib, nb.data_mib),
+        ("data_files", ob.data_files, nb.data_files),
     ] {
-        if a != b {
-            let wider = b == 0 || a != 0 && b > a;
-            let sign = if wider { '+' } else { '-' };
-            out.push(format!("{sign} {what} {name}: {} -> {}", show(a), show(b)));
-        }
+        limit_diff(what, name, a, b, out);
+    }
+}
+
+/// Предел, где 0 — «без предела».
+fn limit_diff(what: &str, name: &str, a: u32, b: u32, out: &mut Vec<String>) {
+    if a != b {
+        let wider = b == 0 || a != 0 && b > a;
+        let sign = if wider { '+' } else { '-' };
+        out.push(format!("{sign} {what} {name}: {} -> {}", show(a), show(b)));
     }
 }
 
@@ -321,7 +323,7 @@ fn unseen_job(o: &Job, n: &Job, out: &mut Vec<String>) {
     if *sql != n.sql {
         let say = |s: Option<crate::Sql>| s.map_or("off", crate::Sql::name);
         // `run` заданию с `sql` закрыт, и обратно: права ключей другие.
-        let sign = if n.sql.is_some() { "+" } else { "-" };
+        let sign = if n.sql.is_some() { "+" } else { "~" };
         out.push(format!("{sign} sql {name}: {} -> {}", say(*sql), say(n.sql)));
     }
 }
@@ -405,7 +407,7 @@ fn unseen_process(o: &Process, n: &Process, out: &mut Vec<String>) {
         secret_env: _,
         budget: _,
         code: _,
-        workdir: _,
+        workdir,
         log_files,
         log_files_mib,
         writable: _,
@@ -433,6 +435,7 @@ fn unseen_process(o: &Process, n: &Process, out: &mut Vec<String>) {
         ));
     }
     changed(&format!("after {name}"), after, &n.after, out);
+    changed(&format!("workdir {name}"), workdir, &n.workdir, out);
     changed(&format!("log_files {name}"), log_files, &n.log_files, out);
     changed(&format!("log_files_mib {name}"), log_files_mib, &n.log_files_mib, out);
 }
@@ -517,6 +520,20 @@ fn process_diff(o: &Process, n: &Process, out: &mut Vec<String>) {
         let sign = if n.db { '+' } else { '-' };
         out.push(format!("{sign} db {name}: the database store /db"));
     }
+    let (ob, nb) = (o.budget, n.budget);
+    for (had, has, what, a, b) in [
+        (o.files, n.files, "files_mib", ob.files_mib, nb.files_mib),
+        (o.files, n.files, "files_count", ob.files_count, nb.files_count),
+        (o.db, n.db, "db_mib", ob.db_mib, nb.db_mib),
+    ] {
+        match (had, has) {
+            (true, true) => limit_diff(what, name, a, b, out),
+            // Хранилища не было или не стало: 0 — его отсутствие.
+            _ if a == b => {}
+            (_, true) => out.push(format!("+ {what} {name}: 0 -> {b}")),
+            _ => out.push(format!("- {what} {name}: {a} -> 0")),
+        }
+    }
     if o.machine_stats != n.machine_stats {
         let sign = if n.machine_stats { '+' } else { '-' };
         out.push(format!(
@@ -584,6 +601,11 @@ fn program_diff(o: &Program, n: &Program, out: &mut Vec<String>) {
     for p in &n.listen {
         if !o.listen.contains(p) {
             out.push(format!("+ listen {name}: {p}"));
+        }
+    }
+    for p in &o.listen {
+        if !n.listen.contains(p) {
+            out.push(format!("- listen {name}: {p}"));
         }
     }
     if o.allow != n.allow {

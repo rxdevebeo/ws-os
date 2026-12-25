@@ -221,3 +221,56 @@ fn table_is_consistent() {
         }
     }
 }
+
+/// Что показывает сравнение выпусков (`Manifest::rights_diff`), когда ключ
+/// появился или исчез. `wsos deploy` не переспрашивает, только если все строки
+/// начинаются с `-`: ослабление защиты среди них — ошибка.
+#[test]
+fn a_weaker_release_is_not_shown_as_narrower() {
+    let mut narrower = Vec::new();
+    let mut silent = Vec::new();
+    for (section, f, _) in rows() {
+        let (mut text, line) = manifest(section, f.key, &sample(section, f.key));
+        if f.key == "acme" {
+            text = format!("volume = true\n{text}");
+        }
+        let line = line + usize::from(f.key == "acme");
+        let rest: String = text.lines().enumerate().filter(|(i, _)| i + 1 != line).map(|(_, l)| format!("{l}\n")).collect();
+        let (Ok(with), Ok(without)) = (Manifest::parse(&text), Manifest::parse(&rest)) else {
+            continue;
+        };
+        for (sign, old, new) in [('+', &without, &with), ('-', &with, &without)] {
+            let diff = old.rights_diff(new);
+            let name = format!("{sign}{section}.{}", f.key);
+            if diff.is_empty() {
+                silent.push(name);
+            } else if diff.iter().all(|l| l.starts_with('-')) {
+                narrower.push(name);
+            }
+        }
+    }
+    // Проверено по одному. Новый ключ сюда попадает, только если изменение
+    // действительно отнимает права.
+    let own = [
+        "-outbound", "+outbound_conns_to", "-secrets", "+memory_mib", "+cpu_percent", "+threads", "+fds",
+        "+kernel_heap_kib", "+outbound_kib_s", "+outbound_conns", "+outbound_conns_min", "+response_kib_s", "+tmp_mib",
+        "+data_mib", "+data_files", "-files", "+files_mib", "+files_count", "-db", "+db_mib", "-data",
+        "+data_read_only", "+code", "-writable", "+noexec", "-machine_stats",
+    ];
+    let of = |section: &str, name: &str| format!("{}{section}.{}", &name[..1], &name[1..]);
+    let mut want: Vec<String> = own.iter().flat_map(|n| [of("program", n), of("job", n)]).collect();
+    want.extend(["+seal", "-seal_keep", "-config", "-notify", "-control"].map(|n| of("program", n)));
+    want.sort();
+    narrower.sort();
+    assert_eq!(narrower, want);
+    // Значение примера — то же, что без ключа, или ключ прав не касается.
+    silent.sort();
+    silent.dedup();
+    let same = [
+        ".slaac", ".dhcp", ".access_log_mib", ".wsos", "program.instances", "program.restart", "program.replace",
+        "job.mode", "job.retries", "server.ssl_certificate", "server.index", "location.index",
+    ];
+    let mut want: Vec<String> = same.iter().flat_map(|n| [format!("+{n}"), format!("-{n}")]).collect();
+    want.sort();
+    assert_eq!(silent, want);
+}
