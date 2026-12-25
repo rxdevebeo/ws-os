@@ -223,8 +223,8 @@ Cache-Control: public, max-age=60, stale-while-revalidate=30
 - Simultaneous requests for one address wait for a single answer of the program.
 - `stale-while-revalidate` serves the old answer while one request gets the new
   one, `stale-if-error` while the program fails.
-- The size is `cache_mib`; `proxy_cache = false` turns the cache off for a server
-  or a location.
+- The size is `cache_mib`, addresses included: an answer takes at least 4 KiB
+  of it. `proxy_cache = false` turns the cache off for a server or a location.
 
 | What | Command |
 | --- | --- |

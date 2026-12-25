@@ -43,6 +43,12 @@ pub fn memory() -> usize {
     *IN_USE.get() * PAGE
 }
 
+/// Страниц под запись: ответ, адрес `key` и учёт.
+fn pages(key: &Key, head: usize, body: usize) -> Option<usize> {
+    let own = key.memory() + head.next_power_of_two();
+    Some(body.checked_add(own)?.div_ceil(PAGE))
+}
+
 /// Ответ: заголовок и тело кусками.
 pub struct Stored {
     head: Vec<u8>,
@@ -51,8 +57,7 @@ pub struct Stored {
 }
 
 impl Stored {
-    fn new(head: Vec<u8>, body: usize) -> Self {
-        let pages = (head.len() + body).div_ceil(PAGE).max(1);
+    fn new(head: Vec<u8>, body: usize, pages: usize) -> Self {
         *IN_USE.get() += pages;
         let mut pieces = Vec::new();
         let mut left = body;
@@ -129,6 +134,7 @@ impl Drop for Waiting {
 pub fn configure(s: &Settings, owners: Vec<u16>) {
     let mut cache = CACHE.get();
     if let Some(c) = cache.as_mut() {
+        c.cache.set_owners(owners.len());
         c.owners = owners;
         c.changed = true;
         return;
@@ -332,7 +338,7 @@ impl wsos_gateway::Fill for FillGuard {
         response.write_stored_traced(head, traced, &mut stored_head);
         let config = with(|c| (c.cache.config(), Vec::new()))?;
         let body = usize::try_from(n).ok()?;
-        let pages = body.checked_add(stored_head.len())?.div_ceil(PAGE);
+        let pages = pages(&self.key, stored_head.len(), body)?;
         if pages > config.max_object_frames {
             self.pass();
             return None;
@@ -346,7 +352,7 @@ impl wsos_gateway::Fill for FillGuard {
             return None;
         }
         Some(Capture {
-            stored: Stored::new(stored_head, body),
+            stored: Stored::new(stored_head, body, pages),
             piece: 0,
             left: body,
             fresh,

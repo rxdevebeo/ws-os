@@ -579,6 +579,25 @@ fn neighbours_keep_their_share() {
     }
 }
 
+/// Подмена выпуска меняет число программ, а с ним и долю каждой.
+#[test]
+fn shares_follow_the_number_of_owners() {
+    let mut c = shared_cache(16, 1);
+    assert_eq!(c.share(), 16);
+    c.set_owners(4);
+    assert_eq!(c.share(), 4);
+    c.set_owners(0);
+    assert_eq!(c.share(), 16);
+}
+
+/// Память записи не меньше её адреса: длинные адреса не бесплатны.
+#[test]
+fn an_address_counts_in_the_budget() {
+    let long = key(&format!("/{}", "x".repeat(9000)));
+    assert!(long.memory() > 9000 && long.memory() < 20_000, "{}", long.memory());
+    assert!(key("/").memory() < 1024);
+}
+
 #[test]
 fn vary_accept_encoding() {
     use wsos_respcache::directives::{accepted, understood};

@@ -115,11 +115,22 @@ impl Key {
         self.hash
     }
 
+    /// Байт памяти, которые запись занимает кроме самого ответа: адрес и учёт.
+    /// Адрес выбирает клиент, до размера заголовка запроса: без него в
+    /// бюджете короткие ответы по длинным адресам занимали бы память сверх
+    /// `cache_mib`. Куча отдаёт блоки степени двойки.
+    pub fn memory(&self) -> usize {
+        self.bytes.len().next_power_of_two() + ENTRY
+    }
+
     /// Цель запроса (путь).
     pub fn path(&self) -> &[u8] {
         &self.bytes[self.path..]
     }
 }
+
+/// Место записи в таблицах кэша, с запасом на рост `slots` вдвое.
+const ENTRY: usize = 2 * size_of::<Entry<usize>>() + 64;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
@@ -332,6 +343,11 @@ impl<V: Clone> Cache<V> {
 
     fn used_by(&self, owner: u16) -> usize {
         self.owned(owner).1
+    }
+
+    /// Бюджет делят `owners` программ: подмена выпуска меняет их число.
+    pub fn set_owners(&mut self, owners: usize) {
+        self.cfg.owners = owners.max(1);
     }
 
     /// Доля бюджета, которую чужие записи у программы не отнимают.

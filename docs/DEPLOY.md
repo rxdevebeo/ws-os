@@ -100,12 +100,12 @@ a compatible migration.
 - The snapshot lives until the release is confirmed and covers only `/data`, not
   `/db`, `/files` or a database on another machine. There use only compatible
   migrations, and make a backup first.
+- If the migration only reads, the snapshot is dropped at once: a rollback returns
+  only the code. Any write, rename or connection keeps it.
 - `data_format = 2` at the top of the manifest forbids releases with a lower number
   on data that the old code cannot read.
 
 ## Keys of releases
-- If the migration only reads, the snapshot is dropped at once: a rollback returns
-  only the code. Any write, rename or connection keeps it.
 
 | Key | File in the image | For |
 | --- | --- | --- |
