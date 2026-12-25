@@ -87,6 +87,47 @@ jobs:
           - area: trial
             scenarios: swap-errors,ssh-port
             bun: true
+          - area: swap
+            scenarios: swap
+            bun: true
+          - area: update
+            scenarios: update,slots
+            bun: true
+          - area: stop
+            scenarios: stop,readiness
+            bun: true
+          # Целость данных: сбой питания посреди записи, SQLite, снимки тома.
+          - area: power
+            scenarios: power,volume-names
+          - area: snapshots
+            scenarios: volume-snap
+            bun: true
+          - area: db
+            scenarios: db-rules,db-power
+          - area: db-load
+            scenarios: db-load
+          # Журнал, ключи и правила сети.
+          - area: vault
+            scenarios: vault,keys
+            bun: true
+          - area: rules
+            scenarios: rules,filter
+            bun: true
+          # Стенд сети: чужие адреса, потоп SYN, медленные клиенты, DHCP, IPv6.
+          - area: lab
+            scenarios: dhcp,synflood,slowloris
+          - area: ipv6
+            scenarios: ipv6
+            bun: true
+          - area: gateway
+            scenarios: gateway
+            bun: true
+          - area: acme
+            scenarios: acme
+            bun: true
+            tls: true
+          - area: races
+            scenarios: races,user-kpti
     env:
       TLS_RS_ONLINE: ${{ matrix.tls && '1' || '0' }}
     steps:

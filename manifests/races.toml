@@ -1,0 +1,10 @@
+# Гонки системных вызовов (tools/test-races.sh): программа сталкивает вызовы
+# нескольких потоков и сверяет итог с правилами Linux.
+
+[program.races]
+command = ["/bin/races", "4"]
+profile = "unrestricted"
+file_locks = true
+threads = 32
+memory_mib = 128
+restart = false

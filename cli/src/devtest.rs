@@ -965,6 +965,24 @@ mod tests {
         }
     }
 
+    /// `--only` молча пропускает неизвестное имя, если рядом есть верное:
+    /// опечатка в ночном наборе убрала бы сценарий незаметно.
+    #[test]
+    fn nightly_scenarios_are_in_the_catalog() {
+        let c = parse_catalog(include_str!("../../tools/scenarios.txt")).unwrap();
+        let workflow = include_str!("../../.github/workflows/regressions.yml");
+        let names: Vec<_> = workflow
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("scenarios: "))
+            .flat_map(|l| l.split(',').map(str::trim))
+            .collect();
+        assert!(names.len() > 40, "{names:?}");
+        for (i, n) in names.iter().enumerate() {
+            assert!(c.iter().any(|e| e.name == *n), "{n} is not in tools/scenarios.txt");
+            assert!(!names[..i].contains(n), "{n} runs twice a night");
+        }
+    }
+
     #[test]
     fn stamp_has_date_shape() {
         let s = stamp();

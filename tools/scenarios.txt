@@ -24,6 +24,9 @@ volume-grow   full   data     -          tools/test-volume-grow.sh
 volume-trim   full   data     -          tools/test-volume-trim.sh
 volume-snap   full   data     -          tools/test-volume-snapshot.sh
 volume-names  full   data     -          tools/test-volume-names.sh
+db-rules      full   data     -          tools/test-db.sh rules sqlite
+db-load       full   data     -          tools/test-db.sh big cache copy
+db-power      full   data     -          tools/test-db.sh cut power
 volume-full   full   data     -          tools/test-volume-full.sh
 volume-damaged full  data     -          tools/test-volume-damaged.sh
 migrate       full   data     O9         tools/test-migrate.sh
@@ -65,6 +68,9 @@ services      quick  partial  P10        tools/test-services.sh
 readiness     full   partial  P5         tools/test-readiness.sh
 manifest-live full   partial  -          tools/test-manifest-live.sh
 swap-errors   full   partial  -          tools/test-swap-errors.sh
+swap          full   partial  -          tools/test-swap.sh
+update        full   partial  -          tools/test-update.sh
+slots         full   data     -          tools/test-slots.sh
 swap-memory   full   partial  -          tools/test-swap-memory.sh
 swap-leaks    full   partial  -          tools/test-swap-leaks.sh
 schedule      full   partial  -          tools/test-schedule.sh
@@ -76,6 +82,10 @@ isolation     quick  -        -          tools/test-isolation.sh
 hostile       full   -        -          tools/test-hostile.sh
 tsc-jump      full   -        -          tools/test-tsc-jump.sh
 ssh-hostile   full   -        -          tools/test-ssh-hostile.sh
+races         full   -        -          tools/test-races.sh
+vault         full   -        -          tools/test-vault.sh
+keys          full   -        -          tools/test-keys.sh
+rules         full   -        -          tools/test-rules.sh
 proxy-forge   full   -        -          tools/test-proxy-forge.sh
 resources     full   -        -          tools/test-release.sh
 quota         full   -        -          tools/test-quota.sh
@@ -123,6 +133,9 @@ npm           full   -        -          tools/test-npm.sh
 
 # Network (tools/netlab.py lab)
 net           full   -        -          tools/test-net.sh
+gateway       full   -        -          tools/test-gateway.sh
+filter        full   -        -          tools/test-filter.sh
+ipv6          full   -        -          tools/test-ipv6.sh
 user          full   -        -          tools/test-user.sh
 user-kpti     full   -        -          tools/test-user.sh --kpti
 tripwire      full   cause    -          tools/test-tripwire.sh
@@ -131,6 +144,7 @@ abi           full   -        -          tools/test-abi.sh
 abi-diff      full   -        -          tools/test-abi-diff.sh
 smp           full   -        -          tools/test-smp.sh
 tls           full   -        -          tools/test-tls.sh
+acme          full   -        -          tools/test-acme.sh
 h2            full   -        -          tools/test-h2.sh
 ssh           full   -        N1         tools/test-ssh.sh
 console       full   -        -          tools/test-console.sh
