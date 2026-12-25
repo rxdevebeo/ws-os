@@ -496,7 +496,11 @@ impl GveCard {
             let tag = job.tag;
             if !job.missed && self.rng.below(16) == 0 {
                 job.missed = true;
-                self.complete_tx(queue, 1, tag);
+                // Пропуск бывает и вторым видом: 2 со старшим битом тега.
+                match self.rng.below(2) {
+                    0 => self.complete_tx(queue, 1, tag),
+                    _ => self.complete_tx(queue, 2, tag | 1 << 15),
+                }
                 continue;
             }
             let kind = if job.missed { 3 } else { 2 };

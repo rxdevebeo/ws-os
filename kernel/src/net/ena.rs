@@ -732,9 +732,15 @@ impl BringUp {
                 .and_then(|c| c.choose().map(|ch| (c, ch)))
             {
                 Some((c, choice)) if c.max_depth >= u32::from(IO_DEPTH) => {
-                    adm.require(AdminCommand::set_llq(&choice), "ENA rejected LLQ config")
-                        .await?;
-                    llq = Some((choice, bar_virt, bar_size));
+                    match adm
+                        .require(AdminCommand::set_llq(&choice), "ENA rejected LLQ config")
+                        .await
+                    {
+                        Ok(_) => llq = Some((choice, bar_virt, bar_size)),
+                        // Без LLQ карта работает с очередью в памяти машины.
+                        Err(e) if first => log!("net", "ena: {e}, TX queue in host memory"),
+                        Err(_) => {}
+                    }
                 }
                 _ if first => log!(
                     "net",

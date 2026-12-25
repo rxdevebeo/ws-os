@@ -158,9 +158,9 @@ fn a_command_that_fails_fails_the_open_or_is_not_needed() {
                     }
                 }
             }
-            // Возможности событий, MTU, возможности LLQ. Чужой номер ответа на
-            // них драйвер считает отказом, сброса не делает.
-            let optional: &[usize] = &[2, 5, 6];
+            // Возможности событий, MTU, возможности и включение LLQ. Чужой номер
+            // ответа на них драйвер считает отказом, сброса не делает.
+            let optional: &[usize] = if llq { &[2, 5, 6, 7] } else { &[2, 5, 6] };
             let refusal = matches!(answer, Answer::Status(_) | Answer::WrongId);
             println!("LLQ {llq}, {answer:?}: opened after {opened:?}");
             assert_eq!(opened, if refusal { optional } else { &[] });

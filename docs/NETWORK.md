@@ -111,7 +111,8 @@ outbound = ["10.0.0.5:5432@private"]
 - Rules name the network after `@`. Without it a rule works only in the main
   network, and `"*:443"` does not lead into the private one.
 - If the card has no link, connections fail at once and never go out through the
-  public network.
+  public network. Open connections are closed after 5 seconds without a link. A link
+  that comes back for less than 2 seconds does not restart this count.
 - To close the console from the internet: `ssh_allow = ["10.0.0.0/16"]`.
 
 ## An external database

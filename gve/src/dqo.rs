@@ -185,13 +185,16 @@ pub fn rx(address: u64, id: u16) -> [u8; RX] {
     bytes
 }
 
+/// Queue, kind and tag. A packet completion (2) with the top bit of the tag set is another form
+/// of a miss (1), as in the Linux driver (`GVE_ALT_MISS_COMPL_BIT`).
 pub fn tx_completion(bytes: [u8; TX_COMPLETION]) -> (u16, u8, u16) {
+    const ALT_MISS: u16 = 1 << 15;
     let flags = u16::from_le_bytes([bytes[0], bytes[1]]);
-    (
-        flags & 0x7ff,
-        ((flags >> 11) & 7) as u8,
-        u16::from_le_bytes([bytes[2], bytes[3]]),
-    )
+    let (queue, kind) = (flags & 0x7ff, ((flags >> 11) & 7) as u8);
+    match u16::from_le_bytes([bytes[2], bytes[3]]) {
+        tag if kind == 2 && tag & ALT_MISS != 0 => (queue, 1, tag & !ALT_MISS),
+        tag => (queue, kind, tag),
+    }
 }
 
 pub struct Received {

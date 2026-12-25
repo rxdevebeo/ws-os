@@ -44,8 +44,11 @@ pub struct Attached {
     pub device: super::device::NetDevice,
     mac: [u8; 6],
     pub up: bool,
-    /// Когда пропал линк; `None` — есть или соединения уже сброшены.
+    /// Когда пропал линк; `None` — он есть дольше [`STEADY_US`] или
+    /// соединения уже сброшены.
     down_us: Option<u64>,
+    /// Когда линк появился.
+    up_us: u64,
 }
 
 /// Как часто спрашивать адаптер о линке, мкс: у virtio это выход в гипервизор.
@@ -53,6 +56,9 @@ const CHECK_US: u64 = 500_000;
 /// Через сколько без линка сбрасываются соединения частной сети, мкс:
 /// короткий обрыв (переключение на стороне провайдера) они переживают.
 const CUT_US: u64 = 5_000_000;
+/// Линк, который появился на меньшее время, обрыва не кончает, мкс: иначе
+/// мигающий адаптер держал бы соединения без связи без конца.
+const STEADY_US: u64 = 2_000_000;
 /// Строка об отказе соединения — не чаще, мкс.
 const LOG_US: u64 = 10_000_000;
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
@@ -236,6 +242,7 @@ pub(super) fn attach(
         mac,
         up,
         down_us: (!up).then(time::uptime_us),
+        up_us: 0,
     }
 }
 
@@ -254,7 +261,10 @@ pub(super) fn follow(net: &mut Net) {
         let up = l.device.link_up();
         if up != l.up {
             l.up = up;
-            l.down_us = (!up).then_some(now);
+            match up {
+                true => l.up_us = now,
+                false => l.down_us = l.down_us.or(Some(now)),
+            }
             log!(
                 "net",
                 "{}network {name}: link {}",
@@ -263,6 +273,12 @@ pub(super) fn follow(net: &mut Net) {
             );
         }
         down += u64::from(!up);
+        if up {
+            if now - l.up_us >= STEADY_US {
+                l.down_us = None;
+            }
+            continue;
+        }
         if l.down_us.is_none_or(|t| now - t < CUT_US) {
             continue;
         }
@@ -282,7 +298,7 @@ pub(super) fn follow(net: &mut Net) {
         if cut > 0 {
             log!(
                 "net",
-                "network {name}: no link for {} s, {cut} connections closed",
+                "network {name}: no steady link for {} s, {cut} connections closed",
                 CUT_US / 1_000_000
             );
         }
