@@ -152,6 +152,10 @@ commands, refusals, restarts and decisions. Every record is signed together with
 previous one, and the key moves forward and is erased, so records that left the
 machine cannot be rewritten later, even by someone who controls it.
 
+Commands that change something are always recorded. Commands that only read are
+recorded up to 60 a minute and refused ones up to 20; the rest are counted in one record,
+so nobody can push other records out of the journal with them.
+
 The records are lines of the log. Who ran which command in a week:
 
 ```bash

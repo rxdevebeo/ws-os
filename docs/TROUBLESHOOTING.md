@@ -72,6 +72,7 @@ here.
 | Rights grow, `--same-rights` | A person looks at `wsos rights HOST --manifest wsos.toml` and deploys |
 | The release was cancelled | The reason is in `wsos doctor HOST` and `ssh HOST release` |
 | A signature is not accepted | Another key than in the image: `ssh HOST release key` |
+| `the kernel of the release is a test build` | Build it with `PROFILE=release tools/build.sh` |
 | No slots for releases | No empty disk for them: see [Disks](INSTALL.md#disks) |
 | The release is for another server | [`release_target`](DEPLOY.md#a-release-for-named-servers-only) |
 | A config file was edited on the server | `--config release` or `--config keep` |
@@ -106,6 +107,7 @@ ssh HOST budgets
 | --- | --- |
 | Recovery mode | `ssh HOST boot` names the reason. After fixing: `ssh HOST boot clear` |
 | No data volume | The disk is not attached, or is not empty and not of WS-OS. `ssh HOST boot clear --no-volume` starts without data |
+| `system files of the volume are lost` | The server has a TPM, and files with revoked keys, quarantine or login keys were damaged or changed past the kernel. Programs, or SSH, do not start. Restore the volume from a copy. If you accept the loss: `ssh HOST boot clear --lost` with a key of `role=admin`, then revoke the keys and set the quarantine again. If SSH is off, boot an image with your login keys and a new `rules_reset` |
 | It rebooted by itself | `ssh HOST boot crash` |
 | `not-saved` in `status` | The volume did not take a change: repeat the command when the disk works |
 | `vault-locked` | `ssh HOST vault recover < spare.txt` |

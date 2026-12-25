@@ -126,7 +126,7 @@ A certificate set by hand wins over ACME until `ssh HOST tls reset shop`.
 
 ### Redirects and headers
 
-- `ssl_redirect = true` sends http to https.
+- `ssl_redirect = true` sends http to https with code 308: a POST stays a POST.
 - `security_headers = true` adds HSTS, `X-Content-Type-Options: nosniff` and
   `Referrer-Policy` if the program did not set them.
 - `add_header = ["X-Frame-Options: DENY"]` adds your own.

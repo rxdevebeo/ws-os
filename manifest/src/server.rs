@@ -7,7 +7,7 @@
 //! [server.shop]
 //! server_name = ["example.com", "www.example.com"]
 //! ssl_certificate = "acme"          # "file" (секреты, tls set), "off"
-//! ssl_redirect = true               # http → 301 https://$host$request_uri
+//! ssl_redirect = true               # http → 308 https://$host$request_uri
 //! add_header = ["X-Frame-Options: DENY"]
 //! security_headers = true           # HSTS (по HTTPS), nosniff, Referrer-Policy:
 //!                                   # если программа не поставила своих

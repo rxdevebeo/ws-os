@@ -16,14 +16,16 @@ fails, the previous version stays.
 - The code must have run in `wsos dev` or `wsos dev test` without a refused system
   call, because on the server it would be killed. `--untested` skips this check.
 - Everything in `--app` becomes `/app`. Keep secrets, tests and `node_modules` for
-  other systems out of that directory.
+  other systems out of that directory. Files such as `.env`, `.npmrc`, `.netrc`,
+  `.ssh`, `.aws`, `id_ed25519` and `master.key` are left out, and `wsos` says so. It
+  warns when another file holds a private key.
 - The base with runtimes is uploaded only when it changed; usually a deployment is
   as small as your code.
 
 | Option | Meaning |
 | --- | --- |
 | `--live` | Without a reboot. Without this option through a reboot |
-| `--check URL` | Confirm after a 2xx, cancel without it. Without `--check` the release confirms itself after 5 minutes without a fault |
+| `--check URL` | Confirm after a 2xx, cancel without it. Redirects are followed. Without `--check` the release confirms itself after 5 minutes without a fault |
 | `--exclusive` | With `--live`: stop the old version during the [migration](#migrations) |
 | `--same-rights` | Refuse if rights change; for CI and AI agents |
 | `--no-reboot` | Only store. Apply later with `ssh HOST release live` or `ssh HOST reboot`; after 6 hours it is cancelled |
@@ -114,7 +116,10 @@ starts. After a failure code and data return together.
   leaked key can never be used again on this server.
 
 A code-only key is not a review of the code: bad code gets all the rights that the
-program already has.
+program already has. Every file of the release except the manifest and the kernel is
+code: also a script of a `before` job and `out.toml` with the rules of the outbound
+gateway. If the data disk cannot be read at boot, a release signed by this key does not
+start.
 
 ## From CI
 
@@ -187,6 +192,9 @@ PROFILE=release tools/build.sh
 ```bash
 wsos deploy HOST --manifest wsos.toml --app . --kernel out/wsos-uefi.kernel --check https://example.com/
 ```
+
+`PROFILE=release` matters: without it the build is for tests, and a server with a
+release build does not store such a kernel.
 
 The image must allow it (secret `release/kernel`). A kernel that does not reach
 confirmation twice is replaced by the previous one. Details:
