@@ -904,6 +904,17 @@ static FRAMES: IrqMutex<Frames> = IrqMutex::new(
     },
 );
 
+/// Сброс TLB здесь; остальные ядра сбросят своё на ближайшем переходе.
+fn flush_all() {
+    crate::user::speculation::tables_changed();
+    x86_64::instructions::tlb::flush_all();
+}
+
+fn flush(at: VirtAddr) {
+    crate::user::speculation::tables_changed();
+    x86_64::instructions::tlb::flush(at);
+}
+
 /// Изменения таблиц страниц ядра (отображение MMIO) идут по одному.
 static PAGING: IrqMutex<()> = IrqMutex::new("paging", ());
 
@@ -932,7 +943,7 @@ pub fn prefill_kernel_half() {
             created += 1;
         }
     }
-    x86_64::instructions::tlb::flush_all();
+    flush_all();
     log!(
         "mem",
         "kernel half: {created} level 3 tables created for sharing with processes"
@@ -1008,7 +1019,7 @@ pub fn protect_kernel_image(boot_info: &BootInfo) -> Result<Protected, &'static 
     for &phys in &frames {
         protect_alias(&mut table, phys, &mut done)?;
     }
-    x86_64::instructions::tlb::flush_all();
+    flush_all();
     Ok(done)
 }
 
@@ -1050,14 +1061,14 @@ fn protect_alias(table: &mut OffsetPageTable<'static>, phys: u64, done: &mut Pro
             PhysAddr::new(new),
             PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
         );
-        x86_64::instructions::tlb::flush(VirtAddr::new(virt.as_u64() & !((1 << 21) - 1)));
+        flush(VirtAddr::new(virt.as_u64() & !((1 << 21) - 1)));
         done.split += 1;
     }
     // SAFETY: как выше; e2 — теперь таблица 1-го уровня.
     let l1 = unsafe { &mut *(phys_to_virt(e2.addr().as_u64()) as *mut PageTable) };
     let e1 = &mut l1[virt.p1_index()];
     e1.set_flags(e1.flags() - PageTableFlags::WRITABLE);
-    x86_64::instructions::tlb::flush(virt);
+    flush(virt);
     done.pages += 1;
     Ok(())
 }
@@ -1078,7 +1089,7 @@ pub fn seal(at: u64, size: u64) -> Result<(), &'static str> {
         };
         protect_alias(&mut table, phys, &mut done)?;
     }
-    x86_64::instructions::tlb::flush_all();
+    flush_all();
     Ok(())
 }
 
@@ -1088,7 +1099,7 @@ pub fn set_writable_for_test(at: u64, on: bool) {
         let bit = PageTableFlags::WRITABLE.bits();
         // SAFETY: намеренная порча в сборке проверки.
         unsafe { *entry = *entry & !bit | if on { bit } else { 0 } };
-        x86_64::instructions::tlb::flush(VirtAddr::new(at));
+        flush(VirtAddr::new(at));
     }
 }
 
@@ -2271,7 +2282,7 @@ fn unmap_locked(table: &mut OffsetPageTable<'static>, virt: u64, pages: u64) {
             e2.set_unused();
         }
     }
-    x86_64::instructions::tlb::flush_all();
+    flush_all();
     drop(batch);
 }
 
@@ -2295,7 +2306,7 @@ fn init_pat() {
     if new != old {
         // SAFETY: как выше; TLB сбрасывается — старые записи типа не держат.
         unsafe { msr.write(new) };
-        x86_64::instructions::tlb::flush_all();
+        flush_all();
     }
     log!(
         "mem",

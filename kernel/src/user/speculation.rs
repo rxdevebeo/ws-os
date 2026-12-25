@@ -22,14 +22,24 @@
 //! верхняя — общая: страницы кода входа (раздел `wsos_entry`), IDT, GDT, TSS,
 //! [`PerCpu`] и стеки прерываний. Таблица одна на ядро, а не на процесс:
 //! таблицы процесса меняются как раньше, ничего держать в согласии не нужно.
-//! Цена — запись CR3 (полный сброс TLB: PCID не используется) на каждом
-//! переходе, поэтому на остальных процессорах KPTI выключен.
+//! Цена — запись CR3 на каждом переходе, поэтому на остальных процессорах KPTI
+//! выключен.
+//!
+//! PCID. Записи TLB помечены номером: 0 — таблицы ядра и процессов, 1 —
+//! теневая ([`SHADOW_PCID`]). Записи ядра программе с номером 1 не достаются,
+//! и переход TLB не сбрасывает (бит [`KEEP`]). Сброс на каждом переходе был и
+//! правилом для других ядер: таблицы меняет CPU 0, а они избавлялись от
+//! устаревших записей загрузкой CR3. Теперь об изменениях говорит счётчик
+//! [`EDITS`]: его увеличивает всё, что меняет или освобождает таблицы
+//! ([`tables_changed`]), а ядро на входе и на выходе сверяет его со своим и при
+//! расхождении сбрасывает TLB, как без PCID.
 //!
 //! `WSOS_SPECULATION` при сборке меняет решение: `off` — без мер (замеры),
 //! `kpti`, `verw` через запятую — включить и там, где процессор не просит
 //! (тесты: эмулятор изображает неуязвимый процессор); `ibrs` — писать IBRS на
 //! входе, `ibrs-keep` — и не снимать на выходе, `no-ibrs` — не писать,
-//! `no-stibp`, `no-ibpb` — без этой меры (замеры), `retpoline` — заглушки на
+//! `no-stibp`, `no-ibpb` — без этой меры (замеры), `no-pcid` — KPTI со сбросом
+//! TLB на каждом переходе, `retpoline` — заглушки на
 //! любом процессоре.
 
 use super::trap::PerCpu;
@@ -53,6 +63,13 @@ static IBPB: AtomicBool = AtomicBool::new(false);
 static IBRS_ENTRY: AtomicBool = AtomicBool::new(false);
 static VERW: AtomicBool = AtomicBool::new(false);
 static KPTI: AtomicBool = AtomicBool::new(false);
+static PCID: AtomicBool = AtomicBool::new(false);
+/// Сколько раз менялись таблицы страниц — любые ([`tables_changed`]).
+static EDITS: AtomicU64 = AtomicU64::new(0);
+/// Номер записей TLB теневой таблицы. У всех остальных — 0.
+const SHADOW_PCID: u64 = 1;
+/// Бит 63 значения для CR3: записи TLB этого номера остаются.
+const KEEP: u64 = 1 << 63;
 /// Общая верхняя половина теневых таблиц.
 static UPPER: AtomicU64 = AtomicU64::new(0);
 
@@ -221,6 +238,7 @@ pub fn init() {
         match upper_half() {
             Some(upper) => {
                 UPPER.store(upper, Ordering::Relaxed);
+                PCID.store(!option("no-pcid") && enable_pcid(), Ordering::Relaxed);
                 KPTI.store(true, Ordering::Release);
             }
             None => {
@@ -265,7 +283,7 @@ fn describe(p: &Plan) -> alloc::string::String {
         p.bhi.then_some("BHI_DIS_S"),
         p.ibpb.then_some("IBPB between programs"),
         p.verw.then_some("VERW on return to programs"),
-        p.kpti.then_some("separate page tables"),
+        p.kpti.then_some(if PCID.load(Ordering::Relaxed) { "separate page tables (PCID)" } else { "separate page tables" }),
     ];
     let on: alloc::vec::Vec<&str> = on.into_iter().flatten().collect();
     if on.is_empty() {
@@ -332,6 +350,47 @@ pub fn run(program: u64) {
 }
 
 // --- KPTI ----------------------------------------------------------------------
+
+/// Включает номера записей TLB; остальные ядра копируют CR4 при старте.
+fn enable_pcid() -> bool {
+    use x86_64::registers::control::{Cr3, Cr4, Cr4Flags};
+    let known = core::arch::x86_64::__cpuid(1).ecx & 1 << 17 != 0;
+    // Бит включается, только пока номер в CR3 — 0.
+    if !known || Cr3::read_raw().1 != 0 {
+        return false;
+    }
+    // SAFETY: бит объявлен в CPUID, номер текущей таблицы — 0.
+    unsafe { Cr4::update(|f| f.insert(Cr4Flags::PCID)) };
+    true
+}
+
+/// Таблицы страниц изменились или освобождены: каждое ядро процессора сбросит
+/// TLB на ближайшем переходе. Вызывать до того, как программа снова пойдёт, а
+/// освобождённые кадры достанутся другим.
+#[inline]
+pub fn tables_changed() {
+    EDITS.fetch_add(1, Ordering::Release);
+}
+
+/// После возврата из программы: вход в ядро записи TLB не сбросил, и если
+/// таблицы менялись, сбросить их нужно до обращения к памяти программы.
+/// Прерывания выключены.
+#[inline]
+pub fn left() {
+    if !PCID.load(Ordering::Relaxed) {
+        return;
+    }
+    let edits = EDITS.load(Ordering::Acquire);
+    let percpu = super::trap::percpu();
+    // SAFETY: поля — только этого ядра; таблица та же, что загружена.
+    unsafe {
+        if (*percpu).kernel_edits != edits {
+            (*percpu).kernel_edits = edits;
+            x86_64::instructions::tlb::flush_all();
+            metrics::CPU_KPTI_FLUSHES.inc();
+        }
+    }
+}
 
 unsafe extern "C" {
     #[link_name = "__start_wsos_entry"]
@@ -426,13 +485,15 @@ pub unsafe fn attach(percpu: *mut PerCpu, tables: *const CpuTables, stacks: &[(u
     let Some(shadow) = shadow else {
         panic!("no memory for the page tables of a CPU");
     };
+    let marked = if PCID.load(Ordering::Relaxed) { shadow | SHADOW_PCID } else { shadow };
     // SAFETY: таблицы — свои, `percpu` и стеки — по контракту. Верхняя
     // половина копируется последней: `share` мог добавить в неё области.
     unsafe {
         (*percpu).trap_top = stacks[0].0;
-        (*percpu).shadow = shadow;
+        (*percpu).shadow = marked;
+        (*percpu).shadow_root = shadow;
         for (top, _) in &stacks[1..] {
-            gdt::set_ist_note(*top, shadow, memory::kernel_pml4().start_address().as_u64());
+            gdt::set_ist_note(*top, marked, memory::kernel_pml4().start_address().as_u64());
         }
     }
     // SAFETY: обе таблицы — по 512 записей, создаются здесь.
@@ -451,8 +512,20 @@ pub fn enter() {
     // SAFETY: таблица процесса загружена и жива; теневая — только этого ядра,
     // и она сейчас не загружена.
     unsafe {
-        (*percpu).space = space;
-        core::ptr::copy_nonoverlapping(table(space), table((*percpu).shadow), 256);
+        let root = (*percpu).shadow_root;
+        if PCID.load(Ordering::Relaxed) {
+            let edits = EDITS.load(Ordering::Acquire);
+            let same = (*percpu).space == space | KEEP && (*percpu).shadow_edits == edits;
+            (*percpu).shadow_edits = edits;
+            (*percpu).space = space | KEEP;
+            (*percpu).shadow = root | SHADOW_PCID | if same { KEEP } else { 0 };
+            if !same {
+                metrics::CPU_KPTI_FLUSHES.inc();
+            }
+        } else {
+            (*percpu).space = space;
+        }
+        core::ptr::copy_nonoverlapping(table(space), table(root), 256);
     }
 }
 
@@ -463,7 +536,7 @@ pub fn self_test() {
         return;
     }
     // SAFETY: поле своего ядра.
-    let shadow = unsafe { (*super::trap::percpu()).shadow };
+    let shadow = unsafe { (*super::trap::percpu()).shadow_root };
     let mapped = |at: u64| {
         let mut t = shadow;
         for shift in [39, 30, 21, 12] {

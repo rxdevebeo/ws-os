@@ -497,6 +497,7 @@ fn frame_of(entry: u64) -> u64 {
 }
 
 fn flush(va: u64) {
+    super::speculation::tables_changed();
     x86_64::instructions::tlb::flush(VirtAddr::new(va));
 }
 
@@ -1078,6 +1079,7 @@ impl AddressSpace {
         let mut freed = memory::FrameBatch::new();
         let count = self.tables().prune(&mut Physical, p, |frame| freed.free(frame));
         if count > 0 {
+            super::speculation::tables_changed();
             let (current, flags) = Cr3::read();
             if current == self.pml4 {
                 // SAFETY: та же таблица; запись сбрасывает TLB и кеш таблиц.
@@ -1581,6 +1583,7 @@ impl AddressSpace {
                 freed.free(frame_of(entry));
             });
         if done {
+            super::speculation::tables_changed();
             let (current, flags) = Cr3::read();
             if current == self.pml4 {
                 // SAFETY: та же таблица; запись сбрасывает TLB и кеш таблиц.
@@ -1683,6 +1686,8 @@ impl Drop for AddressSpace {
             // SAFETY: таблица ядра действительна всегда.
             unsafe { Cr3::write(crate::memory::kernel_pml4(), Cr3Flags::empty()) };
         }
+        // Кадр таблицы может достаться новому процессу с тем же адресом.
+        super::speculation::tables_changed();
         let freed = core::cell::RefCell::new(memory::FrameBatch::new());
         let mut pages = 0;
         self.tables().dismantle(

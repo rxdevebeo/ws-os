@@ -14,6 +14,10 @@
 #   - SMP=4: куча (brk) сжимается, пока другие потоки пишут в stdout
 #     (userland/src/bin/heap.rs); порядок замков, вместе с ожиданием чужого
 #     ядра, нигде не обратный;
+#   - SMP=4 с PCID и раздельными таблицами: переход в ядро и обратно TLB не
+#     сбрасывает, и устаревшие записи снимает счётчик изменений таблиц
+#     (`speculation::tables_changed`). Только на KVM: эмулятор сбрасывает TLB при
+#     каждой записи CR3 и такой ошибки не покажет;
 #   - SMP=34: ядро берёт 32 и предупреждает о лишних.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -61,6 +65,15 @@ echo "ok   smp 4: $(grep -a -o 'smp: [0-9]* CPUs.*' "$log" | head -1); TLB: 300 
 run 1
 ((ap_runs == 0)) || fail "ap_runs=$ap_runs на одном ядре"
 echo "ok   smp 1: те же проверки на одном ядре (один $((one / 1000)) мс, два $((two / 1000)) мс, параллельность $((par / 100)).$((par % 100 / 10)))"
+
+if [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] && grep -qw pcid /proc/cpuinfo; then
+    CPU=host WSOS_SPECULATION=kpti run 4
+    log_has "separate page tables (PCID)" || fail "PCID не включён: $(grep -a 'speculation:' "$log" | head -1)"
+    ((evictions > 0)) || fail "PCID: ap_evictions=0"
+    echo "ok   smp 4 с PCID: 300 подмен без устаревших записей (выводов из программы $evictions)"
+else
+    echo "пропуск: PCID проверяется только на KVM с процессором, где он есть"
+fi
 
 WSOS_USER_INIT=$bin/heap WSOS_USER_INIT_NAME=heap SMP=4 start_server smp-heap
 for ((i = 0; i < 120; i++)); do

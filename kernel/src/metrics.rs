@@ -509,6 +509,8 @@ pub static USER_LOG_SUPPRESSED: Counter = Counter::new();
 pub static CPU_PROGRAM_SWITCHES: Counter = Counter::new();
 /// Из них со сбросом предсказателя переходов.
 pub static CPU_IBPB: Counter = Counter::new();
+/// Сбросы TLB при переходах с KPTI и PCID: сменилась программа или таблицы.
+pub static CPU_KPTI_FLUSHES: Counter = Counter::new();
 /// Экземпляры, перезапущенные как зависшие (снова 502–504 после карантина, П5).
 pub static GW_INSTANCE_RESTARTED: Counter = Counter::new();
 /// Из них не стали готовы за срок (`apps::restart_hung`).
@@ -957,6 +959,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("user_log_suppressed", &USER_LOG_SUPPRESSED),
     ("cpu_program_switches", &CPU_PROGRAM_SWITCHES),
     ("cpu_ibpb", &CPU_IBPB),
+    ("cpu_kpti_flushes", &CPU_KPTI_FLUSHES),
     ("gw_instance_restarted", &GW_INSTANCE_RESTARTED),
     ("gw_instance_restart_failed", &GW_INSTANCE_RESTART_FAILED),
     ("restart_failed", &RESTART_FAILED),

@@ -1613,6 +1613,9 @@ pub struct Evicted(Option<Timer>);
 
 impl Drop for Evicted {
     fn drop(&mut self) {
+        // Изменения сделаны, потоки ещё не вернулись: до начала изменений ядро
+        // могло зайти в программу и набрать прежних записей TLB.
+        speculation::tables_changed();
         if queue::ENABLED {
             queue::release();
         }

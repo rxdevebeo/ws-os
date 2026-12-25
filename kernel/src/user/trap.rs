@@ -131,6 +131,12 @@ pub struct PerCpu {
     /// `SPEC_CTRL` для программы (младшие 32 бита), пишется при возврате; 0 —
     /// не нужно.
     pub(super) ibrs_off: u64,
+    /// KPTI: адрес теневой таблицы без номера и бита сохранения.
+    pub(super) shadow_root: u64,
+    /// `speculation::EDITS`, при котором сброшены записи TLB теневой таблицы
+    /// и таблиц ядра.
+    pub(super) shadow_edits: u64,
+    pub(super) kernel_edits: u64,
 }
 
 impl PerCpu {
@@ -149,6 +155,9 @@ impl PerCpu {
             program: 0,
             ibrs: 0,
             ibrs_off: 0,
+            shadow_root: 0,
+            shadow_edits: 0,
+            kernel_edits: 0,
         }
     }
 }
@@ -634,6 +643,7 @@ pub unsafe fn enter(ctx: &mut UserContext) -> Exit {
     super::speculation::enter();
     // SAFETY: см. контракт функции.
     let reason = unsafe { wsos_enter_user(ctx) };
+    super::speculation::left();
     // DF и AC программы не должны дойти до ядра (`wsos_user_trap`, SFMASK):
     // иначе memcpy идёт назад, а SMAP выключен. Проверка — одна `pushfq`;
     // нарушение — ошибка ядра, как исключение в кольце 0 (аудит 9 декабря
