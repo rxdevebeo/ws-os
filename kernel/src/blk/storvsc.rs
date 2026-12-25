@@ -257,11 +257,11 @@ impl Controller {
         }
         let delay = match outcome {
             Some(Outcome::Attention) => Some(0),
-            Some(Outcome::Busy) => Some(super::virtio::busy_pause(slot.retries)),
+            Some(Outcome::Busy) => Some(super::busy_pause(slot.retries)),
             _ => None,
         };
         if let Some(delay) = delay
-            && slot.retries < super::virtio::BUSY_RETRIES
+            && slot.retries < super::BUSY_RETRIES
         {
             slot.retries += 1;
             slot.state = State::Later(time::uptime_us() + delay);

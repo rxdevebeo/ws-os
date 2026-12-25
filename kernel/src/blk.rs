@@ -69,6 +69,18 @@ pub(crate) const PATIENCE_US: u64 = match option_env!("WSOS_DISK_PATIENCE_S") {
 /// (`watchdog.rs`).
 pub(crate) const ON_THE_SPOT_US: u64 = 30_000_000;
 
+/// Повторов команды, которую занятый диск SCSI отложил, не больше: столько же
+/// времени, сколько ждут молчащий диск ([`PATIENCE_US`]).
+#[cfg(any(feature = "drv-virtio-disk", feature = "drv-storvsc"))]
+const BUSY_RETRIES: u32 = 10 + (PATIENCE_US / busy_pause(u32::MAX)) as u32;
+
+/// Пауза перед повтором номер `n`, мкс: от 1 мс, вдвое дольше каждый раз, до
+/// секунды.
+#[cfg(any(feature = "drv-virtio-disk", feature = "drv-storvsc"))]
+const fn busy_pause(n: u32) -> u64 {
+    1000 << if n < 10 { n } else { 10 }
+}
+
 /// Запрос ждёт ответа дольше [`SLOW_US`].
 pub(crate) fn report_slow(name: core::fmt::Arguments<'_>, waited_us: u64) {
     crate::metrics::BLK_SLOW.inc();

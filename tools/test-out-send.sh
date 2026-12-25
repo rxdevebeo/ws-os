@@ -16,6 +16,7 @@ cd "$(dirname "$0")/.."
 export APP_PORT=3000 MEMORY=1G CPU=max SMP=${SMP:-2} PROFILE=release
 if [[ ${1:-} != inside ]]; then
     unshare -Urn true 2>/dev/null || { echo "skip out-send: нет пространств имён пользователя"; exit 0; }
+    mkdir -p out
     work=$(mktemp -d out/test-out-send.XXXXXX)
     trap 'rm -rf -- "$work"' EXIT
     mkdir -p "$work/root/bin"

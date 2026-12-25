@@ -10,6 +10,7 @@ BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip volume-full: нет $BUN"; exit 0; }
 source tools/env.sh
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+mkdir -p out
 data=out/test-volume-full-data.img
 rm -f "$data"
 truncate -s 256M "$data"

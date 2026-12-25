@@ -16,7 +16,7 @@ use virtio_drivers::transport::pci::bus::{Command, DeviceFunction, PciRoot};
 use virtio_drivers::transport::{DeviceStatus, DeviceType, Transport};
 use wsos_store::{BLOCK, BlockBuf, Disk, Error};
 
-use super::{Device, Found, Frame, ON_THE_SPOT_US, Op, PATIENCE_US, SLOW_US, SPIN_US};
+use super::{BUSY_RETRIES, Device, Found, Frame, ON_THE_SPOT_US, Op, PATIENCE_US, SLOW_US, SPIN_US, busy_pause};
 use crate::sync::IrqMutex;
 
 pub mod scsi;
@@ -684,16 +684,6 @@ struct Inflight {
 /// Повторов команды SCSI после UNIT ATTENTION, не больше: событий о диске
 /// может накопиться несколько, каждое — на свою команду.
 const UNIT_ATTENTION_RETRIES: u8 = 4;
-
-/// Повторов команды, которую занятый диск SCSI отложил, не больше: столько же
-/// времени, сколько ждут молчащий диск ([`super::PATIENCE_US`]).
-pub(super) const BUSY_RETRIES: u32 = 10 + (super::PATIENCE_US / busy_pause(u32::MAX)) as u32;
-
-/// Пауза перед повтором номер `n`, мкс: от 1 мс, вдвое дольше каждый раз, до
-/// секунды.
-pub(super) const fn busy_pause(n: u32) -> u64 {
-    1000 << if n < 10 { n } else { 10 }
-}
 
 /// Отказов диска SCSI в логе, не больше: дальше их считает `vol_errors`.
 const REFUSALS_LOGGED: u32 = 8;
