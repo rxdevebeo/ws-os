@@ -444,11 +444,15 @@ async fn ask_servers() {
             let mut state = STATE.lock();
             (state.servers, state.source) = (servers, source);
         }
-        // Серверов больше одного — первая сверка, несогласная с RTC,
-        // требует двух согласных.
-        let several = STATE.lock().servers.len() > 1;
+        // Первая сверка, несогласная с RTC, требует двух согласных. Одного
+        // достаточно, если его назвал владелец или это сервер самого облака:
+        // адрес из DHCP и DNS подменит и сосед.
+        let named = {
+            let state = STATE.lock();
+            state.servers.len() == 1 && matches!(state.source, "manifest" | "cloud")
+        };
         match found {
-            Some((server, sample, agree)) => accept(server, &sample, agree >= 2 || !several),
+            Some((server, sample, agree)) => accept(server, &sample, agree >= 2 || named),
             None => {
                 metrics::TIME_SYNC_FAILURES.inc();
                 let mut state = STATE.lock();
@@ -469,7 +473,8 @@ async fn ask_servers() {
     }
 }
 
-/// Замер сервера. `quorum` — с ним согласны два сервера (или сервер один).
+/// Замер сервера. `quorum` — с ним согласны два сервера (или он один и назван
+/// в манифесте либо облаком).
 ///
 /// Ответы SNTP не подписаны (аудит 2026-12-16, M3; решает
 /// [`wsos_clock::trust`]):

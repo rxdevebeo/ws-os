@@ -18,7 +18,10 @@ dns = ["9.9.9.9", "2620:fe::fe"]
 - Floating and failover addresses: `ipv4_extra`, `ipv6_extra`, up to four each.
 - One manifest for many servers: put these keys into the image secret `net/ipv4`
   of each server; it wins over the manifest.
-- Time comes from `ntp`, or from DHCP, the cloud or `pool.ntp.org`.
+- Time comes from `ntp`, or from the cloud, DHCP or `pool.ntp.org`. The first answer
+  that is more than about 17 minutes away from the hardware clock is believed only if
+  two servers agree. One server is enough when `ntp` names it or it belongs to the
+  cloud, but not when DHCP names it.
 
 `ssh HOST net` shows what the machine uses.
 
@@ -26,7 +29,9 @@ dns = ["9.9.9.9", "2620:fe::fe"]
 
 Open from outside are only the ports of the gateway (80 and 443, or `port` of
 programs without domains) and SSH. `listen` ports are for programs of the same
-machine. Incoming UDP is never delivered to programs.
+machine. Programs cannot serve UDP: only datagrams to ports from 49152, where the
+answers to their own requests come, are let in. Such a socket can get a datagram from
+any address, so check who sent it.
 
 ```toml
 ssh_allow = ["203.0.113.0/24", "2001:db8:1::/48"]
