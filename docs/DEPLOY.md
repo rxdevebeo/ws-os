@@ -192,7 +192,7 @@ you need it with `wsos audit HOST`, see [Monitoring](MONITORING.md#known-vulnera
 **The kernel**, without a new image:
 
 ```bash
-PROFILE=release tools/build.sh
+PROFILE=release WSOS_SSH_EMBED_HOST_KEY=0 tools/build.sh
 ```
 
 ```bash
@@ -200,7 +200,9 @@ wsos deploy HOST --manifest wsos.toml --app . --kernel out/wsos-uefi.kernel --ch
 ```
 
 `PROFILE=release` matters: without it the build is for tests, and a server with a
-release build does not store such a kernel.
+release build does not store such a kernel. `WSOS_SSH_EMBED_HOST_KEY=0` keeps the private
+SSH host key of your computer out of the kernel; with the key inside `wsos` refuses the
+kernel. The server goes on with its own host key.
 
 The image must allow it (secret `release/kernel`). A kernel that does not reach
 confirmation twice is replaced by the previous one. Details:

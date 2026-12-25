@@ -73,6 +73,7 @@ here.
 | The release was cancelled | The reason is in `wsos doctor HOST` and `ssh HOST release` |
 | A signature is not accepted | Another key than in the image: `ssh HOST release key` |
 | `the kernel of the release is a test build` | Build it with `PROFILE=release tools/build.sh` |
+| `the private SSH host key of your computer is inside` | Build the kernel with `PROFILE=release WSOS_SSH_EMBED_HOST_KEY=0 tools/build.sh` |
 | `the exclusive migration does not start` | `/data` is too large to be returned after a failure: more than about [1/8 of the memory](DEPLOY.md#migrations). Make the migration compatible, or take a larger server |
 | No slots for releases | No empty disk for them: see [Disks](INSTALL.md#disks) |
 | The release is for another server | [`release_target`](DEPLOY.md#a-release-for-named-servers-only) |

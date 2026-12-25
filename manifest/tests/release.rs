@@ -53,6 +53,11 @@ fn header_round_trip_and_damage() {
     assert_eq!(Header::decode(&b), Some(h.clone()));
     h.trial_hold = true;
     assert_eq!(Header::decode(&h.encode()), Some(h.clone()));
+    // Номер с диска попадает в консоль и журнал: управляющих знаков в нём нет.
+    let mut odd = h.clone();
+    odd.slots[0].id = "ab\u{1b}[2J\n".into();
+    let read = Header::decode(&odd.encode()).unwrap();
+    assert_eq!(read.slots[0].id, "ab?[2J?");
     let mut bad = b;
     bad[30] ^= 1;
     assert_eq!(

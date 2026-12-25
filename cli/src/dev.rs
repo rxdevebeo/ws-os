@@ -673,6 +673,13 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
             "image: prebuilt kernel {} (WSOS_KERNEL), BIOS",
             kernel.display()
         );
+        // Ссылка на этом месте отдала бы чужой файл на перезапись.
+        match fs::remove_file(&img) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", img.display()));
+            }
+            _ => {}
+        }
         let status = Command::new(&tool)
             .arg("--bios")
             .arg(&kernel)

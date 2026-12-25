@@ -225,7 +225,10 @@ impl Header {
             s.id = core::str::from_utf8(&b[o + 8..o + 8 + ID_LEN])
                 .ok()?
                 .trim_end_matches('\0')
-                .to_string();
+                .chars()
+                // Номер печатают в консоль и журнал, а диск могли переписать.
+                .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+                .collect();
             let sha: [u8; 32] = b[SLOT_SHA_AT + i * 32..SLOT_SHA_AT + (i + 1) * 32]
                 .try_into()
                 .ok()?;

@@ -705,7 +705,10 @@ pub fn verify(path: &Path) -> Result<(), String> {
         }
         let _ = write!(said, ", {name} {size} bytes");
     }
-    println!("good, capture {}{said}", v.get("capture_id").str().unwrap_or("?"));
+    // Описание пришло вместе с архивом: управляющие знаки в терминал не идут.
+    let id = v.get("capture_id").str().unwrap_or("?");
+    let id: String = id.chars().take(64).map(|c| if c.is_ascii_graphic() { c } else { '?' }).collect();
+    println!("good, capture {id}{said}");
     Ok(())
 }
 

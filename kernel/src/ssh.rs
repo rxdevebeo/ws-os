@@ -49,7 +49,7 @@ use wsos_vault::Zeroizing;
 /// (`secrets.rs`, файл `ssh/host_ed25519`; находка 17), встроенный при
 /// сборке — только запасной для локальных сборок. Разрешённые ключи —
 /// открытые, задаются при сборке.
-const HOST_KEY: Option<&str> = option_env!("WSOS_SSH_HOST_KEY");
+pub const HOST_KEY: Option<&str> = option_env!("WSOS_SSH_HOST_KEY");
 const AUTHORIZED_KEYS: Option<&str> = option_env!("WSOS_SSH_AUTHORIZED_KEYS");
 
 /// Имена тех же ключей в передаче ядру выпуска (`chain.rs`).

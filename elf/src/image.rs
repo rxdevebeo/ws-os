@@ -189,9 +189,22 @@ pub fn chain_marker(file: &[u8]) -> Result<(u64, u32), Error> {
 /// Раздел ядра с режимом сборки (u64, 0 — рабочая): тестовое ядро не отличить
 /// иначе от рабочего. У ядер, собранных раньше, раздела нет.
 pub const BUILD_SECTION: &str = ".wsos-build";
+/// Биты режима: ядро для тестов; в ядре лежит закрытый ключ хоста SSH.
+pub const BUILD_TEST: u64 = 1;
+pub const BUILD_HOST_KEY: u64 = 2;
 
 /// Собрано ли ядро `file` для тестов.
 pub fn is_test_build(file: &[u8]) -> bool {
+    build_mode(file) & BUILD_TEST != 0
+}
+
+/// Лежит ли в ядре `file` закрытый ключ хоста: выпуск раздал бы его всем, кто
+/// получил файл.
+pub fn holds_host_key(file: &[u8]) -> bool {
+    build_mode(file) & BUILD_HOST_KEY != 0
+}
+
+fn build_mode(file: &[u8]) -> u64 {
     let read = || {
         let plan = image(file).ok()?;
         let mut memory = alloc::vec![0u8; plan.pages.len() * PAGE as usize];
@@ -199,7 +212,7 @@ pub fn is_test_build(file: &[u8]) -> bool {
         let (at, _) = section(file, BUILD_SECTION)?;
         bytes(&memory, usize::try_from(at).ok()?).ok().map(u64::from_le_bytes)
     };
-    read().is_some_and(|mode| mode != 0)
+    read().unwrap_or(0)
 }
 
 /// Адрес и длина раздела `name` от начала образа. Разделы остаются и после

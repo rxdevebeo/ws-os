@@ -212,15 +212,22 @@ impl Cpio {
                     }
                 })?;
                 let meta = file.metadata().map_err(err)?;
-                let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-                file.read_to_end(&mut data).map_err(err)?;
+                let too_large = || format!("{}: file larger than 4 GiB", path.display());
+                if meta.len() > u64::from(u32::MAX) {
+                    return Err(too_large());
+                }
+                let mut data = Vec::new();
+                data.try_reserve_exact(meta.len() as usize)
+                    .map_err(|_| format!("{}: no memory for {} MiB", path.display(), meta.len() >> 20))?;
+                // Файл мог вырасти после проверки.
+                (&mut file).take(1 << 32).read_to_end(&mut data).map_err(err)?;
                 let perm = if executable(&meta, &data) {
                     0o755
                 } else {
                     0o644
                 };
                 if data.len() > u32::MAX as usize {
-                    return Err(format!("{}: file larger than 4 GiB", path.display()));
+                    return Err(too_large());
                 }
                 if data.starts_with(b"\x7fELF") {
                     self.align(rel.len());
@@ -659,6 +666,12 @@ impl Spec {
             format!("{abi} {}", hex(&Sha256::digest(&elf))).into_bytes(),
         );
         self.test_kernel = wsos_elf::image::is_test_build(&elf);
+        // Тестовое ядро рабочая машина не примет, а у стендов ключ свой.
+        if !self.test_kernel && wsos_elf::image::holds_host_key(&elf) {
+            return Err(format!(
+                "{name}: the private SSH host key of your computer is inside, and a release would carry it: build the kernel with WSOS_SSH_EMBED_HOST_KEY=0"
+            ));
+        }
         if self.test_kernel {
             eprintln!(
                 "wsos: WARNING: {name} is a test build (test routes, no limits for the gateway address): a production machine refuses it. Build it with PROFILE=release"

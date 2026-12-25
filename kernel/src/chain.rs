@@ -64,11 +64,13 @@ static MARKER: Marker = Marker {
     epoch: AtomicU64::new(crate::about::EPOCH as u64),
 };
 
-/// Режим сборки: по нему `wsos` узнаёт тестовое ядро.
+/// Режим сборки: по нему `wsos` узнаёт тестовое ядро и ядро с ключом хоста.
 #[used]
 #[unsafe(link_section = ".wsos-build")]
-static BUILD: AtomicU64 =
-    AtomicU64::new((crate::config::TEST_ROUTES || crate::config::TRUST_GATEWAY) as u64);
+static BUILD: AtomicU64 = AtomicU64::new(
+    (crate::config::TEST_ROUTES || crate::config::TRUST_GATEWAY) as u64 * image::BUILD_TEST
+        + crate::ssh::HOST_KEY.is_some() as u64 * image::BUILD_HOST_KEY,
+);
 
 /// Что передал загрузчик: нужно для карты памяти нового ядра.
 static BOOT_INFO: AtomicU64 = AtomicU64::new(0);
