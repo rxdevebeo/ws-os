@@ -42,7 +42,7 @@ vm_s=300 get_s=300 load_s=60 console_s=120 restore_s=600
     { vm_s=7200 get_s=1200 load_s=600 console_s=900 restore_s=3000 big=512 memory=384M aside=64; }
 big=${BIG_MIB:-$big}
 aside=${ASIDE_MIB:-${aside:-$big}}
-rootfs=$(PY_APP=$PWD/userland/python-db PY_PKGS=" " tools/py-rootfs.sh) || { (($? == 3)) && echo "skip db: нет Python"; exit 0; }
+rootfs=$(PY_APP=$PWD/userland/python-db PY_PKGS= tools/py-rootfs.sh) || { (($? == 3)) && echo "skip db: нет Python"; exit 0; }
 mkdir -p out
 work=$(mktemp -d out/test-db.XXXXXX)
 keys=$(mktemp -d)
