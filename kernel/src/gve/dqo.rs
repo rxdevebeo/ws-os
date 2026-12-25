@@ -31,6 +31,9 @@ const GAP: usize = 4;
 const TIMEOUT: u64 = 2_000_000;
 /// Pause between recovery steps; a register read costs microseconds.
 const RECOVERY_POLL_US: u64 = 1_000;
+/// A longer gap between two checks counts as this much waiting: the machine
+/// itself stood still (a pause, a live migration), and the card with it.
+const MAX_GAP_US: u64 = TIMEOUT / 5;
 const STATUS_RESET: u32 = 1 << 1;
 const RSS_PAIRS: usize = 2;
 const RX_REFILL_BATCH: usize = 32;
@@ -1325,6 +1328,13 @@ impl GveNic {
             self.failed = false;
         }
         if now >= self.check_at {
+            let paused = (now - self.check_at).saturating_sub(MAX_GAP_US);
+            if paused > 0 {
+                let flights = self.pairs.iter_mut().flat_map(|pair| &mut pair.tx_flight);
+                for request in flights.flatten() {
+                    request.at = now.min(request.at + paused);
+                }
+            }
             self.check_at = now + 10_000;
             let status = self.regs.read(super::DEVICE_STATUS);
             self.drain_tx();

@@ -5,6 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Драйверы карт в тестах `tests/gve.rs` и `tests/ena.rs`. С `gve-ap` или
+# `gve-rss` карта gVNIC работает двумя парами очередей.
+default = ["drv-gve", "drv-ena"]
+drv-gve = []
+drv-ena = []
+gve-rss = ["drv-gve"]
+gve-ap = ["gve-rss"]
+
 [dependencies]
 chacha20 = { version = "=0.9.1", default-features = false }
 smoltcp = { version = "=0.14.0", default-features = false, features = [
@@ -19,3 +28,12 @@ wsos-fat = { path = "../fat" }
 wsos-dhcp6 = { path = "../dhcp6" }
 wsos-manifest = { path = "../manifest" }
 wsos-web = { path = "../web" }
+
+[dev-dependencies]
+bootloader_api = "=0.11.17"
+virtio-drivers = { version = "=0.13.0", default-features = false, features = ["alloc"] }
+wsos-ena = { path = "../ena" }
+wsos-gve = { path = "../gve" }
+wsos-heap = { path = "../heap" }
+wsos-vmarea = { path = "../vmarea" }
+x86_64 = { version = "=0.15.5", default-features = false, features = ["instructions"] }

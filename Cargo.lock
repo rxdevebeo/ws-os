@@ -1454,12 +1454,19 @@ dependencies = [
 name = "wsos-kernel-tests"
 version = "0.1.0"
 dependencies = [
+ "bootloader_api",
  "chacha20",
  "smoltcp",
+ "virtio-drivers",
  "wsos-dhcp6",
+ "wsos-ena",
  "wsos-fat",
+ "wsos-gve",
+ "wsos-heap",
  "wsos-manifest",
+ "wsos-vmarea",
  "wsos-web",
+ "x86_64",
 ]
 
 [[package]]

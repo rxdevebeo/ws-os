@@ -241,7 +241,8 @@ pub fn heap_shrink() {
 /// Сколько непрерывных свободных диапазонов учитываем. Остальные игнорируются с предупреждением.
 const MAX_RANGES: usize = 64;
 
-#[global_allocator]
+// На хосте (kernel-tests) у программы своя куча, а эту проверяют тесты.
+#[cfg_attr(target_os = "none", global_allocator)]
 static ALLOCATOR: CountingHeap = CountingHeap {
     heap: SharedHeap::new(),
     classes: [const { ClassList::new() }; CLASSES],
@@ -1313,6 +1314,7 @@ pub fn init(boot_info: &'static BootInfo) {
         .expect("bootloader did not map physical memory");
     PHYS_OFFSET.store(offset, Ordering::Relaxed);
     log!("mem", "physical memory mapped at {offset:#x}");
+    #[cfg(target_os = "none")]
     init_pat();
 
     let (mut usable, mut bootloader, mut other) = (0u64, 0u64, 0u64);
@@ -2401,3 +2403,8 @@ unsafe impl FrameAllocator<Size4KiB> for KernelFrames {
 const fn align_up(value: u64, align: u64) -> u64 {
     value.saturating_add(align - 1) & !(align - 1)
 }
+
+/// Кадры и куча на хосте: `kernel-tests/tests/frames.rs`.
+#[cfg(test)]
+#[path = "memory/tests.rs"]
+mod tests;

@@ -75,6 +75,9 @@ const TX_TIMEOUT_US: u64 = 5_000_000;
 /// столько: чтение регистра BAR0 на каждом кадре стоило 7–14% процессора
 /// под нагрузкой (профиль на m7i-flex).
 const HOUSEKEEPING_US: u64 = 1_000;
+/// Перерыв между проверками длиннее этого — остановка машины (пауза,
+/// миграция) вместе с картой: в её молчание идёт только это.
+const MAX_GAP_US: u64 = TX_TIMEOUT_US / 5;
 /// Счётчики карты (`GET_STATS`) — раз в столько: админ-команда ждёт ответа
 /// синхронно (сотни микросекунд), чаще незачем.
 const STATS_US: u64 = 5_000_000;
@@ -1116,6 +1119,9 @@ impl EnaNic {
         if now < self.next_housekeeping {
             return;
         }
+        let paused = (now - self.next_housekeeping).saturating_sub(MAX_GAP_US);
+        self.last_keep_alive = now.min(self.last_keep_alive + paused);
+        self.last_tx_progress = now.min(self.last_tx_progress + paused);
         self.next_housekeeping = now + HOUSEKEEPING_US;
         self.maintain();
         let Some(live) = self.live.as_mut() else {
