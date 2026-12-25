@@ -65,12 +65,13 @@ python3 -I -c 'import secrets; print(secrets.token_hex(32))' >"$work/secrets/aud
 truncate -s 160M "$work/data.img"
 truncate -s 400M "$work/releases.img"
 # Та же сборка базы, что у tools/wsos. Ядро — рабочее: отладочное wsos в выпуск
-# не берёт. Встроенный сервер отдаёт сайт выпуска.
+# не берёт. WSOS_TEST_ROUTES: выпуск с тестовым ядром (адрес шлюза без лимитов)
+# принимает только такое же. Встроенный сервер отдаёт сайт выпуска.
 rootfs=$(BUN='' tools/runtime-rootfs.sh "$work/proj/wsos.toml")
 { read -r base; read -r _; } < <(tools/rootfs-layers.sh "$rootfs")
 mkdir "$work/image"
 cp -r "$work/proj" "$work/image/app"
-PROFILE=release WSOS_TRUST_GATEWAY=1 WSOS_BUILTIN_HTTP=1 ROOTFS=$work/image BASE=$base SECRETS=$work/secrets MANIFEST=$work/proj/wsos.toml WSOS_SSH_DIR=$work/ssh \
+PROFILE=release WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 WSOS_BUILTIN_HTTP=1 ROOTFS=$work/image BASE=$base SECRETS=$work/secrets MANIFEST=$work/proj/wsos.toml WSOS_SSH_DIR=$work/ssh \
     OUT=$work/server.img tools/build.sh >"$work/build.log" 2>&1 || fail "сборка образа: $(tail -5 "$work/build.log")"
 free_port "$HOST_PORT" $((HOST_PORT + 1)) $((HOST_PORT + 2)) || fail "порты заняты"
 # Диск с сайтом не подключается: ядро взяло бы сайт с него, а не из выпуска.
