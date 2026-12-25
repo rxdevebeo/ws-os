@@ -301,28 +301,19 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Корень репозитория WS-OS: скрипты сборки и запуска (`tools/`).
+/// Корень репозитория WS-OS: скрипты сборки и запуска (`tools/`). Его называет
+/// `tools/wsos`. По текущему каталогу не ищется: проект со своими `tools/`
+/// запускал бы свои сценарии вместо наших.
 pub fn repo() -> Result<PathBuf, String> {
-    let ok = |p: &Path| p.join("tools/qemu.sh").is_file() && p.join("tools/build.sh").is_file();
-    if let Ok(r) = std::env::var("WSOS_REPO") {
-        let r = PathBuf::from(r);
-        // Образ wsos-dev: только скрипты запуска, ядро — готовое (WSOS_KERNEL).
-        return if r.join("tools/qemu.sh").is_file() {
-            Ok(r)
-        } else {
-            Err(format!("WSOS_REPO={}: no tools/qemu.sh", r.display()))
-        };
-    }
-    let mut dir = std::env::current_dir().map_err(|e| e.to_string())?;
-    loop {
-        if ok(&dir) {
-            return Ok(dir);
-        }
-        if !dir.pop() {
-            return Err(
-                "the WS-OS repository is needed: run tools/wsos dev or set WSOS_REPO".into(),
-            );
-        }
+    let Ok(r) = std::env::var("WSOS_REPO") else {
+        return Err("the WS-OS repository is needed: run tools/wsos dev or set WSOS_REPO".into());
+    };
+    let r = PathBuf::from(r);
+    // Образ wsos-dev: только скрипты запуска, ядро — готовое (WSOS_KERNEL).
+    if r.join("tools/qemu.sh").is_file() {
+        Ok(r)
+    } else {
+        Err(format!("WSOS_REPO={}: no tools/qemu.sh", r.display()))
     }
 }
 

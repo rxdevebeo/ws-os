@@ -483,6 +483,11 @@ impl Drop for Bg {
     }
 }
 
+/// Команда, которой репозиторий WS-OS назван: `dir`.
+fn in_repo(dir: &Path, args: &[&str]) -> Output {
+    wsos_command(dir).env("WSOS_REPO", dir).args(args).output().unwrap()
+}
+
 fn success(dir: &Path, args: &[&str]) -> String {
     let out = wsos(dir, args);
     assert!(
@@ -716,7 +721,7 @@ fn bundle_sections_and_base_file_or_append() {
 #[test]
 fn dev_list_filters_catalog_without_starting_qemu() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let out = success(
+    let out = in_repo(
         root,
         &[
             "dev",
@@ -728,6 +733,7 @@ fn dev_list_filters_catalog_without_starting_qemu() {
             "EARLY-CRASH,seal",
         ],
     );
+    let out = String::from_utf8(out.stdout).unwrap();
     let names: Vec<_> = out
         .lines()
         .filter_map(|line| line.split_whitespace().next())
@@ -774,9 +780,11 @@ fn scenario_skip_is_reported_and_strict_mode_is_failing() {
     )
     .unwrap();
     let args = ["dev", "test", "--wsos", "--quick"];
-    let loose = success(dir, &args);
+    let loose = in_repo(dir, &args);
+    assert!(loose.status.success());
+    let loose = String::from_utf8(loose.stdout).unwrap();
     assert!(loose.contains("0 passed, 0 failed, 0 expected red, 1 skipped"));
-    let strict = wsos(dir, &[args.as_slice(), &["--strict"]].concat());
+    let strict = in_repo(dir, &[args.as_slice(), &["--strict"]].concat());
     assert_eq!(strict.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&strict.stdout).contains("skip: fixture dependency missing"));
 }
@@ -3188,7 +3196,7 @@ exit 0
 
 #[cfg(unix)]
 #[test]
-fn dev_repo_discovers_repository_upwards_and_reports_missing() {
+fn dev_never_runs_the_scripts_of_the_current_project() {
     let scratch = Scratch::new();
     let dir = &scratch.0;
     setup_fake_machine(dir, TEST_MANIFEST);
@@ -3223,29 +3231,15 @@ fn dev_repo_discovers_repository_upwards_and_reports_missing() {
             .into_iter()
             .filter(|(k, _)| k != "WSOS_REPO")
             .collect();
+    // У проекта свои `tools/build.sh` и `tools/qemu.sh`: их не запускают.
     let out = wsos_env_owned(&sub, &args, &envs);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("QEMU exits at once (exit status: 0) three times in a row"),
-        "{stderr}"
-    );
-    assert!(state.join("run/known_hosts").is_file());
-
-    let nowhere = dir.join("nowhere");
-    fs::create_dir_all(&nowhere).unwrap();
-    let out = wsos_env_owned(&nowhere, &args, &envs);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
     assert!(
         stderr.contains("the WS-OS repository is needed: run tools/wsos dev or set WSOS_REPO"),
         "{stderr}"
     );
+    assert!(!state.join("run/known_hosts").exists());
 }
 
 #[cfg(unix)]

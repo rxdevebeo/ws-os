@@ -746,6 +746,14 @@ impl<'a, CS: CliServ> Runner<'a, CS> {
         Ok(())
     }
 
+    /// WSOS: закрыть канал, не дожидаясь другой стороны (EOF, CLOSE).
+    pub fn channel_close(&mut self, chan: &ChanHandle) -> Result<()> {
+        let mut s = self.traf_out.sender(&mut self.keys);
+        self.conn.channels.close(chan.0, &mut s)?;
+        self.wake();
+        Ok(())
+    }
+
     /// Send a terminal window size change report.
     ///
     /// Only call on a client session with a pty

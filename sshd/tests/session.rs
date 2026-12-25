@@ -1196,6 +1196,33 @@ fn data_write_error_stops_input_but_output_continues() {
 }
 
 #[test]
+fn closed_channel_stops_the_output() {
+    let _guard = serial();
+    let config = Config {
+        start_eof: false,
+        ..Config::default()
+    };
+    let mut h = harness(config, AuthPlan::Key, SessionPlan::Exec("logs -f".into()));
+    h.client
+        .pump_until(Duration::from_secs(10), |c| c.authenticated)
+        .unwrap();
+    h.client.open_session().unwrap();
+    h.client
+        .pump_until(Duration::from_secs(10), |c| c.shared.started().is_some())
+        .unwrap();
+    h.shared.push_console(b"one\n");
+    h.client
+        .pump_until(Duration::from_secs(10), |c| c.input_data == b"one\n")
+        .unwrap();
+    // Клиент бросил канал, соединение и вывод консоли остаются.
+    let channel = h.client.opened.as_ref().unwrap();
+    h.client.runner.channel_close(channel).unwrap();
+    h.client.pump().unwrap();
+    let result = wait_finished(&h.shared, h.server);
+    assert_eq!(result, Err(Ended::Failed("channel closed by client")));
+}
+
+#[test]
 fn console_read_error_ends_output_and_reports_exit() {
     let _guard = serial();
     let config = Config {

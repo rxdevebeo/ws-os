@@ -277,6 +277,15 @@ impl Channels {
             return Ok(());
         }
         Req::ExitStatus(status).send(ch, s)?;
+        self.close(num, s)
+    }
+
+    /// WSOS: EOF и CLOSE без кода выхода: так канал бросает клиент.
+    pub(crate) fn close(&mut self, num: ChanNum, s: &mut TrafSend) -> Result<()> {
+        let ch = self.get_mut(num)?;
+        if ch.sent_close {
+            return Ok(());
+        }
         if !ch.sent_eof {
             s.send(packets::ChannelEof { num: ch.send_num()? })?;
             ch.sent_eof = true;

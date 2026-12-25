@@ -70,7 +70,7 @@ trap cleanup EXIT
 boot() {
     local img=out/test-db-app.img
     if [[ ! -e $work/built ]]; then
-        WSOS_GATEWAY_RESPONSE_TIMEOUT_MS=1200000 WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 OUT=$img tools/build.sh >"$work/build.log" 2>&1 ||
+        WSOS_GATEWAY_RESPONSE_TIMEOUT_MS=1200000 WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 PROFILE=${PROFILE:-release} OUT=$img tools/build.sh >"$work/build.log" 2>&1 ||
             { tail -20 "$work/build.log"; exit 1; }
         touch "$work/built"
     fi

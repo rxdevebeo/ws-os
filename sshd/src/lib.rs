@@ -454,6 +454,10 @@ fn channel_output<const N: usize, H: Host>(
     if !s.started || s.closed {
         return Ok(false);
     }
+    // Окно закрытого канала ещё не пусто, и вывод (`logs -f`) шёл бы дальше.
+    if runner.is_channel_closed(channel) {
+        return Err(Ended::Failed("channel closed by client"));
+    }
     let mut moved = false;
     if output.is_empty() && !s.output_done {
         match k.read(DATA_FD, &mut output.data) {
