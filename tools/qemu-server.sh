@@ -17,6 +17,8 @@ fail() {
     echo "FAIL $test_name: $*, лог: $log"
     exit 1
 }
+# Команда без `|| fail` под set -e обрывает тест без слов: назвать её.
+trap '[[ $- != *e* ]] || echo "FAIL ${test_name:-$0}: обрыв, ${BASH_SOURCE[0]}:$LINENO: $BASH_COMMAND" >&2' ERR
 
 # Сайт выбирается по имени Host: curl ведёт любое имя на эту машину, порт тот же.
 names_here() {

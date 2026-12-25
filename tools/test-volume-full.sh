@@ -72,8 +72,9 @@ full2=$(metric vol_full)
 log_lacks "watchdog: .*stuck" || fail "сторож исполнителя: $(grep -a 'watchdog' "$log" | tail -1)"
 ((full2 - full1 >= 3)) || fail "фиксации на полном томе не повторялись: vol_full $full1 → $full2"
 ((worst < ${WORST_MS:-1000})) || fail "/healthz при полном томе ждал $worst мс"
-slowest=$(grep -ao "commit failed: NoSpace ([0-9]* ms)" "$log" | grep -o "[0-9]* ms" | sort -n | tail -1)
-echo "ok   том полон ($((full2 - full1)) неудачных фиксаций за 30 с, самая долгая — $slowest): /healthz ядра — до $worst мс"
+# Порт отстаёт от событий: этих строк на нём может ещё не быть. Число — только в отчёт.
+slowest=$(grep -ao "commit failed: NoSpace ([0-9]* ms)" "$log" | grep -o "[0-9]* ms" | sort -n | tail -1) || true
+echo "ok   том полон ($((full2 - full1)) неудачных фиксаций за 30 с, самая долгая — ${slowest:-ещё не на порту}): /healthz ядра — до $worst мс"
 
 # Сначала — свой адрес: список, который не пускает эту же сессию, ядро не примет.
 out=$(console allow ssh add 10.0.2.0/24) || fail "allow ssh add: $out"
