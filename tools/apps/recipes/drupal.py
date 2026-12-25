@@ -6,13 +6,14 @@ from _php import PhpApp
 class Recipe(PhpApp):
     versions = ("11.5.0", "11.5.1")
     deny = "#\\.(engine|inc|install|make|module|profile|po|sh|sql|sqlite|theme|twig|yml|lock)$|^/(vendor|recipes)/|^/(composer|package)[^/]*$|^/sites/[^/]+/(?!files/)#i"
-    links = {"sites/default": "/data/drupal"}
+    links = {"sites/default/files": "/data/drupal/files"}
     dirs = ("/data/drupal",)
     php = ("memory_limit=256M",)
 
     def build(self, b):
         b.unpack(f"https://ftp.drupal.org/files/projects/drupal-{b.v}.tar.gz", strip=1)
-        b.sh("mkdir $OUT/_stand; find $OUT/core -depth -type d -name tests -exec rm -rf {} +; mv $OUT/sites/default $OUT/_stand/site; "
+        b.sh("mkdir $OUT/_stand; find $OUT/core -depth -type d -name tests -exec rm -rf {} +; "
+             "cp /srv/repo/userland/php/drupal/settings.php $OUT/sites/default/; cp $OUT/sites/default/default.services.yml $OUT/sites/default/services.yml; "
              "cp -r /srv/repo/userland/php/drupal/recipe $OUT/recipes/wsos; cp /srv/repo/userland/php/install.php $OUT/_stand/; sed 's#[.]wsos/#_stand/#g' /srv/repo/userland/php/drupal/setup.php >$OUT/_stand/drupal.php")
         self.finish(b, "require __DIR__ . '/drupal.php';\n")
 

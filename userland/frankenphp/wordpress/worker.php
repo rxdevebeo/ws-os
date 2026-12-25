@@ -17,7 +17,8 @@ function wsos_again(): void
     // адрес ещё раз — попадёт в свежий поток.
     http_response_code(307);
     header('Cache-Control: no-store');
-    header('Location: ' . (str_starts_with($_SERVER['REQUEST_URI'], '//') ? '/' : $_SERVER['REQUEST_URI']));
+    // «//» и «/\» в начале браузер читает как чужой сайт.
+    header('Location: ' . (preg_match('#^/(?![/\\\\])#', $_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/'));
 }
 
 ignore_user_abort(true);

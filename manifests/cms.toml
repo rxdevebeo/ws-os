@@ -1,8 +1,8 @@
 # Готовые системы на PHP с общей MariaDB (tools/test-cms.sh):
 # Drupal и BookStack. Код неизменяем, данные — в /data своей программы, базы и
 # пользователи — из секрета db_init (SQL, MariaDB выполняет его при старте).
-# PHP выполняет код только из выпуска; собранные шаблоны (в /tmp) и settings.php
-# Drupal, который пишет задание, разрешены по именам: wsos.code_dirs.
+# PHP выполняет код только из выпуска и собранные шаблоны из /tmp, которые не
+# переживают перезагрузку: wsos.code_dirs.
 
 volume = true
 
@@ -39,7 +39,7 @@ threads = 128
 
 [job.drupal-setup]
 data = "drupal"
-command = ["/bin/php", "-d", "memory_limit=256M", "-d", "wsos.code_dirs=/app:/usr/share/php84:/tmp/drupal-php:/data/drupal/settings.php:/data/drupal/settings.local.php", "/app/drupal/.wsos/setup.php"]
+command = ["/bin/php", "-d", "memory_limit=256M", "-d", "wsos.code_dirs=/app:/usr/share/php84:/tmp/drupal-php", "/app/drupal/.wsos/setup.php"]
 profile = "php"
 noexec = true
 file_locks = true
@@ -53,7 +53,7 @@ secret_env = ["DRUPAL_DB_PASSWORD=db_password", "DRUPAL_ADMIN_PASSWORD=admin_pas
 env = ["DRUPAL_DB_HOST=127.0.0.1", "DRUPAL_HOSTS=drupal.test", "DRUPAL_SITE_NAME=Сайт на WS-OS"]
 
 [program.drupal]
-command = ["/bin/php", "-d", "max_execution_time=30", "-d", "wsos.code_dirs=/app:/usr/share/php84:/tmp/drupal-php:/data/drupal/settings.php:/data/drupal/settings.local.php", "-S", "127.0.0.1:{PORT}", "-t", "/app/drupal", "/app/drupal/router.php"]
+command = ["/bin/php", "-d", "max_execution_time=30", "-d", "wsos.code_dirs=/app:/usr/share/php84:/tmp/drupal-php", "-S", "127.0.0.1:{PORT}", "-t", "/app/drupal", "/app/drupal/router.php"]
 profile = "php"
 noexec = true
 file_locks = true
@@ -70,7 +70,7 @@ secret_env = ["DRUPAL_DB_PASSWORD=db_password"]
 
 [job.drupal-cron]
 data = "drupal"
-command = ["/bin/php", "-d", "wsos.code_dirs=/app:/usr/share/php84:/tmp/drupal-php:/data/drupal/settings.php:/data/drupal/settings.local.php", "/app/drupal/.wsos/cron.php"]
+command = ["/bin/php", "-d", "wsos.code_dirs=/app:/usr/share/php84:/tmp/drupal-php", "/app/drupal/.wsos/cron.php"]
 code = ["/app/drupal"]
 profile = "php"
 noexec = true

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Drupal для WS-OS: закреплённый выпуск с drupal.org, сверка
-# SHA-256, каталог сайта — ссылкой в /data/drupal. Модули и темы — до сборки:
-# каталоги modules/ и themes/ результата.
+# SHA-256, файлы сайта — ссылкой в /data/drupal/files. Модули, темы и свои
+# настройки — до сборки: каталоги modules/ и themes/ результата и
+# sites/default/settings.local.php, services.yml.
 #
 #   tools/php/drupal.sh КАТАЛОГ
 set -euo pipefail
@@ -16,8 +17,9 @@ mkdir -p "$out/.wsos/static"
 tar -xzf "$dl/drupal-$DRUPAL.tar.gz" -C "$out" --strip-components=1
 # Тесты ядра на сайте не нужны: половина файлов.
 find "$out/core" -depth -type d -name tests -exec rm -rf {} +
-mv "$out/sites/default" "$out/.wsos/site"
-ln -s /data/drupal "$out/sites/default"
+ln -s /data/drupal/files "$out/sites/default/files"
+cp userland/php/drupal/settings.php "$out/sites/default/"
+cp "$out/sites/default/default.services.yml" "$out/sites/default/services.yml"
 cp userland/php/drupal/router.php "$out/"
 cp -r userland/php/drupal/recipe "$out/recipes/wsos"
 cp userland/php/{front,send,install}.php userland/php/drupal/setup.php userland/php/drupal/cron.php "$out/.wsos/"

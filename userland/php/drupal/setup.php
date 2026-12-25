@@ -1,6 +1,6 @@
 <?php
-// Задание перед стартом Drupal: каталог сайта (/data/drupal, ссылка
-// sites/default) и установка при первом запуске. Мастер установки в браузере
+// Задание перед стартом Drupal: каталог данных (/data/drupal, туда ведёт ссылка
+// sites/default/files) и установка при первом запуске. Мастер установки в браузере
 // не нужен и чужому не достанется.
 //   DRUPAL_DB_HOST, DRUPAL_DB_NAME, DRUPAL_DB_USER, DRUPAL_DB_PASSWORD —
 //       MariaDB; без DRUPAL_DB_HOST — SQLite в /data/drupal/site.sqlite
@@ -16,49 +16,31 @@ $env = fn(string $name, string $default = ''): string => getenv($name) ?: $defau
 foreach (['', '/files', '/config', '/private'] as $dir) {
     is_dir($site . $dir) || mkdir($site . $dir, 0755, true) || exit(1);
 }
-foreach (['default.settings.php', 'default.services.yml'] as $name) {
-    copy("$root/.wsos/site/$name", "$site/$name") || exit(1);
-}
 if (!is_file("$site/salt")) {
     file_put_contents("$site/salt.new", bin2hex(random_bytes(32)));
     rename("$site/salt.new", "$site/salt");
 }
 
-// settings.php целиком наш и пишется заново: адрес базы и имена — из окружения.
+// Адрес базы и имена — из окружения: их читает sites/default/settings.php,
+// который лежит в выпуске.
+$own = ['hosts' => array_values(array_filter(array_map('trim', explode(',', $env('DRUPAL_HOSTS')))))];
 if ($env('DRUPAL_DB_HOST') !== '') {
-    $database = [
-        'driver' => 'mysql', 'namespace' => 'Drupal\\mysql\\Driver\\Database\\mysql', 'autoload' => 'core/modules/mysql/src/Driver/Database/mysql/',
-        'host' => $env('DRUPAL_DB_HOST'), 'port' => $env('DRUPAL_DB_PORT', '3306'), 'database' => $env('DRUPAL_DB_NAME', 'drupal'),
-        'username' => $env('DRUPAL_DB_USER', 'drupal'), 'prefix' => '', 'collation' => 'utf8mb4_general_ci',
-        'init_commands' => ['isolation_level' => 'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED'],
-    ];
-} else {
-    $database = [
-        'driver' => 'sqlite', 'namespace' => 'Drupal\\sqlite\\Driver\\Database\\sqlite', 'autoload' => 'core/modules/sqlite/src/Driver/Database/sqlite/',
-        'database' => "$site/site.sqlite", 'prefix' => '',
-    ];
+    $own += ['host' => $env('DRUPAL_DB_HOST'), 'port' => $env('DRUPAL_DB_PORT', '3306'),
+        'database' => $env('DRUPAL_DB_NAME', 'drupal'), 'username' => $env('DRUPAL_DB_USER', 'drupal')];
 }
-$hosts = array_map(fn($h) => '^' . preg_quote(trim($h)) . '$', array_filter(explode(',', $env('DRUPAL_HOSTS'))));
-$settings = "<?php\n// Пишет .wsos/setup.php при каждом старте; своё — в settings.local.php.\n"
-    . '$databases[\'default\'][\'default\'] = ' . var_export($database, true) . ";\n"
-    . "\$databases['default']['default']['password'] = (string) getenv('DRUPAL_DB_PASSWORD');\n"
-    . "\$settings['hash_salt'] = file_get_contents('$site/salt');\n"
-    . "\$settings['config_sync_directory'] = '$site/config';\n"
-    . "\$settings['file_private_path'] = '$site/private';\n"
-    . "\$settings['trusted_host_patterns'] = " . var_export($hosts, true) . ";\n"
-    // Собранные шаблоны — код: в /tmp они не переживают выпуск.
-    . "\$settings['php_storage']['default'] = ['class' => 'Drupal\\Component\\PhpStorage\\FileStorage', 'directory' => '/tmp/drupal-php'];\n"
-    . "\$settings['php_storage']['twig'] = \$settings['php_storage']['default'];\n"
-    . "\$settings['skip_permissions_hardening'] = TRUE;\n"
-    . "\$settings['update_free_access'] = FALSE;\n"
-    . "\$settings['reverse_proxy'] = TRUE;\n\$settings['reverse_proxy_addresses'] = ['127.0.0.1'];\n"
-    // Cron — задание (cron.php), а не довесок к чужому запросу.
-    . "\$config['automated_cron.settings']['interval'] = 0;\n"
-    . "\$settings['container_yamls'][] = DRUPAL_ROOT . '/sites/default/services.yml';\n"
-    . "if (is_file('$site/settings.local.php')) { include '$site/settings.local.php'; }\n";
-is_file("$site/services.yml") || copy("$site/default.services.yml", "$site/services.yml");
-file_put_contents("$site/settings.php.new", $settings);
-rename("$site/settings.php.new", "$site/settings.php");
+file_put_contents("$site/site.json.new", json_encode($own, JSON_THROW_ON_ERROR)) || exit(1);
+rename("$site/site.json.new", "$site/site.json") || exit(1);
+$own['hosts'] || print("drupal: WARNING: DRUPAL_HOSTS is empty: the site answers to any host name\n");
+
+// Прежние выпуски держали настройки в /data. Код оттуда больше не выполняется.
+foreach (['settings.php', 'default.settings.php', 'default.services.yml'] as $name) {
+    @unlink("$site/$name");
+}
+foreach (['settings.local.php', 'services.yml'] as $name) {
+    if (is_file("$site/$name") && @sha1_file("$site/$name") !== sha1_file("$root/sites/default/default.services.yml")) {
+        echo "drupal: WARNING: $site/$name is not used any more: put it into sites/default of the release\n";
+    }
+}
 
 if (is_file("$site/installed")) {
     echo "drupal: site is installed\n";
@@ -71,8 +53,8 @@ if ($password === '') {
 }
 // Следы прерванной установки мешают новой.
 require __DIR__ . '/install.php';
-$empty = $database['driver'] === 'mysql'
-    ? wsos_fresh_database("$site/installing", $database['host'], $database['port'], $database['database'], $database['username'], $env('DRUPAL_DB_PASSWORD'))
+$empty = isset($own['host'])
+    ? wsos_fresh_database("$site/installing", $own['host'], $own['port'], $own['database'], $own['username'], $env('DRUPAL_DB_PASSWORD'))
     : wsos_fresh_file("$site/installing", "$site/site.sqlite");
 if (!$empty) {
     fwrite(STDERR, "drupal: the database is not empty, the site is not installed; for a restored site create $site/installed\n");

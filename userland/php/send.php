@@ -21,6 +21,12 @@ function wsos_send(string $file, string $uploads): bool
     $tag = sprintf('"%x-%x"', filemtime($real), filesize($real));
     header("ETag: $tag");
     header('X-Content-Type-Options: nosniff');
+    // SVG — документ со своими скриптами: открытый по ссылке, он работал бы от
+    // имени сайта. На картинки в страницах запрет не действует, а просмотрщик
+    // PDF в песочнице не открывается.
+    if (!preg_match('#\\.pdf$#iD', $real)) {
+        header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src 'self'; sandbox");
+    }
     if (($_SERVER['HTTP_IF_NONE_MATCH'] ?? '') === $tag) {
         http_response_code(304);
         return true;
