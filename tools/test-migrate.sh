@@ -451,7 +451,7 @@ out=$(MANIFEST_V=$work/mc.toml deploy v12 11 none --no-reboot) || fail "v12: $ou
 console volume drop fault-forget </dev/null >/dev/null || fail "volume drop fault-forget"
 reboot_wait || fail "v12 не поднялся: $(grep -a 'migrate:\|ERROR' "$log" | tail -3)"
 [[ $(get /) == v12 && $(get /schema) == 11 ]] || fail "данные подтверждённого выпуска потеряны: $(get / || true) $(get /schema || true)"
-log_has "returning /data to snapshot" && fail "том возвращён к снимку подтверждённого выпуска"
+log_lacks "returning /data to snapshot" || fail "том возвращён к снимку подтверждённого выпуска"
 wait_log "snapshot migrate-.* dropped: its release is confirmed" 30 || fail "ненужный снимок не удалён"
 out=$(console release confirm </dev/null) || fail "v12, release confirm: $out"
 echo "ok   снимок подтверждённого выпуска пережил подтверждение: данные на месте, снимок удалён загрузкой"
