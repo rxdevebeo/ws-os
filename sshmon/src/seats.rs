@@ -9,7 +9,10 @@
 //!   же адреса ([`Enter::Busy`]), тоже держит обработчик и считается вместе с
 //!   ними (аудит 23 декабря 2026, В-3);
 //! - среди незнакомых место уступает самое давнее, если оно не моложе
-//!   [`GRACE_MS`]: вход по ключу столько не длится.
+//!   [`GRACE_MS`]: вход по ключу столько не длится. Соединение, которое
+//!   показало принятый ключ ([`Seats::offer`]), уступает последним: ключ на
+//!   устройстве ждёт касания. Открытую половину ключа мог показать и чужой,
+//!   поэтому и такое место не навсегда.
 
 use core::net::IpAddr;
 
@@ -28,6 +31,8 @@ struct Waiting<H> {
     handle: H,
     since: u64,
     known: bool,
+    /// Показан открытый ключ, которому вход разрешён.
+    offered: bool,
 }
 
 /// Сеансов с ограниченными ключами (`role=deploy`, `backup`, `agent`) — всех
@@ -137,7 +142,7 @@ impl<H: Copy + PartialEq> Seats<H> {
         let mut evicted = None;
         if !known && full {
             let Some(oldest) = strangers()
-                .min_by_key(|w| w.since)
+                .min_by_key(|w| (w.offered, w.since))
                 .filter(|w| now_ms.saturating_sub(w.since) >= GRACE_MS)
             else {
                 return Enter::Full;
@@ -155,8 +160,16 @@ impl<H: Copy + PartialEq> Seats<H> {
             handle,
             since: now_ms,
             known,
+            offered: false,
         });
         Enter::Yes(evicted)
+    }
+
+    /// Соединение `handle` показало ключ, которому вход разрешён.
+    pub fn offer(&mut self, handle: H) {
+        for w in self.waiting.iter_mut().flatten().filter(|w| w.handle == handle) {
+            w.offered = true;
+        }
     }
 
     /// Соединение закрыто, вошло или больше не ждёт.
@@ -172,11 +185,18 @@ impl<H: Copy + PartialEq> Seats<H> {
         }
     }
 
-    /// С адреса вошёл администратор.
-    pub fn login(&mut self, net: IpAddr) {
+    /// Адреса, с которых входили, для записи на том: последний — первым.
+    pub fn known(&self) -> impl Iterator<Item = IpAddr> {
+        self.known.iter().flatten().copied()
+    }
+
+    /// С адреса вошёл администратор; `true` — раньше его в списке не было.
+    pub fn login(&mut self, net: IpAddr) -> bool {
+        let new = !self.known.contains(&Some(net));
         let at = self.known.iter().position(|k| *k == Some(net)).unwrap_or(KNOWN - 1);
         self.known[..=at].rotate_right(1);
         self.known[0] = Some(net);
+        new
     }
 }
 
@@ -227,6 +247,24 @@ mod tests {
     }
 
     #[test]
+    fn an_offered_key_gives_way_last() {
+        let mut s = Seats::new();
+        for n in 1..=4 {
+            s.enter(ip(n), n, 0, 6);
+        }
+        s.offer(1);
+        s.offer(9); // нет такого
+        assert_eq!(s.enter(ip(5), 5, 2000, 6), Enter::Yes(Some(2)));
+        assert_eq!(s.enter(ip(6), 6, 2000, 6), Enter::Yes(Some(3)));
+        assert_eq!(s.enter(ip(7), 7, 2000, 6), Enter::Yes(Some(4)));
+        // Остальные ещё молоды, но показавшего ключ не трогают.
+        assert_eq!(s.enter(ip(8), 8, 2000, 6), Enter::Full);
+        // Показали все: уступает самый давний, навсегда места не занять.
+        (5..=7).for_each(|n| s.offer(n));
+        assert_eq!(s.enter(ip(8), 8, 2000, 6), Enter::Yes(Some(1)));
+    }
+
+    #[test]
     fn repeated_connections_do_not_take_the_reserve() {
         // Три адреса по три соединения: обработчиков у них — не больше четырёх.
         let mut s = Seats::new();
@@ -273,6 +311,8 @@ mod tests {
     #[test]
     fn recent_logins_are_remembered() {
         let mut s: Seats<u8> = Seats::new();
+        assert!(s.login(ip(77)) && !s.login(ip(77)));
+        assert!(s.known().eq([ip(77)]));
         for n in 0..20 {
             s.login(ip(n));
             s.login(ip(0));

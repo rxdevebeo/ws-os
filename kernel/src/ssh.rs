@@ -214,6 +214,7 @@ pub fn start(seed: &[u8; 32], origin: &'static str) {
     if SEED.lock().replace(Zeroizing::new(*seed)).is_some() {
         return;
     }
+    load_known();
     let public = wsos_vault::ed25519_public(seed);
     *HOST.lock() = Some((public, origin));
     tcp::init_pool_with_limit(
@@ -523,6 +524,7 @@ async fn read_exact(end: &End, mut out: &mut [u8]) -> Result<(), &'static str> {
 struct Keys {
     seed: wsos_vault::Zeroizing<[u8; 32]>,
     peer: Option<IpAddr>,
+    handle: SocketHandle,
 }
 
 impl wsos_sshmon::Keys for Keys {
@@ -535,7 +537,11 @@ impl wsos_sshmon::Keys for Keys {
     }
 
     fn authorized(&self, key: &[u8; 32]) -> bool {
-        crate::keys::authorized(key, self.peer)
+        let ok = crate::keys::authorized(key, self.peer);
+        if ok {
+            UNAUTH.lock().offer(self.handle);
+        }
+        ok
     }
 
     fn verify(
@@ -562,6 +568,7 @@ async fn requests(control: &End, state: &State) -> Result<(), &'static str> {
     let keys = Keys {
         seed: wsos_vault::Zeroizing::new(**SEED.lock().as_ref().ok_or("no host key")?),
         peer: state.peer,
+        handle: state.handle,
     };
     let mut monitor = Monitor::new();
     let mut header = [0u8; HEADER];
@@ -602,6 +609,32 @@ fn violation(what: &'static str) -> &'static str {
     "ssh process stopped"
 }
 
+/// Адреса, с которых входил администратор: им оставлены места и после
+/// перезагрузки, когда чужие заняли бы все остальные.
+const KNOWN_FILE: &str = "ssh-known";
+
+async fn save_known() {
+    let render = || {
+        let seats = UNAUTH.lock();
+        seats.known().fold(String::new(), |s, a| s + &alloc::format!("{a}\n")).into_bytes()
+    };
+    // Не вышло — список останется до перезагрузки, как прежде.
+    let _ = crate::volume::write_kernel_file(KNOWN_FILE, render).await;
+}
+
+fn load_known() {
+    let Some(text) = crate::volume::kernel_file(KNOWN_FILE) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&text);
+    let mut seats = UNAUTH.lock();
+    // Последний вошедший записан первым.
+    let mut all: Vec<IpAddr> = text.lines().filter_map(|l| l.parse().ok()).collect();
+    while let Some(net) = all.pop() {
+        seats.login(net);
+    }
+}
+
 fn logged_in(state: &State, key: [u8; 32]) -> Result<(), &'static str> {
     // Права — нынешние: `revoked` закроет сеанс, если они сменятся.
     let rights = crate::keys::admit(&key, state.peer).map_err(|_| "key no longer accepted")?;
@@ -628,7 +661,11 @@ fn logged_in(state: &State, key: [u8; 32]) -> Result<(), &'static str> {
         seats.leave(state.handle);
         // Резерв — администратору: адресу ограниченного ключа он не положен.
         if let Some(a) = state.peer.filter(|_| !state.limited.get()) {
-            seats.login(wsos_web::admission::client_net(a));
+            let new = seats.login(wsos_web::admission::client_net(a));
+            // Без ключа хранилища тому не писать: запись всё равно отвергнут.
+            if new && crate::volume::mounted() && !crate::vaultkey::locked() {
+                crate::executor::spawn(save_known());
+            }
         }
     }
     metrics::SSH_LOGINS.inc();
