@@ -178,6 +178,13 @@ impl<A> Load<A> {
 /// обычного начального — около полутора секунд, меньше срока в очереди.
 const STALL_US: u64 = 100_000;
 
+/// Столько после паузы автомата пробу ждут от адреса с недавним успехом.
+/// Иначе её каждый раз забирал бы тот, чьи запросы и вызывают ошибки, и два
+/// таких адреса держали бы программу закрытой для всех.
+const PROBE_WAIT_US: u64 = 500_000;
+/// Адресов с недавним успехом.
+const TRUSTED: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct Controller<A> {
     cfg: Config,
@@ -204,6 +211,8 @@ pub struct Controller<A> {
     /// Адрес ошибок текущей серии и были ли в ней другие адреса (С9).
     fail_from: Option<A>,
     fail_multi: bool,
+    /// Кому программа недавно ответила, последний — в конце; ошибка убирает.
+    trusted: Vec<A>,
     /// Билеты, чьё состояние изменилось (пущены, сняты): их задачи надо
     /// разбудить; забирает [`Controller::take_woken`].
     woken: Vec<Ticket>,
@@ -230,6 +239,7 @@ impl<A: Copy + Eq> Controller<A> {
             next: 1,
             fail_from: None,
             fail_multi: false,
+            trusted: Vec::new(),
             woken: Vec::new(),
             refused: Vec::new(),
         }
@@ -419,6 +429,16 @@ impl<A: Copy + Eq> Controller<A> {
 
     fn enter(&mut self, addr: A, upload: bool, now: u64) -> Admit {
         self.pump(now);
+        if let BreakerState::Open { until, .. } = self.breaker.state()
+            && (until..until + PROBE_WAIT_US).contains(&now)
+            && !self.trusted.is_empty()
+            && !self.trusted.contains(&addr)
+        {
+            return Admit::Reject {
+                reason: Reason::Breaker,
+                retry_after_s: 1,
+            };
+        }
         let probe = match self.breaker.check(now) {
             Ok(p) => p,
             // Пробой стала загрузка, и её тело ещё идёт: клиент по капле
@@ -700,6 +720,13 @@ impl<A: Copy + Eq> Controller<A> {
             match outcome {
                 Outcome::Ok { rtt_us } => {
                     (self.moved_us, self.failing) = (now, false);
+                    if self.trusted.last() != Some(&r.addr) {
+                        self.trusted.retain(|a| *a != r.addr);
+                        if self.trusted.len() == TRUSTED {
+                            self.trusted.remove(0);
+                        }
+                        self.trusted.push(r.addr);
+                    }
                     self.limit.on_sample(rtt_us, inflight, now);
                     if current {
                         self.fail_from = None;
@@ -709,6 +736,7 @@ impl<A: Copy + Eq> Controller<A> {
                 }
                 Outcome::Failed => {
                     self.failing = true;
+                    self.trusted.retain(|a| *a != r.addr);
                     self.limit.on_drop();
                     if current {
                         match self.fail_from {

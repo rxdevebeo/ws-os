@@ -91,11 +91,15 @@ pub fn client_key(ip: IpAddr) -> u64 {
 /// - Новый адрес занимает пустое место окна или место простаивающего
 ///   адреса — того, чьё ведро уже наполнилось бы до краёв даже из пустого
 ///   (`now - last ≥ burst / rate`): вытеснение ничего не прощает.
+/// - Сетям одного блока /48 IPv6 — не больше половины окна
+///   ([`RateTable::NET_MOST`]): одного такого блока, а его дают каждому,
+///   хватило бы на все места, и новые посетители делили бы общее ведро.
 /// - Если в окне только активные адреса, новый адрес берёт жетон из общего
 ///   ведра переполнения: перебор множества адресов не обнуляет вёдра
 ///   знакомых клиентов, а суммарный поток новых адресов ограничен.
 pub struct RateTable {
-    slots: alloc::vec::Vec<Option<(u64, TokenBucket, u128)>>,
+    /// Адрес, его ведро и порты программ, которым достались его запросы.
+    slots: alloc::vec::Vec<Option<(u64, TokenBucket, [u16; 8])>>,
     salt: u64,
     overflow: TokenBucket,
 }
@@ -112,6 +116,8 @@ pub enum Slot {
 impl RateTable {
     /// Мест в окне поиска.
     pub const PROBE: usize = 8;
+    /// Мест в окне, которые занимают сети одного блока /48.
+    pub const NET_MOST: usize = 4;
     /// Во сколько раз общее ведро переполнения больше ведра адреса.
     pub const OVERFLOW_FACTOR: u64 = 4;
 
@@ -169,15 +175,19 @@ impl RateTable {
         let mask = self.slots.len() - 1;
         let home = self.home(addr);
         let mut free = None;
+        let is_v6 = addr >> 32 != 0xFFFF_FFFF;
+        let mut kin = 0;
         for k in 0..Self::PROBE {
             let i = (home + k) & mask;
             match &mut self.slots[i] {
                 Some((a, bucket, _)) if *a == addr => {
                     return (Slot::Own, bucket.take(now_us, rate, burst));
                 }
-                Some((_, bucket, _)) => {
-                    if free.is_none() && idle(bucket, now_us, rate, burst) {
-                        free = Some(i);
+                Some((a, bucket, _)) => {
+                    if idle(bucket, now_us, rate, burst) {
+                        free = free.or(Some(i));
+                    } else {
+                        kin += usize::from(is_v6 && *a >> 16 == addr >> 16);
                     }
                 }
                 None => {
@@ -187,11 +197,11 @@ impl RateTable {
                 }
             }
         }
-        match free {
+        match free.filter(|_| kin < Self::NET_MOST) {
             Some(i) => {
                 let mut bucket = TokenBucket::full(burst, now_us);
                 let r = bucket.take(now_us, rate, burst);
-                self.slots[i] = Some((addr, bucket, 0));
+                self.slots[i] = Some((addr, bucket, [0; 8]));
                 (Slot::Own, r)
             }
             None => {
@@ -227,7 +237,11 @@ impl RateTable {
         if let Some(i) = self.find(addr)
             && let Some(s) = &mut self.slots[i]
         {
-            s.2 |= Self::bit(port);
+            // Прежние уступают: последний — первым.
+            if !s.2.contains(&port) {
+                s.2.rotate_right(1);
+                s.2[0] = port;
+            }
         }
     }
 
@@ -235,12 +249,7 @@ impl RateTable {
     pub fn visited(&self, addr: u64, port: u16) -> bool {
         self.find(addr)
             .and_then(|i| self.slots[i].as_ref())
-            .is_some_and(|s| s.2 & Self::bit(port) != 0)
-    }
-
-    /// Порты программ идут подряд: у 128 соседних биты разные.
-    fn bit(port: u16) -> u128 {
-        1 << (port % 128)
+            .is_some_and(|s| port != 0 && s.2.contains(&port))
     }
 
     /// Занятых мест.
@@ -364,6 +373,27 @@ mod tests {
         );
     }
 
+    /// Ключи IPv4: сети одного блока /48 IPv6 делили бы свою долю.
+    const V4: u64 = 0xFFFF_FFFF_0000_0000;
+
+    /// Один блок /48 не занимает таблицу: новым посетителям место есть.
+    #[test]
+    fn one_ipv6_block_leaves_room_for_others() {
+        let mut t = RateTable::new(1024, 0x1234_5678);
+        let block = 0x2001_0db8_0001_0000u64;
+        for net in 0..65_536 {
+            let _ = t.take(block | net, 1_000, 1, 5);
+        }
+        let own = |t: &mut RateTable, key: u64| t.take(key, 1_000, 1, 5) == (Slot::Own, Ok(()));
+        let visitors = 200;
+        let v4 = (0..visitors).filter(|&i| own(&mut t, 0xFFFF_FFFF_0A00_0000 | (i * 7919)));
+        assert!(v4.count() as u64 >= visitors * 9 / 10);
+        // IPv4 одной сети /16 — разные клиенты.
+        let mut t = RateTable::new(64, 5);
+        let near = (0..32).filter(|&i| own(&mut t, 0xFFFF_FFFF_0A00_0000 | i));
+        assert!(near.count() >= 30);
+    }
+
     #[test]
     fn a_program_knows_only_its_own_clients() {
         let mut t = RateTable::new(64, 5);
@@ -372,7 +402,9 @@ mod tests {
         let _ = t.take(7, 1, 20, 40);
         t.visit(7, 3000);
         assert!(t.visited(7, 3000));
-        assert!(!t.visited(7, 3001) && !t.visited(8, 3000));
+        assert!(!t.visited(7, 3001) && !t.visited(8, 3000) && !t.visited(7, 0));
+        // Порт, отличный на 128, — другая программа.
+        assert!(!t.visited(7, 3128));
         let _ = t.take(7, 2, 20, 40);
         assert!(t.visited(7, 3000));
     }
@@ -414,18 +446,18 @@ mod tests {
         let mut t = RateTable::new(8, 1);
         let (rate, burst) = (10, 10);
         for a in 0..100u64 {
-            assert!(t.take(a, 0, rate, burst).1.is_ok() || a >= 8);
+            assert!(t.take(V4 | a, 0, rate, burst).1.is_ok() || a >= 8);
         }
         assert!(t.len() <= t.capacity());
         // Таблица (8 мест) полна активными: следующий — в общее ведро.
-        assert_eq!(t.take(500, 1, rate, burst).0, Slot::Overflow);
+        assert_eq!(t.take(V4 | 500, 1, rate, burst).0, Slot::Overflow);
         // Через burst/rate = 1 с все простаивают: новые адреса получают своё
         // ведро на их местах.
         for a in 1000..1008u64 {
-            assert_eq!(t.take(a, 1_000_001, rate, burst), (Slot::Own, Ok(())));
+            assert_eq!(t.take(V4 | a, 1_000_001, rate, burst), (Slot::Own, Ok(())));
         }
         // Адрес на своём месте узнаётся.
-        assert_eq!(t.take(1007, 1_000_002, rate, burst), (Slot::Own, Ok(())));
+        assert_eq!(t.take(V4 | 1007, 1_000_002, rate, burst), (Slot::Own, Ok(())));
     }
 
     #[test]
@@ -439,7 +471,7 @@ mod tests {
         }
         // Исчерпанное ведро таким и осталось.
         assert!(matches!(t.take(7, 1, 1, 5), (Slot::Own, Err(_))));
-        let own = (100..5100).filter(|&a| t.take(a, 1, 1, 5).0 == Slot::Own).count();
+        let own = (100..5100).filter(|&a| t.take(V4 | a, 1, 1, 5).0 == Slot::Own).count();
         // Окно поиска короткое: единицам места может не найтись.
         assert!(own > 4900, "{own}");
     }

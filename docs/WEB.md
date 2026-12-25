@@ -242,7 +242,7 @@ a reboot and each machine has its own.
 | --- | --- | --- |
 | Request body | 64 MiB, then 413 | `client_max_body_size` |
 | Time to answer | 30 s, then 504 | `proxy_read_timeout`, `gateway_deadline_ms` |
-| Requests from one address | 20 per second, then 429 | `limit_req`, `gateway_rate_per_ip` |
+| Requests from one address | 200 per second, then 429 | `limit_req`, `gateway_rate_per_ip` |
 | Connections from one address | 48 to 512, by memory | `limit_conn`, `gateway_conns_per_ip` |
 | Request headers | 16 KiB, 100 fields, 5 s, then 431 | fixed |
 | Idle connection of a client | 75 s | `gateway_keepalive_s` |

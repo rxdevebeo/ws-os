@@ -301,6 +301,35 @@ fn breaker_opens_and_probes() {
     assert!(matches!(c.breaker(), BreakerState::Closed { .. }));
 }
 
+/// Двое, чьи запросы ломают программу, не забирают каждую пробу: сначала её
+/// ждут от того, кому программа отвечала.
+#[test]
+fn the_probe_goes_first_to_an_address_that_was_answered() {
+    let mut c: Controller<u8> = Controller::new(cfg(4));
+    let go = |a: Admit| match a {
+        Admit::Go(t) => t,
+        other => panic!("{other:?}"),
+    };
+    let t = go(c.admit(3, 0));
+    c.finish(t, 0, Outcome::Ok { rtt_us: 100 });
+    for who in [1, 2, 1] {
+        let t = go(c.admit(who, 0));
+        c.finish(t, 0, Outcome::Failed);
+    }
+    let refused = |a: Admit| matches!(a, Admit::Reject { reason: Reason::Breaker, .. });
+    assert!(refused(c.admit(1, 600)) && refused(c.admit(2, 600)));
+    let t = go(c.admit(3, 700));
+    c.finish(t, 800, Outcome::Ok { rtt_us: 100 });
+    assert!(matches!(c.breaker(), BreakerState::Closed { .. }));
+    // Знакомый не пришёл — проба любому, ждать без конца нельзя.
+    for who in [1, 2, 1] {
+        let t = go(c.admit(who, 1000));
+        c.finish(t, 1000, Outcome::Failed);
+    }
+    assert!(refused(c.admit(1, 2000)));
+    go(c.admit(1, 600_000));
+}
+
 #[test]
 fn a_restarted_upstream_closes_the_breaker() {
     let (mut c, old) = opened_with_old_request();
