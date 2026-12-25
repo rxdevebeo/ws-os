@@ -300,7 +300,16 @@ pub struct Monitor {
     started: bool,
     /// Подписей ключом хоста за соединение.
     signatures: u32,
+    /// Ключ хоста отдан: второй раз он исправному процессу не нужен.
+    host_key: bool,
+    /// Вопросов о ключах до входа.
+    queries: u32,
 }
+
+/// Вопросов о разрешённых ключах на соединение — не больше: отказы считает
+/// ядро, а на «да» захваченный процесс спрашивал бы без конца, и каждый ответ
+/// стоит ядру процессора. Клиент подписывает первым же разрешённым ключом.
+pub const MAX_QUERIES: u32 = 32;
 
 /// Подписей ключом хоста на соединение — не больше: смена ключей шифра идёт
 /// раз в гигабайт-другой (RFC 4253, 9), а захваченный процесс после входа
@@ -326,7 +335,12 @@ impl Monitor {
             return Err("authentication after login");
         }
         Ok(match request {
-            Request::HostKey => Step::Reply(Reply::HostKey(keys.host_key())),
+            Request::HostKey => {
+                if core::mem::replace(&mut self.host_key, true) {
+                    return Err("second host key request");
+                }
+                Step::Reply(Reply::HostKey(keys.host_key()))
+            }
             Request::Sign(h) => {
                 // До входа — одна подпись на соединение: захваченный процесс
                 // анонима не получает ключ хоста в пользование. После входа
@@ -343,6 +357,10 @@ impl Monitor {
                 Step::Reply(Reply::Signature(keys.sign(h)))
             }
             Request::Query(k) => {
+                self.queries += 1;
+                if self.queries > MAX_QUERIES {
+                    return Err("too many key queries");
+                }
                 if keys.authorized(k) {
                     Step::Reply(Reply::Verdict(true))
                 } else {

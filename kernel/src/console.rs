@@ -187,6 +187,7 @@ commands:
   boot crash   the whole kernel failure report of the previous boot
   boot clear   reset the counters, hide the failure report; in recovery mode start the programs
                (--no-volume: start without the data volume)
+               (--lost: start although system files of the volume are lost)
   boot confirm this boot is good now (otherwise when healthy after 5 min)
   release      signed releases: slots, which is running, trial boots
   release manifest  the manifest in effect, as is
@@ -360,6 +361,8 @@ async fn shell_loop(out: &mut Out<'_, '_>) -> Result<(), ()> {
                 return Ok(());
             }
         };
+        // Ввод, который уже пришёл, читается без ожидания.
+        crate::user::yield_now().await;
         for &b in &buf[..n] {
             // Стрелки и прочие ESC-последовательности (ESC [ X) пропускаются.
             if escape > 0 {
@@ -506,43 +509,66 @@ fn record(out: &Out<'_, '_>, kind: &str, command: &str) {
     crate::audit::record(kind, &text);
 }
 
-/// Отказов одного ключа в журнале за минуту: дальше — только число. Ключ с
-/// узкими правами не вытесняет чужие записи (аудит 21 декабря 2026, У-6).
-const DENIED_PER_MIN: u32 = 20;
+/// Записи, которых один ключ даёт журналу сколько угодно, ничего не меняя.
+/// Сверх предела за минуту — только число: ключ с узкими правами не вытесняет
+/// чужие записи (аудит 21 декабря 2026, У-6).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Often {
+    /// Отказ в правах.
+    Denied,
+    /// Команда, которая только читает, или не команда вовсе.
+    Read,
+}
 
-struct Denied {
+impl Often {
+    fn per_minute(self) -> u32 {
+        match self {
+            Self::Denied => 20,
+            Self::Read => 60,
+        }
+    }
+}
+
+struct Seen {
     key: [u8; 32],
+    what: Often,
     minute: u64,
     count: u32,
 }
 
-static DENIED: crate::sync::IrqMutex<alloc::vec::Vec<Denied>> =
-    crate::sync::IrqMutex::new("console denied", alloc::vec::Vec::new());
+static SEEN: crate::sync::IrqMutex<alloc::vec::Vec<Seen>> =
+    crate::sync::IrqMutex::new("console records", alloc::vec::Vec::new());
 
-fn record_denied(out: &Out<'_, '_>, command: &str) {
-    let Some(key) = out.key else {
-        return record(out, "ssh-denied", command);
+fn record_often(out: &Out<'_, '_>, what: Often, command: &str) {
+    let (kind, more, name) = match what {
+        Often::Denied => ("ssh-denied", "ssh-denied-more", "refused"),
+        Often::Read => ("ssh-command", "ssh-command-more", "reading"),
     };
+    let Some(key) = out.key else {
+        return record(out, kind, command);
+    };
+    let most = what.per_minute();
     let minute = time::uptime_us() / 60_000_000;
     let (count, skipped) = {
-        let mut all = DENIED.lock();
+        let mut all = SEEN.lock();
         let mut skipped = 0;
         // Прошлые минуты забываются: ключей в списке — не больше, чем
-        // получило отказ за последнюю.
+        // дало записи за последнюю.
         all.retain(|d| {
-            if d.key == key && d.minute != minute {
-                skipped = d.count.saturating_sub(DENIED_PER_MIN);
+            if d.key == key && d.what == what && d.minute != minute {
+                skipped = d.count.saturating_sub(most);
             }
             d.minute == minute
         });
-        match all.iter_mut().find(|d| d.key == key) {
+        match all.iter_mut().find(|d| d.key == key && d.what == what) {
             Some(d) => {
                 d.count += 1;
                 (d.count, skipped)
             }
             None => {
-                all.push(Denied {
+                all.push(Seen {
                     key,
+                    what,
                     minute,
                     count: 1,
                 });
@@ -553,12 +579,12 @@ fn record_denied(out: &Out<'_, '_>, command: &str) {
     if skipped > 0 {
         record(
             out,
-            "ssh-denied-more",
-            &alloc::format!("{skipped} refused commands of this key were not recorded"),
+            more,
+            &alloc::format!("{skipped} {name} commands of this key were not recorded"),
         );
     }
-    if count <= DENIED_PER_MIN {
-        record(out, "ssh-denied", command);
+    if count <= most {
+        record(out, kind, command);
     }
 }
 
@@ -574,8 +600,14 @@ async fn run(out: &mut Out<'_, '_>, command: &str) -> Result<u32, ()> {
     // Запись о команде — после проверки прав: отказ пишется своей записью.
     let admitted = match permit(out, command) {
         Ok(()) => {
-            record(out, "ssh-command", command);
-            match commands::parse(command) {
+            let parsed = commands::parse(command);
+            match &parsed {
+                Ok(call) if call.command.effect != commands::Effect::Read => {
+                    record(out, "ssh-command", command);
+                }
+                _ => record_often(out, Often::Read, command),
+            }
+            match parsed {
                 Ok(_) if !clean => Err("control or invisible characters in the command".into()),
                 // Смотреть, чего ждёт остановка, можно.
                 Ok(call)
@@ -650,7 +682,7 @@ fn admit(out: &Out<'_, '_>, command: &str) -> Result<Call, Refusal> {
 /// действуют сразу.
 fn permit(out: &Out<'_, '_>, command: &str) -> Result<(), Refusal> {
     let refuse = |code: Code, why: String| {
-        record_denied(out, command);
+        record_often(out, Often::Denied, command);
         Err(code.with(why))
     };
     if let Some(k) = out.key {
@@ -742,7 +774,7 @@ async fn spend(out: &Out<'_, '_>, call: &Call) -> Result<(), Refusal> {
     }
     let done = crate::keylimits::spend(&key, call.command).await;
     if done.is_err() {
-        record_denied(out, &call.line);
+        record_often(out, Often::Denied, &call.line);
     }
     done
 }
@@ -1044,12 +1076,18 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         Id::BootCrash => text = crate::crash::text(0),
         Id::BootConfirm => text = to_end(crate::boot::confirm_console()).await?,
         Id::BootClear => {
-            let no_volume = match args[..] {
-                [] => false,
-                ["--no-volume"] => true,
+            let (no_volume, lost) = match args[..] {
+                [] => (false, false),
+                ["--no-volume"] => (true, false),
+                ["--lost"] => (false, true),
                 _ => return Err(misuse()),
             };
-            text = to_end(crate::boot::clear(no_volume)).await?;
+            // Вместе с файлом пропали отзывы и карантин: это не решение ключа
+            // с узкими правами.
+            if lost && rights(out, "boot clear --lost").role != Role::Admin {
+                return Err(Code::Denied.with("boot clear --lost is for a key with role=admin").into());
+            }
+            text = to_end(crate::boot::clear(no_volume, lost)).await?;
         }
         // Заданное сейчас сменилось бы прежним, когда введут запасной ключ.
         Id::AuditRekey

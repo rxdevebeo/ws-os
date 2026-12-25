@@ -45,6 +45,7 @@ use wsos_tmpfs::Kind as TreeKind;
 pub mod archive;
 mod commit;
 mod disks;
+mod listed;
 mod names;
 mod slices;
 mod upkeep;
@@ -210,6 +211,118 @@ fn was_damaged(id: u32) -> bool {
     DAMAGED.lock().iter().any(|(d, _, _)| *d == id)
 }
 
+/// Записанные на том служебные файлы ([`listed`]).
+static LISTED: IrqMutex<Option<listed::Listed>> = IrqMutex::new("listed kernel files", None);
+static LOST: IrqMutex<listed::Lost> = IrqMutex::new(
+    "lost kernel files",
+    listed::Lost { programs: Vec::new(), login: Vec::new() },
+);
+
+fn reset_mark() -> String {
+    crate::apps::get().and_then(|m| m.rules_reset.clone()).unwrap_or_default()
+}
+
+/// Сверяет служебные файлы со списком записанных. Зовётся, когда известен
+/// ключ их подписи: после `vaultkey::init` (`fresh` — ключ сделан сейчас) и
+/// когда заперший машину ключ открылся.
+pub fn check_listed(fresh: bool) {
+    if !mounted() || crate::vaultkey::locked() {
+        return;
+    }
+    let read = |name: &str| kernel_file(name).and_then(|t| listed::Listed::parse(&t));
+    let mut found = read(listed::FILE);
+    if let Some(other) = read(crate::boot::FILE) {
+        match &mut found {
+            Some(l) => {
+                l.add(other.names.iter().map(String::as_str));
+            }
+            None => found = Some(other),
+        }
+    }
+    // Том прежнего ядра списка не знает, но его счётчик загрузок подписан.
+    let sealed = crate::vaultkey::enforced() && !fresh && kernel_file(crate::boot::FILE).is_none();
+    let lost = listed::lost(found.as_ref(), |n| kernel_file(n).is_some(), &reset_mark(), sealed);
+    for name in lost.programs.iter().chain(&lost.login) {
+        log!(
+            "volume",
+            "ERROR: {KERNEL_DIR}{name} was written on this volume and is lost or changed past the kernel"
+        );
+        crate::audit::record("volume-file-lost", name);
+    }
+    *LISTED.lock() = found;
+    *LOST.lock() = lost;
+}
+
+/// Почему программам нельзя запускаться: пропали запреты с тома.
+pub fn lost_refusal() -> Option<String> {
+    let lost = LOST.lock();
+    (!lost.programs.is_empty()).then(|| {
+        alloc::format!(
+            "system files of the volume are lost: {} (revoked keys, epochs or quarantine may be in them): restore the volume, or accept the loss with ssh HOST boot clear --lost",
+            lost.programs.join(", ")
+        )
+    })
+}
+
+/// Пропавшие файлы, без которых не решить, кого пускать на консоль.
+pub fn lost_login() -> Option<String> {
+    let lost = LOST.lock();
+    (!lost.login.is_empty()).then(|| lost.login.join(", "))
+}
+
+/// Администратор принял потерю: список — из того, что на томе есть.
+pub async fn accept_lost() -> Result<(), i64> {
+    may_write(listed::FILE)?;
+    let _turn = KERNEL_WRITES.lock().await;
+    let old = LISTED.lock().take();
+    let r = put_kernel_files(Vec::new()).await;
+    if r.is_err() {
+        *LISTED.lock() = old;
+    } else {
+        *LOST.lock() = listed::Lost::default();
+    }
+    r
+}
+
+/// Список вместе с файлами `new`, которые сейчас пишутся; `None` — в нём уже
+/// всё есть.
+fn listing(new: &[&str]) -> Option<listed::Listed> {
+    let old = LISTED.lock().clone();
+    let mut list = old.clone().unwrap_or_default();
+    list.set_reset(reset_mark(), |n| kernel_file(n).is_some());
+    if old.is_none() {
+        let names: Vec<String> = KERNEL_FILES.lock().iter().map(|(n, _)| n.clone()).collect();
+        list.add(names.iter().map(String::as_str).filter(|n| !unsigned(n) && kernel_file(n).is_some()));
+    }
+    list.add(new.iter().copied().filter(|n| !unsigned(n)));
+    (old.as_ref() != Some(&list)).then_some(list)
+}
+
+/// Ставит список в память: на диск он попадёт с ближайшей фиксацией.
+pub fn place_listing() -> Result<(), i64> {
+    let Some(list) = listing(&[]) else { return Ok(()) };
+    let mut text = list.render().into_bytes();
+    seal(listed::FILE, &mut text);
+    place_kernel_file(listed::FILE, &text)
+}
+
+/// Есть ли служебный файл, подписанный не нынешним ключом.
+pub fn sealed_by_another() -> bool {
+    let names: Vec<String> = KERNEL_FILES.lock().iter().map(|(n, _)| n.clone()).collect();
+    names.iter().filter(|n| !unsigned(n)).any(|name| {
+        let Some(Some(mut data)) = kernel_raw(name) else {
+            return false;
+        };
+        let signed = cut_seal(&mut data.clone()).is_some();
+        signed && unseal(name, &mut data) != Seal::Valid
+    })
+}
+
+/// Строки списка для файла счётчика загрузок: вторая копия.
+pub fn listed_text() -> String {
+    LISTED.lock().as_ref().map(listed::Listed::render).unwrap_or_default()
+}
+
 /// Подпись служебного файла в его конце: метка и HMAC-SHA256 имени и
 /// содержимого ключом от секрета `vault/key`. Суммы тома говорят о
 /// целости, а не о том, кто писал: без подписи строка `add ssh-ed25519 …`,
@@ -367,7 +480,15 @@ pub async fn restart_kernel_files(
 ) -> Result<(), i64> {
     let _turn = KERNEL_WRITES.lock().await;
     let mut new = Vec::new();
+    let mut list = listed::Listed { reset: reset_mark(), ..listed::Listed::default() };
+    list.add(kept.iter().map(|(name, _)| *name));
+    let mut index = list.render().into_bytes();
+    seal(listed::FILE, &mut index);
+    new.push((String::from(listed::FILE), MemFile::new(&index).map_err(|_| -12)?));
     for (name, mut data) in kept {
+        if name == crate::boot::FILE {
+            data = listed::without(&data);
+        }
         seal(name, &mut data);
         new.push((String::from(name), MemFile::new(&data).map_err(|_| -12)?));
     }
@@ -386,6 +507,8 @@ pub async fn restart_kernel_files(
         *KERNEL_FILES.lock() = old;
     } else {
         REFUSED.lock().clear();
+        *LISTED.lock() = Some(list);
+        *LOST.lock() = listed::Lost::default();
     }
     r
 }
@@ -404,6 +527,14 @@ async fn replace_kernel_files(data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
 }
 
 async fn put_kernel_files(mut data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
+    // Запертой машине список подписать нечем.
+    let list = match crate::vaultkey::locked() {
+        true => None,
+        false => listing(&data.iter().map(|(name, _)| *name).collect::<Vec<_>>()),
+    };
+    if let Some(list) = &list {
+        data.push((listed::FILE, list.render().into_bytes()));
+    }
     let mut new = Vec::with_capacity(data.len());
     for (name, data) in &mut data {
         if !unsigned(name) {
@@ -430,6 +561,9 @@ async fn put_kernel_files(mut data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
         REFUSED
             .lock()
             .retain(|n| !new.iter().any(|(name, _)| n == name));
+        if list.is_some() {
+            *LISTED.lock() = list;
+        }
     } else {
         let mut files = KERNEL_FILES.lock();
         for ((name, new), old) in new.iter().zip(old) {

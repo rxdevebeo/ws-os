@@ -34,6 +34,9 @@ const PERIOD_US: u64 = 30_000_000;
 const POLL_MS: u64 = 1_000;
 /// Треть кольца: за [`POLL_MS`] остальное не заполнится.
 const BATCH: u64 = serial::RING_SIZE as u64 / 3;
+/// Владелец кусков защищённого журнала: строки ядра, которые вызывает кто
+/// угодно (входы, отказы, команды узкого ключа), его не вытесняют.
+const JOURNAL: Owner = Owner::MAX;
 /// Записей подряд, после которых процессор — другим задачам.
 const TURN_RECORDS: u32 = 64;
 
@@ -50,11 +53,14 @@ struct Writer {
 }
 
 impl Writer {
-    /// Владелец записи: ядро — 0, программы и задания — по месту в
+    /// Владелец записи: ядро — 0, журнал — [`JOURNAL`], программы и задания — по месту в
     /// манифесте. Программ больше, чем мест на половину файла, — делят.
     fn owner(&self, record: &Record) -> Owner {
         let Some(name) = output_of(record) else {
-            return 0;
+            return match record.subsystem {
+                "audit" => JOURNAL,
+                _ => 0,
+            };
         };
         let owners = (self.slots.len() / 2).min(64);
         if owners < 2 {

@@ -121,7 +121,7 @@ impl Saved {
 
     fn render(&self) -> Vec<u8> {
         let crashes: Vec<String> = self.crashes.iter().map(|t| alloc::format!("{t}")).collect();
-        alloc::format!(
+        (alloc::format!(
             "# WS-OS: boot attempts not yet confirmed (boot.rs)\nimage {}\nattempts {}\nclean {}\ncrashes {}\nrolledback {}\nssh_port {}\n",
             self.image,
             self.attempts,
@@ -129,7 +129,7 @@ impl Saved {
             crashes.join(","),
             self.rolled_back.join(","),
             self.ssh_port
-        )
+        ) + &crate::volume::listed_text())
         .into_bytes()
     }
 }
@@ -1184,9 +1184,21 @@ pub fn text() -> String {
     t
 }
 
-/// Команда консоли `boot clear [--no-volume]`: счётчики 0; в режиме
+/// Команда консоли `boot clear [--no-volume|--lost]`: счётчики 0; в режиме
 /// восстановления — запустить программы.
-pub async fn clear(no_volume: bool) -> Result<String, Refusal> {
+pub async fn clear(no_volume: bool, lost: bool) -> Result<String, Refusal> {
+    if lost {
+        let Some(why) = crate::volume::lost_refusal() else {
+            return Err(Code::Failed.with("no system files of the volume are lost"));
+        };
+        crate::audit::record("boot", &alloc::format!("clear --lost: {why}"));
+        if let Err(e) = crate::volume::accept_lost().await {
+            return Err(Code::Failed.with(alloc::format!("the volume is not written (error {e}): nothing changed")));
+        }
+        return Ok(String::from(
+            "the loss is accepted: programs start; set quarantine, rules and revocations again\n",
+        ));
+    }
     if recovery() && REASON.load(Ordering::Acquire) == REASON_NO_VOLUME && !no_volume {
         return Err(Code::Failed.with(
             "no data volume: programs would write /data in memory and lose it on reboot; boot clear --no-volume starts them anyway",

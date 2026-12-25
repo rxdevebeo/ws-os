@@ -313,7 +313,7 @@ commands! {
     Cache "cache" "" Restart Read Nothing Agent Text;
     Purge "purge" "[soft] /PATH | /PREFIX* | all" Restart Undo Nothing Approve Outcome;
     BootConfirm "boot confirm" "" Restart Final Nothing Approve Outcome;
-    BootClear "boot clear" "[--no-volume]" Restart Final Programs Approve Outcome;
+    BootClear "boot clear" "[--no-volume|--lost]" Restart Final Programs Approve Outcome;
 
     BootCrash "boot crash" "" Diag Read Nothing Agent Text;
     LogWarnings "log warnings" "" Diag Read Nothing Agent Text;

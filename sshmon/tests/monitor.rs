@@ -133,6 +133,20 @@ fn one_host_signature_before_login() {
     assert!(m.request(Request::Sign(&[2; 32]), &host).is_err());
 }
 
+/// Запросы с ответом «да» стоят ядру работы, а отказов среди них нет.
+#[test]
+fn answered_requests_are_counted() {
+    let (host, client) = setup();
+    let mut m = Monitor::new();
+    assert!(m.request(Request::HostKey, &host).is_ok());
+    assert!(m.request(Request::HostKey, &host).is_err());
+    let key = client.verifying_key().to_bytes();
+    for _ in 0..MAX_QUERIES {
+        assert!(m.request(Request::Query(&key), &host).is_ok());
+    }
+    assert!(m.request(Request::Query(&key), &host).is_err());
+}
+
 /// После входа — смены ключей, но не без счёта (аудит 2026-12-16, M13).
 #[test]
 fn host_signatures_after_login_are_counted() {

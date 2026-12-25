@@ -42,6 +42,7 @@ const NOT_IMPORTED: [&str; 6] = [
     crate::logfile::NAME,
     crate::accesslog::NAME,
     crate::vaultkey::FILE,
+    super::listed::FILE,
 ];
 /// Границы отката (`apps::floor_refusal`): из архива — только не ниже
 /// нынешних, иначе архив снимал бы защиту от старого подписанного выпуска.

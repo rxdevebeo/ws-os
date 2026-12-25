@@ -146,12 +146,23 @@ fn file() -> Option<Result<KeyFile, &'static str>> {
 /// Открывает ключ или делает его при первой загрузке. Зовётся после
 /// монтирования тома и до всех, кому нужны секреты.
 pub fn init() {
+    let fresh = file().is_none();
+    start();
+    volume::check_listed(fresh);
+}
+
+fn start() {
     if !volume::mounted() {
         return image("no data volume");
     }
     let measured = tpm::measured();
     match (file(), measured) {
         (None, Err(why)) => image(why),
+        // Файлы подписаны ключом, которого больше нет: новый ключ снял бы и
+        // запреты из них.
+        (None, Ok(_)) if volume::sealed_by_another() => {
+            lock("the file with its copies is lost (only vault reset helps)");
+        }
         (None, Ok(values)) => match create(&values) {
             Ok(()) => {}
             Err(e) => image(alloc::format!("the TPM cannot be used: {e}")),
@@ -273,6 +284,8 @@ fn create(values: &[[u8; 32]; 4]) -> Result<(), String> {
     let (key, file) = tpm::block_on(fresh(values))?;
     volume::place_kernel_file(FILE, &file.encode()).map_err(|_| "no memory")?;
     set(Mode::Open, Some(key), "");
+    // В той же фиксации, что и ключ: дальше список обязан быть.
+    volume::place_listing().map_err(|_| "no memory")?;
     log!(
         "vault",
         "first boot: a new vault key is made and sealed in the TPM"
@@ -672,6 +685,7 @@ pub fn unverified(name: &str, data: Vec<u8>) -> Option<Vec<u8>> {
 /// Программы, ждущие секретов, запускаются сами. Сделанное с консоли, пока
 /// машина была заперта, остаётся и пишется на том.
 async fn activate() {
+    volume::check_listed(false);
     crate::ssh::reload_keys();
     if crate::keys::unsaved()
         && let Err(e) = crate::keys::save().await

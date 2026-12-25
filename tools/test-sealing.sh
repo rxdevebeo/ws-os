@@ -13,10 +13,13 @@
 #             отказ, верный открывает всё без перезагрузки, и копии пишутся
 #             заново; другой TPM — запасной ключ и перезагрузка, ещё один —
 #             vault reset и tools/secrets-send.sh;
+#   lost      на томе испорчен служебный файл с запретами (карантин): ядро
+#             помнит, что записало его, и программ не запускает, пока
+#             администратор не примет потерю (boot clear --lost);
 #   none      без TPM ключ не запечатан, и status это говорит; tpm =
 #             "required" не даёт программам запуститься.
 #   PARTS     какие части выполнить (все; каждая следующая продолжает прежнюю,
-#             none — сама по себе)
+#             lost и none — сами по себе)
 # Обрывы — в паузах ядра с фичей seal-cut-test: QEMU убивают, и на дисках
 # остаётся то, что ядро успело записать.
 #
@@ -27,7 +30,7 @@ command -v swtpm >/dev/null || { echo "skip sealing: нет swtpm"; exit 0; }
 source tools/env.sh
 source tools/qemu-server.sh
 source tools/swtpm.sh
-PARTS=${PARTS:-first release image none}
+PARTS=${PARTS:-first release image lost none}
 # Отладочное ядро считает SHA-256 и подписи минутами.
 # Запечатывание — только при измеренной загрузке: UEFI, что бы ни стояло в окружении.
 export FIRMWARE=uefi PROFILE=${PROFILE:-release} WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 FEATURES=seal-cut-test
@@ -373,6 +376,48 @@ if part image; then
     opened
     wait_log "token: 6 bytes" 30 || fail "секрет после volume import: $(shown)"
     echo "ok   другой TPM: vault reset — новый ключ, прежних секретов нет; secrets-send.sh передал их заново"
+fi
+
+if part lost; then
+    off
+    stop_tpm
+    start_tpm "$work/tpm-lost" || fail "swtpm: $(cat "$work/tpm-lost/log")"
+    rm -f "$DATA_DISK" "$RELEASE_DISK"
+    truncate -s 160M "$DATA_DISK"
+    truncate -s 160M "$RELEASE_DISK"
+    image=$work/one.img
+    boot
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    out=$(run_ssh secret set app token <<<"first-value") || fail "secret set: $out"
+    wait_log "token: 11 bytes" 30 || fail "программа не запустилась: $(shown)"
+    out=$(console quarantine once) || fail "quarantine: $out"
+    reboot
+    opened
+    grep -q "^once " <<<"$(console quarantine)" || fail "карантин после перезагрузки: $(console quarantine)"
+    wait_log "token: 11 bytes" 30 || fail "целый том, а программа не запущена: $(shown)"
+    off
+    python3 -I - "$DATA_DISK" <<'EOF' || fail "карантина на диске нет"
+import re, sys
+disk = open(sys.argv[1], "r+b")
+found = [m.start() for m in re.finditer(rb"once [0-9a-f]{12,64} [0-9]+", disk.read())]
+for at in found:
+    disk.seek(at)
+    disk.write(b"0")
+sys.exit(0 if found else 1)
+EOF
+    WSOS_EXPECT_ERROR='ERROR: .*\.wsos/quarantine\|no programs started' boot
+    wait_log "ERROR: .wsos/quarantine was written on this volume and is lost" 5 || fail "о потере не сказано: $(shown)"
+    wait_log "system files of the volume are lost: quarantine.*no programs started" 5 || fail "программы не удержаны: $(shown)"
+    opened
+    [[ $(state) == "sealed False unhealthy" ]] || fail "status: $(state)"
+    log_lacks "token: " || fail "программа запущена без списка карантина"
+    out=$(console boot clear --lost) || fail "boot clear --lost: $out"
+    wait_log "token: 11 bytes" 30 || fail "потеря принята, а программа не запущена: $(shown)"
+    reboot
+    opened
+    wait_log "token: 11 bytes" 30 || fail "после принятой потери и перезагрузки: $(shown)"
+    log_lacks "is lost or changed" || fail "потеря не принята насовсем"
+    echo "ok   испорченный файл карантина: программы ждут администратора, boot clear --lost запускает их"
 fi
 
 if part none; then

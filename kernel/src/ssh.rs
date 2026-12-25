@@ -153,6 +153,9 @@ pub fn reload_keys() {
         crate::keys::init(image);
     } else if let Some(keys) = crate::firstboot::saved_keys() {
         crate::keys::init(keys);
+    } else if crate::volume::lost_login().is_some() {
+        // Ключ, взятый у источников, пока машина была заперта.
+        crate::keys::init(image);
     } else {
         crate::keys::reload();
     }
@@ -187,6 +190,15 @@ pub fn spawn() {
         log!(
             "ssh",
             "disabled: no login keys in the image and no ssh_keys in the manifest"
+        );
+        return;
+    }
+    // Источники первой загрузки отвечают кому угодно, а в пропавшем файле мог
+    // быть отзыв ключа образа.
+    if let Some(names) = crate::volume::lost_login() {
+        log!(
+            "ssh",
+            "ERROR: disabled: login keys on the volume are lost ({names}): restore the volume, or boot an image with login keys and a new rules_reset"
         );
         return;
     }
@@ -555,6 +567,9 @@ async fn requests(control: &End, state: &State) -> Result<(), &'static str> {
     let mut header = [0u8; HEADER];
     let mut payload = [0u8; MAX_PAYLOAD];
     loop {
+        // Запросы лежат в канале подряд, и чтение не ждёт: без уступки сроки
+        // этого же сеанса не проверялись бы.
+        crate::user::yield_now().await;
         read_exact(control, &mut header).await?;
         let len = wsos_sshmon::payload_len(&header).ok_or_else(|| violation("frame length"))?;
         read_exact(control, &mut payload[..len]).await?;

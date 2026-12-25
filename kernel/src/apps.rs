@@ -1433,10 +1433,21 @@ pub fn notifier() {
     }
 }
 
-/// Помощник оповещений (`notify = true`) — один раз за загрузку.
+/// Почему выпуску нельзя работать на этом томе: вид записи журнала и текст.
+fn release_refusal(m: &Manifest) -> Option<(&'static str, String)> {
+    os_epoch_refusal(crate::about::EPOCH)
+        .or_else(|| format_refusal(m))
+        .or_else(|| crate::release::revoked_refusal().map(|why| ("release-revoked", why)))
+        .or_else(|| crate::release::policy::refusal().map(|why| ("release", why)))
+}
+
+/// Помощник оповещений (`notify = true`) — один раз за загрузку. Он — код
+/// выпуска: непринятому выпуску и его нельзя (аудит 25 декабря 2026, 13).
 fn start_notifier(m: &'static Manifest) {
     static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if crate::vaultkey::refusal().is_none()
+        && crate::volume::lost_refusal().is_none()
+        && release_refusal(m).is_none()
         && let Some(i) = m.programs.iter().position(|p| p.notify)
         && !STARTED.swap(true, core::sync::atomic::Ordering::AcqRel)
     {
@@ -1480,10 +1491,21 @@ fn start_checked(m: &'static Manifest) {
         });
         return;
     }
-    let refusal = os_epoch_refusal(crate::about::EPOCH)
-        .or_else(|| format_refusal(m))
-        .or_else(|| crate::release::revoked_refusal().map(|why| ("release-revoked", why)))
-        .or_else(|| crate::release::policy::refusal().map(|why| ("release", why)));
+    // Пропали запреты с тома: ждать, пока администратор примет потерю.
+    if let Some(why) = crate::volume::lost_refusal() {
+        log!("apps", "ERROR: {why}: no programs started");
+        *FORMAT_REFUSED.lock() = Some(why);
+        crate::executor::spawn(async move {
+            while crate::volume::lost_refusal().is_some() {
+                crate::timer::sleep_ms(SECRETS_POLL_MS).await;
+            }
+            *FORMAT_REFUSED.lock() = None;
+            start_notifier(m);
+            start_checked(m);
+        });
+        return;
+    }
+    let refusal = release_refusal(m);
     if let Some((kind, why)) = refusal {
         log!("apps", "ERROR: {why}: no programs started");
         crate::audit::record(kind, &why);
