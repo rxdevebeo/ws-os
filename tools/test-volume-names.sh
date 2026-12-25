@@ -4,6 +4,7 @@
 #   DISKS=2 — на скольких томах, на каждом питание пропадает 3 раза (после
 #   четырёх коротких загрузок ядро уходит в режим восстановления); FILES=3000 — файлов в каталоге,
 #   который переносят целиком
+# Ядро — рабочее: отладочное в эмуляции фиксирует такой поток имён по минуте.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/qemu-server.sh
@@ -20,7 +21,7 @@ command = ["/bin/volume-names", "/data", "${FILES:-3000}"]
 profile = "unrestricted"
 restart = false
 E2
-export ROOTFS=$root MANIFEST=$work/manifest.toml DATA_DISK=$work/data.img SMP=${SMP:-4} MEMORY=${MEMORY:-1G}
+export PROFILE=${PROFILE:-release} ROOTFS=$root MANIFEST=$work/manifest.toml DATA_DISK=$work/data.img SMP=${SMP:-4} MEMORY=${MEMORY:-1G}
 said() { tr -d '\r' <"$log" | sed -n 's/.*volume-names\[[0-9]*\]: //p'; }
 image=
 cuts=0
