@@ -29,6 +29,7 @@ extern crate alloc;
 #[macro_use]
 mod serial;
 mod about;
+mod accesslog;
 mod acme;
 mod acpi;
 #[cfg_attr(not(feature = "drv-ahci"), path = "off/ahci.rs")]
@@ -72,6 +73,7 @@ mod itco;
 mod keys;
 mod limits;
 mod logfile;
+mod logrotate;
 mod memory;
 mod memprof;
 mod metrics;

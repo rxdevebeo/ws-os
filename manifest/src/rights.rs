@@ -239,6 +239,7 @@ impl Manifest {
             gateway,
             trace_sample,
             log_mib,
+            access_log_mib,
             volume,
             signals,
             data_format,
@@ -281,6 +282,7 @@ impl Manifest {
         changed("cache_mib", cache_mib, &new.cache_mib, out);
         changed("trace_sample", trace_sample, &new.trace_sample, out);
         changed("log_mib", log_mib, &new.log_mib, out);
+        changed("access_log_mib", access_log_mib, &new.access_log_mib, out);
     }
 }
 
@@ -393,6 +395,8 @@ fn unseen_process(o: &Process, n: &Process, out: &mut Vec<String>) {
         budget: _,
         code: _,
         workdir: _,
+        log_files,
+        log_files_mib,
         writable: _,
         files: _,
         db: _,
@@ -418,6 +422,8 @@ fn unseen_process(o: &Process, n: &Process, out: &mut Vec<String>) {
         ));
     }
     changed(&format!("after {name}"), after, &n.after, out);
+    changed(&format!("log_files {name}"), log_files, &n.log_files, out);
+    changed(&format!("log_files_mib {name}"), log_files_mib, &n.log_files_mib, out);
 }
 
 fn process_diff(o: &Process, n: &Process, out: &mut Vec<String>) {

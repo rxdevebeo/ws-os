@@ -144,7 +144,7 @@ pub fn kernel_unchecked(name: &str) -> Option<Vec<u8>> {
 /// Файлы без подписи: журнал дописывается на месте, и ядро из него ничего не
 /// берёт; копии ключа хранилища — то, без чего подпись не проверить.
 fn unsigned(name: &str) -> bool {
-    name == crate::logfile::NAME || name == crate::vaultkey::FILE
+    [crate::logfile::NAME, crate::accesslog::NAME, crate::vaultkey::FILE].contains(&name)
 }
 
 /// Служебный файл ядра с тома. Без верной подписи ([`Seal`]) — как
@@ -377,8 +377,8 @@ pub async fn restart_kernel_files(
     }
     let old = {
         let mut files = KERNEL_FILES.lock();
-        let log = files.iter().find(|(n, _)| n == crate::logfile::NAME);
-        new.extend(log.cloned());
+        let logs = files.iter().filter(|(n, _)| n == crate::logfile::NAME || n == crate::accesslog::NAME);
+        new.extend(logs.cloned());
         core::mem::replace(&mut *files, new)
     };
     let r = sync_kernel().await;
@@ -820,6 +820,8 @@ pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
             MOUNTED.store(true, Ordering::Release);
             crate::executor::spawn(committer(st));
             crate::logfile::start(blocks * BLOCK as u64);
+            crate::accesslog::start(blocks * BLOCK as u64);
+            crate::executor::spawn(crate::logrotate::keeper());
         }
         Err(e) => log!("volume", "{name}: cannot load into memory: {e}"),
     }

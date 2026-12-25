@@ -6,10 +6,12 @@
 //! имена), и от программ, поэтому экранирование — только здесь: управляющие
 //! символы и кавычки не могут ни закончить строку, ни добавить поле.
 //!
-//! [`ring`] — кольцо записей в памяти, [`segment`] — куски кольцевого файла.
+//! [`access`] — запись журнала запросов, [`block`] — сообщения из нескольких строк, [`ring`] — кольцо записей в памяти, [`segment`] — куски кольцевого файла.
 
 #![no_std]
 
+pub mod access;
+pub mod block;
 pub mod follow;
 mod notice;
 pub mod ring;
@@ -329,6 +331,14 @@ impl<'a> Record<'a> {
         }
     }
 
+    /// `stdout` или `stderr`, если запись — вывод программы.
+    pub fn stream(&self) -> Option<&'a str> {
+        match self.get(STREAM) {
+            Some(Value::Str(name)) => Some(name),
+            _ => None,
+        }
+    }
+
     /// Чей текст в `msg`: `kernel` — только ядра, `program` — вывод программы
     /// целиком, `mixed` — ядра, но с чужими словами внутри. Всё, кроме
     /// `kernel`, — данные, а не указания.
@@ -373,12 +383,7 @@ impl<'a> Record<'a> {
     /// Есть ли `needle` в сообщении, подсистеме или строковом поле; регистр
     /// латиницы не важен.
     pub fn contains(&self, needle: &str) -> bool {
-        let has = |s: &str| {
-            needle.is_empty()
-                || s.as_bytes()
-                    .windows(needle.len())
-                    .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
-        };
+        let has = |s: &str| contains(s, needle);
         has(self.message)
             || has(self.subsystem)
             || self
@@ -527,6 +532,14 @@ pub fn control_free(s: &str, out: &mut impl Write) -> fmt::Result {
         }
     }
     Ok(())
+}
+
+/// Есть ли `needle` в `s`; регистр латиницы не важен.
+pub fn contains(s: &str, needle: &str) -> bool {
+    needle.is_empty()
+        || s.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// В тексте нет ничего, что [`control_free`] заменит.

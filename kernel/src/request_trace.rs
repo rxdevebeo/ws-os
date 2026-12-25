@@ -55,6 +55,8 @@ const PHASE_NAMES: [&str; PHASES] = ["route", "cache", "cache", "queue", "connec
 /// Начало пути запроса, которое хранится (без параметров: в них бывают
 /// секреты).
 const PATH: usize = 64;
+// Шлюз передаёт на байт больше, чем хранит журнал запросов.
+const _: () = assert!(wsos_gateway::ring3::MAX_TARGET == wsos_logrec::access::MAX_PATH + 1);
 /// Записей в кольцах: последние, медленные, ошибки. Отдельные кольца — чтобы
 /// поток обычных запросов не вытеснял редкие сбои.
 const RINGS: [usize; 3] = [2048, 512, 512];
@@ -221,6 +223,8 @@ pub struct RequestTrace {
     path: [u8; PATH],
     path_len: u8,
     path_cut: bool,
+    /// Путь длиннее [`PATH`] — журналу запросов, если он ведётся.
+    long: Vec<u8>,
 }
 
 impl RequestTrace {
@@ -259,6 +263,7 @@ impl RequestTrace {
             path: [0; PATH],
             path_len: 0,
             path_cut: false,
+            long: Vec::new(),
         }
     }
 
@@ -273,6 +278,11 @@ impl RequestTrace {
         self.path[..n].copy_from_slice(&path[..n]);
         self.path_len = n as u8;
         self.path_cut = path.len() > n;
+        // На байт больше предела: запись узнает, что путь обрезан.
+        let whole = path.len().min(wsos_logrec::access::MAX_PATH + 1);
+        if self.path_cut && crate::accesslog::on() && self.long.try_reserve_exact(whole).is_ok() {
+            self.long.extend_from_slice(&path[..whole]);
+        }
     }
 
     /// Запрос отдан экземпляру на порту `port`.
@@ -358,6 +368,25 @@ impl RequestTrace {
             } else if elapsed >= SLOW_US {
                 rings[1].push(record);
             }
+        }
+        if crate::accesslog::on() {
+            let long = !self.long.is_empty();
+            crate::accesslog::put(&wsos_logrec::access::Entry {
+                unix_us: crate::clock::now_unix_us(),
+                total_us: record.total_us,
+                server,
+                target,
+                port: self.port,
+                status: record.status,
+                client: self.client,
+                method: self.method.name(),
+                path: if long { &self.long } else { &self.path[..self.path_len as usize] },
+                cut: self.path_cut && !long,
+                h2: self.via_h2,
+                hit: record.marks[wsos_gateway::Phase::Hit as usize] != 0,
+                refresh: self.background,
+                completed,
+            });
         }
         if status == Some(404)
             && let Some(client) = self.client
@@ -487,13 +516,13 @@ const BATCH: usize = 32;
 
 /// Имена из манифестов, которые ядро ещё помнит; нынешний — первым. Домен —
 /// из манифеста, а не из запроса: `Host` пишет клиент.
-struct Known {
+pub struct Known {
     servers: Vec<(u32, String)>,
     programs: Vec<(u16, &'static str)>,
 }
 
 impl Known {
-    fn now() -> Known {
+    pub fn now() -> Known {
         let all = crate::apps::manifests();
         let programs = all.iter().flat_map(|m| &m.programs);
         Known {
@@ -502,11 +531,11 @@ impl Known {
         }
     }
 
-    fn domain(&self, tag: u32) -> &str {
+    pub fn domain(&self, tag: u32) -> &str {
         self.servers.iter().find(|s| s.0 == tag).map_or("", |s| &s.1)
     }
 
-    fn program(&self, port: u16) -> &str {
+    pub fn program(&self, port: u16) -> &str {
         self.programs.iter().find(|p| p.0 == port).map_or("", |p| p.1)
     }
 }

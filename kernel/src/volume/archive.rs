@@ -35,11 +35,12 @@ pub const TEMPORARY: &str = "tmp-";
 /// журнала аудита относятся к машине, а не к данным (прежде в списке было
 /// `audit` вместо `audit-key`, и ключ журнала подменялся архивом: аудит
 /// 2026-12-14, п. 3.1).
-const NOT_IMPORTED: [&str; 5] = [
+const NOT_IMPORTED: [&str; 6] = [
     "boot",
     crate::release::policy::ACCEPTED_FILE,
     crate::audit::FILE,
     crate::logfile::NAME,
+    crate::accesslog::NAME,
     crate::vaultkey::FILE,
 ];
 /// Границы отката (`apps::floor_refusal`): из архива — только не ниже

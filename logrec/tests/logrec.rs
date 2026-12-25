@@ -374,3 +374,119 @@ fn a_message_within_the_limit_keeps_its_end() {
     assert!(r.message.ends_with("tag"));
     assert_eq!(wsos_logrec::cut("яя", 3), "я");
 }
+
+/// Делит строки одного потока на сообщения: сколько строк в каждом.
+fn blocks(text: &str) -> Vec<usize> {
+    use wsos_logrec::block::Block;
+    let mut open: Option<Block> = None;
+    let mut sizes = Vec::new();
+    for line in text.lines() {
+        if open.as_mut().is_some_and(|b| b.goes_on(10, line)) {
+            *sizes.last_mut().unwrap() += 1;
+        } else {
+            open = Some(Block::start(10, line));
+            sizes.push(1);
+        }
+    }
+    sizes
+}
+
+#[test]
+fn a_stack_trace_is_one_message() {
+    for (name, trace) in [
+        (
+            "php",
+            "PHP Fatal error:  Uncaught Exception: no in /app/index.php:3\nStack trace:\n#0 /app/index.php(7): f()\n#1 {main}\n\nNext RuntimeException: yes in /app/index.php:9\nStack trace:\n#0 {main}\n  thrown in /app/index.php on line 9",
+        ),
+        (
+            "laravel",
+            "[2026-12-25 10:00:00] production.ERROR: no {\"exception\":\"[object] (Exception(code: 0): no at /app/a.php:3)\n[stacktrace]\n#0 /app/a.php(7): f()\n#1 {main}\n\"} ",
+        ),
+        (
+            "python",
+            "Internal Server Error: /x\nTraceback (most recent call last):\n  File \"/app/a.py\", line 3, in f\n    g()\nKeyError: 'a'\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/app/a.py\", line 5, in f\nValueError: no",
+        ),
+        ("node", "Error: no\n    at f (/app/a.js:3:9)\n    at main (/app/a.js:7:1) {\n  code: 'E_NO'\n}"),
+        ("ruby", "/app/a.rb:3:in 'f': no (RuntimeError)\n\tfrom /app/a.rb:7:in '<main>'"),
+        ("rails", "RuntimeError (no):\n  \napp/models/user.rb:3:in 'User#name'\napp/controllers/a.rb:5:in 'block in A#show'"),
+        ("java", "java.lang.IllegalStateException: no\n\tat A.f(A.java:3)\nCaused by: java.io.IOException: no\n\tat A.g(A.java:9)\n\t... 1 more"),
+        (
+            "go",
+            "panic: no\n\ngoroutine 1 [running]:\nmain.f(...)\n\t/app/a.go:3\nmain.main()\n\t/app/a.go:7 +0x1d\ncreated by main.g in goroutine 1\n\t/app/a.go:9\nexit status 2",
+        ),
+    ] {
+        let n = trace.lines().count();
+        assert_eq!(blocks(trace), [n], "{name}");
+        // Обычная строка после стека и две подряд — свои сообщения.
+        assert_eq!(blocks(&format!("{trace}\nGET / 200\nGET /a 200")), [n, 1, 1], "{name}");
+    }
+    assert_eq!(blocks("GET / 200\n#tag is not a frame\n{\"a\":1}\nNextcloud started"), [1, 1, 1, 1]);
+}
+
+#[test]
+fn a_message_ends_after_a_pause_or_at_its_limit() {
+    use wsos_logrec::block::Block;
+    let mut b = Block::start(5_000_000, "Error: no");
+    assert!(b.goes_on(6_000_000, "    at f"));
+    assert!(!b.goes_on(7_000_001, "    at g"), "пауза");
+    assert!(!b.goes_on(1, "    at g"), "другая загрузка: время пошло назад");
+    let endless = " x\n".repeat(1200);
+    assert_eq!(blocks(&endless), [500, 500, 200]);
+}
+
+#[test]
+fn request_records_survive_the_trip_and_damage() {
+    use wsos_logrec::access::{Entry, MAX, MAX_PATH, record_len, whole};
+    let entry = Entry {
+        unix_us: 1_766_656_800_123_456,
+        total_us: 12_345,
+        server: 7,
+        target: 3000,
+        port: 443,
+        status: 200,
+        client: Some("203.0.113.5".parse().unwrap()),
+        method: "GET",
+        path: b"/a\"b\\\n\xff/\xd1\x8b",
+        cut: false,
+        h2: true,
+        hit: false,
+        refresh: false,
+        completed: true,
+    };
+    let mut out = [0; MAX];
+    let n = entry.encode(&mut out);
+    assert_eq!(Entry::parse(&out[..n]), Some((entry, n)));
+    for cut in 0..n {
+        assert_eq!(Entry::parse(&out[..cut]), None);
+    }
+    let (mut text, mut json) = (String::new(), String::new());
+    entry.text("shop.example", "app", &mut text).unwrap();
+    assert_eq!(
+        text,
+        "2025-12-25 10:00:00.123 200     12.3 ms  203.0.113.5  GET shop.example/a\\\"b\\\\\\n\\xff/\\xd1\\x8b  app  h2\n"
+    );
+    entry.json("shop.example", "app", &mut json).unwrap();
+    assert_eq!(
+        json,
+        "{\"time\":\"2025-12-25T10:00:00.123456Z\",\"client\":\"203.0.113.5\",\"method\":\"GET\",\"domain\":\"shop.example\",\"port\":443,\"path\":\"/a\\\"b\\\\\\n\u{fffd}/ы\",\"path_cut\":false,\"status\":200,\"duration_us\":12345,\"program\":\"app\",\"h2\":true,\"cache_hit\":false,\"refresh\":false,\"completed\":true}\n"
+    );
+    // Путь длиннее предела помечен; кусок делится по целым записям.
+    let long = vec![b'a'; MAX_PATH + 1];
+    let mut two = out[..n].to_vec();
+    let m = Entry { path: &long, client: None, ..entry }.encode(&mut out);
+    let (seen, _) = Entry::parse(&out[..m]).unwrap();
+    assert!(seen.cut && seen.path.len() == MAX_PATH && seen.client.is_none());
+    two.extend_from_slice(&out[..m]);
+    assert_eq!((whole(&two, two.len()), whole(&two, two.len() - 1), whole(&two, n - 1)), (n + m, n, 0));
+    // Любые байты с тома — без паники.
+    for i in 0..two.len() {
+        let mut bad = two.clone();
+        bad[i] ^= 0xff;
+        if let Some((e, len)) = Entry::parse(&bad) {
+            assert!(len <= bad.len());
+            e.text("", "", &mut text).unwrap();
+            e.json("", "", &mut json).unwrap();
+        }
+    }
+    assert_eq!(record_len(&[0, 0]), None);
+}

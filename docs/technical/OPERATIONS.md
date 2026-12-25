@@ -16,7 +16,8 @@ file: a command that does not exist cannot get in here.
 | What happened and why: likely causes, then releases, crashes and restarts in order | `tools/wsos doctor HOST` (`--since 6h`, one hour by default) |
 | What loads the machine right now, what is close to its limit | `tools/wsos top HOST` |
 | Live logs | `tools/wsos logs HOST` |
-| Program errors in the last hour | `ssh HOST log --program app --since 1h --grep error` |
+| Program errors in the last hour, stack traces whole | `tools/wsos logs HOST --program app --since 1h --grep error` |
+| Every request: who, what, status, time | `tools/wsos logs HOST --requests` ([below](#logs-of-programs-and-requests)) |
 | Kernel warnings | `ssh HOST log warnings` |
 | Programs, their memory and restarts | `ssh HOST ps` |
 | Which paths are slow or fail, and why | `tools/wsos requests HOST` |
@@ -25,6 +26,42 @@ file: a command that does not exist cannot get in here.
 | Why the machine rebooted | `ssh HOST boot` |
 | Who changed what (needs `audit = true`) | `ssh HOST log --since 7d --grep ssh-command` |
 | Known vulnerabilities in what runs | `tools/wsos audit HOST` |
+
+### Logs of programs and requests
+
+What a program writes to stdout and stderr goes to one log with the messages of
+the kernel, whatever the runtime. `tools/wsos logs HOST` follows it; `--program`,
+`--since` and `--grep` select. A stack trace of PHP, Python, Node.js, Ruby, Java
+or Go is found and shown as one message, and a number of lines counts messages.
+
+**Every request.** Off by default: `trace` keeps only the last requests, in
+memory. To keep a log of all of them on the volume:
+
+```toml
+access_log_mib = 16
+```
+
+`tools/wsos logs HOST --requests` follows it with the same selection and `--json`.
+A line has the time, status, duration, address of the visitor, method, site, path
+and program; parameters of the path are never written, they may hold secrets.
+16 MiB is about 200 thousand requests, then the oldest go. The log is kept in
+memory too, takes effect with a reboot and is not sent by `wsos-out`. Addresses of
+visitors are personal data in many countries: turn it on when you need it.
+
+**Log files in `/data`.** A program that insists on its own file needs a limit,
+or the file takes the place of the data:
+
+```toml
+[program.app]
+log_files = ["/data/log/*.log"]
+log_files_mib = 32
+```
+
+Every 30 seconds a file longer than a quarter of `log_files_mib` is moved to
+`NAME.1` and begun anew, and while all of them take more than `log_files_mib`, the
+oldest are deleted. The program does not have to reopen the file, but must open it
+for appending, as loggers do. `wsos init` sets this for Laravel and Symfony. Look
+into a file with `tools/wsos data HOST app /data/log/app.log`.
 
 **Charts and alerts in Prometheus and Grafana.** Counters are never served to
 the internet, so Prometheus takes them through a bridge on its own computer:

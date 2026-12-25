@@ -15,7 +15,7 @@ key may do.
 | Area | Commands |
 | --- | --- |
 | State | `status` (health, release, programs, problems), `metrics`, `ps`, `watch [SECONDS] --json` (all three as a stream; the screen for a person is `wsos top HOST`), `budgets` (peaks since boot), `syscalls`, `params`, `forecast`, `history`, `signals`, `uptime`, `version`, `time` |
-| Log | `log [N]` (with `--json` or `--logfmt`; earlier boots too if there is a volume), `log -f` (new lines, Ctrl-C to stop), `log [--program NAME] [--since 10m] [--grep TEXT]` (`--grep` goes last; `N` counts matching lines), `log warnings` (the last 32 of this boot), `journal` |
+| Log | `log [N]` (with `--json` or `--logfmt`; earlier boots too if there is a volume), `log -f` (new lines, Ctrl-C to stop), `log [--program NAME] [--since 10m] [--grep TEXT]` (`--grep` goes last and finds a stack trace whole; `N` counts matching messages), `log requests` with the same options (every request, needs `access_log_mib` in the manifest), `log warnings` (the last 32 of this boot), `journal` |
 | Attacks | `breaches` (forbidden actions of programs and the requests they were serving), `scanners` (who knocks on closed ports, a daily count), `bans`, `ban`, `unban`, `quarantine`, `quarantine NAME`, `quarantine lift NAME [--same-release]`, `noexec NAME` (the program no longer runs files it wrote; lifted by a release or `rules reset`) |
 | Network | `net`, `resolve NAME` (answers of all DNS servers), `connect PROGRAM HOST:PORT` and `probe PROGRAM http://…` (by the program's `outbound` rules), `capture` (frames as pcap) |
 | Rules | `rules`, `rules confirm`, `rules reset`, `allow`, `outbound`, `out`, `out approve CHANNEL ADDRESS`, `out deny CHANNEL ADDRESS` ([EGRESS.md](EGRESS.md#application-addresses-to--dynamic)) |
@@ -79,7 +79,7 @@ word. The schema is [console.schema.json](console.schema.json), the test is
 | `proposals --json` | Proposals: command, effects, confirmation code, outcome |
 | `plan --json` | Task plan: steps, checks, where it stopped |
 | `state diff --json` | Differences from a state file |
-| `log --json` | Log lines, one object each |
+| `log --json`, `log requests --json` | Log lines or requests, one object each |
 | Commands that change something | `{"schema":1,"ok":true,"text":"…"}` or a refusal |
 | The rest | `no-json`: the answer is text only |
 

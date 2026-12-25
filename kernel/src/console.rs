@@ -74,8 +74,11 @@ commands:
   log [N]      last N lines of the log (40 by default), earlier boots included
                if there is a data volume; --json or --logfmt: one record a line
                --program P, --since 10m (s, m, h, d), --grep TEXT (last): only
-               matching lines; N counts them, --since alone shows all
+               matching messages (a stack trace whole); N counts them,
+               --since alone shows all
   log warnings the last 32 WARNING lines, kept apart from the log
+  log requests [N | -f] every request, with access_log_mib in the manifest: time, status,
+               duration, address, path without parameters; the same selection as log, --json
   log -f       follow the log (--json, --logfmt); Ctrl-C stops
   trace last [N]  last N requests (20) of the gateway: time, status, duration, client, path
                without parameters, then ms per phase: route, cache, queue, connect, send
@@ -577,7 +580,7 @@ async fn run(out: &mut Out<'_, '_>, command: &str) -> Result<u32, ()> {
                 // Смотреть, чего ждёт остановка, можно.
                 Ok(call)
                     if crate::boot::leaving()
-                        && !matches!(call.command.id, Id::Log | Id::Watch | Id::TraceWatch | Id::Ps | Id::Metrics) =>
+                        && !matches!(call.command.id, Id::Log | Id::LogRequests | Id::Watch | Id::TraceWatch | Id::Ps | Id::Metrics) =>
                 {
                     Err(Code::Busy.with("the machine is restarting or shutting down: wait until it is back"))
                 }
@@ -598,7 +601,7 @@ async fn run(out: &mut Out<'_, '_>, command: &str) -> Result<u32, ()> {
             {
                 crate::status::acted();
             }
-            let stream = matches!(call.command.id, Id::Log | Id::Watch | Id::TraceWatch);
+            let stream = matches!(call.command.id, Id::Log | Id::LogRequests | Id::Watch | Id::TraceWatch);
             let outcome = call.json && call.command.answer == commands::Answer::Outcome;
             match execute(out, &call).await {
                 Ok(text) if outcome => Ok(commands::done_json(&text)),
@@ -951,21 +954,30 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
             .map_err(|()| Stop::Gone)?;
         }
         Id::Log => {
-            let log_args = LogArgs::parse(command).ok_or_else(misuse)?;
+            let log_args = LogArgs::parse(command, 1).ok_or_else(misuse)?;
             let end = serial::end();
-            // Сколько подходящих пропустить: на томе и в кольце.
-            let (volume, ring) = if log_args.selects() {
-                let (volume, ring) = count_log(&log_args, end).await;
-                let extra = (volume + ring).saturating_sub(log_args.lines);
-                (Some(extra), extra.saturating_sub(volume))
-            } else {
-                (None, 0)
-            };
+            // Сколько подходящих пропустить: `-f` показывает только кольцо.
+            let mut shown = Messages::default();
+            if log_args.selects() {
+                let mut all = Messages::default();
+                if !log_args.follow {
+                    count_volume(&log_args, &mut all).await;
+                }
+                count_ring(&log_args, end, &mut all).await;
+                shown.skip = all.found.saturating_sub(log_args.lines);
+            }
             let gone = |()| Stop::Gone;
             if !log_args.follow {
-                older(out, &log_args, volume).await.map_err(gone)?;
+                older(out, &log_args, &mut shown).await.map_err(gone)?;
             }
-            show_log(out, &log_args, end, ring).await.map_err(gone)?;
+            show_log(out, &log_args, end, &mut shown).await.map_err(gone)?;
+        }
+        Id::LogRequests => {
+            let args = LogArgs::parse(command, 2).filter(|a| a.format != Format::Logfmt).ok_or_else(misuse)?;
+            let Some(all) = crate::accesslog::Reader::open().await else {
+                return Err(Code::Failed.with("the request log is off: set access_log_mib in the manifest").into());
+            };
+            show_requests(out, &args, all).await.map_err(|()| Stop::Gone)?;
         }
         Id::Net => net_text(&mut text),
         Id::Resolve | Id::Connect | Id::Probe => {
@@ -2090,7 +2102,8 @@ struct LogArgs<'a> {
 }
 
 impl<'a> LogArgs<'a> {
-    fn parse(command: &'a str) -> Option<Self> {
+    /// `skip` — слов в самой команде.
+    fn parse(command: &'a str, skip: usize) -> Option<Self> {
         // `--grep` — последний: всё после него, с пробелами.
         let (head, grep) = match command.split_once(" --grep ") {
             Some((h, g)) => (h, Some(g.trim()).filter(|g| !g.is_empty())?),
@@ -2104,7 +2117,7 @@ impl<'a> LogArgs<'a> {
             since_us: 0,
             grep: Some(grep).filter(|g| !g.is_empty()),
         };
-        let mut words = head.split_whitespace().skip(1);
+        let mut words = head.split_whitespace().skip(skip);
         while let Some(word) = words.next() {
             match word {
                 "-f" => args.follow = true,
@@ -2134,69 +2147,162 @@ impl<'a> LogArgs<'a> {
         self.program.is_some() || self.grep.is_some() || self.since_us > 0
     }
 
+    /// Подходит ли запись; текст ищется отдельно, в сообщении целиком.
     fn wants(&self, r: &Record) -> bool {
-        r.unix_us >= self.since_us
-            && self.program.is_none_or(|p| r.about(p))
-            && self.grep.is_none_or(|g| r.contains(g))
+        r.unix_us >= self.since_us && self.program.is_none_or(|p| r.about(p))
+    }
+}
+
+/// Программ, чьи начатые сообщения помнит поиск.
+const OPEN_MAX: usize = 64;
+/// Начало сообщения, где текст ещё не найден: длиннее не копится.
+const HELD_MAX: usize = 64 * 1024;
+
+/// Начатое сообщение программы: стек ошибки — несколько записей лога.
+struct Open {
+    program: String,
+    pid: u64,
+    stderr: bool,
+    boot: u64,
+    block: wsos_logrec::block::Block,
+    /// Искомый текст найден: номер сообщения среди найденных.
+    found: Option<usize>,
+    /// Строки до найденного текста.
+    held: String,
+}
+
+/// Отобранные сообщения по порядку.
+#[derive(Default)]
+struct Messages {
+    found: usize,
+    /// Столько первых не показывать.
+    skip: usize,
+    open: alloc::vec::Vec<Open>,
+}
+
+impl Messages {
+    /// Следующая запись, подходящая под отбор без текста. Что показать,
+    /// дописывается в `out`; `None` — только счёт.
+    fn next(&mut self, args: &LogArgs<'_>, boot: u64, r: &Record, mut out: Option<&mut String>) {
+        let write = |out: &mut String| {
+            let _ = r.write(args.format, out);
+        };
+        let hit = args.grep.is_none_or(|g| r.contains(g));
+        // Строки ядра — по одной; без поиска вместе держать нечего.
+        let Some((program, pid)) = r.output_of().filter(|_| args.grep.is_some()) else {
+            self.found += usize::from(hit);
+            if let Some(out) = out.filter(|_| hit && self.found > self.skip) {
+                write(out);
+            }
+            return;
+        };
+        let stderr = r.stream() == Some("stderr");
+        let same = |o: &Open| o.boot == boot && o.pid == pid && o.stderr == stderr && o.program == program;
+        let i = match self.open.iter().position(same) {
+            Some(i) => i,
+            None => {
+                if self.open.len() == OPEN_MAX {
+                    self.open.remove(0);
+                }
+                self.open.push(Open {
+                    program: String::from(program),
+                    pid,
+                    stderr,
+                    boot,
+                    // Прежнего сообщения нет: первая же строка начнёт своё.
+                    block: wsos_logrec::block::Block::start(u64::MAX, ""),
+                    found: None,
+                    held: String::new(),
+                });
+                self.open.len() - 1
+            }
+        };
+        let o = &mut self.open[i];
+        if o.held.len() > HELD_MAX || !o.block.goes_on(r.uptime_us, r.message) {
+            o.block = wsos_logrec::block::Block::start(r.uptime_us, r.message);
+            o.found = None;
+            o.held.clear();
+        }
+        if hit && o.found.is_none() {
+            self.found += 1;
+            o.found = Some(self.found);
+            if let Some(out) = out.as_deref_mut().filter(|_| self.found > self.skip) {
+                out.push_str(&o.held);
+            }
+            o.held.clear();
+        }
+        match (o.found, out) {
+            (Some(n), Some(out)) if n > self.skip => write(out),
+            (None, Some(_)) => write(&mut o.held),
+            _ => {}
+        }
     }
 }
 
 /// Записей лога, просмотренных подряд без уступки процессора.
 const SCAN_BATCH: usize = 256;
 
-/// Подходящих под отбор записей: на томе (старше кольца) и в кольце до `end`.
-async fn count_log(args: &LogArgs<'_>, end: u64) -> (usize, usize) {
-    let mut on_volume = 0;
-    if let Some(mut older) = crate::logfile::Older::open() {
-        let mut seen = 0usize;
-        while let Some((_, record)) = older.next() {
-            on_volume += usize::from(args.wants(&record));
-            seen += 1;
-            if seen.is_multiple_of(SCAN_BATCH) {
-                crate::user::yield_now().await;
-            }
+/// Считает подходящие сообщения на томе (старше кольца).
+async fn count_volume(args: &LogArgs<'_>, all: &mut Messages) {
+    let Some(mut older) = crate::logfile::Older::open() else {
+        return;
+    };
+    let mut seen = 0usize;
+    while let Some((boot, record)) = older.next() {
+        if args.wants(&record) {
+            all.next(args, boot, &record, None);
         }
-    }
-    let mut buf = alloc::vec![0u8; wsos_logrec::MAX_RECORD];
-    let (mut pos, mut in_ring, mut seen) = (serial::start(), 0, 0);
-    while pos < end
-        && let Some((n, next)) = serial::read(pos, &mut buf)
-    {
-        in_ring += usize::from(Record::parse(&buf[..n]).is_some_and(|(r, _)| args.wants(&r)));
-        pos = next;
         seen += 1;
-        if usize::is_multiple_of(seen, SCAN_BATCH) {
+        if seen.is_multiple_of(SCAN_BATCH) {
             crate::user::yield_now().await;
         }
     }
-    (on_volume, in_ring)
+}
+
+/// То же в кольце до `end`.
+async fn count_ring(args: &LogArgs<'_>, end: u64, all: &mut Messages) {
+    let boot = crate::logfile::boot();
+    let mut buf = alloc::vec![0u8; wsos_logrec::MAX_RECORD];
+    let (mut pos, mut seen) = (serial::start(), 0usize);
+    while pos < end
+        && let Some((n, next)) = serial::read(pos, &mut buf)
+    {
+        if let Some((record, _)) = Record::parse(&buf[..n])
+            && args.wants(&record)
+        {
+            all.next(args, boot, &record, None);
+        }
+        pos = next;
+        seen += 1;
+        if seen.is_multiple_of(SCAN_BATCH) {
+            crate::user::yield_now().await;
+        }
+    }
 }
 
 /// Столько текста лога копится до отправки.
 const LOG_CHUNK: usize = 8 * 1024;
 
 /// Записи с тома, которых уже нет в кольце: их не хватило до `args.lines`.
-/// При отборе — все подходящие, кроме первых `selected`.
+/// При отборе — все подходящие, кроме первых `shown.skip`.
 async fn older(
     out: &mut Out<'_, '_>,
     args: &LogArgs<'_>,
-    selected: Option<usize>,
+    shown: &mut Messages,
 ) -> Result<(), ()> {
-    let mut skip = match selected {
-        Some(skip) => skip,
-        None => {
-            let want = args.lines - serial::tail(args.lines).1;
-            if want == 0 {
-                return Ok(());
-            }
-            let end = serial::end();
-            count_log(args, end).await.0.saturating_sub(want)
+    if !args.selects() {
+        let want = args.lines - serial::tail(args.lines).1;
+        if want == 0 {
+            return Ok(());
         }
-    };
+        let mut all = Messages::default();
+        count_volume(args, &mut all).await;
+        shown.skip = all.found.saturating_sub(want);
+    }
     let Some(mut older) = crate::logfile::Older::open() else {
         return Ok(());
     };
-    let mut text = String::new();
+    let (mut text, mut part) = (String::new(), String::new());
     let mut last = None;
     let mut seen = 0usize;
     loop {
@@ -2210,15 +2316,16 @@ async fn older(
         if !args.wants(&record) {
             continue;
         }
-        if skip > 0 {
-            skip -= 1;
+        part.clear();
+        shown.next(args, boot, &record, Some(&mut part));
+        if part.is_empty() {
             continue;
         }
         if last != Some(boot) && args.format == Format::Utc {
             let _ = writeln!(text, "--- boot {} UTC ---", Utc(boot, 1, ' '));
         }
         last = Some(boot);
-        let _ = record.write(args.format, &mut text);
+        text.push_str(&part);
         if text.len() >= LOG_CHUNK {
             out.text(&text).await?;
             text.clear();
@@ -2231,14 +2338,92 @@ async fn older(
     out.text(&text).await
 }
 
+/// Как часто `log requests -f` смотрит, есть ли новое, мс.
+const FOLLOW_MS: u64 = 500;
+
+/// `log requests`: записи журнала запросов, как [`show_log`].
+async fn show_requests(
+    out: &mut Out<'_, '_>,
+    args: &LogArgs<'_>,
+    mut all: crate::accesslog::Reader,
+) -> Result<(), ()> {
+    let mut known = crate::request_trace::Known::now();
+    let mut line = String::new();
+    let mut wants = |known: &crate::request_trace::Known, e: &wsos_logrec::access::Entry, text: Option<&mut String>| {
+        let program = known.program(e.target);
+        if e.unix_us < args.since_us || args.program.is_some_and(|p| p != program) {
+            return false;
+        }
+        let domain = known.domain(e.server);
+        if let Some(needle) = args.grep {
+            line.clear();
+            let _ = e.text(domain, program, &mut line);
+            if !wsos_logrec::contains(&line, needle) {
+                return false;
+            }
+        }
+        if let Some(text) = text {
+            let _ = match args.format {
+                Format::Json => e.json(domain, program, text),
+                _ => e.text(domain, program, text),
+            };
+        }
+        true
+    };
+    let mut skip = 0usize;
+    if args.lines != usize::MAX
+        && let Some(mut count) = crate::accesslog::Reader::open().await
+    {
+        let mut found = 0usize;
+        while count.batch(|e| found += usize::from(wants(&known, e, None))) {
+            crate::user::yield_now().await;
+        }
+        skip = found.saturating_sub(args.lines);
+    }
+    let mut text = String::new();
+    let mut input_open = true;
+    loop {
+        let more = all.batch(|e| {
+            if skip == 0 {
+                wants(&known, e, Some(&mut text));
+            } else if wants(&known, e, None) {
+                skip -= 1;
+            }
+        });
+        out.text(&text).await?;
+        text.clear();
+        if more {
+            crate::user::yield_now().await;
+            continue;
+        }
+        if !args.follow {
+            return Ok(());
+        }
+        if !input_open {
+            sleep_ms(FOLLOW_MS).await;
+        } else {
+            let mut input = [0u8; 16];
+            match select(out.read(&mut input), sleep_ms(FOLLOW_MS)).await {
+                Either::First(Ok(0)) => input_open = false,
+                Either::First(Err(())) => return Err(()),
+                Either::First(Ok(n)) if input[..n].contains(&0x03) => return out.text("^C\n").await,
+                _ => {}
+            }
+        }
+        known = crate::request_trace::Known::now();
+        crate::accesslog::flush().await;
+    }
+}
+
 /// Последние записи кольца; `-f` — и новые по мере появления, Ctrl-C — выход.
-/// При отборе первые `skip` подходящих пропускаются.
+/// При отборе первые `shown.skip` подходящих пропускаются.
 async fn show_log(
     out: &mut Out<'_, '_>,
     args: &LogArgs<'_>,
     end: u64,
-    mut skip: usize,
+    shown: &mut Messages,
 ) -> Result<(), ()> {
+    let boot = crate::logfile::boot();
     let mut pos = if args.selects() {
         serial::start()
     } else {
@@ -2256,8 +2441,8 @@ async fn show_log(
             if let Some((record, _)) = Record::parse(&buf[..n])
                 && args.wants(&record)
             {
-                if skip > 0 && pos < end {
-                    skip -= 1;
+                if args.selects() {
+                    shown.next(args, boot, &record, Some(&mut text));
                 } else {
                     let _ = record.write(args.format, &mut text);
                 }

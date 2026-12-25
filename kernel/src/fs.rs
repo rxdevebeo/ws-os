@@ -680,6 +680,56 @@ impl MemFile {
     /// иначе обнулилось бы.
     pub async fn truncate(&self, len: u64) -> Result<(), i64> {
         let _turn = self.turn.lock().await;
+        self.shorten(len).await
+    }
+
+    /// Переносит последние `keep` байт, с начала строки, в новый файл того же
+    /// владельца и обрезает этот до нуля. Записи программы ждут: между копией
+    /// и обрезкой ничего не теряется. Нет места на копию — файл всё равно
+    /// обрезан.
+    pub async fn drain_tail(&self, keep: u64) -> Result<Arc<Self>, i64> {
+        const PIECE: usize = 64 * 1024;
+        let _turn = self.turn.lock().await;
+        let owner = self.data_owner();
+        let copied = async {
+            let copy = Self::new(&[])?;
+            if let Some(owner) = &owner {
+                copy.adopt(owner);
+            }
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(PIECE).map_err(|_| -ENOSPC)?;
+            buf.resize(PIECE, 0);
+            let len = self.len();
+            let mut at = len.saturating_sub(keep);
+            let mut cut = at > 0;
+            while at < len {
+                let n = self.read_at(at, &mut buf);
+                if n == 0 {
+                    break;
+                }
+                let from = if core::mem::take(&mut cut) {
+                    buf[..n].iter().position(|&b| b == b'\n').map_or(0, |i| i + 1)
+                } else {
+                    0
+                };
+                let end = copy.len() + (n - from) as u64;
+                if copy.write_at(None, &buf[from..n])? != end {
+                    return Err(-ENOSPC);
+                }
+                at += n as u64;
+                if let Some(owner) = &owner {
+                    crate::volume::admit(owner).await;
+                }
+                crate::user::yield_now().await;
+            }
+            Ok(copy)
+        }
+        .await;
+        self.shorten(0).await?;
+        copied
+    }
+
+    async fn shorten(&self, len: u64) -> Result<(), i64> {
         if !self.cut(len)? {
             return Ok(());
         }
@@ -1115,7 +1165,7 @@ fn area_names() -> usize {
 }
 
 /// Каталог области на томе.
-fn area_dir(area: &str) -> String {
+pub fn area_dir(area: &str) -> String {
     alloc::format!("{}/{AREAS}/{area}", crate::volume::MOUNT)
 }
 

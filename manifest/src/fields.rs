@@ -256,6 +256,7 @@ fields! {
     "ntp" list(Host, 0, 4, "up to 4 servers \"name\", \"address\" or with \":port\"") Unset, Advanced 0,
         "Time servers. Without the key: from DHCP, the cloud or pool.ntp.org; an empty list turns synchronization off", like "ntp1.example.com", "192.0.2.1:123";
     "log_mib" int(0, 64) Unset, Advanced 0, "Size of the log on the volume, MiB; 0: do not keep it. Without the key: 4 to 32 by the memory of the machine. At most 1/32 of the volume";
+    "access_log_mib" int(0, 256) Int(0), Advanced 0, "Log of every request on the volume, MiB: time, address, path without parameters, status, duration. 0: off. At most 1/32 of the volume", needs "volume";
     "cache_mib" int(0, 4096) Unset, Advanced 0, "Response cache of the gateway, MiB; 0: off. Without the key 1/64 of memory, 16 to 1024";
     "audit" bool() Bool(false), Advanced 0, "Signed journal of boots, logins, commands and refusals. Needs the secret audit/key";
     "tpm" choice("required") Unset, Advanced 0,
@@ -315,6 +316,9 @@ fields! {
     "tmp_mib" int(1, 65536) Unset, Advanced 0, "Files in /tmp, MiB; cleared on restart. Without the key: half of the common limit";
     "data_mib" int(1, 65536) Unset, Advanced 0, "Files in /data, MiB. Without the key: no limit for a single program, otherwise a share";
     "data_files" int(16, 1_000_000) Unset, Advanced 0, "Number of files and directories in /data";
+    "log_files" list(Text, 1, 16, "1..16 files in /data (\"/data/log/app.log\", \"/data/log/*.log\"), one * at most, only in the name") Unset, Advanced 0,
+        "Log files the program writes to /data. A long one is moved to NAME.1 and begun anew, the oldest are deleted. What the program prints goes to the common log by itself", like "/data/log/*.log";
+    "log_files_mib" int(1, 1024) Int(32), Advanced 0, "Size of all log_files together, MiB", needs "log_files";
     "files" bool() Bool(false), Advanced 0, "Give the program /files: write-once files on a separate disk, for uploads and media";
     "files_mib" int(1, 16_777_216) Unset, Advanced 0, "Files in /files, MiB. Without the key: an equal share", needs "files";
     "files_count" int(16, 1_000_000) Unset, Advanced 0, "Number of files in /files", needs "files";

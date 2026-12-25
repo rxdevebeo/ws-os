@@ -39,7 +39,7 @@ if importlib.util.find_spec("whitenoise") and not any("whitenoise" in m for m in
     MIDDLEWARE.insert(int(MIDDLEWARE[:1] == ["django.middleware.security.SecurityMiddleware"]), "whitenoise.middleware.WhiteNoiseMiddleware")
     WHITENOISE_USE_FINDERS = True
 
-# Errors go to the log: ssh HOST logs
+# Errors go to the log: wsos logs HOST
 if not _all.get("LOGGING"):
     LOGGING = {
         "version": 1,

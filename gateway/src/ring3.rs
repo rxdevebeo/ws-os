@@ -22,8 +22,9 @@ pub const HOST_FD: u32 = 3;
 pub const EPOLL_FD: u32 = 4;
 /// Наибольший буфер вызова.
 pub const MAX_BUF: usize = 4096;
-/// Байт пути, которые ядро хранит для журнала, с запасом.
-pub const MAX_TARGET: usize = 256;
+/// Байт пути для журнала запросов: на один больше, чем он хранит
+/// (`wsos_logrec::access::MAX_PATH`), — по лишнему видно, что путь обрезан.
+pub const MAX_TARGET: usize = 513;
 /// Страница — единица бюджета кэша ответов.
 pub const PAGE: usize = 4096;
 

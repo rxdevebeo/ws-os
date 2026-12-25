@@ -38,7 +38,7 @@ fails, the previous version stays.
 | Code, commands, profiles, `env`, `outbound`, budgets, `instances`, jobs | The base: another version of the runtime or its libraries |
 | New and removed programs, a new public port | The TLS terminator and `tls_port`; a removed public port |
 | Sites, locations, certificates of new sites | The first site appears or the last one disappears |
-| Limits of the gateway, `ssh_allow`, `trusted_proxies`, signals | `volume`, network, `ntp`, `log_mib`, `cache_mib`, `audit`, `rules_reset`, the first `files` or `db` |
+| Limits of the gateway, `ssh_allow`, `trusted_proxies`, signals | `volume`, network, `ntp`, `log_mib`, `access_log_mib`, `cache_mib`, `audit`, `rules_reset`, the first `files` or `db` |
 
 If a live deployment is impossible, the server names the reason. A reboot takes
 from seconds to a minute, depending on the machine; visitors see it.

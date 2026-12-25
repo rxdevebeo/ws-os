@@ -2,9 +2,12 @@
 # печатает, что попросят.
 
 log_mib = 1
+access_log_mib = 1
 volume = true
 
 [program.app]
 command = ["/bin/log-fixture"]
 profile = "unrestricted"
 port = 3000
+log_files = ["/data/log/*.log", "/data/link/*.log"]
+log_files_mib = 1

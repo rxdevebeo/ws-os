@@ -69,6 +69,9 @@ fn json_word() {
     // У лога `--json` — формат строк, и в искомом тексте он ничего не значит.
     assert_eq!(parse("log --json 5").unwrap().line, "log --json 5");
     assert!(!parse("log --grep a --json").unwrap().json);
+    // Свой разбор и у журнала запросов: флаг остаётся в строке.
+    assert_eq!(id("log requests -f"), Id::LogRequests);
+    assert_eq!(parse("log requests --json 5").unwrap().line, "log requests --json 5");
     let e = parse("version --json").unwrap_err();
     assert_eq!((e.code, e.code.exit()), (Code::NoJson, 2));
 }
@@ -105,6 +108,7 @@ fn roles_over_the_whole_table() {
             "boot",
             "time",
             "log",
+            "log requests",
             "release",
             "release manifest",
             "release components",

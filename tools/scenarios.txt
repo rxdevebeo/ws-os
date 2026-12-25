@@ -49,6 +49,7 @@ capture       quick  cause    -          tools/test-capture.sh
 log-power     full   cause    O4         tools/test-log.sh power
 log-wrap      full   cause    O4         tools/test-log.sh wrap
 log-flood     full   cause    O4         tools/test-log.sh flood
+log-files     full   cause    O4         tools/test-log.sh files
 notify        full   cause    O4         tools/test-notify.sh
 clock         full   cause    O1         tools/test-clock.sh
 no-rtc        full   cause    O1         tools/test-no-rtc.sh

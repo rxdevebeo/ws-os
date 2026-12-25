@@ -1,0 +1,56 @@
+//! Файлы логов в `/data` и журнал запросов: ключи и выбор файлов.
+
+use wsos_manifest::{Manifest, logfiles};
+
+fn parse(top: &str, keys: &str) -> Result<Manifest, wsos_manifest::Error> {
+    Manifest::parse(&format!(
+        "volume = true\n{top}\n[program.app]\ncommand = [\"/bin/app\"]\nprofile = \"native\"\nport = 3000\n{keys}\n"
+    ))
+}
+
+#[test]
+fn patterns_name_logs_in_data_only() {
+    let of = |p: &str| parse("", &format!("log_files = [{p:?}]"));
+    for good in ["/data/app.log", "/data/log/*.log", "/data/log/app-*", "/data/a.b/x*y"] {
+        let m = of(good).unwrap();
+        assert_eq!((m.programs[0].process.log_files.as_slice(), m.programs[0].process.log_files_mib), (&[good.to_string()][..], 32));
+    }
+    for bad in [
+        "/app/app.log", "/data", "/data/", "/data/*", "/data/*/app.log", "/data/../app/x.log", "/data/a*b*.log",
+        "/data/a b.log", "/database/app.log", "app.log", "/data//app.log", "",
+    ] {
+        assert!(of(bad).is_err(), "{bad}");
+    }
+    assert!(parse("", "log_files_mib = 8").is_err());
+    assert!(parse("", "log_files = [\"/data/a.log\", \"/data/a.log\"]").is_err());
+}
+
+#[test]
+fn an_old_part_is_told_from_a_log() {
+    let role = |name| logfiles::role("*.log", name);
+    assert_eq!((role("a.log"), role("a.log.1")), (Some(false), Some(true)));
+    assert_eq!((role("a.txt"), role("a.log.2"), role("a.log.1.1"), role(".log")), (None, None, None, Some(false)));
+    assert_eq!(logfiles::role("app*", "app.log.1"), Some(false));
+    // Начало и конец образца не накладываются.
+    assert!(!logfiles::matches("aba*aba", "ababa"));
+}
+
+#[test]
+fn the_oldest_go_first_and_the_newest_stays() {
+    let mib = 1 << 20;
+    assert_eq!(logfiles::excess(&[], 1), []);
+    assert_eq!(logfiles::excess(&[(mib, 1), (mib, 2)], 2), []);
+    assert_eq!(logfiles::excess(&[(mib, 3), (mib, 1), (mib, 2)], 2), [1]);
+    assert_eq!(logfiles::excess(&[(mib, 3), (mib, 1), (mib, 2)], 1), [1, 2]);
+    assert_eq!(logfiles::excess(&[(9 * mib, 1)], 1), []);
+}
+
+#[test]
+fn the_request_log_needs_a_volume_and_a_reboot() {
+    assert_eq!(parse("", "").unwrap().access_log_mib, 0);
+    let on = parse("access_log_mib = 16", "").unwrap();
+    assert_eq!(on.access_log_mib, 16);
+    assert_eq!(parse("", "").unwrap().live_obstacles(&on), ["access_log_mib changed"]);
+    let no_volume = "access_log_mib = 16\n[program.app]\ncommand = [\"/bin/app\"]\nprofile = \"native\"\n";
+    assert!(Manifest::parse(no_volume).unwrap_err().msg.contains("needs volume"));
+}

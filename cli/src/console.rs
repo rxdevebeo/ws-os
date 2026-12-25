@@ -932,9 +932,60 @@ pub fn status(host: &str, json: bool) -> Result<(), String> {
     c.run(&["ps"])
 }
 
-pub fn logs(host: &str, what: Option<&str>) -> Result<(), String> {
-    let what = console_word("logs", what.unwrap_or("-f"))?;
-    Console::new(host).interactive(&["log", what])
+/// Отбор строк лога.
+#[derive(Default)]
+pub struct Pick<'a> {
+    pub program: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub grep: Option<&'a str>,
+    pub json: bool,
+    /// Журнал запросов вместо лога.
+    pub requests: bool,
+}
+
+/// Команда консоли для `wsos logs`: `words` — число строк и `-f`. Сервер
+/// ответил бы на ошибку общей подсказкой, поэтому слова проверяются здесь.
+pub fn log_command(words: &[&str], pick: &Pick) -> Result<String, String> {
+    let (mut count, mut follow) = (None, false);
+    for w in words {
+        match *w {
+            "-f" if !follow => follow = true,
+            n if count.is_none() && n.parse::<u32>().is_ok_and(|n| n > 0) => count = Some(n),
+            _ => return Err(format!("logs HOST [N] [-f]: {w:?} is neither a number of lines nor -f")),
+        }
+    }
+    let mut line = String::from(if pick.requests { "log requests" } else { "log" });
+    if follow || count.is_none() && pick.since.is_none() {
+        line.push_str(" -f");
+    }
+    if let Some(n) = count {
+        line.push_str(&format!(" {n}"));
+    }
+    if let Some(program) = pick.program {
+        line.push_str(&format!(" --program {}", console_word("--program", program)?));
+    }
+    if let Some(since) = pick.since {
+        if wsos_manifest::keys::duration_s(since).is_none_or(|s| s == 0) {
+            return Err("--since: expected a time such as 30m, 6h or 2d".into());
+        }
+        line.push_str(&format!(" --since {since}"));
+    }
+    if pick.json {
+        line.push_str(" --json");
+    }
+    // Последним: до конца строки, с пробелами.
+    if let Some(text) = pick.grep {
+        let text = text.trim();
+        if text.is_empty() || text.len() > 256 || text.chars().any(char::is_control) {
+            return Err("--grep: 1 to 256 bytes of text in one line".into());
+        }
+        line.push_str(&format!(" --grep {text}"));
+    }
+    Ok(line)
+}
+
+pub fn logs(host: &str, line: &str) -> Result<(), String> {
+    Console::new(host).interactive(&[line])
 }
 
 pub fn rollback(host: &str, reboot: bool) -> Result<(), String> {
@@ -1218,5 +1269,35 @@ mod unit_tests {
         );
         assert!(!sig.exists());
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn log_commands() {
+        let pick = Pick::default;
+        let of = |words: &[&str], p: Pick| log_command(words, &p);
+        assert_eq!(of(&[], pick()).unwrap(), "log -f");
+        assert_eq!(of(&["20"], pick()).unwrap(), "log 20");
+        assert_eq!(of(&["-f", "20"], pick()).unwrap(), "log -f 20");
+        assert_eq!(of(&[], Pick { since: Some("1h"), ..pick() }).unwrap(), "log --since 1h");
+        assert_eq!(of(&["-f"], Pick { since: Some("1h"), ..pick() }).unwrap(), "log -f --since 1h");
+        let all = Pick { program: Some("app"), since: Some("2d"), grep: Some(" no such user "), json: true, requests: false };
+        assert_eq!(of(&["5"], all).unwrap(), "log 5 --program app --since 2d --json --grep no such user");
+        assert_eq!(of(&[], Pick { requests: true, grep: Some("404"), ..pick() }).unwrap(), "log requests -f --grep 404");
+        for words in [&["x"][..], &["1", "2"], &["-f", "-f"], &["0"], &["-1"]] {
+            assert!(of(words, pick()).is_err(), "{words:?}");
+        }
+        for bad in [
+            Pick { program: Some("a b"), ..pick() },
+            Pick { since: Some("0"), ..pick() },
+            Pick { grep: Some(" "), ..pick() },
+            Pick { grep: Some("a\nreboot"), ..pick() },
+        ] {
+            assert!(log_command(&[], &bad).is_err());
+        }
     }
 }

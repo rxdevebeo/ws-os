@@ -112,6 +112,13 @@ static TURN: AsyncLock = AsyncLock::new("log file turn");
 /// Начало этой загрузки в файле, мкс Unix (0 — лога на томе нет).
 static BOOT: AtomicU64 = AtomicU64::new(0);
 
+/// Байт на файл журнала в `mib` МиБ на томе в `capacity` байт.
+pub fn fit(mib: u64, capacity: u64) -> u64 {
+    (mib << 20)
+        .min(capacity / SHARE)
+        .min(crate::fs::mem_limit() / SHARE)
+}
+
 /// Запускает запись; том только что смонтирован, в нём `capacity` байт.
 pub fn start(capacity: u64) {
     let mib = crate::apps::get()
@@ -120,10 +127,7 @@ pub fn start(capacity: u64) {
             || (crate::fs::mem_limit() >> 26).clamp(DEFAULT_MIB.0, DEFAULT_MIB.1),
             u64::from,
         );
-    let size = (mib << 20)
-        .min(capacity / SHARE)
-        .min(crate::fs::mem_limit() / SHARE);
-    let slots = size / SIZE as u64;
+    let slots = fit(mib, capacity) / SIZE as u64;
     if slots < 2 {
         return;
     }

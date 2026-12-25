@@ -512,7 +512,8 @@ impl Answers {
                     .queue(&env, &keys),
             );
         }
-        let site = self.php_site(VIEWS, "/app/public").env(&env).secrets(&keys);
+        // Каналы `daily` и `single` проекта пишут сюда, а не в общий лог.
+        let site = self.php_site(VIEWS, "/app/public").env(&env).secrets(&keys).keys(&["log_files = [\"/data/storage/logs/*.log\"]"]);
         all.push(if up { site.keys(&["health = \"/up\""]) } else { site });
         all
     }
@@ -557,7 +558,8 @@ impl Answers {
         let mut site = self
             .php_site(CACHE, "/app/public")
             .env(&env)
-            .secrets(&keys);
+            .secrets(&keys)
+            .keys(&["log_files = [\"/data/log/*.log\"]"]);
         if !s.secret.is_empty() {
             // Заметка живёт в манифесте: `about` — статический текст.
             site.keys.push(format!("# Not copied from .env, set them as secrets: {}", s.secret.join(", ")));

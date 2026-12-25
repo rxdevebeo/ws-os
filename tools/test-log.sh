@@ -9,13 +9,17 @@
 #   4. журнал запросов программы не теряется, пока соседи молчат: 600 строк
 #      разом (раньше — 200); поток больше предела не вытесняет строки ядра и не
 #      идёт в COM1; обрезанная строка помечена;
-#   5. файл лога — кольцо в пределах `log_mib`, порядок строк не нарушен.
+#   5. файл лога — кольцо в пределах `log_mib`, порядок строк не нарушен;
+#   6. files: `--grep` показывает стек ошибки целиком; `log_files` — длинный
+#      файл в /data укорачивается без потери строк, лишние удаляются, чужие и
+#      то, на что ведёт ссылка, целы; `log requests` — все запросы, и после
+#      перезагрузки, без параметров.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test_case=${1:-all}
 case "$test_case" in
-    all|core|flood|power|wrap) ;;
-    *) echo "usage: $0 [all|core|flood|power|wrap]" >&2; exit 2 ;;
+    all|core|flood|power|wrap|files) ;;
+    *) echo "usage: $0 [all|core|flood|power|wrap|files]" >&2; exit 2 ;;
 esac
 source tools/env.sh
 source tools/log.sh
@@ -230,6 +234,87 @@ size=$(wc -c <"$work/fourth")
 ((size > min_bytes && size < max_bytes)) || fail "в логе $size байт при томе $disk_size"
 (($(tail -n 1 <<<"$spam") == spam_lines - 1)) || fail "последняя строка потока: $(tail -n 1 <<<"$spam")"
 echo "ok   кольцо на томе: $size байт, $(wc -l <<<"$spam") длинных строк по порядку"
+fi
+if [[ $test_case == files ]]; then
+    # Стек — строками; ищут кадр в середине, видеть надо всё.
+    for n in 1 2; do
+        app /err --data-binary "request $n came"
+        app /err --data-binary "PHP Fatal error:  Uncaught Exception: number $n in /app/a.php:3
+Stack trace:
+#0 /app/a.php(7): needle()
+#1 {main}
+  thrown in /app/a.php on line 3"
+    done
+    app /err --data-binary "all is well"
+    sleep 1
+    whole() { # whole ИМЯ — в файле оба стека по порядку и ничего больше
+        [[ $(grep -v '^--- boot' "$work/$1" | sed 's/.*app\[[0-9]*\]: //' | cut -c1-11 | tr '\n' '|') == \
+            'PHP Fatal e|Stack trace|#0 /app/a.p|#1 {main}|  thrown in|PHP Fatal e|Stack trace|#0 /app/a.p|#1 {main}|  thrown in|' ]] ||
+            fail "$1: $(cat "$work/$1")"
+    }
+    console log --program app --grep NEEDLE >"$work/stacks"
+    whole stacks
+    console log 1 --grep needle >"$work/last-stack"
+    [[ $(wc -l <"$work/last-stack") == 5 && $(<"$work/last-stack") == *"number 2"* ]] || fail "последний стек: $(cat "$work/last-stack")"
+    [[ $(console log --since 1h --json --grep needle | python3 -I -c 'import json,sys
+print(len([json.loads(l) for l in sys.stdin]))') == 10 ]] || fail "стеки в NDJSON"
+    echo "ok   поиск показывает стек ошибки целиком"
+
+    # Файл открыт программой всё время, пишет она и во время укорачивания.
+    app "/make?kib=300&name=keep/linked.log"
+    app "/make?kib=300&name=log/notes.txt"
+    for ((n = 0; n < 60; n++)); do
+        app "/own?kib=8"
+        sleep .7
+    done
+    log_has 'log_files: 1 files moved to .1' 60 || fail "длинный файл не укорочен"
+    console volume get .apps/app/log/app.log.1 >"$work/old-part"
+    console volume get .apps/app/log/app.log >"$work/new-part"
+    cat "$work/old-part" "$work/new-part" | awk '$1 != "line" || NR > 1 && $2 + 0 != p + 1 { bad++ } { p = $2 + 0 } END { exit bad || p != 60 * 8 * 16 - 1 }' ||
+        fail "в укороченном файле потеряны строки"
+    (($(wc -c <"$work/new-part") < 300000)) || fail "файл не укорочен"
+    for name in one two three four; do
+        app "/make?kib=250&name=log/$name.log"
+        sleep 1.1
+    done
+    log_has '[1-9] old ones deleted' 60 || fail "лишние файлы не удалены"
+    console volume ls .apps/app/log >"$work/files"
+    grep -q 'four.log' "$work/files" && grep -q 'notes.txt' "$work/files" || fail "удалено лишнее: $(cat "$work/files")"
+    grep -q 'app.log.1' "$work/files" && fail "самый старый файл остался: $(cat "$work/files")"
+    for name in log/notes.txt keep/linked.log; do
+        (($(console volume get ".apps/app/$name" | wc -c) == 300 * 1024)) || fail "$name изменён"
+    done
+    echo "ok   логи в /data в пределе, строки не потеряны, чужие файлы целы"
+
+    long=/long$(printf 'x%.0s' {1..300})
+    app "$long?token=secretword"
+    base="http://127.0.0.1:$((HOST_PORT + 2))"
+    seq -f "$base/count/%g" 1 400 | timeout 60 xargs -P 4 -n 50 curl -sf >/dev/null || fail "запросы"
+    console log requests 100000 >"$work/requests"
+    grep -q "GET :3000$long  app" "$work/requests" || fail "нет длинного пути: $(grep -a long "$work/requests" | head -2)"
+    grep -q secretword "$work/requests" && fail "параметры в журнале"
+    app "/cut$(printf 'y%.0s' {1..600})"
+    console log requests 1 --grep /cuty | grep -q 'y\.\.\.  app' || fail "обрезанный путь не отмечен"
+    [[ $(console log requests 100000 --grep /COUNT/ | wc -l) == 400 ]] || fail "в журнале не все запросы"
+    [[ $(console log requests 3 --program app --json --grep /count/ | python3 -I -c 'import json,sys
+r = [json.loads(l) for l in sys.stdin]
+assert all(x["status"] == 200 and x["program"] == "app" and x["completed"] and x["client"] for x in r), r
+print(len(r))') == 3 ]] || fail "журнал в NDJSON"
+    console log requests 5 --logfmt >/dev/null && fail "logfmt принят"
+    console log 3000 >"$work/common"
+    grep -q /count/ "$work/common" && fail "запросы попали в общий лог"
+    timeout 15 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 \
+        log requests -f 1 </dev/null >"$work/live" & live=$!
+    sleep 6
+    app /seen-live
+    wait "$live" || true
+    grep -q /seen-live "$work/live" || fail "log requests -f не показал новый запрос"
+    reboot files-second
+    [[ $(console log requests 100000 --grep /count/ | wc -l) == 400 ]] || fail "журнал запросов не пережил перезагрузку"
+    console log --program app --since 1h --grep needle >"$work/stacks-again"
+    whole stacks-again
+    echo "ok   журнал запросов: все 400, без параметров, на ходу и после перезагрузки"
 fi
 (($(console metrics | awk '$1 == "vol_errors" { print $2 }') == 0)) || fail "ошибки тома"
 grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"

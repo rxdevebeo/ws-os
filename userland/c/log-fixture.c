@@ -1,10 +1,12 @@
 /* Local HTTP fixture for the QEMU journal tests. */
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* N short lines at once, or one line of N bytes. */
@@ -20,9 +22,49 @@ static void print_many(unsigned count, int one) {
     fflush(stdout);
 }
 
+/* The log of the program itself: open from the first line on, as loggers do. */
+static int own_log = -1;
+static unsigned own_lines;
+
+/* KIB of numbered lines of 64 bytes, one write each. */
+static int append(int fd, unsigned kib, unsigned *number) {
+    char text[80];
+    for (unsigned i = 0; i < kib * 16; ++i) {
+        snprintf(text, sizeof(text), "line %08u %49s\n", (*number)++, "x");
+        if (write(fd, text, 64) != 64)
+            return -1;
+    }
+    return 0;
+}
+
+static int make_file(const char *path, unsigned kib) {
+    unsigned number = 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -1;
+    int result = append(fd, kib, &number);
+    close(fd);
+    return result;
+}
+
+static int files(const char *path) {
+    unsigned kib;
+    char name[32], full[64];
+    if (sscanf(path, "/own?kib=%u", &kib) == 1) {
+        if (own_log < 0)
+            own_log = open("/data/log/app.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        return append(own_log, kib, &own_lines);
+    }
+    if (sscanf(path, "/make?kib=%u&name=%31[a-z0-9./]", &kib, name) == 2) {
+        snprintf(full, sizeof(full), "/data/%s", name);
+        return make_file(full, kib);
+    }
+    return 0;
+}
+
 static void serve(FILE *input) {
-    char line[512], method[8], path[80];
-    if (!fgets(line, sizeof(line), input) || sscanf(line, "%7s %79s", method, path) != 2)
+    char line[1024], method[8], path[600];
+    if (!fgets(line, sizeof(line), input) || sscanf(line, "%7s %599s", method, path) != 2)
         return;
     size_t length = 0;
     do {
@@ -42,6 +84,8 @@ static void serve(FILE *input) {
             return;
     } else {
         unsigned first, count;
+        if (files(path) != 0)
+            return;
         if (sscanf(path, "/flood?n=%u", &count) == 1)
             print_many(count, 0);
         if (sscanf(path, "/long?n=%u", &count) == 1)
@@ -69,6 +113,10 @@ int main(void) {
     };
     if (server < 0 || bind(server, (struct sockaddr *)&address, sizeof(address)) < 0 || listen(server, 8) < 0)
         return 1;
+    mkdir("/data/log", 0755);
+    mkdir("/data/keep", 0755);
+    /* The path as the kernel sees it: the program itself has no such directory. */
+    (void)!symlink("/data/.apps/app/keep", "/data/link");
     puts("log app listening");
     fflush(stdout);
     for (;;) {

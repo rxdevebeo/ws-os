@@ -31,6 +31,7 @@
 //! ntp = ["ntp1.example.com", "192.0.2.1:123"]  # серверы времени (до 4); без
 //!                                   # ключа — от DHCP, облака или pool.ntp.org,
 //!                                   # [] — не сверяться
+//! access_log_mib = 16               # журнал всех запросов на томе, МиБ; 0 — нет
 //! log_mib = 4                       # лог на томе, МиБ (0..64, 0 — не хранить;
 //!                                   # без ключа — 4..32 по памяти машины);
 //!                                   # не больше 1/32 тома
@@ -82,6 +83,8 @@
 //!                                   # непустом списке без сетей IPv6 клиентов
 //!                                   # IPv6 нет
 //! env = ["NODE_ENV=production"]
+//! log_files = ["/data/log/*.log"]    # файлы логов в /data: ядро укорачивает и
+//!                                   # удаляет старые (logfiles.rs)
 //! workdir = "/app"                   # откуда считаются относительные пути; без ключа — /
 //! timezone = "Europe/Moscow"        # пояс процесса: переменная TZ, файл
 //!                                   # /usr/share/zoneinfo/Europe/Moscow в rootfs
@@ -236,6 +239,7 @@ pub mod capture;
 pub mod commands;
 pub mod components;
 pub mod configs;
+pub mod logfiles;
 pub mod contracts;
 pub mod dns;
 pub mod envset;
@@ -303,6 +307,8 @@ pub struct Manifest {
     pub ntp: Option<Vec<NtpServer>>,
     /// Размер лога на томе, МиБ (kernel/src/logfile.rs).
     pub log_mib: Option<u32>,
+    /// Журнал запросов на томе, МиБ; 0 — не ведётся (`access_log_mib`).
+    pub access_log_mib: u32,
     /// Том данных в `/data` (этап 10, kernel/src/volume.rs).
     pub volume: bool,
     /// `tpm = "required"`: программы — только с ключом хранилища,
@@ -1336,6 +1342,9 @@ pub struct Process {
     pub foreign_code: Vec<String>,
     /// Каталог, в котором процесс начинает (`workdir`); без ключа — `/`.
     pub workdir: Option<String>,
+    /// Файлы логов в `/data` и предел на все вместе ([`logfiles`]).
+    pub log_files: Vec<String>,
+    pub log_files_mib: u32,
     /// Каталоги выпуска, в которые процесс пишет (`writable`): своя копия на
     /// каждый запуск, остальное вне `/data` и `/tmp` — только чтение.
     pub writable: Vec<String>,
@@ -1787,6 +1796,7 @@ impl Manifest {
             trace_sample: None,
             ntp: None,
             log_mib: None,
+            access_log_mib: 0,
             volume: false,
             tpm_required: false,
             rules_reset: None,
@@ -1866,6 +1876,12 @@ impl Manifest {
                         m.release_target = list;
                     }
                     m.log_mib = keys.int("log_mib")?.map(|(v, _)| v);
+                    if let Some((v, l)) = keys.int("access_log_mib")? {
+                        if v > 0 && !m.volume {
+                            return Err(err(l, "access_log_mib: needs volume = true, the log is kept there"));
+                        }
+                        m.access_log_mib = v;
+                    }
                     m.cache_mib = keys.int("cache_mib")?.map(|(v, _)| v);
                     let g = &mut m.gateway;
                     for (key, slot) in [
@@ -2542,6 +2558,20 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
             .ok_or(keys.bad("writable", l))?,
         None => Vec::new(),
     };
+    let log_files = match keys.list("log_files")? {
+        Some((_, l)) if data_read_only => {
+            return Err(err(l, "log_files: the program may only read /data (data_read_only)"));
+        }
+        Some((list, l)) => logfiles::list(list).ok_or(keys.bad("log_files", l))?,
+        None => Vec::new(),
+    };
+    let log_files_mib = match keys.int("log_files_mib")? {
+        Some((_, l)) if log_files.is_empty() => {
+            return Err(err(l, "log_files_mib: only with log_files"));
+        }
+        Some((v, _)) => v,
+        None => logfiles::DEFAULT_MIB,
+    };
     let machine_stats = keys.flag("machine_stats")?;
     let noexec = keys.flag("noexec")?;
     if noexec
@@ -2562,6 +2592,8 @@ fn process(name: &str, keys: &mut Keys, line: usize) -> Result<Process, Error> {
         code,
         foreign_code: Vec::new(),
         workdir,
+        log_files,
+        log_files_mib,
         writable,
         files,
         db,

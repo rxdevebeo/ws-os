@@ -292,6 +292,7 @@ commands! {
     Time "time" "" Status Read Nothing Agent Text;
 
     Log "log" "[N | -f] [--program P] [--since 10m] [--json | --logfmt] [--grep TEXT]" Log Read Nothing Agent Own;
+    LogRequests "log requests" "[N | -f] [--program P] [--since 10m] [--json] [--grep TEXT]" Log Read Nothing Agent Own;
 
     Release "release" "" Release Read Nothing Agent Own;
     ReleaseManifest "release manifest" "" Release Read Nothing Human Text;
@@ -481,7 +482,7 @@ pub fn parse(line: &str) -> Result<Call, Refusal> {
         line: String::from(line),
         json: false,
     };
-    if command.id == Id::Log {
+    if matches!(command.id, Id::Log | Id::LogRequests) {
         // Формат строк лога — его собственный аргумент.
         call.json = wants_json(line);
         return Ok(call);
@@ -585,7 +586,7 @@ fn plain(call: &Call) -> bool {
     let args = call.args();
     match call.command.id {
         // Отбор прав не добавляет: весь лог роли и так открыт.
-        Id::Log => {
+        Id::Log | Id::LogRequests => {
             let mut args = args.iter();
             while let Some(&arg) = args.next() {
                 let ok = match arg {

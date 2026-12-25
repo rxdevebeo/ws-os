@@ -251,7 +251,12 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       --save FILE.tar: the report, the log and the state in one file to send to
       somebody; without secrets, and without the output of programs unless
       --programs is given
-  wsos logs HOST [N|-f]                kernel and program log (default -f)
+  wsos logs HOST [N] [-f] [--requests] [--program NAME] [--since 10m] [--grep TEXT] [--json]
+      kernel and program log. Without N and --since it goes on with new lines
+      (-f). --program: one program and what the kernel says about it. --grep:
+      messages with TEXT in any case, a stack trace whole; N counts messages.
+      --requests: every request to the sites instead, with access_log_mib in
+      the manifest
   wsos rollback HOST [--no-reboot]     previous release (or cancel the trial)
   wsos confirm HOST                    confirm a trial release
   wsos audit HOST... [--hosts FILE] [--release FILE] [--accept FILE]
@@ -613,12 +618,19 @@ fn run(args: &[String]) -> Result<(), Failure> {
             Ok(doctor::doctor(a.one("HOST")?, since, save.as_ref())?)
         }
         "logs" => {
-            let a = Args::parse(rest, &[])?;
-            match a.positional.as_slice() {
-                [host] => Ok(console::logs(host, None)?),
-                [host, what] => Ok(console::logs(host, Some(what))?),
-                _ => Err(usage("logs HOST [N|-f]")),
-            }
+            let a = Args::parse_with(rest, &["program", "since", "grep"], &["json", "requests"])?;
+            let Some((host, words)) = a.positional.split_first() else {
+                return Err(usage("missing HOST"));
+            };
+            let pick = console::Pick {
+                program: a.flag("program"),
+                since: a.flag("since"),
+                grep: a.flag("grep"),
+                json: a.on("json"),
+                requests: a.on("requests"),
+            };
+            let line = console::log_command(words, &pick).map_err(usage)?;
+            Ok(console::logs(host, &line)?)
         }
         "rollback" => {
             let a = Args::parse_with(rest, &[], &["no-reboot"])?;

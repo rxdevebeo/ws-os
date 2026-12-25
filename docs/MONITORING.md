@@ -39,7 +39,8 @@ monitor. The reason is in `wsos status`.
 ## Logs
 
 One log has the kernel, the gateway and the output of programs. A program writes to
-stdout and stderr; log files are not needed.
+stdout and stderr; log files are not needed. If a program insists on its own file in
+`/data`, give it a limit with `log_files`.
 
 ```bash
 wsos logs HOST
@@ -48,7 +49,7 @@ wsos logs HOST
 | What | Command |
 | --- | --- |
 | Last 200 lines, earlier boots too | `ssh HOST log 200` |
-| Errors of one program in an hour | `ssh HOST log --program app --since 1h --grep error` |
+| Errors of one program in an hour, stack traces whole | `wsos logs HOST --program app --since 1h --grep error` |
 | Warnings of the kernel | `ssh HOST log warnings` |
 | For a program | `ssh HOST log 200 --json` |
 
@@ -73,6 +74,11 @@ $ ssh HOST trace slow 2
 `app` is the time of your program. `queue` is waiting for a free place: add
 `instances` or make the program faster. `send` is the body coming from the visitor,
 `reply` the answer going to them.
+
+To keep every request, set `access_log_mib = 16` in the manifest (needs a volume, takes
+effect with a reboot) and look with `wsos logs HOST --requests`. It has addresses of
+visitors, but no parameters of paths. More on it and on log files:
+[Logs of programs and requests](technical/OPERATIONS.md#logs-of-programs-and-requests).
 
 With `trace_sample` in the manifest every request gets an `X-Request-ID` and a W3C
 `traceparent`, which the program receives too: write them to your own log.
