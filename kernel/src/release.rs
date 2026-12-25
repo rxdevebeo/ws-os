@@ -275,11 +275,20 @@ pub async fn needed() -> Needed {
                 out.unread = true;
             }
             // Такой слот и загрузка не примет.
-            Err(_) => {}
+            Err(REVOKED | OLDER | policy::REFUSED) => {}
+            // Порча могла быть в одном чтении: на зеркале у загрузки есть и
+            // вторая копия. Ключ для такого ядра не стирается.
+            Err(e) => {
+                log!("release", "WARNING: slot {}: {e}", slot_name(slot));
+                out.complete = false;
+            }
         }
     }
     out
 }
+
+const REVOKED: &str = "signed by a revoked key";
+const OLDER: &str = "the release is older than the data on the volume";
 
 /// Ядро выпуска в слоте; подпись проверена.
 async fn slot_kernel(slot: u8) -> Result<Option<[u8; 32]>, &'static str> {
@@ -317,7 +326,7 @@ async fn slot_kernel(slot: u8) -> Result<Option<[u8; 32]>, &'static str> {
         }
     };
     if trust.revoked.contains(&facts.key) || trust.keys.kind(&facts.key).is_none() {
-        return Err("signed by a revoked key");
+        return Err(REVOKED);
     }
     // Ядру чужого выпуска ключ хранилища не открывают.
     let code = trust.keys.only_code(&facts.key);
@@ -329,7 +338,7 @@ async fn slot_kernel(slot: u8) -> Result<Option<[u8; 32]>, &'static str> {
         .or_else(|| kernel_epoch_refusal(f.os_epoch))
         .is_some()
     {
-        return Err("the release is older than the data on the volume");
+        return Err(OLDER);
     }
     Ok(facts.kernel)
 }
@@ -1284,6 +1293,7 @@ fn load_slot(
             needs: r.needs,
             own_kernel: r.kernel.is_some() || r.kernel_ref.is_some(),
             sha256,
+            key: sig.0.key,
             only_code: trust.keys.only_code(&sig.0.key),
         };
         policy::at_boot(&candidate, volume)?;
@@ -1563,6 +1573,7 @@ async fn stage_in(
         needs: r.needs,
         own_kernel: r.kernel_ref.is_some(),
         sha256,
+        key: sig.0.key,
         only_code,
     };
     if let Some(why) = candidate.refusal_now() {
@@ -3046,6 +3057,16 @@ pub async fn set_held(
     if kernel.is_some() != w.has_kernel {
         return Err(Code::BadRelease.with(
             "sections kernel and kernel.ref come together: the release is not stored",
+        ));
+    }
+    // У тестового ядра нет лимитов на адрес шлюза и открыты /metrics.
+    let test_kernel = needs
+        .and_then(wsos_manifest::needs::Needs::parse)
+        .is_some_and(|n| n.test_kernel);
+    if kernel.is_some() && test_kernel && !crate::config::TEST_ROUTES {
+        crate::audit::record("release", "refused: a test kernel");
+        return Err(Code::BadRelease.with(
+            "the kernel of the release is a test build: build it with PROFILE=release: the release is not stored",
         ));
     }
     let os_epoch = kernel.map(|_| epoch_of(w.section(wsos_manifest::needs::SECTION)));

@@ -336,9 +336,59 @@ pub fn app_skipped(name: &[u8]) -> bool {
     APP_SKIP.contains(&name) || secret_file(name)
 }
 
-/// Файл с секретами; `master.key` открывает зашифрованные настройки Rails.
+/// Файлы, которые работающей программе не нужны, а внутри — ключи доступа.
+/// `master.key` открывает зашифрованные настройки Rails.
+const SECRET_FILES: [&[u8]; 14] = [
+    b".env",
+    b".envrc",
+    b"master.key",
+    b".npmrc",
+    b".yarnrc.yml",
+    b".pypirc",
+    b".netrc",
+    b".git-credentials",
+    b".aws",
+    b".ssh",
+    b"id_rsa",
+    b"id_ecdsa",
+    b"id_ed25519",
+    b"id_dsa",
+];
+
 fn secret_file(name: &[u8]) -> bool {
-    name == b".env" || name.starts_with(b".env.") || name == b"master.key"
+    SECRET_FILES.contains(&name) || name.starts_with(b".env.")
+}
+
+/// Похоже ли содержимое файла `path` слоя на закрытый ключ. Такие файлы
+/// остаются в выпуске: ключ программе иногда и нужен, а имя ничего не говорит.
+fn holds_key(path: &str, data: &[u8]) -> bool {
+    let has = |text: &[u8]| data.windows(text.len()).any(|w| w == text);
+    let rails = path.contains("config/credentials/") && path.ends_with(".key");
+    let composer = path.ends_with("/auth.json") && (has(b"http-basic") || has(b"github-oauth"));
+    rails || composer || has(b"-----BEGIN ") && has(b"PRIVATE KEY-----")
+}
+
+/// Предупреждение о закрытых ключах в слое; чужие пакеты держат ключи своих
+/// тестов: о них — молча.
+fn keys_inside(layer: &[u8]) -> Option<String> {
+    let files = entries(layer).ok()?;
+    let found: Vec<String> = files
+        .iter()
+        // Ключ — короткий файл; длинные просматривать незачем.
+        .filter(|(_, data)| data.len() < 64 << 10)
+        .map(|(name, data)| (String::from_utf8_lossy(name).into_owned(), data))
+        .filter(|(name, _)| !name.split('/').any(|d| matches!(d, "node_modules" | "vendor" | "site-packages")))
+        .filter(|(name, data)| holds_key(name, data))
+        .map(|(name, _)| name)
+        .collect();
+    let first = found.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let more = match found.len().saturating_sub(3) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    (!found.is_empty()).then(|| {
+        format!("WARNING: private keys go into the release: {first}{more}. Everyone who gets the release reads them: use secrets of the manifest")
+    })
 }
 
 /// Слой приложения: каталог `app` в `/app` выпуска, без [`app_skipped`].
@@ -353,6 +403,9 @@ pub fn app_layer(app: &Path) -> Result<Vec<u8>, String> {
     }
     let (layer, left) = archive(app, b"app", newest(), app_skipped)?;
     if let Some(note) = left_out(&left) {
+        eprintln!("wsos: {note}");
+    }
+    if let Some(note) = keys_inside(&layer) {
         eprintln!("wsos: {note}");
     }
     Ok(layer)
@@ -543,6 +596,8 @@ pub struct Spec {
     pub append_base: bool,
     /// Эпоха безопасности ядра выпуска, если он его несёт.
     pub epoch: Option<u32>,
+    /// Ядро выпуска собрано для тестов.
+    pub test_kernel: bool,
 }
 
 impl Spec {
@@ -566,6 +621,12 @@ impl Spec {
             "kernel.ref",
             format!("{abi} {}", hex(&Sha256::digest(&elf))).into_bytes(),
         );
+        self.test_kernel = wsos_elf::image::is_test_build(&elf);
+        if self.test_kernel {
+            eprintln!(
+                "wsos: WARNING: {name} is a test build (test routes, no limits for the gateway address): a production machine refuses it. Build it with PROFILE=release"
+            );
+        }
         self.add("kernel", elf);
         self.epoch = Some(epoch);
         Ok(())
@@ -576,6 +637,7 @@ impl Spec {
         let mut needs = wsos_manifest::needs::of(text)
             .map_err(|e| format!("manifest:{}: {}", e.line, e.msg))?;
         needs.epoch = self.epoch;
+        needs.test_kernel = self.test_kernel;
         // База, собранная раньше или позже этой программы, говорит о себе сама.
         let files = entries(self.base.as_deref().unwrap_or_default()).unwrap_or_default();
         let path = wsos_manifest::base::FILE.trim_start_matches('/').as_bytes();
@@ -911,6 +973,21 @@ mod tree_tests {
             let at = archive.windows(data.len()).position(|w| w == data.as_bytes());
             assert_eq!(at.unwrap() % ALIGN, 0, "{n}");
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn private_keys_in_a_layer_are_named() {
+        let d = scratch("keys");
+        fs::create_dir_all(d.join("node_modules/x")).unwrap();
+        fs::create_dir_all(d.join(".ssh")).unwrap();
+        fs::write(d.join("cert.pem"), "-----BEGIN CERTIFICATE-----").unwrap();
+        fs::write(d.join("node_modules/x/test.pem"), "-----BEGIN PRIVATE KEY-----").unwrap();
+        let (layer, left) = archive(&d, b"app", 0, app_skipped).unwrap();
+        assert_eq!((left, keys_inside(&layer)), (vec!["app/.ssh".to_string()], None));
+        fs::write(d.join("tls.pem"), "-----BEGIN RSA PRIVATE KEY-----").unwrap();
+        let (layer, _) = archive(&d, b"app", 0, app_skipped).unwrap();
+        assert!(keys_inside(&layer).unwrap().contains("release: app/tls.pem. "));
         let _ = fs::remove_dir_all(&d);
     }
 

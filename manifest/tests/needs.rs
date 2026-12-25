@@ -56,6 +56,8 @@ fn section_text() {
     }
     let kernel = Needs { epoch: Some(7), ..n.clone() };
     assert_eq!(Needs::parse(kernel.text().as_bytes()), Some(kernel.clone()));
+    let test = Needs { test_kernel: true, ..kernel.clone() };
+    assert_eq!(Needs::parse(test.text().as_bytes()), Some(test));
     assert_eq!(Needs::parse(format!("{}epoch 1\n", kernel.text()).as_bytes()), None);
     let twice = format!("{}wsos 1.0\n", n.text());
     assert_eq!(Needs::parse(twice.as_bytes()), None);

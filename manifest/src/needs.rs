@@ -10,6 +10,9 @@
 //! epoch 1
 //! ```
 //!
+//! Строка `test-kernel 1` — ядро выпуска собрано для тестов
+//! (`tools/build.sh` без `PROFILE=release`): рабочая машина его не берёт.
+//!
 //! `epoch` — эпоха безопасности ядра, которое несёт выпуск
 //! ([`contracts::EPOCH`]); без ядра строки нет.
 //!
@@ -68,6 +71,8 @@ pub struct Needs {
     pub contracts: [u32; 3],
     /// Эпоха безопасности ядра в выпуске; `None` — ядра в нём нет.
     pub epoch: Option<u32>,
+    /// Ядро выпуска — тестовая сборка.
+    pub test_kernel: bool,
 }
 
 const NAMES: [&str; 3] = ["release", "manifest", "profiles"];
@@ -114,7 +119,7 @@ pub fn of_with(text: &str, ours: Version, since: impl Fn(&str, &str) -> u32) -> 
             why = Some(String::from("wsos"));
         }
     }
-    Ok(Needs { os, why, contracts: OURS, epoch: None })
+    Ok(Needs { os, why, contracts: OURS, epoch: None, test_kernel: false })
 }
 
 fn asked_for(value: &Value) -> Option<Version> {
@@ -144,6 +149,9 @@ impl Needs {
         if let Some(epoch) = self.epoch {
             t.push_str(&format!("epoch {epoch}\n"));
         }
+        if self.test_kernel {
+            t.push_str("test-kernel 1\n");
+        }
         t
     }
 
@@ -154,6 +162,7 @@ impl Needs {
         let mut os = None;
         let mut contracts = [None; 3];
         let mut epoch = None;
+        let mut test_kernel = false;
         for line in text.lines() {
             let mut words = line.split(' ');
             let name = words.next()?;
@@ -169,6 +178,8 @@ impl Needs {
                 if epoch.replace(words.next()?.parse().ok()?).is_some() {
                     return None;
                 }
+            } else if name == "test-kernel" {
+                test_kernel = true;
             } else if let Some(i) = NAMES.iter().position(|n| *n == name) {
                 let number = words.next()?.parse().ok()?;
                 if contracts[i].replace(number).is_some() {
@@ -178,7 +189,7 @@ impl Needs {
         }
         let (os, why) = os?;
         let [Some(a), Some(b), Some(c)] = contracts else { return None };
-        Some(Needs { os, why, contracts: [a, b, c], epoch })
+        Some(Needs { os, why, contracts: [a, b, c], epoch, test_kernel })
     }
 
     /// Почему выпуск не для системы версии `ours`.
@@ -224,7 +235,7 @@ pub fn refusal(section: Option<&[u8]>, manifest: Option<&Manifest>) -> Option<St
         },
         (None, Some(m)) => {
             let os = m.wsos?;
-            Needs { os, why: Some(String::from("wsos")), contracts: OURS, epoch: None }.refusal(ours)
+            Needs { os, why: Some(String::from("wsos")), contracts: OURS, epoch: None, test_kernel: false }.refusal(ours)
         }
         (None, None) => None,
     }

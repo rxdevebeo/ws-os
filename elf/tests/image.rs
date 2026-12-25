@@ -127,6 +127,21 @@ fn damaged_files_do_not_panic() {
     }
 }
 
+#[test]
+fn a_test_kernel_says_so() {
+    use wsos_elf::image::{BUILD_SECTION, is_test_build};
+    let kernel = |mode: u64| {
+        let mut f = good();
+        put(&mut f, 0x3060, &8u64.to_le_bytes());
+        put(&mut f, 0x3100, format!("\0{BUILD_SECTION}\0").as_bytes());
+        put(&mut f, 0x2300, &mode.to_le_bytes());
+        f
+    };
+    assert!(is_test_build(&kernel(1)));
+    assert!(!is_test_build(&kernel(0)));
+    assert!(!is_test_build(&good()), "a kernel before the mark");
+}
+
 /// Выпуск принимает только ядро WS-OS: по этой отметке его отличают от любого
 /// другого файла ELF и узнают эпоху безопасности.
 #[test]

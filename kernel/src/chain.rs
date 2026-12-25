@@ -64,6 +64,12 @@ static MARKER: Marker = Marker {
     epoch: AtomicU64::new(crate::about::EPOCH as u64),
 };
 
+/// Режим сборки: по нему `wsos` узнаёт тестовое ядро.
+#[used]
+#[unsafe(link_section = ".wsos-build")]
+static BUILD: AtomicU64 =
+    AtomicU64::new((crate::config::TEST_ROUTES || crate::config::TRUST_GATEWAY) as u64);
+
 /// Что передал загрузчик: нужно для карты памяти нового ядра.
 static BOOT_INFO: AtomicU64 = AtomicU64::new(0);
 static SCREEN: crate::sync::IrqMutex<Option<(u64, FrameBufferInfo)>> =
@@ -292,14 +298,19 @@ impl Spots {
     }
 }
 
-/// Карта памяти загрузчика, из свободного в которой вырезаны `taken`.
-fn memory_map(original: &[MemoryRegion], taken: &[(u64, u64)]) -> Vec<MemoryRegion> {
+/// Карта памяти загрузчика, из свободного в которой вырезаны `taken`. Кусок
+/// может лежать на стыке областей: ядро их при выделении не различает.
+/// `None` — часть куска ни в одной области: новое ядро сочло бы её своей.
+fn memory_map(original: &[MemoryRegion], taken: &[(u64, u64)]) -> Option<Vec<MemoryRegion>> {
     let mut out: Vec<MemoryRegion> = Vec::new();
+    let mut cut = 0;
     for region in original {
         let mut start = region.start;
         if region.kind == MemoryRegionKind::Usable {
             for &(from, to) in taken {
-                if from >= region.start && to <= region.end {
+                let (from, to) = (from.max(region.start), to.min(region.end));
+                if from < to {
+                    cut += to - from;
                     out.push(MemoryRegion { start, end: from, kind: region.kind });
                     out.push(MemoryRegion {
                         start: from,
@@ -313,7 +324,7 @@ fn memory_map(original: &[MemoryRegion], taken: &[(u64, u64)]) -> Vec<MemoryRegi
         out.push(MemoryRegion { start, ..*region });
     }
     out.retain(|r| r.start < r.end);
-    out
+    (cut == taken.iter().map(|(from, to)| to - from).sum::<u64>()).then_some(out)
 }
 
 core::arch::global_asm!(
@@ -484,7 +495,8 @@ fn prepare(file: &[u8], chosen: &Chosen) -> Result<Jump, &'static str> {
     let mut taken = Vec::from([(arena.start, arena.end)]);
     taken.extend(crate::steal::frame().map(|f| (f, f + PAGE_SIZE)));
     taken.sort();
-    let map = memory_map(&original.memory_regions, &taken);
+    let map = memory_map(&original.memory_regions, &taken)
+        .ok_or("the memory of the new kernel is outside the memory map")?;
     let regions_at = size_of::<BootInfo>().next_multiple_of(align_of::<MemoryRegion>());
     if regions_at + map.len() * size_of::<MemoryRegion>() > (info_pages * PAGE_SIZE) as usize {
         return Err("the memory map does not fit");

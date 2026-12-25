@@ -7,7 +7,8 @@
 //! - выпуск назначен этому серверу (`release_target`);
 //! - `profile = "unrestricted"` приносит только образ;
 //! - ключ только для кода (`release/code.pub`) не меняет прав и ядра;
-//! - ядро выпуска не старее записанной на томе эпохи безопасности.
+//! - ядро выпуска не старее записанной на томе эпохи безопасности;
+//! - ядро выпуска не подписано ключом, отозванным на томе ([`REVOKED_FILE`]).
 //!
 //! С чем сравнивать выпуск ключа кода, при загрузке уже неизвестно: прежний
 //! манифест лежит на том же диске. Поэтому принятое `release set` записано на
@@ -19,7 +20,7 @@
 //! файлов тогда ещё не проверить: ключ бывает запечатан. Окончательно решает
 //! [`refusal`] перед запуском программ, по проверенным файлам.
 
-use super::{RUNNING_PARTS, STATE, epoch_of, hashes_text, parse_hashes};
+use super::{REVOKED_FILE, RUNNING_PARTS, STATE, epoch_of, hashes_text, parse_hashes};
 use crate::apps::OS_EPOCH_FILE;
 use crate::nvme::Selection;
 use crate::sync::IrqMutex;
@@ -85,6 +86,8 @@ pub(super) struct Candidate<'a> {
     pub needs: Option<&'a [u8]>,
     pub own_kernel: bool,
     pub sha256: [u8; 32],
+    /// Ключ подписи.
+    pub key: [u8; 32],
     /// Подписан ключом только для кода.
     pub only_code: bool,
 }
@@ -126,7 +129,7 @@ impl<'a> Volume<'a> {
 
     fn read(&mut self) -> &Early {
         self.seen.get_or_insert_with(|| {
-            let seen = crate::volume::early(self.data, self.mirror, &[ACCEPTED_FILE, OS_EPOCH_FILE]);
+            let seen = crate::volume::early(self.data, self.mirror, &[ACCEPTED_FILE, OS_EPOCH_FILE, REVOKED_FILE]);
             *UNKNOWN.lock() = matches!(seen, Early::Unread);
             seen
         })
@@ -152,6 +155,14 @@ pub(super) fn at_boot(c: &Candidate, volume: &mut Volume) -> Result<(), &'static
         let Early::Files(files) = volume.read() else {
             return None;
         };
+        // Заголовок диска выпусков мог потерять отзыв. Проверка перед запуском
+        // программ (`revoked_refusal`) опоздала бы: ядро уже работает.
+        if files[2].as_ref().is_some_and(|t| parse_hashes(t).contains(&c.key)) {
+            return Some(alloc::format!(
+                "it brings its own kernel and is signed by the key {} revoked on the volume",
+                crate::keys::fingerprint(&c.key)
+            ));
+        }
         let text = files[1].as_ref()?;
         let have: u32 = core::str::from_utf8(text).ok()?.trim().parse().ok()?;
         let epoch = epoch_of(c.needs);
@@ -199,32 +210,35 @@ pub(super) async fn accept(sha256: [u8; 32]) -> Result<(), i64> {
 /// Почему программам работающего выпуска нельзя запускаться: последняя
 /// проверка, том уже смонтирован и ключ его файлов известен.
 pub fn refusal() -> Option<String> {
-    let (key, sha256) = {
+    let (key, only_code, sha256) = {
         let g = STATE.lock();
         let st = g.as_ref()?;
         st.running?;
         let key = st.boot_key?;
-        (st.keys.only_code(&key), st.running_sha256?)
+        (key, st.keys.only_code(&key), st.running_sha256?)
     };
     let c = Candidate {
         manifest: RUNNING_PARTS.lock().0,
         needs: None,
         own_kernel: crate::chain::chosen().is_some(),
         sha256,
-        only_code: key,
+        key,
+        only_code,
     };
     c.refusal(|| {
         if crate::volume::mounted() {
             return accepted(&sha256);
         }
         // Том не смонтирован: ядро образа уже решило по тому, что прочитало.
-        let unknown = *UNKNOWN.lock();
-        if unknown {
+        // Непрочитанный список — не согласие: том портит и тот, кто подложил
+        // выпуск.
+        if *UNKNOWN.lock() {
             log!(
                 "release",
-                "WARNING: the release is signed by the code-only key, and the volume that lists the accepted ones cannot be read"
+                "ERROR: the release is signed by the code-only key, and the volume that lists the accepted ones cannot be read: not started"
             );
+            return false;
         }
-        unknown || crate::chain::chosen().is_some()
+        crate::chain::chosen().is_some()
     })
 }
