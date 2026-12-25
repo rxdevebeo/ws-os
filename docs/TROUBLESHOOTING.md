@@ -59,6 +59,7 @@ here.
 | What you see | What to do |
 | --- | --- |
 | No certificate from Let's Encrypt | `ssh HOST tls` and `ssh HOST log --program acme 50`. Does the name point to this server, and is port 80 open? |
+| `the account is deactivated` in the log of `acme` | Nothing: the next try makes a new account. If a CAA record of the domain names the old account (`accounturi`), change the record |
 | The issue was refused for too many attempts | Wait: the authority has limits. The client repeats by itself |
 | A certificate warning in `wsos dev` | It is self-signed there |
 | 443 does not answer at all | Is there a program with `tls = true`? Is the port open at the provider? |

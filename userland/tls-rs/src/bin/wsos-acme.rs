@@ -190,8 +190,24 @@ impl Daemon {
             )?);
         }
         let acct = self.account.as_mut().unwrap();
-        let mut acme = Acme::new(&self.http, directory, acct, &self.rng)?;
-        acme.issue(names, &self.tokens)
+        let issued = Acme::new(&self.http, directory, acct, &self.rng)?.issue(names, &self.tokens);
+        if self.account.as_ref().is_some_and(|a| a.deactivated) {
+            self.retire_account();
+        }
+        issued
+    }
+
+    /// Отключённая запись не оживает (RFC 8555, 7.3.6), и с её ключом новой не
+    /// завести: прежний ключ откладывается, следующая попытка создаст другой.
+    fn retire_account(&mut self) {
+        let old = format!("{}.deactivated", self.account_path);
+        match std::fs::rename(&self.account_path, &old) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                say!("the account is deactivated, but its key stays: {}: {e}", self.account_path);
+            }
+            _ => say!("the account is deactivated: the next try makes a new one, the old key is in {old}"),
+        }
+        self.account = None;
     }
 
     fn tick(&mut self) {
@@ -427,6 +443,8 @@ struct Account {
     jwk: String,
     thumbprint: String,
     kid: Option<String>,
+    /// УЦ ответил, что запись с этим ключом отключена.
+    deactivated: bool,
 }
 
 impl Account {
@@ -470,6 +488,7 @@ impl Account {
             jwk,
             thumbprint,
             kid: None,
+            deactivated: false,
         }
     }
 
@@ -615,6 +634,11 @@ impl<'a> Acme<'a> {
             // Учётной записи у УЦ больше нет: следующая попытка создаст новую.
             if r.problem().contains("accountDoesNotExist") {
                 self.acct.kid = None;
+            }
+            let problem = r.problem();
+            if problem.contains("error:unauthorized") && problem.contains("deactivated") {
+                // Окончательный ответ — на newAccount: он назван по ключу.
+                self.acct.deactivated = self.acct.kid.take().is_none();
             }
             return Err(format!("{what}: HTTP {}: {}", r.status, r.problem()));
         }
@@ -2466,6 +2490,71 @@ mod tests {
         assert_eq!(account.kid.as_deref(), Some(account_url.as_str()));
         let seen = server.join().unwrap();
         assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn a_deactivated_account_gets_a_new_key() {
+        let (cert, config) = tls_parts();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let origin = format!("https://{authority}");
+        let base = origin.clone();
+        // Каждая попытка читает каталог и берёт nonce.
+        let server = std::thread::spawn(move || {
+            serve_loop(listener, config, 12, move |req, _| {
+                let reply = match req.target.as_str() {
+                    "/dir" => Reply::new(
+                        200,
+                        &format!(
+                            r#"{{"newNonce":"{base}/nonce","newAccount":"{base}/account","newOrder":"{base}/order"}}"#
+                        ),
+                    ),
+                    "/nonce" => Reply::new(200, ""),
+                    "/order" => Reply::new(
+                        401,
+                        r#"{"type":"urn:ietf:params:acme:error:unauthorized","detail":"Account is not valid, has status \"deactivated\""}"#,
+                    ),
+                    _ => Reply::new(
+                        403,
+                        r#"{"type":"urn:ietf:params:acme:error:unauthorized","detail":"An account with the provided public key exists but is deactivated"}"#,
+                    ),
+                };
+                reply.header("Replay-Nonce", "n")
+            })
+        });
+        let dir = temp_dir("deactivated");
+        let path = dir.join("account.pk8");
+        let http = pinned_http(&cert);
+        let mut daemon = Daemon::with_paths(
+            http,
+            Arc::new(Mutex::new(HashMap::new())),
+            "unused",
+            dir.to_str().unwrap(),
+            path.to_str().unwrap(),
+        );
+        let names = [String::from("a.example.test")];
+        let directory = format!("{origin}/dir");
+        let mut account = Account::load_at(dir.to_str().unwrap(), path.to_str().unwrap(), &daemon.rng).unwrap();
+        account.kid = Some(format!("{origin}/acct/1"));
+        daemon.account = Some(account);
+        let first = std::fs::read(&path).unwrap();
+        // Отказ по адресу записи: ключ ещё прежний, адрес забыт.
+        assert!(daemon.issue(&directory, &names).is_err());
+        assert!(daemon.account.as_ref().unwrap().kid.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        // Отказ по ключу: он отложен.
+        assert!(daemon.issue(&directory, &names).is_err());
+        assert!(daemon.account.is_none() && !path.exists());
+        assert_eq!(std::fs::read(dir.join("account.pk8.deactivated")).unwrap(), first);
+        // Следующая попытка идёт с новым ключом.
+        assert!(daemon.issue(&directory, &names).is_err());
+        assert_ne!(std::fs::read(dir.join("account.pk8.deactivated")).unwrap(), first);
+        // Запросов — 3 на попытку; остальные три закрывают сервер.
+        for _ in 0..3 {
+            let _ = ask(&daemon.http, "GET", &directory, None);
+        }
+        assert_eq!(server.join().unwrap().len(), 12);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
