@@ -611,9 +611,11 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
             .into_iter()
             .filter_map(|n| Some((n, volume::kernel_file(n)?)))
             .collect();
-        // Без записи о принятом выпуск ключа кода не загрузился бы.
-        let accepted = crate::release::policy::ACCEPTED_FILE;
-        kept.extend(volume::kernel_unchecked(accepted).map(|data| (accepted, data)));
+        // Список принятых выпусков ключа кода не переносится: подпись не
+        // проверена, и новый ключ заверил бы строку, которую вписал тот, кто
+        // пишет диск. Такие выпуски администратор ставит заново.
+        let accepted = volume::kernel_unchecked(crate::release::policy::ACCEPTED_FILE);
+        let accepted = accepted.is_some_and(|data| !data.is_empty());
         // Ключи входа — действующие: отзывы с тома ([`unverified`]) и сделанное
         // с консоли, пока машина заперта. Отозванный ключ образа не должен
         // заработать снова.
@@ -642,11 +644,15 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
         settle_held(Settle::Fill).await;
         crate::audit::record("vault-key", "reset: a new key");
         log!("vault", "WARNING: vault reset: a new vault key, the old secrets are gone");
-        Ok(String::from(if enforced() {
+        let mut text = String::from(if enforced() {
             "a new vault key is made and sealed: take its spare key (vault spare), then set the secrets again\nreboot to get a permanent host key of SSH\n"
         } else {
             "the vault key is not sealed any more: secrets come from the image after a reboot\n"
-        }))
+        });
+        if accepted {
+            text.push_str("releases signed by the code-only key are not accepted any more: store them again (release set)\n");
+        }
+        Ok(text)
     })
     .await
 }

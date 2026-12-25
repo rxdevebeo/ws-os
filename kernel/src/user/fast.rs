@@ -616,6 +616,8 @@ fn call(
             g.r9 as u32,
             w,
         ),
+        // Вызовы процесса HTTP чужой программе не достаются и по короткому пути.
+        ring3::SYSCALL if !proc.is_http() => None,
         ring3::SYSCALL if g.rdi == ring3::Op::Read as u64 => {
             let len = (g.r8 as usize).min(ring3::MAX_IO);
             if !mem.writable(g.rdx, len) {

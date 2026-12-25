@@ -479,6 +479,11 @@ impl InterfaceInner {
                 // WSOS: the advertisement is about its target (RFC 4861 7.2.5);
                 // its source may be another address of the same neighbor.
                 let ip_addr = target_addr.into();
+                // An unasked one creates no entry: a stranger on the link would
+                // push the router and the live neighbors out of the cache.
+                if !self.neighbor_cache.expects(&ip_addr) {
+                    return None;
+                }
                 if let Some(lladdr) = lladdr {
                     let lladdr = check!(lladdr.parse(self.caps.medium));
                     if !lladdr.is_unicast() || !target_addr.x_is_unicast() {

@@ -407,8 +407,11 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
     ///
     /// See [`Self::receive_complete`].
     pub unsafe fn receive_complete_part(&mut self, token: u16, rx_buf: &mut [u8]) -> Result<usize> {
+        let room = rx_buf.len();
         // SAFETY: The caller promises that `rx_buf` is the one passed to `receive_begin`.
-        Ok(unsafe { self.recv_queue.pop_used(token, &[], &mut [rx_buf])? } as usize)
+        let len = unsafe { self.recv_queue.pop_used(token, &[], &mut [rx_buf])? } as usize;
+        // WSOS: the device names the length; past the buffer there is nothing.
+        if len > room { Err(Error::IoError) } else { Ok(len) }
     }
 
     /// Sends a packet to the network, and blocks until the request completed.

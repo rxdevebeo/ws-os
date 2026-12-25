@@ -18,10 +18,12 @@
 //! Ядро выпуска запускается до монтирования тома, поэтому том перед этим
 //! читается отдельно, без записи ([`crate::volume::early`]). Подпись служебных
 //! файлов тогда ещё не проверить: ключ бывает запечатан. Окончательно решает
-//! [`refusal`] перед запуском программ, по проверенным файлам.
+//! [`refusal`] перед запуском программ, по проверенным файлам. Выпуск без тома
+//! (`volume = false`) их не увидит никогда: его отзыв и эпоху решает только
+//! чтение до монтирования.
 
 use super::{REVOKED_FILE, RUNNING_PARTS, STATE, epoch_of, hashes_text, parse_hashes};
-use crate::apps::OS_EPOCH_FILE;
+use crate::apps::{EPOCH_FILE, OS_EPOCH_FILE};
 use crate::nvme::Selection;
 use crate::sync::IrqMutex;
 use crate::volume::Early;
@@ -129,7 +131,8 @@ impl<'a> Volume<'a> {
 
     fn read(&mut self) -> &Early {
         self.seen.get_or_insert_with(|| {
-            let seen = crate::volume::early(self.data, self.mirror, &[ACCEPTED_FILE, OS_EPOCH_FILE, REVOKED_FILE]);
+            let names = [ACCEPTED_FILE, OS_EPOCH_FILE, REVOKED_FILE, EPOCH_FILE];
+            let seen = crate::volume::early(self.data, self.mirror, &names);
             *UNKNOWN.lock() = matches!(seen, Early::Unread);
             seen
         })
@@ -149,27 +152,42 @@ pub(super) fn at_boot(c: &Candidate, volume: &mut Volume) -> Result<(), &'static
         Early::Files(files) => files[0].as_ref().is_some_and(|t| parse_hashes(t).contains(&c.sha256)),
     };
     let why = c.refusal(|| listed(volume)).or_else(|| {
-        if !c.own_kernel {
+        let bare = parse(c.manifest).filter(|m| !m.volume);
+        if !c.own_kernel && bare.is_none() {
             return None;
         }
-        let Early::Files(files) = volume.read() else {
-            return None;
+        let files = match volume.read() {
+            Early::Files(files) => files,
+            // Прочитать отзывы позже будет некому. Серверу, у которого тома нет
+            // и в образе, терять нечего.
+            Early::Unread if bare.is_some() && parse(*IMAGE.lock()).is_some_and(|m| m.volume) => {
+                return Some(String::from(
+                    "it runs without the volume, and the revoked keys and epochs on the volume cannot be read",
+                ));
+            }
+            Early::Absent | Early::Unread => return None,
         };
         // Заголовок диска выпусков мог потерять отзыв. Проверка перед запуском
         // программ (`revoked_refusal`) опоздала бы: ядро уже работает.
         if files[2].as_ref().is_some_and(|t| parse_hashes(t).contains(&c.key)) {
             return Some(alloc::format!(
-                "it brings its own kernel and is signed by the key {} revoked on the volume",
+                "it {} and is signed by the key {} revoked on the volume",
+                if c.own_kernel { "brings its own kernel" } else { "runs without the volume" },
                 crate::keys::fingerprint(&c.key)
             ));
         }
-        let text = files[1].as_ref()?;
-        let have: u32 = core::str::from_utf8(text).ok()?.trim().parse().ok()?;
+        let number = |text: &Option<Vec<u8>>| -> Option<u32> {
+            core::str::from_utf8(text.as_ref()?).ok()?.trim().parse().ok()
+        };
         let epoch = epoch_of(c.needs);
-        (epoch < have).then(|| {
-            alloc::format!(
+        if let Some(have) = number(&files[1]).filter(|&have| c.own_kernel && epoch < have) {
+            return Some(alloc::format!(
                 "security epoch {epoch} of its kernel is below {have} recorded on the volume"
-            )
+            ));
+        }
+        let epoch = bare?.release_epoch.unwrap_or(0);
+        number(&files[3]).filter(|&have| epoch < have).map(|have| {
+            alloc::format!("release_epoch {epoch} of its manifest is below {have} recorded on the volume")
         })
     });
     let Some(why) = why else { return Ok(()) };

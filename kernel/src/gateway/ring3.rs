@@ -853,10 +853,7 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             0
         }
         Op::Cancel => {
-            let waiting = client.state.lock().waiting.take();
-            if let Some(c) = waiting {
-                c.cancel();
-            }
+            stop_waiting(&client);
             0
         }
         Op::Notice => {
@@ -1036,6 +1033,8 @@ fn begin(client: &Client, begin: &Begin<'_>) -> Begun {
     }
     trace.request(addr, begin.target);
     let id = trace.context().is_some().then_some((trace.id, trace.sampled));
+    // Место прежнему запросу новому не достаётся.
+    stop_waiting(client);
     let old = client.state.lock().request.replace(Request {
         trace,
         target: 0,
@@ -1070,8 +1069,32 @@ async fn admit(target: u16, key: IpAddr, upload: bool) -> Result<(InFlight, Inst
     Ok((flight, Instance::pick(target).await))
 }
 
+/// Больше не ждёт допуска. Ожидание у клиента одно: процесс HTTP может быть
+/// взломан и просить допуск снова и снова, не дожидаясь ответа.
+fn stop_waiting(client: &Client) {
+    let waiting = client.state.lock().waiting.take();
+    if let Some(c) = waiting {
+        c.cancel();
+    }
+}
+
 /// Отдаёт место запросу `client`. Запроса уже нет — место возвращается.
-fn settle(client: &Client, result: Result<(InFlight, Instance), Stop>) -> Admitted {
+/// `None` — ожидание `turn` отменили или сменило другое: место возвращается, и
+/// отвечать некому.
+fn settle(
+    client: &Client,
+    result: Result<(InFlight, Instance), Stop>,
+    turn: Option<&Arc<Cancel>>,
+) -> Option<Admitted> {
+    let mut state = client.state.lock();
+    if let Some(turn) = turn {
+        if !state.waiting.as_ref().is_some_and(|w| Arc::ptr_eq(w, turn)) {
+            drop(state);
+            drop(result);
+            return None;
+        }
+        state.waiting = None;
+    }
     let (flight, instance) = match result {
         Ok(pair) => pair,
         Err(stop) => {
@@ -1079,24 +1102,26 @@ fn settle(client: &Client, result: Result<(InFlight, Instance), Stop>) -> Admitt
                 Stop::Error(status, _, retry) => (status, retry),
                 Stop::Close => (503, None),
             };
-            return Admitted::Refused {
+            return Some(Admitted::Refused {
                 status,
                 retry_s: retry.unwrap_or(0),
-            };
+            });
         }
     };
     let (port, generation) = (instance.port, instance.generation);
     let mut pair = Some((Some(flight), instance));
-    if let Some(r) = client.state.lock().request.as_mut() {
+    if let Some(r) = state.request.as_mut() {
         r.trace.mark(Phase::Admitted);
         r.trace.instance(port);
         core::mem::swap(&mut r.admitted, &mut pair);
     }
+    drop(state);
     drop(pair);
-    Admitted::Instance { port, generation }
+    Some(Admitted::Instance { port, generation })
 }
 
 fn open(client: &Arc<Client>, target: u16, upload: bool) -> Option<Admitted> {
+    stop_waiting(client);
     let own = target == client.port && !crate::domains::enabled();
     if !own && !crate::domains::serves(target) {
         return Some(Admitted::Refused {
@@ -1116,7 +1141,7 @@ fn open(client: &Arc<Client>, target: u16, upload: bool) -> Option<Admitted> {
     let mut waiting: Pin<Box<_>> = Box::pin(admit(target, key, upload));
     let mut cx = Context::from_waker(Waker::noop());
     if let Poll::Ready(r) = waiting.as_mut().poll(&mut cx) {
-        return Some(settle(client, r));
+        return settle(client, r, None);
     }
     // Очередь: ждёт задача CPU 0, ответ придёт событием.
     let cancel = Arc::new(Cancel {
@@ -1129,15 +1154,7 @@ fn open(client: &Arc<Client>, target: u16, upload: bool) -> Option<Admitted> {
         let Either::First(r) = select(waiting, cancel.wait()).await else {
             return;
         };
-        let result = settle(&client, r);
-        let left = {
-            let mut state = client.state.lock();
-            state.waiting = None;
-            // Отменили, пока место выдавали.
-            let cancelled = cancel.done.load(Ordering::Acquire);
-            cancelled.then(|| state.request.as_mut().and_then(|r| r.admitted.take()))
-        };
-        if left.is_none() {
+        if let Some(result) = settle(&client, r, Some(&cancel)) {
             let fd = client.fd.load(Ordering::Relaxed);
             client.home().post(Item::Event(Event::Admitted { fd, result }));
         }
@@ -1302,8 +1319,17 @@ fn send(proc: &Process, client: &Arc<Client>, socket: &Socket, fd: u64, buf: &[u
     let Some(file) = proc.files.lock().get(fd) else {
         return -EBADF;
     };
+    // Числа называет процесс HTTP, а он может быть взломан: за концом файла
+    // отдавать нечего, и дальше суммы не переполняются.
+    let size = match &file.kind {
+        files::FileKind::Data(files::Data::Asset(a)) => (**a).as_ref().len() as u64,
+        files::FileKind::Stored(r) => r.file.size,
+        _ => return -EBADF,
+    };
+    if start > end || end > size {
+        return -EINVAL;
+    }
     let end = match &file.kind {
-        files::FileKind::Data(files::Data::Asset(_)) => end,
         files::FileKind::Stored(_) if start < end => {
             let state = client.state.lock();
             let ready = state.portion.as_ref().filter(|p| {
@@ -1322,10 +1348,9 @@ fn send(proc: &Process, client: &Arc<Client>, socket: &Socket, fd: u64, buf: &[u
                 }
             }
         }
-        files::FileKind::Stored(_) => end,
-        _ => return -EBADF,
+        _ => end,
     };
-    let body = end.saturating_sub(start) as usize;
+    let body = (end - start) as usize;
     let fill = |out: &mut [u8], done: usize| {
         let of_head = head.get(done..).unwrap_or(&[]);
         let n = of_head.len().min(out.len());
@@ -1347,6 +1372,7 @@ fn send(proc: &Process, client: &Arc<Client>, socket: &Socket, fd: u64, buf: &[u
 }
 
 /// Читает с диска порцию файла, которая нужна клиенту; готова — событие.
+/// `start < end`, и обе границы — в файле.
 /// Пока задача читает, новая просьба только заменяет прежнюю: процесс HTTP
 /// может быть взломан и повторять вызов без конца.
 fn load(client: &Arc<Client>, file: &Arc<files::OpenFile>, start: u64, end: u64) {

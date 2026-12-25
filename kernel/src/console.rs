@@ -1074,7 +1074,17 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         }
         Id::Boot => text = crate::boot::text(),
         Id::BootCrash => text = crate::crash::text(0),
-        Id::BootConfirm => text = to_end(crate::boot::confirm_console()).await?,
+        Id::BootConfirm => {
+            // Подтвердить загрузку пробного выпуска — подтвердить и его: у
+            // ключа с узкими правами это делает `release confirm`, который
+            // смотрит на здоровье.
+            if crate::release::trial_running() && rights(out, "boot confirm").role != Role::Admin {
+                return Err(Code::Denied
+                    .with("a trial release is running: a restricted key confirms it with release confirm")
+                    .into());
+            }
+            text = to_end(crate::boot::confirm_console()).await?;
+        }
         Id::BootClear => {
             let (no_volume, lost) = match args[..] {
                 [] => (false, false),

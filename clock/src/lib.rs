@@ -227,6 +227,65 @@ impl RtcAhead {
     }
 }
 
+/// Точка отсчёта для всего, на что серверы увели часы от RTC. Обычный сдвиг
+/// ([`RtcAhead`]) для этого не годится: он переучивается, и серия шагов короче
+/// [`PANIC_US`] уводила бы часы без предела (отчёт 25 декабря 2026, H-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Anchor {
+    /// Насколько RTC впереди принятого времени.
+    ahead: i64,
+    /// Показание RTC относительно `uptime` при последней сверке.
+    raw: i64,
+    /// Когда поставлена, `uptime`.
+    since: i64,
+}
+
+impl Anchor {
+    /// `raw` — показание RTC минус `uptime`, `offset` — принятое время минус
+    /// `uptime`.
+    pub fn new(raw: i64, offset: i64, now: i64) -> Self {
+        Self { ahead: raw - offset, raw, since: now }
+    }
+
+    /// Насколько время `offset` ушло от RTC с тех пор.
+    pub fn strayed(&self, raw: i64, offset: i64) -> i64 {
+        raw - self.ahead - offset
+    }
+
+    /// Сколько за это время мог уйти сам RTC: 1000 ppm с запасом, у кварца —
+    /// до 200.
+    fn drift(&self, now: i64) -> i64 {
+        (now - self.since).max(0) / 1000
+    }
+
+    /// Можно ли увести часы на `offset`: все шаги вместе — до [`PANIC_US`].
+    pub fn allows(&self, raw: i64, offset: i64, now: i64) -> bool {
+        self.strayed(raw, offset).abs() <= PANIC_US + self.drift(now)
+    }
+
+    /// Годится ли время `offset`, чтобы записать его в RTC: иначе подделка
+    /// пережила бы перезагрузку.
+    pub fn may_write(&self, raw: i64, offset: i64, now: i64) -> bool {
+        self.strayed(raw, offset).abs() <= 10 * PAUSE_US + self.drift(now)
+    }
+
+    /// Сверка принята. RTC, который с прошлой прыгнул сам, перевели (`retuned` —
+    /// сервер при этом согласен с часами): отсчёт — заново. Прыгнули часы —
+    /// остаётся прежним.
+    pub fn accepted(&mut self, raw: i64, offset: i64, now: i64, retuned: bool) {
+        if retuned && (raw - self.raw).abs() > 5 * PAUSE_US {
+            *self = Self::new(raw, offset, now);
+        }
+        self.raw = raw;
+    }
+
+    /// Ядро само перевело RTC на `by`.
+    pub fn written(&mut self, by: i64) {
+        self.ahead += by;
+        self.raw += by;
+    }
+}
+
 /// Метки времени (с), которые ещё в окне `window` до `now`. Метка из будущего
 /// — часы с тех пор перевели назад (или их нет, и каждая загрузка начинает с
 /// одного времени): она считается сделанной сейчас, а не забывается.

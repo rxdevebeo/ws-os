@@ -2911,11 +2911,7 @@ impl<'a> Socket<'a> {
         if self.state != State::Listen || repr.control.quash_psh() != TcpControl::None {
             return false;
         }
-        let addr_ok = match self.listen_endpoint.addr {
-            Some(addr) => ip_repr.dst_addr() == addr,
-            None => self.listen_filter.is_none_or(|f| f(ip_repr.src_addr(), ip_repr.dst_addr())),
-        };
-        if !addr_ok || repr.dst_port == 0 || repr.dst_port != self.listen_endpoint.port {
+        if !self.listens_for(ip_repr, repr) {
             return false;
         }
         self.set_peer_mss(mss);
@@ -3108,18 +3104,23 @@ impl<'a> Socket<'a> {
                 && repr.src_port == tuple.remote.port
         } else {
             // We're listening, reject packets not matching the listen endpoint.
-            let addr_ok = match self.listen_endpoint.addr {
-                Some(addr) => ip_repr.dst_addr() == addr,
-                // WSOS: см. `set_listen_filter`.
-                None => self.listen_filter.is_none_or(|f| f(ip_repr.src_addr(), ip_repr.dst_addr())),
-            };
-            addr_ok
-                && repr.dst_port != 0
-                && repr.dst_port == self.listen_endpoint.port
-                && self.listen_gate.is_none_or(|f| {
-                    f(repr.dst_port, IpEndpoint::new(ip_repr.src_addr(), repr.src_port))
-                })
+            self.listens_for(ip_repr, repr)
         }
+    }
+
+    /// WSOS: the listening socket takes this client on this address and port,
+    /// whether it comes with a SYN or returns a cookie
+    /// ([`Socket::set_listen_filter`], [`Socket::set_listen_gate`]).
+    fn listens_for(&self, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
+        let port = repr.dst_port;
+        let addr_ok = match self.listen_endpoint.addr {
+            Some(addr) => ip_repr.dst_addr() == addr,
+            None => self.listen_filter.is_none_or(|f| f(ip_repr.src_addr(), ip_repr.dst_addr())),
+        };
+        addr_ok
+            && port != 0
+            && port == self.listen_endpoint.port
+            && self.listen_gate.is_none_or(|f| f(port, IpEndpoint::new(ip_repr.src_addr(), repr.src_port)))
     }
 
     pub(crate) fn process(
@@ -5448,6 +5449,20 @@ mod test {
         assert!(!s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
         s.set_listen_gate(Some(|to, from| (to, from) == (LOCAL_PORT, IpEndpoint::new(LOCAL_ADDR.into(), REMOTE_PORT))));
         assert!(s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &syn));
+
+        // A returned cookie passes the same filter and gate as a SYN.
+        let ack = TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        };
+        s.set_listen_gate(Some(|_, _| false));
+        assert!(!s.socket.adopt_syn_cookie(&mut s.cx, &SEND_IP_TEMPL, &ack, 1460));
+        s.set_listen_gate(None);
+        s.set_listen_filter(Some(|_, _| false));
+        assert!(!s.socket.adopt_syn_cookie(&mut s.cx, &SEND_IP_TEMPL, &ack, 1460));
+        s.set_listen_filter(None);
+        assert!(s.socket.adopt_syn_cookie(&mut s.cx, &SEND_IP_TEMPL, &ack, 1460));
     }
 
     /// WSOS: MTU пути из ICMP уменьшает MSS и повторяет неподтверждённое

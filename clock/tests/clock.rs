@@ -307,3 +307,48 @@ fn a_pause_is_not_waiting_for_a_lock() {
     assert_eq!(p.waited(50), 115);
     assert_eq!(p.waited(60), 125);
 }
+
+/// Поддельные ответы, каждый ближе `PANIC_US`, вместе уводят часы не дальше
+/// него, и в RTC такое время не пишется.
+#[test]
+fn small_forged_steps_do_not_add_up() {
+    use wsos_clock::{Anchor, PANIC_US};
+    let raw = NOW;
+    for sign in [-1, 1] {
+        let mut a = Anchor::new(raw, NOW, 0);
+        let (mut offset, mut now) = (NOW, 0);
+        for _ in 0..100 {
+            now += 1024 * US;
+            let next = offset + sign * 900 * US;
+            if a.allows(raw, next, now) {
+                offset = next;
+                a.accepted(raw, offset, now, false);
+                // Следующий ответ согласен с часами, а RTC — нет.
+                a.accepted(raw, offset, now, true);
+            }
+        }
+        assert!((offset - NOW).abs() <= PANIC_US + now / 1000);
+        assert!((offset - NOW).abs() >= 900 * US);
+        assert!(!a.may_write(raw, offset, now));
+    }
+}
+
+#[test]
+fn a_pause_and_a_retuned_rtc_keep_the_anchor_right() {
+    use wsos_clock::Anchor;
+    // RTC и так врал на три часа: на запись это не влияет.
+    let ahead = 3 * 3600 * US;
+    let mut a = Anchor::new(NOW + ahead, NOW, 0);
+    assert!(a.may_write(NOW + ahead, NOW, 0));
+    a.written(-ahead);
+    assert_eq!(a.strayed(NOW, NOW), 0);
+    // Машина стояла неделю: вместе прыгнули RTC и настоящее время.
+    let week = 7 * 24 * 3600 * US;
+    assert!(a.allows(NOW + week, NOW + week, 60 * US));
+    a.accepted(NOW + week, NOW + week, 60 * US, false);
+    // RTC перевёл хост: часы и сервер согласны.
+    let raw = NOW + week + ahead;
+    assert!(!a.allows(raw, NOW + week, 120 * US));
+    a.accepted(raw, NOW + week, 120 * US, true);
+    assert_eq!(a.strayed(raw, NOW + week), 0);
+}

@@ -921,9 +921,14 @@ pub fn is_open(port: u16) -> bool {
     listens(0, port) || listens(1, port)
 }
 
+/// Слушает ли порт пул, который берёт клиентов с `src` на адрес `dst`.
+pub fn has_pool(src: IpAddress, dst: IpAddress, port: u16) -> bool {
+    listens(syn_class(src, dst), port)
+}
+
 /// Политика для smoltcp: SYN на порт с пулом без свободного сокета — молча.
 pub fn syn_drop_policy(src: IpAddress, dst: IpAddress, port: u16) -> bool {
-    let hit = listens(syn_class(src, dst), port);
+    let hit = has_pool(src, dst, port);
     if hit {
         metrics::SYN_DROPPED_FULL.inc();
     }

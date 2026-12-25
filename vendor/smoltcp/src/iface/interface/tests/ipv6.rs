@@ -634,6 +634,18 @@ fn ndisc_neighbor_advertisement_ethernet(#[case] medium: Medium) {
 
     let (mut iface, mut sockets, _device) = setup(medium);
 
+    // WSOS: nobody asked for the address: no entry.
+    let target = IpAddress::Ipv6(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x0002));
+    let _ = iface.inner.process_ipv6(
+        &mut sockets,
+        PacketMeta::default(),
+        HardwareAddress::default(),
+        &Ipv6Packet::new_checked(&data[..]).unwrap(),
+    );
+    let now = iface.inner.now;
+    assert_eq!(iface.inner.neighbor_cache.lookup(&target, now), NeighborAnswer::NotFound);
+    iface.inner.neighbor_cache.limit_rate(target, now);
+
     assert_eq!(
         iface.inner.process_ipv6(
             &mut sockets,
@@ -744,6 +756,10 @@ fn ndisc_neighbor_advertisement_ieee802154(#[case] medium: Medium) {
     let response = None;
 
     let (mut iface, mut sockets, _device) = setup(medium);
+    // WSOS: only an address we asked for.
+    let target = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x0002);
+    let now = iface.inner.now;
+    iface.inner.neighbor_cache.limit_rate(target.into(), now);
 
     assert_eq!(
         iface.inner.process_ipv6(

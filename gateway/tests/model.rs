@@ -61,12 +61,11 @@ fn quiet_scenario() {
     assert!(wsos_gateway::check::run(&[0; 64]));
 }
 
-/// Разбор одного входа: `GATEWAY_INPUT="[1, 2, 3]" cargo test -p wsos-gateway explain -- --nocapture`.
+/// Разбор одного входа: `GATEWAY_INPUT="[1, 2, 3]" cargo test -p wsos-gateway explain -- --ignored --nocapture`.
 #[test]
+#[ignore = "a tool: it needs GATEWAY_INPUT"]
 fn explain() {
-    let Ok(text) = std::env::var("GATEWAY_INPUT") else {
-        return;
-    };
+    let text = std::env::var("GATEWAY_INPUT").expect("GATEWAY_INPUT is not set");
     let data: Vec<u8> = text
         .trim_matches(|c| c == '[' || c == ']')
         .split(',')

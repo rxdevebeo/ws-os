@@ -195,6 +195,12 @@ impl Cache {
         }
     }
 
+    /// WSOS: we asked for the address lately or have talked to it: an
+    /// advertisement about any other one is ignored (RFC 4861 section 7.2.5).
+    pub(crate) fn expects(&self, protocol_addr: &IpAddress) -> bool {
+        self.storage.contains_key(protocol_addr) || self.silent.contains_key(protocol_addr)
+    }
+
     /// A request for `protocol_addr` went out.
     pub(crate) fn limit_rate(&mut self, protocol_addr: IpAddress, timestamp: Instant) {
         self.silent.retain(|_, until| timestamp < *until);

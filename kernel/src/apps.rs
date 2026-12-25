@@ -1599,7 +1599,7 @@ pub(crate) const FORMAT_FILE: &str = "format";
 static FORMAT_REFUSED: IrqMutex<Option<String>> = IrqMutex::new("data format refusal", None);
 
 /// Служебный файл тома с эпохой выпусков (`.wsos/epoch`, `release_epoch`).
-const EPOCH_FILE: &str = "epoch";
+pub(crate) const EPOCH_FILE: &str = "epoch";
 /// То же с эпохой безопасности ОС (`wsos_manifest::contracts::EPOCH`).
 pub(crate) const OS_EPOCH_FILE: &str = "os-epoch";
 

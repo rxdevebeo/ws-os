@@ -11,7 +11,9 @@
 //! - SNTP (`ntp` в манифесте; без него — серверы от DHCP, у AWS и Google —
 //!   их внутренний адрес, иначе pool.ntp.org). Ответы не подписаны, поэтому
 //!   замер дальше [`PANIC_US`] от RTC не принимается: после первой сверки —
-//!   вовсе, при первой — без второго согласного сервера (`accept`).
+//!   вовсе, при первой — без второго согласного сервера (`accept`). Шаги
+//!   короче складываются: вместе они уводят часы от RTC не дальше того же
+//!   предела ([`wsos_clock::Anchor`]).
 //! - RTC, пока ни один сервер не ответил. Нет его (машина Hyper-V второго
 //!   поколения) — часы идут от [`wsos_clock::MIN_UNIX_US`], и первому серверу
 //!   верят без второго: сравнить не с чем. После первой сверки он только
@@ -37,7 +39,7 @@ use core::fmt::Write as _;
 use core::net::{IpAddr, SocketAddr};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use wsos_clock::{
-    Adjust, Claim, Discipline, PAUSE_US, RTC_ROUGH_US, Reply, RtcAhead, Sample, Trust, rtc_middle,
+    Adjust, Anchor, Claim, Discipline, PAUSE_US, RTC_ROUGH_US, Reply, RtcAhead, Sample, Trust, rtc_middle,
 };
 
 // --- Прямая времени ------------------------------------------------------------
@@ -157,6 +159,8 @@ struct Sync {
     /// Сколько RTC обычно впереди настоящего времени: известно с первой же
     /// сверки, сначала грубо.
     rtc_ahead: Option<RtcAhead>,
+    /// От чего меряется весь увод часов; `None` — RTC ещё не с чем сравнить.
+    anchor: Option<Anchor>,
     servers: Vec<SocketAddr>,
     source: &'static str,
 }
@@ -168,6 +172,7 @@ static STATE: IrqMutex<Sync> = IrqMutex::new(
         last: None,
         confirmed: false,
         rtc_ahead: None,
+        anchor: None,
         servers: Vec::new(),
         source: "",
     },
@@ -177,6 +182,13 @@ static ASK_NOW: AtomicBool = AtomicBool::new(false);
 
 fn uptime() -> i64 {
     time::uptime_us() as i64
+}
+
+/// Показание RTC относительно `uptime`; показывающий прошлое — как его
+/// отсутствие.
+fn rtc_raw() -> Option<i64> {
+    let rtc = rtc_middle(rtc::read_unix()?);
+    (rtc >= wsos_clock::MIN_UNIX_US).then(|| rtc - uptime())
 }
 
 pub fn spawn(executor: &mut crate::executor::Executor) {
@@ -308,13 +320,18 @@ fn rough_ahead(state: &Sync) -> Option<RtcAhead> {
 
 /// Часы сверены недавно, не со слов одного сервера и от сверки не ушли: их
 /// время можно писать в RTC. В машине, продолженной из снимка, отстали часы,
-/// а не RTC.
+/// а не RTC. Часы, которые серверы увели от RTC после первой сверки, — тоже
+/// нет: их ответы не подписаны.
 fn synced(state: &Sync) -> bool {
     let Some((at, ..)) = state.last else {
         return false;
     };
     let up = uptime();
+    let led_away = state.anchor.zip(rtc_raw()).is_some_and(|(anchor, raw)| {
+        !anchor.may_write(raw, state.discipline.unix(up) - up, up)
+    });
     state.confirmed
+        && !led_away
         && !crate::vmgenid::changed()
         && state.discipline.ready()
         && time::uptime_us().saturating_sub(at) <= RTC_WRITE_SYNC_S * 1_000_000
@@ -347,6 +364,9 @@ async fn write_rtc(why: &str) {
         us: 0,
         exact: false,
     });
+    if let Some(anchor) = &mut state.anchor {
+        anchor.written(-was);
+    }
     drop(state);
     metrics::TIME_RTC_WRITES.inc();
     log!(
@@ -460,6 +480,8 @@ async fn ask_servers() {
 ///   не принимается вовсе: подделка не уводит часы шаг за шагом. Без RTC его
 ///   подтверждают два сервера: иначе часы машины, стоявшей дольше, остались
 ///   бы неверными навсегда;
+/// - ближе — принимается, пока все такие шаги вместе не ушли от RTC дальше
+///   того же предела ([`Anchor::allows`]);
 /// - обычный сдвиг RTC подделкой не переучивается: только когда сервер
 ///   согласен с часами, а RTC — нет (его перевели).
 fn accept(server: SocketAddr, sample: &Sample, quorum: bool) {
@@ -474,6 +496,12 @@ fn accept(server: SocketAddr, sample: &Sample, quorum: bool) {
             .filter(|&rtc| rtc >= wsos_clock::MIN_UNIX_US)
             .map(|rtc| rtc - (uptime() + sample.offset)),
         Some(_) => by_rtc(&state).map(|rtc| rtc.offset - sample.offset),
+    };
+    let (raw, up) = (rtc_raw(), uptime());
+    let led_away = state.anchor.zip(raw).filter(|(a, raw)| !a.allows(*raw, sample.offset, up));
+    let rtc_off = match (synced, led_away) {
+        (Some(true), Some((anchor, raw))) => Some(anchor.strayed(raw, sample.offset)),
+        _ => rtc_off,
     };
     let claim = Claim {
         quorum,
@@ -542,6 +570,12 @@ fn accept(server: SocketAddr, sample: &Sample, quorum: bool) {
     let retuned = ahead.abs() <= PAUSE_US && rtc_off.is_some_and(|d| d.abs() > 10 * PAUSE_US);
     if first || retuned || state.rtc_ahead.is_none() {
         state.rtc_ahead = rough_ahead(&state);
+    }
+    if let Some(raw) = raw {
+        match &mut state.anchor {
+            Some(anchor) if !first => anchor.accepted(raw, sample.offset, up, retuned),
+            anchor => *anchor = Some(Anchor::new(raw, sample.offset, up)),
+        }
     }
 }
 

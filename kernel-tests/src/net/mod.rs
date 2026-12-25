@@ -59,6 +59,11 @@ pub mod tcp {
         COOKIE_PORTS.lock().unwrap().contains(&port)
     }
 
+    /// Порт 8443 закрыт для клиентов снаружи.
+    pub fn has_pool(_src: smoltcp::wire::IpAddress, _dst: smoltcp::wire::IpAddress, port: u16) -> bool {
+        port != 8443
+    }
+
     pub fn may_land(_port: u16, _client: smoltcp::wire::IpEndpoint) -> bool {
         true
     }

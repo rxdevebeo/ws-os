@@ -106,7 +106,12 @@ fn issued(port: u16) -> bool {
 
 fn cookie_make(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, mss: u16) -> Option<u32> {
     // Соседу, чья доля порта занята, отказ не обойти и через cookie.
-    if !super::tcp::cookie_mode(local.port) || !super::tcp::may_land(local.port, remote) {
+    // Порту, закрытому для этого клиента, нужен обычный отказ: номер выдал бы,
+    // что порт занят.
+    if !super::tcp::cookie_mode(local.port)
+        || !super::tcp::has_pool(remote.addr, local.addr, local.port)
+        || !super::tcp::may_land(local.port, remote)
+    {
         return None;
     }
     let idx = COOKIE_MSS.iter().rposition(|&m| m <= mss).unwrap_or(0) as u32;
@@ -347,6 +352,11 @@ mod tests {
         assert_eq!(cookie_make(local, remote, client_isn, 1460), None);
         assert_eq!(crate::metrics::SYN_COOKIES_SENT.get(), 9);
         assert!(!issued(444));
+
+        // Порт без пула для этого клиента номером себя не выдаёт.
+        crate::net::tcp::set_cookie_ports(&[443, 8443]);
+        assert_eq!(cookie_make(v4([10, 0, 0, 1], 8443), remote, client_isn, 1460), None);
+        assert!(!issued(8443));
 
         // На нулевом времени LAST_COOKIE_US не остаётся нулём.
         crate::net::tcp::set_cookie_ports(&[443]);
