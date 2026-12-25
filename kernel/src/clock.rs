@@ -389,9 +389,6 @@ async fn write_rtc(why: &str) {
 pub async fn save_rtc() {
     let stale = {
         let state = STATE.lock();
-        if !synced(&state) {
-            return;
-        }
         let Some(rtc) = rtc::read_unix() else { return };
         let rough = rtc_middle(rtc) - now_unix_us() as i64;
         match state.rtc_ahead {
@@ -404,6 +401,9 @@ pub async fn save_rtc() {
                 );
                 return;
             }
+            // После паузы: длинная и сама делает часы несверенными, а сказать
+            // о ней надо.
+            _ if !synced(&state) => return,
             Some(RtcAhead { us, exact: true }) => us.abs() > RTC_ROUGH_US + RTC_ERROR_US,
             _ => rough.abs() > RTC_WRITE_US,
         }
