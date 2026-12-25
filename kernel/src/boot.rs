@@ -1214,14 +1214,19 @@ pub async fn clear(no_volume: bool, lost: bool) -> Result<String, Refusal> {
     if let Err(e) = crate::crash::clear().await {
         log!("boot", "{e}");
     }
+    let mut is_saved = true;
     let saved = if crate::volume::mounted() {
         match save().await {
             Ok(()) => "saved on the data volume",
-            Err(_) => "not saved on the volume",
+            Err(_) => {
+                is_saved = false;
+                "not saved on the volume: the old count returns after a reboot"
+            }
         }
     } else {
         "no data volume"
     };
+    let done = |text: String| if is_saved { Ok(text) } else { Err(Code::Failed.with(text)) };
     crate::audit::record(
         "boot",
         if no_volume {
@@ -1237,9 +1242,9 @@ pub async fn clear(no_volume: bool, lost: bool) -> Result<String, Refusal> {
         );
         crate::apps::start_programs();
         crate::executor::spawn(confirm_later());
-        return Ok(alloc::format!(
+        return done(alloc::format!(
             "boot attempts cleared ({saved}); programs started\n"
         ));
     }
-    Ok(alloc::format!("boot attempts cleared ({saved})\n"))
+    done(alloc::format!("boot attempts cleared ({saved})\n"))
 }

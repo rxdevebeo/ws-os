@@ -1669,11 +1669,11 @@ async fn with_job_output<R>(
     }
 }
 
-/// Права сеанса; без ключа входа (его нет только в тестах) — все.
+/// Права сеанса; без ключа входа (его нет только в тестах) — все. Ключ,
+/// отозванный, пока команда шла, прав уже не даёт.
 fn rights(out: &Out<'_, '_>, command: &str) -> Rights {
-    out.key
-        .and_then(|k| crate::keys::decide(&k, out.peer, command).ok())
-        .unwrap_or_default()
+    let Some(k) = out.key else { return Rights::default() };
+    crate::keys::decide(&k, out.peer, command).unwrap_or(Role::Custom.into())
 }
 
 /// `release confirm`.

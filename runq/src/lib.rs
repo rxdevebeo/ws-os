@@ -506,7 +506,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
     /// не выдаются до [`Self::release`]. Возврат — маска ядер, где они идут
     /// сейчас: их надо вывести и дождаться ([`Self::running_in`]).
     pub fn hold(&mut self, space: u64) -> u64 {
-        debug_assert_eq!(self.held, 0);
+        assert_eq!(self.held, 0, "two holds of the run queues");
         self.held = space;
         self.running_in(Some(space))
     }
