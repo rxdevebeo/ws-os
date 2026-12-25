@@ -1480,18 +1480,22 @@ def ipv6(lab):
     for c in (*held, fifth):
         c.close()
     codes = []
-    for k in range(4):
-        c = lab.conn(f"2001:db8:2:9::{k + 1:x}", dst=slaac)
+    addresses, started = 0, time.monotonic()
+    # Запас пополняется, пока идёт серия: на медленной машине она длиннее.
+    while codes.count(429) < 5 and addresses < 20:
+        addresses += 1
+        c = lab.conn(f"2001:db8:2:9::{addresses:x}", dst=slaac)
         if c.connect():
             for _ in range(20):
                 r = c.request("/healthz")
                 codes.append(r and r[0])
         c.close()
+    took = time.monotonic() - started
     # По 20 запросов с адреса: будь лимит на адрес (всплеск 40), отказов не
-    # было бы вовсе. Сколько прошло сверх всплеска — зависит от скорости QEMU.
-    check(codes.count(200) >= 40 and codes.count(429) >= 5,
-          f"лимит запросов — на /64: с 4 адресов {codes.count(200)} × 200, {codes.count(429)} × 429",
-          f"лимит запросов: коды {codes}")
+    # было бы вовсе. Сверх всплеска проходит не больше пополнения, 20 в секунду.
+    check(40 <= codes.count(200) <= 41 + 20 * took and codes.count(429) >= 5,
+          f"лимит запросов — на /64: за {took:.1f} с с {addresses} адресов {codes.count(200)} × 200, {codes.count(429)} × 429",
+          f"лимит запросов: за {took:.1f} с с {addresses} адресов коды {collections.Counter(codes)}")
     return bool(failures)
 
 

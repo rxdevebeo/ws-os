@@ -26,7 +26,7 @@ peer=
 trap 'kill ${qemu:-} ${peer:-} 2>/dev/null || true; wait ${qemu:-} ${peer:-} 2>/dev/null || true' EXIT
 
 stop() {
-    kill "$qemu" 2>/dev/null
+    kill "$qemu" 2>/dev/null || true
     wait "$qemu" 2>/dev/null || true
 }
 # lab КОМАНДА ОБРАЗ — прогон стенда с готовым образом
@@ -53,7 +53,13 @@ if [[ $parts == *" net "* ]]; then
     logged "net: manifest: extra ip 10.0.2.16/32" "дополнительный адрес IPv4"
     logged "net: slaac: ipv6 2001:db8:1:[0-9a-f:]*/64, gateway \[fe80::1\]" "адрес и шлюз из объявления маршрутизатора"
     lab pmtu out/test-ipv6.img
-    logged "net: path MTU 1400 to 10.0.2.201:[0-9]* (reported by 192.0.2.254): MSS 1360" "MTU пути IPv4 в логе"
+    # MTU уже сверен по MSS и метрикам. На занятой машине порт отстаёт, и ядро
+    # пропускает в нём старые строки, о чём и пишет: тогда этой строки не ждать.
+    if grep -aq "log: dropped [0-9]* lines" "$log" && ! log_has "net: path MTU 1400 to 10.0.2.201:"; then
+        echo "     строка о MTU пути не дошла до порта: $(grep -ac 'log: dropped' "$log") пропусков"
+    else
+        logged "net: path MTU 1400 to 10.0.2.201:[0-9]* (reported by 192.0.2.254): MSS 1360" "MTU пути IPv4 в логе"
+    fi
 fi
 
 if [[ $parts == *" dhcp6 "* ]]; then

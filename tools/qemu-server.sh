@@ -139,11 +139,8 @@ check_wakes() {
 
 # Страницы и потоки программ — без процесса HTTP входной точки: он живёт всегда.
 program_pages() { echo $(($(metric user_pages) - $(metric gw_http_pages))); }
-program_threads() {
-    local n=0
-    [[ $(metric gw_http_pages) == 0 ]] || n=1
-    echo $(($(metric user_threads) - n))
-}
+# Потоки, созданные программами: главные не в счёт, входная точка своих не создаёт.
+program_threads() { metric user_threads; }
 
 # qmp КОМАНДА [JSON-аргументы] — команда монитору QEMU этого теста
 qmp() {

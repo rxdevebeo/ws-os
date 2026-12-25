@@ -95,29 +95,48 @@ time.sleep(1)
 slows = [threading.Thread(target=slow_one) for _ in range(4)]
 for t in slows: t.start()
 time.sleep(0.3)
-out = subprocess.run(["timeout", "60", "ssh", "-F", "/dev/null", "-p", ssh_port, "-o", "StrictHostKeyChecking=no",
-    "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-    "-i", key, "wsos@127.0.0.1", "restart app"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+def console(command):
+    return subprocess.run(["timeout", "60", "ssh", "-F", "/dev/null", "-p", ssh_port, "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+        "-i", key, "wsos@127.0.0.1", command], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+out = console("restart app")
 assert "restarting" in out.stdout, out.stdout + out.stderr
+# Под нагрузкой ядро пропускает строки в медленном порту («dropped N lines»), в
+# его логе они есть: оттуда они и дописываются в файл, где их ищет тест.
 deadline = time.time() + 90
-while time.time() < deadline and "restart app: done" not in open(log, errors="replace").read():
+asked = time.time()
+done = False
+while time.time() < deadline and not done:
     time.sleep(0.2)
+    done = "restart app: done" in open(log, errors="replace").read()
+    if not done and time.time() - asked > 10:
+        kernel = console("log 5000").stdout
+        asked = time.time()
+        if "restart app: done" in kernel:
+            done = True
+            with open(log + ".kernel", "w") as f:
+                f.write(kernel)
 time.sleep(1)
 stop.set()
 for t in threads + slows: t.join()
-print(f"short {dict(codes)} slow {dict(slow)} done {'restart app: done' in open(log, errors='replace').read()}")
+print(f"short {dict(codes)} slow {dict(slow)} done {done}")
 EOF
 }
 
 for n in 2 1; do
+    rm -f out/test-stop.log.kernel out/test-stop.log.full
     boot "$n"
     old=$(grep -ac "user: app[.0-9]*\[[0-9]*\]: listening:" "$log")
     out=$(load_during_restart) || fail "instances=$n: нагрузка: $out"
     grep -q "done True" <<<"$out" || fail "instances=$n: restart не закончился: $out $(grep -a 'apps:' "$log" | tail -3)"
     grep -Eq "short \{200: [0-9]+\} slow \{200: 4\}" <<<"$out" || fail "instances=$n: не все ответы 200: $out"
-    new=$(grep -ac "user: app[.0-9]*\[[0-9]*\]: listening:" "$log")
+    # Строк, дошедших не до порта, а до лога ядра.
+    [[ ! -e $log.kernel ]] || mv "$log.kernel" "$log.full"
+    seen=$log
+    [[ ! -e $log.full ]] || seen=$log.full
+    new=$(grep -ac "user: app[.0-9]*\[[0-9]*\]: listening:" "$seen")
     ((new >= old + n)) || fail "instances=$n: экземпляры не перезапущены ($old -> $new)"
-    log_has "restart app.*: exited on SIGTERM" || fail "instances=$n: нет выхода по SIGTERM: $(grep -a 'restart app' "$log")"
+    grep -aq "restart app.*: exited on SIGTERM" "$seen" || log_has "restart app.*: exited on SIGTERM" || fail "instances=$n: нет выхода по SIGTERM: $(grep -a 'restart app' "$log")"
     echo "ok   restart при instances=$n под нагрузкой: $out"
 done
 
