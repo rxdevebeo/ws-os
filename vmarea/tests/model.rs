@@ -67,7 +67,7 @@ fn edge_values() {
 /// Порция останавливается на таблицах, а не на пустом месте.
 #[test]
 fn a_piece_counts_only_tables() {
-    use wsos_vmarea::tables::{BLOCK, ENTRIES, Memory, PRESENT, Tables};
+    use wsos_vmarea::tables::{BLOCK, ENTRIES, GAPS, Memory, PRESENT, Tables};
     struct Frames(Vec<[u64; ENTRIES]>);
     impl Memory for Frames {
         fn read(&self, table: u64, index: usize) -> u64 {
@@ -95,9 +95,15 @@ fn a_piece_counts_only_tables() {
         .unwrap();
     }
     let end = 100 << 40;
-    assert_eq!(t.reach(&m, 0, end, 4), end);
-    assert_eq!(t.reach(&m, 0, end, 2), 5 << 30);
-    assert_eq!(t.reach(&m, BLOCK, end, 2), 40 << 40);
+    assert_eq!(t.reach(&m, 0, end, 16), end);
+    assert_eq!(t.reach(&m, 0, 1 << 30, 2), 1 << 30);
+    assert_eq!(t.reach(&m, 0, end, 1), BLOCK);
+    assert_eq!(t.reach(&m, 1 << 30, end, 1), (5 << 30) + (GAPS as u64 - 3) * BLOCK);
+    // Каталог без единой страницы стоит шагов, хотя таблиц в нём нет.
+    assert_eq!(t.reach(&m, 2 * BLOCK, end, 1), (2 + GAPS as u64) * BLOCK);
+    let mut tables = 1;
+    let (found, next) = t.dense(&m, 2 * BLOCK, end, 1, &mut tables);
+    assert_eq!((found, next, tables), (None, (2 + GAPS as u64) * BLOCK, 0));
     assert_eq!(t.reach(&m, 41 << 40, end, 1), end);
     assert_eq!(t.reach(&m, 0, 4096, 1), 4096);
 }

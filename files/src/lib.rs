@@ -816,11 +816,17 @@ impl Store {
         self.queued
     }
 
-    /// Имён, которые перенесёт переименование `from`, и байт в них.
-    pub fn moves(&self, from: &str) -> (u64, u64) {
-        inside(&self.names, from).fold((1, from.len() as u64), |(n, bytes), (p, _)| {
-            (n + 1, bytes + p.len() as u64)
-        })
+    /// Имён, которые перенесёт переименование `from`, и байт в них. Больше
+    /// `max` имён не считает: `None`.
+    pub fn moves(&self, from: &str, max: usize) -> Option<(u64, u64)> {
+        let (mut names, mut bytes) = (1, from.len() as u64);
+        for (path, _) in inside(&self.names, from) {
+            if names >= max as u64 {
+                return None;
+            }
+            (names, bytes) = (names + 1, bytes + path.len() as u64);
+        }
+        Some((names, bytes))
     }
 
     /// Переносит файл или каталог. С `replace` занятое имя заменяется, как в

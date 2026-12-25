@@ -35,6 +35,10 @@ const TABLE: u64 = PRESENT | WRITABLE | USER;
 pub const HUGE: u64 = 1 << 7;
 /// Размер блока.
 pub const BLOCK: u64 = PAGE_SIZE * ENTRIES as u64;
+/// Пустых мест, которые обход порцией пропускает на каждую таблицу страниц:
+/// шаг через пустое место дешевле таблицы, но не даром, а каталоги без страниц
+/// программа заводит тысячами.
+pub const GAPS: usize = 256;
 
 /// Кадры таблиц. `table` — адрес кадра, который крейт получил корнем, от
 /// выделения в [`Tables::map`] или из записи, прочитанной здесь же;
@@ -182,11 +186,12 @@ impl Tables {
     }
 
     /// Адрес, до которого в `[start, end)` не больше `most` таблиц страниц:
-    /// обход до него стоит не дороже `most * ENTRIES` записей. Пустое место
-    /// не считается, поэтому ответ — `end`, если таблиц не больше.
+    /// обход до него стоит не дороже `most * ENTRIES` записей и `most * GAPS`
+    /// шагов через пустое место. Ответ больше `start`, если тот меньше `end`.
     pub fn reach(&self, m: &impl Memory, start: u64, end: u64, most: usize) -> u64 {
         let mut va = start;
         let mut left = most.max(1);
+        let mut gaps = left * GAPS;
         while va < end.min(USER_END) {
             match self.descend(m, va, 1) {
                 Ok(_) if left == 0 => return va,
@@ -194,7 +199,11 @@ impl Tables {
                     left -= 1;
                     va = after(va, 2);
                 }
-                Err(level) => va = after(va, level),
+                Err(_) if gaps == 0 => return va,
+                Err(level) => {
+                    gaps -= 1;
+                    va = after(va, level);
+                }
             }
         }
         end
@@ -250,7 +259,8 @@ impl Tables {
     }
 
     /// Ищет в `[start, end)` 2 МиБ отдельных страниц, где занято хотя бы `min`
-    /// мест; просматривает не больше `tables` таблиц. Ответ — находка и адрес,
+    /// мест; просматривает не больше `tables` таблиц, [`GAPS`] пустых мест — за
+    /// одну. Ответ — находка и адрес,
     /// с которого продолжать: не меньше `end` — дальше искать нечего, в том
     /// числе когда до конца не хватает целого блока.
     pub fn dense(
@@ -263,10 +273,17 @@ impl Tables {
     ) -> (Option<u64>, u64) {
         let mut va = start.next_multiple_of(BLOCK);
         let end = end.min(USER_END);
+        let mut gaps = GAPS;
         while va < end && end - va >= BLOCK && *tables > 0 {
+            if gaps == 0 {
+                gaps = GAPS;
+                *tables -= 1;
+                continue;
+            }
             let holder = match self.descend(m, va, 2) {
                 Ok(holder) => holder,
                 Err(level) => {
+                    gaps -= 1;
                     va = after(va, level);
                     continue;
                 }
@@ -275,6 +292,7 @@ impl Tables {
             let at = va;
             va += BLOCK;
             if entry == 0 || entry & HUGE != 0 {
+                gaps -= 1;
                 continue;
             }
             *tables -= 1;

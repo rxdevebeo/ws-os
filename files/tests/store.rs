@@ -246,7 +246,9 @@ fn queued_names_are_counted_until_planned() {
     s.mkdir("app").unwrap();
     s.mkdir("app/dir").unwrap();
     s.mkdir("app/dir/one").unwrap();
-    assert_eq!(s.moves("app/dir"), (2, 7 + 11));
+    assert_eq!(s.moves("app/dir", 2), Some((2, 7 + 11)));
+    assert_eq!(s.moves("app/dir", 1), None);
+    assert_eq!(s.moves("app/dir/one", 1), Some((1, 11)));
     let before = s.queued();
     assert!(before >= 3 + 7 + 11);
     for _ in 0..1000 {
