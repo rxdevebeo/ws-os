@@ -1296,6 +1296,10 @@ fn walk(dir: &Path, top: bool, out: &mut Snapshot, stat: &dyn Fn(&Path, &mut Sna
             continue;
         }
         let path = item.path();
+        // Свои логи и диск менялись бы без конца.
+        if bundle::is_session(&path) {
+            continue;
+        }
         stat(&path, out);
         if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
             walk(&path, false, out, stat);

@@ -1154,6 +1154,7 @@ fn deploy(a: &Args) -> Result<(), Failure> {
             }
         },
     };
+    bundle::outside(&d.work, d.app)?;
     if !a.on("skip-native-check") {
         native::check(d.app, d.base)
             .map_err(|e| format!("{e}\nor deploy as is with --skip-native-check"))?;

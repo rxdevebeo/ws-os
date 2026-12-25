@@ -692,6 +692,9 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
     if !d.base.exists() {
         return Err(format!("--base: no directory or archive {}", d.base.display()));
     }
+    if let Some(url) = d.check {
+        can_check(url)?;
+    }
     let layer = bundle::app_layer(d.app)?;
     let components = crate::components::app(&layer)?;
     if let Some(dir) = &d.tested {
@@ -893,6 +896,26 @@ fn http_ok(url: &str) -> Result<bool, String> {
     Ok(status.success())
 }
 
+/// Можно ли вообще спросить `url` отсюда. Узнавать это после выкатки поздно:
+/// опечатка в адресе отменила бы исправный выпуск, а без `curl` проба
+/// подтвердила бы себя сама, без проверки.
+fn can_check(url: &str) -> Result<(), String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("--check: {url:?} is not an http:// or https:// address"));
+    }
+    let asked = Command::new("curl")
+        .args(["-s", "--max-time", "5", "-o", NULL_FILE, "--", url])
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| format!("curl for --check: {e}"))?;
+    match asked.code() {
+        Some(3) => Err(format!("--check: {url:?} is not an address")),
+        Some(6) => Err(format!("--check: the name in {url} does not resolve on this computer")),
+        // Прежний выпуск может и не отвечать.
+        _ => Ok(()),
+    }
+}
+
 /// Файлы подряд одним потоком: `cat SIG IMG [BASE] | ssh … release set`.
 pub struct Chain {
     files: std::vec::IntoIter<fs::File>,
@@ -1052,7 +1075,11 @@ pub fn backup(
     let part = bundle::suffixed(file, ".part");
     // В архиве секреты: читать может только владелец.
     let out = crate::safefs::fresh(&part, true).map_err(|e| format!("{}: {e}", part.display()))?;
-    if !Console::new(host).to_file(&args, out)? {
+    let drop_part = |e: String| {
+        let _ = fs::remove_file(&part);
+        e
+    };
+    if !Console::new(host).to_file(&args, out).map_err(drop_part)? {
         // Отказ до начала выдачи — текстом; оборванный архив — причина в логе.
         let mut head = Vec::new();
         if let Ok(f) = fs::File::open(&part) {
@@ -1070,7 +1097,7 @@ pub fn backup(
         };
         return Err(format!("export failed: {why} (wsos logs {host} 20)"));
     }
-    let names = tar_names(&part)?;
+    let names = tar_names(&part).map_err(drop_part)?;
     fs::rename(&part, file).map_err(|e| format!("{}: {e}", file.display()))?;
     note!("{}: {names} names, {} KiB", file.display(), kib(file));
     Ok(())

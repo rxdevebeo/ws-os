@@ -19,6 +19,7 @@
 
 use crate::safefs::{self, Dir, Kind};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -232,6 +233,10 @@ impl Cpio {
         for (name, item) in dirs {
             let path = shown.join(&item.name);
             let sub = dir.dir(&item.name).map_err(|e| format!("{}: {e}", path.display()))?;
+            if skip(SESSION) && holds_session(&sub) {
+                eprintln!("wsos: not in the release: {} (keys of wsos)", path.display());
+                continue;
+            }
             self.walk(&sub, &path, &join(prefix, &name), skip, depth + 1)?;
         }
         Ok(())
@@ -326,10 +331,39 @@ pub fn cpio_secrets(dir: &Path, sealed: bool) -> Result<Vec<u8>, String> {
     Ok(c.finish())
 }
 
+/// Каталог сеанса `wsos` под своим обычным именем.
+const SESSION: &[u8] = b".wsos";
+
 /// Что из корня каталога приложения не идёт в выпуск: `.wsos` — ключи
 /// разработки и секреты (`wsos deploy --app .` уложил бы их в выпуск),
-/// `.git` — история репозитория.
-pub const APP_SKIP: [&[u8]; 2] = [b".wsos", b".git"];
+/// остальное — история репозитория.
+pub const APP_SKIP: [&[u8]; 4] = [SESSION, b".git", b".hg", b".svn"];
+
+/// Каталог сеанса узнаётся по ключам внутри: `--dir` даёт ему любое имя.
+fn holds_session(dir: &Dir) -> bool {
+    dir.dir(OsStr::new("keys"))
+        .is_ok_and(|keys| keys.file(OsStr::new("console_ed25519"), false).is_ok())
+}
+
+/// То же по пути.
+pub fn is_session(dir: &Path) -> bool {
+    dir.join("keys/console_ed25519").is_file()
+}
+
+/// Рабочий каталог `work` внутри приложения уходил бы в выпуск вместе с
+/// прошлым выпуском; под именем `.wsos` — нет.
+pub fn outside(work: &Path, app: &Path) -> Result<(), String> {
+    let (Ok(full), Ok(app)) = (work.canonicalize(), app.canonicalize()) else {
+        return Ok(());
+    };
+    match full.strip_prefix(&app) {
+        Ok(inside) if !inside.iter().any(|n| n.as_encoded_bytes() == SESSION) => Err(format!(
+            "{}: this directory is inside --app, so its files would go into the release. Name one outside it, or call it .wsos",
+            work.display()
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// Что не идёт в выпуск на любой глубине: [`APP_SKIP`] и файлы
 /// окружения `.env`, `.env.*` — в них обычно ключи API, а выпуск читают
@@ -1022,6 +1056,10 @@ mod tree_tests {
             "api/.env.local",
             "api/.git/config",
             "api/.wsos/key",
+            "api/.svn/entries",
+            "api/.hg/store",
+            "state/keys/console_ed25519",
+            "state/deploy/release.img",
             "api/server.js",
             "api/env.example",
             "api/.environment",
@@ -1039,9 +1077,12 @@ mod tree_tests {
         ] {
             assert!(has(kept), "{kept}");
         }
-        for gone in [".env\0", ".env.", "/.git", "/.wsos"] {
+        for gone in [".env\0", ".env.", "/.git", "/.wsos", "/.svn", "/.hg", "app/state"] {
             assert!(!has(gone), "{gone:?}");
         }
+        assert!(outside(&d.join("state/deploy"), &d).is_err() && outside(&d, &d).is_err());
+        assert_eq!(outside(&d.join("api/.wsos"), &d), Ok(()));
+        assert_eq!(outside(&d, &d.join("api")), Ok(()));
         let _ = fs::remove_dir_all(&d);
     }
 }

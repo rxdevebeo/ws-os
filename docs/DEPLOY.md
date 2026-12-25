@@ -17,15 +17,16 @@ fails, the previous version stays.
   call, because on the server it would be killed. `--untested` skips this check.
 - Everything in `--app` becomes `/app`. Keep secrets, tests and `node_modules` for
   other systems out of that directory. Files such as `.env`, `.npmrc`, `.netrc`,
-  `.ssh`, `.aws`, `id_ed25519` and `master.key` are left out, and `wsos` says so. It
-  warns when another file holds a private key.
+  `.ssh`, `.aws`, `id_ed25519` and `master.key` are left out, and `wsos` says so. So
+  are `.git`, `.hg`, `.svn` and the state of `wsos` itself, `.wsos` or the directory
+  you named with `--dir`. It warns when another file holds a private key.
 - The base with runtimes is uploaded only when it changed; usually a deployment is
   as small as your code.
 
 | Option | Meaning |
 | --- | --- |
 | `--live` | Without a reboot. Without this option through a reboot |
-| `--check URL` | Confirm after a 2xx, cancel without it. Redirects are followed. Without `--check` the release confirms itself after 5 minutes without a fault |
+| `--check URL` | Confirm after a 2xx, cancel without it. Redirects are followed. Your computer asks the page with `curl`: if there is no `curl` or the name does not resolve, nothing is deployed. Without `--check` the release confirms itself after 5 minutes without a fault |
 | `--exclusive` | With `--live`: stop the old version during the [migration](#migrations) |
 | `--same-rights` | Refuse if rights change; for CI and AI agents |
 | `--no-reboot` | Only store. Apply later with `ssh HOST release live` or `ssh HOST reboot`; after 6 hours it is cancelled |

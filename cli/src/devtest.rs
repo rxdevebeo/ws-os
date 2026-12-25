@@ -670,6 +670,9 @@ fn shell(cmd: &str) -> Command {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
         // cmd parses its own syntax. /S strips only the outer pair of quotes.
+        // Программу cmd ищет сначала в текущем каталоге: чужой проект подложил
+        // бы свой `curl.exe`. Своя команда оттуда — с `.\\`.
+        c.env("NoDefaultCurrentDirectoryInExePath", "1");
         c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{cmd}\""));
         c
     }

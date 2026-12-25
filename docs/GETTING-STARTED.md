@@ -127,7 +127,7 @@ The machine is reset, killed, rebooted and cut off from the network. After every
 fault the application must answer without 5xx and the data volume must be
 mounted. Without `--quick` the power button, a pause of the machine and a crash
 loop are added. `--check /path` chooses the page; `--verify COMMAND` runs your own
-check.
+check. On Windows a script of the current directory needs its path: `.\check.cmd`.
 
 `wsos deploy` expects that the code has run in `wsos dev` or `wsos dev test`.
 
