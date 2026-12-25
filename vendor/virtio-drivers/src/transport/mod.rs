@@ -23,6 +23,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 /// takes a microsecond or more, and a reset ends at once.
 const RESET_READS: u32 = 200_000;
 
+/// WSOS: how many times to read a configuration that changes during every read.
+const CONFIG_READS: u32 = 1000;
+
 /// A VirtIO transport layer.
 pub trait Transport {
     /// Gets the device type.
@@ -162,14 +165,16 @@ pub trait Transport {
     /// Safely reads multiple fields from config space by ensuring that the config generation is the
     /// same before and after all reads, and retrying if not.
     fn read_consistent<T>(&self, f: impl Fn() -> Result<T>) -> Result<T> {
-        loop {
+        // WSOS: bounded, a broken device must not stop the kernel.
+        for _ in 0..CONFIG_READS {
             let before = self.read_config_generation();
             let result = f();
             let after = self.read_config_generation();
             if before == after {
-                break result;
+                return result;
             }
         }
+        Err(crate::Error::NotReady)
     }
 }
 

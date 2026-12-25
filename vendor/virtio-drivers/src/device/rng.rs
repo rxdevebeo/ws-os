@@ -1,7 +1,7 @@
 //! Driver for VirtIO random number generator devices.
 use super::common::Feature;
 use crate::{
-    Hal, Result,
+    Error, Hal, Result,
     queue::VirtQueue,
     transport::{InterruptStatus, Transport},
 };
@@ -34,11 +34,29 @@ impl<H: Hal, T: Transport> VirtIORng<H, T> {
     }
 
     /// Request random bytes from the device to be stored into `dst`.
-    pub fn request_entropy(&mut self, dst: &mut [u8]) -> Result<usize> {
-        let num = self
-            .queue
-            .add_notify_wait_pop(&[], &mut [dst], &mut self.transport)?;
-        Ok(num as usize)
+    ///
+    /// WSOS: `expired` ends the wait for a device that does not answer. The error `NotReady`
+    /// then means that the device may still write to `dst`: the buffer must never be used or
+    /// freed again, which is why it is `'static`.
+    pub fn request_entropy(
+        &mut self,
+        dst: &'static mut [u8],
+        mut expired: impl FnMut() -> bool,
+    ) -> Result<(usize, &'static mut [u8])> {
+        // SAFETY: `dst` is valid for good, and is not touched before the token is popped.
+        let token = unsafe { self.queue.add(&[], &mut [&mut *dst]) }?;
+        if self.queue.should_notify() {
+            self.transport.notify(QUEUE_IDX);
+        }
+        while !self.queue.can_pop() {
+            if expired() {
+                return Err(Error::NotReady);
+            }
+            core::hint::spin_loop();
+        }
+        // SAFETY: the same buffer as in `add` above.
+        let num = unsafe { self.queue.pop_used(token, &[], &mut [&mut *dst]) }?;
+        Ok((num as usize, dst))
     }
 
     /// Enable interrupts.

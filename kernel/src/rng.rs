@@ -270,6 +270,9 @@ fn plausible(seed: &[u8; 32]) -> bool {
     }) && words.windows(2).all(|p| p[0] != p[1])
 }
 
+/// Сколько ждать virtio-rng, мкс: молчащее устройство не останавливает загрузку.
+const VIRTIO_WAIT_US: u64 = 2_000_000;
+
 /// 32 байта от устройства virtio-rng, если оно есть на шине PCI. Запрос
 /// синхронный (ждёт устройство): вызывается один раз при загрузке.
 pub fn virtio_seed() -> Option<[u8; 32]> {
@@ -290,8 +293,24 @@ pub fn virtio_seed() -> Option<[u8; 32]> {
     let mut device = VirtIORng::<crate::virtio::KernelHal, _>::new(transport).ok()?;
     let mut seed = [0u8; 32];
     let mut filled = 0;
+    // Не ответившему устройству буфер остаётся навсегда: оно ещё может писать.
+    let mut buffer: &'static mut [u8] = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 32]));
+    let until = crate::time::uptime_us() + VIRTIO_WAIT_US;
     for _ in 0..16 {
-        let n = device.request_entropy(&mut seed[filled..]).ok()?;
+        let expired = || crate::time::uptime_us() >= until;
+        let (n, back) = match device.request_entropy(buffer, expired) {
+            Ok(answer) => answer,
+            Err(e) => {
+                log!(
+                    "rng",
+                    "WARNING: virtio-rng at {:02x}:{:02x}.{} does not answer ({e:?}): ignored",
+                    df.bus,
+                    df.device,
+                    df.function
+                );
+                return None;
+            }
+        };
         // Длину называет устройство: больше запрошенного — оно неисправно.
         if n > seed.len() - filled {
             log!(
@@ -303,7 +322,11 @@ pub fn virtio_seed() -> Option<[u8; 32]> {
             );
             return None;
         }
+        seed[filled..filled + n].copy_from_slice(&back[..n]);
+        back[..n].fill(0);
         filled += n;
+        // Следующий запрос — на остаток.
+        buffer = &mut back[n..];
         if filled == seed.len() {
             // Как у RDRAND (`hw_u64`, `xor_hw`): нули, единицы или два
             // одинаковых слова подряд — источник неисправен, его вклад не
