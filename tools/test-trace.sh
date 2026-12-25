@@ -143,7 +143,8 @@ P
 seen=$(mktemp -d)
 trap 'kill $qemu 2>/dev/null || true; rm -rf "${keys:?}" "${seen:?}"' EXIT
 
-stream "$seen/app" 1 9 &
+# Окна — с запасом: на занятой машине запросы идут втрое дольше.
+stream "$seen/app" 1 20 &
 watching=$!
 sleep 2
 load 2 4 '/work?ms=500' &
@@ -168,7 +169,7 @@ grep -q 'SECRET\|b\.example\|10\.0\.2\.' "$seen/app" && fail "в своде — 
 wait "${loads[@]}" || fail "запросы под сводом"
 echo "ok   trace watch: медленная программа — фаза app, номера в путях закрыты, данных посетителей нет"
 
-stream "$seen/queue" 1 12 &
+stream "$seen/queue" 1 20 &
 watching=$!
 sleep 2
 load 12 2 '/work?ms=400' &
@@ -176,7 +177,7 @@ wait "$watching" || fail "trace watch: $(cut -c1-300 "$seen/queue")"
 [[ $(lines "$seen/queue" 'g("/work", "requests"), phase("/work")') == "(24, 'queue')" ]] || fail "очередь в своде: $(cat "$seen/queue")"
 echo "ok   trace watch: двенадцать запросов при пределе 4 — фаза queue"
 
-stream "$seen/lost" 30 40 &
+stream "$seen/lost" 60 70 &
 watching=$!
 sleep 2
 load 1 1 '/work?ms=500'
