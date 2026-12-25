@@ -385,11 +385,24 @@ fn identity(file: &File) -> std::io::Result<(u64, u64)> {
     Ok((info.dwVolumeSerialNumber.into(), index))
 }
 
+/// С какого места лога чтение приманки — тревога. `saved` — файл прежнего
+/// сборщика: `УСТРОЙСТВО НОМЕР БАЙТ`. Лог с тех пор другой или короче — весь
+/// он новый.
+fn resume(saved: Option<&str>, id: (u64, u64), len: u64) -> u64 {
+    let Some(saved) = saved else { return len };
+    let numbers: Vec<u64> = saved.split_whitespace().map_while(|n| n.parse().ok()).collect();
+    match numbers[..] {
+        [device, file, read] if (device, file) == id && read <= len => read,
+        _ => 0,
+    }
+}
+
 struct Collector<'a> {
     o: &'a Options<'a>,
     shared: &'a Shared,
     archives: Archives<'a>,
-    /// Чтения приманки до этого места — прошлые.
+    /// Чтения приманки до этого места — прошлые: при первом запуске — конец
+    /// лога, дальше — где остановился прежний сборщик ([`Position`]).
     armed: u64,
     dropped: (Option<Instant>, u64, u64),
 }
@@ -446,7 +459,10 @@ impl Collector<'_> {
         }
         let mut source = File::open(path).map_err(io)?;
         let id = identity(&source).map_err(io)?;
-        self.armed = source.metadata().map_err(io)?.len();
+        let len = source.metadata().map_err(io)?.len();
+        let place = self.o.state.join("position");
+        self.armed = resume(fs::read_to_string(&place).ok().as_deref(), id, len);
+        let mut saved = None;
         let (mut chain, mut lines) = (Chain::new(keys, self.o.heartbeat), Lines::default());
         let mut buf = vec![0; READ];
         self.emit("collector_started", vec![("mode", Val::Str("observe".into()))])?;
@@ -463,6 +479,12 @@ impl Collector<'_> {
             chain.check_deadline(lines.offset);
             for f in chain.take() {
                 self.found(f)?;
+            }
+            // Уже после тревог: сбой между ними повторит тревогу, а не скроет.
+            let read = lines.offset.max(self.armed);
+            if saved != Some(read) {
+                write_status(&place, &format!("{} {} {read}\n", id.0, id.1)).map_err(|e| at(&place, e))?;
+                saved = Some(read);
             }
             self.shared.last.store(begun.elapsed().as_millis() as u64, Ordering::Relaxed);
             self.archives.rotate(false)?;
@@ -697,6 +719,16 @@ mod tests {
         assert!((seconds(&utc()).unwrap() - now).abs() < 1.0);
         assert_eq!(seconds("1970-01-02T00:00:01.500+00:00"), Some(86_401.5));
         assert_eq!(seconds("x"), None);
+    }
+
+    /// Перезапуск продолжает с прежнего места; подменённый лог — весь новый.
+    #[test]
+    fn a_restart_does_not_hide_reads_of_the_canary() {
+        assert_eq!(resume(None, (1, 2), 500), 500);
+        assert_eq!(resume(Some("1 2 300\n"), (1, 2), 500), 300);
+        for other in ["1 3 300", "1 2 501", "1 2", "", "x"] {
+            assert_eq!(resume(Some(other), (1, 2), 500), 0, "{other}");
+        }
     }
 
     #[test]

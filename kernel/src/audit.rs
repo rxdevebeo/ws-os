@@ -59,6 +59,15 @@ pub const HEARTBEAT_S: u64 = 60;
 /// записей (аудит 2026-12-21, У-7).
 const VAULT_LIMITS: [u8; 3] = [8, 4, 16];
 
+/// Доступ программы к секретам за одну секунду.
+#[derive(Default)]
+struct Accesses {
+    second: u64,
+    count: [u8; VAULT_LIMITS.len()],
+    /// Секреты, чтение которых уже записано.
+    read: alloc::vec::Vec<String>,
+}
+
 #[derive(Default)]
 struct State {
     key: [u8; 32],
@@ -75,7 +84,7 @@ struct State {
     prev: [u8; 32],
     /// Записи Vault по программам: секунда и число по видам. Имён — не больше,
     /// чем программ в манифестах.
-    vault: alloc::collections::BTreeMap<String, (u64, [u8; VAULT_LIMITS.len()])>,
+    vault: alloc::collections::BTreeMap<String, Accesses>,
 }
 
 static STATE: IrqMutex<Option<State>> = IrqMutex::new("audit", None);
@@ -207,12 +216,12 @@ fn volume_key() -> Option<Saved> {
 /// Записывает ключ текущей эпохи на том.
 async fn save_key() -> Result<(), &'static str> {
     if !crate::volume::mounted() {
-        return Err("no data volume: after reboot the key of secrets is in effect again");
+        return Err("no data volume: after reboot the previous key is in effect again");
     }
     let mut nonce = [0u8; 12];
     let fk = file_key()
         .filter(|_| crate::rng::fill(&mut nonce).is_ok())
-        .ok_or("not saved: no vault/key in secrets to encrypt it on the volume: after reboot the key of secrets is in effect again")?;
+        .ok_or("not saved: no vault/key in secrets to encrypt it on the volume: after reboot the previous key is in effect again")?;
     let render = || {
         let mut file = String::with_capacity(512);
         file.push_str("# WS-OS: audit key of the current epoch (audit rekey)\n");
@@ -230,7 +239,7 @@ async fn save_key() -> Result<(), &'static str> {
     };
     crate::volume::write_kernel_file(FILE, render)
         .await
-        .map_err(|_| "not saved on the volume: after reboot the key of secrets is in effect again")
+        .map_err(|_| "not saved on the volume: after reboot the previous key is in effect again")
 }
 
 /// Включает журнал (манифест с `audit = true`). Без ключа в секретах — не
@@ -462,17 +471,29 @@ pub fn vault_access(proc: &crate::user::Process, op: &str, result: &str, secret:
         _ => 1,
     };
     if !s.vault.contains_key(program) {
-        s.vault.insert(String::from(program), (second, [0; VAULT_LIMITS.len()]));
+        s.vault.insert(String::from(program), Accesses::default());
     }
     let seen = s.vault.get_mut(program).expect("inserted above");
-    if seen.0 != second {
-        *seen = (second, [0; VAULT_LIMITS.len()]);
+    if seen.second != second {
+        *seen = Accesses { second, ..Accesses::default() };
     }
-    if seen.1[class] >= VAULT_LIMITS[class] {
+    // Первое за секунду чтение каждого секрета записывается всегда: иначе
+    // программа исчерпала бы предел своими секретами и прочла бы приманку
+    // без следа. Секретов в манифесте — конечное число.
+    let first = matches!(op, "read" | "map")
+        && class == 2
+        && secret.is_some_and(|name| {
+            let is_new = !seen.read.iter().any(|n| n == name);
+            if is_new {
+                seen.read.push(String::from(name));
+            }
+            is_new
+        });
+    if !first && seen.count[class] >= VAULT_LIMITS[class] {
         crate::metrics::VAULT_AUDIT_SUPPRESSED.inc();
         return;
     }
-    seen.1[class] += 1;
+    seen.count[class] = seen.count[class].saturating_add(1);
     record_locked(
         s,
         "vault-access",

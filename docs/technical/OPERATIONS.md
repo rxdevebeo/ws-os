@@ -143,7 +143,8 @@ tools/wsos watchdog run serial.log --vm web --health-url https://SITE/healthz \
 It believes only the signed audit stream, expects `ok` from the address, writes
 alerts to `watch/state/alerts.ndjson` and keeps the log in archives with
 checksums. `--canary SECRET` raises an alert when a program reads a secret that
-nobody should need; `--recipient-cert CERT.pem` encrypts the archives, so the
+nobody should need, also when that happened while the watchdog was not running;
+`--recipient-cert CERT.pem` encrypts the archives, so the
 watching machine cannot read them later. To notice that the watchdog itself died,
 run `tools/wsos watchdog check watch/state/status.json` from cron: exit code 1
 means trouble. `tools/wsos watchdog verify-archive SEGMENT.zip` checks an archive.
