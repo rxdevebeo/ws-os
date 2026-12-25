@@ -1121,7 +1121,7 @@ impl GveNic {
         };
         let context = match offload.and_then(|o| Some((o, o.mss?))) {
             // A frame of one segment needs no cutting.
-            Some((o, mss)) if buf.len() > o.payload + usize::from(mss) => {
+            Some((o, mss)) if buf.len() > o.payload + usize::from(mss.max(wire::TSO_MIN_MSS)) => {
                 let Some(cut) = wire::Segmentation::new(buf.len(), o.payload, mss) else {
                     return false;
                 };

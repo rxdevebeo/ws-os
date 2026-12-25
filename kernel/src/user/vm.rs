@@ -1028,6 +1028,15 @@ impl AddressSpace {
         self.drop_pages(p, &evicted);
     }
 
+    /// [`Self::free_pages`] вместе с таблицами: процесс завершился, и `Drop`
+    /// обходит остаток, не уступая процессор.
+    pub fn vacate(&mut self, p: Pages) {
+        let evicted = crate::smp::evict(self.root());
+        self.harvest_held(p.start(), p.end(), Some(&evicted));
+        self.drop_pages(p, &evicted);
+        self.free_tables(p, &evicted);
+    }
+
     /// `MADV_FREE`: Linux вправе забрать такие страницы в любой момент, здесь —
     /// сразу. Только анонимная память: на отображении файла — отказ, память до
     /// него уже отдана.

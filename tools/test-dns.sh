@@ -16,6 +16,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/log.sh
 export HOST_PORT=${HOST_PORT:-19780} FIRMWARE=${FIRMWARE:-bios}
+# Рабочее ядро: с отладочным в эмуляции Go не укладывается в 3 с на длинном ответе.
+export PROFILE=${PROFILE:-release}
 work=$PWD/out/test-dns
 log=$work/serial.log
 if [[ ${1:-} != inside ]]; then
@@ -159,7 +161,10 @@ tcp EACCES "0022${head}06736563726574${api}010001"                   # secret.ap
 tcp EACCES "001a${head}${api}0100"                                   # часть вопроса
 tcp EACCES "001a${head}${api}0100010022${head}06736563726574${api}010001" # второй — чужой
 tcp EACCES 736563726574                                              # не DNS
-[[ $(metric user_dns_denied) -ge 11 ]] || fail "user_dns_denied $(metric user_dns_denied)"
+# Годный вопрос, если первые два байта — номер; у потока это длина 255, и
+# сервер ждал бы продолжения, которого никто не проверит.
+tcp EACCES "00ff01000001000000000000${api}010001"
+[[ $(metric user_dns_denied) -ge 12 ]] || fail "user_dns_denied $(metric user_dns_denied)"
 log_has "DNS question about secret.evil.test: not a name in its outbound: refused" || fail "нет строки об отказе"
 # Время (pool.ntp.org) спрашивает само ядро.
 sleep 1

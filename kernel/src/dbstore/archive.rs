@@ -175,8 +175,15 @@ async fn freeze() -> Result<Vec<Item>, String> {
     ))
 }
 
-/// Страницы `first..end` закреплённого файла; `None` — нули.
+/// Страницы `first..end` закреплённого файла; `None` — нули. Отдельной
+/// задачей: оборванный сеанс бросил бы запрос к диску, и его ответа ждало бы
+/// на месте всё ядро ([`crate::executor::detached`]).
 async fn read(f: &Frozen, first: u64, end: u64) -> Result<Vec<Option<Frame>>, Error> {
+    let f = *f;
+    crate::executor::detached(async move { read_now(&f, first, end).await }).await
+}
+
+async fn read_now(f: &Frozen, first: u64, end: u64) -> Result<Vec<Option<Frame>>, Error> {
     let list: Vec<u32> = (first as u32..end as u32).collect();
     fetch(Need::Frozen(f, &list)).await?;
     let places = attempt(|s, gate| {

@@ -60,14 +60,18 @@ const PERIOD_MS: u64 = 1000;
 const NAME_HEAP: u64 = 512;
 /// Кучи на перенос имени, кроме него самого: место в списке и в узле дерева.
 const NAME_NODE: u64 = 64;
-/// Больше неписанных изменений имён не держится: до фиксации — отказ.
+/// Больше неписанных изменений имён не держится: до фиксации — отказ. У каждой
+/// области — равная доля: чужие переименования её не займут.
 const QUEUE_MOST: u64 = 32 << 20;
+/// Сколько раз закрытие файла ждёт фиксации, если очередь его области полна.
+const QUEUE_WAITS: usize = 8;
 /// Больше одно изменение в очередь не добавит: два полных имени.
 const NAMES_MOST: u64 = 2 * 4096 + NAME_HEAP;
 
 const EPERM: i64 = -1;
 const EIO: i64 = -5;
 const ENOMEM: i64 = -12;
+const EXDEV: i64 = -18;
 const EMFILE: i64 = -24;
 const EFBIG: i64 = -27;
 const ENOSPC: i64 = -28;
@@ -78,6 +82,8 @@ struct Usage {
     names: usize,
     blocks: u64,
     drafts: usize,
+    /// Байт её изменений имён, которых не взяла фиксация.
+    queued: u64,
     max_names: usize,
     max_blocks: u64,
 }
@@ -373,18 +379,42 @@ impl State {
         if u.names >= u.max_names {
             return Err(ENOSPC);
         }
-        self.queue_fits(NAME_HEAP + 2 * path.len() as u64)
+        self.queue_fits(path, NAME_HEAP + 2 * path.len() as u64)
+    }
+
+    /// Доля одной области в очереди изменений имён, байт.
+    fn queue_share(&self) -> u64 {
+        let most = QUEUE_MOST.min(crate::memory::heap_limit() / 16);
+        most / self.areas.len().max(1) as u64
+    }
+
+    /// Поместится ли в очередь области пути `path` ещё одно изменение.
+    fn queue_open(&mut self, path: &str, bytes: u64) -> Result<bool, i64> {
+        let share = self.queue_share();
+        Ok(self.usage(path)?.queued + bytes.min(NAMES_MOST) <= share)
     }
 
     /// Есть ли куча на изменение имён в `bytes` байт и место в очереди до
     /// фиксации. Спрашивается до изменения: нехватка кучи под строку —
     /// паника ядра.
-    fn queue_fits(&self, bytes: u64) -> Result<(), i64> {
-        let most = QUEUE_MOST.min(crate::memory::heap_limit() / 16);
-        if self.store.queued() + bytes.min(NAMES_MOST) > most || !crate::memory::heap_allows_many(bytes) {
+    fn queue_fits(&mut self, path: &str, bytes: u64) -> Result<(), i64> {
+        if !self.queue_open(path, bytes)? || !crate::memory::heap_allows_many(bytes) {
             return Err(ENOSPC);
         }
         Ok(())
+    }
+
+    /// Меняет имена и записывает рост очереди на область пути `path`. `true` —
+    /// её доля занята наполовину: фиксацию пора начинать, не дожидаясь срока.
+    fn queueing<R>(&mut self, path: &str, f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
+        let before = self.store.queued();
+        let r = f(self);
+        let (grown, share) = (self.store.queued() - before, self.queue_share());
+        let long = self.usage(path).is_ok_and(|u| {
+            u.queued += grown;
+            u.queued > share / 2
+        });
+        (r, long)
     }
 
     fn file_blocks(&self, path: &str) -> Option<u64> {
@@ -458,11 +488,8 @@ static CTL: IrqMutex<Ctl> = IrqMutex::new(
     },
 );
 
-/// Ждёт фиксации всего, что изменено до вызова.
-pub async fn commit() -> Result<(), i64> {
-    if !mounted() {
-        return Err(EIO);
-    }
+/// Просит фиксацию; номер той, что возьмёт всё изменённое до вызова.
+fn ask_commit() -> u64 {
     let (seq, waker) = {
         let mut c = CTL.lock();
         let seq = c.started + 1;
@@ -472,6 +499,24 @@ pub async fn commit() -> Result<(), i64> {
     if let Some(w) = waker {
         w.wake();
     }
+    seq
+}
+
+/// Меняет имена области пути `path`; длинная очередь зовёт фиксацию.
+fn with_names<R>(path: &str, f: impl FnOnce(&mut State) -> R) -> Result<R, i64> {
+    let (r, long) = with(|s| s.queueing(path, f))?;
+    if long {
+        ask_commit();
+    }
+    Ok(r)
+}
+
+/// Ждёт фиксации всего, что изменено до вызова.
+pub async fn commit() -> Result<(), i64> {
+    if !mounted() {
+        return Err(EIO);
+    }
+    let seq = ask_commit();
     poll_fn(|cx| {
         let mut c = CTL.lock();
         if c.finished >= seq {
@@ -543,7 +588,11 @@ fn blocks_of(start: u64, data: &mut [u8]) -> impl Iterator<Item = (u64, Slice<'_
 async fn write_changes() -> Result<bool, Error> {
     let plan = with(|s| {
         s.store.reap();
-        s.store.prepare()
+        let plan = s.store.prepare();
+        if s.store.queued() == 0 {
+            s.areas.values_mut().for_each(|u| u.queued = 0);
+        }
+        plan
     })
     .map_err(|_| Error::Io)??;
     let Some(mut plan) = plan else {
@@ -688,7 +737,7 @@ pub fn child(dir: &str, after: Option<&str>) -> Option<(String, bool, u64)> {
 }
 
 pub fn mkdir(path: &str) -> Result<(), i64> {
-    with(|s| {
+    with_names(path, |s| {
         s.store.may_create(path).map_err(refusal)?;
         s.name_fits(path)?;
         s.store.mkdir(path).map_err(refusal)?;
@@ -698,7 +747,7 @@ pub fn mkdir(path: &str) -> Result<(), i64> {
 }
 
 pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
-    with(|s| {
+    with_names(path, |s| {
         let file = s.doomed(path)?;
         s.store.remove(path, dir).map_err(refusal)?;
         s.dropped(path, file);
@@ -706,14 +755,17 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
     })?
 }
 
-/// Перенос в пределах одной области.
+/// Перенос в пределах одной области. Каталог, где имён больше
+/// [`wsos_store::room::MOVED`], — `EXDEV`: имена переносятся с закрытыми
+/// прерываниями, а программы на этот код копируют по файлу.
 pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
-    with(|s| {
+    with_names(from, |s| {
         let gone = s.store.get(to).is_some() && from != to;
         // Имена каталога сразу есть и старые, и новые.
-        let (count, bytes) = s.store.moves(from);
+        let moves = s.store.moves(from, wsos_store::room::MOVED);
+        let (count, bytes) = moves.ok_or(EXDEV)?;
         let grown = count * to.len().saturating_sub(from.len()) as u64;
-        s.queue_fits(2 * bytes + grown + count * NAME_NODE + 2 * to.len() as u64 + NAME_HEAP)?;
+        s.queue_fits(from, 2 * bytes + grown + count * NAME_NODE + 2 * to.len() as u64 + NAME_HEAP)?;
         let file = s.doomed(to)?;
         s.store.rename(from, to, replace).map_err(refusal)?;
         if gone {
@@ -1692,9 +1744,17 @@ impl Writer {
         self.drained(0).await?;
         // Имени такой файл не получит, прежний останется на месте.
         self.safe()?;
+        // Очередь имён освободит фиксация: терять из-за неё записанный файл
+        // незачем.
+        for _ in 0..QUEUE_WAITS {
+            if with(|s| s.queue_open(&self.path, 2 * NAMES_MOST))?? {
+                break;
+            }
+            let _ = commit().await;
+        }
         let mut b = self.body.lock();
         let mtime = b.mtime.unwrap_or_else(crate::fs::now_ns);
-        with(|s| {
+        with_names(&self.path, |s| {
             let file = File {
                 id: self.id,
                 size,
@@ -1706,8 +1766,9 @@ impl Writer {
                 true => s.doomed(&self.path)?,
                 false => None,
             };
-            if replaced.is_none() {
-                s.name_fits(&self.path)?;
+            match replaced {
+                None => s.name_fits(&self.path)?,
+                Some(_) => s.queue_fits(&self.path, NAME_HEAP + 2 * self.path.len() as u64)?,
             }
             let (held, used) = (b.draft.blocks(), file.blocks());
             let file = s

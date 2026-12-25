@@ -210,7 +210,16 @@ async fn commit_or_reclaim(st: &mut State) -> Result<bool, Error> {
     // Подмена файлов — вся или никак: ни удалений, ни служебных файлов без
     // остального.
     if may_erase() {
-        commit_as(st, true).await?;
+        match commit_as(st, true).await {
+            // Не хватило места и на удаления: сначала вернуть то, что
+            // освободили прежние фиксации, иначе список удалений только рос бы.
+            Err(Error::NoSpace) if !st.torn && reclaim(st).await? => {
+                commit_as(st, true).await?;
+            }
+            r => {
+                r?;
+            }
+        }
         st.kernel_saved = true;
     }
     // Удалённое программами освобождает место за две контрольные точки.

@@ -928,6 +928,11 @@ pub fn prefill_kernel_half() {
     choose_mmio_window(&mut table);
     choose_scatter_window(&table);
     let l4 = table.level_4_table_mut();
+    // Нижняя половина — программам. Загрузчик оставил там свой код перехода:
+    // исполняемый, а его кадры ядро раздаёт как обычную память.
+    for i in 0..256 {
+        l4[i].set_unused();
+    }
     let mut created = 0;
     for i in 256..512 {
         if l4[i].is_unused() {

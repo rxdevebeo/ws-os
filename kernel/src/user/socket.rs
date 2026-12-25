@@ -954,7 +954,10 @@ impl Socket {
     /// Соединение не к этой машине занимает место в `net` до удаления сокета;
     /// мест нет — `EADDRNOTAVAIL`.
     pub fn connect(&self, to: Addr, budget: &Arc<HeapBudget>, net: &Arc<NetBudget>) -> i64 {
-        if let Err(e) = reachable(self.stack(), destination(to.0)) {
+        // Правила, счёт и само соединение — об одном адресе: `127.0.0.2` и
+        // `0.0.0.0` ведут на `127.0.0.1`.
+        let dest = destination(to.0);
+        if let Err(e) = reachable(self.stack(), dest) {
             net::links::refused(to.0, to.1);
             return e;
         }
@@ -972,8 +975,8 @@ impl Socket {
             State::Bound { port, generation } => Some((*port, *generation)),
             _ => return -EINVAL,
         };
-        let remote = !tcp::is_local(destination(to.0));
-        let Some(mut conn) = net.connect(to.0, to.1, remote) else {
+        let remote = !tcp::is_local(dest);
+        let Some(mut conn) = net.connect(dest, to.1, remote) else {
             return -EADDRNOTAVAIL;
         };
         // Закрытые сокеты ещё до CLOSE_TIMEOUT_US держат буферы в наборе
@@ -996,7 +999,6 @@ impl Socket {
         socket.set_tx_lazy(TX_BUFFER);
         socket.set_tx_start(TX_START, budget.grown_tx());
         socket.set_nagle_enabled(!self.nodelay.load(Ordering::Relaxed));
-        let dest = destination(to.0);
         // К своей же машине — без отложенного ACK: на петле он ничего не
         // экономит, а входная точка перед закрытием ждёт подтверждения всего
         // ответа (`TcpWriter::flush`) — терминатор TLS откладывал его на
@@ -1534,7 +1536,10 @@ impl Socket {
             Some(all) => all
                 .iter()
                 .try_for_each(|m| dns_question(&proc, server, 53, m))?,
-            None => dns_question(&proc, server, 53, data)?,
+            // Не целые сообщения: без `dns:*` — отказ. Сам кусок проверять
+            // нельзя: он бывает годным вопросом, если первые два байта —
+            // длина, и тогда сервер прочтёт дальше уже непроверенное.
+            None => dns_question(&proc, server, 53, &[])?,
         }
         // Проверенное не делится: остаток выглядел бы чужим сообщением.
         let meter = self.meter.lock().clone();

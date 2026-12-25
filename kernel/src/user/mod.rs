@@ -141,7 +141,18 @@ pub fn init() {
             f.remove(Cr0Flags::EMULATE_COPROCESSOR);
             f.insert(Cr0Flags::MONITOR_COPROCESSOR);
         });
-        Cr4::update(|f| f.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE));
+        // Биты прошивки снимаются: с FSGSBASE программа задала бы базу GS, по
+        // которой ядро узнаёт свою (`trap::KernelGs`), с PCE — читала бы
+        // счётчики процессора.
+        Cr4::update(|f| {
+            f.remove(
+                Cr4Flags::FSGSBASE
+                    | Cr4Flags::PERFORMANCE_MONITOR_COUNTER
+                    | Cr4Flags::TIMESTAMP_DISABLE
+                    | Cr4Flags::PROTECTION_KEY_USER,
+            );
+            f.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
+        });
     }
     log!(
         "user",
@@ -1970,9 +1981,16 @@ async fn run_thread(mut t: Thread) {
     let mut ap_hint = None;
     // Поток забран из очереди занятых ядер: следующий заход — здесь.
     let mut local = false;
+    // С этого времени ядро разбирало исключение программы, и никто за него не
+    // заплатил: иначе цикл из одних исключений шёл бы мимо её доли.
+    let mut unpaid = None;
     loop {
         if proc.exiting() {
             break;
+        }
+        if let Some(since) = unpaid.take() {
+            now = crate::time::uptime_us();
+            charge_cpu(&mut t, now.saturating_sub(since), Some(cpu::Source::Fault));
         }
         let main = t.tid == proc.pid;
         let note = |k: usize, us: u64| {
@@ -2003,7 +2021,15 @@ async fn run_thread(mut t: Thread) {
         if proc.prof_expired() {
             itimer::fire(&proc);
         }
-        if let Err(sig) = signal::deliver(&mut t) {
+        // Кадр сигнала меняет место, с которого пойдёт программа.
+        let before = (t.ctx.rip, t.ctx.rsp);
+        let delivered = signal::deliver(&mut t);
+        if before != (t.ctx.rip, t.ctx.rsp) {
+            let since = now;
+            now = crate::time::uptime_us();
+            charge_cpu(&mut t, now.saturating_sub(since), Some(cpu::Source::Fault));
+        }
+        if let Err(sig) = delivered {
             // После исключения, которое программа поймала и повторила, —
             // его отчёт: номер сигнала один ничего не говорит.
             let crash = matches!(
@@ -2361,6 +2387,7 @@ async fn run_thread(mut t: Thread) {
                 };
                 if signal::fault(&mut t, sig, info, u64::from(vector), error, cr2) {
                     t.last_fault = Some(fault);
+                    unpaid = Some(now);
                     continue;
                 }
                 let cause = alloc::format!("killed: {}", fault_report(&proc, &fault));
@@ -2464,7 +2491,7 @@ async fn run_thread(mut t: Thread) {
             {
                 let mut space = proc.space.lock();
                 let (now, left) = space.piece(p);
-                space.free_pages(now);
+                space.vacate(now);
                 rest = left;
             }
             yield_now().await;
@@ -2486,6 +2513,11 @@ fn handle_trap(vector: u8, pid: u32, rip: u64) -> bool {
     }
     // NMI — не исключение программы: продолжить её (на время профиля это выборка).
     if vector == 2 {
+        // Упавшее ядро останавливает и CPU 0, занятый программой.
+        crate::smp::bsp_halted();
+        if crate::crash::nmi_on_bsp() {
+            return false;
+        }
         crate::profile::sample_user(0, pid, rip);
         return false;
     }

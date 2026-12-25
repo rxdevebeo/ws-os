@@ -1449,6 +1449,9 @@ fn tunnel(proc: &Process, client: &Arc<Client>, socket: &Socket, up: u64) -> i64
         return -EIO;
     }
     end.settle();
+    // Молчание туннеля считает он сам: `finish` перед ним отметил соединение
+    // простаивающим, и `watch` вытеснил бы живой WebSocket.
+    client.idle_us.store(0, Ordering::Relaxed);
     let tcp = client.tcp;
     crate::executor::spawn_from_any(async move {
         let idle_us = config::GATEWAY_WEBSOCKET_IDLE_MS * 1000;

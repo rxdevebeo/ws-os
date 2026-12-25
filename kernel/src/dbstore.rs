@@ -66,6 +66,7 @@ const ENOENT: i64 = -2;
 const EIO: i64 = -5;
 const ENOMEM: i64 = -12;
 const EEXIST: i64 = -17;
+const EXDEV: i64 = -18;
 const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
 const EINVAL: i64 = -22;
@@ -263,7 +264,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, i64> {
 /// [`with`] для изменения имён: длинная очередь зовёт фиксацию раньше срока,
 /// иначе программа, которая только переименовывает, упёрлась бы в предел.
 fn with_names<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, i64> {
-    let (r, long) = with(|s| (f(s), s.changes.is_long()))?;
+    let (r, long) = with(|s| (f(s), s.changes.is_long(s.areas.len())))?;
     if long {
         let waker = {
             let mut c = CTL.lock();
@@ -848,11 +849,17 @@ impl State {
     fn has_name(&mut self, path: &str) -> Result<(), i64> {
         // Имя хранят и дерево, и очередь; узлы — сотни байт.
         if self.names.len() >= self.names_for(area_of(path))
-            || !self.changes.has_room(path.len(), path.len() + 1024)
+            || !self.has_room(path, path.len(), path.len() + 1024)
         {
             return Err(ENOSPC);
         }
         Ok(())
+    }
+
+    /// Есть ли в очереди место изменению области пути `path` ([`Changes::has_room`]).
+    fn has_room(&mut self, path: &str, names: usize, more: usize) -> bool {
+        let areas = self.areas.len();
+        self.changes.has_room(area_of(path), areas, names, more)
     }
 
     /// До скольких имён всех программ заводит новые область `area`: обещанное
@@ -1012,7 +1019,9 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
     })?
 }
 
-/// Перенос в пределах одной области.
+/// Перенос в пределах одной области. Каталог, где имён больше [`room::MOVED`],
+/// — `EXDEV`: имена переносятся с закрытыми прерываниями, а программы на этот
+/// код копируют по файлу.
 pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
     with_names(|s| {
         let Some(node) = s.names.get(from).copied() else {
@@ -1034,12 +1043,16 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
                 .range(prefix.clone()..)
                 .map(|(p, _)| p)
                 .take_while(|p| node == Node::Dir && p.starts_with(&prefix))
+                .take(room::MOVED)
                 .map(|p| (p.len(), to.len() + p.len() - from.len()))
                 .fold((0, 0, 0), |(n, sum, most), (old, new)| {
                     (n + 1, sum + old + new, new.max(most))
                 })
         };
         let (count, bytes, longest) = within(s);
+        if count >= room::MOVED {
+            return Err(EXDEV);
+        }
         if longest > MAX_PATH {
             return Err(ENAMETOOLONG);
         }
@@ -1047,7 +1060,7 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
         // и новые, а очередь получает ещё два.
         let node_cost = size_of::<String>() * 2 + size_of::<Node>();
         let more = bytes + count * node_cost + to.len() + 1024;
-        if !s.changes.has_room(from.len() + to.len(), more) {
+        if !s.has_room(from, from.len() + to.len(), more) {
             return Err(ENOSPC);
         }
         let mut inside: Vec<String> = Vec::new();
@@ -1227,6 +1240,38 @@ impl Drop for Handle {
                 s.discard(self.ino);
             }
         });
+    }
+}
+
+/// Вытесняет сохранённые страницы файла дальше `len` порциями: усечение
+/// убирает оставшиеся сразу, с закрытыми прерываниями, а в кэше их бывают сотни
+/// тысяч.
+pub async fn shed(ino: u64, len: u64) {
+    const PART: usize = 1024;
+    let Ok(mut from) = u32::try_from(pages(len)) else {
+        return;
+    };
+    loop {
+        let last = with(|s| {
+            let part = s.map.range((ino, from)..=(ino, u32::MAX)).take(PART);
+            let keys: Vec<(u32, bool)> = part
+                .map(|(k, slot)| {
+                    // Не изменённая и никем не занятая: на диске — она же.
+                    let idle = matches!(slot, Slot::Ready(p) if !p.dirty
+                        && (Arc::strong_count(&p.frame) == 1 || Arc::ptr_eq(&p.frame, &s.zero)));
+                    (k.1, idle)
+                })
+                .collect();
+            for (page, _) in keys.iter().filter(|k| k.1) {
+                s.map.remove(&(ino, *page));
+            }
+            keys.last().filter(|_| keys.len() == PART).map(|k| k.0)
+        });
+        match last {
+            Ok(Some(page)) if page < u32::MAX => from = page + 1,
+            _ => return,
+        }
+        crate::user::yield_now().await;
     }
 }
 
@@ -2236,11 +2281,18 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
         write_out(owed).await?;
     }
     let half = LEAVES.load(Ordering::Relaxed) / 2;
+    // Изменений имён за раз: все, а на почти полном диске — сколько поместится.
+    let mut portion = usize::MAX;
     loop {
         let start = crate::time::uptime_us();
-        let (changes, (mut parts, more), shares) = state(|s| {
+        let (changes, names, (mut parts, more), shares) = state(|s| {
             let changes = core::mem::take(&mut s.changes);
-            let (parts, more) = s.snapshot(all, files, half);
+            let names = changes.len().min(portion);
+            // Данные — после всех имён: файлу сначала нужна его запись.
+            let (parts, more) = match names == changes.len() {
+                true => s.snapshot(all, files, half),
+                false => (Vec::new(), true),
+            };
             let shares = s.shares(&parts);
             for (area, u) in &mut s.areas {
                 // Полная фиксация начинает счёт заново.
@@ -2249,11 +2301,25 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
                     taken => u.fresh.saturating_sub(taken.copied().unwrap_or(0)),
                 };
             }
-            (changes, (parts, more), shares)
+            (changes, names, (parts, more), shares)
         })?;
-        let r = apply(changes, &mut parts, owed).await;
+        let enough = ensure(names, &parts, owed).await;
+        let r = match enough {
+            Ok(()) => apply(changes, names, &mut parts, owed).await,
+            Err(e) => {
+                state(|s| s.changes.put_back(changes))?;
+                Err(e)
+            }
+        };
         if r.is_err() {
             state(|s| s.requeue(parts))?;
+        }
+        // Иначе очередь, на которую места нет, не дала бы пройти ни одной
+        // фиксации: и удаления, которые его вернут, ждут в ней же.
+        if matches!(enough, Err(Error::NoSpace)) && names > 1 {
+            portion = names / 2;
+            crate::user::yield_now().await;
+            continue;
         }
         r?;
         let reaping = reap().await?;
@@ -2324,26 +2390,29 @@ async fn reclaim(owed: &mut Owed) -> Result<(), Error> {
     write_plan(usize::MAX, false, owed).await
 }
 
-/// Переносит снимок в хранилище: имена, длины, страницы. Перенесённое из
-/// `parts` убирается.
+/// Переносит снимок в хранилище: первые `names` изменений имён, длины,
+/// страницы. Перенесённое из `parts` убирается, прочие имена — снова в очереди.
 async fn apply(
     mut changes: Changes,
+    names: usize,
     parts: &mut Vec<Part>,
     owed: &mut Owed,
 ) -> Result<(), Error> {
-    let mut result = ensure(changes.len(), parts, owed).await;
-    while result.is_ok()
-        && let Some(c) = changes.first()
-    {
+    let mut result = Ok(());
+    for _ in 0..names {
+        let Some(c) = changes.first() else {
+            break;
+        };
         result = change_names(c).await;
-        if result.is_ok() {
-            changes.drop_first();
+        if result.is_err() {
+            break;
         }
+        changes.drop_first();
     }
-    if result.is_err() {
+    if !changes.is_empty() {
         state(|s| s.changes.put_back(changes))?;
-        return result;
     }
+    result?;
     while let Some(part) = parts.first_mut() {
         let ino = part.ino;
         let id = state(|s| s.inodes.get(&ino).and_then(|i| i.id))?;

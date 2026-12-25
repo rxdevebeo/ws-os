@@ -652,14 +652,14 @@ pub async fn copy(
     }
 }
 
-pub fn truncate(f: &OpenFile, len: u64) -> i64 {
+pub async fn truncate(f: &OpenFile, len: u64) -> i64 {
     match &f.kind {
         FileKind::Draft(w) => match w.truncate(len) {
             Ok(()) => 0,
             Err(e) => e,
         },
         FileKind::Db(h) => match f.check_access(true, false) {
-            Ok(()) => code(h.truncate(len)),
+            Ok(()) => dbfile::truncate(h, len).await,
             Err(_) => -EINVAL,
         },
         _ => -EINVAL,

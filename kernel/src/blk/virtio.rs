@@ -471,7 +471,7 @@ impl Queue {
                 continue;
             }
             if scsi && r.is_ok() && inf.busy < BUSY_RETRIES && scsi::busy(&inf.resp) {
-                let at = crate::time::uptime_us() + (1000 << inf.busy);
+                let at = crate::time::uptime_us() + busy_pause(inf.busy);
                 inf.busy += 1;
                 scsi::clear(&mut inf.resp);
                 self.later.push((at, inf));
@@ -675,7 +675,7 @@ struct Inflight {
     /// Сколько раз повторён после UNIT ATTENTION (SCSI).
     retries: u8,
     /// Сколько раз отложен занятым диском (SCSI).
-    busy: u8,
+    busy: u32,
     /// Кадр с данными, если запрос им владеет: ожидание ответа можно бросить,
     /// кадр освободится после него ([`VirtioDevice::raw`]).
     frame: Option<Frame>,
@@ -685,9 +685,15 @@ struct Inflight {
 /// может накопиться несколько, каждое — на свою команду.
 const UNIT_ATTENTION_RETRIES: u8 = 4;
 
-/// Повторов команды, которую занятый диск SCSI отложил, не больше; паузы — от
-/// 1 мс, вдвое дольше каждый раз.
-const BUSY_RETRIES: u8 = 10;
+/// Повторов команды, которую занятый диск SCSI отложил, не больше: столько же
+/// времени, сколько ждут молчащий диск ([`super::PATIENCE_US`]).
+pub(super) const BUSY_RETRIES: u32 = 10 + (super::PATIENCE_US / busy_pause(u32::MAX)) as u32;
+
+/// Пауза перед повтором номер `n`, мкс: от 1 мс, вдвое дольше каждый раз, до
+/// секунды.
+pub(super) const fn busy_pause(n: u32) -> u64 {
+    1000 << if n < 10 { n } else { 10 }
+}
 
 /// Отказов диска SCSI в логе, не больше: дальше их считает `vol_errors`.
 const REFUSALS_LOGGED: u32 = 8;

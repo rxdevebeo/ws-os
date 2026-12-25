@@ -90,7 +90,8 @@ pub fn thread(t: &Thread, cause: &str, code: bool, at: Option<&Fault>) {
         Some(Level::Warning),
         "user",
         format_args!("{}[{}]: {cause}, thread {}", t.proc.name, t.proc.pid, t.tid),
-        &[],
+        // В причине — имя отображённого файла, его выбрала программа.
+        &[(wsos_logrec::QUOTES, true.into())],
     );
     attach(t, cause, code, at);
 }
@@ -119,7 +120,7 @@ pub fn attach(t: &Thread, cause: &str, code: bool, at: Option<&Fault>) {
         String::new()
     };
     if !stack.is_empty() {
-        log!("user", "{}[{}]: stack: {stack}", proc.name, proc.pid);
+        log_quoting!("user", "{}[{}]: stack: {stack}", proc.name, proc.pid);
     }
     note(proc, cause, stack);
 }

@@ -317,7 +317,8 @@ pub struct FdTable {
     /// каждый запрос, и обход был заметной долей CPU 0). Меняется только в
     /// [`FdTable::set`].
     epolls: Vec<u32>,
-    /// Куча процесса и записи на неё за дескрипторы с номера [`FREE_FDS`].
+    /// Куча процесса и записи на неё за дескрипторы, по их номерам
+    /// ([`FdTable::cost`]).
     /// `None` — процесс HTTP: его таблицу ядро рассчитало само.
     heap: Option<Arc<super::budget::HeapBudget>>,
     charges: Vec<Option<super::budget::Charge>>,
@@ -379,6 +380,8 @@ pub const MAX_FDS: usize = 4096;
 /// записываются ([`FdTable::reserve`]), иначе `fds = 4096` вчетверо увеличил
 /// бы то, что программа берёт у ядра сверх бюджета.
 const FREE_FDS: usize = 1024;
+/// Путь длиннее записывается и у них: до 4 КиБ на дескриптор.
+const FREE_PATH: usize = 256;
 
 fn special(kind: FileKind, path: &str, mode: u32) -> Arc<OpenFile> {
     Arc::new(OpenFile {
@@ -529,15 +532,22 @@ impl FdTable {
             self.epolls.push(i as u32);
         }
         if self.fds[i].is_none()
-            && let Some(k) = i.checked_sub(FREE_FDS)
-            && let Some(c) = self.charges.get_mut(k)
+            && let Some(c) = self.charges.get_mut(i)
         {
             *c = None;
         }
     }
 
-    /// Готовит слот `i` под `file`: место в таблице и, с номера
-    /// [`FREE_FDS`], запись на кучу процесса.
+    /// Сколько кучи процесса стоит `file` в слоте `i`.
+    fn cost(i: usize, file: &OpenFile) -> usize {
+        match file.path.capacity() {
+            path if i >= FREE_FDS => FILE_HEAP + path,
+            path if path > FREE_PATH => path,
+            _ => 0,
+        }
+    }
+
+    /// Готовит слот `i` под `file`: место в таблице и запись на кучу процесса.
     fn reserve(&mut self, i: usize, file: &OpenFile) -> Result<(), i64> {
         if i >= self.fds.len() {
             let extra = i + 1 - self.fds.len();
@@ -546,19 +556,19 @@ impl FdTable {
             }
             self.fds.resize(i + 1, None);
         }
-        let (Some(k), Some(heap)) = (i.checked_sub(FREE_FDS), &self.heap) else {
+        let bytes = Self::cost(i, file);
+        let Some(heap) = self.heap.as_ref().filter(|_| bytes > 0) else {
             return Ok(());
         };
-        let bytes = FILE_HEAP + file.path.capacity();
         let charge = heap.charge(bytes as u64).ok_or(-ENOMEM)?;
-        if k >= self.charges.len() {
-            let extra = k + 1 - self.charges.len();
+        if i >= self.charges.len() {
+            let extra = i + 1 - self.charges.len();
             if !crate::memory::try_grow(&mut self.charges, extra) {
                 return Err(-ENOMEM);
             }
-            self.charges.resize_with(k + 1, || None);
+            self.charges.resize_with(i + 1, || None);
         }
-        self.charges[k] = Some(charge);
+        self.charges[i] = Some(charge);
         Ok(())
     }
 
@@ -1278,8 +1288,11 @@ pub fn close(t: &mut Thread, fd: u64) -> i64 {
 /// Снимает из epoll подписки на закрытые файлы `closed`. Как в Linux: пока
 /// открыта копия дескриптора (`dup`), подписка живёт, под прежним номером.
 fn forget_in_epoll(eps: &[Arc<OpenFile>], closed: &[Arc<OpenFile>]) {
+    // По порядку адресов: `close_range` закрывает тысячи дескрипторов сразу.
+    let mut closed: Vec<*const OpenFile> = closed.iter().map(Arc::as_ptr).collect();
+    closed.sort_unstable();
     let gone = |file: &Arc<OpenFile>| {
-        file.fds.load(Ordering::Relaxed) == 0 && closed.iter().any(|c| Arc::ptr_eq(c, file))
+        file.fds.load(Ordering::Relaxed) == 0 && closed.binary_search(&Arc::as_ptr(file)).is_ok()
     };
     for ep in eps {
         let FileKind::Epoll(e) = &ep.kind else {
@@ -3121,7 +3134,7 @@ pub async fn ftruncate(t: &mut Thread, fd: u64, len: u64) -> i64 {
                 Err(e) => e,
             }
         }
-        _ => stored::truncate(&f, len),
+        _ => stored::truncate(&f, len).await,
     }
 }
 

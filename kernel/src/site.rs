@@ -118,7 +118,13 @@ async fn read_nvme(
     let mut page = [(0, Box::new([0; wsos_store::BLOCK]))];
     while !buf.is_empty() {
         page[0].0 = lba / SECTORS_PER_NVME_BLOCK;
-        disk.run(Op::Read, &mut page).await?;
+        // Отдельной задачей: клиент уходит посреди запроса, а брошенный запрос
+        // к диску ждал бы ответа на месте вместе со всем ядром.
+        let disk = disk.clone();
+        page = crate::executor::detached(async move {
+            disk.run(Op::Read, &mut page).await.map(|()| page)
+        })
+        .await?;
         let offset = (lba % SECTORS_PER_NVME_BLOCK) as usize * BLOCK_SIZE;
         let bytes = buf.len().min(wsos_store::BLOCK - offset);
         buf[..bytes].copy_from_slice(&page[0].1[offset..offset + bytes]);

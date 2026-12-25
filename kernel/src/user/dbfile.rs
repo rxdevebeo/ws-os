@@ -141,7 +141,11 @@ pub async fn open(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
         Err(e) if e == -ENOENT && create && flags & O_DIRECTORY == 0 => {}
         Err(e) => return e,
     }
-    match dbstore::open(&path, create, writing && flags & O_TRUNC != 0) {
+    let truncate = writing && flags & O_TRUNC != 0;
+    if truncate && let Ok(Found::File(f)) = dbstore::lookup(&path) {
+        dbstore::shed(f.ino, 0).await;
+    }
+    match dbstore::open(&path, create, truncate) {
         Ok(h) => {
             let ino = h.ino | INO;
             files::install_file(&t.proc, FileKind::Db(h), name, FILE_MODE, ino, flags, cloexec)
@@ -189,10 +193,15 @@ pub async fn truncate_path(path: &str, len: u64) -> i64 {
     if let Some(m) = shm(path) {
         return m.truncate(len).await.err().unwrap_or(0);
     }
-    dbstore::open(path, false, false)
-        .and_then(|h| h.truncate(len))
-        .err()
-        .unwrap_or(0)
+    match dbstore::open(path, false, false) {
+        Ok(h) => truncate(&h, len).await,
+        Err(e) => e,
+    }
+}
+
+pub async fn truncate(h: &Handle, len: u64) -> i64 {
+    dbstore::shed(h.ino, len).await;
+    h.truncate(len).err().unwrap_or(0)
 }
 
 pub fn set_times_path(path: &str, mtime: i64) -> i64 {

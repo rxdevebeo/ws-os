@@ -36,6 +36,8 @@ listen = ["3200"]
 outbound = ["10.0.2.2:1"]
 EOF
 export ROOTFS=$rootfs MANIFEST=$work/manifest.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=300 APP_PORT=3000 TLS_PORT=3100
+# Рабочее ядро: отладочное в эмуляции не успевает 1500 listen за 30 с.
+export PROFILE=${PROFILE:-release}
 start_server denials
 trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true; rm -rf -- "$work"' EXIT
 quiet=http://127.0.0.1:$((HOST_PORT + 2))

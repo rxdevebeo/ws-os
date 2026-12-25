@@ -33,9 +33,6 @@ const SLOT_PAGES: usize = 64;
 const RING_FRAMES: u64 = 5;
 /// Срок, который называется хосту.
 const HOST_TIMEOUT_S: u32 = 60;
-/// Повторов команды, которую диск отложил, не больше; паузы — от 1 мс, вдвое
-/// дольше каждый раз.
-const RETRIES: u32 = 10;
 const TARGETS: u8 = 2;
 
 static CONTROLLERS: IrqMutex<Vec<Controller>> = IrqMutex::new("storvsc", Vec::new());
@@ -260,11 +257,11 @@ impl Controller {
         }
         let delay = match outcome {
             Some(Outcome::Attention) => Some(0),
-            Some(Outcome::Busy) => Some(1000 << slot.retries),
+            Some(Outcome::Busy) => Some(super::virtio::busy_pause(slot.retries)),
             _ => None,
         };
         if let Some(delay) = delay
-            && slot.retries < RETRIES
+            && slot.retries < super::virtio::BUSY_RETRIES
         {
             slot.retries += 1;
             slot.state = State::Later(time::uptime_us() + delay);

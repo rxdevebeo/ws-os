@@ -90,5 +90,15 @@ echo "ok   smp 4: куча сжимается, пока другие поток�
 # Процессоров больше, чем умеет ядро: о лишних сказано в логе.
 export SMP=34
 start_server smp-34
+# QEMU 8.2 при 34 процессорах иногда падает сам (3 загрузки из 40).
+for ((i = 0; i < 3; i++)); do
+    log_has "WARNING: 2 CPUs of 34 are not used" && break
+    kill -0 $qemu 2>/dev/null && break
+    code=0
+    wait $qemu || code=$?
+    ((code == 139)) || break
+    echo "QEMU упал сам (SIGSEGV): ещё раз"
+    start_server smp-34
+done
 log_has "WARNING: 2 CPUs of 34 are not used" || fail "о лишних процессорах не сказано: $(grep -a 'smp: ' "$log" | head -3)"
 echo "ok   smp 34: $(grep -a -o 'smp: WARNING.*' "$log" | tr -d '\r')"

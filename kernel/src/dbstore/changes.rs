@@ -2,7 +2,7 @@
 //! (переименование стоит ей одного вызова), поэтому у очереди есть предел, а
 //! место спрашивается до изменения: нехватка кучи под именами — паника ядра.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use core::mem::size_of;
 
@@ -24,6 +24,12 @@ impl Change {
         };
         size_of::<Self>() + names
     }
+
+    /// Область программы, чьё это изменение.
+    fn area(&self) -> &str {
+        let (Self::Create(_, path) | Self::Mkdir(path) | Self::Rmdir(path) | Self::Rename(path, _)) = self;
+        path.split_once('/').map_or(path, |(area, _)| area)
+    }
 }
 
 /// Больше неписанных имён очередь не держит: до фиксации — отказ.
@@ -33,6 +39,8 @@ const MOST: usize = 32 << 20;
 pub struct Changes {
     list: VecDeque<Change>,
     bytes: usize,
+    /// Из них — у каждой области.
+    of: BTreeMap<String, usize>,
 }
 
 impl Changes {
@@ -40,6 +48,7 @@ impl Changes {
         Self {
             list: VecDeque::new(),
             bytes: 0,
+            of: BTreeMap::new(),
         }
     }
 
@@ -55,17 +64,24 @@ impl Changes {
         MOST.min((crate::memory::heap_limit() / 16) as usize)
     }
 
-    /// Фиксацию пора начинать, не дожидаясь срока.
-    pub fn is_long(&self) -> bool {
-        self.bytes > Self::most() / 2
+    /// Доля одной из `areas` областей: чужие переименования её не займут.
+    fn share(areas: usize) -> usize {
+        Self::most() / areas.max(1)
     }
 
-    /// Поместится ли ещё одна запись с именами на `names` байт, если сверх
-    /// неё изменению нужно `more` байт кучи.
-    pub fn has_room(&mut self, names: usize, more: usize) -> bool {
+    /// Фиксацию пора начинать, не дожидаясь срока.
+    pub fn is_long(&self, areas: usize) -> bool {
+        let share = Self::share(areas);
+        self.of.values().any(|&bytes| bytes > share / 2)
+    }
+
+    /// Поместится ли у области `area`, одной из `areas`, ещё одна запись с
+    /// именами на `names` байт, если сверх неё изменению нужно `more` байт
+    /// кучи.
+    pub fn has_room(&mut self, area: &str, areas: usize, names: usize, more: usize) -> bool {
         // Две записи: переименование поверх файла ещё и удаляет его.
         let own = 2 * size_of::<Change>() + names;
-        self.bytes + own <= Self::most()
+        self.of.get(area).copied().unwrap_or(0) + own <= Self::share(areas)
             && crate::memory::heap_allows_many((own + more) as u64)
             && self.grow(crate::memory::heap_allows)
     }
@@ -86,7 +102,14 @@ impl Changes {
     }
 
     pub fn push(&mut self, c: Change) {
-        self.bytes += c.cost();
+        let cost = c.cost();
+        self.bytes += cost;
+        match self.of.get_mut(c.area()) {
+            Some(bytes) => *bytes += cost,
+            None => {
+                self.of.insert(c.area().into(), cost);
+            }
+        }
         self.list.push_back(c);
     }
 
@@ -96,13 +119,23 @@ impl Changes {
 
     pub fn drop_first(&mut self) {
         if let Some(c) = self.list.pop_front() {
-            self.bytes -= c.cost();
+            let cost = c.cost();
+            self.bytes -= cost;
+            if let Some(bytes) = self.of.get_mut(c.area()) {
+                *bytes -= cost;
+                if *bytes == 0 {
+                    self.of.remove(c.area());
+                }
+            }
         }
     }
 
     /// Возвращает взятое фиксацией `earlier` в начало очереди.
     pub fn put_back(&mut self, mut earlier: Self) {
         earlier.bytes += self.bytes;
+        for (area, bytes) in core::mem::take(&mut self.of) {
+            *earlier.of.entry(area).or_default() += bytes;
+        }
         earlier.list.append(&mut self.list);
         *self = earlier;
     }
@@ -113,7 +146,7 @@ mod tests {
     use super::*;
 
     fn rename(n: usize) -> Change {
-        Change::Rename("a".repeat(n), "b".repeat(n))
+        Change::Rename(["a/", &"a".repeat(n)].concat(), ["a/", &"b".repeat(n)].concat())
     }
 
     #[test]
@@ -122,19 +155,19 @@ mod tests {
         crate::memory::reset();
         let mut q = Changes::new();
         let mut n = 0;
-        while q.has_room(8192, 0) {
+        while q.has_room("a", 1, 8192, 0) {
             q.push(rename(4096));
             n += 1;
             assert!(n < 100_000, "no limit");
         }
         // 1/16 кучи заглушки (32 МиБ).
         assert!((200..=256).contains(&n), "{n}");
-        assert!(q.is_long());
+        assert!(q.is_long(1));
         while !q.is_empty() {
             q.drop_first();
         }
         assert_eq!(q.bytes, 0);
-        assert!(!q.is_long() && q.has_room(8192, 0));
+        assert!(!q.is_long(1) && q.has_room("a", 1, 8192, 0));
     }
 
     /// Удаление проходит и без свободной кучи.
@@ -143,7 +176,7 @@ mod tests {
         let _guard = crate::testing::setup();
         crate::memory::set_heap(1 << 30, 0, false);
         let mut q = Changes::new();
-        assert!(!q.has_room(1, 0));
+        assert!(!q.has_room("a", 1, 1, 0));
         assert!(q.takes_removal());
         crate::memory::reset();
     }
@@ -154,10 +187,10 @@ mod tests {
         let _guard = crate::testing::setup();
         crate::memory::reset();
         let mut q = Changes::new();
-        assert!(q.has_room(100, 1 << 20));
-        assert!(!q.has_room(100, 64 << 20));
+        assert!(q.has_room("a", 1, 100, 1 << 20));
+        assert!(!q.has_room("a", 1, 100, 64 << 20));
         crate::memory::set_heap(1 << 30, 0, false);
-        assert!(!q.has_room(1, 0));
+        assert!(!q.has_room("a", 1, 1, 0));
         crate::memory::reset();
     }
 
@@ -178,5 +211,28 @@ mod tests {
         assert_eq!(q.first(), Some(&rename(3)));
         q.drop_first();
         assert_eq!(q.bytes, 0);
+    }
+
+    /// Одна область наполняет только свою долю.
+    #[test]
+    fn areas_do_not_take_each_others_room() {
+        let _guard = crate::testing::setup();
+        crate::memory::reset();
+        let mut q = Changes::new();
+        while q.has_room("a", 2, 100, 0) {
+            q.push(Change::Rename("a/x".repeat(10), "a/y".repeat(10)));
+        }
+        assert!(q.is_long(2));
+        assert!(q.has_room("b", 2, 8192, 0));
+        q.push(Change::Mkdir("b/dir".into()));
+        let mut taken = core::mem::take(&mut q);
+        assert!(!q.is_long(2) && q.has_room("a", 2, 100, 0));
+        taken.drop_first();
+        q.push(Change::Mkdir("b/two".into()));
+        q.put_back(taken);
+        while !q.is_empty() {
+            q.drop_first();
+        }
+        assert_eq!((q.bytes, q.of.len()), (0, 0));
     }
 }
