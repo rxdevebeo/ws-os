@@ -163,6 +163,7 @@ impl Cpio {
         }
         let mut leaves = Vec::new();
         let mut dirs = Vec::new();
+        let left = self.left.len();
         for item in dir.items().map_err(err)? {
             let name = name_bytes(&item.name)?;
             if skip(&name) {
@@ -187,6 +188,8 @@ impl Cpio {
                 leaves.push((name, item));
             }
         }
+        // Каталог отдаёт имена в любом порядке, а сообщение и выпуск от него не зависят.
+        self.left[left..].sort();
         // Имена — байты UTF-8: их порядок тот же, что у строк Python.
         leaves.sort_by(|a, b| a.0.cmp(&b.0));
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
