@@ -193,8 +193,10 @@ echo "ok   сессии TLS 1.2 и 1.3 возобновляются после �
 # QEMU все клиенты — 10.0.2.2); предел на адрес — из строки запуска
 # терминатора.
 # Подключаются параллельно (по одному через NAT QEMU — секунды); файл
-# out/test-tls.silent — все подключены.
-rm -f out/test-tls.silent
+# out/test-tls.silent — все подключены. Очередь порта у QEMU — одно место, и на
+# занятом компьютере часть подключений не доходит и до него. Сколько дошло до
+# терминатора, видно по закрытым им: out/test-tls.closed.
+rm -f out/test-tls.silent out/test-tls.closed
 python3 -I - "$tls_port" <<'EOF' &
 import concurrent.futures, socket, sys, time
 def one(_):
@@ -206,6 +208,16 @@ with concurrent.futures.ThreadPoolExecutor(12) as pool:
     socks = list(pool.map(one, range(12)))
 open("out/test-tls.silent", "w").write(str(sum(s is not None for s in socks)))
 time.sleep(14)
+closed = 0
+for s in filter(None, socks):
+    s.setblocking(False)
+    try:
+        closed += s.recv(1) == b""
+    except BlockingIOError:
+        pass
+    except OSError:
+        closed += 1
+open("out/test-tls.closed", "w").write(str(closed))
 EOF
 silent=$!
 for ((i = 0; i < 50; i++)); do [[ -f out/test-tls.silent ]] && break; sleep 0.1; done
@@ -221,7 +233,9 @@ stats=$(grep -a -o "tls stats: .*" "$log" | tail -1 | tr -d '\r')
 rejected=$(grep -o "rejected [0-9]*" <<<"$stats" | grep -o "[0-9]*")
 timeouts=$(grep -o "handshake timeouts [0-9]*" <<<"$stats" | grep -o "[0-9]*")
 per_ip=$(grep -a -o "([0-9]* per address)" "$log" | head -1 | grep -o "[0-9]*")
-((rejected >= 12 - per_ip && timeouts >= per_ip)) || fail "бюджет рукопожатий: $stats"
+closed=$(cat out/test-tls.closed)
+((closed >= 2 * per_ip)) || fail "бюджет рукопожатий: из 12 соединений до терминатора дошло $closed"
+((rejected >= closed - per_ip && timeouts >= per_ip)) || fail "бюджет рукопожатий: молчащих закрыто $closed: $stats"
 echo "ok   бюджет рукопожатий: лишние закрыты сразу ($rejected), молчащие — по тайм-ауту ($timeouts), затем HTTPS снова работает"
 
 # Ключ хоста SSH — из секретов, а не встроенный при сборке.
