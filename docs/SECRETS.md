@@ -152,7 +152,9 @@ open them.
    ```
 
 The spare key is needed after a new image, a moved disk or a lost TPM. Releases,
-also with a new kernel, do not need it. The commands are in
+also with a new kernel, do not need it. If it got to a stranger, `vault spare new` gives
+another one. The old one stops working, but snapshots of the volume made before still
+open with it: delete them. The commands are in
 [Operations](technical/OPERATIONS.md#the-vault-key-in-the-tpm).
 
 This has been tested with a virtual TPM in Google Cloud and in QEMU. Hetzner Cloud

@@ -228,6 +228,17 @@ If the fix cannot be confirmed because the captured program crashes on purpose, 
 | The image or a disk got to a stranger | Count all secrets of the image as known. A [TPM](SECRETS.md#tpm) prevents this |
 | You doubt the kernel itself | Compare the journal that left the server, write a new image, load the data |
 
+## A neighbour on the network
+
+WS-OS trusts the network segment it is connected to. A machine in the same segment can
+answer instead of the DHCP server or the router: give a false gateway or DNS server and
+read or drop the traffic that is not encrypted. In large clouds the provider isolates
+machines from each other. In your own network or at a hoster with a shared segment, set
+the addresses, the gateways and `dns` in the [manifest](NETWORK.md), `dhcp = false` and
+`slaac = false`. This does not stop a machine that answers for the address of the gateway
+itself; only isolation of the segment does. TLS and SSH stay protected: the certificate and
+the host key do not match.
+
 ## Keeping up
 
 - `wsos audit HOST` daily, for example in CI, and `wsos update` when it finds something.

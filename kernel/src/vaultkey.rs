@@ -538,8 +538,12 @@ pub async fn spare(again: bool) -> Result<String, Refusal> {
         STATE.lock().spare = true;
         crate::audit::record("vault-key", if again { "new spare key given" } else { "spare key given" });
         log!("vault", "the spare key is given to the administrator");
+        let old = match again {
+            true => "snapshots of the volume made before still open with the old spare key\n",
+            false => "",
+        };
         Ok(alloc::format!(
-            "{}\nkeep it off this machine: it opens the secrets after a new image, on another machine and without the TPM\nit is not shown again; to use it: ssh HOST vault recover < KEY\n",
+            "{}\n{old}keep it off this machine: it opens the secrets after a new image, on another machine and without the TPM\nit is not shown again; to use it: ssh HOST vault recover < KEY\n",
             *copies::spare_text(&spare)
         ))
     })

@@ -181,6 +181,9 @@ openssl rand -hex 32 > journal.hex
 ssh HOST audit rekey < journal.hex
 ```
 
+Snapshots of the volume and archives with `--system` made before still hold the
+previous key. Delete those that you do not need.
+
 Check a saved log on your computer:
 
 ```bash

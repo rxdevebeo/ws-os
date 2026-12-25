@@ -377,7 +377,7 @@ async fn rekey_now(text: &str) -> Result<String, String> {
     };
     record("audit-key", &alloc::format!("key {id}"));
     Ok(alloc::format!(
-        "journal key {id}\n{saved}\nverify: tools/audit-verify.py OLD_KEY,NEW_KEY LOG\n"
+        "journal key {id}\n{saved}\nsnapshots of the volume and archives with --system made before still hold the previous key\nverify: tools/audit-verify.py OLD_KEY,NEW_KEY LOG\n"
     ))
 }
 
