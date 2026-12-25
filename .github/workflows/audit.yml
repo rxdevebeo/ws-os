@@ -28,11 +28,16 @@ jobs:
         base: [bun, node, php, frankenphp, mariadb, python, ruby]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # Пакеты системы свежие: glibc и Python попадают в базу отсюда.
+      # Пакеты системы свежие: glibc, Python и библиотеки, с которыми они и
+      # MariaDB собраны (libstdc++, OpenSSL, SQLite), попадают в базу отсюда.
+      # Обновляются все установленные библиотеки: образ машины отстаёт, а
+      # список имён был бы неполным.
       - name: Current system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends curl binutils gcc libc6-dev python3 python3.12 tzdata libaio1t64 liburing2 libnuma1 libncurses6
+          dpkg-query -W -f '${db:Status-Abbrev} ${binary:Package}\n' 'lib*' | awk '$1 == "ii" { print $2 }' |
+            xargs sudo apt-get install -y --no-install-recommends --only-upgrade
       - name: User namespaces for the Ruby chroot
         if: matrix.base == 'ruby'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
