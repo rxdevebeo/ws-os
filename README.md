@@ -378,13 +378,21 @@ tools/wsos deploy HOST --manifest wsos.toml --app . --live --check https://examp
 ```
 
 `tools/wsos help` lists every command.
-[OPERATIONS.md](docs/technical/OPERATIONS.md) has a command for each everyday
-task, [CONSOLE.md](docs/technical/CONSOLE.md) describes the console and
-[EGRESS.md](docs/technical/EGRESS.md) the outbound gateway.
-[EXTERNAL-APIS.md](docs/EXTERNAL-APIS.md) shows how to call Telegram, Discord and
-other services with a key.
-[JAVA-AND-DOTNET.md](docs/JAVA-AND-DOTNET.md) shows how to build and run Java and
-C# applications. More manifests are in [`manifests/`](manifests).
+More: [Installing on a server](docs/INSTALL.md), [Deploying](docs/DEPLOY.md).
+
+## Documentation
+
+[docs/README.md](docs/README.md) is the contents.
+
+| Question | Page |
+| --- | --- |
+| First steps, and how the system works | [Getting started](docs/GETTING-STARTED.md), [Concepts](docs/CONCEPTS.md) |
+| Describing a service | [The manifest](docs/MANIFEST.md), [every key](docs/MANIFEST-REFERENCE.md), [Runtimes](docs/RUNTIMES.md), [Java and C#](docs/JAVA-AND-DOTNET.md) |
+| Sites, data, jobs, network, secrets | [Web](docs/WEB.md), [Data](docs/DATA.md), [Jobs and health](docs/JOBS-AND-HEALTH.md), [Network](docs/NETWORK.md), [Settings and secrets](docs/SECRETS.md), [External APIs](docs/EXTERNAL-APIS.md) |
+| Running a server | [Installing](docs/INSTALL.md), [Deploying](docs/DEPLOY.md), [Monitoring](docs/MONITORING.md), [Security](docs/SECURITY.md), [Troubleshooting](docs/TROUBLESHOOTING.md) |
+| Looking something up | [`wsos`](docs/CLI.md), [Limits](docs/LIMITS.md), [Operations](docs/technical/OPERATIONS.md), [SSH console](docs/technical/CONSOLE.md), [Outbound gateway](docs/technical/EGRESS.md) |
+
+More manifests are in [`manifests/`](manifests).
 
 ## Repository
 

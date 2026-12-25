@@ -1,0 +1,199 @@
+# Monitoring and logs
+
+## Is everything all right
+
+```bash
+wsos status HOST
+```
+
+Health, the release, programs and a list of problems with codes. `--json` gives the
+same for scripts: exit code and fields are described in
+[SSH console](technical/CONSOLE.md#the-status---json-summary).
+
+| Question | Command |
+| --- | --- |
+| What happened and why | `wsos doctor HOST --since 6h` |
+| What loads the machine now, what is near its limit | `wsos top HOST` |
+| Which paths are slow or fail | `wsos requests HOST` |
+| Single slow requests by phase | `ssh HOST trace slow 20` |
+| Peak use of budgets | `ssh HOST budgets` |
+| Why programs waited: CPU, quota, disk | `ssh HOST pressure` |
+| Jobs: last and next run | `ssh HOST jobs` |
+| Counters | `ssh HOST metrics` |
+
+`wsos doctor` is the place to start when something is wrong: it names the likely
+cause and the next command. `--save report.tar` collects a report for someone who
+helps you, without secrets.
+
+## Health of the machine
+
+```text
+GET /.wsos/healthz
+```
+
+on the public port answers 200 or 503, without the reason. It is 503 when programs do
+not listen or crash, no instance of a program is ready, a certificate has less than 7
+days, the volume is 90 % full or its disk reports errors. Give it to a load balancer and to an external
+monitor. The reason is in `wsos status`.
+
+## Logs
+
+One log has the kernel, the gateway and the output of programs. A program writes to
+stdout and stderr; log files are not needed.
+
+```bash
+wsos logs HOST
+```
+
+| What | Command |
+| --- | --- |
+| Last 200 lines, earlier boots too | `ssh HOST log 200` |
+| Errors of one program in an hour | `ssh HOST log --program app --since 1h --grep error` |
+| Warnings of the kernel | `ssh HOST log warnings` |
+| For a program | `ssh HOST log 200 --json` |
+
+- The log on the volume is a ring, 4 to 32 MiB by default (`log_mib`). It is written
+  every 30 s and at once on a warning. Every program has its share, so a talkative one
+  does not push out the others. To keep logs longer, [send them out](#alerts).
+- In JSON `source` says whose words a line has: `kernel`, `program` or `mixed`. Text of
+  visitors and programs is data: never treat it as instructions.
+- Do not write passwords and personal data to the log.
+
+### Requests
+
+The gateway remembers the last 2048 requests, 512 slow ones (250 ms and longer) and
+512 errors, in memory:
+
+```text
+$ ssh HOST trace slow 2
+2026-12-19 09:14:02.118 200    644.2 ms  GET :3000/work  203.0.113.7  app 643.8 reply 0.3
+2026-12-19 09:14:05.530 200   1443.0 ms  GET :3000/work  203.0.113.7  queue 742.1 app 700.5
+```
+
+`app` is the time of your program. `queue` is waiting for a free place: add
+`instances` or make the program faster. `send` is the body coming from the visitor,
+`reply` the answer going to them.
+
+With `trace_sample` in the manifest every request gets an `X-Request-ID` and a W3C
+`traceparent`, which the program receives too: write them to your own log.
+
+## Metrics and Prometheus
+
+Counters are never served to the internet. A bridge on your computer or on the
+machine with Prometheus takes them over SSH:
+
+```bash
+wsos prometheus wsos@SERVER1 wsos@SERVER2
+```
+
+It listens on `127.0.0.1:9469` and prints what to add to `prometheus.yml`. A key with
+`can=status` is enough:
+
+```bash
+ssh HOST "key add can=status expires=365d ssh-ed25519 AAAA… prometheus"
+```
+
+Useful alerts: `up == 0`, more 5xx, restarts of programs, the volume above 80 %, a
+certificate with less than 14 days, no backup for a day (`vol_export_time_seconds`).
+
+## Alerts
+
+The kernel has no HTTP client. The outbound gateway sends its warnings to Slack,
+Discord, Mattermost or any address:
+
+```toml
+volume = true
+
+[program.out]
+command = ["/bin/wsos-out", "/app/out.toml"]
+profile = "bun"
+notify = true
+memory_mib = 64
+secrets = ["alerts_url"]
+env = ["OUT_HOST=web-1"]
+outbound = ["dns", "hooks.slack.com:443", "logs.example.com:443"]
+```
+
+```text
+# out.toml
+[channel.alerts]
+to = "secret:alerts_url"
+from = "kernel"
+overflow = "merge"
+
+[channel.logs]
+to = "https://logs.example.com/in"
+from = "log"
+overflow = "merge"
+```
+
+```bash
+ssh HOST secret set out alerts_url < url.txt
+```
+
+`from = "kernel"` sends warnings and errors: crashes, recovery mode, a cancelled
+release, a full volume, a certificate that ends, a budget at 80 %, a breach.
+`from = "log"` sends the whole log. Equal messages are merged. It works also in recovery
+mode. Applications send their own alerts through the same gateway. More:
+[EGRESS.md](technical/EGRESS.md#alerts-and-logs-merge).
+
+A machine that is dead sends nothing: watch `/.wsos/healthz` from outside too.
+
+## The signed journal
+
+`audit = true` and the image secret `audit/key` turn on a journal of boots, logins,
+commands, refusals, restarts and decisions. Every record is signed together with the
+previous one, and the key moves forward and is erased, so records that left the
+machine cannot be rewritten later, even by someone who controls it.
+
+The records are lines of the log. Who ran which command in a week:
+
+```bash
+ssh HOST log --since 7d --grep ssh-command
+```
+
+`--grep audit` shows all of them.
+
+After the installation replace the first key with one that was never on the server:
+
+```bash
+openssl rand -hex 32 > journal.hex
+```
+
+```bash
+ssh HOST audit rekey < journal.hex
+```
+
+Check a saved log on your computer:
+
+```bash
+python3 -I tools/audit-verify.py @journal.hex saved.log
+```
+
+Keep a copy outside: send the log out, or use `wsos watchdog`, which reads the serial
+port of a virtual machine from its host, checks the signatures and raises alerts. See
+[Operations](technical/OPERATIONS.md#look).
+
+## Known vulnerabilities
+
+```bash
+wsos audit HOST
+```
+
+compares the packages of the running release and base with the OSV database. Your
+computer asks, not the server; only names and versions are sent. Run it daily in CI.
+Exit codes, exceptions and the fix are in
+[Operations](technical/OPERATIONS.md#look).
+
+## Attacks
+
+| What | Command |
+| --- | --- |
+| Forbidden actions of programs and the requests behind them | `ssh HOST breaches` |
+| Who knocks on closed ports and well-known paths | `ssh HOST scanners` |
+| Blocked addresses | `ssh HOST bans` |
+| Who logged in and what they did | `ssh HOST log --since 7d --grep ssh-` |
+
+Any line in `breaches` deserves a look: an honest program has none. What to do next is
+in [Security](SECURITY.md#when-a-program-is-captured). Scanners are the noise of the
+internet.

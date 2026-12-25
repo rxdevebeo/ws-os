@@ -1,0 +1,79 @@
+# Limits and compatibility
+
+What does not work on WS-OS, and the numbers that cannot be changed or are often asked
+about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
+
+## What does not exist
+
+| Missing | Instead |
+| --- | --- |
+| Starting processes: `fork`, `execve`, `system()`, `subprocess`, `child_process` | `instances`, `[program.*]`, `[job.*]`, or a library in the same process |
+| Shell, `cron`, `systemd`, package manager, login of users | [Console](technical/CONSOLE.md), `schedule`, the manifest, releases |
+| `ptrace`, `io_uring`, kernel modules, containers | None. Libraries fall back to `epoll` |
+| Writing to `/app` | `/data`, `/tmp`, or a directory in `writable` |
+| Named Unix sockets between programs | TCP on `127.0.0.1` with `listen` |
+| Incoming UDP, HTTP/3 | HTTP/1.1 and HTTP/2 over TCP |
+| Compression in the gateway | Ready `.br` and `.gz` files, or the application |
+| Regular expressions, `rewrite` and `auth_basic` in the gateway | The application |
+| A web panel on the server | `wsos ui` on your computer, `wsos top` |
+| Clusters, moving programs between servers | Several servers behind a load balancer, state in an external database |
+
+## What will not run
+
+- PostgreSQL, and everything that starts a process per connection or task: use an external
+  server.
+- Headless browsers, `ffmpeg` and other programs as child processes. As an own
+  `[program.*]` with a network interface a static binary may work.
+- Applications that install plugins or update themselves on the server.
+- Java and .NET with a JIT; ahead-of-time builds do run, see
+  [Java and C#](JAVA-AND-DOTNET.md).
+- LMDB and other databases on `mmap` in `/db`; in `/data` they work.
+- Programs for ARM or 32-bit x86.
+
+## Numbers
+
+| What | Limit |
+| --- | --- |
+| Programs, jobs in a manifest | 32 each |
+| Instances of a program | 16 |
+| Servers, locations | 256, 512 |
+| Threads of a process | 256 |
+| Open files of a process | 4096 |
+| `/data` and `/tmp` together | A quarter of memory |
+| Snapshots of `/data` | 16 |
+| Names in `/db` | 65,536 |
+| Disk of `/db` | 128 MiB to 4 TiB |
+| Private networks | 3 |
+| Request headers | 16 KiB, 100 fields |
+| Object in the response cache | 1 MiB |
+| Console: sessions, keys | 6 at once, 32 keys |
+| Console session | 10 minutes without input, a day at most |
+| DNS questions of a program | 600 a minute |
+| Outgoing connection attempt | 75 s |
+| An environment value set from the console | 4096 bytes |
+| Config file opened for editing | 64 KiB, 16 files for a program |
+
+## Performance notes
+
+- Processor 0 serves the network, changes to files and many system calls. Programs run on
+  all processors. If only that one is busy (`wsos top`), more processors do not help:
+  use the response cache and fewer, larger operations.
+- `/data` is memory: reading is fast, but the size counts against the machine.
+- `fsync` waits for the disk. On network disks of clouds it takes from a millisecond to
+  15 ms: group writes into transactions.
+- A program at its CPU quota waits. `ssh HOST pressure` tells this from a lack of
+  processors.
+
+## Hardware
+
+- x86-64, BIOS or UEFI; a TPM 2.0 is optional.
+- Disks: virtio, NVMe, SATA (AHCI), SCSI of clouds. `/files` and `/db`: all but NVMe.
+- Network: virtio, AWS ENA, Google gVNIC, Intel e1000, e1000e and igb. Azure has been
+  tested in an emulator only.
+
+## Versions
+
+Before 1.0 there is no promise of compatibility: a new version may need a change in the
+manifest, and such commits have a line `Breaking:`. The server protects itself: it refuses
+a release that needs a newer system, a kernel with an older security epoch, and data of a
+newer format. `ssh HOST version` shows what runs.

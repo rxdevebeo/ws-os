@@ -1,0 +1,131 @@
+# Troubleshooting
+
+Start with the command that names the likely cause and the next step:
+
+```bash
+wsos doctor HOST
+```
+
+In development: `wsos dev report`, and the log in `.wsos/run/console.log`.
+
+## The program does not start
+
+| What the log or `ssh HOST ps` says | Cause | What to do |
+| --- | --- | --- |
+| Waiting for a secret | A value from `secret_env` is missing | `ssh HOST secret set app NAME < file` |
+| Waiting for its `before` job | The migration fails | `ssh HOST log --program migrate 50` |
+| Waiting for another program | `after`: that one does not listen | Look at that program |
+| No such file | The path in `command` is not in the release | `--app` is the directory that becomes `/app`; build the project before deploying |
+| Killed, code 159 | A system call outside the profile | Is `profile` right? See [Is my program compatible](RUNTIMES.md#is-my-program-compatible) |
+| Not listening | It listens on another port or address | `127.0.0.1` and the number from `PORT` |
+| Error loading a `.node` or `.so` file | Built for another system | Install packages for Linux x86-64 and the right C library, see [Runtimes](RUNTIMES.md#common-to-all) |
+| Read-only file system, permission denied under `/app` | The program writes next to its code | `/data`, `/tmp` or `writable` |
+
+## The program cannot connect
+
+`EACCES` or "permission denied" at once is a missing rule. The log names the address.
+
+```bash
+ssh HOST connect app api.example.com:443
+```
+
+| Answer | What to do |
+| --- | --- |
+| Denied | Add the address to `outbound` and deploy. A rule by name also needs `"dns"` |
+| The name does not resolve | `ssh HOST resolve api.example.com`. Is the name in the rules of this program? |
+| Timeout | The firewall of the other side, or a private network without `@NAME` in the rule |
+| Works here, fails in the program | It uses another name after a redirect, or connected before asking DNS |
+
+`EADDRNOTAVAIL` means the limit of connections: `outbound_conns`, `outbound_conns_min`,
+`outbound_conns_to`. Is a pool used?
+
+A neighbour on the same machine needs `listen` there and `"127.0.0.1:PORT"` in `outbound`
+here.
+
+## Visitors get an error
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| 413 | The body is larger than allowed | `client_max_body_size` |
+| 421 | No site with this name | `server_name`, `default_server`, DNS |
+| 429 | Too many requests from one address | `gateway_rate_per_ip`, `limit_req`. All visitors at once: the machine is behind a proxy, set [`trusted_proxies`](WEB.md#behind-a-load-balancer-or-cdn) |
+| 431 | Headers too large, often cookies | Fewer cookies |
+| 502 | The program closed the connection or answered nonsense | Its log; a crash |
+| 503 | No instance is ready, overload or quarantine | `ssh HOST ps`, `ssh HOST quarantine` |
+| 504 | No answer in time | `wsos requests HOST`; `proxy_read_timeout` for long work |
+
+## HTTPS
+
+| What you see | What to do |
+| --- | --- |
+| No certificate from Let's Encrypt | `ssh HOST tls` and `ssh HOST log --program acme 50`. Does the name point to this server, and is port 80 open? |
+| The issue was refused for too many attempts | Wait: the authority has limits. The client repeats by itself |
+| A certificate warning in `wsos dev` | It is self-signed there |
+| 443 does not answer at all | Is there a program with `tls = true`? Is the port open at the provider? |
+
+## Deployment
+
+| What you see | What to do |
+| --- | --- |
+| The code has not run in `wsos dev` | `wsos dev test --quick`, or `--untested` |
+| Needs a reboot | The change [cannot be applied live](DEPLOY.md#live-or-through-a-reboot): leave out `--live` |
+| Rights grow, `--same-rights` | A person looks at `wsos rights HOST --manifest wsos.toml` and deploys |
+| The release was cancelled | The reason is in `wsos doctor HOST` and `ssh HOST release` |
+| A signature is not accepted | Another key than in the image: `ssh HOST release key` |
+| No slots for releases | No empty disk for them: see [Disks](INSTALL.md#disks) |
+| The release is for another server | [`release_target`](DEPLOY.md#a-release-for-named-servers-only) |
+| A config file was edited on the server | `--config release` or `--config keep` |
+
+## Console
+
+| What you see | What to do |
+| --- | --- |
+| Permission denied (publickey) | The key is ed25519? Is it in `ssh HOST keys`? The server's log says why: expired, wrong address |
+| No answer at port 22 | `ssh_allow`, the firewall of the provider, another `ssh_port`; your address may be banned for a while |
+| The host key has changed | A new image or a machine without its volume. Compare the fingerprint in the serial console before you accept |
+| `busy`, `rate-limited` | Repeat later; the answer names the time |
+| Access is lost | [A new image](DATA.md#ssh-access-is-lost); the data stays |
+
+## Memory, disk, limits
+
+```bash
+ssh HOST budgets
+```
+
+| What the log says | What to do |
+| --- | --- |
+| `memory_mib is used up` | Raise it, or look for a leak: does the peak grow every day? |
+| `data_mib`, `data_files is used up` | Raise the key, or remove old files |
+| "Of this machine" | The machine is too small, not the key |
+| `fds`, `threads`, `kernel_heap_kib` is used up | Too many connections: a pool; then raise the key |
+| Volume almost full | `ssh HOST volume status`, `ssh HOST volume snapshots`: old snapshots hold space. Enlarge the disk, then `ssh HOST volume grow` |
+
+## The machine
+
+| What you see | What to do |
+| --- | --- |
+| Recovery mode | `ssh HOST boot` names the reason. After fixing: `ssh HOST boot clear` |
+| No data volume | The disk is not attached, or is not empty and not of WS-OS. `ssh HOST boot clear --no-volume` starts without data |
+| It rebooted by itself | `ssh HOST boot crash` |
+| `not-saved` in `status` | The volume did not take a change: repeat the command when the disk works |
+| `vault-locked` | `ssh HOST vault recover < spare.txt` |
+| It does not answer at all | The screen or serial console at the provider shows the log of the boot |
+
+## Development
+
+| What you see | What to do |
+| --- | --- |
+| Very slow start | No KVM: add your user to the group `kvm`; on WSL2 turn on nested virtualization |
+| `missing development tools` | Install the packages from [Getting started](GETTING-STARTED.md#what-you-need) |
+| A port is busy | `--port-offset 18000` |
+| Old data gets in the way | `--fresh` |
+| The console does not come up in time | `WSOS_DEV_CONSOLE_TIMEOUT=600` |
+
+## Asking for help
+
+```bash
+wsos doctor HOST --save report.tar
+```
+
+The file has the report, the log and the state, without secrets and without the output of
+your programs. Look through it before you send it: addresses of visitors may be in the log.

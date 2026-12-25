@@ -1,0 +1,196 @@
+# Deploying
+
+The server must already [run WS-OS](INSTALL.md) and have a release disk.
+
+## One command
+
+```bash
+wsos deploy HOST --manifest wsos.toml --app . --live --check https://example.com/
+```
+
+It builds a release from the directory (`--app`), shows how the rights of programs
+change, signs it, uploads it to the free slot, starts it beside the running one, waits
+up to 120 s for a 2xx from the address and confirms the release. If anything
+fails, the previous version stays.
+
+- The code must have run in `wsos dev` or `wsos dev test` without a refused system
+  call, because on the server it would be killed. `--untested` skips this check.
+- Everything in `--app` becomes `/app`. Keep secrets, tests and `node_modules` for
+  other systems out of that directory.
+- The base with runtimes is uploaded only when it changed; usually a deployment is
+  as small as your code.
+
+| Option | Meaning |
+| --- | --- |
+| `--live` | Without a reboot. Without this option through a reboot |
+| `--check URL` | Confirm after a 2xx, cancel without it. Without `--check` the release confirms itself after 5 minutes without a fault |
+| `--exclusive` | With `--live`: stop the old version during the [migration](#migrations) |
+| `--same-rights` | Refuse if rights change; for CI and AI agents |
+| `--no-reboot` | Only store. Apply later with `ssh HOST release live` or `ssh HOST reboot`; after 6 hours it is cancelled |
+| `--hold` | Crashes do not cancel the trial, see [Operations](technical/OPERATIONS.md#a-captured-program-keeps-a-release-from-being-confirmed) |
+| `--kernel FILE` | With a [new kernel](#updating-the-system) |
+| `--config release` or `keep` | Which text of an edited [config file](SECRETS.md#config-files) wins |
+
+## Live or through a reboot
+
+| Live | Only through a reboot |
+| --- | --- |
+| Code, commands, profiles, `env`, `outbound`, budgets, `instances`, jobs | The base: another version of the runtime or its libraries |
+| New and removed programs, a new public port | The TLS terminator and `tls_port`; a removed public port |
+| Sites, locations, certificates of new sites | The first site appears or the last one disappears |
+| Limits of the gateway, `ssh_allow`, `trusted_proxies`, signals | `volume`, network, `ntp`, `log_mib`, `cache_mib`, `audit`, `rules_reset`, the first `files` or `db` |
+
+If a live deployment is impossible, the server names the reason. A reboot takes
+from seconds to a minute, depending on the machine; visitors see it.
+
+**How live replacement works.** New instances and `before` jobs start beside the old
+ones. When all listen and are ready, requests go to them. The old ones finish what
+they began, get `SIGTERM`, and stay in memory until the release is confirmed, so the
+way back is instant. So:
+
+- both versions work with the same `/data` for a short time;
+- there must be memory for both; if not, the server keeps one instance of each
+  program for that time and says so;
+- a program that must not run twice, such as a database, has
+  `replace = "stop-first"`. It is the default with `listen`. A database that did not
+  change is not touched.
+
+## Trial, confirmation, rollback
+
+| State | How it ends |
+| --- | --- |
+| On trial | Confirmed after 5 minutes without a fault, by `--check` or by `wsos confirm HOST` |
+| Something is wrong | Back to the previous release: a program crashed or does not listen, or more than 10 % of its answers are errors and clearly more than before |
+| Two boots without confirmation | Back to the previous release |
+
+```bash
+wsos rollback HOST
+```
+
+During a trial it returns at once; later it starts the previous release from the
+other slot through a reboot. `ssh HOST release` shows both slots.
+
+To forbid the way back to a version with a vulnerability, raise `release_epoch` in
+the manifest: once such a release is confirmed, older ones do not start.
+
+## Migrations
+
+A migration is a [job with `before`](JOBS-AND-HEALTH.md#before-a-program-migrations-and-setup).
+Before it the server makes a snapshot of `/data`.
+
+**Compatible**, the default: the old version works during the migration. Write it in
+two steps, so that the old code does not notice: first add columns and tables, and
+remove old ones in a later release.
+
+**Exclusive**, `mode = "exclusive"` on the job or `--exclusive`: the gateway holds
+requests for up to 30 s, the old version stops, the migration runs, the new version
+starts. After a failure code and data return together.
+
+| What | Command |
+| --- | --- |
+| What a rollback with data would lose | `ssh HOST release rollback --data` |
+| Do it: code and `/data` as before the migration | `ssh HOST release rollback --data migrate-…` with the name from the previous answer |
+
+- The snapshot lives until the release is confirmed and covers only `/data`, not
+  `/db`, `/files` or a database on another machine. There use only compatible
+  migrations, and make a backup first.
+- `data_format = 2` at the top of the manifest forbids releases with a lower number
+  on data that the old code cannot read.
+
+## Keys of releases
+
+| Key | File in the image | For |
+| --- | --- | --- |
+| Working | `release/ed25519.pub` | You |
+| Spare | `release/spare.pub` | Offline, for the day the working one leaks |
+| Code only | `release/code.pub` | CI or an AI agent: accepted only if the manifest and the kernel are the same as the running ones |
+
+- `wsos` looks for the private key in `--key`, `WSOS_RELEASE_KEY`, then
+  `~/.config/wsos/release/ed25519`.
+- A key on a FIDO2 device (`ssh-keygen -t ed25519-sk`) asks for a touch at every
+  release.
+- **Leaked:** `ssh HOST release key revoke` shows what changes and how to confirm;
+  then sign with the spare key: `WSOS_RELEASE_KEY=/path/to/spare wsos deploy …`. The
+  leaked key can never be used again on this server.
+
+A code-only key is not a review of the code: bad code gets all the rights that the
+program already has.
+
+## From CI
+
+1. A console key that can only deploy, for a limited time:
+
+   ```bash
+   ssh HOST "key add role=deploy expires=90d ssh-ed25519 AAAA… ci"
+   ```
+
+2. A code-only release key: put its public half into the image secrets as
+   `release/code.pub`, the private one into the secrets of CI. Changes of the
+   manifest then stay with a person.
+3. The host key of the server, so that the connection is checked: a known_hosts file
+   named in `WSOS_KNOWN_HOSTS`.
+4. The step itself:
+
+   ```bash
+   WSOS_SSH_KEY=console_key WSOS_RELEASE_KEY=code_key wsos deploy HOST --manifest wsos.toml --app . --live --same-rights --check https://example.com/
+   ```
+
+   Run `wsos dev test --quick` in the same job before it, or add `--untested`
+   knowingly. Exit code 0 means confirmed.
+
+Add `from=NETWORK` to the key if your CI has fixed addresses.
+
+## A release for named servers only
+
+A release that fits a test server should not get to the production one by mistake.
+Name the servers in the image secret `release/target` (`web-1 production`) and the
+release in the manifest:
+
+```toml
+release_target = ["production"]
+```
+
+A server takes a release only if a name is common. Separate signing keys for the
+two servers are stronger still.
+
+## Many servers
+
+`servers.txt` has a line per server, `ADDRESS[:PORT] [STATE_FILE]`:
+
+```bash
+wsos fleet servers.txt status
+```
+
+Deploy to them one after another, for example the first one, then the rest after
+its confirmation. `wsos fleet servers.txt diff` and `apply` bring
+[settings](SECRETS.md#moving-settings-between-servers) to the files.
+
+## Updating the system
+
+**Packages of the base** (Bun, PHP, OpenSSL): get a new version of the WS-OS
+repository, then put the same release on a new base:
+
+```bash
+wsos update HOST --check https://example.com/
+```
+
+It shows which packages change, tests, deploys through a reboot and returns the
+previous release if the page does not answer. `--plan` only shows. Find out whether
+you need it with `wsos audit HOST`, see [Monitoring](MONITORING.md#known-vulnerabilities).
+
+**The kernel**, without a new image:
+
+```bash
+PROFILE=release tools/build.sh
+```
+
+```bash
+wsos deploy HOST --manifest wsos.toml --app . --kernel out/wsos-uefi.kernel --check https://example.com/
+```
+
+The image must allow it (secret `release/kernel`). A kernel that does not reach
+confirmation twice is replaced by the previous one. Details:
+[Operations](technical/OPERATIONS.md#deploy-and-roll-back).
+
+`ssh HOST version` shows what runs. Before 1.0 read the commits marked `Breaking:`
+before an update.

@@ -1,0 +1,288 @@
+# Data and backups
+
+Where a program keeps data, what survives a failure, how to make copies and how
+to get the data back.
+
+## Choosing a place
+
+| | `/data` | `/files` | `/db` | `/tmp` |
+| --- | --- | --- | --- | --- |
+| For | Small databases, settings, sessions | Uploads, media, reports | Databases and other changing files larger than memory | Temporary files |
+| Where it lives | In memory, written to the data volume | On its own disk | On its own disk | In memory |
+| Size | Up to a quarter of the machine's memory, together with `/tmp` | The disk | The disk, 128 MiB to 4 TiB | See `/data` |
+| Writing | Anything | A whole file from beginning to end, then read-only | Anything except shared `mmap` | Anything |
+| Turned on by | `volume = true` | `files = true` | `db = true` | always there |
+| Snapshots | Yes | No | No | No |
+| Copies | `wsos backup` | `ssh HOST files export` | `ssh HOST db export` | none |
+
+Every program has its own `/data`, `/files` and `/db`; the others do not see
+them. `data = "app"` shares them on purpose.
+
+## Disks
+
+Attach **empty** disks to the machine and reboot. The kernel takes them in this
+order: `/data`, `/files`, `/db`, and one more for
+[releases](INSTALL.md#disks). It formats a disk only if its beginning is zeros: a
+disk with partitions or a file system is never touched. `/files` and `/db` do
+not use NVMe disks, so on AWS Nitro only `/data` and an external store are left;
+virtio, SATA and the SCSI disks of clouds suit all three.
+
+If `volume = true` and there is no disk, programs do not start: the machine is in
+recovery mode, because everything written would be lost.
+`ssh HOST boot clear --no-volume` starts them anyway.
+
+After you enlarge a disk at the provider, `ssh HOST volume grow`,
+`ssh HOST files grow` or `ssh HOST db grow` takes the new space without a reboot.
+Disks cannot shrink.
+
+## What survives a failure
+
+- **`fsync` keeps its promise.** When it returns, the data is on the disk. This
+  was tested by switching servers off in the middle of writes.
+- Without `fsync` changes are written every 5 seconds: a power cut may lose the
+  last ones, but never leaves half of a change.
+- `/tmp` is empty after every start of the program.
+- Blocks have checksums. A damaged file gives a read error instead of wrong data,
+  and `status` names the problem.
+
+SQLite is safe with `synchronous = FULL`, its default. Some frameworks set
+`NORMAL`, which may lose the last transactions, not the database.
+
+## SQLite
+
+```toml
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+file_locks = true
+data_mib = 512
+```
+
+Open `/data/app.db` in WAL mode. For a database larger than a quarter of memory set
+`db = true` and use `/db/app.db`; leave `PRAGMA mmap_size` at 0.
+
+Look into it without copying: `wsos data HOST app /data/app.db --table users`, or
+run a query: `wsos sql HOST app --db /data/app.db "SELECT count(*) FROM users"`.
+
+## MariaDB
+
+`wsos init --database mariadb` adds the server, the first start and the users. On
+a server set its secrets right after the first deployment; `init` prints the
+commands. For large databases put `--datadir` on `/db`.
+
+Queries from your computer go through a job of the manifest with
+`sql = "read"`; see [Operations](technical/OPERATIONS.md#query-the-database).
+
+An external database is in [Network](NETWORK.md#an-external-database).
+
+## Files for uploads
+
+```toml
+[program.app]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+files = true
+files_mib = 20480
+files_count = 100000
+```
+
+- Write the file from beginning to end. It appears when it is closed, whole. To
+  replace it write a new one, or use `rename`. Appending and changing in the
+  middle are refused.
+- To tell a visitor that the upload is safe, call `fsync` before the answer. In
+  Bun and Node.js:
+
+  ```js
+  await Bun.write(path, file);
+  const f = await fs.promises.open(path);
+  await f.sync();
+  await f.close();
+  ```
+
+- To send a file, check the rights and answer with `X-Accel-Redirect`:
+
+  ```js
+  return new Response(null, {
+    headers: {
+      "X-Accel-Redirect": `/files/${encodeURIComponent(name)}`,
+      "Content-Type": "application/pdf",
+    },
+  });
+  ```
+
+  The gateway sends it from the disk, with ranges and `ETag`; the program is free
+  at once.
+- The gateway accepts bodies up to 64 MiB; raise `client_max_body_size` for larger
+  uploads.
+- A page with dozens of pictures can exceed 20 requests per second from one
+  visitor: raise `gateway_rate_per_ip` and set `Cache-Control`.
+
+Files that are edited in place and are large belong to `/db`. Up to 65,536 names
+fit there, and 90 % of the disk can be used.
+
+## Snapshots
+
+A snapshot keeps the state of `/data` on the same disk. It takes no time and no
+space until files change. Up to 16 are kept.
+
+| What | Command |
+| --- | --- |
+| Make one | `ssh HOST volume snapshot before-fix` |
+| List with sizes | `ssh HOST volume snapshots` |
+| Files in it | `ssh HOST volume ls .apps/app before-fix` |
+| Return everything to it | `ssh HOST volume restore before-fix` |
+| Return one program | `ssh HOST volume restore before-fix --area app` |
+| Remove | `ssh HOST volume drop before-fix` |
+
+Returning reboots the machine; the replaced files stay in a snapshot `before-…`.
+Before every migration the system makes a snapshot itself, see
+[Deploying](DEPLOY.md#migrations). Snapshots do not cover `/files` and `/db`, and do
+not help when the disk is lost.
+
+## Backups
+
+### One copy
+
+```bash
+wsos backup HOST data.tar --data-only
+```
+
+It is taken from a snapshot, so a database that is being written is consistent.
+Without `--data-only` the archive also has secrets, login keys and certificates:
+store it like a key.
+
+### Copies with history
+
+A captured program can spoil data little by little, and the damage gets into
+every new copy. Keep the history on another machine that the server knows nothing
+about.
+
+1. On that machine, Linux with Python, create a key and give it to the server.
+   The key can only take copies:
+
+   ```bash
+   ssh-keygen -t ed25519 -N '' -f ~/.ssh/wsos-backup
+   ```
+
+   ```bash
+   ssh HOST "key add role=backup expires=never $(cat ~/.ssh/wsos-backup.pub)"
+   ```
+
+2. Run daily from cron:
+
+   ```bash
+   WSOS_SSH_KEY=~/.ssh/wsos-backup wsos backups pull HOST /srv/copies
+   ```
+
+   Every copy is read completely and its SQLite databases are checked. Kept are the
+   last 7, then one for each of 14 days, 8 weeks and 12 months.
+
+3. Check separately that copies are fresh, and connect the exit code to an alert:
+
+   ```bash
+   wsos backups check /srv/copies --max-age-hours 26
+   ```
+
+For `/db` use another directory and `--store db`. For `/files`:
+
+```bash
+python3 -I tools/files-backup.py pull HOST /srv/files --key ~/.ssh/wsos-backup --known-hosts ~/.ssh/known_hosts
+```
+
+It takes only new files. If a database refers to files, copy the database first.
+A database on another server needs its own backups.
+
+### Rehearse
+
+A copy that was never restored is a hope:
+
+```bash
+wsos drill /srv/copies --manifest wsos.toml --app . --check /orders
+```
+
+starts a new machine in QEMU with the newest copy and checks that the page
+answers. Your server is not contacted, and the application cannot reach your
+customers. See [Operations](technical/OPERATIONS.md#data).
+
+## Recovery
+
+### Before anything happens
+
+1. Copies on another machine, as above.
+2. The directory `~/.config/wsos` in two places: host key, login keys, secrets,
+   release key. Without it a new server cannot take your releases.
+3. The spare release key and, with a TPM, the [spare vault key](SECRETS.md#tpm)
+   offline.
+4. An address that outlives the server, so DNS need not change.
+
+### The data of one program is spoiled
+
+1. Stop it: `ssh HOST quarantine app`.
+2. Find the last good copy:
+
+   ```bash
+   wsos backups list /srv/copies --area app
+   ```
+
+   ```bash
+   wsos backups diff /srv/copies 20261201T030000Z 20261202T030000Z --area app
+   ```
+
+3. Return only this program. The machine reboots:
+
+   ```bash
+   wsos restore HOST /srv/copies/20261201T030000Z.tar --replace --area app
+   ```
+
+4. Let it run: `ssh HOST quarantine lift app`. If it was captured, deploy a fixed
+   release first: see [Security](SECURITY.md#when-a-program-is-captured).
+
+### The server is lost, the disk is alive
+
+Create a new server, attach the data disk and
+[install](INSTALL.md) the same image. The volume mounts by itself. On a machine
+with a TPM run `ssh HOST vault recover < spare.txt`.
+
+### Everything is lost
+
+1. Create a server with empty disks and install the image with the same keys and
+   secrets.
+2. Load the archive:
+
+   ```bash
+   wsos restore HOST data.tar --system
+   ```
+
+   `--system` also returns login keys, secrets and rules from a full archive; leave
+   it out for an archive made with `--data-only`.
+3. Load `/files` and `/db` if you use them:
+
+   ```bash
+   ssh HOST files import < files.tar
+   ```
+
+   ```bash
+   ssh HOST db import < db.tar
+   ```
+
+4. Deploy the application and check it.
+
+In tests on a small cloud server the first two cases took about two to three
+minutes, plus the time to upload the data.
+
+### SSH access is lost
+
+Put a new public key into `~/.config/wsos/ssh/authorized_keys`, build the image and
+write it to the boot disk again. Do not touch the data disk: data, releases and
+console settings stay.
+
+### Snapshots of the provider
+
+A snapshot of the disk is like a power cut at that moment: safe. A machine
+returned from a snapshot **with memory** notices it where the hypervisor tells it
+(VMGENID), changes its random numbers and reboots. Never run two clones with one
+address and one disk.

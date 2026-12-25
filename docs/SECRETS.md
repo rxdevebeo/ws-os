@@ -1,0 +1,165 @@
+# Settings and secrets
+
+| What | Where it is set | Changes |
+| --- | --- | --- |
+| Ordinary settings | `env` in the manifest | With a release, or `ssh HOST env set` |
+| Passwords and keys | `secrets` in the manifest, values from the console | `ssh HOST secret set` |
+| Config files of programs | `config` in the manifest | `wsos config edit` |
+| Keys of outside APIs | Program `wsos-out`, not the application | `ssh HOST secret set out …` |
+| Certificates | ACME or `ssh HOST tls set` | See [Web](WEB.md#https) |
+
+## Environment variables
+
+```toml
+[program.app]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+env = ["LOG_LEVEL=info", "PUBLIC_URL=https://example.com"]
+```
+
+```bash
+ssh HOST env set app LOG_LEVEL=debug
+```
+
+```bash
+ssh HOST restart app
+```
+
+`ssh HOST env` lists the variables of every program and where each comes from;
+`ssh HOST env del app LOG_LEVEL` returns the value of the manifest. A value set
+from the console survives reboots and releases.
+
+Variables through which code, settings of the runtime or a foreign proxy get into
+a program (`LD_*`, `NODE_OPTIONS`, `PHP*`, `RUBY*`, `HTTPS_PROXY` and similar) are
+refused in the console: only a signed release sets them.
+
+## Secrets
+
+The manifest has only names:
+
+```toml
+[program.app]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+secrets = ["db_password", "session_key"]
+secret_env = ["SESSION_KEY=session_key"]
+```
+
+```bash
+ssh HOST secret set app db_password < password.txt
+```
+
+- The program reads `/run/secrets/db_password`. The file changes at once. A
+  variable from `secret_env` changes after `ssh HOST restart app`.
+- Other programs get "no such file" and the attempt is recorded.
+- A program with `secret_env` waits until the values are there, so send them right
+  after the first deployment.
+- One line break at the end is cut off.
+- A secret of several programs is set for each of them.
+- `ssh HOST secrets` shows names, sources and lengths, never values. Nothing in
+  the console shows a value.
+- `ssh HOST secret del app db_password` returns the value of the image, if there
+  is one.
+
+On the volume secrets are encrypted. In development they are files:
+`.wsos/secrets/program/app/db_password`.
+
+Prefer files to variables: libraries like to print the environment in error
+reports.
+
+### Do not give the application a key at all
+
+Whatever a program can read, someone who captured it can read too. Keys of
+payment, mail and messenger services belong to the outbound gateway: the
+application sends plain HTTP to `127.0.0.1`, and the gateway adds the key and
+enforces the limits. See [External APIs](EXTERNAL-APIS.md) and
+[EGRESS.md](technical/EGRESS.md).
+
+## Config files
+
+A config file of the release can be opened for editing on the server:
+
+```toml
+[program.db]
+command = ["/bin/mariadbd", "--defaults-file=/app/my.cnf"]
+profile = "mariadb"
+listen = ["3306"]
+config = ["/app/my.cnf"]
+config_check = ["/bin/mariadbd", "--defaults-file=/app/my.cnf", "--verbose", "--help"]
+config_check_error = "[ERROR]"
+```
+
+```bash
+wsos config edit HOST db /app/my.cnf
+```
+
+The server checks the new text, restarts the program and returns the old file if
+it does not come up. Details:
+[Operations](technical/OPERATIONS.md#edit-a-config-file).
+
+## Moving settings between servers
+
+`ssh HOST state export > web.state` writes everything changed from the console:
+rules, thresholds, environment, and the names, not the values, of keys and secrets.
+`ssh HOST state diff < web.state` compares, `ssh HOST state apply < web.state` makes
+another server the same. For many servers use `wsos fleet`.
+
+## Secrets of the machine
+
+They come with the image, from `~/.config/wsos/secrets` on the computer that builds
+it:
+
+| File | What it is |
+| --- | --- |
+| `vault/key` | Encrypts secrets on the volume |
+| `audit/key` | First key of the [signed journal](MONITORING.md#the-signed-journal) |
+| `release/ed25519.pub` | Who may sign releases |
+| `release/spare.pub`, `release/code.pub` | [Spare and code-only keys](DEPLOY.md#keys-of-releases) |
+| `release/kernel` | `allow`: a release may bring a kernel |
+| `release/target` | [Names of this server](DEPLOY.md#a-release-for-named-servers-only) |
+| `program/PROGRAM/NAME` | First values of program secrets |
+| `tls/cert.pem`, `tls/key.pem` | The common certificate; `tls/SERVER/` for one server |
+| `net/ipv4` | A static address of this server |
+
+An image with these files is itself a secret: never publish or share it. How to
+create them: [Installing](INSTALL.md#keys-and-secrets).
+
+## TPM
+
+On a machine with TPM 2.0, UEFI and a volume, secrets need not be in the image.
+The machine creates its key, seals it to the boot loader and the kernel it
+started, and gets the secrets over SSH. A copied disk or a changed kernel does not
+open them.
+
+1. Put `volume = true` and `tpm = "required"` at the top of the manifest, and build
+   the image with `SEAL=1`.
+2. After the first boot read the fingerprint of the host key in the serial console
+   of the machine (`host key ed25519 SHA256:…`) and send the secrets:
+
+   ```bash
+   HOST_FINGERPRINT=SHA256:… tools/secrets-send.sh HOST
+   ```
+
+3. Take the spare key once and keep it away from the server:
+
+   ```bash
+   ssh HOST vault spare
+   ```
+
+The spare key is needed after a new image, a moved disk or a lost TPM. Releases,
+also with a new kernel, do not need it. The commands are in
+[Operations](technical/OPERATIONS.md#the-vault-key-in-the-tpm).
+
+This has been tested with a virtual TPM in Google Cloud and in QEMU. Hetzner Cloud
+has no TPM: there the secrets are in the image.
+
+## Rotating a secret
+
+1. Create the new value at the service, keep the old one working.
+2. `ssh HOST secret set app NAME < new.txt`, then `ssh HOST restart app`.
+3. Check the application, then revoke the old value.
+
+If a program was captured, count as known everything it could read: its secrets,
+sessions and the data of users.

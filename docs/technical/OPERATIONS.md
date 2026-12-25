@@ -23,7 +23,7 @@ file: a command that does not exist cannot get in here.
 | Single slow requests by phase | `ssh HOST trace slow 20` |
 | Counters | `ssh HOST metrics` |
 | Why the machine rebooted | `ssh HOST boot` |
-| Who changed what | `ssh HOST journal` |
+| Who changed what (needs `audit = true`) | `ssh HOST log --since 7d --grep ssh-command` |
 | Known vulnerabilities in what runs | `tools/wsos audit HOST` |
 
 **Charts and alerts in Prometheus and Grafana.** Counters are never served to
