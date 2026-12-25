@@ -39,6 +39,9 @@ Disks cannot shrink.
 
 - **`fsync` keeps its promise.** When it returns, the data is on the disk. This
   was tested by switching servers off in the middle of writes.
+- An error from `fsync` or `close` does not mean that nothing was saved: the disk
+  may have failed right after the write. Read the state before you repeat an
+  operation that must not run twice.
 - Without `fsync` changes are written every 5 seconds: a power cut may lose the
   last ones, but never leaves half of a change.
 - `/tmp` is empty after every start of the program.
@@ -196,6 +199,14 @@ python3 -I tools/files-backup.py pull HOST /srv/files --key ~/.ssh/wsos-backup -
 
 It takes only new files. If a database refers to files, copy the database first.
 A database on another server needs its own backups.
+
+A file with damaged blocks does not stop a copy of `/files` or `/db`. The export goes
+on to the end, puts zeros in place of the lost data, and then fails with the names of
+the damaged files. `files-backup.py` leaves these files out of the new copy, lists them
+and exits with an error; the earlier copies still hold them. `wsos backups pull --store db`
+does not keep such an archive. To save what can still be read, run
+`ssh HOST db export > db.tar`.
+
 
 ### Rehearse
 

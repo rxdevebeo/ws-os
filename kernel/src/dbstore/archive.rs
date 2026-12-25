@@ -12,6 +12,7 @@ use super::{
     mounted, on_store, open, pages, unseal, walk, with,
 };
 use crate::blk::{Frame, Op};
+use crate::filestore::archive::Damaged;
 use crate::sync::IrqMutex;
 use crate::volume::archive::Sink;
 use alloc::collections::BTreeSet;
@@ -227,6 +228,7 @@ pub async fn export(area: Option<&str>, out: &mut impl Sink) -> Result<(), Failu
     let mtime = crate::fs::now_ns().div_euclid(1_000_000_000).max(0) as u64;
     let zero = crate::storage::empty_block();
     let (mut files, mut bytes, mut head) = (0u64, 0u64, Vec::new());
+    let mut damaged = Damaged::default();
     for n in names {
         let (mode, kind) = match &n.file {
             Some(f) => (0o644, tar::Kind::File(f.row.len)),
@@ -245,37 +247,55 @@ pub async fn export(area: Option<&str>, out: &mut impl Sink) -> Result<(), Failu
             continue;
         };
         let total = pages(f.row.len);
-        for first in (0..total).step_by(READ as usize) {
-            let got = read(&f, first, (first + READ).min(total)).await;
-            let got = got.map_err(|e| {
-                let why = if matches!(*PIN.lock(), Pin::Lost) {
-                    String::from("programs needed the space of the snapshot")
-                } else {
-                    format!("{}: {e:?}", entry.path)
-                };
-                (true, why)
-            })?;
+        let (mut first, mut careful, mut lost) = (0, false, 0u64);
+        while first < total {
+            let step = if careful { 1 } else { READ };
+            let got = match read(&f, first, (first + step).min(total)).await {
+                Ok(got) => got,
+                Err(_) if matches!(*PIN.lock(), Pin::Lost) => {
+                    return Err((true, String::from("programs needed the space of the snapshot")));
+                }
+                // По одной странице: пропадает только нечитаемая.
+                Err(Error::Io | Error::Corrupt(_)) if !careful => {
+                    careful = true;
+                    continue;
+                }
+                Err(Error::Io | Error::Corrupt(_)) => {
+                    lost += 1;
+                    alloc::vec![None]
+                }
+                Err(e) => return Err((true, format!("{}: {e:?}", entry.path))),
+            };
             for (k, page) in got.iter().enumerate() {
                 let left = f.row.len - (first + k as u64) * PAGE;
                 let data = page.as_ref().map_or(&*zero, |p| p.data());
                 let part = &data[..left.min(PAGE) as usize];
                 out.send(part).await.map_err(gone)?;
             }
+            first += got.len() as u64;
         }
         out.send(&tar::END[..tar::padding(f.row.len)])
             .await
             .map_err(gone)?;
+        if lost > 0 {
+            log!(
+                "db",
+                "ERROR: export: {}: {lost} pages cannot be read, zeros in their place",
+                entry.path.escape_debug()
+            );
+            damaged.add(&entry.path);
+        }
         files += 1;
         bytes += f.row.len;
     }
     out.send(&tar::END).await.map_err(gone)?;
-    if area.is_none() {
+    if area.is_none() && damaged.is_empty() {
         crate::metrics::DB_EXPORT_TIME.set(mtime);
     }
     let what = format!("export: {files} files, {} KiB", bytes / 1024);
     log!("db", "{what}");
     crate::audit::record("db", &what);
-    Ok(())
+    damaged.finish()
 }
 
 // --- Загрузка -------------------------------------------------------------------
@@ -488,7 +508,13 @@ async fn swap(areas: BTreeSet<String>, what: String, turn: Turn) -> Result<Strin
             with(|s| areas.iter().try_for_each(|a| s.adopt(a)))??;
             commit(Scope::All).await
         };
-        let done = match done.await {
+        let done = done.await;
+        if done.is_err() {
+            // Часть областей уже подменена в памяти: перезагрузка записала бы
+            // эту половину. На диске остаётся прежнее.
+            super::ABANDONED.store(true, Ordering::Release);
+        }
+        let done = match done {
             Ok(()) => Ok(format!("{what}\nrebooting\n")),
             Err(e) => Err(format!(
                 "{what}, but they cannot be put in place (error {e}); rebooting"

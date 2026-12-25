@@ -5,7 +5,7 @@
 //! Каталог читается порциями: каждый файл в выгрузке целый (место занято, пока
 //! его читают), но весь список — не один момент времени.
 
-use super::{Reader, Writer, chunks_per_read, commit, mkdir, mounted, with};
+use super::{CHUNK, EIO, Reader, Writer, chunks_per_read, commit, mkdir, mounted, with};
 use crate::volume::archive::Sink;
 use alloc::format;
 use alloc::string::String;
@@ -96,12 +96,69 @@ pub async fn list(out: &mut impl Sink) -> Result<(), Failure> {
     out.send(end.as_bytes()).await.map_err(gone)
 }
 
+/// Файлы выгрузки, которые прочлись не целиком: на месте нечитаемого в архиве
+/// нули. Один такой файл не лишает копии всех остальных, но выгрузка
+/// кончается ошибкой с их именами.
+#[derive(Default)]
+pub struct Damaged {
+    names: Vec<String>,
+    count: u64,
+}
+
+impl Damaged {
+    /// Имён в сообщении.
+    const SHOWN: usize = 20;
+
+    pub fn add(&mut self, path: &str) {
+        self.count += 1;
+        if self.names.len() < Self::SHOWN {
+            self.names.push(path.escape_debug().collect());
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Чем кончается выгрузка, архив которой уже отдан.
+    pub fn finish(self) -> Result<(), Failure> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let more = match self.count - self.names.len() as u64 {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        Err((
+            true,
+            format!(
+                "the archive is complete, but {} files are damaged on the disk and have zeros in place of the lost data: {}{more}",
+                self.count,
+                self.names.join(", ")
+            ),
+        ))
+    }
+}
+
+/// `n` нулевых байт в архив.
+pub async fn zeros(out: &mut impl Sink, mut n: u64) -> Result<(), Failure> {
+    let block = crate::storage::empty_block();
+    while n > 0 {
+        let part = &block[..n.min(block.len() as u64) as usize];
+        out.send(part).await.map_err(gone)?;
+        n -= part.len() as u64;
+    }
+    Ok(())
+}
+
 /// Архив tar файлов с номером больше `since`. `by_key` — вместо путей имена
-/// содержимого ([`key`]), без каталогов: так их хранит приёмник копий.
+/// содержимого ([`key`]), без каталогов: так их хранит приёмник копий. За
+/// файлом, который прочёлся не целиком, идёт пустой `КЛЮЧ.damaged`.
 pub async fn export(since: u64, by_key: bool, out: &mut impl Sink) -> Result<(), Failure> {
     ready()?;
     let (mut after, mut head) = (String::new(), Vec::new());
     let (mut files, mut bytes) = (0u64, 0u64);
+    let mut damaged = Damaged::default();
     loop {
         let batch = names(&after);
         let Some((last, _)) = batch.last() else {
@@ -133,20 +190,49 @@ pub async fn export(since: u64, by_key: bool, out: &mut impl Sink) -> Result<(),
             };
             let size = file.size;
             let reader = Reader::new(file);
-            let mut at = 0;
+            let (mut at, mut careful, mut lost) = (0, false, 0);
             while at < size {
-                let held = reader
-                    .hold(at, chunks_per_read())
-                    .await
-                    .map_err(|e| (true, format!("{}: error {e}", entry.path)))?;
-                for part in held.parts(at) {
-                    out.send(part).await.map_err(gone)?;
-                    at += part.len() as u64;
+                let one = CHUNK as u64 - at % CHUNK as u64;
+                let step = if careful { one } else { chunks_per_read() };
+                match reader.hold(at, step).await {
+                    Ok(held) => {
+                        for part in held.parts(at) {
+                            out.send(part).await.map_err(gone)?;
+                            at += part.len() as u64;
+                        }
+                    }
+                    // По одной порции: пропадает только нечитаемая.
+                    Err(e) if e == -EIO && !careful => careful = true,
+                    Err(e) if e == -EIO => {
+                        let n = one.min(size - at);
+                        zeros(out, n).await?;
+                        at += n;
+                        lost += n;
+                    }
+                    Err(e) => return Err((true, format!("{}: error {e}", entry.path))),
                 }
             }
             out.send(&tar::END[..tar::padding(size)])
                 .await
                 .map_err(gone)?;
+            if lost > 0 {
+                log!(
+                    "files",
+                    "ERROR: export: {}: {lost} bytes cannot be read, zeros in their place",
+                    entry.path.escape_debug()
+                );
+                damaged.add(&entry.path);
+                if by_key {
+                    head.clear();
+                    let mark = tar::Entry {
+                        path: format!("{}.damaged", entry.path),
+                        kind: tar::Kind::File(0),
+                        ..entry
+                    };
+                    tar::header(&mut head, &mark);
+                    out.send(&head).await.map_err(gone)?;
+                }
+            }
             files += 1;
             bytes += size;
         }
@@ -155,7 +241,7 @@ pub async fn export(since: u64, by_key: bool, out: &mut impl Sink) -> Result<(),
     let what = format!("export after {since}: {files} files, {} KiB", bytes / 1024);
     log!("files", "{what}");
     crate::audit::record("files", &what);
-    Ok(())
+    damaged.finish()
 }
 
 /// Загружает архив [`export`] (с путями): файлы добавляются и заменяют

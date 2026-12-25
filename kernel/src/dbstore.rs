@@ -95,6 +95,9 @@ struct Inode {
     /// Изменённые страницы и те из них, что ждут начатой фиксации.
     dirty: BTreeSet<u32>,
     queue: BTreeSet<u32>,
+    /// Их пишет идущая фиксация. Из кэша такую страницу не вытесняют, даже
+    /// если её кадр уже другой: сорвётся фиксация — писать снова её.
+    flight: BTreeSet<u32>,
     /// Длина или время изменены после снимка.
     resized: bool,
     opens: u32,
@@ -119,6 +122,7 @@ impl Inode {
             cutting: None,
             dirty: BTreeSet::new(),
             queue: BTreeSet::new(),
+            flight: BTreeSet::new(),
             resized: false,
             opens: 0,
             tail: Arc::new(AsyncLock::new("db append")),
@@ -1487,10 +1491,11 @@ impl State {
         if len < old && tail != 0 {
             // Хвост последней страницы — нули: иначе он снова виден при росте.
             // На диске его обнулит фиксация, а страницу с диска — чтение.
+            let flying = self.inode(ino)?.flight.contains(&last.1);
             match self.map.get_mut(&last) {
                 // Страницу держит фиксация, и на диске ещё прежнее — или
                 // читатель.
-                Some(Slot::Ready(p)) if p.dirty || Arc::strong_count(&p.frame) > 1 => {
+                Some(Slot::Ready(p)) if p.dirty || flying || Arc::strong_count(&p.frame) > 1 => {
                     writable(p)?.bytes()[tail..].fill(0);
                 }
                 // Читатели спросят снова.
@@ -1520,8 +1525,9 @@ impl State {
             let Some(key) = self.ring.pop_front() else {
                 return;
             };
+            let flying = self.inodes.get(&key.0).is_some_and(|i| i.flight.contains(&key.1));
             match self.map.get_mut(&key) {
-                Some(Slot::Ready(p)) if p.busy(&self.zero) => {
+                Some(Slot::Ready(p)) if flying || p.busy(&self.zero) => {
                     p.used = false;
                     self.ring.push_back(key);
                 }
@@ -2202,6 +2208,7 @@ impl State {
                 match self.map.get_mut(&(ino, p)) {
                     Some(Slot::Ready(page)) => {
                         page.dirty = false;
+                        i.flight.insert(p);
                         taken.push((p, page.frame.clone()));
                     }
                     _ => self.dirty = self.dirty.saturating_sub(1),
@@ -2236,6 +2243,7 @@ impl State {
     fn requeue(&mut self, parts: Vec<Part>) {
         for part in parts {
             let Some(i) = self.inodes.get_mut(&part.ino) else {
+                self.dirty = self.dirty.saturating_sub(part.pages.len() as u64);
                 continue;
             };
             i.resized = true;
@@ -2243,9 +2251,14 @@ impl State {
                 i.cut = Some(i.cut.map_or(c, |x| x.min(c)));
                 i.cutting = None;
             }
-            for (p, frame) in part.pages {
+            for (p, _) in part.pages {
+                i.flight.remove(&p);
+                // Судить по кадру нельзя: усечение и запись, которой не
+                // хватило памяти, меняют его и у страницы, которую никто не
+                // отметил изменённой, — и она терялась.
+                let again = i.dirty.contains(&p) || i.queue.contains(&p);
                 match self.map.get_mut(&(part.ino, p)) {
-                    Some(Slot::Ready(page)) if Arc::ptr_eq(&page.frame, &frame) => {
+                    Some(Slot::Ready(page)) if !again => {
                         page.dirty = true;
                         i.queue.insert(p);
                     }
@@ -2264,8 +2277,15 @@ enum Done {
     Reaping,
 }
 
+/// Подмена областей сорвалась на середине (`archive`): состояние в памяти
+/// больше не фиксируется, машина перезагружается с тем, что на диске.
+static ABANDONED: AtomicBool = AtomicBool::new(false);
+
 /// Одна фиксация того, что просили (по частям, если изменений много).
 async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Result<Done, Error> {
+    if ABANDONED.load(Ordering::Acquire) {
+        return Err(Error::Invalid("the import was not completed"));
+    }
     let any = state(|s| s.enqueue(all, files))?;
     let pin = all && archive::wanted();
     if !any && !pin && owed.is_empty() && !on_store(|s| s.dirty()).await? {
@@ -2437,8 +2457,11 @@ async fn apply(
             let end = (u64::from(part.pages[n - 1].0) + 1) * PAGE;
             extend(id, end.min(part.len)).await?;
             stage(id, &part.pages[..n], owed).await?;
-            part.pages.drain(..n);
+            let staged: Vec<u32> = part.pages.drain(..n).map(|(p, _)| p).collect();
             state(|s| {
+                if let Some(i) = s.inodes.get_mut(&ino) {
+                    staged.iter().for_each(|p| _ = i.flight.remove(p));
+                }
                 s.dirty = s.dirty.saturating_sub(n as u64);
                 s.free = s.free.saturating_sub(n as u64);
             })?;

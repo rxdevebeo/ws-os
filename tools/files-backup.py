@@ -89,8 +89,20 @@ def missing(entries, objects):
     return {k: n for k, n, _, _ in entries if k != "dir" and not (objects / k).is_file()}
 
 
+def lost(root):
+    """Ключи файлов, повреждённых на диске сервера: их содержимого в копии нет.
+
+    Убрать файл `damaged` — попробовать забрать их снова."""
+    path = root / "damaged"
+    return set(path.read_text(encoding="utf-8").split()) if path.is_file() else set()
+
+
 def fetch(args, objects, wanted):
-    """Забирает файлы с номерами от наименьшего недостающего."""
+    """Забирает файлы с номерами от наименьшего недостающего.
+
+    Возвращает ключи тех, что сервер прочёл не целиком (за ними в архиве идёт
+    пустой `КЛЮЧ.damaged`): их содержимое не сохраняется."""
+    damaged, saved = set(), set()
     since = min(int(k.split("-")[0], 16) for k in wanted) - 1
     proc = subprocess.Popen(
         command(args, f"files export --by-key --since {since}"),
@@ -99,6 +111,13 @@ def fetch(args, objects, wanted):
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|", bufsize=CHUNK) as tar:
             for entry in tar:
+                key, _, mark = entry.name.partition(".")
+                if entry.isreg() and mark == "damaged" and KEY.fullmatch(key):
+                    damaged.add(key)
+                    # Забранное целым в прошлый раз остаётся.
+                    if key in saved:
+                        (objects / key).unlink()
+                    continue
                 found = KEY.fullmatch(entry.name)
                 if not entry.isreg() or not found or int(found[2], 16) != entry.size:
                     raise Failure(f"неожиданная запись архива: {clean(entry.name)}")
@@ -120,10 +139,11 @@ def fetch(args, objects, wanted):
                         part.flush()
                         os.fsync(part.fileno())
                         os.replace(part.name, objects / entry.name)
+                        saved.add(entry.name)
                     except BaseException:
                         os.unlink(part.name)
                         raise
-        if proc.wait(timeout=60):
+        if proc.wait(timeout=60) and not damaged:
             raise Failure("files export не завершилась")
     except (tarfile.TarError, EOFError) as e:
         raise Failure(f"архив: {clean(e)}") from e
@@ -132,6 +152,7 @@ def fetch(args, objects, wanted):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+    return damaged
 
 
 def copies(root):
@@ -165,16 +186,27 @@ def pull(args):
     objects.mkdir(parents=True, exist_ok=True)
     with open(args.dir / ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fetched = 0
+        fetched, damaged = 0, lost(args.dir)
         for _ in range(ROUNDS):
             text, entries = listing(args)
-            wanted = missing(entries, objects)
+            wanted = {k: n for k, n in missing(entries, objects).items() if k not in damaged}
             if not wanted:
                 break
-            fetch(args, objects, wanted)
+            damaged |= fetch(args, objects, wanted)
             fetched += sum(1 for k in wanted if (objects / k).is_file())
         else:
             raise Failure("файлы меняются быстрее, чем копируются")
+        # Без содержимого список не восстановить: таких файлов в нём нет, их
+        # имена — на экране.
+        absent = {k for k in damaged & {e[0] for e in entries} if not (objects / k).is_file()}
+        names = [clean(urllib.parse.unquote(e[3]), 4096) for e in entries if e[0] in absent]
+        if absent:
+            lines = [line for line in text.splitlines()[:-1] if line.split(" ")[0] not in absent]
+            text = "\n".join([*lines, f"end {len(lines)}"]) + "\n"
+            entries = parse(text)
+            (args.dir / "damaged").write_text("\n".join(sorted(absent)) + "\n", encoding="utf-8")
+        else:
+            (args.dir / "damaged").unlink(missing_ok=True)
         while True:
             name = time.strftime(STAMP, time.gmtime())
             path = args.dir / f"{name}.list"
@@ -194,6 +226,8 @@ def pull(args):
     files = [e for e in entries if e[0] != "dir"]
     size = sum(e[1] for e in files)
     print(f"{name}: {len(files)} файлов, {size >> 20} МиБ; новых {fetched}, убрано {removed}")
+    if names:
+        raise Failure(f"повреждены на диске сервера, в копию не вошли ({len(names)}): " + ", ".join(names[:20]))
 
 
 def chosen(args):
