@@ -774,8 +774,10 @@ refused codes in a minute the channel answers 429 until the minute ends.
 
 The refresh token is kept on the volume, the access token only in memory, and
 the gateway renews it on a request. When the provider no longer accepts the
-refresh token, the request gets 401, the entry is removed, and the customer has
-to sign in again. If the provider gives no refresh token, the access token is
+refresh token (`invalid_grant` or its equivalent), the request gets 401, the
+entry is removed, and the customer has to sign in again. After any other refusal,
+such as `invalid_client` for a wrong secret of the application, the request gets
+502, the key stays, and the log names the reason. If the provider gives no refresh token, the access token is
 kept instead. Google gives one only with `access_type=offline` in the address of
 its page.
 

@@ -565,10 +565,25 @@ pub struct Issued {
 }
 
 pub enum Refusal {
-    /// Сервер отказал: код или refresh token не годится.
+    /// Код или refresh token не годится: [`GRANT_IS_BAD`].
     Refused(String),
+    /// Отказ по другой причине: неверный секрет приложения, запрос, ответ без
+    /// объяснения. О самом ключе клиента он ничего не говорит.
+    Rejected(String),
     Failed(String),
 }
+
+/// Ошибки, которые значат, что не годится сам код или refresh token:
+/// RFC 6749, 5.2; остальные — GitHub и Slack.
+const GRANT_IS_BAD: [&str; 7] = [
+    "invalid_grant",
+    "bad_refresh_token",
+    "bad_verification_code",
+    "invalid_code",
+    "invalid_refresh_token",
+    "token_expired",
+    "token_revoked",
+];
 
 impl Core {
     /// Запрос токена для клиента приложения (`authorization_code`,
@@ -609,7 +624,10 @@ impl Core {
         if (400..500).contains(&r.status) && r.status != 408 && r.status != 429
             || r.status == 200 && error.is_some()
         {
-            return Err(Refusal::Refused(error.unwrap_or(format!("HTTP {}", r.status))));
+            return Err(match error {
+                Some(e) if GRANT_IS_BAD.contains(&e.as_str()) => Refusal::Refused(e),
+                e => Refusal::Rejected(e.unwrap_or(format!("HTTP {}", r.status))),
+            });
         }
         if r.status != 200 {
             return Err(Refusal::Failed(format!("HTTP {}", r.status)));

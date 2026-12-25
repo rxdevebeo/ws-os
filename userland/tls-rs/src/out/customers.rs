@@ -278,6 +278,17 @@ impl Core {
                 lock(&self.customers.access).remove(&name);
                 Err(Denied::new(401, "the customer must sign in again"))
             }
+            // Ключ остаётся: после ошибки в секрете приложения иначе пропали
+            // бы ключи всех клиентов, по одному на запрос.
+            Err(Refusal::Rejected(e)) => {
+                self.warn_hourly(&format!("{}/rejected", c.name), || {
+                    format!(
+                        "{}: the provider refuses to renew tokens: {e}. Check client_id and the secret of the token; the keys of customers are kept",
+                        c.name
+                    )
+                });
+                Err(Denied::new(502, "no token from the provider").retry(60))
+            }
             Err(Refusal::Failed(e)) => {
                 say!("{}: customer {id}: {e}", c.name);
                 Err(Denied::new(502, "no token from the provider").retry(5))
@@ -382,6 +393,15 @@ impl Core {
                 Refusal::Refused(e) => {
                     self.customers.guessing(&c.name, true);
                     Denied::new(400, format!("the provider refused the code: {e}"))
+                }
+                // Программа могла прислать и негодный запрос: он в счёт, а
+                // ошибка в секрете приложения — не подбор кода.
+                Refusal::Rejected(e) => {
+                    if !matches!(e.as_str(), "invalid_client" | "unauthorized_client" | "incorrect_client_credentials") {
+                        self.customers.guessing(&c.name, true);
+                    }
+                    say!("{}: sign-in: {e}", c.name);
+                    Denied::new(502, format!("the provider refused the request: {e}"))
                 }
                 Refusal::Failed(e) => {
                     say!("{}: sign-in: {e}", c.name);
@@ -620,6 +640,9 @@ mod tests {
             // После перезапуска: новый доступ и новый refresh token.
             json(200, "{\"access_token\":\"acc-2\",\"refresh_token\":\"ref-2\",\"expires_in\":3600}"),
             json(500, ""),
+            // Ошибка в секрете приложения: ключ клиента ни при чём.
+            json(401, "{\"error\":\"invalid_client\"}"),
+            json(403, "blocked"),
             json(400, "{\"error\":\"invalid_grant\"}"),
             // Без refresh token: доступ постоянный.
             json(200, "{\"access_token\":\"acc-3\"}"),
@@ -655,6 +678,10 @@ mod tests {
         let gate = open();
         let out = call(&gate, "GET /c/u1/x", "");
         assert!(out.starts_with("HTTP/1.1 502 "), "{out}");
+        for _ in 0..2 {
+            let out = call(&gate, "GET /c/u1/x", "");
+            assert!(out.starts_with("HTTP/1.1 502 ") && out.contains("Retry-After: 60"), "{out}");
+        }
         // Доступ отозван у поставщика.
         let out = call(&gate, "GET /c/u1/x", "");
         assert!(out.starts_with("HTTP/1.1 401 ") && out.contains("must sign in again"), "{out}");
@@ -669,7 +696,7 @@ mod tests {
         let refresh = |r: &str| format!("{app}grant_type=refresh_token&refresh_token={r}");
         assert_eq!(
             sent,
-            [code("bad"), code("code-1"), refresh("ref-1"), refresh("ref-2"), refresh("ref-2"), code("code-2")]
+            [code("bad"), code("code-1"), refresh("ref-1"), refresh("ref-2"), refresh("ref-2"), refresh("ref-2"), refresh("ref-2"), code("code-2")]
         );
         for (request, access) in api.requests().iter().zip(["acc-1", "acc-2", "acc-2", "acc-3"]) {
             assert!(request.contains(&format!("Authorization: Bearer {access}\r\n")), "{request}");

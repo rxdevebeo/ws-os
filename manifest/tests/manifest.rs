@@ -1524,6 +1524,10 @@ fn envset_console_values() {
         "MARIADB_PLUGIN_DIR",
         "PGSSLMODE",
         "AWS_CA_BUNDLE",
+        "AWS_CONFIG_FILE",
+        "ACME_CA_FILE",
+        "OUT_CA_FILE",
+        "OUT_SECRETS",
         "CLASSPATH",
     ] {
         assert!(

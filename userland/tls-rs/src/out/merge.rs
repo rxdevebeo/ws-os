@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 const GATHER: Duration = Duration::from_secs(5);
 /// Разных сообщений в таблице источника.
 const MAX_GROUPS: usize = 1000;
+/// Байт в таблице источника: [`MAX_GROUPS`] длинных записей с образцами заняли
+/// бы больше половины памяти шлюза.
+const MAX_BYTES: usize = 1 << 20;
 /// Одинаковых целиком, дальше — число.
 const SAMPLES: usize = 3;
 /// Разных сообщений в одном.
@@ -35,6 +38,12 @@ struct Sample {
     json: String,
 }
 
+impl Sample {
+    fn bytes(&self) -> usize {
+        self.text.len() + self.json.len()
+    }
+}
+
 /// Одинаковые сообщения.
 struct Group {
     samples: Vec<Sample>,
@@ -49,6 +58,10 @@ struct Group {
 }
 
 impl Group {
+    fn bytes(&self) -> usize {
+        self.samples.iter().map(Sample::bytes).sum()
+    }
+
     fn is_due(&self, now: Instant, repeat: Duration) -> bool {
         self.fresh > 0 && self.told.is_none_or(|t| now.duration_since(t) >= repeat)
     }
@@ -72,6 +85,8 @@ pub struct Feed {
     /// Программа; `None` — ядро.
     source: Option<String>,
     groups: HashMap<String, Group>,
+    /// Сумма [`Group::bytes`].
+    bytes: usize,
     /// Не поместилось в таблицу.
     skipped: u64,
     order: u64,
@@ -90,6 +105,7 @@ impl Feed {
         Feed {
             source,
             groups: HashMap::new(),
+            bytes: 0,
             skipped: 0,
             order: 0,
             gather_until: Instant::now(),
@@ -109,6 +125,13 @@ impl Feed {
                 return;
             }
         }
+        let sample = Sample { text, json };
+        let has_room = self.bytes + sample.bytes() <= MAX_BYTES;
+        // Без единого образца сообщать было бы нечего; без второго остаётся число.
+        if !has_room && self.groups.get(&key).is_none_or(|g| g.samples.is_empty()) {
+            self.skipped += 1;
+            return;
+        }
         self.order += 1;
         let order = self.order;
         let g = self.groups.entry(key).or_insert_with(|| Group {
@@ -119,8 +142,9 @@ impl Feed {
             from,
         });
         g.fresh += 1;
-        if g.samples.len() < SAMPLES {
-            g.samples.push(Sample { text, json });
+        if has_room && g.samples.len() < SAMPLES {
+            self.bytes += sample.bytes();
+            g.samples.push(sample);
         }
     }
 
@@ -224,7 +248,7 @@ impl Feed {
         for (key, count, samples) in &m.parts {
             if let Some(g) = self.groups.get_mut(key) {
                 g.fresh -= count;
-                g.samples.drain(..samples);
+                self.bytes -= g.samples.drain(..samples).map(|s| s.bytes()).sum::<usize>();
                 g.told = Some(now);
                 g.from = None;
             }
@@ -558,6 +582,20 @@ repeat = "10m"
         // Место освобождает то, о чём уже сообщили.
         f.push(now, None, "one more", "{}".into());
         assert_eq!((f.groups.len(), f.skipped), (MAX_GROUPS, 0));
+
+        // Длинные записи: предел — по байтам, а отправленное место возвращает.
+        let mut f = Feed::new(Some("shop".into()));
+        for i in 0..200 {
+            f.push(now, None, &name(i), "x".repeat(16 << 10));
+        }
+        assert!(f.bytes <= MAX_BYTES && f.groups.len() == 63 && f.skipped == 137);
+        f.push(now, None, &name(0), "x".repeat(16 << 10));
+        assert_eq!((f.groups[&name(0)].fresh, f.groups[&name(0)].samples.len()), (2, 1));
+        while f.groups.values().any(|g| g.fresh > 0) {
+            let m = f.compose(now, hour, "edge");
+            f.commit(&m, now, hour);
+        }
+        assert_eq!(f.bytes, 0);
 
         let mut f = Feed::new(None);
         for i in 0..10 {

@@ -299,18 +299,27 @@ impl Store {
 }
 
 /// Записывает файл так, что после сбоя питания он прежний или новый. Читает его
-/// только владелец: в нём бывают ключи и письма.
+/// только владелец: в нём бывают ключи и письма. После неудачи `.new` не
+/// остаётся: на полном томе он занимал бы место, которого и так нет.
 pub fn save(path: &str, data: &[u8]) -> std::io::Result<()> {
     let new = format!("{path}.new");
+    let done = replace(path, &new, data);
+    if done.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    done
+}
+
+fn replace(path: &str, new: &str, data: &[u8]) -> std::io::Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&new)?;
+        .open(new)?;
     f.write_all(data)?;
     f.sync_all()?;
-    std::fs::rename(&new, path)?;
+    std::fs::rename(new, path)?;
     match std::path::Path::new(path).parent() {
         Some(dir) if !dir.as_os_str().is_empty() => std::fs::File::open(dir)?.sync_all(),
         _ => Ok(()),
@@ -335,6 +344,17 @@ impl Quotas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_save_leaves_no_part() {
+        let dir = super::super::scratch("save");
+        let path = dir.join("busy");
+        // Каталог на месте файла: запись проходит, подмена — нет.
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        assert!(save(&path.display().to_string(), b"data").is_err());
+        assert!(!dir.join("busy.new").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn an_hour_slides_and_survives_restarts_and_the_clock() {

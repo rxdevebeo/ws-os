@@ -169,7 +169,7 @@ pub fn loads_code(name: &str) -> bool {
         "GIT_CONFIG",
         "GIT_SSH",
     ];
-    const NAMES: [&str; 64] = [
+    const NAMES: [&str; 68] = [
         "PATH",
         "GCONV_PATH",
         // Подгружаемая библиотека модулей на napi-rs.
@@ -242,6 +242,11 @@ pub fn loads_code(name: &str) -> bool {
         "MARIADB_TLS_DISABLE_PEER_VERIFICATION",
         // Корни доверия AWS SDK и gRPC.
         "AWS_CA_BUNDLE",
+        "AWS_CONFIG_FILE",
+        // Корни доверия и секреты помощников `wsos-acme` и `wsos-out`.
+        "ACME_CA_FILE",
+        "OUT_CA_FILE",
+        "OUT_SECRETS",
         "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
         // Код для JVM: пути классов и параметры, которые читают скрипты запуска.
         "CLASSPATH",
