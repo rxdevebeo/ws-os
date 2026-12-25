@@ -418,4 +418,27 @@ mod tests {
         fs::rename(d.join("tree"), d.join("moved")).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
+
+    /// Точка соединения (junction) — тоже ссылка: наружу обход по ней не идёт.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_a_link_and_not_a_directory() {
+        let d = scratch("junction");
+        for p in ["tree", "outside"] {
+            fs::create_dir_all(d.join(p)).unwrap();
+        }
+        fs::write(d.join("outside/secret"), "secret").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([d.join("tree").join("j"), d.join("outside")])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let tree = Dir::open(&d.join("tree")).unwrap();
+        assert!(matches!(tree.items().unwrap()[0].kind, Kind::Link));
+        assert!(tree.dir("j".as_ref()).is_err());
+        drop(tree);
+        fs::remove_dir(d.join("tree/j")).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
 }

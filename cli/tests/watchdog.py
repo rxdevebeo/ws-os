@@ -160,7 +160,7 @@ class Observer(unittest.TestCase):
         cert.write_text("not a certificate")
         self.observe("--recipient-cert", str(cert))
         self.assertTrue({"collector_failed", "archive_failed"} & {e["kind"] for e in self.events("alerts")})
-        self.assertEqual(list(self.archive.glob("segment-*")), [])
+        self.assertEqual(list(self.archive.iterdir()), [])
 
     def test_lines_the_guest_dropped_are_an_alert(self):
         self.input.write_bytes(row(0, "boot")[0] + b"[      12] log: dropped 17 lines (buffer full)\n")
@@ -191,8 +191,10 @@ class Observer(unittest.TestCase):
             result = pack(name, good, **options)
             self.assertEqual(result.returncode, 0, result.stderr)
         result = pack("changed.zip", good[:-1] + b"b", compression=zipfile.ZIP_DEFLATED)
+        self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"does not match", result.stderr)
         result = pack("bomb.zip", bytes(64 * 1024 * 1024), compression=zipfile.ZIP_DEFLATED)
+        self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"longer than", result.stderr)
         target = self.root / "tampered.zip"
         meta = {"schema": 1, "capture_id": "test",

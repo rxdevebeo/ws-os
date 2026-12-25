@@ -321,9 +321,13 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
     std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Разреженный файл диска `len` байт, если его нет.
+/// Разреженный файл диска `len` байт, если его нет. Ссылка из чужого проекта
+/// отдала бы машине на запись любой файл или диск этого компьютера.
 fn disk(path: &Path, len: u64, fresh: bool) -> Result<(), String> {
     let err = |e| format!("{}: {e}", path.display());
+    if !fresh && fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(format!("{}: expected a file, not a link or a directory", path.display()));
+    }
     if fresh {
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -1656,6 +1660,17 @@ root = \"/app/public\"
         let dir = s.0.join("dir");
         fs::create_dir(&dir).unwrap();
         assert!(disk(&dir, 16, true).is_err());
+        assert!(disk(&dir, 16, false).is_err());
+        // Ссылка на чужой файл: не диск; с `fresh` она удаляется, а файл цел.
+        #[cfg(unix)]
+        {
+            let link = s.0.join("link.img");
+            std::os::unix::fs::symlink(&p, &link).unwrap();
+            assert!(disk(&link, 16, false).unwrap_err().contains("not a link"));
+            disk(&link, 16, true).unwrap();
+            assert!(fs::symlink_metadata(&link).unwrap().is_file());
+            assert_eq!(fs::metadata(&p).unwrap().len(), 8192);
+        }
     }
 
     #[test]

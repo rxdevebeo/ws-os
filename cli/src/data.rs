@@ -82,7 +82,7 @@ fn find(console: &Console, program: &str, path: &str, given: Option<&str>) -> Re
         let _ = write!(full, "/{}", console_word("PATH", path)?);
     }
     let mut ls = vec!["volume", "ls", &full];
-    ls.extend(given);
+    ls.extend(given.map(|name| console_word("--snapshot", name)).transpose()?);
     let list = console.output(&ls)?;
     // У файла `volume ls` отвечает одной строкой с его именем.
     let name = path.rsplit('/').next().unwrap_or_default();

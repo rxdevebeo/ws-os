@@ -242,9 +242,9 @@ const FRAMEWORKS: &[Sample] = &[
             ("public/index.php", ""),
             ("composer.json", r#"{"require":{"symfony/framework-bundle":"8.1.*","doctrine/doctrine-bundle":"^3","doctrine/doctrine-migrations-bundle":"^4"}}"#),
             ("config/packages/messenger.yaml", "framework:\n  messenger:\n    transports:\n      async: '%env(X)%'\n"),
-            (".env", "# x\nAPP_ENV=dev\nAPP_SECRET=mine\nDATABASE_URL=\"sqlite:///x\"\nMAILER_DSN=null://null\nMAPS_API_KEY=k\nAMQP=amqp://u:p@h/x\nDEFAULT_URI=http://localhost\n"),
+            (".env", "# x\nAPP_ENV=dev\nAPP_SECRET=mine\nDATABASE_URL=\"sqlite:///x\"\nMAILER_DSN=null://null\nMAPS_API_KEY=k\nAMQP=amqp://u:p@h/x\nstripe_key=k\nDEFAULT_URI=http://localhost\n"),
         ],
-        &["doctrine:migrations:migrate", "messenger:consume", "MAILER_DSN=null://null", "# Not copied from .env, set them as secrets: MAPS_API_KEY, AMQP"],
+        &["doctrine:migrations:migrate", "messenger:consume", "MAILER_DSN=null://null", "# Not copied from .env, set them as secrets: MAPS_API_KEY, AMQP, stripe_key"],
     ),
     (
         "WordPress",
@@ -366,4 +366,21 @@ fn rails_uses_its_master_key() {
     }
     let text = s.read("wsos.toml");
     assert!(!text.contains("0123456789abcdef") && !text.contains("SECRET_KEY_BASE="), "{text}");
+}
+
+/// Чужой проект ссылкой не уносит в свои файлы содержимое файлов компьютера.
+#[test]
+fn a_link_out_of_the_project_is_not_read() {
+    let s = project(&[("in", "own")]);
+    let other = project(&[("private", "id_ed25519")]);
+    assert_eq!(super::own_text(&s.0, "in").unwrap(), "own");
+    assert!(super::own_text(&s.0, "absent").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(other.0.join("private"), s.0.join("out")).unwrap();
+        std::os::unix::fs::symlink("in", s.0.join("near")).unwrap();
+        assert!(super::own_text(&s.0, "out").unwrap_err().to_string().contains("out of the project"));
+        assert_eq!(super::own_text(&s.0, "near").unwrap(), "own");
+    }
+    let _ = other;
 }

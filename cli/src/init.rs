@@ -686,7 +686,7 @@ fn dev_secrets(dir: &Path, a: &Answers, wanted: &[(&str, &str)]) -> Result<bool,
             (None, "database_url") if mariadb => format!("mysql://app:{password}@127.0.0.1:3306/app?serverVersion=12.3.4-MariaDB&charset=utf8mb4"),
             (None, "database_url") => a.framework.as_ref().map(Framework::database_url).unwrap_or_default().to_string(),
             (None, "rails_master_key") => {
-                fs::read_to_string(dir.join("config/master.key")).map_err(|e| format!("config/master.key: {e}"))?.trim().to_string()
+                own_text(dir, "config/master.key").map_err(|e| format!("config/master.key: {e}"))?.trim().to_string()
             }
             (None, "app_key") => format!("base64:{}", wsos_manifest::keys::base64_encode(&openssh::random::<32>()?, true)),
             (None, _) => hex(&openssh::random::<32>()?),
@@ -695,6 +695,16 @@ fn dev_secrets(dir: &Path, a: &Answers, wanted: &[(&str, &str)]) -> Result<bool,
         devkeys::write(&path(program, name), &format!("{value}\n"), true)?;
     }
     Ok(true)
+}
+
+/// Файл проекта, содержимое которого попадёт в манифест или секреты. Ссылка
+/// наружу унесла бы туда чужой файл этого компьютера.
+fn own_text(dir: &Path, name: &str) -> std::io::Result<String> {
+    let path = fs::canonicalize(dir.join(name))?;
+    if !path.starts_with(fs::canonicalize(dir)?) {
+        return Err(std::io::Error::other("a link out of the project"));
+    }
+    fs::read_to_string(path)
 }
 
 /// Выбор мастера данными: по нему форма `wsos ui` задаёт те же вопросы.

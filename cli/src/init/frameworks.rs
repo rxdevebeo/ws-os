@@ -180,7 +180,7 @@ impl Framework {
                 messenger: messenger.lines().any(|l| l.trim_start().starts_with("async:")),
                 ..Symfony::default()
             };
-            found.read_env(&text(".env"));
+            found.read_env(&super::own_text(dir, ".env").unwrap_or_default());
             return Some(Framework::Symfony(found));
         }
         if has("wp-load.php") && has("wp-includes/version.php") {
@@ -355,14 +355,15 @@ impl Symfony {
             let word = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
             let value = value.trim();
             let value = ['"', '\''].iter().find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(value);
-            if !word || name.starts_with("APP_") {
+            let upper = name.to_ascii_uppercase();
+            if !word || upper.starts_with("APP_") {
                 continue;
             }
             if name == "DATABASE_URL" {
                 self.url = value.to_string();
                 continue;
             }
-            let hidden = ["SECRET", "PASS", "TOKEN", "KEY", "PRIVATE"].iter().any(|w| name.contains(w));
+            let hidden = ["SECRET", "PASS", "TOKEN", "KEY", "PRIVATE"].iter().any(|w| upper.contains(w));
             let login = value.split_once("://").is_some_and(|(_, rest)| rest.split('/').next().is_some_and(|h| h.contains('@')));
             if hidden || login || value.contains(['$', '\\']) {
                 self.secret.push(name.to_string());

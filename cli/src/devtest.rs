@@ -253,20 +253,21 @@ fn app_timeout() -> Result<Duration, String> {
 }
 
 fn print_outcome(o: &Outcome) {
-    match (&o.result, o.red) {
-        (Ok(notes), false) => {
-            println!("ok    {:<11} {:>4} s  {}", o.name, o.secs, notes.join("; "));
-        }
-        (Ok(_), true) => println!(
-            "ok    {:<11} {:>4} s  was red: drop the mark in tools/scenarios.txt",
-            o.name, o.secs
-        ),
-        (Err(e), false) => println!("FAIL  {:<11} {:>4} s  {e}", o.name, o.secs),
-        (Err(_), true) => println!("red   {:<11} {:>4} s  expected to fail", o.name, o.secs),
-    }
+    println!("{}", outcome_text(o));
+}
+
+fn outcome_text(o: &Outcome) -> String {
+    let (mark, note) = match (&o.result, o.red) {
+        (Ok(notes), false) => ("ok", notes.join("; ")),
+        (Ok(_), true) => ("ok", "was red: drop the mark in tools/scenarios.txt".into()),
+        (Err(e), false) => ("FAIL", e.clone()),
+        (Err(_), true) => ("red", "expected to fail".into()),
+    };
+    let mut text = format!("{mark:<5} {:<11} {:>4} s  {note}", o.name, o.secs);
     if o.failures != "-" && !o.failures.is_empty() {
-        println!("      findings {}", o.failures);
+        text += &format!("\n      findings {}", o.failures);
     }
+    text
 }
 
 /// Куда спрашивать и адрес имени сайта ([`status_at`]). Сайт отвечает на своё
@@ -327,6 +328,7 @@ pub fn status_at(url: &str, resolve: Option<&str>) -> u16 {
             "%{http_code}",
             "--max-time",
             "5",
+            "--",
             url,
         ])
         .stdin(Stdio::null())
@@ -1066,7 +1068,7 @@ port = 3000
     }
 
     #[test]
-    fn print_outcome_covers_all_states() {
+    fn outcomes_are_told_apart() {
         let outcome = |result, red, failures: &str| Outcome {
             name: "s".into(),
             failures: failures.into(),
@@ -1074,10 +1076,14 @@ port = 3000
             secs: 3,
             red,
         };
-        print_outcome(&outcome(Ok(vec!["note".into(), "two".into()]), false, "R4"));
-        print_outcome(&outcome(Ok(vec![]), true, "R4"));
-        print_outcome(&outcome(Err("broken".into()), false, "R4"));
-        print_outcome(&outcome(Err("known".into()), true, "-"));
+        let is = |result, red, failures: &str, want: &str| {
+            assert_eq!(outcome_text(&outcome(result, red, failures)), want);
+        };
+        let notes = Ok(vec!["note".into(), "two".into()]);
+        is(notes, false, "R4", "ok    s              3 s  note; two\n      findings R4");
+        is(Ok(vec![]), true, "", "ok    s              3 s  was red: drop the mark in tools/scenarios.txt");
+        is(Err("broken".into()), false, "R4", "FAIL  s              3 s  broken\n      findings R4");
+        is(Err("known".into()), true, "-", "red   s              3 s  expected to fail");
     }
 
     #[test]

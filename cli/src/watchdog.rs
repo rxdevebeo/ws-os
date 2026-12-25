@@ -235,7 +235,26 @@ impl Archives<'_> {
         if !self.open.as_ref().is_some_and(|s| force || full(s)) {
             return Ok(());
         }
-        let Open { dir, log, events, start, from, .. } = self.open.take().expect("checked above");
+        let s = self.open.take().expect("checked above");
+        let dir = s.dir.clone();
+        self.pack(s).map_err(|e| {
+            // Архив, который положено шифровать, открытым не остаётся и после
+            // ошибки. Незашифрованный отдавать некому: пусть его разберут руками.
+            if self.o.recipient.is_none() {
+                return format!("{e}; the segment is left in {}", dir.display());
+            }
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => format!("{e}; the segment is lost: it must not stay unencrypted"),
+                Err(left) => format!("{e}; the segment is NOT encrypted in {}: {left}", dir.display()),
+            }
+        })?;
+        fs::remove_dir_all(&dir).map_err(|e| at(&dir, e))?;
+        self.prune().map_err(|e| at(self.o.archive, e))
+    }
+
+    /// Готовый сегмент — в архив.
+    fn pack(&self, s: Open) -> Result<(), String> {
+        let Open { dir, log, events, start, from, .. } = s;
         drop((log, events));
         let io = |e: std::io::Error| at(&dir, e);
         let mut sums = Vec::new();
@@ -268,8 +287,7 @@ impl Archives<'_> {
             }
             None => fs::rename(packed, to.with_extension("zip")).map_err(io)?,
         }
-        fs::remove_dir_all(&dir).map_err(io)?;
-        self.prune().map_err(|e| at(self.o.archive, e))
+        Ok(())
     }
 
     fn prune(&self) -> std::io::Result<()> {

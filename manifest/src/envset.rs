@@ -135,7 +135,7 @@ pub fn check(m: &Manifest, program: &str, name: &str) -> Result<(), &'static str
 /// `volume import`) внутри любой программы и читал бы её секреты (аудит
 /// 2026-12-16, H12). В манифесте подписанного выпуска — можно.
 pub fn loads_code(name: &str) -> bool {
-    const PREFIXES: [&str; 23] = [
+    const PREFIXES: [&str; 25] = [
         "LD_",
         "PYTHON",
         "PERL",
@@ -165,8 +165,11 @@ pub fn loads_code(name: &str) -> bool {
         "MAGICK_",
         // Prisma: пути к библиотекам и программам своих движков.
         "PRISMA_",
+        // Git: настройки, а в них — команды, и чужие программы вместо его частей.
+        "GIT_CONFIG",
+        "GIT_SSH",
     ];
-    const NAMES: [&str; 46] = [
+    const NAMES: [&str; 64] = [
         "PATH",
         "GCONV_PATH",
         // Подгружаемая библиотека модулей на napi-rs.
@@ -221,10 +224,32 @@ pub fn loads_code(name: &str) -> bool {
         "GIO_MODULE_DIR",
         "GST_PLUGIN_PATH",
         "QT_PLUGIN_PATH",
-        // Чужая команда вместо `ssh` и настройки клиента PostgreSQL.
-        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_PROXY_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_TEMPLATE_DIR",
+        // Настройки клиента PostgreSQL, его корни доверия и проверка сервера.
         "PGSERVICEFILE",
         "PGSYSCONFDIR",
+        "PGSSLROOTCERT",
+        "PGSSLMODE",
+        // Подгружаемые модули клиентов MySQL и MariaDB и проверка сервера.
+        "LIBMYSQL_PLUGIN_DIR",
+        "LIBMYSQL_PLUGINS",
+        "MARIADB_PLUGIN_DIR",
+        "MARIADB_TLS_DISABLE_PEER_VERIFICATION",
+        // Корни доверия AWS SDK и gRPC.
+        "AWS_CA_BUNDLE",
+        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+        // Код для JVM: пути классов и параметры, которые читают скрипты запуска.
+        "CLASSPATH",
+        "JAVA_OPTS",
+        // Оболочка: режимы и команда перед каждым приглашением.
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PROMPT_COMMAND",
     ];
     let upper = name.to_ascii_uppercase();
     PREFIXES.iter().any(|p| upper.starts_with(p)) || NAMES.contains(&upper.as_str())

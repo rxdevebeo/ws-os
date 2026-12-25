@@ -1519,6 +1519,12 @@ fn envset_console_values() {
         "SSL_CERT_FILE",
         "NODE_EXTRA_CA_CERTS",
         "PATH",
+        "GIT_CONFIG_COUNT",
+        "GIT_SSH_COMMAND",
+        "MARIADB_PLUGIN_DIR",
+        "PGSSLMODE",
+        "AWS_CA_BUNDLE",
+        "CLASSPATH",
     ] {
         assert!(
             apply(&m, &mut e, &set(&format!("set app {var}=/data/x.so")))
@@ -1529,6 +1535,7 @@ fn envset_console_values() {
     }
     assert!(!wsos_manifest::envset::loads_code("LOG_LEVEL"));
     assert!(!wsos_manifest::envset::loads_code("DATABASE_PATH"));
+    assert!(!wsos_manifest::envset::loads_code("GIT_COMMIT"));
     assert_eq!(
         apply(&m, &mut e, &set("set nobody A=1")),
         Err("no such program or job in the manifest")

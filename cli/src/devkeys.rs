@@ -83,11 +83,9 @@ pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                const O_NOFOLLOW: i32 = 0o400_000;
-                const O_DIRECTORY: i32 = 0o200_000;
                 let dir = fs::OpenOptions::new()
                     .read(true)
-                    .custom_flags(O_NOFOLLOW | O_DIRECTORY)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
                     .open(path)
                     .map_err(err)?;
                 dir.set_permissions(fs::Permissions::from_mode(0o700))
@@ -129,8 +127,7 @@ pub(crate) fn write(path: &Path, text: &str, secret: bool) -> Result<(), String>
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0o400_000;
-        opts.custom_flags(O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = opts.open(path).map_err(err)?;
     #[cfg(unix)]
