@@ -9,7 +9,7 @@
 
 use super::files::{self, FileKind, O_APPEND, OpenFile};
 use super::stored::{self, DIR_MODE, FILE_MODE};
-use super::{Thread, pressure};
+use super::{Thread, changes, pressure};
 use crate::dbstore::{self, Found, Handle, MOUNT, Scope};
 use crate::fs::{self, MemFile};
 use crate::memory::try_zeroed as buffer;
@@ -142,11 +142,19 @@ pub async fn open(t: &Thread, path: String, flags: u64, cloexec: bool) -> i64 {
         Err(e) => return e,
     }
     let truncate = writing && flags & O_TRUNC != 0;
-    if truncate && let Ok(Found::File(f)) = dbstore::lookup(&path) {
-        dbstore::shed(f.ino, 0).await;
+    let mut old = None;
+    if let Ok(Found::File(f)) = dbstore::lookup(&path) {
+        old = Some(f.len);
+        if truncate {
+            changes::emptied(t, &path, f.len);
+            dbstore::shed(f.ino, 0).await;
+        }
     }
     match dbstore::open(&path, create, truncate) {
         Ok(h) => {
+            if old.is_none() {
+                changes::created(t, &path);
+            }
             let ino = h.ino | INO;
             files::install_file(&t.proc, FileKind::Db(h), name, FILE_MODE, ino, flags, cloexec)
         }
@@ -349,6 +357,9 @@ async fn transfer(
     }
     if at.is_none() {
         *f.pos.lock() = start + total;
+    }
+    if write && total > 0 {
+        changes::note(t);
     }
     if write && total > 0 && flags & O_DSYNC != 0 {
         h.sync().await?;

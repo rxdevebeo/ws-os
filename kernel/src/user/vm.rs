@@ -954,6 +954,13 @@ impl AddressSpace {
             .any(|a| matches!(a.file, Some((Backing::Private(_) | Backing::Shared(_), _))))
     }
 
+    /// Есть ли в `p` отображение самого файла, который переживёт программу.
+    pub fn maps_lasting_file(&self, p: Pages) -> bool {
+        self.vmas.within(p.start(), p.end()).any(
+            |a| matches!(&a.file, Some((Backing::Shared(m), _)) if m.1 && !m.0.temporary()),
+        )
+    }
+
     /// Обход отображённых страниц ([`Tables::walk`]): ответ `f` — новая запись.
     /// TLB этого ядра прежних записей к возврату уже не помнит.
     fn walk(&self, start: u64, end: u64, f: impl FnMut(u64, u64) -> u64) {

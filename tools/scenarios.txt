@@ -111,6 +111,7 @@ settings-saved full  data     -          tools/test-settings-saved.sh
 save-faults   full   data     -          tools/test-save-faults.sh
 job-races     full   partial  -          tools/test-job-races.sh
 boot-unsaved  full   data     -          tools/test-boot-unsaved.sh
+job-changes   full   data     -          tools/test-job-changes.sh
 pause         full   partial  -          tools/test-pause.sh
 release-key   full   partial  O7         tools/test-release-key.sh
 reimage       full   data     -          tools/test-reimage.sh

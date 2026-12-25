@@ -14,7 +14,7 @@ use super::{EINVAL, Mem, file, release};
 use crate::fs::{self, ENOTDIR, Kind, Node, S_IFDIR, S_IFMT, Times};
 use crate::sync::IrqGuard;
 use crate::user::files::{self, Data, FileKind, OpenFile};
-use crate::user::{Process, changes, stored};
+use crate::user::{Process, stored};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -284,8 +284,7 @@ pub(super) fn readlink(
 
 /// open и openat, которые ничего не меняют.
 pub(super) fn open(proc: &Process, mem: &Mem, dirfd: i64, path: u64, flags: u64) -> Option<i64> {
-    // За заданием следят и по открытым файлам (`changes`): судит CPU 0.
-    if flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_TMPFILE) != 0 || changes::watched(proc) {
+    if flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_TMPFILE) != 0 {
         return None;
     }
     let mut buf = [0; MAX_PATH];

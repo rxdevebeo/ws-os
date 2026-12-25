@@ -4,7 +4,7 @@
 use super::files::EACCES;
 use super::uaddr::{Pages, UserAddr, round_up};
 use super::vm::{Prot, VmError};
-use super::changes::{self, Act};
+use super::changes;
 use super::{Process, Thread, exhausted, files, futex, itimer, poll, posix_timer, signal, socket, stored};
 use crate::timer::sleep_until;
 use crate::{clock, time};
@@ -259,6 +259,11 @@ impl Counts {
     }
 }
 
+/// Вызов соединяет или шлёт.
+pub fn connects(nr: u64) -> bool {
+    matches!(nr, SYS_CONNECT | SYS_SENDTO | SYS_SENDMSG | SYS_SENDMMSG)
+}
+
 pub async fn dispatch(t: &mut Thread) {
     let g = &t.ctx.gprs;
     let (nr, a0, a1, a2, a3, a4, a5) = (g.rax, g.rdi, g.rsi, g.rdx, g.r10, g.r8, g.r9);
@@ -282,23 +287,20 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_GETDENTS64 => stored::settle_dir(t, a0).await,
         _ => {}
     }
-    let act = match nr {
-        _ if !changes::watched(&t.proc) => None,
-        SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_PWRITEV | SYS_PWRITEV2 | SYS_SENDFILE
-        | SYS_FTRUNCATE | SYS_FALLOCATE => Some(Act::Write(a0)),
-        SYS_COPY_FILE_RANGE | SYS_SPLICE => Some(Act::Write(a2)),
-        // MAP_SHARED, PROT_WRITE, не MAP_ANONYMOUS.
-        SYS_MMAP if a3 & 1 != 0 && a2 & 2 != 0 && a3 & 0x20 == 0 => Some(Act::Map(a4)),
-        SYS_OPEN => Some(Act::Open(a1 & 0o1000 != 0)),
-        SYS_OPENAT => Some(Act::Open(a2 & 0o1000 != 0)),
-        SYS_CREAT => Some(Act::Open(true)),
-        SYS_MKDIR | SYS_RMDIR | SYS_UNLINK | SYS_TRUNCATE => Some(Act::Name(a0)),
-        SYS_MKDIRAT | SYS_UNLINKAT | SYS_RENAME | SYS_LINK | SYS_SYMLINK => Some(Act::Name(a1)),
-        SYS_RENAMEAT | SYS_RENAMEAT2 | SYS_LINKAT => Some(Act::Name(a3)),
-        SYS_SYMLINKAT => Some(Act::Name(a2)),
-        SYS_CONNECT | SYS_SENDTO | SYS_SENDMSG | SYS_SENDMMSG => Some(Act::Connect),
-        _ => None,
-    };
+    // Память и длина файла меняются порциями, и между ними поток уступает
+    // процессор. Брошенный посередине вызов начался бы заново на том, что уже
+    // изменено: `mremap` потерял бы перенесённое, усечение — остаток. В Linux
+    // сигнал эти вызовы тоже не прерывает.
+    const O_TRUNC: u64 = 0o1000;
+    if match nr {
+        SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_MREMAP | SYS_BRK | SYS_MADVISE => true,
+        SYS_TRUNCATE | SYS_FTRUNCATE | SYS_FALLOCATE | SYS_CREAT => true,
+        SYS_OPEN => a1 & O_TRUNC != 0,
+        SYS_OPENAT => a2 & O_TRUNC != 0,
+        _ => false,
+    } {
+        t.sig.shield(true);
+    }
     let on_db = match t.proc.policy.db {
         Some(_) => db_call(t, nr, [a0, a1, a2, a3, a4, a5]).await,
         None => None,
@@ -779,7 +781,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_COPY_FILE_RANGE | SYS_SPLICE => durable(t, a2, ret).await,
         _ => ret,
     };
-    changes::after(t, act, ret);
+    changes::connected(t, nr, ret);
     if exhausted::matters(ret) {
         exhausted::explain(&t.proc, nr, ret);
     }
@@ -990,6 +992,9 @@ async fn write_file(t: &mut Thread, fd: u64, parts: &[(u64, u64)], at: Option<u6
         files::FileKind::Mem(m) => Some(m.turn.lock().await),
         _ => None,
     };
+    if let files::FileKind::Mem(m) = &f.kind {
+        m.finish_cut().await;
+    }
     let mut room = 0;
     for &(base, len) in parts {
         let len = len.min(MAX_RW - t.written);
@@ -1039,6 +1044,15 @@ async fn settled(t: &mut Thread, cursor: Option<u64>, target: Option<u64>) {
                 t.pinned = Some((fd, f.clone()));
             }
             drop(lock.lock().await);
+            waited = true;
+        }
+        // Хвост брошенного усечения рост файла обнулял бы под замком.
+        if let Some(f) = target.and_then(|fd| files::get(t, fd))
+            && let files::FileKind::Mem(m) = &f.kind
+            && m.cut_short()
+        {
+            let _turn = m.turn.lock().await;
+            m.finish_cut().await;
             waited = true;
         }
         // Пока ждали одну очередь, могли занять другую.
@@ -2257,6 +2271,8 @@ async fn sleep_for(t: &Thread, us: u64, rem: u64) {
 const MAP_SHARED: u64 = 0x01;
 const MAP_PRIVATE: u64 = 0x02;
 const MAP_FIXED: u64 = 0x10;
+/// Ниже программа ничего не отображает (`/proc/sys/vm/mmap_min_addr`).
+const MIN_ADDR: u64 = 65536;
 const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 /// Адрес ниже 2 ГиБ: код JIT с 32-битными ссылками.
@@ -2370,6 +2386,10 @@ async fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i6
     let hint = Pages::new(addr, len);
     if fixed && hint.is_none() {
         return -EINVAL;
+    }
+    // Как `vm.mmap_min_addr` в Linux: нулевой указатель ни на что не показывает.
+    if fixed && addr < MIN_ADDR {
+        return -EPERM;
     }
     // Путь файла — для отчёта о падении (`AddressSpace::note_image`).
     let mut image = None;
@@ -2678,7 +2698,11 @@ async fn mprotect(t: &mut Thread, addr: u64, len: u64, prot: u64) -> i64 {
             if written(&space, now) {
                 return -EACCES;
             }
+            // Право записи получает отображение файла: ядро записей в него не
+            // увидит (`changes`).
+            let opened = prot & 2 != 0 && changes::watched(&t.proc) && space.maps_lasting_file(now);
             match space.protect(now, Prot::from_linux(prot)) {
+                Ok(()) if opened => changes::note(t),
                 Ok(()) => {}
                 Err(VmError::Access) => return -EACCES,
                 Err(_) => return -ENOMEM,

@@ -100,6 +100,8 @@ starts. After a failure code and data return together.
   on data that the old code cannot read.
 
 ## Keys of releases
+- If the migration only reads, the snapshot is dropped at once: a rollback returns
+  only the code. Any write, rename or connection keeps it.
 
 | Key | File in the image | For |
 | --- | --- | --- |

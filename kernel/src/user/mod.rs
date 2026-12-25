@@ -2284,6 +2284,8 @@ async fn run_thread(mut t: Thread) {
                 if let embassy_futures::select::Either::Second(()) = interrupted
                     && !proc.exiting()
                 {
+                    // Начатое соединение идёт дальше и без вызова.
+                    changes::connected(&t, nr, 0);
                     if written != 0 {
                         t.ctx.gprs.rax = written;
                     } else {

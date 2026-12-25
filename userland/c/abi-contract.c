@@ -708,6 +708,57 @@ static void remap_moves(void) {
     puts("ABI mremap moves memory");
 }
 
+static void on_tick(int sig) { (void)sig; }
+
+static volatile int ticking;
+
+static void *tick_main(void *to) {
+    while (ticking) {
+        pthread_kill(*(pthread_t *)to, SIGALRM);
+        usleep(500);
+    }
+    return NULL;
+}
+
+// Long calls the kernel does in parts are not cut by a signal: a restarted
+// mremap would lose the pages already moved, a restarted ftruncate the rest.
+static void signals_in_long_calls(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE), size = 40u << 20, wide = size + (8u << 20);
+    struct sigaction tick = {.sa_handler = on_tick, .sa_flags = SA_RESTART}, old;
+    pthread_t self = pthread_self(), ticker;
+    ticking = 1;
+    require(sigaction(SIGALRM, &tick, &old) == 0 && pthread_create(&ticker, NULL, tick_main, &self) == 0, "tick");
+    for (int round = 0; round < 3; ++round) {
+        char *area = mmap(NULL, size + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        require(area != MAP_FAILED, "mmap dense area");
+        for (size_t at = 0; at < size; at += page)
+            *(size_t *)(area + at) = at + 1;
+        char *moved = mremap(area, size, wide, MREMAP_MAYMOVE);
+        require(moved != MAP_FAILED && moved != area, "mremap under signals");
+        for (size_t at = 0; at < size; at += page)
+            require(*(size_t *)(moved + at) == at + 1, "no page is lost under signals");
+        require(mprotect(moved, size, PROT_READ) == 0 && munmap(moved, wide) == 0 &&
+                    munmap(area + size, page) == 0,
+                "mprotect and munmap under signals");
+    }
+    char path[] = "/tmp/abi-cut-XXXXXX";
+    int fd = mkstemp(path);
+    static char block[1 << 20];
+    memset(block, 'x', sizeof block);
+    require(fd >= 0, "create file to cut");
+    for (int i = 0; i < 8; ++i)
+        require(write(fd, block, sizeof block) == (ssize_t)sizeof block, "fill file to cut");
+    require(ftruncate(fd, 1) == 0 && ftruncate(fd, sizeof block) == 0, "ftruncate under signals");
+    require(pread(fd, block, sizeof block, 0) == (ssize_t)sizeof block && block[0] == 'x' && block[1] == 0 &&
+                block[sizeof block - 1] == 0,
+            "a grown file reads zeros");
+    close(fd);
+    unlink(path);
+    ticking = 0;
+    require(pthread_join(ticker, NULL) == 0 && sigaction(SIGALRM, &old, NULL) == 0, "stop tick");
+    puts("ABI signals do not cut long calls");
+}
+
 static void vdso_clocks(void) {
     require(getauxval(AT_SYSINFO_EHDR) != 0, "AT_SYSINFO_EHDR");
     void *image = dlopen("linux-vdso.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -1248,6 +1299,7 @@ int main(int argc, char **argv) {
     shared_past_eof();
     truncated_mapping();
     remap_probe();
+    signals_in_long_calls();
     remap_moves();
     splices();
     int_arguments();

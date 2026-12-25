@@ -11,7 +11,7 @@
 //! Дескрипторы 0, 1, 2: stdin пуст (EOF), stdout и stderr — в лог ядра.
 
 use super::socket::Fifo;
-use super::{Stream, Thread, stored};
+use super::{Stream, Thread, changes, stored};
 use crate::fs::{self, Kind, Node, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use crate::memory::try_zeroed as buffer;
 use crate::sync::{AsyncLock, IrqMutex};
@@ -1211,6 +1211,7 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
                         S_IFREG | (mode as u32 & 0o7777 & !umask),
                     )
                 })??;
+                changes::created(t, &canon);
                 Ok((canon, node))
             });
             match created {
@@ -1236,11 +1237,14 @@ pub async fn openat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64, mode
                 Kind::Mem(m) if flags & O_TRUNC != 0 && writing => m.clone(),
                 _ => tri!(mem_of(t, &canon, &node).await),
             };
-            if flags & O_TRUNC != 0
-                && writing
-                && let Err(e) = m.truncate(0).await
-            {
-                return e;
+            if flags & O_TRUNC != 0 && writing {
+                // Испорченный файл тоже «пуст»: обрезка это меняет.
+                if m.len() != 0 || m.damaged() {
+                    changes::emptied(t, &canon, m.len().max(1));
+                }
+                if let Err(e) = m.truncate(0).await {
+                    return e;
+                }
             }
             FileKind::Mem(m)
         }
@@ -1545,6 +1549,9 @@ fn write_bytes(t: &Thread, f: &OpenFile, data: &[u8], at: Option<u64>) -> i64 {
             let begin = start.unwrap_or_else(|| m.len());
             match m.write_at(start, data) {
                 Ok(end) => {
+                    if len > 0 {
+                        changes::wrote(t, f);
+                    }
                     if at.is_none() {
                         *pos = end;
                     }
@@ -1877,6 +1884,7 @@ pub fn copy_file_range(
             return Ok(0);
         }
         let end = dst.write_at(Some(to), &buf[..k])?;
+        changes::wrote(t, &out);
         let n = end - to;
         input.audit_secret_read(&t.proc, n as usize);
         advance(t, &input, in_ptr, in_off, n)?;
@@ -2825,6 +2833,9 @@ pub fn mmap_source(
         )),
         FileKind::Mem(_) if shared && write && !writable => Err(-EACCES),
         FileKind::Mem(m) if shared => {
+            if write {
+                changes::mapped(t, &f);
+            }
             Ok((Backing::Shared(SharedMap::new(m.clone(), writable)), None))
         }
         FileKind::Mem(m) => Ok((Backing::Private(m.clone()), None)),
@@ -2944,7 +2955,7 @@ pub fn mkdirat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
             data_refused(t, &path);
             return -EACCES;
         }
-        return stored::mkdir(&p);
+        return stored::mkdir(t, &p);
     }
     let canon = tri!(new_path(t, dirfd, &path));
     // Каталог уже есть — EEXIST и на закрытом для записи месте, как в Linux:
@@ -2957,9 +2968,12 @@ pub fn mkdirat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
     }
     let umask = t.proc.umask.load(Ordering::Relaxed);
     match fs_with(t, |tree| {
-        tree.insert(canon, Kind::Dir, S_IFDIR | (mode as u32 & 0o7777 & !umask))
+        tree.insert(canon.clone(), Kind::Dir, S_IFDIR | (mode as u32 & 0o7777 & !umask))
     }) {
-        Ok(Ok(_)) => 0,
+        Ok(Ok(_)) => {
+            changes::name(t, &canon);
+            0
+        }
         Ok(Err(e)) | Err(e) => e,
     }
 }
@@ -2974,17 +2988,24 @@ pub fn unlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, flags: u64) -> i64 {
     }
     let path = tri!(path_arg(t, path_addr));
     if let Some(p) = tri!(place_to_change(t, dirfd, &path, false)) {
-        return stored::unlink(&p, flags & AT_REMOVEDIR != 0);
+        return stored::unlink(t, &p, flags & AT_REMOVEDIR != 0);
     }
     // Ссылка в последнем компоненте не раскрывается: удаляется сама ссылка.
-    let (canon, _) = tri!(resolve(t, dirfd, &path, false));
+    let (canon, node) = tri!(resolve(t, dirfd, &path, false));
     if is_synthetic_area(&canon) || write_denied(t, &canon) {
         return -EACCES;
     }
+    let len = match &node.kind {
+        Kind::Mem(m) => m.len(),
+        _ => 1,
+    };
     match fs_with(t, |tree| {
         tree.remove(&canon, flags & AT_REMOVEDIR != 0)
     }) {
-        Ok(Ok(())) => 0,
+        Ok(Ok(())) => {
+            changes::emptied(t, &canon, len);
+            0
+        }
         Ok(Err(e)) | Err(e) => e,
     }
 }
@@ -2995,6 +3016,11 @@ const RENAME_NOREPLACE: u64 = 1;
 /// файлу при создании.
 fn in_tmp(path: &str) -> bool {
     path == "/tmp" || path.starts_with("/tmp/")
+}
+
+/// Место, которое исчезает вместе с программой.
+pub fn passing(t: &Thread, path: &str) -> bool {
+    in_tmp(path) || path.starts_with('/') && in_own_copy(t, path)
 }
 
 /// Путь под `/data`: счёт области (`fs::DataOwner`).
@@ -3033,7 +3059,7 @@ pub fn renameat(
         {
             return -fs::ENOTDIR;
         }
-        return stored::rename(from, to, flags & RENAME_NOREPLACE != 0);
+        return stored::rename(t, from, to, flags & RENAME_NOREPLACE != 0);
     }
     let base = tri!(base_dir(t, olddir, &old));
     let (from, node) = tri!(fs_lookup(t, &base, &old, false));
@@ -3058,7 +3084,11 @@ pub fn renameat(
     match fs_with(t, |tree| {
         tree.rename(&from, &to, flags & RENAME_NOREPLACE != 0)
     }) {
-        Ok(Ok(())) => 0,
+        Ok(Ok(())) => {
+            changes::name(t, &from);
+            changes::name(t, &to);
+            0
+        }
         Ok(Err(e)) | Err(e) => e,
     }
 }
@@ -3077,9 +3107,12 @@ pub fn symlinkat(t: &mut Thread, target_addr: u64, dirfd: i64, path_addr: u64) -
         return -EACCES;
     }
     match fs_with(t, |tree| {
-        tree.insert(canon, Kind::Symlink(target), S_IFLNK | 0o777)
+        tree.insert(canon.clone(), Kind::Symlink(target), S_IFLNK | 0o777)
     }) {
-        Ok(Ok(_)) => 0,
+        Ok(Ok(_)) => {
+            changes::name(t, &canon);
+            0
+        }
         Ok(Err(e)) | Err(e) => e,
     }
 }
@@ -3116,8 +3149,11 @@ pub async fn linkat(t: &mut Thread, olddir: i64, old_addr: u64, newdir: i64, new
         Kind::Symlink(_) => node.kind.clone(),
         _ => Kind::Mem(tri!(mem_of(t, &from, &node).await)),
     };
-    match fs_with(t, |tree| tree.insert(to, kind, node.mode)) {
-        Ok(Ok(_)) => 0,
+    match fs_with(t, |tree| tree.insert(to.clone(), kind, node.mode)) {
+        Ok(Ok(_)) => {
+            changes::name(t, &to);
+            0
+        }
         Ok(Err(e)) | Err(e) => e,
     }
 }
@@ -3129,12 +3165,15 @@ pub async fn ftruncate(t: &mut Thread, fd: u64, len: u64) -> i64 {
     }
     match &f.kind {
         FileKind::Mem(m) if f.flags.load(Ordering::Relaxed) & O_ACCMODE as u32 != 0 => {
+            if m.len() != len {
+                changes::wrote(t, &f);
+            }
             match m.truncate(len).await {
                 Ok(()) => 0,
                 Err(e) => e,
             }
         }
-        _ => stored::truncate(&f, len).await,
+        _ => stored::truncate(t, &f, len).await,
     }
 }
 
@@ -3177,12 +3216,18 @@ pub fn fallocate(t: &mut Thread, fd: u64, mode: u64, off: u64, len: u64) -> i64 
         return -fs::EFBIG;
     };
     if let FileKind::Db(h) = &f.kind {
+        if mode == 0 {
+            changes::wrote(t, &f);
+        }
         return super::dbfile::allocate(h, mode != 0, end);
     }
     let FileKind::Mem(m) = &f.kind else {
         return -ENODEV;
     };
     if mode == 0 {
+        if m.len() < end {
+            changes::wrote(t, &f);
+        }
         tri!(m.extend(end));
     }
     0
@@ -3194,13 +3239,16 @@ pub async fn truncate(t: &mut Thread, path_addr: u64, len: u64) -> i64 {
         return -EINVAL;
     }
     if let Some(p) = tri!(place_to_change(t, AT_FDCWD, &path, true)) {
-        return stored::truncate_path(&p, len).await;
+        return stored::truncate_path(t, &p, len).await;
     }
     let (canon, node) = tri!(resolve(t, AT_FDCWD, &path, true));
     if write_denied(t, &canon) {
         return -EACCES;
     }
     let m = tri!(mem_of(t, &canon, &node).await);
+    if m.len() != len {
+        changes::name(t, &canon);
+    }
     match m.truncate(len).await {
         Ok(()) => 0,
         Err(e) => e,
@@ -3228,6 +3276,7 @@ pub fn fchmodat(t: &mut Thread, dirfd: i64, path_addr: u64, mode: u64, flags: u6
     if write_denied(t, &canon) {
         return -EACCES;
     }
+    changes::name(t, &canon);
     node.mode = (node.mode & S_IFMT) | (mode as u32 & 0o7777);
     let times = fs::Times {
         ctime: fs::now_ns(),
@@ -3325,6 +3374,7 @@ pub fn utimens(
         Some(path) => {
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
             if let Some(p) = tri!(place_to_change(t, dirfd, &path, follow)) {
+                changes::note(t);
                 return stored::set_times_path(&p, |old| changed_times(old, mtime).mtime);
             }
             tri!(resolve(t, dirfd, &path, follow))
@@ -3343,6 +3393,7 @@ pub fn utimens(
                     FileKind::Db(_) => old,
                     _ => fs::Times::at(fs::now_ns()),
                 };
+                changes::wrote(t, &f);
                 return stored::set_times(&f, changed_times(old, mtime).mtime);
             }
             match (current_node(t, &f), &f.kind) {
@@ -3352,6 +3403,7 @@ pub fn utimens(
                     if write_denied(t, &f.path) {
                         return -EACCES;
                     }
+                    changes::wrote(t, &f);
                     m.set_times(changed_times(m.times(), mtime));
                     return 0;
                 }
@@ -3362,6 +3414,7 @@ pub fn utimens(
     if write_denied(t, &canon) {
         return -EACCES;
     }
+    changes::name(t, &canon);
     let times = changed_times(node_times(&node), mtime);
     match &node.kind {
         Kind::Mem(m) => {
@@ -3413,6 +3466,7 @@ pub fn fchmod(t: &mut Thread, fd: u64, mode: u64) -> i64 {
     if write_denied(t, &canon) {
         return -EACCES;
     }
+    changes::name(t, &canon);
     node.mode = (node.mode & S_IFMT) | (mode as u32 & 0o7777);
     let times = fs::Times {
         ctime: fs::now_ns(),

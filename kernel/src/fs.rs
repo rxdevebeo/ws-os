@@ -730,19 +730,37 @@ impl MemFile {
     }
 
     async fn shorten(&self, len: u64) -> Result<(), i64> {
-        if !self.cut(len)? {
-            return Ok(());
+        self.finish_cut().await;
+        if self.cut(len)? {
+            self.finish_cut().await;
         }
+        Ok(())
+    }
+
+    /// Усечение, поток которого завершили посреди работы, ещё не доделано.
+    pub fn cut_short(&self) -> bool {
+        self.pages.lock().tail != 0
+    }
+
+    /// Доводит до конца усечение, начатое сейчас или брошенное раньше.
+    /// Вызывают под очередью записей.
+    pub async fn finish_cut(&self) {
+        let from = {
+            let pages = self.pages.lock();
+            if pages.tail == 0 {
+                return;
+            }
+            pages.len.div_ceil(PAGE)
+        };
         if self.mapped() {
             // Длина уже новая: снятую страницу обращение не вернёт (`SIGBUS`).
             // Без блокировки страниц: снятие ждёт потоки на других ядрах.
-            crate::user::revoke_pages(self, len.div_ceil(PAGE)).await;
+            crate::user::revoke_pages(self, from).await;
         }
         // Порциями: замок файла запрещает прерывания, а страниц — миллионы.
         while self.trim() {
             crate::user::yield_now().await;
         }
-        Ok(())
     }
 
     fn mapped(&self) -> bool {
@@ -836,10 +854,16 @@ impl MemFile {
     /// Снимок больше не нужен. `committed` — он на диске; иначе его изменения
     /// войдут в следующий.
     pub fn thaw(&self, committed: bool) {
+        // Усечение никто не ведёт, а хвост остался: его поток завершили.
+        let idle = !self.turn.busy();
         let frozen = {
             let mut pages = self.pages.lock();
             let frozen = pages.frozen.take();
-            if !self.mapped() && pages.tail == 0 && pages.past_end() {
+            let left = match pages.tail {
+                0 => pages.past_end(),
+                _ => idle,
+            };
+            if !self.mapped() && left {
                 pages.drop_tail();
             }
             frozen

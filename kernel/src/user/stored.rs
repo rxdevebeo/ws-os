@@ -11,7 +11,7 @@
 
 use super::files::{self, FileKind, O_APPEND, OpenFile};
 use super::pressure;
-use super::{Process, Thread, dbfile};
+use super::{Process, Thread, changes, dbfile};
 use crate::dbstore;
 use crate::filestore::{self, Found, Held, MOUNT, Reader, Writer};
 use crate::fs;
@@ -204,6 +204,10 @@ pub async fn open(t: &Thread, Place { db, path }: Place, flags: u64, cloexec: bo
         }
         Err(e) => return e,
     };
+    // Файл создан или пишется заново.
+    if matches!(kind, FileKind::Draft(_)) {
+        changes::note(t);
+    }
     let mode = match kind {
         FileKind::StoreDir(_) => DIR_MODE,
         _ => FILE_MODE,
@@ -253,29 +257,42 @@ pub fn readlink(p: &Place) -> i64 {
     stat(p).err().unwrap_or(-EINVAL)
 }
 
-pub fn mkdir(p: &Place) -> i64 {
+/// Ответ вызова `r`; удался — задание изменило данные (`changes`).
+fn noted(t: &Thread, r: i64) -> i64 {
+    if r == 0 {
+        changes::note(t);
+    }
+    r
+}
+
+pub fn mkdir(t: &Thread, p: &Place) -> i64 {
     if is_root(&p.path) {
         return -EEXIST;
     }
-    code(if p.db {
+    noted(t, code(if p.db {
         dbstore::mkdir(&p.path)
     } else {
         filestore::mkdir(&p.path)
-    })
+    }))
 }
 
-pub fn unlink(p: &Place, dir: bool) -> i64 {
+pub fn unlink(t: &Thread, p: &Place, dir: bool) -> i64 {
     if is_root(&p.path) {
         return -EBUSY;
     }
     if p.db {
-        return dbfile::unlink(&p.path, dir);
+        let len = stat(p).map_or(1, |(_, _, len, _)| len);
+        let r = dbfile::unlink(&p.path, dir);
+        if r == 0 {
+            changes::emptied(t, &p.path, len);
+        }
+        return r;
     }
-    code(filestore::remove(&p.path, dir))
+    noted(t, code(filestore::remove(&p.path, dir)))
 }
 
 /// Перенос; стороны в разных хранилищах — `EXDEV`, программы копируют.
-pub fn rename(from: Option<Place>, to: Option<Place>, noreplace: bool) -> i64 {
+pub fn rename(t: &Thread, from: Option<Place>, to: Option<Place>, noreplace: bool) -> i64 {
     let (Some(from), Some(to)) = (from, to) else {
         return -EXDEV;
     };
@@ -286,9 +303,9 @@ pub fn rename(from: Option<Place>, to: Option<Place>, noreplace: bool) -> i64 {
         return -EBUSY;
     }
     if from.db {
-        return dbfile::rename(&from.path, &to.path, !noreplace);
+        return noted(t, dbfile::rename(&from.path, &to.path, !noreplace));
     }
-    code(filestore::rename(&from.path, &to.path, !noreplace))
+    noted(t, code(filestore::rename(&from.path, &to.path, !noreplace)))
 }
 
 /// Права файлов не хранятся: вызов успешен, если файл есть.
@@ -297,8 +314,9 @@ pub fn chmod(p: &Place) -> i64 {
 }
 
 /// `truncate` по имени: закрытый файл `/files` не меняется.
-pub async fn truncate_path(p: &Place, len: u64) -> i64 {
+pub async fn truncate_path(t: &Thread, p: &Place, len: u64) -> i64 {
     if p.db {
+        changes::note(t);
         return dbfile::truncate_path(&p.path, len).await;
     }
     stat(p).err().unwrap_or(-EPERM)
@@ -652,7 +670,8 @@ pub async fn copy(
     }
 }
 
-pub async fn truncate(f: &OpenFile, len: u64) -> i64 {
+pub async fn truncate(t: &Thread, f: &OpenFile, len: u64) -> i64 {
+    changes::wrote(t, f);
     match &f.kind {
         FileKind::Draft(w) => match w.truncate(len) {
             Ok(()) => 0,

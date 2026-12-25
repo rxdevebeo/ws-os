@@ -195,7 +195,7 @@ pub fn replaced(name: &str, generation: u32) -> bool {
 
 /// Процесс программы пережил своё поколение: подмена её не касалась.
 pub fn kept(name: &str, generation: u32) -> bool {
-    retired(generation) && SINGLE.lock().iter().any(|(n, _)| n == name)
+    retired(generation) && SINGLE.lock().iter().any(|(n, g)| n == name && *g == generation)
 }
 
 /// Экземпляры, остановленные на время подмены, чтобы хватило памяти:
@@ -2198,10 +2198,14 @@ async fn do_job(job: &'static wsos_manifest::Job, generation: u32) -> i32 {
                     proc.finished().await
                 }
             };
-            if proc.changes.any() && matches!(job.when, When::Before(_)) {
-                MIGRATED.lock().push(generation);
-            }
             log!("apps", "job {}: exited with code {code}", job.process.name);
+            if matches!(job.when, When::Before(_)) {
+                if proc.changes.any() {
+                    MIGRATED.lock().push(generation);
+                } else {
+                    log!("apps", "job {}: changed no data", job.process.name);
+                }
+            }
             code
         }
         Err(e) => {
