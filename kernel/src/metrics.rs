@@ -511,12 +511,17 @@ pub static CPU_PROGRAM_SWITCHES: Counter = Counter::new();
 pub static CPU_IBPB: Counter = Counter::new();
 /// Сбросы TLB при переходах с KPTI и PCID: сменилась программа или таблицы.
 pub static CPU_KPTI_FLUSHES: Counter = Counter::new();
-/// Экземпляры, перезапущенные как зависшие (снова 502–504 после карантина, П5).
+/// Начатые перезапуски зависших экземпляров (снова 502–504 после карантина,
+/// П5). Каждый кончается одним из трёх: `_READY`, `_FAILED`, `_QUARANTINED`.
 pub static GW_INSTANCE_RESTARTED: Counter = Counter::new();
 /// Из них не стали готовы за срок (`apps::restart_hung`).
 pub static GW_INSTANCE_RESTART_FAILED: Counter = Counter::new();
 /// `restart` с консоли остановлен: новый экземпляр не стал готов (В8).
 pub static RESTART_FAILED: Counter = Counter::new();
+/// Из них замена стала готова.
+pub static GW_INSTANCE_RESTART_READY: Counter = Counter::new();
+/// Из них программа за это время попала в карантин.
+pub static GW_INSTANCE_RESTART_QUARANTINED: Counter = Counter::new();
 /// Экземпляры с занятым циклом событий (не в `epoll_wait` дольше
 /// `LOOP_STALL_MS`, аудит F8): сейчас вне выбора и сколько раз выводились.
 pub static GW_INSTANCE_STALLED: Counter = Counter::new();
@@ -965,6 +970,8 @@ const ALL: &[(&str, &Counter)] = &[
     ("restart_failed", &RESTART_FAILED),
     ("gw_instance_stalled", &GW_INSTANCE_STALLED),
     ("gw_instance_stalls", &GW_INSTANCE_STALLS),
+    ("gw_instance_restart_ready", &GW_INSTANCE_RESTART_READY),
+    ("gw_instance_restart_quarantined", &GW_INSTANCE_RESTART_QUARANTINED),
     ("gw_rejected_not_ready", &GW_REJECTED_NOT_READY),
     ("loop_mid_service", &LOOP_MID_SERVICE),
     ("loop_frames", &LOOP_FRAMES),

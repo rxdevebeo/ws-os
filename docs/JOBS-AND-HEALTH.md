@@ -135,6 +135,9 @@ deployment.
 no pause. If an instance is not ready in 60 s, the restart stops, and changes of
 settings that were not yet proved by a successful start are undone.
 
+A program without a port counts as started when its new process
+has run for 5 seconds.
+
 ### Order of starting
 
 `after = ["db"]` waits until `db` listens on its ports. It is not a promise that

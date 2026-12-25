@@ -99,6 +99,13 @@ It listens on `127.0.0.1:9469` and prints what to add to `prometheus.yml`. A key
 ssh HOST "key add can=status expires=365d ssh-ed25519 AAAA… prometheus"
 ```
 
+The gateway replaces an instance that hangs. `gw_instance_restarted` counts these
+restarts when they begin, not when they succeed. Each one ends as one of three:
+`gw_instance_restart_ready` (the new instance answers), `gw_instance_restart_failed` (it
+was not ready in `start_timeout_s`) or `gw_instance_restart_quarantined` (the program
+got into quarantine). `gw_http_hung` counts the gateway process itself: if it takes no
+work for 30 seconds, the kernel starts a new one.
+
 Useful alerts: `up == 0`, more 5xx, restarts of programs, the volume above 80 %, a
 certificate with less than 14 days, no backup for a day (`vol_export_time_seconds`).
 

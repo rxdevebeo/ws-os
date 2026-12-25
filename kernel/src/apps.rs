@@ -2688,24 +2688,35 @@ const RESTART_ALIVE_MS: u64 = 5_000;
 
 /// Поднялся ли после перезапуска процесс `old` программы без внешнего порта
 /// (база, рабочий процесс): замена слушает `listen`, а без него работает
-/// [`RESTART_ALIVE_MS`]. Вышла раньше — нет. Долгое восстановление базы —
-/// не отказ: к сроку она жива.
+/// [`RESTART_ALIVE_MS`] с тех пор, как появилась, даже если срок за это время
+/// выйдет. Вышла раньше — нет. Долгое восстановление базы — не отказ: к
+/// сроку она жива, но об этом говорит строка в логе.
 async fn replaced_well(pname: &str, old: u32, listen: &[u16], ready_s: u32) -> bool {
     let start = crate::time::uptime_us();
     let mut seen: Option<Arc<Process>> = None;
+    let mut born = start;
     loop {
-        let waited = crate::time::uptime_us().saturating_sub(start) / 1000;
+        let now = crate::time::uptime_us();
+        let is_late = now.saturating_sub(start) / 1000 >= u64::from(ready_s) * 1000;
+        let is_steady = now.saturating_sub(born) / 1000 >= RESTART_ALIVE_MS;
         match &seen {
-            None => seen = user::find_process(pname).filter(|p| p.pid != old),
+            None => {
+                seen = user::find_process(pname).filter(|p| p.pid != old);
+                born = now;
+                if seen.is_none() && is_late {
+                    return false;
+                }
+            }
             Some(p) if p.finished_code().is_some() => return p.finished_code() == Some(0),
             Some(_) if !listen.is_empty() && listen.iter().all(|&port| user::socket::listening(port)) => {
                 return true;
             }
-            Some(_) if listen.is_empty() && waited >= RESTART_ALIVE_MS => return true,
+            Some(_) if listen.is_empty() && is_steady => return true,
+            Some(_) if is_steady && is_late => {
+                log!("apps", "WARNING: restart: {pname} runs, but does not listen yet after {ready_s} s");
+                return true;
+            }
             Some(_) => {}
-        }
-        if waited >= u64::from(ready_s) * 1000 {
-            return seen.is_some();
         }
         crate::timer::sleep_ms(STOP_POLL_MS).await;
     }
@@ -2781,10 +2792,17 @@ pub fn address_changed() {
 /// больше одного на программу сразу, из какого бы источника ни пришёл повод.
 static HUNG_RESTARTING: IrqMutex<Vec<(String, u16)>> = IrqMutex::new("hung restarts", Vec::new());
 
+/// Чем кончился перезапуск зависшего экземпляра.
+enum Replaced {
+    Ready,
+    Quarantined,
+    Late,
+}
+
 /// Стала ли готова замена зависшего экземпляра за `ready_s`.
 /// [`restart_one`] этого не знает: зависший и сам был не готов, и от его
 /// замены она ждёт только прослушивания. Программа в карантине — не отказ.
-async fn became_ready(program: &str, pname: &str, port: u16, ready_s: u32) -> bool {
+async fn became_ready(program: &str, pname: &str, port: u16, ready_s: u32) -> Replaced {
     let start = crate::time::uptime_us();
     loop {
         let ready = user::find_process(pname).is_some_and(|p| {
@@ -2792,11 +2810,14 @@ async fn became_ready(program: &str, pname: &str, port: u16, ready_s: u32) -> bo
                 && instance_listening(port)
                 && crate::readiness::settled(port, p.policy.generation)
         });
-        if ready || crate::quarantine::on(program) {
-            return true;
+        if crate::quarantine::on(program) {
+            return Replaced::Quarantined;
+        }
+        if ready {
+            return Replaced::Ready;
         }
         if crate::time::uptime_us().saturating_sub(start) >= u64::from(ready_s) * 1_000_000 {
-            return false;
+            return Replaced::Late;
         }
         crate::timer::sleep_ms(STOP_POLL_MS).await;
     }
@@ -2849,14 +2870,22 @@ pub fn restart_hung(port: u16, pid: Option<u32>, why: &str) -> bool {
     crate::executor::spawn(async move {
         let up = restart_process(proc, &pname, Some(port), timeout_s, ready_s).await;
         HUNG_RESTARTING.lock().retain(|(_, q)| *q != port);
-        if !(up && became_ready(&p.process.name, &pname, port, ready_s).await) {
-            crate::metrics::GW_INSTANCE_RESTART_FAILED.inc();
-            log!(
-                "apps",
-                "WARNING: {pname}: did not get ready in {} s after the restart",
-                ready_s
-            );
-            crate::audit::record("restart-hung-failed", &pname);
+        let end = match up || crate::quarantine::on(&p.process.name) {
+            true => became_ready(&p.process.name, &pname, port, ready_s).await,
+            false => Replaced::Late,
+        };
+        match end {
+            Replaced::Ready => crate::metrics::GW_INSTANCE_RESTART_READY.inc(),
+            Replaced::Quarantined => crate::metrics::GW_INSTANCE_RESTART_QUARANTINED.inc(),
+            Replaced::Late => {
+                crate::metrics::GW_INSTANCE_RESTART_FAILED.inc();
+                log!(
+                    "apps",
+                    "WARNING: {pname}: did not get ready in {} s after the restart",
+                    ready_s
+                );
+                crate::audit::record("restart-hung-failed", &pname);
+            }
         }
     });
     true
