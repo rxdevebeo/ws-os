@@ -1058,6 +1058,12 @@ pub fn mem_left() -> u64 {
     mem_limit().saturating_sub(MEM_USED.load(Ordering::Relaxed))
 }
 
+/// Память файлов вне `/tmp` — почти вся под `/data`.
+pub fn kept_bytes() -> u64 {
+    let all = MEM_USED.load(Ordering::Relaxed);
+    all.saturating_sub(TMP_USED.load(Ordering::Relaxed))
+}
+
 fn release(bytes: u64, owner: Option<&Owner>) {
     let used = MEM_USED.fetch_sub(bytes, Ordering::Relaxed) - bytes;
     crate::metrics::TMPFS_BYTES.set(used);

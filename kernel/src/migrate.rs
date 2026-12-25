@@ -211,6 +211,22 @@ async fn gone(r: &Record) -> bool {
         .is_ok_and(|list| !list.iter().any(|s| s.name == r.snapshot))
 }
 
+/// Вернётся ли `/data` к снимку: он читается в память рядом с нынешними
+/// файлами. Не вернётся — монопольная миграция не начинается: её неудача
+/// оставила бы прежний код на новой схеме.
+pub fn returnable() -> Result<(), String> {
+    let (now, left) = (crate::fs::kept_bytes(), crate::fs::mem_left());
+    if !volume::mounted() || now <= left {
+        return Ok(());
+    }
+    let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+    Err(format!(
+        "/data takes {} MiB of memory, and only {} MiB is left to return it to a snapshot: use a compatible migration or a machine with more memory",
+        mib(now),
+        left >> 20
+    ))
+}
+
 /// Снимок перед заданиями пробной загрузки. Без него монопольная миграция
 /// не начинается: вернуть данные прежнему коду было бы нечем. `false` —
 /// пробу отменили, программы не запускать.
@@ -218,13 +234,17 @@ pub async fn prepare_trial(m: &Manifest, sha256: &[u8; 32]) -> bool {
     let exclusive = exclusive_in(m);
     let mut pause = RETRY_MIN_MS;
     loop {
-        match prepare(m, sha256, exclusive).await {
-            Ok(()) => break,
-            Err(e) if !exclusive => {
-                log!("apps", "WARNING: no snapshot before the migration: {e}");
-                break;
+        if exclusive && let Err(e) = returnable() {
+            hold(format!("the exclusive migration does not start: {e}"));
+        } else {
+            match prepare(m, sha256, exclusive).await {
+                Ok(()) => break,
+                Err(e) if !exclusive => {
+                    log!("apps", "WARNING: no snapshot before the migration: {e}");
+                    break;
+                }
+                Err(e) => hold(format!("no snapshot before the exclusive migration ({e})")),
             }
-            Err(e) => hold(format!("no snapshot before the exclusive migration ({e})")),
         }
         let until = crate::time::uptime_us() + pause * 1000;
         while crate::time::uptime_us() < until {

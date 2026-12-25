@@ -460,6 +460,19 @@ pub async fn apply_held(
             crate::release::cancel_note()
         )));
     }
+    let alone = exclusive || crate::migrate::exclusive_in(target);
+    if alone
+        && crate::migrate::has_jobs(target)
+        && let Err(e) = crate::migrate::returnable()
+    {
+        crate::fs::remove_generation(generation).await;
+        staged.free();
+        crate::release::staged_failed().await;
+        return Err(Code::Failed.with(alloc::format!(
+            "the exclusive migration does not start: {e}\n{}",
+            crate::release::cancel_note()
+        )));
+    }
     let accepted = match crate::configs::accept_live(target, generation, config) {
         Ok(mut v) => crate::configs::adopt(&mut v).await,
         Err(e) => Err(e),

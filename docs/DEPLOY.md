@@ -86,7 +86,10 @@ remove old ones in a later release.
 
 **Exclusive**, `mode = "exclusive"` on the job or `--exclusive`: the gateway holds
 requests for up to 30 s, the old version stops, the migration runs, the new version
-starts. After a failure code and data return together.
+starts. After a failure code and data return together. The return reads the snapshot
+into memory next to the current files, so an exclusive migration starts only while
+`/data` takes no more than about 1/8 of the memory of the machine. With more data use
+a compatible migration.
 
 | What | Command |
 | --- | --- |
