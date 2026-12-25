@@ -419,7 +419,11 @@ extern "C" fn _start() -> ! {
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
         );
-        check(r == page, b"mmap MAP_FIXED over the page");
+        // Без «ok» на каждый круг: у порта запас времени на строки программ, и
+        // на медленной машине итоги в него уже не помещались.
+        if r != page {
+            check(false, b"mmap MAP_FIXED over the page");
+        }
         // SAFETY: страница прокладки и общая страница отображены выше.
         unsafe {
             core::ptr::write_volatile(
