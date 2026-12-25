@@ -9,7 +9,8 @@
 #   - deploy --live с новой базой — отказ до заливки;
 #   - новая база: сервер отвечает её файлом и прежним кодом приложения,
 #     `release components` называет новую версию;
-#   - второй раз обновлять нечего: файл выпуска — уже новый.
+#   - второй раз обновлять нечего: файл выпуска — уже новый;
+#   - выпуск со своим ядром и сайтом: после обновления базы то и другое — его.
 # Порты хоста: сервер — HOST_PORT и следующие, машина wsos dev test — со
 # сдвигом HOST_PORT + 1000.
 set -euo pipefail
@@ -24,6 +25,7 @@ work=$repo/out/test-update
 log=$work/server.log
 rm -rf "${work:?}"
 mkdir -p "$work/proj" "$work/ssh" "$work/secrets/release" "$work/secrets/audit"
+printf 'allow\n' >"$work/secrets/release/kernel"
 url=http://127.0.0.1:$((HOST_PORT + 2))
 server=
 cleanup() {
@@ -62,18 +64,20 @@ cp "$work/release.pub" "$work/secrets/release/ed25519.pub"
 python3 -I -c 'import secrets; print(secrets.token_hex(32))' >"$work/secrets/audit/key"
 truncate -s 160M "$work/data.img"
 truncate -s 400M "$work/releases.img"
-# Та же сборка базы, что у tools/wsos.
+# Та же сборка базы, что у tools/wsos. Ядро — рабочее: отладочное wsos в выпуск
+# не берёт. Встроенный сервер отдаёт сайт выпуска.
 rootfs=$(BUN='' tools/runtime-rootfs.sh "$work/proj/wsos.toml")
 { read -r base; read -r _; } < <(tools/rootfs-layers.sh "$rootfs")
 mkdir "$work/image"
 cp -r "$work/proj" "$work/image/app"
-ROOTFS=$work/image BASE=$base SECRETS=$work/secrets MANIFEST=$work/proj/wsos.toml WSOS_SSH_DIR=$work/ssh \
+PROFILE=release WSOS_TRUST_GATEWAY=1 WSOS_BUILTIN_HTTP=1 ROOTFS=$work/image BASE=$base SECRETS=$work/secrets MANIFEST=$work/proj/wsos.toml WSOS_SSH_DIR=$work/ssh \
     OUT=$work/server.img tools/build.sh >"$work/build.log" 2>&1 || fail "сборка образа: $(tail -5 "$work/build.log")"
 free_port "$HOST_PORT" $((HOST_PORT + 1)) $((HOST_PORT + 2)) || fail "порты заняты"
+# Диск с сайтом не подключается: ядро взяло бы сайт с него, а не из выпуска.
 # reboot завершает QEMU: сервер запускается снова с теми же дисками.
 (
     while [[ ! -e $work/stop ]]; do
-        IMG=$work/server.img DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img APP_PORT=3000 \
+        DISK= IMG=$work/server.img DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img APP_PORT=3000 \
             QMP_PORT=$((HOST_PORT + 4)) MEMORY=2G CPU=max SMP=2 tools/qemu.sh </dev/null >>"$log" 2>&1 || true
         sleep 1
     done
@@ -111,16 +115,19 @@ echo "ok   tools/wsos собрал ту же базу: обновлять неч
 # жёсткие ссылки, их не менять.
 package=$(sed -n 's/^base Alpine:[^ ]* \([^ ]*\) [0-9].*/\1/p' "$base.components" | sed -n 1p)
 [[ -n $package ]] || fail "в составе базы нет пакетов: $(head -5 "$base.components")"
-for name in fixed broken; do
+for name in fixed broken fixed2; do
     cp -al "$base" "$work/$name"
     [[ ! -e $work/$name/etc/fixed ]] || fail "в базе уже есть /etc/fixed"
     mkdir -p "$work/$name/etc"
     echo "$name" >"$work/$name/etc/fixed"
-    sed "s/^\(base Alpine:[^ ]* $package\) .*/\1 9999.0-r0/" "$base.components" >"$work/$name.components"
+    version=9999.0-r0
+    [[ $name != fixed2 ]] || version=9999.1-r0
+    sed "s/^\(base Alpine:[^ ]* $package\) .*/\1 $version/" "$base.components" >"$work/$name.components"
 done
 update() { "$repo/tools/wsos" update "$host" --check "$url/" --port-offset "$((HOST_PORT + 1000))" "$@" 2>&1; }
 
-if out=$(update --base "$work/broken"); then fail "негодная база прошла wsos dev test: $out"; fi
+# Ответа не будет: ждать его четверть часа, как у исправной базы, незачем.
+if out=$(WSOS_DEV_APP_TIMEOUT=240 update --base "$work/broken"); then fail "негодная база прошла wsos dev test: $out"; fi
 grep -q "does not work on the new base; $host is not touched" <<<"$out" || fail "причина не названа: $(tail -20 <<<"$out")"
 [[ $(get) == "v1 old" ]] || fail "сервер изменился: $(get)"
 echo "ok   негодная база: остановлена на wsos dev test, сервер не тронут"
@@ -146,4 +153,30 @@ echo "ok   новая база: приложение прежнее, серве�
 
 out=$(update --base "$work/fixed") || fail "второе обновление: $out"
 grep -q "nothing to update" <<<"$out" || fail "второе обновление: $out"
+echo "ok   второй раз обновлять нечего"
+
+# Ядро — то же самое с лишним разделом: сумма другая, сборки не нужно.
+echo own >"$work/own.txt"
+objcopy --add-section .wsos.test="$work/own.txt" "$work/server.kernel" "$work/own.kernel"
+own=$(sha256sum "$work/own.kernel" | cut -c1-16)
+truncate -s 64M "$work/site.img" # меньше FAT32 не бывает
+mformat -i "$work/site.img" -F ::
+echo "site of the release" >"$work/CHECK.TXT"
+mcopy -i "$work/site.img" "$work/CHECK.TXT" ::CHECK.TXT
+site() { curl -sf --max-time 20 "http://127.0.0.1:$HOST_PORT/CHECK.TXT"; }
+whole() { # whole КОГДА ОТВЕТ
+    answers "$2" || fail "$1: $(get)"
+    [[ $(site) == "site of the release" ]] || fail "$1: сайт выпуска не отвечает"
+    out=$(console release)
+    grep -q "^kernel: $own from the release" <<<"$out" || fail "$1: ядро не из выпуска: $out"
+}
+code v3
+out=$("$repo/tools/wsos" deploy "$host" --manifest wsos.toml --app . --base "$work/fixed" --site "$work/site.img" \
+    --kernel "$work/own.kernel" --untested --check "$url/" 2>&1) || fail "deploy с ядром и сайтом: $(tail -30 <<<"$out")"
+whole "выпуск с ядром и сайтом" "v3 fixed"
+code v4-unfinished
+out=$(update --base "$work/fixed2") || fail "update выпуска с ядром и сайтом: $(tail -30 <<<"$out")"
+grep -q "~ $package 9999.0-r0 -> 9999.1-r0" <<<"$out" || fail "разница версий не показана: $out"
+whole "после обновления" "v3 fixed2"
+echo "ok   выпуск со своим ядром и сайтом: база новая, ядро и сайт прежние"
 echo "ok   update"

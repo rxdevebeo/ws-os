@@ -556,7 +556,7 @@ impl Spec {
         let elf = fs::read(file).map_err(|e| format!("{name}: {e}"))?;
         if elf.len() > MAX_KERNEL {
             return Err(format!(
-                "{name}: {} MiB, debug data is still in it: take the .kernel file that tools/build.sh writes next to the image",
+                "{name}: {} MiB, a debug build or debug data is still in it: take the .kernel file that tools/build.sh writes next to the image with PROFILE=release",
                 elf.len() >> 20
             ));
         }
