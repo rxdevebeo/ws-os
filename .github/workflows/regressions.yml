@@ -91,10 +91,10 @@ jobs:
             scenarios: swap
             bun: true
           - area: update
-            scenarios: update,slots
+            scenarios: update
             bun: true
           - area: stop
-            scenarios: stop,readiness
+            scenarios: stop,readiness,slots
             bun: true
           # Целость данных: сбой питания посреди записи, SQLite, снимки тома.
           - area: power
