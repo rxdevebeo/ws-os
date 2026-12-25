@@ -26,7 +26,8 @@ volume-snap   full   data     -          tools/test-volume-snapshot.sh
 volume-names  full   data     -          tools/test-volume-names.sh
 db-rules      full   data     -          tools/test-db.sh rules sqlite
 db-load       full   data     -          tools/test-db.sh big cache copy
-db-power      full   data     -          tools/test-db.sh cut power
+db-cut        full   data     -          tools/test-db.sh cut
+db-power      full   data     -          tools/test-db.sh power
 volume-full   full   data     -          tools/test-volume-full.sh
 volume-damaged full  data     -          tools/test-volume-damaged.sh
 migrate       full   data     O9         tools/test-migrate.sh

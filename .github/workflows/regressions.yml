@@ -11,7 +11,8 @@ permissions:
 jobs:
   qemu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Без KVM: самые долгие группы — 25–35 минут на свободной машине.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -103,7 +104,11 @@ jobs:
             scenarios: volume-snap
             bun: true
           - area: db
-            scenarios: db-rules,db-power
+            scenarios: db-rules
+          - area: db-cut
+            scenarios: db-cut
+          - area: db-power
+            scenarios: db-power
           - area: db-load
             scenarios: db-load
           # Журнал, ключи и правила сети.

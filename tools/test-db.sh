@@ -36,9 +36,10 @@ source tools/env.sh
 export HOST_PORT=${HOST_PORT:-19780}
 source tools/qemu-server.sh
 big=768 memory=512M aside=
-vm_s=300 get_s=300 console_s=120 restore_s=600
+# load_s — запрос, который идёт рядом с выгрузкой, сбоем или другой записью.
+vm_s=300 get_s=300 load_s=60 console_s=120 restore_s=600
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] ||
-    { vm_s=7200 get_s=1200 console_s=900 restore_s=3000 big=512 memory=384M aside=64; }
+    { vm_s=7200 get_s=1200 load_s=600 console_s=900 restore_s=3000 big=512 memory=384M aside=64; }
 big=${BIG_MIB:-$big}
 aside=${ASIDE_MIB:-${aside:-$big}}
 rootfs=$(PY_APP=$PWD/userland/python-db PY_PKGS=" " tools/py-rootfs.sh) || { (($? == 3)) && echo "skip db: нет Python"; exit 0; }
@@ -97,17 +98,17 @@ last() { cut -d' ' -f3 <<<"$1"; }
 near() { curl --silent --max-time 300 "http://127.0.0.1:$((HOST_PORT + 4 + $1))$2"; }
 
 moves() {
-    while out=$(get "/sqlite?op=move&n=10&threads=2" 60 2>/dev/null) && [[ $out == ok* ]]; do
+    while out=$(get "/sqlite?op=move&n=10&threads=2" "$load_s" 2>/dev/null) && [[ $out == ok* ]]; do
         cut -d' ' -f2 <<<"$out" >>"$work/acked"
     done
 }
 
 other_load() {
-    while get "/model?seed=$RANDOM&n=200&threads=2" 60 >/dev/null 2>&1; do :; done
+    while get "/model?seed=$RANDOM&n=200&threads=2" "$load_s" >/dev/null 2>&1; do :; done
 }
 
 tearing() {
-    while get "/torn?op=write&s=2" 60 >/dev/null 2>&1; do :; done
+    while get "/torn?op=write&s=2" "$load_s" >/dev/null 2>&1; do :; done
 }
 
 restore() {
@@ -296,7 +297,7 @@ part_copy() {
     copies=$work/copies
     mkdir "$copies"
     before=$(last "$(get "/sqlite?op=sum")")
-    (for ((k = 0; k < 400; k++)); do get "/sqlite?op=move&n=10&threads=2" 60 >/dev/null || exit 1; [[ ! -e $work/copied ]] || exit 0; done) &
+    (for ((k = 0; k < 400; k++)); do get "/sqlite?op=move&n=10&threads=2" "$load_s" >/dev/null || exit 1; [[ ! -e $work/copied ]] || exit 0; done) &
     flow=$!
     WSOS_SSH_PORT=$((HOST_PORT + 1)) WSOS_SSH_KEY=$keys/client WSOS_KNOWN_HOSTS=$keys/known \
         tools/wsos backups pull wsos@127.0.0.1 "$copies" --store db || fail "выгрузка на ходу не годна"
