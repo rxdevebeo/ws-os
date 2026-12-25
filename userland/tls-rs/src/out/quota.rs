@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -297,10 +298,16 @@ impl Store {
     }
 }
 
-/// Записывает файл так, что после сбоя питания он прежний или новый.
+/// Записывает файл так, что после сбоя питания он прежний или новый. Читает его
+/// только владелец: в нём бывают ключи и письма.
 pub fn save(path: &str, data: &[u8]) -> std::io::Result<()> {
     let new = format!("{path}.new");
-    let mut f = std::fs::File::create(&new)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&new)?;
     f.write_all(data)?;
     f.sync_all()?;
     std::fs::rename(&new, path)?;

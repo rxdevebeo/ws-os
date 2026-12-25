@@ -210,7 +210,7 @@ impl Core {
         for (name, value) in &c.headers {
             headers.push((name.clone(), self.fill(value, false, customer)?));
         }
-        let keys = keys.into_iter().flat_map(|k| [percent(&k), k]).collect();
+        let keys = keys.iter().flat_map(|k| spellings(k)).collect();
         Ok(Own { headers, keys, aws })
     }
 
@@ -278,6 +278,42 @@ fn percent(key: &str) -> String {
         }
     }
     out
+}
+
+/// Ключ и записи, в которых поставщик может вернуть его в ответе: в адресе — с
+/// буквами после `%` в любом регистре, в JSON — и с `\/`, как пишет PHP.
+fn spellings(key: &str) -> Vec<String> {
+    let strict: String = key
+        .bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() || b"-_.".contains(&b) => char::from(b).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    let lower = |text: &str| {
+        let mut parts = text.split('%');
+        let mut out = parts.next().unwrap_or("").to_string();
+        for part in parts {
+            let (code, rest) = part.split_at(2);
+            out += &format!("%{}{rest}", code.to_ascii_lowercase());
+        }
+        out
+    };
+    let quoted = json(key);
+    let quoted = quoted[1..quoted.len() - 1].to_string();
+    let loose = percent(key);
+    let mut all = vec![
+        lower(&strict),
+        lower(&loose),
+        strict,
+        loose,
+        quoted.replace('/', "\\/"),
+        quoted,
+        key.to_string(),
+    ];
+    all.sort();
+    all.dedup();
+    all
 }
 
 /// Строка JSON в кавычках.
@@ -368,8 +404,16 @@ mod tests {
             own.headers,
             [("X-Key".to_string(), "1:a/b?c#d%".to_string())]
         );
-        assert!(own.keys.iter().any(|k| k == "1:a/b?c#d%"));
-        assert!(own.keys.iter().any(|k| k == "1:a%2Fb%3Fc%23d%25"));
+        for spelling in [
+            "1:a/b?c#d%",
+            "1:a%2Fb%3Fc%23d%25",
+            "1%3Aa%2Fb%3Fc%23d%25",
+            "1%3aa%2fb%3fc%23d%25",
+            "1:a\\/b?c#d%",
+        ] {
+            assert!(own.keys.iter().any(|k| k == spelling), "{spelling}");
+        }
+        assert_eq!(spellings("plain-KEY_1"), ["plain-KEY_1"]);
 
         let secret = To::Secret("url".into());
         for bad in [

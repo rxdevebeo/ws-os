@@ -375,19 +375,31 @@ fn challenge_conn(mut s: TcpStream, tokens: &Tokens) -> std::io::Result<()> {
         let mut first = head.lines().next().unwrap_or("").split_whitespace();
         let head_only = first.next() == Some("HEAD");
         let target = first.next().unwrap_or("");
+        // Тело здесь не читают: оставшись в буфере, оно стало бы следующим
+        // запросом, и ответ на него получил бы чужой клиент входной точки.
+        let is_last = head.lines().skip(1).any(|line| {
+            let (name, value) = line.split_once(':').unwrap_or((line, ""));
+            let name = name.trim();
+            name.eq_ignore_ascii_case("Transfer-Encoding")
+                || name.eq_ignore_ascii_case("Content-Length") && value.trim() != "0"
+        });
+        let close = if is_last { "Connection: close\r\n" } else { "" };
         let answer = target
             .strip_prefix(CHALLENGE)
             .and_then(|t| tokens.lock().unwrap().get(t).cloned());
         let resp = match answer {
             // HEAD — без тела: иначе тело читалось бы как следующий ответ.
             Some(a) => format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{close}\r\n{}",
                 a.len(),
                 if head_only { "" } else { a.as_str() }
             ),
-            None => String::from("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+            None => format!("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n{close}\r\n"),
         };
         s.write_all(resp.as_bytes())?;
+        if is_last {
+            return Ok(());
+        }
     }
 }
 
@@ -1158,6 +1170,32 @@ mod tests {
             std::env::temp_dir().join(format!("wsos-acme-{label}-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn a_body_is_not_the_next_request() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let tokens = Tokens::default();
+        tokens.lock().unwrap().insert("t".into(), "answer".into());
+        let get = format!("GET {CHALLENGE}t HTTP/1.1\r\nHost: a\r\n");
+        let ask = |request: String| {
+            let mut s = TcpStream::connect(address).unwrap();
+            s.write_all(request.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let _ = challenge_conn(listener.accept().unwrap().0, &tokens);
+            let mut out = Vec::new();
+            // Непрочитанное тело сервер сбрасывает вместе с соединением.
+            let _ = s.read_to_end(&mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let two = ask(format!("{get}\r\n{get}Content-Length: 0\r\n\r\n"));
+        assert_eq!(two.matches("\r\n\r\nanswer").count(), 2, "{two}");
+        for header in ["Content-Length: 9", "content-length : 9", "Transfer-Encoding: chunked"] {
+            let one = ask(format!("{get}{header}\r\n\r\n{get}\r\n"));
+            assert_eq!(one.matches("HTTP/1.1 ").count(), 1, "{header}: {one}");
+            assert!(one.contains("Connection: close\r\n"), "{one}");
+        }
     }
 
     fn self_signed() -> (Vec<u8>, Vec<u8>) {

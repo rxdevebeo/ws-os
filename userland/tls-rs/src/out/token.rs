@@ -811,7 +811,7 @@ mod tests {
             own.headers,
             [("Authorization".to_string(), "Bearer t4".to_string())]
         );
-        assert_eq!(own.keys, ["t4", "t4"]);
+        assert_eq!(own.keys, ["t4"]);
         // Простаивающий токен не обновляется: пятого ответа у сервера нет.
         lock(&core.tokens.0[0].held).as_mut().unwrap().used = false;
         age(&core, 3400);

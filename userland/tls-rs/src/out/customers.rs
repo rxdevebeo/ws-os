@@ -208,43 +208,74 @@ impl Core {
         let lane = id.bytes().fold(0usize, |n, b| n.wrapping_mul(31) + usize::from(b)) % LANES;
         let _turn = lock(&self.customers.lanes[lane]);
         // Пока ждали, токен обновил другой запрос, и refresh token мог смениться.
+        // Хост запроса уже выбран: ключ, сохранённый с другим хостом, туда не идёт.
+        let changed = || Denied::new(409, "the key of this customer has changed").retry(1);
+        let asked = own;
         let own = self.customer(c, id)?;
+        if own.host != asked.host {
+            return Err(changed());
+        }
         if own.kind != Kept::Refresh {
             return Ok(own.key);
         }
         if let Some(text) = valid(&own.key) {
             return Ok(text);
         }
+        // Пока идёт запрос к поставщику, клиент может войти заново или другой
+        // клиент — занять номер: его запись не трогают. На томе может лежать и
+        // прежний токен, если новый не записался.
+        let stored = lock(&self.customers.unsaved).get(&name).map(|(old, _)| old.clone());
+        let is_same = |now: Option<&Customer>| {
+            now.is_some_and(|now| {
+                now.kind == own.kind
+                    && now.host == own.host
+                    && (now.key == own.key || stored.as_ref() == Some(&now.key))
+            })
+        };
         let fields = [("grant_type", "refresh_token"), ("refresh_token", own.key.as_str())];
         match self.issue(rule, &fields) {
             Ok(got) => {
                 let mut kept = own.key.clone();
                 if let Some(new) = got.refresh.as_ref().filter(|new| **new != own.key) {
                     kept = new.clone();
-                    let mut stored = String::new();
+                    let mut old = None;
                     let saved = self.customers(c, |list| {
-                        let mut list = list.clone();
-                        // Клиента могли удалить, пока шёл запрос.
-                        if let Some(own) = list.get_mut(id) {
-                            stored = std::mem::replace(&mut own.key, new.clone());
+                        if !is_same(list.get(id)) {
+                            return Ok((false, None));
                         }
-                        Ok(((), Some(list)))
+                        let mut list = list.clone();
+                        if let Some(own) = list.get_mut(id) {
+                            old = Some(std::mem::replace(&mut own.key, new.clone()));
+                        }
+                        Ok((true, Some(list)))
                     });
                     // Не записалось — владельцу уже сказано; токен хотя бы в
                     // памяти, а записать попробует следующее обновление.
                     let mut unsaved = lock(&self.customers.unsaved);
-                    match saved {
-                        Ok(()) => unsaved.remove(&name),
-                        Err(_) => unsaved.insert(name.clone(), (stored, new.clone())),
+                    match (&saved, old) {
+                        (Err(_), Some(old)) => unsaved.insert(name.clone(), (old, new.clone())),
+                        (Err(_), None) => None,
+                        (Ok(_), _) => unsaved.remove(&name),
                     };
                     drop(unsaved);
+                    if matches!(saved, Ok(false)) {
+                        return Err(changed());
+                    }
                 }
                 self.keep_access(name, &got, kept);
                 Ok(got.access)
             }
             Err(Refusal::Refused(e)) => {
                 say!("{}: customer {id}: {e}: must sign in again", c.name);
-                self.remove_customer(c, id)?;
+                let is_removed = self.customers(c, |list| {
+                    let mut new = list.clone();
+                    let is_removed = is_same(list.get(id)) && new.remove(id).is_some();
+                    Ok((is_removed, is_removed.then_some(new)))
+                })?;
+                if !is_removed {
+                    return Err(changed());
+                }
+                lock(&self.customers.access).remove(&name);
                 Err(Denied::new(401, "the customer must sign in again"))
             }
             Err(Refusal::Failed(e)) => {
@@ -683,6 +714,62 @@ mod tests {
         }
         // Место появилось — записан последний.
         assert!(super::lock(&gate.core.customers.unsaved).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Пока обновлялся токен, под тем же номером вошёл другой: его ключ не
+    /// заменяют и не удаляют, а запрос с прежним хостом его не получает.
+    #[test]
+    fn a_refresh_does_not_touch_a_new_sign_in() {
+        use super::{Customer, Kept, List};
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        let dir = scratch("customers-race");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let policy = format!(
+            "[token.t]\ngrant = \"authorization_code\"\nurl = \"http://{}/token\"\nclient_id = \"app\"\nsecret = \"k\"\n{}",
+            listener.local_addr().unwrap(),
+            rules("https://*.shops.test", "token = \"t\"")
+        );
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        for name in ["k", "s"] {
+            std::fs::write(dir.join("secrets").join(name), "secret").unwrap();
+        }
+        let core = Arc::new(test_core(&dir, &policy));
+        let own = |key: &str, host: &str| Customer {
+            host: Some(host.into()),
+            key: key.into(),
+            kind: Kept::Refresh,
+        };
+        let put = |core: &super::Core, own: Customer| {
+            let list = List::from([("u1".to_string(), own)]);
+            core.customers(&core.policy.channels[0], |_| Ok(((), Some(list)))).unwrap();
+        };
+        let (first, second) = (own("ref-1", "a.shops.test"), own("ref-b", "b.shops.test"));
+        let answers = [
+            "HTTP/1.1 200 -\r\nContent-Length: 43\r\n\r\n{\"access_token\":\"acc\",\"refresh_token\":\"r2\"}",
+            "HTTP/1.1 400 -\r\nContent-Length: 25\r\n\r\n{\"error\":\"invalid_grant\"}",
+        ];
+        let provider = std::thread::spawn({
+            let (core, second) = (core.clone(), second.clone());
+            move || {
+                for answer in answers {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let _ = stream.read(&mut [0; 4096]).unwrap();
+                    put(&core, second.clone());
+                    stream.write_all(answer.as_bytes()).unwrap();
+                }
+            }
+        });
+        let c = &core.policy.channels[0];
+        for _ in answers {
+            put(&core, first.clone());
+            assert_eq!(core.customer_key(c, "u1", &first).unwrap_err().status, 409);
+            assert_eq!(core.customer(c, "u1").unwrap(), second);
+        }
+        provider.join().unwrap();
+        // Ключ сменился ещё до обновления: к поставщику не ходят.
+        assert_eq!(core.customer_key(c, "u1", &first).unwrap_err().status, 409);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
