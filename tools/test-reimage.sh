@@ -147,5 +147,5 @@ mv "$work/release-off" "$secrets/release"
 boot
 same "снова верный образ"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -aq "EXCEPTION\|panicked" "$log" "$log".boot* && fail "ошибка в логе ядра"
+no_panic "$log" "$log".boot* || fail "ошибка в логе ядра"
 echo "ok   образ без ключа подписи выпуски не трогает: со следующим верным образом действует прежний выпуск"

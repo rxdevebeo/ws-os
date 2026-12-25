@@ -65,10 +65,10 @@ EOF
     export ROOTFS=$root MANIFEST=$work/manifest.toml SMP=${SMP:-2}
     start_server abi
     for ((i = 0; i < 45; ++i)); do
-        if grep -q 'abi-contract\[[0-9]*\]: exited with code' "$log" &&
-            grep -q 'memory-budget\[[0-9]*\]: exited with code' "$log" &&
-            grep -q 'elf-exec\[[0-9]*\]: exited with code' "$log" &&
-            grep -q 'elf-pie\[[0-9]*\]: exited with code' "$log"; then
+        if grep -aq 'abi-contract\[[0-9]*\]: exited with code' "$log" &&
+            grep -aq 'memory-budget\[[0-9]*\]: exited with code' "$log" &&
+            grep -aq 'elf-exec\[[0-9]*\]: exited with code' "$log" &&
+            grep -aq 'elf-pie\[[0-9]*\]: exited with code' "$log"; then
             break
         fi
         kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился"
@@ -90,7 +90,7 @@ EOF
         END { exit bad || !high || !low }' <<<"$ids" || fail "номера процессов у оборота: $ids"
     echo 'ok   номера процессов и потоков проходят оборот'
     # Код 0: по умолчанию — конец, с restart_always — новый запуск.
-    exits() { grep -c "$1\[[0-9]*\]: exited with code 0" "$log" || true; }
+    exits() { grep -ac "$1\[[0-9]*\]: exited with code 0" "$log" || true; }
     for ((i = 0; i < 20 && $(exits exits-again) < 2; ++i)); do sleep 1; done
     (($(exits exits-again) >= 2)) || fail "restart_always не поднял программу после кода 0"
     [[ $(exits exits-once) == 1 ]] || fail "программа с кодом 0 запущена снова без restart_always"

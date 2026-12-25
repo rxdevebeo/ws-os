@@ -31,6 +31,7 @@ for ((i = 0; i < 240; i++)); do
     grep -aq "native modules listening" "$log" && break
     sleep 1
 done
+log_has "native modules listening" || fail "программа не запустилась"
 list=$(curl --silent --fail --retry 20 --retry-delay 1 --retry-all-errors --max-time 10 "$app/list") || fail "программа не отвечает: $(grep -a 'app\[' "$log" | tail -4)"
 bad=0
 for name in $list; do
@@ -45,6 +46,6 @@ for name in $list; do
     fi
 done
 denied=$(grep -a "denied\|not in the profile\|unknown syscall" "$log" | grep -v metrics: | head -5 || true)
-[[ -z $denied ]] || echo "отказы ядра: $denied"
+[[ -z $denied ]] || fail "отказы ядра: $denied"
 ((bad == 0)) || fail "не работают модулей: $bad"
 echo "ok   нативные модули npm: $(wc -w <<<"$list"), профиль bun без добавок"

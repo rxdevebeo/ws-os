@@ -30,6 +30,7 @@ for cpu in 1 0; do
         kill -0 "$vm" 2>/dev/null || fail "машина не загрузилась"
         sleep 1
     done
+    log_has "stage 1 complete" || fail "машина не загрузилась за 120 с"
     sleep 5
     # Банк 1: VAL, UC, EN, PCC; MCG_STATUS: MCIP, RIPV.
     tools/qmp.py "127.0.0.1:$port" human-monitor-command \

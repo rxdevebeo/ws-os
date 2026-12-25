@@ -19,6 +19,8 @@ cd "$(dirname "$0")/.."
 export PROFILE=${PROFILE:-release}
 stand=volume app_js=volume.js app_manifest=manifests/volume.toml app_probe=/volume
 source tools/hetzner-stand.sh
+# Ключ rescue-системы закрепляет tools/hetzner.sh rescue.
+rescue_known=${XDG_CACHE_HOME:-$HOME/.cache}/wsos/rescue_known_hosts
 MB=${MB:-400} # размер удаляемого файла
 mib=256       # блоков в МиБ
 
@@ -145,7 +147,7 @@ run() {
 
     # Что осталось на диске, видно только снаружи.
     tools/hetzner.sh rescue "$ip" | sed 's/^/    /'
-    out=$(ssh -F /dev/null -o ServerAliveInterval=15 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    out=$(ssh -F /dev/null -o ServerAliveInterval=15 -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile="$rescue_known" -o LogLevel=ERROR \
         -o IdentitiesOnly=yes -i "$SSH_KEY" "root@$ip" python3 -I - <<'P'
 import os
 disk = os.path.realpath(next("/dev/disk/by-id/" + n for n in os.listdir("/dev/disk/by-id") if n.startswith("scsi-0HC_Volume_")))

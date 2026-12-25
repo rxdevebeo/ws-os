@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip clock-step: нет $BUN"; exit 0; }
-tls_bin=$(tools/tls-rs.sh) || { echo "skip clock-step: терминатор на Rust не собрался"; exit 0; }
+tls_bin=$(tools/tls-rs.sh) || { (($? == 3)) || { echo "FAIL clock-step: userland/tls-rs не собирается"; exit 1; }; echo "skip clock-step: зависимости tls-rs не в кэше cargo"; exit 0; }
 source tools/env.sh
 rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=$WSOS_TARGET_DIR/rootfs-tls tools/bun-rootfs.sh)
 source tools/qemu-server.sh
@@ -166,9 +166,10 @@ as ci status </dev/null >/dev/null 2>&1 && fail "часы раньше посл�
 say 0
 for ((i = 0; i < 300; i++)); do
     # Состояние часов — в ответе команды time.
-    as client time </dev/null | grep -q "^synced with" && break
+    grep -q "^synced with" <<<"$(as client time </dev/null)" && break
     sleep 1
 done
+((i < 300)) || fail "часы не сверены: $(as client time </dev/null)"
 as client key add "$(cat "$keys/other.pub")" </dev/null >/dev/null || fail "key add при сверенных часах"
 as ci status </dev/null >/dev/null || fail "правка при сверенных часах не вернула ключ со сроком: $(as client keys </dev/null)"
 say off

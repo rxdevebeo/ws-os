@@ -21,7 +21,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip manifest-live: нет $BUN"; exit 0; }
-tls_bin=$(tools/tls-rs.sh) || { echo "skip manifest-live: терминатор на Rust не собрался"; exit 0; }
+tls_bin=$(tools/tls-rs.sh) || { (($? == 3)) || { echo "FAIL manifest-live: userland/tls-rs не собирается"; exit 1; }; echo "skip manifest-live: зависимости tls-rs не в кэше cargo"; exit 0; }
 rootfs=$(BUN=$BUN TLS_BIN=$tls_bin tools/bun-rootfs.sh)
 # Лимиты на адрес — и для шлюза NAT, с чьего адреса приходит curl.
 export WSOS_TRUST_GATEWAY=0

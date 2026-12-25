@@ -163,5 +163,5 @@ for log_file in "$log.boot1" "$log.boot2" "$log"; do
 done
 grep -aq "audit: [0-9]* [0-9]* [0-9]* rules outbound app add 10.0.2.2:$db_port" "$log.boot1" || fail "нет записи rules в журнале"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -q "EXCEPTION\|panicked" "$log" "$log.boot1" "$log.boot2" && fail "ошибка в логе ядра"
+no_panic "$log" "$log.boot1" "$log.boot2" || fail "ошибка в логе ядра"
 echo "ok   rules: изменения — в защищённом журнале, цепочка цела"

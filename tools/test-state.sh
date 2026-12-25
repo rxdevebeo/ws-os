@@ -144,5 +144,5 @@ for f in "$log.boot1" "$log"; do
 done
 [[ $(grep -ac "audit: [0-9]* [0-9]* [0-9]* state applied" "$log.boot1") == 3 ]] || fail "записей state в журнале: $(grep -a "state applied" "$log.boot1")"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -aq "EXCEPTION\|panicked" "$log" "$log.boot1" && fail "ошибка в логе ядра"
+no_panic "$log" "$log.boot1" || fail "ошибка в логе ядра"
 echo "ok   state: по одной записи в журнале на файл, цепочка цела"

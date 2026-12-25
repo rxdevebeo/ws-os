@@ -221,5 +221,5 @@ console time | grep -q 'follows the RTC' || fail "time без серверов: 
 echo "ok   серверов нет: время по RTC, расхождение $off мс"
 
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
+no_panic "$work"/*.log || fail "ошибка в логе ядра"
 true

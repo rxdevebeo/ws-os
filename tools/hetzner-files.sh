@@ -35,14 +35,17 @@ D=${D:-20}
 COLD=${COLD:-80}
 ROUNDS=${ROUNDS:-4}
 REPS=${REPS:-2}
+known=$work/ssh/linux_known_hosts
 out=${OUT:-out/bench/files-$(date +%Y%m%d-%H%M)}
 
 host_ip() { hapi GET "/servers?label_selector=$label&name=$1" | field "d['servers'][0]['public_net']['ipv4']['ip']"; }
+# Система на адресе сменилась по команде сценария — ключ хоста у неё новый.
+forget_host() { ssh-keygen -q -R "$1" -f "$known" >/dev/null 2>&1 || true; }
 on() {
     local h=$1
     shift
-    ssh -F /dev/null -o ServerAliveInterval=15 -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 "root@$h" "$@"
+    ssh -F /dev/null -o ServerAliveInterval=15 -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile="$known" -o LogLevel=ERROR -o ConnectTimeout=10 "root@$h" "$@"
 }
 ubuntu() { # ubuntu ИМЯ ТИП... — сервер Ubuntu с нашим ключом
     local name=$1 fp key t reply
@@ -68,6 +71,7 @@ ready() {
 
 stand_up() {
     up
+    rm -f "$known"
     local type server gen i
     type=$(hapi GET "/servers?label_selector=$label" | field "d['servers'][0]['server_type']['name']")
     ubuntu wsos-files-linux "$type"
@@ -148,6 +152,7 @@ rebuild_linux() { # rebuild_linux ИМЯ
     hapi POST "/servers/$id/actions/rebuild" '{"image":"ubuntu-24.04"}' >/dev/null
     sleep 20
     for _ in $(seq 60); do
+        forget_host "$addr" # до переустановки могла ответить прежняя система
         [[ $(on "$addr" 'lsb_release -is; systemctl is-system-running --wait' 2>/dev/null | head -1) == Ubuntu ]] && { setup_linux "$addr"; return; }
         sleep 5
     done

@@ -361,6 +361,8 @@ if part image; then
     out=$(deliver "$image_host") && fail "secrets-send с чужим отпечатком: $out"
     out=$(deliver "$(host_of)") || fail "secrets-send: $out"
     grep -q "запасной ключ не забран" <<<"$out" || fail "secrets-send: $out"
+    out=$(deliver "$image_host") && fail "secrets-send: закреплён не тот ключ, что в отпечатке: $out"
+    grep -q "закреплён $(host_of), ожидался" <<<"$out" || fail "secrets-send, закреплённый ключ: $out"
     wait_log "token: 6 bytes" 30 || fail "программа после vault reset: $(shown)"
     log_has "audit: journal on" || fail "журнал после secrets-send: $(shown)"
     reboot
@@ -447,5 +449,5 @@ if part none; then
     echo "ok   без TPM: секреты образа, status говорит; tpm = \"required\" — программ нет"
 fi
 cp "$log" "$work/boot$n.log"
-grep -l "EXCEPTION\|panicked" "$work"/boot*.log && fail "ошибка в логе ядра"
+no_panic "$work"/boot*.log || fail "ошибка в логе ядра"
 echo "ok   sealing: загрузок $n"

@@ -175,6 +175,6 @@ echo "ok   остановка с неисправным /db: предупреж�
 
 off
 cp "$log" "$work/boot$n.log"
-grep -l "EXCEPTION\|panicked" "$work"/boot*.log && fail "ошибка в логе ядра"
+no_panic "$work"/boot*.log || fail "ошибка в логе ядра"
 rm -rf "$work"
 echo "ok   save-faults"

@@ -35,3 +35,13 @@ log_lacks() {
         sleep 1
     done
 }
+
+# no_panic ЛОГ... — в логах нет сбоя ядра; найденное печатается. `-a`: из-за
+# байта не из UTF-8 grep без него назвал бы лог двоичным, а строку не показал.
+# Конвейер с `grep -q` не годится: под pipefail найденное читалось бы как отказ.
+no_panic() {
+    local bad
+    cat -- "$@" >/dev/null || return 1
+    bad=$(cat -- "$@" | grep -av "the previous boot ended with a kernel failure" | grep -a "EXCEPTION\|panicked" | head -n 5 || true)
+    [[ -z $bad ]] || { printf '%s\n' "$bad" >&2; return 1; }
+}

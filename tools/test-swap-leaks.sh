@@ -61,6 +61,7 @@ for ((i = 0; i < 300; i++)); do
     curl --silent --fail --max-time 5 "$app/" >/dev/null && break
     sleep 1
 done
+((i < 300)) || fail "приложение не отвечает"
 generation=0
 swap() { # swap ВЕРСИЯ
     local out

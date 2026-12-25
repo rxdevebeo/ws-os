@@ -155,5 +155,5 @@ log_lacks 'vmgenid: VM generation\|rebooting\|restored from a snapshot' || fail 
 stop
 echo "ok   возврат к снимку через $age с: часы отставали на $late с, догнали без перезагрузки"
 
-cat "$work"/*.log | grep -q "EXCEPTION\|panicked" && fail "ошибка в логе ядра"
+no_panic "$work"/*.log || fail "ошибка в логе ядра"
 true

@@ -192,18 +192,27 @@ deploy)
     pin
     # В образе — секреты (ключи SSH, TLS, vault/key): файл только владельцу,
     # а не 0644 для всех пользователей сервера (аудит 2026-12-16, H14).
-    remote "umask 077; rm -f /dev/shm/wsos.img; cat >/dev/shm/wsos.img" <"$img"
-    remote "echo '$sum  /dev/shm/wsos.img' | sha256sum -c --quiet" || { echo "SHA-256 образа на сервере не совпал" >&2; exit 1; }
+    # Каталог — со случайным именем: известное другой пользователь сервера занял
+    # бы раньше ссылкой или своим файлом.
+    at=$(remote 'umask 077; find /dev/shm -maxdepth 1 -name "wsos-image.*" -type d -user "$(id -un)" -exec rm -rf {} +; mktemp -d /dev/shm/wsos-image.XXXXXXXXXX')
+    [[ $at =~ ^/dev/shm/wsos-image\.[A-Za-z0-9]{10}$ ]] || { echo "каталог на сервере не создан: '$(head -c 200 <<<"$at" | tr -cd '[:print:]')'" >&2; exit 1; }
+    remote "umask 077; cat >$at/wsos.img" <"$img"
+    remote "echo '$sum  $at/wsos.img' | sha256sum -c --quiet" || { echo "SHA-256 образа на сервере не совпал" >&2; exit 1; }
     # Подготовка chroot в tmpfs и запуск записи отдельным сеансом: сеанс SSH
     # завершается до того, как процессы будут остановлены.
-    remote "$sudo sh -s -- '$disk' '$size'" <<'EOF'
+    remote "$sudo sh -s -- '$disk' '$size' '$at'" <<'EOF'
 set -eu
-disk=$1 size=$2
-r=/dev/shm/wsos-root
+umask 077
+disk=$1 size=$2 at=$3
 test -b "$disk"
-[ "$(stat -c %s /dev/shm/wsos.img)" = "$size" ]
-for m in "$r/proc" "$r/dev"; do umount "$m" 2>/dev/null || true; done
-rm -rf "$r"
+[ "$(stat -c %s "$at/wsos.img")" = "$size" ]
+# Остаток прерванной записи: каталог root, а не чужой с таким же именем. Пока
+# /dev не отмонтирован, удалять нельзя: это /dev самой системы.
+for old in $(find /dev/shm -maxdepth 1 -name 'wsos-root.*' -type d -user root); do
+    for m in "$old/proc" "$old/dev"; do umount "$m" 2>/dev/null || true; done
+    rm -rf --one-file-system "$old"
+done
+r=$(mktemp -d /dev/shm/wsos-root.XXXXXXXXXX)
 mkdir -p "$r/bin" "$r/proc" "$r/dev"
 for b in sh dd cmp sync sleep; do
     p=$(command -v "$b")
@@ -213,7 +222,8 @@ for b in sh dd cmp sync sleep; do
         cp -L "$f" "$r$f"
     done
 done
-mv /dev/shm/wsos.img "$r/wsos.img"
+mv "$at/wsos.img" "$r/wsos.img"
+rmdir "$at"
 cat >"$r/run.sh" <<RUN
 #!/bin/sh
 say() { echo "<3>wsos-deploy: \$*" >/dev/kmsg 2>/dev/null || :; }

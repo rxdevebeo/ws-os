@@ -140,7 +140,10 @@ for case in "${cases[@]}"; do
         log_has "wsos-out: app: port 7001" || fail "шлюз не запустился"
     fi
     for ((i = 0; i < 60; i++)); do grep -aq "machine is up" "$log" && break; sleep 1; done
-    log_has "wsos dev: open $url/" || fail "wsos dev не назвал адрес $url/"
+    log_has "machine is up" || fail "машина не запустилась"
+    # Сайт с именем спрашивают по имени: оно ведёт на рабочий сервер, а не сюда.
+    log_has "wsos dev: \(open $url\|ask the site by its name: .*:127\.0\.0\.1 ${url%%:*}://[^:/]*:${url##*:}\)/" ||
+        fail "wsos dev не назвал адрес $url/"
     report=$("$repo/tools/wsos" dev report 2>&1) || fail "dev report: $report"
     ! tr -d '\r' <"$log" | grep -a "outside profile\|EXCEPTION\|panic" || fail "отказ в логе"
     stop

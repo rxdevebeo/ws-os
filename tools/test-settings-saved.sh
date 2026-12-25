@@ -187,6 +187,6 @@ says "no data volume: only the release disk holds the revocation"
 echo "ok   без тома: status помнит о карантине, отзыв предупреждает об одной копии"
 
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -l "EXCEPTION\|panicked" "$work"/boot*.log "$log" && fail "ошибка в логе ядра"
+no_panic "$work"/boot*.log "$log" || fail "ошибка в логе ядра"
 rm -rf "$work"
 echo "ok   settings-saved"

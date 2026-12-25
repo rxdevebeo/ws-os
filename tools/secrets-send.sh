@@ -17,7 +17,7 @@
 # первой загрузке: он в логе последовательной консоли, строка «host key
 # ed25519». Сверка обязательна: по этому соединению уходят секреты. Ключ
 # закрепляется в WSOS_KNOWN_HOSTS (~/.config/wsos/ssh/known_hosts), дальше
-# отпечаток не нужен. WSOS_SSH_KEY — ключ входа (роль admin), WSOS_SSH_PORT — порт.
+# отпечаток не нужен, а заданный сверяется с закреплённым. WSOS_SSH_KEY — ключ входа (роль admin), WSOS_SSH_PORT — порт.
 set -euo pipefail
 
 host=${1:-}
@@ -44,6 +44,13 @@ if ! ssh-keygen -F "$name" -f "$known" >/dev/null 2>&1; then
         { echo "ключ хоста $name: ${got:-нет ответа}, ожидался $HOST_FINGERPRINT — отказ" >&2; exit 1; }
     mkdir -p "$(dirname "$known")"
     cat "$scan" >>"$known"
+elif [[ -n ${HOST_FINGERPRINT:-} ]]; then
+    # Закреплён мог быть и ключ прежней машины на этом адресе.
+    got=$(ssh-keygen -l -F "$name" -f "$known" 2>/dev/null | awk '/ED25519/ { print $3; exit }')
+    [[ $got == "$HOST_FINGERPRINT" ]] || {
+        echo "ключ хоста $name: закреплён ${got:-другой}, ожидался $HOST_FINGERPRINT — отказ (забыть прежний: ssh-keygen -R '$name' -f '$known')" >&2
+        exit 1
+    }
 fi
 
 console() {

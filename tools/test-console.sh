@@ -234,5 +234,5 @@ json status status
 [[ $(field 'v["boot_id"]') != "$boot_id" ]] || fail "boot_id не сменился"
 python3 -I tools/audit-verify.py "@$secrets/audit/key" "$log.1" >/dev/null || fail "журнал"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -aq "EXCEPTION\|panicked" "$log.1" "$log" && fail "ошибка в логе ядра"
+no_panic "$log.1" "$log" || fail "ошибка в логе ядра"
 echo "ok   перезагрузка: новый boot_id"

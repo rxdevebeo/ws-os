@@ -470,5 +470,5 @@ fi
 
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cat "$log".boot* "$log" >"$work/all.log"
-grep -q "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"
+no_panic "$work/all.log" || fail "ошибка в логе ядра"
 echo "ok   migrate"

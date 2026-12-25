@@ -262,7 +262,7 @@ wait_log "boot: WARNING: the previous boot ended with a kernel failure .*ap-pani
 echo "ok   паника на другом ядре: отчёт записал CPU 0 по NMI, после загрузки он в логе"
 export DATA_DISK=$data
 
-cat "$log" "$log.boot1" "$log.boot2" "$log.boot3" | grep -v "the previous boot ended with a kernel failure" | grep -q "EXCEPTION\|panicked" && fail "ошибка в логе ядра"
+no_panic "$log" "$log.boot1" "$log.boot2" "$log.boot3" || fail "ошибка в логе ядра"
 true
 
 # Метки времени файлов: на том пишутся после подтверждения загрузки (до него —

@@ -11,6 +11,8 @@
 #   - то же при загрузке: на диск выпусков записал другой образ, у которого
 #     ключ кода — рабочий; слот не загружен, работает образ;
 #   - unrestricted в выпуске при образе без него — слот не загружен;
+#   - выпуск без тома (volume = false) под отозванным ключом, отзыв которого
+#     есть только на томе: слот не загружен;
 #   - откат в слот, подписанный отозванным ключом: слот отброшен при
 #     загрузке, работает выпуск запасного.
 set -euo pipefail
@@ -72,6 +74,9 @@ sign() { # sign КЛЮЧ ФАЙЛ → ФАЙЛ.КЛЮЧ.sig
     ssh-keygen -q -Y sign -f "$keys/$1" -n wsos-release "$2" </dev/null
     mv "$2.sig" "$2.$1.sig"
 }
+sed 's/^volume = true/volume = false/; s/program.v2/program.novol/' "$work/v2.toml" >"$work/novol.toml"
+wsos_bundle "$work/novol.img" --rootfs "$work/rel" --manifest "$work/novol.toml" >/dev/null
+sign release "$work/novol.img"
 sign release "$work/v2.img"
 sign release "$work/v3.img"
 sign spare "$work/v3.img"
@@ -183,7 +188,20 @@ wait_log "release: ERROR: .*$why" 5 || fail "unrestricted в выпуске за
 grep -aq "user: v2\[" "$log" && fail "запущена программа unrestricted"
 echo "ok   выпуск с unrestricted при образе без него не загружается"
 
-export MANIFEST=$work/factory.toml RELEASE_DISK=$releases DATA_DISK=$work/data.img
+# Диск выпусков, где отзыва нет, а действует выпуск без тома: понадобится, когда
+# ключ отзовут.
+export MANIFEST=$work/factory.toml
+# В другом слоте этого диска так и лежит выпуск, который сервер не принимал.
+foreign="release set of this server did not accept it"
+WSOS_EXPECT_ERROR=$foreign boot
+store novol release || fail "release set novol: $out"
+reboot
+wait_log "release: slot .: release .*trial boot 1 of 2" 30 || fail "novol не пробуется: $(grep -a 'release' "$log")"
+runs novol || fail "программа выпуска без тома не запущена"
+out=$(console release confirm </dev/null) || fail "release confirm novol: $out"
+log_settled
+
+export RELEASE_DISK=$releases DATA_DISK=$work/data.img
 boot
 wait_log "release: slot B: release .*signature ok" 30 || fail "принятый выпуск ключа кода не загружен: $(grep -a 'release' "$log")"
 runs v2 || fail "программа принятого выпуска ключа кода не запущена"
@@ -242,8 +260,18 @@ store v2 release && fail "после перезагрузки выпуск от�
 grep -q "signed by a revoked key" <<<"$out" || fail "после перезагрузки: $out"
 echo "ok   отзыв пережил перезагрузку; откат в слот отозванного ключа — слот отброшен, работает выпуск запасного"
 
+log_settled
+export RELEASE_DISK=$work/releases2.img
+why="it runs without the volume and is signed by the key $work_fp revoked on the volume"
+WSOS_EXPECT_ERROR="$why\|$foreign" boot
+wait_log "release: ERROR: .*runs without the volume and is signed by the key" 30 ||
+    fail "выпуск без тома под отозванным ключом загружен: $(grep -a 'release' "$log")"
+runs factory || fail "вместо выпуска под отозванным ключом не работает образ"
+grep -aq "user: novol\[" "$log" && fail "запущена программа выпуска под отозванным ключом"
+echo "ok   выпуск без тома под отозванным ключом не загружается, хотя диск выпусков отзыв потерял"
+
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 cat "$log".boot* "$log" >"$work/all.log"
 grep -aq "audit: [0-9]* [0-9]* [0-9]* release working release key $work_fp revoked" "$work/all.log" || fail "отзыва нет в журнале"
-grep -q "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"
+no_panic "$work/all.log" || fail "ошибка в логе ядра"
 echo "ok   release-key: отзыв в защищённом журнале, паник нет"

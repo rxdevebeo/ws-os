@@ -16,7 +16,7 @@ source tools/log.sh
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip notify: нет $BUN"; exit 0; }
 python3 -c "import cryptography" 2>/dev/null || { echo "skip notify: нет python3-cryptography"; exit 0; }
-tls_bin=$(tools/tls-rs.sh) || { echo "skip notify: шлюз не собрался"; exit 0; }
+tls_bin=$(tools/tls-rs.sh) || { (($? == 3)) || { echo "FAIL notify: userland/tls-rs не собирается"; exit 1; }; echo "skip notify: зависимости tls-rs не в кэше cargo"; exit 0; }
 source tools/env.sh
 mkdir -p out
 work=$(mktemp -d out/test-notify.XXXXXX)
@@ -201,5 +201,5 @@ wait_for 60 up || fail "после boot clear программа не запущ
 grep -a 'out: exited with code' "$work"/*.log && fail "шлюз падал"
 (($(grep -ac 'wsos-out: channels: ' "$log") == 1)) || fail "шлюз запущен дважды"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
+no_panic "$work"/*.log || fail "ошибка в логе ядра"
 true

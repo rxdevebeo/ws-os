@@ -177,8 +177,9 @@ as client config get app /app/app.conf | cmp - "$work/new.conf" || fail "нег�
 list agent
 [[ $(field 'v["proposals"][-1]["state"]') == failed ]] || fail "итог негодного конфига: $out"
 data=$work/bad.conf refused denied agent config set app /app/app.conf
+old=$n old_code=$code
 data=$work/bad.conf propose config set app /app/app.conf --no-restart
-data=/dev/null refused already client approve "$((n - 1))" "$code"
+data=/dev/null refused already client approve "$old" "$old_code"
 as agent reject "$n" >/dev/null || fail "reject"
 out=$(data=$work/bad.conf as agent propose config set app /app/none.conf) && fail "принят необъявленный файл: $out"
 echo "ok   новый конфиг: человек видит разницу до решения, ставится ровно предложенный, негодный — нет"
@@ -214,5 +215,5 @@ client=$(ssh-keygen -lf "$keys/client.pub" | awk '{print $2}')
 grep -aq "proposal.* 1 $agent proposes: restart app" "$log.1" && grep -aq "proposal.* 1 $client approves: restart app" "$log.1" ||
     fail "журнал без предложения: $(grep -a proposal "$log.1" | head -5)"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -aq "EXCEPTION\|panicked" "$log.1" "$log" && fail "ошибка в логе ядра"
+no_panic "$log.1" "$log" || fail "ошибка в логе ядра"
 echo "ok   перезагрузка снимает предложения, оба ключа — в журнале"

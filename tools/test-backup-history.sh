@@ -12,6 +12,7 @@ cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip backup-history: нет $BUN"; exit 0; }
 source tools/env.sh
+source tools/log.sh
 mkdir -p out
 work=$(mktemp -d out/test-backup-history.XXXXXX)
 keys=$(mktemp -d)
@@ -142,5 +143,5 @@ boot a3
 [[ $(side '/count?from=1&to=100') == 15 ]] || fail "строк side после снимка: $(side '/count?from=1&to=100')"
 pull || fail "копия после возвратов"
 echo "ok   volume restore --area меняет одну область"
-cat "$work"/a*.log | grep -v "the previous boot ended with a kernel failure" | grep -q "EXCEPTION\|panicked" && fail "ошибка в логе ядра"
+no_panic "$work"/a*.log || fail "ошибка в логе ядра"
 true

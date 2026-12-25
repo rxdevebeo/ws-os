@@ -305,5 +305,5 @@ console version </dev/null >/dev/null || fail "новый ключ не дейс
 console volume snapshots </dev/null | grep -q '^base ' || fail "снимок после смены образа"
 echo "ok   образ с новым ключом: прежний не пускает, данные и снимки на месте"
 
-cat "$work"/*.log | grep -v "the previous boot ended with a kernel failure" | grep -q "EXCEPTION\|panicked" && fail "ошибка в логе ядра"
+no_panic "$work"/*.log || fail "ошибка в логе ядра"
 true

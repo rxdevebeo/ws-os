@@ -142,6 +142,9 @@ open them.
    HOST_FINGERPRINT=SHA256:… tools/secrets-send.sh HOST
    ```
 
+   If another key is already known for this address, for example of the machine
+   you replaced, nothing is sent: the script says how to forget the old key.
+
 3. Take the spare key once and keep it away from the server:
 
    ```bash

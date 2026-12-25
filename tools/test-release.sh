@@ -66,6 +66,7 @@ for ((i = 0; i < 10; i++)); do
     [[ $(value before conn_active) == 1 ]] && break
     sleep 1
 done
+((i < 10)) || fail "открыты посторонние соединения: $(value before conn_active)"
 heap_before=$(heap_floor)
 spare_before=$(value before tx_buffers_spare)
 

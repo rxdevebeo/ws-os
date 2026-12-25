@@ -110,7 +110,9 @@ seal = true
 - **WordPress, Drupal, BookStack** can be built from recipes in `tools/php/`:
   a manifest that starts `/app/wordpress/…` builds it. Updating a CMS, its
   plugins and themes from the admin page does not work, because the code is
-  read-only: update them in the release.
+  read-only: update them in the release. The same goes for the settings of
+  Drupal: `sites/default/settings.local.php` and `services.yml` are read from the
+  release only, not from `/data/drupal`.
 
 ### FrankenPHP
 

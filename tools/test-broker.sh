@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip broker: нет $BUN"; exit 0; }
-tls_bin=$(tools/tls-rs.sh) || { echo "skip broker: шлюз не собрался"; exit 0; }
+tls_bin=$(tools/tls-rs.sh) || { (($? == 3)) || { echo "FAIL broker: userland/tls-rs не собирается"; exit 1; }; echo "skip broker: зависимости tls-rs не в кэше cargo"; exit 0; }
 source tools/env.sh
 source tools/log.sh
 mkdir -p out
@@ -391,5 +391,5 @@ grep -aqF "$secret" "$work"/*.log && fail "ключ в логе"
 grep -aqF "$aws" "$work"/*.log && fail "ключ AWS в логе"
 grep -aq "token-[0-9]\|BEGIN PRIVATE" "$work"/*.log && fail "токен или ключ аккаунта в логе"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
+no_panic "$work"/*.log || fail "ошибка в логе ядра"
 echo "ok   broker"

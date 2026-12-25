@@ -142,7 +142,7 @@ curl -sS --max-time 20 "$app/stop" >/dev/null || fail "GET /stop"
 wait_log "bun\[[0-9]*\]: exited" 60 || fail "bun serve не завершился"
 served=$(tr -d '\r' <"$log" | grep -a -o "serve stopped after [0-9]*" | grep -o "[0-9]*$")
 unsupported=$(grep -a -o "unsupported syscall [0-9]*" out/test-bun-*.log | cut -d: -f2- | sort -u | tr '\n' ' ' || true)
-if grep -q "EXCEPTION\|panic" out/test-bun-*.log; then fail "ошибка в логе ядра"; fi
+no_panic out/test-bun-*.log || fail "ошибка в логе ядра"
 kill $qemu; wait $qemu 2>/dev/null || true
 
 # Два процесса одновременно: spin (цикл без системных вызовов, встроен в

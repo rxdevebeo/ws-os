@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip tls-set: нет $BUN"; exit 0; }
-tls_bin=$(tools/tls-rs.sh) || { echo "skip tls-set: терминатор на Rust не собрался"; exit 0; }
+tls_bin=$(tools/tls-rs.sh) || { (($? == 3)) || { echo "FAIL tls-set: userland/tls-rs не собирается"; exit 1; }; echo "skip tls-set: зависимости tls-rs не в кэше cargo"; exit 0; }
 rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-tls tools/bun-rootfs.sh)
 source tools/env.sh
 source tools/qemu-server.sh
@@ -147,5 +147,5 @@ awk 'NR > 1 && !/^lock order/ && $(NF-3) != 0 { bad = 1 } END { exit bad }' <<<"
 console locks order </dev/null >"$certs/locks-order.txt" || true
 echo "ok   блокировки: инверсий порядка нет, ожиданий нет; дольше всех держится $(sed -n 2p <<<"$locks" | awk '{ n = $1; for (i = 2; i <= NF - 5; i++) n = n " " $i; print n " (наибольшее удержание " $NF " мкс)" }')"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -q "EXCEPTION\|panicked" "$log" "$log.boot1" "$log.boot2" && fail "ошибка в логе ядра"
+no_panic "$log" "$log.boot1" "$log.boot2" || fail "ошибка в логе ядра"
 echo "ok   tls: смены — в защищённом журнале, цепочка цела"

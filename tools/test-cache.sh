@@ -48,6 +48,7 @@ for ((i = 0; i < 180; i++)); do
     curl --silent --fail --max-time 2 "http://127.0.0.1:$port/" >/dev/null && break
     sleep 1
 done
+((i < 180)) || fail "порт $port не отвечает"
 log_has "response cache: 1 MiB (256 frames), objects up to 256 KiB" || fail "кэш не включён: $(grep -a 'response cache' "$log" | tail -1)"
 ok "кэш включён: 1 МиБ, ответ до 256 КиБ"
 
@@ -55,6 +56,7 @@ for ((i = 0; i < 120; i++)); do
     curl --silent --fail --max-time 2 "http://127.0.0.1:$((port + 1))/" >/dev/null && break
     sleep 1
 done
+((i < 120)) || fail "порт $((port + 1)) не отвечает"
 python3 -I - "$port" <<'PY'
 import hashlib, http.client, json, sys, threading, time
 port = int(sys.argv[1])

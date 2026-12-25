@@ -136,5 +136,5 @@ for log_file in "$log.boot1" "$log.boot2" "$log"; do
     python3 -I tools/audit-verify.py "$audit_key" "$log_file" >/dev/null || fail "цепочка журнала $log_file"
 done
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -q "EXCEPTION\|panicked" "$log" "$log.boot1" "$log.boot2" && fail "ошибка в логе ядра"
+no_panic "$log" "$log.boot1" "$log.boot2" || fail "ошибка в логе ядра"
 echo "ok   vault: журнал цел"

@@ -349,6 +349,10 @@ Before writing a new image, make sure the spare key is at hand: without it the
 secrets have to be sent again. Releases, including those with a new kernel, do
 not need it.
 
+After `vault reset confirm`, releases signed by the code-only key do not start
+any more: the server cannot prove which of them it had accepted. Store such a
+release again with `release set`.
+
 ## Access and network
 
 | What | Command |

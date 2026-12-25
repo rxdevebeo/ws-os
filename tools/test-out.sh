@@ -16,6 +16,7 @@
 #   BURST=N  алертов во всплеске (50000; без KVM — 3000: около 70 в секунду)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tools/log.sh
 export HOST_PORT=${HOST_PORT:-18580} FIRMWARE=${FIRMWARE:-bios}
 if [[ -z ${BURST:-} ]]; then
     [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] && BURST=50000 || BURST=3000
@@ -36,7 +37,7 @@ if [[ ${1:-} != inside ]]; then
     unshare -Urnm true 2>/dev/null || { echo "skip out: нет пространств имён пользователя"; exit 0; }
     BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
     [[ -x $BUN ]] || { echo "skip out: нет $BUN"; exit 0; }
-    tls_bin=$(tools/tls-rs.sh) || { echo "skip out: шлюз не собрался"; exit 0; }
+    tls_bin=$(tools/tls-rs.sh) || { (($? == 3)) || { echo "FAIL out: userland/tls-rs не собирается"; exit 1; }; echo "skip out: зависимости tls-rs не в кэше cargo"; exit 0; }
     source tools/env.sh
     mkdir -p out
     work=$PWD/$(mktemp -d out/test-out.XXXXXX)
@@ -413,5 +414,5 @@ echo "ok   подпись входящего: верная принята, по�
 
 grep -aqF -f "$work/config/program/out/mail_key" "$work"/*.log && fail "ключ в логе"
 grep -a 'out: exited with code' "$work"/*.log && fail "шлюз падал"
-grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
+no_panic "$work"/*.log || fail "ошибка в логе ядра"
 echo "ok   out"

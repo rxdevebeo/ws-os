@@ -155,16 +155,17 @@ if [[ -n ${ROOTFS:-} || -n ${SECRETS:-} || -n $manifest ]]; then
     RAMDISK=$bundle
 fi
 
-source tools/build-id.sh
-cargo --config kernel/mitigations.toml build -p wsos-kernel --target x86_64-unknown-none --profile "$PROFILE" \
-    --target-dir "$WSOS_TARGET_DIR" \
-    "${platform_flags[@]}" ${FEATURES:+--features "$FEATURES"}
-# Ключ хоста SSH встроен в ядро, а секреты — в образ: эти файлы только для
-# владельца. Права прежнего файла остались бы, поэтому он удаляется.
+# Ключ хоста SSH встроен в ядро, а секреты — в образ: эти файлы, и сам файл
+# ядра в каталоге сборки, — только для владельца. Права прежнего файла остались
+# бы, поэтому он удаляется.
 if [[ -n ${SECRETS:-} || -n ${WSOS_SSH_HOST_KEY:-} ]]; then
     rm -f -- "$OUT" "${OUT%.img}.kernel"
     umask 077
 fi
+source tools/build-id.sh
+cargo --config kernel/mitigations.toml build -p wsos-kernel --target x86_64-unknown-none --profile "$PROFILE" \
+    --target-dir "$WSOS_TARGET_DIR" \
+    "${platform_flags[@]}" ${FEATURES:+--features "$FEATURES"}
 # Ядро без отладочных данных (их 80 МБ) — в образ и для выпуска (wsos deploy
 # --kernel). Загрузчик читает файл целиком и держит его в памяти.
 "$(rustc --print sysroot)"/lib/rustlib/*/bin/rust-objcopy --strip-all \

@@ -169,7 +169,7 @@ log_has "reader\[[0-9]*\]: data_read_only: write to /data/mine.txt refused (EACC
 echo "ok   data_read_only: задание читает файл app, а 16 способов изменить её /data и блокировка — отказ"
 
 console restart app >/dev/null || fail "restart app"
-wait_log "app\[[0-9]*\]: exited\|app\[[0-9]*\]: stopped\|app\[[0-9]*\]: killed" 60 || true
+wait_log "app\[[0-9]*\]: exited\|app\[[0-9]*\]: stopped\|app\[[0-9]*\]: killed" 60 || fail "app не остановлена"
 answers
 [[ $(get "/read?name=mine.txt") == app-data ]] || fail "после перезапуска нет своего файла"
 hidden /data/secret.txt

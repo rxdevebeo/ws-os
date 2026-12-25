@@ -9,6 +9,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
 
+# В образе — ключ хоста SSH: файлы только для владельца.
+umask 077
 bundle=out/wsos-vm
 ssh_dir=$bundle/ssh
 img=$bundle/wsos.img

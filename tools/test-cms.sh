@@ -10,6 +10,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 [[ -x $cache/dl-php/root/usr/bin/php84 ]] || { echo "skip cms: нет PHP (tools/fetch-php.sh)"; exit 0; }
+# Без KVM с ядром dev установка дольше 600 с, которые есть у задания.
+[[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || export PROFILE=${PROFILE:-release}
 source tools/qemu-server.sh
 names_here
 drupal=http://drupal.test:$((HOST_PORT + 2))

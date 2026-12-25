@@ -32,6 +32,7 @@ mkdir -p "$secrets/audit" "$secrets/release" "$keys" "$work/base/bin" "$work/bas
 ssh-keygen -q -t ed25519 -N "" -C wsos-test-host -f "$keys/host_ed25519"
 ssh-keygen -q -t ed25519 -N "" -C owner -f "$keys/client"
 ssh-keygen -q -t ed25519 -N "" -C ci -f "$keys/ci"
+ssh-keygen -q -t ed25519 -N "" -C ops -f "$keys/ops"
 cp "$keys/client.pub" "$keys/authorized_keys"
 export WSOS_SSH_DIR=$keys
 python3 -c 'import secrets; print(secrets.token_hex(32))' >"$secrets/audit/key"
@@ -81,6 +82,7 @@ audit() { # audit КОД [КЛЮЧИ] — вывод в $out
 ssh_base=(-F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
     -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes)
 console() { timeout 120 ssh "${ssh_base[@]}" -i "$keys/client" wsos@127.0.0.1 "$@"; }
+ops() { timeout 120 ssh "${ssh_base[@]}" -i "$keys/ops" wsos@127.0.0.1 "$@"; }
 ci() { timeout 120 ssh "${ssh_base[@]}" -i "$keys/ci" wsos@127.0.0.1 "$@"; }
 retry() {
     local n=$1
@@ -184,6 +186,10 @@ echo "ok   состав: wsos audit находит старое в базе и �
 # аудита 16 декабря); потом — подтверждает.
 out=$(ci release confirm </dev/null) && fail "ключ выкатки подтвердил нездоровый выпуск: $out"
 grep -q "a restricted key does not confirm it" <<<"$out" || fail "release confirm сразу после падения: $out"
+# Ключ с правом перезапуска не обходит эту проверку другой командой.
+out=$(console key add "can=restart expires=1d $(cat "$keys/ops.pub")" </dev/null) || fail "key add can=restart: $out"
+out=$(ops boot confirm </dev/null) && fail "boot confirm ключом с can=restart подтвердил нездоровый выпуск: $out"
+grep -q "confirms it with release confirm" <<<"$out" || fail "boot confirm ключом с can=restart: $out"
 confirm() { ci release confirm </dev/null >/dev/null 2>&1; }
 retry 90 confirm ||
     fail "release confirm ключом выкатки после минуты без падений: $(ci release confirm </dev/null)"
@@ -276,5 +282,5 @@ cat "$log".boot* "$log" >"$work/all.log"
 for e in "release rollback: " "keys key add role=deploy"; do
     grep -aq "audit: [0-9]* [0-9]* [0-9]* $e" "$work/all.log" || fail "нет записи журнала: $e"
 done
-grep -q "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"
+no_panic "$work/all.log" || fail "ошибка в логе ядра"
 echo "ok   layers: всё в защищённом журнале"

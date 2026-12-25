@@ -315,5 +315,5 @@ cat "$log".boot* "$log" >"$work/all.log"
 for e in "release stored $id sha256 [0-9a-f]* in slot A" "release confirmed $id sha256 [0-9a-f]* in slot A" "boot reboot from the console"; do
     grep -aq "audit: [0-9]* [0-9]* [0-9]* $e" "$work/all.log" || fail "нет записи журнала: $e"
 done
-grep -q "EXCEPTION\|panicked" "$work/all.log" && fail "ошибка в логе ядра"
+no_panic "$work/all.log" || fail "ошибка в логе ядра"
 echo "ok   releases: запись, подтверждение и перезагрузки — в защищённом журнале"

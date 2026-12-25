@@ -100,7 +100,10 @@ D=${D:-20}
 ALL_SCENARIOS="short-c48 short-c64 short-close-c48 hash-c48 asset1k-c48 asset64k-c48 shop-c48 shop-c64 short-many"
 SCENARIOS=${SCENARIOS:-$ALL_SCENARIOS}
 BUN_GLIBC=${BUN_GLIBC:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun/bun-linux-x64/bun}
-ssh_opts=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10)
+# Ключи машин стенда: у нового стенда адреса и ключи новые (up), дальше — те же.
+known=$PWD/out/bench/known_hosts
+mkdir -p "$(dirname "$known")"
+ssh_opts=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known" -o LogLevel=ERROR -o ConnectTimeout=10)
 
 hapi() {
     curl --silent --show-error --fail-with-body -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$HETZNER_API_TOKEN") \
@@ -114,6 +117,8 @@ servers() {
 }
 ip_of() { servers | awk -v n="$1" '$1 == n { print $2 }'; }
 gens() { servers | awk '$1 ~ /^wsos-bench-gen/ { print $2 }'; }
+# Система на адресе сменилась по команде сценария — ключ хоста у неё новый.
+forget_host() { ssh-keygen -q -R "$1" -f "$known" >/dev/null 2>&1 || true; }
 on() { local h=$1; shift; ssh "${ssh_opts[@]}" "root@$h" "$@"; }
 wait_ssh() {
     for _ in $(seq 60); do
@@ -145,6 +150,7 @@ up() {
     # Стенды, забытые прежними прогонами: платные.
     HETZNER_API_TOKEN=$HETZNER_API_TOKEN python3 -I tools/hetzner-sweep.py delete --hours "${HETZNER_SWEEP_HOURS:-6}" ||
         echo "ВНИМАНИЕ: уборка забытых стендов не удалась" >&2
+    [[ -n $(ip_of wsos-bench-wsos) ]] || rm -f "$known"
     # Создано наполовину (лимит, нет типа в ЦОД) — убрать созданное.
     # WS-OS и Linux — только один тип (сравнение на одинаковом железе).
     if ! { create wsos-bench-wsos "$TYPE" && { [[ ${NO_LINUX:-0} == 1 ]] || create wsos-bench-linux "$TYPE"; }; }; then
@@ -180,6 +186,7 @@ rebuild_linux() {
     hapi POST "/servers/$id/actions/rebuild" '{"image":"ubuntu-24.04"}' >/dev/null
     sleep 20
     for _ in $(seq 60); do
+        forget_host "$ip" # до переустановки могла ответить прежняя система
         [[ $(on "$ip" 'lsb_release -is; systemctl is-system-running --wait' 2>/dev/null | head -1) == Ubuntu ]] && return 0
         sleep 5
     done
@@ -243,6 +250,9 @@ setup_wsos() {
         sleep 5
     done
     curl -sf --max-time 5 "http://$ip:3000/asset/64" | wc -c
+    # Ключ WS-OS известен: он из образа.
+    forget_host "$ip"
+    echo "$ip $(cut -d' ' -f1,2 "$WSOS_SSH_DIR/host_ed25519.pub")" >>"$known"
     echo "wsos: $(on "$ip" version </dev/null), $(on "$ip" metrics </dev/null | awk '$1 == "cpus" { print $2 }') ядер"
 }
 

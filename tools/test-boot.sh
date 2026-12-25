@@ -74,7 +74,7 @@ run fault qemu-exit,fault-test \
     "triggering page fault" "EXCEPTION page fault" "cr2=0xdeadbeef000"
 # Намеренный сбой — в kernel_main: имя находится по базе из того же лога.
 if ! python3 -I tools/kernel-trace.py out/test-fault.log "$(source tools/env.sh && echo "$WSOS_TARGET_DIR")/x86_64-unknown-none/${PROFILE:-debug}/wsos-kernel" |
-    grep -A 12 "EXCEPTION page fault" | grep -q "wsos_kernel::kernel_main"; then
+    grep -aA 12 "EXCEPTION page fault" | grep -a "wsos_kernel::kernel_main" >/dev/null; then
     echo "FAIL fault: tools/kernel-trace.py не нашёл функцию, лог: out/test-fault.log"
     exit 1
 fi

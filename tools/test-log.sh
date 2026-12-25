@@ -317,5 +317,5 @@ print(len(r))') == 3 ]] || fail "журнал в NDJSON"
     echo "ok   журнал запросов: все 400, без параметров, на ходу и после перезагрузки"
 fi
 (($(console metrics | awk '$1 == "vol_errors" { print $2 }') == 0)) || fail "ошибки тома"
-grep -aq "EXCEPTION\|panicked" "$work"/*.log && fail "ошибка в логе ядра"
+no_panic "$work"/*.log || fail "ошибка в логе ядра"
 true

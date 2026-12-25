@@ -213,5 +213,5 @@ out=$(console quarantine app) || fail "quarantine: $out"
 out=$(console quarantine lift app --same-release) || fail "lift --same-release: $out"
 wait_get "$app_url/" v2
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-grep -q "EXCEPTION\|panicked" "$log" "$log.boot1" && fail "ошибка в логе ядра"
+no_panic "$log" "$log.boot1" || fail "ошибка в логе ядра"
 echo "ok   снятие переживает перезагрузку; lift --same-release"
