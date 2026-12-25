@@ -133,11 +133,25 @@ def osv(packages):
     for i in range(0, len(packages), 500):
         chunk = packages[i:i + 500]
         q = {"queries": [{"package": {"ecosystem": e, "name": n}, "version": v} for e, n, v in chunk]}
-        res = http_json("https://api.osv.dev/v1/querybatch", q)
-        for pkg, r in zip(chunk, res.get("results", [])):
-            ids = [v["id"] for v in r.get("vulns", [])]
-            if ids:
-                found[pkg] = ids
+        left = list(zip(chunk, q["queries"]))
+        # Длинный ответ приходит страницами, короткий — не «чисто».
+        for _ in range(50):
+            res = http_json("https://api.osv.dev/v1/querybatch", {"queries": [one for _, one in left]})
+            results = res.get("results", [])
+            if len(results) != len(left):
+                raise RuntimeError(f"api.osv.dev: {len(results)} ответов на {len(left)} вопросов")
+            more = []
+            for (pkg, one), r in zip(left, results):
+                ids = [v["id"] for v in r.get("vulns", [])]
+                if ids:
+                    found.setdefault(pkg, []).extend(ids)
+                if r.get("next_page_token"):
+                    more.append((pkg, {**one, "page_token": r["next_page_token"]}))
+            left = more
+            if not left:
+                break
+        else:
+            raise RuntimeError("api.osv.dev: ответ не кончается")
     return found
 
 

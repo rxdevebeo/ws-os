@@ -882,10 +882,11 @@ const CHECK_WAIT: Duration = Duration::from_secs(120);
 /// Как часто узнавать, идут ли они ещё.
 const CHECK_JOBS_EVERY: Duration = Duration::from_secs(10);
 
-/// 2xx по `url` за 5 секунд (`curl -sf`).
+/// 2xx по `url` за 5 секунд, следуя перенаправлениям: сам ответ 3xx даёт и
+/// выпуск, у которого не работает ничего, кроме входной точки.
 fn http_ok(url: &str) -> Result<bool, String> {
     let status = Command::new("curl")
-        .args(["-sf", "--max-time", "5", "-o", NULL_FILE, "--", url])
+        .args(["-sfL", "--max-redirs", "5", "--max-time", "5", "-o", NULL_FILE, "--", url])
         .stdin(Stdio::null())
         .status()
         .map_err(|e| format!("curl for --check: {e}"))?;

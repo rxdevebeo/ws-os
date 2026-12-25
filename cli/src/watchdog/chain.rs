@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 const MAX_LINE: usize = 64 * 1024;
+/// Эпоха начала загрузки не больше: каждая — один SHA-256 на ключ.
+const MAX_BOOT_EPOCH: u64 = 1_000_000;
 
 pub type Key = [u8; 32];
 type Fields = Vec<(&'static str, Val)>;
@@ -109,6 +111,8 @@ pub struct Chain {
     deadline: Instant,
     stale: bool,
     seen: HashSet<Key>,
+    /// Эпоха, с которой началась последняя загрузка с этим ключом.
+    starts: BTreeMap<String, u64>,
     boot: u64,
     key: Option<Key>,
     epoch: u64,
@@ -126,6 +130,7 @@ impl Chain {
             deadline: Instant::now() + timeout,
             stale: false,
             seen: HashSet::new(),
+            starts: BTreeMap::new(),
             boot: 0,
             key: None,
             epoch: 0,
@@ -330,19 +335,24 @@ impl Chain {
     }
 
     fn start(&mut self, body: &[u8], tag: Key, epoch: u64, text: &str, mut timing: Fields, offset: u64) {
-        if epoch > 1 {
+        // После `audit rekey` загрузка продолжает эпохи ключа с тома.
+        if epoch > MAX_BOOT_EPOCH {
             self.fail("invalid_boot_epoch", offset, vec![("epoch", Val::Num(epoch))]);
             return;
         }
         let found = self.keys.iter().find_map(|(id, initial)| {
-            let key = if epoch == 1 { evolve(initial) } else { *initial };
+            let key = (0..epoch).fold(*initial, |key, _| evolve(&key));
             matches(&key, &[0; 32], body, &tag).then(|| (id.clone(), key))
         });
         let Some((id, key)) = found else {
             self.fail("boot_hmac_mismatch", offset, vec![]);
             return;
         };
-        if !self.seen.insert(tag) {
+        // Эпохи ключа от загрузки к загрузке не убывают: меньшая —
+        // копия старого журнала или ключ, взятый со старого диска.
+        let last = self.starts.insert(id.clone(), epoch).unwrap_or(0);
+        if !self.seen.insert(tag) || epoch < last {
+            self.starts.insert(id, epoch.max(last));
             self.fail("replayed_boot", offset, vec![]);
             return;
         }
@@ -499,6 +509,23 @@ mod tests {
 
     fn chain() -> Chain {
         Chain::new(&[KEY, NEXT], Duration::from_secs(60))
+    }
+
+    /// После `audit rekey` загрузки продолжают эпохи ключа с тома.
+    #[test]
+    fn boots_after_a_rekey() {
+        let boot = |epoch: u64| {
+            let mut log = Log::new();
+            (log.key, log.epoch) = ((0..epoch).fold(KEY, |k, _| evolve(&k)), epoch);
+            log.add("boot", "-").add("heartbeat", "-");
+            log.text
+        };
+        let mut c = chain();
+        assert_eq!(kinds(&read(&mut c, &boot(7))), ["audit_boot", "audit_heartbeat"]);
+        assert_eq!(kinds(&read(&mut c, &boot(9))), ["audit_boot", "audit_heartbeat"]);
+        assert_eq!(kinds(&read(&mut c, &boot(8)))[0], "audit_integrity_error");
+        let far = [&b"[  1] audit: 0 1 9000000 boot - "[..], &[b'0'; 64], b"\n"].concat();
+        assert_eq!(kinds(&read(&mut chain(), &far))[0], "audit_integrity_error");
     }
 
     #[test]

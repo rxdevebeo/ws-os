@@ -150,6 +150,17 @@ pub async fn decide(
         return redirect(301, &location, &[], request, keep);
     }
 
+    // `//имя/…` шлюз и программа поняли бы по-разному (`normalize_path`).
+    // Такие пути дают опечатки в ссылках: повторить запрос с одним `/`.
+    // Негодный и с одним `/` — 400 ниже: `/\имя` браузер счёл бы за `//имя`.
+    if target.starts_with(b"//") {
+        let rest = core::str::from_utf8(target).unwrap_or("/").trim_start_matches('/');
+        let location = alloc::format!("/{rest}");
+        if server::normalize_path(location.as_bytes()).is_some() {
+            return redirect(308, &location, &[], request, keep);
+        }
+    }
+
     let Some(path) = server::normalize_path(target) else {
         return Decision::Respond(
             response(400, "Bad Request", &[], &[], request, false),

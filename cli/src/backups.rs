@@ -563,10 +563,9 @@ pub fn pull(o: &Pull, root: &Path, seconds: u64) -> Result<bool, String> {
     #[cfg(unix)]
     File::open(root).and_then(|d| d.sync_all()).map_err(|e| at(root, e))?;
     let good = about.report(&name);
-    // Негодная копия прежних не вытесняет.
-    if good {
-        prune(root, &o.steps)?;
-    }
+    // Негодная копия прежних не вытесняет: у годных свой счёт. Негодные
+    // убираются и без новой годной, иначе они заняли бы весь диск.
+    prune(root, &o.steps)?;
     Ok(good)
 }
 

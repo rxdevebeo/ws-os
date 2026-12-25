@@ -496,7 +496,8 @@ impl Http {
                 // можно, остальное — решает тот, кто просил.
                 Err(Failed::Sent(_)) if matches!(method, "GET" | "HEAD") => {
                     let deadline = limits.deadline.saturating_sub(started.elapsed());
-                    ask(Limits { deadline, ..limits }, None)?
+                    // Первый запрос мог дойти, чем бы ни кончился второй.
+                    ask(Limits { deadline, ..limits }, None).map_err(|e| Failed::Sent(e.into()))?
                 }
                 other => other?,
             },

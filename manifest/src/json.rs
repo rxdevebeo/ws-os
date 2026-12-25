@@ -119,8 +119,16 @@ impl Json {
     }
 }
 
-/// Строка JSON. Управляющие знаки — `\u00XX`, в том числе C1 и DEL: ответ
-/// безопасно показать в терминале.
+/// Знак, который не виден или меняет порядок соседних (как `hidden` в
+/// `wsos-logrec`): имя с ним выглядит в терминале другим.
+fn hidden(c: char) -> bool {
+    matches!(u32::from(c),
+        0xad | 0x61c | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff
+        | 0xfff9..=0xfffb | 0xe0000..=0xe007f)
+}
+
+/// Строка JSON. Управляющие знаки — `\u00XX`, в том числе C1 и DEL, и
+/// невидимые ([`hidden`]): ответ безопасно показать в терминале.
 fn string(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
@@ -128,8 +136,10 @@ fn string(s: &str, out: &mut String) {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+            c if c.is_control() || hidden(c) => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
             }
             c => out.push(c),
         }
@@ -140,6 +150,13 @@ fn string(s: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invisible_characters_are_escaped() {
+        let mut out = String::new();
+        string("a\u{202e}b\u{200b}\u{e0041}", &mut out);
+        assert_eq!(out, "\"a\\u202eb\\u200b\\udb40\\udc41\"");
+    }
 
     #[test]
     fn nests_and_escapes() {

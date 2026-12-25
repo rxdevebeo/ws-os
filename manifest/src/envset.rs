@@ -135,7 +135,7 @@ pub fn check(m: &Manifest, program: &str, name: &str) -> Result<(), &'static str
 /// `volume import`) внутри любой программы и читал бы её секреты (аудит
 /// 2026-12-16, H12). В манифесте подписанного выпуска — можно.
 pub fn loads_code(name: &str) -> bool {
-    const PREFIXES: [&str; 22] = [
+    const PREFIXES: [&str; 23] = [
         "LD_",
         "PYTHON",
         "PERL",
@@ -163,10 +163,22 @@ pub fn loads_code(name: &str) -> bool {
         "LUA_",
         // Модули и настройки ImageMagick: кодеки — подгружаемые библиотеки.
         "MAGICK_",
+        // Prisma: пути к библиотекам и программам своих движков.
+        "PRISMA_",
     ];
-    const NAMES: [&str; 39] = [
+    const NAMES: [&str; 46] = [
         "PATH",
         "GCONV_PATH",
+        // Подгружаемая библиотека модулей на napi-rs.
+        "NAPI_RS_NATIVE_LIBRARY_PATH",
+        // Модуль настроек Django исполняется при запуске.
+        "DJANGO_SETTINGS_MODULE",
+        // Кеши Laravel — файлы PHP, которые он подключает.
+        "APP_CONFIG_CACHE",
+        "APP_ROUTES_CACHE",
+        "APP_EVENTS_CACHE",
+        "APP_PACKAGES_CACHE",
+        "APP_SERVICES_CACHE",
         "LOCPATH",
         "HOSTALIASES",
         "NODE_OPTIONS",

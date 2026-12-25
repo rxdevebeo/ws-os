@@ -79,6 +79,7 @@ impl Manifest {
                         n.process.budget,
                         &mut out,
                     );
+                    cpu_diff(&n.process.name, o.process.budget, n.process.budget, &mut out);
                     if o.schedule != n.schedule {
                         let show = |j: &crate::Job| match &j.schedule {
                             Some(s) => format!("{s}"),
@@ -129,15 +130,20 @@ impl Manifest {
             ));
         }
         if self.tpm_required != new.tpm_required {
-            let sign = if new.tpm_required { '+' } else { '-' };
-            out.push(format!("{sign} tpm = \"required\""));
+            // Снятая защита — не сужение прав: `wsos deploy` переспросит.
+            out.push(String::from(match new.tpm_required {
+                true => "+ tpm = \"required\"",
+                false => "~ tpm = \"required\" is removed: the machine starts without the TPM",
+            }));
         }
         if self.release_target != new.release_target {
             out.push(String::from("~ release_target"));
         }
         if self.audit != new.audit {
-            let sign = if new.audit { '+' } else { '-' };
-            out.push(format!("{sign} audit journal"));
+            out.push(String::from(match new.audit {
+                true => "+ audit journal",
+                false => "~ audit journal is turned off",
+            }));
         }
         if self.network != new.network {
             out.push(String::from("~ network (addresses, gateway, dns, slaac)"));
@@ -161,7 +167,6 @@ impl Manifest {
 /// Бюджет процесса: что выросло (`+`) и что сократилось (`-`).
 fn budget_diff(name: &str, ob: crate::Budget, nb: crate::Budget, out: &mut Vec<String>) {
     for (what, a, b) in [
-        ("memory_mib", ob.memory_mib, nb.memory_mib),
         ("kernel_heap_kib", ob.kernel_heap_kib, nb.kernel_heap_kib),
         ("threads", ob.threads, nb.threads),
         ("fds", ob.fds, nb.fds),
@@ -177,8 +182,9 @@ fn budget_diff(name: &str, ob: crate::Budget, nb: crate::Budget, out: &mut Vec<S
             out.push(format!("{sign} {what} {name}: {a} -> {b}"));
         }
     }
-    // 0 — без предела: больше любого числа.
+    // 0 — без предела (у памяти — доля свободной): больше любого числа.
     for (what, a, b) in [
+        ("memory_mib", ob.memory_mib, nb.memory_mib),
         ("outbound_kib_s", ob.outbound_kib_s, nb.outbound_kib_s),
         ("response_kib_s", ob.response_kib_s, nb.response_kib_s),
         ("outbound_conns", ob.outbound_conns, nb.outbound_conns),
@@ -211,6 +217,11 @@ fn show(v: u32) -> String {
 /// Возврат — тот же процесс без прав: с ним сравнивать дальше.
 fn new_process(n: &Process, out: &mut Vec<String>) -> Process {
     out.push(format!("+ profile {}: {}", n.name, n.profile.name));
+    // Заданные лимиты: умолчания говорили бы об одном и том же у каждой.
+    // Кучу фоновой программе выбирает разбор, а не манифест.
+    let usual = crate::Budget { kernel_heap_kib: n.budget.kernel_heap_kib, ..crate::Budget::DEFAULT };
+    budget_diff(&n.name, usual, n.budget, out);
+    cpu_diff(&n.name, usual, n.budget, out);
     let mut none = n.clone();
     none.secrets.clear();
     none.outbound.clear();
@@ -536,8 +547,13 @@ fn program_diff(o: &Program, n: &Program, out: &mut Vec<String>) {
         ("control", o.control.is_some(), n.control.is_some()),
     ] {
         if a != b {
-            let sign = if b { '+' } else { '-' };
-            out.push(format!("{sign} {what} {name}"));
+            let sign = match (b, what) {
+                (true, _) => '+',
+                // Без TLS запросы идут открыто: это не сужение.
+                (false, "tls") => '~',
+                (false, _) => '-',
+            };
+            out.push(format!("{sign} {what} {name}{}", if sign == '~' { ": turned off" } else { "" }));
         }
     }
     if o.control != n.control && o.control.is_some() && n.control.is_some() {
@@ -575,6 +591,12 @@ fn program_diff(o: &Program, n: &Program, out: &mut Vec<String>) {
     }
     let (ob, nb) = (o.process.budget, n.process.budget);
     budget_diff(name, ob, nb, out);
+    cpu_diff(name, ob, nb, out);
+    instances_diff(o, n, out);
+}
+
+/// Доля процессора: у программ и заданий.
+fn cpu_diff(name: &str, ob: crate::Budget, nb: crate::Budget, out: &mut Vec<String>) {
     // cpu_percent 0 — по умолчанию ядра (все ядра без запаса): больше любого числа.
     if ob.cpu_percent != nb.cpu_percent {
         let more = |p: u32| if p == 0 { u32::MAX } else { p };
@@ -596,6 +618,10 @@ fn program_diff(o: &Program, n: &Program, out: &mut Vec<String>) {
             show(nb.cpu_percent)
         ));
     }
+}
+
+fn instances_diff(o: &Program, n: &Program, out: &mut Vec<String>) {
+    let name = &n.process.name;
     if o.instances != n.instances {
         out.push(format!(
             "~ instances {name}: {} -> {}",

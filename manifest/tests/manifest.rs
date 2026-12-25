@@ -1697,7 +1697,7 @@ fn tpm_required_needs_a_volume() {
         assert!(Manifest::parse(bad).is_err(), "{bad}");
     }
     assert_eq!(plain.rights_diff(&sealed), ["+ tpm = \"required\""]);
-    assert_eq!(sealed.rights_diff(&plain), ["- tpm = \"required\""]);
+    assert_eq!(sealed.rights_diff(&plain), ["~ tpm = \"required\" is removed: the machine starts without the TPM"]);
     assert!(
         plain
             .live_obstacles(&sealed)
@@ -1876,7 +1876,7 @@ fn rights_diff_reports_all_program_flags_and_port_rights() {
     assert_eq!(
         diff(&tls, app),
         [
-            "- tls app",
+            "~ tls app: turned off",
             "- kernel_heap_kib app: 49152 -> 2048",
             "- fds app: 4096 -> 1024"
         ]

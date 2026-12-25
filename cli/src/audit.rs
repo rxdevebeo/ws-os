@@ -218,6 +218,11 @@ fn show(
     if !list.iter().any(|c| c.layer == "app") {
         say!("  the application names no packages: only the base is checked");
     }
+    // Ни одного проверенного не по воле владельца — не «чисто».
+    if checked == 0 && list.iter().all(|c| !c.known()) {
+        say!("  nothing was checked");
+        return false;
+    }
     (if o.fixable { ready } else { open }) == 0
 }
 

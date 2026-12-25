@@ -405,7 +405,7 @@ fn normalizes_paths_like_nginx() {
     let n = |t: &str| server::normalize_path(t.as_bytes()).map(|v| String::from_utf8(v).unwrap());
     assert_eq!(n("/a/b?x=/../c").as_deref(), Some("/a/b"));
     assert_eq!(n("/%61dmin/").as_deref(), Some("/admin/"));
-    assert_eq!(n("//admin//x").as_deref(), Some("/admin/x"));
+    assert_eq!(n("/admin//x").as_deref(), Some("/admin/x"));
     assert_eq!(n("/x/./admin/.").as_deref(), Some("/x/admin/"));
     assert_eq!(n("/a/.").as_deref(), Some("/a/"));
     assert_eq!(n("/").as_deref(), Some("/"));
@@ -428,12 +428,18 @@ fn normalizes_paths_like_nginx() {
         "/admin/users/../../public",
         "/admin#x",
         "/admin?q=1#x",
+        // Программа сочла бы `x` именем сервера: `new URL("//x/admin", base)`.
+        "//x/admin/secret",
+        "///x/admin",
+        "/%2fx/admin",
+        "%2f/x/admin",
+        "//",
     ] {
         assert_eq!(n(bad), None, "{bad}");
     }
     // Обход закрытого location через кодирование не проходит.
     let m = Manifest::parse(SITES).unwrap();
-    for t in ["/%61dmin/x", "//admin/x", "/./admin/x"] {
+    for t in ["/%61dmin/x", "/.//admin/x", "/./admin/x"] {
         let path = server::normalize_path(t.as_bytes()).unwrap();
         assert_eq!(m.servers[0].route(&path).location, Some(0), "{t}");
     }

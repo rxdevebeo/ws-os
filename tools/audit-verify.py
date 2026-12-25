@@ -79,6 +79,10 @@ def main() -> int:
             continue
         seq, unix_ms, ep = int(m[1]), int(m[2]), int(m[3])
         kind, text, tag = m[4], m[5], bytes.fromhex(m[6])
+        if seq == 0 and last is not None:
+            # Перезагрузка: своя цепочка. Обрыв прежней виден по её пульсу.
+            print(f"новая загрузка после записи {last[0]}")
+            key, epoch, prev, expect = keys[0], 0, bytes(32), 0
         if seq != expect:
             print(f"разрыв: ожидалась запись {expect}, пришла {seq}")
             ok = False
@@ -95,7 +99,7 @@ def main() -> int:
             ok = False
             continue
         body = f"{seq} {unix_ms} {ep} {kind} {text}".encode()
-        if seq == 0 and len(keys) > 1:
+        if seq == 0:
             # Начало цепочки: ключ, который сходится с первой записью.
             for k in keys:
                 kk = k

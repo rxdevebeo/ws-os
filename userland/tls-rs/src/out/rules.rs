@@ -12,6 +12,9 @@ const SCALE: u64 = 1_000_000;
 /// Вложенность JSON и полей в теле.
 const MAX_DEPTH: usize = 16;
 const MAX_FIELDS: usize = 1000;
+/// Байт в пути поля JSON: каждый элемент массива хранит путь целиком, и без
+/// предела тело в 80 КиБ занимало бы десятки мегабайт.
+const MAX_PATH: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyKind {
@@ -972,6 +975,9 @@ impl Json<'_> {
                 "" => key.clone(),
                 _ => format!("{path}.{key}"),
             };
+            if full.len() > MAX_PATH {
+                return None;
+            }
             seen.push(key);
             self.value(&full, depth + 1)?;
             if self.eat(b',').is_none() {
@@ -1676,6 +1682,13 @@ per_day = 100
         }
         let deep = format!("{{\"to\":{}1{}}}", "[".repeat(5000), "]".repeat(5000));
         assert_eq!(b.mail(&deep), Err(400));
+        // Путь хранится у каждого элемента массива.
+        for (len, ok) in [(MAX_PATH, true), (MAX_PATH + 1, false)] {
+            let list = "1,".repeat(MAX_FIELDS - 1);
+            let body = format!("{{\"{}\":[{list}1]}}", "k".repeat(len));
+            let read = json(body.as_bytes());
+            assert_eq!(read.map(|f| f.len()), ok.then_some(MAX_FIELDS), "{len}");
+        }
     }
 
     #[test]

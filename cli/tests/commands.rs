@@ -914,7 +914,7 @@ esac
     let curl = dir.join("curl");
     fs::write(
         &curl,
-        "#!/bin/sh\n[ \"$*\" = '-sf --max-time 5 -o /dev/null -- http://fixture.invalid/ready' ]\n",
+        "#!/bin/sh\n[ \"$*\" = '-sfL --max-redirs 5 --max-time 5 -o /dev/null -- http://fixture.invalid/ready' ]\n",
     )
     .unwrap();
     fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();

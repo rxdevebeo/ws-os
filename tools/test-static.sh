@@ -144,7 +144,7 @@ check("If-None-Match → 304 без тела", st == 304 and b == b"" and h["eta
 check("имя с пробелом и кириллицей", ask("/%D0%BE%20%D0%BD%D0%B0%D1%81.txt")[2].decode() == "кириллица\n")
 st, h, _ = ask("/docs?a=1")
 check("каталог без / → 301", st == 301 and h["location"] == "/docs/?a=1")
-check("//docs → 301 на этот же сайт", ask("//docs")[1].get("location") == "/docs/")
+check("//docs → 308 на этот же сайт", ask("//docs")[1].get("location") == "/docs")
 check("/docs/ → index.html", ask("/docs/")[2] == b"docs\n")
 check("каталог без index → 404", ask("/empty/")[0] == 404 and ask("/empty")[0] == 404)
 check("ссылка внутри каталога", ask("/link.html")[2] == b"docs\n")

@@ -9,7 +9,7 @@
 #     old.test и *.old.test, return 410 у точного location;
 #   - add_header от server и замена списка в location;
 #   - security_headers: HSTS только по HTTPS, свой заголовок не заменяется;
-#   - allow/deny у location, в том числе путь в обход (%61dmin, //admin);
+#   - allow/deny у location, в том числе путь в обход (%61dmin, /.//admin);
 #   - limit_req (rate=1r/m burst=2 nodelay) и limit_conn = 1 — 429 (RESILIENCE Т4);
 #   - client_max_body_size: Content-Length и chunked сверх 1 КиБ — 413;
 #   - сертификаты по серверам (секреты tls/shop/, tls/blog/): выбор по SNI,
@@ -141,12 +141,15 @@ st, h, _ = get("/gone", tls=True)
 check("= /gone → 410 с X-Site и HSTS", st == 410 and h.get("x-site") == ["shop"] and "strict-transport-security" in h)
 st, _, _ = get("/gone/x", tls=True)
 check("/gone/x — не точное совпадение", st != 410)
-for path in ["/admin/x", "/%61dmin/x", "//admin/x", "/./admin/x"]:
+for path in ["/admin/x", "/%61dmin/x", "/.//admin/x", "/./admin/x"]:
     st, _, _ = get(path, tls=True)
     check(f"{path} → 403", st == 403)
+# `//shop/admin/x` для `new URL(url, base)` — `/admin/x`: до программы не доходит.
+st, h, _ = get("//shop/admin/x?q", tls=True)
+check(f"//shop/admin/x → 308 с одним /: {st} {h.get('location')}", st == 308 and h.get("location") == ["/shop/admin/x?q"])
 # `..` и `#` — 400: путь программы разошёлся бы с путём location (аудит
 # 2026-12-16, H4 и H5).
-for path in ["/y/../admin/x", "/admin/x/..%2f..%2fopen/whoami", "/admin#x"]:
+for path in ["/y/../admin/x", "/admin/x/..%2f..%2fopen/whoami", "/admin#x", "/%2fshop/admin/x", "//\\evil.test/x"]:
     st, _, _ = get(path, tls=True)
     check(f"{path} → 400", st == 400)
 st, _, _ = get("/open/whoami", tls=True)
