@@ -283,6 +283,9 @@ impl Source {
 
 // --- Выгрузка ------------------------------------------------------------------
 
+/// Ключ учётной записи `wsos-acme`.
+const ACME_ACCOUNT: &str = "acme/account.pk8";
+
 /// Пишет снимок архивом tar. Ошибка: началась ли выдача (тогда архив
 /// остаётся без конца и загрузка его не примет) и причина.
 pub async fn export(
@@ -306,6 +309,9 @@ pub async fn export(
     let now = now_s();
     let mut head = Vec::new();
     let (mut files, mut bytes) = (0u64, 0u64);
+    // Ключ учётной записи ACME: им отзывают сертификаты сайта. Без него клиент
+    // заводит новую запись, поэтому в копии данных он ни к чему.
+    let has_acme = crate::apps::get().is_some_and(|m| m.programs.iter().any(|p| p.acme));
     // Файл с несколькими именами: первое — данными, остальные — ссылками.
     let mut written: BTreeMap<u32, &str> = BTreeMap::new();
     let mut skipped = 0;
@@ -313,7 +319,8 @@ pub async fn export(
     for n in contents.names() {
         // Копии ключа хранилища годятся только этой машине.
         let own = n.path.strip_prefix(KERNEL_DIR) == Some(crate::vaultkey::FILE);
-        if own || n.path.starts_with(KERNEL_DIR) && !system {
+        let account = has_acme && n.path == ACME_ACCOUNT;
+        if own || (account || n.path.starts_with(KERNEL_DIR)) && !system {
             continue;
         }
         // Файл с испорченным блоком оборвал бы архив на середине.

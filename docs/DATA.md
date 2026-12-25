@@ -155,8 +155,9 @@ wsos backup HOST data.tar --data-only
 ```
 
 It is taken from a snapshot, so a database that is being written is consistent.
-Without `--data-only` the archive also has secrets, login keys and certificates:
-store it like a key.
+Without `--data-only` the archive also has secrets, login keys, certificates and the
+account key of the ACME client: store it like a key. A server restored without the
+account key makes a new account by itself.
 
 ### Copies with history
 
@@ -198,7 +199,6 @@ python3 -I tools/files-backup.py pull HOST /srv/files --key ~/.ssh/wsos-backup -
 ```
 
 It takes only new files. If a database refers to files, copy the database first.
-A database on another server needs its own backups.
 
 A file with damaged blocks does not stop a copy of `/files` or `/db`. The export goes
 on to the end, puts zeros in place of the lost data, and then fails with the names of
@@ -207,6 +207,7 @@ and exits with an error; the earlier copies still hold them. `wsos backups pull 
 does not keep such an archive. To save what can still be read, run
 `ssh HOST db export > db.tar`.
 
+A database on another server needs its own backups.
 
 ### Rehearse
 
