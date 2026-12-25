@@ -159,6 +159,12 @@ impl<'a> Db<'a> {
             db.pages = u32::try_from(file.len() / db.page as u64).map_err(|_| broken())?;
             db.read_wal(wal)?;
         }
+        // Число страниц назвал журнал: память под их список — не по его слову.
+        // Свободных страниц за концом файла бывает много, но не в разы больше.
+        let bytes = u64::from(db.pages) * db.page as u64;
+        if bytes > 16 * (file.len() + journal.len() + wal.len()) + (1 << 30) {
+            return Err(broken());
+        }
         let first = db.get(1)?;
         db.usable = db.page - usize::from(first[20]);
         if db.usable < 480 {

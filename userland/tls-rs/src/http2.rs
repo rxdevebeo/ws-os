@@ -79,6 +79,8 @@ pub struct Http2 {
     given: usize,
     /// Заголовки ответа (не 1xx) пришли.
     answered: bool,
+    /// Байтов в промежуточных ответах (1xx) на этот запрос.
+    interim: usize,
     /// Осталось тела по `content-length`; `None` — длины нет, ответ блоками.
     to_come: Option<u64>,
     ended: bool,
@@ -118,6 +120,7 @@ impl Http2 {
             ready: Vec::new(),
             given: 0,
             answered: false,
+            interim: 0,
             to_come: None,
             ended: true,
             closing: false,
@@ -171,6 +174,7 @@ impl Http2 {
         self.given = 0;
         self.service = 0;
         self.answered = false;
+        self.interim = 0;
         self.to_come = None;
         self.ended = false;
         let mut out = Vec::new();
@@ -414,6 +418,13 @@ impl Http2 {
         let mut head = format!("HTTP/1.1 {status} \r\n").into_bytes();
         for (name, value) in &fields {
             head.extend_from_slice(&[name, &b": "[..], value, b"\r\n"].concat());
+        }
+        if status < 200 {
+            // Ответам 1xx нет числа: сервер слал бы их без конца.
+            self.interim += head.len();
+            if self.interim > crate::https::MAX_HEAD {
+                return Err(bad("too many interim answers"));
+            }
         }
         let has_body = !self.is_head && status != 204 && status != 304;
         if status >= 200 {
@@ -794,6 +805,13 @@ mod tests {
         // Поток мелких кадров без ответа не держит программу до срока.
         let pings: Vec<_> = (0..=MAX_SERVICE).map(|_| (99, 0, 0, &[][..])).collect();
         assert!(ask(&pings, 1).unwrap_err().contains("too many"));
+        // И ответы 1xx без конца.
+        let hint = fields(&[(":status", "103"), ("link", &"x".repeat(1000))]);
+        let hints: Vec<_> = (0..70).map(|_| (HEADERS, END_HEADERS, 1, &hint[..])).collect();
+        // Тело ждёт окна: ответы копятся, пока их никто не читает.
+        let hints = [&[(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0][..])][..], &hints].concat();
+        let e = ask(&hints, 1 << 20).unwrap_err();
+        assert!(e.contains("interim"), "{e}");
         // Кадр больше допустимого — отказ до чтения.
         let (listener, url) = listen();
         let server = std::thread::spawn(move || {
