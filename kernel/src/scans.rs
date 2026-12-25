@@ -3,116 +3,48 @@
 //! выбираются пороги.
 //!
 //! Итог дня — запись `scans` в журнале и строка лога, они остаются на томе.
+//! Счёт начатого дня и список прошедших — в служебном файле [`FILE`]: он
+//! пишется перед штатной остановкой и раз в [`PERIOD_US`], если есть новое, и
+//! следующая загрузка продолжает с него. Сбой теряет не больше этого срока.
 //! Из текста посетителя не хранится ничего: пути — номера из списка ловушек
-//! ([`wsos_gateway::scan::TRAPS`]).
+//! ([`wsos_gateway::scan::TRAPS`]). Сам счёт — [`wsos_gateway::scan::Tally`].
 
 use crate::metrics::{self, Counter};
 use crate::sync::IrqMutex;
-use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::net::IpAddr;
-use wsos_gateway::scan::{TRAPS, trap};
+use core::sync::atomic::{AtomicBool, Ordering};
+pub use wsos_gateway::scan::Kind;
+use wsos_gateway::scan::{Day, Ended, KINDS, NAMES, PORTS, Seen, TRAPS, Tally, trap};
 use wsos_web::admission::client_net;
 
-/// Признак.
-#[derive(Clone, Copy)]
-pub enum Kind {
-    /// SYN на порт без слушателя (Ск1).
-    Port = 0,
-    /// UDP на закрытый порт (Ск3).
-    Udp = 1,
-    /// Путь-ловушка с ответом 404 (Ск4).
-    Path = 2,
-    /// `Host` с чужим именем или адресом (Ск6).
-    Host = 3,
-}
-
-const KINDS: usize = 4;
-const NAMES: [&str; KINDS] = [
-    "closed tcp port",
-    "closed udp port",
-    "trap path",
-    "wrong host",
-];
 const COUNTERS: [&Counter; KINDS] = [
     &metrics::SCAN_PORT,
     &metrics::SCAN_UDP,
     &metrics::SCAN_PATH,
     &metrics::SCAN_HOST,
 ];
-/// Адресов в сутки помнится не больше: остальные — только счётом. Поток с
-/// поддельными адресами памяти не займёт.
-const ADDRESSES: usize = 4096;
-/// Разных портов у адреса.
-const PORTS: usize = 8;
-const DAYS: usize = 7;
 const TOP: usize = 10;
 
-#[derive(Clone, Copy, Default)]
-struct Seen {
-    events: [u32; KINDS],
-    ports: [u16; PORTS],
-    /// Виденные ловушки, по биту.
-    traps: u64,
-}
+/// Служебный файл со счётом.
+const FILE: &str = "scans";
+#[cfg(not(feature = "short-trial"))]
+const PERIOD_US: u64 = 5 * 60 * 1_000_000;
+#[cfg(feature = "short-trial")]
+const PERIOD_US: u64 = 5_000_000;
+const POLL_MS: u64 = 5_000;
+/// Столько ждать сверки часов, если без неё день неизвестен, мкс.
+const CLOCK_WAIT_US: u64 = 60_000_000;
 
-impl Seen {
-    fn total(&self) -> u64 {
-        self.events.iter().map(|&n| u64::from(n)).sum()
-    }
-    fn ports(&self) -> usize {
-        self.ports.iter().filter(|&&p| p != 0).count()
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Totals {
-    events: [u64; KINDS],
-    addresses: [u32; KINDS],
-    /// Запросов к ловушкам, которые обслуживала программа.
-    reached: u64,
-    /// События адресов, которым не хватило места.
-    untracked: u64,
-}
-
-struct Day {
-    /// Дней с 1970 года.
-    day: u64,
-    totals: Totals,
-    seen: BTreeMap<IpAddr, Seen>,
-    traps: [u32; TRAPS.len()],
-}
-
-impl Day {
-    const fn new(day: u64) -> Self {
-        Day {
-            day,
-            totals: Totals {
-                events: [0; KINDS],
-                addresses: [0; KINDS],
-                reached: 0,
-                untracked: 0,
-            },
-            seen: BTreeMap::new(),
-            traps: [0; TRAPS.len()],
-        }
-    }
-}
-
-struct State {
-    today: Day,
-    past: VecDeque<(u64, Totals)>,
-}
-
-static STATE: IrqMutex<State> = IrqMutex::new(
-    "scans",
-    State {
-        today: Day::new(0),
-        past: VecDeque::new(),
-    },
-);
+static STATE: IrqMutex<Tally> = IrqMutex::new("scans", Tally::new());
+/// Счёт прошлой загрузки прочитан: до этого файл не перезаписывать.
+static LOADED: AtomicBool = AtomicBool::new(false);
+/// Есть незаписанное.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+/// Кончились сутки: записать сейчас, иначе сбой повторил бы их итог.
+static ENDED: AtomicBool = AtomicBool::new(false);
 
 fn date(day: u64) -> String {
     let mut s = crate::clock::format(day * 86_400_000_000);
@@ -120,49 +52,100 @@ fn date(day: u64) -> String {
     s
 }
 
-/// Переходит к нынешним суткам; итог прошедших — наружу.
-fn roll(st: &mut State) -> Option<(u64, Totals)> {
-    let day = crate::clock::now_unix_us() / 86_400_000_000;
-    if st.today.day == day {
-        return None;
-    }
-    let old = core::mem::replace(&mut st.today, Day::new(day));
-    // Нулевой день — до первого события или до сверки часов.
-    if old.day == 0 || old.totals.events == [0; KINDS] {
-        return None;
-    }
-    if st.past.len() >= DAYS {
-        st.past.pop_front();
-    }
-    st.past.push_back((old.day, old.totals));
-    Some((old.day, old.totals))
+fn today() -> u64 {
+    crate::clock::now_unix_us() / 86_400_000_000
 }
 
-fn event(kind: Kind, addr: IpAddr, note: impl FnOnce(&mut Day, Option<IpAddr>)) {
-    let k = kind as usize;
-    COUNTERS[k].inc();
-    let addr = client_net(addr);
-    let mut st = STATE.lock();
-    let ended = roll(&mut st);
-    let day = &mut st.today;
-    day.totals.events[k] += 1;
-    let known = day.seen.contains_key(&addr)
-        || (day.seen.len() < ADDRESSES && crate::memory::heap_allows(1024));
-    if known {
-        let seen = day.seen.entry(addr).or_default();
-        seen.events[k] = seen.events[k].saturating_add(1);
-        if seen.events[k] == 1 {
-            day.totals.addresses[k] += 1;
+/// Итог суток — в лог и журнал. Без замка [`STATE`].
+fn report(ended: Option<Ended>) {
+    let Some((day, totals)) = ended else { return };
+    let line = totals.line();
+    log!("scans", "{}: {line}", date(day));
+    crate::audit::record("scans", &alloc::format!("day={} {line}", date(day)));
+    CHANGED.store(true, Ordering::Release);
+    ENDED.store(true, Ordering::Release);
+}
+
+/// Переходит к нынешним суткам.
+fn roll() {
+    let ended = STATE.lock().roll(today());
+    report(ended);
+}
+
+fn event(kind: Kind, addr: IpAddr, note: impl FnOnce(&mut Seen), day: impl FnOnce(&mut Day)) {
+    COUNTERS[kind as usize].inc();
+    let ended = {
+        let mut st = STATE.lock();
+        let ended = st.roll(today());
+        if let Some(seen) = st.event(kind, client_net(addr), || crate::memory::heap_allows(1024)) {
+            note(seen);
         }
-    } else {
-        day.totals.untracked += 1;
+        day(&mut st.today);
+        ended
+    };
+    CHANGED.store(true, Ordering::Release);
+    report(ended);
+}
+
+/// Продолжает счёт прошлой загрузки и пишет его на том. Без тома счёт — до
+/// перезагрузки.
+pub fn start() {
+    if !crate::volume::mounted() {
+        return;
     }
-    note(day, known.then_some(addr));
-    drop(st);
-    if let Some((day, totals)) = ended {
-        let line = totals.line();
-        log!("scans", "{}: {line}", date(day));
-        crate::audit::record("scans", &alloc::format!("day={} {line}", date(day)));
+    crate::executor::spawn(async {
+        // Под запертым ключом файл не проверить, а с часами из прошлого день
+        // счёта был бы не тот.
+        while crate::vaultkey::locked()
+            || (!crate::clock::plausible() && crate::time::uptime_us() < CLOCK_WAIT_US)
+        {
+            crate::timer::sleep_ms(POLL_MS).await;
+        }
+        load();
+        let mut due = crate::time::uptime_us() + PERIOD_US;
+        loop {
+            crate::timer::sleep_ms(POLL_MS).await;
+            roll();
+            if ENDED.swap(false, Ordering::AcqRel) || crate::time::uptime_us() >= due {
+                due = crate::time::uptime_us() + PERIOD_US;
+                save().await;
+            }
+        }
+    });
+}
+
+fn load() {
+    if let Some(data) = crate::volume::kernel_file(FILE) {
+        roll();
+        match Tally::parse(&data) {
+            Some(saved) => {
+                let ended = STATE.lock().restore(saved);
+                report(ended);
+            }
+            None => log!("scans", "WARNING: the counts of the previous boot are not readable: counting anew"),
+        }
+    }
+    LOADED.store(true, Ordering::Release);
+}
+
+/// Пишет счёт на том, если в нём есть новое.
+pub async fn save() {
+    if !LOADED.load(Ordering::Acquire)
+        || crate::vaultkey::locked()
+        || !CHANGED.swap(false, Ordering::AcqRel)
+    {
+        return;
+    }
+    let render = || {
+        // Память — до замка: под ним прерывания запрещены.
+        let len = STATE.lock().encoded_len();
+        let mut out = Vec::with_capacity(len + 1024);
+        STATE.lock().encode(&mut out);
+        out
+    };
+    if let Err(e) = crate::volume::write_kernel_file(FILE, render).await {
+        CHANGED.store(true, Ordering::Release);
+        log!("scans", "the counts of today are not saved on the volume (error {e})");
     }
 }
 
@@ -171,63 +154,32 @@ pub fn syn(src: IpAddr, port: u16) {
     if crate::net::tcp::is_open(port) {
         return;
     }
-    event(Kind::Port, src, |day, addr| {
-        let Some(seen) = addr.and_then(|a| day.seen.get_mut(&a)) else {
-            return;
-        };
-        if port != 0
-            && !seen.ports.contains(&port)
-            && let Some(free) = seen.ports.iter_mut().find(|p| **p == 0)
-        {
-            *free = port;
-        }
-    });
+    event(Kind::Port, src, |seen| seen.port(port), |_| {});
 }
 
 /// Датаграмма на закрытый порт.
 pub fn udp(src: IpAddr) {
-    event(Kind::Udp, src, |_, _| {});
+    event(Kind::Udp, src, |_| {}, |_| {});
 }
 
 /// Запрос с чужим `Host`.
 pub fn host(client: IpAddr) {
-    event(Kind::Host, client, |_, _| {});
+    event(Kind::Host, client, |_| {}, |_| {});
 }
 
 /// Ответ 404 на путь `path`; `reached` — отвечала программа.
 pub fn not_found(client: IpAddr, path: &[u8], reached: bool) {
     let Some(i) = trap(path) else { return };
-    event(Kind::Path, client, |day, addr| {
+    event(Kind::Path, client, |seen| seen.traps |= 1 << i, |day| {
         day.traps[i] = day.traps[i].saturating_add(1);
         day.totals.reached += u64::from(reached);
-        if let Some(seen) = addr.and_then(|a| day.seen.get_mut(&a)) {
-            seen.traps |= 1 << i;
-        }
     });
-}
-
-impl Totals {
-    fn line(&self) -> String {
-        let mut s = String::new();
-        for (k, name) in NAMES.iter().enumerate() {
-            let _ = write!(
-                s,
-                "{name}: {} from {} addresses, ",
-                self.events[k], self.addresses[k]
-            );
-        }
-        let _ = write!(s, "trap paths answered by a program: {}", self.reached);
-        if self.untracked > 0 {
-            let _ = write!(s, ", from addresses not tracked: {}", self.untracked);
-        }
-        s
-    }
 }
 
 /// Команда `scanners`.
 pub fn text() -> String {
-    let mut st = STATE.lock();
-    roll(&mut st);
+    roll();
+    let st = STATE.lock();
     let mut out = String::from("measurement only: nobody is limited or banned by these signs\n");
     for (day, totals) in &st.past {
         let _ = writeln!(out, "{}  {}", date(*day), totals.line());

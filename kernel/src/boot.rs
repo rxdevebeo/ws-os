@@ -972,6 +972,7 @@ async fn stop_clean() {
         if let Err(e) = save().await {
             log!("boot", "clean reboot mark not saved (error {e})");
         }
+        crate::scans::save().await;
         crate::logfile::flush().await;
         crate::accesslog::flush().await;
         if let Err(e) = crate::volume::sync().await {

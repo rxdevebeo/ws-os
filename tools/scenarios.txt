@@ -161,6 +161,7 @@ slowloris     full   -        N6         tools/test-slowloris.sh
 synflood      full   -        N5         tools/test-synflood.sh
 tls-seats     full   -        -          tools/test-tls-seats.sh
 scanners      full   -        -          tools/test-scanners.sh
+scanners-saved full  -        -          tools/test-scanners-saved.sh
 dhcp          full   -        N10        tools/test-dhcp.sh
 guard         full   -        -          tools/test-guard.sh
 tpm           full   -        -          tools/test-tpm.sh

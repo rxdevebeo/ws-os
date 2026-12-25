@@ -1064,6 +1064,7 @@ pub fn spawn_all() {
     crate::envset::init(m);
     crate::configs::init(m);
     crate::quarantine::init();
+    crate::scans::start();
     if m.gateway != wsos_manifest::GatewayLimits::default() {
         crate::tuning::set_defaults(&m.gateway);
         log!("apps", "gateway limits from the manifest: {:?}", m.gateway);

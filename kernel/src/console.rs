@@ -87,7 +87,8 @@ commands:
   breaches     forbidden actions of programs (system call, connection, secret, write) with
                the requests they were serving; each may be a successful attack
   scanners     addresses that knock on closed ports, ask for well-known paths of other
-               systems or use a wrong host name: counted per day, nobody is banned
+               systems or use a wrong host name: counted per day, nobody is banned;
+               with a data volume the counts outlive a reboot
   net          address, gateway, TCP pools
   resolve NAME ask every DNS server of the machine for A and AAAA
   connect P HOST:PORT  open a TCP connection as program P would: its outbound

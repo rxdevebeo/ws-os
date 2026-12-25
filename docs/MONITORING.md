@@ -214,6 +214,10 @@ Exit codes, exceptions and the fix are in
 | Blocked addresses | `ssh HOST bans` |
 | Who logged in and what they did | `ssh HOST log --since 7d --grep ssh-` |
 
+`scanners` counts by day, UTC. With `volume = true` the counts outlive a reboot; a
+power failure loses at most the last five minutes. The result of each day is also a
+line in the log: `ssh HOST log --grep scans:`.
+
 Any line in `breaches` deserves a look: an honest program has none. What to do next is
 in [Security](SECURITY.md#when-a-program-is-captured). Scanners are the noise of the
 internet.
