@@ -57,7 +57,9 @@ out=$(console boot) || fail "boot: $out"
 grep -q "these counters are not saved on the data volume" <<<"$out" || fail "boot молчит о счётчике: $out"
 grep -q "RECOVERY MODE" <<<"$out" || fail "boot: $out"
 log_lacks "app\[[0-9]*\]:\|user: app\[" || fail "программа запущена без записи о загрузке: $(shown)"
-console boot clear >/dev/null || fail "boot clear"
+# Том не принял и этот счётчик: программы запущены, но команда — отказ со словами.
+out=$(console boot clear) && fail "boot clear без записи на том — успех: $out"
+grep -q "not saved on the volume" <<<"$out" || fail "boot clear: $out"
 wait_log "port 3000" 30 || fail "после boot clear программа не запущена: $(shown)"
 echo "ok   начало загрузки не записано: программы ждут, причина видна, boot clear запускает их"
 
