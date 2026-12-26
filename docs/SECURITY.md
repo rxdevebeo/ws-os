@@ -244,5 +244,5 @@ the host key do not match.
 - `wsos audit HOST` daily, for example in CI, and `wsos update` when it finds something.
 - Look at `breaches` and the list of keys once a month.
 - Rehearse the recovery: `wsos drill`.
-- Report a vulnerability in WS-OS itself privately to the maintainers, not in a public
-  issue.
+- Report a vulnerability in WS-OS itself privately, not in a public issue:
+  [how to do it](../SECURITY.md).

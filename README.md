@@ -9,6 +9,22 @@ written in Rust. Your programs (Bun, Node.js, Python, PHP, Ruby, Go, a static
 binary, or Java and C# compiled ahead of time) run in ring 3 on a layer
 compatible with Linux system calls.
 
+**Your application may be hacked one day. WS-OS leaves the attacker little to use:**
+no shell, no connections outside the manifest, no changes to code, a fixed CPU budget.
+
+[Site](https://ws-os.org/en/) · [Try it](#quick-start) ·
+[Documentation](docs/README.md) · [What it does not protect against](#what-it-does-not-protect-against)
+
+## Status
+
+Version 0.1, before production use.
+
+- There is no promise of compatibility before 1.0.
+- Every change goes through [`tools/ci.sh`](tools/ci.sh): tests, clippy, fuzzing and
+  scenarios in QEMU.
+- [ws-os.org](https://ws-os.org/en/) itself runs on WS-OS, with a
+  [bug bounty](https://ws-os.org/en/bug-bounty/) on the same machine.
+
 ## Why it exists
 
 AI has made attacks cheap. Finding a bug, writing an exploit for it and trying
@@ -263,6 +279,30 @@ manifest or in a deployment secret. IPv6 comes from router advertisements
 Cloud do, or from a static address. Additional addresses (Floating IP,
 failover IP) are declared per family.
 
+## Applications that were tried
+
+In December 2026 we ran 100 popular web applications and framework samples on WS-OS:
+85 work, 14 work with remarks, 1 does not start.
+
+| Runtime | Work | With remarks | Do not start | For example |
+| --- | --- | --- | --- | --- |
+| PHP | 31 | 4 | 0 | WordPress, Drupal, Magento, Moodle; Nextcloud with remarks |
+| Node.js, Bun | 22 | 5 | 0 | Ghost, Strapi, Directus, Next.js; n8n with remarks |
+| Python | 14 | 1 | 0 | Django, FastAPI, NetBox, Open WebUI |
+| Go | 10 | 1 | 1 | Grafana, Mattermost, PocketBase; Gitea does not start: it needs the `git` program |
+| Ruby | 6 | 0 | 0 | Rails, Discourse, Mastodon, Redmine |
+| Rust, Java, C# | 2 | 3 | 0 | Lemmy, Spring PetClinic; Vaultwarden with remarks |
+
+- **Checked:** installation, login, writing and reading data, a restart, a power reset, an
+  update without a reboot and a rollback.
+- **Common remarks:** the last write to SQLite may be lost in a power reset; after an
+  update of the database the old version comes back only together with its data.
+- **Not checked:** running for days, large volumes of data, every function of every
+  application.
+- Plugins and themes are installed when a release is built, not from the admin panel.
+
+The recipes are in [`tools/apps/recipes/`](tools/apps/recipes).
+
 ## Limits
 
 - No `fork` or `execve`: several processes are instances and jobs in the
@@ -416,6 +456,11 @@ More manifests are in [`manifests/`](manifests).
 | `vendor/` | [Modified dependencies](vendor/README.md) |
 
 `tools/ci.sh` runs the required checks. Comments in the code are in Russian.
+
+## Contributing and security
+
+- Tell us what you tried to run: [how to contribute](CONTRIBUTING.md).
+- Report a vulnerability [privately](SECURITY.md), not in a public issue.
 
 ## License
 

@@ -134,3 +134,7 @@ wsos doctor HOST --save report.tar
 
 The file has the report, the log and the state, without secrets and without the output of
 your programs. Look through it before you send it: addresses of visitors may be in the log.
+
+Open an [issue](https://github.com/rxdevebeo/ws-os/issues); what to write is in
+[Contributing](../CONTRIBUTING.md#report-a-problem). A vulnerability goes to a
+[private report](../SECURITY.md).
