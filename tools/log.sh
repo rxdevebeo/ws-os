@@ -22,15 +22,24 @@ log_last() {
 # медленных кругах и счётчиках.
 log_lines() { grep -avc 'net: slow poll\|executor: slow iteration\|metrics: ' "$log" || true; }
 
+# Чем лог отличался бы, если бы рос: число строк, а пока последняя не дописана —
+# и размер. Счётчики — длинная строка: порт выводит её дольше секунды, а всё
+# сказанное после неё ждёт за ней.
+log_state() {
+    log_lines
+    [[ -z $(tail -c 1 "$log" | tr -d '\0') ]] || wc -c <"$log"
+}
+
 # log_lacks ОБРАЗЕЦ — строки нет и в затихшем логе: сразу после действия она
 # могла ещё не выйти, и проверка прошла бы зря. Остановленная машина уже вывела всё.
 log_lacks() {
-    local size=-1 now i
+    local size=-1 now i quiet=0
     for ((i = 0; i < 90; i++)); do
         ! grep -aq -- "$1" "$log" || return 1
         [[ -z ${qemu:-} ]] || kill -0 "$qemu" 2>/dev/null || return 0
-        now=$(log_lines)
-        [[ $now != "$size" ]] || return 0
+        now=$(log_state)
+        [[ $now == "$size" ]] && quiet=$((quiet + 1)) || quiet=0
+        ((quiet < 2)) || return 0
         size=$now
         sleep 1
     done

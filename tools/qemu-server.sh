@@ -82,7 +82,7 @@ start_server() {
         # WSOS_EXPECT_PANIC — ядро и должно упасть: ждём строку WSOS_READY_LOG.
         # WSOS_EXPECT_ERROR — образец строки ERROR, которая в этой загрузке и должна быть.
         [[ -n ${WSOS_EXPECT_PANIC:-} ]] ||
-            ! grep -v -e "the previous boot ended with a kernel failure" -e "$firmware_retry" "$log" | grep -v -e "${WSOS_EXPECT_ERROR:-^\$}" | grep -q "ERROR\|EXCEPTION\|panic" || fail "ядро сообщило об ошибке"
+            ! grep -q "ERROR\|EXCEPTION\|panic" <<<"$(grep -v -e "the previous boot ended with a kernel failure" -e "$firmware_retry" "$log" | grep -v -e "${WSOS_EXPECT_ERROR:-^\$}")" || fail "ядро сообщило об ошибке"
         kill -0 $qemu 2>/dev/null || fail "QEMU завершился$([[ -s $log.reset ]] && echo "; регистры при сбросе: $log.reset")"
         sleep 1
     done
@@ -95,10 +95,11 @@ source tools/log.sh
 # позже ответа на команду. Ждёт, пока лог не перестанет расти: перед остановкой
 # QEMU, если тест потом ищет в логе запись о только что сделанном.
 log_settled() {
-    local size=-1 now i
-    for ((i = 0; i < 20; i++)); do
-        now=$(log_lines)
-        [[ $now != "$size" ]] || return 0
+    local size=-1 now i quiet=0
+    for ((i = 0; i < 90; i++)); do
+        now=$(log_state)
+        [[ $now == "$size" ]] && quiet=$((quiet + 1)) || quiet=0
+        ((quiet < 2)) || return 0
         size=$now
         sleep 1
     done
