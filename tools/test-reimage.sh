@@ -121,8 +121,8 @@ same() {
     runs v3 || fail "$1: действующий выпуск не запущен: $(grep -a 'release' "$log" | tail -3)"
     out=$(console release </dev/null) || fail "$1: release: $out"
     [[ $(grep "^slot" <<<"$out") == "$slots" ]] || fail "$1: слоты изменились: $out, было: $slots"
-    console env </dev/null | grep -q "NOTE .*kept" || fail "$1: значение env потеряно: $(console env </dev/null)"
-    console volume snapshots </dev/null | grep -q keepme || fail "$1: снимка нет: $(console volume snapshots </dev/null)"
+    grep -q "NOTE .*kept" <<<"$(console env </dev/null)" || fail "$1: значение env потеряно: $(console env </dev/null)"
+    grep -q keepme <<<"$(console volume snapshots </dev/null)" || fail "$1: снимка нет: $(console volume snapshots </dev/null)"
 }
 
 # Новый образ: другой ключ входа, тот же ключ подписи.

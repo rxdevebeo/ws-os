@@ -148,13 +148,13 @@ boot pair WSOS-A=a.img WSOS-B=b.img
 marker '2 of 2 members in sync'
 marker 'mirror check: count 2'
 absent 'WARNING: one mirror member'
-console volume trim | tee "$work/trim" | grep -q '^the disk was told about' ||
+grep -q '^the disk was told about' <<<"$(console volume trim | tee "$work/trim")" ||
     { echo "FAIL: volume trim: $(cat "$work/trim")" >&2; exit 1; }
 for disk in a b; do
     size=$(($(stat -c '%b * %B' "$work/$disk.img") >> 20))
     ((size < 16)) || { echo "FAIL: $disk.img still holds $size MiB after volume trim" >&2; exit 1; }
 done
-console volume scrub | tee "$work/scrub" | grep -q 'repaired 0 blocks' ||
+grep -q 'repaired 0 blocks' <<<"$(console volume scrub | tee "$work/scrub")" ||
     { echo "FAIL: scrub after trim: $(cat "$work/scrub")" >&2; exit 1; }
 stop
 saved=$(last)
@@ -164,10 +164,10 @@ marker 'WARNING: one mirror member is missing'
 marker 'mirror check: refused 5'
 (($(started) >= saved)) || { echo "FAIL: /data is not readable on the held member" >&2; exit 1; }
 absent 'mirror check: count'
-console volume status | tee "$work/status" | grep -q 'writes held'
-console volume replace | grep -q 'writes are held'
-{ console volume trim || true; } | grep -q 'writes are held'
-console volume accept | tee "$work/accept" | grep -q '^generation'
+grep -q 'writes held' <<<"$(console volume status | tee "$work/status")"
+grep -q 'writes are held' <<<"$(console volume replace)"
+grep -q 'writes are held' <<<"$(console volume trim || true)"
+grep -q '^generation' <<<"$(console volume accept | tee "$work/accept")"
 ! grep -q 'writes held' "$work/accept"
 marker 'mirror check: count'
 stop
@@ -211,7 +211,7 @@ marker 'ssh: listening on port'
 console boot clear >/dev/null
 marker 'the mirror member has caught up'
 marker 'mirror check: count'
-console volume scrub | tee "$work/scrub-damaged" | grep -q 'repaired 0 blocks' ||
+grep -q 'repaired 0 blocks' <<<"$(console volume scrub | tee "$work/scrub-damaged")" ||
     { echo "FAIL: scrub after a damaged member: $(cat "$work/scrub-damaged")" >&2; exit 1; }
 stop
 saved=$(last)
@@ -253,7 +253,7 @@ for d in m1 m2; do
 done
 before=$(last)
 since=$SECONDS
-console volume scrub | tee "$work/scrub-slow" | grep -q 'repaired 0 blocks' ||
+grep -q 'repaired 0 blocks' <<<"$(console volume scrub | tee "$work/scrub-slow")" ||
     { echo "FAIL: slow scrub: $(cat "$work/scrub-slow")" >&2; exit 1; }
 took=$((SECONDS - since))
 done=$(($(last) - before))
@@ -283,7 +283,7 @@ lose() {
     DRIVE=",throttling.bps-read=$((slow / 2))" boot "$1" WSOS-A=c.img "WSOS-B=$2"
     calm
     marker 'mirror check: count'
-    console volume status | tee "$work/status" | grep -q 'catching up' ||
+    grep -q 'catching up' <<<"$(console volume status | tee "$work/status")" ||
         { echo "FAIL: the rebuild is over too early: $(cat "$work/status")" >&2; exit 1; }
     qmp human-monitor-command "{\"command-line\": \"drive_del $3\"}" >/dev/null
     marker 'mirror synchronization stopped'

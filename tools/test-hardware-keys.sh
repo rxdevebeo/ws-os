@@ -111,7 +111,7 @@ for mode in untouched forged-touch forged-counter application; do
     out=$(hw "$mode" uptime) && fail "вход, $mode: принят: $out"
 done
 out=$(as client keys </dev/null)
-grep -F "$fp" <<<"$out" | grep -q "hardware key (touch)" || fail "keys: $out"
+grep -q "hardware key (touch)" <<<"$(grep -F "$fp" <<<"$out")" || fail "keys: $out"
 out=$(as client keys --json </dev/null) && python3 -I tools/console-schema.py keys <<<"$out" || fail "keys --json: $out"
 grep -q '"hardware":"touch"' <<<"$out" || fail "keys --json: $out"
 echo "ok   вход ключом устройства — только с касанием; keys называет его"

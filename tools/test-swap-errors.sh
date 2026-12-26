@@ -120,7 +120,7 @@ for ((k = 0; k < 150; k++)); do
 done
 wait_lines 1 "WARNING: app: .*only a few clients got them and GET / works"
 for ((i = 0; i < 120; i++)); do
-    console release | grep -q trial || break
+    grep -q trial <<<"$(console release)" || break
     sleep 1
 done
 ((i < 120)) || fail "проба v2 не подтверждена: $(grep -a 'swap:\|boot:' "$log" | tail -4)"
@@ -144,13 +144,13 @@ echo "ok   новый запрещённый адрес у near — проба �
 reverts() { grep -ac "WARNING: back to generation" "$log" || true; }
 before=$(reverts)
 deploy v5 --hold
-console release | grep -q "trial held" || fail "release не показывает --hold: $(console release)"
+grep -q "trial held" <<<"$(console release)" || fail "release не показывает --hold: $(console release)"
 wait_lines 1 "WARNING: trial release \(not confirmed automatically\|held, not reverted\).*--hold"
 sleep 40
 (($(reverts) == before)) || fail "проба с --hold откатилась: $(grep -a 'swap:\|boot:' "$log" | tail -4)"
 wait_get "$app_url/" v5
 console release confirm >/dev/null || fail "release confirm v5"
-console release | grep -q "trial held" && fail "--hold остался после подтверждения"
+grep -q "trial held" <<<"$(console release)" && fail "--hold остался после подтверждения"
 echo "ok   near падает, проба с --hold — ждёт владельца, а не откатывается"
 
 deploy v6
@@ -170,7 +170,7 @@ wait_lines 1 "near: not started again (release replaced)"
 echo "ok   near ждала перезапуска во время подмены — прежний выпуск её не запустил"
 wait_lines $((before + 1)) "WARNING: back to generation"
 wait_get "$app_url/" v6
-grep -a "WARNING: back to generation" "$log" | tail -1 | grep -q "app: " || fail "в причине нет app: $(grep -a 'WARNING: back' "$log" | tail -1)"
+grep -q "app: " <<<"$(grep -a "WARNING: back to generation" "$log" | tail -1)" || fail "в причине нет app: $(grep -a 'WARNING: back' "$log" | tail -1)"
 echo "ok   стала падать app — назад"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 true

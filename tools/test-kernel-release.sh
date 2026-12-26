@@ -161,7 +161,7 @@ reboot() {
 boot
 serves /init || fail "программа образа не отвечает: $(shown)"
 spare=
-if console vault </dev/null | grep -q "sealed in the TPM"; then
+if grep -q "sealed in the TPM" <<<"$(console vault </dev/null)"; then
     spare=$(console vault spare </dev/null | head -1)
     host_fp=$(ssh-keygen -lf "$keys/known" | cut -d' ' -f2)
 fi
@@ -191,7 +191,7 @@ grep -q "^running: slot A (trial boot 1 of 2" <<<"$out" || fail "проба по
 grep -q "^kernel: $new_sha from the release in slot A" <<<"$out" || fail "release: $out"
 [[ $(metric cpus) == "$SMP" ]] || fail "процессоров $(metric cpus), а не $SMP"
 [[ $(metric boot_early_failures) == 0 ]] || fail "запуск ядра выпуска посчитан сбоем: $(metric boot_early_failures)"
-ssh-keygen -lf "$keys/known" | grep -q "$host_fp" || fail "ключ хоста не тот, что с ядром образа"
+grep -q "$host_fp" <<<"$(ssh-keygen -lf "$keys/known")" || fail "ключ хоста не тот, что с ядром образа"
 echo "ok   ядро выпуска: $SMP процессора, том, программа и SSH с ключами образа; загрузка посчитана один раз"
 
 out=$(console release confirm </dev/null) || fail "release confirm: $out"
@@ -267,7 +267,7 @@ out=$(console release </dev/null)
 grep -q "^kernel: image" <<<"$out" || fail "release: $out"
 measured "$(tools/pcr.py --image-kernel)"
 log_lacks "chain: starting" || fail "запущено ядро выпуска"
-grep -av "the previous boot ended with a kernel failure" "$log" | grep -q "panicked\|EXCEPTION" && fail "ошибка в логе ядра"
+grep -q "panicked\|EXCEPTION" <<<"$(grep -av "the previous boot ended with a kernel failure" "$log")" && fail "ошибка в логе ядра"
 echo "ok   --image-kernel: снова ядро образа, база на томе цела"
 
 # KASLR: адрес свой у каждого запуска ядра — и у ядра образа, и у ядра выпуска.

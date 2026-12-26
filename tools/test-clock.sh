@@ -216,7 +216,7 @@ boot alone 0
 sleep 130
 look
 near 4000 || fail "без серверов: $off мс"
-console time | grep -q 'follows the RTC' || fail "time без серверов: $(console time)"
+grep -q 'follows the RTC' <<<"$(console time)" || fail "time без серверов: $(console time)"
 (($(console metrics | awk '$1 == "time_sync_failures" { print $2 }') > 0)) || fail "метрика time_sync_failures"
 echo "ok   серверов нет: время по RTC, расхождение $off мс"
 

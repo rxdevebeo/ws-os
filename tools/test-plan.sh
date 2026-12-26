@@ -133,8 +133,8 @@ propose "step env set app GREETING=three" "step restart nosuch" "step env set ap
 out=$(as client approve "$n" "$code" </dev/null) && fail "план со сбоем удался: $out"
 marks
 [[ $marks == "failed done,failed,skipped skipped" ]] || fail "сбой шага: $marks: $out"
-as client env </dev/null | grep -q three || fail "сделанное до сбоя пропало"
-as client env </dev/null | grep -q four && fail "шаг после сбоя выполнен"
+grep -q three <<<"$(as client env </dev/null)" || fail "сделанное до сбоя пропало"
+grep -q four <<<"$(as client env </dev/null)" && fail "шаг после сбоя выполнен"
 echo "ok   сбой посередине: отчёт называет сделанное, остальное не выполнено"
 
 # 4. Шаг сломал программу: следующий не начат.
@@ -144,7 +144,7 @@ out=$(timeout 200 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyCheck
 marks
 [[ $marks == "failed done,done,skipped "* || $marks == "failed done,failed,skipped "* ]] || fail "сломанная программа: $marks: $out"
 [[ $(field 'v["result"]') == *"after step 2: the restart failed"* ]] || fail "сломанная программа: $out"
-as client env </dev/null | grep -q BROKEN && fail "после неудачного перезапуска осталась новая настройка"
+grep -q BROKEN <<<"$(as client env </dev/null)" && fail "после неудачного перезапуска осталась новая настройка"
 answers
 echo "ok   программа не поднялась после шага — план остановлен"
 

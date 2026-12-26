@@ -47,7 +47,7 @@ pid() { curl -sf --max-time 5 "$app/pid" | awk '{ print $2 }'; }
 
 start_server services
 wait_log 'app: waiting for db (after)' 60 || fail "app не ждёт db"
-console ps | grep -q 'waiting for db (after)' || fail "ps: $(console ps)"
+grep -q 'waiting for db (after)' <<<"$(console ps)" || fail "ps: $(console ps)"
 wait_log 'app listening on 3000' 120 || fail "app не запустился"
 db=$(line 'db listening on 3100')
 ran=$(line 'migrate ran')
@@ -81,7 +81,7 @@ echo "ok   health: нет ответа за 2 с — перезапуск"
 out=$(curl -sf --max-time 30 "$app/fill?mb=20")
 read -r wrote code <<<"$out"
 [[ $code == ENOSPC && $wrote -ge 6 && $wrote -le 8 ]] || fail "квота /tmp: $out"
-console ps | grep -q "tmp_mib" || fail "ps без tmp_mib: $(console ps)"
+grep -q "tmp_mib" <<<"$(console ps)" || fail "ps без tmp_mib: $(console ps)"
 before=$(pid)
 curl -sf --max-time 5 "$app/crash" >/dev/null || true
 # Свои файлы Bun в /tmp удаляются вместе с записанными.

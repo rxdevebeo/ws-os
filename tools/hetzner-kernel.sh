@@ -36,7 +36,7 @@ build() { # build ИМЯ ФИЧИ: выпуск out/…/ИМЯ.img со свои
 }
 store() { # store ИМЯ: release set; база — только если её нет на сервере
     local files=("$work/$1.img.sig" "$work/$1.img") out
-    console release | grep -q "^base $(sha256sum "$work/$1.img.base" | cut -c1-12) " || files+=("$work/$1.img.base")
+    grep -q "^base $(sha256sum "$work/$1.img.base" | cut -c1-12) " <<<"$(console release)" || files+=("$work/$1.img.base")
     out=$(cat "${files[@]}" | timeout 600 ssh -F /dev/null -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/ssh/known_hosts" \
         -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$work/ssh/client" "wsos@$ip" release set) || die "release set: $out"
     sed 's/^/    /' <<<"$out"

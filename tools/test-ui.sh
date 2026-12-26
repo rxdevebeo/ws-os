@@ -62,7 +62,7 @@ idle() { [[ $(get /api/state | of "a['tasks'][$1]['running']") == False ]]; }
 code() { get /api/state | of "a['tasks'][$1]['code']"; }
 dev_up() {
     idle 0 && fail "wsos dev завершилась"
-    output 0 | grep -q "open http://127.0.0.1:$((3000 + off))/"
+    grep -q "open http://127.0.0.1:$((3000 + off))/" <<<"$(output 0)"
 }
 answers() { [[ $(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((3000 + $1))/") == 200 ]]; }
 no_qemu() { ! pgrep -f "hostfwd=tcp:127.0.0.1:$((22 + off))-" >/dev/null; }
@@ -79,8 +79,8 @@ session=$(post /api/login "{\"token\":\"$token\"}" | of "a['session']")
     fail "ссылка сработала второй раз"
 echo "ok   ui: чужие запросы отклонены, ссылка — на один раз"
 
-post /api/init '{"scenario":"bun"}' | grep -q 'created wsos.toml' || fail "мастер"
-post /api/run '{"what":"dev"}' | grep -q '^{}' || fail "запуск wsos dev"
+grep -q 'created wsos.toml' <<<"$(post /api/init '{"scenario":"bun"}')" || fail "мастер"
+grep -q '^{}' <<<"$(post /api/run '{"what":"dev"}')" || fail "запуск wsos dev"
 wait_for "${BOOT_LIMIT:-900}" dev_up || fail "машина не поднялась"
 wait_for 60 answers "$off" || fail "приложение не ответило"
 echo "ok   ui: мастер, wsos dev, ответ — $((SECONDS - start)) с"
@@ -105,11 +105,11 @@ import json, sys
 e, p = (json.load(open(f)) for f in sys.argv[1:])
 print(json.dumps({"text": e["text"], "revision": p["revision"]}))
 PY
-post /api/save "@$top/save.json" | grep -q revision || fail "сохранение"
+grep -q revision <<<"$(post /api/save "@$top/save.json")" || fail "сохранение"
 diff <(grep -v '^outbound' "$work/wsos.toml") "$server/wsos.toml" >/dev/null || fail "изменилось не только outbound"
 [[ $(post /api/save "@$top/save.json" | of "a.get('error', '')") == *"changed outside"* ]] ||
     fail "старая версия перезаписала файл"
-redeployed() { output 0 | grep -q "redeployed live with the new manifest"; }
+redeployed() { grep -q "redeployed live with the new manifest" <<<"$(output 0)"; }
 wait_for 180 redeployed || fail "правка не дошла до машины"
 wait_for 60 answers "$off" || fail "нет ответа после правки"
 echo "ok   ui: правка сохранила остальной текст и дошла до машины"
@@ -124,25 +124,25 @@ server_up() { grep -q "machine is up" "$log.server"; }
 wait_for 300 server_up || fail "сервер не поднялся: $log.server"
 wait_for 60 answers "$far" || fail "сервер не ответил"
 run() { # команда, ещё поля; ждёт конца
-    post /api/run "{\"what\":\"$1\",\"host\":\"wsos@127.0.0.1\"${2:-}}" | grep -q '^{}' || fail "$1 не запустилась"
+    grep -q '^{}' <<<"$(post /api/run "{\"what\":\"$1\",\"host\":\"wsos@127.0.0.1\"${2:-}}")" || fail "$1 не запустилась"
     wait_for 300 idle 1 || fail "$1 не закончилась"
 }
 run rights
-[[ $(code 1) == 0 ]] && output 1 | grep -q "+ outbound app: api.example.com:443" || fail "rights"
+[[ $(code 1) == 0 ]] && grep -q "+ outbound app: api.example.com:443" <<<"$(output 1)" || fail "rights"
 deploy=",\"live\":true,\"check\":\"http://127.0.0.1:$((3000 + far))/\""
 run deploy "$deploy"
-[[ $(code 1) != 0 ]] && output 1 | grep -q -- "--same-rights" || fail "новые права выкачены без согласия"
+[[ $(code 1) != 0 ]] && grep -q -- "--same-rights" <<<"$(output 1)" || fail "новые права выкачены без согласия"
 run deploy "$deploy,\"accept_rights\":true"
 [[ $(code 1) == 0 ]] || fail "выкатка: код $(code 1)"
 run rights
-output 1 | grep -q "rights: the same" || fail "на сервере не тот манифест"
+grep -q "rights: the same" <<<"$(output 1)" || fail "на сервере не тот манифест"
 wait_for 30 answers "$far" || fail "сервер не ответил после выкатки"
 echo "ok   ui: права показаны, выкатка — только с согласия"
 kill $machine
 wait $machine 2>/dev/null || true
 machine=
 
-post /api/run '{"what":"dev"}' | grep -q '^{}' || fail "запуск wsos dev снова"
+grep -q '^{}' <<<"$(post /api/run '{"what":"dev"}')" || fail "запуск wsos dev снова"
 has_qemu() { ! no_qemu; }
 wait_for 120 has_qemu || fail "QEMU не запустилась"
 kill $ui

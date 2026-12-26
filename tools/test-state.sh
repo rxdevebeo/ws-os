@@ -61,7 +61,7 @@ for c in "env set app A=1" "rules confirm" "allow http add 10.0.2.2" "keys" "sec
 done
 as ci state export </dev/null >"$work/first" || fail "state export"
 [[ $(head -n 1 "$work/first") == "wsos state 1" && $(tail -n 1 "$work/first") == end ]] || fail "state export: $(cat "$work/first")"
-grep -c "^have key SHA256:" "$work/first" | grep -qx 2 || fail "ключи в выгрузке: $(cat "$work/first")"
+grep -qx 2 <<<"$(grep -c "^have key SHA256:" "$work/first")" || fail "ключи в выгрузке: $(cat "$work/first")"
 grep -q "^allow\|^env\|^signal" "$work/first" && fail "изменений ещё нет: $(cat "$work/first")"
 echo "ok   ключ can=config: выгрузка есть, отдельных команд правил, ключей и окружения нет"
 

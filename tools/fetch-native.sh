@@ -45,6 +45,6 @@ printf '#!/bin/sh\nexec gcc "$@" -specs "%s"\n' "$specs" >"$dl/bin/musl-gcc"
 chmod 755 "$dl/bin/musl-gcc"
 alpine_fetch "$dl" community "${COMMUNITY[@]}"
 alpine_fetch "$dl" main "${MAIN[@]}"
-rustup target list --installed | grep -qx x86_64-unknown-linux-musl ||
+grep -qx x86_64-unknown-linux-musl <<<"$(rustup target list --installed)" ||
     echo "нет цели Rust: rustup target add x86_64-unknown-linux-musl" >&2
 echo "native: $dl"

@@ -212,7 +212,7 @@ grep -q "^volume-error: the data volume does not save" <<<"$out" || fail "status
 echo "ok   том отцеплен на ходу: программа получила ошибку через $waited с, ядро отвечает"
 # Диск вернули на то же место: том сохраняет снова, без перезагрузки.
 qmp device_add '{"driver": "scsi-hd", "id": "datadev", "drive": "data", "bus": "scsi9.0", "scsi-id": 0, "lun": 0}' >/dev/null || fail "device_add"
-saved() { get "/file?name=back.txt&data=y" 20 >/dev/null 2>&1 && ! console status 2>/dev/null | grep -q volume-error; }
+saved() { get "/file?name=back.txt&data=y" 20 >/dev/null 2>&1 && ! grep -q volume-error <<<"$(console status 2>/dev/null)"; }
 retry 30 saved || fail "том не ожил после возврата диска: $(grep -a 'volume\|blk' "$log" | tail -5)"
 n=$(get "/count?from=1&to=$last")
 ((n == last)) || fail "после возврата диска потеряны строки: $n из $last"

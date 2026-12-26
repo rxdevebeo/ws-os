@@ -40,7 +40,7 @@ boot_iso() {
     done
     log_has "http: listening" || fail "сервер не запустился за $TIMEOUT с"
     log_has "site: ramdisk" || fail "ramdisk не загружен: $(grep -a 'amdisk\|site:' "$log" | head -3)"
-    curl --silent --fail --max-time 10 "$url/" | grep -qi "<html" || fail "страница сайта из ramdisk"
+    grep -qi "<html" <<<"$(curl --silent --fail --max-time 10 "$url/")" || fail "страница сайта из ramdisk"
     kill $qemu; wait $qemu 2>/dev/null || true
 }
 

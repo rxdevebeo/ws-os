@@ -11,6 +11,7 @@ BUN=${BUN:-$cache/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip npm: нет $BUN"; exit 0; }
 source tools/env.sh
 root=$cache/dl-musl/root
+mkdir -p out
 pkgs=$cache/npm-native
 mkdir -p "$pkgs"
 cp tools/npm/{package.json,bun.lock} "$pkgs/"

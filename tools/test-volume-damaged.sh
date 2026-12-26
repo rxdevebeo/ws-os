@@ -115,7 +115,7 @@ stop
 boot other "$ready" "$work/other.img"
 marker "WARNING: .wsos/keys is ignored: its signature does not match"
 console second version </dev/null >/dev/null 2>&1 && fail "ключ из файла с чужой подписью действует"
-console client status </dev/null | grep -q "volume-files-refused\|without a valid signature" || fail "status молчит о непринятом файле"
+grep -q "volume-files-refused\|without a valid signature" <<<"$(console client status </dev/null)" || fail "status молчит о непринятом файле"
 stop
 echo "ok   служебный файл с чужой подписью не принят, ключ из него не действует"
 
@@ -129,7 +129,7 @@ out=$(get "/read?name=bad.txt")
 console second version </dev/null >/dev/null || fail "подписанный файл ключей не принят своим ядром"
 out=$(console client status </dev/null)
 grep -q "bad.txt" <<<"$out" || fail "status молчит об испорченном файле: $out"
-curl --silent --max-time 5 "http://127.0.0.1:$HOST_PORT/metrics" | grep -q "^vol_damaged_files 1$" || fail "нет vol_damaged_files 1"
+grep -q "^vol_damaged_files 1$" <<<"$(curl --silent --max-time 5 "http://127.0.0.1:$HOST_PORT/metrics")" || fail "нет vol_damaged_files 1"
 console client volume export </dev/null >"$work/export.tar" || fail "volume export"
 list=$(tar -tf "$work/export.tar") || fail "архив не читается"
 grep -q "good.txt" <<<"$list" || fail "в архиве нет good.txt: $list"

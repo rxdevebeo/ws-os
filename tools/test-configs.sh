@@ -111,9 +111,9 @@ console config get web /app/web.conf --release | cmp - "$work/v1/web.conf" || fa
 log_has 'web: config "edited 1", write: Permission denied' || fail "правка открыта программе на запись"
 log_settled
 log_lacks "setting-1 = 0" || fail "вывод проверки попал в журнал"
-grep -a "config set\|set web" "$log" | grep -q "edited 1" && fail "текст конфига в журнале"
-console status | grep -q "config web /app/web.conf: edited" || fail "status не говорит о правке"
-console state export | grep -q "^have config web /app/web.conf SHA256:" || fail "state export"
+grep -q "edited 1" <<<"$(grep -a "config set\|set web" "$log")" && fail "текст конфига в журнале"
+grep -q "config web /app/web.conf: edited" <<<"$(console status)" || fail "status не говорит о правке"
+grep -q "^have config web /app/web.conf SHA256:" <<<"$(console state export)" || fail "state export"
 echo "ok   правка проверена, программа перезапущена и файл только читает"
 
 edit="tools/wsos config edit wsos@127.0.0.1 web /app/web.conf"
@@ -206,7 +206,7 @@ console release confirm >/dev/null || fail "release confirm"
 out=$(deploy client v3) || fail "тот же текст: $out"
 [[ $out == *"web /app/web.conf: the release has the same text"* ]] || fail "same: $out"
 answers "edited 4"
-console config | grep -q "^web .* release " || fail "правка не снята: $(console config)"
+grep -q "^web .* release " <<<"$(console config)" || fail "правка не снята: $(console config)"
 console release confirm >/dev/null || fail "release confirm v3"
 rel=$work/v2.img
 tools/wsos bundle "$rel" --rootfs "$work/layer2" --base "$work/base" --manifest "$work/m.toml" >/dev/null || fail "bundle"

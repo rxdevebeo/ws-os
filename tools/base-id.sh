@@ -22,7 +22,7 @@ output() {
     shift
     for loader in lib/ld-musl-x86_64.so.1 lib64/ld-linux-x86-64.so.2; do
         # Загрузчик берётся тот, который назван в самом файле.
-        [[ -e $rootfs/$loader ]] && readelf -lW "$rootfs/$file" | grep -q "interpreter: .*/${loader##*/}\]" || continue
+        [[ -e $rootfs/$loader ]] && grep -q "interpreter: .*/${loader##*/}\]" <<<"$(readelf -lW "$rootfs/$file")" || continue
         lib=$rootfs/lib:$rootfs/usr/lib
         [[ $loader != lib64/* ]] || lib=$rootfs/lib/x86_64-linux-gnu:$rootfs/usr/lib/x86_64-linux-gnu
         # Абсолютная ссылка образа на хосте ведёт к загрузчику самого хоста: с

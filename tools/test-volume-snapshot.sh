@@ -15,6 +15,7 @@ source tools/env.sh
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 data=out/test-volume-snapshot-data.img
 rm -f "$data"
+mkdir -p out
 truncate -s 2G "$data"
 source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/volume.toml MEMORY=3G CPU=max TIMEOUT=600 APP_PORT=3000 DATA_DISK=$data

@@ -25,7 +25,7 @@ for p in ${PROGRAMS:-}; do
     cp "$p" "$rootfs/bin/${name%%-[0-9]*}"
 done
 for f in "$rootfs"/bin/*; do
-    if readelf -lW "$f" | grep -q INTERP; then
+    if grep -q INTERP <<<"$(readelf -lW "$f")"; then
         echo "$f: динамическая программа, профилю native нужна статическая" >&2
         exit 1
     fi

@@ -64,7 +64,7 @@ wait_count 'job slow: still busy at its next time' 1 120 || fail "slow: срок
 echo "ok   slow: срок пропущен, запуски не наложились"
 
 log_lacks 'yearly ran' || fail "yearly запустился"
-console jobs | grep -q '^yearly .*next [0-9]*-02-29 00:00:00, not run since boot' || fail "jobs: $(console jobs)"
+grep -q '^yearly .*next [0-9]*-02-29 00:00:00, not run since boot' <<<"$(console jobs)" || fail "jobs: $(console jobs)"
 echo "ok   yearly: ждёт 29 февраля"
 
 n=$(grep -ac 'slow ran' "$log")

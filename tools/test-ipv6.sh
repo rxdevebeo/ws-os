@@ -17,6 +17,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/env.sh
+mkdir -p out
 source tools/qemu-server.sh
 LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19050} + 60))}
 QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}

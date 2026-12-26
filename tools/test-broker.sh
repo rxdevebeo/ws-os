@@ -348,7 +348,7 @@ got=$(ask "$app" "$s3/photos/$name" -X PUT -H 'Content-Type: image/jpeg' -d othe
 [[ $got == '{"error": "PreconditionFailed"}412' ]] || fail "файл перезаписан: $got"
 got=$(ask "$app" "$s3/photos/$name")
 [[ $got == "{\"sha256\": \"$sum\"}200" ]] || fail "файл из хранилища: $got"
-curl -s --max-time 60 -o /dev/null -D - "$app/?to=$s3/photos/$name" | grep -qi '^etag: "v1"' ||
+grep -qi '^etag: "v1"' <<<"$(curl -s --max-time 60 -o /dev/null -D - "$app/?to=$s3/photos/$name")" ||
     fail "ETag не дошёл до программы"
 got=$(ask "$app" "$s3/%3Flist-type=2%26prefix=photos%252Fa")
 [[ $got == "{\"keys\": [\"/bucket/photos/$name\"]}200" ]] || fail "список хранилища: $got"

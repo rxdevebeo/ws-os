@@ -158,7 +158,7 @@ refused() { # refused ЧТО: оба семейства — ENETUNREACH сраз
         r=$(ask "code?host=$host")
         [[ $r =~ ^ENETUNREACH\ (.*\ )?[0-9]{1,3}$|^ENETUNREACH\ (.*\ )?1[0-9]{3}$ ]] || fail "$1: соединение с $host: $r"
     done
-    ask "" | grep -q private-net || fail "$1: сайт не отвечает"
+    grep -q private-net <<<"$(ask "")" || fail "$1: сайт не отвечает"
 }
 
 private=(-netdev "user,id=n1,net=10.7.0.0/24,host=10.7.0.1,dhcpstart=10.7.0.50,ipv6-prefix=fd00:7::,ipv6-prefixlen=64,ipv6-host=fd00:7::1,hostfwd=tcp:127.0.0.1:$SSH_PRIVATE-10.7.0.15:22"
@@ -190,7 +190,7 @@ echo "ok   private-net: частный адрес отправителя или 
 [[ $(ask "hold?host=10.7.0.1") == ok && $(ask "hold?host=fd00:7::1") == ok ]] || fail "долгие соединения"
 qmp set_link '{"name": "nic1", "up": false}'
 for ((i = 0; i < 20; i++)); do
-    ask "" | grep -q private-net || fail "сайт не отвечает без частной сети"
+    grep -q private-net <<<"$(ask "")" || fail "сайт не отвечает без частной сети"
     sleep 0.5
 done
 r=$(ask held)

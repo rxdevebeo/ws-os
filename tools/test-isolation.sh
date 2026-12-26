@@ -24,6 +24,7 @@ source tools/env.sh
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 data=out/test-isolation-data.img
 rm -f "$data"
+mkdir -p out
 truncate -s 160M "$data"
 source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/isolation.toml MEMORY=2G CPU=max TIMEOUT=300 APP_PORT=3000 DATA_DISK=$data
@@ -96,7 +97,7 @@ echo "ok   readdir /data — только своё; удалить и перез
 areas=$(console volume ls .apps)
 grep -qE ' app$' <<<"$areas" && grep -qE ' victim$' <<<"$areas" || fail "volume ls .apps: $areas"
 [[ $(console volume get .apps/app/mine.txt) == app-data ]] || fail "volume get .apps/app/mine.txt"
-console volume ls </dev/null | grep -Eq ' (mine|secret)\.txt$' && fail "файлы программ в корне тома"
+grep -Eq ' (mine|secret)\.txt$' <<<"$(console volume ls </dev/null)" && fail "файлы программ в корне тома"
 echo "ok   на томе: /data/.apps/app и /data/.apps/victim"
 
 fsop() { get "/fs?op=$1&a=$2&b=${3:-}"; }
@@ -148,7 +149,7 @@ refused ok create /etc/new
 [[ $(fsop list /etc) == *new* ]] || fail "readdir своей копии /etc"
 console restart victim >/dev/null || fail "restart victim"
 wait_log "victim: rss" 90 2 || fail "victim не перезапустилась"
-grep -a "victim: rss" "$log" | grep -q patched && fail "правка app дошла до victim"
+grep -q patched <<<"$(grep -a "victim: rss" "$log")" && fail "правка app дошла до victim"
 echo "ok   writable: app правит свою копию /etc, victim читает файл выпуска"
 
 for f in metrics params journal forecast history heartbeat bans; do

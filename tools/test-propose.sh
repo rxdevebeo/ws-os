@@ -135,7 +135,7 @@ echo "ok   подтверждение другим ключом выполняе
 propose noexec app
 as client env set app A=1 >/dev/null || fail "env set"
 refused stale client approve "$n" "$code"
-as client rules | grep -q noexec && fail "устаревшее предложение выполнено"
+grep -q noexec <<<"$(as client rules)" && fail "устаревшее предложение выполнено"
 # Правка файла настроек без перезапуска — тоже другое состояние.
 propose restart app
 before=$pid

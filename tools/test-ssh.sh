@@ -50,7 +50,7 @@ grep -q "ssh: listening" <<<"$(run "log 5")" || grep -q "ssh: listening" <<<"$(r
 warn=$(run "log warnings") || fail "log warnings"
 grep -v -q WARNING <<<"${warn:-WARNING}" && fail "log warnings: строка без WARNING: $(grep -v -m1 WARNING <<<"$warn")"
 grep -q "^port 22 " <<<"$(run net)" || fail "net без пула SSH"
-{ run frobnicate || true; } | grep -q "unknown command" || fail "неизвестная команда без сообщения"
+grep -q "unknown command" <<<"$(run frobnicate || true)" || fail "неизвестная команда без сообщения"
 
 # Интерактивная консоль с PTY: команды из ввода, выход по exit.
 out=$(printf 'help\r\nuptime\r\nexit\r\n' | timeout 60 ssh -tt "${ssh_opts[@]}" -i "$keys/client" wsos@127.0.0.1 2>/dev/null | tr -d '\r') || true
@@ -67,7 +67,7 @@ out=$( (for _ in $(seq 80); do printf 'metrics\n'; done; echo exit) |
 [[ $(grep -c "^ssh_logins " <<<"$out") == 80 ]] || fail "смена ключей: ответов $(grep -c "^ssh_logins " <<<"$out") из 80"
 rekeys=$(grep -c "SSH2_MSG_NEWKEYS received" "$keys/rekey.log")
 ((rekeys >= 5)) || fail "ключи сменились $rekeys раз"
-if ssh -Q kex | grep -q '^mlkem768x25519-sha256$'; then
+if grep -q '^mlkem768x25519-sha256$' <<<"$(ssh -Q kex)"; then
     grep -q "kex: algorithm: mlkem768x25519-sha256" "$keys/rekey.log" || fail "обмен ключами: $(grep -m1 'kex: algorithm' "$keys/rekey.log")"
 fi
 # На соединение — один процесс; прежние завершились вместе с сеансами.

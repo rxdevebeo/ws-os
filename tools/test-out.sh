@@ -223,7 +223,7 @@ json=(-H 'Content-Type: application/json')
 add() { ask /hooks/targets "${json[@]}" -d "{\"url\":\"https://$1\"}"; }
 field() { sed -nE "s/.*\"$1\":\"([^\"]*)\".*/\1/p"; }
 seen() { grep -c -- "$1" "$mock/requests" || true; }
-shows() { console out | grep -q "$1"; } # состояние обновляется раз в секунду
+shows() { grep -q "$1" <<<"$(console out)"; } # состояние обновляется раз в секунду
 came() { (($(seen "$1") > 0)); }
 
 wait_for 10 grep -q ready "$mock/out" || fail "получатель не запустился: $(cat "$mock/out")"
@@ -233,7 +233,7 @@ boot first first.img
 curl -s "$app/burst?n=$BURST" >/dev/null
 sleep 3
 curl -s --max-time 10 "$other/exit" >/dev/null || true
-done_burst() { curl -s "$app/burst" | grep -q '"ms"\|error'; }
+done_burst() { grep -q '"ms"\|error' <<<"$(curl -s "$app/burst")"; }
 wait_for 600 done_burst || fail "всплеск не закончился"
 result=$(curl -s "$app/burst")
 [[ $result == "{\"accepted\":$BURST,"* ]] || fail "принято не всё: $result"
@@ -299,7 +299,7 @@ in_log 'key=hidden' && fail "путь веб-хука в логе"
 sleep 5
 came '"/in?key=hidden"' && fail "веб-хук ушёл до конца паузы"
 wait_for 10 shows "$id $HOOK held for" || fail "команда out: $(console out)"
-console out approve hooks "$id" | grep -q 'is approved' || fail "адрес не разрешён"
+grep -q 'is approved' <<<"$(console out approve hooks "$id")" || fail "адрес не разрешён"
 wait_for 30 came '"/in?key=hidden"' || fail "веб-хук не дошёл: $(grep -a wsos-out "$log" | tail -3)"
 python3 -I - "$mock/requests" "$secret" <<'PY' || fail "подпись веб-хука"
 import base64, hashlib, hmac, json, sys
@@ -372,7 +372,7 @@ came 'private", "headers": {"Host": "moved' && fail "запрос ушёл на 
 echo "ok   перенаправление и хост из пути: только имена из правил, без ключа и не в частную сеть"
 
 # 5. Запрет.
-console out deny hooks "$id" | grep -q "$HOOK is denied" || fail "адрес не запрещён"
+grep -q "$HOOK is denied" <<<"$(console out deny hooks "$id")" || fail "адрес не запрещён"
 [[ $(ask "/hooks/$id" -d x) == *404 ]] || fail "запрещённый адрес принимает"
 [[ $(add "$HOOK/again") == *'denied this host'*403 ]] || fail "запрещённый хост добавлен снова"
 console out deny hooks t0 >/dev/null 2>&1 && fail "запрещён несуществующий адрес"

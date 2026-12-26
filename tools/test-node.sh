@@ -11,6 +11,7 @@ cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 rootfs=$(tools/node-rootfs.sh) || { [[ $? == 3 ]] && { echo "skip node: нет Node.js (tools/fetch-node.sh)"; exit 0; }; exit 1; }
 source tools/qemu-server.sh
+mkdir -p out
 musl=$cache/dl-musl/root
 bun=$cache/bun-musl/bun-linux-x64-musl/bun
 install() { # install КАТАЛОГ — пакеты по его bun.lock, без скриптов установки

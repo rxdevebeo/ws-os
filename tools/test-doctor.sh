@@ -126,7 +126,7 @@ out=$(wsos client doctor "$host" --save "$work/case.tar") || fail "doctor --save
 told "Saved to $work/case.tar"
 case=$(tar -xOf "$work/case.tar") || fail "архив не читается"
 for name in report.txt log.jsonl status.json ps.json boot.txt budgets.txt; do
-    tar -tf "$work/case.tar" | grep -qx "wsos-doctor/$name" || fail "в архиве нет $name"
+    grep -qx "wsos-doctor/$name" <<<"$(tar -tf "$work/case.tar")" || fail "в архиве нет $name"
 done
 grep -qF 'DB_PASSWORD=...' <<<"$case" || fail "в архиве нет команды env set"
 grep -qF hunter-two <<<"$case" && fail "секрет в архиве"

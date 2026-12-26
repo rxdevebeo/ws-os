@@ -24,6 +24,7 @@ if [[ ${1:-} != inside ]]; then
     BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
     [[ -x $BUN ]] || { echo "skip upload: нет $BUN"; exit 0; }
     unshare -Urn true 2>/dev/null || { echo "skip upload: нет пространств имён пользователя"; exit 0; }
+    mkdir -p out
     cat >out/test-upload.toml <<'EOF'
 dhcp = true
 

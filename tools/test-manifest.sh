@@ -75,7 +75,7 @@ headers=$(curl --silent --fail --max-time 10 "$app/headers") || fail "/headers"
 deadline=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("x-wsos-deadline", ""))' <<<"$headers")
 python3 -c 'import sys,time; d=int(sys.argv[1]); now=time.time()*1000; sys.exit(0 if 20000 < d-now < 40000 else 1)' "$deadline" ||
     fail "X-WSOS-Deadline «$deadline» не через 30 с от сейчас"
-curl --silent --fail --max-time 10 -H "X-WSOS-Deadline: 1" "$app/headers" | grep -q '"x-wsos-deadline":"1"' &&
+grep -q '"x-wsos-deadline":"1"' <<<"$(curl --silent --fail --max-time 10 -H "X-WSOS-Deadline: 1" "$app/headers")" &&
     fail "X-WSOS-Deadline клиента дошёл до программы"
 echo "ok   лимиты входной точки из манифеста; X-WSOS-Deadline через 30 с, подделка клиента отброшена"
 

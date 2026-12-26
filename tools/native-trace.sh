@@ -75,7 +75,7 @@ if [[ -x $root/usr/bin/vaultwarden && -d $musl && -d $node ]]; then
     curl -sf -o /dev/null -c "$tmp/cookie" --data-urlencode "token=$token" "$url/admin"
     curl -sf -o /dev/null -b "$tmp/cookie" -H 'Content-Type: application/json' \
         -d '{"email":"user@example.test"}' "$url/admin/invite"
-    curl -sf -b "$tmp/cookie" "$url/admin/users" | grep -q user@example.test
+    grep -q user@example.test <<<"$(curl -sf -b "$tmp/cookie" "$url/admin/users")"
     stop
     echo "ok   vaultwarden: вход, приглашение, список пользователей, SIGTERM остановил"
 else

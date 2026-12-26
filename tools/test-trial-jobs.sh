@@ -92,7 +92,7 @@ booted "$n" && fail "проба отменена посреди задания: 
 log_has 'job migrate: exited with code 0' || fail "задание оборвано: $(tail -3 "$log")"
 grep -q '"before_jobs":\["migrate"\]' <<<"$state" || fail "release --json не назвал задание: $state"
 until_ok $((120 * slow)) ready || fail "программа не отвечает после задания"
-confirmed() { console "$p22" release --json | grep -q '"trial":false'; }
+confirmed() { grep -q '"trial":false' <<<"$(console "$p22" release --json)"; }
 until_ok $((120 * slow)) confirmed || fail "выпуск не подтверждён: $(tail -3 "$log")"
 (($(boots) == n)) || fail "проба отменена посреди задания"
 echo "ok   задание втрое дольше срока пробы: выпуск подтверждён без перезагрузки"

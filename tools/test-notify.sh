@@ -151,7 +151,7 @@ echo "ok   падение программы — вебхуком по HTTPS, л
 # ниже 52.
 app "/fds?n=52&ms=20000" >/dev/null || fail "программа не открыла файлы"
 wait_for 20 in_log 'WARNING: app\[[0-9]*\]: fds at' || fail "нет предупреждения о бюджете: $(console ps)"
-console metrics | grep -qE '^budget_used_pct\{program="app",pid="[0-9]+",budget="fds"\} (8|9|10)[0-9]' || fail "метрика бюджета"
+grep -qE '^budget_used_pct\{program="app",pid="[0-9]+",budget="fds"\} (8|9|10)[0-9]' <<<"$(console metrics)" || fail "метрика бюджета"
 wait_for 60 hooked 'fds at' || fail "бюджет не пришёл вебхуком"
 echo "ok   бюджет на 80%: $(grep -ao 'fds at.*' "$log" | head -1)"
 

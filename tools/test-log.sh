@@ -294,7 +294,7 @@ print(len([json.loads(l) for l in sys.stdin]))') == 10 ]] || fail "стеки в
     grep -q "GET :3000$long  app" "$work/requests" || fail "нет длинного пути: $(grep -a long "$work/requests" | head -2)"
     grep -q secretword "$work/requests" && fail "параметры в журнале"
     app "/cut$(printf 'y%.0s' {1..600})"
-    console log requests 1 --grep /cuty | grep -q 'y\.\.\.  app' || fail "обрезанный путь не отмечен"
+    grep -q 'y\.\.\.  app' <<<"$(console log requests 1 --grep /cuty)" || fail "обрезанный путь не отмечен"
     [[ $(console log requests 100000 --grep /COUNT/ | wc -l) == 400 ]] || fail "в журнале не все запросы"
     [[ $(console log requests 3 --program app --json --grep /count/ | python3 -I -c 'import json,sys
 r = [json.loads(l) for l in sys.stdin]

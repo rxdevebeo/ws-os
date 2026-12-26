@@ -19,6 +19,7 @@ rootfs=$(BUN=$BUN tools/go-rootfs.sh)
 source tools/qemu-server.sh
 data=out/test-go-data.img
 rm -f "$data"
+mkdir -p out
 truncate -s 256M "$data"
 slow=1
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=4

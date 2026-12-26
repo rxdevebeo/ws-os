@@ -38,7 +38,7 @@ console() {
 # as АДРЕС ПУТЬ — запрос клиента; code — только код ответа.
 as() { curl -s --max-time 60 -H "X-Forwarded-For: $1" "$app$2"; }
 code() { curl -s -o /dev/null -w '%{http_code}' --max-time 60 -H "X-Forwarded-For: $1" "$app$2" || true; }
-banned() { console bans | grep -q "$1 .*hard.*breach\|$1 .*breach.*hard"; }
+banned() { grep -q "$1 .*hard.*breach\|$1 .*breach.*hard" <<<"$(console bans)"; }
 ready() {
     for ((i = 0; i < 120; i++)); do
         [[ $(code 198.51.100.1 /) == 200 ]] && return
@@ -60,7 +60,7 @@ for n in 1 2 3; do
         grep -q "app\[[0-9]*\]: forbidden connection: 169.254.169.254:80; requests in work: .*GET /slow from 198.51.100.11" <<<"$out" &&
             grep -q "GET /fetch from 203.0.113.1" <<<"$out" || fail "подозреваемые: $out"
         grep -q hunter2 <<<"$out" && fail "параметры запроса в записи: $out"
-        console bans | grep -q "breach" && fail "решение по одному событию с двумя подозреваемыми: $(console bans)"
+        grep -q "breach" <<<"$(console bans)" && fail "решение по одному событию с двумя подозреваемыми: $(console bans)"
     fi
     wait $neighbour
 done
@@ -72,7 +72,7 @@ echo "ok   breach: SSRF рядом с честными — в записи об�
 as 203.0.113.2 /run >/dev/null || true
 for ((i = 0; i < 20; i++)); do banned 203.0.113.2 && break; sleep 1; done
 banned 203.0.113.2 || fail "чужой код: решения нет: $(console bans; console breaches)"
-console breaches | grep -q "forbidden system call: setpriority (141); requests in work: GET /run from 203.0.113.2; suspect 203.0.113.2" ||
+grep -q "forbidden system call: setpriority (141); requests in work: GET /run from 203.0.113.2; suspect 203.0.113.2" <<<"$(console breaches)" ||
     fail "чужой код: запись: $(console breaches)"
 ready
 [[ $(code 203.0.113.2 /) == 403 ]] || fail "после перезапуска программы решение потеряно"
@@ -101,7 +101,7 @@ echo "ok   breach: .htaccess и замок r+ — не взлом, поиск м
 
 as 198.51.100.20 "/later?url=http://169.254.1.1/" >/dev/null
 for ((i = 0; i < 20; i++)); do
-    console breaches | grep -q "forbidden connection: 169.254.1.1:80; no requests in work" && break
+    grep -q "forbidden connection: 169.254.1.1:80; no requests in work" <<<"$(console breaches)" && break
     sleep 1
 done
 ((i < 20)) || fail "фоновое действие: $(console breaches)"
@@ -110,7 +110,7 @@ echo "ok   breach: фоновая работа программы — запис
 
 for n in 1 2 3; do as 198.51.100.3$n "/fetch?url=http://192.0.2.9/" >/dev/null; done
 [[ $(code 198.51.100.33 /) == 200 ]] || fail "привычка программы принята за атаку: $(console breaches)"
-console breaches | grep -q "192.0.2.9:80.*many clients cause it" || fail "нет вывода о привычке: $(console breaches)"
+grep -q "192.0.2.9:80.*many clients cause it" <<<"$(console breaches)" || fail "нет вывода о привычке: $(console breaches)"
 echo "ok   breach: одно действие у трёх адресов — программа, а не клиент"
 
 log_has "breach: app\[[0-9]*\]: forbidden connection" || fail "нет оповещения о соединении"

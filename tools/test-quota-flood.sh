@@ -16,6 +16,7 @@ source tools/env.sh
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 data=out/test-quota-flood-data.img
 rm -f "$data"
+mkdir -p out
 truncate -s 4G "$data"
 source tools/qemu-server.sh
 manifest=out/test-quota-flood.toml

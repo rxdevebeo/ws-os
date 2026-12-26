@@ -22,6 +22,7 @@ source tools/env.sh
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 data=out/test-quota-data.img
 rm -f "$data"
+mkdir -p out
 truncate -s 1G "$data"
 keys=out/test-quota-ssh
 rm -rf "$keys"

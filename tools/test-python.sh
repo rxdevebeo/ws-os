@@ -104,12 +104,13 @@ fi
 if [[ -z ${ONLY:-} || $ONLY == django ]]; then
 data=out/test-python-data.img
 rm -f "$data"
+mkdir -p out
 truncate -s 256M "$data"
 export DATA_DISK=$data MANIFEST=manifests/python-django.toml
 start_server python-django
 wait_log "job migrate: exited with code" 600 || fail "миграция не завершилась: $(tr -d '\r' <"$log" | grep -a 'migrate\[' | tail -4)"
 log_has "job migrate: exited with code 0" || fail "миграция: $(tr -d '\r' <"$log" | grep -a 'migrate\[' | tail -6)"
-tr -d '\r' <"$log" | grep -aq "migrate\[[0-9]*\]: .*Applying notes.0001_initial... OK" || fail "миграция notes не применена"
+grep -aq "migrate\[[0-9]*\]: .*Applying notes.0001_initial... OK" <<<"$(tr -d '\r' <"$log")" || fail "миграция notes не применена"
 wait_http / 600 || fail "Django не отвечает: $(tr -d '\r' <"$log" | grep -a 'web\[\|Error' | tail -6)"
 body=$(curl -sS --max-time 30 "$app/") || fail "GET /"
 [[ $body == *'"hello": "django on wsos"'* ]] || fail "GET /: $body"
@@ -127,7 +128,7 @@ cp "$log" "$log.boot1"
 start_server python-django out/test-python-django.img
 wait_log "job migrate: exited with code" 600 || fail "миграция после сброса не завершилась"
 log_has "job migrate: exited with code 0" || fail "миграция после сброса: $(tr -d '\r' <"$log" | grep -a 'migrate\[' | tail -6)"
-tr -d '\r' <"$log" | grep -aq "migrate\[[0-9]*\]: .*No migrations to apply" || fail "после сброса миграции применились заново"
+grep -aq "migrate\[[0-9]*\]: .*No migrations to apply" <<<"$(tr -d '\r' <"$log")" || fail "после сброса миграции применились заново"
 wait_http / 600 || fail "Django после сброса не отвечает"
 body=$(curl -sS --max-time 30 "$app/notes") || fail "GET /notes"
 [[ $body == '{"notes": ["created by migration", "before reset"]}' ]] || fail "после сброса: $body"

@@ -155,7 +155,7 @@ fix_disk data
 boot
 now=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | sed -n 's/.*start \([0-9]*\);.*/\1/p')
 [[ $now == $((starts + 1)) ]] || fail "после неудачного возврата файлы не прежние: запусков $now, было $starts"
-console keys </dev/null | grep -q "after-snapshot" || fail "служебные записи не прежние: $(console keys </dev/null)"
+grep -q "after-snapshot" <<<"$(console keys </dev/null)" || fail "служебные записи не прежние: $(console keys </dev/null)"
 echo "ok   возврат к снимку не записался: файлы и служебные записи прежние"
 
 # Предыдущая остановка считается сбоем: отметку о ней том не записал.

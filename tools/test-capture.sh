@@ -90,7 +90,7 @@ wait "$cap" || fail "capture --for: код $?"
 (($(frames "$work/a.pcap" "src port 3000") >= 3 && $(frames "$work/a.pcap" "dst port 3000") >= 3)) ||
     fail "не обе стороны: $(dump "$work/a.pcap")"
 [[ $(frames "$work/a.pcap" not port 3000) == 0 ]] || fail "фильтр пропустил чужое"
-dump "$work/a.pcap" -A | grep -q capture-needle || fail "нет содержимого запроса"
+grep -q capture-needle <<<"$(dump "$work/a.pcap" -A)" || fail "нет содержимого запроса"
 sums=$(dump "$work/a.pcap" -vv "src port 3000")
 grep -q "cksum 0x[0-9a-f]* (correct)" <<<"$sums" && ! grep -q incorrect <<<"$sums" || fail "суммы: $sums"
 echo "ok   --for, фильтр, обе стороны, суммы верны: $(frames "$work/a.pcap") кадров"

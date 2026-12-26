@@ -155,5 +155,5 @@ for round in 1 2; do
     report="boot: WARNING: the report of a kernel failure at .* is still kept"
 done
 echo "ok   $DATA_BUS: непрочитанный отчёт о сбое пережил рост диска"
-grep -av "the previous boot ended with a kernel failure" "$work/all.log" | grep -aq "EXCEPTION\|panicked" && fail "ошибка в логе ядра"
+grep -aq "EXCEPTION\|panicked" <<<"$(grep -av "the previous boot ended with a kernel failure" "$work/all.log")" && fail "ошибка в логе ядра"
 exit 0

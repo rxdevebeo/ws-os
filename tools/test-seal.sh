@@ -22,6 +22,7 @@ source tools/env.sh
 rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
 data=out/test-seal-data.img
 rm -f "$data"
+mkdir -p out
 truncate -s 160M "$data"
 # Перезапуск после падения нужен этой проверке.
 export WSOS_RESTART=1
@@ -105,7 +106,7 @@ wait_log "app\[[0-9]*\]: syscall 16 (ioctl) is outside profile bun (sealed): ENO
 out=$(get /count) || fail "после ENOSYS процесс не отвечает: $out"
 [[ $(grep -ac "listening: sealed" "$log") == 1 ]] || fail "после ENOSYS процесс перезапускался"
 out=$(get /chdir) && [[ $out == ok ]] || fail "chdir из seal_keep: $out"
-console seal | grep -q "app: sealed after start; removed calls: ENOSYS.*seal_keep: chdir" || fail "seal: $(console seal)"
+grep -q "app: sealed after start; removed calls: ENOSYS.*seal_keep: chdir" <<<"$(console seal)" || fail "seal: $(console seal)"
 echo "ok   гибрид: ioctl после печати — ENOSYS, процесс жив; chdir из seal_keep работает"
 
 out=$(console seal app drop chdir) || fail "seal app drop chdir: $out"
@@ -117,7 +118,7 @@ get /isatty >/dev/null || true
 wait_log "app\[[0-9]*\]: syscall 16 (ioctl) is outside profile bun (sealed): killed" 30 || fail "seal strict: ioctl не завершил процесс: $(grep -a 'app\[' "$log" | tail -3)"
 wait_log "listening: sealed" 120 2 || fail "после seal strict не перезапущена"
 answers
-console seal | grep -q "end the process (seal strict).*dropped from the console: chdir" || fail "seal после перезапуска: $(console seal)"
+grep -q "end the process (seal strict).*dropped from the console: chdir" <<<"$(console seal)" || fail "seal после перезапуска: $(console seal)"
 console seal reset >/dev/null
 out=$(get /isatty) && [[ $out == false ]] || fail "после seal reset: $out"
 out=$(get /chdir) && [[ $out == ok ]] || fail "chdir после seal reset: $out"

@@ -108,7 +108,7 @@ stopped() {
     get "$app/sleep?ms=2000" >"$keys/$name.slow" 2>&1 &
     local req=$!
     sleep 0.5
-    console "restart $name" | grep -q restarting || fail "$name: restart не принят"
+    grep -q restarting <<<"$(console "restart $name")" || fail "$name: restart не принят"
     for ((i = 0; i < 60 * slow; i++)); do
         ! grep -aq "restart $name: done\|WARNING: restart $name" "$log" || break
         sleep 1

@@ -47,9 +47,9 @@ one() { # one КОЛЬЦО ПУТЬ — последняя строка о пу�
 [[ $(code '/?token=SECRET') == 200 ]] || fail "/ не ответил"
 line=$(one last /)
 [[ $line == *" 200 "*" GET :3000/ "* ]] || fail "обычный запрос: «$line»"
-console trace last 500 | grep -q SECRET && fail "параметры запроса в trace last"
-curl --silent --head "$app/" | grep -qi x-request-id && fail "X-Request-ID без trace_sample"
-console trace | grep -q ':3000/ ' || fail "trace без слова — не last"
+grep -q SECRET <<<"$(console trace last 500)" && fail "параметры запроса в trace last"
+grep -qi x-request-id <<<"$(curl --silent --head "$app/")" && fail "X-Request-ID без trace_sample"
+grep -q ':3000/ ' <<<"$(console trace)" || fail "trace без слова — не last"
 console trace often >/dev/null 2>&1 && fail "trace often принято"
 
 [[ $(code '/cached?ttl=60&k=t') == 200 && $(code '/cached?ttl=60&k=t') == 200 ]] || fail "/cached"
@@ -93,8 +93,8 @@ for _ in range(2300):
     if r.will_close:
         c.close()
 P
-console trace last 500 | grep -q ':3000/work ' && fail "в последних — старые запросы"
-console trace errors | grep -q ' 504 ' || fail "504 вытеснен обычными запросами"
+grep -q ':3000/work ' <<<"$(console trace last 500)" && fail "в последних — старые запросы"
+grep -q ' 504 ' <<<"$(console trace errors)" || fail "504 вытеснен обычными запросами"
 [[ $(console trace last 7 | wc -l) == 7 ]] || fail "trace last 7"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   504 и уход клиента — в trace errors, 2300 обычных запросов их не вытеснили"

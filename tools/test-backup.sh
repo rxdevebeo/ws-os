@@ -114,9 +114,9 @@ for k in $(seq 51 80); do app "/insert?k=$k" >/dev/null || fail "вставка 
 app "/file?name=config.json&data=v2" >/dev/null
 [[ $(console volume get .apps/app/config.json </dev/null) == v2 ]] || fail "volume get"
 [[ $(console volume get /data/.apps/app/config.json base </dev/null) == v1 ]] || fail "volume get из снимка"
-console volume ls .apps/app </dev/null | grep -Eq '^0[0-7]{3} +[0-9]+ app\.db$' || fail "volume ls"
+grep -Eq '^0[0-7]{3} +[0-9]+ app\.db$' <<<"$(console volume ls .apps/app </dev/null)" || fail "volume ls"
 console volume ls / base </dev/null >/dev/null && fail "volume ls вне тома"
-console volume snapshots </dev/null | grep -q '^base ' || fail "volume snapshots"
+grep -q '^base ' <<<"$(console volume snapshots </dev/null)" || fail "volume snapshots"
 # Просмотр: файл и строка таблицы одной командой.
 wsos() {
     WSOS_SSH_KEY="$keys/$key" WSOS_SSH_PORT=$((port + 1)) WSOS_SSH_INSECURE=1 \
@@ -134,7 +134,7 @@ grep -q "may only read" <<<"$out" || fail "wsos sql --db: запись: $out"
 out=$(wsos sql wsos@127.0.0.1 app --db config.json "SELECT 1" 2>&1) && fail "wsos sql --db: не база"
 grep -q "not an SQLite database" <<<"$out" || fail "wsos sql --db: не база: $out"
 [[ $(wsos data wsos@127.0.0.1 app app.db --table t --row 80) == *'k: 80'* ]] || fail "wsos sql --db изменил базу"
-console volume snapshots </dev/null | grep -q '^view-' && fail "wsos data или sql не убрала свой снимок"
+grep -q '^view-' <<<"$(console volume snapshots </dev/null)" && fail "wsos data или sql не убрала свой снимок"
 console volume snapshot base </dev/null >/dev/null && fail "второй снимок с тем же именем"
 console volume snapshot tmp-x </dev/null >/dev/null && fail "имя временного снимка"
 
@@ -154,14 +154,14 @@ console volume export base </dev/null >"$work/base.tar" || fail "volume export b
 got=$(rows "$work/base.tar" 1 100000) || fail "выгрузка не читается"
 read -r check n <<<"$got"
 [[ $check == ok && $n == 50 ]] || fail "снимок base: integrity_check $check, строк $n, ждали 50"
-console volume snapshots </dev/null | grep -q '^tmp-' && fail "временный снимок остался"
+grep -q '^tmp-' <<<"$(console volume snapshots </dev/null)" && fail "временный снимок остался"
 app /healthz >/dev/null 2>&1 || true
 echo "ok   снимок base неизменен, выгрузка под нагрузкой согласована (подтверждено 1000..$acked)"
 
 # Оборванная выгрузка удаляет временный снимок сама.
 console volume export </dev/null 2>/dev/null | head -c 1000 >/dev/null || true
 for ((i = 0; i < 50; i++)); do
-    console volume snapshots </dev/null | grep -q '^tmp-' || break
+    grep -q '^tmp-' <<<"$(console volume snapshots </dev/null)" || break
     sleep .5
 done
 ((i < 50)) || fail "временный снимок оборванной выгрузки остался"
@@ -176,7 +176,7 @@ out=$(wsos sql wsos@127.0.0.1 app --db app.db "SELECT 1" 2>&1) && fail "wsos sql
 grep -q "code: denied" <<<"$out" || fail "wsos sql --db: ключ выкатки: $out"
 key=client
 console volume export --system </dev/null >"$work/system.tar" || fail "volume export --system"
-tar -tf "$work/system.tar" | grep -qx '.wsos/keys' || fail "нет .wsos/keys в выгрузке --system"
+grep -qx '.wsos/keys' <<<"$(tar -tf "$work/system.tar")" || fail "нет .wsos/keys в выгрузке --system"
 echo "ok   role=deploy не читает том; --system выгружает служебные файлы"
 
 # --- «Машина умерла»: новая, с пустым диском -----------------------------------
@@ -225,7 +225,7 @@ used=$(console volume snapshots </dev/null | grep -c '^before-')
 out=$(console volume drop "$before" </dev/null) && fail "удалён снимок, от которого идут два состояния"
 grep -q "drop the other first" <<<"$out" || fail "volume drop: $out"
 left=$(console volume snapshots </dev/null | grep -o '^before-[0-9-]*' | grep -vxF "$before")
-console volume ls .apps/app "$left" </dev/null | grep -Eq ' app\.db$' || fail "в снимке $left нет прежних файлов"
+grep -Eq ' app\.db$' <<<"$(console volume ls .apps/app "$left" </dev/null)" || fail "в снимке $left нет прежних файлов"
 console volume drop "$left" </dev/null >/dev/null || fail "volume drop $left"
 console volume drop "$before" </dev/null >/dev/null || fail "volume drop"
 console volume drop "$before" </dev/null >/dev/null && fail "снимок удалён дважды"
@@ -242,8 +242,8 @@ tar --format=ustar -C "$work/legacy" -cf "$work/legacy.tar" app.db config.json
 out=$(console volume import --replace <"$work/legacy.tar") || fail "загрузка прежней раскладки: $out"
 halted
 boot b4 "$work/b.img"
-console volume ls .apps/app </dev/null | grep -Eq ' config\.json$' || fail "config.json не перенесён в .apps/app"
-console volume ls </dev/null | grep -Eq ' (app\.db|config\.json)$' && fail "файлы остались в корне тома"
+grep -Eq ' config\.json$' <<<"$(console volume ls .apps/app </dev/null)" || fail "config.json не перенесён в .apps/app"
+grep -Eq ' (app\.db|config\.json)$' <<<"$(console volume ls </dev/null)" && fail "файлы остались в корне тома"
 [[ $(app /check) == ok ]] || fail "integrity_check после прежней раскладки"
 [[ $(app '/read?name=config.json') == v1 ]] || fail "config.json после прежней раскладки: $(app '/read?name=config.json')"
 grep -q "/data/config.json moved to /data/.apps/app/config.json" "$work"/b*.log || fail "нет строки о переносе в логе"
@@ -302,7 +302,7 @@ console version </dev/null >/dev/null 2>&1 && fail "прежний ключ об
 key=second
 console version </dev/null >/dev/null || fail "новый ключ не действует"
 [[ $(app /check) == ok && $(app '/count?from=1&to=80') == 80 ]] || fail "данные после смены образа"
-console volume snapshots </dev/null | grep -q '^base ' || fail "снимок после смены образа"
+grep -q '^base ' <<<"$(console volume snapshots </dev/null)" || fail "снимок после смены образа"
 echo "ok   образ с новым ключом: прежний не пускает, данные и снимки на месте"
 
 no_panic "$work"/*.log || fail "ошибка в логе ядра"

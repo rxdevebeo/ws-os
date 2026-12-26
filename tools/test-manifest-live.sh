@@ -365,6 +365,6 @@ for ((i = 0; i < 30 * slow; i++)); do kill -0 $qemu 2>/dev/null || break; sleep 
 boot
 new_manifest "после перезагрузки"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-cat "$log.boot1" "$log" | grep -aq "EXCEPTION\|panicked" && fail "ошибка в логе ядра"
+grep -aq "EXCEPTION\|panicked" <<<"$(cat "$log.boot1" "$log")" && fail "ошибка в логе ядра"
 echo "ok   после перезагрузки — тот же манифест"
 echo "ok   manifest-live"

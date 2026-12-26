@@ -111,7 +111,7 @@ echo "ok   откат: снова порт 22"
 
 until_ok $((200 * slow)) ready || fail "программа не отвечает после отката"
 # Возвращённый выпуск — снова на пробе: пока она идёт, новый не записать.
-if console "$p22" release | grep -q "on its trial boot\|trial boot"; then
+if grep -q "on its trial boot\|trial boot" <<<"$(console "$p22" release)"; then
     out=$(console "$p22" release confirm 2>&1) || fail "release confirm после отката: $out"
 fi
 WSOS_SSH_PORT=$p22 WSOS_SSH_PORT_NEW=$p2222 deploy "$work/closed.toml" --no-reboot >"$work/closed.txt" ||

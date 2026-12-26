@@ -90,6 +90,6 @@ if want audit && [[ -f $dir/audit/key ]]; then
     send "audit/key" audit rekey <"$dir/audit/key"
 fi
 ((sent > 0)) || { echo "в $dir нечего передавать" >&2; exit 1; }
-if console status --json </dev/null | grep -q '"spare_taken":false'; then
+if grep -q '"spare_taken":false' <<<"$(console status --json </dev/null)"; then
     echo "запасной ключ не забран: ssh wsos@$host vault spare — сохраните его вне этой машины"
 fi

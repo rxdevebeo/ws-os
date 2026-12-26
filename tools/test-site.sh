@@ -69,8 +69,8 @@ cond 304 "If-Modified-Since: $(LC_ALL=C TZ=GMT date -d '+1 day' '+%a, %d %b %Y %
 cond 200 "If-Modified-Since: Thu, 01 Jan 1981 00:00:00 GMT"
 cond 200 "If-Modified-Since: garbage"
 cmp -s "$tmp/cond" site/INDEX.HTM || fail "полный ответ после условного запроса отличается"
-curl --silent --max-time 5 --head --header "If-None-Match: $etag" --output /dev/null \
-    --write-out '%{http_code}' "$url/" | grep -qx 304 || fail "HEAD с совпавшим If-None-Match не 304"
+[[ $(curl --silent --max-time 5 --head --header "If-None-Match: $etag" --output /dev/null \
+    --write-out '%{http_code}' "$url/") == 304 ]] || fail "HEAD с совпавшим If-None-Match не 304"
 etag_css=$(curl --silent --max-time 5 --head "$url/style.css" | grep -i '^etag:' | cut -d' ' -f2 | tr -d '\r')
 [[ -n $etag_css && $etag_css != "$etag" ]] || fail "у разных файлов одинаковый ETag"
 

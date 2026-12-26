@@ -72,7 +72,7 @@ read -r ok no <<<"$(get "$hog/hold?n=20")"
 [[ $ok == 5 && $no == 15 ]] || fail "outbound_conns: открыто $ok, отказано $no"
 for _ in 1 2 3 4 5 6; do get "$hog/release" >/dev/null; done
 for ((i = 0; i < 30; i++)); do
-    console ps | grep -q "^net hog:.*connections 0 of 5" && break
+    grep -q "^net hog:.*connections 0 of 5" <<<"$(console ps)" && break
     sleep 1
 done
 ((i < 30)) || fail "места закрытых соединений не вернулись: $(console ps | grep '^net hog')"
@@ -102,7 +102,7 @@ for _ in 1 2 3 4; do
     ok=$((ok + n))
 done
 [[ $ok == 3 ]] || fail "outbound_conns_to: к базе открыто $ok вместо 3"
-console ps | grep -q "^net hog:.*127.0.0.1:3306 3 of 3" || fail "ps: $(console ps | grep '^net hog')"
+grep -q "^net hog:.*127.0.0.1:3306 3 of 3" <<<"$(console ps)" || fail "ps: $(console ps | grep '^net hog')"
 # Последовательный порт отстаёт от ответов.
 for ((i = 0; i < 20; i++)); do
     grep -aq "base: open 3" "$log" && grep -aq "hog: connect refused: outbound_conns_to is used up" "$log" && break
@@ -113,7 +113,7 @@ log_lacks "base: open 4" || fail "у базы больше трёх соедин
 log_has "hog: connect refused: outbound_conns_to is used up" || fail "нет строки об отказе outbound_conns_to"
 for _ in 1 2 3 4 5 6; do get "$hog/release" >/dev/null; done
 for ((i = 0; i < 30; i++)); do
-    console ps | grep -q "^net hog:.*127.0.0.1:3306 0 of 3" && break
+    grep -q "^net hog:.*127.0.0.1:3306 0 of 3" <<<"$(console ps)" && break
     sleep 1
 done
 ((i < 30)) || fail "места у базы не вернулись: $(console ps | grep '^net hog')"

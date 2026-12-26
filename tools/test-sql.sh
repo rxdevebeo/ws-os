@@ -73,7 +73,7 @@ as() { # as КЛЮЧ КОМАНДА... — stdin теста идёт коман�
 logged() {
     local i
     for ((i = 0; i < 60; i++)); do
-        tr -d '\r' <"$log" | grep -aq -- "$1" && return 0
+        grep -aq -- "$1" <<<"$(tr -d '\r' <"$log")" && return 0
         sleep 1
     done
     return 1
@@ -153,10 +153,10 @@ killed=$(tr -d '\r' <"$log" | grep -ac "process-exit program=db-read.*code=137")
 echo "ok   ядро держит срок, размер и одно выполнение; с сеансом уходит и клиент"
 
 # 6. Лог и журнал.
-tr -d '\r' <"$log" | grep -aq "secret-row\|яблоко" && fail "строки базы попали в лог"
+grep -aq "secret-row\|яблоко" <<<"$(tr -d '\r' <"$log")" && fail "строки базы попали в лог"
 sum=$(printf 'SELECT 7\n' | sha256sum | cut -d' ' -f1)
-tr -d '\r' <"$log" | grep -a "ssh-sql" | grep -q "db-read sha256=$sum bytes=9" || fail "в журнале нет суммы запроса"
-tr -d '\r' <"$log" | grep -aq "SELECT 7\|SLEEP(60)" && fail "в журнале текст запроса"
+grep -q "db-read sha256=$sum bytes=9" <<<"$(tr -d '\r' <"$log" | grep -a "ssh-sql")" || fail "в журнале нет суммы запроса"
+grep -aq "SELECT 7\|SLEEP(60)" <<<"$(tr -d '\r' <"$log")" && fail "в журнале текст запроса"
 log_lacks "profile-denied" || fail "профиль mariadb тесен клиенту"
 echo "ok   в логе нет строк базы, в журнале — сумма запроса, а не текст"
 
@@ -164,7 +164,7 @@ echo "ok   в логе нет строк базы, в журнале — сум�
 if [[ -n ${WSOS_CLI:-} ]]; then
     export WSOS_SSH_INSECURE=1 WSOS_SSH_KEY=$keys/client WSOS_SSH_PORT=$((HOST_PORT + 1))
     [[ $("$WSOS_CLI" sql wsos@127.0.0.1 db-read "SELECT v FROM t WHERE id = 2") == $'v\nяблоко' ]] || fail "wsos sql"
-    "$WSOS_CLI" sql wsos@127.0.0.1 </dev/null | grep -q "db-write.*(sql write)" || fail "wsos sql: список заданий"
+    grep -q "db-write.*(sql write)" <<<"$("$WSOS_CLI" sql wsos@127.0.0.1 </dev/null)" || fail "wsos sql: список заданий"
     out=$("$WSOS_CLI" sql wsos@127.0.0.1 db-read "DELETE FROM t" 2>&1) && fail "wsos sql: запись прошла"
     grep -q "DELETE command denied" <<<"$out" || fail "wsos sql: $out"
     "$WSOS_CLI" sql wsos@127.0.0.1 db-write "DELETE FROM t WHERE id = 3" --write || fail "wsos sql --write"

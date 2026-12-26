@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/wsos
 [[ -x $cache/dl-native/bin/musl-gcc ]] || { echo "skip wasm: нет musl-gcc (tools/fetch-native.sh)"; exit 0; }
-rustup target list --installed | grep -qx wasm32-wasip2 || { echo "skip wasm: нет цели Rust (rustup target add wasm32-wasip2)"; exit 0; }
+grep -qx wasm32-wasip2 <<<"$(rustup target list --installed)" || { echo "skip wasm: нет цели Rust (rustup target add wasm32-wasip2)"; exit 0; }
 source tools/qemu-server.sh
 mkdir -p out
 built=$(tools/wasm/app.sh)

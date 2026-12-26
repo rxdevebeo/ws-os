@@ -90,6 +90,7 @@ fi
 if [[ -z ${ONLY:-} || $ONLY == healthchecks ]]; then
 data=out/test-python-hc-data.img
 rm -f "$data"
+mkdir -p out
 truncate -s 256M "$data"
 export DATA_DISK=$data
 key="X-Api-Key: wsos-test-api-key-0123456789abcd"

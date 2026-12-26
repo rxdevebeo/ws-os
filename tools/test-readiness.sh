@@ -161,8 +161,8 @@ until_ok 30 is 503 / || fail "без базы ответ не 503"
 head=$(curl -s -D - -o /dev/null --max-time 10 -w 'time %{time_total}\n' "$app_url/")
 grep -qi '^retry-after: 5' <<<"$head" || fail "503 без Retry-After: $head"
 awk '$1 == "time" && $2 > 1 { exit 1 }' <<<"$head" || fail "503 не быстрый: $head"
-console ps | grep -q 'app:3000.*not ready: ready /ready: HTTP 503' || fail "ps без причины: $(console ps)"
-console boot | grep -q 'app: no instance is ready' || fail "boot без причины: $(console boot)"
+grep -q 'app:3000.*not ready: ready /ready: HTTP 503' <<<"$(console ps)" || fail "ps без причины: $(console ps)"
+grep -q 'app: no instance is ready' <<<"$(console boot)" || fail "boot без причины: $(console boot)"
 is 503 /.wsos/healthz || fail "/.wsos/healthz: $(code /.wsos/healthz)"
 for _ in {1..7}; do
     sleep 5
@@ -210,7 +210,7 @@ out=$(<"$work/hang.txt")
 [[ $(value user_health_restarts) == "$health" ]] || fail "зависший выпуск: user_health_restarts $health → $(value user_health_restarts)"
 echo "ok   выпуск, который не отвечает: подмена отменена, прежние экземпляры не тронуты"
 grep -q 'the release disk did not save the cancellation' <<<"$out" || fail "ответ молчит о диске: $out"
-console status | grep -q 'cancelled trial release' || fail "status молчит об отмене: $(console status)"
+grep -q 'cancelled trial release' <<<"$(console status)" || fail "status молчит об отмене: $(console status)"
 rm "$work/faults"
 # По состоянию, а не по логу: на загруженной машине COM1 отстаёт на десятки секунд.
 saved() { local s; s=$(console status) && ! grep -q 'cancelled trial release' <<<"$s"; }

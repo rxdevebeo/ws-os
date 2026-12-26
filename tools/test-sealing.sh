@@ -257,7 +257,7 @@ if part release; then
     cut_at "copies written, the release header is not"
     boot
     opened
-    console release | grep -q "trial" && fail "откат записан раньше копии"
+    grep -q "trial" <<<"$(console release)" && fail "откат записан раньше копии"
     copies 2
     out=$(console release rollback) || fail "release rollback: $out"
     copies 3

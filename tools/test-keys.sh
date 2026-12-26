@@ -226,7 +226,7 @@ done
 wait_log "ssh-denied session=[0-9]* $fp_ci log 5" 30 || fail "отказа нет в журнале"
 as ci commands --json | python3 -I tools/console-schema.py commands || fail "commands --json"
 as client keys --json | python3 -I tools/console-schema.py keys || fail "keys --json"
-as ci commands | grep -q "secret\|log" && fail "commands показывает чужие команды"
+grep -q "secret\|log" <<<"$(as ci commands)" && fail "commands показывает чужие команды"
 echo "ok   can=status,release: свои команды — да, остальные — отказ с кодом и записью в журнале"
 
 limit "can=log expires=30d from=203.0.113.7" >/dev/null || fail "key add from="

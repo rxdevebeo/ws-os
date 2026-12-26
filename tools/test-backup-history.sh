@@ -90,7 +90,7 @@ for command in 'volume export --system' 'volume get .apps/app/app.db' 'volume ls
     console "$command" </dev/null >/dev/null && fail "role=backup: $command разрешена"
 done
 key=client
-console keys </dev/null | grep -q 'role=backup' || fail "keys без роли"
+grep -q 'role=backup' <<<"$(console keys </dev/null)" || fail "keys без роли"
 echo "ok   ключ role=backup только забирает выгрузку"
 
 # --- История: порча между второй и третьей копиями ------------------------------
@@ -105,13 +105,13 @@ for k in 12 13; do
     pull || fail "копия $k"
 done
 side "/insert?k=14" >/dev/null
-console metrics </dev/null | grep -Eq '^(wsos_)?vol_export_time_seconds [1-9][0-9]{9}' || fail "нет времени выгрузки в метриках"
+grep -Eq '^(wsos_)?vol_export_time_seconds [1-9][0-9]{9}' <<<"$(console metrics </dev/null)" || fail "нет времени выгрузки в метриках"
 tools/wsos backups check "$store" >/dev/null || fail "check: свежая копия не видна"
 tools/wsos backups verify "$store" >/dev/null || fail "verify"
 tools/wsos backups list "$store" --area app >"$work/list.txt"
 rows=$(grep -o 't=[0-9]*' "$work/list.txt" | tr '\n' ' ')
 [[ $rows == 't=10 t=11 t=6 t=7 ' ]] || fail "история строк app: $rows"
-tools/wsos backups diff "$store" "$good" "$(last)" --area app | grep -q 't: 11 → 7' || fail "diff"
+grep -q 't: 11 → 7' <<<"$(tools/wsos backups diff "$store" "$good" "$(last)" --area app)" || fail "diff"
 echo "ok   по истории копий видно, где пропали строки: $rows"
 
 # --- Возврат одной области -------------------------------------------------------
