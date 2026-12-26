@@ -110,7 +110,8 @@ for disk in a b; do
 done
 
 # boot ИМЯ [СЕРИЙНЫЙ=ФАЙЛ]... — запуск с этими дисками; DRIVE — ещё параметры
-# первого.
+# первого. Слова самого QEMU — в отдельный файл: об отключённом диске их тысячи,
+# и в общем они рвали бы строки ядра.
 boot() {
     log=$work/$1.log
     shift
@@ -121,7 +122,7 @@ boot() {
         args+=(-drive "if=none,id=m$n,format=raw,discard=unmap,file=$work/${disk#*=}${DRIVE:-}" -device "nvme,drive=m$n,serial=${disk%%=*}")
     done
     FIRMWARE=bios MACHINE=q35 MEMORY=512M IMG="$work/wsos.img" HOST_PORT="$host_port" QMP_PORT=$((host_port + 4)) DISK= DATA_DISK= RELEASE_DISK= \
-        tools/qemu.sh "${args[@]}" </dev/null >"$log" 2>&1 &
+        tools/qemu.sh "${args[@]}" </dev/null >"$log" 2>"$log.qemu" &
     vm=$!
 }
 marker() {
@@ -131,6 +132,7 @@ marker() {
         sleep .2
     done
     echo "FAIL: missing '$1' in $log" >&2
+    tail -n 3 "$log.qemu" >&2
     return 1
 }
 absent() {
@@ -267,17 +269,22 @@ echo "ok   NVMe mirror: ${done} commits during ${took} s of scrub, the longest $
 
 # --- отказ диска посреди догона ---
 # Частые перезапуски не должны задерживать программы: догон кончился бы раньше.
+# held — диск один, записи придержаны: новый счётчик не сохранить, и команда — отказ.
 calm() {
+    local rc=0
     marker 'ssh: listening on port'
-    console boot clear >/dev/null
+    console boot clear >"$work/clear" || rc=$?
+    [[ $rc == "$([[ ${1:-} == held ]] && echo 1 || echo 0)" ]] ||
+        { echo "FAIL: boot clear ${1:-}: code $rc: $(cat "$work/clear")" >&2; exit 1; }
 }
 # lose ИМЯ ПУСТОЙ УСТРОЙСТВО: догон на пустой диск, посреди него отказ. Диск
 # из целой пары сначала должен узнать от оператора, что он один.
 lose() {
     boot "$1-solo" WSOS-A=c.img
-    calm
+    calm held
     marker 'mirror check: refused'
     console volume accept >/dev/null
+    calm
     marker 'mirror check: count'
     stop
     DRIVE=",throttling.bps-read=$((slow / 2))" boot "$1" WSOS-A=c.img "WSOS-B=$2"
@@ -299,7 +306,7 @@ again() {
     stop
     saved=$(last)
     boot "$1-peer" "WSOS-B=$2"
-    calm
+    calm held
     marker 'mirror check: big ok'
     marker 'mirror check: refused 5'
     (($(started) >= saved)) || { echo "FAIL: the rebuilt member of $1 is stale" >&2; exit 1; }
