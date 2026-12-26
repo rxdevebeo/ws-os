@@ -58,10 +58,6 @@ struct Group {
 }
 
 impl Group {
-    fn bytes(&self) -> usize {
-        self.samples.iter().map(Sample::bytes).sum()
-    }
-
     fn is_due(&self, now: Instant, repeat: Duration) -> bool {
         self.fresh > 0 && self.told.is_none_or(|t| now.duration_since(t) >= repeat)
     }
