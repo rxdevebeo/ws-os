@@ -46,6 +46,8 @@ EOF
 cat >"$work/m.toml" <<'EOF'
 volume = true
 audit = true
+# Без журнала запросов `log requests` — отказ.
+access_log_mib = 1
 
 [program.app]
 command = ["/bin/bun", "/app/app.js"]
@@ -160,7 +162,7 @@ refused no-trial 4 release release confirm
 # У свободного текста `--json` в конце — часть значения: отказ, а не порча.
 out=$(console env set app GREETING=hi --json </dev/null) && fail "env set с --json в конце: $out"
 grep -q "put --json right after env set" <<<"$out" || fail "env set с --json в конце: $out"
-console env </dev/null | grep -q "two  spaces" || fail "env: $(console env </dev/null)"
+grep -q "two  spaces" <<<"$(console env </dev/null)" || fail "env: $(console env </dev/null)"
 refused not-found 4 None run nosuch
 refused not-found 4 None restart nosuch
 refused usage 2 help reboot --force
@@ -222,7 +224,7 @@ wait_status '[(p["code"], p["program"]) for p in v["problems"]] == [("not-ready"
 # Неготовой программе запросы не идут: перезапуск возвращает её.
 json ok restart app
 wait_status 'v["health"] == "ok" and v["programs"][0]["state"] == "running"' || fail "после restart: $out"
-console status </dev/null | grep -q "^health ok, revision " || fail "status текстом"
+grep -q "^health ok, revision " <<<"$(console status </dev/null)" || fail "status текстом"
 echo "ok   status: проблема с кодом и программой, revision $first → $(field 'v["revision"]'), строк посетителей нет"
 
 boot_id=$(field 'v["boot_id"]')
