@@ -1884,11 +1884,11 @@ mod tests {
         extra
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        extra
-            .write_all(b"GET /none HTTP/1.1\r\nHost: x\r\n\r\n")
-            .unwrap();
         let mut byte = [0u8; 1];
-        match extra.read(&mut byte) {
+        let got = extra
+            .write_all(b"GET /none HTTP/1.1\r\nHost: x\r\n\r\n")
+            .and_then(|()| extra.read(&mut byte));
+        match got {
             Ok(n) => assert_eq!(n, 0, "17th connection must be closed"),
             Err(e) => assert!(
                 !matches!(
@@ -1905,19 +1905,24 @@ mod tests {
         loop {
             let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
             conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            conn.write_all(b"GET /none HTTP/1.1\r\nHost: x\r\n\r\n")
-                .unwrap();
             let mut buf = [0u8; 64];
-            match conn.read(&mut buf) {
-                Ok(0) => {
-                    assert!(Instant::now() < deadline, "capacity did not recover");
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Ok(n) => {
+            let got = conn
+                .write_all(b"GET /none HTTP/1.1\r\nHost: x\r\n\r\n")
+                .and_then(|()| conn.read(&mut buf));
+            match got {
+                Ok(n) if n > 0 => {
                     assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 404"));
                     break;
                 }
-                Err(e) => panic!("connection failed: {e}"),
+                // Лишнее соединение закрыто с непрочитанным запросом: клиент
+                // видит конец потока или сброс, смотря что успело раньше.
+                Err(e) if !matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => {
+                    panic!("connection failed: {e}")
+                }
+                _ => {
+                    assert!(Instant::now() < deadline, "capacity did not recover");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         }
     }
