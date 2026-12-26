@@ -474,7 +474,8 @@ fn prometheus_gets_numbers_of_the_right_server_or_an_error() {
     let mut c = s.command(&["prometheus", "wsos@a", "wsos@b", "--port", "0", "--interval", "1"]);
     let mut bridge = Running(c.stderr(Stdio::piped()).spawn().unwrap());
     let mut lines = BufReader::new(bridge.0.stderr.take().unwrap()).lines();
-    let first = lines.next().unwrap().unwrap();
+    // Отказ второго сервера бывает напечатан раньше адреса.
+    let first = lines.by_ref().map(Result::unwrap).find(|l| l.contains("127.0.0.1:")).unwrap();
     let port: u16 = first.split("127.0.0.1:").nth(1).unwrap().split('.').next().unwrap().parse().unwrap();
     std::thread::spawn(move || lines.for_each(drop));
     let ask = |method: &str, path: &str, host: &str| http(port, &format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"));
