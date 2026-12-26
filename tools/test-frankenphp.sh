@@ -98,7 +98,7 @@ took=$(($(date +%s) - start))
 [[ $code == 500 && $(cat out/test-frankenphp-spin) == 500 ]] || fail "бесконечный цикл: worker $code, обычный $(cat out/test-frankenphp-spin) за $took с"
 ((took >= limit - 1 && took < limit * 3 / 2)) || fail "бесконечный цикл оборван за $took с, предел $limit"
 # Строки приходят в лог через последовательный порт, позже ответов.
-for ((i = 0; i < 30; i++)); do (($(grep -ac "Maximum execution time of $limit seconds exceeded" "$log") >= 2)) && break; sleep 1; done
+for ((i = 0; i < 90; i++)); do (($(grep -ac "Maximum execution time of $limit seconds exceeded" "$log") >= 2)) && break; sleep 1; done
 (($(grep -ac "Maximum execution time of $limit seconds exceeded" "$log") >= 2)) || fail "нет двух строк max_execution_time: $(said 'Maximum' 4)"
 [[ $(curl -s --max-time 60 "$second/sleep?ms=300") == slept ]] || fail "Laravel после обрыва"
 echo "ok   max_execution_time=$limit: цикл оборван в обоих режимах за $took с, серверы отвечают"

@@ -164,7 +164,7 @@ echo "ok   /sys/wsos закрыт, rss программ — свой у кажд
 
 [[ $(get /plain) == ok ]] || fail "/plain"
 out=$(console run reader) || fail "reader: $out; $(grep -a 'readonly:' "$log" | tail -1)"
-wait_log "readonly: /data/mine.txt only reads" 10 || fail "reader: $(grep -a 'readonly:' "$log" | tail -1)"
+log_has "readonly: /data/mine.txt only reads" || fail "reader: $(grep -a 'readonly:' "$log" | tail -1)"
 log_has "reader\[[0-9]*\]: data_read_only: write to /data/mine.txt refused (EACCES)" || fail "нет строки об отказе reader"
 [[ $(get "/read?name=mine.txt") == app-data ]] || fail "reader изменил файл app"
 echo "ok   data_read_only: задание читает файл app, а 16 способов изменить её /data и блокировка — отказ"

@@ -61,22 +61,38 @@ done
 log_has "transmit offload: checksums true" || fail "устройство не считает суммы: $(grep -a offload "$log")"
 key=client
 console() {
-    timeout 90 ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    timeout 240 ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -i "$keys/$key" "wsos@$guest" "$@"
 }
-started() { grep -ac "capture: started" "$log" || true; }
-# begin ФАЙЛ АРГУМЕНТЫ — захват в фоне; возврат, когда он начался.
-begin() {
-    local n file=$1
-    shift
-    n=$(started)
-    console "capture $*" </dev/null >"$file" &
-    cap=$!
-    for ((i = 0; i < 100; i++)); do
-        (($(started) > n)) && return 0
+begun=0 # захватов начато
+# opened ФАЙЛ — ждёт заголовка pcap: ядро шлёт его клиенту сразу. По строке в
+# логе судить нельзя: последовательный порт отстаёт от событий на десятки
+# секунд, и к её приходу короткий захват уже кончился бы.
+opened() {
+    local i
+    for ((i = 0; i < 900; i++)); do
+        [[ $(head -c 4 "$1" | od -An -tx1 | tr -d ' ') == d4c3b2a1 ]] && { begun=$((begun + 1)); return 0; }
         sleep .1
     done
-    fail "capture $* не начался: $(head -c 300 "$file")"
+    return 1
+}
+# all_stopped — ждёт целых строк о конце всех начатых захватов.
+all_stopped() {
+    local i
+    for ((i = 0; i < 450; i++)); do
+        (($(grep -ac $'capture: stopped: [0-9]* frames, [0-9]* dropped\r' "$log") == begun)) && return 0
+        sleep .2
+    done
+    return 1
+}
+# begin ФАЙЛ АРГУМЕНТЫ — захват в фоне; возврат, когда он начался.
+begin() {
+    local file=$1
+    shift
+    : >"$file"
+    console "capture $*" </dev/null >"$file" &
+    cap=$!
+    opened "$file" || fail "capture $* не начался: $(head -c 300 "$file")"
 }
 # -Z root: сменить пользователя в своём пространстве имён tcpdump не может.
 dump() { tcpdump -Z root -nn -r "$@" 2>"$work/tcpdump.err" || fail "tcpdump: $(cat "$work/tcpdump.err")"; }
@@ -105,6 +121,7 @@ for ((i = 0; i < 100; i++)); do
 done
 kill -0 "$live" 2>/dev/null && ((i < 100)) || fail "кадров нет, пока захват идёт: $(cat "$work/tcpdump.err")"
 wait "$live" || fail "захват в tcpdump: $(cat "$work/tcpdump.err")"
+begun=$((begun + 1))
 echo "ok   кадры видны, пока захват идёт"
 
 begin "$work/b.pcap" 4 --for 60s --snap 60 tcp dst port 3000
@@ -115,7 +132,7 @@ grep -aq snap-needle "$work/b.pcap" && fail "--snap не обрезал кадр
 echo "ok   N и --snap"
 
 # Без фильтра: своих кадров SSH нет, хотя сеансы идут.
-begin "$work/c.pcap" --for 6s
+begin "$work/c.pcap" --for 15s
 console uptime </dev/null >/dev/null
 curl -sf --max-time 20 -o /dev/null "http://$guest:8080/metrics"
 out=$(console "capture 1" </dev/null) && fail "второй захват принят"
@@ -127,7 +144,7 @@ echo "ok   своего SSH нет, второй захват — отказ"
 
 # Белый список: соединение молчит, а SYN виден.
 console "allow app add 192.0.2.1" </dev/null >/dev/null || fail "allow"
-begin "$work/d.pcap" --for 6s port 3000
+begin "$work/d.pcap" --for 10s port 3000
 curl -s --max-time 3 -o /dev/null "http://$guest:3000/" && fail "белый список не действует"
 wait "$cap" || fail "capture: код $?"
 (($(frames "$work/d.pcap" "dst port 3000") >= 1)) && [[ $(frames "$work/d.pcap" "src port 3000") == 0 ]] ||
@@ -139,18 +156,14 @@ echo "ok   отброшенный белым списком SYN виден"
 begin "$work/e.pcap" --for 1h udp port 9
 pkill -P "$cap" # timeout, а он — ssh
 wait "$cap" 2>/dev/null || true
-for ((i = 0; i < 50; i++)); do
-    (($(grep -ac 'capture: stopped' "$log") == $(started))) && break
-    sleep .2
-done
-((i < 50)) || fail "захват ушедшего клиента не остановлен"
+all_stopped || fail "захват ушедшего клиента не остановлен"
 echo "ok   клиент ушёл — захват остановлен"
 
 # Медленный читатель.
-n=$(started)
-(console "capture 1000000 --for 25s tcp port 8080" </dev/null | (sleep 20; cat) >"$work/f.pcap") &
+: >"$work/f.pcap"
+(console "capture 1000000 --for 25s tcp port 8080" </dev/null | (head -c 24; sleep 20; cat) >"$work/f.pcap") &
 cap=$!
-while (($(started) == n)); do sleep .1; done
+opened "$work/f.pcap" || fail "захват для медленного читателя не начался: $(head -c 300 "$work/f.pcap")"
 for ((i = 0; i < 4; i++)); do
     python3 -I - "$guest" <<'PY' || fail "сеть при медленном читателе"
 import sys, urllib.request
@@ -160,14 +173,9 @@ for _ in range(2):
 PY
 done
 wait "$cap" || fail "медленный читатель: код $?"
-# Строку ядро может ещё не начать или дописывать в COM1: ждать её целиком.
-for ((i = 0; i < 50; i++)); do
-    last=$(grep -a 'capture: stopped' "$log" | tail -1)
-    (($(grep -ac "capture: stopped" "$log") == $(started))) &&
-        [[ $last =~ ([0-9]+)\ frames,\ ([0-9]+)\ dropped ]] && break
-    sleep .2
-done
-((i < 50)) || fail "$last"
+all_stopped || fail "в логе нет конца захвата для медленного читателя: $(tail -c 300 "$log")"
+last=$(log_last 'capture: stopped: [0-9]* frames, [0-9]* dropped')
+[[ $last =~ ([0-9]+)\ frames,\ ([0-9]+)\ dropped ]] || fail "строка о конце захвата: $last"
 ((BASH_REMATCH[2] > 0)) || fail "потерь нет, проверка не нагрузила буфер: $last"
 [[ $(frames "$work/f.pcap") == "${BASH_REMATCH[1]}" ]] || fail "в файле $(frames "$work/f.pcap") кадров, в логе: $last"
 echo "ok   медленный читатель: ${BASH_REMATCH[1]} кадров, потеряно ${BASH_REMATCH[2]}, файл цел"

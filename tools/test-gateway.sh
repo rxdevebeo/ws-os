@@ -36,17 +36,8 @@ for ((i = 0; i < 120; i++)); do
     curl --silent --fail --max-time 5 "http://127.0.0.1:$app_port/" >/dev/null && break
     sleep 1
 done
-# Лог выводится порциями: ответ программы может обогнать её строку.
-logged() {
-    local i
-    for ((i = 0; i < 100; i++)); do
-        grep -aq "$1" "$log" && return
-        sleep 0.1
-    done
-    return 1
-}
-logged "gateway: port 3000" || fail "входная точка не запущена"
-logged "listening on port 3000 (.*behind the gateway)" || fail "Bun не за входной точкой"
+log_has "gateway: port 3000" || fail "входная точка не запущена"
+log_has "listening on port 3000 (.*behind the gateway)" || fail "Bun не за входной точкой"
 # С13: здоровье машины — во входной точке, без программы.
 health=$(curl --silent --max-time 5 --write-out ' %{http_code}' "http://127.0.0.1:$app_port/.wsos/healthz")
 [[ $health == "ok"$'\n'" 200" ]] || fail "/.wsos/healthz во входной точке: «$health»"

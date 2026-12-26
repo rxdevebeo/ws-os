@@ -197,7 +197,7 @@ r=$(ask held)
 [[ $r != *open* ]] || fail "соединения без линка не закрыты: $r"
 refused "линк пропал"
 # Строка идёт до последовательного порта не сразу.
-for ((i = 0; i < 40; i++)); do
+for ((i = 0; i < 180; i++)); do
     out=$(grep -a "net: .*network private" "$log" | tail -4)
     ! grep -q "ENETUNREACH" <<<"$out" || break
     sleep 0.5
