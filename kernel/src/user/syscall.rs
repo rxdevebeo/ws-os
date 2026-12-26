@@ -90,6 +90,7 @@ const SYS_TIMER_DELETE: u64 = 226;
 const SYS_PRCTL: u64 = 157;
 const SYS_SCHED_GETPARAM: u64 = 143;
 const SYS_SCHED_GETSCHEDULER: u64 = 145;
+const SYS_SCHED_SETAFFINITY: u64 = 203;
 const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_GETCPU: u64 = 309;
 const SYS_SET_ROBUST_LIST: u64 = 273;
@@ -126,6 +127,7 @@ const SYS_SYMLINKAT: u64 = 266;
 const SYS_FCHMODAT: u64 = 268;
 const SYS_UTIMENSAT: u64 = 280;
 const SYS_FADVISE64: u64 = 221;
+const SYS_READAHEAD: u64 = 187;
 const SYS_FALLOCATE: u64 = 285;
 const SYS_SYNCFS: u64 = 306;
 const SYS_FCHMODAT2: u64 = 452;
@@ -475,6 +477,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_UTIME => files::utimens(t, AT_FDCWD, a0, a1, 0, files::TimeFormat::Seconds),
         SYS_FALLOCATE => files::fallocate(t, a0, a1, a2, a3),
         SYS_FADVISE64 => files::fadvise(t, a0, a2, a3),
+        SYS_READAHEAD => files::readahead(t, a0),
         SYS_EVENTFD => files::install_object(
             t,
             files::FileKind::EventFd(poll::EventFd::new(a0, false)),
@@ -596,6 +599,7 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_RSEQ => -ENOSYS,
         SYS_UNAME => uname(t, a0),
         SYS_SYSINFO => sysinfo(t, a0),
+        SYS_SCHED_SETAFFINITY => sched_setaffinity(t, a1, a2),
         SYS_SCHED_GETAFFINITY => sched_getaffinity(t, a1, a2),
         SYS_GETCPU => getcpu(t, a0, a1),
         // Все потоки — SCHED_OTHER с приоритетом 0 (libuv спрашивает, чтобы
@@ -1729,12 +1733,35 @@ fn sched_getaffinity(t: &mut Thread, size: u64, mask: u64) -> i64 {
     if size < 8 {
         return -EINVAL;
     }
-    let n = crate::smp::count().min(64);
-    let bits = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-    if t.proc.space.lock().write(mask, &bits.to_le_bytes()).is_ok() {
+    if t.proc.space.lock().write(mask, &all_cpus().to_le_bytes()).is_ok() {
         8
     } else {
         -EFAULT
+    }
+}
+
+/// Маска всех ядер, на которых идут программы.
+fn all_cpus() -> u64 {
+    let n = crate::smp::count().min(64);
+    if n == 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
+/// Поток может идти на любом ядре, и просьба об этом же ничего не меняет:
+/// CoreCLR возвращает так каждому новому потоку маску процесса и на отказе
+/// завершается. Закрепления за частью ядер нет.
+fn sched_setaffinity(t: &mut Thread, size: u64, mask: u64) -> i64 {
+    let mut asked = [0u8; 8];
+    let n = size.min(8) as usize;
+    if t.proc.space.lock().read(mask, &mut asked[..n]).is_err() {
+        return -EFAULT;
+    }
+    let (asked, all) = (u64::from_le_bytes(asked), all_cpus());
+    if asked & all == all {
+        0
+    } else if asked & all == 0 {
+        -EINVAL
+    } else {
+        -ENOSYS
     }
 }
 
@@ -2135,7 +2162,26 @@ fn clock_us(t: &Thread, clock: u64) -> Option<u64> {
     match clock {
         CLOCK_THREAD_CPUTIME_ID => Some(t.cpu_us),
         CLOCK_PROCESS_CPUTIME_ID => Some(t.proc.cpu_us.load(core::sync::atomic::Ordering::Relaxed)),
-        _ => shared_clock_us(clock),
+        _ => match own_cpu_clock(t, clock as i32) {
+            Some(own) => clock_us(t, own),
+            None => shared_clock_us(clock),
+        },
+    }
+}
+
+/// Часы процессорного времени с номером процесса или потока внутри
+/// (`clock_getcpuclockid`, `pthread_getcpuclockid`): `!номер << 3`, бит 2 —
+/// поток, младшие два — вид счёта. Без них завершается рантайм Haskell.
+/// Только свои: процесса и вызвавшего потока.
+fn own_cpu_clock(t: &Thread, clock: i32) -> Option<u64> {
+    if clock >= 0 || clock & 3 == 3 {
+        return None;
+    }
+    let of = !(clock >> 3) as u32;
+    if clock & 4 != 0 {
+        (of == 0 || of == t.tid).then_some(CLOCK_THREAD_CPUTIME_ID)
+    } else {
+        (of == 0 || of == t.proc.pid).then_some(CLOCK_PROCESS_CPUTIME_ID)
     }
 }
 

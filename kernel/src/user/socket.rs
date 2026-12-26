@@ -1605,8 +1605,16 @@ impl Socket {
     }
 
     fn send_to_inner(&self, data: &[u8], to: Option<Addr>) -> Result<usize, i64> {
-        if let State::Interfaces { ref mut reply, ref mut links } = *self.state.lock() {
-            *reply = super::ifaddrs::reply(data, links).ok_or(-EOPNOTSUPP)?;
+        let asked = match *self.state.lock() {
+            State::Interfaces { ref mut reply, ref mut links } => {
+                Some(super::ifaddrs::reply(data, links).map(|r| *reply = r))
+            }
+            _ => None,
+        };
+        if let Some(answered) = asked {
+            answered.ok_or(-EOPNOTSUPP)?;
+            // Ответа ждут и в epoll: netlink-proto (Rust) читает только так.
+            self.proxy.0.wake_all();
             return Ok(data.len());
         }
         let udp = match *self.state.lock() {
@@ -2114,6 +2122,8 @@ impl Socket {
                 }
                 r
             }),
+            State::Interfaces { ref reply, .. } if reply.is_empty() => EPOLLOUT,
+            State::Interfaces { .. } => EPOLLIN | EPOLLOUT,
             State::Closed => EPOLLHUP | EPOLLERR,
             _ => EPOLLOUT | EPOLLHUP,
         };
@@ -2731,8 +2741,13 @@ fn interfaces_addr() -> [u8; SOCKADDR_NL] {
 }
 
 /// bind сокета `getifaddrs`: glibc зовёт его с нулевым `sockaddr_nl`
-/// { семейство, 2 байта, номер, группы }. Подписок на события нет.
-fn bind_interfaces(t: &Thread, addr: u64, len: u64) -> i64 {
+/// { семейство, 2 байта, номер, группы }. Подписку на интерфейсы и их адреса
+/// (if-watch в libp2p) можно принять: петля не меняется, и событий не будет.
+/// Кто подписан, тот спрашивает адреса сразу — не `getaddrinfo` из glibc
+/// ([`super::ifaddrs::reply`]). Других подписок нет.
+fn bind_interfaces(t: &Thread, s: &Socket, addr: u64, len: u64) -> i64 {
+    /// `RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR`, `RTMGRP_IPV6_IFADDR`.
+    const WATCHED: u32 = 0x1 | 0x10 | 0x100;
     let mut b = [0u8; SOCKADDR_NL];
     if len < SOCKADDR_NL as u64 {
         return -EINVAL;
@@ -2743,7 +2758,16 @@ fn bind_interfaces(t: &Thread, addr: u64, len: u64) -> i64 {
     if b[..2] != AF_NETLINK.to_le_bytes() {
         return -EINVAL;
     }
-    if b[8..] == [0; 4] { 0 } else { -EPERM }
+    let groups = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+    if groups & !WATCHED != 0 {
+        return -EPERM;
+    }
+    if groups != 0
+        && let State::Interfaces { ref mut links, .. } = *s.state.lock()
+    {
+        *links = true;
+    }
+    0
 }
 
 pub fn bind(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
@@ -2752,7 +2776,7 @@ pub fn bind(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
         Err(e) => return e,
     };
     if as_socket(&f).is_interfaces() {
-        return bind_interfaces(t, addr, len);
+        return bind_interfaces(t, as_socket(&f), addr, len);
     }
     if as_socket(&f).is_local() {
         return -EAFNOSUPPORT;

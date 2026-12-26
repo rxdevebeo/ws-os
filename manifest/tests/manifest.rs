@@ -3138,18 +3138,20 @@ fn console_env_refuses_config_and_proxy_names() {
     }
 }
 
-/// Подсказка о чтении файла есть в каждом профиле программ: на отказ
-/// VictoriaMetrics завершается.
+/// Подсказки о чтении файла есть в каждом профиле программ: на отказ
+/// VictoriaMetrics завершается, geth и Zcash ядро останавливало.
 #[test]
 fn file_hint_is_allowed_everywhere() {
     use wsos_manifest::profile::{number, Profile, Verdict};
-    let nr = u64::from(number("fadvise64").unwrap());
-    for name in [
-        "bun", "python", "node", "php", "go", "cgo", "native", "frankenphp", "ruby", "mariadb",
-    ] {
-        let p = Profile::named(name, false).unwrap();
-        assert_eq!(p.check(nr, [3, 0]), Verdict::Allow, "{name}");
-        assert!(!p.is_quiet(nr), "{name}");
+    for hint in ["fadvise64", "readahead"] {
+        let nr = u64::from(number(hint).unwrap());
+        for name in [
+            "bun", "python", "node", "php", "go", "cgo", "native", "frankenphp", "ruby", "mariadb",
+        ] {
+            let p = Profile::named(name, false).unwrap();
+            assert_eq!(p.check(nr, [3, 0]), Verdict::Allow, "{hint} {name}");
+            assert!(!p.is_quiet(nr), "{hint} {name}");
+        }
     }
 }
 

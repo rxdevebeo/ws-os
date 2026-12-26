@@ -1724,6 +1724,10 @@ pub const NATIVE: &[&str] = &[
 /// — тоже, раз `fork` здесь), `io_uring`, слежение за файлами, закрепление
 /// памяти, подсказки чтения, опрос NUMA (сборщик мусора .NET) и `openat2`:
 /// wasmtime открывает им файлы модуля, а без него проходит путь по частям.
+/// Ноды блокчейнов (`tools/wsos dev`, 26 декабря 2026): Bitcoin Core и его
+/// ветви подмешивают в генератор случайных чисел номера группы и сеанса и
+/// просят для фоновых потоков другой планировщик, `timerfd_create` пробует
+/// Boost.Asio (Monero) и без него ждёт в `epoll_wait`, `getpriority` — Stellar.
 pub const NATIVE_QUIET: &[&str] = &[
     "mseal",
     "fork",
@@ -1742,6 +1746,11 @@ pub const NATIVE_QUIET: &[&str] = &[
     "munlock",
     "get_mempolicy",
     "openat2",
+    "getpgid",
+    "getsid",
+    "getpriority",
+    "sched_setscheduler",
+    "timerfd_create",
 ];
 
 /// Вызовы профиля `native`, которые после запечатывания завершают процесс или
@@ -2341,9 +2350,10 @@ pub const SSH: &[&str] = &[
 /// Команды `fcntl` с блокировками и вызов `flock`: только с `file_locks`.
 pub const FCNTL_LOCKS: &[u64] = &[5, 6, 7, 36, 37, 38];
 const FLOCK: u64 = 73;
-/// Подсказка о чтении файла: ничего не открывает, а отказ на ней программа
-/// принимает за сбой диска. Есть в каждом профиле программ.
-const FADVISE64: u64 = 221;
+/// Подсказки о чтении файла: ничего не открывают, а отказ на них программа
+/// принимает за сбой диска. Есть в каждом профиле программ. `readahead` зовут
+/// RocksDB (Zcash) и Pebble (geth) — не при старте, а позже.
+const READ_HINTS: &[&str] = &["fadvise64", "readahead"];
 const FCNTL: u64 = 72;
 
 /// Профиль процесса: битовая карта разрешённых номеров.
@@ -2406,7 +2416,7 @@ impl Profile {
                 };
                 let (mut allowed, mut quiet) = (bits(list), bits(quiet));
                 if name != "tls" {
-                    allowed[(FADVISE64 / 64) as usize] |= 1 << (FADVISE64 % 64);
+                    allowed.iter_mut().zip(bits(READ_HINTS)).for_each(|(a, b)| *a |= b);
                 }
                 if name == "cgo" {
                     for more in [bits(GO), bits(NATIVE)] {

@@ -178,6 +178,101 @@ def _():
     return " ".join(names)
 
 
+@check("interfaces-go")
+def _():
+    # Go спрашивает адреса новым сокетом и телом в 1 байт (syscall.NetlinkRIB):
+    # lnd на отказе не выписывает себе сертификат. Запрос libc длиннее, и ему
+    # без вопроса об интерфейсах — отказ: см. AI_ADDRCONFIG выше.
+    import socket
+    import struct
+
+    def ask(ty, body):
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as s:
+            s.bind((0, 0))
+            s.sendto(struct.pack("=IHHII", 16 + len(body), ty, 0x301, 1, 0) + body, (0, 0))
+            data = s.recv(4096)
+            size, kind, _, seq, pid = struct.unpack("=IHHII", data[:16])
+            assert (seq, pid) == (1, s.getsockname()[0]), data
+            return kind, data[16:size]
+
+    kind, link = ask(18, b"\0")
+    assert kind == 16 and b"lo\0" in link, (kind, link)
+    kind, addr = ask(22, b"\0")
+    assert kind == 20 and bytes([127, 0, 0, 1]) in addr, (kind, addr)
+    # if-watch (libp2p, Rust): подписка на адреса, вопрос и ответ через epoll.
+    import select
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_NONBLOCK, 0) as s, select.epoll() as ep:
+        s.bind((0, 0x110))
+        ep.register(s, select.EPOLLIN | select.EPOLLET)
+        assert ep.poll(0.05) == [], "событий до вопроса нет"
+        s.sendto(struct.pack("=IHHII", 24, 22, 0x301, 1, 0) + b"\0" * 8, (0, 0))
+        assert ep.poll(5) == [(s.fileno(), select.EPOLLIN)], "ответ не разбудил epoll"
+        assert bytes([127, 0, 0, 1]) in s.recv(4096)
+        assert ep.poll(0.05) == []
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as s:
+        try:
+            s.bind((0, 0x40))
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("подписка на маршруты")
+    try:
+        ask(22, b"\0" * 4)
+    except OSError as e:
+        return "lo 127.0.0.1, " + errno.errorcode[e.errno]
+    raise AssertionError("адреса без вопроса об интерфейсах")
+
+
+@check("cpu-clocks")
+def _():
+    # clock_getcpuclockid: номер процесса внутри номера часов (рантайм Haskell).
+    own = time.pthread_getcpuclockid(threading.get_ident())
+    me, other = (~os.getpid() << 3) | 2, (~(os.getpid() + 100000) << 3) | 2
+    assert time.clock_getres(own) > 0 and time.clock_getres(me) > 0
+    assert 0 < time.clock_gettime(own) <= time.clock_gettime(me) + 0.05
+    try:
+        time.clock_gettime(other)
+    except OSError as e:
+        return errno.errorcode[e.errno]
+    raise AssertionError("часы чужого процесса")
+
+
+@check("read-hints")
+def _():
+    # Pebble (geth) и RocksDB зовут readahead уже в работе.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.readahead.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_size_t]
+    r, w = os.pipe()
+    with open(__file__, "rb") as f:
+        assert libc.readahead(f.fileno(), 0, 4096) == 0, os.strerror(ctypes.get_errno())
+        os.posix_fadvise(f.fileno(), 0, 4096, os.POSIX_FADV_WILLNEED)
+    refused = libc.readahead(r, 0, 4096), ctypes.get_errno()
+    os.close(r)
+    os.close(w)
+    assert refused == (-1, errno.EINVAL), refused
+
+
+@check("own-number")
+def _():
+    # sysinfo (Rust), psutil и procfs (Go) ищут себя по номеру, а не по self.
+    me = os.getpid()
+    with open(f"/proc/{me}/stat") as f:
+        assert int(f.read().split()[0]) == me
+    assert os.readlink(f"/proc/{me}/exe") == os.readlink("/proc/self/exe")
+    assert os.path.exists(f"/proc/{me}/statm") and not os.path.exists(f"/proc/{me + 100000}/stat")
+    # Список дескрипторов: закрытые во время чтения не сбивают остальных.
+    a, b = os.open("/dev/null", os.O_RDONLY), os.open("/dev/null", os.O_RDONLY)
+    with os.scandir("/proc/self/fd") as listed:
+        os.close(a)
+        fds = {int(e.name) for e in listed}
+    assert {0, 1, 2, b} <= fds and a not in fds, (a, b, fds)
+    assert set(map(int, os.listdir(f"/proc/{me}/fd"))) >= {0, 1, 2, b}
+    os.close(b)
+    assert str(b) not in os.listdir("/dev/fd") or os.readlink(f"/proc/self/fd/{b}") == "/proc/self/fd"
+    return "stat, statm, exe, fd"
+
+
 @check("cpu-number")
 def _():
     # На Linux — vDSO, у WS-OS — вызов getcpu: его зовут uvloop и gRPC.

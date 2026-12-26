@@ -15,6 +15,7 @@ use super::{Stream, Thread, changes, stored};
 use crate::fs::{self, Kind, Node, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use crate::memory::try_zeroed as buffer;
 use crate::sync::{AsyncLock, IrqMutex};
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -138,6 +139,8 @@ pub enum FileKind {
     Stored(crate::filestore::Reader),
     Draft(Arc<crate::filestore::Writer>),
     StoreDir(stored::Dir),
+    /// Каталог `/proc/self/fd`: свои открытые дескрипторы.
+    Fds,
     /// Файл базы в `/db` (`dbfile.rs`).
     Db(crate::dbstore::Handle),
     /// События ядра процессу HTTP (`gateway::ring3`).
@@ -433,6 +436,11 @@ impl FdTable {
         self.fds.iter().flatten().count()
     }
 
+    /// Первый открытый дескриптор с номером не меньше `from`.
+    fn open_from(&self, from: usize) -> Option<usize> {
+        (from..self.fds.len()).find(|&i| self.fds[i].is_some())
+    }
+
     /// Сокет `socket` под номером `fd`: дескрипторы, которые ядро открывает
     /// программе до её старта.
     pub fn preopen(&mut self, fd: usize, socket: super::socket::Socket, nonblocking: bool) {
@@ -710,12 +718,25 @@ pub fn may_be_synthetic(path: &str) -> bool {
         )
 }
 
+/// Путь `/proc/<свой номер>/…` — то же, что `/proc/self/…`: так ищут себя
+/// sysinfo (Rust), psutil и procfs (Go). Reth без ответа завершался на старте.
+/// Номера соседей остаются несуществующими.
+fn own_proc<'a>(t: &Thread, path: &'a str) -> Cow<'a, str> {
+    match path.strip_prefix("/proc/").and_then(|p| p.split_once('/')) {
+        Some((id, rest)) if id.parse() == Ok(t.proc.pid) => {
+            Cow::Owned(alloc::format!("/proc/self/{rest}"))
+        }
+        _ => Cow::Borrowed(path),
+    }
+}
+
 /// `None` — такого синтетического файла нет; ошибка — его текст не помещается
 /// в кучу ядра процесса.
 fn synthetic(t: &Thread, path: &str) -> Result<Option<Arc<OpenFile>>, i64> {
     if !may_be_synthetic(path) {
         return Ok(None);
     }
+    let path = &*own_proc(t, path);
     let text = |s: String| {
         let kind = owned(t, s.into_bytes())?;
         Ok(Some(special(kind, path, S_IFREG | 0o444)))
@@ -828,6 +849,11 @@ fn synthetic(t: &Thread, path: &str) -> Result<Option<Arc<OpenFile>>, i64> {
         }
         "/dev/zero" => Ok(Some(special(FileKind::Zero, path, S_IFCHR | 0o666))),
         "/dev/urandom" | "/dev/random" => Ok(Some(special(FileKind::Random, path, S_IFCHR | 0o666))),
+        // Программы считают по нему свои открытые файлы: Stellar без него
+        // завершался, psutil отвечал ошибкой. Куда ведёт номер — [`fd_link`].
+        "/proc/self/fd" | "/dev/fd" => {
+            Ok(Some(special(FileKind::Fds, "/proc/self/fd", S_IFDIR | 0o500)))
+        }
         "/proc/self/maps" => Ok(Some(special(proc_maps(t)?, path, S_IFREG | 0o444))),
         "/proc/self/statm" => {
             // Как в Linux: общие страницы файлов — в `resident` и `shared`.
@@ -975,7 +1001,7 @@ pub fn base_dir(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
     }
     let file = t.proc.files.lock().get(dirfd as u64).ok_or(-EBADF)?;
     match file.kind {
-        FileKind::Dir(_) | FileKind::StoreDir(_) => Ok(file.path.clone()),
+        FileKind::Dir(_) | FileKind::StoreDir(_) | FileKind::Fds => Ok(file.path.clone()),
         _ => Err(-fs::ENOTDIR),
     }
 }
@@ -1384,7 +1410,7 @@ pub fn read_into(f: &OpenFile, out: &mut [u8], at: Option<u64>) -> Result<usize,
             crate::rng::fill(out).map_err(|()| -EINVAL)?;
             Ok(out.len())
         }
-        FileKind::Dir(_) | FileKind::StoreDir(_) => Err(-fs::EISDIR),
+        FileKind::Dir(_) | FileKind::StoreDir(_) | FileKind::Fds => Err(-fs::EISDIR),
         // Файл `/db` читает `dbfile.rs`.
         FileKind::Epoll(_) | FileKind::Db(_) | FileKind::Http(_) => Err(-EINVAL),
         // Прочесть недописанное нельзя: часть его уже на диске.
@@ -2019,7 +2045,7 @@ pub fn seek_in(f: &OpenFile, pos: &mut u64, off: i64, whence: u64) -> i64 {
     let size = match &f.kind {
         FileKind::Data(d) => d.bytes().len() as i64,
         FileKind::Mem(m) => m.len() as i64,
-        FileKind::Dir(_) => 0,
+        FileKind::Dir(_) | FileKind::Fds => 0,
         _ => match stored::open_stat(f) {
             Some((size, _)) => size as i64,
             None => return -ESPIPE,
@@ -2028,7 +2054,7 @@ pub fn seek_in(f: &OpenFile, pos: &mut u64, off: i64, whence: u64) -> i64 {
     let new = match whence {
         0 => Some(off),
         1 => i64::try_from(*pos).ok().and_then(|p| p.checked_add(off)),
-        2 if matches!(f.kind, FileKind::Dir(_)) => return -EINVAL,
+        2 if matches!(f.kind, FileKind::Dir(_) | FileKind::Fds) => return -EINVAL,
         2 => size.checked_add(off),
         _ => return -EINVAL,
     };
@@ -2418,6 +2444,7 @@ pub fn readlinkat(t: &mut Thread, dirfd: i64, path_addr: u64, buf: u64, size: u6
         Ok(base) => fs::normalize(&base, &path),
         Err(e) => return e,
     };
+    let full = own_proc(t, &full);
     let target = if full == "/proc/self/exe" {
         exe_path(t)
     } else if let Some(f) = fd_link(t, &full) {
@@ -2499,6 +2526,37 @@ fn stored_dents(t: &Thread, f: &OpenFile, d: &stored::Dir, buf: u64, size: u64) 
     out.len() as i64
 }
 
+/// getdents64 каталога `/proc/self/fd`. Место в нём — номер дескриптора плюс
+/// 2: программа закрывает файлы, пока читает список, и ни один не пропадает.
+fn fd_dents(t: &Thread, f: &OpenFile, buf: u64, size: u64) -> i64 {
+    let size = size.min(1 << 16);
+    let mut pos = f.pos.lock();
+    let (mut next, mut out) = (*pos, Vec::new());
+    loop {
+        let (name, kind, place) = match next {
+            0 => (String::from("."), S_IFDIR, 0),
+            1 => (String::from(".."), S_IFDIR, 1),
+            n => {
+                let from = usize::try_from(n - 2).unwrap_or(usize::MAX);
+                let Some(fd) = t.proc.files.lock().open_from(from) else { break };
+                (fd.to_string(), S_IFLNK, fd as u64 + 2)
+            }
+        };
+        if !put_dirent(&mut out, size, &name, kind, place + 1, place as i64 + 1) {
+            if out.is_empty() {
+                return -EINVAL;
+            }
+            break;
+        }
+        next = place + 1;
+    }
+    if t.proc.space.lock().write(buf, &out).is_err() {
+        return -EFAULT;
+    }
+    *pos = next;
+    out.len() as i64
+}
+
 /// getdents64: struct linux_dirent64 { ino u64, off i64, reclen u16, type u8, name }.
 pub fn getdents64(t: &mut Thread, fd: u64, buf: u64, size: u64) -> i64 {
     let f = match file(t, fd) {
@@ -2507,6 +2565,9 @@ pub fn getdents64(t: &mut Thread, fd: u64, buf: u64, size: u64) -> i64 {
     };
     if let FileKind::StoreDir(d) = &f.kind {
         return stored_dents(t, &f, d, buf, size);
+    }
+    if matches!(f.kind, FileKind::Fds) {
+        return fd_dents(t, &f, buf, size);
     }
     let FileKind::Dir(seen) = &f.kind else {
         return -fs::ENOTDIR;
@@ -3190,6 +3251,17 @@ pub fn fadvise(t: &mut Thread, fd: u64, len: u64, advice: u64) -> i64 {
         return -EINVAL;
     }
     0
+}
+
+/// readahead: та же подсказка, что и [`fadvise`], но только для файла, открытого
+/// на чтение. Ошибки — как у Linux.
+pub fn readahead(t: &mut Thread, fd: u64) -> i64 {
+    let f = tri!(file(t, fd));
+    tri!(f.check_access(false, false));
+    match f.kind {
+        FileKind::Mem(_) | FileKind::Data(_) | FileKind::Stored(_) | FileKind::Db(_) => 0,
+        _ => -EINVAL,
+    }
 }
 
 /// fallocate: место выделяется при записи, поэтому остаётся только размер.

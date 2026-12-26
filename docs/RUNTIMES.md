@@ -187,6 +187,8 @@ seal = true
 
 - With cgo use `profile = "cgo"`; the shared libraries must be in the release.
 - One instance uses all the cores it is given. `os/exec` does not work.
+- `net.Interfaces()` and `net.InterfaceAddrs()` answer with loopback only: the
+  addresses of the server are not shown to programs.
 - Ready programs in Go run too: Caddy, NATS and Litestream are in
   [`manifests/go.toml`](../manifests/go.toml).
 
