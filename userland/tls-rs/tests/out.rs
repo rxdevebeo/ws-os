@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 /// Профилировка llvm-cov: дочерний процесс получает тот же файл счётчиков
@@ -102,11 +103,7 @@ fn alerts_and_messages_reach_the_receiver() {
     let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
     let to = receiver.local_addr().unwrap();
     std::fs::write(dir.join("u"), format!("http://{to}/in")).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let rules = dir.join("out.toml");
     std::fs::write(
         &rules,
@@ -170,9 +167,17 @@ fn alerts_and_messages_reach_the_receiver() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Порт для программы. Не из тех, что система раздаёт сама (с 32768): такой до
+/// запуска программы успевал занять соседний тест.
 fn free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    probe.local_addr().unwrap().port()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 120) as u16 * 100;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 100;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// Запрос программы на новом соединении; весь ответ.
