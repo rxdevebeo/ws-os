@@ -14,9 +14,10 @@
 //! журналы не попадает) меняется на ключ сеанса, и тот идёт заголовком, а не
 //! cookie — cookie 127.0.0.1 получили бы все программы на других портах.
 //! Новая ссылка закрывает прежний сеанс. Запросом можно запустить только
-//! команды из [`plan`]; содержимое `.wsos` и ключей страница не читает.
+//! команды из [`plan`] и чтение серверов ([`panel`]); содержимое `.wsos` и ключей страница не читает.
 
 pub mod http;
+mod panel;
 mod task;
 mod words;
 
@@ -53,6 +54,7 @@ struct Ui {
     program: PathBuf,
     name: String,
     port: u16,
+    panel: panel::Panel,
     state: Mutex<State>,
 }
 
@@ -96,6 +98,7 @@ pub fn run(dir: &Path, port: Option<u16>) -> Result<(), String> {
         },
         name,
         port,
+        panel: panel::Panel::new(crate::console::config_file("wsos/servers")),
         state: Mutex::new(State { link: word()?, session: None, tasks: [const { None }; SLOTS] }),
     });
     task::stop_with_me();
@@ -343,38 +346,60 @@ impl Ui {
         stream.set_write_timeout(limit)?;
         let request = Request::read(&stream).and_then(|r| r.guard().map(|()| r));
         let (code, kind, body) = match request {
-            Err((code, why)) => (code, "text/plain", format!("{why}\n")),
+            Err((code, why)) => (code, "text/plain", format!("{why}\n").into_bytes()),
             Ok(r) => match (r.method.as_str(), r.path.as_str()) {
                 ("GET", "/") => (200, "text/html", include_str!("ui/page.html").into()),
                 ("GET", "/page.js") => (200, "text/javascript", include_str!("ui/page.js").into()),
+                ("GET", "/panel.js") => (200, "text/javascript", include_str!("ui/panel.js").into()),
                 ("GET", "/page.css") => (200, "text/css", include_str!("ui/page.css").into()),
+                ("POST", "/api/servers/file") => {
+                    match self.body(&r).and_then(|v| self.session(&r).and_then(|()| self.panel.file_bytes(&v))) {
+                        Ok(file) => (200, "application/octet-stream", file),
+                        Err((code, why)) => (code, "application/json", error(&why).into_bytes()),
+                    }
+                }
                 _ => match self.api(&r) {
-                    Ok(body) => (200, "application/json", body),
-                    Err((code, why)) => (code, "application/json", error(&why)),
+                    Ok(body) => (200, "application/json", body.into_bytes()),
+                    Err((code, why)) => (code, "application/json", error(&why).into_bytes()),
                 },
             },
         };
         http::answer(&mut stream, code, kind, &body)
     }
 
+    fn body(&self, r: &Request) -> Result<Value, (u16, String)> {
+        match r.method.as_str() {
+            "POST" if r.header("content-type") != Some("application/json") => Err(bad("JSON expected")),
+            "POST" => Value::parse(&r.body).map_err(|_| bad("not valid JSON")),
+            _ => Ok(Value::Null),
+        }
+    }
+
+    /// Запрос из открытого сеанса.
+    fn session(&self, r: &Request) -> Result<(), (u16, String)> {
+        let given = r.header("x-wsos-session").unwrap_or_default();
+        if self.state().session.as_deref().is_some_and(|s| same(s, given)) {
+            return Ok(());
+        }
+        Err((401, "this page is closed: open the last link that wsos ui printed".into()))
+    }
+
     fn api(&self, r: &Request) -> Answer {
-        let v = match r.method.as_str() {
-            "POST" if r.header("content-type") != Some("application/json") => return Err(bad("JSON expected")),
-            "POST" => Value::parse(&r.body).map_err(|_| bad("not valid JSON"))?,
-            _ => Value::Null,
-        };
+        let v = self.body(r)?;
         let call = (r.method.as_str(), r.path.as_str());
         if call == ("POST", "/api/login") {
             return self.login(&v);
         }
-        let given = r.header("x-wsos-session").unwrap_or_default();
-        if !self.state().session.as_deref().is_some_and(|s| same(s, given)) {
-            return Err((401, "this page is closed: open the last link that wsos ui printed".into()));
-        }
+        self.session(r)?;
         let fail = |e: String| (400, e);
         match call {
             ("GET", "/api/schema") => Ok(schema::json()),
             ("GET", "/api/project") => self.project().map_err(fail),
+            ("GET", "/api/servers") => self.panel.state(),
+            ("POST", "/api/servers/change") => self.panel.change(&v),
+            ("POST", "/api/servers/history") => self.panel.history(&v),
+            ("POST", "/api/servers/live") => self.panel.live(&v),
+            ("POST", "/api/servers/ask") => self.panel.ask(&v),
             ("GET", "/api/state") => Ok(self.progress(r)),
             ("POST", "/api/view" | "/api/edit") => {
                 let mut draft = v.get("text").str().unwrap_or_default().to_string();

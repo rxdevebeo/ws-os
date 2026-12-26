@@ -605,7 +605,7 @@ fn kib(path: &Path) -> u64 {
 }
 
 /// Работающий на сервере манифест; `None` — сервер его не показал.
-fn running_manifest(console: &Console) -> Option<wsos_manifest::Manifest> {
+pub fn running_manifest(console: &Console) -> Option<wsos_manifest::Manifest> {
     let text = console.output(&["release", "manifest"]).ok()?;
     wsos_manifest::Manifest::parse(&text).ok()
 }

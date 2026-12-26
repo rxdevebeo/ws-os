@@ -6,18 +6,26 @@
 <title>wsos ui</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/page.css">
+<script src="/panel.js" defer></script>
 <script src="/page.js" defer></script>
 </head>
 <body>
 <header>
   <strong>wsos ui</strong>
+  <nav aria-label="Pages">
+    <button id="tab-project" type="button" aria-current="page">Project</button>
+    <button id="tab-servers" type="button">Servers</button>
+  </nav>
+  <span id="tools">
   <span id="dir"></span>
   <span class="grow"></span>
   <span id="saved" role="status"></span>
   <button id="undo" type="button" hidden>Undo</button>
   <button id="save" type="button" class="main" hidden>Save</button>
+  </span>
 </header>
 <p id="notice" role="alert" hidden></p>
 <main id="main"><p>Loading…</p></main>
+<main id="servers" hidden></main>
 </body>
 </html>

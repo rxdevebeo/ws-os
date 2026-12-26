@@ -25,6 +25,55 @@ same for scripts: exit code and fields are described in
 cause and the next command. `--save report.tar` collects a report for someone who
 helps you, without secrets.
 
+## In a browser
+
+```bash
+wsos ui
+```
+
+The **Servers** tab of this page shows your servers side by side. It needs no
+project: start it in any directory.
+
+| Tab | What it shows |
+| --- | --- |
+| Overview | Health and problems with the command to start with. Charts of the processor, memory, requests, time of an answer and answers 5xx. Your programs, and apart from them the programs of WS-OS. New numbers every 5 s |
+| Overview, a click on a program | Its processor and memory, what it waited for, every limit of every process, the last lines of its log |
+| Requests | Paths with their p50, p95, errors and share of time; for a path, where the time goes. Single slow and failed requests |
+| Logs | The log or the requests, up to 1000 lines, by program, age and text. **Follow live** adds new lines by itself |
+| Security | Forbidden actions, certificates, bans, scanners |
+| Storage | Space of `/data`, `/files` and `/db`, disk requests, errors |
+| Events | Reboots, restarts, releases, problems and refusals since the page follows the server; jobs |
+| Releases | Both slots, what runs, what the next boot starts |
+| Files | `/data` of programs: directories, text, SQLite tables (the first 100 rows), download up to 64 MiB |
+
+- The page runs on your computer and reaches servers with your `ssh` and your keys.
+  Nothing is installed on a server, and no key is given to anyone.
+- It only reads. To confirm or roll back a release, use the command it shows.
+- The host key must be known: connect once with `ssh HOST status` and compare the
+  fingerprint. The page never accepts a new key itself.
+- A key with `can=status` is enough for Overview and Releases. Other tabs show what
+  the key may read:
+
+  | Group | What it adds |
+  | --- | --- |
+  | `log` | Logs |
+  | `data` | Files |
+  | `diag` | Requests, forbidden actions, scanners, the hour before the page was opened on some charts |
+  | `release` | Telling programs of WS-OS in the manifest, such as HTTPS, from yours |
+  | `rules`, `secrets`, `restart` | Bans, certificates, jobs |
+
+- A program belongs to WS-OS when its command is a file of the system, such as
+  `/bin/wsos-tls`. Its name does not matter.
+- Charts keep an hour, events the last 200, and only while `wsos ui` runs. For longer,
+  use [metrics](#metrics-and-prometheus).
+- A file is read from a snapshot that is made for it and removed at once. Every
+  reading is in the journal of the server.
+- While the page is open, each server has one connection for the numbers, and one more
+  for a question, the requests or the live log. A server takes three from one address,
+  so one is left for your terminal.
+- The list is `~/.config/wsos/servers` (`%APPDATA%\wsos\servers` on Windows), one
+  `[USER@]HOST[:PORT]` a line, `#` starts a comment, 32 servers at most.
+
 ## Health of the machine
 
 ```text

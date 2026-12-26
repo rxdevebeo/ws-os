@@ -26,7 +26,9 @@ fn ui(name: &str) -> Ui {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let state = State { link: "first".into(), session: None, tasks: [const { None }; SLOTS] };
-    let ui = Ui { dir, program: "wsos".into(), name: "wsos".into(), port: 1, state: Mutex::new(state) };
+    // Список серверов — свой, не настоящий.
+    let panel = panel::Panel::new(Some(dir.join("config/servers")));
+    let ui = Ui { dir, program: "wsos".into(), name: "wsos".into(), port: 1, panel, state: Mutex::new(state) };
     post(&ui, "/api/login", "{\"token\":\"first\"}").unwrap();
     ui
 }
@@ -49,10 +51,13 @@ fn a_link_works_once_and_closes_the_session_before() {
     post(&ui, "/api/login", &format!("{{\"token\":\"{next}\"}}")).unwrap();
     assert_ne!(ui.state().session, first);
     ui.state().session = None;
-    for path in ["/api/schema", "/api/project", "/api/state"] {
+    for path in ["/api/schema", "/api/project", "/api/state", "/api/servers"] {
         assert_eq!(get(&ui, path).unwrap_err().0, 401, "{path}");
     }
-    for path in ["/api/view", "/api/save", "/api/init", "/api/run", "/api/stop", "/api/command"] {
+    for path in [
+        "/api/view", "/api/save", "/api/init", "/api/run", "/api/stop", "/api/command", "/api/servers/change",
+        "/api/servers/ask", "/api/servers/history", "/api/servers/live",
+    ] {
         assert_eq!(post(&ui, path, "{}").unwrap_err().0, 401, "{path}");
     }
     fs::remove_dir_all(&ui.dir).unwrap();
@@ -221,5 +226,6 @@ fn the_page_knows_types_and_no_keys() {
     // Страница не собирает разметку из чужого текста.
     for risky in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("] {
         assert!(!page.contains(risky), "{risky}");
+        assert!(!include_str!("panel.js").contains(risky), "panel.js: {risky}");
     }
 }

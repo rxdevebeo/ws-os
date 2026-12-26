@@ -212,7 +212,7 @@ fn serve(mut stream: TcpStream, servers: &[Server], port: u16, fresh: Duration) 
             }
         }
     };
-    http::answer(&mut stream, code, kind, &body)
+    http::answer(&mut stream, code, kind, body.as_bytes())
 }
 
 pub fn run(hosts: &[&str], o: &Options) -> Result<(), String> {

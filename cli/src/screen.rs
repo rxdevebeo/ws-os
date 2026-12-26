@@ -9,7 +9,7 @@ use crate::console::Console;
 use crate::json::Value;
 use std::io::{BufRead as _, BufReader, IsTerminal as _, Read as _, Write as _};
 use std::process::{Child, ChildStdout};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::time::Duration;
 
 /// Доли предела, с которых строка выделяется.
@@ -281,10 +281,13 @@ fn read_lines(stdout: ChildStdout) -> Receiver<String> {
 
 impl Stream {
     pub fn open(console: &Console, command: &[&str], seconds: u32) -> Result<Stream, String> {
-        let mut child = {
-            let seconds = seconds.to_string();
-            console.stream(&[command, &[&seconds, "--json"]].concat())?
-        };
+        let seconds = seconds.to_string();
+        Stream::start(console, &[command, &[&seconds, "--json"]].concat())
+    }
+
+    /// Любая команда, которая пишет строки, пока её не прервут.
+    pub fn start(console: &Console, args: &[&str]) -> Result<Stream, String> {
+        let mut child = console.stream(args)?;
         let lines = read_lines(child.stdout.take().expect("stdout piped"));
         Ok(Stream { child, lines })
     }
@@ -295,21 +298,33 @@ impl Stream {
         match self.lines.recv_timeout(wait) {
             Ok(line) => Ok(line),
             Err(RecvTimeoutError::Timeout) => Err("the server is silent".into()),
-            Err(RecvTimeoutError::Disconnected) => {
-                // Вывод закрыт — кончился и `ssh`; живому не дать висеть.
-                let _ = self.child.kill();
-                let mut said = String::new();
-                if let Some(e) = self.child.stderr.take() {
-                    let _ = e.take(4096).read_to_string(&mut said);
-                }
-                let said: String = said
-                    .trim()
-                    .chars()
-                    .map(|c| if c.is_control() { ' ' } else { c })
-                    .collect();
-                Err(if said.is_empty() { "the connection is closed".into() } else { said })
-            }
+            Err(RecvTimeoutError::Disconnected) => Err(self.said()),
         }
+    }
+
+    /// Строка, если она уже пришла.
+    pub fn ready(&mut self) -> Result<Option<String>, String> {
+        match self.lines.try_recv() {
+            Ok(line) => Ok(Some(line)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(self.said()),
+        }
+    }
+
+    /// Почему поток кончился.
+    fn said(&mut self) -> String {
+        // Вывод закрыт — кончился и `ssh`; живому не дать висеть.
+        let _ = self.child.kill();
+        let mut said = String::new();
+        if let Some(e) = self.child.stderr.take() {
+            let _ = e.take(4096).read_to_string(&mut said);
+        }
+        let said: String = said
+            .trim()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        if said.is_empty() { "the connection is closed".into() } else { said }
     }
 }
 

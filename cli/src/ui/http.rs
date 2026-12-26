@@ -101,7 +101,7 @@ impl Request {
 }
 
 /// Ответ. Страница берёт код и стили только отсюда, встроить её нельзя.
-pub fn answer(to: &mut impl Write, code: u16, kind: &str, body: &str) -> std::io::Result<()> {
+pub fn answer(to: &mut impl Write, code: u16, kind: &str, body: &[u8]) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 {code} {}\r\n\
          Content-Type: {kind}; charset=utf-8\r\n\
@@ -118,7 +118,7 @@ pub fn answer(to: &mut impl Write, code: u16, kind: &str, body: &str) -> std::io
         body.len()
     );
     to.write_all(head.as_bytes())?;
-    to.write_all(body.as_bytes())?;
+    to.write_all(body)?;
     to.flush()
 }
 

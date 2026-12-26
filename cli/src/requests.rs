@@ -9,6 +9,7 @@
 use crate::console::Refusal;
 use crate::json::Value;
 use crate::screen::{Line, Tone, View, duration, items, ms, num, short, text};
+use wsos_manifest::json::Json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// За сколько секунд складываются строки потока.
@@ -184,6 +185,23 @@ impl Tick {
     }
 }
 
+impl Tick {
+    /// Свод за всё время — одной строкой, путей — не больше тысячи.
+    fn absorb(&mut self, next: Tick) {
+        self.uptime_us = next.uptime_us;
+        self.span_us += next.span_us;
+        self.requests += next.requests;
+        self.counted += next.counted;
+        for (key, group) in next.groups {
+            if let Some((_, all)) = self.groups.iter_mut().find(|(k, _)| *k == key) {
+                all.merge(&group);
+            } else if self.groups.len() < 1000 {
+                self.groups.push((key, group));
+            }
+        }
+    }
+}
+
 /// Отказ сервера словами для человека.
 fn explain(e: &Refusal) -> String {
     // Прежнее ядро понимает `trace`, а `watch` — как его аргумент.
@@ -196,14 +214,102 @@ fn explain(e: &Refusal) -> String {
     e.to_string()
 }
 
-struct Requests {
+pub struct Requests {
     sort: Sort,
+    /// Сколько помнить, с; `None` — всё, что рассказал сервер.
+    window_s: Option<f64>,
     ticks: VecDeque<Tick>,
 }
 
 impl Requests {
     fn new(sort: Sort) -> Requests {
-        Requests { sort, ticks: VecDeque::new() }
+        Requests { sort, window_s: Some(WINDOW_S), ticks: VecDeque::new() }
+    }
+
+    /// Для страницы `wsos ui`: порядок строк выбирает она.
+    pub fn lasting() -> Requests {
+        Requests { window_s: None, ..Requests::new(Sort::Time) }
+    }
+
+    /// Следующая строка `trace watch`; `first` — первая в сеансе.
+    pub fn take(&mut self, line: &str, first: bool) -> Result<(), String> {
+        let tick = Tick::parse(line).map_err(|e| explain(&e))?;
+        // Первая строка сеанса говорит обо всём, что сервер помнит: прежние
+        // строки повторили бы те же запросы.
+        if first {
+            self.ticks.clear();
+        }
+        let Some(window) = self.window_s else {
+            match self.ticks.back_mut() {
+                Some(all) => all.absorb(tick),
+                None => self.ticks.push_back(tick),
+            }
+            return Ok(());
+        };
+        self.ticks.push_back(tick);
+        let now = self.ticks.back().map_or(0.0, |t| t.uptime_us);
+        while self.ticks.len() > 1
+            && self.ticks.front().is_some_and(|t| now - (t.uptime_us - t.span_us) > window * 1e6)
+        {
+            self.ticks.pop_front();
+        }
+        Ok(())
+    }
+
+    pub fn json(&self, j: &mut Json) {
+        let sum = |f: fn(&Tick) -> f64| self.ticks.iter().map(f).sum::<f64>();
+        let number = |j: &mut Json, v: f64| {
+            j.num(if v.is_finite() { v } else { 0.0 });
+        };
+        let group = |j: &mut Json, g: &Group| {
+            for (key, v) in [
+                ("requests", g.requests),
+                ("errors", g.errors),
+                ("refused", g.refused),
+                ("total_us", g.total_us),
+                ("p50_us", g.quantile(0.5)),
+                ("p95_us", g.quantile(0.95)),
+                ("max_us", g.max_us),
+            ] {
+                number(j.key(key), v);
+            }
+            j.key("phases").arr(|j| {
+                for (name, pct) in g.shares() {
+                    j.arr(|j| {
+                        j.str(name);
+                        number(j, pct);
+                    });
+                }
+            });
+            j.key("latency").arr(|j| {
+                for (top, n) in &g.latency {
+                    j.arr(|j| {
+                        j.num(top);
+                        number(j, *n);
+                    });
+                }
+            });
+        };
+        let rows = self.sorted();
+        let mut all = Group::default();
+        for (_, g) in &rows {
+            all.merge(g);
+        }
+        j.obj(|j| {
+            number(j.key("seconds"), sum(|t| t.span_us) / 1e6);
+            number(j.key("asked"), sum(|t| t.requests));
+            number(j.key("counted"), sum(|t| t.counted));
+            j.key("all").obj(|j| group(j, &all));
+            j.key("paths").arr(|j| {
+                for (key, g) in rows.iter().take(200) {
+                    j.obj(|j| {
+                        j.key("method").str(&key.method).key("domain").str(&key.domain).key("port").num(key.port);
+                        j.key("program").str(&key.program).key("path").str(&key.path);
+                        group(j, g);
+                    });
+                }
+            });
+        });
     }
 
     fn sorted(&self) -> Vec<(Key, Group)> {
@@ -265,20 +371,7 @@ impl View for Requests {
     const KEYS: &'static str = "app: the program works  queue: waits for a free place  reply: sent to the visitor";
 
     fn add(&mut self, line: &str, first: bool) -> Result<(), String> {
-        let tick = Tick::parse(line).map_err(|e| explain(&e))?;
-        // Первая строка сеанса говорит обо всём, что сервер помнит: прежние
-        // строки повторили бы те же запросы.
-        if first {
-            self.ticks.clear();
-        }
-        self.ticks.push_back(tick);
-        let now = self.ticks.back().map_or(0.0, |t| t.uptime_us);
-        while self.ticks.len() > 1
-            && self.ticks.front().is_some_and(|t| now - (t.uptime_us - t.span_us) > WINDOW_S * 1e6)
-        {
-            self.ticks.pop_front();
-        }
-        Ok(())
+        self.take(line, first)
     }
 
     fn ready(&self) -> bool {
@@ -469,6 +562,23 @@ mod tests {
         // Новый сеанс повторяет то, что сервер помнит.
         view.add(&line(5200, 9, 1, 1, &[path("/again", 1, 0, 100, 1)]), true).unwrap();
         assert_eq!(view.ticks.len(), 1);
+    }
+
+    #[test]
+    fn the_page_remembers_every_request_in_one_sum() {
+        let mut view = Requests::lasting();
+        view.take(&line(5000, 4000, 7, 7, &[path("/old", 7, 1, 100, 1)]), true).unwrap();
+        for i in 1..=600 {
+            view.take(&line(5000 + 3 * i, 3, 2, 2, &[path("/new", 2, 0, 300, 1)]), false).unwrap();
+        }
+        assert_eq!(view.ticks.len(), 1);
+        let mut j = Json::object();
+        view.json(j.key("sum"));
+        let all = Value::parse(&j.end()).unwrap();
+        let sum = all.get("sum");
+        assert_eq!((num(sum.get("seconds")), num(sum.get("asked"))), (5800.0, 1207.0));
+        assert_eq!((num(sum.get("all").get("errors")), num(sum.get("all").get("max_us"))), (1.0, 300.0));
+        assert_eq!(sum.get("paths").items().len(), 2);
     }
 
     #[test]

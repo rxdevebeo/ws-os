@@ -228,7 +228,8 @@ set `-d session.save_path=` in `command`.
 **In a browser:** `tools/wsos ui [DIR]` serves a page on 127.0.0.1 of the
 developer's computer; there is no web panel on the server. The link works once,
 and a new link closes the page opened before. The page can start only `dev`,
-`dev test --quick`, `rights`, `status` and `deploy`. It never reads keys or
+`dev test --quick`, `rights`, `status` and `deploy`; its Servers tab
+[only reads](../MONITORING.md#in-a-browser). It never reads keys or
 `.wsos`. A deployment that changes rights is refused (`--same-rights`) until you
 mark that you compared them. The commands have no terminal: a signing key with a
 passphrase must be in `ssh-agent`, or run the shown command yourself. The server

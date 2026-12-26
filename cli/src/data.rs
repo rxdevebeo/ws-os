@@ -74,7 +74,7 @@ enum Found {
     File([Vec<u8>; 3]),
 }
 
-fn find(console: &Console, program: &str, path: &str, given: Option<&str>) -> Result<Found, String> {
+fn find(console: &Console, program: &str, path: &str, given: Option<&str>, max: u64) -> Result<Found, String> {
     let program = console_word("PROGRAM", program)?;
     let path = inside(path);
     let mut full = format!(".apps/{program}");
@@ -93,7 +93,7 @@ fn find(console: &Console, program: &str, path: &str, given: Option<&str>) -> Re
     let Some(size) = size else {
         return Ok(Found::List(list));
     };
-    if size > MAX {
+    if size > max {
         return Err(format!(
             "{path}: {} MiB is too much to look at: take a copy, ssh HOST volume get {full} > FILE",
             size >> 20
@@ -124,7 +124,7 @@ fn inside(path: &str) -> &str {
 
 /// База SQLite программы из снимка одним файлом: журнал уже применён.
 pub fn database(console: &Console, program: &str, path: &str, snapshot: Option<&str>) -> Result<Vec<u8>, String> {
-    match find(console, program, path, snapshot)? {
+    match find(console, program, path, snapshot, MAX)? {
         Found::File(parts) if parts[0].starts_with(sqlite::MAGIC) => {
             let [file, wal, journal] = parts.each_ref().map(|b| Bytes::Memory(b));
             Db::open(file, wal, journal)?.flat(MAX)
@@ -133,13 +133,80 @@ pub fn database(console: &Console, program: &str, path: &str, snapshot: Option<&
     }
 }
 
+/// Программы, у которых есть `/data`.
+pub fn programs(console: &Console) -> Result<Vec<String>, String> {
+    let list = console.output(&["volume", "ls", ".apps"])?;
+    Ok(list.lines().filter_map(entry).map(|e| e.1.to_string()).collect())
+}
+
+/// Больше страница не покажет, только отдаст файлом.
+const TEXT: usize = 1 << 20;
+
+pub struct TableInfo {
+    pub name: String,
+    pub rows: Option<String>,
+    pub columns: Vec<String>,
+}
+
+/// Содержимое `/data` для страницы `wsos ui`.
+pub enum Look {
+    /// Размер, `dir` или `link` — и имя.
+    List(Vec<(String, String)>),
+    Tables(Vec<TableInfo>),
+    /// Строки таблицы: ячейки — через табуляцию, первой — имена столбцов.
+    Rows(String),
+    Text(String),
+    /// Не текст или слишком длинный: размер.
+    Binary(usize),
+}
+
+pub fn look(console: &Console, program: &str, path: &str, table: Option<&str>, max: u64) -> Result<Look, String> {
+    let [file, wal, journal] = match find(console, program, path, None, max)? {
+        Found::List(list) => {
+            let entries = list.lines().filter_map(entry);
+            return Ok(Look::List(entries.map(|(what, name)| (what.into(), name.into())).collect()));
+        }
+        Found::File(parts) => parts,
+    };
+    if file.starts_with(sqlite::MAGIC) {
+        let db = Db::open(Bytes::Memory(&file), Bytes::Memory(&wal), Bytes::Memory(&journal))?;
+        if table.is_some() {
+            return show(&db, &Options { table, row: None, rows: 100, snapshot: None }).map(Look::Rows);
+        }
+        let info = |t: &sqlite::Table| TableInfo {
+            name: t.name.clone(),
+            rows: db.count(t).ok().map(|n| n.to_string()),
+            columns: t.columns().unwrap_or_default(),
+        };
+        return Ok(Look::Tables(db.tables()?.iter().map(info).collect()));
+    }
+    if table.is_some() {
+        return Err(format!("{path}: not an SQLite database"));
+    }
+    Ok(match std::str::from_utf8(&file) {
+        Ok(text) if file.len() <= TEXT && !text.contains('\0') => Look::Text(seen(text, true)),
+        _ => Look::Binary(file.len()),
+    })
+}
+
+/// Файл как есть; у базы SQLite журнал уже применён.
+pub fn bytes(console: &Console, program: &str, path: &str, max: u64) -> Result<Vec<u8>, String> {
+    match find(console, program, path, None, max)? {
+        Found::List(_) => Err(format!("{path}: not a file")),
+        Found::File(parts) if parts[0].starts_with(sqlite::MAGIC) => {
+            let [file, wal, journal] = parts.each_ref().map(|b| Bytes::Memory(b));
+            Db::open(file, wal, journal)?.flat(max)
+        }
+        Found::File([file, ..]) => Ok(file),
+    }
+}
+
 pub fn data(host: &str, words: &[&str], o: &Options) -> Result<(), String> {
     let console = Console::new(host);
     let (program, path) = match *words {
         [] => {
             println!("programs with /data:");
-            let list = console.output(&["volume", "ls", ".apps"])?;
-            for name in list.lines().filter_map(entry).map(|e| e.1) {
+            for name in programs(&console)? {
                 println!("  {name}");
             }
             println!("look inside: wsos data HOST PROGRAM [PATH]");
@@ -149,7 +216,7 @@ pub fn data(host: &str, words: &[&str], o: &Options) -> Result<(), String> {
         [program, path] => (program, path),
         _ => return Err("expected HOST [PROGRAM [PATH]]".into()),
     };
-    let parts = match find(&console, program, path, o.snapshot)? {
+    let parts = match find(&console, program, path, o.snapshot, MAX)? {
         Found::List(list) => {
             println!("{list}");
             return Ok(());

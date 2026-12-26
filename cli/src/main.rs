@@ -89,7 +89,10 @@ wsos — the WS-OS developer command
       (default .): the wizard of wsos init, a form for every key of wsos.toml
       with the file beside it, rights in plain words, wsos dev, dev test and
       deploy. Prints a link that works once. Listens on 127.0.0.1 only;
-      wsos.toml stays the source: comments and manual edits are kept
+      wsos.toml stays the source: comments and manual edits are kept.
+      The Servers tab shows health, charts, programs, requests, logs, security,
+      releases and /data of your servers over ssh and changes nothing there.
+      The list is ~/.config/wsos/servers, one [USER@]HOST[:PORT] a line
   wsos keys [--dir DIR]
       development keys in DIR (default .wsos): release signing, SSH console,
       host key, image secrets. Created on the first run and never changed

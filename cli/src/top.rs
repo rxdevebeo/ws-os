@@ -10,6 +10,7 @@ use crate::console::Refusal;
 use crate::json::Value;
 use crate::screen::{Line, Tone, View, duration, items, ms, num, or_dash, short, size, text};
 use std::collections::BTreeMap;
+use wsos_manifest::json::Json;
 
 pub struct Options {
     pub seconds: u32,
@@ -467,9 +468,288 @@ fn explain(e: &Refusal) -> String {
 }
 
 #[derive(Default)]
-struct Top {
+/// Два последних замера сервера.
+pub struct Top {
     before: Option<Sample>,
     now: Option<Sample>,
+}
+
+impl Top {
+    /// Следующая строка `watch`.
+    pub fn take(&mut self, line: &str) -> Result<(), String> {
+        let sample = Sample::parse(line).map_err(|e| explain(&e))?;
+        self.before = self.now.replace(sample);
+        Ok(())
+    }
+
+    /// То же, что на экране, — для страницы `wsos ui`; замеров нет — `null`.
+    /// `system` — программы самой WS-OS и что они делают.
+    pub fn json(&self, j: &mut Json, system: &BTreeMap<String, &str>) {
+        let Some(now) = &self.now else {
+            j.null();
+            return;
+        };
+        // Доли есть только со второго замера.
+        let number = |j: &mut Json, v: Option<f64>| {
+            match v.filter(|v| v.is_finite()) {
+                Some(v) => j.num(v),
+                None => j.null(),
+            };
+        };
+        let some = |j: &mut Json, v: &Value| {
+            j.opt(v.str().map(|_| text(v)).as_deref());
+        };
+        let status = now.raw.get("status");
+        let span = Span::new(self.before.as_ref(), now);
+        j.obj(|j| {
+            for key in ["health", "version"] {
+                some(j.key(key), status.get(key));
+            }
+            some(j.key("commit"), status.get("build").get("commit"));
+            number(j.key("uptime_s"), Some(num(status.get("uptime_s"))));
+            number(j.key("cpus"), Some(now.cpus));
+            number(j.key("memory_mib"), Some(now.memory_kib.0 / 1024.0));
+            number(j.key("free_mib"), Some(now.memory_kib.1 / 1024.0));
+            let release = status.get("release");
+            j.key("release").obj(|j| {
+                for key in ["running", "next_boot"] {
+                    some(j.key(key), release.get(key));
+                }
+                j.key("enabled").bool(release.get("enabled").is_true());
+                j.key("trial").bool(release.get("trial").is_true());
+                j.key("slots").arr(|j| {
+                    for s in items(release.get("slots")) {
+                        j.obj(|j| {
+                            for key in ["slot", "state", "id", "sha256"] {
+                                some(j.key(key), s.get(key));
+                            }
+                            number(j.key("kib"), Some(num(s.get("kib"))));
+                        });
+                    }
+                });
+            });
+            j.key("counters").obj(|j| {
+                for name in COUNTERS {
+                    number(j.key(name), now.metrics.get(*name).copied());
+                }
+            });
+            j.key("problems").arr(|j| {
+                for p in items(status.get("problems")) {
+                    j.obj(|j| {
+                        for key in ["code", "program", "text", "next"] {
+                            some(j.key(key), p.get(key));
+                        }
+                    });
+                }
+            });
+            j.key("programs").arr(|j| {
+                for r in rows(&span) {
+                    j.obj(|j| {
+                        j.key("name").str(&r.name).key("state").str(&r.state).key("run").str(&r.run);
+                        number(j.key("cpu"), r.cpu);
+                        number(j.key("cpu_limit"), Some(r.cpu_limit));
+                        number(j.key("memory_mib"), Some(r.memory_mib));
+                        number(j.key("near"), r.near.as_ref().map(|(pct, _)| *pct));
+                        j.key("near_what").opt(r.near.as_ref().map(|(_, what)| what.as_str()));
+                        j.key("system").opt(role(&r.name, system));
+                        number(j.key("held"), r.held);
+                        j.key("processes").arr(|j| {
+                            for p in items(now.raw.get("ps").get("processes")) {
+                                if text(p.get("name")) == r.name {
+                                    process(j, p);
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    }
+}
+
+impl Top {
+    /// Последний замер точкой графиков; `t` — время этого компьютера, мс.
+    /// Чего не измерить без прежнего замера, то `null`.
+    pub fn point(&self, t: u64, system: &BTreeMap<String, &str>) -> Option<String> {
+        let now = self.now.as_ref()?;
+        let span = Span::new(self.before.as_ref(), now);
+        let mut j = Json::object();
+        let number = |j: &mut Json, v: Option<f64>| {
+            match v.filter(|v| v.is_finite()) {
+                Some(v) => j.num((v * 1000.0).round() / 1000.0),
+                None => j.null(),
+            };
+        };
+        j.key("t").num(t);
+        number(j.key("mem"), Some((now.memory_kib.0 - now.memory_kib.1) / 1024.0));
+        for (key, name) in [
+            ("rps", "gw_requests"),
+            ("e5", "gw_responses_5xx"),
+            ("dr", "vol_reads"),
+            ("dw", "vol_writes"),
+        ] {
+            number(j.key(key), span.rate(name));
+        }
+        let asked = now.metric("gw_window_requests") > 0.0;
+        for (key, name) in [("p50", "gw_window_p50_us"), ("p95", "gw_window_p95_us"), ("p99", "gw_window_p99_us")] {
+            number(j.key(key), asked.then(|| now.metric(name)));
+        }
+        let rows = rows(&span);
+        for (key, own) in [("cpu", true), ("cpu_os", false)] {
+            let of = rows.iter().filter(|r| role(&r.name, system).is_none() == own);
+            // Без прежнего замера долей нет ни у кого.
+            number(j.key(key), span.before.map(|_| of.filter_map(|r| r.cpu).sum()));
+        }
+        j.key("programs").obj(|j| {
+            for r in &rows {
+                j.key(&r.name).obj(|j| {
+                    number(j.key("cpu"), r.cpu);
+                    number(j.key("mem"), Some(r.memory_mib));
+                    j.key("near").obj(|j| {
+                        for (budget, pct) in nearest(now, &r.name) {
+                            number(j.key(budget_word(&budget)), Some(pct));
+                        }
+                    });
+                    for cause in ["cpu", "quota", "disk", "steal"] {
+                        let name = format!("lost_us_total{{program=\"{}\",cause=\"{cause}\"}}", r.name);
+                        let known = now.metrics.contains_key(&name);
+                        number(j.key(&format!("wait_{cause}")), span.rate(&name).filter(|_| known).map(|us| us / 1e4));
+                    }
+                });
+            }
+        });
+        Some(j.end().trim_end().to_string())
+    }
+
+    /// Что случилось между двумя замерами: важность и слова.
+    pub fn events(&self) -> Vec<(&'static str, String)> {
+        let (Some(before), Some(now)) = (&self.before, &self.now) else { return Vec::new() };
+        let mut out = Vec::new();
+        let running = |s: &Sample| {
+            let release = s.raw.get("status").get("release");
+            let slot = release.get("running").str().map(String::from);
+            let id = items(release.get("slots")).iter().find(|x| x.get("slot").str() == slot.as_deref());
+            (slot, id.map(|x| text(x.get("id"))), release.get("trial").is_true())
+        };
+        let (old, new) = (running(before), running(now));
+        if before.boot != now.boot {
+            out.push(("warn", "the machine rebooted".to_string()));
+        }
+        if (&old.0, &old.1) != (&new.0, &new.1) {
+            let slot = new.0.as_deref().unwrap_or("image");
+            out.push(("note", format!("release {} runs now, slot {slot}", new.1.as_deref().unwrap_or("-"))));
+        }
+        if old.2 != new.2 {
+            out.push(("note", if new.2 { "the release is on trial" } else { "the trial has ended" }.into()));
+        }
+        let states = |s: &Sample| -> BTreeMap<String, String> {
+            items(s.raw.get("ps").get("programs")).iter().map(|p| (text(p.get("name")), text(p.get("state")))).collect()
+        };
+        let (was, is) = (states(before), states(now));
+        for (name, state) in &is {
+            if let Some(old) = was.get(name).filter(|old| *old != state) {
+                let bad = matches!(state.as_str(), "partial" | "not-ready" | "stopped" | "job-failed" | "quarantine");
+                out.push((if bad { "bad" } else { "note" }, format!("{name}: {old} → {state}")));
+            }
+        }
+        let problems = |s: &Sample| -> Vec<(String, String)> {
+            let all = items(s.raw.get("status").get("problems")).iter();
+            all.map(|p| (format!("{} {}", text(p.get("code")), text(p.get("program"))), text(p.get("text")))).collect()
+        };
+        let (was, is) = (problems(before), problems(now));
+        for (key, words) in is.iter().filter(|p| !was.iter().any(|w| w.0 == p.0)) {
+            out.push(("bad", format!("problem: {}: {words}", key.trim_end())));
+        }
+        for (key, _) in was.iter().filter(|p| !is.iter().any(|w| w.0 == p.0)) {
+            out.push(("good", format!("no longer a problem: {}", key.trim_end())));
+        }
+        let span = Span::new(Some(before), now);
+        for (name, tone, words) in [
+            ("user_restarts", "bad", "restarts of programs"),
+            ("gw_responses_5xx", "bad", "answers with an error 5xx"),
+            ("breaches", "bad", "forbidden actions of programs"),
+            ("user_oom_kills", "bad", "programs stopped for lack of memory"),
+            ("vol_errors", "bad", "errors of the data volume"),
+            ("disk_errors", "bad", "errors of the disk"),
+            ("ssh_auth_failures", "warn", "failed SSH logins"),
+            ("ban_signals", "warn", "signs for a ban"),
+        ] {
+            let n = span.grown(name);
+            if n > 0.0 {
+                out.push((tone, format!("{words}: {n:.0}")));
+            }
+        }
+        out
+    }
+
+    /// Время работы, мс, и по чему видно, что выпуск другой.
+    pub fn release(&self) -> Option<(f64, String)> {
+        let now = self.now.as_ref()?;
+        let release = now.raw.get("status").get("release");
+        let slots = items(release.get("slots")).iter().map(|s| text(s.get("sha256"))).collect::<Vec<_>>().join(" ");
+        Some((now.uptime_us / 1000.0, format!("{} {} {slots}", now.boot, text(release.get("running")))))
+    }
+}
+
+/// Счётчики для вкладок «Storage» и «Security».
+const COUNTERS: &[&str] = &[
+    "gw_requests", "gw_responses_5xx", "gw_inflight", "gw_queued", "gw_active", "gw_cache_hits", "gw_cache_misses",
+    "gw_websockets", "user_restarts", "programs_quarantined", "breaches", "user_syscall_denied",
+    "user_outbound_denied", "user_dns_denied", "user_code_denied", "user_memory_denied", "ssh_auth_failures",
+    "ssh_unauth_rejected", "ssh_active", "scan_port", "scan_udp", "scan_path", "scan_host", "bans_active",
+    "req_rate_limited", "tls_cert_not_after", "vol_used_blocks", "vol_blocks", "vol_cache_bytes", "vol_reads",
+    "vol_writes", "vol_commits", "vol_commit_us_max", "vol_errors", "disk_errors", "blk_slow", "cache_hits",
+    "cache_misses", "files_count", "files_bytes", "files_free_bytes", "files_errors", "db_bytes", "db_free_bytes",
+    "db_commits", "db_errors",
+];
+
+/// Чем программа занята в самой WS-OS; `None` — программа пользователя.
+/// Процессы ядра узнаются по имени: двоеточия в именах манифеста нет.
+fn role<'a>(name: &str, system: &BTreeMap<String, &'a str>) -> Option<&'a str> {
+    match name {
+        "wsos:http" => Some("takes HTTP requests"),
+        "wsos:ssh" => Some("this console"),
+        _ if name.starts_with("wsos:") => Some("part of the system"),
+        _ => system.get(name).copied(),
+    }
+}
+
+/// Бюджеты программы: сколько процентов предела занял самый занятый из её
+/// процессов.
+fn nearest(now: &Sample, program: &str) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for p in items(now.raw.get("ps").get("processes")).iter().filter(|p| text(p.get("name")) == program) {
+        for b in items(p.get("budgets")) {
+            let (used, limit) = (num(b.get("used")), num(b.get("limit")));
+            if limit > 0.0 {
+                let most: &mut f64 = out.entry(text(b.get("budget"))).or_default();
+                *most = most.max(used * 100.0 / limit);
+            }
+        }
+    }
+    out
+}
+
+/// Процесс с бюджетами в понятных единицах (единицы ядра — в CONSOLE.md).
+fn process(j: &mut Json, p: &Value) {
+    let count = |v: &Value| Some(num(v)).filter(|v| v.is_finite()).unwrap_or(0.0);
+    j.obj(|j| {
+        j.key("pid").num(count(p.get("pid"))).key("threads").num(count(p.get("threads")));
+        j.key("budgets").arr(|j| {
+            for b in items(p.get("budgets")) {
+                let name = text(b.get("budget"));
+                let (part, unit) = match name.as_str() {
+                    "memory_mib" => (256.0, "MiB"),
+                    "kernel_heap_kib" | "tmp_mib" | "data_mib" => (1048576.0, "MiB"),
+                    _ => (1.0, ""),
+                };
+                j.obj(|j| {
+                    j.key("name").str(budget_word(&name)).key("unit").str(unit);
+                    j.key("used").num(count(b.get("used")) / part).key("limit").num(count(b.get("limit")) / part);
+                });
+            }
+        });
+    });
 }
 
 impl View for Top {
@@ -477,9 +757,7 @@ impl View for Top {
     const KEYS: &'static str = "Apps: 100% is one processor  CPU0: network and kernel";
 
     fn add(&mut self, line: &str, _first: bool) -> Result<(), String> {
-        let sample = Sample::parse(line).map_err(|e| explain(&e))?;
-        self.before = self.now.replace(sample);
-        Ok(())
+        self.take(line)
     }
 
     /// Первая строка — без долей: одному кадру нужна вторая.
@@ -554,6 +832,27 @@ mod tests {
         assert!(text.contains("Programs: 2, 1 running; 7 threads"), "{text}");
         assert!(text.contains("idle    stopped      0/1"), "{text}");
         assert!(text.contains("[||||||||| ]  90% memory"), "{text}");
+    }
+
+    #[test]
+    fn a_point_and_events_come_from_two_samples() {
+        let mut top = Top::default();
+        let system = BTreeMap::from([("http".to_string(), "HTTPS of the sites")]);
+        top.take(&line("x", 1_000_000, 500_000, 10)).unwrap();
+        let point = Value::parse(&top.point(7, &system).unwrap()).unwrap();
+        assert!(!matches!(point.get("cpu"), Value::Num(_)), "нет прежнего замера — нет долей");
+        assert!(top.events().is_empty());
+        top.take(&line("x", 3_000_000, 2_900_000, 210)).unwrap();
+        let point = Value::parse(&top.point(9, &system).unwrap()).unwrap();
+        let of = |keys: &[&str]| num(keys.iter().fold(&point, |v, k| v.get(k)));
+        // Программы WS-OS считаются отдельно от программ пользователя.
+        assert_eq!((of(&["t"]), of(&["cpu"]), of(&["cpu_os"])), (9.0, 120.0, 0.0));
+        assert_eq!((of(&["rps"]), of(&["p95"]), of(&["programs", "app", "near", "memory"])), (100.0, 8400.0, 90.0));
+        assert_eq!(top.events(), [("bad", "forbidden actions of programs: 200".to_string())]);
+        // Другая загрузка: счётчики с нуля событиями не становятся.
+        top.take(&line("y", 1_000_000, 0, 5).replace("running\",\"instances", "partial\",\"instances")).unwrap();
+        let words: Vec<String> = top.events().into_iter().map(|e| e.1).collect();
+        assert_eq!(words, ["the machine rebooted", "app: running → partial"]);
     }
 
     #[test]

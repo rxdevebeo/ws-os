@@ -39,7 +39,7 @@ struct Server {
 }
 
 /// Адрес идёт в `ssh`: ведущий `-` стал бы его ключом.
-fn address(word: &str) -> Option<(String, u16)> {
+pub fn address(word: &str) -> Option<(String, u16)> {
     let (name, rest) = match word.strip_prefix('[') {
         Some(v6) => {
             let (name, rest) = v6.split_once(']')?;

@@ -516,6 +516,7 @@ async function start() {
   }
   schema = await call("/api/schema");
   await load();
+  openTab(sessionStorage.getItem("wsos-tab") || "project");
   let failed = false;
   for (;;) {
     try {
@@ -531,6 +532,8 @@ async function start() {
   }
 }
 
+$("tab-project").onclick = () => openTab("project");
+$("tab-servers").onclick = () => openTab("servers");
 $("save").onclick = () => save();
 $("undo").onclick = () => later(() => show({ text: past.pop() }, false));
 addEventListener("beforeunload", (e) => dirty() && e.preventDefault());

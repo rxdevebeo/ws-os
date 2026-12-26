@@ -12,7 +12,7 @@ WSL2 this script also builds the kernel and the base when a command needs them.
 | --- | --- | --- |
 | `wsos init` | Writes `wsos.toml` for a new or existing project | [Getting started](GETTING-STARTED.md#your-own-application) |
 | `wsos try` | An example in a virtual machine, from nothing | [Getting started](GETTING-STARTED.md#run-the-example) |
-| `wsos ui` | The same steps in a browser | [Getting started](GETTING-STARTED.md#in-the-browser) |
+| `wsos ui` | The same steps in a browser, and a view of your servers | [Getting started](GETTING-STARTED.md#in-the-browser), [Monitoring](MONITORING.md#in-a-browser) |
 | `wsos dev` | Runs the project in WS-OS, deploys every change | [Getting started](GETTING-STARTED.md#develop) |
 | `wsos dev report` | What was refused, peaks of budgets | [Getting started](GETTING-STARTED.md#see-what-the-application-was-refused) |
 | `wsos dev test` | Resets, power loss, broken network | [Getting started](GETTING-STARTED.md#test-failures) |
@@ -102,5 +102,6 @@ Commands over `ssh HOST …` have [their own codes](technical/CONSOLE.md#refusal
 | `.wsos/drill/` | Logs of the last rehearsal |
 
 **On your computer,** `~/.config/wsos/` (`%APPDATA%\wsos` on Windows): console keys in
-`ssh/`, the release key in `release/`, secrets of images in `secrets/`. See
+`ssh/`, the release key in `release/`, secrets of images in `secrets/`, the servers of
+`wsos ui` in `servers`. See
 [Installing](INSTALL.md#keys-and-secrets).

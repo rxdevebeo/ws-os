@@ -7,6 +7,8 @@
 #   - права сравниваются с сервером, выкатка без согласия на новые права
 #     отклоняется, с согласием — проходит (сервер — вторая машина в QEMU с
 #     прежним манифестом);
+#   - вкладка Servers: состояние, точки графиков, запросы, лог, выпуски и /data сервера, чужое имя —
+#     отказ, снимков после чтения не остаётся;
 #   - остановка wsos ui останавливает и QEMU.
 # Порты хоста — со сдвигом PORT_OFFSET (по умолчанию 25000), у сервера — ещё
 # на 1000 больше.
@@ -24,7 +26,8 @@ mkdir -p out
 rm -rf "$top"
 mkdir -p "$work"
 keys=$work/.wsos/keys
-WSOS_PORT_OFFSET=$off WSOS_SSH_PORT=$((22 + far)) WSOS_SSH_KEY=$keys/console_ed25519 \
+# Список серверов — свой, не владельца.
+XDG_CONFIG_HOME=$top/config WSOS_PORT_OFFSET=$off WSOS_SSH_PORT=$((22 + far)) WSOS_SSH_KEY=$keys/console_ed25519 \
     WSOS_KNOWN_HOSTS=$server/.wsos/run/known_hosts WSOS_RELEASE_KEY=$keys/release_ed25519 \
     "$repo/tools/wsos" ui "$work" --port "$port" >"$log" 2>&1 &
 ui=$!
@@ -79,7 +82,7 @@ session=$(post /api/login "{\"token\":\"$token\"}" | of "a['session']")
     fail "ссылка сработала второй раз"
 echo "ok   ui: чужие запросы отклонены, ссылка — на один раз"
 
-grep -q 'created wsos.toml' <<<"$(post /api/init '{"scenario":"bun"}')" || fail "мастер"
+grep -q 'created wsos.toml' <<<"$(post /api/init '{"scenario":"bun","database":"sqlite"}')" || fail "мастер"
 grep -q '^{}' <<<"$(post /api/run '{"what":"dev"}')" || fail "запуск wsos dev"
 wait_for "${BOOT_LIMIT:-900}" dev_up || fail "машина не поднялась"
 wait_for 60 answers "$off" || fail "приложение не ответило"
@@ -138,6 +141,43 @@ run rights
 grep -q "rights: the same" <<<"$(output 1)" || fail "на сервере не тот манифест"
 wait_for 30 answers "$far" || fail "сервер не ответил после выкатки"
 echo "ok   ui: права показаны, выкатка — только с согласия"
+name=wsos@127.0.0.1
+ask() { post /api/servers/ask "{\"name\":\"$name\",$1}"; }
+[[ $(ask '"what":"programs"') == *"no such server"* ]] || fail "спрошен сервер не из списка"
+grep -q '^{}' <<<"$(post /api/servers/change "{\"op\":\"add\",\"name\":\"$name\"}")" || fail "сервер не добавлен"
+# Доли процессора — со второго замера.
+measured() {
+    [[ $(get /api/servers | of "any(p['name'] == 'app' and p['cpu'] is not None for p in (a['servers'][0]['now'] or {}).get('programs', []))") == True ]]
+}
+wait_for 60 measured || fail "нет состояния сервера: $(get /api/servers)"
+[[ $(get /api/servers | of "a['servers'][0]['error'] is None and a['servers'][0]['now']['release']['running'] in ('A', 'B')") == True ]] ||
+    fail "выпуски сервера"
+[[ $(ask '"what":"log","lines":50' | of "len(a['lines']) > 5 and all('msg' in l for l in a['lines'])") == True ]] || fail "лог сервера"
+history=$(post /api/servers/history "{\"name\":\"$name\"}")
+[[ $(of "a['points'][-1]['cpu'] is not None and 'app' in a['points'][-1]['programs']" <<<"$history") == True ]] ||
+    fail "точки графиков: ${history:0:500}"
+[[ $(get /api/servers | of "a['servers'][0]['roles'] and {p['name']: p['system'] for p in a['servers'][0]['now']['programs']}['app'] is None") == True ]] ||
+    fail "программа пользователя не отличена от программ WS-OS"
+live() { post /api/servers/live "{\"name\":\"$name\",$1}"; }
+flows() { [[ $(live "$1" | of "$2") == True ]]; }
+curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$((3000 + far))/" || fail "запрос к программе"
+wait_for 30 flows '"what":"requests"' "a['ended'] is None and a['ready'] and a['all']['asked'] > 0" ||
+    fail "поток запросов: $(live '"what":"requests"')"
+wait_for 30 flows '"what":"log"' "a['ended'] is None and len(a['lines']) > 5" || fail "живой лог: $(live '"what":"log"')"
+for text in breaches scanners bans tls jobs slow errors; do
+    [[ $(ask "\"what\":\"text\",\"text\":\"$text\"" | of "isinstance(a['text'], str)") == True ]] || fail "ответ $text"
+done
+[[ $(ask '"what":"programs"' | of "'app' in a['programs']") == True ]] || fail "программы с /data"
+db=$(ask '"what":"data","program":"app"' | of "next(e['name'] for e in a['list'] if e['name'].endswith(('.db', '.sqlite')))") || fail "нет базы в /data"
+table=$(ask "\"what\":\"data\",\"program\":\"app\",\"path\":\"$db\"" | of "a['tables'][0]['name']") || fail "таблицы $db"
+[[ $(ask "\"what\":\"data\",\"program\":\"app\",\"path\":\"$db\",\"table\":\"$table\"" | of "a['rows'].startswith('rowid')") == True ]] ||
+    fail "строки таблицы $table"
+post /api/servers/file "{\"name\":\"$name\",\"program\":\"app\",\"path\":\"$db\"}" >"$top/copy.db"
+[[ $(head -c 15 "$top/copy.db") == "SQLite format 3" ]] || fail "файл не скачан"
+ssh -F none -i "$keys/console_ed25519" -o IdentitiesOnly=yes -o UserKnownHostsFile="$server/.wsos/run/known_hosts" -p $((22 + far)) \
+    "$name" volume snapshots </dev/null >"$top/snapshots" || fail "список снимков"
+grep -q view- "$top/snapshots" && fail "после чтения остался снимок"
+echo "ok   ui: сервер на вкладке Servers — состояние, графики, запросы, выпуски, лог, база"
 kill $machine
 wait $machine 2>/dev/null || true
 machine=
