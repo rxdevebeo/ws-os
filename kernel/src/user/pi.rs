@@ -440,7 +440,7 @@ mod tests {
 
     /// Список из мьютексов: запись за 32 байта после слова, как в glibc.
     fn list(m: &mut Words, head: u64, locks: &[(u64, u32, bool)], pending: u64) {
-        let entry = |&(a, _, pi): &(u64, u32, bool)| a + 32 | u64::from(pi);
+        let entry = |&(a, _, pi): &(u64, u32, bool)| (a + 32) | u64::from(pi);
         m.put(head, locks.first().map_or(head, entry));
         m.put(head + 8, (-32i64) as u64);
         m.put(head + 16, pending);
