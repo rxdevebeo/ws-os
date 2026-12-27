@@ -411,6 +411,8 @@ fn slice(
     }
     // Поток ждал: его вызов ещё не окончен.
     let mut resume = state.wait.is_some();
+    // Ожидание уже отмечено (`fast::calling`).
+    let mut waited = resume;
     if let Some(wait) = &mut state.wait {
         state.parked_us += wait.resumed();
     }
@@ -454,6 +456,10 @@ fn slice(
                 // таблица процесса загружена.
                 match unsafe { fast::syscall(ctx, job.owner, job.pml4, Some(&mut waiting)) } {
                     Outcome::Done(ret) => {
+                        if core::mem::take(&mut waited) {
+                            // SAFETY: процесс и сигналы потока живы, пока он на ядре.
+                            unsafe { fast::calling(job.owner, None) };
+                        }
                         ctx.gprs.rax = ret as u64;
                         state.fast += 1;
                     }
@@ -465,7 +471,13 @@ fn slice(
                         }
                     }
                     Outcome::Cpu0 => break End::Finish(Ran::Syscall),
-                    Outcome::Wait => break End::Park,
+                    Outcome::Wait => {
+                        if !waited {
+                            // SAFETY: как выше.
+                            unsafe { fast::calling(job.owner, Some(ctx.gprs.rax)) };
+                        }
+                        break End::Park;
+                    }
                 }
             }
             Exit::Trap { vector, error } => match vector {
