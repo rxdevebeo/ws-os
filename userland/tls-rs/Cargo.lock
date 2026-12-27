@@ -236,6 +236,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
+name = "wsos-control"
+version = "0.1.0"
+
+[[package]]
 name = "wsos-h2"
 version = "0.1.0"
 dependencies = [
@@ -267,6 +271,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "webpki-roots",
+ "wsos-control",
  "wsos-h2",
  "wsos-http1",
  "wsos-logrec",

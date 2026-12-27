@@ -1,33 +1,92 @@
 #!/usr/bin/env bash
-# Места на общем порту в QEMU без NAT (tools/netlab.py sharedport,
-# manifests/shared-port.toml): два сайта за разными именами делят порт 80.
-#   - медленного сайта ждут сто посетителей с двадцати адресов, получившие отказ
-#     приходят снова: соседний сайт отвечает на всё и быстро;
-#   - туннели WebSocket медленного сайта заняли всё, что им дают, по одному с
-#     адреса: соседний сайт свой туннель получает.
+# Места на общем порту в QEMU без NAT (tools/netlab.py sharedport и sharedtls,
+# manifests/shared-port.toml): два сайта за разными именами делят порты 80 и 443.
+# Случаи (CASES, через пробел) идут одновременно, у каждого своя машина:
+#   http   - медленного сайта ждут сто посетителей с двадцати адресов, получившие
+#            отказ приходят снова: соседний сайт отвечает на всё и быстро;
+#          - туннели WebSocket медленного сайта заняли всё, что им дают, по
+#            одному с адреса: соседний сайт свой туннель получает;
+#          - ответы медленного сайта, которые клиенты не читают, заняли кэш:
+#            ответ соседа в него попадает;
+#   https    посетителей медленного сайта больше, чем мест у терминатора TLS:
+#            соседний сайт отвечает на всё и быстро.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/log.sh
 export WSOS_TEST_ROUTES=1
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip shared-port: нет $BUN"; exit 0; }
-LAB_PORT=${LAB_PORT:-$((${HOST_PORT:-19250} + 60))}
-QEMU_PORT=${QEMU_PORT:-$((LAB_PORT + 1))}
-export NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$LAB_PORT"
-rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
-log=out/test-shared-port.log
-img=out/test-shared-port.img
-# 64 места и очередь 32 — наименьший пул: занять его хватает ста посетителей.
-env=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0 MEMORY=2G CPU=max
-    WSOS_GATEWAY_CONNS=64 MANIFEST=manifests/shared-port.toml)
+read -ra cases <<<"${CASES:-http https}"
+lab=${LAB_PORT:-$((${HOST_PORT:-19250} + 60))}
+common=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0 MEMORY=2G CPU=max)
+secrets=out/test-shared-port-secrets
+pids=()
+trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; rm -rf "$secrets"' EXIT
 tools/content.sh >/dev/null
-env "${env[@]}" ROOTFS="$rootfs" OUT=$img tools/build.sh >/dev/null ||
-    { echo "FAIL shared-port: сборка образа"; exit 1; }
-: >"$log" # не принять прошлый лог за нынешний
-env "${env[@]}" IMG=$img tools/qemu.sh </dev/null >"$log" 2>&1 &
-qemu=$!
-trap 'kill $qemu 2>/dev/null || true' EXIT
+
+# build СЛУЧАЙ — образ случая.
+build() {
+    local rootfs tls_bin manifest=manifests/shared-port.toml
+    if [[ $1 == http ]]; then
+        rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+        # 64 места и очередь 32 — наименьший пул: занять его хватает ста посетителей.
+        env "${common[@]}" WSOS_GATEWAY_CONNS=64 MANIFEST=$manifest ROOTFS="$rootfs" OUT=out/test-shared-port-http.img tools/build.sh >/dev/null
+        return
+    fi
+    tls_bin=$(tools/tls-rs.sh) || return
+    rootfs=$(BUN=$BUN TLS_BIN=$tls_bin ROOTFS=${WSOS_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/target}/rootfs-tls tools/bun-rootfs.sh)
+    rm -rf "$secrets"
+    mkdir -p "$secrets/tls"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=near.test \
+        -addext subjectAltName=DNS:near.test,DNS:slow.test -keyout "$secrets/tls/key.pem" -out "$secrets/tls/cert.pem" 2>/dev/null
+    # У терминатора мест вдвое меньше, чем у входной точки: её доля программы
+    # (три четверти) больше всех его мест и его не бережёт.
+    {
+        cat "$manifest"
+        printf '\n[program.tls]\ncommand = ["/bin/wsos-tls"]\nprofile = "tls"\ntls = true\nseal = true\nenv = ["MAX_CONNS=64"]\n'
+    } >out/test-shared-port-https.toml
+    env "${common[@]}" WSOS_GATEWAY_CONNS=128 MANIFEST=out/test-shared-port-https.toml SECRETS="$secrets" ROOTFS="$rootfs" \
+        OUT=out/test-shared-port-https.img tools/build.sh >/dev/null
+}
+
+# run СЛУЧАЙ ПОРТ — машина и проверки.
+run() {
+    local case=$1 lab=$2 status=0 kind=sharedport
+    local log=out/test-shared-port-$case.log img=out/test-shared-port-$case.img
+    [[ $case == http ]] || kind=sharedtls
+    : >"$log" # не принять прошлый лог за нынешний
+    env "${common[@]}" IMG="$img" NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$((lab + 1)),remote.type=inet,remote.host=127.0.0.1,remote.port=$lab" \
+        tools/qemu.sh </dev/null >"$log" 2>&1 &
+    qemu=$!
+    trap 'kill $qemu 2>/dev/null || true' EXIT
+    python3 -I tools/netlab.py $kind hetzner "$lab" $((lab + 1)) || { echo "     лог: $log"; status=1; }
+    if ! log_lacks "EXCEPTION\|panic"; then echo "FAIL shared-port: ошибка в логе ядра: $log"; status=1; fi
+    grep -a -o "tls stats: .*" "$log" | tail -1 | tr -d '\r' | sed 's/^/     /' || true
+    return $status
+}
+
+ready=()
 status=0
-python3 -I tools/netlab.py sharedport hetzner "$LAB_PORT" "$QEMU_PORT" || { echo "     лог: $log"; status=1; }
-if ! log_lacks "EXCEPTION\|panic"; then echo "FAIL shared-port: ошибка в логе ядра: $log"; status=1; fi
+for case in "${cases[@]}"; do
+    code=0
+    build "$case" || code=$?
+    if ((code == 3)); then
+        echo "skip shared-port $case: зависимости tls-rs не в кэше cargo"
+    elif ((code)); then
+        echo "FAIL shared-port $case: сборка образа"
+        status=1
+    else
+        ready+=("$case")
+    fi
+done
+for case in "${ready[@]}"; do
+    (run "$case" "$lab") >"out/test-shared-port-$case.out" 2>&1 &
+    pids+=($!)
+    lab=$((lab + 2))
+done
+for i in "${!ready[@]}"; do
+    wait "${pids[$i]}" || status=1
+    echo "-- ${ready[$i]}"
+    cat "out/test-shared-port-${ready[$i]}.out"
+done
 exit $status

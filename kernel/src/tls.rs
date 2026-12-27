@@ -190,7 +190,8 @@ pub fn adopt(m: &wsos_manifest::Manifest) {
             && st
                 .iter()
                 .zip(&slots)
-                .all(|(a, b)| a.server == b.server && a.names == b.names && a.acme == b.acme);
+                .all(|(a, b)| a.server == b.server && a.names == b.names && a.acme == b.acme)
+            && *SITES.lock() == tls::set::sites(m);
         if same {
             return;
         }
@@ -428,6 +429,9 @@ fn forget_tickets() {
     TICKETS.lock().forget();
 }
 
+/// Имена и программы, которые терминатор прочитал последними.
+static SITES: IrqMutex<String> = IrqMutex::new("tls sites", String::new());
+
 /// Набор для терминатора (`/run/wsos/tls`, `wsos_manifest::tls::set`).
 /// Запись `default` — общий сертификат, без него — сервер
 /// `default_server`.
@@ -457,7 +461,9 @@ pub fn set_file() -> wsos_vault::Zeroizing<String> {
             })
         })
         .collect();
-    let text = wsos_vault::Zeroizing::new(tls::set::render(&entries));
+    let sites = crate::apps::get().map(tls::set::sites).unwrap_or_default();
+    let text = wsos_vault::Zeroizing::new(tls::set::render_with(&sites, &entries));
+    *SITES.lock() = sites;
     for e in &mut entries {
         drop(wsos_vault::Zeroizing::new(core::mem::take(&mut e.key_pem)));
     }

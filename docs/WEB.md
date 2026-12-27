@@ -223,6 +223,8 @@ Cache-Control: public, max-age=60, stale-while-revalidate=30
 - Simultaneous requests for one address wait for a single answer of the program.
 - `stale-while-revalidate` serves the old answer while one request gets the new
   one, `stale-if-error` while the program fails.
+- Programs share the cache equally. A program may use free space of the others, and
+  gives it back when they need it.
 - The size is `cache_mib`, addresses included: an answer takes at least 4 KiB
   of it. `proxy_cache = false` turns the cache off for a server or a location.
 
@@ -259,6 +261,11 @@ for an answer, or hold WebSockets, takes at most three quarters of them; after t
 its new requests get 503 with `Retry-After`. The last quarter is divided between the
 programs, so a slow site does not close its neighbours. WebSockets and event streams
 together take at most half of the places, by the same rule.
+
+HTTPS follows the same rule: the TLS terminator learns the site from the name in the
+handshake. When a site has used up its places, a new visitor takes the place of
+another visitor of the same site, or the connection is closed. Several names that lead
+to one program count as one site.
 
 A limit for an address behind which many people sit, an office or a mobile
 network, must be generous: raise `gateway_rate_per_ip` if honest visitors get 429.

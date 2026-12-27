@@ -48,7 +48,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerSessionMemoryCache};
 use rustls::sign::CertifiedKey;
-use shares::{Heap, Owners, Seat, Sockets, Turn, client_net, wide_net};
+use shares::{Heap, Owners, Seat, Sites, Sockets, Turn, client_net, wide_net};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -180,6 +180,10 @@ const H2_IDLE: Duration = Duration::from_secs(2);
 
 struct Conn {
     client: TcpStream,
+    /// Программа, чьё имя назвал клиент ([`shares::Sites`]).
+    site: Option<usize>,
+    /// Место сайта уже спрошено.
+    placed: bool,
     tls: ServerConnection,
     ip: IpAddr,
     port: u16,
@@ -222,6 +226,18 @@ struct Conn {
 }
 
 impl Conn {
+    fn seat(&self, id: usize) -> Seat {
+        Seat {
+            id,
+            ip: self.ip,
+            site: self.site,
+            handshaking: self.handshaking,
+            idle: self.idle(),
+            busy: self.busy(),
+            active: self.active,
+        }
+    }
+
     /// С какого времени ждёт следующего запроса; `None` — запрос идёт или
     /// ответ ещё не отдан клиенту.
     fn idle(&self) -> Option<Instant> {
@@ -1018,6 +1034,14 @@ fn load(
     Ok(server)
 }
 
+/// Имена сайтов с номерами их программ и сколько программ: из файла TLS_SET.
+/// Ядро прежней версии их не пишет — тогда места не делятся.
+fn site_names() -> (wsos_manifest::server::Names, usize) {
+    let text = std::env::var("TLS_SET").ok().and_then(|path| std::fs::read_to_string(path).ok());
+    let text = text.map(zeroize::Zeroizing::new);
+    certset::parse_sites(text.as_ref().map_or("", |t| t.as_str()))
+}
+
 fn load_with(
     provider: &Arc<CryptoProvider>,
     tls_set: Option<&str>,
@@ -1222,6 +1246,10 @@ fn main() {
         cfg.handshake.as_secs()
     );
 
+    // Сколько мест делят сайты: таблица или то, на что хватит кучи ядра.
+    let total = (cfg.max_conns as usize).min(cfg.sockets.clients());
+    let mut names = site_names();
+    let mut sites = Sites { total, count: names.1 };
     let mut conns: HashMap<usize, Conn> = HashMap::new();
     // Токен соединения потока HTTP/2 → соединение клиента.
     let mut owners = Owners::default();
@@ -1239,7 +1267,14 @@ fn main() {
         if RELOAD.swap(false, Ordering::Relaxed) {
             tickets.refresh();
             match load(&provider, &legacy, &tickets) {
-                Ok(c) => server = c,
+                Ok(c) => {
+                    server = c;
+                    names = site_names();
+                    sites.count = names.1;
+                    for c in conns.values_mut().filter(|c| c.placed) {
+                        c.site = certset::pick(&names.0, c.tls.server_name());
+                    }
+                }
                 Err(e) => println!("tls: reload: {e}: the previous certificates stay"),
             }
         }
@@ -1298,14 +1333,7 @@ fn main() {
                     let seats: Vec<Seat> = conns
                         .iter()
                         .filter(|(id, _)| !doomed.contains(id))
-                        .map(|(&id, c)| Seat {
-                            id,
-                            ip: c.ip,
-                            handshaking: c.handshaking,
-                            idle: c.idle(),
-                            busy: c.busy(),
-                            active: c.active,
-                        })
+                        .map(|(&id, c)| c.seat(id))
                         .collect();
                     // Все места заняты или кончается куча ядра — одно уступает
                     // новому клиенту, а если уступить некому, он получает
@@ -1318,8 +1346,15 @@ fn main() {
                     } else {
                         Heap::Short(None)
                     };
-                    let place =
-                        shares::place(&seats, ip, Instant::now(), cfg.max_conns, cfg.max_handshakes, heap);
+                    let place = shares::place(
+                        &seats,
+                        ip,
+                        Instant::now(),
+                        cfg.max_conns,
+                        cfg.max_handshakes,
+                        heap,
+                        sites,
+                    );
                     match place {
                         None => {}
                         Some(Some(v)) => {
@@ -1359,6 +1394,8 @@ fn main() {
                         id,
                         Conn {
                             client: sock,
+                            site: None,
+                            placed: false,
                             tls,
                             ip,
                             port: addr.port(),
@@ -1436,12 +1473,15 @@ fn main() {
                 }
             }
         }
-        for id in touched {
+        // Обход дополняется: место сайта отдаёт другое его соединение.
+        let mut at = 0;
+        while let Some(&id) = touched.get(at) {
+            at += 1;
             let Some(c) = conns.get_mut(&id) else {
                 continue;
             };
             let expired = c.evicted || c.deadline <= Instant::now() && !c.waits_for_gateway();
-            let alive = if expired {
+            let mut alive = if expired {
                 if c.handshaking {
                     stats.timeouts += 1;
                 }
@@ -1449,6 +1489,30 @@ fn main() {
             } else {
                 progress(c, &cfg, &mut stats, &poll, &mut owners, id, &mut buf)
             };
+            // Имя известно с первого сообщения клиента, до ответа на него.
+            if alive && !c.placed && (!c.handshaking || c.tls.server_name().is_some()) {
+                c.placed = true;
+                c.site = certset::pick(&names.0, c.tls.server_name());
+                let (ip, site) = (c.ip, c.site);
+                if let Some(site) = site.filter(|_| sites.count > 1) {
+                    let others = conns.iter().filter(|(other, c)| **other != id && !c.evicted);
+                    let seats: Vec<Seat> = others.map(|(&id, c)| c.seat(id)).collect();
+                    match sites.place(&seats, ip, site, Instant::now()) {
+                        None => {}
+                        Some(Some(v)) => {
+                            if let Some(c) = conns.get_mut(&v) {
+                                c.evicted = true;
+                                touched.push(v);
+                                stats.evicted += 1;
+                            }
+                        }
+                        Some(None) => {
+                            stats.rejected += 1;
+                            alive = false;
+                        }
+                    }
+                }
+            }
             if !alive {
                 let mut c = conns.remove(&id).expect("connection");
                 let _ = poll.registry().deregister(&mut c.client);
@@ -1658,6 +1722,8 @@ mod config_tests {
 
     fn test_conn(tls: ServerConnection, number: u64) -> Conn {
         Conn {
+            site: None,
+            placed: false,
             client: dummy_client_socket(),
             tls,
             ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),

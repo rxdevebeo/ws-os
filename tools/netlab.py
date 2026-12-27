@@ -11,6 +11,7 @@ UDP-сокет этого скрипта, а кадры скрипта уход�
   netlab.py guard MODE LISTEN_PORT QEMU_PORT   проверки защиты, вывод ok/FAIL
   netlab.py fair MODE LISTEN_PORT QEMU_PORT    справедливая доля входной точки
   netlab.py sharedport MODE LISTEN_PORT QEMU_PORT  два сайта на одном порту входной точки
+  netlab.py sharedtls MODE LISTEN_PORT QEMU_PORT  то же по HTTPS
                                                (Bun на порту 3000, этап 4;
                                                FAIR_H2=1 — и HTTP/2 у wsos-tls
                                                на 443, этап 13)
@@ -821,7 +822,7 @@ class TlsH1(TlsH2):
     def begin(self, path):
         self.read()
         self.buf = b""
-        self.write(f"GET {path} HTTP/1.1\r\nHost: wsos.test\r\n\r\n".encode())
+        self.write(f"GET {path} HTTP/1.1\r\nHost: {self.authority}\r\n\r\n".encode())
 
     def read(self):
         """Расшифровывает пришедшее в `buf`."""
@@ -1325,7 +1326,131 @@ def sharedport(lab):
           f"у медленного сайта {opened} туннелей из 40: соседу {code}")
     for _, _, x in tunnels + [(code, took, c)]:
         x.close()
+    lab.pump(3.0)
+
+    # 3. Кэш (4 МиБ): посетители медленного сайта не читают ответы в 1 МБ (больше
+    # буфера отправки ядра), и те лежат недополученными; ответ соседа всё равно попадает в кэш.
+    def cached(key):
+        """Ответил ли сосед второй раз из кэша."""
+        bodies = []
+        for _ in range(2):
+            c = lab.conn(lab.client(230), dport=80)
+            if c.connect():
+                start = c.begin(f"/cached?ttl=300&size=200000&k={key}", "near.test")
+                lab.pump_until(lambda: c.reset or c.complete(start), 10)
+            c.close()
+            bodies.append(bytes(c.data).partition(b"\r\n\r\n")[2])
+        return bodies[0] == bodies[1] and len(bodies[0]) > 200000
+
+    check(cached("alone"), "ответ соседа из кэша", "ответ соседа не попал в кэш и без помех")
+    unread = []
+    for k in range(24):
+        c = lab.conn(lab.client(40 + k), window=2048, dport=80)
+        c.connect()
+        unread.append(c)
+    # Все сразу: нечитающего входная точка закрывает через 10 с.
+    for k, c in enumerate(unread):
+        c.hold_acks = True
+        c.begin(f"/cached?ttl=300&size=1000000&k=big{k}", "slow.test")
+    lab.pump(1.0)
+    hits = sum(cached(f"crowded{i}") for i in range(5))
+    check(hits == 5, "медленный сайт занял кэш недополученными ответами: у соседа 5 из 5 из кэша",
+          f"медленный сайт занял кэш недополученными ответами: у соседа {hits} из 5 из кэша")
+    for c in unread:
+        c.close()
     return failures
+
+
+def sharedtls(lab):
+    """То же, что sharedport, но через терминатор TLS (64 места): посетителей
+    медленного сайта больше, чем мест, все с разных адресов, и потерявший
+    место приходит снова."""
+    check, failures = checker("shared-port https")
+
+    def near(count, between=lambda: None):
+        """Коды и время ответов соседа. До его клиентов 100 мс пути: на каждый
+        шаг они отвечают с этой задержкой."""
+        out = []
+        for i in range(count):
+            t0 = time.monotonic()
+            c = TlsH1(lab, lab.client(201 + i), sni="near.test")
+            c.tcp.syn()
+            ready = asked = False
+            while time.monotonic() - t0 < 10 and not c.gone() and b"\r\n\r\n" not in c.buf:
+                until = time.monotonic() + 0.1
+                while time.monotonic() < until:
+                    between()
+                    lab.pump(0.02)
+                if not ready:
+                    ready = c.step()
+                elif not asked:
+                    c.begin(f"/?near={count}-{i}")
+                    asked = True
+                else:
+                    c.read()
+            code = int(c.buf.split()[1]) if b"\r\n\r\n" in c.buf else None
+            out.append((code or ("запрос" if asked else "рукопожатие"), time.monotonic() - t0))
+            c.tcp.close()
+        return [c for c, _ in out], sorted(t for _, t in out)
+
+    for host in ("slow.test", "near.test"):
+        for _ in range(300):
+            c = TlsH1(lab, lab.client(250), sni=host)
+            code = c.get("/", 5.0) if c.connect(5.0) else None
+            c.tcp.close()
+            if code == 200:
+                break
+            lab.pump(1.0)
+        else:
+            print(f"FAIL shared-port https: {host} не отвечает")
+            return 1
+    codes, times = near(10)
+    check(codes == [200] * 10, f"сосед один: 10 ответов из 10, дольше всех {times[-1]:.1f} с", f"сосед один: {codes}")
+
+    fresh, held, lost, asked = {}, {}, 0, 0
+
+    def crowd():
+        """Посетители 1–100: шаг рукопожатий, запросы и возвращение ушедших."""
+        nonlocal lost, asked
+        for n in [n for n, c in held.items() if c.gone() or b"\r\n\r\n" in c.read()]:
+            held.pop(n).tcp.close()
+            lost += 1
+        for n in [n for n, c in fresh.items() if c.gone()]:
+            fresh.pop(n).tcp.close()
+        for n in [n for n, c in fresh.items() if c.step()]:
+            asked += 1
+            held[n] = fresh.pop(n)
+            held[n].begin(f"/work?ms=25000&i={asked}")
+        for n in [n for n in range(1, 101) if n not in held and n not in fresh][:max(0, 4 - len(fresh))]:
+            fresh[n] = TlsH1(lab, lab.client(n), sni="slow.test")
+            fresh[n].tcp.syn()
+
+    end = time.monotonic() + 25
+    while time.monotonic() < end:
+        crowd()
+        lab.pump(0.05)
+    before = lost
+    waiting = len(held)
+
+    # Запросы соседа по 6 с: место за ними остаётся до ответа.
+    long = [TlsH1(lab, lab.client(221 + i), sni="near.test") for i in range(6)]
+    begun = [c.connect(10.0) for c in long]
+    for i, c in enumerate(long):
+        if begun[i]:
+            c.begin(f"/work?ms=6000&n={i}")
+    codes, times = near(15, crowd)
+    until = time.monotonic() + 10
+    while time.monotonic() < until and not all(b"\r\n\r\n" in c.read() or c.gone() for c in long):
+        crowd()
+        lab.pump(0.02)
+    done = sum(b" 200 " in bytes(c.read()[:20]) for c in long)
+    check(done == len(long), "запросы соседа по 6 с: ответили все", f"запросы соседа по 6 с: ответили {done} из {len(long)}, соединений {sum(begun)}")
+    print(f"     ждут ответа {waiting}, потеряли место до соседа {before}, при нём {lost - before}")
+    check(waiting >= 40, f"медленного сайта ждут {waiting}", f"медленного сайта ждут только {waiting}")
+    check(codes == [200] * 15 and times[-1] < 3.0,
+          f"соседу 15 ответов из 15, дольше всех {times[-1]:.1f} с",
+          f"соседу {codes}, медиана {times[7]:.1f} с, дольше всех {times[-1]:.1f} с")
+    return len(failures)
 
 
 def loss(lab):
@@ -2490,7 +2615,7 @@ def black_hole(lab, check, clients, ref):
 
 
 def main():
-    commands = {"guard": guard, "fair": fair, "sharedport": sharedport, "loss": loss, "ipv6": ipv6, "ipv6app": ipv6app, "dhcp6": dhcp6,
+    commands = {"guard": guard, "fair": fair, "sharedport": sharedport, "sharedtls": sharedtls, "loss": loss, "ipv6": ipv6, "ipv6app": ipv6app, "dhcp6": dhcp6,
                 "pmtu": pmtu,
                 "keepalive": keepalive, "synflood": synflood, "scanners": scanners, "dhcp": dhcp, "slowloris": slowloris,
                 "tlsseats": tlsseats,

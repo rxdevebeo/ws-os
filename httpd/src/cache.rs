@@ -37,6 +37,22 @@ const SWEEP_US: u64 = 10_000_000;
 
 /// Страниц под записями, включая вытесненные, которые ещё отдаются.
 static IN_USE: Local<usize> = Local::new(0);
+/// Из них у каждой программы.
+static HELD: Local<Vec<(u16, usize)>> = Local::new(Vec::new());
+
+/// Меняет счёт страниц программы `owner`; возвращает новый.
+fn hold(owner: u16, change: impl FnOnce(usize) -> usize) -> usize {
+    let mut held = HELD.get();
+    let at = held.iter().position(|h| h.0 == owner);
+    let pages = change(at.map_or(0, |i| held[i].1));
+    match at {
+        Some(i) if pages == 0 => drop(held.swap_remove(i)),
+        Some(i) => held[i].1 = pages,
+        None if pages > 0 => held.push((owner, pages)),
+        None => {}
+    }
+    pages
+}
 
 /// Байт памяти под записями.
 pub fn memory() -> usize {
@@ -54,11 +70,13 @@ pub struct Stored {
     head: Vec<u8>,
     body: Vec<Vec<u8>>,
     pages: usize,
+    owner: u16,
 }
 
 impl Stored {
-    fn new(head: Vec<u8>, body: usize, pages: usize) -> Self {
+    fn new(head: Vec<u8>, body: usize, pages: usize, owner: u16) -> Self {
         *IN_USE.get() += pages;
+        hold(owner, |held| held + pages);
         let mut pieces = Vec::new();
         let mut left = body;
         while left > 0 {
@@ -71,6 +89,7 @@ impl Stored {
             head,
             body: pieces,
             pages,
+            owner,
         }
     }
 }
@@ -78,6 +97,7 @@ impl Stored {
 impl Drop for Stored {
     fn drop(&mut self) {
         *IN_USE.get() -= self.pages;
+        hold(self.owner, |held| held - self.pages);
     }
 }
 
@@ -336,7 +356,8 @@ impl wsos_gateway::Fill for FillGuard {
         }
         let mut stored_head = Vec::new();
         response.write_stored_traced(head, traced, &mut stored_head);
-        let config = with(|c| (c.cache.config(), Vec::new()))?;
+        let owner = self.key.owner();
+        let (config, stored) = with(|c| ((c.cache.config(), c.cache.owned(owner).1), Vec::new()))?;
         let body = usize::try_from(n).ok()?;
         let pages = pages(&self.key, stored_head.len(), body)?;
         if pages > config.max_object_frames {
@@ -346,13 +367,16 @@ impl wsos_gateway::Fill for FillGuard {
         // Память берётся до вставки, где бюджет проверяется (FAILURES С14):
         // много одновременных заполнений взяли бы её сверх бюджета. Сверх
         // бюджета с четвертью запасом — этот ответ мимо кэша, адрес остаётся
-        // кэшируемым.
-        if *IN_USE.get() + pages > config.frames + config.frames / 4 {
+        // кэшируемым. Запас программы делят: недочитанные ответы одного сайта
+        // не закрывают кэш остальным.
+        let over = (*IN_USE.get() + pages).saturating_sub(config.frames);
+        let moving = hold(owner, |held| held).saturating_sub(stored);
+        if over > 0 && !wsos_gateway::seats::spares(config.frames / 4, config.owners, over, moving) {
             count(Metric::CacheRejected);
             return None;
         }
         Some(Capture {
-            stored: Stored::new(stored_head, body, pages),
+            stored: Stored::new(stored_head, body, pages, owner),
             piece: 0,
             left: body,
             fresh,

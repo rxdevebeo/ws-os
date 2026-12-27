@@ -196,6 +196,28 @@ fn certificate_set_round_trip_and_pick() {
     }
 }
 
+/// Имена сайтов идут комментариями: набор с ними читает и прежний терминатор.
+#[test]
+fn sites_travel_with_the_set() {
+    use wsos_manifest::tls::set::{parse, parse_sites, pick, render_with, sites};
+    let m = wsos_manifest::Manifest::parse(
+        "[program.a]\ncommand = [\"/a\"]\nprofile = \"bun\"\nport = 3000\n\
+         [program.b]\ncommand = [\"/b\"]\nprofile = \"bun\"\nport = 3100\n\
+         [server.one]\nserver_name = [\"a.test\", \"*.a.test\"]\nproxy_pass = \"a\"\n\
+         [server.two]\nserver_name = [\"b.test\"]\nproxy_pass = \"b\"\n\
+         [server.three]\nserver_name = [\"c.test\"]\nproxy_pass = \"a\"\n",
+    )
+    .unwrap();
+    let text = render_with(&sites(&m), &[]);
+    assert_eq!(parse(&text).unwrap(), []);
+    let (names, count) = parse_sites(&text);
+    assert_eq!(count, 2);
+    let site = |name| pick(&names, Some(name));
+    assert_eq!((site("A.test."), site("x.a.test"), site("c.test")), (Some(0), Some(0), Some(0)));
+    assert_eq!((site("b.test"), site("other.test")), (Some(1), None));
+    assert_eq!(parse_sites("# site\n# site x\n# site x y\njunk\n").1, 0);
+}
+
 #[test]
 fn ticket_keys() {
     use wsos_manifest::tls::tickets::{KEY, Keys, ROTATE_S, parse, render};

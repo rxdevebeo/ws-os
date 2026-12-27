@@ -42,6 +42,7 @@ extern crate alloc;
 mod breaker;
 pub mod forecast;
 mod limit;
+pub mod seats;
 pub mod tuning;
 
 #[cfg(feature = "check")]

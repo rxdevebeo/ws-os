@@ -674,7 +674,8 @@ pub fn covers(cert: &str, name: &str) -> bool {
 /// маска `*.суффикс` (любой глубины, как `server_name` у nginx), затем
 /// запись `default`.
 pub mod set {
-    use crate::server::Names;
+    use crate::files::Last;
+    use crate::server::{Action, Name, Names};
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
@@ -689,7 +690,53 @@ pub mod set {
         pub key_pem: String,
     }
 
+    /// Какой программе принадлежит имя: терминатор делит между ними места.
+    /// Строки `# site ИМЯ НОМЕР` — для прежних версий это комментарии. Номер
+    /// общий у серверов одной программы; сервер без программы — сам по себе.
+    pub fn sites(m: &crate::Manifest) -> String {
+        let mut s = String::new();
+        for (i, server) in m.servers.iter().enumerate() {
+            let site = match &server.directives.action {
+                Some(Action::Proxy(p)) => *p,
+                Some(Action::Files(f)) => match f.last {
+                    Last::Program(p) => p,
+                    _ => m.programs.len() + i,
+                },
+                _ => m.programs.len() + i,
+            };
+            let names = server.names.iter().map(Name::to_string);
+            for name in names.chain(server.default.then(|| "-".to_string())) {
+                s.push_str(&alloc::format!("# site {name} {site}\n"));
+            }
+        }
+        s
+    }
+
+    /// Разбор [`sites`]: имена с номерами и сколько всего номеров.
+    pub fn parse_sites(text: &str) -> (Names, usize) {
+        let mut names = Vec::new();
+        let mut default = None;
+        let mut all = Vec::new();
+        for line in text.lines().filter_map(|l| l.strip_prefix("# site ")) {
+            let Some((name, site)) = line.trim_end().split_once(' ') else { continue };
+            let Ok(site) = site.parse::<usize>() else { continue };
+            all.push(site);
+            match name {
+                "-" => default = Some(site),
+                _ => names.push((name.to_ascii_lowercase(), site)),
+            }
+        }
+        all.sort_unstable();
+        all.dedup();
+        (Names::new(names.into_iter(), default), all.len())
+    }
+
     pub fn render(entries: &[Entry]) -> String {
+        render_with("", entries)
+    }
+
+    /// Набор со строками [`sites`] в начале.
+    pub fn render_with(sites: &str, entries: &[Entry]) -> String {
         const HEAD: &str = "# WS-OS: TLS certificates by server (kernel, /run/wsos/tls)\n";
         // Сразу нужного размера: строка, выросшая по дороге, оставила бы в
         // куче прежние буферы с ключами.
@@ -697,8 +744,9 @@ pub mod set {
             let names: usize = e.names.iter().map(|n| n.len() + 6).sum();
             e.server.len() + names + e.cert_pem.len() + e.key_pem.len() + 32
         };
-        let mut s = String::with_capacity(HEAD.len() + entries.iter().map(size).sum::<usize>());
+        let mut s = String::with_capacity(HEAD.len() + sites.len() + entries.iter().map(size).sum::<usize>());
         s.push_str(HEAD);
+        s.push_str(sites);
         for e in entries {
             s.push_str("server ");
             s.push_str(if e.server.is_empty() { "-" } else { &e.server });

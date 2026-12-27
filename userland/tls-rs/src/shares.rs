@@ -7,6 +7,7 @@
 //! сколько дают, получают по 1/(k+1), и столько же остаётся новым.
 
 use std::collections::HashMap;
+use wsos_control::seats::{admits, part};
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
@@ -144,11 +145,19 @@ impl Sockets {
         self.0.saturating_sub(taken).min(MAX_H2_UPS)
     }
 
+    /// На сколько клиентов хватит сокетов, если потоков HTTP/2 нет.
+    pub fn clients(self) -> usize {
+        (self.0 - self.spare()) / Self::PER_CONN
+    }
+
+    fn spare(self) -> usize {
+        (self.0 / 8).min(16)
+    }
+
     /// Не хватит ещё одному клиенту. Запас — закрытым: их буферы ядро держит,
     /// пока клиент не подтвердит конец.
     pub fn tight(self, conns: usize, streams: usize) -> bool {
-        let spare = (self.0 / 8).min(16);
-        (conns + 1) * Self::PER_CONN + streams + spare > self.0
+        (conns + 1) * Self::PER_CONN + streams + self.spare() > self.0
     }
 }
 
@@ -158,6 +167,8 @@ pub struct Seat {
     /// Номер растёт: меньший — старше.
     pub id: usize,
     pub ip: IpAddr,
+    /// Программа, чьё имя назвал клиент; `None` — ещё не назвал.
+    pub site: Option<usize>,
     pub handshaking: bool,
     /// С какого времени ждёт запроса; `None` — запрос идёт. PING здесь не в
     /// счёт, в отличие от `active`.
@@ -183,6 +194,35 @@ pub enum Heap {
     Short(Option<usize>),
 }
 
+/// Места между сайтами: сколько всего мест и сколько сайтов.
+#[derive(Debug, Clone, Copy)]
+pub struct Sites {
+    pub total: usize,
+    pub count: usize,
+}
+
+impl Sites {
+    /// Занимает ли сайт не больше своей части.
+    fn modest(self, site: Option<usize>, seats: &[Seat]) -> bool {
+        let held = |site| seats.iter().filter(|s| s.site == Some(site)).count();
+        self.count > 1 && site.is_some_and(|site| held(site) <= part(self.total, self.count))
+    }
+
+    /// Клиент `ip` назвал имя сайта `site`; `seats` — остальные соединения.
+    /// `None` — место за ним, `Some(Some(id))` — вместо соединения `id` того же
+    /// сайта, `Some(None)` — отказ. Сайт, чьих ответов ждут многие, берёт до
+    /// трёх четвертей мест: иначе его посетители, приходя снова, вытесняли бы
+    /// и рукопожатия, и запросы соседних сайтов.
+    pub fn place(self, seats: &[Seat], ip: IpAddr, site: usize, now: Instant) -> Option<Option<usize>> {
+        let named = seats.iter().filter(|s| s.site.is_some()).count();
+        let own: Vec<Seat> = seats.iter().filter(|s| s.site == Some(site)).copied().collect();
+        if admits(self.total, self.count, named, own.len()) {
+            return None;
+        }
+        Some(victim(&own, ip, now, Sites { count: 1, ..self }))
+    }
+}
+
 /// Место новому клиенту `ip`: `None` — есть, `Some(None)` — отказ,
 /// `Some(Some(id))` — уступает соединение `id`. Бюджет рукопожатий — раньше
 /// полноты таблицы: давнее рукопожатие освобождает и то и другое, а наоборот
@@ -194,13 +234,14 @@ pub fn place(
     max_conns: u64,
     max_handshakes: u64,
     heap: Heap,
+    sites: Sites,
 ) -> Option<Option<usize>> {
     if seats.iter().filter(|s| s.handshaking).count() as u64 >= max_handshakes {
         Some(oldest_handshake(seats))
     } else if let Heap::Short(Some(streams)) = heap {
         Some(Some(streams))
     } else if matches!(heap, Heap::Short(_)) || seats.len() as u64 >= max_conns {
-        Some(victim(seats, ip, now).or_else(|| oldest_handshake(seats)))
+        Some(victim(seats, ip, now, sites).or_else(|| oldest_handshake(seats)))
     } else {
         None
     }
@@ -212,8 +253,9 @@ pub fn place(
 /// кто дольше всех ждёт следующего запроса, без них — дольше всех молчащему
 /// посреди запроса, а если заняты все — старшему из тех, чей запрос начат
 /// позже, чем у трёх четвертей: медленные запросы и потоки с многих адресов
-/// не занимают последнюю четверть, и короткие запросы проходят.
-pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant) -> Option<usize> {
+/// не занимают последнюю четверть, и короткие запросы проходят. Начатый запрос
+/// к сайту, который занимает не больше своей части, не уступает.
+pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant, sites: Sites) -> Option<usize> {
     let mut held: HashMap<IpAddr, usize> = HashMap::new();
     for s in seats {
         *held.entry(wide_net(s.ip)).or_insert(0) += 1;
@@ -228,14 +270,17 @@ pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant) -> Option<usize> {
     }
     let long = |since: Instant, limit| now.saturating_duration_since(since) >= limit;
     let open = || seats.iter().filter(|s| !s.handshaking);
+    let yields = |s: &&Seat| !sites.modest(s.site, seats);
     open()
         .filter_map(|s| s.idle.filter(|&t| long(t, IDLE_BETWEEN)).map(|t| (t, s.id)))
         .min()
-        .or_else(|| open().filter(|s| long(s.active, IDLE_ANY)).map(|s| (s.active, s.id)).min())
+        .or_else(|| open().filter(|s| long(s.active, IDLE_ANY)).filter(yields).map(|s| (s.active, s.id)).min())
         .or_else(|| {
-            let mut busy: Vec<_> = open().filter(|s| s.idle.is_none()).map(|s| (s.busy, s.id)).collect();
-            busy.sort_unstable();
-            busy.get(seats.len() * 3 / 4).copied().filter(|&(t, _)| long(t, BUSY_SPARED))
+            let mut busy: Vec<_> = open().filter(|s| s.idle.is_none()).collect();
+            busy.sort_unstable_by_key(|s| (s.busy, s.id));
+            let rest = busy.get(seats.len() * 3 / 4..).unwrap_or(&[]);
+            let first = rest.iter().copied().find(yields).map(|s| (s.busy, s.id));
+            first.filter(|&(t, _)| long(t, BUSY_SPARED))
         })
         .map(|(_, id)| id)
 }
@@ -329,6 +374,52 @@ mod tests {
         }
     }
 
+    const ONE: Sites = Sites { total: 64, count: 1 };
+
+    /// Два сайта, 64 места: медленного ждут, сколько бы его посетителей ни
+    /// приходило, а место и начатый запрос соседа целы.
+    #[test]
+    fn a_slow_site_yields_only_its_own_seats() {
+        let now = Instant::now() + Duration::from_secs(100);
+        let sites = Sites { total: 64, count: 2 };
+        let seat = |id: usize, site, began: u64| Seat {
+            id,
+            ip: v4(id),
+            site: Some(site),
+            handshaking: false,
+            idle: None,
+            busy: now - Duration::from_secs(began),
+            active: now - Duration::from_secs(began),
+        };
+        let mut seats = Vec::new();
+        while sites.place(&seats, v4(900), 0, now).is_none() {
+            seats.push(seat(seats.len(), 0, 1));
+        }
+        assert_eq!(seats.len(), 48);
+        // Все начаты только что: лишнему посетителю отказ, соседу место есть.
+        assert_eq!(sites.place(&seats, v4(900), 0, now), Some(None));
+        assert_eq!(sites.place(&seats, v4(901), 1, now), None);
+        // Запросы медленного сайта старше трёх секунд уступают своим же.
+        for s in &mut seats {
+            s.busy = now - Duration::from_secs(10);
+        }
+        let own = sites.place(&seats, v4(900), 0, now).flatten().unwrap();
+        assert_eq!(seats[own].site, Some(0));
+        // Таблица полна: сосед занимает не больше своей части и не уступает,
+        // хотя его запросы начаты позже остальных.
+        for id in 48..56 {
+            seats.push(seat(id, 1, 5));
+        }
+        let spared = victim(&seats, v4(902), now, sites).unwrap();
+        assert_eq!(seats[spared].site, Some(0));
+        assert_eq!(seats[victim(&seats, v4(902), now, ONE).unwrap()].site, Some(0));
+        for id in 56..64 {
+            seats.push(seat(id, 1, 5));
+        }
+        // Занял больше части — уступает наравне со всеми.
+        assert_eq!(seats[victim(&seats, v4(902), now, sites).unwrap()].site, Some(1));
+    }
+
     #[test]
     fn greedy_networks_leave_room_for_others() {
         for nets in [1, 2, 3, 10, 100] {
@@ -368,6 +459,7 @@ mod tests {
         let seat = |id, handshaking| Seat {
             id,
             ip: v4(id),
+            site: None,
             handshaking,
             idle: None,
             busy: now,
@@ -375,16 +467,16 @@ mod tests {
         };
         // 6 мест, 2 рукопожатия — оба предела исчерпаны: уступает рукопожатие.
         let mut seats: Vec<Seat> = (0..6).map(|n| seat(n, n >= 4)).collect();
-        assert_eq!(place(&seats, v4(99), now, 6, 2, Heap::Enough), Some(Some(4)));
-        assert_eq!(place(&seats, v4(99), now, 7, 3, Heap::Enough), None);
+        assert_eq!(place(&seats, v4(99), now, 6, 2, Heap::Enough, ONE), Some(Some(4)));
+        assert_eq!(place(&seats, v4(99), now, 7, 3, Heap::Enough, ONE), None);
         // Рукопожатий меньше предела — уступает молчащее соединение.
         seats[5].handshaking = false;
-        assert_eq!(place(&seats, v4(99), now, 6, 2, Heap::Enough), Some(Some(0)));
+        assert_eq!(place(&seats, v4(99), now, 6, 2, Heap::Enough, ONE), Some(Some(0)));
         // Мест хватает, а кучи нет: уступает занявший её потоками, без таких —
         // молчащее соединение; рукопожатие сверх бюджета — раньше.
-        assert_eq!(place(&seats, v4(99), now, 9, 2, Heap::Short(Some(3))), Some(Some(3)));
-        assert_eq!(place(&seats, v4(99), now, 9, 2, Heap::Short(None)), Some(Some(0)));
-        assert_eq!(place(&seats, v4(99), now, 9, 1, Heap::Short(Some(3))), Some(Some(4)));
+        assert_eq!(place(&seats, v4(99), now, 9, 2, Heap::Short(Some(3)), ONE), Some(Some(3)));
+        assert_eq!(place(&seats, v4(99), now, 9, 2, Heap::Short(None), ONE), Some(Some(0)));
+        assert_eq!(place(&seats, v4(99), now, 9, 1, Heap::Short(Some(3)), ONE), Some(Some(4)));
     }
 
     #[test]
@@ -393,6 +485,7 @@ mod tests {
         let seat = |id, ip, silent: u64| Seat {
             id,
             ip,
+            site: None,
             handshaking: false,
             idle: None,
             busy: now,
@@ -400,30 +493,30 @@ mod tests {
         };
         // Сеть с тремя соединениями уступает давнее, но рукопожатие — раньше.
         let mut seats = vec![seat(1, v4(1), 0), seat(2, v4(2), 0), seat(3, v4(2), 0), seat(4, v4(2), 0)];
-        assert_eq!(victim(&seats, v4(9), now), Some(2));
+        assert_eq!(victim(&seats, v4(9), now, ONE), Some(2));
         seats[3].handshaking = true;
-        assert_eq!(victim(&seats, v4(9), now), Some(4));
+        assert_eq!(victim(&seats, v4(9), now, ONE), Some(4));
         assert_eq!(oldest_handshake(&seats), Some(4));
         // Самой этой сети место за счёт других не положено.
-        assert_eq!(victim(&seats, v4(2), now), None);
+        assert_eq!(victim(&seats, v4(2), now, ONE), None);
         // Разные /64 одной /48 считаются вместе.
         let seats: Vec<Seat> = (0..5).map(|n| seat(n, v6(1, n as u16), 0)).collect();
-        assert_eq!(victim(&seats, v4(9), now), Some(0));
+        assert_eq!(victim(&seats, v4(9), now, ONE), Some(0));
         // По одному на сеть: уступает молчащее, ждущее запроса — раньше.
         let mut seats = vec![seat(1, v4(1), 0), seat(2, v4(2), 20), seat(3, v4(3), 31), seat(4, v4(4), 40)];
-        assert_eq!(victim(&seats, v4(9), now), Some(4));
+        assert_eq!(victim(&seats, v4(9), now, ONE), Some(4));
         seats[1].idle = Some(now - Duration::from_secs(1));
-        assert_eq!(victim(&seats, v4(9), now), Some(2));
+        assert_eq!(victim(&seats, v4(9), now, ONE), Some(2));
         // PING и редкие запросы места не держат: важно, кто ждёт дольше.
         seats[1].active = now;
         seats[0].idle = Some(now - Duration::from_secs(2));
-        assert_eq!(victim(&seats, v4(9), now), Some(1));
+        assert_eq!(victim(&seats, v4(9), now, ONE), Some(1));
         // Только что ответившие и занятые запросом не уступают.
         for s in &mut seats {
             s.active = now;
             s.idle = s.idle.map(|_| now - Duration::from_millis(100));
         }
-        assert_eq!(victim(&seats, v4(9), now), None);
+        assert_eq!(victim(&seats, v4(9), now, ONE), None);
         assert_eq!(oldest_handshake(&seats), None);
     }
 
@@ -437,6 +530,7 @@ mod tests {
                 Seat {
                     id: n,
                     ip: v4(n),
+                    site: None,
                     handshaking: false,
                     idle: Some(last),
                     busy: last,
@@ -444,7 +538,7 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(victim(&seats, v4(999), now), Some(159));
+        assert_eq!(victim(&seats, v4(999), now, ONE), Some(159));
     }
 
     #[test]
@@ -479,6 +573,7 @@ mod tests {
                 .map(|n| Seat {
                     id: n,
                     ip: v4(n),
+                    site: None,
                     handshaking: false,
                     idle: None,
                     busy: now - Duration::from_millis(step * (160 - n as u64)),
@@ -486,8 +581,8 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(victim(&seats(1000), v4(999), now), Some(120));
-        assert_eq!(victim(&seats(10), v4(999), now), None);
+        assert_eq!(victim(&seats(1000), v4(999), now, ONE), Some(120));
+        assert_eq!(victim(&seats(10), v4(999), now, ONE), None);
     }
 
     #[test]
