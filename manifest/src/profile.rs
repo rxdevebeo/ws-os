@@ -1559,7 +1559,9 @@ pub const GO_STARTUP_ONLY: &[&str] = &["arch_prctl", "listen"];
 /// только у отображения файлов выпуска ([`Profile::exec_files`]). Трасса —
 /// Mattermost, Gotify, Authelia, Navidrome, 22 декабря 2026
 /// (`tools/apps/group.py trace`).
-pub const CGO: &[&str] = &["rseq", "clone3"];
+/// Reth (27 декабря 2026) добавил вопросы о приоритете потока: ядро всегда
+/// отвечает, что он обычный.
+pub const CGO: &[&str] = &["rseq", "clone3", "sched_getparam", "sched_getscheduler"];
 
 /// Вызовы профиля `native`: статические программы musl — Rust, C, C++, Zig,
 /// Nim. Трасса `tools/native-trace.sh` — axum с SQLite (`userland/native`) и
