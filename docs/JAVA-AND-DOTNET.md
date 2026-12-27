@@ -118,6 +118,11 @@ tools/wsos dev --manifest wsos.toml --base base --app app
 The program answers at `http://127.0.0.1:11000/`: guest ports are shifted by
 8000. `tools/wsos deploy` takes the same `--base` and `--app`.
 
+Without KVM and with QEMU older than 10, `wsos dev` turns SMAP off in the virtual
+processor, and the log says `WARNING: not supported: SMAP`. Those versions emulate wrongly
+one instruction that the .NET runtime can use, and such a program would hang. Servers
+are not affected.
+
 `tools/wsos dev report` lists system calls the program made outside its
 profile. On a server each of them would end the process.
 

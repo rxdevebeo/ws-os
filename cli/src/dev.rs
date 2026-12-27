@@ -500,6 +500,40 @@ pub fn kvm() -> bool {
         && fs::OpenOptions::new().write(true).open("/dev/kvm").is_ok()
 }
 
+/// Первая версия QEMU, которой в эмуляции (TCG) верят с включённым SMAP.
+const IRETQ_FIXED: u32 = 10;
+
+/// Модель процессора для QEMU, `version` — ответ `qemu --version`.
+///
+/// `iretq` в самой программе (так среда .NET восстанавливает регистры после
+/// исключения) старый QEMU в эмуляции выполняет с доступом ядра к её стеку.
+/// SMAP такой доступ запрещает, и программа повторяет команду вечно, а с ней
+/// ждёт сборщик мусора. Настоящий процессор и KVM работают верно.
+/// Исправлено в QEMU 0bd385e7e3c3 (июль 2024).
+fn cpu_model(kvm: bool, version: &str) -> &'static str {
+    let major = version
+        .split_whitespace()
+        .skip_while(|w| *w != "version")
+        .nth(1)
+        .and_then(|v| v.split('.').next()?.parse::<u32>().ok());
+    if kvm || major.is_some_and(|v| v >= IRETQ_FIXED) {
+        "max"
+    } else {
+        "max,-smap"
+    }
+}
+
+/// Ответ `qemu --version`; пустой — узнать не удалось.
+fn qemu_version(qemu: impl AsRef<std::ffi::OsStr>) -> String {
+    Command::new(qemu)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
 pub fn timeout(var: &str, default: u64) -> Result<Duration, String> {
     match std::env::var(var) {
         Ok(value) => value
@@ -860,7 +894,7 @@ impl Dev {
             .env("RELEASE_DISK", self.run.join("releases.img"))
             .env("MEMORY", &self.opts.memory)
             .env("SMP", self.opts.smp.to_string())
-            .env("CPU", "max")
+            .env("CPU", cpu_model(kvm(), &qemu_version("qemu-system-x86_64")))
             .env("NETDEV", self.netdev())
             .env_remove("NIC");
         Ok(cmd)
@@ -895,7 +929,7 @@ impl Dev {
             "-accel",
             "tcg",
             "-cpu",
-            "max",
+            cpu_model(false, &qemu_version(&self.qemu)),
             "-display",
             "none",
             "-no-reboot",
@@ -1708,6 +1742,16 @@ root = \"/app/public\"
         let key = dir.join("keys/console_ed25519");
         let key = key.to_string_lossy();
         assert!(opts.iter().any(|o| o == key.as_ref()), "{opts:?}");
+    }
+
+    #[test]
+    fn old_qemu_emulates_without_smap() {
+        let v = |s: &str| format!("QEMU emulator version {s}\nCopyright (c) Fabrice Bellard\n");
+        assert_eq!(cpu_model(false, &v("8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)")), "max,-smap");
+        assert_eq!(cpu_model(false, &v("10.0.2")), "max");
+        assert_eq!(cpu_model(false, &v("11.1.0 (v11.1.0-12345)")), "max");
+        assert_eq!(cpu_model(false, ""), "max,-smap");
+        assert_eq!(cpu_model(true, &v("8.2.2")), "max");
     }
 
     #[test]

@@ -289,6 +289,18 @@ pub unsafe fn needs_cpu0(owner: Owner) -> bool {
     proc.exiting() || sig.deliverable() != 0 || proc.prof_expired()
 }
 
+/// Поток ушёл ждать в вызове `nr` или вернулся из ожидания (`None`) —
+/// для [`Process::describe_calls`].
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn calling(owner: Owner, nr: Option<u64>) {
+    if !owner.proc.is_null() {
+        // SAFETY: см. контракт.
+        unsafe { &*owner.sig }.calling(nr, crate::time::uptime_us());
+    }
+}
+
 /// Номер процесса (для профиля).
 ///
 /// # Safety
