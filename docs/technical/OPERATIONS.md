@@ -235,8 +235,12 @@ mark that you compared them. The commands have no terminal: a signing key with a
 passphrase must be in `ssh-agent`, or run the shown command yourself. The server
 must already run WS-OS: the page does not write images.
 
-**`wsos` on Windows or macOS itself, without the container:** take the kernel and
-the base from the container build,
+**`wsos` on Windows itself:** [`tools\wsos.cmd`](../GETTING-STARTED.md#windows) builds
+the kernel and the base there. A base built on Windows is another archive than the one
+of Linux with the same runtime: the first deployment from the other system sends it again.
+
+**`wsos` on macOS itself, without the container,** or on Windows with ready parts: take
+the kernel and the base from the container build,
 
 ```sh
 docker build -f tools/docker/Dockerfile --target artifacts -o artifacts .

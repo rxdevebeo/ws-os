@@ -305,6 +305,112 @@ pub fn cpio_dated(dir: &Path) -> Result<Vec<u8>, String> {
     Ok(archive(dir, b"", newest(), |_| false)?.0)
 }
 
+/// Файл или ссылка в [`Tree`].
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Leaf {
+    File { exec: bool, data: Vec<u8> },
+    Link(String),
+}
+
+/// Дерево базы в памяти: в Windows ссылок и бита исполнения на диске нет.
+#[cfg(windows)]
+#[derive(Debug, Clone, Default)]
+pub struct Tree {
+    dirs: std::collections::BTreeMap<String, Tree>,
+    leaves: std::collections::BTreeMap<String, Leaf>,
+}
+
+#[cfg(windows)]
+impl Tree {
+    /// Каталог `path`, созданный по дороге.
+    pub fn dir(&mut self, path: &str) -> Result<&mut Tree, String> {
+        let mut at = self;
+        for name in path.split('/').filter(|n| !n.is_empty()) {
+            if matches!(name, "." | "..") || name.contains(['\\', ':']) || at.leaves.contains_key(name) {
+                return Err(format!("{path}: not a directory of the base"));
+            }
+            at = at.dirs.entry(name.into()).or_default();
+        }
+        Ok(at)
+    }
+
+    pub fn put(&mut self, path: &str, leaf: Leaf) -> Result<(), String> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = self.dir(dir)?;
+        if matches!(name, "" | "." | "..") || name.contains(['\\', ':']) || dir.dirs.contains_key(name) {
+            return Err(format!("{path}: not a file of the base"));
+        }
+        dir.leaves.insert(name.into(), leaf);
+        Ok(())
+    }
+
+    pub fn sub(&self, path: &str) -> Option<&Tree> {
+        path.split('/').try_fold(self, |t, name| t.dirs.get(name))
+    }
+
+    pub fn get(&self, path: &str) -> Option<&Leaf> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if dir.is_empty() { self } else { self.sub(dir)? }.leaves.get(name)
+    }
+
+    pub fn take(&mut self, path: &str) -> Option<Leaf> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        self.sub(dir)?;
+        self.dir(dir).ok()?.leaves.remove(name)
+    }
+
+    /// Кладёт `other` в каталог `path` поверх того, что там есть.
+    pub fn merge(&mut self, path: &str, other: Tree) -> Result<(), String> {
+        for (name, leaf) in other.leaves {
+            self.put(&format!("{path}/{name}"), leaf)?;
+        }
+        for (name, dir) in other.dirs {
+            self.merge(&format!("{path}/{name}"), dir)?;
+        }
+        Ok(())
+    }
+
+    /// На диск, без ссылок.
+    pub fn write(&self, to: &Path) -> Result<(), String> {
+        let err = |e| format!("{}: {e}", to.display());
+        fs::create_dir_all(to).map_err(err)?;
+        for (name, leaf) in &self.leaves {
+            if let Leaf::File { data, .. } = leaf {
+                fs::write(to.join(name), data).map_err(err)?;
+            }
+        }
+        self.dirs.iter().try_for_each(|(name, dir)| dir.write(&to.join(name)))
+    }
+
+    /// Архив в том же порядке и с тем же выравниванием, что у каталога.
+    pub fn cpio(&self) -> Vec<u8> {
+        fn walk(c: &mut Cpio, tree: &Tree, prefix: &[u8]) {
+            if !prefix.is_empty() {
+                c.entry(prefix, S_IFDIR | 0o755, &[]);
+            }
+            for (name, leaf) in &tree.leaves {
+                let rel = join(prefix, name.as_bytes());
+                match leaf {
+                    Leaf::Link(to) => c.entry(&rel, S_IFLNK | 0o777, to.as_bytes()),
+                    Leaf::File { exec, data } => {
+                        if data.starts_with(b"\x7fELF") {
+                            c.align(rel.len());
+                        }
+                        c.entry(&rel, S_IFREG | if *exec { 0o755 } else { 0o644 }, data);
+                    }
+                }
+            }
+            for (name, dir) in &tree.dirs {
+                walk(c, dir, &join(prefix, name.as_bytes()));
+            }
+        }
+        let mut c = Cpio::new();
+        walk(&mut c, self, b"");
+        c.finish()
+    }
+}
+
 /// Архив и файлы `.env*`, которые в него не пошли.
 fn archive(
     dir: &Path,

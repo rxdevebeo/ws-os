@@ -311,12 +311,13 @@ The recipes are in [`tools/apps/recipes/`](tools/apps/recipes).
 - CPU 0 serves the network, changes to files and many other system calls;
   programs, and their file reads, run on all CPUs.
 - Physical network cards: Intel e1000, e1000e and igb only.
-- The kernel is built on Linux or WSL2 only; elsewhere, inside
-  [a container](#without-linux).
+- The kernel is built on Linux, WSL2 or [Windows](docs/GETTING-STARTED.md#windows);
+  elsewhere, inside [a container](#without-linux).
 
 ## Quick start
 
-You need Linux or WSL2 on x86-64. On Ubuntu:
+You need Linux or WSL2 on x86-64; on Windows without WSL2 see
+[Getting started](docs/GETTING-STARTED.md#windows). On Ubuntu:
 
 ```bash
 sudo apt install qemu-system-x86 ovmf fdisk dosfstools mtools openssl openssh-client gcc libc6-dev binutils python3 curl
@@ -395,7 +396,10 @@ wsl -- /path/to/ws-os/tools/wsos ui /path/to/project
 
 ### Without Linux
 
-On macOS or Windows, or without Rust, build the `wsos-dev` image. The kernel and
+Windows needs neither WSL2 nor Docker for Bun, Node.js, static programs and sites:
+see [Getting started](docs/GETTING-STARTED.md#windows).
+
+On macOS, or without Rust, build the `wsos-dev` image. The kernel and
 the Bun base are built inside it:
 
 ```bash

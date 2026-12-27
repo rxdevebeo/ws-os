@@ -589,11 +589,7 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
         .map(PathBuf::from);
     #[cfg(windows)]
     let (qemu, job) = {
-        if kernel.is_none() {
-            return Err("Windows dev requires a prebuilt kernel (WSOS_KERNEL), wsos-image.exe and --base; to build from source, run tools/wsos dev inside WSL2".into());
-        }
-        let mut qemu =
-            std::env::var_os("WSOS_QEMU").unwrap_or_else(|| "qemu-system-x86_64.exe".into());
+        let mut qemu = crate::parts::qemu();
         if Path::new(&qemu).components().count() > 1 {
             qemu = absolute(Path::new(&qemu))?.into_os_string();
         }
@@ -604,7 +600,7 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
             .status()
             .map_err(|e| {
                 format!(
-                    "{}: {e}; install QEMU or set WSOS_QEMU",
+                    "{}: {e}; install QEMU (winget install SoftwareFreedomConservancy.QEMU) or set WSOS_QEMU",
                     Path::new(&qemu).display()
                 )
             })?;
@@ -667,13 +663,22 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
     note!("{}", w.summary);
 
     let img = run.join("wsos.img");
+    #[cfg(windows)]
+    let (kernel, built_tool) = match kernel {
+        Some(kernel) => (Some(kernel), None),
+        None => {
+            let (kernel, tool) = crate::parts::kernel(&repo, &run)?;
+            (Some(kernel), Some(tool.into_os_string()))
+        }
+    };
+    #[cfg(not(windows))]
+    let built_tool = None;
     if let Some(kernel) = kernel {
         // Готовое ядро (образ wsos-dev): ключ консоли — в секретах ramdisk.
-        let tool = std::env::var_os("WSOS_IMAGE_TOOL").unwrap_or_else(|| "wsos-image".into());
-        note!(
-            "image: prebuilt kernel {} (WSOS_KERNEL), BIOS",
-            kernel.display()
-        );
+        let tool = built_tool
+            .or_else(|| std::env::var_os("WSOS_IMAGE_TOOL"))
+            .unwrap_or_else(|| "wsos-image".into());
+        note!("image: kernel {}, BIOS", kernel.display());
         // Ссылка на этом месте отдала бы чужой файл на перезапись.
         match fs::remove_file(&img) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

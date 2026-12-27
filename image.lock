@@ -113,6 +113,9 @@ alpine-v3.24 xz-libs 5.8.5-r0 5cd1ac132a17db86562fa5858331739d54e07186981595dd7e
 alpine-v3.24 zlib 1.4-r0 7b05bc778b8b25cd880835b40114182bd4d1581717504d0129c810c0a14291cb
 alpine-v3.24 zstd-libs 1.6.0-r1 69243fd7b0633f20fee47ccf566ecfe2802a7a9d18700f10abc54aa8060774ab
 alpine-v3.24 musl-dev 1.2.6-r3 310b51cff12e1d5ce5f135c558a82e2550427da5465bbd16c9ff9b05e63ee3d9
+alpine-v3.24 tzdata 2026f-r0 f41a4a5913372a3694f157825f5133fe32743e679ed8476f258c984e13113602
+windows-libc https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/glibc/libc6-dev_2.41-12%2Bdeb13u6_amd64.deb 42cd121817d11f30cf61dde1c7697a7e011264f41f349aef184b221e73190dd1
+windows-libc https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/gcc-14/libgcc-14-dev_14.2.0-19_amd64.deb ca6f2d36d96b19b3eb71405b0b80134d8c89380b02204a2512e5c58ceb090628
 app /app/apps-stand.js c7bc455c4180fe5914c5fdfddb0d3fb2cd3e9b186dba19cf4a8fa353abd6c2ec
 app /app/backends.js d0c11e37e3c612f0a9e84df59eb071b31846fca70fa2e31c13b9161690974ae3
 app /app/breach.js 450f19512a6dd2e08a3f82f05d168beafbd6a07f3454d4c4fc9f924376b7ac79

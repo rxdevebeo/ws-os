@@ -1,0 +1,5 @@
+# Что берёт только сборка базы в Windows (cli/src/parts.rs): в Linux часовые пояса
+# и библиотеку C даёт сама система. Входит в image.lock (tools/lock.sh).
+alpine-v3.24 tzdata 2026f-r0 f41a4a5913372a3694f157825f5133fe32743e679ed8476f258c984e13113602
+windows-libc https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/glibc/libc6-dev_2.41-12%2Bdeb13u6_amd64.deb 42cd121817d11f30cf61dde1c7697a7e011264f41f349aef184b221e73190dd1
+windows-libc https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/gcc-14/libgcc-14-dev_14.2.0-19_amd64.deb ca6f2d36d96b19b3eb71405b0b80134d8c89380b02204a2512e5c58ceb090628

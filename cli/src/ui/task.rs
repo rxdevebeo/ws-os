@@ -24,6 +24,8 @@ const PATHS: &[&str] = &[
     "WSOS_IMAGE_TOOL",
     "WSOS_REPO",
     "WSOS_QEMU",
+    "WSOS_CLANG",
+    "WSOS_TARGET_DIR",
     "WSOS_RELEASE_KEY",
     "WSOS_SSH_KEY",
     "WSOS_KNOWN_HOSTS",

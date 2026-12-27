@@ -2,7 +2,8 @@
 
 `wsos help` prints every option. This page is an overview: what each command is for,
 what it reads, what it returns. From a checkout run it as `tools/wsos`: on Linux and
-WSL2 this script also builds the kernel and the base when a command needs them.
+WSL2 this script also builds the kernel and the base when a command needs them. On
+Windows without WSL2 it is [`tools\wsos.cmd`](GETTING-STARTED.md#windows).
 
 ## Commands
 
@@ -81,7 +82,9 @@ Commands over `ssh HOST …` have [their own codes](technical/CONSOLE.md#refusal
 | `WSOS_BOOT_TIMEOUT` | Seconds to wait after a reboot, 300 |
 | `WSOS_MANIFEST`, `WSOS_BASE` | Instead of `--manifest`, `--base` |
 | `WSOS_LISTEN`, `WSOS_PORT_OFFSET`, `WSOS_MEMORY`, `WSOS_SMP` | Defaults of `wsos dev` |
-| `WSOS_KERNEL`, `WSOS_IMAGE_TOOL`, `WSOS_REPO`, `WSOS_QEMU` | Ready parts instead of a build, for [Windows and macOS](technical/OPERATIONS.md#deploy-and-roll-back) |
+| `WSOS_KERNEL`, `WSOS_IMAGE_TOOL`, `WSOS_REPO`, `WSOS_QEMU` | Ready parts instead of a build, for [macOS](technical/OPERATIONS.md#deploy-and-roll-back). On Windows `WSOS_QEMU` names QEMU outside `PATH` and `Program Files` |
+| `WSOS_CLANG` | clang for the build of `wsos-tls` on Windows, if `wsos` does not find it |
+| `WSOS_TARGET_DIR` | Where builds go: `~/.cache/wsos/target`, on Windows `%LOCALAPPDATA%\wsos\target` |
 | `WSOS_QEMU_ACCEL` | `auto`, `kvm` or `tcg` |
 | `WSOS_DEV_CONSOLE_TIMEOUT`, `WSOS_DEV_APP_TIMEOUT` | Seconds to wait in `wsos dev`, for slow computers |
 

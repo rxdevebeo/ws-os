@@ -6,7 +6,7 @@ QEMU. No server is needed. To put WS-OS on a server afterwards, see
 
 ## What you need
 
-- x86-64 with Linux or WSL2. Without Linux, use [Docker](#docker).
+- x86-64 with Linux or WSL2. Also [Windows without WSL2](#windows) and [Docker](#docker).
 - About 2 GiB of free memory for the virtual machine. KVM makes it fast, but is
   not required.
 
@@ -146,7 +146,32 @@ The **Servers** tab shows [servers that already run](MONITORING.md#in-a-browser)
 
 ## Windows
 
-Run the same commands inside WSL2. From PowerShell:
+**Without WSL2.** Install Git, [Rust](https://rustup.rs) with the C++ build tools that
+its installer offers, and QEMU:
+
+```powershell
+winget install SoftwareFreedomConservancy.QEMU
+```
+
+Clone the repository as above, then in PowerShell:
+
+```powershell
+ws-os\tools\wsos.cmd try
+```
+
+`tools\wsos.cmd` takes the same commands as `tools/wsos`: `init`, `ui`, `dev`,
+`dev test`, `deploy`, `update` and the rest. When a command needs the kernel or the
+base, `wsos` builds them from the sources and pinned packages into
+`%LOCALAPPDATA%\wsos`. The first build takes about ten minutes, the next ones seconds.
+
+- The base has Bun, Node.js, or neither for static programs and sites. For PHP,
+  Python, Ruby and MariaDB use WSL2.
+- A manifest with `/bin/wsos-tls`, `/bin/wsos-acme` or `/bin/wsos-out` also needs
+  clang: `winget install LLVM.LLVM`, or the clang component of Visual Studio.
+- QEMU runs without hardware acceleration, so a boot takes longer than on Linux with KVM.
+- Images for servers and `wsos dev test --wsos` are built on Linux or WSL2.
+
+**With WSL2** run the same commands as on Linux inside it. From PowerShell:
 
 ```powershell
 wsl -- /path/to/ws-os/tools/wsos ui /path/to/project
@@ -154,7 +179,7 @@ wsl -- /path/to/ws-os/tools/wsos ui /path/to/project
 
 ## Docker
 
-On macOS or Windows without WSL2, or without Rust:
+On macOS, or without Rust:
 
 ```bash
 docker build -t wsos-dev -f tools/docker/Dockerfile .

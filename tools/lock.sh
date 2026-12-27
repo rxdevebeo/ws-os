@@ -38,6 +38,7 @@ generate() {
     bash tools/fetch-bun-glibc.sh --print-pins
     bash tools/fetch-node.sh --print-pins
     bash tools/fetch-php.sh --print-pins
+    grep -v '^#' tools/windows-pins.txt
     for f in userland/js/*.js; do
         echo "app /app/$(basename "$f") $(sha256sum "$f" | cut -d' ' -f1)"
     done

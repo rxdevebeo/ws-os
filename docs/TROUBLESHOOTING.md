@@ -121,6 +121,8 @@ ssh HOST budgets
 | What you see | What to do |
 | --- | --- |
 | Very slow start | No KVM: add your user to the group `kvm`; on WSL2 turn on nested virtualization |
+| `needs clang to build` on Windows | `winget install LLVM.LLVM`, or set `WSOS_CLANG` to `clang.exe` |
+| `is not built on Windows yet` | The base with this runtime: run the command in WSL2 |
 | `missing development tools` | Install the packages from [Getting started](GETTING-STARTED.md#what-you-need) |
 | A port is busy | `--port-offset 18000` |
 | Old data gets in the way | `--fresh` |

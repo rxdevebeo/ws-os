@@ -121,6 +121,12 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(wide.into_iter().chain([0]).collect())
 }
 
+/// Новый каталог только для владельца; занятое имя — ошибка.
+pub fn new_private_dir(path: &Path) -> io::Result<()> {
+    let descriptor = private_descriptor(true)?;
+    check(unsafe { CreateDirectoryW(wide_path(path)?.as_ptr(), &attributes(&descriptor)) })
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

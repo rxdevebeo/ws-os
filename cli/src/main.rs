@@ -7,6 +7,8 @@
 //! `status`, `logs`, `rollback`, `confirm`, `backup`, `restore`) перенесены
 //! из `tools/wsos` и `tools/bundle.py`; `tools/wsos` собирает базу скриптами
 //! Linux и зовёт эту команду.
+// Сокет Unix монитора QEMU (`qmp.rs`); компилятор закреплён в rust-toolchain.toml.
+#![cfg_attr(windows, feature(windows_unix_domain_sockets))]
 
 /// Вывод без паники на закрытом приёмнике (`wsos keys | head -1`).
 macro_rules! say {
@@ -44,6 +46,8 @@ mod init;
 mod json;
 mod native;
 mod openssh;
+#[cfg(windows)]
+mod parts;
 mod prometheus;
 mod qmp;
 mod report;
@@ -339,9 +343,11 @@ WSOS_SSH_PORT, WSOS_KNOWN_HOSTS (default ~/.config/wsos/ssh/known_hosts if
 present), WSOS_BOOT_TIMEOUT (wait after a reboot, 300 s).
 wsos dev environment (the wsos-dev Docker image sets it): WSOS_BASE (--base),
 WSOS_MANIFEST, WSOS_LISTEN, WSOS_PORT_OFFSET, WSOS_MEMORY, WSOS_SMP;
-WSOS_KERNEL: a prebuilt kernel instead of building with tools/build.sh,
+WSOS_KERNEL: a prebuilt kernel instead of building it from the sources,
 WSOS_IMAGE_TOOL: its wsos-image; WSOS_REPO: the directory with tools/qemu.sh.
-WSOS_QEMU: native Windows QEMU executable; Windows dev requires WSOS_KERNEL.
+Windows, started with tools\\wsos.cmd: the kernel and the base are built in
+%LOCALAPPDATA%\\wsos (WSOS_TARGET_DIR: the builds elsewhere). WSOS_QEMU and
+WSOS_CLANG name these programs when wsos does not find them.
 WSOS_DEV_CONSOLE_TIMEOUT and WSOS_DEV_APP_TIMEOUT: SSH and HTTP timeouts in seconds.
 ";
 
@@ -1123,10 +1129,15 @@ fn deploy(a: &Args) -> Result<(), Failure> {
     if a.on("exclusive") && !a.on("live") {
         return Err(usage("--exclusive needs --live"));
     }
+    let app = need("app")?;
+    let base = match a.flag("base") {
+        Some(base) => PathBuf::from(base),
+        None => own_base("deploy", manifest)?,
+    };
     let d = console::Deploy {
         manifest,
-        app: need("app")?,
-        base: need("base")?,
+        app,
+        base: &base,
         site: a.flag("site").map(Path::new),
         kernel: a.flag("kernel").map(Path::new),
         image_kernel: a.on("image-kernel"),
@@ -1175,7 +1186,9 @@ fn update_cmd(a: &Args) -> Result<(), Failure> {
         return Ok(());
     }
     let host = a.one("HOST")?;
-    let base = a.flag("base").ok_or_else(|| usage("update: --base is required"))?;
+    if a.flag("base").is_none() && !cfg!(windows) {
+        return Err(usage("update: --base is required"));
+    }
     let check = a.flag("check").filter(|c| c.starts_with("http://") || c.starts_with("https://"));
     if check.is_none() && !a.on("plan") {
         return Err(usage("update: --check URL is required: without an answer the old release returns"));
@@ -1184,7 +1197,7 @@ fn update_cmd(a: &Args) -> Result<(), Failure> {
         return Err(usage("update: --config release or --config keep"));
     }
     let work = update::work_dir(&dir)?;
-    let result = update_on(a, host, &dir, &release, &work, Path::new(base), check);
+    let result = update_on(a, host, &dir, &release, &work, check);
     update::clear(&work);
     result
 }
@@ -1195,10 +1208,14 @@ fn update_on(
     dir: &Path,
     release: &Path,
     work: &Path,
-    base: &Path,
     check: Option<&str>,
 ) -> Result<(), Failure> {
     let parts = update::unpack(release, work)?;
+    let base = match a.flag("base") {
+        Some(base) => PathBuf::from(base),
+        None => own_base("update", &parts.manifest)?,
+    };
+    let base = base.as_path();
     let Some(plan) = update::plan(host, &parts, release, base, a.on("allow-older"))? else {
         return Ok(());
     };
@@ -1209,8 +1226,9 @@ fn update_on(
     if !a.on("untested") {
         // Те же ключи командной строки, а приложение и манифест — из выпуска.
         let (manifest, app) = (parts.manifest.to_string_lossy(), parts.app.to_string_lossy());
+        let new_base = base.to_string_lossy();
         let mut flags = a.flags.clone();
-        flags.extend([("manifest", &*manifest), ("app", &*app)]);
+        flags.extend([("manifest", &*manifest), ("app", &*app), ("base", &*new_base)]);
         let page = check.and_then(update::page);
         let a = Args { positional: Vec::new(), flags, switches: Vec::new() };
         if test_machine(&a, true, Vec::new(), page.map(String::from))? != 0 {
@@ -1423,6 +1441,20 @@ fn test_machine(a: &Args, quick: bool, only: Vec<String>, check: Option<String>)
     })?)
 }
 
+/// База без `--base`: в Windows её собирает сам `wsos`, в Linux — `tools/wsos`.
+fn own_base(command: &str, manifest: &Path) -> Result<PathBuf, Failure> {
+    #[cfg(windows)]
+    if std::env::var_os("WSOS_REPO").is_some() {
+        let text = fs::read_to_string(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+        wsos_manifest::Manifest::parse(&text)
+            .map_err(|e| format!("{}: line {}: {}", manifest.display(), e.line, e.msg))?;
+        return Ok(parts::base(&dev::repo()?, &text)?);
+    }
+    let _ = manifest;
+    let or = if command == "dev" { " (or WSOS_BASE)" } else { "" };
+    Err(usage(format!("{command}: --base is required{or}")))
+}
+
 /// `project` — каталог приложения `wsos try`: манифест, код и ключи в нём.
 fn dev_options(
     a: &Args,
@@ -1449,16 +1481,20 @@ fn dev_options(
                 .map_err(|_| usage(format!("--{name}: expected a number, got {v}")))
         })
     };
+    let manifest = match project {
+        Some(dir) => dir.join("wsos.toml"),
+        None => need("manifest", "WSOS_MANIFEST")?,
+    };
     Ok(dev::Options {
-        manifest: match project {
-            Some(dir) => dir.join("wsos.toml"),
-            None => need("manifest", "WSOS_MANIFEST")?,
-        },
         app: match project {
             Some(dir) => dir.to_path_buf(),
             None => PathBuf::from(a.flag("app").unwrap_or(".")),
         },
-        base: need("base", "WSOS_BASE")?,
+        base: match flag("base", "WSOS_BASE") {
+            Some(base) => PathBuf::from(base),
+            None => own_base("dev", &manifest)?,
+        },
+        manifest,
         dir: match project {
             Some(dir) => dir.join(devkeys::DEFAULT_DIR),
             None => PathBuf::from(a.flag("dir").unwrap_or(devkeys::DEFAULT_DIR)),
