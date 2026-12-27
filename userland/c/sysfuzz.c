@@ -43,6 +43,7 @@
 #include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -400,7 +401,8 @@ static const struct call calls[] = {
     C(symlinkat, "pDP"), C(readlinkat, "Dpal"), C(fchmodat, "DpnF"), C(faccessat, "DpnF"),
     C(ppoll, "intan"), C(set_robust_list, "al"), C(splice, "fifilF"), C(utimensat, "DpaF"),
     C(epoll_pwait, "fennan"), C(eventfd, "n"), C(fallocate, "fnoo"), C(accept4, "fsiF"),
-    C(eventfd2, "nF"), C(epoll_create1, "F"), C(dup3, "ffF"), C(pipe2, "iF"), C(preadv, "fvco"),
+    C(eventfd2, "nF"), C(epoll_create1, "F"), C(timerfd_create, "nF"),
+    C(timerfd_settime, "fnta"), C(timerfd_gettime, "fa"), C(dup3, "ffF"), C(pipe2, "iF"), C(preadv, "fvco"),
     C(pwritev, "fvco"), C(recvmmsg, "fMnFt"), C(prlimit64, "Inaa"), C(syncfs, "f"),
     C(sendmmsg, "fMnF"), C(renameat2, "DpDPF"), C(getrandom, "alF"), C(membarrier, "nFn"),
     C(copy_file_range, "fifilF"), C(preadv2, "fvcoF"), C(pwritev2, "fvcoF"), C(statx, "DpFna"),
@@ -516,6 +518,7 @@ static void fix(long nr, uint64_t *a) {
     case SYS_accept4: a[3] |= SOCK_NONBLOCK; break;
     case SYS_pipe2: a[1] |= O_NONBLOCK; break;
     case SYS_eventfd2: a[1] |= EFD_NONBLOCK; break;
+    case SYS_timerfd_create: a[1] |= TFD_NONBLOCK; break;
     case SYS_sendto:
     case SYS_recvfrom: a[3] |= MSG_DONTWAIT; break;
     case SYS_sendmsg:
@@ -661,6 +664,7 @@ static void round_start(void) {
     fd_add(raw(SYS_socket, AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0, 0, 0, 0));
     fd_add(raw(SYS_socket, AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0));
     fd_add(raw(SYS_eventfd2, 0, EFD_NONBLOCK, 0, 0, 0, 0));
+    fd_add(raw(SYS_timerfd_create, CLOCK_MONOTONIC, TFD_NONBLOCK, 0, 0, 0, 0));
     fd_add(raw(SYS_epoll_create1, 0, 0, 0, 0, 0, 0));
 }
 
@@ -670,6 +674,7 @@ static void after(long nr, const uint64_t *a, long ret) {
     case SYS_open: case SYS_openat: case SYS_creat: case SYS_socket: case SYS_accept:
     case SYS_accept4: case SYS_dup: case SYS_dup2: case SYS_dup3: case SYS_epoll_create:
     case SYS_epoll_create1: case SYS_eventfd: case SYS_eventfd2:
+    case SYS_timerfd_create:
         if (ret >= 0) fd_add(ret);
         break;
     case SYS_fcntl:

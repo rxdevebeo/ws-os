@@ -202,6 +202,10 @@ Use `profile = "native"`. The binary must be static and must not create
 executable memory, so a JIT does not work. Java with GraalVM Native Image and C#
 with Native AOT are in [Java and C#](JAVA-AND-DOTNET.md).
 
+A Haskell program built by GHC with the threaded runtime starts with
+`profile = "cgo"`, without extra `+RTS` options. Checked with cardano-node
+11.2.4, a static binary.
+
 ## WebAssembly
 
 HTTP components of WASI run in `wasmtime` with an interpreter, because executable

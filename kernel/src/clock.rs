@@ -232,8 +232,16 @@ async fn keep() {
     }
 }
 
+static STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// Сколько раз часы переводили шагом.
+pub fn steps() -> u64 {
+    STEPS.load(Ordering::Relaxed)
+}
+
 /// Часы переведены шагом: решения, принятые по прежнему времени, — заново.
 fn stepped() {
+    STEPS.fetch_add(1, Ordering::Relaxed);
     crate::tls::clock_stepped();
     crate::acme::clock_stepped();
 }

@@ -1711,6 +1711,11 @@ pub const NATIVE: &[&str] = &[
     "symlinkat",
     "tgkill",
     "time",
+    // GHC с потоками держит на нём свои часы и без него не стартует
+    // (cardano-node, 27 декабря 2026); Boost.Asio обходится.
+    "timerfd_create",
+    "timerfd_gettime",
+    "timerfd_settime",
     "tkill",
     "truncate",
     "umask",
@@ -1728,8 +1733,7 @@ pub const NATIVE: &[&str] = &[
 /// wasmtime открывает им файлы модуля, а без него проходит путь по частям.
 /// Ноды блокчейнов (`tools/wsos dev`, 26 декабря 2026): Bitcoin Core и его
 /// ветви подмешивают в генератор случайных чисел номера группы и сеанса и
-/// просят для фоновых потоков другой планировщик, `timerfd_create` пробует
-/// Boost.Asio (Monero) и без него ждёт в `epoll_wait`, `getpriority` — Stellar.
+/// просят для фоновых потоков другой планировщик, `getpriority` — Stellar.
 pub const NATIVE_QUIET: &[&str] = &[
     "mseal",
     "fork",
@@ -1752,7 +1756,6 @@ pub const NATIVE_QUIET: &[&str] = &[
     "getsid",
     "getpriority",
     "sched_setscheduler",
-    "timerfd_create",
 ];
 
 /// Вызовы профиля `native`, которые после запечатывания завершают процесс или

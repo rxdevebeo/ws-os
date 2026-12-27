@@ -6,7 +6,7 @@
 // ногу; после первого расхождения остаток последовательности не сверяется:
 // состояние уже разное. В строке — только то, что обещает Linux: без
 // адресов, pid, порядка готовых событий и времени.
-// timerfd, signalfd и sigqueue в WS-OS нет намеренно (PLAN, «По поводу»).
+// signalfd и sigqueue в WS-OS нет намеренно.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <dirent.h>
@@ -23,6 +23,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -549,6 +550,110 @@ static void clock_sequence(void) {
     }
 }
 
+// --- timerfd ----------------------------------------------------------------
+
+static const char *left_text(struct itimerspec v) {
+    static char text[2][80];
+    static int k;
+    char *t = text[k++ % 2];
+    // Остаток зависит от времени, период — нет.
+    snprintf(t, 80, "%s/%ld.%09ld", v.it_value.tv_sec || v.it_value.tv_nsec ? "runs" : "off", (long)v.it_interval.tv_sec,
+             v.it_interval.tv_nsec);
+    return t;
+}
+
+static void timer_sequence(void) {
+    // 0-2 таймеры, 3 eventfd, 4 — закрытый дескриптор.
+    int t[5], ep = epoll_create1(EPOLL_CLOEXEC);
+    static const int clocks[] = {CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_BOOTTIME};
+    // Прошедший срок, далёкий и неверные. Период — 285 лет: число срабатываний
+    // не зависит от времени.
+    static const struct timespec values[] = {{0, 0}, {0, 1}, {0, 1}, {0, 1000}, {4000000000, 0}, {4000000000, 5}, {0, 1000000000}, {-1, 0}, {0, -1}};
+    static const struct timespec periods[] = {{0, 0}, {0, 0}, {9000000000, 0}, {9000000000, 7}, {0, 1000000000}, {-1, 0}};
+    static const int flags[] = {0, 0, TFD_TIMER_ABSTIME, TFD_TIMER_ABSTIME, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, TFD_TIMER_CANCEL_ON_SET, 4, -1};
+    for (int i = 0; i < 3; i++) t[i] = timerfd_create(clocks[i], TFD_NONBLOCK);
+    t[3] = eventfd(0, EFD_NONBLOCK);
+    t[4] = dup(ep);
+    close(t[4]);
+    for (step = 0; step < STEPS; step++) {
+        int k = below(3), f = below(12) ? k : 3 + (int)below(2);
+        struct itimerspec new = {0}, old = {0};
+        uint64_t v = 0;
+        switch (below(10)) {
+        case 0: {
+            static const int odd[] = {CLOCK_PROCESS_CPUTIME_ID, CLOCK_MONOTONIC_RAW, CLOCK_MONOTONIC_COARSE, 77, -1, CLOCK_MONOTONIC, CLOCK_REALTIME};
+            static const int how[] = {0, TFD_CLOEXEC, TFD_NONBLOCK, TFD_CLOEXEC | TFD_NONBLOCK, 1, -1};
+            int id = odd[below(7)], flag = how[below(6)];
+            int fd = timerfd_create(id, flag);
+            line("create %d %#x = %s fl %#x cloexec %d", id, flag, fd < 0 ? err(-1) : "fd", fd < 0 ? 0 : fcntl(fd, F_GETFL),
+                 fd < 0 ? 0 : fcntl(fd, F_GETFD));
+            if (fd >= 0) close(fd);
+            break;
+        }
+        case 1: case 2: case 3: {
+            int a = below(9), b = below(6), c = below(8);
+            // Настенные часы Linux подводят шагом: такой таймер отменяется, когда
+            // придётся.
+            if (f == 1 && c == 4) c = 3;
+            new.it_value = values[a];
+            new.it_interval = periods[b];
+            const char *r = err(timerfd_settime(t[f], flags[c], &new, &old));
+            // Прошедший срок срабатывает сразу, но по прерыванию.
+            usleep(3000);
+            line("settime %d v%d p%d f%d = %s was %s", f, a, b, c, r, left_text(old));
+            break;
+        }
+        case 4: {
+            const char *r = err(timerfd_gettime(t[f], &old));
+            line("gettime %d = %s %s", f, r, left_text(old));
+            break;
+        }
+        case 5: case 6: {
+            int size = below(8) ? 8 : below(2) ? 4 : 16;
+            char b[16] = {0};
+            long n = read(t[f], b, size);
+            memcpy(&v, b, 8);
+            line("read %d of %d = %s %llu", size, f, err(n), (unsigned long long)v);
+            break;
+        }
+        case 7: {
+            struct pollfd p[4] = {{t[0], POLLIN | POLLOUT, 0}, {t[1], POLLIN, 0}, {t[2], POLLIN, 0}, {t[4], POLLIN, 0}};
+            int n = poll(p, 4, 0);
+            line("poll = %d %x %x %x %x", n, p[0].revents, p[1].revents, p[2].revents, p[3].revents);
+            break;
+        }
+        case 8: {
+            static const uint32_t kinds[] = {EPOLLIN, EPOLLIN | EPOLLET, EPOLLIN | EPOLLONESHOT, EPOLLOUT};
+            uint32_t want = kinds[below(4)];
+            struct epoll_event e = {.events = want, .data.u32 = k};
+            static const int ops[] = {EPOLL_CTL_ADD, EPOLL_CTL_ADD, EPOLL_CTL_MOD, EPOLL_CTL_DEL};
+            int op = ops[below(4)];
+            line("ctl %d fd%d %#x = %s", op, k, want, err(epoll_ctl(ep, op, t[k], &e)));
+            break;
+        }
+        default:
+            if (below(4)) {
+                struct epoll_event got[4];
+                char text[200] = "";
+                int n = epoll_wait(ep, got, 4, 0);
+                qsort(got, n > 0 ? n : 0, sizeof *got, by_data);
+                for (int i = 0; i < n; i++) {
+                    char names[100];
+                    events_text(names, got[i].events);
+                    snprintf(text + strlen(text), sizeof text - strlen(text), " fd%u:%s", got[i].data.u32, names);
+                }
+                line("events%s", text);
+            } else {
+                // Порядок вызовов важен, а в аргументах он не задан.
+                const char *w = err(write(t[f], &v, 8));
+                line("write %d = %s, pread = %s", f, w, err(pread(t[f], &v, 8, 0)));
+            }
+        }
+    }
+    for (int i = 0; i < 4; i++) close(t[i]);
+    close(ep);
+}
+
 // --- файлы ------------------------------------------------------------------------------
 
 static void file_sequence(void) {
@@ -646,7 +751,8 @@ static void file_sequence(void) {
 int main(int argc, char **argv) {
     static const struct { const char *name; void (*run)(void); } sections[] = {
         {"epoll", epoll_sequence}, {"mmap", mmap_sequence}, {"locks", lock_sequence},
-        {"signals", signal_sequence}, {"clocks", clock_sequence}, {"files", file_sequence}};
+        {"signals", signal_sequence}, {"clocks", clock_sequence}, {"files", file_sequence},
+        {"timers", timer_sequence}};
     if (argc < 4) return 2;
     snprintf(base, sizeof base, "%s", argv[1]);
     mkdir(base, 0700);

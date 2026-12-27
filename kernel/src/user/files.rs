@@ -131,6 +131,7 @@ pub enum FileKind {
     Mem(Arc<fs::MemFile>),
     Dir(Seen),
     EventFd(super::poll::EventFd),
+    TimerFd(super::timerfd::TimerFd),
     Epoll(super::poll::Epoll),
     Socket(super::socket::Socket),
     /// Запись управляющего процесса в `/sys/wsos` (этап 8, `tuning.rs`).
@@ -253,7 +254,7 @@ impl OpenFile {
                     return Err(-EBADF);
                 }
             }
-            FileKind::EventFd(_) | FileKind::Epoll(_) if at => return Err(-ESPIPE),
+            FileKind::EventFd(_) | FileKind::TimerFd(_) | FileKind::Epoll(_) if at => return Err(-ESPIPE),
             _ => {}
         }
         Ok(())
@@ -1444,6 +1445,14 @@ pub fn read_into(f: &OpenFile, out: &mut [u8], at: Option<u64>) -> Result<usize,
             out[..8].copy_from_slice(&v.to_le_bytes());
             Ok(8)
         }
+        FileKind::TimerFd(t) => {
+            if out.len() < 8 {
+                return Err(-EINVAL);
+            }
+            let n = t.take()?.ok_or(-EAGAIN)?;
+            out[..8].copy_from_slice(&n.to_le_bytes());
+            Ok(8)
+        }
         FileKind::Data(d) => {
             let bytes = d.bytes();
             let mut pos = f.pos.lock();
@@ -1670,7 +1679,7 @@ fn write_bytes(t: &Thread, f: &OpenFile, data: &[u8], at: Option<u64>) -> i64 {
             }
             if e.add(v) { 8 } else { -EAGAIN }
         }
-        FileKind::Epoll(_) => -EINVAL,
+        FileKind::TimerFd(_) | FileKind::Epoll(_) => -EINVAL,
         _ => -EBADF,
     }
 }
@@ -1932,7 +1941,7 @@ pub fn get(t: &Thread, fd: u64) -> Option<Arc<OpenFile>> {
     t.proc.files.lock().get(fd)
 }
 
-/// Новый объект ядра (eventfd, epoll, сокет) в таблице дескрипторов.
+/// Новый объект ядра (eventfd, timerfd, epoll, сокет) в таблице дескрипторов.
 pub fn install_object(t: &Thread, kind: FileKind, flags: u32) -> i64 {
     let (path, mode) = match kind {
         FileKind::Socket(_) => ("socket:", S_IFSOCK | 0o777),
@@ -2427,6 +2436,7 @@ fn fd_link(t: &Thread, path: &str) -> Option<Result<String, i64>> {
         _ if gone => alloc::format!("{} (deleted)", f.path),
         FileKind::Socket(_) => alloc::format!("socket:[{}]", f.ino),
         FileKind::EventFd(_) => String::from("anon_inode:[eventfd]"),
+        FileKind::TimerFd(_) => String::from("anon_inode:[timerfd]"),
         FileKind::Epoll(_) => String::from("anon_inode:[eventpoll]"),
         _ => f.path.clone(),
     }))
@@ -2771,7 +2781,7 @@ fn access_mode(kind: &FileKind) -> u32 {
             Fifo::Write => O_WRONLY,
             Fifo::None => O_RDWR,
         },
-        FileKind::EventFd(_) | FileKind::Epoll(_) => O_RDWR,
+        FileKind::EventFd(_) | FileKind::TimerFd(_) | FileKind::Epoll(_) => O_RDWR,
         _ => 0,
     }
 }

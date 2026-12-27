@@ -11,6 +11,8 @@ pub mod denials;
 pub mod neighbours;
 #[path = "../../../kernel/src/user/pi.rs"]
 pub mod pi;
+#[path = "../../../kernel/src/user/ticks.rs"]
+pub mod ticks;
 #[allow(clippy::new_without_default)]
 #[path = "../../../kernel/src/user/itimer.rs"]
 pub mod itimer;

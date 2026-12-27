@@ -3,7 +3,7 @@
 # epoll и poll, mmap, блокировки файлов, сигналы, таймеры, файлы. Программа
 # выполняет их на этом Linux, затем в WS-OS и сверяет каждый ответ.
 #   SEED=N    зерно (по умолчанию 1), COUNT=N  последовательностей на раздел (40)
-#   SECTION=  один раздел: epoll mmap locks signals clocks files
+#   SECTION=  один раздел: epoll mmap locks signals clocks timers files
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/qemu-server.sh

@@ -1,4 +1,4 @@
-//! Готовность файлов, eventfd и epoll.
+//! Готовность файлов, eventfd, timerfd и epoll.
 //!
 //! У ожидаемого объекта (eventfd, сокет) есть список waker'ов
 //! (`Waiters`): тот, кто ждёт его готовности (`read` eventfd, `epoll_wait`),
@@ -79,6 +79,14 @@ impl Waiters {
             self.bump();
             core::mem::take(&mut *list)
         };
+        for w in list {
+            w.wake();
+        }
+    }
+
+    /// Пробуждение ждущих, когда новое поколение уже отмечено.
+    pub fn wake(&self) {
+        let list = core::mem::take(&mut *self.list.lock());
         for w in list {
             w.wake();
         }
@@ -374,6 +382,8 @@ pub fn readiness(file: &OpenFile, pass: &mut Pass) -> u32 {
             }
             r
         }
+        FileKind::TimerFd(t) if t.ready() => EPOLLIN,
+        FileKind::TimerFd(_) => 0,
         FileKind::Epoll(ep) => {
             if let Some(known) = pass.enter(ep) {
                 return known;
@@ -400,6 +410,7 @@ pub fn readiness(file: &OpenFile, pass: &mut Pass) -> u32 {
 pub fn generation(file: &OpenFile) -> u64 {
     match &file.kind {
         FileKind::EventFd(e) => e.waiters.generation(),
+        FileKind::TimerFd(t) => t.generation(),
         FileKind::Socket(s) => s.generation(),
         FileKind::Epoll(ep) => ep.waiters.generation(),
         FileKind::Http(i) => crate::gateway::ring3::slot(*i).waiters.generation(),
@@ -507,6 +518,7 @@ impl Interest {
 pub fn register(file: &OpenFile, waker: &Waker, pass: &mut Pass) {
     match &file.kind {
         FileKind::EventFd(e) => e.waiters.register(waker),
+        FileKind::TimerFd(t) => t.waiters().register(waker),
         FileKind::Http(i) => crate::gateway::ring3::slot(*i).waiters.register(waker),
         FileKind::Socket(s) => {
             s.register(waker);

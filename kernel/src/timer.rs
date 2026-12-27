@@ -13,7 +13,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use picoserve::time::Duration;
-use wsos_runq::wheel::{Id, Wheel};
+pub use wsos_runq::wheel::Id;
+use wsos_runq::wheel::Wheel;
 
 /// Зарегистрированные ожидания. Их тысячи (по паре на соединение, а
 /// соединений входной точки — до 4 096), и почти все отменяются, не наступив.
@@ -51,6 +52,27 @@ pub fn awake() {
     ASLEEP_UNTIL.store(0, Ordering::Relaxed);
 }
 
+/// Ставит `waker` на `deadline_us` (по `time::uptime_us`).
+pub fn wake_at(deadline_us: u64, waker: Waker) -> Id {
+    add(&mut TIMERS.lock(), deadline_us, waker)
+}
+
+/// Снимает запись; сработавшей уже нет.
+pub fn cancel(id: Id) {
+    // Waker сбрасывается уже без блокировки.
+    let waker = TIMERS.lock().remove(id);
+    drop(waker);
+}
+
+/// Запись в `timers`; срок раньше сна CPU 0 будит его.
+fn add(timers: &mut Wheel<Waker>, deadline_us: u64, waker: Waker) -> Id {
+    let id = timers.insert(deadline_us, waker);
+    if deadline_us < ASLEEP_UNTIL.load(Ordering::Relaxed) {
+        crate::smp::notify_bsp();
+    }
+    id
+}
+
 /// Ожидание до срока. Пока ждёт, зарегистрировано в `TIMERS`; при удалении
 /// (например, отменённый тайм-аут picoserve) запись убирается.
 pub struct Sleep {
@@ -77,13 +99,7 @@ impl Future for Sleep {
             }
             return Poll::Pending;
         }
-        let id = timers.insert(self.deadline_us, cx.waker().clone());
-        let early = self.deadline_us < ASLEEP_UNTIL.load(Ordering::Relaxed);
-        drop(timers);
-        if early {
-            crate::smp::notify_bsp();
-        }
-        self.id = Some(id);
+        self.id = Some(add(&mut timers, self.deadline_us, cx.waker().clone()));
         Poll::Pending
     }
 }
@@ -91,9 +107,7 @@ impl Future for Sleep {
 impl Sleep {
     fn cancel(&mut self) {
         if let Some(id) = self.id.take() {
-            // Waker сбрасывается уже без блокировки.
-            let waker = TIMERS.lock().remove(id);
-            drop(waker);
+            cancel(id);
         }
     }
 }

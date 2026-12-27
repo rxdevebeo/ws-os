@@ -44,6 +44,8 @@ pub mod socket;
 pub mod speculation;
 mod stored;
 mod syscall;
+mod ticks;
+mod timerfd;
 pub mod trap;
 mod uaddr;
 pub mod usage;

@@ -131,6 +131,10 @@ syncfs
 sysinfo
 tgkill
 time
+timerfd
+timerfd_create
+timerfd_gettime
+timerfd_settime
 tkill
 truncate
 umask

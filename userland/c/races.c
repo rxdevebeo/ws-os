@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -784,6 +785,72 @@ static void file_lock(void) {
     unlink("/tmp/races-lock");
 }
 
+/* timerfd. Все читают один периодический таймер: каждое срабатывание сосчитано
+ * один раз. Между этим каждый ждёт свой разовый — тот приходит всегда и не
+ * раньше срока — и бросает заведённые таймеры. */
+#define PERIOD 300000 /* нс */
+static int metronome;
+static atomic_ulong ticks;
+
+static struct itimerspec in_ns(long value, long interval) {
+    struct itimerspec s = {.it_value.tv_nsec = value, .it_interval.tv_nsec = interval};
+    return s;
+}
+
+static void *timer_side(void *arg) {
+    unsigned seed = (unsigned)(long)arg + 1;
+    int mine = timerfd_create(CLOCK_MONOTONIC, 0), ep = epoll_create1(0);
+    struct epoll_event e = {.events = EPOLLIN | EPOLLET};
+    uint64_t v;
+    MUST(mine >= 0 && ep >= 0);
+    MUST(!epoll_ctl(ep, EPOLL_CTL_ADD, mine, &e));
+    while (running()) {
+        long wait = 1 + rand_r(&seed) % 1500000;
+        struct itimerspec s = in_ns(wait, 0);
+        double from = now();
+        MUST(!timerfd_settime(mine, 0, &s, 0));
+        if (rand_r(&seed) % 2)
+            MUST(epoll_wait(ep, &e, 1, -1) == 1);
+        MUST(read(mine, &v, sizeof v) == sizeof v);
+        /* Часы ядра — в микросекундах. */
+        if (v != 1 || now() - from < wait / 1e9 - 2e-6)
+            FAIL("%lu ticks after %.0f ns of %ld", (unsigned long)v, (now() - from) * 1e9, wait);
+        if (read(metronome, &v, sizeof v) == sizeof v)
+            atomic_fetch_add(&ticks, v);
+        else if (errno != EAGAIN)
+            FAIL("metronome: %s", strerror(errno));
+        int left = timerfd_create(CLOCK_REALTIME, 0);
+        MUST(left >= 0);
+        s = in_ns(1 + rand_r(&seed) % 2000000, PERIOD);
+        MUST(!timerfd_settime(left, 0, &s, 0));
+        MUST(!close(left));
+        atomic_fetch_add(&done, 1);
+        atomic_fetch_add(&beat, 1);
+    }
+    close(ep);
+    close(mine);
+    return 0;
+}
+
+static void timers(void) {
+    struct itimerspec s = in_ns(PERIOD, PERIOD);
+    uint64_t v = 0;
+    MUST((metronome = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK)) >= 0);
+    atomic_store(&ticks, 0);
+    double before = now();
+    MUST(!timerfd_settime(metronome, 0, &s, 0));
+    double after = now();
+    crew(timer_side);
+    double least = now() - after;
+    if (read(metronome, &v, sizeof v) != sizeof v)
+        MUST(errno == EAGAIN);
+    double most = now() - before;
+    unsigned long n = atomic_load(&ticks) + v;
+    if (n + 1 < least * 1e9 / PERIOD || n > most * 1e9 / PERIOD + 1)
+        FAIL("%lu ticks in %.6f s", n, most);
+    close(metronome);
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -793,7 +860,7 @@ static const struct {
     {"pipe-records", pipe_records}, {"futex-turns", futex_turns}, {"tlb", tlb},
     {"unmap-read", unmap_read}, {"epoll-oneshot", epoll_oneshot}, {"thread-exit", thread_exit},
     {"accept", accept_one},     {"file-lock", file_lock},
-    {"pi-mutex", pi_mutex},     {"owner-dies", owner_dies},
+    {"pi-mutex", pi_mutex},     {"owner-dies", owner_dies},       {"timers", timers},
 };
 
 int main(int argc, char **argv) {

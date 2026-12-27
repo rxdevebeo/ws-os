@@ -5,7 +5,7 @@ use super::files::EACCES;
 use super::uaddr::{Pages, UserAddr, round_up};
 use super::vm::{Prot, VmError};
 use super::changes;
-use super::{Process, Thread, exhausted, files, futex, itimer, pi, poll, posix_timer, signal, socket, stored};
+use super::{Process, Thread, exhausted, files, futex, itimer, pi, poll, posix_timer, signal, socket, stored, timerfd};
 use crate::timer::sleep_until;
 use crate::{clock, time};
 use alloc::sync::Arc;
@@ -137,7 +137,10 @@ const SYS_EPOLL_CREATE: u64 = 213;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_TIMERFD_CREATE: u64 = 283;
 const SYS_EVENTFD: u64 = 284;
+const SYS_TIMERFD_SETTIME: u64 = 286;
+const SYS_TIMERFD_GETTIME: u64 = 287;
 const SYS_EVENTFD2: u64 = 290;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_EPOLL_PWAIT2: u64 = 441;
@@ -490,6 +493,9 @@ pub async fn dispatch(t: &mut Thread) {
             files::FileKind::EventFd(poll::EventFd::new(a0, a1 & 1 != 0)),
             (a1 & !1) as u32,
         ),
+        SYS_TIMERFD_CREATE => timerfd::create(t, a0, a1),
+        SYS_TIMERFD_SETTIME => timerfd::settime(t, a0, a1, a2, a3),
+        SYS_TIMERFD_GETTIME => timerfd::gettime(t, a0, a1),
         SYS_EPOLL_CREATE if a0 as i32 <= 0 => -EINVAL,
         SYS_EPOLL_CREATE1 if a0 & !0o2000000 != 0 => -EINVAL,
         SYS_EPOLL_CREATE => files::install_object(t, files::FileKind::Epoll(poll::Epoll::new()), 0),
