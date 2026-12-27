@@ -50,6 +50,9 @@ struct Client {
 struct Port {
     /// Сокетов порта, которые слушают или ждут `accept`.
     sockets: usize,
+    /// Соединений программ, которые сервер ещё не принял: и тех, чей SYN
+    /// только уйдёт.
+    waiting: usize,
     /// Порт открыт и снаружи.
     public: bool,
     clients: Vec<Client>,
@@ -187,6 +190,19 @@ pub fn listen(port: u16, sockets: usize, public: bool, clients: Vec<String>) {
     }
 }
 
+/// Сколько соединений программ порт ещё не принял.
+pub fn waiting(port: u16) -> usize {
+    STATE.lock().ports.get(&port).map_or(0, |p| p.waiting)
+}
+
+/// Сокетов у порта теперь не больше `sockets`: очередь не вырастет дальше, и
+/// доли программ считаются от того, что есть.
+pub fn resize(port: u16, sockets: usize) {
+    if let Some(p) = STATE.lock().ports.get_mut(&port) {
+        p.sockets = sockets;
+    }
+}
+
 /// Место соединения в счёте; снимается, когда сокет клиента удалён из сети.
 pub struct Seat {
     key: (u16, u16),
@@ -223,6 +239,7 @@ pub fn connect(port: u16, from: u16, name: &str) -> Result<Option<Seat>, PortHel
     if let Some(old) = s.entries.insert((port, from), entry) {
         p.leave(&old);
     }
+    p.waiting += 1;
     Ok(Some(Seat {
         key: (port, from),
         id,
@@ -237,7 +254,11 @@ pub fn is_held(from: u16) -> bool {
 impl Port {
     /// Соединение ушло, не дождавшись `accept`.
     fn leave(&mut self, e: &Entry) {
-        if e.landed && !e.accepted {
+        if e.accepted {
+            return;
+        }
+        self.waiting -= 1;
+        if e.landed {
             self.client(&e.name).landed -= 1;
         }
     }
@@ -405,6 +426,30 @@ mod tests {
         assert_eq!(all.len(), 100, "the pool itself is the limit");
         let from = all.iter().map(|(f, _)| *f);
         assert_eq!(pick(1001, from, 1), Some(0));
+    }
+
+    #[test]
+    fn waiting_counts_until_accept_or_departure() {
+        let _guard = setup();
+        internal(1010, 32, &["shop"]);
+        let mut seats: Vec<Seat> =
+            (100..104).map(|f| connect(1010, f, "shop").unwrap().unwrap()).collect();
+        assert_eq!(waiting(1010), 4);
+        assert!(may_land(1010, 100) && may_land(1010, 101));
+        assert_eq!(waiting(1010), 4, "a socket of the queue is still waiting");
+        let accepted = accept(1010, 100).unwrap();
+        assert_eq!(waiting(1010), 3);
+        // Принятое уже не в счёте, остальные уходят по одному.
+        drop(seats.remove(0));
+        assert_eq!(waiting(1010), 3);
+        drop(seats.remove(0));
+        assert_eq!(waiting(1010), 2);
+        // Тот же порт клиента занял новое соединение: прежнее место снято.
+        let again = connect(1010, 102, "shop").unwrap().unwrap();
+        assert_eq!(waiting(1010), 2);
+        drop((seats, again, accepted));
+        assert_eq!(waiting(1010), 0);
+        assert_eq!(waiting(1), 0);
     }
 
     #[test]

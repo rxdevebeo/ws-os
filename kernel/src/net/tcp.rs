@@ -6,7 +6,7 @@
 //! `maintain`, который исполнитель вызывает на каждой итерации.
 
 use crate::sync::IrqMutex;
-use crate::user::budget::Charge;
+use crate::user::budget::{Charge, HeapBudget};
 use crate::{config, metrics, net};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
@@ -391,6 +391,43 @@ impl Listen {
     }
 }
 
+/// Очередь порта, к которому ходят только соседи по машине: сокетов в ней
+/// столько, сколько ждёт соединений, и [`SPARE`] сверх них. О соединении ядро
+/// знает раньше его SYN ([`make_room`]). Прежде каждый порт сразу занимал
+/// очередь целиком, и программе с двумя сотнями портов не хватало кучи.
+pub struct Growth {
+    /// Сокетов, не больше.
+    pub most: usize,
+    /// Кучи на сокет.
+    pub each: u64,
+    pub budget: Arc<HeapBudget>,
+    /// Сокеты сверх [`FIRST`] и запись о них; первые оплатил слушатель.
+    extra: usize,
+    paid: Option<Charge>,
+}
+
+/// С чего начинает очередь, которая растёт.
+pub const FIRST: usize = 2;
+/// Сокетов сверх ждущих: сброшенный ещё занят, пока не уйдёт RST.
+const SPARE: usize = 2;
+
+impl Growth {
+    pub fn new(most: usize, each: u64, budget: Arc<HeapBudget>) -> Self {
+        Self {
+            most,
+            each,
+            budget,
+            extra: 0,
+            paid: None,
+        }
+    }
+
+    /// Сколько сокетов нужно, когда ждут `waiting` соединений.
+    fn target(&self, waiting: usize) -> usize {
+        (waiting + SPARE).clamp(FIRST, self.most.max(FIRST))
+    }
+}
+
 struct Pool {
     entries: alloc::vec::Vec<PoolEntry>,
     /// Номер записи по дескриптору сокета.
@@ -424,6 +461,8 @@ struct Pool {
     /// С какой ёмкости начинает буфер отправки и чей предел тратит выросший:
     /// у пулов программ.
     start: Option<TxStart>,
+    /// Рост очереди по надобности ([`Growth`]).
+    growth: Option<Growth>,
     /// Сокетов пула с одного IP, не больше (см. `maintain`). Сокеты ядра
     /// остаются в пуле, пока соединение обслуживается, поэтому лимит
     /// учитывает и принятые соединения, не только ждущие.
@@ -495,6 +534,7 @@ impl Pool {
             port,
             buffers,
             start: None,
+            growth: None,
             per_ip,
             listen,
             filter: listen.filter(stack),
@@ -709,10 +749,71 @@ pub fn init_program_pool(
     listen: Listen,
     stack: Stack,
     start: TxStart,
+    growth: Option<Growth>,
 ) {
     let mut pool = Pool::new(port, (rx, tx), per_ip, listen, stack);
     pool.start = Some(start);
+    pool.growth = growth;
     create_pool(count, pool);
+}
+
+/// Программа этой машины соединяется с портом `port`, её SYN ещё не ушёл:
+/// растущей очереди добавляет недостающие сокеты.
+pub fn make_room(port: u16) {
+    loop {
+        let need = POOLS.with(|pools| {
+            let pool = find(pools, port, false)?;
+            let g = pool.growth.as_ref()?;
+            let target = g.target(crate::user::neighbours::waiting(port));
+            (pool.entries.len() < target)
+                .then(|| (g.budget.clone(), g.each, g.most, pool.buffers, pool.start.clone()))
+        });
+        let Some((budget, each, most, (rx, tx), start)) = need else {
+            return;
+        };
+        let paid = budget.charge_queue(each);
+        let room = paid.and_then(|paid| Some((paid, crate::memory::try_zeroed(rx)?)));
+        let Some((paid, rx)) = room else {
+            // Кучи нет: соединения ждут места в той очереди, какая есть.
+            let have = POOLS.with(|pools| find(pools, port, false).map(|p| p.entries.len()));
+            if let Some(have) = have {
+                crate::user::neighbours::resize(port, have);
+            }
+            return;
+        };
+        let mut paid = Some(paid);
+        let entry = new_entry(rx, tx, start.as_ref());
+        let now = crate::time::uptime_us();
+        // `Some` — порт закрыли: сокет не нужен.
+        let unused = POOLS.with(|pools| {
+            let Some(pool) = find(pools, port, false) else {
+                return Some(entry.handle);
+            };
+            let Some(g) = pool.growth.as_mut() else {
+                return Some(entry.handle);
+            };
+            g.extra += 1;
+            match (&mut g.paid, &mut paid) {
+                (Some(all), Some(more)) => all.absorb(more),
+                (none, more) => *none = more.take(),
+            }
+            pool.push(entry);
+            // Слушает сразу: SYN уйдёт раньше ближайшего обхода.
+            let i = pool.entries.len() - 1;
+            net::with(|n| visit(pool, i, n, now));
+            None
+        });
+        // Запись сбрасывается вне замка: сброс будит ждущих.
+        drop(paid);
+        if let Some(handle) = unused {
+            net::with(|net| {
+                net.sockets.get_mut::<tcp::Socket>(handle).release_buffers();
+                net.sockets.remove(handle);
+            });
+            return;
+        }
+        crate::user::neighbours::resize(port, most);
+    }
 }
 
 /// Предел сокетов пула `port` на один адрес; открытых соединений не рвёт.
@@ -968,7 +1069,12 @@ pub fn remove_pool(port: u16, mut heap: Option<Charge>, each: u64) {
         }
         Some(pool)
     });
-    if let Some(pool) = pool {
+    if let Some(mut pool) = pool {
+        if let Some((all, more)) =
+            heap.as_mut().zip(pool.growth.as_mut().and_then(|g| g.paid.as_mut()))
+        {
+            all.absorb(more);
+        }
         // Клиенту, для которого соединение установлено, — RST: его запрос уже
         // подтверждён, и без сброса он ждал бы ответа вечно.
         let mut resets = alloc::vec::Vec::new();
@@ -1064,11 +1170,33 @@ pub fn take_queued(port: u16, room: usize) -> Option<(SocketHandle, u16)> {
     // Пулу нужен новый сокет взамен отданного: если его буферы не
     // помещаются вне запаса кучи или куча раздроблена, соединение остаётся в
     // очереди (accept — EAGAIN), пока программа не закроет другие.
-    let (rx, tx, start) = POOLS.with(|pools| {
+    let (rx, tx, start, shrink) = POOLS.with(|pools| {
         let pool = find(pools, port, false)?;
         let (rx, tx) = pool.buffers;
-        (!pool.queue.is_empty()).then(|| (rx, tx, pool.start.clone()))
+        // Растущей очереди замена нужна, только если без неё сокетов меньше,
+        // чем ждущих: принимаемое соединение среди них ещё сосчитано.
+        let shrink = pool.growth.as_ref().is_some_and(|g| {
+            let left = crate::user::neighbours::waiting(port).saturating_sub(1);
+            g.extra > 0 && pool.entries.len() > g.target(left)
+        });
+        (!pool.queue.is_empty()).then(|| (rx, tx, pool.start.clone(), shrink))
     })?;
+    if shrink {
+        let (taken, _refund) = POOLS.with(|pools| {
+            let pool = find(pools, port, false)?;
+            let i = pool.pick(room)?;
+            let entry = pool.swap_remove(i);
+            metrics::CONN_QUEUED.sub(1);
+            let refund = pool.growth.as_mut().and_then(|g| {
+                g.extra -= 1;
+                let keep = g.extra as u64 * g.each;
+                g.paid.as_mut()?.split_above(keep)
+            });
+            // Возврат кучи — вне замка: он будит ждущих.
+            Some(((entry.handle, entry.from), refund))
+        })?;
+        return Some(taken);
+    }
     let sent = start.as_ref().map_or(tx, |s| s.0);
     if !crate::memory::heap_allows((rx + sent) as u64) {
         return None;

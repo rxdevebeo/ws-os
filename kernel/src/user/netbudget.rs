@@ -407,8 +407,14 @@ impl NetBudget {
         if !self.listed {
             return true;
         }
-        let seat = neighbours::connect(port, from, &self.name);
-        seat.map(|s| conn.seat = s).is_ok()
+        let Ok(seat) = neighbours::connect(port, from, &self.name) else {
+            return false;
+        };
+        if seat.is_some() {
+            crate::net::tcp::make_room(port);
+        }
+        conn.seat = seat;
+        true
     }
 
     /// Ещё один вопрос к DNS.

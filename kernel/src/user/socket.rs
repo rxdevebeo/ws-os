@@ -918,10 +918,17 @@ impl Socket {
             crate::apps::ListenMode::Instance => instance_backlog(budget.limit()),
             _ => (backlog as usize).clamp(4, most),
         };
+        // К локальному порту ходят только программы этой машины: очередь
+        // растёт с их соединениями (`tcp::make_room`).
+        let grows = matches!(mode, crate::apps::ListenMode::Local);
         // При отказе порт остаётся за сокетом (`Bound`): снять резерв раньше —
         // и другой процесс займёт порт между отказом и повтором `listen`.
-        let mut heap = budget.charge(count as u64 * CONN_HEAP);
-        if heap.is_none() && count > MAX_BACKLOG {
+        let mut heap = if grows {
+            budget.charge(tcp::FIRST as u64 * CONN_HEAP)
+        } else {
+            budget.charge(count as u64 * CONN_HEAP)
+        };
+        if heap.is_none() && count > MAX_BACKLOG && !grows {
             count = MAX_BACKLOG;
             heap = budget.charge(count as u64 * CONN_HEAP);
         }
@@ -950,13 +957,18 @@ impl Socket {
             let per_ip = if tls { count * 3 / 4 } else { count };
             let stack = self.stack();
             let start = (TX_START, budget.grown_tx());
-            tcp::init_program_pool(count, port, RX_BUFFER, TX_BUFFER, per_ip, listen, stack, start);
+            let growth = grows.then(|| tcp::Growth::new(count, CONN_HEAP, budget.clone()));
+            let first = if grows { tcp::FIRST } else { count };
+            tcp::init_program_pool(
+                first, port, RX_BUFFER, TX_BUFFER, per_ip, listen, stack, start, growth,
+            );
         }
         neighbours::listen(port, count, tls, crate::apps::local_clients(policy, port));
         // `listen` и `close` в цикле — из запаса строк программы, обе сразу.
         let said = proc.may_log(2);
         if said {
-            log!("user", "listening on port {port} ({count} sockets, {what})");
+            let upto = if grows { "up to " } else { "" };
+            log!("user", "listening on port {port} ({upto}{count} sockets, {what})");
         }
         *state = State::Listening {
             port,

@@ -8,6 +8,14 @@ listen = ["7000"]
 env = ["ROLE=base"]
 kernel_heap_kib = 65536
 
+# Двести слушающих портов: с очередью каждого порта целиком нужно 200 МиБ
+# кучи ядра.
+[program.ports]
+command = ["/bin/bun", "/app/burst.js"]
+profile = "unrestricted"
+env = ["ROLE=ports"]
+kernel_heap_kib = 32768
+
 [program.app]
 command = ["/bin/bun", "/app/burst.js"]
 profile = "bun"

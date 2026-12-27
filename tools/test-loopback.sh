@@ -118,7 +118,9 @@ open=$(curl --silent --fail --max-time 20 "$hog/free") || fail "/free"
 ((open >= 20)) || fail "hog удержал только $open соединений"
 unharmed "держал $open молчащих соединений" "$before"
 before=$(base_line)
-curl --silent --fail --max-time 20 "$hog/hold?n=200&port=8443" >/dev/null || fail "/hold front"
+# Без ускорения процессора hog отвечает здесь 11–15 с.
+held=$(curl --silent --show-error --output /dev/null --write-out "%{http_code}" --max-time 60 "$hog/hold?n=200&port=8443" 2>&1) &&
+    [[ $held == 200 ]] || fail "/hold front: $held"
 for i in 1 2 3 4 5; do
     sleep 3
     outside "держит молчащие соединения"

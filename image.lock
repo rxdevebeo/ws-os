@@ -119,7 +119,7 @@ windows-libc https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/ma
 app /app/apps-stand.js c7bc455c4180fe5914c5fdfddb0d3fb2cd3e9b186dba19cf4a8fa353abd6c2ec
 app /app/backends.js d0c11e37e3c612f0a9e84df59eb071b31846fca70fa2e31c13b9161690974ae3
 app /app/breach.js 450f19512a6dd2e08a3f82f05d168beafbd6a07f3454d4c4fc9f924376b7ac79
-app /app/burst.js af0e3484e6a54612fbba0f055b9669b80fb034e3cb710de5e63475f1bdcf3dd8
+app /app/burst.js 574243a6296d18eb429fa3ac00d986cba8c5d0ca60a8d8a70b6677243f5d6f0b
 app /app/clock.js 81996330dc5e74a44d8573c95b2500411ecbab2cef3d622863a7f7de7c82a938
 app /app/control.js 19719a12236bb719bb3bf57784906476b3fbe74b335fbfd1247867c238b25cb2
 app /app/demo.js 63ea2b764214c7c09b2b6c98d805ef54de847c067e1cf404a02dcf891537f8f7

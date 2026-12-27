@@ -163,6 +163,13 @@ impl HeapBudget {
         self.charge_within(bytes, |limit| limit - spare(limit))
     }
 
+    /// Растущая очередь порта: ещё один [`spare`] остаётся соединениям, которые
+    /// из неё примут. Иначе очередь заняла бы весь предел, и `accept` не
+    /// хватило бы кучи, чтобы её освободить.
+    pub fn charge_queue(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
+        self.charge_within(bytes, |limit| limit - 2 * spare(limit))
+    }
+
     /// Канал туннеля, по которому идёт много данных, растёт на `bytes`. Вместе
     /// с самими туннелями — не больше трёх четвертей предела: четверть остаётся
     /// обычным запросам.
@@ -351,6 +358,10 @@ pub static RELEASED: Waiters = Waiters::new();
 
 impl Drop for Charge {
     fn drop(&mut self) {
+        // Всё отдано другой записи ([`Charge::absorb`]): будить некого.
+        if self.bytes == 0 {
+            return;
+        }
         self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
         if self.tunnel {
             self.budget.tunnels.fetch_sub(self.bytes, Ordering::Relaxed);
@@ -652,6 +663,19 @@ mod tests {
     }
 
     #[test]
+    fn a_growing_queue_leaves_room_to_accept() {
+        let _guard = setup();
+        const CONN: u64 = 32 * 1024;
+        // Наименьший предел, малый и обычный.
+        for limit in [256 * 1024, 1024 * 1024, 8 * 1024 * 1024] {
+            let b = HeapBudget::new(limit, false);
+            let queue: Vec<_> = core::iter::from_fn(|| b.charge_queue(CONN)).collect();
+            assert!(!queue.is_empty());
+            assert!(b.charge_conn(CONN).is_some(), "no room to accept with {limit}");
+        }
+    }
+
+    #[test]
     fn zero_charge_and_budget_accessor() {
         let _guard = setup();
         let b: Arc<HeapBudget> = HeapBudget::new(100, false);
@@ -664,6 +688,6 @@ mod tests {
         assert_eq!(b.usage(), (10, 10));
         drop(c);
         assert_eq!(b.usage(), (0, 10));
-        assert_eq!(RELEASED.wakes(), 2);
+        assert_eq!(RELEASED.wakes(), 1, "an empty charge frees nothing");
     }
 }
