@@ -3,7 +3,7 @@
 //! Файлы — из дерева в памяти (`fs.rs`: архив rootfs и всё, что записали
 //! программы; файл в памяти открывается как `FileKind::Mem`) и синтетические:
 //! `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random`, `/proc/self/maps`,
-//! `/proc/self/statm`, `/proc/self/stat`, `/proc/self/cgroup`, `/proc/self/exe` и
+//! `/proc/self/statm`, `/proc/self/stat`, `/proc/self/io`, `/proc/self/cgroup`, `/proc/self/exe` и
 //! `/proc/self/fd/N` (ссылки),
 //! `/proc/sys/vm/overcommit_memory`, `/sys/kernel/mm/transparent_hugepage/enabled`,
 //! `/proc/cpuinfo`, `/proc/meminfo`; `/etc/resolv.conf` (DNS-серверы из DHCP),
@@ -865,6 +865,7 @@ fn synthetic(t: &Thread, path: &str) -> Result<Option<Arc<OpenFile>>, i64> {
             let all = own + shared;
             text(alloc::format!("{all} {all} {shared} 0 0 {all} 0\n"))
         }
+        "/proc/self/io" => text(t.proc.io.text(|nr| t.proc.syscalls.get(nr))),
         // 52 поля proc(5); заполнены pid, имя, состояние, число потоков,
         // vsize и rss (Bun берёт отсюда process.memoryUsage().rss).
         "/proc/self/stat" => {
@@ -1523,6 +1524,14 @@ pub fn data_owner(t: &Thread, fd: u64) -> Option<Arc<fs::DataOwner>> {
         FileKind::Mem(m) => m.data_owner(),
         _ => None,
     }
+}
+
+/// Переживает ли записанное в `fd` перезапуск: файл `/data`, `/files` или `/db`.
+pub fn lasting(t: &Thread, fd: u64) -> bool {
+    matches!(t.proc.files.lock().fds.get(fd as usize), Some(Some(f)) if match &f.file.kind {
+        FileKind::Mem(m) => m.data_owner().is_some(),
+        kind => matches!(kind, FileKind::Draft(_) | FileKind::Db(_)),
+    })
 }
 
 /// Файл `/data` открыт с `O_DSYNC` или `O_SYNC`: запись возвращается, когда

@@ -30,6 +30,7 @@ mod futex;
 mod pi;
 pub mod huge;
 mod ifaddrs;
+mod io;
 mod itimer;
 mod locks;
 mod locktable;
@@ -1172,6 +1173,8 @@ pub struct Process {
     pub epoll_nesting: poll::Nesting,
     /// Вызовы процесса по номерам (лог при выходе).
     syscalls: syscall::Counts,
+    /// Прочитано и записано (`/proc/self/io`).
+    io: io::Io,
     /// Из них выполненные CPU 0: поток ради них уходит со своего ядра.
     syscalls_bsp: syscall::Counts,
     /// Что процессу можно (манифест, `apps.rs`).
@@ -1754,6 +1757,7 @@ fn spawn_process(
         files: IrqMutex::new("process files", files),
         exit_waiters: poll::Waiters::new(),
         syscalls: syscall::Counts::new(),
+        io: io::Io::new(),
         syscalls_bsp: syscall::Counts::new(),
         restart_requested: core::sync::atomic::AtomicBool::new(false),
         exiting: core::sync::atomic::AtomicBool::new(false),
@@ -2328,6 +2332,7 @@ async fn run_thread(mut t: Thread) {
                     changes::connected(&t, nr, 0);
                     if written != 0 {
                         t.ctx.gprs.rax = written;
+                        proc.io.done(nr, written as i64);
                     } else {
                         t.ctx.gprs.rax = (-syscall::EINTR) as u64;
                         t.interrupted = Some(nr);

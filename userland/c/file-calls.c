@@ -13,8 +13,10 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -121,6 +123,42 @@ static void descriptor_links(void) {
     descriptor_link("gone", O_RDONLY, " (deleted)");
     char got[8];
     CHECK(readlink("/proc/self/fd/x", got, sizeof got) == -1 && errno == ENOENT);
+}
+
+// /proc/self/io: rchar, wchar, syscr, syscw. The file itself is read with one
+// call, which the next reading of the counters includes.
+static long io_counts(long v[4]) {
+    char text[512];
+    int fd = open("/proc/self/io", O_RDONLY);
+    CHECK(fd >= 0);
+    ssize_t n = read(fd, text, sizeof text - 1);
+    CHECK(n > 0 && close(fd) == 0);
+    text[n] = 0;
+    long rest[3];
+    CHECK(sscanf(text, "rchar: %ld\nwchar: %ld\nsyscr: %ld\nsyscw: %ld\nread_bytes: %ld\nwrite_bytes: %ld\ncancelled_write_bytes: %ld",
+                 v, v + 1, v + 2, v + 3, rest, rest + 1, rest + 2) == 7);
+    return n;
+}
+
+static void read_and_written(void) {
+    static char buf[1000];
+    long was[4], now[4];
+    int p[2], a = open("counted", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int b = open("counted2", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(a >= 0 && b >= 0 && pipe2(p, O_NONBLOCK) == 0);
+    long own = io_counts(was);
+    struct iovec two[] = {{buf, 5}, {buf, 7}};
+    CHECK(write(a, buf, 1000) == 1000 && pwrite(a, buf, 10, 0) == 10 && writev(a, two, 2) == 12);
+    CHECK(pread(a, buf, 500, 0) == 500 && read(a, buf, 100) == 0 && preadv(a, two, 2, 0) == 12);
+    off_t from = 0;
+    CHECK(sendfile(b, a, &from, 300) == 300);
+    CHECK(write(p[1], buf, 3) == 3 && read(p[0], buf, 100) == 3);
+    CHECK(read(p[0], buf, 100) == -1 && errno == EAGAIN);
+    io_counts(now);
+    CHECK(now[0] - was[0] == own + 500 + 12 + 300 + 3);
+    CHECK(now[1] - was[1] == 1000 + 10 + 12 + 300 + 3);
+    CHECK(now[2] - was[2] == 1 + 6 && now[3] - was[3] == 5);
+    CHECK(close(a) == 0 && close(b) == 0 && close(p[0]) == 0 && close(p[1]) == 0);
 }
 
 static void answers(int dir) {
@@ -604,6 +642,9 @@ int main(int argc, char **argv) {
         answers(dir);
         answers(dir);
         descriptor_links();
+        // Twice, for the same reason.
+        read_and_written();
+        read_and_written();
         portions();
         shared_position();
         locks_end_with_file();

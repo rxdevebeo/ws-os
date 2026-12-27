@@ -446,6 +446,9 @@ pub async fn hold(
     t.sig.shield(true);
     let held = r.hold(at, len.min(MAX_CALL)).await;
     t.sig.shield(false);
+    if let Ok(h) = &held {
+        t.proc.io.fetched(h.fetched);
+    }
     held.map(Some)
 }
 

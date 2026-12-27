@@ -248,6 +248,7 @@ async fn read_at(t: &Thread, h: &Handle, buf: u64, len: u64, at: u64) -> Result<
         let step = async {
             let n = (len - done).min(STEP);
             let held = h.read(at.saturating_add(done), n).await?;
+            t.proc.io.fetched(held.fetched);
             let mut to = buf.checked_add(done).ok_or(-EFAULT)?;
             let mut space = t.proc.space.lock();
             for part in held.parts() {

@@ -5,7 +5,7 @@ use super::files::EACCES;
 use super::uaddr::{Pages, UserAddr, round_up};
 use super::vm::{Prot, VmError};
 use super::changes;
-use super::{Process, Thread, exhausted, files, futex, itimer, pi, poll, posix_timer, signal, socket, stored, timerfd};
+use super::{Process, Thread, exhausted, files, futex, io, itimer, pi, poll, posix_timer, signal, socket, stored, timerfd};
 use crate::timer::sleep_until;
 use crate::{clock, time};
 use alloc::sync::Arc;
@@ -222,6 +222,12 @@ impl Counts {
         if let Some(c) = self.0.get(nr as usize) {
             c.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    pub fn get(&self, nr: u64) -> u64 {
+        self.0
+            .get(nr as usize)
+            .map_or(0, |c| c.load(core::sync::atomic::Ordering::Relaxed))
     }
 
     /// Номера всех вызовов, которые делал процесс, по возрастанию.
@@ -797,6 +803,13 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_COPY_FILE_RANGE | SYS_SPLICE => durable(t, a2, ret).await,
         _ => ret,
     };
+    t.proc.io.done(nr, ret);
+    if ret > 0
+        && let Some(i) = io::target(nr)
+        && files::lasting(t, [a0, a1, a2][i])
+    {
+        t.proc.io.stored(ret as u64);
+    }
     changes::connected(t, nr, ret);
     if exhausted::matters(ret) {
         exhausted::explain(&t.proc, nr, ret);

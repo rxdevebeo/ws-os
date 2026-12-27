@@ -1014,9 +1014,11 @@ impl Run<'_> {
 }
 
 /// Порции `first..end` файла: готовые — из кэша, остальные читают задачи.
-/// `count` — их ждёт читатель, а не упреждающее чтение.
-fn request(file: &Arc<File>, first: u64, end: u64, count: bool) -> Vec<Want> {
+/// `count` — их ждёт читатель, а не упреждающее чтение. Второе — сколько
+/// порций пошли читать с диска.
+fn request(file: &Arc<File>, first: u64, end: u64, count: bool) -> (Vec<Want>, u64) {
     let mut out = Vec::new();
+    let mut missed = 0;
     let mut run = Run {
         file,
         first,
@@ -1044,13 +1046,14 @@ fn request(file: &Arc<File>, first: u64, end: u64, count: bool) -> Vec<Want> {
             None => {
                 let p = Arc::new(Pending(IrqMutex::new("files chunk", (None, Vec::new()))));
                 cache.map.insert(key, Slot::Loading(p.clone()));
+                missed += 1;
                 run.waiting.push(p.clone());
                 out.push(Want::Wait(p));
             }
         }
     }
     run.start(end);
-    out
+    (out, missed)
 }
 
 /// Читает порции подряд и кладёт их в кэш.
@@ -1201,6 +1204,8 @@ pub struct Held {
     first: u64,
     end: u64,
     chunks: Vec<Arc<Chunk>>,
+    /// Сколько байт ради этого чтения взяли с диска, с чтением наперёд.
+    pub fetched: u64,
 }
 
 impl Held {
@@ -1235,11 +1240,12 @@ impl Reader {
                 first,
                 end: at,
                 chunks: Vec::new(),
+                fetched: 0,
             });
         }
         let last = end.div_ceil(CHUNK as u64);
-        let wants = request(&self.file, first, last, true);
-        self.ahead(at, end, last);
+        let (wants, missed) = request(&self.file, first, last, true);
+        let fetched = (missed + self.ahead(at, end, last)) * CHUNK as u64;
         let mut chunks = Vec::with_capacity(wants.len());
         for w in wants {
             chunks.push(match w {
@@ -1247,16 +1253,22 @@ impl Reader {
                 Want::Wait(p) => p.get().await?,
             });
         }
-        Ok(Held { first, end, chunks })
+        Ok(Held {
+            first,
+            end,
+            chunks,
+            fetched,
+        })
     }
 
-    /// Чтение подряд — просит следующие порции заранее.
-    fn ahead(&self, at: u64, end: u64, last: u64) {
+    /// Чтение подряд — просит следующие порции заранее; сколько их взяли с
+    /// диска.
+    fn ahead(&self, at: u64, end: u64, last: u64) -> u64 {
         let o = Ordering::Relaxed;
         if self.next.swap(end, o) != at {
             self.window.store(0, o);
             self.asked.store(0, o);
-            return;
+            return 0;
         }
         // В маленьком кэше прочитанное заранее вытесняло бы само себя.
         let most = (CACHE.lock().limit as u64 / 64).clamp(1, AHEAD_MAX);
@@ -1266,10 +1278,10 @@ impl Reader {
         let from = self.asked.load(o).max(last);
         let to = (last + window).min(total);
         if to <= from || (to - from) * 2 < window && to < total || crate::memory::is_tight() {
-            return;
+            return 0;
         }
         self.asked.store(to, o);
-        request(&self.file, from, to, false);
+        request(&self.file, from, to, false).1
     }
 }
 

@@ -281,6 +281,12 @@ def big(q):
     return f"ok {time.monotonic() - start:.1f}"
 
 
+def io(_):
+    """Счётчики `/proc/self/io`."""
+    with open("/proc/self/io") as f:
+        return f.read()
+
+
 def eat(q):
     """Занимает память страницами и держит, пока не попросят другое число."""
     eaten.clear()
@@ -481,7 +487,7 @@ def shared(q):
     return "ok"
 
 
-ROUTES = {"/eat": eat, "/shared": shared, "/rules": rules, "/model": model, "/trimmed": trimmed, "/big": big, "/torn": torn, "/sqlite": lite,
+ROUTES = {"/eat": eat, "/io": io, "/shared": shared, "/rules": rules, "/model": model, "/trimmed": trimmed, "/big": big, "/torn": torn, "/sqlite": lite,
           "/rollback": rollback, "/fill": fill, "/unlinked": unlinked, "/keep": keep, "/ls": ls, "/ready": lambda _: "ok"}
 
 

@@ -1731,8 +1731,10 @@ impl State {
     }
 }
 
-/// Страницы `first..end` файла.
-async fn frames(ino: u64, first: u64, end: u64) -> Result<Vec<Arc<Frame>>, i64> {
+/// Страницы `first..end` файла и сколько страниц ради них взяли с диска, с
+/// чтением наперёд.
+async fn frames(ino: u64, first: u64, end: u64) -> Result<(Vec<Arc<Frame>>, u64), i64> {
+    let mut missed = 0;
     loop {
         let mut runs = Vec::new();
         let wants = with(|s| {
@@ -1741,6 +1743,7 @@ async fn frames(ino: u64, first: u64, end: u64) -> Result<Vec<Arc<Frame>>, i64> 
             w
         })?;
         for r in runs {
+            missed += r.waiting.len() as u64;
             crate::executor::spawn(load(r));
         }
         let mut out = Vec::with_capacity((end - first) as usize);
@@ -1754,7 +1757,7 @@ async fn frames(ino: u64, first: u64, end: u64) -> Result<Vec<Arc<Frame>>, i64> 
             }
         }
         if out.len() as u64 == end - first {
-            return Ok(out);
+            return Ok((out, missed));
         }
     }
 }
@@ -1865,6 +1868,8 @@ pub struct Held {
     pub at: u64,
     pub end: u64,
     frames: Vec<Arc<Frame>>,
+    /// Сколько байт ради этого чтения взяли с диска, с чтением наперёд.
+    pub fetched: u64,
 }
 
 impl Held {
@@ -1887,12 +1892,17 @@ impl Handle {
     pub async fn read(&self, at: u64, len: u64) -> Result<Held, i64> {
         let size = self.stat()?.len;
         let end = at.saturating_add(len).min(size).max(at);
-        let frames = if end == at {
-            Vec::new()
+        let (frames, missed) = if end == at {
+            (Vec::new(), 0)
         } else {
             frames(self.ino, at / PAGE, end.div_ceil(PAGE)).await?
         };
-        Ok(Held { at, end, frames })
+        Ok(Held {
+            at,
+            end,
+            frames,
+            fetched: missed * PAGE,
+        })
     }
 
     /// Пишет `data` с места `at`; возвращает, сколько записано. На диск данные

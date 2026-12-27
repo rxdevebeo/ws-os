@@ -223,8 +223,16 @@ part_sqlite() {
     echo "ok   выросший диск занят целиком"
 }
 
+# Сколько МиБ программа прочитала с диска (read) или записала (write) по
+# своему /proc/self/io.
+disk_mib() { echo $(($(get /io | sed -n "s/^$1_bytes: //p") >> 20)); }
+
 part_big() {
+    local wrote read
+    wrote=$(disk_mib write)
     out=$(get "/big?op=fill&mib=$big" 1200) || fail "большой файл: $out"
+    wrote=$(($(disk_mib write) - wrote))
+    ((wrote == big)) || fail "/proc/self/io: записано $wrote МиБ из $big"
     echo "     $big МиБ при MEMORY=$MEMORY: запись подряд ${out#ok } с"
     changes=0
     for seed in 1 2; do
@@ -233,7 +241,11 @@ part_big() {
         changes=$((changes + 4000))
         echo "     4000 правок вразброс с fsync на каждые 500 — ${out#ok } с"
     done
+    read=$(disk_mib read)
     out=$(get "/big?op=check&mib=$big" 1200) || fail "чтение: $out"
+    read=$(($(disk_mib read) - read))
+    # Сколько-то лежало в кэше, но не больше памяти машины.
+    ((read <= big && read >= big - ${MEMORY%M})) || fail "/proc/self/io: с диска $read МиБ из $big"
     [[ $out == "ok $changes "* ]] || fail "большой файл: $out, правок $changes"
     echo "     чтение подряд — ${out##* } с; $(console metrics | grep '^db_' | tr '\n' ' ')"
     clean
@@ -242,14 +254,16 @@ part_big() {
 
 # Доля кэша — 1/8 памяти (2 ГБ — 250 МиБ), файл — в полтора раза больше.
 part_cache() {
-    local size=384 before again held kept
+    local size=384 before again held kept first
     out=$(get "/big?op=fill&mib=$size" 1200) || fail "большой файл: $out"
     out=$(get "/big?op=check&mib=$size" 1200) || fail "первое чтение: $out"
     [[ $out == "ok 0 "* ]] || fail "первое чтение: $out"
-    before=$(metric db_reads)
+    before=$(metric db_reads) first=$(disk_mib read)
     out=$(get "/big?op=check&mib=$size" 1200) || fail "второе чтение: $out"
     [[ $out == "ok 0 "* ]] || fail "второе чтение: $out"
     again=$(($(metric db_reads) - before)) held=$(metric db_cache_bytes)
+    first=$(($(disk_mib read) - first))
+    ((first <= size / 100)) || fail "/proc/self/io: второе чтение — $first МиБ с диска"
     ((again < size * 256 / 100)) || fail "второе чтение взяло с диска $again страниц из $((size * 256)), в кэше $((held >> 20)) МиБ"
     # Память нужна программе: 1400 МиБ с кэшем и кучей не помещаются, оставив
     # свободной 1/8. Кэш отдаёт своё, программа и ядро живы.

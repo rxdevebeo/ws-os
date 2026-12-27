@@ -488,6 +488,7 @@ pub unsafe fn syscall(
             metrics::USER_SYSCALLS.inc();
             metrics::AP_SYSCALLS.inc();
             proc.syscalls.count(nr);
+            proc.io.done(nr, ret);
             if nr == SYS_SCHED_YIELD {
                 Outcome::Yield
             } else {
