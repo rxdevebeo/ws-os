@@ -703,8 +703,9 @@ impl wsos_gateway::Env for Env {
             .any(|p| p.port == Some(target) && p.process.files)
     }
 
-    fn stored(&self, _: u16, path: &str) -> Option<accel::Found<File>> {
-        assets::stored(&self.client, path)
+    /// Путь ядро прочло в том же ответе само: слову процесса оно не верит.
+    fn stored(&self, up: &Channel, _: &str) -> Result<Option<accel::Found<File>>, Stop> {
+        assets::stored(&self.client, up.fd())
     }
 
     async fn send_file<W: Write>(
@@ -815,6 +816,15 @@ impl wsos_gateway::Env for Env {
     }
 
     fn idle_put(&self, port: u16, up: Channel, had_body: bool) {
+        // Каналу, где ядро больше не верит ответам (`wsos_http1::Exchanges`),
+        // файлов `/files` не дадут: следующий запрос возьмёт новый.
+        let programs = &self.client.setup.manifest.programs;
+        let stores = |p: &wsos_manifest::Program| {
+            p.process.files && p.port.is_some_and(|base| (base..base + p.instances).contains(&port))
+        };
+        if programs.iter().any(stores) && (had_body || !up.is_believed()) {
+            return;
+        }
         // Программа ответила, не забрав тело: его остаток она прочла бы как
         // начало следующего, чужого запроса.
         if had_body && !up.all_taken() {

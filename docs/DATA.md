@@ -118,7 +118,8 @@ files_count = 100000
   ```
 
   The gateway sends it from the disk, with ranges and `ETag`; the program is free
-  at once.
+  at once. The kernel opens only the file that the program itself named in this
+  answer, so a captured gateway process cannot read the other files.
 - The gateway accepts bodies up to 64 MiB; raise `client_max_body_size` for larger
   uploads.
 - A page with dozens of pictures can exceed 20 requests per second from one

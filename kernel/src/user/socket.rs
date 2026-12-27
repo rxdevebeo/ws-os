@@ -553,6 +553,25 @@ impl Socket {
         self
     }
 
+    /// Канал к программе, чьи файлы лежат в области `area`: ядро следит за её
+    /// ответами. Только после [`Self::linked`].
+    pub fn watched(mut self, area: String) -> Self {
+        if let Some(link) = &mut self.link {
+            link.watch = Some(ring3::Watch::new(area));
+        }
+        self
+    }
+
+    /// Канал, за которым следит ядро, читают и пишут только через
+    /// [`ring3::transfer`]: обычный вызов прошёл бы мимо счёта ответов, и
+    /// взломанный процесс HTTP выдал бы тело ответа за его начало.
+    fn unwatched(&self) -> Result<(), i64> {
+        match &self.link {
+            Some(link) if link.watch.is_some() => Err(-files::EBADF),
+            _ => Ok(()),
+        }
+    }
+
     pub fn link(&self) -> Option<&ring3::Link> {
         self.link.as_ref()
     }
@@ -1269,6 +1288,7 @@ impl Socket {
     }
 
     fn recv_from_inner(&self, out: &mut [u8], peek: bool) -> Result<(usize, Option<Addr>), i64> {
+        self.unwatched()?;
         if let State::Interfaces { ref mut reply, .. } = *self.state.lock() {
             if reply.is_empty() {
                 return Err(-EAGAIN);
@@ -1421,6 +1441,7 @@ impl Socket {
         max: usize,
         take: impl FnMut(&[u8], usize) -> bool,
     ) -> Result<usize, i64> {
+        self.unwatched()?;
         self.take_connect_error()?;
         if let State::Pipe { ref end } = *self.state.lock() {
             return match end.read_with(max, take) {
@@ -1467,6 +1488,7 @@ impl Socket {
         len: usize,
         put: impl FnMut(&mut [u8], usize) -> bool,
     ) -> Result<usize, i64> {
+        self.unwatched()?;
         self.take_connect_error()?;
         let meter = self.meter.lock().clone();
         let r = self.metered(meter, len, false, |n| {
@@ -1605,6 +1627,7 @@ impl Socket {
     }
 
     fn send_to_inner(&self, data: &[u8], to: Option<Addr>) -> Result<usize, i64> {
+        self.unwatched()?;
         let asked = match *self.state.lock() {
             State::Interfaces { ref mut reply, ref mut links } => {
                 Some(super::ifaddrs::reply(data, links).map(|r| *reply = r))
@@ -1758,6 +1781,7 @@ impl Socket {
         max: usize,
         mut fill: impl FnMut(&mut [u8], usize) -> Result<usize, i64>,
     ) -> Result<usize, i64> {
+        self.unwatched()?;
         // UDP — через `send_to`, который сам берёт `state`: под локом ниже
         // это был бы повторный захват своего же лока — паника ядра на
         // `sendfile` в UDP-сокет (LockBud, 13 декабря 2026).

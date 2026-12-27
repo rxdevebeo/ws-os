@@ -64,7 +64,7 @@ A program connects only where `outbound` allows:
 | `"dns"` | Ask DNS, only for names in the rules of this program |
 | `"api.example.com:443"` | Addresses that DNS gave for this name; needs `"dns"` |
 | `"192.0.2.10:5432"`, `"192.0.2.0/24:5432"`, `"[2001:db8::/32]:443"` | An address or a network |
-| `"*:443"` | Any public address at this port |
+| `"*:443"`, `"0.0.0.0/0:443"` | Any public address at this port |
 | `"dns:*"` | Ask DNS for any name |
 | `"10.0.0.5:5432@private"` | In a private network |
 
@@ -72,6 +72,10 @@ A program connects only where `outbound` allows:
   names the address.
 - Broad rules never lead to loopback, link-local addresses or the metadata service
   of the cloud. Those need an exact rule.
+- Broad rules do not lead to private addresses either: `10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`. Name the address,
+  its network or its DNS name: `"10.0.0.5:5432"`, `"10.0.0.0/8:5432"`,
+  `"db.internal.example:5432"`.
 - `"*:443"` together with `"dns:*"` lets a captured program send data anywhere.
   Use names, or the [outbound gateway](technical/EGRESS.md) for addresses that
   users enter.

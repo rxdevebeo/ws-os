@@ -189,7 +189,9 @@ ssh HOST budgets
 ### Sharing data and code
 
 - `data = "app"` gives a program or job the `/data`, `/files` and `/db` of `app`.
-  `data_read_only = true` only for reading.
+  `data_read_only = true` only for reading. A reader that maps a file with holes
+  into memory pays for the pages of the holes from its own `tmp_mib`. At that limit
+  the kernel stops the reader.
 - `code = ["/app/shop"]` hides files of the release from other programs.
 - `writable = ["/app/cache"]` is a private writable copy of a directory of the
   release, fresh on every start. For frameworks that insist on writing next to

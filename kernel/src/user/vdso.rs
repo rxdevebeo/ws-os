@@ -393,7 +393,7 @@ fn file() -> Option<Arc<MemFile>> {
         let mut data = vec![0u8; 2 * PAGE_SIZE as usize];
         data[PAGE_SIZE as usize..].copy_from_slice(&image());
         let file = MemFile::new(&data).ok()?;
-        write_vvar(file.frame_for_map(0)?);
+        write_vvar(file.frame_for_map(0, None)?);
         *f = Some(file);
     }
     f.clone()
@@ -403,7 +403,7 @@ fn file() -> Option<Arc<MemFile>> {
 /// запрещены: страницу пишет только CPU 0 (и первый запуск программы).
 pub fn update() {
     let file = FILE.lock().clone();
-    if let Some(phys) = file.and_then(|f| f.frame_for_map(0)) {
+    if let Some(phys) = file.and_then(|f| f.frame_for_map(0, None)) {
         write_vvar(phys);
     }
 }
@@ -427,12 +427,12 @@ pub fn map(space: &mut AddressSpace) -> Result<u64, VmError> {
     space.add_vma_file(
         vvar,
         read,
-        Some((Backing::Shared(SharedMap::new(file.clone(), false)), 0)),
+        Some((Backing::Shared(SharedMap::new(file.clone(), false, None)), 0)),
     )?;
     space.add_vma_file(
         elf,
         exec,
-        Some((Backing::Shared(SharedMap::new(file, false)), PAGE_SIZE)),
+        Some((Backing::Shared(SharedMap::new(file, false, None)), PAGE_SIZE)),
     )?;
     Ok(elf.start())
 }

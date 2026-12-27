@@ -117,6 +117,9 @@ struct Pages {
     frozen: Option<Box<Frozen>>,
     /// Кадров у файла, вместе с листьями.
     held: u64,
+    /// Кто и сколько из них оплатил вместо владельца: дыры, которые заполнило
+    /// чтение чужой программы через отображение ([`GUEST`]).
+    guests: Vec<(Owner, u64)>,
     /// Усечение ещё не убрало страницы за концом файла до этой (0 — убрало):
     /// в них прежние данные, и вырасти поверх них файл не должен.
     tail: u64,
@@ -199,6 +202,20 @@ enum Owner {
     Data(Arc<DataOwner>),
 }
 
+impl Owner {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Owner::Tmp(a), Owner::Tmp(b)) => Arc::ptr_eq(a, b),
+            (Owner::Data(a), Owner::Data(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Счёт программы, которая чужой файл только читает ([`MemFile::reader`]).
+#[derive(Clone)]
+pub struct Reader(Owner);
+
 const PAGE: u64 = crate::memory::PAGE_SIZE;
 const LEAF_ENTRIES: u64 = PAGE / 8;
 /// Страниц за один вызов [`MemFile::count_data`]: он держит замок файла.
@@ -207,6 +224,17 @@ const COUNT_STEP: u64 = 1024;
 const PIECE: u64 = LEAF_ENTRIES;
 /// Файл с таким числом листьев и меньше освобождается сразу.
 const SMALL_LEAVES: usize = 1;
+
+/// Метка в листе и в каталоге листьев: кадр оплатил не владелец файла, а
+/// читатель из [`Pages::guests`]. Адреса кадров кратны странице, младший бит
+/// свободен. Без неё программа с правом только читать чужие данные съедала бы
+/// чужую квоту, проходя по дырам файла.
+const GUEST: u64 = 1;
+
+/// Кадр записи листа или каталога, без метки.
+fn frame_of(entry: u64) -> u64 {
+    entry & !GUEST
+}
 
 fn page_ptr(frame: u64) -> *mut u8 {
     crate::memory::phys_to_virt(frame) as *mut u8
@@ -230,14 +258,19 @@ fn zeroed_frame(owner: Option<&Owner>) -> Result<u64, i64> {
     Ok(frame)
 }
 
-/// Кадров в листе, вместе с ним самим.
-fn leaf_frames(leaf: u64) -> u64 {
+/// Кадров в листе вместе с ним самим: `(всего, из них оплатили читатели)`.
+fn leaf_frames(leaf: u64) -> (u64, u64) {
     if leaf == 0 {
-        return 0;
+        return (0, 0);
     }
-    // SAFETY: лист принадлежит вызывающему, индекс внутри листа.
-    let used = (0..LEAF_ENTRIES).filter(|&i| unsafe { leaf_slot(leaf, i).read() } != 0);
-    1 + used.count() as u64
+    let mut count = (1, leaf & GUEST);
+    for i in 0..LEAF_ENTRIES {
+        // SAFETY: лист принадлежит вызывающему, индекс внутри листа.
+        let entry = unsafe { leaf_slot(frame_of(leaf), i).read() };
+        count.0 += u64::from(entry != 0);
+        count.1 += entry & GUEST;
+    }
+    count
 }
 
 impl Pages {
@@ -291,13 +324,69 @@ impl Pages {
     fn get(&self, index: u64) -> u64 {
         match self.leaves.get((index / LEAF_ENTRIES) as usize) {
             // SAFETY: лист принадлежит файлу, индекс внутри листа.
-            Some(&leaf) if leaf != 0 => unsafe { leaf_slot(leaf, index % LEAF_ENTRIES).read() },
+            Some(&leaf) if leaf != 0 => unsafe {
+                frame_of(leaf_slot(frame_of(leaf), index % LEAF_ENTRIES).read())
+            },
             _ => 0,
         }
     }
 
+    /// Новый обнулённый кадр файла для записи листа или каталога. Платит
+    /// `payer`, а без него — владелец.
+    fn new_frame(&mut self, payer: Option<&Owner>) -> Result<u64, i64> {
+        let Some(payer) = payer else {
+            let frame = zeroed_frame(self.owner.as_ref())?;
+            self.held += 1;
+            return Ok(frame);
+        };
+        let at = match self.guests.iter().position(|(o, _)| o.same(payer)) {
+            Some(at) => at,
+            None => {
+                self.guests.try_reserve(1).map_err(|_| -ENOSPC)?;
+                self.guests.push((payer.clone(), 0));
+                self.guests.len() - 1
+            }
+        };
+        let frame = zeroed_frame(Some(payer))?;
+        self.held += 1;
+        self.guests[at].1 += 1;
+        Ok(frame | GUEST)
+    }
+
+    /// Кадр `entry`, оплаченный читателем, понадобился владельцу: платит он.
+    fn take_over(&mut self, entry: u64) -> Result<u64, i64> {
+        if entry & GUEST != 0 {
+            reserve(PAGE, self.owner.as_ref())?;
+            self.repay(1);
+        }
+        Ok(frame_of(entry))
+    }
+
+    /// Возвращает читателям `frames` кадров. Чей именно кадр, лист не помнит:
+    /// сходится общее число.
+    fn repay(&mut self, mut frames: u64) {
+        while frames > 0
+            && let Some((payer, paid)) = self.guests.last_mut()
+        {
+            let n = frames.min(*paid);
+            *paid -= n;
+            frames -= n;
+            release(n * PAGE, Some(payer));
+            if *paid == 0 {
+                self.guests.pop();
+            }
+        }
+    }
+
+    /// Файл отдал `frames` кадров, из них `guests` оплатили читатели.
+    fn gave_back(&mut self, frames: u64, guests: u64) {
+        self.held -= frames;
+        self.repay(guests);
+        release((frames - guests) * PAGE, self.owner.as_ref());
+    }
+
     /// Место кадра страницы `index` в листе; листа ещё нет — появится.
-    fn slot(&mut self, index: u64) -> Result<*mut u64, i64> {
+    fn slot(&mut self, index: u64, payer: Option<&Owner>) -> Result<*mut u64, i64> {
         if index >= mem_limit() / PAGE {
             return Err(-EFBIG);
         }
@@ -312,51 +401,58 @@ impl Pages {
             self.leaves.resize(dir + 1, 0);
         }
         if self.leaves[dir] == 0 {
-            self.leaves[dir] = zeroed_frame(self.owner.as_ref())?;
-            self.held += 1;
+            self.leaves[dir] = self.new_frame(payer)?;
+        } else if payer.is_none() {
+            self.leaves[dir] = self.take_over(self.leaves[dir])?;
         }
-        Ok(leaf_slot(self.leaves[dir], index % LEAF_ENTRIES))
+        Ok(leaf_slot(frame_of(self.leaves[dir]), index % LEAF_ENTRIES))
     }
 
     /// Кадр страницы `index` на запись: страница считается изменённой.
     fn frame_mut(&mut self, index: u64) -> Result<u64, i64> {
-        let slot = self.slot(index)?;
+        let slot = self.slot(index, None)?;
         self.preserve(index);
         self.mark(index);
-        self.filled(slot)
+        self.filled(slot, None)
     }
 
     /// Кадр из места листа; дыра заполняется новым обнулённым кадром.
-    fn filled(&mut self, slot: *mut u64) -> Result<u64, i64> {
+    fn filled(&mut self, slot: *mut u64, payer: Option<&Owner>) -> Result<u64, i64> {
         // SAFETY: лист принадлежит файлу, индекс внутри листа.
-        let mut frame = unsafe { slot.read() };
-        if frame == 0 {
-            frame = zeroed_frame(self.owner.as_ref())?;
-            self.held += 1;
+        let old = unsafe { slot.read() };
+        let entry = match payer {
+            _ if old == 0 => self.new_frame(payer)?,
+            None => self.take_over(old)?,
+            Some(_) => old,
+        };
+        if entry != old {
             // SAFETY: как выше.
-            unsafe { slot.write(frame) };
+            unsafe { slot.write(entry) };
         }
-        Ok(frame)
+        Ok(frame_of(entry))
     }
 
     /// Освобождает кадры листа `dir` с места `start`; с нулевого — и сам лист.
     fn free_leaf(&mut self, dir: usize, start: u64) {
-        let leaf = self.leaves[dir];
-        if leaf == 0 {
+        let entry = self.leaves[dir];
+        if entry == 0 {
             return;
         }
-        let mut freed = 0;
+        let leaf = frame_of(entry);
+        let (mut freed, mut guests) = (0, 0);
         for i in start..LEAF_ENTRIES {
             let slot = leaf_slot(leaf, i);
             // SAFETY: лист принадлежит файлу, индекс внутри листа.
-            let frame = unsafe { slot.read() };
-            if frame != 0 {
+            let entry = unsafe { slot.read() };
+            if entry != 0 {
+                let frame = frame_of(entry);
                 let index = dir as u64 * LEAF_ENTRIES + i;
                 let frozen = self.frozen.as_mut().filter(|f| f.wants(index));
                 if !frozen.is_some_and(|f| f.save(index, frame)) {
                     crate::memory::free_frame(frame);
                 }
                 freed += 1;
+                guests += entry & GUEST;
                 // SAFETY: как выше.
                 unsafe { slot.write(0) };
             }
@@ -364,10 +460,10 @@ impl Pages {
         if start == 0 {
             crate::memory::free_frame(leaf);
             freed += 1;
+            guests += entry & GUEST;
             self.leaves[dir] = 0;
         }
-        self.held -= freed;
-        release(freed * PAGE, self.owner.as_ref());
+        self.gave_back(freed, guests);
     }
 
     /// Убирает порцию того, что усечение оставило за концом файла: кадры
@@ -425,15 +521,15 @@ impl Pages {
                 0 => core::mem::take(&mut self.leaves),
                 _ => self.leaves.split_off(whole),
             };
-            let frames = match whole {
-                0 => self.held,
-                _ => gone.iter().map(|&leaf| leaf_frames(leaf)).sum(),
+            let (frames, guests) = match whole {
+                0 => (self.held, self.guests.iter().map(|g| g.1).sum()),
+                _ => gone.iter().fold((0, 0), |sum, &leaf| {
+                    let (all, guests) = leaf_frames(leaf);
+                    (sum.0 + all, sum.1 + guests)
+                }),
             };
             match buried::put(gone) {
-                Ok(()) => {
-                    self.held -= frames;
-                    release(frames * PAGE, self.owner.as_ref());
-                }
+                Ok(()) => self.gave_back(frames, guests),
                 Err(mut gone) => self.leaves.append(&mut gone),
             }
         }
@@ -484,6 +580,7 @@ impl MemFile {
                     owner: None,
                     frozen: None,
                     held: 0,
+                    guests: Vec::new(),
                     tail: 0,
                 },
             ),
@@ -950,8 +1047,10 @@ impl MemFile {
     }
 
     /// Кадр страницы `index` для MAP_SHARED: дыра заполняется. `None` —
-    /// страница за концом файла или нет памяти.
-    pub fn frame_for_map(&self, index: u64) -> Option<u64> {
+    /// страница за концом файла или нет памяти. За новый кадр платит `payer`:
+    /// отображение, которое может писать, — счёт владельца (`None`), чужое на
+    /// чтение — свой ([`MemFile::reader`]).
+    pub fn frame_for_map(&self, index: u64, payer: Option<&Reader>) -> Option<u64> {
         let mut pages = self.pages.lock();
         if index * PAGE >= pages.len {
             return None;
@@ -959,8 +1058,22 @@ impl MemFile {
         // Здесь страницу только отображают, без права записи: изменённой её
         // сделает запись (`mark_pages`). Иначе чтение чужого файла заставляло
         // бы записывать его на диск заново.
-        let slot = pages.slot(index).ok()?;
-        pages.filled(slot).ok()
+        let payer = payer.map(|r| &r.0);
+        let slot = pages.slot(index, payer).ok()?;
+        pages.filled(slot, payer).ok()
+    }
+
+    /// Кто платит за дыры, которые заполнит отображение только на чтение у
+    /// процесса с областью `area` (`None` — вне манифеста) и счётом `tmp`.
+    /// Ответ `None` — владелец файла: процесс и есть он. `guest` — чужую
+    /// область процесс только читает.
+    pub fn reader(&self, area: Option<&str>, guest: bool, tmp: &Arc<TmpOwner>) -> Option<Reader> {
+        let own = match &self.pages.lock().owner {
+            Some(Owner::Data(o)) => area.is_none_or(|a| o.area == a) && !guest,
+            Some(Owner::Tmp(o)) => Arc::ptr_eq(o, tmp),
+            None => true,
+        };
+        (!own).then(|| Reader(Owner::Tmp(tmp.clone())))
     }
 
     /// Пустой файл под `/tmp` — учитывать в пределе `/tmp` и в счёте
@@ -979,7 +1092,8 @@ impl MemFile {
         if pages.owner.is_some() {
             return;
         }
-        owner.used.fetch_add(pages.held * PAGE, Ordering::Relaxed);
+        let guests: u64 = pages.guests.iter().map(|g| g.1).sum();
+        owner.used.fetch_add((pages.held - guests) * PAGE, Ordering::Relaxed);
         pages.owner = Some(Owner::Data(owner.clone()));
     }
 

@@ -116,6 +116,28 @@ pub fn plan(c: &Cpu) -> Plan {
         gaps.push("branch prediction of the kernel is not isolated from programs (Spectre v2)");
         Ibrs::None
     };
+    if intel {
+        // Программа не подставляет адреса, но подбирает историю переходов, и
+        // косвенный переход ядра идёт по чужой записи предсказателя. BHI_NO —
+        // бит 20, ITS_NO — 62.
+        if ibrs == Ibrs::Enhanced && !bit(c.leaf7_2_edx, 4) && !cap(c.arch, 20) {
+            gaps.push("no BHI_DIS_S: branch history of a program reaches the kernel (BHI)");
+        }
+        const ITS: [u32; 11] =
+            [0x55, 0x6a, 0x6c, 0x7d, 0x7e, 0x8c, 0x8d, 0x8e, 0x9e, 0xa5, 0xa7];
+        if ibrs == Ibrs::Enhanced && c.family == 6 && ITS.contains(&c.model) && !cap(c.arch, 62) {
+            gaps.push("indirect jumps of the kernel can use a wrong prediction (ITS)");
+        }
+    } else {
+        // BTC_NO — 8000_0008 EBX[29], SRSO_NO — 8000_0021 EAX[29]. IBRS
+        // предсказания возвратов не закрывает.
+        if matches!(c.family, 0x15..=0x18) && !bit(c.ext8_ebx, 29) {
+            gaps.push("a program can steer returns of the kernel (Retbleed)");
+        }
+        if matches!(c.family, 0x17..=0x19) && !bit(c.ext21_eax, 29) {
+            gaps.push("a program can steer returns of the kernel (SRSO)");
+        }
+    }
     let (ibpb, stibp) = if intel {
         (bit(c.leaf7_edx, 26), bit(c.leaf7_edx, 27))
     } else {
@@ -148,6 +170,10 @@ pub fn plan(c: &Cpu) -> Plan {
         }
         clears && !immune
     };
+
+    if verw && c.smt {
+        gaps.push("two programs can share a processor core at the same time: clearing buffers does not separate them (MDS, TSA)");
+    }
 
     Plan {
         ibrs,

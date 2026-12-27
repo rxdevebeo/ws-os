@@ -8,7 +8,7 @@ use crate::{Env, Stop, Write, files, write_all};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
-use wsos_http1::{Request, Response};
+use wsos_http1::{Request, Response, redirect_path};
 
 const HEADER: &[u8] = b"x-accel-redirect";
 
@@ -28,29 +28,12 @@ pub struct Send<F> {
 }
 
 /// Путь из заголовка ответа: `None` — заголовка нет, `Some(None)` — не путь.
-/// Как у nginx, `%XX` раскрываются, а `?` и дальше отбрасывается.
+/// Разбор значения — [`redirect_path`].
 pub(crate) fn path(response: &Response, head: &[u8]) -> Option<Option<String>> {
     let (_, value) = response
         .fields(head)
         .find(|(n, _)| n.eq_ignore_ascii_case(HEADER))?;
-    Some(decode(value.trim_ascii()))
-}
-
-fn decode(value: &[u8]) -> Option<String> {
-    let value = value.split(|&b| b == b'?').next()?;
-    let mut out = Vec::with_capacity(value.len());
-    let mut rest = value.iter();
-    while let Some(&b) = rest.next() {
-        out.push(match b {
-            b'%' => {
-                let mut digit = || char::from(*rest.next()?).to_digit(16);
-                (digit()? * 16 + digit()?) as u8
-            }
-            b => b,
-        });
-    }
-    let path = String::from_utf8(out).ok()?;
-    (path.starts_with('/') && !path.contains('\0')).then_some(path)
+    Some(redirect_path(value.trim_ascii()))
 }
 
 /// Поле ответа программы, которое к файлу не относится: длину, теги и
@@ -94,7 +77,7 @@ pub(crate) fn answer<F>(
     let mut name = None;
     for (n, v) in response.fields(head) {
         if n.eq_ignore_ascii_case(HEADER) {
-            name = decode(v.trim_ascii());
+            name = redirect_path(v.trim_ascii());
         }
         if !replaced(n) {
             extra.extend_from_slice(n);
@@ -139,11 +122,11 @@ mod tests {
 
     #[test]
     fn path_is_decoded_like_nginx() {
-        assert_eq!(decode(b"/files/a%20b?x=1").as_deref(), Some("/files/a b"));
-        assert_eq!(decode("/files/ж".as_bytes()).as_deref(), Some("/files/ж"));
-        assert_eq!(decode(b"/files/%D0%B6").as_deref(), Some("/files/ж"));
+        assert_eq!(redirect_path(b"/files/a%20b?x=1").as_deref(), Some("/files/a b"));
+        assert_eq!(redirect_path("/files/ж".as_bytes()).as_deref(), Some("/files/ж"));
+        assert_eq!(redirect_path(b"/files/%D0%B6").as_deref(), Some("/files/ж"));
         for bad in [&b"files/a"[..], b"/a%2", b"/a%zz", b"/a%00", b"/%ff", b""] {
-            assert_eq!(decode(bad), None, "{bad:?}");
+            assert_eq!(redirect_path(bad), None, "{bad:?}");
         }
     }
 

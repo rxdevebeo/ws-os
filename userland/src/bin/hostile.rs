@@ -15,6 +15,10 @@
 //!   hostile-tf   — флаг TF через popfq: #DB в кольце 3 (находка 1);
 //!   hostile-rsp  — push с неканоническим rsp: #SS в кольце 3 (находка 1);
 //!   hostile-sig  — обработчик сигнала по неканоническому адресу (находка 2);
+//!   hostile-dig, hostile-holes, hostile-fill — чужая квота /data
+//!                  (tools/test-isolation.sh): владелец создаёт файл из дыр,
+//!                  программа с правом только читать заполняет их через
+//!                  отображение, владелец проверяет, что его место цело;
 //!   hostile-sigret — rt_sigreturn с неканоническим rsp в кадре (А2);
 //!   hostile-refault — обработчик SIGSEGV сбрасывает себя и повторяет сигнал
 //!                  (так падают Python, Node и Go): в отчёте о завершении
@@ -128,6 +132,9 @@ extern "C" fn main(stack: *const usize) -> ! {
         b"hostile-offset" => offset_overflow(),
         b"hostile-flags" => user_flags(),
         b"hostile-sigret" => bad_sigreturn_rsp(),
+        b"hostile-dig" => dig(),
+        b"hostile-holes" => holes(),
+        b"hostile-fill" => fill_own(),
         _ => errors(),
     }
 }
@@ -283,6 +290,13 @@ fn overflows(fd: usize) {
             0,
         );
         check(r == -EINVAL, b"MAP_FIXED across the user half: EINVAL");
+        // Рост отображения, которое стоит у последнего допустимого смещения.
+        let edge = (i64::MAX as usize & !0xfff) - 0x1000;
+        let at = syscall6(SYS_MMAP, 0, 0x1000, PROT_READ, MAP_PRIVATE, fd, edge);
+        check(at > 0, b"mmap at the last file offset");
+        let r = syscall6(SYS_MREMAP, at as usize, 0x1000, 0x10_0000, 1, 0, 0);
+        check(r == -EINVAL, b"mremap past the last file offset: EINVAL");
+        syscall3(SYS_MUNMAP, at as usize, 0x1000, 0);
         let r = syscall3(SYS_MPROTECT, 0x1000, HUGE, PROT_READ);
         check(r == -ENOMEM, b"mprotect with wrapping length: ENOMEM");
         let r = syscall3(SYS_MADVISE, 0x1000, HUGE, MADV_DONTNEED);
@@ -2244,6 +2258,74 @@ extern "C" fn reraise(_sig: usize) {
     // SAFETY: как выше.
     unsafe { syscall3(SYS_TGKILL, pid, pid, SIGSEGV) };
     write(1, b"not reached after re-raise\n");
+    exit(0)
+}
+
+/// Страниц в файле из дыр: вдвое больше `data_mib` владельца.
+const HOLES: usize = 4096;
+const HOLES_FILE: &core::ffi::CStr = c"/data/holes";
+
+fn open_or_die(path: &core::ffi::CStr, flags: usize) -> usize {
+    // SAFETY: путь — строка с нулём в конце.
+    let fd = unsafe { syscall3(SYS_OPEN, path.as_ptr() as usize, flags, 0o600) };
+    check(fd >= 0, b"open the file in /data");
+    fd as usize
+}
+
+fn dig() -> ! {
+    let fd = open_or_die(HOLES_FILE, O_RDWR | O_CREAT);
+    // SAFETY: только номер файла и длина.
+    let r = unsafe { syscall3(SYS_FTRUNCATE, fd, HOLES * 4096, 0) };
+    check(r == 0, b"a file of holes");
+    exit(0)
+}
+
+/// Читает дыры чужого файла: платит читатель, и на пределе его `tmp_mib` ядро
+/// его завершает.
+fn holes() -> ! {
+    let fd = open_or_die(HOLES_FILE, O_RDONLY);
+    // SAFETY: новое отображение файла, чтение в его пределах.
+    unsafe {
+        let at = syscall6(SYS_MMAP, 0, HOLES * 4096, PROT_READ, MAP_SHARED, fd, 0);
+        check(at > 0, b"map the file of holes");
+        for page in 0..HOLES {
+            ((at as usize + page * 4096) as *const u8).read_volatile();
+            if page % 256 == 255 {
+                write(1, b"holes: one more MiB\n");
+            }
+        }
+    }
+    check(false, b"holes: the reader pays for the pages");
+    exit(1)
+}
+
+/// Пишет по байту в страницу, пока есть место: сколько страниц поместилось.
+fn pages_until_full(fd: usize) -> usize {
+    for page in 0..HOLES {
+        // SAFETY: буфер из одного байта.
+        let r = unsafe {
+            syscall6(SYS_PWRITE64, fd, b"x".as_ptr() as usize, 1, page * 4096, 0, 0)
+        };
+        if r != 1 {
+            check(r == -28, b"fill: ENOSPC at the limit");
+            return page;
+        }
+    }
+    HOLES
+}
+
+/// `data_mib = 8` — 2048 страниц вместе с листьями и прочими файлами области.
+fn fill_own() -> ! {
+    let own = |n: usize| (1900..2048).contains(&n);
+    let (other, dug) = (open_or_die(c"/data/other", O_RDWR | O_CREAT), open_or_die(HOLES_FILE, O_RDWR));
+    // SAFETY: только номер файла и длина.
+    let empty = |fd: usize| unsafe { syscall3(SYS_FTRUNCATE, fd, 0, 0) } == 0;
+    check(own(pages_until_full(other)), b"fill: the reader took nothing");
+    check(empty(other), b"fill: empty the other file");
+    // Страницы, которые оплатил читатель, при записи переходят к владельцу.
+    check(own(pages_until_full(dug)), b"fill: written pages are paid by the owner");
+    check(empty(dug) && own(pages_until_full(other)), b"fill: the place came back");
+    check(empty(other), b"fill: empty the other file again");
     exit(0)
 }
 

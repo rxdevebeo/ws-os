@@ -115,16 +115,21 @@ impl Usage {
     }
 }
 
+/// Ступень свободной памяти машины для программ.
+const FREE_STEP: u64 = 64 << 20;
+
 impl Process {
     /// Память, которую видит процесс (`sysinfo`, `/proc/meminfo`), байт:
     /// всего и свободно. Предел процесса меньше памяти машины — показан он:
     /// по этим числам рантаймы выбирают размер кучи и собирают мусор, не
-    /// дойдя до отказа в странице.
+    /// дойдя до отказа в странице. Свободное у машины — ступенями: точное число
+    /// показывало бы программе, что делают соседи.
     pub fn memory(&self) -> (u64, u64) {
         let (total, free) = crate::memory::usage();
         if self.policy.is_unrestricted() {
             return (total, free);
         }
+        let free = free / FREE_STEP * FREE_STEP;
         match self.space.lock().pages() {
             (_, 0) => (total, free),
             (used, limit) => (

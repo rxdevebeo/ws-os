@@ -89,6 +89,11 @@ const TURN_US: u64 = 2_000;
 
 pub struct CpuBudget {
     name: String,
+    /// Номер, который больше ни у какого счёта не повторится: по нему ядро
+    /// процессора узнаёт смену программы (`speculation::run`). Ни адрес счёта,
+    /// ни [`Self::number`] не годятся: их получает и следующий счёт, и тогда
+    /// предсказатель переходов не сбросился бы.
+    pub id: u64,
     /// Счёт программы или задания манифеста: уходит вместе с именем.
     listed: bool,
     /// Номер счёта: программа в очереди ядер (`runq`). Освобождается со
@@ -139,6 +144,8 @@ const SOURCES: [&str; 4] = ["user", "syscall", "fault", "ap"];
 
 static BUDGETS: IrqMutex<Vec<Arc<CpuBudget>>> = IrqMutex::new("cpu budgets", Vec::new());
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// 0 — программы нет.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Квота по умолчанию, % одного ядра: все ядра без запаса.
 pub fn default_percent() -> u32 {
@@ -177,6 +184,7 @@ pub fn for_policy(policy: &crate::apps::Policy) -> Arc<CpuBudget> {
             None => {
                 let b = Arc::new(CpuBudget {
                     name: policy.name.clone(),
+                    id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                     listed: policy.manifest.is_some() && !policy.is_http() && !policy.is_ssh(),
                     number: (0..u8::MAX)
                         .find(|n| all.iter().all(|b| b.number != *n))

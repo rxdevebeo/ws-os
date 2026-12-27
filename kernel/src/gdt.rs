@@ -115,6 +115,24 @@ pub unsafe fn load(t: &'static mut CpuTables, stacks: Stacks) {
         ES::set_reg(data);
         load_tss(tss);
     }
+    close_old_entries();
+}
+
+/// Входы и таблицы, которыми ядро не пользуется, — в нули: прошивка и
+/// загрузчик могли их оставить. `sysenter` из программы в длинном режиме Intel
+/// вёл бы по этим регистрам в кольцо 0; локальная таблица дескрипторов дала бы
+/// программе чужие сегменты.
+fn close_old_entries() {
+    const SYSENTER: core::ops::Range<u32> = 0x174..0x177;
+    // SAFETY: пустая LDT; регистры есть у процессора с SEP (CPUID.1 EDX[11]).
+    unsafe {
+        core::arch::asm!("lldt {0:x}", in(reg) 0u16, options(nostack, preserves_flags));
+        if core::arch::x86_64::__cpuid(1).edx & 1 << 11 != 0 {
+            for msr in SYSENTER {
+                x86_64::registers::model_specific::Msr::new(msr).write(0);
+            }
+        }
+    }
 }
 
 pub fn init() {

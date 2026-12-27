@@ -6,7 +6,7 @@
 //! выделения под файлы ([`help`]): программа, которая пишет и удаляет без
 //! остановки, не обгонит уборку.
 
-use super::{LEAF_ENTRIES, leaf_slot};
+use super::{LEAF_ENTRIES, frame_of, leaf_slot};
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -57,7 +57,7 @@ impl Buried {
                 return false;
             };
             match file.pop() {
-                Some(leaf) => self.leaf = leaf,
+                Some(leaf) => self.leaf = frame_of(leaf),
                 None => _ = self.files.pop(),
             }
         }
@@ -71,7 +71,7 @@ impl Buried {
         }
         while self.at < LEAF_ENTRIES {
             // SAFETY: лист принадлежит очереди, индекс внутри листа.
-            let frame = unsafe { leaf_slot(self.leaf, self.at).read() };
+            let frame = frame_of(unsafe { leaf_slot(self.leaf, self.at).read() });
             self.at += 1;
             if frame != 0 {
                 return Some(frame);

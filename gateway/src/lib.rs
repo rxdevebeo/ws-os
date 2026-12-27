@@ -499,9 +499,14 @@ pub trait Env {
     fn stores(&self, _target: u16) -> bool {
         false
     }
-    /// Файл хранилища программы по пути из заголовка; `None` — нет такого.
-    fn stored(&self, _target: u16, _path: &str) -> Option<accel::Found<Self::File>> {
-        None
+    /// Файл хранилища программы по пути из её последнего ответа в канале `up`;
+    /// `None` — нет такого, ошибка — сейчас не узнать.
+    fn stored(
+        &self,
+        _up: &Self::Up,
+        _path: &str,
+    ) -> Result<Option<accel::Found<Self::File>>, Stop> {
+        Ok(None)
     }
     /// Шлёт заголовок и за ним байты файла. После заголовка ошибка диска —
     /// только обрыв соединения.
@@ -1599,7 +1604,6 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                     client,
                     flight: &mut flight,
                     long: &mut long,
-                    target,
                     asked: asked.as_deref(),
                     send: &mut send,
                     spare: fallback.is_some(),
@@ -1720,8 +1724,6 @@ struct Flow<'a, E: Env> {
     flight: &'a mut Option<E::Flight>,
     /// Место долгого ответа.
     long: &'a mut Option<E::Slot>,
-    /// Порт программы.
-    target: u16,
     /// Заголовок запроса, если у программы есть хранилище файлов.
     asked: Option<&'a [u8]>,
     /// Ответ файлом хранилища вместо ответа программы.
@@ -2048,7 +2050,10 @@ async fn exchange<E: Env, R: Read, W: Write>(
         && let Some(path) = accel::path(&response, &ubuf[..end])
     {
         let keep = request.keep_alive && whole_request && !env.should_yield();
-        let found = path.and_then(|p| env.stored(flow.target, &p));
+        let found = match path {
+            Some(path) => env.stored(up, &path)?,
+            None => None,
+        };
         let mut send = accel::answer(request, asked, &response, &ubuf[..end], found);
         site.tag(&mut send.head);
         inject(

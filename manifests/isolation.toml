@@ -10,6 +10,7 @@ command = ["/bin/bun", "/app/volume.js"]
 profile = "bun"
 file_locks = true
 port = 3000
+data_mib = 8
 code = ["/app/volume.js"]
 # Своя копия каталога выпуска: правки видит только app и только до перезапуска.
 writable = ["/etc"]
@@ -26,4 +27,26 @@ profile = "bun"
 file_locks = true
 data = "app"
 data_read_only = true
+console = true
+
+# Чужая квота (userland/src/bin/hostile.rs): dig и fill — от имени app, holes
+# только читает и платит из своих 4 МиБ.
+[job.dig]
+command = ["/bin/hostile-dig"]
+profile = "native"
+data = "app"
+console = true
+
+[job.holes]
+command = ["/bin/hostile-holes"]
+profile = "native"
+data = "app"
+data_read_only = true
+tmp_mib = 4
+console = true
+
+[job.fill]
+command = ["/bin/hostile-fill"]
+profile = "native"
+data = "app"
 console = true
