@@ -179,9 +179,10 @@ echo "ok   data_read_only: задание читает файл app, а 16 сп�
 
 console run dig >/dev/null || fail "dig: $(grep -a 'dig\[' "$log" | tail -2)"
 console run holes >/dev/null && fail "читатель заполнил весь чужой файл"
-mib=$(grep -ac "holes: one more MiB" "$log")
-((mib == 3)) || fail "читатель остановлен на $mib МиБ: $(grep -a 'holes\[' "$log" | tail -3)"
+# Лог идёт в порт позже ответа консоли: сначала дождаться последней строки, потом считать.
 log_has "holes\[[0-9]*\]: killed by signal 9 (SIGKILL): out of memory" || fail "holes: $(grep -a 'holes\[' "$log" | tail -3)"
+mib=$(grep -ac "holes: one more MiB" "$log" || true)
+((mib == 3)) || fail "читатель остановлен на $mib МиБ: $(grep -a 'holes\[' "$log" | tail -3)"
 log_has "holes\[[0-9]*\]: tmp_mib is used up: 4 of 4 MiB" || fail "предел читателя не назван в логе"
 console run fill >/dev/null || fail "fill: $(grep -a 'fill' "$log" | tail -4)"
 echo "ok   за страницы, которые заполнил читатель чужого файла, платит он; место владельца цело"
