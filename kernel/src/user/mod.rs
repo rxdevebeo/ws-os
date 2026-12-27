@@ -27,6 +27,7 @@ mod exhausted;
 pub mod files;
 pub(crate) mod fpu;
 mod futex;
+mod pi;
 pub mod huge;
 mod ifaddrs;
 mod itimer;
@@ -1476,6 +1477,8 @@ pub struct Thread {
     /// `CLONE_CHILD_CLEARTID` / `set_tid_address`: при выходе потока сюда
     /// записывается 0 и будится futex (так ждёт `pthread_join`).
     pub clear_child_tid: u64,
+    /// Голова списка мьютексов потока (`set_robust_list`); 0 — нет.
+    pub robust_list: u64,
     /// Имя потока (`PR_SET_NAME`).
     pub comm: [u8; 16],
     /// Поток вызвал `exit` (только себя).
@@ -1803,6 +1806,7 @@ fn spawn_process(
         },
         fpu,
         clear_child_tid: 0,
+        robust_list: 0,
         comm: comm(name),
         exited: false,
         sig,
@@ -1855,6 +1859,7 @@ pub fn prepare_thread(
         ctx,
         fpu,
         clear_child_tid,
+        robust_list: 0,
         comm: parent.comm,
         exited: false,
         sig,
@@ -2403,6 +2408,16 @@ async fn run_thread(mut t: Thread) {
                 proc.exit_group(-1);
                 break;
             }
+        }
+    }
+    // Мьютексы завершившегося потока: ждущим и в его списке (`pi`).
+    {
+        let mut space = proc.space.lock();
+        pi::inherit(&mut *space, proc.pid, t.tid);
+        if t.robust_list != 0 {
+            pi::bury(&mut *space, t.robust_list, t.tid, |addr| {
+                futex::wake(proc.pid, addr, 1, u32::MAX);
+            });
         }
     }
     // Выход потока: CLONE_CHILD_CLEARTID — 0 и пробуждение ждущих (join).

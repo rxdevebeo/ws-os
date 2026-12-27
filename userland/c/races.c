@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -368,6 +369,126 @@ static void futex_turns(void) {
         FAIL("%lu turns, %lu counted", turn, atomic_load(&done));
 }
 
+/* Мьютекс с наследованием приоритета передаёт ядро: владелец всегда один, а
+ * сигнал без SA_RESTART и вышедший срок не дают ни второго владельца, ни
+ * вечного сна. */
+static pthread_mutex_t handed;
+static pthread_t rivals[THREADS];
+static atomic_int holders, present;
+
+static void on_poke(int sig) { (void)sig; }
+
+static void *pi_side(void *arg) {
+    long mine = (long)arg;
+    rivals[mine] = pthread_self();
+    atomic_fetch_add(&present, 1);
+    while (atomic_load(&present) < THREADS)
+        sched_yield();
+    for (unsigned long i = mine; running(); i++) {
+        if (i % 4 == 3) {
+            struct timespec at;
+            clock_gettime(CLOCK_REALTIME, &at);
+            at.tv_nsec += 20000;
+            if (at.tv_nsec >= 1000000000)
+                at.tv_nsec -= 1000000000, at.tv_sec++;
+            int r = pthread_mutex_timedlock(&handed, &at);
+            if (r == ETIMEDOUT)
+                continue;
+            if (r)
+                FAIL("timedlock: %s", strerror(r));
+        } else {
+            int r = pthread_mutex_lock(&handed);
+            if (r)
+                FAIL("lock: %s", strerror(r));
+        }
+        if (atomic_fetch_add(&holders, 1))
+            FAIL("two owners of one mutex");
+        turn++;
+        if (i % 8 == 0)
+            pthread_kill(rivals[(mine + 1 + i / 8 % (THREADS - 1)) % THREADS], SIGUSR2);
+        atomic_fetch_sub(&holders, 1);
+        atomic_fetch_add(&done, 1);
+        atomic_fetch_add(&beat, 1);
+        int r = pthread_mutex_unlock(&handed);
+        if (r)
+            FAIL("unlock: %s", strerror(r));
+    }
+    /* Сигнал ушедшему потоку — ошибка самой проверки: уходят вместе. */
+    atomic_fetch_sub(&present, 1);
+    while (atomic_load(&present) > 0)
+        sched_yield();
+    return 0;
+}
+
+static void mutex_kind(pthread_mutex_t *m, int protocol, int robust) {
+    pthread_mutexattr_t a;
+    int r = pthread_mutexattr_init(&a);
+    if (!r)
+        r = pthread_mutexattr_setprotocol(&a, protocol);
+    if (!r)
+        r = pthread_mutexattr_setrobust(&a, robust);
+    if (!r)
+        r = pthread_mutex_init(m, &a);
+    if (r)
+        FAIL("mutex: %s", strerror(r));
+}
+
+static void pi_mutex(void) {
+    struct sigaction act = {.sa_handler = on_poke};
+    MUST(!sigaction(SIGUSR2, &act, 0));
+    mutex_kind(&handed, PTHREAD_PRIO_INHERIT, PTHREAD_MUTEX_STALLED);
+    turn = 0;
+    crew(pi_side);
+    if (turn != atomic_load(&done))
+        FAIL("%lu turns, %lu counted", turn, atomic_load(&done));
+    int r = pthread_mutex_trylock(&handed);
+    if (r)
+        FAIL("the mutex stayed locked: %s", strerror(r));
+    pthread_mutex_unlock(&handed);
+}
+
+/* Поток завершается с мьютексом: следующий узнаёт об этом (EOWNERDEAD), и
+ * никто не ждёт умершего вечно. */
+static atomic_int clean;
+
+static void *heir_side(void *arg) {
+    pthread_mutex_t *m = arg;
+    int r = pthread_mutex_lock(m);
+    if (r == EOWNERDEAD)
+        pthread_mutex_consistent(m);
+    else if (r)
+        FAIL("lock: %s", strerror(r));
+    else
+        atomic_fetch_add(&clean, 1);
+    if (atomic_fetch_add(&holders, 1))
+        FAIL("two owners of one mutex");
+    atomic_fetch_sub(&holders, 1);
+    return 0;
+}
+
+static void owner_dies(void) {
+    for (unsigned long i = 0; running(); i++) {
+        pthread_mutex_t m;
+        mutex_kind(&m, i % 2 ? PTHREAD_PRIO_INHERIT : PTHREAD_PRIO_NONE, PTHREAD_MUTEX_ROBUST);
+        atomic_store(&clean, 0);
+        pthread_t t[THREADS];
+        for (int k = 0; k < THREADS; k++)
+            MUST(!pthread_create(&t[k], 0, heir_side, &m));
+        for (int k = 0; k < THREADS; k++)
+            pthread_join(t[k], 0);
+        if (atomic_load(&clean) != 1)
+            FAIL("%d threads found the mutex clean", atomic_load(&clean));
+        int r = pthread_mutex_lock(&m);
+        if (r != EOWNERDEAD)
+            FAIL("after the last owner: %s", strerror(r));
+        pthread_mutex_consistent(&m);
+        pthread_mutex_unlock(&m);
+        pthread_mutex_destroy(&m);
+        atomic_fetch_add(&done, 1);
+        atomic_fetch_add(&beat, 1);
+    }
+}
+
 /* Права и подмена страницы видны всем ядрам к возврату из вызова: устаревшая
  * запись TLB дала бы дописать в страницу только для чтения или в чужую. */
 static char *arena;
@@ -672,6 +793,7 @@ static const struct {
     {"pipe-records", pipe_records}, {"futex-turns", futex_turns}, {"tlb", tlb},
     {"unmap-read", unmap_read}, {"epoll-oneshot", epoll_oneshot}, {"thread-exit", thread_exit},
     {"accept", accept_one},     {"file-lock", file_lock},
+    {"pi-mutex", pi_mutex},     {"owner-dies", owner_dies},
 };
 
 int main(int argc, char **argv) {

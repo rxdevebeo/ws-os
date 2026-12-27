@@ -9,6 +9,8 @@ pub mod budget;
 pub mod denials;
 #[path = "../../../kernel/src/user/neighbours.rs"]
 pub mod neighbours;
+#[path = "../../../kernel/src/user/pi.rs"]
+pub mod pi;
 #[allow(clippy::new_without_default)]
 #[path = "../../../kernel/src/user/itimer.rs"]
 pub mod itimer;

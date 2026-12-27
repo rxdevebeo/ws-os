@@ -27,7 +27,7 @@ use crate::memprof::{Op, Timer};
 use crate::metrics;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use wsos_vmarea::tables::{BLOCK, MapError, Memory, Tables};
 use wsos_vmarea::{Area, AreaError, Areas, Source};
 pub use wsos_vmarea::{Prot, USER_END};
@@ -1457,6 +1457,23 @@ impl AddressSpace {
                 )
             }
         })
+    }
+
+    /// Меняет слово программы `old` на `new` неделимо для её потоков на
+    /// других ядрах; `false` — там уже другое значение.
+    pub fn swap_word(&mut self, va: u64, old: u32, new: u32) -> Result<bool, VmError> {
+        if !va.is_multiple_of(4) {
+            return Err(VmError::Fault);
+        }
+        let mut swapped = false;
+        self.copy(va, 4, Some(Access::Write), |phys, _, _| {
+            // SAFETY: см. write; адрес кратен 4, и слово целиком в странице.
+            let word = unsafe { AtomicU32::from_ptr(memory::phys_to_virt(phys) as *mut u32) };
+            swapped = word
+                .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok();
+        })?;
+        Ok(swapped)
     }
 
     fn copy(

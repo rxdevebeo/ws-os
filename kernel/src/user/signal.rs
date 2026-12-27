@@ -295,8 +295,8 @@ pub fn deliver(t: &mut Thread) -> Result<(), u32> {
             _ => {}
         }
         if let Some(nr) = t.interrupted.take()
-            && action.flags & SA_RESTART != 0
-            && restartable(nr)
+            && (action.flags & SA_RESTART != 0 && restartable(nr)
+                || nr == 202 && super::pi::restarts(t.ctx.gprs.rsi as u32))
         {
             restart(t, nr);
         }

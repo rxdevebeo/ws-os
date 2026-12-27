@@ -5,7 +5,7 @@ use super::files::EACCES;
 use super::uaddr::{Pages, UserAddr, round_up};
 use super::vm::{Prot, VmError};
 use super::changes;
-use super::{Process, Thread, exhausted, files, futex, itimer, poll, posix_timer, signal, socket, stored};
+use super::{Process, Thread, exhausted, files, futex, itimer, pi, poll, posix_timer, signal, socket, stored};
 use crate::timer::sleep_until;
 use crate::{clock, time};
 use alloc::sync::Arc;
@@ -64,6 +64,8 @@ const SYS_CLOSE_RANGE: u64 = 436;
 const SYS_FACCESSAT2: u64 = 439;
 const AT_FDCWD: i64 = -100;
 const EPERM: i64 = 1;
+const ESRCH: i64 = 3;
+const EDEADLK: i64 = 35;
 
 /// Аргумент типа `int`: значимы только младшие 32 бита регистра, старшие
 /// программа вправе оставить любыми (`AT_FDCWD` приходит и как `0xffffff9c`).
@@ -594,7 +596,11 @@ pub async fn dispatch(t: &mut Thread) {
                 .umask
                 .swap(a0 as u32 & 0o777, core::sync::atomic::Ordering::Relaxed),
         ),
-        SYS_SET_ROBUST_LIST => 0,
+        SYS_SET_ROBUST_LIST if a1 != pi::HEAD => -EINVAL,
+        SYS_SET_ROBUST_LIST => {
+            t.robust_list = a0;
+            0
+        }
         // rseq не поддерживается: libc работает без него.
         SYS_RSEQ => -ENOSYS,
         SYS_UNAME => uname(t, a0),
@@ -2123,6 +2129,10 @@ async fn futex_call(
                 }
         }
         FUTEX_WAKE_BITSET => i64::from(futex::wake(pid, addr, val, bitset)),
+        // Часы по выбору — только у LOCK_PI2 (как в Linux).
+        pi::LOCK | pi::UNLOCK | pi::TRYLOCK if op & FUTEX_CLOCK_REALTIME != 0 => -ENOSYS,
+        pi::LOCK | pi::LOCK2 | pi::TRYLOCK => pi_lock(t, addr, op, timeout).await,
+        pi::UNLOCK => pi_unlock(t, addr).await,
         _ => {
             if call_denied(t) {
                 log!(
@@ -2133,6 +2143,100 @@ async fn futex_call(
                 );
             }
             -ENOSYS
+        }
+    }
+}
+
+impl pi::Memory for super::vm::AddressSpace {
+    fn word(&mut self, addr: u64) -> Option<u32> {
+        let mut b = [0u8; 4];
+        self.read(addr, &mut b).ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn long(&mut self, addr: u64) -> Option<u64> {
+        let mut b = [0u8; 8];
+        self.read(addr, &mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    fn swap(&mut self, addr: u64, old: u32, new: u32) -> Option<bool> {
+        self.swap_word(addr, old, new).ok()
+    }
+}
+
+/// Захват мьютекса PI. Срок — всегда абсолютный: у LOCK_PI по настенным
+/// часам, у LOCK_PI2 по монотонным, если не просили иначе.
+async fn pi_lock(t: &mut Thread, addr: u64, op: u32, timeout: u64) -> i64 {
+    let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    if !addr.is_multiple_of(4) {
+        return -EINVAL;
+    }
+    let deadline = match timeout {
+        0 => None,
+        _ if cmd == pi::TRYLOCK => None,
+        ts => match read_timespec(t, ts) {
+            Ok(us) if cmd == pi::LOCK2 && op & FUTEX_CLOCK_REALTIME == 0 => {
+                Some(Deadline::Uptime(us))
+            }
+            Ok(us) => Some(Deadline::Wall(us)),
+            Err(e) => return e,
+        },
+    };
+    let (proc, tid) = (t.proc.clone(), t.tid);
+    let wait = loop {
+        let queued = pi::next(proc.pid, addr).is_some();
+        let step = pi::acquire(
+            &mut *proc.space.lock(),
+            addr,
+            tid,
+            queued,
+            cmd != pi::TRYLOCK,
+            |owner| proc.threads.lock().iter().any(|th| th.tid == owner),
+        );
+        match step {
+            pi::Step::Done => return 0,
+            // Без `await` после отметки в слове: владелец, который её увидел,
+            // отпускает на этом же ядре и застанет запись.
+            pi::Step::Wait => break pi::enqueue(proc.pid, addr, tid),
+            // Слово сменила программа; если она меняет его без конца, ядро
+            // между попытками свободно.
+            pi::Step::Again => super::yield_now().await,
+            pi::Step::Fault => return -EFAULT,
+            pi::Step::Deadlock => return -EDEADLK,
+            pi::Step::NoOwner => return -ESRCH,
+            pi::Step::Busy => return -EAGAIN,
+            pi::Step::NotOwner => return -EPERM,
+        }
+    };
+    let t0 = time::uptime_us();
+    match deadline {
+        None => wait.sleep().await,
+        Some(deadline) => {
+            select(wait.sleep(), deadline.wait()).await;
+        }
+    }
+    crate::metrics::FUTEX_SLEEPS.inc();
+    crate::metrics::FUTEX_SLEEP_US.add(time::uptime_us() - t0);
+    if wait.owns() { 0 } else { -ETIMEDOUT }
+}
+
+async fn pi_unlock(t: &mut Thread, addr: u64) -> i64 {
+    if !addr.is_multiple_of(4) {
+        return -EINVAL;
+    }
+    let (pid, tid) = (t.proc.pid, t.tid);
+    loop {
+        let next = pi::next(pid, addr);
+        let step = pi::release(&mut *t.proc.space.lock(), addr, tid, next, false);
+        match step {
+            pi::Step::Done => {
+                pi::grant(pid, addr);
+                return 0;
+            }
+            pi::Step::Again => super::yield_now().await,
+            pi::Step::Fault => return -EFAULT,
+            _ => return -EPERM,
         }
     }
 }
