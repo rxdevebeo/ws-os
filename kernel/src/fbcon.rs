@@ -23,6 +23,9 @@ struct Console {
     row: usize,
 }
 
+/// Байт на точку не больше.
+const BPP_MOST: usize = 4;
+
 static CONSOLE: IrqMutex<Option<Console>> = IrqMutex::new("fbcon", None);
 
 /// Забирает кадровый буфер у загрузчика и очищает экран.
@@ -32,7 +35,7 @@ pub fn init(framebuffer: FrameBuffer) {
     let supported = matches!(
         info.pixel_format,
         PixelFormat::Rgb | PixelFormat::Bgr | PixelFormat::U8
-    ) && info.bytes_per_pixel >= 1;
+    ) && (1..=BPP_MOST).contains(&info.bytes_per_pixel);
     if !supported {
         log!(
             "fbcon",
@@ -123,30 +126,32 @@ impl Console {
     }
 
     fn draw(&mut self, c: u8) {
+        match self.info.bytes_per_pixel {
+            1 => self.draw_as::<1>(c),
+            2 => self.draw_as::<2>(c),
+            3 => self.draw_as::<3>(c),
+            _ => self.draw_as::<BPP_MOST>(c),
+        }
+    }
+
+    /// `BPP` байт на точку известно при сборке: строка символа — несколько
+    /// записей по 8 байт. По байту их 384 на символ, и экран занимал CPU 0
+    /// вдесятеро дольше порта; с длиной, известной только при работе, это
+    /// вызовы `memcpy` и `memset` — ещё медленнее.
+    fn draw_as<const BPP: usize>(&mut self, c: u8) {
         let glyph = &font::GLYPHS[usize::from(c - font::FIRST)];
-        let bpp = self.info.bytes_per_pixel;
         let stride = self.info.stride;
         let x0 = self.col * font::WIDTH;
         let y0 = self.row * font::HEIGHT;
         for (dy, bits) in glyph.iter().enumerate() {
-            let line = (y0 + dy) * stride;
-            for dx in 0..font::WIDTH {
-                let on = bits & (0x80 >> dx) != 0;
-                let offset = (line + x0 + dx) * bpp;
-                let Some(pixel) = self.buffer.get_mut(offset..offset + bpp) else {
-                    return;
-                };
-                let v = if on { FG } else { BG };
-                match self.info.pixel_format {
-                    // Серый одинаков для RGB и BGR; четвёртый байт не используется.
-                    PixelFormat::Rgb | PixelFormat::Bgr => {
-                        for b in pixel.iter_mut().take(3) {
-                            *b = v;
-                        }
-                    }
-                    _ => pixel[0] = v,
-                }
-            }
+            // Серый одинаков для RGB и BGR; четвёртый байт не используется.
+            let line: [[u8; BPP]; font::WIDTH] =
+                core::array::from_fn(|dx| [if bits & (0x80 >> dx) != 0 { FG } else { BG }; BPP]);
+            let at = ((y0 + dy) * stride + x0) * BPP;
+            let Some(place) = self.buffer.get_mut(at..at + font::WIDTH * BPP) else {
+                return;
+            };
+            place.copy_from_slice(line.as_flattened());
         }
     }
 }

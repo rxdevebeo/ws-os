@@ -47,6 +47,11 @@ impl Follower {
         self.dropped > 0 || self.pos < ring.end()
     }
 
+    /// Сколько байт кольца ждёт вывода.
+    pub fn backlog<const N: usize>(&self, ring: &Ring<N>) -> u64 {
+        ring.end().saturating_sub(self.pos.max(ring.start()))
+    }
+
     /// Сколько записей из тех, что не пропускаются, вытеснило само кольцо, с
     /// прошлого вызова.
     pub fn take_lost(&mut self) -> u64 {

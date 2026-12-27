@@ -389,11 +389,13 @@ impl Executor {
             // Лог — частями, чтобы итерация не затягивалась (остаток — на
             // следующей итерации, не позже тика таймера).
             let log_start = time::uptime_us();
-            serial::drain(if net::busy(log_start) {
+            let budget_us = if net::busy(log_start) {
                 serial::DRAIN_BUDGET_BUSY_US
             } else {
                 serial::DRAIN_BUDGET_US
-            });
+            };
+            let ticks = metrics::TIMER_TICKS.get();
+            let printing = serial::drain(budget_us, || work_waits(ticks));
             let log_us = time::uptime_us() - log_start;
             let end = time::uptime_us();
             let loop_us = end - start;
@@ -432,7 +434,7 @@ impl Executor {
             }
             if reclaimed {
                 // Все другие ядра заняты, а CPU 0 — нет: поток из их очереди.
-            } else {
+            } else if !printing {
                 // Карта с прерыванием разбудит и из `hlt`: перед ним — короткий
                 // опрос очереди, если кадр был только что. Остальные ждали бы
                 // тика таймера: с ними опрос вместо сна, пока сеть активна.
@@ -464,24 +466,28 @@ impl Executor {
     }
 }
 
+/// Есть работа для главного цикла или прошёл тик после `ticks`.
+fn work_waits(ticks: u64) -> bool {
+    has_tasks()
+        || net::has_pending()
+        || net::has_input()
+        || net::tx_unblocked()
+        || crate::nvme::interrupt_pending()
+        || crate::blk::answered()
+        || crate::smp::has_done_work()
+        // Записанное другим ядром: без этого ответ процесса
+        // HTTP ждал чужого кадра или тика таймера.
+        || crate::smp::remote_wake()
+        || crate::smp::overloaded()
+        || metrics::TIMER_TICKS.get() != ticks
+}
+
 /// Ждёт работы, не засыпая, до `until`. `true` — она есть или прошёл тик.
 fn spin(until: u64) -> bool {
     let ticks = metrics::TIMER_TICKS.get();
     let mut waiting = false;
     loop {
-        if has_tasks()
-            || net::has_pending()
-            || net::has_input()
-            || net::tx_unblocked()
-            || crate::nvme::interrupt_pending()
-            || crate::blk::answered()
-            || crate::smp::has_done_work()
-            // Записанное другим ядром: без этого ответ процесса
-            // HTTP ждал чужого кадра или тика таймера.
-            || crate::smp::remote_wake()
-            || crate::smp::overloaded()
-            || metrics::TIMER_TICKS.get() != ticks
-        {
+        if work_waits(ticks) {
             return true;
         }
         if time::uptime_us() >= until {

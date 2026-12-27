@@ -65,6 +65,52 @@ impl Pace {
     }
 }
 
+/// Меньшая порция при ждущей работе не стоит захода, мкс.
+const TURN_LEAST_US: u64 = 50;
+
+/// Очередь вывода среди работы ядра. Срок на каждую итерацию главного цикла её
+/// не ограничивает: у цепочки коротких вызовов итераций десятки, и строка
+/// счётчиков стоила бы ей по сроку на каждой. Поэтому, пока работа ждёт, порт
+/// получает долю времени, прошедшего с прошлого вывода.
+#[derive(Clone, Copy, Debug)]
+pub struct Turn {
+    /// Конец прошлого вывода.
+    end: u64,
+    /// Сколько времени работе на одну часть вывода.
+    rest: u64,
+}
+
+impl Turn {
+    #[expect(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self { end: 0, rest: 9 }
+    }
+
+    /// Сколько выводить сейчас, мкс; 0 — в другой раз. `most_us` — предел за
+    /// итерацию и срок свободного ядра, `waits` — ядро ждёт работа.
+    pub fn budget(&self, now: u64, most_us: u64, waits: bool) -> u64 {
+        if !waits {
+            return most_us;
+        }
+        let owed = now.saturating_sub(self.end) / self.rest;
+        if owed < TURN_LEAST_US { 0 } else { owed.min(most_us) }
+    }
+
+    /// Вывод кончился в `end`; ждут ещё `backlog` байт из `most`, после
+    /// которых строки пропадают. Доля растёт с очередью — десятая часть
+    /// времени, четверть, половина: строка счётчиков (она уже взята из
+    /// очереди) не занимает ядро, а поток строк не отстаёт на секунды и не
+    /// дорастает до потерь.
+    pub fn took(&mut self, end: u64, backlog: u64, most: u64) {
+        self.end = end;
+        self.rest = match backlog {
+            b if b <= most / 32 => 9,
+            b if b <= most / 8 => 3,
+            _ => 1,
+        };
+    }
+}
+
 /// Доля времени ядра, которую вывод в порт может занимать постоянно, %.
 const SHARE_PERCENT: i64 = 2;
 /// Запас на всплеск, мкс работы порта: начало программы и итоги проверок —
@@ -183,6 +229,62 @@ mod tests {
     fn a_cheap_port_and_a_quiet_program_lose_nothing() {
         assert_eq!(lines(1, 100, 60).0, 6000);
         assert_eq!(lines(27, 5, 600).0, 3000);
+    }
+
+    /// Ядро занято шагами по `step` мкс `total` мкс, байт порта стоит `byte_us`,
+    /// в очереди `queue` байт и прибывает по `per_ms`. Возврат: доля вывода в
+    /// худших 10 мс, %, и очередь в конце.
+    fn chain(step: u64, total: u64, byte_us: u64, mut queue: u64, per_ms: u64) -> (u64, u64) {
+        let (mut turn, mut now, mut came) = (Turn::new(), 0, 0);
+        let mut windows = [0; 2_010];
+        while now < total {
+            now += step;
+            queue += (now / 1000 - came) * per_ms;
+            came = now / 1000;
+            let start = now;
+            let end = now + turn.budget(now, 500, true);
+            while now < end && queue > 0 {
+                now += byte_us;
+                queue -= 1;
+            }
+            if now > start {
+                turn.took(now, queue, 64 * 1024);
+                windows[(start / 10_000) as usize] += now - start;
+            }
+        }
+        (windows.into_iter().max().unwrap() / 100, queue)
+    }
+
+    #[test]
+    fn a_line_of_counters_leaves_the_core_to_its_work() {
+        for byte_us in [1, 22, 100] {
+            // Срок на каждой итерации занимал бы 500 мкс из 520.
+            let (share, left) = chain(20, 3_000_000, byte_us, 2_000, 0);
+            assert!(share <= 22, "{byte_us}: {share} %");
+            assert_eq!(left, 0, "{byte_us}");
+        }
+    }
+
+    #[test]
+    fn a_steady_flow_gets_the_share_it_needs_before_lines_are_lost() {
+        // Байт по 22 мкс: потоку нужно 11, 22 и 40 % ядра.
+        for per_ms in [5, 10, 18] {
+            let (_, left) = chain(20, 19_000_000, 22, 0, per_ms);
+            assert!(left < 16 * 1024, "{per_ms}: {left}");
+        }
+        // Итерации по 2 мс (эмуляция): доля — от времени, а не от их числа.
+        let (_, left) = chain(2_000, 19_000_000, 22, 0, 5);
+        assert!(left < 4 * 1024, "{left}");
+    }
+
+    #[test]
+    fn an_idle_core_gives_the_port_its_whole_budget() {
+        let mut turn = Turn::new();
+        turn.took(1000, 0, 64 * 1024);
+        assert_eq!(turn.budget(1001, 500, false), 500);
+        assert_eq!(turn.budget(1001, 500, true), 0);
+        assert_eq!(turn.budget(1900, 500, true), 100);
+        assert_eq!(turn.budget(1_000_000, 500, true), 500);
     }
 
     #[test]
