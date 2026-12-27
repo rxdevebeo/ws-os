@@ -132,6 +132,7 @@ pub enum FileKind {
     Dir(Seen),
     EventFd(super::poll::EventFd),
     TimerFd(super::timerfd::TimerFd),
+    Inotify(super::inotify::Inotify),
     Epoll(super::poll::Epoll),
     Socket(super::socket::Socket),
     /// Запись управляющего процесса в `/sys/wsos` (этап 8, `tuning.rs`).
@@ -254,7 +255,9 @@ impl OpenFile {
                     return Err(-EBADF);
                 }
             }
-            FileKind::EventFd(_) | FileKind::TimerFd(_) | FileKind::Epoll(_) if at => return Err(-ESPIPE),
+            FileKind::EventFd(_) | FileKind::TimerFd(_) | FileKind::Inotify(_) | FileKind::Epoll(_) if at => {
+                return Err(-ESPIPE);
+            }
             _ => {}
         }
         Ok(())
@@ -1027,6 +1030,12 @@ fn resolve(t: &Thread, dirfd: i64, path: &str, follow: bool) -> Result<(String, 
     fs_lookup(t, &base, path, follow)
 }
 
+/// Канонический путь того, что лежит по `path`, и каталог ли это.
+pub fn whereabouts(t: &Thread, path: &str, follow: bool) -> Result<(String, bool), i64> {
+    let (full, node) = resolve(t, AT_FDCWD, path, follow)?;
+    Ok((full, matches!(node.kind, Kind::Dir)))
+}
+
 /// Канонический путь для нового узла `path` (родитель — существующий каталог).
 fn new_path(t: &Thread, dirfd: i64, path: &str) -> Result<String, i64> {
     if path.is_empty() {
@@ -1446,6 +1455,10 @@ pub fn read_into(f: &OpenFile, out: &mut [u8], at: Option<u64>) -> Result<usize,
             out[..8].copy_from_slice(&v.to_le_bytes());
             Ok(8)
         }
+        FileKind::Inotify(i) => match i.read(out)? {
+            0 => Err(-EAGAIN),
+            n => Ok(n),
+        },
         FileKind::TimerFd(t) => {
             if out.len() < 8 {
                 return Err(-EINVAL);
@@ -1950,7 +1963,7 @@ pub fn get(t: &Thread, fd: u64) -> Option<Arc<OpenFile>> {
     t.proc.files.lock().get(fd)
 }
 
-/// Новый объект ядра (eventfd, timerfd, epoll, сокет) в таблице дескрипторов.
+/// Новый объект ядра (eventfd, timerfd, inotify, epoll, сокет) в таблице дескрипторов.
 pub fn install_object(t: &Thread, kind: FileKind, flags: u32) -> i64 {
     let (path, mode) = match kind {
         FileKind::Socket(_) => ("socket:", S_IFSOCK | 0o777),
@@ -2446,6 +2459,7 @@ fn fd_link(t: &Thread, path: &str) -> Option<Result<String, i64>> {
         FileKind::Socket(_) => alloc::format!("socket:[{}]", f.ino),
         FileKind::EventFd(_) => String::from("anon_inode:[eventfd]"),
         FileKind::TimerFd(_) => String::from("anon_inode:[timerfd]"),
+        FileKind::Inotify(_) => String::from("anon_inode:inotify"),
         FileKind::Epoll(_) => String::from("anon_inode:[eventpoll]"),
         _ => f.path.clone(),
     }))
@@ -2875,6 +2889,7 @@ pub fn ioctl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> i64 {
         FIONREAD => {
             let n = match &f.kind {
                 FileKind::Socket(s) => s.pending() as u32,
+                FileKind::Inotify(i) => i.pending() as u32,
                 _ => return -ENOTTY,
             };
             if t.proc.space.lock().write(arg, &n.to_le_bytes()).is_ok() {

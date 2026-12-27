@@ -401,7 +401,8 @@ static const struct call calls[] = {
     C(symlinkat, "pDP"), C(readlinkat, "Dpal"), C(fchmodat, "DpnF"), C(faccessat, "DpnF"),
     C(ppoll, "intan"), C(set_robust_list, "al"), C(splice, "fifilF"), C(utimensat, "DpaF"),
     C(epoll_pwait, "fennan"), C(eventfd, "n"), C(fallocate, "fnoo"), C(accept4, "fsiF"),
-    C(eventfd2, "nF"), C(epoll_create1, "F"), C(timerfd_create, "nF"),
+    C(eventfd2, "nF"), C(epoll_create1, "F"), C(inotify_init1, "F"),
+    C(inotify_add_watch, "fpn"), C(inotify_rm_watch, "fn"), C(timerfd_create, "nF"),
     C(timerfd_settime, "fnta"), C(timerfd_gettime, "fa"), C(dup3, "ffF"), C(pipe2, "iF"), C(preadv, "fvco"),
     C(pwritev, "fvco"), C(recvmmsg, "fMnFt"), C(prlimit64, "Inaa"), C(syncfs, "f"),
     C(sendmmsg, "fMnF"), C(renameat2, "DpDPF"), C(getrandom, "alF"), C(membarrier, "nFn"),
@@ -519,6 +520,7 @@ static void fix(long nr, uint64_t *a) {
     case SYS_pipe2: a[1] |= O_NONBLOCK; break;
     case SYS_eventfd2: a[1] |= EFD_NONBLOCK; break;
     case SYS_timerfd_create: a[1] |= TFD_NONBLOCK; break;
+    case SYS_inotify_init1: a[0] |= O_NONBLOCK; break;
     case SYS_sendto:
     case SYS_recvfrom: a[3] |= MSG_DONTWAIT; break;
     case SYS_sendmsg:
@@ -674,7 +676,7 @@ static void after(long nr, const uint64_t *a, long ret) {
     case SYS_open: case SYS_openat: case SYS_creat: case SYS_socket: case SYS_accept:
     case SYS_accept4: case SYS_dup: case SYS_dup2: case SYS_dup3: case SYS_epoll_create:
     case SYS_epoll_create1: case SYS_eventfd: case SYS_eventfd2:
-    case SYS_timerfd_create:
+    case SYS_timerfd_create: case SYS_inotify_init1:
         if (ret >= 0) fd_add(ret);
         break;
     case SYS_fcntl:

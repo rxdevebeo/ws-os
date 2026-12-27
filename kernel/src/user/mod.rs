@@ -30,6 +30,7 @@ mod futex;
 mod pi;
 pub mod huge;
 mod ifaddrs;
+mod inotify;
 mod io;
 mod itimer;
 mod locks;
@@ -1173,6 +1174,8 @@ pub struct Process {
     pub epoll_nesting: poll::Nesting,
     /// Вызовы процесса по номерам (лог при выходе).
     syscalls: syscall::Counts,
+    /// Об отказе `inotify` в логе уже сказано.
+    watch_refused: core::sync::atomic::AtomicBool,
     /// Прочитано и записано (`/proc/self/io`).
     io: io::Io,
     /// Из них выполненные CPU 0: поток ради них уходит со своего ядра.
@@ -1757,6 +1760,7 @@ fn spawn_process(
         files: IrqMutex::new("process files", files),
         exit_waiters: poll::Waiters::new(),
         syscalls: syscall::Counts::new(),
+        watch_refused: core::sync::atomic::AtomicBool::new(false),
         io: io::Io::new(),
         syscalls_bsp: syscall::Counts::new(),
         restart_requested: core::sync::atomic::AtomicBool::new(false),

@@ -546,9 +546,6 @@ fn python_profile_follows_admission_rules() {
         "mseal",
         "pidfd_open",
         "alarm",
-        "inotify_init",
-        "inotify_init1",
-        "inotify_add_watch",
         "mbind",
     ];
     for n in profile::PYTHON_QUIET {
@@ -558,7 +555,14 @@ fn python_profile_follows_admission_rules() {
         );
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Quiet, "{n}");
     }
-    for n in ["memfd_create", "inotify_rm_watch", "ptrace", "mount", "flock"] {
+    // За файлами выпуска следить можно каждой программе.
+    for name in ["bun", "node", "php", "python", "ruby", "go", "cgo", "native", "frankenphp", "mariadb"] {
+        let p = Profile::named(name, false).unwrap();
+        for n in ["inotify_init", "inotify_init1", "inotify_add_watch", "inotify_rm_watch"] {
+            assert_eq!(p.check(nr(n), [0, 0]), Verdict::Allow, "{name}: {n}");
+        }
+    }
+    for n in ["memfd_create", "fanotify_init", "ptrace", "mount", "flock"] {
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Deny, "{n}");
     }
     assert_eq!(
@@ -2493,7 +2497,7 @@ fn go_profile_follows_admission_rules() {
     }
     for n in profile::GO_QUIET {
         assert!(
-            profile::NEVER.contains(n) || ["inotify_init1", "mseal"].contains(n),
+            profile::NEVER.contains(n) || ["mseal"].contains(n),
             "{n}: тихий отказ — только красным линиям"
         );
         assert_eq!(p.check(nr(n), [0, 0]), Verdict::Quiet, "{n}");

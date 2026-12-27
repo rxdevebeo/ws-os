@@ -1004,11 +1004,6 @@ pub const PYTHON_QUIET: &[&str] = &[
     // времени задания у RQ, сигнал по часам не приходит.
     "pidfd_open",
     "alarm",
-    // watchdog следит за каталогом через inotify, без него — ошибка запуска
-    // наблюдателя, а не конец процесса.
-    "inotify_init",
-    "inotify_init1",
-    "inotify_add_watch",
     // Распределитель памяти в расширениях на Rust выбирает узел NUMA.
     "mbind",
 ];
@@ -1184,7 +1179,6 @@ pub const NODE_QUIET: &[&str] = &[
     "io_uring_enter",
     "io_uring_register",
     "capget",
-    "inotify_init1",
     "statfs",
     "mlock",
     "munlock",
@@ -1383,7 +1377,6 @@ pub const PHP_QUIET: &[&str] = &[
     "io_uring_setup",
     "io_uring_enter",
     "io_uring_register",
-    "inotify_init1",
     "fchdir",
     "getgroups",
     "getpgid",
@@ -1542,8 +1535,6 @@ pub const GO_QUIET: &[&str] = &[
     "waitid",
     "pidfd_open",
     "pidfd_send_signal",
-    // fsnotify: программа узнаёт об ошибке и не следит за файлами.
-    "inotify_init1",
 ];
 
 /// Вызовы профиля `go`, которые после запечатывания завершают процесс. Потоки
@@ -1747,7 +1738,6 @@ pub const NATIVE_QUIET: &[&str] = &[
     "io_uring_setup",
     "io_uring_enter",
     "io_uring_register",
-    "inotify_init1",
     "mlock",
     "munlock",
     "get_mempolicy",
@@ -1929,7 +1919,6 @@ pub const FRANKENPHP_QUIET: &[&str] = &[
     "getpgrp",
     "getpriority",
     "getsid",
-    "inotify_init1",
     "io_uring_enter",
     "io_uring_register",
     "io_uring_setup",
@@ -2133,7 +2122,6 @@ pub const RUBY_QUIET: &[&str] = &[
     "getpgrp",
     "getpriority",
     "getsid",
-    "inotify_init1",
     "io_uring_enter",
     "io_uring_register",
     "io_uring_setup",
@@ -2359,6 +2347,10 @@ const FLOCK: u64 = 73;
 /// принимает за сбой диска. Есть в каждом профиле программ. `readahead` зовут
 /// RocksDB (Zcash) и Pebble (geth) — не при старте, а позже.
 const READ_HINTS: &[&str] = &["fadvise64", "readahead"];
+/// Слежение за файлами: в ядре — только за файлами выпуска (`inotify.rs`), где
+/// событий не бывает. Есть в каждом профиле программ: ASP.NET Core, watchdog,
+/// fsnotify и `fs.watch` просят его при старте.
+const WATCHES: &[&str] = &["inotify_init", "inotify_init1", "inotify_add_watch", "inotify_rm_watch"];
 const FCNTL: u64 = 72;
 
 /// Профиль процесса: битовая карта разрешённых номеров.
@@ -2421,7 +2413,9 @@ impl Profile {
                 };
                 let (mut allowed, mut quiet) = (bits(list), bits(quiet));
                 if name != "tls" {
-                    allowed.iter_mut().zip(bits(READ_HINTS)).for_each(|(a, b)| *a |= b);
+                    for more in [bits(READ_HINTS), bits(WATCHES)] {
+                        allowed.iter_mut().zip(more).for_each(|(a, b)| *a |= b);
+                    }
                 }
                 if name == "cgo" {
                     for more in [bits(GO), bits(NATIVE)] {

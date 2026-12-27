@@ -18,9 +18,7 @@ file_locks = true                 # SQLite
 port = 3001
 health = "/healthz"
 db = true
-# Слежение за appsettings.json идёт через inotify, которого под native нет:
-# без этой строки ASP.NET Core не стартует. Файлы программы на сервере не
-# меняются, настройки приходят переменными и секретами.
-env = ["DB_PATH=/db/dotnet-notes.db", "DATA_DIR=/tmp", "DOTNET_hostBuilder__reloadConfigOnChange=false"]
+# ASP.NET Core следит за appsettings.json через inotify.
+env = ["DB_PATH=/db/dotnet-notes.db", "DATA_DIR=/tmp"]
 memory_mib = 256
 seal = true

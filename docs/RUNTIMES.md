@@ -15,6 +15,10 @@ What each runtime needs on WS-OS and what is different from ordinary Linux.
   `X-Forwarded-Proto`. The gateway sets them itself, so they can be trusted.
 - **Native modules** must be built for x86-64 and the C library of the base,
   shown below. `wsos deploy` checks npm packages and stops if a build is missing.
+- **File watching** (`inotify`) works for files of the release, which never change
+  while the program runs, so no event arrives. A watch on anything that does
+  change (`/data`, `/files`, `/db`, `/tmp`, `/run`, `writable`) is refused with
+  `ENOSYS`, and the log says so: turn on polling in the library that needs it.
 - **Dependencies are part of the release.** Install them before you deploy; the
   server never downloads packages.
 

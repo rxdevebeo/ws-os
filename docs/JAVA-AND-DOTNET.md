@@ -82,16 +82,13 @@ file_locks = true   # SQLite, and FileStream's own file locks
 port = 3000
 health = "/healthz"
 memory_mib = 256
-env = ["DOTNET_hostBuilder__reloadConfigOnChange=false"]
 seal = true
 ```
 
-- **`DOTNET_hostBuilder__reloadConfigOnChange=false` is required for ASP.NET
-  Core.** By default the host watches `appsettings.json` for changes, and WS-OS
-  has no file change notifications (`inotify`): without this line the
-  application stops at start with `IOException: Function not implemented`.
-  Program files do not change on a running server anyway; settings come from
-  the environment and secrets.
+- **File watching.** ASP.NET Core watches `appsettings.json` and Razor files.
+  WS-OS accepts watches on files of the release, which never change on a running
+  server. There are no notifications for files that do change
+  ([details](RUNTIMES.md#common-to-all)).
 - **Workstation GC.** The Web SDK turns on the server GC, which keeps a heap
   and a thread per CPU and pins those threads to CPUs; WS-OS does not let
   programs pin threads and stops the process. The workstation GC fits a

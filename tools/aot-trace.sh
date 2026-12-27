@@ -70,8 +70,7 @@ exercise() {
     echo "ok   $1: запросы прошли, SIGTERM остановил"
 }
 exercise java "$java" 18320 ""
-# Слежение за appsettings.json — inotify, под native его нет.
-exercise dotnet "$dotnet" 18321 allowed DOTNET_hostBuilder__reloadConfigOnChange=false
+exercise dotnet "$dotnet" 18321 allowed
 
 python3 -I - "$PROFILE" "$OUT" <<'P'
 import collections, os, re, sys

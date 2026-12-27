@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -11,12 +12,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/utsname.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -159,6 +162,59 @@ static void read_and_written(void) {
     CHECK(now[1] - was[1] == 1000 + 10 + 12 + 300 + 3);
     CHECK(now[2] - was[2] == 1 + 6 && now[3] - was[3] == 5);
     CHECK(close(a) == 0 && close(b) == 0 && close(p[0]) == 0 && close(p[1]) == 0);
+}
+
+static void *unwatch(void *fd) {
+    usleep(50000);
+    CHECK(inotify_rm_watch(*(int *)fd, 1) == 0);
+    return NULL;
+}
+
+// inotify on files that nobody changes: silence, and IN_IGNORED for a removed
+// watch (.NET ends its thread with it).
+static void watches(void) {
+    const char *file = "/lib64/ld-linux-x86-64.so.2";
+    char buf[256];
+    struct inotify_event e;
+    int left = -1, p[2], fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
+    CHECK(inotify_init1(1) == -1 && errno == EINVAL);
+    CHECK(inotify_add_watch(fd, "/bin", IN_CREATE | IN_MODIFY | IN_ONLYDIR) == 1);
+    CHECK(inotify_add_watch(fd, "/bin/", IN_DELETE) == 1);
+    CHECK(inotify_add_watch(fd, "/bin", IN_DELETE | IN_MASK_CREATE) == -1 && errno == EEXIST);
+    CHECK(inotify_add_watch(fd, file, IN_MODIFY) == 2);
+    CHECK(inotify_add_watch(fd, file, IN_MODIFY | IN_ONLYDIR) == -1 && errno == ENOTDIR);
+    CHECK(inotify_add_watch(fd, "/bin/no-such-file", IN_MODIFY) == -1 && errno == ENOENT);
+    CHECK(inotify_add_watch(fd, "/bin", 0) == -1 && errno == EINVAL);
+    CHECK(inotify_add_watch(-1, "/bin", IN_MODIFY) == -1 && errno == EBADF);
+    CHECK(pipe(p) == 0 && inotify_add_watch(p[0], "/bin", IN_MODIFY) == -1 && errno == EINVAL);
+    CHECK(inotify_rm_watch(p[0], 1) == -1 && errno == EINVAL && inotify_rm_watch(fd, 9) == -1 && errno == EINVAL);
+    struct pollfd want = {fd, POLLIN, 0};
+    CHECK(read(fd, buf, sizeof buf) == -1 && errno == EAGAIN && poll(&want, 1, 0) == 0);
+    CHECK(inotify_rm_watch(fd, 1) == 0 && inotify_rm_watch(fd, 1) == -1 && errno == EINVAL);
+    CHECK(poll(&want, 1, 0) == 1 && want.revents == POLLIN);
+    CHECK(ioctl(fd, FIONREAD, &left) == 0 && left == sizeof e);
+    CHECK(read(fd, buf, 8) == -1 && errno == EINVAL && write(fd, buf, 8) == -1 && errno == EBADF);
+    CHECK(read(fd, buf, sizeof buf) == sizeof e);
+    memcpy(&e, buf, sizeof e);
+    CHECK(e.wd == 1 && e.mask == IN_IGNORED && e.cookie == 0 && e.len == 0);
+    CHECK(inotify_add_watch(fd, "/bin", IN_CREATE) == 3);
+    struct utsname os;
+    CHECK(uname(&os) == 0);
+    if (strstr(os.release, "wsos")) {
+        // Changes are not reported there: a refusal instead of silence.
+        CHECK(inotify_add_watch(fd, "/tmp", IN_CREATE) == -1 && errno == ENOSYS);
+        CHECK(inotify_add_watch(fd, "/bin", IN_OPEN) == -1 && errno == ENOSYS);
+    }
+    CHECK(close(fd) == 0 && close(p[0]) == 0 && close(p[1]) == 0);
+    // A thread asleep in read wakes up for the removed watch.
+    pthread_t other;
+    CHECK((fd = inotify_init()) >= 0 && inotify_add_watch(fd, "/bin", IN_CREATE) == 1);
+    CHECK(pthread_create(&other, NULL, unwatch, &fd) == 0);
+    CHECK(read(fd, buf, sizeof buf) == sizeof e);
+    memcpy(&e, buf, sizeof e);
+    CHECK(e.wd == 1 && e.mask == IN_IGNORED);
+    CHECK(pthread_join(other, NULL) == 0 && close(fd) == 0);
 }
 
 static void answers(int dir) {
@@ -642,6 +698,7 @@ int main(int argc, char **argv) {
         answers(dir);
         answers(dir);
         descriptor_links();
+        watches();
         // Twice, for the same reason.
         read_and_written();
         read_and_written();

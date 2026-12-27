@@ -5,7 +5,7 @@ use super::files::EACCES;
 use super::uaddr::{Pages, UserAddr, round_up};
 use super::vm::{Prot, VmError};
 use super::changes;
-use super::{Process, Thread, exhausted, files, futex, io, itimer, pi, poll, posix_timer, signal, socket, stored, timerfd};
+use super::{Process, Thread, exhausted, files, futex, inotify, io, itimer, pi, poll, posix_timer, signal, socket, stored, timerfd};
 use crate::timer::sleep_until;
 use crate::{clock, time};
 use alloc::sync::Arc;
@@ -137,6 +137,10 @@ const SYS_EPOLL_CREATE: u64 = 213;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_INOTIFY_INIT: u64 = 253;
+const SYS_INOTIFY_ADD_WATCH: u64 = 254;
+const SYS_INOTIFY_RM_WATCH: u64 = 255;
+const SYS_INOTIFY_INIT1: u64 = 294;
 const SYS_TIMERFD_CREATE: u64 = 283;
 const SYS_EVENTFD: u64 = 284;
 const SYS_TIMERFD_SETTIME: u64 = 286;
@@ -499,6 +503,10 @@ pub async fn dispatch(t: &mut Thread) {
             files::FileKind::EventFd(poll::EventFd::new(a0, a1 & 1 != 0)),
             (a1 & !1) as u32,
         ),
+        SYS_INOTIFY_INIT => inotify::init(t, 0),
+        SYS_INOTIFY_INIT1 => inotify::init(t, a0),
+        SYS_INOTIFY_ADD_WATCH => inotify::add(t, a0, a1, a2),
+        SYS_INOTIFY_RM_WATCH => inotify::remove(t, a0, a1),
         SYS_TIMERFD_CREATE => timerfd::create(t, a0, a1),
         SYS_TIMERFD_SETTIME => timerfd::settime(t, a0, a1, a2, a3),
         SYS_TIMERFD_GETTIME => timerfd::gettime(t, a0, a1),

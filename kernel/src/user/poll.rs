@@ -417,6 +417,8 @@ pub fn readiness(file: &OpenFile, pass: &mut Pass) -> u32 {
             }
             r
         }
+        FileKind::Inotify(i) if i.pending() > 0 => EPOLLIN,
+        FileKind::Inotify(_) => 0,
         FileKind::TimerFd(t) if t.ready() => EPOLLIN,
         FileKind::TimerFd(_) => 0,
         FileKind::Epoll(ep) => {
@@ -446,6 +448,7 @@ pub fn generation(file: &OpenFile) -> u64 {
     match &file.kind {
         FileKind::EventFd(e) => e.waiters.generation(),
         FileKind::TimerFd(t) => t.generation(),
+        FileKind::Inotify(i) => i.waiters.generation(),
         FileKind::Socket(s) => s.generation(),
         FileKind::Epoll(ep) => ep.waiters.generation(),
         FileKind::Http(i) => crate::gateway::ring3::slot(*i).waiters.generation(),
@@ -554,6 +557,7 @@ pub fn register(file: &OpenFile, waker: &Waker, pass: &mut Pass) {
     match &file.kind {
         FileKind::EventFd(e) => e.waiters.register(waker),
         FileKind::TimerFd(t) => t.waiters().register(waker),
+        FileKind::Inotify(i) => i.waiters.register(waker),
         FileKind::Http(i) => crate::gateway::ring3::slot(*i).waiters.register(waker),
         FileKind::Socket(s) => {
             s.register(waker);
