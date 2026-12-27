@@ -77,7 +77,8 @@ A server that does not answer has `up == 0` in Prometheus, never old numbers. Th
 key must already be known to `ssh` (`ssh wsos@SERVER1 uptime` works without
 questions). Run it as a service of that computer: it reconnects by itself.
 
-To watch from outside, poll `/.wsos/healthz`. To receive warnings by webhook,
+To watch from outside, poll `/.wsos/healthz`; for a cloud that replaces machines,
+[`/.wsos/alive`](../MONITORING.md#health-of-the-machine). To receive warnings by webhook,
 use the program `wsos-out` ([EGRESS.md](EGRESS.md)).
 
 **Known vulnerabilities.** A release carries the list of packages it was built

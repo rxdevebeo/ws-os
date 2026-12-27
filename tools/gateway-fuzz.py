@@ -42,7 +42,7 @@ def count(key, n=1):
 METHODS = [b"GET"] * 6 + [b"POST"] * 4 + [b"HEAD", b"PUT", b"DELETE", b"OPTIONS", b"PATCH", b"CONNECT",
                           b"TRACE", b"PRI", b"get", b"G\x00T", b"GET ", b"X" * 40, b""]
 TARGETS = [b"/", b"/echo", b"/big?kb=64", b"/stream", b"/work?ms=30", b"/cached", b"/ws", b"/whoami",
-           b"/vary", b"/private", b"/cookie", b"/headers", b"/hash", b"/healthz", b"/.wsos/healthz",
+           b"/vary", b"/private", b"/cookie", b"/headers", b"/hash", b"/healthz", b"/.wsos/healthz", b"/.wsos/alive",
            b"/metrics", b"*", b"http://t/", b"https://t:443/x", b"//x", b"/%2e%2e/%2e%2e/", b"/../../etc/passwd",
            b"/%", b"/%zz", b"/%00", b"/\x7f", b"/a b", b"/?q=\xff", b"/" + b"a" * 2000, b"/?" + b"q" * 9000, b""]
 VERSIONS = [b"HTTP/1.1"] * 8 + [b"HTTP/1.0"] * 2 + [b"HTTP/2.0", b"HTTP/1.2", b"HTTP/0.9", b"http/1.1",

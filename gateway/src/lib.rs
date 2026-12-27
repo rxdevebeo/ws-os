@@ -715,6 +715,10 @@ pub enum Scheme<'a> {
 
 /// Путь здоровья машины во входной точке (FAILURES С13).
 pub const HEALTH_PATH: &[u8] = b"/.wsos/healthz";
+/// Путь «машина жива»: ядро и входная точка отвечают. Программы, сертификаты и
+/// том ответа не меняют: по нему облако решает, заменять ли машину, а замена
+/// ни сайта, ни сертификата не чинит.
+pub const ALIVE_PATH: &[u8] = b"/.wsos/alive";
 
 /// Соединение целиком: обмены, затем ответ-ошибка, если он положен.
 /// Возвращает код ответа-ошибки (`None` — без него).
@@ -1197,8 +1201,12 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         if let Err(secs) = env.admit_addr(client) {
             return Err(Stop::Error(429, "Too Many Requests", Some(secs)));
         }
-        // Куча на исходе (FAILURES Я4): новый запрос — 503.
-        if env.heap_low() {
+        let bare = matches!(request.method, Method::Get | Method::Head)
+            && request.body == Body::None;
+        let alive = bare && request.target(&buf[..head_end]) == ALIVE_PATH;
+        // Куча на исходе (FAILURES Я4): новый запрос — 503. Но не «машина
+        // жива»: под наплывом запросов её заменили бы.
+        if !alive && env.heap_low() {
             env.count(Metric::RejectedHeap);
             return Err(Stop::Error(503, "Service Unavailable", Some(1)));
         }
@@ -1207,11 +1215,8 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             env.count(Metric::H2Streams);
         }
         // Здоровье машины для мониторинга (FAILURES С13).
-        if request.target(&buf[..head_end]) == HEALTH_PATH
-            && matches!(request.method, Method::Get | Method::Head)
-            && request.body == Body::None
-        {
-            let ok = env.healthy();
+        if alive || bare && request.target(&buf[..head_end]) == HEALTH_PATH {
+            let ok = alive || env.healthy();
             let (status, text): (&[u8], &[u8]) = if ok {
                 (b"200 OK", b"ok\n")
             } else {

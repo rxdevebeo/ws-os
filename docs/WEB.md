@@ -277,7 +277,9 @@ and limits count the real visitor. Without it all visitors look like one address
 and get 429. List only networks of the proxy: everyone else in the list could
 forge their address.
 
-Let the balancer check `/.wsos/healthz`.
+Let the balancer check a page of the program, for example its `health` path. If the
+cloud also replaces machines that fail a check, give that check `/.wsos/alive`:
+[which address for what](MONITORING.md#health-of-the-machine).
 
 ## Coming from nginx
 

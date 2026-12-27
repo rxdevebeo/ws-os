@@ -76,14 +76,29 @@ project: start it in any directory.
 
 ## Health of the machine
 
-```text
-GET /.wsos/healthz
-```
+Two addresses on the public port answer 200 or 503:
 
-on the public port answers 200 or 503, without the reason. It is 503 when programs do
-not listen or crash, no instance of a program is ready, a certificate has less than 7
-days, the volume is 90 % full or its disk reports errors. Give it to a load balancer and to an external
-monitor. The reason is in `wsos status`.
+| Address | 200 means | Give it to |
+| --- | --- | --- |
+| `/.wsos/healthz` | Everything is in order | An external monitor that calls you |
+| `/.wsos/alive` | The kernel and the entry point work | A cloud group that replaces machines |
+
+`/.wsos/healthz` is 503 when programs do not listen or crash, no instance of a program
+is ready, a certificate has less than 7 days, the volume is 90 % full or its disk
+reports errors. The answer does not name the reason: it is in `wsos status`.
+
+`/.wsos/alive` does not depend on programs, certificates or the volume. Do not let a
+cloud replace machines by `/.wsos/healthz`: one failed site would replace the whole
+machine with all the others, and a new machine has the same program and the same
+certificate.
+
+- To take a machine out of a load balancer, check a page of the program itself.
+- Ask for several failures in a row before a replacement: when all places for
+  connections are taken, a check can fail on a working machine.
+- After repeated crashes of the machine, in
+  [recovery mode](JOBS-AND-HEALTH.md#restarts), the public ports are closed and neither
+  address answers. The console works. Give the group a delay longer than the retries,
+  or it replaces the machine before you see the report.
 
 ## Logs
 

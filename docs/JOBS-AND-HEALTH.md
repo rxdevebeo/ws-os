@@ -107,7 +107,7 @@ ready = "/ready"
 - An instance that is not ready is left out after two failures and comes back
   after two successes. If none is ready, visitors get 503 with `Retry-After`.
 - A release whose check never succeeds does not replace the running one.
-- `/.wsos/healthz` is the health of the **machine**, for a load balancer or an
+- `/.wsos/healthz` is the health of the **machine** with all its programs, for an
   external monitor; see [Monitoring](MONITORING.md#health-of-the-machine).
 
 ## Restarts

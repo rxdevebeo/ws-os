@@ -3049,6 +3049,30 @@ fn domain_decisions_headers_and_file_yield() {
     assert!(!out.windows(13).any(|w| w == b"X-Default: 1"));
 }
 
+/// «Машина жива» не зависит от программ, сертификатов, тома и кучи: по этому
+/// адресу облако решает, заменять ли машину.
+#[test]
+fn alive_answers_when_the_machine_is_unhealthy() {
+    let requests = b"GET /.wsos/alive HTTP/1.1\r\nHost: x\r\n\r\n\
+HEAD /.wsos/alive HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let ok: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: 3\r\n\r\nok\n\
+HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: 3\r\nConnection: close\r\n\r\n";
+    let (model, status) = driven(requests, peer_conn(false), |m| {
+        m.domains = true;
+        m.healthy_override = Some(false);
+        m.heap_low_override = Some(true);
+    });
+    assert_eq!(status, None);
+    assert_eq!(model.routed_client.get(), None);
+    assert!(model.conns.borrow().is_empty());
+    assert_eq!(client_bytes(&model), ok);
+
+    // Здоровье при той же куче — по-прежнему 503.
+    let health = b"GET /.wsos/healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let (_, status) = driven(health, peer_conn(false), |m| m.heap_low_override = Some(true));
+    assert_eq!(status, Some(503));
+}
+
 #[cfg(test)]
 fn metric_count(w: &World, metric: Metric) -> usize {
     w.metrics.borrow().iter().filter(|&&m| m == metric).count()

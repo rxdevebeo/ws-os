@@ -18,7 +18,8 @@
 #   - Bun завершается — 502, автомат от одного адреса не открывается (С9);
 #   - негодный Host — 400, HTTP/1.0 без Host доходит как localhost;
 #   - исключение в обработчике — 500 без стека и исходника (NODE_ENV);
-#   - /.wsos/healthz отвечает сама входная точка: 200, без программы — 503 (С13).
+#   - /.wsos/healthz отвечает сама входная точка: 200, без программы — 503 (С13);
+#   - /.wsos/alive — 200 и без программы: ОС жива, менять машину незачем.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -69,6 +70,8 @@ breaker=$(metric gw_rejected_breaker)
 # Программа завершилась (порт не слушает) — мониторинг видит 503.
 code=$(curl --silent --output /dev/null --max-time 5 --write-out '%{http_code}' "http://127.0.0.1:$app_port/.wsos/healthz")
 [[ $code == 503 ]] || fail "/.wsos/healthz без программы: $code"
+alive=$(curl --silent --max-time 5 --write-out ' %{http_code}' "http://127.0.0.1:$app_port/.wsos/alive")
+[[ $alive == "ok"$'\n'" 200" ]] || fail "/.wsos/alive без программы: «$alive»"
 echo "ok   gateway: запросов $(metric gw_requests), отказов разбора $(metric gw_rejected), вытеснено $evicted, ошибок апстрима $(metric gw_upstream_errors), отказов автомата $breaker"
 kill $qemu; wait $qemu 2>/dev/null || true
 
