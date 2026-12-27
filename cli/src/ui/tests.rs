@@ -206,6 +206,81 @@ fn rights_are_said_in_plain_words() {
     assert!(of("machine").contains("open to every address"));
 }
 
+/// Опасное и общее человек должен увидеть до выкатки.
+#[test]
+fn dangerous_and_shared_rights_are_said_too() {
+    let text = "volume = true\nssh_allow = [\"192.0.2.0/24\"]\n\
+        [program.app]\ncommand = [\"/app/a\"]\nprofile = \"native\"\nport = 3000\nfiles = true\n\
+        outbound = [\"dns:*\", \"203.0.113.5:*\"]\nmachine_stats = true\nlisten = [\"7000\"]\n\
+        [program.open]\ncommand = [\"/app/b\"]\nprofile = \"unrestricted\"\ndata = \"app\"\n\
+        [program.ctl]\ncommand = [\"/app/c\"]\nprofile = \"native\"\ncontrol = \"shadow\"\n\
+        [job.reader]\ncommand = [\"/app/r\"]\nprofile = \"native\"\ndata = \"app\"\ndata_read_only = true\nconsole = true\n";
+    let m = Manifest::parse(text).unwrap_or_else(|e| panic!("line {}: {}", e.line, e.msg));
+    let all = words::rights(&m);
+    let says = |who: &str, parts: &[&str]| {
+        let said = all.iter().find(|(w, _)| w == who).unwrap_or_else(|| panic!("no {who}")).1.join("\n");
+        for part in parts {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    };
+    says("machine", &["is open only to 192.0.2.0/24"]);
+    says(
+        "program app",
+        &[
+            "send any DNS query, so data can leave",
+            "connect to 203.0.113.5, any port",
+            "Has files on the separate disk in /files",
+            "Sees the statistics of the whole machine",
+            "Listens on 7000 for programs of this machine only",
+            "kept after a restart",
+        ],
+    );
+    says("program open", &["WARNING: no protection at all", "Shares the files in /data with app, kept after a restart"]);
+    says("program ctl", &["WARNING: controls the limits of the machine"]);
+    says("job reader", &["Reads the files of app in /data, cannot change them"]);
+}
+
+#[test]
+fn every_kind_of_edit_reaches_the_draft() {
+    let ui = ui("edits");
+    let edit = |text: &str, change: &str| post(&ui, "/api/edit", &format!("{{\"text\":{},\"change\":{change}}}", quote(text)));
+    let new = |a: Answer| json(a).get("text").str().unwrap().to_string();
+    let set = |text: &str, key: &str, value: &str| {
+        edit(text, &format!("{{\"op\":\"set\",\"section\":\"program.app\",\"key\":\"{key}\",\"value\":{value}}}"))
+    };
+    let draft = "[program.app]\ncommand = [\"/app/a\"]\nprofile = \"go\"\n";
+    let text = new(set(draft, "port", "3000"));
+    let text = new(set(&text, "noexec", "true"));
+    let text = new(set(&text, "profile", "\"native\""));
+    for line in ["port = 3000\n", "noexec = true\n", "profile = \"native\"\n"] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    for value in ["1.5", "[1]", "{}", "null"] {
+        assert_eq!(set(&text, "port", value).unwrap_err().0, 400, "{value}");
+    }
+    let text = new(edit(&text, "{\"op\":\"unset\",\"section\":\"program.app\",\"key\":\"port\"}"));
+    assert!(!text.contains("port"), "{text}");
+    let text = new(edit(&text, "{\"op\":\"add\",\"kind\":\"job\",\"name\":\"nightly\"}"));
+    assert!(text.contains("[job.nightly]"), "{text}");
+    let text = new(edit(&text, "{\"op\":\"remove\",\"section\":\"job.nightly\"}"));
+    assert!(!text.contains("nightly"), "{text}");
+    assert_eq!(edit(&text, "{\"op\":\"rename\"}").unwrap_err().0, 400);
+
+    // Команда для терминала — та же, что запустит страница.
+    let said = json(post(&ui, "/api/command", "{\"what\":\"rights\",\"host\":\"wsos@b\"}"));
+    let command = said.get("command").str().unwrap();
+    assert!(command.starts_with("cd ") && command.ends_with("\nwsos rights wsos@b --manifest wsos.toml"), "{command}");
+    assert_eq!(post(&ui, "/api/command", "{\"what\":\"reboot\"}").unwrap_err().0, 400);
+    assert!(matches!(json(get(&ui, "/api/schema")).get("sections"), Value::Arr(s) if !s.is_empty()));
+    assert_eq!(post(&ui, "/api/view", "not json").unwrap_err().0, 400);
+    // Чужой по виду файл страница не показывает и не перезаписывает.
+    fs::write(ui.manifest(), [0xff, 0xfe]).unwrap();
+    assert!(get(&ui, "/api/project").unwrap_err().1.contains("not UTF-8"));
+    assert!(post(&ui, "/api/save", "{\"text\":\"\",\"revision\":\"\"}").is_err());
+    assert_eq!(fs::read(ui.manifest()).unwrap(), [0xff, 0xfe]);
+    fs::remove_dir_all(&ui.dir).unwrap();
+}
+
 /// Поле, добавленное в таблицу, должно появиться в форме само: страница не
 /// называет ни одного ключа и умеет каждый тип значения таблицы.
 #[test]

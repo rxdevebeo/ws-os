@@ -47,6 +47,47 @@ fn the_list_keeps_what_a_person_wrote() {
 }
 
 #[test]
+fn the_list_has_an_end_and_a_place() {
+    let (some, dir) = panel("full");
+    let add = |p: &Panel, name: &str| p.change(&value(&format!("{{\"op\":\"add\",\"name\":\"{name}\"}}")));
+    for i in 0..MAX_SERVERS {
+        add(&some, &format!("s{i}")).unwrap();
+    }
+    assert!(add(&some, "more").unwrap_err().1.contains("at most 32"));
+    // Дописанные руками лишние строки соединений не добавят.
+    let path = some.file().unwrap().clone();
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("s0\n{text}more\n")).unwrap();
+    assert_eq!(some.names().unwrap().len(), MAX_SERVERS);
+    assert!(some.change(&value(r#"{"op":"add"}"#)).unwrap_err().1.contains("which server"));
+    // Вместо списка — каталог: ошибка, а не пустой список.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(some.state().is_err() && add(&some, "a").is_err());
+    fs::remove_dir_all(dir).unwrap();
+
+    let nowhere = Panel::new(None);
+    for refused in [nowhere.state(), add(&nowhere, "a")] {
+        assert!(refused.unwrap_err().1.contains("XDG_CONFIG_HOME"));
+    }
+}
+
+#[test]
+fn a_wrong_name_in_the_list_is_said_and_not_called() {
+    let (panel, dir) = panel("wrong");
+    let path = panel.file().unwrap().clone();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "-oProxyCommand=x\n").unwrap();
+    let state = value(&panel.state().unwrap());
+    let Value::Arr(servers) = state.get("servers") else { panic!() };
+    assert!(servers[0].get("error").str().unwrap().contains("expected HOST"));
+    let server = panel.servers().unwrap().remove(0).1;
+    assert!(!lock(&server.live).running);
+    assert!(panel.live(&value(r#"{"what":"requests","name":"-oProxyCommand=x"}"#)).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn only_reading_is_asked() {
     let of = |text: &str| question(&value(text)).map(|q| format!("{q:?}"));
     assert_eq!(

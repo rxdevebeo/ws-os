@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 struct Stand(PathBuf);
 
 impl Stand {
-    /// `answers` — ветви `case "$host $cmd"`; ввод команды — в `$in`, каждый
-    /// вызов — строкой в `calls`.
+    /// `answers` — ветви `case "$host $cmd"`; ввод команды — в `$in`
+    /// (у потоков он открыт, пока их читают), каждый вызов — строкой в `calls`.
     fn new(answers: &str) -> Stand {
         static N: AtomicUsize = AtomicUsize::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
@@ -27,7 +27,7 @@ impl Stand {
         fs::create_dir_all(dir.join("bin")).unwrap();
         let ssh = format!(
             "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift; host=$1; shift; cmd=$*\n\
-             cd \"$STAND\" || exit 9\nin=stdin.$$\ncase \"$cmd\" in watch*) : > $in ;; *) cat > $in ;; esac\n\
+             cd \"$STAND\" || exit 9\nin=stdin.$$\ncase \"$cmd\" in watch*|'trace watch'*|'log -f'*) : > $in ;; *) cat > $in ;; esac\n\
              echo \"$host $cmd\" >> calls\ncase \"$host $cmd\" in\n{answers}\n*) echo \"no answer to $cmd\"; exit 9 ;;\nesac\n"
         );
         let path = dir.join("bin/ssh");
@@ -422,6 +422,55 @@ fn data_reads_a_database_with_its_journal() {
     assert!(code == 0 && out.contains("first") && !out.contains("second"), "{out}{err}");
 }
 
+/// Запрос к базе программы идёт к копии на этом компьютере.
+#[test]
+fn sql_reads_a_copy_of_the_database_of_a_program() {
+    let s = Stand::new(
+        r#"'box volume ls .apps/shop/app.db') echo "0600 $(wc -c < app.db) app.db" ;;
+'box volume ls .apps/shop view-'*) echo "0600 $(wc -c < app.db) app.db" ;;
+'box volume ls .apps/shop/note') echo '0600 4 note' ;;
+'box volume get .apps/shop/note '*) printf note ;;
+'box volume snapshot '* | 'box volume drop '*) ;;
+'box volume get .apps/shop/app.db view-'*) cat app.db ;;"#,
+    );
+    let make = "import sqlite3\n\
+        c = sqlite3.connect('app.db')\n\
+        c.execute('create table orders(id integer primary key, name text)')\n\
+        c.execute(\"insert into orders values(1, 'first')\")\n\
+        c.commit()\n";
+    let made = Command::new("python3").current_dir(&s.0).args(["-c", make]).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let before = fs::read(s.0.join("app.db")).unwrap();
+    let (code, out, err) = s.run(&["sql", "box", "shop", "--db", "app.db", "SELECT name FROM orders"]);
+    assert!(code == 0 && out.contains("first"), "{out}{err}");
+    let calls = s.calls();
+    assert!(calls.iter().any(|c| c.contains("volume drop view-")) && !calls.iter().any(|c| c.contains("SELECT")), "{calls:?}");
+    for (path, query, why) in [("app.db", "SELECT nothing FROM orders", "nothing"), ("note", "SELECT 1", "not an SQLite database")] {
+        let (code, _, err) = s.run(&["sql", "box", "shop", "--db", path, query]);
+        assert!(code == 1 && err.contains(why), "{err}");
+    }
+    s.calls();
+    // Запись в копию ничего бы не изменила: об этом сказано до вопроса.
+    let (code, _, err) = s.run(&["sql", "box", "shop", "--db", "app.db", "DELETE FROM orders", "--write"]);
+    assert!(code != 0 && err.contains("does nothing to the server"), "{err}");
+    assert_eq!(s.calls(), [""; 0]);
+    assert_eq!(fs::read(s.0.join("app.db")).unwrap(), before);
+}
+
+#[test]
+fn rights_are_compared_with_the_running_release() {
+    let s = Stand::new("'box release manifest') cat old.toml ;;\n'mute release manifest') echo 'no'; exit 1 ;;");
+    let app = "[program.app]\ncommand = [\"/app/a\"]\nprofile = \"native\"\n";
+    s.write("old.toml", app);
+    s.write("new.toml", format!("{app}outbound = [\"203.0.113.5:443\"]\n"));
+    let (code, out, _) = s.run(&["rights", "box", "--manifest", "old.toml"]);
+    assert_eq!((code, out.as_str()), (0, "rights: the same\n"));
+    let (code, out, _) = s.run(&["rights", "box", "--manifest", "new.toml"]);
+    assert!(code == 0 && out.contains("203.0.113.5:443"), "{out}");
+    let (code, out, err) = s.run(&["rights", "mute", "--manifest", "new.toml"]);
+    assert!(code == 1 && out.is_empty() && err.contains("mute does not show its manifest"), "{out}{err}");
+}
+
 const SQL: &str = r#"
 'box jobs') cat jobs ;;
 'box sql ask' | 'box sql write fix') cp $in query; echo "$cmd" ;;
@@ -581,6 +630,310 @@ fn the_page_answers_only_its_own_browser_and_stops_what_it_started() {
         assert!(Instant::now() < end, "the command outlived the page");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Страница `wsos ui` с открытым сеансом; список серверов — в каталоге стенда.
+struct Page {
+    _process: Running,
+    port: u16,
+    session: String,
+}
+
+impl Page {
+    fn open(s: &Stand) -> Page {
+        let mut c = s.command(&["ui", ".", "--port", "0"]);
+        c.env("XDG_CONFIG_HOME", s.0.join("config"));
+        let mut process = Running(c.stdout(Stdio::piped()).spawn().unwrap());
+        let mut lines = BufReader::new(process.0.stdout.take().unwrap()).lines();
+        let link = lines.by_ref().map(Result::unwrap).find(|l| l.starts_with("open ")).unwrap();
+        std::thread::spawn(move || lines.for_each(drop));
+        let (at, token) = link.split_once("/#").unwrap();
+        let port = at.rsplit(':').next().unwrap().parse().unwrap();
+        let mut page = Page { _process: process, port, session: String::new() };
+        let said = page.ok("/api/login", &format!("{{\"token\":\"{token}\"}}"));
+        page.session = said.split("\"session\":\"").nth(1).unwrap().split('"').next().unwrap().into();
+        page
+    }
+
+    /// Код и тело ответа.
+    fn ask(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        let at = format!("127.0.0.1:{}", self.port);
+        let (code, text) = http(
+            self.port,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: {at}\r\nOrigin: http://{at}\r\nX-Wsos-Session: {}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                self.session,
+                body.len()
+            ),
+        );
+        (code, text.split_once("\r\n\r\n").unwrap().1.to_string())
+    }
+
+    fn ok(&self, path: &str, body: &str) -> String {
+        let (code, text) = self.ask("POST", path, body);
+        assert_eq!(code, 200, "{path} {body}: {text}");
+        text
+    }
+
+    /// Отказ со словами `why`.
+    fn refuses(&self, path: &str, body: &str, why: &str) {
+        let (code, text) = self.ask("POST", path, body);
+        assert!(code == 400 && text.contains(why), "{path} {body}: {code} {text}");
+    }
+
+    /// Спрашивает, пока в ответе нет всех слов.
+    fn until(&self, method: &str, path: &str, body: &str, words: &[&str]) -> String {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (code, text) = self.ask(method, path, body);
+            if code == 200 && words.iter().all(|w| text.contains(w)) {
+                return text;
+            }
+            assert!(Instant::now() < end, "{path} {body}: no {words:?} in {code} {text}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn servers(&self, words: &[&str]) -> String {
+        self.until("GET", "/api/servers", "", words)
+    }
+}
+
+/// Замер `watch`: `app` заняла `used` мкс процессора к `uptime` мкс.
+fn sample(uptime: u64, used: u64, requests: u64) -> String {
+    let text = format!(
+        r#"{{"schema":1,"status":{{"boot_id":"x","health":"ok","version":"0.9","uptime_s":100,"build":{{"commit":"abc"}},
+"release":{{"running":"A","enabled":true,"trial":false,"slots":[{{"slot":"A","state":"good","id":"r7","sha256":"ff","kib":9}}]}},
+"problems":[{{"code":"crashed","program":"app","text":"it \u001b[2Jcrashed","next":"log"}}]}},
+"ps":{{"uptime_us":{uptime},"cpus":2,"memory":{{"total_kib":1048576,"free_kib":524288}},
+"cpu":[{{"name":"app","used_us":{used},"throttled_us":0,"limit_percent":180}},
+{{"name":"front","used_us":1000,"throttled_us":0,"limit_percent":0}}],
+"programs":[{{"name":"app","state":"running","instances":1,"running":1,"port":3000}},
+{{"name":"front","state":"running","instances":1,"running":1,"port":443}}],
+"processes":[{{"pid":7,"name":"app","threads":3,"heap_kib":9,"budgets":[{{"budget":"memory_mib","used":46080,"limit":51200}}]}}]}},
+"metrics":{{"schema":1,"metrics":{{"gw_requests":{requests},"gw_responses_5xx":0,"breaches":{requests}}}}}}}"#
+    );
+    text.replace('\n', "") + "\n"
+}
+
+const PANEL: &str = r#"
+'wsos@shop watch 5 --json') cat first; sleep 0.2; cat second
+  while [ -f first ] && [ ! -f gone ]; do sleep 0.05; done
+  rm -f gone; echo 'link lost' >&2; exit 255 ;;
+'wsos@shop release manifest') cat manifest ;;
+'wsos@shop history 360') printf 'window,uptime_ms,rps,p50_us,p95_us,p99_us\n1,40000,2.5,10,20,30\n' ;;
+'wsos@shop trace watch 3 --json') cat old new; while [ -f first ]; do sleep 0.05; done ;;
+'wsos@shop log -f 200 --program app --json') echo '{"msg":"one"}'; echo '{"msg":"two"}'
+  while [ -f first ]; do sleep 0.05; done ;;
+'wsos@shop log -f 200 --program torn --json') echo 'not a record' ;;
+'wsos@shop log -f 200 --program none --json') echo '{"schema":1,"ok":false,"error":{"code":"unknown","text":"no such program"}}' ;;
+'wsos@shop log 5 --json') printf '{"msg":"kept"}\na torn line\n' ;;
+'wsos@shop log 6 --json') echo '{"schema":1,"ok":false,"error":{"code":"denied","text":"no right to read"}}'; exit 1 ;;
+'wsos@shop bans') printf '192.0.2.7\t1h\033[2J\n' ;;
+'wsos@shop volume ls .apps') printf '0755          dir shop\n' ;;
+'wsos@shop volume ls .apps/shop') printf '0600            4 note\n0755          dir sub\n0777 link -> /etc\n' ;;
+'wsos@shop volume ls .apps/shop view-'*) for f in app.db app.db-wal; do echo "0600 $(wc -c < $f) $f"; done ;;
+'wsos@shop volume ls .apps/shop/app.db') echo "0600 $(wc -c < app.db) app.db" ;;
+'wsos@shop volume ls .apps/shop/note') echo '0600            4 note' ;;
+'wsos@shop volume ls .apps/shop/raw') echo '0600            3 raw' ;;
+'wsos@shop volume ls .apps/shop/huge') echo '0600    104857600 huge' ;;
+'wsos@shop volume snapshot '* | 'wsos@shop volume drop '*) ;;
+'wsos@shop volume get .apps/shop/note '*) printf 'a\033b' ;;
+'wsos@shop volume get .apps/shop/raw '*) printf '\001\000\377' ;;
+'wsos@shop volume get .apps/shop/app.db view-'*) cat app.db ;;
+'wsos@shop volume get .apps/shop/app.db-wal view-'*) cat app.db-wal ;;
+'locked watch 5 --json') echo 'Permission denied (publickey).' >&2; exit 255 ;;
+'old watch 5 --json') echo '{"schema":1,"ok":false,"error":{"code":"unknown-command","text":"watch"}}'; sleep 1 ;;
+"#;
+
+fn panel() -> Stand {
+    let s = Stand::new(PANEL);
+    s.write("first", sample(100_000_000, 500_000, 10));
+    s.write("second", sample(102_000_000, 2_900_000, 210));
+    s.write(
+        "manifest",
+        "[program.front]\ncommand = [\"/bin/wsos-tls\"]\nprofile = \"tls\"\ntls = true\n\
+         [program.app]\ncommand = [\"/app/app\"]\nprofile = \"native\"\n",
+    );
+    s
+}
+
+const SHOP: &str = r#""name":"wsos@shop""#;
+
+#[test]
+fn the_panel_follows_a_server_and_comes_back_to_it() {
+    let s = panel();
+    let page = Page::open(&s);
+    assert!(page.servers(&["\"servers\":[]"]).contains("config/wsos/servers"));
+    page.ok("/api/servers/change", &format!("{{\"op\":\"add\",{SHOP}}}"));
+    // Две строки потока — уже доли. Программа WS-OS узнана по манифесту.
+    let seen = page.servers(&["\"cpu\":120", "HTTPS of the sites", "\"roles\":true", "\"spark\":[null,120]"]);
+    for word in ["\"error\":null", "\"health\":\"ok\"", "\"commit\":\"abc\"", "\"id\":\"r7\"", "\"near_what\":\"memory\"", "\"pid\":7"] {
+        assert!(seen.contains(word), "{word}: {seen}");
+    }
+    assert!(seen.contains("crashed") && !seen.contains("\\u001b"), "{seen}");
+    // Прошлая минута — из истории сервера, раньше первого замера.
+    let ask = |from: u64| page.ok("/api/servers/history", &format!("{{{SHOP},\"from\":{from}}}"));
+    let all = ask(0);
+    let (past, live) = (all.find("\"rps\":2.5").expect("the past"), all.find("\"rps\":100").expect("the present"));
+    assert!(past < live && all.contains("forbidden actions of programs: 200"), "{all}");
+    let next: u64 = all.split("\"next\":").nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+    assert!(ask(next).contains("\"points\":[],\"events\":[]"), "{}", ask(next));
+
+    // Связь пропала: числа остаются, причина названа, соединение — снова.
+    s.write("gone", "");
+    let lost = page.servers(&["\"error\":\"link lost\""]);
+    assert!(lost.contains("\"refused\":false") && lost.contains("\"health\":\"ok\""), "{lost}");
+    page.servers(&["\"error\":null"]);
+    let all = ask(next);
+    assert!(all.contains("connection lost: link lost") && all.contains("connected again"), "{all}");
+    // Один вход на соединение; манифест и история — один раз на выпуск.
+    let calls = s.calls();
+    let times = |what: &str| calls.iter().filter(|c| c.as_str() == format!("wsos@shop {what}")).count();
+    assert_eq!((times("watch 5 --json"), times("release manifest"), times("history 360")), (2, 1, 1), "{calls:?}");
+}
+
+#[test]
+fn the_panel_does_not_knock_again_where_it_was_refused() {
+    let s = panel();
+    let page = Page::open(&s);
+    for name in ["locked", "old"] {
+        page.ok("/api/servers/change", &format!("{{\"op\":\"add\",\"name\":\"{name}\"}}"));
+    }
+    let seen = page.servers(&["Permission denied", "no `watch` command"]);
+    assert_eq!(seen.matches("\"refused\":true").count(), 2, "{seen}");
+    assert!(seen.contains("\"now\":null") && seen.contains("\"age_s\":null"), "{seen}");
+    // За повторные входы сервер закрыл бы этот адрес: сам — ни разу. Список
+    // вызовов не удаляется: вход идёт рядом, и его запись пропала бы.
+    let logins = || {
+        let calls = fs::read_to_string(s.0.join("calls")).unwrap();
+        calls.lines().filter(|c| c.starts_with("locked ")).count()
+    };
+    for _ in 0..5 {
+        page.servers(&[]);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(logins(), 1);
+    // По просьбе — ещё раз.
+    page.ok("/api/servers/change", r#"{"op":"retry","name":"locked"}"#);
+    let end = Instant::now() + Duration::from_secs(20);
+    while logins() < 2 {
+        assert!(Instant::now() < end, "no second login");
+        page.servers(&[]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    page.servers(&["Permission denied"]);
+}
+
+#[test]
+fn the_panel_streams_requests_and_the_log() {
+    let s = panel();
+    let line = |uptime: u64, path: &str, n: u64| {
+        format!(
+            r#"{{"schema":1,"uptime_us":{uptime},"span_us":3000000,"requests":{n},"counted":{n},"paths":[{{"method":"GET","port":80,"path":"{path}","requests":{n},"errors":0,"refused":0,"hits":0,"total_us":900,"max_us":100,"phases_us":{{"queue":10,"app":90}},"latency_us":[[128,{n}]]}}]}}"#
+        ) + "\n"
+    };
+    s.write("old", line(100_000_000, "/before", 9));
+    s.write("new", line(103_000_000, "/now", 3));
+    let page = Page::open(&s);
+    page.ok("/api/servers/change", &format!("{{\"op\":\"add\",{SHOP}}}"));
+    let live = "/api/servers/live";
+    let ask = |rest: &str| format!("{{{SHOP},{rest}}}");
+    // Прежние запросы — только в «всём», новые — и там, и там.
+    let seen = page.until("POST", live, &ask(r#""what":"requests""#), &["\"ready\":true", "/now"]);
+    let (recent, all) = seen.split_once("\"all\":{\"seconds\"").expect("both windows");
+    assert!(recent.contains("/now") && !recent.contains("/before"), "{seen}");
+    assert!(all.contains("/now") && all.contains("/before"), "{seen}");
+
+    let log = r#""what":"log","program":"app""#;
+    let seen = page.until("POST", live, &ask(log), &["\"next\":2", "\"ended\":null"]);
+    assert!(seen.contains(r#"{"msg":"one"}"#) && seen.contains(r#"{"msg":"two"}"#), "{seen}");
+    let id = seen.split("\"id\":").nth(1).unwrap().split(',').next().unwrap();
+    // Уже показанное не повторяется; номер чужого потока ничего не скрывает.
+    let rest = page.ok(live, &ask(&format!("{log},\"id\":{id},\"from\":1")));
+    assert!(!rest.contains("one") && rest.contains("two"), "{rest}");
+    let rest = page.ok(live, &ask(&format!("{log},\"id\":0,\"from\":2")));
+    assert!(rest.contains("one"), "{rest}");
+    let again = page.ok(live, &ask(&format!("{log},\"again\":true")));
+    assert!(!again.contains(&format!("\"id\":{id},")), "{again}");
+
+    page.until("POST", live, &ask(r#""what":"log","program":"torn""#), &["\"ended\":\"not a record\""]);
+    page.until("POST", live, &ask(r#""what":"log","program":"none""#), &["\"ended\":\"no such program\""]);
+    page.refuses(live, &ask(r#""what":"reboot""#), "no such stream");
+    assert!(!s.calls().iter().any(|c| c.contains("reboot")));
+}
+
+#[test]
+fn the_panel_reads_answers_and_files_and_nothing_else() {
+    let s = panel();
+    let make = "import shutil, sqlite3\n\
+        c = sqlite3.connect('live.db')\n\
+        c.execute('pragma journal_mode=wal')\n\
+        c.execute('create table orders(id integer primary key, name text)')\n\
+        c.execute('pragma wal_checkpoint(truncate)')\n\
+        c.execute(\"insert into orders values(2, 'second')\")\n\
+        c.commit()\n\
+        for t in ('', '-wal'): shutil.copy('live.db' + t, 'app.db' + t)\n";
+    let made = Command::new("python3").current_dir(&s.0).args(["-c", make]).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    fs::create_dir_all(s.0.join("config/wsos")).unwrap();
+    s.write("config/wsos/servers", "wsos@shop # mine\n");
+    let page = Page::open(&s);
+    let ask = |rest: &str| page.ok("/api/servers/ask", &format!("{{{SHOP},{rest}}}"));
+    let refuses = |rest: &str, why: &str| page.refuses("/api/servers/ask", &format!("{{{SHOP},{rest}}}"), why);
+    let data = |path: &str| format!(r#""what":"data","program":"shop","path":"{path}""#);
+
+    let said = ask(r#""what":"log","lines":5"#);
+    assert!(said.contains(r#"{"msg":"kept"}"#) && !said.contains("torn"), "{said}");
+    refuses(r#""what":"log","lines":6"#, "no right to read");
+    let said = ask(r#""what":"text","text":"bans""#);
+    assert!(said.contains("192.0.2.7") && !said.contains("\\u001b["), "{said}");
+    refuses(r#""what":"text","text":"tls""#, "no answer to tls");
+    assert!(ask(r#""what":"programs""#).contains(r#""programs":["shop"]"#));
+
+    let said = ask(&data(""));
+    assert!(said.contains(r#"{"what":"dir","name":"sub"}"#) && said.contains(r#""what":"link""#), "{said}");
+    assert!(ask(&data("note")).contains("\"text\":\"a\\\\u{1b}b\""), "{}", ask(&data("note")));
+    assert!(ask(&data("raw")).contains("\"binary\":3"));
+    refuses(&data("huge"), "100 MiB is too much");
+    refuses(&(data("note") + r#","table":"t""#), "not an SQLite database");
+    let said = ask(&data("app.db"));
+    assert!(said.contains(r#"{"name":"orders","rows":"1","columns":["id","name"]}"#), "{said}");
+    // Строка ещё в журнале базы — и всё равно видна.
+    assert!(ask(&(data("app.db") + r#","table":"orders""#)).contains("second"));
+
+    // Файл — байт в байт; база — одним файлом, журнал уже внутри.
+    let file = |path: &str| {
+        let body = format!("{{{SHOP},\"program\":\"shop\",\"path\":\"{path}\"}}");
+        let mut c = TcpStream::connect(("127.0.0.1", page.port)).unwrap();
+        let at = format!("127.0.0.1:{}", page.port);
+        let head = format!(
+            "POST /api/servers/file HTTP/1.1\r\nHost: {at}\r\nOrigin: http://{at}\r\nX-Wsos-Session: {}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            page.session,
+            body.len()
+        );
+        c.write_all(head.as_bytes()).unwrap();
+        let mut all = Vec::new();
+        c.read_to_end(&mut all).unwrap();
+        let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert!(all.starts_with(b"HTTP/1.1 200 "), "{}", String::from_utf8_lossy(&all));
+        all.split_off(at + 4)
+    };
+    assert_eq!(file("raw"), [1, 0, 255]);
+    fs::write(s.0.join("got.db"), file("app.db")).unwrap();
+    let read = "import sqlite3; print(sqlite3.connect('got.db').execute('select name from orders').fetchall())";
+    let out = Command::new("python3").current_dir(&s.0).args(["-c", read]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[('second',)]");
+    let files = "/api/servers/file";
+    page.refuses(files, &format!("{{{SHOP},\"program\":\"shop\",\"path\":\"\"}}"), "not a file");
+    page.refuses(files, r#"{"name":"other","program":"shop","path":"raw"}"#, "no such server");
+
+    // Снимки сняты и убраны, остальное — только чтение.
+    let calls = s.calls();
+    let count = |what: &str| calls.iter().filter(|c| c.starts_with(&format!("wsos@shop volume {what} view-"))).count();
+    assert!(count("snapshot") > 0 && count("snapshot") == count("drop"), "{calls:?}");
 }
 
 const DOCTOR: &str = r#"

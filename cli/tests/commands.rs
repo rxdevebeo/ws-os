@@ -1163,6 +1163,8 @@ sleep 0.05
 exit 0
 "#,
     );
+    // Модель процессора зависит от версии QEMU, а она у каждого компьютера своя.
+    write_exec(&dir.join("bin/qemu-system-x86_64"), "#!/bin/sh\necho 'QEMU emulator version 11.0.0'\n");
     write_exec(
         &dir.join("bin/ssh"),
         r#"#!/bin/sh
