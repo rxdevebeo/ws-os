@@ -24,6 +24,7 @@ pub mod files;
 pub mod neighbours;
 pub mod ring3;
 pub mod scan;
+pub mod seats;
 pub mod source;
 pub mod tunnels;
 

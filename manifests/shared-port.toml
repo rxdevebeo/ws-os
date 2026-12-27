@@ -1,0 +1,20 @@
+# Манифест проверки мест на общем порту (tools/test-shared-port.sh): два сайта
+# за разными именами, у обоих порт входной точки один — 80.
+
+[program.slow]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+
+[program.near]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3100
+
+[server.slow]
+server_name = ["slow.test"]
+proxy_pass = "slow"
+
+[server.near]
+server_name = ["near.test"]
+proxy_pass = "near"

@@ -254,6 +254,12 @@ When a program is overloaded, requests wait in a short queue; after that the
 answer is 503 with `Retry-After`. The gateway finds the number of simultaneous
 requests itself, from the time the program takes.
 
+Sites on one port share its places for connections. A program whose visitors wait
+for an answer, or hold WebSockets, takes at most three quarters of them; after that
+its new requests get 503 with `Retry-After`. The last quarter is divided between the
+programs, so a slow site does not close its neighbours. WebSockets and event streams
+together take at most half of the places, by the same rule.
+
 A limit for an address behind which many people sit, an office or a mobile
 network, must be generous: raise `gateway_rate_per_ip` if honest visitors get 429.
 

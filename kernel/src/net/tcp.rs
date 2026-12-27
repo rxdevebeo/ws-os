@@ -1858,6 +1858,17 @@ pub fn evict_quiet(handle: SocketHandle) -> bool {
     evict
 }
 
+/// Как часто соединение, ждущее FIN клиента, смотрит, не ждут ли его места.
+const CLOSE_STEP_MS: u64 = 100;
+
+/// Места соединения `handle` ждут: в его пуле есть установленные соединения, а
+/// свободных обработчиков нет.
+fn awaited(handle: SocketHandle) -> bool {
+    POOLS.with(|pools| {
+        locate(pools, handle).is_some_and(|(p, _)| !p.has_free_handler() && !p.queue.is_empty())
+    })
+}
+
 /// Уступить ли место соединению `handle`: в его пуле ждут установленные
 /// соединения, а все обработчики заняты ([`Pool::has_free_handler`]). Первыми
 /// уступают адреса, держащие больше своей доли обработчиков
@@ -2187,22 +2198,30 @@ impl picoserve::io::Socket<KernelRuntime> for TcpConn {
             with_socket(handle, |socket| socket.abort());
             return Ok(());
         }
-        let closed = timer
-            .run_with_timeout(
-                Duration::from_millis(config::CLOSE_LINGER_MS),
-                poll_fn(|cx| {
-                    with_socket(handle, |socket| {
-                        discard_input(socket);
-                        wait_for_change(socket, cx);
-                        match socket.state() {
-                            State::TimeWait | State::Closed => Poll::Ready(()),
-                            _ => Poll::Pending,
-                        }
-                    })
-                }),
-            )
-            .await
-            .is_ok();
+        // Место ждут другие — не ждём и этого: молчащие после отказа держали
+        // бы все обработчики, и новый клиент стоял бы за ними.
+        let mut closed = false;
+        for _ in 0..config::CLOSE_LINGER_MS / CLOSE_STEP_MS {
+            closed = timer
+                .run_with_timeout(
+                    Duration::from_millis(CLOSE_STEP_MS),
+                    poll_fn(|cx| {
+                        with_socket(handle, |socket| {
+                            discard_input(socket);
+                            wait_for_change(socket, cx);
+                            match socket.state() {
+                                State::TimeWait | State::Closed => Poll::Ready(()),
+                                _ => Poll::Pending,
+                            }
+                        })
+                    }),
+                )
+                .await
+                .is_ok();
+            if closed || awaited(handle) {
+                break;
+            }
+        }
 
         if !closed {
             with_socket(handle, |socket| {

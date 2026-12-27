@@ -10,6 +10,7 @@ UDP-сокет этого скрипта, а кадры скрипта уход�
 
   netlab.py guard MODE LISTEN_PORT QEMU_PORT   проверки защиты, вывод ok/FAIL
   netlab.py fair MODE LISTEN_PORT QEMU_PORT    справедливая доля входной точки
+  netlab.py sharedport MODE LISTEN_PORT QEMU_PORT  два сайта на одном порту входной точки
                                                (Bun на порту 3000, этап 4;
                                                FAIR_H2=1 — и HTTP/2 у wsos-tls
                                                на 443, этап 13)
@@ -539,10 +540,10 @@ class Conn:
         self.send_tcp(PSH | ACK, data)
         self.seq = (self.seq + len(data)) & 0xFFFFFFFF
 
-    def begin(self, path):
+    def begin(self, path, host="wsos", extra=""):
         """Отправляет GET; ответ — `result(start)`."""
         start = len(self.data)
-        self.send(f"GET {path} HTTP/1.1\r\nHost: wsos\r\n\r\n".encode())
+        self.send(f"GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n".encode())
         return start
 
     def complete(self, start):
@@ -1224,6 +1225,106 @@ def fair(lab):
               f"у 40 потоков одного соединения 200 × {hog_codes.count(200)}, 429 × {hog_codes.count(429)}, 503 × {hog_codes.count(503)}",
               f"HTTP/2 против многих: честные {sorted(codes, key=str)} из {len(honest)}, "
               f"потоки нарушителя {sorted(hog_codes, key=str)}")
+    return failures
+
+
+WS_UPGRADE = ("Upgrade: websocket\r\nConnection: Upgrade\r\n"
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n")
+
+
+def sharedport(lab):
+    """Два сайта на одном порту входной точки (manifests/shared-port.toml):
+    посетители медленного сайта — с многих адресов, доля адреса их не
+    сдерживает — не отнимают мест у соседнего."""
+    failures = 0
+
+    def check(cond, ok_text, fail_text):
+        nonlocal failures
+        print(f"{'ok  ' if cond else 'FAIL'} shared-port: {ok_text if cond else fail_text}", flush=True)
+        failures += not cond
+
+    def ask(client, host, path, timeout=10.0, extra="", keep=False):
+        """(код или None, секунды, соединение) одного запроса в новом соединении."""
+        t0 = time.monotonic()
+        c = lab.conn(lab.client(client), dport=80)
+        code = None
+        if c.connect(timeout):
+            c.opened = time.monotonic() - t0
+            start = c.begin(path, host, extra)
+            lab.pump_until(lambda: c.reset or b"\r\n\r\n" in c.data[start:], timeout)
+            head = bytes(c.data[start:]).split(b" ", 2)
+            code = int(head[1]) if len(head) > 2 else None
+        if not keep:
+            c.close()
+        return code, time.monotonic() - t0, c
+
+    for host in ("slow.test", "near.test"):
+        for _ in range(300):
+            if ask(250, host, "/", 5.0)[0] == 200:
+                break
+            lab.pump(1.0)
+        else:
+            print(f"FAIL shared-port: {host} не отвечает")
+            return 1
+
+    def near(count, between=lambda: None):
+        out = []
+        for i in range(count):
+            between()
+            code, took, c = ask(200 + i, "near.test", f"/?near={count}-{i}")
+            out.append((code, took))
+            if took > 1.0:
+                print(f"     сосед, запрос {i}: {took:.1f} с, из них соединение {getattr(c, 'opened', took):.1f} с")
+        return [c for c, _ in out], sorted(t for _, t in out)
+
+    codes, times = near(10)
+    check(codes == [200] * 10, f"сосед один: 10 ответов из 10, дольше всех {times[-1]:.1f} с", f"сосед один: {codes}")
+
+    # 1. Ответа медленного сайта ждут сто посетителей, по пять с адреса;
+    # получивший отказ приходит снова.
+    held, asked = [], 0
+
+    def crowd():
+        nonlocal held, asked
+        for c, start in held:
+            if c.reset or c.fin or c.complete(start):
+                c.close()
+        held = [(c, start) for c, start in held if (c.src, c.port) in lab.conns]
+        busy = collections.Counter(c.src for c, _ in held)
+        new = [lab.conn(lab.client(20 + k), dport=80) for k in range(20) for _ in range(5 - busy[lab.client(20 + k)])]
+        for c in new:
+            c.syn()
+        lab.pump_until(lambda: all(c.rcv_nxt is not None or c.reset for c in new), 2.0)
+        for c in new:
+            if c.rcv_nxt is None or c.reset:
+                c.close()
+                continue
+            c.send_tcp(ACK)
+            c.established = True
+            asked += 1
+            held.append((c, c.begin(f"/work?ms=25000&i={asked}", "slow.test")))
+
+    for _ in range(3):
+        crowd()
+        lab.pump(0.5)
+    codes, times = near(15, crowd)
+    check(codes == [200] * 15 and times[-1] < 2.0,
+          f"медленного сайта ждут {len(held)} посетителей: соседу 15 ответов из 15, дольше всех {times[-1]:.1f} с",
+          f"медленного сайта ждут {len(held)} посетителей: соседу {codes}, медиана {times[7]:.1f} с, дольше всех {times[-1]:.1f} с")
+    for c, _ in held:
+        c.close()
+    lab.pump(3.0)
+
+    # 2. Туннели: у медленного сайта их столько, сколько даёт порт, по одному
+    # с адреса, и все только что говорили.
+    tunnels = [ask(20 + k, "slow.test", "/ws", 10.0, WS_UPGRADE, keep=True) for k in range(40)]
+    opened = sum(code == 101 for code, _, _ in tunnels)
+    code, took, c = ask(240, "near.test", "/ws", 10.0, WS_UPGRADE, keep=True)
+    check(code == 101 and opened >= 16,
+          f"у медленного сайта {opened} туннелей из 40: соседу туннель за {took:.1f} с",
+          f"у медленного сайта {opened} туннелей из 40: соседу {code}")
+    for _, _, x in tunnels + [(code, took, c)]:
+        x.close()
     return failures
 
 
@@ -2389,7 +2490,7 @@ def black_hole(lab, check, clients, ref):
 
 
 def main():
-    commands = {"guard": guard, "fair": fair, "loss": loss, "ipv6": ipv6, "ipv6app": ipv6app, "dhcp6": dhcp6,
+    commands = {"guard": guard, "fair": fair, "sharedport": sharedport, "loss": loss, "ipv6": ipv6, "ipv6app": ipv6app, "dhcp6": dhcp6,
                 "pmtu": pmtu,
                 "keepalive": keepalive, "synflood": synflood, "scanners": scanners, "dhcp": dhcp, "slowloris": slowloris,
                 "tlsseats": tlsseats,

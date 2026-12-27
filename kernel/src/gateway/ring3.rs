@@ -399,6 +399,8 @@ struct Request {
     trace: RequestTrace,
     /// Порт программы, которой запрос ушёл; 0 — никакой.
     target: u16,
+    /// Место порта; у туннеля оно переходит к нему ([`WebSocketSlot`]).
+    seat: Option<Seat>,
     /// Место в контуре и экземпляр; место долгий ответ отпускает раньше.
     admitted: Option<(Option<InFlight>, Instance)>,
 }
@@ -966,11 +968,13 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
         Op::Slot => {
             let named = Get(buf).addr().unwrap_or(client.peer);
             let key = client.limit_key(client.checked(named));
-            let request = client.state.lock();
-            let admitted = request.request.as_ref().and_then(|r| r.admitted.as_ref());
-            let port = admitted.map_or(0, |(_, instance)| instance.port);
-            drop(request);
-            match WebSocketSlot::take(key, client.port, port) {
+            let mut state = client.state.lock();
+            let (port, program, seat) = state.request.as_mut().map_or((0, 0, None), |r| {
+                let port = r.admitted.as_ref().map_or(0, |(_, instance)| instance.port);
+                (port, r.target, r.seat.take())
+            });
+            drop(state);
+            match WebSocketSlot::take(key, client.port, program, port, seat) {
                 Ok(slot) => {
                     if a & 1 != 0 {
                         metrics::GW_STREAMS_TOTAL.inc();
@@ -1117,6 +1121,7 @@ fn begin(client: &Client, begin: &Begin<'_>) -> Begun {
     let old = client.state.lock().request.replace(Request {
         trace,
         target: 0,
+        seat: None,
         admitted: None,
     });
     drop(old);
@@ -1208,13 +1213,26 @@ fn open(client: &Arc<Client>, target: u16, upload: bool) -> Option<Admitted> {
             retry_s: 0,
         });
     }
-    let named = {
+    let (named, old) = {
         let mut state = client.state.lock();
-        state.request.as_mut().and_then(|r| {
+        let request = state.request.as_mut();
+        request.map_or((None, None), |r| {
             r.target = target;
-            r.trace.client()
+            (r.trace.client(), r.seat.take())
         })
     };
+    // Повтор того же запроса: прежнее место свободно до нового.
+    drop(old);
+    let Some(seat) = Seat::take(client.port, target) else {
+        metrics::GW_REJECTED_SEATS.inc();
+        return Some(Admitted::Refused {
+            status: 503,
+            retry_s: 1,
+        });
+    };
+    if let Some(r) = client.state.lock().request.as_mut() {
+        r.seat = Some(seat);
+    }
     let key = client.limit_key(named.unwrap_or(client.peer));
     crate::limits::visit(key, target);
     let mut waiting: Pin<Box<_>> = Box::pin(admit(target, key, upload));

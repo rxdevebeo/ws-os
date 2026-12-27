@@ -152,6 +152,8 @@ pub static GW_INFLIGHT: Counter = Counter::new();
 pub static GW_QUEUED: Counter = Counter::new();
 pub static GW_REJECTED_SHARE: Counter = Counter::new();
 pub static GW_REJECTED_QUEUE: Counter = Counter::new();
+/// Программа заняла свои места на общем порту (`gateway::Seat`).
+pub static GW_REJECTED_SEATS: Counter = Counter::new();
 pub static GW_REJECTED_BREAKER: Counter = Counter::new();
 /// Соединения, закрытые после ответа: адрес держал больше своей доли обработчиков.
 pub static GW_YIELDED: Counter = Counter::new();
@@ -768,6 +770,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("gw_queued", &GW_QUEUED),
     ("gw_rejected_share", &GW_REJECTED_SHARE),
     ("gw_rejected_queue", &GW_REJECTED_QUEUE),
+    ("gw_rejected_seats", &GW_REJECTED_SEATS),
     ("gw_rejected_breaker", &GW_REJECTED_BREAKER),
     ("gw_yielded", &GW_YIELDED),
     ("gw_domain_unknown", &GW_DOMAIN_UNKNOWN),

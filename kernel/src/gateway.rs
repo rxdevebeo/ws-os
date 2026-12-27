@@ -259,6 +259,7 @@ pub fn set_per_ip(port: u16) {
 
 /// Запускает входную точку порта (один раз; программа может перезапускаться).
 pub fn ensure(port: u16) {
+    count_sharers();
     let conns = config::gateway_conns();
     let handlers = Arc::new(Handlers {
         conns,
@@ -500,8 +501,78 @@ fn counter(metric: Metric) -> &'static metrics::Counter {
     }
 }
 
-/// Место туннеля WebSocket (`gw_websockets`): номер записи в [`TUNNELS`].
-struct WebSocketSlot(u64);
+/// Программ, которым запросы приходят через общий порт доменов; без доменов у
+/// каждой программы порт свой, и здесь 1.
+static SHARERS: AtomicUsize = AtomicUsize::new(1);
+
+/// Пересчитывает [`SHARERS`] по нынешнему манифесту.
+fn count_sharers() {
+    let shared = crate::domains::enabled().then(crate::apps::get).flatten();
+    let n = shared.map_or(1, |m| {
+        let ports = m.programs.iter().filter(|p| !p.acme).filter_map(|p| p.port);
+        ports.filter(|&port| crate::domains::serves(port)).count()
+    });
+    SHARERS.store(n, Ordering::Relaxed);
+}
+
+/// Занятые места: порт входной точки, порт программы, сколько.
+static SEATS: IrqMutex<Vec<(u16, u16, usize)>> = IrqMutex::new("gateway seats", Vec::new());
+
+/// Место порта `door`, занятое запросом к программе `program`: от выбора
+/// программы до конца ответа, а у туннеля — до его конца. Порт у программы
+/// свой — делить нечего, и место не считается (`program` 0).
+struct Seat {
+    door: u16,
+    program: u16,
+}
+
+impl Seat {
+    /// `None` — программа заняла всё, что можно, не отнимая мест у соседей
+    /// (`wsos_gateway::seats`).
+    fn take(door: u16, program: u16) -> Option<Self> {
+        let programs = SHARERS.load(Ordering::Relaxed);
+        if programs <= 1 {
+            return Some(Self { door, program: 0 });
+        }
+        let total = handlers(door).map_or_else(config::gateway_conns, |h| h.conns);
+        let mut seats = SEATS.lock();
+        let of_door = seats.iter().filter(|s| s.0 == door);
+        let busy = of_door.map(|s| s.2).sum();
+        let mine = seats.iter().position(|s| (s.0, s.1) == (door, program));
+        let own = mine.map_or(0, |i| seats[i].2);
+        if !wsos_gateway::seats::admits(total, programs, busy, own) {
+            return None;
+        }
+        match mine {
+            Some(i) => seats[i].2 += 1,
+            None => seats.push((door, program, 1)),
+        }
+        Some(Self { door, program })
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        if self.program == 0 {
+            return;
+        }
+        let mut seats = SEATS.lock();
+        let mine = seats.iter().position(|s| (s.0, s.1) == (self.door, self.program));
+        if let Some(i) = mine {
+            seats[i].2 -= 1;
+            if seats[i].2 == 0 {
+                seats.swap_remove(i);
+            }
+        }
+    }
+}
+
+/// Место туннеля WebSocket (`gw_websockets`): номер записи в [`TUNNELS`] и
+/// место порта, которое было у запроса.
+struct WebSocketSlot {
+    id: u64,
+    _seat: Option<Seat>,
+}
 
 /// Туннель (или запрос, который им станет): клиент (`client_net`), последний байт,
 /// вытеснен ли и кого будить при вытеснении.
@@ -510,6 +581,8 @@ struct Tunnel {
     ip: IpAddr,
     /// Порт экземпляра программы.
     port: u16,
+    /// Порт самой программы.
+    program: u16,
     /// Порт входной точки, чей обработчик занят.
     door: u16,
     /// Доверенный шлюз: за адресом все клиенты.
@@ -533,8 +606,10 @@ impl WebSocketSlot {
     /// `GATEWAY_WEBSOCKET_EVICT_IDLE_MS`), иначе — самый тихий у клиента с
     /// наибольшим числом туннелей. Иначе молчащие туннели держали бы места до
     /// 5 минут, а говорящие раз в полминуты — без срока, и новые получали 503.
+    /// На общем порту программа берёт места по `wsos_gateway::seats`: сверх
+    /// того новый туннель — только вместо её же туннеля.
     /// Отказ — код ответа: 503 (мест нет), 429 (у адреса своя доля).
-    fn take(ip: IpAddr, door: u16, port: u16) -> Result<Self, u16> {
+    fn take(ip: IpAddr, door: u16, program: u16, port: u16, seat: Option<Seat>) -> Result<Self, u16> {
         let total = tunnels(door);
         let per_addr = (total / 8).max(4);
         let now = crate::time::uptime_us();
@@ -557,12 +632,20 @@ impl WebSocketSlot {
         if !trusted && t.iter().filter(live).filter(|x| x.ip == ip).count() >= per_addr {
             return Err(429);
         }
-        if own_full || t.iter().filter(live).count() >= total {
+        let busy = t.iter().filter(live).count();
+        let same = |x: &&Tunnel| live(x) && x.program == program;
+        let programs = SHARERS.load(Ordering::Relaxed);
+        let crowded = !wsos_gateway::seats::admits(total, programs, busy, t.iter().filter(same).count());
+        if own_full || crowded || busy >= total {
             let idle = config::GATEWAY_WEBSOCKET_EVICT_IDLE_MS * 1000;
             let (index, live): (Vec<usize>, Vec<wsos_gateway::tunnels::Live>) = t
                 .iter()
                 .enumerate()
-                .filter(|(_, x)| if own_full { own_live(x) } else { live(x) })
+                .filter(|(_, x)| match (own_full, crowded) {
+                    (true, _) => own_live(x),
+                    (_, true) => same(x),
+                    _ => live(x),
+                })
                 .map(|(i, x)| {
                     let live = wsos_gateway::tunnels::Live {
                         client: x.ip,
@@ -589,6 +672,7 @@ impl WebSocketSlot {
             id,
             ip,
             port,
+            program,
             door,
             shared: trusted,
             last_us: now,
@@ -597,13 +681,13 @@ impl WebSocketSlot {
         });
         drop(t);
         metrics::GW_WEBSOCKETS.inc();
-        Ok(WebSocketSlot(id))
+        Ok(WebSocketSlot { id, _seat: seat })
     }
 
     /// Вытеснен ли туннель; если нет — разбудить `waker` при вытеснении.
     fn evicted(&self, waker: &core::task::Waker) -> bool {
         let mut t = TUNNELS.lock();
-        let Some(x) = t.iter_mut().find(|x| x.id == self.0) else {
+        let Some(x) = t.iter_mut().find(|x| x.id == self.id) else {
             return true;
         };
         if !x.evicted && !x.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
@@ -616,7 +700,7 @@ impl WebSocketSlot {
     fn alive(&self) -> bool {
         let now = crate::time::uptime_us();
         let mut t = TUNNELS.lock();
-        match t.iter_mut().find(|x| x.id == self.0) {
+        match t.iter_mut().find(|x| x.id == self.id) {
             Some(x) if !x.evicted => {
                 x.last_us = now;
                 true
@@ -628,7 +712,7 @@ impl WebSocketSlot {
     /// Через туннель прошли байты.
     fn touch(&self) {
         let now = crate::time::uptime_us();
-        if let Some(x) = TUNNELS.lock().iter_mut().find(|x| x.id == self.0) {
+        if let Some(x) = TUNNELS.lock().iter_mut().find(|x| x.id == self.id) {
             x.last_us = now;
         }
     }
@@ -637,7 +721,7 @@ impl WebSocketSlot {
 impl Drop for WebSocketSlot {
     fn drop(&mut self) {
         let mut t = TUNNELS.lock();
-        if let Some(i) = t.iter().position(|x| x.id == self.0) {
+        if let Some(i) = t.iter().position(|x| x.id == self.id) {
             if !t[i].evicted {
                 metrics::GW_WEBSOCKETS.sub(1);
             }
@@ -918,6 +1002,7 @@ pub fn recovered(port: u16, generation: u32) {
 
 /// Программы в работе — из другого выпуска.
 pub fn replaced() {
+    count_sharers();
     SUSPECT.lock().clear();
     let known: Vec<u16> = CONTROL.lock().iter().map(|(p, _)| *p).collect();
     known.into_iter().for_each(close_breaker);
