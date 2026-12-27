@@ -42,6 +42,8 @@ pub struct Gate {
     pub core: Core,
     pub merges: Vec<Merge>,
     pub queues: Vec<Queue>,
+    /// Доля каждой программы в новых соединениях, по порядку `policy.apps`.
+    dials: Vec<&'static https::Dials>,
 }
 
 impl Gate {
@@ -63,11 +65,27 @@ impl Gate {
             .into_iter()
             .map(|i| Queue::open(&core, i, state))
             .collect();
-        Gate {
+        let mut gate = Gate {
             core,
             merges,
             queues,
-        }
+            dials: Vec::new(),
+        };
+        gate.share_dials(None);
+        gate
+    }
+
+    /// Делит между программами `per_min` новых соединений в минуту — столько
+    /// ядро даёт шлюзу. Зовётся один раз при запуске.
+    pub fn share_dials(&mut self, per_min: Option<u32>) {
+        let apps = self.core.policy.apps.len();
+        let share = || &*Box::leak(Box::new(https::Dials::share(per_min, apps)));
+        self.dials = (0..apps).map(|_| share()).collect();
+    }
+
+    fn dials(&self, app: &App) -> Option<&'static https::Dials> {
+        let at = self.core.policy.apps.iter().position(|a| a.name == app.name)?;
+        self.dials.get(at).copied()
     }
 
     /// Решение владельца об адресе.
@@ -285,7 +303,7 @@ fn answer(gate: &Gate, app: &App, r: &Incoming, stream: &mut TcpStream) -> Answe
         Kind::Refuse {
             customers: Some(_), ..
         } if rest == "/keys" || rest.starts_with("/keys/") => customer_keys(&gate.core, c, r, rest).map(Some),
-        Kind::Refuse { .. } => forward(&gate.core, app, c, r, rest, stream).map(|()| None),
+        Kind::Refuse { .. } => forward(&gate.core, gate.dials(app), app, c, r, rest, stream).map(|()| None),
         Kind::Lines { .. } => Err(Denied::new(404, "this app has no such channel")),
     }
 }
@@ -372,6 +390,7 @@ fn enqueue(
     r: &Incoming,
 ) -> Result<(u16, String), Denied> {
     let key = |name: &str| name.eq_ignore_ascii_case("idempotency-key");
+    let is_shared = matches!(&c.kind, Kind::Queue(q) if q.is_shared());
     let m = queue::Incoming {
         key: r
             .headers
@@ -382,7 +401,15 @@ fn enqueue(
             .content_type
             .as_deref()
             .unwrap_or("application/octet-stream"),
-        headers: forwarded(c, r).filter(|(n, _)| !key(n)).collect(),
+        // Общую очередь получатель видит одним клиентом: чужой ключ повтора
+        // занимать нельзя и здесь.
+        headers: forwarded(c, r)
+            .filter(|(n, _)| !key(n))
+            .map(|(n, v)| match is_shared && is_retry_key(n) {
+                true => (n, retry_key(&app.name, v)),
+                false => (n, v.to_string()),
+            })
+            .collect(),
         body: &r.body,
     };
     let id = queue.accept(core, &app.name, target, &m)?;
@@ -539,6 +566,7 @@ fn master_key(core: &Core, c: &Channel) -> Result<Vec<u8>, Denied> {
 /// после обрыва, неизвестно.
 fn forward(
     core: &Core,
+    dials: Option<&'static https::Dials>,
     app: &App,
     c: &Channel,
     r: &Incoming,
@@ -689,13 +717,13 @@ fn forward(
             .address(to, &["https://", "http://127.0.0.1:"], key)
             .map_err(no_key)?,
     };
-    if rule.is_some() {
-        url = join(&url, rest);
-    }
     let mut hidden = own.keys.clone();
     // Адрес из секрета программа тоже не узнаёт.
     if matches!(to, To::Secret(_)) {
-        hidden.push(url.clone());
+        hidden.extend(secret_parts(&url));
+    }
+    if rule.is_some() {
+        url = join(&url, rest);
     }
     let shown = match rule {
         Some(rule) => format!("{}: {}", rule.name, r.shown()),
@@ -717,6 +745,7 @@ fn forward(
         silence: Duration::from_secs(*wait_s),
         // Хост назвала программа: частную сеть она так не достанет.
         public_only: host.is_some(),
+        dials,
         ..Limits::default()
     };
     // Всё, что может отказать до отправки, позади.
@@ -725,12 +754,16 @@ fn forward(
     // сдерживает и попытки. Ушёл ли он, неизвестно — не возвращается, и повтор
     // — с ключом идемпотентности.
     let no_answer = |e: https::Failed| {
-        if let https::Failed::Unsent(_) = e {
+        let is_busy = e == https::Failed::Busy;
+        if is_busy || matches!(e, https::Failed::Unsent(_)) {
             let back: Vec<(&Spend, u64)> = charge.day.iter().map(|s| (s, 0)).collect();
             core.store.correct(&back, day);
         }
         let e = String::from(e);
         say!("{}: {shown}: {e}", c.name);
+        if is_busy {
+            return busy(e);
+        }
         Denied::new(502, "no answer from the provider")
     };
     let hops = Hops {
@@ -791,6 +824,7 @@ fn forward(
             opened: rule,
             hidden: &hidden,
             key,
+            big: None,
         };
         let why = ws::run(stream, reply.into_duplex(), &mut judge);
         say!("{}: {shown}: {why}", c.name);
@@ -821,8 +855,13 @@ fn forward(
             told = no_reader();
         }
         let head = r.method == Method::Head;
+        let mut big = None;
         if relay(core, c, reply, &hidden, head, stream, |part| {
-            told.feed(part)
+            // Нет места держать ответ — расход останется списанным.
+            match hold(&mut big, told.held() + part.len(), &app.name, core) {
+                true => told.feed(part),
+                false => told.fail(),
+            }
         })? {
             settle(told);
         }
@@ -868,6 +907,30 @@ fn forward(
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(&answer.body));
     Ok(())
+}
+
+/// Доля программы в новых соединениях кончилась: место вернётся за секунды.
+fn busy(why: String) -> Denied {
+    Denied::new(503, why).retry(5)
+}
+
+/// Что из секретного адреса узнают в ответе: он весь, его путь — серверы
+/// называют в ошибках только путь — и длинные части пути и строки запроса.
+/// Короткие — обычные слова: ответ с ними не утечка.
+fn secret_parts(url: &str) -> Vec<String> {
+    const LONG: usize = 16;
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = rest.find('/').map_or("", |i| &rest[i..]);
+    let own_path = path.split('?').next().unwrap_or("");
+    let parts = path.split(['/', '?', '&', '=']);
+    let long = [path, own_path, own_path.trim_end_matches('/')]
+        .into_iter()
+        .chain(parts)
+        .filter(|p| p.len() >= LONG);
+    let mut all: Vec<String> = std::iter::once(url).chain(long).flat_map(super::spellings).collect();
+    all.sort();
+    all.dedup();
+    all
 }
 
 /// Ответ, который держат в памяти целиком, — не больше.
@@ -1008,7 +1071,12 @@ impl Hops<'_> {
     }
 
     fn failed(&self, e: https::Failed) -> Denied {
-        say!("{}: {}: {}", self.c.name, self.shown, String::from(e));
+        let is_busy = e == https::Failed::Busy;
+        let e = String::from(e);
+        say!("{}: {}: {e}", self.c.name, self.shown);
+        if is_busy {
+            return busy(e);
+        }
         Denied::new(502, "no answer from the host of the redirect")
     }
 }
@@ -1116,17 +1184,15 @@ fn answer_head(
     Ok(head)
 }
 
-/// Сколько последних байт `text` могут быть началом ключа: они ждут
-/// следующей части.
+/// Сколько последних байт `text` ждут следующей части: в них мог начаться
+/// ключ. С самим ключом хвост не сравнивается: программа видит, где кончилась
+/// часть, и по ней подобрала бы ключ знак за знаком. Управляющих байтов в
+/// ключах нет ([`Core::secret`]), поэтому событие SSE уходит сразу. Длина
+/// ключа видна только с точностью до 64 байт.
 fn held(hidden: &[String], text: &[u8]) -> usize {
-    hidden
-        .iter()
-        .flat_map(|key| {
-            let key = key.as_bytes();
-            (1..key.len().min(text.len() + 1)).filter(move |&n| text.ends_with(&key[..n]))
-        })
-        .max()
-        .unwrap_or(0)
+    let longest = hidden.iter().map(String::len).max().unwrap_or(0);
+    let tail = text.iter().rev().take(longest.next_multiple_of(64));
+    tail.take_while(|b| !b.is_ascii_control()).count()
 }
 
 /// Канал со `stream = true`: части ответа уходят программе по мере прихода.
@@ -1206,6 +1272,8 @@ struct Messages<'a> {
     hidden: &'a [String],
     /// Ключ клиента, если канал с `customers`.
     key: Option<&'a str>,
+    /// Место сообщения больше [`SMALL_WHOLE`].
+    big: Option<Big>,
 }
 
 impl ws::Judge for Messages<'_> {
@@ -1230,6 +1298,23 @@ impl ws::Judge for Messages<'_> {
         }
         found
     }
+
+    fn room(&mut self, size: usize) -> bool {
+        hold(&mut self.big, size, &self.app.name, self.core)
+    }
+}
+
+/// Держит место [`Big`], пока в памяти больше [`SMALL_WHOLE`] байт одного
+/// ответа; `false` — мест нет.
+fn hold(big: &mut Option<Big>, size: usize, app: &str, core: &Core) -> bool {
+    if size <= SMALL_WHOLE {
+        *big = None;
+    } else if big.is_none() {
+        let alone = core.policy.apps.len() == 1;
+        *big = Big::take(app, alone, Duration::from_secs(5));
+        return big.is_some();
+    }
+    true
 }
 
 /// Путь и строка запроса программы — после пути и строки запроса канала.
@@ -2597,19 +2682,62 @@ fields = ["q"]
     }
 
     #[test]
-    fn a_tail_that_may_begin_a_key_waits() {
+    fn the_tail_that_waits_does_not_depend_on_the_key() {
         let keys = ["abcab".to_string(), "xy".to_string()];
+        let long = "z".repeat(200);
         for (text, want) in [
             ("", 0),
-            ("zz", 0),
-            ("zza", 1),
-            ("zabca", 4),
-            ("abcx", 1),
-            ("abc", 3),
-            ("xyz", 0),
+            ("zz", 2),
+            // Начало ключа и другой текст ждут одинаково.
+            ("zzabca", 6),
+            ("zzqqqq", 6),
+            ("data: 1\n\n", 0),
+            ("data: 1\n\ndat", 3),
+            (&long, 64),
         ] {
             assert_eq!(held(&keys, text.as_bytes()), want, "{text}");
+            let other = ["q".repeat(5)];
+            assert_eq!(held(&other, text.as_bytes()), want, "{text}");
         }
+        assert_eq!(held(&[], b"zz"), 0);
+    }
+
+    #[test]
+    fn a_secret_address_is_known_by_its_path_too() {
+        let hidden = secret_parts("https://hooks.test/services/T0/B0/abcdefgh12345678XY?sig=0123456789abcdefg");
+        for text in [
+            "Cannot POST /services/T0/B0/abcdefgh12345678XY",
+            "{\"path\":\"\\/services\\/T0\\/B0\\/abcdefgh12345678XY\"}",
+            "/services/T0/B0/abcdefgh12345678XY/",
+            "no such hook: abcdefgh12345678XY",
+            "bad 0123456789abcdefg",
+            "%2Fservices%2FT0%2FB0%2Fabcdefgh12345678XY",
+        ] {
+            assert!(leaks(&hidden, text.as_bytes()), "{text}");
+        }
+        assert!(!leaks(&hidden, b"services T0 B0 hooks.test"));
+        // Короткий путь — обычные слова.
+        assert!(!leaks(&secret_parts("https://a.test/v1/events"), b"/v1/events"));
+    }
+
+    #[test]
+    fn an_app_has_its_own_share_of_new_connections() {
+        let share = https::Dials::share(Some(20), 2);
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        let http = https::Http::new("t", rustls::RootCertStore::empty()).unwrap();
+        let limits = Limits {
+            dials: Some(Box::leak(Box::new(share))),
+            ..Limits::default()
+        };
+        let ask = || http.request_within("GET", &format!("http://127.0.0.1:{port}/"), &[], None, limits);
+        // (20 - 2) / 2: десятая часть — самому шлюзу.
+        for _ in 0..9 {
+            assert!(matches!(ask(), Err(https::Failed::Unsent(_))));
+        }
+        assert_eq!(ask().unwrap_err(), https::Failed::Busy);
+        // Без предела у шлюза его нет и у программы.
+        let free = https::Dials::share(None, 1);
+        assert!((0..5000).all(|_| free.take("127.0.0.1:1")));
     }
 
     /// Поставщик, который шлёт части по команде теста; канал `llm` со
@@ -2680,12 +2808,11 @@ fields = ["q"]
         send.send(b"9\r\ndata: 1\n\n\r\n").unwrap();
         until(&mut client, "9\r\ndata: 1\n\n\r\n");
         // Блок поставщика разрезан посередине, хвост похож на начало ключа.
-        send.send(b"9\r\nda").unwrap();
-        until(&mut client, "2\r\nda\r\n");
+        send.send(b"9\r\n2\n").unwrap();
+        until(&mut client, "2\r\n2\n\r\n");
         send.send(b"ta: s3c\r\n").unwrap();
-        until(&mut client, "4\r\nta: \r\n");
         send.send(b"0\r\n\r\n").unwrap();
-        until(&mut client, "3\r\ns3c\r\n0\r\n\r\n");
+        until(&mut client, "7\r\nta: s3c\r\n0\r\n\r\n");
         drop(send);
         provider.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2695,8 +2822,8 @@ fields = ["q"]
     fn a_key_split_between_parts_never_reaches_the_app() {
         let (dir, gate, send, mut client, provider) = streaming("streamleak");
         send.send(EVENTS).unwrap();
-        send.send(b"5\r\nok s3\r\n").unwrap();
-        until(&mut client, "3\r\nok \r\n");
+        send.send(b"5\r\nok\ns3\r\n").unwrap();
+        until(&mut client, "3\r\nok\n\r\n");
         send.send(b"4\r\ncret\r\n0\r\n\r\n").unwrap();
         let mut rest = String::new();
         client.read_to_string(&mut rest).unwrap();
@@ -2752,11 +2879,11 @@ fields = ["q"]
     #[test]
     fn a_broken_stream_has_no_end() {
         for (name, head, body) in [
-            ("cutchunk", EVENTS, &b"5\r\nhel"[..]),
+            ("cutchunk", EVENTS, &b"5\r\nhel\n"[..]),
             (
                 "cutlength",
                 &b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"[..],
-                &b"hel"[..],
+                &b"hel\n"[..],
             ),
         ] {
             let (dir, _gate, send, mut client, provider) = streaming(name);

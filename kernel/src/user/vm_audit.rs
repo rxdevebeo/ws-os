@@ -175,7 +175,7 @@ fn foreign(vma: &Vma, va: u64, flags: PageTableFlags) -> Result<Option<u64>, &'s
             .ok_or("not a whole page of the release");
     }
     match source {
-        Backing::Shared(map) => Ok(map.0.frame_for_map(off / PAGE_SIZE)),
+        Backing::Shared(map) => Ok(map.frame(off / PAGE_SIZE)),
         _ => Err("a file frame in a private mapping"),
     }
 }

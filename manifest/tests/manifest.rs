@@ -165,8 +165,6 @@ fn outbound_scoped_addresses() {
     }
     for (rule, to, port) in [
         ("*:443", "8.8.8.8", 443),
-        ("*:5432", "10.0.0.5", 5432),
-        ("0.0.0.0/0:*", "192.168.1.1", 80),
         ("127.0.0.1:6379", "127.0.0.1", 6379),
         ("127.0.0.0/8:*", "127.0.0.1", 80),
         ("169.254.169.254:80", "169.254.169.254", 80),
@@ -192,6 +190,61 @@ fn outbound_scoped_addresses() {
     }
     assert!(allows("[fd00:ec2::254]:80", "fd00:ec2::254", 80));
     assert!(wsos_manifest::scope(ip("fd00:ec2::253")).is_none());
+}
+
+/// Широкие правила — это интернет, а не частная сеть машины: к соседям по ней
+/// ведёт только правило, которое их назвало.
+#[test]
+fn wide_rules_do_not_lead_into_private_networks() {
+    let named = |host: &str, _: IpAddr| host == "db.internal.example";
+    let allows = |rule: &str, to: &str| {
+        Rule::parse(rule).unwrap().allows(to.parse().unwrap(), 443, &[], &named)
+    };
+    for to in [
+        "10.0.0.5",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.255",
+        "fd00:7::1",
+        "fc00::1",
+        "::ffff:10.0.0.5",
+        // Те же адреса через шлюз NAT64 и 6to4.
+        "64:ff9b::a00:5",
+        "2002:a00:5::1",
+        "2002:c0a8:101::1",
+    ] {
+        for wide in ["*:443", "0.0.0.0/0:443", "[::/0]:443", "[2000::/3]:443", "[64:ff9b::/96]:443"] {
+            assert!(!allows(wide, to), "{wide} -> {to}");
+        }
+        assert!(allows("db.internal.example:443", to), "{to}");
+    }
+    for (rule, to) in [
+        ("10.0.0.5:443", "10.0.0.5"),
+        ("10.0.0.0/8:443", "10.200.0.5"),
+        ("10.0.0.0/8:443", "::ffff:10.200.0.5"),
+        ("[fd00:7::/64]:443", "fd00:7::1"),
+        ("[64:ff9b::a00:5]:443", "64:ff9b::a00:5"),
+        ("*:443", "172.32.0.1"),
+        ("*:443", "100.128.0.1"),
+        ("*:443", "192.169.0.1"),
+        ("*:443", "64:ff9b::808:808"),
+        ("*:443", "2001:db8::5"),
+        ("0.0.0.0/0:443", "8.8.8.8"),
+    ] {
+        assert!(allows(rule, to), "{rule} -> {to}");
+    }
+    // Метаданные облака не видны и через шлюз.
+    for meta in ["64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1"] {
+        assert!(!allows("[::/0]:443", meta) && !allows("db.example.com:443", meta), "{meta}");
+        assert!(wsos_manifest::scope(meta.parse().unwrap()).is_some(), "{meta}");
+    }
+    // Правило, назвавшее свою частную сеть, в ней и широкое.
+    let any = Rule::parse("*:443@private").unwrap();
+    let to = "10.0.0.5".parse().unwrap();
+    assert!(any.allows_on(Some("private"), to, 443, &[], &named));
+    assert!(!any.allows_on(None, to, 443, &[], &named));
 }
 
 #[test]
@@ -439,12 +492,14 @@ fn bun_profile_follows_admission_rules() {
 fn http_profile_has_only_its_own_calls() {
     let p = Profile::http(500);
     assert_eq!(p.name, "http");
-    assert_eq!(p.count(), Some(7));
+    assert_eq!(p.count(), Some(6));
     assert!(p.contains(500));
     assert!(!p.exec && !p.file_locks);
-    for n in ["read", "write", "epoll_wait", "mmap", "munmap", "exit_group"] {
+    for n in ["write", "epoll_wait", "mmap", "munmap", "exit_group"] {
         assert!(p.contains(u64::from(profile::number(n).unwrap())), "{n}");
     }
+    // Каналы процесс читает вызовом ядра, которое следит за ответами.
+    assert!(!p.contains(u64::from(profile::number("read").unwrap())));
     assert_eq!(
         p.check(u64::from(profile::number("socket").unwrap()), [0, 0]),
         Verdict::Deny

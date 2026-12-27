@@ -31,7 +31,7 @@ ssh HOST connect app api.example.com:443
 
 | Answer | What to do |
 | --- | --- |
-| Denied | Add the address to `outbound` and deploy. A rule by name also needs `"dns"` |
+| Denied | Add the address to `outbound` and deploy. A rule by name also needs `"dns"`. `"*:PORT"` does not lead to private addresses such as `10.0.0.5`: name the address or its network |
 | The name does not resolve | `ssh HOST resolve api.example.com`. Is the name in the rules of this program? |
 | Timeout | The firewall of the other side, or a private network without `@NAME` in the rule |
 | Works here, fails in the program | It uses another name after a redirect, or connected before asking DNS |
@@ -100,6 +100,7 @@ ssh HOST budgets
 | --- | --- |
 | `memory_mib is used up` | Raise it, or look for a leak: does the peak grow every day? |
 | `data_mib`, `data_files is used up` | Raise the key, or remove old files |
+| `tmp_mib is used up` | Raise the key, or remove files from `/tmp`. The holes of another program's file that this program mapped count here too |
 | "Of this machine" | The machine is too small, not the key |
 | `fds`, `threads`, `kernel_heap_kib` is used up | Too many connections: a pool; then raise the key |
 | Volume almost full | `ssh HOST volume status`, `ssh HOST volume snapshots`: old snapshots hold space. Enlarge the disk, then `ssh HOST volume grow` |

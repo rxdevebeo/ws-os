@@ -221,6 +221,25 @@ pub struct Link {
     pub write: Waker,
     /// У соединения по TCP — его ящик.
     pub mail: Option<Arc<Mailbox>>,
+    /// У канала к программе с хранилищем `/files`.
+    pub watch: Option<Watch>,
+}
+
+/// Что ядро само видит в канале программы, которая отдаёт файлы через
+/// `X-Accel-Redirect`.
+pub struct Watch {
+    /// Область её файлов.
+    area: String,
+    seen: IrqMutex<Box<wsos_http1::Exchanges>>,
+}
+
+impl Watch {
+    pub fn new(area: String) -> Self {
+        Self {
+            area,
+            seen: IrqMutex::new("http exchanges", Box::default()),
+        }
+    }
 }
 
 impl Link {
@@ -234,6 +253,7 @@ impl Link {
         let write: Waker = Arc::new(Side::<WRITE>(raise.clone())).into();
         Self {
             mail: tcp.map(|handle| Mailbox::new(handle, read.clone(), write.clone())),
+            watch: None,
             read,
             write,
             raise,
@@ -287,9 +307,18 @@ pub fn transfer(
         *buffer = crate::memory::try_zeroed(ring3::MAX_IO)?;
     }
     let data = &mut buffer[..len.min(ring3::MAX_IO)];
+    // Замок — на всю передачу: ответы и запросы видны в том порядке, в каком
+    // шли по каналу.
+    let mut seen = socket.link().and_then(|l| l.watch.as_ref()).map(|w| w.seen.lock());
+    if let Some(seen) = seen.as_mut().filter(|_| crate::memory::heap_low()) {
+        seen.lose();
+    }
     let ret = if read {
         let ret = socket.read_armed(data);
         let n = ret.max(0) as u32 as usize;
+        if let Some(seen) = &mut seen {
+            seen.read(&data[..n]);
+        }
         // Быстрый путь проверил страницы до чтения. На медленном данных уже
         // не вернуть, но об успехе не сообщается; `None` повторил бы чтение.
         if copy(&mut data[..n]) { ret } else { -EFAULT }
@@ -297,7 +326,11 @@ pub fn transfer(
         if !copy(data) {
             return None;
         }
-        socket.write_armed(data, more)
+        let ret = socket.write_armed(data, more);
+        if let Some(seen) = &mut seen {
+            seen.wrote(&data[..ret.max(0) as usize]);
+        }
+        ret
     };
     Some(ret)
 }
@@ -752,6 +785,10 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
         Op::Events => return events(proc, buf),
         Op::Healthy => return (crate::boot::monitor_health().is_empty().into(), 0),
         Op::Close => return (close(proc, fd), 0),
+        Op::Believed => {
+            let is_open = watching(proc, a, |_, seen| seen.is_open());
+            return (is_open.unwrap_or(true).into(), 0);
+        }
         Op::Taken => return (with_channel(proc, a, |end| end.taken_by_peer() as i64), 0),
         Op::Reset => {
             let reset = |end: &pipe::End| {
@@ -908,11 +945,7 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             return asset(proc, &ask, buf);
         }
         Op::Stored => {
-            let path = buf.get(..a as usize).and_then(|p| core::str::from_utf8(p).ok());
-            let Some(path) = path.map(String::from) else {
-                return (-EINVAL, 0);
-            };
-            return stored(proc, &client, &path, buf);
+            return stored(proc, a, buf);
         }
         Op::Send => send(proc, &client, socket, a, buf),
         Op::Connect => connect_to(proc, &client),
@@ -1046,6 +1079,21 @@ fn with_channel(proc: &Process, fd: u64, f: impl FnOnce(&pipe::End) -> i64) -> i
         _ => None,
     }
     .unwrap_or(-EBADF)
+}
+
+/// Что ядро знает об ответах в канале к программе с `/files`.
+fn watching<R>(
+    proc: &Process,
+    fd: u64,
+    f: impl FnOnce(&str, &wsos_http1::Exchanges) -> R,
+) -> Option<R> {
+    let file = proc.files.lock().get(fd);
+    let files::FileKind::Socket(s) = &file.as_ref()?.kind else {
+        return None;
+    };
+    let watch = s.link()?.watch.as_ref()?;
+    let seen = watch.seen.lock();
+    Some(f(&watch.area, &seen))
 }
 
 fn begin(client: &Client, begin: &Begin<'_>) -> Begun {
@@ -1211,7 +1259,12 @@ fn connect_to(proc: &Process, client: &Client) -> i64 {
         Err(Stop::Close) => return -502,
     };
     let tight = !pipe::has_room(port, end.generation);
-    match install(proc, files::nonblocking_socket(Socket::from_pipe(end).linked(proc.http_slot()))) {
+    let socket = Socket::from_pipe(end).linked(proc.http_slot());
+    let socket = match crate::apps::files_area(port) {
+        Some(area) => socket.watched(area),
+        None => socket,
+    };
+    match install(proc, files::nonblocking_socket(socket)) {
         Ok(fd) => i64::from(fd) | i64::from(tight) << 32,
         Err(_) => -503,
     }
@@ -1245,6 +1298,11 @@ fn source_withheld() {
 
 /// Клиент без соединения: от имени самой машины.
 fn local(proc: &Process, port: u16) -> i64 {
+    // Процесс может быть взломан, а контур и счёт ответов заводятся по порту
+    // и не удаляются: у порта должна быть входная точка.
+    if super::handlers(port).is_none() {
+        return -EINVAL;
+    }
     let info = wsos_gateway::Conn {
         peer: crate::net::LOOPBACK.address().into(),
         port,
@@ -1314,11 +1372,19 @@ fn asset(proc: &Process, ask: &AssetAsk<'_>, buf: &mut [u8]) -> (i64, usize) {
     (0, p.len())
 }
 
-/// Файл `/files` программы, которая ответила на запрос клиента.
-fn stored(proc: &Process, client: &Client, path: &str, buf: &mut [u8]) -> (i64, usize) {
+/// Файл `/files`, который программа назвала последним ответом в канале `up`.
+/// Путь ядро прочло там само: взломанный процесс HTTP чужих файлов не откроет.
+fn stored(proc: &Process, up: u64, buf: &mut [u8]) -> (i64, usize) {
     use crate::filestore::{Found, Reader, lookup, within};
-    let target = client.state.lock().request.as_ref().map_or(0, |r| r.target);
-    let full = crate::apps::files_area(target).and_then(|area| within(&area, path));
+    let full = watching(proc, up, |area, seen| match seen.is_lost() {
+        true => Err(-EAGAIN),
+        false => Ok(seen.path().and_then(|path| within(area, path))),
+    });
+    let full = match full {
+        Some(Err(e)) => return (e, 0),
+        Some(Ok(full)) => full,
+        None => None,
+    };
     let Some(Ok(Found::File(file))) = full.map(|p| lookup(&p)) else {
         return (-ENOENT, 0);
     };

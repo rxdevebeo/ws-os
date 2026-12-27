@@ -27,7 +27,7 @@ use crate::sync::{AsyncLock, IrqMutex};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use changes::{Change, Changes};
 use core::future::poll_fn;
@@ -154,13 +154,21 @@ struct Page {
     dirty: bool,
     /// Брали ли страницу с прошлого круга вытеснения.
     used: bool,
+    /// Кадр, который отдан на запись и заменён усечением: пока он не на
+    /// диске, прочесть страницу оттуда нельзя.
+    behind: Option<Weak<Frame>>,
 }
 
 impl Page {
     /// Вытеснять рано: не записана, нужна недавно или сейчас.
     fn busy(&self, zero: &Arc<Frame>) -> bool {
         let shared = Arc::strong_count(&self.frame) > 1 && !Arc::ptr_eq(&self.frame, zero);
-        self.dirty || self.used || shared
+        self.dirty || self.used || shared || self.waits()
+    }
+
+    /// Прежний кадр ещё ждёт записи или читателя.
+    fn waits(&self) -> bool {
+        self.behind.as_ref().is_some_and(|b| b.strong_count() > 0)
     }
 }
 
@@ -886,13 +894,7 @@ impl State {
 
     /// Прямые потомки каталога после имени `after`.
     fn child(&self, dir: &str, after: Option<&str>) -> Option<(String, Node)> {
-        use core::ops::Bound;
-        let from = alloc::format!("{dir}/{}", after.unwrap_or(""));
-        self.names
-            .range::<str, _>((Bound::Excluded(from.as_str()), Bound::Unbounded))
-            .map_while(|(p, n)| Some((p.strip_prefix(dir)?.strip_prefix('/')?, n)))
-            .find(|(name, _)| !name.contains('/'))
-            .map(|(name, n)| (name.into(), *n))
+        wsos_files::child(&self.names, dir, after).map(|(name, n)| (name.into(), *n))
     }
 
     /// Имя файла снято: он живёт, пока открыт, и место до тех пор за
@@ -1261,7 +1263,7 @@ pub async fn shed(ino: u64, len: u64) {
             let keys: Vec<(u32, bool)> = part
                 .map(|(k, slot)| {
                     // Не изменённая и никем не занятая: на диске — она же.
-                    let idle = matches!(slot, Slot::Ready(p) if !p.dirty
+                    let idle = matches!(slot, Slot::Ready(p) if !p.dirty && !p.waits()
                         && (Arc::strong_count(&p.frame) == 1 || Arc::ptr_eq(&p.frame, &s.zero)));
                     (k.1, idle)
                 })
@@ -1495,8 +1497,15 @@ impl State {
             match self.map.get_mut(&last) {
                 // Страницу держит фиксация, и на диске ещё прежнее — или
                 // читатель.
-                Some(Slot::Ready(p)) if p.dirty || flying || Arc::strong_count(&p.frame) > 1 => {
+                Some(Slot::Ready(p))
+                    if p.dirty || flying || p.waits() || Arc::strong_count(&p.frame) > 1 =>
+                {
+                    let is_hole = Arc::ptr_eq(&p.frame, &self.zero);
+                    let old = Arc::downgrade(&p.frame);
                     writable(p)?.bytes()[tail..].fill(0);
+                    if !p.waits() && !is_hole {
+                        p.behind = Some(old);
+                    }
                 }
                 // Читатели спросят снова.
                 Some(_) => {
@@ -1545,6 +1554,7 @@ impl State {
             frame,
             dirty,
             used: dirty,
+            behind: None,
         };
         if !matches!(
             self.map.insert(key, Slot::Ready(page)),
@@ -2168,9 +2178,13 @@ impl State {
         any
     }
 
+    /// Среди каких файлов искать изменённые. Когда фиксируется всё, — только
+    /// они сами: копия всех номеров с поиском каждого занимала бы ядро и у
+    /// программы, которая изменила один файл из многих тысяч.
     fn chosen(&self, all: bool, files: &BTreeSet<u64>) -> Vec<u64> {
         if all {
-            self.inodes.keys().copied().collect()
+            let changed = self.inodes.iter().filter(|(_, i)| i.changed());
+            changed.map(|(ino, _)| *ino).collect()
         } else {
             files.iter().copied().collect()
         }

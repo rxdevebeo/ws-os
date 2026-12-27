@@ -6,7 +6,8 @@
 //! прерываниями. Поэтому после запуска исполнителя `log!` только кладёт запись
 //! (`wsos-logrec`: время, уровень, подсистема, сообщение, поля) в кольцо, а
 //! исполнитель выводит её текстом по частям (`drain`) не дольше
-//! DRAIN_BUDGET_US за итерацию, с разрешёнными прерываниями и не дожидаясь
+//! DRAIN_BUDGET_US за итерацию, а пока CPU 0 ждёт работа — в небольшую
+//! долю времени (`Turn`), с разрешёнными прерываниями и не дожидаясь
 //! передатчика: на `e2` в Compute Engine порт держит свои 115200 бод, и
 //! ожидание стоило 1,7 мс на итерацию, 0,6 с на строку метрик. То же кольцо
 //! читают консоль (`log`) и файл лога на томе (`logfile.rs`), каждый со своей
@@ -22,7 +23,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_logrec::follow::{Follower, Next};
 use wsos_logrec::ring::Ring;
-use wsos_logrec::uart::{Pace, Share, TX_FIFO};
+use wsos_logrec::uart::{Pace, Share, TX_FIFO, Turn};
 use wsos_logrec::{Fields, Format, Level, MAX_RECORD, Meta, Notice, Record, encode, set_unix};
 
 const COM1: u16 = 0x3F8;
@@ -53,6 +54,8 @@ const SKIP_MOST: u32 = 64;
 /// около 6,5 КиБ, а итог процесса при выходе (вызовы, куча) — серия строк; при
 /// 16 КиБ и медленном UART они терялись (test-bun files).
 const PENDING_SIZE: u64 = 64 * 1024;
+/// Ждёт больше — вывод не уступает работе: иначе строки начнут пропадать.
+const CROWDED: u64 = PENDING_SIZE / 4;
 /// Строка COM1 длиннее обрезается.
 const LINE_SIZE: usize = 9 * 1024;
 /// Сколько байт выводить между проверками времени в `drain`.
@@ -324,6 +327,10 @@ impl Log {
         self.line.at < self.line.len || self.com1.pending(&self.ring)
     }
 
+    fn backlog(&self) -> u64 {
+        self.com1.backlog(&self.ring)
+    }
+
     /// Выводит всё сразу, без локов вывода.
     fn print(&mut self) {
         let mut chunk = [0u8; 256];
@@ -586,31 +593,60 @@ pub fn history_snapshot(out: &mut [u8]) -> usize {
 }
 
 /// Место в передатчике; меняет его владелец [`DRAINING`].
-static PACE: IrqMutex<Pace> = IrqMutex::new("uart pace", Pace::new());
+static PACE: IrqMutex<(Pace, Turn)> = IrqMutex::new("uart pace", (Pace::new(), Turn::new()));
 
-/// Выводит буфер, пока он не опустеет, передатчик принимает байты и не вышел
-/// `budget_us`. Занятого передатчика не ждёт: остаток — в следующий раз.
 /// В буфере есть невыведенное.
 pub fn pending() -> bool {
     LOG.lock().pending()
 }
 
-pub fn drain(budget_us: u64) {
-    drain_with(budget_us, false);
+/// Выводит буфер, пока он не опустеет, передатчик принимает байты, не вышел
+/// `budget_us` и CPU 0 не ждёт работа (`waits`). Занятого передатчика не ждёт:
+/// остаток — в следующий раз. Работа уже есть — порция раз в несколько
+/// итераций ([`Turn`]). `true` — порт принимает, и вывести есть что: спать
+/// рано, иначе остаток достанется времени, когда работа будет.
+pub fn drain(budget_us: u64, waits: impl Fn() -> bool) -> bool {
+    let crowded = {
+        let log = LOG.lock();
+        if !log.pending() {
+            return false;
+        }
+        log.backlog() > CROWDED
+    };
+    let now = crate::time::uptime_us();
+    let waiting = !crowded && waits();
+    let budget_us = PACE.lock().1.budget(now, budget_us, waiting);
+    if budget_us == 0 {
+        return false;
+    }
+    let (left, wrote) = if crowded || waiting {
+        drain_with(budget_us, DRAIN_CHUNK, false, || false)
+    } else {
+        // Байт — до ста микросекунд: работа не ждёт и четырёх.
+        drain_with(budget_us, 1, false, waits)
+    };
+    if wrote {
+        let backlog = LOG.lock().backlog();
+        PACE.lock().1.took(crate::time::uptime_us(), backlog, PENDING_SIZE);
+    }
+    left && wrote
 }
 
-/// `wait` — ждать передатчик. Возвращает true, если в буфере ещё что-то осталось.
-fn drain_with(budget_us: u64, wait: bool) -> bool {
+/// `wait` — ждать передатчик, `stop` — пора прерваться: спрашивается, как и
+/// время, каждые `step` байт. Возврат: осталось ли что-то в буфере и вышло ли
+/// хоть что-то.
+fn drain_with(budget_us: u64, step: usize, wait: bool, stop: impl Fn() -> bool) -> (bool, bool) {
     if DRAINING.swap(true, Ordering::Acquire) {
-        return true;
+        return (true, false);
     }
     let mut now = crate::time::uptime_us();
     // Время строк программ.
     let mut spent = 0;
+    let mut wrote = false;
     let deadline = now + budget_us;
-    let mut pace = *PACE.lock();
+    let mut pace = PACE.lock().0;
     // Байт в эмулируемый UART в VirtualBox стоит до ~100 мкс, поэтому время
-    // проверяется каждые DRAIN_CHUNK байт, а готовность передатчика — раз на FIFO.
+    // проверяется каждые `step` байт, а готовность передатчика — раз на FIFO.
     let mut chunk = [0u8; DRAIN_CHUNK];
     let mut fifo_free = 0;
     let pending = loop {
@@ -619,22 +655,23 @@ fn drain_with(budget_us: u64, wait: bool) -> bool {
             break false;
         }
         // Перевод строки — два байта в порту.
-        let room = if wait { DRAIN_CHUNK } else { pace.room(now, fifo_empty) / 2 };
+        let room = if wait { step } else { pace.room(now, fifo_empty) / 2 };
         if room == 0 {
             break true;
         }
         let (n, output) = {
             let mut log = LOG.lock();
-            (log.pop(&mut chunk[..room.min(DRAIN_CHUNK)]), log.line.output)
+            (log.pop(&mut chunk[..room.min(step)]), log.line.output)
         };
         if n == 0 {
             // Прочитано всё или пропущена пачка строк программ.
             now = crate::time::uptime_us();
-            if now < deadline {
+            if now < deadline && !stop() {
                 continue;
             }
             break LOG.lock().pending();
         }
+        wrote = true;
         if wait {
             write_bytes_fifo(&chunk[..n], &mut fifo_free);
         } else {
@@ -646,7 +683,7 @@ fn drain_with(budget_us: u64, wait: bool) -> bool {
         if output {
             spent += now - before;
         }
-        if now >= deadline {
+        if now >= deadline || stop() {
             break LOG.lock().pending();
         }
     };
@@ -656,9 +693,9 @@ fn drain_with(budget_us: u64, wait: bool) -> bool {
         // Не больше срока: ядро могли отнять посреди вывода.
         LOG.lock().out.share.spent(spent.min(budget_us));
     }
-    *PACE.lock() = pace;
+    PACE.lock().0 = pace;
     DRAINING.store(false, Ordering::Release);
-    pending
+    (pending, wrote)
 }
 
 /// Выводит весь буфер: перед завершением QEMU. Со сроком: вывод мог остаться
@@ -667,7 +704,7 @@ pub fn flush() {
     /// Полный буфер на 115200 бод — около 6 с.
     const LIMIT_US: u64 = 15_000_000;
     let start = crate::time::uptime_us();
-    while drain_with(100_000, true) && crate::time::uptime_us() - start < LIMIT_US {}
+    while drain_with(100_000, DRAIN_CHUNK, true, || false).0 && crate::time::uptime_us() - start < LIMIT_US {}
 }
 
 /// Сколько [`flush_fatal`] выводит лог и сколько код сбоя ждёт его лок.

@@ -1059,13 +1059,17 @@ impl<'w> Env for Sim<'w> {
     }
 
     #[cfg(test)]
-    fn stored(&self, _target: u16, path: &str) -> Option<crate::accel::Found<Vec<u8>>> {
-        let file = self.0.stored_file.clone().filter(|_| path == "/files/a.txt")?;
-        Some(crate::accel::Found {
+    fn stored(
+        &self,
+        _up: &SimUp,
+        path: &str,
+    ) -> Result<Option<crate::accel::Found<Vec<u8>>>, Stop> {
+        let file = self.0.stored_file.clone().filter(|_| path == "/files/a.txt");
+        Ok(file.map(|file| crate::accel::Found {
             len: file.len() as u64,
             etag: "\"s\"".into(),
             file,
-        })
+        }))
     }
 
     async fn send_file<W: Write>(

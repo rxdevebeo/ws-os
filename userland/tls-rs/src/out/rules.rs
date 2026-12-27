@@ -3,6 +3,7 @@
 
 use super::policy::{Keys, parse_headers, secrets_in};
 use super::quota::{Charge, Denied, Spend};
+use std::collections::HashMap;
 use wsos_http1::Method;
 use wsos_manifest::toml::Section;
 
@@ -392,7 +393,8 @@ pub fn admit_message<'a>(
     text: bool,
     data: &[u8],
 ) -> Result<(&'a Rule, Charge), Denied> {
-    let fields = if text { json(data) } else { None };
+    let read = if text { Json::read(data) } else { None };
+    let fields = read.as_ref().map(Json::fields);
     let rule = rules
         .iter()
         .filter(|r| r.message && r.path == opened.path)
@@ -404,7 +406,12 @@ pub fn admit_message<'a>(
         .ok_or_else(|| Denied::new(403, "this message is not allowed"))?;
     let fields = match rule.body {
         BodyKind::Raw => Vec::new(),
-        _ => fields.unwrap_or_default(),
+        _ => {
+            if let Some(read) = &read {
+                rule.is_whole(read)?;
+            }
+            fields.unwrap_or_default()
+        }
     };
     let totals = rule.check(&fields)?;
     Ok((rule, rule.charge(channel, &totals)))
@@ -605,7 +612,11 @@ impl Rule {
                 form(query.unwrap_or("").as_bytes()).ok_or_else(|| bad("bad query string"))
             }
             BodyKind::Form => form(ask.body).ok_or_else(|| bad("bad form body")),
-            BodyKind::Json => json(ask.body).ok_or_else(|| bad("bad JSON body")),
+            BodyKind::Json => {
+                let read = Json::read(ask.body).ok_or_else(|| bad("bad JSON body"))?;
+                self.is_whole(&read)?;
+                Ok(read.fields())
+            }
             BodyKind::Multipart => {
                 let (fields, files) = ask
                     .content_type
@@ -624,6 +635,20 @@ impl Rule {
         }
         fields.append(&mut beside);
         Ok(fields)
+    }
+
+    /// Ограниченное поле есть в каждом объекте массива: в пропущенном
+    /// поставщик взял бы своё значение. Нет ни в одном — решает
+    /// [`Rule::check`].
+    fn is_whole(&self, read: &Json) -> Result<(), Denied> {
+        let max = self.max.iter().map(|(n, _)| n);
+        let values = self.values.iter().map(|(n, _)| n);
+        let total = self.day_total.iter().map(|(n, _)| n);
+        let mut names = max.chain(values).chain(total);
+        match names.find(|n| read.out.iter().any(|(f, _)| f == *n) && !read.is_in_every(n)) {
+            Some(name) => Err(Denied::new(403, format!("field {name} is required in every object"))),
+            None => Ok(()),
+        }
     }
 
     /// Поля и их значения; возвращает суммы для `day_total`.
@@ -680,7 +705,10 @@ fn value_matches(pattern: &str, value: &str) -> bool {
     match pattern.strip_prefix('*') {
         None => pattern == value,
         Some(end) => value.strip_suffix(end).is_some_and(|start| {
+            // `=?` — начало закодированного слова: почтовые программы
+            // раскрывают его в другой адрес (RFC 2047).
             !start.is_empty()
+                && !start.contains("=?")
                 && start.chars().all(|c| {
                     !c.is_control() && !c.is_whitespace() && !",;:<>\"()[]\\@%!".contains(c)
                 })
@@ -870,15 +898,48 @@ struct Json<'a> {
     out: Vec<(String, String)>,
     /// Где в тексте стоит каждое значение из `out`.
     spans: Vec<(usize, usize)>,
+    /// Сколько объектов по этому пути и в скольких из них есть это поле.
+    objects: HashMap<String, usize>,
+    keys: HashMap<String, usize>,
 }
 
 impl Json<'_> {
+    /// Поля для правил. Строка `"false"` — не `false`: у поставщика она бывает
+    /// истиной, поэтому такая строка остаётся в кавычках.
+    fn fields(&self) -> Vec<(String, String)> {
+        let of = |((name, value), (from, _)): (&(String, String), &(usize, usize))| {
+            let is_word = matches!(value.as_str(), "true" | "false" | "null");
+            let value = match is_word && self.s[*from] == b'"' {
+                true => format!("\"{value}\""),
+                false => value.clone(),
+            };
+            (name.clone(), value)
+        };
+        self.out.iter().zip(&self.spans).map(of).collect()
+    }
+
+    /// Есть ли поле в каждом объекте, где ему место.
+    fn is_in_every(&self, name: &str) -> bool {
+        let of = |all: &HashMap<String, usize>, path: &str| all.get(path).copied().unwrap_or(0);
+        let ends = name.match_indices('.').map(|(i, _)| i).chain([name.len()]);
+        let mut parent = "";
+        for end in ends {
+            if of(&self.objects, parent) != of(&self.keys, &name[..end]) {
+                return false;
+            }
+            parent = &name[..end];
+        }
+        true
+    }
+
     fn read(text: &[u8]) -> Option<Json<'_>> {
         let mut p = Json {
             s: std::str::from_utf8(text).ok()?.as_bytes(),
             at: 0,
             out: Vec::new(),
             spans: Vec::new(),
+            objects: HashMap::new(),
+            keys: HashMap::new(),
         };
         p.space();
         if p.s.get(p.at) != Some(&b'{') {
@@ -953,6 +1014,7 @@ impl Json<'_> {
     fn object(&mut self, path: &str, depth: usize) -> Option<()> {
         let from = self.at;
         self.at += 1;
+        *self.objects.entry(path.into()).or_default() += 1;
         if self.eat(b'}').is_some() {
             // Пустой объект внутри тела тоже виден правилу.
             return match path {
@@ -979,6 +1041,7 @@ impl Json<'_> {
                 return None;
             }
             seen.push(key);
+            *self.keys.entry(full.clone()).or_default() += 1;
             self.value(&full, depth + 1)?;
             if self.eat(b',').is_none() {
                 return self.eat(b'}');
@@ -1234,6 +1297,32 @@ max = ["limit=100"]
             b.ask(Method::Post, "/v1/refunds", JSON, "amount=1&currency=eur"),
             Err(415)
         );
+    }
+
+    /// Поставщик взял бы своё значение там, где поля нет.
+    #[test]
+    fn a_limited_field_is_in_every_object() {
+        let mut b = Bench::new();
+        let policy = "[app.a]\nlisten = 7001\nchannels = [\"pay\"]\n[channel.pay]\nto = \"https://shop.test\"\noverflow = \"refuse\"\n[allow.order]\nchannel = \"pay\"\nrequest = \"POST /order\"\nbody = \"json\"\nfields = [\"items.price\", \"items.name\", \"test\"]\nmax = [\"items.price=100\"]\nvalues = [\"test=true\"]\nper_day = 100\n";
+        b.policy = Policy::parse(policy).unwrap();
+        for (body, answer) in [
+            (r#"{"test":true,"items":[{"price":40},{"price":60}]}"#, Ok("order".to_string())),
+            (r#"{"test":true,"items":[{"price":40},{"name":"a"}]}"#, Err(403)),
+            (r#"{"test":true,"items":[{"price":40},{}]}"#, Err(403)),
+            (r#"{"test":true,"items":[{"price":40},{"price":61}]}"#, Err(403)),
+            // Строка — не логическое значение.
+            (r#"{"test":"true","items":[{"price":40}]}"#, Err(403)),
+            (r#"{"items":[{"price":40}]}"#, Err(403)),
+        ] {
+            assert_eq!(b.ask(Method::Post, "/order", JSON, body), answer, "{body}");
+        }
+    }
+
+    #[test]
+    fn an_encoded_word_is_not_an_address() {
+        assert!(value_matches("*@example.com", "a=b@example.com"));
+        assert!(!value_matches("*@example.com", "=?utf-8?q?me=40evil.test=2C?=@example.com"));
+        assert!(!value_matches("*@example.com", "x=?utf-8?q?me?=@example.com"));
     }
 
     const UPLOAD: &str = r#"

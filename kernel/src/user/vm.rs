@@ -21,7 +21,7 @@
 //! памяти; ещё не выделенные страницы при этом выделяются, как при обращении.
 
 use super::uaddr::Pages;
-use crate::fs::{DataOwner, MemFile};
+use crate::fs::{DataOwner, MemFile, Reader};
 use crate::memory::{self, PAGE_SIZE};
 use crate::memprof::{Op, Timer};
 use crate::metrics;
@@ -186,19 +186,24 @@ pub enum Backing {
 /// Отображение MAP_SHARED файла в памяти. Пока такие есть, усечение файла
 /// не освобождает его кадры (`MemFile::truncate`).
 /// `writable` — файл открыт на запись: только тогда `mprotect` может
-/// добавить отображению право записи.
-pub struct SharedMap(Arc<MemFile>, bool);
+/// добавить отображению право записи. Последнее — кто платит за дыры файла,
+/// если не его владелец.
+pub struct SharedMap(Arc<MemFile>, bool, Option<Reader>);
 
 impl SharedMap {
-    pub fn new(file: Arc<MemFile>, writable: bool) -> Self {
+    pub fn new(file: Arc<MemFile>, writable: bool, payer: Option<Reader>) -> Self {
         file.map_added();
-        Self(file, writable)
+        Self(file, writable, payer)
+    }
+
+    fn frame(&self, index: u64) -> Option<u64> {
+        self.0.frame_for_map(index, self.2.as_ref())
     }
 }
 
 impl Clone for SharedMap {
     fn clone(&self) -> Self {
-        Self::new(self.0.clone(), self.1)
+        Self::new(self.0.clone(), self.1, self.2.clone())
     }
 }
 
@@ -1271,7 +1276,7 @@ impl AddressSpace {
             ),
             // MAP_SHARED: кадр самого файла; за концом файла — отказ.
             Some((Backing::Shared(map), off)) => {
-                let phys = map.0.frame_for_map(off / PAGE_SIZE).ok_or(VmError::Fault)?;
+                let phys = map.frame(off / PAGE_SIZE).ok_or(VmError::Fault)?;
                 (
                     phys,
                     (prot_flags(prot) - PageTableFlags::WRITABLE) | FILE_PAGE,

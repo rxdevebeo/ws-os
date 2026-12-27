@@ -842,8 +842,37 @@ pub enum Rule {
 /// широковещательный. `None` — обычный адрес. IPv4 в IPv6 (`::ffff:a.b.c.d`)
 /// — как IPv4.
 pub fn scope(ip: IpAddr) -> Option<Cidr> {
+    area_of(ip, &SCOPES)
+}
+
+/// Частная сеть, в которую широкие правила `outbound` тоже не ведут: `*:443`
+/// значит «интернет», а не соседние машины облака, их базы и панели. Адреса из
+/// DNS сюда вести могут: имя в правиле владелец назвал сам.
+pub fn private(ip: IpAddr) -> Option<Cidr> {
+    area_of(ip, &PRIVATE)
+}
+
+fn area_of(ip: IpAddr, areas: &[Cidr]) -> Option<Cidr> {
     let ip = ip.to_canonical();
-    SCOPES.into_iter().find(|n| n.contains(ip))
+    if let Some(n) = areas.iter().find(|n| n.contains(ip)) {
+        return Some(*n);
+    }
+    // Адрес IPv4 внутри IPv6 доведёт до него шлюз: NAT64 (`64:ff9b::/96`,
+    // RFC 6052) и 6to4 (`2002::/16`, RFC 3056).
+    let IpAddr::V6(v6) = ip else {
+        return None;
+    };
+    let bits = v6.to_bits();
+    let (shift, before) = if bits >> 32 == 0x64_ff9b << 64 {
+        (0, 96)
+    } else if bits >> 112 == 0x2002 {
+        (80, 16)
+    } else {
+        return None;
+    };
+    let v4 = core::net::Ipv4Addr::from_bits((bits >> shift) as u32);
+    let inner = areas.iter().find(|n| n.contains(v4.into()))?;
+    Some(Cidr::around(ip, before + inner.prefix))
 }
 
 const fn net4(a: [u8; 4], prefix: u8) -> Cidr {
@@ -881,6 +910,17 @@ pub const SCOPES: [Cidr; 14] = [
     net6(0, 128),
     net6(0xfe80 << 112, 10),
     net6(0xff00 << 112, 8),
+];
+
+/// Области [`private`]: RFC 1918, адреса провайдера (RFC 6598), ULA и прежние
+/// site-local.
+const PRIVATE: [Cidr; 6] = [
+    net4([10, 0, 0, 0], 8),
+    net4([172, 16, 0, 0], 12),
+    net4([192, 168, 0, 0], 16),
+    net4([100, 64, 0, 0], 10),
+    net6(0xfc00 << 112, 7),
+    net6(0xfec0 << 112, 10),
 ];
 
 /// Имя хоста: метки из букв, цифр и `-`, не числовое (адрес — не имя).
@@ -992,15 +1032,29 @@ impl Rule {
         dns: &[IpAddr],
         resolves: &dyn Fn(&str, IpAddr) -> bool,
     ) -> bool {
+        self.fits(false, ip, port, dns, resolves)
+    }
+
+    /// `named` — правило назвало свою частную сеть (`@private`): в ней широкое
+    /// правило и значит её адреса.
+    fn fits(
+        &self,
+        named: bool,
+        ip: IpAddr,
+        port: u16,
+        dns: &[IpAddr],
+        resolves: &dyn Fn(&str, IpAddr) -> bool,
+    ) -> bool {
         let ip = ip.to_canonical();
         match self {
             Rule::Dns | Rule::DnsAny => port == 53 && dns.contains(&ip),
             // Адрес петли или link-local — только по правилу, сеть которого
             // целиком внутри такой области (`127.0.0.1:5432`, `[::1]:*`):
             // `*:443` и `0.0.0.0/0` значат «интернет», а не соседей на
-            // 127.0.0.1 и метаданные облака на 169.254.169.254.
+            // 127.0.0.1, метаданные облака на 169.254.169.254 и частную сеть.
             Rule::Addr { net, port: p } => {
-                let fits = match (net, scope(ip)) {
+                let area = scope(ip).or_else(|| private(ip).filter(|_| !named));
+                let fits = match (net, area) {
                     (None, None) => true,
                     (None, Some(_)) => false,
                     (Some(n), None) => n.contains(ip),
@@ -1009,7 +1063,7 @@ impl Rule {
                 fits && p.is_none_or(|p| p == port)
             }
             Rule::Name { host, port: p } => p.is_none_or(|p| p == port) && resolves(host, ip),
-            Rule::On { rule, .. } => rule.allows(ip, port, dns, resolves),
+            Rule::On { rule, .. } => rule.fits(true, ip, port, dns, resolves),
         }
     }
 }

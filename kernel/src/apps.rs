@@ -431,12 +431,12 @@ pub fn instance_ports(port: u16) -> core::ops::Range<u16> {
         .map_or(port..port + 1, |p| port..port + p.instances)
 }
 
-/// Область `/files` программы за внешним портом `port`, если у неё есть это
+/// Область `/files` программы, чей экземпляр на порту `port`, если у неё есть это
 /// право: файлы оттуда входная точка шлёт сама (`X-Accel-Redirect`).
 pub fn files_area(port: u16) -> Option<alloc::string::String> {
     let m = get()?;
-    let p = m.programs.iter().find(|p| p.port == Some(port))?;
-    p.process.files.then(|| p.process.area.clone())
+    let process = &m.programs[m.instance_of(port)?.0].process;
+    process.files.then(|| process.area.clone())
 }
 
 /// Имя процессов SSH в `ps`, логе и учёте процессора; в манифесте такого быть
@@ -815,6 +815,10 @@ fn env<'a>(
     // (`breach.rs`), а клиент того запроса — под подозрением.
     if p.profile.name == "python" {
         env.push(String::from("PYTHONDONTWRITEBYTECODE=1"));
+    }
+    // Свой предел шлюз делит между программами: сам он его не видит.
+    if binary == Some("wsos-out") && p.budget.outbound_conns_min != 0 {
+        env.push(alloc::format!("OUT_CONNS_MIN={}", p.budget.outbound_conns_min));
     }
     // Манифест и значения с консоли (`env set`, `envset.rs`).
     env.extend(crate::envset::env_for(p));

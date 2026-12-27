@@ -92,7 +92,10 @@ fn run() -> Res<()> {
             "quotas cannot be read, channels with daily limits do not work: {e}"
         ));
     }
-    let gate = Arc::new(Gate::new(core, &state));
+    let mut gate = Gate::new(core, &state);
+    // Предел самого шлюза (`outbound_conns_min`) сообщает ядро.
+    gate.share_dials(std::env::var("OUT_CONNS_MIN").ok().and_then(|n| n.parse().ok()));
+    let gate = Arc::new(gate);
     // Порты — до потоков: занятый порт виден сразу.
     let mut listeners = Vec::new();
     for (i, app) in gate.core.policy.apps.iter().enumerate() {

@@ -2443,9 +2443,7 @@ async fn mmap(t: &mut Thread, addr: u64, len: u64, prot: u64, flags: u64, fd: i6
         if !off.is_multiple_of(PAGE) {
             return -EINVAL;
         }
-        // off_t знаковый: с ним смещение страницы (`off + (va - start)`,
-        // адреса программы < 2^47) не переполняется.
-        if off > i64::MAX as u64 {
+        if !offsets_fit(off, len) {
             return -EOVERFLOW;
         }
         let shared = flags & MAP_SHARED != 0;
@@ -2554,6 +2552,12 @@ fn over_budget(p: &Process, space: &super::vm::AddressSpace, len: u64) -> bool {
     over
 }
 
+/// Помещаются ли в off_t смещения всех `len` байт отображения файла с `off`:
+/// тогда и смещение любой его страницы (`off + (va - start)`) не переполнится.
+fn offsets_fit(off: u64, len: u64) -> bool {
+    off.checked_add(len).is_some_and(|end| end <= i64::MAX as u64)
+}
+
 const MREMAP_MAYMOVE: u64 = 1;
 
 /// mremap: уменьшение и рост области на месте, а с MREMAP_MAYMOVE, если
@@ -2590,6 +2594,10 @@ async fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64
     let Some((prot, file)) = space.mapping(cur) else {
         return -EFAULT;
     };
+    // Смещения всей новой области, как в `mmap`, помещаются в off_t.
+    if file.as_ref().is_some_and(|(_, off)| !offsets_fit(*off, new_len)) {
+        return -EINVAL;
+    }
     let file = file.map(|(b, off)| (b, off + cur.len()));
     let accounted = prot.write && !matches!(file, Some((super::vm::Backing::Shared(_), _)));
     // Как у `mmap`: заведомо лишнее — ENOMEM сразу, а не SIGKILL потом.

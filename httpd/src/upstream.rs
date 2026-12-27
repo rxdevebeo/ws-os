@@ -32,6 +32,11 @@ impl Channel {
         self.conn.fd()
     }
 
+    /// Ядро поверит в этом канале ответу на следующий запрос.
+    pub fn is_believed(&self) -> bool {
+        sys::call(Op::Believed, 0, self.fd().into(), &mut []) == 1
+    }
+
     /// Программа забрала из канала всё записанное.
     pub fn all_taken(&self) -> bool {
         let taken = sys::call(Op::Taken, 0, self.fd().into(), &mut []);

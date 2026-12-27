@@ -9,12 +9,14 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString as _};
 use core::fmt::Write as _;
 use sha2::{Digest as _, Sha256};
-use wsos_gateway::accel;
+use wsos_gateway::{Stop, accel};
 use wsos_gateway::files::ENCODINGS;
 use wsos_gateway::ring3::{AssetAsk, AssetFound, Get, MAX_BUF, Op, Put};
 use wsos_httpd::local::Local;
 use wsos_manifest::files::{Entry, Found};
 use wsos_manifest::server::Action;
+
+const EAGAIN: i64 = 11;
 
 /// Байт файла между передачами управления, пока считается тег.
 const HASH_STEP: usize = 64 * 1024;
@@ -165,13 +167,19 @@ pub fn forget(generation: u32) {
     TAGS.get().retain(|k, _| k.0 != generation);
 }
 
-/// Файл хранилища программы, которой ушёл запрос.
-pub fn stored(state: &State, path: &str) -> Option<accel::Found<File>> {
+/// Файл хранилища, который назвал последний ответ программы в канале `up`.
+pub fn stored(state: &State, up: u32) -> Result<Option<accel::Found<File>>, Stop> {
     let mut buf = [0; MAX_BUF];
-    buf.get_mut(..path.len())?.copy_from_slice(path.as_bytes());
-    let fd = state.call(Op::Stored, path.len() as u64, &mut buf);
+    let fd = state.call(Op::Stored, up.into(), &mut buf);
+    if fd == -EAGAIN {
+        return Err(Stop::Error(503, "Service Unavailable", Some(1)));
+    }
+    Ok(found(fd, &buf))
+}
+
+fn found(fd: i64, buf: &[u8]) -> Option<accel::Found<File>> {
     let file = File(u32::try_from(fd).ok()?);
-    let mut g = Get(&buf);
+    let mut g = Get(buf);
     let len = g.u64()?;
     let tag = usize::from(g.u8()?);
     let etag = core::str::from_utf8(g.bytes(tag)?).ok()?.to_string();

@@ -21,7 +21,15 @@ cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip isolation: нет $BUN"; exit 0; }
 source tools/env.sh
-rootfs=$(BUN=$BUN tools/bun-rootfs.sh)
+cargo build -q -p wsos-userland --target x86_64-unknown-none --release --target-dir "$WSOS_TARGET_DIR"
+base=$(BUN=$BUN tools/bun-rootfs.sh)
+# rootfs Bun (жёсткие ссылки) и программы hostile под именами сценариев.
+rootfs=$(dirname "$base")/test-isolation-rootfs
+rm -rf "$rootfs"
+cp -al "$base" "$rootfs"
+for s in dig holes fill; do
+    cp "$WSOS_TARGET_DIR/x86_64-unknown-none/release/hostile" "$rootfs/bin/hostile-$s"
+done
 data=out/test-isolation-data.img
 rm -f "$data"
 mkdir -p out
@@ -168,6 +176,15 @@ log_has "readonly: /data/mine.txt only reads" || fail "reader: $(grep -a 'readon
 log_has "reader\[[0-9]*\]: data_read_only: write to /data/mine.txt refused (EACCES)" || fail "нет строки об отказе reader"
 [[ $(get "/read?name=mine.txt") == app-data ]] || fail "reader изменил файл app"
 echo "ok   data_read_only: задание читает файл app, а 16 способов изменить её /data и блокировка — отказ"
+
+console run dig >/dev/null || fail "dig: $(grep -a 'dig\[' "$log" | tail -2)"
+console run holes >/dev/null && fail "читатель заполнил весь чужой файл"
+mib=$(grep -ac "holes: one more MiB" "$log")
+((mib == 3)) || fail "читатель остановлен на $mib МиБ: $(grep -a 'holes\[' "$log" | tail -3)"
+log_has "holes\[[0-9]*\]: killed by signal 9 (SIGKILL): out of memory" || fail "holes: $(grep -a 'holes\[' "$log" | tail -3)"
+log_has "holes\[[0-9]*\]: tmp_mib is used up: 4 of 4 MiB" || fail "предел читателя не назван в логе"
+console run fill >/dev/null || fail "fill: $(grep -a 'fill' "$log" | tail -4)"
+echo "ok   за страницы, которые заполнил читатель чужого файла, платит он; место владельца цело"
 
 console restart app >/dev/null || fail "restart app"
 wait_log "app\[[0-9]*\]: exited\|app\[[0-9]*\]: stopped\|app\[[0-9]*\]: killed" 60 || fail "app не остановлена"

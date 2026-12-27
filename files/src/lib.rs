@@ -421,6 +421,34 @@ fn rename(
     }
 }
 
+/// Следующее имя в каталоге `dir` после `after` (по порядку байт) среди полных
+/// путей `names`. Содержимое вложенных каталогов не обходится: иначе программа
+/// с большим каталогом надолго занимала бы ядро одним вызовом.
+pub fn child<'a, N>(
+    names: &'a BTreeMap<String, N>,
+    dir: &str,
+    after: Option<&str>,
+) -> Option<(&'a str, &'a N)> {
+    let base = dir.len() + 1;
+    let mut from = String::from(dir);
+    from.push('/');
+    let prefix = from.clone();
+    from.push_str(after.unwrap_or(""));
+    let mut skip = Bound::Excluded(from);
+    loop {
+        let range = (skip.as_ref().map(String::as_str), Bound::<&str>::Unbounded);
+        let (path, node) = names.range::<str, _>(range).next()?;
+        let rest = path.strip_prefix(prefix.as_str())?;
+        let Some(slash) = rest.find('/') else {
+            return Some((rest, node));
+        };
+        // `0` — следующий байт за `/`: первое имя после содержимого.
+        let mut next = String::from(&path[..base + slash]);
+        next.push('0');
+        skip = Bound::Included(next);
+    }
+}
+
 impl Store {
     /// Размечает диск: пустое хранилище. Прежнее содержимое теряется.
     pub fn format(disk: &mut impl Disk) -> Result<Self, Error> {
@@ -635,24 +663,7 @@ impl Store {
     /// Следующее имя в каталоге `dir` после `after` (по порядку байт) и его
     /// узел. Содержимое вложенных каталогов не обходится.
     pub fn child(&self, dir: &str, after: Option<&str>) -> Option<(&str, &Node)> {
-        let base = dir.len() + 1;
-        let mut from = String::from(dir);
-        from.push('/');
-        let prefix = from.clone();
-        from.push_str(after.unwrap_or(""));
-        let mut skip = Bound::Excluded(from);
-        loop {
-            let range = (skip.as_ref().map(String::as_str), Bound::<&str>::Unbounded);
-            let (path, node) = self.names.range::<str, _>(range).next()?;
-            let rest = path.strip_prefix(prefix.as_str())?;
-            let Some(slash) = rest.find('/') else {
-                return Some((rest, node));
-            };
-            // `0` — следующий байт за `/`: первое имя после содержимого.
-            let mut next = String::from(&path[..base + slash]);
-            next.push('0');
-            skip = Bound::Included(next);
-        }
+        child(&self.names, dir, after)
     }
 
     /// Есть ли что фиксировать: изменения или место, которое освободит

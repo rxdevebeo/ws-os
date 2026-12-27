@@ -2897,7 +2897,15 @@ pub fn mmap_source(
             if write {
                 changes::mapped(t, &f);
             }
-            Ok((Backing::Shared(SharedMap::new(m.clone(), writable)), None))
+            let policy = &t.proc.policy;
+            let payer = match writable {
+                true => None,
+                false => {
+                    let area = policy.data.as_ref().map(|d| d.area.as_str());
+                    m.reader(area, policy.data_read_only, &t.proc.tmp)
+                }
+            };
+            Ok((Backing::Shared(SharedMap::new(m.clone(), writable, payer)), None))
         }
         FileKind::Mem(m) => Ok((Backing::Private(m.clone()), None)),
         _ => Err(-ENODEV),

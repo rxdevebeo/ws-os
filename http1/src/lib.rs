@@ -18,12 +18,14 @@
 extern crate alloc;
 
 mod chunked;
+mod exchange;
 mod proxy;
 
 #[cfg(feature = "check")]
 pub mod check;
 
 pub use chunked::{Chunked, ChunkedError};
+pub use exchange::{Exchanges, redirect_path};
 pub use proxy::{
     MAX_PROXY_V2, PP2_SUBTYPE_SSL_VERSION, PP2_TYPE_ALPN, PP2_TYPE_AUTHORITY, PP2_TYPE_SSL,
     PP2_TYPE_UNIQUE_ID, PROXY_V2_SIGNATURE, ProxyHeader, ProxyTls, parse_proxy_v1, parse_proxy_v2,
@@ -37,14 +39,14 @@ use alloc::vec::Vec;
 /// двумя токенами в cookie и аналитикой в 8 КиБ не укладывался.
 pub const MAX_HEAD: usize = 16 * 1024;
 /// Запас на строки, которые добавляет перезапись (`X-Forwarded-For`,
-/// `X-Forwarded-Proto`, `X-WSOS-Deadline`, `Upgrade`, `Connection`):
-/// перезаписанный заголовок разбирается тем же кодом.
-pub const REWRITE_SLACK: usize = 160;
+/// `X-Forwarded-Proto`, `X-WSOS-Deadline`, `Upgrade`, `Connection`, `Host` у
+/// HTTP/1.0, трассировку): перезаписанный заголовок разбирается тем же кодом.
+pub const REWRITE_SLACK: usize = 320;
 /// Предел числа полей заголовка (без строки запроса): проверяет
 /// [`head_len`], разбор допускает ещё [`REWRITE_LINES`].
 pub const MAX_HEADERS: usize = 100;
 /// Сколько строк добавляет перезапись.
-pub const REWRITE_LINES: usize = 5;
+pub const REWRITE_LINES: usize = 8;
 /// Запас ответа, прошедшего входную точку: она добавляет к заголовку
 /// программы защитные заголовки, до 16 `add_header` по 1 КиБ значения и
 /// трассировку. Кто разбирает такой ответ (HTTP/2 в терминаторе TLS), —

@@ -33,6 +33,7 @@ const GOING_AWAY: u16 = 1001;
 const BAD_FRAME: u16 = 1002;
 const REFUSED: u16 = 1008;
 const TOO_LARGE: u16 = 1009;
+const TRY_LATER: u16 = 1013;
 
 // ------------------------------------------------------------- рукопожатие
 
@@ -100,6 +101,11 @@ impl Reader {
             masked,
             max,
         }
+    }
+
+    /// Сколько байт держит недособранное сообщение.
+    fn held(&self) -> usize {
+        self.buf.len() + self.open.as_ref().map_or(0, |(_, data)| data.len())
     }
 
     /// Следующее событие; ошибка — код закрытия.
@@ -213,6 +219,8 @@ pub trait Judge {
     fn send(&mut self, text: bool, data: Vec<u8>) -> Result<Vec<u8>, Denied>;
     /// Есть ли в сообщении поставщика ключ.
     fn leaks(&mut self, data: &[u8]) -> bool;
+    /// Можно ли держать в памяти `size` байт сообщения поставщика.
+    fn room(&mut self, size: usize) -> bool;
 }
 
 struct Session<'a> {
@@ -275,9 +283,15 @@ impl Session<'_> {
                 if from_far.buf.len() > had {
                     (heard, pinged) = (Instant::now(), false);
                 }
+                if !self.judge.room(from_far.held()) {
+                    return end(TRY_LATER, "too many large messages at once");
+                }
                 if let Err(e) = self.received(&mut from_far) {
                     return e;
                 }
+                // Память большого сообщения не остаётся за соединением.
+                from_far.buf.shrink_to(64 << 10);
+                self.judge.room(from_far.held());
                 more = match state {
                     Ok(more) => more,
                     Err(e) => {

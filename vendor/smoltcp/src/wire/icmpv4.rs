@@ -523,6 +523,8 @@ impl<'a> Repr<'a> {
             } => {
                 packet.set_msg_type(Message::DstUnreachable);
                 packet.set_msg_code(reason.into());
+                // WS-OS: these bytes are sent, and the buffer holds an old frame.
+                packet.buffer.as_mut()[field::UNUSED].fill(0);
 
                 let mut ip_packet = Ipv4Packet::new_unchecked(packet.data_mut());
                 header.emit(&mut ip_packet, checksum_caps);
@@ -537,6 +539,8 @@ impl<'a> Repr<'a> {
             } => {
                 packet.set_msg_type(Message::TimeExceeded);
                 packet.set_msg_code(reason.into());
+                // WS-OS: these bytes are sent, and the buffer holds an old frame.
+                packet.buffer.as_mut()[field::UNUSED].fill(0);
 
                 let mut ip_packet = Ipv4Packet::new_unchecked(packet.data_mut());
                 header.emit(&mut ip_packet, checksum_caps);
@@ -692,6 +696,40 @@ mod test {
         let mut packet = Packet::new_unchecked(&mut bytes);
         repr.emit(&mut packet, &ChecksumCapabilities::default());
         assert_eq!(&packet.into_inner()[..], &ECHO_PACKET_BYTES[..]);
+    }
+
+    #[test]
+    fn test_error_leaves_no_old_bytes() {
+        let header = Ipv4Repr {
+            src_addr: crate::wire::Ipv4Address::new(192, 0, 2, 1),
+            dst_addr: crate::wire::Ipv4Address::new(192, 0, 2, 2),
+            next_header: crate::wire::IpProtocol::Udp,
+            payload_len: 8,
+            hop_limit: 64,
+        };
+        for repr in [
+            Repr::DstUnreachable {
+                reason: DstUnreachable::PortUnreachable,
+                header,
+                data: &[1; 8],
+            },
+            Repr::TimeExceeded {
+                reason: TimeExceeded::TtlExpired,
+                header,
+                data: &[1; 8],
+            },
+        ] {
+            let emit = |old: u8| {
+                let mut bytes = vec![old; repr.buffer_len()];
+                repr.emit(
+                    &mut Packet::new_unchecked(&mut bytes),
+                    &ChecksumCapabilities::default(),
+                );
+                bytes
+            };
+            assert_eq!(emit(0xa5), emit(0));
+            assert_eq!(emit(0xa5)[field::UNUSED], [0; 4]);
+        }
     }
 
     #[test]

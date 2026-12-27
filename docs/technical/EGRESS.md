@@ -43,7 +43,15 @@ The kernel decides who is asking: nobody else can take the gateway port, and a
 program reaches the loopback interface only by an explicit `outbound` rule. A
 broad `*:port` does not lead there. Every program has its own port and its own
 list of channels. Without a `to = "dynamic"` channel, list the names instead of
-`*:443`: `"dns", "api.example.com:443"`.
+`*:443`: `"dns", "api.example.com:443"`. `*:443` does not lead to private
+addresses: list a provider in a private network by address or name.
+
+`outbound_conns_min` is shared out: a tenth stays for the gateway itself, the queues
+and the warnings of the kernel, and the rest is split equally between the
+applications. So is the limit of 600 DNS questions per minute. An application over
+its share gets `503` with `Retry-After`, and the others keep working. Requests that
+reuse an open connection do not count. A channel with `stream = true` or a host the
+application chooses opens a new one more often: raise `outbound_conns_min` for it.
 
 The binary comes into the base with the TLS terminator (`TLS_BIN`,
 `tools/bun-rootfs.sh`).
@@ -486,7 +494,8 @@ recipient.
   split between them equally, and a share that is not used is not lent. Each has
   its own order and its own pauses. The recipient and the answer get the key with
   the application name, `shop:order-7`, so nobody can take the key of another
-  application. Limits too small to split are a startup error.
+  application. A retry key of the provider in `forward` (`PayPal-Request-Id`) is
+  replaced as in a `refuse` channel. Limits too small to split are a startup error.
 - `sign` signs the body by
   [Standard Webhooks](https://www.standardwebhooks.com/): `webhook-id`,
   `webhook-timestamp`, `webhook-signature`. The secret is `whsec_…` or any
@@ -556,6 +565,9 @@ hour. When the provider breaks off, or the key turns up in the answer, the
 connection closes without the end of the body, so the application sees an
 incomplete answer and not a short one. If the application disconnects, the
 gateway closes the connection to the provider at the next part of the answer.
+Text after the last line break waits for the next part, up to the length of the key
+rounded up to 64 bytes: the key may begin there. Events of a stream end with a line
+break and are not delayed.
 
 | `[allow.*]` key | What it sets |
 | --- | --- |
@@ -577,6 +589,9 @@ gateway closes the connection to the provider at the next part of the answer.
   rule has `headers` and the application sent one of them with another value,
   the next rule with the same header names is tried, and no other. This is how
   several operations share one address.
+- In JSON `"capture=false"` in `values` means the value `false`. The text `"false"`
+  is another value, which some providers take for true: to allow it write
+  `capture="false"`.
 - A field from `max`, `values` or `day_total` is required, otherwise the
   provider would use its own value. Numbers have no sign or exponent and at most
   six decimal places; repeated `name[]` fields and array elements add up.
@@ -586,7 +601,8 @@ gateway closes the connection to the provider at the next part of the answer.
   the application or does not name the amount changes nothing, so the day never
   gets cheaper than it was.
 - Nested JSON fields are written with a dot (`customer.email`), array elements
-  under the name of the array.
+  under the name of the array. A field from `max`, `values` or `day_total` that is
+  inside an array of objects is required in every one of them.
 - A field from `max`, `values` or `day_total` cannot be inside `NAME.*`: the
   application could send it once more in other letters (`Amount`), and some
   providers read that as the same field.
@@ -632,7 +648,7 @@ Addresses chosen by users of the application always get a new connection.
 | 404 | This program has no such channel |
 | 429 | A limit, with `Retry-After` |
 | 502 | The provider did not answer, or its answer contained the key. The operation may have run: retry with an idempotency key |
-| 503 | The key is not set, no token could be obtained, the quota cannot be written, or there are more than 32 connections or 2 large requests at once |
+| 503 | The key is not set, no token could be obtained, the quota cannot be written, there are more than 32 connections or 2 large requests at once, or the application opens too many new connections |
 
 Of the provider's headers, the application does not get `Set-Cookie` (it can
 stand in for a key), `Alt-Svc`, those about the connection, and any header with
@@ -844,7 +860,9 @@ The application opens `ws://127.0.0.1:7001/events/?v=1`.
 - A message that is not allowed, a used-up limit or the key in a message of the
   provider closes the connection with the code 1008 and the reason.
 - Messages of the provider are not limited by rules, except for the size: 4 MiB,
-  and 256 KiB for those of the application.
+  and 256 KiB for those of the application. Messages over 256 KiB take turns in the
+  memory of the gateway: when there is no room, the connection closes with the code
+  1013.
 - The gateway answers pings itself and pings a silent provider; after 2 minutes
   of silence it closes the connection. Messages are not compressed.
 - A connection lives up to 24 hours and does not survive a restart of the
@@ -872,7 +890,8 @@ The application opens `ws://127.0.0.1:7001/events/?v=1`.
 - Holding back an answer that contains the key catches the key as is, not
   encoded. With `stream = true` the text before the key has already been passed
   on. `Accept-Encoding` cannot be set or forwarded: a compressed answer could
-  not be checked.
+  not be checked. A secret address (`to = "secret:NAME"`) is recognized as a whole, by
+  its path and by its parts of 16 characters or more.
 - The gateway holds all the keys; a captured kernel exposes them too.
 - HTTP only: databases, SMTP and the rest still go through `outbound`.
 - A library that calls arbitrary addresses itself needs that call replaced.

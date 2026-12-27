@@ -12,7 +12,7 @@ const NONE: Cpu = Cpu {
     ext8_ebx: 0,
     ext21_eax: 0,
     ext21_ecx: 0,
-    smt: true,
+    smt: false,
     retpoline: true,
 };
 /// SPEC_CTRL (IBRS, IBPB), STIBP, MD_CLEAR.
@@ -20,9 +20,13 @@ const INTEL_MICROCODE: u32 = 1 << 26 | 1 << 27 | 1 << 10;
 
 #[test]
 fn skylake_needs_everything() {
-    let p = plan(&Cpu { leaf7_edx: INTEL_MICROCODE, ..NONE });
-    assert!(p.kpti && p.verw && p.ibpb && p.stibp);
+    let cpu = Cpu { leaf7_edx: INTEL_MICROCODE, ..NONE };
+    let p = plan(&cpu);
+    assert!(p.kpti && p.verw && p.ibpb && !p.stibp);
     assert_eq!((p.ibrs, p.gaps.len()), (Ibrs::OnEntry, 0));
+    // Соседний поток ядра видит буферы, пока их не очистили.
+    let p = plan(&Cpu { smt: true, ..cpu });
+    assert!(p.stibp && p.gaps.len() == 1 && p.gaps[0].contains("share a processor core"), "{:?}", p.gaps);
 }
 
 #[test]
@@ -37,34 +41,44 @@ fn unknown_processor_is_vulnerable() {
 
 #[test]
 fn ice_lake_is_fixed_in_silicon() {
-    // RDCL_NO, IBRS_ALL, MDS_NO, TAA_NO, но MMIO Stale Data — есть.
+    // RDCL_NO, IBRS_ALL, MDS_NO, TAA_NO, но MMIO Stale Data и ITS — есть.
     let arch = 1 | 1 << 1 | 1 << 5 | 1 << 8;
-    let cpu = Cpu { leaf7_edx: INTEL_MICROCODE, leaf7_2_edx: 1 << 4, arch, ..NONE };
+    let cpu = Cpu { model: 0x6a, leaf7_edx: INTEL_MICROCODE, leaf7_2_edx: 1 << 4, arch, ..NONE };
     let p = plan(&cpu);
     assert!(!p.kpti && p.verw && p.bhi);
-    assert_eq!((p.ibrs, p.gaps.len()), (Ibrs::Enhanced, 0));
-    // Sapphire Rapids: защищён и от MMIO.
-    let p = plan(&Cpu { arch: arch | 7 << 13, ..cpu });
-    assert!(!p.verw);
-    // Потоки физического ядра не делятся — STIBP не нужен.
-    assert!(!plan(&Cpu { smt: false, ..cpu }).stibp);
+    assert_eq!(p.ibrs, Ibrs::Enhanced);
+    assert!(p.gaps.len() == 1 && p.gaps[0].contains("(ITS)"), "{:?}", p.gaps);
+    assert!(plan(&Cpu { arch: arch | 1 << 62, ..cpu }).gaps.is_empty());
+    // Гость без BHI_DIS_S: если нет и BHI_NO, история переходов видна ядру.
+    let old = Cpu { leaf7_2_edx: 0, arch: arch | 1 << 62, ..cpu };
+    let p = plan(&old);
+    assert!(!p.bhi && p.gaps.len() == 1 && p.gaps[0].contains("(BHI)"), "{:?}", p.gaps);
+    assert!(plan(&Cpu { arch: old.arch | 1 << 20, ..old }).gaps.is_empty());
+    // Sapphire Rapids: защищён и от MMIO, и от ITS.
+    let p = plan(&Cpu { model: 0x8f, arch: arch | 7 << 13, smt: true, ..cpu });
+    assert!(!p.verw && p.stibp && p.gaps.is_empty());
 }
 
 #[test]
 fn amd_generations() {
-    let amd = Cpu { vendor: Vendor::Amd, family: 0x17, ext8_ebx: 1 << 12 | 1 << 14 | 1 << 15, ..NONE };
-    // Zen 2.
-    let p = plan(&amd);
+    let zen2 = Cpu { vendor: Vendor::Amd, family: 0x17, ext8_ebx: 1 << 12 | 1 << 14 | 1 << 15, ..NONE };
+    let p = plan(&zen2);
     assert!(!p.kpti && !p.verw && p.ibpb);
-    assert_eq!((p.ibrs, p.gaps.len()), (Ibrs::OnEntry, 0));
+    assert_eq!(p.ibrs, Ibrs::OnEntry);
+    // Возвраты из функций ядра IBRS не защищает: Retbleed и SRSO.
+    assert!(p.gaps.len() == 2 && p.gaps[0].contains("Retbleed") && p.gaps[1].contains("SRSO"), "{:?}", p.gaps);
+    assert_eq!(plan(&Cpu { family: 0x19, ext21_eax: 1 << 5, ..zen2 }).gaps, p.gaps[1..]);
+    // Дальше — процессоры, которые назвали себя неуязвимыми к ним.
+    let amd = Cpu { ext8_ebx: zen2.ext8_ebx | 1 << 29, ext21_eax: 1 << 29, ..zen2 };
+    assert!(plan(&amd).gaps.is_empty());
     // Zen 3 без микрокода от TSA и с ним.
     let zen3 = Cpu { family: 0x19, ..amd };
     assert_eq!(plan(&zen3).gaps.len(), 1);
     // Гипервизор не отдал IBRS гостю.
-    assert_eq!(plan(&Cpu { ext8_ebx: 1 << 12, ..amd }).gaps.len(), 1);
+    assert_eq!(plan(&Cpu { ext8_ebx: 1 << 12 | 1 << 29, ..amd }).gaps.len(), 1);
     assert!(plan(&Cpu { ext21_eax: 1 << 5, ..zen3 }).verw);
     // Zen 4: AutoIBRS.
-    let p = plan(&Cpu { ext21_eax: 1 << 5 | 1 << 8, ..zen3 });
+    let p = plan(&Cpu { ext21_eax: 1 << 5 | 1 << 8 | 1 << 29, ..zen3 });
     assert_eq!((p.ibrs, p.verw, p.gaps.len()), (Ibrs::Automatic, true, 0));
     // Zen 5: TSA в кремнии нет.
     let p = plan(&Cpu { family: 0x1a, ext21_eax: 1 << 8, ext21_ecx: 6, ..amd });
@@ -78,7 +92,7 @@ fn before_skylake_retpolines_replace_ibrs() {
     let p = plan(&haswell);
     assert_eq!((p.ibrs, p.gaps.len()), (Ibrs::Retpoline, 0));
     // Остальные меры — прежние.
-    assert!(p.kpti && p.verw && p.ibpb && p.stibp && !p.bhi);
+    assert!(p.kpti && p.verw && p.ibpb && !p.bhi);
     let ibrs = |c: Cpu| plan(&c).ibrs;
     // Ядро собрано без заглушек; гость может переехать; нет SMEP.
     assert_eq!(ibrs(Cpu { retpoline: false, ..haswell }), Ibrs::OnEntry);

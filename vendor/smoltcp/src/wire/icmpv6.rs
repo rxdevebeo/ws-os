@@ -762,6 +762,8 @@ impl<'a> Repr<'a> {
             } => {
                 packet.set_msg_type(Message::DstUnreachable);
                 packet.set_msg_code(reason.into());
+                // WS-OS: these bytes are sent, and the buffer holds an old frame.
+                packet.buffer.as_mut()[field::UNUSED].fill(0);
 
                 emit_contained_packet(packet, header, data);
             }
@@ -781,6 +783,8 @@ impl<'a> Repr<'a> {
             } => {
                 packet.set_msg_type(Message::TimeExceeded);
                 packet.set_msg_code(reason.into());
+                // WS-OS: these bytes are sent, and the buffer holds an old frame.
+                packet.buffer.as_mut()[field::UNUSED].fill(0);
 
                 emit_contained_packet(packet, header, data);
             }
@@ -1002,6 +1006,42 @@ mod test {
             &ChecksumCapabilities::default(),
         );
         assert_eq!(&*packet.into_inner(), &PKT_TOO_BIG_BYTES[..]);
+    }
+
+    #[test]
+    fn test_error_leaves_no_old_bytes() {
+        let header = Ipv6Repr {
+            src_addr: MOCK_IP_ADDR_1,
+            dst_addr: MOCK_IP_ADDR_2,
+            next_header: IpProtocol::Udp,
+            payload_len: 8,
+            hop_limit: 64,
+        };
+        for repr in [
+            Repr::DstUnreachable {
+                reason: DstUnreachable::PortUnreachable,
+                header,
+                data: &[1; 8],
+            },
+            Repr::TimeExceeded {
+                reason: TimeExceeded::HopLimitExceeded,
+                header,
+                data: &[1; 8],
+            },
+        ] {
+            let emit = |old: u8| {
+                let mut bytes = vec![old; repr.buffer_len()];
+                repr.emit(
+                    &MOCK_IP_ADDR_1,
+                    &MOCK_IP_ADDR_2,
+                    &mut Packet::new_unchecked(&mut bytes),
+                    &ChecksumCapabilities::default(),
+                );
+                bytes
+            };
+            assert_eq!(emit(0xa5), emit(0));
+            assert_eq!(emit(0xa5)[field::UNUSED], [0; 4]);
+        }
     }
 
     #[test]

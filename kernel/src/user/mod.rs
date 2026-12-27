@@ -1424,10 +1424,10 @@ impl Process {
         })
     }
 
-    /// Общий у экземпляров и потоков одной программы: адрес её счёта
-    /// процессора (счета не удаляются).
+    /// Общий у экземпляров и потоков одной программы: номер её счёта
+    /// процессора.
     fn program_id(&self) -> u64 {
-        Arc::as_ptr(&self.cpu) as u64
+        self.cpu.id
     }
 
     /// Процесс HTTP входной точки: только ему доступны вызовы
@@ -1543,6 +1543,11 @@ fn out_of_memory(t: &Thread, error: u64, cr2: u64) {
     }
     let _ = write!(cause, "; {}", fault_report(proc, &fault));
     crash::thread(t, &cause, true, Some(&fault));
+    // Страницу отображённого файла не дал предел `/tmp` или `/data`, а не
+    // память: назвать его, как при отказе записи.
+    if limit == 0 || used < limit {
+        exhausted::explain(proc, 0, exhausted::ENOSPC);
+    }
     metrics::USER_OOM_KILLS.inc();
     proc.kill();
 }

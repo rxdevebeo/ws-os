@@ -32,6 +32,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Сколько байт ответа ждут разбора.
+    pub fn held(&self) -> usize {
+        self.text.len()
+    }
+
+    /// Ответ не разобрать: списанное остаётся.
+    pub fn fail(&mut self) {
+        self.failed = true;
+        self.text = Vec::new();
+    }
+
     pub fn feed(&mut self, part: &[u8]) {
         if self.failed || self.fields.is_empty() {
             return;
@@ -42,10 +53,10 @@ impl<'a> Reader<'a> {
                 let line: Vec<u8> = self.text.drain(..=end).collect();
                 self.line(&line);
             }
+            self.text.shrink_to(64 << 10);
         }
         if self.text.len() > MAX_TEXT {
-            self.failed = true;
-            self.text = Vec::new();
+            self.fail();
         }
     }
 

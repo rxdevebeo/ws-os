@@ -720,7 +720,7 @@ mod tests {
         server.join().unwrap();
         r.map_err(|e| match e {
             Failed::Sent(e) => e,
-            Failed::Unsent(e) => panic!("unsent: {e}"),
+            e => panic!("unsent: {e:?}"),
         })
     }
 
