@@ -2360,7 +2360,13 @@ async fn older(
             crate::user::yield_now().await;
         }
         let Some((boot, record)) = older.next() else {
-            break;
+            // Отправка ждёт клиента, поэтому сначала она, потом вопрос, не ушло
+            // ли кольцо вперёд.
+            out.text(&text).await?;
+            text.clear();
+            let Some(rest) = older.rest() else { break };
+            older = rest;
+            continue;
         };
         if !args.wants(&record) {
             continue;

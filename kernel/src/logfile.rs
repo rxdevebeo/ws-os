@@ -281,6 +281,9 @@ pub struct Older {
     /// Эта загрузка; её записи с этого времени (от загрузки) — в кольце.
     boot: u64,
     ring_from_us: u64,
+    /// Только записи этой загрузки не старше: остальные уже прочитаны
+    /// ([`Older::rest`]).
+    from_us: Option<u64>,
 }
 
 /// Куски одного владельца: по времени они идут друг за другом.
@@ -318,6 +321,17 @@ impl Lane {
 
 impl Older {
     pub fn open() -> Option<Self> {
+        Self::open_from(None)
+    }
+
+    /// Записи, которые кольцо вытеснило, пока читались эти; `None` — таких нет.
+    /// Чтение с медленной отправкой идёт минутами, а кольцо за это время уходит
+    /// вперёд: без этого записи на стыке не попали бы ни в одну из частей.
+    pub fn rest(self) -> Option<Self> {
+        Self::open_from(Some(self.ring_from_us)).filter(|o| o.ring_from_us > self.ring_from_us)
+    }
+
+    fn open_from(from_us: Option<u64>) -> Option<Self> {
         let file = file()?;
         let mut first = alloc::vec![0u8; MAX_RECORD];
         let ring_from_us = serial::read(0, &mut first)
@@ -350,6 +364,7 @@ impl Older {
             boots,
             boot: BOOT.load(Ordering::Acquire),
             ring_from_us,
+            from_us,
         })
     }
 
@@ -369,7 +384,10 @@ impl Older {
             let lane = &mut self.lanes[i];
             let from = lane.at;
             lane.at += n;
-            if lane.boot == self.boot && uptime_us >= self.ring_from_us {
+            let this = lane.boot == self.boot;
+            if this && uptime_us >= self.ring_from_us
+                || self.from_us.is_some_and(|from| !this || uptime_us < from)
+            {
                 continue;
             }
             let lane = &self.lanes[i];
