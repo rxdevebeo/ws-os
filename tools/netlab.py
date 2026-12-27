@@ -12,6 +12,7 @@ UDP-сокет этого скрипта, а кадры скрипта уход�
   netlab.py fair MODE LISTEN_PORT QEMU_PORT    справедливая доля входной точки
   netlab.py sharedport MODE LISTEN_PORT QEMU_PORT  два сайта на одном порту входной точки
   netlab.py sharedtls MODE LISTEN_PORT QEMU_PORT  то же по HTTPS
+  netlab.py sharedh2 MODE LISTEN_PORT QEMU_PORT  то же для потоков HTTP/2
                                                (Bun на порту 3000, этап 4;
                                                FAIR_H2=1 — и HTTP/2 у wsos-tls
                                                на 443, этап 13)
@@ -1453,6 +1454,105 @@ def sharedtls(lab):
     return len(failures)
 
 
+def sharedh2(lab):
+    """То же для потоков HTTP/2: у терминатора мало кучи ядра, посетители
+    медленного сайта — с сорока адресов, по десять запросов в соединении, и
+    вместо законченного запроса начинают новый. Соседу нужна страница — восемь
+    запросов разом."""
+    check, failures = checker("shared-port h2")
+    page = [1 + 2 * k for k in range(8)]
+
+    def visit(client, path, during, timeout=10.0):
+        """Коды восьми запросов страницы соседа и время до последнего."""
+        t0 = time.monotonic()
+        c = TlsH2(lab, lab.client(client), sni="near.test")
+        if c.connect(timeout):
+            for sid in page:
+                c.get(sid, f"{path}n={client}-{sid}")
+            while time.monotonic() - t0 < timeout and not c.ended.issuperset(page) and not (c.tcp.reset or c.tcp.fin):
+                during()
+                lab.pump(0.02)
+                c.poll()
+        c.tcp.close()
+        return [c.status.get(sid) for sid in page], time.monotonic() - t0
+
+    for host in ("slow.test", "near.test"):
+        for _ in range(300):
+            c = TlsH1(lab, lab.client(250), sni=host)
+            code = c.get("/", 5.0) if c.connect(5.0) else None
+            c.tcp.close()
+            if code == 200:
+                break
+            lab.pump(1.0)
+        else:
+            print(f"FAIL shared-port h2: {host} не отвечает")
+            return 1
+    codes, took = visit(200, "/?", lambda: None)
+    check(codes == [200] * 8, f"сосед один: страница из 8 запросов за {took:.1f} с", f"сосед один: {codes}")
+
+    crowd, seen = {}, collections.Counter()
+
+    def attack():
+        """У каждого посетителя десять начатых запросов; ушедший возвращается."""
+        for n, (c, active) in list(crowd.items()):
+            if c.tcp.reset or c.tcp.fin:
+                seen["закрыто"] += 1
+                c.tcp.close()
+                del crowd[n]
+                continue
+            c.poll()
+            for sid in active & c.ended:
+                seen[c.status.get(sid)] += 1
+            active -= c.ended
+            # Не чаще одного нового запроса за обход: отказы не превращаются в поток.
+            if len(active) < 10:
+                sid = c.next_sid
+                c.next_sid += 2
+                c.get(sid, f"/work?ms=25000&i={n}-{sid}")
+                active.add(sid)
+
+    def join(n):
+        c = TlsH2(lab, lab.client(n), sni="slow.test")
+        if c.connect(5.0):
+            c.next_sid = 1
+            crowd[n] = (c, set())
+
+    for n in range(1, 41):
+        join(n)
+        attack()
+    until = time.monotonic() + 6
+    while time.monotonic() < until:
+        attack()
+        lab.pump(0.05)
+    print(f"     соединений {len(crowd)}, начатых запросов {sum(len(a) for _, a in crowd.values())}, исходы: {dict(seen)}")
+
+    # Запросы соседа по 6 с идут, пока приходят и уходят другие.
+    long = TlsH2(lab, lab.client(240), sni="near.test")
+    if long.connect(10.0):
+        for sid in page:
+            long.get(sid, f"/work?ms=6000&n={sid}")
+    visits = []
+    for i in range(10):
+        visits.append(visit(201 + i, "/?", attack))
+        for n in [n for n in range(1, 41) if n not in crowd][:1]:
+            join(n)
+        long.poll()
+    until = time.monotonic() + 10
+    while time.monotonic() < until and not long.ended.issuperset(page) and not (long.tcp.reset or long.tcp.fin):
+        attack()
+        lab.pump(0.02)
+        long.poll()
+    done = sum(long.status.get(sid) == 200 for sid in page)
+    check(done == 8, "запросы соседа по 6 с: ответили все", f"запросы соседа по 6 с: ответили {done} из 8: {dict(long.status)}")
+    good = sum(codes == [200] * 8 for codes, _ in visits)
+    slowest = max(took for _, took in visits)
+    print(f"     исходы медленного сайта: {dict(seen)}")
+    check(good == 10 and slowest < 5.0, f"соседу 10 страниц из 10, дольше всех {slowest:.1f} с",
+          f"соседу {good} страниц из 10, дольше всех {slowest:.1f} с; исходы: "
+          f"{dict(collections.Counter(code for codes, _ in visits for code in codes))}")
+    return len(failures)
+
+
 def loss(lab):
     """Потери в канале: клиент без SACK (как старые стеки) отбрасывает
     сегменты не по порядку и шлёт повторные ACK. Четыре скачивания BIG.BIN
@@ -2615,7 +2715,7 @@ def black_hole(lab, check, clients, ref):
 
 
 def main():
-    commands = {"guard": guard, "fair": fair, "sharedport": sharedport, "sharedtls": sharedtls, "loss": loss, "ipv6": ipv6, "ipv6app": ipv6app, "dhcp6": dhcp6,
+    commands = {"guard": guard, "fair": fair, "sharedport": sharedport, "sharedtls": sharedtls, "sharedh2": sharedh2, "loss": loss, "ipv6": ipv6, "ipv6app": ipv6app, "dhcp6": dhcp6,
                 "pmtu": pmtu,
                 "keepalive": keepalive, "synflood": synflood, "scanners": scanners, "dhcp": dhcp, "slowloris": slowloris,
                 "tlsseats": tlsseats,

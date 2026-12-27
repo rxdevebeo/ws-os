@@ -2,7 +2,7 @@
 # новые версии и суммы, трасса вызовов, тесты; проверка — tools/audit.sh.
 toolchain nightly-2026-11-20
 cargo-lock 021c807c83aa1b15698a5e7d7ce504eaee0887fc0636597bdd4bf4e4c490be60 packages 179
-cargo-lock-tls-rs a9fc98940b62036a07526208acf000ba121414db76c67ff822c233239d7bf903 packages 36
+cargo-lock-tls-rs 06aabce72506ccabcbd700a4115c9970cdd8b754893c4e525507d1b3f3fd7563 packages 37
 vendor bootloader 0.11.17 f3ac75aed884d50e856825d5a58a2ff3e4a333d4f4460b8a022fb30f76047886
 vendor picoserve 0.21.0 c3e87be9a8b65365c01785d3044c5326babb1e032ed4894f6f8529faea4558f7
 vendor smoltcp 0.14.0 14131c48545ecaa524259acbcd4a032c3e8631b00b3ef09647fc709007b4c137

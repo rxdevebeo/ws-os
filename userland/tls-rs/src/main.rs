@@ -233,6 +233,7 @@ impl Conn {
             site: self.site,
             handshaking: self.handshaking,
             idle: self.idle(),
+            streams: self.h2.as_ref().map_or(0, |h| h.ups.len() + h.idle.len()),
             busy: self.busy(),
             active: self.active,
         }
@@ -784,7 +785,7 @@ fn progress_h2(
                 moved = true;
                 continue;
             }
-            if owners.full(c.ip, cfg.sockets.streams(stats.conns as usize)) {
+            if owners.full(c.ip, c.site, stats.conns as usize, cfg.sockets) {
                 stats.h2_refused += 1;
                 h.conn.refuse(id);
                 moved = true;
@@ -807,7 +808,7 @@ fn progress_h2(
                         h.conn.upstream_failed(id);
                         continue;
                     }
-                    owners.insert(token, conn_id, c.ip);
+                    owners.insert(token, conn_id, c.ip, c.site);
                     h.ups.insert(
                         id,
                         H2Up {
@@ -1246,13 +1247,16 @@ fn main() {
         cfg.handshake.as_secs()
     );
 
-    // Сколько мест делят сайты: таблица или то, на что хватит кучи ядра.
-    let total = (cfg.max_conns as usize).min(cfg.sockets.clients());
     let mut names = site_names();
-    let mut sites = Sites { total, count: names.1 };
+    let mut sites = Sites {
+        conns: cfg.max_conns as usize,
+        sockets: cfg.sockets.shared(),
+        count: names.1,
+    };
     let mut conns: HashMap<usize, Conn> = HashMap::new();
     // Токен соединения потока HTTP/2 → соединение клиента.
     let mut owners = Owners::default();
+    owners.resite(sites, &HashMap::new());
     // Приём прервался ошибкой (например, нет дескрипторов): событие epoll уже
     // истрачено, и без новой подписки очередь ждала бы следующего клиента.
     let mut accept_failed = false;
@@ -1274,6 +1278,8 @@ fn main() {
                     for c in conns.values_mut().filter(|c| c.placed) {
                         c.site = certset::pick(&names.0, c.tls.server_name());
                     }
+                    let now = conns.iter().filter_map(|(&id, c)| Some((id, c.site?)));
+                    owners.resite(sites, &now.collect());
                 }
                 Err(e) => println!("tls: reload: {e}: the previous certificates stay"),
             }
@@ -1494,6 +1500,9 @@ fn main() {
                 c.placed = true;
                 c.site = certset::pick(&names.0, c.tls.server_name());
                 let (ip, site) = (c.ip, c.site);
+                if let Some(site) = site {
+                    owners.named(site, true);
+                }
                 if let Some(site) = site.filter(|_| sites.count > 1) {
                     let others = conns.iter().filter(|(other, c)| **other != id && !c.evicted);
                     let seats: Vec<Seat> = others.map(|(&id, c)| c.seat(id)).collect();
@@ -1515,6 +1524,9 @@ fn main() {
             }
             if !alive {
                 let mut c = conns.remove(&id).expect("connection");
+                if let Some(site) = c.site {
+                    owners.named(site, false);
+                }
                 let _ = poll.registry().deregister(&mut c.client);
                 if let Some(up) = c.up.as_mut() {
                     let _ = poll.registry().deregister(up);

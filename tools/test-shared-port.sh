@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Места на общем порту в QEMU без NAT (tools/netlab.py sharedport и sharedtls,
 # manifests/shared-port.toml): два сайта за разными именами делят порты 80 и 443.
-# Случаи (CASES, через пробел) идут одновременно, у каждого своя машина:
+# У каждого случая (CASES, через пробел) своя машина; http и https идут
+# одновременно, h2 — после них: три сразу не укладываются в сроки ответов.
 #   http   - медленного сайта ждут сто посетителей с двадцати адресов, получившие
 #            отказ приходят снова: соседний сайт отвечает на всё и быстро;
 #          - туннели WebSocket медленного сайта заняли всё, что им дают, по
@@ -9,14 +10,16 @@
 #          - ответы медленного сайта, которые клиенты не читают, заняли кэш:
 #            ответ соседа в него попадает;
 #   https    посетителей медленного сайта больше, чем мест у терминатора TLS:
-#            соседний сайт отвечает на всё и быстро.
+#            соседний сайт отвечает на всё и быстро;
+#   h2       посетители медленного сайта заняли потоками HTTP/2 всю кучу ядра
+#            терминатора: страница соседа открывается целиком.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/log.sh
 export WSOS_TEST_ROUTES=1
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
 [[ -x $BUN ]] || { echo "skip shared-port: нет $BUN"; exit 0; }
-read -ra cases <<<"${CASES:-http https}"
+read -ra cases <<<"${CASES:-http https h2}"
 lab=${LAB_PORT:-$((${HOST_PORT:-19250} + 60))}
 common=(FIRMWARE=bios MACHINE=hetzner RAMDISK=out/content.img WSOS_TRUST_GATEWAY=0 MEMORY=2G CPU=max)
 secrets=out/test-shared-port-secrets
@@ -39,21 +42,26 @@ build() {
     mkdir -p "$secrets/tls"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=near.test \
         -addext subjectAltName=DNS:near.test,DNS:slow.test -keyout "$secrets/tls/key.pem" -out "$secrets/tls/cert.pem" 2>/dev/null
-    # У терминатора мест вдвое меньше, чем у входной точки: её доля программы
-    # (три четверти) больше всех его мест и его не бережёт.
+    # У терминатора мест меньше, чем у входной точки: её доля программы (три
+    # четверти) больше всех его мест и его не бережёт.
+    local limit='env = ["MAX_CONNS=64"]' conns=128
+    [[ $1 == https ]] || limit='kernel_heap_kib = 8192' conns=512
     {
         cat "$manifest"
-        printf '\n[program.tls]\ncommand = ["/bin/wsos-tls"]\nprofile = "tls"\ntls = true\nseal = true\nenv = ["MAX_CONNS=64"]\n'
-    } >out/test-shared-port-https.toml
-    env "${common[@]}" WSOS_GATEWAY_CONNS=128 MANIFEST=out/test-shared-port-https.toml SECRETS="$secrets" ROOTFS="$rootfs" \
-        OUT=out/test-shared-port-https.img tools/build.sh >/dev/null
+        printf '\n[program.tls]\ncommand = ["/bin/wsos-tls"]\nprofile = "tls"\ntls = true\nseal = true\n%s\n' "$limit"
+    } >"out/test-shared-port-$1.toml"
+    env "${common[@]}" WSOS_GATEWAY_CONNS=$conns MANIFEST="out/test-shared-port-$1.toml" SECRETS="$secrets" ROOTFS="$rootfs" \
+        OUT="out/test-shared-port-$1.img" tools/build.sh >/dev/null
 }
 
 # run СЛУЧАЙ ПОРТ — машина и проверки.
 run() {
     local case=$1 lab=$2 status=0 kind=sharedport
     local log=out/test-shared-port-$case.log img=out/test-shared-port-$case.img
-    [[ $case == http ]] || kind=sharedtls
+    case $case in
+        https) kind=sharedtls ;;
+        h2) kind=sharedh2 ;;
+    esac
     : >"$log" # не принять прошлый лог за нынешний
     env "${common[@]}" IMG="$img" NETDEV="dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$((lab + 1)),remote.type=inet,remote.host=127.0.0.1,remote.port=$lab" \
         tools/qemu.sh </dev/null >"$log" 2>&1 &
@@ -80,13 +88,16 @@ for case in "${cases[@]}"; do
     fi
 done
 for case in "${ready[@]}"; do
+    if [[ $case == h2 ]]; then
+        for p in "${pids[@]}"; do wait "$p" || status=1; done
+    fi
     (run "$case" "$lab") >"out/test-shared-port-$case.out" 2>&1 &
     pids+=($!)
     lab=$((lab + 2))
 done
-for i in "${!ready[@]}"; do
-    wait "${pids[$i]}" || status=1
-    echo "-- ${ready[$i]}"
-    cat "out/test-shared-port-${ready[$i]}.out"
+for p in "${pids[@]}"; do wait "$p" || status=1; done
+for case in "${ready[@]}"; do
+    echo "-- $case"
+    cat "out/test-shared-port-$case.out"
 done
 exit $status

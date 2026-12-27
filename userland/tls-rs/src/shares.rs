@@ -7,6 +7,7 @@
 //! сколько дают, получают по 1/(k+1), и столько же остаётся новым.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use wsos_control::seats::{admits, part};
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -54,7 +55,11 @@ pub fn wide_net(ip: IpAddr) -> IpAddr {
 /// Соединения потоков HTTP/2: токен → соединение клиента и его адрес.
 #[derive(Debug, Default)]
 pub struct Owners {
-    by_token: HashMap<usize, (usize, IpAddr)>,
+    by_token: HashMap<usize, (usize, IpAddr, Option<usize>)>,
+    /// Занято сайтами: потоков и соединений клиентов ([`Sites`]).
+    sites: Sites,
+    by_site: HashMap<usize, usize>,
+    conns: HashMap<usize, usize>,
     /// Занято сетями, по /64 и по /48 (у IPv4 это один ключ).
     by_net: HashMap<IpAddr, usize>,
     by_wide: HashMap<IpAddr, usize>,
@@ -62,7 +67,7 @@ pub struct Owners {
     queued: usize,
 }
 
-fn count(map: &mut HashMap<IpAddr, usize>, net: IpAddr, up: bool) {
+fn count<K: Eq + Hash + Copy>(map: &mut HashMap<K, usize>, net: K, up: bool) {
     let n = map.entry(net).or_insert(0);
     *n = if up { *n + 1 } else { n.saturating_sub(1) };
     if *n == 0 {
@@ -75,26 +80,77 @@ impl Owners {
         self.by_token.len()
     }
 
-    /// Нет места ещё одному соединению клиента `ip`, если всего их можно
-    /// `most` ([`Sockets::streams`]).
-    pub fn full(&self, ip: IpAddr, most: usize) -> bool {
-        let free = most.saturating_sub(self.by_token.len());
+    /// Занято сайтом: соединений клиентов и сокетов.
+    fn held(&self, site: usize) -> (usize, usize) {
+        let of = |map: &HashMap<usize, usize>| map.get(&site).copied().unwrap_or(0);
+        let conns = of(&self.conns);
+        (conns, conns * Sockets::PER_CONN + of(&self.by_site))
+    }
+
+    /// Нет места ещё одному потоку клиента `ip` сайта `site` при `conns`
+    /// соединениях клиентов. Доля сети не сдерживает сайт, чьих ответов ждут
+    /// многие: по нескольку потоков с адреса — и свободных нет. Поэтому сайт
+    /// берёт до трёх четвертей сокетов, считая и соединения, а в своей части
+    /// последней четверти его не стесняют ни доля сети, ни чужие соединения.
+    pub fn full(&self, ip: IpAddr, site: Option<usize>, conns: usize, sockets: Sockets) -> bool {
+        let ups = self.by_token.len();
+        if let Some(site) = site.filter(|_| self.sites.count > 1) {
+            let count = self.sites.count;
+            let own = self.by_site.get(&site).copied().unwrap_or(0);
+            let named: usize = self.conns.values().sum();
+            let busy = named * Sockets::PER_CONN + ups;
+            let held = self.held(site).1;
+            if !admits(MAX_H2_UPS, count, ups, own) || !admits(self.sites.sockets, count, busy, held) {
+                return true;
+            }
+            if own < part(MAX_H2_UPS, count) && held < part(self.sites.sockets, count) {
+                return ups >= MAX_H2_UPS || conns * Sockets::PER_CONN + ups >= self.sites.sockets;
+            }
+        }
+        let free = sockets.streams(conns).saturating_sub(ups);
         let held = |map: &HashMap<IpAddr, usize>, net| map.get(&net).copied().unwrap_or(0);
         held(&self.by_net, client_net(ip)) >= free.min(MAX_H2_UPS_PER_IP)
             || held(&self.by_wide, wide_net(ip)) >= free
     }
 
-    pub fn insert(&mut self, token: usize, conn: usize, ip: IpAddr) {
-        if self.by_token.insert(token, (conn, ip)).is_none() {
+    /// Соединение клиента назвало сайт (`up`) или закрылось.
+    pub fn named(&mut self, site: usize, up: bool) {
+        count(&mut self.conns, site, up);
+    }
+
+    pub fn insert(&mut self, token: usize, conn: usize, ip: IpAddr, site: Option<usize>) {
+        if self.by_token.insert(token, (conn, ip, site)).is_none() {
+            if let Some(site) = site {
+                count(&mut self.by_site, site, true);
+            }
             count(&mut self.by_net, client_net(ip), true);
             count(&mut self.by_wide, wide_net(ip), true);
         }
     }
 
     pub fn remove(&mut self, token: usize) {
-        if let Some((_, ip)) = self.by_token.remove(&token) {
+        if let Some((_, ip, site)) = self.by_token.remove(&token) {
+            if let Some(site) = site {
+                count(&mut self.by_site, site, false);
+            }
             count(&mut self.by_net, client_net(ip), false);
             count(&mut self.by_wide, wide_net(ip), false);
+        }
+    }
+
+    /// Имена сайтов прочитаны заново; `site` — новые сайты соединений клиентов.
+    pub fn resite(&mut self, sites: Sites, site: &HashMap<usize, usize>) {
+        self.sites = sites;
+        self.by_site.clear();
+        self.conns.clear();
+        for &of in site.values() {
+            count(&mut self.conns, of, true);
+        }
+        for (conn, _, of) in self.by_token.values_mut() {
+            *of = site.get(conn).copied();
+            if let Some(site) = *of {
+                count(&mut self.by_site, site, true);
+            }
         }
     }
 
@@ -107,11 +163,15 @@ impl Owners {
     }
 
     /// Соединение с наибольшим числом потоков у сети, у которой их больше
-    /// всех, кроме `gone`.
+    /// всех, кроме `gone`. Сайт, который занимает не больше своей части, не
+    /// уступает, пока есть другие.
     pub fn heaviest(&self, gone: &[usize]) -> Option<usize> {
         let mut nets: HashMap<IpAddr, usize> = HashMap::new();
         let mut conns: HashMap<(IpAddr, usize), usize> = HashMap::new();
-        for &(conn, ip) in self.by_token.values().filter(|(conn, _)| !gone.contains(conn)) {
+        let modest = |site: &Option<usize>| site.is_some_and(|s| self.sites.modest(self.held(s)));
+        let open = || self.by_token.values().filter(|(conn, ..)| !gone.contains(conn));
+        let spare = open().all(|(.., site)| modest(site));
+        for &(conn, ip, _) in open().filter(|(.., site)| spare || !modest(site)) {
             *nets.entry(wide_net(ip)).or_insert(0) += 1;
             *conns.entry((wide_net(ip), conn)).or_insert(0) += 1;
         }
@@ -124,7 +184,7 @@ impl Owners {
     }
 
     pub fn get(&self, token: usize) -> Option<usize> {
-        self.by_token.get(&token).map(|&(conn, _)| conn)
+        self.by_token.get(&token).map(|&(conn, ..)| conn)
     }
 }
 
@@ -145,9 +205,9 @@ impl Sockets {
         self.0.saturating_sub(taken).min(MAX_H2_UPS)
     }
 
-    /// На сколько клиентов хватит сокетов, если потоков HTTP/2 нет.
-    pub fn clients(self) -> usize {
-        (self.0 - self.spare()) / Self::PER_CONN
+    /// Сколько сокетов делят сайты.
+    pub fn shared(self) -> usize {
+        self.0 - self.spare()
     }
 
     fn spare(self) -> usize {
@@ -173,6 +233,8 @@ pub struct Seat {
     /// С какого времени ждёт запроса; `None` — запрос идёт. PING здесь не в
     /// счёт, в отличие от `active`.
     pub idle: Option<Instant>,
+    /// Соединений с входной точкой у потоков HTTP/2.
+    pub streams: usize,
     /// Когда начат запрос, который идёт.
     pub busy: Instant,
     /// Когда по нему последний раз шли данные.
@@ -194,18 +256,20 @@ pub enum Heap {
     Short(Option<usize>),
 }
 
-/// Места между сайтами: сколько всего мест и сколько сайтов.
-#[derive(Debug, Clone, Copy)]
+/// Места между сайтами: сколько соединений клиентов и сокетов на всех и
+/// сколько сайтов. Сокеты у соединений и потоков HTTP/2 общие: по отдельности
+/// сайт сначала набрал бы потоков, а потом соединений.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Sites {
-    pub total: usize,
+    pub conns: usize,
+    pub sockets: usize,
     pub count: usize,
 }
 
 impl Sites {
-    /// Занимает ли сайт не больше своей части.
-    fn modest(self, site: Option<usize>, seats: &[Seat]) -> bool {
-        let held = |site| seats.iter().filter(|s| s.site == Some(site)).count();
-        self.count > 1 && site.is_some_and(|site| held(site) <= part(self.total, self.count))
+    /// Занимает ли сайт не больше своей части: `held` — соединений и сокетов.
+    fn modest(self, held: (usize, usize)) -> bool {
+        self.count > 1 && held.0 <= part(self.conns, self.count) && held.1 <= part(self.sockets, self.count)
     }
 
     /// Клиент `ip` назвал имя сайта `site`; `seats` — остальные соединения.
@@ -214,13 +278,20 @@ impl Sites {
     /// трёх четвертей мест: иначе его посетители, приходя снова, вытесняли бы
     /// и рукопожатия, и запросы соседних сайтов.
     pub fn place(self, seats: &[Seat], ip: IpAddr, site: usize, now: Instant) -> Option<Option<usize>> {
-        let named = seats.iter().filter(|s| s.site.is_some()).count();
-        let own: Vec<Seat> = seats.iter().filter(|s| s.site == Some(site)).copied().collect();
-        if admits(self.total, self.count, named, own.len()) {
+        let busy = taken(seats, |s| s.site.is_some());
+        let own = taken(seats, |s| s.site == Some(site));
+        if admits(self.conns, self.count, busy.0, own.0) && admits(self.sockets, self.count, busy.1, own.1) {
             return None;
         }
+        let own: Vec<Seat> = seats.iter().filter(|s| s.site == Some(site)).copied().collect();
         Some(victim(&own, ip, now, Sites { count: 1, ..self }))
     }
+}
+
+/// Соединений и сокетов у тех, кого выбирает `of`.
+fn taken(seats: &[Seat], of: impl Fn(&Seat) -> bool) -> (usize, usize) {
+    let sockets = |s: &Seat| Sockets::PER_CONN + s.streams;
+    seats.iter().filter(|s| of(s)).fold((0, 0), |n, s| (n.0 + 1, n.1 + sockets(s)))
 }
 
 /// Место новому клиенту `ip`: `None` — есть, `Some(None)` — отказ,
@@ -270,7 +341,7 @@ pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant, sites: Sites) -> Option<
     }
     let long = |since: Instant, limit| now.saturating_duration_since(since) >= limit;
     let open = || seats.iter().filter(|s| !s.handshaking);
-    let yields = |s: &&Seat| !sites.modest(s.site, seats);
+    let yields = |s: &&Seat| s.site.is_none() || !sites.modest(taken(seats, |x| x.site == s.site));
     open()
         .filter_map(|s| s.idle.filter(|&t| long(t, IDLE_BETWEEN)).map(|t| (t, s.id)))
         .min()
@@ -363,8 +434,8 @@ mod tests {
         loop {
             let before = *token;
             for &ip in ips {
-                if !o.full(ip, MAX_H2_UPS) {
-                    o.insert(*token, 1, ip);
+                if !o.full(ip, None, 0, Sockets(1 << 20)) {
+                    o.insert(*token, 1, ip, None);
                     *token += 1;
                 }
             }
@@ -374,18 +445,91 @@ mod tests {
         }
     }
 
-    const ONE: Sites = Sites { total: 64, count: 1 };
+    const ONE: Sites = Sites { conns: 64, sockets: 1000, count: 1 };
+
+    /// Сорок посетителей медленного сайта берут потоки, сколько дают, и новые
+    /// соединения: странице соседа хватает, и соединение соседа не закрывают
+    /// ради нового клиента.
+    #[test]
+    fn streams_of_a_slow_site_leave_room_for_a_page() {
+        let all = Sockets(152);
+        let fill = |count| {
+            let mut o = Owners::default();
+            o.resite(Sites { conns: 160, sockets: all.shared(), count }, &HashMap::new());
+            let (mut token, mut conns) = (0, 0);
+            for _ in 0..40 {
+                // Соединение впускают по той же доле, что и поток (`Sites::place`).
+                let held = o.held(0).1;
+                if !admits(all.shared(), count, held, held) {
+                    break;
+                }
+                conns += 1;
+                o.named(0, true);
+                // До шести потоков в соединении.
+                for n in (0..conns).cycle().take(6 * conns) {
+                    let own = o.by_token.values().filter(|t| t.0 == n).count();
+                    if own < 6 && !o.full(v4(n), Some(0), conns, all) {
+                        o.insert(token, n, v4(n), Some(0));
+                        token += 1;
+                    }
+                }
+            }
+            o.named(1, true);
+            (o, conns + 1)
+        };
+        // Без доли сайта первый же поток соседа получает отказ.
+        let (o, conns) = fill(1);
+        assert!(o.full(v4(99), Some(1), conns, all));
+        let (mut o, conns) = fill(2);
+        for token in 1000..1008 {
+            assert!(!o.full(v4(99), Some(1), conns, all), "{token}");
+            o.insert(token, 99, v4(99), Some(1));
+        }
+        // Потоков в соединении соседа больше, чем в любом другом, но сайт в
+        // своей части.
+        assert_ne!(o.heaviest(&[]), Some(99));
+        o.resite(Sites { count: 1, ..o.sites }, &HashMap::from([(99, 0)]));
+        assert_eq!(o.heaviest(&[]), Some(99));
+        assert_eq!(o.held(0), (1, 10));
+        o.named(0, false);
+        for token in (0..1000).chain(1000..1008) {
+            o.remove(token);
+        }
+        assert!(o.by_site.is_empty() && o.by_token.is_empty() && o.conns.is_empty());
+    }
+
+    /// Соединение, которому не хватает сокетов сайта, меняет своё же.
+    #[test]
+    fn streams_count_when_a_site_opens_a_connection() {
+        let now = Instant::now() + Duration::from_secs(100);
+        let sites = Sites { conns: 160, sockets: 136, count: 2 };
+        let seat = |id: usize| Seat {
+            id,
+            ip: v4(id),
+            site: Some(0),
+            handshaking: false,
+            idle: None,
+            streams: 8,
+            busy: now - Duration::from_secs(10),
+            active: now,
+        };
+        let seats: Vec<Seat> = (0..11).map(seat).collect();
+        assert!(sites.place(&seats[..10], v4(90), 0, now).is_none());
+        assert!(sites.place(&seats, v4(90), 0, now).is_some());
+        assert!(sites.place(&seats, v4(90), 1, now).is_none());
+    }
 
     /// Два сайта, 64 места: медленного ждут, сколько бы его посетителей ни
     /// приходило, а место и начатый запрос соседа целы.
     #[test]
     fn a_slow_site_yields_only_its_own_seats() {
         let now = Instant::now() + Duration::from_secs(100);
-        let sites = Sites { total: 64, count: 2 };
+        let sites = Sites { conns: 64, sockets: 1000, count: 2 };
         let seat = |id: usize, site, began: u64| Seat {
             id,
             ip: v4(id),
             site: Some(site),
+            streams: 0,
             handshaking: false,
             idle: None,
             busy: now - Duration::from_secs(began),
@@ -429,22 +573,22 @@ mod tests {
             assert!(token <= MAX_H2_UPS_PER_IP * nets);
             let left = MAX_H2_UPS - token;
             assert!(left >= MAX_H2_UPS / (nets + 1), "{nets} сетей: осталось {left}");
-            assert!(!o.full(v4(1000), MAX_H2_UPS));
+            assert!(!o.full(v4(1000), None, 0, Sockets(1 << 20)));
         }
         // 256 сетей /64 одной /56 — один клиент.
         let (mut o, mut token) = (Owners::default(), 0);
         let ips: Vec<IpAddr> = (0..256).map(|n| v6(1, n)).collect();
         grab(&mut o, &mut token, &ips);
         assert!((MAX_H2_UPS / 2..=MAX_H2_UPS / 2 + 1).contains(&token));
-        assert!(!o.full(v6(2, 0), MAX_H2_UPS) && o.full(v6(1, 300), MAX_H2_UPS));
+        assert!(!o.full(v6(2, 0), None, 0, Sockets(1 << 20)) && o.full(v6(1, 300), None, 0, Sockets(1 << 20)));
     }
 
     #[test]
     fn owners_are_counted_and_forgotten() {
         let mut o = Owners::default();
-        o.insert(7, 1, v6(1, 1));
-        o.insert(7, 1, v6(1, 1));
-        o.insert(8, 2, v6(1, 2));
+        o.insert(7, 1, v6(1, 1), None);
+        o.insert(7, 1, v6(1, 1), None);
+        o.insert(8, 2, v6(1, 2), None);
         assert_eq!((o.get(7), o.get(8), o.get(9)), (Some(1), Some(2), None));
         assert_eq!((o.by_net.len(), o.by_wide.len()), (2, 1));
         for t in [7, 7, 8] {
@@ -460,6 +604,7 @@ mod tests {
             id,
             ip: v4(id),
             site: None,
+            streams: 0,
             handshaking,
             idle: None,
             busy: now,
@@ -486,6 +631,7 @@ mod tests {
             id,
             ip,
             site: None,
+            streams: 0,
             handshaking: false,
             idle: None,
             busy: now,
@@ -531,6 +677,7 @@ mod tests {
                     id: n,
                     ip: v4(n),
                     site: None,
+                    streams: 0,
                     handshaking: false,
                     idle: Some(last),
                     busy: last,
@@ -574,6 +721,7 @@ mod tests {
                     id: n,
                     ip: v4(n),
                     site: None,
+                    streams: 0,
                     handshaking: false,
                     idle: None,
                     busy: now - Duration::from_millis(step * (160 - n as u64)),
@@ -595,8 +743,8 @@ mod tests {
             loop {
                 let before = token;
                 for (i, &ip) in ips.iter().enumerate() {
-                    if !o.full(ip, s.streams(ips.len().min(all / 8))) {
-                        o.insert(token, i, ip);
+                    if !o.full(ip, None, ips.len().min(all / 8), s) {
+                        o.insert(token, i, ip, None);
                         token += 1;
                     }
                 }
@@ -615,7 +763,7 @@ mod tests {
     fn the_heaviest_network_gives_up_its_busiest_connection() {
         let mut o = Owners::default();
         for (token, conn, ip) in [(1, 1, 1), (2, 1, 1), (3, 2, 2), (4, 3, 2), (5, 3, 2)] {
-            o.insert(token, conn, v4(ip));
+            o.insert(token, conn, v4(ip), None);
         }
         assert_eq!(o.heaviest(&[]), Some(3));
         assert_eq!(o.heaviest(&[3]), Some(1));

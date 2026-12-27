@@ -265,7 +265,9 @@ together take at most half of the places, by the same rule.
 HTTPS follows the same rule: the TLS terminator learns the site from the name in the
 handshake. When a site has used up its places, a new visitor takes the place of
 another visitor of the same site, or the connection is closed. Several names that lead
-to one program count as one site.
+to one program count as one site. Requests over HTTP/2 count together with the
+connections: above its share a site gets `REFUSED_STREAM`, and the browser may send
+the request again.
 
 A limit for an address behind which many people sit, an office or a mobile
 network, must be generous: raise `gateway_rate_per_ip` if honest visitors get 429.
