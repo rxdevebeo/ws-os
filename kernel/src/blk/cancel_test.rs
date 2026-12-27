@@ -158,6 +158,49 @@ fn broken_link(disk: &AhciDisk) -> Check {
     }
 }
 
+/// Чтение, которое ничего не передало: ошибка, а следующее удаётся.
+fn short_ahci(disk: &AhciDisk) -> Check {
+    let read = || {
+        let mut buf = [0; BLOCK];
+        let mut read = pin!(disk.read_blocks(0, &mut buf));
+        poll_for(read.as_mut(), 5_000_000).map(|r| r.is_ok())
+    };
+    if read() != Some(true) {
+        return Err("read before the short one");
+    }
+    disk.shorten_next();
+    match (read(), read()) {
+        (Some(false), Some(true)) => Ok(()),
+        (Some(true), _) => Err("a short read reported success"),
+        _ => Err("read after the short one"),
+    }
+}
+
+/// То же для virtio-blk.
+fn short_virtio(mut dev: Device) -> Check {
+    let Device::Virtio(disk) = &dev else {
+        return Err("no disk");
+    };
+    let disk = disk.clone();
+    let mut item = frames(core::iter::once(KEPT));
+    if one(&mut dev, Op::Read, &mut item, 5_000_000) != Some(true) {
+        return Err("read before the short one");
+    }
+    let before = metrics::VIRTIO_BLK_SHORT.get();
+    disk.shorten_next();
+    let short = one(&mut dev, Op::Read, &mut item, 5_000_000);
+    // У SCSI длину называет сам ответ: проверка его не портит.
+    let counted = metrics::VIRTIO_BLK_SHORT.get() != before;
+    if short != Some(!counted) {
+        return Err("a short read reported success");
+    }
+    if one(&mut dev, Op::Read, &mut item, 5_000_000) != Some(true) {
+        return Err("read after the short one");
+    }
+    log!("test", "disk-cancel: short virtio-blk read refused: {counted}");
+    Ok(())
+}
+
 fn report(what: &str, result: Check) {
     match result {
         Ok(()) => log!("test", "disk-cancel: {what} passed"),
@@ -181,6 +224,8 @@ pub fn run() {
         ahci.as_ref().map_or(Err("no disk"), finished_command),
     );
     report("AHCI link reset", ahci.as_ref().map_or(Err("no disk"), broken_link));
+    report("AHCI short read", ahci.as_ref().map_or(Err("no disk"), short_ahci));
+    report("virtio short read", virtio.clone().map_or(Err("no disk"), short_virtio));
     report("virtio", virtio.map_or(Err("no disk"), silent_disk));
     log!("test", "disk-cancel: done");
 }

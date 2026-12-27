@@ -2,6 +2,7 @@
 //! virtio, кодирование запросов, поиск дисков на шине. Общий слой дисков —
 //! в `blk.rs`; без фичи вместо этого модуля — `off/virtio_disk.rs`.
 
+use super::lengths::{Lengths, Moved};
 use crate::virtio::KernelHal;
 use crate::virtio::pci::VirtioPci;
 use alloc::boxed::Box;
@@ -206,6 +207,10 @@ pub struct Queue {
     dead: bool,
     /// Диск молчит дольше [`SLOW_US`], предупреждение уже было.
     slow: bool,
+    lengths: Lengths,
+    /// Проверка: следующий ответ — будто данных не передано.
+    #[cfg(feature = "disk-cancel-test")]
+    shorten_next: bool,
     /// Когда пробовать оживить устройство, мкс от старта.
     revive_at: u64,
     /// Флаги, запрошенные при инициализации (для повторной).
@@ -262,6 +267,9 @@ impl Queue {
             next_id: 0,
             dead: false,
             slow: false,
+            lengths: Lengths::default(),
+            #[cfg(feature = "disk-cancel-test")]
+            shorten_next: false,
             revive_at: 0,
             features,
         })
@@ -448,9 +456,9 @@ impl Queue {
             let queue = &mut self.queue;
             // SAFETY: те же буферы, что при `add`.
             let r = unsafe { inf.with_slices(scsi, |i, o| queue.pop_used(token, i, o)) };
-            if let Ok(len) = r {
-                inf.check_used(scsi, len);
-            }
+            #[cfg(feature = "disk-cancel-test")]
+            let r = r.map(|len| if core::mem::take(&mut self.shorten_next) { 1 } else { len });
+            let whole = r.is_ok_and(|len| inf.whole(scsi, len, &mut self.lengths));
             // Устройство не выполнило команду, а сообщило о событии (диск
             // увеличен в панели провайдера): та же команда ещё раз. Иначе
             // `fsync` программы вернул бы ошибку на исправном диске.
@@ -477,7 +485,7 @@ impl Queue {
                 self.later.push((at, inf));
                 continue;
             }
-            self.done.push(inf.done(r.is_ok()));
+            self.done.push(inf.done(whole));
         }
         let waited = self.oldest_us();
         if waited > SLOW_US && !self.slow {
@@ -689,28 +697,34 @@ const UNIT_ATTENTION_RETRIES: u8 = 4;
 const REFUSALS_LOGGED: u32 = 8;
 
 impl Inflight {
-    /// Чтение virtio-blk, о котором устройство сообщило меньше байт, чем
-    /// просили (данные и байт состояния): в буфере могли остаться прежние
-    /// байты. Пока это счётчик и одно предупреждение, а не отказ: по
-    /// спецификации старые устройства длину заполняют неверно, а порчу данных
-    /// тома ловят его контрольные суммы. Ноль на серверах GCE и Hetzner —
-    /// основание сделать отказом (аудит 2026-12-21, Д-3). У SCSI — остаток в
-    /// ответе ([`scsi::residual`]).
-    fn check_used(&self, scsi: bool, len: u32) {
-        if scsi || self.op != Op::Read {
-            return;
+    /// Передало ли чтение virtio-blk всё, что просили (данные и байт
+    /// состояния): в буфере короткого остались прежние байты. Отказ — только
+    /// устройству, которое считать умеет ([`Lengths`]); о другом —
+    /// предупреждение и счётчик, порчу данных тома ловят его контрольные
+    /// суммы. У SCSI — остаток в ответе ([`scsi::residual`]).
+    fn whole(&self, scsi: bool, len: u32, lengths: &mut Lengths) -> bool {
+        // У отказа длина и должна быть короткой.
+        if scsi || self.op != Op::Read || self.resp.first() != Some(&0) {
+            return true;
         }
         let expected = self.data.iter().map(|&(_, n)| n).sum::<usize>() + self.resp.len();
-        if len as usize >= expected {
-            return;
+        let moved = lengths.read(len as usize, expected);
+        if moved == Moved::Whole {
+            return true;
         }
         if crate::metrics::VIRTIO_BLK_SHORT.get() == 0 {
+            let what = if moved == Moved::Short {
+                "the read fails"
+            } else {
+                "the device has never counted right, the read is accepted"
+            };
             log!(
                 "blk",
-                "WARNING: virtio-blk reports {len} bytes for a read of {expected}: the device counts wrong or returns short reads (metric virtio_blk_short)"
+                "WARNING: virtio-blk reports {len} bytes for a read of {expected}: {what} (metric virtio_blk_short)"
             );
         }
         crate::metrics::VIRTIO_BLK_SHORT.inc();
+        moved != Moved::Short
     }
 
     /// Буферы в порядке, в каком их ждёт протокол.
@@ -770,6 +784,12 @@ impl VirtioDevice {
             blocks,
             limits,
         }
+    }
+
+    /// О следующем чтении virtio-blk устройство скажет, что данных не передало.
+    #[cfg(feature = "disk-cancel-test")]
+    pub fn shorten_next(&self) {
+        self.queue.borrow_mut().shorten_next = !self.scsi();
     }
 
     fn scsi(&self) -> bool {

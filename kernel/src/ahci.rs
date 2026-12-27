@@ -15,6 +15,7 @@
 //!
 //! Регистры и структуры — по спецификации AHCI 1.3.1, команды — ATA/ATAPI-8.
 
+use crate::blk::lengths::{Lengths, Moved};
 use crate::sync::IrqMutex;
 use crate::{apic, memory, time};
 use alloc::collections::VecDeque;
@@ -331,6 +332,12 @@ struct Port {
     started_us: u64,
     /// Байт в запущенной команде.
     expected: usize,
+    /// Запущенная команда читает.
+    reading: bool,
+    lengths: Lengths,
+    /// Проверка: следующая команда — будто данных не передано.
+    #[cfg(feature = "disk-cancel-test")]
+    shorten_next: bool,
     /// Очередь читателей к порту: порт достаётся в порядке обращения, иначе
     /// задача, которую исполнитель опрашивает первой, забирала бы его всегда.
     waiters: VecDeque<(u64, Option<Waker>)>,
@@ -714,6 +721,10 @@ fn attach(
         completion: None,
         started_us: 0,
         expected: 0,
+        reading: false,
+        lengths: Lengths::default(),
+        #[cfg(feature = "disk-cancel-test")]
+        shorten_next: false,
         waiters: VecDeque::new(),
         next_ticket: 0,
     };
@@ -928,6 +939,7 @@ impl Port {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.started_us = time::uptime_us();
         self.expected = bytes;
+        self.reading = !write;
         self.running = true;
         regs.write(port::CI, 1);
         Ok(())
@@ -964,10 +976,13 @@ impl Port {
             return Some(Err(err));
         }
         self.clear_interrupt();
-        // Передано меньше, чем просили. Ноль — счётчик не ведётся: у команд
-        // без данных и у части виртуальных контроллеров.
+        // Передано меньше, чем просили. Ноль — ошибка только при чтении и
+        // только у контроллера, который длину считает ([`Lengths`]).
         let moved = self.control.at(CMD_LIST_OFFSET).read32(4) as usize;
-        if moved != 0 && moved < self.expected {
+        #[cfg(feature = "disk-cancel-test")]
+        let moved = if core::mem::take(&mut self.shorten_next) { 0 } else { moved };
+        let short = self.reading && self.lengths.read(moved, self.expected) == Moved::Short;
+        if short || moved != 0 && moved < self.expected {
             return Some(Err(AhciError::Short {
                 moved,
                 expected: self.expected,
@@ -1305,6 +1320,12 @@ impl AhciDisk {
     #[cfg(feature = "disk-cancel-test")]
     pub fn break_next(&self) {
         with_port(self.port_no, |port| port.break_next = true);
+    }
+
+    /// О следующей команде контроллер скажет, что данных не передано.
+    #[cfg(feature = "disk-cancel-test")]
+    pub fn shorten_next(&self) {
+        with_port(self.port_no, |port| port.shorten_next = true);
     }
 
     /// Порт свободен: ни команды, ни очереди. Без ожидания замка: отчёт о

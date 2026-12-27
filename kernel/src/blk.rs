@@ -39,6 +39,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use wsos_store::{BLOCK, BlockBuf, Disk, Error};
 
+#[cfg(any(feature = "drv-virtio-disk", feature = "drv-ahci"))]
+pub mod lengths;
+
 // Драйвер virtio-blk и virtio-scsi. Без фичи — заглушка с тем же
 // интерфейсом: `VirtioDevice` без значений, поиск дисков пуст.
 #[cfg_attr(not(feature = "drv-virtio-disk"), path = "off/virtio_disk.rs")]

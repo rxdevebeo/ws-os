@@ -56,6 +56,8 @@ pub mod testing {
     }
 }
 
+#[path = "../../kernel/src/blk/lengths.rs"]
+pub mod blk_lengths;
 #[path = "../../kernel/src/cache.rs"]
 pub mod cache;
 #[path = "../../kernel/src/volume/listed.rs"]
