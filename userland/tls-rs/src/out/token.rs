@@ -23,6 +23,7 @@ const LIMITS: Limits = Limits {
     deadline: Duration::from_secs(20),
     silence: Duration::from_secs(10),
     public_only: false,
+    dials: None,
 };
 /// Пауза после неудач подряд: 1, 2, 4… секунды, не больше этой.
 const PAUSE_MAX: u64 = 60;

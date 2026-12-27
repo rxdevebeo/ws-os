@@ -22,6 +22,8 @@ pub type Res<T> = Result<T, String>;
 pub enum Failed {
     /// Соединения не было: сервер запроса не получал.
     Unsent(String),
+    /// Программа исчерпала свою долю новых соединений ([`Dials`]).
+    Busy,
     /// Запрос мог дойти.
     Sent(String),
 }
@@ -43,6 +45,7 @@ impl From<Failed> for String {
     fn from(e: Failed) -> String {
         match e {
             Failed::Unsent(e) | Failed::Sent(e) => e,
+            Failed::Busy => "the program opens too many connections".into(),
         }
     }
 }
@@ -154,7 +157,72 @@ pub struct Limits {
     /// Только имя, которое указывает наружу: адрес выбрал не владелец, а
     /// пользователь приложения. Проверяется ответ DNS этого соединения.
     pub public_only: bool,
+    /// Чья доля тратится на новое соединение; `None` — самого шлюза.
+    pub dials: Option<&'static Dials>,
 }
+
+/// Новые соединения и вопросы DNS одной программы. Ядро считает их на весь
+/// шлюз: без долей одна захваченная программа забрала бы все, и запросы
+/// соседей с предупреждениями ядра не ушли бы.
+pub struct Dials {
+    conns: Mutex<Minute>,
+    names: Mutex<Minute>,
+}
+
+/// Счёт событий в минуту с запасом на минуту.
+struct Minute {
+    per_min: f64,
+    left: f64,
+    since: Instant,
+}
+
+impl Minute {
+    fn new(per_min: u32) -> Mutex<Minute> {
+        let per_min = f64::from(per_min);
+        Mutex::new(Minute {
+            per_min,
+            left: per_min,
+            since: Instant::now(),
+        })
+    }
+
+    fn take(this: &Mutex<Minute>) -> bool {
+        let mut m = this.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let earned = now.duration_since(m.since).as_secs_f64() / 60.0 * m.per_min;
+        m.left = (m.left + earned).min(m.per_min);
+        m.since = now;
+        let ok = m.left >= 1.0;
+        if ok {
+            m.left -= 1.0;
+        }
+        ok
+    }
+}
+
+impl Dials {
+    /// Доля одной из `apps` программ: десятая часть остаётся самому шлюзу.
+    /// `conns` — `outbound_conns_min` программы шлюза, если задан.
+    #[allow(dead_code)] // `wsos-acme` ходит только сам.
+    pub fn share(conns: Option<u32>, apps: usize) -> Dials {
+        let apps = u32::try_from(apps).unwrap_or(u32::MAX).max(1);
+        let share = |all: u32| ((all - all.div_ceil(10)) / apps).max(1);
+        Dials {
+            conns: Minute::new(conns.map_or(u32::MAX, share)),
+            names: Minute::new(share(DNS_PER_MIN)),
+        }
+    }
+
+    pub fn take(&self, authority: &str) -> bool {
+        let host = authority.split(':').next().unwrap_or("");
+        let asks = host.parse::<Ipv4Addr>().is_err() && !NAMES.knows(host);
+        Minute::take(&self.conns) && (!asks || Minute::take(&self.names))
+    }
+}
+
+/// Столько вопросов DNS в минуту ядро даёт программе
+/// (`kernel/src/user/netbudget.rs`).
+const DNS_PER_MIN: u32 = 600;
 
 impl Default for Limits {
     fn default() -> Limits {
@@ -162,6 +230,7 @@ impl Default for Limits {
             deadline: DEADLINE,
             silence: Duration::from_secs(30),
             public_only: false,
+            dials: None,
         }
     }
 }
@@ -551,6 +620,7 @@ impl Http {
         let host = authority.split(':').next().unwrap_or("");
         let mut s = match old {
             Some(s) => s,
+            None if limits.dials.is_some_and(|d| !d.take(authority)) => return Err(Failed::Busy),
             None => self.dial(tls, authority, limits)?,
         };
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
@@ -1132,6 +1202,16 @@ impl Names {
         let answer = asked.map(|(ip, _)| ip);
         *known = Some((answer.clone(), until));
         answer
+    }
+
+    /// Есть ли в памяти годный ответ об имени.
+    fn knows(&self, host: &str) -> bool {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.get(&host.to_ascii_lowercase()).is_some_and(|slot| {
+            // Занятое имя сейчас спрашивает другой: вопрос общий.
+            slot.try_lock()
+                .map_or(true, |k| k.as_ref().is_some_and(|(_, until)| *until > Instant::now()))
+        })
     }
 
     fn forget(&self, host: &str) {

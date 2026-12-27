@@ -87,7 +87,7 @@ pub struct Incoming<'a> {
     pub key: Option<&'a str>,
     pub kind: &'a str,
     /// Заголовки, разрешённые в `forward`.
-    pub headers: Vec<(&'a str, &'a str)>,
+    pub headers: Vec<(&'a str, String)>,
     pub body: &'a [u8],
 }
 
@@ -571,12 +571,24 @@ impl Queue {
         };
         let http = core.identity(c)?;
         let http = http.as_deref().unwrap_or(&core.http);
-        let r = http.request_within("POST", &url, &headers, body, limits)?;
-        if r.status == 401 {
+        let mut r = http.begin("POST", &url, &headers, body, limits)?;
+        let status = r.head.status;
+        if status == 401 {
             core.unauthorized(c);
         }
-        let retry = r.header("retry-after").and_then(|v| v.trim().parse().ok());
-        Ok((r.status, retry))
+        let retry = r.head.header("retry-after");
+        let retry = retry.and_then(|v| v.trim().parse().ok());
+        // Тело не нужно: короткое дочитывается, чтобы соединение осталось
+        // следующему сообщению, с длинным оно закрывается. Держать его в
+        // памяти нельзя: адрес бывает чужим.
+        let mut left = 64 << 10;
+        while let Ok(Some(part)) = r.next() {
+            left -= part.len().min(left);
+            if left == 0 {
+                break;
+            }
+        }
+        Ok((status, retry))
     }
 
     fn finish(&self, core: &Core, job: &Job, result: Res<(u16, Option<u64>)>) {
@@ -816,7 +828,7 @@ mod tests {
         Incoming {
             key,
             kind: "application/json",
-            headers: vec![("X-Tag", "a: b")],
+            headers: vec![("X-Tag", "a: b".into())],
             body,
         }
     }
