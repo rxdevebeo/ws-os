@@ -25,6 +25,14 @@
 //! RST не с точным номером (RFC 5961), данные за окном, подтверждение того,
 //! чего не отправляли. Команда 8 метит номерами в эти границы.
 //!
+//! Чужой узел открывает и настоящие соединения (`Stranger`), с тех же портов,
+//! что и клиент, а потом шлёт что хочет: данные с дырами, перекрытиями и за
+//! окном, FIN и RST где угодно, любые подтверждения, окна и MSS. Как бы он их ни
+//! нарезал, программа сервера получает байты его потока по порядку, и конец
+//! потока — там, где стоял FIN. Сервер не подтверждает того, чего не получал, и
+//! не шлёт ему ни чужих данных, ни больше MSS, ни дальше окна. Соединениям
+//! клиента он не вредит.
+//!
 //! Бит 0x40 команды откладывает работу стека: несколько кадров приходят ему
 //! разом, за один `poll`.
 
@@ -264,9 +272,154 @@ struct Client {
     torn: bool,
 }
 
+/// Адрес узла клиента: с чужого узла приходят с теми же портами.
+fn ours(addr: IpAddress) -> bool {
+    addr == v4(2) || addr == v6(2)
+}
+
+/// Соединение сокета сервера с портом клиента `port`.
+fn serves(s: &Socket, port: u16) -> bool {
+    s.remote_endpoint().is_some_and(|r| r.port == port && ours(r.addr))
+}
+
+/// Соединений чужого узла за сценарий: чётные по IPv4, нечётные по IPv6.
+const STRANGERS: usize = 4;
+
+/// Чужой конец соединения с сервером. Места — от начала потока: 0 — первый
+/// байт после SYN.
+struct Stranger {
+    port: u16,
+    addr: IpAddress,
+    /// Начальные номера: свой и сервера, если он ответил на этот SYN.
+    iss: TcpSeqNumber,
+    irs: Option<TcpSeqNumber>,
+    /// Докуда сервер подтвердил и докуда отправлено.
+    acked: usize,
+    sent: usize,
+    /// Места отправленных FIN.
+    fins: Vec<usize>,
+    /// Докуда получено подряд и докуда подтверждено.
+    seen: usize,
+    ack: usize,
+    /// Самый дальний край окна, который видел сервер.
+    edge: usize,
+    window: u16,
+    scale: Option<u8>,
+    mss: usize,
+    /// Кадр этого соединения прислан и помимо `Stranger`: проверять нечего.
+    spoiled: bool,
+}
+
+impl Stranger {
+    fn new(i: usize) -> Stranger {
+        Stranger {
+            port: 40000 + i as u16,
+            addr: if i % 2 == 0 { v4(9) } else { v6(9) },
+            iss: TcpSeqNumber(0),
+            irs: None,
+            acked: 0,
+            sent: 0,
+            fins: Vec::new(),
+            seen: 0,
+            ack: 0,
+            edge: 0,
+            window: 0,
+            scale: None,
+            mss: 536,
+            spoiled: false,
+        }
+    }
+
+    /// FIN стоит после всех данных. Если чужой сам прислал и то, что дальше,
+    /// верного конца у потока нет: стек отдаёт программе и эти байты.
+    fn consistent(&self) -> bool {
+        self.fins.iter().all(|&n| n == self.sent)
+    }
+
+    /// Чьи байты (`byte`): поток клиента с того же порта другой.
+    fn stream(&self) -> u16 {
+        self.port + 10000
+    }
+
+    /// Кадр к серверу: `at` и `ack` — места в потоках.
+    fn frame(&mut self, control: TcpControl, at: i32, ack: Option<i32>, data: &[u8]) -> Vec<u8> {
+        let repr = TcpRepr {
+            src_port: self.port,
+            dst_port: PORT,
+            control,
+            seq_number: TcpSeqNumber(self.iss.0.wrapping_add(1).wrapping_add(at)),
+            ack_number: ack.map(|n| TcpSeqNumber(self.irs.map_or(0, |i| i.0).wrapping_add(1).wrapping_add(n))),
+            window_len: self.window,
+            window_scale: self.scale.filter(|_| control == TcpControl::Syn),
+            max_seg_size: (control == TcpControl::Syn).then_some(self.mss as u16),
+            sack_permitted: control == TcpControl::Syn,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: data,
+        };
+        if let Some(ack) = ack.filter(|&n| n >= 0 && control != TcpControl::Rst) {
+            let ack = ack as usize;
+            self.ack = self.ack.max(ack);
+            self.edge = self.edge.max(ack + (usize::from(self.window) << self.scale.unwrap_or(0)));
+        }
+        let mut body = vec![0; 1 + repr.buffer_len()];
+        body[0] = 6;
+        let to = if is_v4(self.addr) { v4(1) } else { v6(1) };
+        let mut packet = TcpPacket::new_unchecked(&mut body[1..]);
+        repr.emit(&mut packet, &self.addr, &to, &ChecksumCapabilities::ignored());
+        foreign(u8::from(!is_v4(self.addr)), &body, true)
+    }
+
+    /// Кадр от сервера. `cookies` — MSS и масштаб окна сервер мог не запомнить.
+    fn receive(&mut self, f: &TcpRepr, cookies: bool) {
+        if f.control == TcpControl::Syn {
+            if f.ack_number == Some(self.iss + 1) {
+                self.irs = Some(f.seq_number);
+                (self.seen, self.ack, self.edge) = (0, 0, self.window.into());
+            }
+            return;
+        }
+        let (Some(irs), false) = (self.irs, self.spoiled || f.control == TcpControl::Rst) else {
+            return;
+        };
+        let place = |n: TcpSeqNumber, start: TcpSeqNumber| n.0.wrapping_sub(start.0).wrapping_sub(1);
+        if let Some(ack) = f.ack_number.map(|n| place(n, self.iss)) {
+            let sent = self.sent + usize::from(!self.fins.is_empty());
+            assert!(ack <= sent as i32, "чужой {}: подтверждено {ack}, отправлено {sent}", self.port);
+            self.acked = ack.max(0) as usize;
+        }
+        let at = place(f.seq_number, irs);
+        let end = (at + f.payload.len() as i32).max(0) as usize;
+        for (i, b) in f.payload.iter().enumerate() {
+            // Байт keep-alive стоит перед неподтверждённым и ничего не значит.
+            let at = at + i as i32;
+            if at >= self.ack as i32 {
+                assert_eq!(*b, byte(self.stream(), false, at as usize), "чужой {}: байт {at}", self.port);
+            }
+        }
+        if !cookies {
+            let len = f.payload.len();
+            let mss = if self.mss == 0 { 536 } else { self.mss.max(48) };
+            assert!(len <= mss, "чужой {}: сегмент {len} байт больше MSS {mss}", self.port);
+            // Проба нулевого окна — один байт.
+            assert!(len <= 1 || end <= self.edge, "чужой {}: данные до {end} за окном {}", self.port, self.edge);
+        }
+        if at <= self.seen as i32 {
+            self.seen = self.seen.max(end + usize::from(f.control == TcpControl::Fin));
+        }
+    }
+}
+
+fn is_v4(addr: IpAddress) -> bool {
+    matches!(addr, IpAddress::Ipv4(_))
+}
+
 /// Соединение на стороне сервера, по порту клиента.
 #[derive(Clone, Copy, Default)]
 struct Served {
+    /// Чужое соединение: место в `World::strangers` и его начальный номер.
+    stranger: Option<(usize, TcpSeqNumber)>,
+    /// 0 — соединение не клиента.
     port: u16,
     sent: usize,
     got: usize,
@@ -360,6 +513,8 @@ fn harm(forged: &[u8], real: Option<&[u8]>, to_server: bool) -> Option<(Option<u
         Seen::Nothing => return None,
         Seen::Other => return Some((None, Harm::STUCK)),
         Seen::Unclear => return Some((None, Harm::ALL)),
+        // Соединения клиента такой кадр не касается.
+        Seen::Tcp(src, dst, _) if !ours(if to_server { src } else { dst }) => return None,
         Seen::Tcp(src, dst, f) => (src, dst, f),
     };
     let port = Some(if to_server { f.src_port } else { f.dst_port });
@@ -460,6 +615,9 @@ fn aimed(frame: &[u8], kind: u8, near: u8, edges: Option<[TcpSeqNumber; 4]>) -> 
 
 struct World {
     now: Instant,
+    /// Чужой узел: сам отвечает только на ARP и NDP.
+    foreign: Node,
+    strangers: Vec<Stranger>,
     server: Node,
     client: Node,
     pool: Vec<(SocketHandle, Served)>,
@@ -574,6 +732,8 @@ impl World {
             .collect();
         World {
             now,
+            foreign: Node::new(9, now, false),
+            strangers: (0..STRANGERS).map(Stranger::new).collect(),
             server,
             client: Node::new(2, now, tso),
             pool,
@@ -614,6 +774,96 @@ impl World {
         }
     }
 
+    /// Кадр с адреса чужого узла, но не от `Stranger`.
+    fn spoil(&mut self, frame: &[u8]) {
+        let of = match seen(frame, 1) {
+            Seen::Tcp(src, _, f) => Some((src, f.src_port)),
+            Seen::Unclear => None,
+            Seen::Nothing | Seen::Other => return,
+        };
+        for x in &mut self.strangers {
+            x.spoiled |= of.is_none_or(|of| of == (x.addr, x.port));
+        }
+    }
+
+    /// Кадры сервера чужому узлу: доходят сразу и мимо клиента.
+    fn to_strangers(&mut self) {
+        let mut other = false;
+        for f in std::mem::take(&mut self.server.card.tx) {
+            let own = f[..6] == mac(9).0;
+            if let Seen::Tcp(_, dst, tcp) = seen(&f, 9) {
+                if own {
+                    self.show("сервер чужому", &f);
+                }
+                let x = self.strangers.iter_mut().find(|x| (x.addr, x.port) == (dst, tcp.dst_port));
+                if let Some(x) = x {
+                    x.receive(&tcp, self.cookies);
+                }
+            } else if own || f[0] & 1 == 1 {
+                self.foreign.card.rx.push_back(f.clone());
+                other = true;
+            }
+            if !own {
+                self.server.card.tx.push_back(f);
+            }
+        }
+        if other {
+            self.foreign.poll(self.now);
+            let answers = std::mem::take(&mut self.foreign.card.tx);
+            self.server.card.rx.extend(answers.into_iter().filter(|f| f[..6] == mac(1).0));
+        }
+    }
+
+    /// Чужой узел шлёт кадр своего соединения `who & 3`. Что — биты 2–4, бит 5
+    /// — места шагом 64, а не 1; `a` — сдвиг места, `b` — длина или окно.
+    fn stranger(&mut self, who: u8, a: u8, b: u8) {
+        const WINDOWS: [u16; 8] = [0, 1, 63, 64, 536, 4096, 0x7fff, 0xffff];
+        self.settle(true);
+        let i = usize::from(who) % STRANGERS;
+        let ends = Some(IpEndpoint::new(self.strangers[i].addr, self.strangers[i].port));
+        let held = self.pool.iter().any(|(h, _)| self.server.sockets.get::<Socket>(*h).remote_endpoint() == ends);
+        let x = &mut self.strangers[i];
+        let shift = i32::from(a as i8) * if who & 0x20 == 0 { 1 } else { 64 };
+        let window = WINDOWS[usize::from(b) % WINDOWS.len()];
+        let seen = Some(x.seen as i32);
+        let at = x.acked as i32 + shift;
+        let frame = match who >> 2 & 7 {
+            // SYN: нового соединения или поверх ещё живого.
+            0 if held => x.frame(TcpControl::Syn, at, None, &[]),
+            0 => {
+                let old = std::mem::replace(x, Stranger::new(i));
+                x.spoiled = old.spoiled;
+                x.iss = TcpSeqNumber(old.iss.0.wrapping_add(0x1234_5678));
+                x.mss = [1460, 0, 1, 48, 88, 536, 1220, 8960][usize::from(a) % 8];
+                x.scale = (b & 0x80 == 0).then_some(b >> 3 & 0x0f);
+                x.window = window;
+                x.frame(TcpControl::Syn, -1, None, &[])
+            }
+            // Подтверждение: окно, ложные и частичные номера.
+            1 => {
+                x.window = window;
+                x.frame(TcpControl::None, x.acked as i32, seen.map(|n| n + shift), &[])
+            }
+            n @ (2 | 3) => {
+                let len = usize::from(b) * 5;
+                let data: Vec<u8> = (0..len as i32).map(|i| byte(x.stream(), true, (at + i) as usize)).collect();
+                let end = at + len as i32;
+                x.sent = x.sent.max(end.max(0) as usize);
+                if n == 3 && end >= 0 {
+                    x.fins.push(end as usize);
+                }
+                x.frame(if n == 3 { TcpControl::Fin } else { TcpControl::Psh }, at, seen, &data)
+            }
+            4 => x.frame(TcpControl::Rst, at, seen, &[]),
+            // SYN|ACK посреди соединения.
+            5 => x.frame(TcpControl::Syn, at, seen, &[]),
+            // Всё, что подтвердил сервер, и ответ на всё, что он прислал.
+            _ => x.frame(TcpControl::None, x.acked as i32, seen, &[]),
+        };
+        self.show("чужой", &frame);
+        self.server.card.rx.push_back(frame);
+    }
+
     /// Получатель разбирает всё, что уже пришло.
     fn settle(&mut self, to_server: bool) {
         let node = if to_server { &mut self.server } else { &mut self.client };
@@ -634,6 +884,7 @@ impl World {
     /// Подделанный кадр — на вход узла. `alone` — стек займётся им сразу, и
     /// состояние получателя известно.
     fn forge(&mut self, frame: Vec<u8>, real: Option<&[u8]>, to_server: bool, alone: bool) {
+        self.spoil(&frame);
         if alone {
             self.settle(to_server);
         }
@@ -707,6 +958,36 @@ impl World {
             let s = self.server.sockets.get_mut::<Socket>(handle);
             if let Some(remote) = s.remote_endpoint()
                 && s.state() != State::SynReceived
+                && !ours(remote.addr)
+            {
+                let of = |x: &Stranger| (x.addr, x.port) == (remote.addr, remote.port);
+                if let Some(i) = self.strangers.iter().position(of) {
+                    let x = &self.strangers[i];
+                    if served.stranger != Some((i, x.iss)) {
+                        *served = Served {
+                            stranger: Some((i, x.iss)),
+                            ..Served::default()
+                        };
+                    }
+                    let ended = matches!(
+                        s.state(),
+                        State::CloseWait | State::LastAck | State::Closing | State::TimeWait
+                    );
+                    let check = !x.spoiled && (!ended || x.consistent());
+                    receive(s, x.stream(), true, &mut served.got, x.sent, check);
+                    assert!(
+                        !ended || !check || x.fins.contains(&served.got),
+                        "чужой {}: поток кончился на {}, FIN в {:?}",
+                        x.port,
+                        served.got,
+                        x.fins
+                    );
+                } else {
+                    *served = Served::default();
+                    receive(s, remote.port, true, &mut served.got, 0, false);
+                }
+            } else if let Some(remote) = s.remote_endpoint()
+                && s.state() != State::SynReceived
             {
                 if served.port != remote.port {
                     *served = Served {
@@ -776,16 +1057,14 @@ impl World {
     /// TIME-WAIT: сторона получила конец потока и подтверждение своего. Значит,
     /// и данные до него дошли в обе стороны.
     fn check_closed(&self) {
-        let ended = |s: &Socket, port| {
-            s.state() == State::TimeWait && s.remote_endpoint().is_some_and(|r| r.port == port)
-        };
         for c in &self.clients {
             if c.torn || self.harm_of(c.port).stuck || !self.intact(c.port) {
                 continue;
             }
             let client = self.client.sockets.get::<Socket>(c.handle);
             let mut pool = self.pool.iter().map(|(h, _)| self.server.sockets.get::<Socket>(*h));
-            if ended(client, c.port) || pool.any(|s| ended(s, c.port)) {
+            let ended = |s: &Socket| s.state() == State::TimeWait;
+            if ended(client) || pool.any(|s| ended(s) && serves(s, c.port)) {
                 let served = self.answered.iter().find(|a| a.0 == c.port);
                 let (sent, got) = served.map_or((0, 0), |a| (a.1, a.2));
                 assert!(
@@ -801,12 +1080,18 @@ impl World {
 
     /// Разбор находки: `TCP_TRACE=1 …/tcp ФАЙЛ` печатает кадры на проводе.
     fn trace(&self) {
-        use smoltcp::wire::{EthernetFrame, PrettyPrinter};
         for (name, card) in [("клиент", &self.client.card), ("сервер", &self.server.card)] {
             for f in &card.tx {
-                let text = PrettyPrinter::<EthernetFrame<&[u8]>>::new("", &f.as_slice()).to_string();
-                println!("{} {name}: {}", self.now, text.lines().last().unwrap_or(""));
+                self.show(name, f);
             }
+        }
+    }
+
+    fn show(&self, name: &str, frame: &[u8]) {
+        use smoltcp::wire::PrettyPrinter;
+        if std::env::var_os("TCP_TRACE").is_some() {
+            let text = PrettyPrinter::<EthernetFrame<&[u8]>>::new("", &frame).to_string();
+            println!("{} {name}: {}", self.now, text.lines().last().unwrap_or(""));
         }
     }
 
@@ -816,6 +1101,7 @@ impl World {
         self.apps();
         self.server.poll(self.now);
         self.client.poll(self.now);
+        self.to_strangers();
     }
 
     fn wire(&mut self, to_server: bool) -> (&mut VecDeque<Vec<u8>>, &mut VecDeque<Vec<u8>>) {
@@ -829,9 +1115,7 @@ impl World {
     /// Стеки работают, и провод доставляет всё.
     fn deliver(&mut self) {
         self.step();
-        if std::env::var_os("TCP_TRACE").is_some() {
-            self.trace();
-        }
+        self.trace();
         for to_server in [true, false] {
             let frames = std::mem::take(self.wire(to_server).0);
             for f in &frames {
@@ -853,7 +1137,7 @@ impl World {
     /// Соединения, открытые с обеих сторон.
     fn open(&self) -> Vec<u16> {
         let established = |s: &Socket, port| {
-            s.state() == State::Established && s.remote_endpoint().is_some_and(|r| r.port == port)
+            s.state() == State::Established && serves(s, port)
         };
         let both = |c: &&Client| {
             let s = self.client.sockets.get::<Socket>(c.handle);
@@ -890,7 +1174,7 @@ impl World {
         let c = self.clients.iter().filter(|c| c.port == port && !c.torn);
         let mut up = c.map(|c| self.client.sockets.get::<Socket>(c.handle));
         let down = self.pool.iter().map(|(h, _)| self.server.sockets.get::<Socket>(*h));
-        let mut down = down.filter(|s| s.remote_endpoint().is_some_and(|r| r.port == port));
+        let mut down = down.filter(|s| serves(s, port));
         up.all(|s| s.send_queue() == 0) && down.all(|s| s.send_queue() == 0)
     }
 
@@ -1056,9 +1340,17 @@ fn run(data: &[u8]) {
         let to_server = op & 0x80 != 0;
         match op & 0x0f {
             0 => w.connect(op & 0x10 != 0),
-            1 => w.now += Duration::from_millis((s.arg() * s.arg()) as u64 / 8),
+            1 => {
+                let n = s.arg() as u64;
+                w.now += Duration::from_millis(n * n / 8);
+            }
+            // Чужой узел в своём соединении.
+            3 => {
+                let (who, a, b) = (s.arg(), s.arg(), s.arg());
+                w.stranger(who as u8, a as u8, b as u8);
+            }
             // Доставить: один кадр или всё, что на проводе.
-            2 | 3 => {
+            2 => {
                 let n = if op & 0x10 == 0 { 1 } else { WIRE };
                 let (from, to) = w.wire(to_server);
                 let n = n.min(from.len());
@@ -1139,6 +1431,7 @@ fn run(data: &[u8]) {
             9 => {
                 let n = s.arg();
                 let f = foreign(op >> 4, s.take(n), to_server);
+                w.spoil(&f);
                 w.wire(to_server).1.push_back(f);
             }
             // Любой кадр: ARP, VLAN, обрезанные заголовки.
@@ -1157,7 +1450,9 @@ fn run(data: &[u8]) {
                 } else {
                     let (h, served) = &mut w.pool[i % POOL];
                     let sock = w.server.sockets.get_mut::<Socket>(*h);
-                    if served.port != 0 && sock.remote_endpoint().is_some() {
+                    if let Some((i, _)) = served.stranger {
+                        send(sock, w.strangers[i].stream(), false, &mut served.sent, n);
+                    } else if served.port != 0 && sock.remote_endpoint().is_some() {
                         send(sock, served.port, false, &mut served.sent, n);
                         let (port, sent) = (served.port, served.sent);
                         if let Some(a) = w.answered.iter_mut().find(|a| a.0 == port) {
@@ -1191,7 +1486,7 @@ fn run(data: &[u8]) {
                         } else {
                             continue;
                         }
-                        for c in w.clients.iter_mut().filter(|c| c.port == remote.port) {
+                        for c in w.clients.iter_mut().filter(|c| c.port == remote.port && ours(remote.addr)) {
                             c.torn |= !close;
                             c.closing |= close;
                         }

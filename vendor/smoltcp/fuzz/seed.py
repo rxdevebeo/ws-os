@@ -43,6 +43,11 @@ def sack(to, *blocks):
     """Блоки (начало, длина) от номера подтверждения, до 4095."""
     edge = lambda n: bytes([n >> 4, 4, n & 15])
     return bytes([15 | to, len(blocks) - 1]) + b"".join(edge(a) + edge(n) for a, n in blocks)
+OPEN, ACK, DATA, LAST, RESET, SYNACK, REPLY = range(7)
+def stranger(i, what, a=0, b=0, far=False):
+    """Чужой узел в своём соединении i: a — сдвиг места, при far шагом 64;
+    b — длина, делённая на 5, или окно (и масштаб) из списка."""
+    return bytes([3, i | what << 2 | (0x20 if far else 0), a & 255, b])
 def hold(cmd): return bytes([cmd[0] | HOLD]) + cmd[1:]
 
 def trip(n=1): return (all_(UP) + all_(0)) * n
@@ -112,6 +117,39 @@ def scenarios(v6):
     yield "scale", connect(v6) + trip(1) + aim(UP, SCALE, 14, instead=True) + trip(3) + send(UP, 0, 2048) \
         + serve(4096) + trip(4)
     yield "foreign-syn", foreign(UP, v6, syn) + start + send(UP, 0, 512) + trip(3)
+    # Рукопожатие чужого: SYN, ответ на ARP или NDP, SYN|ACK, ACK.
+    i = int(v6)
+    def opened_by(i, mss=0, window=5):
+        # На первый кадр сервер ответит, только узнав адрес соседа: cookie не ждёт.
+        return stranger(i, ACK) + wait(1000) + stranger(i, OPEN, mss, window) + wait(100) + stranger(i, REPLY)
+    met = opened_by(i)
+    yield "stranger", met + stranger(i, DATA, 0, 60) + serve(1024) + stranger(i, REPLY) + stranger(i, LAST, 0, 10) \
+        + wait(300) + stranger(i, REPLY) + wait(300) + stranger(i, REPLY)
+    # Дыра, перекрытие с обеих сторон, повтор начала, кадр за окном.
+    yield "stranger-holes", met + stranger(i, DATA, 10, 40, True) + stranger(i, DATA, 5, 20, True) \
+        + stranger(i, DATA, -3, 100) + stranger(i, DATA, 0, 200) + stranger(i, DATA, -100, 255) \
+        + stranger(i, DATA, 60, 255, True) + stranger(i, DATA, 0, 255) * 6
+    # FIN перед дырой.
+    yield "stranger-early-fin", met + stranger(i, LAST, 100, 20) + stranger(i, DATA, 0, 10) + stranger(i, DATA, 0, 10) \
+        + stranger(i, REPLY) + wait(300) + stranger(i, REPLY)
+    # Программа не читает, и последний кадр с FIN в окно не помещается.
+    yield "stranger-cut-fin", met + b"".join(hold(stranger(i, DATA, n, 255, True)) for n in (0, 19, 38)) \
+        + stranger(i, LAST, 57, 255, True) + stranger(i, DATA, 0, 255) * 2 + stranger(i, REPLY)
+    yield "stranger-window", met + serve(8000) + b"".join(
+        stranger(i, ACK, 0, n) + wait(300) for n in (3, 0, 1, 2, 4, 0, 7)) + wait(3000)
+    # Окно забрано, пока данные в пути, и частичные подтверждения.
+    yield "stranger-shrink", met + serve(4000) + stranger(i, ACK, 1, 0, True) + wait(1500) + stranger(i, ACK, -5, 2) \
+        + wait(3000) + stranger(i, ACK, 100, 5) + wait(1500) + stranger(i, REPLY)
+    for n in range(8):
+        yield f"stranger-mss-{n}", opened_by(i, n, 5 | (n % 3) << 3) + serve(4096) + (stranger(i, REPLY) + wait(300)) * 3
+    yield "stranger-again", met + stranger(i, OPEN) + stranger(i, SYNACK) + stranger(i, RESET, 1) + stranger(i, RESET) \
+        + met + stranger(i, DATA, 0, 60) + serve(512) + stranger(i, REPLY)
+    # Тот же порт у клиента и у чужого.
+    yield "stranger-beside", start + met + send(UP, 0, 512) + stranger(i, DATA, 0, 100) + serve(2048) + trip(2) \
+        + stranger(i, REPLY) + stranger(i, RESET) + send(UP, 0, 512) + trip(3)
+    # Чужие заняли все сокеты, потом ушли.
+    yield "stranger-crowd", b"".join(opened_by(n) for n in range(4)) + start + send(UP, 0, 512) + trip(2) \
+        + b"".join(stranger(n, RESET) for n in range(4)) + wait(1500) + trip(4) + send(UP, 0, 512) + trip(3)
     if not v6:
         yield "sack", start + serve(8000) + one(0) + sack(UP, (10, 200)) + sack(UP, (10, 100), (150, 50)) + trip(4)
         # Отчёт о том, что на самом деле потеряно.
