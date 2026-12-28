@@ -4,8 +4,9 @@
 # Сравнение — с вызовами слоя Linux WS-OS (kernel/src/user/syscall.rs).
 #   VENV  окружение с пакетами (по умолчанию ~/.cache/wsos/pylibs/venv). Собрать:
 #           python3 -m venv ~/.cache/wsos/pylibs/venv
-#           ~/.cache/wsos/pylibs/venv/bin/pip install --only-binary=:all: -r tools/pylibs/requirements.lock
-#         Новые версии выбирает tools/pylibs/pick.py (не моложе 14 дней).
+#           ~/.cache/wsos/pylibs/venv/bin/pip install --only-binary=:all: --require-hashes -r tools/pylibs/requirements.lock
+#         Новые версии выбирает tools/pylibs/pick.py (не моложе 14 дней),
+#         суммы к ним — tools/pylibs/hashes.py.
 #   OUT   каталог для трасс (по умолчанию out/pylibs-trace)
 # Нужны strace, curl, redis-server (брокер для celery и dramatiq, клиент redis-py).
 set -euo pipefail

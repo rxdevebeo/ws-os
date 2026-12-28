@@ -24,7 +24,8 @@
 # к rootfs.
 #   APPS  какие собрать: "datasette healthchecks httpbin pypiserver"
 #         (по умолчанию — все четыре)
-# Скачивание: git (неглубокий clone тега, коммит сверяется) и pip (PyPI).
+# Скачивание: git (неглубокий clone тега, коммит сверяется) и pip (PyPI,
+# версии и суммы sha256 — tools/pylibs/realapp-ИМЯ.lock, правило 14 дней).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
@@ -46,23 +47,28 @@ fetch() {
     [[ $got == "$4" ]] || { echo "$1: коммит $got, ожидался $4" >&2; exit 1; }
 }
 
-# venv ИМЯ ПАКЕТЫ... — окружение с wheel-пакетами (без сборки из исходников,
-# кроме самого проекта, если он передан каталогом).
+# venv ИМЯ [КАТАЛОГ] — окружение с wheel-пакетами из realapp-ИМЯ.lock; проект из
+# КАТАЛОГА собирается там же, без загрузки. Прежнее окружение с другим списком
+# строится заново: лишние пакеты попали бы в проверку.
 venv() {
-    local v=$work/venv-$1
-    shift
+    local v=$work/venv-$1 lock=$repo/tools/pylibs/realapp-$1.lock
+    local pip=("$cache/pylibs/venv/bin/pip" --python "$v/bin/python" install -q --disable-pip-version-check)
+    cmp -s "$lock" "$v/wsos.lock" || rm -rf "$v"
     # pip — из общего окружения (tools/pylibs-trace.sh): в Ubuntu без пакета
     # python3-venv своего у нового окружения не будет. packaging нужен самой
     # сборке (tools/py-rootfs.sh разбирает им зависимости), в образ не идёт.
     [[ -x $v/bin/python ]] || "$PY" -m venv --without-pip "$v"
-    "$cache/pylibs/venv/bin/pip" --python "$v/bin/python" install -q --disable-pip-version-check --only-binary=:all: packaging==26.4 "$@"
+    "${pip[@]}" --only-binary=:all: --require-hashes -r "$lock"
+    [[ -z ${2:-} ]] || "${pip[@]}" --no-deps --no-build-isolation "$2"
+    "$cache/pylibs/venv/bin/pip" --python "$v/bin/python" check --disable-pip-version-check >&2
+    cp "$lock" "$v/wsos.lock"
 }
 
 for app in $APPS; do
 case $app in
 datasette)
     fetch datasette https://github.com/simonw/datasette.git 0.65.7 f631173233e81f74fd8cce9136765fb24bf7fa4b
-    venv datasette --no-binary=datasette "$work/src/datasette"
+    venv datasette "$work/src/datasette"
     dst=$built/realapp/app-datasette
     rm -rf "$dst"
     mkdir -p "$dst" "$work/stub"
@@ -74,7 +80,8 @@ datasette)
     ;;
 healthchecks)
     fetch healthchecks https://github.com/healthchecks/healthchecks.git v5.1 484ecda4c6e0ff5779ee417811d58ccfb72c9803
-    venv healthchecks -r "$work/src/healthchecks/requirements.txt" uvicorn
+    # Список — requirements.txt проекта с зависимостями и uvicorn.
+    venv healthchecks
     dst=$built/realapp/app-healthchecks
     rm -rf "$dst"
     mkdir -p "$dst"
@@ -89,12 +96,7 @@ healthchecks)
         tools/py-rootfs.sh
     ;;
 httpbin)
-    # Версии закреплены (правило 14 дней): последние
-    # выпуски, все файлы которых выложены не позже чем за 14 дней до сборки.
-    venv httpbin httpbin==0.10.4 Flask==3.1.3 Werkzeug==3.1.9 Jinja2==3.1.6 \
-        MarkupSafe==3.0.4 itsdangerous==2.2.0 click==8.5.1 blinker==1.9.0 \
-        brotlicffi==1.2.1.0 cffi==2.1.1 pycparser==3.12 decorator==5.3.2 \
-        six==1.17.0 greenlet==3.5.6
+    venv httpbin
     dst=$built/realapp/app-httpbin
     rm -rf "$dst"
     mkdir -p "$dst"
@@ -106,8 +108,7 @@ pypiserver)
     # passlib 1.7.4 — версия из extra [passlib] самого pypiserver (1.9.x
     # слишком свежая), pip 26.3 — последний выпуск старше 14 дней (>=26.0.1
     # требует pypiserver 2.4.3).
-    venv pypiserver pypiserver==2.4.3 "passlib==1.7.4" \
-        defusedxml==0.7.1 packaging==26.4 pip==26.3
+    venv pypiserver
     dst=$built/realapp/app-pypiserver
     rm -rf "$dst"
     mkdir -p "$dst"
