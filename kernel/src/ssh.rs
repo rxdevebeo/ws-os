@@ -392,7 +392,7 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
     // и клиент, не подтверждающий FIN, занимал бы ими резерв. После входа оно
     // уже освобождено (и могло быть занято другим соединением адреса).
     if !state.authenticated.get() {
-        UNAUTH.lock().leave(state.handle);
+        UNAUTH.lock().leave(state.handle, crate::time::uptime_us() / 1000);
     }
     result
 }
@@ -436,7 +436,7 @@ async fn unauth_enter(peer: Option<IpAddr>, handle: SocketHandle) -> Result<(), 
             Enter::Busy => sleep_ms(100).await,
         }
     }
-    UNAUTH.lock().leave(handle);
+    UNAUTH.lock().leave(handle, crate::time::uptime_us() / 1000);
     metrics::SSH_UNAUTH_REJECTED.inc();
     Err(refused)
 }
@@ -661,7 +661,7 @@ fn logged_in(state: &State, key: [u8; 32]) -> Result<(), &'static str> {
     LOGGED_IN.fetch_add(1, Ordering::Relaxed);
     {
         let mut seats = UNAUTH.lock();
-        seats.leave(state.handle);
+        seats.admitted(state.handle);
         // Резерв — администратору: адресу ограниченного ключа он не положен.
         if let Some(a) = state.peer.filter(|_| !state.limited.get()) {
             let new = seats.login(wsos_web::admission::client_net(a));
