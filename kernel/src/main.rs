@@ -453,6 +453,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         arch::reset()
     }
     log_raw!("panic", "{info}");
+    log_raw!(
+        "panic",
+        "kernel heap: {} of {} KiB used, limit {} KiB",
+        (metrics::HEAP_USED.get() + metrics::HEAP_CACHED.get()) >> 10,
+        memory::heap_size() >> 10,
+        memory::heap_limit() >> 10
+    );
     die(qemu::ExitCode::Failure)
 }
 

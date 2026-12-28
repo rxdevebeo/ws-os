@@ -150,6 +150,25 @@ impl HeapBudget {
         charge
     }
 
+    /// Буфер для записи на диск, до `len` байт. Его держат, пока ждут очереди
+    /// к диску, а ждать могут все потоки программы сразу, поэтому он записан
+    /// на неё. Когда предел близок, буфер короче, но не меньше страницы:
+    /// запись идёт частями, а не отказывает.
+    pub fn disk_buffer(self: &Arc<Self>, len: usize) -> Option<(alloc::vec::Vec<u8>, Charge)> {
+        const LEAST: usize = 4096;
+        let mut n = len;
+        while n > LEAST {
+            if let Some(charge) = self.charge_conn(n as u64)
+                && let Some(data) = crate::memory::try_zeroed(n)
+            {
+                return Some((data, charge));
+            }
+            n = (n / 2).next_multiple_of(LEAST);
+        }
+        let charge = self.charge(n as u64)?;
+        Some((crate::memory::try_zeroed(n)?, charge))
+    }
+
     /// Чего не хватило последней отклонённой записи; второй раз — `None`.
     pub fn take_refused(&self) -> Option<&'static str> {
         match self.lacked.swap(0, Ordering::Relaxed) {

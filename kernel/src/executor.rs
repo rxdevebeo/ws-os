@@ -51,6 +51,8 @@ type TaskId = (usize, u64);
 
 struct TaskWaker {
     id: TaskId,
+    /// Задача завершилась: будить некого.
+    finished: AtomicBool,
     /// Задача уже стоит в очереди READY (у завершившейся — навсегда).
     scheduled: AtomicBool,
     /// Программа потока: от пробуждения до опроса он ждёт CPU 0
@@ -72,6 +74,23 @@ impl TaskWaker {
             }
         }
     }
+}
+
+/// Таблица функций, по которой узнают `Waker` задачи исполнителя.
+static TASK_VTABLE: core::sync::atomic::AtomicPtr<core::task::RawWakerVTable> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Завершилась ли задача, которую будит `waker`: её подписки больше никому не
+/// нужны. О `Waker` не от исполнителя ответ — `false`.
+pub fn finished(waker: &Waker) -> bool {
+    // SAFETY: указатель — нулевой или на статическую таблицу (`spawn_boxed`).
+    let Some(known) = (unsafe { TASK_VTABLE.load(Ordering::Acquire).as_ref() }) else {
+        return false;
+    };
+    // SAFETY: таблица — от `Arc<TaskWaker>`, её функции есть только у него:
+    // данные указывают на `TaskWaker`, живой, пока жив `waker`.
+    waker.vtable() == known
+        && unsafe { &*waker.data().cast::<TaskWaker>() }.finished.load(Ordering::Acquire)
 }
 
 impl Wake for TaskWaker {
@@ -253,9 +272,12 @@ impl Executor {
         self.born += 1;
         let waker = Arc::new(TaskWaker {
             id: (id, self.born),
+            finished: AtomicBool::new(false),
             scheduled: AtomicBool::new(false),
             program,
         });
+        let vtable = core::ptr::from_ref(Waker::from(waker.clone()).vtable());
+        TASK_VTABLE.store(vtable.cast_mut(), Ordering::Release);
         waker.wake_by_ref();
         let task = Some(Task { future, waker });
         if id == self.tasks.len() {
@@ -366,6 +388,7 @@ impl Executor {
                     slowest = (slot, poll_us);
                 }
                 if done {
+                    task.waker.finished.store(true, Ordering::Release);
                     // Запись, пережившая задачу, больше её не поставит; стоит
                     // она уже — снять отметку ожидания.
                     if task.waker.scheduled.swap(true, Ordering::AcqRel) {

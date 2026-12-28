@@ -402,10 +402,70 @@ fn the_heap_refuses_when_programs_hold_the_frames() {
     held.into_iter().for_each(free_frame);
     let before = blocks.len();
     fill(&mut blocks);
-    assert!(blocks.len() > before && heap_size() <= heap_limit());
+    assert!(blocks.len() > before && heap_size() <= 2 * heap_limit());
     for p in blocks {
         // SAFETY: выдан с этой раскладкой.
         unsafe { ALLOCATOR.dealloc(p, layout) };
+    }
+    heap_shrink();
+    assert_eq!((heap_size(), usage().1), (heap_base(), m.free));
+}
+
+/// Программа заняла всё, что ей дают, блоками по 4 КиБ и отдала каждый второй:
+/// байт много, а подряд нет ни одного места на 8 КиБ. Ядро своё получает, а
+/// программам от выросшей кучи ничего не прибавляется.
+#[test]
+fn a_split_heap_still_serves_the_kernel() {
+    let (_serial, m) = machine();
+    let small = Layout::from_size_align(4096, 16).unwrap();
+    let big = Layout::from_size_align(5632, 16).unwrap();
+    let fill = |blocks: &mut Vec<*mut u8>| {
+        while heap_allows(small.size() as u64) {
+            // SAFETY: размер не нулевой.
+            let p = unsafe { ALLOCATOR.alloc(small) };
+            assert!(!p.is_null());
+            blocks.push(p);
+        }
+    };
+    let mut held = Vec::new();
+    fill(&mut held);
+    // Запас ядра занят такими же блоками: ни одного нетронутого места.
+    let mut own = Vec::new();
+    while crate::metrics::HEAP_USED.get() + 64 * 1024 < heap_limit() {
+        // SAFETY: размер не нулевой.
+        let p = unsafe { ALLOCATOR.alloc(small) };
+        assert!(!p.is_null());
+        own.push(p);
+    }
+    let free_half = |blocks: &mut Vec<*mut u8>| {
+        let mut odd = false;
+        blocks.retain(|&p| {
+            odd = !odd;
+            if !odd {
+                // SAFETY: выдан с этой раскладкой, из списка уходит.
+                unsafe { ALLOCATOR.dealloc(p, small) };
+            }
+            odd
+        });
+    };
+    free_half(&mut held);
+    free_half(&mut own);
+    let mut kernel = Vec::new();
+    for i in 0..heap_headroom() / 2 / 8192 {
+        // SAFETY: размер не нулевой.
+        let p = unsafe { ALLOCATOR.alloc(big) };
+        assert!(!p.is_null(), "block {i}: {} of {} bytes used", crate::metrics::HEAP_USED.get(), heap_size());
+        kernel.push(p);
+    }
+    assert!(heap_size() > heap_limit(), "the heap was not split");
+    fill(&mut held);
+    let used = crate::metrics::HEAP_USED.get() + crate::metrics::HEAP_CACHED.get();
+    assert!(used + heap_headroom() <= heap_limit(), "programs took {used} bytes");
+    for (blocks, layout) in [(held, small), (own, small), (kernel, big)] {
+        for p in blocks {
+            // SAFETY: выдан с этой раскладкой.
+            unsafe { ALLOCATOR.dealloc(p, layout) };
+        }
     }
     heap_shrink();
     assert_eq!((heap_size(), usage().1), (heap_base(), m.free));

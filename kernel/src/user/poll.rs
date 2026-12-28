@@ -44,20 +44,55 @@ impl Waiters {
     }
 
     pub fn register(&self, waker: &Waker) {
+        self.add(waker);
+    }
+
+    /// Подписывает `waker`; поколение, при котором это сделано, `None` — нет
+    /// кучи: `waker` разбужен, ждущий проверит объект ещё раз и подпишется
+    /// снова.
+    ///
+    /// Поток, который дождался другого объекта или срока, свою подписку не
+    /// снимает: искать её во всех списках дорого, а следующее ожидание найдёт
+    /// её на месте. Но поток мог и завершиться, поэтому список, прежде чем
+    /// вырасти, избавляется от завершившихся: иначе программа копила бы их
+    /// без предела, запуская потоки на миллисекунду.
+    fn add(&self, waker: &Waker) -> Option<u64> {
+        const AT_ONCE: usize = 32;
+        let mut gone = [const { None }; AT_ONCE];
         let mut list = self.list.lock();
         if !list.iter().any(|w| w.will_wake(waker)) {
+            if list.len() == list.capacity() {
+                let (mut i, mut n) = (0, 0);
+                while n < AT_ONCE && i < list.len() {
+                    match crate::executor::finished(&list[i]) {
+                        true => {
+                            gone[n] = Some(list.swap_remove(i));
+                            n += 1;
+                        }
+                        false => i += 1,
+                    }
+                }
+            }
+            if !crate::memory::try_grow(&mut list, 1) {
+                drop(list);
+                waker.wake_by_ref();
+                return None;
+            }
             list.push(waker.clone());
         }
+        let at = self.generation();
+        // Последняя ссылка на задачу освобождается вне замка.
+        drop(list);
+        drop(gone);
+        Some(at)
     }
 
     /// Подписка и поколение, при котором она сделана: пока оно то же,
     /// `waker` ещё в списке ([`Self::wake_all`] меняет их вместе).
     pub fn register_at(&self, waker: &Waker) -> u64 {
-        let mut list = self.list.lock();
-        if !list.iter().any(|w| w.will_wake(waker)) {
-            list.push(waker.clone());
-        }
-        self.generation()
+        // Без подписки — поколение, которого у объекта сейчас нет.
+        self.add(waker)
+            .unwrap_or_else(|| self.generation().wrapping_sub(1))
     }
 
     /// Ждущий больше не вернётся: его подписку никто другой не снимет.

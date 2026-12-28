@@ -41,7 +41,7 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
 | Open files of a process | 4096 |
 | `/data` and `/tmp` together | A quarter of memory |
 | Snapshots of `/data` | 16 |
-| Names in `/db` | 65,536 |
+| Names in `/db` | 65,536, fewer below 1 GiB of memory; a path longer than 256 bytes counts as several |
 | Disk of `/db` | 128 MiB to 4 TiB |
 | Private networks | 3 |
 | Request headers | 16 KiB, 100 fields |

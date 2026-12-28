@@ -111,19 +111,36 @@ fn take_part(size: u64) -> Option<(u64, u64)> {
 /// Растит кучу, пока в ней не станет `want` байт. `false` — столько нельзя:
 /// предел ([`heap_limit`]) или память машины нужна программам. Не пишет в
 /// лог: зовётся из любого выделения, в том числе самого лога.
-#[cold]
 fn heap_grow(want: u64) -> bool {
-    if CRASH.active.load(Ordering::Relaxed) || want > heap_limit() {
+    heap_grow_to(want, heap_limit(), HEAP_GROW_FLOOR)
+}
+
+/// Место под отказанное выделение: байт в куче хватает, но не подряд.
+/// Программа добивается этого, чередуя то, что держит, с тем, что отдаёт
+/// (имена в `/db` и очередь их изменений), а отказ здесь — паника ядра.
+/// Поэтому на такой случай куча растёт до двойного предела и берёт половину
+/// памяти, которую обычно оставляет. Занять больше предела это программам не
+/// даёт: их запросы считают по нему ([`heap_has`]).
+fn heap_grow_split(want: u64) -> bool {
+    heap_grow_to(want, 2 * heap_limit(), 2 * HEAP_GROW_FLOOR)
+}
+
+#[cold]
+fn heap_grow_to(want: u64, limit: u64, floor: u64) -> bool {
+    if CRASH.active.load(Ordering::Relaxed) {
         return heap_size() >= want;
+    }
+    if want > limit {
+        return false;
     }
     GROWN.with(|list, len| {
         while heap_size() < want {
             let (total, free) = usage();
             let step = (heap_limit() / 32).clamp(PART_MIN, PART_MAX) & !(PAGE_SIZE - 1);
-            let step = step.min(heap_limit() - heap_size());
+            let step = step.min(limit - heap_size());
             // Весь запрос должен поместиться: иначе расти незачем.
             let need = (want - heap_size()).max(step);
-            if *len == PARTS || step < PART_MIN || free < need + total / HEAP_GROW_FLOOR {
+            if *len == PARTS || step < PART_MIN || free < need + total / floor {
                 crate::metrics::HEAP_GROW_REFUSED.inc();
                 return false;
             }
@@ -545,7 +562,8 @@ unsafe impl GlobalAlloc for CountingHeap {
             }
             // Непрерывного места нет: кусок побольше, затем блоки классов.
             let more = (accounted(layout) + layout.align() as u64).max(PART_MIN / 2);
-            if more < PART_MIN && heap_grow(heap_size() + more) {
+            let want = heap_size() + more;
+            if more < PART_MIN && (heap_grow(want) || heap_grow_split(want)) {
                 let p = self.heap.alloc(layout);
                 if !p.is_null() {
                     return p;
@@ -703,7 +721,7 @@ pub fn heap_allows_service(bytes: u64) -> bool {
             .saturating_add(crate::metrics::HEAP_CACHED.get())
             .saturating_add(bytes.next_power_of_two())
             .saturating_add(heap_headroom() / 2)
-            <= heap_size()
+            <= heap_size().min(heap_limit())
 }
 
 /// То же для множества мелких выделений на `bytes` вместе: как одно большое
@@ -726,7 +744,7 @@ fn heap_has(bytes: u64) -> bool {
         .saturating_add(crate::metrics::HEAP_CACHED.get())
         .saturating_add(bytes)
         .saturating_add(heap_headroom());
-    want <= heap_size() || heap_grow(want)
+    want <= heap_limit() && (want <= heap_size() || heap_grow(want))
 }
 
 /// Проверка `heap-reclaim-test`: куча занята блоками по 64 и 32 КиБ до отказа,

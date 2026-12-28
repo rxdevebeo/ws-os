@@ -1287,8 +1287,16 @@ async fn wait_fds(t: &mut Thread, raw: &mut [u8], always: u16, timeout_us: Optio
     let started = t.deadline;
     let deadline =
         timeout_us.map(|us| started.unwrap_or_else(|| time::uptime_us().saturating_add(us)));
+    // Список живёт, пока поток спит: на программу он и записан.
+    let entries = raw.len() / 8;
+    let bytes = raw.len() + entries * size_of::<Arc<files::OpenFile>>();
+    let Some(_heap) = t.proc.heap.charge(bytes as u64) else {
+        return -ENOMEM;
+    };
     loop {
-        let mut opened = Vec::new();
+        let Some(mut opened) = crate::memory::try_with_capacity(entries) else {
+            return -ENOMEM;
+        };
         let mut ready = 0;
         let mut pass = poll::Pass::default();
         for e in raw.as_chunks_mut::<8>().0 {

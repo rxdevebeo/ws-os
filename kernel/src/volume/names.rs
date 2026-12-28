@@ -11,18 +11,19 @@
 //! и следующий круг смотрит только это. Последний круг ([`FEW`]) идёт без
 //! уступок вместе со снимком файлов: имена и содержимое — одного мгновения.
 
+use super::commit::{BATCH, Buf, Writes};
 use super::slices::{self, Slices};
 use super::{KERNEL_DIR, KERNEL_FILES, MOUNT, State};
+use crate::blk::Frame;
 use crate::fs::{self, MemFile, Times};
 use crate::storage::Gate;
-use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
-use wsos_store::{BLOCK, Error, Kind, ROOT, Store, valid_path};
+use wsos_store::{BLOCK, BlockBuf, Error, Kind, ROOT, Store, valid_path};
 use wsos_tmpfs::{Changes, Kind as TreeKind};
 
 pub(super) enum What {
@@ -565,12 +566,11 @@ fn parent(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
-/// Блоки для диска с их местами.
-type Blocks = Vec<(u64, Box<[u8; BLOCK]>)>;
-
-/// Приводит имена хранилища к снимку; возвращает записи целей ссылок.
-pub(super) async fn apply(st: &mut State, c: &Capture) -> Result<Blocks, Error> {
-    let mut writes = Vec::new();
+/// Приводит имена хранилища к снимку; возвращает записи целей ссылок, которых
+/// ещё нет на диске. Ссылок в `/data` бывают тысячи, по блоку на каждую: они —
+/// в кадрах и пишутся порциями, как страницы файлов.
+pub(super) async fn apply(st: &mut State, c: &Capture) -> Result<Writes, Error> {
+    let mut writes = Writes::new();
     let mut modes: BTreeMap<u32, u32> = BTreeMap::new();
     let mut slices = Slices::new();
     // Лишнее — от детей к родителям: каталог убирают пустым.
@@ -604,11 +604,16 @@ pub(super) async fn apply(st: &mut State, c: &Capture) -> Result<Blocks, Error> 
                 st.store
                     .set_len(&mut Gate::default(), id, to.len() as u64)?;
                 for (i, part) in (0u32..).zip(to.as_bytes().chunks(BLOCK)) {
-                    let mut b = crate::storage::empty_block();
-                    b[..part.len()].copy_from_slice(part);
-                    if let Some(at) = st.store.stage(id, i, &mut b)? {
-                        writes.push((at, b));
+                    let mut b = Frame::new().ok_or(Error::NoMemory)?;
+                    b.bytes().fill(0);
+                    b.bytes()[..part.len()].copy_from_slice(part);
+                    if let Some(at) = st.store.stage(id, i, b.bytes())? {
+                        writes.push((at, Buf(b)));
                     }
+                }
+                if writes.len() >= BATCH {
+                    st.disks.write(&mut writes).await?;
+                    writes.clear();
                 }
                 id
             }

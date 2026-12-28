@@ -126,7 +126,9 @@ files_count = 100000
   visitor: raise `gateway_rate_per_ip` and set `Cache-Control`.
 
 Files that are edited in place and are large belong to `/db`. Up to 65,536 names
-fit there, and 90 % of the disk can be used.
+fit there, and 90 % of the disk can be used. A path counts as one more name for
+each 256 bytes of its length. A machine with less than 1 GiB of memory holds fewer:
+16,384 with 256 MiB.
 
 ## Snapshots
 

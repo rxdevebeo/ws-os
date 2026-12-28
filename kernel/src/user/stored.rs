@@ -576,9 +576,10 @@ pub async fn write(
     while done < len {
         let n = (len - done).min(COPY) as usize;
         let failed = |e: i64| if done == 0 { e } else { done as i64 };
-        let Some(mut data) = buffer(n) else {
+        let Some((mut data, _heap)) = proc.heap.disk_buffer(n) else {
             return failed(-ENOMEM);
         };
+        let n = data.len();
         let Some(from) = buf.checked_add(done) else {
             return failed(-EFAULT);
         };
@@ -650,7 +651,7 @@ pub async fn copy(
         let len = len.min(COPY);
         let _held = hold(t, input, Some(from), len).await?;
         t.sig.shield(true);
-        let mut data = buffer(len as usize).ok_or(-ENOMEM)?;
+        let (mut data, _heap) = t.proc.heap.disk_buffer(len as usize).ok_or(-ENOMEM)?;
         let n = files::read_into(&source, &mut data, Some(from))?;
         if n == 0 {
             return Ok(0);

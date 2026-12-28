@@ -43,6 +43,14 @@ pub const MOUNT: &str = "/db";
 const PAGE: u64 = BLOCK as u64;
 /// Имён в хранилище: каталог в памяти целиком, раньше может кончиться куча.
 const MAX_NAMES: usize = 65_536;
+/// Кучи на место под имя: ключ в дереве и запись о файле.
+const NAME_HEAP: u64 = 512;
+
+/// Мест под имена на этой машине: на них — не больше четверти кучи ядра.
+/// Иначе на машине меньше 1 ГиБ одна программа заняла бы именами всю кучу.
+fn max_names() -> usize {
+    MAX_NAMES.min((crate::memory::heap_limit() / 4 / NAME_HEAP) as usize)
+}
 const MAX_PATH: usize = 4096;
 /// Период фиксации того, для чего не звали `fsync`.
 const PERIOD_MS: u64 = 5_000;
@@ -218,6 +226,8 @@ struct Usage {
     /// Страниц в файлах области (по длине) и имён.
     pages: u64,
     names: usize,
+    /// Мест сверх одного на имя, которые заняли длинные имена ([`extra`]).
+    long: usize,
     max_pages: u64,
     /// Изменённых страниц, которых ещё не взяла фиксация.
     fresh: u64,
@@ -233,6 +243,8 @@ const SYNC_ACTIVE_US: u64 = 5_000_000;
 struct State {
     dev: Device,
     names: BTreeMap<String, Node>,
+    /// То же, что [`Usage::long`], по всем областям.
+    long: usize,
     inodes: BTreeMap<u64, Inode>,
     next_ino: u64,
     changes: Changes,
@@ -372,6 +384,12 @@ fn walk(s: &Store) -> Result<Vec<(String, u32, Row)>, Error> {
         });
     }
     Ok(out)
+}
+
+/// Сколько мест, кроме своего, занимает имя в пределе [`MAX_NAMES`]: путь
+/// бывает до [`MAX_PATH`] байт, и одно число имён кучу не ограничивает.
+fn extra(path: &str) -> usize {
+    path.len() / 256
 }
 
 fn area_of(path: &str) -> &str {
@@ -654,6 +672,7 @@ pub fn init() {
     let mut s = State {
         dev: d.disk,
         names: BTreeMap::new(),
+        long: 0,
         inodes: BTreeMap::new(),
         next_ino: 1,
         changes: Changes::new(),
@@ -740,6 +759,8 @@ impl State {
             };
             let u = self.areas.entry(area.into()).or_default();
             u.names += usize::from(path.contains('/'));
+            u.long += extra(&path);
+            self.long += extra(&path);
             u.pages += pages(row.len);
             self.names.insert(path, node);
         }
@@ -860,7 +881,8 @@ impl State {
     /// Есть ли место ещё одному имени.
     fn has_name(&mut self, path: &str) -> Result<(), i64> {
         // Имя хранят и дерево, и очередь; узлы — сотни байт.
-        if self.names.len() >= self.names_for(area_of(path))
+        let more = 1 + extra(path);
+        if self.taken() + more > self.names_for(area_of(path), more)
             || !self.has_room(path, path.len(), path.len() + 1024)
         {
             return Err(ENOSPC);
@@ -874,18 +896,45 @@ impl State {
         self.changes.has_room(area_of(path), areas, names, more)
     }
 
+    /// Занято мест под имена: одно на имя и ещё по длине.
+    fn taken(&self) -> usize {
+        self.names.len() + self.long
+    }
+
+    /// Имя `path` появилось; [`State::lose_name`] — его не стало.
+    fn gain_name(&mut self, path: &str) -> Result<(), i64> {
+        self.long += extra(path);
+        let u = self.usage(path)?;
+        u.names += 1;
+        u.long += extra(path);
+        Ok(())
+    }
+
+    fn lose_name(&mut self, path: &str) -> Result<(), i64> {
+        self.long = self.long.saturating_sub(extra(path));
+        let u = self.usage(path)?;
+        u.names = u.names.saturating_sub(1);
+        u.long = u.long.saturating_sub(extra(path));
+        Ok(())
+    }
+
     /// До скольких имён всех программ заводит новые область `area`: обещанное
     /// соседям она не займёт ([`wsos_store::room`]). Имена идут и без места на
     /// диске, поэтому `db_mib` от этого не спасает.
-    fn names_for(&self, area: &str) -> usize {
+    fn names_for(&self, area: &str, more: usize) -> usize {
         let others = || {
             let others = self.areas.iter().filter(move |(name, _)| name.as_str() != area);
             others.map(|(_, u)| {
-                let most = if u.max_pages > 0 { MAX_NAMES } else { 0 };
-                (u.names as u64, most as u64)
+                let most = if u.max_pages > 0 { max_names() } else { 0 };
+                ((u.names + u.long) as u64, most as u64)
             })
         };
-        room::limit(MAX_NAMES as u64, self.names.len() as u64, 1, others) as usize
+        room::limit(
+            max_names() as u64,
+            self.taken() as u64,
+            more as u64,
+            others,
+        ) as usize
     }
 
     fn usage(&mut self, path: &str) -> Result<&mut Usage, i64> {
@@ -909,8 +958,7 @@ impl State {
         if let Some((name, _)) = self.names.remove_entry(path) {
             self.changes.push(Change::Rename(name, gone_path(ino)));
         }
-        let u = self.usage(path)?;
-        u.names = u.names.saturating_sub(1);
+        self.lose_name(path)?;
         if dead {
             self.discard(ino);
         }
@@ -993,8 +1041,7 @@ pub fn mkdir(path: &str) -> Result<(), i64> {
         s.has_name(path)?;
         s.names.insert(path.into(), Node::Dir);
         s.changes.push(Change::Mkdir(path.into()));
-        s.usage(path)?.names += 1;
-        Ok(())
+        s.gain_name(path)
     })?
 }
 
@@ -1009,9 +1056,7 @@ impl State {
         if let Some((name, _)) = self.names.remove_entry(path) {
             self.changes.push(Change::Rmdir(name));
         }
-        let u = self.usage(path)?;
-        u.names = u.names.saturating_sub(1);
-        Ok(())
+        self.lose_name(path)
     }
 }
 
@@ -1051,11 +1096,14 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
                 .take_while(|p| node == Node::Dir && p.starts_with(&prefix))
                 .take(room::MOVED)
                 .map(|p| (p.len(), to.len() + p.len() - from.len()))
-                .fold((0, 0, 0), |(n, sum, most), (old, new)| {
-                    (n + 1, sum + old + new, new.max(most))
+                .fold((0, 0, 0, 0, 0), |(n, sum, most, was, is), (old, new)| {
+                    // Мест сверх одного на имя — до переноса и после ([`extra`]).
+                    let (was, is) = (was + old / 256, is + new / 256);
+                    (n + 1, sum + old + new, new.max(most), was, is)
                 })
         };
-        let (count, bytes, longest) = within(s);
+        let (count, bytes, longest, was, is) = within(s);
+        let (was, is) = (was + extra(from), is + extra(to));
         if count >= room::MOVED {
             return Err(EXDEV);
         }
@@ -1067,6 +1115,10 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
         let node_cost = size_of::<String>() * 2 + size_of::<Node>();
         let more = bytes + count * node_cost + to.len() + 1024;
         if !s.has_room(from, from.len() + to.len(), more) {
+            return Err(ENOSPC);
+        }
+        // Перенос в каталог с длинным именем удлиняет все имена.
+        if is > was && s.taken() + is - was > s.names_for(area_of(from), is - was) {
             return Err(ENOSPC);
         }
         let mut inside: Vec<String> = Vec::new();
@@ -1093,6 +1145,9 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
         }
         s.names.remove(from);
         s.names.insert(to.into(), node);
+        s.long = (s.long + is).saturating_sub(was);
+        let u = s.usage(from)?;
+        u.long = (u.long + is).saturating_sub(was);
         s.changes.push(Change::Rename(from.into(), to.into()));
         Ok(())
     })?
@@ -1116,8 +1171,8 @@ pub fn full(area: &str) -> Option<(&'static str, u64, u64)> {
             };
             return Some((what, mib(total), mib(most)));
         }
-        let (names, most) = (s.names.len(), s.names_for(area));
-        let what = if names < MAX_NAMES {
+        let (names, most) = (s.taken(), s.names_for(area, 1));
+        let what = if names < max_names() {
             "the number of files in /db without those kept for other programs"
         } else {
             "the number of files in /db"
@@ -1297,7 +1352,7 @@ pub fn open(path: &str, create: bool, truncate: bool) -> Result<Handle, i64> {
                 s.inodes.insert(ino, i);
                 s.names.insert(path.into(), Node::File(ino));
                 s.changes.push(Change::Create(ino, path.into()));
-                s.usage(path)?.names += 1;
+                s.gain_name(path)?;
                 ino
             }
         };

@@ -9,25 +9,18 @@ use crate::fs;
 use crate::fs::MemFile;
 use crate::storage::Gate;
 use crate::sync::{AsyncGuard, AsyncLock, IrqMutex};
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use wsos_store::{BLOCK, Block, BlockBuf, Error, Need, NewBuf, Plan, Store};
 
-/// Блок для диска: страница файла или метаданные.
-enum Buf {
-    Page(Frame),
-    Meta(Box<Block>),
-}
+/// Блок для диска: страница файла, цель ссылки или узел дерева.
+pub(super) struct Buf(pub(super) Frame);
 
 impl BlockBuf for Buf {
     fn bytes(&mut self) -> &mut Block {
-        match self {
-            Self::Page(f) => f.bytes(),
-            Self::Meta(b) => b,
-        }
+        self.0.bytes()
     }
 }
 
@@ -37,15 +30,15 @@ impl NewBuf for Buf {
     fn zeroed() -> Option<Self> {
         let mut page = Frame::new()?;
         page.bytes().fill(0);
-        Some(Self::Page(page))
+        Some(Self(page))
     }
 }
 
-type Writes = Vec<(u64, Buf)>;
+pub(super) type Writes = Vec<(u64, Buf)>;
 
 /// Столько скопированных страниц пишется на диск, не дожидаясь остальных:
 /// снимок 400 МиБ не занимает ещё столько же памяти.
-const BATCH: usize = 2048;
+pub(super) const BATCH: usize = 2048;
 /// Узлов в одном чтении.
 const NODES: usize = 128;
 /// Кучи на страницу фиксации: место в журнале страниц и списки блоков.
@@ -345,6 +338,9 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
     }
     let files = c.files.len() as u64;
     let names = 2 * c.entries.len() as u64;
+    let links = c.entries.iter().filter_map(|(_, want)| want.as_ref());
+    let links = links.filter(|w| matches!(w.what, names::What::Link(_))).count() as u64;
+    pages += links;
     // Данным программ — без запаса служебных файлов; удалениям — половина.
     let reserve = match (kernel_only, pages) {
         (true, _) => 0,
@@ -353,7 +349,7 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
     };
     if !st.store.fits(pages + reserve, nodes, files, names) {
         // Нули и дыры места не занимают: сосчитать точно.
-        pages = 0;
+        pages = links;
         for f in &c.files {
             let mut from = Some(0);
             while let Some(at) = from {
@@ -390,8 +386,7 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
 
 /// Переносит снимок в хранилище и фиксирует его.
 async fn carry(st: &mut State, c: &Capture) -> Result<(), Error> {
-    let links = names::apply(st, c).await?;
-    let mut writes: Writes = links.into_iter().map(|(b, d)| (b, Buf::Meta(d))).collect();
+    let mut writes = names::apply(st, c).await?;
     let mut slices = Slices::new();
     for f in &c.files {
         // И файлы без страниц: их бывают тысячи.
@@ -428,7 +423,7 @@ async fn carry(st: &mut State, c: &Capture) -> Result<(), Error> {
                 page.bytes().fill(0);
             }
             if let Some(b) = st.store.stage(id, i as u32, page.bytes())? {
-                writes.push((b, Buf::Page(page)));
+                writes.push((b, Buf(page)));
             }
             if writes.len() >= BATCH {
                 st.disks.write(&mut writes).await?;

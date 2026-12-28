@@ -24,6 +24,7 @@ volume-grow   full   data     -          tools/test-volume-grow.sh
 volume-trim   full   data     -          tools/test-volume-trim.sh
 volume-snap   full   data     -          tools/test-volume-snapshot.sh
 volume-names  full   data     -          tools/test-volume-names.sh
+kernel-heap   full   -        -          tools/test-kernel-heap.sh
 db-rules      full   data     -          tools/test-db.sh rules sqlite
 db-load       full   data     -          tools/test-db.sh big cache copy
 db-cut        full   data     -          tools/test-db.sh cut

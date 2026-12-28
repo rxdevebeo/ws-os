@@ -12,7 +12,6 @@ use super::stored::{self, DIR_MODE, FILE_MODE};
 use super::{Thread, changes, pressure};
 use crate::dbstore::{self, Found, Handle, MOUNT, Scope};
 use crate::fs::{self, MemFile};
-use crate::memory::try_zeroed as buffer;
 use crate::sync::IrqMutex;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -276,7 +275,8 @@ async fn write_at(t: &Thread, h: &Handle, buf: u64, len: u64, at: u64) -> Result
     while done < len {
         let step = async {
             let n = (len - done).min(STEP) as usize;
-            let mut data = buffer(n).ok_or(-ENOMEM)?;
+            let (mut data, _heap) = t.proc.heap.disk_buffer(n).ok_or(-ENOMEM)?;
+            let n = data.len();
             let from = buf.checked_add(done).ok_or(-EFAULT)?;
             let copied = t.proc.space.lock().read(from, &mut data);
             copied.map_err(|_| -EFAULT)?;
