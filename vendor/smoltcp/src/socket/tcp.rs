@@ -3863,9 +3863,13 @@ impl<'a> Socket<'a> {
         }
 
         // start/stop the Zero Window Probe timer.
+        // WSOS: not over data in flight, sent before the peer took its window
+        // back: a probe carries the byte after that data, and there may be
+        // none. The retransmit timer goes on; it rewinds, and then the
+        // probes begin.
         if self.remote_win_len == 0
             && !self.tx_buffer.is_empty()
-            && (self.timer.is_idle() || ack_len > 0)
+            && (self.timer.is_idle() || (ack_len > 0 && self.flight_size() == 0))
         {
             let delay = self.rtte.retransmission_timeout();
             tcp_trace!("starting zero-window-probe timer for t+{}", delay);
@@ -3874,6 +3878,11 @@ impl<'a> Socket<'a> {
         if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
             tcp_trace!("stopping zero-window-probe timer");
             self.timer.set_for_idle(cx.now(), self.keep_alive);
+            // WSOS: what is still in flight may be lost, and only the timer
+            // will tell.
+            if self.flight_size() > 0 {
+                self.arm_retransmit(cx.now());
+            }
         }
 
         let payload_len = payload.len();
@@ -13809,5 +13818,46 @@ mod test {
             }
         );
         assert_eq!(s.tx_buffer.len(), 5);
+    }
+
+    /// The peer acknowledges a part of the data in flight and closes the
+    /// window over the rest, which is lost. Whether the window opens again at
+    /// once or the update is lost too, the rest goes out again.
+    #[test]
+    fn test_zero_window_with_partial_ack() {
+        for update in [true, false] {
+            let mut s = socket_established();
+            s.send_slice(b"abcdef").unwrap();
+            recv!(
+                s,
+                time 0,
+                Ok(TcpRepr {
+                    seq_number: LOCAL_SEQ + 1,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"abcdef"[..],
+                    ..RECV_TEMPL
+                })
+            );
+            let ack = |window_len| TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                window_len,
+                ..SEND_TEMPL
+            };
+            send!(s, time 10, ack(0));
+            if update {
+                send!(s, time 11, ack(64));
+            }
+            let mut again = 0;
+            for ms in (20..20_000).step_by(100) {
+                s.cx.set_now(Instant::from_millis(ms));
+                let _ = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                    let wanted: &[u8] = if update { b"def" } else { b"d" };
+                    again += usize::from(repr.payload == wanted && repr.seq_number == LOCAL_SEQ + 1 + 3);
+                    Ok::<_, ()>(())
+                });
+            }
+            assert!(again >= 2, "update {update}: sent again {again} times");
+        }
     }
 }

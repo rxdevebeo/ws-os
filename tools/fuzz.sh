@@ -134,4 +134,6 @@ if [[ $target == elf || $target == tar || $target == sntp ]] && [[ ! -d fuzz/cor
     mkdir -p "fuzz/corpus/$target"
     python3 fuzz/seed.py "fuzz/corpus/$target"
 fi
+# Всегда: в сохранённом корпусе (CI) начального может не быть.
+[[ $target != tcp ]] || python3 fuzz/seed.py fuzz/corpus/tcp
 CARGO_TARGET_DIR=$WSOS_TARGET_DIR/fuzz cargo fuzz run "$target" -- -max_total_time="$secs" -max_len="$max_len"

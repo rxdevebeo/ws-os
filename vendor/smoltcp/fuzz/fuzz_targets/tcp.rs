@@ -10,19 +10,25 @@
 //! - после сбоев соединение не виснет: либо все данные дошли в обе стороны,
 //!   либо клиент узнал о разрыве.
 //!
-//! Последние два — пока чужой не подделал кадр самих собеседников: тогда
-//! подмена данных и разрыв законны.
+//! Последние два — пока чужой не подделал кадр этого соединения так, что подмена
+//! данных или зависание законны (`Harm`). Ложный SACK и ложное окно не дают
+//! права ни на то, ни на другое, RST и ложный номер подтверждения — только на
+//! зависание. Остальные соединения проверяются дальше.
+//!
+//! Бит 0x40 команды откладывает работу стека: несколько кадров приходят ему
+//! разом, за один `poll`.
 
 #![no_main]
 
 use std::collections::VecDeque;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, Socket, SocketBuffer, State};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
-    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
+    EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
+    IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, TcpControl, TcpPacket, TcpRepr,
 };
 
 const PORT: u16 = 80;
@@ -180,6 +186,111 @@ struct Served {
     got: usize,
 }
 
+/// Чему могли навредить подделанные кадры.
+#[derive(Clone, Copy, Default)]
+struct Harm {
+    /// Данные могли быть подменены.
+    altered: bool,
+    /// Соединение может зависнуть.
+    stuck: bool,
+    /// Одна сторона могла закрыть соединение без ведома другой. Данных это не
+    /// меняет, но на cookie оно заводится заново (см. `Client::torn`).
+    reset: bool,
+}
+
+impl Harm {
+    const ALL: Harm = Harm { altered: true, stuck: true, reset: true };
+    const STUCK: Harm = Harm { altered: false, stuck: true, reset: false };
+    const RESET: Harm = Harm { altered: false, stuck: true, reset: true };
+
+    fn and(self, o: Harm) -> Harm {
+        Harm {
+            altered: self.altered || o.altered,
+            stuck: self.stuck || o.stuck,
+            reset: self.reset || o.reset,
+        }
+    }
+}
+
+/// Что стек узла `host` увидит в кадре.
+enum Seen<'a> {
+    /// Отбросит при разборе.
+    Nothing,
+    Tcp(IpAddress, IpAddress, TcpRepr<'a>),
+    /// ARP, ICMP, NDP, UDP: данных TCP не меняют, но могут увести соседа.
+    Other,
+    /// Заголовки расширений IPv6: внутри может быть что угодно.
+    Unclear,
+}
+
+fn seen(frame: &[u8], host: u8) -> Seen<'_> {
+    let sums = ChecksumCapabilities::ignored();
+    let Ok(eth) = EthernetFrame::new_checked(frame) else {
+        return Seen::Nothing;
+    };
+    let to = eth.dst_addr();
+    if to != mac(host) && !to.is_multicast() && !to.is_broadcast() {
+        return Seen::Nothing;
+    }
+    let (src, dst, next, payload): (IpAddress, IpAddress, _, _) = match eth.ethertype() {
+        EthernetProtocol::Arp => return Seen::Other,
+        EthernetProtocol::Ipv4 => {
+            let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
+                return Seen::Nothing;
+            };
+            let Ok(repr) = Ipv4Repr::parse(&ip, &sums) else {
+                return Seen::Nothing;
+            };
+            (repr.src_addr.into(), repr.dst_addr.into(), repr.next_header, ip.payload())
+        }
+        EthernetProtocol::Ipv6 => {
+            let Ok(ip) = Ipv6Packet::new_checked(eth.payload()) else {
+                return Seen::Nothing;
+            };
+            let Ok(repr) = Ipv6Repr::parse(&ip) else {
+                return Seen::Nothing;
+            };
+            if !matches!(repr.next_header, IpProtocol::Tcp | IpProtocol::Udp | IpProtocol::Icmpv6) {
+                return Seen::Unclear;
+            }
+            (repr.src_addr.into(), repr.dst_addr.into(), repr.next_header, ip.payload())
+        }
+        _ => return Seen::Nothing,
+    };
+    if next != IpProtocol::Tcp {
+        return Seen::Other;
+    }
+    match TcpPacket::new_checked(payload).and_then(|p| TcpRepr::parse(&p, &src, &dst, &sums)) {
+        Ok(tcp) => Seen::Tcp(src, dst, tcp),
+        Err(_) => Seen::Nothing,
+    }
+}
+
+/// Порт клиента и вред от подделанного кадра; `None` вместо порта — всем.
+/// `real` — настоящий кадр, из которого он сделан.
+fn harm(forged: &[u8], real: Option<&[u8]>, to_server: bool) -> Option<(Option<u16>, Harm)> {
+    let host = if to_server { 1 } else { 2 };
+    let (src, dst, f) = match seen(forged, host) {
+        Seen::Nothing => return None,
+        Seen::Other => return Some((None, Harm::STUCK)),
+        Seen::Unclear => return Some((None, Harm::ALL)),
+        Seen::Tcp(src, dst, f) => (src, dst, f),
+    };
+    let port = Some(if to_server { f.src_port } else { f.dst_port });
+    if let Some(Seen::Tcp(s, d, r)) = real.map(|r| seen(r, host))
+        && (s, d, r.src_port, r.dst_port) == (src, dst, f.src_port, f.dst_port)
+        && r.control.quash_psh() == f.control.quash_psh()
+        && f.control != TcpControl::Syn
+        && r.seq_number == f.seq_number
+        && r.payload == f.payload
+    {
+        // Другие только окно и параметры: настоящий ответ всё исправит.
+        // Ложное подтверждение отбрасывает данные, но не подменяет их.
+        return (r.ack_number != f.ack_number).then_some((port, Harm::RESET));
+    }
+    Some((port, if f.control == TcpControl::Rst { Harm::RESET } else { Harm::ALL }))
+}
+
 struct World {
     now: Instant,
     server: Node,
@@ -188,8 +299,11 @@ struct World {
     clients: Vec<Client>,
     /// Всё, что отправил сервер, по порту клиента: сокет уже мог уйти.
     answered: Vec<(u16, usize, usize)>,
-    /// Кадр собеседников подделан: целостность больше не обещана.
-    forged: bool,
+    /// Вред от подделок: по порту клиента и всем сразу.
+    harmed: Vec<(u16, Harm)>,
+    all_harmed: Harm,
+    /// В сценарии выдавались cookie.
+    cookies: bool,
 }
 
 thread_local! {
@@ -271,8 +385,39 @@ impl World {
             pool,
             clients: Vec::new(),
             answered: Vec::new(),
-            forged: false,
+            harmed: Vec::new(),
+            all_harmed: Harm::default(),
+            cookies: false,
         }
+    }
+
+    /// Подделанный кадр — на вход узла.
+    fn forge(&mut self, frame: Vec<u8>, real: Option<&[u8]>, to_server: bool) {
+        match harm(&frame, real, to_server) {
+            None => (),
+            Some((None, h)) => self.all_harmed = self.all_harmed.and(h),
+            Some((Some(port), h)) => match self.harmed.iter_mut().find(|x| x.0 == port) {
+                Some(x) => x.1 = x.1.and(h),
+                None => self.harmed.push((port, h)),
+            },
+        }
+        self.wire(to_server).1.push_back(frame);
+    }
+
+    fn harm_of(&self, port: u16) -> Harm {
+        let own = self.harmed.iter().find(|x| x.0 == port);
+        own.map_or(self.all_harmed, |x| x.1.and(self.all_harmed))
+    }
+
+    /// Данные соединения обязаны быть целы.
+    fn intact(&self, port: u16) -> bool {
+        let h = self.harm_of(port);
+        !h.altered && !(h.reset && self.cookies)
+    }
+
+    fn set_cookies(&mut self, on: bool) {
+        COOKIES.with(|c| c.set(on));
+        self.cookies |= on;
     }
 
     fn connect(&mut self, ipv6: bool) {
@@ -299,9 +444,12 @@ impl World {
 
     /// Программы: сервер принимает соединения и читает, клиент читает.
     fn apps(&mut self) {
-        let check = !self.forged;
-        for (handle, served) in &mut self.pool {
-            let s = self.server.sockets.get_mut::<Socket>(*handle);
+        for i in 0..self.pool.len() {
+            let handle = self.pool[i].0;
+            let remote = self.server.sockets.get::<Socket>(handle).remote_endpoint();
+            let check = remote.is_some_and(|r| self.intact(r.port));
+            let served = &mut self.pool[i].1;
+            let s = self.server.sockets.get_mut::<Socket>(handle);
             if let Some(remote) = s.remote_endpoint()
                 && s.state() != State::SynReceived
             {
@@ -326,7 +474,9 @@ impl World {
                 s.listen(PORT).unwrap();
             }
         }
-        for c in &mut self.clients {
+        for i in 0..self.clients.len() {
+            let check = self.intact(self.clients[i].port);
+            let c = &mut self.clients[i];
             let s = self.client.sockets.get_mut::<Socket>(c.handle);
             let sent = self
                 .answered
@@ -387,11 +537,11 @@ impl World {
             } else {
                 1
             });
-            if self.settled() {
+            if self.clients.iter().all(|c| self.settled(c)) {
                 return;
             }
         }
-        if self.forged {
+        if self.clients.iter().all(|c| self.settled(c) || self.harm_of(c.port).stuck) {
             return;
         }
         for c in &self.clients {
@@ -412,18 +562,16 @@ impl World {
         panic!("соединение зависло");
     }
 
-    fn settled(&self) -> bool {
-        self.clients.iter().all(|c| {
-            let s = self.client.sockets.get::<Socket>(c.handle);
-            if c.done || c.torn || !s.is_open() || s.state() == State::SynSent {
-                return true;
-            }
-            match self.answered.iter().find(|a| a.0 == c.port) {
-                Some(&(_, sent, got)) => got == c.sent && c.got == sent,
-                // Сервер о нём не знает, и спросить клиенту нечего.
-                None => c.sent == 0,
-            }
-        })
+    fn settled(&self, c: &Client) -> bool {
+        let s = self.client.sockets.get::<Socket>(c.handle);
+        if c.done || c.torn || !s.is_open() || s.state() == State::SynSent {
+            return true;
+        }
+        match self.answered.iter().find(|a| a.0 == c.port) {
+            Some(&(_, sent, got)) => got == c.sent && c.got == sent,
+            // Сервер о нём не знает, и спросить клиенту нечего.
+            None => c.sent == 0,
+        }
     }
 }
 
@@ -501,7 +649,8 @@ impl<'a> Script<'a> {
 fn run(data: &[u8]) {
     let mut w = World::new();
     let mut s = Script(data);
-    COOKIES.with(|c| c.set(s.arg() & 1 == 1));
+    COOKIES.with(|c| c.set(false));
+    w.set_cookies(s.arg() & 1 == 1);
     FRESH.with(|f| f.set(true));
     TAKEN.with(|t| t.set(0));
     while let Some(op) = s.next() {
@@ -541,17 +690,17 @@ fn run(data: &[u8]) {
                 let edits: Vec<(usize, u8)> = (0..n)
                     .map(|_| (s.arg() | s.arg() << 8, s.arg() as u8))
                     .collect();
-                let (from, to) = w.wire(to_server);
+                let from = w.wire(to_server).0;
                 if from.is_empty() {
                     continue;
                 }
-                let mut f = from[pick % from.len()].clone();
+                let real = from[pick % from.len()].clone();
+                let mut f = real.clone();
                 for (at, x) in edits {
                     let at = at % f.len();
                     f[at] ^= x;
                 }
-                to.push_back(f);
-                w.forged = true;
+                w.forge(f, Some(&real), to_server);
             }
             9 => {
                 let n = s.arg();
@@ -562,8 +711,7 @@ fn run(data: &[u8]) {
             10 => {
                 let n = s.arg();
                 let f = s.take(n).to_vec();
-                w.wire(to_server).1.push_back(f);
-                w.forged = true;
+                w.forge(f, None, to_server);
             }
             11 => {
                 let (i, n) = (s.arg(), s.arg() * 32);
@@ -621,9 +769,11 @@ fn run(data: &[u8]) {
                 let sock = w.server.sockets.get_mut::<Socket>(h);
                 sock.path_mtu(smoltcp::wire::TcpSeqNumber(seq), mtu);
             }
-            14 => COOKIES.with(|c| c.set(op & 0x10 != 0)),
+            14 => w.set_cookies(op & 0x10 != 0),
             // Подтверждение с любыми блоками SACK: границы — от номера
-            // подтверждения, со сдвигом на любую степень двойки.
+            // подтверждения, со сдвигом на любую степень двойки. Всё остальное в
+            // кадре настоящее, а отчётам SACK верить нельзя (RFC 2018, раздел 8):
+            // ни данные, ни живость от них не зависят.
             _ => {
                 let blocks: Vec<(u32, u32)> = (0..s.arg() % 3 + 1)
                     .map(|_| {
@@ -634,11 +784,13 @@ fn run(data: &[u8]) {
                 let (from, to) = w.wire(to_server);
                 if let Some(f) = from.back().and_then(|f| with_sack(f, &blocks)) {
                     to.push_back(f);
-                    w.forged = true;
                 }
             }
         }
-        w.step();
+        // Стек займётся кадрами позже, вместе со следующими.
+        if op & 0x40 == 0 {
+            w.step();
+        }
     }
     w.calm();
 }
