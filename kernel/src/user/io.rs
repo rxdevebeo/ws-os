@@ -34,6 +34,7 @@ pub fn target(nr: u64) -> Option<usize> {
     }
 }
 
+#[derive(Default)]
 pub struct Io {
     read: AtomicU64,
     written: AtomicU64,
