@@ -2349,12 +2349,20 @@ enum Done {
 /// Подмена областей сорвалась на середине (`archive`): состояние в памяти
 /// больше не фиксируется, машина перезагружается с тем, что на диске.
 static ABANDONED: AtomicBool = AtomicBool::new(false);
+/// Идёт подмена областей: её имена — одной фиксацией или никак. Сбой между
+/// двумя оставил бы на диске ни прежних файлов, ни загруженных.
+static WHOLE: AtomicBool = AtomicBool::new(false);
+
+fn abandoned() -> Result<(), Error> {
+    match ABANDONED.load(Ordering::Acquire) {
+        true => Err(Error::Invalid("the import was not completed")),
+        false => Ok(()),
+    }
+}
 
 /// Одна фиксация того, что просили (по частям, если изменений много).
 async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Result<Done, Error> {
-    if ABANDONED.load(Ordering::Acquire) {
-        return Err(Error::Invalid("the import was not completed"));
-    }
+    abandoned()?;
     let any = state(|s| s.enqueue(all, files))?;
     let pin = all && archive::wanted();
     if !any && !pin && owed.is_empty() && !on_store(|s| s.dirty()).await? {
@@ -2375,6 +2383,11 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
     loop {
         let start = crate::time::uptime_us();
         let (changes, names, (mut parts, more), shares) = state(|s| {
+            // Подмена могла сорваться, пока шла прошлая часть.
+            abandoned()?;
+            if WHOLE.load(Ordering::Acquire) {
+                portion = usize::MAX;
+            }
             let changes = core::mem::take(&mut s.changes);
             let names = changes.len().min(portion);
             // Данные — после всех имён: файлу сначала нужна его запись.
@@ -2390,8 +2403,8 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
                     taken => u.fresh.saturating_sub(taken.copied().unwrap_or(0)),
                 };
             }
-            (changes, names, (parts, more), shares)
-        })?;
+            Ok((changes, names, (parts, more), shares))
+        })??;
         let enough = ensure(names, &parts, owed).await;
         let r = match enough {
             Ok(()) => apply(changes, names, &mut parts, owed).await,
@@ -2405,7 +2418,8 @@ async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Res
         }
         // Иначе очередь, на которую места нет, не дала бы пройти ни одной
         // фиксации: и удаления, которые его вернут, ждут в ней же.
-        if matches!(enough, Err(Error::NoSpace)) && names > 1 {
+        let whole = WHOLE.load(Ordering::Acquire);
+        if matches!(enough, Err(Error::NoSpace)) && names > 1 && !whole {
             portion = names / 2;
             crate::user::yield_now().await;
             continue;

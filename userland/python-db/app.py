@@ -444,6 +444,14 @@ def unlinked(_):
     return f"{whole} {more} {again}"
 
 
+def keep(q):
+    """Файл, который должен пережить чужую загрузку: op=write или read."""
+    if q["op"] == "write":
+        write(f"{ROOT}/keep", b"mine")
+        return "ok"
+    return read(f"{ROOT}/keep").decode()
+
+
 def ls(_):
     return "\n".join(f"{e.name} {e.stat().st_size}" for e in sorted(os.scandir(ROOT), key=lambda e: e.name))
 
@@ -474,7 +482,7 @@ def shared(q):
 
 
 ROUTES = {"/eat": eat, "/shared": shared, "/rules": rules, "/model": model, "/trimmed": trimmed, "/big": big, "/torn": torn, "/sqlite": lite,
-          "/rollback": rollback, "/fill": fill, "/unlinked": unlinked, "/ls": ls, "/ready": lambda _: "ok"}
+          "/rollback": rollback, "/fill": fill, "/unlinked": unlinked, "/keep": keep, "/ls": ls, "/ready": lambda _: "ok"}
 
 
 class Handler(BaseHTTPRequestHandler):

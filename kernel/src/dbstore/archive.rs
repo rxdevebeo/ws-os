@@ -103,14 +103,18 @@ pub(super) async fn release(lost: bool) -> bool {
     if !matches!(was, Pin::Ready(_) | Pin::Held) {
         return false;
     }
-    let free = on_store(|s| {
-        s.unpin();
-        s.free()
+    // Отдельной задачей: запись программы, которой не хватило места, бросают
+    // вместе с программой, и без `unpin` снимок держал бы место до перезагрузки.
+    crate::executor::detached(async {
+        let free = on_store(|s| {
+            s.unpin();
+            s.free()
+        });
+        if let Ok(free) = free.await {
+            let _ = with(|s| s.free = free);
+        }
     })
     .await;
-    if let Ok(free) = free {
-        let _ = with(|s| s.free = free);
-    }
     if lost {
         crate::metrics::DB_EXPORTS_CUT.inc();
         log!(
@@ -369,6 +373,16 @@ impl State {
         Ok(())
     }
 
+    fn vacant(&self, area: &str) -> Result<(), String> {
+        match self.child(area, None) {
+            None => Ok(()),
+            Some(_) => Err(format!(
+                "{} is not empty: add --replace to put the new files in its place",
+                area.escape_debug()
+            )),
+        }
+    }
+
     /// Поместится ли загруженное в предел своей области.
     fn allowed(&self, area: &str) -> Result<(), String> {
         let inside = self.inside(&format!("{NEW}/{area}"));
@@ -474,7 +488,7 @@ pub async fn import(
     with(|s| areas.iter().try_for_each(|a| s.allowed(a))).map_err(|e| explain("/db", e))??;
     commit(Scope::All).await.map_err(|e| explain("commit", e))?;
     let what = format!("import: {files} files, {} KiB", bytes / 1024);
-    swap(areas, what, turn).await
+    swap(areas, replace, what, turn).await
 }
 
 /// Первое имя области в архиве.
@@ -484,10 +498,8 @@ fn begin(area: &str, replace: bool) -> Result<(), String> {
         if area == NEW || !s.areas.contains_key(area) {
             return Err(format!("no program with db = true owns the area {name}"));
         }
-        if !replace && s.child(area, None).is_some() {
-            return Err(format!(
-                "{name} is not empty: add --replace to put the new files in its place"
-            ));
+        if !replace {
+            s.vacant(area)?;
         }
         Ok(())
     })
@@ -495,29 +507,51 @@ fn begin(area: &str, replace: bool) -> Result<(), String> {
     mkdir(&format!("{NEW}/{area}")).map_err(|e| explain(area, e))
 }
 
-/// Подмена одной фиксацией и перезагрузка. Отдельной задачей: сеанс,
-/// оборванный посреди подмены, её не прерывает.
-async fn swap(areas: BTreeSet<String>, what: String, turn: Turn) -> Result<String, String> {
+/// Прежние файлы областей — вон, загруженные — на их место, одной фиксацией.
+/// Ошибка оставляет на диске прежнее.
+async fn put_in_place(areas: &BTreeSet<String>, replace: bool) -> Result<(), String> {
+    // Последние записи остановленных программ: подмена может и не состояться.
+    commit(Scope::All).await.map_err(|e| explain("commit", e))?;
+    if !replace {
+        // Пока шла загрузка, программа работала и могла завести свои файлы.
+        with(|s| areas.iter().try_for_each(|a| s.vacant(a))).map_err(|e| explain("/db", e))??;
+    }
+    super::WHOLE.store(true, Ordering::Release);
+    // Половина подмены остаётся в памяти: перезагрузка не должна её записать.
+    let abandon = |_: &i64| super::ABANDONED.store(true, Ordering::Release);
+    let adopted = with(|s| {
+        let all = areas.iter().try_for_each(|a| s.adopt(a));
+        // Под тем же замком: фиксация, которая уже идёт, берёт изменения из него.
+        all.inspect_err(abandon)
+    });
+    let done = match adopted.and_then(|r| r) {
+        Ok(()) => commit(Scope::All).await.inspect_err(abandon),
+        Err(e) => Err(e),
+    };
+    done.map_err(|e| match e {
+        ENOSPC => String::from("no space to change all the names at once: the old files stay, delete some of them first"),
+        e => format!("error {e}"),
+    })
+}
+
+/// Подмена и перезагрузка. Отдельной задачей: сеанс, оборванный посреди
+/// подмены, её не прерывает.
+async fn swap(
+    areas: BTreeSet<String>,
+    replace: bool,
+    what: String,
+    turn: Turn,
+) -> Result<String, String> {
     let result = Arc::new(IrqMutex::new("db replace", None));
     let reply = result.clone();
     crate::executor::spawn(async move {
         let _turn = turn;
         log!("db", "import: stopping programs");
         crate::apps::stop_all().await;
-        let done = async {
-            with(|s| areas.iter().try_for_each(|a| s.adopt(a)))??;
-            commit(Scope::All).await
-        };
-        let done = done.await;
-        if done.is_err() {
-            // Часть областей уже подменена в памяти: перезагрузка записала бы
-            // эту половину. На диске остаётся прежнее.
-            super::ABANDONED.store(true, Ordering::Release);
-        }
-        let done = match done {
+        let done = match put_in_place(&areas, replace).await {
             Ok(()) => Ok(format!("{what}\nrebooting\n")),
             Err(e) => Err(format!(
-                "{what}, but they cannot be put in place (error {e}); rebooting"
+                "{what}, but they cannot be put in place ({e}); rebooting"
             )),
         };
         let text = match &done {

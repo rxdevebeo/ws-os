@@ -285,6 +285,12 @@ with a TPM run `ssh HOST vault recover < spare.txt`.
    ssh HOST db import < db.tar
    ```
 
+   `db import` replaces the files of a program all at once or not at all, and then
+   the server restarts. It refuses when the program has files in `/db`, also when
+   they appear during the upload; `--replace` deletes them. When the disk is too full
+   to change all the names at once, the old files stay: delete some of them first.
+   `files import` skips a file that has the same size and time as the one in the
+   archive. To repair a damaged file, delete it before the import.
 4. Deploy the application and check it.
 
 In tests on a small cloud server the first two cases took about two to three

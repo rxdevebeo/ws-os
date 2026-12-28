@@ -97,6 +97,12 @@ clean() { # в логе нет жалоб хранилища
 last() { cut -d' ' -f3 <<<"$1"; }
 near() { curl --silent --max-time 300 "http://127.0.0.1:$((HOST_PORT + 4 + $1))$2"; }
 
+# Порт соседа 300N — для near.
+forward() {
+    qmp human-monitor-command "{\"command-line\": \"hostfwd_add n0 tcp:127.0.0.1:$((HOST_PORT + 4 + $1))-10.0.2.15:$((3000 + $1))\"}" >/dev/null ||
+        fail "hostfwd_add"
+}
+
 moves() {
     while out=$(get "/sqlite?op=move&n=10&threads=2" "$load_s" 2>/dev/null) && [[ $out == ok* ]]; do
         cut -d' ' -f2 <<<"$out" >>"$work/acked"
@@ -156,10 +162,8 @@ part_rules() {
     clean
     echo "ok   случайные вызовы в 4 потока сходятся с образцом"
 
-    for k in 1 2; do
-        qmp human-monitor-command "{\"command-line\": \"hostfwd_add n0 tcp:127.0.0.1:$((HOST_PORT + 4 + k))-10.0.2.15:$((3000 + k))\"}" >/dev/null ||
-            fail "hostfwd_add"
-    done
+    forward 1
+    forward 2
     out=$(near 1 "/fill?rounds=4")
     [[ $out == "24 ENOSPC, 24 ENOSPC, 24 ENOSPC, 24 ENOSPC" ]] || fail "предел соседа: $out"
     out=$(near 1 /unlinked)
@@ -327,6 +331,38 @@ part_copy() {
     [[ $out != *"#new"* ]] || fail "остатки загрузки: $out"
     clean
     echo "ok   выгрузка на ходу: база цела ($before..$after, в копии $rows), загрузка вернула её"
+
+    # Область была пуста, но программа завела файл, пока шла загрузка: без
+    # --replace он остаётся.
+    forward 1
+    python3 -I - "$work/slow.tar" <<'EOF'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as t:
+    f = tarfile.TarInfo("other/loaded")
+    f.size = 4 << 20
+    t.addfile(f, io.BytesIO(bytes(f.size)))
+EOF
+    rm -f "$work/kept"
+    { head -c 2097152 "$work/slow.tar"
+        for ((i = 0; i < 300; i++)); do [[ -e $work/kept ]] && break; sleep 1; done
+        tail -c +2097153 "$work/slow.tar"; } | restore --area other >"$work/slow.out" 2>&1 &
+    slow=$!
+    sleep 5
+    out=$(near 1 "/keep?op=write") || fail "/keep: $out"
+    [[ $out == ok ]] || fail "/keep: $out"
+    touch "$work/kept"
+    wait "$slow" && fail "загрузка стёрла файл, появившийся за её время: $(cat "$work/slow.out")"
+    grep -q "is not empty" "$work/slow.out" || fail "загрузка на занятое место: $(cat "$work/slow.out")"
+    timeout 120 tail --pid="$qemu" -f /dev/null || fail "машина не перезагрузилась: $(tail -3 "$log")"
+    stop
+    boot
+    forward 1
+    out=$(near 1 "/keep?op=read")
+    [[ $out == mine ]] || fail "файл, появившийся за время загрузки: $out"
+    out=$(console db)
+    [[ $out != *"#new"* ]] || fail "остатки загрузки: $out"
+    clean
+    echo "ok   загрузка без --replace не трогает файлы, появившиеся за её время"
 }
 
 # Сбой питания: записи после последнего сброса кэша диска теряются в любом

@@ -262,7 +262,10 @@ pub async fn import(input: &mut impl crate::release::Source) -> Result<String, S
         loop {
             // Файл дописан: следующая запись архива ещё не начата.
             if let Some((path, w, _)) = current.take_if(|(_, _, left)| *left == 0) {
-                w.finish().await.map_err(|e| explain(&path, e))?;
+                // Отдельной задачей: брошенный запрос к диску ждал бы на месте.
+                crate::executor::detached(async move { w.finish().await.map(drop) })
+                    .await
+                    .map_err(|e| explain(&path, e))?;
                 files += 1;
             }
             match reader
