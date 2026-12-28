@@ -89,21 +89,22 @@ impl InterfaceInner {
         // слушающий сокет порта; нет свободного — молча (клиент повторит).
         if let (TcpControl::None, Some(ack)) = (tcp_repr.control.quash_psh(), tcp_repr.ack_number)
             && let Some(cookies) = crate::socket::tcp::syn_cookies()
-            && let Some(mss) = (cookies.check)(
+            && let Some(options) = (cookies.check)(
                 IpEndpoint::new(dst_addr, tcp_repr.dst_port),
                 IpEndpoint::new(src_addr, tcp_repr.src_port),
                 (tcp_repr.seq_number - 1).0 as u32,
                 (ack - 1).0 as u32,
+                tcp_repr.timestamp.map(|t| t.tsecr),
             )
         {
             #[cfg(feature = "alloc")]
             let adopted = sockets.tcp_listener(tcp_repr.dst_port, |s| {
-                s.adopt_syn_cookie(self, &ip_repr, &tcp_repr, mss)
+                s.adopt_syn_cookie(self, &ip_repr, &tcp_repr, options, &cookies)
             });
             #[cfg(not(feature = "alloc"))]
             let adopted = sockets.items_mut().find_map(|item| {
                 Socket::downcast_mut(&mut item.socket)?
-                    .adopt_syn_cookie(self, &ip_repr, &tcp_repr, mss)
+                    .adopt_syn_cookie(self, &ip_repr, &tcp_repr, options, &cookies)
                     .then_some(item.meta.handle)
             });
             return self.process_tcp_socket(sockets, adopted?, &ip_repr, &tcp_repr);
@@ -127,14 +128,23 @@ impl InterfaceInner {
 
     /// WSOS: a SYN-ACK whose number is a cookie, if the port hands them out.
     fn syn_cookie(&self, ip_repr: &IpRepr, tcp_repr: &TcpRepr) -> Option<Packet<'static>> {
-        let cookie = (crate::socket::tcp::syn_cookies()?.make)(
+        let cookies = crate::socket::tcp::syn_cookies()?;
+        let options = tcp::Socket::syn_options(tcp_repr);
+        let cookie = (cookies.make)(
             IpEndpoint::new(ip_repr.dst_addr(), tcp_repr.dst_port),
             IpEndpoint::new(ip_repr.src_addr(), tcp_repr.src_port),
             tcp_repr.seq_number.0 as u32,
-            tcp_repr.max_seg_size.unwrap_or(536),
+            options,
         )?;
         let our_mss = (self.ip_mtu() - ip_repr.header_len() - 20).min(u16::MAX as usize) as u16;
-        let (ip, tcp) = tcp::Socket::cookie_reply(ip_repr, tcp_repr, cookie, our_mss);
+        let (ip, tcp) = tcp::Socket::cookie_reply(
+            ip_repr,
+            tcp_repr,
+            cookie,
+            options,
+            cookies.window_shift,
+            our_mss,
+        );
         Some(Packet::new(ip, IpPayload::Tcp(tcp)))
     }
 

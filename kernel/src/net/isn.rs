@@ -16,9 +16,10 @@
 //! при старте сети.
 
 use crate::sync::IrqMutex;
-use crate::{rng, time};
+use crate::{config, rng, time};
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
+use smoltcp::socket::tcp::SynOptions;
 use smoltcp::wire::{IpAddress, IpEndpoint};
 
 /// Секреты для IPv4 и IPv6.
@@ -41,6 +42,9 @@ pub fn init() {
         );
     }
     *SECRET.lock() = secret;
+    // Адрес сервера с такого текста не начинается: блок ни с одним номером не общий.
+    let shift = u32::from_le_bytes(stream(&secret[1], b"tcp ts clock"));
+    TS_SHIFT.store(shift, core::sync::atomic::Ordering::Relaxed);
     // Cookie с угадываемым секретом — соединение с подменённого адреса без
     // рукопожатия: без генератора SYN cookies выключены (аудит 2026-12-14,
     // п. 1.7), порт под флудом просто сбрасывает давние полуоткрытые.
@@ -51,6 +55,8 @@ pub fn init() {
         let _ = smoltcp::socket::tcp::set_syn_cookies(smoltcp::socket::tcp::SynCookies {
             make: cookie_make,
             check: cookie_check,
+            clock: ts_clock,
+            window_shift: WINDOW_SHIFT,
         });
     } else {
         log!("net", "WARNING: no entropy source: SYN cookies are off");
@@ -69,12 +75,72 @@ fn isn(local: IpEndpoint, remote: IpEndpoint) -> u32 {
 /// нужно, чтобы принять соединение по ACK без хранимого SYN.
 /// Биты 0–1 — номер MSS в [`COOKIE_MSS`], 2 — чётность счётчика времени (шаг
 /// 64 с: cookie действует 64–128 с, то есть счётчик — нынешний или прошлый),
-/// 3–31 — ключевая функция от четвёрки адресов, ISN клиента, всего счётчика и
-/// номера MSS. Без секрета подобрать номер для чужой четвёрки — 1 из 2^29
-/// (прежде счётчик занимал 5 битов и оставлял 2^25: аудит 2026-12-21, С-4).
+/// 3–31 — ключевая функция от четвёрки адресов, ISN клиента, всего счётчика,
+/// номера MSS и того, что закодировано в метке времени ([`ts_encode`]).
+/// Без секрета подобрать номер для чужой четвёрки — 1 из 2^29 (прежде счётчик
+/// занимал 5 битов и оставлял 2^25: аудит 2026-12-21, С-4).
 const COOKIE_HASH: u32 = !0x7;
 const COOKIE_MSS: [u16; 4] = [536, 1220, 1440, 1460];
 const COOKIE_PERIOD_S: u64 = 64;
+
+/// Масштаб окна и SACK в номер не помещаются: их, как у Linux, возвращают
+/// младшие биты метки времени TCP, если клиент её прислал. Биты 0–3 — масштаб
+/// окна клиента (0–14, [`TS_NO_SCALE`] — не предложен), 4 — SACK. Подпись номера
+/// их накрывает: ACK с другими битами, без метки или с непрошеной меткой
+/// соединения не открывает.
+const TS_BITS: u32 = 5;
+const TS_MASK: u32 = (1 << TS_BITS) - 1;
+const TS_NO_SCALE: u32 = 0xf;
+const TS_SACK: u32 = 0x10;
+/// В подписи — «метка была»: SYN без меток не равен SYN с пустыми битами.
+const TS_PRESENT: u32 = 1 << TS_BITS;
+
+/// Масштаб своего окна в SYN-ACK с cookie: какой сокет примет соединение, ещё
+/// неизвестно, поэтому он — под самый большой буфер приёма.
+const WINDOW_SHIFT: u8 = window_shift(if config::RX_WIDE > config::RX_GROW {
+    config::RX_WIDE
+} else {
+    config::RX_GROW
+});
+
+const fn window_shift(buffer: usize) -> u8 {
+    let bits = usize::BITS - buffer.leading_zeros();
+    // RFC 7323: масштаб не больше 14.
+    if bits <= 16 {
+        0
+    } else if bits >= 30 {
+        14
+    } else {
+        (bits - 16) as u8
+    }
+}
+
+/// Сдвиг часов меток: без него метка выдавала бы время работы машины.
+static TS_SHIFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Часы меток времени TCP, шаг 1 мс.
+fn ts_clock() -> u32 {
+    ts_at(time::uptime_us())
+}
+
+fn ts_at(uptime_us: u64) -> u32 {
+    ((uptime_us / 1000) as u32).wrapping_add(TS_SHIFT.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// Что из параметров SYN накрывает подпись; 0 — клиент без меток.
+fn ts_encode(options: SynOptions) -> u32 {
+    if !options.timestamps {
+        return 0;
+    }
+    let scale = options.window_scale.map_or(TS_NO_SCALE, |s| u32::from(s.min(14)));
+    TS_PRESENT | scale | if options.sack { TS_SACK } else { 0 }
+}
+
+/// Метка SYN-ACK: последнее время с нужными младшими битами, не позже `now` —
+/// следующие метки соединения не меньше неё, и клиент не сочтёт их старыми.
+fn ts_stamp(now: u32, encoded: u32) -> u32 {
+    now.wrapping_sub(now.wrapping_sub(encoded) & TS_MASK)
+}
 
 /// Когда выдан последний cookie (мкс от загрузки; 0 — не выдавались).
 static LAST_COOKIE_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -98,12 +164,14 @@ pub fn cookies_sent(port: u16) -> u64 {
     sent(port).load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// `salt` — счётчик времени и номер MSS: подменить MSS в номере нельзя.
+/// `salt` — счётчик времени и номер MSS, `ts` — биты метки ([`ts_encode`]):
+/// подменить MSS, масштаб окна и SACK нельзя.
 /// Ключ четвёрки выводится из секрета и данных SYN отдельным блоком.
-fn cookie_hash(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, salt: u32) -> u32 {
+fn cookie_hash(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, salt: u32, ts: u32) -> u32 {
     let mut nonce = [0u8; 12];
     nonce[0..4].copy_from_slice(&client_isn.to_le_bytes());
     nonce[4..8].copy_from_slice(&salt.to_le_bytes());
+    nonce[8..12].copy_from_slice(&ts.to_le_bytes());
     let mut keys = [[0u8; 32]; 2];
     // Нужен один ключ: у IPv4 — первый, у IPv6 — второй (`keyed`).
     let i = usize::from(matches!(local.addr, IpAddress::Ipv6(_)));
@@ -118,7 +186,12 @@ fn issued(port: u16) -> bool {
         != 0
 }
 
-fn cookie_make(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, mss: u16) -> Option<u32> {
+fn cookie_make(
+    local: IpEndpoint,
+    remote: IpEndpoint,
+    client_isn: u32,
+    options: SynOptions,
+) -> Option<(u32, u32)> {
     // Соседу, чья доля порта занята, отказ не обойти и через cookie.
     // Порту, закрытому для этого клиента, нужен обычный отказ: номер выдал бы,
     // что порт занят.
@@ -128,19 +201,20 @@ fn cookie_make(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, mss: u16)
     {
         return None;
     }
-    let idx = COOKIE_MSS.iter().rposition(|&m| m <= mss).unwrap_or(0) as u32;
-    let t = (time::uptime_us() / 1_000_000 / COOKIE_PERIOD_S) as u32;
+    // Часы — один раз: это путь каждого поддельного SYN.
+    let now = time::uptime_us();
+    let idx = COOKIE_MSS.iter().rposition(|&m| m <= options.mss).unwrap_or(0) as u32;
+    let t = (now / 1_000_000 / COOKIE_PERIOD_S) as u32;
     crate::metrics::SYN_COOKIES_SENT.inc();
     sent(local.port).fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     ISSUED[usize::from(local.port / 64)].fetch_or(
         1 << (local.port % 64),
         core::sync::atomic::Ordering::Relaxed,
     );
-    LAST_COOKIE_US.store(
-        time::uptime_us().max(1),
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    Some((cookie_hash(local, remote, client_isn, (t << 2) | idx) & COOKIE_HASH) | ((t & 1) << 2) | idx)
+    LAST_COOKIE_US.store(now.max(1), core::sync::atomic::Ordering::Relaxed);
+    let ts = ts_encode(options);
+    let hash = cookie_hash(local, remote, client_isn, (t << 2) | idx, ts);
+    Some(((hash & COOKIE_HASH) | ((t & 1) << 2) | idx, ts_stamp(ts_at(now), ts)))
 }
 
 fn cookie_check(
@@ -148,7 +222,8 @@ fn cookie_check(
     remote: IpEndpoint,
     client_isn: u32,
     cookie: u32,
-) -> Option<u16> {
+    tsecr: Option<u32>,
+) -> Option<SynOptions> {
     // Cookie выдаются только в режиме cookie; ACK к ним приходит, пока
     // режим не снят или в срок действия cookie (до двух периодов) после
     // последнего выданного — считать ChaCha20 на каждый чужой ACK к порту
@@ -165,13 +240,21 @@ fn cookie_check(
     }
     let now = (time::uptime_us() / 1_000_000 / COOKIE_PERIOD_S) as u32;
     let t = now.wrapping_sub((now ^ (cookie >> 2)) & 1);
-    let hash = cookie_hash(local, remote, client_isn, (t << 2) | (cookie & 3));
+    // Биты метки присылает клиент: верит им только подпись.
+    let ts = tsecr.map_or(0, |echo| TS_PRESENT | (echo & TS_MASK));
+    let hash = cookie_hash(local, remote, client_isn, (t << 2) | (cookie & 3), ts);
     if (hash ^ cookie) & COOKIE_HASH != 0 {
         crate::metrics::SYN_COOKIES_BAD.inc();
         return None;
     }
     crate::metrics::SYN_COOKIES_OK.inc();
-    Some(COOKIE_MSS[(cookie & 3) as usize])
+    let scale = ts & TS_NO_SCALE;
+    Some(SynOptions {
+        mss: COOKIE_MSS[(cookie & 3) as usize],
+        window_scale: (tsecr.is_some() && scale != TS_NO_SCALE).then_some(scale as u8),
+        sack: ts & TS_SACK != 0,
+        timestamps: tsecr.is_some(),
+    })
 }
 
 /// Первые `N` байт потока ChaCha20.
@@ -249,6 +332,25 @@ mod tests {
             )),
             port,
         )
+    }
+
+    fn plain(mss: u16) -> SynOptions {
+        SynOptions { mss, window_scale: None, sack: false, timestamps: false }
+    }
+
+    fn stamped(window_scale: Option<u8>, sack: bool) -> SynOptions {
+        SynOptions { mss: 1460, window_scale, sack, timestamps: true }
+    }
+
+    /// Клиент без меток времени: от cookie ему остаётся только MSS.
+    fn make(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, mss: u16) -> Option<u32> {
+        cookie_make(local, remote, client_isn, plain(mss)).map(|(number, _)| number)
+    }
+
+    fn check(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, cookie: u32) -> Option<u16> {
+        let options = cookie_check(local, remote, client_isn, cookie, None)?;
+        assert_eq!(options, plain(options.mss));
+        Some(options.mss)
     }
 
     #[test]
@@ -351,11 +453,11 @@ mod tests {
             (1461, 3),
             (9000, 3),
         ] {
-            let expected = (cookie_hash(local, remote, client_isn, (t << 2) | idx) & !0x7)
+            let expected = (cookie_hash(local, remote, client_isn, (t << 2) | idx, 0) & !0x7)
                 | ((t & 1) << 2)
                 | idx;
             assert_eq!(
-                cookie_make(local, remote, client_isn, mss),
+                make(local, remote, client_isn, mss),
                 Some(expected),
                 "mss={mss}"
             );
@@ -367,24 +469,24 @@ mod tests {
 
         // Без режима cookie номер не выдаётся и счётчик не растёт.
         crate::net::tcp::set_cookie_ports(&[]);
-        assert_eq!(cookie_make(local, remote, client_isn, 1460), None);
+        assert_eq!(make(local, remote, client_isn, 1460), None);
         assert_eq!(crate::metrics::SYN_COOKIES_SENT.get(), 9);
         assert!(!issued(444));
 
         // Порт без пула для этого клиента номером себя не выдаёт.
         crate::net::tcp::set_cookie_ports(&[443, 8443]);
-        assert_eq!(cookie_make(v4([10, 0, 0, 1], 8443), remote, client_isn, 1460), None);
+        assert_eq!(make(v4([10, 0, 0, 1], 8443), remote, client_isn, 1460), None);
         assert!(!issued(8443));
 
         // У каждого порта свой счёт.
         crate::net::tcp::set_cookie_ports(&[443, 22]);
-        assert!(cookie_make(v4([10, 0, 0, 1], 22), remote, client_isn, 1460).is_some());
+        assert!(make(v4([10, 0, 0, 1], 22), remote, client_isn, 1460).is_some());
         assert_eq!((cookies_sent(443), cookies_sent(22), cookies_sent(8443)), (9, 1, 0));
 
         // На нулевом времени LAST_COOKIE_US не остаётся нулём.
         crate::net::tcp::set_cookie_ports(&[443]);
         crate::time::set(0);
-        assert!(cookie_make(local, remote, client_isn, 1460).is_some());
+        assert!(make(local, remote, client_isn, 1460).is_some());
         assert_eq!(LAST_COOKIE_US.load(Ordering::Relaxed), 1);
         assert!(issued(443));
     }
@@ -398,42 +500,42 @@ mod tests {
         *COOKIE_SECRET.lock() = SECRETS;
         crate::net::tcp::set_cookie_ports(&[443]);
         crate::time::set(130_000_000);
-        assert_eq!(cookie_check(local, remote, client_isn, 0), None);
+        assert_eq!(check(local, remote, client_isn, 0), None);
 
         // Отметка порта без выданного cookie при снятом режиме не проверяется.
         ISSUED[500usize / 64].fetch_or(1u64 << (500u16 % 64), Ordering::Relaxed);
         assert_eq!(
-            cookie_check(v4([10, 0, 0, 1], 500), remote, client_isn, 0),
+            check(v4([10, 0, 0, 1], 500), remote, client_isn, 0),
             None
         );
 
-        let cookie = cookie_make(local, remote, client_isn, 1440).unwrap();
-        assert_eq!(cookie_check(local, remote, client_isn, cookie), Some(1440));
+        let cookie = make(local, remote, client_isn, 1440).unwrap();
+        assert_eq!(check(local, remote, client_isn, cookie), Some(1440));
         assert_eq!(crate::metrics::SYN_COOKIES_OK.get(), 1);
         assert_eq!(crate::metrics::SYN_COOKIES_BAD.get(), 0);
         // Подмена номера (0x8 — младший бит подписи), ISN, четвёрки, номера
         // MSS, чётности периода или порта — отказ.
-        assert_eq!(cookie_check(local, remote, client_isn, cookie ^ 0x8), None);
-        assert_eq!(cookie_check(local, remote, client_isn, cookie ^ 0x80), None);
-        assert_eq!(cookie_check(local, remote, client_isn ^ 1, cookie), None);
+        assert_eq!(check(local, remote, client_isn, cookie ^ 0x8), None);
+        assert_eq!(check(local, remote, client_isn, cookie ^ 0x80), None);
+        assert_eq!(check(local, remote, client_isn ^ 1, cookie), None);
         assert_eq!(
-            cookie_check(local, v4([198, 51, 100, 8], 40000), client_isn, cookie),
+            check(local, v4([198, 51, 100, 8], 40000), client_isn, cookie),
             None
         );
         assert_eq!(
-            cookie_check(v4([10, 0, 0, 2], 443), remote, client_isn, cookie),
+            check(v4([10, 0, 0, 2], 443), remote, client_isn, cookie),
             None
         );
         assert_eq!(
-            cookie_check(local, v4([198, 51, 100, 7], 40001), client_isn, cookie),
+            check(local, v4([198, 51, 100, 7], 40001), client_isn, cookie),
             None
         );
-        assert_eq!(cookie_check(local, remote, client_isn, cookie ^ 1), None);
-        assert_eq!(cookie_check(local, remote, client_isn, cookie ^ 2), None);
-        assert_eq!(cookie_check(local, remote, client_isn, cookie ^ 3), None);
-        assert_eq!(cookie_check(local, remote, client_isn, cookie ^ 4), None);
+        assert_eq!(check(local, remote, client_isn, cookie ^ 1), None);
+        assert_eq!(check(local, remote, client_isn, cookie ^ 2), None);
+        assert_eq!(check(local, remote, client_isn, cookie ^ 3), None);
+        assert_eq!(check(local, remote, client_isn, cookie ^ 4), None);
         assert_eq!(
-            cookie_check(v4([10, 0, 0, 1], 444), remote, client_isn, cookie),
+            check(v4([10, 0, 0, 1], 444), remote, client_isn, cookie),
             None
         );
         assert_eq!(crate::metrics::SYN_COOKIES_OK.get(), 1);
@@ -442,34 +544,109 @@ mod tests {
 
         // Cookie прошлого периода принимается, позапрошлого — уже нет.
         crate::time::set(130_000_000 + 64_000_000);
-        assert_eq!(cookie_check(local, remote, client_isn, cookie), Some(1440));
+        assert_eq!(check(local, remote, client_isn, cookie), Some(1440));
         assert_eq!(crate::metrics::SYN_COOKIES_OK.get(), 2);
         crate::time::set(130_000_000 + 128_000_000);
-        assert_eq!(cookie_check(local, remote, client_isn, cookie), None);
+        assert_eq!(check(local, remote, client_isn, cookie), None);
         assert_eq!(crate::metrics::SYN_COOKIES_OK.get(), 2);
         assert_eq!(crate::metrics::SYN_COOKIES_BAD.get(), 11);
 
         // Cookie нечётного периода действует и в следующем, чётном.
         crate::time::set(3 * COOKIE_PERIOD_S * 1_000_000);
-        let odd = cookie_make(local, remote, client_isn, 536).unwrap();
+        let odd = make(local, remote, client_isn, 536).unwrap();
         assert_eq!(odd & 0x7, 0x4);
         crate::time::set(5 * COOKIE_PERIOD_S * 1_000_000 - 1);
-        assert_eq!(cookie_check(local, remote, client_isn, odd), Some(536));
+        assert_eq!(check(local, remote, client_isn, odd), Some(536));
         crate::time::set(5 * COOKIE_PERIOD_S * 1_000_000);
-        assert_eq!(cookie_check(local, remote, client_isn, odd), None);
+        assert_eq!(check(local, remote, client_isn, odd), None);
         crate::time::set(130_000_000);
-        assert!(cookie_make(local, remote, client_isn, 1440).is_some());
+        assert!(make(local, remote, client_isn, 1440).is_some());
 
         // Снятый режим: свежий cookie ещё принимается, после 2 периодов — нет.
         crate::net::tcp::set_cookie_ports(&[]);
         crate::time::set(130_000_000);
-        assert_eq!(cookie_check(local, remote, client_isn, cookie), Some(1440));
+        assert_eq!(check(local, remote, client_isn, cookie), Some(1440));
         assert_eq!(
-            cookie_check(v4([10, 0, 0, 1], 444), remote, client_isn, cookie),
+            check(v4([10, 0, 0, 1], 444), remote, client_isn, cookie),
             None
         );
         crate::time::set(130_000_000 + 2 * COOKIE_PERIOD_S * 1_000_000 + 1);
-        assert_eq!(cookie_check(local, remote, client_isn, cookie), None);
+        assert_eq!(check(local, remote, client_isn, cookie), None);
+    }
+
+    #[test]
+    fn cookie_returns_window_scale_and_sack_with_timestamp() {
+        let _guard = setup();
+        let local = v4([10, 0, 0, 1], 443);
+        let remote = v4([198, 51, 100, 7], 40000);
+        let client_isn = 0x1122_3344u32;
+        *COOKIE_SECRET.lock() = SECRETS;
+        crate::net::tcp::set_cookie_ports(&[443]);
+        let mut numbers = std::collections::BTreeSet::new();
+        // Часы меток переходят через ноль: сдвиг случайный.
+        for (shift, ms) in [(0, 130_000u64), (0, 130_031), (u32::MAX - 130_010, 130_012)] {
+            TS_SHIFT.store(shift, Ordering::Relaxed);
+            crate::time::set(ms * 1000);
+            for scale in (0..=14).map(Some).chain([None]) {
+                for sack in [false, true] {
+                    let options = stamped(scale, sack);
+                    let (number, tsval) = cookie_make(local, remote, client_isn, options).unwrap();
+                    numbers.insert(number);
+                    let behind = ts_clock().wrapping_sub(tsval);
+                    assert!(behind <= TS_MASK, "{options:?}: {behind}");
+                    let got = cookie_check(local, remote, client_isn, number, Some(tsval));
+                    assert_eq!(got, Some(options));
+                }
+            }
+        }
+        // Номер свой у каждого набора: подпись накрывает и биты метки.
+        assert_eq!(numbers.len(), 32);
+        // Масштаб сверх предела RFC 7323 не превращается в «не предложен».
+        let (number, tsval) = cookie_make(local, remote, client_isn, stamped(Some(15), true)).unwrap();
+        let got = cookie_check(local, remote, client_isn, number, Some(tsval));
+        assert_eq!(got, Some(stamped(Some(14), true)));
+        TS_SHIFT.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn cookie_check_rejects_changed_timestamp() {
+        let _guard = setup();
+        let local = v6([0x2001, 0xdb8, 0, 1, 0, 0, 0, 1], 443);
+        let remote = v6([0x2001, 0xdb8, 0, 2, 0, 0, 0, 7], 40000);
+        *COOKIE_SECRET.lock() = SECRETS;
+        crate::net::tcp::set_cookie_ports(&[443]);
+        crate::time::set(130_000_000);
+        let (number, tsval) = cookie_make(local, remote, 7, stamped(Some(7), true)).unwrap();
+        // Любые другие биты параметров, как и ACK без метки, — отказ.
+        for bits in 1..=TS_MASK {
+            assert_eq!(cookie_check(local, remote, 7, number, Some(tsval ^ bits)), None, "{bits:#x}");
+        }
+        assert_eq!(cookie_check(local, remote, 7, number, None), None);
+        assert_eq!(crate::metrics::SYN_COOKIES_BAD.get(), u64::from(TS_MASK) + 1);
+        assert_eq!(cookie_check(local, remote, 7, number, Some(tsval)), Some(stamped(Some(7), true)));
+        // SYN был без метки: метка в ACK прав не добавляет, какой бы ни была.
+        let (number, _) = cookie_make(local, remote, 7, plain(1460)).unwrap();
+        for echo in 0..=TS_MASK {
+            assert_eq!(cookie_check(local, remote, 7, number, Some(echo)), None);
+        }
+        assert_eq!(cookie_check(local, remote, 7, number, None), Some(plain(1460)));
+    }
+
+    #[test]
+    fn window_shift_fits_the_largest_buffer() {
+        for (buffer, shift) in [
+            (0, 0),
+            (65535, 0),
+            (65536, 1),
+            (256 * 1024, 3),
+            (2048 * 1024, 6),
+            (1 << 29, 14),
+            (1 << 30, 14),
+            (usize::MAX, 14),
+        ] {
+            assert_eq!(window_shift(buffer), shift, "{buffer}");
+        }
+        assert!(config::RX_WIDE <= usize::from(u16::MAX) << WINDOW_SHIFT);
     }
 
     #[test]

@@ -4,3 +4,5 @@ pub fn ssh_port() -> u16 {
 pub const MAX_CONNECTIONS: usize = 8;
 pub const CACHE_SIZE_MIB: usize = 32;
 pub const CACHE_READ_AHEAD_KIB: usize = 64;
+pub const RX_GROW: usize = 256 * 1024;
+pub const RX_WIDE: usize = 2048 * 1024;

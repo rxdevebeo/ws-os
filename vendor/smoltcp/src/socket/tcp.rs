@@ -685,15 +685,33 @@ pub(crate) fn drop_unmatched_syn(src: IpAddress, dst: IpAddress, port: u16) -> b
     SYN_DROP.0.get().is_some_and(|f| f(src, dst, port))
 }
 
+/// WSOS: что клиент предложил в SYN и что cookie обязан вернуть с его ACK.
+/// Масштаб окна и SACK запоминает метка времени: без меток (`timestamps`) их
+/// нет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SynOptions {
+    pub mss: u16,
+    pub window_scale: Option<u8>,
+    pub sack: bool,
+    pub timestamps: bool,
+}
+
 /// WSOS: SYN cookies (FAILURES С5). `make(локальный, удалённый, ISN клиента,
-/// MSS клиента)` — номер для SYN-ACK без сокета, пока порт выдаёт cookie;
-/// `None` — SYN идёт обычным путём, а без свободного сокета отбрасывается. `check(локальный, удалённый, ISN клиента, номер)` — MSS,
-/// если ACK подтверждает номер, выданный `make`: тогда свободный слушающий
-/// сокет порта принимает соединение без хранимого SYN.
+/// параметры SYN)` — номер для SYN-ACK без сокета и его метка времени, пока
+/// порт выдаёт cookie; `None` — SYN идёт обычным путём, а без свободного
+/// сокета отбрасывается. Метка уходит только клиенту с метками.
+/// `check(локальный, удалённый, ISN клиента, номер, вернувшаяся метка)` —
+/// параметры SYN, если ACK подтверждает номер и метку, выданные `make`: тогда
+/// свободный слушающий сокет порта принимает соединение без хранимого SYN.
 #[derive(Clone, Copy)]
 pub struct SynCookies {
-    pub make: fn(IpEndpoint, IpEndpoint, u32, u16) -> Option<u32>,
-    pub check: fn(IpEndpoint, IpEndpoint, u32, u32) -> Option<u16>,
+    pub make: fn(IpEndpoint, IpEndpoint, u32, SynOptions) -> Option<(u32, u32)>,
+    pub check: fn(IpEndpoint, IpEndpoint, u32, u32, Option<u32>) -> Option<SynOptions>,
+    /// Часы меток соединения, принятого с меткой: не отстают от меток `make`,
+    /// иначе клиент отбросит сегменты как старые (PAWS, RFC 7323).
+    pub clock: TcpTimestampGenerator,
+    /// Масштаб своего окна в SYN-ACK: сокета ещё нет, и он один для всех.
+    pub window_shift: u8,
 }
 
 struct CookieCell(core::cell::OnceCell<SynCookies>);
@@ -998,6 +1016,8 @@ pub struct Socket<'a> {
 
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
+    /// WSOS: the generator came with a SYN cookie and leaves with the connection.
+    cookie_timestamps: bool,
 
     /// 0 if not seen or timestamp not enabled
     last_remote_tsval: u32,
@@ -1122,6 +1142,7 @@ impl<'a> Socket<'a> {
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
             tsval_generator: None,
+            cookie_timestamps: false,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
 
@@ -1594,6 +1615,9 @@ impl<'a> Socket<'a> {
         self.sack_sent = [None; 2];
         self.rx_duplicate = None;
         self.last_remote_tsval = 0;
+        if mem::take(&mut self.cookie_timestamps) {
+            self.tsval_generator = None;
+        }
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
@@ -2874,21 +2898,41 @@ impl<'a> Socket<'a> {
         (ip_reply_repr, reply_repr)
     }
 
-    /// WSOS: SYN-ACK с номером-cookie, без сокета: без масштаба окна, SACK
-    /// и меток времени — их нечем запомнить.
+    /// WSOS: что в SYN клиента запомнит cookie. Без меток времени масштаб
+    /// окна и SACK запомнить нечем.
+    pub(crate) fn syn_options(repr: &TcpRepr) -> SynOptions {
+        let timestamps = repr.timestamp.is_some();
+        SynOptions {
+            mss: repr.max_seg_size.unwrap_or(DEFAULT_MSS as u16),
+            window_scale: repr.window_scale.filter(|_| timestamps),
+            sack: repr.sack_permitted && timestamps,
+            timestamps,
+        }
+    }
+
+    /// WSOS: SYN-ACK с номером-cookie `number` и меткой `tsval`, без сокета.
+    /// Масштаб окна, SACK и метка — только те, что вернёт `check`.
     pub(crate) fn cookie_reply(
         ip_repr: &IpRepr,
         repr: &TcpRepr,
-        cookie: u32,
+        (number, tsval): (u32, u32),
+        options: SynOptions,
+        window_shift: u8,
         mss: u16,
     ) -> (IpRepr, TcpRepr<'static>) {
         let (_, mut reply_repr) = Self::reply(ip_repr, repr);
         reply_repr.control = TcpControl::Syn;
-        reply_repr.seq_number = TcpSeqNumber(cookie as i32);
+        reply_repr.seq_number = TcpSeqNumber(number as i32);
         reply_repr.ack_number = Some(repr.seq_number + 1);
         reply_repr.window_len = COOKIE_WINDOW;
         reply_repr.max_seg_size = Some(mss);
-        // Длина — уже с опцией MSS.
+        reply_repr.window_scale = options.window_scale.map(|_| window_shift);
+        reply_repr.sack_permitted = options.sack;
+        reply_repr.timestamp = repr
+            .timestamp
+            .filter(|_| options.timestamps)
+            .map(|theirs| TcpTimestampRepr::new(tsval, theirs.tsval));
+        // Длина — уже с опциями.
         let ip_reply_repr = IpRepr::new(
             ip_repr.dst_addr(),
             ip_repr.src_addr(),
@@ -2900,7 +2944,7 @@ impl<'a> Socket<'a> {
     }
 
     /// WSOS: слушающий сокет принимает соединение по ACK на SYN cookie
-    /// (`mss` — из cookie): переходит в SYN-RECEIVED так, будто SYN-ACK с
+    /// (`options` — из cookie): переходит в SYN-RECEIVED так, будто SYN-ACK с
     /// номером `ack − 1` отправил он сам; сегмент затем обрабатывается как
     /// обычно (`process`) и переводит его в ESTABLISHED. `false` — сокет не
     /// слушает этот адрес и порт.
@@ -2909,7 +2953,8 @@ impl<'a> Socket<'a> {
         cx: &mut Context,
         ip_repr: &IpRepr,
         repr: &TcpRepr,
-        mss: u16,
+        options: SynOptions,
+        cookies: &SynCookies,
     ) -> bool {
         let Some(ack) = repr.ack_number else {
             return false;
@@ -2920,7 +2965,7 @@ impl<'a> Socket<'a> {
         if !self.listens_for(ip_repr, repr) {
             return false;
         }
-        self.set_peer_mss(mss);
+        self.set_peer_mss(options.mss);
         self.tuple = Some(Tuple {
             local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
             remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
@@ -2932,12 +2977,14 @@ impl<'a> Socket<'a> {
         // считались бы вне окна.
         self.remote_last_ack = Some(repr.seq_number);
         // Не больше свободного места в буфере сокета: окно cookie объявлено
-        // без сокета.
-        self.remote_last_win = COOKIE_WINDOW.min(self.rx_buffer.window().min(u16::MAX as usize) as u16);
-        self.remote_has_sack = false;
-        self.remote_win_scale = None;
-        self.remote_win_shift = 0;
-        self.tsval_generator = None;
+        // без сокета. В SYN-ACK оно без масштаба, а край окна считается с ним.
+        self.remote_win_shift = options.window_scale.map_or(0, |_| cookies.window_shift);
+        self.remote_last_win =
+            (usize::from(COOKIE_WINDOW).min(self.rx_buffer.window()) >> self.remote_win_shift) as u16;
+        self.remote_has_sack = options.sack;
+        self.remote_win_scale = options.window_scale;
+        self.tsval_generator = options.timestamps.then_some(cookies.clock);
+        self.cookie_timestamps = options.timestamps;
         self.set_state(State::SynReceived);
         self.timer.set_for_idle(cx.now(), self.keep_alive);
         true
@@ -4923,6 +4970,19 @@ mod test {
         payload_len: 20,
         hop_limit: 64,
     });
+    /// WSOS: cookie клиента без меток времени.
+    const COOKIE_OPTIONS: SynOptions = SynOptions {
+        mss: 1460,
+        window_scale: None,
+        sack: false,
+        timestamps: false,
+    };
+    const COOKIES: SynCookies = SynCookies {
+        make: |_, _, _, _| None,
+        check: |_, _, _, _, _| None,
+        clock: || 1000,
+        window_shift: 6,
+    };
     const SEND_TEMPL: TcpRepr<'static> = TcpRepr {
         src_port: REMOTE_PORT,
         dst_port: LOCAL_PORT,
@@ -5463,12 +5523,12 @@ mod test {
             ..SEND_TEMPL
         };
         s.set_listen_gate(Some(|_, _| false));
-        assert!(!s.socket.adopt_syn_cookie(&mut s.cx, &SEND_IP_TEMPL, &ack, 1460));
+        assert!(!s.socket.adopt_syn_cookie(&mut s.cx, &SEND_IP_TEMPL, &ack, COOKIE_OPTIONS, &COOKIES));
         s.set_listen_gate(None);
         s.set_listen_filter(Some(|_, _| false));
-        assert!(!s.socket.adopt_syn_cookie(&mut s.cx, &SEND_IP_TEMPL, &ack, 1460));
+        assert!(!s.socket.adopt_syn_cookie(&mut s.cx, &SEND_IP_TEMPL, &ack, COOKIE_OPTIONS, &COOKIES));
         s.set_listen_filter(None);
-        assert!(s.socket.adopt_syn_cookie(&mut s.cx, &SEND_IP_TEMPL, &ack, 1460));
+        assert!(s.socket.adopt_syn_cookie(&mut s.cx, &SEND_IP_TEMPL, &ack, COOKIE_OPTIONS, &COOKIES));
     }
 
     /// WSOS: MTU пути из ICMP уменьшает MSS и повторяет неподтверждённое
@@ -5663,6 +5723,115 @@ mod test {
         assert_eq!(s.listen(80), Err(ListenError::InvalidState));
     }
 
+    fn cookie_ack() -> TcpRepr<'static> {
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 100,
+            timestamp: Some(TcpTimestampRepr::new(500, 40)),
+            ..SEND_TEMPL
+        }
+    }
+
+    /// Адреса — как у `send`.
+    fn cookie_ip(repr: &TcpRepr) -> IpRepr {
+        IpReprIpvX(IpvXRepr {
+            src_addr: REMOTE_ADDR,
+            dst_addr: LOCAL_ADDR,
+            next_header: IpProtocol::Tcp,
+            payload_len: repr.buffer_len(),
+            hop_limit: 64,
+        })
+    }
+
+    /// WSOS: cookie вернул масштаб окна, SACK и метки — соединение работает с
+    /// ними, как обычное, а следующее на этом сокете их не наследует.
+    #[test]
+    fn test_syn_cookie_with_options() {
+        let mut s = socket_with_buffer_sizes(4096, 4096);
+        s.set_rx_grow(256 * 1024);
+        s.listen(LOCAL_PORT).unwrap();
+        let options = SynOptions {
+            mss: 1460,
+            window_scale: Some(7),
+            sack: true,
+            timestamps: true,
+        };
+        let ack = cookie_ack();
+        assert!(s.socket.adopt_syn_cookie(&mut s.cx, &cookie_ip(&ack), &ack, options, &COOKIES));
+        assert_eq!(usize::from(s.remote_last_win) << s.remote_win_shift, 4096);
+        send!(s, ack);
+        assert_eq!(s.state, State::Established);
+        // Окно клиента — 100 << 7, а не 100.
+        assert_eq!(s.remote_win_len, 12800);
+
+        // Дыра перед сегментом: ACK с блоком SACK, меткой и масштабом окна.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 10,
+                payload: &b"abc"[..],
+                timestamp: Some(TcpTimestampRepr::new(501, 40)),
+                ..ack
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 4096 >> 6,
+                sack_ranges: [
+                    Some(((REMOTE_SEQ + 11).0 as u32, (REMOTE_SEQ + 14).0 as u32)),
+                    None,
+                    None
+                ],
+                timestamp: Some(TcpTimestampRepr::new(1000, 501)),
+                ..RECV_TEMPL
+            })
+        );
+        // Ответ уходит дальше 100 байт, и на метку в сегменте оставлено место.
+        s.send_slice(&[0x5a; 2 * 1448]).unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 4096 >> 6,
+                payload: &[0x5a; 1460 - 12][..],
+                timestamp: Some(TcpTimestampRepr::new(1000, 501)),
+                ..RECV_TEMPL
+            }, TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 1448,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 4096 >> 6,
+                payload: &[0x5a; 1448][..],
+                timestamp: Some(TcpTimestampRepr::new(1000, 501)),
+                ..RECV_TEMPL
+            }]
+        );
+
+        s.abort();
+        s.set_state(State::Closed);
+        s.tuple = None;
+        s.listen(LOCAL_PORT).unwrap();
+        assert!(!s.timestamp_enabled());
+        assert_eq!(s.remote_win_scale, None);
+    }
+
+    /// WSOS: клиент без меток — прежнее соединение по cookie: без масштаба
+    /// окна, SACK и меток, что бы он ни прислал в ACK.
+    #[test]
+    fn test_syn_cookie_without_options() {
+        let mut s = socket_with_buffer_sizes(64, 4096);
+        s.set_rx_grow(256 * 1024);
+        s.listen(LOCAL_PORT).unwrap();
+        let ack = cookie_ack();
+        assert!(s.socket.adopt_syn_cookie(&mut s.cx, &cookie_ip(&ack), &ack, COOKIE_OPTIONS, &COOKIES));
+        send!(s, ack);
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.remote_win_len, 100);
+        assert_eq!((s.remote_win_shift, s.remote_last_win), (0, 4096));
+        assert!(!s.remote_has_sack && !s.timestamp_enabled());
+    }
+
     /// WSOS, аудит 16.12 (C1): соединение по SYN cookie с приёмным буфером
     /// меньше окна cookie. Данные сверх буфера раньше проходили проверку
     /// окна и роняли `enqueue_unallocated`.
@@ -5688,7 +5857,7 @@ mod test {
             hop_limit: 64,
         });
         let TestSocket { socket, cx } = &mut s;
-        assert!(socket.adopt_syn_cookie(cx, &ip_repr, &repr, 1460));
+        assert!(socket.adopt_syn_cookie(cx, &ip_repr, &repr, COOKIE_OPTIONS, &COOKIES));
         assert_eq!(socket.remote_last_win, 64);
         let _ = send(&mut s, Instant::from_millis(0), &repr);
         assert_eq!(s.state, State::Established);

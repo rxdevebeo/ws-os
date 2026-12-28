@@ -306,25 +306,50 @@ pub fn tcp_listen_drops_unspecified_src() {
 // WSOS: while a port hands out SYN cookies, a SYN gets one and leaves the
 // listening socket alone; the client that returns the cookie takes the socket.
 // A port without cookies and the kernel's own connections go the usual way.
+// The window scale and SACK are offered only to a client with timestamps: its
+// echo brings them back.
 #[test]
 #[cfg(all(feature = "alloc", feature = "medium-ip", feature = "socket-tcp", feature = "proto-ipv4"))]
 pub fn tcp_syn_cookie_before_listener() {
     use crate::socket::tcp;
+    use crate::wire::TcpTimestampRepr;
 
     const COOKIE_PORT: u16 = 4242;
     const COOKIE: i32 = 0x1234_5678;
+    const TSVAL: u32 = 777;
+    const FULL: tcp::SynOptions = tcp::SynOptions {
+        mss: 1460,
+        window_scale: Some(7),
+        sack: true,
+        timestamps: true,
+    };
+    const PLAIN: tcp::SynOptions = tcp::SynOptions {
+        window_scale: None,
+        sack: false,
+        timestamps: false,
+        ..FULL
+    };
     // One for the whole process: other tests do not use this port.
     let _ = tcp::set_syn_cookies(tcp::SynCookies {
-        make: |local, _, _, _| (local.port == COOKIE_PORT).then_some(COOKIE as u32),
-        check: |local, _, _, n| (local.port == COOKIE_PORT && n == COOKIE as u32).then_some(1460),
+        make: |local, _, _, options| {
+            assert!(options == FULL || options == PLAIN);
+            (local.port == COOKIE_PORT).then_some((COOKIE as u32, TSVAL))
+        },
+        check: |local, _, _, n, echo| {
+            (local.port == COOKIE_PORT && n == COOKIE as u32 && echo.is_none_or(|e| e == TSVAL))
+                .then_some(if echo.is_some() { FULL } else { PLAIN })
+        },
+        clock: || TSVAL + 1,
+        window_shift: 6,
     });
     let own = Ipv4Address::new(127, 0, 0, 1);
     let stranger = Ipv4Address::new(192, 0, 2, 7);
-    for (port, src_addr, cookie) in [
-        (COOKIE_PORT, stranger, true),
-        (1234, stranger, false),
-        (COOKIE_PORT, Ipv4Address::new(127, 0, 0, 2), false),
-        (COOKIE_PORT, own, false),
+    for (port, src_addr, cookie, stamps) in [
+        (COOKIE_PORT, stranger, true, false),
+        (COOKIE_PORT, stranger, true, true),
+        (1234, stranger, false, true),
+        (COOKIE_PORT, Ipv4Address::new(127, 0, 0, 2), false, true),
+        (COOKIE_PORT, own, false, true),
     ] {
         let (mut iface, mut sockets, _) = setup(Medium::Ip);
         let handle = sockets.add(tcp::Socket::new(
@@ -332,7 +357,8 @@ pub fn tcp_syn_cookie_before_listener() {
             tcp::SocketBuffer::new(vec![0; 64]),
         ));
         sockets.get_mut::<tcp::Socket>(handle).listen(port).unwrap();
-        let mut send = |sockets: &mut SocketSet, control, seq, ack_number| {
+        let mut send = |sockets: &mut SocketSet, control, seq, ack_number, tsecr| {
+            let syn = control == TcpControl::Syn;
             let tcp = TcpRepr {
                 src_port: 65000,
                 dst_port: port,
@@ -340,11 +366,11 @@ pub fn tcp_syn_cookie_before_listener() {
                 seq_number: TcpSeqNumber(seq),
                 ack_number,
                 window_len: 1024,
-                window_scale: None,
-                max_seg_size: None,
-                sack_permitted: false,
+                window_scale: syn.then_some(7),
+                max_seg_size: syn.then_some(1460),
+                sack_permitted: syn,
                 sack_ranges: [None, None, None],
-                timestamp: None,
+                timestamp: stamps.then_some(TcpTimestampRepr::new(9, tsecr)),
                 payload: &[],
             };
             let mut bytes = vec![0u8; tcp.buffer_len()];
@@ -364,19 +390,42 @@ pub fn tcp_syn_cookie_before_listener() {
             iface
                 .inner
                 .process_tcp(sockets, PacketMeta::default(), false, ip, &bytes)
-                .is_some()
+                .map(|packet| match packet.payload() {
+                    IpPayload::Tcp(tcp) => {
+                        assert_eq!(packet.ip_repr().payload_len(), tcp.buffer_len());
+                        (
+                            tcp.control,
+                            tcp.window_scale,
+                            tcp.sack_permitted,
+                            tcp.timestamp.map(|t| (t.tsval, t.tsecr)),
+                        )
+                    }
+                    _ => unreachable!(),
+                })
         };
-        let answered = send(&mut sockets, TcpControl::Syn, 0, None);
-        assert_eq!(answered, cookie, "{port} {src_addr}");
+        let answer = send(&mut sockets, TcpControl::Syn, 0, None, 0);
+        let expected = (
+            TcpControl::Syn,
+            stamps.then_some(6),
+            stamps,
+            stamps.then_some((TSVAL, 9)),
+        );
+        assert_eq!(answer, cookie.then_some(expected), "{port} {src_addr}");
         let state = sockets.get_mut::<tcp::Socket>(handle).state();
         if !cookie {
             assert_eq!(state, tcp::State::SynReceived, "{port} {src_addr}");
             continue;
         }
         assert_eq!(state, tcp::State::Listen);
-        send(&mut sockets, TcpControl::None, 1, Some(TcpSeqNumber(COOKIE + 1)));
-        let state = sockets.get_mut::<tcp::Socket>(handle).state();
-        assert_eq!(state, tcp::State::Established);
+        let ack = Some(TcpSeqNumber(COOKIE + 1));
+        if stamps {
+            let refused = send(&mut sockets, TcpControl::None, 1, ack, TSVAL + 1);
+            assert_eq!(refused.map(|r| r.0), Some(TcpControl::Rst));
+        }
+        send(&mut sockets, TcpControl::None, 1, ack, TSVAL);
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        assert_eq!(socket.state(), tcp::State::Established);
+        assert_eq!(socket.timestamp_enabled(), stamps);
     }
 }
 

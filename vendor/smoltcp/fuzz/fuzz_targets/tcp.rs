@@ -218,12 +218,28 @@ fn hooks() {
     });
     let _ = tcp::set_syn_drop_policy(|_, _, port| port == PORT);
     let _ = tcp::set_syn_cookies(tcp::SynCookies {
-        make: |a, b, isn, _| {
+        // Как в ядре: масштаб окна и SACK возвращает метка времени.
+        make: |a, b, isn, o| {
+            let ts = if o.timestamps {
+                32 | u32::from(o.window_scale.unwrap_or(15)) | u32::from(o.sack) << 4
+            } else {
+                0
+            };
             COOKIES
                 .with(std::cell::Cell::get)
-                .then(|| mix(a, b, isn) & !3)
+                .then(|| (mix(a, b, isn ^ ts) & !3, ts))
         },
-        check: |a, b, isn, cookie| (FRESH.with(std::cell::Cell::get) && cookie == mix(a, b, isn) & !3).then_some(1220),
+        check: |a, b, isn, cookie, echo| {
+            let ts = echo.map_or(0, |e| 32 | e & 31);
+            (FRESH.with(std::cell::Cell::get) && cookie == mix(a, b, isn ^ ts) & !3).then_some(tcp::SynOptions {
+                mss: 1220,
+                window_scale: (echo.is_some() && ts & 15 != 15).then_some((ts & 15) as u8),
+                sack: ts & 16 != 0,
+                timestamps: echo.is_some(),
+            })
+        },
+        clock: || 64,
+        window_shift: 6,
     });
     let _ = tcp::set_tx_buffer_hooks(tcp::TxBufferHooks {
         alloc: |n| Some(vec![0; n]),
@@ -284,6 +300,8 @@ impl World {
             SocketBuffer::new(vec![0; 8192]),
             SocketBuffer::new(vec![0; 8192]),
         );
+        // Каждый второй клиент — с метками времени.
+        s.set_tsval_generator((port % 2 == 0).then_some(|| 7));
         let to = if ipv6 { v6(1) } else { v4(1) };
         s.connect(self.client.iface.context(), (to, PORT), port)
             .unwrap();

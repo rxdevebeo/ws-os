@@ -419,8 +419,9 @@ class Lab:
                     conn.record(flags, seq, len(payload), False)
                     return
             conn.record(flags, seq, len(payload), True)
+            conn.options = body[20:(off >> 4) * 4]
             if flags & SYN:
-                conn.syn_options = body[20:(off >> 4) * 4]
+                conn.syn_options = conn.options
             conn.segment(seq, ack, flags, payload)
 
     def ping(self, src, count, dst=None):
@@ -1950,6 +1951,123 @@ class Burst(Conn):
             self.send_tcp(PSH | ACK, self.REQ)
 
 
+def tcp_options(raw):
+    """Опции TCP: вид -> данные."""
+    found = {}
+    while raw and raw[0]:
+        if raw[0] == 1:
+            raw = raw[1:]
+            continue
+        if len(raw) < 2 or not 2 <= raw[1] <= len(raw):
+            break
+        found[raw[0]] = raw[2:raw[1]]
+        raw = raw[raw[1]:]
+    return found
+
+
+class Modern(Conn):
+    """Клиент с метками времени, SACK и масштабом окна 7, как современная ОС.
+    Подтверждает сам: виден размер первой пачки ответа."""
+
+    MSS, SCALE, SACK_OK, SACK, STAMP = 2, 3, 4, 5, 8
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.hold_acks = True
+        self.tsval, self.echo = 1000, 0
+        self.bare = 0  # сегменты гостя без метки или с меткой старее прежней
+        self.sacked = False
+
+    def send_tcp(self, flags, payload=b"", options=None):
+        if options is None:
+            self.tsval += 1
+            options = struct.pack("!BBBBII", 1, 1, self.STAMP, 10, self.tsval, self.echo)
+            if flags & SYN:
+                options = struct.pack("!BBHBBBBBB", self.MSS, 4, 1460, self.SCALE, 3, 7, self.SACK_OK, 2, 1) + options[1:]
+                options += b"\0" * (-len(options) % 4)
+        super().send_tcp(flags, payload, options)
+
+    def syn(self):
+        self.send_tcp(SYN)
+        self.seq = (self.seq + 1) & 0xFFFFFFFF
+
+    def segment(self, seq, ack, flags, payload):
+        if not flags & RST:
+            seen = tcp_options(self.options)
+            stamp = seen.get(self.STAMP)
+            if stamp:
+                value = struct.unpack("!I", stamp[:4])[0]
+                self.bare += self.rcv_nxt is not None and (value - self.echo) & 0xFFFFFFFF >= 1 << 31
+                self.echo = value
+            else:
+                self.bare += 1
+            self.sacked |= self.SACK in seen
+        super().segment(seq, ack, flags, payload)
+
+
+def modern_by_cookie(lab, flood):
+    """Соединение по cookie с метками времени: масштаб окна и SACK действуют.
+    Что не так; None — всё верно."""
+    for n in range(20):
+        flood(300)
+        # Поле окна — 100: без масштаба это 100 байт, с ним — 12800.
+        lab.next_port += 1
+        c = Modern(lab, lab.client(233), lab.next_port, 100)
+        lab.conns[(c.src, c.port)] = c
+        c.syn()
+        lab.pump_until(lambda: c.rcv_nxt is not None or c.reset, 1.0)
+        # Обычный SYN-ACK сервера метки не несёт: порт вышел из режима cookie.
+        if c.rcv_nxt is not None and c.STAMP in tcp_options(c.syn_options):
+            break
+        c.close()
+    else:
+        return "SYN-ACK с cookie и меткой времени не получен"
+    offered = tcp_options(c.syn_options)
+    if c.SCALE not in offered or c.SACK_OK not in offered:
+        return f"в SYN-ACK нет масштаба окна или SACK: {sorted(offered)}"
+    # Подменённые масштаб, SACK и пропавшая метка соединения не открывают.
+    honest = c.echo
+    for forged in (honest ^ 1, honest ^ 0x10, None):
+        for _ in range(4):
+            if forged is None:
+                c.send_tcp(ACK, options=b"")
+            else:
+                c.echo = forged
+                c.send_tcp(ACK)
+            if lab.pump_until(lambda: c.reset, 1.0):
+                break
+        if not c.reset:
+            return f"на ACK с подменённой меткой {forged} нет RST"
+        c.reset = False
+    c.echo = honest
+    request = b"GET /BIG.BIN HTTP/1.1\r\nHost: wsos\r\n\r\n"
+    for _ in range(16):
+        c.send_tcp(PSH | ACK, request)
+        if lab.pump_until(lambda: c.reset or len(c.data) > 1000, 1.0):
+            break
+    c.seq = (c.seq + len(request)) & 0xFFFFFFFF
+    first, c.established = len(c.data), True
+    if c.reset or first <= 1000:
+        return f"первая пачка ответа {first} байт (RST {c.reset}): масштаб окна клиента не действует"
+    # Сегмент через дыру: гость сообщает о нём блоком SACK.
+    keep, c.seq = c.seq, (c.seq + 10) & 0xFFFFFFFF
+    for _ in range(4):
+        c.send_tcp(PSH | ACK, b"later")
+        if lab.pump_until(lambda: c.sacked, 1.0):
+            break
+    c.seq = keep
+    window = c.peer_window << offered[c.SCALE][0]
+    bare, sacked = c.bare, c.sacked
+    c.close()
+    if not sacked:
+        return "на сегмент через дыру нет блока SACK"
+    if bare:
+        return f"сегментов без метки или с меткой из прошлого: {bare}"
+    if not 1024 <= window <= 1 << 22:
+        return f"окно гостя {window} байт"
+    return None
+
+
 def synflood(lab):
     """SYN-флуд с подменой адресов на сервер ядра (FAILURES С5): пул забит
     полуоткрытыми, порт переходит в режим SYN cookies; честный клиент
@@ -2105,6 +2223,12 @@ def synflood(lab):
           f"288 соединений пачками по 12 с адреса: ответ {served}, отказ {refused}, зависших нет",
           f"зависло {stuck} из 288 (ответ {served}, отказ {refused})")
 
+    flood(2000)
+    wrong = modern_by_cookie(lab, flood)
+    check(wrong is None,
+          "соединение по cookie с метками времени: масштаб окна и SACK действуют, подменённая метка — RST",
+          f"соединение по cookie с метками времени: {wrong}")
+
     # Клиент забыл соединение (сон, перезапуск, NAT) и открывает новое с того же
     # порта: на SYN сервер отвечает ACK прежнего соединения, клиент — RST, и
     # повторный SYN проходит. Молчание держало бы его до закрытия старого.
@@ -2146,7 +2270,7 @@ def synflood(lab):
     # Два порта в режиме cookie, дальше флуд только на 8080: второй порт (22)
     # обязан выйти из режима сам. До 28 декабря 2026 cookie считались по всем
     # портам вместе, и чужой флуд держал его в режиме без конца. Видно по
-    # SYN-ACK: в cookie масштаба окна нет, обычный отвечает на предложенный.
+    # SYN-ACK: клиенту без меток времени cookie масштаба окна не даёт, обычный отвечает на предложенный.
     def by_cookie_on(port):
         """Отвечает ли порт номером-cookie; None — ответа нет."""
         for _ in range(4):
