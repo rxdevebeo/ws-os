@@ -447,13 +447,18 @@ pub fn longest_answer_ms() -> u64 {
         Some(ms) => return ms.max(config::GATEWAY_DEADLINE_MS),
         None => config::GATEWAY_DEADLINE_MS,
     };
+    all.max(longest_route_ms())
+}
+
+/// Наибольший `proxy_read_timeout` манифеста, мс; 0 — нет ни одного.
+fn longest_route_ms() -> u64 {
     let routes = crate::apps::get()
         .iter()
         .flat_map(|m| &m.servers)
         .flat_map(|s| s.locations.iter().map(|l| &l.directives).chain([&s.directives]))
         .filter_map(|d| d.proxy_read_timeout_ms)
         .max();
-    all.max(routes.unwrap_or(0).into())
+    routes.unwrap_or(0).into()
 }
 
 fn counter(metric: Metric) -> &'static metrics::Counter {

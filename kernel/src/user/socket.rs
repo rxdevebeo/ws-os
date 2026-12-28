@@ -649,6 +649,13 @@ impl Socket {
         self.lease.lock().as_ref().map(ring3::Lease::client)
     }
 
+    /// Процесс читает или пишет: о клиенте этого сокета он помнит.
+    pub fn client_moved(&self) {
+        if let Some(lease) = self.lease.lock().as_ref() {
+            lease.moved();
+        }
+    }
+
     /// Соединение клиента — назад ядру (вместо канала `None` — оно по TCP);
     /// сокет остаётся закрытым. Последнее — байты, которых процесс не прочёл.
     pub fn take_client(&self) -> Option<(ring3::Lease, Option<pipe::End>, Vec<u8>)> {

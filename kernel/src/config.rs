@@ -472,6 +472,13 @@ pub const GATEWAY_RESPONSE_TIMEOUT_MS: u64 = match option_env!("WSOS_GATEWAY_RES
     Some(s) => crate::smp::parse_u64(s),
     None => 60_000,
 };
+/// Молчание, после которого запрос считается забытым процессом HTTP, мс;
+/// обычно выводится из сроков манифеста. `WSOS_GATEWAY_LOST_MS` при сборке —
+/// для `tools/test-lost-request.sh`.
+pub const GATEWAY_LOST_MS: Option<u64> = match option_env!("WSOS_GATEWAY_LOST_MS") {
+    Some(s) => Some(crate::smp::parse_u64(s)),
+    None => None,
+};
 /// Срок ответа программы без `gateway_deadline_ms` в манифесте, мс
 /// (`X-WSOS-Deadline`; 0 в манифесте — без срока).
 pub const GATEWAY_DEADLINE_MS: u64 = 30_000;

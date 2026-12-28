@@ -122,6 +122,8 @@ pub static GW_REQUESTS: Counter = Counter::new();
 pub static GW_HTTP_STARTS: Counter = Counter::new();
 /// Процесс HTTP не брал ждущих событий и был убит.
 pub static GW_HTTP_HUNG: Counter = Counter::new();
+/// Запросы, которые процесс HTTP забыл: место у программы вернуло ядро.
+pub static GW_HTTP_LOST: Counter = Counter::new();
 /// Его страницы: в `user_pages` они тоже входят.
 pub static GW_HTTP_PAGES: Counter = Counter::new();
 pub static GW_TRACE_SUPPRESSED: Counter = Counter::new();
@@ -755,6 +757,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("gw_requests", &GW_REQUESTS),
     ("gw_http_starts", &GW_HTTP_STARTS),
     ("gw_http_hung", &GW_HTTP_HUNG),
+    ("gw_http_lost", &GW_HTTP_LOST),
     ("gw_http_pages", &GW_HTTP_PAGES),
     ("gw_trace_suppressed", &GW_TRACE_SUPPRESSED),
     ("gw_rejected", &GW_REJECTED),

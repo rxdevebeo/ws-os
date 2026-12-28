@@ -67,6 +67,8 @@ pub struct Slot {
     unix_base_ms: AtomicU64,
     /// Сколько раз процесс забирал события.
     asked: AtomicU32,
+    /// Сколько запросов забыл процесс ([`forgotten`]).
+    lost: AtomicU32,
 }
 
 /// Процессов HTTP. `WSOS_HTTP_PROCS=N` при сборке — `N`.
@@ -87,6 +89,7 @@ static SLOTS: [Slot; PROCS] = [const {
         open: AtomicU32::new(0),
         unix_base_ms: AtomicU64::new(0),
         asked: AtomicU32::new(0),
+        lost: AtomicU32::new(0),
     }
 }; PROCS];
 
@@ -302,6 +305,7 @@ pub fn transfer(
     let Some(files::FileKind::Socket(socket)) = file.as_ref().map(|f| &f.kind) else {
         return Some(-EBADF);
     };
+    socket.client_moved();
     let mut buffer = SLOTS[proc.http_slot()].buffer.lock();
     if buffer.is_empty() {
         *buffer = crate::memory::try_zeroed(ring3::MAX_IO)?;
@@ -354,6 +358,9 @@ pub struct Client {
     closer: IrqMutex<Option<Waker>>,
     /// С какого момента у соединения нет запроса, мкс (0 — он есть).
     idle_us: AtomicU64,
+    /// Когда процесс в последний раз делал что-то с этим соединением, мкс;
+    /// `u64::MAX` — его ведёт ядро ([`tunnel`]).
+    moved_us: AtomicU64,
     /// [`Item::Loaded`] уже в очереди.
     loaded: AtomicBool,
     state: IrqMutex<State>,
@@ -377,6 +384,8 @@ struct State {
     portion: Option<Portion>,
     /// Какую порцию читает задача ([`load`]): она у клиента одна.
     loading: Option<Wanted>,
+    /// Тестовая сборка: о допуске этого запроса процесс не узнает.
+    lose: bool,
 }
 
 /// Файл и байты, которые нужны клиенту.
@@ -411,6 +420,11 @@ pub struct Lease(Arc<Client>);
 impl Lease {
     pub fn client(&self) -> Arc<Client> {
         self.0.clone()
+    }
+
+    /// Процесс помнит об этом соединении.
+    pub fn moved(&self) {
+        self.0.moved();
     }
 }
 
@@ -483,9 +497,14 @@ impl Client {
             closed: AtomicBool::new(false),
             closer: IrqMutex::new("http client closer", None),
             idle_us: AtomicU64::new(time::uptime_us()),
+            moved_us: AtomicU64::new(time::uptime_us()),
             loaded: AtomicBool::new(false),
             state: IrqMutex::new("http client", State::default()),
         }
+    }
+
+    fn moved(&self) {
+        self.moved_us.store(time::uptime_us(), Ordering::Relaxed);
     }
 
     fn home(&self) -> &'static Slot {
@@ -555,15 +574,86 @@ async fn serve(
     client.state.lock().program = program;
     socket.lease(Lease(client.clone()));
     let file = files::nonblocking_socket(socket);
+    let held = Arc::downgrade(&file);
     SLOTS[slot].post(Item::Client(file, client.clone()));
     let closed = raised(&client.closed, &client.closer);
-    match tcp {
-        Some(handle) => {
-            select(closed, watch(&client, handle)).await;
-            raised(&client.closed, &client.closer).await;
+    let watched = async {
+        match tcp {
+            Some(handle) => watch(&client, handle).await,
+            None => core::future::pending().await,
         }
-        None => closed.await,
+    };
+    let lost = select(closed, select(watched, forgotten(&client))).await;
+    if matches!(lost, Either::Second(Either::Second(()))) {
+        match tcp {
+            Some(handle) => tcp::with_socket(handle, |s| s.abort()),
+            None => {
+                if let Some(files::FileKind::Socket(s)) = held.upgrade().as_ref().map(|f| &f.kind) {
+                    s.with_pipe(pipe::End::reset);
+                }
+            }
+        }
     }
+    // Дескриптор закрывает только сам процесс: номер, отобранный у него,
+    // достался бы другому соединению.
+    raised(&client.closed, &client.closer).await;
+}
+
+/// Дольше этого живой процесс о соединении с запросом не молчит: каждое его
+/// ожидание короче. Запас — на несколько ожиданий подряд.
+fn longest_silence_ms() -> u64 {
+    if let Some(ms) = config::GATEWAY_LOST_MS {
+        return ms;
+    }
+    const SLACK_MS: u64 = 120_000;
+    let answer = match super::set_deadline_ms() {
+        Some(0) => wsos_gateway::WAIT_MOST_MS,
+        Some(ms) => ms,
+        None => config::GATEWAY_DEADLINE_MS,
+    };
+    answer
+        .max(super::longest_route_ms())
+        .max(config::GATEWAY_RESPONSE_TIMEOUT_MS)
+        .max(config::GATEWAY_WEBSOCKET_IDLE_MS)
+        + SLACK_MS
+}
+
+/// Ждёт, пока процесс не забудет запрос `client`: от разбора до итога он
+/// молчит дольше любого своего срока. Места запроса отпускает само ядро —
+/// иначе у программы их становилось бы меньше до перезапуска процесса.
+async fn forgotten(client: &Client) {
+    // Предел перебирает маршруты манифеста: считается, только когда пора.
+    let mut limit = longest_silence_ms();
+    loop {
+        let quiet = |client: &Client| match client.idle_us.load(Ordering::Relaxed) {
+            0 => {
+                let moved = client.moved_us.load(Ordering::Relaxed);
+                time::uptime_us().saturating_sub(moved) / 1000
+            }
+            _ => 0,
+        };
+        if quiet(client) >= limit {
+            limit = longest_silence_ms();
+            if quiet(client) >= limit {
+                break;
+            }
+        }
+        crate::timer::sleep_ms((limit - quiet(client).min(limit)).clamp(1_000, 60_000)).await;
+    }
+    metrics::GW_HTTP_LOST.inc();
+    client.home().lost.fetch_add(1, Ordering::Relaxed);
+    stop_waiting(client);
+    let (request, slot) = {
+        let mut state = client.state.lock();
+        (state.request.take(), state.slot.take())
+    };
+    let target = request.as_ref().map_or(0, |r| r.target);
+    drop((request, slot));
+    log!(
+        "gateway",
+        "ERROR: HTTP process forgot a request to port {target}: no step for {} s, connection dropped",
+        limit / 1000
+    );
 }
 
 /// Сбрасывает соединение, которое держит место зря: молчит между запросами,
@@ -616,16 +706,25 @@ pub fn supervise() {
 /// Столько секунд подряд процесс не берёт ждущих событий — он завис.
 const HUNG_S: u32 = 30;
 
-/// Ждёт, пока процесс места перестанет брать события. Счёт — своими
-/// секундами, а не часами: пауза всей машины зависанием не выглядит.
-async fn hung(slot: &Slot) {
+/// После стольких забытых запросов процесс перезапускается: место
+/// обработчика и память каждого возвращаются только с ним.
+const LOST_MOST: u32 = 8;
+
+/// Ждёт, пока процесс места перестанет брать события или забудет слишком много
+/// запросов; ответ — причина. Счёт — своими секундами, а не часами: пауза всей
+/// машины зависанием не выглядит.
+async fn hung(slot: &Slot) -> &'static str {
     let (mut asked, mut still) = (slot.asked.load(Ordering::Relaxed), 0);
     while still < HUNG_S {
         crate::timer::sleep_ms(1_000).await;
+        if slot.lost.load(Ordering::Relaxed) >= LOST_MOST {
+            return "forgets requests";
+        }
         let now = slot.asked.load(Ordering::Relaxed);
         still = if now == asked && slot.has_items() { still + 1 } else { 0 };
         asked = now;
     }
+    "takes no events"
 }
 
 /// Держит процесс места `i` запущенным: вместо упавшего или зависшего — новый.
@@ -639,6 +738,7 @@ async fn supervise_one(i: usize) {
             Ok(proc) => {
                 metrics::GW_HTTP_STARTS.inc();
                 *slot.process.lock() = Arc::downgrade(&proc);
+                slot.lost.store(0, Ordering::Relaxed);
                 slot.alive.store(true, Ordering::Relaxed);
                 // Пока живых не было, соединения ждали в очередях всех мест.
                 for other in (0..PROCS).filter(|&o| !SLOTS[o].alive.load(Ordering::Relaxed)) {
@@ -647,9 +747,9 @@ async fn supervise_one(i: usize) {
                 // Порт мог открыться, пока процесс запускался.
                 crate::user::widen_http(&proc);
                 let finished = select(proc.finished(), hung(slot)).await;
-                if matches!(finished, Either::Second(())) {
+                if let Either::Second(why) = finished {
                     metrics::GW_HTTP_HUNG.inc();
-                    log!("gateway", "ERROR: HTTP process takes no events for {HUNG_S} s: killing it");
+                    log!("gateway", "ERROR: HTTP process {why}: killing it");
                     proc.kill();
                 }
                 let code = proc.finished().await;
@@ -840,6 +940,7 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
     let Some(client) = socket.client() else {
         return (-EBADF, 0);
     };
+    client.moved();
     let ret = match op {
         Op::Proxied => {
             let mut g = Get(buf);
@@ -904,12 +1005,18 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             {
                 proc.kill();
             }
+            // И запрос, который он забывает: событие о допуске не приходит.
+            if config::TEST_ROUTES {
+                let ask = Begin::get(&buf[..buf.len().min(a as usize)]);
+                client.state.lock().lose = ask.is_some_and(|b| b.target == b"/test/lose-http");
+            }
             let Some(begun) = buf.get(..a as usize).and_then(Begin::get).map(|b| begin(&client, &b)) else {
                 return (-EINVAL, 0);
             };
             return (0, put(buf, &|p| begun.put(p)));
         }
         Op::Open => match open(&client, a as u16, a & ring3::UPLOAD != 0) {
+            Some(_) if config::TEST_ROUTES && client.state.lock().lose => -EINPROGRESS,
             Some(result) => return (0, put(buf, &|p| result.put(p))),
             None => -EINPROGRESS,
         },
@@ -1596,6 +1703,7 @@ fn tunnel(proc: &Process, client: &Arc<Client>, socket: &Socket, up: u64) -> i64
     end.settle();
     // Молчание туннеля считает он сам: `finish` перед ним отметил соединение
     // простаивающим, и `watch` вытеснил бы живой WebSocket.
+    client.moved_us.store(u64::MAX, Ordering::Relaxed);
     client.idle_us.store(0, Ordering::Relaxed);
     let tcp = client.tcp;
     crate::executor::spawn_from_any(async move {

@@ -106,6 +106,7 @@ cpu-budget    full   partial  P12        tools/test-cpu-budget.sh
 fault-budget  full   partial  P12        tools/test-fault-budget.sh
 dead-neighbours full partial  P12        tools/test-dead-neighbours.sh
 loop-crowd    full   partial  P12        tools/test-loop-crowd.sh
+lost-request  full   partial  P12        tools/test-lost-request.sh
 busy-neighbours full partial  P12        tools/test-busy-neighbours.sh
 keepalive     full   partial  T1         tools/test-keepalive.sh
 proxies       full   partial  T2,T3      tools/test-proxies.sh

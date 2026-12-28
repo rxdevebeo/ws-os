@@ -168,7 +168,10 @@ restarts when they begin, not when they succeed. Each one ends as one of three:
 `gw_instance_restart_ready` (the new instance answers), `gw_instance_restart_failed` (it
 was not ready in `start_timeout_s`) or `gw_instance_restart_quarantined` (the program
 got into quarantine). `gw_http_hung` counts the gateway process itself: if it takes no
-work for 30 seconds, the kernel starts a new one.
+work for 30 seconds or loses eight requests, the kernel starts a new one. `gw_http_lost`
+counts the lost requests. The gateway did nothing with such a request for longer than any
+of its timeouts, so the kernel closes the connection and frees its place in the program.
+Both counters should stay at 0.
 
 Useful alerts: `up == 0`, more 5xx, restarts of programs, the volume above 80 %, a
 certificate with less than 14 days, no backup for a day (`vol_export_time_seconds`).
