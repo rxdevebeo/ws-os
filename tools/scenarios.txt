@@ -30,6 +30,7 @@ db-load       full   data     -          tools/test-db.sh big cache copy
 db-cut        full   data     -          tools/test-db.sh cut
 db-power      full   data     -          tools/test-db.sh power
 volume-full   full   data     -          tools/test-volume-full.sh
+rename-dir    full   data     -          tools/test-rename-dir.sh
 volume-damaged full  data     -          tools/test-volume-damaged.sh
 migrate       full   data     O9         tools/test-migrate.sh
 machine-faults full  data     -          tools/test-machine-faults.sh
