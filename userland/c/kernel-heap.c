@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -119,10 +120,42 @@ static void names(void) {
     if (made > 16384 / 15) die("too many long names");
 }
 
+// Отображение держит файл, у которого нет уже ни имени, ни дескриптора: такие
+// файлы записаны на программу, и munmap запись снимает.
+static void *deleted(int shared) {
+    int fd = open("/tmp/mapped", O_CREAT | O_RDWR, 0600);
+    if (fd < 0) die("open in /tmp");
+    void *p = mmap(NULL, 4096, PROT_READ, shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+    int e = errno;
+    if (close(fd) || unlink("/tmp/mapped")) die("close and unlink");
+    errno = e;
+    return p;
+}
+
+static void mapped(void) {
+    enum { MOST = 12000 };
+    static void *maps[MOST];
+    int made[2];
+    for (int round = 0; round < 2; round++) {
+        int n = 0;
+        while (n < MOST && (maps[n] = deleted((n + round) % 2)) != MAP_FAILED) n++;
+        if (n < MOST && errno != ENOMEM) die("mmap");
+        made[round] = n;
+        // Обычной программе предел не мешает.
+        if (n < 1500) die("too few mappings");
+        while (n > 0)
+            if (munmap(maps[--n], 4096)) die("munmap");
+    }
+    printf("mapped: %d, then %d\n", made[0], made[1]);
+    if (made[0] == MOST) die("mappings of deleted files are not charged");
+    if (made[1] + 200 < made[0]) die("munmap does not return the charge");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     waiters();
     links();
+    mapped();
     names();
     puts("done");
     sleep(100000);

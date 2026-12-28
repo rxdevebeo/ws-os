@@ -46,6 +46,15 @@ pub const LOW_TOP: u64 = 1 << 31;
 /// Предел областей процесса (Vec в куче ядра, ~48 байт на область). Вызов,
 /// после которого их стало бы больше, — ENOMEM, как `vm.max_map_count` в Linux.
 pub const MAX_VMAS: usize = 16384;
+/// Столько областей процесс держит без записи на его кучу ядра за файлы под
+/// ними; дальше каждое новое отображение файла в памяти записано на него
+/// ([`FileCharge`]). Как первые дескрипторы: обычной программе хватает.
+pub const FREE_VMAS: usize = 1024;
+
+/// Запись на программу за объект файла, который держит отображение: после
+/// `close` и `unlink` файл не числится больше ни за кем, и программа копила бы
+/// такие без предела. Одна на все части разрезанного отображения.
+pub type FileCharge = Option<Arc<super::budget::Charge>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmError {
@@ -177,7 +186,7 @@ pub enum Backing {
     /// такой файл открыт только на чтение, и `mprotect` права записи не даст.
     Data(super::files::Data, bool),
     /// Файл в памяти, MAP_PRIVATE: копия страницы при первом обращении.
-    Private(Arc<MemFile>),
+    Private(Arc<MemFile>, FileCharge),
     /// Файл в памяти, MAP_SHARED: отображаются сами кадры файла, запись
     /// видна в файле и другим отображениям.
     Shared(SharedMap),
@@ -188,12 +197,17 @@ pub enum Backing {
 /// `writable` — файл открыт на запись: только тогда `mprotect` может
 /// добавить отображению право записи. Последнее — кто платит за дыры файла,
 /// если не его владелец.
-pub struct SharedMap(Arc<MemFile>, bool, Option<Reader>);
+pub struct SharedMap(Arc<MemFile>, bool, Option<Reader>, FileCharge);
 
 impl SharedMap {
-    pub fn new(file: Arc<MemFile>, writable: bool, payer: Option<Reader>) -> Self {
+    pub fn new(
+        file: Arc<MemFile>,
+        writable: bool,
+        payer: Option<Reader>,
+        charge: FileCharge,
+    ) -> Self {
         file.map_added();
-        Self(file, writable, payer)
+        Self(file, writable, payer, charge)
     }
 
     fn frame(&self, index: u64) -> Option<u64> {
@@ -203,7 +217,7 @@ impl SharedMap {
 
 impl Clone for SharedMap {
     fn clone(&self) -> Self {
-        Self::new(self.0.clone(), self.1, self.2.clone())
+        Self::new(self.0.clone(), self.1, self.2.clone(), self.3.clone())
     }
 }
 
@@ -214,7 +228,7 @@ impl Backing {
             (Backing::Data(a, x), Backing::Data(b, y)) => {
                 x == y && core::ptr::eq(a.bytes(), b.bytes())
             }
-            (Backing::Private(a), Backing::Private(b)) => Arc::ptr_eq(a, b),
+            (Backing::Private(a, _), Backing::Private(b, _)) => Arc::ptr_eq(a, b),
             (Backing::Shared(a), Backing::Shared(b)) => a.1 == b.1 && Arc::ptr_eq(&a.0, &b.0),
             _ => false,
         }
@@ -226,7 +240,7 @@ impl Source for Backing {
     fn may_write(&self) -> bool {
         match self {
             Backing::Data(_, writable) => *writable,
-            Backing::Private(_) => true,
+            Backing::Private(..) => true,
             Backing::Shared(map) => map.1,
         }
     }
@@ -543,6 +557,11 @@ impl AddressSpace {
 
     pub fn vmas(&self) -> impl DoubleEndedIterator<Item = &Vma> + Clone {
         self.vmas.iter()
+    }
+
+    /// Пора ли записывать отображения файлов на процесс ([`FREE_VMAS`]).
+    pub fn charges_files(&self) -> bool {
+        self.vmas.len() >= FREE_VMAS
     }
 
     /// Областей осталось меньше, чем может понадобиться одному вызову:
@@ -956,7 +975,7 @@ impl AddressSpace {
     pub fn maps_written_file(&self, p: Pages) -> bool {
         self.vmas
             .within(p.start(), p.end())
-            .any(|a| matches!(a.file, Some((Backing::Private(_) | Backing::Shared(_), _))))
+            .any(|a| matches!(a.file, Some((Backing::Private(..) | Backing::Shared(_), _))))
     }
 
     /// Есть ли в `p` отображение самого файла, который переживёт программу.
@@ -1326,7 +1345,7 @@ impl AddressSpace {
                             dst[..n].copy_from_slice(&bytes[from..from + n]);
                         }
                     }
-                    Some((Backing::Private(file), off)) => file.copy_page(off / PAGE_SIZE, dst),
+                    Some((Backing::Private(file, _), off)) => file.copy_page(off / PAGE_SIZE, dst),
                     _ => {}
                 }
                 (frame, prot_flags(prot), true)

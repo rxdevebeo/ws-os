@@ -427,12 +427,12 @@ pub fn map(space: &mut AddressSpace) -> Result<u64, VmError> {
     space.add_vma_file(
         vvar,
         read,
-        Some((Backing::Shared(SharedMap::new(file.clone(), false, None)), 0)),
+        Some((Backing::Shared(SharedMap::new(file.clone(), false, None, None)), 0)),
     )?;
     space.add_vma_file(
         elf,
         exec,
-        Some((Backing::Shared(SharedMap::new(file, false, None)), PAGE_SIZE)),
+        Some((Backing::Shared(SharedMap::new(file, false, None, None)), PAGE_SIZE)),
     )?;
     Ok(elf.start())
 }

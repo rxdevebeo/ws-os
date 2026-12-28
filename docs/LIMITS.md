@@ -39,6 +39,7 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
 | Servers, locations | 256, 512 |
 | Threads of a process | 256 |
 | Open files of a process | 4096 |
+| Memory areas of a process | 16,384. After the first 1024, every new mapping of a file in `/data` or `/tmp` takes 512 bytes of `kernel_heap_kib` |
 | `/data` and `/tmp` together | A quarter of memory |
 | Snapshots of `/data` | 16 |
 | Names in `/db` | 65,536, fewer below 1 GiB of memory; a path longer than 256 bytes counts as several |

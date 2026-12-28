@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Программа не копит кучу ядра (userland/c/kernel-heap.c): подписки
-# завершившихся потоков, блоки символических ссылок одной фиксации и длинные
-# имена в /db. На машине с 256 МиБ памяти куча ядра — до 32 МиБ.
+# завершившихся потоков, блоки символических ссылок одной фиксации, удалённые
+# файлы под отображениями и длинные имена в /db. На машине с 256 МиБ памяти куча ядра — до 32 МиБ.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/qemu-server.sh
@@ -40,7 +40,7 @@ for ((i = 0; i < 1200; i++)); do
 done
 ((i < 1200)) || fail "программа не дошла до конца: $(said | tail -1)"
 curl --silent --fail --max-time 10 "$url/healthz" >/dev/null || fail "/healthz"
-echo "ok   kernel-heap: $(said | grep "^waiters\|^links\|^names" | paste -sd';'); куча ядра $((before >> 10)) → $((waited >> 10)) КиБ, пик $(($(metric heap_peak) >> 10)) КиБ"
+echo "ok   kernel-heap: $(said | grep "^waiters\|^links\|^mapped\|^names" | paste -sd';'); куча ядра $((before >> 10)) → $((waited >> 10)) КиБ, пик $(($(metric heap_peak) >> 10)) КиБ"
 kill -9 "$qemu"
 wait "$qemu" 2>/dev/null || true
 rm -rf -- "$work"

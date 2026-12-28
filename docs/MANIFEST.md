@@ -175,7 +175,7 @@ Without `outbound` a program connects nowhere. The rules are in
 | `data_mib`, `data_files`, `tmp_mib`, `files_mib`, `db_mib` | Writing returns "no space" |
 | `outbound_conns`, `outbound_conns_min` | The connection is refused |
 | `outbound_kib_s`, `response_kib_s` | Sending slows down |
-| `kernel_heap_kib` | No new sockets: raise it for thousands of connections |
+| `kernel_heap_kib` | No new sockets, and `mmap` of a file fails: raise it for thousands of connections or mapped files |
 
 Defaults suit one program on a small machine. With several programs set at least
 `memory_mib`, so that the shares are yours. The sum must leave room for the

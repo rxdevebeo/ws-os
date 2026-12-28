@@ -2902,6 +2902,12 @@ pub fn ioctl(t: &mut Thread, fd: u64, cmd: u64, arg: u64) -> i64 {
     }
 }
 
+/// Запись за файл, который будет держать новое отображение.
+fn map_charge(t: &Thread) -> Result<super::vm::FileCharge, i64> {
+    let due = t.proc.space.lock().charges_files();
+    due.then(|| charge(t, 0).map(Arc::new)).transpose()
+}
+
 /// Источник страниц для отображения файла в память (mmap). `shared` —
 /// MAP_SHARED, `write` — PROT_WRITE.
 pub fn mmap_source(
@@ -2939,9 +2945,10 @@ pub fn mmap_source(
                     m.reader(area, policy.data_read_only, &t.proc.tmp)
                 }
             };
-            Ok((Backing::Shared(SharedMap::new(m.clone(), writable, payer)), None))
+            let map = SharedMap::new(m.clone(), writable, payer, map_charge(t)?);
+            Ok((Backing::Shared(map), None))
         }
-        FileKind::Mem(m) => Ok((Backing::Private(m.clone()), None)),
+        FileKind::Mem(m) => Ok((Backing::Private(m.clone(), map_charge(t)?), None)),
         _ => Err(-ENODEV),
     }
 }
