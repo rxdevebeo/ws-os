@@ -697,7 +697,7 @@ pub fn init() {
         return;
     }
     // Загрузка, оборванная перезагрузкой.
-    s.drop_new();
+    let _ = s.drop_new(usize::MAX);
     log!(
         "db",
         "{}: generation {}, {} files, {} of {} MiB used, cache {} MiB, mounted on {MOUNT}",

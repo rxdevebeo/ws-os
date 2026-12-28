@@ -377,6 +377,41 @@ EOF
     [[ $out != *"#new"* ]] || fail "остатки загрузки: $out"
     clean
     echo "ok   загрузка без --replace не трогает файлы, появившиеся за её время"
+
+    # Тысячи имён: оборванная загрузка убирает за собой, следующая не ждёт, а
+    # время файлов — из архива.
+    python3 -I - "$work/many.tar" <<'EOF'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as t:
+    for i in range(7):
+        d = tarfile.TarInfo(f"other/d{i}")
+        d.type, d.mode = tarfile.DIRTYPE, 0o755
+        t.addfile(d)
+    for i in range(3000):
+        f = tarfile.TarInfo(f"other/d{i % 7}/f{i}")
+        f.size, f.mtime = 5, 1_000_000_000 + i
+        t.addfile(f, io.BytesIO(b"%05d" % i))
+EOF
+    out=$(head -c 3000000 "$work/many.tar" | restore --replace 2>&1) && fail "оборванный архив загружен: $out"
+    [[ $out == *"cut short"* ]] || fail "оборванный архив: $out"
+    out=$(console db)
+    [[ $out != *"#new"* ]] || fail "остатки оборванной загрузки: $out"
+    out=$(restore --replace <"$work/many.tar" 2>&1) || fail "загрузка тысяч имён: $out"
+    timeout 120 tail --pid="$qemu" -f /dev/null || fail "машина не перезагрузилась: $(tail -3 "$log")"
+    stop
+    boot
+    CONSOLE_S=300 console db export other >"$work/many.back" || fail "выгрузка тысяч имён"
+    python3 -I - "$work/many.back" <<'EOF' || fail "имена или время после загрузки"
+import sys, tarfile
+with tarfile.open(sys.argv[1]) as t:
+    files = [m for m in t if m.isfile()]
+    assert len(files) == 3000, len(files)
+    for m in files:
+        i = int(t.extractfile(m).read())
+        assert m.name == f"other/d{i % 7}/f{i}" and m.mtime == 1_000_000_000 + i, (m.name, m.mtime)
+EOF
+    clean
+    echo "ok   загрузка 3000 имён: оборванная убрана, время файлов сохранено"
 }
 
 # Сбой питания: записи после последнего сброса кэша диска теряются в любом

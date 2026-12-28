@@ -9,7 +9,7 @@
 
 use super::{
     Change, ENOSPC, Node, PAGE, Scope, State, area_of, attempt, commit, fetch, frame, io, mkdir,
-    mounted, on_store, open, pages, unseal, walk, with,
+    mounted, on_store, open, pages, unseal, walk, with, with_names,
 };
 use crate::blk::{Frame, Op};
 use crate::filestore::archive::Damaged;
@@ -20,6 +20,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_store::{Error, Frozen, Kind, Need, Store};
 use wsos_tar as tar;
@@ -128,6 +129,8 @@ pub(super) async fn release(lost: bool) -> bool {
 /// Одна выгрузка или загрузка за раз; убирает за собой и при обрыве сеанса.
 struct Turn {
     import: bool,
+    /// Каталог загрузки уже убран.
+    clean: bool,
 }
 
 impl Turn {
@@ -138,21 +141,46 @@ impl Turn {
         if BUSY.swap(true, Ordering::AcqRel) {
             return Err(String::from("another export or import of /db is running"));
         }
-        Ok(Self { import })
+        Ok(Self { import, clean: false })
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if self.import {
-            let _ = with(State::drop_new);
+        if self.clean {
             BUSY.store(false, Ordering::Release);
+        } else if self.import {
+            crate::executor::spawn(async {
+                clear_new().await;
+                BUSY.store(false, Ordering::Release);
+            });
         } else {
             crate::executor::spawn(async {
                 release(false).await;
                 BUSY.store(false, Ordering::Release);
             });
         }
+    }
+}
+
+/// Имён за один раз под замком: прерывания на это время закрыты.
+const NAMES: usize = 256;
+
+/// Убирает каталог загрузки, отдавая процессор между порциями.
+async fn clear_new() {
+    let mut left = 5;
+    loop {
+        match with_names(|s| s.drop_new(NAMES)).and_then(|r| r) {
+            Ok(true) => {}
+            Ok(false) => return,
+            // Очереди изменений не хватило места: его даст фиксация.
+            Err(_) if left > 0 && commit(Scope::All).await.is_ok() => left -= 1,
+            Err(e) => {
+                log!("db", "WARNING: import: the loaded files stay until the next import or reboot (error {e})");
+                return;
+            }
+        }
+        crate::user::yield_now().await;
     }
 }
 
@@ -229,14 +257,16 @@ pub async fn export(area: Option<&str>, out: &mut impl Sink) -> Result<(), Failu
     });
     // Каталог — раньше своего содержимого.
     names.sort_by(|a, b| a.path.cmp(&b.path));
-    let mtime = crate::fs::now_ns().div_euclid(1_000_000_000).max(0) as u64;
+    let seconds = |ns: i64| ns.div_euclid(1_000_000_000).max(0) as u64;
+    let now = seconds(crate::fs::now_ns());
     let zero = crate::storage::empty_block();
     let (mut files, mut bytes, mut head) = (0u64, 0u64, Vec::new());
     let mut damaged = Damaged::default();
     for n in names {
-        let (mode, kind) = match &n.file {
-            Some(f) => (0o644, tar::Kind::File(f.row.len)),
-            None => (0o755, tar::Kind::Dir),
+        let (mode, kind, mtime) = match &n.file {
+            Some(f) if f.row.mtime != 0 => (0o644, tar::Kind::File(f.row.len), seconds(f.row.mtime)),
+            Some(f) => (0o644, tar::Kind::File(f.row.len), now),
+            None => (0o755, tar::Kind::Dir, now),
         };
         let entry = tar::Entry {
             path: n.path,
@@ -294,7 +324,7 @@ pub async fn export(area: Option<&str>, out: &mut impl Sink) -> Result<(), Failu
     }
     out.send(&tar::END).await.map_err(gone)?;
     if area.is_none() && damaged.is_empty() {
-        crate::metrics::DB_EXPORT_TIME.set(mtime);
+        crate::metrics::DB_EXPORT_TIME.set(now);
     }
     let what = format!("export: {files} files, {} KiB", bytes / 1024);
     log!("db", "{what}");
@@ -304,27 +334,29 @@ pub async fn export(area: Option<&str>, out: &mut impl Sink) -> Result<(), Failu
 
 // --- Загрузка -------------------------------------------------------------------
 
+/// Границы имён внутри каталога; `0` — знак, следующий за `/`.
+fn span(dir: &str) -> (Bound<String>, Bound<String>) {
+    (Bound::Excluded(format!("{dir}/")), Bound::Excluded(format!("{dir}0")))
+}
+
 impl State {
-    /// Имена внутри каталога, вложенные — раньше своего каталога.
-    fn inside(&self, dir: &str) -> Vec<(String, Node)> {
-        let prefix = format!("{dir}/");
-        let range = self.names.range(prefix.clone()..);
-        let mut list: Vec<(String, Node)> = range
-            .take_while(|(p, _)| p.starts_with(&prefix))
-            .map(|(p, n)| (p.clone(), *n))
-            .collect();
-        list.reverse();
-        list
+    /// Последнее имя в границах [`span`]: вложенные идут после своего каталога.
+    fn last(&self, span: &(Bound<String>, Bound<String>)) -> Option<(String, Node)> {
+        let range = self.names.range::<String, _>((span.0.as_ref(), span.1.as_ref()));
+        range.into_iter().next_back().map(|(p, n)| (p.clone(), *n))
     }
 
-    fn purge(&mut self, dir: &str) -> Result<(), i64> {
-        for (path, node) in self.inside(dir) {
-            match node {
-                Node::File(ino) => self.forget(&path, ino)?,
-                Node::Dir => self.rmdir(&path)?,
+    /// Удаляет до `most` имён внутри каталога; `true` — остались ещё.
+    fn purge(&mut self, dir: &str, most: usize) -> Result<bool, i64> {
+        let span = span(dir);
+        for _ in 0..most {
+            match self.last(&span) {
+                Some((path, Node::File(ino))) => self.forget(&path, ino)?,
+                Some((path, Node::Dir)) => self.rmdir(&path)?,
+                None => return Ok(false),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Каталог загрузки.
@@ -337,22 +369,29 @@ impl State {
         self.areas.entry(NEW.into()).or_default().max_pages = most;
     }
 
-    /// Убирает каталог загрузки со всем, что в нём осталось.
-    pub(super) fn drop_new(&mut self) {
-        if self.names.contains_key(NEW) && self.purge(NEW).is_ok() {
-            self.names.remove(NEW);
-            self.changes.push(Change::Rmdir(NEW.into()));
-            self.areas.remove(NEW);
+    /// Убирает до `most` имён каталога загрузки, а с последним — и его сам;
+    /// `true` — остались ещё.
+    pub(super) fn drop_new(&mut self, most: usize) -> Result<bool, i64> {
+        if !self.names.contains_key(NEW) {
+            return Ok(false);
         }
+        if self.purge(NEW, most)? {
+            return Ok(true);
+        }
+        self.names.remove(NEW);
+        self.changes.push(Change::Rmdir(NEW.into()));
+        self.areas.remove(NEW);
+        Ok(false)
     }
 
     /// Область программы — из загруженного; прежние файлы удаляются.
     fn adopt(&mut self, area: &str) -> Result<(), i64> {
-        self.purge(area)?;
+        self.purge(area, usize::MAX)?;
         self.changes.push(Change::Rmdir(area.into()));
         let from = format!("{NEW}/{area}");
         let (mut names, mut size) = (0, 0);
-        for (path, node) in self.inside(&from) {
+        let loaded = span(&from);
+        while let Some((path, node)) = self.last(&loaded) {
             if let Node::File(ino) = node {
                 let i = self.inode(ino)?;
                 i.area = area.into();
@@ -383,25 +422,40 @@ impl State {
         }
     }
 
-    /// Поместится ли загруженное в предел своей области.
-    fn allowed(&self, area: &str) -> Result<(), String> {
-        let inside = self.inside(&format!("{NEW}/{area}"));
-        let files = inside.iter().filter_map(|(_, n)| match n {
-            Node::File(ino) => self.inodes.get(ino),
-            Node::Dir => None,
-        });
-        let size: u64 = files.map(|i| pages(i.len)).sum();
-        let most = self.areas.get(area).map_or(0, |u| u.max_pages);
-        if size > most {
-            let mib = |p: u64| (p * PAGE).div_ceil(1 << 20);
-            return Err(format!(
-                "{area}: {} MiB, over its limit of {} MiB (db_mib)",
-                mib(size),
-                mib(most)
-            ));
+    /// Страниц у следующих [`NAMES`] имён в границах; начало границ сдвигается.
+    /// `None` — имён больше нет.
+    fn measure(&self, span: &mut (Bound<String>, Bound<String>)) -> Option<u64> {
+        let range = self.names.range::<String, _>((span.0.as_ref(), span.1.as_ref()));
+        let (mut size, mut end) = (0, None);
+        for (path, node) in range.take(NAMES) {
+            if let Node::File(ino) = node {
+                size += self.inodes.get(ino).map_or(0, |i| pages(i.len));
+            }
+            end = Some(path);
         }
-        Ok(())
+        span.0 = Bound::Excluded(end?.clone());
+        Some(size)
     }
+}
+
+/// Поместится ли загруженное в предел своей области.
+async fn allowed(area: &str) -> Result<(), String> {
+    let failed = |e| explain(area, e);
+    let (mut size, mut rest) = (0, span(&format!("{NEW}/{area}")));
+    while let Some(more) = with(|s| s.measure(&mut rest)).map_err(failed)? {
+        size += more;
+        crate::user::yield_now().await;
+    }
+    let most = with(|s| s.areas.get(area).map_or(0, |u| u.max_pages)).map_err(failed)?;
+    if size > most {
+        let mib = |p: u64| (p * PAGE).div_ceil(1 << 20);
+        return Err(format!(
+            "{area}: {} MiB, over its limit of {} MiB (db_mib)",
+            mib(size),
+            mib(most)
+        ));
+    }
+    Ok(())
 }
 
 fn explain(path: &str, e: i64) -> String {
@@ -420,11 +474,36 @@ pub async fn import(
     replace: bool,
     only: Option<&str>,
 ) -> Result<String, String> {
-    let turn = Turn::take(true)?;
+    let mut turn = Turn::take(true)?;
+    // Остаток загрузки, который не удалось убрать.
+    clear_new().await;
+    match receive(input, replace, only).await {
+        Ok((areas, what)) => swap(areas, replace, what, turn).await,
+        Err(e) => {
+            clear_new().await;
+            turn.clean = true;
+            Err(e)
+        }
+    }
+}
+
+/// Складывает архив в каталог загрузки: какие области в нём и что сказать.
+async fn receive(
+    input: &mut impl crate::release::Source,
+    replace: bool,
+    only: Option<&str>,
+) -> Result<(BTreeSet<String>, String), String> {
     with(State::make_new).map_err(|e| explain("/db", e))?;
     let mut reader = tar::Reader::new();
     let mut areas: BTreeSet<String> = BTreeSet::new();
-    let mut current = None;
+    let mut current: Option<(String, super::Handle, u64, u64)> = None;
+    // Время файла — из архива: запись ставит нынешнее, поэтому после неё.
+    let finish = |file: Option<(String, super::Handle, u64, u64)>| {
+        if let Some((.., h, _, mtime)) = file {
+            let ns = i64::try_from(mtime).unwrap_or(0).saturating_mul(1_000_000_000);
+            h.set_mtime(ns);
+        }
+    };
     let mut buf = alloc::vec![0u8; 64 * 1024];
     let (mut files, mut bytes) = (0u64, 0u64);
     loop {
@@ -439,7 +518,7 @@ pub async fn import(
                 .map_err(|e| format!("bad archive: {}", e.0))?
             {
                 tar::Event::Entry(entry) => {
-                    current = None;
+                    finish(current.take());
                     let path = entry.path;
                     let area = area_of(&path);
                     if area.is_empty() || only.is_some_and(|o| o != area) {
@@ -457,14 +536,14 @@ pub async fn import(
                         },
                         tar::Kind::File(_) => {
                             let h = open(&place, true, true).map_err(|e| explain(&path, e))?;
-                            current = Some((path, h, 0u64));
+                            current = Some((path, h, 0, entry.mtime));
                             files += 1;
                         }
                         _ => return Err(format!("{}: not a file", path.escape_debug())),
                     }
                 }
                 tar::Event::Data(data) => {
-                    let Some((path, h, at)) = &mut current else {
+                    let Some((path, h, at, _)) = &mut current else {
                         continue;
                     };
                     let n = h.write(*at, data).await.map_err(|e| explain(path, e))?;
@@ -478,17 +557,19 @@ pub async fn import(
             }
         }
     }
-    drop(current);
+    finish(current);
     if !reader.finished() {
         return Err(String::from("the archive is cut short: nothing is changed"));
     }
     if areas.is_empty() {
         return Err(String::from("no files of programs in the archive"));
     }
-    with(|s| areas.iter().try_for_each(|a| s.allowed(a))).map_err(|e| explain("/db", e))??;
+    for a in &areas {
+        allowed(a).await?;
+    }
     commit(Scope::All).await.map_err(|e| explain("commit", e))?;
     let what = format!("import: {files} files, {} KiB", bytes / 1024);
-    swap(areas, replace, what, turn).await
+    Ok((areas, what))
 }
 
 /// Первое имя области в архиве.
