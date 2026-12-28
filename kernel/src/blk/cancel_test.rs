@@ -158,6 +158,28 @@ fn broken_link(disk: &AhciDisk) -> Check {
     }
 }
 
+/// После сброса линии ответил другой диск: порт к нему не обращается, пока не
+/// вернётся прежний.
+fn swapped_disk(disk: &AhciDisk) -> Check {
+    let read = || {
+        let mut buf = [0; BLOCK];
+        let mut read = pin!(disk.read_blocks(0, &mut buf));
+        poll_for(read.as_mut(), 20_000_000).map(|r| r.is_ok())
+    };
+    disk.break_next();
+    disk.swap_next();
+    if (read(), read()) != (Some(false), Some(false)) {
+        return Err("another disk is used");
+    }
+    if !disk.revive() {
+        return Err("the port is not off");
+    }
+    match read() {
+        Some(true) => Ok(()),
+        _ => Err("the disk did not come back"),
+    }
+}
+
 /// Чтение, которое ничего не передало: ошибка, а следующее удаётся.
 fn short_ahci(disk: &AhciDisk) -> Check {
     let read = || {
@@ -224,6 +246,7 @@ pub fn run() {
         ahci.as_ref().map_or(Err("no disk"), finished_command),
     );
     report("AHCI link reset", ahci.as_ref().map_or(Err("no disk"), broken_link));
+    report("AHCI other disk", ahci.as_ref().map_or(Err("no disk"), swapped_disk));
     report("AHCI short read", ahci.as_ref().map_or(Err("no disk"), short_ahci));
     report("virtio short read", virtio.clone().map_or(Err("no disk"), short_virtio));
     report("virtio", virtio.map_or(Err("no disk"), silent_disk));

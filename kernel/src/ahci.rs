@@ -299,14 +299,42 @@ enum Repair {
     Resetting { until: u64 },
     /// Диск устанавливает связь и сообщает о готовности.
     Linking { deadline: u64 },
+    /// Связь есть; IDENTIFY отвечает, тот ли это диск.
+    Identifying { deadline: u64 },
     /// Не вернулся; следующая попытка — в `next`.
     Off { next: u64 },
+}
+
+/// Чем один диск отличается от другого: ответ IDENTIFY.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    /// Слова 10–19 и 27–46 как есть, байты в словах переставлены.
+    serial: [u8; 20],
+    model: [u8; 40],
+    blocks: u64,
+}
+
+impl Identity {
+    fn of(identify: &[u8]) -> Self {
+        let (mut serial, mut model, mut blocks) = ([0; 20], [0; 40], [0; 8]);
+        serial.copy_from_slice(&identify[20..40]);
+        model.copy_from_slice(&identify[54..94]);
+        blocks.copy_from_slice(&identify[200..208]);
+        Self {
+            serial,
+            model,
+            blocks: u64::from_le_bytes(blocks),
+        }
+    }
 }
 
 struct Port {
     hba: Mmio,
     port_no: usize,
     blocks: u64,
+    /// Диск, с которым порт открыт: после сброса линии на ней может быть
+    /// другой, и писать на него нельзя.
+    disk: Option<Identity>,
     regs: Mmio,
     control: Dma,
     bounce: Dma,
@@ -324,6 +352,9 @@ struct Port {
     /// Проверка восстановления: следующая команда — как со сбоем линии.
     #[cfg(feature = "disk-cancel-test")]
     break_next: bool,
+    /// Проверка: столько ответов IDENTIFY после сброса — будто чужого диска.
+    #[cfg(feature = "disk-cancel-test")]
+    swapped: u32,
     /// Результат завершённой команды для читателя.
     result: Option<Result<(), AhciError>>,
     /// Читатель, ждущий завершения команды.
@@ -708,6 +739,7 @@ fn attach(
         hba,
         port_no,
         blocks: 0,
+        disk: None,
         regs,
         control,
         bounce,
@@ -717,6 +749,8 @@ fn attach(
         repair: None,
         #[cfg(feature = "disk-cancel-test")]
         break_next: false,
+        #[cfg(feature = "disk-cancel-test")]
+        swapped: 0,
         result: None,
         completion: None,
         started_us: 0,
@@ -745,7 +779,8 @@ fn attach(
     }
     let identify = port.bounce.bytes(BLOCK_SIZE);
     let word = |i: usize| u16::from_le_bytes([identify[2 * i], identify[2 * i + 1]]);
-    let blocks = (0..4).fold(0u64, |acc, i| acc | u64::from(word(100 + i)) << (16 * i));
+    let disk = Identity::of(identify);
+    let blocks = disk.blocks;
     // Строка модели: слова 27–46, в каждом слове байты переставлены.
     let mut model = [0u8; 40];
     for i in 0..20 {
@@ -761,6 +796,7 @@ fn attach(
     );
 
     port.blocks = blocks;
+    port.disk = Some(disk);
     PORTS.with(|ports| ports[port_no] = Some(port));
     Ok(Some(AhciDisk { port_no, blocks }))
 }
@@ -820,7 +856,7 @@ impl Port {
                     && !self.device_busy()
                     && regs.read(port::SIG) == port::SIG_ATA
                 {
-                    self.restart();
+                    self.repair = self.identify(now);
                     return;
                 }
                 if now < deadline {
@@ -838,6 +874,19 @@ impl Port {
                     next: now + REVIVE_EVERY_US,
                 })
             }
+            Repair::Identifying { deadline } => {
+                let failed = regs.read(port::IS) & port::IS_FAILED != 0;
+                if !failed && regs.read(port::CI) & 1 != 0 && now < deadline {
+                    return;
+                }
+                if !failed && regs.read(port::CI) & 1 == 0 && self.same_disk() {
+                    self.clear_interrupt();
+                    self.repair = None;
+                    log!("ahci", "port {} restarted after error", self.port_no);
+                    return;
+                }
+                self.give_up(now)
+            }
             Repair::Off { next } if now < next => return,
             Repair::Off { .. } => self.reset_link(now),
         };
@@ -852,6 +901,60 @@ impl Port {
         regs.write(port::SCTL, sctl | port::SCTL_COMRESET);
         Some(Repair::Resetting {
             until: now + COMRESET_US,
+        })
+    }
+
+    /// Запускает порт после сброса линии и спрашивает диск, кто он.
+    fn identify(&mut self, now: u64) -> Option<Repair> {
+        let regs = self.regs;
+        regs.write(port::SERR, u32::MAX);
+        self.clear_interrupt();
+        regs.write(port::CMD, regs.read(port::CMD) | port::CMD_ST);
+        let asked = self.launch(ATA_IDENTIFY, 0, 0, BLOCK_SIZE, 0, false);
+        // Ответа ждёт восстановление, а не читатель.
+        self.running = false;
+        match asked {
+            Ok(()) => Some(Repair::Identifying {
+                deadline: now + REVIVE_TIMEOUT_US,
+            }),
+            Err(_) => self.give_up(now),
+        }
+    }
+
+    /// Тот ли диск ответил на IDENTIFY.
+    fn same_disk(&mut self) -> bool {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if self.regs.read(port::TFD) & port::TFD_ERR != 0 {
+            return false;
+        }
+        let found = Identity::of(self.bounce.bytes(BLOCK_SIZE));
+        #[cfg(feature = "disk-cancel-test")]
+        let found = match self.swapped.checked_sub(1) {
+            Some(left) => {
+                self.swapped = left;
+                Identity { serial: [b'x'; 20], ..found }
+            }
+            None => found,
+        };
+        let same = self.disk == Some(found);
+        if !same {
+            log!(
+                "ahci",
+                "ERROR: port {}: another disk answers after a link reset: it is not used",
+                self.port_no
+            );
+        }
+        same
+    }
+
+    /// Диск не ответил или он чужой: порт стоит до следующей попытки.
+    fn give_up(&mut self, now: u64) -> Option<Repair> {
+        let regs = self.regs;
+        regs.write(port::CMD, regs.read(port::CMD) & !port::CMD_ST);
+        self.clear_interrupt();
+        log!("ahci", "ERROR: port {}: the disk is not back after a link reset", self.port_no);
+        Some(Repair::Off {
+            next: now + REVIVE_EVERY_US,
         })
     }
 
@@ -885,6 +988,19 @@ impl Port {
         write: bool,
     ) -> Result<(), AhciError> {
         self.usable()?;
+        self.launch(command, lba, count, bytes, busy_us, write)
+    }
+
+    /// [`Port::start`] без проверки, что порт исправен.
+    fn launch(
+        &mut self,
+        command: u8,
+        lba: u64,
+        count: u16,
+        bytes: usize,
+        busy_us: u64,
+        write: bool,
+    ) -> Result<(), AhciError> {
         let header = self.control.at(CMD_LIST_OFFSET);
         let table = self.control.at(CMD_TABLE_OFFSET);
 
@@ -1320,6 +1436,24 @@ impl AhciDisk {
     #[cfg(feature = "disk-cancel-test")]
     pub fn break_next(&self) {
         with_port(self.port_no, |port| port.break_next = true);
+    }
+
+    /// После следующего сброса линии на ней будто бы другой диск.
+    #[cfg(feature = "disk-cancel-test")]
+    pub fn swap_next(&self) {
+        with_port(self.port_no, |port| port.swapped = 1);
+    }
+
+    /// Не ждать [`REVIVE_EVERY_US`]; `false` — порт не выключен.
+    #[cfg(feature = "disk-cancel-test")]
+    pub fn revive(&self) -> bool {
+        with_port(self.port_no, |port| {
+            let off = matches!(port.repair, Some(Repair::Off { .. }));
+            if off {
+                port.repair = Some(Repair::Off { next: 0 });
+            }
+            off
+        })
     }
 
     /// О следующей команде контроллер скажет, что данных не передано.
