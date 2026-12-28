@@ -173,7 +173,7 @@ fuzz_target!(|data: &[u8]| {
                     _ => Purge::All,
                 };
                 let owner = (r.u8() & 1 == 1).then(|| u16::from(r.u8()) % owners);
-                for value in cache.purge(what, owner) {
+                for value in cache.purge(what, owner, now) {
                     assert!(live.remove(&value));
                 }
             }

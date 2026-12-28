@@ -289,8 +289,8 @@ fn purge_and_epoch() {
     let Lookup::Miss(late) = c.lookup(&key("/items/3"), 0) else {
         panic!()
     };
-    assert_eq!(c.purge(Purge::Path(b"/items/1"), None).len(), 1);
-    assert_eq!(c.purge(Purge::Prefix(b"/items/"), None).len(), 1);
+    assert_eq!(c.purge(Purge::Path(b"/items/1"), None, 0).len(), 1);
+    assert_eq!(c.purge(Purge::Prefix(b"/items/"), None, 0).len(), 1);
     assert_eq!(c.entries(), 1);
     // Ответ, запрошенный до инвалидации, не сохраняется.
     assert!(matches!(
@@ -298,7 +298,7 @@ fn purge_and_epoch() {
         Insert::Outdated(9)
     ));
     c.finish(late);
-    assert_eq!(c.purge(Purge::All, None).len(), 1);
+    assert_eq!(c.purge(Purge::All, None, 0).len(), 1);
     assert_eq!(c.frames(), 0);
     c.check().unwrap();
 }
@@ -319,8 +319,8 @@ fn purge_matches_noncanonical_paths() {
     ] {
         fill(&mut c, &key(p), 0, 1, 0);
     }
-    assert_eq!(c.purge(Purge::Path(b"/item/1"), None).len(), 6);
-    assert_eq!(c.purge(Purge::Prefix(b"/%69tem/"), None).len(), 2);
+    assert_eq!(c.purge(Purge::Path(b"/item/1"), None, 0).len(), 6);
+    assert_eq!(c.purge(Purge::Prefix(b"/%69tem/"), None, 0).len(), 2);
     assert_eq!(c.entries(), 0);
     assert_eq!(wsos_respcache::canonical(b"/a//b/./c/?q=1"), b"/a/b/c/?q=1");
     assert_eq!(wsos_respcache::canonical(b"/a%zz"), b"/a%zz");
@@ -488,7 +488,7 @@ fn random_ops() {
             }
             _ => {
                 let gone = match next() % 3 {
-                    0 => c.purge(Purge::Prefix(b"/1"), (owner != 0).then_some(owner)),
+                    0 => c.purge(Purge::Prefix(b"/1"), (owner != 0).then_some(owner), 0),
                     1 => c.sweep(now),
                     _ => Vec::new(),
                 };
@@ -522,7 +522,7 @@ fn purge_of_one_program() {
     };
     c.pass(&p, 0);
     c.finish(p);
-    assert_eq!(c.purge(Purge::All, Some(1)), [1]);
+    assert_eq!(c.purge(Purge::All, Some(1), 0), [1]);
     assert_eq!(c.owned(1), (0, 0));
     assert_eq!(c.owned(2), (1, 1));
     assert!(matches!(c.lookup(&owned(2, "/x"), S), Lookup::Hit { value: 2, .. }));
@@ -535,7 +535,7 @@ fn purge_of_one_program() {
     let Lookup::Miss(first) = c.lookup(&owned(3, "/first"), S) else {
         panic!()
     };
-    assert_eq!(c.purge(Purge::All, None).len(), 2);
+    assert_eq!(c.purge(Purge::All, None, 0).len(), 2);
     assert!(matches!(c.insert(&first, &owned(3, "/first"), 7, 1, FRESH, S), Insert::Outdated(7)));
     c.check().unwrap();
 }
@@ -646,7 +646,7 @@ fn variants_of_an_address() {
     c.insert(&f, &brotli, 2, 1, FRESH, 1);
     c.finish(f);
     // Сброс пути — все варианты.
-    let mut gone = c.purge(Purge::Path(b"/page"), None);
+    let mut gone = c.purge(Purge::Path(b"/page"), None, 0);
     gone.sort_unstable();
     assert_eq!(gone, [1, 2]);
     c.check().unwrap();
@@ -749,4 +749,44 @@ fn pass_marks_are_bounded() {
         mark(&mut c, format!("/b{i}"), 10 * S + S / 2);
     }
     assert_eq!(marked(&mut c, "b", 10 * S + S / 2), 64);
+}
+
+/// Сброс стоит времени потоку, который обслуживает всех: программа, которая
+/// шлёт дорогие команды подряд, теряет свои ответы, а не чужое время.
+#[test]
+fn purge_work_is_bounded() {
+    let mut c = Cache::new(Config {
+        frames: 8192,
+        max_object_frames: 1,
+        pass_us: S,
+        owners: 2,
+    });
+    let long = "%61".repeat(600);
+    for i in 0..2000 {
+        fill(&mut c, &owned(1, &format!("/{long}/{i}")), i, 1, 0);
+    }
+    fill(&mut c, &owned(2, "/x"), 7, 1, 0);
+    let before = c.owned(1).1;
+    assert!(before > 1000);
+    // Дешёвые команды ответов не стоят: столько их за секунду и бывает.
+    for _ in 0..512 {
+        assert!(c.purge(Purge::Path(b"/none"), Some(1), S).is_empty());
+    }
+    assert_eq!(c.owned(1).1, before);
+    // Дорогие — до предела, затем все свои записи; и мягкий сброс их удаляет.
+    let mut calls = 0;
+    while c.owned(1).1 > 0 {
+        let (n, gone) = c.purge_soft(Purge::Prefix(b"/none"), Some(1), 2 * S, 30 * S);
+        assert_eq!(n, gone.len());
+        calls += 1;
+        assert!(calls < 16, "expensive purges are not bounded");
+    }
+    assert!(calls > 1);
+    assert_eq!(c.owned(2).1, 1);
+    // Предела консоли нет, а у программы через секунду он новый.
+    fill(&mut c, &owned(1, "/a"), 1, 1, 2 * S);
+    assert!(c.purge(Purge::Prefix(b"/none"), None, 2 * S).is_empty());
+    assert!(c.purge(Purge::Prefix(b"/none"), Some(1), 3 * S).is_empty());
+    assert_eq!(c.owned(1).1, 1);
+    c.check().unwrap();
 }

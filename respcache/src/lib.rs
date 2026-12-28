@@ -146,6 +146,10 @@ pub struct Config {
 
 struct Entry<V> {
     key: Key,
+    /// Хеш канонического пути ([`canonical`]) и совпадает ли с ним путь клиента:
+    /// инвалидация не разбирает каждый путь заново.
+    canonical: u64,
+    plain: bool,
     frames: usize,
     stored_us: u64,
     /// Возраст при сохранении ([`Freshness::age_s`]).
@@ -261,6 +265,19 @@ pub fn canonical(target: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Совпадение хешей у разных путей безопасно: лишняя запись запросится заново.
+fn path_hash(canonical: &[u8]) -> u64 {
+    let step = |h: u64, &b: &u8| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+    canonical.iter().fold(0xCBF2_9CE4_8422_2325, step)
+}
+
+/// Работа одной программы на инвалидации за секунду, примерно по 10 нс:
+/// выполняет её поток, который обслуживает всех. Сверх неё сбрасываются сразу
+/// все ответы программы: это дёшево, и устаревшего никто не получит.
+pub const PURGE_WORK: usize = 4_000_000;
+/// Сверка записи с префиксом: путь лежит отдельно от записи.
+const PREFIX_WORK: usize = 8;
+
 /// Что инвалидировать.
 #[derive(Debug, Clone, Copy)]
 pub enum Purge<'a> {
@@ -295,6 +312,9 @@ struct Owner {
     used: usize,
     entries: usize,
     epoch: u64,
+    /// Секунда и работа на инвалидации в ней ([`PURGE_WORK`]).
+    second: u64,
+    work: usize,
 }
 
 impl<V: Clone> Cache<V> {
@@ -531,8 +551,11 @@ impl<V: Clone> Cache<V> {
         }
         let fresh_until_us = now_us + u64::from(fresh.ttl_s) * 1_000_000;
         let stale_until_us = fresh_until_us + u64::from(fresh.swr_s) * 1_000_000;
+        let path = canonical(key.path());
         let entry = Entry {
             key: key.clone(),
+            canonical: path_hash(&path),
+            plain: path == key.path(),
             frames,
             stored_us: now_us,
             age_s: fresh.age_s,
@@ -638,8 +661,8 @@ impl<V: Clone> Cache<V> {
 
     /// Инвалидация; возвращает удалённые значения. `owner` — только ответы
     /// этой программы: её эпоха и её пометки «мимо кэша»; `None` — все.
-    pub fn purge(&mut self, what: Purge<'_>, owner: Option<u16>) -> Vec<V> {
-        let hit = self.invalidate(what, owner);
+    pub fn purge(&mut self, what: Purge<'_>, owner: Option<u16>, now_us: u64) -> Vec<V> {
+        let (hit, _) = self.invalidate(what, owner, now_us);
         hit.into_iter().map(|i| self.remove(i)).collect()
     }
 
@@ -654,7 +677,7 @@ impl<V: Clone> Cache<V> {
         now_us: u64,
         window_us: u64,
     ) -> (usize, Vec<V>) {
-        let hit = self.invalidate(what, owner);
+        let (hit, over) = self.invalidate(what, owner, now_us);
         let n = hit.len();
         let mut gone = Vec::new();
         for i in hit {
@@ -663,7 +686,7 @@ impl<V: Clone> Cache<V> {
             };
             // Уже устаревшему окно не продлевается: повторный сброс не держал
             // бы старый ответ вечно.
-            if e.strict || e.stale_until_us <= now_us {
+            if over || e.strict || e.stale_until_us <= now_us {
                 gone.push(self.remove(i));
             } else if now_us < e.fresh_until_us {
                 e.fresh_until_us = now_us;
@@ -674,12 +697,31 @@ impl<V: Clone> Cache<V> {
         (n, gone)
     }
 
-    /// Сдвигает эпоху и находит записи под `what`.
-    fn invalidate(&mut self, what: Purge<'_>, owner: Option<u16>) -> Vec<usize> {
+    /// Сдвигает эпоху и находит записи под `what`. `true` — программа исчерпала
+    /// [`PURGE_WORK`]: найдены все её записи, и их надо удалить.
+    fn invalidate(
+        &mut self,
+        what: Purge<'_>,
+        owner: Option<u16>,
+        now_us: u64,
+    ) -> (Vec<usize>, bool) {
+        let mut left = usize::MAX;
         match owner {
             Some(o) => {
-                self.owners.entry(o).or_default().epoch += 1;
-                self.pass.retain(|_, &mut (_, of)| of != o);
+                let of_pass = self.pass.len();
+                let o = self.owners.entry(o).or_default();
+                o.epoch += 1;
+                let second = now_us / 1_000_000;
+                if o.second != second {
+                    (o.second, o.work) = (second, 0);
+                }
+                o.work = o.work.saturating_add(of_pass);
+                left = PURGE_WORK.saturating_sub(o.work);
+                let none = o.entries == 0;
+                self.pass.retain(|_, &mut (_, of)| Some(of) != owner);
+                if none {
+                    return (Vec::new(), false);
+                }
             }
             None => {
                 // И у тех, чьи первые ответы ещё в пути: записи о них нет, а
@@ -700,18 +742,45 @@ impl<V: Clone> Cache<V> {
             Purge::Path(p) | Purge::Prefix(p) => canonical(p),
             Purge::All => Vec::new(),
         };
-        let matches = |k: &Key| match what {
-            Purge::Path(_) => canonical(k.path()) == want,
-            Purge::Prefix(_) => canonical(k.path()).starts_with(&want),
-            Purge::All => true,
-        };
-        let matches = |k: &Key| owner.is_none_or(|o| k.owner == o) && matches(k);
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.as_ref().is_some_and(|e| matches(&e.key)))
-            .map(|(i, _)| i)
-            .collect()
+        let hash = path_hash(&want);
+        let own = |e: &Entry<V>| owner.is_none_or(|o| e.key.owner == o);
+        let mut hit = Vec::new();
+        let mut work = 0usize;
+        for (i, e) in self.slots.iter().enumerate() {
+            work += 1;
+            let Some(e) = e.as_ref().filter(|e| own(e)) else {
+                continue;
+            };
+            let path = e.key.path();
+            let found = match what {
+                Purge::Path(_) => e.canonical == hash,
+                Purge::Prefix(_) if e.plain => {
+                    work += PREFIX_WORK;
+                    path.starts_with(&want)
+                }
+                Purge::Prefix(_) => {
+                    work += PREFIX_WORK + path.len();
+                    canonical(path).starts_with(&want)
+                }
+                Purge::All => true,
+            };
+            if found {
+                hit.push(i);
+            }
+            if work > left {
+                break;
+            }
+        }
+        if let Some(o) = owner.and_then(|o| self.owners.get_mut(&o)) {
+            o.work = o.work.saturating_add(work);
+        }
+        let over = work > left;
+        if over {
+            let all = self.slots.iter().enumerate();
+            let all = all.filter(|(_, e)| e.as_ref().is_some_and(own));
+            hit = all.map(|(i, _)| i).collect();
+        }
+        (hit, over)
     }
 
     /// Удаляет записи, которые больше никому не отдать.

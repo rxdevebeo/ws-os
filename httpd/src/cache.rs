@@ -652,11 +652,11 @@ fn purge_some() -> bool {
         };
         let owner = (p.owner != 0).then_some(p.owner);
         let n = with(|c| {
+            let now = clock::now_us();
             let (n, gone) = if p.soft {
-                let now = clock::now_us();
                 c.cache.purge_soft(what, owner, now, c.soft_purge_us)
             } else {
-                let gone = c.cache.purge(what, owner);
+                let gone = c.cache.purge(what, owner, now);
                 (gone.len(), gone)
             };
             c.changed = true;

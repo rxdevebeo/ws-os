@@ -235,8 +235,10 @@ Cache-Control: public, max-age=60, stale-while-revalidate=30
 | The same, but serve the old answer until the new one is ready | `ssh HOST purge soft all` |
 
 A program drops the entries itself by writing a line to `/sys/wsos/cache`:
-`purge /news`, `prefix /news/` or `all`. The cache is in memory: it is empty after
-a reboot and each machine has its own.
+`purge /news`, `prefix /news/` or `all`. It may write 512 lines per second. Each line
+searches the whole cache, so a program that sends many of them while the cache is large
+may lose all its entries at once. To refresh many pages, write one `prefix` or `all`.
+The cache is in memory: it is empty after a reboot and each machine has its own.
 
 ## Limits
 
