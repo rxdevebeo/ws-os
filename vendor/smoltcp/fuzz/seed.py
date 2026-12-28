@@ -22,6 +22,9 @@ def corrupt(to, pick, *edits):
 def foreign(to, v6, body): return bytes([9 | to | (FLAG if v6 else 0), len(body)]) + body
 def send(who, i, n): return bytes([11 | who, i, n // 32])
 def close(i): return bytes([12 | UP, i])
+def finish(i):
+    """Закрывает сервер."""
+    return bytes([12 | FLAG, i])
 def abort(who, i): return bytes([12 | who | (FLAG if who else 0), i])
 def mtu(i, n): return bytes([13, i, n // 8])
 def cookies(on): return bytes([14 | (FLAG if on else 0)])
@@ -54,6 +57,13 @@ def scenarios(v6):
     yield "lost-data", start + (serve(8000) + trip(2)) * 2 + serve(8000) + drop(0) + trip(6) + wait(1000) + trip(3)
     yield "lost-ack", start + serve(4096) + all_(0) + drop(UP) + wait(1000) + trip(3)
     yield "lost-fin", start + close(0) + drop(UP) + wait(1500) + trip(4)
+    end = b"".join(hold(finish(i)) for i in range(4))
+    yield "server-close", start + send(UP, 0, 512) + trip(2) + serve(4096) + end + trip(5)
+    # Получатель без начала данных отбрасывает и FIN.
+    yield "server-close-lost", start + b"".join(hold(send(0, i, 2048)) for i in range(4)) + end \
+        + trip(0) + wait(1) + drop(0) + trip(5)
+    yield "close-lost", start + hold(send(UP, 0, 2048)) + close(0) + drop(UP) + trip(5)
+    yield "both-close", start + hold(send(UP, 0, 512)) + hold(close(0)) + end + trip(5)
     yield "reorder", start + serve(8000) + swap(0, 2) + one(0) * 2 + trip(3)
     yield "duplicate", start + send(UP, 0, 4096) + again(UP, 0) + again(UP, 1) + trip(3)
     yield "batch", start + send(UP, 0, 4096) + hold(again(UP, 1)) + hold(again(UP, 0)) + hold(again(UP, 1)) \

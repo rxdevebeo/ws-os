@@ -4319,6 +4319,12 @@ impl<'a> Socket<'a> {
                 if self.remote_has_sack {
                     self.reduction = Some(sack::Reduction::new(in_flight, 0));
                 }
+                // WSOS: only the FIN is left, and the fast retransmit sends
+                // data. The timer is idle below: the FIN goes out again now,
+                // or it never would.
+                if self.tx_buffer.is_empty() {
+                    self.resend_lost();
+                }
             }
 
             // Clear the `should_retransmit` state. If we can't retransmit right
@@ -13948,5 +13954,39 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+    /// Only the FIN is lost, and the peer repeats its ACK three times: the
+    /// fast retransmit sends the FIN.
+    #[test]
+    fn test_fast_retransmit_of_fin() {
+        for sack in [false, true] {
+            let mut s = socket_established();
+            s.remote_has_sack = sack;
+            s.send_slice(b"abcdef").unwrap();
+            s.close();
+            let fin = |s: &mut TestSocket, ms: i64| {
+                let mut fin = false;
+                s.cx.set_now(Instant::from_millis(ms));
+                let _ = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                    fin = repr.control == TcpControl::Fin;
+                    Ok::<_, ()>(())
+                });
+                fin
+            };
+            assert!(fin(&mut s, 0));
+            for i in 0..4 {
+                send!(
+                    s,
+                    time 10 + i,
+                    TcpRepr {
+                        seq_number: REMOTE_SEQ + 1,
+                        ack_number: Some(LOCAL_SEQ + 1 + 6),
+                        ..SEND_TEMPL
+                    }
+                );
+            }
+            assert!((20..10_000).step_by(10).any(|ms| fin(&mut s, ms)), "sack {sack}");
+        }
     }
 }

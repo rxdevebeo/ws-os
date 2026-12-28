@@ -9,6 +9,8 @@
 //! - принятые байты — начало отправленных, в том же порядке;
 //! - после сбоев соединение не виснет: либо все данные дошли в обе стороны,
 //!   либо клиент узнал о разрыве;
+//! - закрытое одной стороной соединение закрывается с обеих, и все данные до
+//!   конца потока доходят;
 //! - кадр для карты (TSO) режется на сегменты не длиннее MTU;
 //! - тайм-аут keep-alive не рвёт соединение, собеседник которого отвечает.
 //!
@@ -247,8 +249,8 @@ struct Client {
     port: u16,
     sent: usize,
     got: usize,
-    /// Программа закрыла или оборвала соединение сама.
-    done: bool,
+    /// Одна из программ закрыла соединение: закрыться должны обе стороны.
+    closing: bool,
     /// Оборвал сервер, а RST мог не дойти: ACK на тот же cookie заводит
     /// соединение заново, а на проводе ещё данные прежнего.
     torn: bool,
@@ -521,7 +523,7 @@ impl World {
             port,
             sent: 0,
             got: 0,
-            done: false,
+            closing: false,
             torn: false,
         });
     }
@@ -574,6 +576,37 @@ impl World {
                 .find(|a| a.0 == c.port)
                 .map_or(0, |a| a.1);
             receive(s, c.port, false, &mut c.got, sent, check && !c.torn);
+            if s.state() == State::CloseWait {
+                s.close();
+                c.closing = true;
+            }
+        }
+        self.check_closed();
+    }
+
+    /// TIME-WAIT: сторона получила конец потока и подтверждение своего. Значит,
+    /// и данные до него дошли в обе стороны.
+    fn check_closed(&self) {
+        let ended = |s: &Socket, port| {
+            s.state() == State::TimeWait && s.remote_endpoint().is_some_and(|r| r.port == port)
+        };
+        for c in &self.clients {
+            if c.torn || self.harm_of(c.port).stuck || !self.intact(c.port) {
+                continue;
+            }
+            let client = self.client.sockets.get::<Socket>(c.handle);
+            let mut pool = self.pool.iter().map(|(h, _)| self.server.sockets.get::<Socket>(*h));
+            if ended(client, c.port) || pool.any(|s| ended(s, c.port)) {
+                let served = self.answered.iter().find(|a| a.0 == c.port);
+                let (sent, got) = served.map_or((0, 0), |a| (a.1, a.2));
+                assert!(
+                    got == c.sent && c.got == sent,
+                    "порт {}: конец потока раньше данных: клиент {}/{got}, сервер {sent}/{}",
+                    c.port,
+                    c.sent,
+                    c.got
+                );
+            }
         }
     }
 
@@ -733,8 +766,11 @@ impl World {
 
     fn settled(&self, c: &Client) -> bool {
         let s = self.client.sockets.get::<Socket>(c.handle);
-        if c.done || c.torn || !s.is_open() || s.state() == State::SynSent {
+        if c.torn || !s.is_open() || s.state() == State::SynSent {
             return true;
+        }
+        if c.closing {
+            return false;
         }
         match self.answered.iter().find(|a| a.0 == c.port) {
             Some(&(_, sent, got)) => got == c.sent && c.got == sent,
@@ -908,8 +944,8 @@ fn run(data: &[u8]) {
                 if to_server {
                     if let Some(c) = w.clients.get_mut(i % CLIENTS) {
                         let sock = w.client.sockets.get_mut::<Socket>(c.handle);
-                        c.done = true;
                         if op & 0x10 == 0 {
+                            c.closing = true;
                             sock.close();
                         } else {
                             sock.abort();
@@ -919,9 +955,17 @@ fn run(data: &[u8]) {
                     let (h, _) = w.pool[i % POOL];
                     let sock = w.server.sockets.get_mut::<Socket>(h);
                     if let Some(remote) = sock.remote_endpoint() {
-                        sock.abort();
+                        let close = op & 0x10 != 0;
+                        if !close {
+                            sock.abort();
+                        } else if sock.state() == State::Established {
+                            sock.close();
+                        } else {
+                            continue;
+                        }
                         for c in w.clients.iter_mut().filter(|c| c.port == remote.port) {
-                            c.torn = true;
+                            c.torn |= !close;
+                            c.closing |= close;
                         }
                     }
                 }
