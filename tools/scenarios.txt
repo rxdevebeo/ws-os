@@ -126,6 +126,7 @@ long-answers  full   partial  -          tools/test-long-answers.sh
 doors         full   partial  -          tools/test-doors.sh
 shared-port   full   partial  -          tools/test-shared-port.sh
 live-port     full   partial  -          tools/test-live-port.sh
+files-swap    full   partial  -          tools/test-files-swap.sh
 office        full   partial  -          tools/test-office.sh
 stall         full   partial  -          tools/test-stall.sh
 far           full   partial  -          tools/test-far.sh

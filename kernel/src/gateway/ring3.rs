@@ -1277,8 +1277,9 @@ fn connect_to(proc: &Process, client: &Client) -> i64 {
         Err(Stop::Close) => return -502,
     };
     let tight = !pipe::has_room(port, end.generation);
+    let area = crate::apps::files_area(port, end.generation);
     let socket = Socket::from_pipe(end).linked(proc.http_slot());
-    let socket = match crate::apps::files_area(port) {
+    let socket = match area {
         Some(area) => socket.watched(area),
         None => socket,
     };

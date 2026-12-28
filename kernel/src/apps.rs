@@ -431,10 +431,12 @@ pub fn instance_ports(port: u16) -> core::ops::Range<u16> {
         .map_or(port..port + 1, |p| port..port + p.instances)
 }
 
-/// Область `/files` программы, чей экземпляр на порту `port`, если у неё есть это
-/// право: файлы оттуда входная точка шлёт сама (`X-Accel-Redirect`).
-pub fn files_area(port: u16) -> Option<alloc::string::String> {
-    let m = get()?;
+/// Область `/files` программы, чей экземпляр поколения `generation` на порту
+/// `port`, если у неё есть это право: файлы оттуда входная точка шлёт сама
+/// (`X-Accel-Redirect`). Поколение — того, кто ответит: пока новый выпуск не
+/// слушает, отвечает прежний, а порт в новом манифесте бывает у другой программы.
+pub fn files_area(port: u16, generation: u32) -> Option<alloc::string::String> {
+    let m = of(generation)?;
     let process = &m.programs[m.instance_of(port)?.0].process;
     process.files.then(|| process.area.clone())
 }
