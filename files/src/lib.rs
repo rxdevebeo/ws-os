@@ -227,6 +227,79 @@ pub struct Plan {
     whole: bool,
 }
 
+/// План без сумм и ссылок. Суммы всего каталога — миллисекунды, а хранилище
+/// для них не нужно: [`Unsealed::seal`] зовут, отпустив его замок.
+pub struct Unsealed {
+    writes: Vec<(u64, Vec<u8>)>,
+    links: Vec<Link>,
+    prev: Option<Link>,
+    whole: bool,
+    generation: u64,
+    blocks: u64,
+    slot: usize,
+}
+
+impl Unsealed {
+    pub fn seal(mut self) -> Plan {
+        let mut prev = self.prev;
+        for ((_, data), link) in self.writes.iter_mut().zip(&mut self.links) {
+            record::seal(data, prev);
+            link.hash = hash(&data[..link.len as usize]);
+            prev = Some(*link);
+        }
+        Plan {
+            superblock: superblock(self.blocks, self.generation, prev).into(),
+            writes: self.writes,
+            places: PLACES[self.slot],
+            links: self.links,
+            whole: self.whole,
+        }
+    }
+}
+
+/// Записи плана и где они лежат.
+#[derive(Default)]
+struct Placed {
+    writes: Vec<(u64, Vec<u8>)>,
+    links: Vec<Link>,
+}
+
+impl Placed {
+    /// `false` — изменению не нашлось места.
+    fn fill<'a>(
+        &mut self,
+        space: &mut Space,
+        items: impl Iterator<Item = Item<'a>>,
+        mut left: u64,
+    ) -> Result<bool, Error> {
+        let mut items = items.peekable();
+        loop {
+            let max = (space.largest() as usize).saturating_mul(BLOCK);
+            let Some(mut data) = record::next(&mut items, &mut left, max)? else {
+                return Ok(false);
+            };
+            let mut link = Link {
+                start: 0,
+                len: data.len() as u32,
+                hash: 0,
+            };
+            (self.writes.try_reserve(1))
+                .and_then(|()| self.links.try_reserve(1))
+                .map_err(|_| Error::NoMemory)?;
+            let Some(start) = space.take_exact(link.blocks()) else {
+                return Ok(false);
+            };
+            link.start = start;
+            data.resize(data.len().next_multiple_of(BLOCK), 0);
+            self.writes.push((start, data));
+            self.links.push(link);
+            if items.peek().is_none() {
+                return Ok(true);
+            }
+        }
+    }
+}
+
 /// Удалённый файл: место свободно после фиксации, следующей за `generation`;
 /// 0 — файла нет ни в одном плане, место свободно, когда его закроют.
 struct Limbo {
@@ -463,7 +536,7 @@ impl Store {
             disk.write(at, &[0u8; BLOCK])?;
         }
         disk.flush()?;
-        let buf = store.superblock(store.generation, None);
+        let buf = superblock(store.blocks, store.generation, None);
         for at in PLACES[store.slot] {
             disk.write(at, &buf)?;
         }
@@ -498,22 +571,6 @@ impl Store {
 
     /// Суперблок: ссылка на последнюю запись — в его указателе, длина и хеш
     /// записи — в печати.
-    fn superblock(&self, generation: u64, last: Option<Link>) -> [u8; BLOCK] {
-        let last = last.unwrap_or_default();
-        let mut seal = [0u8; 32];
-        seal[..8].copy_from_slice(&last.hash.to_le_bytes());
-        seal[8..12].copy_from_slice(&last.len.to_le_bytes());
-        let head = Head {
-            role: ROLE,
-            generation,
-            blocks: self.blocks,
-            block: last.start,
-            birth: generation,
-            seal,
-        };
-        *head.encode()
-    }
-
     /// Последняя запись журнала из суперблока.
     fn last(h: &Head) -> Option<Link> {
         let mut w = [0u8; 8];
@@ -886,69 +943,42 @@ impl Store {
         });
     }
 
-    /// Записи плана по местам; `None` — какой-то записи не нашлось
-    /// непрерывного места.
-    #[allow(clippy::type_complexity)]
-    fn place(
-        &mut self,
-        whole: bool,
-        max: usize,
-    ) -> Result<Option<(Vec<(u64, Vec<u8>)>, Vec<Link>, Option<Link>, bool)>, Error> {
-        let all = || {
-            record::encode(
-                self.names.iter().map(|(p, n)| match n {
-                    Node::Dir => Item::Dir(p),
-                    Node::File(f) => Item::File(p, f),
-                }),
-                max,
-            )
-        };
-        let (encoded, whole) = match whole.then(all) {
-            // На каталог целиком памяти нет: журнал растёт ещё на запись.
-            None | Some(Err(Error::NoMemory)) if !self.rewrite => {
-                (record::encode(self.ops.iter().map(Op::item), max)?, false)
-            }
-            None => return Err(Error::Invalid("rewrite without a catalogue")),
-            Some(encoded) => (encoded?, true),
-        };
-        let mut prev = if whole {
-            None
+    /// Записи плана по местам, без сумм; `None` — какому-то изменению не
+    /// нашлось непрерывного места. Запись — не больше самой большой дыры: место,
+    /// которое держит откат, дробит свободное, а кодировать каталог заново
+    /// записями мельче — под замком — дорого.
+    fn place(&mut self, whole: bool) -> Result<Option<Placed>, Error> {
+        let Self { names, ops, space, live, .. } = self;
+        let mut placed = Placed::default();
+        let done = if whole {
+            let items = names.iter().map(|(p, n)| match n {
+                Node::Dir => Item::Dir(p),
+                Node::File(f) => Item::File(p, f),
+            });
+            placed.fill(space, items, *live)
         } else {
-            self.chain.last().copied()
+            let bytes = ops.iter().map(|o| o.item().len() as u64).sum();
+            placed.fill(space, ops.iter().map(Op::item), bytes)
         };
-        let (mut writes, mut links) = (Vec::new(), Vec::<Link>::new());
-        writes
-            .try_reserve_exact(encoded.len())
-            .and_then(|()| links.try_reserve_exact(encoded.len()))
-            .and_then(|()| self.chain.try_reserve(encoded.len()))
-            // Неудачный план оставит здесь свои записи ([`Store::failed`]).
-            .and_then(|()| self.stale.try_reserve(encoded.len()))
-            .map_err(|_| Error::NoMemory)?;
-        for mut data in encoded {
-            record::seal(&mut data, prev);
-            let mut link = Link {
-                start: 0,
-                len: data.len() as u32,
-                hash: hash(&data),
-            };
-            let Some(start) = self.space.take_exact(link.blocks()) else {
-                for l in &links {
-                    self.space.give(l.start, l.blocks());
-                }
-                return Ok(None);
-            };
-            link.start = start;
-            data.resize(data.len().next_multiple_of(BLOCK), 0);
-            writes.push((start, data));
-            links.push(link);
-            prev = Some(link);
+        // Неудачный план оставит здесь свои записи ([`Store::failed`]).
+        let n = placed.links.len();
+        let done = done.and_then(|ok| {
+            (self.chain.try_reserve(n))
+                .and_then(|()| self.stale.try_reserve(n))
+                .map_or(Err(Error::NoMemory), |()| Ok(ok))
+        });
+        if matches!(done, Ok(true)) {
+            return Ok(Some(placed));
         }
-        Ok(Some((writes, links, prev, whole)))
+        for l in &placed.links {
+            self.space.give(l.start, l.blocks());
+        }
+        done.map(|_| None)
     }
 
     /// План фиксации накопленных изменений; `None` — нечего или прошлый план
     /// ещё пишется.
-    pub fn prepare(&mut self) -> Result<Option<Plan>, Error> {
+    pub fn prepare(&mut self) -> Result<Option<Unsealed>, Error> {
         if self.writing || !self.dirty() {
             return Ok(None);
         }
@@ -962,34 +992,39 @@ impl Store {
         // удаление.
         let catalogue = self.catalogue();
         let low = self.space.free() < catalogue + MARGIN && chain > catalogue + MARGIN / 2;
-        let mut whole = self.rewrite || chain > limit || low;
-        // Записи — каждая в непрерывное место. Нет такого куска — записи
-        // мельче: место, которое держит откат, дробит свободное.
-        let mut max = record::MAX_RECORD;
-        let mut tried = false;
-        let (writes, links, prev, whole) = loop {
-            match self.place(whole, max)? {
-                Some(placed) => break placed,
-                None if max > BLOCK => max /= 2,
-                // Так не поместилось — может поместиться иначе.
-                None if !tried && !self.rewrite => {
-                    (tried, whole, max) = (true, !whole, record::MAX_RECORD);
+        let whole = self.rewrite || chain > limit || low;
+        let mut short = Error::NoMemory;
+        // Так не поместилось — может поместиться иначе: изменения вместо
+        // каталога (журнал растёт ещё на запись) или каталог вместо них.
+        let ways = [Some(whole), (!self.rewrite).then_some(!whole)];
+        let mut placed = None;
+        for whole in ways.into_iter().flatten() {
+            match self.place(whole) {
+                Ok(Some(p)) => {
+                    placed = Some((p, whole));
+                    break;
                 }
-                None => return Err(Error::NoSpace),
+                Ok(None) => short = Error::NoSpace,
+                Err(Error::NoMemory) if whole => {}
+                Err(e) => return Err(e),
             }
+        }
+        let Some((Placed { writes, links }, whole)) = placed else {
+            return Err(short);
         };
-        let generation = self.generation + 1;
         self.writing = true;
         self.planned = self.next_id;
         // Не запишется — следующий план возьмёт каталог целиком.
         self.ops = Vec::new();
         self.queued = 0;
-        Ok(Some(Plan {
+        Ok(Some(Unsealed {
             writes,
-            superblock: self.superblock(generation, prev).into(),
-            places: PLACES[1 - self.slot],
             links,
+            prev: (!whole).then(|| self.chain.last().copied()).flatten(),
             whole,
+            generation: self.generation + 1,
+            blocks: self.blocks,
+            slot: 1 - self.slot,
         }))
     }
 
@@ -1038,6 +1073,7 @@ impl Store {
         let Some(plan) = self.prepare()? else {
             return Ok(false);
         };
+        let plan = plan.seal();
         match write_plan(disk, &plan) {
             Ok(()) => {
                 self.applied(plan);
@@ -1062,6 +1098,22 @@ impl Store {
         self.rewrite = true;
         true
     }
+}
+
+fn superblock(blocks: u64, generation: u64, last: Option<Link>) -> [u8; BLOCK] {
+    let last = last.unwrap_or_default();
+    let mut seal = [0u8; 32];
+    seal[..8].copy_from_slice(&last.hash.to_le_bytes());
+    seal[8..12].copy_from_slice(&last.len.to_le_bytes());
+    let head = Head {
+        role: ROLE,
+        generation,
+        blocks,
+        block: last.start,
+        birth: generation,
+        seal,
+    };
+    *head.encode()
 }
 
 fn write_plan(disk: &mut impl Disk, plan: &Plan) -> Result<(), Error> {
@@ -1102,4 +1154,42 @@ fn read_record(disk: &mut impl Disk, blocks: u64, link: Link) -> Result<Vec<u8>,
         return Err(Error::Corrupt("journal record"));
     }
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Свободны только дыры в один и два блока: изменения ложатся записями по
+    /// дырам за один проход, ни одно не теряется. Мест меньше — отказ.
+    #[test]
+    fn records_follow_the_holes() {
+        let names: Vec<String> = (0..2000).map(|i| alloc::format!("name-{i:06}")).collect();
+        let bytes = names.iter().map(|n| Item::Dir(n).len() as u64).sum::<u64>();
+        let holes = |n: u64| {
+            let mut space = Space::new(0, 10_000);
+            for i in 0..n {
+                space.take(i * 4 + 1 + i % 2, 3 - i % 2).unwrap();
+            }
+            space.take(n * 4, 10_000 - n * 4).unwrap();
+            space
+        };
+        let mut space = holes(20);
+        let free = space.free();
+        let mut placed = Placed::default();
+        let items = || names.iter().map(|n| Item::Dir(n));
+        assert!(placed.fill(&mut space, items(), bytes).unwrap());
+        let used: u64 = placed.links.iter().map(Link::blocks).sum();
+        assert_eq!(space.free() + used, free);
+        let mut back = Vec::new();
+        for ((start, data), link) in placed.writes.iter().zip(&placed.links) {
+            assert_eq!(*start, link.start);
+            assert_eq!(data.len() as u64, link.blocks() * BLOCK as u64);
+            assert!(link.blocks() <= 2);
+            back.extend(record::ops(&data[..link.len as usize]).unwrap());
+        }
+        assert!(back.into_iter().map(Result::unwrap).eq(names.iter().map(|n| Op::Dir(n.clone()))));
+        let mut placed = Placed::default();
+        assert!(!placed.fill(&mut holes(3), items(), bytes).unwrap());
+    }
 }

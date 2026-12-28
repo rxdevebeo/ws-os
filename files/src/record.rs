@@ -6,6 +6,7 @@ use crate::{BLOCK, Error, Extent, File, MAX_EXTENTS, MAX_PATH, Node};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::iter::Peekable;
 
 /// Наибольшая запись: места подряд нужно немного и на раздробленном диске.
 pub const MAX_RECORD: usize = 256 * 1024;
@@ -99,7 +100,7 @@ impl Op {
 
 impl Item<'_> {
     /// Байт в записи.
-    fn len(self) -> usize {
+    pub fn len(self) -> usize {
         match self {
             Item::Dir(p) | Item::Remove(p) => 3 + p.len(),
             Item::File(p, f) => 3 + p.len() + 8 * 4 + 2 + 12 * f.extents.len(),
@@ -138,42 +139,28 @@ impl Item<'_> {
     }
 }
 
-/// Записи с этими изменениями, место под ссылку — нули ([`seal`]). Хотя бы
-/// одна: каталог может быть пуст. Каждая — сразу с местом до целого блока; не
-/// хватило кучи — ошибка: в ядре отказ растущего `Vec` — паника. Запись не
-/// больше `max` байт, если в неё входит хоть одно изменение.
-pub fn encode<'a>(
-    ops: impl Iterator<Item = Item<'a>> + Clone,
+/// Очередная запись, место под ссылку — нули ([`seal`]): столько изменений,
+/// сколько входит в `max` байт; `None` — не входит и первое. `left` — байт во
+/// всех оставшихся изменениях: куча берётся сразу, с местом до целого блока; не
+/// хватило её — ошибка: в ядре отказ растущего `Vec` — паника. Проход один:
+/// каталог кодируется под замком хранилища.
+pub fn next<'a>(
+    items: &mut Peekable<impl Iterator<Item = Item<'a>>>,
+    left: &mut u64,
     max: usize,
-) -> Result<Vec<Vec<u8>>, Error> {
-    let max = max.min(MAX_RECORD);
-    let mut out = Vec::new();
-    let mut rest = ops.peekable();
-    loop {
-        let mut size = LINK;
-        let mut count = 0;
-        for op in rest.clone() {
-            let n = op.len();
-            if count > 0 && size + n > max {
-                break;
-            }
-            size += n;
-            count += 1;
-        }
-        let mut cur = Vec::new();
-        cur.try_reserve_exact(size.next_multiple_of(BLOCK))
-            .map_err(|_| Error::NoMemory)?;
-        cur.resize(LINK, 0);
-        for op in rest.by_ref().take(count) {
-            op.put(&mut cur);
-        }
-        debug_assert_eq!(cur.len(), size);
-        out.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        out.push(cur);
-        if rest.peek().is_none() {
-            return Ok(out);
-        }
+) -> Result<Option<Vec<u8>>, Error> {
+    let size = max.min(MAX_RECORD).min(LINK.saturating_add(*left as usize));
+    let mut cur = Vec::new();
+    cur.try_reserve_exact(size.max(LINK).next_multiple_of(BLOCK))
+        .map_err(|_| Error::NoMemory)?;
+    cur.resize(LINK, 0);
+    while let Some(item) = items.next_if(|i| cur.len() + i.len() <= size) {
+        item.put(&mut cur);
     }
+    *left = left.saturating_sub((cur.len() - LINK) as u64);
+    // Каталог может быть пуст: запись из одной ссылки.
+    let nothing = cur.len() == LINK && items.peek().is_some();
+    Ok((!nothing).then_some(cur))
 }
 
 /// Записывает ссылку на предыдущую запись.

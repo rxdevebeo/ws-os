@@ -531,18 +531,18 @@ fn changes_while_a_plan_is_written() {
     store_file(&mut s, &mut d, "a", &pattern(1, size)).unwrap();
     s.commit(&mut d).unwrap();
     s.mkdir("x").unwrap();
-    let plan = s.prepare().unwrap().unwrap();
+    let plan = s.prepare().unwrap().unwrap().seal();
     assert!(s.prepare().unwrap().is_none(), "one plan at a time");
     s.remove("a", false).unwrap();
     s.applied(plan);
     assert!(store_file(&mut s, &mut d, "b", &pattern(2, size)).is_err());
     s.mkdir("y").unwrap();
-    let plan = s.prepare().unwrap().unwrap();
+    let plan = s.prepare().unwrap().unwrap().seal();
     s.applied(plan);
     // Удаление зафиксировано, но на состояние до него ещё можно откатиться.
     assert!(store_file(&mut s, &mut d, "b", &pattern(2, size)).is_err());
     s.mkdir("z").unwrap();
-    let plan = s.prepare().unwrap().unwrap();
+    let plan = s.prepare().unwrap().unwrap().seal();
     s.applied(plan);
     store_file(&mut s, &mut d, "b", &pattern(2, size)).unwrap();
 }

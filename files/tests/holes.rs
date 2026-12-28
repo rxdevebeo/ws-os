@@ -103,3 +103,40 @@ fn matches_a_bitmap() {
         assert_eq!(s.free(), free.iter().filter(|&&f| f).count() as u64);
     }
 }
+
+/// Сколько занимает план каталога целиком: столько ядро держит замок.
+#[test]
+#[ignore = "замер, а не проверка"]
+fn plan_of_131k_names() {
+    use wsos_files::{BLOCK, Disk, Error, Store};
+    struct Sink(u64);
+    impl Disk for Sink {
+        fn blocks(&self) -> u64 {
+            self.0
+        }
+        fn read(&mut self, _: u64, buf: &mut [u8; BLOCK]) -> Result<(), Error> {
+            buf.fill(0);
+            Ok(())
+        }
+        fn write(&mut self, _: u64, _: &[u8; BLOCK]) -> Result<(), Error> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let mut disk = Sink(1 << 22);
+    let mut s = Store::format(&mut disk).unwrap();
+    for i in 0..131_072 {
+        s.mkdir(&format!("directory-number-{i:08}-with-a-name-of-usual-length")).unwrap();
+    }
+    for _ in 0..5 {
+        let since = Instant::now();
+        let plan = s.prepare().unwrap().unwrap();
+        let locked = since.elapsed().as_micros();
+        let plan = plan.seal();
+        let all = since.elapsed().as_micros();
+        println!("plan of {} records: {locked} us under the lock, {all} us in all", plan.writes.len());
+        s.failed(plan);
+    }
+}

@@ -595,9 +595,11 @@ async fn write_changes() -> Result<bool, Error> {
         plan
     })
     .map_err(|_| Error::Io)??;
-    let Some(mut plan) = plan else {
+    let Some(plan) = plan else {
         return Ok(false);
     };
+    // Суммы — без замка: у большого каталога это миллисекунды.
+    let mut plan = plan.seal();
     let written = write_plan(&mut plan).await;
     with(|s| match written {
         Ok(()) => s.store.applied(plan),

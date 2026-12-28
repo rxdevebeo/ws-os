@@ -26,6 +26,11 @@ impl Space {
         self.free
     }
 
+    /// Самая большая дыра.
+    pub fn largest(&self) -> u64 {
+        self.sizes.last().map_or(0, |&(size, _)| size)
+    }
+
     fn insert(&mut self, at: u64, size: u64) {
         self.holes.insert(at, size);
         self.sizes.insert((size, at));
