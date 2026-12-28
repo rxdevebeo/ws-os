@@ -110,16 +110,18 @@ int main(int argc, char **argv) {
         map = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);
         CHECK(map != MAP_FAILED && !ftruncate(fd, 0) && !munmap(map, 4096) && !ftruncate(fd, size));
         same(fd, 0, size, -1);
-        /* Удаление и замена: место возвращается, файл влезает снова. */
+        /* Удаление и замена: место возвращается, файл влезает снова. Файл уже
+           на диске: только тогда его место ждёт фиксации удаления. */
         fill(fd, size, r + 4);
         syncing = 0;
-        CHECK(!close(fd));
+        CHECK(!fsync(fd) && !close(fd));
         worst = 0;
         t = now_us();
         timed("unlink", unlink(a), t);
         fd = open(a, O_RDWR | O_CREAT | O_EXCL, 0600);
         CHECK(fd >= 0);
         fill(fd, size, r + 5);
+        CHECK(!fsync(fd));
         int small = open(b, O_RDWR | O_CREAT | O_TRUNC, 0600);
         CHECK(small >= 0 && !close(fd));
         worst = 0;
@@ -129,6 +131,27 @@ int main(int argc, char **argv) {
         fill(fd, size, r + 6);
         same(fd, 0, size, r + 6);
         CHECK(!ftruncate(fd, 0));
+        /* То же место — отображению и копированию. */
+        fill(fd, size, r + 7);
+        CHECK(!fsync(fd) && !close(fd) && !unlink(a));
+        fd = open(a, O_RDWR | O_CREAT | O_EXCL, 0600);
+        CHECK(fd >= 0 && !ftruncate(fd, size));
+        map = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        CHECK(map != MAP_FAILED);
+        for (long at = 0; at < size; at += 512) *(long *)(map + at) = at % PIECE + at / PIECE * PIECE + r + 8;
+        CHECK(!munmap(map, size));
+        same(fd, 0, size, r + 8);
+        long part = size / 8;
+        small = open(b, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        CHECK(small >= 0);
+        fill(small, part, r + 9);
+        CHECK(!fsync(fd) && !close(fd) && !unlink(a));
+        fd = open(a, O_RDWR | O_CREAT | O_EXCL, 0600);
+        CHECK(fd >= 0);
+        long from = 0;
+        while (from < part) CHECK(copy_file_range(small, &from, fd, 0, part - from, 0) > 0);
+        same(fd, 0, part, r + 9);
+        CHECK(!close(small) && !unlink(b) && !ftruncate(fd, 0));
     }
     stop = 1;
     CHECK(!pthread_join(one, 0) && !pthread_join(two, 0));

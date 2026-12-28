@@ -1514,6 +1514,21 @@ pub async fn sync_for(owner: &fs::DataOwner) -> Result<(), i64> {
     sync().await
 }
 
+/// Записи в файл области не хватило места: `true` — фиксация могла его
+/// вернуть, и запись стоит повторить. Удалённый файл числится за областью, пока
+/// его удаление не на диске, и без ожидания программа, которая удалила старое
+/// и сразу пишет новое, получала бы `ENOSPC`, хотя место уже её. Так же
+/// отвечает ext4. Имена не менялись и фиксация не идёт — возвращать нечего, и
+/// отказ сразу.
+pub async fn make_room(owner: &fs::DataOwner) -> bool {
+    let due = || {
+        let c = CTL.lock();
+        c.started > c.finished
+    };
+    let renamed = || fs::with(crate::apps::live(), |t| t.changes() > 0).unwrap_or(false);
+    mounted() && (due() || renamed()) && sync_for(owner).await.is_ok()
+}
+
 async fn settle_up(owner: &fs::DataOwner, waiting: bool) {
     let us = owner.unpaid_us();
     if waiting && us != 0 {

@@ -389,11 +389,17 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_SENDFILE => {
             let cap = admit(t, a0).await.min(stored::transfer_step(t, a1));
             let held = stored::hold_source(t, a1, a2, a3.min(cap)).await;
-            settled(t, Some(a1), Some(a0)).await;
-            let r = blocking(t, a0, poll::EPOLLOUT, |t| {
-                files::sendfile(t, a0, a1, a2, a3.min(cap))
-            })
-            .await;
+            let mut asked = false;
+            let r = loop {
+                settled(t, Some(a1), Some(a0)).await;
+                let r = blocking(t, a0, poll::EPOLLOUT, |t| {
+                    files::sendfile(t, a0, a1, a2, a3.min(cap))
+                })
+                .await;
+                if !make_room(t, a0, r, &mut asked).await {
+                    break r;
+                }
+            };
             stored::checked(held, r)
         }
         SYS_COPY_FILE_RANGE if a5 == 0 && let Some(f) = stored::draft(t, a2) => {
@@ -402,8 +408,14 @@ pub async fn dispatch(t: &mut Thread) {
         SYS_COPY_FILE_RANGE => {
             let cap = admit(t, a2).await.min(stored::transfer_step(t, a0));
             let held = stored::hold_source(t, a0, a1, a4.min(cap)).await;
-            settled(t, Some(a0), Some(a2)).await;
-            let r = files::copy_file_range(t, a0, a1, a2, a3, a4.min(cap), a5);
+            let mut asked = false;
+            let r = loop {
+                settled(t, Some(a0), Some(a2)).await;
+                let r = files::copy_file_range(t, a0, a1, a2, a3, a4.min(cap), a5);
+                if !make_room(t, a2, r, &mut asked).await {
+                    break r;
+                }
+            };
             stored::checked(held, r)
         }
         SYS_SPLICE => {
@@ -882,6 +894,19 @@ async fn admit(t: &mut Thread, fd: u64) -> u64 {
     crate::volume::write_step(&owner).unwrap_or(u64::MAX)
 }
 
+/// Запись в `fd` ответила `r`: повторить ли её, дождавшись места удалённых
+/// файлов (`volume::make_room`). `asked` — уже ждали, второй раз незачем.
+async fn make_room(t: &mut Thread, fd: u64, r: i64, asked: &mut bool) -> bool {
+    if r != -crate::fs::ENOSPC || core::mem::replace(asked, true) {
+        return false;
+    }
+    let Some(owner) = files::data_owner(t, fd) else {
+        return false;
+    };
+    let _wait = super::pressure::Wait::new(&t.proc.cpu.pressure.disk);
+    crate::volume::make_room(&owner).await
+}
+
 /// read, pread64, readv, preadv и preadv2 файла из `/files`.
 async fn stored_read(t: &mut Thread, nr: u64, fd: u64, buf: u64, n: u64, at: u64, flags: u64) -> i64 {
     if nr == SYS_PREADV2 && flags != 0 {
@@ -950,6 +975,7 @@ async fn splice(
 ) -> i64 {
     const SPLICE_F_NONBLOCK: u64 = 2;
     let dontwait = flags & SPLICE_F_NONBLOCK != 0;
+    let mut asked = false;
     loop {
         // Без ожидания: аргументы проверяются раньше, чем ждут данных.
         let cap = admit(t, out).await.min(len);
@@ -970,6 +996,7 @@ async fn splice(
                 }
                 0
             }
+            r if make_room(t, out, r, &mut asked).await => 0,
             r => return r,
         };
         if r < 0 {
@@ -1033,6 +1060,7 @@ async fn write_file(t: &mut Thread, fd: u64, parts: &[(u64, u64)], at: Option<u6
         m.finish_cut().await;
     }
     let mut room = 0;
+    let mut asked = false;
     for &(base, len) in parts {
         let len = len.min(MAX_RW - t.written);
         let mut done = 0;
@@ -1047,15 +1075,20 @@ async fn write_file(t: &mut Thread, fd: u64, parts: &[(u64, u64)], at: Option<u6
             // Позиция не больше i64::MAX, а записано меньше 2 ГиБ.
             let pos = at.map(|a| a + t.written);
             let r = files::write_at(t, fd, base.wrapping_add(done), piece, pos);
+            if make_room(t, fd, r, &mut asked).await {
+                continue;
+            }
             if r < 0 {
                 return if t.written == 0 { r } else { t.written as i64 };
             }
-            t.written += r as u64;
-            if (r as u64) < piece {
+            if r == 0 {
                 return t.written as i64;
             }
-            done += piece;
-            room -= piece;
+            // Порция записана не вся — чего не хватило, ответит остаток.
+            t.written += r as u64;
+            done += r as u64;
+            room -= r as u64;
+            asked = false;
         }
     }
     t.written as i64

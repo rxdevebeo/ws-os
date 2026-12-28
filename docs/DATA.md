@@ -44,6 +44,8 @@ Disks cannot shrink.
   operation that must not run twice.
 - Without `fsync` changes are written every 5 seconds: a power cut may lose the
   last ones, but never leaves half of a change.
+- The space of a deleted file in `/data` counts against `data_mib` until the deletion is
+  on the disk. A write that needs this space waits for it; it does not fail.
 - `/tmp` is empty after every start of the program.
 - Blocks have checksums. A damaged file gives a read error instead of wrong data,
   and `status` names the problem.

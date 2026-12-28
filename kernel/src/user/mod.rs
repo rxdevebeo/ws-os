@@ -2379,15 +2379,16 @@ async fn run_thread(mut t: Thread) {
                 let mut past_eof = false;
                 if vector == 14 {
                     // Запись в отображённый файл `/data` — по порциям, как `write`.
-                    if error & 2 != 0 {
-                        let owner = proc.space.lock().write_owner(cr2);
-                        if let Some(owner) = owner {
-                            let _wait = pressure::Wait::new(&proc.cpu.pressure.disk);
-                            crate::volume::admit(&owner).await;
-                            now = crate::time::uptime_us();
-                        }
+                    let owner = match error & 2 != 0 {
+                        true => proc.space.lock().write_owner(cr2),
+                        false => None,
+                    };
+                    if let Some(owner) = &owner {
+                        let _wait = pressure::Wait::new(&proc.cpu.pressure.disk);
+                        crate::volume::admit(owner).await;
+                        now = crate::time::uptime_us();
                     }
-                    let s = now;
+                    let mut s = now;
                     let fault = || {
                         proc.space
                             .lock()
@@ -2401,6 +2402,21 @@ async fn run_thread(mut t: Thread) {
                         && crate::reclaim::caches() > 0
                     {
                         handled = fault();
+                    }
+                    // Дыре файла не хватило места: его могла вернуть фиксация.
+                    if let (Some(owner), Err(Refused::Access | Refused::NoMemory)) =
+                        (&owner, &handled)
+                    {
+                        now = crate::time::uptime_us();
+                        charge_cpu(&mut t, now - s, Some(cpu::Source::Fault));
+                        let more = {
+                            let _wait = pressure::Wait::new(&proc.cpu.pressure.disk);
+                            crate::volume::make_room(owner).await
+                        };
+                        s = crate::time::uptime_us();
+                        if more {
+                            handled = fault();
+                        }
                     }
                     now = crate::time::uptime_us();
                     charge_cpu(&mut t, now - s, Some(cpu::Source::Fault));
