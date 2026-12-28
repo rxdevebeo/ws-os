@@ -696,6 +696,15 @@ impl wsos_gateway::Env for Env {
         hit.body()
     }
 
+    /// Проверено на серверах этих сред; у `python`, `native` и прочих сервер
+    /// может быть любым (`http.server` тело не дочитывает).
+    fn drains(&self, target: u16) -> bool {
+        const DRAIN: [&str; 6] = ["bun", "node", "go", "php", "frankenphp", "ruby"];
+        let programs = &self.client.setup.manifest.programs;
+        let program = programs.iter().find(|p| p.port == Some(target));
+        program.is_some_and(|p| DRAIN.contains(&p.process.profile.name))
+    }
+
     fn stores(&self, target: u16) -> bool {
         let programs = &self.client.setup.manifest.programs;
         programs

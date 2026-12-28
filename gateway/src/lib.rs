@@ -495,6 +495,8 @@ pub trait Env {
     }
     /// Итог экземпляра: ответ получен (`true`) или ошибка 502–504.
     fn suspect(&self, port: u16, ok: bool);
+    /// Сервер программы `target` сам отбрасывает тело, которого она не прочла.
+    fn drains(&self, target: u16) -> bool;
     /// Есть ли у программы `target` хранилище файлов: тогда её ответ с
     /// `X-Accel-Redirect` заменяется файлом.
     fn stores(&self, _target: u16) -> bool {
@@ -1439,7 +1441,11 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             && !request.websocket
             && !request.expect_continue;
         let up = wsos_http1::Upstream {
-            keep_alive: reusable,
+            // Программа, которая не дочитала тело, приняла бы его остаток за
+            // новый запрос — мимо правил входной точки и с ответом чужому
+            // клиенту. После `close` она из соединения больше не читает.
+            keep_alive: reusable
+                && (matches!(request.body, Body::None | Body::Length(0)) || env.drains(target)),
             http11: reusable,
             ..up
         };

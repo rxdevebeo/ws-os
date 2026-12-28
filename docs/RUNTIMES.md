@@ -13,6 +13,11 @@ What each runtime needs on WS-OS and what is different from ordinary Linux.
 - **Listen on `127.0.0.1` and the port from `PORT`.** The gateway is in front.
 - **The visitor's address** is in `X-Forwarded-For`, the scheme in
   `X-Forwarded-Proto`. The gateway sets them itself, so they can be trusted.
+- **A request with a body** may end the connection to the program. Some HTTP servers
+  do not read a body that the program ignored and take it for the next request:
+  `http.server` in Python does. The servers of Bun, Node.js, Go, PHP and Ruby are
+  safe, and the gateway keeps their connections. With the other profiles it sends
+  `Connection: close` with such a request and opens a new connection for the next one.
 - **Native modules** must be built for x86-64 and the C library of the base,
   shown below. `wsos deploy` checks npm packages and stops if a build is missing.
 - **File watching** (`inotify`) works for files of the release, which never change
@@ -148,6 +153,8 @@ env = ["PYTHONPATH=/app/vendor", "PYTHONUNBUFFERED=1"]
 - One process per instance: no `gunicorn` with workers, no `uvicorn --workers`,
   no Celery `prefork` pool. Use `instances`, and `--pool threads` for Celery.
 - `subprocess` and `multiprocessing` do not work; threads do.
+- After a request with a body the gateway opens a new connection to the program.
+  See [Common to all](#common-to-all).
 - **Django, FastAPI:** `init` starts them with `uvicorn`, one process per
   instance, and adds the migrations. SQLite needs `file_locks = true`.
 

@@ -199,6 +199,8 @@ struct World {
     /// Что программа прислала в свободное соединение, прежде чем закрыть его.
     #[cfg(test)]
     idle_answer: Option<Vec<u8>>,
+    /// Программа может не дочитать тело.
+    skips_body: bool,
     /// Файл хранилища программы `/files/a.txt`.
     #[cfg(test)]
     stored_file: Option<Vec<u8>>,
@@ -1055,6 +1057,10 @@ impl<'w> Env for Sim<'w> {
     type Hold = SimHold<'w>;
     type File = Vec<u8>;
 
+    fn drains(&self, _target: u16) -> bool {
+        !self.0.skips_body
+    }
+
     #[cfg(test)]
     fn stores(&self, _target: u16) -> bool {
         self.0.stored_file.is_some()
@@ -1862,6 +1868,7 @@ fn world(data: &[u8]) -> World {
         early_answer: RefCell::new(None),
         #[cfg(test)]
         idle_answer: None,
+        skips_body: false,
         #[cfg(test)]
         stored_file: None,
         #[cfg(test)]
@@ -2334,6 +2341,27 @@ fn malformed_request_blames_its_own_sender() {
     );
     let (model, _) = driven(wire.as_bytes(), peer_conn(true), |_| {});
     assert_eq!(*model.blamed.borrow(), [IpAddr::from([203, 0, 113, 7])]);
+}
+
+/// Канал, по которому ушло тело, следующему запросу не достаётся, если
+/// программа могла его не дочитать.
+#[test]
+fn a_channel_that_carried_a_body_is_not_kept() {
+    let ask = |skips_body, rest: &str| {
+        let wire = format!("{rest}\r\n\r\n");
+        let (model, status) =
+            driven(wire.as_bytes(), peer_conn(false), |m| m.skips_body = skips_body);
+        assert_eq!(status, None, "{wire:?}");
+        model.idle.borrow().len()
+    };
+    let post = "POST / HTTP/1.1\r\nHost: x\r\n";
+    for (skips_body, with_body) in [(false, 1), (true, 0)] {
+        assert_eq!(ask(skips_body, "GET / HTTP/1.1\r\nHost: x"), 1);
+        assert_eq!(ask(skips_body, &format!("{post}Content-Length: 0")), 1);
+        for body in ["Content-Length: 4\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0"] {
+            assert_eq!(ask(skips_body, &format!("{post}{body}")), with_body, "{body:?}");
+        }
+    }
 }
 
 #[test]

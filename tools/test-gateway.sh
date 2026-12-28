@@ -31,7 +31,17 @@ source tools/qemu-server.sh
 export ROOTFS=$rootfs MEMORY=2G CPU=max TIMEOUT=300 WSOS_GATEWAY_CONNS=32
 # Предел к программе — 8: очередь контура образуется при десятке
 # одновременных запросов (проверка ушедших из очереди).
-APP_PORT=3000 WSOS_GATEWAY="gateway_limit_max = 8" WSOS_INIT="/bin/bun /app/load.js" start_server gateway
+# Профиль — настоящий: с `unrestricted` канал после запроса с телом закрывается.
+manifest=out/test-gateway.toml
+cat >"$manifest" <<'TOML'
+gateway_limit_max = 8
+
+[program.app]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+TOML
+APP_PORT=3000 MANIFEST=$manifest start_server gateway
 app_port=$((HOST_PORT + 2))
 for ((i = 0; i < 120; i++)); do
     curl --silent --fail --max-time 5 "http://127.0.0.1:$app_port/" >/dev/null && break
