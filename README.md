@@ -268,6 +268,7 @@ Each procedure is recorded in the signed journal.
 | --- | --- |
 | QEMU, with or without KVM | Works; the main test environment |
 | VirtualBox, VMware Workstation | Works |
+| Kubernetes with KubeVirt | Works as a virtual machine in the cluster, not as a node or a container: [guide](docs/KUBERNETES.md) |
 | Hetzner Cloud | Works: virtio |
 | AWS Nitro | Works: ENA, NVMe |
 | Google Cloud | Works: virtio or gVNIC, NVMe or virtio-scsi. gVNIC only on machine types whose card offers the DQO format (tested on C3); on others, such as N2, set `nic-type=VIRTIO_NET` |

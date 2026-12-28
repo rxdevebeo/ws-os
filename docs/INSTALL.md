@@ -18,6 +18,7 @@ their messages in Russian.
 | AWS (Nitro), Google Cloud | [An own image](#aws-and-google-cloud) | Works |
 | Azure | An own image | Drivers tested in an emulator only |
 | VMware Workstation, VirtualBox | [`tools/vm-image.sh`](#a-virtual-machine-on-your-computer) | Works |
+| Kubernetes | [A virtual machine of KubeVirt](KUBERNETES.md) | Works on one node; moving between nodes not tested |
 
 - x86-64. Two cores and 4 GiB of memory suit a small service; Bun needs a
   processor with AVX2.

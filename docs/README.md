@@ -23,6 +23,7 @@ New here? Read [Getting started](GETTING-STARTED.md), then
 | Set addresses, private networks and outbound rules | [Network](NETWORK.md) |
 | Call Telegram, S3, payment and other APIs without giving the application keys | [External APIs](EXTERNAL-APIS.md), [outbound gateway](technical/EGRESS.md) |
 | Put WS-OS on a server | [Installing on a server](INSTALL.md) |
+| Run WS-OS in a Kubernetes cluster | [Kubernetes with KubeVirt](KUBERNETES.md) |
 | Release a new version, roll back, deploy from CI | [Deploying](DEPLOY.md) |
 | See what the server does, get alerts, find a cause | [Monitoring and logs](MONITORING.md) |
 | Know what is protected, react to an attack, give access to people and AI agents | [Security](SECURITY.md) |
