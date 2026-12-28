@@ -136,6 +136,7 @@ extern "C" fn main(stack: *const usize) -> ! {
         b"hostile-holes" => holes(),
         b"hostile-fill" => fill_own(),
         b"hostile-ports" => ports(),
+        b"hostile-nomem" => no_memory(),
         _ => errors(),
     }
 }
@@ -1306,6 +1307,77 @@ fn ports() -> ! {
     hold();
     // Закрытые сокеты порты вернули.
     hold();
+    exit(0)
+}
+
+/// Ядро собрано с отказами в памяти (`WSOS_ALLOC_FAULTS`). Отказ — ошибка без
+/// следов: `select` не теряет событие и не портит набор, `close_range`
+/// закрывает всё или ничего.
+fn no_memory() -> ! {
+    const SYS_PIPE: usize = 22;
+    const SYS_SELECT: usize = 23;
+    const SYS_FCNTL: usize = 72;
+    const SYS_CLOSE_RANGE: usize = 436;
+    const F_DUPFD: usize = 0;
+    const F_GETFD: usize = 1;
+    const FIRST: usize = 100;
+    const COUNT: usize = 16;
+    /// Вызов до успеха: сам он в памяти тоже может получить отказ.
+    fn insist(mut f: impl FnMut() -> isize) -> isize {
+        (0..1000).map(|_| f()).find(|&r| r != -ENOMEM).unwrap_or(-ENOMEM)
+    }
+
+    let mut pipe = [0i32; 2];
+    // SAFETY: два числа на стеке.
+    let r = insist(|| unsafe { syscall3(SYS_PIPE, pipe.as_mut_ptr() as usize, 0, 0) });
+    check(r == 0, b"pipe");
+    let read = pipe[0] as usize;
+    // SAFETY: байт из статической строки.
+    let r = insist(|| unsafe { syscall3(SYS_WRITE, pipe[1] as usize, b"x".as_ptr() as usize, 1) });
+    check(r == 1, b"write to the pipe");
+
+    // Проверок тысячи: в лог — только ошибка.
+    let sure = |ok: bool, what: &[u8]| {
+        if !ok {
+            check(false, what);
+        }
+    };
+    let mut refused = [0usize; 2];
+    for _ in 0..1000 {
+        let mut set = [0u64; 16];
+        set[read / 64] = 1 << (read % 64);
+        let asked = set;
+        let now = [0u64; 2];
+        // SAFETY: набор и срок на стеке.
+        let r = unsafe {
+            syscall6(SYS_SELECT, read + 1, set.as_mut_ptr() as usize, 0, 0, now.as_ptr() as usize, 0)
+        };
+        refused[0] += usize::from(r == -ENOMEM);
+        sure(r == 1 || r == -ENOMEM, b"select: the pipe is ready, or ENOMEM");
+        sure(set == asked, b"select: the set names the pipe");
+    }
+    for _ in 0..1000 {
+        for fd in FIRST..FIRST + COUNT {
+            // SAFETY: копия своего дескриптора.
+            let r = insist(|| unsafe { syscall3(SYS_FCNTL, read, F_DUPFD, fd) });
+            sure(r == fd as isize, b"F_DUPFD");
+        }
+        // SAFETY: только вопрос о дескрипторе.
+        let is_open = |fd: usize| unsafe { syscall3(SYS_FCNTL, fd, F_GETFD, 0) } >= 0;
+        loop {
+            // SAFETY: закрываются только копии, созданные выше.
+            let r = unsafe { syscall3(SYS_CLOSE_RANGE, FIRST, FIRST + COUNT - 1, 0) };
+            sure(r == 0 || r == -ENOMEM, b"close_range: 0 or ENOMEM");
+            let open = (FIRST..FIRST + COUNT).filter(|&fd| is_open(fd)).count();
+            sure(open == if r == 0 { 0 } else { COUNT }, b"close_range closes all or nothing");
+            if r == 0 {
+                break;
+            }
+            refused[1] += 1;
+        }
+    }
+    check(refused[0] > 0, b"select was refused memory at least once");
+    check(refused[1] > 0, b"close_range was refused memory at least once");
     exit(0)
 }
 

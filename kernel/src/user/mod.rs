@@ -16,6 +16,7 @@
 pub mod budget;
 pub mod cpu;
 pub mod changes;
+mod copied;
 mod crash;
 mod dbfile;
 pub mod denials;

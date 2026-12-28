@@ -1464,6 +1464,7 @@ dependencies = [
  "wsos-gve",
  "wsos-heap",
  "wsos-manifest",
+ "wsos-vault",
  "wsos-vmarea",
  "wsos-web",
  "x86_64",

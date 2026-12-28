@@ -27,6 +27,7 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
 wsos-fat = { path = "../fat" }
 wsos-dhcp6 = { path = "../dhcp6" }
 wsos-manifest = { path = "../manifest" }
+wsos-vault = { path = "../vault" }
 wsos-web = { path = "../web" }
 
 [dev-dependencies]

@@ -10,6 +10,7 @@
 //! `/etc/hosts`, `/etc/passwd` и `/etc/group`, если их нет в rootfs. Их содержимое строится при открытии.
 //! Дескрипторы 0, 1, 2: stdin пуст (EOF), stdout и stderr — в лог ядра.
 
+use super::copied::Copied;
 use super::socket::Fifo;
 use super::{Stream, Thread, changes, stored};
 use crate::fs::{self, Kind, Node, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
@@ -1411,40 +1412,10 @@ fn file(t: &Thread, fd: u64) -> Result<Arc<OpenFile>, i64> {
     get(t, fd).ok_or(-EBADF)
 }
 
-/// Буфер чтения: копия секрета или ключа TLS затирается, как и само значение,
-/// а не остаётся в освобождённой куче ядра (аудит 2026-12-28, S-1).
-pub struct Copied<T: core::ops::DerefMut<Target = [u8]>> {
-    data: T,
-    secret: bool,
-}
-
-impl<T: core::ops::DerefMut<Target = [u8]>> Copied<T> {
-    pub fn new(from: &OpenFile, data: T) -> Self {
-        let secret = matches!(from.kind, FileKind::Data(Data::Secret(_) | Data::Keys(_)));
-        Self { data, secret }
-    }
-}
-
-impl<T: core::ops::DerefMut<Target = [u8]>> core::ops::Deref for Copied<T> {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.data
-    }
-}
-
-impl<T: core::ops::DerefMut<Target = [u8]>> core::ops::DerefMut for Copied<T> {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.data
-    }
-}
-
-impl<T: core::ops::DerefMut<Target = [u8]>> Drop for Copied<T> {
-    fn drop(&mut self) {
-        if self.secret {
-            wsos_vault::Zeroize::zeroize(&mut *self.data);
-        }
-    }
+/// Буфер под чтение из `from`: копию секрета или ключа TLS затирает.
+pub fn copied<T: core::ops::DerefMut<Target = [u8]>>(from: &OpenFile, data: T) -> Copied<T> {
+    let secret = matches!(from.kind, FileKind::Data(Data::Secret(_) | Data::Keys(_)));
+    Copied::new(data, secret)
 }
 
 /// Читает из файла в `out` с позиции `at` (или текущей), возвращает число байт.
@@ -1554,7 +1525,7 @@ pub fn read(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64
     let Some(data) = buffer(size) else {
         return -ENOMEM;
     };
-    let mut data = Copied::new(&f, data);
+    let mut data = copied(&f, data);
     match read_into(&f, &mut data, at) {
         Ok(n) => {
             if t.proc.space.lock().write(buf, &data[..n]).is_err() {
@@ -1829,7 +1800,7 @@ pub fn sendfile(t: &mut Thread, out_fd: u64, in_fd: u64, off_ptr: u64, count: u6
                 read_into(&input, buf, Some(start + done as u64))
             })?,
             _ => {
-                let mut buf = Copied::new(&input, buffer(count).ok_or(-ENOMEM)?);
+                let mut buf = copied(&input, buffer(count).ok_or(-ENOMEM)?);
                 let k = read_into(&input, &mut buf, Some(start))?;
                 let w = write_bytes(t, &out, &buf[..k], None);
                 if w < 0 {
@@ -1991,7 +1962,7 @@ pub fn copy_file_range(
         {
             return Err(-EINVAL);
         }
-        let mut buf = Copied::new(&input, buffer(len).ok_or(-ENOMEM)?);
+        let mut buf = copied(&input, buffer(len).ok_or(-ENOMEM)?);
         let k = read_into(&input, &mut buf, Some(from))?;
         if k == 0 {
             return Ok(0);

@@ -53,7 +53,7 @@ jobs:
             tls: true
           # Враждебные программы и сеть.
           - area: hostile
-            scenarios: hostile,ssh-hostile,resources
+            scenarios: hostile,ssh-hostile,resources,secret-wipe
           - area: attacks
             scenarios: guard,breach,proxy-forge
             bun: true
