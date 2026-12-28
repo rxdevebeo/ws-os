@@ -3,6 +3,8 @@
 //   GET /do?what=X&s=N   N секунд делать X; ответ — сразу
 //     cpu      вычисления на всех ядрах
 //     sys      частые системные вызовы на всех ядрах
+//     loop     короткие соединения с самой собой через 127.0.0.1
+//     meta     создание, переименование и удаление пустых файлов в /tmp
 //     rfiles, rdb   чтение случайных мегабайт набора из /files, /db
 //     wfiles, wdb   запись по кругу в /files (новые файлы), /db
 //   GET /prepare?mib=N   создать наборы для чтения (больше памяти машины)
@@ -18,6 +20,7 @@ const crypto = require("node:crypto");
 const MIB = 1 << 20;
 const buf = crypto.randomBytes(MIB);
 const PART = ${PART};
+const self_url = "http://127.0.0.1:${Number(process.env.PORT)}/";
 const open = new Map();
 const get = (path, how) => {
   if (!open.has(path)) open.set(path, fs.openSync(path, how));
@@ -27,6 +30,19 @@ let n = 0;
 const step = {
   cpu() { let h = 0; for (let i = 0; i < 3e6; i++) h = (Math.imul(h, 31) + i) | 0; n += h === 1 ? 2 : 1; },
   sys() { for (let i = 0; i < 500; i++) fs.fstatSync(0, { throwIfNoEntry: false }); n += 500; },
+  async loop() {
+    await Promise.all(Array.from({ length: 16 }, () =>
+      fetch(self_url, { headers: { connection: "close" } }).then((r) => r.arrayBuffer())));
+    n += 16;
+  },
+  meta(id) {
+    for (let i = 0; i < 50; i++) {
+      const path = "/tmp/m" + process.pid + "-" + id + "-" + (n++ % 512);
+      fs.closeSync(fs.openSync(path, "w"));
+      fs.renameSync(path, path + "x");
+      fs.unlinkSync(path + "x");
+    }
+  },
   read(dir, parts) {
     const f = get(dir + "/set" + Math.floor(Math.random() * parts), "r");
     fs.readSync(f, buf, 0, MIB, Math.floor(Math.random() * PART) * MIB); n++;
@@ -49,7 +65,7 @@ onmessage = async ({ data: { what, until, id, parts } }) => {
       while (Date.now() < slice) {
         if (what === "rfiles") step.read("/files", parts);
         else if (what === "rdb") step.read("/db", parts);
-        else step[what](id);
+        else await step[what](id);
       }
       await new Promise((r) => setTimeout(r, 0));
     }
