@@ -1994,6 +1994,38 @@ def synflood(lab):
         c.close()
         return r
 
+    # Сокет, который RST вернул слушать, сразу достаётся следующему SYN. Счёт
+    # соединений обязан перейти к новому адресу: иначе один адрес берёт больше
+    # своего предела, а лишнее записано на чужой.
+    def alive(src, decoy):
+        conns = []
+        for i in range(80):
+            if decoy:
+                # Прежний клиент: его SYN-ACK принят, но не подтверждён.
+                old = lab.conn(lab.client(100 + i))
+                old.syn()
+                lab.pump_until(lambda: old.rcv_nxt is not None, 1.0)
+                old.send_tcp(RST)
+                lab.conns.pop((old.src, old.port), None)
+            c = lab.conn(src)
+            c.syn()
+            conns.append(c)
+            lab.pump_until(lambda: c.rcv_nxt is not None or c.reset, 1.0)
+            if c.rcv_nxt is not None and not c.reset:
+                c.send_tcp(ACK)
+                c.established = True
+        lab.pump(1.0)
+        held = [c for c in conns if c.established and not c.reset]
+        for c in conns:
+            c.close()
+        lab.pump(1.0)
+        return len(held)
+
+    plain, sly = alive(lab.client(221), False), alive(lab.client(222), True)
+    check(0 < plain < 80 and sly <= plain,
+          f"предел соединений с адреса: {plain}, после чужих SYN и RST — {sly}",
+          f"предел соединений с адреса обойдён: {plain} обычных, {sly} после чужих SYN и RST")
+
     flood(2000)
     lab.pump(0.5)
     results = []

@@ -1370,19 +1370,24 @@ fn visit(pool: &mut Pool, i: usize, n: &mut net::Net, now: u64) -> bool {
         (s.state(), e.map(|e| IpAddr::from(e.addr)), e.map_or(0, |e| e.port))
     };
 
-    // Новый клиент на этом сокете.
+    // Новый клиент на этом сокете. Прежний мог уйти между двумя обходами: RST
+    // до конца рукопожатия возвращает сокет слушать, и его сразу занимает
+    // следующий SYN. Запись прежнего вела бы чужой счёт.
     if let Some(full) = remote
-        && pool.entries[i].remote.is_none()
         && state != State::Closed
         && state != State::Listen
+        && pool.entries[i].remote != Some(client_net(full))
     {
         if pool.listen == Listen::Local && !is_local(full) {
             metrics::CONN_REJECTED_IP.inc();
             n.sockets.get_mut::<tcp::Socket>(handle).abort();
             return false;
         }
+        pool.set_syn(i, None);
         pool.set_remote(i, Some(client_net(full)));
         // Порты чужих машин с портами соседей не путать (`neighbours`).
+    }
+    if let Some(full) = remote {
         pool.entries[i].from = if is_local(full) { from } else { 0 };
     }
     // Рукопожатие закончено, адрес клиента настоящий: проверяем лимит на него.
