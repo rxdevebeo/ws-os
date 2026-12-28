@@ -96,6 +96,7 @@ quota-flood   full   partial  -          tools/test-quota-flood.sh
 quota-fill    full   partial  -          tools/test-quota-flood.sh fill
 room          full   partial  -          tools/test-room.sh
 room-names    full   partial  -          tools/test-room.sh names
+db-full       full   partial  -          tools/test-db-full.sh
 revert        full   partial  -          tools/test-revert.sh
 stop          full   partial  P14        tools/test-stop.sh
 deadline      full   partial  P5         tools/test-deadline.sh

@@ -1171,6 +1171,10 @@ pub fn full(area: &str) -> Option<(&'static str, u64, u64)> {
             };
             return Some((what, mib(total), mib(most)));
         }
+        if !s.spacious(area, 1) {
+            let what = "the disk of /db without the room kept for other programs, MiB";
+            return Some((what, mib(s.blocks - s.free), mib(s.blocks)));
+        }
         let (names, most) = (s.taken(), s.names_for(area, 1));
         let what = if names < max_names() {
             "the number of files in /db without those kept for other programs"
@@ -1527,6 +1531,17 @@ impl State {
             others.map(|(_, u)| (u.pages, u.max_pages))
         };
         room::limit(self.capacity(), total, more, others)
+    }
+
+    /// Осталось ли на диске место, чтобы файлы области `area` росли ещё на
+    /// `more` страниц. Счёт областей служебных блоков не знает: у каждого
+    /// файла есть хотя бы один, и тысячи мелких заняли бы обещанное соседям, а
+    /// с ним и место на копии при перезаписи.
+    fn spacious(&self, area: &str, more: u64) -> bool {
+        let others = self.areas.iter().filter(|(name, _)| name.as_str() != area);
+        let owed = room::owed(self.capacity(), others.map(|(_, u)| (u.pages, u.max_pages)));
+        // Несохранённая страница может быть первой у файла, со своим узлом.
+        2 * (self.dirty + more + self.reserve()) + owed <= self.free
     }
 
     /// Новая длина файла в счёте области.
@@ -1993,7 +2008,10 @@ impl State {
             if self.dirty + more > self.dirty_max() {
                 return Ok(Put::Full);
             }
-            if self.dirty + more + self.reserve() > self.free {
+            let grows = pages(end) > pages(i.len);
+            if self.dirty + more + self.reserve() > self.free
+                || grows && !i.dead() && !self.spacious(&i.area, more)
+            {
                 return Ok(Put::Space);
             }
         }
