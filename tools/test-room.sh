@@ -21,6 +21,13 @@ rm -f "$disk"
 truncate -s 512M "$disk"
 source tools/qemu-server.sh
 export ROOTFS=$rootfs MANIFEST=manifests/room.toml MEMORY=${MEMORY:-1G} PROFILE=${PROFILE:-release} CPU=max TIMEOUT=900 APP_PORT=3000 TLS_PORT=3001 FILES_DISK=$disk
+if [[ $what == names ]]; then
+    # /data бывает только с томом.
+    export DATA_DISK=out/test-room-data.img MANIFEST=out/test-room-names.toml
+    rm -f "$DATA_DISK"
+    truncate -s 256M "$DATA_DISK"
+    { echo "volume = true"; cat manifests/room.toml; } >"$MANIFEST"
+fi
 big=http://127.0.0.1:$((HOST_PORT + 2))
 small=http://127.0.0.1:$((HOST_PORT + 3))
 get() { curl --silent --show-error --max-time 400 "$1"; }
