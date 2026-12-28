@@ -281,15 +281,17 @@ failover IP) are declared per family.
 
 ## Applications that were tried
 
-In December 2026 we ran 100 popular web applications and framework samples on WS-OS:
-85 work, 14 work with remarks, 1 does not start.
+In December 2026 we ran 135 applications and framework samples on WS-OS. One of them does
+not start: Gitea needs the `git` program.
+
+**The full scenario: 116 applications.** 99 work, 16 work with remarks, 1 does not start.
 
 | Runtime | Work | With remarks | Do not start | For example |
 | --- | --- | --- | --- | --- |
-| PHP | 31 | 4 | 0 | WordPress, Drupal, Magento, Moodle; Nextcloud with remarks |
-| Node.js, Bun | 22 | 5 | 0 | Ghost, Strapi, Directus, Next.js; n8n with remarks |
-| Python | 14 | 1 | 0 | Django, FastAPI, NetBox, Open WebUI |
-| Go | 10 | 1 | 1 | Grafana, Mattermost, PocketBase; Gitea does not start: it needs the `git` program |
+| PHP | 32 | 6 | 0 | WordPress, Drupal, Magento, Moodle; Nextcloud with remarks |
+| Node.js, Bun | 24 | 5 | 0 | Ghost, Strapi, Directus, Next.js; n8n with remarks |
+| Python | 15 | 1 | 0 | Django, FastAPI, NetBox, Home Assistant |
+| Go | 20 | 1 | 1 | Grafana, Mattermost, Prometheus, Loki; Gotify with remarks |
 | Ruby | 6 | 0 | 0 | Rails, Discourse, Mastodon, Redmine |
 | Rust, Java, C# | 2 | 3 | 0 | Lemmy, Spring PetClinic; Vaultwarden with remarks |
 
@@ -301,6 +303,18 @@ In December 2026 we ran 100 popular web applications and framework samples on WS
   application.
 - Plugins and themes are installed when a release is built, not from the admin panel.
 
+**Startup only: 18 blockchain nodes and BTCPay Server.** All 19 start and answer a request.
+
+- **With the `cgo` profile (14):** Bitcoin Core, Litecoin Core, Dogecoin Core, Monero,
+  Zcash, geth, BSC geth, Reth, Lighthouse, Avalanche, Cardano, Stellar, XRP Ledger, lnd.
+- **With `unrestricted` (5):** Cosmos (gaiad), Polkadot, Tron, phoenixd, BTCPay Server.
+  This profile turns the system call filter off, so do not use it in production.
+- **Not checked:** load, sync with a live network, power resets, updates.
+- A node connects to its peers over TCP, but does not accept connections from the
+  internet. `/data` is kept in memory: the full chain of a large network does not fit.
+
+The versions and the remarks for each application are on
+[ws-os.org](https://ws-os.org/en/development/#application-support).
 The recipes are in [`tools/apps/recipes/`](tools/apps/recipes).
 
 ## Limits
