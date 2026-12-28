@@ -875,7 +875,10 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
         }
         Op::TrustedProxy => Get(buf).addr().is_some_and(tcp::is_trusted_proxy).into(),
         Op::BadRequest => {
-            signal_bad_request(client.checked(client.peer));
+            // За балансировщиком клиента называет процесс, как и в `Client`:
+            // адрес соединения — сам балансировщик, к нему решений нет.
+            let addr = Get(buf).addr().unwrap_or(client.peer);
+            signal_bad_request(client.checked(addr));
             0
         }
         Op::Alive => {

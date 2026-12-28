@@ -12,7 +12,9 @@
 #   - одно действие у трёх разных адресов — привычка программы: третьему
 #     решения нет;
 #   - параметры запроса (в них бывают секреты) в записи не попадают;
-#   - оповещение о виде действий одно, остальное — счётом.
+#   - оповещение о виде действий одно, остальное — счётом;
+#   - неисправные запросы (сигнал bad-request) засчитаны тому, кого назвал
+#     балансировщик в этом запросе, а не клиенту прошлого запроса соединения.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -112,6 +114,26 @@ for n in 1 2 3; do as 198.51.100.3$n "/fetch?url=http://192.0.2.9/" >/dev/null; 
 [[ $(code 198.51.100.33 /) == 200 ]] || fail "привычка программы принята за атаку: $(console breaches)"
 grep -q "192.0.2.9:80.*many clients cause it" <<<"$(console breaches)" || fail "нет вывода о привычке: $(console breaches)"
 echo "ok   breach: одно действие у трёх адресов — программа, а не клиент"
+
+# 50 неисправных запросов 203.0.113.8, каждый — вслед за честным запросом
+# 198.51.100.40 по тому же соединению.
+python3 -I - "$((HOST_PORT + 2))" <<'PY' || fail "неисправные запросы: не те ответы"
+import socket, sys
+port = int(sys.argv[1])
+for _ in range(50):
+    s = socket.create_connection(("127.0.0.1", port), timeout=60)
+    s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 198.51.100.40\r\n\r\n"
+              b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n"
+              b"X-Forwarded-For: 203.0.113.8\r\n\r\n")
+    data = b""
+    while part := s.recv(65536):
+        data += part
+    assert data.startswith(b"HTTP/1.1 200") and b"HTTP/1.1 400" in data, data[:300]
+PY
+[[ $(code 203.0.113.8 /) == 403 ]] || fail "неисправные запросы: решения нет: $(console bans)"
+[[ $(code 198.51.100.40 /) == 200 ]] || fail "за неисправные запросы ответил сосед по соединению"
+grep -q "198.51.100.40" <<<"$(console bans)" && fail "решение соседу по соединению: $(console bans)"
+echo "ok   bad-request: за балансировщиком решение получает отправитель неисправных запросов, а не сосед по соединению"
 
 log_has "breach: app\[[0-9]*\]: forbidden connection" || fail "нет оповещения о соединении"
 alerts=$(grep -ac "breach: app\[[0-9]*\]: forbidden connection" "$log")

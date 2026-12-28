@@ -181,6 +181,8 @@ struct World {
     #[cfg(test)]
     client_banned: fn(IpAddr) -> bool,
     #[cfg(test)]
+    blamed: RefCell<Vec<IpAddr>>,
+    #[cfg(test)]
     healthy_override: Option<bool>,
     #[cfg(test)]
     admit_override: Option<u32>,
@@ -1180,7 +1182,10 @@ impl<'w> Env for Sim<'w> {
 
     fn set_client(&self, _addr: IpAddr) {}
 
-    fn signal_bad_request(&self, _client: IpAddr) {}
+    fn signal_bad_request(&self, _client: IpAddr) {
+        #[cfg(test)]
+        self.0.blamed.borrow_mut().push(_client);
+    }
 
     #[cfg(test)]
     fn trusted_proxy(&self, addr: IpAddr) -> bool {
@@ -1842,6 +1847,8 @@ fn world(data: &[u8]) -> World {
         #[cfg(test)]
         client_banned: |_| false,
         #[cfg(test)]
+        blamed: RefCell::new(Vec::new()),
+        #[cfg(test)]
         healthy_override: None,
         #[cfg(test)]
         admit_override: None,
@@ -2284,6 +2291,49 @@ fn forwarded_client_errors_and_bans_are_http_errors() {
         client_bytes(&model),
         error_response(400, "Bad Request", None)
     );
+}
+
+/// Неисправный запрос за балансировщиком: отвечает тот, кого балансировщик
+/// назвал в этом же запросе, а не клиент прошлого и не тот, кого вписал клиент.
+#[test]
+fn malformed_request_blames_its_own_sender() {
+    let lb = IpAddr::from([192, 0, 2, 10]);
+    let bad = IpAddr::from([203, 0, 113, 66]);
+    let good = "GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 203.0.113.5\r\n\r\n";
+    let twice = "Content-Length: 3\r\nContent-Length: 4\r\n";
+    let own = "X-Forwarded-For: 6.6.6.6, 203.0.113.66, 10.0.0.2\r\n";
+    let cases = [
+        (format!("GET / HTTP/1.1\r\nHost: x\r\n{twice}{own}\r\n"), bad),
+        // Поля нет, адрес неразборчив, заголовок оборван на голом LF.
+        (format!("GET / HTTP/1.1\r\nHost: x\r\n{twice}\r\n"), lb),
+        (format!("GET / HTTP/1.1\r\n{twice}X-Forwarded-For: junk\r\n\r\n"), lb),
+        (format!("GET / HTTP/1.1\r\n{own}Host: x\n\r\n\r\n"), lb),
+        // Клиент вписал похожее поле, перенос или голый CR.
+        (format!("GET / HTTP/1.1\r\nHost: x\r\n{own}X-Forwarded-For : 6.6.6.6\r\n\r\n"), lb),
+        (format!("GET / HTTP/1.1\r\nHost: x\r\n{own} , 6.6.6.6\r\n\r\n"), lb),
+        (format!("GET / HTTP/1.1\r\nHost: x\r\n{own}A: b\rX-Forwarded-For: 6.6.6.6\r\n\r\n"), lb),
+    ];
+    for (request, blamed) in cases {
+        for before in ["", good] {
+            let wire = format!("{before}{request}");
+            let (model, status) = driven(wire.as_bytes(), peer_conn(true), |m| {
+                m.domains = true;
+                m.trusted_proxy = trust_10;
+            });
+            assert_eq!(status, Some(400), "{wire:?}");
+            assert_eq!(*model.blamed.borrow(), [blamed], "{wire:?}");
+        }
+        // Без доверия к соединению поле ничего не значит.
+        let (model, _) = driven(request.as_bytes(), peer_conn(false), |_| {});
+        assert_eq!(*model.blamed.borrow(), [lb], "{request:?}");
+    }
+
+    // Клиента назвал PROXY: он один на всё соединение, поля не в счёт.
+    let wire = format!(
+        "PROXY TCP4 203.0.113.7 198.51.100.1 4711 80\r\nGET / HTTP/1.1\r\nHost: x\r\n{twice}{own}\r\n"
+    );
+    let (model, _) = driven(wire.as_bytes(), peer_conn(true), |_| {});
+    assert_eq!(*model.blamed.borrow(), [IpAddr::from([203, 0, 113, 7])]);
 }
 
 #[test]

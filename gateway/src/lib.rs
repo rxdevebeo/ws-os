@@ -669,6 +669,31 @@ fn forwarded_client(head: &[u8], trusted: impl Fn(IpAddr) -> bool) -> Result<Opt
     Ok(leftmost)
 }
 
+/// Чей заголовок, который не разобран (`Reject`), на соединении доверенного
+/// балансировщика: клиент из `X-Forwarded-For`, если это поле в нём
+/// однозначно. Иначе `None`: в испорченном заголовке поле, похожее на
+/// `X-Forwarded-For`, мог написать сам клиент, и отвечал бы чужой адрес.
+fn sender(head: &[u8], trusted: impl Fn(IpAddr) -> bool) -> Option<IpAddr> {
+    const NAME: &[u8] = b"x-forwarded-for";
+    let clear = head.ends_with(b"\r\n\r\n")
+        && head.split(|&b| b == b'\n').all(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let name = line.split(|&b| b == b':').next().unwrap_or(line);
+            // Перенос строки продолжил бы поле, голый CR — разделил.
+            !line.starts_with(b" ")
+                && !line.starts_with(b"\t")
+                && !line.contains(&b'\r')
+                && (name.eq_ignore_ascii_case(NAME)
+                    || !name
+                        .to_ascii_lowercase()
+                        .windows(NAME.len())
+                        .any(|w| w == NAME))
+        });
+    clear
+        .then(|| forwarded_client(head, trusted).ok().flatten())
+        .flatten()
+}
+
 /// Порция тела ответа от программы к сроку `deadline_us`. У долгого ответа
 /// (`long`) — и уход клиента, и вытеснение места: поток событий молчит
 /// минутами, и без этого ушедший клиент или вытесненный ответ держали бы
@@ -980,7 +1005,6 @@ pub async fn serve<E: Env, R: Read, W: Write>(
     current: &mut Active<E::Trace>,
 ) -> Result<(), Stop> {
     let cfg = *env.config();
-    let mut client = conn.peer;
     // Адрес соединения: из PROXY или сокета; запрос от балансировщика может
     // назвать своего клиента (`X-Forwarded-For`).
     let mut base_client = conn.peer;
@@ -1002,6 +1026,9 @@ pub async fn serve<E: Env, R: Read, W: Write>(
     let mut tls_client = None;
     let mut first = true;
     loop {
+        // Клиент прошлого запроса за следующий не отвечает: пока заголовок не
+        // разобран, известен только адрес соединения.
+        let mut client = base_client;
         // Между запросами — простой keep-alive до первого байта следующего
         // (RESILIENCE Т2); при давлении — короткий срок заголовка, как раньше:
         // молчащие соединения освобождают обработчики.
@@ -1156,7 +1183,12 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         from_terminator = false;
         current.head = false;
         let request =
-            wsos_http1::parse_request(&buf[..head_end]).map_err(|r| bad_request(env, client, r))?;
+            wsos_http1::parse_request(&buf[..head_end]).map_err(|r| {
+                let named = (conn.from_proxy && proxy_named.is_none())
+                    .then(|| sender(&buf[..head_end], |a| env.trusted_proxy(a)))
+                    .flatten();
+                bad_request(env, named.unwrap_or(client), r)
+            })?;
         // Балансировщик называет клиента в каждом запросе: соединение у него
         // общее для многих.
         let mut lb_https = false;
