@@ -10,6 +10,7 @@
 //! `/etc/hosts`, `/etc/passwd` и `/etc/group`, если их нет в rootfs. Их содержимое строится при открытии.
 //! Дескрипторы 0, 1, 2: stdin пуст (EOF), stdout и stderr — в лог ядра.
 
+use super::copied::Copied;
 use super::socket::Fifo;
 use super::{Stream, Thread, changes, stored};
 use crate::fs::{self, Kind, Node, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
@@ -350,7 +351,7 @@ pub fn served(kind: FileKind) -> Arc<OpenFile> {
 /// трогает сеть (каналы и клиенты процесса HTTP). Блокировки файлов снимает
 /// вызвавший.
 pub fn close_now(proc: &super::Process, fd: u64) -> i64 {
-    let (file, epolls) = {
+    let (mut file, epolls) = {
         let mut files = proc.files.lock();
         let Some(file) = files.get(fd) else {
             return -EBADF;
@@ -358,7 +359,7 @@ pub fn close_now(proc: &super::Process, fd: u64) -> i64 {
         files.close(fd);
         (file, files.epoll_files())
     };
-    forget_in_epoll(&epolls, core::slice::from_ref(&file));
+    forget_in_epoll(&epolls, core::slice::from_mut(&mut file));
     0
 }
 
@@ -368,7 +369,7 @@ pub fn close_plain(
     proc: &super::Process,
     fd: u64,
 ) -> Option<(Arc<OpenFile>, Vec<Arc<OpenFile>>)> {
-    let (file, epolls) = {
+    let (mut file, epolls) = {
         let mut files = proc.files.lock();
         let file = files.get(fd).filter(|f| f.is_plain())?;
         files.close(fd);
@@ -376,7 +377,7 @@ pub fn close_plain(
     };
     // POSIX: закрытие любого дескриптора файла снимает блокировки процесса на нём.
     super::locks::closed(proc, &file);
-    forget_in_epoll(&epolls, core::slice::from_ref(&file));
+    forget_in_epoll(&epolls, core::slice::from_mut(&mut file));
     Some((file, epolls))
 }
 
@@ -1321,19 +1322,19 @@ pub fn close(t: &mut Thread, fd: u64) -> i64 {
     // POSIX: закрытие любого дескриптора файла снимает блокировки процесса на нём.
     if let Some(f) = f {
         super::locks::closed(&t.proc, &f);
-        forget_in_epoll(&eps, &[f]);
+        forget_in_epoll(&eps, &mut [f]);
     }
     r
 }
 
 /// Снимает из epoll подписки на закрытые файлы `closed`. Как в Linux: пока
 /// открыта копия дескриптора (`dup`), подписка живёт, под прежним номером.
-fn forget_in_epoll(eps: &[Arc<OpenFile>], closed: &[Arc<OpenFile>]) {
+fn forget_in_epoll(eps: &[Arc<OpenFile>], closed: &mut [Arc<OpenFile>]) {
     // По порядку адресов: `close_range` закрывает тысячи дескрипторов сразу.
-    let mut closed: Vec<*const OpenFile> = closed.iter().map(Arc::as_ptr).collect();
-    closed.sort_unstable();
+    closed.sort_unstable_by_key(Arc::as_ptr);
     let gone = |file: &Arc<OpenFile>| {
-        file.fds.load(Ordering::Relaxed) == 0 && closed.binary_search(&Arc::as_ptr(file)).is_ok()
+        file.fds.load(Ordering::Relaxed) == 0
+            && closed.binary_search_by_key(&Arc::as_ptr(file), Arc::as_ptr).is_ok()
     };
     for ep in eps {
         let FileKind::Epoll(e) = &ep.kind else {
@@ -1385,7 +1386,11 @@ pub fn close_range(t: &mut Thread, first: u64, last: u64, flags: u64) -> i64 {
     }
     let eps = t.proc.files.lock().epoll_files();
     let mut files = t.proc.files.lock();
-    let mut closed = Vec::new();
+    // Место — до первого закрытия: на полпути отказать уже нельзя.
+    let open = (first..=end).filter(|&fd| files.get(fd).is_some()).count();
+    let Some(mut closed) = crate::memory::try_with_capacity(open) else {
+        return -ENOMEM;
+    };
     for fd in first..=end {
         if let Some(f) = files.get(fd) {
             super::locks::closed(&t.proc, &f);
@@ -1394,7 +1399,7 @@ pub fn close_range(t: &mut Thread, first: u64, last: u64, flags: u64) -> i64 {
         }
     }
     drop(files);
-    forget_in_epoll(&eps, &closed);
+    forget_in_epoll(&eps, &mut closed);
     0
 }
 
@@ -1405,6 +1410,12 @@ pub fn path_of(t: &Thread, fd: u64) -> Option<String> {
 
 fn file(t: &Thread, fd: u64) -> Result<Arc<OpenFile>, i64> {
     get(t, fd).ok_or(-EBADF)
+}
+
+/// Буфер под чтение из `from`: копию секрета или ключа TLS затирает.
+pub fn copied<T: core::ops::DerefMut<Target = [u8]>>(from: &OpenFile, data: T) -> Copied<T> {
+    let secret = matches!(from.kind, FileKind::Data(Data::Secret(_) | Data::Keys(_)));
+    Copied::new(data, secret)
 }
 
 /// Читает из файла в `out` с позиции `at` (или текущей), возвращает число байт.
@@ -1511,9 +1522,10 @@ pub fn read(t: &mut Thread, fd: u64, buf: u64, len: u64, at: Option<u64>) -> i64
     {
         return -EFAULT;
     }
-    let Some(mut data) = buffer(size) else {
+    let Some(data) = buffer(size) else {
         return -ENOMEM;
     };
+    let mut data = copied(&f, data);
     match read_into(&f, &mut data, at) {
         Ok(n) => {
             if t.proc.space.lock().write(buf, &data[..n]).is_err() {
@@ -1554,6 +1566,21 @@ pub fn synchronous(t: &Thread, fd: u64) -> bool {
     matches!(t.proc.files.lock().fds.get(fd as usize), Some(Some(f))
         if f.file.flags.load(Ordering::Relaxed) & O_DSYNC != 0
             && matches!(&f.file.kind, FileKind::Mem(m) if m.data_owner().is_some()))
+}
+
+/// Есть ли у дескриптора что сохранять на томе. У `/tmp`, сокетов и файлов
+/// ядра нет: их `fsync` не занимает диск и не считается за областью `/data`
+/// (аудит 2026-12-28, P-4).
+pub fn on_volume(t: &Thread, fd: u64) -> bool {
+    get(t, fd).is_none_or(|f| match &f.kind {
+        FileKind::Mem(m) => m.data_owner().is_some() || m.id() != 0,
+        FileKind::Dir(_)
+        | FileKind::Stored(_)
+        | FileKind::Draft(_)
+        | FileKind::StoreDir(_)
+        | FileKind::Db(_) => true,
+        _ => false,
+    })
 }
 
 /// Файл в памяти: tmpfs, `/data`, memfd.
@@ -1773,7 +1800,7 @@ pub fn sendfile(t: &mut Thread, out_fd: u64, in_fd: u64, off_ptr: u64, count: u6
                 read_into(&input, buf, Some(start + done as u64))
             })?,
             _ => {
-                let mut buf = buffer(count).ok_or(-ENOMEM)?;
+                let mut buf = copied(&input, buffer(count).ok_or(-ENOMEM)?);
                 let k = read_into(&input, &mut buf, Some(start))?;
                 let w = write_bytes(t, &out, &buf[..k], None);
                 if w < 0 {
@@ -1935,7 +1962,7 @@ pub fn copy_file_range(
         {
             return Err(-EINVAL);
         }
-        let mut buf = buffer(len).ok_or(-ENOMEM)?;
+        let mut buf = copied(&input, buffer(len).ok_or(-ENOMEM)?);
         let k = read_into(&input, &mut buf, Some(from))?;
         if k == 0 {
             return Ok(0);
@@ -2777,7 +2804,7 @@ pub fn dup(t: &mut Thread, fd: u64, min: Option<u64>, target: Option<u64>, cloex
             // снимаются, как у `close`.
             if let Some(old) = replaced {
                 super::locks::closed(&t.proc, &old);
-                forget_in_epoll(&eps, &[old]);
+                forget_in_epoll(&eps, &mut [old]);
             }
             new as i64
         }

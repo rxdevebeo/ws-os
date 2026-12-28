@@ -92,20 +92,18 @@ impl Admission for KernelAdmission {
 /// Запрос адреса `addr` отдан программе с портом входной точки `port`.
 pub fn visit(addr: IpAddr, port: u16) {
     if let Some(t) = GATEWAY_TABLE.lock().as_mut() {
-        t.visit(client_key(addr), port);
+        t.visit(client_key(addr), port, time::uptime_us());
     }
 }
 
-/// С адреса `addr` за последние `window_us` был запрос, и программе с портом
-/// `port` входная точка его запросы отдавала: чужих клиентов программа не
+/// За последние `window_us` входная точка отдавала программе с портом `port`
+/// запрос с адреса `addr`: чужих и давно ушедших клиентов программа не
 /// называет.
 pub fn seen_within(addr: IpAddr, port: u16, window_us: u64) -> bool {
     let key = client_key(addr);
     let now = time::uptime_us();
     GATEWAY_TABLE.lock().as_ref().is_some_and(|t| {
-        t.visited(key, port)
-            && t.last_seen(key)
-                .is_some_and(|last| now.saturating_sub(last) < window_us)
+        t.visited(key, port, now, window_us)
     })
 }
 

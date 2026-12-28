@@ -1,11 +1,11 @@
 # Фиксация состава образа WS-OS (tools/lock.sh). Изменение — отдельный коммит:
 # новые версии и суммы, трасса вызовов, тесты; проверка — tools/audit.sh.
 toolchain nightly-2026-11-20
-cargo-lock 021c807c83aa1b15698a5e7d7ce504eaee0887fc0636597bdd4bf4e4c490be60 packages 179
+cargo-lock 0a41c0370ac30029a2fed812544beb12a9be2c918e59a14ef5cfe0f589c5fce7 packages 179
 cargo-lock-tls-rs 06aabce72506ccabcbd700a4115c9970cdd8b754893c4e525507d1b3f3fd7563 packages 37
 vendor bootloader 0.11.17 f3ac75aed884d50e856825d5a58a2ff3e4a333d4f4460b8a022fb30f76047886
 vendor picoserve 0.21.0 c3e87be9a8b65365c01785d3044c5326babb1e032ed4894f6f8529faea4558f7
-vendor smoltcp 0.14.0 f737993c411b4d4f91b6b106d6e8c8ab90572fff959ab05afed1a1a6ee6b390d
+vendor smoltcp 0.14.0 1ca088500495e4ed11c24a0f654f2486b21afa85e3870452d74ba38903ae0275
 vendor sunset-async 0.6.0 b134d6f19eaaffc2f5e110bf5cec35d9ba450537b0a6c409010cb4df21b18929
 vendor sunset 0.6.0 55954bc714bc842e9cde0c95ae29175f6156f90d3aaf0538516b2e32c4f6be77
 vendor virtio-drivers 0.13.0 9f2f9d7fc86e7e0381b0a882e2bcd45adb97ed0d58ab6f980d78ed11117c6459
@@ -164,7 +164,7 @@ app /app/quota-job.js a77ee5d54547efb86f95d76a2dce4245630f60a5484f73f235c0a269b3
 app /app/readonly.js f615f0698f3f8e5a35ff26f211bc9a144c56d0757fc676d29cbf867345c5075a
 app /app/refuse.js c1cb691c012c6d002e190c4cb74ff226a6c5ade56869adf321e08a1f44207d89
 app /app/rename-dir.js 6309c720092e14a3a464ab326a5ecdd22007b0b8e6cc88e64d8c3b59590ec726
-app /app/respond-hog.js 88c67bba4ffbed91bd7d9b8b60f90175b1de658b2c0cc4f302a22d996aff15a7
+app /app/respond-hog.js aa310b095ba213658108494809f75239158329b26a211bc44729115044fc4365
 app /app/respond-site.js 18b288bbc1798ec77563e02dc340bd560f8292f92a7415bda38d469cae232eb4
 app /app/room.js cef89be1c4da83dc16f345c6662beea25eb1bd37bff51b420ba98a7bcb645ed2
 app /app/schedule.js 5a2821f4d3249e8af0964181a2d7cbdfcf4327b84293ed1688f4cf7f6698b4f7
@@ -176,7 +176,8 @@ app /app/stall.js a9824960fba34468fcb7251407ef2935f39a3ae2490e27425555157e2429e7
 app /app/test.js e9e461d7a2eae85043301d4a556d0fb4579a47381945b194a336830f8d504f2e
 app /app/vault.js e2b05b2f27d80e6fead73b9b31f696bb8e49dd3f7d8e01bed7860a0cf3776d01
 app /app/vmgenid.js b114c47e5cc26c50ec4ba3f6b77f05cbdab10322b5091f7db33d17e9780276c8
-app /app/volume.js 997a14cae8d2bff4448d866267314b0eb352b0142c204a9a86607087c2555d36
+app /app/volume.js fa18439d07f8357d0392fd4e798d4e251764a78f4f5e32ecba984cc8e476ca77
+app /app/wipe.js 982dda4d4c89c6bc29641eef9883776b90cb2a57147add67a545a4782d222f73
 pins tools/fetch-bun-glibc.sh 4080c5833e2ae0746f3259b44e35022d49f1b3d2524e74b4711013d27c7b1dbc archives 1
 pins tools/fetch-frankenphp.sh bf23f9530fbf0bbf5cbd85b221982d2435109eb16963b9739424c42496dbda1b archives 4
 pins tools/fetch-musl.sh f478ba8517d8f13aa91205be502089b29b9dce4be8e4359ca8446aae26bacbeb archives 4

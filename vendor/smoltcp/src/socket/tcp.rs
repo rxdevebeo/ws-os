@@ -3910,9 +3910,13 @@ impl<'a> Socket<'a> {
         }
 
         // start/stop the Zero Window Probe timer.
+        // WSOS: not over data in flight, sent before the peer took its window
+        // back: a probe carries the byte after that data, and there may be
+        // none. The retransmit timer goes on; it rewinds, and then the
+        // probes begin.
         if self.remote_win_len == 0
             && !self.tx_buffer.is_empty()
-            && (self.timer.is_idle() || ack_len > 0)
+            && (self.timer.is_idle() || (ack_len > 0 && self.flight_size() == 0))
         {
             let delay = self.rtte.retransmission_timeout();
             tcp_trace!("starting zero-window-probe timer for t+{}", delay);
@@ -3921,6 +3925,11 @@ impl<'a> Socket<'a> {
         if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
             tcp_trace!("stopping zero-window-probe timer");
             self.timer.set_for_idle(cx.now(), self.keep_alive);
+            // WSOS: what is still in flight may be lost, and only the timer
+            // will tell.
+            if self.flight_size() > 0 {
+                self.arm_retransmit(cx.now());
+            }
         }
 
         let payload_len = payload.len();
@@ -4033,6 +4042,11 @@ impl<'a> Socket<'a> {
     fn resend_lost(&mut self) {
         self.pending_fast_retransmit = false;
         self.reduction = None;
+        // Only the FIN is left: the reports find lost data, and it is none. The
+        // peer may have reported the data right before a FIN it did not get.
+        if self.tx_buffer.is_empty() {
+            self.sack.clear();
+        }
         if self.sack.timeout(self.local_seq_no, self.remote_last_seq) {
             self.recover = Some(self.remote_last_seq);
         } else {
@@ -4352,6 +4366,12 @@ impl<'a> Socket<'a> {
                 if self.remote_has_sack {
                     self.reduction = Some(sack::Reduction::new(in_flight, 0));
                 }
+                // WSOS: only the FIN is left, and the fast retransmit sends
+                // data. The timer is idle below: the FIN goes out again now,
+                // or it never would.
+                if self.tx_buffer.is_empty() {
+                    self.resend_lost();
+                }
             }
 
             // Clear the `should_retransmit` state. If we can't retransmit right
@@ -4657,7 +4677,9 @@ impl<'a> Socket<'a> {
         // couldn't fill the sequence space with anything.
         let is_keep_alive;
         if self.timer.should_keep_alive(cx.now()) && repr.is_empty() {
-            repr.seq_number = repr.seq_number - 1;
+            // WSOS: before what the peer acknowledged, not before what was
+            // sent: a peer without the last of it would take this byte as data.
+            repr.seq_number = self.local_seq_no - 1;
             repr.payload = b"\x00"; // RFC 1122 says we should do this
             is_keep_alive = true;
         } else {
@@ -13978,5 +14000,162 @@ mod test {
             }
         );
         assert_eq!(s.tx_buffer.len(), 5);
+    }
+
+    /// The peer acknowledges a part of the data in flight and closes the
+    /// window over the rest, which is lost. Whether the window opens again at
+    /// once or the update is lost too, the rest goes out again.
+    #[test]
+    fn test_zero_window_with_partial_ack() {
+        for update in [true, false] {
+            let mut s = socket_established();
+            s.send_slice(b"abcdef").unwrap();
+            recv!(
+                s,
+                time 0,
+                Ok(TcpRepr {
+                    seq_number: LOCAL_SEQ + 1,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &b"abcdef"[..],
+                    ..RECV_TEMPL
+                })
+            );
+            let ack = |window_len| TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                window_len,
+                ..SEND_TEMPL
+            };
+            send!(s, time 10, ack(0));
+            if update {
+                send!(s, time 11, ack(64));
+            }
+            let mut again = 0;
+            for ms in (20..20_000).step_by(100) {
+                s.cx.set_now(Instant::from_millis(ms));
+                let _ = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                    let wanted: &[u8] = if update { b"def" } else { b"d" };
+                    again += usize::from(repr.payload == wanted && repr.seq_number == LOCAL_SEQ + 1 + 3);
+                    Ok::<_, ()>(())
+                });
+            }
+            assert!(again >= 2, "update {update}: sent again {again} times");
+        }
+    }
+
+    /// The FIN is lost together with the data at the start, and the peer
+    /// reports the data in between: the FIN goes out again after that data.
+    #[test]
+    fn test_lost_fin_after_reported_data() {
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        s.remote_mss = 3;
+        s.send_slice(b"abcdef").unwrap();
+        s.close();
+        let dispatch = |s: &mut TestSocket, ms: i64| {
+            let mut sent = None;
+            s.cx.set_now(Instant::from_millis(ms));
+            let _ = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                sent = Some((repr.control, repr.seq_number, repr.payload.to_vec()));
+                Ok::<_, ()>(())
+            });
+            sent
+        };
+        assert_eq!(dispatch(&mut s, 0), Some((TcpControl::None, LOCAL_SEQ + 1, b"abc".to_vec())));
+        assert_eq!(dispatch(&mut s, 1), Some((TcpControl::Fin, LOCAL_SEQ + 4, b"def".to_vec())));
+        let edge = |n: usize| (LOCAL_SEQ + n).0 as u32;
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                sack_ranges: [Some((edge(4), edge(7))), None, None],
+                ..SEND_TEMPL
+            }
+        );
+        let resent = (20..5_000).step_by(10).find(|&ms| {
+            dispatch(&mut s, ms).is_some_and(|(_, seq, data)| seq == LOCAL_SEQ + 1 && data == b"abc")
+        });
+        let resent = resent.expect("the data goes out again");
+        send!(
+            s,
+            time resent + 1,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 7),
+                ..SEND_TEMPL
+            }
+        );
+        assert!(
+            (resent + 10..resent + 10_000)
+                .step_by(10)
+                .any(|ms| dispatch(&mut s, ms).is_some_and(|(c, seq, _)| c == TcpControl::Fin && seq == LOCAL_SEQ + 7)),
+            "the FIN is never sent again"
+        );
+    }
+
+    /// The byte of a keep-alive probe lies before what the peer acknowledged:
+    /// one that did not get the end of the data must not take it as data.
+    #[test]
+    fn test_keep_alive_over_unacknowledged_data() {
+        let mut s = socket_established();
+        s.set_keep_alive(Some(Duration::from_millis(100)));
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            })
+        );
+        s.timer.set_for_idle(Instant::from_millis(0), Some(Duration::from_millis(100)));
+        recv!(
+            s,
+            time 100,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"\x00"[..],
+                ..RECV_TEMPL
+            })
+        );
+    }
+
+    /// Only the FIN is lost, and the peer repeats its ACK three times: the
+    /// fast retransmit sends the FIN.
+    #[test]
+    fn test_fast_retransmit_of_fin() {
+        for sack in [false, true] {
+            let mut s = socket_established();
+            s.remote_has_sack = sack;
+            s.send_slice(b"abcdef").unwrap();
+            s.close();
+            let fin = |s: &mut TestSocket, ms: i64| {
+                let mut fin = false;
+                s.cx.set_now(Instant::from_millis(ms));
+                let _ = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                    fin = repr.control == TcpControl::Fin;
+                    Ok::<_, ()>(())
+                });
+                fin
+            };
+            assert!(fin(&mut s, 0));
+            for i in 0..4 {
+                send!(
+                    s,
+                    time 10 + i,
+                    TcpRepr {
+                        seq_number: REMOTE_SEQ + 1,
+                        ack_number: Some(LOCAL_SEQ + 1 + 6),
+                        ..SEND_TEMPL
+                    }
+                );
+            }
+            assert!((20..10_000).step_by(10).any(|ms| fin(&mut s, ms)), "sack {sack}");
+        }
     }
 }

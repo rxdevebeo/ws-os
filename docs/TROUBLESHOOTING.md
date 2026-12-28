@@ -42,6 +42,10 @@ ssh HOST connect app api.example.com:443
 A neighbour on the same machine needs `listen` there and `"127.0.0.1:PORT"` in `outbound`
 here.
 
+`wsos-out` answers `403` and `this port is for the program A, not B`: the section
+`[app.NAME]` in its rules must have the name of the program from the manifest. Every program
+and job has [its own port](technical/EGRESS.md) there.
+
 ## Visitors get an error
 
 | Code | Meaning | What to do |

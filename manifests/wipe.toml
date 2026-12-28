@@ -1,0 +1,7 @@
+# Манифест проверки tools/test-secret-wipe.sh: программа с одним секретом.
+
+[program.app]
+command = ["/bin/bun", "/app/wipe.js"]
+profile = "bun"
+port = 3000
+secrets = ["marked"]

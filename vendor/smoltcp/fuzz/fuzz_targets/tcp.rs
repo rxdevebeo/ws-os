@@ -8,21 +8,33 @@
 //!   расширений, ARP, NDP, ICMP, TCP с любыми полями);
 //! - принятые байты — начало отправленных, в том же порядке;
 //! - после сбоев соединение не виснет: либо все данные дошли в обе стороны,
-//!   либо клиент узнал о разрыве.
+//!   либо клиент узнал о разрыве;
+//! - закрытое одной стороной соединение закрывается с обеих, и все данные до
+//!   конца потока доходят;
+//! - кадр для карты (TSO) режется на сегменты не длиннее MTU;
+//! - тайм-аут keep-alive не рвёт соединение, собеседник которого отвечает.
 //!
-//! Последние два — пока чужой не подделал кадр самих собеседников: тогда
-//! подмена данных и разрыв законны.
+//! Целостность и живость — пока чужой не подделал кадр этого соединения так, что подмена
+//! данных или зависание законны (`Harm`). Ложный SACK и ложное окно не дают
+//! права ни на то, ни на другое, RST и ложный номер подтверждения — только на
+//! зависание. Остальные соединения проверяются дальше.
+//!
+//! Бит 0x40 команды откладывает работу стека: несколько кадров приходят ему
+//! разом, за один `poll`.
 
 #![no_main]
 
 use std::collections::VecDeque;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{
+    Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, PacketMeta, RxToken, TxToken,
+};
 use smoltcp::socket::tcp::{self, Socket, SocketBuffer, State};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
-    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
+    EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
+    IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, TcpControl, TcpPacket, TcpRepr,
 };
 
 const PORT: u16 = 80;
@@ -34,15 +46,26 @@ const STREAM: usize = 48 * 1024;
 /// Сколько кадров держит провод: дальше — потеря, как в очереди карты.
 const WIRE: usize = 64;
 
+/// Кадр Ethernet на проводе, не больше.
+const FRAME: usize = 1514;
+/// Наибольший кадр для разрезания картой, как в ядре (`TSO_FRAME`).
+const TSO_FRAME: usize = 48 * 1024 - 16;
+
 /// Карта узла: кадры к нему и от него.
 #[derive(Default)]
 struct Card {
+    /// Карта режет большие кадры TCP сама.
+    tso: bool,
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
 }
 
 struct Rx(Vec<u8>);
-struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
+struct Tx<'a> {
+    card: &'a mut Card,
+    /// Данных в сегменте, если кадр режет карта.
+    mss: Option<usize>,
+}
 
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -51,14 +74,54 @@ impl RxToken for Rx {
 }
 
 impl TxToken for Tx<'_> {
+    fn set_meta(&mut self, meta: PacketMeta) {
+        self.mss = meta.segmentation_offload_size.map(|n| n.get().into());
+    }
+
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut frame = vec![0; len];
         let r = f(&mut frame);
-        if self.0.len() < WIRE {
-            self.0.push_back(frame);
+        let frames = match self.mss {
+            Some(mss) => {
+                assert!(self.card.tso, "карта не режет кадры");
+                assert!(len <= TSO_FRAME, "кадр {len} байт больше предела карты");
+                segments(&frame, mss)
+            }
+            None => vec![frame],
+        };
+        for frame in frames {
+            assert!(frame.len() <= FRAME, "кадр {} байт больше MTU", frame.len());
+            if self.card.tx.len() < WIRE {
+                self.card.tx.push_back(frame);
+            }
         }
         r
     }
+}
+
+/// Режет кадр TCP на сегменты по `mss` байт данных, как карта: длина и номер
+/// у каждого свои, PSH и FIN — только у последнего.
+fn segments(frame: &[u8], mss: usize) -> Vec<Vec<u8>> {
+    let v4 = frame[12..14] == [8, 0];
+    let tcp = if v4 { 14 + usize::from(frame[14] & 0x0f) * 4 } else { 54 };
+    assert_eq!(frame[if v4 { 23 } else { 20 }], 6, "режется не TCP");
+    let data = tcp + usize::from(frame[tcp + 12] >> 4) * 4;
+    let seq = u32::from_be_bytes(frame[tcp + 4..tcp + 8].try_into().unwrap());
+    let count = (frame.len() - data).div_ceil(mss);
+    assert!(count > 1, "нечего резать");
+    let cut = |(i, part): (usize, &[u8])| {
+        let mut f = frame[..data].to_vec();
+        f.extend_from_slice(part);
+        let (at, len) = if v4 { (16, f.len() - 14) } else { (18, f.len() - 54) };
+        f[at..at + 2].copy_from_slice(&(len as u16).to_be_bytes());
+        let seq = seq.wrapping_add((i * mss) as u32);
+        f[tcp + 4..tcp + 8].copy_from_slice(&seq.to_be_bytes());
+        if i + 1 < count {
+            f[tcp + 13] &= !0x09;
+        }
+        f
+    };
+    frame[data..].chunks(mss).enumerate().map(cut).collect()
 }
 
 impl Device for Card {
@@ -67,17 +130,22 @@ impl Device for Card {
 
     fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
         let frame = self.rx.pop_front()?;
-        Some((Rx(frame), Tx(&mut self.tx)))
+        Some((Rx(frame), Tx { card: self, mss: None }))
     }
 
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        Some(Tx(&mut self.tx))
+        Some(Tx { card: self, mss: None })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = 1514;
+        caps.max_transmission_unit = FRAME;
+        if self.tso {
+            caps.checksum.tcp = Checksum::Rx;
+            caps.segmentation.tcpv4 = core::num::NonZeroUsize::new(TSO_FRAME);
+            caps.segmentation.tcpv6 = core::num::NonZeroUsize::new(TSO_FRAME);
+        }
         caps
     }
 }
@@ -101,8 +169,8 @@ fn mac(host: u8) -> EthernetAddress {
 }
 
 impl Node {
-    fn new(host: u8, now: Instant) -> Node {
-        let mut card = Card::default();
+    fn new(host: u8, now: Instant, tso: bool) -> Node {
+        let mut card = Card { tso, ..Card::default() };
         let mut config = Config::new(HardwareAddress::Ethernet(mac(host)));
         config.random_seed = host.into();
         let mut iface = Interface::new(config, &mut card, now);
@@ -120,6 +188,22 @@ impl Node {
     fn poll(&mut self, now: Instant) {
         self.iface.poll(now, &mut self.card, &mut self.sockets);
     }
+}
+
+/// Самый долгий тайм-аут `set_mode`, с.
+const MAX_TIMEOUT: u64 = 8;
+
+/// Режим сокета, как его ставят ядро и программы: бит 0 — без Nagle, биты 1–2 —
+/// keep-alive через 1, 2 или 4 с молчания, биты 3–4 — сколько ещё секунд
+/// ждать ответа до разрыва. Тайм-аут в ядре бывает только с keep-alive.
+fn set_mode(s: &mut Socket, mode: u8) {
+    s.set_nagle_enabled(mode & 1 == 0);
+    let idle = match mode >> 1 & 3 {
+        0 => None,
+        n => Some(1 << (n - 1)),
+    };
+    s.set_keep_alive(idle.map(Duration::from_secs));
+    s.set_timeout(idle.map(|n| Duration::from_secs(n + 1 + u64::from(mode >> 3 & 3))));
 }
 
 /// Байт `at` потока соединения с портом клиента `port`.
@@ -165,8 +249,8 @@ struct Client {
     port: u16,
     sent: usize,
     got: usize,
-    /// Программа закрыла или оборвала соединение сама.
-    done: bool,
+    /// Одна из программ закрыла соединение: закрыться должны обе стороны.
+    closing: bool,
     /// Оборвал сервер, а RST мог не дойти: ACK на тот же cookie заводит
     /// соединение заново, а на проводе ещё данные прежнего.
     torn: bool,
@@ -180,6 +264,111 @@ struct Served {
     got: usize,
 }
 
+/// Чему могли навредить подделанные кадры.
+#[derive(Clone, Copy, Default)]
+struct Harm {
+    /// Данные могли быть подменены.
+    altered: bool,
+    /// Соединение может зависнуть.
+    stuck: bool,
+    /// Одна сторона могла закрыть соединение без ведома другой. Данных это не
+    /// меняет, но на cookie оно заводится заново (см. `Client::torn`).
+    reset: bool,
+}
+
+impl Harm {
+    const ALL: Harm = Harm { altered: true, stuck: true, reset: true };
+    const STUCK: Harm = Harm { altered: false, stuck: true, reset: false };
+    const RESET: Harm = Harm { altered: false, stuck: true, reset: true };
+
+    fn and(self, o: Harm) -> Harm {
+        Harm {
+            altered: self.altered || o.altered,
+            stuck: self.stuck || o.stuck,
+            reset: self.reset || o.reset,
+        }
+    }
+}
+
+/// Что стек узла `host` увидит в кадре.
+enum Seen<'a> {
+    /// Отбросит при разборе.
+    Nothing,
+    Tcp(IpAddress, IpAddress, TcpRepr<'a>),
+    /// ARP, ICMP, NDP, UDP: данных TCP не меняют, но могут увести соседа.
+    Other,
+    /// Заголовки расширений IPv6: внутри может быть что угодно.
+    Unclear,
+}
+
+fn seen(frame: &[u8], host: u8) -> Seen<'_> {
+    let sums = ChecksumCapabilities::ignored();
+    let Ok(eth) = EthernetFrame::new_checked(frame) else {
+        return Seen::Nothing;
+    };
+    let to = eth.dst_addr();
+    if to != mac(host) && !to.is_multicast() && !to.is_broadcast() {
+        return Seen::Nothing;
+    }
+    let (src, dst, next, payload): (IpAddress, IpAddress, _, _) = match eth.ethertype() {
+        EthernetProtocol::Arp => return Seen::Other,
+        EthernetProtocol::Ipv4 => {
+            let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
+                return Seen::Nothing;
+            };
+            let Ok(repr) = Ipv4Repr::parse(&ip, &sums) else {
+                return Seen::Nothing;
+            };
+            (repr.src_addr.into(), repr.dst_addr.into(), repr.next_header, ip.payload())
+        }
+        EthernetProtocol::Ipv6 => {
+            let Ok(ip) = Ipv6Packet::new_checked(eth.payload()) else {
+                return Seen::Nothing;
+            };
+            let Ok(repr) = Ipv6Repr::parse(&ip) else {
+                return Seen::Nothing;
+            };
+            if !matches!(repr.next_header, IpProtocol::Tcp | IpProtocol::Udp | IpProtocol::Icmpv6) {
+                return Seen::Unclear;
+            }
+            (repr.src_addr.into(), repr.dst_addr.into(), repr.next_header, ip.payload())
+        }
+        _ => return Seen::Nothing,
+    };
+    if next != IpProtocol::Tcp {
+        return Seen::Other;
+    }
+    match TcpPacket::new_checked(payload).and_then(|p| TcpRepr::parse(&p, &src, &dst, &sums)) {
+        Ok(tcp) => Seen::Tcp(src, dst, tcp),
+        Err(_) => Seen::Nothing,
+    }
+}
+
+/// Порт клиента и вред от подделанного кадра; `None` вместо порта — всем.
+/// `real` — настоящий кадр, из которого он сделан.
+fn harm(forged: &[u8], real: Option<&[u8]>, to_server: bool) -> Option<(Option<u16>, Harm)> {
+    let host = if to_server { 1 } else { 2 };
+    let (src, dst, f) = match seen(forged, host) {
+        Seen::Nothing => return None,
+        Seen::Other => return Some((None, Harm::STUCK)),
+        Seen::Unclear => return Some((None, Harm::ALL)),
+        Seen::Tcp(src, dst, f) => (src, dst, f),
+    };
+    let port = Some(if to_server { f.src_port } else { f.dst_port });
+    if let Some(Seen::Tcp(s, d, r)) = real.map(|r| seen(r, host))
+        && (s, d, r.src_port, r.dst_port) == (src, dst, f.src_port, f.dst_port)
+        && r.control.quash_psh() == f.control.quash_psh()
+        && f.control != TcpControl::Syn
+        && r.seq_number == f.seq_number
+        && r.payload == f.payload
+    {
+        // Другие только окно и параметры: настоящий ответ всё исправит.
+        // Ложное подтверждение отбрасывает данные, но не подменяет их.
+        return (r.ack_number != f.ack_number).then_some((port, Harm::RESET));
+    }
+    Some((port, if f.control == TcpControl::Rst { Harm::RESET } else { Harm::ALL }))
+}
+
 struct World {
     now: Instant,
     server: Node,
@@ -188,8 +377,15 @@ struct World {
     clients: Vec<Client>,
     /// Всё, что отправил сервер, по порту клиента: сокет уже мог уйти.
     answered: Vec<(u16, usize, usize)>,
-    /// Кадр собеседников подделан: целостность больше не обещана.
-    forged: bool,
+    /// Вред от подделок: по порту клиента и всем сразу.
+    harmed: Vec<(u16, Harm)>,
+    all_harmed: Harm,
+    /// В сценарии выдавались cookie.
+    cookies: bool,
+    /// Режим новых сокетов клиента.
+    mode: u8,
+    /// Есть сокеты с keep-alive.
+    keep: bool,
 }
 
 thread_local! {
@@ -254,10 +450,10 @@ fn hooks() {
 }
 
 impl World {
-    fn new() -> World {
+    fn new(tso: bool, mode: u8) -> World {
         hooks();
         let now = Instant::from_millis(1000);
-        let mut server = Node::new(1, now);
+        let mut server = Node::new(1, now, tso);
         let started = std::sync::Arc::new(tcp::RxAllowance::new(8192));
         let pool = (0..POOL)
             .map(|i| {
@@ -276,6 +472,7 @@ impl World {
                     // достаётся одному из двух сокетов, второй шлёт с начальным.
                     s.set_tx_start(2048, started.clone());
                 }
+                set_mode(&mut s, mode);
                 s.listen(PORT).unwrap();
                 (server.sockets.add(s), Served::default())
             })
@@ -283,12 +480,45 @@ impl World {
         World {
             now,
             server,
-            client: Node::new(2, now),
+            client: Node::new(2, now, tso),
             pool,
             clients: Vec::new(),
             answered: Vec::new(),
-            forged: false,
+            harmed: Vec::new(),
+            all_harmed: Harm::default(),
+            cookies: false,
+            mode,
+            keep: mode & 6 != 0,
         }
+    }
+
+    /// Подделанный кадр — на вход узла.
+    fn forge(&mut self, frame: Vec<u8>, real: Option<&[u8]>, to_server: bool) {
+        match harm(&frame, real, to_server) {
+            None => (),
+            Some((None, h)) => self.all_harmed = self.all_harmed.and(h),
+            Some((Some(port), h)) => match self.harmed.iter_mut().find(|x| x.0 == port) {
+                Some(x) => x.1 = x.1.and(h),
+                None => self.harmed.push((port, h)),
+            },
+        }
+        self.wire(to_server).1.push_back(frame);
+    }
+
+    fn harm_of(&self, port: u16) -> Harm {
+        let own = self.harmed.iter().find(|x| x.0 == port);
+        own.map_or(self.all_harmed, |x| x.1.and(self.all_harmed))
+    }
+
+    /// Данные соединения обязаны быть целы.
+    fn intact(&self, port: u16) -> bool {
+        let h = self.harm_of(port);
+        !h.altered && !(h.reset && self.cookies)
+    }
+
+    fn set_cookies(&mut self, on: bool) {
+        COOKIES.with(|c| c.set(on));
+        self.cookies |= on;
     }
 
     fn connect(&mut self, ipv6: bool) {
@@ -302,6 +532,7 @@ impl World {
         );
         // Каждый второй клиент — с метками времени.
         s.set_tsval_generator((port % 2 == 0).then_some(|| 7));
+        set_mode(&mut s, self.mode);
         let to = if ipv6 { v6(1) } else { v4(1) };
         s.connect(self.client.iface.context(), (to, PORT), port)
             .unwrap();
@@ -310,16 +541,19 @@ impl World {
             port,
             sent: 0,
             got: 0,
-            done: false,
+            closing: false,
             torn: false,
         });
     }
 
     /// Программы: сервер принимает соединения и читает, клиент читает.
     fn apps(&mut self) {
-        let check = !self.forged;
-        for (handle, served) in &mut self.pool {
-            let s = self.server.sockets.get_mut::<Socket>(*handle);
+        for i in 0..self.pool.len() {
+            let handle = self.pool[i].0;
+            let remote = self.server.sockets.get::<Socket>(handle).remote_endpoint();
+            let check = remote.is_some_and(|r| self.intact(r.port));
+            let served = &mut self.pool[i].1;
+            let s = self.server.sockets.get_mut::<Socket>(handle);
             if let Some(remote) = s.remote_endpoint()
                 && s.state() != State::SynReceived
             {
@@ -339,12 +573,20 @@ impl World {
             if s.state() == State::CloseWait {
                 s.close();
             }
+            // Молчание дольше тайм-аута: RST мог не дойти, как при `abort`.
+            if s.take_expired() {
+                for c in self.clients.iter_mut().filter(|c| c.port == served.port) {
+                    c.torn = true;
+                }
+            }
             if !s.is_open() && s.remote_endpoint().is_none() {
                 *served = Served::default();
                 s.listen(PORT).unwrap();
             }
         }
-        for c in &mut self.clients {
+        for i in 0..self.clients.len() {
+            let check = self.intact(self.clients[i].port);
+            let c = &mut self.clients[i];
             let s = self.client.sockets.get_mut::<Socket>(c.handle);
             let sent = self
                 .answered
@@ -352,6 +594,37 @@ impl World {
                 .find(|a| a.0 == c.port)
                 .map_or(0, |a| a.1);
             receive(s, c.port, false, &mut c.got, sent, check && !c.torn);
+            if s.state() == State::CloseWait {
+                s.close();
+                c.closing = true;
+            }
+        }
+        self.check_closed();
+    }
+
+    /// TIME-WAIT: сторона получила конец потока и подтверждение своего. Значит,
+    /// и данные до него дошли в обе стороны.
+    fn check_closed(&self) {
+        let ended = |s: &Socket, port| {
+            s.state() == State::TimeWait && s.remote_endpoint().is_some_and(|r| r.port == port)
+        };
+        for c in &self.clients {
+            if c.torn || self.harm_of(c.port).stuck || !self.intact(c.port) {
+                continue;
+            }
+            let client = self.client.sockets.get::<Socket>(c.handle);
+            let mut pool = self.pool.iter().map(|(h, _)| self.server.sockets.get::<Socket>(*h));
+            if ended(client, c.port) || pool.any(|s| ended(s, c.port)) {
+                let served = self.answered.iter().find(|a| a.0 == c.port);
+                let (sent, got) = served.map_or((0, 0), |a| (a.1, a.2));
+                assert!(
+                    got == c.sent && c.got == sent,
+                    "порт {}: конец потока раньше данных: клиент {}/{got}, сервер {sent}/{}",
+                    c.port,
+                    c.sent,
+                    c.got
+                );
+            }
         }
     }
 
@@ -382,6 +655,96 @@ impl World {
         }
     }
 
+    /// Стеки работают, и провод доставляет всё.
+    fn deliver(&mut self) {
+        self.step();
+        if std::env::var_os("TCP_TRACE").is_some() {
+            self.trace();
+        }
+        for to_server in [true, false] {
+            let (from, to) = self.wire(to_server);
+            to.append(from);
+        }
+        let quiet = self.client.card.rx.is_empty() && self.server.card.rx.is_empty();
+        self.now += Duration::from_millis(if quiet { 250 } else { 1 });
+    }
+
+    fn deliver_for(&mut self, secs: u64) {
+        let end = self.now + Duration::from_secs(secs);
+        while self.now < end {
+            self.deliver();
+        }
+    }
+
+    /// Соединения, открытые с обеих сторон.
+    fn open(&self) -> Vec<u16> {
+        let established = |s: &Socket, port| {
+            s.state() == State::Established && s.remote_endpoint().is_some_and(|r| r.port == port)
+        };
+        let both = |c: &&Client| {
+            let s = self.client.sockets.get::<Socket>(c.handle);
+            s.state() == State::Established
+                && self
+                    .pool
+                    .iter()
+                    .any(|(h, _)| established(self.server.sockets.get::<Socket>(*h), c.port))
+        };
+        self.clients.iter().filter(both).map(|c| c.port).collect()
+    }
+
+    /// По байту в обе стороны; `false` — отправить не вышло.
+    fn exchange(&mut self, port: u16) -> bool {
+        let Some(c) = self.clients.iter_mut().find(|c| c.port == port) else {
+            return false;
+        };
+        let up = c.sent;
+        send(self.client.sockets.get_mut(c.handle), port, true, &mut c.sent, 1);
+        let up = c.sent > up;
+        for (h, served) in self.pool.iter_mut().filter(|x| x.1.port == port) {
+            let down = served.sent;
+            send(self.server.sockets.get_mut(*h), port, false, &mut served.sent, 1);
+            if let Some(a) = self.answered.iter_mut().find(|a| a.0 == port) {
+                a.1 = served.sent;
+            }
+            return up && served.sent > down && !c.torn;
+        }
+        false
+    }
+
+    /// Всё отправленное в обе стороны подтверждено.
+    fn quiet(&self, port: u16) -> bool {
+        let c = self.clients.iter().filter(|c| c.port == port && !c.torn);
+        let mut up = c.map(|c| self.client.sockets.get::<Socket>(c.handle));
+        let down = self.pool.iter().map(|(h, _)| self.server.sockets.get::<Socket>(*h));
+        let mut down = down.filter(|s| s.remote_endpoint().is_some_and(|r| r.port == port));
+        up.all(|s| s.send_queue() == 0) && down.all(|s| s.send_queue() == 0)
+    }
+
+    /// Программы молчат, провод исправен: keep-alive держит соединения.
+    fn idle(&mut self) {
+        // Тайм-аут мог идти ещё со времени сбоев, а пауза повтора — вырасти
+        // до него. Кому подтвердили новый байт, у того всё начато заново.
+        let mut before = self.open();
+        before.retain(|&port| self.exchange(port));
+        for _ in 0..400 {
+            let open = self.open();
+            before.retain(|port| open.contains(port));
+            if before.iter().all(|&port| self.quiet(port)) {
+                break;
+            }
+            self.deliver();
+        }
+        before.retain(|&port| self.quiet(port));
+        self.deliver_for(2 * MAX_TIMEOUT);
+        let after = self.open();
+        for port in before {
+            assert!(
+                after.contains(&port) || self.harm_of(port).stuck,
+                "порт {port}: тайм-аут при живом собеседнике"
+            );
+        }
+    }
+
     /// Сбои кончились: всё доходит. Либо данные дошли, либо разрыв виден.
     fn calm(&mut self) {
         COOKIES.with(|c| c.set(false));
@@ -390,26 +753,15 @@ impl World {
             if i == 500 {
                 FRESH.with(|f| f.set(false));
             }
-            self.step();
-            if std::env::var_os("TCP_TRACE").is_some() {
-                self.trace();
-            }
-            for to_server in [true, false] {
-                let (from, to) = self.wire(to_server);
-                to.append(from);
-            }
-            self.now += Duration::from_millis(if self.client.card.rx.is_empty()
-                && self.server.card.rx.is_empty()
-            {
-                250
-            } else {
-                1
-            });
-            if self.settled() {
+            self.deliver();
+            if self.clients.iter().all(|c| self.settled(c)) {
+                if self.keep {
+                    self.idle();
+                }
                 return;
             }
         }
-        if self.forged {
+        if self.clients.iter().all(|c| self.settled(c) || self.harm_of(c.port).stuck) {
             return;
         }
         for c in &self.clients {
@@ -430,18 +782,19 @@ impl World {
         panic!("соединение зависло");
     }
 
-    fn settled(&self) -> bool {
-        self.clients.iter().all(|c| {
-            let s = self.client.sockets.get::<Socket>(c.handle);
-            if c.done || c.torn || !s.is_open() || s.state() == State::SynSent {
-                return true;
-            }
-            match self.answered.iter().find(|a| a.0 == c.port) {
-                Some(&(_, sent, got)) => got == c.sent && c.got == sent,
-                // Сервер о нём не знает, и спросить клиенту нечего.
-                None => c.sent == 0,
-            }
-        })
+    fn settled(&self, c: &Client) -> bool {
+        let s = self.client.sockets.get::<Socket>(c.handle);
+        if c.torn || !s.is_open() || s.state() == State::SynSent {
+            return true;
+        }
+        if c.closing {
+            return false;
+        }
+        match self.answered.iter().find(|a| a.0 == c.port) {
+            Some(&(_, sent, got)) => got == c.sent && c.got == sent,
+            // Сервер о нём не знает, и спросить клиенту нечего.
+            None => c.sent == 0,
+        }
     }
 }
 
@@ -517,9 +870,12 @@ impl<'a> Script<'a> {
 }
 
 fn run(data: &[u8]) {
-    let mut w = World::new();
     let mut s = Script(data);
-    COOKIES.with(|c| c.set(s.arg() & 1 == 1));
+    // Бит 0 — cookies, бит 1 — TSO, выше — режим сокетов (`set_mode`).
+    let start = s.arg() as u8;
+    let mut w = World::new(start & 2 != 0, start >> 2);
+    COOKIES.with(|c| c.set(false));
+    w.set_cookies(start & 1 == 1);
     FRESH.with(|f| f.set(true));
     TAKEN.with(|t| t.set(0));
     while let Some(op) = s.next() {
@@ -559,17 +915,17 @@ fn run(data: &[u8]) {
                 let edits: Vec<(usize, u8)> = (0..n)
                     .map(|_| (s.arg() | s.arg() << 8, s.arg() as u8))
                     .collect();
-                let (from, to) = w.wire(to_server);
+                let from = w.wire(to_server).0;
                 if from.is_empty() {
                     continue;
                 }
-                let mut f = from[pick % from.len()].clone();
+                let real = from[pick % from.len()].clone();
+                let mut f = real.clone();
                 for (at, x) in edits {
                     let at = at % f.len();
                     f[at] ^= x;
                 }
-                to.push_back(f);
-                w.forged = true;
+                w.forge(f, Some(&real), to_server);
             }
             9 => {
                 let n = s.arg();
@@ -580,8 +936,7 @@ fn run(data: &[u8]) {
             10 => {
                 let n = s.arg();
                 let f = s.take(n).to_vec();
-                w.wire(to_server).1.push_back(f);
-                w.forged = true;
+                w.forge(f, None, to_server);
             }
             11 => {
                 let (i, n) = (s.arg(), s.arg() * 32);
@@ -607,8 +962,8 @@ fn run(data: &[u8]) {
                 if to_server {
                     if let Some(c) = w.clients.get_mut(i % CLIENTS) {
                         let sock = w.client.sockets.get_mut::<Socket>(c.handle);
-                        c.done = true;
                         if op & 0x10 == 0 {
+                            c.closing = true;
                             sock.close();
                         } else {
                             sock.abort();
@@ -618,9 +973,17 @@ fn run(data: &[u8]) {
                     let (h, _) = w.pool[i % POOL];
                     let sock = w.server.sockets.get_mut::<Socket>(h);
                     if let Some(remote) = sock.remote_endpoint() {
-                        sock.abort();
+                        let close = op & 0x10 != 0;
+                        if !close {
+                            sock.abort();
+                        } else if sock.state() == State::Established {
+                            sock.close();
+                        } else {
+                            continue;
+                        }
                         for c in w.clients.iter_mut().filter(|c| c.port == remote.port) {
-                            c.torn = true;
+                            c.torn |= !close;
+                            c.closing |= close;
                         }
                     }
                 }
@@ -639,9 +1002,22 @@ fn run(data: &[u8]) {
                 let sock = w.server.sockets.get_mut::<Socket>(h);
                 sock.path_mtu(smoltcp::wire::TcpSeqNumber(seq), mtu);
             }
-            14 => COOKIES.with(|c| c.set(op & 0x10 != 0)),
+            // Программа меняет режим сокета на ходу, как `setsockopt`.
+            14 if op & 0x20 != 0 => {
+                let (i, mode) = (s.arg(), s.arg() as u8);
+                w.keep |= mode & 6 != 0;
+                if !to_server {
+                    let (h, _) = w.pool[i % POOL];
+                    set_mode(w.server.sockets.get_mut(h), mode);
+                } else if let Some(c) = w.clients.get(i % CLIENTS) {
+                    set_mode(w.client.sockets.get_mut(c.handle), mode);
+                }
+            }
+            14 => w.set_cookies(op & 0x10 != 0),
             // Подтверждение с любыми блоками SACK: границы — от номера
-            // подтверждения, со сдвигом на любую степень двойки.
+            // подтверждения, со сдвигом на любую степень двойки. Всё остальное в
+            // кадре настоящее, а отчётам SACK верить нельзя (RFC 2018, раздел 8):
+            // ни данные, ни живость от них не зависят.
             _ => {
                 let blocks: Vec<(u32, u32)> = (0..s.arg() % 3 + 1)
                     .map(|_| {
@@ -652,11 +1028,13 @@ fn run(data: &[u8]) {
                 let (from, to) = w.wire(to_server);
                 if let Some(f) = from.back().and_then(|f| with_sack(f, &blocks)) {
                     to.push_back(f);
-                    w.forged = true;
                 }
             }
         }
-        w.step();
+        // Стек займётся кадрами позже, вместе со следующими.
+        if op & 0x40 == 0 {
+            w.step();
+        }
     }
     w.calm();
 }

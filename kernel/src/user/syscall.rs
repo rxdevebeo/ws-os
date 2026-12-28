@@ -491,6 +491,7 @@ pub async fn dispatch(t: &mut Thread) {
             };
             match stored {
                 Some(r) => r,
+                None if nr != SYS_SYNC && !files::on_volume(t, a0) => 0,
                 None => sync(t).await.err().unwrap_or(0),
             }
         }
@@ -859,8 +860,9 @@ async fn sync(t: &Thread) -> Result<(), i64> {
     t.sig.shield(true);
     let _wait = super::pressure::Wait::new(&t.proc.cpu.pressure.disk);
     match t.proc.policy.data.clone() {
-        Some(owner) => crate::volume::sync_for(&owner).await,
-        None => crate::volume::sync().await,
+        // Только читает: своего на диск не просит, и соседи из-за неё не ждут.
+        Some(owner) if !t.proc.policy.data_read_only => crate::volume::sync_for(&owner).await,
+        _ => crate::volume::sync().await,
     }
 }
 
@@ -1416,9 +1418,21 @@ async fn select_fds(t: &mut Thread, nfds: i64, sets: [u64; 3], timeout_us: Optio
         }
     }
     let has = |map: &[u8], fd: usize| map[fd / 8] & (1 << (fd % 8)) != 0;
-    let mut raw: Vec<u8> = Vec::new();
+    let events = |fd: usize| (0..3).fold(0, |e, k| e | if has(&maps[k], fd) { MEANS[k] } else { 0 });
+    let asked = (0..nfds).filter(|&fd| events(fd) != 0).count();
+    let Some(mut raw) = crate::memory::try_with_capacity::<u8>(asked * 8) else {
+        return -ENOMEM;
+    };
+    // Ответ — до ожидания: после него событие уже забрано.
+    let mut out = [const { Vec::new() }; 3];
+    for map in &mut out {
+        let Some(m) = crate::memory::try_zeroed(words * 8) else {
+            return -ENOMEM;
+        };
+        *map = m;
+    }
     for fd in 0..nfds {
-        let events = (0..3).fold(0, |e, k| e | if has(&maps[k], fd) { MEANS[k] } else { 0 });
+        let events = events(fd);
         if events == 0 {
             continue;
         }
@@ -1432,10 +1446,6 @@ async fn select_fds(t: &mut Thread, nfds: i64, sets: [u64; 3], timeout_us: Optio
     let ready = wait_fds(t, &mut raw, 0, timeout_us).await;
     if ready < 0 {
         return ready;
-    }
-    let mut out = [const { Vec::new() }; 3];
-    for m in &mut out {
-        *m = alloc::vec![0u8; words * 8];
     }
     let mut count = 0;
     for e in raw.as_chunks::<8>().0 {

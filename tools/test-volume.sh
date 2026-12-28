@@ -8,7 +8,8 @@
 #     подтверждённые до сброса строки на месте;
 #   - замена файла через rename после fsync: после сброса — новый файл целиком;
 #   - перенос каталога из 2000 файлов (TREE; без KVM — 100): после сброса — всё под новым именем;
-#   - скорость: мс на транзакцию с fsync.
+#   - скорость: мс на транзакцию с fsync;
+#   - fsync файла в /tmp диск не занимает, а файла и каталога в /data — фиксирует.
 #   DATA_BUS=scsi — диск за контроллером virtio-scsi (как у Hetzner Cloud),
 #   ahci — диск SATA на порту 2 (FIRMWARE=bios: загрузочный образ на
 #   порту 0, его том не трогает), по умолчанию virtio-blk.
@@ -59,6 +60,24 @@ out=$(get "/moved?n=$tree") || fail "/moved: $out"
 echo "ok   каталог из $tree файлов перенесён за $moved мс"
 ms=$(get "/bench?n=50")
 echo "ok   том размечен, WAL, 50 транзакций подтверждены; транзакция с fsync — $ms мс"
+
+# fsync вне тома: рядом всегда есть несохранённая страница /data, и фиксация по
+# такому fsync была бы видна в счётчике. Фоновые — раз в 5 с.
+commits_by() { # commits_by НА_ЧЁМ — фиксаций за 40 fsync и сколько мс они шли
+    local before took
+    before=$(metric vol_commits)
+    took=$(get "/elsewhere?n=40&on=$1") || fail "/elsewhere $1: $took"
+    echo "$(($(metric vol_commits) - before)) $(number "$took")"
+}
+for on in file dir; do
+    read -r commits took < <(commits_by $on)
+    ((commits >= 38)) || fail "40 fsync ($on в /data) — фиксаций $commits"
+done
+read -r commits took < <(commits_by tmp)
+most=$((took / 5000 + 2))
+((most < 20)) || fail "40 fsync в /tmp шли $took мс: фоновых фиксаций слишком много для проверки"
+((commits <= most)) || fail "40 fsync файла в /tmp — фиксаций тома $commits за $took мс"
+echo "ok   fsync: файл и каталог /data фиксируют том, файл /tmp — нет (фиксаций $commits за $took мс)"
 
 # Поток вставок и сброс машины посреди него.
 get "/burst?from=1000" >/dev/null || fail "/burst"

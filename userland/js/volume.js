@@ -18,6 +18,8 @@
 //   GET /moved?n=N     всё ли на месте после /tree: ok или что не так
 //   GET /fsync?n=N     N раз переписать страницу файла и fsync: мс, медиана и 99-й
 //                      процентиль
+//   GET /elsewhere?n=N&on=X  N раз: страница в /data без fsync и fsync файла в
+//                      /tmp (tmp), в /data (file) или каталога /data (dir); мс
 //   GET /churn?mb=N     переписывать /data/churn без конца и без fsync, проход за
 //                      проходом, каждый второй — с усечением; номер порции —
 //                      в churn.pre до записи и в churn.post после
@@ -260,6 +262,22 @@ Bun.serve({
           took.sort((a, b) => a - b);
           const at = (part) => took[Math.floor((took.length - 1) * part)].toFixed(2);
           return new Response(`${at(0.5)} ${at(0.99)}\n`);
+        }
+        case "/elsewhere": {
+          const page = new Uint8Array(4096);
+          const data = fs.openSync(`${DIR}/elsewhere`, "w");
+          const on = { tmp: ["/tmp/elsewhere", "w"], file: [`${DIR}/elsewhere`, "r+"], dir: [DIR, "r"] };
+          const synced = fs.openSync(...on[q("on")]);
+          const t = performance.now();
+          for (let i = 0; i < Number(q("n")); i++) {
+            page.fill(i + 1);
+            fs.writeSync(data, page, 0, page.length, 0);
+            fs.fsyncSync(synced);
+          }
+          const ms = performance.now() - t;
+          fs.closeSync(synced);
+          fs.closeSync(data);
+          return new Response(`${Math.ceil(ms)}\n`);
         }
         case "/file": {
           const name = `${DIR}/${q("name")}`;

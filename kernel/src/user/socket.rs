@@ -314,18 +314,30 @@ impl Meter {
     }
 }
 
-/// Порты, занятые bind без listen (у слушающих есть пул), и поколение выпуска.
-static BOUND: IrqMutex<Vec<(u16, u32)>> = IrqMutex::new("bound ports", Vec::new());
+/// Столько портов программа держит `bind` без `listen` и `connect`, кроме
+/// своих портов манифеста. Временные порты у машины общие, а такой сокет почти
+/// ничего не стоит: без предела одна программа заняла бы весь диапазон, и
+/// соединения соседей получали бы `EADDRINUSE` (аудит 2026-12-28, P-1). Все
+/// программы и задания манифеста вместе займут не больше половины диапазона.
+const BOUND_MOST: usize = 128;
+const _: () = assert!(
+    BOUND_MOST * (wsos_manifest::MAX_PROGRAMS + wsos_manifest::MAX_JOBS)
+        <= (u16::MAX - EPHEMERAL_START + 1) as usize / 2
+);
+
+/// Порты, занятые bind без listen (у слушающих есть пул), поколение выпуска и
+/// счёт сети программы (`NetBudget::id`); 0 — порт из её манифеста.
+static BOUND: IrqMutex<Vec<(u16, u32, u32)>> = IrqMutex::new("bound ports", Vec::new());
 
 /// Привязан ли порт процессом поколения, для которого верно `whose`.
 fn bound(port: u16, whose: impl Fn(u32) -> bool) -> bool {
-    BOUND.lock().iter().any(|&(p, g)| p == port && whose(g))
+    BOUND.lock().iter().any(|&(p, g, _)| p == port && whose(g))
 }
 
 /// Снимает одну бронь: другое поколение могло занять тот же порт.
 fn unbind(port: u16, generation: u32) {
     let mut taken = BOUND.lock();
-    if let Some(i) = taken.iter().position(|&b| b == (port, generation)) {
+    if let Some(i) = taken.iter().position(|b| (b.0, b.1) == (port, generation)) {
         taken.swap_remove(i);
     }
 }
@@ -369,10 +381,11 @@ pub fn without_tcp(port: u16) -> bool {
 }
 
 fn port_in_use(port: u16) -> bool {
-    tcp::pool_exists(port)
-        || bound(port, |_| true)
-        || tcp::local_port_in_use(port)
+    // Последним — обход всех сокетов под блокировкой сети.
+    bound(port, |_| true)
+        || tcp::pool_exists(port)
         || neighbours::is_held(port)
+        || tcp::local_port_in_use(port)
 }
 
 /// Порт экземпляра слушает только другое поколение выпуска (подмена на
@@ -825,8 +838,9 @@ impl Socket {
 
     /// `own` — порт даёт программе её манифест: бронь или исходящее соединение
     /// другого поколения с этого порта ему не мешают, иначе прежний выпуск не
-    /// дал бы запустить следующий.
-    pub fn bind(&self, port: u16, generation: u32, own: bool) -> i64 {
+    /// дал бы запустить следующий. `program` — счёт сети программы: чужих ей
+    /// портов она держит не больше [`BOUND_MOST`].
+    pub fn bind(&self, port: u16, generation: u32, own: bool, program: u32) -> i64 {
         let mut state = self.state.lock();
         match &mut *state {
             State::Udp {
@@ -857,6 +871,10 @@ impl Socket {
                 0
             }
             State::Fresh => {
+                let program = if own { 0 } else { program };
+                if program != 0 && BOUND.lock().iter().filter(|b| b.2 == program).count() >= BOUND_MOST {
+                    return -EADDRINUSE;
+                }
                 let port = if port == 0 {
                     match ephemeral_port() {
                         Ok(p) => p,
@@ -871,7 +889,7 @@ impl Socket {
                 } else {
                     port
                 };
-                BOUND.lock().push((port, generation));
+                BOUND.lock().push((port, generation, program));
                 *state = State::Bound { port, generation };
                 0
             }
@@ -887,7 +905,7 @@ impl Socket {
             State::Listening { .. } => return 0,
             State::Fresh => {
                 drop(state);
-                let r = self.bind(0, policy.generation, false);
+                let r = self.bind(0, policy.generation, false, proc.net.id);
                 if r < 0 {
                     return r;
                 }
@@ -1194,7 +1212,7 @@ impl Socket {
     /// UDP: привязка к эфемерному порту перед первой отправкой.
     fn ensure_bound(&self) -> i64 {
         let unbound = matches!(*self.state.lock(), State::Udp { port: 0, .. });
-        if unbound { self.bind(0, 0, false) } else { 0 }
+        if unbound { self.bind(0, 0, false, 0) } else { 0 }
     }
 
     /// Установленное соединение из очереди (или EAGAIN).
@@ -2845,7 +2863,7 @@ pub fn bind(t: &mut Thread, fd: u64, addr: u64, len: u64) -> i64 {
         Ok((port, _)) => {
             let policy = &t.proc.policy;
             let own = !policy.is_unrestricted() && policy.listen_mode(port).is_ok();
-            let r = as_socket(&f).bind(port, policy.generation, own);
+            let r = as_socket(&f).bind(port, policy.generation, own, t.proc.net.id);
             if r == -EADDRINUSE && t.proc.policy.shares_port(port) {
                 log!(
                     "user",
@@ -3172,11 +3190,10 @@ fn msg_within(
             None
         };
         let total = s.write_size(total as u64);
-        if !crate::memory::heap_allows(total as u64) {
+        let Some(mut data) = crate::memory::try_with_capacity(total) else {
             return -ENOBUFS;
-        }
+        };
         *budget = budget.saturating_sub(total);
-        let mut data = Vec::with_capacity(total);
         {
             let mut space = t.proc.space.lock();
             for (base, len) in parts() {

@@ -1,0 +1,113 @@
+"""Начальный корпус фаззера TCP: рукопожатие, передача, закрытие, потери,
+повторы, пачки кадров, cookies, SACK, TSO, режимы сокетов, IPv4 и IPv6. Команды — `run` в
+fuzz_targets/tcp.rs.
+    python3 seed.py corpus/"""
+import os, sys
+
+UP = 0x80    # к серверу (для программ — действует клиент)
+FLAG = 0x10  # второй смысл команды
+HOLD = 0x40  # стек займётся кадрами позже
+
+def connect(v6): return bytes([FLAG if v6 else 0])
+def wait(ms): return bytes([1, min(255, int((ms * 8) ** 0.5) + 1)])
+def one(to): return bytes([2 | to])
+def all_(to): return bytes([2 | FLAG | to])
+def drop(to): return bytes([4 | to])
+def again(to, at): return bytes([5 | to, at])
+def swap(to, at): return bytes([6 | to, at])
+def corrupt(to, pick, *edits):
+    """Копия кадра с правками (место, XOR), не больше четырёх."""
+    out = bytes([7 | to, pick, len(edits) - 1])
+    return out + b"".join(bytes([at & 255, at >> 8, x]) for at, x in edits)
+def foreign(to, v6, body): return bytes([9 | to | (FLAG if v6 else 0), len(body)]) + body
+def send(who, i, n): return bytes([11 | who, i, n // 32])
+def close(i): return bytes([12 | UP, i])
+def finish(i):
+    """Закрывает сервер."""
+    return bytes([12 | FLAG, i])
+def abort(who, i): return bytes([12 | who | (FLAG if who else 0), i])
+def mtu(i, n): return bytes([13, i, n // 8])
+def cookies(on): return bytes([14 | (FLAG if on else 0)])
+def mode(nodelay=False, keep=0, more=0):
+    """Режим сокета: keep-alive через 2**(keep-1) с, разрыв ещё через 1 + more."""
+    return nodelay | keep << 1 | more << 3
+def set_mode(who, i, m): return bytes([14 | 0x20 | who, i, m])
+def sack(to, *blocks):
+    """Блоки (начало, длина) от номера подтверждения, до 4095."""
+    edge = lambda n: bytes([n >> 4, 4, n & 15])
+    return bytes([15 | to, len(blocks) - 1]) + b"".join(edge(a) + edge(n) for a, n in blocks)
+def hold(cmd): return bytes([cmd[0] | HOLD]) + cmd[1:]
+
+def trip(n=1): return (all_(UP) + all_(0)) * n
+# Какой сокет пула принял соединение, сценарий не знает: шлют все.
+def serve(n): return b"".join(send(0, i, n) for i in range(4))
+def opened(v6): return connect(v6) + trip(4)
+
+def scenarios(v6):
+    start = opened(v6)
+    syn = bytes([6]) + (50000).to_bytes(2, "big") + (80).to_bytes(2, "big") + bytes([0, 0, 1, 0]) + bytes(4) \
+        + bytes([0x60, 2, 0x20, 0, 0, 0, 0, 0, 2, 4, 5, 0xB4])
+    tcp = 54 if v6 else 34
+    yield "handshake", start
+    yield "request", start + send(UP, 0, 512) + trip(2) + serve(4096) + trip(4)
+    yield "close", start + send(UP, 0, 512) + trip(2) + serve(2048) + trip(3) + close(0) + trip(4)
+    yield "bulk-up", start + (send(UP, 0, 8000) + trip(2)) * 5
+    yield "bulk-down", start + (serve(8000) + trip(2)) * 5
+    yield "lost-syn", connect(v6) + trip(2) + drop(UP) + wait(1500) + trip(4) + send(UP, 0, 512) + trip(2)
+    yield "lost-data", start + (serve(8000) + trip(2)) * 2 + serve(8000) + drop(0) + trip(6) + wait(1000) + trip(3)
+    yield "lost-ack", start + serve(4096) + all_(0) + drop(UP) + wait(1000) + trip(3)
+    yield "lost-fin", start + close(0) + drop(UP) + wait(1500) + trip(4)
+    end = b"".join(hold(finish(i)) for i in range(4))
+    yield "server-close", start + send(UP, 0, 512) + trip(2) + serve(4096) + end + trip(5)
+    # Получатель без начала данных отбрасывает и FIN.
+    yield "server-close-lost", start + b"".join(hold(send(0, i, 2048)) for i in range(4)) + end \
+        + trip(0) + wait(1) + drop(0) + trip(5)
+    yield "close-lost", start + hold(send(UP, 0, 2048)) + close(0) + drop(UP) + trip(5)
+    yield "both-close", start + hold(send(UP, 0, 512)) + hold(close(0)) + end + trip(5)
+    yield "reorder", start + serve(8000) + swap(0, 2) + one(0) * 2 + trip(3)
+    yield "duplicate", start + send(UP, 0, 4096) + again(UP, 0) + again(UP, 1) + trip(3)
+    yield "batch", start + send(UP, 0, 4096) + hold(again(UP, 1)) + hold(again(UP, 0)) + hold(again(UP, 1)) \
+        + one(UP) + trip(3)
+    yield "batch-fin", start + hold(send(UP, 0, 2048)) + close(0) + hold(again(UP, 1)) + hold(again(UP, 0)) \
+        + all_(UP) + trip(4)
+    yield "abort", start + serve(4096) + abort(UP, 0) + trip(2)
+    yield "server-abort", start + send(UP, 0, 512) + trip(1) + b"".join(abort(0, i) for i in range(4)) + trip(3)
+    yield "many", b"".join(connect(v6 ^ bool(i & 1)) for i in range(6)) + trip(5) \
+        + b"".join(send(UP, i, 1024) for i in range(6)) + trip(3) + serve(2048) + trip(3)
+    yield "path-mtu", start + (serve(8000) + trip(2)) * 2 + serve(8000) \
+        + b"".join(mtu(i, 1280) for i in range(4)) + trip(4)
+    yield "window", start + serve(8000) + all_(0) + corrupt(UP, 0, (tcp + 14, 0xFF), (tcp + 15, 0xFF)) + trip(4)
+    yield "options", start + b"".join(set_mode(0, i, mode(True, 2, 1)) for i in range(4)) \
+        + set_mode(UP, 0, mode(True, 1)) + send(UP, 0, 320) + send(UP, 0, 320) + serve(2048) + trip(3) \
+        + wait(1500) + trip(2) + set_mode(UP, 0, mode()) + wait(1500) + trip(2)
+    yield "silence", start + set_mode(0, 0, mode(keep=1)) + set_mode(UP, 0, mode(keep=1)) + serve(4096) \
+        + drop(0) * 4 + wait(3000) + trip(3)
+    yield "foreign-syn", foreign(UP, v6, syn) + start + send(UP, 0, 512) + trip(3)
+    if not v6:
+        yield "sack", start + serve(8000) + one(0) + sack(UP, (10, 200)) + sack(UP, (10, 100), (150, 50)) + trip(4)
+        # Отчёт о том, что на самом деле потеряно.
+        yield "sack-of-lost", start + serve(8000) + one(0) * 2 + drop(0) * 4 + sack(UP, (1440, 2880)) + trip(4)
+        yield "sack-of-all-lost", start + serve(1024) + trip(2) + wait(100) + serve(8000) + one(0) + drop(0) * 5 \
+            + sack(UP, (16, 4000)) + trip(4)
+
+# Первый байт: cookies, TSO и режим всех сокетов. Без Nagle и с TSO — как у
+# входной точки ядра.
+STARTS = {
+    "": 0,
+    "-cookie": 1,
+    "-tso": 2 | mode(nodelay=True) << 2,
+    "-keep": mode(keep=1) << 2,
+}
+
+def main(out):
+    os.makedirs(out, exist_ok=True)
+    for v6 in (False, True):
+        for name, body in scenarios(v6):
+            for kind, start in STARTS.items():
+                file = f"seed-{name}-{'v6' if v6 else 'v4'}{kind}"
+                with open(os.path.join(out, file), "wb") as f:
+                    f.write(bytes([start]) + body)
+        with open(os.path.join(out, f"seed-late-cookies-{'v6' if v6 else 'v4'}"), "wb") as f:
+            f.write(b"\0" + opened(v6) + cookies(True) + opened(v6) + send(UP, 1, 512) + cookies(False) + trip(3))
+
+main(sys.argv[1])
