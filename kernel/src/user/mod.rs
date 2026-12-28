@@ -1919,6 +1919,9 @@ pub(crate) fn yield_now() -> impl Future<Output = ()> {
 /// (системные вызовы подряд, страницы по обращению), вытеснения не дают:
 /// запись файла на 40 МиБ по 1 МиБ за вызов держала исполнитель 470 мс.
 const THREAD_SLICE_US: u64 = 2_000;
+/// То же для потока, который долго не ждал: вызовы подряд прерывание не
+/// снимет, а проснувшийся сосед ждёт каждого такого куска.
+const BEHIND_SLICE_US: u64 = 500;
 /// Заход на другом ядре «пустой»: ни одного вызова там и меньше стольких мкс
 /// в программе.
 const AP_IDLE_TRIP_US: u64 = 20;
@@ -1989,6 +1992,15 @@ async fn run_thread(mut t: Thread) {
     let mut prefer_ap = false;
     let mut burst_us = 0u64;
     let mut idle_trips = 0u32;
+    // Сколько поток считает с последнего ожидания, мкс, на любом ядре: после
+    // [`smp::BURST_US`](crate::smp::BURST_US) он уступает проснувшимся.
+    let mut computing = 0u64;
+    let behind = |computing: u64| computing >= crate::smp::BURST_US && proc.cpu.limited();
+    let give_way = |computing: u64| {
+        if behind(computing) {
+            crate::executor::behind();
+        }
+    };
     // Ядро, где поток был в прошлый раз.
     let mut ap_hint = None;
     // Поток забран из очереди занятых ядер: следующий заход — здесь.
@@ -2023,8 +2035,13 @@ async fn run_thread(mut t: Thread) {
             slice_start = now;
             continue;
         }
-        if now - slice_start >= THREAD_SLICE_US {
+        let slice = match behind(computing) {
+            true => BEHIND_SLICE_US,
+            false => THREAD_SLICE_US,
+        };
+        if now - slice_start >= slice {
             let s = crate::time::uptime_us();
+            give_way(computing);
             YieldNow(false).await;
             now = crate::time::uptime_us();
             note(MT_YIELD, now - s);
@@ -2076,10 +2093,14 @@ async fn run_thread(mut t: Thread) {
             let root = proc.space.lock().root();
             t.fpu.release(tid);
             let owner = fast::Owner::new(&proc, &t.sig);
-            if let Some(job) = crate::smp::post(&mut t.ctx, t.fpu.area(), root, owner, ap_hint) {
+            let area = t.fpu.area();
+            if let Some(job) =
+                crate::smp::post(&mut t.ctx, area, root, owner, ap_hint, computing)
+            {
                 ap_hint = Some(job.cpu());
                 let s = now;
                 let r = job.await;
+                computing = r.burst_us;
                 let (mut ran, user_us, fast_calls, parked_us) =
                     (r.ran, r.user_us, r.fast, r.parked_us);
                 let mut wait = r.wait;
@@ -2143,6 +2164,7 @@ async fn run_thread(mut t: Thread) {
                 note(MT_BSP_USER, us);
                 let stolen = cpu::stolen(us, steal_start);
                 proc.cpu.pressure.stolen(stolen);
+                computing += us - stolen;
                 let ran = match exit {
                     Exit::Syscall => Ran::Syscall,
                     Exit::Trap { vector, error } => {
@@ -2250,6 +2272,7 @@ async fn run_thread(mut t: Thread) {
                 // конец последнего — `last`.
                 let spent = core::cell::Cell::new(0u64);
                 let last = core::cell::Cell::new(0u64);
+                let waited = core::cell::Cell::new(false);
                 if let Some((file, deadline)) = carried.take() {
                     // Дескриптор у вызовов с ожиданием — первый аргумент.
                     t.pinned = file.map(|f| (t.ctx.gprs.rdi, f));
@@ -2268,6 +2291,7 @@ async fn run_thread(mut t: Thread) {
                         let e = crate::time::uptime_us().max(1);
                         spent.set(spent.get() + (e - s));
                         last.set(e);
+                        waited.set(waited.get() || r.is_pending());
                         r
                     });
                     embassy_futures::select::select(timed, signal::interrupt(&sig, &proc)).await
@@ -2282,6 +2306,10 @@ async fn run_thread(mut t: Thread) {
                 }
                 let written = core::mem::take(&mut t.written);
                 charge_cpu(&mut t, spent.get(), Some(cpu::Source::Syscall));
+                computing = match waited.get() {
+                    true => 0,
+                    false => computing + spent.get(),
+                };
                 now = last.get().max(now);
                 sig.calling(None, now);
                 if main {
@@ -2315,6 +2343,7 @@ async fn run_thread(mut t: Thread) {
                 // С другого ядра задача и так ждала: CPU 0 был свободен.
                 if !on_ap {
                     let s = crate::time::uptime_us();
+                    give_way(computing);
                     YieldNow(false).await;
                     note(MT_YIELD, crate::time::uptime_us() - s);
                 }

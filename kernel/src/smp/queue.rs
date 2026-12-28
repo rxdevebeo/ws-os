@@ -49,6 +49,9 @@ pub const ENABLED: bool = super::AP_FAST
 const JOBS: usize = 512;
 /// Квант, мкс, если ядра ждут другие потоки.
 const SLICE_US: u64 = 2_000;
+/// Отработавший квант уступает проснувшемуся не раньше: тик таймера может
+/// прийти сразу после смены потока.
+const YIELD_US: u64 = 500;
 
 static QUEUE: IrqMutex<RunQueue<MAX_APS, JOBS>> = IrqMutex::new("run queue", RunQueue::new());
 /// Ядра с очередью и занятые ядра (`RunQueue::load`): ядра и CPU 0 смотрят
@@ -56,12 +59,18 @@ static QUEUE: IrqMutex<RunQueue<MAX_APS, JOBS>> = IrqMutex::new("run queue", Run
 /// равно очередь; перед сном ядро проверяет её под блокировкой.
 static QUEUED: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
+/// Ядра, в чьей очереди есть проснувшиеся ([`RunQueue::spend`]).
+static FRESH: AtomicU64 = AtomicU64::new(0);
+/// Отработавшие квант ждут ядра не дольше: дальше их очередь, даже если
+/// проснувшихся хватает на всё время ядра.
+const STARVE_US: u64 = 4_000;
 
 fn load() -> Load {
     Load {
         // SeqCst — в паре с отметкой сна CPU 0 (`bsp_may_halt`).
         queued: QUEUED.load(Ordering::SeqCst),
         busy: BUSY.load(Ordering::SeqCst),
+        fresh: FRESH.load(Ordering::Relaxed),
     }
 }
 /// Места, вернувшиеся на CPU 0 и ещё не разбуженные ([`poll`]).
@@ -74,11 +83,14 @@ struct Progress {
     parked_us: u64,
     fast: u32,
     wait: Option<Wait>,
+    /// Сколько поток считает с последнего ожидания, мкс.
+    burst_us: u64,
 }
 
 impl Progress {
-    const fn new() -> Self {
+    const fn new(burst_us: u64) -> Self {
         Self {
+            burst_us,
             ran: Ran::Preempted,
             user_us: 0,
             parked_us: 0,
@@ -121,7 +133,7 @@ unsafe impl Sync for Place {}
 static PLACES: [Place; JOBS] = [const {
     Place {
         job: UnsafeCell::new(Thread::EMPTY),
-        state: UnsafeCell::new(Progress::new()),
+        state: UnsafeCell::new(Progress::new(0)),
         waker: UnsafeCell::new(None),
         done: AtomicBool::new(false),
         queued_at: AtomicU64::new(0),
@@ -136,7 +148,7 @@ fn with<T>(f: impl FnOnce(&mut RunQueue<MAX_APS, JOBS>) -> T) -> T {
     let load = q.load();
     let was_overloaded = overloaded();
     // Строку кэша, которую читают все ядра, без нужды не трогаем.
-    for (mask, now) in [(&QUEUED, load.queued), (&BUSY, load.busy)] {
+    for (mask, now) in [(&QUEUED, load.queued), (&BUSY, load.busy), (&FRESH, load.fresh)] {
         if mask.load(Ordering::Relaxed) != now {
             mask.store(now, Ordering::SeqCst);
         }
@@ -218,10 +230,11 @@ pub(super) fn ap_loop(cpu: &'static Cpu, index: usize) -> ! {
     let mut ticking = false;
     let mut spin = Spin::new(SPIN_US);
     let mut streak = Streak::new(STREAK_US);
+    let mut fed = time::uptime_us();
     with(|q| q.set_usable(index, true));
     loop {
         let free = time::uptime_us();
-        let slot = next(cpu, index, &mut ticking, spin.us(), &mut streak);
+        let slot = next(cpu, index, &mut ticking, spin.us(), &mut streak, &mut fed);
         spin.arrived(time::uptime_us() - free);
         run(cpu, slot, &mut ticking);
         super::check_canary(cpu);
@@ -239,13 +252,15 @@ const STREAK_US: u64 = match option_env!("WSOS_STREAK_US") {
     None => 500,
 };
 
-/// Ждёт поток: сначала активно, `spin_us` ([`Spin`]), потом в `hlt`.
+/// Ждёт поток: сначала активно, `spin_us` ([`Spin`]), потом в `hlt`. `fed` —
+/// когда ядро в последний раз брало отработавшего квант или таких не было.
 fn next(
     cpu: &'static Cpu,
     index: usize,
     ticking: &mut bool,
     spin_us: u64,
     streak: &mut Streak,
+    fed: &mut u64,
 ) -> usize {
     let mut since = time::uptime_us();
     // Ядро проснулось по таймеру-страховке: работы нет, и ждать её активно
@@ -264,7 +279,11 @@ fn next(
         if load().worth(index)
             && let Some(slot) = with(|q| {
                 let now = time::uptime_us();
-                let slot = q.next(index, streak.prefer(now))?;
+                let hungry = now.saturating_sub(*fed) >= STARVE_US;
+                let slot = q.next_fair(index, streak.prefer(now), hungry)?;
+                if q.is_spent(slot) || !q.spent_waits(index) {
+                    *fed = now;
+                }
                 streak.took(q.program(slot), now);
                 ready(slot, false, now);
                 Some(slot)
@@ -277,7 +296,8 @@ fn next(
             }
             return slot;
         }
-        streak.idle(time::uptime_us());
+        *fed = time::uptime_us();
+        streak.idle(*fed);
         if !by_timer && time::uptime_us() - since < spin_us {
             core::hint::spin_loop();
             continue;
@@ -331,6 +351,8 @@ fn run(cpu: &'static Cpu, slot: usize, ticking: &mut bool) {
         cpu.phase.store(5, Ordering::Relaxed);
         match end {
             End::Park => {
+                // SAFETY: место наше, пока поток не ушёл ждать.
+                unsafe { (*state).burst_us = 0 };
                 if with(|q| q.park(slot)) {
                     metrics::AP_PARKS.inc();
                     return;
@@ -341,8 +363,13 @@ fn run(cpu: &'static Cpu, slot: usize, ticking: &mut bool) {
                 metrics::USER_PREEMPTIONS.inc();
                 place.queued_at.store(time::uptime_us(), Ordering::Relaxed);
                 // Отозванный поток (`Job::drop`) уходит в `Done`.
+                // SAFETY: место ещё наше: `requeue` ниже.
+                let spent = unsafe { behind(job.owner, (*state).burst_us) };
                 let done = with(|q| {
                     ready(slot, true, time::uptime_us());
+                    if spent {
+                        q.spend(slot);
+                    }
                     let done = q.requeue(slot) == Yielded::Done;
                     if done {
                         returned(slot);
@@ -366,6 +393,15 @@ fn run(cpu: &'static Cpu, slot: usize, ticking: &mut bool) {
             }
         }
     }
+}
+
+/// Уступает ли поток проснувшимся: столько он считает и не ждал.
+///
+/// # Safety
+/// Процесс потока жив.
+unsafe fn behind(owner: fast::Owner, burst_us: u64) -> bool {
+    // SAFETY: см. контракт.
+    burst_us >= super::BURST_US && unsafe { fast::shares_cpu(owner) }
 }
 
 /// Отметка о возвращении — под [`QUEUE`]: иначе CPU 0 успел бы отдать место
@@ -409,6 +445,8 @@ fn slice(
         apic::timer_start();
         *ticking = true;
     }
+    // SAFETY: процесс потока жив, пока он на ядре.
+    let polite = unsafe { behind(job.owner, state.burst_us) };
     // Поток ждал: его вызов ещё не окончен.
     let mut resume = state.wait.is_some();
     // Ожидание уже отмечено (`fast::calling`).
@@ -496,7 +534,14 @@ fn slice(
                     if exhausted || unsafe { fast::needs_cpu0(job.owner) } {
                         break End::Finish(Ran::Preempted);
                     }
-                    if (ran >= SLICE_US && QUEUED.load(Ordering::Relaxed) != 0)
+                    // Поток, который уже отработал квант, уступает проснувшемуся
+                    // на первом же тике, но после миллисекунды: иначе очередь
+                    // отработавших ([`STARVE_US`]) ничего бы им не дала.
+                    let yields = polite
+                        && ran >= YIELD_US
+                        && FRESH.load(Ordering::Relaxed) & (1 << super::index_of(cpu)) != 0;
+                    if yields
+                        || (ran >= SLICE_US && QUEUED.load(Ordering::Relaxed) != 0)
                         || ran >= AP_SLICE_MAX_US
                         || sampling(cpu)
                     {
@@ -535,6 +580,7 @@ fn slice(
     // SAFETY: процесс потока жив до `park`, `requeue` или `finish`.
     unsafe { fast::stolen(job.owner, stolen) };
     state.user_us += us;
+    state.burst_us += us;
     metrics::AP_USER_US.add(us);
     // SAFETY: процесс потока жив до `park`, `requeue` или `finish`.
     unsafe {
@@ -553,14 +599,17 @@ pub(super) fn post(
     pml4: u64,
     owner: fast::Owner,
     hint: Option<usize>,
+    burst_us: u64,
 ) -> Option<Job> {
     let now = time::uptime_us();
     let asleep = asleep();
     // SAFETY: процесс потока держит задача, которая его отдаёт.
     let program = unsafe { fast::program_number(owner) };
+    // SAFETY: как выше.
+    let spent = unsafe { behind(owner, burst_us) };
     let (slot, cpu) = with(|q| {
         q.set_asleep(asleep);
-        let Some((slot, cpu)) = q.post(pml4, program, hint) else {
+        let Some((slot, cpu)) = q.post_as(pml4, program, hint, spent) else {
             // Единственное ядро снимает профиль: места ни при чём, а их
             // перебор на каждом заходе попал бы в этот же профиль.
             if !q.has_core() {
@@ -586,7 +635,7 @@ pub(super) fn post(
                 pml4,
                 owner,
             };
-            *place.state.get() = Progress::new();
+            *place.state.get() = Progress::new(burst_us);
         }
         place.queued_at.store(now, Ordering::Relaxed);
         ready(slot, true, now);
@@ -613,6 +662,8 @@ pub struct Returned {
     pub fast: u32,
     pub parked_us: u64,
     pub wait: Option<Wait>,
+    /// Сколько поток считает с последнего ожидания, мкс.
+    pub burst_us: u64,
 }
 
 impl Job {
@@ -625,7 +676,7 @@ impl Job {
         // SAFETY: поток вернулся (`done` прочитан с Acquire), место — у CPU 0.
         let state = unsafe {
             *place.waker.get() = None;
-            core::mem::replace(&mut *place.state.get(), Progress::new())
+            core::mem::replace(&mut *place.state.get(), Progress::new(0))
         };
         with(|q| {
             place.done.store(false, Ordering::Relaxed);
@@ -638,6 +689,7 @@ impl Job {
             fast: state.fast,
             parked_us: state.parked_us,
             wait: state.wait,
+            burst_us: state.burst_us,
         }
     }
 }

@@ -157,9 +157,9 @@ impl<const C: usize> World<C> {
         for c in 0..C {
             match self.core[c] {
                 Core::Idle => {
-                    for prefer in [None, Some(1)] {
+                    for (prefer, hungry) in [(None, false), (Some(1), false), (None, true)] {
                         go(&|w| {
-                            w.core[c] = match w.q.next(c, prefer) {
+                            w.core[c] = match w.q.next_fair(c, prefer, hungry) {
                                 Some(s) => Core::Check(s),
                                 None => Core::Sleepy,
                             };
@@ -177,6 +177,10 @@ impl<const C: usize> World<C> {
                 Core::Leave(s, why) => go(&|w| {
                     match why {
                         Why::Requeue => {
+                            // Потоки процесса 1 считают весь квант.
+                            if w.space[w.thread(s)] == 1 {
+                                w.q.spend(s);
+                            }
                             w.q.requeue(s);
                         }
                         Why::Finish => w.q.finish(s),

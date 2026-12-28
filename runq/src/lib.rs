@@ -32,6 +32,13 @@
 //! ([`RunQueue::post`]): одна берёт половину, следующая — половину остатка.
 //! Взамен программа отдаёт место своего ждущего потока ([`RunQueue::evict`]).
 //!
+//! **Кто долго считает, уступает.** Поток, который отработал квант и не ждал
+//! ([`RunQueue::spend`]), стоит в очереди после тех, кто проснулся: ответ
+//! соседа занимает доли миллисекунды и не должен ждать кванта каждой занятой
+//! программы. Внутри обеих частей очереди круги — как выше. Чтобы проснувшиеся
+//! не заняли ядро целиком, оно время от времени берёт поток второй части
+//! первым (`hungry` в [`RunQueue::next_fair`]).
+//!
 //! **Смена программы.** Между программами ядро ОС сбрасывает предсказатель
 //! переходов процессора, и новая программа разгоняет его заново: 10–20 мкс.
 //! Поэтому из одинаково занятых ядер поток получает то, где последней шла его
@@ -149,6 +156,8 @@ struct Slot {
     space: u64,
     /// Номер программы; одинаковые у разных программ делят одну долю.
     program: u8,
+    /// Отработал квант и с тех пор не ждал.
+    spent: bool,
     /// Следующий в очереди ядра или в списке свободных.
     next: u16,
 }
@@ -162,6 +171,10 @@ struct Core {
     last: Option<u8>,
     head: u16,
     tail: u16,
+    /// Последний из проснувшихся: за ним — только отработавшие квант.
+    awake: u16,
+    /// Сколько в очереди проснувшихся.
+    fresh: u16,
     len: u16,
     /// Чьи потоки прошли через очередь, пока она не пуста ([`bit`]).
     programs: u64,
@@ -195,6 +208,8 @@ pub enum Yielded {
 pub struct Load {
     pub queued: u64,
     pub busy: u64,
+    /// В очереди есть проснувшиеся ([`RunQueue::spend`]).
+    pub fresh: u64,
 }
 
 impl Load {
@@ -229,7 +244,7 @@ impl<const C: usize, const J: usize> Default for RunQueue<C, J> {
 
 impl<const C: usize, const J: usize> RunQueue<C, J> {
     pub const fn new() -> Self {
-        assert!(C > 0 && C <= 64 && J > 0 && J < NONE as usize);
+        assert!(C <= 64 && J > 0 && J < NONE as usize);
         let mut slots = [Slot {
             state: State::Free,
             cpu: 0,
@@ -237,6 +252,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
             recall: false,
             space: 0,
             program: 0,
+            spent: false,
             next: NONE,
         }; J];
         let mut i = 0;
@@ -252,6 +268,8 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
                 last: None,
                 head: NONE,
                 tail: NONE,
+                awake: NONE,
+                fresh: 0,
                 len: 0,
                 programs: 0,
             }; C],
@@ -279,7 +297,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         }
         let mut i = self.cores[cpu].head;
         while i != NONE
-            && let Some(to) = self.place(self.slots[usize::from(i)].program, None)
+            && let Some(to) = self.place(self.slots[usize::from(i)], None)
         {
             let next = self.slots[usize::from(i)].next;
             self.unlink(cpu, NONE, i);
@@ -302,17 +320,18 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
     /// заняты или выключены. Ядру `cpu` стоит брать блокировку, если
     /// очередь есть у него или у занятого ([`Load::worth`]).
     pub fn load(&self) -> Load {
-        let (mut queued, mut busy) = (0, 0);
+        let (mut queued, mut busy, mut fresh) = (0, 0, 0);
         for (c, core) in self.cores.iter().enumerate() {
             queued |= u64::from(core.len != 0) << c;
             busy |= u64::from(!core.usable || core.running != NONE) << c;
+            fresh |= u64::from(core.fresh != 0) << c;
         }
-        Load { queued, busy }
+        Load { queued, busy, fresh }
     }
 
     /// Есть ли ядру `cpu` что взять.
     pub fn has_work(&self, cpu: usize) -> bool {
-        self.cores[cpu].usable && self.find(cpu, None).is_some()
+        self.cores[cpu].usable && self.find(cpu, None, false).is_some()
     }
 
     /// Отдаёт поток процесса `space` программы `program` ядрам; `hint` — где
@@ -324,24 +343,38 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         program: u8,
         hint: Option<usize>,
     ) -> Option<(usize, usize)> {
+        self.post_as(space, program, hint, false)
+    }
+
+    /// [`Self::post`]; `spent` — поток уже отработал квант у CPU 0.
+    pub fn post_as(
+        &mut self,
+        space: u64,
+        program: u8,
+        hint: Option<usize>,
+        spent: bool,
+    ) -> Option<(usize, usize)> {
         debug_assert!(space != 0);
         let i = self.free;
         if i == NONE || !self.has_share(program) {
             return None;
         }
-        let cpu = self.place(program, hint)?;
-        let s = &mut self.slots[usize::from(i)];
-        self.free = s.next;
-        self.vacant -= 1;
-        *s = Slot {
+        let mut new = Slot {
             state: State::Queued,
-            cpu: cpu as u16,
+            cpu: 0,
             woken: false,
             recall: false,
             space,
             program,
+            spent,
             next: NONE,
         };
+        let cpu = self.place(new, hint)?;
+        new.cpu = cpu as u16;
+        let s = &mut self.slots[usize::from(i)];
+        self.free = s.next;
+        self.vacant -= 1;
+        *s = new;
         self.push(i, cpu);
         Some((usize::from(i), cpu))
     }
@@ -383,11 +416,17 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
     /// из самой длинной у занятых ядер. Поток программы `prefer`
     /// ([`Streak::prefer`]) — вне очереди.
     pub fn next(&mut self, cpu: usize, prefer: Option<u8>) -> Option<usize> {
+        self.next_fair(cpu, prefer, false)
+    }
+
+    /// [`Self::next`]; `hungry` — отработавшие квант ждут этого ядра слишком
+    /// долго: сейчас их очередь.
+    pub fn next_fair(&mut self, cpu: usize, prefer: Option<u8>, hungry: bool) -> Option<usize> {
         debug_assert_eq!(self.cores[cpu].running, NONE);
         if !self.cores[cpu].usable {
             return None;
         }
-        let (from, prev, i) = self.find(cpu, prefer)?;
+        let (from, prev, i) = self.find(cpu, prefer, hungry)?;
         self.unlink(from, prev, i);
         let s = &mut self.slots[usize::from(i)];
         s.state = State::Running;
@@ -406,8 +445,24 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
             return false;
         }
         s.state = State::Waiting;
+        s.spent = false;
         self.cores[usize::from(s.cpu)].running = NONE;
         true
+    }
+
+    /// Поток на ядре отработал квант: дальше он уступает проснувшимся, пока
+    /// сам не станет ждать.
+    pub fn spend(&mut self, slot: usize) {
+        self.slots[slot].spent = true;
+    }
+
+    pub fn is_spent(&self, slot: usize) -> bool {
+        self.slots[slot].spent
+    }
+
+    /// Ждут ли ядра `cpu` отработавшие квант.
+    pub fn spent_waits(&self, cpu: usize) -> bool {
+        self.cores[cpu].len != self.cores[cpu].fresh
     }
 
     /// Будит поток; возврат — ядро, которому досталась работа.
@@ -415,9 +470,9 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         let s = &mut self.slots[slot];
         match s.state {
             State::Waiting => {
-                let (home, program) = (usize::from(s.cpu), s.program);
+                let (home, s) = (usize::from(s.cpu), *s);
                 // Все ядра выключены: в очередь прежнего, её разберёт CPU 0.
-                let cpu = self.place(program, Some(home)).unwrap_or(home);
+                let cpu = self.place(s, Some(home)).unwrap_or(home);
                 let s = &mut self.slots[slot];
                 s.state = State::Queued;
                 s.cpu = cpu as u16;
@@ -495,8 +550,8 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
             return None;
         }
         let (from, prev, i) = (0..C)
-            .filter_map(|c| self.first(c, prefer))
-            .max_by_key(|&(c, _, i)| (self.is_of(i, prefer), self.cores[c].len))?;
+            .filter_map(|c| self.first(c, prefer, false))
+            .max_by_key(|&(c, _, i)| self.rank(c, i, prefer))?;
         self.unlink(from, prev, i);
         self.slots[usize::from(i)].state = State::Done;
         Some(usize::from(i))
@@ -530,15 +585,25 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
     /// Ядро для готового потока: свободное, а если таких нет — с самой короткой
     /// очередью. Из равных — где последней шла эта же программа, затем
     /// бодрствующее, затем прежнее.
-    fn place(&self, program: u8, hint: Option<usize>) -> Option<usize> {
+    ///
+    /// Проснувшемуся отработавшие квант не помеха: он встанет перед ними, а
+    /// идущий уступит. Считаются только те, кто пойдёт раньше.
+    fn place(&self, thread: Slot, hint: Option<usize>) -> Option<usize> {
         let load = |c: usize| {
             let core = &self.cores[c];
-            usize::from(core.len) + usize::from(core.running != NONE)
+            let all = usize::from(core.len) + usize::from(core.running != NONE);
+            let running = core.running != NONE && !self.slots[usize::from(core.running)].spent;
+            let ahead = match thread.spent {
+                _ if all == 0 => 0,
+                true => all,
+                false => 1 + usize::from(core.fresh) + usize::from(running),
+            };
+            (ahead, all)
         };
         (0..C)
             .filter(|&c| self.cores[c].usable)
             .min_by_key(|&c| {
-                let other = self.cores[c].last != Some(program);
+                let other = self.cores[c].last != Some(thread.program);
                 (load(c), other, self.asleep >> c & 1, hint != Some(c))
             })
     }
@@ -547,17 +612,27 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
     /// нет. Круг кончается там, где программа встречается второй раз; тот, что
     /// идёт сейчас, начинается с потока на ядре. Очередь одной программы —
     /// обычная, без обхода.
+    ///
+    /// Проснувшиеся стоят в начале очереди, отработавшие квант — за ними:
+    /// место ищется в своей части.
     fn push(&mut self, i: u16, cpu: usize) {
-        let mine = bit(self.slots[usize::from(i)].program);
+        let Slot { program, spent, .. } = self.slots[usize::from(i)];
+        let mine = bit(program);
         let core = self.cores[cpu];
-        let mut prev = core.tail;
-        if core.programs & !mine != 0 {
+        let rest = self.after(cpu, core.awake);
+        // Своя часть: что перед ней, её начало, конец (не входит) и последний.
+        let (front, start, end, last) = match spent {
+            true => (core.awake, rest, NONE, core.tail),
+            false => (NONE, core.head, rest, core.awake),
+        };
+        let mut prev = last;
+        if start != end && core.programs & !mine != 0 {
             let mut round = match core.running {
                 NONE => 0,
                 r => bit(self.slots[usize::from(r)].program),
             };
-            let (mut before, mut at) = (NONE, core.head);
-            while at != NONE {
+            let (mut before, mut at) = (front, start);
+            while at != end {
                 let theirs = bit(self.slots[usize::from(at)].program);
                 if theirs == mine {
                     round = 0;
@@ -570,10 +645,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
                 at = self.slots[usize::from(at)].next;
             }
         }
-        let next = match prev {
-            NONE => core.head,
-            p => self.slots[usize::from(p)].next,
-        };
+        let next = self.after(cpu, prev);
         self.slots[usize::from(i)].next = next;
         let core = &mut self.cores[cpu];
         if prev == NONE {
@@ -584,9 +656,23 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         if next == NONE {
             core.tail = i;
         }
+        if !spent {
+            core.fresh += 1;
+            if prev == core.awake {
+                core.awake = i;
+            }
+        }
         core.programs |= mine;
         core.len += 1;
         self.queued += 1;
+    }
+
+    /// Следующий в очереди ядра `cpu` за `i`; за [`NONE`] — первый.
+    fn after(&self, cpu: usize, i: u16) -> u16 {
+        match i {
+            NONE => self.cores[cpu].head,
+            i => self.slots[usize::from(i)].next,
+        }
     }
 
     fn is_of(&self, i: u16, program: Option<u8>) -> bool {
@@ -594,12 +680,32 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
     }
 
     /// Доступный поток очереди ядра `cpu`: (ядро, предыдущий, поток) — первый
-    /// из потоков программы `prefer`, а если их нет, первый в очереди.
-    fn first(&self, cpu: usize, prefer: Option<u8>) -> Option<(usize, u16, u16)> {
+    /// из проснувшихся, а если их нет или `hungry` — из отработавших квант;
+    /// в каждой части потоки программы `prefer` — вперёд.
+    fn first(&self, cpu: usize, prefer: Option<u8>, hungry: bool) -> Option<(usize, u16, u16)> {
+        let core = &self.cores[cpu];
+        let rest = self.after(cpu, core.awake);
+        let fresh = || self.pick(cpu, prefer, NONE, core.head, rest);
+        let spent = || self.pick(cpu, prefer, core.awake, rest, NONE);
+        match hungry {
+            true => spent().or_else(fresh),
+            false => fresh().or_else(spent),
+        }
+    }
+
+    /// Доступный поток между `i` и `end` (не входит); `prev` — перед `i`.
+    fn pick(
+        &self,
+        cpu: usize,
+        prefer: Option<u8>,
+        mut prev: u16,
+        mut i: u16,
+        end: u16,
+    ) -> Option<(usize, u16, u16)> {
         // Программы `prefer` в очереди не было — искать её незачем.
         let prefer = prefer.filter(|&p| self.cores[cpu].programs & bit(p) != 0);
-        let (mut prev, mut i, mut head) = (NONE, self.cores[cpu].head, None);
-        while i != NONE {
+        let mut head = None;
+        while i != end {
             let s = &self.slots[usize::from(i)];
             if self.held == 0 || s.space != self.held {
                 if prefer.is_none() || self.is_of(i, prefer) {
@@ -613,21 +719,39 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         head
     }
 
-    fn find(&self, cpu: usize, prefer: Option<u8>) -> Option<(usize, u16, u16)> {
+    /// Чей поток взять из чужих очередей: проснувшийся, затем программы
+    /// `prefer`, затем из самой длинной.
+    fn rank(&self, cpu: usize, i: u16, prefer: Option<u8>) -> (bool, bool, u16) {
+        let fresh = !self.slots[usize::from(i)].spent;
+        (fresh, self.is_of(i, prefer), self.cores[cpu].len)
+    }
+
+    fn find(&self, cpu: usize, prefer: Option<u8>, hungry: bool) -> Option<(usize, u16, u16)> {
         if self.queued == 0 {
             return None;
         }
-        self.first(cpu, prefer).or_else(|| {
-            (0..C)
-                .filter(|&c| c != cpu)
-                .filter(|&c| !self.cores[c].usable || self.cores[c].running != NONE)
-                .filter_map(|c| self.first(c, prefer))
-                .max_by_key(|&(c, _, i)| (self.is_of(i, prefer), self.cores[c].len))
-        })
+        let own = self.first(cpu, prefer, hungry);
+        let spent = |&(_, _, i): &(usize, u16, u16)| self.slots[usize::from(i)].spent;
+        if own.is_some_and(|o| hungry || !spent(&o)) {
+            return own;
+        }
+        // У себя только отработавшие квант: проснувшийся у занятого соседа
+        // важнее.
+        let other = (0..C)
+            .filter(|&c| c != cpu)
+            .filter(|&c| !self.cores[c].usable || self.cores[c].running != NONE)
+            .filter(|&c| own.is_none() || self.cores[c].fresh != 0)
+            .filter_map(|c| self.first(c, prefer, false))
+            .max_by_key(|&(c, _, i)| self.rank(c, i, prefer));
+        match own {
+            None => other,
+            own => other.filter(|o| !spent(o)).or(own),
+        }
     }
 
     fn unlink(&mut self, cpu: usize, prev: u16, i: u16) {
         let next = core::mem::replace(&mut self.slots[usize::from(i)].next, NONE);
+        let fresh = !self.slots[usize::from(i)].spent;
         let core = &mut self.cores[cpu];
         if prev == NONE {
             core.head = next;
@@ -636,6 +760,12 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         }
         if core.tail == i {
             core.tail = prev;
+        }
+        if fresh {
+            core.fresh -= 1;
+            if core.awake == i {
+                core.awake = prev;
+            }
         }
         core.len -= 1;
         if core.len == 0 {
@@ -659,6 +789,7 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
         let mut total = 0;
         for (c, core) in self.cores.iter().enumerate() {
             let (mut i, mut last, mut n) = (core.head, NONE, 0);
+            let (mut awake, mut fresh) = (NONE, 0);
             while i != NONE {
                 let s = &self.slots[usize::from(i)];
                 if s.state != State::Queued || usize::from(s.cpu) != c {
@@ -668,8 +799,17 @@ impl<const C: usize, const J: usize> RunQueue<C, J> {
                 if n > J {
                     return Err("queue is a cycle");
                 }
+                if !s.spent {
+                    if awake != last {
+                        return Err("a thread that woke up is behind one that did not wait");
+                    }
+                    (awake, fresh) = (i, fresh + 1);
+                }
                 last = i;
                 i = s.next;
+            }
+            if (awake, fresh) != (core.awake, core.fresh) {
+                return Err("the count of threads that woke up is wrong");
             }
             if last != core.tail || n != usize::from(core.len) {
                 return Err("queue tail or length is wrong");

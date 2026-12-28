@@ -186,6 +186,12 @@ program really used:
 ssh HOST budgets
 ```
 
+When programs compete for the CPU, a program that waits for requests goes before
+one that computes for longer than 2 ms. The computing programs share the rest
+equally, however many threads each has, and always get a part of it. So a busy
+program does not hold up the answers of its neighbours, and you need no key for
+that. `cpu_percent` is for a hard cap.
+
 ### Sharing data and code
 
 - `data = "app"` gives a program or job the `/data`, `/files` and `/db` of `app`.

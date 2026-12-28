@@ -118,7 +118,27 @@ impl Wake for TaskWaker {
 struct Task {
     future: Pin<Box<dyn Future<Output = ()>>>,
     waker: Arc<TaskWaker>,
+    /// Поток программы долго считает и не ждал ([`behind`]).
+    behind: bool,
 }
+
+/// Отметка [`behind`] задачи, которую исполнитель опрашивает сейчас.
+static BEHIND: AtomicBool = AtomicBool::new(false);
+
+/// Поток, чью задачу опрашивают, долго считает и не ждал: следующий его заход —
+/// после всех проснувшихся. Зовётся из опроса задачи.
+pub fn behind() {
+    BEHIND.store(true, Ordering::Relaxed);
+}
+
+/// Считающие потоки ([`behind`]) получают CPU 0, когда больше делать нечего:
+/// запрос проходит несколько задач подряд, и по куску на каждом шаге он ждал
+/// бы 7 мс вместо 1. Но если остальным работы хватает на всё время, считающим
+/// достаётся [`BATCH_US`] не реже чем раз в столько, мкс: без этого поток
+/// запросов к соседу остановил бы их совсем.
+const STARVE_US: u64 = 4_000;
+/// Столько времени CPU 0 считается полученным куском, мкс.
+const BATCH_US: u64 = 500;
 
 /// Источники событий в `service_sources`, в порядке обслуживания.
 const SOURCES: usize = 4;
@@ -150,6 +170,14 @@ pub struct Executor {
     /// Потоки программ, чья доля круга кончилась
     /// ([`CpuBudget::turn_over`]): они первые в следующем.
     later: Vec<TaskId>,
+    /// Считающие потоки этого круга ([`behind`]).
+    batch: VecDeque<TaskId>,
+    /// Номер обхода программ со считающими потоками.
+    pass: u64,
+    /// Когда считающие потоки получили последний кусок ([`BATCH_US`]) или их
+    /// не было, мкс, и сколько они набрали с тех пор.
+    fed: u64,
+    fed_us: u64,
     /// Сколько задач уже родилось.
     born: u64,
 }
@@ -254,6 +282,10 @@ impl Executor {
             free: Vec::new(),
             ready: VecDeque::new(),
             later: Vec::new(),
+            batch: VecDeque::new(),
+            pass: 1,
+            fed: 0,
+            fed_us: 0,
             born: 0,
         }
     }
@@ -279,12 +311,39 @@ impl Executor {
         let vtable = core::ptr::from_ref(Waker::from(waker.clone()).vtable());
         TASK_VTABLE.store(vtable.cast_mut(), Ordering::Release);
         waker.wake_by_ref();
-        let task = Some(Task { future, waker });
+        let task = Some(Task { future, waker, behind: false });
         if id == self.tasks.len() {
             self.tasks.push(task);
         } else {
             self.tasks[id] = task;
         }
+    }
+
+    /// Следующий считающий поток: программы — по кругу, потоки программы — по
+    /// очереди. Иначе сотня потоков одной программы держала бы соседа с одним.
+    ///
+    /// `None` — их нет или сейчас не их время ([`STARVE_US`]).
+    fn next_batch(&mut self, now: u64) -> Option<TaskId> {
+        if self.batch.is_empty() {
+            (self.fed, self.fed_us) = (now, 0);
+            return None;
+        }
+        // Голодный кусок событиями не прерывается: иначе частые кадры
+        // оставили бы от него ничего.
+        let hungry = now.saturating_sub(self.fed) >= STARVE_US;
+        if !hungry && (!self.later.is_empty() || has_tasks() || !quiet()) {
+            return None;
+        }
+        let over = |id: &TaskId| {
+            let task = self.tasks.get(id.0).and_then(Option::as_ref);
+            let program = task.and_then(|t| t.waker.program.as_ref());
+            program.is_some_and(|p| p.batch_over(self.pass))
+        };
+        let at = self.batch.iter().position(|id| !over(id));
+        if at.is_none() {
+            self.pass += 1;
+        }
+        self.batch.remove(at.unwrap_or(0))
     }
 
     /// Обслуживает сеть и источники событий: они будят ждущие задачи.
@@ -346,7 +405,20 @@ impl Executor {
             // сети между порциями.
             let mut now = time::uptime_us();
             let mut serviced = now;
-            while let Some(id) = self.ready.pop_front() {
+            // Считающий поток — один за круг и последним.
+            let mut batch = false;
+            loop {
+                let id = match self.ready.pop_front() {
+                    Some(id) => id,
+                    None if batch => break,
+                    None => match self.next_batch(now) {
+                        Some(id) => {
+                            batch = true;
+                            id
+                        }
+                        None => break,
+                    },
+                };
                 // Готовых потоков программ много, AP заняты (FAILURES П12):
                 // каждый идёт до тика 1 мс, и сеть ждала бы конца всего
                 // круга. Сеть и таймеры — между порциями, не реже раза в
@@ -366,7 +438,11 @@ impl Executor {
                 else {
                     continue;
                 };
-                if task.waker.program.as_ref().is_some_and(|p| p.turn_over(turn)) {
+                if !batch && task.behind {
+                    self.batch.push_back(id);
+                    continue;
+                }
+                if !batch && task.waker.program.as_ref().is_some_and(|p| p.turn_over(turn)) {
                     self.later.push(id);
                     continue;
                 }
@@ -381,8 +457,16 @@ impl Executor {
                 now = time::uptime_us();
                 let poll_us = now - poll_start;
                 tasks_us += poll_us;
+                task.behind = BEHIND.swap(false, Ordering::Relaxed);
                 if let Some(p) = &task.waker.program {
                     p.took_turn(turn, poll_us);
+                    if batch {
+                        p.took_batch(self.pass);
+                        self.fed_us += poll_us;
+                        if self.fed_us >= BATCH_US {
+                            (self.fed, self.fed_us) = (now, 0);
+                        }
+                    }
                 }
                 if poll_us > slowest.1 {
                     slowest = (slot, poll_us);
@@ -398,11 +482,17 @@ impl Executor {
                     self.free.push(slot);
                 }
             }
+            if batch {
+                net::disarm_wakeup();
+            }
             if self.ready.capacity() > READY_KEEP {
                 self.ready.shrink_to(READY_KEEP);
             }
-            if !self.later.is_empty() {
+            if !self.later.is_empty() || !self.batch.is_empty() {
                 let mut ready = READY.lock();
+                for id in self.batch.drain(..).rev() {
+                    ready.push_front(id);
+                }
                 for id in self.later.drain(..).rev() {
                     ready.push_front(id);
                 }
@@ -489,10 +579,9 @@ impl Executor {
     }
 }
 
-/// Есть работа для главного цикла или прошёл тик после `ticks`.
-fn work_waits(ticks: u64) -> bool {
-    has_tasks()
-        || net::has_pending()
+/// Источникам событий есть что обслужить.
+fn events() -> bool {
+    net::has_pending()
         || net::has_input()
         || net::tx_unblocked()
         || crate::nvme::interrupt_pending()
@@ -501,6 +590,27 @@ fn work_waits(ticks: u64) -> bool {
         // Записанное другим ядром: без этого ответ процесса
         // HTTP ждал чужого кадра или тика таймера.
         || crate::smp::remote_wake()
+}
+
+/// Делать нечего, кроме долгого счёта, а кадр или ответ диска прервёт его:
+/// программу в кольце 3 снимает любое прерывание. Диску без прерываний хватит
+/// тика. После `true` — [`net::disarm_wakeup`].
+fn quiet() -> bool {
+    interrupts::disable();
+    net::arm_wakeup();
+    let _ = crate::blk::may_halt();
+    let quiet = !events();
+    interrupts::enable();
+    if !quiet {
+        net::disarm_wakeup();
+    }
+    quiet
+}
+
+/// Есть работа для главного цикла или прошёл тик после `ticks`.
+fn work_waits(ticks: u64) -> bool {
+    has_tasks()
+        || events()
         || crate::smp::overloaded()
         || metrics::TIMER_TICKS.get() != ticks
 }

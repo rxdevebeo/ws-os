@@ -338,6 +338,16 @@ pub unsafe fn program_number(owner: Owner) -> u8 {
     unsafe { &*owner.proc }.cpu.number
 }
 
+/// Делит ли поток ядра с другими на равных: процесс HTTP и терминатор TLS
+/// отвечают за всех, и отработанный квант их назад не ставит.
+///
+/// # Safety
+/// Как у [`needs_cpu0`].
+pub unsafe fn shares_cpu(owner: Owner) -> bool {
+    // SAFETY: см. контракт.
+    !owner.proc.is_null() && unsafe { &*owner.proc }.cpu.limited()
+}
+
 /// Бюджет программы потока на этот период кончился.
 ///
 /// # Safety

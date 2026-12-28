@@ -1139,10 +1139,11 @@ pub fn post(
     pml4: u64,
     owner: crate::user::fast::Owner,
     hint: Option<usize>,
+    burst_us: u64,
 ) -> Option<ApRun> {
     debug_assert_eq!(trap::cpu_index(), 0);
     if queue::ENABLED {
-        return queue::post(ctx, fpu, pml4, owner, hint).map(ApRun::Queued);
+        return queue::post(ctx, fpu, pml4, owner, hint, burst_us).map(ApRun::Queued);
     }
     let free = |i: usize, c: &Cpu| {
         c.online() && c.state.load(Ordering::Acquire) == IDLE && !crate::profile::is_sampler(i)
@@ -1185,6 +1186,12 @@ pub enum ApRun {
 }
 
 pub use queue::{ENABLED as QUEUES, Returned};
+/// Поток, который столько считал и не ждал, уступает проснувшимся.
+/// `WSOS_BURST_US=N` при сборке — `N` (замеры).
+pub const BURST_US: u64 = match option_env!("WSOS_BURST_US") {
+    Some(s) => parse_u64(s),
+    None => 2_000,
+};
 
 impl ApRun {
     /// Номер ядра (подсказка для следующего `post`).
@@ -1235,6 +1242,7 @@ impl Future for Single {
                 fast: r.fast,
                 parked_us: 0,
                 wait: None,
+                burst_us: r.user_us,
             });
         }
         // SAFETY: waker — только CPU 0 (здесь и в `poll`).

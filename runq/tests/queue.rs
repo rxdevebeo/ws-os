@@ -330,3 +330,59 @@ fn a_queue_without_cores_says_so() {
     q.set_usable(0, true);
     assert!(q.has_core() && q.post(1, 1, None).is_some());
 }
+
+/// Три программы считают, четвёртая отвечает на запросы: проснувшись, она идёт
+/// первой, а не за всеми. Голодное ядро берёт того, кто считает.
+#[test]
+fn a_thread_that_woke_up_goes_before_those_that_compute() {
+    let mut q: RunQueue<1, 16> = RunQueue::new();
+    q.set_usable(0, true);
+    let hogs = [1, 2, 3].map(|p| q.post(p, p as u8, None).unwrap().0);
+    let (site, _) = q.post(4, 4, None).unwrap();
+    for h in hogs {
+        assert_eq!(q.next(0, None), Some(h));
+        q.spend(h);
+        q.requeue(h);
+        q.check().unwrap();
+    }
+    assert_eq!(q.next(0, None), Some(site));
+    assert!(q.park(site));
+    assert_eq!(q.next(0, None), Some(hogs[0]));
+    q.wake(site);
+    q.check().unwrap();
+    assert_eq!(q.load().fresh, 1);
+    // Уступивший до конца кванта остаётся среди считающих.
+    q.requeue(hogs[0]);
+    assert_eq!(q.next(0, Some(2)), Some(site), "a preferred program does not overtake it");
+    q.requeue(site);
+    assert!(q.spent_waits(0));
+    assert_eq!(q.next_fair(0, None, true), Some(hogs[1]));
+    q.requeue(hogs[1]);
+    assert_eq!(q.reclaim(None), None, "the core is idle");
+    assert_eq!(q.next(0, None), Some(site));
+    // Дождавшийся снова среди первых.
+    q.wake(site);
+    q.spend(site);
+    assert!(!q.park(site) && q.park(site));
+    assert!(!q.is_spent(site));
+    q.check().unwrap();
+}
+
+/// Проснувшемуся лучше ядро, где считают, чем то, где уже ждут такие же.
+#[test]
+fn a_thread_that_woke_up_takes_the_core_of_one_that_computes() {
+    let mut q: RunQueue<2, 16> = RunQueue::new();
+    q.set_usable(0, true);
+    q.set_usable(1, true);
+    let (hog, at) = q.post_as(1, 1, Some(0), true).unwrap();
+    assert_eq!((at, q.next(0, None)), (0, Some(hog)));
+    let (site, at) = q.post(2, 2, None).unwrap();
+    assert_eq!((at, q.next(1, None)), (1, Some(site)));
+    assert_eq!(q.post_as(1, 1, Some(0), true).unwrap().1, 0);
+    assert_eq!(q.post(3, 3, None).unwrap().1, 0);
+    // Ядро 1 освободилось: сначала проснувшийся у соседа.
+    q.finish(site);
+    let got = q.next(1, None).unwrap();
+    assert_eq!(q.program(got), 3);
+    q.check().unwrap();
+}
