@@ -329,11 +329,14 @@ pub fn tcp_syn_cookie_before_listener() {
         timestamps: false,
         ..FULL
     };
-    // One for the whole process: other tests do not use this port.
+    // One for the whole process: SYNs of the tests in other threads come here
+    // too, with any options, but not to this port.
     let _ = tcp::set_syn_cookies(tcp::SynCookies {
         make: |local, _, _, options| {
-            assert!(options == FULL || options == PLAIN);
-            (local.port == COOKIE_PORT).then_some((COOKIE as u32, TSVAL))
+            (local.port == COOKIE_PORT).then(|| {
+                assert!(options == FULL || options == PLAIN);
+                (COOKIE as u32, TSVAL)
+            })
         },
         check: |local, _, _, n, echo| {
             (local.port == COOKIE_PORT && n == COOKIE as u32 && echo.is_none_or(|e| e == TSVAL))
