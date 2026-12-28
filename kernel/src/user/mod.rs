@@ -1902,6 +1902,10 @@ fn comm(name: &str) -> [u8; 16] {
     comm
 }
 
+/// Опрос прервала уступка ([`YieldNow`]), а не ожидание события: поток готов
+/// идти дальше. Только CPU 0.
+static YIELDED: AtomicBool = AtomicBool::new(false);
+
 /// Уступить исполнителю один раз (после тика таймера в программе).
 struct YieldNow(bool);
 
@@ -1912,6 +1916,7 @@ impl Future for YieldNow {
             Poll::Ready(())
         } else {
             self.0 = true;
+            YIELDED.store(true, Ordering::Relaxed);
             cx.waker().wake_by_ref();
             Poll::Pending
         }
@@ -2301,11 +2306,19 @@ async fn run_thread(mut t: Thread) {
                         } else {
                             crate::time::uptime_us()
                         };
+                        YIELDED.store(false, Ordering::Relaxed);
                         let r = call.as_mut().poll(cx);
                         let e = crate::time::uptime_us().max(1);
                         spent.set(spent.get() + (e - s));
                         last.set(e);
-                        waited.set(waited.get() || r.is_pending());
+                        // Уступка — не ожидание: поток, который ждёт замка на
+                        // `sched_yield`, иначе всегда шёл бы раньше того, кто
+                        // этот замок держит и считает.
+                        if r.is_pending() && !YIELDED.load(Ordering::Relaxed) {
+                            waited.set(true);
+                        } else if r.is_pending() && !waited.get() {
+                            give_way(computing + spent.get());
+                        }
                         r
                     });
                     embassy_futures::select::select(timed, signal::interrupt(&sig, &proc)).await

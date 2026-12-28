@@ -139,6 +139,9 @@ pub fn behind() {
 const STARVE_US: u64 = 4_000;
 /// Столько времени CPU 0 считается полученным куском, мкс.
 const BATCH_US: u64 = 500;
+/// Заход считающего потока стоит программе не меньше, мкс: круг исполнителя
+/// ради одного `sched_yield` дороже самого вызова.
+const BATCH_MIN_US: u64 = 50;
 
 /// Источники событий в `service_sources`, в порядке обслуживания.
 const SOURCES: usize = 4;
@@ -172,8 +175,9 @@ pub struct Executor {
     later: Vec<TaskId>,
     /// Считающие потоки этого круга ([`behind`]).
     batch: VecDeque<TaskId>,
-    /// Номер обхода программ со считающими потоками.
-    pass: u64,
+    /// Сколько получила программа, чей считающий поток шёл последним
+    /// (`CpuBudget::batch_us`).
+    floor: u64,
     /// Когда считающие потоки получили последний кусок ([`BATCH_US`]) или их
     /// не было, мкс, и сколько они набрали с тех пор.
     fed: u64,
@@ -283,7 +287,7 @@ impl Executor {
             ready: VecDeque::new(),
             later: Vec::new(),
             batch: VecDeque::new(),
-            pass: 1,
+            floor: 0,
             fed: 0,
             fed_us: 0,
             born: 0,
@@ -319,8 +323,10 @@ impl Executor {
         }
     }
 
-    /// Следующий считающий поток: программы — по кругу, потоки программы — по
-    /// очереди. Иначе сотня потоков одной программы держала бы соседа с одним.
+    /// Следующий считающий поток: той программы, которая получила меньше
+    /// времени, а её потоки — по очереди. Иначе сотня потоков одной программы
+    /// держала бы соседа с одним. По числу заходов делить нельзя: один идёт до
+    /// тика, другой кончается раньше, на `sched_yield` — сразу.
     ///
     /// `None` — их нет или сейчас не их время ([`STARVE_US`]).
     fn next_batch(&mut self, now: u64) -> Option<TaskId> {
@@ -334,16 +340,15 @@ impl Executor {
         if !hungry && (!self.later.is_empty() || has_tasks() || !quiet()) {
             return None;
         }
-        let over = |id: &TaskId| {
+        let got = |id: &TaskId| {
             let task = self.tasks.get(id.0).and_then(Option::as_ref);
             let program = task.and_then(|t| t.waker.program.as_ref());
-            program.is_some_and(|p| p.batch_over(self.pass))
+            program.map_or(self.floor, |p| p.batch_us(self.floor))
         };
-        let at = self.batch.iter().position(|id| !over(id));
-        if at.is_none() {
-            self.pass += 1;
-        }
-        self.batch.remove(at.unwrap_or(0))
+        // Из равных — первый в очереди.
+        let (at, us) = self.batch.iter().map(got).enumerate().min_by_key(|&(_, us)| us)?;
+        self.floor = us;
+        self.batch.remove(at)
     }
 
     /// Обслуживает сеть и источники событий: они будят ждущие задачи.
@@ -461,7 +466,7 @@ impl Executor {
                 if let Some(p) = &task.waker.program {
                     p.took_turn(turn, poll_us);
                     if batch {
-                        p.took_batch(self.pass);
+                        p.took_batch(self.floor, poll_us.max(BATCH_MIN_US));
                         self.fed_us += poll_us;
                         if self.fed_us >= BATCH_US {
                             (self.fed, self.fed_us) = (now, 0);

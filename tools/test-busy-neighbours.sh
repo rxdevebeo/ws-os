@@ -21,6 +21,10 @@ manifest=out/test-busy-neighbours.toml
     done
 } >"$manifest"
 own_names "$manifest" site h1 h2 h3 h4 h5 h6
+# Без оптимизации ядра передача между потоками стоит в QEMU миллисекунды, и
+# сборка мусора Bun, которая отпускает программу кусками по 2 мс, не кончается
+# десятки секунд: такая программа не считает вовсе.
+export PROFILE=${PROFILE:-release}
 export ROOTFS=$rootfs MANIFEST=$manifest MEMORY=3G CPU=max TIMEOUT=600 APP_PORT=80
 qemu=
 trap 'kill $qemu 2>/dev/null; wait $qemu 2>/dev/null || true' EXIT
@@ -85,25 +89,33 @@ def busy(during):
     return out
 
 def flood():
-    until = time.monotonic() + 10
+    until, answers = time.monotonic() + 10, []
     def loop():
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         while time.monotonic() < until:
             ask(c, "site")
+            answers.append(1)
     threads = [threading.Thread(target=loop) for _ in range(8)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    return len(answers) / 10
 
 delay(3)  # прогрев JIT
 alone = delay(6)
 done = []
+# Первые шаги счёта идут без оптимизированного кода и в десятки раз дольше:
+# сравнивать программы можно только прогретыми. Начать обязаны все.
+busy(lambda: None)
+if not min(done):
+    sys.exit(f"программа не начала считать за 14 с: {done}")
+done.clear()
 beside = busy(lambda: delay(10))
 quiet = done[:]
 done.clear()
-busy(flood)
-print(f"     SMP={smp}: медиана {alone:.1f} мс в одиночку, {beside:.1f} рядом с занятыми; они успели {quiet}, под потоком запросов {done}")
+rate = busy(flood)
+print(f"     SMP={smp}: медиана {alone:.1f} мс в одиночку, {beside:.1f} рядом с занятыми; они успели {quiet}, под потоком запросов ({rate:.0f} в секунду) {done}")
 bad = []
 if beside > 3 * alone + 5:
     bad.append("задержка соседа растёт с числом занятых программ")

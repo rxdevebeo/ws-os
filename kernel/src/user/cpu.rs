@@ -102,9 +102,8 @@ pub struct CpuBudget {
     /// Круг исполнителя и время в нём, мкс ([`Self::turn_over`]).
     turn: AtomicU64,
     turn_us: AtomicU64,
-    /// Последний обход считающих потоков, в котором программа получила CPU 0
-    /// ([`Self::batch_over`]).
-    batch: AtomicU64,
+    /// Сколько CPU 0 получили считающие потоки программы ([`Self::batch_us`]).
+    batch_us: AtomicU64,
     /// Квота на период, мкс; 0 — без предела.
     quota_us: AtomicU64,
     /// Квота по умолчанию: сверх неё — простой ([`lend`]).
@@ -194,7 +193,7 @@ pub fn for_policy(policy: &crate::apps::Policy) -> Arc<CpuBudget> {
                         .unwrap_or(u8::MAX),
                     turn: AtomicU64::new(0),
                     turn_us: AtomicU64::new(0),
-                    batch: AtomicU64::new(0),
+                    batch_us: AtomicU64::new(0),
                     quota_us: AtomicU64::new(quota_us),
                     soft: AtomicBool::new(false),
                     waiting: AtomicU32::new(0),
@@ -342,14 +341,15 @@ impl CpuBudget {
         self.turn_us.store(before + us, Ordering::Relaxed);
     }
 
-    /// Получила ли программа CPU 0 в обходе `pass` считающих потоков. Только
-    /// CPU 0.
-    pub fn batch_over(&self, pass: u64) -> bool {
-        self.batch.load(Ordering::Relaxed) == pass
+    /// Сколько мкс CPU 0 получили считающие потоки программы. `floor` — столько
+    /// получила та, что шла последней: программа, которая долго не считала,
+    /// начинает с неё, а не навёрстывает пропущенное. Только CPU 0.
+    pub fn batch_us(&self, floor: u64) -> u64 {
+        self.batch_us.load(Ordering::Relaxed).max(floor)
     }
 
-    pub fn took_batch(&self, pass: u64) {
-        self.batch.store(pass, Ordering::Relaxed);
+    pub fn took_batch(&self, floor: u64, us: u64) {
+        self.batch_us.store(self.batch_us(floor) + us, Ordering::Relaxed);
     }
 
     /// Программа с квотой, а не процесс HTTP, терминатор TLS или консоль: те
