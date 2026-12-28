@@ -23,6 +23,10 @@
 //!   - поток, которому клиент держит окно закрытым дольше
 //!     [`Limits::stall_ms`], сбрасывается; закрытое окно соединения —
 //!     `GOAWAY`;
+//!   - кадры в поток, который закончил сам клиент (`END_STREAM` или
+//!     `RST_STREAM`), — ошибка `STREAM_CLOSED`: DATA — потока, HEADERS —
+//!     соединения. Кадры в поток, который закрыли мы, пропускаются: клиент
+//!     мог отправить их раньше, чем узнал ([`Conn::forgive`]);
 //!   - ответы на PING и SETTINGS не копятся: пока клиент не забрал
 //!     [`MAX_OUT`] байт, терминатор не читает от него новых
 //!     ([`Conn::wants_read`]).
@@ -30,7 +34,7 @@
 use crate::hpack::{Decoder, Field};
 use crate::request::{self, ReqBody, ReqInfo};
 use crate::response::{Parsed, Response};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 pub const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -83,6 +87,8 @@ const CONN_WINDOW: i64 = 1 << 20;
 const MAX_WINDOW: i64 = (1 << 31) - 1;
 /// Меньшая прибавка окна расходует бюджет служебных кадров.
 const MIN_CREDIT: i64 = 1024;
+/// Сколько закрытых нами потоков помнит соединение ([`Conn::forgive`]).
+const FORGIVEN: usize = 128;
 /// Кадров CONTINUATION на блок.
 pub const MAX_CONTINUATIONS: usize = 32;
 /// Байт для клиента, после которых новые кадры клиента не читаются.
@@ -227,6 +233,11 @@ pub struct Conn {
     rr: u32,
     streams: BTreeMap<u32, Stream>,
     last_id: u32,
+    /// Потоки, которые закрыли мы, пока клиент мог ещё слать.
+    forgiven: VecDeque<u32>,
+    /// Наибольший номер, вытесненный из `forgiven`: о потоках до него
+    /// неизвестно, кто их закрыл, и клиент не виноват.
+    forgiven_to: u32,
     peer_window: i64,
     send_window: i64,
     recv_window: i64,
@@ -274,6 +285,8 @@ impl Conn {
             rr: 0,
             streams: BTreeMap::new(),
             last_id: 0,
+            forgiven: VecDeque::new(),
+            forgiven_to: 0,
             peer_window: DEFAULT_WINDOW,
             send_window: DEFAULT_WINDOW,
             recv_window: CONN_WINDOW,
@@ -577,6 +590,7 @@ impl Conn {
         if !s.req_done {
             frame_header(&mut self.out, 4, RST_STREAM, 0, id);
             self.out.extend_from_slice(&code::NO_ERROR.to_be_bytes());
+            self.forgive(id);
         }
         let s = self.streams.remove(&id).expect("stream");
         self.give_back(s.unacked);
@@ -598,11 +612,32 @@ impl Conn {
     fn reset(&mut self, id: u32, err: u32) {
         frame_header(&mut self.out, 4, RST_STREAM, 0, id);
         self.out.extend_from_slice(&err.to_be_bytes());
+        self.forgive(id);
         if let Some(s) = self.streams.remove(&id) {
             // Непринятые байты тела — в окно соединения.
             self.give_back(s.unacked);
             self.closed.push((id, true));
         }
+    }
+
+    /// Поток закрыли мы: кадры клиента для него могли быть уже в пути, и это
+    /// не ошибка.
+    fn forgive(&mut self, id: u32) {
+        if self.forgiven.contains(&id) {
+            return;
+        }
+        if self.forgiven.len() == FORGIVEN
+            && let Some(old) = self.forgiven.pop_front()
+        {
+            self.forgiven_to = self.forgiven_to.max(old);
+        }
+        self.forgiven.push_back(id);
+    }
+
+    /// Закрытый поток закончил клиент (или пропустил его номер): новых кадров
+    /// в нём быть не может.
+    fn client_closed(&self, id: u32) -> bool {
+        id > self.forgiven_to && !self.forgiven.contains(&id)
     }
 
     /// Ошибка соединения: GOAWAY, все потоки — сбросом.
@@ -1134,8 +1169,12 @@ impl Conn {
             self.spend_control()?;
         }
         let Some(s) = self.streams.get_mut(&id) else {
-            // Поток уже закрыт (мы сбросили): окно вернуть.
+            // Поток уже закрыт: окно вернуть. После сброса поток прощён, и
+            // остальные кадры, которые клиент успел послать, ответа не ждут.
             self.give_back(p.len() as u32);
+            if self.client_closed(id) {
+                return self.stream_error(id, code::STREAM_CLOSED);
+            }
             return Ok(());
         };
         if s.req_done || len > s.recv_window {
@@ -1200,7 +1239,13 @@ impl Conn {
             // сбросили, клиент ещё не знал) разобран ради таблицы HPACK, но
             // разбор стоит работы: расходует бюджет служебных кадров, и
             // поток таких блоков кончается GOAWAY.
+            // Поток, который закончил сам клиент, и номер меньше прежнего —
+            // ошибка соединения (RFC 9113, 5.1 и 5.1.1): молча пропавшего
+            // запроса клиент ждал бы до своего тайм-аута.
             let Some(s) = self.streams.get_mut(&id) else {
+                if self.client_closed(id) {
+                    return Err(ConnError(code::STREAM_CLOSED, "HEADERS on a closed stream"));
+                }
                 return self.spend_control();
             };
             if s.req_done {
@@ -1230,6 +1275,7 @@ impl Conn {
             // Новые потоки после GOAWAY не открываются, но блок разобран
             // ради таблицы HPACK: расходует бюджет служебных кадров, иначе
             // клиент жёг бы разбор бесплатно (аудит 2026-12-14, п. 1.7).
+            self.forgive(id);
             return self.spend_control();
         }
         self.counters.streams += 1;
@@ -1256,6 +1302,10 @@ impl Conn {
                 self.spend_reset()?;
                 // `:method` — среди первых полей, до предела списка.
                 let is_head = fields.iter().any(|(n, v)| n == b":method" && v == b"HEAD");
+                // Тело, если оно есть, не нужно, но клиент его ещё шлёт.
+                if !end {
+                    self.forgive(id);
+                }
                 self.open(id, ReqBody::None, true, is_head, Vec::new());
                 let s = self.streams.get_mut(&id).expect("stream");
                 let mut h1 = Vec::new();

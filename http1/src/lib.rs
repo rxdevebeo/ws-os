@@ -499,11 +499,15 @@ fn framing_field(
         if f.chunked {
             return Err(Reject::BadRequest);
         }
-        let mut items = list_items(value);
-        match (items.next(), items.next()) {
-            (Some(c), None) if c.eq_ignore_ascii_case(b"chunked") => f.chunked = true,
-            (None, _) => return Err(Reject::BadRequest),
-            _ => return Err(Reject::NotImplemented),
+        // Ровно `chunked`. Пустой элемент списка (`chunked,`) не пропускается:
+        // строка идёт программе как есть, а та может прочесть её иначе и найти
+        // конец тела в другом месте.
+        if value.eq_ignore_ascii_case(b"chunked") {
+            f.chunked = true;
+        } else if value.split(|&b| b == b',').any(|c| trim_ows(c).is_empty()) {
+            return Err(Reject::BadRequest);
+        } else {
+            return Err(Reject::NotImplemented);
         }
     } else if name.eq_ignore_ascii_case(b"connection") {
         for item in list_items(value) {

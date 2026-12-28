@@ -314,6 +314,8 @@ const FIELDS: &[(&[u8], Effect)] = &[
     (b"Transfer-Encoding: identity", Effect::TeOther),
     (b"Transfer-Encoding: chunked, chunked", Effect::TeOther),
     (b"Transfer-Encoding: xchunked", Effect::TeOther),
+    (b"Transfer-Encoding: chunked,", Effect::Bad),
+    (b"Transfer-Encoding: ,chunked", Effect::Bad),
     (b"Transfer-Encoding :chunked", Effect::Bad),
     (b" Transfer-Encoding: chunked", Effect::Bad),
     (b"Transfer-Encoding\x0b: chunked", Effect::Bad),

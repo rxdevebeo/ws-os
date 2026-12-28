@@ -883,10 +883,10 @@ fn hpack_in_sync_after_stream_errors() {
 
 #[test]
 fn closed_stream_headers_flood_goaway() {
+    // Поток сбросили мы: блоки для него пропускаются, но не бесконечно.
     let mut c = started();
     c.recv(&headers(1, &get("/"), true)).unwrap();
-    c.recv(&frame(3, 0, 1, &code::CANCEL.to_be_bytes()))
-        .unwrap();
+    c.refuse(1);
     let mut err = None;
     for _ in 0..2000 {
         if let Err(e) = c.recv(&headers(1, &get("/"), true)) {
@@ -896,6 +896,130 @@ fn closed_stream_headers_flood_goaway() {
         c.out().clear();
     }
     assert_eq!(err.unwrap().0, code::ENHANCE_YOUR_CALM);
+}
+
+const DONE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+/// Поток закончил клиент: DATA в него — ошибка потока, HEADERS — соединения
+/// (RFC 9113, 5.1; h2spec 5.1/8, 9, 11, 12 и 5.1.1/2).
+#[test]
+fn frames_on_streams_the_client_closed_are_errors() {
+    let ended = || {
+        let mut c = started();
+        c.recv(&headers(5, &get("/"), true)).unwrap();
+        c.response(5, DONE);
+        assert_eq!(c.active(), 0);
+        c
+    };
+    let cancelled = || {
+        let mut c = started();
+        c.recv(&headers(5, &get("/"), false)).unwrap();
+        c.recv(&frame(3, 0, 5, &code::CANCEL.to_be_bytes())).unwrap();
+        c
+    };
+    // Поток 3 не открывался: его номер меньше прежнего.
+    for (mut c, id) in [(ended(), 5), (cancelled(), 5), (ended(), 3)] {
+        c.out().clear();
+        c.opened();
+        c.recv(&frame(0, 0, id, b"late")).unwrap();
+        let out = frames(&mut c);
+        assert_eq!((rst(&out, id), goaway(&out)), (Some(code::STREAM_CLOSED), None), "{id}");
+        // Ответ один: остальное клиент мог послать до него.
+        c.recv(&frame(0, 1, id, b"late")).unwrap();
+        c.recv(&headers(id, &get("/late"), true)).unwrap();
+        assert!(frames(&mut c).is_empty() && c.opened().is_empty());
+        c.recv(&headers(7, &get("/next"), true)).unwrap();
+        assert_eq!(c.opened(), [7]);
+    }
+    for (mut c, id) in [(ended(), 5), (cancelled(), 5), (ended(), 3)] {
+        c.opened();
+        assert_eq!(c.recv(&headers(id, &get("/late"), true)).unwrap_err().0, code::STREAM_CLOSED);
+        assert_eq!(goaway(&frames(&mut c)), Some(code::STREAM_CLOSED));
+        assert!(c.opened().is_empty());
+    }
+    // WINDOW_UPDATE, RST_STREAM и PRIORITY в конце потока разрешены.
+    let mut c = ended();
+    c.out().clear();
+    for f in [frame(8, 0, 5, &9000u32.to_be_bytes()), frame(3, 0, 5, &[0; 4]), frame(2, 0, 5, &[0, 0, 0, 0, 1])] {
+        c.recv(&f).unwrap();
+    }
+    assert!(frames(&mut c).is_empty());
+}
+
+/// Поток закрыли мы, а клиент об этом ещё не знал: тело и трейлеры, которые
+/// были в пути, не ошибка, и соседние потоки живут.
+#[test]
+fn frames_in_flight_when_we_close_are_forgiven() {
+    let mut post = get("/up");
+    post[0].1 = "POST";
+    let big = "v".repeat(20_000);
+    let mut large = post.clone();
+    large.push(("x-big", &big));
+    let early: fn(&mut Conn) = |c| {
+        c.response(1, b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+    };
+    type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, fn(&mut Conn));
+    let cases: [Case; 4] = [
+        ("early answer", post.clone(), early),
+        ("refused", post.clone(), |c| c.refuse(1)),
+        ("malformed", [post.clone(), vec![("X-Upper", "1")]].concat(), |_| ()),
+        ("431", large, |_| ()),
+    ];
+    for (name, head, close) in cases {
+        let mut c = started();
+        // Блок длиннее кадра — с CONTINUATION.
+        let block = block(&head);
+        let parts: Vec<&[u8]> = block.chunks(16_000).collect();
+        for (i, part) in parts.iter().enumerate() {
+            let last = if i + 1 == parts.len() { 4 } else { 0 };
+            c.recv(&frame(if i == 0 { 1 } else { 9 }, last, 1, part)).unwrap();
+        }
+        close(&mut c);
+        assert_eq!(c.active(), 0, "{name}");
+        c.out().clear();
+        c.opened();
+        for _ in 0..3 {
+            c.recv(&frame(0, 0, 1, b"body")).unwrap();
+        }
+        c.recv(&headers(1, &[("x-sum", "1")], true)).unwrap();
+        assert!(frames(&mut c).is_empty(), "{name}");
+        c.recv(&headers(3, &get("/"), true)).unwrap();
+        assert_eq!(c.opened(), [3], "{name}");
+    }
+}
+
+/// Память о закрытых нами потоках ограничена. Вытесненный поток клиенту в вину
+/// не ставится, а новый, который он закончил сам, — ставится.
+#[test]
+fn forgotten_streams_are_not_blamed_on_the_client() {
+    let mut c = Conn::new(Limits { resets: (1000, 1000), ..Limits::default() });
+    c.recv(&client_start()).unwrap();
+    for id in (1..).step_by(2).take(300) {
+        c.recv(&headers(id, &get("/"), false)).unwrap();
+        c.refuse(id);
+    }
+    c.recv(&headers(601, &get("/"), true)).unwrap();
+    c.response(601, DONE);
+    c.out().clear();
+    for id in [1, 299, 599] {
+        c.recv(&frame(0, 0, id, b"late")).unwrap();
+        c.recv(&headers(id, &[("x-sum", "1")], true)).unwrap();
+    }
+    assert!(frames(&mut c).is_empty());
+    assert_eq!(c.recv(&headers(601, &get("/"), true)).unwrap_err().0, code::STREAM_CLOSED);
+}
+
+/// Ответ на каждый такой поток стоит сброса: бесконечно их не наберёшь.
+#[test]
+fn data_on_closed_streams_spends_resets() {
+    let mut c = started();
+    let mut late = (1u32..).step_by(2).take(5000);
+    assert!(late.any(|id| {
+        c.recv(&headers(id, &get("/"), true)).unwrap();
+        c.response(id, DONE);
+        c.recv(&frame(0, 0, id, b"late")).is_err()
+    }));
+    assert_eq!(goaway(&frames(&mut c)), Some(code::ENHANCE_YOUR_CALM));
 }
 
 #[test]

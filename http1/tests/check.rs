@@ -245,6 +245,29 @@ fn requests() {
     );
 }
 
+/// Пустой элемент списка в `Transfer-Encoding` — отказ, а не `chunked`: строка
+/// ушла бы программе как есть (сравнение с другими серверами 2026-12-28).
+#[test]
+fn transfer_encoding_is_exactly_chunked() {
+    let ask = |te: &str| req(&format!("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:{te}\r\n\r\n"));
+    let answer = |te: &str| {
+        let head = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding:{te}\r\n\r\n");
+        parse_response(head.as_bytes(), Method::Get)
+    };
+    for ok in ["chunked", " chunked", " CHUNKED", "\tchunked \t"] {
+        assert_eq!(ask(ok).unwrap().body, Body::Chunked, "{ok:?}");
+        assert_eq!(answer(ok).unwrap().body, Body::Chunked, "{ok:?}");
+    }
+    for bad in ["", " ", " chunked,", " ,chunked", " chunked, ", " , chunked", " chunked,,", " ,", " gzip,,chunked"] {
+        assert_eq!(ask(bad).unwrap_err(), Reject::BadRequest, "{bad:?}");
+        assert!(answer(bad).is_err(), "{bad:?}");
+    }
+    for other in [" gzip", " identity", " gzip, chunked", " chunked, chunked", " chunked;a=b"] {
+        assert_eq!(ask(other).unwrap_err(), Reject::NotImplemented, "{other:?}");
+        assert!(answer(other).is_err(), "{other:?}");
+    }
+}
+
 #[test]
 fn methods() {
     let ask = |m: &str| req(&format!("{m} /f HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n"));

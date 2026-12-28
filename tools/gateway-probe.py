@@ -86,6 +86,7 @@ for name, raw, want in [
     ("два Content-Length", b"POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcd", 400),
     ("голый LF", b"GET / HTTP/1.1\nHost: t\n\n", 400),
     ("абсолютный URI", b"GET http://evil/ HTTP/1.1\r\nHost: t\r\n\r\n", 400),
+    ("TE с пустым элементом", b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked,\r\n\r\n0\r\n\r\n", 400),
     ("TE gzip", b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip\r\n\r\n", 501),
     ("без Host", b"GET / HTTP/1.1\r\n\r\n", 400),
     *((f"Host «{h}»", b"GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % h.encode(), 400)
