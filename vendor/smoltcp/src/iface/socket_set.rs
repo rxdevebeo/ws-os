@@ -454,6 +454,23 @@ impl<'a> SocketSet<'a> {
         }
     }
 
+    /// WSOS: the device had no room for these: they go first on the next
+    /// egress, before the ones that have just sent and want more. Otherwise
+    /// the sockets at the head of the queue would take the room every time.
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub(crate) fn mark_due_first(&mut self, handles: impl Iterator<Item = SocketHandle>) {
+        let sent = core::mem::take(&mut self.egress_due);
+        for handle in handles {
+            if let Some(item) = self.item_mut(handle) {
+                item.meta.due = false;
+            }
+            self.mark_due(handle);
+        }
+        // Whoever is in both lists has its place already; `due` keeps
+        // `egress_order` from visiting it twice.
+        self.egress_due.extend(sent);
+    }
+
     /// WSOS: after a dispatch — next egress of this TCP socket at `at`
     /// (`None` — the next poll; the far future — only when touched).
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
@@ -581,6 +598,21 @@ mod test {
 
     fn tcp_socket() -> tcp::Socket<'static> {
         tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 64]), tcp::SocketBuffer::new(vec![0; 64]))
+    }
+
+    /// WSOS: the sockets that found no room go before those that sent.
+    #[test]
+    fn a_full_device_serves_sockets_in_turn() {
+        let mut set = SocketSet::new(vec![]);
+        let [a, b, c] = [0; 3].map(|_| set.add(tcp_socket()));
+        let now = Instant::from_millis(0);
+        assert_eq!(set.egress_order(now), [a, b, c]);
+        // `a` sent and wants more; for `b` there was no room.
+        set.schedule_egress(a, None);
+        set.schedule_egress(b, None);
+        set.mark_due_first([b, c].into_iter());
+        assert_eq!(set.egress_order(now), [b, c, a]);
+        assert_eq!(set.egress_order(now), []);
     }
 
     #[test]

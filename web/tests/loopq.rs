@@ -28,9 +28,11 @@ fn udp_keeps_to_its_quarter() {
     for i in UDP_MAX..MAX {
         assert_eq!(q.push(&frame(i % 2 == 0, TCP)), Pushed::Queued);
     }
+    assert!(q.is_full());
     assert_eq!(q.push(&frame(false, TCP)), Pushed::Full);
     // Ушла датаграмма — есть место ещё одной.
     assert_eq!(q.pop().unwrap()[20], UDP);
+    assert!(!q.is_full());
     assert_eq!(q.push(&frame(false, UDP)), Pushed::Queued);
     assert_eq!(q.push(&frame(false, UDP)), Pushed::UdpFull);
     while q.pop().is_some() {}

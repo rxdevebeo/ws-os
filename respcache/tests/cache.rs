@@ -751,6 +751,29 @@ fn pass_marks_are_bounded() {
     assert_eq!(marked(&mut c, "b", 10 * S + S / 2), 64);
 }
 
+/// Пометки одной программы не вытесняют чужих: ни «мимо кэша», ни `Vary`.
+#[test]
+fn marks_of_one_owner_do_not_push_out_another() {
+    let mut c = shared_cache(128, 2);
+    let mine = owned(1, "/page");
+    let Lookup::Miss(mut f) = c.lookup(&mine, 0) else { panic!() };
+    let variant = c.split(&mut f, &mine, 1);
+    c.finish(f);
+    let api = owned(1, "/api");
+    let Lookup::Miss(f) = c.lookup(&api, 0) else { panic!() };
+    c.pass(&f, 0);
+    c.finish(f);
+    for i in 0..1000 {
+        let k = owned(2, &format!("/{i}"));
+        let Lookup::Miss(mut f) = c.lookup(&k, 0) else { panic!() };
+        c.pass(&f, 0);
+        c.split(&mut f, &k, 1);
+        c.finish(f);
+    }
+    assert_eq!(c.variant(&mine, 1), variant);
+    assert!(matches!(c.lookup(&api, 0), Lookup::Pass));
+}
+
 /// Сброс стоит времени потоку, который обслуживает всех: программа, которая
 /// шлёт дорогие команды подряд, теряет свои ответы, а не чужое время.
 #[test]

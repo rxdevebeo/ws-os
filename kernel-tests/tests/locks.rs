@@ -183,3 +183,31 @@ fn instances_of_a_program_share_its_part() {
     assert_eq!(t.take(other, Some(true)), Ok(()));
     assert_eq!(t.take(one(0), None), Ok(()));
 }
+
+/// Чужие файлы ждущего не будят и его блокировок не занимают; предел программы
+/// — на все её файлы вместе.
+#[test]
+fn files_do_not_mix() {
+    let mut t = Table::new();
+    let (bell, w) = bell();
+    let _ = &bell;
+    assert_eq!(t.take(process(1, 7), Some(true)), Ok(()));
+    assert_eq!(t.take(process(1, 8), Some(true)), Ok(()));
+    assert_eq!(t.take(process(2, 7), Some(true)), BUSY);
+    assert_eq!(t.wait(1, write(process(2, 7)), &w), Ok(()));
+    assert_eq!(t.take(process(1, 8), None), Ok(()));
+    assert_eq!(wake(&mut t), 0);
+    assert!(t.release(|s| s.owner == Owner::Process(1)));
+    assert_eq!(wake(&mut t), 1);
+    assert!(!t.release(|s| s.owner == Owner::Process(1)));
+
+    let mut t = Table::new();
+    for i in 0..MAX_LOCKS_PER_PROGRAM {
+        assert_eq!(t.take(process(1, 100 + i), Some(true)), Ok(()));
+    }
+    assert_eq!(t.take(process(1, 7), Some(true)), Err(-37));
+    // Замена своей записи места не требует.
+    assert_eq!(t.take(process(1, 100), Some(false)), Ok(()));
+    assert_eq!(t.take(process(1, 100), None), Ok(()));
+    assert_eq!(t.take(process(1, 7), Some(true)), Ok(()));
+}

@@ -45,7 +45,7 @@ extern crate alloc;
 pub mod directives;
 pub mod sketch;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 pub use directives::Freshness;
 use sketch::Sketch;
@@ -299,12 +299,45 @@ pub struct Cache<V> {
     /// Начатые запросы к приложению: адрес, номер, чей.
     fills: Vec<(u64, u64, u16)>,
     next_fill: u64,
-    /// Адреса мимо кэша: до какого времени и чьи.
-    pass: BTreeMap<u64, (u64, u16)>,
+    /// Адреса мимо кэша: до какого времени.
+    pass: Marks<u64>,
     /// Адреса, чей ответ зависит от `Accept-Encoding`.
-    varies: BTreeSet<u64>,
+    varies: Marks<()>,
     /// Занято кадров и эпоха инвалидаций по владельцам.
     owners: BTreeMap<u16, Owner>,
+}
+
+/// Пометки адресов, у каждой программы — свои: свои она и вытесняет, иначе
+/// тысячи её адресов стёрли бы пометки остальных.
+struct Marks<T>(BTreeMap<u16, BTreeMap<u64, T>>);
+
+impl<T> Marks<T> {
+    fn get(&self, key: &Key) -> Option<&T> {
+        self.0.get(&key.owner)?.get(&key.hash)
+    }
+
+    /// Пометок у программы — не больше `limit`; при полном наборе уходят те,
+    /// что выберет `old`, а нет таких — любая.
+    fn set(&mut self, owner: u16, hash: u64, mark: T, limit: usize, old: impl Fn(&T) -> bool) {
+        let own = self.0.entry(owner).or_default();
+        if own.len() >= limit && !own.contains_key(&hash) {
+            own.retain(|_, m| !old(m));
+            while own.len() >= limit {
+                own.pop_first();
+            }
+        }
+        own.insert(hash, mark);
+    }
+
+    fn remove(&mut self, key: &Key) {
+        if let Some(own) = self.0.get_mut(&key.owner) {
+            own.remove(&key.hash);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.values().map(BTreeMap::len).sum()
+    }
 }
 
 #[derive(Default)]
@@ -334,8 +367,8 @@ impl<V: Clone> Cache<V> {
             sketch: Sketch::new(cfg.frames),
             fills: Vec::new(),
             next_fill: 0,
-            pass: BTreeMap::new(),
-            varies: BTreeSet::new(),
+            pass: Marks(BTreeMap::new()),
+            varies: Marks(BTreeMap::new()),
             owners: BTreeMap::new(),
         }
     }
@@ -373,6 +406,11 @@ impl<V: Clone> Cache<V> {
     /// Доля бюджета, которую чужие записи у программы не отнимают.
     pub fn share(&self) -> usize {
         self.cfg.frames / self.cfg.owners
+    }
+
+    /// Пометок ([`Marks`]) у одной программы — не больше этого.
+    fn marks(&self) -> usize {
+        self.share().max(64)
     }
 
     fn epoch(&self, owner: u16) -> u64 {
@@ -444,7 +482,7 @@ impl<V: Clone> Cache<V> {
         // только сохранением ответа: после её срока один запрос идёт к
         // приложению ведущим (проверка, не стал ли ответ кэшируемым), а
         // одновременные с ним — мимо кэша.
-        let pass = self.pass.get(&key.hash).copied();
+        let pass = self.pass.get(key).copied();
         if self.filling(key) {
             return if pass.is_some() {
                 Lookup::Pass
@@ -452,7 +490,7 @@ impl<V: Clone> Cache<V> {
                 Lookup::Wait
             };
         }
-        if pass.is_some_and(|(until, _)| now_us < until) {
+        if pass.is_some_and(|until| now_us < until) {
             return Lookup::Pass;
         }
         Lookup::Miss(self.fill(key))
@@ -461,7 +499,7 @@ impl<V: Clone> Cache<V> {
     /// Ключ, по которому искать и хранить ответ клиенту с набором сжатий
     /// `accepted`: сам `address` или его вариант.
     pub fn variant(&self, address: &Key, accepted: u8) -> Key {
-        if self.varies.contains(&address.hash) {
+        if self.varies.get(address).is_some() {
             address.with_encodings(accepted)
         } else {
             address.clone()
@@ -472,10 +510,8 @@ impl<V: Clone> Cache<V> {
     /// переходит к варианту для набора `accepted`, его ключ — в ответе.
     /// Ждущих по `address` надо разбудить: их вариант может быть другим.
     pub fn split(&mut self, fill: &mut Fill, address: &Key, accepted: u8) -> Key {
-        if self.varies.len() >= self.cfg.frames.max(64) {
-            self.varies.pop_first();
-        }
-        self.varies.insert(address.hash);
+        let limit = self.marks();
+        self.varies.set(address.owner, address.hash, (), limit, |()| false);
         let key = address.with_encodings(accepted);
         for f in self.fills.iter_mut().filter(|f| f.1 == fill.id) {
             f.0 = key.hash;
@@ -506,16 +542,8 @@ impl<V: Clone> Cache<V> {
 
     /// Ответ по адресу хранить нельзя: на `pass_us` — мимо кэша.
     pub fn pass(&mut self, fill: &Fill, now_us: u64) {
-        let limit = self.cfg.frames.max(64);
-        if self.pass.len() >= limit {
-            self.pass.retain(|_, &mut (until, _)| until > now_us);
-            if self.pass.len() >= limit {
-                let first = *self.pass.keys().next().expect("non-empty");
-                self.pass.remove(&first);
-            }
-        }
-        self.pass
-            .insert(fill.hash, (now_us + self.cfg.pass_us, fill.owner));
+        let (limit, until) = (self.marks(), now_us + self.cfg.pass_us);
+        self.pass.set(fill.owner, fill.hash, until, limit, |&until| until <= now_us);
     }
 
     /// Сохраняет ответ, полученный по праву `fill`. Значение, которое не
@@ -538,7 +566,7 @@ impl<V: Clone> Cache<V> {
         if fill.epoch != self.epoch(key.owner) || fill.hash != key.hash {
             return Insert::Outdated(value);
         }
-        self.pass.remove(&key.hash);
+        self.pass.remove(key);
         let mut evicted = Vec::new();
         // Прежний ответ по адресу (или чужой с тем же хешем) заменяется:
         // его место — новому, но освобождается оно после допуска.
@@ -718,7 +746,7 @@ impl<V: Clone> Cache<V> {
                 o.work = o.work.saturating_add(of_pass);
                 left = PURGE_WORK.saturating_sub(o.work);
                 let none = o.entries == 0;
-                self.pass.retain(|_, &mut (_, of)| Some(of) != owner);
+                self.pass.0.retain(|&of, _| Some(of) != owner);
                 if none {
                     return (Vec::new(), false);
                 }
@@ -731,7 +759,7 @@ impl<V: Clone> Cache<V> {
                     self.owners.entry(o).or_default();
                 }
                 self.owners.values_mut().for_each(|o| o.epoch += 1);
-                self.pass.clear();
+                self.pass.0.clear();
             }
         }
         // Сверка — по каноническому виду: ключ — путь клиента как есть, и

@@ -494,6 +494,13 @@ impl Device for NetDevice {
             metrics::TX_RING_FULL.inc();
             return None;
         }
+        // Очередь петли полна — сокеты ждут, пока её примут (`net::poll`, следующий
+        // круг), а не теряют кадр: повтор TCP — не раньше 200 мс, и ждал бы
+        // его не тот, кто очередь заполнил.
+        if state.looped.is_full() {
+            metrics::LOOP_FULL.inc();
+            return None;
+        }
         Some(NetTxToken {
             state: &self.state,
             mss: None,

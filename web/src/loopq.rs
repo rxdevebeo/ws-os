@@ -7,6 +7,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 /// Кадров в очереди не больше этого; лишние отбрасываются (TCP повторит).
+/// Кадры сокетов до этого не доходят: они ждут места ([`LoopQueue::is_full`]).
 pub const MAX: usize = 256;
 /// Из них с UDP.
 pub const UDP_MAX: usize = MAX / 4;
@@ -49,6 +50,12 @@ impl LoopQueue {
         let frame = self.frames.pop_front()?;
         self.udp -= usize::from(is_udp(&frame));
         Some(frame)
+    }
+
+    /// Новых кадров пока не отправлять. Ответ на принятый кадр место найдёт
+    /// всегда: принятый его освободил.
+    pub fn is_full(&self) -> bool {
+        self.frames.len() >= MAX
     }
 
     pub fn is_empty(&self) -> bool {

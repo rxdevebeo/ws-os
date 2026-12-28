@@ -949,9 +949,7 @@ impl Interface {
                 Err(EgressError::Exhausted) => {
                     // Device buffer full: the rest waits for the next egress.
                     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-                    for handle in order {
-                        sockets.mark_due(handle);
-                    }
+                    sockets.mark_due_first(core::iter::once(handle).chain(order));
                     break;
                 }
                 Err(EgressError::Dispatch) | Ok(()) => {}

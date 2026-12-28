@@ -1,6 +1,7 @@
 //! Таблица блокировок файлов и тех, кто их ждёт (`locks.rs`): без процессов и
 //! исполнителя, поэтому проверяется на хосте (`kernel-tests/tests/locks.rs`).
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::task::Waker;
 
@@ -34,12 +35,14 @@ impl Owner {
     }
 }
 
+/// Файл: адрес `MemFile` (или данных архива) и чья это таблица: файл,
+/// который программы не меняют, у каждой свой (`locks::key`), 0 — общий.
+pub type File = (usize, u64);
+
 /// Участок файла и чей он.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Span {
-    /// Файл: адрес `MemFile` (или данных архива) и чья это таблица: файл,
-    /// который программы не меняют, у каждой свой (`locks::key`), 0 — общий.
-    pub file: (usize, u64),
+    pub file: File,
     pub owner: Owner,
     pub start: u64,
     /// Конец (не включая); `u64::MAX` — до конца файла и дальше.
@@ -61,25 +64,31 @@ struct Wait {
     waker: Option<Waker>,
 }
 
+/// Блокировки — по файлам: тысяча чужих записей не удлиняет ни поиска, ни
+/// обхода ждущих, а они идут с выключенными прерываниями.
 pub struct Table {
-    locks: Vec<Lock>,
+    locks: BTreeMap<File, Vec<Lock>>,
     waits: Vec<Wait>,
+    /// Файлы, где блокировку сняли или сменили: [`Table::ready`] смотрит
+    /// только их ждущих.
+    changed: BTreeSet<File>,
 }
 
 impl Table {
     pub const fn new() -> Self {
         Self {
-            locks: Vec::new(),
+            locks: BTreeMap::new(),
             waits: Vec::new(),
+            changed: BTreeSet::new(),
         }
     }
 
     /// Чужие блокировки, мешающие взять `want`.
     fn conflicts(&self, want: Lock) -> impl Iterator<Item = &Lock> {
-        self.locks.iter().filter(move |l| {
+        let locks = self.locks.get(&want.span.file);
+        locks.into_iter().flatten().filter(move |l| {
             let (a, b) = (&l.span, &want.span);
-            a.file == b.file
-                && a.owner != b.owner
+            a.owner != b.owner
                 && a.owner.flock() == b.owner.flock()
                 && a.start < b.end
                 && b.start < a.end
@@ -96,13 +105,16 @@ impl Table {
     fn set(&mut self, span: Span, write: Option<bool>) -> Result<(), i64> {
         // До ~200 КиБ при полной таблице: через запас кучи, без паники
         // (аудит 2026-12-17, проход 3, L3).
-        let Some(mut out) = crate::memory::try_with_capacity(self.locks.len() + 2) else {
+        let old = self.locks.get(&span.file).map_or(&[][..], |l| l);
+        if old.is_empty() && write.is_none() {
+            return Ok(());
+        }
+        let Some(mut out) = crate::memory::try_with_capacity(old.len() + 2) else {
             return Err(-ENOMEM);
         };
-        for l in &self.locks {
+        for l in old {
             let s = l.span;
-            let same = s.file == span.file && s.owner == span.owner;
-            if !same || s.start >= span.end || span.start >= s.end {
+            if s.owner != span.owner || s.start >= span.end || span.start >= s.end {
                 out.push(*l);
                 continue;
             }
@@ -116,13 +128,22 @@ impl Table {
             keep(span.end, s.end);
         }
         out.extend(write.map(|write| Lock { span, write }));
-        let own = |out: &[Lock]| out.iter().filter(|l| l.span.by == span.by).count();
-        if out.len() > MAX_LOCKS
-            || (out.len() > self.locks.len() && own(&out) > MAX_LOCKS_PER_PROGRAM)
-        {
-            return Err(-ENOLCK);
+        if out.len() > old.len() {
+            let rest = || self.locks.iter().filter(|(f, _)| **f != span.file);
+            let own = |l: &Vec<Lock>| l.iter().filter(|l| l.span.by == span.by).count();
+            if out.len() + rest().map(|(_, l)| l.len()).sum::<usize>() > MAX_LOCKS
+                || own(&out) + rest().map(|(_, l)| own(l)).sum::<usize>() > MAX_LOCKS_PER_PROGRAM
+            {
+                return Err(-ENOLCK);
+            }
         }
-        self.locks = out;
+        if self.waits.iter().any(|w| w.want.span.file == span.file) {
+            self.changed.insert(span.file);
+        }
+        match out.is_empty() {
+            true => _ = self.locks.remove(&span.file),
+            false => _ = self.locks.insert(span.file, out),
+        }
         Ok(())
     }
 
@@ -202,17 +223,36 @@ impl Table {
     /// Снимает все блокировки, которые выберет `gone`.
     /// `false` — таких не было, и очередь ждущих можно не смотреть.
     pub fn release(&mut self, gone: impl Fn(&Span) -> bool) -> bool {
-        let before = self.locks.len();
-        self.locks.retain(|l| !gone(&l.span));
-        self.locks.len() != before
+        let mut any = false;
+        let (waits, changed) = (&self.waits, &mut self.changed);
+        self.locks.retain(|file, locks| {
+            let before = locks.len();
+            locks.retain(|l| !gone(&l.span));
+            if locks.len() != before {
+                any = true;
+                if waits.iter().any(|w| w.want.span.file == *file) {
+                    changed.insert(*file);
+                }
+            }
+            !locks.is_empty()
+        });
+        any
     }
 
     /// Кого будить: ждущие, которым больше никто не мешает. Будить — после
     /// снятия замка таблицы.
     pub fn ready(&mut self) -> Vec<Waker> {
         let mut out = Vec::new();
+        let changed = core::mem::take(&mut self.changed);
+        if changed.is_empty() {
+            return out;
+        }
         for i in 0..self.waits.len() {
-            if self.waits[i].waker.is_some() && self.conflict(self.waits[i].want).is_none() {
+            let w = &self.waits[i];
+            if w.waker.is_some()
+                && changed.contains(&w.want.span.file)
+                && self.conflict(w.want).is_none()
+            {
                 out.extend(self.waits[i].waker.take());
             }
         }

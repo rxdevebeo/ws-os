@@ -538,6 +538,8 @@ pub static LOOP_MID_SERVICE: Counter = Counter::new();
 pub static LOOP_FRAMES: Counter = Counter::new();
 /// Датаграммы петли сверх их четверти очереди.
 pub static LOOP_UDP_DROPPED: Counter = Counter::new();
+/// Отправка ждала места в очереди петли.
+pub static LOOP_FULL: Counter = Counter::new();
 /// Отброшенные кадры извне с адресами 127.0.0.0/8.
 pub static RX_MARTIAN: Counter = Counter::new();
 /// Кадры, чья длина со слов карты не помещается в буфер или короче заголовка
@@ -982,6 +984,7 @@ const ALL: &[(&str, &Counter)] = &[
     ("loop_mid_service", &LOOP_MID_SERVICE),
     ("loop_frames", &LOOP_FRAMES),
     ("loop_udp_dropped", &LOOP_UDP_DROPPED),
+    ("loop_full", &LOOP_FULL),
     ("rx_martian", &RX_MARTIAN),
     ("rx_bad_length", &RX_BAD_LENGTH),
     ("rx_csum_device", &RX_CSUM_DEVICE),
