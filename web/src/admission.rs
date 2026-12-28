@@ -83,6 +83,9 @@ pub fn client_key(ip: IpAddr) -> u64 {
     }
 }
 
+/// Порты программ и время последнего запроса к каждой, с.
+type Visits = [(u16, u32); 8];
+
 /// Таблица вёдер по клиентам ([`client_key`]) с ограниченной памятью.
 ///
 /// - Поиск — по хешу ключа с секретной солью (адреса не подобрать под одну
@@ -98,8 +101,9 @@ pub fn client_key(ip: IpAddr) -> u64 {
 ///   ведра переполнения: перебор множества адресов не обнуляет вёдра
 ///   знакомых клиентов, а суммарный поток новых адресов ограничен.
 pub struct RateTable {
-    /// Адрес, его ведро и порты программ, которым достались его запросы.
-    slots: alloc::vec::Vec<Option<(u64, TokenBucket, [u16; 8])>>,
+    /// Адрес, его ведро и порты программ, которым достались его запросы, со
+    /// временем последнего, с.
+    slots: alloc::vec::Vec<Option<(u64, TokenBucket, Visits)>>,
     salt: u64,
     overflow: TokenBucket,
 }
@@ -111,6 +115,11 @@ pub enum Slot {
     Own,
     /// Общее ведро: в таблице нет места.
     Overflow,
+}
+
+/// Время работы в секундах: 136 лет в четырёх байтах.
+fn seconds(us: u64) -> u32 {
+    u32::try_from(us / 1_000_000).unwrap_or(u32::MAX)
 }
 
 impl RateTable {
@@ -201,7 +210,7 @@ impl RateTable {
             Some(i) => {
                 let mut bucket = TokenBucket::full(burst, now_us);
                 let r = bucket.take(now_us, rate, burst);
-                self.slots[i] = Some((addr, bucket, [0; 8]));
+                self.slots[i] = Some((addr, bucket, [(0, 0); 8]));
                 (Slot::Own, r)
             }
             None => {
@@ -217,13 +226,6 @@ impl RateTable {
         }
     }
 
-    /// Время последнего жетона адреса `addr` (мкс), если адрес ещё в
-    /// таблице.
-    pub fn last_seen(&self, addr: u64) -> Option<u64> {
-        let i = self.find(addr)?;
-        self.slots[i].as_ref().map(|s| s.1.last_us())
-    }
-
     fn find(&self, addr: u64) -> Option<usize> {
         let mask = self.slots.len() - 1;
         let home = self.home(addr);
@@ -233,23 +235,26 @@ impl RateTable {
     }
 
     /// Запрос адреса `addr` достался программе с портом `port`.
-    pub fn visit(&mut self, addr: u64, port: u16) {
+    pub fn visit(&mut self, addr: u64, port: u16, now_us: u64) {
         if let Some(i) = self.find(addr)
             && let Some(s) = &mut self.slots[i]
         {
-            // Прежние уступают: последний — первым.
-            if !s.2.contains(&port) {
-                s.2.rotate_right(1);
-                s.2[0] = port;
+            // Нет своего места — уступает порт, который не звали дольше всех.
+            let at = s.2.iter().position(|v| v.0 == port);
+            let at = at.or_else(|| (0..s.2.len()).min_by_key(|&k| s.2[k].1));
+            if let Some(at) = at {
+                s.2[at] = (port, seconds(now_us));
             }
         }
     }
 
-    /// Был ли адрес `addr`, пока он в таблице, у программы с портом `port`.
-    pub fn visited(&self, addr: u64, port: u16) -> bool {
+    /// Был ли у программы с портом `port` запрос адреса `addr` за последние
+    /// `window_us`. Запросы того же адреса к другим программам не в счёт.
+    pub fn visited(&self, addr: u64, port: u16, now_us: u64, window_us: u64) -> bool {
         self.find(addr)
             .and_then(|i| self.slots[i].as_ref())
-            .is_some_and(|s| port != 0 && s.2.contains(&port))
+            .and_then(|s| s.2.iter().find(|v| port != 0 && v.0 == port))
+            .is_some_and(|v| u64::from(seconds(now_us).saturating_sub(v.1)) * 1_000_000 < window_us)
     }
 
     /// Занятых мест.
@@ -397,16 +402,32 @@ mod tests {
     #[test]
     fn a_program_knows_only_its_own_clients() {
         let mut t = RateTable::new(64, 5);
-        t.visit(7, 3000);
-        assert!(!t.visited(7, 3000), "адреса нет в таблице");
+        const S: u64 = 1_000_000;
+        let known = |t: &RateTable, addr, port| t.visited(addr, port, S, 600 * S);
+        t.visit(7, 3000, S);
+        assert!(!known(&t, 7, 3000), "адреса нет в таблице");
         let _ = t.take(7, 1, 20, 40);
-        t.visit(7, 3000);
-        assert!(t.visited(7, 3000));
-        assert!(!t.visited(7, 3001) && !t.visited(8, 3000) && !t.visited(7, 0));
+        t.visit(7, 3000, S);
+        assert!(known(&t, 7, 3000));
+        assert!(!known(&t, 7, 3001) && !known(&t, 8, 3000) && !known(&t, 7, 0));
         // Порт, отличный на 128, — другая программа.
-        assert!(!t.visited(7, 3128));
+        assert!(!known(&t, 7, 3128));
         let _ = t.take(7, 2, 20, 40);
-        assert!(t.visited(7, 3000));
+        assert!(known(&t, 7, 3000));
+
+        // Визиты к соседу не продлевают знакомство с этой программой.
+        let later = 700 * S;
+        let _ = t.take(7, later, 20, 40);
+        t.visit(7, 3001, later);
+        assert!(!t.visited(7, 3000, later, 600 * S));
+        assert!(t.visited(7, 3001, later, 600 * S));
+
+        // Мест восемь: уступает тот, к кому не ходили дольше всех.
+        for port in 4000..4007 {
+            t.visit(7, port, later + S);
+        }
+        assert!(!t.visited(7, 3000, later + S, 10_000 * S));
+        assert!(t.visited(7, 3001, later + S, 600 * S));
     }
 
     #[test]
