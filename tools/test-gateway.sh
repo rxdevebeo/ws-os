@@ -32,6 +32,7 @@ export ROOTFS=$rootfs MEMORY=2G CPU=max TIMEOUT=300 WSOS_GATEWAY_CONNS=32
 # Предел к программе — 8: очередь контура образуется при десятке
 # одновременных запросов (проверка ушедших из очереди).
 # Профиль — настоящий: с `unrestricted` канал после запроса с телом закрывается.
+mkdir -p out
 manifest=out/test-gateway.toml
 cat >"$manifest" <<'TOML'
 gateway_limit_max = 8
