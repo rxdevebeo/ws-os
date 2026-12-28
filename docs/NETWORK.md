@@ -22,6 +22,9 @@ dns = ["9.9.9.9", "2620:fe::fe"]
   that is more than about 17 minutes away from the hardware clock is believed only if
   two servers agree. One server is enough when `ntp` names it or it belongs to the
   cloud, but not when DHCP names it.
+- The largest packet (MTU) follows the network card. A virtio card is used with 1500
+  bytes, or less if it advises a value from 1280, as in networks with tunnels. An MTU
+  in the answer of DHCP is not used.
 
 `ssh HOST net` shows what the machine uses.
 

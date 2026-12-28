@@ -16,6 +16,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 const MAX_BUFFER_LEN: usize = 65535;
 const MIN_BUFFER_LEN: usize = 1526;
+/// WSOS: the MTU values the driver negotiates: from the least IPv6 allows to what fits
+/// [`MIN_BUFFER_LEN`].
+pub const MTU_RANGE: core::ops::RangeInclusive<u16> = 1280..=1500;
 
 bitflags! {
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]

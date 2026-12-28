@@ -10,7 +10,7 @@ use crate::{metrics, time};
 use alloc::collections::VecDeque;
 use core::sync::atomic::{Ordering, fence};
 use virtio_drivers::Error;
-use virtio_drivers::device::net::VirtIONetRaw;
+use virtio_drivers::device::net::{MTU_RANGE, VirtIONetRaw};
 use virtio_drivers::transport::Transport;
 use virtio_drivers::transport::pci::bus::{Command, ConfigurationAccess, DeviceFunction, PciRoot};
 
@@ -207,6 +207,24 @@ struct Down {
     next_try_us: u64,
 }
 
+/// MTU карты по совету устройства. Сеть за хостом бывает уже Ethernet (туннели
+/// облаков и кластеров, 1450): без совета об этом узнают только по ICMP, а он
+/// теряется. Крупнее 1500 не берём: буферы под обычный кадр. Меньше 1280 не
+/// работает IPv6.
+fn usable_mtu(advised: Option<u16>) -> usize {
+    let (least, most) = (*MTU_RANGE.start(), *MTU_RANGE.end());
+    let mtu = advised.unwrap_or(most).clamp(least, most);
+    match advised {
+        Some(a) if a < least => log!(
+            "net",
+            "WARNING: virtio-net: the device advises MTU {a}, using {mtu}: larger packets may be lost"
+        ),
+        Some(a) => log!("net", "virtio-net: MTU {mtu}, the device advises {a}"),
+        None => {}
+    }
+    mtu.into()
+}
+
 /// virtio-net через `VirtIONetRaw`.
 ///
 /// Кольцу завершений драйвер не верит: номер дескриптора не из тех, что в
@@ -215,6 +233,7 @@ struct Down {
 pub struct VirtioNic {
     raw: VirtioNetRaw,
     mac: [u8; 6],
+    mtu: usize,
     offload: (bool, bool),
     /// Кадр может разбудить CPU 0 прерыванием.
     wakes: bool,
@@ -250,6 +269,7 @@ impl VirtioNic {
             .fill_buffer_header(&mut probe)
             .expect("virtio-net header does not fit");
         Self {
+            mtu: usable_mtu(raw.mtu()),
             raw,
             mac,
             offload,
@@ -398,9 +418,9 @@ impl VirtioNic {
         self.down.is_some() || self.raw.link_up()
     }
 
-    /// MTU (IP): обычный Ethernet.
+    /// MTU (IP), см. [`usable_mtu`].
     pub fn mtu(&self) -> usize {
-        1500
+        self.mtu
     }
 
     pub unsafe fn rx_post(&mut self, index: usize, buf: &mut [u8]) {

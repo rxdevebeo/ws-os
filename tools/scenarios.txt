@@ -149,6 +149,7 @@ npm           full   -        -          tools/test-npm.sh
 
 # Network (tools/netlab.py lab)
 net           full   -        -          tools/test-net.sh
+net-mtu       full   -        -          tools/test-net-mtu.sh
 gateway       full   -        -          tools/test-gateway.sh
 filter        full   -        -          tools/test-filter.sh
 ipv6          full   -        -          tools/test-ipv6.sh

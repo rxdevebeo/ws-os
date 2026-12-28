@@ -1,5 +1,5 @@
 use super::{Config, EthernetAddress, Features, VirtioNetHdr, VirtioNetHdrLegacy};
-use super::{MIN_BUFFER_LEN, QUEUE_RECEIVE, QUEUE_TRANSMIT, SUPPORTED_FEATURES};
+use super::{MIN_BUFFER_LEN, MTU_RANGE, QUEUE_RECEIVE, QUEUE_TRANSMIT, SUPPORTED_FEATURES};
 use crate::config::read_config;
 use crate::hal::Hal;
 use crate::queue::VirtQueue;
@@ -35,6 +35,8 @@ pub struct VirtIONetRaw<H: Hal, T: Transport, const QUEUE_SIZE: usize> {
     segments_v6: bool,
     /// WSOS: the device may pass its checksum verdict on (`GUEST_CSUM`).
     guest_checksum: bool,
+    /// WSOS: the MTU the device advises (`MTU`), whether negotiated or not.
+    mtu: Option<u16>,
     /// WSOS: features offered and negotiated, for [`Self::reinit`].
     wanted: Features,
     negotiated: Features,
@@ -69,6 +71,17 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         // The bit is reserved for devices with virtio 1.0.
         if transport.requires_legacy_layout() {
             wanted = wanted | Features::ANY_LAYOUT;
+        }
+        // The field may be read before the negotiation (virtio 1.2, 3.1.1), and it decides
+        // whether to accept the feature: with it the driver has to receive packets of that size
+        // and must not send larger ones (5.1.4.2).
+        let mut mtu = None;
+        if transport.read_device_features() & Features::MTU.bits() != 0 {
+            let advised = transport.read_consistent(|| read_config!(transport, Config, mtu))?;
+            if MTU_RANGE.contains(&advised) {
+                wanted = wanted | Features::MTU;
+            }
+            mtu = Some(advised);
         }
         let negotiated_features = transport.begin_init(wanted)?;
         info!("negotiated_features {:?}", negotiated_features);
@@ -108,6 +121,7 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
             ),
             segments_v6: negotiated_features.contains(Features::CSUM | Features::HOST_TSO6),
             guest_checksum: negotiated_features.contains(Features::GUEST_CSUM),
+            mtu,
             wanted,
             negotiated: negotiated_features,
         })
@@ -150,6 +164,12 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
         !self.negotiated.contains(Features::STATUS)
             || read_config!(self.transport, Config, status)
                 .map_or(true, |s| s.contains(super::Status::LINK_UP) && s.bits() != 0xffff)
+    }
+
+    /// WSOS: the MTU the device advises, if it does. Outside [`MTU_RANGE`] the feature is not
+    /// negotiated, and the value is only for the log.
+    pub fn mtu(&self) -> Option<u16> {
+        self.mtu
     }
 
     /// WSOS: negotiated offloads — partial checksums, TCPv4 segmentation.
