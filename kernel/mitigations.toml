@@ -8,3 +8,10 @@ rustflags = ["-Zretpoline-external-thunk=yes", "--cfg", "wsos_retpoline"]
 [unstable]
 build-std = ["core", "alloc"]
 build-std-features = ["compiler-builtins-mem"]
+
+# Без оптимизации на загруженной машине в QEMU без KVM вызов ядра шёл 0,2–0,8 мс,
+# а передача хода между потоками — 2,5–10 мс. Потоки сборщика мусора в Bun тогда
+# почти только передают ход друг другу, и первый запрос не укладывается в 30 с.
+# Проверки переполнения и `debug_assert` остаются.
+[profile.dev]
+opt-level = 1
