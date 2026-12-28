@@ -1,0 +1,55 @@
+# Замер отзывчивости рядом с нарушителями (tools/hetzner-respond.sh): site и
+# base — соседи, h1…h6 — нарушители без единого ключа бюджета. Пробник — один адрес,
+# поэтому предел запросов с адреса ему не мешает.
+
+volume = true
+gateway_rate_per_ip = 100000
+gateway_burst_per_ip = 100000
+
+[program.site]
+command = ["/bin/bun", "/app/respond-site.js"]
+profile = "bun"
+port = 3000
+
+[program.base]
+command = ["/bin/bun", "/app/respond-site.js"]
+profile = "bun"
+file_locks = true
+port = 3007
+db = true
+env = ["BASE=1"]
+
+[program.h1]
+command = ["/bin/bun", "/app/respond-hog.js"]
+profile = "bun"
+port = 3001
+env = ["DISKS=1"]
+db = true
+db_mib = 14000
+files = true
+files_mib = 14000
+
+[program.h2]
+command = ["/bin/bun", "/app/respond-hog.js"]
+profile = "bun"
+port = 3002
+
+[program.h3]
+command = ["/bin/bun", "/app/respond-hog.js"]
+profile = "bun"
+port = 3003
+
+[program.h4]
+command = ["/bin/bun", "/app/respond-hog.js"]
+profile = "bun"
+port = 3004
+
+[program.h5]
+command = ["/bin/bun", "/app/respond-hog.js"]
+profile = "bun"
+port = 3005
+
+[program.h6]
+command = ["/bin/bun", "/app/respond-hog.js"]
+profile = "bun"
+port = 3006

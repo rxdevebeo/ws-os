@@ -7,6 +7,8 @@
 #   prepare_server()  функция, если есть, получает номер созданного сервера до
 #                   записи образа (частная сеть)
 #   disks=N         дисков Hetzner Volume (по умолчанию 1: том данных)
+#   disk_gb=N       размер каждого, ГБ (10)
+#   image=0         образ не записывать: стенд запишет его позже сам
 # Переменные — как у tools/hetzner-recovery.sh (HETZNER_API_TOKEN, SSH_KEY,
 # LOCATION, TYPES).
 source tools/env.sh
@@ -70,13 +72,13 @@ up() {
     for ((t = 1; t <= ${disks:-1}; t++)); do
         # Следующий диск подключается, когда сервер закончил с прежним.
         for _ in $(seq 60); do
-            hapi POST /volumes "{\"name\":\"wsos-$stand-$(date +%s)-$t\",\"size\":10,\"server\":$server,\"automount\":false,\"labels\":{\"wsos\":\"$stand\"}}" >/dev/null 2>&1 && break
+            hapi POST /volumes "{\"name\":\"wsos-$stand-$(date +%s)-$t\",\"size\":${disk_gb:-10},\"server\":$server,\"automount\":false,\"labels\":{\"wsos\":\"$stand\"}}" >/dev/null 2>&1 && break
             sleep 2
         done
     done
     [[ $(ids volumes | wc -w) == "${disks:-1}" ]] || die "диски не созданы"
     ip=$(address)
-    write_image
+    [[ ${image:-1} == 0 ]] || write_image
 }
 firmware() { # firmware АДРЕС: bios или uefi, сервер — в rescue
     # Вывод — целиком: у grep -q в канале probe обрывается, и UEFI сошла бы за BIOS.
