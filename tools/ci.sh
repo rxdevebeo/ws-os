@@ -63,10 +63,13 @@ locked() {
     tools/lock.sh check
 }
 
+# `--cfg fuzzing` ставит и cargo fuzz: без него проверялся бы не тот код, а
+# то, что крейты открывают только фаззеру, не нашлось бы.
 fuzz_build() {
     local manifest
     for manifest in */fuzz/Cargo.toml vendor/*/fuzz/Cargo.toml; do
-        cargo check -q --bins --manifest-path "$manifest" --target-dir "$WSOS_TARGET_DIR/fuzz-check"
+        RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg fuzzing" \
+            cargo check -q --bins --manifest-path "$manifest" --target-dir "$WSOS_TARGET_DIR/fuzz-check"
     done
 }
 fuzz_smoke() {
