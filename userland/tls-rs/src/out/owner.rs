@@ -56,6 +56,16 @@ impl Owner {
         }
     }
 
+    /// Сообщение о том, что приложение вызывает сколько угодно раз: у ядра
+    /// ему свой предел, и предупреждений оно не вытесняет.
+    pub fn notice(&self, text: &str) {
+        #[cfg(test)]
+        self.warnings.lock().unwrap().push(text.into());
+        if !self.tell(&format!("notice {text}")) {
+            say!("WARNING: {text}");
+        }
+    }
+
     pub fn status(&self, text: &str) {
         let mut last = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if *last == text {

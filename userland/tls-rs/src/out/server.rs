@@ -16,7 +16,7 @@ use super::ws;
 use super::{Core, json, unix};
 use crate::https::{self, Limits};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -124,11 +124,29 @@ impl Gate {
     }
 }
 
+/// Кто на другом конце соединения с этой машины; файл — у ядра.
+const PEER: &str = "/sys/wsos/peer/";
+
+/// Отказ, если на порт программы `app` пришла другая: широкое правило
+/// `outbound` пустило бы её тратить чужие квоты и ключи (аудит 2026-12-28,
+/// S-3). Имени нет — соединение не от программы или система без такого файла:
+/// решает `outbound`, как прежде. Имя держит принятый сокет: закрыв свой конец,
+/// чужая программа его не скроет.
+fn stranger(dir: &str, app: &str, peer: SocketAddr) -> Option<Denied> {
+    let name = match std::fs::read_to_string(format!("{dir}{peer}")) {
+        Ok(name) => name,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Denied::new(503, format!("who has connected is not known: {e}"))),
+    };
+    let name = name.trim_end();
+    (name != app).then(|| Denied::new(403, format!("this port is for the program {app}, not {name}")))
+}
+
 /// Принимает соединения программы.
 pub fn accept(gate: &Arc<Gate>, app: usize, listener: &TcpListener) {
     let busy = Arc::new(AtomicUsize::new(0));
     loop {
-        let Ok((stream, _)) = listener.accept() else {
+        let Ok((stream, peer)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         };
@@ -146,9 +164,15 @@ pub fn accept(gate: &Arc<Gate>, app: usize, listener: &TcpListener) {
             .stack_size(256 * 1024)
             .spawn(move || {
                 let app = &gate.core.policy.apps[app];
-                serve(&gate, app, stream, &|| {
-                    count.load(Ordering::Acquire) > MAX_CONNECTIONS / 2
-                });
+                if let Some(d) = stranger(PEER, &app.name, peer) {
+                    gate.core
+                        .warn_hourly(&format!("{}/stranger", app.name), || format!("refused: {}", d.why));
+                    refuse(&stream, &d);
+                } else {
+                    serve(&gate, app, stream, &|| {
+                        count.load(Ordering::Acquire) > MAX_CONNECTIONS / 2
+                    });
+                }
                 count.fetch_sub(1, Ordering::AcqRel);
             });
         if spawned.is_err() {
@@ -1621,6 +1645,22 @@ per_target_day = 5
             "POST {path} HTTP/1.1\r\nHost: out\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    #[test]
+    fn a_port_serves_only_its_program() {
+        let dir = scratch("peer");
+        let dir = format!("{}/", dir.display());
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        assert!(stranger(&dir, "shop", peer).is_none(), "nobody known");
+        std::fs::write(format!("{dir}{peer}"), "shop\n").unwrap();
+        assert!(stranger(&dir, "shop", peer).is_none());
+        assert_eq!(stranger(&dir, "other", peer).unwrap().status, 403);
+        assert_eq!(stranger(&dir, "sho", peer).unwrap().status, 403);
+        // Не прочитать — не значит свой.
+        let other: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        std::fs::create_dir(format!("{dir}{other}")).unwrap();
+        assert_eq!(stranger(&dir, "shop", other).unwrap().status, 503);
     }
 
     const FORM: &str = "application/x-www-form-urlencoded";

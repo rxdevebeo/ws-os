@@ -14,7 +14,8 @@ outbound = ["127.0.0.1:7001"]
 command = ["/bin/bun", "/app/out-app.js"]
 profile = "bun"
 port = 3100
-outbound = ["127.0.0.1:7002"]
+# 7001 — порт app: шлюз обязан отказать и при слишком широком правиле.
+outbound = ["127.0.0.1:7001", "127.0.0.1:7002"]
 
 [program.out]
 command = ["/bin/wsos-out", "/app/out.toml"]
