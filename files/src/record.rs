@@ -8,7 +8,7 @@ use crate::{BLOCK, Error, Extent, File, MAX_EXTENTS, MAX_PATH, Node};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::iter::Peekable;
+use wsos_store::names::Walk;
 
 /// Наибольшая запись: места подряд нужно немного и на раздробленном диске.
 pub const MAX_RECORD: usize = 256 * 1024;
@@ -83,6 +83,45 @@ pub enum Item<'a> {
     File(&'a str, &'a File),
     Remove(&'a str),
     Rename(&'a str, &'a str),
+}
+
+/// Изменения по очереди: имя обхода живёт до следующего шага.
+pub trait Items {
+    fn item(&self) -> Option<Item<'_>>;
+    fn step(&mut self);
+
+    fn next_if(&mut self, out: &mut Vec<u8>, fits: impl Fn(usize) -> bool) -> bool {
+        let Some(item) = self.item().filter(|i| fits(i.len())) else {
+            return false;
+        };
+        item.put(out);
+        self.step();
+        true
+    }
+}
+
+impl Items for &[Op] {
+    fn item(&self) -> Option<Item<'_>> {
+        self.first().map(Op::item)
+    }
+
+    fn step(&mut self) {
+        *self = self.get(1..).unwrap_or_default();
+    }
+}
+
+/// Каталог целиком. Обход уже стоит на первом имени.
+impl Items for Walk<'_, Node> {
+    fn item(&self) -> Option<Item<'_>> {
+        Some(match self.node()? {
+            Node::Dir => Item::Dir(self.path()),
+            Node::File(f) => Item::File(self.path(), f),
+        })
+    }
+
+    fn step(&mut self) {
+        Walk::step(self);
+    }
 }
 
 impl Op {
@@ -169,8 +208,8 @@ impl Rest {
 /// куча берётся сразу, с местом до целого блока; не хватило её — ошибка: в ядре
 /// отказ растущего `Vec` — паника. Проход один: каталог кодируется под замком
 /// хранилища.
-pub fn next<'a>(
-    items: &mut Peekable<impl Iterator<Item = Item<'a>>>,
+pub fn next(
+    items: &mut impl Items,
     rest: &mut Rest,
     left: &mut u64,
     max: usize,
@@ -180,11 +219,11 @@ pub fn next<'a>(
     }
     let max = max.min(MAX_RECORD);
     if rest.is_empty()
-        && let Some(item) = items.next_if(|i| LINK + i.len() > max)
+        && let Some(len) = items.item().map(Item::len).filter(|n| LINK + n > max)
     {
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(item.len()).map_err(|_| Error::NoMemory)?;
-        item.put(&mut bytes);
+        bytes.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+        items.next_if(&mut bytes, |_| true);
         *left = left.saturating_sub(bytes.len() as u64);
         *rest = Rest { bytes, at: 0 };
     }
@@ -206,8 +245,11 @@ pub fn next<'a>(
     }
     if rest.is_empty() {
         let start = cur.len();
-        while let Some(item) = items.next_if(|i| cur.len() + i.len() <= size) {
-            item.put(&mut cur);
+        loop {
+            let used = cur.len();
+            if !items.next_if(&mut cur, |n| used + n <= size) {
+                break;
+            }
         }
         *left = left.saturating_sub((cur.len() - start) as u64);
     }

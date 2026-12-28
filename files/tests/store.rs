@@ -2,13 +2,16 @@
 //! часть несброшенных записей потеряна; повторное использование места,
 //! открытые удалённые файлы, порча.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wsos_store::head::PLACES;
 use wsos_files::{
-    BLOCK, CHUNK, Disk, Draft, Error, File, MAX_PATH, MIN_BLOCKS, Node, Refused, Store, chunks, data_blocks,
+    BLOCK, CHUNK, Disk, Draft, Error, File, MAX_PATH, MIN_BLOCKS, Node, Refused, Size, Store, chunks, data_blocks,
     hash, sum_table,
 };
+
+/// Сколько имён обходит перенос.
+const MOST: u64 = 8192;
 
 /// Диск с кэшем: запись до `flush` может пропасть. После `fail_after` операций
 /// записи и сброса всё — ошибка. Хранит только записанные блоки: наименьший
@@ -178,7 +181,7 @@ fn files_survive_a_remount() {
     for (i, &n) in sizes.iter().enumerate() {
         store_file(&mut s, &mut d, &format!("up/f{i}"), &pattern(i as u64, n)).unwrap();
     }
-    s.rename("up/f0", "empty", false).unwrap();
+    s.rename("up/f0", "empty", false, MOST).unwrap();
     assert!(s.commit(&mut d).unwrap());
     assert!(!s.commit(&mut d).unwrap(), "nothing to commit");
     let want = contents(&s, &mut d);
@@ -219,11 +222,11 @@ fn names_follow_the_rules() {
     assert_eq!(s.remove("a/f", true), Err(Refused::NotDir));
     assert_eq!(s.remove("zz", false), Err(Refused::Missing));
     // Занятое имя не заменяется, каталог не переезжает в самого себя.
-    assert_eq!(s.rename("a/f", "a/g", false), Err(Refused::Exists));
-    assert_eq!(s.rename("a", "a/c", false), Err(Refused::Path));
+    assert_eq!(s.rename("a/f", "a/g", false, MOST), Err(Refused::Exists));
+    assert_eq!(s.rename("a", "a/c", false, MOST), Err(Refused::Path));
     // Соседи с общим началом имени не затронуты.
-    s.rename("a", "b", false).unwrap();
-    let names: Vec<&str> = s.iter().map(|(p, _)| p).collect();
+    s.rename("a", "b", false, MOST).unwrap();
+    let names: Vec<String> = s.iter().map(|(p, _)| p).collect();
     assert_eq!(names, ["a-b", "b", "b/f", "b/g"]);
     // Перенос, после которого путь внутри длиннее предела.
     let mut deep = String::from("b");
@@ -232,7 +235,7 @@ fn names_follow_the_rules() {
         deep.push_str(&"d".repeat(200));
         s.mkdir(&deep).unwrap();
     }
-    assert_eq!(s.rename("b", &"c".repeat(250), false), Err(Refused::Path));
+    assert_eq!(s.rename("b", &"c".repeat(250), false, MOST), Err(Refused::Path));
     s.commit(&mut d).unwrap();
     assert_eq!(contents(&mount(&mut d), &mut d), contents(&s, &mut d));
 }
@@ -246,18 +249,54 @@ fn queued_names_are_counted_until_planned() {
     s.mkdir("app").unwrap();
     s.mkdir("app/dir").unwrap();
     s.mkdir("app/dir/one").unwrap();
-    assert_eq!(s.moves("app/dir", 2), Some((2, 7 + 11)));
-    assert_eq!(s.moves("app/dir", 1), None);
-    assert_eq!(s.moves("app/dir/one", 1), Some((1, 11)));
+    assert_eq!(s.size("app/dir"), Size { names: 2, bytes: 7 + 11 });
     let before = s.queued();
     assert!(before >= 3 + 7 + 11);
     for _ in 0..1000 {
-        s.rename("app/dir", "app/other", false).unwrap();
-        s.rename("app/other", "app/dir", false).unwrap();
+        s.rename("app/dir", "app/other", false, MOST).unwrap();
+        s.rename("app/other", "app/dir", false, MOST).unwrap();
     }
     assert!(s.queued() >= before + 2000 * 16);
     s.prepare().unwrap().unwrap();
     assert_eq!(s.queued(), 0);
+}
+
+/// Каталог переносится целиком, сколько бы имён в нём ни было, и так же — при
+/// монтировании; занятое место после него то же.
+#[test]
+fn a_large_directory_moves_at_once() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d).unwrap();
+    for p in ["app", "app/old", "app/in", "app/old/sub"] {
+        s.mkdir(p).unwrap();
+    }
+    for i in 0..20_000 {
+        s.mkdir(&format!("app/old/sub/name-{i:05}")).unwrap();
+    }
+    s.commit(&mut d).unwrap();
+    let before = s.size("app");
+    // Обход каждого переноса занял бы минуты.
+    for _ in 0..5000 {
+        s.rename("app/old", "app/in/new", false, 0).unwrap();
+        s.rename("app/in/new", "app/old", false, 0).unwrap();
+    }
+    assert_eq!(s.size("app"), before);
+    s.rename("app/old", "app/in/new", false, 0).unwrap();
+    s.commit(&mut d).unwrap();
+    assert!(s.get("app/in/new/sub/name-19999").is_some() && s.get("app/old").is_none());
+    let again = mount(&mut d);
+    assert!(again.iter().eq(s.iter()));
+    assert_eq!(again.size("app"), s.size("app"));
+    assert_eq!(again.free(), s.free());
+    // Путь внутри вышел бы за предел: обойти столько имён сразу нельзя.
+    let long = format!("app/{}", ["l".repeat(250), "l".repeat(250), "l".repeat(250), "l".repeat(250)].join("/"));
+    let mut at = String::from("app");
+    for part in long.split('/').skip(1).take(3) {
+        at = format!("{at}/{part}");
+        s.mkdir(&at).unwrap();
+    }
+    assert_eq!(s.rename("app/in", &long, false, MOST), Err(Refused::Large));
+    assert_eq!(s.rename("app/in", &long, false, u64::MAX), Err(Refused::Path));
 }
 
 #[test]
@@ -271,15 +310,15 @@ fn replaced_name_keeps_the_rules() {
         store_file(&mut s, &mut d, f, data).unwrap();
     }
     let free = s.free();
-    s.rename("a/f", "a/g", true).unwrap();
-    s.rename("a/g", "a/g", true).unwrap();
+    s.rename("a/f", "a/g", true, MOST).unwrap();
+    s.rename("a/g", "a/g", true, MOST).unwrap();
     assert_eq!(contents(&s, &mut d)["a/g"].as_deref(), Some(&b"1"[..]));
-    assert_eq!(s.rename("a/g", "b", true), Err(Refused::IsDir));
-    assert_eq!(s.rename("b", "a/g", true), Err(Refused::NotDir));
-    assert_eq!(s.rename("a", "b", true), Err(Refused::NotEmpty));
-    assert_eq!(s.rename("b", "b/in", true), Err(Refused::Path));
-    assert_eq!(s.rename("a/none", "a/g", true), Err(Refused::Missing));
-    s.rename("a", "b/in", true).unwrap();
+    assert_eq!(s.rename("a/g", "b", true, MOST), Err(Refused::IsDir));
+    assert_eq!(s.rename("b", "a/g", true, MOST), Err(Refused::NotDir));
+    assert_eq!(s.rename("a", "b", true, MOST), Err(Refused::NotEmpty));
+    assert_eq!(s.rename("b", "b/in", true, MOST), Err(Refused::Path));
+    assert_eq!(s.rename("a/none", "a/g", true, MOST), Err(Refused::Missing));
+    s.rename("a", "b/in", true, MOST).unwrap();
     store_file(&mut s, &mut d, "b/in/g", b"3").unwrap();
     s.commit(&mut d).unwrap();
     assert!(s.free() >= free);
@@ -382,7 +421,7 @@ fn full_disk_survives_any_number_of_commits() {
     }
     for i in 0..3000 {
         let (from, to) = if i % 2 == 0 { ("a", "b") } else { ("b", "a") };
-        s.rename(from, to, false).unwrap();
+        s.rename(from, to, false, MOST).unwrap();
         s.commit(&mut d).unwrap_or_else(|e| panic!("commit {i}: {e:?}"));
         // Место у переписанного журнала не для новых имён.
         if s.mkdir(&format!("d{i}")).is_ok() {
@@ -459,18 +498,18 @@ fn script(s: &mut Store, d: &mut Mem, step: u64) -> Result<(), String> {
         1..=3 => drop(store_file(s, d, &format!("d/{step}"), &pattern(step, 30_000 * step as usize))?),
         4 => {
             done(s.remove("d/1", false))?;
-            done(s.rename("d/2", "two", false))?;
+            done(s.rename("d/2", "two", false, MOST))?;
         }
         // Новый файл ложится на место удалённого.
         5 => drop(store_file(s, d, "d/new", &pattern(5, 30_000))?),
-        6 => done(s.rename("d", "e", false))?,
+        6 => done(s.rename("d", "e", false, MOST))?,
         7 => {
             done(s.remove("two", false))?;
             drop(store_file(s, d, "e/last", &pattern(7, CHUNK + 5))?);
         }
         // Замена: переносом и записью поверх имени.
         _ => {
-            done(s.rename("e/last", "e/new", true))?;
+            done(s.rename("e/last", "e/new", true, MOST))?;
             drop(store_file(s, d, "e/3", &pattern(8, 1000))?);
         }
     }
@@ -572,13 +611,13 @@ fn corruption_is_noticed() {
         let want = if m.rolled_back() { &before } else { &now };
         back += usize::from(m.rolled_back());
         assert_eq!(
-            m.iter().map(|(p, _)| p).collect::<Vec<_>>(),
-            want.keys().map(String::as_str).collect::<Vec<_>>()
+            m.iter().map(|(p, _)| p).collect::<BTreeSet<_>>(),
+            want.keys().cloned().collect::<BTreeSet<_>>()
         );
         for (p, n) in m.iter() {
             if let Node::File(f) = n {
                 match read_file(&mut bad, f) {
-                    Ok(data) => assert_eq!(Some(&data), want[p].as_ref(), "{p}"),
+                    Ok(data) => assert_eq!(Some(&data), want[&p].as_ref(), "{p}"),
                     Err(_) => unread += 1,
                 }
             }

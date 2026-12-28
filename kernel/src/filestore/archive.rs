@@ -19,6 +19,8 @@ use wsos_tar as tar;
 const BATCH: usize = 128;
 
 type Failure = (bool, String);
+/// Путь с областью и файл (`None` — каталог).
+type Name = (String, Option<Arc<File>>);
 
 fn gone(_: ()) -> Failure {
     (true, String::from("the receiver is gone"))
@@ -32,20 +34,22 @@ fn ready() -> Result<(), Failure> {
     }
 }
 
-/// Следующие имена после `after`: путь с областью и файл (`None` — каталог).
-fn names(after: &str) -> Vec<(String, Option<Arc<File>>)> {
-    with(|s| {
-        let next = s.store.iter_after(after).take(BATCH);
-        next.map(|(p, n)| {
-            let file = match n {
+/// Следующие имена после `after`.
+fn names(after: &str) -> Result<Vec<Name>, Failure> {
+    let list = with(|s| {
+        let mut walk = s.store.walk(after).ok()?;
+        let mut list = Vec::new();
+        while list.len() < BATCH && walk.step() {
+            let file = match walk.node()? {
                 Node::File(f) => Some(f.clone()),
                 Node::Dir => None,
             };
-            (String::from(p), file)
-        })
-        .collect()
-    })
-    .unwrap_or_default()
+            list.push((String::from(walk.path()), file));
+        }
+        Some(list)
+    });
+    // Без памяти список был бы короче, а выгрузка — без части файлов.
+    list.ok().flatten().ok_or_else(|| (true, String::from("no memory for the names")))
 }
 
 /// Имя содержимого: номер файла, хеш таблицы сумм и длина.
@@ -76,7 +80,7 @@ pub async fn list(out: &mut impl Sink) -> Result<(), Failure> {
     ready()?;
     let (mut after, mut total) = (String::new(), 0u64);
     loop {
-        let batch = names(&after);
+        let batch = names(&after)?;
         let Some((last, _)) = batch.last() else {
             break;
         };
@@ -160,7 +164,7 @@ pub async fn export(since: u64, by_key: bool, out: &mut impl Sink) -> Result<(),
     let (mut files, mut bytes) = (0u64, 0u64);
     let mut damaged = Damaged::default();
     loop {
-        let batch = names(&after);
+        let batch = names(&after)?;
         let Some((last, _)) = batch.last() else {
             break;
         };

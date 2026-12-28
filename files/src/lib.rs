@@ -40,16 +40,16 @@ extern crate alloc;
 mod record;
 mod space;
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::Bound;
-use record::Item;
+use record::Items;
 pub use record::{Link, Op};
 use space::Space;
 pub use wsos_store::{BLOCK, Disk, Error, MIN_BLOCKS};
 use wsos_store::head::{self, FIRST, Head, PLACES, Rest};
+pub use wsos_store::names::{Gone, Size};
+use wsos_store::names::{Names, Walk};
 
 /// Сумма данных и метаданных.
 pub fn hash(data: &[u8]) -> u64 {
@@ -196,6 +196,8 @@ pub enum Refused {
     Full,
     /// Не хватило памяти.
     Memory,
+    /// Каталог так велик, что длину имён в нём не проверить сразу.
+    Large,
 }
 
 /// Файл, который пишется: место занято, в каталоге его ещё нет.
@@ -266,13 +268,12 @@ struct Placed {
 
 impl Placed {
     /// `false` — изменениям не хватило места.
-    fn fill<'a>(
+    fn fill(
         &mut self,
         space: &mut Space,
-        items: impl Iterator<Item = Item<'a>>,
+        mut items: impl Items,
         mut left: u64,
     ) -> Result<bool, Error> {
-        let mut items = items.peekable();
         let mut rest = record::Rest::default();
         loop {
             let max = (space.largest() as usize).saturating_mul(BLOCK);
@@ -294,7 +295,7 @@ impl Placed {
             data.resize(data.len().next_multiple_of(BLOCK), 0);
             self.writes.push((start, data));
             self.links.push(link);
-            if rest.is_empty() && items.peek().is_none() {
+            if rest.is_empty() && items.item().is_none() {
                 return Ok(true);
             }
         }
@@ -319,7 +320,7 @@ pub struct Store {
     cooling: Vec<(u64, u64)>,
     /// Файлы с номером меньше вошли в какой-то план.
     planned: u64,
-    names: BTreeMap<String, Node>,
+    names: Names<Node>,
     next_id: u64,
     space: Space,
     /// Изменения после последнего плана.
@@ -348,29 +349,13 @@ pub fn valid_path(path: &str) -> bool {
         })
 }
 
-fn parent(path: &str) -> Option<&str> {
-    path.rsplit_once('/').map(|(p, _)| p)
-}
-
-/// Имена строго внутри каталога `dir`.
-fn inside<'a>(
-    names: &'a BTreeMap<String, Node>,
-    dir: &str,
-) -> impl Iterator<Item = (&'a String, &'a Node)> + use<'a> {
-    let mut prefix = String::from(dir);
-    prefix.push('/');
-    names
-        .range::<str, _>((Bound::Excluded(prefix.as_str()), Bound::Unbounded))
-        .take_while(move |(p, _)| p.starts_with(&prefix))
-}
-
 /// Изменение каталога при монтировании: те же правила, что в работе.
 fn replay(s: &mut Store, op: Op) -> Result<(), Error> {
     let bad = |_| Error::Corrupt("catalogue");
     match op {
         Op::Dir(path) => {
             check_new(&s.names, &path).map_err(bad)?;
-            insert(&mut s.names, &mut s.live, path, Node::Dir);
+            insert(&mut s.names, &mut s.live, &path, Node::Dir);
         }
         Op::File(path, file) => {
             check_new(&s.names, &path).map_err(bad)?;
@@ -387,7 +372,7 @@ fn replay(s: &mut Store, op: Op) -> Result<(), Error> {
                     .map_err(|()| Error::Corrupt("file extents"))?;
             }
             s.next_id = s.next_id.max(file.id + 1);
-            insert(&mut s.names, &mut s.live, path, Node::File(file));
+            insert(&mut s.names, &mut s.live, &path, Node::File(file));
         }
         Op::Remove(path) => {
             check_remove(&s.names, &path).map_err(bad)?;
@@ -396,24 +381,19 @@ fn replay(s: &mut Store, op: Op) -> Result<(), Error> {
             }
         }
         Op::Rename(from, to) => {
-            check_rename(&s.names, &from, &to).map_err(bad)?;
-            let moved = moving(&s.names, &from).map_err(|_| Error::NoMemory)?;
-            rename(&mut s.names, &mut s.live, moved, &from, &to);
+            check_rename(&mut s.names, &from, &to, u64::MAX).map_err(bad)?;
+            rename(&mut s.names, &mut s.live, &from, &to);
         }
     }
     Ok(())
 }
 
-fn check_new(names: &BTreeMap<String, Node>, path: &str) -> Result<(), Refused> {
+fn check_new(names: &Names<Node>, path: &str) -> Result<(), Refused> {
     if !valid_path(path) {
         return Err(Refused::Path);
     }
-    match parent(path).map(|p| names.get(p)) {
-        None | Some(Some(Node::Dir)) => {}
-        Some(Some(Node::File(_))) => return Err(Refused::NotDir),
-        Some(None) => return Err(Refused::Missing),
-    }
-    if names.contains_key(path) {
+    names.has_parent(path).map_err(gone)?;
+    if names.contains(path) {
         return Err(Refused::Exists);
     }
     if names.len() >= MAX_NAMES {
@@ -422,18 +402,24 @@ fn check_new(names: &BTreeMap<String, Node>, path: &str) -> Result<(), Refused> 
     Ok(())
 }
 
-fn check_remove(names: &BTreeMap<String, Node>, path: &str) -> Result<(), Refused> {
-    match names.get(path) {
-        None => Err(Refused::Missing),
-        Some(Node::Dir) if inside(names, path).next().is_some() => Err(Refused::NotEmpty),
-        Some(_) => Ok(()),
+fn gone(g: Gone) -> Refused {
+    match g {
+        Gone::Missing => Refused::Missing,
+        Gone::NotDir => Refused::NotDir,
     }
 }
 
-fn check_rename(names: &BTreeMap<String, Node>, from: &str, to: &str) -> Result<(), Refused> {
-    if !names.contains_key(from) {
-        return Err(Refused::Missing);
+fn check_remove(names: &Names<Node>, path: &str) -> Result<(), Refused> {
+    names.find(path).map_err(gone)?;
+    match names.has_children(path) {
+        true => Err(Refused::NotEmpty),
+        false => Ok(()),
     }
+}
+
+/// `most` — сколько имён можно обойти ([`Names::fits`]).
+fn check_rename(names: &mut Names<Node>, from: &str, to: &str, most: u64) -> Result<(), Refused> {
+    names.find(from).map_err(gone)?;
     // Каталог внутрь самого себя — неверный путь, как EINVAL в Linux.
     if to
         .strip_prefix(from)
@@ -441,21 +427,29 @@ fn check_rename(names: &BTreeMap<String, Node>, from: &str, to: &str) -> Result<
     {
         return Err(Refused::Path);
     }
-    check_new(names, to)?;
-    // Имена внутри каталога после переноса могут перерасти предел.
-    let grown = to.len().saturating_sub(from.len());
-    if grown > 0 && inside(names, from).any(|(p, _)| p.len() + grown > MAX_PATH) {
-        return Err(Refused::Path);
+    match check_new(names, to) {
+        Ok(()) | Err(Refused::Exists) => {}
+        Err(e) => return Err(e),
     }
-    Ok(())
+    // Имена внутри каталога после переноса могут перерасти предел.
+    match names.fits(from, to.len(), MAX_PATH, most) {
+        Some(true) => {}
+        Some(false) => return Err(Refused::Path),
+        None => return Err(Refused::Large),
+    }
+    match names.contains(to) {
+        true => Err(Refused::Exists),
+        false => Ok(()),
+    }
 }
 
-fn insert(names: &mut BTreeMap<String, Node>, live: &mut u64, path: String, node: Node) {
-    *live += record::node_len(&path, &node);
-    names.insert(path, node);
+fn insert(names: &mut Names<Node>, live: &mut u64, path: &str, node: Node) {
+    *live += record::node_len(path, &node);
+    let dir = matches!(node, Node::Dir);
+    names.insert(path, node, dir);
 }
 
-fn take(names: &mut BTreeMap<String, Node>, live: &mut u64, path: &str) -> Option<Node> {
+fn take(names: &mut Names<Node>, live: &mut u64, path: &str) -> Option<Node> {
     let node = names.remove(path)?;
     *live -= record::node_len(path, &node);
     Some(node)
@@ -467,59 +461,11 @@ fn room<T>(v: &mut Vec<T>) -> Result<(), Refused> {
     v.try_reserve(1).map_err(|_| Refused::Memory)
 }
 
-/// Имена, которые перенесёт переименование `from`.
-fn moving(names: &BTreeMap<String, Node>, from: &str) -> Result<Vec<String>, Refused> {
-    let mut moved = Vec::new();
-    for (path, _) in inside(names, from) {
-        room(&mut moved)?;
-        moved.push(path.clone());
-    }
-    room(&mut moved)?;
-    moved.push(from.into());
-    Ok(moved)
-}
-
-fn rename(
-    names: &mut BTreeMap<String, Node>,
-    live: &mut u64,
-    moved: Vec<String>,
-    from: &str,
-    to: &str,
-) {
-    for path in moved {
-        if let Some(node) = take(names, live, &path) {
-            let mut new = String::from(to);
-            new.push_str(&path[from.len()..]);
-            insert(names, live, new, node);
-        }
-    }
-}
-
-/// Следующее имя в каталоге `dir` после `after` (по порядку байт) среди полных
-/// путей `names`. Содержимое вложенных каталогов не обходится: иначе программа
-/// с большим каталогом надолго занимала бы ядро одним вызовом.
-pub fn child<'a, N>(
-    names: &'a BTreeMap<String, N>,
-    dir: &str,
-    after: Option<&str>,
-) -> Option<(&'a str, &'a N)> {
-    let base = dir.len() + 1;
-    let mut from = String::from(dir);
-    from.push('/');
-    let prefix = from.clone();
-    from.push_str(after.unwrap_or(""));
-    let mut skip = Bound::Excluded(from);
-    loop {
-        let range = (skip.as_ref().map(String::as_str), Bound::<&str>::Unbounded);
-        let (path, node) = names.range::<str, _>(range).next()?;
-        let rest = path.strip_prefix(prefix.as_str())?;
-        let Some(slash) = rest.find('/') else {
-            return Some((rest, node));
-        };
-        // `0` — следующий байт за `/`: первое имя после содержимого.
-        let mut next = String::from(&path[..base + slash]);
-        next.push('0');
-        skip = Bound::Included(next);
+fn rename(names: &mut Names<Node>, live: &mut u64, from: &str, to: &str) {
+    let was = names.size(from);
+    if names.rename(from, to) {
+        // В записи каталога у каждого имени полный путь.
+        *live = *live - was.bytes + names.size(to).bytes;
     }
 }
 
@@ -556,7 +502,7 @@ impl Store {
             rolled_back: false,
             cooling: Vec::new(),
             planned: 1,
-            names: BTreeMap::new(),
+            names: Names::new(),
             next_id: 1,
             space,
             ops: Vec::new(),
@@ -710,22 +656,29 @@ impl Store {
         self.names.len()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &Node)> {
-        self.names.iter().map(|(p, n)| (p.as_str(), n))
+    /// Имя, которого нет, — почему.
+    pub fn find(&self, path: &str) -> Result<&Node, Gone> {
+        self.names.find(path)
     }
 
-    /// Имена по порядку после `after`: обход каталога порциями.
-    pub fn iter_after(&self, after: &str) -> impl Iterator<Item = (&str, &Node)> {
-        let from = (Bound::Excluded(after), Bound::Unbounded);
-        self.names
-            .range::<str, _>(from)
-            .map(|(p, n)| (p.as_str(), n))
+    pub fn iter(&self) -> impl Iterator<Item = (String, &Node)> {
+        let mut walk = self.walk("").ok();
+        core::iter::from_fn(move || {
+            let w = walk.as_mut()?;
+            Walk::step(w).then(|| w.node().map(|n| (w.path().into(), n)))?
+        })
+    }
+
+    /// Обход имён после `after`, каталог — раньше своего содержимого: можно
+    /// порциями ([`Names::walk`]).
+    pub fn walk(&self, after: &str) -> Result<Walk<'_, Node>, Error> {
+        self.names.walk("", after).map_err(|_| Error::NoMemory)
     }
 
     /// Следующее имя в каталоге `dir` после `after` (по порядку байт) и его
     /// узел. Содержимое вложенных каталогов не обходится.
     pub fn child(&self, dir: &str, after: Option<&str>) -> Option<(&str, &Node)> {
-        child(&self.names, dir, after)
+        self.names.child(dir, after)
     }
 
     /// Есть ли что фиксировать: изменения или место, которое освободит
@@ -833,7 +786,7 @@ impl Store {
         insert(
             &mut self.names,
             &mut self.live,
-            path.into(),
+            path,
             Node::File(file.clone()),
         );
         self.note(Op::File(path.into(), file.clone()));
@@ -850,7 +803,7 @@ impl Store {
         check_new(&self.names, path)?;
         self.check_space()?;
         room(&mut self.ops)?;
-        insert(&mut self.names, &mut self.live, path.into(), Node::Dir);
+        insert(&mut self.names, &mut self.live, path, Node::Dir);
         self.note(Op::Dir(path.into()));
         Ok(())
     }
@@ -889,46 +842,30 @@ impl Store {
         self.queued
     }
 
-    /// Имён, которые перенесёт переименование `from`, и байт в них. Больше
-    /// `max` имён не считает: `None`.
-    pub fn moves(&self, from: &str, max: usize) -> Option<(u64, u64)> {
-        let (mut names, mut bytes) = (1, from.len() as u64);
-        for (path, _) in inside(&self.names, from) {
-            if names >= max as u64 {
-                return None;
-            }
-            (names, bytes) = (names + 1, bytes + path.len() as u64);
-        }
-        Some((names, bytes))
+    /// Имён в `path`, считая его, и байт в их путях.
+    pub fn size(&self, path: &str) -> Size {
+        self.names.size(path)
     }
 
     /// Переносит файл или каталог. С `replace` занятое имя заменяется, как в
     /// Linux (файл — файлом, пустой каталог — каталогом), в одной фиксации.
-    pub fn rename(&mut self, from: &str, to: &str, replace: bool) -> Result<(), Refused> {
+    /// Время не зависит от числа имён в каталоге; обойти их (не больше `most`,
+    /// иначе [`Refused::Large`]) нужно, когда путь внутри, возможно, выйдет за
+    /// [`MAX_PATH`].
+    pub fn rename(&mut self, from: &str, to: &str, replace: bool, most: u64) -> Result<(), Refused> {
         if from == to {
-            return self.names.get(from).map(|_| ()).ok_or(Refused::Missing);
+            return self.names.find(from).map(|_| ()).map_err(gone);
         }
         // Две: удаление цели и перенос.
         self.ops.try_reserve(2).map_err(|_| Refused::Memory)?;
-        match check_rename(&self.names, from, to) {
+        match check_rename(&mut self.names, from, to, most) {
             Err(Refused::Exists) if replace => {
                 let dir = matches!(self.names.get(from), Some(Node::Dir));
-                // Длина имён внутри каталога — до удаления цели: отказ
-                // ничего не меняет.
-                let grown = to.len().saturating_sub(from.len());
-                if inside(&self.names, from).any(|(p, _)| p.len() + grown > MAX_PATH) {
-                    return Err(Refused::Path);
-                }
-                let moved = moving(&self.names, from)?;
                 self.remove(to, dir)?;
-                rename(&mut self.names, &mut self.live, moved, from, to);
             }
-            r => {
-                r?;
-                let moved = moving(&self.names, from)?;
-                rename(&mut self.names, &mut self.live, moved, from, to);
-            }
+            r => r?,
         }
+        rename(&mut self.names, &mut self.live, from, to);
         self.note(Op::Rename(from.into(), to.into()));
         Ok(())
     }
@@ -956,14 +893,12 @@ impl Store {
         let Self { names, ops, space, live, .. } = self;
         let mut placed = Placed::default();
         let done = if whole {
-            let items = names.iter().map(|(p, n)| match n {
-                Node::Dir => Item::Dir(p),
-                Node::File(f) => Item::File(p, f),
-            });
-            placed.fill(space, items, *live)
+            let mut walk = names.walk("", "").map_err(|_| Error::NoMemory)?;
+            Walk::step(&mut walk);
+            placed.fill(space, walk, *live)
         } else {
             let bytes = ops.iter().map(|o| o.item().len() as u64).sum();
-            placed.fill(space, ops.iter().map(Op::item), bytes)
+            placed.fill(space, ops.as_slice(), bytes)
         };
         // Неудачный план оставит здесь свои записи ([`Store::failed`]).
         let n = placed.links.len();
@@ -1164,13 +1099,14 @@ fn read_record(disk: &mut impl Disk, blocks: u64, link: Link) -> Result<Vec<u8>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::collections::BTreeMap;
 
     /// Свободны только дыры в один и два блока: изменения ложатся записями по
     /// дырам за один проход, ни одно не теряется. Мест меньше — отказ.
     #[test]
     fn records_follow_the_holes() {
-        let names: Vec<String> = (0..2000).map(|i| alloc::format!("name-{i:06}")).collect();
-        let bytes = names.iter().map(|n| Item::Dir(n).len() as u64).sum::<u64>();
+        let names: Vec<Op> = (0..2000).map(|i| Op::Dir(alloc::format!("name-{i:06}"))).collect();
+        let bytes = names.iter().map(|n| n.item().len() as u64).sum::<u64>();
         let holes = |n: u64| {
             let mut space = Space::new(0, 10_000);
             for i in 0..n {
@@ -1182,7 +1118,7 @@ mod tests {
         let mut space = holes(20);
         let free = space.free();
         let mut placed = Placed::default();
-        let items = || names.iter().map(|n| Item::Dir(n));
+        let items = || names.as_slice();
         assert!(placed.fill(&mut space, items(), bytes).unwrap());
         let used: u64 = placed.links.iter().map(Link::blocks).sum();
         assert_eq!(space.free() + used, free);
@@ -1193,7 +1129,7 @@ mod tests {
             assert!(link.blocks() <= 2);
             back.extend(record::ops(&data[..link.len as usize], &mut part).unwrap());
         }
-        assert!(back.into_iter().map(Result::unwrap).eq(names.iter().map(|n| Op::Dir(n.clone()))));
+        assert!(back.into_iter().map(Result::unwrap).eq(names.iter().cloned()));
         let mut placed = Placed::default();
         assert!(!placed.fill(&mut holes(3), items(), bytes).unwrap());
     }
@@ -1224,7 +1160,7 @@ mod tests {
             space.take(i * 2, 1).unwrap();
         }
         let mut placed = Placed::default();
-        assert!(placed.fill(&mut space, ops.iter().map(Op::item), bytes).unwrap());
+        assert!(placed.fill(&mut space, ops.as_slice(), bytes).unwrap());
         let (mut back, mut part) = (Vec::new(), Vec::new());
         for ((_, data), link) in placed.writes.iter().zip(&placed.links) {
             assert_eq!(link.blocks(), 1);

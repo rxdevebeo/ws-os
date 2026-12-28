@@ -33,6 +33,7 @@ use changes::{Change, Changes};
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
+use wsos_store::names::{Gone, Names, Size};
 use wsos_store::{
     BLOCK, Block, BlockBuf, Disk, Error, Kind, MAX_FILE, Need, Pending, Place, Probe, ROOT, Row, Store,
     Sum, pace, room,
@@ -223,11 +224,8 @@ impl Waiting {
 
 #[derive(Default)]
 struct Usage {
-    /// Страниц в файлах области (по длине) и имён.
+    /// Страниц в файлах области (по длине).
     pages: u64,
-    names: usize,
-    /// Мест сверх одного на имя, которые заняли длинные имена ([`extra`]).
-    long: usize,
     max_pages: u64,
     /// Изменённых страниц, которых ещё не взяла фиксация.
     fresh: u64,
@@ -242,9 +240,7 @@ const SYNC_ACTIVE_US: u64 = 5_000_000;
 
 struct State {
     dev: Device,
-    names: BTreeMap<String, Node>,
-    /// То же, что [`Usage::long`], по всем областям.
-    long: usize,
+    names: Names<Node>,
     inodes: BTreeMap<u64, Inode>,
     next_ino: u64,
     changes: Changes,
@@ -349,10 +345,6 @@ fn gone_path(ino: u64) -> String {
     alloc::format!("{GONE}/{ino}")
 }
 
-fn parent(path: &str) -> Option<&str> {
-    path.rsplit_once('/').map(|(p, _)| p)
-}
-
 /// Каталог в хранилище и имя в нём.
 fn place<'a>(s: &Store, path: &'a str) -> Result<(u32, &'a str), Error> {
     match path.rsplit_once('/') {
@@ -387,9 +379,23 @@ fn walk(s: &Store) -> Result<Vec<(String, u32, Row)>, Error> {
 }
 
 /// Сколько мест, кроме своего, занимает имя в пределе [`MAX_NAMES`]: путь
-/// бывает до [`MAX_PATH`] байт, и одно число имён кучу не ограничивает.
+/// бывает до [`MAX_PATH`] байт, а при загрузке и выгрузке в куче лежат полные
+/// пути всех имён.
 fn extra(path: &str) -> usize {
     path.len() / 256
+}
+
+/// Мест у имён вместе: одно на имя и ещё, если пути в среднем длиннее 255 байт.
+fn units(s: Size) -> usize {
+    (s.names + s.bytes.saturating_sub(255 * s.names) / 256) as usize
+}
+
+/// Копия имени: на удаление кучи может не хватить, а паника — конец всем.
+fn owned(path: &str) -> Result<String, i64> {
+    let mut s = String::new();
+    s.try_reserve_exact(path.len()).map_err(|_| ENOMEM)?;
+    s.push_str(path);
+    Ok(s)
 }
 
 fn area_of(path: &str) -> &str {
@@ -671,8 +677,7 @@ pub fn init() {
     let limit = ((total / 8 / PAGE) as usize).min(heap / 4 / 128).max(1024);
     let mut s = State {
         dev: d.disk,
-        names: BTreeMap::new(),
-        long: 0,
+        names: Names::new(),
         inodes: BTreeMap::new(),
         next_ino: 1,
         changes: Changes::new(),
@@ -758,11 +763,8 @@ impl State {
                 Kind::Link => continue,
             };
             let u = self.areas.entry(area.into()).or_default();
-            u.names += usize::from(path.contains('/'));
-            u.long += extra(&path);
-            self.long += extra(&path);
             u.pages += pages(row.len);
-            self.names.insert(path, node);
+            self.names.insert(&path, node, node == Node::Dir);
         }
         // Каталог удалённых нужен до первого удаления.
         if store.lookup(ROOT, GONE).is_err() {
@@ -795,8 +797,8 @@ impl State {
 /// область не займёт ([`State::capacity_for`]).
 pub fn open_area(area: &str, mib: u32, sharing: usize) -> Arc<str> {
     let _ = with(|s| {
-        if !s.names.contains_key(area) {
-            s.names.insert(area.into(), Node::Dir);
+        if !s.names.contains(area) {
+            s.names.insert(area, Node::Dir, true);
             s.changes.push(Change::Mkdir(area.into()));
         }
         let share = s.capacity() / sharing.max(1) as u64;
@@ -849,15 +851,10 @@ impl State {
 
     /// Код для имени, которого нет: файл вместо каталога в пути — ENOTDIR.
     fn missing(&self, path: &str) -> i64 {
-        let mut p = path;
-        while let Some(up) = parent(p) {
-            match self.names.get(up) {
-                Some(Node::File(_)) => return ENOTDIR,
-                Some(Node::Dir) => return ENOENT,
-                None => p = up,
-            }
+        match self.names.find(path) {
+            Err(Gone::NotDir) => ENOTDIR,
+            _ => ENOENT,
         }
-        ENOENT
     }
 
     /// Годится ли имя `path`. Перенос на него места не требует: прежнее имя
@@ -871,11 +868,11 @@ impl State {
         if !wsos_store::valid_path(path) {
             return Err(EINVAL);
         }
-        match parent(path).and_then(|p| self.names.get(p)) {
-            Some(Node::Dir) => {}
-            _ => return Err(self.missing(path)),
+        // Областей программы не заводят.
+        match path.contains('/') && self.names.has_parent(path).is_ok() {
+            true => Ok(()),
+            false => Err(self.missing(path)),
         }
-        Ok(())
     }
 
     /// Есть ли место ещё одному имени.
@@ -896,26 +893,14 @@ impl State {
         self.changes.has_room(area_of(path), areas, names, more)
     }
 
-    /// Занято мест под имена: одно на имя и ещё по длине.
+    /// Занято мест под имена ([`units`]).
     fn taken(&self) -> usize {
-        self.names.len() + self.long
+        units(self.names.total())
     }
 
-    /// Имя `path` появилось; [`State::lose_name`] — его не стало.
-    fn gain_name(&mut self, path: &str) -> Result<(), i64> {
-        self.long += extra(path);
-        let u = self.usage(path)?;
-        u.names += 1;
-        u.long += extra(path);
-        Ok(())
-    }
-
-    fn lose_name(&mut self, path: &str) -> Result<(), i64> {
-        self.long = self.long.saturating_sub(extra(path));
-        let u = self.usage(path)?;
-        u.names = u.names.saturating_sub(1);
-        u.long = u.long.saturating_sub(extra(path));
-        Ok(())
+    /// Мест у области `area`, без неё самой.
+    fn units_of(&self, area: &str) -> usize {
+        units(self.names.size(area)).saturating_sub(1)
     }
 
     /// До скольких имён всех программ заводит новые область `area`: обещанное
@@ -924,9 +909,9 @@ impl State {
     fn names_for(&self, area: &str, more: usize) -> usize {
         let others = || {
             let others = self.areas.iter().filter(move |(name, _)| name.as_str() != area);
-            others.map(|(_, u)| {
+            others.map(|(name, u)| {
                 let most = if u.max_pages > 0 { max_names() } else { 0 };
-                ((u.names + u.long) as u64, most as u64)
+                (self.units_of(name) as u64, most as u64)
             })
         };
         room::limit(
@@ -943,7 +928,7 @@ impl State {
 
     /// Прямые потомки каталога после имени `after`.
     fn child(&self, dir: &str, after: Option<&str>) -> Option<(String, Node)> {
-        wsos_files::child(&self.names, dir, after).map(|(name, n)| (name.into(), *n))
+        self.names.child(dir, after).map(|(name, n)| (name.into(), *n))
     }
 
     /// Имя файла снято: он живёт, пока открыт, и место до тех пор за
@@ -952,13 +937,13 @@ impl State {
         if !self.changes.takes_removal() {
             return Err(ENOMEM);
         }
+        let name = owned(path)?;
         let i = self.inode(ino)?;
         i.gone = true;
         let dead = i.dead();
-        if let Some((name, _)) = self.names.remove_entry(path) {
+        if self.names.remove(path).is_some() {
             self.changes.push(Change::Rename(name, gone_path(ino)));
         }
-        self.lose_name(path)?;
         if dead {
             self.discard(ino);
         }
@@ -1034,29 +1019,30 @@ pub fn child(dir: &str, after: Option<&str>) -> Option<(String, bool, u64)> {
 
 pub fn mkdir(path: &str) -> Result<(), i64> {
     with_names(|s| {
-        if s.names.contains_key(path) {
+        if s.names.contains(path) {
             return Err(EEXIST);
         }
         s.may_create(path)?;
         s.has_name(path)?;
-        s.names.insert(path.into(), Node::Dir);
+        s.names.insert(path, Node::Dir, true);
         s.changes.push(Change::Mkdir(path.into()));
-        s.gain_name(path)
+        Ok(())
     })?
 }
 
 impl State {
     fn rmdir(&mut self, path: &str) -> Result<(), i64> {
-        if self.child(path, None).is_some() {
+        if self.names.has_children(path) {
             return Err(ENOTEMPTY);
         }
         if !self.changes.takes_removal() {
             return Err(ENOMEM);
         }
-        if let Some((name, _)) = self.names.remove_entry(path) {
+        let name = owned(path)?;
+        if self.names.remove(path).is_some() {
             self.changes.push(Change::Rmdir(name));
         }
-        self.lose_name(path)
+        Ok(())
     }
 }
 
@@ -1070,9 +1056,10 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
     })?
 }
 
-/// Перенос в пределах одной области. Каталог, где имён больше [`room::MOVED`],
-/// — `EXDEV`: имена переносятся с закрытыми прерываниями, а программы на этот
-/// код копируют по файлу.
+/// Перенос в пределах одной области, каталога — за то же время, что и файла.
+/// Обходить имена приходится, только когда путь внутри, возможно, выйдет за
+/// предел длины; их больше [`room::MOVED`] — `EXDEV`: прерывания закрыты, а
+/// программы на этот код копируют по файлу.
 pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
     with_names(|s| {
         let Some(node) = s.names.get(from).copied() else {
@@ -1088,48 +1075,23 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
         if to.strip_prefix(from).is_some_and(|r| r.starts_with('/')) {
             return Err(EINVAL);
         }
-        let prefix = alloc::format!("{from}/");
-        let within = |s: &State| {
-            s.names
-                .range(prefix.clone()..)
-                .map(|(p, _)| p)
-                .take_while(|p| node == Node::Dir && p.starts_with(&prefix))
-                .take(room::MOVED)
-                .map(|p| (p.len(), to.len() + p.len() - from.len()))
-                .fold((0, 0, 0, 0, 0), |(n, sum, most, was, is), (old, new)| {
-                    // Мест сверх одного на имя — до переноса и после ([`extra`]).
-                    let (was, is) = (was + old / 256, is + new / 256);
-                    (n + 1, sum + old + new, new.max(most), was, is)
-                })
-        };
-        let (count, bytes, longest, was, is) = within(s);
-        let (was, is) = (was + extra(from), is + extra(to));
-        if count >= room::MOVED {
-            return Err(EXDEV);
+        match s.names.fits(from, to.len(), MAX_PATH, room::MOVED as u64) {
+            Some(true) => {}
+            Some(false) => return Err(ENAMETOOLONG),
+            None => return Err(EXDEV),
         }
-        if longest > MAX_PATH {
-            return Err(ENAMETOOLONG);
-        }
-        // Место — до первого изменения: имена каталога сразу есть и старые,
-        // и новые, а очередь получает ещё два.
-        let node_cost = size_of::<String>() * 2 + size_of::<Node>();
-        let more = bytes + count * node_cost + to.len() + 1024;
-        if !s.has_room(from, from.len() + to.len(), more) {
+        // Место — до первого изменения.
+        if !s.has_room(from, from.len() + to.len(), to.len() + 1024) {
             return Err(ENOSPC);
         }
         // Перенос в каталог с длинным именем удлиняет все имена.
-        if is > was && s.taken() + is - was > s.names_for(area_of(from), is - was) {
+        let mut all = s.names.total();
+        let grown = s.names.size(from).names * to.len().saturating_sub(from.len()) as u64;
+        all.bytes += grown;
+        let more = units(all).saturating_sub(s.taken());
+        if more > 0 && units(all) > s.names_for(area_of(from), more) {
             return Err(ENOSPC);
         }
-        let mut inside: Vec<String> = Vec::new();
-        inside.try_reserve_exact(count).map_err(|_| ENOMEM)?;
-        inside.extend(
-            s.names
-                .range(prefix.clone()..)
-                .map(|(p, _)| p)
-                .take(count)
-                .cloned(),
-        );
         match (node, target) {
             (_, None) => s.may_create(to)?,
             (Node::File(_), Some(Node::File(old))) => s.forget(to, old)?,
@@ -1137,17 +1099,9 @@ pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
             (Node::Dir, Some(Node::File(_))) => return Err(ENOTDIR),
             (Node::Dir, Some(Node::Dir)) => s.rmdir(to)?,
         }
-        for p in inside {
-            if let Some(n) = s.names.remove(&p) {
-                let moved = alloc::format!("{to}{}", &p[from.len()..]);
-                s.names.insert(moved, n);
-            }
+        if !s.names.rename(from, to) {
+            return Err(EIO);
         }
-        s.names.remove(from);
-        s.names.insert(to.into(), node);
-        s.long = (s.long + is).saturating_sub(was);
-        let u = s.usage(from)?;
-        u.long = (u.long + is).saturating_sub(was);
         s.changes.push(Change::Rename(from.into(), to.into()));
         Ok(())
     })?
@@ -1218,7 +1172,7 @@ pub fn status() -> String {
             let _ = writeln!(
                 out,
                 "  {name}: {} names, {} of {} MiB",
-                u.names,
+                s.names.size(name).names.saturating_sub(1),
                 mib(u.pages),
                 mib(u.max_pages)
             );
@@ -1354,9 +1308,8 @@ pub fn open(path: &str, create: bool, truncate: bool) -> Result<Handle, i64> {
                 s.next_ino += 1;
                 let i = Inode::new(area_of(path), crate::fs::now_ns());
                 s.inodes.insert(ino, i);
-                s.names.insert(path.into(), Node::File(ino));
+                s.names.insert(path, Node::File(ino), false);
                 s.changes.push(Change::Create(ino, path.into()));
-                s.gain_name(path)?;
                 ino
             }
         };

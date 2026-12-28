@@ -20,7 +20,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_store::{Error, Frozen, Kind, Need, Store};
 use wsos_tar as tar;
@@ -334,23 +333,11 @@ pub async fn export(area: Option<&str>, out: &mut impl Sink) -> Result<(), Failu
 
 // --- Загрузка -------------------------------------------------------------------
 
-/// Границы имён внутри каталога; `0` — знак, следующий за `/`.
-fn span(dir: &str) -> (Bound<String>, Bound<String>) {
-    (Bound::Excluded(format!("{dir}/")), Bound::Excluded(format!("{dir}0")))
-}
-
 impl State {
-    /// Последнее имя в границах [`span`]: вложенные идут после своего каталога.
-    fn last(&self, span: &(Bound<String>, Bound<String>)) -> Option<(String, Node)> {
-        let range = self.names.range::<String, _>((span.0.as_ref(), span.1.as_ref()));
-        range.into_iter().next_back().map(|(p, n)| (p.clone(), *n))
-    }
-
     /// Удаляет до `most` имён внутри каталога; `true` — остались ещё.
     fn purge(&mut self, dir: &str, most: usize) -> Result<bool, i64> {
-        let span = span(dir);
         for _ in 0..most {
-            match self.last(&span) {
+            match self.names.last(dir).map(|(path, node)| (path, *node)) {
                 Some((path, Node::File(ino))) => self.forget(&path, ino)?,
                 Some((path, Node::Dir)) => self.rmdir(&path)?,
                 None => return Ok(false),
@@ -361,8 +348,8 @@ impl State {
 
     /// Каталог загрузки.
     fn make_new(&mut self) {
-        if !self.names.contains_key(NEW) {
-            self.names.insert(NEW.into(), Node::Dir);
+        if !self.names.contains(NEW) {
+            self.names.insert(NEW, Node::Dir, true);
             self.changes.push(Change::Mkdir(NEW.into()));
         }
         let most = self.capacity();
@@ -372,7 +359,7 @@ impl State {
     /// Убирает до `most` имён каталога загрузки, а с последним — и его сам;
     /// `true` — остались ещё.
     pub(super) fn drop_new(&mut self, most: usize) -> Result<bool, i64> {
-        if !self.names.contains_key(NEW) {
+        if !self.names.contains(NEW) {
             return Ok(false);
         }
         if self.purge(NEW, most)? {
@@ -389,25 +376,22 @@ impl State {
         self.purge(area, usize::MAX)?;
         self.changes.push(Change::Rmdir(area.into()));
         let from = format!("{NEW}/{area}");
-        let (mut names, mut size) = (0, 0);
-        let loaded = span(&from);
-        while let Some((path, node)) = self.last(&loaded) {
-            if let Node::File(ino) = node {
-                let i = self.inode(ino)?;
+        self.names.remove(area);
+        let (mut size, mut walk) = (0, self.names.walk(&from, "").map_err(|_| super::ENOMEM)?);
+        while walk.step() {
+            if let Some(Node::File(ino)) = walk.node() {
+                let i = self.inodes.get_mut(ino).ok_or(super::EIO)?;
                 i.area = area.into();
                 size += pages(i.len);
             }
-            names += 1;
-            self.names.remove(&path);
-            self.names
-                .insert(format!("{area}{}", &path[from.len()..]), node);
         }
-        self.names.remove(&from);
+        if !self.names.rename(&from, area) {
+            return Err(super::EIO);
+        }
         self.changes.push(Change::Rename(from, area.into()));
         // Сверх загруженного — удалённые файлы, которые программа ещё держит
         // открытыми.
         let u = self.usage(area)?;
-        u.names = names;
         u.pages += size;
         Ok(())
     }
@@ -422,27 +406,31 @@ impl State {
         }
     }
 
-    /// Страниц у следующих [`NAMES`] имён в границах; начало границ сдвигается.
-    /// `None` — имён больше нет.
-    fn measure(&self, span: &mut (Bound<String>, Bound<String>)) -> Option<u64> {
-        let range = self.names.range::<String, _>((span.0.as_ref(), span.1.as_ref()));
-        let (mut size, mut end) = (0, None);
-        for (path, node) in range.take(NAMES) {
-            if let Node::File(ino) = node {
+    /// Страниц у следующих [`NAMES`] имён каталога `dir` после `after`; он
+    /// сдвигается. `None` — имён больше нет.
+    fn measure(&self, dir: &str, after: &mut String) -> Result<Option<u64>, i64> {
+        let mut walk = self.names.walk(dir, after).map_err(|_| super::ENOMEM)?;
+        let (mut size, mut some) = (0, false);
+        for _ in 0..NAMES {
+            if !walk.step() {
+                break;
+            }
+            some = true;
+            if let Some(Node::File(ino)) = walk.node() {
                 size += self.inodes.get(ino).map_or(0, |i| pages(i.len));
             }
-            end = Some(path);
+            after.clear();
+            after.push_str(walk.path());
         }
-        span.0 = Bound::Excluded(end?.clone());
-        Some(size)
+        Ok(some.then_some(size))
     }
 }
 
 /// Поместится ли загруженное в предел своей области.
 async fn allowed(area: &str) -> Result<(), String> {
     let failed = |e| explain(area, e);
-    let (mut size, mut rest) = (0, span(&format!("{NEW}/{area}")));
-    while let Some(more) = with(|s| s.measure(&mut rest)).map_err(failed)? {
+    let (mut size, dir, mut after) = (0, format!("{NEW}/{area}"), String::new());
+    while let Some(more) = with(|s| s.measure(&dir, &mut after)).and_then(|r| r).map_err(failed)? {
         size += more;
         crate::user::yield_now().await;
     }

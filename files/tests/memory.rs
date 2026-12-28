@@ -10,6 +10,7 @@ use wsos_files::{BLOCK, Disk, Error, MIN_BLOCKS, Refused, Store};
 /// всю машину; меньшие выделения прикрывает запас кучи ядра.
 struct Faulty;
 
+const MOST: u64 = 8192;
 const LARGE: usize = 16 * 1024;
 const NEVER: u64 = u64::MAX;
 
@@ -111,7 +112,7 @@ fn kept<R>(r: Result<R, Refused>) -> Option<R> {
 }
 
 fn names(s: &Store) -> Vec<String> {
-    s.iter().map(|(p, _)| p.into()).collect()
+    s.iter().map(|(p, _)| p).collect()
 }
 
 fn check(d: &mut Mem, s: &Store) {
@@ -140,13 +141,14 @@ fn every_large_allocation_may_fail() {
     check(&mut d, &s);
     let before = names(&s);
     let (_, failed) = until_done(|| {
-        let r = kept(s.rename("top", "new", false));
+        let r = kept(s.rename("top", "new", false, MOST));
         if r.is_none() {
             assert_eq!(names(&s), before);
         }
         r
     });
-    assert!(failed > 0);
+    // Перенос имён не копирует.
+    assert_eq!(failed, 0);
     until_done(|| done(s.commit(&mut d)));
     check(&mut d, &s);
 }

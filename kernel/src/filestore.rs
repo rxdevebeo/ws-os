@@ -58,8 +58,6 @@ const SETTLE_OLD_MS: u64 = 50;
 const PERIOD_MS: u64 = 1000;
 /// Куча на имя в каталоге: для отказа до предела [`wsos_files::MAX_NAMES`].
 const NAME_HEAP: u64 = 512;
-/// Кучи на перенос имени, кроме него самого: место в списке и в узле дерева.
-const NAME_NODE: u64 = 64;
 /// Больше неписанных изменений имён не держится: до фиксации — отказ. У каждой
 /// области — равная доля: чужие переименования её не займут.
 const QUEUE_MOST: u64 = 32 << 20;
@@ -145,6 +143,8 @@ fn refusal(r: Refused) -> i64 {
         Refused::NotEmpty => -39,
         Refused::Full => ENOSPC,
         Refused::Memory => ENOMEM,
+        // На этот код программы копируют по файлу.
+        Refused::Large => EXDEV,
     }
 }
 
@@ -246,7 +246,14 @@ pub fn init() {
     }
     let mut areas: BTreeMap<String, Usage> = BTreeMap::new();
     let (mut files, mut blocks) = (0u64, 0);
-    for (path, node) in store.iter() {
+    let Ok(mut walk) = store.walk("") else {
+        log!("files", "ERROR: {}: no memory for the names, not mounted", d.name);
+        return;
+    };
+    while walk.step() {
+        let (path, Some(node)) = (walk.path(), walk.node()) else {
+            break;
+        };
         let area = area_of(path);
         if !areas.contains_key(area) {
             areas.insert(area.into(), Usage::default());
@@ -677,15 +684,10 @@ pub fn lookup(path: &str) -> Result<Found, i64> {
 
 /// Код для имени, которого нет: файл вместо каталога в пути — ENOTDIR.
 fn missing(store: &Store, path: &str) -> i64 {
-    let mut p = path;
-    while let Some((up, _)) = p.rsplit_once('/') {
-        match store.get(up) {
-            Some(Node::File(_)) => return -20,
-            Some(Node::Dir) => return -2,
-            None => p = up,
-        }
+    match store.find(path) {
+        Err(wsos_files::Gone::NotDir) => -20,
+        _ => -2,
     }
-    -2
 }
 
 /// Ждёт файл, который программа уже записала, но ещё не закрыла: Bun
@@ -757,19 +759,27 @@ pub fn remove(path: &str, dir: bool) -> Result<(), i64> {
     })?
 }
 
-/// Перенос в пределах одной области. Каталог, где имён больше
-/// [`wsos_store::room::MOVED`], — `EXDEV`: имена переносятся с закрытыми
-/// прерываниями, а программы на этот код копируют по файлу.
+/// Перенос в пределах одной области, каталога — за то же время, что и файла.
+/// Обходить имена приходится, только когда путь внутри, возможно, выйдет за
+/// предел длины; их больше [`wsos_store::room::MOVED`] — `EXDEV`: прерывания
+/// закрыты, а программы на этот код копируют по файлу.
 pub fn rename(from: &str, to: &str, replace: bool) -> Result<(), i64> {
+    const MOST: u64 = wsos_store::room::MOVED as u64;
     with_names(from, |s| {
         let gone = s.store.get(to).is_some() && from != to;
-        // Имена каталога сразу есть и старые, и новые.
-        let moves = s.store.moves(from, wsos_store::room::MOVED);
-        let (count, bytes) = moves.ok_or(EXDEV)?;
-        let grown = count * to.len().saturating_sub(from.len()) as u64;
-        s.queue_fits(from, 2 * bytes + grown + count * NAME_NODE + 2 * to.len() as u64 + NAME_HEAP)?;
+        s.queue_fits(from, 2 * (from.len() + to.len()) as u64 + NAME_HEAP)?;
+        // В записи каталога на диск у имени полный путь, и вся она собирается
+        // в куче: одним переносом в глубину её не раздуть.
+        let names = s.store.size(from).names;
+        let grown = names * to.len().saturating_sub(from.len()) as u64;
+        if grown > 0 && names > MOST {
+            let all = s.store.size(area_of(from)).bytes + grown;
+            if all > s.usage(from)?.max_names as u64 * NAME_HEAP / 2 {
+                return Err(EXDEV);
+            }
+        }
         let file = s.doomed(to)?;
-        s.store.rename(from, to, replace).map_err(refusal)?;
+        s.store.rename(from, to, replace, MOST).map_err(refusal)?;
         if gone {
             s.dropped(to, file);
         }

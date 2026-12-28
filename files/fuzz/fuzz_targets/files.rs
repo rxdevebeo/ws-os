@@ -33,8 +33,8 @@ impl Disk for Mem {
 fn names(s: &Store) -> Vec<(String, Option<(u64, u64)>)> {
     s.iter()
         .map(|(p, n)| match n {
-            Node::Dir => (p.into(), None),
-            Node::File(f) => (p.into(), Some((f.id, f.size))),
+            Node::Dir => (p, None),
+            Node::File(f) => (p, Some((f.id, f.size))),
         })
         .collect()
 }
@@ -65,9 +65,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(Some(mut s)) = Store::mount(&mut disk) else {
         return;
     };
-    let first = s.iter().next().map(|(p, n)| (p.to_string(), *n == Node::Dir));
+    let first = s.iter().next().map(|(p, n)| (p, *n == Node::Dir));
     if let Some((p, dir)) = first {
-        let _ = s.rename(&p, "moved", true);
+        let _ = s.rename(&p, "moved", true, 8192);
         let _ = s.remove("moved", dir);
     }
     let mut draft = Draft::default();

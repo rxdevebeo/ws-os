@@ -1,0 +1,8 @@
+# Перенос каталога с тысячами имён в /files и /db (tools/test-rename-dir.sh).
+
+[program.app]
+command = ["/bin/bun", "/app/rename-dir.js"]
+profile = "bun"
+port = 3000
+files = true
+db = true

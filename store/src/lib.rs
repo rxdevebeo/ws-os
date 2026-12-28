@@ -26,6 +26,7 @@ extern crate alloc;
 mod commit;
 mod journal;
 pub mod head;
+pub mod names;
 pub mod pace;
 pub mod room;
 mod pages;
