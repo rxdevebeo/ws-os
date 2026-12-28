@@ -2097,6 +2097,10 @@ async fn run_thread(mut t: Thread) {
         let mut carried = None;
         // Вызов другого ядра, который продолжал CPU 0, мкс его времени.
         let mut resumed_us = 0;
+        // Путь к входу в программу на CPU 0, мкс: таблица страниц, FPU,
+        // предсказатель переходов. Программа, которая выходит каждые несколько
+        // микросекунд, тратила на него четверть времени мимо своего счёта.
+        let mut entry_us = 0;
         if !core::mem::take(&mut local) && prefer_ap && crate::smp::available() {
             let root = proc.space.lock().root();
             t.fpu.release(tid);
@@ -2156,6 +2160,8 @@ async fn run_thread(mut t: Thread) {
                 FsBase::write(x86_64::VirtAddr::new(t.ctx.fs_base));
                 t.fpu.activate(tid);
                 let user_start = crate::time::uptime_us();
+                // `now` — последний замер, и после него поток ничего не ждал.
+                entry_us = user_start.saturating_sub(now).min(cpu::USER_SPAN_MAX_US);
                 let steal_start = crate::steal::now_us();
                 crate::smp::bsp_in_user(true);
                 #[cfg(feature = "nvme-irq-test")]
@@ -2190,7 +2196,7 @@ async fn run_thread(mut t: Thread) {
                 (ran, us - stolen, 0)
             }
         };
-        charge_cpu(&mut t, user_us, (!on_ap).then_some(cpu::Source::User));
+        charge_cpu(&mut t, user_us + entry_us, (!on_ap).then_some(cpu::Source::User));
         if resumed_us != 0 {
             charge_cpu(&mut t, resumed_us, Some(cpu::Source::Syscall));
         }
@@ -2308,6 +2314,7 @@ async fn run_thread(mut t: Thread) {
                 t.deadline = None;
                 t.sig.shield(false);
                 let shared = proc.space.lock().take_wrote_shared();
+                let admitted = shared.is_some();
                 if let Some(owner) = shared {
                     let _wait = pressure::Wait::new(&proc.cpu.pressure.disk);
                     crate::volume::admit(&owner).await;
@@ -2318,7 +2325,11 @@ async fn run_thread(mut t: Thread) {
                     true => 0,
                     false => computing + spent.get(),
                 };
-                now = last.get().max(now);
+                now = match admitted {
+                    // Ожидание диска — не время процессора.
+                    true => crate::time::uptime_us(),
+                    false => last.get().max(now),
+                };
                 sig.calling(None, now);
                 if main {
                     let total = now - call_start;
