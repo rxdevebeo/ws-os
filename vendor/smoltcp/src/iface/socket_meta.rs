@@ -36,6 +36,8 @@ pub(crate) struct Meta {
     pub(crate) handle: SocketHandle,
     /// See [NeighborState](struct.NeighborState.html).
     neighbor_state: NeighborState,
+    /// WSOS: whose socket this is (`SocketSet::set_owner`).
+    pub(crate) owner: u32,
     /// WSOS: TCP socket has nothing to transmit before this moment (its
     /// `poll_at` after the last dispatch); `None` — dispatch on the next
     /// egress. Reset when the application or an incoming segment touches the

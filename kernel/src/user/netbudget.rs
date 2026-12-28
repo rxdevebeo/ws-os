@@ -196,6 +196,8 @@ impl New {
 
 pub struct NetBudget {
     name: String,
+    /// Номер счёта, не 0: чьи сокеты (`SocketSet::set_owner`).
+    pub id: u32,
     /// Счёт программы или задания манифеста.
     listed: bool,
     pub outbound: Rate,
@@ -266,8 +268,10 @@ pub fn for_policy(policy: &crate::apps::Policy) -> Arc<NetBudget> {
         match all.iter().find(|b| b.name == policy.name) {
             Some(b) => b.clone(),
             None => {
+                static LAST: AtomicU32 = AtomicU32::new(0);
                 let b = Arc::new(NetBudget {
                     name: policy.name.clone(),
+                    id: LAST.fetch_add(1, Ordering::Relaxed) + 1,
                     listed: policy.manifest.is_some() && !policy.is_http() && !policy.is_ssh(),
                     outbound: Rate::new(),
                     response: Rate::new(),

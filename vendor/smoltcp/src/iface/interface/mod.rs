@@ -847,6 +847,10 @@ impl Interface {
                 Ok(())
             };
 
+            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            {
+                self.inner.neighbor_cache.asker = item.meta.owner;
+            }
             let result = match &mut item.socket {
                 #[cfg(feature = "socket-raw")]
                 Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
@@ -906,6 +910,11 @@ impl Interface {
                     )
                 }),
             };
+
+            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            {
+                self.inner.neighbor_cache.asker = super::neighbor::NO_SOCKET;
+            }
 
             // WSOS: when this TCP socket has to be dispatched next.
             #[cfg(feature = "socket-tcp")]

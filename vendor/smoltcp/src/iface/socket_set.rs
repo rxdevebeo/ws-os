@@ -126,6 +126,15 @@ impl<'a> SocketSet<'a> {
         handle
     }
 
+    /// WSOS: whose socket `handle` is: every owner has its own places for
+    /// requests to neighbours that have not answered. 0 — nobody's in
+    /// particular, `u32::MAX` is taken.
+    pub fn set_owner(&mut self, handle: SocketHandle, owner: u32) {
+        if let Some(item) = self.item_mut(handle) {
+            item.meta.owner = owner;
+        }
+    }
+
     fn add_socket(&mut self, socket: Socket<'a>) -> SocketHandle {
         fn put<'a>(index: usize, slot: &mut SocketStorage<'a>, socket: Socket<'a>) -> SocketHandle {
             net_trace!("[{}]: adding", index);

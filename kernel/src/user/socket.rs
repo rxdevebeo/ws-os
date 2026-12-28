@@ -1070,7 +1070,9 @@ impl Socket {
             if !remote {
                 socket.set_syn_retry(tcp::LOCAL_SYN_RETRY);
             }
-            Some(n.sockets.add(socket))
+            let handle = n.sockets.add(socket);
+            n.sockets.set_owner(handle, net.id);
+            Some(handle)
         });
         let Some(handle) = handle else {
             return -ENETUNREACH;
@@ -1685,7 +1687,12 @@ impl Socket {
                 _ => Meter::Free,
             };
             // О готовности к записи сокет сообщает по последнему адресу.
-            *self.meter.lock() = meter.clone();
+            let last = core::mem::replace(&mut *self.meter.lock(), meter.clone());
+            if let Meter::Outbound(now) = &meter
+                && !matches!(&last, Meter::Outbound(b) if Arc::ptr_eq(b, now))
+            {
+                net::with(|n| n.sockets.set_owner(h, now.id));
+            }
             let local_port = with_udp(h, |s| s.endpoint().port);
             let program = owner.as_ref().map_or((0, ""), |p| (p.pid, p.name.as_str()));
             let id = crate::net::names::sending(program, local_port, dest, port, data);

@@ -1,9 +1,15 @@
 // Heads up! Before working on this file you should read, at least,
 // the parts of RFC 1122 that discuss ARP.
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec as SilentVec;
+#[cfg(not(feature = "alloc"))]
+use heapless::Vec as SilentVec;
 use heapless::LinearMap;
 
-use crate::config::{IFACE_MAX_ROUTE_COUNT, IFACE_NEIGHBOR_CACHE_COUNT};
+#[cfg(not(feature = "alloc"))]
+use crate::config::IFACE_MAX_ROUTE_COUNT;
+use crate::config::IFACE_NEIGHBOR_CACHE_COUNT;
 use crate::time::{Duration, Instant};
 use crate::wire::{HardwareAddress, IpAddress};
 
@@ -48,12 +54,30 @@ pub struct Cache {
     /// WSOS: addresses asked for and until when not to ask again. It was one
     /// moment for the whole cache: a request for one address held up the
     /// connections to every other for a second.
-    silent: LinearMap<IpAddress, Instant, { SILENT_COUNT + IFACE_NEIGHBOR_CACHE_COUNT + IFACE_MAX_ROUTE_COUNT }>,
+    #[cfg(feature = "alloc")]
+    silent: SilentVec<Silent>,
+    #[cfg(not(feature = "alloc"))]
+    silent: SilentVec<Silent, { SILENT_COUNT + IFACE_NEIGHBOR_CACHE_COUNT + IFACE_MAX_ROUTE_COUNT }>,
+    /// WSOS: on whose behalf the next lookups are (`SocketSet::set_owner`).
+    pub(crate) asker: u32,
 }
 
-/// WSOS: addresses with a request on the way, at most; further ones wait,
-/// except routers and those in the cache.
+/// WSOS: a request on the way, or a recent one.
+#[derive(Debug)]
+struct Silent {
+    addr: IpAddress,
+    until: Instant,
+    owner: u32,
+}
+
+/// WSOS: addresses with a request on the way, at most, for one owner; its
+/// further ones wait, except routers and those in the cache. The places are
+/// not shared: a program that sends to dead addresses would hold up the first
+/// connection of every other one.
 const SILENT_COUNT: usize = 16;
+
+/// WSOS: the owner of what the interface sends itself, in answer to a packet.
+pub(crate) const NO_SOCKET: u32 = u32::MAX;
 
 impl Cache {
     /// Minimum delay between discovery requests, in milliseconds.
@@ -66,7 +90,8 @@ impl Cache {
     pub fn new() -> Self {
         Self {
             storage: LinearMap::new(),
-            silent: LinearMap::new(),
+            silent: SilentVec::new(),
+            asker: NO_SOCKET,
         }
     }
 
@@ -180,14 +205,14 @@ impl Cache {
             return Answer::Found(hardware_addr);
         }
 
-        let waiting = |until: &Instant| timestamp < *until;
+        let waiting = |s: &&Silent| timestamp < s.until;
         // A router and an address that has answered before do not queue behind
         // the ones that never did: a program that sends to dead addresses would
         // cut the machine off its network.
         let known = router || self.storage.contains_key(protocol_addr);
-        if self.silent.get(protocol_addr).is_some_and(waiting)
-            || !known
-                && self.silent.values().filter(|until| waiting(until)).count() >= SILENT_COUNT
+        let mut asked = self.silent.iter().filter(waiting);
+        if asked.clone().any(|s| s.addr == *protocol_addr)
+            || !known && asked.by_ref().filter(|s| s.owner == self.asker).count() >= SILENT_COUNT
         {
             Answer::RateLimited
         } else {
@@ -198,14 +223,20 @@ impl Cache {
     /// WSOS: we asked for the address lately or have talked to it: an
     /// advertisement about any other one is ignored (RFC 4861 section 7.2.5).
     pub(crate) fn expects(&self, protocol_addr: &IpAddress) -> bool {
-        self.storage.contains_key(protocol_addr) || self.silent.contains_key(protocol_addr)
+        self.storage.contains_key(protocol_addr)
+            || self.silent.iter().any(|s| s.addr == *protocol_addr)
     }
 
     /// A request for `protocol_addr` went out.
     pub(crate) fn limit_rate(&mut self, protocol_addr: IpAddress, timestamp: Instant) {
-        self.silent.retain(|_, until| timestamp < *until);
-        // Room for every address `lookup` lets through: unknown and known ones.
-        let _ = self.silent.insert(protocol_addr, timestamp + Self::SILENT_TIME);
+        self.silent.retain(|s| timestamp < s.until && s.addr != protocol_addr);
+        // `lookup` bounds the length: the known addresses and `SILENT_COUNT`
+        // unknown ones for every owner.
+        let _ = self.silent.push(Silent {
+            addr: protocol_addr,
+            until: timestamp + Self::SILENT_TIME,
+            owner: self.asker,
+        });
     }
 
     pub(crate) fn flush(&mut self) {
@@ -401,6 +432,33 @@ mod test {
         assert_eq!(cache.lookup(&gateway, late), Answer::RateLimited);
         cache.fill(gateway, HADDR_A, late);
         assert_eq!(cache.lookup(&gateway, late), Answer::Found(HADDR_A));
+    }
+
+    /// WSOS: dead addresses of one owner take no places of another.
+    #[test]
+    fn test_owners_do_not_share_places() {
+        let mut cache = Cache::new();
+        let now = Instant::from_millis(0);
+        cache.asker = 1;
+        for i in 0..SILENT_COUNT as u8 {
+            let dead = IpAddress::v4(10, 0, 0, 100 + i);
+            assert_eq!(cache.lookup(&dead, now), Answer::NotFound);
+            cache.limit_rate(dead, now);
+        }
+        let new = IpAddress::v4(10, 0, 0, 200);
+        assert_eq!(cache.lookup(&new, now), Answer::RateLimited);
+        cache.asker = 2;
+        assert_eq!(cache.lookup(&new, now), Answer::NotFound);
+        cache.limit_rate(new, now);
+        // One request for an address is enough for all.
+        assert_eq!(cache.lookup(&new, now), Answer::RateLimited);
+        assert_eq!(cache.lookup(&IpAddress::v4(10, 0, 0, 100), now), Answer::RateLimited);
+        // The places come back with time, and the list does not grow.
+        cache.asker = 1;
+        let later = now + Cache::SILENT_TIME;
+        assert_eq!(cache.lookup(&new, later), Answer::NotFound);
+        cache.limit_rate(new, later);
+        assert_eq!(cache.silent.len(), 1);
     }
 
     #[test]
