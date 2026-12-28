@@ -419,6 +419,8 @@ class Lab:
                     conn.record(flags, seq, len(payload), False)
                     return
             conn.record(flags, seq, len(payload), True)
+            if flags & SYN:
+                conn.syn_options = body[20:(off >> 4) * 4]
             conn.segment(seq, ack, flags, payload)
 
     def ping(self, src, count, dst=None):
@@ -2140,6 +2142,50 @@ def synflood(lab):
     check(forged == 20 and "syn_cookies_ok" in final and final["syn_cookies_ok"] == burst_ok,
           "20 ACK с подобранным номером: все получили RST, ни одно соединение не открыто",
           f"подобранные ACK: RST {forged} из 20, принято по cookie +{final.get('syn_cookies_ok', 0) - burst_ok}")
+
+    # Два порта в режиме cookie, дальше флуд только на 8080: второй порт (22)
+    # обязан выйти из режима сам. До 28 декабря 2026 cookie считались по всем
+    # портам вместе, и чужой флуд держал его в режиме без конца. Видно по
+    # SYN-ACK: в cookie масштаба окна нет, обычный отвечает на предложенный.
+    def by_cookie_on(port):
+        """Отвечает ли порт номером-cookie; None — ответа нет."""
+        for _ in range(4):
+            c = lab.conn(lab.client(232), dport=port)
+            c.send_tcp(SYN, options=struct.pack("!BBHBBBB", 2, 4, 1460, 3, 3, 7, 1))
+            c.seq = (c.seq + 1) & 0xFFFFFFFF
+            lab.pump_until(lambda: c.rcv_nxt is not None or c.reset, 1.0)
+            lab.conns.pop((c.src, c.port), None)
+            if c.rcv_nxt is not None:
+                c.send_tcp(RST)
+                return b"\x03\x03" not in c.syn_options
+        return None
+
+    lab.pump(5.0)
+    calm = by_cookie_on(22)
+    lab.pump(0.5)
+    for i in range(16):
+        Conn(lab, lab.client(100 + i), random.randrange(1024, 65535), 65535, 22).syn()
+    lab.pump(0.5)
+    entered = by_cookie_on(22)
+    left = None
+    started = time.monotonic()
+    # Проба порта 22 сама получает cookie, а его пулу (8 сокетов) хватает
+    # одного за секунду, чтобы остаться в режиме: пробы редкие.
+    for _ in range(6):
+        until = time.monotonic() + 4.0
+        while time.monotonic() < until:
+            flood(100)
+            lab.pump(0.1)
+        if by_cookie_on(22) is False:
+            left = time.monotonic() - started
+            break
+    flood(100)
+    flooded = by_cookie_on(GUEST_PORT)
+    check(calm is False and entered is True, "порт 22: до флуда обычный SYN-ACK, под флудом — cookie",
+          f"порт 22: cookie до флуда — {calm}, под флудом — {entered}")
+    check(left is not None and flooded is True,
+          f"порт 22 вышел из режима cookie за {left or 0:.0f} с, пока флуд держит в нём 8080",
+          f"порт 22 вышел из режима: {left is not None}; 8080 в режиме: {flooded}")
     return 1 if failures else 0
 
 

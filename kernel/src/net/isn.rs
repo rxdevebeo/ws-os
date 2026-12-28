@@ -17,6 +17,7 @@
 
 use crate::sync::IrqMutex;
 use crate::{rng, time};
+use alloc::collections::BTreeMap;
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use smoltcp::wire::{IpAddress, IpEndpoint};
@@ -84,6 +85,14 @@ static LAST_COOKIE_US: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 static ISSUED: [core::sync::atomic::AtomicU64; 1024] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
 
+/// Сколько cookie выдал каждый порт с загрузки: по этому счёту порт решает,
+/// кончился ли его флуд. Записей не больше, чем портов, выдававших cookie.
+static SENT: IrqMutex<BTreeMap<u16, u64>> = IrqMutex::new("syn cookies sent", BTreeMap::new());
+
+pub fn cookies_sent(port: u16) -> u64 {
+    SENT.lock().get(&port).copied().unwrap_or(0)
+}
+
 /// `salt` — счётчик времени и номер MSS: подменить MSS в номере нельзя.
 /// Ключ четвёрки выводится из секрета и данных SYN отдельным блоком.
 fn cookie_hash(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, salt: u32) -> u32 {
@@ -117,6 +126,7 @@ fn cookie_make(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, mss: u16)
     let idx = COOKIE_MSS.iter().rposition(|&m| m <= mss).unwrap_or(0) as u32;
     let t = (time::uptime_us() / 1_000_000 / COOKIE_PERIOD_S) as u32;
     crate::metrics::SYN_COOKIES_SENT.inc();
+    *SENT.lock().entry(local.port).or_insert(0) += 1;
     ISSUED[usize::from(local.port / 64)].fetch_or(
         1 << (local.port % 64),
         core::sync::atomic::Ordering::Relaxed,
@@ -214,6 +224,7 @@ mod tests {
             issued.store(0, Ordering::Relaxed);
         }
         LAST_COOKIE_US.store(0, Ordering::Relaxed);
+        SENT.lock().clear();
         guard
     }
 
@@ -357,6 +368,11 @@ mod tests {
         crate::net::tcp::set_cookie_ports(&[443, 8443]);
         assert_eq!(cookie_make(v4([10, 0, 0, 1], 8443), remote, client_isn, 1460), None);
         assert!(!issued(8443));
+
+        // У каждого порта свой счёт.
+        crate::net::tcp::set_cookie_ports(&[443, 22]);
+        assert!(cookie_make(v4([10, 0, 0, 1], 22), remote, client_isn, 1460).is_some());
+        assert_eq!((cookies_sent(443), cookies_sent(22), cookies_sent(8443)), (9, 1, 0));
 
         // На нулевом времени LAST_COOKIE_US не остаётся нулём.
         crate::net::tcp::set_cookie_ports(&[443]);

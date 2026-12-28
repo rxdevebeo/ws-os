@@ -471,8 +471,8 @@ struct Pool {
     /// одна задача приёма на порт, обработчик — на соединение). Без счёта
     /// свободный обработчик — тот, кто ждёт в `accept` (`waiting`).
     free_handlers: usize,
-    /// Режим SYN cookies: с какого времени и с какого числа выданных cookie
-    /// идёт счёт, не кончился ли флуд ([`update_cookie_mode`]).
+    /// Режим SYN cookies: с какого времени и с какого числа cookie, выданных
+    /// портом, идёт счёт, не кончился ли флуд ([`update_cookie_mode`]).
     cookies_since: (u64, u64),
 }
 
@@ -1578,8 +1578,8 @@ fn evict_half_open_of(pool: &mut Pool, i: usize, n: &mut net::Net) {
 /// номером-cookie (`net/isn.rs`) и сокета не занимает: честный клиент
 /// заканчивает рукопожатие и без места в пуле, и его ACK занимает свободный
 /// сокет. Режим снимается, когда полуоткрытых меньше восьмой части (без
-/// дрожания на границе), а cookie за секунду выдано меньше восьмой части пула:
-/// полуоткрытых в этом режиме не прибавляется, хотя флуд идёт. Читает
+/// дрожания на границе), а cookie за секунду порт выдал меньше восьмой части
+/// пула: полуоткрытых в этом режиме не прибавляется, хотя флуд идёт. Читает
 /// хук smoltcp во время опроса сети — без захвата `POOLS`.
 static COOKIE_PORTS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 
@@ -1592,7 +1592,7 @@ fn update_cookie_mode(pool: &mut Pool, now: u64) {
     let size = pool.entries.len();
     if !on && pool.half_open * 4 >= size && pool.half_open > 0 {
         word.fetch_or(bit, Ordering::Relaxed);
-        pool.cookies_since = (now, metrics::SYN_COOKIES_SENT.get());
+        pool.cookies_since = (now, super::isn::cookies_sent(pool.port));
         metrics::SYN_COOKIE_MODE.inc();
         log!(
             "net",
@@ -1602,8 +1602,7 @@ fn update_cookie_mode(pool: &mut Pool, now: u64) {
             size
         );
     } else if on && pool.half_open * 8 < size {
-        // Счёт общий на все порты: флуд на соседний лишь продлит режим.
-        let sent = metrics::SYN_COOKIES_SENT.get();
+        let sent = super::isn::cookies_sent(pool.port);
         let (since, before) = pool.cookies_since;
         if (sent - before) * 8 >= size as u64 {
             pool.cookies_since = (now, sent);
