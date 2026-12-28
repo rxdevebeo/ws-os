@@ -29,4 +29,28 @@ log_lacks "WARNING: calm: [0-9]*% of its CPU" || fail "сигнал о calm"
 [[ $(grep -ac "crashes in 24 hours" "$log") == 1 ]] || fail "сигнал о падениях повторяется"
 echo "ok   7 падений за сутки — сигнал один"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-true
+
+# Перезагрузка счёт за сутки не обнуляет: он на томе.
+kill -9 "$qemu"
+wait "$qemu" 2>/dev/null || true
+data=out/test-load-signal-data.img
+manifest=out/test-load-signal.toml
+rm -f "$data"
+truncate -s 256M "$data"
+{ echo "volume = true"; cat manifests/load-signal.toml; } >"$manifest"
+export MANIFEST=$manifest DATA_DISK=$data
+falls() { grep -ac "faller\[[0-9]*\]: exited with code" "$log" || true; }
+start_server load-signal
+trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
+for ((i = 0; i < 200 && $(falls) < 4; i++)); do sleep 1; done
+sleep 2 # запись на том
+before=$(falls)
+((before >= 4 && before < 7)) || fail "падений до сброса: $before (ждали 4–6)"
+kill -9 "$qemu"
+wait "$qemu" 2>/dev/null || true
+start_server load-signal
+trap 'kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || true' EXIT
+wait_log "WARNING: faller: 7 crashes in 24 hours" 200
+# Лог отстаёт от событий: строка о следующем падении может уже быть.
+((before + $(falls) <= 8)) || fail "сигнал позже седьмого падения: $before до сброса, $(falls) после"
+echo "ok   сброс машины счёт за сутки не обнулил: $before падений до него, сигнал — после $(falls)-го"

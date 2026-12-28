@@ -15,10 +15,12 @@
 //! `/.well-known/acme-challenge/` (`domains.rs`). `tls renew СЕРВЕР` с
 //! консоли выпускает сертификат заново и будит клиента сигналом SIGHUP.
 
+use crate::daily::{Daily, Now};
 use crate::sync::IrqMutex;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_manifest::server::{Certificate, Name};
 
 /// Каталог по умолчанию (`acme_directory` манифеста меняет его).
@@ -29,11 +31,16 @@ pub const RENEW_DAYS: i64 = 30;
 /// Пауза после отказа ядра поставить выпущенный пакет: 1 час, удваивается
 /// до суток (FAILURES В2: клиент выпускал снова через 10 минут, и лимит
 /// Let's Encrypt — 5 одинаковых сертификатов в неделю — кончался за час).
-const REFUSED_WAIT_US: u64 = 3600 * 1_000_000;
-const REFUSED_WAIT_MAX_US: u64 = 24 * 3600 * 1_000_000;
+const REFUSED_WAIT_S: i64 = 3600;
+const REFUSED_WAIT_MAX_S: i64 = 24 * 3600;
 /// Сдач клиента по серверу за сутки, после которых — ожидание.
 const MAX_SUBMITS_DAY: usize = 3;
-const DAY_US: u64 = 24 * 3600 * 1_000_000;
+/// Счёт сдач и отказов — на томе: сервер, который перезагружается, пока ядро
+/// отвергает сертификат, исчерпал бы недельный предел УЦ.
+const SUBMITS_FILE: &str = "acme-submits";
+const REFUSED_FILE: &str = "acme-refused";
+/// Прочитан ли счёт прошлых загрузок: до этого не выпускать.
+static LOADED: AtomicBool = AtomicBool::new(false);
 const SIGHUP: u32 = 1;
 
 struct State {
@@ -41,11 +48,11 @@ struct State {
     forced: Vec<String>,
     /// Итог последней сдачи по серверу.
     results: Vec<(String, String)>,
-    /// Отказы подряд по серверу: (сервер, число, не выпускать до, мкс с
-    /// загрузки).
-    refused: Vec<(String, u32, u64)>,
-    /// Время сдач по серверу за последние сутки.
-    submits: Vec<(String, u64)>,
+    /// Отказы подряд по серверу: (сервер, число, не выпускать до, секунд от
+    /// включения).
+    refused: Vec<(String, u32, i64)>,
+    /// Сдачи по серверу за последние сутки.
+    submits: Daily,
     /// Серверы, чья сдача ещё ставится.
     busy: Vec<String>,
 }
@@ -56,29 +63,88 @@ static STATE: IrqMutex<State> = IrqMutex::new(
         forced: Vec::new(),
         results: Vec::new(),
         refused: Vec::new(),
-        submits: Vec::new(),
+        submits: Daily::new(MAX_SUBMITS_DAY),
         busy: Vec::new(),
     },
 );
 
 impl State {
-    /// До какого времени серверу не выпускать (отказы, предел сдач в сутки).
-    fn wait_until(&self, server: &str, now: u64) -> Option<u64> {
+    /// До какого времени серверу не выпускать (отказы, предел сдач в сутки),
+    /// секунд от включения.
+    fn wait_until(&self, server: &str, now: Now) -> Option<i64> {
         let refused = self
             .refused
             .iter()
             .find(|(s, _, _)| s == server)
             .map(|&(_, _, t)| t)
-            .filter(|&t| t > now);
-        let recent: Vec<u64> = self
-            .submits
-            .iter()
-            .filter(|(s, t)| s == server && now.saturating_sub(*t) < DAY_US)
-            .map(|&(_, t)| t)
-            .collect();
-        let capped = (recent.len() >= MAX_SUBMITS_DAY)
-            .then(|| recent.iter().min().copied().unwrap_or(now) + DAY_US);
+            .filter(|&t| t > now.up);
+        let capped = (self.submits.count(server, now) >= MAX_SUBMITS_DAY)
+            .then(|| self.submits.first(server, now).unwrap_or(now.up) + crate::daily::DAY_S);
         refused.max(capped)
+    }
+
+    /// Отказы для файла на томе: «UTC число сервер».
+    fn render_refused(&self, now: Now) -> Vec<u8> {
+        let mut t = String::new();
+        for (server, n, until) in &self.refused {
+            let _ = writeln!(t, "{} {n} {server}", now.to_unix(*until));
+        }
+        t.into_bytes()
+    }
+
+    fn restore_refused(&mut self, data: &[u8], now: Now) {
+        for line in String::from_utf8_lossy(data).lines() {
+            let mut parts = line.splitn(3, ' ');
+            let (Some(Ok(until)), Some(Ok(n)), Some(server)) = (
+                parts.next().map(str::parse::<i64>),
+                parts.next().map(str::parse::<u32>),
+                parts.next(),
+            ) else {
+                continue;
+            };
+            // Часы ушли назад — ждать не дольше наибольшей паузы.
+            let left = until.saturating_sub(now.unix).clamp(0, REFUSED_WAIT_MAX_S);
+            self.refused.push((server.into(), n, now.up + left));
+        }
+    }
+}
+
+/// Счёт прошлых загрузок — с тома. До ключа хранилища файл не проверить.
+pub fn init() {
+    if !crate::vaultkey::locked() {
+        return load();
+    }
+    crate::executor::spawn(async {
+        while crate::vaultkey::locked() {
+            crate::timer::sleep_ms(500).await;
+        }
+        load();
+    });
+}
+
+fn load() {
+    let submits = crate::volume::kernel_file(SUBMITS_FILE);
+    let refused = crate::volume::kernel_file(REFUSED_FILE);
+    let mut st = STATE.lock();
+    if let Some(data) = submits {
+        st.submits.restore(&data);
+    }
+    if let Some(data) = refused {
+        st.restore_refused(&data, Now::read());
+    }
+    LOADED.store(true, Ordering::Release);
+}
+
+/// Без тома счёт — до перезагрузки.
+async fn save() {
+    let submits = || STATE.lock().submits.render(Now::read());
+    let refused = || STATE.lock().render_refused(Now::read());
+    let files: [(&str, &(dyn Fn() -> Vec<u8> + Sync)); 2] =
+        [(SUBMITS_FILE, &submits), (REFUSED_FILE, &refused)];
+    if crate::volume::mounted()
+        && let Err(e) = crate::volume::write_kernel_files(&files).await
+    {
+        log!("acme", "the count of issued certificates is not saved on the volume (error {e})");
     }
 }
 
@@ -123,7 +189,7 @@ pub fn status_text() -> String {
         .unwrap_or(LETS_ENCRYPT);
     let mut t = alloc::format!("directory {directory}\n");
     let st = STATE.lock();
-    let now = crate::time::uptime_us();
+    let now = Now::read();
     for (server, names) in servers() {
         let forced = st.forced.contains(&server);
         let due = forced || crate::tls::acme_due(&server, RENEW_DAYS);
@@ -131,7 +197,7 @@ pub fn status_text() -> String {
         // `tls renew` с консоли — решение владельца, ожидание не действует.
         let state = match (due, st.wait_until(&server, now)) {
             // Сертификат на томе есть, но пока закрыт: новый не нужен.
-            _ if crate::vaultkey::locked() => "wait",
+            _ if crate::vaultkey::locked() || !LOADED.load(Ordering::Acquire) => "wait",
             // Часы ещё не выставлены: любой сертификат выглядел бы ещё не
             // действующим, и клиент зря потратил бы выпуск из предела УЦ.
             (true, _) if !crate::clock::plausible() => "wait",
@@ -168,20 +234,24 @@ pub fn submit(text: &str) -> Result<(), ()> {
     }
     let server = String::from(server);
     {
-        let now = crate::time::uptime_us();
+        let now = Now::read();
         let mut st = STATE.lock();
-        st.submits.retain(|(_, t)| now.saturating_sub(*t) < DAY_US);
         // `tls renew` с консоли снимает ожидание и здесь, на одну сдачу: клиент
         // уже видел `due` и выпустил сертификат — отказ выбросил бы его.
         let forced = st.forced.contains(&server);
-        if st.busy.contains(&server) || (!forced && st.wait_until(&server, now).is_some()) {
+        if !LOADED.load(Ordering::Acquire)
+            || st.busy.contains(&server)
+            || (!forced && st.wait_until(&server, now).is_some())
+        {
             return Err(());
         }
-        st.submits.push((server.clone(), now));
+        st.submits.add(&server, now);
         st.busy.push(server.clone());
     }
     let bundle = String::from(bundle);
     crate::executor::spawn(async move {
+        // До установки: сбой посреди неё сдачу не забывает.
+        save().await;
         let r = crate::tls::set_acme(&server, &bundle).await;
         let line = match &r {
             Ok(out) => {
@@ -211,18 +281,18 @@ pub fn submit(text: &str) -> Result<(), ()> {
         st.refused.retain(|(s, _, _)| *s != server);
         if r.is_err() {
             let n = count + 1;
-            let wait = REFUSED_WAIT_US
-                .saturating_mul(1 << (n - 1).min(8))
-                .min(REFUSED_WAIT_MAX_US);
+            let wait = (REFUSED_WAIT_S << (n - 1).min(8)).min(REFUSED_WAIT_MAX_S);
             st.refused
-                .push((server.clone(), n, crate::time::uptime_us() + wait));
+                .push((server.clone(), n, Now::read().up + wait));
             log!(
                 "acme",
                 "{server}: no new issue for {} min ({n} refused in a row)",
-                wait / 60_000_000
+                wait / 60
             );
         }
         st.results.push((server, line));
+        drop(st);
+        save().await;
     });
     Ok(())
 }
@@ -230,15 +300,18 @@ pub fn submit(text: &str) -> Result<(), ()> {
 /// Строки для команды `tls`: итоги сдач клиента.
 pub fn results_text() -> String {
     let mut t = String::new();
-    let now = crate::time::uptime_us();
+    let servers = servers();
+    let now = Now::read();
     let st = STATE.lock();
-    for (s, r) in st.results.iter() {
-        let _ = writeln!(t, "acme {s}: {r}");
+    for (s, _) in &servers {
+        if let Some((_, r)) = st.results.iter().find(|(n, _)| n == s) {
+            let _ = writeln!(t, "acme {s}: {r}");
+        }
         if let Some(until) = st.wait_until(s, now) {
             let _ = writeln!(
                 t,
                 "acme {s}: next issue in {} min at the earliest",
-                until.saturating_sub(now) / 60_000_000 + 1
+                (until - now.up) / 60 + 1
             );
         }
     }
@@ -260,7 +333,10 @@ pub fn network_changed() {
 /// Часы переведены: отказы до этого (сертификат «ещё не действует», TLS до УЦ
 /// не проверяется) — из-за них. Счёт отказов — заново, клиент повторяет сразу.
 pub fn clock_stepped() {
-    STATE.lock().refused.clear();
+    let had = !core::mem::take(&mut STATE.lock().refused).is_empty();
+    if had {
+        crate::executor::spawn(save());
+    }
     let Some(name) = client() else { return };
     if let Some(p) = crate::user::find_process(name) {
         crate::user::post_signal(&p, SIGHUP);

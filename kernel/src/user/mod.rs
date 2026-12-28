@@ -360,6 +360,49 @@ const CRASH_DAY_US: u64 = 24 * 3600 * 1_000_000;
 /// Последние падения за сутки; у каждой программы — не больше
 /// [`CRASH_DAY_COUNT`].
 static CRASHES: IrqMutex<alloc::vec::Vec<Crash>> = IrqMutex::new("crashes", alloc::vec::Vec::new());
+/// Число падений за сутки — и прошлых загрузок: программа, которая роняет
+/// машину или перезагружается вместе с ней, иначе не дошла бы до
+/// предупреждения.
+static CRASH_DAYS: IrqMutex<crate::daily::Daily> =
+    IrqMutex::new("crash days", crate::daily::Daily::new(CRASH_DAY_COUNT));
+const CRASH_FILE: &str = "crashes";
+/// Запись счёта уже идёт или ждёт: частые падения не ставят её в очередь.
+static CRASH_SAVE: AtomicBool = AtomicBool::new(false);
+
+/// Счёт прошлых загрузок — с тома.
+pub fn load_crashes() {
+    if !crate::volume::mounted() {
+        return;
+    }
+    crate::executor::spawn(async {
+        // До ключа хранилища файл не проверить.
+        while crate::vaultkey::locked() {
+            crate::timer::sleep_ms(500).await;
+        }
+        if let Some(data) = crate::volume::kernel_file(CRASH_FILE) {
+            CRASH_DAYS.lock().restore(&data);
+        }
+    });
+}
+
+fn save_crashes() {
+    if !crate::volume::mounted()
+        || crate::vaultkey::locked()
+        || CRASH_SAVE.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    crate::executor::spawn(async {
+        // Без тома или на полном счёт — до перезагрузки.
+        let _ = crate::volume::write_kernel_file(CRASH_FILE, || {
+            CRASH_SAVE.store(false, Ordering::Release);
+            CRASH_DAYS.lock().render(crate::daily::Now::read())
+        })
+        .await;
+        CRASH_SAVE.store(false, Ordering::Release);
+    });
+}
+
 /// Программы, которые падали и до идущей пробы выпуска ([`trial_begins`]).
 static CRASHED_BEFORE: IrqMutex<alloc::vec::Vec<&'static str>> =
     IrqMutex::new("crashed before the trial", alloc::vec::Vec::new());
@@ -432,10 +475,17 @@ pub fn crashed_lately(within_us: u64) -> alloc::vec::Vec<(&'static str, u64)> {
 /// Падение `name`: ввело ли оно программу в цикл падений и стало ли за
 /// сутки [`CRASH_DAY_COUNT`]-м.
 fn note_crash(name: &'static str, generation: Option<u32>, now: u64) -> (bool, bool) {
+    let day = {
+        let mut days = CRASH_DAYS.lock();
+        let at = crate::daily::Now::read();
+        let day = days.count(name, at) + 1;
+        days.add(name, at);
+        day
+    };
+    save_crashes();
     let mut c = CRASHES.lock();
     c.retain(|c| now.saturating_sub(c.at_us) < CRASH_DAY_US);
-    let day = c.iter().filter(|c| c.name == name).count() + 1;
-    if day > CRASH_DAY_COUNT
+    if c.iter().filter(|c| c.name == name).count() >= CRASH_DAY_COUNT
         && let Some(i) = c.iter().position(|c| c.name == name)
     {
         c.remove(i);

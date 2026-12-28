@@ -51,6 +51,7 @@ mod config;
 mod configs;
 mod console;
 mod crash;
+mod daily;
 mod domains;
 mod drivers;
 mod envset;

@@ -14,6 +14,7 @@
 #     tls renew blog — отказ (у blog нет ACME);
 #   - после перезагрузки сертификат — с тома, нового выпуска нет, ключ
 #     учётной записи сохранён в /data/acme;
+#   - три сдачи за сутки, две перезагрузки: четвёртого выпуска нет;
 #   - часы на 3 дня позади (сертификат УЦ «ещё не действует»), выпуск
 #     срывается; часы сверены — клиент повторяет сразу, а не через свою паузу.
 set -euo pipefail
@@ -172,6 +173,34 @@ wait_log "wsos-acme: HTTP-01 on" 60 || fail "клиент ACME не запуст
 sleep 3
 [[ $(count "issued shop.test") == 2 ]] || fail "после перезагрузки выпуск заново: $(tr '\n' ' ' <"$mock/events")"
 ok "после перезагрузки сертификат с тома, без нового выпуска"
+
+# --- Предел сдач в сутки и перезагрузка -----------------------------------------
+# Штатно: после трёх сбросов за час ядро не запускает программы.
+again() {
+    console reboot now </dev/null >/dev/null 2>&1 || true
+    for ((i = 0; i < 120; i++)); do
+        kill -0 $qemu 2>/dev/null || break
+        sleep 1
+    done
+    kill -9 $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    cp "$log" "$log.$1"
+    start_server acme
+    trap cleanup EXIT
+}
+out=$(console tls reset shop) || fail "tls reset shop: $out"
+again reset1
+wait_log "acme: shop: certificate installed" 240 || fail "третья сдача за сутки не принята: $(grep -a acme "$log" | tail -5 | tr '\n' ' ')"
+[[ $(count "issued shop.test") == 3 ]] || fail "третий выпуск: $(tr '\n' ' ' <"$mock/events")"
+sleep 2 # запись на том
+out=$(console tls reset shop) || fail "второй tls reset shop: $out"
+again reset2
+wait_log "wsos-acme: HTTP-01 on" 60 || fail "клиент ACME не запустился"
+sleep 15
+[[ $(count "issued shop.test") == 3 ]] || fail "перезагрузка обнулила предел сдач: $(tr '\n' ' ' <"$mock/events")"
+out=$(console tls)
+grep -q "acme shop: next issue in 14[0-9][0-9] min" <<<"$out" || fail "tls не называет срок: $out"
+ok "предел трёх сдач в сутки пережил перезагрузки, tls называет срок"
 
 # --- Часы позади ----------------------------------------------------------------
 console reboot now </dev/null >/dev/null 2>&1 || true

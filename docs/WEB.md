@@ -91,6 +91,9 @@ root = "/app/public"
   the check goes over HTTP.
 - Certificates are kept on the volume and renewed 30 days before the end. After a
   failure the client tries again, from 15 minutes up to a day apart.
+- A server takes three new certificates a day at most, also across restarts, so that
+  it does not use up the weekly limit of Let's Encrypt. `ssh HOST tls` shows when the
+  next one is possible; `tls renew` does not wait.
 - Wildcard names are not issued this way: they need a DNS check. Issue such a
   certificate elsewhere and set it by hand.
 

@@ -60,6 +60,8 @@ pub mod testing {
 pub mod blk_lengths;
 #[path = "../../kernel/src/cache.rs"]
 pub mod cache;
+#[path = "../../kernel/src/daily.rs"]
+pub mod daily;
 #[path = "../../kernel/src/volume/listed.rs"]
 pub mod volume_listed;
 /// Части хранилищ, которые не зависят от диска и страниц.

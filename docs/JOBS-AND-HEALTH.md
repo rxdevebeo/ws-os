@@ -116,7 +116,7 @@ ready = "/ready"
 | --- | --- |
 | A program with a port ended for any reason | Starts it again |
 | A program without a port failed | Starts it again, unless `restart = false` |
-| It crashes repeatedly | The pauses grow; 5 crashes in 10 minutes are a crash loop: a warning, and a release on trial is cancelled |
+| It crashes repeatedly | The pauses grow; 5 crashes in 10 minutes are a crash loop: a warning, and a release on trial is cancelled. 20 crashes in 24 hours give a warning too; with a volume, a restart of the machine does not reset this count |
 | The machine crashed | Reboots and keeps the report: `ssh HOST boot crash` |
 | The machine crashes again and again | Recovery mode: programs are off, the console works. First it goes back to the previous release, then tries the programs again after 1, 5 and 30 minutes |
 
