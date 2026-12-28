@@ -155,6 +155,8 @@ refused ok append /etc/motd patched-by-app
 refused ok create /etc/new
 [[ $(fsop read /etc/motd) == *patched-by-app ]] || fail "своя копия /etc: $(fsop read /etc/motd)"
 [[ $(fsop list /etc) == *new* ]] || fail "readdir своей копии /etc"
+# Прежняя может ещё заполнять память: её строка — первая из двух.
+wait_log "victim: rss" 90 || fail "victim не заполнила память"
 console restart victim >/dev/null || fail "restart victim"
 wait_log "victim: rss" 90 2 || fail "victim не перезапустилась"
 grep -q patched <<<"$(grep -a "victim: rss" "$log")" && fail "правка app дошла до victim"
