@@ -14,7 +14,7 @@ TIMEOUT=${TIMEOUT:-120}
 url=http://127.0.0.1:$HOST_PORT
 
 fail() {
-    echo "FAIL $test_name: $*, лог: $log"
+    echo "FAIL ${test_name:-$0}: $*, лог: ${log:-ещё нет}"
     exit 1
 }
 # Команда без `|| fail` под set -e обрывает тест без слов: назвать её.
@@ -53,6 +53,11 @@ start_server() {
     test_name=$1
     local img=${2:-out/test-$test_name.img}
     log=out/test-$test_name.log
+    # Не соберётся образ — обработчик выхода теста позовёт `kill $qemu` и
+    # `wait $qemu`: на слове они отвечают ошибкой, а с пустым значением `wait`
+    # ждал бы все фоновые процессы. Раньше нельзя: по незаданному qemu тесты
+    # узнают первый запуск.
+    qemu=${qemu:-none}
     # Тесты под NAT QEMU читают /metrics по HTTP: тестовая сборка и при
     # PROFILE=release, если тест не задал иное.
     if [[ -z ${2:-} ]]; then
