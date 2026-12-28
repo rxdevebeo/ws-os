@@ -19,6 +19,13 @@ def corrupt(to, pick, *edits):
     """Копия кадра с правками (место, XOR), не больше четырёх."""
     out = bytes([7 | to, pick, len(edits) - 1])
     return out + b"".join(bytes([at & 255, at >> 8, x]) for at, x in edits)
+# Поле на границе (`aimed`): номер у начала окна, у его края, конец кадра у
+# края; подтверждение у начала неподтверждённого и у конца отправленного; окно,
+# MSS и масштаб окна в SYN.
+NEXT, EDGE, TAIL, ACKED, SENT, WINDOW, MSS, SCALE = range(8)
+BARE, RST, FIN, SYN = 8, 0x10, 0x20, 0x30
+def aim(to, kind, near=0, pick=0, instead=False):
+    return bytes([8 | to | (FLAG if instead else 0), pick, kind, near & 255])
 def foreign(to, v6, body): return bytes([9 | to | (FLAG if v6 else 0), len(body)]) + body
 def send(who, i, n): return bytes([11 | who, i, n // 32])
 def close(i): return bytes([12 | UP, i])
@@ -82,6 +89,28 @@ def scenarios(v6):
         + wait(1500) + trip(2) + set_mode(UP, 0, mode()) + wait(1500) + trip(2)
     yield "silence", start + set_mode(0, 0, mode(keep=1)) + set_mode(UP, 0, mode(keep=1)) + serve(4096) \
         + drop(0) * 4 + wait(3000) + trip(3)
+    # RST рядом с точным номером и у края окна соединения не рвёт. После каждого
+    # — обмен: кадр к уже закрытому сокету проверку снимает.
+    near = [aim(to, at | BARE | RST, n) for to in (UP, 0) for at, n in
+            ((NEXT, -1), (NEXT, 1), (NEXT, 100), (EDGE, -1), (EDGE, 0), (EDGE, 1))]
+    yield "rst-near", start + send(UP, 0, 512) + trip(2) + serve(4096) + trip(3) \
+        + b"".join(a + send(UP, 0, 64) + serve(64) + trip(2) for a in near)
+    yield "rst-exact", start + serve(4096) + trip(2) + aim(UP, NEXT | BARE | RST) + trip(2)
+    yield "ack-beyond", start + serve(8000) + aim(UP, SENT, 1) + aim(UP, SENT, 100) + aim(UP, ACKED, -1) \
+        + aim(UP, SENT | BARE, 1) + trip(4)
+    yield "window-edge", start + (serve(8000) + b"".join(aim(0, at, n) for at in (EDGE, TAIL) for n in (1, 0, -1))
+                                  + trip(2)) * 2
+    yield "outside", start + serve(8000) + aim(0, EDGE, 1) + aim(0, EDGE | FIN, 1) + aim(0, NEXT | SYN) + trip(4)
+    # Окно заполнено до края вместе с FIN, и в той же пачке кадр, который тянется за край.
+    yield "fin-full", start + send(UP, 0, 8000) + hold(one(UP)) * 2 + hold(aim(UP, TAIL | FIN)) \
+        + hold(aim(UP, EDGE, -10)) + all_(UP) + trip(4)
+    yield "fin-edge", start + serve(8000) + aim(0, TAIL | FIN) + aim(0, TAIL | FIN, 1) + trip(4)
+    for n, mss in enumerate((0, 1, 47, 48, 49, 64, 88, 536)):
+        # MSS клиента в SYN и сервера в SYN|ACK.
+        yield f"mss-{mss}", connect(v6) + trip(1) + aim(UP, MSS, n, instead=True) + all_(UP) \
+            + aim(0, MSS, n, instead=True) + trip(3) + send(UP, 0, 2048) + serve(2048) + trip(4)
+    yield "scale", connect(v6) + trip(1) + aim(UP, SCALE, 14, instead=True) + trip(3) + send(UP, 0, 2048) \
+        + serve(4096) + trip(4)
     yield "foreign-syn", foreign(UP, v6, syn) + start + send(UP, 0, 512) + trip(3)
     if not v6:
         yield "sack", start + serve(8000) + one(0) + sack(UP, (10, 200)) + sack(UP, (10, 100), (150, 50)) + trip(4)
