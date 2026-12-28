@@ -135,6 +135,7 @@ extern "C" fn main(stack: *const usize) -> ! {
         b"hostile-dig" => dig(),
         b"hostile-holes" => holes(),
         b"hostile-fill" => fill_own(),
+        b"hostile-ports" => ports(),
         _ => errors(),
     }
 }
@@ -1266,6 +1267,45 @@ fn fd_budget() -> ! {
         opened == 13,
         b"fds budget 16: 13 dup after stdin, stdout, stderr",
     );
+    exit(0)
+}
+
+/// Временные порты машины общие: `bind` без `listen` держит их не больше 128
+/// на программу, а её соединения и после отказа открываются.
+fn ports() -> ! {
+    const SYS_BIND: usize = 49;
+    let any = [2u16, 0, 0, 0, 0, 0, 0, 0];
+    let mut fds = [0usize; 1024];
+    let mut hold = || {
+        let mut open = 0;
+        // SAFETY: адрес — struct sockaddr_in на стеке.
+        let (held, r) = until_error(1000, |i| unsafe {
+            let fd = syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM, 0);
+            if fd < 0 {
+                return fd;
+            }
+            fds[i] = fd as usize;
+            open = i + 1;
+            syscall3(SYS_BIND, fd as usize, any.as_ptr() as usize, 16)
+        });
+        check(held == 128 && r == -EADDRINUSE, b"bind without listen: 128 ports, then EADDRINUSE");
+        let to = [2u16, 9u16.to_be(), 0x000a, 0x0202, 0, 0, 0, 0]; // 10.0.2.2:9
+        // SAFETY: как выше.
+        let r = unsafe {
+            let fd = syscall3(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as usize;
+            let r = syscall3(SYS_CONNECT, fd, to.as_ptr() as usize, 16);
+            syscall3(SYS_CLOSE, fd, 0, 0);
+            r
+        };
+        check(r == -EINPROGRESS, b"connect still finds a port");
+        for &fd in &fds[..open] {
+            // SAFETY: закрытие своего дескриптора.
+            unsafe { syscall3(SYS_CLOSE, fd, 0, 0) };
+        }
+    };
+    hold();
+    // Закрытые сокеты порты вернули.
+    hold();
     exit(0)
 }
 
