@@ -2585,6 +2585,22 @@ async fn stop_process(proc: &user::Process, port: Option<u16>, timeout_s: u32) -
 /// Программы, которые сейчас перезапускаются по одному.
 static RESTARTING: IrqMutex<Vec<String>> = IrqMutex::new("apps restarting", Vec::new());
 
+/// Номер последнего начатого перезапуска и наибольший номер неудачного.
+static RESTARTS: AtomicU64 = AtomicU64::new(0);
+static FAILED_RESTART: AtomicU64 = AtomicU64::new(0);
+
+/// Отметка для [`restart_failed_since`].
+pub fn restarts() -> u64 {
+    RESTARTS.load(Ordering::Acquire)
+}
+
+/// Не удался ли перезапуск, начатый после отметки. Начатые раньше не в счёт:
+/// план не отвечает за чужой перезапуск, который кончился во время его шага.
+/// Проблемы, которые тот оставил, план видит сам (`status::problem_names`).
+pub fn restart_failed_since(mark: u64) -> bool {
+    FAILED_RESTART.load(Ordering::Acquire) > mark
+}
+
 /// `restart ПРОГРАММА` с консоли: экземпляры по одному мягко
 /// останавливаются (`stop_timeout_s`), надзор запускает их снова — с
 /// текущими секретами и сертификатом; следующий — когда предыдущий снова
@@ -2615,6 +2631,7 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
         }
         r.push(String::from(name));
     }
+    let number = RESTARTS.fetch_add(1, Ordering::AcqRel) + 1;
     crate::audit::record("restart-console", name);
     let name: &'static str = &p.process.name;
     let (timeout_s, ready_s) = (p.stop_timeout_s, p.start_timeout_s);
@@ -2645,6 +2662,7 @@ pub fn restart(name: &str) -> Result<usize, Refusal> {
             }
             Some((pname, port, left)) => {
                 crate::metrics::RESTART_FAILED.inc();
+                FAILED_RESTART.fetch_max(number, Ordering::AcqRel);
                 log!(
                     "apps",
                     "WARNING: restart {name}: {pname} did not get ready in {} s: {left} other instances not restarted",

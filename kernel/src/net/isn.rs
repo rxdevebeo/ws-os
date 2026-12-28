@@ -17,7 +17,6 @@
 
 use crate::sync::IrqMutex;
 use crate::{rng, time};
-use alloc::collections::BTreeMap;
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use smoltcp::wire::{IpAddress, IpEndpoint};
@@ -85,12 +84,18 @@ static LAST_COOKIE_US: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 static ISSUED: [core::sync::atomic::AtomicU64; 1024] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
 
-/// Сколько cookie выдал каждый порт с загрузки: по этому счёту порт решает,
-/// кончился ли его флуд. Записей не больше, чем портов, выдававших cookie.
-static SENT: IrqMutex<BTreeMap<u16, u64>> = IrqMutex::new("syn cookies sent", BTreeMap::new());
+/// Сколько cookie выдал порт с загрузки: по этому счёту он решает, кончился ли
+/// его флуд. Без блокировки: счёт растёт на каждый поддельный SYN. Порты,
+/// равные по модулю 1024, делят счётчик: флуд на один продлит режим другого.
+static SENT: [core::sync::atomic::AtomicU64; 1024] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
+
+fn sent(port: u16) -> &'static core::sync::atomic::AtomicU64 {
+    &SENT[usize::from(port) % SENT.len()]
+}
 
 pub fn cookies_sent(port: u16) -> u64 {
-    SENT.lock().get(&port).copied().unwrap_or(0)
+    sent(port).load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// `salt` — счётчик времени и номер MSS: подменить MSS в номере нельзя.
@@ -126,7 +131,7 @@ fn cookie_make(local: IpEndpoint, remote: IpEndpoint, client_isn: u32, mss: u16)
     let idx = COOKIE_MSS.iter().rposition(|&m| m <= mss).unwrap_or(0) as u32;
     let t = (time::uptime_us() / 1_000_000 / COOKIE_PERIOD_S) as u32;
     crate::metrics::SYN_COOKIES_SENT.inc();
-    *SENT.lock().entry(local.port).or_insert(0) += 1;
+    sent(local.port).fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     ISSUED[usize::from(local.port / 64)].fetch_or(
         1 << (local.port % 64),
         core::sync::atomic::Ordering::Relaxed,
@@ -224,7 +229,9 @@ mod tests {
             issued.store(0, Ordering::Relaxed);
         }
         LAST_COOKIE_US.store(0, Ordering::Relaxed);
-        SENT.lock().clear();
+        for sent in &SENT {
+            sent.store(0, Ordering::Relaxed);
+        }
         guard
     }
 

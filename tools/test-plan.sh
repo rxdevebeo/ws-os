@@ -28,7 +28,8 @@ cat >"$work/app/app.js" <<'EOF'
 if (process.env.BROKEN) process.exit(3);
 // Прежний экземпляр останавливается не сразу: всё это время он выглядит работающим.
 process.on("SIGTERM", () => setTimeout(() => process.exit(0), 3000));
-Bun.serve({ port: Number(process.env.PORT), fetch: () => new Response(`${process.pid} ${process.env.GREETING}`) });
+if (process.env.STUCK) setInterval(() => {}, 1000); // работает, но порт не слушает
+else Bun.serve({ port: Number(process.env.PORT), fetch: () => new Response(`${process.pid} ${process.env.GREETING}`) });
 EOF
 cat >"$work/m.toml" <<'EOF'
 volume = true
@@ -38,6 +39,12 @@ audit = true
 command = ["/bin/bun", "/app/app.js"]
 profile = "bun"
 port = 3000
+
+[program.other]
+command = ["/bin/bun", "/app/app.js"]
+profile = "bun"
+port = 3001
+start_timeout_s = 20
 EOF
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$work/app")
 export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=$work/m.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=600 APP_PORT=3000 \
@@ -147,6 +154,22 @@ marks
 grep -q BROKEN <<<"$(as client env </dev/null)" && fail "после неудачного перезапуска осталась новая настройка"
 answers
 echo "ok   программа не поднялась после шага — план остановлен"
+
+# 4а. Перезапуск другой программы, начатый до плана, срывается во время его
+# первого шага, и она возвращается к прежним значениям: новых проблем нет, и
+# план за чужой перезапуск не отвечает.
+as client env set other STUCK=1 </dev/null >/dev/null || fail "env set other"
+as client restart other </dev/null >/dev/null || fail "restart other"
+propose "step env set app GREETING=five" "step restart app" "check program app running"
+grep -aq "WARNING: restart other:" "$log" && fail "чужой перезапуск сорвался раньше плана: проверка ничего не значит"
+out=$(timeout 200 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    -o IdentitiesOnly=yes -o IdentityAgent=none -i "$keys/client" wsos@127.0.0.1 approve "$n" "$code" </dev/null) || fail "план остановлен чужим перезапуском: $out"
+marks
+[[ $marks == "done done,done done" ]] || fail "план рядом с чужим перезапуском: $marks: $out"
+log_has "WARNING: restart other:" || fail "чужой перезапуск не сорвался"
+answers
+[[ $pid == *" five" ]] || fail "настройка не действует: $pid"
+echo "ok   неудачный перезапуск другой программы план не останавливает"
 
 # 5. Чужая команда между шагами. Окно — ожидание запуска программы.
 for _ in {1..5}; do
