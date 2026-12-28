@@ -8,9 +8,11 @@
 //!   расширений, ARP, NDP, ICMP, TCP с любыми полями);
 //! - принятые байты — начало отправленных, в том же порядке;
 //! - после сбоев соединение не виснет: либо все данные дошли в обе стороны,
-//!   либо клиент узнал о разрыве.
+//!   либо клиент узнал о разрыве;
+//! - кадр для карты (TSO) режется на сегменты не длиннее MTU;
+//! - тайм-аут keep-alive не рвёт соединение, собеседник которого отвечает.
 //!
-//! Последние два — пока чужой не подделал кадр этого соединения так, что подмена
+//! Целостность и живость — пока чужой не подделал кадр этого соединения так, что подмена
 //! данных или зависание законны (`Harm`). Ложный SACK и ложное окно не дают
 //! права ни на то, ни на другое, RST и ложный номер подтверждения — только на
 //! зависание. Остальные соединения проверяются дальше.
@@ -23,7 +25,9 @@
 use std::collections::VecDeque;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{
+    Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, PacketMeta, RxToken, TxToken,
+};
 use smoltcp::socket::tcp::{self, Socket, SocketBuffer, State};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
@@ -40,15 +44,26 @@ const STREAM: usize = 48 * 1024;
 /// Сколько кадров держит провод: дальше — потеря, как в очереди карты.
 const WIRE: usize = 64;
 
+/// Кадр Ethernet на проводе, не больше.
+const FRAME: usize = 1514;
+/// Наибольший кадр для разрезания картой, как в ядре (`TSO_FRAME`).
+const TSO_FRAME: usize = 48 * 1024 - 16;
+
 /// Карта узла: кадры к нему и от него.
 #[derive(Default)]
 struct Card {
+    /// Карта режет большие кадры TCP сама.
+    tso: bool,
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
 }
 
 struct Rx(Vec<u8>);
-struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
+struct Tx<'a> {
+    card: &'a mut Card,
+    /// Данных в сегменте, если кадр режет карта.
+    mss: Option<usize>,
+}
 
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -57,14 +72,54 @@ impl RxToken for Rx {
 }
 
 impl TxToken for Tx<'_> {
+    fn set_meta(&mut self, meta: PacketMeta) {
+        self.mss = meta.segmentation_offload_size.map(|n| n.get().into());
+    }
+
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut frame = vec![0; len];
         let r = f(&mut frame);
-        if self.0.len() < WIRE {
-            self.0.push_back(frame);
+        let frames = match self.mss {
+            Some(mss) => {
+                assert!(self.card.tso, "карта не режет кадры");
+                assert!(len <= TSO_FRAME, "кадр {len} байт больше предела карты");
+                segments(&frame, mss)
+            }
+            None => vec![frame],
+        };
+        for frame in frames {
+            assert!(frame.len() <= FRAME, "кадр {} байт больше MTU", frame.len());
+            if self.card.tx.len() < WIRE {
+                self.card.tx.push_back(frame);
+            }
         }
         r
     }
+}
+
+/// Режет кадр TCP на сегменты по `mss` байт данных, как карта: длина и номер
+/// у каждого свои, PSH и FIN — только у последнего.
+fn segments(frame: &[u8], mss: usize) -> Vec<Vec<u8>> {
+    let v4 = frame[12..14] == [8, 0];
+    let tcp = if v4 { 14 + usize::from(frame[14] & 0x0f) * 4 } else { 54 };
+    assert_eq!(frame[if v4 { 23 } else { 20 }], 6, "режется не TCP");
+    let data = tcp + usize::from(frame[tcp + 12] >> 4) * 4;
+    let seq = u32::from_be_bytes(frame[tcp + 4..tcp + 8].try_into().unwrap());
+    let count = (frame.len() - data).div_ceil(mss);
+    assert!(count > 1, "нечего резать");
+    let cut = |(i, part): (usize, &[u8])| {
+        let mut f = frame[..data].to_vec();
+        f.extend_from_slice(part);
+        let (at, len) = if v4 { (16, f.len() - 14) } else { (18, f.len() - 54) };
+        f[at..at + 2].copy_from_slice(&(len as u16).to_be_bytes());
+        let seq = seq.wrapping_add((i * mss) as u32);
+        f[tcp + 4..tcp + 8].copy_from_slice(&seq.to_be_bytes());
+        if i + 1 < count {
+            f[tcp + 13] &= !0x09;
+        }
+        f
+    };
+    frame[data..].chunks(mss).enumerate().map(cut).collect()
 }
 
 impl Device for Card {
@@ -73,17 +128,22 @@ impl Device for Card {
 
     fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
         let frame = self.rx.pop_front()?;
-        Some((Rx(frame), Tx(&mut self.tx)))
+        Some((Rx(frame), Tx { card: self, mss: None }))
     }
 
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        Some(Tx(&mut self.tx))
+        Some(Tx { card: self, mss: None })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = 1514;
+        caps.max_transmission_unit = FRAME;
+        if self.tso {
+            caps.checksum.tcp = Checksum::Rx;
+            caps.segmentation.tcpv4 = core::num::NonZeroUsize::new(TSO_FRAME);
+            caps.segmentation.tcpv6 = core::num::NonZeroUsize::new(TSO_FRAME);
+        }
         caps
     }
 }
@@ -107,8 +167,8 @@ fn mac(host: u8) -> EthernetAddress {
 }
 
 impl Node {
-    fn new(host: u8, now: Instant) -> Node {
-        let mut card = Card::default();
+    fn new(host: u8, now: Instant, tso: bool) -> Node {
+        let mut card = Card { tso, ..Card::default() };
         let mut config = Config::new(HardwareAddress::Ethernet(mac(host)));
         config.random_seed = host.into();
         let mut iface = Interface::new(config, &mut card, now);
@@ -126,6 +186,22 @@ impl Node {
     fn poll(&mut self, now: Instant) {
         self.iface.poll(now, &mut self.card, &mut self.sockets);
     }
+}
+
+/// Самый долгий тайм-аут `set_mode`, с.
+const MAX_TIMEOUT: u64 = 8;
+
+/// Режим сокета, как его ставят ядро и программы: бит 0 — без Nagle, биты 1–2 —
+/// keep-alive через 1, 2 или 4 с молчания, биты 3–4 — сколько ещё секунд
+/// ждать ответа до разрыва. Тайм-аут в ядре бывает только с keep-alive.
+fn set_mode(s: &mut Socket, mode: u8) {
+    s.set_nagle_enabled(mode & 1 == 0);
+    let idle = match mode >> 1 & 3 {
+        0 => None,
+        n => Some(1 << (n - 1)),
+    };
+    s.set_keep_alive(idle.map(Duration::from_secs));
+    s.set_timeout(idle.map(|n| Duration::from_secs(n + 1 + u64::from(mode >> 3 & 3))));
 }
 
 /// Байт `at` потока соединения с портом клиента `port`.
@@ -304,6 +380,10 @@ struct World {
     all_harmed: Harm,
     /// В сценарии выдавались cookie.
     cookies: bool,
+    /// Режим новых сокетов клиента.
+    mode: u8,
+    /// Есть сокеты с keep-alive.
+    keep: bool,
 }
 
 thread_local! {
@@ -352,10 +432,10 @@ fn hooks() {
 }
 
 impl World {
-    fn new() -> World {
+    fn new(tso: bool, mode: u8) -> World {
         hooks();
         let now = Instant::from_millis(1000);
-        let mut server = Node::new(1, now);
+        let mut server = Node::new(1, now, tso);
         let started = std::sync::Arc::new(tcp::RxAllowance::new(8192));
         let pool = (0..POOL)
             .map(|i| {
@@ -374,6 +454,7 @@ impl World {
                     // достаётся одному из двух сокетов, второй шлёт с начальным.
                     s.set_tx_start(2048, started.clone());
                 }
+                set_mode(&mut s, mode);
                 s.listen(PORT).unwrap();
                 (server.sockets.add(s), Served::default())
             })
@@ -381,13 +462,15 @@ impl World {
         World {
             now,
             server,
-            client: Node::new(2, now),
+            client: Node::new(2, now, tso),
             pool,
             clients: Vec::new(),
             answered: Vec::new(),
             harmed: Vec::new(),
             all_harmed: Harm::default(),
             cookies: false,
+            mode,
+            keep: mode & 6 != 0,
         }
     }
 
@@ -429,6 +512,7 @@ impl World {
             SocketBuffer::new(vec![0; 8192]),
             SocketBuffer::new(vec![0; 8192]),
         );
+        set_mode(&mut s, self.mode);
         let to = if ipv6 { v6(1) } else { v4(1) };
         s.connect(self.client.iface.context(), (to, PORT), port)
             .unwrap();
@@ -468,6 +552,12 @@ impl World {
             }
             if s.state() == State::CloseWait {
                 s.close();
+            }
+            // Молчание дольше тайм-аута: RST мог не дойти, как при `abort`.
+            if s.take_expired() {
+                for c in self.clients.iter_mut().filter(|c| c.port == served.port) {
+                    c.torn = true;
+                }
             }
             if !s.is_open() && s.remote_endpoint().is_none() {
                 *served = Served::default();
@@ -514,6 +604,96 @@ impl World {
         }
     }
 
+    /// Стеки работают, и провод доставляет всё.
+    fn deliver(&mut self) {
+        self.step();
+        if std::env::var_os("TCP_TRACE").is_some() {
+            self.trace();
+        }
+        for to_server in [true, false] {
+            let (from, to) = self.wire(to_server);
+            to.append(from);
+        }
+        let quiet = self.client.card.rx.is_empty() && self.server.card.rx.is_empty();
+        self.now += Duration::from_millis(if quiet { 250 } else { 1 });
+    }
+
+    fn deliver_for(&mut self, secs: u64) {
+        let end = self.now + Duration::from_secs(secs);
+        while self.now < end {
+            self.deliver();
+        }
+    }
+
+    /// Соединения, открытые с обеих сторон.
+    fn open(&self) -> Vec<u16> {
+        let established = |s: &Socket, port| {
+            s.state() == State::Established && s.remote_endpoint().is_some_and(|r| r.port == port)
+        };
+        let both = |c: &&Client| {
+            let s = self.client.sockets.get::<Socket>(c.handle);
+            s.state() == State::Established
+                && self
+                    .pool
+                    .iter()
+                    .any(|(h, _)| established(self.server.sockets.get::<Socket>(*h), c.port))
+        };
+        self.clients.iter().filter(both).map(|c| c.port).collect()
+    }
+
+    /// По байту в обе стороны; `false` — отправить не вышло.
+    fn exchange(&mut self, port: u16) -> bool {
+        let Some(c) = self.clients.iter_mut().find(|c| c.port == port) else {
+            return false;
+        };
+        let up = c.sent;
+        send(self.client.sockets.get_mut(c.handle), port, true, &mut c.sent, 1);
+        let up = c.sent > up;
+        for (h, served) in self.pool.iter_mut().filter(|x| x.1.port == port) {
+            let down = served.sent;
+            send(self.server.sockets.get_mut(*h), port, false, &mut served.sent, 1);
+            if let Some(a) = self.answered.iter_mut().find(|a| a.0 == port) {
+                a.1 = served.sent;
+            }
+            return up && served.sent > down && !c.torn;
+        }
+        false
+    }
+
+    /// Всё отправленное в обе стороны подтверждено.
+    fn quiet(&self, port: u16) -> bool {
+        let c = self.clients.iter().filter(|c| c.port == port && !c.torn);
+        let mut up = c.map(|c| self.client.sockets.get::<Socket>(c.handle));
+        let down = self.pool.iter().map(|(h, _)| self.server.sockets.get::<Socket>(*h));
+        let mut down = down.filter(|s| s.remote_endpoint().is_some_and(|r| r.port == port));
+        up.all(|s| s.send_queue() == 0) && down.all(|s| s.send_queue() == 0)
+    }
+
+    /// Программы молчат, провод исправен: keep-alive держит соединения.
+    fn idle(&mut self) {
+        // Тайм-аут мог идти ещё со времени сбоев, а пауза повтора — вырасти
+        // до него. Кому подтвердили новый байт, у того всё начато заново.
+        let mut before = self.open();
+        before.retain(|&port| self.exchange(port));
+        for _ in 0..400 {
+            let open = self.open();
+            before.retain(|port| open.contains(port));
+            if before.iter().all(|&port| self.quiet(port)) {
+                break;
+            }
+            self.deliver();
+        }
+        before.retain(|&port| self.quiet(port));
+        self.deliver_for(2 * MAX_TIMEOUT);
+        let after = self.open();
+        for port in before {
+            assert!(
+                after.contains(&port) || self.harm_of(port).stuck,
+                "порт {port}: тайм-аут при живом собеседнике"
+            );
+        }
+    }
+
     /// Сбои кончились: всё доходит. Либо данные дошли, либо разрыв виден.
     fn calm(&mut self) {
         COOKIES.with(|c| c.set(false));
@@ -522,22 +702,11 @@ impl World {
             if i == 500 {
                 FRESH.with(|f| f.set(false));
             }
-            self.step();
-            if std::env::var_os("TCP_TRACE").is_some() {
-                self.trace();
-            }
-            for to_server in [true, false] {
-                let (from, to) = self.wire(to_server);
-                to.append(from);
-            }
-            self.now += Duration::from_millis(if self.client.card.rx.is_empty()
-                && self.server.card.rx.is_empty()
-            {
-                250
-            } else {
-                1
-            });
+            self.deliver();
             if self.clients.iter().all(|c| self.settled(c)) {
+                if self.keep {
+                    self.idle();
+                }
                 return;
             }
         }
@@ -647,10 +816,12 @@ impl<'a> Script<'a> {
 }
 
 fn run(data: &[u8]) {
-    let mut w = World::new();
     let mut s = Script(data);
+    // Бит 0 — cookies, бит 1 — TSO, выше — режим сокетов (`set_mode`).
+    let start = s.arg() as u8;
+    let mut w = World::new(start & 2 != 0, start >> 2);
     COOKIES.with(|c| c.set(false));
-    w.set_cookies(s.arg() & 1 == 1);
+    w.set_cookies(start & 1 == 1);
     FRESH.with(|f| f.set(true));
     TAKEN.with(|t| t.set(0));
     while let Some(op) = s.next() {
@@ -768,6 +939,17 @@ fn run(data: &[u8]) {
                 let (h, _) = w.pool[i % POOL];
                 let sock = w.server.sockets.get_mut::<Socket>(h);
                 sock.path_mtu(smoltcp::wire::TcpSeqNumber(seq), mtu);
+            }
+            // Программа меняет режим сокета на ходу, как `setsockopt`.
+            14 if op & 0x20 != 0 => {
+                let (i, mode) = (s.arg(), s.arg() as u8);
+                w.keep |= mode & 6 != 0;
+                if !to_server {
+                    let (h, _) = w.pool[i % POOL];
+                    set_mode(w.server.sockets.get_mut(h), mode);
+                } else if let Some(c) = w.clients.get(i % CLIENTS) {
+                    set_mode(w.client.sockets.get_mut(c.handle), mode);
+                }
             }
             14 => w.set_cookies(op & 0x10 != 0),
             // Подтверждение с любыми блоками SACK: границы — от номера

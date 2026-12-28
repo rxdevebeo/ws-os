@@ -1,5 +1,5 @@
 """Начальный корпус фаззера TCP: рукопожатие, передача, закрытие, потери,
-повторы, пачки кадров, cookies, SACK, IPv4 и IPv6. Команды — `run` в
+повторы, пачки кадров, cookies, SACK, TSO, режимы сокетов, IPv4 и IPv6. Команды — `run` в
 fuzz_targets/tcp.rs.
     python3 seed.py corpus/"""
 import os, sys
@@ -25,6 +25,10 @@ def close(i): return bytes([12 | UP, i])
 def abort(who, i): return bytes([12 | who | (FLAG if who else 0), i])
 def mtu(i, n): return bytes([13, i, n // 8])
 def cookies(on): return bytes([14 | (FLAG if on else 0)])
+def mode(nodelay=False, keep=0, more=0):
+    """Режим сокета: keep-alive через 2**(keep-1) с, разрыв ещё через 1 + more."""
+    return nodelay | keep << 1 | more << 3
+def set_mode(who, i, m): return bytes([14 | 0x20 | who, i, m])
 def sack(to, *blocks):
     """Блоки (начало, длина) от номера подтверждения, до 4095."""
     edge = lambda n: bytes([n >> 4, 4, n & 15])
@@ -63,6 +67,11 @@ def scenarios(v6):
     yield "path-mtu", start + (serve(8000) + trip(2)) * 2 + serve(8000) \
         + b"".join(mtu(i, 1280) for i in range(4)) + trip(4)
     yield "window", start + serve(8000) + all_(0) + corrupt(UP, 0, (tcp + 14, 0xFF), (tcp + 15, 0xFF)) + trip(4)
+    yield "options", start + b"".join(set_mode(0, i, mode(True, 2, 1)) for i in range(4)) \
+        + set_mode(UP, 0, mode(True, 1)) + send(UP, 0, 320) + send(UP, 0, 320) + serve(2048) + trip(3) \
+        + wait(1500) + trip(2) + set_mode(UP, 0, mode()) + wait(1500) + trip(2)
+    yield "silence", start + set_mode(0, 0, mode(keep=1)) + set_mode(UP, 0, mode(keep=1)) + serve(4096) \
+        + drop(0) * 4 + wait(3000) + trip(3)
     yield "foreign-syn", foreign(UP, v6, syn) + start + send(UP, 0, 512) + trip(3)
     if not v6:
         yield "sack", start + serve(8000) + one(0) + sack(UP, (10, 200)) + sack(UP, (10, 100), (150, 50)) + trip(4)
@@ -71,14 +80,23 @@ def scenarios(v6):
         yield "sack-of-all-lost", start + serve(1024) + trip(2) + wait(100) + serve(8000) + one(0) + drop(0) * 5 \
             + sack(UP, (16, 4000)) + trip(4)
 
+# Первый байт: cookies, TSO и режим всех сокетов. Без Nagle и с TSO — как у
+# входной точки ядра.
+STARTS = {
+    "": 0,
+    "-cookie": 1,
+    "-tso": 2 | mode(nodelay=True) << 2,
+    "-keep": mode(keep=1) << 2,
+}
+
 def main(out):
     os.makedirs(out, exist_ok=True)
     for v6 in (False, True):
         for name, body in scenarios(v6):
-            for cookie in (0, 1):
-                file = f"seed-{name}-{'v6' if v6 else 'v4'}{'-cookie' if cookie else ''}"
+            for kind, start in STARTS.items():
+                file = f"seed-{name}-{'v6' if v6 else 'v4'}{kind}"
                 with open(os.path.join(out, file), "wb") as f:
-                    f.write(bytes([cookie]) + body)
+                    f.write(bytes([start]) + body)
         with open(os.path.join(out, f"seed-late-cookies-{'v6' if v6 else 'v4'}"), "wb") as f:
             f.write(b"\0" + opened(v6) + cookies(True) + opened(v6) + send(UP, 1, 512) + cookies(False) + trip(3))
 

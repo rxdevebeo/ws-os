@@ -3995,6 +3995,11 @@ impl<'a> Socket<'a> {
     fn resend_lost(&mut self) {
         self.pending_fast_retransmit = false;
         self.reduction = None;
+        // Only the FIN is left: the reports find lost data, and it is none. The
+        // peer may have reported the data right before a FIN it did not get.
+        if self.tx_buffer.is_empty() {
+            self.sack.clear();
+        }
         if self.sack.timeout(self.local_seq_no, self.remote_last_seq) {
             self.recover = Some(self.remote_last_seq);
         } else {
@@ -4619,7 +4624,9 @@ impl<'a> Socket<'a> {
         // couldn't fill the sequence space with anything.
         let is_keep_alive;
         if self.timer.should_keep_alive(cx.now()) && repr.is_empty() {
-            repr.seq_number = repr.seq_number - 1;
+            // WSOS: before what the peer acknowledged, not before what was
+            // sent: a peer without the last of it would take this byte as data.
+            repr.seq_number = self.local_seq_no - 1;
             repr.payload = b"\x00"; // RFC 1122 says we should do this
             is_keep_alive = true;
         } else {
@@ -13859,5 +13866,87 @@ mod test {
             }
             assert!(again >= 2, "update {update}: sent again {again} times");
         }
+    }
+
+    /// The FIN is lost together with the data at the start, and the peer
+    /// reports the data in between: the FIN goes out again after that data.
+    #[test]
+    fn test_lost_fin_after_reported_data() {
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        s.remote_mss = 3;
+        s.send_slice(b"abcdef").unwrap();
+        s.close();
+        let dispatch = |s: &mut TestSocket, ms: i64| {
+            let mut sent = None;
+            s.cx.set_now(Instant::from_millis(ms));
+            let _ = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                sent = Some((repr.control, repr.seq_number, repr.payload.to_vec()));
+                Ok::<_, ()>(())
+            });
+            sent
+        };
+        assert_eq!(dispatch(&mut s, 0), Some((TcpControl::None, LOCAL_SEQ + 1, b"abc".to_vec())));
+        assert_eq!(dispatch(&mut s, 1), Some((TcpControl::Fin, LOCAL_SEQ + 4, b"def".to_vec())));
+        let edge = |n: usize| (LOCAL_SEQ + n).0 as u32;
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                sack_ranges: [Some((edge(4), edge(7))), None, None],
+                ..SEND_TEMPL
+            }
+        );
+        let resent = (20..5_000).step_by(10).find(|&ms| {
+            dispatch(&mut s, ms).is_some_and(|(_, seq, data)| seq == LOCAL_SEQ + 1 && data == b"abc")
+        });
+        let resent = resent.expect("the data goes out again");
+        send!(
+            s,
+            time resent + 1,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 7),
+                ..SEND_TEMPL
+            }
+        );
+        assert!(
+            (resent + 10..resent + 10_000)
+                .step_by(10)
+                .any(|ms| dispatch(&mut s, ms).is_some_and(|(c, seq, _)| c == TcpControl::Fin && seq == LOCAL_SEQ + 7)),
+            "the FIN is never sent again"
+        );
+    }
+
+    /// The byte of a keep-alive probe lies before what the peer acknowledged:
+    /// one that did not get the end of the data must not take it as data.
+    #[test]
+    fn test_keep_alive_over_unacknowledged_data() {
+        let mut s = socket_established();
+        s.set_keep_alive(Some(Duration::from_millis(100)));
+        s.send_slice(b"abcdef").unwrap();
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            })
+        );
+        s.timer.set_for_idle(Instant::from_millis(0), Some(Duration::from_millis(100)));
+        recv!(
+            s,
+            time 100,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"\x00"[..],
+                ..RECV_TEMPL
+            })
+        );
     }
 }
