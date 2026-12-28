@@ -67,6 +67,9 @@ for ((i = 0; i < 120; i++)); do
     curl --silent --fail --max-time 5 -H "Host: blog.test" "http://127.0.0.1:$http_port/whoami" >/dev/null 2>&1 && break
     sleep 1
 done
+((i < 120)) || fail "blog не отвечает: $(grep -a 'apps:' "$log" | tail -4)"
+# У shop по HTTP только 301, а к закрытому порту входная точка отвечает 502.
+log_has "listening on port 3000 " || fail "shop не слушает порт: $(grep -a 'apps:' "$log" | tail -4)"
 log_has "gateway: port 80: .*servers shop, old, blog" || fail "входная точка не на порту 80"
 log_lacks "gateway: port 3000" || fail "порт программы открыт снаружи"
 

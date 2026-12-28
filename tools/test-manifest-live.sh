@@ -363,6 +363,8 @@ new_manifest "после подтверждения"
 out=$(console reboot </dev/null) || true
 for ((i = 0; i < 30 * slow; i++)); do kill -0 $qemu 2>/dev/null || break; sleep 1; done
 boot
+# boot ждёт web, а к закрытому порту api входная точка отвечает 502.
+wait_log "listening on port 4000 " 120 || fail "api не слушает порт: $(grep -a 'apps:' "$log" | tail -4)"
 new_manifest "после перезагрузки"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 grep -aq "EXCEPTION\|panicked" <<<"$(cat "$log.boot1" "$log")" && fail "ошибка в логе ядра"

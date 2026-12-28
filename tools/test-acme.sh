@@ -40,6 +40,7 @@ mock=out/test-acme-mock
 data=out/test-acme-data.img
 manifest=out/test-acme.toml
 ntp=$((HOST_PORT + 60))
+mkdir -p out
 {
     echo "ntp = [\"10.0.2.2:$ntp\", \"10.0.2.2:$((ntp + 1))\"]"
     manifest_ports manifests/acme.toml 18290 "$MOCK_PORT"
@@ -110,6 +111,10 @@ sleep 5 # второй выпуск начался бы сразу после п
 log_has "new account key in /data/acme/account.pk8" || fail "ключ учётной записи не на томе"
 ok "выпуск: badNonce повторён, HTTP-01 для shop.test и www.shop.test через порт 80, ключ учётной записи на томе"
 
+# Выпуск сертификата shop не ждёт, а к закрытому порту входная точка отвечает 502.
+for port in 3000 3100; do
+    wait_log "listening on port $port " 120 || fail "программа не слушает порт $port: $(grep -a 'apps:' "$log" | tail -4)"
+done
 fp1=""
 for ((i = 0; i < 30; i++)); do
     if fp1=$(served shop.test) && [[ -n $fp1 ]]; then
