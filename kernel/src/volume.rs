@@ -71,6 +71,8 @@ struct State {
     /// Служебные файлы перенесены в хранилище не до конца: в нём есть ссылки
     /// на незаписанные блоки. Следующая фиксация перенесёт их заново.
     half: bool,
+    /// Отдельная запись удалённого вместила не всё: остальное — следующей.
+    part: bool,
     /// Списку изменённых имён верить нельзя: сверить все.
     lost: bool,
     /// Узлов над изменёнными страницами, с которыми пора делать контрольную
@@ -926,6 +928,7 @@ pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
         files: BTreeMap::new(),
         shares: Vec::new(),
         torn: false,
+        part: false,
         kernel_saved: false,
         half: false,
         lost: false,

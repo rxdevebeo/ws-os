@@ -3,7 +3,8 @@
 # фиксация данных не помещается, каждые 5 с повторяется. Неудачная попытка не
 # должна занимать исполнитель ядра: сервер ядра отвечает быстро всё время,
 # пока том полон. Служебные файлы ядра записываются и тогда: изменение доступа
-# к SSH сохранено и действует после сброса.
+# к SSH сохранено и действует после сброса. На томе, полном до запаса ядра,
+# удаление тысяч файлов проходит.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -88,3 +89,23 @@ start_server "volume-full"
 out=$(console rules) || fail "rules после сброса: $out"
 grep -q "^allow ssh .*198.51.100.0/24" <<<"$out" || fail "изменение, сохранённое при полном томе, потеряно: $out"
 echo "ok   том полон: изменение доступа к SSH записано и пережило сброс"
+
+kill -9 "$qemu"
+wait "$qemu" 2>/dev/null || true
+rm -f "$data"
+truncate -s 256M "$data"
+start_server "volume-full"
+wait_log "app\[[0-9]*\]: volume app listening" 180 || fail "приложение не запустилось: $(grep -a 'app\|volume' "$log" | tail -4)"
+since=$SECONDS
+size=$(get "/brim?n=${FILES:-3000}" 280) || fail "заполнение: $size"
+((size > 100 << 20)) || fail "том не заполнен: brim.dat $size"
+filled=$((SECONDS - since))
+# Место переписанного возвращается само: ждать, пока вернётся.
+sleep 15
+ms=$(get /unbrim 120) || fail "удаление на полном томе: $ms; $(grep -a 'volume:' "$log" | tail -3)"
+kill -9 "$qemu"
+wait "$qemu" 2>/dev/null || true
+start_server "volume-full"
+wait_log "app\[[0-9]*\]: volume app listening" 180 || fail "приложение не запустилось: $(grep -a 'app\|volume' "$log" | tail -4)"
+[[ $(get /brimmed) == 0 ]] || fail "удалённое на полном томе вернулось: $(get /brimmed)"
+echo "ok   том полон до запаса ядра: ${FILES:-3000} удалений записаны за $ms мс и пережили сброс (заполнение — $filled с)"

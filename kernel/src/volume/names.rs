@@ -56,6 +56,9 @@ pub(super) struct Capture {
     pub entries: Vec<Entry>,
     pub files: Vec<Captured>,
     pub saved: bool,
+    /// Сколько последних `entries` — удалённое программами, которое можно
+    /// отложить: эти имена остались и в списке дерева.
+    pub erased: usize,
     /// Имена программ взяты из списка дерева: вернуть, если не записаны.
     names: Option<Changes>,
 }
@@ -443,12 +446,15 @@ pub(super) async fn gather(st: &mut State, kernel_only: bool) -> Result<Capture,
     }
     let mut names_found = found.names;
     let mut entries = kernel(st);
+    let mut erased = 0;
     if let Ok(entries) = &mut entries {
         match programs {
             Ok(()) if !kernel_only => {}
             Ok(()) if super::commit::may_erase() => {
                 let list = core::mem::take(&mut names_found).into_iter().collect();
-                entries.extend(deleted(st, list));
+                let list = deleted(st, list);
+                erased = list.len();
+                entries.extend(list);
             }
             // Служебным файлам имена программ не помеха.
             _ if kernel_only => names_found.clear(),
@@ -463,6 +469,7 @@ pub(super) async fn gather(st: &mut State, kernel_only: bool) -> Result<Capture,
         entries: Vec::new(),
         files: Vec::new(),
         saved: false,
+        erased,
         names: None,
     };
     if kernel_only {

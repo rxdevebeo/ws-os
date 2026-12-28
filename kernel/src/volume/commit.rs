@@ -48,6 +48,8 @@ const PAGE_HEAP: u64 = 160;
 const LEAF_HEAP: u64 = 896;
 /// На удалённое имя: его дерево ждёт разбора в трёх списках.
 const GONE_HEAP: u64 = 256;
+/// Столько частей удалённого записывает одна фиксация на полном томе.
+const PARTS: usize = 32;
 
 /// Подмена файлов программ целиком ([`publish`]), ещё не дошедшая до диска.
 static SWAP: AtomicU8 = AtomicU8::new(0);
@@ -214,6 +216,14 @@ async fn commit_or_reclaim(st: &mut State) -> Result<bool, Error> {
             }
         }
         st.kernel_saved = true;
+        // Место от каждой части вмещает следующую, большую.
+        for _ in 1..PARTS {
+            if !st.part {
+                break;
+            }
+            reclaim(st).await?;
+            commit_as(st, true).await?;
+        }
     }
     // Удалённое программами освобождает место за две контрольные точки.
     if error == Error::NoSpace && reclaim(st).await? {
@@ -282,7 +292,10 @@ async fn commit_capture(
     if st.disks.held() {
         return Err(Error::Invalid("mirror writes are held"));
     }
-    room(st, capture, kernel_only).await?;
+    st.part = false;
+    if let Err(e) = room(st, capture, kernel_only).await {
+        shorten(st, capture, e).await?;
+    }
     // Отсюда часть изменений уже в хранилище: без остальных их не записать.
     st.torn |= !kernel_only;
     st.half = true;
@@ -382,6 +395,25 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
         return Err(Error::NoMemory);
     }
     Ok(())
+}
+
+/// Оставляет в снимке столько удалённого, сколько помещается: на полном томе
+/// сотни удалений разом не записать, а без них не записались бы и служебные
+/// файлы ядра.
+async fn shorten(st: &mut State, c: &mut Capture, mut error: Error) -> Result<(), Error> {
+    while c.erased > 0 && matches!(error, Error::NoSpace | Error::NoMemory) {
+        let less = c.erased / 2;
+        c.entries.truncate(c.entries.len() - (c.erased - less));
+        c.erased = less;
+        match room(st, c, true).await {
+            Ok(()) => {
+                st.part = less > 0;
+                return Ok(());
+            }
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
 }
 
 /// Переносит снимок в хранилище и фиксирует его.

@@ -10,6 +10,9 @@
 //   GET /check         PRAGMA integrity_check
 //   GET /bench?n=N     N транзакций по строке: мс на транзакцию
 //   GET /many?from=A&to=B  файлы many/A..B по 100 байт и fsync
+//   GET /brim?n=N      N файлов brim/i по 100 байт, потом brim.dat до полного тома
+//   GET /unbrim        удалить файлы brim/ и fsync: мс или код ошибки
+//   GET /brimmed       сколько файлов в brim/
 //   GET /tree?n=N      каталог tree из N файлов: зафиксировать, перенести в moved,
 //                      поменять в нём имена и снова зафиксировать; мс на перенос
 //   GET /moved?n=N     всё ли на месте после /tree: ok или что не так
@@ -57,6 +60,41 @@ const open = () => {
 const insert = (k) => open().query("INSERT OR REPLACE INTO t (k, v) VALUES (?, ?)").run(k, `value ${k} `.repeat(20));
 
 const CHURN = 256 << 10;
+
+// Последний шаг мал: свободного на томе остаётся немногим больше запаса ядра.
+function brim(n) {
+  fs.mkdirSync(`${DIR}/brim`, { recursive: true });
+  for (let i = 0; i < n; i++) fs.writeFileSync(`${DIR}/brim/${i}`, "x".repeat(100));
+  const fd = fs.openSync(`${DIR}/brim.dat`, "w");
+  fs.fsyncSync(fd);
+  let size = 0;
+  for (const step of [64 << 20, 8 << 20, 1 << 20, 128 << 10]) {
+    const data = new Uint8Array(step).fill(size + 1);
+    for (;;) {
+      try {
+        fs.writeSync(fd, data, 0, step, size);
+        fs.fsyncSync(fd);
+        size += step;
+      } catch {
+        fs.ftruncateSync(fd, size);
+        fs.fsyncSync(fd);
+        break;
+      }
+    }
+  }
+  fs.closeSync(fd);
+  return size;
+}
+
+function unbrim() {
+  for (const name of fs.readdirSync(`${DIR}/brim`)) fs.unlinkSync(`${DIR}/brim/${name}`);
+  const fd = fs.openSync(`${DIR}/brim.dat`, "r");
+  const from = performance.now();
+  fs.fsyncSync(fd);
+  fs.closeSync(fd);
+  return Math.round(performance.now() - from);
+}
+
 const marker = (fd, n) => fs.writeSync(fd, String(n).padStart(16), 0);
 
 // Порция p прохода g заполнена числом g; порции нумеруются подряд.
@@ -142,6 +180,12 @@ Bun.serve({
         case "/delete":
           open().query("DELETE FROM t WHERE k BETWEEN ? AND ?").run(Number(q("from")), Number(q("to")));
           return new Response("ok\n");
+        case "/brim":
+          return new Response(`${brim(Number(q("n")))}\n`);
+        case "/unbrim":
+          return new Response(`${unbrim()}\n`);
+        case "/brimmed":
+          return new Response(`${fs.readdirSync(`${DIR}/brim`).length}\n`);
         case "/check": {
           const r = open().query("PRAGMA integrity_check").get();
           return new Response(`${r.integrity_check}\n`);
