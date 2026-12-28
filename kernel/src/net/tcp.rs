@@ -200,12 +200,9 @@ pub fn from_proxy_sender(handle: SocketHandle) -> bool {
         return false;
     }
     net::with(|n| {
-        // `get` набора smoltcp паникует на чужом номере — поиск перебором.
-        let endpoints = |want: SocketHandle| match n.sockets.iter().find(|(h, _)| *h == want) {
-            Some((_, smoltcp::socket::Socket::Tcp(t))) => {
-                Some((t.local_endpoint()?, t.remote_endpoint()?))
-            }
-            _ => None,
+        let endpoints = |h: SocketHandle| {
+            let t = n.sockets.try_get::<tcp::Socket>(h)?;
+            Some((t.local_endpoint()?, t.remote_endpoint()?))
         };
         let Some((local, remote)) = endpoints(handle) else {
             return false;
@@ -254,15 +251,9 @@ pub fn program_key(addr: IpAddr, port: u16) -> Option<IpAddr> {
     }
     let n = net::with(|n| {
         // Локальный порт занят одним сокетом машины (`local_port_in_use`).
-        senders.iter().find_map(|&(want, program)| {
-            n.sockets.iter().find_map(|(h, s)| match s {
-                smoltcp::socket::Socket::Tcp(t)
-                    if h == want && t.local_endpoint().is_some_and(|e| e.port == port) =>
-                {
-                    Some(program)
-                }
-                _ => None,
-            })
+        senders.iter().find_map(|&(h, program)| {
+            let t = n.sockets.try_get::<tcp::Socket>(h)?;
+            (t.local_endpoint()?.port == port).then_some(program)
         })
     })?;
     Some(core::net::Ipv6Addr::new(0x100, 0x5753, 0x4F53, n, 0, 0, 0, 1).into())
