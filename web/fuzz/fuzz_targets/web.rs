@@ -120,7 +120,8 @@ fuzz_target!(|data: &[u8]| {
         let rate = u64::from(r.u16() % 1_000);
         let _ = table.take(addr, now, rate, burst);
         assert!(table.len() <= table.capacity());
-        let _ = table.last_seen(addr);
+        table.visit(addr, addr as u16, now);
+        let _ = table.visited(addr, addr as u16, now, 600_000_000);
     }
 
     let mut queue = LoopQueue::default();

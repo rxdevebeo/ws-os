@@ -5,6 +5,8 @@ use core::sync::atomic::AtomicU64;
 
 #[path = "../../../kernel/src/user/budget.rs"]
 pub mod budget;
+#[path = "../../../kernel/src/user/copied.rs"]
+pub mod copied;
 #[path = "../../../kernel/src/user/denials.rs"]
 pub mod denials;
 #[path = "../../../kernel/src/user/neighbours.rs"]

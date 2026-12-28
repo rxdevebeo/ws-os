@@ -142,6 +142,9 @@ Tell the server about failed logins: write a line to `/sys/wsos/bans`.
 await Bun.write("/sys/wsos/bans", `login-failed ${address}\n`);
 ```
 
+The line counts only if that address sent a request to this same application during the
+window of the signal, 10 minutes by default. Requests to other applications do not count.
+
 Change the thresholds in the manifest, or at once with `ssh HOST signal`:
 
 ```toml

@@ -528,6 +528,19 @@ fn program_may_ban(name: &str, now: u64) -> bool {
     true
 }
 
+/// Место в полной таблице сигналов: уходит самая старая запись того сигнала,
+/// которого больше всего. Поток одних сигналов не стирает счёт других (аудит
+/// 2026-12-28, P-3).
+fn make_place(sig: &mut Vec<SignalCount>) {
+    let of = |s: Signal| sig.iter().filter(|e| e.1 == s).count();
+    let most = [Signal::BadRequest, Signal::LoginFailed, Signal::Breach]
+        .into_iter()
+        .max_by_key(|&s| of(s));
+    if let Some(at) = sig.iter().position(|e| Some(e.1) == most) {
+        sig.remove(at);
+    }
+}
+
 /// Сигнал о клиенте `addr`; `program` — от какой программы
 /// (`/sys/wsos/bans`), `None` — от ядра или консоли.
 pub fn signal_from(addr: IpAddr, signal: Signal, program: Option<&str>) {
@@ -555,7 +568,7 @@ pub fn signal_from(addr: IpAddr, signal: Signal, program: Option<&str>) {
             }
             None => {
                 if sig.len() >= MAX_SIGNALS {
-                    sig.remove(0);
+                    make_place(&mut sig);
                 }
                 sig.push((addr, signal, now, 1));
                 1
@@ -1236,6 +1249,20 @@ mod tests {
         assert!(!unban(CLIENT));
         signal(CLIENT, Signal::BadRequest);
         assert!(!is_restricted(CLIENT));
+    }
+
+    #[test]
+    fn a_flood_of_one_signal_keeps_the_others() {
+        let _guard = setup();
+        own4();
+        signal(CLIENT, Signal::BadRequest);
+        for i in 0..MAX_SIGNALS as u32 + 10 {
+            let addr = IpAddr::V4(Ipv4Addr::from_bits(0xCB00_7100 + i));
+            signal_from(addr, Signal::LoginFailed, Some("evil"));
+        }
+        let sig = SIGNALS.lock();
+        assert_eq!(sig.len(), MAX_SIGNALS);
+        assert!(sig.iter().any(|e| e.0 == CLIENT && e.1 == Signal::BadRequest));
     }
 
     #[test]

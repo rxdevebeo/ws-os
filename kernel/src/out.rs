@@ -6,11 +6,14 @@
 //!   ответил, по строке: `НОМЕР approve|deny КАНАЛ ЧТО`.
 //! - Запись: `done НОМЕР ok|error ТЕКСТ` — ответ на решение; `status` и со
 //!   следующей строки текст — что показать команде `out`; `warning ТЕКСТ` —
-//!   предупреждение в лог машины.
+//!   предупреждение в лог машины, `notice ТЕКСТ` — то же о событии, которое
+//!   приложение вызывает сколько угодно раз (новый адрес).
 //!
 //! Шлюзу ядро не доверяет: тексты ограничены и без управляющих знаков,
 //! предупреждений — не больше [`WARNINGS`] в час, иначе они вытеснили бы
-//! историю остальных.
+//! историю остальных. У `notice` счёт свой: взломанное приложение заводит
+//! адреса залпом, и утечка ключа после него всё равно видна (аудит
+//! 2026-12-28, S-2).
 
 use crate::sync::IrqMutex;
 use alloc::string::String;
@@ -24,6 +27,7 @@ const MAX_LINE: usize = 400;
 /// Решений без ответа сразу.
 const MAX_PENDING: usize = 8;
 const WARNINGS: u32 = 30;
+const NOTICES: u32 = 30;
 const HOUR_US: u64 = 3600 * 1_000_000;
 
 static STATE: IrqMutex<State> = IrqMutex::new("out", State::new());
@@ -34,10 +38,34 @@ struct State {
     /// Ответы, которых ждёт консоль.
     done: Vec<(u64, Result<String, String>)>,
     status: Option<String>,
-    /// Начало часа, показано и скрыто предупреждений.
-    hour: u64,
-    warned: u32,
+    warnings: Hour,
+    notices: Hour,
+}
+
+/// Начало часа, показано и скрыто сообщений.
+struct Hour {
+    since: u64,
+    shown: u32,
     hidden: u32,
+}
+
+impl Hour {
+    const fn new() -> Self {
+        Self { since: 0, shown: 0, hidden: 0 }
+    }
+
+    /// Показать ли ещё одно; `Some(сколько скрыто до него)`.
+    fn take(&mut self, most: u32, now_us: u64) -> Option<u32> {
+        if self.shown == 0 || now_us.saturating_sub(self.since) >= HOUR_US {
+            (self.since, self.shown) = (now_us, 0);
+        }
+        if self.shown >= most {
+            self.hidden = self.hidden.saturating_add(1);
+            return None;
+        }
+        self.shown += 1;
+        Some(core::mem::take(&mut self.hidden))
+    }
 }
 
 /// Что сделать с записью шлюза.
@@ -55,9 +83,8 @@ impl State {
             pending: Vec::new(),
             done: Vec::new(),
             status: None,
-            hour: 0,
-            warned: 0,
-            hidden: 0,
+            warnings: Hour::new(),
+            notices: Hour::new(),
         }
     }
 
@@ -79,17 +106,15 @@ impl State {
     }
 
     fn write(&mut self, text: &str, now_us: u64) -> Result<Written, ()> {
-        if let Some(text) = text.strip_prefix("warning ") {
-            if self.warned == 0 || now_us.saturating_sub(self.hour) >= HOUR_US {
-                (self.hour, self.warned) = (now_us, 0);
-            }
-            if self.warned >= WARNINGS {
-                self.hidden = self.hidden.saturating_add(1);
-                return Ok(Written::Taken);
-            }
-            self.warned += 1;
-            let hidden = core::mem::take(&mut self.hidden);
-            return Ok(Written::Warning(clean(text, MAX_LINE, false), hidden));
+        let said = match text.split_once(' ') {
+            Some(("warning", text)) => Some((text, self.warnings.take(WARNINGS, now_us))),
+            Some(("notice", text)) => Some((text, self.notices.take(NOTICES, now_us))),
+            _ => None,
+        };
+        if let Some((text, shown)) = said {
+            return Ok(shown.map_or(Written::Taken, |hidden| {
+                Written::Warning(clean(text, MAX_LINE, false), hidden)
+            }));
         }
         if let Some(text) = text.strip_prefix("status\n") {
             self.status = Some(clean(text, MAX_STATUS, true));
@@ -227,5 +252,16 @@ mod tests {
         }
         let later = s.write("warning y", 1000 + HOUR_US).unwrap();
         assert_eq!(later, Written::Warning("y".into(), 5));
+    }
+
+    #[test]
+    fn notices_do_not_hide_warnings() {
+        let mut s = State::new();
+        for i in 0..NOTICES * 2 {
+            let w = s.write("notice new address", 1000).unwrap();
+            assert_eq!(w == Written::Taken, i >= NOTICES, "{i}");
+        }
+        let leak = s.write("warning the key", 1000).unwrap();
+        assert_eq!(leak, Written::Warning("the key".into(), 0));
     }
 }

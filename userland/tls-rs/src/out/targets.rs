@@ -158,7 +158,7 @@ impl Targets {
                 State::Held(s) => format!("used in {} min", s.div_ceil(60)),
                 State::Waiting => format!("waits for: out approve {} {id}", self.channel),
             };
-            core.owner.warn(&format!(
+            core.owner.notice(&format!(
                 "{}: new address {id} at {host}, {when}; to forbid: out deny {} {id}",
                 self.channel, self.channel
             ));

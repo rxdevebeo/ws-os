@@ -42,9 +42,15 @@ outbound = ["dns:*", "*:443"]
 The kernel decides who is asking: nobody else can take the gateway port, and a
 program reaches the loopback interface only by an explicit `outbound` rule. A
 broad `*:port` does not lead there. Every program has its own port and its own
-list of channels. Without a `to = "dynamic"` channel, list the names instead of
-`*:443`: `"dns", "api.example.com:443"`. `*:443` does not lead to private
-addresses: list a provider in a private network by address or name.
+list of channels. `NAME` in `[app.NAME]` is the name of the program in the
+manifest: the gateway asks the kernel who has connected, answers `403` to any
+other program or job and warns the owner. So an `outbound` rule with a wrong port
+does not let one program spend the quotas of another. A job that sends requests
+itself needs its own `[app.NAME]` with its own port.
+
+Without a `to = "dynamic"` channel, list the names instead of `*:443`:
+`"dns", "api.example.com:443"`. `*:443` does not lead to private addresses: list
+a provider in a private network by address or name.
 
 `outbound_conns_min` is shared out: a tenth stays for the gateway itself, the queues
 and the warnings of the kernel, and the rest is split equally between the
@@ -519,7 +525,9 @@ its user.
 - The first delivery comes after `hold` (`"10m"` by default), or after the
   owner's consent with `approve = true`. Messages are accepted and wait
   meanwhile.
-- The owner is warned about every new address: the host name without the path.
+- The owner is warned about new addresses: the host name without the path. At most
+  30 such lines an hour, counted apart from other warnings: a flood of addresses
+  does not hide a leaked key. The list itself is in `ssh HOST out`.
 - Only `https://` with a name, port 443. Where the name points is checked on
   every connection: a private network, loopback, cloud metadata or the machine
   itself is refused, even if the name pointed outside when it was added.
