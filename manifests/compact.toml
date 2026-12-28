@@ -1,0 +1,58 @@
+# Манифест проверки сжатия баз SQLite (tools/test-compact.sh). Скрипты заданий —
+# те же, что в примерах docs/DATA.md.
+
+volume = true
+gateway_deadline_ms = 0
+
+[program.app]
+command = ["/bin/bun", "/app/compact-app.js"]
+profile = "bun"
+port = 3000
+file_locks = true
+db = true
+
+# /data: порциями рядом с работающей программой.
+[job.compact]
+data = "app"
+command = ["/bin/bun", "/app/compact.js"]
+profile = "bun"
+file_locks = true
+schedule = "* * * * *"
+
+# /data: разово, до старта программы.
+[job.compact-once]
+data = "app"
+command = ["/bin/bun", "/app/compact-once.js"]
+profile = "bun"
+file_locks = true
+before = "app"
+mode = "exclusive"
+
+# То же при работающей программе: должно отказать.
+[job.compact-live]
+data = "app"
+command = ["/bin/bun", "/app/compact-once.js"]
+profile = "bun"
+file_locks = true
+console = true
+
+# /db: VACUUM рядом с программой; временная копия — на диске, а не в /tmp.
+[job.compact-db]
+data = "app"
+command = ["/bin/bun", "/app/compact-db.js"]
+profile = "bun"
+file_locks = true
+db = true
+env = ["SQLITE_TMPDIR=/db"]
+tmp_mib = 1
+console = true
+
+# То же без SQLITE_TMPDIR: копия идёт в /tmp и в 1 МиБ не помещается.
+[job.compact-tmp]
+data = "app"
+command = ["/bin/bun", "/app/compact-db.js"]
+profile = "bun"
+file_locks = true
+db = true
+tmp_mib = 1
+console = true

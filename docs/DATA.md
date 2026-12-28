@@ -72,6 +72,166 @@ Open `/data/app.db` in WAL mode. For a database larger than a quarter of memory 
 Look into it without copying: `wsos data HOST app /data/app.db --table users`, or
 run a query: `wsos sql HOST app --db /data/app.db "SELECT count(*) FROM users"`.
 
+### Free space in the database
+
+Rows that you delete leave free pages in the file. SQLite uses them for new rows, but
+the file does not get shorter. In `/data` these pages take **memory**, in `/db` only the
+disk. The system does not compact a database itself: that locks it for writing, and only
+the application knows when it may wait. See how much there is:
+
+```bash
+wsos data HOST app /data/app.db
+```
+
+The last line is `in memory: 600 MiB, free pages 380 MiB, -wal 1024 KiB
+(auto_vacuum: none)`. For `/db` see `wsos backups list DIR --area app`: the check of a
+copy counts free pages too. If the application adds as much as it deletes, do nothing.
+
+**A new database in `/data`.** Set this in the application, in this order: after
+`journal_mode` the first line has no effect.
+
+```js
+db.run("PRAGMA auto_vacuum = INCREMENTAL");
+db.run("PRAGMA journal_mode = WAL");
+db.run("PRAGMA journal_size_limit = 1048576");
+db.run("PRAGMA busy_timeout = 5000");
+```
+
+Without `journal_size_limit` the `-wal` file keeps its largest size, in memory too. A
+job returns the free pages in small steps, while the application works:
+
+```toml
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+file_locks = true
+
+[job.compact]
+data = "app"
+command = ["/bin/bun", "/app/compact.js"]
+profile = "bun"
+file_locks = true
+schedule = "30 3 * * *"
+```
+
+```js
+import { Database } from "bun:sqlite";
+
+const db = new Database("/data/app.db", { readwrite: true });
+db.run("PRAGMA busy_timeout = 5000");
+if (db.query("PRAGMA auto_vacuum").get().auto_vacuum !== 2) throw new Error("auto_vacuum is not INCREMENTAL");
+const free = () => db.query("PRAGMA freelist_count").get().freelist_count;
+const before = free();
+while (free() > 256) {
+  db.query("PRAGMA incremental_vacuum(256)").all(); // all(): one row is one page
+  await Bun.sleep(50); // the program writes meanwhile
+}
+db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
+console.log(`compact: ${before} free pages, now ${free()}`);
+```
+
+**An old database in `/data`.** `auto_vacuum` does not turn on by itself in a database
+that has tables. Rebuild it once, with a job that runs before the application:
+
+```toml
+volume = true
+
+[program.app]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+file_locks = true
+
+[job.compact-once]
+data = "app"
+command = ["/bin/bun", "/app/compact-once.js"]
+profile = "bun"
+file_locks = true
+before = "app"
+mode = "exclusive"
+```
+
+```js
+import { Database } from "bun:sqlite";
+import fs from "node:fs";
+
+const [path, fresh] = ["/data/app.db", "/data/app.db.new"];
+if (!fs.existsSync(path)) process.exit(0);
+const db = new Database(path, { readwrite: true });
+if (db.query("PRAGMA auto_vacuum").get().auto_vacuum === 2) process.exit(0); // done before
+// Fails while the program has the database open: its writes would be lost.
+db.query("PRAGMA journal_mode = DELETE").get();
+fs.rmSync(fresh, { force: true });
+db.run("PRAGMA auto_vacuum = INCREMENTAL");
+db.run(`VACUUM INTO '${fresh}'`);
+db.close();
+const fd = fs.openSync(fresh, "r+");
+fs.fsyncSync(fd);
+fs.closeSync(fd);
+fs.renameSync(fresh, path);
+console.log("compact-once: done");
+```
+
+It needs room in `/data` for one more copy without the free pages. A plain `VACUUM`
+needs two: a temporary one in `/tmp`, which is in memory and smaller, and one in `-wal`.
+Make a backup first. An exclusive job is refused on a running server when `/data` is
+large, see [Migrations](DEPLOY.md#migrations). Remove the job in the next release.
+
+**A database in `/db`.** Run `VACUUM` at a quiet time. Writers wait until it ends, so
+give the application a `busy_timeout` longer than that. The disk needs room for two more
+copies without the free pages. `SQLITE_TMPDIR` puts the temporary one on the disk;
+without it the copy goes to `/tmp` and fails when `tmp_mib` ends.
+
+```toml
+[program.app]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+file_locks = true
+db = true
+
+[job.compact-db]
+data = "app"
+command = ["/bin/bun", "/app/compact-db.js"]
+profile = "bun"
+file_locks = true
+db = true
+env = ["SQLITE_TMPDIR=/db"]
+schedule = "30 3 * * 0"
+```
+
+```js
+import { Database } from "bun:sqlite";
+
+const db = new Database("/db/app.db", { readwrite: true });
+db.run("PRAGMA busy_timeout = 5000");
+const { freelist_count: free } = db.query("PRAGMA freelist_count").get();
+const { page_count: all } = db.query("PRAGMA page_count").get();
+if (free * 4 > all) {
+  db.run("VACUUM");
+  db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
+}
+console.log(`compact-db: ${free} of ${all} pages were free`);
+```
+
+## What else fills the memory
+
+Everything in `/data` and `/tmp` is in memory, needed or not:
+
+- **Log files.** Write to the output, or set `log_files`: see
+  [Operations](technical/OPERATIONS.md#logs-of-programs-and-requests).
+- **Caches, sessions, exports.** Give them a lifetime and delete the old ones. Large
+  files belong to `/files`.
+- **Many small files.** A file takes at least 8 KiB of memory, even with one byte:
+  10,000 sessions are 80 MiB. A table is smaller.
+- **Deleted files that a program keeps open.** Their memory returns when it closes them.
+
+At 80 % of the memory for files the log says `files in memory at 80%`, and the warning
+reaches your [alerts](MONITORING.md#alerts).
+
 ## MariaDB
 
 `wsos init --database mariadb` adds the server, the first start and the users. On

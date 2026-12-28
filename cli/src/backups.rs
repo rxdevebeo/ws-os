@@ -87,6 +87,8 @@ struct Item {
     sha256: String,
     /// Таблицы базы и сколько в них строк.
     rows: BTreeMap<String, u64>,
+    /// Свободные страницы базы, байт; в описаниях прежних версий их нет.
+    free: u64,
     error: Option<String>,
 }
 
@@ -122,6 +124,7 @@ impl About {
                     size: number(f.get("size")),
                     sha256: text(f.get("sha256")),
                     rows,
+                    free: number(f.get("free")),
                     error: f.get("error").str().map(String::from),
                 };
                 files.insert(path.clone(), item);
@@ -159,6 +162,9 @@ impl About {
                                 j.key(t).num(n);
                             }
                         });
+                    }
+                    if f.free != 0 {
+                        j.key("free").num(f.free);
                     }
                     if let Some(e) = &f.error {
                         j.key("error").str(e);
@@ -238,10 +244,12 @@ fn inspect(path: &Path, seconds: u64) -> Result<Checked, String> {
         databases += 1;
         let until = Instant::now() + Duration::from_secs(seconds);
         // Без журнала копия базы, снятая посреди записи, неполна.
-        let checked = Db::open(part(Some(place)), near("-wal"), near("-journal")).and_then(|db| db.check(until));
+        let checked = Db::open(part(Some(place)), near("-wal"), near("-journal"))
+            .and_then(|db| Ok((db.check(until)?, db.space()?.free)));
         let item = files.get_mut(path).expect("every place has its file");
         match checked {
-            Ok(rows) => {
+            Ok((rows, free)) => {
+                item.free = free;
                 let shown = rows.into_iter().take(TABLES);
                 item.rows = shown.map(|(t, n)| (clean(&t).chars().take(100).collect(), n)).collect();
             }
@@ -617,7 +625,8 @@ pub fn list(root: &Path, area: Option<&str>) -> Result<(), String> {
             }
             let rows: Vec<String> = f.rows.iter().map(|(t, n)| format!("{}={n}", clean(t))).collect();
             let sum = f.sha256.get(..12).unwrap_or_default();
-            println!("{}", format!("    {}  {}  {sum}  {}", clean(path), f.size, rows.join(" ")).trim_end());
+            let free = if f.free == 0 { String::new() } else { format!("(free pages: {} KiB)  ", f.free >> 10) };
+            println!("{}", format!("    {}  {}  {sum}  {free}{}", clean(path), f.size, rows.join(" ")).trim_end());
         }
     }
     Ok(())
@@ -628,7 +637,9 @@ pub fn diff(root: &Path, old: &str, new: &str, area: Option<&str>) -> Result<(),
     let paths: BTreeSet<&String> = old.files.keys().chain(new.files.keys()).collect();
     for path in paths {
         let (a, b) = (old.files.get(path), new.files.get(path));
-        if a == b || area.is_some_and(|x| area_of(path, old.db) != x) {
+        // Описание прежней версии свободных страниц не знает: это не изменение.
+        let same = |a: &Item, b: &Item| *a == Item { free: a.free, ..b.clone() };
+        if a.zip(b).is_some_and(|(a, b)| same(a, b)) || area.is_some_and(|x| area_of(path, old.db) != x) {
             continue;
         }
         let what = match (a, b) {

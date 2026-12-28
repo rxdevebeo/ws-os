@@ -85,6 +85,14 @@ pub struct Table {
     sql: String,
 }
 
+/// Место в файле базы ([`Db::space`]), байт.
+pub struct Space {
+    pub size: u64,
+    pub free: u64,
+    /// `auto_vacuum`, как его называет SQLite.
+    pub vacuum: &'static str,
+}
+
 pub struct Db<'a> {
     file: Bytes<'a>,
     /// `-wal` или `-journal`: откуда страницы `fresh`.
@@ -304,6 +312,21 @@ impl<'a> Db<'a> {
         // Версии записи и чтения: 2 требует `-wal`, а его больше нет.
         out.get_mut(18..20).ok_or_else(broken)?.fill(1);
         Ok(out)
+    }
+
+    /// Сколько байтов в базе и сколько из них — свободные страницы: файл не
+    /// укорачивается после удаления строк сам.
+    pub fn space(&self) -> Res<Space> {
+        let head = self.get(1)?;
+        let bytes = |pages: u32| u64::from(pages) * self.page as u64;
+        // Число страниц в списке назвал сам файл.
+        let free = bytes(be32(&head, 36)?.min(self.pages));
+        let vacuum = match (be32(&head, 52)?, be32(&head, 64)?) {
+            (0, _) => "none",
+            (_, 0) => "full",
+            _ => "incremental",
+        };
+        Ok(Space { size: bytes(self.pages), free, vacuum })
     }
 
     fn get(&self, n: u32) -> Res<Vec<u8>> {

@@ -226,7 +226,11 @@ pub fn data(host: &str, words: &[&str], o: &Options) -> Result<(), String> {
     let path = inside(path);
     if parts[0].starts_with(sqlite::MAGIC) {
         let [file, wal, journal] = parts.each_ref().map(|b| Bytes::Memory(b));
-        print!("{}", show(&Db::open(file, wal, journal)?, o)?);
+        let db = Db::open(file, wal, journal)?;
+        print!("{}", show(&db, o)?);
+        if o.table.is_none() {
+            print!("{}", space(&db, parts[1].len() as u64)?);
+        }
         return Ok(());
     }
     let [file, ..] = parts;
@@ -276,6 +280,18 @@ fn cell(c: &Cell, max: usize) -> String {
         Cell::Text(t) => seen(&cut(t.clone()), false),
         Cell::Blob(b) => format!("x'{}'", cut(crate::bundle::hex(b))),
     }
+}
+
+fn amount(bytes: u64) -> String {
+    if bytes < 10 << 20 { format!("{} KiB", bytes.div_ceil(1024)) } else { format!("{} MiB", bytes >> 20) }
+}
+
+/// Сколько памяти держит база: `/data` лежит в ней целиком, вместе со
+/// свободными страницами и журналом.
+fn space(db: &Db, wal: u64) -> Result<String, String> {
+    let s = db.space()?;
+    let (size, free) = (amount(s.size), amount(s.free));
+    Ok(format!("in memory: {size}, free pages {free}, -wal {} (auto_vacuum: {})\n", amount(wal), s.vacuum))
 }
 
 /// Таблицы базы, строки таблицы или одна строка целиком.
@@ -373,6 +389,14 @@ mod tests {
             }
             let tables = show(&db, &options(None, None)).unwrap();
             assert!(tables.contains("5000 rows  id, name, note, x, late"), "{name}: {tables}");
+            let room = db.space().unwrap();
+            assert_eq!(room.vacuum, if name == "vacuum" { "full" } else { "none" }, "{name}");
+            // `auto_vacuum = FULL` отдаёт свободное сам, у остальных оно остаётся.
+            assert_eq!(room.free == 0, name == "vacuum", "{name}: {}", room.free);
+            // Файл посреди записи длиннее базы: журнал отката её укорачивает.
+            assert!(room.free < room.size && (name == "journal" || room.size >= file.len() as u64), "{name}");
+            let said = space(&db, wal.len() as u64).unwrap();
+            assert_eq!(said.contains("-wal 0 KiB"), name != "wal", "{name}: {said}");
             let some = show(&db, &options(Some("USERS"), None)).unwrap();
             assert!(some.starts_with("rowid\tid\tname\tnote\tx\tlate\n1\t1\tимя 1\tNULL\t-1.5\t(default)\n2\t"), "{name}: {some}");
             let one = show(&db, &options(Some("users"), Some(4321))).unwrap();

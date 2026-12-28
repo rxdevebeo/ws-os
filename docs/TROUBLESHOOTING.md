@@ -100,6 +100,7 @@ ssh HOST budgets
 | --- | --- |
 | `memory_mib is used up` | Raise it, or look for a leak: does the peak grow every day? |
 | `data_mib`, `data_files is used up` | Raise the key, or remove old files |
+| `files in memory at …%` | `/data` and `/tmp` of all programs near a quarter of the memory: [what fills it](DATA.md#what-else-fills-the-memory) |
 | `tmp_mib is used up` | Raise the key, or remove files from `/tmp`. The holes of another program's file that this program mapped count here too |
 | "Of this machine" | The machine is too small, not the key |
 | `fds`, `threads`, `kernel_heap_kib` is used up | Too many connections, or thousands of mapped files: a pool; then raise the key |

@@ -208,9 +208,29 @@ pub fn render(out: &mut String) {
     });
 }
 
+/// Общий предел файлов в памяти: `/data` и `/tmp` всех программ. У
+/// единственной программы без `data_mib` своего предела нет, и без этого она
+/// узнавала бы о нехватке памяти под файлы только отказом записи.
+fn watch_files(told: bool) -> bool {
+    let limit = crate::fs::mem_limit();
+    let used = limit.saturating_sub(crate::fs::mem_left());
+    let pct = used * 100 / limit.max(1);
+    if pct >= WARN_PCT && !told {
+        log!(
+            "user",
+            "WARNING: files in memory at {pct}%: {} of {} MiB, /data {} MiB",
+            used >> 20,
+            limit >> 20,
+            crate::fs::kept_bytes() >> 20
+        );
+    }
+    pct >= WARN_PCT || told && pct >= REARM_PCT
+}
+
 /// Раз в [`PERIOD_MS`] смотрит бюджеты и пишет предупреждение о почти
 /// исчерпанных.
 pub async fn watch() {
+    let mut files_told = false;
     // О чём уже сказано: (процесс, бюджет).
     let mut told: Vec<(u32, &'static str)> = Vec::new();
     loop {
@@ -241,5 +261,6 @@ pub async fn watch() {
             }
         });
         told = seen;
+        files_told = watch_files(files_told);
     }
 }

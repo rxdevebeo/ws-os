@@ -212,9 +212,9 @@ ssh HOST secret set out alerts_url < url.txt
 ```
 
 `from = "kernel"` sends warnings and errors: crashes, recovery mode, a cancelled
-release, a full volume, a certificate that ends, a budget at 80 %, a breach.
-`from = "log"` sends the whole log. Equal messages are merged. It works also in recovery
-mode. Applications send their own alerts through the same gateway. More:
+release, a full volume, a certificate that ends, a budget or the memory for files at
+80 %, a breach. `from = "log"` sends the whole log. Equal messages are merged. It works
+also in recovery mode. Applications send their own alerts through the same gateway. More:
 [EGRESS.md](technical/EGRESS.md#alerts-and-logs-merge).
 
 A machine that is dead sends nothing: watch `/.wsos/healthz` from outside too.
