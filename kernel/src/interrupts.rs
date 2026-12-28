@@ -1,6 +1,7 @@
 //! IDT: исключения CPU и аппаратные прерывания (таймер APIC, MSI диска).
 
 use crate::{apic, gdt, metrics, qemu};
+use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
@@ -163,11 +164,18 @@ extern "x86-interrupt" fn debug(frame: InterruptStackFrame) {
 extern "C" fn debug_in_window(frame: &InterruptStackFrame) {
     // В окне входа `syscall` база GS — ещё программы (проход 3, C1).
     let _gs = crate::user::trap::KernelGs::enter();
-    log_raw!(
-        "cpu",
-        "debug exception in kernel at rip={:#x}",
-        frame.instruction_pointer.as_u64()
-    );
+    // Программа вызвать его не может: TF снимает SFMASK, а DR7 — ядра. Если на
+    // каком-то процессоре сможет, вывод в UART с выключенными прерываниями не
+    // должен идти на каждый вызов (аудит 2026-12-28, K-1).
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n < 4 || n.is_power_of_two() {
+        log_raw!(
+            "cpu",
+            "debug exception in kernel at rip={:#x}",
+            frame.instruction_pointer.as_u64()
+        );
+    }
 }
 
 /// Возврат учёта [`irq_enter`] на всех выходах обработчика NMI.

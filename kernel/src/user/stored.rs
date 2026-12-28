@@ -654,7 +654,8 @@ pub async fn copy(
         let len = len.min(COPY);
         let _held = hold(t, input, Some(from), len).await?;
         t.sig.shield(true);
-        let (mut data, _heap) = t.proc.heap.disk_buffer(len as usize).ok_or(-ENOMEM)?;
+        let (data, _heap) = t.proc.heap.disk_buffer(len as usize).ok_or(-ENOMEM)?;
+        let mut data = files::Copied::new(&source, data);
         let n = files::read_into(&source, &mut data, Some(from))?;
         if n == 0 {
             return Ok(0);

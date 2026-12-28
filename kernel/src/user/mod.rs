@@ -2398,10 +2398,14 @@ async fn run_thread(mut t: Thread) {
                     let total = now - call_start;
                     note(MT_CALL, spent.get());
                     note(MT_CALL_WAIT, total.saturating_sub(spent.get()));
-                    let mut calls = proc.main_calls.lock();
-                    let e = calls.entry(nr).or_insert((0, 0));
-                    e.0 += 1;
-                    e.1 += total;
+                    // Номер выбирает программа: без предела число записей
+                    // заняло бы кучу ядра (аудит 2026-12-28, K-2).
+                    if nr < 512 {
+                        let mut calls = proc.main_calls.lock();
+                        let e = calls.entry(nr).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 += total;
+                    }
                 }
                 if let embassy_futures::select::Either::Second(()) = interrupted
                     && !proc.exiting()

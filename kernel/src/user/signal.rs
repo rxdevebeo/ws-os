@@ -29,7 +29,6 @@ use super::uaddr::UserAddr;
 use super::{Process, Thread};
 use crate::sync::IrqMutex;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -332,7 +331,7 @@ fn setup_frame(
     // проверяет, а доставка завершает процесс по SIGSEGV.
     let handler = UserAddr::new(action.handler).ok_or(())?;
     let tid = u64::from(t.tid);
-    let mut fp_area = t.fpu.snapshot(tid);
+    let mut fp_area = t.fpu.snapshot(tid).ok_or(())?;
     let ctx = t.ctx;
     let alt = t.altstack;
     let alt_top = (action.flags & SA_ONSTACK != 0 && !alt.disabled() && !alt.contains(ctx.rsp))
@@ -413,13 +412,9 @@ pub fn sigreturn(t: &mut Thread) -> Result<i64, ()> {
     t.ctx.rflags = v[sigframe::Regs::RFLAGS];
     t.sig.set_mask(r.mask);
     if r.fp_addr != 0 {
-        let mut fp = vec![0u8; super::fpu::area_size()];
-        t.proc
-            .space
-            .lock()
-            .read(r.fp_addr, &mut fp)
-            .map_err(|_| ())?;
-        t.fpu.load(u64::from(t.tid), &fp);
+        let mut space = t.proc.space.lock();
+        t.fpu
+            .load(u64::from(t.tid), |area| space.read(r.fp_addr, area).map_err(|_| ()))?;
     }
     t.interrupted = None;
     Ok(t.ctx.gprs.rax as i64)

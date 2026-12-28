@@ -3190,11 +3190,10 @@ fn msg_within(
             None
         };
         let total = s.write_size(total as u64);
-        if !crate::memory::heap_allows(total as u64) {
+        let Some(mut data) = crate::memory::try_with_capacity(total) else {
             return -ENOBUFS;
-        }
+        };
         *budget = budget.saturating_sub(total);
-        let mut data = Vec::with_capacity(total);
         {
             let mut space = t.proc.space.lock();
             for (base, len) in parts() {

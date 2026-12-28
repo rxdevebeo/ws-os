@@ -230,8 +230,8 @@ impl FpuState {
 }
 
 impl FpuState {
-    /// Байты состояния потока `tid` (для кадра сигнала).
-    pub fn snapshot(&self, tid: u64) -> alloc::vec::Vec<u8> {
+    /// Байты состояния потока `tid` (для кадра сигнала). `None` — нет кучи.
+    pub fn snapshot(&self, tid: u64) -> Option<alloc::vec::Vec<u8>> {
         assert_bsp();
         if OWNER.load(Ordering::Relaxed) == tid {
             // SAFETY: область потока выровнена и нужного размера; регистры
@@ -239,20 +239,26 @@ impl FpuState {
             unsafe { save(self.area) };
         }
         // SAFETY: область размера AREA_SIZE.
-        unsafe { core::slice::from_raw_parts(self.area, area_size()) }.to_vec()
+        let area = unsafe { core::slice::from_raw_parts(self.area, area_size()) };
+        let mut copy = alloc::vec::Vec::new();
+        copy.try_reserve_exact(area.len()).ok()?;
+        copy.extend_from_slice(area);
+        Some(copy)
     }
 
-    /// Заменяет состояние потока `tid` байтами из кадра сигнала (rt_sigreturn).
-    /// Поля, на которых XRSTOR/FXRSTOR дали бы #GP в ядре, исправляются.
-    pub fn load(&mut self, tid: u64, bytes: &[u8]) {
+    /// Заменяет состояние потока `tid` байтами из кадра сигнала (rt_sigreturn):
+    /// их кладёт в область `read`. Поля, на которых XRSTOR/FXRSTOR дали бы #GP
+    /// в ядре, исправляются и после его отказа.
+    pub fn load(
+        &mut self,
+        tid: u64,
+        read: impl FnOnce(&mut [u8]) -> Result<(), ()>,
+    ) -> Result<(), ()> {
         assert_bsp();
         let size = area_size();
-        if bytes.len() < size {
-            return;
-        }
         // SAFETY: область размера AREA_SIZE.
         let area = unsafe { core::slice::from_raw_parts_mut(self.area, size) };
-        area.copy_from_slice(&bytes[..size]);
+        let r = read(area);
         // MXCSR: только биты, разрешённые MXCSR_MASK (берём из чистого состояния).
         // SAFETY: CLEAN — область размера AREA_SIZE.
         let clean = unsafe {
@@ -274,6 +280,7 @@ impl FpuState {
             area[520..576].fill(0);
         }
         self.forget_registers(tid);
+        r
     }
 
     /// Начальное состояние (для обработчика сигнала).
