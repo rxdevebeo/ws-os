@@ -23,9 +23,14 @@ tools/audit-accepted.txt; новые записи дают код 1.
 Alpine (dl-cdn.alpinelinux.org) и последнего выпуска Bun (api.github.com). Код возврата: 1 — найдены
 уязвимости или вызовы вне профиля, 0 — нет. Запуск раз в сутки — например,
 cron: `0 6 * * * cd ~/projects/WS-OS && python3 -I tools/audit.py --trace`.
+
+GITHUB_TOKEN — необязательный токен для api.github.com: без него лимит запросов
+общий на адрес, а машины CI делят адреса с чужими заданиями. Версия Bun —
+справка: не узнали её — предупреждение. Сбой OSV или Alpine — ошибка.
 """
 
 import glob
+import http.client
 import io
 import json
 import os
@@ -33,17 +38,31 @@ import re
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UA = {"User-Agent": "wsos-audit", "Content-Type": "application/json"}
 
 
-def http_json(url, body=None):
+def http_json(url, body=None, token=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=UA)
+    if token:
+        # При перенаправлении на другой адрес токен не уходит.
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.load(r)
+
+
+def latest_bun(get=http_json):
+    """Последний выпуск Bun или None, если GitHub не ответил как надо."""
+    try:
+        release = get("https://api.github.com/repos/oven-sh/bun/releases/latest", token=os.environ.get("GITHUB_TOKEN"))
+        return release["tag_name"].removeprefix("bun-v")
+    except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
+        print(f"  WARNING  Bun: последняя версия неизвестна, api.github.com: {e!r}")
+        return None
 
 
 # Рабочее пространство (в нём и httpd/), программы со своим файлом блокировки
@@ -124,6 +143,11 @@ def self_test():
     assert all(re.fullmatch(r"v\d+\.\d+", b) for b, _, _, _ in lock["alpine"])
     crates = {name for _, name, _ in cargo_packages()}
     assert {"rustls", "x86_64", "bootloader_api"} <= crates, "не все файлы блокировки прочитаны"
+
+    def refuse(url, token=None):
+        raise urllib.error.HTTPError(url, 403, "rate limit exceeded", None, None)
+    assert latest_bun(refuse) is None
+    assert latest_bun(lambda url, token=None: {"tag_name": "bun-v1.2.3"}) == "1.2.3"
     print(f"ok   audit: крейтов {len(crates)}, пакетов Alpine {len(lock['alpine'])}, файлов блокировки {len(CARGO_LOCKS)}")
 
 
@@ -233,8 +257,11 @@ def main():
     stale = sorted(ok_ids - {(v, name) for (_, name, _), ids in found.items() for v in ids})
     for vid, name in stale:
         print(f"  устарела {name}: {vid} — записи больше нет, убрать из tools/audit-accepted.txt")
-    latest = http_json("https://api.github.com/repos/oven-sh/bun/releases/latest")["tag_name"].removeprefix("bun-v")
-    if latest != lock["bun"]:
+    latest = latest_bun()
+    if latest is None:
+        # Просили трассу новой версии, а её не было: это не «чисто».
+        bad |= trace
+    elif latest != lock["bun"]:
         print(f"Bun: вышел {latest}, в образе {lock['bun']}")
         if trace:
             bad |= not trace_bun(latest)
