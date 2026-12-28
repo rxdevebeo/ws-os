@@ -3176,6 +3176,36 @@ impl<'a> Socket<'a> {
             && self.listen_gate.is_none_or(|f| f(port, IpEndpoint::new(ip_repr.src_addr(), repr.src_port)))
     }
 
+    /// WSOS: the end of the receive window that begins at `window_start`.
+    fn window_end(&self, window_start: TcpSeqNumber) -> TcpSeqNumber {
+        let Some(last_ack) = self.remote_last_ack else {
+            return window_start;
+        };
+        // WSOS: объявленное окно не может быть шире свободного места в
+        // буфере: всё принятое в окне ставится в очередь буфера
+        // (`enqueue_unallocated` с `assert!`), лишнее уронило бы ядро.
+        let edge = last_ack + ((self.remote_last_win as usize) << self.remote_win_shift);
+        self.remote_win_edge
+            .map_or(edge, |offered| offered.max(edge))
+            .min(window_start + self.rx_buffer.window())
+            // WSOS: a FIN takes a number of its own past the edge it was
+            // offered: with the data before it at the edge, the edge is
+            // one less than the next number. That is an empty window, not
+            // a negative one: the slices in `process` would panic.
+            .max(window_start)
+    }
+
+    /// WSOS: for the fuzzer, which aims at the edges: the first number not
+    /// acknowledged by the peer, the highest ever sent, the next expected one
+    /// and the end of the receive window.
+    #[cfg(fuzzing)]
+    pub fn edges(&self) -> [TcpSeqNumber; 4] {
+        let next = self.remote_seq_no + self.rx_buffer.len();
+        let queued = self.local_seq_no + self.tx_buffer.len() + 1;
+        let sent = self.rtte.max_seq_sent.unwrap_or(queued);
+        [self.local_seq_no, sent, next, self.window_end(next)]
+    }
+
     pub(crate) fn process(
         &mut self,
         cx: &mut Context,
@@ -3315,22 +3345,7 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
-        let window_end = if let Some(last_ack) = self.remote_last_ack {
-            // WSOS: объявленное окно не может быть шире свободного места в
-            // буфере: всё принятое в окне ставится в очередь буфера
-            // (`enqueue_unallocated` с `assert!`), лишнее уронило бы ядро.
-            let edge = last_ack + ((self.remote_last_win as usize) << self.remote_win_shift);
-            self.remote_win_edge
-                .map_or(edge, |offered| offered.max(edge))
-                .min(window_start + self.rx_buffer.window())
-                // WSOS: a FIN takes a number of its own past the edge it was
-                // offered: with the data before it at the edge, the edge is
-                // one less than the next number. That is an empty window, not
-                // a negative one: the slices below would panic.
-                .max(window_start)
-        } else {
-            window_start
-        };
+        let window_end = self.window_end(window_start);
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
@@ -3349,6 +3364,11 @@ impl<'a> Socket<'a> {
                         );
                         false
                     }
+                    // WSOS: the data is known, but the FIN after it has a
+                    // number of its own, and that one is next: a resend of the
+                    // last data with the FIN. Refused, it cost the peer one
+                    // more timeout.
+                    (false, _) if repr.control == TcpControl::Fin && segment_end == window_start => true,
                     (true, true) => {
                         if window_start == segment_start {
                             true
@@ -14156,6 +14176,33 @@ mod test {
                 );
             }
             assert!((20..10_000).step_by(10).any(|ms| fin(&mut s, ms)), "sack {sack}");
+        }
+    }
+
+    /// The last data comes again, now with the FIN: the FIN is new. Also with
+    /// a full receive buffer.
+    #[test]
+    fn test_fin_after_known_data() {
+        for (len, read) in [(6, true), (6, false), (64, false)] {
+            let mut s = socket_established();
+            let data = [7; 64];
+            let mut frame = TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &data[..len],
+                ..SEND_TEMPL
+            };
+            send(&mut s, Instant::from_millis(0), &frame);
+            if read {
+                s.recv(|d| (d.len(), ())).unwrap();
+            }
+            frame.control = TcpControl::Fin;
+            for ms in [500, 600] {
+                send(&mut s, Instant::from_millis(ms), &frame);
+                assert_eq!(s.state, State::CloseWait);
+                assert_eq!(s.remote_seq_no + s.rx_buffer.len(), REMOTE_SEQ + 1 + len + 1);
+            }
+            assert_eq!(s.recv_queue(), if read { 0 } else { len });
         }
     }
 }
