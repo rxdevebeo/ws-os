@@ -265,7 +265,7 @@ struct Placed {
 }
 
 impl Placed {
-    /// `false` — изменению не нашлось места.
+    /// `false` — изменениям не хватило места.
     fn fill<'a>(
         &mut self,
         space: &mut Space,
@@ -273,9 +273,10 @@ impl Placed {
         mut left: u64,
     ) -> Result<bool, Error> {
         let mut items = items.peekable();
+        let mut rest = record::Rest::default();
         loop {
             let max = (space.largest() as usize).saturating_mul(BLOCK);
-            let Some(mut data) = record::next(&mut items, &mut left, max)? else {
+            let Some(mut data) = record::next(&mut items, &mut rest, &mut left, max)? else {
                 return Ok(false);
             };
             let mut link = Link {
@@ -293,7 +294,7 @@ impl Placed {
             data.resize(data.len().next_multiple_of(BLOCK), 0);
             self.writes.push((start, data));
             self.links.push(link);
-            if items.peek().is_none() {
+            if rest.is_empty() && items.peek().is_none() {
                 return Ok(true);
             }
         }
@@ -643,11 +644,15 @@ impl Store {
             s.chain.push(link);
         }
         s.chain.reverse();
+        let mut part = Vec::new();
         for link in s.chain.clone() {
             let data = read_record(disk, blocks, link)?;
-            for op in record::ops(&data)? {
+            for op in record::ops(&data, &mut part)? {
                 replay(&mut s, op?)?;
             }
+        }
+        if !part.is_empty() {
+            return Err(Error::Corrupt("journal entry is cut"));
         }
         for link in &s.chain {
             s.space
@@ -943,8 +948,8 @@ impl Store {
         });
     }
 
-    /// Записи плана по местам, без сумм; `None` — какому-то изменению не
-    /// нашлось непрерывного места. Запись — не больше самой большой дыры: место,
+    /// Записи плана по местам, без сумм; `None` — не хватило
+    /// места. Запись — не больше самой большой дыры: место,
     /// которое держит откат, дробит свободное, а кодировать каталог заново
     /// записями мельче — под замком — дорого.
     fn place(&mut self, whole: bool) -> Result<Option<Placed>, Error> {
@@ -1181,15 +1186,110 @@ mod tests {
         assert!(placed.fill(&mut space, items(), bytes).unwrap());
         let used: u64 = placed.links.iter().map(Link::blocks).sum();
         assert_eq!(space.free() + used, free);
-        let mut back = Vec::new();
+        let (mut back, mut part) = (Vec::new(), Vec::new());
         for ((start, data), link) in placed.writes.iter().zip(&placed.links) {
             assert_eq!(*start, link.start);
             assert_eq!(data.len() as u64, link.blocks() * BLOCK as u64);
             assert!(link.blocks() <= 2);
-            back.extend(record::ops(&data[..link.len as usize]).unwrap());
+            back.extend(record::ops(&data[..link.len as usize], &mut part).unwrap());
         }
         assert!(back.into_iter().map(Result::unwrap).eq(names.iter().map(|n| Op::Dir(n.clone()))));
         let mut placed = Placed::default();
         assert!(!placed.fill(&mut holes(3), items(), bytes).unwrap());
+    }
+
+    /// Изменения в несколько блоков ложатся кусками в дыры по одному блоку.
+    #[test]
+    fn a_long_change_fits_single_blocks() {
+        let long = |c: &str| [c.repeat(250).as_str(); 4].join("/");
+        let extents = (0..MAX_EXTENTS as u64).map(|i| Extent { start: i, len: 1 });
+        let file = File {
+            id: 7,
+            size: 1,
+            mtime: 2,
+            sums: 3,
+            extents: extents.collect(),
+        };
+        let ops = [
+            Op::Dir(String::from("a")),
+            Op::Rename(long("b"), long("c")),
+            Op::Remove(String::from("d")),
+            Op::File(long("e"), Arc::new(file)),
+            Op::Dir(long("f")),
+            Op::Remove(String::from("g")),
+        ];
+        let bytes = ops.iter().map(|o| o.item().len() as u64).sum();
+        let mut space = Space::new(0, 1000);
+        for i in 0..500 {
+            space.take(i * 2, 1).unwrap();
+        }
+        let mut placed = Placed::default();
+        assert!(placed.fill(&mut space, ops.iter().map(Op::item), bytes).unwrap());
+        let (mut back, mut part) = (Vec::new(), Vec::new());
+        for ((_, data), link) in placed.writes.iter().zip(&placed.links) {
+            assert_eq!(link.blocks(), 1);
+            let got = record::ops(&data[..link.len as usize], &mut part).unwrap();
+            back.extend(got.map(Result::unwrap));
+        }
+        assert!(part.is_empty());
+        assert_eq!(back, ops);
+        // Без одной записи посередине изменение не собрать.
+        let mut part = Vec::new();
+        let cut = placed.writes.iter().zip(&placed.links).enumerate().filter(|(i, _)| *i != 3);
+        let wrong = cut.flat_map(|(_, ((_, data), link))| {
+            let got = record::ops(&data[..link.len as usize], &mut part).unwrap();
+            got.collect::<Vec<_>>()
+        });
+        assert!(wrong.collect::<Result<Vec<_>, _>>().is_err());
+    }
+
+    struct Map(BTreeMap<u64, [u8; BLOCK]>);
+
+    impl Disk for Map {
+        fn blocks(&self) -> u64 {
+            MIN_BLOCKS
+        }
+        fn read(&mut self, at: u64, buf: &mut [u8; BLOCK]) -> Result<(), Error> {
+            *buf = self.0.get(&at).copied().unwrap_or([0; BLOCK]);
+            Ok(())
+        }
+        fn write(&mut self, at: u64, buf: &[u8; BLOCK]) -> Result<(), Error> {
+            self.0.insert(at, *buf);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// Дыры — по одному блоку, а файл лежит в сотнях участков: фиксация
+    /// проходит, и хранилище монтируется — и по журналу, и по каталогу.
+    #[test]
+    fn single_holes_do_not_stop_commits() {
+        let mut d = Map(BTreeMap::new());
+        let mut s = Store::format(&mut d).unwrap();
+        for at in (FIRST..MIN_BLOCKS).step_by(2) {
+            let _ = s.space.take(at, 1);
+        }
+        assert_eq!(s.space.largest(), 1);
+        for (i, rewrite) in [false, true].into_iter().enumerate() {
+            let mut draft = Draft::default();
+            s.extend(&mut draft, 1500).unwrap();
+            assert_eq!(draft.extents.len(), 1500);
+            let file = File {
+                id: s.new_id(),
+                size: 1400 * BLOCK as u64,
+                mtime: 1,
+                sums: 0,
+                extents: Vec::new(),
+            };
+            let name = alloc::format!("file-{i}");
+            s.finish(&mut draft, &name, file, false).unwrap();
+            s.rewrite = rewrite;
+            assert!(s.commit(&mut d).unwrap());
+            let back = Store::mount(&mut d).unwrap().unwrap();
+            assert!(!back.rolled_back());
+            assert!(back.iter().eq(s.iter()));
+        }
     }
 }

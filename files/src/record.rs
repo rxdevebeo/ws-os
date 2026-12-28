@@ -1,6 +1,8 @@
 //! Записи журнала каталога. Запись: ссылка на предыдущую ([`Link`], нули — её
 //! нет), затем изменения подряд. Изменение: байт вида, пути (длина u16 и
-//! байты), у файла — поля и участки.
+//! байты), у файла — поля и участки. Изменение, которому нет места подряд,
+//! лежит кусками в соседних записях: байт вида ([`MORE`] или [`LAST`]), длина
+//! u16 и байты; между кусками других изменений нет.
 
 use crate::{BLOCK, Error, Extent, File, MAX_EXTENTS, MAX_PATH, Node};
 use alloc::string::String;
@@ -12,6 +14,11 @@ use core::iter::Peekable;
 pub const MAX_RECORD: usize = 256 * 1024;
 /// Ссылка на диске: `start` u64, `len` u32, `hash` u64.
 const LINK: usize = 20;
+/// Кусок изменения, за которым есть ещё, и последний.
+const MORE: u8 = 5;
+const LAST: u8 = 6;
+/// Вид и длина куска.
+const PIECE: usize = 3;
 
 /// Где лежит запись; `len` — байт.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -139,28 +146,73 @@ impl Item<'_> {
     }
 }
 
+/// Изменение, которое пишется кусками: ещё не записанное.
+#[derive(Default)]
+pub struct Rest {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Rest {
+    fn len(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Очередная запись, место под ссылку — нули ([`seal`]): столько изменений,
-/// сколько входит в `max` байт; `None` — не входит и первое. `left` — байт во
-/// всех оставшихся изменениях: куча берётся сразу, с местом до целого блока; не
-/// хватило её — ошибка: в ядре отказ растущего `Vec` — паника. Проход один:
-/// каталог кодируется под замком хранилища.
+/// сколько входит в `max` байт; `None` — нет и блока. Изменение больше `max` —
+/// кусками, остаток — в `rest`. `left` — байт во всех оставшихся изменениях:
+/// куча берётся сразу, с местом до целого блока; не хватило её — ошибка: в ядре
+/// отказ растущего `Vec` — паника. Проход один: каталог кодируется под замком
+/// хранилища.
 pub fn next<'a>(
     items: &mut Peekable<impl Iterator<Item = Item<'a>>>,
+    rest: &mut Rest,
     left: &mut u64,
     max: usize,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let size = max.min(MAX_RECORD).min(LINK.saturating_add(*left as usize));
+    if max < BLOCK {
+        return Ok(None);
+    }
+    let max = max.min(MAX_RECORD);
+    if rest.is_empty()
+        && let Some(item) = items.next_if(|i| LINK + i.len() > max)
+    {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(item.len()).map_err(|_| Error::NoMemory)?;
+        item.put(&mut bytes);
+        *left = left.saturating_sub(bytes.len() as u64);
+        *rest = Rest { bytes, at: 0 };
+    }
+    let first = match rest.len() {
+        0 => LINK,
+        n => LINK + PIECE + n,
+    };
+    let size = max.min(first.saturating_add(*left as usize));
     let mut cur = Vec::new();
-    cur.try_reserve_exact(size.max(LINK).next_multiple_of(BLOCK))
+    cur.try_reserve_exact(size.next_multiple_of(BLOCK))
         .map_err(|_| Error::NoMemory)?;
     cur.resize(LINK, 0);
-    while let Some(item) = items.next_if(|i| cur.len() + i.len() <= size) {
-        item.put(&mut cur);
+    if !rest.is_empty() {
+        let n = rest.len().min(size - LINK - PIECE);
+        cur.push(if n < rest.len() { MORE } else { LAST });
+        cur.extend_from_slice(&(n as u16).to_le_bytes());
+        cur.extend_from_slice(&rest.bytes[rest.at..rest.at + n]);
+        rest.at += n;
     }
-    *left = left.saturating_sub((cur.len() - LINK) as u64);
+    if rest.is_empty() {
+        let start = cur.len();
+        while let Some(item) = items.next_if(|i| cur.len() + i.len() <= size) {
+            item.put(&mut cur);
+        }
+        *left = left.saturating_sub((cur.len() - start) as u64);
+    }
     // Каталог может быть пуст: запись из одной ссылки.
-    let nothing = cur.len() == LINK && items.peek().is_some();
-    Ok((!nothing).then_some(cur))
+    Ok(Some(cur))
 }
 
 /// Записывает ссылку на предыдущую запись.
@@ -232,6 +284,37 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// Следующее изменение, собранное из кусков; `None` — последний ещё в
+    /// следующей записи.
+    fn whole(&mut self, part: &mut Vec<u8>) -> Result<Option<Op>, Error> {
+        let kind = self.0.first().copied();
+        if !matches!(kind, Some(MORE | LAST)) {
+            return match part.is_empty() {
+                true => self.op().map(Some),
+                false => Err(Error::Corrupt("journal entry is cut")),
+            };
+        }
+        self.bytes(1)?;
+        let n = self.u16()?;
+        let piece = self.bytes(n)?;
+        // Кусок — последнее в своей записи, если за ним есть ещё.
+        if kind == Some(MORE) && !self.0.is_empty() || part.len() + n > MAX_RECORD {
+            return Err(Error::Corrupt("journal entry"));
+        }
+        part.try_reserve_exact(n).map_err(|_| Error::NoMemory)?;
+        part.extend_from_slice(piece);
+        if kind == Some(MORE) {
+            return Ok(None);
+        }
+        let bytes = core::mem::take(part);
+        let mut r = Reader(&bytes);
+        let op = r.op()?;
+        match r.0.is_empty() {
+            true => Ok(Some(op)),
+            false => Err(Error::Corrupt("journal entry")),
+        }
+    }
+
     fn op(&mut self) -> Result<Op, Error> {
         Ok(match self.array::<1>()?[0] {
             1 => Op::Dir(self.path()?),
@@ -251,8 +334,12 @@ pub fn previous(record: &[u8]) -> Result<Option<Link>, Error> {
     Ok(Link::parse(record))
 }
 
-/// Изменения записи по порядку, до первой ошибки.
-pub fn ops(record: &[u8]) -> Result<impl Iterator<Item = Result<Op, Error>> + use<'_>, Error> {
+/// Изменения записи по порядку, до первой ошибки. `part` — начало изменения,
+/// которое не кончилось в прошлой записи; после последней оно пусто.
+pub fn ops<'a>(
+    record: &'a [u8],
+    part: &'a mut Vec<u8>,
+) -> Result<impl Iterator<Item = Result<Op, Error>> + use<'a>, Error> {
     let mut r = Reader(record);
     r.bytes(LINK)?;
     let mut failed = false;
@@ -260,7 +347,7 @@ pub fn ops(record: &[u8]) -> Result<impl Iterator<Item = Result<Op, Error>> + us
         if r.0.is_empty() || failed {
             return None;
         }
-        let op = r.op();
+        let op = r.whole(part).transpose()?;
         failed = op.is_err();
         Some(op)
     }))
