@@ -186,6 +186,64 @@ class Backups(unittest.TestCase):
         self.assertTrue({"20200102T000000Z", "notes"} <= set(left), left)
         self.assertEqual(list(self.store.glob(".pull-*")), [])
 
+    def test_a_copy_with_a_lost_description_is_kept(self):
+        self.archive({".apps/app/note": b"one"})
+        self.assertEqual(self.pull().returncode, 0)
+        self.age(self.names()[0], "20200109T000000Z")
+        # Архивы целы, а описания пропали, оборваны или не читаются.
+        whole = (self.store / "20200109T000000Z.tar").read_bytes()
+        text = (self.store / "20200109T000000Z.json").read_text()
+        lost = [f"2020010{n}T000000Z" for n in range(1, 7)]
+        for n, name in enumerate(lost):
+            (self.store / f"{name}.tar").write_bytes(whole)
+            if n % 3:
+                (self.store / f"{name}.json").write_text(text[: 40 * (n % 3 - 1)])
+        r = self.pull("--last", "1", "--days", "1", "--weeks", "1", "--months", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLessEqual(set(lost), set(self.names()))
+        self.assertIn(f"{lost[0]}: kept", r.stderr)
+        self.assertIn(f"{lost[0]}  UNKNOWN", self.run_tool("list", self.store).stdout)
+        # Хранилище — как у остальных копий каталога.
+        self.assertEqual(self.run_tool("verify", self.store).returncode, 0)
+        self.assertEqual(json.loads((self.store / f"{lost[0]}.json").read_text())["store"], "data")
+        self.age(self.names()[-1], "20200110T000000Z")
+        r = self.pull("--last", "1", "--days", "1", "--weeks", "1", "--months", "1")
+        self.assertIn(f"removed by age: {lost[0]}", r.stdout)
+
+    def test_verify_does_not_invent_the_store(self):
+        self.serve(f'case "$*" in *" db export") cat {self.source} ;; *) exit 1 ;; esac')
+        self.archive({"app/note": b"one"})
+        self.assertEqual(self.pull("--store", "db").returncode, 0)
+        [name] = self.names()
+        self.age(name, "20200101T000000Z")
+        about = self.store / "20200101T000000Z.json"
+        about.unlink()
+        for _ in range(2):
+            r = self.run_tool("verify", self.store)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("not known which store", r.stderr)
+            self.assertEqual(json.loads(about.read_text())["store"], "unknown")
+        self.assertIn("no good copies", self.run_tool("check", self.store).stderr)
+        for store in ("data", "db"):
+            r = self.pull("--store", store)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("use another directory", r.stderr)
+
+    def test_verify_of_an_empty_directory_is_an_error(self):
+        self.store.mkdir()
+        r = self.run_tool("verify", self.store)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no copies", r.stderr)
+
+    def test_a_clock_set_back_does_not_cost_the_new_copy(self):
+        self.archive({".apps/app/note": b"one"})
+        steps = ("--last", "1", "--days", "1", "--weeks", "1", "--months", "1")
+        self.assertEqual(self.pull(*steps).returncode, 0)
+        self.age(self.names()[0], "29990101T000000Z")
+        r = self.pull(*steps)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.names()), 2)
+
     def test_an_export_with_damaged_files_leaves_no_copy(self):
         self.archive({".apps/app/note": b"one"})
         self.assertEqual(self.pull().returncode, 0)

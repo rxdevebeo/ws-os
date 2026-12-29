@@ -400,7 +400,9 @@ about.
    Every copy is read completely and its SQLite databases are checked. Kept are the
    last 7, then one for each of 14 days, 8 weeks and 12 months. Of the copies that
    failed the check only the last 3 are kept. `wsos backups verify DIR` checks them
-   again; a copy that fails is `BAD` for `list`, `check` and `wsos drill` too.
+   again; a copy that fails is `BAD` for `list`, `check` and `wsos drill` too. A copy
+   whose description (the `.json` file) is lost is `UNKNOWN`: `check` does not count it
+   and `pull` does not remove it until `verify` has written the description again.
 
 3. Check separately that copies are fresh, and connect the exit code to an alert:
 

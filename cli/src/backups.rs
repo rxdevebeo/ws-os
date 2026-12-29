@@ -98,6 +98,30 @@ struct Item {
     error: Option<String>,
 }
 
+/// Хранилище, из которого копия.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Store {
+    #[default]
+    Data,
+    Db,
+    /// Описание потеряно, а по архиву не видно.
+    Unknown,
+}
+
+impl Store {
+    fn of(db: bool) -> Store {
+        if db { Store::Db } else { Store::Data }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Store::Data => "data",
+            Store::Db => "db",
+            Store::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 struct About {
     ok: bool,
@@ -106,15 +130,17 @@ struct About {
     sha256: String,
     files: BTreeMap<String, Item>,
     databases: u64,
-    db: bool,
+    store: Store,
     /// Откуда копия; в описаниях прежних версий пусто.
     host: String,
     verified: u64,
 }
 
 impl About {
+    /// `None` — описания нет или оно не читается: о копии ничего не известно.
     fn read(path: &Path) -> Option<About> {
         let v = Value::parse(&fs::read_to_string(path).ok()?).ok()?;
+        let Value::Bool(ok) = *v.get("ok") else { return None };
         let number = |v: &Value| match v {
             Value::Num(n) => n.parse().unwrap_or(0),
             _ => 0,
@@ -139,13 +165,18 @@ impl About {
             }
         }
         Some(About {
-            ok: v.get("ok").is_true(),
+            ok,
             why: v.get("why").items().iter().map(text).collect(),
             size: number(v.get("size")),
             sha256: text(v.get("sha256")),
             files,
             databases: number(v.get("databases")),
-            db: v.get("store").str() == Some("db"),
+            // В описаниях прежних версий поля нет: тогда был только `/data`.
+            store: match v.get("store").str() {
+                Some("db") => Store::Db,
+                Some("unknown") => Store::Unknown,
+                _ => Store::Data,
+            },
             host: text(v.get("host")),
             verified: number(v.get("verified")),
         })
@@ -156,7 +187,7 @@ impl About {
         j.key("ok").bool(self.ok).key("why").strs(&self.why);
         j.key("size").num(self.size).key("sha256").str(&self.sha256);
         j.key("databases").num(self.databases).key("verified").num(self.verified);
-        j.key("store").str(if self.db { "db" } else { "data" });
+        j.key("store").str(self.store.name());
         if !self.host.is_empty() {
             j.key("host").str(&self.host);
         }
@@ -215,12 +246,12 @@ impl About {
 }
 
 /// Область программы, к которой относится файл копии.
-fn area_of(path: &str, db: bool) -> &str {
+fn area_of(path: &str, store: Store) -> &str {
     let mut parts = path.split('/');
     match (parts.next(), parts.next()) {
         (Some(".apps"), next) => next.unwrap_or_default(),
         // В копии /db области — в корне архива.
-        (Some(first), Some(_)) if db => first,
+        (Some(first), Some(_)) if store == Store::Db => first,
         _ => "",
     }
 }
@@ -353,9 +384,9 @@ fn digest(path: &Path) -> Result<String, String> {
     }
 }
 
-fn describe(path: &Path, db: bool, seconds: u64) -> Result<About, String> {
+fn describe(path: &Path, store: Store, seconds: u64) -> Result<About, String> {
     let size = fs::metadata(path).map_err(|e| at(path, e))?.len();
-    let mut about = About { size, sha256: digest(path)?, db, verified: now() as u64, ..About::default() };
+    let mut about = About { size, sha256: digest(path)?, store, verified: now() as u64, ..About::default() };
     match inspect(path, seconds) {
         Ok((files, databases, bad)) => {
             (about.ok, about.why) = (bad.is_empty(), bad);
@@ -369,13 +400,31 @@ fn describe(path: &Path, db: bool, seconds: u64) -> Result<About, String> {
 struct Kept {
     name: String,
     time: i64,
-    /// `None` — описания нет: проверка не закончена.
+    /// `None` — о копии ничего не известно ([`About::read`]).
     about: Option<About>,
 }
 
 impl Kept {
+    fn store(&self) -> Store {
+        self.about.as_ref().map_or(Store::Unknown, |a| a.store)
+    }
+
+    /// Проверена и годна. Копия неизвестно чего здешней копией не считается.
     fn good(&self) -> bool {
-        self.about.as_ref().is_some_and(|a| a.ok)
+        self.about.as_ref().is_some_and(|a| a.ok) && self.store() != Store::Unknown
+    }
+
+    /// Проверена и не годна.
+    fn bad(&self) -> bool {
+        self.about.as_ref().is_some_and(|a| !a.ok)
+    }
+
+    fn state(&self) -> &'static str {
+        match (self.good(), self.bad()) {
+            (true, _) => "good",
+            (_, true) => "BAD",
+            _ => "UNKNOWN",
+        }
     }
 }
 
@@ -433,12 +482,19 @@ fn kept(times: &[i64], steps: &Steps) -> BTreeSet<i64> {
     keep
 }
 
-fn prune(root: &Path, steps: &Steps) -> Result<(), String> {
+/// Удаляет лишнее. `new` — копия этого запуска: она остаётся, даже если часы
+/// перевели назад и по имени она старше прежних. Копия, о которой ничего не
+/// известно, сроком не удаляется: в ней могут быть целые данные.
+fn prune(root: &Path, steps: &Steps, new: &str) -> Result<(), String> {
     let found = copies(root)?;
     let good: Vec<i64> = found.iter().filter(|k| k.good()).map(|k| k.time).collect();
     let mut keep = kept(&good, steps);
-    keep.extend(found.iter().rev().filter(|k| !k.good()).take(KEEP_BAD).map(|k| k.time));
-    for k in found.iter().filter(|k| !keep.contains(&k.time)) {
+    keep.extend(found.iter().rev().filter(|k| k.bad()).take(KEEP_BAD).map(|k| k.time));
+    for k in found.iter().filter(|k| k.name != new && !keep.contains(&k.time)) {
+        if !k.good() && !k.bad() {
+            eprintln!("{}: kept, but it has no usable description: run wsos backups verify", k.name);
+            continue;
+        }
         let path = root.join(format!("{}.tar", k.name));
         fs::remove_file(&path).map_err(|e| at(&path, e))?;
         let _ = fs::remove_file(path.with_extension("json"));
@@ -450,15 +506,23 @@ fn prune(root: &Path, steps: &Steps) -> Result<(), String> {
 /// Каталог — для копий одного хранилища одного сервера: ротация и `check`
 /// считают их вместе, и чужие вытеснили бы свои.
 fn same_source(root: &Path, o: &Pull) -> Result<(), String> {
-    let last = copies(root)?.into_iter().rev().find_map(|k| k.about);
-    let Some(last) = last else { return Ok(()) };
-    if last.db != o.db {
-        let of = |db| if db { "/db" } else { "/data" };
+    let all = copies(root)?;
+    if all.is_empty() {
+        return Ok(());
+    }
+    let Some(last) = all.into_iter().rev().filter(|k| k.store() != Store::Unknown).find_map(|k| k.about) else {
         return Err(format!(
-            "{} keeps copies of {}: use another directory for {}",
+            "{}: the descriptions of the copies are lost, and it is not known which store and server they are of: use another directory",
+            root.display()
+        ));
+    };
+    let store = Store::of(o.db);
+    if last.store != store {
+        return Err(format!(
+            "{} keeps copies of /{}: use another directory for /{}",
             root.display(),
-            of(last.db),
-            of(o.db)
+            last.store.name(),
+            store.name()
         ));
     }
     let host = machine(o.host);
@@ -609,19 +673,24 @@ pub fn pull(o: &Pull, root: &Path, seconds: u64) -> Result<bool, String> {
     }
     let part = Part(root.join(format!(".pull-{name}")));
     fetch(o, root, &part.0)?;
-    let mut about = describe(&part.0, o.db, seconds)?;
+    let mut about = describe(&part.0, Store::of(o.db), seconds)?;
     about.host = machine(o.host).into();
     // Windows не удалила бы такой файл по сроку.
     #[cfg(unix)]
     fs::set_permissions(&part.0, std::os::unix::fs::PermissionsExt::from_mode(0o400)).map_err(|e| at(&part.0, e))?;
-    fs::rename(&part.0, &last).map_err(|e| at(&last, e))?;
-    about.write(&last.with_extension("json"))?;
+    // Описание раньше архива: иначе сбой между ними оставил бы копию без него.
+    let json = last.with_extension("json");
+    about.write(&json)?;
+    fs::rename(&part.0, &last).map_err(|e| {
+        let _ = fs::remove_file(&json);
+        at(&last, e)
+    })?;
     #[cfg(unix)]
     File::open(root).and_then(|d| d.sync_all()).map_err(|e| at(root, e))?;
     let good = about.report(&name);
     // Негодная копия прежних не вытесняет: у годных свой счёт. Негодные
     // убираются и без новой годной, иначе они заняли бы весь диск.
-    prune(root, &o.steps)?;
+    prune(root, &o.steps, &name)?;
     Ok(good)
 }
 
@@ -653,11 +722,20 @@ pub fn verify(root: &Path, name: Option<&str>, seconds: u64) -> Result<bool, Str
     if let (Some(name), true) = (name, chosen.is_empty()) {
         return Err(format!("no copy {}", clean(name)));
     }
+    if all.is_empty() {
+        return Err("no copies".into());
+    }
+    // В каталоге — копии одного хранилища ([`same_source`]).
+    let store = all.iter().rev().map(Kept::store).find(|s| *s != Store::Unknown);
     let mut good = true;
     for k in chosen {
         let path = root.join(format!("{}.tar", k.name));
         let before = k.about.as_ref();
-        let checked = describe(&path, before.is_some_and(|a| a.db), seconds);
+        let store = match k.store() {
+            Store::Unknown => store.unwrap_or(Store::Unknown),
+            known => known,
+        };
+        let checked = describe(&path, store, seconds);
         let about = match (checked, before) {
             (Ok(about), None) => about,
             (Ok(about), Some(b)) if b.sha256 == about.sha256 => About { host: b.host.clone(), ..about },
@@ -674,6 +752,10 @@ pub fn verify(root: &Path, name: Option<&str>, seconds: u64) -> Result<bool, Str
         };
         about.write(&path.with_extension("json"))?;
         good &= about.report(&k.name);
+        if about.ok && about.store == Store::Unknown {
+            eprintln!("{}: it is not known which store and server it is of: check does not count it", k.name);
+            good = false;
+        }
     }
     Ok(good)
 }
@@ -681,10 +763,10 @@ pub fn verify(root: &Path, name: Option<&str>, seconds: u64) -> Result<bool, Str
 pub fn list(root: &Path, area: Option<&str>) -> Result<(), String> {
     for k in copies(root)? {
         let about = k.about.clone().unwrap_or_default();
-        println!("{}  {}  {} KiB", k.name, if k.good() { "good" } else { "BAD" }, about.size / 1024);
+        println!("{}  {}  {} KiB", k.name, k.state(), about.size / 1024);
         let Some(area) = area else { continue };
         for (path, f) in &about.files {
-            if f.link.is_some() || area_of(path, about.db) != area {
+            if f.link.is_some() || area_of(path, about.store) != area {
                 continue;
             }
             let rows: Vec<String> = f.rows.iter().map(|(t, n)| format!("{}={n}", clean(t))).collect();
@@ -703,7 +785,7 @@ pub fn diff(root: &Path, old: &str, new: &str, area: Option<&str>) -> Result<(),
         let (a, b) = (old.files.get(path), new.files.get(path));
         // Описание прежней версии свободных страниц не знает: это не изменение.
         let same = |a: &Item, b: &Item| *a == Item { free: a.free, ..b.clone() };
-        if a.zip(b).is_some_and(|(a, b)| same(a, b)) || area.is_some_and(|x| area_of(path, old.db) != x) {
+        if a.zip(b).is_some_and(|(a, b)| same(a, b)) || area.is_some_and(|x| area_of(path, old.store) != x) {
             continue;
         }
         let what = match (a, b) {
@@ -771,9 +853,9 @@ mod tests {
 
     #[test]
     fn areas() {
-        assert_eq!(area_of(".apps/app/x/y", false), "app");
-        assert_eq!(area_of("app/x", true), "app");
-        assert_eq!(area_of("note", true), "");
-        assert_eq!(area_of("app/x", false), "");
+        assert_eq!(area_of(".apps/app/x/y", Store::Data), "app");
+        assert_eq!(area_of("app/x", Store::Db), "app");
+        assert_eq!(area_of("note", Store::Db), "");
+        assert_eq!(area_of("app/x", Store::Data), "");
     }
 }
