@@ -1954,9 +1954,9 @@ async fn volume(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> {
     }
     match args[..] {
         ["status"] => Ok(volume::mirror_status()),
-        ["scrub"] => Ok(volume::mirror_maintenance(Request::Scrub).await),
-        ["replace"] => Ok(volume::mirror_maintenance(Request::Replace).await),
-        ["accept"] => Ok(volume::mirror_maintenance(Request::Accept).await),
+        ["scrub"] => Ok(volume::mirror_maintenance(Request::Scrub).await?),
+        ["replace"] => Ok(volume::mirror_maintenance(Request::Replace).await?),
+        ["accept"] => Ok(volume::mirror_maintenance(Request::Accept).await?),
         ["grow"] => Ok(volume::grow_command().await?),
         ["trim"] => Ok(volume::trim_command().await?),
         ["snapshots"] => Ok(archive::snapshots().await?),

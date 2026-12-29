@@ -925,11 +925,13 @@ pub async fn ask(request: Request) -> Result<Reply, Error> {
 }
 
 /// Команды обслуживания зеркала (`volume …` в консоли).
-pub async fn mirror_maintenance(request: Request) -> String {
+pub async fn mirror_maintenance(request: Request) -> Result<String, String> {
     match ask(request).await {
-        Ok(Reply::Repaired(n)) => alloc::format!("volume scrub completed, repaired {n} blocks\n"),
-        Ok(_) => mirror_status(),
-        Err(error) => alloc::format!("volume maintenance failed: {error:?}\n"),
+        Ok(Reply::Repaired(n)) => Ok(alloc::format!(
+            "volume scrub completed, repaired {n} blocks\n"
+        )),
+        Ok(_) => Ok(mirror_status()),
+        Err(error) => Err(alloc::format!("volume maintenance failed: {error:?}")),
     }
 }
 

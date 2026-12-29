@@ -68,8 +68,15 @@ pub(super) async fn serve(st: &mut State, request: Request) -> Result<Result<Rep
         }
         Request::Accept => {
             st.disks.pair_mut().ok_or(NO_MIRROR)?.accept()?;
-            st.store.set_alone(true)?;
-            commit::store(st, false).await?;
+            let saved = match st.store.set_alone(true) {
+                Ok(()) => commit::store(st, false).await,
+                e => e,
+            };
+            if saved.is_err() {
+                // Решение не на диске: записи ждут его снова.
+                st.disks.pair_mut().ok_or(NO_MIRROR)?.refuse();
+            }
+            saved?;
             Reply::Done
         }
         Request::Grow => {
