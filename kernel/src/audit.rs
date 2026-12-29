@@ -32,7 +32,8 @@
 //! старую цепочку, следующая запись — эпоха 0 нового ключа (номера и
 //! цепочка тегов продолжаются), соль адресов — от нового ключа. Служебный
 //! файл тома `.wsos/audit-key` хранит не начальный ключ, а ключ текущей
-//! эпохи с её номером, и после перезагрузки цепочка идёт с эпохи следующей;
+//! эпохи с её номером (новый пишется через секунды после смены, [`keep_key`]),
+//! и после перезагрузки цепочка идёт с эпохи следующей;
 //! новая метка `rules_reset` его отбрасывает. На томе он зашифрован
 //! (ChaCha20-Poly1305, ключ от секрета развёртывания `vault/key`, как у
 //! `vault.rs`): без `vault/key` новый ключ действует до перезагрузки.
@@ -80,6 +81,8 @@ struct State {
     epoch: u64,
     epoch_entries: u64,
     epoch_start_us: u64,
+    /// Задача [`keep_key`]: ключ эпохи сменился.
+    keeper: Option<core::task::Waker>,
     seq: u64,
     prev: [u8; 32],
     /// Записи Vault по программам: секунда и число по видам. Имён — не больше,
@@ -302,23 +305,44 @@ fn begin(mut initial: State) {
         guard.insert(initial).key = *key;
     }
     crate::executor::spawn(heartbeat());
+    crate::executor::spawn(keep_key());
+}
+
+/// Не чаще ключ эпохи на том не пишется, мс: эпоху сменяют и записи о
+/// программах, а каждая запись ключа — фиксация тома.
+const KEEP_KEY_MS: u64 = 5_000;
+
+/// Держит на томе ключ нынешней эпохи: прежний подписал бы и её записи, и всё,
+/// что записано после его сохранения.
+async fn keep_key() {
+    let mut saved = None;
+    loop {
+        let epoch = core::future::poll_fn(|cx| {
+            let mut guard = STATE.lock();
+            let Some(s) = guard.as_mut() else {
+                return core::task::Poll::Pending;
+            };
+            let now = s.on_volume.then(|| (s.id.clone(), s.epoch));
+            if now.is_some() && now != saved {
+                return core::task::Poll::Ready(now);
+            }
+            s.keeper = Some(cx.waker().clone());
+            core::task::Poll::Pending
+        })
+        .await;
+        match save_key().await {
+            Ok(()) => saved = epoch,
+            Err(why) => {
+                log!("audit", "WARNING: key of the epoch: {why}");
+                crate::timer::sleep_ms(HEARTBEAT_S * 1000).await;
+            }
+        }
+        crate::timer::sleep_ms(KEEP_KEY_MS).await;
+    }
 }
 
 async fn heartbeat() {
-    let mut saved = None;
     loop {
-        // Ключ эпохи на томе — нынешний: старый подписал бы её записи.
-        let epoch = STATE
-            .lock()
-            .as_ref()
-            .filter(|s| s.on_volume)
-            .map(|s| (s.id.clone(), s.epoch));
-        if epoch.is_some() && epoch != saved {
-            match save_key().await {
-                Ok(()) => saved = epoch,
-                Err(why) => log!("audit", "WARNING: key of the epoch: {why}"),
-            }
-        }
         crate::timer::sleep_ms(HEARTBEAT_S * 1000).await;
         record(
             "heartbeat",
@@ -521,6 +545,11 @@ fn record_locked(s: &mut State, kind: &str, text: &str) {
         s.epoch += 1;
         s.epoch_entries = 0;
         s.epoch_start_us = now;
+        if s.on_volume
+            && let Some(keeper) = s.keeper.take()
+        {
+            keeper.wake();
+        }
     }
     let text: String = text
         .chars()
