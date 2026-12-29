@@ -244,6 +244,10 @@ pub fn check_listed(fresh: bool) {
     // Том прежнего ядра списка не знает, но его счётчик загрузок подписан.
     let sealed = crate::vaultkey::enforced() && !fresh && kernel_file(crate::boot::FILE).is_none();
     let lost = listed::lost(found.as_ref(), |n| kernel_file(n).is_some(), &reset_mark(), sealed);
+    if found.is_none() && !lost.programs.is_empty() {
+        let names = listable();
+        found = Some(listed::Listed::unknown(names.iter().map(String::as_str), reset_mark()));
+    }
     for name in lost.programs.iter().chain(&lost.login) {
         log!(
             "volume",
@@ -398,6 +402,13 @@ pub async fn accept_lost() -> Result<(), i64> {
     r
 }
 
+/// Годные подписанные файлы на томе.
+fn listable() -> Vec<String> {
+    let mut names: Vec<String> = KERNEL_FILES.lock().iter().map(|(n, _)| n.clone()).collect();
+    names.retain(|n| !unsigned(n) && kernel_file(n).is_some());
+    names
+}
+
 /// Список вместе с файлами `new`, которые сейчас пишутся (имя и хеш); `None` — в
 /// нём уже всё есть, если не `anyway`.
 fn listing(new: &[(&str, listed::Hash)], anyway: bool) -> Option<listed::Listed> {
@@ -405,8 +416,7 @@ fn listing(new: &[(&str, listed::Hash)], anyway: bool) -> Option<listed::Listed>
     let mut list = old.clone().unwrap_or_default();
     list.set_reset(reset_mark(), |n| kernel_file(n).is_some());
     if old.is_none() {
-        let names: Vec<String> = KERNEL_FILES.lock().iter().map(|(n, _)| n.clone()).collect();
-        list.add(names.iter().map(String::as_str).filter(|n| !unsigned(n) && kernel_file(n).is_some()));
+        list.add(listable().iter().map(String::as_str));
     }
     list.add(new.iter().map(|(n, _)| *n).filter(|n| !unsigned(n)));
     if let Some(count) = *COUNT.lock() {

@@ -97,6 +97,16 @@ impl Listed {
         })
     }
 
+    /// Оба списка пропали, и что в них было, неизвестно: вместо них — список
+    /// нынешних файлов `valid` с именем самого [`FILE`]. По нему и после
+    /// следующих записей и загрузок видно ([`lost`]), что потеря не принята.
+    pub fn unknown<'a>(valid: impl IntoIterator<Item = &'a str>, reset: String) -> Self {
+        let mut list = Self { reset, ..Self::default() };
+        list.add(valid);
+        list.names.push(String::from(FILE));
+        list
+    }
+
     /// Имена и метка сброса: вторая копия, в файле счётчика загрузок.
     pub fn render_names(&self) -> String {
         alloc::format!("{NAMES}{}\n{RESET}{}\n", self.names.join(","), self.reset)
@@ -207,23 +217,25 @@ pub fn lost(
     reset: &str,
     sealed: bool,
 ) -> Lost {
-    let Some(listed) = listed else {
-        return match sealed {
-            true => Lost {
-                programs: Vec::from([String::from(FILE)]),
-                login: missing(&LOGIN, |n| !valid(n)),
-            },
-            false => Lost::default(),
-        };
+    let everything = || Lost {
+        programs: Vec::from([String::from(FILE)]),
+        login: missing(&LOGIN, |n| !valid(n)),
     };
-    let gone = |n: &str| listed.names.iter().any(|l| l == n) && !valid(n);
-    Lost {
-        programs: missing(&PROGRAMS, gone),
-        login: match listed.reset == reset {
-            true => missing(&LOGIN, gone),
-            false => Vec::new(),
+    let Some(listed) = listed else {
+        return if sealed { everything() } else { Lost::default() };
+    };
+    let was = |n: &str| listed.names.iter().any(|l| l == n);
+    let mut lost = match was(FILE) {
+        true => everything(),
+        false => Lost {
+            programs: missing(&PROGRAMS, |n| was(n) && !valid(n)),
+            login: missing(&LOGIN, |n| was(n) && !valid(n)),
         },
+    };
+    if listed.reset != reset {
+        lost.login.clear();
     }
+    lost
 }
 
 fn missing(names: &[&str], gone: impl Fn(&str) -> bool) -> Vec<String> {
@@ -328,5 +340,26 @@ mod tests {
         let got = lost(None, |n| n == "keys", "", true);
         assert_eq!(got.programs, [FILE]);
         assert_eq!(got.login, ["ssh-first"]);
+    }
+
+    /// Потеря списка помнится и после того, как записан новый.
+    #[test]
+    fn a_lost_list_is_not_forgotten() {
+        let valid = |n: &str| n == "keys" || n == "tls";
+        let mut l = Listed::unknown(["keys", "tls"], "r".into());
+        let first = lost(None, valid, "r", true);
+        assert_eq!(lost(Some(&l), valid, "r", true), first);
+        // Следующие записи и вторая копия списка её не стирают.
+        l.add(["epoch"]);
+        l.set_reset("r".into(), valid);
+        let copy = Listed::parse(l.render_names().as_bytes()).unwrap();
+        for l in [Listed::parse(l.render().as_bytes()).unwrap(), copy] {
+            assert_eq!(lost(Some(&l), valid, "r", false), first);
+        }
+        // Записанное после потери тоже не может пропасть молча.
+        assert!(l.names.iter().any(|n| n == "tls") && l.names.iter().any(|n| n == "epoch"));
+        // Новая метка открывает консоль, но не программы.
+        let reset = lost(Some(&l), valid, "new", true);
+        assert_eq!((reset.programs.len(), reset.login.len()), (1, 0));
     }
 }
