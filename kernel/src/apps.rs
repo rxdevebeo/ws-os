@@ -2110,7 +2110,8 @@ pub async fn stop_jobs(generation: u32) {
             log!("apps", "job {name}: {how}");
         }
     }
-    jobs_over(Some(generation)).await;
+    // Процессы поколения вызывающий ждёт сам, а об остальном сказано в логе.
+    let _ = jobs_over(Some(generation)).await;
 }
 
 /// Задания расписания и консоли, начатые и не оконченные: от подготовки файлов
@@ -2140,7 +2141,8 @@ impl Drop for Active {
 
 /// Ждёт заданий, которые остановка застала в подготовке: процесса у них не
 /// будет, но файлы они ещё готовят. Не дольше [`wsos_manifest::STOP_TIMEOUT_S`].
-async fn jobs_over(generation: Option<u32>) {
+/// Ошибка — имена тех, что не закончились.
+async fn jobs_over(generation: Option<u32>) -> Result<(), String> {
     let until = crate::time::uptime_us() + u64::from(wsos_manifest::STOP_TIMEOUT_S) * 1_000_000;
     let left = || -> Vec<&'static str> {
         let all = ACTIVE.lock();
@@ -2153,11 +2155,13 @@ async fn jobs_over(generation: Option<u32>) {
     };
     while !left().is_empty() {
         if crate::time::uptime_us() >= until {
-            log!("apps", "WARNING: jobs still stopping: {}", left().join(", "));
-            return;
+            let names = left().join(", ");
+            log!("apps", "WARNING: jobs still stopping: {names}");
+            return Err(alloc::format!("jobs still stopping: {names}"));
         }
         crate::timer::sleep_ms(STOP_POLL_MS).await;
     }
+    Ok(())
 }
 
 /// Выполняет задание и ждёт его кода возврата, не дольше `timeout_s`
@@ -2987,10 +2991,16 @@ fn stops(proc: &user::Process) -> Option<(Option<u16>, u32)> {
 /// Штатная остановка (перезагрузка с консоли, `boot::reboot_clean`): все
 /// программы мягко, разом; ждать — до самого долгого `stop_timeout_s`.
 /// Надзор их больше не перезапускает.
-pub async fn stop_all() {
+///
+/// Ошибка — кто не вышел за срок: данные под ним не менять.
+pub async fn stop_all() -> Result<(), String> {
     user::begin_shutdown();
     if get().is_none() {
-        return;
+        return Ok(());
+    }
+    #[cfg(feature = "migrate-fault-test")]
+    if crate::migrate::faulty("fault-stop").await {
+        return Err(String::from("programs still stopping: test"));
     }
     let mut procs: Vec<(Arc<user::Process>, Option<u16>, u64)> = Vec::new();
     let start = crate::time::uptime_us();
@@ -3025,6 +3035,7 @@ pub async fn stop_all() {
     // под ней менять рано.
     let last = procs.iter().map(|(_, _, until)| *until).max().unwrap_or(start);
     let last = last + u64::from(wsos_manifest::STOP_TIMEOUT_S) * 1_000_000;
+    let mut stopped = Ok(());
     loop {
         procs.retain(|(p, ..)| p.finished_code().is_none());
         if procs.is_empty() {
@@ -3032,7 +3043,9 @@ pub async fn stop_all() {
         }
         if now() >= last {
             let names: Vec<&str> = procs.iter().map(|(p, ..)| p.name.as_str()).collect();
-            log!("apps", "WARNING: programs still stopping: {}", names.join(", "));
+            let why = alloc::format!("programs still stopping: {}", names.join(", "));
+            log!("apps", "WARNING: {why}");
+            stopped = Err(why);
             break;
         }
         for (p, _, until) in &mut procs {
@@ -3043,8 +3056,11 @@ pub async fn stop_all() {
         }
         crate::timer::sleep_ms(STOP_POLL_MS).await;
     }
-    jobs_over(None).await;
-    log!("apps", "programs stopped in {} ms", (now() - start) / 1000);
+    let stopped = stopped.and(jobs_over(None).await);
+    if stopped.is_ok() {
+        log!("apps", "programs stopped in {} ms", (now() - start) / 1000);
+    }
+    stopped
 }
 
 /// Задание консоли по имени.

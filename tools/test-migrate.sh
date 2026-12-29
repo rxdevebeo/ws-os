@@ -39,6 +39,7 @@
 #     удаляет, а не возвращает к нему данные;
 #   - то же при подмене на ходу: возврат не удался — прежний выпуск ждёт
 #     перезагрузки;
+#   - программы не вышли за срок: данные под ними не заменяются;
 #   - подтверждённый выпуск, чей слот испорчен: данные не возвращаются, решает
 #     владелец;
 #   - release cancel, который не вернул данные, говорит об остановленных
@@ -413,6 +414,12 @@ echo "ok   отменённая проба до перезагрузки: гра
 # --- Отмена пробы, данные которой не вернуть.
 out=$(MANIFEST_V=$work/mx.toml deploy v9x 9 ok --no-reboot) || fail "v9x: $out"
 reboot_wait || fail "v9x не поднялся"
+console volume snapshot fault-stop </dev/null >/dev/null || fail "volume snapshot fault-stop"
+out=$(console release cancel </dev/null) && fail "отмена удалась, хотя программы не вышли: $out"
+grep -q "programs still stopping" <<<"$out" || fail "отказ не говорит, кто не вышел: $out"
+log_lacks "returning /data to snapshot" || fail "данные заменены под живой программой"
+console volume drop fault-stop </dev/null >/dev/null || fail "volume drop fault-stop"
+echo "ok   программы не вышли: данные не заменены"
 console volume snapshot fault-restore </dev/null >/dev/null || fail "volume snapshot fault-restore"
 out=$(console release cancel </dev/null) && fail "отмена без возврата данных удалась: $out"
 grep -q "programs are stopped until the reboot" <<<"$out" || fail "отказ не говорит, что программы стоят: $out"

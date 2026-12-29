@@ -446,7 +446,7 @@ pub async fn over() {
 
 /// Тест отказа: действует, пока на томе есть снимок с этим именем.
 #[cfg(feature = "migrate-fault-test")]
-async fn faulty(name: &str) -> bool {
+pub async fn faulty(name: &str) -> bool {
     snapshots()
         .await
         .is_ok_and(|list| list.iter().any(|s| s.name == name))
@@ -524,8 +524,11 @@ pub async fn undo_trial(why: &str) {
     if !for_trial().is_some_and(|r| r.exclusive) {
         return;
     }
-    crate::apps::stop_all().await;
-    if let Err(e) = restore(why).await {
+    let done = match crate::apps::stop_all().await {
+        Ok(()) => restore(why).await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = done {
         log!("migrate", "WARNING: data not returned to the snapshot: {e}");
     }
 }
@@ -565,8 +568,11 @@ async fn stop_and_restore(why: &str) -> Result<String, Refusal> {
             r.snapshot
         )));
     }
-    crate::apps::stop_all().await;
-    restore(why).await.map_err(|e| {
+    let done = match crate::apps::stop_all().await {
+        Ok(()) => restore(why).await,
+        Err(e) => Err(e),
+    };
+    done.map_err(|e| {
         Code::Failed.with(format!(
             "{e}\n/data is not returned and the trial is not cancelled; programs are stopped until the reboot: repeat the command, or start the trial release again with ssh HOST reboot"
         ))

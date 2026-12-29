@@ -619,8 +619,11 @@ async fn swap(
     crate::executor::spawn(async move {
         let _turn = turn;
         log!("db", "import: stopping programs");
-        crate::apps::stop_all().await;
-        let done = match put_in_place(&areas, replace).await {
+        let done = match crate::apps::stop_all().await {
+            Ok(()) => put_in_place(&areas, replace).await,
+            e => e,
+        };
+        let done = match done {
             Ok(()) => Ok(format!("{what}\nrebooting\n")),
             Err(e) => Err(format!(
                 "{what}, but they are not put in place ({e}); rebooting"

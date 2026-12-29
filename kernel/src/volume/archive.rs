@@ -1004,8 +1004,10 @@ async fn replace(
     crate::executor::spawn(async move {
         let _turn = turn;
         log!("volume", "{what}: stopping programs");
-        crate::apps::stop_all().await;
-        let done = work.await;
+        let done = match crate::apps::stop_all().await {
+            Ok(()) => work.await,
+            Err(e) => Err(e),
+        };
         match &done {
             Ok(text) => {
                 log!("volume", "{}", text.trim_end());
