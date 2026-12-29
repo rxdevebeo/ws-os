@@ -283,8 +283,24 @@ impl Source {
 
 // --- Выгрузка ------------------------------------------------------------------
 
-/// Ключ учётной записи `wsos-acme`.
+/// Ключ учётной записи `wsos-acme` в его `/data`; рядом бывают недописанный и
+/// отложенный ключ отключённой записи.
 const ACME_ACCOUNT: &str = "acme/account.pk8";
+const ACME_COPIES: [&str; 3] = ["", ".new", ".deactivated"];
+
+/// Те же файлы на томе: в области клиента, а в снимке прежней раскладки — в
+/// корне.
+fn acme_accounts() -> Vec<String> {
+    let programs = crate::apps::get().map_or(&[][..], |m| &m.programs);
+    let mut out = Vec::new();
+    for p in programs.iter().filter(|p| p.acme) {
+        for copy in ACME_COPIES {
+            out.push(format!("{ACME_ACCOUNT}{copy}"));
+            out.push(format!("{}/{}/{ACME_ACCOUNT}{copy}", fs::AREAS, p.process.area));
+        }
+    }
+    out
+}
 
 /// Пишет снимок архивом tar. Ошибка: началась ли выдача (тогда архив
 /// остаётся без конца и загрузка его не примет) и причина.
@@ -311,7 +327,7 @@ pub async fn export(
     let (mut files, mut bytes) = (0u64, 0u64);
     // Ключ учётной записи ACME: им отзывают сертификаты сайта. Без него клиент
     // заводит новую запись, поэтому в копии данных он ни к чему.
-    let has_acme = crate::apps::get().is_some_and(|m| m.programs.iter().any(|p| p.acme));
+    let accounts = acme_accounts();
     // Файл с несколькими именами: первое — данными, остальные — ссылками.
     let mut written: BTreeMap<u32, &str> = BTreeMap::new();
     let mut skipped = 0;
@@ -319,7 +335,7 @@ pub async fn export(
     for n in contents.names() {
         // Копии ключа хранилища годятся только этой машине.
         let own = n.path.strip_prefix(KERNEL_DIR) == Some(crate::vaultkey::FILE);
-        let account = has_acme && n.path == ACME_ACCOUNT;
+        let account = accounts.contains(&n.path);
         if own || (account || n.path.starts_with(KERNEL_DIR)) && !system {
             continue;
         }
@@ -1032,6 +1048,15 @@ async fn replace_stopped(
     // Данные из копии не снимают карантин и не возвращают его.
     let mut system = staged.system;
     system.retain(|(name, _)| *name != crate::quarantine::FILE);
+    // Список записанных файлов и его номер — той же фиксацией, что и они.
+    let writes = match system.is_empty() {
+        true => None,
+        false => Some(super::KERNEL_WRITES.lock().await),
+    };
+    let list = match &writes {
+        Some(_) => super::listing_with(&mut system).map_err(|_| no_memory())?,
+        None => None,
+    };
     // Дерево и служебные файлы меняются между фиксациями: на диске — либо
     // прежнее, либо всё новое.
     let turn = super::commit::hold().await;
@@ -1087,28 +1112,50 @@ async fn replace_stopped(
             format!("the volume cannot be committed (error {e})")
         });
     }
+    if let Some(list) = list {
+        super::listed_now(list).await;
+    }
+    drop(writes);
     Ok(text)
+}
+
+/// Что взять из служебных файлов архива.
+#[derive(Clone, Copy)]
+pub struct System {
+    /// Служебные файлы вообще (`--system`).
+    pub files: bool,
+    /// И ключи входа, которые он добавляет (`--keys`).
+    pub keys: bool,
 }
 
 /// Загружает архив из `input` на место содержимого тома.
 pub async fn import(
     input: &mut impl crate::release::Source,
     over: bool,
-    system: bool,
+    system: System,
 ) -> Result<String, String> {
     let turn = Turn::take()?;
     check(over).await?;
-    let mut staged = receive(input, system, None).await?;
+    let mut staged = receive(input, system.files, None).await?;
     let (mut texts, foreign) = opened(&staged.system)?;
     keep_floors(&mut texts);
     keep_revoked(&mut texts);
+    let foreign_keys = foreign.iter().any(|n| n == crate::keys::FILE);
+    let changed = keep_keys(&mut texts, system.keys && !foreign_keys)?;
     staged.system = sealed(texts)?;
     if !staged.system.is_empty() {
         let names: Vec<&str> = staged.system.iter().map(|(n, _)| n.as_str()).collect();
         crate::audit::record("volume-import-system", &names.join(" "));
     }
+    for line in &changed {
+        log!("keys", "volume import: key {line}");
+        crate::audit::record("keys", &format!("volume import: key {line}"));
+    }
     let work = replace_stopped(staged, "import", true, true);
     let mut text = replace(work, turn, "import").await?;
+    for line in &changed {
+        let _ = writeln!(text, "login key {line}");
+    }
     if !foreign.is_empty() {
         let _ = writeln!(
             text,
@@ -1147,6 +1194,11 @@ fn opened(
         if super::unseal(name, &mut text) == super::Seal::Wrong {
             if crate::vaultkey::enforced() {
                 foreign.push(name.clone());
+                // Из изменений ключей входа [`keep_keys`] без `take` берёт
+                // только запреты: они действуют и без проверки.
+                if *name == crate::keys::FILE {
+                    out.push((name.clone(), text));
+                }
                 continue;
             }
             return Err(format!(
@@ -1180,6 +1232,31 @@ fn keep_revoked(system: &mut [(String, Vec<u8>)]) {
     for (_, text) in system.iter_mut().filter(|(name, _)| name == REVOKED) {
         *text = crate::release::merged_revoked(text);
     }
+}
+
+/// Ключи входа: без `take` архив приносит только отзывы, а отозванный здесь
+/// ключ не возвращает и с ним. Возвращает, что в списке ключей сменится.
+fn keep_keys(system: &mut Vec<(String, Vec<u8>)>, take: bool) -> Result<Vec<String>, String> {
+    let mut find = |file: &str| {
+        let at = system.iter().position(|(name, _)| name == file)?;
+        Some(String::from_utf8_lossy(&system.remove(at).1).into_owned())
+    };
+    let (keys, first) = (find(crate::keys::FILE), find(crate::firstboot::KEYS_FILE));
+    // Ключи первой загрузки — основа списка, только если в образе своих нет.
+    let first = first.filter(|_| take && crate::ssh::image_keys().keys.is_empty());
+    let first = first.and_then(|text| Some((crate::firstboot::keys_of(&text)?, text)));
+    if keys.is_none() && first.is_none() {
+        return Ok(Vec::new());
+    }
+    let (base, first) = first.unzip();
+    // Нет файла в архиве — нет и причин менять нынешние изменения.
+    let take = take && (keys.is_some() || base.is_some());
+    let (text, report) = crate::keys::import(keys.as_deref().unwrap_or(""), base, take)?;
+    system.push((String::from(crate::keys::FILE), text));
+    if let Some(first) = first {
+        system.push((String::from(crate::firstboot::KEYS_FILE), first.into_bytes()));
+    }
+    Ok(report)
 }
 
 /// Границы отката из архива ниже нынешних (или нечисловые) не ставятся.

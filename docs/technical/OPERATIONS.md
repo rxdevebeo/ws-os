@@ -349,12 +349,22 @@ a key that only the right kernel can open.
 | Is the key sealed, was the spare one taken | `ssh HOST vault` |
 | Send secrets to a new machine | `HOST_FINGERPRINT=SHA256:… tools/secrets-send.sh HOST` |
 | Take the spare key (once) | `ssh HOST vault spare` |
-| Open the secrets after a new image, a moved disk or a lost TPM | `ssh HOST vault recover < spare.txt` |
+| Open the secrets after a new image, a moved disk, a lost TPM or an older copy of the volume | `ssh HOST vault recover < spare.txt` |
 | No spare key: start with a new one and send the secrets again | `ssh HOST vault reset confirm` |
 
 Before writing a new image, make sure the spare key is at hand: without it the
 secrets have to be sent again. Releases, including those with a new kernel, do
 not need it.
+
+The TPM also keeps a counter (NV index `0x01805753`). The signed file `.wsos/index` holds
+its value and the hashes of the files with revoked keys, floors, quarantine, login keys
+and accepted releases. Every change of them moves the counter. An older copy locks the
+key. The counter starts when the first boot is confirmed.
+
+NV index `0x01805754` holds the SHA-256 of the accepted releases of the code-only key, at
+most three. The kernel of the image reads it before it starts a release: at that moment the
+signature of the file on the volume cannot be checked yet. `.wsos/release-accepted` alone
+is trusted only without a TPM, or once the vault key is open.
 
 After `vault reset confirm`, releases signed by the code-only key do not start
 any more: the server cannot prove which of them it had accepted. Store such a

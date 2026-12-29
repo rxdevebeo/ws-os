@@ -236,16 +236,18 @@ Each procedure is recorded in the signed journal.
 - **Sealed in the TPM.** With TPM 2.0 the machine creates its own vault key and
   seals it to the measured boot chain. Secrets are delivered over SSH after the
   first boot and are not in the image; a copied disk or a replaced kernel does not
-  open them.
+  open them. The TPM also counts changes of revoked keys, login keys and quarantine:
+  an older copy of the volume locks the secrets until the owner enters the spare key.
 - **Signed releases.** Ed25519 keys, optionally on a FIDO2 device that asks for a
   touch per release. A code-only key for CI or an AI agent can change program
   files but not the manifest or the kernel. Everything a program runs or reads
   from the image is a program file: a script of a `before` job and the rules of
   `wsos-out` (`out.toml`) too. A release can be bound to named
   servers (`release_target`). The same rules apply when a release is stored and when
-  it is booted, so a rewritten release disk alone does not get around them. The
-  list of accepted code-only releases is on the data disk: whoever can rewrite
-  both disks and also holds a code-only key can start their release.
+  it is booted, so a rewritten release disk alone does not get around them. A server
+  with a TPM keeps the list of accepted code-only releases in it. Without a TPM the
+  list is only on the data disk: whoever can rewrite both disks and also holds a
+  code-only key can start their release.
 - **The console has no shell.** Login is by key only. Each key has rights, an
   expiry, allowed addresses and hourly rate limits. A key can only propose an
   action it has no right to perform; another key confirms it. A stolen console

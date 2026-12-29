@@ -52,9 +52,10 @@ commands:
   volume export [NAME] [--system]  tar of a snapshot or of the current state:
                ssh HOST volume export > data.tar (--system: also secrets, keys and
                certificates set from the console)
-  volume import [--replace] [--system]  files of /data from a tar: ssh HOST volume
-               import < data.tar (restarts the machine; --replace: /data is not empty;
-               --system: also keys, rules and certificates of the archive)
+  volume import [--replace] [--system [--keys]]  files of /data from a tar: ssh HOST
+               volume import < data.tar (restarts the machine; --replace: /data is not
+               empty; --system: also secrets, rules and certificates of the archive, and
+               the login keys it revokes; --keys: also the login keys it adds)
   volume import --replace --area NAME, volume restore SNAPSHOT --area NAME
                only /data of one program (data = NAME), the others keep theirs
   volume ls [PATH] [NAME]  files in /data or in the snapshot
@@ -1182,7 +1183,7 @@ async fn perform(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Stop> {
         }
         Id::VaultRecover => {
             let key = secret(out, command, 256).await?;
-            text = crate::vaultkey::recover(&key).await?;
+            text = crate::vaultkey::recover(&key, out.key).await?;
         }
         Id::VaultReset => {
             let confirmed = match args[..] {
@@ -1982,16 +1983,17 @@ async fn volume(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> {
             Ok(archive::import_area(&mut input, area).await?)
         }
         ["import", ref flags @ ..]
-            if flags.len() <= 2
-                && flags.iter().all(|f| matches!(*f, "--replace" | "--system"))
-                && (flags.len() < 2 || flags[0] != flags[1]) =>
+            if flags.iter().all(|f| matches!(*f, "--replace" | "--system" | "--keys"))
+                && (1..flags.len()).all(|i| !flags[..i].contains(&flags[i]))
+                && (flags.contains(&"--system") || !flags.contains(&"--keys")) =>
         {
             let mut input = Stdin {
                 out,
                 idle_ms: 30_000,
             };
-            let (replace, system) = (flags.contains(&"--replace"), flags.contains(&"--system"));
-            Ok(archive::import(&mut input, replace, system).await?)
+            let on = |f| flags.contains(&f);
+            let system = archive::System { files: on("--system"), keys: on("--keys") };
+            Ok(archive::import(&mut input, on("--replace"), system).await?)
         }
         _ => Err(call.command.misuse()),
     }

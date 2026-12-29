@@ -24,6 +24,7 @@ use crate::{executor, release, rng, tpm, volume};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_manifest::commands::{Code, Refusal};
 use wsos_manifest::json::Json;
 use wsos_vault::Zeroizing;
@@ -149,6 +150,7 @@ pub fn init() {
     let fresh = file().is_none();
     start();
     volume::check_listed(fresh);
+    tpm::block_on(release::policy::settle(false));
 }
 
 fn start() {
@@ -163,6 +165,11 @@ fn start() {
         (None, Ok(_)) if volume::sealed_by_another() => {
             lock("the file with its copies is lost (only vault reset helps)");
         }
+        // Стёртый или чужой том на машине, где ключ уже был: новый ключ сделал
+        // бы вид, что так и надо.
+        (None, Ok(_)) if matches!(volume::read_count(), Ok(Some(_))) => {
+            lock("this TPM has kept a vault key before, and the volume has none: it was erased or replaced (only vault reset helps)");
+        }
         (None, Ok(values)) => match create(&values) {
             Ok(()) => {}
             Err(e) => image(alloc::format!("the TPM cannot be used: {e}")),
@@ -173,10 +180,17 @@ fn start() {
             match measured.map_err(String::from).and_then(|v| open(&file, &v)) {
                 Ok(key) => {
                     set(Mode::Open, Some(key), "");
+                    if let Err(why) = volume::check_fresh() {
+                        lock(alloc::format!("its system files are not the last ones: {why}"));
+                        return;
+                    }
                     log!("vault", "the vault key is unsealed by the TPM");
                     executor::spawn(settle(Settle::Boot));
                 }
-                Err(why) => lock(why),
+                Err(why) => {
+                    let _ = volume::read_count();
+                    lock(why);
+                }
             }
         }
     }
@@ -365,8 +379,7 @@ const REREAD_MS: u64 = 60_000;
 
 /// Дописывает копии, когда слоты прочитаются.
 fn complete_later() {
-    static WAITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    use core::sync::atomic::Ordering;
+    static WAITING: AtomicBool = AtomicBool::new(false);
     if WAITING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -397,9 +410,15 @@ impl Drop for Prepared {
     }
 }
 
+/// Ключ открылся, а список ключей входа — ещё от запертой машины.
+static OPENING: AtomicBool = AtomicBool::new(false);
+
 /// Отказ командам, которым нужен открытый ключ: запертая машина не запечатает
 /// его ядру нового выпуска и не сохранит секрет.
 pub fn ready() -> Result<(), Refusal> {
+    if OPENING.load(Ordering::Acquire) {
+        return Err(Code::Failed.with("the vault key is being opened: try again"));
+    }
     if locked() {
         return Err(Code::Failed.with("the vault key is locked: vault recover first (see vault)"));
     }
@@ -508,6 +527,11 @@ async fn settle_held(when: Settle) {
 
 /// `vault spare`: запасной ключ — один раз; `again` — новый вместо прежнего.
 pub async fn spare(again: bool) -> Result<String, Refusal> {
+    // Вошедший на запертую машину не получит запасной ключ вслед за владельцем,
+    // который её открывает.
+    if OPENING.load(Ordering::Acquire) {
+        ready()?;
+    }
     match mode() {
         Mode::Open => {}
         Mode::Locked => {
@@ -550,8 +574,9 @@ pub async fn spare(again: bool) -> Result<String, Refusal> {
     .await
 }
 
-/// `vault recover`: открыть ключ запасным и запечатать его заново.
-pub async fn recover(text: &str) -> Result<String, Refusal> {
+/// `vault recover`: открыть ключ запасным и запечатать его заново. `session` —
+/// ключ сеанса.
+pub async fn recover(text: &str, session: Option<[u8; 32]>) -> Result<String, Refusal> {
     let spare = copies::parse_spare(text).ok_or_else(|| {
         Code::BadInput.with("the spare key is 64 hex digits (dashes do not matter)")
     })?;
@@ -571,27 +596,31 @@ pub async fn recover(text: &str) -> Result<String, Refusal> {
             log!("vault", "WARNING: vault recover: a wrong key");
             return Err(Code::Denied.with("this is not the spare key of this volume"));
         };
-        {
+        OPENING.store(true, Ordering::Release);
+        volume::opened(|| {
             let mut st = STATE.lock();
             st.mode = Mode::Open;
             st.key = Some(key);
             st.sealed = false;
-        }
+        })
+        .await;
         settle_held(Settle::Renew).await;
         let (sealed, gap) = {
             let st = STATE.lock();
             (st.sealed, gap(&st))
         };
-        activate().await;
+        activate(session).await;
+        release::policy::settle(false).await;
         crate::audit::record("vault-key", "opened with the spare key");
+        let look = "check who may log in and what is forbidden: ssh HOST keys, quarantine, release\n";
         log!("vault", "the vault key is opened with the spare key");
         Ok(if let Some(gap) = gap.filter(|_| sealed) {
-            alloc::format!("the vault key is open and sealed again, but {gap}\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n")
+            alloc::format!("the vault key is open and sealed again, but {gap}\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n{look}")
         } else if sealed {
-            String::from("the vault key is open and sealed again for this image and its releases\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n")
+            alloc::format!("the vault key is open and sealed again for this image and its releases\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n{look}")
         } else {
             let why = tpm::measured().err().unwrap_or("the reason is in the log");
-            alloc::format!("the vault key is open until the reboot: it is not sealed ({why})\nthe secrets are in effect\n")
+            alloc::format!("the vault key is open until the reboot: it is not sealed ({why})\nthe secrets are in effect\n{look}")
         })
     })
     .await
@@ -644,7 +673,8 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
             return Err(Code::Failed.with(alloc::format!("the volume is not written (error {e}): nothing changed")));
         }
         crate::keys::saved(last);
-        activate().await;
+        activate(None).await;
+        release::policy::settle(true).await;
         settle_held(Settle::Fill).await;
         crate::audit::record("vault-key", "reset: a new key");
         log!("vault", "WARNING: vault reset: a new vault key, the old secrets are gone");
@@ -694,9 +724,11 @@ pub fn unverified(name: &str, data: Vec<u8>) -> Option<Vec<u8>> {
 /// Ключ открылся во время работы: всё, что лежит под ним, читается заново.
 /// Программы, ждущие секретов, запускаются сами. Сделанное с консоли, пока
 /// машина была заперта, остаётся и пишется на том.
-async fn activate() {
-    volume::check_listed(false);
-    crate::ssh::reload_keys();
+async fn activate(owner: Option<[u8; 32]>) {
+    // Владелец открыл ключ сам: том принят таким, какой он есть.
+    volume::number(true).await;
+    crate::ssh::reload_keys(owner);
+    OPENING.store(false, Ordering::Release);
     if crate::keys::unsaved()
         && let Err(e) = crate::keys::save().await
     {
@@ -821,6 +853,9 @@ pub fn text() -> String {
             let _ = writeln!(t, "{e}");
         }
         _ => {}
+    }
+    if mode() == Mode::Open {
+        t.push_str(&volume::count_text());
     }
     if locked() {
         t.push_str(

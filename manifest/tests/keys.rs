@@ -1,7 +1,7 @@
 use wsos_manifest::commands::{COMMANDS, Code, Group, Level};
 use wsos_manifest::keys::{
-    AGENT_TTL_S, Change, Deny, Key, Keys, Rights, Role, base64_decode, base64_encode, moment,
-    render, written_at,
+    AGENT_TTL_S, Change, Deny, Key, Keys, Rights, Role, base64_decode, base64_encode,
+    changes as changes_of, imported, moment, pinned, render, written_at,
 };
 
 const A: &str =
@@ -33,6 +33,106 @@ fn key_parse_and_display() {
     // Ключ другого типа в обёртке ed25519.
     assert!(Key::parse("ssh-ed25519 AAAAB3NzaC1yc2EAAAADAQABAAAAgQ==").is_err());
     assert!(Key::parse(&format!("{A} {}", "x".repeat(70))).is_err());
+}
+
+/// Архив тома: без `take` — только запреты, с ним — и ключи, но отозванный
+/// здесь ключ не оживает никогда.
+#[test]
+fn keys_of_an_archive() {
+    let key = |n: u8| Key::admin([n; 32], format!("k{n}"));
+    let add = |k: Key| Change { add: true, key: k };
+    let del = |n: u8| Change { add: false, key: key(n) };
+    let ids = |k: &Keys| k.keys.iter().map(|k| k.key[0]).collect::<Vec<_>>();
+    let base = Keys { keys: vec![key(1), key(2), key(3)] };
+    let mut narrow = key(3);
+    narrow.rights = Role::Deploy.into();
+
+    // Чужой ключ не добавлен, отзыв и урезанные права ключей образа приняты.
+    let theirs = [add(key(9)), del(2), del(3), add(narrow.clone())];
+    let (keys, changes) = imported(&base, &[], &theirs, false).unwrap();
+    assert_eq!(ids(&keys), [1, 3]);
+    assert_eq!(role(&keys, &[3; 32]), Some(Role::Deploy));
+    // Из файла получается тот же список.
+    let mut again = base.clone();
+    again.replay(&render(None, 0, &changes), None);
+    assert_eq!(ids(&again), [1, 3]);
+    assert_eq!(role(&again, &[3; 32]), Some(Role::Deploy));
+
+    // Расширить ключ образа архив без `take` не может ничем, а усилить — да.
+    let mut weak = key(4);
+    weak.rights = Role::Deploy.into();
+    weak.expires = Some(100);
+    weak.kind = wsos_manifest::hardware::Kind::Touch;
+    let own = Keys { keys: vec![key(1), weak.clone()] };
+    let wider: [fn(&mut Key); 4] = [
+        |k| k.rights = Role::Admin.into(),
+        |k| k.expires = Some(200),
+        |k| k.expires = None,
+        |k| k.kind = wsos_manifest::hardware::Kind::File,
+    ];
+    for (i, widen) in wider.iter().enumerate() {
+        let mut k = weak.clone();
+        widen(&mut k);
+        let (keys, changes) = imported(&own, &[], &[add(k)], false).unwrap();
+        assert_eq!((keys.get(&[4; 32]), changes.len()), (Some(&weak), 0), "{i}");
+    }
+    let mut pin = weak.clone();
+    pin.kind = wsos_manifest::hardware::Kind::Pin;
+    let (keys, _) = imported(&own, &[], &[add(pin.clone())], false).unwrap();
+    assert_eq!(keys.get(&[4; 32]), Some(&pin));
+
+    // Решённое здесь важнее архива.
+    let now = [add(key(5)), del(2), add(key(2))];
+    let (keys, _) = imported(&base, &now, &[del(2), del(5)], false).unwrap();
+    assert_eq!(ids(&keys), [1, 3, 5, 2]);
+
+    // Старый архив не возвращает отозванный ключ, свой он приносит.
+    let old = [add(key(9)), add(key(8))];
+    let (keys, _) = imported(&base, &[add(key(8)), del(8), del(2)], &old, true).unwrap();
+    assert_eq!(ids(&keys), [1, 3, 9]);
+
+    // Последнего администратора архив не убирает, а список из одних
+    // отозванных не принимается.
+    let one = Keys { keys: vec![key(1)] };
+    let (keys, changes) = imported(&one, &[], &[add(key(9)), del(1)], false).unwrap();
+    assert_eq!((ids(&keys), changes.len()), (vec![1], 0));
+    assert!(imported(&one, &[add(key(2)), del(1)], &[], true).is_err());
+
+    // Изменения с другой меткой сброса уже отброшены.
+    let text = render(Some("a"), 0, &[del(2)]);
+    assert_eq!(changes_of(&text, Some("b")).len(), 0);
+    assert_eq!(changes_of(&text, Some("a")).len(), 1);
+}
+
+/// Запертая машина помнит требование PIN, но ничего другого из непроверенных
+/// строк `add` не берёт.
+#[test]
+fn pin_of_an_unverified_file() {
+    use wsos_manifest::hardware::Kind;
+    let sk = Key::parse(SK).unwrap();
+    let pin = Key { kind: Kind::Pin, ..sk.clone() };
+    let add = |key: &Key| Change { add: true, key: key.clone() };
+    let del = |key: &Key| Change { add: false, key: key.clone() };
+    let base = Keys { keys: vec![sk.clone(), Key::admin([2; 32], "b")] };
+    let of = |keys: &Keys, changes: &[Change]| pinned(keys, &render(Some("r"), 0, changes), Some("r"));
+
+    assert_eq!(of(&base, &[add(&pin)]), [add(&pin)]);
+    // И у единственного администратора.
+    let one = Keys { keys: vec![sk.clone()] };
+    assert_eq!(of(&one, &[add(&pin)]), [add(&pin)]);
+    // Права — прежние, что бы ни стояло в строке.
+    let mut other = pin.clone();
+    other.rights = Role::Deploy.into();
+    assert_eq!(of(&base, &[add(&other)]), [add(&pin)]);
+    // Требование снято позже; ключ удалён; ключа нет среди своих; он обычный.
+    assert_eq!(of(&base, &[add(&pin), add(&sk)]), []);
+    assert_eq!(of(&base, &[add(&pin), del(&pin)]), []);
+    let without = Keys { keys: vec![Key::admin([2; 32], "b")] };
+    assert_eq!(of(&without, &[add(&pin)]), []);
+    let plain = Keys { keys: vec![Key { kind: Kind::File, ..sk.clone() }] };
+    assert_eq!(of(&plain, &[add(&pin)]), []);
+    // Изменения с прежней меткой сброса отброшены.
+    assert_eq!(pinned(&base, &render(Some("old"), 0, &[add(&pin)]), Some("r")), []);
 }
 
 #[test]

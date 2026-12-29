@@ -432,11 +432,15 @@ with a TPM run `ssh HOST vault recover < spare.txt`.
 2. Load the archive:
 
    ```bash
-   wsos restore HOST data.tar --system
+   wsos restore HOST data.tar --system --keys
    ```
 
-   `--system` also returns login keys, secrets and rules from a full archive; leave
-   it out for an archive made with `--data-only`.
+   `--system` also returns secrets, rules and certificates from a full archive; leave
+   it out for an archive made with `--data-only`. Of login keys it takes only what
+   forbids: revoked keys and narrower rights. `--keys` also brings the login keys that
+   the archive adds: use it only for an archive you trust. A key revoked on this server
+   stays revoked either way. The answer and the audit journal list every change of the
+   login keys.
 3. Load `/files` and `/db` if you use them:
 
    ```bash
@@ -467,7 +471,9 @@ console settings stay.
 
 ### Snapshots of the provider
 
-A snapshot of the disk is like a power cut at that moment: safe. A machine
+A snapshot of the disk is like a power cut at that moment: safe. A server with a TPM
+notices that its volume is an older copy and asks for the
+[spare vault key](SECRETS.md#tpm). A machine
 returned from a snapshot **with memory** notices it where the hypervisor tells it
 (VMGENID), changes its random numbers and reboots. Never run two clones with one
 address and one disk.

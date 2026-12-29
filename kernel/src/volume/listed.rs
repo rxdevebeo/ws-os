@@ -5,8 +5,13 @@
 //! (аудит 25 декабря 2026, 12).
 //!
 //! Имена лежат в двух местах, оба подписаны: в [`FILE`] и в файле счётчика
-//! загрузок. Один испорченный блок список не теряет. Подмену всего тома
-//! прежней его копией список не видит, как и подпись.
+//! загрузок. Один испорченный блок список не теряет.
+//!
+//! Подпись не отличает прежний файл от нынешнего. Поэтому на машине, где ключ
+//! подписи запечатан в TPM, в [`FILE`] есть ещё номер и хеши файлов [`MARKED`],
+//! а счётчик TPM помнит последний номер ([`fresh`]). Порядок записи: сначала
+//! том с номером на единицу больше счётчика, потом счётчик. Обрыв между ними
+//! оставляет номер впереди на единицу, и это годное состояние.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -17,17 +22,59 @@ pub const FILE: &str = "index";
 const NAMES: &str = "files ";
 /// Начало строки с меткой `rules_reset`, при которой список записан.
 const RESET: &str = "rules_reset ";
+/// Начало строки с номером списка.
+const NUMBER: &str = "number ";
+/// Номер ещё не назначен: счётчик в TPM заводится.
+const PENDING: &str = "pending";
+/// Начало строки с хешем файла.
+const MARK: &str = "mark ";
 
 /// Файлы, без которых программы запускать нельзя: они только запрещают.
 const PROGRAMS: [&str; 5] = ["release-revoked", "epoch", "os-epoch", "format", "quarantine"];
 /// Без этих нельзя решать, кого пускать на консоль.
 const LOGIN: [&str; 2] = ["keys", "ssh-first"];
 
+/// Файлы, прежняя версия которых что-то разрешает: отзывы, границы отката,
+/// карантин, ключи входа, принятые выпуски ключа кода.
+pub const MARKED: [&str; 8] = [
+    "release-revoked",
+    "epoch",
+    "os-epoch",
+    "format",
+    "quarantine",
+    "keys",
+    "ssh-first",
+    "release-accepted",
+];
+
+pub type Hash = [u8; 32];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Number {
+    Pending,
+    At(u64),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
     pub names: Vec<String>,
     /// Метка `rules_reset`: с новой меткой изменения ключей входа не нужны.
     pub reset: String,
+    /// Номер списка; `None` — счётчика в TPM у машины нет.
+    pub number: Option<Number>,
+    /// Хеши файлов [`MARKED`], которые есть на томе.
+    pub marks: Vec<(String, Hash)>,
+}
+
+fn unhex(text: &str) -> Option<Hash> {
+    let mut out = [0; 32];
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 impl Listed {
@@ -38,11 +85,44 @@ impl Listed {
         Some(Self {
             names: names.split(',').filter(|n| !n.is_empty()).map(String::from).collect(),
             reset: String::from(text.lines().find_map(|l| l.strip_prefix(RESET)).unwrap_or("")),
+            number: text.lines().find_map(|l| l.strip_prefix(NUMBER)).and_then(|n| match n {
+                PENDING => Some(Number::Pending),
+                n => n.parse().ok().map(Number::At),
+            }),
+            marks: text
+                .lines()
+                .filter_map(|l| l.strip_prefix(MARK)?.split_once(' '))
+                .filter_map(|(name, hash)| Some((String::from(name), unhex(hash)?)))
+                .collect(),
         })
     }
 
-    pub fn render(&self) -> String {
+    /// Имена и метка сброса: вторая копия, в файле счётчика загрузок.
+    pub fn render_names(&self) -> String {
         alloc::format!("{NAMES}{}\n{RESET}{}\n", self.names.join(","), self.reset)
+    }
+
+    pub fn render(&self) -> String {
+        let mut s = self.render_names();
+        match self.number {
+            Some(Number::Pending) => s += &alloc::format!("{NUMBER}{PENDING}\n"),
+            Some(Number::At(n)) => s += &alloc::format!("{NUMBER}{n}\n"),
+            None => {}
+        }
+        for (name, hash) in &self.marks {
+            s += &alloc::format!("{MARK}{name} ");
+            for b in hash {
+                s += &alloc::format!("{b:02x}");
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    /// Хеши нынешних файлов: `hash` — по имени, `None` — файла нет.
+    pub fn mark(&mut self, hash: impl Fn(&str) -> Option<Hash>) {
+        let marks = MARKED.iter().filter_map(|n| Some((String::from(*n), hash(n)?)));
+        self.marks = marks.collect();
     }
 
     /// Новая метка: пропавшие ключи входа ей не нужны.
@@ -74,6 +154,41 @@ pub fn without(text: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Последний ли это том: `counter` — счётчик TPM (`None` — его нет или он ни
+/// разу не увеличен), `hash` — хеш годного файла. Ошибка — почему нет.
+/// Испорченный и пропавший файл — забота [`lost`].
+pub fn fresh(
+    listed: Option<&Listed>,
+    counter: Option<u64>,
+    hash: impl Fn(&str) -> Option<Hash>,
+) -> Result<(), String> {
+    let number = listed.and_then(|l| l.number);
+    let (listed, number) = match (listed, number, counter) {
+        (_, None, None) | (_, Some(Number::Pending), _) => return Ok(()),
+        (Some(l), Some(Number::At(n)), Some(_)) => (l, n),
+        (_, None, Some(_)) => {
+            return Err("the TPM remembers a newer state of the volume".into());
+        }
+        (_, Some(Number::At(_)), None) => {
+            return Err("the TPM has lost its counter of the volume".into());
+        }
+        (None, Some(_), _) => unreachable!(),
+    };
+    let counter = counter.unwrap_or(0);
+    if number != counter && Some(number) != counter.checked_add(1) {
+        return Err(alloc::format!(
+            "the volume is in state {number}, and the TPM remembers {counter}"
+        ));
+    }
+    for name in MARKED {
+        let Some(hash) = hash(name) else { continue };
+        if !listed.marks.iter().any(|(n, h)| n == name && *h == hash) {
+            return Err(alloc::format!("{name} is not the one written last"));
+        }
+    }
+    Ok(())
 }
 
 /// Потерянное: файлы, которые были записаны, а теперь не читаются.
@@ -146,6 +261,50 @@ mod tests {
         assert_eq!(got.login, ["keys", "ssh-first"]);
         // Не записанного файла не ждут.
         assert_eq!(lost(Some(&listed(&[], "")), |_| false, "", true), Lost::default());
+    }
+
+    #[test]
+    fn number_and_marks_survive_the_text() {
+        let mut l = listed(&["keys", "tls"], "r");
+        l.number = Some(Number::At(7));
+        l.mark(|n| (n == "keys").then_some([0xa5; 32]));
+        assert_eq!(l.marks, [(String::from("keys"), [0xa5; 32])]);
+        assert_eq!(Listed::parse(l.render().as_bytes()), Some(l.clone()));
+        l.number = Some(Number::Pending);
+        assert_eq!(Listed::parse(l.render().as_bytes()), Some(l.clone()));
+        let names = Listed::parse(l.render_names().as_bytes()).unwrap();
+        assert_eq!((names.number, names.marks.len()), (None, 0));
+        assert_eq!(names.names, l.names);
+    }
+
+    /// Каждая подмена прежним видна, обрыв между томом и счётчиком — годен.
+    #[test]
+    fn an_older_volume_is_noticed() {
+        let now = |n: &str| (n == "keys").then_some([2; 32]);
+        let old = |n: &str| (n == "keys").then_some([1; 32]);
+        let mut l = listed(&["keys"], "");
+        l.number = Some(Number::At(7));
+        l.mark(now);
+        assert_eq!(fresh(Some(&l), Some(7), now), Ok(()));
+        assert_eq!(fresh(Some(&l), Some(6), now), Ok(()));
+        for counter in [None, Some(5), Some(8), Some(u64::MAX)] {
+            assert!(fresh(Some(&l), counter, now).is_err(), "{counter:?}");
+        }
+        // Подменён один файл; подложен файл, которого не было.
+        assert!(fresh(Some(&l), Some(7), old).is_err());
+        let extra = |n: &str| (n == "ssh-first" || n == "keys").then_some([2; 32]);
+        assert!(fresh(Some(&l), Some(7), extra).is_err());
+        // Пропавший — дело `lost`.
+        assert_eq!(fresh(Some(&l), Some(7), |_| None), Ok(()));
+        // Списка нет или он без номера, а счётчик есть.
+        assert!(fresh(None, Some(7), now).is_err());
+        assert!(fresh(Some(&listed(&["keys"], "")), Some(7), now).is_err());
+        assert_eq!(fresh(None, None, now), Ok(()));
+        // Счётчик заводится: обрыв в любом месте годен.
+        l.number = Some(Number::Pending);
+        for counter in [None, Some(7)] {
+            assert_eq!(fresh(Some(&l), counter, now), Ok(()));
+        }
     }
 
     /// Новая метка `rules_reset` отбрасывает ключи входа и без порчи, но не

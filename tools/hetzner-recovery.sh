@@ -264,7 +264,7 @@ dead() {
     create_volume
     deploy
     # `wsos backup` кладёт и служебные файлы: ключи входа, секреты, правила.
-    tools/wsos restore "$ip" "$file" --system
+    tools/wsos restore "$ip" "$file" --system --keys
     alive
     [[ $(app /check) == ok ]] || die "integrity_check после восстановления"
     [[ $(app /count) == "$rows" ]] || die "строк $(app /count), в выгрузке $rows"

@@ -195,7 +195,9 @@ app "/insert?k=7777" >/dev/null || fail "программа не работае�
 # Служебные файлы архива — только с --system (аудит 2026-12-14, п. 3.1).
 out=$(console volume import --replace <"$work/system.tar") && fail "служебные файлы приняты без --system"
 grep -q -- '--system' <<<"$out" || fail "отказ без --system без причины: $out"
-out=$(console volume import --replace --system <"$work/system.tar") || fail "volume import: $out"
+out=$(console volume import --replace --keys <"$work/system.tar") && fail "--keys принят без --system"
+out=$(console volume import --replace --system --keys <"$work/system.tar") || fail "volume import: $out"
+grep -q "login key add role=deploy .*$(ssh-keygen -lf "$keys/deploy.pub" | cut -d' ' -f2)" <<<"$out" || fail "о добавленном ключе не сказано: $out"
 before=$(sed -n 's/.*snapshot \(before-[0-9-]*\)$/\1/p' <<<"$out")
 [[ -n $before ]] || fail "нет снимка прежних файлов: $out"
 halted
@@ -206,7 +208,7 @@ n=$(app "/count?from=1000&to=$acked")
 ((n == acked - 999)) || fail "строк 1000..$acked на новой машине: $n"
 [[ $(app '/count?from=7777&to=7777') == 0 ]] || fail "осталась строка прежнего тома"
 [[ $(app '/read?name=config.json') == v2 ]] || fail "config.json на новой машине"
-# Ключ, добавленный с консоли, переехал с --system.
+# Ключ, добавленный с консоли, переехал с --keys.
 key=deploy
 console version </dev/null >/dev/null || fail "ключ из .wsos/keys не действует"
 key=client
@@ -292,6 +294,21 @@ grep -q "repaired 0 blocks" <<<"$out" || fail "проверка тома пос�
 log_lacks "belonged to nothing" || fail "после возврата на томе лишние блоки"
 limit=
 echo "ok   том из 9000 файлов возвращается архивом и снимком"
+
+# --- Архив без --keys --------------------------------------------------------
+# Ключ, добавленный с консоли прежней машины, он не приносит.
+stop
+truncate -s 256M "$work/k.img"
+boot k1 "$work/k.img"
+key=client
+out=$(console volume import --replace --system <"$work/system.tar") || fail "volume import --system: $out"
+grep -q "login key add" <<<"$out" && fail "ключ из архива добавлен без --keys: $out"
+halted
+boot k2 "$work/k.img"
+[[ $(app '/count?from=1&to=80') == 80 ]] || fail "данные архива без --keys"
+key=deploy
+console version </dev/null >/dev/null 2>&1 && fail "ключ из архива действует без --keys"
+echo "ok   архив без --keys: данные на месте, ключ входа не добавлен"
 
 # --- «Потерян доступ по SSH»: образ с новым ключом на прежнем диске ------------
 stop

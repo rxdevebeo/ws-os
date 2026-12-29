@@ -1095,6 +1095,11 @@ pub async fn confirm_now() -> Confirmed {
         Ok(()) => {
             crate::metrics::BOOT_ATTEMPTS.set(0);
             log!("boot", "boot confirmed");
+            // Раньше нельзя: прежнее ядро, к которому вернула бы отмена пробы,
+            // номера не знает.
+            if settled {
+                crate::executor::spawn(crate::volume::number(false));
+            }
         }
         Err(e) => {
             // На диске прежний счётчик: `boot` показывает его.

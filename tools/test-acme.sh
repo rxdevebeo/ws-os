@@ -14,6 +14,8 @@
 #     tls renew blog — отказ (у blog нет ACME);
 #   - после перезагрузки сертификат — с тома, нового выпуска нет, ключ
 #     учётной записи сохранён в /data/acme;
+#   - обычная выгрузка тома (`volume export`) ключа учётной записи и его
+#     отложенных копий не содержит, а с --system содержит;
 #   - три сдачи за сутки, две перезагрузки: четвёртого выпуска нет;
 #   - часы на 3 дня позади (сертификат УЦ «ещё не действует»), выпуск
 #     срывается; часы сверены — клиент повторяет сразу, а не через свою паузу.
@@ -232,3 +234,46 @@ wait_log "acme: clock set: acme retries now" 10 || fail "после сверки
 wait_log "acme: shop: certificate installed" 180 ||
     fail "после сверки часов нет выпуска: $(grep -a acme "$log" | tail -5 | tr '\n' ' ')"
 ok "часы на 3 дня позади: выпуск сорван, после сверки повторён сразу"
+
+# --- Ключ учётной записи в копиях -----------------------------------------------
+# Отложенный и недописанный ключ кладёт рядом загрузка архива; note — обычный
+# файл той же области, он в копии остаётся.
+account=.apps/acme/acme/account.pk8
+work=out/test-acme-tar
+rm -rf "$work"
+mkdir -p "$work/x"
+lacks() { # lacks АРХИВ — ключей учётной записи в нём нет
+    tar -tf "$1" >"$work/names" || fail "архив не читается"
+    grep "account\.pk8" "$work/names" && fail "ключ учётной записи ACME — в обычной копии"
+    return 0
+}
+console volume export </dev/null >"$work/plain.tar" || fail "volume export"
+lacks "$work/plain.tar"
+console volume export --system </dev/null >"$work/system.tar" || fail "volume export --system"
+tar -xf "$work/system.tar" -C "$work/x"
+[[ -s $work/x/$account ]] || fail "с --system ключа учётной записи нет: $(tar -tf "$work/system.tar" | tr '\n' ' ')"
+cp "$work/x/$account" "$work/x/$account.deactivated"
+cp "$work/x/$account" "$work/x/$account.new"
+echo note >"$work/x/.apps/acme/acme/note"
+tar --format=ustar -C "$work/x" -cf "$work/more.tar" .apps
+out=$(console volume import --replace <"$work/more.tar") || fail "volume import: $out"
+for ((i = 0; i < 120; i++)); do
+    kill -0 $qemu 2>/dev/null || break
+    sleep 1
+done
+kill -9 $qemu 2>/dev/null || true
+wait $qemu 2>/dev/null || true
+cp "$log" "$log.boot3"
+start_server acme
+trap cleanup EXIT
+for ((i = 0; i < 60; i++)); do console version </dev/null >/dev/null 2>&1 && break; sleep 1; done
+console volume export --system </dev/null >"$work/system.tar" || fail "volume export --system"
+tar -tf "$work/system.tar" >"$work/names"
+for name in "" .deactivated .new; do
+    grep -qxF "$account$name" "$work/names" || fail "с --system нет account.pk8$name: $(tr '\n' ' ' <"$work/names")"
+done
+console volume export </dev/null >"$work/plain.tar" || fail "volume export"
+lacks "$work/plain.tar"
+grep -qxF ".apps/acme/acme/note" "$work/names" || fail "в копии нет обычного файла клиента ACME"
+rm -rf "$work"
+ok "обычная копия тома: ключа учётной записи ACME и его отложенных копий нет, с --system — есть"

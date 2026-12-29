@@ -403,7 +403,7 @@ commands! {
     VolumeSnapshot "volume snapshot" "[NAME]" Data Undo Nothing Approve Outcome;
     VolumeDrop "volume drop" "SNAPSHOT" Data Final Nothing Approve Outcome;
     VolumeRestore "volume restore" "SNAPSHOT [--area NAME]" Data Final Machine Approve Outcome;
-    VolumeImport "volume import" "[--replace] [--system] [--area NAME] < TAR" Data Final Machine Approve Outcome;
+    VolumeImport "volume import" "[--replace] [--system [--keys]] [--area NAME] < TAR" Data Final Machine Approve Outcome;
     ReleaseRollbackData "release rollback --data" "[SNAPSHOT]" Data Final Programs Approve Outcome;
     VolumeScrub "volume scrub" "" Data Undo Nothing Approve Outcome;
     VolumeReplace "volume replace" "" Data Final Nothing Approve Outcome;
@@ -580,7 +580,7 @@ pub fn allows(rights: impl Into<Rights>, line: &str) -> bool {
 
 /// Ключ, который дают только администратору: служебные файлы ядра (в них
 /// ключи и секреты), прежнее ядро и проба без автоматического отката.
-const ADMIN_FLAGS: [&str; 3] = ["--system", "--image-kernel", "--hold"];
+const ADMIN_FLAGS: [&str; 4] = ["--system", "--keys", "--image-kernel", "--hold"];
 
 fn plain(call: &Call) -> bool {
     let args = call.args();

@@ -1455,6 +1455,11 @@ fn release_refusal(m: &Manifest) -> Option<(&'static str, String)> {
         .or_else(|| crate::release::policy::refusal().map(|why| ("release", why)))
 }
 
+/// Почему программам, которые ждали секретов, их не получить.
+fn unlocked_refusal(m: &'static Manifest) -> Option<String> {
+    crate::volume::lost_refusal().or_else(|| release_refusal(m).map(|(_, why)| why))
+}
+
 /// Помощник оповещений (`notify = true`) — один раз за загрузку. Он — код
 /// выпуска: непринятому выпуску и его нельзя (аудит 25 декабря 2026, 13).
 fn start_notifier(m: &'static Manifest) {
@@ -1524,6 +1529,18 @@ fn start_checked(m: &'static Manifest) {
         log!("apps", "ERROR: {why}: no programs started");
         crate::audit::record(kind, &why);
         *FORMAT_REFUSED.lock() = Some(why);
+        // Запертая машина судит по непроверенным файлам: откроется ключ — решить
+        // заново.
+        if crate::vaultkey::locked() {
+            crate::executor::spawn(async move {
+                while crate::vaultkey::locked() {
+                    crate::timer::sleep_ms(SECRETS_POLL_MS).await;
+                }
+                *FORMAT_REFUSED.lock() = None;
+                start_notifier(m);
+                start_checked(m);
+            });
+        }
         return;
     }
     // С доменами снаружи — один порт HTTP, программы — только на 127.0.0.1.
@@ -2511,13 +2528,29 @@ async fn wait_after(
 async fn wait_secrets(process: &wsos_manifest::Process, generation: u32) -> bool {
     let name = &process.name;
     let mut said = false;
+    let mut held = false;
     let here = loop {
         let left = crate::vault::awaited(process);
-        if left.is_empty() {
+        // Проверки перед запуском прошли на запертой машине, по непроверенным
+        // файлам. Секреты появились — ключ открыт, и решают уже проверенные.
+        let refused = if said && left.is_empty() { get().and_then(unlocked_refusal) } else { None };
+        if left.is_empty() && refused.is_none() {
             break true;
         }
         if retired(generation) {
             break false;
+        }
+        if let Some(why) = refused {
+            if !held {
+                log!("apps", "ERROR: {name}: {why}: not started");
+                held = true;
+            }
+            let mut w = WAITING.lock();
+            w.retain(|(n, _)| n != name);
+            w.push((name.clone(), why));
+            drop(w);
+            crate::timer::sleep_ms(SECRETS_POLL_MS).await;
+            continue;
         }
         let what = alloc::format!("{SECRETS}{} (secret set)", left.join(", "));
         if !said {

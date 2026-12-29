@@ -12,8 +12,13 @@
 //!
 //! С чем сравнивать выпуск ключа кода, при загрузке уже неизвестно: прежний
 //! манифест лежит на том же диске. Поэтому принятое `release set` записано на
-//! томе ([`ACCEPTED_FILE`]). Без записи годится лишь то, что повторяет образ:
-//! его манифест и его ядро.
+//! томе ([`ACCEPTED_FILE`]), а на машине с TPM — и в нём ([`IN_TPM`]). Без
+//! записи годится лишь то, что повторяет образ: его манифест и его ядро.
+//!
+//! До монтирования тома и на запертой машине подпись файла не проверить, а
+//! вписать в него строку может тот, кто пишет диск. Поэтому там решает только
+//! запись в TPM. Без TPM остаётся файл: ключ его подписи лежит в образе, и
+//! верить больше нечему.
 //!
 //! Ядро выпуска запускается до монтирования тома, поэтому том перед этим
 //! читается отдельно, без записи ([`crate::volume::early`]). Подпись служебных
@@ -46,6 +51,78 @@ static UNKNOWN: IrqMutex<bool> = IrqMutex::new("release volume unread", false);
 
 pub(super) fn set_image(manifest: Option<&'static [u8]>) {
     *IMAGE.lock() = manifest;
+}
+
+/// Принятые выпуски из TPM; `None` — записи нет или машина без TPM. Читается до
+/// выбора слота, если понадобилась, и после открытия ключа ([`settle`]).
+static IN_TPM: IrqMutex<Option<Vec<[u8; 32]>>> = IrqMutex::new("release accepted tpm", None);
+
+/// Больше не бывает: два слота и выпуск, который записывают.
+const IN_TPM_MAX: usize = wsos_tpm::RECORD_LEN / 32;
+
+fn in_tpm(sha256: &[u8; 32]) -> bool {
+    IN_TPM.lock().as_ref().is_some_and(|l| l.contains(sha256))
+}
+
+async fn read_tpm() -> Result<(), String> {
+    let record = crate::tpm::record().await?;
+    *IN_TPM.lock() = record.map(|r| {
+        let (all, _) = r.as_chunks::<32>();
+        all.iter().filter(|h| **h != [0; 32]).copied().collect()
+    });
+    Ok(())
+}
+
+async fn write_tpm(all: &[[u8; 32]]) -> Result<(), String> {
+    let mut data = [0u8; wsos_tpm::RECORD_LEN];
+    let last = &all[all.len().saturating_sub(IN_TPM_MAX)..];
+    data[..last.len() * 32].copy_from_slice(last.as_flattened());
+    crate::tpm::set_record(&data).await?;
+    *IN_TPM.lock() = Some(last.to_vec());
+    Ok(())
+}
+
+/// Запись в TPM следует за проверенным файлом на томе: её может не быть у
+/// сервера с прежним ядром или на другой машине. Если ключ из TPM не открыт,
+/// файлу верить нельзя, и запись только читается.
+/// `reset` — ключ новый, прежнее согласие не действует.
+pub async fn settle(reset: bool) {
+    if crate::tpm::measured().is_err() {
+        return;
+    }
+    let done = async {
+        read_tpm().await?;
+        let have = IN_TPM.lock().clone();
+        if reset {
+            return if have.is_some_and(|l| !l.is_empty()) { write_tpm(&[]).await } else { Ok(()) };
+        }
+        let open = crate::vaultkey::follows_kernels();
+        let all = if open { in_slots(file()) } else { Vec::new() };
+        let have = in_slots(have.unwrap_or_default());
+        if all.iter().all(|h| have.contains(h)) {
+            return Ok(());
+        }
+        let mut both = have;
+        both.retain(|h| !all.contains(h));
+        both.extend(all);
+        write_tpm(&both).await
+    };
+    if let Err(why) = done.await {
+        log!("release", "WARNING: the list of accepted code-only releases in the TPM: {why}");
+    }
+}
+
+fn file() -> Vec<[u8; 32]> {
+    crate::volume::kernel_file(ACCEPTED_FILE).map(|t| parse_hashes(&t)).unwrap_or_default()
+}
+
+/// Только то, что лежит в слотах.
+fn in_slots(mut all: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    let g = STATE.lock();
+    all.retain(|h| {
+        g.as_ref().is_some_and(|st| st.header.slots.iter().any(|s| s.len != 0 && s.sha256 == Some(*h)))
+    });
+    all
 }
 
 fn parse(text: Option<&[u8]>) -> Option<Manifest> {
@@ -146,6 +223,12 @@ pub(super) fn at_boot(c: &Candidate, volume: &mut Volume) -> Result<(), &'static
         return Ok(());
     }
     let listed = |volume: &mut Volume| match volume.read() {
+        _ if crate::tpm::image_measured() => {
+            if let Err(why) = crate::tpm::block_on(read_tpm()) {
+                log!("release", "WARNING: the list of accepted code-only releases in the TPM: {why}");
+            }
+            in_tpm(&c.sha256)
+        }
         Early::Absent => false,
         // Том новее этого ядра или сбоит: решит проверка после монтирования.
         Early::Unread => true,
@@ -197,32 +280,30 @@ pub(super) fn at_boot(c: &Candidate, volume: &mut Volume) -> Result<(), &'static
 
 /// Принимал ли `release set` выпуск ключа кода с таким хешем.
 pub(super) fn accepted(sha256: &[u8; 32]) -> bool {
-    // Запертая машина подписи не проверит, но программы запустит: выпуск был
-    // принят, если так говорит и непроверенный файл.
-    let text = if crate::vaultkey::locked() {
-        crate::volume::kernel_unchecked(ACCEPTED_FILE)
-    } else {
-        crate::volume::kernel_file(ACCEPTED_FILE)
-    };
-    text.is_some_and(|t| parse_hashes(&t).contains(sha256))
+    // Запертой машине [`crate::volume::kernel_file`] непроверенный файл не даёт.
+    in_tpm(sha256) || file().contains(sha256)
 }
 
 /// Записывает на том, что `release set` принял выпуск ключа кода. Зовётся до
 /// заголовка: слот без записи не загрузился бы.
-pub(super) async fn accept(sha256: [u8; 32]) -> Result<(), i64> {
-    let slots: Vec<[u8; 32]> = {
-        let g = STATE.lock();
-        let slots = g.as_ref().map(|st| &st.header.slots);
-        slots.into_iter().flatten().filter_map(|s| s.sha256).collect()
-    };
-    crate::volume::write_kernel_file(ACCEPTED_FILE, || {
-        let old = crate::volume::kernel_file(ACCEPTED_FILE).unwrap_or_default();
-        let mut all = parse_hashes(&old);
-        all.retain(|h| slots.contains(h) && *h != sha256);
+pub(super) async fn accept(sha256: [u8; 32]) -> Result<(), String> {
+    let with = |old: Vec<[u8; 32]>| {
+        let mut all = in_slots(old);
+        all.retain(|h| *h != sha256);
         all.push(sha256);
-        hashes_text(&all)
-    })
-    .await
+        all
+    };
+    crate::volume::write_kernel_file(ACCEPTED_FILE, || hashes_text(&with(file())))
+        .await
+        .map_err(|e| alloc::format!("the volume: error {e}"))?;
+    if crate::tpm::measured().is_ok() {
+        let mut old = file();
+        old.extend(IN_TPM.lock().iter().flatten());
+        old.sort_unstable();
+        old.dedup();
+        write_tpm(&with(old)).await?;
+    }
+    Ok(())
 }
 
 /// Почему программам работающего выпуска нельзя запускаться: последняя
@@ -244,7 +325,7 @@ pub fn refusal() -> Option<String> {
         only_code,
     };
     c.refusal(|| {
-        if crate::volume::mounted() {
+        if crate::volume::mounted() || in_tpm(&sha256) {
             return accepted(&sha256);
         }
         // Том не смонтирован: ядро образа уже решило по тому, что прочитало.
