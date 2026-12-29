@@ -74,6 +74,11 @@ noexec = true
 outbound = ["127.0.0.1:7001"]         # only the outbound gateway
 ```
 
+`seal` takes effect a moment after the program listens on **all** its ports, `port` and
+`listen`: within 50 ms, and 2 seconds later if one of them is only UDP. Before that the
+calls of the start still work. A program that never opens one of its ports is never
+sealed, so do not name a port in `listen` that it may leave closed.
+
 ## Console access
 
 Login is by ed25519 key only; there are no passwords and no shell. Give every person
