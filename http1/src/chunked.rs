@@ -55,9 +55,8 @@ pub struct Chunked {
 /// Сколько первых байт имени трейлера хранится для сверки с запретными.
 const NAME_PREFIX: usize = 20;
 
-/// Поля, которым не место в трейлере (RFC 9110, 6.5.1): несовместимая
-/// программа приняла бы их за поля заголовка (аудит 2026-12-14, п. 1.7).
-const FORBIDDEN_TRAILERS: [&[u8]; 17] = [
+/// Поля о границах тела и о соединении: в трейлере им не место ни у кого.
+const FRAMING_TRAILERS: [&[u8]; 8] = [
     b"content-length",
     b"transfer-encoding",
     b"host",
@@ -66,6 +65,13 @@ const FORBIDDEN_TRAILERS: [&[u8]; 17] = [
     b"te",
     b"trailer",
     b"upgrade",
+];
+
+/// Поля, которым не место в трейлере запроса (RFC 9110, 6.5.1): несовместимая
+/// программа приняла бы их за поля заголовка (аудит 2026-12-14, п. 1.7). В
+/// ответе своей программы они остаются: клиент их не читает, а отказ оборвал
+/// бы ответ на середине.
+const REQUEST_TRAILERS: [&[u8]; 9] = [
     b"content-type",
     b"content-encoding",
     b"content-range",
@@ -225,10 +231,13 @@ impl Chunked {
                                 let len = (self.line as usize).min(NAME_PREFIX);
                                 let name = &self.name[..len];
                                 let whole = self.line as usize <= NAME_PREFIX;
-                                if whole && FORBIDDEN_TRAILERS.contains(&name) {
+                                if whole && FRAMING_TRAILERS.contains(&name) {
                                     return Err(ChunkedError);
                                 }
-                                if self.request && super::not_from_client(name, whole) {
+                                if self.request
+                                    && (whole && REQUEST_TRAILERS.contains(&name)
+                                        || super::not_from_client(name, whole))
+                                {
                                     return Err(ChunkedError);
                                 }
                             } else if !super::is_tchar(b) {

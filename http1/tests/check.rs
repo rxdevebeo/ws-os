@@ -513,6 +513,10 @@ fn chunked() {
         b"0\r\nX_Forwarded_For: 10.0.0.1\r\n\r\n",
         b"0\r\nX.Real.IP: 10.0.0.1\r\n\r\n",
         b"0\r\nProxy: http://10.0.0.1\r\n\r\n",
+        b"0\r\nSet-Cookie: a=1\r\n\r\n",
+        b"0\r\nCookie: a=1\r\n\r\n",
+        b"0\r\nAuthorization: x\r\n\r\n",
+        b"0\r\nCache-Control: no-store\r\n\r\n",
         b"0\r\nX-Forwarded-For-Something-Very-Long-Name: 1\r\n\r\n",
     ] {
         assert!(
