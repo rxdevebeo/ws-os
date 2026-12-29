@@ -63,7 +63,7 @@ pub struct Owners {
     /// Занято сетями, по /64 и по /48 (у IPv4 это один ключ).
     by_net: HashMap<IpAddr, usize>,
     by_wide: HashMap<IpAddr, usize>,
-    /// Память всех соединений HTTP/2 под ждущие байты.
+    /// Память всех соединений под ждущие байты.
     queued: usize,
 }
 

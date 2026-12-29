@@ -1922,6 +1922,8 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                 let fds = u64::from(p.process.budget.fds).saturating_sub(32);
                 let sockets = user::socket::terminator_sockets(heap).min(fds);
                 extra.push(alloc::format!("TLS_SOCKETS={sockets}"));
+                // По памяти он считает и места, и общий предел своих очередей.
+                extra.push(alloc::format!("TLS_MEMORY_MIB={}", p.process.page_limit() / 256));
                 // Предел оператора — на соединения и с TLS, и без него.
                 if let Some(n) = get().and_then(|m| m.gateway.conns_per_ip) {
                     extra.push(alloc::format!("MAX_CONNS_PER_IP={n}"));

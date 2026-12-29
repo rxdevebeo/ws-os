@@ -1152,3 +1152,127 @@ fn h2_without_reuse_opens_a_connection_per_stream_and_reports_protocol_errors() 
     assert_eq!(i, bytes.len(), "trailing bytes");
     assert!(kinds.contains(&7), "no GOAWAY in {kinds:?}");
 }
+
+/// Входная точка, которая на любой запрос отвечает телом в `body` байт.
+fn blob_upstream(body: usize) -> u16 {
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for sock in upstream.incoming() {
+            let mut sock = sock.unwrap();
+            std::thread::spawn(move || {
+                sock.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+                let _ = read_proxy_header(&mut sock);
+                let _ = read_http1_request(&mut sock);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {body}\r\n\r\n");
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&vec![b'x'; body]);
+                let _ = sock.read(&mut [0; 1]);
+            });
+        }
+    });
+    port
+}
+
+fn read_blob(stream: &mut TlsStream, body: usize) {
+    let mut left = body + format!("HTTP/1.1 200 OK\r\nContent-Length: {body}\r\n\r\n").len();
+    let mut buf = vec![0; 64 * 1024];
+    while left > 0 {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "{left} bytes of the answer are missing");
+        left -= n;
+    }
+}
+
+const GET: &[u8] = b"GET /blob HTTP/1.1\r\nHost: wsos.test\r\n\r\n";
+const MANY: &[(&str, &str)] =
+    &[("MAX_CONNS", "400"), ("MAX_CONNS_PER_IP", "400"), ("MAX_HANDSHAKES_PER_IP", "64")];
+
+/// Клиент, который получил большой ответ и молчит, буферов за собой не держит.
+#[test]
+fn quiet_http1_clients_give_their_buffers_back() {
+    const CLIENTS: usize = 150;
+    const BODY: usize = 1 << 20;
+    let mut server = Terminator::start(blob_upstream(BODY), MANY);
+    let addr: SocketAddr = (Ipv4Addr::LOCALHOST, listening_port(&mut server)).into();
+    let config = client_config(&[b"http/1.1"]);
+    let mut held: Vec<_> = (0..CLIENTS).map(|_| connect_tls(addr, &config)).collect();
+    let before = resident(&server);
+    for client in &mut held {
+        client.write_all(GET).unwrap();
+        read_blob(client, BODY);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let kept = resident(&server).saturating_sub(before) / CLIENTS;
+    assert!(kept < 40, "{kept} KiB per quiet client");
+}
+
+/// Клиенты HTTP/1.1, которые не забирают ответы, делят общую память, а обычный
+/// клиент в это время получает свой ответ целиком.
+#[test]
+fn http1_answers_nobody_takes_stay_within_the_shared_memory() {
+    const CLIENTS: usize = 100;
+    const BODY: usize = 16 << 20;
+    let upstream = blob_upstream(BODY);
+    let grown = |limit: &'static str| {
+        let mut envs = MANY.to_vec();
+        envs.push(("H2_QUEUED_KIB", limit));
+        let mut server = Terminator::start(upstream, &envs);
+        let addr: SocketAddr = (Ipv4Addr::LOCALHOST, listening_port(&mut server)).into();
+        let config = client_config(&[b"http/1.1"]);
+        let mut held: Vec<_> = (0..CLIENTS).map(|_| connect_tls(addr, &config)).collect();
+        let before = resident(&server);
+        for client in &mut held {
+            client.write_all(GET).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        let grown = resident(&server).saturating_sub(before);
+        let mut client = connect_tls(addr, &config);
+        client.write_all(GET).unwrap();
+        read_blob(&mut client, BODY);
+        grown / CLIENTS
+    };
+    let (free, bounded) = (grown("65536"), grown("1024"));
+    assert!(free > 110, "the test no longer fills the memory: {free} KiB per client");
+    assert!(bounded < 75, "{bounded} KiB per client with a limit of 1 MiB");
+}
+
+/// Свободное соединение закрыто входной точкой в тот миг, когда в него ушёл
+/// запрос: GET повторяется в новом, POST — 502.
+#[test]
+fn h2_request_lost_with_an_idle_upstream_is_sent_again() {
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let mut server = Terminator::start(upstream.local_addr().unwrap().port(), &[("HTTP2", "1")]);
+    let port = listening_port(&mut server);
+    let mut client = connect_tls((Ipv4Addr::LOCALHOST, port).into(), &client_config(&[b"h2"]));
+    client.write_all(&h2_client_start()).unwrap();
+    let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let mut first_stream = 1;
+    for lost in [h2_get(3, "/again"), h2_post(7, 0)] {
+        client.write_all(&h2_get(first_stream, "/one")).unwrap();
+        let mut old = accept_backend(&upstream);
+        let _ = read_proxy_header(&mut old);
+        let _ = read_http1_request(&mut old);
+        old.write_all(ok).unwrap();
+        assert_eq!(h2_response(&mut client, first_stream), (200, b"ok".to_vec()));
+        let id = first_stream + 2;
+        client.write_all(&lost).unwrap();
+        // Запрос взят из свободного соединения, и оно закрыто без ответа.
+        let _ = read_http1_request(&mut old);
+        drop(old);
+        if id == 3 {
+            let mut fresh = accept_backend(&upstream);
+            let _ = read_proxy_header(&mut fresh);
+            assert!(read_http1_request(&mut fresh).starts_with(b"GET /again HTTP/1.1\r\n"));
+            // Второй раз не повторяется.
+            fresh.write_all(ok).unwrap();
+            assert_eq!(h2_response(&mut client, id), (200, b"ok".to_vec()));
+            expect_raw_eof(&mut fresh);
+        } else {
+            assert_eq!(h2_response(&mut client, id).0, 502);
+            expect_no_backend(&upstream);
+        }
+        first_stream += 4;
+    }
+}

@@ -39,6 +39,7 @@
 
 mod shares;
 mod tickets;
+mod toll;
 
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token};
@@ -83,6 +84,36 @@ const H2_TOKEN: usize = 1 << 62;
 /// Ответа, ещё не взятого rustls, — не больше (плюс одно чтение): после каждой
 /// записи остаток сдвигается. Дальше ждёт соединение с входной точкой.
 const MAX_REPLY_QUEUED: usize = 64 * 1024;
+/// Опустевший буфер соединения больше этого отдаётся: молчащий клиент иначе
+/// держал бы память своего самого большого ответа до закрытия.
+const KEEP_BUFFER: usize = 16 * 1024;
+/// Памяти на соединение, когда общий предел занят: своя у rustls и по одной
+/// записи в каждой очереди. По ней считается, сколько соединений поместится.
+const MEMORY_PER_CONN: u64 = 112 * 1024;
+
+/// Предел очереди соединения: общая память занята — одна запись, и соединение
+/// идёт медленнее, но не стоит.
+fn queue_limit(most: usize, tight: bool) -> usize {
+    if tight { CHUNK } else { most }
+}
+
+/// Мест столько, на сколько хватит сокетов (у клиента их два) и памяти
+/// процесса; `memory_mib` 0 — предел памяти неизвестен.
+fn conns_that_fit(sockets: u64, memory_mib: u64) -> u64 {
+    let by_memory = match memory_mib {
+        0 => u64::MAX,
+        mib => mib * 1024 * 1024 / MEMORY_PER_CONN,
+    };
+    (sockets / 2).min(by_memory).max(160)
+}
+
+/// Память всех очередей без ключа `H2_QUEUED_KIB`, КиБ: четверть памяти процесса.
+fn queued_that_fit(memory_mib: u64) -> u64 {
+    match memory_mib {
+        0 => 64 * 1024,
+        mib => (mib * 1024 / 4).clamp(1024, 64 * 1024),
+    }
+}
 
 fn num(name: &str, def: u64) -> u64 {
     pick_num(std::env::var(name).ok(), def)
@@ -111,13 +142,15 @@ struct Stats {
     h2_errors: u64,
     /// Потоки, взявшие свободное соединение с входной точкой.
     h2_reused: u64,
+    /// Потоки, чьё свободное соединение оказалось закрыто: запрос отправлен снова.
+    h2_retried: u64,
     /// Потоки, отклонённые пределом соединений с входной точкой.
     h2_refused: u64,
 }
 
 fn stats_line(stats: &Stats) -> String {
     format!(
-        "tls stats: conns {}, handshaking {}, accepted {}, rejected {}, evicted {}, failed {}, handshake timeouts {}, upstream errors {}, h2 conns {}, h2 streams {}, h2 reused {}, h2 refused {}, h2 errors {}",
+        "tls stats: conns {}, handshaking {}, accepted {}, rejected {}, evicted {}, failed {}, handshake timeouts {}, upstream errors {}, h2 conns {}, h2 streams {}, h2 reused {}, h2 retried {}, h2 refused {}, h2 errors {}",
         stats.conns,
         stats.handshakes,
         stats.accepted,
@@ -129,6 +162,7 @@ fn stats_line(stats: &Stats) -> String {
         stats.h2_conns,
         stats.h2_streams,
         stats.h2_reused,
+        stats.h2_retried,
         stats.h2_refused,
         stats.h2_errors
     )
@@ -142,6 +176,9 @@ struct H2Up {
     eof: bool,
     /// Как [`Conn::up_broken`].
     broken: bool,
+    /// Запрос, отданный в уже послужившее соединение: входная точка могла
+    /// закрыть его в тот же миг, и тогда запрос уходит в новое.
+    again: Option<Vec<u8>>,
     /// Готовность по последнему событию mio (события — по фронту): сокет
     /// читается и пишется, пока не вернёт `WouldBlock`, а без события и
     /// без флага не трогается — обход потоков не стоит системного вызова
@@ -199,6 +236,10 @@ struct Conn {
     to_up: Vec<u8>,
     /// Открытый текст от программы, ещё не принятый rustls.
     to_client: Vec<u8>,
+    /// Байты, которые rustls держит для клиента (без обрамления записей).
+    tls_out: usize,
+    /// Память соединения HTTP/1.1, посчитанная в [`Owners::queued`].
+    queued: usize,
     client_eof: bool,
     up_eof: bool,
     /// Клиент уже прислал запрос (или его начало).
@@ -226,6 +267,13 @@ struct Conn {
 }
 
 impl Conn {
+    /// rustls → клиент.
+    fn write_client(&mut self) -> io::Result<usize> {
+        let n = self.tls.write_tls(&mut self.client)?;
+        self.tls_out = if self.tls.wants_write() { self.tls_out.saturating_sub(n) } else { 0 };
+        Ok(n)
+    }
+
     fn seat(&self, id: usize) -> Seat {
         Seat {
             id,
@@ -301,7 +349,7 @@ struct Config {
     /// Сокетов на кучу ядра процесса (`TLS_SOCKETS` — от ядра; без неё
     /// предела нет).
     sockets: Sockets,
-    /// Память всех соединений HTTP/2 под байты, которых ждут клиенты и
+    /// Память всех соединений под байты, которых ждут клиенты и
     /// входная точка. Без предела на всех 48 потоков по 64 КиБ с закрытым
     /// окном в каждом из 160 соединений — 0,5 ГиБ при памяти терминатора
     /// 256 МиБ.
@@ -408,13 +456,17 @@ fn progress(
     let up_token = Token(conn_id * 2 + 1);
     loop {
         let mut moved = false;
+        let own = c.to_up.capacity() + c.to_client.capacity() + c.tls_out;
+        let tight = owners.recount(&mut c.queued, own) >= cfg.max_queued;
+        let most_up = queue_limit(MAX_REQUEST_QUEUED, tight);
+        let most_client = queue_limit(MAX_REPLY_QUEUED, tight);
         // Клиент → rustls → открытый текст.
         if c.up.is_some()
             && !c.client_eof
-            && c.to_up.len() < MAX_REQUEST_QUEUED
+            && c.to_up.len() < most_up
             && c.ready.client_read
         {
-            if !read_client(c, &mut buf[..portion(c.to_up.len(), MAX_REQUEST_QUEUED)]) {
+            if !read_client(c, &mut buf[..portion(c.to_up.len(), most_up)]) {
                 let _ = c.tls.write_tls(&mut c.client);
                 return false;
             }
@@ -497,7 +549,7 @@ fn progress(
             moved = true;
         }
         if !c.handshaking {
-            while c.to_up.len() < MAX_REQUEST_QUEUED {
+            while c.to_up.len() < most_up {
                 match c.tls.reader().read(buf) {
                     Ok(0) => {
                         c.client_eof = true;
@@ -558,8 +610,8 @@ fn progress(
                     c.up_shut = true;
                 }
                 // Программа → rustls (буфер rustls ограничен — остаток ждёт).
-                while !c.up_eof && c.to_client.len() < MAX_REPLY_QUEUED && c.ready.up_read {
-                    let part = &mut buf[..portion(c.to_client.len(), MAX_REPLY_QUEUED)];
+                while !c.up_eof && c.to_client.len() < most_client && c.ready.up_read {
+                    let part = &mut buf[..portion(c.to_client.len(), most_client)];
                     match up.read(part) {
                         Ok(0) => c.up_eof = true,
                         Ok(n) => {
@@ -578,9 +630,12 @@ fn progress(
                 }
             }
         }
-        if !c.to_client.is_empty() {
-            match c.tls.writer().write(&c.to_client) {
+        // Памяти на всех нет — rustls копит не больше одной записи.
+        if !c.to_client.is_empty() && !(tight && c.tls.wants_write()) {
+            let part = c.to_client.len().min(most_client);
+            match c.tls.writer().write(&c.to_client[..part]) {
                 Ok(n) if n > 0 => {
+                    c.tls_out += n;
                     c.to_client.drain(..n);
                     moved = true;
                 }
@@ -592,7 +647,7 @@ fn progress(
         }
         // rustls → клиент.
         while c.tls.wants_write() && c.ready.client_write {
-            match c.tls.write_tls(&mut c.client) {
+            match c.write_client() {
                 Ok(0) => return false,
                 Ok(_) => moved = true,
                 Err(e) if would_block(&e) => c.ready.client_write = false,
@@ -620,6 +675,13 @@ fn progress(
             return false;
         }
         if !moved {
+            for queue in [&mut c.to_up, &mut c.to_client] {
+                if queue.is_empty() && queue.capacity() > KEEP_BUFFER {
+                    *queue = Vec::new();
+                }
+            }
+            let own = c.to_up.capacity() + c.to_client.capacity() + c.tls_out;
+            owners.recount(&mut c.queued, own);
             return true;
         }
     }
@@ -690,6 +752,35 @@ fn take_idle(
     None
 }
 
+/// Новое соединение с входной точкой для потока.
+fn open_up(poll: &Poll, cfg: &Config) -> Option<H2Up> {
+    let mut sock = TcpStream::connect(cfg.upstream).ok()?;
+    let _ = sock.set_nodelay(true);
+    let token = H2_TOKEN | NEXT_H2_TOKEN.fetch_add(1, Ordering::Relaxed);
+    poll.registry()
+        .register(&mut sock, Token(token), Interest::READABLE | Interest::WRITABLE)
+        .ok()?;
+    Some(H2Up {
+        sock,
+        token,
+        connected: false,
+        eof: false,
+        broken: false,
+        again: None,
+        readable: false,
+        writable: true,
+    })
+}
+
+/// Запрос потока, который можно отправить ещё раз (RFC 9110, 9.2.2): целиком
+/// здесь, без тела и ничего не меняет.
+fn repeatable(conn: &wsos_h2::Conn, id: u32) -> Option<Vec<u8>> {
+    let request = conn.up_pending(id);
+    let safe = request.starts_with(b"GET ") || request.starts_with(b"HEAD ");
+    (safe && request.len() <= CHUNK && conn.request_body(id) == Some(wsos_h2::ReqBody::None))
+        .then(|| request.to_vec())
+}
+
 static NEXT_H2_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Соединение HTTP/2: клиент ↔ `wsos-h2` ↔ соединения потоков с входной
@@ -712,7 +803,7 @@ fn progress_h2(
         // ждёт, пока её заберут, и новых байт не читает. Разбудит то же
         // событие, что освободит память, или обход раз в 0,5 с.
         let own = h.conn.queued();
-        let all = owners.recount(&mut h.queued, own.to_up + own.to_client);
+        let all = owners.recount(&mut h.queued, own.to_up + own.to_client + c.tls_out);
         let full = |own: usize, more: usize| {
             all + more >= cfg.max_queued && own + more >= H2_QUEUED_MIN
         };
@@ -780,6 +871,7 @@ fn progress_h2(
                 // Пока соединение было свободным, события не учитывались.
                 up.readable = true;
                 up.writable = true;
+                up.again = repeatable(&h.conn, id);
                 stats.h2_reused += 1;
                 h.ups.insert(id, up);
                 moved = true;
@@ -791,40 +883,14 @@ fn progress_h2(
                 moved = true;
                 continue;
             }
-            match TcpStream::connect(cfg.upstream) {
-                Ok(mut sock) => {
-                    let _ = sock.set_nodelay(true);
-                    let token = H2_TOKEN | NEXT_H2_TOKEN.fetch_add(1, Ordering::Relaxed);
-                    if poll
-                        .registry()
-                        .register(
-                            &mut sock,
-                            Token(token),
-                            Interest::READABLE | Interest::WRITABLE,
-                        )
-                        .is_err()
-                    {
-                        stats.upstream_errors += 1;
-                        h.conn.upstream_failed(id);
-                        continue;
-                    }
-                    owners.insert(token, conn_id, c.ip, c.site);
-                    h.ups.insert(
-                        id,
-                        H2Up {
-                            sock,
-                            token,
-                            connected: false,
-                            eof: false,
-                            broken: false,
-                            readable: false,
-                            writable: true,
-                        },
-                    );
+            match open_up(poll, cfg) {
+                Some(up) => {
+                    owners.insert(up.token, conn_id, c.ip, c.site);
+                    h.ups.insert(id, up);
                     // Заголовок PROXY — первым, до байтов запроса.
                     h.conn.up_prepend(id, &header);
                 }
-                Err(_) => {
+                None => {
                     stats.upstream_errors += 1;
                     h.conn.upstream_failed(id);
                 }
@@ -833,6 +899,7 @@ fn progress_h2(
         }
         // Соединения потоков: запрос туда, ответ обратно.
         let ids: Vec<u32> = h.ups.keys().copied().collect();
+        let mut again = Vec::new();
         for id in ids {
             let up = h.ups.get_mut(&id).expect("up");
             if !up.connected {
@@ -884,18 +951,30 @@ fn progress_h2(
                     }
                 }
             }
+            let mut lost = None;
             while !up.eof && up.readable {
                 let room = h.conn.response_room(id).min(CHUNK);
                 if room == 0 || full(own.to_client, answered) {
                     break;
                 }
                 match up.sock.read(&mut buf[..room]) {
+                    // Входная точка закрыла свободное соединение раньше, чем до
+                    // неё дошёл запрос: ответа не было ни байта.
+                    Ok(0) if up.again.is_some() => {
+                        lost = up.again.take();
+                        break;
+                    }
+                    Err(e) if up.again.is_some() && !would_block(&e) && !interrupted(&e) => {
+                        lost = up.again.take();
+                        break;
+                    }
                     Ok(0) => {
                         up.eof = true;
                         h.conn.response_eof(id);
                         moved = true;
                     }
                     Ok(n) => {
+                        up.again = None;
                         h.conn.response(id, &buf[..n]);
                         answered += n;
                         moved = true;
@@ -912,6 +991,26 @@ fn progress_h2(
                     }
                 }
             }
+            if let Some(request) = lost {
+                again.push((id, request));
+            }
+        }
+        // Запросы, потерянные вместе с закрытым соединением, уходят в новое.
+        for (id, request) in again {
+            moved = true;
+            let Some(fresh) = open_up(poll, cfg) else {
+                stats.upstream_errors += 1;
+                h.conn.upstream_failed(id);
+                continue;
+            };
+            let left = h.conn.up_pending(id).len();
+            h.conn.up_written(id, left);
+            h.conn.up_prepend(id, &[header.as_slice(), &request].concat());
+            stats.h2_retried += 1;
+            if let Some(old) = h.ups.insert(id, fresh) {
+                drop_up(old, false, poll, owners);
+            }
+            owners.insert(h.ups[&id].token, conn_id, c.ip, c.site);
         }
         // Ответ дочитан, запрос отдан: соединение с входной точкой свободно,
         // хотя клиент ответ ещё не забрал. Иначе медленный клиент держал бы
@@ -952,9 +1051,10 @@ fn progress_h2(
         h.conn.tick(cfg.start.elapsed().as_millis() as u64);
         // wsos-h2 → rustls (буфер rustls ограничен — остаток ждёт).
         let out = h.conn.out();
-        if !out.is_empty() {
+        if !out.is_empty() && !(all >= cfg.max_queued && c.tls.wants_write()) {
             match c.tls.writer().write(out) {
                 Ok(n) if n > 0 => {
+                    c.tls_out += n;
                     out.drain(..n);
                     moved = true;
                 }
@@ -968,7 +1068,10 @@ fn progress_h2(
         while c.tls.wants_write() && c.ready.client_write {
             match c.tls.write_tls(&mut c.client) {
                 Ok(0) => return false,
-                Ok(_) => moved = true,
+                Ok(n) => {
+                    c.tls_out = if c.tls.wants_write() { c.tls_out.saturating_sub(n) } else { 0 };
+                    moved = true;
+                }
                 Err(e) if would_block(&e) => c.ready.client_write = false,
                 Err(e) if interrupted(&e) => break,
                 Err(_) => return false,
@@ -1051,7 +1154,9 @@ fn load_with(
 ) -> Result<Arc<rustls::ServerConfig>, String> {
     let entries = match (tls_set, legacy) {
         (Some(path), _) => {
+            // В файле — все закрытые ключи машины.
             let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let text = zeroize::Zeroizing::new(text);
             certset::parse(&text).map_err(|e| format!("{path}: {e}"))?
         }
         (None, Some((cert, key))) => {
@@ -1214,7 +1319,8 @@ fn main() {
     } else {
         port
     };
-    let max_conns = num("MAX_CONNS", (num("TLS_SOCKETS", 0) / 2).max(160));
+    let memory = num("TLS_MEMORY_MIB", 0);
+    let max_conns = num("MAX_CONNS", conns_that_fit(num("TLS_SOCKETS", 0), memory));
     let cfg = Config {
         start: Instant::now(),
         port: bound_port,
@@ -1222,12 +1328,11 @@ fn main() {
         trace_prefix,
         max_handshakes: num("MAX_HANDSHAKES", 64),
         max_handshakes_per_ip: num("MAX_HANDSHAKES_PER_IP", 4),
-        // Мест — на сколько хватит сокетов; у клиента их два.
         max_conns,
         // За одним адресом бывает офис: восьмая часть мест, как у входной точки.
         max_conns_per_ip: num("MAX_CONNS_PER_IP", (max_conns / 8).clamp(32, 512)),
         sockets: Sockets(num("TLS_SOCKETS", 1 << 20) as usize),
-        max_queued: num("H2_QUEUED_KIB", 64 * 1024) as usize * 1024,
+        max_queued: num("H2_QUEUED_KIB", queued_that_fit(memory)) as usize * 1024,
         // 10 с (RESILIENCE Т5): на плохих сетях рукопожатие с повторами
         // пакетов дольше 5 с; от медленных атак — бюджет рукопожатий и
         // предел на адрес.
@@ -1267,6 +1372,9 @@ fn main() {
     let mut last_report = Instant::now();
     let mut buf = vec![0u8; BATCH];
     let mut last_sweep = Instant::now();
+    let mut toll = toll::Toll::new(Instant::now());
+    // Рукопожатия, до которых очередь в прошлом круге не дошла.
+    let mut later: Vec<usize> = Vec::new();
     loop {
         if RELOAD.swap(false, Ordering::Relaxed) {
             tickets.refresh();
@@ -1287,14 +1395,15 @@ fn main() {
         if tickets_timer.due() {
             tickets.refresh();
         }
-        if let Err(e) = poll.poll(&mut events, Some(Duration::from_millis(500))) {
+        let wait = Duration::from_millis(if later.is_empty() { 500 } else { 0 });
+        if let Err(e) = poll.poll(&mut events, Some(wait)) {
             if interrupted(&e) {
                 continue;
             }
             println!("tls: poll: {e}");
             std::process::exit(1);
         }
-        let mut touched: Vec<usize> = Vec::new();
+        let mut touched = std::mem::take(&mut later);
         for ev in events.iter() {
             if ev.token() == LISTENER {
                 // Уже вытесненные в этой пачке: они ещё в `conns` до обхода
@@ -1413,6 +1522,8 @@ fn main() {
                             deadline: Instant::now() + cfg.handshake,
                             to_up: Vec::new(),
                             to_client: Vec::new(),
+                            tls_out: 0,
+                            queued: 0,
                             client_eof: false,
                             up_eof: false,
                             asked: false,
@@ -1479,6 +1590,12 @@ fn main() {
                 }
             }
         }
+        toll.pass(now);
+        touched.sort_by_key(|id| {
+            let shaking = conns.get(id).filter(|c| c.handshaking);
+            shaking.map(|c| (1, toll.spent(c.ip))).unwrap_or_default()
+        });
+        let mut shaken = Duration::ZERO;
         // Обход дополняется: место сайта отдаёт другое его соединение.
         let mut at = 0;
         while let Some(&id) = touched.get(at) {
@@ -1486,6 +1603,11 @@ fn main() {
             let Some(c) = conns.get_mut(&id) else {
                 continue;
             };
+            let shaking = (c.handshaking && !c.evicted).then(|| (c.ip, Instant::now()));
+            if shaking.is_some() && shaken >= toll::SLICE && c.deadline > now {
+                later.push(id);
+                continue;
+            }
             let expired = c.evicted || c.deadline <= Instant::now() && !c.waits_for_gateway();
             let mut alive = if expired {
                 if c.handshaking {
@@ -1495,6 +1617,11 @@ fn main() {
             } else {
                 progress(c, &cfg, &mut stats, &poll, &mut owners, id, &mut buf)
             };
+            if let Some((ip, began)) = shaking {
+                let took = began.elapsed();
+                shaken += took;
+                toll.charge(ip, took);
+            }
             // Имя известно с первого сообщения клиента, до ответа на него.
             if alive && !c.placed && (!c.handshaking || c.tls.server_name().is_some()) {
                 c.placed = true;
@@ -1531,6 +1658,7 @@ fn main() {
                 if let Some(up) = c.up.as_mut() {
                     let _ = poll.registry().deregister(up);
                 }
+                owners.recount(&mut c.queued, 0);
                 if let Some(mut h) = c.h2.take() {
                     owners.recount(&mut h.queued, 0);
                     // Клиент ушёл: брошенные потоки — сбросом.
@@ -1748,6 +1876,8 @@ mod config_tests {
             deadline: Instant::now() + Duration::from_secs(5),
             to_up: Vec::new(),
             to_client: Vec::new(),
+            tls_out: 0,
+            queued: 0,
             client_eof: false,
             up_eof: false,
             asked: false,
@@ -1875,12 +2005,13 @@ mod config_tests {
             h2_conns: 2,
             h2_streams: 9,
             h2_reused: 3,
+            h2_retried: 0,
             h2_refused: 8,
             h2_errors: 1,
         };
         assert_eq!(
             stats_line(&stats),
-            "tls stats: conns 3, handshaking 1, accepted 7, rejected 2, evicted 1, failed 4, handshake timeouts 5, upstream errors 6, h2 conns 2, h2 streams 9, h2 reused 3, h2 refused 8, h2 errors 1"
+            "tls stats: conns 3, handshaking 1, accepted 7, rejected 2, evicted 1, failed 4, handshake timeouts 5, upstream errors 6, h2 conns 2, h2 streams 9, h2 reused 3, h2 retried 0, h2 refused 8, h2 errors 1"
         );
     }
 
