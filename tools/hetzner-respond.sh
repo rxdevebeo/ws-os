@@ -161,6 +161,7 @@ run() {
     clear_disks
     wsos
     if [[ -n $less ]]; then WSOS_MAX_CPUS=$less wsos "-$less"; fi
+    python3 -I tools/respond/verdict.py "$work/result.jsonl"
 }
 
 case ${1:-} in
