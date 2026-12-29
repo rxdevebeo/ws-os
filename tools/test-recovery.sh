@@ -7,6 +7,7 @@
 #     восстановления: программы не запущены, SSH-консоль работает, boot
 #     показывает режим, метрика boot_recovery 1;
 #   - boot clear запускает программы (HTTPS — с сертификатом с тома);
+#   - без диска тома программы запускает только boot clear --no-volume;
 #     следующая загрузка — первая попытка;
 #   - новый образ считает попытки с нуля.
 set -euo pipefail
@@ -114,6 +115,18 @@ retry 60 https || fail "новый образ без HTTPS"
 sleep 2
 log_lacks "boot: attempt [0-9]* of this image" || fail "новый образ продолжил счёт: $(grep -a 'boot:' "$log")"
 echo "ok   после boot clear счёт с 1; новый образ счёт начинает заново"
+
+# Диска тома нет: программы ждут, и сказано, что карантина и правил с него нет.
+DATA_DISK= boot
+wait_log "boot: WARNING: recovery mode: volume = true, but the data volume is not mounted" 60 || fail "нет режима восстановления без тома: $(grep -a 'boot:' "$log" | tail -2)"
+grep -q "quarantine, rules and login keys" <<<"$(console boot </dev/null)" || fail "boot без тома не говорит о карантине"
+out=$(console boot clear </dev/null 2>&1) && fail "boot clear без --no-volume: $out"
+grep -q "quarantine, rules and login keys" <<<"$out" || fail "отказ boot clear: $out"
+http_app && fail "программы запущены без тома"
+out=$(console boot clear --no-volume </dev/null) || fail "boot clear --no-volume: $out"
+grep -q "programs started; quarantine, rules and login keys" <<<"$out" || fail "boot clear --no-volume: $out"
+retry 60 http_app || fail "после boot clear --no-volume приложение не запустилось"
+echo "ok   без тома: программы запускает только boot clear --no-volume, и он говорит, чего с тома не хватает"
 
 grep -aq "audit: [0-9]* [0-9]* [0-9]* boot recovery mode: 3 boots in a row" "$log.boot4" || fail "нет записи режима восстановления в журнале"
 grep -aq "audit: [0-9]* [0-9]* [0-9]* boot clear" "$log.boot4" || fail "нет записи boot clear в журнале"

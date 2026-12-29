@@ -235,7 +235,7 @@ pub fn begin() -> Begin {
             enter_recovery(REASON_NO_VOLUME);
             log!(
                 "boot",
-                "WARNING: recovery mode: volume = true, but the data volume is not mounted: programs are not started (writes to /data would be lost); ssh HOST boot clear --no-volume starts them anyway"
+                "WARNING: recovery mode: volume = true, but the data volume is not mounted: programs are not started (writes to /data would be lost, {ON_VOLUME}); ssh HOST boot clear --no-volume starts them anyway"
             );
             crate::audit::record("boot", "recovery mode: no data volume");
             return Begin::Recovery;
@@ -1155,13 +1155,19 @@ pub fn recovery() -> bool {
     RECOVERY.load(Ordering::Acquire)
 }
 
+/// Чего нет без тома, кроме `/data`.
+const ON_VOLUME: &str = "quarantine, rules and login keys changed from the console are on the volume and do not apply";
+
 /// Команда консоли `boot`.
 pub fn text() -> String {
     let st = STATE.lock().clone();
     let mut t = String::new();
     let _ = writeln!(t, "image {}", st.image);
     if recovery() && REASON.load(Ordering::Acquire) == REASON_NO_VOLUME {
-        t.push_str("RECOVERY MODE: volume = true, but no data volume is mounted; boot clear --no-volume starts programs with /data in memory\n");
+        let _ = writeln!(
+            t,
+            "RECOVERY MODE: volume = true, but no data volume is mounted; boot clear --no-volume starts programs with /data in memory; {ON_VOLUME}"
+        );
         return t;
     }
     if !crate::volume::mounted() {
@@ -1214,9 +1220,9 @@ pub async fn clear(no_volume: bool, lost: bool) -> Result<String, Refusal> {
         ));
     }
     if recovery() && REASON.load(Ordering::Acquire) == REASON_NO_VOLUME && !no_volume {
-        return Err(Code::Failed.with(
-            "no data volume: programs would write /data in memory and lose it on reboot; boot clear --no-volume starts them anyway",
-        ));
+        return Err(Code::Failed.with(alloc::format!(
+            "no data volume: programs would write /data in memory and lose it on reboot; {ON_VOLUME}; boot clear --no-volume starts them anyway"
+        )));
     }
     {
         let mut st = STATE.lock();
@@ -1256,8 +1262,13 @@ pub async fn clear(no_volume: bool, lost: bool) -> Result<String, Refusal> {
         );
         crate::apps::start_programs();
         crate::executor::spawn(confirm_later());
+        let missing = if no_volume && !crate::volume::mounted() {
+            alloc::format!("; {ON_VOLUME}")
+        } else {
+            String::new()
+        };
         return done(alloc::format!(
-            "boot attempts cleared ({saved}); programs started\n"
+            "boot attempts cleared ({saved}); programs started{missing}\n"
         ));
     }
     done(alloc::format!("boot attempts cleared ({saved})\n"))

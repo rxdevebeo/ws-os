@@ -29,7 +29,10 @@ virtio, SATA and the SCSI disks of clouds suit all three.
 
 If `volume = true` and there is no disk, programs do not start: the machine is in
 recovery mode, because everything written would be lost.
-`ssh HOST boot clear --no-volume` starts them anyway.
+`ssh HOST boot clear --no-volume` starts them anyway. Quarantine, rules and login
+keys changed from the console are on the volume too, so without it they do not apply: a
+program that was in quarantine starts as well, and a deleted key of the image opens the
+console again.
 
 After you enlarge a disk at the provider, `ssh HOST volume grow`,
 `ssh HOST files grow` or `ssh HOST db grow` takes the new space without a reboot.
