@@ -22,6 +22,8 @@ def verdict(rows):
     """[(система, случай, что не выдержано)] для систем wsos*."""
     last = {(r["system"], r["case"]): r for r in rows}
     out = []
+    if not any(system.startswith("wsos") for system, _ in last):
+        out.append(("wsos", "все", "нет ни одного замера"))
     for (system, case), row in last.items():
         if not system.startswith("wsos"):
             continue
@@ -54,6 +56,7 @@ def self_test():
     idle = [row("wsos", "idle", 2), row("linux", "idle", 4, 400)]
     failed = lambda *rows: [w for _, _, w in verdict(idle + list(rows))]
     assert failed() == []
+    assert len(verdict(idle[1:])) == 1
     assert failed(row("wsos", "a", 11, 125, 30, 30)) == []
     assert len(failed(row("wsos", "a", 11.1, 125.1, 30.1, 30.1))) == 4
     assert failed(row("wsos", "a", 6), row("linux", "a", 5, 400)) == ["HTTP: p99 6 мс, у Linux 5"]
