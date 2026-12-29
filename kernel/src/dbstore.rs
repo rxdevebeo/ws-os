@@ -2236,7 +2236,7 @@ impl State {
     /// осталось ещё. Записей, которые придут позже, снимок не видит.
     fn snapshot(&mut self, all: bool, files: &BTreeSet<u64>, leaves: usize) -> (Vec<Part>, bool) {
         let mut parts = Vec::new();
-        let (mut room, mut left) = (BATCH, leaves);
+        let mut quota = groups::Quota::new(BATCH, leaves, self.leaf, GROUP as u32);
         for ino in self.chosen(all, files) {
             let Some(i) = self.inodes.get_mut(&ino).filter(|i| !i.dead()) else {
                 continue;
@@ -2244,22 +2244,15 @@ impl State {
             if i.queue.is_empty() && !i.resized && i.cut.is_none() {
                 continue;
             }
-            if room == 0 || left == 0 {
+            if quota.is_spent() {
                 return (parts, true);
             }
-            let (mut taken, mut leaf) = (Vec::new(), None);
+            let mut taken: Vec<(u32, Arc<Frame>)> = Vec::new();
+            quota.next_file();
             while let Some(&p) = i.queue.first() {
-                let at = Some(u64::from(p) / self.leaf);
-                // Группа не делится между фиксациями.
-                let inside = taken
-                    .last()
-                    .is_some_and(|(q, _)| *q / GROUP as u32 == p / GROUP as u32);
-                if room == 0 && !inside || at != leaf && left == 0 {
+                if !quota.take(p) {
                     break;
                 }
-                left -= usize::from(at != leaf);
-                leaf = at;
-                room = room.saturating_sub(1);
                 i.queue.pop_first();
                 match self.map.get_mut(&(ino, p)) {
                     Some(Slot::Ready(page)) => {
@@ -2279,7 +2272,9 @@ impl State {
                 len = len.min(taken.last().map_or(0, |(p, _)| (u64::from(*p) + 1) * PAGE));
             }
             // Усечение без записи тоже читает узлы.
-            left = left.saturating_sub(usize::from(taken.is_empty()));
+            if taken.is_empty() {
+                quota.resize();
+            }
             i.cutting = i.cut.take();
             parts.push(Part {
                 ino,
