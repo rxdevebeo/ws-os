@@ -58,7 +58,7 @@ fn enough() -> bool {
 
 /// Кэши, выросшие сверх своего предела, возвращают память до того, как
 /// программам начнут отказывать: чтения и фиксации, которые сжали бы их сами,
-/// может и не быть.
+/// может и не быть. Кэш диска сайта, отдавший память, получает её здесь снова.
 pub async fn watch() {
     loop {
         let grown = crate::dbstore::grown() || crate::filestore::grown();
@@ -67,5 +67,6 @@ pub async fn watch() {
             crate::filestore::shrink(1, enough);
             crate::dbstore::shrink(1, enough);
         }
+        crate::cache::restore(crate::memory::cache_may_take);
     }
 }

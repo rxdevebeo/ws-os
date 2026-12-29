@@ -1942,6 +1942,12 @@ pub fn cache_keep<T>(ring: &mut alloc::collections::VecDeque<T>, base: usize, he
     }
 }
 
+/// Можно ли кэшу диска занять ещё столько: без него останется та же четверть.
+pub fn cache_may_take(bytes: u64) -> bool {
+    let (total, free) = usage();
+    free.saturating_sub(bytes) > total / CACHE_FLOOR
+}
+
 /// Программы заняли память, которую держат выросшие кэши: пора отдавать.
 pub fn caches_must_give() -> bool {
     let (total, free) = usage();

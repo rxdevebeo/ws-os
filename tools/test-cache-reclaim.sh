@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Кэши ядра отдают память до отказа программе (kernel/src/reclaim.rs) в QEMU
 # со 160 МиБ: программа занимает память до отказа машины. Кэш диска сайта
-# (32 МиБ) к этому времени отдан, сайт читается с диска дальше.
+# (32 МиБ) к этому времени отдан, сайт читается с диска дальше. Когда память снова есть, кэш возвращается.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/qemu-server.sh
@@ -49,6 +49,14 @@ TOML
     [[ $(metric cache_capacity) == 0 ]] || fail "кэш диска остался"
     curl --silent --fail --max-time 5 --output "$work/after" "$url/" || fail "сайт не отвечает без кэша"
     cmp "$work/before" "$work/after" || fail "сайт без кэша отдаёт другое"
+    # Программы больше нет: через минуту кэш занимает память снова.
+    for ((i = 0; i < 100; ++i)); do
+        [[ $(metric cache_capacity) == 8192 ]] && break
+        sleep 1
+    done
+    [[ $(metric cache_capacity) == 8192 ]] || fail "кэш диска не вернулся: $(metric cache_capacity) страниц"
+    curl --silent --fail --max-time 5 --output "$work/again" "$url/" || fail "сайт не отвечает с новым кэшем"
+    cmp "$work/before" "$work/again" || fail "сайт с новым кэшем отдаёт другое"
     log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
-    echo "ok   cache reclaim: кэши отдали $((freed >> 20)) МиБ до отказа программе, сайт читается с диска"
+    echo "ok   cache reclaim: кэши отдали $((freed >> 20)) МиБ до отказа программе, сайт читается с диска, через $i с кэш вернулся"
 )

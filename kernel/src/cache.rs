@@ -16,7 +16,8 @@
 //!
 //! Память кэша — отдельные физические кадры, а не куча: объём задаётся
 //! `config::CACHE_SIZE_MIB` и виден сразу при старте. Когда память машины
-//! кончается, кэш отдаёт их все ([`release`]) и до перезагрузки выключен.
+//! кончается, кэш отдаёт их все ([`release`]) и занимает снова, когда её опять
+//! хватает ([`restore`]).
 
 use crate::sync::IrqMutex;
 use crate::{config, memory, metrics};
@@ -122,6 +123,8 @@ struct State {
     base: u64,
     /// Пусто — кэша нет.
     slots: Vec<Slot>,
+    /// Сколько слотов отдано и когда, мкс с загрузки.
+    given: Option<(u64, u64)>,
     map: Index,
     /// Занятые слоты.
     used: usize,
@@ -132,6 +135,37 @@ struct State {
 }
 
 impl State {
+    fn empty() -> Self {
+        Self {
+            base: 0,
+            slots: Vec::new(),
+            given: None,
+            map: Index::new(0),
+            used: 0,
+            hand: 0,
+            inflight: Vec::with_capacity(config::MAX_CONNECTIONS * 2),
+        }
+    }
+
+    /// Пустой кэш на `pages` страниц с адреса `base`; ответ — сколько слотов
+    /// было. Чтения с диска, которые идут сейчас, остаются.
+    fn fill(&mut self, base: u64, pages: usize) -> u64 {
+        self.base = base;
+        self.map = Index::new(pages);
+        self.used = 0;
+        self.hand = 0;
+        if pages > 0 {
+            self.given = None;
+        }
+        let slots = (0..pages)
+            .map(|_| Slot {
+                page: EMPTY,
+                referenced: false,
+            })
+            .collect();
+        core::mem::replace(&mut self.slots, slots).len() as u64
+    }
+
     fn slot_ptr(&self, slot: usize) -> *mut u8 {
         assert!(slot < self.slots.len());
         (memory::phys_to_virt(self.base) as *mut u8).wrapping_add(slot * PAGE_SIZE)
@@ -148,18 +182,49 @@ static SITE: IrqMutex<Option<Arc<IrqMutex<State>>>> = IrqMutex::new("site cache"
 
 /// Отдаёт память кэша; дальше чтения идут прямо на диск.
 pub fn release() {
-    let Some(cache) = SITE.lock().take() else {
+    let Some(cache) = SITE.lock().clone() else {
         return;
     };
     let (base, pages) = {
         let mut state = cache.lock();
-        state.used = 0;
-        (state.base, core::mem::take(&mut state.slots).len() as u64)
+        if state.slots.is_empty() {
+            return;
+        }
+        let pages = state.slots.len() as u64;
+        state.given = Some((pages, crate::time::uptime_us()));
+        (state.base, state.fill(0, 0))
     };
     // Слотов больше нет, и под локом к этой памяти уже никто не обратится.
     memory::free_frames(base, pages);
     metrics::CACHE_PAGES.set(0);
     metrics::CACHE_CAPACITY.set(0);
+}
+
+/// Столько кэш не возвращается, мкс: программа, которой не хватило памяти,
+/// успевает её занять.
+const RESTORE_US: u64 = 60_000_000;
+
+/// Занимает отданную память снова, если `may` разрешает столько байт.
+pub fn restore(may: impl Fn(u64) -> bool) {
+    let Some(cache) = SITE.lock().clone() else {
+        return;
+    };
+    let Some((pages, at)) = cache.lock().given else {
+        return;
+    };
+    if crate::time::uptime_us().saturating_sub(at) < RESTORE_US || !may(pages * PAGE_SIZE as u64) {
+        return;
+    }
+    // Слот и его места в таблице — в куче.
+    if !memory::heap_allows(pages * 32) {
+        return;
+    }
+    let Some(base) = memory::alloc_frames(pages) else {
+        return;
+    };
+    cache.lock().fill(base, pages as usize);
+    metrics::CACHE_CAPACITY.set(pages);
+    log!("cache", "memory is free again: {} MiB", pages * PAGE_SIZE as u64 / (1024 * 1024));
 }
 
 /// Что делать с запрошенной страницей.
@@ -193,22 +258,9 @@ impl<D: BlockDevice> Cached<D> {
             );
         }
         metrics::CACHE_CAPACITY.set(pages);
-        let state = Arc::new(IrqMutex::new(
-            "block cache",
-            State {
-                base,
-                slots: (0..pages)
-                    .map(|_| Slot {
-                        page: EMPTY,
-                        referenced: false,
-                    })
-                    .collect(),
-                map: Index::new(pages as usize),
-                used: 0,
-                hand: 0,
-                inflight: Vec::with_capacity(config::MAX_CONNECTIONS * 2),
-            },
-        ));
+        let mut state = State::empty();
+        state.fill(base, pages as usize);
+        let state = Arc::new(IrqMutex::new("block cache", state));
         if pages > 0 {
             *SITE.lock() = Some(state.clone());
         }
@@ -448,6 +500,7 @@ mod tests {
         State {
             base: 0,
             slots: make_slots(pages),
+            given: None,
             map: Index::new(pages),
             used: 0,
             hand: 0,
@@ -829,6 +882,41 @@ mod tests {
         // Второй раз отдавать нечего.
         release();
         assert_eq!(crate::memory::freed_frames(), 16);
+    }
+
+    #[test]
+    fn the_memory_comes_back_when_there_is_enough() {
+        let _guard = setup();
+        crate::time::set(5);
+        let data = disk_bytes(16);
+        let cache = Cached::new(GatedDev::new(data.clone()), 16);
+        let mut buf = [0u8; PAGE_SIZE];
+        block_on(cache.read_blocks(0, &mut buf)).unwrap();
+        // Кэш на месте: занимать нечего.
+        restore(|_| unreachable!());
+        release();
+        let capacity = || crate::metrics::CACHE_CAPACITY.get();
+        crate::time::advance(RESTORE_US - 1);
+        restore(|_| unreachable!());
+        crate::time::advance(1);
+        restore(|bytes| bytes < 16 * PAGE_SIZE as u64);
+        assert_eq!(capacity(), 0);
+        crate::memory::set_max_frames(15);
+        restore(|_| true);
+        assert_eq!(capacity(), 0);
+        crate::memory::set_max_frames(16);
+        restore(|bytes| bytes == 16 * PAGE_SIZE as u64);
+        assert_eq!(capacity(), 16);
+        // Прежнего содержимого нет, и новое ложится как в новый кэш.
+        let reads = cache.inner.reads.load(Relaxed);
+        for _ in 0..2 {
+            block_on(cache.read_blocks(0, &mut buf)).unwrap();
+            assert_eq!(&buf[..], &data[..PAGE_SIZE]);
+        }
+        assert_eq!(cache.inner.reads.load(Relaxed), reads + 1);
+        release();
+        assert_eq!(crate::memory::freed_frames(), 32);
+        crate::time::set(0);
     }
 
     #[test]
