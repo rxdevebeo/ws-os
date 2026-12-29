@@ -70,16 +70,27 @@ pub struct Customers {
 }
 
 impl Customers {
-    /// Исчерпаны ли отказы канала в эту минуту; `refused` — случился ещё один.
-    fn guessing(&self, channel: &str, refused: bool) -> bool {
+    /// Место под отказ на этот код; `None` — отказы канала в эту минуту
+    /// исчерпаны. Занимается до обмена: иначе коды, посланные разом, прошли бы
+    /// все, пока ни один ответ не пришёл.
+    fn attempt(&self, channel: &str) -> Option<Instant> {
         let mut all = lock(&self.refused);
         // Каналов — сколько в правилах.
         let entry = all.entry(channel.into()).or_insert((Instant::now(), 0));
         if entry.0.elapsed() >= Duration::from_secs(60) {
             *entry = (Instant::now(), 0);
         }
-        entry.1 += u32::from(refused);
-        entry.1 >= REFUSED_CODES
+        (entry.1 < REFUSED_CODES).then(|| {
+            entry.1 += 1;
+            entry.0
+        })
+    }
+
+    /// Код не отвергнут: место из [`Self::attempt`] свободно, если минута та же.
+    fn not_refused(&self, channel: &str, minute: Instant) {
+        if let Some(entry) = lock(&self.refused).get_mut(channel).filter(|e| e.0 == minute) {
+            entry.1 -= 1;
+        }
     }
 }
 
@@ -380,26 +391,33 @@ impl Core {
         if let Some(rule) = rule {
             // Код годится один раз: место проверяется до обмена.
             self.customers(c, |list| Ok((room(list)?, None)))?;
-            if self.customers.guessing(&c.name, false) {
+            let Some(minute) = self.customers.attempt(&c.name) else {
                 return Err(Denied::new(429, "too many refused codes: try again in a minute"));
-            }
+            };
             let mut fields = vec![
                 ("grant_type", "authorization_code"),
                 ("code", own.key.as_str()),
                 ("redirect_uri", redirect.as_deref().unwrap_or("")),
             ];
             fields.extend(verifier.as_deref().map(|v| ("code_verifier", v)));
-            let new = self.issue(rule, &fields).map_err(|e| match e {
+            let answer = self.issue(rule, &fields);
+            // Программа могла прислать и негодный запрос: он в счёт, а ошибка
+            // в секрете приложения — не подбор кода.
+            let is_guess = match &answer {
+                Err(Refusal::Refused(_)) => true,
+                Err(Refusal::Rejected(e)) => {
+                    !matches!(e.as_str(), "invalid_client" | "unauthorized_client" | "incorrect_client_credentials")
+                }
+                _ => false,
+            };
+            if !is_guess {
+                self.customers.not_refused(&c.name, minute);
+            }
+            let new = answer.map_err(|e| match e {
                 Refusal::Refused(e) => {
-                    self.customers.guessing(&c.name, true);
                     Denied::new(400, format!("the provider refused the code: {e}"))
                 }
-                // Программа могла прислать и негодный запрос: он в счёт, а
-                // ошибка в секрете приложения — не подбор кода.
                 Refusal::Rejected(e) => {
-                    if !matches!(e.as_str(), "invalid_client" | "unauthorized_client" | "incorrect_client_credentials") {
-                        self.customers.guessing(&c.name, true);
-                    }
                     say!("{}: sign-in: {e}", c.name);
                     Denied::new(502, format!("the provider refused the request: {e}"))
                 }
@@ -623,9 +641,17 @@ mod tests {
     fn refused_codes_are_counted_by_channel() {
         use super::{Customers, REFUSED_CODES};
         let c = Customers::default();
-        assert!((1..REFUSED_CODES).all(|_| !c.guessing("a", true)));
-        assert!(!c.guessing("a", false) && c.guessing("a", true) && c.guessing("a", false));
-        assert!(!c.guessing("b", false));
+        // Все посланы разом, ответов ещё нет: лишних уже не пускают.
+        let sent: Vec<_> = (0..REFUSED_CODES).filter_map(|_| c.attempt("a")).collect();
+        assert_eq!(sent.len() as u32, REFUSED_CODES);
+        assert!(c.attempt("a").is_none() && c.attempt("b").is_some());
+        // Один оказался годным: место — следующему, и только одному.
+        c.not_refused("a", sent[0]);
+        assert!(c.attempt("a").is_some() && c.attempt("a").is_none());
+        // Ответ из прошлой минуты нынешнюю не трогает.
+        let old = sent[0].checked_sub(std::time::Duration::from_secs(61)).unwrap();
+        c.not_refused("a", old);
+        assert!(c.attempt("a").is_none());
     }
 
     #[test]
@@ -700,6 +726,38 @@ mod tests {
         );
         for (request, access) in api.requests().iter().zip(["acc-1", "acc-2", "acc-2", "acc-3"]) {
             assert!(request.contains(&format!("Authorization: Bearer {access}\r\n")), "{request}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Поставщик вернул секрет приложения в тексте ошибки: программа его не
+    /// увидит.
+    #[test]
+    fn the_secret_of_the_app_is_not_shown_in_a_refusal() {
+        let dir = scratch("customers-echo");
+        let json = |body: &str| {
+            format!("HTTP/1.1 400 -\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        };
+        let tokens = upstream(vec![
+            json("{\"error\":\"bad:s3+cret\"}"),
+            json("{\"error\":\"bad:s3%2Bcret\"}"),
+            json("{\"error\":\"slow_down\"}"),
+        ]);
+        let policy = format!(
+            "[token.t]\ngrant = \"authorization_code\"\nurl = \"{}/token\"\nclient_id = \"app\"\nsecret = \"k\"\n{}",
+            tokens.url,
+            rules("http://127.0.0.1:1", "token = \"t\"")
+        );
+        std::fs::create_dir_all(dir.join("secrets")).unwrap();
+        for (name, text) in [("k", "s3+cret\n"), ("s", "sealing secret")] {
+            std::fs::write(dir.join("secrets").join(name), text).unwrap();
+        }
+        let gate = Gate::new(test_core(&dir, &policy), &dir.display().to_string());
+        let body = "{\"id\":\"u1\",\"code\":\"c\",\"redirect_uri\":\"https://me.test/back\"}";
+        for want in ["HTTP 400", "HTTP 400", "slow_down"] {
+            let out = call(&gate, "POST /c/keys", body);
+            assert!(out.starts_with("HTTP/1.1 502 ") && out.contains(want), "{out}");
+            assert!(!out.contains("cret"), "{out}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

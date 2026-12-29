@@ -621,7 +621,15 @@ impl Core {
                 })
         };
         // Ошибку GitHub отдаёт с кодом 200.
-        let error = field("error").filter(|e| e.len() <= 64 && !fields.iter().any(|(_, v)| e == v));
+        // Сервер мог вернуть присланное: ни код, ни секрет приложения в ответ
+        // программе не попадут.
+        let shows = |e: &str, sent: &str| !sent.is_empty() && find(e.as_bytes(), sent.as_bytes()).is_some();
+        let error = field("error").filter(|e| {
+            e.len() <= 64
+                && !shows(e, secret.trim())
+                && !shows(e, &encoded(secret.trim()))
+                && !fields.iter().any(|(_, v)| e == v)
+        });
         if (400..500).contains(&r.status) && r.status != 408 && r.status != 429
             || r.status == 200 && error.is_some()
         {

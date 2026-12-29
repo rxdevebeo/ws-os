@@ -287,31 +287,33 @@ impl Queue {
                     Err(Denied::new(503, "this message is being accepted").retry(1))
                 };
             }
-            // Один адрес не займёт всю очередь канала.
-            let share = if self.targets.is_some() {
-                q.max.div_ceil(2)
+            // Один адрес не займёт всю очередь канала: ни числом, ни объёмом.
+            let (share, share_bytes) = if self.targets.is_some() {
+                (q.max.div_ceil(2), q.max_bytes.div_ceil(2))
             } else {
-                q.max
+                (q.max, q.max_bytes)
             };
             let peer = t.peers.get(target);
             let own = peer.map_or(0, |p| p.messages.len());
-            if q.is_shared() {
-                let bytes = peer.map_or(0, |p| p.messages.values().map(|m| m.size).sum::<u64>());
-                if own as u64 >= q.share(q.max as u64) || bytes + size > q.share(q.max_bytes) {
-                    core.warn_hourly(&format!("{}/full/{app}", c.name), || {
-                        format!(
-                            "{}: the share of {app} in the queue is full ({own} messages, {} KiB): its new ones are refused",
-                            c.name,
-                            bytes / 1024
-                        )
-                    });
-                    return Err(Denied::new(503, "the queue of this app is full").retry(60));
-                }
+            let bytes = peer.map_or(0, |p| p.messages.values().map(|m| m.size).sum::<u64>());
+            if q.is_shared()
+                && (own as u64 >= q.share(q.max as u64) || bytes + size > q.share(q.max_bytes))
+            {
+                core.warn_hourly(&format!("{}/full/{app}", c.name), || {
+                    format!(
+                        "{}: the share of {app} in the queue is full ({own} messages, {} KiB): its new ones are refused",
+                        c.name,
+                        bytes / 1024
+                    )
+                });
+                return Err(Denied::new(503, "the queue of this app is full").retry(60));
             }
-            if own >= share && t.count < q.max {
+            let is_full = t.count >= q.max || t.bytes + size > q.max_bytes;
+            // Первое сообщение проходит и крупнее доли: иначе не ушло бы никогда.
+            if !is_full && (own >= share || own > 0 && bytes + size > share_bytes) {
                 return Err(Denied::new(503, "the queue of this address is full").retry(60));
             }
-            if t.count >= q.max || t.bytes + size > q.max_bytes {
+            if is_full {
                 core.warn_hourly(&format!("{}/full", c.name), || {
                     format!(
                         "{}: the queue is full ({} messages, {} KiB): new ones are refused",
@@ -1023,6 +1025,25 @@ mod tests {
         let mut status = String::new();
         q.status(&core, &mut status);
         assert_eq!(status, "mail: 1 of 1000 messages wait, 0 KiB\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_address_takes_half_of_the_bytes() {
+        let dir = scratch("dynamic-bytes");
+        let policy = "[app.shop]\nlisten = 7001\nchannels = [\"hooks\"]\n[channel.hooks]\nto = \"dynamic\"\noverflow = \"queue\"\nsign = \"k\"\nnew_per_day = 9\ntotal = 9\nper_target_day = 1\nqueue_max = 1000\nqueue_mib = 1\n";
+        let core = test_core(&dir, policy);
+        std::fs::write(dir.join("secrets/k"), "master").unwrap();
+        let q = Queue::open(&core, 0, &dir.display().to_string());
+        let d = q.rules(&core).1.dynamic.as_ref().unwrap();
+        let targets = q.targets.as_ref().unwrap();
+        let (a, ..) = targets.add(&core, d, "https://a.example.com/").unwrap();
+        let (b, ..) = targets.add(&core, d, "https://b.example.com/").unwrap();
+        let body = vec![b'x'; 200 << 10];
+        let send = |to: &str| q.accept(&core, "shop", to, &message(None, &body)).map_err(|e| e.why);
+        assert!(send(&a).is_ok() && send(&a).is_ok());
+        assert_eq!(send(&a).unwrap_err(), "the queue of this address is full");
+        assert!(send(&b).is_ok() && send(&b).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

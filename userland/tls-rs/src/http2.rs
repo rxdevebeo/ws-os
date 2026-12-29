@@ -250,7 +250,8 @@ impl Http2 {
         if self.block.is_some() && (kind != CONTINUATION || id != self.id) {
             return Err(bad("a frame inside of headers"));
         }
-        if !matches!(kind, DATA | HEADERS) {
+        // Пустой DATA тоже служебный: данных в нём нет, а окно его не считает.
+        if !matches!(kind, DATA | HEADERS) || kind == DATA && payload.is_empty() {
             self.service += 1;
             if self.service > MAX_SERVICE {
                 return Err(bad("too many service frames"));
@@ -805,6 +806,10 @@ mod tests {
         // Поток мелких кадров без ответа не держит программу до срока.
         let pings: Vec<_> = (0..=MAX_SERVICE).map(|_| (99, 0, 0, &[][..])).collect();
         assert!(ask(&pings, 1).unwrap_err().contains("too many"));
+        let nothing: Vec<_> = std::iter::once((HEADERS, END_HEADERS, 1, &ok[..]))
+            .chain((0..=MAX_SERVICE).map(|_| (DATA, 0, 1, &[][..])))
+            .collect();
+        assert!(ask(&nothing, 1).unwrap_err().contains("too many"));
         // И ответы 1xx без конца.
         let hint = fields(&[(":status", "103"), ("link", &"x".repeat(1000))]);
         let hints: Vec<_> = (0..70).map(|_| (HEADERS, END_HEADERS, 1, &hint[..])).collect();
