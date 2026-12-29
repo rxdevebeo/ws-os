@@ -36,7 +36,7 @@ start_server loop-crowd
 said() { tr -d '\r' <"$log" | sed -n "s/.*$1\[[0-9]*\]: //p"; }
 for ((i = 0; i < 150; i++)); do
     ! said calm | grep -q '^calm\|^FAIL' || break
-    log_lacks 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
+    log_lacks_now 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
     sleep 1
 done
 said hog | grep -q '^connected' || fail "hog: $(said hog | tail -3)"

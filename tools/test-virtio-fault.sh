@@ -48,5 +48,12 @@ for what in "completion of an unknown receive buffer" "completion of an unknown 
 done
 ((n > 0)) || fail "ни одного целого ответа"
 # Буферы не теряются: после серии сбросов сеть работает как прежде.
-[[ $(metric conn_active) == 1 ]] || { sleep 15; [[ $(metric conn_active) == 1 ]] || fail "conn_active $(metric conn_active)"; }
+# Сбои ещё идут: брошенный запрос /metrics виден следующему как соединение, пока
+# ядро его не закроет. Утечка от этого отличается тем, что счётчик не спадает.
+for ((i = 0; i < 30; i++)); do
+    active=$(metric conn_active)
+    ((active > 1)) || break
+    sleep 2
+done
+((active == 1)) || fail "conn_active $active и через минуту"
 echo "ok   virtio-fault: сбросов $resets, восстановлений $recovered, отброшено по длине $lengths; BIG.BIN целиком $n раз, неудач $bad"

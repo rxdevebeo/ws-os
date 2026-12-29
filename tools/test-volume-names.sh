@@ -33,7 +33,7 @@ for ((round = 0; round < 4 * ${DISKS:-2}; round++)); do
     commits=$((2 + round % 3))
     for ((i = 0; i < 600; i++)); do
         ! said | grep "^bad: " || fail "загрузка $round: файлы не на месте"
-        log_lacks 'panicked at\|volume-names\[[0-9]*\]: exited' || fail "загрузка $round: программа или ядро упали"
+        log_lacks_now 'panicked at\|volume-names\[[0-9]*\]: exited' || fail "загрузка $round: программа или ядро упали"
         (($(said | grep -c "^commit ") < commits)) || break
         sleep 0.2
     done

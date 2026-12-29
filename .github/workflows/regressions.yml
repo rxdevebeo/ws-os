@@ -54,6 +54,7 @@ jobs:
           # Враждебные программы и сеть.
           - area: hostile
             scenarios: hostile,ssh-hostile,resources,secret-wipe
+            bun: true
           - area: attacks
             scenarios: guard,breach,proxy-forge
             bun: true

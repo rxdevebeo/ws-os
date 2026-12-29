@@ -67,10 +67,11 @@ for after in "1 0.4" "2 1.3" "1 2.9"; do
     get "/churn?mb=$mb" >/dev/null || fail "/churn"
     commits "$count"
     sleep "$pause"
-    log_lacks "churn failed" || fail "запись не удалась"
-    log_lacks "commit failed" || fail "фиксация не удалась"
     kill -9 $qemu
     wait $qemu 2>/dev/null || true
+    # Лог — после сброса: ожидание его затихания сдвинуло бы сам сброс.
+    log_lacks "churn failed" || fail "запись не удалась"
+    log_lacks "commit failed" || fail "фиксация не удалась"
 done
 boot
 out=$(get "/churned?mb=$mb" 120) || fail "/churned: $out"

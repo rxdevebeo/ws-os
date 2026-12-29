@@ -34,8 +34,8 @@ for SMP in ${SMP:-1 2}; do
     start_server fault-budget
     for ((i = 0; i < 300; i++)); do
         ! said capped | grep -q "^done" || break
-        log_lacks 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
-        log_lacks '\(free\|capped\)\[[0-9]*\]: exited' || fail "программа завершилась: $(tail -3 "$log")"
+        log_lacks_now 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
+        log_lacks_now '\(free\|capped\)\[[0-9]*\]: exited' || fail "программа завершилась: $(tail -3 "$log")"
         sleep 1
     done
     ((i < 300)) || fail "программа не дошла до конца: $(tail -3 "$log")"

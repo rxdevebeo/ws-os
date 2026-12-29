@@ -66,7 +66,7 @@ answers() { # answers ВЕРСИЯ ПРОГРАММ СЕКУНД — все от
     local end=$((SECONDS + $3)) i got
     for ((i = 0; i < $2; i++)); do
         until got=$(curl -s --max-time 5 "http://127.0.0.1:$((first + i))/") && [[ $got == "p$i $1" ]]; do
-            log_lacks "outside profile .*: killed" || fail "программе не хватает профиля"
+            log_lacks_now "outside profile .*: killed" || fail "программе не хватает профиля"
             ((SECONDS < end)) || fail "p$i: «$got» вместо «p$i $1»"
             sleep 1
         done

@@ -28,14 +28,14 @@ before=$(metric heap_used)
 said() { tr -d '\r' <"$log" | sed -n 's/.*kernel-heap\[[0-9]*\]: //p'; }
 for ((i = 0; i < 1200; i++)); do
     ! said | grep "^FAIL" || fail "программа"
-    log_lacks 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
+    log_lacks_now 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
     if said | grep -q "^waiters" && [[ -z ${waited:-} ]]; then
         waited=$(metric heap_used)
         # Без уборки списков — 3000 × 1000 подписок по 16 байт, 48 МиБ.
         ((waited < before + (6 << 20))) || fail "после коротких потоков куча ядра $((waited >> 10)) КиБ, было $((before >> 10))"
     fi
     ! said | grep -q "^done" || break
-    log_lacks 'kernel-heap\[[0-9]*\]: exited' || fail "программа завершилась: $(tail -3 "$log")"
+    log_lacks_now 'kernel-heap\[[0-9]*\]: exited' || fail "программа завершилась: $(tail -3 "$log")"
     sleep 0.5
 done
 ((i < 1200)) || fail "программа не дошла до конца: $(said | tail -1)"

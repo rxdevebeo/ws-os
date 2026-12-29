@@ -36,7 +36,7 @@ start_server dead-neighbours
 said() { tr -d '\r' <"$log" | sed -n "s/.*$1\[[0-9]*\]: //p"; }
 for ((i = 0; i < 120; i++)); do
     [[ -z $(said visit | grep '^worst\|^FAIL') || -z $(said flood | grep '^sent\|^FAIL') ]] || break
-    log_lacks 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
+    log_lacks_now 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
     sleep 1
 done
 said flood | grep -q '^sent' || fail "flood: $(said flood | tail -3)"

@@ -35,7 +35,7 @@ trap 'rm -rf "$work"; kill $qemu 2>/dev/null || true; wait $qemu 2>/dev/null || 
 # Проверка молчит дольше минуты сверх срока — программа выходит с ошибкой сама.
 for ((i = 0; i < 900; i++)); do
     grep -aq "user: races\[[0-9]*\]: \(exited with code\|killed\)" "$log" && break
-    log_lacks "EXCEPTION\|panicked\|panic:" || fail "ядро остановлено: $(grep -a -m1 'EXCEPTION\|panicked\|panic:' "$log")"
+    log_lacks_now "EXCEPTION\|panicked\|panic:" || fail "ядро остановлено: $(grep -a -m1 'EXCEPTION\|panicked\|panic:' "$log")"
     kill -0 $qemu 2>/dev/null || fail "QEMU завершился"
     sleep 1
 done

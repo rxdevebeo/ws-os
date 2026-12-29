@@ -24,7 +24,7 @@ TOML
 export PROFILE=${PROFILE:-release} ROOTFS=$root MANIFEST=$work/manifest.toml MEMORY=256M SMP=${SMP:-1} TIMEOUT=${TIMEOUT:-600}
 start_server yield-spin
 for ((i = 0; i < 240; i++)); do
-    log_lacks 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
+    log_lacks_now 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
     ! tr -d '\r' <"$log" | grep -q 'work\[[0-9]*\]: done' || break
     sleep 1
 done

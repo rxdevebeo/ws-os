@@ -125,7 +125,7 @@ boot() { # boot СЕТИ QEMU…: публичная — всегда, част�
     for ((i = 0; i < 240; i++)); do
         curl --silent --fail --max-time 5 "http://127.0.0.1:$APP/" >/dev/null && return 0
         kill -0 "$qemu" 2>/dev/null || fail "QEMU завершился: $(tail -5 "$log")"
-        log_lacks "EXCEPTION\|panic" || fail "ошибка ядра"
+        log_lacks_now "EXCEPTION\|panic" || fail "ошибка ядра"
         sleep 1
     done
     fail "сайт не отвечает"

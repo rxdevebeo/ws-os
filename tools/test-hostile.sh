@@ -16,7 +16,7 @@ run() {
     for ((i = 0; i < ${WAIT:-60}; i++)); do
         # Строка о куче — последняя при выходе процесса: после неё лог полон.
         grep -q "$1\[[0-9]*\]: kernel heap" "$log" && break
-        log_lacks "EXCEPTION\|panicked" || fail "ядро остановлено: $(grep -a -m1 'EXCEPTION\|panicked' "$log")"
+        log_lacks_now "EXCEPTION\|panicked" || fail "ядро остановлено: $(grep -a -m1 'EXCEPTION\|panicked' "$log")"
         sleep 1
     done
     log_has "$1\[[0-9]*\]: exited" || fail "$1 не завершилась: $(grep -a "$1\[" "$log" | tail -2)"

@@ -31,7 +31,7 @@ start_server db-full
 said() { tr -d '\r' <"$log" | sed -n "s/.*$1\[[0-9]*\]: //p"; }
 for ((i = 0; i < 400; i++)); do
     ! said big | grep -q '^done' || ! said small | grep -q '^done' || break
-    log_lacks 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
+    log_lacks_now 'panicked\|EXCEPTION' || fail "ядро: $(grep -a -m1 'panicked\|EXCEPTION' "$log")"
     sleep 1
 done
 said big | grep -v 'syscalls\|heap\|of them' | sed 's/^/     big: /'
