@@ -817,13 +817,7 @@ pub async fn dispatch(t: &mut Thread) {
             -ENOSYS
         }
     };
-    let ret = match nr {
-        SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_PWRITEV | SYS_PWRITEV2 | SYS_SENDFILE => {
-            durable(t, a0, ret).await
-        }
-        SYS_COPY_FILE_RANGE | SYS_SPLICE => durable(t, a2, ret).await,
-        _ => ret,
-    };
+    let ret = durable(t, ret).await;
     t.proc.io.done(nr, ret);
     if ret > 0
         && let Some(i) = io::target(nr)
@@ -866,10 +860,10 @@ async fn sync(t: &Thread) -> Result<(), i64> {
     }
 }
 
-/// Итог записи `ret` в файл `fd`: у открытого с `O_DSYNC` — после фиксации
+/// Итог вызова `ret`: записал в файл, открытый с `O_DSYNC`, — после фиксации
 /// тома, как если бы за записью шёл `fdatasync` (файлы `/db` делают это сами).
-async fn durable(t: &mut Thread, fd: u64, ret: i64) -> i64 {
-    if ret <= 0 || !files::synchronous(t, fd) {
+async fn durable(t: &mut Thread, ret: i64) -> i64 {
+    if !core::mem::take(t.durable.get_mut()) || ret <= 0 {
         return ret;
     }
     // Сигнал не превращает сделанную запись в EINTR: повтор записал бы дважды.

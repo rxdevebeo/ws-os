@@ -21,6 +21,30 @@ static void *names(void *dir) {
     return NULL;
 }
 
+/* One number stands for a file with O_DSYNC or for a file in /tmp, and changes
+ * while a write to it is in progress. */
+static int shared, synced, plain;
+
+static void *flips(void *arg) {
+    for (int i = 0;; ++i) {
+        dup2(i % 2 ? synced : plain, shared);
+        usleep(50);
+    }
+    return arg;
+}
+
+/* A write that reached the file with O_DSYNC while the disk failed is an error. */
+static void flipped(unsigned round, int data) {
+    static unsigned big[3 << 18];
+    unsigned found = 0;
+    big[0] = round;
+    int failed = fsync(data) != 0;
+    ssize_t n = pwrite(shared, big, sizeof(big), 0);
+    failed = fsync(data) != 0 && failed;
+    int landed = pread(synced, &found, sizeof(found), 0) == sizeof(found) && found == round;
+    printf("dsync landed=%d lost=%d;\n", landed && failed, landed && failed && n > 0);
+}
+
 int main(void) {
     static char page[65536];
     int db = open("/db/file", O_CREAT | O_RDWR, 0600);
@@ -29,6 +53,13 @@ int main(void) {
     pthread_t thread;
     if (db < 0 || data < 0 || dir < 0 || pthread_create(&thread, NULL, names, &dir) != 0) {
         perror("save-faults");
+        return 1;
+    }
+    synced = open("/data/synced", O_CREAT | O_RDWR | O_DSYNC, 0600);
+    plain = open("/tmp/plain", O_CREAT | O_RDWR, 0600);
+    shared = dup(plain);
+    if (synced < 0 || plain < 0 || shared < 0 || pthread_create(&thread, NULL, flips, NULL) != 0) {
+        perror("flips");
         return 1;
     }
     /* A byte per start: a restore of /data would take the later ones away. */
@@ -48,6 +79,7 @@ int main(void) {
         int datafs = code(syncfs(data));
         int bad = code(syncfs(900));
         printf("saved %u db=%d dbfs=%d data=%d datafs=%d bad=%d;\n", round, file, dbfs, data_file, datafs, bad);
+        flipped(round, data);
         fflush(stdout);
         usleep(200000);
     }

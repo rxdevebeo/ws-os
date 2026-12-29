@@ -122,6 +122,9 @@ fix_disk data
 [[ $(wc -l <<<"$lines") -ge 5 ]] || fail "мало кругов при отказе /data: $lines"
 grep -v "$bad_data" <<<"$lines" && fail "отказ /data скрыт или достался /db"
 out=$(console boot confirm </dev/null) || fail "boot confirm на исправном томе: $out"
+writes=$(grep -a "dsync landed=1 lost=" "$log") || fail "ни одна запись с O_DSYNC не попала в файл при отказе тома"
+grep "lost=1" <<<"$writes" && fail "запись с O_DSYNC успешна, хотя том её не сохранил"
+echo "ok   подмена дескриптора посреди записи не отменяет O_DSYNC ($(wc -l <<<"$writes") записей)"
 echo "ok   /data не пишет: ошибка только на /data; boot confirm — отказ, затем удача"
 
 out=$(cat "$work/next.img.sig" "$work/next.img" | console release set) || fail "release set: $out"
