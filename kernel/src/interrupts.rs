@@ -206,6 +206,11 @@ extern "C" fn nmi_in_window(frame: &InterruptStackFrame) {
 }
 
 fn on_nmi(frame: &InterruptStackFrame, rbp: u64) {
+    debug_assert!(
+        !x86_64::registers::rflags::read()
+            .contains(x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK),
+        "NMI runs without SMAP"
+    );
     // На первой инструкции входа `syscall` и между `swapgs` и `iretq` выхода
     // в программу база GS — её: отчёт о сбое (`cpu_now`) и лог читали бы
     // `gs:` по нулю (аудит 2026-12-17, проход 3, M1).
