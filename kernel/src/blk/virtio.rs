@@ -980,16 +980,12 @@ impl VirtioDevice {
                 continue;
             };
             tokens.swap_remove(k);
-            if !(done.ok && self.complete(done.op, &done.resp)) {
+            if done.ok && self.complete(done.op, &done.resp) {
+                super::count(done.op, done.blocks as u64);
+            } else {
                 self.log_refusal(done.op, &done.resp);
                 crate::metrics::VOL_ERRORS.inc();
                 error.get_or_insert(Error::Io);
-            }
-            match done.op {
-                Op::Read => crate::metrics::VOL_READS.add(done.blocks as u64),
-                Op::Write => crate::metrics::VOL_WRITES.add(done.blocks as u64),
-                Op::Flush => crate::metrics::VOL_FLUSHES.inc(),
-                Op::Discard => {}
             }
         }
     }
@@ -1026,13 +1022,8 @@ impl VirtioDevice {
         }
         let (head, resp) = self.encode(op, block, 1);
         let resp = self.sync_raw(op, head, resp, data, len)?;
-        match op {
-            Op::Read => crate::metrics::VOL_READS.inc(),
-            Op::Write => crate::metrics::VOL_WRITES.inc(),
-            Op::Flush => crate::metrics::VOL_FLUSHES.inc(),
-            Op::Discard => {}
-        }
         if self.complete(op, &resp) {
+            super::count(op, 1);
             Ok(())
         } else {
             self.log_refusal(op, &resp);

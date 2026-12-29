@@ -417,15 +417,6 @@ fn error(fault: Fault) -> Error {
     }
 }
 
-fn count(op: Op, blocks: usize) {
-    match op {
-        Op::Read => metrics::VOL_READS.add(blocks as u64),
-        Op::Write => metrics::VOL_WRITES.add(blocks as u64),
-        Op::Flush => metrics::VOL_FLUSHES.inc(),
-        Op::Discard => {}
-    }
-}
-
 impl StorvscDisk {
     pub fn blocks(&self) -> u64 {
         self.blocks
@@ -466,7 +457,7 @@ impl StorvscDisk {
         request.start(self.to, command).map_err(error)?;
         request.wait().map_err(error)?;
         take(&request.data()[..BLOCK]);
-        count(op, 1);
+        super::count(op, 1);
         Ok(())
     }
 
@@ -599,7 +590,7 @@ impl<'a, B: BlockBuf> Batch<'a, B> {
             let (mut request, first, len) = self.active.swap_remove(at);
             match result {
                 Ok(()) => {
-                    count(self.op, len);
+                    super::count(self.op, len as u64);
                     if self.op == Op::Read {
                         let blocks = request.data().as_chunks::<BLOCK>().0;
                         for ((_, buf), data) in self.items[first..first + len].iter_mut().zip(blocks) {

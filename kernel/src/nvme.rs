@@ -1568,12 +1568,7 @@ impl Disk {
         if self.waiter == SITE_WAITER {
             return;
         }
-        match op {
-            Op::Read => crate::metrics::VOL_READS.add(blocks),
-            Op::Write => crate::metrics::VOL_WRITES.add(blocks),
-            Op::Flush => crate::metrics::VOL_FLUSHES.inc(),
-            Op::Discard => {}
-        }
+        crate::blk::count(op, blocks);
     }
 
     /// Запрос с ожиданием на месте (загрузка, отчёт о сбое).

@@ -123,9 +123,21 @@ fn ahci_lba(dev: &crate::ahci::AhciDisk, block: u64, count: u64) -> Result<u64, 
     Ok(block * AHCI_SECTORS)
 }
 
-fn ahci_io(result: Result<(), crate::ahci::AhciError>) -> Result<(), Error> {
-    result.map_err(|err| {
+/// Счётчики метрик `vol_reads`, `vol_writes`, `vol_flushes` у всех драйверов —
+/// о выполненном: отказы считает `vol_errors`.
+pub fn count(op: Op, blocks: u64) {
+    match op {
+        Op::Read => crate::metrics::VOL_READS.add(blocks),
+        Op::Write => crate::metrics::VOL_WRITES.add(blocks),
+        Op::Flush => crate::metrics::VOL_FLUSHES.inc(),
+        Op::Discard => {}
+    }
+}
+
+fn ahci_io(op: Op, blocks: usize, result: Result<(), crate::ahci::AhciError>) -> Result<(), Error> {
+    result.map(|()| count(op, blocks as u64)).map_err(|err| {
         log!("blk", "ERROR: SATA: {err}");
+        crate::metrics::VOL_ERRORS.inc();
         Error::Io
     })
 }
@@ -138,7 +150,7 @@ async fn run_ahci<B: BlockBuf>(
     items: &mut [(u64, B)],
 ) -> Result<(), Error> {
     if op == Op::Flush {
-        return ahci_io(dev.flush().await);
+        return ahci_io(op, 0, dev.flush().await);
     }
     if op == Op::Discard {
         return Err(Error::Invalid("discard on SATA"));
@@ -157,13 +169,14 @@ async fn run_ahci<B: BlockBuf>(
         let (head, tail) = rest.split_at_mut(run);
         let lba = ahci_lba(dev, head[0].0, run as u64)?;
         let mut bufs: Vec<&mut [u8]> = head.iter_mut().map(|(_, b)| &mut b.bytes()[..]).collect();
-        ahci_io(match op {
+        let done = match op {
             Op::Read => dev.read_scatter(lba, &mut bufs).await,
             _ => {
                 let bufs: Vec<&[u8]> = bufs.iter().map(|b| &b[..]).collect();
                 dev.write_gather(lba, &bufs).await
             }
-        })?;
+        };
+        ahci_io(op, run, done)?;
         rest = tail;
     }
     Ok(())
@@ -175,7 +188,7 @@ impl Device {
     /// опросом.
     pub fn write_nmi(&mut self, block: u64, buf: &[u8; BLOCK]) -> Result<(), Error> {
         match self {
-            Self::Ahci(dev) => ahci_io(dev.write_polled(ahci_lba(dev, block, 1)?, buf)),
+            Self::Ahci(dev) => ahci_io(Op::Write, 1, dev.write_polled(ahci_lba(dev, block, 1)?, buf)),
             _ => self.write(block, buf),
         }
     }
@@ -183,7 +196,7 @@ impl Device {
     /// Сброс кэша из обработчика NMI: см. [`Self::write_nmi`].
     pub fn flush_nmi(&mut self) -> Result<(), Error> {
         match self {
-            Self::Ahci(dev) => ahci_io(dev.flush_polled()),
+            Self::Ahci(dev) => ahci_io(Op::Flush, 0, dev.flush_polled()),
             _ => self.flush(),
         }
     }
@@ -317,9 +330,11 @@ impl Disk for Device {
             Self::Virtio(dev) => dev.read(block, buf),
             Self::Nvme(dev) => dev.sync(Op::Read, block, None, Some(buf)),
             Self::Storvsc(dev) => dev.read(block, buf),
-            Self::Ahci(dev) => ahci_io(crate::executor::block_on(
-                wsos_fat::BlockDevice::read_blocks(dev, ahci_lba(dev, block, 1)?, buf),
-            )),
+            Self::Ahci(dev) => {
+                let lba = ahci_lba(dev, block, 1)?;
+                let read = wsos_fat::BlockDevice::read_blocks(dev, lba, buf);
+                ahci_io(Op::Read, 1, crate::executor::block_on(read))
+            }
             Self::ReleasePair(primary, peer) => primary
                 .sync(Op::Read, block, None, Some(buf))
                 .or_else(|error| {
@@ -338,9 +353,10 @@ impl Disk for Device {
             Self::Virtio(dev) => dev.write(block, buf),
             Self::Nvme(dev) => dev.sync(Op::Write, block, Some(buf), None),
             Self::Storvsc(dev) => dev.write(block, buf),
-            Self::Ahci(dev) => ahci_io(crate::executor::block_on(
-                dev.write_blocks(ahci_lba(dev, block, 1)?, buf),
-            )),
+            Self::Ahci(dev) => {
+                let write = dev.write_blocks(ahci_lba(dev, block, 1)?, buf);
+                ahci_io(Op::Write, 1, crate::executor::block_on(write))
+            }
             Self::ReleasePair(primary, peer) => {
                 primary.sync(Op::Write, block, Some(buf), None)?;
                 release_peer(peer, |other| other.sync(Op::Write, block, Some(buf), None));
@@ -354,7 +370,7 @@ impl Disk for Device {
             Self::Virtio(dev) => dev.flush(),
             Self::Nvme(dev) => dev.sync(Op::Flush, 0, None, None),
             Self::Storvsc(dev) => dev.flush(),
-            Self::Ahci(dev) => ahci_io(crate::executor::block_on(dev.flush())),
+            Self::Ahci(dev) => ahci_io(Op::Flush, 0, crate::executor::block_on(dev.flush())),
             Self::ReleasePair(primary, peer) => {
                 primary.sync(Op::Flush, 0, None, None)?;
                 release_peer(peer, |other| other.sync(Op::Flush, 0, None, None));

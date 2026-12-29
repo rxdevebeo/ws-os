@@ -92,6 +92,10 @@ for _ in $(seq 1 40); do
 done
 acked=$(log_last "burst acked [0-9]*" | awk '{print $3}')
 metrics=$(curl --silent --max-time 5 "$url/metrics" | grep -E '^vol_(commits|writes|flushes|errors|commit_us_max|used_blocks) ' | tr '\n' ' ')
+for name in vol_reads vol_writes vol_flushes; do
+    (($(metric $name) > 0)) || fail "$name $(metric $name): диск $DATA_BUS работает, а счётчик стоит"
+done
+(($(metric vol_errors) == 0)) || fail "vol_errors $(metric vol_errors) на исправном диске"
 kill -9 $qemu
 cp "$log" "$log.boot1"
 wait $qemu 2>/dev/null || true
