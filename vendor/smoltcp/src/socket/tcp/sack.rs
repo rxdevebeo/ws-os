@@ -23,6 +23,9 @@ pub(super) struct Scoreboard {
     lost: Option<TcpSeqNumber>,
     /// The cumulative ACK at the last timeout.
     timeout_at: Option<TcpSeqNumber>,
+    /// Bytes received above a hole that do not yet make it a loss: the path
+    /// reorders. Kept when the reports are forgotten.
+    tolerance: usize,
 }
 
 impl Scoreboard {
@@ -33,6 +36,7 @@ impl Scoreboard {
             resent: None,
             lost: None,
             timeout_at: None,
+            tolerance: 0,
         }
     }
 
@@ -112,13 +116,14 @@ impl Scoreboard {
     }
 
     /// Where the lost data ends: above it the holes may still be on the way.
-    /// A byte is lost when more than two segments above it were received.
+    /// A byte is lost when more than two segments above it were received, or
+    /// more than the path was seen to reorder.
     fn lost_end(&self, mss: usize) -> Option<TcpSeqNumber> {
         let mut above = 0;
         let mut end = None;
         for r in self.ranges().iter().rev() {
             above += r.1 - r.0;
-            if above > 2 * mss {
+            if above > self.tolerance.max(2 * mss) {
                 end = Some(r.0);
                 break;
             }
@@ -127,6 +132,10 @@ impl Scoreboard {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    pub(super) fn set_tolerance(&mut self, bytes: usize) {
+        self.tolerance = bytes;
     }
 
     /// The first byte not acknowledged is lost.
@@ -212,7 +221,10 @@ impl Scoreboard {
     }
 
     pub(super) fn clear(&mut self) {
-        *self = Self::new();
+        *self = Scoreboard {
+            tolerance: self.tolerance,
+            ..Self::new()
+        };
     }
 }
 

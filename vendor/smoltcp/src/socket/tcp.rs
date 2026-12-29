@@ -221,6 +221,9 @@ const PTO_MIN_MS: u32 = match option_env!("WSOS_TCP_PTO_MIN_MS") {
     None => 10,
 };
 
+/// WSOS: a path that reorders more than this many segments looks lossy.
+const MAX_REORDERING: u8 = 64;
+
 /// WSOS: no more than this is waited for (`waits_for_frame`).
 #[cfg(feature = "segmentation-offload")]
 const MAX_FRAME_WAIT: usize = 32768;
@@ -1004,6 +1007,12 @@ pub struct Socket<'a> {
     recover: Option<TcpSeqNumber>,
     /// WSOS: what the peer received beyond the cumulative ACK (RFC 2018).
     sack: sack::Scoreboard,
+    /// WSOS: segments that overtake one on this path without a loss, as far as
+    /// is known (`tcp_reordering` of Linux).
+    reordering: u8,
+    /// WSOS: the last resend followed a silence, not a report of a hole: a
+    /// copy of it tells nothing about the order.
+    resent_blindly: bool,
     /// WSOS: how much the recovery with SACK sends (RFC 6937).
     reduction: Option<sack::Reduction>,
     /// WSOS: the running retransmit timer is a loss probe, not the RTO.
@@ -1152,6 +1161,8 @@ impl<'a> Socket<'a> {
             pending_fast_retransmit: false,
             recover: None,
             sack: sack::Scoreboard::new(),
+            reordering: 2,
+            resent_blindly: false,
             reduction: None,
             probe_armed: false,
             probe_used: false,
@@ -1666,6 +1677,9 @@ impl<'a> Socket<'a> {
         self.pending_fast_retransmit = false;
         self.recover = None;
         self.sack.clear();
+        self.sack.set_tolerance(0);
+        self.reordering = 2;
+        self.resent_blindly = false;
         self.reduction = None;
         self.probe_armed = false;
         self.probe_used = false;
@@ -2880,6 +2894,17 @@ impl<'a> Socket<'a> {
         if !self.remote_has_sack {
             return;
         }
+        // A range below the ACK: the peer got something twice (RFC 2883). It
+        // was late, not lost: later ones are waited for longer. But not more
+        // than a quarter of the flight: a real loss still has to show.
+        let twice = repr.sack_ranges[0].is_some_and(|(start, _)| TcpSeqNumber(start as i32) < ack);
+        if twice && !self.resent_blindly && self.tail_probe.is_none() {
+            self.reordering = (self.reordering * 2).min(MAX_REORDERING);
+        }
+        if self.reordering > 2 {
+            let most = usize::from(self.reordering) * self.remote_mss;
+            self.sack.set_tolerance(most.min(self.flight_size() / 4));
+        }
         let before = self.sack.received();
         self.sack.ack(ack);
         let next = self.remote_last_seq.min(self.local_seq_no + self.tx_buffer_end(ack));
@@ -3862,7 +3887,7 @@ impl<'a> Socket<'a> {
                     // of the same hole would only add to the load.
                     // With SACK, what was received above the hole tells of a
                     // loss sooner than the third duplicate.
-                    if (self.local_rx_dup_acks == 3 || self.sack.is_lost(ack_number, self.remote_mss))
+                    if (self.local_rx_dup_acks == 3 && self.reordering == 2 || self.sack.is_lost(ack_number, self.remote_mss))
                         && self.recover.is_none()
                     {
                         self.timer.set_for_fast_retransmit();
@@ -4139,6 +4164,7 @@ impl<'a> Socket<'a> {
         self.reduction = None;
         self.probe_due = false;
         self.tail_probe = None;
+        self.resent_blindly = true;
         // Only the FIN is left: the reports find lost data, and it is none. The
         // peer may have reported the data right before a FIN it did not get.
         if self.tx_buffer.is_empty() {
@@ -4482,6 +4508,7 @@ impl<'a> Socket<'a> {
                 }
 
                 self.pending_fast_retransmit = true;
+                self.resent_blindly = false;
                 self.recover = Some(self.remote_last_seq);
                 self.sack.start(self.local_seq_no);
                 if self.remote_has_sack {
@@ -10908,6 +10935,37 @@ mod test {
 
     fn window(s: &TestSocket) -> usize {
         s.congestion_controller.inner().window()
+    }
+
+    /// WSOS: a segment resent though it was only late: the next one that late
+    /// is waited for. A new connection starts anew.
+    #[test]
+    fn test_reordering_is_learned() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.remote_has_sack = true;
+        send!(s, time 0, sack_ack(0, &[]));
+        s.send_slice(&[7; 60]).unwrap();
+        for i in 0..20 {
+            s.cx.set_now(Instant::from_millis(1000 + i));
+            let _ = s.socket.dispatch(&mut s.cx, |_, _, _| Ok::<_, ()>(()));
+        }
+        // Three segments overtook the first one: resent.
+        send!(s, time 1050, sack_ack(0, &[(3, 12)]));
+        recv!(s, time 1050, Ok(sack_data(0, &[7; 3])));
+        // The late one arrives, then the copy.
+        send!(s, time 1051, sack_ack(12, &[]));
+        send!(s, time 1052, sack_ack(12, &[(0, 3)]));
+        assert_eq!(s.reordering, 4);
+        s.recover = None;
+        s.sack.finish();
+        // Three again: not a loss. Five are.
+        send!(s, time 1053, sack_ack(12, &[(15, 24)]));
+        recv_nothing!(s, time 1053);
+        send!(s, time 1054, sack_ack(12, &[(15, 30)]));
+        recv!(s, time 1054, Ok(sack_data(12, &[7; 3])));
+        s.reset();
+        assert_eq!(s.reordering, 2);
     }
 
     /// WSOS: a peer with SACK is asked with the last segment alone; its report
