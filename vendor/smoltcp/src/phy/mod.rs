@@ -272,6 +272,22 @@ pub struct SegmentationCapabilities {
     pub tcpv6: Option<NonZeroUsize>,
 }
 
+#[cfg(feature = "segmentation-offload")]
+impl SegmentationCapabilities {
+    /// WSOS: the device cuts frames of some IP version.
+    pub(crate) fn any(&self) -> bool {
+        #[cfg(feature = "proto-ipv4")]
+        if self.tcpv4.is_some() {
+            return true;
+        }
+        #[cfg(feature = "proto-ipv6")]
+        if self.tcpv6.is_some() {
+            return true;
+        }
+        false
+    }
+}
+
 /// A description of device capabilities.
 ///
 /// Higher-level protocols may achieve higher throughput or lower latency if they consider

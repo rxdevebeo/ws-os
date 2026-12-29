@@ -96,6 +96,16 @@ impl Scoreboard {
         self.ranges().iter().any(|r| r.0 < end && end <= r.1)
     }
 
+    /// The peer has the segment that ends at `end`, sent last of all: what it
+    /// lacks below is lost. `false` — it does not have it.
+    pub(super) fn lost_below(&mut self, end: TcpSeqNumber) -> bool {
+        let Some(range) = self.ranges().iter().find(|r| r.0 < end && end <= r.1).copied() else {
+            return false;
+        };
+        self.lost = Some(self.lost.map_or(range.0, |to| to.max(range.0)));
+        true
+    }
+
     /// Bytes received out of order.
     pub(super) fn received(&self) -> usize {
         self.ranges().iter().map(|r| r.1 - r.0).sum()
