@@ -125,6 +125,24 @@ class Copies(unittest.TestCase):
         self.assertEqual(self.pull().returncode, 1)
         self.assertEqual(self.objects(), [])
 
+    def test_content_of_another_length_is_not_whole(self):
+        self.put("a", 1, b"one")
+        self.serve()
+        self.assertEqual(self.pull("--days", "100000").returncode, 0)
+        self.age("20200101T000000Z")
+        self.put("b", 2, b"two")
+        self.serve()
+        self.assertEqual(self.pull("--days", "100000").returncode, 0)
+        path = self.store / "objects" / self.key("b")
+        path.write_bytes(b"t")
+        out = self.run_tool("list", self.store).stdout.decode().splitlines()
+        self.assertEqual(["НЕПОЛНАЯ" in line for line in out], [False, True])
+        # Без имени — последняя целая, с именем — отказ, а не короткий файл.
+        self.assertEqual(self.content()[0], {"a": b"one"})
+        self.assertEqual(self.run_tool("tar", self.store, self.names()[-1]).returncode, 1)
+        self.assertEqual(self.pull("--days", "100000").returncode, 0)
+        self.assertEqual(path.read_bytes(), b"two")
+
     def test_only_partial_copies_are_named(self):
         self.put("a", 1, b"one")
         self.put("b", 2, b"two")

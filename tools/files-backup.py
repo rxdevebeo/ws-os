@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tarfile
@@ -92,8 +93,17 @@ def absent_in(text):
     return int(end[3]) if len(end) == 4 else 0
 
 
+def have(objects, key):
+    """Есть ли содержимое целиком: длина файла записана в ключе."""
+    try:
+        found = (objects / key).lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(found.st_mode) and found.st_size == int(KEY.fullmatch(key)[2], 16)
+
+
 def missing(entries, objects):
-    return {k: n for k, n, _, _ in entries if k != "dir" and not (objects / k).is_file()}
+    return {k: n for k, n, _, _ in entries if k != "dir" and not have(objects, k)}
 
 
 def lost(root):
@@ -141,7 +151,7 @@ def fetch(args, objects, wanted):
                 got += entry.size
                 if got > limit:
                     raise Failure("выгрузка больше --max-gib")
-                if (objects / entry.name).exists():
+                if have(objects, entry.name):
                     continue
                 source = tar.extractfile(entry)
                 with tempfile.NamedTemporaryFile(dir=objects, prefix="part-", delete=False) as part:
@@ -192,9 +202,12 @@ def read(root, name):
 
 
 def last_whole(root):
-    """Последняя копия, в которой есть все файлы сервера."""
-    whole = (n for n in reversed(copies(root)) if not absent_in(text_of(root, n)))
-    return next(whole, None)
+    """Последняя копия, в которой есть все файлы сервера и их содержимое."""
+    for name in reversed(copies(root)):
+        text = text_of(root, name)
+        if not absent_in(text) and not missing(parse(text), root / "objects"):
+            return name
+    return None
 
 
 def prune(root, objects, days):
@@ -229,12 +242,12 @@ def pull(args):
             if not wanted:
                 break
             damaged |= fetch(args, objects, wanted)
-            fetched += sum(1 for k in wanted if (objects / k).is_file())
+            fetched += sum(1 for k in wanted if have(objects, k))
         else:
             raise Failure("файлы меняются быстрее, чем копируются")
         # Без содержимого список не восстановить: таких файлов в нём нет, их
         # имена — на экране.
-        absent = {k for k in damaged & {e[0] for e in entries} if not (objects / k).is_file()}
+        absent = {k for k in damaged & {e[0] for e in entries} if not have(objects, k)}
         names = [clean(urllib.parse.unquote(e[3]), 4096) for e in entries if e[0] in absent]
         if absent:
             lines = [line for line in text.splitlines()[:-1] if line.split(" ")[0] not in absent]
@@ -288,7 +301,9 @@ def list_copies(args):
     for name in copies(args.dir):
         files = [e for e in read(args.dir, name) if e[0] != "dir"]
         absent = absent_in(text_of(args.dir, name))
+        gone = len(missing(files, args.dir / "objects"))
         note = f"; НЕПОЛНАЯ: нет повреждённых на сервере ({absent})" if absent else ""
+        note += f"; НЕПОЛНАЯ: нет содержимого файлов ({gone})" if gone else ""
         print(f"{name}: {len(files)} файлов, {sum(e[1] for e in files) >> 20} МиБ{note}")
 
 

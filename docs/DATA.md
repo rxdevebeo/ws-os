@@ -418,7 +418,8 @@ another directory and `--store db`. If a new server took the place of the old on
 python3 -I tools/files-backup.py pull HOST /srv/files --key ~/.ssh/wsos-backup --known-hosts ~/.ssh/known_hosts
 ```
 
-It takes only new files. If a database refers to files, copy the database first.
+It takes only new files, and again those whose length in the copy is wrong. If a
+database refers to files, copy the database first.
 
 A file with damaged blocks does not stop an export. It goes on to the end and then
 fails; the names of the damaged files are in the log. In an archive of `/files` or `/db`
