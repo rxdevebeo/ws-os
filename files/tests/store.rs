@@ -633,6 +633,25 @@ fn corruption_is_noticed() {
     assert!(refused > 0 && unread > 10 && back > 0, "{refused} {unread} {back}");
 }
 
+/// Номер удалённого файла не выдаётся снова и после того, как каталог
+/// переписан без него: по номерам выбирает выгрузка новых файлов.
+#[test]
+fn file_numbers_are_never_repeated() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d).unwrap();
+    store_file(&mut s, &mut d, "old", &pattern(1, 100)).unwrap();
+    let last = store_file(&mut s, &mut d, "last", &pattern(2, 100)).unwrap().id;
+    s.commit(&mut d).unwrap();
+    s.remove("last", false).unwrap();
+    d.size *= 2;
+    assert!(s.grow(d.size));
+    while s.dirty() {
+        s.commit(&mut d).unwrap();
+    }
+    let mut m = mount(&mut d);
+    assert!(m.new_id() > last);
+}
+
 /// Нечитаемое место суперблока: хватает второго места того же слота.
 #[test]
 fn an_unread_superblock_has_a_copy() {
