@@ -16,7 +16,12 @@
 # tools/hetzner-recovery.sh (HETZNER_API_TOKEN, SSH_KEY, LOCATION, TYPES).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-stand=${STAND:-quota} app_js=quota-db.js app_manifest=manifests/quota.toml app_probe=/rows
+stand=quota app_js=quota-db.js app_manifest=manifests/quota.toml app_probe=/rows
+# Чужой стенд — только для образа и замера: up и down удаляют его ресурсы.
+if [[ -n ${STAND:-} ]]; then
+    [[ ${1:-} == image || ${1:-} == run ]] || { echo "STAND: только image и run" >&2; exit 2; }
+    stand=$STAND
+fi
 source tools/hetzner-stand.sh
 ROUNDS=${ROUNDS:-3}
 
