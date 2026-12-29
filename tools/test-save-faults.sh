@@ -189,6 +189,23 @@ now=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | sed -n 's/.*start \([0-
 grep -q "after-snapshot" <<<"$(console keys </dev/null)" || fail "служебные записи не прежние: $(console keys </dev/null)"
 echo "ok   возврат к снимку не записался: файлы и служебные записи прежние"
 
+# Суперблок с подменой лёг на диск, а ответа о нём нет.
+console volume import --replace <"$work/early.tar" >"$work/import.txt" 2>&1 &
+import=$!
+wait_log "test: the files are about to be replaced" 90 || fail "загрузка не дошла до подмены: $(cat "$work/import.txt") $(shown)"
+echo late >"$work/data.faults"
+wait "$import" && fail "загрузка без ответа диска удалась: $(cat "$work/import.txt")"
+grep -q "may find the old files or the new ones" "$work/import.txt" || fail "volume import: $(cat "$work/import.txt")"
+grep -q "old files are in place" "$work/import.txt" && fail "обещаны прежние файлы: $(cat "$work/import.txt")"
+kept=$(grep -o 'before-[0-9-]*' "$work/import.txt" | head -1)
+retry 90 gone || fail "после загрузки QEMU не остановился"
+fix_disk data
+boot
+new=$(grep -a "app\[[0-9]*\]: start " "$log" | tail -1 | sed -n 's/.*start \([0-9]*\);.*/\1/p')
+[[ $new == $((starts + 1)) ]] || fail "на диске не то состояние, что записано: запусков $new, в архиве $starts"
+grep -q "^$kept " <<<"$(console volume snapshots </dev/null)" || fail "нет снимка $kept"
+echo "ok   диск не ответил на подмену: команда этого не скрыла, прежние файлы — в снимке"
+
 # Предыдущая остановка считается сбоем: отметку о ней том не записал.
 crashes() { console boot </dev/null | sed -n 's/^crashed boots in the last hour: \([0-9]*\) .*/\1/p'; }
 before=$(crashes)

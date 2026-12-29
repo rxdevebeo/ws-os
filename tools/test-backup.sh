@@ -7,6 +7,7 @@
 #   - wsos sql --db: запрос к копии базы из снимка, запись — отказ;
 #   - новая машина с пустым диском: загрузка выгрузки, те же данные;
 #   - оборванный архив и непустой том без --replace данных не трогают;
+#   - файл, появившийся во время загрузки без --replace, остаётся;
 #   - возврат к снимку, который сделала загрузка;
 #   - ключ role=deploy тома не читает;
 #   - «потерян доступ по SSH»: образ с другим ключом на прежних дисках —
@@ -186,7 +187,22 @@ truncate -s 256M "$work/b.img"
 boot b1 "$work/b.img"
 out=$(head -c 200000 "$work/data.tar" | console volume import) && fail "оборванный архив принят новой машиной"
 ! grep -q -- '--replace' <<<"$out" || fail "новая машина считает себя непустой: $out"
+# Пока идёт загрузка на пустой том, программа заводит свой файл.
+rm -f "$work/kept"
+{ head -c 200000 "$work/data.tar"
+    for ((i = 0; i < 300; i++)); do [[ -e $work/kept ]] && break; sleep .2; done
+    tail -c +200001 "$work/data.tar"; } | console volume import >"$work/slow.txt" 2>&1 &
+slow=$!
+sleep 3
 app /init >/dev/null || fail "/init на новой машине"
+app "/insert?k=5555" >/dev/null || fail "вставка во время загрузки"
+touch "$work/kept"
+wait "$slow" && fail "загрузка без --replace заменила появившиеся файлы: $(cat "$work/slow.txt")"
+grep -q "is not empty.*the old files are in place" "$work/slow.txt" || fail "загрузка на занятый том: $(cat "$work/slow.txt")"
+halted
+boot b1a "$work/b.img"
+[[ $(app '/count?from=5555&to=5555') == 1 ]] || fail "файл, появившийся за время загрузки, пропал"
+echo "ok   загрузка без --replace не трогает файлы, появившиеся за её время"
 out=$(console volume import <"$work/system.tar") && fail "загрузка в непустой том без --replace"
 grep -q -- '--replace' <<<"$out" || fail "отказ без причины: $out"
 out=$(head -c 200000 "$work/system.tar" | console volume import --replace) && fail "оборванный архив принят"

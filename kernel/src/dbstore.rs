@@ -2336,6 +2336,9 @@ enum Done {
 /// Подмена областей сорвалась на середине (`archive`): состояние в памяти
 /// больше не фиксируется, машина перезагружается с тем, что на диске.
 static ABANDONED: AtomicBool = AtomicBool::new(false);
+/// Суперблок отправлен, а диск о нём не ответил: какое состояние найдёт
+/// следующая загрузка, неизвестно. Снимает удачная фиксация.
+static UNSURE: AtomicBool = AtomicBool::new(false);
 /// Идёт подмена областей: её имена — одной фиксацией или никак. Сбой между
 /// двумя оставил бы на диске ни прежних файлов, ни загруженных.
 static WHOLE: AtomicBool = AtomicBool::new(false);
@@ -2707,6 +2710,7 @@ async fn write_plan(half: usize, pin: bool, owed: &mut Owed) -> Result<(), Error
 
 /// Суперблок на диске (или мог туда попасть): хранилище принимает план.
 async fn settle(next: Pending, done: Result<(), Error>, pin: bool) -> Result<(), Error> {
+    UNSURE.store(done.is_err(), Ordering::Release);
     let (free, generation) = on_store(|s| {
         match done {
             Ok(()) => {

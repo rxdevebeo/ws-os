@@ -6,7 +6,8 @@
 QEMU подключает его вместо файла: RELEASE_DISK=nbd://127.0.0.1:ПОРТ. Пока в
 файле УПРАВЛЕНИЕ есть слово read, write или flush, такие команды получают EIO.
 «read СМЕЩЕНИЕ» — только чтение с этого байта диска и дальше. «slow СЕКУНД» —
-запись первого блока диска (заголовок выпусков) ждёт столько. Нет файла или
+запись первого блока диска (заголовок выпусков) ждёт столько. «late» — запись
+суперблоков тома ложится на диск, но ответ — EIO. Нет файла или
 он пуст — диск исправен. Соединений может быть несколько (миграция).
 """
 import os
@@ -34,6 +35,9 @@ def broken(control, kind, offset):
         return False
     after = words[words.index(kind) + 1:][:1]
     return not (after and after[0].isdigit() and offset < int(after[0]))
+
+
+SUPERS = {n * 4096 for n in (0, 1, 16384, 16385)}
 
 
 def pause(control, kind, offset):
@@ -105,6 +109,8 @@ def serve(sock, fd, control):
                 answer = os.pread(fd, length, offset)
             elif command == WRITE:
                 os.pwrite(fd, data, offset)
+                if offset in SUPERS and broken(control, "late", offset):
+                    error = EIO
             if not error and (command == FLUSH or flags & 1):
                 os.fdatasync(fd)
             sock.sendall(struct.pack(">IIQ", 0x67446698, error, cookie) + answer)

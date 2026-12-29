@@ -7,7 +7,8 @@
 //! - Загрузка сначала разбирает архив целиком в память и проверяет его
 //!   конец; потом останавливает программы, закрепляет прежнее содержимое
 //!   снимком, подменяет `/data` одной фиксацией и перезагружает машину.
-//!   Ошибка на любом шаге оставляет прежние данные.
+//!   Ошибка на любом шаге оставляет прежние данные; если диск не ответил о
+//!   самой подмене, команда говорит, что итог покажет загрузка.
 //! - Служебные файлы ядра (`.wsos/`: секреты, ключи входа, сертификаты,
 //!   правила) выгружаются только по `--system`.
 
@@ -1010,10 +1011,28 @@ async fn replace(
         if let Some(done) = result.lock().take() {
             return done
                 .map(|text| format!("{text}rebooting\n"))
-                .map_err(|why| format!("{why}; the old files are in place, rebooting"));
+                .map_err(|why| match super::commit::unsure() {
+                    true => format!("{why}; rebooting"),
+                    false => format!("{why}; the old files are in place, rebooting"),
+                });
         }
         crate::timer::sleep_ms(20).await;
     }
+}
+
+/// Ошибка подмены словами. Диск не ответил на саму подмену — на нём может быть
+/// и прежнее, и новое: обещать нельзя ни того ни другого.
+fn failed(why: String, before: Option<&str>) -> String {
+    if !super::commit::unsure() {
+        return why;
+    }
+    let old = match before {
+        Some(name) => format!("snapshot {name}, if it is in the list, holds the old ones"),
+        None => String::from("there is no snapshot of the old ones"),
+    };
+    format!(
+        "{why}; the disk did not answer, so the next boot may find the old files or the new ones: look at them after it ({old})"
+    )
 }
 
 /// `last` — дальше только перезагрузка: прежние файлы вернёт она, и держать их
@@ -1037,6 +1056,7 @@ async fn replace_stopped(
         let _ = writeln!(text, "the old files are in snapshot {name}");
         before = Some(name);
     }
+    let kept = before.clone();
     let area = staged.area;
     let nodes: Nodes = staged
         .nodes
@@ -1106,11 +1126,12 @@ async fn replace_stopped(
     }
     slices::free(old).await;
     if let Err(e) = synced {
-        return Err(if e == -28 {
+        let why = if e == -28 {
             String::from("no free space on the volume")
         } else {
             format!("the volume cannot be committed (error {e})")
-        });
+        };
+        return Err(failed(why, kept.as_deref()));
     }
     if let Some(list) = list {
         super::listed_now(list).await;
@@ -1151,7 +1172,13 @@ pub async fn import(
         log!("keys", "volume import: key {line}");
         crate::audit::record("keys", &format!("volume import: key {line}"));
     }
-    let work = replace_stopped(staged, "import", true, true);
+    let work = async move {
+        // Пока шла загрузка, программы работали и могли завести свои файлы.
+        if !over {
+            check(false).await?;
+        }
+        replace_stopped(staged, "import", true, true).await
+    };
     let mut text = replace(work, turn, "import").await?;
     for line in &changed {
         let _ = writeln!(text, "login key {line}");
@@ -1334,7 +1361,7 @@ async fn rewind_stopped(source: Source) -> Result<String, String> {
         before: before.clone(),
     })
     .await
-    .map_err(explain)?;
+    .map_err(|e| failed(explain(e), Some(&before)))?;
     Ok(format!(
         "restore: {count} files, {} KiB, 0 system files\nthe old files are in snapshot {before}\nuntil it is dropped, kernels with contract volume 1 cannot open this volume\n",
         bytes / 1024
