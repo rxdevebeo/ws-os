@@ -35,13 +35,14 @@ impl<H: Hal, T: Transport> VirtIORng<H, T> {
 
     /// Request random bytes from the device to be stored into `dst`.
     ///
-    /// WSOS: `expired` ends the wait for a device that does not answer. The error `NotReady`
-    /// then means that the device may still write to `dst`: the buffer must never be used or
-    /// freed again, which is why it is `'static`.
-    pub fn request_entropy(
+    /// WSOS: the caller decides how to wait. `wait` runs while there is no answer, `false` ends
+    /// the wait for a device that does not answer. The error `NotReady` then means that the
+    /// device may still write to `dst`: the buffer must never be used or freed again, which is
+    /// why it is `'static`. The same holds for a future dropped before its end.
+    pub async fn request_entropy(
         &mut self,
         dst: &'static mut [u8],
-        mut expired: impl FnMut() -> bool,
+        mut wait: impl AsyncFnMut() -> bool,
     ) -> Result<(usize, &'static mut [u8])> {
         // SAFETY: `dst` is valid for good, and is not touched before the token is popped.
         let token = unsafe { self.queue.add(&[], &mut [&mut *dst]) }?;
@@ -49,10 +50,9 @@ impl<H: Hal, T: Transport> VirtIORng<H, T> {
             self.transport.notify(QUEUE_IDX);
         }
         while !self.queue.can_pop() {
-            if expired() {
+            if !wait().await {
                 return Err(Error::NotReady);
             }
-            core::hint::spin_loop();
         }
         // SAFETY: the same buffer as in `add` above.
         let num = unsafe { self.queue.pop_used(token, &[], &mut [&mut *dst]) }?;

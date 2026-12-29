@@ -75,6 +75,15 @@ ps=$(run ps) || fail "ssh ps: код $?"
 count=$(grep -cE "^ *[0-9]+ wsos:ssh " <<<"$ps") || true
 [[ $count == 1 ]] || fail "процессов SSH: $count вместо одного"
 
+# Генератор пополняется раз в минуту и там, где нет RDRAND: тогда — от
+# virtio-rng. Так и в QEMU без KVM.
+for ((i = 0; i < 120; i++)); do
+    reseeds=$(run "metrics" | awk '$1 == "rng_reseeds" { print $2 }') || true
+    ((${reseeds:-0} == 0)) || break
+    sleep 1
+done
+((${reseeds:-0} > 0)) || fail "генератор не пополнился за две минуты: $(grep -a 'rng:' "$log" | tail -2)"
+
 # log -f показывает новые строки: запрос к сайту попадает в лог через метрики не сразу,
 # поэтому ждём строку метрик, которая выводится раз в 10 с.
 out=$(timeout 14 ssh "${ssh_opts[@]}" -i "$keys/client" wsos@127.0.0.1 "log -f" </dev/null 2>/dev/null) || true

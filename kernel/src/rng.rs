@@ -9,7 +9,7 @@
 //! выдачи не восстановить, поэтому выданные раньше числа не вычислить.
 //!
 //! Раз в минуту (`spawn_reseed`) в ключ подмешивается свежее зерно от
-//! RDSEED/RDRAND: за месяцы работы генератор не живёт на одном зерне, а
+//! RDSEED/RDRAND, а без них — от virtio-rng: за месяцы работы генератор не живёт на одном зерне, а
 //! машина, восстановленная из снимка или клонированная, через минуту
 //! расходится с исходной. Где гипервизор сообщает поколение ВМ (`vmgenid.rs`),
 //! она расходится сразу: новое поколение и свежие байты подмешиваются до
@@ -189,40 +189,49 @@ pub fn init(virtio: Option<[u8; 32]>) -> Sources {
 /// Период подмеса свежего зерна (как `crng_reseed` в Linux — раз в минуту).
 const RESEED_MS: u64 = 60_000;
 
-/// Подмешивает в ключ 32 байта от RDSEED (или RDRAND). `false` — свежих
-/// байт нет или генератор не готов.
-fn reseed() -> bool {
+/// 32 свежих байта: от RDSEED (или RDRAND), а без них — от `device`.
+async fn fresh(device: &mut Option<Device>) -> Option<[u8; 32]> {
     let mut fresh = [0u8; 32];
-    let ok = (has_rdseed() && xor_hw(&mut fresh, true))
-        || (has_rdrand() && xor_hw(&mut fresh, false));
-    let mixed = ok
-        && GENERATOR.lock().as_mut().is_some_and(|generator| {
-            // XOR независимых байт не ослабляет ключ; следующая выдача
-            // (`fill`) всё равно заменит его потоком ChaCha20.
-            for (k, r) in generator.key.iter_mut().zip(fresh) {
-                *k ^= r;
-            }
-            true
-        });
+    if (has_rdseed() && xor_hw(&mut fresh, true)) || (has_rdrand() && xor_hw(&mut fresh, false)) {
+        return Some(fresh);
+    }
+    let bytes = device.as_mut()?.read(async || crate::timer::sleep_ms(5).await).await;
+    if bytes.is_none() {
+        // Оно ещё может писать в очередь: память остаётся ему.
+        core::mem::forget(device.take());
+    }
+    bytes
+}
+
+/// Подмешивает свежие байты в ключ. `false` — генератор не готов.
+fn mix(mut fresh: [u8; 32]) -> bool {
+    let mixed = GENERATOR.lock().as_mut().is_some_and(|generator| {
+        // XOR независимых байт не ослабляет ключ; следующая выдача
+        // (`fill`) всё равно заменит его потоком ChaCha20.
+        for (k, r) in generator.key.iter_mut().zip(fresh) {
+            *k ^= r;
+        }
+        true
+    });
     wsos_vault::Zeroize::zeroize(&mut fresh);
     mixed
 }
 
-/// Задача подмеса раз в `RESEED_MS`. Без RDSEED/RDRAND (только virtio-rng)
-/// — не запускается: устройство опрашивается один раз при загрузке.
+/// Задача подмеса раз в `RESEED_MS`.
 pub fn spawn_reseed() {
-    if !ready() || !(has_rdseed() || has_rdrand()) {
+    let mut device = DEVICE.lock().take();
+    if !ready() || !(has_rdseed() || has_rdrand() || device.is_some()) {
         return;
     }
-    crate::executor::spawn(async {
+    crate::executor::spawn(async move {
         let mut failing = false;
         loop {
             crate::timer::sleep_ms(RESEED_MS).await;
-            let ok = reseed();
+            let ok = fresh(&mut device).await.is_some_and(mix);
             if ok {
                 crate::metrics::RNG_RESEEDS.inc();
             } else if !failing {
-                log!("rng", "WARNING: reseed failed: RDSEED/RDRAND gave no fresh bytes");
+                log!("rng", "WARNING: reseed failed: no source gave fresh bytes");
             }
             failing = !ok;
         }
@@ -273,83 +282,111 @@ fn plausible(seed: &[u8; 32]) -> bool {
 /// Сколько ждать virtio-rng, мкс: молчащее устройство не останавливает загрузку.
 const VIRTIO_WAIT_US: u64 = 2_000_000;
 
-/// 32 байта от устройства virtio-rng, если оно есть на шине PCI. Запрос
-/// синхронный (ждёт устройство): вызывается один раз при загрузке.
-pub fn virtio_seed() -> Option<[u8; 32]> {
-    use virtio_drivers::device::rng::VirtIORng;
-    use virtio_drivers::transport::DeviceType;
-    use virtio_drivers::transport::pci::bus::{Command, PciRoot};
-    use virtio_drivers::transport::pci::virtio_device_type;
+/// Устройство virtio-rng на шине PCI.
+struct Device {
+    at: virtio_drivers::transport::pci::bus::DeviceFunction,
+    rng: virtio_drivers::device::rng::VirtIORng<
+        crate::virtio::KernelHal,
+        crate::virtio::pci::VirtioPci,
+    >,
+    /// Буфер запроса. Не ответившему устройству он остаётся навсегда: оно ещё
+    /// может писать.
+    buffer: Option<&'static mut [u8; 32]>,
+}
 
-    let (df, _) = crate::pci::devices()
-        .into_iter()
-        .find(|(_, info)| virtio_device_type(info) == Some(DeviceType::EntropySource))?;
-    let mut root = PciRoot::new(crate::pci::PortCam);
-    root.set_command(
-        df,
-        Command::IO_SPACE | Command::MEMORY_SPACE | Command::BUS_MASTER,
-    );
-    let transport = crate::virtio::pci::open(&mut root, df).ok()?;
-    let mut device = VirtIORng::<crate::virtio::KernelHal, _>::new(transport).ok()?;
-    let mut seed = [0u8; 32];
-    let mut filled = 0;
-    // Не ответившему устройству буфер остаётся навсегда: оно ещё может писать.
-    let mut buffer: &'static mut [u8] = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 32]));
-    let until = crate::time::uptime_us() + VIRTIO_WAIT_US;
-    for _ in 0..16 {
-        let expired = || crate::time::uptime_us() >= until;
-        let (n, back) = match device.request_entropy(buffer, expired) {
-            Ok(answer) => answer,
-            Err(e) => {
-                log!(
-                    "rng",
-                    "WARNING: virtio-rng at {:02x}:{:02x}.{} does not answer ({e:?}): ignored",
-                    df.bus,
-                    df.device,
-                    df.function
-                );
-                return None;
-            }
-        };
-        // Длину называет устройство: больше запрошенного — оно неисправно.
-        if n > seed.len() - filled {
-            log!(
-                "rng",
-                "WARNING: virtio-rng at {:02x}:{:02x}.{} says it gave more than was asked: ignored",
-                df.bus,
-                df.device,
-                df.function
-            );
-            return None;
-        }
-        seed[filled..filled + n].copy_from_slice(&back[..n]);
-        back[..n].fill(0);
-        filled += n;
-        // Следующий запрос — на остаток.
-        buffer = &mut back[n..];
-        if filled == seed.len() {
-            // Как у RDRAND (`hw_u64`, `xor_hw`): нули, единицы или два
-            // одинаковых слова подряд — источник неисправен, его вклад не
-            // учитывается (аудит 2026-12-16, L8).
-            if !plausible(&seed) {
-                log!(
-                    "rng",
-                    "WARNING: virtio-rng at {:02x}:{:02x}.{} gave a stuck value: ignored",
-                    df.bus,
-                    df.device,
-                    df.function
-                );
-                return None;
-            }
-            log!(
-                "rng",
-                "virtio-rng at {:02x}:{:02x}.{}",
-                df.bus,
-                df.device,
-                df.function
-            );
-            return Some(seed);
-        }
+/// Ответившее при загрузке устройство: на машине без RDRAND и RDSEED других
+/// свежих байт нет.
+static DEVICE: IrqMutex<Option<Device>> = IrqMutex::new("virtio-rng", None);
+
+/// 32 байта от устройства virtio-rng, если оно есть на шине PCI. Ждёт на
+/// месте: вызывается один раз при загрузке, до исполнителя.
+pub fn virtio_seed() -> Option<[u8; 32]> {
+    let mut device = Device::find()?;
+    let seed = embassy_futures::block_on(device.read(async || core::hint::spin_loop()))?;
+    device.log(format_args!("virtio-rng"), "");
+    if !has_rdseed() && !has_rdrand() {
+        *DEVICE.lock() = Some(device);
     }
-    None
+    Some(seed)
+}
+
+impl Device {
+    fn find() -> Option<Self> {
+        use virtio_drivers::transport::DeviceType;
+        use virtio_drivers::transport::pci::bus::{Command, PciRoot};
+        use virtio_drivers::transport::pci::virtio_device_type;
+
+        let (at, _) = crate::pci::devices()
+            .into_iter()
+            .find(|(_, info)| virtio_device_type(info) == Some(DeviceType::EntropySource))?;
+        let mut root = PciRoot::new(crate::pci::PortCam);
+        // Прерывание никто не обслуживает: ответ ждут опросом.
+        root.set_command(
+            at,
+            Command::IO_SPACE
+                | Command::MEMORY_SPACE
+                | Command::BUS_MASTER
+                | Command::INTERRUPT_DISABLE,
+        );
+        let transport = crate::virtio::pci::open(&mut root, at).ok()?;
+        let mut rng = virtio_drivers::device::rng::VirtIORng::new(transport).ok()?;
+        rng.disable_interrupts();
+        Some(Self {
+            at,
+            rng,
+            buffer: Some(alloc::boxed::Box::leak(alloc::boxed::Box::new([0; 32]))),
+        })
+    }
+
+    fn log(&self, what: core::fmt::Arguments, tail: &str) {
+        let at = self.at;
+        log!("rng", "{what} at {:02x}:{:02x}.{}{tail}", at.bus, at.device, at.function);
+    }
+
+    /// 32 свежих байта; между проверками ответа — `pause`. `None` — устройство
+    /// неисправно, и спрашивать его больше нельзя.
+    async fn read(&mut self, mut pause: impl AsyncFnMut()) -> Option<[u8; 32]> {
+        let whole = self.buffer.take()?;
+        let mut seed = [0u8; 32];
+        let mut filled = 0;
+        let until = crate::time::uptime_us() + VIRTIO_WAIT_US;
+        for _ in 0..16 {
+            // Запрос — на остаток.
+            let wanted = seed.len() - filled;
+            // SAFETY: `whole` не отдан никому другому, а ссылка на его начало
+            // живёт до возврата ответа ниже; после ошибки `whole` забыт.
+            let part = unsafe { core::slice::from_raw_parts_mut(whole.as_mut_ptr(), wanted) };
+            let wait = async || {
+                pause().await;
+                crate::time::uptime_us() < until
+            };
+            let n = match self.rng.request_entropy(part, wait).await {
+                Ok((n, _)) => n,
+                Err(e) => {
+                    self.log(format_args!("WARNING: virtio-rng"), &alloc::format!(" does not answer ({e:?}): ignored"));
+                    return None;
+                }
+            };
+            // Длину называет устройство: больше запрошенного — оно неисправно.
+            if n > wanted {
+                self.log(format_args!("WARNING: virtio-rng"), " says it gave more than was asked: ignored");
+                return None;
+            }
+            seed[filled..filled + n].copy_from_slice(&whole[..n]);
+            wsos_vault::Zeroize::zeroize(&mut whole[..n]);
+            filled += n;
+            if filled == seed.len() {
+                // Как у RDRAND (`hw_u64`, `xor_hw`): нули, единицы или два
+                // одинаковых слова подряд — источник неисправен, его вклад не
+                // учитывается (аудит 2026-12-16, L8).
+                if !plausible(&seed) {
+                    self.log(format_args!("WARNING: virtio-rng"), " gave a stuck value: ignored");
+                    return None;
+                }
+                self.buffer = Some(whole);
+                return Some(seed);
+            }
+        }
+        None
+    }
 }

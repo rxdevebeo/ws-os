@@ -37,7 +37,7 @@ key may do.
 | Login | By an ed25519 key only, in a file or on a FIDO2 device; there are no passwords |
 | Limits | Login within 10 s and at most 5 failed attempts; 6 sessions and 2 places in the queue; keys with a role other than `admin` get at most 4 of the sessions, one such key at most 3; 3 connections from one IP, one of them not logged in; 10 minutes without input, a day at most. A key has rights, an expiry and addresses |
 | Algorithms | Key exchange curve25519-sha256 (and the ML-KEM hybrid), host key ssh-ed25519, cipher chacha20-poly1305. The cryptography is RustCrypto and dalek in software: the build target has no SSE/AVX |
-| Random numbers | Seeded from RDSEED/RDRAND and virtio-rng, whichever is there, then a ChaCha20 generator that erases its key after every output. Without a source SSH does not start. QEMU without KVM has no RDRAND, so `tools/qemu.sh` attaches virtio-rng |
+| Random numbers | Seeded from RDSEED/RDRAND and virtio-rng, whichever is there, then a ChaCha20 generator that erases its key after every output. Fresh bytes go into the key once a minute, from virtio-rng where there is no RDRAND. Without a source SSH does not start. QEMU without KVM has no RDRAND, so `tools/qemu.sh` attaches virtio-rng |
 | Exit | A command closes the channel with an exit code: 0 or the reason for a refusal ([below](#refusals)) |
 
 ## Keys
