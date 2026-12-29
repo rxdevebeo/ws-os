@@ -134,6 +134,7 @@ pub fn set_defaults(g: &wsos_manifest::GatewayLimits) {
         alloc::boxed::Box::leak(v.into_boxed_slice())
     };
     *LIVE.lock() = Some(v);
+    with(|s| s.tuning.adopt(v));
     for (i, s) in v.iter().enumerate() {
         VALUES[i].store(s.default, Ordering::Relaxed);
     }

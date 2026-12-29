@@ -217,3 +217,19 @@ fn has_forecast_for_window() {
     s.close(7, 1, 1);
     assert!(!s.has(7));
 }
+
+/// Подмена выпуска на ходу: откат возвращает к пределам нового манифеста, а не
+/// того, с которым ядро загрузилось.
+#[test]
+fn rollback_returns_to_the_adopted_manifest() {
+    let mut t = Tuning::new(SPECS, 15_000_000);
+    assert_eq!(t.propose(0, 300, 1_000_000, OK), Verdict::Applied);
+    let mut next = SPECS.to_vec();
+    (next[0].default, next[0].max) = (3000, 3000);
+    t.adopt(next.leak());
+    assert_eq!((t.value(0), t.value(1)), (3000, 2000));
+    // Прежнее изменение нового не задерживает, границы — новые.
+    assert_eq!(t.propose(0, 2900, 2_000_000, OK), Verdict::Applied);
+    assert_eq!(t.lost(3_000_000), [0]);
+    assert_eq!(t.value(0), 3000);
+}

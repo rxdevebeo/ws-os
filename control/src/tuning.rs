@@ -86,6 +86,18 @@ impl Tuning {
         self.specs
     }
 
+    /// Параметры нового манифеста (подмена выпуска на ходу): действуют его
+    /// значения, и откат возвращает к ним же, а не к прежним. Число и порядок
+    /// параметров те же; журнал и пульс остаются.
+    pub fn adopt(&mut self, specs: &'static [ParamSpec]) {
+        assert_eq!(specs.len(), self.specs.len());
+        self.specs = specs;
+        for (i, s) in specs.iter().enumerate() {
+            self.values[i] = s.default;
+            self.changed_at[i] = None;
+        }
+    }
+
     pub fn value(&self, i: usize) -> u64 {
         self.values[i]
     }
