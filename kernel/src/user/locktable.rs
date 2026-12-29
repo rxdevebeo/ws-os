@@ -101,8 +101,9 @@ impl Table {
     }
 
     /// Ставит (или снимает при `write == None`) блокировку владельца: его
-    /// прежние записи на участке вырезаются.
-    fn set(&mut self, span: Span, write: Option<bool>) -> Result<(), i64> {
+    /// прежние записи на участке вырезаются, а такие же рядом сливаются с
+    /// новой, иначе повтор по частям тратил бы предел.
+    fn set(&mut self, mut span: Span, write: Option<bool>) -> Result<(), i64> {
         // До ~200 КиБ при полной таблице: через запас кучи, без паники
         // (аудит 2026-12-17, проход 3, L3).
         let old = self.locks.get(&span.file).map_or(&[][..], |l| l);
@@ -112,9 +113,22 @@ impl Table {
         let Some(mut out) = crate::memory::try_with_capacity(old.len() + 2) else {
             return Err(-ENOMEM);
         };
+        // Свои записи одного вида не соприкасаются, поэтому хватает соседей
+        // самого участка.
+        let (start, end) = (span.start, span.end);
         for l in old {
             let s = l.span;
-            if s.owner != span.owner || s.start >= span.end || span.start >= s.end {
+            if s.owner == span.owner
+                && s.by == span.by
+                && Some(l.write) == write
+                && s.start <= end
+                && start <= s.end
+            {
+                span.start = span.start.min(s.start);
+                span.end = span.end.max(s.end);
+                continue;
+            }
+            if s.owner != span.owner || s.start >= end || start >= s.end {
                 out.push(*l);
                 continue;
             }
@@ -124,8 +138,8 @@ impl Table {
                     out.push(Lock { span, ..*l });
                 }
             };
-            keep(s.start, span.start);
-            keep(span.end, s.end);
+            keep(s.start, start);
+            keep(end, s.end);
         }
         out.extend(write.map(|write| Lock { span, write }));
         if out.len() > old.len() {
