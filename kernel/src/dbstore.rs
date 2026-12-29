@@ -18,6 +18,7 @@
 
 pub mod archive;
 mod changes;
+mod groups;
 mod owed;
 
 use crate::blk::{self, Device, Frame, Op};
@@ -2517,11 +2518,10 @@ async fn apply(
             }
         })?;
         while !part.pages.is_empty() {
-            let n = part.pages.len().min(STEP);
+            let n = groups::portion(&part.pages, STEP, GROUP as u32);
             // Длина не обгоняет данные, даже если дальше — ошибка.
             let end = (u64::from(part.pages[n - 1].0) + 1) * PAGE;
-            extend(id, end.min(part.len)).await?;
-            stage(id, &part.pages[..n], owed).await?;
+            stage(id, end.min(part.len), &part.pages[..n], owed).await?;
             let staged: Vec<u32> = part.pages.drain(..n).map(|(p, _)| p).collect();
             state(|s| {
                 if let Some(i) = s.inodes.get_mut(&ino) {
@@ -2598,20 +2598,24 @@ async fn change_names(c: &Change) -> Result<(), Error> {
     }
 }
 
-/// Отводит страницам новые блоки; сами записи — в `owed`. Диск не нужен:
-/// прежние блоки освободит контрольная точка.
-async fn stage(id: u32, pages: &[(u32, Arc<Frame>)], owed: &mut Owed) -> Result<(), Error> {
+/// Отводит страницам новые блоки, файлу — длину не меньше `len`; сами записи —
+/// в `owed`. Диск не нужен: прежние блоки освободит контрольная точка. Отказ
+/// ничего не меняет: сделанное наполовину записала бы фиксация другого файла.
+async fn stage(
+    id: u32,
+    len: u64,
+    pages: &[(u32, Arc<Frame>)],
+    owed: &mut Owed,
+) -> Result<(), Error> {
     let mut copies = Vec::with_capacity(pages.len());
-    for (_, f) in pages {
-        copies.push(Outgoing::new(f)?);
+    for (p, f) in pages {
+        copies.push((*p, Outgoing::new(f)?));
     }
     on_store(|s| {
-        for ((p, _), mut c) in pages.iter().zip(copies) {
-            // `None` — страница из нулей: писать нечего.
-            if let Some(b) = s.stage(id, *p, c.bytes())? {
-                owed.pages.push((b, c));
-            }
-        }
+        let placed = s.stage_all(id, len, &mut copies)?;
+        // `None` — страница из нулей: писать нечего.
+        let writes = placed.into_iter().zip(copies);
+        owed.pages.extend(writes.filter_map(|(b, (_, c))| Some((b?, c))));
         Ok(())
     })
     .await?

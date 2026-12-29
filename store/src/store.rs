@@ -7,7 +7,7 @@ use crate::rows::{self, ROWS};
 use crate::tree::{MAX_HEIGHT, Nodes};
 use crate::walk::{Doomed, View};
 use crate::{
-    At, BLOCK, Bitmap, Block, Disk, Error, GROUP, Guard, Kind, MAX_BLOCKS, MAX_FILE, MIN_BLOCKS,
+    At, BLOCK, Bitmap, Block, BlockBuf, Disk, Error, GROUP, Guard, Kind, MAX_BLOCKS, MAX_FILE, MIN_BLOCKS,
     Ptr, ROOT, Row, pages, push, room,
 };
 use alloc::boxed::Box;
@@ -1470,6 +1470,67 @@ impl Store {
         }
         self.changes.entry(id).or_default().pages.insert(page);
         Ok((!new.is_hole()).then_some(new.block))
+    }
+
+    /// [`Store::stage`] для нескольких страниц сразу; файл короче `len`
+    /// становится этой длины. Всё или ничего: при отказе и длина, и страницы
+    /// прежние. Иначе чужая фиксация записала бы половину — разорванную
+    /// страницу базы или нули на месте данных.
+    pub fn stage_all<B: BlockBuf>(
+        &mut self,
+        id: u32,
+        len: u64,
+        pages: &mut [(u32, B)],
+    ) -> Result<Vec<Option<u64>>, Error> {
+        self.idle()?;
+        let mut r = self.row(id)?;
+        if r.kind == Kind::Dir {
+            return Err(Error::Kind);
+        }
+        if len > MAX_FILE {
+            return Err(Error::Invalid("file too large"));
+        }
+        let end = r.len.max(len);
+        let live = self.live.get(&id);
+        let (mut full, mut leaves, mut last) = (0, 0, None);
+        for (page, data) in pages.iter_mut() {
+            let start = u64::from(*page) * BLOCK as u64;
+            if start >= end {
+                return Err(Error::Invalid("page beyond the end of the file"));
+            }
+            let data = data.bytes();
+            let tail = (end - start).min(BLOCK as u64) as usize;
+            if data[tail..].iter().any(|&b| b != 0) {
+                return Err(Error::Invalid("bytes beyond the end of the file"));
+            }
+            full += u64::from(data.iter().any(|&b| b != 0));
+            let leaf = *page / self.nodes.fan() as u32;
+            if last != Some(leaf) && live.is_none_or(|l| !l.leaves.contains(&leaf)) {
+                leaves += 1;
+            }
+            last = Some(leaf);
+        }
+        let had = live.map_or((0, 0), |l| (l.leaves.len() as u64, l.cost as u64));
+        // Наибольший рост запаса от этих же страниц ([`Store::reserve`]):
+        // узлы, запись журнала, страница таблицы.
+        let nodes = self.fold_cost(Some(id), end, had.0 + leaves).saturating_sub(had.1);
+        let journal = pages.len() as u64 / journal::capacity(self.nodes.wide) as u64 + 1;
+        if full > 0 && self.free() <= self.reserve() + full + nodes + journal + 4 {
+            return Err(Error::NoSpace);
+        }
+        let mut placed = Vec::new();
+        room(&mut placed, pages.len())?;
+        room(&mut self.released, pages.len())?;
+        room(&mut self.staged, pages.len())?;
+        if r.len < len {
+            r.len = len;
+            self.put_row(id, Some(&r));
+            self.weigh(id);
+        }
+        for (page, data) in pages {
+            placed.push(self.stage(id, *page, data.bytes())?);
+        }
+        Ok(placed)
     }
 
     /// [`Store::stage`] и запись; байты за концом файла обнуляются.

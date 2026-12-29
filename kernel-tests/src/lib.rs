@@ -67,6 +67,8 @@ pub mod volume_listed;
 /// Части хранилищ, которые не зависят от диска и страниц.
 #[path = "../../kernel/src/dbstore/changes.rs"]
 pub mod db_changes;
+#[path = "../../kernel/src/dbstore/groups.rs"]
+pub mod db_groups;
 #[allow(clippy::new_without_default)]
 #[path = "../../kernel/src/dbstore/owed.rs"]
 pub mod db_owed;
