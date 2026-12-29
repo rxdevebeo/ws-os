@@ -153,8 +153,11 @@ open them.
 
 The spare key is needed after a new image, a moved disk or a lost TPM. Releases,
 also with a new kernel, do not need it. If it got to a stranger, `vault spare new` gives
-another one. The old one stops working, but snapshots of the volume made before still
-open with it: delete them. The commands are in
+another one, and the old one does not fit this volume any more. The vault key itself stays
+the same, so the old spare key together with an older copy of the volume still opens it,
+and with it the secrets of today. Delete the snapshots made before. If the stranger may
+have such a copy, put the applications on a new server with a new volume and give them new
+[values of the secrets](#rotating-a-secret). The commands are in
 [Operations](technical/OPERATIONS.md#the-vault-key-in-the-tpm).
 
 While the key is locked, the server works without secrets and nobody can add a login key.
@@ -177,6 +180,12 @@ release keys are damaged, programs that wait for secrets do not start until you 
 loss: `ssh HOST boot clear --lost`.
 
 The counter does not cover secrets, environment and access rules set from the console.
+
+The key crosses the bus of the TPM encrypted, so listening to the bus gives nothing. WS-OS
+does not check who made the TPM: a device soldered between the processor and the chip can
+pretend to be one and get a key that the machine seals while it is there. This needs hands
+on the server. In a cloud the TPM is a part of the hypervisor, which can read the memory
+of the machine anyway.
 
 This has been tested with a virtual TPM in Google Cloud and in QEMU. Hetzner Cloud
 has no TPM: there the secrets are in the image.
