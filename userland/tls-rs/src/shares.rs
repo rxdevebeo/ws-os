@@ -365,10 +365,15 @@ pub fn victim(seats: &[Seat], ip: IpAddr, now: Instant, sites: Sites) -> Option<
 pub struct Turn {
     since: Option<Instant>,
     begun: Instant,
-    /// Начало ответа уже видели.
+    /// Заголовок ответа уже виден целиком.
     replied: bool,
+    /// Его начало, пока он не весь.
+    head: Vec<u8>,
     stream: bool,
 }
+
+/// Больше заголовок ответа не бывает: дальше вид ответа не ищется.
+const MAX_HEAD: usize = 64 * 1024;
 
 impl Turn {
     /// Рукопожатие закончено, запроса ещё не было.
@@ -377,6 +382,7 @@ impl Turn {
             since: Some(now),
             begun: now,
             replied: false,
+            head: Vec::new(),
             stream: false,
         }
     }
@@ -387,15 +393,52 @@ impl Turn {
             self.begun = now;
         }
         self.replied = false;
+        self.head = Vec::new();
     }
 
     /// Программа прислала `data`.
     pub fn answered(&mut self, data: &[u8], now: Instant) {
-        if !self.replied {
-            self.replied = true;
-            self.stream |= is_stream(data);
+        if !self.replied && !self.stream {
+            self.look(data);
         }
-        self.since = Some(now);
+        // Пришла часть заголовка — ответ ещё идёт.
+        self.since = (self.replied || self.stream).then_some(now);
+    }
+
+    /// Вид ответа — по целому заголовку, как бы его ни разделило чтение.
+    fn look(&mut self, data: &[u8]) {
+        let mut data = data;
+        loop {
+            // Обычный заголовок приходит целиком и копии не требует.
+            let had = self.head.len();
+            if had > 0 {
+                self.head.extend_from_slice(&data[..data.len().min(MAX_HEAD)]);
+            }
+            let seen = if had > 0 { &self.head[..] } else { data };
+            let from = had.saturating_sub(3);
+            let Some(end) = seen[from..].windows(4).position(|w| w == b"\r\n\r\n") else {
+                self.replied = seen.len() >= MAX_HEAD;
+                if self.replied {
+                    self.head = Vec::new();
+                } else if had == 0 {
+                    self.head = data.to_vec();
+                }
+                return;
+            };
+            let end = from + end + 4;
+            self.stream = is_stream(&seen[..end]);
+            // 100 и 103 — ещё не ответ: он придёт следом.
+            let interim = seen.get(8..10) == Some(b" 1") && !self.stream;
+            self.head = Vec::new();
+            data = &data[end - had..];
+            if !interim {
+                self.replied = true;
+                return;
+            }
+            if data.is_empty() {
+                return;
+            }
+        }
     }
 
     pub fn idle(&self) -> Option<Instant> {
@@ -408,10 +451,8 @@ impl Turn {
     }
 }
 
-/// Ответ 101 или `text/event-stream`: `data` — его первая порция.
-fn is_stream(data: &[u8]) -> bool {
-    let end = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(data.len());
-    let head = &data[..end];
+/// Ответ 101 или `text/event-stream`: `head` — его заголовок.
+fn is_stream(head: &[u8]) -> bool {
     let kind = b"text/event-stream";
     head.get(8..12) == Some(b" 101") || head.windows(kind.len()).any(|w| w.eq_ignore_ascii_case(kind))
 }
@@ -708,6 +749,41 @@ mod tests {
         ws.asked(now);
         ws.answered(b"\x81\x02hi", later);
         assert_eq!(ws.idle(), None);
+    }
+
+    /// Вид ответа не зависит от того, как заголовок разделило чтение.
+    #[test]
+    fn a_stream_is_seen_however_its_head_is_cut() {
+        let now = Instant::now();
+        let events = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: 1\n\n";
+        let socket = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\x81\x02hi";
+        let plain = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok text/event-stream";
+        for (answer, stream) in [(&events[..], true), (&socket[..], true), (&plain[..], false)] {
+            for cut in 0..answer.len() {
+                let mut t = Turn::opened(now);
+                t.asked(now);
+                for part in [&answer[..cut], &answer[cut..]].into_iter().filter(|p| !p.is_empty()) {
+                    t.answered(part, now);
+                }
+                assert_eq!(t.idle().is_none(), stream, "cut at {cut}");
+            }
+            let mut t = Turn::opened(now);
+            t.asked(now);
+            for byte in answer {
+                t.answered(&[*byte], now);
+            }
+            assert_eq!(t.idle().is_none(), stream);
+        }
+        // Заголовок не весь — ответа ещё ждут; бесконечного не копят.
+        let mut t = Turn::opened(now);
+        t.asked(now);
+        t.answered(b"HTTP/1.1 200 OK\r\nContent-", now);
+        assert_eq!(t.idle(), None);
+        while t.idle().is_none() {
+            t.answered(&[b'a'; 1000], now);
+            assert!(t.head.len() < MAX_HEAD + 1000);
+        }
+        assert!(t.head.is_empty());
     }
 
     #[test]
