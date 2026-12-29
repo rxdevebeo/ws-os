@@ -862,12 +862,16 @@ impl State {
     /// Годится ли имя `path`. Перенос на него места не требует: прежнее имя
     /// освобождается ([`State::has_name`] — только для нового).
     fn may_create(&self, path: &str) -> Result<(), i64> {
-        if path.len() > MAX_PATH || path.split('/').any(|c| c.len() > 255) {
+        // Каталог загрузки — не часть имени: в архиве его нет, и путь
+        // предельной длины обязан загрузиться обратно.
+        let own = path.strip_prefix(archive::NEW).and_then(|p| p.strip_prefix('/'));
+        let own = own.unwrap_or(path);
+        if own.len() > MAX_PATH || own.split('/').any(|c| c.len() > 255) {
             return Err(ENAMETOOLONG);
         }
         // Тем же правилом, что хранилище: отвергнутое им изменение стояло бы
         // первым в очереди, и не прошла бы ни одна фиксация.
-        if !wsos_store::valid_path(path) {
+        if !wsos_store::valid_path(own) {
             return Err(EINVAL);
         }
         // Областей программы не заводят.

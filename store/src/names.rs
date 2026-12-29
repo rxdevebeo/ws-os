@@ -13,8 +13,9 @@ use core::ops::Bound;
 const TOP: u64 = 0;
 /// Каталог над верхним: его нет.
 const NONE: u64 = u64::MAX;
-/// Под путь обхода место берётся сразу: длиннее путей в хранилищах нет.
-const PATH: usize = 4096;
+/// Под путь обхода место берётся сразу: длиннее путей в хранилищах нет. Сверх
+/// предела имени — каталог загрузки `/db` перед ним.
+const PATH: usize = crate::MAX_PATH + 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
