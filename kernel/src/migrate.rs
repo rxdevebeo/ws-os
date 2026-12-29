@@ -27,7 +27,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use wsos_manifest::{Manifest, When};
 use wsos_manifest::commands::{Code, Refusal};
-use wsos_manifest::migration::{Fate, Record};
+use wsos_manifest::migration::{Fate, LOST, Record};
 
 /// Служебный файл тома (`.wsos/migrate`).
 const RECORD: &str = "migrate";
@@ -94,7 +94,7 @@ fn fate(r: &Record) -> Fate {
         (Some((_, true)), Some(sha)) => Some(wsos_manifest::release::sha_short(&sha)),
         _ => None,
     };
-    r.fate(trial.as_deref(), crate::release::in_effect().as_deref())
+    r.fate(trial.as_deref(), crate::release::in_effect().as_deref(), &crate::release::lost())
 }
 
 /// Почему программы не запускаются: данные не в том состоянии, какого ждёт
@@ -143,7 +143,7 @@ pub fn unsettled() -> bool {
 /// данные как есть.
 pub async fn settle_before_start() {
     let mut pause = RETRY_MIN_MS;
-    while let Some(r) = stored() {
+    while let Some(mut r) = stored() {
         if r.done {
             drop_done(&r, "it is not needed any more").await;
             break;
@@ -176,7 +176,18 @@ pub async fn settle_before_start() {
             }
             break;
         }
-        let what = if fate == Fate::Abandoned {
+        if fate == Fate::Lost && r.previous.as_deref() != Some(LOST) {
+            r.previous = Some(String::from(LOST));
+            if let Err(e) = save(Some(&r)).await {
+                log!("migrate", "WARNING: {e}");
+            }
+        }
+        let what = if fate == Fate::Lost {
+            format!(
+                "release {} with the exclusive migration was confirmed, and the release disk does not hold it any more",
+                r.release
+            )
+        } else if fate == Fate::Abandoned {
             let why = format!(
                 "release {} with the exclusive migration does not run any more (its trial was not confirmed)",
                 r.release

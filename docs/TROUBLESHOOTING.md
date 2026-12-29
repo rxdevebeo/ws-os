@@ -83,6 +83,7 @@ and job has [its own port](technical/EGRESS.md) there.
 | `the kernel of the release is a test build` | Build it with `PROFILE=release tools/build.sh` |
 | `the private SSH host key of your computer is inside` | Build the kernel with `PROFILE=release WSOS_SSH_EMBED_HOST_KEY=0 tools/build.sh` |
 | `the exclusive migration does not start` | `/data` is too large to be returned after a failure: more than about [1/8 of the memory](DEPLOY.md#migrations). Make the migration compatible, or take a larger server |
+| `programs held: release … was confirmed, and the release disk does not hold it any more` | The slot of the release in effect is damaged, and its migration has changed `/data`. The server does not choose for you. To keep the data: `ssh HOST volume drop migrate-…`, then deploy that release again. To return the data to the state before the migration: `ssh HOST volume restore migrate-…`, then `volume drop migrate-…` |
 | No slots for releases | No empty disk for them: see [Disks](INSTALL.md#disks) |
 | The release is for another server | [`release_target`](DEPLOY.md#a-release-for-named-servers-only) |
 | A config file was edited on the server | `--config release` or `--config keep` |

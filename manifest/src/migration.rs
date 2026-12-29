@@ -11,6 +11,9 @@ use alloc::vec::Vec;
 
 /// Вместо SHA-256 действующего выпуска: работает образ.
 pub const IMAGE: &str = "image";
+/// Вместо действующего до пробы: выпуск записи был подтверждён, а потом его слот
+/// не прошёл проверку. Остаётся на томе и тогда, когда слот уже занят другим.
+pub const LOST: &str = "lost";
 
 /// Снимок миграции: что и когда закреплено.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -21,7 +24,7 @@ pub struct Record {
     pub format: Option<u32>,
     /// Выпуск, чья миграция (`sha_short`).
     pub release: String,
-    /// Действующий выпуск до пробы ([`IMAGE`] — образ); `None` — запись
+    /// Действующий выпуск до пробы ([`IMAGE`] — образ, [`LOST`]); `None` — запись
     /// прежнего ядра.
     pub previous: Option<String>,
     /// Время снимка, с Unix.
@@ -47,14 +50,18 @@ pub enum Fate {
     Confirmed,
     /// Не подтверждена, действует прежний выпуск.
     Abandoned,
+    /// Выпуск был подтверждён, но на диске выпусков его больше нет: решает
+    /// владелец.
+    Lost,
     /// Неизвестно: решает владелец.
     Unclear,
 }
 
 impl Record {
     /// Судьба пробы. `trial` — выпуск на пробе этой загрузки, `active` —
-    /// действующий по заголовку диска выпусков (`None` — диска нет).
-    pub fn fate(&self, trial: Option<&str>, active: Option<&str>) -> Fate {
+    /// действующий по заголовку диска выпусков (`None` — диска нет), `lost` —
+    /// подтверждённые, чьи слоты не прошли проверку.
+    pub fn fate(&self, trial: Option<&str>, active: Option<&str>, lost: &[String]) -> Fate {
         // Раньше действующего: тот же контейнер могли залить второй раз.
         if trial == Some(self.release.as_str()) {
             return Fate::Trial;
@@ -62,6 +69,8 @@ impl Record {
         match (active, self.previous.as_deref()) {
             (None, _) => Fate::Unclear,
             (Some(a), _) if a == self.release => Fate::Confirmed,
+            (_, Some(LOST)) => Fate::Lost,
+            _ if lost.contains(&self.release) => Fate::Lost,
             (Some(_), None) => Fate::Abandoned,
             (Some(a), Some(p)) if a == p => Fate::Abandoned,
             _ => Fate::Unclear,
@@ -172,40 +181,68 @@ mod tests {
     #[test]
     fn fate_by_release_in_effect() {
         let r = b_after_a();
-        assert_eq!(r.fate(Some("b"), Some("a")), Fate::Trial);
-        assert_eq!(r.fate(None, Some("a")), Fate::Abandoned);
-        assert_eq!(r.fate(Some("c"), Some("a")), Fate::Abandoned);
+        assert_eq!(r.fate(Some("b"), Some("a"), &[]), Fate::Trial);
+        assert_eq!(r.fate(None, Some("a"), &[]), Fate::Abandoned);
+        assert_eq!(r.fate(Some("c"), Some("a"), &[]), Fate::Abandoned);
         // Подтверждён, а запись осталась: проба следующего выпуска данных
         // не возвращает.
-        assert_eq!(r.fate(None, Some("b")), Fate::Confirmed);
-        assert_eq!(r.fate(Some("c"), Some("b")), Fate::Confirmed);
+        assert_eq!(r.fate(None, Some("b"), &[]), Fate::Confirmed);
+        assert_eq!(r.fate(Some("c"), Some("b"), &[]), Fate::Confirmed);
         // И после подтверждения следующего.
-        assert_eq!(r.fate(None, Some("c")), Fate::Unclear);
+        assert_eq!(r.fate(None, Some("c"), &[]), Fate::Unclear);
         // Действующий слот не прочитан или диска выпусков нет.
-        assert_eq!(r.fate(None, Some(IMAGE)), Fate::Unclear);
-        assert_eq!(r.fate(None, None), Fate::Unclear);
+        assert_eq!(r.fate(None, Some(IMAGE), &[]), Fate::Unclear);
+        assert_eq!(r.fate(None, None, &[]), Fate::Unclear);
     }
 
     #[test]
     fn fate_after_the_image() {
         let mut r = b_after_a();
         r.previous = Some(String::from(IMAGE));
-        assert_eq!(r.fate(None, Some(IMAGE)), Fate::Abandoned);
-        assert_eq!(r.fate(None, Some("b")), Fate::Confirmed);
+        assert_eq!(r.fate(None, Some(IMAGE), &[]), Fate::Abandoned);
+        assert_eq!(r.fate(None, Some("b"), &[]), Fate::Confirmed);
     }
 
     #[test]
     fn fate_of_a_record_without_previous() {
         let mut r = b_after_a();
         r.previous = None;
-        assert_eq!(r.fate(None, Some("a")), Fate::Abandoned);
-        assert_eq!(r.fate(Some("c"), Some("b")), Fate::Confirmed);
-        assert_eq!(r.fate(None, None), Fate::Unclear);
+        assert_eq!(r.fate(None, Some("a"), &[]), Fate::Abandoned);
+        assert_eq!(r.fate(Some("c"), Some("b"), &[]), Fate::Confirmed);
+        assert_eq!(r.fate(None, None, &[]), Fate::Unclear);
+    }
+
+    #[test]
+    fn a_confirmed_release_that_is_gone_keeps_its_data() {
+        use crate::release::{Header, sha_short};
+        // Первый выпуск после образа: подтверждён, и его слот испорчен.
+        let mut h = Header::default();
+        h.stored(0, 100, "b", [2; 32]);
+        assert!(h.confirm(0));
+        h.fail(0);
+        let lost: Vec<String> = h.lost().map(sha_short).collect();
+        let mut r = b_after_a();
+        r.release = sha_short(&[2; 32]);
+        r.previous = Some(String::from(IMAGE));
+        assert_eq!(r.fate(None, Some(IMAGE), &lost), Fate::Lost);
+        // Отметка на томе переживает новый выпуск в том же слоте.
+        r.previous = Some(String::from(LOST));
+        let r = Record::parse(&r.render()).unwrap();
+        assert_eq!(r.fate(None, Some(IMAGE), &[]), Fate::Lost);
+        assert_eq!(r.fate(None, Some("a"), &[]), Fate::Lost);
+        // Тот же выпуск записали и подтвердили снова.
+        assert_eq!(r.fate(Some(&lost[0]), Some(IMAGE), &[]), Fate::Trial);
+        assert_eq!(r.fate(None, Some(&lost[0]), &[]), Fate::Confirmed);
+        // Неподтверждённый следа не оставляет.
+        let mut h = Header::default();
+        h.stored(0, 100, "b", [2; 32]);
+        h.fail(0);
+        assert_eq!(h.lost().count(), 0);
     }
 
     #[test]
     fn same_container_stored_twice() {
-        assert_eq!(b_after_a().fate(Some("b"), Some("b")), Fate::Trial);
+        assert_eq!(b_after_a().fate(Some("b"), Some("b"), &[]), Fate::Trial);
     }
 
     #[test]

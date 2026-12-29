@@ -395,7 +395,7 @@ impl Header {
     }
 
     /// Слот не прошёл проверку при загрузке (подпись, чтение): больше его не
-    /// выбирать.
+    /// выбирать. От подтверждённого выпуска остаётся SHA-256 ([`Header::lost`]).
     pub fn fail(&mut self, slot: u8) {
         if self.trial == Some(slot) {
             self.trial = None;
@@ -405,10 +405,23 @@ impl Header {
         if self.active == Some(slot) {
             self.active = None;
         }
-        self.slots[usize::from(slot)] = Slot::default();
+        let slot_now = &mut self.slots[usize::from(slot)];
+        let confirmed = slot_now.confirmed.filter(|c| *c);
+        *slot_now = Slot {
+            sha256: slot_now.sha256.filter(|_| confirmed.is_some()),
+            confirmed,
+            ..Slot::default()
+        };
         // Не прошла, возможно, база: больше ей не доверять.
         self.bases[usize::from(slot)] = None;
         self.seq += 1;
+    }
+
+    /// Подтверждённые выпуски, чьи слоты не прошли проверку: данные на томе —
+    /// от них, хотя работает уже другой выпуск.
+    pub fn lost(&self) -> impl Iterator<Item = &[u8; 32]> {
+        let empty = self.slots.iter().filter(|s| s.len == 0 && s.confirmed == Some(true));
+        empty.filter_map(|s| s.sha256.as_ref())
     }
 
     /// Пробный выпуск проработал без сбоя: он действующий. `false` — пробного

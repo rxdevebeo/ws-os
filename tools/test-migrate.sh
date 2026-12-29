@@ -39,6 +39,8 @@
 #     удаляет, а не возвращает к нему данные;
 #   - то же при подмене на ходу: возврат не удался — прежний выпуск ждёт
 #     перезагрузки;
+#   - подтверждённый выпуск, чей слот испорчен: данные не возвращаются, решает
+#     владелец;
 #   - release cancel, который не вернул данные, говорит об остановленных
 #     программах, а без снимка отказывает до их остановки.
 # ONLY=safety — только образ и последние случаи, ONLY=main — без них:
@@ -490,6 +492,31 @@ out=$(console release cancel </dev/null) && fail "отмена без снимк
 grep -q "snapshot $snap is gone: .*keeps running" <<<"$out" || fail "отказ без снимка: $out"
 [[ $(get /) == v14 ]] || fail "отказ остановил программы: $(get / || true)"
 echo "ok   release cancel без снимка миграции: отказ до остановки программ"
+
+# --- Подтверждённый выпуск с невыполненным удалением снимка и испорченным слотом.
+reboot_wait || true
+console release cancel </dev/null >/dev/null || true
+out=$(MANIFEST_V=$work/mx.toml deploy v15 15 ok --no-reboot) || fail "v15: $out"
+reboot_wait || fail "v15 не поднялся"
+console volume snapshot fault-forget </dev/null >/dev/null || fail "volume snapshot fault-forget"
+out=$(console release confirm </dev/null) || fail "v15, release confirm: $out"
+console volume drop fault-forget </dev/null >/dev/null || fail "volume drop fault-forget"
+kill -9 $qemu
+wait $qemu 2>/dev/null || true
+python3 -I - "$work/releases.img" <<'EOF'
+import os, sys
+with open(sys.argv[1], "r+b") as disk:
+    active = disk.read(17)[16]
+    blocks = os.fstat(disk.fileno()).st_size // 4096
+    disk.seek((1 + active * ((blocks - 1) // 2)) * 4096)
+    disk.write(b"\xff" * 4096)
+EOF
+boot_only
+wait_log "programs held: release .* was confirmed, and the release disk does not hold it" 90 ||
+    fail "потерянный выпуск не замечен: $(grep -a 'migrate:\|release:' "$log" | tail -4)"
+log_lacks "returning /data to snapshot" || fail "данные подтверждённого выпуска возвращены к снимку"
+grep -q "^migrate-" <<<"$(snapshots)" || fail "снимок миграции удалён без решения владельца"
+echo "ok   слот подтверждённого выпуска испорчен: данные на месте, программы ждут решения"
 
 fi
 

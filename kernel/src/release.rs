@@ -1669,6 +1669,12 @@ pub fn in_effect() -> Option<String> {
     ))
 }
 
+/// Подтверждённые выпуски, чьи слоты не прошли проверку.
+pub fn lost() -> Vec<String> {
+    let g = STATE.lock();
+    g.as_ref().map_or_else(Vec::new, |st| st.header.lost().map(rel::sha_short).collect())
+}
+
 /// Работает действующий выпуск: не проба, в том числе уже отменённая, но ещё
 /// не сменённая перезагрузкой, и не образ вместо непрочитанного слота. Только
 /// он поднимает границы версий на томе: иначе действующий под них не пройдёт.
@@ -1987,7 +1993,7 @@ pub fn json(j: &mut wsos_manifest::json::Json) {
                     "stored"
                 });
                 j.key("id").opt((x.len != 0).then(|| rel::short(&x.id)));
-                let sha = x.sha256.as_ref().map(rel::sha_short);
+                let sha = x.sha256.as_ref().filter(|_| x.len != 0).map(rel::sha_short);
                 j.key("sha256").opt(sha.as_deref());
                 j.key("kib").num(x.len / 1024);
             });
