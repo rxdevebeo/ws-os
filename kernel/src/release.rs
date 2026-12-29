@@ -3155,7 +3155,7 @@ pub async fn set_held(
         Some(m) => crate::configs::accept(m, w.section(wsos_manifest::configs::SECTION), config)?,
         None => crate::configs::Verdict::default(),
     };
-    crate::configs::adopt(&mut configs).await?;
+    crate::configs::fits(&configs)?;
     // Что новый манифест меняет в правах — в ответ и журнал (аудит
     // 2026-12-14, п. 3.4: раньше `release set` молчал).
     let rights = manifest_diff(RUNNING_PARTS.lock().0, w.section("manifest"));
@@ -3246,13 +3246,17 @@ pub async fn set_held(
             ))
         })?;
     }
-    // Своей задачей: записанному выпуску нужен и срок (`arm_expiry`).
-    detached(async move {
+    // Своей задачей: записанному выпуску нужен и срок (`arm_expiry`). Выбор
+    // конфигов — вместе с заголовком: отказ прежних правок не трогает.
+    let configs = detached(async move {
         let turn = CHANGE.lock().await;
+        let adopted = crate::configs::adopt(&mut configs).await?;
         let mut g = STATE.lock();
-        let st = g
-            .as_mut()
-            .ok_or_else(|| Code::NoRelease.with("releases are off"))?;
+        let Some(st) = g.as_mut() else {
+            drop(g);
+            adopted.undo().await;
+            return Err(Code::NoRelease.with("releases are off"));
+        };
         let old = st.header.clone();
         st.header.stored(slot, len, &full_id, sha256);
         // Той же записью: отдельная могла бы не удаться, и проба осталась бы
@@ -3260,10 +3264,13 @@ pub async fn set_held(
         st.header.trial_hold = hold;
         st.header.slots[usize::from(slot)].floors = Some(floors);
         drop(g);
-        save_header(&turn, old).await?;
+        if let Err(e) = save_header(&turn, old).await {
+            adopted.undo().await;
+            return Err(e.into());
+        }
         learn(sha256, signer, kernel, floors, fit);
         arm_expiry(slot);
-        Ok::<_, Refusal>(())
+        Ok::<_, Refusal>(configs)
     })
     .await?;
     let config_note = &configs.note;

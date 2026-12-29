@@ -276,6 +276,27 @@ fn section_of_the_bundle() {
 }
 
 #[test]
+fn a_choice_is_taken_back_and_later_edits_stay() {
+    let own = |t| edit("/app/my.cnf", t, Some(t));
+    let before = vec![own("a"), own("b"), own("c"), own("d")];
+    // Пятая запись о файле вытесняет самую старую, а выбор — прежнюю правку.
+    let mut after = before.clone();
+    put_free(&mut after, own("e")).unwrap();
+    put_free(&mut after, edit("/app/my.cnf", "b", None)).unwrap();
+    assert!(!after.contains(&own("a")) && !after.contains(&own("b")));
+    let mut entries = after.clone();
+    take_back(&mut entries, &before, &after);
+    assert_eq!(entries, before);
+    // Пока выпуск писался, поправили другой файл и один из этих.
+    let mut entries = after.clone();
+    let (other, mine) = (edit("/app/extra.cnf", "x", Some("y")), edit("/app/my.cnf", "c", Some("new")));
+    put_free(&mut entries, other.clone()).unwrap();
+    put_free(&mut entries, mine.clone()).unwrap();
+    take_back(&mut entries, &before, &after);
+    assert_eq!(entries, [own("a"), own("b"), own("d"), other, mine]);
+}
+
+#[test]
 fn check_output_is_bounded_and_searched_whole() {
     let mut r = Report::new(Some("[ERROR]".into()));
     r.line(true, b"2026 [ERROR] bad value");

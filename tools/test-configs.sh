@@ -176,6 +176,19 @@ out=$(console release rollback) || fail "rollback: $out"
 answers "edited 1"
 echo "ok   --config keep, config reset и откат: у выпуска своя правка"
 
+# Отказ после разбора выпуска (его базы на сервере нет) выбора не записывает.
+cp -r "$work/base" "$work/base2"
+echo other >"$work/base2/other"
+mkdir -p "$work/refused/app"
+cp "$work"/v2/* "$work/refused/app/"
+tools/wsos bundle "$work/refused.img" --rootfs "$work/refused" --base "$work/base2" --manifest "$work/m.toml" >/dev/null || fail "bundle"
+tools/wsos sign "$work/refused.img" --key "$work/release" --namespace wsos-release >/dev/null || fail "sign"
+out=$(cat "$work/refused.img.sig" "$work/refused.img" | as client release set --config release 2>&1) && fail "выпуск без базы принят: $out"
+[[ $out == *"is not on the server"* ]] || fail "отказ не из-за базы: $out"
+out=$(deploy deploy v2) && fail "отказанный выпуск решил за владельца: $out"
+[[ $out == *"web /app/web.conf"* ]] || fail "конфликт после отказа: $out"
+echo "ok   отказанный release set прежних решений не меняет"
+
 kill "$qemu"
 wait "$qemu" 2>/dev/null || true
 mv "$log" "$log.boot1"

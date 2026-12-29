@@ -474,7 +474,7 @@ pub async fn apply_held(
         )));
     }
     let accepted = match crate::configs::accept_live(target, generation, config) {
-        Ok(mut v) => crate::configs::adopt(&mut v).await,
+        Ok(mut v) => crate::configs::adopt(&mut v).await.map(|_| ()),
         Err(e) => Err(e),
     };
     if let Err(e) = accepted {

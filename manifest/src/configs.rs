@@ -198,6 +198,27 @@ pub fn put(
     Ok(())
 }
 
+/// Отменяет [`put`], который из `before` сделал `after`: поставленное уходит,
+/// вытесненное возвращается. Изменённое с тех пор остаётся.
+pub fn take_back(entries: &mut Vec<Edit>, before: &[Edit], after: &[Edit]) {
+    if entries == after {
+        *entries = before.to_vec();
+        return;
+    }
+    entries.retain(|e| before.contains(e) || !after.contains(e));
+    // Порядок — старшинство записей: вытесненное становится на своё место.
+    for (i, old) in before.iter().enumerate() {
+        let known = |e: &Edit| e.about(&old.program, &old.path) && e.base == old.base;
+        if after.contains(old) || entries.iter().any(known) {
+            continue;
+        }
+        let next = before[i + 1..].iter().find_map(|n| entries.iter().position(|e| e == n));
+        let first_new = entries.iter().position(|e| !before.contains(e));
+        let at = next.or(first_new).unwrap_or(entries.len());
+        entries.insert(at, old.clone());
+    }
+}
+
 fn put_one(
     next: &mut Vec<Edit>,
     new: Edit,

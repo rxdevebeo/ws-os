@@ -567,26 +567,67 @@ pub fn accept_live(
     verdict(&configs::outlook(&entries, &now(), sha), choice)
 }
 
-/// Записывает выбор: он относится к файлам нового выпуска и на работающий
-/// не влияет. Всё или, при ошибке, ничего; не записалось на том — в `note`.
-pub async fn adopt(v: &mut Verdict) -> Result<(), Refusal> {
-    if v.edits.is_empty() {
-        return Ok(());
-    }
+/// Записи и их возврат после неудачного перезапуска ([`BEFORE`]).
+type Books = (Vec<Edit>, Vec<(String, Vec<Edit>)>);
+
+/// Записи с выбором. Возврат после неудачного перезапуска его не отменяет.
+fn chosen((mut entries, mut back): Books, v: &Verdict) -> Result<Books, Refusal> {
     let in_use = in_use();
     let failed = |e| Code::Failed.with(e);
-    {
-        let mut entries = ENTRIES.lock();
-        let mut before = BEFORE.lock();
-        let mut next = entries.clone();
-        configs::put(&mut next, v.edits.iter().cloned(), &in_use).map_err(failed)?;
-        // Возврат после неудачного перезапуска выбора не отменяет.
-        let mut back = before.clone();
-        for (program, kept) in &mut back {
-            let mine = v.edits.iter().filter(|e| e.program == *program).cloned();
-            configs::put(kept, mine, &in_use).map_err(failed)?;
+    configs::put(&mut entries, v.edits.iter().cloned(), &in_use).map_err(failed)?;
+    for (program, kept) in &mut back {
+        let mine = v.edits.iter().filter(|e| e.program == *program).cloned();
+        configs::put(kept, mine, &in_use).map_err(failed)?;
+    }
+    Ok((entries, back))
+}
+
+/// Поместится ли выбор: до записи выпуска, ничего не меняя.
+pub fn fits(v: &Verdict) -> Result<(), Refusal> {
+    let books = (ENTRIES.lock().clone(), BEFORE.lock().clone());
+    chosen(books, v).map(|_| ())
+}
+
+/// Сделанное [`adopt`]: выпуск не записался — [`Adopted::undo`].
+pub struct Adopted {
+    before: Books,
+    after: Books,
+}
+
+impl Adopted {
+    pub async fn undo(self) {
+        if self.before == self.after {
+            return;
         }
-        (*entries, *before) = (next, back);
+        {
+            let mut entries = ENTRIES.lock();
+            configs::take_back(&mut entries, &self.before.0, &self.after.0);
+            for (program, kept) in BEFORE.lock().iter_mut() {
+                let of = |books: &Books| {
+                    let own = books.1.iter().find(|(p, _)| p == program);
+                    own.map_or_else(Vec::new, |(_, kept)| kept.clone())
+                };
+                configs::take_back(kept, &of(&self.before), &of(&self.after));
+            }
+        }
+        let saved = save().await;
+        log!("config", "the release is not stored, its choice is taken back: {saved}");
+    }
+}
+
+/// Записывает выбор: он относится к файлам нового выпуска и на работающий
+/// не влияет. Всё или, при ошибке, ничего; не записалось на том — в `note`.
+pub async fn adopt(v: &mut Verdict) -> Result<Adopted, Refusal> {
+    let adopted = {
+        let mut entries = ENTRIES.lock();
+        let mut back = BEFORE.lock();
+        let before = (entries.clone(), back.clone());
+        let after = chosen(before.clone(), v)?;
+        (*entries, *back) = after.clone();
+        Adopted { before, after }
+    };
+    if v.edits.is_empty() {
+        return Ok(adopted);
     }
     crate::audit::record("config", v.note.trim_end());
     let saved = save().await;
@@ -594,5 +635,5 @@ pub async fn adopt(v: &mut Verdict) -> Result<(), Refusal> {
     if crate::volume::unsaved(FILE) || !crate::volume::mounted() {
         let _ = writeln!(v.note, "config: this choice is {saved}");
     }
-    Ok(())
+    Ok(adopted)
 }
