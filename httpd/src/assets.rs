@@ -149,7 +149,7 @@ impl Asset {
         let mut sha = Sha256::new();
         let mut part = alloc::vec![0; HASH_STEP.min(self.len as usize + 1)];
         loop {
-            let n = wsos_userland::read(self.file.0 as usize, &mut part);
+            let n = sys::read(self.file.0, &mut part);
             match usize::try_from(n).ok()? {
                 0 => break,
                 n => sha.update(&part[..n]),

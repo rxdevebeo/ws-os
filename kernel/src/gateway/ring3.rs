@@ -302,15 +302,28 @@ pub fn transfer(
     copy: &mut dyn FnMut(&mut [u8]) -> bool,
 ) -> Option<i64> {
     let file = proc.files.lock().get(fd);
-    let Some(files::FileKind::Socket(socket)) = file.as_ref().map(|f| &f.kind) else {
-        return Some(-EBADF);
+    let file = file.as_ref();
+    let socket = match file.map(|f| &f.kind) {
+        Some(files::FileKind::Socket(socket)) => Some(socket),
+        // Файл выпуска: процесс считает его тег.
+        Some(files::FileKind::Data(files::Data::Asset(_))) if read => None,
+        _ => return Some(-EBADF),
     };
-    socket.client_moved();
+    if let Some(socket) = socket {
+        socket.client_moved();
+    }
     let mut buffer = SLOTS[proc.http_slot()].buffer.lock();
     if buffer.is_empty() {
         *buffer = crate::memory::try_zeroed(ring3::MAX_IO)?;
     }
     let data = &mut buffer[..len.min(ring3::MAX_IO)];
+    let Some(socket) = socket else {
+        let n = match files::read_into(file?, data, None) {
+            Ok(n) => n,
+            Err(e) => return Some(e),
+        };
+        return Some(if copy(&mut data[..n]) { n as i64 } else { -EFAULT });
+    };
     // Замок — на всю передачу: ответы и запросы видны в том порядке, в каком
     // шли по каналу.
     let mut seen = socket.link().and_then(|l| l.watch.as_ref()).map(|w| w.seen.lock());
