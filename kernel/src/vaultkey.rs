@@ -164,6 +164,11 @@ fn start() {
         (None, Ok(_)) if volume::sealed_by_another() => {
             lock("the file with its copies is lost (only vault reset helps)");
         }
+        // Стёртый или чужой том на машине, где ключ уже был: новый ключ сделал
+        // бы вид, что так и надо.
+        (None, Ok(_)) if matches!(volume::read_count(), Ok(Some(_))) => {
+            lock("this TPM has kept a vault key before, and the volume has none: it was erased or replaced (only vault reset helps)");
+        }
         (None, Ok(values)) => match create(&values) {
             Ok(()) => {}
             Err(e) => image(alloc::format!("the TPM cannot be used: {e}")),
@@ -174,10 +179,17 @@ fn start() {
             match measured.map_err(String::from).and_then(|v| open(&file, &v)) {
                 Ok(key) => {
                     set(Mode::Open, Some(key), "");
+                    if let Err(why) = volume::check_fresh() {
+                        lock(alloc::format!("its system files are not the last ones: {why}"));
+                        return;
+                    }
                     log!("vault", "the vault key is unsealed by the TPM");
                     executor::spawn(settle(Settle::Boot));
                 }
-                Err(why) => lock(why),
+                Err(why) => {
+                    let _ = volume::read_count();
+                    lock(why);
+                }
             }
         }
     }
@@ -598,14 +610,15 @@ pub async fn recover(text: &str, session: Option<[u8; 32]>) -> Result<String, Re
         };
         activate(session).await;
         crate::audit::record("vault-key", "opened with the spare key");
+        let look = "check who may log in and what is forbidden: ssh HOST keys, quarantine, release\n";
         log!("vault", "the vault key is opened with the spare key");
         Ok(if let Some(gap) = gap.filter(|_| sealed) {
-            alloc::format!("the vault key is open and sealed again, but {gap}\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n")
+            alloc::format!("the vault key is open and sealed again, but {gap}\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n{look}")
         } else if sealed {
-            String::from("the vault key is open and sealed again for this image and its releases\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n")
+            alloc::format!("the vault key is open and sealed again for this image and its releases\nthe secrets are in effect; the host key of SSH comes back with the next reboot\n{look}")
         } else {
             let why = tpm::measured().err().unwrap_or("the reason is in the log");
-            alloc::format!("the vault key is open until the reboot: it is not sealed ({why})\nthe secrets are in effect\n")
+            alloc::format!("the vault key is open until the reboot: it is not sealed ({why})\nthe secrets are in effect\n{look}")
         })
     })
     .await
@@ -709,6 +722,8 @@ pub fn unverified(name: &str, data: Vec<u8>) -> Option<Vec<u8>> {
 /// Программы, ждущие секретов, запускаются сами. Сделанное с консоли, пока
 /// машина была заперта, остаётся и пишется на том.
 async fn activate(owner: Option<[u8; 32]>) {
+    // Владелец открыл ключ сам: том принят таким, какой он есть.
+    volume::number(true).await;
     crate::ssh::reload_keys(owner);
     OPENING.store(false, Ordering::Release);
     if crate::keys::unsaved()
@@ -835,6 +850,9 @@ pub fn text() -> String {
             let _ = writeln!(t, "{e}");
         }
         _ => {}
+    }
+    if mode() == Mode::Open {
+        t.push_str(&volume::count_text());
     }
     if locked() {
         t.push_str(

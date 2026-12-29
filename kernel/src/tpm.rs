@@ -362,6 +362,20 @@ impl wsos_tpm::Transport for Bus {
     }
 }
 
+/// Счётчик состояний тома ([`wsos_tpm::count`]).
+pub async fn count() -> Result<wsos_tpm::Count, String> {
+    wsos_tpm::count(&bus().await?).await
+}
+
+/// Увеличивает счётчик, а нет его — создаёт; возвращает новое значение.
+pub async fn advance() -> Result<u64, String> {
+    let bus = bus().await?;
+    if wsos_tpm::count(&bus).await? == wsos_tpm::Count::Absent {
+        wsos_tpm::make_counter(&bus).await?;
+    }
+    wsos_tpm::advance(&bus).await
+}
+
 /// Загрузчик, Secure Boot, образ и ядро выпуска в регистрах TPM — значения
 /// политики [`wsos_tpm::PCRS`]. `Err` — почему запечатать под них нельзя.
 pub fn measured() -> Result<[[u8; 32]; 4], &'static str> {

@@ -264,6 +264,109 @@ pub async fn opened(open: impl FnOnce()) {
     check_listed(false);
 }
 
+/// Значение счётчика TPM; `None` — счётчик ещё не заведён или его не будет.
+static COUNT: IrqMutex<Option<u64>> = IrqMutex::new("volume counter", None);
+
+fn hash(data: &[u8]) -> listed::Hash {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).into()
+}
+
+/// Читает счётчик TPM: помнит ли он уже какой-нибудь том.
+pub fn read_count() -> Result<Option<u64>, String> {
+    let count = match crate::tpm::block_on(crate::tpm::count())? {
+        wsos_tpm::Count::At(n) => Some(n),
+        _ => None,
+    };
+    *COUNT.lock() = count;
+    Ok(count)
+}
+
+/// Последнее ли состояние тома смонтировано ([`listed::fresh`]). Зовётся, когда
+/// ключ подписи открыт.
+pub fn check_fresh() -> Result<(), String> {
+    let count = read_count()?;
+    let listed = kernel_file(listed::FILE).and_then(|t| listed::Listed::parse(&t));
+    listed::fresh(listed.as_ref(), count, |n| kernel_file(n).map(|t| hash(&t)))
+}
+
+/// Заводит счётчик состояний или догоняет его; `accept` — владелец принял
+/// нынешнее содержимое тома, какой бы номер на нём ни был. Не вышло — том
+/// остаётся без номера или с прежним, это скажет лог.
+pub async fn number(accept: bool) {
+    if !mounted() || !crate::vaultkey::follows_kernels() {
+        return;
+    }
+    let _turn = KERNEL_WRITES.lock().await;
+    if let Err(why) = number_held(accept).await {
+        log!("volume", "WARNING: the TPM does not keep the state of the volume, an older copy of its system files would not be noticed: {why}");
+    }
+}
+
+async fn number_held(accept: bool) -> Result<(), String> {
+    let written = |e: i64| alloc::format!("the volume is not written (error {e})");
+    let now = LISTED.lock().clone().and_then(|l| l.number);
+    let known = *COUNT.lock();
+    if let (false, Some(count), Some(listed::Number::At(n))) = (accept, known, now) {
+        // Питание пропало между томом и счётчиком.
+        if n != count {
+            advance_to(n).await;
+        }
+        return Ok(());
+    }
+    let count = match crate::tpm::count().await? {
+        wsos_tpm::Count::At(n) => n,
+        _ => {
+            // Том должен знать о счётчике раньше, чем у того появится
+            // значение: иначе обрыв между ними запер бы машину.
+            let mut list = LISTED.lock().clone().unwrap_or_default();
+            list.number = Some(listed::Number::Pending);
+            put_with(Vec::new(), Some(list)).await.map_err(written)?;
+            crate::tpm::advance().await?
+        }
+    };
+    *COUNT.lock() = Some(count);
+    let list = listing(&[], true).ok_or("no list")?;
+    put_with(Vec::new(), Some(list)).await.map_err(written)?;
+    advance_to(count + 1).await;
+    log!("volume", "the TPM remembers the state of the system files from now on");
+    Ok(())
+}
+
+/// Список с номером `n` на диске: счётчик — за ним. Зовётся под очередью
+/// [`KERNEL_WRITES`].
+async fn advance_to(n: u64) {
+    let count = match crate::tpm::advance().await {
+        Ok(count) => count,
+        // Номер на диске впереди на единицу — годное состояние, а следующая
+        // запись возьмёт его же.
+        Err(why) => {
+            log!("volume", "WARNING: the counter in the TPM is not advanced: {why}");
+            return;
+        }
+    };
+    *COUNT.lock() = Some(count);
+    if count == n {
+        return;
+    }
+    // Счётчик двигал кто-то ещё.
+    let list = LISTED.lock().clone();
+    if let Some(mut list) = list {
+        list.number = Some(listed::Number::At(count));
+        if let Err(e) = put_with(Vec::new(), Some(list)).await {
+            log!("volume", "WARNING: the state number is not written to the volume (error {e})");
+        }
+    }
+}
+
+/// Строка команды `vault`.
+pub fn count_text() -> String {
+    match *COUNT.lock() {
+        Some(n) => alloc::format!("the TPM remembers state {n} of the system files: an older copy of the volume locks the key\n"),
+        None => String::from("the TPM does not remember the state of the volume yet (it starts when the boot is confirmed)\n"),
+    }
+}
+
 /// Почему программам нельзя запускаться: пропали запреты с тома.
 pub fn lost_refusal() -> Option<String> {
     let lost = LOST.lock();
@@ -295,9 +398,9 @@ pub async fn accept_lost() -> Result<(), i64> {
     r
 }
 
-/// Список вместе с файлами `new`, которые сейчас пишутся; `None` — в нём уже
-/// всё есть.
-fn listing(new: &[&str]) -> Option<listed::Listed> {
+/// Список вместе с файлами `new`, которые сейчас пишутся (имя и хеш); `None` — в
+/// нём уже всё есть, если не `anyway`.
+fn listing(new: &[(&str, listed::Hash)], anyway: bool) -> Option<listed::Listed> {
     let old = LISTED.lock().clone();
     let mut list = old.clone().unwrap_or_default();
     list.set_reset(reset_mark(), |n| kernel_file(n).is_some());
@@ -305,13 +408,55 @@ fn listing(new: &[&str]) -> Option<listed::Listed> {
         let names: Vec<String> = KERNEL_FILES.lock().iter().map(|(n, _)| n.clone()).collect();
         list.add(names.iter().map(String::as_str).filter(|n| !unsigned(n) && kernel_file(n).is_some()));
     }
-    list.add(new.iter().copied().filter(|n| !unsigned(n)));
-    (old.as_ref() != Some(&list)).then_some(list)
+    list.add(new.iter().map(|(n, _)| *n).filter(|n| !unsigned(n)));
+    if let Some(count) = *COUNT.lock() {
+        list.mark(|name| match new.iter().find(|(n, _)| *n == name) {
+            Some((_, hash)) => Some(*hash),
+            None => kernel_file(name).map(|t| hash(&t)),
+        });
+        let same = old.as_ref().is_some_and(|old| old.number.is_some() && {
+            list.number = old.number;
+            *old == list
+        });
+        list.number = Some(listed::Number::At(count + 1));
+        return (anyway || !same).then_some(list);
+    }
+    (anyway || old.as_ref() != Some(&list)).then_some(list)
+}
+
+/// Добавляет к подписанным файлам `system`, которые заменит загрузка архива,
+/// список с ними. Зовётся под очередью [`KERNEL_WRITES`], до [`listed_now`].
+fn listing_with(
+    system: &mut Vec<(String, Arc<MemFile>)>,
+) -> Result<Option<listed::Listed>, i64> {
+    let new = system.iter().map(|(name, file)| {
+        let mut data = alloc::vec![0u8; file.len() as usize];
+        let n = file.read_at(0, &mut data);
+        data.truncate(n);
+        cut_seal(&mut data);
+        (name.as_str(), hash(&data))
+    });
+    let Some(list) = listing(&new.collect::<Vec<_>>(), false) else {
+        return Ok(None);
+    };
+    let mut text = list.render().into_bytes();
+    seal(listed::FILE, &mut text);
+    system.push((String::from(listed::FILE), MemFile::new(&text)?));
+    Ok(Some(list))
+}
+
+/// Список с диска — уже этот: счётчик TPM за ним.
+async fn listed_now(list: listed::Listed) {
+    let number = list.number;
+    *LISTED.lock() = Some(list);
+    if let Some(listed::Number::At(n)) = number {
+        advance_to(n).await;
+    }
 }
 
 /// Ставит список в память: на диск он попадёт с ближайшей фиксацией.
 pub fn place_listing() -> Result<(), i64> {
-    let Some(list) = listing(&[]) else { return Ok(()) };
+    let Some(list) = listing(&[], false) else { return Ok(()) };
     let mut text = list.render().into_bytes();
     seal(listed::FILE, &mut text);
     place_kernel_file(listed::FILE, &text)
@@ -331,7 +476,7 @@ pub fn sealed_by_another() -> bool {
 
 /// Строки списка для файла счётчика загрузок: вторая копия.
 pub fn listed_text() -> String {
-    LISTED.lock().as_ref().map(listed::Listed::render).unwrap_or_default()
+    LISTED.lock().as_ref().map(listed::Listed::render_names).unwrap_or_default()
 }
 
 /// Подпись служебного файла в его конце: метка и HMAC-SHA256 имени и
@@ -339,8 +484,9 @@ pub fn listed_text() -> String {
 /// целости, а не о том, кто писал: без подписи строка `add ssh-ed25519 …`,
 /// дописанная в `.wsos/keys` на диске, давала вход администратора (аудит 21
 /// декабря 2026, У-2). Старую подписанную версию (снимок диска) подпись не
-/// отличает. Без `vault/key` подписывать нечем: файлы — как есть; если ключ
-/// заперт — только запреты из них (`vaultkey::unverified`).
+/// отличает, её замечает счётчик TPM ([`check_fresh`]). Без `vault/key`
+/// подписывать нечем: файлы — как есть; если ключ заперт — только запреты из
+/// них (`vaultkey::unverified`).
 const SEAL: &[u8; 8] = b"\nWSOSig1";
 const SEAL_LEN: usize = SEAL.len() + 32;
 
@@ -493,6 +639,12 @@ pub async fn restart_kernel_files(
     let mut new = Vec::new();
     let mut list = listed::Listed { reset: reset_mark(), ..listed::Listed::default() };
     list.add(kept.iter().map(|(name, _)| *name));
+    let count = *COUNT.lock();
+    let number = count.filter(|_| copies.is_some()).map(|n| n + 1);
+    if number.is_some() {
+        list.mark(|name| kept.iter().find(|(n, _)| *n == name).map(|(_, data)| hash(data)));
+        list.number = number.map(listed::Number::At);
+    }
     let mut index = list.render().into_bytes();
     seal(listed::FILE, &mut index);
     new.push((String::from(listed::FILE), MemFile::new(&index).map_err(|_| -12)?));
@@ -520,6 +672,9 @@ pub async fn restart_kernel_files(
         REFUSED.lock().clear();
         *LISTED.lock() = Some(list);
         *LOST.lock() = listed::Lost::default();
+        if let Some(n) = number {
+            advance_to(n).await;
+        }
     }
     r
 }
@@ -537,12 +692,28 @@ async fn replace_kernel_files(data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
     }
 }
 
-async fn put_kernel_files(mut data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
+async fn put_kernel_files(data: Vec<(&str, Vec<u8>)>) -> Result<(), i64> {
     // Запертой машине список подписать нечем.
     let list = match crate::vaultkey::locked() {
         true => None,
-        false => listing(&data.iter().map(|(name, _)| *name).collect::<Vec<_>>()),
+        false => {
+            let new: Vec<_> = data.iter().map(|(name, data)| (*name, hash(data))).collect();
+            listing(&new, false)
+        }
     };
+    let number = list.as_ref().and_then(|l| l.number);
+    put_with(data, list).await?;
+    if let Some(listed::Number::At(n)) = number {
+        advance_to(n).await;
+    }
+    Ok(())
+}
+
+/// Пишет файлы и вместе с ними список `list`.
+async fn put_with(
+    mut data: Vec<(&str, Vec<u8>)>,
+    list: Option<listed::Listed>,
+) -> Result<(), i64> {
     if let Some(list) = &list {
         data.push((listed::FILE, list.render().into_bytes()));
     }

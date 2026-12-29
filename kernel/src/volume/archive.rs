@@ -1048,6 +1048,15 @@ async fn replace_stopped(
     // Данные из копии не снимают карантин и не возвращают его.
     let mut system = staged.system;
     system.retain(|(name, _)| *name != crate::quarantine::FILE);
+    // Список записанных файлов и его номер — той же фиксацией, что и они.
+    let writes = match system.is_empty() {
+        true => None,
+        false => Some(super::KERNEL_WRITES.lock().await),
+    };
+    let list = match &writes {
+        Some(_) => super::listing_with(&mut system).map_err(|_| no_memory())?,
+        None => None,
+    };
     // Дерево и служебные файлы меняются между фиксациями: на диске — либо
     // прежнее, либо всё новое.
     let turn = super::commit::hold().await;
@@ -1103,6 +1112,10 @@ async fn replace_stopped(
             format!("the volume cannot be committed (error {e})")
         });
     }
+    if let Some(list) = list {
+        super::listed_now(list).await;
+    }
+    drop(writes);
     Ok(text)
 }
 

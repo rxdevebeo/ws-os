@@ -160,12 +160,23 @@ open with it: delete them. The commands are in
 While the key is locked, the server works without secrets and nobody can add a login key.
 What you forbade still holds: revoked keys do not log in, and a FIDO2 key with
 `pin=required` still needs its PIN.
-`ssh HOST vault` names the reason.
+`ssh HOST vault` names the reason. Besides a new image and a moved disk, these lock it:
+
+- **The volume is not the last one.** From the first confirmed boot the TPM counts the
+  changes of revoked keys, login keys, quarantine, accepted releases and version floors.
+  An older copy of the volume, for example a disk snapshot of the provider, does not match.
+  If you returned the copy yourself, enter the spare key. Then check `ssh HOST keys` and
+  `ssh HOST quarantine`: what you revoked after that copy was made is allowed again.
+- **The volume is empty**, but this TPM has already kept a key. If you attached a new disk
+  yourself, run `ssh HOST vault reset confirm` and send the secrets again.
+- **An older kernel without this counter** ran after it and changed those files.
 
 If the list of revoked keys is damaged and the image has login keys, `vault recover` keeps
 only the key you logged in with. Add the others again. If the quarantine or the revoked
 release keys are damaged, programs that wait for secrets do not start until you accept the
 loss: `ssh HOST boot clear --lost`.
+
+The counter does not cover secrets, environment and access rules set from the console.
 
 This has been tested with a virtual TPM in Google Cloud and in QEMU. Hetzner Cloud
 has no TPM: there the secrets are in the image.

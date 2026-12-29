@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::task::{Context, Poll, Waker};
-use wsos_tpm::{Transport, policy, release_pcr, seal, unseal};
+use wsos_tpm::{Count, Transport, advance, count, make_counter, policy, release_pcr, seal, unseal};
 
 struct Tpm {
     child: Child,
@@ -49,6 +49,18 @@ impl Tpm {
             wire: RefCell::default(),
             spoil: Cell::new(0),
         }
+    }
+
+    /// Удаляет счётчик, как это сделала бы чужая система на этой машине.
+    fn undefine(&self) {
+        let mut c = vec![0x80, 2];
+        c.extend((10 + 8 + 13u32).to_be_bytes());
+        c.extend(0x122u32.to_be_bytes());
+        c.extend(0x4000_0001u32.to_be_bytes());
+        c.extend(0x0180_5753u32.to_be_bytes());
+        c.extend([0, 0, 0, 9, 0x40, 0, 0, 9, 0, 0, 0, 0, 0]);
+        let answer = wait(self.exchange(&c, false)).unwrap();
+        assert_eq!(answer[6..10], [0; 4]);
     }
 
     /// Дополняет PCR событием и возвращает его новое значение.
@@ -112,14 +124,44 @@ fn sha(parts: &[&[u8]]) -> [u8; 32] {
     h.finalize().into()
 }
 
-#[test]
-fn seals_and_unseals() {
-    let Ok(swtpm) = std::env::var("SWTPM") else {
+fn swtpm() -> Option<String> {
+    let path = std::env::var("SWTPM").ok();
+    if path.is_none() {
         let required = std::env::var("REQUIRE_TPM").is_ok_and(|v| v == "1");
         assert!(!required, "REQUIRE_TPM=1, а SWTPM не задан");
         eprintln!("пропущен: нет SWTPM");
-        return;
-    };
+    }
+    path
+}
+
+/// Счётчик переживает перезагрузку, а удалённый и созданный заново не
+/// возвращается к прежним значениям.
+#[test]
+fn the_counter_never_goes_back() {
+    let Some(swtpm) = swtpm() else { return };
+    let base = std::env::temp_dir().join(format!("wsos-tpm-count-{}", std::process::id()));
+    let tpm = Tpm::start(&swtpm, &base);
+    assert_eq!(wait(count(&tpm)), Ok(Count::Absent));
+    assert!(wait(advance(&tpm)).is_err());
+    wait(make_counter(&tpm)).unwrap();
+    assert_eq!(wait(count(&tpm)), Ok(Count::Unused));
+    let first = wait(advance(&tpm)).unwrap();
+    assert_eq!(wait(advance(&tpm)), Ok(first + 1));
+    assert_eq!(wait(count(&tpm)), Ok(Count::At(first + 1)));
+    drop(tpm);
+    let tpm = Tpm::start(&swtpm, &base);
+    assert_eq!(wait(count(&tpm)), Ok(Count::At(first + 1)));
+    tpm.undefine();
+    assert_eq!(wait(count(&tpm)), Ok(Count::Absent));
+    wait(make_counter(&tpm)).unwrap();
+    assert!(wait(advance(&tpm)).unwrap() > first + 1);
+    drop(tpm);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn seals_and_unseals() {
+    let Some(swtpm) = swtpm() else { return };
     let base = std::env::temp_dir().join(format!("wsos-tpm-{}", std::process::id()));
     let secret = *b"0123456789abcdef-vault-key-value";
     let zero = [0; 32];

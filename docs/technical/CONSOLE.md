@@ -180,7 +180,7 @@ or programs: only names from the manifest and words of the kernel.
 | `volume-error` | The volume does not save data: the disk reports errors or is detached; programs get an error from `fsync` |
 | `not-saved` | Changes from the console (quarantine, rules, settings, keys) are in effect but not on the data volume, so they last until the reboot: repeat the command. Also a quarantine on a machine without a volume |
 | `db-rolled-back`, `files-rolled-back` | The newest state of `/db` or `/files` was damaged and the previous one is mounted: the last commit is lost |
-| `vault-locked` | The vault key did not open: no secrets, TLS, console settings or `key add` until `vault recover` |
+| `vault-locked` | The vault key did not open, or the volume is older than the TPM remembers: no secrets, TLS, console settings or `key add` until `vault recover` |
 | `tpm-required` | The manifest has `tpm = "required"` and the key is not sealed: programs are not started |
 | `trial-held` | The trial waits for the owner and will not confirm itself: the profile or `outbound` was violated, a program that crashed before the release crashes again, or the release is unhealthy and `--hold` is set ([OPERATIONS.md](OPERATIONS.md#a-captured-program-keeps-a-release-from-being-confirmed)) |
 

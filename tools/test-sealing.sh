@@ -16,12 +16,15 @@
 #   lost      на томе испорчен служебный файл с запретами (карантин): ядро
 #             помнит, что записало его, и программ не запускает, пока
 #             администратор не примет потерю (boot clear --lost);
+#   rollback  диск тома заменён прежней копией: машина заперта, запасной ключ
+#             принимает том; пропал список отзывов — остаётся только ключ
+#             владельца; стёртый том не сходит за первую загрузку;
 #   pin       запертая машина помнит, что ключ FIDO2 образа принимается только
 #             с PIN;
 #   none      без TPM ключ не запечатан, и status это говорит; tpm =
 #             "required" не даёт программам запуститься.
 #   PARTS     какие части выполнить (все; каждая следующая продолжает прежнюю,
-#             lost, pin и none — сами по себе)
+#             lost, rollback, pin и none — сами по себе)
 # Обрывы — в паузах ядра с фичей seal-cut-test: QEMU убивают, и на дисках
 # остаётся то, что ядро успело записать.
 #
@@ -32,7 +35,7 @@ command -v swtpm >/dev/null || { echo "skip sealing: нет swtpm"; exit 0; }
 source tools/env.sh
 source tools/qemu-server.sh
 source tools/swtpm.sh
-PARTS=${PARTS:-first release image lost pin none}
+PARTS=${PARTS:-first release image lost rollback pin none}
 # Отладочное ядро считает SHA-256 и подписи минутами.
 # Запечатывание — только при измеренной загрузке: UEFI, что бы ни стояло в окружении.
 export FIRMWARE=uefi PROFILE=${PROFILE:-release} WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 FEATURES=seal-cut-test
@@ -424,6 +427,92 @@ EOF
     wait_log "token: 11 bytes" 30 || fail "после принятой потери и перезагрузки: $(shown)"
     log_lacks "is lost or changed" || fail "потеря не принята насовсем"
     echo "ok   испорченный файл карантина: программы ждут администратора, boot clear --lost запускает их"
+fi
+
+if part rollback; then
+    off
+    stop_tpm
+    start_tpm "$work/tpm-rollback" || fail "swtpm: $(cat "$work/tpm-rollback/log")"
+    rm -f "$DATA_DISK" "$RELEASE_DISK"
+    truncate -s 160M "$DATA_DISK"
+    truncate -s 160M "$RELEASE_DISK"
+    image=$work/one.img
+    del_key() {
+        out=$(console key del "$(ssh-keygen -lf "$keys/$1.pub" | cut -d' ' -f2)") || fail "key del $1: $out"
+    }
+    counted() { grep -q "the TPM remembers state" <<<"$(console vault)"; }
+    boot
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    out=$(run_ssh secret set app token <<<"first-value") || fail "secret set: $out"
+    spare=$(console vault spare | head -1)
+    del_key other-tpm
+    out=$(console boot confirm) || fail "boot confirm: $out"
+    retry 30 counted || fail "счётчик не заведён: $(console vault)"
+    reboot
+    opened
+    off
+    cp --sparse=always "$DATA_DISK" "$work/old.img"
+    boot
+    opened
+    del_key revoked
+    reboot
+    opened
+    revoked "после перезагрузки"
+    echo "ok   счётчик TPM: обычные записи и перезагрузки машину не запирают"
+    off
+    cp --sparse=always "$work/old.img" "$DATA_DISK"
+    WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
+    wait_log "its system files are not the last ones: the volume is in state" 5 || fail "прежний том принят: $(shown)"
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    [[ $(state) == "locked True unhealthy" ]] || fail "status: $(state)"
+    log_lacks "token: " || fail "программа получила секрет с прежнего тома"
+    out=$(run_ssh vault recover <<<"$spare") || fail "vault recover: $out"
+    grep -q "check who may log in" <<<"$out" || fail "vault recover: $out"
+    wait_log "token: 11 bytes" 30 || fail "программа не дождалась ключа: $(shown)"
+    del_key revoked
+    reboot
+    opened
+    revoked "после принятого тома"
+    echo "ok   прежняя копия тома: машина заперта, запасной ключ владельца её принимает"
+
+    # Испорчены список отзывов и карантин, а образ другой: проверить том нечем.
+    out=$(console quarantine once) || fail "quarantine: $out"
+    off
+    SEAL=1 image two
+    python3 -I - "$DATA_DISK" <<'EOF' || fail "отзывов на диске нет"
+import re, sys
+disk = open(sys.argv[1], "r+b")
+found = [m.start() for m in re.finditer(rb"del ssh-ed25519 |once [0-9a-f]{12,64} [0-9]+", disk.read())]
+for at in found:
+    disk.seek(at)
+    disk.write(b"x")
+sys.exit(0 if found else 1)
+EOF
+    image=$work/two.img
+    WSOS_EXPECT_ERROR='ERROR: ' boot
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    [[ $(state) == "locked True unhealthy" ]] || fail "status: $(state)"
+    out=$(run_ssh vault recover <<<"$spare") || fail "vault recover: $out"
+    for k in revoked other-tpm locked; do revoked "список отзывов пропал" "$k"; done
+    for f in keys quarantine; do log_has "ERROR: .wsos/$f was written on this volume and is lost" || fail "о потере $f не сказано: $(shown)"; done
+    log_lacks "token: " || fail "программа запущена без списка карантина"
+    out=$(console boot clear --lost) || fail "boot clear --lost: $out"
+    wait_log "token: 11 bytes" 30 || fail "потеря принята, а программа не запущена: $(shown)"
+    reboot
+    opened
+    for k in revoked other-tpm locked; do revoked "список отзывов пропал, после перезагрузки" "$k"; done
+    echo "ok   список отзывов пропал: после запасного ключа входит только тот, кто его ввёл, а программы ждут boot clear --lost"
+
+    off
+    rm -f "$DATA_DISK"
+    truncate -s 160M "$DATA_DISK"
+    WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
+    wait_log "this TPM has kept a vault key before" 5 || fail "стёртый том сошёл за первую загрузку: $(shown)"
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    out=$(console vault reset confirm) || fail "vault reset confirm: $out"
+    reboot
+    opened
+    echo "ok   стёртый том: машина заперта, vault reset начинает заново"
 fi
 
 if part pin && ! python3 -c 'import cryptography' 2>/dev/null; then
