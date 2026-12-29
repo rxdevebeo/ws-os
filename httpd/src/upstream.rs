@@ -2,11 +2,11 @@
 
 use crate::io::Conn;
 use crate::{clock, sys};
-use alloc::vec::Vec;
 use core::cell::Cell;
 use wsos_gateway::Upstream;
 use wsos_gateway::ring3::Op;
 use wsos_httpd::local::Local;
+use wsos_httpd::pool::Pool;
 
 /// Канал к экземпляру программы.
 pub struct Channel {
@@ -71,29 +71,17 @@ impl Upstream for Channel {
     }
 }
 
-struct Idle {
-    port: u16,
-    channel: Channel,
-    since: u64,
-}
-
-/// Свободные каналы, давние — впереди.
-static IDLE: Local<Vec<Idle>> = Local::new(Vec::new());
+static IDLE: Local<Pool<Channel>> = Local::new(Pool::new());
 
 /// Последний освободившийся канал к экземпляру; негодные по пути закрываются.
 pub fn take(port: u16, generation: u32, max_idle_us: u64) -> Option<Channel> {
     let now = clock::now_us();
     loop {
-        let found = {
-            let mut idle = IDLE.get();
-            let at = idle.iter().rposition(|i| i.port == port)?;
-            idle.remove(at)
-        };
-        if found.channel.generation == generation
-            && now.saturating_sub(found.since) < max_idle_us
-            && found.channel.conn.quiet()
+        let (channel, since) = IDLE.get().newest(port)?;
+        if channel.generation == generation
+            && now.saturating_sub(since) < max_idle_us
+            && channel.conn.quiet()
         {
-            let channel = found.channel;
             channel.before.set(channel.written.get());
             return Some(channel);
         }
@@ -105,23 +93,7 @@ pub fn put(port: u16, channel: Channel, limit: usize, max_idle_us: u64) {
     if !channel.conn.quiet() {
         return;
     }
-    let since = clock::now_us();
-    let mut idle = IDLE.get();
-    let stale = |i: &Idle| since.saturating_sub(i.since) >= max_idle_us;
-    let closed = if idle.first().is_some_and(stale) {
-        Some(idle.remove(0))
-    } else if idle.iter().filter(|i| i.port == port).count() >= limit {
-        let at = idle.iter().position(|i| i.port == port);
-        at.map(|at| idle.remove(at))
-    } else {
-        None
-    };
-    idle.push(Idle {
-        port,
-        channel,
-        since,
-    });
-    drop(idle);
+    let closed = IDLE.get().put(port, channel, clock::now_us(), limit, max_idle_us);
     drop(closed);
 }
 
@@ -132,28 +104,21 @@ pub fn put(port: u16, channel: Channel, limit: usize, max_idle_us: u64) {
 /// просыпается отдельно ради него. На стенде (загрузки 64 КиБ, 4 соединения)
 /// при 96 каналах 4,4 засыпания ядер на запрос, при 8 — 3,3.
 pub fn many(port: u16, limit: usize) -> bool {
-    IDLE.get().iter().filter(|i| i.port == port).count() >= (limit / 16).max(1)
+    IDLE.get().count(port) >= (limit / 16).max(1)
 }
 
 /// Самый давний свободный канал к экземпляру закрывается: программе не хватает
 /// памяти на новые соединения или свободных много ([`many`]).
 pub fn make_room(port: u16) {
-    let oldest = {
-        let mut idle = IDLE.get();
-        let at = idle.iter().position(|i| i.port == port);
-        at.map(|at| idle.remove(at))
-    };
+    let oldest = IDLE.get().oldest(port);
     drop(oldest);
 }
 
 /// Закрывает каналы экземпляра `port` или (0) выпуска `generation`.
 pub fn drain(port: u16, generation: u32) {
-    let closed: Vec<Idle> = IDLE
-        .get()
-        .extract_if(.., |i| match port {
-            0 => i.channel.generation == generation,
-            _ => i.port == port,
-        })
-        .collect();
+    let closed = IDLE.get().drain(|at, channel| match port {
+        0 => channel.generation == generation,
+        _ => at == port,
+    });
     drop(closed);
 }
