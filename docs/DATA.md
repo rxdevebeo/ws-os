@@ -289,7 +289,8 @@ files_count = 100000
   video and PDF work as usual. If the files are your own pages, turn it off with
   `files_sandbox = false`. A file that the program sends itself is not protected.
 - The gateway accepts bodies up to 64 MiB; raise `client_max_body_size` for larger
-  uploads.
+  uploads. Or let the browser send parts, see
+  [below](#large-uploads-that-continue).
 - A page with dozens of pictures can exceed 20 requests per second from one
   visitor: raise `gateway_rate_per_ip` and set `Cache-Control`.
 
@@ -297,6 +298,46 @@ Files that are edited in place and are large belong to `/db`. Up to 65,536 names
 fit there, and 90 % of the disk can be used. A path counts as one more name for
 each 256 bytes of its length. A machine with less than 1 GiB of memory holds fewer:
 16,384 with 256 MiB.
+
+### Large uploads that continue
+
+A video of a gigabyte from a phone rarely arrives in one piece. With the
+[tus](https://tus.io) protocol the browser asks how much has arrived and sends the
+rest, after a lost connection, a restart or a deploy. `/files` cannot append, so the
+unfinished file grows in `/db`, and the finished one goes to `/files`.
+
+A ready handler for Bun without packages is
+[userland/js/uploads.js](../userland/js/uploads.js). Copy it into the application and
+replace the function `who` with your login. The browser needs a client, such as
+`tus-js-client` or Uppy:
+
+```js
+new tus.Upload(file, {
+  endpoint: "/uploads",
+  chunkSize: 32 * 1024 * 1024, // less than client_max_body_size
+  retryDelays: [0, 1000, 5000, 15000, 60000],
+}).start();
+```
+
+```toml
+[program.app]
+command = ["/bin/bun", "/app/uploads.js"]
+profile = "bun"
+port = 3000
+files = true
+db = true
+db_mib = 20480
+```
+
+- `/files` and `/db` need a data disk each.
+- What the server confirmed is on the disk: a power cut does not lose it.
+- Somebody else's upload answers 404, for reading, writing and deleting.
+- A visitor has at most 10 unfinished uploads of up to 2 GiB each, and an abandoned
+  one is deleted after a day. The numbers are at the top of the file. `db_mib` limits
+  all of them together.
+- While a finished file is copied, it takes space on both disks.
+- Run one instance of this program: a second one does not know which connection
+  writes the file.
 
 ## Snapshots
 

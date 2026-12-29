@@ -169,6 +169,8 @@ send "$gw/send/big0" || fail "/send"
 cmp -s "$work/body" "$work/big0" || fail "X-Accel-Redirect: не тот файл: $(head -3 "$work/head")"
 grep -qi '^content-disposition: attachment' "$work/head" || fail "заголовок программы пропал"
 grep -qi 'x-accel' "$work/head" && fail "X-Accel-Redirect виден клиенту"
+grep -qi '^x-content-type-options: nosniff' "$work/head" && grep -qi '^content-security-policy: sandbox' "$work/head" ||
+    fail "файл посетителя не изолирован: $(cat "$work/head")"
 etag=$(tr -d '\r' <"$work/head" | awk 'tolower($1) == "etag:" { print $2 }')
 [[ -n $etag ]] || fail "нет ETag"
 send -H "Range: bytes=65530-1000000" "$gw/send/big0"
