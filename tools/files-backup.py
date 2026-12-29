@@ -17,7 +17,9 @@ DIR/objects/КЛЮЧ — содержимое (номер, хеш и длина 
 """
 
 import argparse
+import contextlib
 import datetime
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -106,6 +108,34 @@ def missing(entries, objects):
     return {k: n for k, n, _, _ in entries if k != "dir" and not have(objects, k)}
 
 
+def sync(directory):
+    """Имена каталога — на диске: файл с потерянным именем не найти."""
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def reading(root, how):
+    """Замок содержимого: сборка архива держит его общим, уборка — своим.
+
+    Отдельный от `.lock`: архив собирается часами, и копии это не мешает."""
+    try:
+        lock = open(os.open(root / ".reading", os.O_RDONLY | os.O_CREAT, 0o644), "rb")
+    except OSError as e:
+        # Каталог только для чтения: уборки в нём нет.
+        if how == fcntl.LOCK_SH and e.errno in (errno.EROFS, errno.EACCES):
+            return contextlib.nullcontext()
+        raise
+    try:
+        fcntl.flock(lock, how)
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
 def lost(root):
     """Ключи файлов, повреждённых на диске сервера: их содержимого в копии нет.
 
@@ -175,6 +205,7 @@ def fetch(args, objects, wanted):
         if code and (not damaged or code == 255):
             raise Failure("files export не завершилась")
         keep()
+        sync(objects)
     except (tarfile.TarError, EOFError) as e:
         raise Failure(f"архив: {clean(e)}") from e
     finally:
@@ -230,9 +261,21 @@ def prune(root, objects, days):
     return removed
 
 
+def tidy(root, objects, days):
+    """[`prune`], если сейчас из копий не собирают архив: он берёт содержимое
+    по одному файлу. `None` — уборка отложена до следующего раза."""
+    try:
+        lock = reading(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return None
+    with lock:
+        return prune(root, objects, days)
+
+
 def pull(args):
     objects = args.dir / "objects"
     objects.mkdir(parents=True, exist_ok=True)
+    sync(args.dir)
     with open(args.dir / ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fetched, damaged = 0, lost(args.dir)
@@ -268,13 +311,12 @@ def pull(args):
             f.flush()
             os.fsync(f.fileno())
         os.replace(part, path)
-        fd = os.open(args.dir, os.O_RDONLY)
-        os.fsync(fd)
-        os.close(fd)
-        removed = prune(args.dir, objects, args.days)
+        sync(args.dir)
+        removed = tidy(args.dir, objects, args.days)
     files = [e for e in entries if e[0] != "dir"]
     size = sum(e[1] for e in files)
-    print(f"{name}: {len(files)} файлов, {size >> 20} МиБ; новых {fetched}, убрано {removed}")
+    print(f"{name}: {len(files)} файлов, {size >> 20} МиБ; новых {fetched}, "
+          + ("старое не убрано: из копий собирают архив" if removed is None else f"убрано {removed}"))
     if names:
         raise Failure(f"повреждены на диске сервера, в копию не вошли ({len(names)}): " + ", ".join(names[:20]))
 
@@ -308,6 +350,11 @@ def list_copies(args):
 
 
 def archive(args):
+    with reading(args.dir, fcntl.LOCK_SH):
+        write_archive(args)
+
+
+def write_archive(args):
     entries = read(args.dir, chosen(args))
     gone = missing(entries, args.dir / "objects")
     if gone:

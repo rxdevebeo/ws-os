@@ -143,6 +143,58 @@ class Copies(unittest.TestCase):
         self.assertEqual(self.pull("--days", "100000").returncode, 0)
         self.assertEqual(path.read_bytes(), b"two")
 
+    def test_old_content_stays_while_an_archive_is_made(self):
+        big = bytes(4 << 20)
+        self.put("a", 1, big)
+        self.put("b", 2, b"two")
+        self.serve()
+        self.assertEqual(self.pull().returncode, 0)
+        self.age("20200101T000000Z")
+        # Канал полон: сборка стоит на первом файле.
+        tar = subprocess.Popen(
+            [sys.executable, "-I", os.environ["SCRIPT"], "tar", str(self.store)], stdout=subprocess.PIPE
+        )
+        self.addCleanup(tar.stdout.close)
+        self.addCleanup(tar.kill)
+        head = tar.stdout.read(512)
+        self.files = {}
+        self.put("c", 3, b"three")
+        self.serve()
+        r = self.pull("--days", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("собирают архив", r.stdout.decode())
+        with tarfile.open(fileobj=io.BytesIO(head + tar.stdout.read())) as made:
+            self.assertEqual([e.size for e in made], [len(big), 3])
+        self.assertEqual(tar.wait(timeout=30), 0)
+        self.assertEqual(self.pull("--days", "1").returncode, 0)
+        self.assertEqual(self.objects(), [self.key("c")])
+
+    def test_content_is_on_the_disk_before_its_list(self):
+        self.put("a", 1, b"one")
+        self.serve()
+        # Порядок сбросов и переименований: имена вместо дескрипторов.
+        spy = (
+            "import os, runpy, sys\n"
+            "sync, move = os.fsync, os.replace\n"
+            "def fsync(fd):\n"
+            "    print('sync', os.path.basename(os.readlink(f'/proc/self/fd/{fd}')), file=sys.stderr)\n"
+            "    sync(fd)\n"
+            "def replace(a, b):\n"
+            "    print('move', os.path.basename(b), file=sys.stderr)\n"
+            "    move(a, b)\n"
+            "os.fsync, os.replace = fsync, replace\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0])\n"
+        )
+        args = [os.environ["SCRIPT"], "pull", "box", self.store, "--ssh", self.ssh]
+        r = subprocess.run([sys.executable, "-I", "-c", spy, *map(str, args)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        steps = r.stderr.splitlines()
+        [name] = self.names()
+        content, names = steps.index(f"move {self.key('a')}"), steps.index("sync objects")
+        self.assertLess(content, names)
+        self.assertLess(names, steps.index(f"move {name}.list"))
+
     def test_only_partial_copies_are_named(self):
         self.put("a", 1, b"one")
         self.put("b", 2, b"two")
