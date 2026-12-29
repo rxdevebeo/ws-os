@@ -42,6 +42,8 @@ const FIRST: u64 = 256;
 /// сбое.
 pub const SPARE: core::ops::Range<u64> = 2..FIRST;
 const READ_BATCH: usize = 256;
+/// На диске хранилище другого назначения ([`Store::mount_as`]).
+pub const FOREIGN_ROLE: Error = Error::Invalid("a store of another role");
 
 /// Страницы поверх дерева — у файлов, изменённых после контрольной точки.
 #[derive(Default)]
@@ -443,10 +445,32 @@ impl Store {
         disk: &mut D,
         guard: impl Fn(u8) -> Option<Box<dyn Guard + Send>>,
     ) -> Result<Option<Store>, Error> {
+        Self::mount_role(disk, None, guard)
+    }
+
+    /// [`Store::mount`] диска с назначением `role`; у другого — ошибка.
+    /// Назначение берётся из тех же суперблоков, что и состояние: отдельный
+    /// опрос до монтирования мог сорваться или прочесть другое.
+    pub fn mount_as<D: Disk + ?Sized>(
+        disk: &mut D,
+        role: u8,
+        guard: impl Fn(u8) -> Option<Box<dyn Guard + Send>>,
+    ) -> Result<Option<Store>, Error> {
+        Self::mount_role(disk, Some(role), guard)
+    }
+
+    fn mount_role<D: Disk + ?Sized>(
+        disk: &mut D,
+        role: Option<u8>,
+        guard: impl Fn(u8) -> Option<Box<dyn Guard + Send>>,
+    ) -> Result<Option<Store>, Error> {
         if disk.blocks() < MIN_BLOCKS {
             return Err(Error::Invalid("disk too small"));
         }
         let (supers, rest) = Self::supers(disk)?;
+        if role.is_some_and(|role| supers.iter().any(|(_, s)| s.role != role)) {
+            return Err(FOREIGN_ROLE);
+        }
         if supers.is_empty() {
             return match rest {
                 Rest::Zero => Ok(None),
@@ -471,6 +495,10 @@ impl Store {
     }
 
     /// Целые суперблоки, от новейшего, и что на остальных местах.
+    ///
+    /// Нечитаемое место — ошибка, если второе место того же слота не говорит,
+    /// что в нём было: там могло лежать состояние новее остальных. Оба места
+    /// пишутся одной фиксацией, и до сброса обоих она не подтверждена.
     pub(crate) fn supers<D: Disk + ?Sized>(
         disk: &mut D,
     ) -> Result<(Vec<(usize, Super)>, Rest), Error> {
@@ -478,9 +506,19 @@ impl Store {
         let mut rest = Rest::Zero;
         let mut b = [0u8; BLOCK];
         for (slot, places) in SUPERS.into_iter().enumerate() {
+            let (mut known, mut unread) = (false, None);
             for at in places {
-                disk.read(at, &mut b)?;
-                rest = match (Super::decode(&b), rest) {
+                match disk.read(at, &mut b) {
+                    Ok(()) => {}
+                    Err(Error::Io) => {
+                        unread = Some(Error::Io);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+                let found = Super::decode(&b);
+                known |= matches!(found, Found::Super(_));
+                rest = match (found, rest) {
                     (Found::Super(s), _) if s.unfinished => Rest::Unfinished(s),
                     (Found::Super(s), rest) => {
                         if !supers.iter().any(|(_, t)| *t == s) {
@@ -493,6 +531,9 @@ impl Store {
                     (Found::Foreign, _) | (_, Rest::Foreign) => Rest::Foreign,
                     (Found::Zero, Rest::Zero) => Rest::Zero,
                 };
+            }
+            if let Some(e) = unread.filter(|_| !known) {
+                return Err(e);
             }
         }
         supers.sort_by_key(|(_, s)| core::cmp::Reverse(s.generation));

@@ -1021,7 +1021,7 @@ pub fn early(nvme: &crate::nvme::Selection, mirror: &crate::nvme::Selection, nam
                 continue;
             }
         }
-        let files = Store::mount(disk, guard).and_then(|store| {
+        let files = Store::mount_as(disk, storage::DATA, guard).and_then(|store| {
             let mut store = store.ok_or(Error::Corrupt("no store"))?;
             let files: Result<Vec<_>, Error> =
                 names.iter().map(|name| early_file(&mut store, disk, name)).collect();
@@ -1174,7 +1174,7 @@ fn select_single(nvme: crate::nvme::Selection) -> Option<(String, blk::Device, S
             continue;
         }
         match Store::probe(&mut disk) {
-            Ok(probe) if disks::ours(&probe) => match Store::mount(&mut disk, guard) {
+            Ok(probe) if disks::ours(&probe) => match Store::mount_as(&mut disk, storage::DATA, guard) {
                 Ok(Some(store)) => {
                     chosen = Some((name, disk, store));
                     continue;

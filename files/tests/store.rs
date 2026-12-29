@@ -23,6 +23,8 @@ struct Mem {
     cached: Vec<(u64, [u8; BLOCK])>,
     ops: usize,
     fail_after: usize,
+    /// Блоки, которые диск не читает.
+    unread: BTreeSet<u64>,
 }
 
 impl Mem {
@@ -33,6 +35,7 @@ impl Mem {
             cached: Vec::new(),
             ops: 0,
             fail_after: usize::MAX,
+            unread: BTreeSet::new(),
         }
     }
 
@@ -52,6 +55,7 @@ impl Mem {
             fail_after: usize::MAX,
             size: self.size,
             stable: self.stable.clone(),
+            unread: self.unread.clone(),
         };
         for (i, (b, data)) in self.cached.iter().enumerate() {
             if keep >> (i % 64) & 1 == 1 {
@@ -67,6 +71,9 @@ impl Disk for Mem {
         self.size
     }
     fn read(&mut self, block: u64, buf: &mut [u8; BLOCK]) -> Result<(), Error> {
+        if self.unread.contains(&block) {
+            return Err(Error::Io);
+        }
         let cached = self.cached.iter().rev().find(|(b, _)| *b == block);
         assert!(block < self.size, "read beyond the disk");
         let stable = self.stable.get(&block).copied().unwrap_or([0; BLOCK]);
@@ -624,6 +631,23 @@ fn corruption_is_noticed() {
         }
     }
     assert!(refused > 0 && unread > 10 && back > 0, "{refused} {unread} {back}");
+}
+
+/// Нечитаемое место суперблока: хватает второго места того же слота.
+#[test]
+fn an_unread_superblock_has_a_copy() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d).unwrap();
+    s.mkdir("a").unwrap();
+    s.commit(&mut d).unwrap();
+    for at in PLACES.into_iter().flatten() {
+        d.unread = [at].into();
+        assert_eq!(mount(&mut d).generation(), s.generation());
+    }
+    for slot in PLACES {
+        d.unread = slot.into();
+        assert_eq!(Store::mount(&mut d).err(), Some(Error::Io));
+    }
 }
 
 /// Метка хранилища без целого суперблока — порча, о которой говорят, а не

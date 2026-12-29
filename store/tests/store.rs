@@ -189,6 +189,50 @@ fn damaged_superblocks_are_neither_blank_nor_foreign() {
     assert_eq!(e, Some(Error::Invalid("unknown cipher")));
 }
 
+/// Одно нечитаемое место суперблока монтированию не мешает: что в нём было,
+/// говорит второе место того же слота. Оба — отказ: там могло лежать
+/// состояние новее, а пустым такой диск не бывает никогда.
+#[test]
+fn one_unread_superblock_does_not_stop_the_mount() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d, Box::new(Sum)).unwrap();
+    for i in 0..3 {
+        s.create(ROOT, &format!("f{i}"), Kind::File, 0).unwrap();
+        s.commit(&mut d, false).unwrap();
+    }
+    let [a0, a1, b0, b1] = Store::super_places();
+    for at in [a0, a1, b0, b1] {
+        d.unread = [at].into();
+        let m = Store::mount(&mut d, guard).unwrap().unwrap();
+        assert_eq!((m.generation(), m.rolled_back()), (s.generation(), false));
+        assert_ne!(Store::blank(&mut d), Ok(true));
+    }
+    d.unread = [a0, b1].into();
+    assert_eq!(mount(&mut d).generation(), s.generation());
+    for pair in [[a0, a1], [b0, b1]] {
+        d.unread = pair.into();
+        assert_eq!(Store::mount(&mut d, guard).err(), Some(Error::Io));
+        assert!(Store::probe(&mut d).is_err());
+    }
+    // Второе место испорчено или пусто — что было в нечитаемом, неизвестно.
+    d.unread = [a0].into();
+    d.data.get_mut(&a1).unwrap()[77] ^= 1;
+    assert_eq!(Store::mount(&mut d, guard).err(), Some(Error::Io));
+    let mut d = Mem::new(MIN_BLOCKS);
+    d.unread = [b1].into();
+    assert!(Store::blank(&mut d).is_err());
+}
+
+/// Назначение проверяет само монтирование, а не опрос до него.
+#[test]
+fn a_store_of_another_role_is_refused() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    assert!(Store::mount_as(&mut d, 2, guard).unwrap().is_none());
+    Store::format_as(&mut d, Box::new(Sum), 1).unwrap();
+    assert_eq!(Store::mount_as(&mut d, 2, guard).err(), Some(wsos_store::FOREIGN_ROLE));
+    assert!(Store::mount_as(&mut d, 1, guard).unwrap().is_some());
+}
+
 /// Отказ записи на любом шаге фиксации: рабочее состояние не теряется.
 #[test]
 fn a_failed_write_is_retried() {

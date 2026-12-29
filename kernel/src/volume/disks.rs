@@ -126,7 +126,7 @@ impl Disks {
             let Some(m) = m else { continue };
             let probe = Store::probe(&mut m.disk);
             if matches!(&probe, Ok(p) if ours(p)) {
-                match Store::mount(&mut m.disk, guard) {
+                match Store::mount_as(&mut m.disk, storage::DATA, guard) {
                     Ok(store) => {
                         m.whole = store.as_ref().is_some_and(|s| !s.rolled_back());
                         stores[i] = store;

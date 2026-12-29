@@ -598,7 +598,7 @@ pub fn init() {
             rest.push(d);
             continue;
         }
-        match Store::mount(&mut d.disk, guard) {
+        match Store::mount_as(&mut d.disk, storage::DB, guard) {
             Ok(Some(s)) => found = Some((d, s)),
             Ok(None) if blank.is_none() => blank = Some(d),
             Ok(None) => rest.push(d),
@@ -607,6 +607,7 @@ pub fn init() {
                 let foreign = [
                     Error::Corrupt("no valid superblock"),
                     Error::Invalid("disk too small"),
+                    wsos_store::FOREIGN_ROLE,
                 ];
                 if storage::marked(&mut d.disk, b"WSOSDB01") {
                     log!(
