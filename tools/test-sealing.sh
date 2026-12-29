@@ -21,10 +21,13 @@
 #             владельца; стёртый том не сходит за первую загрузку;
 #   pin       запертая машина помнит, что ключ FIDO2 образа принимается только
 #             с PIN;
+#   accepted  оба диска подменены: на них выпуск ключа кода с чужим ядром и
+#             запись, что сервер его принял; ядро не запускается, а настоящий
+#             принятый выпуск работает и на запертой машине;
 #   none      без TPM ключ не запечатан, и status это говорит; tpm =
 #             "required" не даёт программам запуститься.
 #   PARTS     какие части выполнить (все; каждая следующая продолжает прежнюю,
-#             lost, rollback, pin и none — сами по себе)
+#             lost, rollback, pin, accepted и none — сами по себе)
 # Обрывы — в паузах ядра с фичей seal-cut-test: QEMU убивают, и на дисках
 # остаётся то, что ядро успело записать.
 #
@@ -35,7 +38,7 @@ command -v swtpm >/dev/null || { echo "skip sealing: нет swtpm"; exit 0; }
 source tools/env.sh
 source tools/qemu-server.sh
 source tools/swtpm.sh
-PARTS=${PARTS:-first release image lost rollback pin none}
+PARTS=${PARTS:-first release image lost rollback pin accepted none}
 # Отладочное ядро считает SHA-256 и подписи минутами.
 # Запечатывание — только при измеренной загрузке: UEFI, что бы ни стояло в окружении.
 export FIRMWARE=uefi PROFILE=${PROFILE:-release} WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 FEATURES=seal-cut-test
@@ -556,6 +559,96 @@ elif part pin; then
     kill "$fido_pid" 2>/dev/null || true
     rm -rf "$fido"
     echo "ok   запертая машина: ключ FIDO2 по-прежнему входит только с PIN"
+fi
+
+if part accepted; then
+    off
+    stop_tpm
+    ssh-keygen -q -t ed25519 -N "" -C code -f "$keys/code"
+    ssh-keygen -q -t ed25519 -N "" -C loose -f "$keys/loose"
+    signed() { # signed ИМЯ КЛЮЧ ЯДРО МАНИФЕСТ: выпуск со своей меткой в файлах
+        rm -rf "$work/files"
+        cp -r "$ROOTFS" "$work/files"
+        echo "$1" >"$work/files/marker"
+        wsos_bundle "$work/$1.img" --rootfs "$work/files" --manifest "$4" --kernel "$work/$3.kernel" >/dev/null
+        ssh-keygen -q -Y sign -f "$keys/$2" -n wsos-release "$work/$1.img" </dev/null
+    }
+    { cat "$MANIFEST"; printf '\n[program.evil]\ncommand = ["/bin/app"]\nprofile = "unrestricted"\nrestart = false\n'; } >"$work/wider.toml"
+    signed own release k1 "$MANIFEST"
+    signed code code k1 "$MANIFEST"
+    signed wide loose k2 "$work/wider.toml"
+    signed forged code k2 "$work/wider.toml"
+    take() { # take ИМЯ: записать выпуск, загрузить его и подтвердить
+        out=$(send_release "$1") || fail "release set $1: $out"
+        reboot
+        wait_log "chain: starting kernel" 5 || fail "ядро выпуска $1 не запущено: $(shown)"
+        retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+        out=$(console release confirm) || fail "release confirm $1: $out"
+    }
+    fresh_disks() { # fresh_disks ИМЯ
+        export DATA_DISK=$work/$1-data.img RELEASE_DISK=$work/$1-releases.img
+        truncate -s 160M "$DATA_DISK" "$RELEASE_DISK"
+    }
+    cp "$keys/code.pub" "$secrets/release/code.pub"
+    image accepting
+    # Образ того, кто пишет диски: рабочий ключ в нём свой, ключ кода — украден.
+    cp "$keys/loose.pub" "$secrets/release/ed25519.pub"
+    image loose
+    cp "$keys/release.pub" "$secrets/release/ed25519.pub"
+    rm "$secrets/release/code.pub"
+
+    fresh_disks forged
+    image=$work/loose.img
+    boot
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    take wide
+    take forged
+    off
+
+    fresh_disks accepted
+    start_tpm "$work/tpm-accepted" || fail "swtpm: $(cat "$work/tpm-accepted/log")"
+    image=$work/accepting.img
+    boot
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    out=$(run_ssh secret set app token <<<"first-value") || fail "secret set: $out"
+    spare=$(console vault spare | head -1)
+    take own
+    opened
+    retry 30 grep -q "the TPM remembers state" <<<"$(sleep 3; console vault)" || fail "счётчик не заведён: $(console vault)"
+    off
+    cp --sparse=always "$DATA_DISK" "$work/before-code.img"
+    boot
+    opened
+    take code
+    opened
+    wait_log "token: 11 bytes" 30 || fail "принятый выпуск ключа кода не работает: $(shown)"
+    off
+
+    why="release set of this server did not accept it"
+    export DATA_DISK=$work/forged-data.img RELEASE_DISK=$work/forged-releases.img
+    WSOS_EXPECT_ERROR="$why\|vault: ERROR: the vault key does not open" boot
+    wait_log "release: ERROR: .*$why" 5 || fail "поддельная запись о принятом выпуске сошла: $(shown)"
+    log_lacks "chain: starting kernel" || fail "запущено ядро выпуска, который сервер не принимал"
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    log_lacks "evil" || fail "запущена программа чужого выпуска"
+    off
+    echo "ok   подменены оба диска: выпуск ключа кода с поддельной записью о принятии не загружен"
+
+    # Прежний том о выпуске не знает, и машина заперта: принятое помнит TPM.
+    export DATA_DISK=$work/accepted-data.img RELEASE_DISK=$work/accepted-releases.img
+    cp --sparse=always "$work/before-code.img" "$DATA_DISK"
+    WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
+    wait_log "chain: starting kernel" 5 || fail "принятый выпуск не загружен на запертой машине: $(shown)"
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    [[ $(state) == "locked "* ]] || fail "status: $(state)"
+    wait_log "app: waiting for .*token" 30 || fail "программа принятого выпуска не ждёт секрета: $(shown)"
+    out=$(run_ssh vault recover <<<"$spare") || fail "vault recover: $out"
+    wait_log "token: 11 bytes" 30 || fail "после запасного ключа программа не запущена: $(shown)"
+    reboot
+    opened
+    wait_log "token: 11 bytes" 30 || fail "после перезагрузки: $(shown)"
+    echo "ok   принятый выпуск ключа кода работает и на запертой машине, и после запасного ключа"
+    export DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
 fi
 
 if part none; then

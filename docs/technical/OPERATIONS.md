@@ -361,6 +361,11 @@ its value and the hashes of the files with revoked keys, floors, quarantine, log
 and accepted releases. Every change of them moves the counter. An older copy locks the
 key. The counter starts when the first boot is confirmed.
 
+NV index `0x01805754` holds the SHA-256 of the accepted releases of the code-only key, at
+most three. The kernel of the image reads it before it starts a release: at that moment the
+signature of the file on the volume cannot be checked yet. `.wsos/release-accepted` alone
+is trusted only without a TPM, or once the vault key is open.
+
 After `vault reset confirm`, releases signed by the code-only key do not start
 any more: the server cannot prove which of them it had accepted. Store such a
 release again with `release set`.

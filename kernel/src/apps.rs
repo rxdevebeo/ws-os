@@ -1524,6 +1524,18 @@ fn start_checked(m: &'static Manifest) {
         log!("apps", "ERROR: {why}: no programs started");
         crate::audit::record(kind, &why);
         *FORMAT_REFUSED.lock() = Some(why);
+        // Запертая машина судит по непроверенным файлам: откроется ключ — решить
+        // заново.
+        if crate::vaultkey::locked() {
+            crate::executor::spawn(async move {
+                while crate::vaultkey::locked() {
+                    crate::timer::sleep_ms(SECRETS_POLL_MS).await;
+                }
+                *FORMAT_REFUSED.lock() = None;
+                start_notifier(m);
+                start_checked(m);
+            });
+        }
         return;
     }
     // С доменами снаружи — один порт HTTP, программы — только на 127.0.0.1.

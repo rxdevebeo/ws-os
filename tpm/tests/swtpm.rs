@@ -11,7 +11,10 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::task::{Context, Poll, Waker};
-use wsos_tpm::{Count, Transport, advance, count, make_counter, policy, release_pcr, seal, unseal};
+use wsos_tpm::{
+    Count, RECORD_LEN, Transport, advance, count, make_counter, policy, record, release_pcr, seal,
+    set_record, unseal,
+};
 
 struct Tpm {
     child: Child,
@@ -155,6 +158,27 @@ fn the_counter_never_goes_back() {
     assert_eq!(wait(count(&tpm)), Ok(Count::Absent));
     wait(make_counter(&tpm)).unwrap();
     assert!(wait(advance(&tpm)).unwrap() > first + 1);
+    drop(tpm);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Запись заменяется целиком и переживает перезагрузку; счётчику не мешает.
+#[test]
+fn the_record_survives_a_reboot() {
+    let Some(swtpm) = swtpm() else { return };
+    let base = std::env::temp_dir().join(format!("wsos-tpm-record-{}", std::process::id()));
+    let tpm = Tpm::start(&swtpm, &base);
+    assert_eq!(wait(record(&tpm)), Ok(None));
+    wait(make_counter(&tpm)).unwrap();
+    let first = wait(advance(&tpm)).unwrap();
+    for fill in [1, 2] {
+        wait(set_record(&tpm, &[fill; RECORD_LEN])).unwrap();
+        assert_eq!(wait(record(&tpm)), Ok(Some([fill; RECORD_LEN])));
+    }
+    drop(tpm);
+    let tpm = Tpm::start(&swtpm, &base);
+    assert_eq!(wait(record(&tpm)), Ok(Some([2; RECORD_LEN])));
+    assert_eq!(wait(count(&tpm)), Ok(Count::At(first)));
     drop(tpm);
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -124,8 +124,14 @@ a compatible migration.
 A code-only key is not a review of the code: bad code gets all the rights that the
 program already has. Every file of the release except the manifest and the kernel is
 code: also a script of a `before` job and `out.toml` with the rules of the outbound
-gateway. If the data disk cannot be read at boot, a release signed by this key does not
-start.
+gateway.
+
+The server remembers which releases of this key it accepted: in the TPM if there is one,
+otherwise only on the data disk. A release that it does not remember does not start: the
+server runs the image instead and says `release set of this server did not accept it`.
+This also happens after the disks move to another machine: enter the
+[spare vault key](SECRETS.md#tpm) and reboot, or store the release again. A full key does
+not depend on this list.
 
 ## From CI
 

@@ -150,6 +150,7 @@ pub fn init() {
     let fresh = file().is_none();
     start();
     volume::check_listed(fresh);
+    tpm::block_on(release::policy::settle(false));
 }
 
 fn start() {
@@ -609,6 +610,7 @@ pub async fn recover(text: &str, session: Option<[u8; 32]>) -> Result<String, Re
             (st.sealed, gap(&st))
         };
         activate(session).await;
+        release::policy::settle(false).await;
         crate::audit::record("vault-key", "opened with the spare key");
         let look = "check who may log in and what is forbidden: ssh HOST keys, quarantine, release\n";
         log!("vault", "the vault key is opened with the spare key");
@@ -672,6 +674,7 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
         }
         crate::keys::saved(last);
         activate(None).await;
+        release::policy::settle(true).await;
         settle_held(Settle::Fill).await;
         crate::audit::record("vault-key", "reset: a new key");
         log!("vault", "WARNING: vault reset: a new vault key, the old secrets are gone");

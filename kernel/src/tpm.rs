@@ -376,6 +376,21 @@ pub async fn advance() -> Result<u64, String> {
     wsos_tpm::advance(&bus).await
 }
 
+/// Короткая запись в TPM ([`wsos_tpm::record`]).
+pub async fn record() -> Result<Option<[u8; wsos_tpm::RECORD_LEN]>, String> {
+    wsos_tpm::record(&bus().await?).await
+}
+
+pub async fn set_record(data: &[u8; wsos_tpm::RECORD_LEN]) -> Result<(), String> {
+    wsos_tpm::set_record(&bus().await?, data).await
+}
+
+/// Измерен ли образ: на такой машине ключ хранилища запечатывают. Известно
+/// раньше [`measured`] — до выбора ядра.
+pub fn image_measured() -> bool {
+    PORT.lock().is_some() && VALUES.lock().is_some_and(|v| v[2] != [0; 32])
+}
+
 /// Загрузчик, Secure Boot, образ и ядро выпуска в регистрах TPM — значения
 /// политики [`wsos_tpm::PCRS`]. `Err` — почему запечатать под них нельзя.
 pub fn measured() -> Result<[[u8; 32]; 4], &'static str> {

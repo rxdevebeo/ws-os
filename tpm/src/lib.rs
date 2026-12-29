@@ -15,6 +15,10 @@
 //! Пароля у него нет: чужая система на этой машине может его увеличить или
 //! удалить, но вернуть прежнее значение — нет.
 //!
+//! Рядом — короткая запись ([`record`], [`set_record`]): её видно до того, как
+//! открыт ключ и прочитан диск, а тот, кто пишет только диски, её не изменит.
+//! Чужая система на этой машине — изменит.
+//!
 //! Объекты и сессии в памяти TPM (их там единицы) снимаются и после ошибки.
 
 #![no_std]
@@ -79,6 +83,7 @@ const CC_START_SESSION: u32 = 0x176;
 const CC_POLICY_PCR: u32 = 0x17f;
 const CC_NV_DEFINE: u32 = 0x12a;
 const CC_NV_INCREMENT: u32 = 0x134;
+const CC_NV_WRITE: u32 = 0x137;
 const CC_NV_READ: u32 = 0x14e;
 const CC_NV_READ_PUBLIC: u32 = 0x169;
 
@@ -114,7 +119,13 @@ const SEALED_ATTRIBUTES: u32 = 0x0000_0492;
 const COUNTER: u32 = 0x0180_5753;
 /// Счётчик (TPM_NT_COUNTER), authWrite, authRead, noDA.
 const COUNTER_ATTRIBUTES: u32 = 0x0204_0014;
-/// Признак `written`: счётчик хоть раз увеличен.
+/// Место записи и её признаки: обычная, authWrite, authRead, noDA, writeAll —
+/// пишется только целиком.
+const RECORD: u32 = 0x0180_5754;
+const RECORD_ATTRIBUTES: u32 = 0x0204_1004;
+/// Длина записи.
+pub const RECORD_LEN: usize = 96;
+/// Признак `written`: счётчик хоть раз увеличен, запись хоть раз сделана.
 const WRITTEN: u32 = 0x2000_0000;
 /// TPM_RC_HANDLE о первом описателе: такого места в TPM нет.
 const RC_NO_INDEX: u32 = 0x18b;
@@ -634,42 +645,56 @@ pub enum Count {
     At(u64),
 }
 
-pub async fn count(t: &impl Transport) -> Result<Count, String> {
-    let index = COUNTER.to_be_bytes();
-    let public = match attempt(t, NO_SESSIONS, CC_NV_READ_PUBLIC, &index).await? {
+/// Есть ли место `index` с признаками `expected`: `None` — нет, иначе — писали
+/// ли в него.
+async fn written(t: &impl Transport, index: u32, expected: u32) -> Result<Option<bool>, String> {
+    let public = match attempt(t, NO_SESSIONS, CC_NV_READ_PUBLIC, &index.to_be_bytes()).await? {
         Ok(answer) => answer,
-        Err(RC_NO_INDEX) => return Ok(Count::Absent),
+        Err(RC_NO_INDEX) => return Ok(None),
         Err(rc) => return Err(format!("TPM command {CC_NV_READ_PUBLIC:#x}: error {rc:#x}")),
     };
     let mut p = In(In(&public).sized()?);
     p.take(4 + 2)?;
     let attributes = p.u32()?;
-    if attributes & !WRITTEN != COUNTER_ATTRIBUTES {
-        return Err("the place of the counter in the TPM is taken by something else".into());
+    if attributes & !WRITTEN != expected {
+        return Err(format!("the place {index:#x} in the TPM is taken by something else"));
     }
-    if attributes & WRITTEN == 0 {
-        return Ok(Count::Unused);
-    }
-    // Читает по паролю самого счётчика, он пустой; 8 байт с начала.
-    let body = no_password(Out::new().u32(COUNTER).u32(COUNTER)).u16(8).u16(0).0;
+    Ok(Some(attributes & WRITTEN != 0))
+}
+
+/// Первые `N` байт места `index`: читает по его паролю, он пустой.
+async fn read<const N: usize>(t: &impl Transport, index: u32) -> Result<[u8; N], String> {
+    let body = no_password(Out::new().u32(index).u32(index)).u16(N as u16).u16(0).0;
     let answer = call(t, SESSIONS, CC_NV_READ, &body).await?;
     let mut a = In(&answer);
     a.u32()?;
-    let value = a.sized()?.try_into().map_err(|_| "bad answer of the TPM")?;
-    Ok(Count::At(u64::from_be_bytes(value)))
+    Ok(a.sized()?.try_into().map_err(|_| "bad answer of the TPM")?)
+}
+
+/// Создаёт место в области владельца.
+async fn define(t: &impl Transport, index: u32, attributes: u32, len: u16) -> Result<(), String> {
+    let public = Out::new()
+        .u32(index)
+        .u16(ALG_SHA256)
+        .u32(attributes)
+        .sized(&[])
+        .u16(len)
+        .0;
+    let body = no_password(Out::new().u32(RH_OWNER)).sized(&[]).sized(&public).0;
+    call(t, SESSIONS, CC_NV_DEFINE, &body).await.map(|_| ())
+}
+
+pub async fn count(t: &impl Transport) -> Result<Count, String> {
+    Ok(match written(t, COUNTER, COUNTER_ATTRIBUTES).await? {
+        None => Count::Absent,
+        Some(false) => Count::Unused,
+        Some(true) => Count::At(u64::from_be_bytes(read(t, COUNTER).await?)),
+    })
 }
 
 /// Создаёт счётчик; значение у него появится с первым [`advance`].
 pub async fn make_counter(t: &impl Transport) -> Result<(), String> {
-    let public = Out::new()
-        .u32(COUNTER)
-        .u16(ALG_SHA256)
-        .u32(COUNTER_ATTRIBUTES)
-        .sized(&[])
-        .u16(8)
-        .0;
-    let body = no_password(Out::new().u32(RH_OWNER)).sized(&[]).sized(&public).0;
-    call(t, SESSIONS, CC_NV_DEFINE, &body).await.map(|_| ())
+    define(t, COUNTER, COUNTER_ATTRIBUTES, 8).await
 }
 
 /// Увеличивает счётчик и возвращает новое значение.
@@ -680,6 +705,23 @@ pub async fn advance(t: &impl Transport) -> Result<u64, String> {
         Count::At(value) => Ok(value),
         _ => Err("the counter of the TPM has no value".into()),
     }
+}
+
+/// Запись в TPM; `None` — её ещё не делали.
+pub async fn record(t: &impl Transport) -> Result<Option<[u8; RECORD_LEN]>, String> {
+    match written(t, RECORD, RECORD_ATTRIBUTES).await? {
+        Some(true) => read(t, RECORD).await.map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Заменяет запись целиком, а нет её — создаёт.
+pub async fn set_record(t: &impl Transport, data: &[u8; RECORD_LEN]) -> Result<(), String> {
+    if written(t, RECORD, RECORD_ATTRIBUTES).await?.is_none() {
+        define(t, RECORD, RECORD_ATTRIBUTES, RECORD_LEN as u16).await?;
+    }
+    let body = no_password(Out::new().u32(RECORD).u32(RECORD)).sized(data).u16(0).0;
+    call(t, SESSIONS, CC_NV_WRITE, &body).await.map(|_| ())
 }
 
 #[cfg(test)]

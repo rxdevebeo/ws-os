@@ -3203,7 +3203,7 @@ pub async fn set_held(
     if only_code && !fit.as_image {
         detached(policy::accept(sha256)).await.map_err(|e| {
             Code::Failed.with(alloc::format!(
-                "the volume did not take the record that the release is accepted (error {e}): the release is not stored"
+                "no record that the release is accepted ({e}): the release is not stored"
             ))
         })?;
     }

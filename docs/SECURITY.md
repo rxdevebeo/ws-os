@@ -21,6 +21,7 @@ a stolen snapshot, a disk attached elsewhere) can read and change `/data`, `/fil
 | --- | --- | --- |
 | Read the secrets | No | Yes: they, or the key to them, are in the image |
 | Add a login key on the volume, undo `key del` | No: SSH does not start, or the server locks its secrets | Yes |
+| Start a release of a stolen [code-only key](DEPLOY.md#keys-of-releases) that the server did not accept | No | Yes, if they write both the data and the release disk |
 | Put back an older copy of the volume | The server notices and locks its secrets | Not noticed |
 | Log in to the console | Possible: with a changed image, or with a revoked key of the image while the server is locked. The secrets stay closed | Possible |
 

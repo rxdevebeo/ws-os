@@ -244,9 +244,10 @@ Each procedure is recorded in the signed journal.
   from the image is a program file: a script of a `before` job and the rules of
   `wsos-out` (`out.toml`) too. A release can be bound to named
   servers (`release_target`). The same rules apply when a release is stored and when
-  it is booted, so a rewritten release disk alone does not get around them. The
-  list of accepted code-only releases is on the data disk: whoever can rewrite
-  both disks and also holds a code-only key can start their release.
+  it is booted, so a rewritten release disk alone does not get around them. A server
+  with a TPM keeps the list of accepted code-only releases in it. Without a TPM the
+  list is only on the data disk: whoever can rewrite both disks and also holds a
+  code-only key can start their release.
 - **The console has no shell.** Login is by key only. Each key has rights, an
   expiry, allowed addresses and hourly rate limits. A key can only propose an
   action it has no right to perform; another key confirms it. A stolen console
