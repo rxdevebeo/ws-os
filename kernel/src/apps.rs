@@ -590,10 +590,7 @@ impl Policy {
     /// Предел памяти процесса, страниц (0 — нет): `memory_mib`, без ключа —
     /// доля машины ([`check_memory`]). Сборки тестов вне манифеста — без него.
     pub fn page_limit(&self) -> u64 {
-        let mib = match self.budget.memory_mib {
-            0 if !self.name.is_empty() => DEFAULT_MEMORY_MIB.load(Ordering::Relaxed),
-            mib => mib,
-        };
+        let mib = if self.name.is_empty() { self.budget.memory_mib } else { memory_mib(&self.budget) };
         u64::from(mib) * 256
     }
 
@@ -1184,6 +1181,14 @@ pub fn missing_files(m: &Manifest, generation: u32) -> Vec<String> {
         }
     }
     out
+}
+
+/// Предел памяти процесса манифеста, МиБ: без ключа — доля машины.
+fn memory_mib(budget: &Budget) -> u32 {
+    match budget.memory_mib {
+        0 => DEFAULT_MEMORY_MIB.load(Ordering::Relaxed),
+        mib => mib,
+    }
 }
 
 fn heap_kib(budget: &Budget) -> u32 {
@@ -1923,7 +1928,7 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                 let sockets = user::socket::terminator_sockets(heap).min(fds);
                 extra.push(alloc::format!("TLS_SOCKETS={sockets}"));
                 // По памяти он считает и места, и общий предел своих очередей.
-                extra.push(alloc::format!("TLS_MEMORY_MIB={}", p.process.page_limit() / 256));
+                extra.push(alloc::format!("TLS_MEMORY_MIB={}", memory_mib(&p.process.budget)));
                 // Предел оператора — на соединения и с TLS, и без него.
                 if let Some(n) = get().and_then(|m| m.gateway.conns_per_ip) {
                     extra.push(alloc::format!("MAX_CONNS_PER_IP={n}"));

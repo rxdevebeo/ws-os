@@ -274,6 +274,11 @@ to one program count as one site. Requests over HTTP/2 count together with the
 connections: above its share a site gets `REFUSED_STREAM`, and the browser may send
 the request again.
 
+A TLS handshake costs far more processor time than a request. Handshakes wait for
+the open connections, and an address that has just used much time for them goes after
+the others. The terminator has about 9 places for connections in every MiB of its
+`memory_mib`, but at least 160.
+
 A limit for an address behind which many people sit, an office or a mobile
 network, must be generous: raise `gateway_rate_per_ip` if honest visitors get 429.
 
