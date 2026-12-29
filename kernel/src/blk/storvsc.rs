@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Poll, Waker};
 use wsos_hyperv::ring::{Kind, Range, Received};
 use wsos_hyperv::scsi::{self, Address, Capacity, Command, Control, Direction, Outcome};
+use wsos_hyperv::slot::{self, Answer};
 use wsos_hyperv::{PAGE, class};
 use wsos_store::{BLOCK, BlockBuf, Error};
 
@@ -46,21 +47,8 @@ enum Fault {
     Unsupported,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
-    Free,
-    /// Место занято, запрос ещё не отправлен.
-    Reserved,
-    InFlight,
-    /// Диск отложил команду: снова отправить в этот момент, мкс.
-    Later(u64),
-    /// Ответ для владельца: байт передано.
-    Done(Result<u32, Fault>),
-    /// Владелец ушёл, не дождавшись; место освободит ответ хоста.
-    Abandoned,
-    /// Владелец получил ошибку, хост ещё не ответил.
-    Lost,
-}
+/// Ответ для владельца — сколько байт передано.
+type State = slot::State<Result<u32, Fault>>;
 
 struct Slot {
     memory: vmbus::Shared,
@@ -88,7 +76,7 @@ struct Controller {
 
 impl Controller {
     fn lost(&self) -> bool {
-        self.slots.iter().any(|s| s.state == State::Lost)
+        self.slots.iter().any(|s| s.state.is_lost())
     }
 
     /// Свободное место. Пока в полёте брошенная запись, мест нет: она не
@@ -202,7 +190,7 @@ impl Controller {
                         ON_THE_SPOT_US / 1_000_000
                     );
                     // Ошибку владелец увидит по состоянию места.
-                    slot.state = State::Lost;
+                    slot.state.expire();
                     changed = true;
                 }
                 State::Later(at) if now >= at => {
@@ -221,19 +209,14 @@ impl Controller {
 
     /// Ответ на запрос `id`. `true` — для ждущих что-то изменилось.
     fn answered(&mut self, id: u64, payload: &[u8]) -> bool {
-        let slot = self.slots.get_mut(id as usize & 0xff).filter(|s| s.id == id);
-        let sent = |s: &&mut Slot| matches!(s.state, State::InFlight | State::Abandoned | State::Lost);
-        let Some(slot) = slot.filter(sent) else {
+        let slot = self.slots.get_mut(id as usize & 0xff).filter(|s| s.id == id && s.state.is_sent());
+        let Some(slot) = slot else {
             log!("storvsc", "answer to an unknown request {id:#x}");
             return false;
         };
-        if slot.state == State::Abandoned {
-            slot.state = State::Free;
-            return true;
-        }
-        if slot.state == State::Lost {
-            slot.state = State::Free;
-            if !self.lost() {
+        let lost = slot.state.is_lost();
+        if slot.state.answer() != Answer::Wanted {
+            if lost && !self.lost() {
                 log!("storvsc", "the host has answered the late requests, the disks are back");
                 metrics::BLK_REVIVED.inc();
             }
@@ -386,7 +369,7 @@ impl Request {
                     Some(Err(Fault::Io))
                 }
                 State::Done(Err(fault)) => Some(Err(fault)),
-                State::Lost => Some(Err(Fault::Io)),
+                state if state.is_overdue() => Some(Err(Fault::Io)),
                 _ => None,
             }
         })
@@ -407,13 +390,7 @@ impl Drop for Request {
     fn drop(&mut self) {
         with(self.controller, |c| {
             c.collect();
-            let state = &mut c.slots[self.slot].state;
-            match *state {
-                State::InFlight => *state = State::Abandoned,
-                // Освободится по ответу хоста.
-                State::Lost | State::Abandoned => {}
-                _ => *state = State::Free,
-            }
+            c.slots[self.slot].state.leave();
             c.wake();
         });
     }
@@ -742,7 +719,7 @@ fn ask(controller: usize, to: Address, command: Command, out: &mut [u8]) -> Resu
         });
         match state {
             State::Done(result) => break result.map(drop),
-            State::Lost => break Err(Fault::Io),
+            state if state.is_overdue() => break Err(Fault::Io),
             _ => core::hint::spin_loop(),
         }
     };

@@ -21,6 +21,7 @@ pub mod message;
 pub mod net;
 pub mod ring;
 pub mod scsi;
+pub mod slot;
 
 pub const PAGE: usize = 4096;
 
