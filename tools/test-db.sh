@@ -378,6 +378,38 @@ EOF
     clean
     echo "ok   загрузка без --replace не трогает файлы, появившиеся за её время"
 
+    # Пути наибольшей длины: выгруженное загружается обратно.
+    python3 -I - "$work/long.tar" <<'EOF'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w", format=tarfile.PAX_FORMAT) as t:
+    for n in (4091, 4092, 4096):
+        path = f"other/{n}"
+        while True:
+            d = tarfile.TarInfo(path)
+            d.type, d.mode = tarfile.DIRTYPE, 0o755
+            t.addfile(d)
+            if n - len(path) <= 256:
+                break
+            path += "/" + "d" * min(255, n - len(path) - 3)
+        path += "/" + "f" * (n - len(path) - 1)
+        assert len(path) == n
+        f = tarfile.TarInfo(path)
+        f.size = 4
+        t.addfile(f, io.BytesIO(b"%04d" % n))
+EOF
+    for round in 1 2; do
+        out=$(restore --replace <"$work/long.tar" 2>&1) || fail "загрузка длинных путей ($round): $out"
+        timeout 120 tail --pid="$qemu" -f /dev/null || fail "машина не перезагрузилась: $(tail -3 "$log")"
+        stop
+        boot
+        console db export other >"$work/long.tar" || fail "выгрузка длинных путей"
+        [[ $(python3 -I -c 'import sys, tarfile
+print(*sorted(len(m.name) for m in tarfile.open(sys.argv[1]) if m.isfile() and int(tarfile.open(sys.argv[1]).extractfile(m.name).read()) == len(m.name)))' "$work/long.tar") == "4091 4092 4096" ]] ||
+            fail "длинные пути после загрузки ($round)"
+    done
+    clean
+    echo "ok   пути в 4091, 4092 и 4096 байт загружаются и выгружаются"
+
     # Тысячи имён: оборванная загрузка убирает за собой, следующая не ждёт, а
     # время файлов — из архива.
     python3 -I - "$work/many.tar" <<'EOF'

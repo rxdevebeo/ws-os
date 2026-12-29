@@ -836,7 +836,7 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
     };
     let Some(url) = d.check else {
         if d.hold {
-            note!("the trial is held; now: wsos confirm {host}, cancel: wsos rollback {host}");
+            note!("the trial is held: with errors of the programs it waits for you, without them it confirms itself after 5 minutes; now: wsos confirm {host}, cancel: wsos rollback {host}");
             return Ok(());
         }
         note!(

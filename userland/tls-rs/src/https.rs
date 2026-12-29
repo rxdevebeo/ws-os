@@ -237,8 +237,10 @@ impl Default for Limits {
 
 /// Адрес в интернете: не петля, не частная сеть, не метаданные облака.
 fn is_public(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
+    let [a, b, c, d] = ip.octets();
     !(ip.is_private()
+        // Служба узла Azure: адрес публичный, а отвечает своя машина.
+        || [a, b, c, d] == [168, 63, 129, 16]
         || ip.is_loopback()
         || ip.is_link_local()
         || matches!(a, 0 | 224..=255)
@@ -1323,6 +1325,17 @@ fn answer_a(m: &[u8]) -> Option<(Ipv4Addr, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_provider_is_never_inside() {
+        for inside in ["10.0.0.1", "127.0.0.1", "169.254.169.254", "100.100.100.200", "168.63.129.16", "0.0.0.0", "224.0.0.1"] {
+            assert!(!is_public(inside.parse().unwrap()), "{inside}");
+        }
+        for outside in ["1.1.1.1", "168.63.129.17", "172.32.0.1"] {
+            assert!(is_public(outside.parse().unwrap()), "{outside}");
+        }
+    }
+
     use rustls::pki_types::PrivateKeyDer;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;

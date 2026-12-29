@@ -663,13 +663,19 @@ pub fn heap_share_allows(out: usize, len: usize, share: u64) -> bool {
         || want <= heap_limit() / share && heap_allows(len as u64 + heap_base() / 2)
 }
 
-const ONE_IN: u64 = match option_env!("WSOS_ALLOC_FAULTS") {
-    Some(n) => match u64::from_str_radix(n, 10) {
-        Ok(n) => n,
-        Err(_) => panic!("WSOS_ALLOC_FAULTS is a number"),
-    },
-    None => 0,
-};
+const ONE_IN: u64 = number(option_env!("WSOS_ALLOC_FAULTS"), 0);
+/// С этого запроса отказы случайны ([`refuse_for_test`]).
+const RANDOM_FROM: u64 = number(option_env!("WSOS_ALLOC_FAULTS_RANDOM"), u64::MAX);
+
+const fn number(text: Option<&str>, unset: u64) -> u64 {
+    match text {
+        Some(n) => match u64::from_str_radix(n, 10) {
+            Ok(n) => n,
+            Err(_) => panic!("WSOS_ALLOC_FAULTS and WSOS_ALLOC_FAULTS_RANDOM are numbers"),
+        },
+        None => unset,
+    }
+}
 
 /// Попыток дать программе страницу по обращению. При проверке отказов их
 /// больше одной: отказ здесь завершает программу, а проверяются вызовы.
@@ -683,9 +689,19 @@ fn refuse_for_test() -> bool {
     if ONE_IN == 0 {
         return false;
     }
-    // Перемешанный номер запроса: отказы не попадают всегда в одно место.
-    let n = ASKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let refuse = (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32).is_multiple_of(ONE_IN);
+    // Перемешанный номер запроса: отказы не попадают всегда в одно место, но
+    // идут почти через равные промежутки — иначе программа не запустилась бы.
+    let asked = ASKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let n = asked.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let refuse = if asked < RANDOM_FROM {
+        (n >> 32).is_multiple_of(ONE_IN)
+    } else {
+        // Случайные бывают и подряд: отказ на возврате после отказа. Это
+        // перемешивание splitmix64.
+        let n = (n ^ (n >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let n = (n ^ (n >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (n ^ (n >> 31)).is_multiple_of(ONE_IN)
+    };
     if refuse {
         crate::metrics::ALLOC_FAULTS.inc();
     }

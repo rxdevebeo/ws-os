@@ -170,6 +170,42 @@ fn two_flock_upgrades_do_not_hang() {
     assert_eq!(wake(&mut t), 1);
 }
 
+/// Повтор той же блокировки, целиком или по частям, предела не тратит, а
+/// снятие и смена вида посередине режут слитое точно.
+#[test]
+fn neighbours_of_one_kind_become_one() {
+    let mut t = Table::new();
+    let own = |start, end| span(Owner::Process(1), 7, start, end);
+    let taken = |t: &Table, start, end| {
+        let other = span(Owner::Process(2), 7, start, end);
+        t.conflict(write(other)).map(|l| (l.span.start, l.span.end))
+    };
+    for _ in 0..3 {
+        for i in 0..MAX_LOCKS_PER_PROGRAM as u64 + 100 {
+            assert_eq!(t.take(own(i, i + 1), Some(true)), Ok(()));
+        }
+    }
+    let end = MAX_LOCKS_PER_PROGRAM as u64 + 100;
+    assert_eq!(taken(&t, 0, 1), Some((0, end)));
+    // Внутри взятого — ничего не меняется.
+    assert_eq!(t.take(own(50, 60), Some(true)), Ok(()));
+    assert_eq!(taken(&t, 55, 56), Some((0, end)));
+    assert_eq!(t.take(own(50, 60), Some(false)), Ok(()));
+    assert_eq!(taken(&t, 0, 50), Some((0, 50)));
+    assert_eq!(taken(&t, 50, 60), Some((50, 60)));
+    assert_eq!(taken(&t, 60, 61), Some((60, end)));
+    assert_eq!(t.take(own(70, 80), None), Ok(()));
+    assert_eq!(taken(&t, 70, 80), None);
+    assert_eq!(taken(&t, 60, 70), Some((60, 70)));
+    // Дыру закрывает запись, которая касается обоих соседей.
+    assert_eq!(t.take(own(70, 80), Some(true)), Ok(()));
+    assert_eq!(taken(&t, 75, 76), Some((60, end)));
+    // Чужая запись рядом ни при чём.
+    let other = span(Owner::Process(2), 7, end, end + 5);
+    assert_eq!(t.take(other, Some(true)), Ok(()));
+    assert_eq!(taken(&t, end - 1, end), Some((60, end)));
+}
+
 /// Экземпляры программы — разные процессы, а доля у них одна.
 #[test]
 fn instances_of_a_program_share_its_part() {

@@ -925,11 +925,13 @@ pub async fn ask(request: Request) -> Result<Reply, Error> {
 }
 
 /// Команды обслуживания зеркала (`volume …` в консоли).
-pub async fn mirror_maintenance(request: Request) -> String {
+pub async fn mirror_maintenance(request: Request) -> Result<String, String> {
     match ask(request).await {
-        Ok(Reply::Repaired(n)) => alloc::format!("volume scrub completed, repaired {n} blocks\n"),
-        Ok(_) => mirror_status(),
-        Err(error) => alloc::format!("volume maintenance failed: {error:?}\n"),
+        Ok(Reply::Repaired(n)) => Ok(alloc::format!(
+            "volume scrub completed, repaired {n} blocks\n"
+        )),
+        Ok(_) => Ok(mirror_status()),
+        Err(error) => Err(alloc::format!("volume maintenance failed: {error:?}")),
     }
 }
 
@@ -1021,7 +1023,7 @@ pub fn early(nvme: &crate::nvme::Selection, mirror: &crate::nvme::Selection, nam
                 continue;
             }
         }
-        let files = Store::mount(disk, guard).and_then(|store| {
+        let files = Store::mount_as(disk, storage::DATA, guard).and_then(|store| {
             let mut store = store.ok_or(Error::Corrupt("no store"))?;
             let files: Result<Vec<_>, Error> =
                 names.iter().map(|name| early_file(&mut store, disk, name)).collect();
@@ -1174,7 +1176,7 @@ fn select_single(nvme: crate::nvme::Selection) -> Option<(String, blk::Device, S
             continue;
         }
         match Store::probe(&mut disk) {
-            Ok(probe) if disks::ours(&probe) => match Store::mount(&mut disk, guard) {
+            Ok(probe) if disks::ours(&probe) => match Store::mount_as(&mut disk, storage::DATA, guard) {
                 Ok(Some(store)) => {
                     chosen = Some((name, disk, store));
                     continue;

@@ -94,8 +94,9 @@ done
 run hostile-ports "hostile-ports\[[0-9]*\]: exited with code 0"
 
 # Отказ в памяти посреди вызова: ошибка программе, а не потерянное событие или
-# наполовину закрытые дескрипторы (аудит 28 декабря 2026, K-3).
-WSOS_ALLOC_FAULTS=20 run hostile-nomem "hostile-nomem\[[0-9]*\]: exited with code 0"
+# наполовину закрытые дескрипторы (аудит 28 декабря 2026, K-3). Случайные отказы —
+# после запуска программы: `mremap` должен получить второй и на возврате.
+WSOS_ALLOC_FAULTS=20 WSOS_ALLOC_FAULTS_RANDOM=2000 run hostile-nomem "hostile-nomem\[[0-9]*\]: exited with code 0"
 
 # Падение приложения (код 3): ядро перезапускает его с задержкой 1 с, 2 с, 4 с.
 export FEATURES=user-init WSOS_USER_INIT=$bin/hostile WSOS_USER_INIT_NAME=hostile-crash WSOS_RESTART=1

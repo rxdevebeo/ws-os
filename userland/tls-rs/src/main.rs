@@ -262,7 +262,8 @@ struct Conn {
     active: Instant,
     /// С какого времени в соединении HTTP/2 есть потоки.
     streams_since: Instant,
-    /// С какого времени в соединении HTTP/2 нет потоков.
+    /// С какого времени в соединении HTTP/2 нет ни потоков, ни неотданных
+    /// ответов.
     no_streams: Option<Instant>,
     /// Ждёт ли запроса соединение HTTP/1.1.
     turn: Turn,
@@ -827,6 +828,24 @@ fn repeatable(conn: &wsos_h2::Conn, id: u32) -> Option<Vec<u8>> {
 
 static NEXT_H2_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Соединения законченных и сброшенных потоков: свободным или закрыть. `true` —
+/// такие были.
+fn drop_closed(h: &mut H2, poll: &Poll, owners: &mut Owners) -> bool {
+    let mut any = false;
+    for (id, reset) in h.conn.closed() {
+        let reuse = h.conn.reusable(id);
+        if let Some(up) = h.ups.remove(&id) {
+            if reuse && !reset && up.connected && !up.eof && !up.broken && h.idle.len() < H2_IDLE_MAX {
+                h.idle.push((up, Instant::now()));
+            } else {
+                drop_up(up, reset, poll, owners);
+            }
+            any = true;
+        }
+    }
+    any
+}
+
 /// Соединение HTTP/2: клиент ↔ `wsos-h2` ↔ соединения потоков с входной
 /// точкой. `false` — закрыть.
 fn progress_h2(
@@ -903,6 +922,9 @@ fn progress_h2(
                 }
             }
         }
+        // Места отменённых потоков — раньше новых: клиент отменил и открыл в
+        // одной пачке кадров, и на пределе новому достался бы отказ.
+        moved |= drop_closed(h, poll, owners);
         // Новые потоки — соединения с входной точкой.
         for id in h.conn.opened() {
             stats.h2_streams += 1;
@@ -1074,18 +1096,7 @@ fn progress_h2(
                 moved = true;
             }
         }
-        // Законченные и сброшенные потоки.
-        for (id, reset) in h.conn.closed() {
-            let reuse = h.conn.reusable(id);
-            if let Some(up) = h.ups.remove(&id) {
-                if reuse && !reset && up.connected && !up.eof && !up.broken && h.idle.len() < H2_IDLE_MAX {
-                    h.idle.push((up, Instant::now()));
-                } else {
-                    drop_up(up, reset, poll, owners);
-                }
-                moved = true;
-            }
-        }
+        moved |= drop_closed(h, poll, owners);
         // Просроченные свободные соединения — закрыть (FIN: запроса в них нет).
         while h.idle.first().is_some_and(|(_, t)| t.elapsed() >= H2_IDLE) {
             let (up, _) = h.idle.remove(0);
@@ -1129,12 +1140,15 @@ fn progress_h2(
         if c.no_streams.is_some() && h.conn.active() != 0 {
             c.streams_since = Instant::now();
         }
-        c.no_streams = (h.conn.active() == 0).then(|| c.no_streams.unwrap_or_else(Instant::now));
+        // Поток закрыт с последним кадром ответа, а сам кадр клиент мог ещё не
+        // забрать: такое соединение места не уступает.
+        let flushed = h.conn.out().is_empty() && !c.tls.wants_write();
+        let free = h.conn.active() == 0 && flushed;
+        c.no_streams = free.then(|| c.no_streams.unwrap_or_else(Instant::now));
         if c.no_streams.is_some_and(|t| t.elapsed() >= cfg.idle) {
             h.conn.goaway();
         }
-        let flushed = h.conn.out().is_empty() && !c.tls.wants_write();
-        if h.conn.finished() && flushed {
+        if h.conn.finished() && h.conn.out().is_empty() && !c.tls.wants_write() {
             c.tls.send_close_notify();
             let _ = c.tls.write_tls(&mut c.client);
             return false;
@@ -1666,7 +1680,7 @@ fn main() {
             }
             let expired = c.evicted || c.deadline <= Instant::now() && !c.waits_for_gateway();
             let mut alive = if expired {
-                if c.handshaking {
+                if c.handshaking && !c.evicted {
                     stats.timeouts += 1;
                 }
                 false
@@ -1726,7 +1740,12 @@ fn main() {
                     }
                 }
                 if c.handshaking {
-                    trace_connection(&c, &cfg, if expired { "timeout" } else { "failed" });
+                    let how = match (c.evicted, expired) {
+                        (true, _) => "evicted",
+                        (_, true) => "timeout",
+                        _ => "failed",
+                    };
+                    trace_connection(&c, &cfg, how);
                     stats.handshakes -= 1;
                 }
                 stats.conns -= 1;

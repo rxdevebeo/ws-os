@@ -172,6 +172,14 @@ pub(super) async fn rewound(st: &mut State) -> Result<(), Error> {
     r.map(|_| ())
 }
 
+/// Суперблок отправлен, а диск о нём не ответил: какое состояние найдёт
+/// следующая загрузка, неизвестно. Снимает удачная фиксация.
+static UNSURE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn unsure() -> bool {
+    UNSURE.load(Ordering::Acquire)
+}
+
 pub(super) fn abandoned() -> bool {
     SWAP.load(Ordering::Acquire) == SWAP_ABANDONED
 }
@@ -549,9 +557,11 @@ async fn write(st: &mut State, mut writes: Writes, checkpoint: bool) -> Result<(
         if let Err(e) = st.disks.seal(&mut head).await {
             // Суперблок мог дойти до диска: его блоки не занимать (Х5).
             st.store.hold(plan.next);
+            UNSURE.store(true, Ordering::Release);
             return Err(e);
         }
         st.store.apply(plan.next);
+        UNSURE.store(false, Ordering::Release);
         st.disks.committed(st.store.generation());
         GENERATION.store(st.store.generation(), Ordering::Release);
         crate::metrics::VOL_USED_BLOCKS.set(st.store.capacity().1);

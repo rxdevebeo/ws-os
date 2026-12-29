@@ -234,7 +234,9 @@ administrator key has no limits.
 
 `release cancel` during the trial of a release that migrated `/data` in
 exclusive mode returns the data to the snapshot too, so everything written since
-the trial began is lost. A key with `role=agent` gets `needs-data-rollback` instead,
+the trial began is lost. Without the snapshot the command is refused while the
+programs still run. If the disk fails on the way, the answer says what is already
+returned and what to repeat; programs stay stopped until the reboot. A key with `role=agent` gets `needs-data-rollback` instead,
 unless it also has `can=data`. A deploy key may do it: `wsos deploy --check`
 cancels a failed deploy this way.
 

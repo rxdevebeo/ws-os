@@ -784,7 +784,7 @@ async fn confirm(epoch: u64) {
                         &alloc::format!("trial unhealthy, cancelled: {why}"),
                     );
                     crate::migrate::undo_trial("the trial release is cancelled").await;
-                    let _ = crate::release::cancel().await;
+                    crate::release::cancel_for_reboot().await;
                     crate::notify::drain().await;
                     reboot_clean().await;
                 }
@@ -856,7 +856,11 @@ async fn confirm(epoch: u64) {
                 return;
             }
             let c = confirm_now().await;
-            if c.saved.is_ok() {
+            if let Err(why) = &c.release {
+                // Проба осталась пробой: без повтора она откатилась бы сама.
+                hold(&mut held, why);
+                crate::metrics::BOOT_TRIAL_HELD.set(1);
+            } else if c.saved.is_ok() {
                 return;
             }
             // Счётчик загрузок не записан: следующая сочла бы эту
@@ -898,7 +902,7 @@ async fn confirm(epoch: u64) {
                 &alloc::format!("trial unhealthy, cancelled: {why}"),
             );
             crate::migrate::undo_trial("the trial release is cancelled").await;
-            let _ = crate::release::cancel().await;
+            crate::release::cancel_for_reboot().await;
             crate::notify::drain().await;
             reboot_clean().await;
         }
@@ -1040,8 +1044,9 @@ async fn save_data() -> bool {
 
 /// Что вышло из подтверждения загрузки.
 pub struct Confirmed {
-    /// О пробном выпуске; `None` — подтверждать было нечего.
-    pub release: Option<String>,
+    /// О пробном выпуске; `None` — подтверждать было нечего, ошибка — он
+    /// остался пробным.
+    pub release: Result<Option<String>, String>,
     /// Записан ли на том сброшенный счётчик загрузок.
     pub saved: Result<(), i64>,
 }
@@ -1054,10 +1059,10 @@ pub async fn confirm_now() -> Confirmed {
     crate::metrics::BOOT_TRIAL_HELD.set(0);
     // Проба подтверждена (не «слот держит другой контейнер»): прежнее
     // поколение подмены больше не нужно.
-    if released.is_some() && !crate::release::trial_running() {
+    if matches!(released, Ok(Some(_))) && !crate::release::trial_running() {
         crate::swap::confirmed();
     }
-    if let Some(t) = &released {
+    if let Ok(Some(t)) | Err(t) = &released {
         log!("release", "{t}");
     }
     if !crate::volume::mounted() {
@@ -1125,7 +1130,7 @@ pub async fn confirm_console() -> Result<String, Refusal> {
     crate::audit::record("boot", "confirmed from the console");
     let done = confirm_now().await;
     let mut t = String::new();
-    if let Some(r) = done.release {
+    if let Ok(Some(r)) | Err(r) = &done.release {
         let _ = writeln!(t, "{r}");
     }
     if let Err(e) = done.saved {
@@ -1139,6 +1144,9 @@ pub async fn confirm_console() -> Result<String, Refusal> {
     } else {
         "boot confirmed (no data volume: nothing to save)\n"
     });
+    if done.release.is_err() {
+        return Err(Code::Failed.with(t));
+    }
     Ok(t)
 }
 

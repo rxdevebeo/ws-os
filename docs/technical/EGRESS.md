@@ -532,7 +532,7 @@ its user.
   every connection: a private network, loopback, cloud metadata or the machine
   itself is refused, even if the name pointed outside when it was added.
   Redirects are not followed.
-- One address takes at most half of the queue and `per_target_day` messages a
+- One address takes at most half of the queue, in messages and in bytes, and `per_target_day` messages a
   day; a silent recipient does not hold up the others. The channel belongs to
   one program.
 

@@ -4,7 +4,8 @@
 # полной очереди: отмена пачки не должна останавливать таймер, а очередь
 # после сброса должна ожить. Порт AHCI освобождается, если читатель ушёл
 # после завершения команды, а после сбоя линии SATA порт сбрасывает её и
-# читает дальше, но только с прежнего диска. Чтение, которое ничего не передало, — ошибка (virtio-blk, AHCI). Около минуты на шину.
+# читает дальше, но только с прежнего диска; короткий ответ о том, кто на линии,
+# чужим диском не назван. Чтение, которое ничего не передало, — ошибка (virtio-blk, AHCI). Около минуты на шину.
 #   DISK_CANCEL_IMG  готовый образ вместо сборки
 #   DISK_CANCEL_BUS  шины через пробел (по умолчанию «blk scsi»)
 set -euo pipefail
@@ -56,6 +57,9 @@ for bus in ${DISK_CANCEL_BUS:-blk scsi}; do
         ! grep -aq "disk-cancel: AHCI link reset passed" "$log" ||
         ! grep -aq "disk-cancel: AHCI other disk passed" "$log" ||
         ! grep -aq "disk-cancel: AHCI short read passed" "$log" ||
+        ! grep -aq "disk-cancel: AHCI short identify passed" "$log" ||
+        ! grep -aq "answered 0 of 512 bytes to IDENTIFY after a link reset" "$log" ||
+        [[ $(grep -ac "another disk answers after a link reset" "$log") != 1 ]] ||
         ! grep -aq "short virtio-blk read refused: $([[ $bus == blk ]] && echo true || echo false)" "$log"; then
         grep -a "disk-cancel" "$log" >&2
         exit 1

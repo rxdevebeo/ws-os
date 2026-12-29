@@ -577,7 +577,7 @@ fn begin(area: &str, replace: bool) -> Result<(), String> {
 }
 
 /// Прежние файлы областей — вон, загруженные — на их место, одной фиксацией.
-/// Ошибка оставляет на диске прежнее.
+/// Ошибка оставляет на диске прежнее, кроме [`super::UNSURE`].
 async fn put_in_place(areas: &BTreeSet<String>, replace: bool) -> Result<(), String> {
     // Последние записи остановленных программ: подмена может и не состояться.
     commit(Scope::All).await.map_err(|e| explain("commit", e))?;
@@ -598,6 +598,9 @@ async fn put_in_place(areas: &BTreeSet<String>, replace: bool) -> Result<(), Str
         Err(e) => Err(e),
     };
     done.map_err(|e| match e {
+        _ if super::UNSURE.load(Ordering::Acquire) => format!(
+            "the disk did not answer, error {e}: the next boot may find the old files or the new ones, look at them after it"
+        ),
         ENOSPC => String::from("no space to change all the names at once: the old files stay, delete some of them first"),
         e => format!("error {e}"),
     })
@@ -620,7 +623,7 @@ async fn swap(
         let done = match put_in_place(&areas, replace).await {
             Ok(()) => Ok(format!("{what}\nrebooting\n")),
             Err(e) => Err(format!(
-                "{what}, but they cannot be put in place ({e}); rebooting"
+                "{what}, but they are not put in place ({e}); rebooting"
             )),
         };
         let text = match &done {

@@ -127,7 +127,8 @@ machine in recovery mode.
 
 A program gets `SIGTERM`, then `SIGKILL` after `stop_timeout_s` (10 s). Finish the
 requests that have begun and close the database. This also happens on every
-deployment.
+deployment. Before a reboot or a restore of the data running jobs are stopped the
+same way, a migration (`before`) too: write it so that it can start again.
 
 ### Restarting by hand
 

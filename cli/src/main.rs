@@ -196,8 +196,9 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       until the job is done, requests wait in the gateway, on failure the
       volume returns to the snapshot taken before the migration
       (permanently: mode = exclusive on the job).
-      --hold: crashes and errors of the programs do not cancel the trial,
-      only wsos confirm or wsos rollback ends it (docs/technical/OPERATIONS.md: a
+      --hold: crashes and errors of the programs do not cancel the trial: it
+      waits for wsos confirm or wsos rollback; without errors the release
+      confirms itself after 5 minutes (docs/technical/OPERATIONS.md: a
       captured program must not be able to stop its own fix; admin key).
       The code must have run in wsos dev or wsos dev test (--dir, the last
       session) without a refused syscall: on the server that is a killed
@@ -278,12 +279,13 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       lines \"ID PACKAGE YYYY-MM-DD REASON\", ignored until that day.
       Exit code 0: none, 1: found (--fixable: found and a fix is out), 2: not everything could be checked
   wsos backups pull HOST DIR [--store data|db] [--last N] [--days N] [--weeks N]
-                             [--months N] [--max-gib N] [--reserve-gib N]
+                             [--months N] [--max-gib N] [--reserve-gib N] [--moved]
       take a copy of /data (or /db) to this machine, check it and its SQLite
       databases, remove the copies that are past the steps (7 last, 14 days,
       8 weeks, 12 months). For cron, with a key of role=backup; exit code 1 if
-      the copy is not good. pull and verify: --db-seconds N, the time for the
-      check of a database (600)
+      the copy is not good. A directory is for one store of one server; --moved:
+      HOST took the place of the server whose copies are there. pull and verify:
+      --db-seconds N, the time for the check of a database (600)
   wsos backups check DIR [--max-age-hours N]   exit code 1 without a fresh good copy
   wsos backups verify DIR [COPY]               check again: checksums, databases
   wsos backups list DIR [--area PROGRAM]       copies; files and rows of tables
@@ -981,7 +983,8 @@ fn backups_cmd(rest: &[String]) -> Result<(), Failure> {
         "list" | "diff" => &["area"],
         _ => return Err(usage("backups pull|check|verify|list|diff")),
     };
-    let a = Args::parse(rest, known)?;
+    let switches: &[&str] = if action == "pull" { &["moved"] } else { &[] };
+    let a = Args::parse_with(rest, known, switches)?;
     let number = |name: &str, default: f64| match a.flag(name).map(str::parse::<f64>) {
         None => Ok(default),
         Some(Ok(n)) if n.is_finite() && n >= 0.0 => Ok(n),
@@ -1011,6 +1014,7 @@ fn backups_cmd(rest: &[String]) -> Result<(), Failure> {
                 },
                 max_gib: number("max-gib", 64.0)?,
                 reserve_gib: number("reserve-gib", 1.0)?,
+                moved: a.on("moved"),
             };
             good(backups::pull(&o, Path::new(dir), seconds)?)
         }

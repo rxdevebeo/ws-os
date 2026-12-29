@@ -1559,13 +1559,17 @@ pub fn lasting(t: &Thread, fd: u64) -> bool {
     })
 }
 
-/// Файл `/data` открыт с `O_DSYNC` или `O_SYNC`: запись возвращается, когда
-/// данные на диске. Без копии `Arc`: спрашивает каждая запись.
-pub fn synchronous(t: &Thread, fd: u64) -> bool {
+/// Вызов записал в открытый файл. Файл `/data`, открытый с `O_DSYNC` или
+/// `O_SYNC`, — вызов вернётся, когда данные на диске ([`Thread::durable`]).
+/// Решает сам файл: под номером дескриптора к концу вызова бывает уже другой.
+fn wrote(t: &Thread, f: &OpenFile) {
     const O_DSYNC: u32 = 0o10000;
-    matches!(t.proc.files.lock().fds.get(fd as usize), Some(Some(f))
-        if f.file.flags.load(Ordering::Relaxed) & O_DSYNC != 0
-            && matches!(&f.file.kind, FileKind::Mem(m) if m.data_owner().is_some()))
+    if f.flags.load(Ordering::Relaxed) & O_DSYNC != 0
+        && matches!(&f.kind, FileKind::Mem(m) if m.data_owner().is_some())
+    {
+        t.durable.store(true, Ordering::Relaxed);
+    }
+    changes::wrote(t, f);
 }
 
 /// Есть ли у дескриптора что сохранять на томе. У `/tmp`, сокетов и файлов
@@ -1634,7 +1638,7 @@ fn write_bytes(t: &Thread, f: &OpenFile, data: &[u8], at: Option<u64>) -> i64 {
             match m.write_at(start, data) {
                 Ok(end) => {
                     if len > 0 {
-                        changes::wrote(t, f);
+                        wrote(t, f);
                     }
                     if at.is_none() {
                         *pos = end;
@@ -1968,7 +1972,7 @@ pub fn copy_file_range(
             return Ok(0);
         }
         let end = dst.write_at(Some(to), &buf[..k])?;
-        changes::wrote(t, &out);
+        wrote(t, &out);
         let n = end - to;
         input.audit_secret_read(&t.proc, n as usize);
         advance(t, &input, in_ptr, in_off, n)?;

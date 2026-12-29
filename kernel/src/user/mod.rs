@@ -1558,6 +1558,8 @@ pub struct Thread {
     /// Сколько байт вызов уже записал до ожидания: сигнал обрывает его
     /// короткой записью, а не `EINTR` — повтор записал бы их ещё раз.
     pub written: u64,
+    /// Вызов записал в файл, открытый с `O_DSYNC`: ответ — после фиксации.
+    pub durable: core::sync::atomic::AtomicBool,
     /// Куча ядра под поток, записанная на процесс.
     _heap: budget::Charge,
     /// Время процессора потока, мкс (`CLOCK_THREAD_CPUTIME_ID`).
@@ -1877,6 +1879,7 @@ fn spawn_process(
         pinned: None,
         deadline: None,
         written: 0,
+        durable: core::sync::atomic::AtomicBool::new(false),
         _heap: main_heap,
         cpu_us: 0,
         last_fault: None,
@@ -1930,6 +1933,7 @@ pub fn prepare_thread(
         pinned: None,
         deadline: None,
         written: 0,
+        durable: core::sync::atomic::AtomicBool::new(false),
         _heap: heap,
         cpu_us: 0,
         last_fault: None,
@@ -2384,6 +2388,7 @@ async fn run_thread(mut t: Thread) {
                     crate::volume::admit(&owner).await;
                 }
                 let written = core::mem::take(&mut t.written);
+                *t.durable.get_mut() = false;
                 charge_cpu(&mut t, spent.get(), Some(cpu::Source::Syscall));
                 computing = match waited.get() {
                     true => 0,

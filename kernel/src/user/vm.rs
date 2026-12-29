@@ -176,6 +176,22 @@ pub struct Move {
     pub old: Pages,
     pub new: Pages,
     what: (Prot, Option<(Backing, u64)>),
+    /// Место под записи одного окна таблиц ([`AddressSpace::copy_entries`]),
+    /// взятое до первой порции: возврат памяти не просит.
+    entries: Entries,
+}
+
+type Entries = Vec<(u64, u64)>;
+
+/// Страниц в окне [`AddressSpace::copy_entries`].
+const WINDOW: u64 = 512;
+
+fn entries() -> Result<Entries, VmError> {
+    let mut list = Vec::new();
+    match memory::try_grow(&mut list, WINDOW as usize) {
+        true => Ok(list),
+        false => Err(VmError::NoMemory),
+    }
 }
 
 /// Источник страниц отображения файла.
@@ -827,6 +843,7 @@ impl AddressSpace {
     pub fn move_to_free(&mut self, old: Pages, len: u64) -> Result<u64, VmError> {
         let (prot, file) = self.mapping(old).ok_or(VmError::Fault)?;
         let new = self.find_free(len).ok_or(VmError::NoSpace)?;
+        let mut entries = entries()?;
         let evicted = crate::smp::evict(self.root());
         self.harvest_held(old.start(), old.end(), Some(&evicted));
         let held = self.hold_shared(old)?;
@@ -835,7 +852,7 @@ impl AddressSpace {
             .map_err(area_err)?;
         // Страницы сначала видны по обоим адресам: потоки программы выведены
         // с ядер, а при отказе достаточно снять новые записи.
-        let moved = self.copy_entries(old, new.start()).and_then(|()| {
+        let moved = self.copy_entries(old, new.start(), &mut entries).and_then(|()| {
             self.vmas
                 .remove(old, &mut heap_allows)
                 .map(|_| ())
@@ -863,17 +880,23 @@ impl AddressSpace {
     pub fn begin_move(&mut self, old: Pages, len: u64) -> Result<Move, VmError> {
         let what = self.mapping(old).ok_or(VmError::Fault)?;
         let new = self.find_free(len).ok_or(VmError::NoSpace)?;
+        let entries = entries()?;
         self.vmas
             .insert(new, what.0, what.1.clone(), &mut heap_allows)
             .map_err(area_err)?;
-        Ok(Move { old, new, what })
+        Ok(Move {
+            old,
+            new,
+            what,
+            entries,
+        })
     }
 
     /// Переносит свои страницы порции `p` прежнего места на новое, а с `back`
     /// — обратно. Кадр всё время записан в одном месте: между порциями другие
     /// потоки программы работают и могут снять любое из двух отображений.
     /// Сняли или заменили — `Fault`, и страницы остаются где были.
-    pub fn move_piece(&mut self, m: &Move, p: Pages, back: bool) -> Result<(), VmError> {
+    pub fn move_piece(&mut self, m: &mut Move, p: Pages, back: bool) -> Result<(), VmError> {
         let shift = p.start() - m.old.start();
         let there = Pages::new(m.new.start() + shift, p.len()).ok_or(VmError::Fault)?;
         if !self.is_part(p, m, shift) || !self.is_part(there, m, shift) {
@@ -884,7 +907,7 @@ impl AddressSpace {
         self.harvest_held(from.start(), from.end(), Some(&evicted));
         // Туда могли обратиться раньше времени: там только пустые страницы.
         self.drop_pages(to, &evicted);
-        let moved = self.copy_entries(from, to.start());
+        let moved = self.copy_entries(from, to.start(), &mut m.entries);
         let stale = if moved.is_ok() { from } else { to };
         let mut shared = 0;
         self.walk(stale.start(), stale.end(), |_, entry| {
@@ -896,6 +919,22 @@ impl AddressSpace {
         // обходится без новых и отказать не может.
         drop(evicted);
         moved
+    }
+
+    /// Снимает порцию `p` опустевшего места: прежнего, а с `back` — нового.
+    /// Занятое другим потоком не трогает. Кадры файла держит сам `m`.
+    pub fn end_move(&mut self, m: &Move, p: Pages, back: bool) -> Result<(), VmError> {
+        let shift = p.start() - if back { m.new.start() } else { m.old.start() };
+        if !self.is_part(p, m, shift) {
+            return Ok(());
+        }
+        let evicted = crate::smp::evict(self.root());
+        self.harvest_held(p.start(), p.end(), Some(&evicted));
+        if self.vmas.remove(p, &mut heap_allows).map_err(area_err)? {
+            self.drop_pages(p, &evicted);
+            self.free_tables(p, &evicted);
+        }
+        Ok(())
     }
 
     /// `p` — всё ещё часть переносимого отображения со сдвигом `shift`.
@@ -912,12 +951,9 @@ impl AddressSpace {
     }
 
     /// Повторяет записи таблицы для своих страниц `old` с адреса `to`.
-    fn copy_entries(&mut self, old: Pages, to: u64) -> Result<(), VmError> {
-        const WINDOW: u64 = 512;
-        let mut pages: Vec<(u64, u64)> = Vec::new();
-        if !memory::try_grow(&mut pages, WINDOW as usize) {
-            return Err(VmError::NoMemory);
-        }
+    /// `pages` — место на [`WINDOW`] записей.
+    fn copy_entries(&mut self, old: Pages, to: u64, pages: &mut Entries) -> Result<(), VmError> {
+        pages.clear();
         let mut at = old.start();
         while at < old.end() {
             let end = (at + WINDOW * PAGE_SIZE).min(old.end());

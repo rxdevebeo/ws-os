@@ -544,12 +544,37 @@ pub fn refuse_cancel(rights: wsos_manifest::keys::Rights) -> Option<String> {
     ))
 }
 
+/// Останавливает программы и возвращает данные к снимку. Снимка нет — отказ,
+/// пока программы ещё работают; не вернулось — отказ говорит, что они стоят.
+async fn stop_and_restore(why: &str) -> Result<String, Refusal> {
+    let r = record().ok_or_else(|| Code::NoTrial.with("no migration snapshot on the volume"))?;
+    if gone(&r).await {
+        return Err(Code::NotFound.with(format!(
+            "snapshot {} is gone: /data cannot be returned to it; nothing is changed, the trial release keeps running",
+            r.snapshot
+        )));
+    }
+    crate::apps::stop_all().await;
+    restore(why).await.map_err(|e| {
+        Code::Failed.with(format!(
+            "{e}\n/data is not returned and the trial is not cancelled; programs are stopped until the reboot: repeat the command, or start the trial release again with ssh HOST reboot"
+        ))
+    })
+}
+
+/// Данные вернулись, а запись о выпуске — нет.
+fn only_data(e: Refusal) -> Refusal {
+    e.code.with(format!(
+        "{}\n/data is back to its snapshot, but the trial is not cancelled; programs are stopped until the reboot: repeat ssh HOST release cancel before it",
+        e.text
+    ))
+}
+
 /// Пробная загрузка с монопольной миграцией: `release cancel` — программы
 /// стоят, данные к снимку, проба отменена; дальше — перезагрузка.
 pub async fn cancel_exclusive() -> Result<String, Refusal> {
-    crate::apps::stop_all().await;
-    let mut text = restore("release cancel").await?;
-    text.push_str(&crate::release::cancel().await?);
+    let mut text = stop_and_restore("release cancel").await?;
+    text.push_str(&crate::release::cancel().await.map_err(only_data)?);
     text.push_str("programs are stopped until the reboot: ssh HOST reboot\n");
     Ok(text)
 }
@@ -586,9 +611,8 @@ pub async fn rollback_data(confirm: Option<&str>) -> Result<String, Refusal> {
                 return crate::swap::revert_with("release rollback --data from the console", true)
                     .await;
             }
-            crate::apps::stop_all().await;
-            let mut text = restore("release rollback --data").await?;
-            text.push_str(&crate::release::rollback().await?);
+            let mut text = stop_and_restore("release rollback --data").await?;
+            text.push_str(&crate::release::rollback().await.map_err(only_data)?);
             text.push_str("programs are stopped until the reboot\n");
             Ok(text)
         }

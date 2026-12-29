@@ -18,6 +18,7 @@
 
 pub mod archive;
 mod changes;
+mod groups;
 mod owed;
 
 use crate::blk::{self, Device, Frame, Op};
@@ -598,7 +599,7 @@ pub fn init() {
             rest.push(d);
             continue;
         }
-        match Store::mount(&mut d.disk, guard) {
+        match Store::mount_as(&mut d.disk, storage::DB, guard) {
             Ok(Some(s)) => found = Some((d, s)),
             Ok(None) if blank.is_none() => blank = Some(d),
             Ok(None) => rest.push(d),
@@ -607,6 +608,7 @@ pub fn init() {
                 let foreign = [
                     Error::Corrupt("no valid superblock"),
                     Error::Invalid("disk too small"),
+                    wsos_store::FOREIGN_ROLE,
                 ];
                 if storage::marked(&mut d.disk, b"WSOSDB01") {
                     log!(
@@ -860,12 +862,16 @@ impl State {
     /// Годится ли имя `path`. Перенос на него места не требует: прежнее имя
     /// освобождается ([`State::has_name`] — только для нового).
     fn may_create(&self, path: &str) -> Result<(), i64> {
-        if path.len() > MAX_PATH || path.split('/').any(|c| c.len() > 255) {
+        // Каталог загрузки — не часть имени: в архиве его нет, и путь
+        // предельной длины обязан загрузиться обратно.
+        let own = path.strip_prefix(archive::NEW).and_then(|p| p.strip_prefix('/'));
+        let own = own.unwrap_or(path);
+        if own.len() > MAX_PATH || own.split('/').any(|c| c.len() > 255) {
             return Err(ENAMETOOLONG);
         }
         // Тем же правилом, что хранилище: отвергнутое им изменение стояло бы
         // первым в очереди, и не прошла бы ни одна фиксация.
-        if !wsos_store::valid_path(path) {
+        if !wsos_store::valid_path(own) {
             return Err(EINVAL);
         }
         // Областей программы не заводят.
@@ -2330,6 +2336,9 @@ enum Done {
 /// Подмена областей сорвалась на середине (`archive`): состояние в памяти
 /// больше не фиксируется, машина перезагружается с тем, что на диске.
 static ABANDONED: AtomicBool = AtomicBool::new(false);
+/// Суперблок отправлен, а диск о нём не ответил: какое состояние найдёт
+/// следующая загрузка, неизвестно. Снимает удачная фиксация.
+static UNSURE: AtomicBool = AtomicBool::new(false);
 /// Идёт подмена областей: её имена — одной фиксацией или никак. Сбой между
 /// двумя оставил бы на диске ни прежних файлов, ни загруженных.
 static WHOLE: AtomicBool = AtomicBool::new(false);
@@ -2516,11 +2525,10 @@ async fn apply(
             }
         })?;
         while !part.pages.is_empty() {
-            let n = part.pages.len().min(STEP);
+            let n = groups::portion(&part.pages, STEP, GROUP as u32);
             // Длина не обгоняет данные, даже если дальше — ошибка.
             let end = (u64::from(part.pages[n - 1].0) + 1) * PAGE;
-            extend(id, end.min(part.len)).await?;
-            stage(id, &part.pages[..n], owed).await?;
+            stage(id, end.min(part.len), &part.pages[..n], owed).await?;
             let staged: Vec<u32> = part.pages.drain(..n).map(|(p, _)| p).collect();
             state(|s| {
                 if let Some(i) = s.inodes.get_mut(&ino) {
@@ -2597,20 +2605,24 @@ async fn change_names(c: &Change) -> Result<(), Error> {
     }
 }
 
-/// Отводит страницам новые блоки; сами записи — в `owed`. Диск не нужен:
-/// прежние блоки освободит контрольная точка.
-async fn stage(id: u32, pages: &[(u32, Arc<Frame>)], owed: &mut Owed) -> Result<(), Error> {
+/// Отводит страницам новые блоки, файлу — длину не меньше `len`; сами записи —
+/// в `owed`. Диск не нужен: прежние блоки освободит контрольная точка. Отказ
+/// ничего не меняет: сделанное наполовину записала бы фиксация другого файла.
+async fn stage(
+    id: u32,
+    len: u64,
+    pages: &[(u32, Arc<Frame>)],
+    owed: &mut Owed,
+) -> Result<(), Error> {
     let mut copies = Vec::with_capacity(pages.len());
-    for (_, f) in pages {
-        copies.push(Outgoing::new(f)?);
+    for (p, f) in pages {
+        copies.push((*p, Outgoing::new(f)?));
     }
     on_store(|s| {
-        for ((p, _), mut c) in pages.iter().zip(copies) {
-            // `None` — страница из нулей: писать нечего.
-            if let Some(b) = s.stage(id, *p, c.bytes())? {
-                owed.pages.push((b, c));
-            }
-        }
+        let placed = s.stage_all(id, len, &mut copies)?;
+        // `None` — страница из нулей: писать нечего.
+        let writes = placed.into_iter().zip(copies);
+        owed.pages.extend(writes.filter_map(|(b, (_, c))| Some((b?, c))));
         Ok(())
     })
     .await?
@@ -2698,6 +2710,7 @@ async fn write_plan(half: usize, pin: bool, owed: &mut Owed) -> Result<(), Error
 
 /// Суперблок на диске (или мог туда попасть): хранилище принимает план.
 async fn settle(next: Pending, done: Result<(), Error>, pin: bool) -> Result<(), Error> {
+    UNSURE.store(done.is_err(), Ordering::Release);
     let (free, generation) = on_store(|s| {
         match done {
             Ok(()) => {

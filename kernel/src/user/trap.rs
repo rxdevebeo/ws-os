@@ -492,9 +492,12 @@ wsos_user_trap:
     pc_verw = const PC_VERW,
     pc_ibrs = const PC_IBRS,
     pc_ibrs_off = const PC_IBRS_OFF,
-    // Все биты, кроме DF (10) и AC (18); `and` с imm32 расширяет знак.
-    clear_flags = const !((1i32 << 10) | (1i32 << 18)),
+    clear_flags = const CLEAR_FLAGS,
 );
+
+/// Маска флагов на входе в ядро: все биты, кроме DF (10) и AC (18); `and` с
+/// imm32 расширяет знак.
+pub(crate) const CLEAR_FLAGS: i32 = !((1 << 10) | (1 << 18));
 
 /// Заглушки векторов: из кольца 0 — переход в обычный обработчик ядра
 /// (`kernel`), из кольца 3 — в `wsos_user_trap`. `$cs_off` — смещение CS в
@@ -551,6 +554,11 @@ macro_rules! ist_stub {
             core::arch::naked_asm!(
                 "test qword ptr [rsp + 8], 3",
                 "jnz 4f",
+                // На первых инструкциях входа DF и AC — ещё программы: с AC
+                // обработчик работал бы без SMAP. `iretq` вернёт их из кадра.
+                "pushfq",
+                "and qword ptr [rsp], {clear_flags}",
+                "popfq",
                 "push rax",
                 "mov rax, cr3",
                 "cmp rax, [rsp + 48]",
@@ -560,7 +568,6 @@ macro_rules! ist_stub {
                 "3:",
                 "mov rax, [rsp + 56]",
                 "mov cr3, rax",
-                "cld",
                 "push rcx",
                 "push rdx",
                 "push rsi",
@@ -591,6 +598,7 @@ macro_rules! ist_stub {
                 "jmp wsos_user_trap",
                 kernel = sym $kernel,
                 window = sym $window,
+                clear_flags = const $crate::user::trap::CLEAR_FLAGS,
                 vector = const $vector,
             )
         }

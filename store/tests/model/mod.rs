@@ -83,6 +83,8 @@ pub struct Mem {
     pub log: Option<Vec<Write>>,
     /// Через столько записей диск откажет.
     pub fail_after: Option<usize>,
+    /// Блоки, которые диск не читает.
+    pub unread: BTreeSet<u64>,
     pub reads: usize,
     pub writes: usize,
 }
@@ -103,6 +105,9 @@ impl Disk for Mem {
     fn read(&mut self, block: u64, buf: &mut Block) -> Result<(), Error> {
         assert!(block < self.blocks, "read past the disk");
         self.reads += 1;
+        if self.unread.contains(&block) {
+            return Err(Error::Io);
+        }
         match self.data.get(&block) {
             Some(b) => buf.copy_from_slice(&**b),
             None => buf.fill(0),

@@ -1805,6 +1805,10 @@ pub async fn program(m: &'static Manifest, i: usize, generation: u32, jobs: bool
                 BLOCKED.lock().retain(|n| *n != p.process.name);
                 return;
             }
+            // Задание оборвала остановка: это не отказ, повторит его загрузка.
+            if code != 0 && user::shutting_down() {
+                return;
+            }
             if code == 0 {
                 break;
             }
@@ -2141,7 +2145,11 @@ async fn jobs_over(generation: Option<u32>) {
     let left = || -> Vec<&'static str> {
         let all = ACTIVE.lock();
         let ours = all.iter().filter(|(_, g)| generation.is_none_or(|own| *g == own));
-        ours.map(|(n, _)| *n).collect()
+        let mut names: Vec<_> = ours.map(|(n, _)| *n).collect();
+        if generation.is_none() {
+            names.extend(running_jobs());
+        }
+        names
     };
     while !left().is_empty() {
         if crate::time::uptime_us() >= until {
@@ -2959,8 +2967,8 @@ pub fn restart_hung(port: u16, pid: Option<u32>, why: &str) -> bool {
 }
 
 /// Порт процесса и сколько секунд дать ему на остановку — по манифесту его
-/// поколения; `None` — это не программа и не идущее задание расписания или
-/// консоли (их запись в `/data` оборвал бы сброс машины).
+/// поколения; `None` — это не программа и не идущее задание: запись задания в
+/// `/data` оборвал бы сброс машины, а миграция писала бы поверх замены данных.
 fn stops(proc: &user::Process) -> Option<(Option<u16>, u32)> {
     let m = of(proc.policy.generation)?;
     let program = m.programs.iter().find_map(|p| {
@@ -2971,7 +2979,7 @@ fn stops(proc: &user::Process) -> Option<(Option<u16>, u32)> {
     program.or_else(|| {
         m.jobs
             .iter()
-            .any(|j| !matches!(j.when, When::Before(_)) && j.process.name == proc.name)
+            .any(|j| j.process.name == proc.name)
             .then_some((None, wsos_manifest::STOP_TIMEOUT_S))
     })
 }
@@ -3013,19 +3021,25 @@ pub async fn stop_all() {
     for (p, _, _) in &procs {
         user::post_signal(p, SIGTERM);
     }
+    // Убитая программа ещё отдаёт память и файлы: пока она не вышла, данные
+    // под ней менять рано.
+    let last = procs.iter().map(|(_, _, until)| *until).max().unwrap_or(start);
+    let last = last + u64::from(wsos_manifest::STOP_TIMEOUT_S) * 1_000_000;
     loop {
-        let mut waiting = false;
-        for (p, _, until) in &procs {
-            if p.finished_code().is_none() {
-                if now() >= *until {
-                    p.kill();
-                } else {
-                    waiting = true;
-                }
-            }
-        }
-        if !waiting {
+        procs.retain(|(p, ..)| p.finished_code().is_none());
+        if procs.is_empty() {
             break;
+        }
+        if now() >= last {
+            let names: Vec<&str> = procs.iter().map(|(p, ..)| p.name.as_str()).collect();
+            log!("apps", "WARNING: programs still stopping: {}", names.join(", "));
+            break;
+        }
+        for (p, _, until) in &mut procs {
+            if now() >= *until {
+                p.kill();
+                *until = u64::MAX;
+            }
         }
         crate::timer::sleep_ms(STOP_POLL_MS).await;
     }

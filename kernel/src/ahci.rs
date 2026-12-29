@@ -927,6 +927,16 @@ impl Port {
         if self.regs.read(port::TFD) & port::TFD_ERR != 0 {
             return false;
         }
+        // В буфере короткого ответа — прежние байты: судить не по чему.
+        if let Some(moved) = self.short() {
+            log!(
+                "ahci",
+                "ERROR: port {}: the disk answered {moved} of {} bytes to IDENTIFY after a link reset: trying again later",
+                self.port_no,
+                self.expected
+            );
+            return false;
+        }
         let found = Identity::of(self.bounce.bytes(BLOCK_SIZE));
         #[cfg(feature = "disk-cancel-test")]
         let found = match self.swapped.checked_sub(1) {
@@ -1092,19 +1102,24 @@ impl Port {
             return Some(Err(err));
         }
         self.clear_interrupt();
-        // Передано меньше, чем просили. Ноль — ошибка только при чтении и
-        // только у контроллера, который длину считает ([`Lengths`]).
-        let moved = self.control.at(CMD_LIST_OFFSET).read32(4) as usize;
-        #[cfg(feature = "disk-cancel-test")]
-        let moved = if core::mem::take(&mut self.shorten_next) { 0 } else { moved };
-        let short = self.reading && self.lengths.read(moved, self.expected) == Moved::Short;
-        if short || moved != 0 && moved < self.expected {
+        if let Some(moved) = self.short() {
             return Some(Err(AhciError::Short {
                 moved,
                 expected: self.expected,
             }));
         }
         Some(Ok(()))
+    }
+
+    /// Сколько байт передала законченная команда, если меньше, чем просили.
+    /// Ноль — ошибка только при чтении и только у контроллера, который длину
+    /// считает ([`Lengths`]).
+    fn short(&mut self) -> Option<usize> {
+        let moved = self.control.at(CMD_LIST_OFFSET).read32(4) as usize;
+        #[cfg(feature = "disk-cancel-test")]
+        let moved = if core::mem::take(&mut self.shorten_next) { 0 } else { moved };
+        let short = self.reading && self.lengths.read(moved, self.expected) == Moved::Short;
+        (short || moved != 0 && moved < self.expected).then_some(moved)
     }
 
     /// Просила ли проверка счесть законченную команду сбоем линии.

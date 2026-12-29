@@ -598,7 +598,7 @@ tools/wsos deploy HOST --manifest wsos.toml --app . --live --hold
 ```
 
 With `--hold` (`release set --hold`, `release live --hold`) crashes, 5xx errors
-and programs that are not ready do not cancel the trial: it ends only with
+and programs that are not ready do not cancel the trial: it waits for
 `release confirm` or `release cancel`. A healthy release is still confirmed by
 itself after 5 minutes. The option covers one trial and survives the reboot into
 it, but a third boot without confirmation returns the previous release. Only an

@@ -229,6 +229,10 @@ pub struct Plan {
     whole: bool,
 }
 
+/// Где в печати суперблока номер для следующего файла; 0 — записан до того,
+/// как он там появился.
+const NEXT_ID: core::ops::Range<usize> = 12..20;
+
 /// План без сумм и ссылок. Суммы всего каталога — миллисекунды, а хранилище
 /// для них не нужно: [`Unsealed::seal`] зовут, отпустив его замок.
 pub struct Unsealed {
@@ -239,6 +243,7 @@ pub struct Unsealed {
     generation: u64,
     blocks: u64,
     slot: usize,
+    next_id: u64,
 }
 
 impl Unsealed {
@@ -250,7 +255,7 @@ impl Unsealed {
             prev = Some(*link);
         }
         Plan {
-            superblock: superblock(self.blocks, self.generation, prev).into(),
+            superblock: superblock(self.blocks, self.generation, prev, self.next_id).into(),
             writes: self.writes,
             places: PLACES[self.slot],
             links: self.links,
@@ -483,7 +488,7 @@ impl Store {
             disk.write(at, &[0u8; BLOCK])?;
         }
         disk.flush()?;
-        let buf = superblock(store.blocks, store.generation, None);
+        let buf = superblock(store.blocks, store.generation, None, store.next_id);
         for at in PLACES[store.slot] {
             disk.write(at, &buf)?;
         }
@@ -516,8 +521,6 @@ impl Store {
         }
     }
 
-    /// Суперблок: ссылка на последнюю запись — в его указателе, длина и хеш
-    /// записи — в печати.
     /// Последняя запись журнала из суперблока.
     fn last(h: &Head) -> Option<Link> {
         let mut w = [0u8; 8];
@@ -605,6 +608,15 @@ impl Store {
                 .take(link.start, link.blocks())
                 .map_err(|()| Error::Corrupt("journal overlaps a file"))?;
         }
+        // Номер удалённого файла после переписывания каталога в журнале не
+        // виден, а выдать его снова нельзя: по номерам выбирает выгрузка.
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&h.seal[NEXT_ID]);
+        let next_id = u64::from_le_bytes(w);
+        if next_id > MAX_ID + 1 {
+            return Err(Error::Corrupt("superblock"));
+        }
+        s.next_id = s.next_id.max(next_id);
         s.planned = s.next_id;
         Ok(s)
     }
@@ -965,6 +977,7 @@ impl Store {
             generation: self.generation + 1,
             blocks: self.blocks,
             slot: 1 - self.slot,
+            next_id: self.next_id,
         }))
     }
 
@@ -1040,11 +1053,12 @@ impl Store {
     }
 }
 
-fn superblock(blocks: u64, generation: u64, last: Option<Link>) -> [u8; BLOCK] {
+fn superblock(blocks: u64, generation: u64, last: Option<Link>, next_id: u64) -> [u8; BLOCK] {
     let last = last.unwrap_or_default();
     let mut seal = [0u8; 32];
     seal[..8].copy_from_slice(&last.hash.to_le_bytes());
     seal[8..12].copy_from_slice(&last.len.to_le_bytes());
+    seal[NEXT_ID].copy_from_slice(&next_id.to_le_bytes());
     let head = Head {
         role: ROLE,
         generation,

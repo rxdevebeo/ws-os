@@ -12,6 +12,7 @@ mkdir -p "$work/config/storage" "$work/config/ssh" "$work/root/bin"
 keys=$(mktemp -d)
 host_port=${NVME_MIRROR_PORT:-19660}
 vm=
+nbd=
 stop() {
     if [[ -n $vm ]]; then
         kill "$vm" 2>/dev/null || true
@@ -21,6 +22,7 @@ stop() {
 }
 cleanup() {
     stop
+    [[ -z $nbd ]] || kill "$nbd" 2>/dev/null || true
     rm -f "$keys"/{host_ed25519,client}{,.pub} "$keys/authorized_keys"
     rmdir "$keys"
 }
@@ -119,7 +121,9 @@ boot() {
     for disk in "$@"; do
         n=$((n + 1))
         ((n == 1)) || local DRIVE=
-        args+=(-drive "if=none,id=m$n,format=raw,discard=unmap,file=$work/${disk#*=}${DRIVE:-}" -device "nvme,drive=m$n,serial=${disk%%=*}")
+        local file=${disk#*=}
+        [[ $file == nbd:* ]] || file=$work/$file
+        args+=(-drive "if=none,id=m$n,format=raw,discard=unmap,file=$file${DRIVE:-}" -device "nvme,drive=m$n,serial=${disk%%=*}")
     done
     FIRMWARE=bios MACHINE=q35 MEMORY=512M IMG="$work/wsos.img" HOST_PORT="$host_port" QMP_PORT=$((host_port + 4)) DISK= DATA_DISK= RELEASE_DISK= \
         tools/qemu.sh "${args[@]}" </dev/null >"$log" 2>"$log.qemu" &
@@ -167,7 +171,8 @@ marker 'mirror check: refused 5'
 (($(started) >= saved)) || { echo "FAIL: /data is not readable on the held member" >&2; exit 1; }
 absent 'mirror check: count'
 grep -q 'writes held' <<<"$(console volume status | tee "$work/status")"
-grep -q 'writes are held' <<<"$(console volume replace)"
+! console volume replace >"$work/replace" || { echo "FAIL: volume replace on a held member: code 0" >&2; exit 1; }
+grep -q 'writes are held' "$work/replace"
 grep -q 'writes are held' <<<"$(console volume trim || true)"
 grep -q '^generation' <<<"$(console volume accept | tee "$work/accept")"
 ! grep -q 'writes held' "$work/accept"
@@ -228,11 +233,24 @@ marker 'mirror check: refused 5'
 (($(started) >= saved)) || { echo "FAIL: the rebuilt member is stale" >&2; exit 1; }
 stop
 
-boot fork WSOS-A=a-stale.img
+# Решение владельца не записалось: записи по-прежнему ждут его, повтор удаётся.
+python3 -I tools/nbd-faults.py $((host_port + 30)) "$work/a-stale.img" "$work/a-stale.faults" >"$work/nbd.log" 2>&1 &
+nbd=$!
+sleep 1
+boot fork WSOS-A=nbd://127.0.0.1:$((host_port + 30))
 marker 'mirror check: refused 5'
+echo write >"$work/a-stale.faults"
+! console volume accept >"$work/accept-failed" || { echo "FAIL: volume accept on a failing disk: code 0" >&2; exit 1; }
+: >"$work/a-stale.faults"
+grep -q 'writes held' <<<"$(console volume status | tee "$work/status")" ||
+    { echo "FAIL: a failed volume accept let writes go: $(cat "$work/status")" >&2; exit 1; }
+absent 'mirror check: count'
 console volume accept >/dev/null
 marker 'mirror check: count'
 stop
+kill "$nbd"
+wait "$nbd" 2>/dev/null || true
+nbd=
 sha256sum "$work/a-stale.img" "$work/b-alone.img" >"$work/before"
 boot both WSOS-A=a-stale.img WSOS-B=b-alone.img
 marker 'both mirror members went on alone'

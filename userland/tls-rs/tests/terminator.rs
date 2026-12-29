@@ -93,6 +93,7 @@ const ENV_KEYS: &[&str] = &[
     "MAX_CONNS_PER_IP",
     "MAX_CONNS",
     "H2_QUEUED_KIB",
+    "TLS_SOCKETS",
     "HANDSHAKE_S",
     "IDLE_S",
 ];
@@ -658,7 +659,7 @@ fn enforces_handshake_and_connection_limits() {
     let _backend = accept_backend(&upstream2);
     expect_raw_eof(&mut partial);
     let trace = global.wait_for("tls connection ");
-    assert!(trace.contains(" timeout -") || trace.contains(" accepted http1"), "{trace:?}");
+    assert!(trace.contains(" evicted -") || trace.contains(" accepted http1"), "{trace:?}");
 }
 
 #[test]
@@ -812,6 +813,119 @@ fn answered_connection_gives_its_place_to_a_new_client() {
     let mut second = connect_tls(addr, &config);
     expect_tls_eof(&mut first, false);
     assert_tls_open(&mut second);
+}
+
+/// The last frames of an answer may still wait for the client when its stream is
+/// closed: such a connection keeps its place in a full table.
+#[test]
+fn h2_answer_not_yet_taken_keeps_its_place() {
+    const BODY: usize = 16 << 20;
+    let mut server = Terminator::start(blob_upstream(BODY), &[("HTTP2", "1"), ("MAX_CONNS", "4")]);
+    let addr: SocketAddr = (Ipv4Addr::LOCALHOST, listening_port(&mut server)).into();
+    let config = client_config(&[b"h2"]);
+    let mut client = connect_tls(addr, &config);
+    let mut start = PREFACE.to_vec();
+    // SETTINGS_INITIAL_WINDOW_SIZE and the window of the connection: 1 GiB.
+    start.extend_from_slice(&h2_frame(4, 0, 0, &[0, 4, 0x40, 0, 0, 0]));
+    start.extend_from_slice(&h2_frame(8, 0, 0, &(1u32 << 29).to_be_bytes()));
+    start.extend_from_slice(&h2_get(1, "/blob"));
+    client.write_all(&start).unwrap();
+    // Three more take the other places, with answers they do not read.
+    let _busy: Vec<_> = (0..3)
+        .map(|_| {
+            let mut other = connect_tls(addr, &config);
+            other.write_all(&h2_client_start()).unwrap();
+            other.write_all(&h2_get(1, "/blob")).unwrap();
+            other
+        })
+        .collect();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = stop.clone();
+    // New clients ask for a place all the time; who gets it keeps it busy.
+    let others = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            let name = ServerName::try_from(SERVER_NAME).unwrap();
+            let conn = ClientConnection::new(config.clone(), name).unwrap();
+            let mut other = StreamOwned::new(conn, tcp_to(addr));
+            let ask = [h2_client_start(), h2_get(1, "/blob")].concat();
+            if other.write_all(&ask).and_then(|()| other.flush()).is_ok() {
+                held.push(other);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let mut got = 0;
+    loop {
+        let frame = read_h2_frame(&mut client);
+        assert!(frame.kind != 7 && frame.kind != 3, "frame {} after {got} bytes", frame.kind);
+        if frame.kind != 0 {
+            continue;
+        }
+        let before = got / (64 << 10);
+        got += frame.payload.len();
+        if frame.flags & 1 != 0 {
+            break;
+        }
+        // More than the sockets hold is read slowly.
+        if got > BODY - (10 << 20) && got / (64 << 10) != before {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    others.join().unwrap();
+    assert_eq!(got, BODY);
+}
+
+/// A client at its limit cancels a stream and opens another in one write: the
+/// new stream gets the place of the cancelled one.
+#[test]
+fn h2_stream_opened_with_a_cancel_is_not_refused() {
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let mut server = Terminator::start(
+        upstream.local_addr().unwrap().port(),
+        &[("HTTP2", "1"), ("TLS_SOCKETS", "64")],
+    );
+    let addr: SocketAddr = (Ipv4Addr::LOCALHOST, listening_port(&mut server)).into();
+    let mut client = connect_tls(addr, &client_config(&[b"h2"]));
+    client.write_all(&h2_client_start()).unwrap();
+    // Whether a stream is refused once everything sent so far is handled: the
+    // refusal may follow the answer to the first PING, but not to the second.
+    let refused = |client: &mut TlsStream| {
+        let mut any = false;
+        for _ in 0..2 {
+            client.write_all(&h2_frame(6, 0, 0, &[0; 8])).unwrap();
+            loop {
+                let frame = read_h2_frame(client);
+                any |= frame.kind == 3;
+                if frame.kind == 6 {
+                    break;
+                }
+            }
+        }
+        any
+    };
+    let mut held = Vec::new();
+    let mut id = 1;
+    loop {
+        client.write_all(&h2_get(id, "/held")).unwrap();
+        if refused(&mut client) {
+            break;
+        }
+        held.push((id, accept_backend(&upstream)));
+        id += 2;
+        assert!(held.len() < 64, "nothing is refused");
+    }
+    assert!(held.len() > 2);
+    for (old, _) in std::mem::take(&mut held) {
+        id += 2;
+        let mut both = h2_rst(old, 8);
+        both.extend_from_slice(&h2_get(id, "/next"));
+        client.write_all(&both).unwrap();
+        assert!(!refused(&mut client), "stream {id} is refused");
+        held.push((id, accept_backend(&upstream)));
+    }
 }
 
 #[test]

@@ -817,13 +817,7 @@ pub async fn dispatch(t: &mut Thread) {
             -ENOSYS
         }
     };
-    let ret = match nr {
-        SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_PWRITEV | SYS_PWRITEV2 | SYS_SENDFILE => {
-            durable(t, a0, ret).await
-        }
-        SYS_COPY_FILE_RANGE | SYS_SPLICE => durable(t, a2, ret).await,
-        _ => ret,
-    };
+    let ret = durable(t, ret).await;
     t.proc.io.done(nr, ret);
     if ret > 0
         && let Some(i) = io::target(nr)
@@ -866,10 +860,10 @@ async fn sync(t: &Thread) -> Result<(), i64> {
     }
 }
 
-/// Итог записи `ret` в файл `fd`: у открытого с `O_DSYNC` — после фиксации
+/// Итог вызова `ret`: записал в файл, открытый с `O_DSYNC`, — после фиксации
 /// тома, как если бы за записью шёл `fdatasync` (файлы `/db` делают это сами).
-async fn durable(t: &mut Thread, fd: u64, ret: i64) -> i64 {
-    if ret <= 0 || !files::synchronous(t, fd) {
+async fn durable(t: &mut Thread, ret: i64) -> i64 {
+    if !core::mem::take(t.durable.get_mut()) || ret <= 0 {
         return ret;
     }
     // Сигнал не превращает сделанную запись в EINTR: повтор записал бы дважды.
@@ -2819,7 +2813,7 @@ async fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64
             let begun = space.begin_move(cur, new_len);
             drop(space);
             match begun {
-                Ok(m) => move_in_pieces(t, &m).await,
+                Ok(mut m) => move_in_pieces(t, &mut m).await,
                 Err(e) => Err(e),
             }
         }
@@ -2832,10 +2826,10 @@ async fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64
 
 /// Переносит страницы порциями и снимает прежнее отображение; ответ — новое
 /// начало. При нехватке памяти всё возвращается на прежнее место.
-async fn move_in_pieces(t: &Thread, m: &super::vm::Move) -> Result<u64, VmError> {
+async fn move_in_pieces(t: &Thread, m: &mut super::vm::Move) -> Result<u64, VmError> {
     let (new, whole) = (m.new.start(), m.old);
     let mut rest = whole;
-    let failed = loop {
+    let mut failed = loop {
         {
             let mut space = t.proc.space.lock();
             let (now, left) = space.piece(rest);
@@ -2847,10 +2841,24 @@ async fn move_in_pieces(t: &Thread, m: &super::vm::Move) -> Result<u64, VmError>
         }
         super::yield_now().await;
     };
+    let mut left = failed.is_none().then_some(whole);
+    while let Some(rest) = left {
+        {
+            let mut space = t.proc.space.lock();
+            let (now, next) = space.piece(rest);
+            // Место списку областей нужно только первой порции — на разрез
+            // большей области. Нет его — страницы ещё можно вернуть.
+            if let Err(e) = space.end_move(m, now, false)
+                && now.start() == whole.start()
+            {
+                failed = Some((e, whole.end()));
+                break;
+            }
+            left = next;
+        }
+        super::yield_now().await;
+    }
     let Some((e, reached)) = failed else {
-        // Отказ возможен только на разрезе большей области: прежнее место
-        // тогда остаётся отображённым и пустым.
-        let _ = unmap(t, whole).await;
         return Ok(new);
     };
     // Другой поток снял или заменил одно из отображений: возвращать некуда.
@@ -2869,7 +2877,17 @@ async fn move_in_pieces(t: &Thread, m: &super::vm::Move) -> Result<u64, VmError>
         }
         super::yield_now().await;
     }
-    unmap(t, m.new).await?;
+    let mut left = Some(m.new);
+    while let Some(rest) = left {
+        {
+            let mut space = t.proc.space.lock();
+            let (now, next) = space.piece(rest);
+            // Не снялось — занятыми остаются адреса, а не память.
+            let _ = space.end_move(m, now, true);
+            left = next;
+        }
+        super::yield_now().await;
+    }
     Err(e)
 }
 

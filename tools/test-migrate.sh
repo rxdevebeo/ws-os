@@ -38,8 +38,10 @@
 #   - снимок подтверждённого выпуска не удалился: проба следующего его
 #     удаляет, а не возвращает к нему данные;
 #   - то же при подмене на ходу: возврат не удался — прежний выпуск ждёт
-#     перезагрузки.
-# ONLY=safety — только образ и последние пять случаев, ONLY=main — без них:
+#     перезагрузки;
+#   - release cancel, который не вернул данные, говорит об остановленных
+#     программах, а без снимка отказывает до их остановки.
+# ONLY=safety — только образ и последние случаи, ONLY=main — без них:
 # две части идут рядом в разных копиях.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -406,6 +408,19 @@ reboot_wait || fail "после отменённой пробы $cur не под
 [[ $(get /) == "$cur" && $(get /schema) == 1 ]] || fail "после отменённой пробы: $(get / || true)"
 echo "ok   отменённая проба до перезагрузки: границы версий не подняты, $cur запустился"
 
+# --- Отмена пробы, данные которой не вернуть.
+out=$(MANIFEST_V=$work/mx.toml deploy v9x 9 ok --no-reboot) || fail "v9x: $out"
+reboot_wait || fail "v9x не поднялся"
+console volume snapshot fault-restore </dev/null >/dev/null || fail "volume snapshot fault-restore"
+out=$(console release cancel </dev/null) && fail "отмена без возврата данных удалась: $out"
+grep -q "programs are stopped until the reboot" <<<"$out" || fail "отказ не говорит, что программы стоят: $out"
+get / >/dev/null && fail "программы работают после остановки"
+console volume drop fault-restore </dev/null >/dev/null || fail "volume drop fault-restore"
+out=$(console release cancel </dev/null) || fail "повтор отмены: $out"
+reboot_wait || fail "после отмены v9x $cur не поднялся: $(grep -a 'ERROR' "$log" | tail -2)"
+[[ $(get /) == "$cur" && $(get /schema) == 1 ]] || fail "после отмены v9x: $(get / || true) $(get /schema || true)"
+echo "ok   release cancel без возврата данных: сказано, что программы стоят, повтор удался"
+
 # --- Монопольная миграция без снимка: все места снимков заняты.
 out=$(MANIFEST_V=$work/mx.toml deploy v10 10 ok --no-reboot) || fail "v10: $out"
 # Снимок прежней миграции ядро удалило бы само и заняло бы его место.
@@ -465,6 +480,16 @@ console volume drop fault-restore </dev/null >/dev/null || fail "volume drop fau
 reboot_wait || fail "v12 не поднялся после подмены: $(grep -a 'migrate:\|ERROR' "$log" | tail -3)"
 [[ $(get /) == v12 && $(get /schema) == 11 ]] || fail "после подмены: $(get / || true) $(get /schema || true)"
 echo "ok   подмена упала, данные не вернулись: v12 не запускался, перезагрузка вернула данные"
+
+# --- Снимка миграции уже нет: отмена отказывает, пока программы работают.
+out=$(MANIFEST_V=$work/mx.toml deploy v14 14 ok --no-reboot) || fail "v14: $out"
+reboot_wait || fail "v14 не поднялся"
+snap=$(grep -o '^migrate-[0-9a-f]*' <<<"$(snapshots)") || fail "v14: нет снимка миграции"
+console volume drop "$snap" </dev/null >/dev/null || fail "volume drop $snap"
+out=$(console release cancel </dev/null) && fail "отмена без снимка удалась: $out"
+grep -q "snapshot $snap is gone: .*keeps running" <<<"$out" || fail "отказ без снимка: $out"
+[[ $(get /) == v14 ]] || fail "отказ остановил программы: $(get / || true)"
+echo "ok   release cancel без снимка миграции: отказ до остановки программ"
 
 fi
 

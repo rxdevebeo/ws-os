@@ -189,6 +189,101 @@ fn damaged_superblocks_are_neither_blank_nor_foreign() {
     assert_eq!(e, Some(Error::Invalid("unknown cipher")));
 }
 
+/// Одно нечитаемое место суперблока монтированию не мешает: что в нём было,
+/// говорит второе место того же слота. Оба — отказ: там могло лежать
+/// состояние новее, а пустым такой диск не бывает никогда.
+#[test]
+fn one_unread_superblock_does_not_stop_the_mount() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d, Box::new(Sum)).unwrap();
+    for i in 0..3 {
+        s.create(ROOT, &format!("f{i}"), Kind::File, 0).unwrap();
+        s.commit(&mut d, false).unwrap();
+    }
+    let [a0, a1, b0, b1] = Store::super_places();
+    for at in [a0, a1, b0, b1] {
+        d.unread = [at].into();
+        let m = Store::mount(&mut d, guard).unwrap().unwrap();
+        assert_eq!((m.generation(), m.rolled_back()), (s.generation(), false));
+        assert_ne!(Store::blank(&mut d), Ok(true));
+    }
+    d.unread = [a0, b1].into();
+    assert_eq!(mount(&mut d).generation(), s.generation());
+    for pair in [[a0, a1], [b0, b1]] {
+        d.unread = pair.into();
+        assert_eq!(Store::mount(&mut d, guard).err(), Some(Error::Io));
+        assert!(Store::probe(&mut d).is_err());
+    }
+    // Второе место испорчено или пусто — что было в нечитаемом, неизвестно.
+    d.unread = [a0].into();
+    d.data.get_mut(&a1).unwrap()[77] ^= 1;
+    assert_eq!(Store::mount(&mut d, guard).err(), Some(Error::Io));
+    let mut d = Mem::new(MIN_BLOCKS);
+    d.unread = [b1].into();
+    assert!(Store::blank(&mut d).is_err());
+}
+
+/// Назначение проверяет само монтирование, а не опрос до него.
+#[test]
+fn a_store_of_another_role_is_refused() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    assert!(Store::mount_as(&mut d, 2, guard).unwrap().is_none());
+    Store::format_as(&mut d, Box::new(Sum), 1).unwrap();
+    assert_eq!(Store::mount_as(&mut d, 2, guard).err(), Some(wsos_store::FOREIGN_ROLE));
+    assert!(Store::mount_as(&mut d, 1, guard).unwrap().is_some());
+}
+
+/// Группа страниц ложится вместе с длиной или не ложится вовсе: после отказа
+/// чужая фиксация не записывает ни половины, ни нулей на месте данных.
+#[test]
+fn a_refused_group_leaves_the_file_alone() {
+    let mut d = Mem::new(MIN_BLOCKS);
+    let mut s = Store::format(&mut d, Box::new(Sum)).unwrap();
+    let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
+    let end = |n: u32| u64::from(n) * BLOCK as u64;
+    let group = |mark: u64, n: u32| -> Vec<(u32, Box<Block>)> {
+        (0..n).map(|p| (p, Box::new(page(mark + u64::from(p), BLOCK)))).collect()
+    };
+    let put = |s: &mut Store, d: &mut Mem, mut pages: Vec<(u32, Box<Block>)>, len| {
+        let placed = s.stage_all(f, len, &mut pages)?;
+        for (at, (_, b)) in placed.into_iter().zip(&pages) {
+            d.write(at.unwrap(), b)?;
+        }
+        Ok::<_, Error>(())
+    };
+    put(&mut s, &mut d, group(100, 4), end(4)).unwrap();
+    s.commit(&mut d, true).unwrap();
+    // Ошибка в последней странице, когда первые уже годны.
+    let mut bad = group(200, 4);
+    bad.push((9, Box::new(page(1, BLOCK))));
+    let e = put(&mut s, &mut d, bad, end(6));
+    assert_eq!(e, Err(Error::Invalid("page beyond the end of the file")));
+    assert!(!s.dirty());
+    // Места меньше, чем на всю группу: занимаем диск другим файлом.
+    let big = s.create(ROOT, "big", Kind::File, 0).unwrap();
+    s.set_len(&mut d, big, end(1 << 20)).unwrap();
+    let mut p = 0;
+    while s.write_page(&mut d, big, p, &page(7, BLOCK)).is_ok() {
+        p += 1;
+    }
+    for n in (1..300).rev() {
+        let free = s.free();
+        match put(&mut s, &mut d, group(300, n), end(n)) {
+            Ok(()) => break,
+            Err(e) => assert_eq!((e, s.free()), (Error::NoSpace, free)),
+        }
+        assert_eq!(s.row(f).unwrap().len, end(4));
+    }
+    s.commit(&mut d, false).unwrap();
+    let mut m = mount(&mut d);
+    let mut b = [0; BLOCK];
+    assert_eq!(m.row(f).unwrap().len, end(4));
+    for i in 0..4 {
+        m.read_page(&mut d, f, i, &mut b).unwrap();
+        assert_eq!(b, page(100 + u64::from(i), BLOCK), "page {i}");
+    }
+}
+
 /// Отказ записи на любом шаге фиксации: рабочее состояние не теряется.
 #[test]
 fn a_failed_write_is_retried() {
@@ -423,9 +518,14 @@ fn a_promised_batch_never_fails() {
             let f = f.unwrap();
             files += 1;
             s.set_len(&mut d, f, 1 << 36).unwrap();
-            for k in 0..n as u32 {
-                let data = page(u64::from(k) + 1, BLOCK);
-                s.write_page(&mut d, f, k * 1000, &data).unwrap();
+            let numbers: Vec<u32> = (0..n as u32).collect();
+            for part in numbers.chunks(if n % 2 == 0 { 1 } else { 128 }) {
+                let data = |&k: &u32| (k * 1000, Box::new(page(u64::from(k) + 1, BLOCK)));
+                let mut pages: Vec<_> = part.iter().map(data).collect();
+                let placed = s.stage_all(f, 0, &mut pages).unwrap();
+                for (at, (_, b)) in placed.into_iter().zip(&pages) {
+                    d.write(at.unwrap(), b).unwrap();
+                }
             }
             s.commit(&mut d, false).unwrap();
             // Место иногда возвращается, и пачки снова проходят.

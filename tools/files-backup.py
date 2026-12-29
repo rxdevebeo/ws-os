@@ -7,12 +7,13 @@
 
   files-backup.py pull HOST DIR        забрать новое, записать список, убрать лишнее
   files-backup.py list DIR [COPY]      копии; с COPY — имена и длины
-  files-backup.py tar DIR [COPY] [--prefix PATH]   архив копии (последней) на stdout:
-                                       ... tar DIR | ssh HOST files import
+  files-backup.py tar DIR [COPY] [--prefix PATH]   архив копии на stdout, без COPY —
+                                       последней полной: ... tar DIR | ssh HOST files import
 
 DIR/objects/КЛЮЧ — содержимое (номер, хеш и длина файла), DIR/ГГГГММДДTЧЧММССZ.list
-— имена. Именам с машины доверия нет: на диске приёмника путями они не
-становятся. Нужен Python 3.8+, Linux или WSL.
+— имена. Файлов, повреждённых на диске машины, в копии нет: такая копия помечена
+неполной, и последнюю полную она не вытесняет. Именам с машины доверия нет: на
+диске приёмника путями они не становятся. Нужен Python 3.8+, Linux или WSL.
 """
 
 import argparse
@@ -61,7 +62,7 @@ def parse(text):
     """[(ключ, длина, время, путь)] списка; оборванный — ошибка."""
     lines = text.splitlines()
     end = lines.pop().split() if lines else []
-    if len(end) != 2 or end[0] != "end" or end[1] != str(len(lines)):
+    if len(end) not in (2, 4) or end[0] != "end" or end[1] != str(len(lines)):
         raise Failure("список оборван")
     out = []
     for line in lines:
@@ -85,6 +86,12 @@ def listing(args):
     return text, parse(text)
 
 
+def absent_in(text):
+    """Сколько файлов сервера в этом списке нет: `end ЧИСЛО absent СКОЛЬКО`."""
+    end = text.splitlines()[-1].split()
+    return int(end[3]) if len(end) == 4 else 0
+
+
 def missing(entries, objects):
     return {k: n for k, n, _, _ in entries if k != "dir" and not (objects / k).is_file()}
 
@@ -101,8 +108,16 @@ def fetch(args, objects, wanted):
     """Забирает файлы с номерами от наименьшего недостающего.
 
     Возвращает ключи тех, что сервер прочёл не целиком (за ними в архиве идёт
-    пустой `КЛЮЧ.damaged`): их содержимое не сохраняется."""
-    damaged, saved = set(), set()
+    пустой `КЛЮЧ.damaged`): их содержимое не сохраняется. Поэтому файл получает
+    своё имя, только когда видно, что идёт за ним."""
+    damaged, ready = set(), None
+
+    def keep():
+        nonlocal ready
+        if ready:
+            os.replace(objects / ready[0], objects / ready[1])
+        ready = None
+
     since = min(int(k.split("-")[0], 16) for k in wanted) - 1
     proc = subprocess.Popen(
         command(args, f"files export --by-key --since {since}"),
@@ -115,9 +130,11 @@ def fetch(args, objects, wanted):
                 if entry.isreg() and mark == "damaged" and KEY.fullmatch(key):
                     damaged.add(key)
                     # Забранное целым в прошлый раз остаётся.
-                    if key in saved:
-                        (objects / key).unlink()
+                    if ready and ready[1] == key:
+                        (objects / ready[0]).unlink()
+                        ready = None
                     continue
+                keep()
                 found = KEY.fullmatch(entry.name)
                 if not entry.isreg() or not found or int(found[2], 16) != entry.size:
                     raise Failure(f"неожиданная запись архива: {clean(entry.name)}")
@@ -138,13 +155,16 @@ def fetch(args, objects, wanted):
                             left -= len(data)
                         part.flush()
                         os.fsync(part.fileno())
-                        os.replace(part.name, objects / entry.name)
-                        saved.add(entry.name)
+                        ready = Path(part.name).name, entry.name
                     except BaseException:
                         os.unlink(part.name)
                         raise
-        if proc.wait(timeout=60) and not damaged:
+        # Архив, оборванный между файлами, от законченного не отличить; 255 —
+        # оборвалась сама связь.
+        code = proc.wait(timeout=60)
+        if code and (not damaged or code == 255):
             raise Failure("files export не завершилась")
+        keep()
     except (tarfile.TarError, EOFError) as e:
         raise Failure(f"архив: {clean(e)}") from e
     finally:
@@ -152,6 +172,8 @@ def fetch(args, objects, wanted):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        if ready:
+            (objects / ready[0]).unlink(missing_ok=True)
     return damaged
 
 
@@ -159,17 +181,31 @@ def copies(root):
     return sorted(p.stem for p in root.glob("*.list") if NAME.fullmatch(p.stem))
 
 
-def read(root, name):
+def text_of(root, name):
     if not NAME.fullmatch(name):
         raise Failure("копия — ГГГГММДДTЧЧММССZ")
-    return parse((root / f"{name}.list").read_text(encoding="utf-8"))
+    return (root / f"{name}.list").read_text(encoding="utf-8")
+
+
+def read(root, name):
+    return parse(text_of(root, name))
+
+
+def last_whole(root):
+    """Последняя копия, в которой есть все файлы сервера."""
+    whole = (n for n in reversed(copies(root)) if not absent_in(text_of(root, n)))
+    return next(whole, None)
 
 
 def prune(root, objects, days):
-    """Убирает старые списки (последний — никогда) и содержимое без списка."""
+    """Убирает старые списки (последний и последний полный — никогда) и
+    содержимое без списка."""
     names = copies(root)
+    whole = last_whole(root)
     edge = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
     for name in names[:-1]:
+        if name == whole:
+            continue
         if datetime.datetime.strptime(name, STAMP).replace(tzinfo=datetime.timezone.utc) < edge:
             (root / f"{name}.list").unlink()
     used = {e[0] for name in copies(root) for e in read(root, name)}
@@ -202,7 +238,7 @@ def pull(args):
         names = [clean(urllib.parse.unquote(e[3]), 4096) for e in entries if e[0] in absent]
         if absent:
             lines = [line for line in text.splitlines()[:-1] if line.split(" ")[0] not in absent]
-            text = "\n".join([*lines, f"end {len(lines)}"]) + "\n"
+            text = "\n".join([*lines, f"end {len(lines)} absent {len(absent)}"]) + "\n"
             entries = parse(text)
             (args.dir / "damaged").write_text("\n".join(sorted(absent)) + "\n", encoding="utf-8")
         else:
@@ -231,10 +267,17 @@ def pull(args):
 
 
 def chosen(args):
+    if args.copy:
+        return args.copy
     names = copies(args.dir)
     if not names:
         raise Failure("копий нет")
-    return args.copy or names[-1]
+    whole = last_whole(args.dir)
+    if not whole:
+        raise Failure(f"полных копий нет; взять неполную — назвать её: {names[-1]}")
+    if whole != names[-1]:
+        print(f"files-backup: взята последняя полная копия {whole}; {names[-1]} новее, но в ней не все файлы", file=sys.stderr)
+    return whole
 
 
 def list_copies(args):
@@ -244,7 +287,9 @@ def list_copies(args):
         return
     for name in copies(args.dir):
         files = [e for e in read(args.dir, name) if e[0] != "dir"]
-        print(f"{name}: {len(files)} файлов, {sum(e[1] for e in files) >> 20} МиБ")
+        absent = absent_in(text_of(args.dir, name))
+        note = f"; НЕПОЛНАЯ: нет повреждённых на сервере ({absent})" if absent else ""
+        print(f"{name}: {len(files)} файлов, {sum(e[1] for e in files) >> 20} МиБ{note}")
 
 
 def archive(args):

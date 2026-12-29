@@ -41,7 +41,7 @@ use alloc::vec::Vec;
 pub use commit::{Pending, Plan};
 pub use journal::Snapshot;
 pub use rows::{Kind, Row};
-pub use store::{FilePages, Frozen, MAX_SNAPSHOTS, Mirror, Need, Place, Probe, SPARE, Store};
+pub use store::{FOREIGN_ROLE, FilePages, Frozen, MAX_SNAPSHOTS, Mirror, Need, Place, Probe, SPARE, Store};
 pub use walk::{Progress, View, Walk};
 
 /// Размер блока и страницы файла.

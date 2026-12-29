@@ -198,6 +198,28 @@ fn short_ahci(disk: &AhciDisk) -> Check {
     }
 }
 
+/// Короткий ответ о том, кто на линии: диск не признан, но и не назван чужим;
+/// следующая попытка его возвращает.
+fn short_identify(disk: &AhciDisk) -> Check {
+    let read = || {
+        let mut buf = [0; BLOCK];
+        let mut read = pin!(disk.read_blocks(0, &mut buf));
+        poll_for(read.as_mut(), 20_000_000).map(|r| r.is_ok())
+    };
+    disk.break_next();
+    disk.shorten_next();
+    if (read(), read()) != (Some(false), Some(false)) {
+        return Err("a short answer about the disk is taken");
+    }
+    if !disk.revive() {
+        return Err("the port is not off");
+    }
+    match read() {
+        Some(true) => Ok(()),
+        _ => Err("the disk did not come back"),
+    }
+}
+
 /// То же для virtio-blk.
 fn short_virtio(mut dev: Device) -> Check {
     let Device::Virtio(disk) = &dev else {
@@ -248,6 +270,7 @@ pub fn run() {
     report("AHCI link reset", ahci.as_ref().map_or(Err("no disk"), broken_link));
     report("AHCI other disk", ahci.as_ref().map_or(Err("no disk"), swapped_disk));
     report("AHCI short read", ahci.as_ref().map_or(Err("no disk"), short_ahci));
+    report("AHCI short identify", ahci.as_ref().map_or(Err("no disk"), short_identify));
     report("virtio short read", virtio.clone().map_or(Err("no disk"), short_virtio));
     report("virtio", virtio.map_or(Err("no disk"), silent_disk));
     log!("test", "disk-cancel: done");
