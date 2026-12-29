@@ -32,7 +32,11 @@ CASES = {
     "rfiles": ({"rfiles": 1}, 0, 0),
     "rdb": ({"rdb": 1}, 0, 0),
     "wfiles": ({"wfiles": 1}, 0, 0),
+    "wsync": ({"wsync": 1}, 0, 0),
+    "hash1": ({"hash": 1}, 0, 0),
     "wdb": ({"wdb": 1}, 0, 0),
+    # h2 и h3 завершаются сразу, как поднимутся: перезапуски по кругу.
+    "exit2": ({"exit": (2, 3)}, 0, 0),
     "all": ({"rfiles": 1, "cpu": (2, 4), "sys": (5, 6)}, 1, 50),
 }
 
@@ -45,6 +49,16 @@ def get(host, port, path, timeout=30):
         return r.status, r.read()
     finally:
         c.close()
+
+
+def count(host, port):
+    """Работа нарушителя; после падений он поднимается не сразу."""
+    for _ in range(3):
+        try:
+            return get(host, port, "/count", 5)[1].decode().strip()
+        except Exception:  # noqa: BLE001
+            time.sleep(1)
+    return "нет ответа"
 
 
 def loop(host, port, path, gap, until, own, out):
@@ -92,6 +106,19 @@ def shell(host, user, command, until, out):
     out.append((times, bad))
 
 
+def exits(host, ports, until, out):
+    """Завершает программы, как только они отвечают; считает завершения."""
+    while time.monotonic() < until:
+        for port in ports:
+            try:
+                get(host, port, "/exit", 2)
+            except http.client.RemoteDisconnected:
+                out.append(port)
+            except Exception:  # noqa: BLE001 — ещё не поднялась
+                pass
+        time.sleep(0.2)
+
+
 def summary(times, bad):
     times.sort()
     at = lambda p: round(times[min(len(times) - 1, int(len(times) * p))], 2) if times else None
@@ -104,9 +131,15 @@ def main():
     for case in sys.argv[5:] or CASES:
         work, net, conns = CASES[case]
         for h in range(1, 7):
-            get(host, 3000 + h, "/count")
+            count(host, 3000 + h)
+        ended = []
         for what, who in work.items():
-            for h in range(*((1, who + 1) if isinstance(who, int) else (who[0], who[1] + 1))):
+            hogs = range(*((1, who + 1) if isinstance(who, int) else (who[0], who[1] + 1)))
+            if what == "exit":
+                args = (host, [3000 + h for h in hogs], time.monotonic() + seconds + 2, ended)
+                threading.Thread(target=exits, args=args).start()
+                continue
+            for h in hogs:
                 get(host, 3000 + h, f"/do?what={what}&s={seconds + 4}")
         loads = [subprocess.Popen(["wrk", "-t2", f"-c{conns}", f"-d{seconds + 3}s", "--timeout", "30s",
                                    f"http://{host}:{3000 + h}/blob"], stdout=subprocess.PIPE, text=True)
@@ -130,11 +163,12 @@ def main():
         row["traffic"] = [next((x.split()[1] for x in p.communicate()[0].splitlines() if x.startswith("Transfer/sec")), "?")
                           for p in loads]
         time.sleep(3)
-        row["hogs"] = [get(host, 3000 + h, "/count")[1].decode().strip() for h in range(1, 7)]
+        row["exits"] = len(ended)
+        row["hogs"] = [count(host, 3000 + h) for h in range(1, 7)]
         with open(path, "a") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         brief = "; ".join(f"{k} {row[k]['p50']}/{row[k]['p99']}/{row[k]['max']}{' ОТКАЗЫ ' + str(row[k]['bad']) if row[k]['bad'] else ''}" for k in jobs)
-        print(f"{system} {case}: {brief}; {row['traffic']} {row['hogs'][0]}", flush=True)
+        print(f"{system} {case}: {brief}; {row['traffic']} {row['hogs'][0]}{' завершений ' + str(len(ended)) if ended else ''}", flush=True)
     print("check:", get(host, 3007, "/check", 120)[1].decode().strip(), flush=True)
 
 

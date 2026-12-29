@@ -7,6 +7,8 @@
 #   tools/hetzner-quota.sh up    сервер, пустой диск 10 ГБ и образ
 #   tools/hetzner-quota.sh run   замеры, таблица: ROUNDS раз (3) по фазам bulk,
 #                                map и sync: база одна и рядом с соседом
+#   STAND=ИМЯ tools/hetzner-quota.sh image   записать образ на сервер чужого стенда
+#                                с пустыми дисками; затем STAND=ИМЯ … run
 #   tools/hetzner-quota.sh down  удалить всё, что создал сценарий
 #
 # Ресурсы помечены wsos=quota; сценарий трогает только их. Платно: CX23 и диск
@@ -14,7 +16,7 @@
 # tools/hetzner-recovery.sh (HETZNER_API_TOKEN, SSH_KEY, LOCATION, TYPES).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-stand=quota app_js=quota-db.js app_manifest=manifests/quota.toml app_probe=/rows
+stand=${STAND:-quota} app_js=quota-db.js app_manifest=manifests/quota.toml app_probe=/rows
 source tools/hetzner-stand.sh
 ROUNDS=${ROUNDS:-3}
 
@@ -46,6 +48,10 @@ run() {
 
 case ${1:-} in
 up | run | down) "$1" ;;
+image)
+    ip=$(address) || die "нет стенда: сначала up"
+    write_image
+    ;;
 all)
     trap down EXIT
     up

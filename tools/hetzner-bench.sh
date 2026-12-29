@@ -63,6 +63,9 @@
 #                            загрузка на сервер: POST с телом 64 КиБ и 1 МиБ
 #                            (tools/bench/upload.lua), тело читает приложение
 #   h2-c4, h2-c16            GET / по HTTP/2 (h2load), 8 потоков на соединение
+#   rate50-c4, rate200-c4, rate1000-c4  ровно столько запросов в секунду
+#                            (h2load): занятость процессора при слабой нагрузке; у
+#                            WS-OS по всем ядрам — PROFILE_SCENARIOS и tools/profile.py
 #   https-close-c4           HTTPS, новое соединение и рукопожатие на запрос
 #   short-many               GET / по 64 соединения с каждого генератора
 #                            (лимит WS-OS — 64 на адрес: больше клиентов —
@@ -82,6 +85,12 @@
 #   NO_LINUX=1         не создавать сервер Linux (для ab и ab-all он не нужен)
 #   BENCH_MANIFEST     манифест образа WS-OS (по умолчанию manifests/bench.toml;
 #                      tools/bench/single.toml — одно приложение, один экземпляр)
+#                      В ab манифест бывает свой у варианта: «имя:BENCH_MANIFEST=…»
+#   BENCH_HOSTS        файл со строками «имя адрес» вместо поиска серверов по
+#                      метке: стенд другого сценария (wsos-bench-wsos — цель,
+#                      wsos-bench-gen0 — генератор). up и down его не трогают;
+#                      BENCH_SERVER — имя цели в Hetzner, для варианта linux
+#   NGINX_LOG=1        у варианта linux nginx ведёт журнал запросов
 #   HETZNER_API_TOKEN  в окружении или в .env
 #   SSH_KEY            ключ, зарегистрированный в Hetzner (~/.ssh/hetzner);
 #                      он же — ключ консоли WS-OS (authorized_keys образа)
@@ -112,6 +121,7 @@ hapi() {
 
 # Серверы стенда: «имя адрес» по строке, по имени.
 servers() {
+    if [[ -n ${BENCH_HOSTS:-} ]]; then sort "$BENCH_HOSTS"; return; fi
     hapi GET "/servers?label_selector=wsos%3Dbench&per_page=50" |
         python3 -c "import json,sys; [print(s['name'], s['public_net']['ipv4']['ip']) for s in sorted(json.load(sys.stdin)['servers'], key=lambda s: s['name'])]"
 }
@@ -147,6 +157,7 @@ create() { # create ИМЯ ТИП [ЗАПАСНОЙ_ТИП...] — уже ест
 }
 
 up() {
+    [[ -z ${BENCH_HOSTS:-} ]] || { echo "BENCH_HOSTS: стенд уже есть" >&2; return 1; }
     # Стенды, забытые прежними прогонами: платные.
     HETZNER_API_TOKEN=$HETZNER_API_TOKEN python3 -I tools/hetzner-sweep.py delete --hours "${HETZNER_SWEEP_HOURS:-6}" ||
         echo "ВНИМАНИЕ: уборка забытых стендов не удалась" >&2
@@ -181,7 +192,7 @@ bench_cert() {
 # Сервер WS-OS — снова с Ubuntu: вариант linux в ab.
 rebuild_linux() {
     local id ip
-    id=$(hapi GET "/servers?name=wsos-bench-wsos" | python3 -c "import json,sys; print(json.load(sys.stdin)['servers'][0]['id'])")
+    id=$(hapi GET "/servers?name=${BENCH_SERVER:-wsos-bench-wsos}" | python3 -c "import json,sys; print(json.load(sys.stdin)['servers'][0]['id'])")
     ip=$(ip_of wsos-bench-wsos)
     hapi POST "/servers/$id/actions/rebuild" '{"image":"ubuntu-24.04"}' >/dev/null
     sleep 20
@@ -206,6 +217,7 @@ setup_linux() { # setup_linux [ИМЯ_СЕРВЕРА]
     scp "${ssh_opts[@]}" -q out/bench/tls/cert.pem out/bench/tls/key.pem "root@$ip:/etc/nginx/tls/"
     scp "${ssh_opts[@]}" -q tools/bench/nginx.conf "root@$ip:/etc/nginx/nginx.conf"
     scp "${ssh_opts[@]}" -q tools/bench/bench@.service "root@$ip:/etc/systemd/system/bench@.service"
+    [[ ${NGINX_LOG:-0} != 1 ]] || on "$ip" "sed -i 's|access_log off;|access_log /var/log/nginx/access.log;|' /etc/nginx/nginx.conf"
     on "$ip" bash -s <<'EOF'
 set -e
 chmod 755 /usr/local/bin/bun /opt/bench /opt/bench/run.sh && chmod 644 /opt/bench/*.js /opt/bench/asset.py
@@ -282,7 +294,7 @@ syn_retrans() { # syn_retrans АДРЕСА: сумма счётчиков ген
 }
 
 scenario() { # scenario ИМЯ ЦЕЛЬ АДРЕС КАТАЛОГ
-    local name=$1 target=$2 ip=$3 dir=$4 port=3000 path=/ conns=48 extra=() tail=() many=0 h2=0
+    local name=$1 target=$2 ip=$3 dir=$4 port=3000 path=/ conns=48 extra=() tail=() many=0 h2=0 rate=0
     case ${name%-prof} in
     short-c48) ;;
     short-c64) conns=64 ;;
@@ -316,6 +328,9 @@ scenario() { # scenario ИМЯ ЦЕЛЬ АДРЕС КАТАЛОГ
     https-asset64k-c4) port=443 conns=4 path=/asset/64 ;;
     h2-c4) port=443 conns=4 h2=8 ;;
     h2-c16) port=443 conns=16 h2=8 ;;
+    rate50-c4) conns=4 rate=50 ;;
+    rate200-c4) conns=4 rate=200 ;;
+    rate1000-c4) conns=4 rate=1000 ;;
     short-many) conns=64 many=1 ;;
     short-thousands) conns=${MANY_CONNS:-800} many=1 ;;
     *) echo "нет сценария $name" >&2; return 1 ;;
@@ -342,7 +357,13 @@ scenario() { # scenario ИМЯ ЦЕЛЬ АДРЕС КАТАЛОГ
         local t
         t=$(on "$g" nproc)
         ((t > conns)) && t=$conns
-        if ((h2)); then
+        if ((rate)); then
+            # Время каждого запроса — в журнале h2load: начало, код, мкс.
+            on "$g" "rm -f rate.log; h2load --h1 -t1 -c$conns --rps=$((rate / conns)) -D$D --log-file=rate.log '$url' >/dev/null; sort -n -k3 rate.log" 2>&1 | awk -v d="$D" '
+                { t[NR] = $3; if ($2 != 200) bad++ }
+                END { printf "Requests/sec: %.1f\n 50%% %.3fms\n 99%% %.3fms\nNon-2xx or 3xx responses: %d\n", NR / d, t[int((NR + 1) / 2)] / 1000, t[int(NR * 0.99)] / 1000, bad }
+            ' >"$dir/$name.$target.$i.txt" &
+        elif ((h2)); then
             # Вывод h2load — строками wrk для table.py; медианы у h2load нет,
             # на её месте — среднее.
             on "$g" "h2load -t$t -c$conns -m$h2 -D$D '$url'" 2>&1 | awk '
@@ -432,7 +453,11 @@ ab() {
         mkdir -p "$dir/$name"
         if [[ $name == linux* ]]; then
             rebuild_linux
-            setup_linux wsos-bench-wsos
+            (
+                IFS=, read -ra kv <<<"$vars"
+                for a in "${kv[@]}"; do export "${a?}"; done
+                setup_linux wsos-bench-wsos
+            )
             for s in $SCENARIOS; do
                 scenario "$s" linux "$wsos" "$dir/$name"
             done
@@ -464,6 +489,7 @@ ab() {
 
 down() {
     local ids
+    [[ -z ${BENCH_HOSTS:-} ]] || { echo "стенд чужой (BENCH_HOSTS): удаляет его сценарий" >&2; return 1; }
     ids=$(hapi GET "/servers?label_selector=wsos%3Dbench&per_page=50" | python3 -c "import json,sys; [print(s['id']) for s in json.load(sys.stdin)['servers']]")
     for id in $ids; do
         hapi DELETE "/servers/$id" >/dev/null && echo "удалён сервер $id"

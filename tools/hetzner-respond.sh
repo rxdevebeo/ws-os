@@ -12,19 +12,29 @@
 #   tools/hetzner-respond.sh down   удалить всё, что создал сценарий
 #
 #   TYPES     тип сервера (ccx13 — 2 выделенных ядра, ccx23 — 4)
+#   PROFILES="loop1 wsync"  после замера WS-OS — профиль всех ядер за 5 с посреди этих
+#             случаев, в out/hetzner-respond/profile-СЛУЧАЙ.txt (разбор — tools/profile.py)
+#   CPUS=2    повторить всё на стольких ядрах (WS-OS — с WSOS_MAX_CPUS=2)
 #   ONE_CPU=1 потом повторить всё на одном ядре (WS-OS — с WSOS_MAX_CPUS=1)
 #   SECONDS_EACH, CASES   секунд на случай (20) и случаи (все)
-#   SET_MIB   набор для чтения; должен быть больше памяти сервера
+#   CASES_LESS   случаи для повтора на меньшем числе ядер, без чтения мимо кэша
+#   SET_MIB   набор для чтения; должен быть больше памяти сервера (ccx23 — 18432 и
+#             DISK_GB=50)
 # Ресурсы помечены wsos=respond и wsos=respondgen. Платно: около 0,15 € в час. `down`
 # обязателен. Остальное — как у tools/hetzner-recovery.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PROFILE=${PROFILE:-release}
 TYPES=${TYPES:-ccx13}
-stand=respond app_js=respond-site.js app_manifest=manifests/respond.toml app_probe=/ disks=3 disk_gb=20 image=0
+stand=respond app_js=respond-site.js app_manifest=manifests/respond.toml app_probe=/ disks=3 disk_gb=${DISK_GB:-20} image=0
 source tools/hetzner-stand.sh
 source tools/env.sh
 SECONDS_EACH=${SECONDS_EACH:-20} SET_MIB=${SET_MIB:-10240} CASES=${CASES:-}
+# Предел /files и /db нарушителя — на набор и запись по кругу.
+if ((SET_MIB > 12000)); then
+    app_manifest=$work/respond.toml
+    sed -E "s/^(db|files)_mib = .*/\1_mib = $((SET_MIB + 2000))/" manifests/respond.toml >"$app_manifest"
+fi
 BUN_GLIBC=${BUN_GLIBC:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun/bun-linux-x64/bun}
 opts=(-F /dev/null -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new
     -o UserKnownHostsFile="$work/known" -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=15)
@@ -101,6 +111,7 @@ clear_disks() {
 }
 measure() { # measure СИСТЕМА
     local g state
+    if [[ $1 == *-[0-9]* && -n ${CASES_LESS:-} ]]; then local CASES=$CASES_LESS SET_MIB=512; fi
     g=$(gen)
     scp "${opts[@]}" -q tools/respond/probe.py "root@$g:/root/probe.py"
     on "$g" "for p in 0 1 2 3 4 5 6 7; do for i in \$(seq 60); do curl -sf -m 3 http://$ip:300\$p/ >/dev/null && break; sleep 1; done; done; curl -sf 'http://$ip:3001/prepare?mib=$SET_MIB'" >/dev/null || die "$1: программы не отвечают"
@@ -115,11 +126,23 @@ measure() { # measure СИСТЕМА
     on "$g" "python3 -I /root/probe.py $1 $ip $SECONDS_EACH /root/result.jsonl $CASES"
     scp "${opts[@]}" -q "root@$g:/root/result.jsonl" "$work/result.jsonl"
 }
+profiles() {
+    local case g
+    g=$(gen)
+    cp "$WSOS_TARGET_DIR/x86_64-unknown-none/release/wsos-kernel" "$work/kernel.elf"
+    for case in ${PROFILES:-}; do
+        on "$g" "curl -sf 'http://$ip:3001/do?what=${case%[0-9]}&s=9'" >/dev/null
+        sleep 2
+        console profile 5 all >"$work/profile-$case.txt" || true
+        sleep 4
+    done
+}
 wsos() { # wsos [СУФФИКС]
     local n=${1:-}
     ip=$(address) || die "нет стенда: сначала up"
     write_image
     measure "wsos$n"
+    [[ -n $n ]] || profiles
     console metrics >"$work/metrics$n.txt"
     console ps >"$work/ps$n.txt"
     console log 200 >"$work/log$n.txt" || true
@@ -129,13 +152,15 @@ run() {
     on "$(gen)" 'rm -f result.jsonl'
     linux
     measure linux
-    if [[ ${ONE_CPU:-0} == 1 ]]; then
-        on "$ip" 'for c in /sys/devices/system/cpu/cpu[1-9]*/online; do echo 0 >"$c"; done; systemctl restart app0 app1 app2 app3 app4 app5 app6 app7 nginx; nproc'
-        measure linux-1
+    local less=${CPUS:-}
+    [[ ${ONE_CPU:-0} != 1 ]] || less=1
+    if [[ -n $less ]]; then
+        on "$ip" "for c in /sys/devices/system/cpu/cpu[1-9]*; do ((\${c##*cpu} < $less)) || echo 0 >\$c/online; done; systemctl restart app0 app1 app2 app3 app4 app5 app6 app7 nginx; nproc"
+        measure "linux-$less"
     fi
     clear_disks
     wsos
-    if [[ ${ONE_CPU:-0} == 1 ]]; then WSOS_MAX_CPUS=1 wsos -1; fi
+    if [[ -n $less ]]; then WSOS_MAX_CPUS=$less wsos "-$less"; fi
 }
 
 case ${1:-} in

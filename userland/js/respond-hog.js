@@ -7,6 +7,10 @@
 //     meta     создание, переименование и удаление пустых файлов в /tmp
 //     rfiles, rdb   чтение случайных мегабайт набора из /files, /db
 //     wfiles, wdb   запись по кругу в /files (новые файлы), /db
+//     wsync    то же, что wfiles, и fsync каждого файла: на Linux запись доходит до
+//              диска, а не удаляется в кэше раньше
+//     hash     сумма SHA-256 по мегабайту: процессор без диска
+//   GET /exit            завершиться с ошибкой
 //   GET /prepare?mib=N   создать наборы для чтения (больше памяти машины)
 //   GET /count           сколько сделано с прошлого вопроса и состояние
 //   GET /blob            1 МиБ: трафик создаёт генератор
@@ -48,11 +52,14 @@ const step = {
     fs.readSync(f, buf, 0, MIB, Math.floor(Math.random() * PART) * MIB); n++;
   },
   wdb(id) { fs.writeSync(get("/db/ring" + id, "w"), buf, 0, MIB, (n++ % 64) * MIB); },
-  wfiles(id) {
+  hash() { crypto.createHash("sha256").update(buf).digest(); n++; },
+  wsync(id) { step.wfiles(id, true); },
+  wfiles(id, sync) {
     const path = "/files/ring" + id + "-" + (n++ % 8);
     try { fs.unlinkSync(path); } catch {}
     const f = fs.openSync(path, "w");
     for (let i = 0; i < 8; i++) fs.writeSync(f, buf);
+    if (sync === true) fs.fsyncSync(f);
     fs.closeSync(f);
   },
 };
@@ -129,6 +136,8 @@ Bun.serve({
         [count, why] = [0, "ok"];
         return new Response(was);
       }
+      case "/exit":
+        process.exit(1);
       case "/blob":
         return new Response(blob);
     }
