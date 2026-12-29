@@ -1,0 +1,48 @@
+# Стенд tools/hetzner-gates.sh: одна программа за пятью сайтами, которые
+# отличаются только проверкой во входной точке. plain и again одинаковы:
+# разница между ними — погрешность замера.
+gateway_rate_per_ip = 1000000
+gateway_burst_per_ip = 2000000
+gateway_conns_per_ip = 256
+
+[program.load]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3000
+instances = 2
+
+[program.login]
+command = ["/bin/bun", "/app/load.js"]
+profile = "bun"
+port = 3100
+
+[program.tls]
+command = ["/bin/wsos-tls"]
+profile = "tls"
+tls = true
+# Вся нагрузка — с одного адреса.
+env = ["MAX_HANDSHAKES_PER_IP=64", "MAX_CONNS_PER_IP=256"]
+
+[server.plain]
+server_name = ["plain.test"]
+proxy_pass = "load"
+
+[server.again]
+server_name = ["again.test"]
+proxy_pass = "load"
+
+[server.csrf]
+server_name = ["csrf.test"]
+proxy_pass = "load"
+csrf_protection = true
+
+[server.cookie]
+server_name = ["cookie.test"]
+proxy_pass = "load"
+session_cookies = ["sid"]
+
+[server.auth]
+server_name = ["auth.test"]
+proxy_pass = "load"
+auth_request = "login/verify"
+auth_headers = ["Remote-User"]

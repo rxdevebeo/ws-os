@@ -226,6 +226,9 @@ headers of the visitor but without the body. The original request is in
 - A program that does not understand such headers asks for its own login once more.
 - Files from `root` are checked too. `return` and the certificate check of Let's
   Encrypt are not.
+- Each request waits for one more answer. On a server with 2 cores and a login program
+  that answers at once this adds about 0.1 ms, and the most requests per second for a
+  tiny page fall by about 40%.
 - The answer is asked for again each time, so a logout works at once. Answers of
   the program behind the check are not kept in the [response cache](#response-cache).
 - Another program on the same machine can go around the check only if you let it
