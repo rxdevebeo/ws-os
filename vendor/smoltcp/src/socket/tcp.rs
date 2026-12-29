@@ -212,6 +212,8 @@ struct TailProbe {
     end: TcpSeqNumber,
     /// The data went out before; otherwise nothing was left to learn from it.
     again: bool,
+    /// Nothing else was in flight: the peer may just hold its ACK back.
+    alone: bool,
 }
 
 /// WSOS: floor of the loss probe timeout, ms (`WSOS_TCP_PTO_MIN_MS=N` at
@@ -220,6 +222,10 @@ const PTO_MIN_MS: u32 = match option_env!("WSOS_TCP_PTO_MIN_MS") {
     Some(s) => parse_ms_any(s),
     None => 10,
 };
+
+/// WSOS: how long a peer may hold back the ACK of a lone segment, ms: 40 in
+/// Linux and Windows. A connection whose peer takes longer learns it.
+const PEER_ACK_DELAY_MS: u32 = 50;
 
 /// WSOS: a path that reorders more than this many segments looks lossy.
 const MAX_REORDERING: u8 = 64;
@@ -1025,6 +1031,8 @@ pub struct Socket<'a> {
     probe_asked: bool,
     /// WSOS: the probe whose answer tells whether anything was lost.
     tail_probe: Option<TailProbe>,
+    /// WSOS: a lone segment is probed for this much later, ms.
+    peer_ack_delay: u32,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -1169,6 +1177,7 @@ impl<'a> Socket<'a> {
             probe_due: false,
             probe_asked: false,
             tail_probe: None,
+            peer_ack_delay: PEER_ACK_DELAY_MS,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1686,6 +1695,7 @@ impl<'a> Socket<'a> {
         self.probe_due = false;
         self.probe_asked = false;
         self.tail_probe = None;
+        self.peer_ack_delay = PEER_ACK_DELAY_MS;
         self.congestion_controller.renew();
 
         #[cfg(feature = "async")]
@@ -2776,14 +2786,20 @@ impl<'a> Socket<'a> {
     /// A run of segments lost up to the end of the window brings no
     /// duplicate ACKs, and without the probe only the RTO (200 ms or more)
     /// noticed it: EC2 drops such runs above the instance PPS allowance.
+    /// A lone segment, most often a short response, is probed for as well, but
+    /// only after the time a peer may hold back its ACK, and only if the peer
+    /// can tell that the copy was not needed.
     fn arm_retransmit(&mut self, now: Instant) {
         let mut rto = self.rtte.retransmission_timeout();
         if let (State::SynSent, Some(delay)) = (self.state, self.syn_retry) {
             rto = delay;
         }
         self.probe_armed = false;
-        if !self.probe_used && self.flight_size() > self.remote_mss {
-            if let Some(pto) = self.rtte.probe_timeout().filter(|&pto| pto < rto) {
+        let alone = self.flight_size() <= self.remote_mss;
+        let asks = !alone || self.remote_has_sack && self.remote_win_len > 0 && !self.tx_buffer.is_empty();
+        if !self.probe_used && asks {
+            let wait = Duration::from_millis(if alone { self.peer_ack_delay as u64 } else { 0 });
+            if let Some(pto) = self.rtte.probe_timeout().map(|pto| pto + wait).filter(|&pto| pto < rto) {
                 self.timer.set_for_retransmit(now, pto);
                 self.probe_armed = self.timer.is_retransmit();
                 return;
@@ -2879,6 +2895,9 @@ impl<'a> Socket<'a> {
         let twice = repr.sack_ranges[0].is_some_and(|(start, _)| TcpSeqNumber(start as i32) < ack);
         if !probe.again || twice {
             self.tail_probe = None;
+            if twice && probe.alone {
+                self.peer_ack_delay = (self.peer_ack_delay * 2).min(RTTE_MAX_RTO);
+            }
         } else if ack > probe.end {
             // The probe filled the only hole: a loss all the same.
             self.tail_probe = None;
@@ -4426,6 +4445,7 @@ impl<'a> Socket<'a> {
                 // RTO backoff. On a path that loses every fifth packet the
                 // probe is lost as often. Next time the full RTO.
                 net_debug!("loss probe");
+                let alone = self.flight_size() <= self.remote_mss;
                 WSOS_LOSS_PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 if self.remote_has_sack
                     && !self.probe_asked
@@ -4448,7 +4468,8 @@ impl<'a> Socket<'a> {
                     }
                 }
                 self.probe_armed = false;
-                self.probe_used = !self.probe_due;
+                // A lone segment is asked about once.
+                self.probe_used = alone || !self.probe_due;
                 self.raise_probe = None;
                 self.raise_at = None;
             } else if let Timer::Retransmit { .. } = self.timer {
@@ -4736,6 +4757,7 @@ impl<'a> Socket<'a> {
                     probes = Some(TailProbe {
                         end: repr.seq_number + repr.payload.len(),
                         again: offset < sent,
+                        alone: self.flight_size() <= self.remote_mss,
                     });
                     offset
                 } else if let Some((offset, len)) = self.lost_to_resend() {
@@ -4997,9 +5019,9 @@ impl<'a> Socket<'a> {
             // retransmission), if the timer is not running, start it running
             // so that it will expire after RTO seconds.
             self.arm_retransmit(cx.now());
-        } else if repr.segment_len() > 0 && !self.probe_armed && !self.probe_used {
+        } else if repr.segment_len() > 0 && !self.probe_used {
             // WSOS: the timer started with one segment in flight (a burst
-            // after idle); with more now, the probe comes first.
+            // after idle); with more now, the probe comes first, or sooner.
             if let (Timer::Retransmit { expires_at }, Some(pto)) = (self.timer, self.rtte.probe_timeout()) {
                 if self.flight_size() > self.remote_mss && cx.now() + pto < expires_at {
                     self.timer.set_for_retransmit(cx.now(), pto);
@@ -11042,6 +11064,65 @@ mod test {
         assert!(s.tail_probe.is_none());
         send!(s, time 1026, sack_ack(27, &[]));
         assert!(window(&s) < before, "{} {before}", window(&s));
+    }
+
+    /// One segment in flight, sent at 1000, the round trip takes 2 ms.
+    fn lone_segment() -> TestSocket {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.remote_has_sack = true;
+        s.rtte.sample(2);
+        s.send_slice(b"aaa").unwrap();
+        recv!(s, time 1000, Ok(sack_data(0, b"aaa")));
+        assert!(s.probe_armed);
+        s
+    }
+
+    /// A short response is lost: it goes out again after the time the peer may
+    /// hold back its ACK, not after the RTO. Once: then the RTO.
+    #[test]
+    fn test_lone_segment_is_probed() {
+        let mut s = lone_segment();
+        recv_nothing!(s, time 1059);
+        recv!(s, time 1060, Ok(sack_data(0, b"aaa")));
+        recv_nothing!(s, time 1259);
+        recv!(s, time 1260, Ok(sack_data(0, b"aaa")));
+    }
+
+    /// The peer only held its ACK back: next time it gets longer.
+    #[test]
+    fn test_lone_segment_learns_the_delay() {
+        let mut s = lone_segment();
+        recv!(s, time 1060, Ok(sack_data(0, b"aaa")));
+        send!(s, time 1061, sack_ack(3, &[(0, 3)]));
+        assert!(s.tail_probe.is_none());
+        s.send_slice(b"bbb").unwrap();
+        recv!(s, time 1100, Ok(sack_data(3, b"bbb")));
+        recv_nothing!(s, time 1209);
+        recv!(s, time 1210, Ok(sack_data(3, b"bbb")));
+        s.reset();
+        assert_eq!(s.peer_ack_delay, PEER_ACK_DELAY_MS);
+    }
+
+    /// A peer that cannot report a copy waits for the RTO, as before.
+    #[test]
+    fn test_lone_segment_without_sack() {
+        let mut s = lone_segment();
+        s.remote_has_sack = false;
+        s.arm_retransmit(Instant::from_millis(1000));
+        assert!(!s.probe_armed);
+        recv_nothing!(s, time 1199);
+    }
+
+    /// More segments follow: the delay no longer counts.
+    #[test]
+    fn test_lone_segment_gets_company() {
+        let mut s = lone_segment();
+        s.send_slice(b"bbbccc").unwrap();
+        recv!(s, time 1001, Ok(sack_data(3, b"bbb")));
+        recv!(s, time 1001, Ok(sack_data(6, b"ccc")));
+        recv_nothing!(s, time 1010);
+        recv!(s, time 1011, Ok(sack_data(6, b"ccc")));
     }
 
     /// New data, if there is any, asks as well and is never a waste. The full
