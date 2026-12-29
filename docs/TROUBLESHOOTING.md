@@ -119,7 +119,8 @@ ssh HOST budgets
 | `system files of the volume are lost` | The server has a TPM, and files with revoked keys, quarantine or login keys were damaged or changed past the kernel. Programs, or SSH, do not start. Restore the volume from a copy. If you accept the loss: `ssh HOST boot clear --lost` with a key of `role=admin`, then revoke the keys and set the quarantine again. If SSH is off, boot an image with your login keys and a new `rules_reset` |
 | It rebooted by itself | `ssh HOST boot crash` |
 | `not-saved` in `status` | The volume did not take a change: repeat the command when the disk works |
-| `vault-locked` | `ssh HOST vault recover < spare.txt` |
+| `vault-locked` | See the reason in `ssh HOST vault`. After your own change of the image or the disks: `ssh HOST vault recover < spare.txt`. You changed nothing: [it may be an attack](SECURITY.md#the-idea) |
+| `the vault key is locked: vault recover first` for `key add` | A locked server does not take new login keys: open the vault key first |
 | It does not answer at all | The screen or serial console at the provider shows the log of the boot |
 
 ## Development

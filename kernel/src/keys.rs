@@ -94,6 +94,17 @@ pub fn init(image: Keys) {
         );
         changes = applied;
     }
+    // Из файла запертой машины выше взяты только отзывы (`vaultkey::unverified`).
+    // Требование PIN — тоже запрет, но записано добавлением.
+    if crate::vaultkey::locked()
+        && let Some(text) = crate::volume::kernel_unchecked(FILE)
+    {
+        for c in keys::pinned(&list, &String::from_utf8_lossy(&text), reset.as_deref()) {
+            if list.apply(&c).is_ok() {
+                changes.push(c);
+            }
+        }
+    }
     for k in image.keys.iter().chain(changes.iter().map(|c| &c.key)) {
         remember(k);
     }
@@ -144,6 +155,59 @@ pub fn file() -> (Vec<u8>, u64) {
 pub fn saved(last: u64) {
     if let Some(st) = STATE.lock().as_mut() {
         st.unsaved.retain(|(n, _)| *n > last);
+    }
+}
+
+/// Файл изменений после загрузки архива (`volume import --system`) и строки о
+/// том, что в списке ключей сменится: `archive` — текст файла из архива,
+/// `first` — ключи первой загрузки из него, `take` — взять ключи архива
+/// ([`keys::imported`]).
+pub fn import(
+    archive: &str,
+    first: Option<Keys>,
+    take: bool,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    let st = STATE.lock();
+    let st = st.as_ref().ok_or("SSH is off: no keys")?;
+    let reset = st.reset.as_deref();
+    let base = first.as_ref().unwrap_or(&st.image);
+    let theirs = keys::changes(archive, reset);
+    let (new, changes) = keys::imported(base, &st.changes, &theirs, take)
+        .map_err(|e| alloc::format!("login keys of the archive: {e}"))?;
+    let mut report = Vec::new();
+    for k in new.keys.iter().filter(|k| !st.keys.keys.contains(k)) {
+        remember(k);
+        let line = alloc::format!("{k}");
+        let options = line.split(k.kind.algorithm()).next().unwrap_or("");
+        report.push(alloc::format!("add {options}{} {}", fingerprint(&k.key), k.comment));
+    }
+    for k in st.keys.keys.iter().filter(|k| !new.contains(&k.key)) {
+        report.push(alloc::format!("del {} {}", fingerprint(&k.key), k.comment));
+    }
+    let written = st.written.max(match take {
+        true => keys::written_at(archive),
+        false => 0,
+    });
+    Ok((keys::render(reset, written, &changes).into_bytes(), report))
+}
+
+/// Оставляет из ключей образа один — `key`, остальные отзывает: файл изменений
+/// пропал, и кого в нём отозвали, неизвестно. `key` доказал, что он владельца:
+/// ввёл запасной ключ хранилища.
+pub fn only(key: &[u8; 32]) {
+    let mut st = STATE.lock();
+    let Some(st) = st.as_mut() else { return };
+    let gone: Vec<Key> = st.keys.keys.iter().filter(|k| k.key != *key).cloned().collect();
+    for k in gone {
+        let c = Change { add: false, key: k };
+        if st.keys.apply(&c).is_err() {
+            continue;
+        }
+        let n = CHANGE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        log!("keys", "key del {}: the list of revoked keys is lost", fingerprint(&c.key.key));
+        crate::audit::record("keys", &alloc::format!("key del {}: the list is lost", fingerprint(&c.key.key)));
+        st.changes.push(c.clone());
+        st.unsaved.push((n, c));
     }
 }
 
@@ -496,6 +560,12 @@ pub async fn command(line: &str, session: Option<[u8; 32]>) -> Result<String, Re
         "usage: key add [role=deploy|backup|agent] [can=GROUP,...] [expires=30d|DATE|never] [from=NET,...] [pin=required] ssh-ed25519|sk-ssh-ed25519@openssh.com AAAA... [comment], key del SHA256:...|KEY",
     )?;
     let arg = arg.trim();
+    // На запертой машине отзывы с тома не проверены, а ключи первой загрузки
+    // спрошены заново: вошедший мог быть кем угодно. Добавленный им ключ
+    // остался бы, когда владелец введёт запасной ключ хранилища.
+    if op == "add" {
+        crate::vaultkey::ready()?;
+    }
     let (keys, changes, change, written) = {
         let st = STATE.lock();
         let st = st.as_ref().ok_or("SSH is off: no keys")?;

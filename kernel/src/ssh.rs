@@ -122,7 +122,7 @@ pub fn host_key() -> Option<([u8; 32], &'static str)> {
 /// (`release.rs`), так что ключ этим путём добавляет только сборщик образа.
 /// Строки с правами, сроком и адресами здесь не принимаются: ключи образа —
 /// ключи администратора, остальное задаёт команда `key add`.
-fn image_keys() -> wsos_manifest::keys::Keys {
+pub fn image_keys() -> wsos_manifest::keys::Keys {
     let built: Vec<[u8; 32]> = built(CHAIN_AUTHORIZED_KEYS)
         .map(|list| list.split(',').filter_map(hex32).collect())
         .unwrap_or_default();
@@ -146,11 +146,18 @@ fn image_keys() -> wsos_manifest::keys::Keys {
     keys
 }
 
-/// Ключи входа с тома, когда ключ хранилища открылся во время работы.
-pub fn reload_keys() {
+/// Ключи входа с тома, когда ключ хранилища открылся во время работы. `owner` —
+/// ключ сеанса, который его открыл.
+pub fn reload_keys(owner: Option<[u8; 32]>) {
     let image = image_keys();
     if !image.keys.is_empty() {
         crate::keys::init(image);
+        // Список отзывов пропал: при загрузке SSH не включился бы вовсе.
+        if crate::volume::lost_login().is_some()
+            && let Some(owner) = owner
+        {
+            crate::keys::only(&owner);
+        }
     } else if let Some(keys) = crate::firstboot::saved_keys() {
         crate::keys::init(keys);
     } else if crate::volume::lost_login().is_some() {
@@ -283,6 +290,8 @@ struct State {
     peer: Option<IpAddr>,
     /// Ключ входа: отзыв обрывает сеанс.
     key: Cell<Option<[u8; 32]>>,
+    /// Права ключа при входе: их смена обрывает сеанс.
+    rights: Cell<Option<wsos_manifest::keys::Rights>>,
     /// Ключ ограниченный, и сеанс занял место в [`LIMITED`].
     limited: Cell<bool>,
     /// Сокет соединения (защита от вытеснения после входа).
@@ -336,6 +345,7 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
         pty: Cell::new(false),
         peer,
         key: Cell::new(None),
+        rights: Cell::new(None),
         limited: Cell::new(false),
         handle: conn.handle(),
         control_write: crate::sync::AsyncLock::new("ssh control"),
@@ -654,6 +664,7 @@ fn logged_in(state: &State, key: [u8; 32]) -> Result<(), &'static str> {
         state.limited.set(true);
     }
     state.key.set(Some(key));
+    state.rights.set(Some(rights));
     state.authenticated.set(true);
     // Вошедший сеанс чужие соединения не вытесняют, и место
     // неавторизованного на этом адресе освобождается (С1).
@@ -690,7 +701,6 @@ fn logged_in(state: &State, key: [u8; 32]) -> Result<(), &'static str> {
 /// длится дольше [`config::SSH_SESSION_MAX_MS`].
 async fn revoked(state: &State) -> Result<(), &'static str> {
     let started = crate::time::uptime_us();
-    let mut at_login = None;
     loop {
         sleep_ms(1_000).await;
         if !state.authenticated.get() {
@@ -698,7 +708,7 @@ async fn revoked(state: &State) -> Result<(), &'static str> {
         }
         let key = state.key.get().ok_or(wsos_manifest::keys::Deny::Unknown);
         match key.and_then(|k| crate::keys::admit(&k, state.peer)) {
-            Ok(rights) if *at_login.get_or_insert(rights) == rights => {}
+            Ok(rights) if state.rights.get() == Some(rights) => {}
             Ok(_) => {
                 log!("ssh", "session closed: the rights of its key have changed");
                 return Err("key changed");

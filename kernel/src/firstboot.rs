@@ -30,7 +30,7 @@ use wsos_vault::Zeroizing;
 use wsos_store::{BLOCK, Disk};
 
 /// Ключи входа первой загрузки на томе.
-const KEYS_FILE: &str = "ssh-first";
+pub const KEYS_FILE: &str = "ssh-first";
 /// Ключ хоста, сделанный этой машиной.
 const HOST_FILE: &str = "ssh-host";
 
@@ -77,6 +77,12 @@ pub fn saved_keys() -> Option<Keys> {
         );
         return None;
     };
+    (!keys.is_empty()).then_some(Keys { keys })
+}
+
+/// Ключи из файла [`KEYS_FILE`]; `None` — их нет или они сброшены.
+pub fn keys_of(text: &str) -> Option<Keys> {
+    let keys = firstboot::saved(text, reset())?;
     (!keys.is_empty()).then_some(Keys { keys })
 }
 

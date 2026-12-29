@@ -209,6 +209,16 @@ impl Key {
         self.rights.role == Role::Admin && self.expires.is_none() && self.from.is_empty()
     }
 
+    /// Не шире ли этот ключ, чем `old`: ни прав, ни срока, ни адресов не
+    /// прибавилось, а подпись требует не меньшего. Роли, кроме `admin`, между
+    /// собой не сравниваются.
+    pub fn within(&self, old: &Key) -> bool {
+        (self.kind == old.kind || (old.kind, self.kind) == (Kind::Touch, Kind::Pin))
+            && (self.rights == old.rights || old.rights.role == Role::Admin)
+            && old.expires.is_none_or(|was| self.expires.is_some_and(|at| at <= was))
+            && (old.from.is_empty() || self.from == old.from)
+    }
+
     /// Вышел ли срок к моменту `now`.
     pub fn expired(&self, now: u64) -> bool {
         self.expires.is_some_and(|at| at <= now)
@@ -751,6 +761,86 @@ pub fn compact(base: &Keys, current: &Keys) -> Option<Vec<Change>> {
     }
     let ops = crate::overlay::order(base.clone(), ops, |c| c.add, Keys::apply)?;
     Some(ops.into_iter().flat_map(|c| base.steps(c)).collect())
+}
+
+/// Изменения из текста файла по порядку, без проверки, к чему они относятся.
+/// Файл с другой меткой `rules_reset` — пусто: его изменения уже отброшены.
+pub fn changes(text: &str, reset: Option<&str>) -> Vec<Change> {
+    if !crate::firstboot::current(text, reset) {
+        return Vec::new();
+    }
+    let lines = text.lines().map(str::trim);
+    lines
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| Change::parse(l).ok())
+        .take(MAX_CHANGES)
+        .collect()
+}
+
+/// Усиления до PIN из файла изменений, подпись которого не проверить: ключи
+/// `keys`, которым хватало касания, а последнее изменение требует PIN. Прав
+/// такая строка не даёт никому, поэтому поддельная может только запретить.
+/// `keys` — после отзывов из того же файла: удалённый ключ не вернётся.
+pub fn pinned(keys: &Keys, text: &str, reset: Option<&str>) -> Vec<Change> {
+    let changes = changes(text, reset);
+    let touch = keys.keys.iter().filter(|k| k.kind == Kind::Touch);
+    touch
+        .filter(|k| last_of(&changes, &k.key).is_some_and(|c| c.add && c.key.kind == Kind::Pin))
+        .map(|k| Change { add: true, key: Key { kind: Kind::Pin, ..k.clone() } })
+        .collect()
+}
+
+/// Последнее изменение ключа `key`.
+fn last_of<'a>(changes: &'a [Change], key: &[u8; 32]) -> Option<&'a Change> {
+    changes.iter().rev().find(|c| c.key.key == *key)
+}
+
+/// Изменения ключей входа после загрузки архива с изменениями `archive`;
+/// `now` — нынешние, `base` — ключи образа.
+///
+/// Без `take` архив только запрещает: отзывы и урезанные права ключей образа,
+/// о которых эта машина сама ничего не решила. Добавленных ключей он не
+/// приносит. С `take` список — из архива, но отозванный здесь ключ не оживает.
+/// Ошибка — без отозванных ключей не осталось бы ни одного администратора.
+pub fn imported(
+    base: &Keys,
+    now: &[Change],
+    archive: &[Change],
+    take: bool,
+) -> Result<(Keys, Vec<Change>), &'static str> {
+    let mut keys = base.clone();
+    let mut out: Vec<Change> = Vec::new();
+    let mut apply = |keys: &mut Keys, c: &Change| {
+        let steps = keys.steps(c.clone());
+        keys.apply(c).map(|()| out.extend(steps))
+    };
+    for c in if take { archive } else { now } {
+        // Чего к этим ключам не применить, пропускает и загрузка (`replay`).
+        let _ = apply(&mut keys, c);
+    }
+    if take {
+        for c in now {
+            let revoked = last_of(now, &c.key.key).is_some_and(|l| !l.add);
+            if revoked && keys.contains(&c.key.key) {
+                let del = Change { add: false, key: c.key.clone() };
+                apply(&mut keys, &del)?;
+            }
+        }
+    } else {
+        for k in &base.keys {
+            let Some(c) = last_of(archive, &k.key).filter(|c| !c.add || c.key.within(k)) else {
+                continue;
+            };
+            if last_of(now, &k.key).is_none() {
+                // Последнего администратора чужой отзыв не убирает.
+                let _ = apply(&mut keys, c);
+            }
+        }
+    }
+    if out.len() > MAX_CHANGES {
+        out = compact(base, &keys).ok_or("too many changes of login keys")?;
+    }
+    Ok((keys, out))
 }
 
 /// Текст файла изменений: метка `rules_reset` манифеста и строка на изменение.

@@ -157,6 +157,16 @@ another one. The old one stops working, but snapshots of the volume made before 
 open with it: delete them. The commands are in
 [Operations](technical/OPERATIONS.md#the-vault-key-in-the-tpm).
 
+While the key is locked, the server works without secrets and nobody can add a login key.
+What you forbade still holds: revoked keys do not log in, and a FIDO2 key with
+`pin=required` still needs its PIN.
+`ssh HOST vault` names the reason.
+
+If the list of revoked keys is damaged and the image has login keys, `vault recover` keeps
+only the key you logged in with. Add the others again. If the quarantine or the revoked
+release keys are damaged, programs that wait for secrets do not start until you accept the
+loss: `ssh HOST boot clear --lost`.
+
 This has been tested with a virtual TPM in Google Cloud and in QEMU. Hetzner Cloud
 has no TPM: there the secrets are in the image.
 

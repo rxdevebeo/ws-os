@@ -255,6 +255,15 @@ pub fn check_listed(fresh: bool) {
     *LOST.lock() = lost;
 }
 
+/// Запасной ключ открыл запертую машину: `open` ставит его, и список сверяется
+/// раньше любой записи. Запертая машина списка не читала, и первая же запись
+/// (новые копии ключа) составила бы его заново — без пропавших файлов.
+pub async fn opened(open: impl FnOnce()) {
+    let _turn = KERNEL_WRITES.lock().await;
+    open();
+    check_listed(false);
+}
+
 /// Почему программам нельзя запускаться: пропали запреты с тома.
 pub fn lost_refusal() -> Option<String> {
     let lost = LOST.lock();

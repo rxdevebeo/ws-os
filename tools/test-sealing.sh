@@ -16,10 +16,12 @@
 #   lost      на томе испорчен служебный файл с запретами (карантин): ядро
 #             помнит, что записало его, и программ не запускает, пока
 #             администратор не примет потерю (boot clear --lost);
+#   pin       запертая машина помнит, что ключ FIDO2 образа принимается только
+#             с PIN;
 #   none      без TPM ключ не запечатан, и status это говорит; tpm =
 #             "required" не даёт программам запуститься.
 #   PARTS     какие части выполнить (все; каждая следующая продолжает прежнюю,
-#             lost и none — сами по себе)
+#             lost, pin и none — сами по себе)
 # Обрывы — в паузах ядра с фичей seal-cut-test: QEMU убивают, и на дисках
 # остаётся то, что ядро успело записать.
 #
@@ -30,7 +32,7 @@ command -v swtpm >/dev/null || { echo "skip sealing: нет swtpm"; exit 0; }
 source tools/env.sh
 source tools/qemu-server.sh
 source tools/swtpm.sh
-PARTS=${PARTS:-first release image lost none}
+PARTS=${PARTS:-first release image lost pin none}
 # Отладочное ядро считает SHA-256 и подписи минутами.
 # Запечатывание — только при измеренной загрузке: UEFI, что бы ни стояло в окружении.
 export FIRMWARE=uefi PROFILE=${PROFILE:-release} WSOS_TEST_ROUTES=1 WSOS_TRUST_GATEWAY=1 FEATURES=seal-cut-test
@@ -286,6 +288,8 @@ if part image; then
     out=$(run_ssh secret set app token <<<"x") && fail "secret set на запертой машине: $out"
     out=$(send_release k1 2>&1) && fail "release set на запертой машине: $out"
     grep -q "vault recover first" <<<"$out" || fail "release set: $out"
+    out=$(console key add "$(cat "$keys/release.pub")") && fail "key add на запертой машине: $out"
+    grep -q "vault recover first" <<<"$out" || fail "key add на запертой машине: $out"
     out=$(random_hex | run_ssh vault recover) && fail "чужой запасной ключ принят: $out"
     log_lacks "token: " || fail "программа запущена без секрета"
     # Сделанное с консоли без ключа остаётся, когда он открылся.
@@ -420,6 +424,49 @@ EOF
     wait_log "token: 11 bytes" 30 || fail "после принятой потери и перезагрузки: $(shown)"
     log_lacks "is lost or changed" || fail "потеря не принята насовсем"
     echo "ok   испорченный файл карантина: программы ждут администратора, boot clear --lost запускает их"
+fi
+
+if part pin && ! python3 -c 'import cryptography' 2>/dev/null; then
+    echo "skip sealing pin: нет python3-cryptography"
+elif part pin; then
+    off
+    stop_tpm
+    start_tpm "$work/tpm-pin" || fail "swtpm: $(cat "$work/tpm-pin/log")"
+    rm -f "$DATA_DISK" "$RELEASE_DISK"
+    truncate -s 160M "$DATA_DISK"
+    truncate -s 160M "$RELEASE_DISK"
+    # Сокет агента — в коротком пути: предел адреса Unix — 108 байт.
+    fido=$(mktemp -d)
+    timeout 1800 python3 tools/fido-agent.py "$fido" &
+    fido_pid=$!
+    retry 10 test -f "$fido/key.pub" || fail "программный ключ не запустился"
+    mkdir -p "$secrets/ssh"
+    cp "$fido/key.pub" "$secrets/ssh/authorized_keys"
+    image pin
+    rm -r "$secrets/ssh"
+    image=$work/pin.img
+    hw() { # hw РЕЖИМ — вход ключом устройства
+        echo "$1" >"$fido/mode"
+        timeout 60 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent="$fido/agent.sock" \
+            -i "$fido/key.pub" wsos@127.0.0.1 version </dev/null 2>&1
+    }
+    boot
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    out=$(hw touch) || fail "ключ устройства из образа: $out"
+    out=$(console key add "pin=required $(cat "$fido/key.pub")") || fail "key add pin=required: $out"
+    out=$(hw touch) && fail "pin=required, а вход без PIN прошёл"
+    off
+    stop_tpm
+    start_tpm "$work/tpm-pin2" || fail "swtpm: $(cat "$work/tpm-pin2/log")"
+    WSOS_EXPECT_ERROR="vault: ERROR: the vault key does not open" boot
+    retry 60 console status >/dev/null || fail "SSH не отвечает: $(shown)"
+    [[ $(state) == "locked "* ]] || fail "status: $(state)"
+    out=$(hw touch) && fail "запертая машина забыла требование PIN"
+    out=$(hw pin) || fail "запертая машина не пускает с PIN: $out"
+    kill "$fido_pid" 2>/dev/null || true
+    rm -rf "$fido"
+    echo "ok   запертая машина: ключ FIDO2 по-прежнему входит только с PIN"
 fi
 
 if part none; then

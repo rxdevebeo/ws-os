@@ -334,8 +334,9 @@ Deployment and operations (HOST: address or user@address of the SSH console):
   wsos backup HOST FILE.tar [--data-only] [--snapshot NAME]
       volume export; without --data-only it includes the kernel's own files
       (secrets, login keys, certificates: keep it like keys)
-  wsos restore HOST FILE.tar [--replace] [--system] [--area NAME]
-      volume from an export, then a reboot; --area: only
+  wsos restore HOST FILE.tar [--replace] [--system [--keys]] [--area NAME]
+      volume from an export, then a reboot; --system: also secrets, rules and
+      revoked login keys; --keys: also the login keys it adds; --area: only
       /data of one program, the others keep theirs (with --replace)
 
 Console environment: WSOS_SSH_KEY (key; for CI a role=deploy key),
@@ -737,11 +738,11 @@ fn run(args: &[String]) -> Result<(), Failure> {
             )?)
         }
         "restore" => {
-            let a = Args::parse_with(rest, &["area"], &["replace", "system"])?;
+            let a = Args::parse_with(rest, &["area"], &["replace", "system", "keys"])?;
             let [host, file] = a.positional.as_slice() else {
                 return Err(usage("restore HOST FILE.tar"));
             };
-            let mut flags: Vec<&str> = ["--replace", "--system"]
+            let mut flags: Vec<&str> = ["--replace", "--system", "--keys"]
                 .into_iter()
                 .filter(|f| a.on(&f[2..]))
                 .collect();

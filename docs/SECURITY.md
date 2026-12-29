@@ -13,6 +13,31 @@ manifest is your main security setting, and a narrow one costs nothing.
 changes without your signature; secrets of other programs; the network behind the
 server.
 
+**Whoever writes to the disks of the server** past the kernel (an account at the provider,
+a stolen snapshot, a disk attached elsewhere) can read and change `/data`, `/files` and
+`/db`: they are not encrypted. What else such a person can do depends on the TPM:
+
+| | With a [TPM](SECRETS.md#tpm) | Without it |
+| --- | --- | --- |
+| Read the secrets | No | Yes: they, or the key to them, are in the image |
+| Add a login key on the volume, undo `key del` | No: SSH does not start, or the server locks its secrets | Yes |
+| Put back an older copy of the volume | Not noticed | Not noticed |
+| Log in to the console | Possible: with a changed image, or with a revoked key of the image while the server is locked. The secrets stay closed | Possible |
+
+Whoever can also boot another system on this very server, for example the rescue system of
+the provider, can seal a key of their own in the TPM and write all these files anew. They
+do not get the old secrets, and you can notice it: the secrets are gone, the host key of SSH
+is another one, and your spare key does not fit.
+
+So a TPM protects secrets, not the console and not the data. If a server is suddenly
+`vault-locked` and you did not change the image or the disks, treat it as an attack: look
+at `ssh HOST vault` for the reason before you enter the spare key, and compare the host
+key with the serial console.
+
+**Whoever holds the full release key** (working or spare) and may store a release owns the
+server: a release may bring its own manifest with a new `rules_reset`, and its own kernel
+if the image allows it. Give CI only the [code-only key](DEPLOY.md#keys-of-releases).
+
 **Not protected:** what the program may do anyway. A captured shop reads the data of its
 customers and calls its permitted channels within their limits. Mistakes in your
 application remain yours. Programs of owners who do not trust each other belong on

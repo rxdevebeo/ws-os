@@ -1103,7 +1103,7 @@ pub fn backup(
     Ok(())
 }
 
-/// Том из выгрузки и перезагрузка (`volume import [--replace] [--system]`).
+/// Том из выгрузки и перезагрузка (`volume import [--replace] [--system [--keys]]`).
 pub fn restore(host: &str, file: &Path, flags: &[&str]) -> Result<(), String> {
     tar_names(file)?;
     let c = Console::new(host);

@@ -260,6 +260,32 @@ grep -q "^note: log reads requests of visitors" <<<"$out" || fail "нет пом
 follow
 limit "can=status expires=never" >/dev/null || fail "смена прав"
 cut_by "the rights of its key have changed" 5
+# То же в первую секунду сеанса, до первой сверки прав: вторая команда ждёт
+# входа внутри открытого сеанса администратора.
+limit "can=log expires=never" >/dev/null || fail "key add"
+mkfifo "$keys/fifo"
+timeout 120 ssh -F /dev/null -p "$((HOST_PORT + 1))" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i "$keys/client" wsos@127.0.0.1 \
+    <"$keys/fifo" >"$keys/shell.txt" 2>&1 &
+shell=$!
+exec 7>"$keys/fifo"
+echo version >&7
+for _ in {1..100}; do [[ -s $keys/shell.txt ]] && break; sleep 0.2; done
+[[ -s $keys/shell.txt ]] || fail "сеанс администратора не открылся"
+before=$(grep -ac "ssh: login from 10.0.2.2 with $fp_ci" "$log" || true)
+as ci log -f >/dev/null 2>&1 &
+follower=$!
+for _ in {1..1000}; do
+    (($(grep -ac "ssh: login from 10.0.2.2 with $fp_ci" "$log") > before)) && break
+    sleep 0.02
+done
+echo "key add can=status expires=never $ci_pub" >&7
+for _ in {1..20}; do kill -0 $follower 2>/dev/null || break; sleep 0.5; done
+kill -0 $follower 2>/dev/null && fail "права сменились в первую секунду сеанса, а он не оборван: $(cat "$keys/shell.txt")"
+follower=
+exec 7>&-
+wait $shell 2>/dev/null || true
+as ci status >/dev/null || fail "права в первую секунду сеанса не сменились: $(cat "$keys/shell.txt")"
 limit "can=log expires=25s" >/dev/null || fail "key add expires=25s"
 follow
 cut_by "this key has expired" 40

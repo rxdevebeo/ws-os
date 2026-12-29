@@ -24,6 +24,7 @@ use crate::{executor, release, rng, tpm, volume};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 use wsos_manifest::commands::{Code, Refusal};
 use wsos_manifest::json::Json;
 use wsos_vault::Zeroizing;
@@ -365,8 +366,7 @@ const REREAD_MS: u64 = 60_000;
 
 /// Дописывает копии, когда слоты прочитаются.
 fn complete_later() {
-    static WAITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    use core::sync::atomic::Ordering;
+    static WAITING: AtomicBool = AtomicBool::new(false);
     if WAITING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -397,9 +397,15 @@ impl Drop for Prepared {
     }
 }
 
+/// Ключ открылся, а список ключей входа — ещё от запертой машины.
+static OPENING: AtomicBool = AtomicBool::new(false);
+
 /// Отказ командам, которым нужен открытый ключ: запертая машина не запечатает
 /// его ядру нового выпуска и не сохранит секрет.
 pub fn ready() -> Result<(), Refusal> {
+    if OPENING.load(Ordering::Acquire) {
+        return Err(Code::Failed.with("the vault key is being opened: try again"));
+    }
     if locked() {
         return Err(Code::Failed.with("the vault key is locked: vault recover first (see vault)"));
     }
@@ -508,6 +514,11 @@ async fn settle_held(when: Settle) {
 
 /// `vault spare`: запасной ключ — один раз; `again` — новый вместо прежнего.
 pub async fn spare(again: bool) -> Result<String, Refusal> {
+    // Вошедший на запертую машину не получит запасной ключ вслед за владельцем,
+    // который её открывает.
+    if OPENING.load(Ordering::Acquire) {
+        ready()?;
+    }
     match mode() {
         Mode::Open => {}
         Mode::Locked => {
@@ -550,8 +561,9 @@ pub async fn spare(again: bool) -> Result<String, Refusal> {
     .await
 }
 
-/// `vault recover`: открыть ключ запасным и запечатать его заново.
-pub async fn recover(text: &str) -> Result<String, Refusal> {
+/// `vault recover`: открыть ключ запасным и запечатать его заново. `session` —
+/// ключ сеанса.
+pub async fn recover(text: &str, session: Option<[u8; 32]>) -> Result<String, Refusal> {
     let spare = copies::parse_spare(text).ok_or_else(|| {
         Code::BadInput.with("the spare key is 64 hex digits (dashes do not matter)")
     })?;
@@ -571,18 +583,20 @@ pub async fn recover(text: &str) -> Result<String, Refusal> {
             log!("vault", "WARNING: vault recover: a wrong key");
             return Err(Code::Denied.with("this is not the spare key of this volume"));
         };
-        {
+        OPENING.store(true, Ordering::Release);
+        volume::opened(|| {
             let mut st = STATE.lock();
             st.mode = Mode::Open;
             st.key = Some(key);
             st.sealed = false;
-        }
+        })
+        .await;
         settle_held(Settle::Renew).await;
         let (sealed, gap) = {
             let st = STATE.lock();
             (st.sealed, gap(&st))
         };
-        activate().await;
+        activate(session).await;
         crate::audit::record("vault-key", "opened with the spare key");
         log!("vault", "the vault key is opened with the spare key");
         Ok(if let Some(gap) = gap.filter(|_| sealed) {
@@ -644,7 +658,7 @@ pub async fn reset(confirmed: bool) -> Result<String, Refusal> {
             return Err(Code::Failed.with(alloc::format!("the volume is not written (error {e}): nothing changed")));
         }
         crate::keys::saved(last);
-        activate().await;
+        activate(None).await;
         settle_held(Settle::Fill).await;
         crate::audit::record("vault-key", "reset: a new key");
         log!("vault", "WARNING: vault reset: a new vault key, the old secrets are gone");
@@ -694,9 +708,9 @@ pub fn unverified(name: &str, data: Vec<u8>) -> Option<Vec<u8>> {
 /// Ключ открылся во время работы: всё, что лежит под ним, читается заново.
 /// Программы, ждущие секретов, запускаются сами. Сделанное с консоли, пока
 /// машина была заперта, остаётся и пишется на том.
-async fn activate() {
-    volume::check_listed(false);
-    crate::ssh::reload_keys();
+async fn activate(owner: Option<[u8; 32]>) {
+    crate::ssh::reload_keys(owner);
+    OPENING.store(false, Ordering::Release);
     if crate::keys::unsaved()
         && let Err(e) = crate::keys::save().await
     {
