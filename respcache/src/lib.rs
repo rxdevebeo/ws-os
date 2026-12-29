@@ -702,8 +702,9 @@ impl<V: Clone> Cache<V> {
     }
 
     /// Мягкая инвалидация: ответы остаются, но уже устарели — следующий
-    /// запрос обновит ответ, и до `window_us` прежний отдаётся остальным. Чего
-    /// отдавать устаревшим нельзя (`must-revalidate`) или и так не отдать —
+    /// запрос обновит ответ, и до `window_us` прежний отдаётся остальным. Дольше
+    /// он не служит и вместо ошибки приложения, что бы ни разрешал его
+    /// `stale-if-error`: владелец назвал его неверным. Чего отдавать устаревшим нельзя (`must-revalidate`) или и так не отдать —
     /// удаляется. Возвращает число ответов и удалённые значения.
     pub fn purge_soft(
         &mut self,
@@ -719,14 +720,19 @@ impl<V: Clone> Cache<V> {
             let Some(e) = self.slots[i].as_mut() else {
                 continue;
             };
-            // Уже устаревшему окно не продлевается: повторный сброс не держал
-            // бы старый ответ вечно.
+            // Уже устаревшему окно не продлевается, только сокращается: иначе
+            // повторный сброс держал бы старый ответ вечно.
             if over || e.strict || e.stale_until_us <= now_us {
                 gone.push(self.remove(i));
-            } else if now_us < e.fresh_until_us {
-                e.fresh_until_us = now_us;
-                e.stale_until_us = now_us + window_us;
-                e.error_until_us = e.error_until_us.max(e.stale_until_us);
+            } else {
+                let limit = now_us + window_us;
+                e.stale_until_us = if now_us < e.fresh_until_us {
+                    limit
+                } else {
+                    e.stale_until_us.min(limit)
+                };
+                e.fresh_until_us = e.fresh_until_us.min(now_us);
+                e.error_until_us = e.error_until_us.min(limit).max(e.stale_until_us);
             }
         }
         (n, gone)

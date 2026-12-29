@@ -763,6 +763,40 @@ fn soft_purge() {
     c.check().unwrap();
 }
 
+/// После мягкого сброса прежний ответ служит не дольше его окна: ни вместо
+/// ошибки программы, ни в окне, которое задала сама программа.
+#[test]
+fn soft_purge_limits_the_answer_for_an_error() {
+    let mut c = cache(8);
+    let put = |c: &mut Cache<u32>, path: &str, v: u32, ttl_s: u32| {
+        let k = key(path);
+        let Lookup::Miss(f) = c.lookup(&k, 0) else {
+            panic!("miss expected")
+        };
+        let fresh = Freshness {
+            ttl_s,
+            swr_s: 3600,
+            sie_s: 3600,
+            ..PLAIN
+        };
+        c.insert(&f, &k, v, 1, fresh, 0);
+        c.finish(f);
+        k
+    };
+    let fresh = put(&mut c, "/fresh", 1, 1000);
+    let stale = put(&mut c, "/stale", 2, 5);
+    assert_eq!(c.purge_soft(Purge::All, None, 10 * S, 30 * S), (2, vec![]));
+    // Повторный сброс срока не отодвигает.
+    assert_eq!(c.purge_soft(Purge::All, None, 20 * S, 30 * S), (2, vec![]));
+    for (k, v) in [(&fresh, 1), (&stale, 2)] {
+        assert_eq!(c.fallback(k, 39 * S), Some((v, 39)));
+        assert_eq!(c.peek(k, 39 * S), Some((v, 39, true)));
+        assert_eq!(c.fallback(k, 40 * S), None);
+        assert_eq!(c.peek(k, 40 * S), None);
+    }
+    c.check().unwrap();
+}
+
 /// Адреса с некэшируемым ответом придумывает клиент: пометки не растут без
 /// предела, и сначала уходят истёкшие.
 #[test]

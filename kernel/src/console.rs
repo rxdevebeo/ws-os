@@ -116,7 +116,8 @@ commands:
   history [N]  last N gateway windows, CSV (all by default)
   cache        gateway response cache: entries, hit ratio, counters
   purge ARG    invalidate cached responses: /path, /prefix*, or all;
-               purge soft ARG keeps serving the old ones until they are refreshed
+               purge soft ARG keeps serving the old ones until they are refreshed,
+               for 30 s at most, also while the program fails
   run JOB      run a job, wait for it; its output goes to the log
   sql JOB      a query from stdin to the database, by the job with sql = \"read\":
                ssh HOST sql db-read < q.sql ; the answer comes here, not to the log

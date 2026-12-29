@@ -538,7 +538,11 @@ page, not older than 24 hours, with `X-Cache: stale`.
 | --- | --- |
 | Hit ratio and size | `ssh HOST cache` |
 | Drop one page, a prefix, everything | `ssh HOST purge /news`, `ssh HOST purge /news/*`, `ssh HOST purge all` |
-| The same, but serve the old answer until the new one is ready | `ssh HOST purge soft all` |
+| The same, but serve the old answer until the new one is ready, for 30 seconds at most | `ssh HOST purge soft all` |
+
+After `purge soft` the old answer is served for up to 30 seconds, also while the program
+fails. Then visitors get the error of the program, even if `stale-while-revalidate`
+or `stale-if-error` allowed more.
 
 A program drops the entries itself by writing a line to `/sys/wsos/cache`:
 `purge /news`, `prefix /news/` or `all`. It may write 512 lines per second. Each line
