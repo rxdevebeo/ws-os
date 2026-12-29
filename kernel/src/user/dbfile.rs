@@ -10,7 +10,7 @@
 use super::files::{self, FileKind, O_APPEND, OpenFile};
 use super::stored::{self, DIR_MODE, FILE_MODE};
 use super::{Thread, changes, pressure};
-use crate::dbstore::{self, Found, Handle, MOUNT, Scope};
+use crate::dbstore::{self, Found, Handle, Held, MOUNT, Scope};
 use crate::fs::{self, MemFile};
 use crate::sync::IrqMutex;
 use alloc::collections::BTreeMap;
@@ -436,7 +436,59 @@ pub async fn sync_all(t: &Thread) {
 }
 
 /// Участвует ли `fd` как файл `/db` в передаче между дескрипторами (sendfile,
-/// splice, copy_file_range): её нет, и программы копируют через память.
+/// splice, copy_file_range): есть только sendfile в сокет ([`sending`]),
+/// остальное программы копируют через память.
 pub fn involved(t: &Thread, fd: u64) -> bool {
     t.proc.policy.db.is_some() && get(t, fd).is_some()
+}
+
+/// Файл `/db` под `fd`, если `out` — сокет или канал. Bun шлёт файлы только
+/// через sendfile и после отказа обрывает ответ.
+pub fn sending(t: &Thread, out: u64, fd: u64) -> Option<Arc<OpenFile>> {
+    t.proc.policy.db.as_ref()?;
+    let from = get(t, fd)?;
+    matches!(files::get(t, out)?.kind, FileKind::Socket(_)).then_some(from)
+}
+
+/// Прочитанная порция файла для sendfile.
+pub struct Portion {
+    held: Held,
+    /// Место назвал указатель, а не позиция дескриптора.
+    named: Option<u64>,
+}
+
+/// Читает до [`STEP`] байт файла `f` с места по указателю `ptr` или с позиции
+/// дескриптора.
+pub async fn portion(t: &mut Thread, f: &OpenFile, ptr: u64, len: u64) -> Result<Portion, i64> {
+    f.check_access(false, ptr != 0)?;
+    let named = files::read_offset(t, ptr)?;
+    let at = named.unwrap_or_else(|| *f.pos.lock());
+    let _wait = pressure::Wait::new(&t.proc.cpu.pressure.disk);
+    let held = handle(f)?.read(at, len.min(STEP)).await?;
+    t.proc.io.fetched(held.fetched);
+    Ok(Portion { held, named })
+}
+
+impl Portion {
+    /// Сокету — сколько возьмёт.
+    pub fn send(&self, to: &OpenFile) -> Result<usize, i64> {
+        let FileKind::Socket(socket) = &to.kind else {
+            return Err(-EINVAL);
+        };
+        socket.send_from((self.held.end - self.held.at) as usize, |out, done| {
+            let (mut skip, mut n) = (done, 0);
+            for part in self.held.parts() {
+                let rest = part.get(skip..).unwrap_or(&[]);
+                skip = skip.saturating_sub(part.len());
+                let k = rest.len().min(out.len() - n);
+                out[n..n + k].copy_from_slice(&rest[..k]);
+                n += k;
+            }
+            Ok(n)
+        })
+    }
+
+    pub fn advance(&self, t: &Thread, f: &OpenFile, ptr: u64, n: u64) -> Result<(), i64> {
+        files::advance(t, f, ptr, self.named, n)
+    }
 }

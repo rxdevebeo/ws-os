@@ -932,6 +932,24 @@ async fn stored_read(t: &mut Thread, nr: u64, fd: u64, buf: u64, n: u64, at: u64
     .await
 }
 
+/// sendfile из файла `/db` в сокет: порция страниц в памяти, пока сокет берёт
+/// её. Ждать диск нельзя прервать, ждать клиента — можно.
+async fn send_db(t: &mut Thread, out: u64, from: Arc<files::OpenFile>, ptr: u64, len: u64) -> i64 {
+    let r = async {
+        let portion = super::dbfile::portion(t, &from, ptr, len).await?;
+        let to = files::get(t, out).ok_or(-files::EBADF)?;
+        let n = blocking(t, out, poll::EPOLLOUT, |_| {
+            portion.send(&to).map_or_else(|e| e, |n| n as i64)
+        })
+        .await;
+        if n > 0 {
+            portion.advance(t, &from, ptr, n as u64)?;
+        }
+        Ok(n)
+    };
+    r.await.unwrap_or_else(|e: i64| e)
+}
+
 /// Вызов над файлом `/db` (`dbfile.rs`); `None` — файл не оттуда.
 async fn db_call(t: &mut Thread, nr: u64, [fd, a1, a2, a3, _, a5]: [u64; 6]) -> Option<i64> {
     use super::dbfile::{self, Call};
@@ -953,6 +971,9 @@ async fn db_call(t: &mut Thread, nr: u64, [fd, a1, a2, a3, _, a5]: [u64; 6]) -> 
         SYS_SYNC => {
             dbfile::sync_all(t).await;
             return None;
+        }
+        SYS_SENDFILE if let Some(from) = dbfile::sending(t, fd, a1) => {
+            return Some(send_db(t, fd, from, a2, a3).await);
         }
         SYS_SENDFILE | SYS_COPY_FILE_RANGE | SYS_SPLICE => {
             let other = if nr == SYS_SENDFILE { a1 } else { a2 };

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import random
+import socket
 import sqlite3
 import struct
 import sys
@@ -102,6 +103,29 @@ def rules(_):
     os.pwrite(fd, b"J", 0)
     os.fsync(fd)
     expect("write without a name", os.pread(fd, 10, 0), b"Jello")
+    here, there = socket.socketpair()
+    os.pwrite(fd, bytes(range(250)) * 40, 5)
+    whole = os.pread(fd, 20000, 0)
+    os.lseek(fd, 3, 0)
+    expect("sendfile from the position", (os.sendfile(here.fileno(), fd, None, 5000), os.lseek(fd, 0, 1)), (5000, 5003))
+    expect("its bytes", there.recv(5000, socket.MSG_WAITALL), whole[3:5003])
+    expect("sendfile from a place", (os.sendfile(here.fileno(), fd, 4090, 1 << 20), os.lseek(fd, 0, 1)), (len(whole) - 4090, 5003))
+    expect("its bytes", there.recv(len(whole) - 4090, socket.MSG_WAITALL), whole[4090:])
+    expect("sendfile at the end", os.sendfile(here.fileno(), fd, len(whole), 10), 0)
+    expect("sendfile beyond the end", os.sendfile(here.fileno(), fd, 1 << 40, 10), 0)
+    here.setblocking(False)
+    sent = 0
+    while (n := code(os.sendfile, here.fileno(), fd, 0, 10000)) == "ok":
+        sent += 1
+    expect("sendfile into a full socket", (n, sent > 0), ("EAGAIN", True))
+    wo = os.open(f"{d}/wo", os.O_CREAT | os.O_WRONLY)
+    expect("sendfile from a write-only", code(os.sendfile, here.fileno(), wo, 0, 1), "EBADF")
+    expect("sendfile into a file", code(os.sendfile, wo, fd, 0, 1), "EINVAL")
+    os.close(wo)
+    os.unlink(f"{d}/wo")
+    there.close()
+    here.close()
+    os.ftruncate(fd, 5)
     dup = os.dup(fd)
     os.close(fd)
     expect("dup keeps it", os.pread(dup, 10, 0), b"Jello")
