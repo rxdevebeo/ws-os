@@ -555,8 +555,12 @@ impl Store {
     /// Суперблок на носителе: состояние плана зафиксировано.
     pub fn apply(&mut self, next: Pending) {
         self.fresh = false;
-        for b in self.cooling.drain(..).chain(self.held.drain(..)) {
+        let cold = self.cooling.drain(..).chain(self.held.drain(..));
+        for b in cold.chain(self.late.drain(..)) {
             self.busy.clear(b);
+        }
+        if let Some(p) = &mut self.pin {
+            p.settled = p.parked.len();
         }
         if let Some(t) = self.thaw.take() {
             self.busy.merge(&t, |busy, t| busy & !t);

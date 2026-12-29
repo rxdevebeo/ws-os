@@ -622,9 +622,60 @@ fn a_pinned_state_reads_the_same_until_released() {
         }
         let free = s.free();
         s.unpin();
+        // Освобождённое последней фиксацией держит откат: до следующей.
+        s.commit(&mut d, true).unwrap();
         assert!(s.free() >= free + 500);
         assert!(s.capacity().1 < used);
         assert_eq!(s.locate_frozen(&mut d, &z, 0), Err(Error::NotFound));
+    }
+}
+
+/// Отпущенное закреплённое состояние не отдаёт блоков, которые ещё нужны для
+/// отката на прежний суперблок.
+#[test]
+fn a_released_pin_keeps_the_previous_state() {
+    for id in GUARDS {
+        for between in [0, 1, 3] {
+            let mut d = Mem::new(MIN_BLOCKS);
+            let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+            let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
+            // Последняя фиксация переписывает весь файл — треть диска: это больше
+            // запаса, который запись не трогает.
+            let n = (s.free() / 3 - 100) as u32;
+            s.set_len(&mut d, f, u64::from(n) * BLOCK as u64).unwrap();
+            for p in 0..n {
+                s.write_page(&mut d, f, p, &page(p.into(), BLOCK)).unwrap();
+            }
+            s.commit(&mut d, true).unwrap();
+            s.commit(&mut d, true).unwrap();
+            s.pin().unwrap();
+            for round in 0..between {
+                s.write_page(&mut d, f, round, &page(1 << 32, BLOCK)).unwrap();
+                s.commit(&mut d, false).unwrap();
+            }
+            for p in 0..n {
+                s.write_page(&mut d, f, p, &page(2 << 32, BLOCK)).unwrap();
+            }
+            s.commit(&mut d, true).unwrap();
+            s.unpin();
+            let g = s.create(ROOT, "g", Kind::File, 0).unwrap();
+            // Длиннее свободного: запись кончается вместе с местом.
+            s.set_len(&mut d, g, u64::from(n) * 4 * BLOCK as u64).unwrap();
+            let mut p = 0;
+            while s.write_page(&mut d, g, p, &page(3 << 32, BLOCK)).is_ok() {
+                p += 1;
+            }
+            // Новейший суперблок испорчен: том возвращается к прежнему.
+            for b in s.superblock().1 {
+                d.data.get_mut(&b).unwrap()[40] ^= 1;
+            }
+            let mut m = mount(&mut d);
+            assert_eq!(m.generation() + 1, s.generation());
+            m.verify(&mut d).unwrap();
+            let mut b = [0; BLOCK];
+            m.read_page(&mut d, f, 150, &mut b).unwrap();
+            assert!(b == page(150, BLOCK));
+        }
     }
 }
 

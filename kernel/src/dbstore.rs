@@ -2466,6 +2466,11 @@ async fn ensure(names: usize, parts: &[Part], owed: &mut Owed) -> Result<(), Err
         if enough().await? {
             return Ok(());
         }
+        // Освобождённое последней фиксацией отдаст следующая.
+        write_plan(0, false, owed).await?;
+        if enough().await? {
+            return Ok(());
+        }
     }
     Err(Error::NoSpace)
 }

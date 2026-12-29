@@ -104,6 +104,9 @@ pub(crate) struct Pin {
     pub birth: u64,
     /// Его блоки, которые хранилищу больше не нужны.
     pub parked: Vec<u64>,
+    /// Из них освобождённые до последней фиксации: состоянию для отката они
+    /// уже не нужны.
+    pub settled: usize,
 }
 
 /// Где лежит страница или узел: читает их сам вызывающий, затем
@@ -246,6 +249,8 @@ pub struct Store {
     /// Освобождены последней фиксацией: нужны состоянию для отката.
     pub(crate) cooling: Vec<u64>,
     pub(crate) held: Vec<u64>,
+    /// Отпущены [`Store::unpin`], но нужны состоянию для отката.
+    pub(crate) late: Vec<u64>,
     pub(crate) pin: Option<Pin>,
     pub(crate) maps: Vec<Ptr>,
     /// Группы, чья карта на диске отстала.
@@ -333,6 +338,7 @@ impl Store {
             staged: Vec::new(),
             released: Vec::new(),
             cooling: Vec::new(),
+            late: Vec::new(),
             held: Vec::new(),
             pin: None,
             maps: Vec::new(),
@@ -1131,6 +1137,7 @@ impl Store {
         self.pin = Some(Pin {
             birth: self.generation,
             parked: Vec::new(),
+            settled: 0,
         });
         Ok(())
     }
@@ -1145,9 +1152,18 @@ impl Store {
         Ok(Frozen { id, row, pin })
     }
 
+    /// Отпускает закреплённое. Освобождённое последней фиксацией станет
+    /// свободным со следующей: до неё оно нужно состоянию для отката.
     pub fn unpin(&mut self) {
-        for b in self.pin.take().map_or_else(Vec::new, |p| p.parked) {
+        let Some(mut p) = self.pin.take() else {
+            return;
+        };
+        for b in p.parked.drain(..p.settled) {
             self.busy.clear(b);
+        }
+        // Без фиксаций после прошлого `unpin` новых блоков нет.
+        if !p.parked.is_empty() {
+            self.late = p.parked;
         }
     }
 
