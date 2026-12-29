@@ -1073,7 +1073,7 @@ pub fn call(proc: &Process, [op, fd, a]: [u64; 3], buf: &mut [u8]) -> (i64, usiz
             return stored(proc, a, buf);
         }
         Op::Send => send(proc, &client, socket, a, buf),
-        Op::Connect => connect_to(proc, &client),
+        Op::Connect => return connect_to(proc, &client, buf),
         Op::Release => {
             let mut state = client.state.lock();
             let admitted = state.request.as_mut().map(|r| &mut r.admitted);
@@ -1383,33 +1383,62 @@ fn open(client: &Arc<Client>, target: u16, upload: bool) -> Option<Admitted> {
 }
 
 /// Канал к экземпляру, выбранному этому запросу. Ответ — дескриптор, а бит 32
-/// просит закрыть лишний свободный; ошибка — код HTTP со знаком минус.
-fn connect_to(proc: &Process, client: &Client) -> i64 {
-    let port = client
-        .state
-        .lock()
-        .request
-        .as_ref()
-        .and_then(|r| Some(r.admitted.as_ref()?.1.port));
-    let Some(port) = port else {
-        return -EINVAL;
+/// просит закрыть лишний свободный; ошибка — код HTTP со знаком минус. В `buf` —
+/// выпуск, к которому канал: с допуска он мог смениться.
+fn connect_to(proc: &Process, client: &Client, buf: &mut [u8]) -> (i64, usize) {
+    let (end, port) = match channel_of(client) {
+        Ok(found) => found,
+        Err(e) => return (e, 0),
     };
-    let end = match open_channel(port) {
-        Ok(end) => end,
-        Err(Stop::Error(code, ..)) => return -i64::from(code),
-        Err(Stop::Close) => return -502,
-    };
-    let tight = !pipe::has_room(port, end.generation);
-    let area = crate::apps::files_area(port, end.generation);
+    let generation = end.generation;
+    account(client, port, generation);
+    let tight = !pipe::has_room(port, generation);
+    let area = crate::apps::files_area(port, generation);
     let socket = Socket::from_pipe(end).linked(proc.http_slot());
     let socket = match area {
         Some(area) => socket.watched(area),
         None => socket,
     };
     match install(proc, files::nonblocking_socket(socket)) {
-        Ok(fd) => i64::from(fd) | i64::from(tight) << 32,
-        Err(_) => -503,
+        Ok(fd) => {
+            let mut p = Put::new(buf);
+            p.u32(generation);
+            (i64::from(fd) | i64::from(tight) << 32, p.len())
+        }
+        Err(_) => (-503, 0),
     }
+}
+
+fn channel_of(client: &Client) -> Result<(pipe::End, u16), i64> {
+    let state = client.state.lock();
+    let admitted = state.request.as_ref().and_then(|r| r.admitted.as_ref());
+    let port = admitted.map(|(_, instance)| instance.port).ok_or(-EINVAL)?;
+    drop(state);
+    match open_channel(port) {
+        Ok(end) => Ok((end, port)),
+        Err(Stop::Error(code, ..)) => Err(-i64::from(code)),
+        Err(Stop::Close) => Err(-502),
+    }
+}
+
+/// Запрос числится за тем выпуском, к которому открыт канал: иначе остановка
+/// прежнего ждала бы его, а нового — нет.
+fn account(client: &Client, port: u16, generation: u32) {
+    let other = |r: &Request| {
+        let admitted = r.admitted.as_ref();
+        admitted.is_some_and(|(_, i)| i.port == port && i.generation != generation)
+    };
+    if !client.state.lock().request.as_ref().is_some_and(other) {
+        return;
+    }
+    let mut instance = Instance::of(port, generation);
+    if let Some(r) = client.state.lock().request.as_mut().filter(|r| other(r))
+        && let Some((_, old)) = &mut r.admitted
+    {
+        core::mem::swap(old, &mut instance);
+    }
+    // Лишний — вне замка клиента.
+    drop(instance);
 }
 
 fn count(counts: &Counts) {

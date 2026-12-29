@@ -873,7 +873,8 @@ impl wsos_gateway::Env for Env {
     }
 
     async fn connect(&self, port: u16) -> Result<Channel, Stop> {
-        let ret = self.client.call(Op::Connect, 0, &mut []);
+        let mut buf = [0; 4];
+        let ret = self.client.call(Op::Connect, 0, &mut buf);
         if ret < 0 {
             return Err(match ret {
                 -503 => Stop::Error(503, "Service Unavailable", Some(1)),
@@ -884,7 +885,9 @@ impl wsos_gateway::Env for Env {
         if ret >> 32 != 0 || upstream::many(port, limit) {
             upstream::make_room(port);
         }
-        let generation = self.client.instance().map_or(u32::MAX, |(_, g)| g);
+        // С допуска выпуск мог смениться: и запрос, и канал — нынешнего.
+        let generation = u32::from_le_bytes(buf);
+        self.client.admission.set(Admission::Done(Admitted::Instance { port, generation }));
         Ok(Channel::new(ret as u32, generation))
     }
 

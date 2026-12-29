@@ -831,14 +831,20 @@ impl Instance {
             None => return None,
         };
         let generation = pipe::pick_generation(chosen, crate::apps::live()).unwrap_or(u32::MAX);
-        match load.iter_mut().find(|e| (e.0, e.1) == (chosen, generation)) {
+        Some(Self::counted(&mut load, chosen, generation))
+    }
+
+    /// Запрос числится за выпуском `generation`.
+    fn of(port: u16, generation: u32) -> Self {
+        Self::counted(&mut INSTANCE_LOAD.lock(), port, generation)
+    }
+
+    fn counted(load: &mut Vec<(u16, u32, u32)>, port: u16, generation: u32) -> Self {
+        match load.iter_mut().find(|e| (e.0, e.1) == (port, generation)) {
             Some(e) => e.2 += 1,
-            None => load.push((chosen, generation, 1)),
+            None => load.push((port, generation, 1)),
         }
-        Some(Self {
-            port: chosen,
-            generation,
-        })
+        Self { port, generation }
     }
 }
 
