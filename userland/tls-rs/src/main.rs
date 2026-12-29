@@ -1916,6 +1916,19 @@ mod config_tests {
     }
 
     #[test]
+    fn places_and_queues_follow_the_memory() {
+        // Память неизвестна — только сокеты; мало памяти — не меньше 160 мест.
+        assert_eq!(conns_that_fit(4000, 0), 2000);
+        assert_eq!(conns_that_fit(4000, 4096), 2000);
+        assert_eq!(conns_that_fit(4000, 64), 64 * 1024 / 112);
+        assert_eq!(conns_that_fit(4000, 1), 160);
+        assert_eq!(queued_that_fit(0), 64 * 1024);
+        assert_eq!(queued_that_fit(64), 16 * 1024);
+        assert_eq!(queued_that_fit(1), 1024);
+        assert_eq!(queued_that_fit(4096), 64 * 1024);
+    }
+
+    #[test]
     fn serves_named_and_default_certificates() {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let server = build_server(
