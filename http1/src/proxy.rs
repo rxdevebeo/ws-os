@@ -100,7 +100,7 @@ pub fn parse_proxy_v1(buf: &[u8]) -> Result<Option<(usize, ProxyHeader)>, ()> {
 /// Подпись PROXY v2.
 pub const PROXY_V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 /// Предел заголовка v2 (адреса, до IPv6, и TLV): терминатор шлёт адреса и имя.
-pub const MAX_PROXY_V2: usize = 16 + 36 + 3 + 255 + 64;
+pub const MAX_PROXY_V2: usize = 16 + 36 + 3 + 255 + 64 + 35;
 /// Байт семейства и протокола: TCP по IPv4 и по IPv6.
 const TCP4: u8 = 0x11;
 const TCP6: u8 = 0x21;
@@ -118,6 +118,9 @@ pub const PP2_TYPE_AUTHORITY: u8 = 0x02;
 pub const PP2_TYPE_UNIQUE_ID: u8 = 0x05;
 pub const PP2_TYPE_SSL: u8 = 0x20;
 pub const PP2_SUBTYPE_SSL_VERSION: u8 = 0x21;
+/// SHA-256 открытого ключа из сертификата клиента, владение которым клиент
+/// доказал рукопожатием (`PP2_TYPE_MIN_CUSTOM`).
+pub const PP2_TYPE_CLIENT_KEY: u8 = 0xe0;
 /// `PP2_CLIENT_SSL`: соединение клиента — по TLS.
 const PP2_CLIENT_SSL: u8 = 0x01;
 
@@ -195,6 +198,8 @@ pub struct ProxyTls<'a> {
     pub version: Option<&'a str>,
     /// Номер соединения клиента у терминатора (0 — не передавать).
     pub conn: u64,
+    /// Ключ клиента ([`PP2_TYPE_CLIENT_KEY`]).
+    pub client_key: Option<[u8; 32]>,
 }
 
 fn tlv(v: &mut alloc::vec::Vec<u8>, kind: u8, value: &[u8]) {
@@ -231,6 +236,9 @@ pub fn proxy_v2_tls(
     }
     if tls.conn != 0 {
         tlv(&mut tlvs, PP2_TYPE_UNIQUE_ID, &tls.conn.to_be_bytes());
+    }
+    if let Some(key) = &tls.client_key {
+        tlv(&mut tlvs, PP2_TYPE_CLIENT_KEY, key);
     }
     if let Some(ver) = tls.version.filter(|v| !v.is_empty() && v.len() <= 16) {
         let mut ssl = alloc::vec![PP2_CLIENT_SSL, 0, 0, 0, 0];

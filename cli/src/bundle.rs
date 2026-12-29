@@ -17,6 +17,7 @@
 //! воспроизводимой сборки — `SOURCE_DATE_EPOCH`: время позже него
 //! заменяется им.
 
+use crate::packed;
 use crate::safefs::{self, Dir, Kind};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -24,7 +25,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use wsos_manifest::bundle::BASE_TIMES;
-use wsos_manifest::components;
+use wsos_manifest::{Manifest, components};
+use wsos_manifest::server::folders;
 
 pub const ALIGN: usize = 4096;
 const MAGIC: &[u8; 8] = b"WSOSBNDL";
@@ -53,6 +55,10 @@ struct Cpio {
     apart: Option<Vec<u8>>,
     /// Файлы с секретами ([`secret_file`]), которые в архив не пошли.
     left: Vec<String>,
+    /// Каталоги, файлам которых нужны сжатые копии ([`packed`]).
+    pack: Vec<String>,
+    /// Файлы этих каталогов: имя, время и место содержимого в `out`.
+    packable: Vec<(Vec<u8>, u32, std::ops::Range<usize>)>,
 }
 
 /// `SOURCE_DATE_EPOCH`, если задано число.
@@ -73,6 +79,8 @@ impl Cpio {
             newest: 0,
             apart: None,
             left: Vec::new(),
+            pack: Vec::new(),
+            packable: Vec::new(),
         }
     }
 
@@ -234,6 +242,10 @@ impl Cpio {
                 }
                 let time = self.time(safefs::seconds(&meta));
                 self.entry_at(&rel, S_IFREG | perm, time, &data);
+                if self.pack.iter().any(|dir| under(&rel, dir)) {
+                    let end = self.out.len() - (data.len().next_multiple_of(4) - data.len());
+                    self.packable.push((rel, time, end - data.len()..end));
+                }
             }
             // Прочие (FIFO, сокеты, устройства) bundle.py пропускает.
         }
@@ -249,11 +261,36 @@ impl Cpio {
         Ok(())
     }
 
+    /// Сжатые копии — в конец архива: файлы ELF остаются на своих границах.
+    /// Копия, которую положил автор, не заменяется.
+    fn pack(&mut self) {
+        let packable = std::mem::take(&mut self.packable);
+        let names: std::collections::BTreeSet<&[u8]> = packable.iter().map(|(name, ..)| &name[..]).collect();
+        let files: Vec<_> = packable.iter().filter(|(name, _, at)| packed::wanted(name, at.len())).collect();
+        let data: Vec<&[u8]> = files.iter().map(|(_, _, at)| &self.out[at.clone()]).collect();
+        let copies = packed::pack(&data);
+        for ((name, time, _), copies) in files.into_iter().zip(copies) {
+            for (end, copy) in [".br", ".gz"].into_iter().zip(copies) {
+                let name = [name, end.as_bytes()].concat();
+                if let Some(copy) = copy.filter(|_| !names.contains(&name[..])) {
+                    self.entry_at(&name, S_IFREG | 0o644, *time, &copy);
+                }
+            }
+        }
+    }
+
     fn finish(mut self) -> Vec<u8> {
+        self.pack();
         self.apart = None;
         self.entry(b"TRAILER!!!", 0, &[]);
         self.out
     }
+}
+
+/// Файл `rel` архива — в каталоге `/dir` выпуска.
+fn under(rel: &[u8], dir: &str) -> bool {
+    let dir = dir.trim_start_matches('/').as_bytes();
+    rel.strip_prefix(dir).is_some_and(|rest| rest.starts_with(b"/"))
 }
 
 fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
@@ -297,12 +334,12 @@ fn executable(_meta: &fs::Metadata, data: &[u8]) -> bool {
 /// Архив cpio каталога `dir` без времени файлов: файлы — от корня архива.
 #[cfg(test)]
 pub fn cpio(dir: &Path) -> Result<Vec<u8>, String> {
-    Ok(archive(dir, b"", 0, |_| false)?.0)
+    Ok(archive(dir, b"", 0, |_| false, Vec::new())?.0)
 }
 
 /// Архив `dir` со временем файлов (`--rootfs`).
 pub fn cpio_dated(dir: &Path) -> Result<Vec<u8>, String> {
-    Ok(archive(dir, b"", newest(), |_| false)?.0)
+    Ok(archive(dir, b"", newest(), |_| false, Vec::new())?.0)
 }
 
 /// Файл или ссылка в [`Tree`].
@@ -417,12 +454,14 @@ fn archive(
     prefix: &[u8],
     newest: u32,
     skip: fn(&[u8]) -> bool,
+    pack: Vec<String>,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     if !dir.is_dir() {
         return Err(format!("{}: not a directory", dir.display()));
     }
     let mut c = Cpio::new();
     c.newest = newest;
+    c.pack = pack;
     c.tree(dir, prefix, skip)?;
     let left = std::mem::take(&mut c.left);
     Ok((c.finish(), left))
@@ -543,15 +582,20 @@ fn keys_inside(layer: &[u8]) -> Option<String> {
 
 /// Слой приложения: каталог `app` в `/app` выпуска, без [`app_skipped`].
 /// О пропущенных `.env*` говорит: программа, которой нужен сам файл, на
-/// машине ищет его и не находит.
-pub fn app_layer(app: &Path) -> Result<Vec<u8>, String> {
+/// машине ищет его и не находит. `m` называет каталоги сайта: их файлам нужны
+/// сжатые копии.
+pub fn app_layer(app: &Path, m: &Manifest) -> Result<Vec<u8>, String> {
     // Готовый слой из файла выпуска (`wsos update`).
     if app.is_file() {
         let data = fs::read(app).map_err(|e| format!("--app {}: {e}", app.display()))?;
         entries(&data).map_err(|_| format!("--app {}: not a directory", app.display()))?;
         return Ok(data);
     }
-    let (layer, left) = archive(app, b"app", newest(), app_skipped)?;
+    let pack = match m.precompress {
+        true => folders(&m.servers).into_iter().map(String::from).collect(),
+        false => Vec::new(),
+    };
+    let (layer, left) = archive(app, b"app", newest(), app_skipped, pack)?;
     if let Some(note) = left_out(&left) {
         eprintln!("wsos: {note}");
     }
@@ -1068,8 +1112,48 @@ mod tree_tests {
         symlink("lib", app.join("l")).unwrap();
         assert_eq!(
             cpio_dated(&d.join("layer")).unwrap(),
-            archive(&app, b"app", newest(), |_| false).unwrap().0
+            archive(&app, b"app", newest(), |_| false, Vec::new()).unwrap().0
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Сжатые копии — только у текстов сайта, без замены своих и по ключу.
+    #[test]
+    fn site_files_get_compressed_copies() {
+        let d = scratch("packed");
+        let text = "body { color: red }\n".repeat(200);
+        for (name, data) in [
+            ("public/css/a.css", &text[..]),
+            ("public/own.js", &text),
+            ("public/own.js.gz", "mine"),
+            ("public/short.js", "x"),
+            ("public/a.png", &text),
+            ("server.js", &text),
+            ("public2/b.js", &text),
+        ] {
+            let file = d.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, data).unwrap();
+        }
+        let site = "[server.a]\ndefault_server = true\nroot = \"/app/public\"\n";
+        let copies = |text: &str| {
+            let layer = app_layer(&d, &Manifest::parse(text).unwrap()).unwrap();
+            assert_eq!(layer, app_layer(&d, &Manifest::parse(text).unwrap()).unwrap());
+            let mut out: Vec<(String, usize)> = entries(&layer)
+                .unwrap()
+                .iter()
+                .map(|(name, data)| (String::from_utf8_lossy(name).into_owned(), data.len()))
+                .filter(|(name, _)| name.ends_with(".br") || name.ends_with(".gz"))
+                .collect();
+            out.sort();
+            out
+        };
+        let got = copies(site);
+        let names: Vec<&str> = got.iter().map(|(name, _)| &name[..]).collect();
+        assert_eq!(names, ["app/public/css/a.css.br", "app/public/css/a.css.gz", "app/public/own.js.br", "app/public/own.js.gz"]);
+        assert_eq!(got[3].1, 4, "the copy of the author stays");
+        assert_eq!(copies(&format!("precompress = false\n{site}")).len(), 1);
+        assert_eq!(copies("").len(), 1);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1097,7 +1181,7 @@ mod tree_tests {
             for p in [&file, &d] {
                 fs::File::open(p).unwrap().set_modified(t).unwrap();
             }
-            (app_layer(&d).unwrap(), base_archive(&d).unwrap())
+            (app_layer(&d, &Manifest::parse("").unwrap()).unwrap(), base_archive(&d).unwrap())
         };
         let ((one, base), (two, same)) = (at(0x6543_2100), at(0x6543_2101));
         assert!(one.windows(8).any(|w| w == b"65432100"));
@@ -1139,10 +1223,10 @@ mod tree_tests {
         fs::create_dir_all(d.join(".ssh")).unwrap();
         fs::write(d.join("cert.pem"), "-----BEGIN CERTIFICATE-----").unwrap();
         fs::write(d.join("node_modules/x/test.pem"), "-----BEGIN PRIVATE KEY-----").unwrap();
-        let (layer, left) = archive(&d, b"app", 0, app_skipped).unwrap();
+        let (layer, left) = archive(&d, b"app", 0, app_skipped, Vec::new()).unwrap();
         assert_eq!((left, keys_inside(&layer)), (vec!["app/.ssh".to_string()], None));
         fs::write(d.join("tls.pem"), "-----BEGIN RSA PRIVATE KEY-----").unwrap();
-        let (layer, _) = archive(&d, b"app", 0, app_skipped).unwrap();
+        let (layer, _) = archive(&d, b"app", 0, app_skipped, Vec::new()).unwrap();
         assert!(keys_inside(&layer).unwrap().contains("release: app/tls.pem. "));
         let _ = fs::remove_dir_all(&d);
     }
@@ -1159,8 +1243,8 @@ mod tree_tests {
         fs::create_dir_all(d.join("api")).unwrap();
         fs::write(d.join("api/.env"), "SECRET=1").unwrap();
         fs::write(d.join("api/master.key"), "1").unwrap();
-        assert_eq!(archive(&d, b"app", 0, app_skipped).unwrap().1, ["app/api/.env", "app/api/master.key"]);
-        assert_eq!(archive(&d, b"", 0, |_| false).unwrap().1, [""; 0]);
+        assert_eq!(archive(&d, b"app", 0, app_skipped, Vec::new()).unwrap().1, ["app/api/.env", "app/api/master.key"]);
+        assert_eq!(archive(&d, b"", 0, |_| false, Vec::new()).unwrap().1, [""; 0]);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1187,7 +1271,7 @@ mod tree_tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, "SECRET=1").unwrap();
         }
-        let layer = app_layer(&d).unwrap();
+        let layer = app_layer(&d, &Manifest::parse("").unwrap()).unwrap();
         let has = |n: &str| layer.windows(n.len()).any(|w| w == n.as_bytes());
         for kept in [
             "app/api/server.js",

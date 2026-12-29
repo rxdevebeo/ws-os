@@ -67,6 +67,15 @@ return = "308 https://shop.test$request_uri"
 server_name = ["blog.test"]
 proxy_pass = "blog"
 
+[location.blog-forms]
+server = "blog"
+path = "/echo"
+csrf_protection = true
+
+[location.blog-hook]
+server = "blog"
+path = "/echo/saml"
+
 [location.blog-safe]
 server = "blog"
 path = "/safe/"
@@ -77,3 +86,41 @@ security_headers = true
 server_name = ["blog.shop.test"]
 proxy_pass = "blog"
 ssl_certificate = "off"
+
+[location.blog-login]
+server = "blog"
+path = "= /login"
+login_failed = 401
+
+[location.blog-session]
+server = "blog"
+path = "/session/"
+session_cookies = ["sid"]
+
+# Вход проверяет программа shop; на /closed/open/ проверки нет.
+[location.blog-closed]
+server = "blog"
+path = "/closed/"
+auth_request = "shop/verify"
+auth_headers = ["Remote-User"]
+
+[location.blog-closed-open]
+server = "blog"
+path = "/closed/open/"
+auth_headers = ["Remote-User"]
+
+[location.blog-public]
+server = "blog"
+path = "/public/"
+stale_on_error = "5m"
+
+[location.blog-buffered]
+server = "blog"
+path = "/upload/whole"
+request_buffer = "512k"
+
+# Открыт только ключу из manifest/tests/fixtures/cn-cert.pem.
+[server.vault]
+server_name = ["vault.test"]
+proxy_pass = "blog"
+ssl_client_keys = ["745c1153acb69bc678581cfe82b87bcb763ef9a81653830df026e91f7e9b6a6d"]

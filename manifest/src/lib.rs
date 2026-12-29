@@ -300,6 +300,8 @@ pub struct Manifest {
     pub trusted_proxies: Vec<Cidr>,
     /// Защищённый журнал (этап 5, kernel/src/audit.rs); нужен ключ в секретах.
     pub audit: bool,
+    /// `wsos` кладёт в выпуск сжатые копии файлов сайта (`cli/src/packed.rs`).
+    pub precompress: bool,
     /// Включить идентификаторы на шлюзе и отбирать столько обычных запросов на тысячу.
     pub trace_sample: Option<u16>,
     /// Серверы времени (`ntp`, kernel/src/clock.rs): пусто — время только по
@@ -1443,6 +1445,9 @@ pub struct Program {
     /// Белый список внешнего порта (входной точки или TLS): с других
     /// адресов кадры до него не доходят. Пустой — все.
     pub allow: Vec<Cidr>,
+    /// Файлы `/files`, которые шлёт входная точка, браузер не исполняет от
+    /// имени сайта: их прислали посетители.
+    pub files_sandbox: bool,
     /// Клиент ACME (этап 14, `/bin/wsos-acme`): выпускает сертификаты
     /// серверам с `ssl_certificate = "acme"`. Его порт получает запросы
     /// `/.well-known/acme-challenge/` этих серверов по HTTP; читает и пишет
@@ -1847,6 +1852,7 @@ impl Manifest {
             http_allow: Vec::new(),
             trusted_proxies: Vec::new(),
             audit: false,
+            precompress: true,
             trace_sample: None,
             ntp: None,
             log_mib: None,
@@ -1883,6 +1889,7 @@ impl Manifest {
                     m.trusted_proxies = nets(&mut keys, "trusted_proxies")?;
                     m.network = network(&mut keys)?;
                     m.audit = keys.flag("audit")?;
+                    m.precompress = keys.flag("precompress")?;
                     m.trace_sample = keys.int("trace_sample")?.map(|(v, _)| v as u16);
                     if let Some((list, line)) = keys.list("ntp")? {
                         let parsed = list.iter().map(|s| NtpServer::parse(s)).collect();
@@ -1992,6 +1999,7 @@ impl Manifest {
                     if tls && (port_v.is_some() || instances > 1) {
                         return Err(err(section.line, "the TLS terminator has no gateway port"));
                     }
+                    let files_sandbox = keys.flag("files_sandbox")?;
                     let restart = keys.flag("restart")?;
                     if !restart && (port_v.is_some() || tls) {
                             return Err(err(
@@ -2142,6 +2150,7 @@ impl Manifest {
                         config,
                         config_check,
                         config_check_error,
+                        files_sandbox,
                     });
                 }
                 "job" => {

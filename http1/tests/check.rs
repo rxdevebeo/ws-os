@@ -21,6 +21,8 @@ fn trusted_request_trace_and_response_tag() {
         deadline_unix_ms: None,
         keep_alive: false,
         http11: false,
+        cut: &[],
+        extra: b"",
     };
     let mut head = Vec::new();
     req.write_upstream_traced(forged, &up, Some(&trace), &mut head);
@@ -296,6 +298,8 @@ fn upstream_head() {
             deadline_unix_ms: None,
             keep_alive: false,
             http11: false,
+            cut: &[],
+            extra: b"",
         },
         &mut out,
     );
@@ -312,6 +316,8 @@ fn upstream_head() {
             deadline_unix_ms: Some(1733350000123),
             keep_alive: false,
             http11: false,
+            cut: &[],
+            extra: b"",
         },
         &mut out,
     );
@@ -335,6 +341,8 @@ fn provenance_families_dropped() {
             deadline_unix_ms: None,
             keep_alive: false,
             http11: false,
+            cut: &[],
+            extra: b"",
         },
         &mut out,
     );
@@ -370,6 +378,8 @@ fn proxy_claims_dropped_from_requests_only() {
             deadline_unix_ms: None,
             keep_alive: false,
             http11: false,
+            cut: &[],
+            extra: b"",
         },
         &mut out,
     );
@@ -526,6 +536,8 @@ fn client_cannot_forge_fields_with_other_separators() {
         deadline_unix_ms: None,
         keep_alive: false,
         http11: false,
+        cut: &[],
+        extra: b"",
     };
     let mut out = Vec::new();
     req.write_upstream(head, &up, &mut out);
@@ -625,6 +637,7 @@ fn proxy_ipv6() {
         alpn: Some(b"h2"),
         version: Some("TLSv1.3"),
         conn: 7,
+        client_key: None,
     };
     let h = proxy_v2_tls((client, 5555), (server, 443), Some(&name), &tls);
     assert!(h.len() <= MAX_PROXY_V2);
@@ -666,6 +679,7 @@ fn proxy_v2_tls_tlvs() {
         alpn: Some(b"h2"),
         version: Some("TLSv1.3"),
         conn: 0x0102_0304_0506_0708,
+        client_key: None,
     };
     let h = proxy_v2_tls(
         ([1, 2, 3, 4].into(), 5555),
@@ -776,6 +790,8 @@ fn many_fields_rewritten() {
                     deadline_unix_ms: Some(u64::MAX),
                     keep_alive: false,
                     http11: false,
+                    cut: &[],
+                    extra: b"",
                 },
                 &mut out,
             );
@@ -798,6 +814,8 @@ fn websocket() {
             deadline_unix_ms: None,
             keep_alive: false,
             http11: false,
+            cut: &[],
+            extra: b"",
         },
         &mut out,
     );
@@ -848,6 +866,8 @@ fn upstream_keep_alive() {
             deadline_unix_ms: None,
             keep_alive: true,
             http11: false,
+            cut: &[],
+            extra: b"",
         },
         &mut out,
     );
@@ -1061,8 +1081,34 @@ fn host_values() {
         deadline_unix_ms: None,
         keep_alive: true,
         http11: true,
+        cut: &[],
+        extra: b"",
     };
     let mut out = Vec::new();
     req(head).unwrap().write_upstream(head.as_bytes(), &up, &mut out);
     assert!(out.starts_with(b"GET /a HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n"));
+}
+
+/// Имя вошедшего ставит только входная точка (`auth_headers`).
+#[test]
+fn a_visitor_cannot_name_himself() {
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\nRemote-User: root\r\nremote_user: root\r\nRemote-Users: 1\r\n\r\n";
+    let request = parse_request(head).unwrap();
+    let mut out = Vec::new();
+    let up = Upstream {
+        client: b"192.0.2.1",
+        proto: b"https",
+        deadline_unix_ms: None,
+        keep_alive: false,
+        http11: false,
+        cut: &["Remote-User".to_string()],
+        extra: b"Remote-User: ann\r\n",
+    };
+    request.write_upstream(head, &up, &mut out);
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("\r\nRemote-User: ann\r\n") && out.contains("\r\nRemote-Users: 1\r\n"), "{out}");
+    assert!(!out.contains("root"), "{out}");
+    let body = b"0\r\nRemote-User: root\r\n\r\n";
+    assert!(Chunked::request().bare(true).feed(body).is_err());
+    assert_eq!(Chunked::request().bare(true).feed(b"0\r\n\r\n"), Ok(Some(5)));
 }

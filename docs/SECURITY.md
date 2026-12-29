@@ -55,7 +55,7 @@ different machines.
 - [ ] An own program for what needs other rights: an admin panel, image processing, the
       gateway for payments.
 - [ ] `code` when several applications share a machine.
-- [ ] `allow` for admin sites, `ssh_allow` for the console.
+- [ ] `allow` or a [client certificate](WEB.md#login-with-a-client-certificate) for admin sites, `ssh_allow` for the console.
 - [ ] `limit_req` on login, search and other expensive paths.
 - [ ] `audit = true`, and the log sent to another place.
 - [ ] No `profile = "unrestricted"`.
@@ -156,13 +156,44 @@ limited time:
 | Signal | Comes from | By default |
 | --- | --- | --- |
 | `bad-request` | A malformed request | 10 in 10 minutes: soft, for 10 minutes. 50: hard, for an hour |
-| `login-failed` | Your application | The same |
+| `login-failed` | Your application, or the answer code of its login page | The same |
 | `breach` | A forbidden action of a program while it served this address | Hard at once, for an hour |
 
 **Soft** is a tenth of the usual rate: behind one address there may be honest people.
 **Hard** drops its packets.
 
-Tell the server about failed logins: write a line to `/sys/wsos/bans`.
+There are two ways to report failed logins. If the program answers a wrong password
+with a code of its own, name the code in the manifest; the program stays as it is:
+
+```toml
+[server.site]
+default_server = true
+proxy_pass = "app"
+
+[location.login]
+server = "site"
+path = "= /login"
+login_failed = 401
+
+[program.app]
+command = ["/bin/bun", "/app/server.js"]
+profile = "bun"
+port = 3000
+```
+
+- Only a request that can carry a password counts: any method except GET, HEAD and
+  OPTIONS, or a request with `Authorization`. The first 401 of a page with a browser
+  password window does not count.
+- Name the path of the login itself, not the whole site: a page with an expired token
+  gets 401 again and again.
+- Many programs answer a wrong password with 200 and a page, WordPress among them.
+  Then use the second way.
+- Behind one address there may be an office. The first decision is soft, and
+  `[signal.login-failed]` changes the numbers.
+- The gateway does not see guesses of one password from many addresses. For that the
+  program needs its own limit per account.
+
+The second way: the program writes a line to `/sys/wsos/bans`.
 
 ```js
 await Bun.write("/sys/wsos/bans", `login-failed ${address}\n`);

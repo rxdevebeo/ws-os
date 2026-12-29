@@ -33,3 +33,18 @@ fn strips_only_what_reaches_neighbours() {
         "HTTP/1.1 200 OK\r\nStrict-Transport-Security: max-age=1\r\n\r\n"
     );
 }
+
+#[test]
+fn a_header_of_the_manifest_replaces_the_one_of_the_program() {
+    let head = |lines: &str| format!("HTTP/1.1 200 OK\r\n{lines}Content-Length: 0\r\n\r\n").into_bytes();
+    let own = b"Permissions-Policy: camera=()\r\nX-Mine: 1\r\nContent-Security-Policy: script-src 'self'\r\n";
+    let mut got = head(
+        "permissions-policy: camera=(self \"\r\nX-Mine: 2\r\nPERMISSIONS-POLICY: camera=*\r\nContent-Security-Policy: a\r\nX-Frame-Options: DENY\r\n",
+    );
+    wsos_gateway::neighbours::yield_to(&mut got, own);
+    // CSP программы остаётся: действуют обе.
+    assert_eq!(got, head("X-Mine: 2\r\nContent-Security-Policy: a\r\nX-Frame-Options: DENY\r\n"));
+    let mut same = got.clone();
+    wsos_gateway::neighbours::yield_to(&mut same, b"");
+    assert_eq!(same, got);
+}

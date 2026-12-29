@@ -4,6 +4,8 @@
 #   - curl --http2: ALPN h2, адрес клиента из PROXY (X-Forwarded-For),
 #     тело 1 МиБ туда и обратно, 30 запросов одним соединением;
 #   - HTTP/1.1 по тому же порту — как раньше;
+#   - поток событий (text/event-stream): каждое событие доходит сразу, до
+#     конца ответа, и рядом в том же соединении идут запросы;
 #   - сырые кадры (tools/h2-probe.py): отказы потоков на запрещённые
 #     заголовки и расхождение content-length с DATA (контрабанда при
 #     понижении версии), Expect: 100-continue — 100 до тела, отмена потока
@@ -79,6 +81,25 @@ echo "ok   30 запросов параллельно одним соедине�
 v=$("${https[@]}" --http1.1 -o /dev/null -w '%{http_version}' "$base/")
 [[ $v == 1.1 ]] || fail "HTTP/1.1 по порту 443: $v"
 echo "ok   HTTP/1.1 по тому же порту — как раньше"
+
+# Поток событий: шесть с паузой 2 с и рядом 20 запросов тем же соединением.
+urls=()
+for i in $(seq 20); do urls+=("$base/asset/64?s=$i" -o /dev/null); done
+"${https[@]}" --http2 --no-buffer --parallel --parallel-max 50 -w '%{stderr}%{num_connects} %{http_version} %{http_code}\n' \
+    "$base/sse?gap=2&n=6" -o - "${urls[@]}" 2>out/test-h2.sse | python3 -I -c '
+import os, sys, time
+t0, seen, data = time.monotonic(), [], b""
+while part := os.read(0, 65536):
+    data += part
+    while len(seen) < data.count(b"data: event "):
+        seen.append(time.monotonic() - t0)
+gaps = [b - a for a, b in zip(seen, seen[1:])]
+assert len(seen) == 6 and min(gaps) > 1, f"события пришли не по одному: {seen}"
+' || fail "SSE по HTTP/2: $(cat out/test-h2.sse)"
+[[ $(grep -c " 2 200$" out/test-h2.sse) == 21 && $(awk '{s += $1} END {print s}' out/test-h2.sse) == 1 ]] ||
+    fail "SSE и запросы не в одном соединении HTTP/2: $(sort out/test-h2.sse | uniq -c)"
+rm -f out/test-h2.sse
+echo "ok   SSE по HTTP/2: события доходят по одному, рядом 20 запросов в том же соединении"
 
 # Сырые кадры.
 export WSOS_SNI=wsos.test WSOS_AUTHORITY=wsos.test

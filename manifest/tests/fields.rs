@@ -93,6 +93,11 @@ fn manifest(section: &str, key: &str, value: &str) -> (String, usize) {
     };
     let other = program("other", "port = 4000");
     let site = format!("{}{}", program("app", "port = 5000"), program("tls", "tls = true"));
+    // Программа входа из примера `auth_request`.
+    let site = match key {
+        "auth_request" => format!("{site}{}", program("auth", "port = 5100")),
+        _ => site,
+    };
     match section {
         "" => {
             let acme = "[server.main]\nserver_name = [\"example.com\"]\nssl_certificate = \"acme\"\nproxy_pass = \"app\"\n";
@@ -267,8 +272,9 @@ fn a_weaker_release_is_not_shown_as_narrower() {
     silent.sort();
     silent.dedup();
     let same = [
-        ".slaac", ".dhcp", ".access_log_mib", ".wsos", "program.instances", "program.restart", "program.replace",
+        ".precompress", ".slaac", ".dhcp", ".access_log_mib", ".wsos", "program.instances", "program.restart", "program.replace",
         "job.mode", "job.retries", "server.ssl_certificate", "server.index", "location.index",
+        "program.files_sandbox",
     ];
     let mut want: Vec<String> = same.iter().flat_map(|n| [format!("+{n}"), format!("-{n}")]).collect();
     want.sort();

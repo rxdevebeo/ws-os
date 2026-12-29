@@ -1,4 +1,4 @@
-use wsos_respcache::directives::freshness;
+use wsos_respcache::directives::{freshness, spare};
 use wsos_respcache::{Cache, Config, Freshness, Insert, Key, Lookup, Purge};
 
 const S: u64 = 1_000_000;
@@ -421,6 +421,55 @@ fn frequent_newcomer_admitted() {
         matches!(r, Insert::Stored { ref evicted } if evicted.len() == 1),
         "{r:?}"
     );
+    c.check().unwrap();
+}
+
+/// Копия на случай ошибки: никогда не свежая, никого не заставляет ждать, а
+/// ответ, который называет себя личным, не хранится.
+#[test]
+fn a_spare_copy_is_only_for_errors() {
+    let spare = |status, fields: &[(&str, &str)]| {
+        spare(status, fields.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())), 60)
+    };
+    let kept = Freshness { sie_s: 60, ..PLAIN };
+    let copy = Some(kept);
+    assert_eq!(spare(200, &[]), copy);
+    assert_eq!(spare(200, &[("Cache-Control", "no-cache, must-revalidate, max-age=0")]), copy);
+    assert_eq!(spare(200, &[("Vary", "accept-encoding")]), Some(Freshness { sie_s: 60, varies: true, ..PLAIN }));
+    for (status, name, value) in [
+        (404, "X", ""),
+        (500, "X", ""),
+        (200, "Set-Cookie", "a=1"),
+        (200, "Cache-Control", "private"),
+        (200, "Cache-Control", "no-store"),
+        (200, "Cache-Control", "max-age=x"),
+        (200, "Vary", "Cookie"),
+        (200, "Vary", "Accept-Encoding, Accept-Language"),
+        (200, "Content-Type", "text/event-stream; charset=utf-8"),
+    ] {
+        assert_eq!(spare(status, &[(name, value)]), None, "{status} {name}: {value}");
+    }
+
+    let mut c: Cache<u32> = Cache::new(Config {
+        frames: 8,
+        max_object_frames: 4,
+        pass_us: 10 * S,
+        owners: 1,
+    });
+    let k = Key::new(1, 80, b"a", b"/");
+    let Lookup::Miss(f) = c.lookup(&k, 0) else { panic!() };
+    c.pass(&f, 0);
+    assert!(matches!(c.lookup(&k, 0), Lookup::Pass), "nobody waits for the leader");
+    assert!(matches!(c.insert(&f, &k, 7, 1, kept, 0), Insert::Stored { .. }));
+    c.finish(f);
+    assert!(matches!(c.lookup(&k, S), Lookup::Pass));
+    assert_eq!(c.peek(&k, S), None);
+    assert_eq!(c.fallback(&k, 59 * S), Some((7, 59)));
+    assert_eq!(c.fallback(&k, 60 * S), None);
+    // Копию обновляет один запрос раз в `pass_us`, остальные его не ждут.
+    let Lookup::Miss(f) = c.lookup(&k, 11 * S) else { panic!() };
+    assert!(matches!(c.lookup(&k, 11 * S), Lookup::Pass));
+    c.finish(f);
     c.check().unwrap();
 }
 

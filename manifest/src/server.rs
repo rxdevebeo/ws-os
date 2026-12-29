@@ -11,6 +11,8 @@
 //! add_header = ["X-Frame-Options: DENY"]
 //! security_headers = true           # HSTS (по HTTPS), nosniff, Referrer-Policy:
 //!                                   # если программа не поставила своих
+//! csrf_protection = true            # чужой сайт не шлёт POST и WebSocket
+//! error_page = ["502 503 504 quarantine /app/public/down.html"]
 //! proxy_pass = "shop"               # программа манифеста с портом
 //! limit_req = "rate=20r/s burst=40 nodelay"
 //! limit_conn = 64
@@ -37,7 +39,7 @@
 //! префикс. Директива `location` заменяет директиву `server` целиком
 //! (`allow` и `deny` — вместе, `add_header` — весь список).
 
-use crate::files::{Expires, Files, Last};
+use crate::files::{ErrorPage, Expires, Files, Last};
 use crate::toml::Error;
 use crate::{Cidr, Keys, hostname, nets};
 use alloc::string::{String, ToString};
@@ -218,6 +220,15 @@ pub enum Action {
     Files(Files),
 }
 
+/// `auth_request`: проверка входа до приложения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Auth {
+    /// Без проверки, которую задал `server`.
+    Off,
+    /// Программа (индекс в `Manifest::programs`), её имя и путь.
+    Ask { program: usize, name: String, path: String },
+}
+
 /// Заголовок `add_header`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -234,14 +245,28 @@ pub struct Directives {
     pub limit_conn: Option<u32>,
     /// Байт; 0 — без предела.
     pub client_max_body_size: Option<u64>,
+    /// Сколько байт тела запроса принять до программы.
+    pub request_buffer: Option<u32>,
     pub proxy_read_timeout_ms: Option<u32>,
     pub proxy_cache: Option<bool>,
+    /// Копия ответа программы на случай её ошибки, секунды.
+    pub stale_on_error_s: Option<u32>,
     pub add_header: Option<Vec<Header>>,
     /// Срок хранения файлов выпуска у клиента.
     pub expires: Option<Expires>,
     /// Набор заголовков безопасности: ставятся, если таких нет ни у
     /// программы, ни в `add_header`.
     pub security_headers: Option<bool>,
+    /// Отклонять изменяющие запросы и WebSocket с чужих сайтов.
+    pub csrf_protection: Option<bool>,
+    /// Страницы выпуска вместо коротких ответов входной точки.
+    pub error_page: Option<Vec<ErrorPage>>,
+    /// Cookie сеанса: браузер хранит их под именем `__Host-`.
+    pub session_cookies: Option<Vec<String>>,
+    /// Проверка входа до приложения.
+    pub auth_request: Option<Auth>,
+    /// Поля о вошедшем: из ответа программы входа, а не от клиента.
+    pub auth_headers: Option<Vec<String>>,
 }
 
 /// Путь `location`.
@@ -257,6 +282,8 @@ pub enum Path {
 pub struct Location {
     pub name: String,
     pub path: Path,
+    /// Код ответа программы, который значит «пароль неверен».
+    pub login_failed: Option<u16>,
     pub directives: Directives,
 }
 
@@ -267,6 +294,9 @@ pub struct Server {
     pub default: bool,
     pub certificate: Certificate,
     pub ssl_redirect: bool,
+    /// SHA-256 открытых ключей (SPKI, DER), чьим владельцам сайт открыт;
+    /// пусто — всем.
+    pub client_keys: Vec<[u8; 32]>,
     /// Действие всегда задано (проверка манифеста).
     pub directives: Directives,
     pub locations: Vec<Location>,
@@ -282,11 +312,37 @@ pub struct Route<'a> {
     pub limit_req: Option<LimitReq>,
     pub limit_conn: Option<u32>,
     pub client_max_body_size: Option<u64>,
+    /// 0 — не задано.
+    pub request_buffer: u32,
     pub proxy_read_timeout_ms: Option<u32>,
     pub proxy_cache: bool,
+    /// 0 — не задано.
+    pub stale_on_error_s: u32,
     pub add_header: &'a [Header],
     pub expires: Option<Expires>,
     pub security_headers: bool,
+    pub csrf_protection: bool,
+    pub error_page: &'a [ErrorPage],
+    pub session_cookies: &'a [String],
+    /// Программа входа (индекс в `Manifest::programs`) и путь.
+    pub auth_request: Option<(usize, &'a str)>,
+    pub auth_headers: &'a [String],
+}
+
+/// Каталоги `root` и `alias`, из которых входная точка отдаёт файлы.
+pub fn folders(servers: &[Server]) -> Vec<&str> {
+    let blocks = servers.iter().flat_map(|s| {
+        core::iter::once(&s.directives).chain(s.locations.iter().map(|l| &l.directives))
+    });
+    let mut out: Vec<&str> = blocks
+        .filter_map(|d| match d.action.as_ref() {
+            Some(Action::Files(files)) => Some(files.root.as_str()),
+            _ => None,
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 impl Server {
@@ -324,7 +380,11 @@ impl Server {
     }
 
     pub fn route(&self, path: &[u8]) -> Route<'_> {
-        let location = self.location(path);
+        self.route_of(self.location(path))
+    }
+
+    /// Директивы блока: `location` с этим номером или самого сервера.
+    pub fn route_of(&self, location: Option<usize>) -> Route<'_> {
         let s = &self.directives;
         let l = location.map(|i| &self.locations[i].directives);
         fn pick<'a, T>(
@@ -341,15 +401,27 @@ impl Server {
             limit_req: pick(l, s, |d| d.limit_req.as_ref()).copied(),
             limit_conn: pick(l, s, |d| d.limit_conn.as_ref()).copied(),
             client_max_body_size: pick(l, s, |d| d.client_max_body_size.as_ref()).copied(),
+            request_buffer: pick(l, s, |d| d.request_buffer.as_ref()).copied().unwrap_or(0),
             proxy_read_timeout_ms: pick(l, s, |d| d.proxy_read_timeout_ms.as_ref()).copied(),
             proxy_cache: pick(l, s, |d| d.proxy_cache.as_ref())
                 .copied()
                 .unwrap_or(true),
+            stale_on_error_s: pick(l, s, |d| d.stale_on_error_s.as_ref()).copied().unwrap_or(0),
             add_header: pick(l, s, |d| d.add_header.as_ref()).map_or(&[], Vec::as_slice),
             expires: pick(l, s, |d| d.expires.as_ref()).copied(),
             security_headers: pick(l, s, |d| d.security_headers.as_ref())
                 .copied()
                 .unwrap_or(false),
+            csrf_protection: pick(l, s, |d| d.csrf_protection.as_ref())
+                .copied()
+                .unwrap_or(false),
+            error_page: pick(l, s, |d| d.error_page.as_ref()).map_or(&[], Vec::as_slice),
+            session_cookies: pick(l, s, |d| d.session_cookies.as_ref()).map_or(&[], Vec::as_slice),
+            auth_request: match pick(l, s, |d| d.auth_request.as_ref()) {
+                Some(Auth::Ask { program, path, .. }) => Some((*program, path)),
+                Some(Auth::Off) | None => None,
+            },
+            auth_headers: pick(l, s, |d| d.auth_headers.as_ref()).map_or(&[], Vec::as_slice),
         }
     }
 }
@@ -721,12 +793,52 @@ pub(crate) fn directives(keys: &mut Keys) -> Result<(Directives, Pending), Error
     if let Some((v, line)) = keys.string("client_max_body_size")? {
         d.client_max_body_size = Some(parse_size(&v).ok_or(keys.bad("client_max_body_size", line))?);
     }
+    if let Some((v, line)) = keys.string("request_buffer")? {
+        let n = parse_size(&v).filter(|n| (16 << 10..=16 << 20).contains(n));
+        d.request_buffer = Some(n.ok_or(keys.bad("request_buffer", line))? as u32);
+    }
     if let Some((v, line)) = keys.string("proxy_read_timeout")? {
         let ms = parse_time_ms(&v).filter(|ms| (100..=600_000).contains(ms));
         d.proxy_read_timeout_ms = Some(ms.ok_or(keys.bad("proxy_read_timeout", line))? as u32);
     }
     d.proxy_cache = keys.bool("proxy_cache")?;
+    if let Some((v, line)) = keys.string("stale_on_error")? {
+        let s = parse_time_ms(&v).filter(|ms| ms % 1000 == 0).map(|ms| ms / 1000);
+        let s = s.filter(|s| (1..=168 * 3600).contains(s));
+        d.stale_on_error_s = Some(s.ok_or(keys.bad("stale_on_error", line))? as u32);
+    }
     d.security_headers = keys.bool("security_headers")?;
+    d.csrf_protection = keys.bool("csrf_protection")?;
+    if let Some((list, line)) = keys.list("session_cookies")? {
+        if !list.iter().all(|n| cookie_name(n)) {
+            return Err(err(line, keys.expect("session_cookies")));
+        }
+        d.session_cookies = Some(list);
+    }
+    if let Some((v, line)) = keys.string("auth_request")? {
+        d.auth_request = Some(parse_auth(&v).ok_or(keys.bad("auth_request", line))?);
+    }
+    if let Some((list, line)) = keys.list("auth_headers")? {
+        // Те же имена, что годятся в `add_header`; `Host` и длину тела так не
+        // подменить.
+        let good = |n: &String| !n.eq_ignore_ascii_case("cookie") && parse_header(&alloc::format!("{n}: x")).is_some();
+        if !list.iter().all(good) {
+            return Err(err(line, keys.expect("auth_headers")));
+        }
+        d.auth_headers = Some(list);
+    }
+    if let Some((list, line)) = keys.list("error_page")? {
+        let msg = keys.expect("error_page");
+        let mut pages: Vec<ErrorPage> = Vec::new();
+        for p in list {
+            let p = crate::files::parse_error_page(&p).ok_or(err(line, msg))?;
+            if p.codes.iter().any(|c| pages.iter().any(|x| x.codes.contains(c))) {
+                return Err(err(line, "error_page: the code is repeated"));
+            }
+            pages.push(p);
+        }
+        d.error_page = Some(pages);
+    }
     if let Some((list, line)) = keys.list("add_header")? {
         let msg = keys.expect("add_header");
         let mut headers: Vec<Header> = Vec::new();
@@ -776,6 +888,15 @@ pub(crate) fn server(
         (from, line)
     });
     let ssl_redirect = keys.flag("ssl_redirect")?;
+    let client_keys = match keys.list("ssl_client_keys")? {
+        Some((list, line)) => list
+            .iter()
+            .map(|k| crate::tls::set::key_sum(k))
+            .collect::<Option<Vec<_>>>()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| err(line, keys.expect("ssl_client_keys")))?,
+        None => Vec::new(),
+    };
     let (directives, proxy) = directives(keys)?;
     if matches!(&directives.action, Some(Action::Files(f)) if f.strip != 0) {
         return Err(err(line, "alias belongs to a location: server has root"));
@@ -787,10 +908,35 @@ pub(crate) fn server(
         // Уточняется проверкой манифеста: без терминатора — `Off`.
         certificate: Certificate::File,
         ssl_redirect,
+        client_keys,
         directives,
         locations: Vec::new(),
     };
     Ok((server, certificate, proxy))
+}
+
+/// `off` или `ПРОГРАММА/путь`.
+fn parse_auth(s: &str) -> Option<Auth> {
+    if s == "off" {
+        return Some(Auth::Off);
+    }
+    let at = s.find('/').filter(|&at| at > 0)?;
+    let (name, path) = s.split_at(at);
+    let good = path.len() <= 256 && path.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b'#');
+    good.then(|| Auth::Ask {
+        program: usize::MAX,
+        name: name.to_string(),
+        path: path.to_string(),
+    })
+}
+
+/// Имя cookie программы. Приставки ставит входная точка.
+fn cookie_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (1..=64).contains(&name.len())
+        && !lower.starts_with("__host-")
+        && !lower.starts_with("__secure-")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// Ключи секции `location`: сервер, путь и директивы.
@@ -805,6 +951,7 @@ pub(crate) fn location(
         .ok_or(err(line, "server = \"name\" is required"))?;
     let (p, pline) = keys.string("path")?.ok_or(err(line, "path is required"))?;
     let path = parse_path(&p).ok_or(keys.bad("path", pline))?;
+    let login_failed = keys.int("login_failed")?.map(|(v, _)| v as u16);
     let (mut directives, proxy) = directives(keys)?;
     if let Some(Action::Files(f)) = &mut directives.action
         && f.strip != 0
@@ -820,6 +967,7 @@ pub(crate) fn location(
         Location {
             name: name.to_string(),
             path,
+            login_failed,
             directives,
         },
         proxy,
@@ -874,6 +1022,18 @@ pub(crate) fn finish(m: &mut crate::Manifest, pend: Pend) -> Result<(), Error> {
             action => *action = Some(Action::Proxy(i)),
         }
     }
+    let programs = &m.programs;
+    for s in &mut m.servers {
+        let blocks = core::iter::once(&mut s.directives).chain(s.locations.iter_mut().map(|l| &mut l.directives));
+        for d in blocks {
+            if let Some(Auth::Ask { program, name, .. }) = &mut d.auth_request {
+                *program = programs
+                    .iter()
+                    .position(|p| p.process.name == *name && p.port.is_some())
+                    .ok_or(err(0, "auth_request: no such program with a port"))?;
+            }
+        }
+    }
     let terminator = m.programs.iter().any(|p| p.tls);
     let acme_any = pend
         .servers
@@ -924,6 +1084,9 @@ pub(crate) fn finish(m: &mut crate::Manifest, pend: Pend) -> Result<(), Error> {
         }
         if server.ssl_redirect && server.certificate == Certificate::Off {
             return Err(err(line, "ssl_redirect needs a certificate"));
+        }
+        if !server.client_keys.is_empty() && server.certificate == Certificate::Off {
+            return Err(err(line, "ssl_client_keys needs a certificate"));
         }
         if server.certificate == Certificate::Acme {
             if server.names.is_empty()

@@ -259,6 +259,7 @@ fields! {
     "access_log_mib" int(0, 256) Int(0), Advanced 0, "Log of every request on the volume, MiB: time, address, path without parameters, status, duration. 0: off. At most 1/32 of the volume", needs "volume";
     "cache_mib" int(0, 4096) Unset, Advanced 0, "Response cache of the gateway, MiB; 0: off. Without the key 1/64 of memory, 16 to 1024";
     "audit" bool() Bool(false), Advanced 0, "Signed journal of boots, logins, commands and refusals. Needs the secret audit/key";
+    "precompress" bool() Bool(true), Advanced 0, "wsos puts .br and .gz copies of the text files of root and alias into the release; a copy of yours stays";
     "tpm" choice("required") Unset, Advanced 0,
         "Start programs only when the vault key is sealed in the TPM", needs "volume";
     "acme_directory" text(Url, "\"https://...\" up to 256") Unset, Expert 0,
@@ -338,6 +339,8 @@ fields! {
 }
 ["program"] {
     "port" int(1, 65535) Unset, Basic 0, "Port where the gateway serves the program. The program itself listens on 127.0.0.1, see PORT";
+    "files_sandbox" bool() Bool(true), Advanced 0,
+        "Files of /files that the gateway sends cannot run in the browser as a page of the site: HTML, SVG and XML are only downloaded", needs "files";
     "instances" int(1, 16) Int(1), Advanced 0, "Copies of the program; the gateway spreads requests over them", needs "port";
     "listen" list(Port, 0, 64, "ports 1..65535") Unset, Basic 0, "Ports for other programs of this machine only: databases, queues", like "3306";
     "allow" list(NETWORKS, 1, 64, "1..64 networks \"a.b.c.d/n\" or \"2001:db8::/n\"") Unset, Advanced 0,
@@ -394,11 +397,15 @@ fields! {
     "ssl_certificate" choice("file", "acme", "off") Unset, Basic 0,
         "Where the certificate comes from: the secrets, automatic issue over ACME, or none. Without the key: file if there is a TLS terminator";
     "ssl_redirect" bool() Bool(false), Basic 0, "Redirect http to https", needs "ssl_certificate";
+    "ssl_client_keys" list(Text, 1, 32, "1..32 SHA-256 sums of public keys, 64 hex digits each") Unset, Advanced 0,
+        "Close the site to everyone without a client certificate for one of these keys", needs "ssl_certificate", like "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 }
 ["location"] {
     "server" text(Server, "no such server") Required, Basic 0, "The server section this location belongs to", like "main";
     "path" text(UrlPath, "\"/prefix\", \"= /exact\" or \"^~ /prefix\" without ?, #, . and .. segments, up to 256") Required, Basic 0,
         "Requests this section applies to: a prefix, or an exact path after \"= \"", like "/admin/";
+    "login_failed" int(400, 499) Unset, Advanced 0,
+        "Answer code of the program that means a wrong password on this path. Each one is a signal login-failed against the address";
 }
 ["server", "location"] {
     "proxy_pass" text(Program, "no such program with a port") Unset, Basic 0, "Program that answers the requests", like "app";
@@ -425,12 +432,26 @@ fields! {
     "limit_conn" int(1, 64) Unset, Advanced 0, "Connections from one address";
     "client_max_body_size" text(Size, "\"0\" (no limit), \"N\", \"Nk\", \"Nm\" or \"Ng\" up to 1024g") Unset, Advanced 0,
         "Largest request body", like "10m";
+    "request_buffer" text(Size, "\"16k\" to \"16m\"") Unset, Advanced 0,
+        "Receive a request body up to this size before the program gets the request: a slow visitor does not hold a worker of PHP. Without the key: 16k", like "2m";
     "proxy_read_timeout" text(Duration, "100ms..600s (\"500ms\", \"30s\", \"2m\")") Unset, Advanced 0,
         "Time the program has to answer, then 504", like "30s";
     "proxy_cache" bool() Unset, Advanced 0, "Cache responses of the program when their headers allow it. Without the key: yes";
+    "stale_on_error" text(Duration, "1s..168h (\"10m\", \"24h\")") Unset, Advanced 0,
+        "Keep a copy of public pages and show it for this time while the program fails. Only for visitors without cookies", like "24h";
     "security_headers" bool() Unset, Basic 0, "Add HSTS, nosniff and Referrer-Policy if the program did not set them. Without the key: no";
+    "csrf_protection" bool() Unset, Basic 0,
+        "Refuse requests that change something, and WebSockets, when a page of another site sends them. Without the key: no";
+    "session_cookies" list(Text, 1, 8, "1..8 cookie names without __Host- and __Secure-") Unset, Advanced 0,
+        "Login cookies of the program. The browser keeps them as __Host-NAME, only for this site and over HTTPS, and scripts do not see them", like "sessionid";
+    "auth_request" text(Text, "\"PROGRAM/PATH\" or \"off\"") Unset, Advanced 0,
+        "Ask this program about every request before the site answers. 2xx lets it through, a redirect, 401 and 403 go to the visitor, a failure closes access", like "auth/api/verify";
+    "auth_headers" list(Text, 1, 8, "1..8 header names (not Cookie, Host and other names of the gateway)") Unset, Advanced 0,
+        "Headers with the name of the visitor: the gateway takes them from the answer to auth_request and drops them from the visitor", like "Remote-User";
+    "error_page" list(Text, 1, 8, "1..8 \"CODES /app/FILE.html\", codes: 429, 502, 503, 504, quarantine, each once") Unset, Advanced 0,
+        "Page of the release that a browser gets instead of a short answer of the gateway. Errors that the program answers itself stay", like "502 503 504 quarantine /app/public/down.html";
     "add_header" list(Header, 1, 16, "1..16 \"Name: value\" (not Connection, Content-Length, Transfer-Encoding, Host, Location or other hop-by-hop)") Unset, Advanced 0,
-        "Headers added to every response", like "X-Frame-Options: DENY";
+        "Headers added to every response. Headers with one value, such as Permissions-Policy or X-Frame-Options, replace the ones of the program", like "X-Frame-Options: DENY";
 }
 ["network"] {
     "mac" text(Mac, "\"86:00:00:12:34:56\", not a group address") Unset, Advanced 0,

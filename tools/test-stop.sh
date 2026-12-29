@@ -6,6 +6,8 @@
 #     одному, все ответы 200, начатые медленные запросы (/work 2 с) доходят;
 #   - то же при instances = 1: пока замена поднимается, запросы ждут во
 #     входной точке, а не получают 502;
+#   - WebSocket: программа при SIGTERM закрывает его кодом 1012, клиент
+#     получает кадр и сразу соединяется с новым экземпляром;
 #   - reboot с консоли: начатый медленный запрос доходит до перезагрузки,
 #     новым командам консоль отказывает.
 set -euo pipefail
@@ -139,6 +141,47 @@ for n in 2 1; do
     grep -aq "restart app.*: exited on SIGTERM" "$seen" || log_has "restart app.*: exited on SIGTERM" || fail "instances=$n: нет выхода по SIGTERM: $(grep -a 'restart app' "$log")"
     echo "ok   restart при instances=$n под нагрузкой: $out"
 done
+
+# WebSocket при перезапуске: прощальный кадр программы доходит до клиента.
+python3 -I - "$((HOST_PORT + 2))" "$work" <<'PY' &
+import os, socket, struct, sys, time
+port, work = int(sys.argv[1]), sys.argv[2]
+def join():
+    s = socket.create_connection(("127.0.0.1", port), timeout=120)
+    s.sendall(b"GET /ws?bye HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+              b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    data = b""
+    while b"hello" not in data:
+        part = s.recv(4096)
+        if not part:
+            return None, data
+        data += part
+    return s, data
+s, data = join()
+open(work + "/ws-open", "w").close()
+rest = data.partition(b"hello")[2]
+while part := s.recv(4096):
+    rest += part
+    if rest[:1] == b"\x88" and len(rest) >= 4:
+        break
+code = struct.unpack(">H", rest[2:4])[0] if rest[:1] == b"\x88" and len(rest) >= 4 else None
+t0 = time.monotonic()
+again = None
+while again is None and time.monotonic() - t0 < 60:
+    try:
+        again, _ = join()
+    except OSError:
+        pass
+    if again is None:
+        time.sleep(0.2)
+open(work + "/ws-result", "w").write(f"{code} {'joined' if again else 'lost'}")
+PY
+ws=$!
+for ((i = 0; i < 60; i++)); do [[ -e $work/ws-open ]] && break; sleep 0.5; done
+out=$(console restart app) || fail "restart app: $out"
+wait $ws || fail "клиент WebSocket"
+[[ $(cat "$work/ws-result") == "1012 joined" ]] || fail "WebSocket при перезапуске: $(cat "$work/ws-result")"
+echo "ok   WebSocket: код 1012 при SIGTERM, клиент соединился с новым экземпляром"
 
 # reboot: начатый медленный запрос доходит, программы остановлены до сброса.
 curl --silent --max-time 30 --write-out '%{http_code}' "$app/work?ms=8000" >"$work/slow.out" &

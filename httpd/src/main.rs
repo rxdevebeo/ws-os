@@ -16,6 +16,8 @@ extern crate alloc;
 
 #[cfg(target_os = "none")]
 mod assets;
+
+mod auth;
 #[cfg(target_os = "none")]
 mod cache;
 #[cfg(target_os = "none")]

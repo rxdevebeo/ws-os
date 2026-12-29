@@ -264,6 +264,7 @@ impl Manifest {
             http_allow: _,
             trusted_proxies: _,
             audit: _,
+            precompress: _,
             ntp: _,
             rules_reset: _,
             network: _,
@@ -352,7 +353,12 @@ fn unseen_program(o: &Program, n: &Program, out: &mut Vec<String>) {
         config,
         config_check,
         config_check_error,
+        files_sandbox,
     } = o;
+    if *files_sandbox != n.files_sandbox {
+        let (sign, what) = if n.files_sandbox { ('-', "cannot") } else { ('+', "can") };
+        out.push(format!("{sign} files_sandbox {name}: files of visitors {what} run in the browser as the site"));
+    }
     changed(&format!("restart {name}"), restart, &n.restart, out);
     changed(
         &format!("restart_always {name}"),

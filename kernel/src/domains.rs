@@ -3,7 +3,7 @@
 //! он может дойти.
 
 use wsos_manifest::files::Last;
-use wsos_manifest::server::{Action, Directives};
+use wsos_manifest::server::{Action, Auth, Directives};
 
 /// Порт HTTP входной точки с доменами.
 pub const HTTP_PORT: u16 = 80;
@@ -20,7 +20,8 @@ pub fn serves(port: u16) -> bool {
         return false;
     };
     let is = |i: usize| m.programs.get(i).is_some_and(|p| p.port == Some(port));
-    let leads = |d: &Directives| match &d.action {
+    let asks = |d: &Directives| matches!(d.auth_request, Some(Auth::Ask { program, .. }) if is(program));
+    let leads = |d: &Directives| asks(d) || match &d.action {
         Some(Action::Proxy(i)) => is(*i),
         Some(Action::Files(f)) => matches!(f.last, Last::Program(i) if is(i)),
         _ => false,

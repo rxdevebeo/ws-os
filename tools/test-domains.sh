@@ -9,6 +9,17 @@
 #     old.test и *.old.test, return 410 у точного location;
 #   - add_header от server и замена списка в location;
 #   - security_headers: HSTS только по HTTPS, свой заголовок не заменяется;
+#   - csrf_protection: POST чужой страницы и соседа по домену — 403, своя
+#     страница и вебхук проходят;
+#   - session_cookies: программа ставит sid, браузер получает __Host-sid;
+#     подсунутая sid до программы не доходит, по HTTP — никакая;
+#   - auth_request: без входа и с поддельным Remote-User запрос до программы
+#     не доходит, сбой программы входа доступ не открывает;
+#   - stale_on_error: при ошибке и падении программы аноним видит последнюю
+#     страницу, а посетитель с cookie — ни чужой, ни своей копии;
+#   - request_buffer: медленное тело приложение получает сразу целиком;
+#   - login_failed = 401: десять неверных паролей — мягкое решение по адресу,
+#     а страница входа без пароля и верный пароль не считаются;
 #   - allow/deny у location, в том числе путь в обход (%61dmin, /.//admin);
 #   - limit_req (rate=1r/m burst=2 nodelay) и limit_conn = 1 — 429 (RESILIENCE Т4);
 #   - client_max_body_size: Content-Length и chunked сверх 1 КиБ — 413;
@@ -36,7 +47,7 @@ cert() { # cert CN SAN ФАЙЛ — самоподписанный P-256
         -addext "subjectAltName=$2" -keyout "$3.key" -out "$3.pem" 2>/dev/null
 }
 # Общий — на все имена (запасной), у shop и blog — свои.
-cert common.test "DNS:shop.test,DNS:www.shop.test,DNS:blog.test,DNS:old.test,DNS:*.old.test,DNS:blog.shop.test" "$certs/common"
+cert common.test "DNS:shop.test,DNS:www.shop.test,DNS:blog.test,DNS:old.test,DNS:*.old.test,DNS:blog.shop.test,DNS:vault.test" "$certs/common"
 cert shop-cert "DNS:shop.test,DNS:www.shop.test" "$certs/shop"
 cert blog-cert "DNS:blog.test" "$certs/blog"
 cert blog-renewed "DNS:blog.test" "$certs/blog2"
@@ -157,6 +168,98 @@ for path in ["/y/../admin/x", "/admin/x/..%2f..%2fopen/whoami", "/admin#x", "/%2
     check(f"{path} → 400", st == 400)
 st, _, _ = get("/open/whoami", tls=True)
 check("/open/ разрешён сети 10.0.0.0/8", st != 403)
+# session_cookies.
+st, h, b = get("/session/a?set", "blog.test", tls=True, extra=b"Cookie: sid=evil; a=1; __Host-sid=good\r\n")
+check(f"session_cookies: запрос {b}", (st, b) == (200, b"a=1; sid=good\n"))
+check(f"session_cookies: ответ {h.get('set-cookie')}", h.get("set-cookie") == ["__Host-sid=new; SameSite=Lax; Path=/; Secure; HttpOnly"])
+st, h, b = get("/session/b?set", "blog.test", extra=b"Cookie: sid=evil; a=1; __Host-sid=good\r\n")
+check(f"session_cookies: по HTTP {b}", b == b"a=1\n" and "set-cookie" not in h)
+# auth_request: blog спрашивает shop.
+def closed(path, cookie=b"", method=b"GET", body=b"", extra=b""):
+    fields = (b"Cookie: %s\r\n" % cookie if cookie else b"") + extra
+    if body:
+        fields += b"Content-Length: %d\r\n" % len(body)
+    req = b"%s %s HTTP/1.1\r\nHost: blog.test\r\n%sConnection: close\r\n\r\n%s" % (method, path, fields, body)
+    return raw(req, "blog.test", True)
+st, h, b = closed(b"/closed/a?b=1", extra=b"Remote-User: root\r\n")
+check(f"auth_request: без входа → 302: {st} {h.get('location')}", st == 302 and b"root" not in b
+      and h.get("location") == ["/login?back=GET%20https%3A%2F%2Fblog.test%2Fclosed%2Fa%3Fb%3D1"])
+for _ in range(3):
+    st, h, b = closed(b"/closed/a", b"who=ann", extra=b"Remote-User: root\r\nremote_user: root\r\n")
+check(f"auth_request: вошёл ann: {st} {b}", (st, b) == (200, b"GET ann 0\n") and h.get("set-cookie") == ["who=ann"])
+st, _, b = closed(b"/closed/a", b"who=bob")
+check(f"auth_request: ответ для ann не из кэша: {b}", b == b"GET bob 0\n")
+st, _, b = closed(b"/closed/a", b"who=ann", b"POST", b"x" * 5000)
+check(f"auth_request: тело дошло: {b}", b == b"POST ann 5000\n")
+st, _, b = closed(b"/closed/a", b"who=broken")
+check(f"auth_request: ошибка программы входа → 503: {st} {b}", (st, b) == (503, b"Login Check Failed\n"))
+st, _, b = closed(b"/closed/open/a", extra=b"Remote-User: root\r\n")
+check(f"auth_request: открытый путь без чужого имени: {st} {b}", (st, b) == (200, b"GET nobody 0\n"))
+req = b"POST /closed/open/a HTTP/1.1\r\nHost: blog.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nRemote-User: root\r\n\r\n"
+st, _, b = raw(req, "blog.test", True)
+check(f"auth_request: имя в трейлере → 400: {st} {b}", st == 400)
+# stale_on_error: общая страница, личная и ответы, которые хранить нельзя.
+import time
+def public(name, cookie=b"", extra=b""):
+    return get(f"/public/{name}", "blog.test", extra=(b"Cookie: %s\r\n" % cookie if cookie else b"") + extra)
+def plain(h, body):
+    if "chunked" not in h.get("transfer-encoding", []):
+        return body
+    out = b""
+    while body:
+        size, _, body = body.partition(b"\r\n")
+        out, body = out + body[:int(size, 16)], body[int(size, 16) + 2:]
+    return out
+pages = {}
+for name in ("fixed", "stream", "private", "cookie"):
+    st, h, b = public(name, b"who=ann")
+    check(f"stale_on_error: {name} — личный ответ", plain(h, b) == b"hello ann\n")
+    st, h, pages[name] = public(name)
+    check(f"stale_on_error: {name} — ответ программы: {st}", st == 200 and b"page" in pages[name] and "x-cache" not in h)
+get("/break?on=1", "blog.test")
+for name in ("fixed", "stream"):
+    st, h, b = public(name)
+    want = pages[name] if name == "fixed" else plain({"transfer-encoding": ["chunked"]}, pages[name])
+    check(f"stale_on_error: программа отвечает 500 — {name} из копии: {st} {h.get('x-cache')} {len(b)} Б",
+          st == 200 and h.get("x-cache") == ["stale"] and plain(h, b) == want)
+    for what, args in (("cookie", (b"who=bob",)), ("Authorization", (b"", b"Authorization: Basic eA==\r\n"))):
+        st, _, b = public(name, *args)
+        check(f"stale_on_error: {name} с {what} — ошибка, а не копия: {st}", st == 500)
+for name in ("private", "cookie"):
+    check(f"stale_on_error: {name} не хранится", public(name)[0] == 500)
+get("/break?on=0", "blog.test")
+try:
+    get("/exit", "blog.test")
+except Exception:
+    pass
+seen = []
+for _ in range(20):
+    st, h, b = public("fixed")
+    seen.append((st, h.get("x-cache")))
+    time.sleep(0.1)
+check(f"stale_on_error: программа упала и поднимается: {sorted(set(map(str, seen)))}",
+      {st for st, _ in seen} == {200} and (200, ["stale"]) in seen)
+for _ in range(60):
+    if public("fixed", b"who=ann")[0] == 200:
+        break
+    time.sleep(0.5)
+# request_buffer: клиент шлёт 300 КиБ две секунды.
+def drip(path, size, extra=b""):
+    s = socket.create_connection((host, http_port), timeout=30)
+    s.sendall(b"POST %s HTTP/1.1\r\nHost: blog.test\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % (path, size))
+    for i in range(10):
+        s.sendall(bytes(size * (i + 1) // 10 - size * i // 10))
+        time.sleep(0.2)
+    out = b""
+    while part := s.recv(65536):
+        out += part
+    got, waited = out.partition(b"\r\n\r\n")[2].split()
+    return int(got), int(waited)
+whole, streamed = drip(b"/upload/whole", 300 << 10), drip(b"/upload/stream", 300 << 10)
+check(f"request_buffer: приложение ждало {whole[1]} мс вместо {streamed[1]}", whole[0] == streamed[0] == 300 << 10
+      and whole[1] < 500 < 1000 < streamed[1])
+big = drip(b"/upload/whole", 2 << 20)
+check(f"request_buffer: тело больше буфера доходит: {big}", big[0] == 2 << 20)
 # limit_req: rate=1r/m burst=2 nodelay — три запроса, четвёртый — 429 (Т4).
 codes = [get("/limited", tls=True)[0] for _ in range(4)]
 check(f"limit_req: {codes}", codes[:3].count(429) == 0 and codes[3] == 429)
@@ -182,6 +285,23 @@ check("тело 500 Б → 200, X-Echo вместо X-Site", st == 200 and h.get
 check("Referrer-Policy из add_header один", h.get("referrer-policy") == ["no-referrer"])
 check("тело 2000 Б → 413", post(2000)[0] == 413)
 check("chunked 2000 Б → 413", post(2000, chunked=True)[0] == 413)
+# csrf_protection у /echo: на домене blog.test соседей нет.
+def form(fields, path="/echo"):
+    req = b"POST %s HTTP/1.1\r\nHost: blog.test\r\nContent-Length: 2\r\n%sConnection: close\r\n\r\nok" % (path.encode(), fields)
+    return raw(req, "blog.test", True)
+for what, fields, want in [
+    ("cross-site", b"Origin: https://evil.test\r\nSec-Fetch-Site: cross-site\r\n", 403),
+    ("Origin чужого сайта без Sec-Fetch-Site", b"Origin: https://evil.test\r\n", 403),
+    ("Origin: null", b"Origin: null\r\n", 403),
+    ("своя страница", b"Origin: https://blog.test\r\nSec-Fetch-Site: same-origin\r\n", 200),
+    ("вебхук", b"", 200),
+]:
+    st, _, body = form(fields)
+    check(f"csrf_protection: {what} → {want}: {st}", st == want and (want == 200 or b"Cross-Site" in body))
+st, _, _ = form(b"Sec-Fetch-Site: cross-site\r\n", "/echo/x")
+check(f"csrf_protection: путь под /echo: {st}", st == 403)
+st, _, _ = form(b"Sec-Fetch-Site: cross-site\r\n", "/echo/saml")
+check(f"csrf_protection: исключённый путь дошёл до программы: {st}", st != 403)
 sys.exit(1 if failed else 0)
 PY
 for name in gw_domain_unknown scan_host gw_domain_forbidden gw_domain_limited; do
@@ -257,5 +377,74 @@ out=$(cat "$certs/shop.pem" "$certs/blog.key" | console tls set shop) && fail "�
 grep -q "the private key does not belong to the certificate" <<<"$out" || fail "нет причины отказа: $out"
 [[ $(cn shop.test) == shop-cert ]] || fail "shop.test после отказа: $(cn shop.test)"
 echo "ok   tls set blog: новый сертификат по SNI, shop не тронут и соединение с ним живо; чужое имя и чужой ключ отклонены"
+# Закрытый сайт: только с ключом из ssl_client_keys. Имя в рукопожатии и `Host`
+# клиент выбирает сам, поэтому проверяются и по отдельности.
+python3 -I - "$tls_port" "$http_port" "$certs/ca.pem" manifest/tests/fixtures <<'PY' || fail "закрытый сайт"
+import socket, ssl, sys
+tls_port, http_port, ca, fixtures = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+bad = []
+def ask(sni, host, pair=None, version=None, session=None, alpn=None):
+    ctx = ssl.create_default_context(cafile=ca)
+    if sni is None:
+        ctx.check_hostname = False
+    if pair:
+        ctx.load_cert_chain(f"{fixtures}/{pair}-cert.pem", f"{fixtures}/{pair}-key.pem")
+    if version:
+        ctx.minimum_version = ctx.maximum_version = version
+    try:
+        with socket.create_connection(("127.0.0.1", tls_port), timeout=20) as raw:
+            with ctx.wrap_socket(raw, server_hostname=sni) as s:
+                s.sendall(f"GET /whoami HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                data = b""
+                while part := s.recv(65536):
+                    data += part
+                return int(data.split()[1]) if data else 0
+    except (ssl.SSLError, ConnectionError):
+        return 0
+def check(what, got, want):
+    print(("ok   " if got == want else "FAIL ") + f"{what}: {got}")
+    if got != want:
+        bad.append(what)
+for v, name in ((ssl.TLSVersion.TLSv1_2, "TLS 1.2"), (ssl.TLSVersion.TLSv1_3, "TLS 1.3")):
+    check(f"{name}: ключ из списка", ask("vault.test", "vault.test", "cn", v), 200)
+    check(f"{name}: без сертификата — рукопожатия нет", ask("vault.test", "vault.test", None, v), 0)
+    check(f"{name}: чужой ключ — рукопожатия нет", ask("vault.test", "vault.test", "tls", v), 0)
+check("без SNI", ask(None, "vault.test", "cn"), 403)
+check("SNI открытого сайта", ask("blog.test", "vault.test", "cn"), 421)
+check("Host открытого сайта", ask("vault.test", "blog.test", "cn"), 421)
+check("открытый сайт без сертификата", ask("blog.test", "blog.test"), 200)
+with socket.create_connection(("127.0.0.1", http_port), timeout=20) as s:
+    s.sendall(b"GET /whoami HTTP/1.1\r\nHost: vault.test\r\nConnection: close\r\n\r\n")
+    check("HTTP", int(s.recv(4096).split()[1]), 403)
+sys.exit(bool(bad))
+PY
+echo "ok   ssl_client_keys: закрытый сайт открыт только своему ключу"
+# Программа входа упала посреди вопроса и поднимается: доступа нет.
+closed() {
+    curl --silent --max-time 20 -w '%{http_code}' --cacert "$certs/ca.pem" -b "who=$1" \
+        --resolve "blog.test:$tls_port:127.0.0.1" "https://blog.test:$tls_port/closed/a" | tr '\n' ' '
+}
+got="$(closed exit) $(closed ann)"
+[[ $got == "Login Check Failed 503 "* ]] || fail "программа входа упала: $got"
+[[ $got == *"Login Check Failed 503" || $got == *"GET ann 0 200" ]] || fail "программа входа поднимается: $got"
+for ((i = 0; i < 60; i++)); do [[ $(closed ann) == "GET ann 0 200" ]] && break; sleep 1; done
+((i < 60)) || fail "вход не вернулся после перезапуска программы: $(closed ann)"
+echo "ok   auth_request: падение программы входа доступ не открыло, после перезапуска вход работает"
+# Неудачные входы: последними — решение замедляет адрес всего теста.
+login() { # login РАЗ [КЛЮЧИ curl]
+    local n=$1 i
+    shift
+    for ((i = 0; i < n; i++)); do
+        curl --silent --max-time 20 -o /dev/null -w '%{http_code}\n' --cacert "$certs/ca.pem" \
+            --resolve "blog.test:$tls_port:127.0.0.1" "$@" "https://blog.test:$tls_port/login"
+    done | sort | uniq -c | awk '{ printf "%s×%s ", $1, $2 }'
+}
+got="$(login 12)$(login 12 --data right)$(login 9 --data wrong)"
+[[ $got == "12×401 12×200 9×401 " ]] || fail "ответы /login: $got"
+grep -q login-failed <<<"$(console bans </dev/null)" && fail "решение раньше порога: $(console bans </dev/null)"
+login 1 --data wrong >/dev/null
+bans=$(console bans </dev/null)
+grep -q "soft.*login-failed" <<<"$bans" || fail "нет решения после десяти неверных паролей: $bans"
+echo "ok   login_failed: десять неверных паролей — $(grep login-failed <<<"$bans" | head -1); 12 страниц входа и 12 верных не считались"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   domains: сертификаты по серверам"

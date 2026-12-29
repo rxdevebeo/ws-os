@@ -31,7 +31,7 @@ use wsos_manifest::server::{Names, neighbours};
 
 const EINPROGRESS: i64 = 115;
 
-const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+pub const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Настройки ядра и манифест. Соединение держит те, с которыми начато.
 pub struct Setup {
@@ -193,10 +193,10 @@ fn handle(event: Event) {
 }
 
 /// Соединение, которое находят события ядра.
-struct Listed(Rc<State>);
+pub struct Listed(Rc<State>);
 
 impl Listed {
-    fn new(conn: Conn, pressure: bool) -> Option<Self> {
+    pub fn new(conn: Conn, pressure: bool) -> Option<Self> {
         let at = conn.fd() as usize;
         let state = Rc::new(State {
             conn,
@@ -213,6 +213,8 @@ impl Listed {
             evicted: Cell::new(false),
             loaded: Cell::new(false),
             waker: Cell::new(None),
+            pages: Cell::new(None),
+            login_failed: Cell::new(None),
         });
         let mut all = CLIENTS.get();
         if all.len() <= at {
@@ -266,6 +268,11 @@ pub struct State {
     loaded: Cell<bool>,
     /// Ждёт допуска, вытеснения или порции файла: сразу двух не бывает.
     waker: Cell<Option<Waker>>,
+    /// Блок (сервер и `location`), чьи страницы ошибок получит этот запрос;
+    /// `None` — короткий ответ: их нет или спрашивает не браузер.
+    pub pages: Cell<Option<(usize, Option<usize>)>>,
+    /// Запрос несёт пароль, и этот код ответа программы значит, что он неверен.
+    pub login_failed: Cell<Option<u16>>,
 }
 
 impl State {
@@ -644,7 +651,9 @@ impl wsos_gateway::Env for Env {
         scheme: wsos_gateway::Scheme<'_>,
         client: IpAddr,
     ) -> Decision {
-        let decision = domains::decide(&self.client, request, head, scheme, client).await;
+        self.client.pages.set(None);
+        self.client.login_failed.set(None);
+        let decision = domains::decide(&self.client, self.port, request, head, scheme, client).await;
         if let Decision::Proxy(p) = &decision {
             self.client.report.borrow_mut().target = p.port;
         }
@@ -664,8 +673,15 @@ impl wsos_gateway::Env for Env {
         (!page.is_empty()).then_some((page, keep))
     }
 
-    fn answered(&self, _: u16, error: bool) {
-        self.client.report.borrow_mut().answered = Some(error);
+    async fn error_page(&self, code: u16) -> Option<Vec<u8>> {
+        let block = self.client.pages.get()?;
+        assets::error_page(&self.client, block, code).await
+    }
+
+    fn answered(&self, _: u16, status: Option<u16>, error: bool) {
+        let mut report = self.client.report.borrow_mut();
+        report.answered = Some(error);
+        report.login_failed = status.is_some() && status == self.client.login_failed.get();
     }
 
     async fn cache_lookup(
@@ -676,8 +692,9 @@ impl wsos_gateway::Env for Env {
         target: u16,
         h2: bool,
         wait: Wait,
+        stale_on_error: u32,
     ) -> Option<Found> {
-        let key = cache::key(request, head, up.proto, target, self.client.begun.get().epoch)?;
+        let key = cache::key(request, head, up.proto, target, self.client.begun.get().epoch, stale_on_error)?;
         if request.method == Method::Head {
             return Some(Found::Hit(cache::peek(&key)?));
         }
@@ -710,6 +727,13 @@ impl wsos_gateway::Env for Env {
         programs
             .iter()
             .any(|p| p.port == Some(target) && p.process.files)
+    }
+
+    fn sandboxes(&self, target: u16) -> bool {
+        let programs = &self.client.setup.manifest.programs;
+        !programs
+            .iter()
+            .any(|p| p.port == Some(target) && !p.files_sandbox)
     }
 
     /// Путь ядро прочло в том же ответе само: слову процесса оно не верит.
@@ -864,6 +888,21 @@ impl wsos_gateway::Env for Env {
         Ok(Channel::new(ret as u32, generation))
     }
 
+    /// Четверть памяти процесса: при половине он уже закрывает соединения.
+    fn body_memory(&self, bytes: usize, take: bool) -> bool {
+        static HELD: Local<usize> = Local::new(0);
+        let mut held = HELD.get();
+        if !take {
+            *held -= bytes;
+            return true;
+        }
+        let fits = (*held + bytes) as u64 <= self.client.setup.settings.memory / 4;
+        if fits {
+            *held += bytes;
+        }
+        fits
+    }
+
     fn suspect(&self, _: u16, ok: bool) {
         self.client.report.borrow_mut().suspect = Some(ok);
     }
@@ -872,6 +911,16 @@ impl wsos_gateway::Env for Env {
     async fn tunnel(&self, up: &Channel, _: Option<&Slot>) {
         self.client.finish();
         self.client.call(Op::Tunnel, up.fd().into(), &mut []);
+    }
+}
+
+impl Env {
+    /// Соединение без клиента: запрос от имени самой машины.
+    pub fn of(listed: &Listed, port: u16) -> Self {
+        Self {
+            client: listed.0.clone(),
+            port,
+        }
     }
 }
 

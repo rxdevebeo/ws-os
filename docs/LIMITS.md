@@ -13,7 +13,7 @@ about. Settings with their bounds are in the [reference](MANIFEST-REFERENCE.md).
 | Writing to `/app` | `/data`, `/tmp`, or a directory in `writable` |
 | Named Unix sockets between programs | TCP on `127.0.0.1` with `listen` |
 | Incoming UDP, HTTP/3 | HTTP/1.1 and HTTP/2 over TCP |
-| Compression in the gateway | Ready `.br` and `.gz` files, or the application |
+| Compression of answers in the gateway | Files of the site are [compressed in the release](WEB.md#static-files); the rest: the application |
 | Regular expressions, `rewrite` and `auth_basic` in the gateway | The application |
 | A web panel on the server | `wsos ui` on your computer, `wsos top` |
 | Clusters, moving programs between servers | Several servers behind a load balancer, state in an external database |

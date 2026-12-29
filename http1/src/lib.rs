@@ -27,11 +27,12 @@ pub mod check;
 pub use chunked::{Chunked, ChunkedError};
 pub use exchange::{Exchanges, redirect_path};
 pub use proxy::{
-    MAX_PROXY_V2, PP2_SUBTYPE_SSL_VERSION, PP2_TYPE_ALPN, PP2_TYPE_AUTHORITY, PP2_TYPE_SSL,
+    MAX_PROXY_V2, PP2_SUBTYPE_SSL_VERSION, PP2_TYPE_ALPN, PP2_TYPE_AUTHORITY, PP2_TYPE_CLIENT_KEY, PP2_TYPE_SSL,
     PP2_TYPE_UNIQUE_ID, PROXY_V2_SIGNATURE, ProxyHeader, ProxyTls, parse_proxy_v1, parse_proxy_v2,
     proxy_v2, proxy_v2_tls, proxy_v2_tlv,
 };
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Предел заголовка запроса или ответа вместе с пустой строкой, байт. Столько
@@ -434,13 +435,13 @@ fn is_hop_by_hop(name: &[u8]) -> bool {
 /// То же ли это имя для программы: `X_Forwarded_For` и `X.Forwarded.For` —
 /// тоже `x-forwarded-for`. CGI, FastCGI и WSGI отдают поля переменными
 /// (`HTTP_X_FORWARDED_FOR`), и остальные знаки имени в них — `_`: поле с другим
-/// знаком заменило бы то, что поставила входная точка. `known` — строчными.
-fn same_name(name: &[u8], known: &[u8]) -> bool {
+/// знаком заменило бы то, что поставила входная точка.
+pub fn same_name(name: &[u8], known: &[u8]) -> bool {
     let fold = |b: u8| match b.is_ascii_alphanumeric() {
         true => b.to_ascii_lowercase(),
         false => b'-',
     };
-    name.len() == known.len() && name.iter().zip(known).all(|(&a, &b)| fold(a) == b)
+    name.len() == known.len() && name.iter().zip(known).all(|(&a, &b)| fold(a) == fold(b))
 }
 
 fn has_prefix(name: &[u8], prefixes: &[&[u8]]) -> bool {
@@ -778,7 +779,7 @@ impl Request {
         for &(s, e) in &self.forward {
             // Поля трассировки ставит только входная точка: от клиента они
             // подделка журнала и трассы (аудит 2026-12-14, п. 1.7).
-            if trace_header(&head[s..e]) {
+            if trace_header(&head[s..e]) || cut(&head[s..e], up.cut) {
                 continue;
             }
             out.extend_from_slice(&head[s..e]);
@@ -791,6 +792,7 @@ impl Request {
             out.extend_from_slice(&trace.parent);
             out.extend_from_slice(b"\r\n");
         }
+        out.extend_from_slice(up.extra);
         out.extend_from_slice(b"X-Forwarded-For: ");
         out.extend_from_slice(up.client);
         out.extend_from_slice(b"\r\nX-Forwarded-Proto: ");
@@ -851,6 +853,15 @@ fn is_trace(name: &[u8]) -> bool {
     [&b"x-request-id"[..], b"traceparent", b"tracestate"]
         .iter()
         .any(|n| same_name(name, n))
+}
+
+/// Названо ли поле строки в `names`.
+fn cut(line: &[u8], names: &[String]) -> bool {
+    !names.is_empty()
+        && line
+            .split(|&b| b == b':')
+            .next()
+            .is_some_and(|field| names.iter().any(|n| same_name(field, n.as_bytes())))
 }
 
 fn trace_header(line: &[u8]) -> bool {
@@ -930,6 +941,10 @@ pub struct Upstream<'a> {
     pub keep_alive: bool,
     /// Запрос HTTP/1.0 — программе как HTTP/1.1 ([`Request::upstream_11`]).
     pub http11: bool,
+    /// Поля о вошедшем, которых от клиента программа не получает.
+    pub cut: &'a [String],
+    /// Строки вместо них, каждая с CRLF.
+    pub extra: &'a [u8],
 }
 
 /// Разобранный заголовок ответа.
@@ -1092,7 +1107,11 @@ impl Response {
         out.extend_from_slice(b"\r\n");
         for &(s, e) in &self.forward {
             // `X-Request-ID` — номер одного запроса: в кэше он чужой.
-            if named(&head[s..e], b"age:") || named(&head[s..e], b"x-request-id:") {
+            // Тело хранится без разметки, длину называет кэш.
+            if named(&head[s..e], b"age:")
+                || named(&head[s..e], b"x-request-id:")
+                || named(&head[s..e], b"transfer-encoding:")
+            {
                 continue;
             }
             out.extend_from_slice(&head[s..e]);

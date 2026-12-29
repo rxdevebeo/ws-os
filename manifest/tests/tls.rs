@@ -261,3 +261,35 @@ fn acme_certificates_come_from_a_ca() {
     issued.not_after = issued.not_before + ACME_MAX_LIFE_S + 1;
     assert!(issued.not_from_acme().unwrap().contains("400 days"));
 }
+
+/// Закрытые сайты: имена всех серверов, ключи — у закрытых; без закрытых в
+/// файле терминатора ничего не меняется.
+#[test]
+fn access_lists_name_every_server() {
+    use wsos_manifest::tls::set::{access, key_sum, parse_access, parse_sites, pick, sites};
+    let text = |keys: &str| {
+        format!(
+            "[program.app]\ncommand = [\"/bin/x\"]\nprofile = \"native\"\nport = 5000\n\
+             [program.tls]\ncommand = [\"/bin/t\"]\nprofile = \"tls\"\ntls = true\n\
+             [server.main]\ndefault_server = true\nserver_name = [\"*.a.example\"]\nproxy_pass = \"app\"\n\
+             [server.admin]\nserver_name = [\"admin.a.example\"]\nproxy_pass = \"app\"\n{keys}"
+        )
+    };
+    let open = wsos_manifest::Manifest::parse(&text("")).unwrap();
+    assert_eq!(access(&open), "");
+    let (one, two) = ("a1".repeat(32), "B2".repeat(32));
+    let m = wsos_manifest::Manifest::parse(&text(&format!("ssl_client_keys = [\"{one}\", \"{two}\"]\n"))).unwrap();
+    assert_eq!(m.servers[1].client_keys, [[0xa1; 32], [0xb2; 32]]);
+    let (names, lists) = parse_access(&sites(&m));
+    let keys = |sni| pick(&names, sni).map(|i| lists[i].clone());
+    assert_eq!(keys(Some("ADMIN.a.example.")), Some(vec![[0xa1; 32], [0xb2; 32]]));
+    assert_eq!(keys(Some("www.a.example")), Some(vec![]));
+    assert_eq!(keys(None), Some(vec![]));
+    assert_eq!(parse_sites(&sites(&m)).1, parse_sites(&sites(&open)).1);
+    // Испорченная строка сайт не открывает.
+    assert_eq!(parse_access("# access a.b zz\n").1, [[[0u8; 32]]]);
+    for bad in ["", "a1", &"a1".repeat(33), &"zz".repeat(32), &"ё".repeat(32)] {
+        assert_eq!(key_sum(bad), None);
+        assert!(wsos_manifest::Manifest::parse(&text(&format!("ssl_client_keys = [\"{bad}\"]\n"))).is_err());
+    }
+}

@@ -13,7 +13,7 @@
 use crate::sync::IrqMutex;
 use alloc::string::String;
 use alloc::vec::Vec;
-use wsos_gateway::files::ENCODINGS;
+use wsos_gateway::files::{Accepted, BY_ENCODING, BY_IMAGE, ENCODINGS, IMAGES, has_images};
 use wsos_manifest::files::{Entry, Files, Found};
 use wsos_tmpfs::Kind;
 
@@ -71,7 +71,7 @@ pub struct Asset {
     pub name: String,
     /// Сжатый вариант: номер в [`ENCODINGS`].
     pub encoding: Option<u8>,
-    pub vary: bool,
+    pub vary: u8,
     pub fallback: bool,
     data: &'static [u8],
     pin: Pin,
@@ -85,8 +85,8 @@ pub enum Lookup {
     Status(u16),
 }
 
-/// Файл для пути запроса. `accepted` — какие из [`ENCODINGS`] берёт клиент.
-pub fn find(files: &Files, path: &[u8], accepted: [bool; 2]) -> Lookup {
+/// Файл для пути запроса. `accepted` — какие варианты берёт клиент.
+pub fn find(files: &Files, path: &[u8], accepted: Accepted) -> Lookup {
     let generation = crate::apps::live();
     let pin = Pin::new(generation);
     let found = crate::fs::with(generation, |tree| {
@@ -112,15 +112,31 @@ pub fn find(files: &Files, path: &[u8], accepted: [bool; 2]) -> Lookup {
                 _ => (Entry::Missing, &[]),
             }
         };
-        let found = files.resolve(path, |p| open(p).0);
-        let Found::File { path, .. } = &found else {
+        let mut found = files.resolve(path, |p| open(p).0);
+        let Found::File { path, .. } = &mut found else {
             return (found, None);
         };
         let mut data = open(path).1;
-        let (mut encoding, mut vary) = (None, false);
+        let (mut encoding, mut vary) = (None, 0);
+        if has_images(path) {
+            let mut best = None;
+            for ((suffix, _), accepted) in IMAGES.iter().zip(&accepted[ENCODINGS.len()..]) {
+                let name = alloc::format!("{path}{suffix}");
+                if let (Entry::File, image) = open(&name) {
+                    vary |= BY_IMAGE;
+                    if *accepted && image.len() < data.len() {
+                        (best, data) = (Some(name), image);
+                    }
+                }
+            }
+            if let Some(name) = best {
+                *path = name;
+                return (found, Some((data, None, vary)));
+            }
+        }
         for ((i, (suffix, _)), accepted) in (0..).zip(ENCODINGS).zip(accepted) {
             if let (Entry::File, packed) = open(&alloc::format!("{path}{suffix}")) {
-                vary = true;
+                vary |= BY_ENCODING;
                 if accepted && encoding.is_none() {
                     (encoding, data) = (Some(i), packed);
                 }
@@ -140,6 +156,31 @@ pub fn find(files: &Files, path: &[u8], accepted: [bool; 2]) -> Lookup {
         Ok((Found::Slash, _)) => Lookup::Slash,
         Ok((Found::Program(i), _)) => Lookup::Program(i),
         Ok((Found::Status(code), _)) => Lookup::Status(code),
+        _ => Lookup::Status(404),
+    }
+}
+
+/// Страница ошибки: файл `path` выпуска. Как и у [`find`], созданное
+/// программой на ходу не отдаётся, а ссылка из `/app` не выводит.
+pub fn page(path: &str) -> Lookup {
+    let generation = crate::apps::live();
+    let pin = Pin::new(generation);
+    let data = crate::fs::with(generation, |tree| match tree.lookup("/", path, true) {
+        Ok((real, node)) if real.starts_with("/app/") => match node.kind {
+            Kind::File(data) => Some(data),
+            _ => None,
+        },
+        _ => None,
+    });
+    match data {
+        Ok(Some(data)) => Lookup::File(Asset {
+            name: String::from(path),
+            encoding: None,
+            vary: 0,
+            fallback: false,
+            data,
+            pin,
+        }),
         _ => Lookup::Status(404),
     }
 }
@@ -170,6 +211,15 @@ pub fn check_roots(m: &wsos_manifest::Manifest, generation: u32) {
         core::iter::once(&s.directives).chain(s.locations.iter().map(|l| &l.directives))
     });
     for d in blocks {
+        for page in d.error_page.iter().flatten() {
+            if !matches!(crate::fs::lookup(generation, "/", &page.file, true), Ok((_, n)) if matches!(n.kind, Kind::File(_))) {
+                log!(
+                    "gateway",
+                    "WARNING: error_page {}: no such file in the release",
+                    page.file
+                );
+            }
+        }
         if let Some(Action::Files(f)) = &d.action {
             let dir = crate::fs::lookup(generation, "/", &f.root, true)
                 .is_ok_and(|(_, n)| matches!(n.kind, Kind::Dir));

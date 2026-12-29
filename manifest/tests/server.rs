@@ -137,6 +137,133 @@ fn security_headers_are_inherited() {
 }
 
 #[test]
+fn csrf_protection_is_inherited_and_lifted_by_a_location() {
+    let base = "[program.app]\ncommand = [\"/bin/bun\", \"/app/a.js\"]\nprofile = \"bun\"\nport = 3000\n\
+        [server.site]\ndefault_server = true\nproxy_pass = \"app\"\n";
+    let hook = "[location.hook]\nserver = \"site\"\npath = \"/saml/\"\n";
+    let m = Manifest::parse(&format!("{base}{hook}")).unwrap();
+    assert!(!m.servers[0].route(b"/").csrf_protection);
+    let m = Manifest::parse(&format!("{base}csrf_protection = true\n{hook}csrf_protection = false\n")).unwrap();
+    assert!(m.servers[0].route(b"/").csrf_protection);
+    assert!(!m.servers[0].route(b"/saml/acs").csrf_protection);
+}
+
+#[test]
+fn a_login_path_names_its_failure() {
+    let base = "[program.app]\ncommand = [\"/bin/bun\", \"/app/a.js\"]\nprofile = \"bun\"\nport = 3000\n\
+        [server.site]\ndefault_server = true\nproxy_pass = \"app\"\n";
+    let login = |code: &str| format!("{base}[location.in]\nserver = \"site\"\npath = \"= /login\"\nlogin_failed = {code}\n");
+    let m = Manifest::parse(&login("401")).unwrap();
+    assert_eq!(m.servers[0].locations[0].login_failed, Some(401));
+    assert!(Manifest::parse(&login("200")).is_err() && Manifest::parse(&login("500")).is_err());
+    assert!(Manifest::parse(&format!("{base}login_failed = 401\n")).is_err(), "only a path");
+}
+
+#[test]
+fn session_cookies() {
+    let base = "[program.app]\ncommand = [\"/bin/bun\", \"/app/a.js\"]\nprofile = \"bun\"\nport = 3000\n\
+        [server.site]\ndefault_server = true\nproxy_pass = \"app\"\n";
+    let m = Manifest::parse(&format!(
+        "{base}session_cookies = [\"connect.sid\"]\n[location.b]\nserver = \"site\"\npath = \"/b/\"\nsession_cookies = [\"b\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(m.servers[0].route(b"/").session_cookies, ["connect.sid"]);
+    assert_eq!(m.servers[0].route(b"/b/").session_cookies, ["b"]);
+    for bad in ["", "a b", "a=b", "a;b", "__Host-sid", "__secure-sid"] {
+        assert!(Manifest::parse(&format!("{base}session_cookies = [\"{bad}\"]\n")).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn auth_request() {
+    let program = |name: &str, port| {
+        format!("[program.{name}]\ncommand = [\"/bin/bun\", \"/app/a.js\"]\nprofile = \"bun\"\nport = {port}\n")
+    };
+    let site = |keys: &str| {
+        Manifest::parse(&format!(
+            "{}{}[server.site]\ndefault_server = true\nproxy_pass = \"app\"\n{keys}\n",
+            program("app", 3000),
+            program("login", 3100)
+        ))
+    };
+    let m = site(
+        "auth_request = \"login/api/verify?x=1\"\nauth_headers = [\"Remote-User\"]\n\
+         [location.open]\nserver = \"site\"\npath = \"/open/\"\nauth_request = \"off\"",
+    )
+    .unwrap();
+    let route = m.servers[0].route(b"/");
+    assert_eq!(route.auth_request, Some((1, "/api/verify?x=1")));
+    assert_eq!(route.auth_headers, ["Remote-User"]);
+    let open = m.servers[0].route(b"/open/");
+    assert_eq!(open.auth_request, None);
+    assert_eq!(open.auth_headers, ["Remote-User"], "a visitor cannot name himself on an open path");
+    for bad in ["login", "/verify", "other/verify", "login/a b", ""] {
+        assert!(site(&format!("auth_request = \"{bad}\"")).is_err(), "{bad}");
+    }
+    for bad in ["Cookie", "Host", "Content-Length", "a b", ""] {
+        assert!(site(&format!("auth_headers = [\"{bad}\"]")).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn stale_on_error() {
+    let site = |value: &str| {
+        Manifest::parse(&format!(
+            "[program.app]\ncommand = [\"/bin/bun\", \"/app/a.js\"]\nprofile = \"bun\"\nport = 3000\n\
+             [server.site]\ndefault_server = true\nproxy_pass = \"app\"\nstale_on_error = \"{value}\"\n"
+        ))
+    };
+    for (value, seconds) in [("1s", 1), ("10m", 600), ("168h", 604_800)] {
+        assert_eq!(site(value).unwrap().servers[0].route(b"/").stale_on_error_s, seconds);
+    }
+    for bad in ["0", "500ms", "169h", "1d", "x"] {
+        assert!(site(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn request_buffer() {
+    let site = |value: &str| {
+        Manifest::parse(&format!(
+            "[program.app]\ncommand = [\"/bin/bun\", \"/app/a.js\"]\nprofile = \"bun\"\nport = 3000\n\
+             [server.site]\ndefault_server = true\nproxy_pass = \"app\"\nrequest_buffer = \"{value}\"\n"
+        ))
+    };
+    for (value, bytes) in [("16k", 16 << 10), ("2m", 2 << 20), ("16m", 16 << 20)] {
+        assert_eq!(site(value).unwrap().servers[0].route(b"/").request_buffer, bytes);
+    }
+    for bad in ["0", "15k", "17m", "x"] {
+        assert!(site(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn error_pages() {
+    use wsos_manifest::files::{QUARANTINE, error_page, parse_error_page};
+    let base = "[program.app]\ncommand = [\"/bin/bun\", \"/app/a.js\"]\nprofile = \"bun\"\nport = 3000\n\
+        [server.site]\ndefault_server = true\nproxy_pass = \"app\"\n";
+    let text = format!(
+        "{base}error_page = [\"502 503 /app/down.html\", \"429 /app/busy.html\"]\n\
+         [location.api]\nserver = \"site\"\npath = \"/api/\"\nerror_page = [\"504 quarantine /app/api.htm\"]\n"
+    );
+    let m = Manifest::parse(&text).unwrap();
+    let page = |path: &[u8], code| error_page(m.servers[0].route(path).error_page, code);
+    assert_eq!(page(b"/", 503), Some("/app/down.html"));
+    assert_eq!(page(b"/", 429), Some("/app/busy.html"));
+    assert_eq!(page(b"/", 504), None);
+    assert_eq!(page(b"/", QUARANTINE), Some("/app/down.html"));
+    assert_eq!(page(b"/api/x", QUARANTINE), Some("/app/api.htm"));
+    assert_eq!(page(b"/api/x", 503), None);
+    assert!(Manifest::parse(&format!("{base}error_page = [\"502 /app/a.html\", \"502 /app/b.html\"]\n")).is_err());
+    for bad in [
+        "/app/a.html", "502", "", "500 /app/a.html", "1 /app/a.html", "502 502 /app/a.html", "502 /a.html",
+        "502 /app/../etc/a.html", "502 /app/a.js", "502 /app/.a.html", "502 a.html",
+    ] {
+        assert_eq!(parse_error_page(bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn routes_like_nginx() {
     let m = Manifest::parse(SITES).unwrap();
     let shop = &m.servers[0];
@@ -496,6 +623,13 @@ fn rejects_server_mistakes() {
                 "{app}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"app\"\nssl_redirect = true\n"
             ),
             (5, "ssl_redirect needs a certificate"),
+        ),
+        (
+            format!(
+                "{app}[server.a]\nserver_name = [\"a.example\"]\nproxy_pass = \"app\"\nssl_client_keys = [\"{}\"]\n",
+                "a1".repeat(32)
+            ),
+            (5, "ssl_client_keys needs a certificate"),
         ),
         (
             format!(

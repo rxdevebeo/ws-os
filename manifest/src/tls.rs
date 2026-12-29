@@ -709,7 +709,68 @@ pub mod set {
                 s.push_str(&alloc::format!("# site {name} {site}\n"));
             }
         }
+        s.push_str(&access(m));
         s
+    }
+
+    /// SHA-256 из 64 шестнадцатеричных цифр.
+    pub fn key_sum(text: &str) -> Option<[u8; 32]> {
+        let mut out = [0u8; 32];
+        if text.len() != 64 {
+            return None;
+        }
+        for (b, d) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+            let v = |c: u8| char::from(c).to_digit(16);
+            *b = (v(d[0])? << 4 | v(d[1])?) as u8;
+        }
+        Some(out)
+    }
+
+    /// Кому открыты сайты (`ssl_client_keys`): строки `# access ИМЯ КЛЮЧ,КЛЮЧ`,
+    /// у открытых — `-`. Имена — всех серверов, чтобы по SNI выбирался тот же
+    /// сервер, что у входной точки. Закрытых нет — пусто.
+    pub fn access(m: &crate::Manifest) -> String {
+        let mut s = String::new();
+        if m.servers.iter().all(|v| v.client_keys.is_empty()) {
+            return s;
+        }
+        for server in &m.servers {
+            let mut keys = String::new();
+            for key in &server.client_keys {
+                if !keys.is_empty() {
+                    keys.push(',');
+                }
+                for b in key {
+                    keys.push_str(&alloc::format!("{b:02x}"));
+                }
+            }
+            if keys.is_empty() {
+                keys.push('-');
+            }
+            let names = server.names.iter().map(Name::to_string);
+            for name in names.chain(server.default.then(|| "-".to_string())) {
+                s.push_str(&alloc::format!("# access {name} {keys}\n"));
+            }
+        }
+        s
+    }
+
+    /// Разбор [`access`]: имена и списки ключей; пустой список — открыт всем.
+    /// Испорченный ключ никому не подходит, но сайт не открывает.
+    pub fn parse_access(text: &str) -> (Names, Vec<Vec<[u8; 32]>>) {
+        let (mut names, mut default, mut lists) = (Vec::new(), None, Vec::new());
+        for line in text.lines().filter_map(|l| l.strip_prefix("# access ")) {
+            let Some((name, keys)) = line.trim_end().split_once(' ') else { continue };
+            match name {
+                "-" => default = Some(lists.len()),
+                _ => names.push((name.to_ascii_lowercase(), lists.len())),
+            }
+            lists.push(match keys {
+                "-" => Vec::new(),
+                _ => keys.split(',').map(|k| key_sum(k).unwrap_or_default()).collect(),
+            });
+        }
+        (Names::new(names.into_iter(), default), lists)
     }
 
     /// Разбор [`sites`]: имена с номерами и сколько всего номеров.

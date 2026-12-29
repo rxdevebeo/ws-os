@@ -54,15 +54,69 @@ fn replaced(name: &[u8]) -> bool {
             .is_some_and(|n| n.eq_ignore_ascii_case(b"x-accel-"))
 }
 
+/// Что браузер сделает с файлом типа `kind`, открытым как страница.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// Исполнит его скрипты от имени сайта.
+    Runs,
+    /// Просмотрщик PDF не открывается в `sandbox`, а скрипты документа до
+    /// страниц сайта не достают.
+    Pdf,
+    Shows,
+}
+
+/// Тип неизвестен или неоднозначен (`a/b, text/html`) — как страница.
+fn opened(kind: &[u8]) -> Opened {
+    let name = kind.split(|&b| b == b';').next().unwrap_or(kind).trim_ascii();
+    let is = |t: &[u8]| name.eq_ignore_ascii_case(t);
+    let starts = |t: &[u8]| name.get(..t.len()).is_some_and(|n| n.eq_ignore_ascii_case(t));
+    let xml = name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(b"xml");
+    if is(b"application/pdf") && !kind.contains(&b',') {
+        return Opened::Pdf;
+    }
+    let runs = kind.contains(&b',')
+        || !name.contains(&b'/')
+        || xml
+        || is(b"text/html")
+        || is(b"text/xsl")
+        || starts(b"multipart/");
+    if runs { Opened::Runs } else { Opened::Shows }
+}
+
+/// Файл прислал посетитель, а откроется он на домене сайта: страница или SVG
+/// со скриптом прочли бы cookie и действовали от имени того, кто открыл. Такие
+/// — только скачать, всё остальное — в `sandbox`, а тип браузер не угадывает.
+/// Политика программы остаётся: браузер соблюдает обе.
+fn guard(extra: &mut Vec<u8>, kind: &[u8], disposition: Option<&[u8]>) {
+    extra.extend_from_slice(b"X-Content-Type-Options: nosniff\r\n");
+    let opened = opened(kind);
+    if opened != Opened::Pdf {
+        extra.extend_from_slice(b"Content-Security-Policy: sandbox\r\n");
+    }
+    let given = disposition.unwrap_or(b"");
+    let end = given.iter().position(|&b| b == b';').unwrap_or(given.len());
+    if opened == Opened::Runs {
+        extra.extend_from_slice(b"Content-Disposition: attachment");
+        extra.extend_from_slice(&given[end..]);
+        extra.extend_from_slice(b"\r\n");
+    } else if disposition.is_some() {
+        extra.extend_from_slice(b"Content-Disposition: ");
+        extra.extend_from_slice(given);
+        extra.extend_from_slice(b"\r\n");
+    }
+}
+
 /// Ответ клиенту без `Connection`: поля программы (`Content-Disposition`,
 /// `Set-Cookie`, `Cache-Control`, свой `Content-Type`) и файл; файла нет — 404.
-/// `asked` — заголовок запроса клиента.
+/// `asked` — заголовок запроса клиента; `sandbox` — браузер файл не исполняет
+/// ([`guard`]).
 pub(crate) fn answer<F>(
     request: &Request,
     asked: &[u8],
     response: &Response,
     head: &[u8],
     found: Option<Found<F>>,
+    sandbox: bool,
 ) -> Send<F> {
     let Some(found) = found else {
         let mut head =
@@ -75,7 +129,19 @@ pub(crate) fn answer<F>(
     };
     let mut extra = Vec::new();
     let mut name = None;
+    let (mut kinds, mut kind, mut disposition) = (0, None, None);
     for (n, v) in response.fields(head) {
+        if n.eq_ignore_ascii_case(b"content-type") {
+            kinds += 1;
+            kind = Some(v.trim_ascii());
+        }
+        if sandbox && n.eq_ignore_ascii_case(b"content-disposition") {
+            disposition = Some(v.trim_ascii());
+            continue;
+        }
+        if sandbox && n.eq_ignore_ascii_case(b"x-content-type-options") {
+            continue;
+        }
         if n.eq_ignore_ascii_case(HEADER) {
             name = redirect_path(v.trim_ascii());
         }
@@ -86,12 +152,21 @@ pub(crate) fn answer<F>(
             extra.extend_from_slice(b"\r\n");
         }
     }
+    let name = name.as_deref().unwrap_or("");
+    if sandbox {
+        let kind = match kinds {
+            0 => files::content_type(name).as_bytes(),
+            1 => kind.unwrap_or(b""),
+            _ => b"",
+        };
+        guard(&mut extra, kind, disposition);
+    }
     let asset = files::Asset {
-        name: name.as_deref().unwrap_or(""),
+        name,
         len: found.len,
         etag: &found.etag,
         encoding: None,
-        vary: false,
+        vary: 0,
         // Программа проверила доступ этого клиента: общий кэш хранить не
         // должен, если она не сказала иного.
         cache_control: "private, no-cache",
@@ -131,14 +206,18 @@ mod tests {
     }
 
     fn ask(fields: &str, answered: &str) -> (String, Option<Range<u64>>) {
+        open("a.pdf", fields, answered, true)
+    }
+
+    fn open(file: &str, fields: &str, answered: &str, sandbox: bool) -> (String, Option<Range<u64>>) {
         let asked = alloc::format!("GET /d HTTP/1.1\r\nHost: a\r\n{fields}\r\n");
         let request = wsos_http1::parse_request(asked.as_bytes()).unwrap();
         let head = alloc::format!(
-            "HTTP/1.1 200 OK\r\nX-Accel-Redirect: /files/%61.pdf\r\n{answered}Content-Length: 0\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nX-Accel-Redirect: /files/{file}\r\n{answered}Content-Length: 0\r\n\r\n"
         );
         let response = wsos_http1::parse_response(head.as_bytes(), request.method).unwrap();
         let path = path(&response, head.as_bytes()).flatten();
-        assert_eq!(path.as_deref(), Some("/files/a.pdf"));
+        assert_eq!(path, Some(alloc::format!("/files/{file}")));
         let found = Found {
             file: (),
             len: 100,
@@ -150,6 +229,7 @@ mod tests {
             &response,
             head.as_bytes(),
             Some(found),
+            sandbox,
         );
         (
             String::from_utf8(sent.head).unwrap(),
@@ -181,9 +261,55 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_a_visitor_does_not_run() {
+        const SANDBOX: &str = "Content-Security-Policy: sandbox\r\n";
+        const SAVE: &str = "Content-Disposition: attachment";
+        for (file, answered, sandbox, save) in [
+            ("a.html", "", true, true),
+            ("a.svg", "", true, true),
+            ("a.xhtml", "", true, true),
+            ("a.xml", "", true, true),
+            ("a.jpg", "", true, false),
+            ("a.mp4", "", true, false),
+            ("a.bin", "", true, false),
+            ("a.pdf", "", false, false),
+            // Тип называет программа, а ей — посетитель.
+            ("a.jpg", "Content-Type: TEXT/HTML; charset=utf-8\r\n", true, true),
+            ("a.jpg", "Content-Type: application/atom+xml\r\n", true, true),
+            ("a.pdf", "Content-Type: application/pdf, text/html\r\n", true, true),
+            ("a.pdf", "Content-Type: application/pdf\r\nContent-Type: text/html\r\n", true, true),
+            ("a.jpg", "Content-Type: \r\n", true, true),
+            ("a.html", "Content-Type: text/plain\r\n", true, false),
+        ] {
+            let (head, _) = open(file, "", answered, true);
+            assert_eq!(head.contains(SANDBOX), sandbox, "{file} {answered}: {head}");
+            assert_eq!(head.contains(SAVE), save, "{file} {answered}: {head}");
+            assert!(head.contains("X-Content-Type-Options: nosniff\r\n"), "{head}");
+            let (head, _) = open(file, "", answered, false);
+            assert!(!head.contains(SANDBOX) && !head.contains(SAVE) && !head.contains("nosniff"), "{head}");
+        }
+    }
+
+    #[test]
+    fn the_name_for_saving_stays() {
+        let inline = "Content-Disposition: inline; filename=\"b.html\"\r\n";
+        let (head, _) = open("a.html", "", inline, true);
+        assert!(head.contains("Content-Disposition: attachment; filename=\"b.html\"\r\n"), "{head}");
+        assert_eq!(head.matches("Content-Disposition").count(), 1);
+        let (head, _) = open("a.jpg", "", inline, true);
+        assert!(head.contains(inline), "{head}");
+        let (head, _) = open("a.html", "", inline, false);
+        assert!(head.contains(inline), "{head}");
+        let own = "Content-Security-Policy: default-src 'none'\r\nX-Content-Type-Options: x\r\n";
+        let (head, _) = open("a.jpg", "", own, true);
+        assert_eq!(head.matches("Content-Security-Policy").count(), 2, "{head}");
+        assert_eq!(head.matches("X-Content-Type-Options").count(), 1, "{head}");
+    }
+
+    #[test]
     fn own_type_and_cache_control_win() {
         let (head, _) = ask("", "Content-Type: text/x\r\nCache-Control: public\r\n");
-        assert_eq!(head.matches("Content-Type").count(), 1);
+        assert_eq!(head.matches("\r\nContent-Type:").count(), 1);
         assert!(head.contains("Content-Type: text/x\r\n"));
         assert!(head.contains("Cache-Control: public\r\n") && !head.contains("private"));
     }

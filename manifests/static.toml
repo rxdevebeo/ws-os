@@ -52,3 +52,15 @@ expires = "1h"
 server_name = ["mixed.test"]
 root = "/app/public"
 try_files = "$uri $uri.html $uri/ @app"
+
+# Страницы ошибок входной точки.
+[server.pages]
+server_name = ["pages.test"]
+proxy_pass = "app"
+proxy_read_timeout = "1s"
+error_page = ["502 503 504 /app/public/down.html", "429 /app/public/busy.html"]
+
+[location.pages-limited]
+server = "pages"
+path = "/limited"
+limit_req = "rate=1r/m burst=1 nodelay"

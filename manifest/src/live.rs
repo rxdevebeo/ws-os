@@ -86,6 +86,8 @@ impl Manifest {
             release_epoch: _,
             release_target: _,
             wsos: _,
+            // Только для сборки выпуска.
+            precompress: _,
             // Только для первой загрузки.
             ssh_keys: _,
         } = self;

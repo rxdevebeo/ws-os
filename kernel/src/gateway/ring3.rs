@@ -305,7 +305,7 @@ pub fn transfer(
     let file = file.as_ref();
     let socket = match file.map(|f| &f.kind) {
         Some(files::FileKind::Socket(socket)) => Some(socket),
-        // Файл выпуска: процесс считает его тег.
+        // Файл выпуска: процесс считает его тег и шлёт страницы ошибок.
         Some(files::FileKind::Data(files::Data::Asset(_))) if read => None,
         _ => return Some(-EBADF),
     };
@@ -1472,9 +1472,8 @@ fn install_file(proc: &Process, kind: files::FileKind) -> Result<u32, i64> {
 
 /// Ищет файл выпуска для пути запроса.
 fn asset(proc: &Process, ask: &AssetAsk<'_>, buf: &mut [u8]) -> (i64, usize) {
-    let files = crate::apps::get()
-        .and_then(|m| m.servers.get(ask.server as usize))
-        .and_then(|s| {
+    let server = crate::apps::get().and_then(|m| m.servers.get(ask.server as usize));
+    let files = server.and_then(|s| {
             let own = ask.location.and_then(|l| s.locations.get(l as usize));
             let own = own.and_then(|l| l.directives.action.as_ref());
             match own.or(s.directives.action.as_ref()) {
@@ -1482,10 +1481,16 @@ fn asset(proc: &Process, ask: &AssetAsk<'_>, buf: &mut [u8]) -> (i64, usize) {
                 _ => None,
             }
         });
-    // Манифест уже другой: процесс ещё не перечитал его.
-    let found = files.map_or(Lookup::Status(503), |f| {
-        crate::assets::find(f, ask.path, ask.accepted)
+    let page = server.filter(|_| ask.page != 0).and_then(|s| {
+        let location = ask.location.map(|l| l as usize).filter(|&l| l < s.locations.len());
+        wsos_manifest::files::error_page(s.route_of(location).error_page, ask.page)
     });
+    // Манифест уже другой: процесс ещё не перечитал его.
+    let found = match (page, files) {
+        (Some(page), _) => crate::assets::page(page),
+        (None, Some(f)) if ask.page == 0 => crate::assets::find(f, ask.path, ask.accepted),
+        _ => Lookup::Status(503),
+    };
     let mut p = Put::new(buf);
     match found {
         Lookup::File(asset) => {
@@ -1668,6 +1673,15 @@ fn finish(client: &Client, report: &Report) -> i64 {
         // За балансировщиком — клиент, которого назвал он, а не сам он.
         let from = request.trace.client().unwrap_or(client.peer);
         crate::swap::answered(request.target, from, error);
+        if report.login_failed {
+            // Имя программы — на счёт её решений: захваченная не отрежет всех
+            // своих посетителей.
+            let manifest = crate::apps::get();
+            let program = manifest.as_ref().and_then(|m| m.programs.iter().find(|p| p.port == Some(request.target)));
+            if let Some(program) = program {
+                crate::net::filter::signal_from(from, crate::net::filter::Signal::LoginFailed, Some(&program.process.name));
+            }
+        }
     }
     let mut tight = false;
     if let Some((mut flight, instance)) = request.admitted.take() {

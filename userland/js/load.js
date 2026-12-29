@@ -14,6 +14,13 @@
 //                      апстрима; 0 — выключить)
 //   GET /stats         счётчики приложения
 //   GET /headers       заголовки запроса, как их видит приложение (JSON)
+//   POST /login        200, если тело — right; иначе, как и на GET, 401
+//   GET /verify         проверка входа по cookie who: имя — 200 и Remote-User, без неё — 302, broken — 500
+//   /closed/            метод и Remote-User, каким его видит приложение
+//   GET /public/ИМЯ     страница без разрешения кэшу: общая или, с cookie who, личная;
+//                      private и cookie — ответы, которые сами себя так называют
+//   POST /upload/ИМЯ    байт тела и сколько мс приложение его ждало
+//   GET /session/      Cookie, каким его видит приложение, и новая cookie sid
 //   POST /echo         тело запроса обратно (длина и SHA-256)
 //   POST /sink         читает тело и отвечает его длиной (загрузка на стенде)
 //   GET /churn         мусор на каждый запрос: сборка мусора под нагрузкой
@@ -63,6 +70,12 @@ const asset = (kb) => {
   }
   return assets.get(kb);
 };
+// WebSocket, которым при SIGTERM прощаются кодом 1012 (/ws?bye).
+const farewell = new Set();
+const goodbye = () => {
+  for (const ws of farewell) ws.close(1012, "restart");
+  setTimeout(() => process.exit(0), 500);
+};
 const server = Bun.serve({
   // Порт экземпляра задаёт ядро (манифест: port + номер экземпляра).
   port: Number(process.env.PORT ?? 3000),
@@ -70,6 +83,10 @@ const server = Bun.serve({
   websocket: {
     open(ws) {
       ws.send("hello");
+      if (ws.data?.bye) {
+        if (farewell.size === 0) process.once("SIGTERM", goodbye);
+        farewell.add(ws);
+      }
     },
     message(ws, msg) {
       ws.send(msg);
@@ -78,7 +95,7 @@ const server = Bun.serve({
   async fetch(req, srv) {
     const url = new URL(req.url);
     if (url.pathname === "/ws") {
-      if (srv.upgrade(req)) return;
+      if (srv.upgrade(req, { data: { bye: url.searchParams.has("bye") } })) return;
       return new Response("upgrade failed\n", { status: 426 });
     }
     const ms = Math.min(Number(url.searchParams.get("ms") ?? 0) || 0, 600_000);
@@ -279,6 +296,50 @@ const server = Bun.serve({
       for (let i = 0; i < 2000; i++) list.push({ id: i, name: `item ${i}`, tags: [i, i + 1] });
       const buffer = new Uint8Array(2 << 20).fill(hits & 255);
       return new Response(`${JSON.stringify(list).length} ${buffer[hits % buffer.length]}\n`);
+    }
+    if (url.pathname.startsWith("/public/")) {
+      if (broken) return new Response("oops\n", { status: 500 });
+      const who = /(?:^|; )who=(\w+)/.exec(req.headers.get("cookie") ?? "")?.[1];
+      const text = who ? `hello ${who}\n` : `page ${++cached} ${"x".repeat(40000)}\n`;
+      const headers = { "content-type": "text/html" };
+      if (url.pathname.endsWith("/private")) headers["cache-control"] = "private";
+      if (url.pathname.endsWith("/cookie")) headers["set-cookie"] = "sid=1";
+      if (!url.pathname.endsWith("/stream")) return new Response(text, { headers });
+      // Длина неизвестна: тело — chunked, как у PHP и CMS.
+      const parts = [text.slice(0, 7), text.slice(7)];
+      const body = new ReadableStream({
+        async pull(c) {
+          await Bun.sleep(20);
+          parts.length ? c.enqueue(new TextEncoder().encode(parts.shift())) : c.close();
+        },
+      });
+      return new Response(body, { headers });
+    }
+    if (url.pathname.startsWith("/upload/")) {
+      const start = performance.now();
+      const size = (await req.arrayBuffer()).byteLength;
+      return new Response(`${size} ${Math.round(performance.now() - start)}\n`);
+    }
+    if (url.pathname === "/verify") {
+      const who = /(?:^|; )who=(\w+)/.exec(req.headers.get("cookie") ?? "")?.[1];
+      if (who === "broken") return new Response("oops\n", { status: 500 });
+      if (who === "exit") process.exit(1);
+      if (who) return new Response("ok\n", { headers: { "remote-user": who, "set-cookie": `who=${who}` } });
+      const back = encodeURIComponent(`${req.headers.get("x-original-method")} ${req.headers.get("x-original-url")}`);
+      return new Response("no\n", { status: 302, headers: { location: `/login?back=${back}` } });
+    }
+    if (url.pathname.startsWith("/closed/")) {
+      const seen = `${req.method} ${req.headers.get("remote-user") ?? "nobody"} ${(await req.text()).length}\n`;
+      return new Response(seen, { headers: { "cache-control": "public, max-age=60" } });
+    }
+    if (url.pathname.startsWith("/session/")) {
+      const headers = new Headers({ "cache-control": "max-age=60" });
+      if (url.searchParams.has("set")) headers.append("set-cookie", "sid=new; Domain=blog.test; Path=/session; SameSite=Lax");
+      return new Response(`${req.headers.get("cookie") ?? "none"}\n`, { headers });
+    }
+    if (url.pathname === "/login") {
+      const ok = (await req.text()) === "right";
+      return new Response(ok ? "welcome\n" : "who are you\n", { status: ok ? 200 : 401 });
     }
     if (url.pathname === "/echo") {
       const body = new Uint8Array(await req.arrayBuffer());

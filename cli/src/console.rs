@@ -695,7 +695,7 @@ pub fn deploy(host: &str, d: &Deploy) -> Result<(), String> {
     if let Some(url) = d.check {
         can_check(url)?;
     }
-    let layer = bundle::app_layer(d.app)?;
+    let layer = bundle::app_layer(d.app, &new)?;
     let components = crate::components::app(&layer)?;
     if let Some(dir) = &d.tested {
         let app = crate::tested::app_hash(&layer);

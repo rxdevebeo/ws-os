@@ -339,6 +339,8 @@ mod tests {
             deadline_unix_ms: Some(u64::MAX),
             keep_alive: true,
             http11: true,
+            cut: &[],
+            extra: b"",
         };
         let trace = crate::TraceContext {
             parent: [b'a'; 55],

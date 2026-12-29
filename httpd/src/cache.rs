@@ -25,7 +25,7 @@ use wsos_gateway::{BODY_CHUNK, Metric};
 use wsos_gateway::ring3::{CacheState, MAX_BUF, Op, PAGE, Purging, Put, Settings};
 use wsos_http1::{Body, Method, Request, Response};
 use wsos_httpd::local::Local;
-use wsos_respcache::directives::{accepted, freshness, understood};
+use wsos_respcache::directives::{accepted, freshness, spare, understood};
 use wsos_respcache::{Cache, Config, Fill, Freshness, Insert, Key, Lookup, Purge};
 
 /// Наибольший кусок тела: столько ядро берёт за одну запись, а куча держит в
@@ -199,6 +199,9 @@ fn wake(hash: u64) {
 pub struct Ask {
     address: Key,
     accepted: u8,
+    /// Сколько секунд ответ годится вместо ошибки по воле владельца
+    /// (`stale_on_error`); 0 — как разрешила программа.
+    spare: u32,
 }
 
 /// Ключ запроса, если запрос может быть отдан из кэша: `GET` или `HEAD` без
@@ -216,6 +219,7 @@ pub fn key(
     proto: &[u8],
     upstream: u16,
     epoch: u32,
+    stale_on_error: u32,
 ) -> Option<Ask> {
     let seed = CACHE.get().as_ref()?.seed;
     // `Range` — мимо кэша: ответ 206 хранить нельзя, а пометка «мимо
@@ -236,7 +240,15 @@ pub fn key(
     // Порт и поколение — десятичными цифрами и `|` в начале: `Key::new` приводит байты
     // имени к нижнему регистру (двоичный порт `0x41..` совпал бы с `0x61..`),
     // а `Host` клиента идёт после неизменной части и границу не сдвинет.
-    let mut host = Vec::with_capacity(6 + proto.len() + 3 + 64);
+    // Посетитель с cookie копии на случай ошибки не оставляет и не получает.
+    // Адреса у них с остальными разные: иначе его ответ, который хранить
+    // нельзя, помечал бы адрес «мимо кэша» и для них.
+    let known = request.fields(head).any(|(n, v)| n.eq_ignore_ascii_case(b"cookie") && !v.is_empty());
+    let spare = if known { 0 } else { stale_on_error };
+    let mut host = Vec::with_capacity(7 + proto.len() + 3 + 64);
+    if spare != 0 {
+        host.push(b'!');
+    }
     push_decimal(&mut host, upstream.into());
     host.push(b'.');
     push_decimal(&mut host, generation);
@@ -247,6 +259,7 @@ pub fn key(
     Some(Ask {
         address: Key::new(seed, upstream, &host, request.target(head)),
         accepted: accepted?,
+        spare,
     })
 }
 
@@ -287,6 +300,7 @@ pub struct FillGuard {
     fill: Option<Fill>,
     key: Key,
     accepted: u8,
+    spare: u32,
 }
 
 impl Drop for FillGuard {
@@ -337,7 +351,21 @@ impl wsos_gateway::Fill for FillGuard {
         }
         let max_stale_s = CACHE.get().as_ref()?.max_stale_s;
         let fresh = freshness(response.status, response.fields(head), max_stale_s);
-        let (Body::Length(n), Some(fresh)) = (response.body, fresh) else {
+        let length = match response.body {
+            Body::Length(n) => Some(n),
+            _ => None,
+        };
+        let fresh = match fresh.filter(|_| length.is_some()) {
+            Some(fresh) => Some(Freshness {
+                sie_s: fresh.sie_s.max(self.spare),
+                ..fresh
+            }),
+            None if self.spare != 0 && response.body != Body::UntilClose => {
+                spare(response.status, response.fields(head), self.spare)
+            }
+            None => None,
+        };
+        let Some(fresh) = fresh else {
             self.pass();
             return None;
         };
@@ -354,11 +382,18 @@ impl wsos_gateway::Fill for FillGuard {
             self.key = with(|c| (split(c), Vec::new()))?;
             wake(address);
         }
+        // Копию на случай ошибки одновременные запросы не ждут: им она не ответ.
+        if fresh.ttl_s == 0
+            && let Some(fill) = self.fill.as_ref()
+        {
+            with(|c| (c.cache.pass(fill, clock::now_us()), Vec::new()));
+            wake(fill.hash());
+        }
         let mut stored_head = Vec::new();
         response.write_stored_traced(head, traced, &mut stored_head);
         let owner = self.key.owner();
         let (config, stored) = with(|c| ((c.cache.config(), c.cache.owned(owner).1), Vec::new()))?;
-        let body = usize::try_from(n).ok()?;
+        let body = usize::try_from(length.unwrap_or(0)).ok()?;
         let pages = pages(&self.key, stored_head.len(), body)?;
         if pages > config.max_object_frames {
             self.pass();
@@ -380,13 +415,14 @@ impl wsos_gateway::Fill for FillGuard {
             piece: 0,
             left: body,
             fresh,
+            open: length.is_none(),
         })
     }
 
     /// Сохраняет полностью полученный ответ.
-    fn store(self, capture: Capture) {
+    fn store(self, mut capture: Capture) {
         let Some(fill) = &self.fill else { return };
-        if capture.left != 0 {
+        if capture.left != 0 || !capture.close(&self.key) {
             return;
         }
         let pages = capture.stored.pages;
@@ -422,10 +458,67 @@ pub struct Capture {
     piece: usize,
     left: usize,
     fresh: Freshness,
+    /// Длина тела неизвестна (chunked): куски добавляются по мере прихода.
+    open: bool,
+}
+
+impl Capture {
+    /// Место ещё под один кусок тела неизвестной длины: в пределах наибольшего
+    /// ответа и бюджета, без запаса сверх него.
+    fn extend(&mut self) -> bool {
+        const MORE: usize = PIECE / 4;
+        let more = MORE / PAGE;
+        let Some(config) = with(|c| (c.cache.config(), Vec::new())) else {
+            return false;
+        };
+        if self.stored.pages + more > config.max_object_frames || *IN_USE.get() + more > config.frames {
+            count(Metric::CacheRejected);
+            return false;
+        }
+        self.stored.pages += more;
+        *IN_USE.get() += more;
+        hold(self.stored.owner, |held| held + more);
+        self.stored.body.push(Vec::with_capacity(MORE));
+        true
+    }
+
+    /// Дописывает длину тела, которое пришло без неё.
+    fn close(&mut self, key: &Key) -> bool {
+        if !self.open {
+            return true;
+        }
+        let body: usize = self.stored.body.iter().map(Vec::len).sum();
+        self.stored.head.extend_from_slice(b"Content-Length: ");
+        push_decimal(&mut self.stored.head, body as u64);
+        self.stored.head.extend_from_slice(b"\r\n");
+        // Дописанная строка могла занять ещё страницу: место под неё уже есть
+        // в последнем куске или берётся тут.
+        let need = pages(key, self.stored.head.len(), 0).unwrap_or(usize::MAX);
+        need <= self.stored.pages || self.extend()
+    }
 }
 
 impl wsos_gateway::Capture for Capture {
     fn push(&mut self, mut data: &[u8]) {
+        if self.open {
+            while !data.is_empty() && self.left == 0 {
+                let room = self.stored.body.last().map_or(0, |p| p.capacity() - p.len());
+                if room == 0 {
+                    // Не поместился: `left` не ноль — ответ не сохранится.
+                    if !self.extend() {
+                        self.stored.body = Vec::new();
+                        self.left = 1;
+                    }
+                    continue;
+                }
+                let n = data.len().min(room);
+                if let Some(piece) = self.stored.body.last_mut() {
+                    piece.extend_from_slice(&data[..n]);
+                }
+                data = &data[n..];
+            }
+            return;
+        }
         data = &data[..data.len().min(self.left)];
         self.left -= data.len();
         while let Some(piece) = self.stored.body.get_mut(self.piece) {
@@ -538,6 +631,7 @@ pub async fn lookup(ask: &Ask, deadline_us: u64, refresh: impl FnOnce(FillGuard)
             fill: Some(fill),
             key: key.clone(),
             accepted: ask.accepted,
+            spare: ask.spare,
         };
         match found {
             Lookup::Hit { value, age_s } => {

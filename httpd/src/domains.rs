@@ -16,8 +16,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::net::IpAddr;
+use wsos_gateway::auth::{self, Identity, Verdict};
+use wsos_gateway::neighbours::Neighbours;
 use wsos_gateway::ring3::Op;
-use wsos_gateway::{FileReply, Metric, Proxy, Scheme};
+use wsos_gateway::sessions::Sessions;
+use wsos_gateway::{FileReply, Metric, Proxy, Scheme, origin};
 use wsos_http1::{Body, Method, Request};
 use wsos_httpd::local::Local;
 use wsos_manifest::files::{Expires, Last};
@@ -53,6 +56,7 @@ fn block(server: usize, location: Option<usize>) -> u32 {
 /// Решение для запроса.
 pub async fn decide(
     state: &State,
+    port: u16,
     request: &Request,
     head: &[u8],
     scheme: Scheme<'_>,
@@ -84,8 +88,8 @@ pub async fn decide(
     // Сервер с `ssl_certificate = "off"` по HTTPS на этой машине не отвечает:
     // клиент получил бы его страницы с чужим сертификатом.
     let misdirected = match scheme {
-        Scheme::Tls(_) if srv.certificate == Certificate::Off => true,
-        Scheme::Tls(Some(sni)) => names.select(Some(sni)) != Some(s),
+        Scheme::Tls(..) if srv.certificate == Certificate::Off => true,
+        Scheme::Tls(Some(sni), _) => names.select(Some(sni)) != Some(s),
         _ => false,
     };
     if misdirected {
@@ -134,6 +138,10 @@ pub async fn decide(
             headers: Vec::new(),
             defaults: Vec::new(),
             neighbours: Default::default(),
+            sessions: Default::default(),
+            identity: Default::default(),
+            stale_on_error: 0,
+            request_buffer: 0,
             hold: None,
         });
     }
@@ -148,6 +156,19 @@ pub async fn decide(
         }
         location.push_str(core::str::from_utf8(target).unwrap_or("/"));
         return redirect(301, &location, &[], request, keep);
+    }
+
+    // Закрытый сайт — только с ключом из его списка. Список сверяется на
+    // каждом запросе: убранный ключ не работает и в открытом соединении. По
+    // HTTP и через балансировщик ключа нет.
+    if !srv.client_keys.is_empty()
+        && !matches!(scheme, Scheme::Tls(_, Some(key)) if srv.client_keys.contains(&key))
+    {
+        count(Metric::DomainForbidden);
+        return Decision::Respond(
+            response(403, "Client Certificate Required", &[], &[], request, false),
+            false,
+        );
     }
 
     // `//имя/…` шлюз и программа поняли бы по-разному (`normalize_path`).
@@ -168,6 +189,18 @@ pub async fn decide(
         );
     };
     let route = srv.route(&path);
+    if let Some(code) = route.location.and_then(|l| srv.locations[l].login_failed)
+        && carries_password(request, head)
+    {
+        state.login_failed.set(Some(code));
+    }
+    let page = request
+        .fields(head)
+        .filter(|(n, _)| n.eq_ignore_ascii_case(b"accept"))
+        .any(|(_, v)| v.windows(9).any(|w| w.eq_ignore_ascii_case(b"text/html")));
+    if page && !route.error_page.is_empty() {
+        state.pages.set(Some((s, route.location)));
+    }
     let own = |f: fn(&wsos_manifest::server::Directives) -> bool| match route.location {
         Some(l) if f(&srv.locations[l].directives) => block(s, Some(l)),
         _ => block(s, None),
@@ -208,6 +241,50 @@ pub async fn decide(
         return Decision::Respond(too_many(request), false);
     }
 
+    let sessions = Sessions { names: route.session_cookies.to_vec(), https };
+    let mut identity = Identity { names: route.auth_headers.to_vec(), lines: Vec::new() };
+    let mut cookies = Vec::new();
+    // До файла и программы, но после лимитов: перебор не грузит программу входа.
+    if let Some((program, path)) = route.auth_request
+        && !matches!(route.action, Action::Return(_))
+    {
+        let mut asked = head.to_vec();
+        sessions.restore(&mut asked);
+        let from = alloc::format!("{client}");
+        let question = auth::question(request, &asked, path, &from, https, &identity.names);
+        let verdict = match m.programs.get(program).and_then(|p| p.port) {
+            Some(to) => crate::auth::ask(port, to, &question, &identity.names).await,
+            None => Verdict::Broken,
+        };
+        match verdict {
+            Verdict::Allow { identity: lines, cookies: set } => {
+                identity.lines = lines;
+                cookies = set;
+                sessions.seal(&mut cookies);
+            }
+            Verdict::Deny { status, mut lines } => {
+                count(Metric::DomainForbidden);
+                sessions.seal(&mut lines);
+                lines.extend_from_slice(b"Cache-Control: no-store\r\n");
+                let out = response(status, reason(status), &lines, route.add_header, request, keep);
+                return respond(out, keep);
+            }
+            Verdict::Broken => {
+                const WHY: &str = "Login Check Failed";
+                let page = match state.pages.get() {
+                    Some(block) => assets::error_page(state, block, 503).await,
+                    None => None,
+                };
+                let bodyless = request.method == Method::Head;
+                let out = match page {
+                    Some(page) => wsos_gateway::write_page(503, WHY, Some(5), keep, bodyless, &page),
+                    None => response(503, WHY, b"Retry-After: 5\r\n", &[], request, keep),
+                };
+                return respond(out, keep);
+            }
+        }
+    }
+
     let program = match route.action {
         Action::Proxy(i) => *i,
         Action::Files(files) => {
@@ -238,6 +315,11 @@ pub async fn decide(
                         .filter(|_| !asset.fallback)
                         .unwrap_or(Expires::Epoch)
                         .cache_control();
+                    // Файл за проверкой входа не хранит общий кэш (CDN).
+                    let expires = match route.auth_request {
+                        Some(_) => expires.replace("public", "private"),
+                        None => expires,
+                    };
                     let mut reply = wsos_gateway::files::reply(
                         request,
                         head,
@@ -301,9 +383,22 @@ pub async fn decide(
     let Some(port) = m.programs.get(program).and_then(|p| p.port) else {
         return Decision::Close;
     };
+    let (below, beside) = state.setup.neighbours(s, program);
+    if route.csrf_protection {
+        let own = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            srv.names.iter().any(|n| n.matches(&name))
+        };
+        if origin::foreign(request, head, https, beside, own) {
+            count(Metric::DomainForbidden);
+            let why = "Cross-Site Request Refused";
+            return respond(response(403, why, &[], route.add_header, request, keep), keep);
+        }
+    }
     Decision::Proxy(Proxy {
         port,
-        cache: route.proxy_cache,
+        // Из кэша ответ ушёл бы и другому посетителю.
+        cache: route.proxy_cache && route.auth_request.is_none(),
         timeout_ms: route.proxy_read_timeout_ms,
         // Без `client_max_body_size` — общий предел, `0` — без предела.
         max_body: match route.client_max_body_size {
@@ -311,12 +406,13 @@ pub async fn decide(
             Some(0) => None,
             Some(n) => Some(n),
         },
-        headers: header_lines(route.add_header),
+        headers: [header_lines(route.add_header), cookies].concat(),
         defaults: security.to_vec(),
-        neighbours: {
-            let (below, beside) = state.setup.neighbours(s, program);
-            wsos_gateway::neighbours::Neighbours { below, beside }
-        },
+        neighbours: Neighbours { below, beside },
+        sessions,
+        identity,
+        stale_on_error: route.stale_on_error_s,
+        request_buffer: route.request_buffer as usize,
         hold: conn,
     })
 }
@@ -376,6 +472,13 @@ pub fn header_lines(headers: &[Header]) -> Vec<u8> {
         out.extend_from_slice(b"\r\n");
     }
     out
+}
+
+/// Запрос может нести пароль: форма или `Authorization`. Первый запрос к
+/// закрытому пути без них тоже получает 401, но это ещё не попытка входа.
+fn carries_password(request: &Request, head: &[u8]) -> bool {
+    !matches!(request.method, Method::Get | Method::Head | Method::Options)
+        || request.fields(head).any(|(n, _)| n.eq_ignore_ascii_case(b"authorization"))
 }
 
 /// Ответ входной точки: короткое тело с причиной (без тела у `HEAD`, 204 и

@@ -221,6 +221,8 @@ struct World {
     #[cfg(test)]
     domain_mode: Option<u8>,
     #[cfg(test)]
+    error_page: Option<&'static [u8]>,
+    #[cfg(test)]
     connect_fail_override: Option<u8>,
     #[cfg(test)]
     acquire_fail_override: Option<u32>,
@@ -1264,6 +1266,11 @@ impl<'w> Env for Sim<'w> {
         self.0.domains
     }
 
+    #[cfg(test)]
+    async fn error_page(&self, _code: u16) -> Option<Vec<u8>> {
+        self.0.error_page.map(<[u8]>::to_vec)
+    }
+
     async fn decide(
         &self,
         request: &Request,
@@ -1302,8 +1309,16 @@ impl<'w> Env for Sim<'w> {
                     headers: b"X-Domain: d\r\n".to_vec(),
                     defaults: b"X-Default: 1\r\n".to_vec(),
                     neighbours: Default::default(),
+                    sessions: Default::default(),
+                    identity: Default::default(),
+                    stale_on_error: 0,
+                    request_buffer: w.below(3) as usize * 40_000,
                     hold: None,
                 }),
+                7 => Decision::Respond(
+                    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                    false,
+                ),
                 6 => Decision::Proxy(Proxy {
                     port: PORT,
                     cache: false,
@@ -1312,6 +1327,10 @@ impl<'w> Env for Sim<'w> {
                     headers: b"X-Domain: d\r\n".to_vec(),
                     defaults: b"X-Default: 1\r\n".to_vec(),
                     neighbours: Default::default(),
+                    sessions: Default::default(),
+                    identity: Default::default(),
+                    stale_on_error: 0,
+                    request_buffer: w.below(3) as usize * 40_000,
                     hold: None,
                 }),
                 _ => Decision::Close,
@@ -1335,6 +1354,10 @@ impl<'w> Env for Sim<'w> {
                     },
                     defaults: b"X-Default: 1\r\nX-Domain: other\r\n".to_vec(),
                     neighbours: Default::default(),
+                    sessions: Default::default(),
+                    identity: Default::default(),
+                    stale_on_error: 0,
+                    request_buffer: w.below(3) as usize * 40_000,
                     hold,
                 })
             }
@@ -1377,6 +1400,7 @@ impl<'w> Env for Sim<'w> {
         _target: u16,
         _h2: bool,
         wait: Wait,
+        _stale_on_error: u32,
     ) -> Option<Found<Vec<Vec<u8>>, SimFill<'w>>> {
         let w = self.0;
         let deadline_us = w.now.get() + wait.header_ms * 1000;
@@ -1887,6 +1911,8 @@ fn world(data: &[u8]) -> World {
         yield_override: None,
         #[cfg(test)]
         domain_mode: None,
+        #[cfg(test)]
+        error_page: None,
         #[cfg(test)]
         connect_fail_override: None,
         #[cfg(test)]
@@ -2541,6 +2567,7 @@ fn terminating_proxy_metadata_rejections_and_client_alive() {
             alpn: Some(b"h2"),
             version: Some("TLSv1.3"),
             conn: 42,
+            client_key: None,
         },
     );
     let mut wire = v2;
@@ -3127,6 +3154,38 @@ fn domain_decisions_headers_and_file_yield() {
     assert!(!out.windows(13).any(|w| w == b"X-Default: 1"));
 }
 
+/// Страница владельца заменяет только короткий ответ входной точки и только у
+/// запроса, чей домен уже выбран.
+#[test]
+fn error_pages_replace_short_answers() {
+    let get = b"GET /d HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let head = b"HEAD /d HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let answer = |request: &'static [u8], mode, up: &'static [u8]| {
+        let (model, _) = driven(request, peer_conn(false), |m| {
+            m.domains = true;
+            m.domain_mode = Some(mode);
+            m.error_page = Some(b"<h1>later</h1>");
+            m.test_response = RefCell::new(Some(up.to_vec()));
+            m.test_response_close = true;
+        });
+        String::from_utf8(client_bytes(&model)).unwrap()
+    };
+    let bad = answer(get, 6, b"nonsense\r\n\r\n");
+    assert!(bad.starts_with("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html"), "{bad}");
+    assert!(bad.contains("Cache-Control: no-store\r\n") && bad.ends_with("\r\n\r\n<h1>later</h1>"), "{bad}");
+    let bad = answer(head, 6, b"nonsense\r\n\r\n");
+    assert!(bad.contains("Content-Length: 14\r\n") && bad.ends_with("\r\n\r\n"), "{bad}");
+    let busy = answer(get, 7, b"");
+    assert!(busy.starts_with("HTTP/1.1 429 ") && busy.contains("Retry-After: 1\r\n"), "{busy}");
+    assert!(busy.ends_with("<h1>later</h1>"), "{busy}");
+    // Ошибка самой программы — её ответ.
+    let own = answer(get, 6, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\n\r\nown");
+    assert!(own.starts_with("HTTP/1.1 503") && own.ends_with("own"), "{own}");
+    // Второй запрос соединения не разобран: чужая страница ему не достаётся.
+    let two = answer(b"GET /d HTTP/1.1\r\nHost: x\r\n\r\nGET /d HTTP/9\r\n\r\n", 2, b"");
+    assert!(two.contains("HTTP/1.1 505 ") && !two.contains("later"), "{two}");
+}
+
 /// «Машина жива» не зависит от программ, сертификатов, тома и кучи: по этому
 /// адресу облако решает, заменять ли машину.
 #[test]
@@ -3223,6 +3282,7 @@ fn fragmented_proxy_headers_and_terminator_guards() {
             alpn: Some(b"h2"),
             version: Some("TLSv1.3"),
             conn: 42,
+            client_key: None,
         },
     );
     let mut wire = v2;

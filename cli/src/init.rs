@@ -439,6 +439,7 @@ impl Answers {
             t.push_str("ssl_certificate = \"acme\"\nssl_redirect = true\n");
         }
         t.push_str("security_headers = true\n");
+        t.push_str("csrf_protection = true             # false in a [location.*] for forms of other sites\n");
         t.push_str(if files { "root = \"/app/public\"\n" } else { "proxy_pass = \"app\"\n" });
     }
 

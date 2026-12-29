@@ -48,6 +48,8 @@ pub struct Chunked {
     name: [u8; NAME_PREFIX],
     /// Тело запроса: и поля, которые входная точка вырезает из заголовка.
     request: bool,
+    /// Трейлеров быть не должно.
+    bare: bool,
 }
 
 /// Сколько первых байт имени трейлера хранится для сверки с запретными.
@@ -91,6 +93,7 @@ impl Chunked {
             in_name: false,
             name: [0; NAME_PREFIX],
             request: false,
+            bare: false,
         }
     }
 
@@ -103,6 +106,12 @@ impl Chunked {
         let mut c = Self::new();
         c.request = true;
         c
+    }
+
+    /// С трейлером — отказ: программе с `auth_headers` он назвал бы вошедшего.
+    pub const fn bare(mut self, bare: bool) -> Self {
+        self.bare = bare;
+        self
     }
 
     pub fn done(&self) -> bool {
@@ -194,7 +203,7 @@ impl Chunked {
                 State::TrailerStart => match b {
                     b'\r' => self.state = State::EndLf,
                     // Имя поля — токен (RFC 9110, 5.1).
-                    _ if !super::is_tchar(b) => return Err(ChunkedError),
+                    _ if self.bare || !super::is_tchar(b) => return Err(ChunkedError),
                     _ => {
                         self.line = 1;
                         self.in_name = true;

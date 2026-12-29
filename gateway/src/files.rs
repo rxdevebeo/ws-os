@@ -86,6 +86,23 @@ pub fn content_type(path: &str) -> &'static str {
 /// предпочтение: `br` меньше.
 pub const ENCODINGS: [(&str, &str); 2] = [(".br", "br"), (".gz", "gzip")];
 
+/// Варианты картинки рядом с ней (`photo.jpg.avif`): окончание имени и тип,
+/// который браузер называет в `Accept`. Берётся самый короткий файл.
+pub const IMAGES: [(&str, &str); 2] = [(".avif", "image/avif"), (".webp", "image/webp")];
+
+/// У картинки `name` могут быть варианты [`IMAGES`].
+pub fn has_images(name: &str) -> bool {
+    let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+    ["jpg", "jpeg", "png"].iter().any(|e| end.eq_ignore_ascii_case(e))
+}
+
+/// Что берёт клиент: [`ENCODINGS`], за ними [`IMAGES`].
+pub type Accepted = [bool; 4];
+
+/// От чего зависит ответ, биты [`Asset::vary`]: `Accept-Encoding` и `Accept`.
+pub const BY_ENCODING: u8 = 1;
+pub const BY_IMAGE: u8 = 2;
+
 /// Вес `q` не ноль; неразборчивый — как ноль: лучше отдать без сжатия.
 fn wanted(params: &[u8]) -> bool {
     params.split(|&b| b == b';').skip(1).all(|p| {
@@ -100,8 +117,25 @@ fn wanted(params: &[u8]) -> bool {
     })
 }
 
+/// Какие варианты файла клиент принимает.
+pub fn accepted(request: &Request, head: &[u8]) -> Accepted {
+    let [br, gzip] = compressions(request, head);
+    // Только названные прямо: `image/*` и `*/*` шлют и те, кто AVIF не знает.
+    let image = |kind: &str| {
+        request
+            .fields(head)
+            .filter(|(n, _)| n.eq_ignore_ascii_case(b"accept"))
+            .flat_map(|(_, v)| v.split(|&b| b == b','))
+            .any(|item| {
+                let name = item.split(|&b| b == b';').next().unwrap_or(item).trim_ascii();
+                name.eq_ignore_ascii_case(kind.as_bytes()) && wanted(item)
+            })
+    };
+    [br, gzip, image(IMAGES[0].1), image(IMAGES[1].1)]
+}
+
 /// Какие из [`ENCODINGS`] клиент принимает.
-pub fn accepted(request: &Request, head: &[u8]) -> [bool; 2] {
+fn compressions(request: &Request, head: &[u8]) -> [bool; 2] {
     let mut named = [None; 2];
     let mut any = false;
     let items = request
@@ -141,8 +175,8 @@ pub struct Asset<'a> {
     pub etag: &'a str,
     /// Выбран сжатый вариант.
     pub encoding: Option<&'static str>,
-    /// Рядом есть сжатые варианты: ответ зависит от `Accept-Encoding`.
-    pub vary: bool,
+    /// Рядом есть варианты: [`BY_ENCODING`], [`BY_IMAGE`].
+    pub vary: u8,
     pub cache_control: &'a str,
 }
 
@@ -291,9 +325,13 @@ pub fn reply(request: &Request, head: &[u8], asset: &Asset, extra: &[u8]) -> Rep
         }
         let _ = write!(w, "ETag: {}\r\n", asset.etag);
     }
-    if asset.vary {
-        let _ = w.write_str("Vary: Accept-Encoding\r\n");
-    }
+    let vary = match (asset.vary & BY_ENCODING != 0, asset.vary & BY_IMAGE != 0) {
+        (false, false) => "",
+        (true, false) => "Vary: Accept-Encoding\r\n",
+        (false, true) => "Vary: Accept\r\n",
+        (true, true) => "Vary: Accept-Encoding, Accept\r\n",
+    };
+    let _ = w.write_str(vary);
     let _ = w.write_str("Accept-Ranges: bytes\r\n");
     if part != Part::Outside {
         out.extend_from_slice(extra);
@@ -329,7 +367,7 @@ mod tests {
             len: 100,
             etag: "\"abc\"",
             encoding: None,
-            vary: true,
+            vary: BY_ENCODING,
             cache_control: "no-cache",
         };
         let r = reply(&request, head.as_bytes(), &asset, extra.as_bytes());
@@ -354,7 +392,7 @@ mod tests {
         let on = |v: &str| {
             let head = format!("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: {v}\r\n\r\n");
             let request = wsos_http1::parse_request(head.as_bytes()).unwrap();
-            accepted(&request, head.as_bytes())
+            compressions(&request, head.as_bytes())
         };
         assert_eq!(on("gzip, deflate, br, zstd"), [true, true]);
         assert_eq!(on("GZIP;q=0.5"), [false, true]);
@@ -365,6 +403,24 @@ mod tests {
         assert_eq!(on("identity"), [false, false]);
         assert_eq!(on("*;q=0"), [false, false]);
         assert_eq!(on(""), [false, false]);
+    }
+
+    #[test]
+    fn images() {
+        let on = |v: &str| {
+            let head = format!("GET / HTTP/1.1\r\nHost: a\r\nAccept: {v}\r\n\r\n");
+            let request = wsos_http1::parse_request(head.as_bytes()).unwrap();
+            let [_, _, avif, webp] = accepted(&request, head.as_bytes());
+            [avif, webp]
+        };
+        assert_eq!(on("image/avif,image/webp,image/apng,*/*;q=0.8"), [true, true]);
+        assert_eq!(on("text/html, Image/WebP;q=0.9"), [false, true]);
+        assert_eq!(on("image/avif;q=0, image/webp"), [false, true]);
+        assert_eq!(on("image/*, */*"), [false, false]);
+        assert!(has_images("/a/b.JPG") && has_images("x.png"));
+        assert!(!has_images("a.svg") && !has_images("jpg") && !has_images("a.jpg.avif"));
+        assert_eq!(content_type("/a/b.jpg.avif"), "image/avif");
+        assert_eq!(content_type("/a/b.jpg.webp"), "image/webp");
     }
 
     #[test]

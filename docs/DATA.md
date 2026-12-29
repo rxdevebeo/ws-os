@@ -282,6 +282,12 @@ files_count = 100000
   The gateway sends it from the disk, with ranges and `ETag`; the program is free
   at once. The kernel opens only the file that the program itself named in this
   answer, so a captured gateway process cannot read the other files.
+- **A file of a visitor does not run as your site.** A page or an SVG with a script
+  would read the cookies of whoever opens it. So the gateway sends HTML, SVG and XML
+  from `/files` only for download, all files except PDF with
+  `Content-Security-Policy: sandbox`, and all with `nosniff`. Pictures in `<img>`,
+  video and PDF work as usual. If the files are your own pages, turn it off with
+  `files_sandbox = false`. A file that the program sends itself is not protected.
 - The gateway accepts bodies up to 64 MiB; raise `client_max_body_size` for larger
   uploads.
 - A page with dozens of pictures can exceed 20 requests per second from one

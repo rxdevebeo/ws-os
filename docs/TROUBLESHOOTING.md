@@ -50,11 +50,14 @@ and job has [its own port](technical/EGRESS.md) there.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
+| 403 `Cross-Site Request Refused` | A page of another site sent the request, and the site has `csrf_protection` | If it is a login or a payment page, [name its path](WEB.md#requests-from-other-sites) |
+| 403 `Client Certificate Required`, or the browser shows `ERR_BAD_SSL_CLIENT_AUTH_CERT` | The site has `ssl_client_keys`, and the client came without a key from the list, over HTTP, or through a load balancer that ends TLS | Import the certificate into the browser and compare its sum with the list. [Login with a client certificate](WEB.md#login-with-a-client-certificate) |
 | 413 | The body is larger than allowed | `client_max_body_size` |
 | 421 | No site with this name | `server_name`, `default_server`, DNS |
 | 429 | Too many requests from one address | `gateway_rate_per_ip`, `limit_req`. All visitors at once: the machine is behind a proxy, set [`trusted_proxies`](WEB.md#behind-a-load-balancer-or-cdn) |
 | 431 | Headers too large, often cookies | Fewer cookies |
 | 502 | The program closed the connection or answered nonsense | Its log; a crash |
+| 503 `Login Check Failed` | The program from `auth_request` is down, slow, or answered something other than 2xx, a redirect, 401, 403 or 429 | Its log. [Login before the program](WEB.md#login-before-the-program) |
 | 503 | No instance is ready, overload or quarantine | `ssh HOST ps`, `ssh HOST quarantine` |
 | 504 | No answer in time | `wsos requests HOST`; `proxy_read_timeout` for long work |
 

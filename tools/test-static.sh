@@ -9,6 +9,9 @@
 #     которая начинается с <?php, — 500;
 #   - ETag и 304, Range (206, 416, If-Range), HEAD, 405;
 #   - готовые .br и .gz по Accept-Encoding, Vary;
+#   - картинка в AVIF и WebP по Accept, самая короткая;
+#   - error_page: 504, 429 и карантин — страница выпуска браузеру, короткий
+#     ответ остальным; ошибка самой программы не подменяется;
 #   - expires, add_header, security_headers, deny;
 #   - try_files: страница одностраничного приложения и программа;
 #   - release live: сразу новые файлы, у неизменённого файла тег прежний;
@@ -49,13 +52,22 @@ let made = "ok";
 try { writeFileSync("/app/public/made.txt", "made at run time"); } catch (e) { made = String(e?.code); }
 Bun.serve({
   port: Number(process.env.PORT ?? 3000),
-  fetch: (req) => req.url.endsWith("/api/broken") ? new Response("<?php \$secret", { headers: { "Content-Type": "text/html" } })
+  fetch: async (req) => req.url.endsWith("/slow") ? (await Bun.sleep(4000), new Response("late"))
+    : req.url.endsWith("/own") ? new Response("own", { status: 503 }) : req.url.endsWith("/api/broken") ? new Response("<?php \$secret", { headers: { "Content-Type": "text/html" } })
     : req.url.endsWith("/api/raw") ? new Response("<?php text") : new Response("app $1 " + req.method + " " + new URL(req.url).pathname + " " + made),
 });
 JS
     echo "<h1>index $1</h1>" >"$p/index.html"
     echo "docs" >"$p/docs/index.html"
     echo "about" >"$p/about.html"
+    echo "<h1>down $1</h1>" >"$p/down.html"
+    echo "<h1>busy</h1>" >"$p/busy.html"
+    # Шлюз байты картинки не разбирает: отличаются они длиной.
+    printf 'JPEG-JPEG-JPEG' >"$p/photo.jpg"
+    printf 'WEBP-WEBP' >"$p/photo.jpg.webp"
+    printf 'AVIF' >"$p/photo.jpg.avif"
+    printf 'PNG' >"$p/icon.png"
+    printf 'AVIF-LONGER' >"$p/icon.png.avif"
     echo "file" >"$p/empty/a.txt"
     echo "кириллица" >"$p/о нас.txt"
     echo "secret" >"$p/.env"
@@ -77,7 +89,7 @@ JS
     echo "$d"
 }
 { read -r base; read -r layer; } < <(tools/rootfs-layers.sh "$rootfs" "$(app v1)")
-export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=manifests/static.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=300 \
+export ROOTFS=$layer BASE=$base SECRETS=$secrets MANIFEST=manifests/static.toml MEMORY=2G CPU=max SMP=2 TIMEOUT=300 WSOS_TRUST_GATEWAY=0 \
     APP_PORT=80 DATA_DISK=$work/data.img RELEASE_DISK=$work/releases.img
 slow=1
 [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]] || slow=8
@@ -182,6 +194,26 @@ st, r, b = ask(js, extra="Accept-Encoding: gzip, deflate, br, zstd\r\n")
 check(".br", r["content-encoding"] == "br" and b == b"BROTLI")
 check("теги вариантов разные", len({h["etag"], g["etag"], r["etag"]}) == 3)
 
+st, h, b = ask("/photo.jpg")
+check("картинка без Accept — исходная, Vary", b == b"JPEG-JPEG-JPEG" and h["content-type"] == "image/jpeg" and h["vary"] == "Accept")
+st, a, b = ask("/photo.jpg", extra="Accept: image/avif,image/webp,*/*;q=0.8\r\n")
+check("AVIF", b == b"AVIF" and a["content-type"] == "image/avif" and a["vary"] == "Accept" and "content-encoding" not in a)
+st, w, b = ask("/photo.jpg", extra="Accept: image/webp,*/*\r\n")
+check("WebP", b == b"WEBP-WEBP" and w["content-type"] == "image/webp")
+check("теги картинок разные", len({h["etag"], a["etag"], w["etag"]}) == 3)
+check("картинка: 304 по своему тегу", ask("/photo.jpg", extra=f"Accept: image/avif\r\nIf-None-Match: {a['etag']}\r\n")[0] == 304)
+check("картинка: Range варианта", ask("/photo.jpg", extra="Accept: image/avif\r\nRange: bytes=0-1\r\n")[2] == b"AV")
+check("вариант длиннее исходной не берётся", ask("/icon.png", extra="Accept: image/avif\r\n")[2] == b"PNG")
+
+browser = "Accept: text/html,*/*;q=0.8\r\n"
+st, h, b = ask("/slow", "pages.test", extra=browser)
+check("error_page: 504 браузеру", (st, b) == (504, b"<h1>down v1</h1>\n") and h["content-type"].startswith("text/html") and h["cache-control"] == "no-store")
+st, h, b = ask("/slow", "pages.test")
+check("error_page: 504 программе — коротко", st == 504 and b == b"Gateway Timeout\n")
+check("error_page: ошибка программы — её ответ", ask("/own", "pages.test", extra=browser)[2] == b"own")
+got = [ask("/limited", "pages.test", extra=browser) for _ in range(3)]
+check("error_page: 429", got[2][0] == 429 and got[2][2] == b"<h1>busy</h1>\n" and got[2][1]["retry-after"] == "1")
+
 st, h, b = ask("/users/7", "spa.test")
 check("spa: незнакомый путь → index.html, no-cache", b == b"<h1>index v1</h1>\n" and h["cache-control"] == "no-cache")
 check("spa: файл с expires", ask("/about.html", "spa.test")[1]["cache-control"] == "public, max-age=3600")
@@ -256,5 +288,12 @@ wait $reader || fail "скачивание оборвано"
 [[ $(cat "$work/result") == same ]] || fail "файл v2 повреждён: $(cat "$work/result")"
 wait_log "swap: generation 1 freed" 30 || fail "память v2 не освобождена: $(grep -a 'swap:' "$log")"
 echo "ok   медленное скачивание пережило подмену, память выпуска освобождена после него"
+# Карантин: страница владельца у сайта, где она задана, иначе без имени системы.
+out=$(console quarantine app </dev/null) || fail "quarantine: $out"
+page() { curl --silent --max-time 20 -w ' %{http_code}' -H "Accept: text/html" -H "Host: $1" "http://127.0.0.1:$port/api/x"; }
+[[ $(page pages.test) == "<h1>down v3</h1>"*" 503" ]] || fail "страница карантина: $(page pages.test)"
+got=$(page site.test)
+[[ $got == *"Under maintenance"*" 503" && $got != *WS-OS* ]] || fail "страница карантина по умолчанию: $got"
+echo "ok   карантин: страница из выпуска, без неё — нейтральная"
 log_lacks "EXCEPTION\|panicked" || fail "ошибка в логе ядра"
 echo "ok   static"

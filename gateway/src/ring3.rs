@@ -10,6 +10,7 @@
 //! экземпляр, запись журнала) ядро держит при соединении клиента, и смерть
 //! процесса освобождает его целиком.
 
+use crate::files::Accepted;
 use crate::{Metric, Outcome, Phase};
 use core::net::{IpAddr, Ipv6Addr};
 use wsos_http1::Method;
@@ -687,6 +688,8 @@ pub struct Report {
     pub suspect: Option<bool>,
     /// Ошибка ли ответ программы — для отката её подмены.
     pub answered: Option<bool>,
+    /// Программа ответила, что пароль неверен (`login_failed` манифеста).
+    pub login_failed: bool,
     /// Код ответа клиенту и дошёл ли ответ — для журнала.
     pub status: Option<(Option<u16>, bool)>,
     /// Фазы: мкс от начала запроса, 0 — не было.
@@ -737,7 +740,7 @@ impl Report {
     pub fn put(&self, p: &mut Put<'_>) {
         p.bytes(&self.counts.0);
         let (us, ok) = self.timed.unwrap_or_default();
-        p.u8(u8::from(self.timed.is_some()) | u8::from(ok) << 1);
+        p.u8(u8::from(self.timed.is_some()) | u8::from(ok) << 1 | u8::from(self.login_failed) << 2);
         p.u64(us);
         let (kind, rtt) = match self.outcome {
             Verdict::Ignore => (0, 0),
@@ -785,6 +788,7 @@ impl Report {
             outcome,
             suspect,
             answered,
+            login_failed: flags & 4 != 0,
             status: (seen & 1 != 0).then_some((
                 (100..600).contains(&code).then_some(code),
                 seen & 2 != 0,
@@ -801,8 +805,10 @@ impl Report {
 pub struct AssetAsk<'a> {
     pub server: u32,
     pub location: Option<u32>,
-    /// Какие сжатия из `files::ENCODINGS` берёт клиент.
-    pub accepted: [bool; 2],
+    /// Какие варианты файла берёт клиент.
+    pub accepted: Accepted,
+    /// Не путь запроса, а страница ошибки блока для этого кода; 0 — путь.
+    pub page: u16,
     pub path: &'a [u8],
 }
 
@@ -812,17 +818,19 @@ impl<'a> AssetAsk<'a> {
     pub fn put(&self, p: &mut Put<'_>) {
         p.u32(self.server);
         p.u32(self.location.map_or(0, |l| l + 1));
-        p.u8(u8::from(self.accepted[0]) | u8::from(self.accepted[1]) << 1);
+        p.u8((0..).zip(self.accepted).fold(0, |bits, (i, on)| bits | u8::from(on) << i));
+        p.u32(self.page.into());
         p.bytes(self.path);
     }
 
     pub fn get(b: &'a [u8]) -> Option<Self> {
         let g = &mut Get(b);
-        let (server, location, accepted) = (g.u32()?, g.u32()?, g.u8()?);
+        let (server, location, accepted, page) = (g.u32()?, g.u32()?, g.u8()?, g.u32()?);
         Some(Self {
             server,
             location: location.checked_sub(1),
-            accepted: [accepted & 1 != 0, accepted & 2 != 0],
+            accepted: core::array::from_fn(|i| accepted >> i & 1 != 0),
+            page: u16::try_from(page).ok()?,
             path: g.0,
         })
     }
@@ -838,8 +846,8 @@ pub enum AssetFound<'a> {
         generation: u32,
         /// Сжатый вариант: номер в `files::ENCODINGS`.
         encoding: Option<u8>,
-        /// Ответ зависит от `Accept-Encoding`.
-        vary: bool,
+        /// От чего зависит ответ (`files::Asset::vary`).
+        vary: u8,
         /// Страница вместо отсутствующего файла.
         fallback: bool,
         /// Имя без окончания сжатого варианта.
@@ -869,7 +877,7 @@ impl<'a> AssetFound<'a> {
                 p.u64(len);
                 p.u32(generation);
                 p.u8(encoding.map_or(0, |e| e + 1));
-                p.u8(u8::from(vary) | u8::from(fallback) << 1);
+                p.u8(vary | u8::from(fallback) << 2);
                 p.u32(name.len() as u32);
                 p.bytes(name);
             }
@@ -897,8 +905,8 @@ impl<'a> AssetFound<'a> {
                     len,
                     generation,
                     encoding: encoding.checked_sub(1),
-                    vary: flags & 1 != 0,
-                    fallback: flags & 2 != 0,
+                    vary: flags & 3,
+                    fallback: flags & 4 != 0,
                     name: g.bytes(name)?,
                 }
             }
@@ -1115,7 +1123,8 @@ mod tests {
         let ask = AssetAsk {
             server: 1,
             location: Some(0),
-            accepted: [false, true],
+            accepted: [false, true, true, false],
+            page: 503,
             path: b"/a",
         };
         let mut p = Put::new(&mut buf);
@@ -1127,7 +1136,7 @@ mod tests {
             len: 1 << 40,
             generation: 2,
             encoding: Some(1),
-            vary: true,
+            vary: 3,
             fallback: false,
             name: b"a.js",
         };

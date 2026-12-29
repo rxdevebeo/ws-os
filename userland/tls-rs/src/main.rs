@@ -41,6 +41,7 @@
 //! протоколом (rapid reset, CONTINUATION, PING и SETTINGS, закрытое окно)
 //! — в `wsos-h2`.
 
+mod access;
 mod shares;
 mod tickets;
 mod toll;
@@ -51,7 +52,7 @@ use rustls::ServerConnection;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert, ServerSessionMemoryCache};
+use rustls::server::{Acceptor, ClientHello, ResolvesServerCert, ServerSessionMemoryCache};
 use rustls::sign::CertifiedKey;
 use shares::{Heap, Owners, Seat, Sites, Sockets, Turn, client_net, wide_net};
 use std::collections::HashMap;
@@ -225,6 +226,9 @@ struct Conn {
     site: Option<usize>,
     /// Место сайта уже спрошено.
     placed: bool,
+    /// До первого сообщения клиента, когда есть закрытые сайты: настройки
+    /// рукопожатия зависят от имени ([`access`]). `tls` до того не начат.
+    hello: Option<Acceptor>,
     tls: ServerConnection,
     ip: IpAddr,
     port: u16,
@@ -444,9 +448,36 @@ fn read_client(c: &mut Conn, buf: &mut [u8]) -> bool {
     true
 }
 
+/// Имя сайта прочитано — рукопожатие идёт с настройками этого сайта. `false` —
+/// закрыть: сообщение клиента не разобралось или не подошло.
+fn greet(c: &mut Conn, access: &access::Access) -> bool {
+    let Some(hello) = c.hello.as_mut() else { return true };
+    let result = match hello.accept() {
+        Ok(None) => return true,
+        Ok(Some(accepted)) => {
+            let config = access.config(accepted.client_hello().server_name());
+            accepted.into_connection(config)
+        }
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(tls) => {
+            c.tls = tls;
+            c.hello = None;
+            true
+        }
+        Err((_, mut alert)) => {
+            let _ = alert.write(&mut c.client);
+            false
+        }
+    }
+}
+
 /// Продвигает соединение, насколько можно без ожидания. `false` — закрыть.
+#[allow(clippy::too_many_arguments)]
 fn progress(
     c: &mut Conn,
+    access: &access::Access,
     cfg: &Config,
     stats: &mut Stats,
     poll: &Poll,
@@ -484,7 +515,11 @@ fn progress(
                 inner: &mut c.client,
                 short: false,
             };
-            match c.tls.read_tls(&mut r) {
+            let read = match c.hello.as_mut() {
+                Some(hello) => hello.read_tls(&mut r),
+                None => c.tls.read_tls(&mut r),
+            };
+            match read {
                 Ok(0) => c.client_eof = true,
                 Ok(_) => {
                     moved = true;
@@ -496,7 +531,11 @@ fn progress(
                 Err(e) if interrupted(&e) => {}
                 Err(_) => return false,
             }
-            if c.tls.process_new_packets().is_err() {
+            if !greet(c, access) {
+                stats.failed += 1;
+                return false;
+            }
+            if c.hello.is_none() && c.tls.process_new_packets().is_err() {
                 // Предупреждение клиенту (если успеет) — и закрыть.
                 let _ = c.tls.write_tls(&mut c.client);
                 if c.handshaking {
@@ -703,6 +742,7 @@ fn proxy_header(c: &Conn, cfg: &Config) -> Vec<u8> {
         alpn: c.tls.alpn_protocol(),
         version,
         conn: c.number,
+        client_key: access::client_key(&c.tls),
     };
     wsos_http1::proxy_v2_tls(
         (c.ip, c.port),
@@ -1143,11 +1183,13 @@ fn load(
 }
 
 /// Имена сайтов с номерами их программ и сколько программ: из файла TLS_SET.
-/// Ядро прежней версии их не пишет — тогда места не делятся.
-fn site_names() -> (wsos_manifest::server::Names, usize) {
+/// Ядро прежней версии их не пишет — тогда места не делятся. И настройки
+/// закрытых сайтов поверх общих `server`.
+fn site_names(server: &Arc<rustls::ServerConfig>) -> ((wsos_manifest::server::Names, usize), access::Access) {
     let text = std::env::var("TLS_SET").ok().and_then(|path| std::fs::read_to_string(path).ok());
     let text = text.map(zeroize::Zeroizing::new);
-    certset::parse_sites(text.as_ref().map_or("", |t| t.as_str()))
+    let text = text.as_ref().map_or("", |t| t.as_str());
+    (certset::parse_sites(text), access::Access::new(text, server))
 }
 
 fn load_with(
@@ -1356,7 +1398,7 @@ fn main() {
         cfg.handshake.as_secs()
     );
 
-    let mut names = site_names();
+    let (mut names, mut access) = site_names(&server);
     let mut sites = Sites {
         conns: cfg.max_conns as usize,
         sockets: cfg.sockets.shared(),
@@ -1385,8 +1427,17 @@ fn main() {
             match load(&provider, &legacy, &tickets) {
                 Ok(c) => {
                     server = c;
-                    names = site_names();
+                    (names, access) = site_names(&server);
                     sites.count = names.1;
+                    // Убранный ключ теряет и открытые соединения.
+                    let mut shut = Vec::new();
+                    for (&id, c) in conns.iter_mut().filter(|(_, c)| c.placed) {
+                        if !c.handshaking && !access.permits(&c.tls) {
+                            c.evicted = true;
+                            shut.push(id);
+                        }
+                    }
+                    later.extend(shut);
                     for c in conns.values_mut().filter(|c| c.placed) {
                         c.site = certset::pick(&names.0, c.tls.server_name());
                     }
@@ -1515,6 +1566,7 @@ fn main() {
                             client: sock,
                             site: None,
                             placed: false,
+                            hello: access.any().then(Acceptor::default),
                             tls,
                             ip,
                             port: addr.port(),
@@ -1619,7 +1671,7 @@ fn main() {
                 }
                 false
             } else {
-                progress(c, &cfg, &mut stats, &poll, &mut owners, id, &mut buf)
+                progress(c, &access, &cfg, &mut stats, &poll, &mut owners, id, &mut buf)
             };
             if let Some((ip, began)) = shaking {
                 let took = began.elapsed();
@@ -1869,6 +1921,7 @@ mod config_tests {
             site: None,
             placed: false,
             client: dummy_client_socket(),
+            hello: None,
             tls,
             ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             port: 50000,

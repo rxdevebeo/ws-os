@@ -22,6 +22,9 @@ pub mod conditional;
 pub mod digest;
 pub mod files;
 pub mod neighbours;
+pub mod origin;
+pub mod auth;
+pub mod sessions;
 pub mod ring3;
 pub mod scan;
 pub use wsos_control::seats;
@@ -228,6 +231,14 @@ pub struct Proxy<H> {
     pub defaults: Vec<u8>,
     /// Серверы других программ на том же домене.
     pub neighbours: neighbours::Neighbours,
+    /// Cookie сеанса, которые браузер хранит под именем `__Host-`.
+    pub sessions: sessions::Sessions,
+    /// Кто вошёл (`auth_request`).
+    pub identity: auth::Identity,
+    /// `stale_on_error`, секунды; 0 — не задан.
+    pub stale_on_error: u32,
+    /// `request_buffer`, байт; 0 — не задан.
+    pub request_buffer: usize,
     /// Место `limit_conn`: держится до конца ответа.
     pub hold: Option<H>,
 }
@@ -404,11 +415,19 @@ pub trait Env {
     fn notice(&self, _target: u16, _request: &Request) -> Option<(Vec<u8>, bool)> {
         None
     }
-    /// Итог запроса к программе `target`: ошибка — её 5xx, 502 или 504.
-    fn answered(&self, _target: u16, _error: bool) {}
+    /// Страница владельца вместо короткого ответа `code` на запрос, для
+    /// которого уже звали [`Self::decide`]; [`QUARANTINE`] — вместо
+    /// [`Self::notice`].
+    fn error_page(&self, _code: u16) -> impl Future<Output = Option<Vec<u8>>> {
+        core::future::ready(None)
+    }
+    /// Итог запроса к программе `target`: код её ответа, если он был, и
+    /// ошибка ли это — её 5xx, 502 или 504.
+    fn answered(&self, _target: u16, _status: Option<u16>, _error: bool) {}
     /// Поиск в кэше; `None` — запрос мимо кэша. Попадание — только у `GET`
     /// и `HEAD` без тела запроса. Ядро само запускает
     /// фоновое обновление устаревшего ответа.
+    #[allow(clippy::too_many_arguments)]
     fn cache_lookup(
         &self,
         request: &Request,
@@ -417,6 +436,7 @@ pub trait Env {
         target: u16,
         h2: bool,
         wait: Wait,
+        stale_on_error: u32,
     ) -> impl Future<Output = Option<Found<Self::Hit, Self::Fill>>>;
     fn hit_head(&self, hit: &Self::Hit, keep: bool) -> Vec<u8>;
     fn hit_body<'a>(&self, hit: &'a Self::Hit) -> impl Iterator<Item = &'a [u8]>;
@@ -493,6 +513,11 @@ pub trait Env {
             sent: 0,
         })
     }
+    /// Берёт (`take`) или возвращает `bytes` общей памяти под тела запросов;
+    /// `false` — столько нет.
+    fn body_memory(&self, _bytes: usize, _take: bool) -> bool {
+        true
+    }
     /// Итог экземпляра: ответ получен (`true`) или ошибка 502–504.
     fn suspect(&self, port: u16, ok: bool);
     /// Сервер программы `target` сам отбрасывает тело, которого она не прочла.
@@ -501,6 +526,11 @@ pub trait Env {
     /// `X-Accel-Redirect` заменяется файлом.
     fn stores(&self, _target: u16) -> bool {
         false
+    }
+    /// Браузер не должен исполнять файлы `/files` программы `target`
+    /// (`files_sandbox`).
+    fn sandboxes(&self, _target: u16) -> bool {
+        true
     }
     /// Файл хранилища программы по пути из её последнего ответа в канале `up`;
     /// `None` — нет такого, ошибка — сейчас не узнать.
@@ -737,8 +767,9 @@ pub enum Scheme<'a> {
     Http,
     /// HTTPS до доверенного балансировщика.
     Https,
-    /// От терминатора этой машины, с именем SNI.
-    Tls(Option<&'a str>),
+    /// От терминатора этой машины: имя SNI и ключ клиента, который
+    /// терминатор проверил (`ssl_client_keys`).
+    Tls(Option<&'a str>, Option<[u8; 32]>),
 }
 
 /// Путь здоровья машины во входной точке (FAILURES С13).
@@ -747,6 +778,27 @@ pub const HEALTH_PATH: &[u8] = b"/.wsos/healthz";
 /// том ответа не меняют: по нему облако решает, заменять ли машину, а замена
 /// ни сайта, ни сертификата не чинит.
 pub const ALIVE_PATH: &[u8] = b"/.wsos/alive";
+
+/// Код карантина для [`Env::error_page`].
+pub const QUARANTINE: u16 = 1;
+
+/// Ответ с ошибкой и страницей владельца; у `HEAD` — без тела.
+pub fn write_page(status: u16, reason: &str, retry: Option<u32>, keep: bool, head: bool, page: &[u8]) -> Vec<u8> {
+    let mut out = alloc::format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
+Content-Length: {}\r\nCache-Control: no-store\r\n",
+        page.len(),
+    );
+    if let Some(secs) = retry {
+        out.push_str(&alloc::format!("Retry-After: {secs}\r\n"));
+    }
+    out.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" });
+    let mut out = out.into_bytes();
+    if !head {
+        out.extend_from_slice(page);
+    }
+    out
+}
 
 /// Соединение целиком: обмены, затем ответ-ошибка, если он положен.
 /// Возвращает код ответа-ошибки (`None` — без него).
@@ -759,9 +811,10 @@ pub async fn run<E: Env, R: Read, W: Write>(
     let mut active = Active {
         trace: None,
         head: false,
+        routed: false,
     };
     let result = serve(env, rd, wr, conn, &mut active).await;
-    let Active { trace, head } = active;
+    let Active { trace, head, routed } = active;
     let mut status_sent = None;
     if let Err(Stop::Error(status, reason, retry)) = result {
         status_sent = Some(status);
@@ -772,11 +825,15 @@ pub async fn run<E: Env, R: Read, W: Write>(
             503 => {}
             _ => env.count(Metric::Rejected),
         }
+        let page = if routed { env.error_page(status).await } else { None };
         let mut out = Vec::new();
-        wsos_http1::write_error(status, reason, retry, &mut out);
+        match &page {
+            Some(page) => out = write_page(status, reason, retry, false, head, page),
+            None => wsos_http1::write_error(status, reason, retry, &mut out),
+        }
         // Ответ на HEAD — без тела (RFC 9110, 9.3.2): иначе его байты
         // клиент принял бы за начало следующего ответа.
-        if head && let Some(end) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+        if head && page.is_none() && let Some(end) = out.windows(4).position(|w| w == b"\r\n\r\n") {
             out.truncate(end + 4);
         }
         tag_response(trace.as_ref().and_then(|t: &E::Trace| t.context()), &mut out);
@@ -833,6 +890,8 @@ impl Site {
     /// Заголовки блока домена — в заголовок ответа.
     fn tag(&self, out: &mut Vec<u8>) {
         self.neighbours.strip(out);
+        neighbours::yield_to(out, &self.headers);
+        self.sessions.seal(out);
         inject(out, 0, &self.headers);
         inject_missing(out, &self.defaults);
     }
@@ -982,6 +1041,13 @@ struct Site {
     headers: Vec<u8>,
     defaults: Vec<u8>,
     neighbours: neighbours::Neighbours,
+    sessions: sessions::Sessions,
+    identity: auth::Identity,
+    /// Сколько секунд прежний ответ годится вместо ошибки; 0 — как разрешила
+    /// программа.
+    stale_on_error: u32,
+    /// Сколько байт тела запроса принять до программы.
+    request_buffer: usize,
     /// Каждая порция тела ответа и запись программе, мс.
     timeout_ms: u64,
     max_body: Option<u64>,
@@ -995,6 +1061,8 @@ pub struct Active<T> {
     pub trace: Option<T>,
     /// Запрос — `HEAD`: ответ без тела.
     pub head: bool,
+    /// Домен запроса уже выбран: у ошибки может быть его страница.
+    pub routed: bool,
 }
 
 /// Обслуживает соединение клиента: запрос за запросом, пока обе стороны
@@ -1018,6 +1086,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
     let mut proto: &'static [u8] = b"http";
     // Имя из SNI (PROXY v2 от терминатора): сервер по нему и по `Host` — один.
     let mut sni: Option<String> = None;
+    let mut client_key: Option<[u8; 32]> = None;
     // TLS закончился на терминаторе этой машины.
     let mut terminated = false;
     let mut buf: Vec<u8> = Vec::new();
@@ -1145,6 +1214,9 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                                 h2 = true;
                                 env.count(Metric::H2Conns);
                             }
+                            client_key =
+                                wsos_http1::proxy_v2_tlv(&buf, n, wsos_http1::PP2_TYPE_CLIENT_KEY)
+                                    .and_then(|r| <[u8; 32]>::try_from(&buf[r]).ok());
                             tls_connection =
                                 wsos_http1::proxy_v2_tlv(&buf, n, wsos_http1::PP2_TYPE_UNIQUE_ID)
                                     .and_then(|r| <[u8; 8]>::try_from(&buf[r]).ok())
@@ -1184,6 +1256,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         }
         from_terminator = false;
         current.head = false;
+        current.routed = false;
         let request =
             wsos_http1::parse_request(&buf[..head_end]).map_err(|r| {
                 let named = (conn.from_proxy && proxy_named.is_none())
@@ -1213,6 +1286,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             return Err(Stop::Error(403, "Forbidden", None));
         }
         current.head = request.method == Method::Head;
+        let routed = &mut current.routed;
         let active = &mut current.trace;
         *active = env.trace(request.method, h2);
         if let (Some(trace), Some(number)) = (active.as_mut(), tls_connection) {
@@ -1297,6 +1371,10 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             headers: Vec::new(),
             defaults: Vec::new(),
             neighbours: Default::default(),
+            sessions: Default::default(),
+            identity: Default::default(),
+            stale_on_error: 0,
+            request_buffer: 0,
             timeout_ms: cfg.response_timeout_ms,
             max_body: cfg.max_body,
             wait: wait(None),
@@ -1304,23 +1382,30 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         let mut use_cache = true;
         let mut _hold = None;
         let target = if env.domains() {
-            match env
+            let decision = env
                 .decide(
                     &request,
                     &buf[..head_end],
                     match (terminated, proto == b"https") {
-                        (true, _) => Scheme::Tls(sni.as_deref()),
+                        (true, _) => Scheme::Tls(sni.as_deref(), client_key),
                         (_, true) => Scheme::Https,
                         _ => Scheme::Http,
                     },
                     client,
                 )
-                .await
-            {
+                .await;
+            *routed = true;
+            match decision {
                 Decision::Close => return Err(Stop::Close),
                 Decision::Respond(mut out, keep) => {
                     // Тело не читалось: `keep` — только у запроса без тела.
                     buf.drain(..head_end);
+                    if response_status(&out) == Some(429)
+                        && let Some(page) = env.error_page(429).await
+                    {
+                        let head = request.method == Method::Head;
+                        out = write_page(429, "Too Many Requests", Some(1), keep, head, &page);
+                    }
                     tag_response(context, &mut out);
                     let result = match write_all(wr, &out).await {
                         Ok(()) => wr.flush().await.map_err(|_| Stop::Close),
@@ -1381,10 +1466,15 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                     continue;
                 }
                 Decision::Proxy(p) => {
+                    p.sessions.restore(&mut buf[..head_end]);
                     site = Site {
                         headers: p.headers,
                         defaults: p.defaults,
                         neighbours: p.neighbours,
+                        sessions: p.sessions,
+                        identity: p.identity,
+                        stale_on_error: p.stale_on_error,
+                        request_buffer: p.request_buffer,
                         timeout_ms: p.timeout_ms.map_or(cfg.response_timeout_ms, u64::from),
                         max_body: p.max_body,
                         wait: wait(p.timeout_ms.map(u64::from)),
@@ -1399,6 +1489,10 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         };
         if let Some((mut out, keep)) = env.notice(target, &request) {
             buf.drain(..head_end);
+            if let Some(page) = env.error_page(QUARANTINE).await {
+                let head = request.method == Method::Head;
+                out = write_page(503, "Service Unavailable", Some(600), keep, head, &page);
+            }
             tag_response(context, &mut out);
             let sent = match write_all(wr, &out).await {
                 Ok(()) => wr.flush().await.map_err(|_| Stop::Close),
@@ -1436,6 +1530,8 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             deadline_unix_ms: site.wait.announced_ms.map(|ms| parsed_unix_ms + ms),
             keep_alive: false,
             http11: true,
+            cut: &site.identity.names,
+            extra: &site.identity.lines,
         };
         let reusable = (request.minor == 1 || request.upstream_11(&up))
             && !request.websocket
@@ -1463,6 +1559,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                 target,
                 h2,
                 site.wait,
+                site.stale_on_error,
             );
             // Ждущий чужой промах по тому же адресу клиент тоже может уйти.
             let found = match select(lookup, env.peer_gone()).await {
@@ -1531,7 +1628,9 @@ pub async fn serve<E: Env, R: Read, W: Write>(
         // Место у программы занимают, когда ей есть что делать: короткое тело
         // сначала приходит целиком, а длинное ждёт клиента в счёт своей доли
         // (`control`), иначе несколько медленных загрузок закрыли бы программу.
-        let upload = !receive_start(env, rd, &mut buf, head_end, &request).await?;
+        let mut room = Room { env, held: 0 };
+        let limit = site.request_buffer;
+        let upload = !receive_start(env, rd, &mut buf, head_end, &request, limit, &mut room).await?;
         let admitted = env.acquire_connected(target, client, upload).await;
         rescue!(&admitted);
         let mut flight = Some(admitted?);
@@ -1581,7 +1680,8 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             Body::Length(n) => usize::try_from(n)
                 .ok()
                 .and_then(|n| head_end.checked_add(n))
-                .filter(|&end| end <= buf.len()),
+                // Длинное тело лежало бы здесь дважды: оно уходит из `buf`.
+                .filter(|&end| end <= buf.len() && end - head_end <= BODY_CHUNK),
             Body::Chunked | Body::UntilClose => None,
         };
         let buffered = replay.filter(|_| reusable);
@@ -1616,7 +1716,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                         });
                     }
                     if matches!(e, Stop::Error(502 | 504, ..)) {
-                        env.answered(target, true);
+                        env.answered(target, None, true);
                     }
                     let failed: Result<(), Stop> = Err(e);
                     rescue!(&failed);
@@ -1649,10 +1749,12 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                     flight: &mut flight,
                     long: &mut long,
                     asked: asked.as_deref(),
+                    sandbox: env.sandboxes(target),
                     send: &mut send,
                     spare: fallback.is_some(),
                     reused,
                     upload,
+                    room: &mut room,
                 },
                 cache.take(),
                 &site,
@@ -1684,7 +1786,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
                 trace.finish(Some(101), true);
             }
             env.count(Metric::WebsocketTotal);
-            env.answered(target, false);
+            env.answered(target, Some(101), false);
             env.tunnel(&upstream, ws.as_ref()).await;
             drop(upstream);
             return Ok(());
@@ -1726,8 +1828,8 @@ pub async fn serve<E: Env, R: Read, W: Write>(
             f.set_outcome(outcome);
         }
         match &result {
-            Ok((_, status)) => env.answered(target, *status >= 500),
-            Err(Stop::Error(502 | 504, ..)) if !cut => env.answered(target, true),
+            Ok((_, status)) => env.answered(target, Some(*status), *status >= 500),
+            Err(Stop::Error(502 | 504, ..)) if !cut => env.answered(target, None, true),
             Err(_) => {}
         }
         drop(long);
@@ -1751,7 +1853,7 @@ pub async fn serve<E: Env, R: Read, W: Write>(
 }
 
 /// Что обмен сообщает вызывающему кроме итога.
-struct Flow<'a, E: Env> {
+struct Flow<'a, 'e, E: Env> {
     /// Задержка до заголовка ответа (ответ получен).
     rtt: &'a mut Option<u64>,
     /// Принят WebSocket (`101`): дальше туннель.
@@ -1770,6 +1872,8 @@ struct Flow<'a, E: Env> {
     long: &'a mut Option<E::Slot>,
     /// Заголовок запроса, если у программы есть хранилище файлов.
     asked: Option<&'a [u8]>,
+    /// Файл из `/files` браузер не исполняет ([`accel::answer`]).
+    sandbox: bool,
     /// Ответ файлом хранилища вместо ответа программы.
     send: &'a mut Option<accel::Send<E::File>>,
     /// Есть прежний ответ из кэша: ошибку программы клиент не увидит.
@@ -1778,18 +1882,55 @@ struct Flow<'a, E: Env> {
     reused: bool,
     /// Запрос допущен, пока его тело ещё шло от клиента.
     upload: bool,
+    /// Память под тело запроса.
+    room: &'a mut Room<'e, E>,
+}
+
+/// Память под тело запроса, которое ждёт своей программы (`request_buffer`),
+/// сверх обычных [`BODY_CHUNK`]. Возвращается вместе с местом.
+struct Room<'a, E: Env> {
+    env: &'a E,
+    held: usize,
+}
+
+impl<E: Env> Room<'_, E> {
+    /// Хватает ли места на `size` байт тела.
+    fn grow(&mut self, size: usize) -> bool {
+        let more = size.saturating_sub(BODY_CHUNK).saturating_sub(self.held);
+        if more > 0 && !self.env.body_memory(more, true) {
+            return false;
+        }
+        self.held += more;
+        true
+    }
+
+    /// Тело ушло программе: место буфера и счёт — обратно.
+    fn free(&mut self, buf: &mut Vec<u8>) {
+        if self.held > 0 {
+            buf.shrink_to(BODY_CHUNK);
+            self.env.body_memory(core::mem::take(&mut self.held), false);
+        }
+    }
+}
+
+impl<E: Env> Drop for Room<'_, E> {
+    fn drop(&mut self) {
+        self.free(&mut Vec::new());
+    }
 }
 
 /// Дочитывает начало тела с известной длиной, пока его ждёт только клиент: до
-/// конца тела или до [`BODY_CHUNK`]. `true` — тело здесь целиком. Клиент с
-/// `Expect` ждёт ответа, а в `chunked` тело может быть беседой с программой:
-/// их начало не ждут.
+/// конца тела, до `limit` или до конца памяти `room`. `true` — тело здесь
+/// целиком. Клиент с `Expect` ждёт ответа, а в `chunked` тело может быть
+/// беседой с программой: их начало не ждут.
 async fn receive_start<E: Env, R: Read>(
     env: &E,
     rd: &mut R,
     buf: &mut Vec<u8>,
     head_end: usize,
     request: &Request,
+    limit: usize,
+    room: &mut Room<'_, E>,
 ) -> Result<bool, Stop> {
     let len = match request.body {
         Body::None => return Ok(true),
@@ -1803,14 +1944,17 @@ async fn receive_start<E: Env, R: Read>(
     };
     let cfg = *env.config();
     let start = env.now_us();
-    let want = len.min(BODY_CHUNK);
+    let want = len.min(limit.max(BODY_CHUNK));
     loop {
         let got = buf.len() - head_end;
         if got >= want || request.expect_continue {
             return Ok(got >= len);
         }
         // Память — по принятому: обещанная длина ничего не стоит клиенту.
-        let more = (want - got).min(got.max(2048));
+        let more = (want - got).min(got.clamp(2048, BODY_CHUNK));
+        if !room.grow(got + more) {
+            return Ok(false);
+        }
         let until = deadline(env, cfg.write_progress_timeout_ms);
         let n = fill_up_to(env, rd, buf, until, more).await?;
         if n == 0 {
@@ -1903,7 +2047,7 @@ async fn stream_request<E: Env, R: Read, W: Write>(
             body_rate(n)?;
         },
         Body::Chunked => {
-            let mut chunked = Chunked::request();
+            let mut chunked = Chunked::request().bare(!site.identity.names.is_empty());
             // Предел тела — по байтам вместе с разметкой chunked.
             let mut sent: u64 = 0;
             loop {
@@ -1954,7 +2098,7 @@ async fn exchange<E: Env, R: Read, W: Write>(
     request: &Request,
     added: &wsos_http1::Upstream<'_>,
     up: &E::Up,
-    flow: &mut Flow<'_, E>,
+    flow: &mut Flow<'_, '_, E>,
     mut cache: Option<E::Fill>,
     site: &Site,
     active: Option<&E::Trace>,
@@ -1976,6 +2120,7 @@ async fn exchange<E: Env, R: Read, W: Write>(
         )
         .await
     };
+    flow.room.free(buf);
     if let Some(flight) = flow.flight.as_mut().filter(|_| flow.upload) {
         flight.received();
     }
@@ -2098,7 +2243,7 @@ async fn exchange<E: Env, R: Read, W: Write>(
             Some(path) => env.stored(up, &path)?,
             None => None,
         };
-        let mut send = accel::answer(request, asked, &response, &ubuf[..end], found);
+        let mut send = accel::answer(request, asked, &response, &ubuf[..end], found, flow.sandbox);
         site.tag(&mut send.head);
         inject(
             &mut send.head,
@@ -2286,10 +2431,17 @@ async fn exchange<E: Env, R: Read, W: Write>(
                     let end = chunked
                         .feed_with(part, |d| data.extend_from_slice(d))
                         .map_err(|_| Stop::Close)?;
+                    if let Some(c) = &mut capture {
+                        c.push(&data);
+                    }
                     write_all(wr, &data).await?;
                     end
                 } else {
-                    let end = chunked.feed(part).map_err(|_| Stop::Close)?;
+                    let end = match &mut capture {
+                        Some(c) => chunked.feed_with(part, |d| c.push(d)),
+                        None => chunked.feed(part),
+                    };
+                    let end = end.map_err(|_| Stop::Close)?;
                     write_all(wr, &part[..end.unwrap_or(got)]).await?;
                     end
                 };

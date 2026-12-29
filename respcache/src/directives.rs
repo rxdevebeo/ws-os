@@ -98,6 +98,51 @@ pub fn understood<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, accept
         .all(|c| c.eq_ignore_ascii_case(b"identity") || coding(c).is_some_and(|b| accepted & b != 0))
 }
 
+/// Сроки копии на случай ошибки (`stale_on_error` манифеста): программа хранить
+/// ответ не разрешала, но владелец сам назвал путь публичным. Копия никогда не
+/// свежая — её отдают только вместо ошибки. Запрос был без cookie и
+/// `Authorization` (проверяет входная точка), а ответ, который сам называет себя
+/// личным, не хранится.
+pub fn spare<'a>(
+    status: u16,
+    fields: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    stale_s: u32,
+) -> Option<Freshness> {
+    if status != 200 {
+        return None;
+    }
+    let mut d = Parsed::default();
+    let mut varies = false;
+    for (name, value) in fields {
+        let is = |n: &[u8]| name.eq_ignore_ascii_case(n);
+        // Поток событий не кончается.
+        let events = is(b"content-type")
+            && value.get(..17).is_some_and(|v| v.eq_ignore_ascii_case(b"text/event-stream"));
+        if is(b"set-cookie") || events {
+            return None;
+        }
+        if is(b"vary") {
+            let encoding = |v: &[u8]| trim(v).eq_ignore_ascii_case(b"accept-encoding");
+            if !value.split(|&b| b == b',').all(encoding) {
+                return None;
+            }
+            varies = true;
+        }
+        varies |= is(b"content-encoding") && !trim(value).eq_ignore_ascii_case(b"identity");
+        if is(b"cache-control") {
+            d.feed(value)?;
+        }
+    }
+    (!d.no_store && !d.private).then_some(Freshness {
+        age_s: 0,
+        ttl_s: 0,
+        swr_s: 0,
+        sie_s: stale_s,
+        strict: false,
+        varies,
+    })
+}
+
 /// Сроки ответа со статусом `status` и полями `fields` (имя, значение без
 /// OWS), если его можно хранить в общем кэше. `max_swr_s` — предел
 /// `stale-while-revalidate` и `stale-if-error`, заданный ядром.

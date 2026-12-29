@@ -244,6 +244,49 @@ pub fn parse_try_files(s: &str) -> Option<(Vec<Try>, Last, Option<String>)> {
     }
 }
 
+/// Страница из выпуска для ответа с ошибкой (`error_page`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorPage {
+    /// Коды ответов входной точки; [`QUARANTINE`] — программа в карантине.
+    pub codes: Vec<u16>,
+    /// Абсолютный путь внутри `/app`.
+    pub file: String,
+}
+
+/// Место карантина среди кодов [`ErrorPage`].
+pub const QUARANTINE: u16 = 1;
+/// Ошибки, которые отвечает сама входная точка вместо программы.
+const PAGE_CODES: [u16; 4] = [429, 502, 503, 504];
+
+/// `error_page`: коды и `quarantine`, последним — файл.
+pub fn parse_error_page(s: &str) -> Option<ErrorPage> {
+    let mut toks: Vec<&str> = s.split_ascii_whitespace().collect();
+    let file = toks.pop()?;
+    let html = file.rsplit_once('.').is_some_and(|(_, end)| end == "html" || end == "htm");
+    if !clean(file) || !file.starts_with("/app/") || hidden(file) || !html {
+        return None;
+    }
+    let mut codes = Vec::new();
+    for t in toks {
+        let code = match t {
+            "quarantine" => QUARANTINE,
+            _ => t.parse().ok().filter(|c| PAGE_CODES.contains(c))?,
+        };
+        if codes.contains(&code) {
+            return None;
+        }
+        codes.push(code);
+    }
+    (!codes.is_empty()).then(|| ErrorPage { codes, file: file.to_string() })
+}
+
+/// Файл страницы для кода. Карантин без своей страницы — как 503.
+pub fn error_page(pages: &[ErrorPage], code: u16) -> Option<&str> {
+    let of = |code| pages.iter().find(|p| p.codes.contains(&code));
+    let page = of(code).or_else(|| (code == QUARANTINE).then(|| of(503)).flatten());
+    page.map(|p| p.file.as_str())
+}
+
 /// `expires`: секунды хранения; `max` — год и `immutable`, `epoch` — 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expires {

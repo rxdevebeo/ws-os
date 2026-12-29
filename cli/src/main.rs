@@ -46,6 +46,7 @@ mod init;
 mod json;
 mod native;
 mod openssh;
+mod packed;
 #[cfg(windows)]
 mod parts;
 mod prometheus;

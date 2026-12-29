@@ -36,6 +36,7 @@ The whole machine; these keys go before the first section.
 | `access_log_mib` | advanced | `0` | 0..256 | Log of every request on the volume, MiB: time, address, path without parameters, status, duration. 0: off. At most 1/32 of the volume. Needs `volume`. |
 | `cache_mib` | advanced | — | 0..4096 | Response cache of the gateway, MiB; 0: off. Without the key 1/64 of memory, 16 to 1024. |
 | `audit` | advanced | `false` | `true` or `false` | Signed journal of boots, logins, commands and refusals. Needs the secret audit/key. |
+| `precompress` | advanced | `true` | `true` or `false` | wsos puts .br and .gz copies of the text files of root and alias into the release; a copy of yours stays. |
 | `tpm` | advanced | — | "required" | Start programs only when the vault key is sealed in the TPM. Needs `volume`. |
 | `gateway_rate_per_ip` | advanced | — | 20..1000000 | Requests per second allowed from one address. |
 | `gateway_burst_per_ip` | advanced | — | 40..2000000 | Requests from one address allowed in a burst; not below gateway_rate_per_ip. |
@@ -96,6 +97,7 @@ A program that runs all the time.
 | `code` | advanced | — | list: 1..16 paths of the release ("/app/shop"), each once, not in /data, /tmp, /proc, /sys, /dev, /run | Files of the release that only this program sees. Example: `code = ["/app/shop"]` |
 | `writable` | advanced | — | list: 1..16 directories of the release ("/app/shop/cache"), not nested, not in /data, /tmp, /proc, /sys, /dev, /run | Directories of the release the program may write to: a private copy, fresh on every start. Example: `writable = ["/app/shop/cache"]` |
 | `noexec` | advanced | `false` | `true` or `false` | Never run code from files the program wrote to /data or /tmp. |
+| `files_sandbox` | advanced | `true` | `true` or `false` | Files of /files that the gateway sends cannot run in the browser as a page of the site: HTML, SVG and XML are only downloaded. Needs `files`. |
 | `instances` | advanced | `1` | 1..16 | Copies of the program; the gateway spreads requests over them. Needs `port`. |
 | `allow` | advanced | — | list: 1..64 networks "a.b.c.d/n" or "2001:db8::/n" | Networks that may reach the public port. Without the key: all. Needs `port` or `tls`. Example: `allow = ["0.0.0.0/0", "::/0"]` |
 | `ready` | advanced | — | string: "/path" (up to 128 characters) at a program with a port | Readiness path: while the answer is not 2xx, the instance gets no requests. Needs `port`. Example: `ready = "/ready"` |
@@ -179,7 +181,9 @@ A site: domain names and what answers them, as in nginx.
 | `proxy_pass` | basic | — | string: no such program with a port | Program that answers the requests. Example: `proxy_pass = "app"` |
 | `root` | basic | — | string: a directory inside /app ("/app/public"), not /app itself, up to 256 | Serve files of the release from this directory. Example: `root = "/app/public"` |
 | `security_headers` | basic | — | `true` or `false` | Add HSTS, nosniff and Referrer-Policy if the program did not set them. Without the key: no. |
+| `csrf_protection` | basic | — | `true` or `false` | Refuse requests that change something, and WebSockets, when a page of another site sends them. Without the key: no. |
 | `default_server` | advanced | `false` | `true` or `false` | Answer requests for names no other server has. |
+| `ssl_client_keys` | advanced | — | list: 1..32 SHA-256 sums of public keys, 64 hex digits each | Close the site to everyone without a client certificate for one of these keys. Needs `ssl_certificate`. Example: `ssl_client_keys = ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]` |
 | `alias` | advanced | — | string: a directory inside /app ending with / | Like root, but the path of the location is cut off. Only in a location. Example: `alias = "/app/public/"` |
 | `index` | advanced | — | list: 1..8 file names without / ("index.html") | Files that answer for a directory. Without the key: index.html. Needs `root` or `alias`. Example: `index = ["index.html"]` |
 | `try_files` | advanced | — | string: "$uri", "$uri.html", "$uri/", then "=404", "/file" or "@program" | What to try for a request, in order. Without the key: "$uri $uri/ =404". Needs `root` or `alias`. Example: `try_files = "$uri $uri/ @app"` |
@@ -190,9 +194,15 @@ A site: domain names and what answers them, as in nginx.
 | `limit_req` | advanced | — | string: "rate=Nr/s\|Nr/m [burst=N] [nodelay]" | Request rate from one address. Example: `limit_req = "rate=20r/s burst=40 nodelay"` |
 | `limit_conn` | advanced | — | 1..64 | Connections from one address. |
 | `client_max_body_size` | advanced | — | string: "0" (no limit), "N", "Nk", "Nm" or "Ng" up to 1024g | Largest request body. Example: `client_max_body_size = "10m"` |
+| `request_buffer` | advanced | — | string: "16k" to "16m" | Receive a request body up to this size before the program gets the request: a slow visitor does not hold a worker of PHP. Without the key: 16k. Example: `request_buffer = "2m"` |
 | `proxy_read_timeout` | advanced | — | string: 100ms..600s ("500ms", "30s", "2m") | Time the program has to answer, then 504. Example: `proxy_read_timeout = "30s"` |
 | `proxy_cache` | advanced | — | `true` or `false` | Cache responses of the program when their headers allow it. Without the key: yes. |
-| `add_header` | advanced | — | list: 1..16 "Name: value" (not Connection, Content-Length, Transfer-Encoding, Host, Location or other hop-by-hop) | Headers added to every response. Example: `add_header = ["X-Frame-Options: DENY"]` |
+| `stale_on_error` | advanced | — | string: 1s..168h ("10m", "24h") | Keep a copy of public pages and show it for this time while the program fails. Only for visitors without cookies. Example: `stale_on_error = "24h"` |
+| `session_cookies` | advanced | — | list: 1..8 cookie names without __Host- and __Secure- | Login cookies of the program. The browser keeps them as __Host-NAME, only for this site and over HTTPS, and scripts do not see them. Example: `session_cookies = ["sessionid"]` |
+| `auth_request` | advanced | — | string: "PROGRAM/PATH" or "off" | Ask this program about every request before the site answers. 2xx lets it through, a redirect, 401 and 403 go to the visitor, a failure closes access. Example: `auth_request = "auth/api/verify"` |
+| `auth_headers` | advanced | — | list: 1..8 header names (not Cookie, Host and other names of the gateway) | Headers with the name of the visitor: the gateway takes them from the answer to auth_request and drops them from the visitor. Example: `auth_headers = ["Remote-User"]` |
+| `error_page` | advanced | — | list: 1..8 "CODES /app/FILE.html", codes: 429, 502, 503, 504, quarantine, each once | Page of the release that a browser gets instead of a short answer of the gateway. Errors that the program answers itself stay. Example: `error_page = ["502 503 504 quarantine /app/public/down.html"]` |
+| `add_header` | advanced | — | list: 1..16 "Name: value" (not Connection, Content-Length, Transfer-Encoding, Host, Location or other hop-by-hop) | Headers added to every response. Headers with one value, such as Permissions-Policy or X-Frame-Options, replace the ones of the program. Example: `add_header = ["X-Frame-Options: DENY"]` |
 | `serve_files` | expert | — | list: endings from .php .phtml .phar .inc .py .rb .env .sql .sqlite .sqlite3 .log .pem .key .p12 .pfx | Serve files with these endings too. Without the key they are never sent: source code, settings, databases, keys. Needs `root` or `alias`. Example: `serve_files = [".sql"]` |
 
 ## [location.NAME]
@@ -206,6 +216,8 @@ Rules for a part of a site, by path; what is not set here comes from the server 
 | `proxy_pass` | basic | — | string: no such program with a port | Program that answers the requests. Example: `proxy_pass = "app"` |
 | `root` | basic | — | string: a directory inside /app ("/app/public"), not /app itself, up to 256 | Serve files of the release from this directory. Example: `root = "/app/public"` |
 | `security_headers` | basic | — | `true` or `false` | Add HSTS, nosniff and Referrer-Policy if the program did not set them. Without the key: no. |
+| `csrf_protection` | basic | — | `true` or `false` | Refuse requests that change something, and WebSockets, when a page of another site sends them. Without the key: no. |
+| `login_failed` | advanced | — | 400..499 | Answer code of the program that means a wrong password on this path. Each one is a signal login-failed against the address. |
 | `alias` | advanced | — | string: a directory inside /app ending with / | Like root, but the path of the location is cut off. Only in a location. Example: `alias = "/app/public/"` |
 | `index` | advanced | — | list: 1..8 file names without / ("index.html") | Files that answer for a directory. Without the key: index.html. Needs `root` or `alias`. Example: `index = ["index.html"]` |
 | `try_files` | advanced | — | string: "$uri", "$uri.html", "$uri/", then "=404", "/file" or "@program" | What to try for a request, in order. Without the key: "$uri $uri/ =404". Needs `root` or `alias`. Example: `try_files = "$uri $uri/ @app"` |
@@ -216,9 +228,15 @@ Rules for a part of a site, by path; what is not set here comes from the server 
 | `limit_req` | advanced | — | string: "rate=Nr/s\|Nr/m [burst=N] [nodelay]" | Request rate from one address. Example: `limit_req = "rate=20r/s burst=40 nodelay"` |
 | `limit_conn` | advanced | — | 1..64 | Connections from one address. |
 | `client_max_body_size` | advanced | — | string: "0" (no limit), "N", "Nk", "Nm" or "Ng" up to 1024g | Largest request body. Example: `client_max_body_size = "10m"` |
+| `request_buffer` | advanced | — | string: "16k" to "16m" | Receive a request body up to this size before the program gets the request: a slow visitor does not hold a worker of PHP. Without the key: 16k. Example: `request_buffer = "2m"` |
 | `proxy_read_timeout` | advanced | — | string: 100ms..600s ("500ms", "30s", "2m") | Time the program has to answer, then 504. Example: `proxy_read_timeout = "30s"` |
 | `proxy_cache` | advanced | — | `true` or `false` | Cache responses of the program when their headers allow it. Without the key: yes. |
-| `add_header` | advanced | — | list: 1..16 "Name: value" (not Connection, Content-Length, Transfer-Encoding, Host, Location or other hop-by-hop) | Headers added to every response. Example: `add_header = ["X-Frame-Options: DENY"]` |
+| `stale_on_error` | advanced | — | string: 1s..168h ("10m", "24h") | Keep a copy of public pages and show it for this time while the program fails. Only for visitors without cookies. Example: `stale_on_error = "24h"` |
+| `session_cookies` | advanced | — | list: 1..8 cookie names without __Host- and __Secure- | Login cookies of the program. The browser keeps them as __Host-NAME, only for this site and over HTTPS, and scripts do not see them. Example: `session_cookies = ["sessionid"]` |
+| `auth_request` | advanced | — | string: "PROGRAM/PATH" or "off" | Ask this program about every request before the site answers. 2xx lets it through, a redirect, 401 and 403 go to the visitor, a failure closes access. Example: `auth_request = "auth/api/verify"` |
+| `auth_headers` | advanced | — | list: 1..8 header names (not Cookie, Host and other names of the gateway) | Headers with the name of the visitor: the gateway takes them from the answer to auth_request and drops them from the visitor. Example: `auth_headers = ["Remote-User"]` |
+| `error_page` | advanced | — | list: 1..8 "CODES /app/FILE.html", codes: 429, 502, 503, 504, quarantine, each once | Page of the release that a browser gets instead of a short answer of the gateway. Errors that the program answers itself stay. Example: `error_page = ["502 503 504 quarantine /app/public/down.html"]` |
+| `add_header` | advanced | — | list: 1..16 "Name: value" (not Connection, Content-Length, Transfer-Encoding, Host, Location or other hop-by-hop) | Headers added to every response. Headers with one value, such as Permissions-Policy or X-Frame-Options, replace the ones of the program. Example: `add_header = ["X-Frame-Options: DENY"]` |
 | `serve_files` | expert | — | list: endings from .php .phtml .phar .inc .py .rb .env .sql .sqlite .sqlite3 .log .pem .key .p12 .pfx | Serve files with these endings too. Without the key they are never sent: source code, settings, databases, keys. Needs `root` or `alias`. Example: `serve_files = [".sql"]` |
 
 ## [network.NAME]

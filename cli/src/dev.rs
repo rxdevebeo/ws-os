@@ -674,7 +674,7 @@ pub fn prepare(opts: Options) -> Result<Dev, String> {
     certificates(&m, &secrets)?;
 
     let mut spec = bundle::Spec::default();
-    let layer = bundle::app_layer(&opts.app)?;
+    let layer = bundle::app_layer(&opts.app, &m)?;
     for what in absent_commands(&m, &[&layer, &base.archive])? {
         note!("warning: {what}: it will not start");
     }
@@ -1303,7 +1303,8 @@ impl Dev {
     /// И SHA-256 слоя приложения.
     fn build(&self, manifest: &str) -> Result<(Vec<PathBuf>, String), String> {
         let mut spec = bundle::Spec::default();
-        let layer = bundle::app_layer(&self.opts.app)?;
+        let m = wsos_manifest::Manifest::parse(manifest).map_err(|e| format!("manifest:{}: {}", e.line, e.msg))?;
+        let layer = bundle::app_layer(&self.opts.app, &m)?;
         let app = tested::app_hash(&layer);
         spec.add("rootfs", layer);
         spec.add("manifest", manifest.as_bytes().to_vec());
@@ -1629,7 +1630,7 @@ root = \"/app/public\"
         fs::create_dir_all(s.0.join("base/bin")).unwrap();
         fs::create_dir_all(s.0.join("app")).unwrap();
         fs::write(s.0.join("base/bin/app"), "x").unwrap();
-        let archives = (bundle::cpio(&s.0.join("base")).unwrap(), bundle::app_layer(&s.0.join("app")).unwrap());
+        let archives = (bundle::cpio(&s.0.join("base")).unwrap(), bundle::app_layer(&s.0.join("app"), &wsos_manifest::Manifest::parse("").unwrap()).unwrap());
         let absent = |text: &str| {
             let m = wsos_manifest::Manifest::parse(text).unwrap();
             absent_commands(&m, &[&archives.0, &archives.1]).unwrap()

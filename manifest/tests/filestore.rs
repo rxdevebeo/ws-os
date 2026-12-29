@@ -54,6 +54,20 @@ fn rights_diff_names_the_store() {
     assert!(on.rights_diff(&off).contains(&"- files app: the file store /files".into()));
 }
 
+/// Браузер исполняет файлы посетителей, только если манифест просит об этом.
+#[test]
+fn files_run_in_the_browser_only_by_request() {
+    let on = manifest("files = true", "").unwrap();
+    assert!(on.programs[0].files_sandbox);
+    let off = manifest("files = true\nfiles_sandbox = false", "").unwrap();
+    assert!(!off.programs[0].files_sandbox);
+    assert_eq!(
+        on.rights_diff(&off),
+        ["+ files_sandbox app: files of visitors can run in the browser as the site"]
+    );
+    assert!(off.rights_diff(&on)[0].starts_with("- "));
+}
+
 /// Хранилище баз `/db`: ключи `db`, `db_mib`.
 #[test]
 fn db_store() {

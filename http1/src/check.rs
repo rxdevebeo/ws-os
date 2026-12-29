@@ -173,6 +173,8 @@ fn check_request(head: &[u8], req: &Request) {
         deadline_unix_ms: Some(u64::MAX),
         keep_alive: head.len() % 2 == 0,
         http11: head.len() % 3 == 0,
+            cut: &[],
+            extra: b"",
     };
     req.write_upstream(head, &up, &mut out);
     one_head(&out, head);
@@ -489,8 +491,13 @@ fn check_response(head: &[u8], method: Method) {
         out.extend_from_slice(b"Age: 5\r\nConnection: keep-alive\r\n\r\n");
         let again = parse_response(&out, method)
             .unwrap_or_else(|e| panic!("cached head rejected ({e:?}): {out:?}"));
+        // Тело без длины хранится без разметки, `Content-Length` дописывает кэш.
+        let body = match resp.body {
+            Body::Chunked => Body::UntilClose,
+            body => body,
+        };
         assert_eq!(
-            again.body, resp.body,
+            again.body, body,
             "cached response framing changed: {out:?} from {head:?}"
         );
         assert_eq!(again.status, resp.status);
@@ -710,6 +717,7 @@ fn proxy_built(data: &[u8]) {
         alpn: Some(alpn.as_bytes()),
         version: Some(&version),
         conn,
+        client_key: (conn & 1 != 0).then_some([conn as u8; 32]),
     };
     let auth = Some(authority.as_str());
     let v = crate::proxy_v2_tls((src, sport), (dst, dport), auth, &tls);

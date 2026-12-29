@@ -45,6 +45,40 @@ impl Neighbours {
     }
 }
 
+/// Заголовки, у которых значение одно на ответ. Повтор браузер читает
+/// по-разному: у HSTS берёт первый, а из-за двух COOP или одного негодного
+/// `Permissions-Policy` отбрасывает оба. CSP здесь нет: из двух политик
+/// действует каждая, и добавленная манифестом только ужесточает.
+const SINGLE: [&[u8]; 8] = [
+    b"permissions-policy",
+    b"strict-transport-security",
+    b"x-frame-options",
+    b"x-content-type-options",
+    b"referrer-policy",
+    b"cross-origin-opener-policy",
+    b"cross-origin-embedder-policy",
+    b"cross-origin-resource-policy",
+];
+
+/// Убирает из ответа программы `head` те [`SINGLE`], которые задаёт манифест
+/// (`own` — его строки): программа не отменяет решение владельца.
+pub fn yield_to(head: &mut Vec<u8>, own: &[u8]) {
+    for line in own.split_inclusive(|&b| b == b'\n') {
+        let Some(name) = SINGLE.iter().find(|name| named(line, name)) else {
+            continue;
+        };
+        let mut at = 0;
+        while let Some(len) = head[at..].windows(2).position(|w| w == b"\r\n").filter(|&len| len != 0) {
+            let end = at + len + 2;
+            if named(&head[at..end], name) {
+                head.drain(at..end);
+            } else {
+                at = end;
+            }
+        }
+    }
+}
+
 fn named(line: &[u8], name: &[u8]) -> bool {
     line.len() > name.len()
         && line[name.len()] == b':'
