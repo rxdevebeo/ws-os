@@ -141,6 +141,16 @@ console() {
         -o IdentitiesOnly=yes -i "$keys/client" wsos@127.0.0.1 "$@"
 }
 
+# Диск зеркала один: записи придержаны, счётчик загрузок не сохранить, и программы
+# ждали бы минуту. Команда их запускает, хотя сама отвечает отказом.
+alone() {
+    marker 'ssh HOST boot clear starts them now'
+    if console boot clear >"$work/clear"; then
+        echo "FAIL: boot clear with one mirror member: $(cat "$work/clear")" >&2
+        return 1
+    fi
+}
+
 boot pair IMG="$work/primary.img" BOOT_PEER="$work/peer.img"
 marker 'nvme platform: fsync ok'
 if [[ -n $features ]]; then
@@ -158,12 +168,14 @@ grep -q 'stored' "$work/release-set.log"
 stop
 
 boot peer IMG="$work/peer.img" BOOT_PEER= BOOT_NVME_ADDR=0x0b BOOT_NVME_SERIAL=WSOS-BOOT-PEER
+alone
 marker 'nvme platform: restored'
 marker 'signature ok'
 metrics 'vol_mirror_members 1'
 stop
 
 boot primary IMG="$work/primary.img" BOOT_PEER=
+alone
 marker 'nvme platform: restored'
 marker 'signature ok'
 metrics 'vol_mirror_members 1'

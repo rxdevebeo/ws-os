@@ -240,6 +240,9 @@ fn spawn_boxed(future: Pin<Box<dyn Future<Output = ()>>>, program: Option<Arc<Cp
     SPAWNED.lock().push(Spawned::new(future, program));
 }
 
+/// Исполнитель запущен: задачи из [`SPAWNED`] выполняются.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
 /// Как [`spawn`], с любого ядра: такую задачу можно передать другому.
 pub fn spawn_from_any(future: impl Future<Output = ()> + Send + 'static) {
     SPAWNED.lock().push(Spawned::new(Box::pin(future), None));
@@ -251,7 +254,13 @@ pub fn spawn_from_any(future: impl Future<Output = ()> + Send + 'static) {
 /// дойдёт до конца: откат и запись на том не останутся на полпути.
 /// Так же — прямой запрос к диску из задачи, которую могут отменить:
 /// брошенный, он ждёт ответа на месте, вместе со всем ядром.
+///
+/// До запуска исполнителя ([`block_on`]) задачу никто не начал бы, а отменить
+/// ждущего некому: `f` идёт на месте.
 pub async fn detached<T: 'static>(f: impl Future<Output = T> + 'static) -> T {
+    if !RUNNING.load(Ordering::Relaxed) {
+        return f.await;
+    }
     let cell: Arc<IrqMutex<(Option<T>, Option<core::task::Waker>)>> =
         Arc::new(IrqMutex::new("detached result", (None, None)));
     let done = cell.clone();
@@ -376,6 +385,7 @@ impl Executor {
     }
 
     pub fn run(mut self) -> ! {
+        RUNNING.store(true, Ordering::Relaxed);
         serial::start_buffering();
         interrupts::enable();
         #[cfg(feature = "drv-gve")]
