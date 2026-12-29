@@ -69,6 +69,15 @@ impl<O, P, B> Owed<O, P, B> {
         Ok(n > 0)
     }
 
+    /// Итог записи. После ошибки диск мог забыть и записанное раньше (сброс
+    /// контроллера): удачный сброс кэша за него уже не ручается.
+    pub fn written<E>(&mut self, r: Result<(), E>) -> Result<(), E> {
+        if r.is_err() {
+            self.flushed(false);
+        }
+        r
+    }
+
     /// Диск ответил на сброс.
     pub fn flushed(&mut self, ok: bool) {
         if ok {
@@ -121,6 +130,23 @@ mod tests {
         o.flushed(true);
         assert!(o.is_empty());
         assert_eq!(write(&mut o), [0u64; 0]);
+    }
+
+    #[test]
+    fn a_failed_write_brings_back_what_was_written_before_it() {
+        let mut o = Test::new();
+        o.pages.extend([(1, 10), (2, 20)]);
+        o.blocks.push((9, 90));
+        write(&mut o);
+        // Третья страница не записалась; следующий сброс — уже удачный.
+        o.pages.push((3, 30));
+        o.written(Err(())).unwrap_err();
+        assert!(o.unwritten());
+        assert_eq!(write(&mut o), [1, 2, 3, 9]);
+        o.written(Ok::<_, ()>(())).unwrap();
+        assert!(!o.unwritten());
+        o.flushed(true);
+        assert!(o.is_empty());
     }
 
     #[test]

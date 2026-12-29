@@ -2628,7 +2628,13 @@ async fn stage(
     .await?
 }
 
+/// Пишет всё, что ждёт.
 async fn write_out(owed: &mut Owed) -> Result<(), Error> {
+    let r = write_owed(owed).await;
+    owed.written(r)
+}
+
+async fn write_owed(owed: &mut Owed) -> Result<(), Error> {
     loop {
         io(Op::Write, &mut owed.blocks).await?;
         owed.blocks_sent();
@@ -2688,8 +2694,10 @@ async fn write_plan(half: usize, pin: bool, owed: &mut Owed) -> Result<(), Error
         // Порядок между ними не важен: до суперблока их никто не прочтёт.
         let both = embassy_futures::join::join(write_out(owed), io(Op::Write, &mut writes));
         let (pages, plan) = both.await;
-        pages.and(plan)?;
-        let done = flush().await;
+        let done = match pages.and(plan) {
+            Ok(()) => flush().await,
+            e => e,
+        };
         owed.flushed(done.is_ok());
         done
     };
