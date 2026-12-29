@@ -14,6 +14,7 @@ pub fn outbound_name(name: &str) -> bool {
 
 pub fn reset() {
     OUTBOUND_NAMES.lock().unwrap().clear();
+    CLAIMED.lock().unwrap().clear();
 }
 
 static CLAIMED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());

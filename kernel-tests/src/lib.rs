@@ -45,6 +45,8 @@ pub mod user;
 
 /// Общий замок тестов: заглушки (время, метрики, память, сеть) — глобальные
 /// статики, поэтому тесты разных модулей не должны идти параллельно.
+/// Под замком все заглушки — как при запуске: порядок тестов случаен, и тест не
+/// должен зависеть от того, что оставил предыдущий.
 #[cfg(test)]
 pub mod testing {
     use std::sync::{Mutex, MutexGuard};
@@ -52,7 +54,39 @@ pub mod testing {
     static SERIAL: Mutex<()> = Mutex::new(());
 
     pub fn setup() -> MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::apps::reset();
+        crate::audit::reset();
+        crate::boot::reset();
+        crate::limits::set_seen(false);
+        crate::memory::reset();
+        crate::metrics::reset();
+        crate::net::reset();
+        crate::rng::reset();
+        crate::scans::reset();
+        crate::signals::reset();
+        crate::time::set(0);
+        crate::user::signal::reset();
+        guard
+    }
+
+    #[test]
+    fn a_test_does_not_see_the_stubs_of_the_previous_one() {
+        let guard = setup();
+        crate::apps::set_outbound_names(&["api.example.com"]);
+        crate::apps::set_claimed(&[80]);
+        crate::limits::set_seen(true);
+        crate::memory::set_heap(1, 1, false);
+        crate::rng::set_ok(false);
+        crate::time::set(5);
+        drop(guard);
+        let _guard = setup();
+        assert!(!crate::apps::outbound_name("api.example.com"));
+        assert!(!crate::apps::is_claimed(80));
+        assert!(!crate::limits::seen_within([192, 0, 2, 1].into(), 80, 1));
+        assert!(crate::memory::heap_allows(1));
+        assert!(crate::rng::fill(&mut [0]).is_ok());
+        assert_eq!(crate::time::uptime_us(), 0);
     }
 }
 
