@@ -109,3 +109,14 @@ pub mod db_owed;
 #[allow(clippy::result_unit_err)] // API ядра: ошибка без подробностей.
 #[path = "../../kernel/src/fs/dirty.rs"]
 pub mod fs_dirty;
+
+/// Диск выпусков: то, что не зависит от консоли и подписи.
+#[path = "../../kernel/src/release"]
+pub mod release {
+    pub fn mirror_block(blocks: u64) -> Option<u64> {
+        let slot_blocks = blocks.saturating_sub(1) / 2;
+        (1 + 2 * slot_blocks < blocks).then(|| blocks - 1)
+    }
+
+    pub mod mirror;
+}

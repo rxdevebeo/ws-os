@@ -55,6 +55,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::ops::Range;
 use sha2::Digest as _;
 use wsos_manifest::hardware::Kind as KeyKind;
 use wsos_manifest::bundle::{self as bnd, BaseRef};
@@ -62,6 +63,7 @@ use wsos_manifest::release::{self as rel, Choice, Hash, Header, SshSig, slot_nam
 use wsos_store::{BLOCK, BlockBuf as _, Disk as _, Probe, Store};
 use wsos_manifest::commands::{Code, Refusal};
 
+mod mirror;
 pub mod policy;
 
 // Подпись пишется в один блок слота. Граница считается в `split_signature`.
@@ -837,10 +839,20 @@ pub fn choose(
                 return image;
             }
         } else {
-            let synchronized = chosen.1 == other_header
-                || chosen.1.as_ref().is_some_and(|header| {
-                    sync_release_peer(&mut chosen.0.disk, &mut other.disk, header).is_ok()
-                });
+            let mut catch_up = |header: &Header| {
+                let whole = |dev: &mut blk::Device, index| whole_slot(dev, header, index, &keys);
+                let old = other_header.as_deref();
+                match mirror::sync(&mut chosen.0.disk, &mut other.disk, header, old, whole) {
+                    Ok(true) => log!("release", "WARNING: a damaged slot is mended from the other release disk"),
+                    Ok(false) => {}
+                    Err(e) => {
+                        log!("release", "WARNING: the older release disk does not follow the newer one: {e:?}");
+                        return false;
+                    }
+                }
+                true
+            };
+            let synchronized = chosen.1 == other_header || chosen.1.as_deref().is_some_and(&mut catch_up);
             if synchronized
                 && let (blk::Device::Nvme(first), blk::Device::Nvme(second)) =
                     (&chosen.0.disk, other.disk)
@@ -1098,72 +1110,52 @@ fn kernel_change(kernel_ref: Option<&[u8]>) -> Result<Option<[u8; 32]>, String> 
     }
 }
 
-/// Rebuild only the referenced signed slots and their separate base images.
-/// Publish the peer header after all of its slot data has been flushed.
-fn sync_release_peer(
-    source: &mut blk::Device,
-    peer: &mut blk::Device,
-    header: &Header,
-) -> Result<(), wsos_store::Error> {
-    let blocks = source.blocks();
-    let slot_blocks = (blocks - 1) / 2;
-    let mut ordinary_blocks = [0; 2];
-    for (index, slot) in header.slots.iter().enumerate() {
-        let base_len = header.bases[index].map_or(0, |base| base.len);
-        let app_len = if slot.len == 0 {
-            0
-        } else {
-            slot.len
-                .checked_sub(base_len)
-                .ok_or(wsos_store::Error::Corrupt(
-                    "release base longer than slot contents",
-                ))?
-        };
-        if !rel::fits(slot_blocks - 1, app_len, base_len) {
-            return Err(wsos_store::Error::Corrupt(
-                "release slot exceeds mirror geometry",
-            ));
+/// Длина контейнера слота, если он на диске `dev` цел: SHA-256 контейнера и базы —
+/// те, что в заголовке, подпись — к этому контейнеру. Отозван ли её ключ,
+/// решает загрузка.
+fn whole_slot(dev: &mut blk::Device, header: &Header, index: usize, keys: &Keys) -> Option<u64> {
+    let blocks = dev.blocks();
+    let slot = &header.slots[index];
+    let mut app = 0;
+    if slot.len > 0 {
+        let [Range { start, .. }, _] = mirror::parts(blocks, header, index, 0).ok()?;
+        let mut b = Box::new([0; BLOCK]);
+        dev.read(start, &mut b).ok()?;
+        let end = b.iter().position(|&x| x == 0).unwrap_or(BLOCK);
+        let sig = SshSig::parse(core::str::from_utf8(&b[..end]).ok()?).ok()?;
+        dev.read(start + 1, &mut b).ok()?;
+        app = bnd::bundle_len(&b[..]).filter(|n| *n <= slot.len)?;
+        let [container, _] = mirror::parts(blocks, header, index, app).ok()?;
+        let (mut signed, mut own) = (Hasher::new(sig.hash), sha2::Sha256::new());
+        mirror::read(dev, container.start + 1..container.end, |_, data| {
+            signed.update(data);
+            own.update(data);
+            Ok(())
+        })
+        .ok()?;
+        let own: [u8; 32] = own.finalize().into();
+        if slot.sha256.is_some_and(|want| want != own) {
+            return None;
         }
-        ordinary_blocks[index] = app_len.div_ceil(BLOCK as u64);
-    }
-    let mut buffer = Box::new([0; BLOCK]);
-    peer.write(0, &buffer)?;
-    if let Some(block) = mirror_block(blocks) {
-        peer.write(block, &buffer)?;
-    }
-    peer.flush()?;
-    for (index, slot) in header.slots.iter().enumerate() {
-        let start = 1 + index as u64 * slot_blocks;
-        let base = header.bases[index];
-        let end = if slot.len > 0 {
-            start + 1 + ordinary_blocks[index]
-        } else {
-            start
-        };
-        for block in start..end {
-            source.read(block, &mut buffer)?;
-            peer.write(block, &buffer)?;
-        }
-        if let Some(base) = base {
-            let offset = rel::base_at(slot_blocks - 1, base.len).ok_or(
-                wsos_store::Error::Corrupt("release base exceeds mirror geometry"),
-            )?;
-            for block in start + 1 + offset..start + slot_blocks {
-                source.read(block, &mut buffer)?;
-                peer.write(block, &buffer)?;
-            }
+        if let Some(kind) = keys.kind(&sig.key) {
+            verify(&(sig, kind), &signed.finish()).ok()?;
         }
     }
-    peer.flush()?;
-    buffer.fill(0);
-    buffer[..512].copy_from_slice(&header.encode());
-    peer.write(0, &buffer)?;
-    peer.flush()?;
-    if let Some(block) = mirror_block(blocks) {
-        peer.write(block, &buffer)?;
-        peer.flush()?;
+    if let Some(base) = header.bases[index] {
+        let [_, at] = mirror::parts(blocks, header, index, app).ok()?;
+        let (mut hash, mut left) = (sha2::Sha256::new(), base.len);
+        mirror::read(dev, at, |_, data| {
+            let n = left.min(BLOCK as u64);
+            hash.update(&data[..n as usize]);
+            left -= n;
+            Ok(())
+        })
+        .ok()?;
+        if hash.finalize().as_slice() != base.sha256 {
+            return None;
+        }
     }
-    Ok(())
+    Some(app)
 }
 
 /// Ошибки загрузки слота, за которые он не стирается: устройство или память,
