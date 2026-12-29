@@ -31,6 +31,8 @@ const KEEP_BAD: usize = 3;
 /// Таблиц одной базы в описании.
 const TABLES: usize = 200;
 const DAY: i64 = 86_400;
+/// Настолько часы могут уйти назад при обычной сверке, секунд.
+const AHEAD: i64 = 300;
 
 /// Сколько копий оставить: последних и по одной на день, неделю и месяц.
 pub struct Steps {
@@ -46,6 +48,8 @@ pub struct Pull<'a> {
     pub steps: Steps,
     pub max_gib: f64,
     pub reserve_gib: f64,
+    /// Каталог продолжают копиями другого сервера.
+    pub moved: bool,
 }
 
 /// Строка с сервера — без управляющих символов терминала.
@@ -101,6 +105,8 @@ struct About {
     files: BTreeMap<String, Item>,
     databases: u64,
     db: bool,
+    /// Откуда копия; в описаниях прежних версий пусто.
+    host: String,
     verified: u64,
 }
 
@@ -138,6 +144,7 @@ impl About {
             files,
             databases: number(v.get("databases")),
             db: v.get("store").str() == Some("db"),
+            host: text(v.get("host")),
             verified: number(v.get("verified")),
         })
     }
@@ -148,6 +155,9 @@ impl About {
         j.key("size").num(self.size).key("sha256").str(&self.sha256);
         j.key("databases").num(self.databases).key("verified").num(self.verified);
         j.key("store").str(if self.db { "db" } else { "data" });
+        if !self.host.is_empty() {
+            j.key("host").str(&self.host);
+        }
         j.key("files").obj(|j| {
             for (path, f) in &self.files {
                 j.key(path).obj(|j| {
@@ -184,6 +194,11 @@ impl About {
             fs::rename(&part, path)
         };
         put().map_err(|e| at(path, e))
+    }
+
+    /// То же описание после неудачной проверки.
+    fn failed(&self, why: &str) -> About {
+        About { ok: false, why: vec![clean(why)], verified: now() as u64, ..self.clone() }
     }
 
     /// Строка о проверке; `false` — копия не годна.
@@ -244,7 +259,7 @@ fn inspect(path: &Path, seconds: u64) -> Result<Checked, String> {
         databases += 1;
         let until = Instant::now() + Duration::from_secs(seconds);
         // Без журнала копия базы, снятая посреди записи, неполна.
-        let checked = Db::open(part(Some(place)), near("-wal"), near("-journal"))
+        let checked = Db::open_until(part(Some(place)), near("-wal"), near("-journal"), Some(until))
             .and_then(|db| Ok((db.check(until)?, db.space()?.free)));
         let item = files.get_mut(path).expect("every place has its file");
         match checked {
@@ -430,6 +445,36 @@ fn prune(root: &Path, steps: &Steps) -> Result<(), String> {
     Ok(())
 }
 
+/// Каталог — для копий одного хранилища одного сервера: ротация и `check`
+/// считают их вместе, и чужие вытеснили бы свои.
+fn same_source(root: &Path, o: &Pull) -> Result<(), String> {
+    let last = copies(root)?.into_iter().rev().find_map(|k| k.about);
+    let Some(last) = last else { return Ok(()) };
+    if last.db != o.db {
+        let of = |db| if db { "/db" } else { "/data" };
+        return Err(format!(
+            "{} keeps copies of {}: use another directory for {}",
+            root.display(),
+            of(last.db),
+            of(o.db)
+        ));
+    }
+    let host = machine(o.host);
+    if !o.moved && !last.host.is_empty() && last.host != host {
+        return Err(format!(
+            "{} keeps copies of {}: use another directory for {host}, or add --moved if it took the place of that server",
+            root.display(),
+            clean(&last.host)
+        ));
+    }
+    Ok(())
+}
+
+/// Адрес без имени пользователя.
+fn machine(host: &str) -> &str {
+    host.rsplit_once('@').map_or(host, |(_, host)| host)
+}
+
 /// Один запуск на каталог.
 fn lock(root: &Path) -> Result<File, String> {
     let path = root.join(".lock");
@@ -555,6 +600,7 @@ pub fn pull(o: &Pull, root: &Path, seconds: u64) -> Result<bool, String> {
             let _ = fs::remove_file(entry.path());
         }
     }
+    same_source(root, o)?;
     let name = stamp(now());
     let last = root.join(format!("{name}.tar"));
     if last.exists() {
@@ -562,7 +608,8 @@ pub fn pull(o: &Pull, root: &Path, seconds: u64) -> Result<bool, String> {
     }
     let part = Part(root.join(format!(".pull-{name}")));
     fetch(o, root, &part.0)?;
-    let about = describe(&part.0, o.db, seconds)?;
+    let mut about = describe(&part.0, o.db, seconds)?;
+    about.host = machine(o.host).into();
     // Windows не удалила бы такой файл по сроку.
     #[cfg(unix)]
     fs::set_permissions(&part.0, std::os::unix::fs::PermissionsExt::from_mode(0o400)).map_err(|e| at(&part.0, e))?;
@@ -580,6 +627,14 @@ pub fn pull(o: &Pull, root: &Path, seconds: u64) -> Result<bool, String> {
 /// Есть ли свежая проверенная копия.
 pub fn check(root: &Path, max_age_hours: f64) -> Result<(), String> {
     let good: Vec<Kept> = copies(root)?.into_iter().filter(Kept::good).collect();
+    // Такая копия закрывала бы собой и отсутствие свежих.
+    if let Some(k) = good.iter().find(|k| k.time > now() + AHEAD) {
+        return Err(format!(
+            "copy {} is from the future: the clock of this machine was wrong then or is wrong now; \
+             if it is right now, delete the copy or rename both its files",
+            k.name
+        ));
+    }
     let last = good.last().ok_or("no good copies")?;
     let age = (now() - last.time) as f64 / 3600.0;
     if age > max_age_hours {
@@ -601,13 +656,21 @@ pub fn verify(root: &Path, name: Option<&str>, seconds: u64) -> Result<bool, Str
     for k in chosen {
         let path = root.join(format!("{}.tar", k.name));
         let before = k.about.as_ref();
-        let about = describe(&path, before.is_some_and(|a| a.db), seconds)?;
-        if before.is_some_and(|b| b.sha256 != about.sha256) {
-            // Описание не переписываем: по нему видно подмену.
-            eprintln!("{}: BAD: the file has changed since the export", k.name);
-            good = false;
-            continue;
-        }
+        let checked = describe(&path, before.is_some_and(|a| a.db), seconds);
+        let about = match (checked, before) {
+            (Ok(about), None) => about,
+            (Ok(about), Some(b)) if b.sha256 == about.sha256 => About { host: b.host.clone(), ..about },
+            // Сумма и список файлов остаются прежними: по ним видно подмену, а
+            // вернувшийся на место файл снова станет годным.
+            (Ok(_), Some(b)) => b.failed("the file has changed since the export"),
+            // Один нечитаемый файл не мешает проверить остальные.
+            (Err(e), Some(b)) => b.failed(&e),
+            (Err(e), None) => {
+                eprintln!("{}: BAD: {}", k.name, clean(&e));
+                good = false;
+                continue;
+            }
+        };
         about.write(&path.with_extension("json"))?;
         good &= about.report(&k.name);
     }

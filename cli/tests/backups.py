@@ -80,6 +80,11 @@ class Backups(unittest.TestCase):
         self.assertEqual(self.run_tool("check", self.store).returncode, 0)
         self.age(name, "20200101T000000Z")
         self.assertEqual(self.run_tool("check", self.store).returncode, 1)
+        self.age("20200101T000000Z", "29990101T000000Z")
+        r = self.run_tool("check", self.store)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("from the future", r.stderr)
+        self.age("29990101T000000Z", "20200101T000000Z")
         self.archive({".apps/app/app.db": self.database(4), ".apps/side/note": b"one"})
         self.assertEqual(self.pull().returncode, 0)
         old, new = self.names()
@@ -222,6 +227,59 @@ class Backups(unittest.TestCase):
             r = self.run_tool("verify", self.store)
             self.assertEqual(r.returncode, 1)
             self.assertIn("has changed", r.stderr)
+        # Итог проверки видят все, а не только сам `verify`.
+        self.assertEqual(self.run_tool("check", self.store).returncode, 1)
+        self.assertIn("BAD", self.run_tool("list", self.store).stdout)
+        self.age(name, "20200101T000000Z")
+        self.assertEqual(self.pull("--last", "1", "--days", "1", "--weeks", "1", "--months", "1").returncode, 0)
+        self.age(next(n for n in self.names() if n != "20200101T000000Z"), "20190101T000000Z")
+        # Испорченная, хоть и новее, целую не вытесняет.
+        self.serve("echo denied; exit 1")
+        self.assertEqual(self.pull().returncode, 1)
+        self.archive({".apps/app/note": b"three"})
+        self.serve(f"cat {self.source}")
+        self.assertEqual(self.pull("--last", "2", "--days", "1", "--weeks", "1", "--months", "1").returncode, 0)
+        self.assertIn("20190101T000000Z", self.names())
+        # Файл вернулся на место — копия снова годна.
+        self.archive({".apps/app/note": b"one"})
+        path = self.store / "20200101T000000Z.tar"
+        path.chmod(0o600)
+        path.write_bytes(self.source.read_bytes())
+        r = self.run_tool("verify", self.store, "20200101T000000Z")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_one_directory_for_one_store_of_one_server(self):
+        self.archive({".apps/app/note": b"one"})
+        self.assertEqual(self.pull().returncode, 0)
+        [name] = self.names()
+        self.age(name, "20200101T000000Z")
+        r = self.pull("--store", "db")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("keeps copies of /data", r.stderr)
+        r = self.run_tool("pull", "other", self.store)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("keeps copies of box", r.stderr)
+        self.assertEqual(self.names(), ["20200101T000000Z"])
+        self.assertEqual(self.run_tool("verify", self.store).returncode, 0)
+        r = self.run_tool("pull", "wsos@other", self.store, "--moved")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.age(next(n for n in self.names() if n != "20200101T000000Z"), "20200102T000000Z")
+        self.assertEqual(self.run_tool("pull", "other", self.store).returncode, 0)
+
+    def test_the_time_limit_covers_the_journal(self):
+        path = self.root / "new.db"
+        self.database(10)
+        db = sqlite3.connect(path, isolation_level=None)
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA wal_autocheckpoint = 0")
+        db.execute("UPDATE t SET v = zeroblob(2000)")
+        files = {".apps/app/app.db": path.read_bytes()}
+        files[".apps/app/app.db-wal"] = (self.root / "new.db-wal").read_bytes()
+        db.close()
+        self.archive(files)
+        r = self.pull("--db-seconds", "0")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("takes too long", r.stderr)
 
 
 if __name__ == "__main__":

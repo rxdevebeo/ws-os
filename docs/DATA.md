@@ -349,7 +349,8 @@ about.
 
    Every copy is read completely and its SQLite databases are checked. Kept are the
    last 7, then one for each of 14 days, 8 weeks and 12 months. Of the copies that
-   failed the check only the last 3 are kept.
+   failed the check only the last 3 are kept. `wsos backups verify DIR` checks them
+   again; a copy that fails is `BAD` for `list`, `check` and `wsos drill` too.
 
 3. Check separately that copies are fresh, and connect the exit code to an alert:
 
@@ -357,7 +358,9 @@ about.
    wsos backups check /srv/copies --max-age-hours 26
    ```
 
-For `/db` use another directory and `--store db`. For `/files`:
+A directory is for one store of one server; `pull` refuses another one. For `/db` use
+another directory and `--store db`. If a new server took the place of the old one, add
+`--moved` once. For `/files`:
 
 ```bash
 python3 -I tools/files-backup.py pull HOST /srv/files --key ~/.ssh/wsos-backup --known-hosts ~/.ssh/known_hosts
@@ -368,7 +371,9 @@ It takes only new files. If a database refers to files, copy the database first.
 A file with damaged blocks does not stop a copy of `/files` or `/db`. The export goes
 on to the end, puts zeros in place of the lost data, and then fails with the names of
 the damaged files. `files-backup.py` leaves these files out of the new copy, lists them
-and exits with an error; the earlier copies still hold them. `wsos backups pull --store db`
+and exits with an error; the earlier copies still hold them. Such a copy is marked as
+incomplete, it does not remove the last complete one, and `files-backup.py tar DIR`
+takes the last complete one unless you name another. `wsos backups pull --store db`
 does not keep such an archive. To save what can still be read, run
 `ssh HOST db export > db.tar`.
 

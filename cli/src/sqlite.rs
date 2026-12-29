@@ -145,6 +145,16 @@ fn varint(b: &[u8]) -> Res<(u64, usize)> {
 
 impl<'a> Db<'a> {
     pub fn open(file: Bytes<'a>, wal: Bytes<'a>, journal: Bytes<'a>) -> Res<Db<'a>> {
+        Self::open_until(file, wal, journal, None)
+    }
+
+    /// [`Db::open`] со сроком: журнал читается весь, а он бывает больше базы.
+    pub fn open_until(
+        file: Bytes<'a>,
+        wal: Bytes<'a>,
+        journal: Bytes<'a>,
+        until: Option<Instant>,
+    ) -> Res<Db<'a>> {
         let head = file.read(0, 100)?.filter(|h| h.starts_with(MAGIC));
         let head = head.ok_or("not an SQLite database")?;
         let mut db = Db {
@@ -155,7 +165,7 @@ impl<'a> Db<'a> {
             usable: 0,
             pages: 0,
             left: 0.into(),
-            until: None.into(),
+            until: until.into(),
             encoding: 1,
         };
         if !db.read_journal(journal)? {
@@ -194,6 +204,7 @@ impl<'a> Db<'a> {
             n @ 0..=3 => n.max(1),
             _ => return Err(broken()),
         };
+        db.until.set(None);
         Ok(db)
     }
 
@@ -229,6 +240,7 @@ impl<'a> Db<'a> {
                 n => all.min(n.into()),
             };
             for _ in 0..count {
+                self.in_time()?;
                 let Some(r) = log.read(at, page + 8)? else {
                     return Ok(true);
                 };
@@ -276,6 +288,7 @@ impl<'a> Db<'a> {
         let mut open = Vec::new();
         let mut at = 32;
         while let Some(frame) = wal.read(at, 24 + self.page)? {
+            self.in_time()?;
             s = sum(sum(s, &frame[..8]), &frame[24..]);
             if frame[8..16] != head[16..24] || s != (be32(&frame, 16)?, be32(&frame, 20)?) {
                 break;
@@ -343,10 +356,15 @@ impl<'a> Db<'a> {
     fn step(&self, n: u32) -> Res<Vec<u8>> {
         let left = self.left.get().checked_sub(1).ok_or_else(broken)?;
         self.left.set(left);
+        self.in_time()?;
+        self.get(n)
+    }
+
+    fn in_time(&self) -> Res<()> {
         if self.until.get().is_some_and(|t| Instant::now() > t) {
             return Err("the check of the database takes too long".into());
         }
-        self.get(n)
+        Ok(())
     }
 
     /// Запись ячейки: `size` байтов, начало — в странице, остальное — в цепочке.
