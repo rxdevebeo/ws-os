@@ -1,7 +1,7 @@
 # Фиксация состава образа WS-OS (tools/lock.sh). Изменение — отдельный коммит:
 # новые версии и суммы, трасса вызовов, тесты; проверка — tools/audit.sh.
 toolchain nightly-2026-11-20
-cargo-lock 0a41c0370ac30029a2fed812544beb12a9be2c918e59a14ef5cfe0f589c5fce7 packages 179
+cargo-lock 6d15b60fa1a423c6b07c6f9ccfb5eeecb3593758fc22e55b454fa4c82bcebd84 packages 188
 cargo-lock-tls-rs 06aabce72506ccabcbd700a4115c9970cdd8b754893c4e525507d1b3f3fd7563 packages 37
 vendor bootloader 0.11.17 f3ac75aed884d50e856825d5a58a2ff3e4a333d4f4460b8a022fb30f76047886
 vendor picoserve 0.21.0 c3e87be9a8b65365c01785d3044c5326babb1e032ed4894f6f8529faea4558f7
@@ -140,7 +140,7 @@ app /app/isolation-victim.js 7cfb0cecdfedb2adfadeeb253354fd7f15397bcb77a2378446c
 app /app/job.js 95211a0d328722ac991099962ad2364550d4345769200d8c6f29e26546467d11
 app /app/keepalive.js a2b8df682ddcc696a636d15d8cba6487fffb6cb595136f96199d0ceaf31ce800
 app /app/load-signal.js 9476ffca36ef027ab9103671b554d3c180a53d9680ef3e8e2376b83e51f5e620
-app /app/load.js ec4d23381d8a6ec6f1e3a539f8dfa7416709d122b3dae83088d173122419abae
+app /app/load.js 353e51991fac4728cd1f4f5c370cda25c712400e29b0d848ee1d9b2e451685a8
 app /app/log.js 764e59486d149ba9b899c556db14d6802e9bde51628d8f7bf466ffc5a5b6d437
 app /app/loop-base.js 4049addd6645438d8527203440d7dafa5a1ff8782ef70fe04dc246e20b4fa051
 app /app/loop-calm.js 7f294bd43e8984f3b72a86beafd57c4a471d6727db4f74150b86e9e7d445fa7b
