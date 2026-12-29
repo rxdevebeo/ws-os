@@ -206,12 +206,27 @@ struct MssProbe {
     mss: usize,
 }
 
+/// WSOS: the loss probe that went out (RFC 8985 section 7.4).
+#[derive(Debug, Clone, Copy)]
+struct TailProbe {
+    end: TcpSeqNumber,
+    /// The data went out before; otherwise nothing was left to learn from it.
+    again: bool,
+}
+
 /// WSOS: floor of the loss probe timeout, ms (`WSOS_TCP_PTO_MIN_MS=N` at
 /// build time; 0 turns probes off).
 const PTO_MIN_MS: u32 = match option_env!("WSOS_TCP_PTO_MIN_MS") {
     Some(s) => parse_ms_any(s),
     None => 10,
 };
+
+/// WSOS: a path that reorders more than this many segments looks lossy.
+const MAX_REORDERING: u8 = 64;
+
+/// WSOS: no more than this is waited for (`waits_for_frame`).
+#[cfg(feature = "segmentation-offload")]
+const MAX_FRAME_WAIT: usize = 32768;
 
 const fn parse_ms_any(s: &str) -> u32 {
     let b = s.as_bytes();
@@ -992,12 +1007,24 @@ pub struct Socket<'a> {
     recover: Option<TcpSeqNumber>,
     /// WSOS: what the peer received beyond the cumulative ACK (RFC 2018).
     sack: sack::Scoreboard,
+    /// WSOS: segments that overtake one on this path without a loss, as far as
+    /// is known (`tcp_reordering` of Linux).
+    reordering: u8,
+    /// WSOS: the last resend followed a silence, not a report of a hole: a
+    /// copy of it tells nothing about the order.
+    resent_blindly: bool,
     /// WSOS: how much the recovery with SACK sends (RFC 6937).
     reduction: Option<sack::Reduction>,
     /// WSOS: the running retransmit timer is a loss probe, not the RTO.
     probe_armed: bool,
     /// WSOS: a probe already fired since the last ACK of new data.
     probe_used: bool,
+    /// WSOS: a probe is to go out, whatever the congestion window says.
+    probe_due: bool,
+    /// WSOS: a probe of one segment fired since the last ACK of new data.
+    probe_asked: bool,
+    /// WSOS: the probe whose answer tells whether anything was lost.
+    tail_probe: Option<TailProbe>,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -1134,9 +1161,14 @@ impl<'a> Socket<'a> {
             pending_fast_retransmit: false,
             recover: None,
             sack: sack::Scoreboard::new(),
+            reordering: 2,
+            resent_blindly: false,
             reduction: None,
             probe_armed: false,
             probe_used: false,
+            probe_due: false,
+            probe_asked: false,
+            tail_probe: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1645,9 +1677,15 @@ impl<'a> Socket<'a> {
         self.pending_fast_retransmit = false;
         self.recover = None;
         self.sack.clear();
+        self.sack.set_tolerance(0);
+        self.reordering = 2;
+        self.resent_blindly = false;
         self.reduction = None;
         self.probe_armed = false;
         self.probe_used = false;
+        self.probe_due = false;
+        self.probe_asked = false;
+        self.tail_probe = None;
         self.congestion_controller.renew();
 
         #[cfg(feature = "async")]
@@ -2805,10 +2843,67 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// WSOS: the window has let out a little of the `want` bytes: wait for the
+    /// next ACK until it lets out a third of itself or a whole frame, as
+    /// `tcp_tso_should_defer` of Linux does. A frame costs the card and the
+    /// host the same whatever its size, and with a hundred connections, two
+    /// segments per ACK, the frames ran out before the link did.
+    #[cfg(feature = "segmentation-offload")]
+    fn waits_for_frame(&self, cx: &Context, room: usize, want: usize, mss: usize) -> bool {
+        if room >= want || self.recover.is_some() || !cx.segmentation_caps().any() {
+            return false;
+        }
+        // Below that much in the network no ACK would come to wait for.
+        let window = self.congestion_controller.inner().window();
+        self.in_network() > window / 2 && room < (window / 3).min(self.frame_for_rate(mss)).min(MAX_FRAME_WAIT)
+    }
+
+    #[cfg(not(feature = "segmentation-offload"))]
+    fn waits_for_frame(&self, _: &Context, _: usize, _: usize, _: usize) -> bool {
+        false
+    }
+
+    /// WSOS: what an ACK says about the loss probe (RFC 8985 section 7.4.2).
+    fn take_probe_answer(&mut self, now: Instant, repr: &TcpRepr, ack: TcpSeqNumber) {
+        let Some(probe) = self.tail_probe else {
+            return;
+        };
+        if ack < probe.end {
+            // Only the probe arrived: what the peer lacks below it is lost.
+            if self.sack.lost_below(probe.end) {
+                self.tail_probe = None;
+            }
+            return;
+        }
+        // A range below the ACK: the probe came second, nothing was lost.
+        let twice = repr.sack_ranges[0].is_some_and(|(start, _)| TcpSeqNumber(start as i32) < ack);
+        if !probe.again || twice {
+            self.tail_probe = None;
+        } else if ack > probe.end {
+            // The probe filled the only hole: a loss all the same.
+            self.tail_probe = None;
+            if self.recover.is_none() {
+                let in_flight = self.flight_size();
+                self.congestion_controller.inner_mut().on_loss(now, in_flight);
+            }
+        }
+    }
+
     /// WSOS: takes the reports of the peer in an ACK.
     fn take_sack(&mut self, now: Instant, repr: &TcpRepr, ack: TcpSeqNumber) {
         if !self.remote_has_sack {
             return;
+        }
+        // A range below the ACK: the peer got something twice (RFC 2883). It
+        // was late, not lost: later ones are waited for longer. But not more
+        // than a quarter of the flight: a real loss still has to show.
+        let twice = repr.sack_ranges[0].is_some_and(|(start, _)| TcpSeqNumber(start as i32) < ack);
+        if twice && !self.resent_blindly && self.tail_probe.is_none() {
+            self.reordering = (self.reordering * 2).min(MAX_REORDERING);
+        }
+        if self.reordering > 2 {
+            let most = usize::from(self.reordering) * self.remote_mss;
+            self.sack.set_tolerance(most.min(self.flight_size() / 4));
         }
         let before = self.sack.received();
         self.sack.ack(ack);
@@ -3792,7 +3887,7 @@ impl<'a> Socket<'a> {
                     // of the same hole would only add to the load.
                     // With SACK, what was received above the hole tells of a
                     // loss sooner than the third duplicate.
-                    if (self.local_rx_dup_acks == 3 || self.sack.is_lost(ack_number, self.remote_mss))
+                    if (self.local_rx_dup_acks == 3 && self.reordering == 2 || self.sack.is_lost(ack_number, self.remote_mss))
                         && self.recover.is_none()
                     {
                         self.timer.set_for_fast_retransmit();
@@ -3894,6 +3989,7 @@ impl<'a> Socket<'a> {
         // WSOS: an ACK of new data starts a new loss probe episode.
         if ack_len > 0 {
             self.probe_used = false;
+            self.probe_asked = false;
             self.mtu_rtos = 0;
         }
 
@@ -3914,6 +4010,10 @@ impl<'a> Socket<'a> {
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
             _ => {}
+        }
+
+        if let Some(ack_number) = repr.ack_number {
+            self.take_probe_answer(cx.now(), repr, ack_number);
         }
 
         // WSOS: a loss that an ACK of new data reports, for instance among the
@@ -4062,6 +4162,9 @@ impl<'a> Socket<'a> {
     fn resend_lost(&mut self) {
         self.pending_fast_retransmit = false;
         self.reduction = None;
+        self.probe_due = false;
+        self.tail_probe = None;
+        self.resent_blindly = true;
         // Only the FIN is left: the reports find lost data, and it is none. The
         // peer may have reported the data right before a FIN it did not get.
         if self.tx_buffer.is_empty() {
@@ -4080,7 +4183,7 @@ impl<'a> Socket<'a> {
 
     /// WSOS: data waits for the pace; see `pace.rs`.
     fn paced_until(&self, now: Instant) -> Option<Instant> {
-        if self.tx_buffer.is_empty() || self.pending_fast_retransmit {
+        if self.tx_buffer.is_empty() || self.pending_fast_retransmit || self.probe_due {
             return None;
         }
         self.rtte.pace.wait(now)
@@ -4092,7 +4195,7 @@ impl<'a> Socket<'a> {
 
     fn has_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
-        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+        if (self.pending_fast_retransmit || self.probe_due) && !self.tx_buffer.is_empty() {
             return true;
         }
         if self.lost_to_resend().is_some() {
@@ -4137,6 +4240,11 @@ impl<'a> Socket<'a> {
 
         // compare max bytes allowed by cwnd with max bytes allowed by remote
         let max_send = capped_send_seq.min(self.cwnd_room(capped_send_seq));
+        let max_send = if self.waits_for_frame(cx, max_send, capped_send_seq, effective_mss) {
+            0
+        } else {
+            max_send
+        };
 
         // Can we send at least 1 octet?
         let mut can_send = max_send != 0;
@@ -4248,7 +4356,9 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "segmentation-offload")]
     fn frame_for_rate(&self, mss: usize) -> usize {
         let rtt = self.rtte.smoothed_rtt() as usize;
-        if rtt < 2 || mss == 0 {
+        // By the shortest round trip: the queue of a hundred connections
+        // makes the smoothed one long, and small frames only add to it.
+        if rtt < 2 || self.rtte.min_rtt < 2 || mss == 0 {
             return usize::MAX;
         }
         let rate = self.congestion_controller.inner().window().saturating_mul(2) / rtt;
@@ -4305,23 +4415,40 @@ impl<'a> Socket<'a> {
         } else if self.timer.should_retransmit(cx.now()) {
             if let (Timer::Retransmit { .. }, true) = (self.timer, self.probe_armed) {
                 // WSOS: loss probe. Nothing was ACKed for 2·SRTT with
-                // several segments in flight: the tail of the window is
-                // lost. Resend from the last ACK like the RTO, but halve the
-                // window as for a loss instead of collapsing it to one
-                // segment, and with no RTO backoff. Next time the full RTO.
-                net_debug!("loss probe: resending from the last ACK");
+                // several segments in flight: the tail of the window is lost,
+                // or the answer is late. One segment asks which; the SACK of
+                // it shows every hole below, and only then the window goes
+                // down. Resending everything at once sent thousands of
+                // segments twice when a queue made the answers late.
+                // No answer to that either, or no such reports: resend from
+                // the last ACK like the RTO, but halve the window as for a
+                // loss instead of collapsing it to one segment, and with no
+                // RTO backoff. On a path that loses every fifth packet the
+                // probe is lost as often. Next time the full RTO.
+                net_debug!("loss probe");
                 WSOS_LOSS_PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                let in_flight = self.flight_size();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_loss(cx.now(), in_flight);
-                self.resend_lost();
-                // The answer will tell how much the path takes.
-                if self.recover.is_some() {
-                    self.reduction = Some(sack::Reduction::new(in_flight, 2 * self.remote_mss));
+                if self.remote_has_sack
+                    && !self.probe_asked
+                    && self.sack.is_clear()
+                    && self.recover.is_none()
+                    && self.remote_win_len > 0
+                    && !self.tx_buffer.is_empty()
+                {
+                    self.probe_due = true;
+                    self.probe_asked = true;
+                } else {
+                    let in_flight = self.flight_size();
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_loss(cx.now(), in_flight);
+                    self.resend_lost();
+                    // The answer will tell how much the path takes.
+                    if self.recover.is_some() {
+                        self.reduction = Some(sack::Reduction::new(in_flight, 2 * self.remote_mss));
+                    }
                 }
                 self.probe_armed = false;
-                self.probe_used = true;
+                self.probe_used = !self.probe_due;
                 self.raise_probe = None;
                 self.raise_at = None;
             } else if let Timer::Retransmit { .. } = self.timer {
@@ -4381,6 +4508,7 @@ impl<'a> Socket<'a> {
                 }
 
                 self.pending_fast_retransmit = true;
+                self.resent_blindly = false;
                 self.recover = Some(self.remote_last_seq);
                 self.sack.start(self.local_seq_no);
                 if self.remote_has_sack {
@@ -4476,6 +4604,7 @@ impl<'a> Socket<'a> {
 
         let mut is_zero_window_probe = false;
         let mut fast_retransmit = false;
+        let mut probes = None;
         let mut resends_lost = false;
         // WSOS: the MSS to take if this segment, of the full size, is ACKed.
         let mut raising = None;
@@ -4589,6 +4718,26 @@ impl<'a> Socket<'a> {
                     fast_retransmit = true;
 
                     0
+                } else if self.probe_due {
+                    // WSOS: new data if there is any: it cannot be a waste.
+                    // Otherwise the last segment, for a report of all holes.
+                    let sent = self.flight_size().min(self.tx_buffer.len());
+                    let new = (self.tx_buffer.len() - sent)
+                        .min(self.remote_win_len.saturating_sub(sent))
+                        .min(effective_mss);
+                    let (offset, size) = if new > 0 && (new == effective_mss || sent + new == self.tx_buffer.len()) {
+                        (sent, new)
+                    } else {
+                        let size = sent.min(effective_mss);
+                        (sent - size, size)
+                    };
+                    repr.seq_number = self.local_seq_no + offset;
+                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    probes = Some(TailProbe {
+                        end: repr.seq_number + repr.payload.len(),
+                        again: offset < sent,
+                    });
+                    offset
                 } else if let Some((offset, len)) = self.lost_to_resend() {
                     // WSOS: the next hole the peer reported, or what is left
                     // of it.
@@ -4762,6 +4911,10 @@ impl<'a> Socket<'a> {
                 self.raise_probe = None;
                 self.raise_at = None;
             }
+        }
+        if probes.is_some() {
+            self.probe_due = false;
+            self.tail_probe = probes;
         }
         if let Some(mss) = raising {
             self.raise_probe = Some(MssProbe {
@@ -10769,6 +10922,172 @@ mod test {
         assert!(!s.probe_used);
     }
 
+    /// Eight segments in flight, no answer: a loss probe is to go out at 1020.
+    fn silent_socket() -> TestSocket {
+        let mut s = sack_socket();
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.congestion_controller.inner_mut().set_mss(3);
+        s.rtte.sample(2);
+        s.arm_retransmit(Instant::from_millis(1010));
+        assert!(s.probe_armed);
+        s
+    }
+
+    fn window(s: &TestSocket) -> usize {
+        s.congestion_controller.inner().window()
+    }
+
+    /// WSOS: a segment resent though it was only late: the next one that late
+    /// is waited for. A new connection starts anew.
+    #[test]
+    fn test_reordering_is_learned() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.remote_has_sack = true;
+        send!(s, time 0, sack_ack(0, &[]));
+        s.send_slice(&[7; 60]).unwrap();
+        for i in 0..20 {
+            s.cx.set_now(Instant::from_millis(1000 + i));
+            let _ = s.socket.dispatch(&mut s.cx, |_, _, _| Ok::<_, ()>(()));
+        }
+        // Three segments overtook the first one: resent.
+        send!(s, time 1050, sack_ack(0, &[(3, 12)]));
+        recv!(s, time 1050, Ok(sack_data(0, &[7; 3])));
+        // The late one arrives, then the copy.
+        send!(s, time 1051, sack_ack(12, &[]));
+        send!(s, time 1052, sack_ack(12, &[(0, 3)]));
+        assert_eq!(s.reordering, 4);
+        s.recover = None;
+        s.sack.finish();
+        // Three again: not a loss. Five are.
+        send!(s, time 1053, sack_ack(12, &[(15, 24)]));
+        recv_nothing!(s, time 1053);
+        send!(s, time 1054, sack_ack(12, &[(15, 30)]));
+        recv!(s, time 1054, Ok(sack_data(12, &[7; 3])));
+        s.reset();
+        assert_eq!(s.reordering, 2);
+    }
+
+    /// WSOS: a peer with SACK is asked with the last segment alone; its report
+    /// shows the holes, and only then the window goes down.
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_loss_probe_finds_the_holes() {
+        let mut s = silent_socket();
+        let before = window(&s);
+        recv_nothing!(s, time 1019);
+        recv!(s, time 1020, Ok(sack_data(21, b"hhh")));
+        recv_nothing!(s, time 1021);
+        assert_eq!(window(&s), before);
+        assert_eq!(s.flight_size(), 24);
+        // Two segments below the probe are lost: too few for three duplicates.
+        send!(s, time 1022, sack_ack(15, &[(21, 24)]));
+        let grown = window(&s);
+        recv!(s, time 1022, Ok(sack_data(15, b"fff")));
+        assert!(window(&s) < grown);
+        recv_nothing!(s, time 1022);
+        send!(s, time 1024, sack_ack(18, &[(21, 24)]));
+        recv!(s, time 1024, Ok(sack_data(18, b"ggg")));
+        recv_nothing!(s, time 1024);
+        send!(s, time 1026, sack_ack(24, &[]));
+        assert!(s.recover.is_none() && s.tail_probe.is_none());
+    }
+
+    /// The probe is lost too: after as long again everything is resent.
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_loss_probe_is_lost() {
+        let mut s = silent_socket();
+        let before = window(&s);
+        recv!(s, time 1020, Ok(sack_data(21, b"hhh")));
+        recv_nothing!(s, time 1029);
+        for (i, part) in [b"aaa", b"bbb", b"ccc"].iter().enumerate() {
+            recv!(s, time 1030, Ok(sack_data(3 * i, *part)));
+        }
+        assert!(s.probe_used && s.tail_probe.is_none());
+        assert!(window(&s) < before + 9);
+    }
+
+    /// The answer was only late: nothing goes out twice but the probe, and the
+    /// window stays.
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_loss_probe_for_a_late_answer() {
+        let mut s = silent_socket();
+        let before = window(&s);
+        recv!(s, time 1020, Ok(sack_data(21, b"hhh")));
+        send!(s, time 1021, sack_ack(24, &[]));
+        assert!(s.tail_probe.is_some(), "not known yet which copy arrived");
+        s.send_slice(b"iii").unwrap();
+        recv!(s, time 1022, Ok(sack_data(24, b"iii")));
+        // The second copy is reported (RFC 2883).
+        send!(s, time 1023, sack_ack(24, &[(21, 24)]));
+        assert!(s.tail_probe.is_none());
+        send!(s, time 1024, sack_ack(27, &[]));
+        assert!(window(&s) >= before);
+    }
+
+    /// The probe itself filled the only hole: a loss, though nothing else
+    /// tells of it.
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_loss_probe_repairs_the_loss() {
+        let mut s = silent_socket();
+        recv!(s, time 1020, Ok(sack_data(21, b"hhh")));
+        send!(s, time 1022, sack_ack(24, &[]));
+        let before = window(&s);
+        s.send_slice(b"iii").unwrap();
+        recv!(s, time 1023, Ok(sack_data(24, b"iii")));
+        send!(s, time 1025, sack_ack(27, &[]));
+        assert!(s.tail_probe.is_none());
+        send!(s, time 1026, sack_ack(27, &[]));
+        assert!(window(&s) < before, "{} {before}", window(&s));
+    }
+
+    /// New data, if there is any, asks as well and is never a waste. The full
+    /// congestion window does not hold it.
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_loss_probe_takes_new_data() {
+        let mut s = silent_socket();
+        s.send_slice(b"iiijjj").unwrap();
+        s.congestion_controller.inner_mut().on_rto(Instant::from_millis(1010), 24);
+        recv_nothing!(s, time 1019);
+        // The device is full: the probe is not forgotten.
+        s.cx.set_now(Instant::from_millis(1020));
+        assert!(s.socket.dispatch(&mut s.cx, |_, _, _| Err(())).is_err());
+        recv!(s, time 1020, Ok(sack_data(24, b"iii")));
+        recv_nothing!(s, time 1020);
+        assert!(s.tail_probe.is_some_and(|p| !p.again));
+    }
+
+    /// WSOS: a little room in the window waits for the next ACK, but never
+    /// with too little in the network, in recovery or at the end of the data.
+    #[cfg(all(feature = "segmentation-offload", feature = "socket-tcp-cubic"))]
+    #[test]
+    fn test_waits_for_a_whole_frame() {
+        let (interface, _, _) = crate::tests::segmentation_offload::setup_segmenting(crate::phy::Medium::Ip);
+        let mut s = TestSocket {
+            cx: interface.inner,
+            ..sack_socket()
+        };
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.congestion_controller.inner_mut().set_mss(3);
+        let window = window(&s);
+        assert_eq!(window, 30);
+        let waits = |s: &TestSocket, room, want| s.waits_for_frame(&s.cx, room, want, 3);
+        assert!(waits(&s, 6, 100));
+        assert!(!waits(&s, 10, 100), "a third of the window");
+        assert!(!waits(&s, 6, 6), "the end of the data");
+        s.recover = Some(LOCAL_SEQ + 1 + 24);
+        assert!(!waits(&s, 6, 100), "recovery");
+        s.recover = None;
+        s.remote_last_seq = s.local_seq_no + 15;
+        assert!(!waits(&s, 6, 100), "half of the window is in the network");
+        let plain = sack_socket();
+        assert!(!plain.waits_for_frame(&plain.cx, 6, 100, 3), "the device does not cut frames");
+    }
+
     #[test]
     fn test_fast_retransmit_duplicate_detection_with_data() {
         let mut s = socket_established();
@@ -11329,6 +11648,10 @@ mod test {
         s.rtte.sample(2);
         let window = s.congestion_controller.inner().window();
         assert_eq!(s.frame_for_rate(100), (window + 4096) / 100 * 100);
+        // A queue made the round trip long; the path itself is next door.
+        s.rtte.min_rtt = 1;
+        s.rtte.srtt = 20;
+        assert_eq!(s.frame_for_rate(1410), usize::MAX);
     }
 
     #[cfg(feature = "segmentation-offload")]
