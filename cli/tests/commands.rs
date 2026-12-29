@@ -496,6 +496,12 @@ fn success(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// Незаконченные выгрузки в каталоге.
+fn unfinished(dir: &Path) -> usize {
+    let names = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name());
+    names.filter(|n| n.to_string_lossy().ends_with(".part")).count()
+}
+
 #[test]
 fn help_version_and_invalid_command_lines() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -1000,7 +1006,7 @@ esac
     assert_eq!(denied.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&denied.stderr).contains("snapshot missing"));
     assert_eq!(fs::read(dir.join("backup.tar")).unwrap(), archive);
-    assert!(!dir.join("backup.tar.part").exists());
+    assert_eq!(unfinished(dir), 0);
     let bad = invoke(&["restore", "fixture", "missing.tar"]);
     assert_eq!(bad.status.code(), Some(1));
     assert_eq!(
@@ -2738,12 +2744,12 @@ esac
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("export failed: connection dropped"), "{err}");
     assert!(!dir.join("out.tar").exists());
-    assert!(!dir.join("out.tar.part").exists());
+    assert_eq!(unfinished(dir), 0);
 
     let out = wsos_env(dir, &["backup", "fixture", "missing/out.tar"], &envs(""));
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("out.tar.part"),
+        String::from_utf8_lossy(&out.stderr).contains("out.tar."),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

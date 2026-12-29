@@ -1079,7 +1079,7 @@ pub fn backup(
     if !data_only {
         args.push("--system");
     }
-    let part = bundle::suffixed(file, ".part");
+    let part = crate::safefs::beside(file, "part");
     // В архиве секреты: читать может только владелец.
     let out = crate::safefs::fresh(&part, true).map_err(|e| format!("{}: {e}", part.display()))?;
     let drop_part = |e: String| {

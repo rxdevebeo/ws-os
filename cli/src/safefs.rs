@@ -5,9 +5,9 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
-use std::path::Path;
-#[cfg(any(windows, test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Новый пустой файл на месте `path`: прежний файл или ссылка удаляется, а не
 /// открывается. `private` — доступ только владельцу с самого создания.
@@ -30,10 +30,44 @@ pub fn fresh(path: &Path, private: bool) -> io::Result<File> {
     opts.open(path)
 }
 
-/// Файл `out` из частей целиком или никак: через `out.tmp` рядом и
+/// Имя рядом с `out` для незаконченного файла: `out.ЧИСЛА.end`. Своё у каждого
+/// вызова: общий файл второй запуск подменил бы первому перед переименованием.
+/// Брошенные оборванными запусками удаляются через сутки: идущий запуск свой
+/// файл пишет, и время у него свежее.
+pub fn beside(out: &Path, end: &str) -> PathBuf {
+    sweep(out, end);
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    crate::bundle::suffixed(out, &format!(".{}-{now}-{n}.{end}", std::process::id()))
+}
+
+const ABANDONED: Duration = Duration::from_secs(24 * 3600);
+
+fn sweep(out: &Path, end: &str) {
+    let Some(name) = out.file_name().and_then(|n| n.to_str()) else { return };
+    let dir = out.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let (head, tail) = (format!("{name}."), format!(".{end}"));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let found = entry.file_name();
+        let numbers = found.to_str().and_then(|n| n.strip_prefix(&head)?.strip_suffix(&tail));
+        let ours = numbers.is_some_and(|n| {
+            n.split('-').count() == 3 && n.split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        });
+        let old = || {
+            let time = entry.metadata().and_then(|m| m.modified()).ok()?;
+            Some(SystemTime::now().duration_since(time).ok()? > ABANDONED)
+        };
+        if ours && old() == Some(true) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Файл `out` из частей целиком или никак: через файл рядом ([`beside`]) и
 /// переименование. Прежний `out` с его правами заменяется.
 pub fn place(out: &Path, parts: &[&[u8]], private: bool) -> io::Result<()> {
-    let tmp = crate::bundle::suffixed(out, ".tmp");
+    let tmp = beside(out, "tmp");
     let mut file = fresh(&tmp, private)?;
     let written = parts.iter().try_for_each(|part| file.write_all(part));
     drop(file);
@@ -323,13 +357,35 @@ mod tests {
         d
     }
 
+    /// Второй запуск с тем же файлом незаконченного первого не трогает.
+    #[test]
+    fn two_runs_do_not_share_an_unfinished_file() {
+        let d = scratch("beside");
+        let out = d.join("out");
+        let (a, b) = (beside(&out, "part"), beside(&out, "part"));
+        assert_ne!(a, b);
+        fs::write(&a, "first").unwrap();
+        fs::write(&b, "second").unwrap();
+        for foreign in ["out.part", "out.1-2.part", "other.1-2-3.part"] {
+            fs::write(d.join(foreign), "not ours").unwrap();
+        }
+        place(&out, &[b"third"], false).unwrap();
+        beside(&out, "part");
+        assert_eq!(fs::read(&a).unwrap(), b"first");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 6);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// Прежний файл заменяется вместе с правами, временного не остаётся.
     #[test]
     fn a_file_is_replaced_whole() {
         let d = scratch("place");
         let out = d.join("out");
         fs::write(&out, "old and longer").unwrap();
-        fs::write(d.join("out.tmp"), "left by a crash").unwrap();
+        let left = d.join("out.1-2-3.tmp");
+        fs::write(&left, "left by a crash").unwrap();
+        let old = SystemTime::now() - 2 * ABANDONED;
+        fs::File::options().write(true).open(&left).unwrap().set_modified(old).unwrap();
         place(&out, &[b"ne", b"w"], true).unwrap();
         assert_eq!(fs::read(&out).unwrap(), b"new");
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
@@ -353,7 +409,7 @@ mod tests {
         }
         fs::create_dir(d.join("dir")).unwrap();
         assert!(place(&d.join("dir"), &[b"x"], false).is_err());
-        assert!(!d.join("dir.tmp").exists());
+        assert!(!fs::read_dir(&d).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -364,10 +420,15 @@ mod tests {
         let d = scratch("link");
         fs::write(d.join("victim"), "mine").unwrap();
         for private in [false, true] {
-            for planted in ["out", "out.tmp"] {
-                symlink("victim", d.join(planted)).unwrap();
+            // Имя временного файла не угадать, но и занятое ссылка не отдаёт.
+            symlink("victim", d.join("busy")).unwrap();
+            drop(fresh(&d.join("busy"), private).unwrap());
+            assert_eq!(fs::read(d.join("victim")).unwrap(), b"mine");
+            fs::remove_file(d.join("busy")).unwrap();
+            {
+                symlink("victim", d.join("out")).unwrap();
                 place(&d.join("out"), &[b"image"], private).unwrap();
-                assert_eq!(fs::read(d.join("victim")).unwrap(), b"mine", "{planted}");
+                assert_eq!(fs::read(d.join("victim")).unwrap(), b"mine");
                 assert!(fs::symlink_metadata(d.join("out")).unwrap().is_file());
                 fs::remove_file(d.join("out")).unwrap();
             }
