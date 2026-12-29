@@ -1376,6 +1376,49 @@ fn no_memory() -> ! {
             refused[1] += 1;
         }
     }
+    // `mremap` порциями: отказ на любой из них оставляет память на прежнем
+    // месте и целой, а новое место — свободным.
+    const SYS_MREMAP: usize = 25;
+    const SYS_MSYNC: usize = 26;
+    const SYS_MUNMAP: usize = 11;
+    const PAGE: usize = 4096;
+    // Три порции по 32 МиБ. Страниц мало, а таблиц много: отказ нужен и на
+    // переносе, и на возврате, поэтому кругов сотни.
+    const SIZE: usize = 96 << 20;
+    const STEP: usize = 2 << 20;
+    const EDGE: usize = 16 * PAGE;
+    let mut moves = [0usize; 2];
+    for _ in 0..600 {
+        // Область шире переносимой: снять её середину — значит разрезать.
+        let whole = insist(|| mmap(0, SIZE + 2 * EDGE, 3, 0x22)) as usize;
+        let at = whole + EDGE;
+        let cell = |base: usize, page: usize| (base + page * STEP) as *mut usize;
+        for page in 0..SIZE / STEP {
+            // SAFETY: своё отображение.
+            unsafe { cell(at, page).write_volatile(page + 1) };
+        }
+        // SAFETY: переносится своё отображение; прежний адрес после успеха не читается.
+        let r = unsafe { syscall6(SYS_MREMAP, at, SIZE, SIZE + EDGE, 1, 0, 0) };
+        sure(r > 0 || r == -ENOMEM, b"mremap: an address or ENOMEM");
+        let moved = r > 0;
+        moves[usize::from(moved)] += 1;
+        let now = if moved { r as usize } else { at };
+        // SAFETY: своё отображение.
+        let kept = (0..SIZE / STEP).all(|page| unsafe { cell(now, page).read_volatile() } == page + 1);
+        sure(kept, b"mremap keeps every page");
+        // SAFETY: только вопрос об адресах; затем снимаются свои отображения.
+        unsafe {
+            let left = (0..SIZE / STEP).any(|p| syscall3(SYS_MSYNC, at + p * STEP, PAGE, 1) == 0);
+            sure(left != moved, b"mremap frees the old addresses");
+            let r = insist(|| syscall3(SYS_MUNMAP, whole, SIZE + 2 * EDGE, 0));
+            sure(r == 0, b"munmap of the old area");
+            if moved {
+                let r = insist(|| syscall3(SYS_MUNMAP, now, SIZE + EDGE, 0));
+                sure(r == 0, b"munmap of the new area");
+            }
+        }
+    }
+    check(moves[0] > 0 && moves[1] > 0, b"mremap was refused and succeeded");
     check(refused[0] > 0, b"select was refused memory at least once");
     check(refused[1] > 0, b"close_range was refused memory at least once");
     exit(0)
