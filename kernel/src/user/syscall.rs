@@ -2825,7 +2825,8 @@ async fn mremap(t: &mut Thread, old: u64, old_len: u64, new_len: u64, flags: u64
 }
 
 /// Переносит страницы порциями и снимает прежнее отображение; ответ — новое
-/// начало. При нехватке памяти всё возвращается на прежнее место.
+/// начало. Не вышло — всё возвращается на прежнее место: нового программа не
+/// узнает.
 async fn move_in_pieces(t: &Thread, m: &mut super::vm::Move) -> Result<u64, VmError> {
     let (new, whole) = (m.new.start(), m.old);
     let mut rest = whole;
@@ -2861,19 +2862,22 @@ async fn move_in_pieces(t: &Thread, m: &mut super::vm::Move) -> Result<u64, VmEr
     let Some((e, reached)) = failed else {
         return Ok(new);
     };
-    // Другой поток снял или заменил одно из отображений: возвращать некуда.
-    if !matches!(e, VmError::NoMemory) {
-        return Err(e);
-    }
     let mut done = Pages::between(whole.start(), reached);
+    let mut most = MOVE_BACK;
     while let Some(p) = done {
         {
             let mut space = t.proc.space.lock();
             // Таблицы — того места, откуда страницы возвращаются.
-            let end = (p.start() + MOVE_BACK).min(p.end());
+            let end = (p.start() + most).min(p.end());
             let Some(now) = p.sub(p.start(), end) else { break };
-            space.move_piece(m, now, true)?;
-            done = Pages::between(end, p.end());
+            // Другой поток снял, заменил или разрезал область: порция делится до
+            // страниц, и пропадают только те, которым возвращаться некуда.
+            if space.move_piece(m, now, true).is_err() && now.len() > PAGE {
+                most = (now.len() / PAGE).div_ceil(2) * PAGE;
+            } else {
+                most = (most * 2).min(MOVE_BACK);
+                done = Pages::between(end, p.end());
+            }
         }
         super::yield_now().await;
     }

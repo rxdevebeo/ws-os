@@ -895,13 +895,15 @@ impl AddressSpace {
     /// Переносит свои страницы порции `p` прежнего места на новое, а с `back`
     /// — обратно. Кадр всё время записан в одном месте: между порциями другие
     /// потоки программы работают и могут снять любое из двух отображений.
-    /// Сняли или заменили — `Fault`, и страницы остаются где были.
+    /// Сняли или заменили — `Fault`, и страницы остаются где были. Прежнему месту
+    /// за это время могли сменить права: страницы возвращаются и туда, с ними.
     pub fn move_piece(&mut self, m: &mut Move, p: Pages, back: bool) -> Result<(), VmError> {
         let shift = p.start() - m.old.start();
         let there = Pages::new(m.new.start() + shift, p.len()).ok_or(VmError::Fault)?;
-        if !self.is_part(p, m, shift) || !self.is_part(there, m, shift) {
+        let home = self.part(p, m, shift).filter(|prot| back || *prot == m.what.0);
+        let (Some(prot), true) = (home, self.is_part(there, m, shift)) else {
             return Err(VmError::Fault);
-        }
+        };
         let (from, to) = if back { (there, p) } else { (p, there) };
         let evicted = crate::smp::evict(self.root());
         self.harvest_held(from.start(), from.end(), Some(&evicted));
@@ -918,7 +920,11 @@ impl AddressSpace {
         // Опустевшие таблицы прежнего места остаются до его снятия: возврат
         // обходится без новых и отказать не может.
         drop(evicted);
-        moved
+        moved?;
+        match prot == m.what.0 {
+            true => Ok(()),
+            false => self.protect(p, prot),
+        }
     }
 
     /// Снимает порцию `p` опустевшего места: прежнего, а с `back` — нового.
@@ -939,15 +945,19 @@ impl AddressSpace {
 
     /// `p` — всё ещё часть переносимого отображения со сдвигом `shift`.
     fn is_part(&self, p: Pages, m: &Move, shift: u64) -> bool {
-        let Some((prot, file)) = self.mapping(p) else {
-            return false;
+        self.part(p, m, shift) == Some(m.what.0)
+    }
+
+    /// Права `p`, если это часть переносимого отображения, хотя бы и с другими
+    /// правами.
+    fn part(&self, p: Pages, m: &Move, shift: u64) -> Option<Prot> {
+        let (prot, file) = self.mapping(p)?;
+        let same = match (&file, &m.what.1) {
+            (None, None) => true,
+            (Some((a, at)), Some((b, from))) => a.same(b) && *at == from + shift,
+            _ => false,
         };
-        prot == m.what.0
-            && match (&file, &m.what.1) {
-                (None, None) => true,
-                (Some((a, at)), Some((b, from))) => a.same(b) && *at == from + shift,
-                _ => false,
-            }
+        same.then_some(prot)
     }
 
     /// Повторяет записи таблицы для своих страниц `old` с адреса `to`.

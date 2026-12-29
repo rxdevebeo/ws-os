@@ -759,6 +759,57 @@ static void signals_in_long_calls(void) {
     puts("ABI signals do not cut long calls");
 }
 
+static struct { char *at; size_t size; long wait_us; volatile int go; } guard;
+
+static void *guard_main(void *unused) {
+    (void)unused;
+    while (!guard.go)
+        ;
+    usleep((useconds_t)guard.wait_us);
+    // Too late for the old place is fine.
+    mprotect(guard.at, guard.size, PROT_READ);
+    return NULL;
+}
+
+// Another thread changes the protection of a part of the area during the move:
+// the call moves everything or nothing, and no page is lost.
+static void remap_under_mprotect(void) {
+    enum { ROUNDS = 16 };
+    size_t page = (size_t)sysconf(_SC_PAGESIZE), size = 40u << 20, wide = size + (8u << 20);
+    long whole_us = 0;
+    for (int round = 0; round <= ROUNDS; ++round) {
+        char *area = mmap(NULL, size + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        require(area != MAP_FAILED, "mmap area to protect");
+        for (size_t at = 0; at < size; at += page)
+            *(size_t *)(area + at) = at + 1;
+        // Round 0 is not disturbed: it shows how long the move takes.
+        guard.size = round % 2 ? page : size / 2;
+        guard.at = area + size - guard.size;
+        guard.wait_us = whole_us * (round - 1) / ROUNDS;
+        guard.go = 0;
+        pthread_t thread;
+        require(round == 0 || pthread_create(&thread, NULL, guard_main, NULL) == 0, "guard thread");
+        struct timespec from, to;
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        guard.go = 1;
+        char *moved = mremap(area, size, wide, MREMAP_MAYMOVE);
+        int error = errno;
+        clock_gettime(CLOCK_MONOTONIC, &to);
+        if (round == 0)
+            whole_us = (long)((nanoseconds(to) - nanoseconds(from)) / 1000);
+        else
+            require(pthread_join(thread, NULL) == 0, "join guard");
+        require(moved != MAP_FAILED || error == EFAULT, "mremap under mprotect");
+        char *now = moved != MAP_FAILED ? moved : area;
+        for (size_t at = 0; at < size; at += page)
+            require(*(size_t *)(now + at) == at + 1, "no page is lost under mprotect");
+        if (moved != MAP_FAILED)
+            require(munmap(moved, wide) == 0, "munmap moved area");
+        require(munmap(area, size + page) == 0, "munmap old area");
+    }
+    puts("ABI mremap under mprotect keeps every page");
+}
+
 static void vdso_clocks(void) {
     require(getauxval(AT_SYSINFO_EHDR) != 0, "AT_SYSINFO_EHDR");
     void *image = dlopen("linux-vdso.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -1300,6 +1351,7 @@ int main(int argc, char **argv) {
     truncated_mapping();
     remap_probe();
     signals_in_long_calls();
+    remap_under_mprotect();
     remap_moves();
     splices();
     int_arguments();
