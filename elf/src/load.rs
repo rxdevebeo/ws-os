@@ -50,6 +50,13 @@ pub fn wx_conflict(previous: Permissions, next: Permissions) -> bool {
     (previous.exec && next.write) || (previous.write && next.exec)
 }
 
+/// Есть ли сегмент сразу и записываемый, и исполняемый: такой памяти профиль
+/// без права на новый код не даёт и загрузчику.
+pub fn has_wx(header: &Header) -> bool {
+    const WX: u32 = PF_W | PF_X;
+    header.phdrs.iter().any(|p| p.kind == PT_LOAD && p.flags & WX == WX)
+}
+
 /// Проверенный сегмент `PT_LOAD` с байтами файла для отображения.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Segment<'a> {

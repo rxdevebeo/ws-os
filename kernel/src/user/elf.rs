@@ -167,7 +167,8 @@ fn map_segments(
 /// Загружает `elf` в `space` и строит стек с `argv`, `envp` и auxv. Программа
 /// с интерпретатором (PT_INTERP, например `/lib/ld-musl-x86_64.so.1`): он
 /// берётся из rootfs и загружается ниже `MMAP_TOP`; управление получает он, а
-/// программу ему описывают AT_PHDR, AT_ENTRY и AT_BASE.
+/// программу ему описывают AT_PHDR, AT_ENTRY и AT_BASE. `exec` — профиль даёт
+/// исполняемую память.
 pub fn load(
     space: &mut AddressSpace,
     elf: &'static [u8],
@@ -175,8 +176,18 @@ pub fn load(
     argv: &[&str],
     envp: &[&str],
     generation: u32,
+    exec: bool,
 ) -> Result<Loaded, ElfError> {
+    let allowed = |h: &Header| {
+        if exec || !load::has_wx(h) {
+            return Ok(());
+        }
+        Err(ElfError::Unsupported(
+            "a segment is both writable and executable, and the profile gives no executable memory",
+        ))
+    };
     let h = parse(elf)?;
+    allowed(&h)?;
     let interp = load::interp(elf, &h)?;
     // Один вызов генератора на запуск. Первые 16 байт идут только в AT_RANDOM,
     // у каждого сдвига свой 32-битный фрагмент. Для ET_EXEC пятый не нужен.
@@ -216,6 +227,7 @@ pub fn load(
                 return Err(ElfError::Unsupported("interpreter is not a file"));
             };
             let lh = parse(ld)?;
+            allowed(&lh)?;
             if lh.kind != ET_DYN {
                 return Err(ElfError::Unsupported("interpreter is not ET_DYN"));
             }

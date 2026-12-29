@@ -210,7 +210,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 ```
 
 Use `profile = "native"`. The binary must be static and must not create
-executable memory, so a JIT does not work. Java with GraalVM Native Image and C#
+executable memory, so a JIT does not work; a binary with a segment that is both writable
+and executable does not start. Java with GraalVM Native Image and C#
 with Native AOT are in [Java and C#](JAVA-AND-DOTNET.md).
 
 A Haskell program built by GHC with the threaded runtime starts with

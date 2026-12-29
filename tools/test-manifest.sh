@@ -8,7 +8,8 @@
 #   - исходящее соединение и listen вне манифеста — EACCES;
 #   - вызов вне профиля (fork) завершает процесс; страницы сверх бюджета
 #     памяти — завершение (SIGKILL); дескрипторов не больше бюджета (EMFILE);
-#   - задание консоли: ssh HOST run hello.
+#   - задание консоли: ssh HOST run hello;
+#   - файл с сегментом для записи и исполнения без исполняемой памяти не запускается.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -24,6 +25,17 @@ cp -al "$base" "$rootfs"
 for s in profile memory fds exec; do
     cp "$WSOS_TARGET_DIR/x86_64-unknown-none/release/hostile" "$rootfs/bin/hostile-$s"
 done
+# Первый сегмент — и записываемый, и исполняемый.
+python3 - "$rootfs/bin/hostile-exec" "$rootfs/bin/hostile-wx" <<'PY'
+import struct, sys
+elf = bytearray(open(sys.argv[1], "rb").read())
+at, = struct.unpack_from("<Q", elf, 32)
+while struct.unpack_from("<I", elf, at)[0] != 1:
+    at += 56
+struct.pack_into("<I", elf, at + 4, 7)
+open(sys.argv[2], "wb").write(elf)
+PY
+chmod +x "$rootfs/bin/hostile-wx"
 keys=out/test-manifest-ssh
 rm -rf "$keys"
 mkdir -p "$keys"
@@ -51,7 +63,7 @@ wait_log() {
 
 wait_log "app.1\[[0-9]*\]: load app listening" 180 && wait_log "app.0\[[0-9]*\]: load app listening" 30 ||
     fail "экземпляры не запустились: $(grep -a 'app\|apps:' "$log" | tail -4)"
-log_has "manifest: 6 programs, 3 jobs" || fail "манифест не прочитан: $(grep -a 'apps:' "$log" | head -2)"
+log_has "manifest: 7 programs, 3 jobs" || fail "манифест не прочитан: $(grep -a 'apps:' "$log" | head -2)"
 
 # Задания до программ.
 log_has "job migrate: exited with code 0" || fail "задание migrate"
@@ -105,6 +117,9 @@ wait_log "hostile-memory\[[0-9]*\]: killed by signal 9 (SIGKILL): out of memory"
 log_lacks "hostile-memory\[[0-9]*\]: FAIL" || fail "hostile-memory: 64 МиБ записаны при бюджете 16"
 wait_log "hostile-fds\[[0-9]*\]: exited with code 0" 30 || fail "бюджет дескрипторов: $(grep -a 'hostile-fds' "$log" | tail -3)"
 wait_log "hostile-exec\[[0-9]*\]: exited with code 0" 30 || fail "код не из выпуска: $(grep -a 'hostile-exec' "$log" | tail -3)"
+wait_log "hostile-wx.*a segment is both writable and executable" 30 || fail "сегмент с записью и исполнением: $(grep -a 'hostile-wx' "$log" | tail -3)"
+log_lacks "hostile-wx\[[0-9]*\]: started" || fail "hostile-wx запущена"
+echo "ok   сегмент с записью и исполнением: без исполняемой памяти программа не запускается"
 echo "ok   профиль cgo: файл выпуска отображён как код, /proc/self/maps — EACCES"
 echo "ok   fork вне профиля bun — процесс завершён; 16 МиБ памяти — завершение (SIGKILL) на 64 МиБ; 16 дескрипторов — EMFILE"
 

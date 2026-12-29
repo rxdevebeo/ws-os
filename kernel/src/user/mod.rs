@@ -1773,7 +1773,7 @@ fn spawn_process(
     let service = policy.is_ssh();
     let mut space = AddressSpace::new(service)?;
     space.set_page_limit(policy.page_limit());
-    let loaded = elf::load(&mut space, elf_bytes, exe, argv, envp, policy.generation)?;
+    let loaded = elf::load(&mut space, elf_bytes, exe, argv, envp, policy.generation, policy.profile.exec)?;
     let pid = next_id();
     let limit = u64::from(policy.heap_kib()) * 1024;
     let heap = if service {

@@ -617,6 +617,27 @@ fn relocations_reject_malformed_tables() {
 }
 
 #[test]
+fn a_segment_writable_and_executable_is_seen() {
+    let seen = |kind, flags| {
+        let mut segments = base_segments();
+        segments.push(Seg {
+            kind,
+            flags,
+            offset: 0,
+            vaddr: 0x10_0000,
+            filesz: 0,
+            memsz: load::PAGE,
+        });
+        load::has_wx(&parse(&build(ET_DYN, 0x10, &segments, &[], 0x2000)).unwrap())
+    };
+    assert!(!seen(LOAD, READ_WRITE));
+    assert!(!seen(LOAD, READ_EXEC));
+    assert!(seen(LOAD, READ_WRITE | READ_EXEC));
+    // Только загружаемый: `PT_GNU_STACK` с теми же правами памяти не даёт.
+    assert!(!seen(0x6474_e551, READ_WRITE | READ_EXEC));
+}
+
+#[test]
 fn check_model_survives_truncated_and_mutated_files() {
     let mut segments = base_segments();
     let path = b"/lib/ld-musl-x86_64.so.1\0";
