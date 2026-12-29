@@ -916,32 +916,35 @@ pub fn local_port_bound(port: u16) -> bool {
 }
 
 fn port_used_by(port: u16, skip_closing: bool) -> bool {
-    let public: alloc::collections::BTreeSet<SocketHandle> = POOLS.with(|pools| {
-        pools
+    // Свободный порт — обычный случай каждого `connect`: перебор без выделения
+    // памяти, пулы нужны только занятому.
+    let holders: alloc::vec::Vec<SocketHandle> = net::with(|n| {
+        n.sockets
             .iter()
-            .filter(|p| p.listen == Listen::Public)
-            .flat_map(|p| p.slot.keys().copied())
+            .filter(|(_, s)| match s {
+                smoltcp::socket::Socket::Tcp(t) => {
+                    let closing = matches!(
+                        t.state(),
+                        State::FinWait1
+                            | State::FinWait2
+                            | State::Closing
+                            | State::TimeWait
+                            | State::LastAck
+                    );
+                    t.local_endpoint().is_some_and(|e| e.port == port)
+                        && t.state() != State::Closed
+                        && !(skip_closing && closing)
+                }
+                _ => false,
+            })
+            .map(|(h, _)| h)
             .collect()
     });
-    net::with(|n| {
-        n.sockets.iter().any(|(h, s)| match s {
-            smoltcp::socket::Socket::Tcp(t) => {
-                let closing = matches!(
-                    t.state(),
-                    State::FinWait1
-                        | State::FinWait2
-                        | State::Closing
-                        | State::TimeWait
-                        | State::LastAck
-                );
-                t.state() != State::Closed
-                    && !(skip_closing && closing)
-                    && t.local_endpoint().is_some_and(|e| e.port == port)
-                    && !public.contains(&h)
-            }
-            _ => false,
+    !holders.is_empty()
+        && POOLS.with(|pools| {
+            let public = |h| pools.iter().any(|p| p.listen == Listen::Public && p.slot.contains_key(h));
+            !holders.iter().all(public)
         })
-    })
 }
 
 /// Пул порта с адресом `listen` (у порта программы за входной точкой их два).
