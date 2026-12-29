@@ -1,10 +1,11 @@
 # Замер отзывчивости рядом с нарушителями (tools/hetzner-respond.sh): site и
 # base — соседи, h1…h6 — нарушители без единого ключа бюджета. Пробник — один адрес,
-# поэтому предел запросов с адреса ему не мешает.
+# поэтому пределы запросов и соединений с адреса ему не мешают.
 
 volume = true
 gateway_rate_per_ip = 100000
 gateway_burst_per_ip = 100000
+gateway_conns_per_ip = 1000
 
 [program.site]
 command = ["/bin/bun", "/app/respond-site.js"]

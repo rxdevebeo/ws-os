@@ -131,7 +131,11 @@ profiles() {
     g=$(gen)
     cp "$WSOS_TARGET_DIR/x86_64-unknown-none/release/wsos-kernel" "$work/kernel.elf"
     for case in ${PROFILES:-}; do
-        on "$g" "curl -sf 'http://$ip:3001/do?what=${case%[0-9]}&s=9'" >/dev/null
+        if [[ $case == net* ]]; then
+            on "$g" "for p in \$(seq ${case#net}); do (wrk -t2 -c50 -d9s http://$ip:300\$p/blob >/dev/null 2>&1 &); done" </dev/null
+        else
+            on "$g" "curl -sf 'http://$ip:3001/do?what=${case%[0-9]}&s=9'" >/dev/null
+        fi
         sleep 2
         console profile 5 all >"$work/profile-$case.txt" || true
         sleep 4

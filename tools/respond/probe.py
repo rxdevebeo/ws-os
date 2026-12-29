@@ -119,6 +119,15 @@ def exits(host, ports, until, out):
         time.sleep(0.2)
 
 
+def received():
+    """Счётчики TCP генератора: пришло не по порядку и пришло повторно (повтор был лишним)."""
+    with open("/proc/net/netstat") as f:
+        lines = f.read().splitlines()
+    names, values = next((a.split(), b.split()) for a, b in zip(lines, lines[1:]) if a.startswith("TcpExt:") and "TCPOFOQueue" in a)
+    all_ = dict(zip(names, values))
+    return {k: int(all_[k]) for k in ("TCPOFOQueue", "TCPDSACKOldSent")}
+
+
 def summary(times, bad):
     times.sort()
     at = lambda p: round(times[min(len(times) - 1, int(len(times) * p))], 2) if times else None
@@ -141,6 +150,7 @@ def main():
                 continue
             for h in hogs:
                 get(host, 3000 + h, f"/do?what={what}&s={seconds + 4}")
+        before = received()
         loads = [subprocess.Popen(["wrk", "-t2", f"-c{conns}", f"-d{seconds + 3}s", "--timeout", "30s",
                                    f"http://{host}:{3000 + h}/blob"], stdout=subprocess.PIPE, text=True)
                  for h in range(1, net + 1)]
@@ -163,12 +173,13 @@ def main():
         row["traffic"] = [next((x.split()[1] for x in p.communicate()[0].splitlines() if x.startswith("Transfer/sec")), "?")
                           for p in loads]
         time.sleep(3)
+        row["received"] = {k: v - before[k] for k, v in received().items()}
         row["exits"] = len(ended)
         row["hogs"] = [count(host, 3000 + h) for h in range(1, 7)]
         with open(path, "a") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         brief = "; ".join(f"{k} {row[k]['p50']}/{row[k]['p99']}/{row[k]['max']}{' ОТКАЗЫ ' + str(row[k]['bad']) if row[k]['bad'] else ''}" for k in jobs)
-        print(f"{system} {case}: {brief}; {row['traffic']} {row['hogs'][0]}{' завершений ' + str(len(ended)) if ended else ''}", flush=True)
+        print(f"{system} {case}: {brief}; {row['traffic']}{' ' + str(row['received']) if net else ''} {row['hogs'][0]}{' завершений ' + str(len(ended)) if ended else ''}", flush=True)
     print("check:", get(host, 3007, "/check", 120)[1].decode().strip(), flush=True)
 
 
