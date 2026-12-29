@@ -5,7 +5,9 @@
 #   - соединение, которое ведёт другой процесс, живёт и отвечает;
 #   - новые соединения отвечают сразу, не дожидаясь перезапуска;
 #   - соединения, которых упавший не успел взять, переходят живому: обрывается
-#     только то, что он уже вёл, и ни одно не висит.
+#     только то, что он уже вёл, и ни одно не висит;
+#   - живой полон, и соединение ждёт у остановленного: место у живого
+#     освободилось — ответ сразу, а не после перезапуска.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUN=${BUN:-${XDG_CACHE_HOME:-$HOME/.cache}/wsos/bun-musl/bun-linux-x64-musl/bun}
@@ -92,4 +94,70 @@ moved=$(grep -ao 'given to others: [0-9]*' "$log" | awk '{n += $NF} END {print n
 ((moved > 0)) || fail "ни одно непринятое соединение не перешло живому процессу"
 curl --silent --fail --max-time 10 "http://127.0.0.1:$app_port/" >/dev/null || fail "ответ в конце"
 grep -aq "lock order inversion" "$log" && fail "нарушен порядок замков"
+kill "$qemu"
+wait "$qemu" 2>/dev/null || true
+cp "$log" "$log.boot1"
+# Мало мест: процесс заполняется несколькими соединениями.
+WSOS_GATEWAY_CONNS=8 APP_PORT=3000 WSOS_INIT="/bin/bun /app/load.js" start_server http-procs
+for ((i = 0; i < 120; i++)); do
+    curl --silent --fail --max-time 5 "http://127.0.0.1:$app_port/" >/dev/null && break
+    sleep 1
+done
+python3 -I - "$app_port" "$url/metrics" <<'PY' || fail "полный живой процесс"
+import socket, sys, time, urllib.request
+port, metrics = int(sys.argv[1]), sys.argv[2]
+
+def starts():
+    text = urllib.request.urlopen(metrics, timeout=20).read().decode()
+    return next(int(l.split()[1]) for l in text.splitlines() if l.startswith("gw_http_starts "))
+
+def ask(s, path):
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+
+def answered(s, limit):
+    s.settimeout(limit)
+    try:
+        return s.recv(65536).startswith(b"HTTP/1.1 200")
+    except TimeoutError:
+        return False
+
+def connect():
+    s = socket.create_connection(("127.0.0.1", port), timeout=20)
+    ask(s, "/")
+    return s
+
+kept = connect()
+assert answered(kept, 20), "до падений"
+for n in range(9):
+    # Соединение достаётся процессу, у которого их меньше, — не тому, где kept.
+    victim = connect()
+    assert answered(victim, 20), f"падение {n}"
+    before = starts()
+    ask(victim, "/test/kill-http")
+    victim.settimeout(20)
+    try:
+        victim.recv(1)
+    except ConnectionError:
+        pass
+    victim.close()
+    if n == 8:
+        break
+    while starts() == before:
+        time.sleep(0.05)
+# Пауза перед запуском — 5 с. Живой заполняется, очередное ждёт у остановленного.
+living = [kept]
+for _ in range(8):
+    s = connect()
+    if not answered(s, 0.7):
+        break
+    living.append(s)
+else:
+    raise AssertionError("у живого процесса нет предела: проверять нечего")
+living.pop().close()
+began = time.time()
+assert answered(s, 1.5), "место освободилось, а соединение ждёт перезапуска"
+took = time.time() - began
+assert starts() == before, "процесс перезапущен раньше паузы: проверка ничего не проверила"
+print(f"живой вёл {len(living) + 1}, ждавшее получило ответ через {took:.2f} с")
+PY
 echo "ok   http-procs: падений 9, перешло живому: $moved"

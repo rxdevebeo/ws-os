@@ -740,6 +740,9 @@ async fn hung(slot: &Slot) -> &'static str {
     "takes no events"
 }
 
+/// Как часто ждущим у остановленного процесса ищется место у живых, мс.
+const HAND_OVER_MS: u64 = 50;
+
 /// Держит процесс места `i` запущенным: вместо упавшего или зависшего — новый.
 async fn supervise_one(i: usize) {
     let slot = &SLOTS[i];
@@ -778,7 +781,16 @@ async fn supervise_one(i: usize) {
         if time::uptime_us() - started > 60_000_000 {
             pause_ms = 0;
         }
-        crate::timer::sleep_ms(pause_ms).await;
+        // Живые бывают полны: место у них освободится раньше, чем кончится пауза.
+        let until = time::uptime_us() + pause_ms * 1000;
+        loop {
+            hand_over(i);
+            let left = until.saturating_sub(time::uptime_us()) / 1000;
+            crate::timer::sleep_ms(left.min(HAND_OVER_MS)).await;
+            if left <= HAND_OVER_MS {
+                break;
+            }
+        }
         pause_ms = (pause_ms * 2).clamp(50, 5_000);
     }
 }
