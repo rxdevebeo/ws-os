@@ -78,6 +78,9 @@ struct State {
     /// Узлов над изменёнными страницами, с которыми пора делать контрольную
     /// точку.
     leaves: usize,
+    /// Суперблок отправлен, а диск о нём не ответил: до удачного повтора
+    /// хранилище не меняется.
+    unsealed: Option<commit::Unsealed>,
 }
 
 impl State {
@@ -1129,6 +1132,7 @@ pub fn init(nvme: crate::nvme::Selection, secondary: crate::nvme::Selection) {
         half: false,
         lost: false,
         leaves,
+        unsealed: None,
     };
     let started = crate::time::uptime_us();
     match load(&mut st) {

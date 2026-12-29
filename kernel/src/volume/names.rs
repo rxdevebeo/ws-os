@@ -614,7 +614,7 @@ pub(super) async fn apply(st: &mut State, c: &Capture) -> Result<Writes, Error> 
                     let mut b = Frame::new().ok_or(Error::NoMemory)?;
                     b.bytes().fill(0);
                     b.bytes()[..part.len()].copy_from_slice(part);
-                    if let Some(at) = st.store.stage(id, i, b.bytes())? {
+                    if let Some(at) = st.store.stage_again(id, i, b.bytes())? {
                         writes.push((at, Buf(b)));
                     }
                 }

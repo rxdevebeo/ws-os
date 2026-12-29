@@ -2348,6 +2348,7 @@ fn abandoned() -> Result<(), Error> {
 /// Одна фиксация того, что просили (по частям, если изменений много).
 async fn write_changes(all: bool, files: &BTreeSet<u64>, owed: &mut Owed) -> Result<Done, Error> {
     abandoned()?;
+    seal().await?;
     let any = state(|s| s.enqueue(all, files))?;
     let pin = all && archive::wanted();
     if !any && !pin && owed.is_empty() && !on_store(|s| s.dirty()).await? {
@@ -2683,6 +2684,7 @@ async fn reap() -> Result<bool, Error> {
 /// Составляет план фиксации хранилища и пишет его; `pin` — контрольной точкой,
 /// которую прочтёт выгрузка.
 async fn write_plan(half: usize, pin: bool, owed: &mut Owed) -> Result<(), Error> {
+    seal().await?;
     let checkpoint = on_store(|s| pin || s.leaves() + s.changed_files() >= half || s.due()).await?;
     if checkpoint {
         fetch(Need::Checkpoint).await?;
@@ -2707,31 +2709,53 @@ async fn write_plan(half: usize, pin: bool, owed: &mut Owed) -> Result<(), Error
     }
     let copy = plan.superblock.clone();
     let [first, second] = plan.supers;
-    let mut head = [(first, plan.superblock), (second, copy)];
+    *UNSEALED.lock() = Some(Unsealed {
+        next: plan.next,
+        head: [(first, plan.superblock), (second, copy)],
+        pin,
+    });
+    seal().await
+}
+
+/// Фиксация, у которой на носителе всё, кроме, может быть, суперблока. До
+/// удачного повтора хранилище не меняется: новый план удерживал бы блоки
+/// этого, и на почти полном диске место кончилось бы раньше отказов.
+struct Unsealed {
+    next: Pending,
+    head: [(u64, Box<Block>); 2],
+    pin: bool,
+}
+
+/// Берёт её только [`committer`].
+static UNSEALED: IrqMutex<Option<Unsealed>> = IrqMutex::new("db superblock", None);
+
+/// Пишет суперблок последнего плана, если он ещё не на диске; хранилище
+/// принимает план.
+async fn seal() -> Result<(), Error> {
+    let Some(mut u) = UNSEALED.lock().take() else {
+        return Ok(());
+    };
     let written = async {
-        io(Op::Write, &mut head).await?;
+        io(Op::Write, &mut u.head).await?;
         flush().await
     };
     let done = written.await;
-    settle(plan.next, done, pin).await
-}
-
-/// Суперблок на диске (или мог туда попасть): хранилище принимает план.
-async fn settle(next: Pending, done: Result<(), Error>, pin: bool) -> Result<(), Error> {
     UNSURE.store(done.is_err(), Ordering::Release);
+    if done.is_err() {
+        // Выгрузка получит ошибку: отпустить закреплённое было бы некому.
+        u.pin = false;
+        *UNSEALED.lock() = Some(u);
+        let free = on_store(|s| s.free()).await?;
+        state(|s| s.free = free)?;
+        return done;
+    }
     let (free, generation) = on_store(|s| {
-        match done {
-            Ok(()) => {
-                s.apply(next);
-                if pin {
-                    archive::pin(s);
-                }
-            }
-            Err(_) => s.hold(next),
+        s.apply(u.next);
+        if u.pin {
+            archive::pin(s);
         }
         (s.free(), s.generation())
     })
     .await?;
-    state(|s| (s.free, s.generation) = (free, generation))?;
-    done
+    state(|s| (s.free, s.generation) = (free, generation))
 }

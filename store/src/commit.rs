@@ -18,7 +18,10 @@ use alloc::vec::Vec;
 /// 3. `superblock` в оба блока `supers`, можно сразу;
 /// 4. сброс; затем [`Store::apply`].
 ///
-/// Ошибка на шагах 1–2 — [`Store::abort`], на 3–4 — [`Store::hold`].
+/// Ошибка на шагах 1–2 — [`Store::abort`]. На 3–4 — повторять те же шаги 3–4,
+/// пока не удадутся: данные плана на носителе, а хранилище до [`Store::apply`]
+/// не меняется, и попытки не занимают нового места. Кто повторять не может, —
+/// [`Store::hold`].
 pub struct Plan<B = Box<Block>> {
     pub writes: Vec<(u64, B)>,
     pub superblock: Box<Block>,

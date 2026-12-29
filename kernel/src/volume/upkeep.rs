@@ -48,6 +48,13 @@ pub(super) fn queued(request: &Request) -> bool {
 /// Выполняет запрос или начинает работу.
 pub(super) async fn serve(st: &mut State, request: Request) -> Result<Result<Reply, Job>, Error> {
     const NO_MIRROR: Error = Error::Invalid("data volume has no configured mirror");
+    let reads = matches!(
+        request,
+        Request::Open(_) | Request::Pages { .. } | Request::Files { .. } | Request::Snapshots
+    );
+    if !reads {
+        commit::finish(st).await?;
+    }
     Ok(Ok(match request {
         Request::Scrub => {
             return Ok(Err(Job::Scrub {

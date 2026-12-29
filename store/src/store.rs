@@ -1442,6 +1442,36 @@ impl Store {
     /// нечего. [`Error::NoSpace`] при [`Store::reclaimable`] — нужна
     /// контрольная точка.
     pub fn stage(&mut self, id: u32, page: u32, data: &mut Block) -> Result<Option<u64>, Error> {
+        self.put_page(id, page, data, None)
+    }
+
+    /// [`Store::stage`] для повтора неудавшейся фиксации: странице, которая
+    /// уже перенесена после последней фиксации, достаётся тот же блок. Иначе
+    /// каждая попытка занимала бы место заново, и на почти полном диске повтор
+    /// отказывал бы и тогда, когда диск снова пишет. Прежних записей в этот
+    /// блок быть уже не должно: их порядок с новой неизвестен.
+    pub fn stage_again(
+        &mut self,
+        id: u32,
+        page: u32,
+        data: &mut Block,
+    ) -> Result<Option<u64>, Error> {
+        self.put_page(id, page, data, self.staged_at(id, page))
+    }
+
+    /// Блок страницы, перенесённой после последней фиксации.
+    pub fn staged_at(&self, id: u32, page: u32) -> Option<u64> {
+        let p = self.live.get(&id)?.overlay.get(&page)?;
+        (!p.is_hole() && p.birth == self.next_generation()).then_some(p.block)
+    }
+
+    fn put_page(
+        &mut self,
+        id: u32,
+        page: u32,
+        data: &mut Block,
+        same: Option<u64>,
+    ) -> Result<Option<u64>, Error> {
         self.idle()?;
         let r = self.row(id)?;
         if r.kind == Kind::Dir {
@@ -1460,22 +1490,28 @@ impl Store {
         let new = if data.iter().all(|&b| b == 0) {
             Ptr::HOLE
         } else {
-            if self.free() <= self.reserve() {
-                return Err(Error::NoSpace);
-            }
+            let block = match same {
+                Some(block) => block,
+                None if self.free() <= self.reserve() => return Err(Error::NoSpace),
+                None => {
+                    let block = self.take()?;
+                    self.staged.push(block);
+                    block
+                }
+            };
             let at = At {
-                block: self.take()?,
+                block,
                 birth: self.next_generation(),
                 file: id,
                 page,
                 level: 0,
             };
-            self.staged.push(at.block);
             self.nodes.seal(at, data)
         };
         let leaf = page / self.nodes.fan() as u32;
         let l = self.live.entry(id).or_default();
         match l.overlay.insert(page, new) {
+            Some(old) if old.block == new.block => {}
             Some(old) if !old.is_hole() => self.released.push((old.block, old.birth)),
             Some(_) => {}
             None => self.overlaid += 1,

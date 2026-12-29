@@ -1018,9 +1018,9 @@ impl MemFile {
     }
 
     /// Сколько из первых [`COUNT_STEP`] страниц с `from` фиксация запишет на
-    /// самом деле (не дыра и не нули) и откуда считать дальше. Без копий: в
+    /// самом деле (не дыра и не нули), кроме `skip`, и откуда считать дальше. Без копий: в
     /// ненулевой странице проверка кончается на первом ненулевом слове.
-    pub fn count_data(&self, from: u64) -> (u64, Option<u64>) {
+    pub fn count_data(&self, from: u64, skip: impl Fn(u64) -> bool) -> (u64, Option<u64>) {
         let pages = self.pages.lock();
         let Some(f) = &pages.frozen else {
             return (0, None);
@@ -1028,7 +1028,7 @@ impl MemFile {
         let end = f.pages();
         let stop = (from + COUNT_STEP).min(end);
         let mut count = 0;
-        for index in (from..stop).filter(|&i| f.is_dirty(i)) {
+        for index in (from..stop).filter(|&i| f.is_dirty(i) && !skip(i)) {
             let frame = match f.saved.get(&index) {
                 Some(&frame) => frame,
                 None => pages.get(index),

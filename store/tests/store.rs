@@ -679,6 +679,39 @@ fn a_released_pin_keeps_the_previous_state() {
     }
 }
 
+/// Повтор того же набора страниц после отказа записи не занимает нового места.
+#[test]
+fn a_repeated_commit_takes_no_new_space() {
+    for id in GUARDS {
+        let mut d = Mem::new(MIN_BLOCKS);
+        let mut s = Store::format(&mut d, guard(id).unwrap()).unwrap();
+        let f = s.create(ROOT, "f", Kind::File, 0).unwrap();
+        s.set_len(&mut d, f, 1000 * BLOCK as u64).unwrap();
+        s.commit(&mut d, true).unwrap();
+        let mut left = Vec::new();
+        for round in 0..50u64 {
+            for p in 0..1000 {
+                let mut b = page(round << 32 | u64::from(p), BLOCK);
+                let at = s.stage_again(f, p, &mut b).unwrap().unwrap();
+                d.write(at, &b).unwrap();
+            }
+            d.fail_after = Some(0);
+            s.commit(&mut d, round % 2 == 0).unwrap_err();
+            d.fail_after = None;
+            left.push(s.free());
+        }
+        assert!(left.iter().all(|f| *f == left[0]), "{left:?}");
+        s.commit(&mut d, false).unwrap();
+        s.verify(&mut d).unwrap();
+        // Зафиксированное на месте не переписывается.
+        assert_eq!(s.staged_at(f, 7), None);
+        let mut m = mount(&mut d);
+        let mut b = [0; BLOCK];
+        m.read_page(&mut d, f, 7, &mut b).unwrap();
+        assert!(b == page(49 << 32 | 7, BLOCK));
+    }
+}
+
 #[test]
 fn a_grown_disk_gives_its_space() {
     let mut d = Mem::new(GROUP + 2);

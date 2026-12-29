@@ -9,11 +9,12 @@ use crate::fs;
 use crate::fs::MemFile;
 use crate::storage::Gate;
 use crate::sync::{AsyncGuard, AsyncLock, IrqMutex};
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use wsos_store::{BLOCK, Block, BlockBuf, Error, Need, NewBuf, Plan, Store};
+use wsos_store::{BLOCK, Block, BlockBuf, Error, Need, NewBuf, Pending, Plan, Store};
 
 /// Блок для диска: страница файла, цель ссылки или узел дерева.
 pub(super) struct Buf(pub(super) Frame);
@@ -35,6 +36,17 @@ impl NewBuf for Buf {
 }
 
 pub(super) type Writes = Vec<(u64, Buf)>;
+
+/// Фиксация, у которой на носителе всё, кроме, может быть, суперблока. Новый
+/// план вместо повтора удерживал бы блоки этого: на диске может оказаться любой
+/// из них, и на почти полном томе место кончилось бы раньше отказов.
+pub(super) struct Unsealed {
+    next: Pending,
+    head: [(u64, Box<Block>); 2],
+    /// План — из [`commit_capture`] с таким `kernel_only`: с суперблоком
+    /// хранилище снова без половины изменений.
+    capture: Option<bool>,
+}
 
 /// Столько скопированных страниц пишется на диск, не дожидаясь остальных:
 /// снимок 400 МиБ не занимает ещё столько же памяти.
@@ -136,10 +148,16 @@ pub(super) async fn commit(st: &mut State) -> Result<bool, Error> {
     if SWAP.load(Ordering::Acquire) == SWAP_ABANDONED {
         return match st.torn {
             true => Err(Error::Io),
-            false => commit_as(st, true).await,
+            false => match finish(st).await {
+                Ok(()) => commit_as(st, true).await,
+                Err(e) => Err(e),
+            },
         };
     }
-    let r = commit_or_reclaim(st).await;
+    let r = match finish(st).await {
+        Ok(()) => commit_or_reclaim(st).await,
+        Err(e) => Err(e),
+    };
     match (SWAP.load(Ordering::Acquire), &r) {
         (SWAP_TRIED_ONCE | SWAP_WHOLE, Ok(_)) => {
             UNDO.lock().clear();
@@ -308,6 +326,9 @@ async fn commit_capture(
     st.torn |= !kernel_only;
     st.half = true;
     let r = carry(st, capture).await;
+    if let Some(u) = &mut st.unsealed {
+        u.capture = Some(kernel_only);
+    }
     // Список изменений разошёлся с хранилищем: следующая фиксация сверит всё.
     st.lost = matches!(
         r,
@@ -374,7 +395,10 @@ async fn room(st: &State, c: &Capture, kernel_only: bool) -> Result<(), Error> {
         for f in &c.files {
             let mut from = Some(0);
             while let Some(at) = from {
-                let (count, next) = f.file.count_data(at);
+                // Повтор пишет в те же блоки ([`Store::stage_again`]).
+                let id = f.file.id();
+                let again = |i| st.store.staged_at(id, i as u32).is_some();
+                let (count, next) = f.file.count_data(at, again);
                 pages += count;
                 from = next;
                 crate::user::yield_now().await;
@@ -462,7 +486,7 @@ async fn carry(st: &mut State, c: &Capture) -> Result<(), Error> {
                 }
                 page.bytes().fill(0);
             }
-            if let Some(b) = st.store.stage(id, i as u32, page.bytes())? {
+            if let Some(b) = st.store.stage_again(id, i as u32, page.bytes())? {
                 writes.push((b, Buf(page)));
             }
             if writes.len() >= BATCH {
@@ -515,7 +539,34 @@ async fn nodes(st: &mut State) -> Result<(), Error> {
     Ok(())
 }
 
+/// Повторяет суперблок прошлой фиксации, если диск о нём не ответил. До этого
+/// хранилище ничего менять не даёт.
+pub(super) async fn finish(st: &mut State) -> Result<(), Error> {
+    let Some(u) = &mut st.unsealed else {
+        return Ok(());
+    };
+    if let Err(e) = st.disks.seal(&mut u.head).await {
+        UNSURE.store(true, Ordering::Release);
+        return Err(e);
+    }
+    let Some(u) = st.unsealed.take() else {
+        return Ok(());
+    };
+    st.store.apply(u.next);
+    if let Some(kernel_only) = u.capture {
+        st.torn &= kernel_only;
+        st.half = false;
+    }
+    UNSURE.store(false, Ordering::Release);
+    st.disks.committed(st.store.generation());
+    GENERATION.store(st.store.generation(), Ordering::Release);
+    crate::metrics::VOL_USED_BLOCKS.set(st.store.capacity().1);
+    crate::metrics::VOL_CACHE_BYTES.set((st.store.cached_nodes() * BLOCK) as u64);
+    Ok(())
+}
+
 async fn write(st: &mut State, mut writes: Writes, checkpoint: bool) -> Result<(), Error> {
+    finish(st).await?;
     loop {
         let checkpoint = checkpoint || st.store.due();
         if checkpoint {
@@ -553,19 +604,13 @@ async fn write(st: &mut State, mut writes: Writes, checkpoint: bool) -> Result<(
         }
         let copy = plan.superblock.clone();
         let [first, second] = plan.supers;
-        let mut head = [(first, plan.superblock), (second, copy)];
-        if let Err(e) = st.disks.seal(&mut head).await {
-            // Суперблок мог дойти до диска: его блоки не занимать (Х5).
-            st.store.hold(plan.next);
-            UNSURE.store(true, Ordering::Release);
-            return Err(e);
-        }
-        st.store.apply(plan.next);
-        UNSURE.store(false, Ordering::Release);
-        st.disks.committed(st.store.generation());
-        GENERATION.store(st.store.generation(), Ordering::Release);
-        crate::metrics::VOL_USED_BLOCKS.set(st.store.capacity().1);
-        crate::metrics::VOL_CACHE_BYTES.set((st.store.cached_nodes() * BLOCK) as u64);
+        // Не ответит — суперблок мог и дойти: его блоки не занимать (Х5).
+        st.unsealed = Some(Unsealed {
+            next: plan.next,
+            head: [(first, plan.superblock), (second, copy)],
+            capture: None,
+        });
+        finish(st).await?;
         // Половина выпала на суперблоке: отметка о ней — до ответа.
         if !st.disks.lone() || st.store.mirror().is_none_or(|m| m.alone != 0) {
             return Ok(());
