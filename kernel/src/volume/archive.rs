@@ -289,18 +289,24 @@ impl Source {
 const ACME_ACCOUNT: &str = "acme/account.pk8";
 const ACME_COPIES: [&str; 3] = ["", ".new", ".deactivated"];
 
-/// Те же файлы на томе: в области клиента, а в снимке прежней раскладки — в
-/// корне.
-fn acme_accounts() -> Vec<String> {
+/// Тот же ключ на томе: в области клиента, а в снимке прежней раскладки — в
+/// корне. Область, у которой программы в манифесте больше нет, могла быть
+/// клиентом прежнего выпуска.
+fn is_acme_account(path: &str) -> bool {
     let programs = crate::apps::get().map_or(&[][..], |m| &m.programs);
-    let mut out = Vec::new();
-    for p in programs.iter().filter(|p| p.acme) {
-        for copy in ACME_COPIES {
-            out.push(format!("{ACME_ACCOUNT}{copy}"));
-            out.push(format!("{}/{}/{ACME_ACCOUNT}{copy}", fs::AREAS, p.process.area));
+    let area = path.strip_prefix(fs::AREAS).and_then(|p| p.strip_prefix('/')?.split_once('/'));
+    let file = area.map_or(path, |(_, file)| file);
+    let copy = file.strip_prefix(ACME_ACCOUNT);
+    if !copy.is_some_and(|copy| ACME_COPIES.contains(&copy)) {
+        return false;
+    }
+    match area {
+        None => programs.iter().any(|p| p.acme),
+        Some((area, _)) => {
+            let mut owners = programs.iter().filter(|p| p.process.area == *area).peekable();
+            owners.peek().is_none() || owners.any(|p| p.acme)
         }
     }
-    out
 }
 
 /// Пишет снимок архивом tar. Ошибка: началась ли выдача (тогда архив
@@ -328,7 +334,6 @@ pub async fn export(
     let (mut files, mut bytes) = (0u64, 0u64);
     // Ключ учётной записи ACME: им отзывают сертификаты сайта. Без него клиент
     // заводит новую запись, поэтому в копии данных он ни к чему.
-    let accounts = acme_accounts();
     // Файл с несколькими именами: первое — данными, остальные — ссылками.
     let mut written: BTreeMap<u32, &str> = BTreeMap::new();
     let mut skipped = 0;
@@ -336,7 +341,7 @@ pub async fn export(
     for n in contents.names() {
         // Копии ключа хранилища годятся только этой машине.
         let own = n.path.strip_prefix(KERNEL_DIR) == Some(crate::vaultkey::FILE);
-        let account = accounts.contains(&n.path);
+        let account = is_acme_account(&n.path);
         if own || (account || n.path.starts_with(KERNEL_DIR)) && !system {
             continue;
         }

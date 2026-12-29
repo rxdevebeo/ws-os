@@ -255,6 +255,9 @@ tar -xf "$work/system.tar" -C "$work/x"
 cp "$work/x/$account" "$work/x/$account.deactivated"
 cp "$work/x/$account" "$work/x/$account.new"
 echo note >"$work/x/.apps/acme/acme/note"
+# Клиент, которого в манифесте уже нет: его область осталась на томе.
+mkdir -p "$work/x/.apps/gone/acme"
+cp "$work/x/$account" "$work/x/.apps/gone/acme/account.pk8"
 tar --format=ustar -C "$work/x" -cf "$work/more.tar" .apps
 out=$(console volume import --replace <"$work/more.tar") || fail "volume import: $out"
 for ((i = 0; i < 120; i++)); do
@@ -272,8 +275,9 @@ tar -tf "$work/system.tar" >"$work/names"
 for name in "" .deactivated .new; do
     grep -qxF "$account$name" "$work/names" || fail "с --system нет account.pk8$name: $(tr '\n' ' ' <"$work/names")"
 done
+grep -qxF ".apps/gone/acme/account.pk8" "$work/names" || fail "с --system нет ключа убранного клиента"
 console volume export </dev/null >"$work/plain.tar" || fail "volume export"
 lacks "$work/plain.tar"
 grep -qxF ".apps/acme/acme/note" "$work/names" || fail "в копии нет обычного файла клиента ACME"
 rm -rf "$work"
-ok "обычная копия тома: ключа учётной записи ACME и его отложенных копий нет, с --system — есть"
+ok "обычная копия тома: ключа учётной записи ACME, его отложенных копий и ключа убранного клиента нет, с --system — есть"
