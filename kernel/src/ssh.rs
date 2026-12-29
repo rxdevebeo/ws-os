@@ -302,6 +302,9 @@ struct State {
     control_write: crate::sync::AsyncLock,
     /// Номер сеанса с загрузки: связывает записи журнала одного входа.
     session: u64,
+    started_us: u64,
+    /// Байт соединения в обе стороны.
+    traffic: Cell<u64>,
 }
 
 static SESSIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -312,6 +315,17 @@ pub fn sessions() -> u64 {
 }
 
 impl State {
+    fn passed(&self, bytes: usize) {
+        self.traffic.set(self.traffic.get().saturating_add(bytes as u64));
+    }
+
+    fn spent(&self) -> wsos_sshmon::Spent {
+        wsos_sshmon::Spent {
+            bytes: self.traffic.get(),
+            seconds: (crate::time::uptime_us() - self.started_us) / 1_000_000,
+        }
+    }
+
     fn start(&self, pty: bool, command: Option<&str>) {
         self.pty.set(pty);
         let mode = match command {
@@ -349,6 +363,8 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
         limited: Cell::new(false),
         handle: conn.handle(),
         control_write: crate::sync::AsyncLock::new("ssh control"),
+        started_us: crate::time::uptime_us(),
+        traffic: Cell::new(0),
     };
     let run = async {
         let (net, net_end) = pipe::pair(NET_PIPE, None);
@@ -360,8 +376,8 @@ async fn session(conn: &mut TcpConn) -> Result<(), &'static str> {
         })?;
         let process = Reap(process);
         let r = match select4(
-            from_client(&mut rd, &net),
-            to_client(&net, &mut wr),
+            from_client(&mut rd, &net, &state),
+            to_client(&net, &mut wr, &state),
             requests(&control, &state),
             console_when_ready(&control, &data, &state),
         )
@@ -484,26 +500,32 @@ impl Drop for Reap {
 }
 
 /// Байты клиента — процессу.
-async fn from_client(rd: &mut impl Read, net: &End) -> Result<(), &'static str> {
+async fn from_client(rd: &mut impl Read, net: &End, state: &State) -> Result<(), &'static str> {
     let mut buf = [0u8; 2048];
     loop {
         match rd.read(&mut buf).await {
             Ok(0) | Err(_) => return Ok(()),
-            Ok(n) => write_all(net, &buf[..n]).await?,
+            Ok(n) => {
+                state.passed(n);
+                write_all(net, &buf[..n]).await?;
+            }
         }
     }
 }
 
 /// Байты процесса — клиенту; конец — процесс завершился и всё отдано.
-async fn to_client(net: &End, wr: &mut impl Write) -> Result<(), &'static str> {
+async fn to_client(net: &End, wr: &mut impl Write, state: &State) -> Result<(), &'static str> {
     let mut buf = [0u8; 2048];
     loop {
         match net.read_async(&mut buf).await {
             Ok(0) | Err(_) => return Err("ssh process ended"),
-            Ok(n) => wr
-                .write_all(&buf[..n])
-                .await
-                .map_err(|_| "connection closed")?,
+            Ok(n) => {
+                wr.write_all(&buf[..n])
+                    .await
+                    .map_err(|_| "connection closed")?;
+                // После отправки: байты, которые клиент не принял, не в счёт.
+                state.passed(n);
+            }
         }
     }
 }
@@ -595,7 +617,7 @@ async fn requests(control: &End, state: &State) -> Result<(), &'static str> {
         read_exact(control, &mut payload[..len]).await?;
         let request = Request::decode(header[0], &payload[..len])
             .ok_or_else(|| violation("malformed request"))?;
-        let reply = match monitor.request(request, &keys).map_err(violation)? {
+        let reply = match monitor.request(request, &keys, state.spent()).map_err(violation)? {
             Step::Reply(r) => r,
             Step::Failed => {
                 fail_auth(state)?;

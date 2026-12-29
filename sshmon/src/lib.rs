@@ -317,6 +317,33 @@ pub const MAX_QUERIES: u32 = 32;
 /// M13).
 pub const MAX_SIGNATURES: u32 = 256;
 
+/// Из них — сразу, без оглядки на [`Spent`]: обмен до входа и запас.
+pub const FREE_SIGNATURES: u32 = 4;
+/// Ещё одна — за столько байт соединения: чаще ключи не меняет и клиент с
+/// `RekeyLimit 32K`.
+pub const BYTES_PER_SIGNATURE: u64 = 16 * 1024;
+/// Или за столько секунд: клиент с `RekeyLimit default 1m` меняет их и в тишине.
+pub const SECONDS_PER_SIGNATURE: u64 = 60;
+
+/// Сколько соединение уже передало и длится. Подпись — это чужой обмен
+/// ключами, в котором захваченный процесс выдаёт себя за хост: все 256 сразу
+/// он не получит.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Spent {
+    /// Байт в обе стороны.
+    pub bytes: u64,
+    pub seconds: u64,
+}
+
+impl Spent {
+    fn signatures(self) -> u32 {
+        let earned = (self.bytes / BYTES_PER_SIGNATURE)
+            .saturating_add(self.seconds / SECONDS_PER_SIGNATURE);
+        let most = u64::from(MAX_SIGNATURES - FREE_SIGNATURES);
+        FREE_SIGNATURES + earned.min(most) as u32
+    }
+}
+
 impl Monitor {
     pub fn new() -> Self {
         Self::default()
@@ -326,6 +353,7 @@ impl Monitor {
         &mut self,
         request: Request<'a>,
         keys: &impl Keys,
+        spent: Spent,
     ) -> Result<Step<'a>, &'static str> {
         let before_login = matches!(
             request,
@@ -350,7 +378,7 @@ impl Monitor {
                     return Err("second host signature before login");
                 }
                 self.signatures += 1;
-                if self.signatures > MAX_SIGNATURES {
+                if self.signatures > spent.signatures() {
                     return Err("too many host signatures");
                 }
                 self.session.get_or_insert(*h);

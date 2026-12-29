@@ -5,7 +5,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use wsos_sshmon::{
-    HEADER, Keys, MAX_COMMAND, MAX_PAYLOAD, MAX_USER, Monitor, Reply, Request, SignedData, Step,
+    HEADER, Keys, MAX_COMMAND, MAX_PAYLOAD, MAX_USER, Monitor, Reply, Request, SignedData, Spent, Step,
     payload_len,
 };
 
@@ -181,7 +181,11 @@ fuzz_target!(|data: &[u8]| {
         let was_logged = logged_in;
         let was_started = started;
         let had_session = session_seen;
-        let result = monitor.request(request, &keys);
+        let spent = Spent {
+            bytes: u64::from(r.u16()) << (r.u8() % 48),
+            seconds: u64::from(r.u16()),
+        };
+        let result = monitor.request(request, &keys, spent);
 
         if was_logged && before_login {
             assert!(result.is_err());

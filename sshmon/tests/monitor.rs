@@ -47,6 +47,9 @@ fn sign_in(client: &SigningKey, session: &[u8; 32], user: &[u8]) -> ([u8; 32], [
     (key, client.sign(data.bytes()).to_bytes())
 }
 
+/// Соединение, которое ещё ничего не передало.
+const NEW: Spent = Spent { bytes: 0, seconds: 0 };
+
 const SHELL: Request = Request::Start {
     pty: false,
     command: None,
@@ -57,13 +60,13 @@ fn login_then_console() {
     let (host, client) = setup();
     let mut m = Monitor::new();
     let h = [9; 32];
-    let Ok(Step::Reply(Reply::Signature(s))) = m.request(Request::Sign(&h), &host) else {
+    let Ok(Step::Reply(Reply::Signature(s))) = m.request(Request::Sign(&h), &host, NEW) else {
         panic!("no signature");
     };
     assert!(host.verify(&host.host_key(), &h, &s, None));
     let (key, signature) = sign_in(&client, &h, b"wsos");
     assert_eq!(
-        m.request(Request::Query(&key), &host),
+        m.request(Request::Query(&key), &host, NEW),
         Ok(Step::Reply(Reply::Verdict(true)))
     );
     // Разрешённый ключ без подписи — ещё не вход.
@@ -73,12 +76,12 @@ fn login_then_console() {
         stamp: None,
         user: b"wsos",
     };
-    assert_eq!(m.request(login, &host), Ok(Step::LoggedIn(key)));
+    assert_eq!(m.request(login, &host, NEW), Ok(Step::LoggedIn(key)));
     // Смена ключей шифра после входа — можно.
-    assert!(m.request(Request::Sign(&[8; 32]), &host).is_ok());
-    assert!(m.request(SHELL, &host).is_ok());
-    assert!(m.request(SHELL, &host).is_err());
-    assert!(m.request(login, &host).is_err());
+    assert!(m.request(Request::Sign(&[8; 32]), &host, NEW).is_ok());
+    assert!(m.request(SHELL, &host, NEW).is_ok());
+    assert!(m.request(SHELL, &host, NEW).is_err());
+    assert!(m.request(login, &host, NEW).is_err());
 }
 
 #[test]
@@ -87,11 +90,11 @@ fn captured_process_cannot_open_console() {
     let h = [9; 32];
     let (key, good) = sign_in(&client, &h, b"wsos");
     // Без входа и только с вопросом о разрешённом ключе.
-    assert!(Monitor::new().request(SHELL, &host).is_err());
+    assert!(Monitor::new().request(SHELL, &host, NEW).is_err());
     let mut m = Monitor::new();
-    m.request(Request::Sign(&h), &host).unwrap();
-    m.request(Request::Query(&key), &host).unwrap();
-    assert!(m.request(SHELL, &host).is_err());
+    m.request(Request::Sign(&h), &host, NEW).unwrap();
+    m.request(Request::Query(&key), &host, NEW).unwrap();
+    assert!(m.request(SHELL, &host, NEW).is_err());
     // Вход до обмена ключами: сеанса нет, проверять нечего.
     let login = Request::Login {
         key: &key,
@@ -99,7 +102,7 @@ fn captured_process_cannot_open_console() {
         stamp: None,
         user: b"wsos",
     };
-    assert!(Monitor::new().request(login, &host).is_err());
+    assert!(Monitor::new().request(login, &host, NEW).is_err());
     // Подпись из другого сеанса, чужое имя, испорченная подпись, чужой ключ.
     let other = SigningKey::from_bytes(&[3; 32]);
     let (other_key, other_sig) = sign_in(&other, &h, b"wsos");
@@ -113,15 +116,15 @@ fn captured_process_cannot_open_console() {
         (h, key, other_sig, b"wsos"),
     ] {
         let mut m = Monitor::new();
-        m.request(Request::Sign(&session), &host).unwrap();
+        m.request(Request::Sign(&session), &host, NEW).unwrap();
         let login = Request::Login {
             key: &key,
             signature: &signature,
             stamp: None,
             user,
         };
-        assert_eq!(m.request(login, &host), Ok(Step::Failed));
-        assert!(m.request(SHELL, &host).is_err());
+        assert_eq!(m.request(login, &host, NEW), Ok(Step::Failed));
+        assert!(m.request(SHELL, &host, NEW).is_err());
     }
 }
 
@@ -129,8 +132,8 @@ fn captured_process_cannot_open_console() {
 fn one_host_signature_before_login() {
     let (host, _) = setup();
     let mut m = Monitor::new();
-    assert!(m.request(Request::Sign(&[1; 32]), &host).is_ok());
-    assert!(m.request(Request::Sign(&[2; 32]), &host).is_err());
+    assert!(m.request(Request::Sign(&[1; 32]), &host, NEW).is_ok());
+    assert!(m.request(Request::Sign(&[2; 32]), &host, NEW).is_err());
 }
 
 /// Запросы с ответом «да» стоят ядру работы, а отказов среди них нет.
@@ -138,13 +141,13 @@ fn one_host_signature_before_login() {
 fn answered_requests_are_counted() {
     let (host, client) = setup();
     let mut m = Monitor::new();
-    assert!(m.request(Request::HostKey, &host).is_ok());
-    assert!(m.request(Request::HostKey, &host).is_err());
+    assert!(m.request(Request::HostKey, &host, NEW).is_ok());
+    assert!(m.request(Request::HostKey, &host, NEW).is_err());
     let key = client.verifying_key().to_bytes();
     for _ in 0..MAX_QUERIES {
-        assert!(m.request(Request::Query(&key), &host).is_ok());
+        assert!(m.request(Request::Query(&key), &host, NEW).is_ok());
     }
-    assert!(m.request(Request::Query(&key), &host).is_err());
+    assert!(m.request(Request::Query(&key), &host, NEW).is_err());
 }
 
 /// После входа — смены ключей, но не без счёта (аудит 2026-12-16, M13).
@@ -153,7 +156,7 @@ fn host_signatures_after_login_are_counted() {
     let (host, client) = setup();
     let mut m = Monitor::new();
     let h = [9; 32];
-    assert!(m.request(Request::Sign(&h), &host).is_ok());
+    assert!(m.request(Request::Sign(&h), &host, NEW).is_ok());
     let (key, signature) = sign_in(&client, &h, b"wsos");
     let login = Request::Login {
         key: &key,
@@ -161,17 +164,31 @@ fn host_signatures_after_login_are_counted() {
         stamp: None,
         user: b"wsos",
     };
-    assert_eq!(m.request(login, &host), Ok(Step::LoggedIn(key)));
-    for i in 1..MAX_SIGNATURES {
-        assert!(
-            m.request(Request::Sign(&[i as u8; 32]), &host).is_ok(),
-            "{i}"
-        );
+    assert_eq!(m.request(login, &host, NEW), Ok(Step::LoggedIn(key)));
+    let mut sign = |spent| m.request(Request::Sign(&[1; 32]), &host, spent).map(|_| ());
+    let refused = Err("too many host signatures");
+    // Сразу после входа — только запас.
+    for i in 1..FREE_SIGNATURES {
+        assert_eq!(sign(NEW), Ok(()), "{i}");
     }
-    assert_eq!(
-        m.request(Request::Sign(&[0; 32]), &host),
-        Err("too many host signatures")
-    );
+    assert_eq!(sign(NEW), refused);
+    // Отказ завершает соединение; дальше — новое, с тем же порядком входа.
+    let mut m = Monitor::new();
+    assert!(m.request(Request::Sign(&h), &host, NEW).is_ok());
+    assert_eq!(m.request(login, &host, NEW), Ok(Step::LoggedIn(key)));
+    let mut sign = |spent| m.request(Request::Sign(&[1; 32]), &host, spent).map(|_| ());
+    // Клиент с `RekeyLimit 32K` и с обменом раз в минуту не упирается.
+    let mut spent = NEW;
+    for i in 1..MAX_SIGNATURES {
+        if i % 2 == 0 {
+            spent.bytes += BYTES_PER_SIGNATURE;
+        } else {
+            spent.seconds += SECONDS_PER_SIGNATURE;
+        }
+        assert_eq!(sign(spent), Ok(()), "{i}");
+    }
+    let forever = Spent { bytes: u64::MAX, seconds: u64::MAX };
+    assert_eq!(sign(forever), refused);
 }
 
 #[test]
@@ -179,15 +196,15 @@ fn monitor_reports_host_key_and_refuses_unknown_keys() {
     let (host, client) = setup();
     let mut m = Monitor::new();
     assert_eq!(
-        m.request(Request::HostKey, &host),
+        m.request(Request::HostKey, &host, NEW),
         Ok(Step::Reply(Reply::HostKey(host.host_key())))
     );
     let unknown = SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes();
-    assert_eq!(m.request(Request::Query(&unknown), &host), Ok(Step::Failed));
-    assert_eq!(m.request(Request::Refused, &host), Ok(Step::Failed));
+    assert_eq!(m.request(Request::Query(&unknown), &host, NEW), Ok(Step::Failed));
+    assert_eq!(m.request(Request::Refused, &host, NEW), Ok(Step::Failed));
     // Отказ до входа не ломает последующий вход и после входа — тоже отказ.
-    m.request(Request::Sign(&[9; 32]), &host).unwrap();
-    assert_eq!(m.request(Request::Refused, &host), Ok(Step::Failed));
+    m.request(Request::Sign(&[9; 32]), &host, NEW).unwrap();
+    assert_eq!(m.request(Request::Refused, &host, NEW), Ok(Step::Failed));
     let (key, signature) = sign_in(&client, &[9; 32], b"wsos");
     assert_eq!(
         m.request(
@@ -197,12 +214,13 @@ fn monitor_reports_host_key_and_refuses_unknown_keys() {
                 stamp: None,
                 user: b"wsos",
             },
-            &host
+            &host,
+            NEW
         ),
         Ok(Step::LoggedIn(key))
     );
     assert!(
-        m.request(Request::Query(&key), &host)
+        m.request(Request::Query(&key), &host, NEW)
             .unwrap_err()
             .contains("authentication after login")
     );
