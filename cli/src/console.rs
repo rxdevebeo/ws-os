@@ -1053,6 +1053,13 @@ pub fn tar_names(path: &Path) -> Result<u64, String> {
     }
 }
 
+/// Чем кончилась неудачная выгрузка, по её началу: отказ консоль пишет словами
+/// вместо архива. `None` — это начало архива.
+pub fn refusal(head: &[u8]) -> Option<String> {
+    // Имя в заголовке tar дополнено нулями, в словах их нет.
+    (!head.contains(&0)).then(|| String::from_utf8_lossy(head).trim().to_string())
+}
+
 /// Выгрузка тома в `file`: с файлами ядра (`--system`), если не `data_only`.
 pub fn backup(
     host: &str,
@@ -1085,16 +1092,10 @@ pub fn backup(
         if let Ok(f) = fs::File::open(&part) {
             let _ = f.take(300).read_to_end(&mut head);
         }
-        let why: String = String::from_utf8_lossy(&head)
-            .chars()
-            .filter(|c| !c.is_control() || *c == ' ')
-            .collect();
         let _ = fs::remove_file(&part);
-        let why = if why.trim().is_empty() {
-            "connection dropped".to_string()
-        } else {
-            why
-        };
+        let why = refusal(&head).unwrap_or_else(|| "the archive is not whole".into());
+        let why: String = why.chars().filter(|c| !c.is_control()).collect();
+        let why = if why.is_empty() { "connection dropped".to_string() } else { why };
         return Err(format!("export failed: {why} (wsos logs {host} 20)"));
     }
     let names = tar_names(&part).map_err(drop_part)?;

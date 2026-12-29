@@ -521,7 +521,7 @@ async fn open(st: &mut State, name: &str) -> Result<Contents, Error> {
         if text.is_none() {
             log!("volume", "WARNING: snapshot: link {} is damaged on the disk", n.path.escape_debug());
         }
-        *to = String::from(text.unwrap_or("(damaged)"));
+        *to = String::from(text.unwrap_or(super::DAMAGED_LINK));
     }
     Ok(Contents { view, names })
 }

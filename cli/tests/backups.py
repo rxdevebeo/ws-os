@@ -186,6 +186,17 @@ class Backups(unittest.TestCase):
         self.assertTrue({"20200102T000000Z", "notes"} <= set(left), left)
         self.assertEqual(list(self.store.glob(".pull-*")), [])
 
+    def test_an_export_with_damaged_files_leaves_no_copy(self):
+        self.archive({".apps/app/note": b"one"})
+        self.assertEqual(self.pull().returncode, 0)
+        self.age(self.names()[0], "20200101T000000Z")
+        names = self.names()
+        self.serve(f"cat {self.source}; exit 1")
+        r = self.pull()
+        self.assertEqual((r.returncode, self.names()), (1, names))
+        self.assertIn("damaged on the server", r.stderr)
+        self.assertNotIn("note", r.stderr)
+
     def test_one_run_per_directory(self):
         self.archive({".apps/app/note": b"one"})
         self.assertEqual(self.pull().returncode, 0)

@@ -110,6 +110,8 @@ pub struct Damaged {
 }
 
 impl Damaged {
+    pub const ZEROS: &str = "have zeros in place of the lost data";
+    pub const LEFT_OUT: &str = "are not in it";
     /// Имён в сообщении.
     const SHOWN: usize = 20;
 
@@ -124,8 +126,9 @@ impl Damaged {
         self.count == 0
     }
 
-    /// Чем кончается выгрузка, архив которой уже отдан.
-    pub fn finish(self) -> Result<(), Failure> {
+    /// Чем кончается выгрузка, архив которой уже отдан: `fate` — что в нём на
+    /// месте повреждённых файлов.
+    pub fn finish(self, fate: &str) -> Result<(), Failure> {
         if self.count == 0 {
             return Ok(());
         }
@@ -136,7 +139,7 @@ impl Damaged {
         Err((
             true,
             format!(
-                "the archive is complete, but {} files are damaged on the disk and have zeros in place of the lost data: {}{more}",
+                "the archive is complete, but {} files are damaged on the disk and {fate}: {}{more}",
                 self.count,
                 self.names.join(", ")
             ),
@@ -245,7 +248,7 @@ pub async fn export(since: u64, by_key: bool, out: &mut impl Sink) -> Result<(),
     let what = format!("export after {since}: {files} files, {} KiB", bytes / 1024);
     log!("files", "{what}");
     crate::audit::record("files", &what);
-    damaged.finish()
+    damaged.finish(Damaged::ZEROS)
 }
 
 /// Загружает архив [`export`] (с путями): файлы добавляются и заменяют

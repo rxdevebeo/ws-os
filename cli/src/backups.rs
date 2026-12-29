@@ -31,6 +31,8 @@ const KEEP_BAD: usize = 3;
 /// Таблиц одной базы в описании.
 const TABLES: usize = 200;
 const DAY: i64 = 86_400;
+/// Архив начат, а выгрузка кончилась ошибкой.
+const CUT: &str = "the archive is not whole: the connection broke, or files are damaged on the server; the reason is in its log";
 /// Настолько часы могут уйти назад при обычной сверке, секунд.
 const AHEAD: i64 = 300;
 
@@ -567,8 +569,7 @@ fn fetch(o: &Pull, root: &Path, part: &Path) -> Result<(), String> {
             out.write_all(&buf[..n]).map_err(|e| at(part, e))?;
         }
         out.sync_all().map_err(|e| at(part, e))?;
-        // Отказ консоль пишет словами вместо архива.
-        Ok(if total < 4096 { String::from_utf8_lossy(&said).trim().to_string() } else { String::new() })
+        Ok(crate::console::refusal(&said))
     };
     let copied = copy();
     if copied.is_err() {
@@ -577,7 +578,7 @@ fn fetch(o: &Pull, root: &Path, part: &Path) -> Result<(), String> {
     let status = child.wait().map_err(|e| format!("ssh: {e}"))?;
     let said = copied?;
     if !status.success() {
-        return Err(format!("the export failed ({status}): {}", clean(&said)));
+        return Err(format!("the export failed ({status}): {}", clean(&said.unwrap_or_else(|| CUT.into()))));
     }
     Ok(())
 }

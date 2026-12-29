@@ -418,14 +418,16 @@ python3 -I tools/files-backup.py pull HOST /srv/files --key ~/.ssh/wsos-backup -
 
 It takes only new files. If a database refers to files, copy the database first.
 
-A file with damaged blocks does not stop a copy of `/files` or `/db`. The export goes
-on to the end, puts zeros in place of the lost data, and then fails with the names of
-the damaged files. `files-backup.py` leaves these files out of the new copy, lists them
-and exits with an error; the earlier copies still hold them. Such a copy is marked as
-incomplete, it does not remove the last complete one, and `files-backup.py tar DIR`
-takes the last complete one unless you name another. `wsos backups pull --store db`
-does not keep such an archive. To save what can still be read, run
-`ssh HOST db export > db.tar`.
+A file with damaged blocks does not stop an export. It goes on to the end and then
+fails; the names of the damaged files are in the log. In an archive of `/files` or `/db`
+such a file has zeros in place of the lost data, an archive of `/data` does not have it.
+`files-backup.py` leaves these files out of the new copy, lists them and exits with an
+error; the earlier copies still hold them. Such a copy is marked as incomplete, it does
+not remove the last complete one, and `files-backup.py tar DIR` takes the last complete
+one unless you name another. `wsos backup` and `wsos backups pull` do not keep such an
+archive. To save what can still be read, run `ssh HOST volume export > data.tar` or
+`ssh HOST db export > db.tar`. After that delete the damaged files or write them anew:
+until then every export fails.
 
 A database on another server needs its own backups.
 

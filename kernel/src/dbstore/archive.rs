@@ -328,7 +328,7 @@ pub async fn export(area: Option<&str>, out: &mut impl Sink) -> Result<(), Failu
     let what = format!("export: {files} files, {} KiB", bytes / 1024);
     log!("db", "{what}");
     crate::audit::record("db", &what);
-    damaged.finish()
+    damaged.finish(Damaged::ZEROS)
 }
 
 // --- Загрузка -------------------------------------------------------------------

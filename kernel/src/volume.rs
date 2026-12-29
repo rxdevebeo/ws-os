@@ -193,6 +193,10 @@ pub fn refused() -> Vec<String> {
 /// Файлы, чьё содержимое не прочлось при монтировании: номер, имя и сам файл,
 /// пока он есть.
 type Damaged = (u32, String, alloc::sync::Weak<MemFile>);
+/// Цель ссылки, которая не прочлась с диска. По ней выгрузка узнаёт такую и
+/// после возврата к снимку, когда на диске она уже обычная.
+const DAMAGED_LINK: &str = "(damaged)";
+
 static DAMAGED: IrqMutex<Vec<Damaged>> = IrqMutex::new("damaged files", Vec::new());
 /// Столько ошибок чтения (не сумм) подряд за загрузку тома — не порча
 /// файла, а неисправный диск.
@@ -1393,7 +1397,7 @@ fn load(st: &mut State) -> Result<(usize, u64), &'static str> {
                 log!("volume", "ERROR: link {}: {why}: it leads nowhere", path.escape_debug());
             }
             // Имя остаётся: прочесть по нему нечего, удалить можно.
-            links.insert(*id, if broken.is_some() { String::from("(damaged)") } else { text });
+            links.insert(*id, if broken.is_some() { String::from(DAMAGED_LINK) } else { text });
             continue;
         }
         if unread {

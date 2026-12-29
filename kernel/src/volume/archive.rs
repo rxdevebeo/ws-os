@@ -16,6 +16,7 @@ use super::slices;
 use super::{
     Contents, Entry, KERNEL_DIR, MOUNT, Reply, Request, ask, mib, post, sync,
 };
+use crate::filestore::archive::Damaged;
 use crate::fs::{self, MemFile};
 use crate::sync::IrqMutex;
 use alloc::boxed::Box;
@@ -309,7 +310,9 @@ fn is_acme_account(path: &str) -> bool {
     }
 }
 
-/// Пишет снимок архивом tar. Ошибка: началась ли выдача (тогда архив
+/// Пишет снимок архивом tar. Повреждённых файлов и ссылок в архиве нет, и тогда
+/// выгрузка, дойдя до конца, отвечает ошибкой: иначе приёмник счёл бы такую
+/// копию полной и убрал прежнюю, где они целы. Ошибка: началась ли выдача (тогда архив
 /// остаётся без конца и загрузка его не примет) и причина.
 pub async fn export(
     name: Option<&str>,
@@ -336,7 +339,7 @@ pub async fn export(
     // заводит новую запись, поэтому в копии данных он ни к чему.
     // Файл с несколькими именами: первое — данными, остальные — ссылками.
     let mut written: BTreeMap<u32, &str> = BTreeMap::new();
-    let mut skipped = 0;
+    let mut damaged = Damaged::default();
     let gone = |()| (true, String::from("the receiver is gone"));
     for n in contents.names() {
         // Копии ключа хранилища годятся только этой машине.
@@ -346,16 +349,20 @@ pub async fn export(
             continue;
         }
         // Файл с испорченным блоком оборвал бы архив на середине.
-        if n.kind == Entry::File
-            && super::was_damaged(n.id)
-            && source.file(n.id, &mut Nowhere).await.is_err()
-        {
+        let unreadable = match &n.kind {
+            Entry::Dir => false,
+            Entry::Link(target) => target == super::DAMAGED_LINK,
+            Entry::File => {
+                super::was_damaged(n.id) && source.file(n.id, &mut Nowhere).await.is_err()
+            }
+        };
+        if unreadable {
             log!(
                 "volume",
                 "WARNING: export: {} is damaged on the disk: skipped",
                 n.path.escape_debug()
             );
-            skipped += 1;
+            damaged.add(&n.path);
             continue;
         }
         let times = source.contents.times(n.id);
@@ -408,15 +415,18 @@ pub async fn export(
         },
         bytes / 1024,
         if system { ", with system files" } else { "" },
-        match skipped {
-            0 => String::new(),
-            n => format!(", {n} DAMAGED FILES SKIPPED"),
+        if damaged.is_empty() {
+            ""
+        } else {
+            ", DAMAGED FILES SKIPPED"
         }
     );
     log!("volume", "{what}");
     crate::audit::record("volume", &what);
-    crate::metrics::VOL_EXPORT_TIME.set(now_s());
-    Ok(())
+    if damaged.is_empty() {
+        crate::metrics::VOL_EXPORT_TIME.set(now_s());
+    }
+    damaged.finish(Damaged::LEFT_OUT)
 }
 
 // --- Просмотр ------------------------------------------------------------------

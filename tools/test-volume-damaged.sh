@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Порча диска тома (аудит 21 декабря 2026, Х-1, Х-2, У-2):
 #   - испорчен блок одного файла: том монтируется, этот файл отвечает EIO,
-#     остальные читаются, причина — в логе, `status` и метрике; выгрузка его
-#     пропускает и доходит до конца; записанный заново файл снова цел;
+#     остальные читаются, причина — в логе, `status` и метрике; выгрузка
+#     доходит до конца без него и отвечает отказом, а не полной копией;
+#     записанный заново файл снова цел;
 #   - испорченные файл и ссылка не мешают смотреть снимок и вернуться к нему:
 #     они остаются как есть, остальное возвращается;
 #   - служебный файл, подписанный другим `vault/key`, не принимается:
@@ -130,13 +131,16 @@ console second version </dev/null >/dev/null || fail "подписанный ф�
 out=$(console client status </dev/null)
 grep -q "bad.txt" <<<"$out" || fail "status молчит об испорченном файле: $out"
 grep -q "^vol_damaged_files 1$" <<<"$(curl --silent --max-time 5 "http://127.0.0.1:$HOST_PORT/metrics")" || fail "нет vol_damaged_files 1"
-console client volume export </dev/null >"$work/export.tar" || fail "volume export"
+console client volume export </dev/null >"$work/export.tar" && fail "выгрузка без испорченных файлов ответила успехом"
+marker "the archive is complete, but 2 files are damaged on the disk and are not in it: .*bad.txt"
+exported() { curl --silent --max-time 5 "http://127.0.0.1:$HOST_PORT/metrics" | awk '$1 ~ /vol_export_time_seconds$/ { print $2 }'; }
+[[ $(exported) == 0 ]] || fail "неполная выгрузка отмечена как сделанная: $(exported)"
 list=$(tar -tf "$work/export.tar") || fail "архив не читается"
 grep -q "good.txt" <<<"$list" || fail "в архиве нет good.txt: $list"
-grep -q "bad.txt" <<<"$list" && fail "в архиве испорченный файл"
+grep -q "bad.txt\|link" <<<"$list" && fail "в архиве испорченный файл или ссылка: $list"
 list=$(console client volume ls .apps/app base </dev/null) || fail "снимок с испорченной ссылкой не открыть: $list"
 grep -q "good.txt" <<<"$list" || fail "volume ls снимка: $list"
-echo "ok   испорченный файл отвечает EIO, остальной том работает, выгрузка полная без него"
+echo "ok   испорченный файл отвечает EIO, остальной том работает, выгрузка доходит до конца и отвечает отказом"
 out=$(console client volume restore base </dev/null) || fail "volume restore: $out"
 stop
 
