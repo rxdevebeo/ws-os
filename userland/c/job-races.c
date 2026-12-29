@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <linux/futex.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -30,6 +31,12 @@ static void *bounce(void *arg) {
     return 0;
 }
 
+static volatile sig_atomic_t asked;
+
+static void on_term(int sig) {
+    asked = sig;
+}
+
 int main(int argc, char **argv) {
     const char *what = argc > 1 ? argv[1] : "";
     setvbuf(stdout, 0, _IONBF, 0);
@@ -52,6 +59,25 @@ int main(int argc, char **argv) {
                 return 1;
             munmap(p, 128 << 20);
         }
+    }
+    if (!strcmp(what, "migrate")) {
+        // Миграция: по SIGTERM доделывает начатое.
+        signal(SIGTERM, on_term);
+        printf("migrate: started\n");
+        while (!asked)
+            usleep(100000);
+        sleep(3);
+        printf("migrate: finished\n");
+        return 0;
+    }
+    if (!strcmp(what, "stubborn")) {
+        // Убитый отдаёт ядру много памяти: выход не мгновенный.
+        signal(SIGTERM, SIG_IGN);
+        void *p = mmap(0, 384 << 20, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        printf("stubborn: %s\n", p == MAP_FAILED ? "no memory" : "ready");
+        for (;;)
+            pause();
     }
     printf("%s: ran\n", what);
     if (!strcmp(what, "long"))
