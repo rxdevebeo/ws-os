@@ -206,7 +206,8 @@ commands:
                --exclusive: a migration the old code breaks on — the old ones
                stop first, requests wait, a failure returns /data to the snapshot
                --hold (also of release set): crashes and errors of the programs do
-               not cancel the trial, only release confirm or release cancel ends it
+               not cancel the trial: a release with faults waits for release confirm
+               or release cancel, one without them is confirmed after 5 min
   release cancel   do not try the stored release
   release confirm  the trial release is good: keep it (otherwise 5 min without a fault)
   release rollback drop the trial release, or try the previous one from the other slot
@@ -1598,10 +1599,10 @@ async fn release(out: &mut Out<'_, '_>, call: &Call) -> Result<String, Refusal> 
             // Запись, `--hold` и подмена под одной блокировкой: другой сеанс
             // не подменит выпуск между ними.
             let turn = crate::release::begin()?;
-            let mut stored = crate::release::set_held(&mut input, image_kernel, config, full).await?;
+            let mut stored = crate::release::set_held(&mut input, image_kernel, config, full, hold).await?;
             if hold {
-                to_end(crate::release::hold()).await?;
-                stored.push_str("the trial is held: only release confirm or release cancel ends it\n");
+                crate::audit::record("release", crate::release::HELD);
+                stored.push_str(crate::release::HOLD_NOTE);
             }
             if !live {
                 return Ok(stored);
@@ -1717,7 +1718,7 @@ async fn confirm(out: &Out<'_, '_>) -> Result<String, Refusal> {
         }
     }
     let done = to_end(crate::boot::confirm_now()).await;
-    let mut text = done.release.ok_or_else(no_trial)?;
+    let mut text = done.release.map_err(|e| Code::Failed.with(e))?.ok_or_else(no_trial)?;
     text.push('\n');
     if let Err(e) = done.saved {
         let _ = writeln!(

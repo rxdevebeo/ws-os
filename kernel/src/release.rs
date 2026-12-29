@@ -1814,6 +1814,12 @@ pub fn matches(id: &str, running: bool) -> bool {
     })
 }
 
+/// Что значит `--hold`: ответ консоли и `release`.
+pub const HOLD_NOTE: &str = "trial held: faults of the programs do not cancel it, it waits for release confirm or release cancel; without faults it is confirmed after 5 min; a third boot without either returns the previous release\n";
+
+/// Запись журнала об удержании.
+pub const HELD: &str = "trial is held: faults do not cancel it";
+
 /// Записанный выпуск пробуется с `--hold`: программы его не отменяют
 /// ([`trial_held`]). Признак — в заголовке диска: действует и после
 /// перезагрузки в пробу.
@@ -1831,7 +1837,7 @@ pub async fn hold() -> Result<(), Refusal> {
         old
     };
     save_header(&turn, old).await?;
-    crate::audit::record("release", "trial is held: only the owner cancels it");
+    crate::audit::record("release", HELD);
     Ok(())
 }
 
@@ -1852,35 +1858,38 @@ pub fn trial_running() -> bool {
 }
 
 /// Загрузка проработала без сбоя (`boot.rs`) или владелец подтвердил её:
-/// пробный выпуск становится действующим.
-pub async fn confirm() -> Option<String> {
+/// пробный выпуск становится действующим. `Ok(None)` — пробы нет; ошибка —
+/// проба осталась пробой.
+pub async fn confirm() -> Result<Option<String>, String> {
     // Запись заголовка идёт без лока `STATE`: `release set` другого сеанса
     // в это время в тот же слот не пишет (находка 4).
     let _turn = OP.lock().await;
     let Some(_verdict) = VERDICT.try_lock() else {
-        return Some(String::from(
+        return Err(String::from(
             "release not confirmed: the previous release is being started again",
         ));
     };
     let turn = CHANGE.lock().await;
     let mut g = STATE.lock();
-    let st = g.as_mut()?;
-    let (slot, true) = st.running? else {
-        return None;
+    let Some(st) = g.as_mut() else {
+        return Ok(None);
+    };
+    let Some((slot, true)) = st.running else {
+        return Ok(None);
     };
     // Подтверждается то, что работает: слот с другим контейнером (его
     // переписали бы мимо `release set`) — не подтверждается.
     if let (Some(disk), Some(run)) = (st.header.slots[usize::from(slot)].sha256, st.running_sha256)
         && disk != run
     {
-        return Some(alloc::format!(
+        return Err(alloc::format!(
             "release in slot {} not confirmed: the slot holds another container",
             slot_name(slot)
         ));
     }
     let before = st.header.clone();
     if !st.header.confirm(slot) {
-        return None;
+        return Ok(None);
     }
     let id = String::from(rel::short(&st.header.slots[usize::from(slot)].id));
     let sha = st
@@ -1890,7 +1899,7 @@ pub async fn confirm() -> Option<String> {
     // Не записалось — на диске и в памяти по-прежнему проба: `release confirm`
     // можно повторить.
     if let Err(e) = save_header(&turn, before).await {
-        return Some(alloc::format!(
+        return Err(alloc::format!(
             "release in slot {} not confirmed: {e}",
             slot_name(slot)
         ));
@@ -1902,7 +1911,7 @@ pub async fn confirm() -> Option<String> {
             .sha256
             .is_some_and(|d| Some(d) != st.running_sha256)
         {
-            return Some(alloc::format!(
+            return Err(alloc::format!(
                 "release in slot {} not confirmed: the slot was rewritten meanwhile",
                 slot_name(slot)
             ));
@@ -1915,10 +1924,10 @@ pub async fn confirm() -> Option<String> {
         "release",
         &alloc::format!("confirmed {id} sha256 {sha} in slot {}", slot_name(slot)),
     );
-    Some(alloc::format!(
+    Ok(Some(alloc::format!(
         "release {id} in slot {} confirmed: it is in effect",
         slot_name(slot)
-    ))
+    )))
 }
 
 /// Одной строкой, что работает (`status`).
@@ -2083,9 +2092,7 @@ pub fn text() -> String {
         }
     }
     if h.trial.is_some() && h.trial_hold {
-        t.push_str(
-            "trial held: only release confirm or release cancel ends it (or a third boot without either)\n",
-        );
+        t.push_str(HOLD_NOTE);
     }
     drop(g);
     match *RUNNING_BASE.lock() {
@@ -2423,6 +2430,33 @@ pub async fn cancel() -> Result<String, Refusal> {
     Ok(String::from(
         "trial release cancelled: the next boot runs the release in effect\n",
     ))
+}
+
+/// Попыток записать отмену перед перезагрузкой и пауза между ними, мс.
+const CANCEL_TRIES: u32 = 10;
+const CANCEL_PAUSE_MS: u64 = 3_000;
+
+/// Отмена пробы, за которой сразу перезагрузка: незаписанная начала бы пробу
+/// снова, вместе с её миграцией. Диск не принимает — запись повторяется, а не
+/// вышло — журнал говорит, что будет дальше.
+pub async fn cancel_for_reboot() {
+    for left in (0..CANCEL_TRIES).rev() {
+        let Err(e) = cancel().await else { return };
+        if e.code == Code::NoTrial || e.code == Code::NoRelease {
+            return;
+        }
+        if left == 0 {
+            log!(
+                "release",
+                "ERROR: the cancelled trial is not saved ({}): the next boot may try this release again",
+                e.text
+            );
+            crate::audit::record("release", "the cancelled trial is not saved: the next boot may try it again");
+            return;
+        }
+        log!("release", "WARNING: the cancelled trial is not saved yet: {}", e.text);
+        crate::timer::sleep_ms(CANCEL_PAUSE_MS).await;
+    }
 }
 
 /// `release rollback`: отменить пробу или пробовать прежний выпуск.
@@ -2855,6 +2889,7 @@ pub async fn set_held(
     image_kernel: bool,
     config: Option<wsos_manifest::configs::Choice>,
     may_erase: bool,
+    hold: bool,
 ) -> Result<String, Refusal> {
     crate::vaultkey::ready()?;
     let (slot, start, max, key) = {
@@ -3216,6 +3251,9 @@ pub async fn set_held(
             .ok_or_else(|| Code::NoRelease.with("releases are off"))?;
         let old = st.header.clone();
         st.header.stored(slot, len, &full_id, sha256);
+        // Той же записью: отдельная могла бы не удаться, и проба осталась бы
+        // без удержания.
+        st.header.trial_hold = hold;
         st.header.slots[usize::from(slot)].floors = Some(floors);
         drop(g);
         save_header(&turn, old).await?;

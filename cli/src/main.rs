@@ -195,8 +195,9 @@ Deployment and operations (HOST: address or user@address of the SSH console):
       until the job is done, requests wait in the gateway, on failure the
       volume returns to the snapshot taken before the migration
       (permanently: mode = exclusive on the job).
-      --hold: crashes and errors of the programs do not cancel the trial,
-      only wsos confirm or wsos rollback ends it (docs/technical/OPERATIONS.md: a
+      --hold: crashes and errors of the programs do not cancel the trial: it
+      waits for wsos confirm or wsos rollback; without errors the release
+      confirms itself after 5 minutes (docs/technical/OPERATIONS.md: a
       captured program must not be able to stop its own fix; admin key).
       The code must have run in wsos dev or wsos dev test (--dir, the last
       session) without a refused syscall: on the server that is a killed
