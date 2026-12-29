@@ -51,7 +51,7 @@ static HEAP: wsos_httpd::heap::Heap<sys::Maps> = wsos_httpd::heap::Heap::new(sys
 extern "C" fn main() -> ! {
     client::load_settings();
     loop {
-        wsos_httpd::task::run();
+        wsos_httpd::task::run(sys::tsc);
         clock::expire();
         cache::sweep();
         cache::publish();

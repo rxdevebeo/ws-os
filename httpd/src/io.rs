@@ -94,6 +94,9 @@ impl Conn {
             return None;
         }
         let n = sys::read(self.0, buf);
+        if n > 0 {
+            wsos_httpd::task::moved(n as u32 as usize);
+        }
         with(self.0, |r| {
             r.readable = n >= 0 && n & MORE != 0;
             r.ended = n >= 0 && n & END != 0;
@@ -141,6 +144,7 @@ impl Conn {
             with(self.0, |r| r.writable = false);
             return None;
         }
+        wsos_httpd::task::moved(n.max(0) as usize);
         Some(n)
     }
 
