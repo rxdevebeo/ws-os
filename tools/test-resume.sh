@@ -18,7 +18,7 @@ mkdir -p out
 work=$(mktemp -d out/test-resume.XXXXXX)
 truncate -s 256M "$work/db.img"
 truncate -s 256M "$work/files.img"
-truncate -s 64M "$work/data.img"
+truncate -s 160M "$work/data.img" # том меньше 128 МиБ не создаётся и занял бы диск /files
 export DISK= RELEASE_DISK= DATA_DISK=
 volume=false
 if [[ ${WSOS_QEMU_ACCEL:-auto} != tcg && -w /dev/kvm ]]; then
