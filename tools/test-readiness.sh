@@ -14,6 +14,8 @@
 #     здоровые прежние экземпляры не перезапущены;
 #   - диск выпусков не принял отмену пробы: предупреждение в ответе и в
 #     состоянии, запись повторяется сама;
+#   - заголовок с новой пробой лёг на диск, а диск ответил ошибкой: выпуск не
+#     принят, и проба с диска убирается сама;
 #   - экземпляр перестал слушать порт, а процесс жив: заменён;
 #   - замена зависшего не стала готова за срок: gw_instance_restart_failed,
 #     запись в журнале, сосед отвечает.
@@ -210,12 +212,22 @@ out=$(<"$work/hang.txt")
 [[ $(value user_health_restarts) == "$health" ]] || fail "зависший выпуск: user_health_restarts $health → $(value user_health_restarts)"
 echo "ok   выпуск, который не отвечает: подмена отменена, прежние экземпляры не тронуты"
 grep -q 'the release disk did not save the cancellation' <<<"$out" || fail "ответ молчит о диске: $out"
-grep -q 'cancelled trial release' <<<"$(console status)" || fail "status молчит об отмене: $(console status)"
+grep -q 'last change of the release disk' <<<"$(console status)" || fail "status молчит об отмене: $(console status)"
 rm "$work/faults"
 # По состоянию, а не по логу: на загруженной машине COM1 отстаёт на десятки секунд.
-saved() { local s; s=$(console status) && ! grep -q 'cancelled trial release' <<<"$s"; }
+saved() { local s; s=$(console status) && ! grep -q 'last change of the release disk' <<<"$s"; }
 until_ok 90 saved || fail "отмена не дописана: $(console status)"
 echo "ok   диск выпусков не принял отмену: предупреждение, потом записано само"
+trial_on_disk() { [[ $(od -An -tu1 -j17 -N1 "$work/releases.img" | tr -d ' ') != 255 ]]; }
+echo trial >"$work/faults"
+out=$(deploy v2) && fail "выпуск принят, хотя заголовок не записан: $out"
+grep -q 'release disk: write error' <<<"$out" || fail "причина отказа: $out"
+trial_on_disk || fail "проба на диск не попала: проверять нечего"
+rm "$work/faults"
+until_ok 90 saved || fail "прежний заголовок не дописан: $(console status)"
+! trial_on_disk || fail "непринятый выпуск остался на диске пробным"
+[[ $(pids) == "$now" ]] || fail "непринятый выпуск сменил процессы: $now → $(pids)"
+echo "ok   заголовок с пробой лёг на диск, а команда не удалась: проба убрана сама"
 # Заголовок диска выпусков пишется по 4 с: сервер в это время отвечает.
 echo "slow 4" >"$work/faults"
 waits=$(grep -c 'write 0 waits' "$work/nbd.log" || true)

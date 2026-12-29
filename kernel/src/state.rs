@@ -117,20 +117,20 @@ const SETTINGS: [(&str, &str); 8] = [
 pub fn unsaved() -> Vec<&'static str> {
     let left = SETTINGS.iter().filter(|(file, _)| crate::volume::unsaved(file));
     let mut left: Vec<&'static str> = left.map(|(_, what)| *what).collect();
-    if crate::release::cancel_unwritten() {
-        left.push(CANCELLED);
+    if crate::release::header_unwritten() {
+        left.push(RELEASES);
     }
     left
 }
 
 /// Пишется на диск выпусков, а не на том: повторяет сам `release.rs`.
-const CANCELLED: &str = "cancelled trial release";
+const RELEASES: &str = "last change of the release disk";
 
 /// Дописывает на том то, что раньше не записалось. Команда, которой менять
 /// нечего («уже так»), сама не пишет: без этого повтор после ошибки диска
 /// обещал бы сохранённое, а перезагрузка его теряла. Строка — что вышло.
 pub async fn save_unsaved() -> Option<String> {
-    let saved_later = |what: &&str| !["revoked release keys", CANCELLED].contains(what);
+    let saved_later = |what: &&str| !["revoked release keys", RELEASES].contains(what);
     let before: Vec<&str> = unsaved().into_iter().filter(saved_later).collect();
     if before.is_empty() {
         return None;

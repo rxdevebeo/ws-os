@@ -80,8 +80,8 @@ struct State {
     /// SHA-256 контейнера, который работает (посчитан по прочитанным
     /// байтам): подтверждается только он (аудит 9 декабря 2026, А6).
     running_sha256: Option<[u8; 32]>,
-    /// Проба отменена только в памяти: на диск отмена не записалась
-    /// ([`cancel`] запишет её снова).
+    /// Заголовок в памяти на диск не записался, и там может быть другой: с
+    /// пробой, которую отменили или не приняли ([`cancel`] запишет его снова).
     unwritten: bool,
     /// Ключ подписи последнего загруженного при старте слота: после
     /// монтирования тома сверяется с отзывами на томе ([`revoked_refusal`]).
@@ -638,14 +638,20 @@ type Change = crate::sync::AsyncGuard<'static>;
 
 /// Записывает заголовок после изменения; `old` — каким он был. Не записался —
 /// и в памяти прежний: ошибка значит «ничего не изменилось», и команду можно
-/// повторить. Номер записи не возвращается: часть могла дойти до диска.
+/// повторить. На диске при этом может быть и новый (запись дошла, а сброс
+/// ответил ошибкой): прежний получает номер ещё больше и пишется, пока диск его
+/// не примет ([`write_later`]).
 async fn save_header(turn: &Change, old: Header) -> Result<(), &'static str> {
     let r = write_header_async(turn).await;
     if r.is_err()
         && let Some(st) = STATE.lock().as_mut()
     {
-        let seq = st.header.seq;
+        let seq = st.header.seq + 1;
         st.header = Header { seq, ..old };
+        st.unwritten = true;
+    }
+    if r.is_err() {
+        write_later();
     }
     r
 }
@@ -1735,20 +1741,20 @@ async fn cancelled_header(turn: &Change) {
 /// Отмена пробы только в памяти: перезагрузка сейчас снова начала бы пробу.
 /// Строка для ответа — пустая, если отмена на диске.
 pub fn cancel_note() -> &'static str {
-    if !cancel_unwritten() {
+    if !header_unwritten() {
         return "";
     }
     "WARNING: the release disk did not save the cancellation: a reboot now may try this release again; the kernel repeats the write, release cancel does it at once\n"
 }
 
-pub fn cancel_unwritten() -> bool {
+pub fn header_unwritten() -> bool {
     STATE.lock().as_ref().is_some_and(|st| st.unwritten)
 }
 
-/// Пауза между повторами записи отмены, мс.
+/// Пауза между повторами записи заголовка, мс.
 const REWRITE_MS: u64 = 30_000;
 
-/// Повторяет запись отмены, пока диск её не примет.
+/// Повторяет запись заголовка, пока диск его не примет.
 fn write_later() {
     static WAITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     use core::sync::atomic::Ordering;
@@ -1756,11 +1762,11 @@ fn write_later() {
         return;
     }
     crate::executor::spawn(async {
-        while cancel_unwritten() {
+        while header_unwritten() {
             crate::timer::sleep_ms(REWRITE_MS).await;
             let turn = CHANGE.lock().await;
-            if cancel_unwritten() && write_header_async(&turn).await.is_ok() {
-                log!("release", "the cancelled trial is saved on the release disk");
+            if header_unwritten() && write_header_async(&turn).await.is_ok() {
+                log!("release", "the release disk has saved its header");
                 crate::vaultkey::changed();
             }
         }
@@ -2060,7 +2066,7 @@ pub fn text() -> String {
         }
     }
     if st.unwritten {
-        t.push_str("trial cancelled, but the release disk did not save it: a reboot now may try it again; release cancel repeats the write\n");
+        t.push_str("the release disk did not save the last change: a reboot now may try a release that was cancelled or not accepted; release cancel repeats the write\n");
     }
     // Взведённая проба (FAILURES О3): когда отменится.
     if let Some(s) = h.trial
@@ -2156,7 +2162,7 @@ fn arm_expiry(slot: u8) {
         }
         cancelled_header(&turn).await;
         drop(turn);
-        let cancelled = !cancel_unwritten();
+        let cancelled = !header_unwritten();
         let msg = alloc::format!(
             "trial release in slot {} was stored {} h ago and never tried: cancelled{}",
             slot_name(slot),

@@ -7,7 +7,8 @@ QEMU подключает его вместо файла: RELEASE_DISK=nbd://127
 файле УПРАВЛЕНИЕ есть слово read, write или flush, такие команды получают EIO.
 «read СМЕЩЕНИЕ» — только чтение с этого байта диска и дальше. «slow СЕКУНД» —
 запись первого блока диска (заголовок выпусков) ждёт столько. «late» — запись
-суперблоков тома ложится на диск, но ответ — EIO. Нет файла или
+суперблоков тома ложится на диск, но ответ — EIO. «trial» — то же с
+заголовком диска выпусков, в котором есть проба. Нет файла или
 он пуст — диск исправен. Соединений может быть несколько (миграция).
 """
 import os
@@ -110,6 +111,9 @@ def serve(sock, fd, control):
             elif command == WRITE:
                 os.pwrite(fd, data, offset)
                 if offset in SUPERS and broken(control, "late", offset):
+                    error = EIO
+                # Байт 17 заголовка — пробный слот, 255 — пробы нет.
+                if offset == 0 and data[17] != 255 and broken(control, "trial", offset):
                     error = EIO
             if not error and (command == FLUSH or flags & 1):
                 os.fdatasync(fd)
