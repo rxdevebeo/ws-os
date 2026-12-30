@@ -122,6 +122,26 @@ fn large_size_goes_to_pax() {
 }
 
 #[test]
+fn a_late_time_goes_to_pax() {
+    for mtime in [0, (1 << 33) - 1, 1 << 33, i64::MAX as u64] {
+        let mut late = entry("late", Kind::File(0));
+        late.mtime = mtime;
+        let mut out = Vec::new();
+        header(&mut out, &late);
+        assert_eq!(out.len() > 512, mtime >> 33 != 0, "{mtime}");
+        // The time belongs to one entry only.
+        header(&mut out, &entry("next", Kind::Dir));
+        let mut reader = Reader::new();
+        let mut input = &out[..];
+        assert_eq!(reader.next(&mut input), Ok(Event::Entry(late)));
+        assert_eq!(
+            reader.next(&mut input),
+            Ok(Event::Entry(entry("next", Kind::Dir)))
+        );
+    }
+}
+
+#[test]
 #[cfg(unix)]
 fn system_tar_agrees() {
     let files = sample();

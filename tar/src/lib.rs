@@ -112,6 +112,10 @@ pub fn header(out: &mut Vec<u8>, entry: &Entry) {
         pax(&mut records, "size", &alloc::format!("{size}"));
         0
     };
+    // 11 octal digits end in the year 2242, later times only fit here.
+    if !octal(&mut fits, entry.mtime) {
+        pax(&mut records, "mtime", &alloc::format!("{}", entry.mtime));
+    }
     if !records.is_empty() {
         block(out, b"pax", entry, b'x', b"", records.len() as u64);
         out.extend_from_slice(&records);
@@ -160,6 +164,7 @@ pub struct Reader {
     path: Option<String>,
     link: Option<String>,
     size: Option<u64>,
+    mtime: Option<u64>,
 }
 
 impl Default for Reader {
@@ -189,6 +194,13 @@ fn number(field: &[u8]) -> Result<u64, Error> {
     u64::from_str_radix(text, 8).map_err(|_| BAD)
 }
 
+/// Whole seconds of a pax time: `1700000000.25`; before 1970 — 0.
+fn seconds(value: &str) -> Option<u64> {
+    let whole = value.split_once('.').map_or(value, |(whole, _)| whole);
+    let whole: i64 = whole.parse().ok()?;
+    Some(whole.max(0) as u64)
+}
+
 fn text(field: &[u8]) -> Result<String, Error> {
     let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
     let text = core::str::from_utf8(&field[..end]).map_err(|_| Error("name is not UTF-8"))?;
@@ -213,6 +225,7 @@ impl Reader {
             path: None,
             link: None,
             size: None,
+            mtime: None,
         }
     }
 
@@ -294,7 +307,7 @@ impl Reader {
             return Ok(None);
         }
         if zero {
-            if self.path.is_some() || self.link.is_some() || self.size.is_some() {
+            if self.path.is_some() || self.link.is_some() || self.size.is_some() || self.mtime.is_some() {
                 return Err(Error("extended header without an entry"));
             }
             self.state = State::Ending;
@@ -340,6 +353,8 @@ impl Reader {
             None => text(&b[157..257])?,
         };
         let size = self.size.take().unwrap_or(size);
+        let mtime = number(&b[136..148])?;
+        let mtime = self.mtime.take().unwrap_or(mtime);
         let kind = match kind {
             b'5' => Kind::Dir,
             // An old archive marks a directory only by the slash.
@@ -364,7 +379,7 @@ impl Reader {
         Ok(Some(Event::Entry(Entry {
             path: clean(&path),
             mode: (number(&b[100..108])? & 0o7777) as u32,
-            mtime: number(&b[136..148])?,
+            mtime,
             kind,
         })))
     }
@@ -392,7 +407,7 @@ impl Reader {
             let eq = record.iter().position(|&b| b == b'=').ok_or(BAD)?;
             let (key, value) = (&record[..eq], &record[eq + 1..]);
             match key {
-                b"path" | b"linkpath" | b"size" => {
+                b"path" | b"linkpath" | b"size" | b"mtime" => {
                     let value = core::str::from_utf8(value).map_err(|_| BAD)?;
                     if value.contains('\0') {
                         return Err(BAD);
@@ -400,6 +415,7 @@ impl Reader {
                     match key {
                         b"path" => self.path = Some(String::from(value)),
                         b"linkpath" => self.link = Some(String::from(value)),
+                        b"mtime" => self.mtime = Some(seconds(value).ok_or(BAD)?),
                         _ => self.size = Some(value.parse().map_err(|_| BAD)?),
                     }
                 }
