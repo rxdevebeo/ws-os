@@ -11,7 +11,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use wsos_http1::Chunked;
 
@@ -186,17 +186,14 @@ impl Minute {
         })
     }
 
-    fn take(this: &Mutex<Minute>) -> bool {
+    /// Счёт, пополненный к этому времени.
+    fn now(this: &Mutex<Minute>) -> MutexGuard<'_, Minute> {
         let mut m = this.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let earned = now.duration_since(m.since).as_secs_f64() / 60.0 * m.per_min;
         m.left = (m.left + earned).min(m.per_min);
         m.since = now;
-        let ok = m.left >= 1.0;
-        if ok {
-            m.left -= 1.0;
-        }
-        ok
+        m
     }
 }
 
@@ -216,7 +213,17 @@ impl Dials {
     pub fn take(&self, authority: &str) -> bool {
         let host = authority.split(':').next().unwrap_or("");
         let asks = host.parse::<Ipv4Addr>().is_err() && !NAMES.knows(host);
-        Minute::take(&self.conns) && (!asks || Minute::take(&self.names))
+        // Списывается всё или ничего: отказ из-за имён не тратит соединения.
+        let mut conns = Minute::now(&self.conns);
+        let mut names = asks.then(|| Minute::now(&self.names));
+        if conns.left < 1.0 || names.as_ref().is_some_and(|n| n.left < 1.0) {
+            return false;
+        }
+        conns.left -= 1.0;
+        if let Some(names) = &mut names {
+            names.left -= 1.0;
+        }
+        true
     }
 }
 

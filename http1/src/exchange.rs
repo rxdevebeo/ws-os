@@ -325,6 +325,29 @@ mod tests {
         assert_eq!(x.path(), None);
     }
 
+    /// После `101` в канале не HTTP: байты туннеля, похожие на ответ, никому
+    /// ничего не разрешают.
+    #[test]
+    fn a_tunnel_is_not_read_as_answers() {
+        let ask = b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let switch =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let together = [switch.as_slice(), FORGED].concat();
+        for request in [ask.as_slice(), GET] {
+            for step in [1, 7, switch.len(), together.len()] {
+                let mut x = talk(&[(">", request)]);
+                for part in together.chunks(step) {
+                    x.read(part);
+                    assert_eq!(x.path(), None, "{step}");
+                }
+                assert!(x.is_lost() && !x.is_open(), "{step}");
+                x.wrote(GET);
+                x.read(GRANT);
+                assert_eq!(x.path(), None, "{step}");
+            }
+        }
+    }
+
     /// Наибольший заголовок, который пропускает входная точка, с наибольшей
     /// перезаписью канал не портит: иначе один клиент закрыл бы файлы соседям.
     #[test]

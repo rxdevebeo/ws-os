@@ -136,7 +136,8 @@ otherwise only on the data disk. A release that it does not remember does not st
 server runs the image instead and says `release set of this server did not accept it`.
 This also happens after the disks move to another machine: enter the
 [spare vault key](SECRETS.md#tpm) and reboot, or store the release again. A full key does
-not depend on this list.
+not depend on this list. Without a TPM, a release of the code-only key that brings
+its own kernel also does not start while the data disk cannot be read.
 
 ## From CI
 

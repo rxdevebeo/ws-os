@@ -2778,6 +2778,14 @@ fields = ["q"]
         // Без предела у шлюза его нет и у программы.
         let free = https::Dials::share(None, 1);
         assert!((0..5000).all(|_| free.take("127.0.0.1:1")));
+        // Вопросов DNS — (600 - 60) / 2, соединений — 900. Отказ из-за имён
+        // соединений не тратит: остаток достаётся адресам.
+        let both = https::Dials::share(Some(2000), 2);
+        let taken = |to: &str| (0..5000).filter(|_| both.take(to)).count();
+        let named = taken("share.invalid:443");
+        assert!((270..300).contains(&named), "{named}");
+        let rest = taken("127.0.0.1:1");
+        assert!((900 - named..930).contains(&rest), "{named} {rest}");
     }
 
     /// Поставщик, который шлёт части по команде теста; канал `llm` со

@@ -10,6 +10,8 @@
 #     работает, другой манифест — отказ с перечнем, отзыв — отдельно;
 #   - то же при загрузке: на диск выпусков записал другой образ, у которого
 #     ключ кода — рабочий; слот не загружен, работает образ;
+#   - то же со своим ядром в выпуске и испорченным томом, где лежит список
+#     принятых: ядро выпуска не запущено;
 #   - unrestricted в выпуске при образе без него — слот не загружен;
 #   - выпуск без тома (volume = false) под отозванным ключом, отзыв которого
 #     есть только на томе: слот не загружен;
@@ -160,6 +162,8 @@ kill $qemu
 wait $qemu 2>/dev/null || true
 cp "$releases" "$work/releases2.img"
 cp "$work/data.img" "$work/data2.img"
+cp "$releases" "$work/releases3.img"
+cp "$work/data.img" "$work/data3.img"
 cp -r "$secrets" "$keys/loose"
 rm "$keys/loose/release/"*.pub
 cp "$keys/code.pub" "$keys/loose/release/ed25519.pub"
@@ -177,6 +181,41 @@ wait_log "release: ERROR: .*$why" 5 && wait_log "slot A: slot kept, image bundle
 runs factory || fail "вместо чужого выпуска не работает образ"
 grep -aq "user: v2\[" "$log" && fail "запущена программа чужого выпуска"
 echo "ok   выпуск ключа кода, записанный на диск мимо release set, не загружается: работает образ"
+
+# Том испорчен, и список принятых не прочитать. Проверку после монтирования
+# делало бы ядро самого выпуска: судить обязано ядро образа.
+export RELEASE_DISK=$work/releases3.img DATA_DISK=$work/data3.img SECRETS=$keys/loose
+printf 'allow\n' >"$keys/loose/release/kernel"
+boot
+cp "${log%.log}.kernel" "$work/own.kernel"
+wsos_bundle "$work/own.img" --rootfs "$work/code" --manifest "$work/wider.toml" --kernel "$work/own.kernel" >/dev/null
+sign code "$work/own.img"
+store own code || fail "образ с ключом кода вместо рабочего, выпуск с ядром: $out"
+log_settled
+kill $qemu
+wait $qemu 2>/dev/null || true
+python3 -I - "$work/data3.img" <<'PY'
+import sys
+with open(sys.argv[1], "r+b") as f:
+    hit = 0
+    for block in (0, 1, 16384, 16385):  # SUPERS в store/src/journal.rs
+        f.seek(block * 4096)
+        if f.read(6) == b"WSOSST":
+            f.seek(block * 4096 + 200)
+            f.write(b"broken")
+            hit += 1
+    assert hit, "суперблоков нет"
+PY
+cp -r "$secrets" "$keys/allow"
+printf 'allow\n' >"$keys/allow/release/kernel"
+export SECRETS=$keys/allow
+WSOS_READY_LOG="slot dropped\|slot kept\|chain: starting kernel" WSOS_EXPECT_ERROR=$why boot
+wait_log "release: ERROR: .*$why" 5 && wait_log "release: WARNING: the volume that lists the accepted releases" 5 ||
+    fail "список принятых не прочитан, а отказа нет: $(grep -a 'release\|chain' "$log")"
+wait_log "http: listening" 60 || fail "образ не загрузился: $(tail -5 "$log")"
+log_lacks "chain: starting kernel" || fail "запущено ядро непринятого выпуска ключа кода"
+export SECRETS=$secrets RELEASE_DISK=$work/releases2.img DATA_DISK=$work/data2.img
+echo "ok   том испорчен: ядро непринятого выпуска ключа кода не запускается"
 
 # Образ без unrestricted: выпуск с ним подписан рабочим ключом, но не годится.
 store v2 release || fail "release set v2: $out"

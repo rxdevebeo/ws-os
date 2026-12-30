@@ -231,7 +231,16 @@ pub(super) fn at_boot(c: &Candidate, volume: &mut Volume) -> Result<(), &'static
         }
         Early::Absent => false,
         // Том новее этого ядра или сбоит: решит проверка после монтирования.
-        Early::Unread => true,
+        // Но её делает работающее ядро, а своё ядро выпуска о себе не спросит.
+        Early::Unread => {
+            if c.own_kernel {
+                log!(
+                    "release",
+                    "WARNING: the volume that lists the accepted releases of the code-only key cannot be read: the kernel of such a release is not started"
+                );
+            }
+            !c.own_kernel
+        }
         Early::Files(files) => files[0].as_ref().is_some_and(|t| parse_hashes(t).contains(&c.sha256)),
     };
     let why = c.refusal(|| listed(volume)).or_else(|| {
