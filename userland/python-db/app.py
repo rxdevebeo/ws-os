@@ -349,6 +349,43 @@ def torn(q):
     return "ok"
 
 
+def lost(q):
+    """Одна фиксация: много страниц одного файла и усечение другого не по
+    границе страницы. Ждёт, пока сохранится и то и другое."""
+    grown, cut = f"{ROOT}/grown", f"{ROOT}/cut"
+    size, rest = 3 << 20, PAGE + 1000
+    if q["op"] == "check":
+        with open(grown, "rb") as f:
+            if f.read() != b"".join(page(n, 7) for n in range(size // PAGE)):
+                return "grown is damaged"
+        with open(cut, "rb") as f:
+            return "ok" if f.read() == b"c" * rest else "cut is damaged"
+    a = os.open(grown, os.O_RDWR | os.O_CREAT)
+    b = os.open(cut, os.O_RDWR | os.O_CREAT)
+    try:
+        if q["op"] == "init":
+            os.pwrite(b, b"c" * (16 * PAGE), 0)
+            os.sync()
+            os.fsync(b)
+            return "ok"
+        data = b"".join(page(n, 7) for n in range(size // PAGE))
+        os.ftruncate(b, rest)
+        os.pwrite(a, data, 0)
+        os.sync()
+        for fd in (a, b):
+            for left in reversed(range(20)):
+                try:
+                    os.fsync(fd)
+                    break
+                except OSError:
+                    if not left:
+                        raise
+        return "ok"
+    finally:
+        os.close(a)
+        os.close(b)
+
+
 def connect(name="shop"):
     db = sqlite3.connect(f"{ROOT}/{name}.sqlite", timeout=60, isolation_level=None)
     db.execute("PRAGMA synchronous=FULL")
@@ -511,7 +548,7 @@ def shared(q):
     return "ok"
 
 
-ROUTES = {"/eat": eat, "/io": io, "/shared": shared, "/rules": rules, "/model": model, "/trimmed": trimmed, "/big": big, "/torn": torn, "/sqlite": lite,
+ROUTES = {"/eat": eat, "/io": io, "/shared": shared, "/rules": rules, "/model": model, "/trimmed": trimmed, "/big": big, "/torn": torn, "/lost": lost, "/sqlite": lite,
           "/rollback": rollback, "/fill": fill, "/unlinked": unlinked, "/keep": keep, "/ls": ls, "/ready": lambda _: "ok"}
 
 

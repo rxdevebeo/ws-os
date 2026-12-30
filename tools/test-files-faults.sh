@@ -6,6 +6,8 @@
 #   - файл, у которого сбой пришёлся на любую запись или сброс фиксации, — и по
 #     имени, когда об ошибке закрытия программа не узнала (Bun.write), и когда
 #     по нему остался прежний файл;
+#   - диск забыл каталог посреди фиксации, потому что не удалась запись чужого
+#     файла: перенос не подтверждается, пока он не сохранён;
 #   - записанный заново сохраняется и переживает сбой питания.
 #   FILES_BUS  blk (по умолчанию) или scsi
 set -euo pipefail
@@ -123,12 +125,29 @@ done
 same doc "$work/small" || fail "doc после повторов"
 echo "ok   $FILES_BUS: отказ на любой из $steps операций сохранения — EIO от fsync по имени, записанный заново сохранён"
 
+# Загрузка идёт порциями, а сброс кэша посреди фиксации переноса ждёт одну из
+# них, теряет вместе с ней блоки каталога и отвечает удачей.
+head -c 40000000 /dev/urandom >"$work/big"
+curl --silent --max-time 120 --limit-rate 4M --upload-file "$work/big" "$app/up/big?way=sync" >"$work/big.out" 2>&1 &
+load=$!
+sleep 2
+ctl lose-in-flush 65536 >/dev/null
+moved=$(get "/moved?from=doc&to=moved")
+hit "потеря посреди фиксации"
+(($(counter lost) > 0)) || fail "диск ничего не забыл: проверять нечего"
+# Ошибка — имя ещё не сохранено: программа повторяет.
+[[ $moved != EIO ]] || moved=$(get "/saved/moved")
+[[ $moved == ok ]] || fail "перенос: $moved"
+# Питание пропадает сразу после подтверждения.
 ctl cut 1 >/dev/null
+kill "$load" 2>/dev/null || true
+wait "$load" 2>/dev/null || true
 stop
 boot
 errors=0
-same doc "$work/small" && same other "$work/new" || fail "сохранённое потеряно: $(get /ls)"
+[[ $(cat "$work/big.out") != ok* ]] || fail "файл с потерянной порцией сохранён"
+same moved "$work/small" && same other "$work/new" || fail "сохранённое потеряно: $(get /ls)"
 out=$(get /ls)
-[[ $out != *held* ]] || fail "потерянный файл виден: $out"
+[[ $out != *held* && $out != *big* && $out != *doc* ]] || fail "лишние имена: $out"
 ! grep -aq "damaged\|EXCEPTION\|panicked" "$log" || fail "хранилище: $(grep -a 'damaged\|EXCEPTION\|panicked' "$log" | head -3)"
-echo "ok   $FILES_BUS: после сбоя питания сохранённое цело"
+echo "ok   $FILES_BUS: каталог, забытый посреди фиксации, записан снова; после сбоя питания сохранённое цело"

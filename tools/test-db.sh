@@ -13,9 +13,11 @@
 #   - выгрузка на ходу: база в архиве цела и не старше начала выгрузки,
 #     уступает место программам; загрузка заменяет области;
 #   - сбой питания посреди записи (tools/nbd-power.py): подтверждённые
-#     транзакции целы, база и прежние файлы не повреждены; рост диска.
+#     транзакции целы, база и прежние файлы не повреждены; рост диска;
+#   - диск сбросился посреди фиксации: ошибка записи одного блока забирает и
+#     страницы, записанные до него, — повтор пишет их снова.
 # Части независимы, у каждой свой диск и своя машина:
-#   tools/test-db.sh [rules] [sqlite] [big] [cache] [cut] [copy] [power]   без имён — все
+#   tools/test-db.sh [rules] [sqlite] [big] [cache] [cut] [copy] [power] [lose]   без имён — все
 # Одновременно — в разных копиях репозитория и с разными HOST_PORT.
 #   BIG_MIB  размер большого файла (768; без KVM — 512)
 #   ASIDE_MIB  большой файл рядом с базой в copy и power (как BIG_MIB; без
@@ -28,9 +30,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 parts=("$@")
-((${#parts[@]})) || parts=(rules sqlite big cache cut copy power)
+((${#parts[@]})) || parts=(rules sqlite big cache cut copy power lose)
 for part in "${parts[@]}"; do
-    [[ $part =~ ^(rules|sqlite|big|cache|cut|copy|power)$ ]] || { echo "нет части $part: rules, sqlite, big, cache, cut, copy, power" >&2; exit 2; }
+    [[ $part =~ ^(rules|sqlite|big|cache|cut|copy|power|lose)$ ]] || { echo "нет части $part: rules, sqlite, big, cache, cut, copy, power, lose" >&2; exit 2; }
 done
 source tools/env.sh
 export HOST_PORT=${HOST_PORT:-19780}
@@ -497,6 +499,32 @@ part_power() {
     done
     ((acked > rows_at)) || fail "под сбой не попало ни одного перевода"
     echo "ok   сбой питания: подтверждённые транзакции целы, база и файлы не повреждены, записи по 16 КиБ не рвутся"
+}
+
+# Запись в один блок, когда мегабайт страниц уже на диске, но не сброшен, —
+# хвост усечённой страницы: сами страницы идут пачками.
+part_lose() {
+    local stats
+    stop
+    tools/nbd-power.py "$disk" "$nbd" $((nbd + 1)) >"$work/lose.log" 2>&1 &
+    power=$!
+    sleep 1
+    FILES_DISK=nbd:127.0.0.1:$nbd boot
+    out=$(get "/lost?op=init") || fail "/lost: $out"
+    tools/nbd-power.py ctl $((nbd + 1)) lose 4096 2048 >/dev/null
+    out=$(get "/lost?op=go") || fail "/lost: $out"
+    [[ $out == ok ]] || fail "запись после сброса диска: $out"
+    stats=$(tools/nbd-power.py ctl $((nbd + 1)) stats)
+    [[ $stats == *'"errors": 1,'* ]] || fail "диск ничего не забыл: проверять нечего: $stats"
+    tools/nbd-power.py ctl $((nbd + 1)) cut 1 >/dev/null
+    wait "$power" 2>/dev/null || true
+    power=
+    stop
+    boot
+    out=$(get "/lost?op=check") || fail "после сброса диска: $out"
+    [[ $out == ok ]] || fail "после сброса диска и сбоя питания: $out"
+    clean
+    echo "ok   диск забыл записанное посреди фиксации: оно записано снова"
 }
 
 given=$MEMORY

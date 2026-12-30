@@ -18,7 +18,12 @@
     fail ВИД N [ПРОПУСК]   ошибка ввода-вывода на следующих N операциях вида
                            write, read или flush после ПРОПУСК удачных
                            (чтения короче 4 КиБ не в счёт: прошивка и QEMU)
-    stats                  операции и незафиксированные секторы
+    lose БАЙТ [СЕКТОРОВ]   диск сбрасывается: следующая запись ровно такой длины,
+                           когда не сброшено хотя бы столько секторов (1),
+                           получает ошибку, а несброшенное забыто
+    lose-in-flush БАЙТ     то же посреди следующего сброса кэша: он ждёт записи не
+                           короче, теряет всё с ней и отвечает удачей
+    stats                  операции, незафиксированные секторы и забытые (lost)
 """
 import json
 import os
@@ -41,9 +46,17 @@ class Disk:
         self.cache = {}
         self.lock = threading.Lock()
         self.dead = False
-        self.counts = {"read": 0, "write": 0, "flush": 0, "errors": 0}
+        self.counts = {"read": 0, "write": 0, "flush": 0, "errors": 0, "lost": 0}
         self.faults = {}
         self.cut_at = None
+        # Длина записи, с которой теряется кэш; посреди сброса — отдельно.
+        self.lose = None
+        self.lose_in_flush = None
+
+    def forget(self):
+        self.counts["errors"] += 1
+        self.counts["lost"] += len(self.cache)
+        self.cache.clear()
 
     def fault(self, kind):
         self.counts[kind] += 1
@@ -139,6 +152,7 @@ def serve(sock, disk):
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     try:
         handshake(sock, disk)
+        waiting = None  # сброс, который ждёт записи (lose-in-flush)
         while True:
             magic, flags, kind, cookie, offset, length = struct.unpack(">IHHQQI", exactly(sock, 28))
             if magic != 0x25609513:
@@ -154,6 +168,18 @@ def serve(sock, disk):
                 if name is None or offset % SECTOR or length % SECTOR or offset + length > disk.size:
                     error = 22
                 elif (kind != 0 or length >= 4096) and disk.fault(name):
+                    error = EIO
+                elif kind == 3 and disk.lose_in_flush and waiting is None:
+                    waiting = cookie
+                    continue
+                elif kind == 1 and waiting is not None and length >= disk.lose_in_flush:
+                    disk.forget()
+                    disk.lose_in_flush = None
+                    sock.sendall(struct.pack(">IIQ", 0x67446698, EIO, cookie))
+                    cookie, waiting = waiting, None
+                elif kind == 1 and disk.lose and disk.lose[0] == length and len(disk.cache) >= disk.lose[1]:
+                    disk.forget()
+                    disk.lose = None
                     error = EIO
                 elif kind == 0:
                     out = disk.read(offset, length)
@@ -190,10 +216,16 @@ def control(sock, disk):
             elif words[:1] == ["fail"] and len(words) >= 3 and words[1] in ("read", "write", "flush"):
                 disk.faults[words[1]] = (int(words[3]) if len(words) > 3 else 0, int(words[2]))
                 reply = {"fail": disk.faults[words[1]]}
+            elif words[:1] == ["lose"] and len(words) >= 2:
+                disk.lose = (int(words[1]), int(words[2]) if len(words) > 2 else 1)
+                reply = {"lose": disk.lose}
+            elif words[:1] == ["lose-in-flush"] and len(words) == 2:
+                disk.lose_in_flush = int(words[1])
+                reply = {"lose-in-flush": disk.lose_in_flush}
             elif words[:1] == ["stats"]:
                 reply = {**disk.counts, "unflushed": len(disk.cache)}
             else:
-                reply = {"error": "cut [SEED] | cut-at N [SEED] | fail read|write|flush N [SKIP] | stats"}
+                reply = {"error": "cut [SEED] | cut-at N [SEED] | fail read|write|flush N [SKIP] | lose BYTES [SECTORS] | lose-in-flush BYTES | stats"}
         sock.sendall((json.dumps(reply) + "\n").encode())
     if disk.dead:
         disk.file.close()

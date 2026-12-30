@@ -29,6 +29,7 @@ kernel-heap   full   -        -          tools/test-kernel-heap.sh
 db-rules      full   data     -          tools/test-db.sh rules sqlite
 db-load       full   data     -          tools/test-db.sh big cache copy
 db-cut        full   data     -          tools/test-db.sh cut
+db-lose       full   data     -          tools/test-db.sh lose
 compact       full   data     -          tools/test-compact.sh
 db-power      full   data     -          tools/test-db.sh power
 volume-full   full   data     -          tools/test-volume-full.sh
