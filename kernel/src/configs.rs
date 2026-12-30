@@ -475,10 +475,12 @@ async fn check(p: &'static Program, path: &str, new: &Text) -> Result<String, Re
 #[derive(Default)]
 pub struct Verdict {
     edits: Vec<Edit>,
+    /// Правки, по которым решали; `None` — решать было не о чем.
+    seen: Option<configs::Seen>,
     pub note: String,
 }
 
-fn verdict(out: &Outlook, choice: Option<Choice>) -> Result<Verdict, Refusal> {
+fn verdict(out: &Outlook, choice: Option<Choice>, seen: configs::Seen) -> Result<Verdict, Refusal> {
     let mut note = String::new();
     for name in &out.kept {
         let _ = writeln!(
@@ -513,7 +515,7 @@ fn verdict(out: &Outlook, choice: Option<Choice>) -> Result<Verdict, Refusal> {
         );
     }
     edits.extend(out.stale.iter().cloned());
-    Ok(Verdict { edits, note })
+    Ok(Verdict { edits, seen: Some(seen), note })
 }
 
 fn now() -> Vec<(String, String, Sha)> {
@@ -549,7 +551,7 @@ pub fn accept(
         let file = listed.iter().find(|(p, _)| there && p == path);
         file.map_or(GONE, |(_, sha)| *sha)
     };
-    verdict(&configs::outlook(&entries, &now, sha), choice)
+    verdict(&configs::outlook(&entries, &now, sha), choice, configs::seen(&entries, &now))
 }
 
 /// Подмена на ходу: то же по самим файлам — после записи выпуска конфиг
@@ -563,8 +565,8 @@ pub fn accept_live(
         let there = configs::declared(new, program, path).is_ok();
         if there { base(generation, path) } else { GONE }
     };
-    let entries = ENTRIES.lock().clone();
-    verdict(&configs::outlook(&entries, &now(), sha), choice)
+    let (entries, now) = (ENTRIES.lock().clone(), now());
+    verdict(&configs::outlook(&entries, &now, sha), choice, configs::seen(&entries, &now))
 }
 
 /// Записи и их возврат после неудачного перезапуска ([`BEFORE`]).
@@ -617,9 +619,17 @@ impl Adopted {
 
 /// Записывает выбор: он относится к файлам нового выпуска и на работающий
 /// не влияет. Всё или, при ошибке, ничего; не записалось на том — в `note`.
+/// Пока выпуск заливался, правку могли сменить: выбор был не о ней.
 pub async fn adopt(v: &mut Verdict) -> Result<Adopted, Refusal> {
+    let files = now();
     let adopted = {
         let mut entries = ENTRIES.lock();
+        let is = configs::seen(&entries, &files);
+        if let Some((program, path)) = v.seen.as_ref().and_then(|was| configs::moved(was, &is)) {
+            return Err(Code::Busy.with(alloc::format!(
+                "config {program} {path} was changed while the release was being stored: repeat the command"
+            )));
+        }
         let mut back = BEFORE.lock();
         let before = (entries.clone(), back.clone());
         let after = chosen(before.clone(), v)?;

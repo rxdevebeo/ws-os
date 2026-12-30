@@ -334,3 +334,19 @@ fn differences() {
     // Конец строки Windows — тоже отличие.
     assert_eq!(diff("a\nb\n", "a\r\nb\n", 1000), "@ line 1\n-a\n+a\r\n");
 }
+
+#[test]
+fn a_choice_is_about_the_edit_it_saw() {
+    let now = |base: &str| [("db".to_string(), "/app/my.cnf".to_string(), hash(base.as_bytes()))];
+    let first = [edit("/app/my.cnf", "a", Some("x"))];
+    let was = seen(&first, &now("a"));
+    assert_eq!(moved(&was, &was), None);
+    // Правка для другой версии файла работающего выпуска не касается.
+    let more = [first[0].clone(), edit("/app/my.cnf", "b", Some("y"))];
+    assert_eq!(moved(&was, &seen(&more, &now("a"))), None);
+    let file = Some(("db", "/app/my.cnf"));
+    let other = [edit("/app/my.cnf", "a", Some("y"))];
+    assert_eq!(moved(&was, &seen(&other, &now("a"))), file, "changed");
+    assert_eq!(moved(&was, &seen(&[], &now("a"))), file, "removed");
+    assert_eq!(moved(&seen(&[], &now("a")), &was), file, "added");
+}

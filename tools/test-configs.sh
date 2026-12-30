@@ -189,6 +189,24 @@ out=$(deploy deploy v2) && fail "отказанный выпуск решил з
 [[ $out == *"web /app/web.conf"* ]] || fail "конфликт после отказа: $out"
 echo "ok   отказанный release set прежних решений не меняет"
 
+# Выбор — о той правке, которую видел: пока ждали базу, её сменили.
+rm -f "$work/changed"
+{ cat "$work/refused.img.sig" "$work/refused.img"
+    # Правки сверяются с выпуском, когда пришло начало базы.
+    head -c 1000 "$work/refused.img.base"
+    for ((i = 0; i < 300; i++)); do [[ -e $work/changed ]] && break; sleep 1; done
+    tail -c +1001 "$work/refused.img.base"; } | as client release set --config keep >"$work/late.out" 2>&1 &
+late=$!
+sleep 10
+set_config web /app/web.conf "edited 2" >/dev/null || fail "правка во время заливки"
+touch "$work/changed"
+wait "$late" && fail "выбор по прежней правке принят: $(cat "$work/late.out")"
+grep -q "config web /app/web.conf was changed while the release was being stored: repeat the command" "$work/late.out" ||
+    fail "правка во время заливки: $(cat "$work/late.out")"
+set_config web /app/web.conf "edited 1" >/dev/null || fail "прежняя правка"
+answers "edited 1"
+echo "ok   правка, сменившаяся во время заливки, требует нового выбора"
+
 kill "$qemu"
 wait "$qemu" 2>/dev/null || true
 mv "$log" "$log.boot1"
