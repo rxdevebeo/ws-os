@@ -425,7 +425,8 @@ EOF
     log_lacks "token: " || fail "программа запущена без списка карантина"
     out=$(console boot clear --lost) || fail "boot clear --lost: $out"
     wait_log "token: 11 bytes" 30 || fail "потеря принята, а программа не запущена: $(shown)"
-    reboot
+    # Испорченные файлы остаются на томе, пока их не запишут заново.
+    WSOS_EXPECT_ERROR='ERROR: file \.wsos/' reboot
     opened
     wait_log "token: 11 bytes" 30 || fail "после принятой потери и перезагрузки: $(shown)"
     log_lacks "is lost or changed" || fail "потеря не принята насовсем"
@@ -501,7 +502,8 @@ EOF
     log_lacks "token: " || fail "программа запущена без списка карантина"
     out=$(console boot clear --lost) || fail "boot clear --lost: $out"
     wait_log "token: 11 bytes" 30 || fail "потеря принята, а программа не запущена: $(shown)"
-    reboot
+    # Испорченные файлы остаются на томе, пока их не запишут заново.
+    WSOS_EXPECT_ERROR='ERROR: file \.wsos/' reboot
     opened
     for k in revoked other-tpm locked; do revoked "список отзывов пропал, после перезагрузки" "$k"; done
     echo "ok   список отзывов пропал: после запасного ключа входит только тот, кто его ввёл, а программы ждут boot clear --lost"
