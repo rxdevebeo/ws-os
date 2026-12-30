@@ -16,7 +16,7 @@ use sunset::{
 };
 use wsos_sshd::{Ended, Host, PollFd, serve};
 use wsos_sshmon::{
-    CONTROL_FD, DATA_FD, HEADER, Monitor, NET_FD, Reply, Request, Step, payload_len,
+    CONTROL_FD, DATA_FD, HEADER, Monitor, NET_FD, Reply, Request, Spent, Step, payload_len,
 };
 
 const EAGAIN: isize = -11;
@@ -328,18 +328,20 @@ impl Shared {
                     HostKeyMode::Eof => st.control_eof = true,
                 },
                 Request::Sign(_) => match self.config.sign {
-                    SignMode::Reply => match st.monitor.request(request, &self.keys) {
-                        Ok(Step::Reply(r)) => Self::enqueue_reply(st, r),
-                        Ok(_) => st.protocol_error = Some("sign not reply"),
-                        Err(e) => {
-                            st.protocol_error = Some(e);
-                            st.control_eof = true;
+                    SignMode::Reply => {
+                        match st.monitor.request(request, &self.keys, Spent::default()) {
+                            Ok(Step::Reply(r)) => Self::enqueue_reply(st, r),
+                            Ok(_) => st.protocol_error = Some("sign not reply"),
+                            Err(e) => {
+                                st.protocol_error = Some(e);
+                                st.control_eof = true;
+                            }
                         }
-                    },
+                    }
                     SignMode::WrongReply => Self::enqueue_reply(st, Reply::Verdict(true)),
                     SignMode::Eof => st.control_eof = true,
                 },
-                _ => match st.monitor.request(request, &self.keys) {
+                _ => match st.monitor.request(request, &self.keys, Spent::default()) {
                     Ok(Step::Reply(r)) => Self::enqueue_reply(st, r),
                     Ok(Step::Failed) => {
                         st.refused += 1;
